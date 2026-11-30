@@ -110,18 +110,23 @@ def _read_single_sequence(path: Path) -> str:
     if not text:
         raise ValueError(f"Protein file is empty: {path}")
 
-    if text.startswith(">"):
-        seq_parts = []
-        for line in text.splitlines():
-            line = line.strip()
-            if not line or line.startswith(">"):
-                continue
-            seq_parts.append(line)
-        sequence = "".join(seq_parts)
-    else:
-        sequence = "".join(line.strip() for line in text.splitlines())
+    header_count = 0
+    seq_parts = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith(">"):
+            header_count += 1
+            if header_count > 1 or seq_parts:
+                raise ValueError(
+                    f"Expected a single protein sequence in {path}, "
+                    "but found multiple FASTA records"
+                )
+            continue
+        seq_parts.append(line)
 
-    sequence = sequence.strip()
+    sequence = "".join(seq_parts).strip()
     if not sequence:
         raise ValueError(f"No sequence content found in: {path}")
     return sequence

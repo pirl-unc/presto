@@ -45,3 +45,21 @@ def test_evaluate_synthetic_outputs_retrieval_metrics(tmp_path, capsys):
     assert "recall_at_1" in payload
     assert "recall_at_5" in payload
     assert "recall_at_10" in payload
+
+
+def test_binary_auc_handles_ties_and_is_order_invariant():
+    """Regression #174: tied scores get half credit regardless of row order."""
+    import itertools
+    import pytest
+    from presto.cli.evaluate import _binary_auc
+
+    assert _binary_auc([1, 0], [0.5, 0.5]) == pytest.approx(0.5)
+    assert _binary_auc([0, 1], [0.5, 0.5]) == pytest.approx(0.5)
+    assert _binary_auc([1, 1, 0, 0], [0.5, 0.5, 0.5, 0.5]) == pytest.approx(0.5)
+
+    # Partial ties: verify exact value (0.875) and invariance across all 24 permutations
+    pairs = [(1, 0.9), (0, 0.5), (1, 0.5), (0, 0.1)]
+    for perm in itertools.permutations(pairs):
+        ys = [y for y, _ in perm]
+        ss = [s for _, s in perm]
+        assert _binary_auc(ys, ss) == pytest.approx(0.875)

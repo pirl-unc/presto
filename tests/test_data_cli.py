@@ -436,3 +436,209 @@ def test_cmd_data_mhc_index_mouse_overlay_handles_errors(tmp_path, monkeypatch, 
     assert code == 1
     err = capsys.readouterr().err
     assert "Error building mouse MHC overlay: network down" in err
+
+
+def test_cli_data_dedup_aggregate_modes(tmp_path):
+    """Regression #169: CLI --aggregate passes mean, median, and first through."""
+    import csv
+
+    input_csv = tmp_path / "input.csv"
+    input_csv.write_text(
+        "peptide,allele,value,pubmed_id\n"
+        "AAAAAAAA,fixture,10,123\n"
+        "AAAAAAAA,fixture,20,123\n"
+        "AAAAAAAA,fixture,90,123\n",
+        encoding="utf-8",
+    )
+    parser = create_parser()
+    for mode, expected in (("mean", 40.0), ("median", 20.0), ("first", 10.0)):
+        out_tsv = tmp_path / f"out_{mode}.tsv"
+        args = parser.parse_args(
+            ["data", "dedup", str(input_csv), "--aggregate", mode, "-o", str(out_tsv), "-q"]
+        )
+        assert args.func(args) == 0
+        with open(out_tsv, encoding="utf-8") as f:
+            rows = list(csv.DictReader(f, delimiter="\t"))
+        assert len(rows) == 1
+        assert float(rows[0]["value"]) == expected
+
+
+def test_cli_data_download_named_preserves_existing_manifest(tmp_path, capsys):
+    """Regression #173: successive named downloads preserve earlier manifest entries."""
+    import json
+
+    cache = tmp_path / "cache"
+    imgt_dir = cache / "imgt"
+    imgt_dir.mkdir(parents=True)
+    (imgt_dir / "hla_a_prot.fasta").write_text(">fixture\nAAAAAAAA\n", encoding="utf-8")
+    (imgt_dir / "hla_b_prot.fasta").write_text(">fixture\nAAAAAAAA\n", encoding="utf-8")
+
+    parser = create_parser()
+    args1 = parser.parse_args(
+        ["data", "download", "--outdir", str(cache), "--dataset", "imgt_hla_a", "-q"]
+    )
+    assert args1.func(args1) == 0
+
+    args2 = parser.parse_args(
+        ["data", "download", "--outdir", str(cache), "--dataset", "imgt_hla_b", "-q"]
+    )
+    assert args2.func(args2) == 0
+
+    capsys.readouterr()
+    list_args = parser.parse_args(["data", "list", "--local", "--datadir", str(cache), "--json"])
+    assert list_args.func(list_args) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert set(payload["datasets"].keys()) == {"imgt_hla_a", "imgt_hla_b"}
+
+
+def _seed_10x_fixture(tmp_path: Path) -> Path:
+    cache = tmp_path / "cache"
+    tenx_dir = cache / "10x"
+    tenx_dir.mkdir(parents=True)
+    rows = ["AAAAAAA" + c + "," + k for c, k in zip("ACDEFGHIKL", ["I", "II"] * 5)]
+    (tenx_dir / "10x_pbmc_10k_tcr.csv").write_text(
+        "peptide,mhc.class\n" + "\n".join(rows) + "\n",
+        encoding="utf-8",
+    )
+    parser = create_parser()
+    dl_args = parser.parse_args(
+        ["data", "download", "--outdir", str(cache), "--dataset", "10x_pbmc_10k_tcr", "-q"]
+    )
+    assert dl_args.func(dl_args) == 0
+    return cache
+
+
+def test_cli_data_process_overwrites_stale_tsv_on_zero_matches(tmp_path):
+    """Regression #170: zero-match rerun replaces previous TSV with header-only file."""
+    import json
+
+    cache = _seed_10x_fixture(tmp_path)
+    out = tmp_path / "out"
+    parser = create_parser()
+
+    args1 = parser.parse_args(
+        ["data", "process", "--datadir", str(cache), "--outdir", str(out), "-q"]
+    )
+    assert args1.func(args1) == 0
+    out_tsv = out / "10x_pbmc_10k_tcr_processed.tsv"
+    assert len(out_tsv.read_text(encoding="utf-8").splitlines()) == 11
+
+    args2 = parser.parse_args(
+        [
+            "data",
+            "process",
+            "--datadir",
+            str(cache),
+            "--outdir",
+            str(out),
+            "--min-peptide-length",
+            "9",
+            "-q",
+        ]
+    )
+    assert args2.func(args2) == 0
+    manifest = json.loads((out / "process_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["datasets"]["10x_pbmc_10k_tcr"] == 0
+    lines = out_tsv.read_text(encoding="utf-8").splitlines()
+    assert lines == ["peptide\tmhc.class"]
+
+
+def test_cli_data_process_mhc_class_filter_exact_normalized(tmp_path):
+    """Regression #171: --mhc-class I excludes II and --mhc-class II excludes I."""
+    import csv
+
+    cache = _seed_10x_fixture(tmp_path)
+    parser = create_parser()
+
+    for mhc_class in ("I", "II"):
+        out = tmp_path / f"out_{mhc_class}"
+        args = parser.parse_args(
+            [
+                "data",
+                "process",
+                "--datadir",
+                str(cache),
+                "--outdir",
+                str(out),
+                "--mhc-class",
+                mhc_class,
+                "-q",
+            ]
+        )
+        assert args.func(args) == 0
+        with open(out / "10x_pbmc_10k_tcr_processed.tsv", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f, delimiter="\t"))
+        assert len(rows) == 5
+        assert {row["mhc.class"] for row in rows} == {mhc_class}
+
+
+def test_cli_data_process_split_creates_partitions_and_manifest_metadata(tmp_path):
+    """Regression #172: --split writes train/val/test TSVs, split column, and manifest counts."""
+    import csv
+    import json
+
+    cache = _seed_10x_fixture(tmp_path)
+    out = tmp_path / "out"
+    parser = create_parser()
+
+    args = parser.parse_args(
+        [
+            "data",
+            "process",
+            "--datadir",
+            str(cache),
+            "--outdir",
+            str(out),
+            "--split",
+            "0.6",
+            "0.2",
+            "0.2",
+            "-q",
+        ]
+    )
+    assert args.func(args) == 0
+
+    with open(out / "10x_pbmc_10k_tcr_processed.tsv", encoding="utf-8") as f:
+        combined = list(csv.DictReader(f, delimiter="\t"))
+    assert len(combined) == 10
+    assert "split" in combined[0]
+
+    split_rows = {}
+    for split_name in ("train", "val", "test"):
+        split_file = out / f"10x_pbmc_10k_tcr_{split_name}.tsv"
+        assert split_file.exists()
+        with open(split_file, encoding="utf-8") as f:
+            split_rows[split_name] = list(csv.DictReader(f, delimiter="\t"))
+
+    assert len(split_rows["train"]) == 6
+    assert len(split_rows["val"]) == 2
+    assert len(split_rows["test"]) == 2
+    # Partitions must be disjoint and cover all rows
+    all_split_peps = (
+        {r["peptide"] for r in split_rows["train"]}
+        | {r["peptide"] for r in split_rows["val"]}
+        | {r["peptide"] for r in split_rows["test"]}
+    )
+    assert len(all_split_peps) == 10
+
+    manifest = json.loads((out / "process_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["filters"]["split"] == [0.6, 0.2, 0.2]
+    assert manifest["splits"]["10x_pbmc_10k_tcr"] == {"train": 6, "val": 2, "test": 2}
+
+    # Invalid split ratios must be rejected
+    bad_args = parser.parse_args(
+        [
+            "data",
+            "process",
+            "--datadir",
+            str(cache),
+            "--outdir",
+            str(tmp_path / "out_bad"),
+            "--split",
+            "0.5",
+            "0.5",
+            "0.5",
+            "-q",
+        ]
+    )
+    assert bad_args.func(bad_args) == 1

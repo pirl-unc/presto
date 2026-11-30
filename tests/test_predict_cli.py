@@ -146,3 +146,43 @@ def test_cmd_predict_tile_reads_fasta_file(tmp_path, monkeypatch):
     assert captured["immune_species"] == "human"
     assert captured["species_of_origin"] == "viruses"
     assert Path(args.output).exists()
+
+
+def test_read_single_sequence_rejects_multiple_fasta_records(tmp_path):
+    """Regression #175: multi-record FASTA must fail instead of concatenating proteins."""
+    two = tmp_path / "two.fasta"
+    two.write_text(">one\nAAAA\n>two\nCCCC\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="(?i)multiple fasta"):
+        predict_cli._read_single_sequence(two)
+
+    mixed = tmp_path / "mixed.fasta"
+    mixed.write_text("AAAA\n>two\nCCCC\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="(?i)multiple fasta"):
+        predict_cli._read_single_sequence(mixed)
+
+    wrapped = tmp_path / "wrapped.fasta"
+    wrapped.write_text(">one\nAAAA\n\nCCCC\n", encoding="utf-8")
+    assert predict_cli._read_single_sequence(wrapped) == "AAAACCCC"
+
+
+def test_cmd_predict_tile_rejects_multi_fasta_before_loading_checkpoint(tmp_path, monkeypatch):
+    """Regression #175: multi-record FASTA error triggers before loading checkpoint."""
+    two = tmp_path / "two.fasta"
+    two.write_text(">one\nAAAA\n>two\nCCCC\n", encoding="utf-8")
+
+    called = False
+
+    def fail_if_called(args):
+        nonlocal called
+        called = True
+        raise AssertionError("_build_predictor should not be called for invalid FASTA")
+
+    monkeypatch.setattr(predict_cli, "_build_predictor", fail_if_called)
+    args = SimpleNamespace(
+        checkpoint="does_not_exist.pt",
+        protein_sequence=None,
+        protein_file=str(two),
+    )
+    with pytest.raises(ValueError, match="(?i)multiple fasta"):
+        predict_cli.cmd_predict_tile(args)
+    assert called is False
