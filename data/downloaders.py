@@ -1170,40 +1170,66 @@ class AssayDeduplicator:
         if self.aggregate_same_ref == "first":
             return records[0]
 
+        exact = [r for r in records if r.qualifier == 0]
+        lower = [r for r in records if r.qualifier == 1]
+        upper = [r for r in records if r.qualifier == -1]
+
         if self.aggregate_same_ref == "best":
-            # Prefer exact measurements
-            exact = [r for r in records if r.qualifier == 0]
+            # Prefer exact measurements; otherwise pick the tightest same-direction bound.
             if exact:
                 return exact[0]
+            if lower and not upper:
+                return max(lower, key=lambda r: r.value)
+            if upper and not lower:
+                return min(upper, key=lambda r: r.value)
             return records[0]
 
-        # Compute median or mean
-        values = [r.value for r in records]
-        if self.aggregate_same_ref == "median":
-            values.sort()
-            mid = len(values) // 2
-            if len(values) % 2 == 0:
-                agg_value = (values[mid - 1] + values[mid]) / 2
-            else:
-                agg_value = values[mid]
-        else:  # mean
-            agg_value = sum(values) / len(values)
+        total_subjects = sum(r.n_subjects or 1 for r in records)
 
-        # Create aggregated record (copy first record, update value)
-        result = AssayRecord(
-            peptide=records[0].peptide,
-            mhc_allele=records[0].mhc_allele,
+        if exact:
+            # Exact measurements support an exact aggregate value.
+            source_records = exact
+            agg_qualifier = 0
+            values = [r.value for r in source_records]
+            if self.aggregate_same_ref == "median":
+                values.sort()
+                mid = len(values) // 2
+                if len(values) % 2 == 0:
+                    agg_value = (values[mid - 1] + values[mid]) / 2
+                else:
+                    agg_value = values[mid]
+            else:  # mean
+                agg_value = sum(values) / len(values)
+            template = source_records[0]
+        elif lower and not upper:
+            # All observations are lower bounds (>v_i); the tightest implied bound is >max(v_i).
+            template = max(lower, key=lambda r: r.value)
+            agg_value = template.value
+            agg_qualifier = 1
+        elif upper and not lower:
+            # All observations are upper bounds (<v_i); the tightest implied bound is <min(v_i).
+            template = min(upper, key=lambda r: r.value)
+            agg_value = template.value
+            agg_qualifier = -1
+        else:
+            # Conflicting bounds without exact values: never invent an exact measurement.
+            template = records[0]
+            agg_value = template.value
+            agg_qualifier = template.qualifier
+
+        return AssayRecord(
+            peptide=template.peptide,
+            mhc_allele=template.mhc_allele,
             value=agg_value,
-            value_type=records[0].value_type,
-            qualifier=0,  # Aggregated value is exact
-            assay_type=records[0].assay_type,
-            mhc_class=records[0].mhc_class,
-            species=records[0].species,
-            source=records[0].source,
-            reference=records[0].reference,
-            n_subjects=sum(r.n_subjects or 1 for r in records),
+            value_type=template.value_type,
+            qualifier=agg_qualifier,
+            assay_type=template.assay_type,
+            mhc_class=template.mhc_class,
+            species=template.species,
+            source=template.source,
+            reference=template.reference,
+            n_subjects=total_subjects,
         )
-        return result
 
     def _select_best_reference(self, records: List[AssayRecord]) -> AssayRecord:
         """Select best record among different references."""
@@ -1234,10 +1260,53 @@ class AssayDeduplicator:
         return self.stats.copy()
 
 
+def _get_row_col(
+    row: Dict[str, str],
+    header_lower: Dict[str, str],
+    candidates: List[str],
+    exact_only: Tuple[str, ...] = (),
+) -> str:
+    """Lookup first non-empty column value, checking exact header matches before substrings."""
+    exact_set = {c.lower() for c in exact_only}
+    for c in candidates:
+        c_lower = c.lower()
+        h_orig = header_lower.get(c_lower)
+        if h_orig is not None:
+            val = row.get(h_orig, '')
+            if val and val.strip():
+                return val.strip()
+    for c in candidates:
+        c_lower = c.lower()
+        if c_lower in exact_set:
+            continue
+        for h_lower, h_orig in header_lower.items():
+            if c_lower in h_lower:
+                val = row.get(h_orig, '')
+                if val and val.strip():
+                    return val.strip()
+    return ''
+
+
+def _parse_qualifier_token(raw: str) -> Optional[int]:
+    """Parse a qualifier/inequality token into -1 ('<'), 0 ('='), or 1 ('>')."""
+    token = raw.strip()
+    if not token:
+        return None
+    if token.startswith('<') or token == '-1':
+        return -1
+    if token.startswith('>') or token == '1':
+        return 1
+    if token in ('=', '==', '0'):
+        return 0
+    return None
+
+
 def deduplicate_binding_file(
     input_path: Path,
     output_path: Path,
     verbose: bool = True,
+    aggregate_same_ref: str = "median",
+    prefer_recent: bool = True,
 ) -> Dict[str, int]:
     """Deduplicate a binding data file by reference.
 
@@ -1245,6 +1314,9 @@ def deduplicate_binding_file(
         input_path: Path to input CSV/TSV file
         output_path: Path to write deduplicated output
         verbose: Print progress
+        aggregate_same_ref: Aggregation method for same-reference duplicates
+            ('median', 'mean', 'first', or 'best')
+        prefer_recent: Prefer more recent publications across references
 
     Returns:
         Statistics dict
@@ -1262,26 +1334,18 @@ def deduplicate_binding_file(
         header = reader.fieldnames or []
         header_lower = {h.lower(): h for h in header}
 
-        def get_col(row: Dict, candidates: List[str]) -> str:
-            for c in candidates:
-                c_lower = c.lower()
-                for h_lower, h_orig in header_lower.items():
-                    if c_lower in h_lower:
-                        val = row.get(h_orig, '')
-                        if val:
-                            return val.strip()
-            return ''
-
         for row in reader:
-            peptide = get_col(row, ['peptide', 'epitope', 'linear peptide'])
+            peptide = _get_row_col(row, header_lower, ['peptide', 'epitope', 'linear peptide'])
             if not peptide:
                 continue
 
-            allele = get_col(row, ['allele', 'mhc allele'])
-            value_str = get_col(row, ['value', 'measurement value', 'ic50', 'kd'])
+            allele = _get_row_col(row, header_lower, ['mhc_allele', 'allele', 'mhc allele'])
+            value_str = _get_row_col(
+                row, header_lower, ['value', 'measurement value', 'ic50', 'kd']
+            )
 
             try:
-                value = float(value_str.lstrip('<>='))
+                value = float(value_str.lstrip('<>= '))
             except (ValueError, TypeError):
                 continue
 
@@ -1290,17 +1354,53 @@ def deduplicate_binding_file(
                 qualifier = -1
             elif value_str.startswith('>'):
                 qualifier = 1
+            else:
+                qual_col = _get_row_col(
+                    row,
+                    header_lower,
+                    ['qualifier', 'measurement inequality', 'inequality', 'relation'],
+                )
+                parsed_qual = _parse_qualifier_token(qual_col)
+                if parsed_qual is not None:
+                    qualifier = parsed_qual
 
             ref = _extract_reference_from_row(row, {})
+            mhc_class = (
+                _get_row_col(
+                    row,
+                    header_lower,
+                    ['mhc_class', 'mhc class', 'mhc.class', 'class'],
+                    exact_only=('class',),
+                )
+                or 'I'
+            )
+            species = (
+                _get_row_col(
+                    row,
+                    header_lower,
+                    ['species', 'host', 'organism', 'mhc_species', 'host organism'],
+                )
+                or 'human'
+            )
 
             records.append(
                 AssayRecord(
                     peptide=peptide,
                     mhc_allele=allele,
                     value=value,
-                    value_type=get_col(row, ['measurement type', 'type']) or 'IC50',
+                    value_type=_get_row_col(
+                        row,
+                        header_lower,
+                        ['value_type', 'measurement type', 'type'],
+                        exact_only=('type',),
+                    )
+                    or 'IC50',
                     qualifier=qualifier,
-                    assay_type=get_col(row, ['assay type', 'assay']),
+                    assay_type=_get_row_col(
+                        row, header_lower, ['assay_type', 'assay type', 'assay']
+                    ),
+                    mhc_class=mhc_class,
+                    species=species,
                     reference=ref,
                 )
             )
@@ -1309,7 +1409,10 @@ def deduplicate_binding_file(
         print(f"Read {len(records)} records from {input_path}")
 
     # Deduplicate
-    deduplicator = AssayDeduplicator()
+    deduplicator = AssayDeduplicator(
+        prefer_recent=prefer_recent,
+        aggregate_same_ref=aggregate_same_ref,
+    )
     deduped = deduplicator.deduplicate(records)
 
     if verbose:
@@ -1365,6 +1468,7 @@ def deduplicate_tcell_file(
     input_path: Path,
     output_path: Path,
     verbose: bool = True,
+    prefer_recent: bool = True,
 ) -> Dict[str, int]:
     """Deduplicate a T-cell assay file by reference.
 
@@ -1376,6 +1480,7 @@ def deduplicate_tcell_file(
         input_path: Path to input CSV/TSV file
         output_path: Path to write deduplicated output
         verbose: Print progress
+        prefer_recent: Prefer more recent publications across references
 
     Returns:
         Statistics dict
@@ -1391,23 +1496,13 @@ def deduplicate_tcell_file(
         header = reader.fieldnames or []
         header_lower = {h.lower(): h for h in header}
 
-        def get_col(row: Dict, candidates: List[str]) -> str:
-            for c in candidates:
-                c_lower = c.lower()
-                for h_lower, h_orig in header_lower.items():
-                    if c_lower in h_lower:
-                        val = row.get(h_orig, '')
-                        if val:
-                            return val.strip()
-            return ''
-
         for row in reader:
-            peptide = get_col(row, ['peptide', 'epitope', 'linear peptide'])
+            peptide = _get_row_col(row, header_lower, ['peptide', 'epitope', 'linear peptide'])
             if not peptide:
                 continue
 
-            allele = get_col(row, ['allele', 'mhc allele'])
-            response_str = get_col(row, ['response', 'outcome', 'qualitative'])
+            allele = _get_row_col(row, header_lower, ['mhc_allele', 'allele', 'mhc allele'])
+            response_str = _get_row_col(row, header_lower, ['response', 'outcome', 'qualitative'])
 
             # Parse response
             response_lower = response_str.lower()
@@ -1419,6 +1514,23 @@ def deduplicate_tcell_file(
                 continue
 
             ref = _extract_reference_from_row(row, {})
+            mhc_class = (
+                _get_row_col(
+                    row,
+                    header_lower,
+                    ['mhc_class', 'mhc class', 'mhc.class', 'class'],
+                    exact_only=('class',),
+                )
+                or 'I'
+            )
+            species = (
+                _get_row_col(
+                    row,
+                    header_lower,
+                    ['species', 'host', 'organism', 'mhc_species', 'host organism'],
+                )
+                or 'human'
+            )
 
             records.append(
                 AssayRecord(
@@ -1426,7 +1538,11 @@ def deduplicate_tcell_file(
                     mhc_allele=allele,
                     value=response,
                     value_type='tcell_response',
-                    assay_type=get_col(row, ['assay type', 'assay']),
+                    assay_type=_get_row_col(
+                        row, header_lower, ['assay_type', 'assay type', 'assay']
+                    ),
+                    mhc_class=mhc_class,
+                    species=species,
                     reference=ref,
                 )
             )
@@ -1435,7 +1551,7 @@ def deduplicate_tcell_file(
         print(f"Read {len(records)} T-cell records from {input_path}")
 
     # Deduplicate with majority vote for responses
-    deduplicator = AssayDeduplicator(aggregate_same_ref="mean")
+    deduplicator = AssayDeduplicator(prefer_recent=prefer_recent, aggregate_same_ref="mean")
     deduped_raw = deduplicator.deduplicate(records)
 
     # Convert aggregated means back to 0/1 (majority vote)

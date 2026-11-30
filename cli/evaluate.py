@@ -24,9 +24,16 @@ def _binary_auc(labels: Iterable[float], scores: Iterable[float]) -> Optional[fl
     if n_pos == 0 or n_neg == 0:
         return None
     order = sorted(range(n), key=lambda i: ss[i])
-    ranks = [0] * n
-    for rank, idx in enumerate(order, start=1):
-        ranks[idx] = rank
+    ranks = [0.0] * n
+    pos = 0
+    while pos < n:
+        end = pos + 1
+        while end < n and ss[order[end]] == ss[order[pos]]:
+            end += 1
+        avg_rank = (pos + 1 + end) / 2.0
+        for k in range(pos, end):
+            ranks[order[k]] = avg_rank
+        pos = end
     sum_ranks_pos = sum(ranks[i] for i, y in enumerate(ys) if y >= 0.5)
     auc = (sum_ranks_pos - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg)
     return float(auc)

@@ -5,10 +5,13 @@ Handles downloading, listing, and processing of immunology datasets.
 
 import csv
 import json
+import math
+import random
 import sys
 from pathlib import Path
-from typing import Any, List, Optional, Dict
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from ..data.allele_resolver import normalize_mhc_class
 from ..data.downloaders import (
     DATASETS,
     DatasetInfo,
@@ -44,6 +47,7 @@ def cmd_data_download(args: Any) -> int:
     verbose = not args.quiet
 
     # Determine what to download
+    requested_names: Optional[List[str]] = None
     if args.all:
         # Download everything
         if verbose:
@@ -55,15 +59,20 @@ def cmd_data_download(args: Any) -> int:
             verbose=verbose,
         )
     elif args.dataset:
-        # Download specific datasets
-        if verbose:
-            print(f"Downloading {len(args.dataset)} specified dataset(s)...")
-        manifest = DownloadManifest(data_dir=str(outdir))
+        # Validate all requested dataset names before mutating the manifest
         for name in args.dataset:
             if name not in DATASETS:
                 print(f"Unknown dataset: {name}", file=sys.stderr)
                 print(f"Available: {', '.join(DATASETS.keys())}", file=sys.stderr)
                 return 1
+        # Download specific datasets while preserving earlier entries in manifest.json
+        if verbose:
+            print(f"Downloading {len(args.dataset)} specified dataset(s)...")
+        manifest_path = outdir / "manifest.json"
+        manifest = DownloadManifest.load(manifest_path)
+        manifest.data_dir = str(outdir)
+        requested_names = list(args.dataset)
+        for name in args.dataset:
             state = download_dataset(
                 name,
                 outdir,
@@ -72,7 +81,7 @@ def cmd_data_download(args: Any) -> int:
                 verbose=verbose,
             )
             manifest.downloads[name] = state
-        manifest.save(outdir / "manifest.json")
+        manifest.save(manifest_path)
     elif args.source or args.category:
         # Download by source or category
         manifest = download_all(
@@ -95,8 +104,15 @@ def cmd_data_download(args: Any) -> int:
         print("\nUse 'presto data list' to see available datasets.", file=sys.stderr)
         return 1
 
-    # Check for failures
-    failed = [name for name, state in manifest.downloads.items() if state.status == "failed"]
+    # Check for failures among datasets downloaded in this invocation
+    check_names = (
+        requested_names if requested_names is not None else list(manifest.downloads.keys())
+    )
+    failed = [
+        name
+        for name in check_names
+        if name in manifest.downloads and manifest.downloads[name].status == "failed"
+    ]
     if failed:
         return 1
     return 0
@@ -238,11 +254,94 @@ def cmd_data_info(args: Any) -> int:
     return 0
 
 
+def _validate_split_ratios(split: Sequence[float]) -> Tuple[float, float, float]:
+    """Validate train/val/test split ratios."""
+    if len(split) != 3:
+        raise ValueError("--split requires exactly three ratios: TRAIN VAL TEST")
+    ratios = tuple(float(r) for r in split)
+    if any((not math.isfinite(r)) or r < 0.0 for r in ratios):
+        raise ValueError("--split ratios must be finite non-negative numbers")
+    total = sum(ratios)
+    if abs(total - 1.0) > 1e-6:
+        raise ValueError(f"--split ratios must sum to 1.0 (got {total:g})")
+    return (ratios[0], ratios[1], ratios[2])
+
+
+def _largest_remainder_counts(
+    total: int, ratios: Tuple[float, float, float]
+) -> Tuple[int, int, int]:
+    """Allocate integer counts summing to total using largest-remainder rounding."""
+    if total <= 0:
+        return (0, 0, 0)
+    raw = [total * r for r in ratios]
+    floors = [int(math.floor(x)) for x in raw]
+    remainder = total - sum(floors)
+    order = sorted(range(3), key=lambda i: (raw[i] - floors[i], ratios[i]), reverse=True)
+    for i in order[:remainder]:
+        floors[i] += 1
+    return (floors[0], floors[1], floors[2])
+
+
+def _assign_splits(
+    peptides: List[str],
+    ratios: Tuple[float, float, float],
+    seed: int = 42,
+) -> Tuple[List[str], Dict[str, int]]:
+    """Deterministically assign rows to train/val/test without splitting identical peptides."""
+    split_names = ("train", "val", "test")
+    n = len(peptides)
+    counts = {name: 0 for name in split_names}
+    if n == 0:
+        return [], counts
+
+    targets = dict(zip(split_names, _largest_remainder_counts(n, ratios)))
+    eligible = [name for name, ratio in zip(split_names, ratios) if ratio > 0.0]
+
+    # Group row indices by peptide so identical peptides remain in the same partition.
+    groups: Dict[str, List[int]] = {}
+    for idx, pep in enumerate(peptides):
+        groups.setdefault(pep, []).append(idx)
+
+    rng = random.Random(seed)
+    group_list = list(groups.values())
+    group_list.sort(key=lambda idxs: (-len(idxs), rng.random()))
+
+    labels = [""] * n
+    for idxs in group_list:
+        chosen = max(
+            eligible, key=lambda name: (targets[name] - counts[name], -split_names.index(name))
+        )
+        for idx in idxs:
+            labels[idx] = chosen
+        counts[chosen] += len(idxs)
+
+    return labels, counts
+
+
+def _write_tsv(path: Path, fieldnames: List[str], rows: List[Dict[str, Any]]) -> None:
+    """Write a TSV file, always replacing any stale content even when rows is empty."""
+    with open(path, 'w', newline='', encoding='utf-8') as f:
+        if fieldnames:
+            writer = csv.DictWriter(f, fieldnames=fieldnames, delimiter='\t', extrasaction='ignore')
+            writer.writeheader()
+            if rows:
+                writer.writerows(rows)
+
+
 def cmd_data_process(args: Any) -> int:
     """Handle 'presto data process' command."""
     datadir = Path(args.datadir)
     outdir = Path(args.outdir)
     verbose = not args.quiet
+
+    split_ratios: Optional[Tuple[float, float, float]] = None
+    raw_split = getattr(args, "split", None)
+    if raw_split is not None:
+        try:
+            split_ratios = _validate_split_ratios(raw_split)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
 
     if not datadir.exists():
         print(f"Data directory not found: {datadir}", file=sys.stderr)
@@ -266,9 +365,15 @@ def cmd_data_process(args: Any) -> int:
         print(f"  Species filter: {args.species}")
         print(f"  MHC class filter: {args.mhc_class}")
         print(f"  Peptide length: {args.min_peptide_length}-{args.max_peptide_length}")
+        if split_ratios is not None:
+            print(
+                f"  Split ratios (train/val/test): "
+                f"{split_ratios[0]:g}/{split_ratios[1]:g}/{split_ratios[2]:g}"
+            )
         print()
 
     processed_counts = {}
+    dataset_splits: Dict[str, Dict[str, int]] = {}
 
     for name in datasets_to_process:
         if name not in manifest.downloads:
@@ -296,6 +401,7 @@ def cmd_data_process(args: Any) -> int:
             continue
 
         # Process based on source/category
+        split_counts: Dict[str, int] = {}
         count = _process_dataset(
             name=name,
             info=info,
@@ -307,29 +413,47 @@ def cmd_data_process(args: Any) -> int:
             max_pep_len=args.max_peptide_length,
             deduplicate=args.deduplicate,
             verbose=verbose,
+            split=split_ratios,
+            split_counts_out=split_counts if split_ratios is not None else None,
         )
         processed_counts[name] = count
+        if split_ratios is not None:
+            dataset_splits[name] = split_counts
 
     if verbose:
         print()
         print("Processing complete:")
         for name, count in processed_counts.items():
-            print(f"  {name}: {count} records")
+            if name in dataset_splits:
+                sc = dataset_splits[name]
+                print(
+                    f"  {name}: {count} records "
+                    f"(train={sc['train']}, val={sc['val']}, test={sc['test']})"
+                )
+            else:
+                print(f"  {name}: {count} records")
         print(f"\nOutput directory: {outdir}")
 
     # Save processing manifest
-    process_manifest = {
+    filters_manifest: Dict[str, Any] = {
+        "species": args.species,
+        "mhc_class": args.mhc_class,
+        "min_peptide_length": args.min_peptide_length,
+        "max_peptide_length": args.max_peptide_length,
+        "deduplicate": args.deduplicate,
+    }
+    if split_ratios is not None:
+        filters_manifest["split"] = list(split_ratios)
+
+    process_manifest: Dict[str, Any] = {
         "source_dir": str(datadir),
         "output_dir": str(outdir),
-        "filters": {
-            "species": args.species,
-            "mhc_class": args.mhc_class,
-            "min_peptide_length": args.min_peptide_length,
-            "max_peptide_length": args.max_peptide_length,
-            "deduplicate": args.deduplicate,
-        },
+        "filters": filters_manifest,
         "datasets": processed_counts,
     }
+    if split_ratios is not None:
+        process_manifest["splits"] = dataset_splits
+
     with open(outdir / "process_manifest.json", 'w') as f:
         json.dump(process_manifest, f, indent=2)
 
@@ -347,13 +471,13 @@ def _process_dataset(
     max_pep_len: int,
     deduplicate: bool,
     verbose: bool,
+    split: Optional[Tuple[float, float, float]] = None,
+    split_counts_out: Optional[Dict[str, int]] = None,
 ) -> int:
     """Process a single dataset with filtering.
 
     Returns the number of records written.
     """
-    import csv
-
     # Determine input file (may be in subdirectory for zips)
     if input_path.is_dir():
         # Find CSV/TSV files in directory
@@ -372,8 +496,12 @@ def _process_dataset(
     # Determine output file
     output_file = output_dir / f"{name}_processed.tsv"
 
+    target_mhc_class = normalize_mhc_class(mhc_class) if mhc_class != "all" else None
+
     # Read and filter
-    records = []
+    records: List[Dict[str, Any]] = []
+    record_peptides: List[str] = []
+    fieldnames: List[str] = []
     seen = set() if deduplicate else None
 
     try:
@@ -384,6 +512,7 @@ def _process_dataset(
             delimiter = '\t' if '\t' in first_line else ','
 
             reader = csv.DictReader(f, delimiter=delimiter)
+            fieldnames = list(reader.fieldnames or [])
 
             for row in reader:
                 # Extract peptide (try multiple column names)
@@ -420,16 +549,16 @@ def _process_dataset(
                     if row_species and species.lower() not in row_species:
                         continue
 
-                # Filter by MHC class
-                if mhc_class != "all":
+                # Filter by MHC class using normalized class equality
+                if target_mhc_class is not None:
                     row_class = None
                     for col in ['mhc_class', 'MHC Class', 'mhc.class', 'Class']:
                         if col in row and row[col]:
                             row_class = row[col].strip()
                             break
-                    if row_class and row_class != mhc_class:
-                        # Also check for "class I" vs "I" format
-                        if mhc_class not in row_class:
+                    if row_class:
+                        norm_row_class = normalize_mhc_class(row_class)
+                        if norm_row_class != target_mhc_class:
                             continue
 
                 # Deduplicate if requested
@@ -446,18 +575,38 @@ def _process_dataset(
                     seen.add(key)
 
                 records.append(row)
+                record_peptides.append(peptide)
 
     except Exception as e:
         if verbose:
             print(f"    Error reading {input_file}: {e}")
         return 0
 
-    # Write filtered output
-    if records:
-        with open(output_file, 'w', newline='', encoding='utf-8') as f:
-            writer = csv.DictWriter(f, fieldnames=records[0].keys(), delimiter='\t')
-            writer.writeheader()
-            writer.writerows(records)
+    if not fieldnames and records:
+        fieldnames = list(records[0].keys())
+
+    # Write filtered output (always overwrite stale files even when 0 records match)
+    if split is not None:
+        split_labels, split_counts = _assign_splits(record_peptides, split)
+        if split_counts_out is not None:
+            split_counts_out.update(split_counts)
+        combined_fieldnames = list(fieldnames)
+        if combined_fieldnames and "split" not in combined_fieldnames:
+            combined_fieldnames.append("split")
+
+        by_split: Dict[str, List[Dict[str, Any]]] = {"train": [], "val": [], "test": []}
+        combined_rows: List[Dict[str, Any]] = []
+        for row, label in zip(records, split_labels):
+            by_split[label].append(row)
+            row_with_split = dict(row)
+            row_with_split["split"] = label
+            combined_rows.append(row_with_split)
+
+        _write_tsv(output_file, combined_fieldnames, combined_rows)
+        for split_name in ("train", "val", "test"):
+            _write_tsv(output_dir / f"{name}_{split_name}.tsv", fieldnames, by_split[split_name])
+    else:
+        _write_tsv(output_file, fieldnames, records)
 
     return len(records)
 
@@ -487,11 +636,24 @@ def cmd_data_dedup(args: Any) -> int:
         print(f"  Aggregation: {args.aggregate}")
         print()
 
+    prefer_recent = getattr(args, "prefer_recent", True)
+
     try:
         if args.type == "binding":
-            stats = deduplicate_binding_file(input_path, output_path, verbose=verbose)
+            stats = deduplicate_binding_file(
+                input_path,
+                output_path,
+                verbose=verbose,
+                aggregate_same_ref=args.aggregate,
+                prefer_recent=prefer_recent,
+            )
         else:  # tcell
-            stats = deduplicate_tcell_file(input_path, output_path, verbose=verbose)
+            stats = deduplicate_tcell_file(
+                input_path,
+                output_path,
+                verbose=verbose,
+                prefer_recent=prefer_recent,
+            )
 
         if verbose:
             print()

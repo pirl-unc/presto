@@ -376,6 +376,115 @@ class TestDeduplicateBindingFile:
                 peptides = {row['peptide'] for row in rows}
                 assert peptides == {'SIINFEKL', 'GILGFVFTL'}
 
+    def test_censored_same_direction_bounds_never_become_exact(self, tmp_path):
+        """Regression #167: same-direction bounds preserve their qualifier and bound semantics."""
+        input_csv = tmp_path / "bounds.csv"
+        output_tsv = tmp_path / "out.tsv"
+        input_csv.write_text(
+            "peptide,allele,value,pubmed_id\n"
+            "AAAAAAAA,fixture,>100,123\n"
+            "AAAAAAAA,fixture,>200,123\n"
+            "CCCCCCCC,fixture,<50,123\n"
+            "CCCCCCCC,fixture,<10,123\n",
+            encoding="utf-8",
+        )
+
+        deduplicate_binding_file(input_csv, output_tsv, verbose=False)
+        with open(output_tsv, encoding="utf-8") as f:
+            rows = {row["peptide"]: row for row in csv.DictReader(f, delimiter="\t")}
+
+        assert rows["AAAAAAAA"]["qualifier"] == ">"
+        assert float(rows["AAAAAAAA"]["value"]) == 200.0
+        assert rows["CCCCCCCC"]["qualifier"] == "<"
+        assert float(rows["CCCCCCCC"]["value"]) == 10.0
+
+    def test_censored_single_row_round_trip_preserves_qualifier(self, tmp_path):
+        """Regression #167: feeding dedup TSV output back into dedup preserves qualifier."""
+        input_csv = tmp_path / "single.csv"
+        pass1 = tmp_path / "pass1.tsv"
+        pass2 = tmp_path / "pass2.tsv"
+        input_csv.write_text(
+            "peptide,allele,value,pubmed_id\nAAAAAAAA,fixture,>100,123\nCCCCCCCC,fixture,<25,123\n",
+            encoding="utf-8",
+        )
+
+        deduplicate_binding_file(input_csv, pass1, verbose=False)
+        deduplicate_binding_file(pass1, pass2, verbose=False)
+
+        with open(pass2, encoding="utf-8") as f:
+            rows = {row["peptide"]: row for row in csv.DictReader(f, delimiter="\t")}
+
+        assert rows["AAAAAAAA"]["qualifier"] == ">"
+        assert float(rows["AAAAAAAA"]["value"]) == 100.0
+        assert rows["CCCCCCCC"]["qualifier"] == "<"
+        assert float(rows["CCCCCCCC"]["value"]) == 25.0
+
+    def test_conflicting_bounds_do_not_emit_exact(self):
+        """Regression #167: conflicting bounds without exact rows must remain bounded."""
+        ref = ReferenceInfo(pubmed_id="123")
+        records = [
+            AssayRecord(
+                peptide="AAAAAAAA",
+                mhc_allele="fixture",
+                value=100.0,
+                value_type="IC50",
+                qualifier=1,
+                reference=ref,
+            ),
+            AssayRecord(
+                peptide="AAAAAAAA",
+                mhc_allele="fixture",
+                value=50.0,
+                value_type="IC50",
+                qualifier=-1,
+                reference=ref,
+            ),
+        ]
+        for mode in ("median", "mean", "best"):
+            result = AssayDeduplicator(aggregate_same_ref=mode).deduplicate(records)
+            assert len(result) == 1
+            assert result[0].qualifier != 0
+
+    def test_preserves_mhc_class_and_species_metadata(self, tmp_path):
+        """Regression #168: supplied mhc_class and species survive deduplication and round-trip."""
+        input_csv = tmp_path / "mouse_ii.csv"
+        pass1 = tmp_path / "pass1.tsv"
+        pass2 = tmp_path / "pass2.tsv"
+        input_csv.write_text(
+            "peptide,allele,value,pubmed_id,mhc_class,species\nAAAAAAAA,fixture,10,123,II,mouse\n",
+            encoding="utf-8",
+        )
+
+        deduplicate_binding_file(input_csv, pass1, verbose=False)
+        deduplicate_binding_file(pass1, pass2, verbose=False)
+
+        for path in (pass1, pass2):
+            with open(path, encoding="utf-8") as f:
+                rows = list(csv.DictReader(f, delimiter="\t"))
+            assert len(rows) == 1
+            assert rows[0]["mhc_class"] == "II"
+            assert rows[0]["species"] == "mouse"
+
+    def test_aggregate_same_ref_modes(self, tmp_path):
+        """Regression #169: aggregate_same_ref distinguishes mean, median, and first."""
+        input_csv = tmp_path / "agg.csv"
+        input_csv.write_text(
+            "peptide,allele,value,pubmed_id\n"
+            "AAAAAAAA,fixture,10,123\n"
+            "AAAAAAAA,fixture,20,123\n"
+            "AAAAAAAA,fixture,90,123\n",
+            encoding="utf-8",
+        )
+
+        expected = {"mean": 40.0, "median": 20.0, "first": 10.0}
+        for mode, want in expected.items():
+            out_tsv = tmp_path / f"out_{mode}.tsv"
+            deduplicate_binding_file(input_csv, out_tsv, verbose=False, aggregate_same_ref=mode)
+            with open(out_tsv, encoding="utf-8") as f:
+                rows = list(csv.DictReader(f, delimiter="\t"))
+            assert len(rows) == 1
+            assert float(rows[0]["value"]) == want
+
 
 class TestDeduplicateTcellFile:
     """Tests for deduplicate_tcell_file function."""
@@ -404,6 +513,23 @@ class TestDeduplicateTcellFile:
                 rows = list(reader)
                 assert len(rows) == 1
                 assert rows[0]['response'] == '1'  # positive (2 pos vs 1 neg)
+
+    def test_deduplicate_tcell_preserves_mhc_class_and_species(self, tmp_path):
+        """Regression #168: T-cell dedup preserves supplied mhc_class and species."""
+        input_csv = tmp_path / "tcell_mouse_ii.csv"
+        output_tsv = tmp_path / "out.tsv"
+        input_csv.write_text(
+            "peptide,allele,response,pubmed_id,mhc_class,species\n"
+            "AAAAAAAA,fixture,positive,123,II,mouse\n",
+            encoding="utf-8",
+        )
+
+        deduplicate_tcell_file(input_csv, output_tsv, verbose=False)
+        with open(output_tsv, encoding="utf-8") as f:
+            rows = list(csv.DictReader(f, delimiter="\t"))
+        assert len(rows) == 1
+        assert rows[0]["mhc_class"] == "II"
+        assert rows[0]["species"] == "mouse"
 
 
 class TestNewDatasets:
