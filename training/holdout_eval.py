@@ -1125,3 +1125,86 @@ def write_holdout_artifacts(
     if split == "val" or not (out_path / "summary.json").exists():
         (out_path / "summary.json").write_text(rendered_summary)
     return payload
+
+
+def summarize_unambiguous_il_holdout(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    loss_type: str = "bce",
+) -> Dict[str, Any]:
+    """Evaluate ``I`` vs. ``L`` discrimination strictly on chemically unambiguous holdouts (#181).
+
+    Each row mapping expects ``peptide``, ``y_true``, ``y_pred`` and optional
+    ``assay_modality`` (default ``"ms"``), ``is_il_ambiguous_in_proteome``
+    (default ``False``), and ``n_proteome_il_candidates`` (default ``0``).
+
+    - Synthetic non-MS assays (``binding``, ``mhc_binding``, ``stability``,
+      ``mhc_stability``, ``kinetics``, ``tcell``, ``synthetic_assay``) are
+      always chemically unambiguous.
+    - MS rows are unambiguous iff ``not is_il_ambiguous_in_proteome`` and
+      ``n_proteome_il_candidates <= 1`` (i.e. ``|P_IL| = 1`` in the host
+      reference proteome, or no ``I``/``L`` residues).
+    - Ambiguous MS rows (``|P_IL| >= 2``) are excluded from the primary
+      unambiguous ``I/L`` metrics and reported separately under
+      ``ambiguous_ms_*`` for transparent auditing.
+    """
+    from presto.data.ms_equivalence import SYNTHETIC_ASSAY_MODALITIES, il_key
+
+    unambig_true: List[float] = []
+    unambig_pred: List[float] = []
+    il_only_true: List[float] = []
+    il_only_pred: List[float] = []
+    ambig_true: List[float] = []
+    ambig_pred: List[float] = []
+    unambig_il_keys: set[str] = set()
+    ambig_il_keys: set[str] = set()
+
+    for row in rows:
+        pep = str(row.get("peptide", "") or "").strip().upper()
+        modality = str(row.get("assay_modality", "ms") or "ms").strip().lower()
+        is_synth = modality in SYNTHETIC_ASSAY_MODALITIES
+        n_cands = int(row.get("n_proteome_il_candidates", 0) or 0)
+        is_ambig = (not is_synth) and (
+            bool(row.get("is_il_ambiguous_in_proteome", False)) or n_cands >= 2
+        )
+        y_t = float(row["y_true"])
+        y_p = float(row["y_pred"])
+        key = il_key(pep)
+        if is_ambig:
+            ambig_true.append(y_t)
+            ambig_pred.append(y_p)
+            if key:
+                ambig_il_keys.add(key)
+        else:
+            unambig_true.append(y_t)
+            unambig_pred.append(y_p)
+            if key:
+                unambig_il_keys.add(key)
+            if "I" in pep or "L" in pep:
+                il_only_true.append(y_t)
+                il_only_pred.append(y_p)
+
+    result: Dict[str, Any] = {
+        "n_total": len(rows),
+        "n_unambiguous": len(unambig_true),
+        "n_unambiguous_il_bearing": len(il_only_true),
+        "n_ambiguous_ms_excluded": len(ambig_true),
+        "n_unique_unambiguous_il_keys": len(unambig_il_keys),
+        "n_unique_ambiguous_il_keys": len(ambig_il_keys),
+    }
+    if unambig_true:
+        for name, value in metrics_for_loss_type(
+            loss_type, np.asarray(unambig_true), np.asarray(unambig_pred)
+        ).items():
+            result[f"unambiguous_{name}"] = value
+    if il_only_true:
+        for name, value in metrics_for_loss_type(
+            loss_type, np.asarray(il_only_true), np.asarray(il_only_pred)
+        ).items():
+            result[f"unambiguous_il_{name}"] = value
+    if ambig_true:
+        for name, value in metrics_for_loss_type(
+            loss_type, np.asarray(ambig_true), np.asarray(ambig_pred)
+        ).items():
+            result[f"ambiguous_ms_{name}"] = value
+    return result

@@ -96,6 +96,7 @@ from .loaders import (
     TCellRecord,
     TcrEvidenceRecord,
 )
+from .ms_equivalence import normalize_peptide_candidates
 
 # ---------------------------------------------------------------------------
 # The hitlist column contract
@@ -1299,6 +1300,28 @@ def load_records_from_hitlist(
                 species=_clean(row.get("host")) or None,
                 antigen_species=_clean(row.get("source_organism")) or None,
                 source=_clean(row.get("source")) or "hitlist",
+                peptide_candidates=normalize_peptide_candidates(row.get("peptide_candidates")),
+                is_il_ambiguous_in_proteome=bool(
+                    row.get("is_il_ambiguous_in_proteome")
+                    if row.get("is_il_ambiguous_in_proteome") is not None
+                    and row.get("is_il_ambiguous_in_proteome")
+                    == row.get("is_il_ambiguous_in_proteome")
+                    else False
+                ),
+                n_proteome_il_candidates=(
+                    int(row["n_proteome_il_candidates"])
+                    if row.get("n_proteome_il_candidates") is not None
+                    and row.get("n_proteome_il_candidates") == row.get("n_proteome_il_candidates")
+                    else 0
+                ),
+                ptm_disposition=_clean(row.get("ptm_disposition")) or "unknown",
+                deamidation_disposition=(
+                    _clean(row.get("deamidation_disposition")) or "not_applicable"
+                ),
+                ms1_resolution_tier=_clean(row.get("ms1_resolution_tier")) or "unknown",
+                prep_protocol=_clean(row.get("prep_protocol")) or "unknown",
+                search_mode=_clean(row.get("search_mode")) or "unknown",
+                wt_peptide=_clean(row.get("wt_peptide")),
                 **_mapping_fields(row),
                 **_lineage_fields(row),
             )

@@ -33,6 +33,7 @@ from torch.utils.data import Dataset, DataLoader, Sampler
 
 from .bulk_ms import BulkMSRecord
 from .label_provenance import bulk_target_provenance, record_target_provenance
+from .ms_equivalence import PeptideCandidate, il_key, normalize_peptide_candidates
 from .source_lineage import source_lineage_fields
 from .vocab import (
     cell_lineage_for,
@@ -495,6 +496,16 @@ class ElutionRecord:
     source_assay_method: str = ""
     source_evidence_kind: str = ""
     parent_assay_contexts: str = ""
+    # Hitlist #1037/#1038 MS equivalence-set, PTM disposition, and acquisition metadata.
+    peptide_candidates: Tuple[PeptideCandidate, ...] = ()
+    is_il_ambiguous_in_proteome: bool = False
+    n_proteome_il_candidates: int = 0
+    ptm_disposition: str = "unknown"
+    deamidation_disposition: str = "not_applicable"
+    ms1_resolution_tier: str = "unknown"
+    prep_protocol: str = "unknown"
+    search_mode: str = "unknown"
+    wt_peptide: str = ""
 
 
 @dataclass
@@ -2511,6 +2522,14 @@ class PrestoDataset(Dataset):
                     mil_mhc_b_list=mil_mhc_b_list,
                     mil_mhc_class_list=mil_mhc_class_list,
                     mil_species_list=mil_species_list,
+                    mil_peptide_candidates=list(
+                        normalize_peptide_candidates(getattr(rec, "peptide_candidates", ()))
+                    )
+                    or None,
+                    is_il_ambiguous_in_proteome=bool(
+                        getattr(rec, "is_il_ambiguous_in_proteome", False)
+                    ),
+                    n_proteome_il_candidates=int(getattr(rec, "n_proteome_il_candidates", 0) or 0),
                     species=rec.species,
                     species_of_origin=so,
                     foreignness_label=fl,
@@ -4851,12 +4870,23 @@ def write_mhc_fasta(sequences: Dict[str, str], path: str) -> None:
 generate_synthetic_tcr_data = generate_synthetic_tcell_data
 
 
+def _split_group_key(sample: Any, group_by: str) -> str:
+    peptide = str(getattr(sample, "peptide", "") or "").strip().upper()
+    if group_by == "peptide":
+        return peptide
+    if group_by == "il_key":
+        return il_key(peptide)
+    raise ValueError(f"Unsupported group_by {group_by!r}; expected 'peptide' or 'il_key'")
+
+
 def peptide_grouped_split_indices(
     dataset,
     val_fraction: float,
     seed: int,
+    *,
+    group_by: str = "peptide",
 ) -> Tuple[List[int], List[int]]:
-    """Split dataset indices so no peptide appears on both sides.
+    """Split dataset indices so no peptide (or ``il_key`` equivalence class) crosses splits.
 
     The unified trainer previously used ``torch.utils.data.random_split``, a
     seeded split over *rows*. Rows are not independent: the same peptide recurs
@@ -4868,13 +4898,15 @@ def peptide_grouped_split_indices(
     Grouping by peptide alone -- not peptide-and-source -- is deliberate. A
     peptide observed in both the MHC and shotgun corpora must land wholly on
     one side, or the model has seen it regardless of which branch it came from.
+    Passing ``group_by="il_key"`` further groups MS-isobaric ``I/L`` twins
+    together (aligned with Hitlist #1038 ``il_key_disjoint``).
 
     Falls back to a row split when the dataset has fewer than two distinct
-    peptides, which only happens in tiny fixtures.
+    groups, which only happens in tiny fixtures.
     """
     peptide_groups: Dict[str, List[int]] = defaultdict(list)
     for index in range(len(dataset)):
-        peptide = str(getattr(dataset[index], "peptide", "") or "").strip().upper()
+        peptide = _split_group_key(dataset[index], group_by)
         peptide_groups[peptide].append(index)
 
     total_rows = len(dataset)
@@ -4914,13 +4946,15 @@ def peptide_grouped_three_way_split_indices(
     val_fraction: float,
     test_fraction: float,
     seed: int,
+    *,
+    group_by: str = "peptide",
 ) -> Tuple[List[int], List[int], List[int]]:
-    """Peptide-disjoint train/validation/test indices.
+    """Peptide-disjoint (or ``il_key``-disjoint) train/validation/test indices.
 
     The two-way helper remains the source of truth when ``test_fraction`` is
     zero, preserving historical splits exactly. With a test split, test groups
-    are allocated first and validation groups second from one seeded peptide
-    ordering; at least one peptide group is reserved for training.
+    are allocated first and validation groups second from one seeded group
+    ordering; at least one group is reserved for training.
     """
     val_fraction = float(val_fraction)
     test_fraction = float(test_fraction)
@@ -4930,7 +4964,7 @@ def peptide_grouped_three_way_split_indices(
         # one-row validation split), and it is the source of truth for the
         # no-test case. Validating first turned a working command line into a
         # crash after the whole corpus had been loaded.
-        train, val = peptide_grouped_split_indices(dataset, val_fraction, seed)
+        train, val = peptide_grouped_split_indices(dataset, val_fraction, seed, group_by=group_by)
         return train, val, []
     if val_fraction <= 0.0 or test_fraction < 0.0:
         raise ValueError("val_fraction must be > 0 and test_fraction must be >= 0")
@@ -4939,7 +4973,7 @@ def peptide_grouped_three_way_split_indices(
 
     peptide_groups: Dict[str, List[int]] = defaultdict(list)
     for index in range(len(dataset)):
-        peptide = str(getattr(dataset[index], "peptide", "") or "").strip().upper()
+        peptide = _split_group_key(dataset[index], group_by)
         peptide_groups[peptide].append(index)
     if len(peptide_groups) < 3:
         raise ValueError(

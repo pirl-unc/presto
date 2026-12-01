@@ -2254,6 +2254,9 @@ def augment_elution_records_with_synthetic_negatives(
                 negs.append(allele)
                 negative_donors[(peptide, allele)] = rec
 
+    from presto.data.ms_equivalence import MSEquivalenceExclusionIndex
+
+    exclusion_index = MSEquivalenceExclusionIndex.from_elution_records(records)
     positive_pairs = {
         (rec.peptide.strip().upper(), allele)
         for rec in records
@@ -2352,7 +2355,9 @@ def augment_elution_records_with_synthetic_negatives(
         if not alleles:
             continue
 
-        if any((peptide.strip().upper(), allele) in positive_pairs for allele in alleles):
+        if any(
+            (peptide.strip().upper(), allele) in positive_pairs for allele in alleles
+        ) or exclusion_index.is_excluded(peptide, alleles=alleles, match_allele=True):
             n_rejected_known_positive += 1
             continue
 

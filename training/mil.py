@@ -34,7 +34,9 @@ def get_mil_channel(
         "flank_n_is_terminus": getattr(batch, f"{prefix}_flank_n_is_terminus", None),
         "flank_c_is_terminus": getattr(batch, f"{prefix}_flank_c_is_terminus", None),
         "instance_to_bag": getattr(batch, f"{prefix}_instance_to_bag", None),
+        "instance_peptide_group": getattr(batch, f"{prefix}_instance_peptide_group", None),
         "bag_label": getattr(batch, f"{prefix}_bag_label", None),
+        "bag_weight": getattr(batch, f"{prefix}_bag_weight", None),
         "bag_sample_ids": getattr(batch, f"{prefix}_bag_sample_ids", []),
         "bag_sample_indices": getattr(batch, f"{prefix}_bag_sample_indices", []),
         "tcell_context": getattr(batch, f"{prefix}_context", {}),
@@ -70,6 +72,7 @@ def slice_mil_channel(
         "flank_n_is_terminus",
         "flank_c_is_terminus",
         "instance_to_bag",
+        "instance_peptide_group",
         "machinery_idx",
     ):
         value = channel.get(key)
@@ -197,6 +200,7 @@ class MILTarget:
     mask: torch.Tensor
     selectors: Optional[torch.Tensor]
     instance_counts: torch.Tensor
+    weights: Optional[torch.Tensor] = None
 
     @property
     def support(self) -> int:
@@ -222,7 +226,13 @@ class MILPrediction:
         return -y * torch.log(p) - (1 - y) * torch.log(1 - p)
 
     def loss(self):
-        return self.losses[self.target.mask].mean()
+        masked_losses = self.losses[self.target.mask]
+        if self.target.weights is None:
+            return masked_losses.mean()
+        w = self.target.weights[self.target.mask].to(
+            device=masked_losses.device, dtype=masked_losses.dtype
+        )
+        return (masked_losses * w).sum() / w.sum().clamp_min(1e-8)
 
 
 def resolve_mil_targets(channel, specs) -> Dict[str, MILTarget]:
@@ -248,6 +258,11 @@ def resolve_mil_targets(channel, specs) -> Dict[str, MILTarget]:
     counts = torch.bincount(membership, minlength=n_bags)
     if bool((counts == 0).any()):
         raise ValueError("MIL bags must contain at least one instance")
+    bag_weight = channel.get("bag_weight")
+    if bag_weight is not None:
+        bag_weight = bag_weight.reshape(-1).float().to(labels.device)
+        if bag_weight.numel() != n_bags:
+            raise ValueError("Invalid MIL bag_weight length")
     targets = {}
     for spec in specs:
         selectors = None
@@ -273,7 +288,7 @@ def resolve_mil_targets(channel, specs) -> Dict[str, MILTarget]:
             if not torch.equal(selectors, maximum):
                 raise ValueError(f"Inconsistent {spec.selector_key} within a MIL bag")
             mask = selectors != 0
-        targets[spec.name] = MILTarget(spec, labels, mask, selectors, counts)
+        targets[spec.name] = MILTarget(spec, labels, mask, selectors, counts, weights=bag_weight)
     return targets
 
 
@@ -291,15 +306,79 @@ def mil_observation_slots(channel, *, source_rows: int) -> list[int]:
     return slots
 
 
+MIL_PEPTIDE_POOLING_MODES = ("logmeanexp", "noisy_or", "mean")
+
+
+def _pool_peptide_groups(
+    group_log_survival: torch.Tensor,
+    group_to_bag: torch.Tensor,
+    n_bags: int,
+    *,
+    peptide_pooling: str = "logmeanexp",
+    peptide_pool_temp: float = 1.0,
+) -> torch.Tensor:
+    """Pool per-(bag, candidate-peptide) allele Noisy-OR probabilities across peptides.
+
+    - ``logmeanexp`` (default): converts each candidate peptide's allele-pooled
+      probability to logit space and computes normalized
+      ``tau * log(mean_g exp(logit_g / tau))``. Collapses identically to allele
+      Noisy-OR when ``|P_i| == 1`` and has **zero bag-size inflation** when
+      ``|P_i| >= 2`` vs. singleton negative decoys.
+    - ``noisy_or``: ``1 - prod_g (1 - p_g)`` (exact flat Noisy-OR over ``P_i x A_i``).
+    - ``mean``: arithmetic mean of candidate peptide probabilities.
+    """
+    if peptide_pooling not in MIL_PEPTIDE_POOLING_MODES:
+        raise ValueError(
+            f"Unsupported peptide_pooling {peptide_pooling!r}; expected one of "
+            f"{MIL_PEPTIDE_POOLING_MODES}"
+        )
+    if peptide_pooling == "noisy_or":
+        bag_logs = group_log_survival.new_zeros(n_bags).index_add(
+            0, group_to_bag, group_log_survival
+        )
+        return -torch.expm1(bag_logs)
+
+    group_probs = (-torch.expm1(group_log_survival)).clamp(1e-7, 1.0 - 1e-7)
+    group_counts = torch.bincount(group_to_bag, minlength=n_bags).clamp_min(1).to(group_probs.dtype)
+    if peptide_pooling == "mean":
+        bag_sum = group_probs.new_zeros(n_bags).index_add(0, group_to_bag, group_probs)
+        return bag_sum / group_counts
+
+    tau = float(peptide_pool_temp)
+    if tau <= 0.0:
+        raise ValueError(f"peptide_pool_temp must be > 0, got {peptide_pool_temp!r}")
+    group_logits = torch.logit(group_probs) / tau
+    bag_max = torch.full(
+        (n_bags,), -float("inf"), device=group_logits.device, dtype=group_logits.dtype
+    )
+    bag_max.scatter_reduce_(0, group_to_bag, group_logits, reduce="amax", include_self=True)
+    shifted_exp = torch.exp(group_logits - bag_max[group_to_bag])
+    sum_exp = shifted_exp.new_zeros(n_bags).index_add(0, group_to_bag, shifted_exp)
+    mean_logit = tau * (bag_max + torch.log((sum_exp / group_counts).clamp_min(1e-30)))
+    return torch.sigmoid(mean_logit)
+
+
 def predict_mil_channel(
-    model, *, channel, targets, device, chunk_size=0
+    model,
+    *,
+    channel,
+    targets,
+    device,
+    chunk_size=0,
+    peptide_pooling: str = "logmeanexp",
+    peptide_pool_temp: float = 1.0,
 ) -> Dict[str, MILPrediction]:
     """Forward complete/capped channel and accumulate bag sufficient statistics.
 
     Only selected scalar predictions survive each forward. Float32 log-survival
     sums implement the same clamped Noisy-OR as the original dense bag loss,
-    without a bag-by-largest-bag matrix. Chunking is intended for model.eval();
-    dropout makes training forwards depend on chunk boundaries.
+    without a bag-by-largest-bag matrix. When ``channel["instance_peptide_group"]``
+    contains multiple candidate peptides within a bag (joint ``P_i x A_i`` MS
+    equivalence bags), allele probabilities are pooled via Noisy-OR within each
+    candidate peptide and then aggregated across candidate peptides via
+    ``peptide_pooling`` (default normalized ``logmeanexp``, avoiding bag-size
+    shortcuts relative to singleton decoys). Chunking is intended for
+    ``model.eval()``; dropout makes training forwards depend on chunk boundaries.
     """
     n_instances = channel["pep_tok"].shape[0]
     if not targets or not n_instances:
@@ -313,6 +392,27 @@ def predict_mil_channel(
     counts = torch.bincount(membership, minlength=n_bags)
     if counts.numel() != n_bags or bool((counts == 0).any()):
         raise ValueError("MIL prediction channel dropped a bag")
+
+    raw_pep_group = channel.get("instance_peptide_group")
+    use_peptide_groups = (
+        isinstance(raw_pep_group, torch.Tensor)
+        and raw_pep_group.numel() == n_instances
+        and bool((raw_pep_group > 0).any())
+    )
+    if use_peptide_groups:
+        pep_group = raw_pep_group.to(device=device, dtype=torch.long)
+        if bool((pep_group < 0).any()):
+            raise ValueError("MIL instance_peptide_group must be non-negative")
+        stride = int(pep_group.max().item()) + 1
+        pair_keys = membership * stride + pep_group
+        unique_keys, group_index = torch.unique(pair_keys, sorted=True, return_inverse=True)
+        n_groups = int(unique_keys.numel())
+        group_to_bag = torch.div(unique_keys, stride, rounding_mode="floor")
+    else:
+        group_index = None
+        n_groups = n_bags
+        group_to_bag = None
+
     log_survival, probability_sums = {}, {}
     available = None
     for start in range(0, n_instances, chunk_size):
@@ -324,6 +424,7 @@ def predict_mil_channel(
             model, channel=chunk, device=device, provenance=chunk.get("provenance")
         )
         bag_index = membership[keep]
+        accum_index = group_index[keep] if use_peptide_groups else bag_index
         present = set()
         for name, target in active.items():
             logits = outputs
@@ -344,7 +445,7 @@ def predict_mil_channel(
                 raise ValueError(f"MIL output {name} must have one selected logit per instance")
             probabilities = logits.reshape(-1).float().sigmoid()
             survival = torch.log1p(-probabilities.clamp(0, 1 - 1e-7))
-            logs = probabilities.new_zeros(n_bags).index_add(0, bag_index, survival)
+            logs = probabilities.new_zeros(n_groups).index_add(0, accum_index, survival)
             sums = probabilities.new_zeros(n_bags).index_add(0, bag_index, probabilities)
             log_survival[name] = log_survival.get(name, 0) + logs
             probability_sums[name] = probability_sums.get(name, 0) + sums
@@ -352,6 +453,23 @@ def predict_mil_channel(
             raise ValueError("MIL output availability changed between forward chunks")
         available = present
         del outputs
+
+    if use_peptide_groups:
+        return {
+            name: MILPrediction(
+                active[name],
+                _pool_peptide_groups(
+                    logs,
+                    group_to_bag,
+                    n_bags,
+                    peptide_pooling=peptide_pooling,
+                    peptide_pool_temp=peptide_pool_temp,
+                ),
+                probability_sums[name],
+                counts,
+            )
+            for name, logs in log_survival.items()
+        }
     return {
         name: MILPrediction(active[name], -torch.expm1(logs), probability_sums[name], counts)
         for name, logs in log_survival.items()
