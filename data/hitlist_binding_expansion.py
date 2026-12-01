@@ -120,8 +120,6 @@ def load_protected_identity_index(
     counts["sealed_identity_lines"] = n_emb
 
     for vf in val_jsonl_paths:
-        if not vf.exists():
-            continue
         nv = 0
         with vf.open(encoding="utf-8") as f:
             for line in f:
