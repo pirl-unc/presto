@@ -172,3 +172,27 @@ def test_evaluate_ms_ppv_suite_and_flatten():
     ]
     aff_1_9 = [r for r in rows if r["ranking_axis"] == "presto_aff_rank" and r["ratio"] == "1:9"][0]
     assert pres_1_9["ppv_at_10"] >= aff_1_9["ppv_at_10"]
+    assert pres_1_9["auc01"] is not None and 0.0 <= pres_1_9["auc01"] <= 1.0
+    assert pres_1_9["ppv_at_095_n_pos"] is not None
+    assert pres_1_9["ppv_at_095_n_pos"] >= aff_1_9["ppv_at_095_n_pos"]
+
+
+def test_partial_auroc_exact_perfect_and_random():
+    from presto.evaluation.ppv_benchmark import partial_auroc
+
+    # Perfect separation -> AUC0.1 == 1.0
+    y = np.array([1] * 20 + [0] * 200, dtype=np.int32)
+    s_perf = np.concatenate([np.ones(20), np.zeros(200)])
+    assert partial_auroc(y, s_perf, max_fpr=0.1) == pytest.approx(1.0)
+
+    # Constant (random tie) -> AUC0.1 == 0.05 (area of triangle FPR in [0, 0.1] / 0.1 = 0.05)
+    s_tie = np.zeros(220)
+    assert partial_auroc(y, s_tie, max_fpr=0.1) == pytest.approx(0.05)
+
+    # Top-0.1% metric populated when n >= 1000
+    y_big = np.array([1] * 10 + [0] * 9990, dtype=np.int32)
+    s_big = np.concatenate([np.linspace(10.0, 1.0, 10), np.zeros(9990)])
+    m = compute_ppv_metrics(y_big, s_big, ks=(10, 100))
+    assert m["ppv_at_top_01pct"] == pytest.approx(1.0)
+    assert m["ppv_at_095_n_pos"] == pytest.approx(1.0)
+    assert m["auc01"] == pytest.approx(1.0)

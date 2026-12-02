@@ -272,6 +272,59 @@ def tie_aware_ppv_at_k(
     return ppv, recall
 
 
+def partial_auroc(
+    labels: np.ndarray,
+    scores: np.ndarray,
+    *,
+    max_fpr: float = 0.1,
+    higher_is_better: bool = True,
+) -> float | None:
+    """Normalized partial AUROC for FPR <= `max_fpr` (NetMHCpan 4.1 `AUC0.1`, in `[0, 1]`)."""
+    y = np.asarray(labels, dtype=np.int32)
+    s = np.asarray(scores, dtype=np.float64)
+    n_pos = int(np.sum(y == 1))
+    n_neg = int(y.size) - n_pos
+    if n_pos == 0 or n_neg == 0 or max_fpr <= 0.0:
+        return None
+    order_s = s if higher_is_better else -s
+    order = np.argsort(-order_s, kind="mergesort")
+    sorted_s = order_s[order]
+    sorted_y = y[order].astype(np.float64)
+
+    # Collapse ties cleanly so ROC vertices match exact tie-averaged trapezoid rule
+    distinct_idx = np.where(np.diff(sorted_s))[0]
+    threshold_idxs = np.r_[distinct_idx, sorted_y.size - 1]
+    tps = np.cumsum(sorted_y)[threshold_idxs]
+    fps = (1 + threshold_idxs) - tps
+    tpr = np.r_[0.0, tps / float(n_pos)]
+    fpr = np.r_[0.0, fps / float(n_neg)]
+
+    if max_fpr >= 1.0:
+        return (
+            float(np.trapezoid(tpr, fpr)) if hasattr(np, "trapezoid") else float(np.trapz(tpr, fpr))
+        )
+
+    # Interpolate TPR at exact `max_fpr`
+    stop = int(np.searchsorted(fpr, max_fpr, side="right"))
+    if stop >= fpr.size:
+        area = (
+            float(np.trapezoid(tpr, fpr)) if hasattr(np, "trapezoid") else float(np.trapz(tpr, fpr))
+        )
+        return area / max_fpr
+    fpr_prev, fpr_next = fpr[stop - 1], fpr[stop]
+    tpr_prev, tpr_next = tpr[stop - 1], tpr[stop]
+    frac = (max_fpr - fpr_prev) / max(fpr_next - fpr_prev, 1e-12)
+    tpr_at_max = tpr_prev + frac * (tpr_next - tpr_prev)
+    fpr_sub = np.r_[fpr[:stop], max_fpr]
+    tpr_sub = np.r_[tpr[:stop], tpr_at_max]
+    area = (
+        float(np.trapezoid(tpr_sub, fpr_sub))
+        if hasattr(np, "trapezoid")
+        else float(np.trapz(tpr_sub, fpr_sub))
+    )
+    return float(np.clip(area / max_fpr, 0.0, 1.0))
+
+
 def compute_ppv_metrics(
     labels: Sequence[int | float] | np.ndarray,
     scores: Sequence[float] | np.ndarray,
@@ -279,7 +332,7 @@ def compute_ppv_metrics(
     ks: Sequence[int] = DEFAULT_KS,
     higher_is_better: bool = True,
 ) -> dict[str, Any]:
-    """Compute PPV@k, Recall@k, Enrichment@k, PPV@N_pos, AUPRC, and AUROC."""
+    """Compute NetMHCpan/MHCflurry-comparable PPV@N_pos, PPV@0.95*N_pos, AUC0.1, and PPV@k."""
     y = np.asarray(labels, dtype=np.int32)
     s = np.asarray(scores, dtype=np.float64)
     finite = np.isfinite(s) & np.isfinite(y)
@@ -302,12 +355,28 @@ def compute_ppv_metrics(
     rank_s = s if higher_is_better else -s
     roc_val = auroc(y.astype(np.float64), rank_s)
     prc_val = auprc(y.astype(np.float64), rank_s)
+    auc01_val = partial_auroc(y, s, max_fpr=0.1, higher_is_better=higher_is_better)
     out["auroc"] = round(float(roc_val), 4) if roc_val is not None else None
+    out["auc01"] = round(float(auc01_val), 4) if auc01_val is not None else None
     out["auprc"] = round(float(prc_val), 4) if prc_val is not None else None
 
+    # MHCflurry 2.0 / HLAthena canonical metric: PPV@N_pos
     ppv_npos, rec_npos = tie_aware_ppv_at_k(y, s, n_pos, higher_is_better=higher_is_better)
     out["ppv_at_n_pos"] = round(ppv_npos, 4)
     out["recall_at_n_pos"] = round(rec_npos, 4)
+
+    # NetMHCpan 4.1 / NetMHCIIpan 4.3 canonical metric: PPV@floor(0.95 * N_pos)
+    k_095 = max(1, int(math.floor(0.95 * n_pos)))
+    ppv_095, _ = tie_aware_ppv_at_k(y, s, k_095, higher_is_better=higher_is_better)
+    out["ppv_at_095_n_pos"] = round(ppv_095, 4)
+
+    # HLAthena / Sarkizova top-0.1% proteome PPV (when pool size >= 1000)
+    if n >= 1000:
+        k_01pct = max(1, int(math.floor(0.001 * n)))
+        ppv_01pct, _ = tie_aware_ppv_at_k(y, s, k_01pct, higher_is_better=higher_is_better)
+        out["ppv_at_top_01pct"] = round(ppv_01pct, 4)
+    else:
+        out["ppv_at_top_01pct"] = None
 
     for k in ks:
         if k > n:
@@ -427,8 +496,11 @@ def evaluate_at_decoy_ratios(
         }
         numeric_keys = [
             "auroc",
+            "auc01",
             "auprc",
             "ppv_at_n_pos",
+            "ppv_at_095_n_pos",
+            "ppv_at_top_01pct",
             "recall_at_n_pos",
             *[f"ppv_at_{k}" for k in ks],
             *[f"recall_at_{k}" for k in ks],
@@ -517,8 +589,11 @@ def flatten_ppv_suite_rows(
                     "n_neg": metrics.get("n_neg"),
                     "prevalence": metrics.get("prevalence"),
                     "auroc": metrics.get("auroc"),
+                    "auc01": metrics.get("auc01"),
                     "auprc": metrics.get("auprc"),
                     "ppv_at_n_pos": metrics.get("ppv_at_n_pos"),
+                    "ppv_at_095_n_pos": metrics.get("ppv_at_095_n_pos"),
+                    "ppv_at_top_01pct": metrics.get("ppv_at_top_01pct"),
                 }
                 for k in ks:
                     row[f"ppv_at_{k}"] = metrics.get(f"ppv_at_{k}")
@@ -539,6 +614,7 @@ __all__ = [
     "flatten_ppv_suite_rows",
     "il_key",
     "iter_fasta_proteins",
+    "partial_auroc",
     "sample_proteome_decoys",
     "tie_aware_ppv_at_k",
 ]
