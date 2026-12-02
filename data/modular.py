@@ -307,8 +307,13 @@ class Context:
     ordinal_overrides: dict[str, OrdinalValue] = field(default_factory=dict)
     preparation: dict[str, float] = field(default_factory=dict)
     preparation_units: dict[str, str] = field(default_factory=dict)
+    ms_assay: dict[str, str] = field(default_factory=dict)
 
     def validate(self, max_length: int = 512) -> None:
+        if self.ms_assay:
+            from ..models.ms_assay import validate_ms_assay_context
+
+            validate_ms_assay_context(self.ms_assay)
         for values in (self.ordinal_values, self.ordinal_overrides):
             if any(
                 not isinstance(name, str) or not name.strip() or not isinstance(value, OrdinalValue)
@@ -467,6 +472,8 @@ class Observation:
             del data["tcell_intensity"]
         if not self.context.candidate_junctions:
             del data["context"]["candidate_junctions"]
+        if not self.context.ms_assay:
+            del data["context"]["ms_assay"]
         return data
 
     @classmethod

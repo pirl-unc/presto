@@ -57,7 +57,13 @@ from .imgt_groove import (
 from .modular_support import feature_inputs, feature_layout
 from .modular_dependencies import frozen_output, staged_elution_parameters
 from ..data.assay_measurement import AssayTrack, observation_track, observation_method
-from .assay_measurement import AFFINITY_ENDPOINTS, TRACKED_ENDPOINTS, AssayMeasurementLayer
+from .assay_measurement import (
+    AFFINITY_ENDPOINTS,
+    ASSAY_HEAD_MODES,
+    TRACKED_ENDPOINTS,
+    AssayMeasurementLayer,
+)
+from .ms_assay import MSAssayLayer
 from ..data.tcell_assay import TCellTrack
 from .tcell_assay import (
     TCellAssayLayer,
@@ -147,6 +153,11 @@ class PrestoConfig:
     shared_processing_v2: bool = False
     candidate_junction_mode: str = "masked"
     candidate_junction_temp: float = 1.0
+    # Opt-in parameterized MS assay layer (#185) and calibrated monotone affinity head (#186).
+    ms_assay_layer: bool = False
+    assay_head_mode: str = "nonlinear"
+    direct_dg_polarity_aligned: bool = False
+    elution_affinity_grad_scale: float | None = None
     # Output-side APM state bottleneck (0 = off; omitted from to_dict, contracts unchanged).
     state_bottleneck: int = 0
     state_mode: str = "structured"
@@ -168,6 +179,22 @@ class PrestoConfig:
             raise ValueError("query_anchor_embedding must be boolean")
         if type(self.groove_pocket_pool) is not bool:
             raise ValueError("groove_pocket_pool must be boolean")
+        if type(self.ms_assay_layer) is not bool:
+            raise ValueError("ms_assay_layer must be boolean")
+        if self.assay_head_mode not in ASSAY_HEAD_MODES:
+            raise ValueError(
+                f"assay_head_mode must be one of {ASSAY_HEAD_MODES}; got {self.assay_head_mode!r}"
+            )
+        if type(self.direct_dg_polarity_aligned) is not bool:
+            raise ValueError("direct_dg_polarity_aligned must be boolean")
+        if self.elution_affinity_grad_scale is not None:
+            if (
+                isinstance(self.elution_affinity_grad_scale, bool)
+                or not isinstance(self.elution_affinity_grad_scale, (int, float))
+                or not math.isfinite(self.elution_affinity_grad_scale)
+                or not (0.0 <= float(self.elution_affinity_grad_scale) <= 1.0)
+            ):
+                raise ValueError("elution_affinity_grad_scale must be in [0.0, 1.0] or None")
         if type(self.interaction_cooperativity) is not bool:
             raise ValueError("interaction_cooperativity must be boolean")
         if self.interaction_cooperativity and self.interaction_mode not in (
@@ -503,6 +530,14 @@ class PrestoConfig:
         if self.candidate_junction_mode == "masked":
             del data["candidate_junction_mode"]
             del data["candidate_junction_temp"]
+        if not self.ms_assay_layer:
+            del data["ms_assay_layer"]
+        if self.assay_head_mode == "nonlinear":
+            del data["assay_head_mode"]
+        if not self.direct_dg_polarity_aligned:
+            del data["direct_dg_polarity_aligned"]
+        if self.elution_affinity_grad_scale is None:
+            del data["elution_affinity_grad_scale"]
         if not self.elution_junction_processing:
             del data["elution_junction_processing"]
         if not self.elution_pathway_conditioning:
@@ -866,6 +901,8 @@ class Presto(nn.Module):
             )
         if self.has_ms:
             self.ms_fusion = self._fusion(config.d_model + 2 * len(config.acquisition_features))
+            if config.ms_assay_layer:
+                self.ms_assay = MSAssayLayer()
         binary_parts = {
             part
             for name in config.endpoints
@@ -910,7 +947,12 @@ class Presto(nn.Module):
         if self.assay_endpoints:
             with torch.random.fork_rng(devices=[]):
                 self.assay_layer = AssayMeasurementLayer(
-                    config.d_model, self.assay_endpoints, config.assay_tracks
+                    config.d_model,
+                    self.assay_endpoints,
+                    config.assay_tracks,
+                    head_mode=config.assay_head_mode,
+                    direct_dg_polarity_aligned=config.direct_dg_polarity_aligned,
+                    allele_width=config.d_model,
                 )
             if config.direct_pocket_bilinear:
                 with torch.random.fork_rng(devices=[]):
@@ -1848,6 +1890,17 @@ class Presto(nn.Module):
         hidden = self.elution_processing[0](features) + self.elution_pathway(pathway)
         return self.elution_processing[2](self.elution_processing[1](hidden)).squeeze(-1)
 
+    def _apply_elution_affinity_grad_scale(self, affinity: torch.Tensor) -> torch.Tensor:
+        scale = self.config.elution_affinity_grad_scale
+        if scale is None:
+            return affinity.detach() if self.config.elution_detach_affinity else affinity
+        s = float(scale)
+        if s <= 0.0:
+            return affinity.detach()
+        if s >= 1.0:
+            return affinity
+        return s * affinity + (1.0 - s) * affinity.detach()
+
     def _staged_elution(
         self,
         hidden,
@@ -1868,8 +1921,8 @@ class Presto(nn.Module):
             if precomputed_affinity is not None
             else self.assay_layer.score(hidden, affinity_endpoint)
         )
-        if precomputed_affinity is None and self.config.elution_detach_affinity:
-            affinity = affinity.detach()
+        if precomputed_affinity is None:
+            affinity = self._apply_elution_affinity_grad_scale(affinity)
         pooled, attention = self._pool_model_registers(
             affinity, endpoint_spec(affinity_endpoint).register_direction
         )
@@ -2158,9 +2211,12 @@ class Presto(nn.Module):
                     aff_ep = self.config.elution_affinity_endpoint
                     precomputed_affinity = self.assay_layer.score(hidden, aff_ep)
                     if direct_dg is not None:
-                        precomputed_affinity = precomputed_affinity + direct_dg
-                    if self.config.elution_detach_affinity:
-                        precomputed_affinity = precomputed_affinity.detach()
+                        precomputed_affinity = (
+                            precomputed_affinity + self.assay_layer.signed_scale(aff_ep) * direct_dg
+                        )
+                    precomputed_affinity = self._apply_elution_affinity_grad_scale(
+                        precomputed_affinity
+                    )
 
                 junc_attn_weights = None
                 if junction_variants and len(junction_variants) > 1:
@@ -2490,15 +2546,27 @@ class Presto(nn.Module):
                         tcell_panel[key].append(weight * positivity)
                         tcell_intensity_panel[key].append(weight * ordinal)
             else:
+                allele_repr = (
+                    0.5 * (encoded[mhc.groove1] + encoded[mhc.groove2])
+                    if (
+                        row.endpoint in self.assay_endpoints
+                        and self.config.assay_head_mode == "monotone_calibrated"
+                    )
+                    else None
+                )
                 scores = (
                     self._component_score(row.endpoint, "cellular", hidden)
                     if "cellular" in spec.parts
-                    else self.assay_layer.score(hidden, row.endpoint)
+                    else self.assay_layer.score(
+                        hidden,
+                        row.endpoint,
+                        direct_dg=direct_dg,
+                        allele_repr=allele_repr,
+                        peptide=row.peptide,
+                    )
                     if row.endpoint in self.assay_endpoints
                     else self.heads[row.endpoint](hidden).squeeze(-1)
                 )
-                if row.endpoint in self.assay_endpoints and direct_dg is not None:
-                    scores = scores + direct_dg
                 cls_off_key = f"{row.endpoint}__{mhc_class}"
                 if (
                     row.endpoint in self.assay_endpoints
@@ -2510,6 +2578,11 @@ class Presto(nn.Module):
             if not tcell_panel or selected_tcell is not None:
                 pooled.append(weight * value)
             if panel:
+                allele_repr_panel = (
+                    0.5 * (encoded[mhc.groove1] + encoded[mhc.groove2])
+                    if self.config.assay_head_mode == "monotone_calibrated"
+                    else None
+                )
                 cls_off_key = f"{row.endpoint}__{mhc_class}"
                 cls_off = (
                     self.assay_class_offset[cls_off_key]
@@ -2519,9 +2592,13 @@ class Presto(nn.Module):
                     )
                     else None
                 )
-                for key, assay_scores in self.assay_layer(hidden, row.endpoint).items():
-                    if direct_dg is not None:
-                        assay_scores = assay_scores + direct_dg
+                for key, assay_scores in self.assay_layer(
+                    hidden,
+                    row.endpoint,
+                    direct_dg=direct_dg,
+                    allele_repr=allele_repr_panel,
+                    peptide=row.peptide,
+                ).items():
                     if cls_off is not None:
                         assay_scores = assay_scores + cls_off
                     track_value, _ = self._pool_model_registers(
@@ -2640,9 +2717,17 @@ class Presto(nn.Module):
                         ),
                     ]
                 )
-                output.components["ms_response"] = self._component_score(
+                ms_val = self._component_score(
                     row.endpoint, "ms_response", self.ms_fusion(ms_features)
                 )
+                if self.config.ms_assay_layer and hasattr(self, "ms_assay"):
+                    ms_val = ms_val + self.ms_assay(
+                        row.peptide,
+                        row.context.ms_assay,
+                        device=ms_val.device,
+                        dtype=ms_val.dtype,
+                    )
+                output.components["ms_response"] = ms_val
             if route in ("bulk", "digest"):
                 enzyme = row.context.enzyme
                 if enzyme is not None and enzyme not in self.config.enzymes:
