@@ -206,6 +206,12 @@ class MILTarget:
     def support(self) -> int:
         return int(self.mask.sum().item())
 
+    @property
+    def weight_sum(self) -> float:
+        if self.weights is None:
+            return float(self.support)
+        return float(self.weights[self.mask].sum().item())
+
 
 @dataclass(frozen=True)
 class MILPrediction:

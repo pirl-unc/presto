@@ -268,6 +268,8 @@ class PrestoSample:
     # Optional Hitlist #1038 host-mapped candidate peptide set for joint
     # (candidate peptide x candidate allele) elution MIL supervision.
     mil_peptide_candidates: Optional[List[Any]] = None
+    mil_bag_weight: float = 1.0
+    mil_include_deamidation_wt: bool = False
     is_il_ambiguous_in_proteome: bool = False
     n_proteome_il_candidates: int = 0
     use_tcell_pathway_mil: bool = False
@@ -817,6 +819,7 @@ class PrestoCollator:
         instance_to_bag: List[int],
         bag_labels: List[float],
         bag_sample_ids: List[str],
+        bag_weights: Optional[List[float]] = None,
         instance_peptide_group: Optional[List[int]] = None,
         apm_perturbations: Optional[List[Optional[str]]] = None,
         stimuli: Optional[List[Optional[str]]] = None,
@@ -838,6 +841,7 @@ class PrestoCollator:
             "instance_to_bag": None,
             "instance_peptide_group": None,
             "bag_label": None,
+            "bag_weight": None,
             "bag_sample_ids": bag_sample_ids,
         }
         if not peptides:
@@ -944,6 +948,11 @@ class PrestoCollator:
             bag_labels,
             dtype=torch.float32,
         )
+        if bag_weights is not None and len(bag_weights) == len(bag_labels):
+            outputs["bag_weight"] = torch.tensor(
+                bag_weights,
+                dtype=torch.float32,
+            )
         return outputs
 
     @staticmethod
@@ -1820,6 +1829,7 @@ class PrestoCollator:
         mil_instance_to_bag: List[int] = []
         mil_instance_peptide_group: List[int] = []
         mil_bag_labels: List[float] = []
+        mil_bag_weights: List[float] = []
         mil_bag_sample_ids: List[str] = []
         mil_bag_sample_indices: List[int] = []
         tcell_mil_peptides: List[str] = []
@@ -1881,10 +1891,14 @@ class PrestoCollator:
             )
 
             grouped_indices = self._split_indices_by_mhc_class(mhc_class_list)
-            peptide_candidates = select_mil_peptide_candidates(sample.mil_peptide_candidates)
+            peptide_candidates = select_mil_peptide_candidates(
+                sample.mil_peptide_candidates,
+                include_deamidation_wt=bool(getattr(sample, "mil_include_deamidation_wt", False)),
+            )
             for class_label, indices in grouped_indices:
                 bag_index = len(mil_bag_labels)
                 mil_bag_labels.append(float(sample.elution_label))
+                mil_bag_weights.append(float(getattr(sample, "mil_bag_weight", 1.0)))
                 bag_sample_id = sample.sample_id
                 if len(grouped_indices) > 1 and class_label:
                     bag_sample_id = f"{sample.sample_id}:{class_label}"
@@ -2021,6 +2035,7 @@ class PrestoCollator:
             instance_to_bag=mil_instance_to_bag,
             instance_peptide_group=mil_instance_peptide_group,
             bag_labels=mil_bag_labels,
+            bag_weights=mil_bag_weights,
             bag_sample_ids=mil_bag_sample_ids,
         )
         tcell_mil_tensors = self._materialize_mil_tensors(
@@ -2135,6 +2150,12 @@ class PrestoCollator:
                 "mapping_is_canonical_transcript": [
                     s.mapping_is_canonical_transcript for s in samples
                 ],
+                "is_il_ambiguous_in_proteome": [
+                    bool(getattr(s, "is_il_ambiguous_in_proteome", False)) for s in samples
+                ],
+                "n_proteome_il_candidates": [
+                    int(getattr(s, "n_proteome_il_candidates", 0) or 0) for s in samples
+                ],
             },
             targets=targets,
             raw_targets=raw_targets,
@@ -2157,6 +2178,7 @@ class PrestoCollator:
             mil_instance_to_bag=mil_tensors["instance_to_bag"],
             mil_instance_peptide_group=mil_tensors["instance_peptide_group"],
             mil_bag_label=mil_tensors["bag_label"],
+            mil_bag_weight=mil_tensors["bag_weight"],
             mil_bag_sample_ids=mil_tensors["bag_sample_ids"],
             mil_bag_sample_indices=mil_bag_sample_indices,
             mil_provenance=mil_tensors.get("provenance", {}),

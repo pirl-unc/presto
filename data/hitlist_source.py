@@ -215,6 +215,23 @@ MS_COLUMNS: Tuple[str, ...] = SHARED_COLUMNS + (
     "sample_label",
 )
 
+#: Optional Hitlist >=2.59 / >=2.60 (#1037 / #1038) MS candidate-set, PTM
+#: disposition, and acquisition metadata columns. Requested opportunistically
+#: from both live Hitlist exports and frozen bundles (where projection
+#: intersects with available columns) without breaking older <2.59 schemas.
+OPTIONAL_MS_EQUIVALENCE_COLUMNS: Tuple[str, ...] = (
+    "candidates",
+    "peptide_candidates",
+    "is_il_ambiguous_in_proteome",
+    "n_proteome_il_candidates",
+    "ptm_disposition",
+    "deamidation_disposition",
+    "ms1_resolution_tier",
+    "prep_protocol",
+    "search_mode",
+    "wt_peptide",
+)
+
 #: Columns hitlist populates only under `map_source_proteins=True`, by joining
 #: `peptide_mappings.parquet`.
 #:
@@ -472,6 +489,18 @@ def training_columns(evidence: str, *, include_flanks: bool) -> List[str]:
     if include_flanks:
         return list(columns)
     return [c for c in columns if c not in PROTEIN_MAPPING_COLUMNS]
+
+
+def requested_training_columns(evidence: str, *, include_flanks: bool) -> List[str]:
+    """Columns requested from Hitlist (mandatory contract + optional MS #1038 fields)."""
+    cols = training_columns(evidence, include_flanks=include_flanks)
+    if evidence == "ms":
+        seen = set(cols)
+        for col in OPTIONAL_MS_EQUIVALENCE_COLUMNS:
+            if col not in seen:
+                cols.append(col)
+                seen.add(col)
+    return cols
 
 
 def assert_columns_present(frame, evidence: str, *, include_flanks: bool) -> None:
@@ -1081,7 +1110,7 @@ def load_records_from_hitlist(
         )
         ms_frame = generate_training_table(
             include_evidence="ms",
-            columns=training_columns("ms", include_flanks=include_flanks),
+            columns=requested_training_columns("ms", include_flanks=include_flanks),
             **shared_filters,
         )
     assert_columns_present(binding_frame, "binding", include_flanks=include_flanks)
@@ -1276,6 +1305,32 @@ def load_records_from_hitlist(
             unmapped_conditions[condition_category] = (
                 unmapped_conditions.get(condition_category, 0) + 1
             )
+        raw_cands = normalize_peptide_candidates(row.get("peptide_candidates"))
+        if not raw_cands:
+            raw_cands = normalize_peptide_candidates(row.get("candidates"))
+        raw_is_ambig = row.get("is_il_ambiguous_in_proteome")
+        if (
+            raw_is_ambig is None
+            or type(raw_is_ambig).__name__ == "NAType"
+            or raw_is_ambig != raw_is_ambig
+        ):
+            is_il_ambig = False
+        elif isinstance(raw_is_ambig, str):
+            is_il_ambig = raw_is_ambig.strip().lower() in {"1", "true", "yes"}
+        else:
+            is_il_ambig = bool(raw_is_ambig)
+        raw_n_cands = row.get("n_proteome_il_candidates")
+        n_proteome_cands = 0
+        if (
+            raw_n_cands is not None
+            and type(raw_n_cands).__name__ != "NAType"
+            and raw_n_cands == raw_n_cands
+            and str(raw_n_cands).strip() != ""
+        ):
+            try:
+                n_proteome_cands = int(raw_n_cands)
+            except (TypeError, ValueError):
+                n_proteome_cands = 0
         sampled["elution"].append(
             ElutionRecord(
                 peptide=peptide,
@@ -1300,20 +1355,9 @@ def load_records_from_hitlist(
                 species=_clean(row.get("host")) or None,
                 antigen_species=_clean(row.get("source_organism")) or None,
                 source=_clean(row.get("source")) or "hitlist",
-                peptide_candidates=normalize_peptide_candidates(row.get("peptide_candidates")),
-                is_il_ambiguous_in_proteome=bool(
-                    row.get("is_il_ambiguous_in_proteome")
-                    if row.get("is_il_ambiguous_in_proteome") is not None
-                    and row.get("is_il_ambiguous_in_proteome")
-                    == row.get("is_il_ambiguous_in_proteome")
-                    else False
-                ),
-                n_proteome_il_candidates=(
-                    int(row["n_proteome_il_candidates"])
-                    if row.get("n_proteome_il_candidates") is not None
-                    and row.get("n_proteome_il_candidates") == row.get("n_proteome_il_candidates")
-                    else 0
-                ),
+                peptide_candidates=raw_cands,
+                is_il_ambiguous_in_proteome=is_il_ambig,
+                n_proteome_il_candidates=n_proteome_cands,
                 ptm_disposition=_clean(row.get("ptm_disposition")) or "unknown",
                 deamidation_disposition=(
                     _clean(row.get("deamidation_disposition")) or "not_applicable"
@@ -1508,11 +1552,13 @@ __all__ = [
     "SHARED_COLUMNS",
     "BINDING_COLUMNS",
     "MS_COLUMNS",
+    "OPTIONAL_MS_EQUIVALENCE_COLUMNS",
     "PROTEIN_MAPPING_COLUMNS",
     "COLUMNS_BY_EVIDENCE",
     "MAPPING_CATEGORIES",
     "UNRESOLVED_MAPPING_CATEGORIES",
     "training_columns",
+    "requested_training_columns",
     "assert_columns_present",
     "normalize_ingested_peptide",
     "load_records_from_hitlist",

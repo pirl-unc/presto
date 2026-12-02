@@ -22,6 +22,7 @@ and #1038 (v2.60.0 ``hitlist.ms_equivalence`` and ``hitlist.peptide_modification
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any, Iterable, Mapping, Optional, Sequence, Tuple
 
 #: Canonical Hitlist #1038 candidate-set match kinds.
@@ -172,8 +173,28 @@ class PeptideCandidate:
         """Construct from a ``hitlist.ms_equivalence.resolve_ms_peptide_candidates`` dict."""
         if isinstance(raw, cls):
             return raw
-        flank_n = str(raw.get("flank_n", raw.get("n_flank", "")) or "").strip().upper()
-        flank_c = str(raw.get("flank_c", raw.get("c_flank", "")) or "").strip().upper()
+
+        def _text(value: Any, default: str = "") -> str:
+            if value is None:
+                return default
+            if isinstance(value, float) and math.isnan(value):
+                return default
+            try:
+                if value != value:
+                    return default
+            except Exception:
+                pass
+            text = str(value).strip()
+            return text if text else default
+
+        raw_flank_n = raw.get("flank_n")
+        if raw_flank_n is None or raw_flank_n != raw_flank_n:
+            raw_flank_n = raw.get("n_flank")
+        raw_flank_c = raw.get("flank_c")
+        if raw_flank_c is None or raw_flank_c != raw_flank_c:
+            raw_flank_c = raw.get("c_flank")
+        flank_n = _text(raw_flank_n).upper()
+        flank_c = _text(raw_flank_c).upper()
         pos_raw = raw.get("position", -1)
         try:
             position = -1 if pos_raw is None or pos_raw != pos_raw else int(pos_raw)
@@ -181,23 +202,72 @@ class PeptideCandidate:
             position = -1
         mapped = position >= 0
         n_term = raw.get("flank_n_is_terminus")
-        if n_term is None:
+        if n_term is None or (isinstance(n_term, float) and math.isnan(n_term)):
             n_term = bool(mapped and len(flank_n) < int(flank_width))
         c_term = raw.get("flank_c_is_terminus")
-        if c_term is None:
+        if c_term is None or (isinstance(c_term, float) and math.isnan(c_term)):
             c_term = bool(mapped and len(flank_c) < int(flank_width))
         return cls(
-            peptide=str(raw.get("peptide", "") or ""),
+            peptide=_text(raw.get("peptide")),
             flank_n=flank_n,
             flank_c=flank_c,
             flank_n_is_terminus=bool(n_term),
             flank_c_is_terminus=bool(c_term),
-            match_kind=str(raw.get("match_kind", "exact") or "exact"),
-            gene_id=str(raw.get("gene_id", "") or ""),
-            gene_name=str(raw.get("gene_name", "") or ""),
-            protein_id=str(raw.get("protein_id", "") or ""),
+            match_kind=_text(raw.get("match_kind"), "exact"),
+            gene_id=_text(raw.get("gene_id")),
+            gene_name=_text(raw.get("gene_name")),
+            protein_id=_text(raw.get("protein_id")),
             position=position,
         )
+
+
+def _coerce_candidate_sequence(raw_candidates: Any) -> Optional[list[Any]]:
+    """Coerce list / tuple / Arrow / numpy / JSON candidate payloads without array truthiness."""
+    if raw_candidates is None:
+        return None
+    if isinstance(raw_candidates, float):
+        if math.isnan(raw_candidates):
+            return None
+        raise TypeError(f"Expected candidate sequence, got float ({raw_candidates!r})")
+    if isinstance(raw_candidates, (bytes, bytearray)):
+        raw_candidates = raw_candidates.decode("utf-8")
+    if isinstance(raw_candidates, str):
+        text = raw_candidates.strip()
+        if not text:
+            return []
+        import json
+
+        parsed = json.loads(text)
+        if parsed is None:
+            return []
+        if not isinstance(parsed, list):
+            raise TypeError(f"Expected JSON list of candidates, got {type(parsed).__name__}")
+        return parsed
+    # PyArrow scalars / arrays expose as_py() / to_pylist(); numpy arrays expose tolist().
+    if hasattr(raw_candidates, "as_py"):
+        raw_candidates = raw_candidates.as_py()
+        if raw_candidates is None:
+            return None
+    elif hasattr(raw_candidates, "to_pylist"):
+        raw_candidates = raw_candidates.to_pylist()
+    elif hasattr(raw_candidates, "tolist") and not isinstance(raw_candidates, (list, tuple)):
+        raw_candidates = raw_candidates.tolist()
+        if raw_candidates is None:
+            return None
+    # Handle pandas.NA or scalar NaN safely without triggering array __bool__.
+    if isinstance(raw_candidates, (list, tuple)):
+        return list(raw_candidates)
+    if isinstance(raw_candidates, Mapping):
+        raise TypeError("Expected sequence of candidates, got mapping")
+    try:
+        if raw_candidates != raw_candidates:
+            return None
+    except Exception:
+        pass
+    # pandas.NA is a singleton whose bool() raises TypeError.
+    if type(raw_candidates).__name__ == "NAType":
+        return None
+    return list(raw_candidates)
 
 
 def normalize_peptide_candidates(
@@ -205,16 +275,24 @@ def normalize_peptide_candidates(
     *,
     flank_width: int = HITLIST_DEFAULT_FLANK_WIDTH,
 ) -> Tuple[PeptideCandidate, ...]:
-    """Coerce a sequence of dicts or :class:`PeptideCandidate` objects to a tuple."""
-    if not raw_candidates:
+    """Coerce a sequence, Arrow/numpy list, or JSON string of candidates to a tuple."""
+    items = _coerce_candidate_sequence(raw_candidates)
+    if items is None or len(items) == 0:
         return ()
     out: list[PeptideCandidate] = []
-    for item in raw_candidates:
+    for item in items:
+        if item is None:
+            continue
+        if hasattr(item, "as_py"):
+            item = item.as_py()
+            if item is None:
+                continue
         if isinstance(item, PeptideCandidate):
             out.append(item)
         elif isinstance(item, Mapping):
-            pep = str(item.get("peptide", "") or "").strip()
-            if pep:
+            pep = item.get("peptide")
+            pep_str = "" if pep is None or pep != pep else str(pep).strip()
+            if pep_str:
                 out.append(PeptideCandidate.from_hitlist_dict(item, flank_width=flank_width))
         else:
             raise TypeError(f"Expected PeptideCandidate or mapping, got {type(item).__name__}")

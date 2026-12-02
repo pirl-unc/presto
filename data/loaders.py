@@ -33,7 +33,11 @@ from torch.utils.data import Dataset, DataLoader, Sampler
 
 from .bulk_ms import BulkMSRecord
 from .label_provenance import bulk_target_provenance, record_target_provenance
-from .ms_equivalence import PeptideCandidate, il_key, normalize_peptide_candidates
+from .ms_equivalence import (
+    PeptideCandidate,
+    il_key,
+    ms_observation_training_policy,
+)
 from .source_lineage import source_lineage_fields
 from .vocab import (
     cell_lineage_for,
@@ -2048,6 +2052,11 @@ class PrestoDataset(Dataset):
         allele_resolver: AlleleResolver = None,
         strict_mhc_resolution: bool = True,
         dataset_index_offset: int = 0,
+        ms_low_res_weight: float = 0.0,
+        ms_include_deamidation_wt_in_bag: bool = False,
+        ms_drop_ambiguous_deamidation: bool = True,
+        ms_drop_biological_non_ngly1_ptm: bool = True,
+        ms_retain_prep_artifact_bare: bool = True,
         # Backward compatibility
         tcr_records: List[TCellRecord] = None,
     ):
@@ -2068,6 +2077,12 @@ class PrestoDataset(Dataset):
         self.allele_resolver = allele_resolver
         self.strict_mhc_resolution = bool(strict_mhc_resolution)
         self.dataset_index_offset = int(dataset_index_offset)
+        self.ms_low_res_weight = float(ms_low_res_weight)
+        self.ms_include_deamidation_wt_in_bag = bool(ms_include_deamidation_wt_in_bag)
+        self.ms_drop_ambiguous_deamidation = bool(ms_drop_ambiguous_deamidation)
+        self.ms_drop_biological_non_ngly1_ptm = bool(ms_drop_biological_non_ngly1_ptm)
+        self.ms_retain_prep_artifact_bare = bool(ms_retain_prep_artifact_bare)
+        self.ms_policy_stats: Dict[str, int] = {}
         self._mhc_x_sequence_count = 0
         self._mhc_x_residue_total = 0
         self._mhc_x_allele_examples: List[str] = []
@@ -2465,6 +2480,22 @@ class PrestoDataset(Dataset):
 
         # Add elution samples
         for rec in elution_records or []:
+            decision = ms_observation_training_policy(
+                peptide=rec.peptide,
+                candidates=getattr(rec, "peptide_candidates", ()),
+                ptm_disposition=getattr(rec, "ptm_disposition", "unknown"),
+                deamidation_disposition=getattr(rec, "deamidation_disposition", "not_applicable"),
+                ms1_resolution_tier=getattr(rec, "ms1_resolution_tier", "unknown"),
+                low_res_weight=self.ms_low_res_weight,
+                include_deamidation_wt_in_bag=self.ms_include_deamidation_wt_in_bag,
+                drop_ambiguous_deamidation=self.ms_drop_ambiguous_deamidation,
+                drop_biological_non_ngly1_ptm=self.ms_drop_biological_non_ngly1_ptm,
+                retain_prep_artifact_bare=self.ms_retain_prep_artifact_bare,
+            )
+            self.ms_policy_stats[decision.reason] = self.ms_policy_stats.get(decision.reason, 0) + 1
+            if not decision.include:
+                continue
+
             mil_mhc_a_list: List[str] = []
             mil_mhc_b_list: List[str] = []
             mil_mhc_class_list: List[str] = []
@@ -2496,9 +2527,13 @@ class PrestoDataset(Dataset):
             mhc_b_seq = mil_mhc_b_list[0] if mil_mhc_b_list else ""
             mhc_class = mil_mhc_class_list[0] if mil_mhc_class_list else "I"
             so, fl = _organism_fields(rec.antigen_species)
+            selected_cands = list(decision.mil_candidates)
+            include_deam_wt = any(
+                c.match_kind == "deamidation_wt_candidate" for c in selected_cands
+            )
             self.samples.append(
                 PrestoSample(
-                    peptide=rec.peptide,
+                    peptide=decision.presented_peptide or rec.peptide,
                     flank_n=rec.flank_n or None,
                     flank_c=rec.flank_c or None,
                     flank_n_is_terminus=rec.flank_n_is_terminus,
@@ -2522,10 +2557,9 @@ class PrestoDataset(Dataset):
                     mil_mhc_b_list=mil_mhc_b_list,
                     mil_mhc_class_list=mil_mhc_class_list,
                     mil_species_list=mil_species_list,
-                    mil_peptide_candidates=list(
-                        normalize_peptide_candidates(getattr(rec, "peptide_candidates", ()))
-                    )
-                    or None,
+                    mil_peptide_candidates=selected_cands or None,
+                    mil_bag_weight=float(decision.weight),
+                    mil_include_deamidation_wt=include_deam_wt,
                     is_il_ambiguous_in_proteome=bool(
                         getattr(rec, "is_il_ambiguous_in_proteome", False)
                     ),
@@ -4913,6 +4947,11 @@ def peptide_grouped_split_indices(
     target_val_rows = max(1, int(total_rows * float(val_fraction)))
 
     if len(peptide_groups) < 2:
+        if group_by == "il_key":
+            raise ValueError(
+                "An il_key-disjoint train/validation split requires at least two distinct "
+                f"il_key equivalence classes; found {len(peptide_groups)}"
+            )
         rng = random.Random(seed)
         indices = list(range(total_rows))
         rng.shuffle(indices)
@@ -4976,8 +5015,10 @@ def peptide_grouped_three_way_split_indices(
         peptide = _split_group_key(dataset[index], group_by)
         peptide_groups[peptide].append(index)
     if len(peptide_groups) < 3:
+        unit = "il_key equivalence classes" if group_by == "il_key" else "peptides"
         raise ValueError(
-            "A peptide-disjoint train/validation/test split needs at least three distinct peptides"
+            f"A {group_by}-disjoint train/validation/test split needs at least three distinct "
+            f"{unit}; found {len(peptide_groups)}"
         )
 
     peptides = sorted(peptide_groups)

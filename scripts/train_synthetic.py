@@ -774,23 +774,57 @@ def _build_contrastive_mil_channel(
     instance_to_bag = channel["instance_to_bag"].to(dtype=torch.long)
     n_bags = int(channel["bag_label"].shape[0])
     grouped = _group_mil_instances(instance_to_bag, n_bags)
+    raw_pep_group = channel.get("instance_peptide_group")
+    has_pep_group = isinstance(raw_pep_group, torch.Tensor) and raw_pep_group.numel() == int(
+        channel["pep_tok"].shape[0]
+    )
+    pep_groups_host = raw_pep_group.detach().cpu().tolist() if has_pep_group else None
 
     anchor_instance_idx: List[int] = []
     candidate_instance_idx: List[int] = []
     contrastive_instance_to_bag: List[int] = []
+    contrastive_peptide_group: List[int] = []
     anchor_bag_indices: List[int] = []
 
-    for new_bag_idx, (anchor_bag_idx, candidate_bag_idx, _) in enumerate(pairs):
+    for anchor_bag_idx, candidate_bag_idx, _ in pairs:
         anchor_instances = grouped[anchor_bag_idx]
         candidate_instances = grouped[candidate_bag_idx]
         if not anchor_instances or not candidate_instances:
             continue
-        anchor_seed = anchor_instances[0]
+
+        # Preserve every distinct anchor candidate peptide (with its own flanks
+        # and cellular provenance) rather than taking only anchor_instances[0].
+        if pep_groups_host is not None:
+            seen_anchor_groups: set[int] = set()
+            anchor_pep_reps: List[int] = []
+            for inst in anchor_instances:
+                grp = int(pep_groups_host[inst])
+                if grp not in seen_anchor_groups:
+                    seen_anchor_groups.add(grp)
+                    anchor_pep_reps.append(inst)
+            # Extract the donor bag's allele set once (from its first peptide
+            # group) so donor peptide multiplicity never duplicates donor alleles.
+            first_donor_group = int(pep_groups_host[candidate_instances[0]])
+            donor_allele_reps = [
+                inst
+                for inst in candidate_instances
+                if int(pep_groups_host[inst]) == first_donor_group
+            ]
+        else:
+            anchor_pep_reps = [anchor_instances[0]]
+            donor_allele_reps = list(candidate_instances)
+
+        if not anchor_pep_reps or not donor_allele_reps:
+            continue
+
+        new_bag_idx = len(anchor_bag_indices)
         anchor_bag_indices.append(anchor_bag_idx)
-        for cand_instance in candidate_instances:
-            anchor_instance_idx.append(anchor_seed)
-            candidate_instance_idx.append(cand_instance)
-            contrastive_instance_to_bag.append(new_bag_idx)
+        for new_pep_group_idx, anchor_rep in enumerate(anchor_pep_reps):
+            for donor_inst in donor_allele_reps:
+                anchor_instance_idx.append(anchor_rep)
+                candidate_instance_idx.append(donor_inst)
+                contrastive_instance_to_bag.append(new_bag_idx)
+                contrastive_peptide_group.append(new_pep_group_idx)
 
     if not candidate_instance_idx:
         return None
@@ -815,6 +849,15 @@ def _build_contrastive_mil_channel(
             contrastive_instance_to_bag,
             device=channel["pep_tok"].device,
             dtype=torch.long,
+        ),
+        "instance_peptide_group": (
+            torch.tensor(
+                contrastive_peptide_group,
+                device=channel["pep_tok"].device,
+                dtype=torch.long,
+            )
+            if any(g > 0 for g in contrastive_peptide_group)
+            else None
         ),
         "anchor_bag_indices": torch.tensor(
             anchor_bag_indices,
