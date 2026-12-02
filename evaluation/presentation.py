@@ -82,7 +82,9 @@ def unambiguous_il_bearing_metrics(records: Sequence[Mapping[str, Any]]) -> dict
 
     Unmapped MS rows (zero resolved candidates) are strictly excluded from the unambiguous slice.
     """
-    from sklearn.metrics import average_precision_score, roc_auc_score
+    import numpy as np
+
+    from ..training.holdout_eval import auprc, auroc
 
     ys: list[int] = []
     scores: list[float] = []
@@ -110,6 +112,12 @@ def unambiguous_il_bearing_metrics(records: Sequence[Mapping[str, Any]]) -> dict
         "n_unambiguous_il_bearing": len(ys),
     }
     if len(ys) >= 2 and len(set(ys)) == 2:
-        out["auroc"] = round(float(roc_auc_score(ys, scores)), 4)
-        out["auprc"] = round(float(average_precision_score(ys, scores)), 4)
+        y_arr = np.asarray(ys, dtype=np.float64)
+        s_arr = np.asarray(scores, dtype=np.float64)
+        roc_val = auroc(y_arr, s_arr)
+        prc_val = auprc(y_arr, s_arr)
+        if roc_val is not None:
+            out["auroc"] = round(float(roc_val), 4)
+        if prc_val is not None:
+            out["auprc"] = round(float(prc_val), 4)
     return out
