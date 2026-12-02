@@ -182,7 +182,7 @@ class PeptideCandidate:
             try:
                 if value != value:
                     return default
-            except Exception:
+            except (TypeError, ValueError):
                 pass
             text = str(value).strip()
             return text if text else default
@@ -262,7 +262,7 @@ def _coerce_candidate_sequence(raw_candidates: Any) -> Optional[list[Any]]:
     try:
         if raw_candidates != raw_candidates:
             return None
-    except Exception:
+    except (TypeError, ValueError):
         pass
     # pandas.NA is a singleton whose bool() raises TypeError.
     if type(raw_candidates).__name__ == "NAType":
