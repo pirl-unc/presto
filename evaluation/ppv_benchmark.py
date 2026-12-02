@@ -23,7 +23,8 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 import numpy as np
-from sklearn.metrics import average_precision_score, roc_auc_score
+
+from ..training.holdout_eval import auprc, auroc
 
 STANDARD_AA = frozenset("ACDEFGHIKLMNPQRSTVWY")
 DEFAULT_KS: tuple[int, ...] = (10, 25, 50, 100)
@@ -299,8 +300,10 @@ def compute_ppv_metrics(
         return out
 
     rank_s = s if higher_is_better else -s
-    out["auroc"] = round(float(roc_auc_score(y, rank_s)), 4)
-    out["auprc"] = round(float(average_precision_score(y, rank_s)), 4)
+    roc_val = auroc(y.astype(np.float64), rank_s)
+    prc_val = auprc(y.astype(np.float64), rank_s)
+    out["auroc"] = round(float(roc_val), 4) if roc_val is not None else None
+    out["auprc"] = round(float(prc_val), 4) if prc_val is not None else None
 
     ppv_npos, rec_npos = tie_aware_ppv_at_k(y, s, n_pos, higher_is_better=higher_is_better)
     out["ppv_at_n_pos"] = round(ppv_npos, 4)
