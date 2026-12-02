@@ -274,6 +274,37 @@ class SourceJunction:
 
 
 @dataclass(frozen=True)
+class PeptideCandidateSpec:
+    """One host-proteome candidate peptide + flanks inside an MS equivalence bag (#183)."""
+
+    peptide: str
+    source_n: str | None = None
+    source_c: str | None = None
+    n_terminus: bool | None = None
+    c_terminus: bool | None = None
+    match_kind: str = "exact"
+    weight: float | None = None
+
+    def validate(self, max_length: int = 512) -> None:
+        sequence(self.peptide, max_length=max_length)
+        for value in (self.source_n, self.source_c):
+            if value is not None:
+                sequence(value, required=False, max_length=max_length)
+        for flag in (self.n_terminus, self.c_terminus):
+            if flag is not None and type(flag) is not bool:
+                raise ValueError("candidate terminus flag must be boolean or None")
+        if not isinstance(self.match_kind, str) or not self.match_kind.strip():
+            raise ValueError("candidate match_kind must be a nonempty string")
+        if self.weight is not None and (
+            isinstance(self.weight, bool)
+            or not isinstance(self.weight, (int, float))
+            or not math.isfinite(self.weight)
+            or self.weight <= 0.0
+        ):
+            raise ValueError("candidate peptide weight must be positive finite or None")
+
+
+@dataclass(frozen=True)
 class Context:
     species: dict[str, str] = field(default_factory=dict)
     species_overrides: dict[str, str] = field(default_factory=dict)
@@ -384,8 +415,24 @@ class Observation:
     assay_method: AssayMethod | None = None
     tcell_track: TCellTrack | None = None
     tcell_intensity: int | None = None
+    peptide_candidates: tuple[PeptideCandidateSpec, ...] = ()
+    sample_weight: float = 1.0
 
     def validate(self, max_length: int = 512) -> None:
+        if (
+            isinstance(self.sample_weight, bool)
+            or not isinstance(self.sample_weight, (int, float))
+            or not math.isfinite(self.sample_weight)
+            or self.sample_weight < 0.0
+        ):
+            raise ValueError("sample_weight must be a finite nonnegative number")
+        if self.peptide_candidates:
+            if self.endpoint != "elution_observation":
+                raise ValueError("peptide_candidates require elution_observation")
+            for cand in self.peptide_candidates:
+                if not isinstance(cand, PeptideCandidateSpec):
+                    raise ValueError("peptide_candidates must contain PeptideCandidateSpec entries")
+                cand.validate(max_length)
         if self.assay_method is not None and not isinstance(self.assay_method, AssayMethod):
             raise ValueError("assay method requires a normalized descriptor")
         if self.tcell_track is not None and not isinstance(self.tcell_track, TCellTrack):
@@ -465,6 +512,10 @@ class Observation:
             del data["tcell_track"]
         if self.tcell_intensity is None:
             del data["tcell_intensity"]
+        if not self.peptide_candidates:
+            del data["peptide_candidates"]
+        if self.sample_weight == 1.0:
+            del data["sample_weight"]
         if not self.context.candidate_junctions:
             del data["context"]["candidate_junctions"]
         return data
@@ -478,6 +529,11 @@ class Observation:
             data["assay_method"] = AssayMethod(**data["assay_method"])
         if data.get("tcell_track") is not None:
             data["tcell_track"] = TCellTrack(**data["tcell_track"])
+        if "peptide_candidates" in data:
+            data["peptide_candidates"] = tuple(
+                c if isinstance(c, PeptideCandidateSpec) else PeptideCandidateSpec(**c)
+                for c in (data.get("peptide_candidates") or ())
+            )
         data["mhc"] = tuple(MHCInput(**candidate) for candidate in data.get("mhc", ()))
         context = dict(data.get("context", {}))
         if "candidate_junctions" in context:
@@ -637,3 +693,79 @@ def supervised_targets(row: Observation) -> frozenset[str]:
     if row.endpoint == "identity":
         return frozenset(identity_head(name) for name in row.identity_labels)
     return frozenset((row.endpoint,)) if row.value is not None else frozenset()
+
+
+def observation_with_ms_equivalence_policy(
+    row: Observation,
+    *,
+    raw_candidates: Any = None,
+    ptm_disposition: str = "unknown",
+    deamidation_disposition: str = "not_applicable",
+    ms1_resolution_tier: str = "unknown",
+    low_res_weight: float = 0.0,
+) -> Observation | None:
+    """Apply Hitlist #1038 / Presto #181 MS equivalence & PTM policy to a modular Observation.
+
+    Returns ``None`` if the row is excluded by policy (e.g. ``low_res_weight <= 0`` on a
+    low-resolution MS1 row), or an updated ``Observation`` carrying normalized
+    ``peptide_candidates`` (each retaining its own flanks) and ``sample_weight``.
+    """
+    from dataclasses import replace
+
+    from .ms_equivalence import ms_observation_training_policy
+
+    if row.endpoint != "elution_observation":
+        return row
+    decision = ms_observation_training_policy(
+        peptide=row.peptide,
+        candidates=raw_candidates,
+        ptm_disposition=ptm_disposition,
+        deamidation_disposition=deamidation_disposition,
+        ms1_resolution_tier=ms1_resolution_tier,
+        low_res_weight=low_res_weight,
+    )
+    if not decision.include:
+        return None
+    specs = tuple(
+        PeptideCandidateSpec(
+            peptide=cand.peptide,
+            source_n=cand.flank_n or None,
+            source_c=cand.flank_c or None,
+            n_terminus=bool(cand.flank_n_is_terminus) if cand.position >= 0 else None,
+            c_terminus=bool(cand.flank_c_is_terminus) if cand.position >= 0 else None,
+            match_kind=cand.match_kind,
+        )
+        for cand in decision.mil_candidates
+    )
+    prov = dict(row.provenance)
+    prov["ms_equivalence_policy"] = {
+        "n_mil_candidates": len(specs),
+        "reason": decision.reason,
+        "ms1_resolution_tier": ms1_resolution_tier,
+        "ptm_disposition": ptm_disposition,
+        "deamidation_disposition": deamidation_disposition,
+    }
+    if len(specs) == 1:
+        c0 = specs[0]
+        new_ctx = replace(
+            row.context,
+            source_n=c0.source_n if c0.source_n is not None else row.context.source_n,
+            source_c=c0.source_c if c0.source_c is not None else row.context.source_c,
+            n_terminus=c0.n_terminus if c0.n_terminus is not None else row.context.n_terminus,
+            c_terminus=c0.c_terminus if c0.c_terminus is not None else row.context.c_terminus,
+        )
+        return replace(
+            row,
+            peptide=c0.peptide,
+            context=new_ctx,
+            peptide_candidates=specs,
+            sample_weight=float(decision.weight),
+            provenance=prov,
+        )
+    return replace(
+        row,
+        peptide=decision.presented_peptide or row.peptide,
+        peptide_candidates=specs,
+        sample_weight=float(decision.weight),
+        provenance=prov,
+    )

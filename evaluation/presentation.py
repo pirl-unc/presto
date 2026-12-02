@@ -1,7 +1,10 @@
-"""Complete-pair presentation metrics shared by evaluation workflows."""
+"""Complete-pair presentation metrics and #181/#183 MS I/L equivalence audits."""
 
 from collections import defaultdict
 import math
+from typing import Any, Mapping, Sequence
+
+from ..data.ms_equivalence import il_key
 
 
 def paired_metrics(records):
@@ -34,3 +37,79 @@ def paired_metrics(records):
         cls: {"pairs": len(values), "win_rate": sum(values) / len(values)}
         for cls, values in sorted(scores.items())
     }
+
+
+def audit_modular_il_split_disjointness(
+    train_rows: Sequence[Any],
+    eval_rows: Sequence[Any],
+) -> dict[str, Any]:
+    """Audit I/L-equivalence (`il_key`) overlap across modular MS train and eval splits (#183)."""
+
+    def _keys(rows: Sequence[Any]) -> set[str]:
+        out: set[str] = set()
+        for row in rows:
+            ep = row.endpoint if hasattr(row, "endpoint") else row.get("endpoint")
+            if ep != "elution_observation":
+                continue
+            pep = row.peptide if hasattr(row, "peptide") else row.get("peptide")
+            if pep:
+                out.add(il_key(pep))
+            cands = (
+                row.peptide_candidates
+                if hasattr(row, "peptide_candidates")
+                else row.get("peptide_candidates") or ()
+            )
+            for cand in cands:
+                cpep = cand.peptide if hasattr(cand, "peptide") else cand.get("peptide")
+                if cpep:
+                    out.add(il_key(cpep))
+        return out
+
+    train_keys = _keys(train_rows)
+    eval_keys = _keys(eval_rows)
+    leaked = sorted(train_keys & eval_keys)
+    return {
+        "n_train_il_keys": len(train_keys),
+        "n_eval_il_keys": len(eval_keys),
+        "n_leaked_il_keys": len(leaked),
+        "disjoint": len(leaked) == 0,
+        "sample_leaked_il_keys": leaked[:20],
+    }
+
+
+def unambiguous_il_bearing_metrics(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Evaluate MS rows bearing `I` or `L` that have exactly one resolved proteome candidate (#183).
+
+    Unmapped MS rows (zero resolved candidates) are strictly excluded from the unambiguous slice.
+    """
+    from sklearn.metrics import average_precision_score, roc_auc_score
+
+    ys: list[int] = []
+    scores: list[float] = []
+    n_total_ms = 0
+    n_il_bearing = 0
+    for rec in records:
+        if rec.get("endpoint") != "elution_observation":
+            continue
+        n_total_ms += 1
+        pep = str(rec.get("peptide") or "").upper()
+        if "I" not in pep and "L" not in pep:
+            continue
+        n_il_bearing += 1
+        obs = rec.get("observation") or {}
+        cands = obs.get("peptide_candidates") or rec.get("peptide_candidates") or ()
+        prov_pol = (obs.get("provenance") or {}).get("ms_equivalence_policy") or {}
+        n_resolved = len(cands) if cands else int(prov_pol.get("n_mil_candidates", 0) or 0)
+        if n_resolved != 1:
+            continue
+        ys.append(int(round(float(rec["target"]))))
+        scores.append(float(rec["prediction"]))
+    out: dict[str, Any] = {
+        "n_total_ms": n_total_ms,
+        "n_il_bearing_ms": n_il_bearing,
+        "n_unambiguous_il_bearing": len(ys),
+    }
+    if len(ys) >= 2 and len(set(ys)) == 2:
+        out["auroc"] = round(float(roc_auc_score(ys, scores)), 4)
+        out["auprc"] = round(float(average_precision_score(ys, scores)), 4)
+    return out
