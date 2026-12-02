@@ -13,6 +13,7 @@ from pathlib import Path
 import pandas as pd
 
 from .frozen_hitlist import FrozenHitlistBundle, _sha256
+from .ms_equivalence import il_key
 from presto import __version__
 
 PARTITIONS = ("train", "val", "test")
@@ -38,8 +39,9 @@ def _components(identities, contributors, registry, policy):
     from hitlist.lineage import canonical_identities
     from hitlist.split_audit import POLICIES
 
-    if policy not in POLICIES:
+    if policy not in POLICIES and policy != "il_key_disjoint":
         raise ValueError(f"Unknown frozen partition policy: {policy}")
+    policy_axes = POLICIES.get(policy, ("il_key",))
     ids = identities.evidence_row_id.tolist()
     parent = list(range(len(ids)))
     sizes = [1] * len(ids)
@@ -66,10 +68,13 @@ def _components(identities, contributors, registry, policy):
 
     canonical = canonical_identities(registry)
     axes = {"experimental_origin", "acquisition"}
-    axes.update(axis for axis in POLICIES[policy] if axis in {"specimen", "donor"})
+    axes.update(axis for axis in policy_axes if axis in {"specimen", "donor"})
+    group_by_il_key = policy == "il_key_disjoint" or "il_key" in policy_axes
     by_provenance = defaultdict(list)
     for index, row in enumerate(identities.to_dict("records")):
         join(index, "peptide", row["peptide"])
+        if group_by_il_key:
+            join(index, "il_key", il_key(row["peptide"]))
         # IEDB/CEDAR mirrors must not create independent copies of an assay.
         join(
             index,

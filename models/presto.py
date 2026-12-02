@@ -2569,9 +2569,81 @@ class Presto(nn.Module):
             {key: torch.stack(values).sum(0) for key, values in tcell_intensity_panel.items()},
         )
 
+    def _expand_peptide_candidate_row(self, row: Observation) -> list[Observation]:
+        """Expand an MS equivalence-bag elution row into single-peptide variants."""
+        variants: list[Observation] = []
+        for idx, cand in enumerate(row.peptide_candidates):
+            ctx = replace(
+                row.context,
+                source_n=cand.source_n,
+                source_c=cand.source_c,
+                n_terminus=cand.n_terminus,
+                c_terminus=cand.c_terminus,
+                candidate_junctions=(),
+            )
+            variants.append(
+                replace(
+                    row,
+                    observation_id=f"{row.observation_id}::pep_cand_{idx}",
+                    peptide=cand.peptide,
+                    context=ctx,
+                    peptide_candidates=(),
+                )
+            )
+        return variants
+
     def forward(self, rows: Sequence[Observation]) -> list[Prediction]:
         if not rows:
             return []
+        has_multi_pep_bags = any(
+            row.endpoint == "elution_observation" and len(row.peptide_candidates) > 1
+            for row in rows
+        )
+        if has_multi_pep_bags:
+            flat_rows: list[Observation] = []
+            slices: list[tuple[int, int, Observation]] = []
+            for row in rows:
+                row.validate(self.config.max_length)
+                if row.endpoint == "elution_observation" and len(row.peptide_candidates) > 1:
+                    start = len(flat_rows)
+                    flat_rows.extend(self._expand_peptide_candidate_row(row))
+                    slices.append((start, len(flat_rows), row))
+                else:
+                    start = len(flat_rows)
+                    flat_rows.append(row)
+                    slices.append((start, start + 1, row))
+            flat_preds = self.forward(flat_rows)
+            merged: list[Prediction] = []
+            for start, stop, orig_row in slices:
+                if stop - start == 1:
+                    merged.append(flat_preds[start])
+                    continue
+                cand_preds = flat_preds[start:stop]
+                cand_vals = torch.stack([p.value for p in cand_preds])
+                pooled_val = self._candidate_mean(orig_row.endpoint, cand_vals)
+                out = Prediction(orig_row.observation_id, orig_row.endpoint, value=pooled_val)
+                for comp_key in ("elution_presentation", "ms_response"):
+                    if all(comp_key in p.components for p in cand_preds):
+                        out.components[comp_key] = self._candidate_mean(
+                            orig_row.endpoint,
+                            torch.stack([p.components[comp_key] for p in cand_preds]),
+                        )
+                attn = torch.softmax(cand_vals.detach(), dim=0).tolist()
+                out.diagnostics["peptide_candidates"] = [
+                    {
+                        "peptide": cand.peptide,
+                        "match_kind": cand.match_kind,
+                        "source_n": cand.source_n,
+                        "source_c": cand.source_c,
+                        "value": float(pred.value.detach().item()),
+                        "weight": float(w),
+                    }
+                    for cand, pred, w in zip(
+                        orig_row.peptide_candidates, cand_preds, attn, strict=True
+                    )
+                ]
+                merged.append(out)
+            return merged
         for row in rows:
             row.validate(self.config.max_length)
             if row.endpoint != "identity" and row.endpoint not in self.config.endpoints:

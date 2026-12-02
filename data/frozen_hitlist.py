@@ -154,7 +154,12 @@ def training_frames(bundle: FrozenHitlistBundle, *, include_flanks: bool, **filt
     import pyarrow.parquet as pq
     from hitlist.curation import mhc_class_spellings, normalize_species, resolve_allele_identity
 
-    from .hitlist_source import PROTEIN_MAPPING_COLUMNS, assert_columns_present, training_columns
+    from .hitlist_source import (
+        OPTIONAL_MS_EQUIVALENCE_COLUMNS,
+        PROTEIN_MAPPING_COLUMNS,
+        assert_columns_present,
+        training_columns,
+    )
 
     path = bundle.directory / bundle.manifest["artifacts"]["training"]["file"]
     available = set(pq.read_schema(path).names)
@@ -165,15 +170,34 @@ def training_frames(bundle: FrozenHitlistBundle, *, include_flanks: bool, **filt
         raise ValueError(f"Frozen Hitlist table lacks columns: {sorted(required - available)}")
     columns = required | set(training_columns("binding", include_flanks=include_flanks))
     columns.update(training_columns("ms", include_flanks=include_flanks))
+    columns.update(OPTIONAL_MS_EQUIVALENCE_COLUMNS)
     frame = pd.read_parquet(path, columns=sorted(columns & available))
     # Check the schema before filtering: an empty selection must not hide a
     # missing required field in a family present in the frozen source.
     for family in ("binding", "ms"):
         if frame.evidence_kind.eq(family).any():
             assert_columns_present(frame, family, include_flanks=include_flanks)
-    observations = frame.drop(
-        columns=sorted(set(frame) & PROTEIN_MAPPING_COLUMNS)
-    ).drop_duplicates()
+    obs_base = frame.drop(columns=sorted(set(frame) & PROTEIN_MAPPING_COLUMNS))
+    nested_cols = [c for c in ("candidates", "peptide_candidates") if c in obs_base.columns]
+    if nested_cols:
+        # Arrow list<struct> columns deserialize to unhashable numpy arrays/dicts;
+        # canonicalize them for deduplication while preserving original objects.
+        hashable = obs_base.copy()
+        for col in nested_cols:
+            hashable[col] = [
+                json.dumps(
+                    v.tolist() if hasattr(v, "tolist") else v,
+                    sort_keys=True,
+                    default=str,
+                )
+                if v is not None and not (isinstance(v, float) and v != v)
+                else ""
+                for v in hashable[col]
+            ]
+        keep_idx = hashable.drop_duplicates().index
+        observations = obs_base.loc[keep_idx]
+    else:
+        observations = obs_base.drop_duplicates()
     if observations.evidence_row_id.duplicated().any():
         raise ValueError("Frozen Hitlist observation has conflicting assay or source context")
     if not include_flanks:

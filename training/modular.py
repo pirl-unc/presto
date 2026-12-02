@@ -81,12 +81,10 @@ def observation_loss_parts(
         raise ValueError("missing assay prediction")
     value = observation_target(row)
     spec = endpoint_spec(row.endpoint)
+    weight = float(row.sample_weight)
     if spec.binary:
-        parts = {
-            "primary": F.binary_cross_entropy_with_logits(
-                output.value, output.value.new_tensor(value)
-            )
-        }
+        primary = F.binary_cross_entropy_with_logits(output.value, output.value.new_tensor(value))
+        parts = {"primary": primary * weight if weight != 1.0 else primary}
         if row.tcell_intensity is not None:
             logits = output.tcell_intensity_value
             if logits is None or logits.shape != (2,):
@@ -109,7 +107,8 @@ def observation_loss_parts(
         residual = residual.clamp_min(0)
     elif row.qualifier in (">", ">="):
         residual = residual.clamp_max(0)
-    return {"primary": residual.square()}
+    sq = residual.square()
+    return {"primary": sq * weight if weight != 1.0 else sq}
 
 
 def batch_loss(
