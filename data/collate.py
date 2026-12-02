@@ -11,6 +11,7 @@ from typing import Any, Callable, Dict, List, Optional
 import torch
 
 from .allele_resolver import normalize_mhc_class
+from .ms_equivalence import select_mil_peptide_candidates
 from .tokenizer import Tokenizer
 from .source_lineage import ALL_SOURCE_LINEAGE_FIELDS
 from .assay_context import ASSAY_CONTEXT_FIELDS, assay_context_fields
@@ -264,6 +265,13 @@ class PrestoSample:
     mil_mhc_b_list: Optional[List[str]] = None
     mil_mhc_class_list: Optional[List[str]] = None
     mil_species_list: Optional[List[str]] = None
+    # Optional Hitlist #1038 host-mapped candidate peptide set for joint
+    # (candidate peptide x candidate allele) elution MIL supervision.
+    mil_peptide_candidates: Optional[List[Any]] = None
+    mil_bag_weight: float = 1.0
+    mil_include_deamidation_wt: bool = False
+    is_il_ambiguous_in_proteome: bool = False
+    n_proteome_il_candidates: int = 0
     use_tcell_pathway_mil: bool = False
     tcell_mil_mhc_a_list: Optional[List[str]] = None
     tcell_mil_mhc_b_list: Optional[List[str]] = None
@@ -425,7 +433,9 @@ class PrestoBatch:
     mil_flank_n_is_terminus: Optional[torch.Tensor] = None
     mil_flank_c_is_terminus: Optional[torch.Tensor] = None
     mil_instance_to_bag: Optional[torch.Tensor] = None
+    mil_instance_peptide_group: Optional[torch.Tensor] = None
     mil_bag_label: Optional[torch.Tensor] = None
+    mil_bag_weight: Optional[torch.Tensor] = None
     mil_bag_sample_ids: List[str] = field(default_factory=list)
     mil_bag_sample_indices: List[int] = field(default_factory=list)
     tcell_mil_pep_tok: Optional[torch.Tensor] = None
@@ -593,7 +603,9 @@ class PrestoBatch:
             mil_flank_n_is_terminus=_move(self.mil_flank_n_is_terminus),
             mil_flank_c_is_terminus=_move(self.mil_flank_c_is_terminus),
             mil_instance_to_bag=_move(self.mil_instance_to_bag),
+            mil_instance_peptide_group=_move(self.mil_instance_peptide_group),
             mil_bag_label=_move(self.mil_bag_label),
+            mil_bag_weight=_move(self.mil_bag_weight),
             mil_bag_sample_ids=self.mil_bag_sample_ids,
             mil_bag_sample_indices=self.mil_bag_sample_indices,
             tcell_mil_pep_tok=_move(self.tcell_mil_pep_tok),
@@ -807,6 +819,8 @@ class PrestoCollator:
         instance_to_bag: List[int],
         bag_labels: List[float],
         bag_sample_ids: List[str],
+        bag_weights: Optional[List[float]] = None,
+        instance_peptide_group: Optional[List[int]] = None,
         apm_perturbations: Optional[List[Optional[str]]] = None,
         stimuli: Optional[List[Optional[str]]] = None,
         cell_lineages: Optional[List[Optional[str]]] = None,
@@ -825,7 +839,9 @@ class PrestoCollator:
             "flank_n_is_terminus": None,
             "flank_c_is_terminus": None,
             "instance_to_bag": None,
+            "instance_peptide_group": None,
             "bag_label": None,
+            "bag_weight": None,
             "bag_sample_ids": bag_sample_ids,
         }
         if not peptides:
@@ -923,10 +939,20 @@ class PrestoCollator:
             instance_to_bag,
             dtype=torch.long,
         )
+        if instance_peptide_group is not None and any(g > 0 for g in instance_peptide_group):
+            outputs["instance_peptide_group"] = torch.tensor(
+                instance_peptide_group,
+                dtype=torch.long,
+            )
         outputs["bag_label"] = torch.tensor(
             bag_labels,
             dtype=torch.float32,
         )
+        if bag_weights is not None and len(bag_weights) == len(bag_labels):
+            outputs["bag_weight"] = torch.tensor(
+                bag_weights,
+                dtype=torch.float32,
+            )
         return outputs
 
     @staticmethod
@@ -1801,7 +1827,9 @@ class PrestoCollator:
         mil_diseases: List[Optional[str]] = []
         mil_stimuli: List[Optional[str]] = []
         mil_instance_to_bag: List[int] = []
+        mil_instance_peptide_group: List[int] = []
         mil_bag_labels: List[float] = []
+        mil_bag_weights: List[float] = []
         mil_bag_sample_ids: List[str] = []
         mil_bag_sample_indices: List[int] = []
         tcell_mil_peptides: List[str] = []
@@ -1863,31 +1891,66 @@ class PrestoCollator:
             )
 
             grouped_indices = self._split_indices_by_mhc_class(mhc_class_list)
+            peptide_candidates = select_mil_peptide_candidates(
+                sample.mil_peptide_candidates,
+                include_deamidation_wt=bool(getattr(sample, "mil_include_deamidation_wt", False)),
+            )
             for class_label, indices in grouped_indices:
                 bag_index = len(mil_bag_labels)
                 mil_bag_labels.append(float(sample.elution_label))
+                mil_bag_weights.append(float(getattr(sample, "mil_bag_weight", 1.0)))
                 bag_sample_id = sample.sample_id
                 if len(grouped_indices) > 1 and class_label:
                     bag_sample_id = f"{sample.sample_id}:{class_label}"
                 mil_bag_sample_ids.append(bag_sample_id)
                 mil_bag_sample_indices.append(sample_index)
 
-                for i in indices:
-                    mil_peptides.append(sample.peptide)
-                    mil_mhc_as.append(self._sanitize_optional_sequence(mhc_a_list[i]))
-                    mil_mhc_bs.append(self._sanitize_optional_sequence(mhc_b_list[i]))
-                    mil_mhc_classes.append(mhc_class_list[i])
-                    mil_species.append(species_list[i])
-                    mil_flank_ns.append(self._sanitize_optional_sequence(sample.flank_n))
-                    mil_flank_cs.append(self._sanitize_optional_sequence(sample.flank_c))
-                    mil_flank_n_termini.append(sample.flank_n_is_terminus)
-                    mil_flank_c_termini.append(sample.flank_c_is_terminus)
-                    mil_apm.append(sample.apm_perturbation)
-                    mil_lineages.append(sample.cell_lineage)
-                    mil_origins.append(sample.sample_origin)
-                    mil_diseases.append(sample.disease_state)
-                    mil_stimuli.append(sample.processing_stimulus)
-                    mil_instance_to_bag.append(bag_index)
+                if peptide_candidates:
+                    cand_entries = [
+                        (
+                            cand.peptide,
+                            cand.flank_n,
+                            cand.flank_c,
+                            cand.flank_n_is_terminus,
+                            cand.flank_c_is_terminus,
+                        )
+                        for cand in peptide_candidates
+                    ]
+                else:
+                    cand_entries = [
+                        (
+                            sample.peptide,
+                            sample.flank_n,
+                            sample.flank_c,
+                            sample.flank_n_is_terminus,
+                            sample.flank_c_is_terminus,
+                        )
+                    ]
+
+                for pep_group_idx, (
+                    cand_pep,
+                    cand_flank_n,
+                    cand_flank_c,
+                    cand_n_term,
+                    cand_c_term,
+                ) in enumerate(cand_entries):
+                    for i in indices:
+                        mil_peptides.append(cand_pep)
+                        mil_mhc_as.append(self._sanitize_optional_sequence(mhc_a_list[i]))
+                        mil_mhc_bs.append(self._sanitize_optional_sequence(mhc_b_list[i]))
+                        mil_mhc_classes.append(mhc_class_list[i])
+                        mil_species.append(species_list[i])
+                        mil_flank_ns.append(self._sanitize_optional_sequence(cand_flank_n))
+                        mil_flank_cs.append(self._sanitize_optional_sequence(cand_flank_c))
+                        mil_flank_n_termini.append(bool(cand_n_term))
+                        mil_flank_c_termini.append(bool(cand_c_term))
+                        mil_apm.append(sample.apm_perturbation)
+                        mil_lineages.append(sample.cell_lineage)
+                        mil_origins.append(sample.sample_origin)
+                        mil_diseases.append(sample.disease_state)
+                        mil_stimuli.append(sample.processing_stimulus)
+                        mil_instance_to_bag.append(bag_index)
+                        mil_instance_peptide_group.append(pep_group_idx)
 
         for sample_index, sample in enumerate(samples):
             if sample.tcell_label is None or not sample.use_tcell_pathway_mil:
@@ -1970,7 +2033,9 @@ class PrestoCollator:
             flank_n_termini=mil_flank_n_termini,
             flank_c_termini=mil_flank_c_termini,
             instance_to_bag=mil_instance_to_bag,
+            instance_peptide_group=mil_instance_peptide_group,
             bag_labels=mil_bag_labels,
+            bag_weights=mil_bag_weights,
             bag_sample_ids=mil_bag_sample_ids,
         )
         tcell_mil_tensors = self._materialize_mil_tensors(
@@ -2085,6 +2150,12 @@ class PrestoCollator:
                 "mapping_is_canonical_transcript": [
                     s.mapping_is_canonical_transcript for s in samples
                 ],
+                "is_il_ambiguous_in_proteome": [
+                    bool(getattr(s, "is_il_ambiguous_in_proteome", False)) for s in samples
+                ],
+                "n_proteome_il_candidates": [
+                    int(getattr(s, "n_proteome_il_candidates", 0) or 0) for s in samples
+                ],
             },
             targets=targets,
             raw_targets=raw_targets,
@@ -2105,7 +2176,9 @@ class PrestoCollator:
             mil_flank_n_is_terminus=mil_tensors["flank_n_is_terminus"],
             mil_flank_c_is_terminus=mil_tensors["flank_c_is_terminus"],
             mil_instance_to_bag=mil_tensors["instance_to_bag"],
+            mil_instance_peptide_group=mil_tensors["instance_peptide_group"],
             mil_bag_label=mil_tensors["bag_label"],
+            mil_bag_weight=mil_tensors["bag_weight"],
             mil_bag_sample_ids=mil_tensors["bag_sample_ids"],
             mil_bag_sample_indices=mil_bag_sample_indices,
             mil_provenance=mil_tensors.get("provenance", {}),

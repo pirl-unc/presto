@@ -2254,6 +2254,9 @@ def augment_elution_records_with_synthetic_negatives(
                 negs.append(allele)
                 negative_donors[(peptide, allele)] = rec
 
+    from presto.data.ms_equivalence import MSEquivalenceExclusionIndex
+
+    exclusion_index = MSEquivalenceExclusionIndex.from_elution_records(records)
     positive_pairs = {
         (rec.peptide.strip().upper(), allele)
         for rec in records
@@ -2312,6 +2315,8 @@ def augment_elution_records_with_synthetic_negatives(
                     cand
                     for cand in known_negative_alleles_by_peptide.get(peptide, [])
                     if cand != allele
+                    and (peptide.strip().upper(), cand) not in positive_pairs
+                    and not exclusion_index.is_excluded(peptide, alleles=[cand], match_allele=True)
                 ]
                 replacement = (
                     rng.choice(preferred)
@@ -2352,7 +2357,9 @@ def augment_elution_records_with_synthetic_negatives(
         if not alleles:
             continue
 
-        if any((peptide.strip().upper(), allele) in positive_pairs for allele in alleles):
+        if any(
+            (peptide.strip().upper(), allele) in positive_pairs for allele in alleles
+        ) or exclusion_index.is_excluded(peptide, alleles=alleles, match_allele=True):
             n_rejected_known_positive += 1
             continue
 
@@ -2388,7 +2395,12 @@ def augment_elution_records_with_synthetic_negatives(
             for neg_allele in neg_alleles:
                 if neg_allele in source.alleles:
                     continue
-                if (peptide.strip().upper(), neg_allele) in positive_pairs:
+                if (
+                    peptide.strip().upper(),
+                    neg_allele,
+                ) in positive_pairs or exclusion_index.is_excluded(
+                    peptide, alleles=[neg_allele], match_allele=True
+                ):
                     n_rejected_known_positive += 1
                     continue
                 synthetic_records.append(
@@ -2530,6 +2542,16 @@ def cascade_binding_negatives_to_downstream(
         else 0
     )
 
+    from presto.data.ms_equivalence import MSEquivalenceExclusionIndex
+
+    elution_exclusion_index = MSEquivalenceExclusionIndex.from_elution_records(elution)
+    elution_positive_pairs = {
+        (rec.peptide.strip().upper(), allele)
+        for rec in elution
+        if rec.detected
+        for allele in rec.alleles
+    }
+
     elution_keys = {
         (rec.peptide, tuple(rec.alleles), bool(rec.detected), rec.mhc_class) for rec in elution
     }
@@ -2538,6 +2560,7 @@ def cascade_binding_negatives_to_downstream(
     }
 
     elution_added = 0
+    elution_rejected_known_positive = 0
     for draw_index in range(n_elution):
         source = rng.choice(synthetic_binding)
         key = (
@@ -2547,6 +2570,14 @@ def cascade_binding_negatives_to_downstream(
             source.mhc_class,
         )
         if key in elution_keys:
+            continue
+        if (
+            source.peptide.strip().upper(),
+            source.mhc_allele,
+        ) in elution_positive_pairs or elution_exclusion_index.is_excluded(
+            source.peptide, alleles=[source.mhc_allele], match_allele=True
+        ):
+            elution_rejected_known_positive += 1
             continue
         elution.append(
             generated_record(
@@ -2601,7 +2632,63 @@ def cascade_binding_negatives_to_downstream(
         tcell_keys.add(key)
         tcell_added += 1
 
-    return elution, tcell, {"elution_added": elution_added, "tcell_added": tcell_added}
+    stats = {"elution_added": elution_added, "tcell_added": tcell_added}
+    if elution_rejected_known_positive > 0:
+        stats["elution_rejected_known_positive"] = elution_rejected_known_positive
+    return elution, tcell, stats
+
+
+def _split_and_audit_peptide_grouped(
+    dataset: PrestoDataset,
+    *,
+    val_fraction: float,
+    test_fraction: float,
+    seed: int,
+    requested_group_by: str = "auto",
+) -> Tuple[List[int], List[int], List[int], str]:
+    """Split a dataset by peptide or ``il_key`` (defaulting to ``il_key`` when MS is present)."""
+    from presto.data.loaders import _split_group_key
+
+    req = str(requested_group_by or "auto").strip().lower()
+    has_ms_samples = any(
+        getattr(dataset[i], "elution_label", None) is not None
+        or getattr(dataset[i], "assay_group", None) == "elution_ms"
+        for i in range(len(dataset))
+    )
+    if req == "auto":
+        split_group_by = "il_key" if has_ms_samples else "peptide"
+    elif req in {"peptide", "il_key"}:
+        split_group_by = req
+    else:
+        raise ValueError(
+            f"Unsupported split_group_by {req!r}; expected 'auto', 'peptide', or 'il_key'"
+        )
+    train_indices, val_indices, test_indices = peptide_grouped_three_way_split_indices(
+        dataset,
+        float(val_fraction),
+        float(test_fraction),
+        int(seed),
+        group_by=split_group_by,
+    )
+    train_groups = {_split_group_key(dataset[i], split_group_by) for i in train_indices}
+    val_groups = {_split_group_key(dataset[i], split_group_by) for i in val_indices}
+    test_groups = {_split_group_key(dataset[i], split_group_by) for i in test_indices}
+    overlap = (
+        (train_groups & val_groups) | (train_groups & test_groups) | (val_groups & test_groups)
+    )
+    group_unit = "il_keys" if split_group_by == "il_key" else "peptides"
+    print(
+        f"Split: {split_group_by}-grouped  train={len(train_indices)} rows / "
+        f"{len(train_groups)} {group_unit}, val={len(val_indices)} rows / "
+        f"{len(val_groups)} {group_unit}, test={len(test_indices)} rows / "
+        f"{len(test_groups)} {group_unit}"
+    )
+    if overlap:
+        raise RuntimeError(
+            f"{split_group_by}-grouped split leaked {len(overlap)} {group_unit} across "
+            "partitions; this should be impossible and indicates a grouping bug"
+        )
+    return train_indices, val_indices, test_indices, split_group_by
 
 
 def load_iedb_binding_and_elution_records(
@@ -5634,6 +5721,7 @@ def run(args: argparse.Namespace) -> None:
         mhc_sequences=mhc_sequences,
         mhc_exact_inputs=mhc_exact_inputs,
         strict_mhc_resolution=strict_mhc_resolution,
+        ms_low_res_weight=float(getattr(args, "ms_low_res_weight", 0.0)),
     )
     mhc_augmentation_samples = int(getattr(args, "mhc_augmentation_samples", 0))
     mhc_augmentation_max_fraction = float(getattr(args, "mhc_augmentation_max_fraction", 0.05))
@@ -5751,31 +5839,16 @@ def run(args: argparse.Namespace) -> None:
             + ", ".join(f"{name}={len(rows)}" for name, rows in frozen_indices.items())
         )
     elif split_mode == "peptide_group":
-        train_indices, val_indices, test_indices = peptide_grouped_three_way_split_indices(
-            dataset, float(args.val_frac), test_fraction, args.seed
+        train_indices, val_indices, test_indices, _ = _split_and_audit_peptide_grouped(
+            dataset,
+            val_fraction=float(args.val_frac),
+            test_fraction=test_fraction,
+            seed=args.seed,
+            requested_group_by=str(getattr(args, "split_group_by", "auto") or "auto"),
         )
         train_dataset = Subset(dataset, train_indices)
         val_dataset = Subset(dataset, val_indices)
         test_dataset = Subset(dataset, test_indices) if test_indices else None
-        train_peptides = {str(dataset[i].peptide).strip().upper() for i in train_indices}
-        val_peptides = {str(dataset[i].peptide).strip().upper() for i in val_indices}
-        test_peptides = {str(dataset[i].peptide).strip().upper() for i in test_indices}
-        overlap = (
-            (train_peptides & val_peptides)
-            | (train_peptides & test_peptides)
-            | (val_peptides & test_peptides)
-        )
-        print(
-            f"Split: peptide-grouped  train={len(train_indices)} rows / "
-            f"{len(train_peptides)} peptides, val={len(val_indices)} rows / "
-            f"{len(val_peptides)} peptides, test={len(test_indices)} rows / "
-            f"{len(test_peptides)} peptides"
-        )
-        if overlap:
-            raise RuntimeError(
-                f"peptide-grouped split leaked {len(overlap)} peptides across "
-                "partitions; this should be impossible and indicates a grouping bug"
-            )
     else:
         # Row-level split. Retained only to reproduce pre-2026-08 runs: rows are
         # not independent, so validation peptides recur in training (measured
@@ -7008,6 +7081,25 @@ def main(argv=None):
         type=int,
         default=32,
         help="Maximum positive MIL bags per batch used for genotype-substitution contrastive loss",
+    )
+    parser.add_argument(
+        "--ms-low-res-weight",
+        type=float,
+        default=0.0,
+        help=(
+            "Bag weight for low-resolution MS1 elution observations "
+            "(<=0 filters them out; >0 retains them with this bag weight)"
+        ),
+    )
+    parser.add_argument(
+        "--split-group-by",
+        type=str,
+        choices=["auto", "peptide", "il_key"],
+        default="auto",
+        help=(
+            "Grouping key for peptide_group splitting: 'auto' uses il_key whenever MS "
+            "elution samples are present and exact peptide otherwise"
+        ),
     )
     parser.add_argument(
         "--binding-contrastive-weight",

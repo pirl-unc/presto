@@ -56,6 +56,8 @@ PREDICTION_LINEAGE_FIELDS = (
     "mapping_proteome",
     "mapping_proteome_source",
     "mapping_is_canonical_transcript",
+    "is_il_ambiguous_in_proteome",
+    "n_proteome_il_candidates",
 )
 
 
@@ -716,6 +718,8 @@ def _add_mil_predictions(accumulators, predictions, channel, batch, batch_index)
         losses = host(prediction.losses)
         original_counts = host(target.instance_counts)
         evaluated_counts = host(prediction.evaluated_counts)
+        bag_weights = host(target.weights) if target.weights is not None else None
+        weight_denom = target.weight_sum if target.weight_sum > 0 else float(target.support)
         observations = [
             {
                 "observation_kind": "bag",
@@ -733,8 +737,9 @@ def _add_mil_predictions(accumulators, predictions, channel, batch, batch_index)
                 "observation_loss": losses[i],
                 "loss_group": name,
                 "loss_type": "bce",
-                "loss_reduction_weight": 1.0 / target.support,
-                "observation_weight": 1.0,
+                "loss_reduction_weight": (float(bag_weights[i]) if bag_weights is not None else 1.0)
+                / weight_denom,
+                "observation_weight": float(bag_weights[i]) if bag_weights is not None else 1.0,
                 "raw_target": float(target.labels[i]),
                 "raw_unit": "response",
                 "target_unit": "response",
@@ -1081,8 +1086,33 @@ def write_holdout_artifacts(
             writer.writerow([split, metric_name, value])
 
     rows: List[Dict[str, Any]] = []
+    il_holdout_by_task: Dict[str, Dict[str, Any]] = {}
     for accumulator in accumulators.values():
-        rows.extend(accumulator.rows())
+        acc_rows = accumulator.rows()
+        rows.extend(acc_rows)
+        if not acc_rows or accumulator.loss_type == "ce":
+            continue
+        modality = _task_assay_modality(accumulator.task_name)
+        if modality is None:
+            continue
+        cohort_rows = [
+            {
+                "peptide": row.get("peptide", ""),
+                "y_true": row["y_true"],
+                "y_pred": row["y_pred"],
+                "assay_modality": modality,
+                "is_il_ambiguous_in_proteome": row.get("is_il_ambiguous_in_proteome", False),
+                "n_proteome_il_candidates": row.get("n_proteome_il_candidates", 0),
+            }
+            for row in acc_rows
+            if row.get("peptide")
+        ]
+        if cohort_rows:
+            il_holdout_by_task[accumulator.task_name] = summarize_unambiguous_il_holdout(
+                cohort_rows, loss_type=accumulator.loss_type
+            )
+    if il_holdout_by_task:
+        payload["unambiguous_il_holdout"] = il_holdout_by_task
     predictions_path = out_path / f"{split}_predictions.csv"
     with predictions_path.open("w", newline="") as handle:
         writer = csv.DictWriter(
@@ -1125,3 +1155,134 @@ def write_holdout_artifacts(
     if split == "val" or not (out_path / "summary.json").exists():
         (out_path / "summary.json").write_text(rendered_summary)
     return payload
+
+
+def _task_assay_modality(task_name: str) -> Optional[str]:
+    """Map a holdout task name to its assay modality for unambiguous I/L auditing."""
+    name = str(task_name or "").strip().lower()
+    if name in {"elution", "presentation", "ms", "processing"} or name.startswith("elution_"):
+        return "ms"
+    if name.startswith("binding"):
+        return "binding"
+    if name.startswith("stability") or name in {"t_half", "tm"}:
+        return "stability"
+    if name.startswith("kinetics") or name in {"kon", "koff"}:
+        return "kinetics"
+    if name.startswith("tcell") or name in {"immunogenicity", "tcell_mil", "immunogenicity_mil"}:
+        return "tcell"
+    return None
+
+
+def _coerce_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None or value == "":
+        return False
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes"}
+    return bool(value)
+
+
+def _coerce_nonneg_int(value: Any) -> int:
+    if value is None or value == "":
+        return 0
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return parsed if parsed > 0 else 0
+
+
+def summarize_unambiguous_il_holdout(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    loss_type: str = "bce",
+) -> Dict[str, Any]:
+    """Evaluate ``I`` vs. ``L`` discrimination strictly on chemically unambiguous holdouts (#181).
+
+    Each row mapping expects ``peptide``, ``y_true``, ``y_pred`` and optional
+    ``assay_modality`` (default ``"ms"``), ``is_il_ambiguous_in_proteome``
+    (default ``False``), and ``n_proteome_il_candidates`` (default ``0``).
+
+    - Synthetic non-MS assays (``binding``, ``mhc_binding``, ``stability``,
+      ``mhc_stability``, ``kinetics``, ``tcell``, ``synthetic_assay``) are
+      always chemically unambiguous.
+    - I/L-bearing MS rows require **exactly one** resolved host-proteome I/L
+      candidate (``n_proteome_il_candidates == 1`` and
+      ``not is_il_ambiguous_in_proteome``) to be counted as unambiguous.
+    - Unmapped I/L-bearing MS rows (``n_proteome_il_candidates == 0``) are
+      excluded from the unambiguous metrics and counted separately under
+      ``n_unmapped_il_ms_excluded``.
+    - Ambiguous MS rows (``is_il_ambiguous_in_proteome`` or
+      ``n_proteome_il_candidates >= 2``) are excluded from the primary
+      unambiguous ``I/L`` metrics and reported separately under
+      ``ambiguous_ms_*`` for transparent auditing.
+    """
+    from presto.data.ms_equivalence import SYNTHETIC_ASSAY_MODALITIES, il_key
+
+    unambig_true: List[float] = []
+    unambig_pred: List[float] = []
+    il_only_true: List[float] = []
+    il_only_pred: List[float] = []
+    ambig_true: List[float] = []
+    ambig_pred: List[float] = []
+    unmapped_il_true: List[float] = []
+    unmapped_il_pred: List[float] = []
+    unambig_il_keys: set[str] = set()
+    ambig_il_keys: set[str] = set()
+
+    for row in rows:
+        pep = str(row.get("peptide", "") or "").strip().upper()
+        modality = str(row.get("assay_modality", "ms") or "ms").strip().lower()
+        is_synth = modality in SYNTHETIC_ASSAY_MODALITIES
+        has_il = "I" in pep or "L" in pep
+        n_cands = _coerce_nonneg_int(row.get("n_proteome_il_candidates", 0))
+        is_ambig = (not is_synth) and (
+            _coerce_bool(row.get("is_il_ambiguous_in_proteome", False)) or n_cands >= 2
+        )
+        is_unmapped_il_ms = (not is_synth) and (not is_ambig) and has_il and n_cands != 1
+        y_t = float(row["y_true"])
+        y_p = float(row["y_pred"])
+        key = il_key(pep)
+        if is_ambig:
+            ambig_true.append(y_t)
+            ambig_pred.append(y_p)
+            if key:
+                ambig_il_keys.add(key)
+        elif is_unmapped_il_ms:
+            unmapped_il_true.append(y_t)
+            unmapped_il_pred.append(y_p)
+        else:
+            unambig_true.append(y_t)
+            unambig_pred.append(y_p)
+            if key:
+                unambig_il_keys.add(key)
+            if has_il:
+                il_only_true.append(y_t)
+                il_only_pred.append(y_p)
+
+    result: Dict[str, Any] = {
+        "n_total": len(rows),
+        "n_unambiguous": len(unambig_true),
+        "n_unambiguous_il_bearing": len(il_only_true),
+        "n_ambiguous_ms_excluded": len(ambig_true),
+        "n_unmapped_il_ms_excluded": len(unmapped_il_true),
+        "n_unique_unambiguous_il_keys": len(unambig_il_keys),
+        "n_unique_ambiguous_il_keys": len(ambig_il_keys),
+    }
+    if unambig_true:
+        for name, value in metrics_for_loss_type(
+            loss_type, np.asarray(unambig_true), np.asarray(unambig_pred)
+        ).items():
+            result[f"unambiguous_{name}"] = value
+    if il_only_true:
+        for name, value in metrics_for_loss_type(
+            loss_type, np.asarray(il_only_true), np.asarray(il_only_pred)
+        ).items():
+            result[f"unambiguous_il_{name}"] = value
+    if ambig_true:
+        for name, value in metrics_for_loss_type(
+            loss_type, np.asarray(ambig_true), np.asarray(ambig_pred)
+        ).items():
+            result[f"ambiguous_ms_{name}"] = value
+    return result
