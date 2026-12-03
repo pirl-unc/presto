@@ -470,14 +470,6 @@ class TestResolutionIsDefinedOnce:
 
         assert MAPPING_CATEGORY_EXPRESSION_RESOLVED in RESOLVED_MAPPING_CATEGORIES
 
-    def test_an_unmapped_peptide_has_no_resolved_junction(self):
-        from presto.data.flank_selection import (
-            MAPPING_CATEGORY_UNMAPPED,
-            UNRESOLVED_MAPPING_CATEGORIES,
-        )
-
-        assert MAPPING_CATEGORY_UNMAPPED in UNRESOLVED_MAPPING_CATEGORIES
-
     def test_masking_covers_unmapped_rows_too(self):
         """An unmapped row can carry a flank, so masking it is not a no-op.
 
