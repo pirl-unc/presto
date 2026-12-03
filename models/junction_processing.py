@@ -91,3 +91,81 @@ class JunctionProcessing(nn.Module):
                 else self.readout.weight.new_zeros(())
             )
         return sum(corrections.values()), corrections
+
+    def forward_batch(
+        self,
+        items: list[tuple[object, str, torch.Tensor | None]],
+        states: dict[str, torch.Tensor],
+    ) -> list[tuple[torch.Tensor, dict[str, torch.Tensor]]]:
+        """Batched equivalent of ``forward`` across multiple `(row, mhc_class, apc_state)` items."""
+        if not items:
+            return []
+        zero = self.readout.weight.new_zeros(())
+        ref = next(iter(states.values()))
+        pad_cache: dict[int, torch.Tensor] = {}
+
+        def _pad(n: int) -> torch.Tensor:
+            if n not in pad_cache:
+                pad_cache[n] = ref.new_zeros((n, self.d_model))
+            return pad_cache[n]
+
+        empty_seq = _pad(0)
+        ordered_list: list[torch.Tensor] = []
+        flag_rows: list[list[float]] = []
+        state_list: list[torch.Tensor] = []
+        slot_map: list[tuple[int, str]] = []
+
+        for idx, (row, mhc_class, apc_state) in enumerate(items):
+            if mhc_class not in ("I", "II"):
+                raise ValueError("resolved MHC class and N/C boundary required")
+            context = row.context
+            peptide = states[row.peptide]
+            for side in ("N", "C"):
+                flank = context.source_n if side == "N" else context.source_c
+                if flank is None:
+                    continue
+                flank_states = states[flank] if flank else empty_seq
+                left, right = (flank_states, peptide) if side == "N" else (peptide, flank_states)
+                left, right = left[-self.radius :], right[: self.radius]
+                ordered = torch.cat(
+                    [_pad(self.radius - len(left)), left, right, _pad(self.radius - len(right))], 0
+                )
+                present = (
+                    [0.0] * (self.radius - len(left))
+                    + [1.0] * (len(left) + len(right))
+                    + [0.0] * (self.radius - len(right))
+                )
+                terminus = context.n_terminus if side == "N" else context.c_terminus
+                flag_rows.append(
+                    present
+                    + [
+                        float(mhc_class == "I"),
+                        float(mhc_class == "II"),
+                        float(side == "N"),
+                        float(side == "C"),
+                        float(terminus or False),
+                        float(terminus is not None),
+                    ]
+                )
+                ordered_list.append(ordered.flatten())
+                if self.state_width:
+                    if apc_state is None or apc_state.shape != (self.state_width,):
+                        raise ValueError(
+                            "junction correction requires the declared shared APC state"
+                        )
+                    state_list.append(apc_state)
+                slot_map.append((idx, side))
+
+        per_item: list[dict[str, torch.Tensor]] = [{"N": zero, "C": zero} for _ in items]
+        if ordered_list:
+            parts = [
+                torch.stack(ordered_list, dim=0),
+                ref.new_tensor(flag_rows),
+            ]
+            if self.state_width:
+                parts.append(torch.stack(state_list, dim=0))
+            feats = torch.cat(parts, dim=-1)
+            scores = self.readout(self.activation(self.input(feats))).squeeze(-1)
+            for pos, (idx, side) in enumerate(slot_map):
+                per_item[idx][side] = scores[pos]
+        return [(c["N"] + c["C"], c) for c in per_item]

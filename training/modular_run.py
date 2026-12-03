@@ -1015,11 +1015,18 @@ def _fit_index(index, output_dir, *, device, resume):
             )
             if group_params
         ]
-        optimizer = torch.optim.AdamW(param_groups, weight_decay=training["weight_decay"])
+        optimizer_kwargs: dict = {"weight_decay": training["weight_decay"]}
+        if str(device).startswith("cuda"):
+            optimizer_kwargs["fused"] = True
+        optimizer = torch.optim.AdamW(param_groups, **optimizer_kwargs)
     else:
-        optimizer = torch.optim.AdamW(
-            trainable, lr=training["learning_rate"], weight_decay=training["weight_decay"]
-        )
+        optimizer_kwargs = {
+            "lr": training["learning_rate"],
+            "weight_decay": training["weight_decay"],
+        }
+        if str(device).startswith("cuda"):
+            optimizer_kwargs["fused"] = True
+        optimizer = torch.optim.AdamW(trainable, **optimizer_kwargs)
     if saved is not None:
         if saved["optimizer_names"] != optimizer_names(model, optimizer):
             raise ValueError("resume optimizer parameter order or membership changed")
@@ -1286,6 +1293,15 @@ def _fit_index(index, output_dir, *, device, resume):
                 if allele_diff_pool is not None
                 else ()
             )
+            next_step = state["steps"] + 1
+            track_cov = (
+                training["coverage_policy"] != "diagnostic"
+                or next_step <= 64
+                or next_step % 25 == 0
+                or next_step % training["checkpoint_every_steps"] == 0
+                or (training["max_steps"] is not None and next_step >= training["max_steps"])
+                or (validation_interval is not None and next_step % validation_interval == 0)
+            )
             step = train_step(
                 model,
                 optimizer,
@@ -1293,6 +1309,7 @@ def _fit_index(index, output_dir, *, device, resume):
                 scales,
                 identity_rows=identity_rows,
                 identity_weight=training["identity_weight"],
+                track_coverage=track_cov,
                 **(
                     {
                         "processing_pairs": processing_pairs,

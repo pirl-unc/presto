@@ -100,7 +100,7 @@ class HarmonizedAPCState(nn.Module):
     def residual_penalty(self):
         return self.encoder.weight.square().sum()
 
-    def features(self, components, cell):
+    def _feature_values(self, components, cell) -> list[float]:
         values = []
         for _, family, name, part, _ in self.columns:
             if family == "component":
@@ -144,17 +144,47 @@ class HarmonizedAPCState(nn.Module):
                 )
                 value = float(claims[name].state == part)
             values.append(value)
-        return self.encoder.weight.new_tensor(values)
+        return values
 
-    def forward(self, components, cell, mhc_class, source_vector, mhc_hidden):
+    def features(self, components, cell):
+        return self.encoder.weight.new_tensor(self._feature_values(components, cell))
+
+    def compute_state_and_supply_batch(
+        self,
+        items: list[tuple[dict, object, str, torch.Tensor]],
+    ) -> list[tuple[torch.Tensor, dict]]:
+        """Batched equivalent of ``compute_state_and_supply`` across multiple rows."""
+        if not items:
+            return []
+        feat_rows = [self._feature_values(comps, cell) for comps, cell, _, _ in items]
+        features = self.encoder.weight.new_tensor(feat_rows)
+        masks = torch.stack(
+            [self.mask_i if mc == "I" else self.mask_ii for _, _, mc, _ in items], dim=0
+        )
+        source_vecs = torch.stack([sv for _, _, _, sv in items], dim=0)
+        states = torch.tanh(self.encoder(features * masks))
+        supplies = (self.supply(source_vecs) * states).sum(-1)
+        feat_names = [c[0] for c in self.columns]
+        return [
+            (
+                supplies[i],
+                {
+                    "feature_names": feat_names,
+                    "features": features[i],
+                    "pathway_mask": self.mask_i if items[i][2] == "I" else self.mask_ii,
+                    "state": states[i],
+                },
+            )
+            for i in range(len(items))
+        ]
+
+    def compute_state_and_supply(self, components, cell, mhc_class, source_vector):
         features = self.features(components, cell)
         mask = self.mask_i if mhc_class == "I" else self.mask_ii
         state = torch.tanh(self.encoder(features * mask))
         supply = (self.supply(source_vector) * state).sum(-1)
-        selection = (self.selection(mhc_hidden) * state).sum(-1)
         return (
             supply,
-            selection,
             {
                 "feature_names": [c[0] for c in self.columns],
                 "features": features,
@@ -162,3 +192,13 @@ class HarmonizedAPCState(nn.Module):
                 "state": state,
             },
         )
+
+    def compute_selection(self, state, mhc_hidden):
+        return (self.selection(mhc_hidden) * state).sum(-1)
+
+    def forward(self, components, cell, mhc_class, source_vector, mhc_hidden):
+        supply, diagnostics = self.compute_state_and_supply(
+            components, cell, mhc_class, source_vector
+        )
+        selection = self.compute_selection(diagnostics["state"], mhc_hidden)
+        return supply, selection, diagnostics
