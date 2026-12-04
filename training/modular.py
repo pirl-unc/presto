@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 import contextlib
 from dataclasses import asdict
+import math
 import os
 from pathlib import Path
 from typing import Any, Sequence
@@ -207,6 +208,7 @@ def train_step(
     amp_bfloat16: bool = False,
     elution_pmhc_residual_l2_weight: float = 0.0,
     ms_response_elution_l2_weight: float = 0.0,
+    track_coverage: bool = True,
 ) -> dict[str, Any]:
     """One measured vote per row/bag; identity replay is a separate mean CE."""
     if type(model) is not ModularPresto:
@@ -386,45 +388,85 @@ def train_step(
     if not loss.requires_grad:
         raise ValueError("batch contains no trainable loss; frozen rows belong in evaluation")
     loss.backward()
-    before, coverage = {}, {}
-    for name, parameter in model.named_parameters():
+    named_params = list(model.named_parameters())
+    coverage: dict[str, dict[str, Any]] = {}
+    grad_names: list[str] = []
+    grad_tensors: list[torch.Tensor] = []
+    for name, parameter in named_params:
         gradient = parameter.grad
-        if gradient is not None and not torch.isfinite(gradient).all():
-            optimizer.zero_grad(set_to_none=True)
-            raise ValueError(f"nonfinite gradient: {name}")
-        before[name] = parameter.detach().clone()
-        coverage[name] = {
-            "gradient_norm": float(gradient.norm()) if gradient is not None else 0.0,
-            "gradient_present": gradient is not None,
-            "frozen": name in model.frozen_parameters,
-        }
+        if gradient is not None:
+            grad_names.append(name)
+            grad_tensors.append(gradient.detach())
+        if track_coverage:
+            coverage[name] = {
+                "gradient_norm": 0.0,
+                "gradient_present": gradient is not None,
+                "frozen": name in model.frozen_parameters,
+            }
+    if grad_tensors:
+        # Single fused multi-tensor norm check (replaces 400+ individual .norm() + isfinite() ops).
+        g_norms_t = torch._foreach_norm(grad_tensors)
+        g_norm_list = torch.stack([t.float() for t in g_norms_t]).cpu().tolist()
+        for name, g_t, g_norm in zip(grad_names, grad_tensors, g_norm_list, strict=True):
+            if not math.isfinite(g_norm) and not bool(torch.isfinite(g_t).all()):
+                optimizer.zero_grad(set_to_none=True)
+                raise ValueError(f"nonfinite gradient: {name}")
+            if track_coverage:
+                coverage[name]["gradient_norm"] = float(g_norm)
+    before: dict[str, torch.Tensor] = {}
+    if track_coverage:
+        for name, parameter in named_params:
+            before[name] = parameter.detach().clone()
     grad_norm = None
     if grad_clip_norm is not None:
         grad_norm = float(
             torch.nn.utils.clip_grad_norm_(
-                [parameter for parameter in model.parameters() if parameter.grad is not None],
+                [parameter for _, parameter in named_params if parameter.grad is not None],
                 grad_clip_norm,
             )
         )
     optimizer.step()
-    record_feature_updates(model, before)
-    for name, parameter in model.named_parameters():
-        if not torch.isfinite(parameter).all():
-            raise ValueError(f"nonfinite parameter after optimizer update: {name}")
-        change = (parameter.detach() - before[name]).norm().item()
-        coverage[name]["update_norm"] = change
-        evidence = (
-            (parameter.grad.ne(0) & parameter.detach().ne(before[name]))
-            if parameter.grad is not None
-            else torch.zeros_like(parameter, dtype=torch.bool)
+    if track_coverage:
+        record_feature_updates(model, before)
+        p_dets = [parameter.detach() for _, parameter in named_params]
+        b_dets = [before[name] for name, _ in named_params]
+        p_norms_t = torch._foreach_norm(p_dets) if p_dets else ()
+        diffs = torch._foreach_sub(p_dets, b_dets) if p_dets else ()
+        c_norms_t = torch._foreach_norm(diffs) if diffs else ()
+        ev_counts_t: list[torch.Tensor] = []
+        for (name, parameter), p_det, b_det in zip(named_params, p_dets, b_dets, strict=True):
+            if parameter.grad is not None:
+                evidence = parameter.grad.ne(0) & p_det.ne(b_det)
+                model.trained_elements[name] = (
+                    model.trained_elements[name].to(parameter.device) | evidence
+                )
+                ev_counts_t.append(evidence.sum())
+            else:
+                ev_counts_t.append(p_det.new_zeros((), dtype=torch.long))
+        if named_params:
+            p_norm_list = torch.stack([t.float() for t in p_norms_t]).cpu().tolist()
+            for (name, parameter), p_norm in zip(named_params, p_norm_list, strict=True):
+                if not math.isfinite(p_norm) and not bool(torch.isfinite(parameter.detach()).all()):
+                    raise ValueError(f"nonfinite parameter after optimizer update: {name}")
+            c_norm_list = torch.stack([t.float() for t in c_norms_t]).cpu().tolist()
+            ev_cnt_list = torch.stack(ev_counts_t).cpu().tolist()
+            for (name, _), change, count in zip(
+                named_params, c_norm_list, ev_cnt_list, strict=True
+            ):
+                coverage[name]["update_norm"] = float(change)
+                coverage[name]["gradient_and_update"] = int(count) > 0
+                coverage[name]["gradient_and_update_elements"] = int(count)
+        model.trained_parameters.update(
+            name for name, evidence in coverage.items() if evidence["gradient_and_update"]
         )
-        model.trained_elements[name] = model.trained_elements[name].to(parameter.device) | evidence
-        count = int(evidence.sum())
-        coverage[name]["gradient_and_update"] = count > 0
-        coverage[name]["gradient_and_update_elements"] = count
-    model.trained_parameters.update(
-        name for name, evidence in coverage.items() if evidence["gradient_and_update"]
-    )
+    else:
+        if named_params:
+            p_dets = [parameter.detach() for _, parameter in named_params]
+            p_norms_t = torch._foreach_norm(p_dets)
+            p_norm_list = torch.stack([t.float() for t in p_norms_t]).cpu().tolist()
+            for (name, parameter), p_norm in zip(named_params, p_norm_list, strict=True):
+                if not math.isfinite(p_norm) and not bool(torch.isfinite(parameter.detach()).all()):
+                    raise ValueError(f"nonfinite parameter after optimizer update: {name}")
     for row in rows:
         if row.value is not None and row.endpoint != "identity":
             track = model.assay_selection(row)
@@ -439,23 +481,24 @@ def train_step(
     for target, support in model.support.items():
         if parameter_dependencies(model, target) & updated:
             support["validation"] = "not_evaluated"
-    for row in (*rows, *(identity_rows if identity_weight > 0 else ())):
-        if row.endpoint != "identity":
-            continue
-        for name, label in row.identity_labels.items():
-            if name.startswith("peptide_source:"):
-                category = name.split(":", 1)[1]
-                index = model.config.source_categories.index(category)
-                parameter_name = "identity_heads.peptide_source.weight"
-                parameter = model.get_parameter(parameter_name)
-                if (
-                    parameter.grad is not None
-                    and (
-                        parameter.grad[index].ne(0)
-                        & (parameter.detach()[index] - before[parameter_name][index]).ne(0)
-                    ).any()
-                ):
-                    model.source_label_support[category].add(label)
+    if track_coverage:
+        for row in (*rows, *(identity_rows if identity_weight > 0 else ())):
+            if row.endpoint != "identity":
+                continue
+            for name, label in row.identity_labels.items():
+                if name.startswith("peptide_source:"):
+                    category = name.split(":", 1)[1]
+                    index = model.config.source_categories.index(category)
+                    parameter_name = "identity_heads.peptide_source.weight"
+                    parameter = model.get_parameter(parameter_name)
+                    if (
+                        parameter.grad is not None
+                        and (
+                            parameter.grad[index].ne(0)
+                            & (parameter.detach()[index] - before[parameter_name][index]).ne(0)
+                        ).any()
+                    ):
+                        model.source_label_support[category].add(label)
     for name, count in counts.items():
         model.support[name]["observations"] += count
         prefix = (
@@ -476,7 +519,7 @@ def train_step(
                 else parameter.startswith(prefix)
             )
         )
-        if name == "tcell_response" and model.config.tcell_tracks:
+        if name == "tcell_response" and model.config.tcell_tracks and track_coverage:
             trained = any(
                 coverage[parameter]["gradient_and_update"]
                 for parameter in model.tcell_assay_layer.dependencies(ordinal=False)

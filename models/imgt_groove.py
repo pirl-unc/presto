@@ -542,10 +542,19 @@ class IMGTPocketCrossInteraction(nn.Module):
         self,
         core_states: torch.Tensor,
         core_aa_ids: torch.Tensor,
-        pan_groove_ids: torch.Tensor,
+        pan_groove_ids: torch.Tensor | None,
         mhc_class: str,
+        *,
+        unique_pan_groove_ids: torch.Tensor | None = None,
+        allele_indices: torch.Tensor | None = None,
+        allele_groups: list[tuple[int, torch.Tensor]] | None = None,
     ) -> torch.Tensor:
-        """Compute `(B, d_model)` unblurred IMGT pocket-interaction residual."""
+        """Compute `(B, d_model)` unblurred IMGT pocket-interaction residual.
+
+        When ``unique_pan_groove_ids`` `(U, 202)` and ``allele_indices`` `(B,)` are supplied,
+        groove embeddings, LayerNorm, K/V projections, and pocket direct embeddings are computed
+        once per unique allele instead of duplicated `B` times.
+        """
         bsz = core_states.size(0)
         cls_idx = 0 if mhc_class == "I" else 1
 
@@ -556,26 +565,86 @@ class IMGTPocketCrossInteraction(nn.Module):
             + _gather_nine_slots(pep_raw)
             + self.pocket_query_emb[cls_idx].unsqueeze(0)
         )
-        groove_raw = self.groove_norm(
-            self.groove_aa_emb(pan_groove_ids) + self.slot_pos_emb.weight.unsqueeze(0)
-        )
-
         q = self.q_proj(pep_9).view(bsz, 9, self.n_heads, self.head_dim).transpose(1, 2)
-        k = (
-            self.k_proj(groove_raw)
-            .view(bsz, IMGT_PAN_CLASS_NUM_SLOTS, self.n_heads, self.head_dim)
-            .transpose(1, 2)
-        )
-        v = (
-            self.v_proj(groove_raw)
-            .view(bsz, IMGT_PAN_CLASS_NUM_SLOTS, self.n_heads, self.head_dim)
-            .transpose(1, 2)
-        )
         scale = self.head_dim**-0.5
         bias = self.contact_bias[cls_idx].unsqueeze(0)
-        logits = torch.matmul(q, k.transpose(-2, -1)) * scale + bias
-        attn = self.attn_dropout(F.softmax(logits, dim=-1))
-        ctx = torch.matmul(attn, v).transpose(1, 2).contiguous().view(bsz, 9, self.d_model)
+
+        use_unique = unique_pan_groove_ids is not None and allele_indices is not None
+        if use_unique:
+            u_cnt = unique_pan_groove_ids.size(0)
+            groove_raw_u = self.groove_norm(
+                self.groove_aa_emb(unique_pan_groove_ids) + self.slot_pos_emb.weight.unsqueeze(0)
+            )
+            k_u = (
+                self.k_proj(groove_raw_u)
+                .view(u_cnt, IMGT_PAN_CLASS_NUM_SLOTS, self.n_heads, self.head_dim)
+                .transpose(1, 2)
+            )
+            v_u = (
+                self.v_proj(groove_raw_u)
+                .view(u_cnt, IMGT_PAN_CLASS_NUM_SLOTS, self.n_heads, self.head_dim)
+                .transpose(1, 2)
+            )
+            if allele_groups is not None and u_cnt < bsz:
+                ctx_chunks: list[torch.Tensor] = []
+                idx_chunks: list[torch.Tensor] = []
+                small_idx: list[torch.Tensor] = []
+                for u_i, idx_t in allele_groups:
+                    if idx_t.numel() >= 4:
+                        q_u = q.index_select(0, idx_t)
+                        logits_u = (
+                            torch.matmul(q_u, k_u[u_i : u_i + 1].transpose(-2, -1)) * scale + bias
+                        )
+                        attn_u = self.attn_dropout(F.softmax(logits_u, dim=-1))
+                        ctx_chunks.append(torch.matmul(attn_u, v_u[u_i : u_i + 1]))
+                        idx_chunks.append(idx_t)
+                    else:
+                        small_idx.append(idx_t)
+                if small_idx:
+                    s_idx = torch.cat(small_idx, dim=0)
+                    s_al = allele_indices.index_select(0, s_idx)
+                    q_s = q.index_select(0, s_idx)
+                    logits_s = (
+                        torch.matmul(q_s, k_u.index_select(0, s_al).transpose(-2, -1)) * scale
+                        + bias
+                    )
+                    attn_s = self.attn_dropout(F.softmax(logits_s, dim=-1))
+                    ctx_chunks.append(torch.matmul(attn_s, v_u.index_select(0, s_al)))
+                    idx_chunks.append(s_idx)
+                all_ctx = torch.cat(ctx_chunks, dim=0)
+                all_idx = torch.cat(idx_chunks, dim=0)
+                ctx_h = all_ctx.new_empty(all_ctx.shape)
+                ctx_h.index_copy_(0, all_idx, all_ctx)
+                ctx = ctx_h.transpose(1, 2).contiguous().view(bsz, 9, self.d_model)
+            else:
+                k = k_u.index_select(0, allele_indices)
+                v = v_u.index_select(0, allele_indices)
+                logits = torch.matmul(q, k.transpose(-2, -1)) * scale + bias
+                attn = self.attn_dropout(F.softmax(logits, dim=-1))
+                ctx = torch.matmul(attn, v).transpose(1, 2).contiguous().view(bsz, 9, self.d_model)
+            pocket_ids_u = unique_pan_groove_ids.index_select(1, self.pocket_slot_idx)
+            pocket_direct_u = self.direct_pocket_emb(pocket_ids_u).reshape(u_cnt, -1)
+            pocket_direct = pocket_direct_u.index_select(0, allele_indices)
+        else:
+            groove_raw = self.groove_norm(
+                self.groove_aa_emb(pan_groove_ids) + self.slot_pos_emb.weight.unsqueeze(0)
+            )
+            k = (
+                self.k_proj(groove_raw)
+                .view(bsz, IMGT_PAN_CLASS_NUM_SLOTS, self.n_heads, self.head_dim)
+                .transpose(1, 2)
+            )
+            v = (
+                self.v_proj(groove_raw)
+                .view(bsz, IMGT_PAN_CLASS_NUM_SLOTS, self.n_heads, self.head_dim)
+                .transpose(1, 2)
+            )
+            logits = torch.matmul(q, k.transpose(-2, -1)) * scale + bias
+            attn = self.attn_dropout(F.softmax(logits, dim=-1))
+            ctx = torch.matmul(attn, v).transpose(1, 2).contiguous().view(bsz, 9, self.d_model)
+            pocket_ids = pan_groove_ids.index_select(1, self.pocket_slot_idx)
+            pocket_direct = self.direct_pocket_emb(pocket_ids).reshape(bsz, -1)
+
         pocket_ctx = self.attn_out(ctx)
 
         pair_feat = torch.cat([pep_9, pocket_ctx, pep_9 * pocket_ctx], dim=-1)
@@ -584,8 +653,6 @@ class IMGTPocketCrossInteraction(nn.Module):
 
         # 2. Direct softmax-free unblurred 9-pep x S-pocket pseudo-sequence MLP
         pep_9_direct = _gather_nine_slots(self.direct_pep_emb(core_aa_ids)).reshape(bsz, -1)
-        pocket_ids = pan_groove_ids.index_select(1, self.pocket_slot_idx)
-        pocket_direct = self.direct_pocket_emb(pocket_ids).reshape(bsz, -1)
         cls_oh = core_states.new_zeros((bsz, 2))
         cls_oh[:, cls_idx] = 1.0
         direct_out = self.direct_mlp(torch.cat([pep_9_direct, pocket_direct, cls_oh], dim=-1))
@@ -632,8 +699,12 @@ class _SingleClassPocketBilinear(nn.Module):
     def forward(
         self,
         core_aa_ids: torch.Tensor,
-        pocket_ids: torch.Tensor,
+        pocket_ids: torch.Tensor | None,
         pfr: torch.Tensor,
+        *,
+        unique_pocket_ids: torch.Tensor | None = None,
+        allele_indices: torch.Tensor | None = None,
+        allele_groups: list[tuple[int, torch.Tensor]] | None = None,
     ) -> torch.Tensor:
         """core_aa_ids: (B, L>=8), pocket_ids: (B, S), pfr: (B, 3) -> scalar delta_G (B,)."""
         bsz, length = core_aa_ids.shape
@@ -679,10 +750,19 @@ class _SingleClassPocketBilinear(nn.Module):
             u = torch.stack(u_slots, dim=1)
             pb = torch.stack(pb_slots, dim=1).sum(-1)
 
-        s_idx = torch.arange(self.n_mhc, device=dev).unsqueeze(0).expand(bsz, -1)
-        v = self.mhc_v[s_idx, pocket_ids]  # (B, S, R)
-        mb = self.mhc_bias[s_idx, pocket_ids].sum(-1)
-        e_mat = torch.einsum("bpr,bsr->bps", u, v) / math.sqrt(self.d_rank)
+        inv_sqrt_r = 1.0 / math.sqrt(self.d_rank)
+        use_unique = unique_pocket_ids is not None and allele_indices is not None
+        if use_unique:
+            u_cnt = unique_pocket_ids.size(0)
+            s_idx_u = torch.arange(self.n_mhc, device=dev).unsqueeze(0).expand(u_cnt, -1)
+            v_u = self.mhc_v[s_idx_u, unique_pocket_ids]
+            mb = self.mhc_bias[s_idx_u, unique_pocket_ids].sum(-1).index_select(0, allele_indices)
+            e_mat = torch.bmm(u, v_u.index_select(0, allele_indices).transpose(1, 2)) * inv_sqrt_r
+        else:
+            s_idx = torch.arange(self.n_mhc, device=dev).unsqueeze(0).expand(bsz, -1)
+            v = self.mhc_v[s_idx, pocket_ids]  # (B, S, R)
+            mb = self.mhc_bias[s_idx, pocket_ids].sum(-1)
+            e_mat = torch.bmm(u, v.transpose(1, 2)) * inv_sqrt_r
         flat = torch.cat([e_mat.reshape(bsz, -1), pfr.to(dtype=u.dtype)], dim=-1)
         return pb + mb + self.linear_energy(flat).squeeze(-1) + self.mlp(flat).squeeze(-1)
 
@@ -729,9 +809,29 @@ class DirectPocketBilinearHead(nn.Module):
     def forward(
         self,
         core_aa_ids: torch.Tensor,
-        pan_groove_ids: torch.Tensor,
+        pan_groove_ids: torch.Tensor | None,
         pfr: torch.Tensor,
         mhc_class: str,
+        *,
+        unique_pan_groove_ids: torch.Tensor | None = None,
+        allele_indices: torch.Tensor | None = None,
+        allele_groups: list[tuple[int, torch.Tensor]] | None = None,
     ) -> torch.Tensor:
-        pocket_ids = pan_groove_ids.index_select(1, self.pocket_slot_idx)
-        return self.by_class[mhc_class](core_aa_ids, pocket_ids, pfr)
+        unique_pocket_ids = (
+            unique_pan_groove_ids.index_select(1, self.pocket_slot_idx)
+            if unique_pan_groove_ids is not None
+            else None
+        )
+        pocket_ids = (
+            pan_groove_ids.index_select(1, self.pocket_slot_idx)
+            if (pan_groove_ids is not None and unique_pocket_ids is None)
+            else None
+        )
+        return self.by_class[mhc_class](
+            core_aa_ids,
+            pocket_ids,
+            pfr,
+            unique_pocket_ids=unique_pocket_ids,
+            allele_indices=allele_indices,
+            allele_groups=allele_groups,
+        )
