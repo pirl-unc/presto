@@ -165,7 +165,7 @@ class JunctionProcessing(nn.Module):
             if self.state_width:
                 parts.append(torch.stack(state_list, dim=0))
             feats = torch.cat(parts, dim=-1)
-            scores = self.readout(self.activation(self.input(feats))).squeeze(-1)
+            scores_u = self.readout(self.activation(self.input(feats))).squeeze(-1).unbind(0)
             for pos, (idx, side) in enumerate(slot_map):
-                per_item[idx][side] = scores[pos]
+                per_item[idx][side] = scores_u[pos]
         return [(c["N"] + c["C"], c) for c in per_item]

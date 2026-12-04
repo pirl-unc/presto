@@ -165,14 +165,17 @@ class HarmonizedAPCState(nn.Module):
         states = torch.tanh(self.encoder(features * masks))
         supplies = (self.supply(source_vecs) * states).sum(-1)
         feat_names = [c[0] for c in self.columns]
+        sup_u = supplies.unbind(0)
+        feat_u = features.unbind(0)
+        st_u = states.unbind(0)
         return [
             (
-                supplies[i],
+                sup_u[i],
                 {
                     "feature_names": feat_names,
-                    "features": features[i],
+                    "features": feat_u[i],
                     "pathway_mask": self.mask_i if items[i][2] == "I" else self.mask_ii,
-                    "state": states[i],
+                    "state": st_u[i],
                 },
             )
             for i in range(len(items))

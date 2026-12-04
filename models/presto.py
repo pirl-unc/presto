@@ -1141,16 +1141,18 @@ class Presto(nn.Module):
         states_map: dict[str, torch.Tensor] = {}
         for b_names in buckets.values():
             max_len = max(map(len, b_names))
-            cpu_tokens = torch.zeros((len(b_names), max_len), dtype=torch.long)
-            for index, value in enumerate(b_names):
-                cpu_tokens[index, : len(value)] = torch.tensor(
-                    [token_ids[aa] for aa in value], dtype=torch.long
-                )
+            rows_ids = [
+                [token_ids[aa] for aa in value] + [0] * (max_len - len(value)) for value in b_names
+            ]
+            cpu_tokens = torch.tensor(rows_ids, dtype=torch.long)
             tokens = cpu_tokens.to(self.device, non_blocking=self.device.type == "cuda")
             pooled, states = self.encoder(tokens)
+            pooled_u = pooled.unbind(0)
+            states_u = states.unbind(0)
             for index, name in enumerate(b_names):
-                pooled_map[name] = pooled[index]
-                states_map[name] = states[index, : len(name)]
+                pooled_map[name] = pooled_u[index]
+                st_i = states_u[index]
+                states_map[name] = st_i if len(name) == max_len else st_i[: len(name)]
         return pooled_map, states_map
 
     def _groove_states(
@@ -1229,14 +1231,18 @@ class Presto(nn.Module):
                 g_pad = g_pad + self.groove_self_gate * self.groove_self_norm(g_attn)
                 if kpm is not None:
                     g_pad = g_pad.masked_fill(kpm.unsqueeze(-1), 0.0)
+            g_pad_u = g_pad.unbind(0)
             for idx_u, k in enumerate(missing):
-                groove_cache[k] = g_pad[idx_u, : g_lens[idx_u]]
+                g_i = g_pad_u[idx_u]
+                groove_cache[k] = g_i if g_lens[idx_u] == max_g else g_i[: g_lens[idx_u]]
             if self.config.groove_pocket_pool and pocket_cache is not None:
                 q_p = self.groove_pocket_queries.unsqueeze(0).expand(u_cnt, -1, -1)
                 p_out, _ = self.groove_pocket_attn(
                     q_p, g_pad, g_pad, key_padding_mask=kpm, need_weights=False
                 )
-                p_vecs = self.groove_pocket_proj(self.groove_pocket_norm(p_out).reshape(u_cnt, -1))
+                p_vecs = self.groove_pocket_proj(
+                    self.groove_pocket_norm(p_out).reshape(u_cnt, -1)
+                ).unbind(0)
                 for idx_u, (g1_s, g2_s, _) in enumerate(missing):
                     pocket_cache[(g1_s, g2_s)] = p_vecs[idx_u]
         else:
@@ -1449,19 +1455,82 @@ class Presto(nn.Module):
             pooled = pooled + self.imgt_pocket_cross(out, core_ids, pan_ids, mhc_class)
         return pooled
 
+    def _resolve_tail_probs(
+        self,
+        row: Observation,
+        mhc: MHCInput,
+        id_probs_cache: dict[tuple[str, Any], list[float]] | None,
+    ) -> tuple[float, ...] | None:
+        """Resolve exact `(mhc1_probs, mhc2_probs[, mhc_pairing_probs])` for batched pmhc_fusion."""
+        if id_probs_cache is None and self.identity_heads:
+            return None
+        supplied = row.context.species
+        probs_out: list[float] = []
+        for role, mhc_sp, groove in (
+            ("mhc1", mhc.species1, mhc.groove1),
+            ("mhc2", mhc.species2, mhc.groove2),
+        ):
+            if mhc_sp is not None and role in supplied and supplied[role] != mhc_sp:
+                return None
+            val = mhc_sp if mhc_sp is not None else supplied.get(role)
+            pred = (
+                id_probs_cache.get(("mhc_species", groove), ())
+                if (id_probs_cache is not None and groove and "mhc_species" in self.identity_heads)
+                else ()
+            )
+            rf = resolve_field(
+                self.config.species,
+                supplied=val,
+                override=row.context.species_overrides.get(role),
+                prediction=pred,
+                threshold=self.config.identity_threshold,
+            )
+            probs_out.extend(rf.probabilities)
+        if "mhc_pairing" in self.config.auxiliary_context:
+            pred_pair = (
+                id_probs_cache.get(("mhc_pairing", (mhc.groove1, mhc.groove2)), ())
+                if (
+                    id_probs_cache is not None
+                    and mhc.groove1
+                    and mhc.groove2
+                    and "mhc_pairing" in self.identity_heads
+                )
+                else ()
+            )
+            rf_pair = resolve_field(
+                identity_vocabulary(
+                    "mhc_pairing", self.config.species, self.config.source_categories
+                ),
+                supplied=row.context.auxiliary_values.get("mhc_pairing"),
+                override=row.context.auxiliary_overrides.get("mhc_pairing"),
+                prediction=pred_pair,
+                threshold=self.config.identity_threshold,
+            )
+            probs_out.extend(rf_pair.probabilities)
+        return tuple(probs_out)
+
     def _precompute_interactions(
         self,
         rows: Sequence[Observation],
         states: dict[str, torch.Tensor],
         pocket_cache: dict[tuple[str, str], torch.Tensor] | None = None,
         batch_caches: dict[str, dict] | None = None,
+        encoded: dict[str, torch.Tensor] | None = None,
+        id_probs_cache: dict[tuple[str, Any], list[float]] | None = None,
     ) -> dict[tuple[str, str, str, str], torch.Tensor]:
-        """Batch known-class residue cross-attentions and pocket heads sharing unique alleles."""
+        """Batch known-class residue cross-attentions, pocket heads, and pMHC hidden MLPs."""
         if not self.has_pmhc:
             return {}
         has_direct_dg = self.config.direct_pocket_bilinear and hasattr(
             self, "direct_pocket_bilinear"
         )
+        batch_hidden = encoded is not None and batch_caches is not None and len(rows) >= 4
+        need_assay_eps: set[str] = set()
+        need_elut_pmhc_res = False
+        need_half_life_head = False
+        need_elut_ab_mlp = False
+        all_alleles: dict[tuple[str, str], None] = {}
+        hidden_tail_by_key: dict[tuple[str, str, str, str], dict[tuple[float, ...], None]] = {}
         buckets: dict[tuple[int, str], list[tuple[tuple[str, str, str, str], list, str, str]]] = {}
         seen: set[tuple[str, str, str, str]] = set()
         for row in rows:
@@ -1470,11 +1539,30 @@ class Presto(nn.Module):
             route = endpoint_spec(row.endpoint).route
             if route not in ("pmhc", "cellular", "tcr", "tcr_cellular"):
                 continue
+            if batch_hidden:
+                if self.staged_elution and row.endpoint == "elution_observation":
+                    if self.config.elution_affinity_endpoint in self.assay_endpoints:
+                        need_assay_eps.add(self.config.elution_affinity_endpoint)
+                    if self.config.elution_pmhc_residual:
+                        need_elut_pmhc_res = True
+                    if self.elution_stability:
+                        need_half_life_head = True
+                    if self.config.elution_mhc_abundance:
+                        need_elut_ab_mlp = True
+                elif row.endpoint == "half_life" and "half_life" in self.heads:
+                    need_half_life_head = True
+                elif row.endpoint in self.assay_endpoints:
+                    need_assay_eps.add(row.endpoint)
             for mhc in row.mhc:
                 mhc_class = mhc.class_override or mhc.mhc_class
                 if mhc_class not in self.config.mhc_classes:
                     continue
+                all_alleles[(mhc.groove1, mhc.groove2)] = None
                 key = (row.peptide, mhc.groove1, mhc.groove2, mhc_class)
+                if batch_hidden:
+                    tp = self._resolve_tail_probs(row, mhc, id_probs_cache)
+                    if tp is not None:
+                        hidden_tail_by_key.setdefault(key, {})[tp] = None
                 if key in seen:
                     continue
                 seen.add(key)
@@ -1490,12 +1578,38 @@ class Presto(nn.Module):
                     (key, reg_cands, mhc.groove1, mhc.groove2)
                 )
 
+        if batch_hidden and need_elut_ab_mlp and all_alleles:
+            ab_mlp_cache = batch_caches.setdefault("elut_ab_mlp", {})
+            al_list = list(all_alleles.keys())
+            al_pairs = torch.stack(
+                [torch.cat([encoded[g1], encoded[g2]], dim=-1) for g1, g2 in al_list], dim=0
+            )
+            ab_mlp_out = self.elution_mhc_abundance_mlp(al_pairs).squeeze(-1).unbind(0)
+            for idx_a, (g1, g2) in enumerate(al_list):
+                ab_mlp_cache[(g1, g2)] = ab_mlp_out[idx_a]
+
         need_any_pocket_pair = self.config.imgt_pocket_cross or (
             batch_caches is not None and has_direct_dg
         )
         direct_dg_cache = (
             batch_caches.setdefault("direct_dg", {})
             if (batch_caches is not None and has_direct_dg)
+            else None
+        )
+        pmhc_hidden_cache = batch_caches.setdefault("pmhc_hidden", {}) if batch_hidden else None
+        assay_score_cache = (
+            batch_caches.setdefault("assay_score", {})
+            if (batch_hidden and need_assay_eps)
+            else None
+        )
+        elut_pmhc_res_cache = (
+            batch_caches.setdefault("elut_pmhc_res", {})
+            if (batch_hidden and need_elut_pmhc_res)
+            else None
+        )
+        hl_head_cache = (
+            batch_caches.setdefault("hl_head", {})
+            if (batch_hidden and need_half_life_head)
             else None
         )
         cache: dict[tuple[str, str, str, str], torch.Tensor] = {}
@@ -1515,13 +1629,17 @@ class Presto(nn.Module):
         )
 
         for (_, mhc_class), items in buckets.items():
-            q_tensors, spans = [], []
+            q_chunks, spans = [], []
             core_id_rows, pfr_rows = [], []
             bucket_allele_to_idx: dict[tuple[str, str, str], int] = {}
             bucket_grooves: list[torch.Tensor] = []
             bucket_pan_id_rows: list[tuple[int, ...]] = []
             allele_idx_rows: list[int] = []
             by_allele_pos: dict[int, list[int]] = {}
+            unique_peps: dict[str, list] = {}
+            pep_q_memo: dict[str, torch.Tensor] = {}
+            pep_core_ids_memo: dict[str, list[tuple[int, ...]]] = {}
+            pep_pfr_memo: dict[str, list[list[float]]] = {}
             offset = 0
             for key, reg_cands, g1, g2 in items:
                 g_key = (g1, g2, mhc_class)
@@ -1537,20 +1655,42 @@ class Presto(nn.Module):
                             pan_id_memo[g_key] = pan_ids_tuple
                         bucket_pan_id_rows.append(pan_ids_tuple)
                 pep = key[0]
-                pep_states = states[pep]
-                pos_list = by_allele_pos.setdefault(al_i, [])
-                for j, (start, core, pfr_vals) in enumerate(reg_cands):
-                    q_tensors.append(0.5 * (states[core] + pep_states[start : start + len(core)]))
-                    allele_idx_rows.append(al_i)
-                    pos_list.append(offset + j)
+                if pmhc_hidden_cache is not None and self.config.pmhc_pfr_conditioning:
+                    unique_peps.setdefault(pep, reg_cands)
+                n_rc = len(reg_cands)
+                by_allele_pos.setdefault(al_i, []).extend(range(offset, offset + n_rc))
+                allele_idx_rows.extend([al_i] * n_rc)
+                pq = pep_q_memo.get(pep)
+                if pq is None:
+                    pep_states = states[pep]
+                    if n_rc == 1:
+                        start0, core0, _ = reg_cands[0]
+                        pq = (
+                            0.5 * (states[core0] + pep_states[start0 : start0 + len(core0)])
+                        ).unsqueeze(0)
+                    else:
+                        core_stack = torch.stack([states[core] for _, core, _ in reg_cands], dim=0)
+                        pep_stack = torch.stack(
+                            [pep_states[start : start + len(core)] for start, core, _ in reg_cands],
+                            dim=0,
+                        )
+                        pq = 0.5 * (core_stack + pep_stack)
+                    pep_q_memo[pep] = pq
                     if need_any_pocket_pair:
-                        core_id_rows.append(peptide_core_aa_ids(core))
+                        pep_core_ids_memo[pep] = [
+                            peptide_core_aa_ids(core) for _, core, _ in reg_cands
+                        ]
                     if direct_dg_cache is not None:
-                        pfr_rows.append(pfr_vals)
-                spans.append((key, offset, offset + len(reg_cands)))
-                offset += len(reg_cands)
+                        pep_pfr_memo[pep] = [pfr_vals for _, _, pfr_vals in reg_cands]
+                q_chunks.append(pq)
+                if need_any_pocket_pair:
+                    core_id_rows.extend(pep_core_ids_memo[pep])
+                if direct_dg_cache is not None:
+                    pfr_rows.extend(pep_pfr_memo[pep])
+                spans.append((key, offset, offset + n_rc))
+                offset += n_rc
 
-            queries = torch.stack(q_tensors, dim=0)
+            queries = torch.cat(q_chunks, dim=0)
             if self.config.query_anchor_embedding:
                 queries = self._add_query_anchor_embedding(queries, mhc_class)
             allele_indices_t = torch.tensor(
@@ -1614,10 +1754,126 @@ class Presto(nn.Module):
                     allele_indices=allele_indices_t,
                     allele_groups=allele_groups,
                 )
-            for key, start_i, end_i in spans:
-                cache[key] = pooled[start_i:end_i]
-                if direct_dg_all is not None:
-                    direct_dg_cache[key] = direct_dg_all[start_i:end_i]
+            span_sizes = [end_i - start_i for _, start_i, end_i in spans]
+            pooled_splits = torch.split(pooled, span_sizes, dim=0)
+            dg_splits = (
+                torch.split(direct_dg_all, span_sizes, dim=0) if direct_dg_all is not None else None
+            )
+            for idx_s, (key, _start_i, _end_i) in enumerate(spans):
+                cache[key] = pooled_splits[idx_s]
+                if dg_splits is not None:
+                    direct_dg_cache[key] = dg_splits[idx_s]
+
+            if pmhc_hidden_cache is not None and spans:
+                pfr_mlp_by_pep: dict[str, torch.Tensor] = {}
+                if self.config.pmhc_pfr_conditioning and unique_peps:
+                    pfr_chunks, pfr_spans = [], []
+                    p_off = 0
+                    for pep, rc in unique_peps.items():
+                        pf = self._pfr_features(pep, rc, states)
+                        pfr_chunks.append(pf)
+                        pfr_spans.append((pep, p_off, p_off + pf.size(0)))
+                        p_off += pf.size(0)
+                    pfr_out_all = self.pmhc_pfr_mlp(torch.cat(pfr_chunks, dim=0))
+                    pfr_sizes = [pe - ps for _, ps, pe in pfr_spans]
+                    for (pep, _ps, _pe), pfr_sp in zip(
+                        pfr_spans, torch.split(pfr_out_all, pfr_sizes, dim=0), strict=True
+                    ):
+                        pfr_mlp_by_pep[pep] = pfr_sp
+
+                h_spans: list[tuple[tuple[str, str, str, str, tuple[float, ...]], int, int]] = []
+                cand_chunks, tail_chunks, add_chunks = [], [], []
+                h_off = 0
+                tail_tensor_memo: dict[tuple[str, str, tuple[float, ...]], torch.Tensor] = {}
+                for idx_s, (key, start_i, end_i) in enumerate(spans):
+                    tp_map = hidden_tail_by_key.get(key)
+                    if not tp_map:
+                        continue
+                    pep, g1, g2, mc = key
+                    n_reg = end_i - start_i
+                    cand_v = pooled_splits[idx_s]
+                    pfr_v = pfr_mlp_by_pep.get(pep)
+                    pock_v = (
+                        pocket_cache.get((g1, g2))
+                        if (self.config.groove_pocket_pool and pocket_cache is not None)
+                        else None
+                    )
+                    for tp in tp_map:
+                        tt_key = (g1, g2, tp)
+                        st_vec = tail_tensor_memo.get(tt_key)
+                        if st_vec is None:
+                            st_vec = torch.cat([encoded[g1], encoded[g2], self._tensor(list(tp))])
+                            tail_tensor_memo[tt_key] = st_vec
+                        cand_chunks.append(cand_v)
+                        tail_chunks.append(st_vec.unsqueeze(0).expand(n_reg, -1))
+                        add_v = pfr_v
+                        if pock_v is not None:
+                            add_v = (
+                                pock_v.unsqueeze(0).expand(n_reg, -1)
+                                if add_v is None
+                                else add_v + pock_v.unsqueeze(0)
+                            )
+                        add_chunks.append(add_v)
+                        h_spans.append(((pep, g1, g2, mc, tp), h_off, h_off + n_reg))
+                        h_off += n_reg
+                if h_spans:
+                    fusion_in = torch.cat(
+                        [torch.cat(cand_chunks, dim=0), torch.cat(tail_chunks, dim=0)], dim=-1
+                    )
+                    hidden_all = self.pmhc_fusion(fusion_in)
+                    if any(a is not None for a in add_chunks):
+                        add_full = torch.cat(
+                            [
+                                a
+                                if a is not None
+                                else hidden_all.new_zeros((c.size(0), hidden_all.size(-1)))
+                                for a, c in zip(add_chunks, cand_chunks, strict=True)
+                            ],
+                            dim=0,
+                        )
+                        hidden_all = hidden_all + add_full
+                    if self.config.pmhc_refine:
+                        hidden_all = hidden_all + self.pmhc_refine(hidden_all)
+
+                    ep_scores_all: dict[str, torch.Tensor] = {}
+                    if assay_score_cache is not None:
+                        for ep in need_assay_eps:
+                            ep_scores_all[ep] = self.assay_layer.score(hidden_all, ep)
+                    elut_res_all = None
+                    if elut_pmhc_res_cache is not None:
+                        cls_oh_all = (
+                            self._class_one_hot[0 if mhc_class == "I" else 1]
+                            .to(dtype=hidden_all.dtype)
+                            .unsqueeze(0)
+                            .expand(hidden_all.size(0), -1)
+                        )
+                        elut_res_all = self.elution_pmhc_mlp(
+                            torch.cat([hidden_all, cls_oh_all], dim=-1)
+                        ).squeeze(-1)
+                    hl_all = (
+                        self.heads["half_life"](hidden_all).squeeze(-1)
+                        if hl_head_cache is not None
+                        else None
+                    )
+                    h_sizes = [he - hs for _, hs, he in h_spans]
+                    h_splits = torch.split(hidden_all, h_sizes, dim=0)
+                    ep_splits = {
+                        ep: torch.split(sc, h_sizes, dim=0) for ep, sc in ep_scores_all.items()
+                    }
+                    elut_res_splits = (
+                        torch.split(elut_res_all, h_sizes, dim=0)
+                        if elut_res_all is not None
+                        else None
+                    )
+                    hl_splits = torch.split(hl_all, h_sizes, dim=0) if hl_all is not None else None
+                    for idx_h, (h_key, _hs, _he) in enumerate(h_spans):
+                        pmhc_hidden_cache[h_key] = h_splits[idx_h]
+                        for ep, sp in ep_splits.items():
+                            assay_score_cache[(ep, h_key)] = sp[idx_h]
+                        if elut_res_splits is not None:
+                            elut_pmhc_res_cache[h_key] = elut_res_splits[idx_h]
+                        if hl_splits is not None:
+                            hl_head_cache[h_key] = hl_splits[idx_h]
         return cache
 
     def _precompute_identities(
@@ -1662,16 +1918,19 @@ class Presto(nn.Module):
                 # Independent sigmoids represented as two logits [0, logit] per category.
                 stacked = torch.stack([torch.zeros_like(out), out], dim=-1)
                 probs = stacked.detach().softmax(-1).cpu().tolist()
+                stacked_u = stacked.unbind(0)
                 for idx_k, k in enumerate(keys):
+                    row_u = stacked_u[idx_k].unbind(0)
                     for idx_c, cat in enumerate(self.config.source_categories):
                         ck = (f"peptide_source:{cat}", k)
-                        logits_cache[ck] = stacked[idx_k, idx_c]
+                        logits_cache[ck] = row_u[idx_c]
                         probs_cache[ck] = probs[idx_k][idx_c]
             else:
                 probs = out.detach().softmax(-1).cpu().tolist()
+                out_u = out.unbind(0)
                 for idx_k, k in enumerate(keys):
                     ck = (head_name, k)
-                    logits_cache[ck] = out[idx_k]
+                    logits_cache[ck] = out_u[idx_k]
                     probs_cache[ck] = probs[idx_k]
 
         if peps and "peptide_source" in self.identity_heads:
@@ -1739,21 +1998,52 @@ class Presto(nn.Module):
         """Peptide-only PFR_N, PFR_C (up to 3 residues each) and length/overhang geometry."""
         pep_states = token_states[peptide]
         pep_len = len(peptide)
-        zero_d = self._zero(self.config.d_model)
-        pfr_n_list, pfr_c_list, geom_rows = [], [], []
         len_scaled = (pep_len - 9.0) / 4.0
-        for start, core, pfr in register_candidates:
+        n_rc = len(register_candidates)
+        if n_rc == 1:
+            start, core, pfr = register_candidates[0]
+            zero_d = pep_states.new_zeros(self.config.d_model)
             n_start = max(0, start - 3)
-            pfr_n_list.append(pep_states[n_start:start].mean(0) if start > n_start else zero_d)
+            pfr_n = pep_states[n_start:start].mean(0) if start > n_start else zero_d
             c_start = start + len(core)
             c_end = min(pep_len, c_start + 3)
-            pfr_c_list.append(pep_states[c_start:c_end].mean(0) if c_end > c_start else zero_d)
-            geom_rows.append(
-                [pfr[0], pfr[1], pfr[2], float(start > 0), float(c_start < pep_len), len_scaled]
+            pfr_c = pep_states[c_start:c_end].mean(0) if c_end > c_start else zero_d
+            geom = pep_states.new_tensor(
+                [[pfr[0], pfr[1], pfr[2], float(start > 0), float(c_start < pep_len), len_scaled]]
             )
-        return torch.cat(
-            [torch.stack(pfr_n_list), torch.stack(pfr_c_list), self._tensor(geom_rows)], dim=-1
+            return torch.cat([pfr_n.unsqueeze(0), pfr_c.unsqueeze(0), geom], dim=-1)
+        pad3 = pep_states.new_zeros((3, self.config.d_model))
+        padded = torch.cat([pad3, pep_states, pad3], dim=0)
+        starts_t = torch.tensor(
+            [rc[0] for rc in register_candidates], dtype=torch.long, device=pep_states.device
         )
+        ends_t = torch.tensor(
+            [rc[0] + len(rc[1]) for rc in register_candidates],
+            dtype=torch.long,
+            device=pep_states.device,
+        )
+        pfr_n_b = (
+            padded.index_select(0, starts_t)
+            + padded.index_select(0, starts_t + 1)
+            + padded.index_select(0, starts_t + 2)
+        ) / starts_t.clamp(max=3).clamp_min(1).to(dtype=pep_states.dtype).unsqueeze(-1)
+        pfr_c_b = (
+            padded.index_select(0, ends_t + 3)
+            + padded.index_select(0, ends_t + 4)
+            + padded.index_select(0, ends_t + 5)
+        ) / (pep_len - ends_t).clamp(max=3).clamp_min(1).to(dtype=pep_states.dtype).unsqueeze(-1)
+        geom_rows = [
+            [
+                pfr[0],
+                pfr[1],
+                pfr[2],
+                float(start > 0),
+                float(start + len(core) < pep_len),
+                len_scaled,
+            ]
+            for start, core, pfr in register_candidates
+        ]
+        return torch.cat([pfr_n_b, pfr_c_b, pep_states.new_tensor(geom_rows)], dim=-1)
 
     def _identity(self, row, mhc, encoded, id_logits_cache=None):
         result = {}
@@ -2078,6 +2368,8 @@ class Presto(nn.Module):
         selection=None,
         precomputed_affinity=None,
         mhc_class: str | None = None,
+        precomputed_pmhc_res=None,
+        precomputed_stability=None,
     ):
         """Elution logit with binding/stability entering only via their own scores.
 
@@ -2111,13 +2403,16 @@ class Presto(nn.Module):
             endpoint_spec(affinity_endpoint).register_direction * affinity * self._register_beta()
         ).log_softmax(0)
         if self.config.elution_pmhc_residual:
-            cls_oh = (
-                self._class_one_hot[0 if (mhc_class or "I") == "I" else 1]
-                .to(dtype=hidden.dtype)
-                .unsqueeze(0)
-                .expand(len(hidden), -1)
-            )
-            pmhc_res_scores = self.elution_pmhc_mlp(torch.cat([hidden, cls_oh], -1)).squeeze(-1)
+            if precomputed_pmhc_res is not None:
+                pmhc_res_scores = precomputed_pmhc_res
+            else:
+                cls_oh = (
+                    self._class_one_hot[0 if (mhc_class or "I") == "I" else 1]
+                    .to(dtype=hidden.dtype)
+                    .unsqueeze(0)
+                    .expand(len(hidden), -1)
+                )
+                pmhc_res_scores = self.elution_pmhc_mlp(torch.cat([hidden, cls_oh], -1)).squeeze(-1)
             # `log_weights` is already normalized via log_softmax(0), so logsumexp(log_weights)==0.
             pmhc_res_pooled = torch.logsumexp(log_weights + pmhc_res_scores, 0)
             terms["pmhc_residual"] = pmhc_res_pooled
@@ -2132,8 +2427,13 @@ class Presto(nn.Module):
             total = total + terms["selection"]
             attention = (log_weights + selection).softmax(0)
         if self.elution_stability:
+            stab_raw = (
+                precomputed_stability
+                if precomputed_stability is not None
+                else self.heads["half_life"](hidden).squeeze(-1)
+            )
             stability, _ = self._pool_model_registers(
-                self.heads["half_life"](hidden).squeeze(-1),
+                stab_raw,
                 endpoint_spec("half_life").register_direction,
             )
             if self.config.elution_pmhc_residual:
@@ -2325,7 +2625,24 @@ class Presto(nn.Module):
         tcell_intensity_panel = {key: [] for key in tcell_panel}
         selected_tcell = self.tcell_selection(row)
         contextual = endpoint_spec(row.endpoint).route != "pmhc"
-        if contextual:
+        staged = self.staged_elution and row.endpoint == "elution_observation"
+        staged_elut_cache = batch_caches.get("staged_elut") if batch_caches is not None else None
+        tail_probs = list(species["mhc1"].probabilities) + list(species["mhc2"].probabilities)
+        if "mhc_pairing" in self.config.auxiliary_context:
+            tail_probs.extend(auxiliary["mhc_pairing"].probabilities)
+        tail_probs_tuple = tuple(tail_probs)
+        all_staged_cached = (
+            staged
+            and staged_elut_cache is not None
+            and not (junction_variants and len(junction_variants) > 1)
+            and all(
+                (id(row), mhc.groove1, mhc.groove2, ("I", "II")[c_i], tail_probs_tuple)
+                in staged_elut_cache
+                for c_i, w in enumerate(class_field.probabilities)
+                if w != 0
+            )
+        )
+        if contextual and not all_staged_cached:
             ctx_key = (
                 tuple(tuple(species[r].probabilities) for r in self.config.context_species),
                 species["apc"].value,
@@ -2343,32 +2660,20 @@ class Presto(nn.Module):
         else:
             ctx_key = None
             context = None
-        staged = self.staged_elution and row.endpoint == "elution_observation"
         processing_context = context
-        if staged and self.harmonized_apc:
+        if staged and self.harmonized_apc and context is not None:
             start, stop = self.apc_context_slice
             processing_context = torch.cat([context[:start], context[stop:]])
-        tail_probs = list(species["mhc1"].probabilities) + list(species["mhc2"].probabilities)
-        if "mhc_pairing" in self.config.auxiliary_context:
-            tail_probs.extend(auxiliary["mhc_pairing"].probabilities)
-        static_tail = torch.cat(
-            [encoded[mhc.groove1], encoded[mhc.groove2], self._tensor(tail_probs)]
+        pmhc_hidden_cache = batch_caches.get("pmhc_hidden") if batch_caches is not None else None
+        assay_score_cache = batch_caches.get("assay_score") if batch_caches is not None else None
+        elut_pmhc_res_cache = (
+            batch_caches.get("elut_pmhc_res") if batch_caches is not None else None
         )
+        hl_head_cache = batch_caches.get("hl_head") if batch_caches is not None else None
+        elut_ab_mlp_cache = batch_caches.get("elut_ab_mlp") if batch_caches is not None else None
+        static_tail = None
         pocket_vec = None
-        if self.config.groove_pocket_pool:
-            g_key = (mhc.groove1, mhc.groove2)
-            pocket_vec = (
-                pocket_cache[g_key]
-                if pocket_cache is not None and g_key in pocket_cache
-                else self._groove_pocket_vector(
-                    self._groove_states(
-                        mhc.groove1,
-                        mhc.groove2,
-                        token_states,
-                        mhc_class=mhc.class_override or mhc.mhc_class or "I",
-                    )
-                )
-            )
+        spec = endpoint_spec(row.endpoint)
         for index, weight in enumerate(class_field.probabilities):
             if weight == 0:
                 continue
@@ -2380,36 +2685,85 @@ class Presto(nn.Module):
                 mhc_class,
                 class1_overhang=self.config.class1_overhang_registers,
             )
+            staged_key = (id(row), mhc.groove1, mhc.groove2, mhc_class, tail_probs_tuple)
+            if (
+                staged
+                and staged_elut_cache is not None
+                and not (junction_variants and len(junction_variants) > 1)
+                and staged_key in staged_elut_cache
+            ):
+                scores, value, attention, entropy_val, terms = staged_elut_cache[staged_key]
+                pooled.append(value if weight == 1.0 else weight * value)
+                register_info.append(
+                    {
+                        "class": mhc_class,
+                        "class_probability": weight,
+                        "flank_representation": self.config.peptide_context,
+                        "starts": [x[0] for x in register_candidates],
+                        "weights": attention,
+                        "candidate_scores": scores,
+                        "pooling": (
+                            "thermodynamic_logsumexp"
+                            if self.config.register_pooling_mode == "thermodynamic"
+                            else "normalized_logsumexp_model_units"
+                        ),
+                        "direction": spec.register_direction,
+                        "entropy": entropy_val,
+                        "elution_terms": terms,
+                    }
+                )
+                continue
             cache_key = (row.peptide, mhc.groove1, mhc.groove2, mhc_class)
-            candidate_vectors = (
-                interaction_cache[cache_key]
-                if interaction_cache is not None and cache_key in interaction_cache
-                else self._interaction_candidates(
-                    row.peptide, mhc, register_candidates, token_states, mhc_class=mhc_class
+            hidden_key = (row.peptide, mhc.groove1, mhc.groove2, mhc_class, tail_probs_tuple)
+            if pmhc_hidden_cache is not None and hidden_key in pmhc_hidden_cache:
+                hidden = pmhc_hidden_cache[hidden_key]
+            else:
+                if static_tail is None:
+                    static_tail = torch.cat(
+                        [encoded[mhc.groove1], encoded[mhc.groove2], self._tensor(tail_probs)]
+                    )
+                if self.config.groove_pocket_pool and pocket_vec is None:
+                    g_key = (mhc.groove1, mhc.groove2)
+                    pocket_vec = (
+                        pocket_cache[g_key]
+                        if pocket_cache is not None and g_key in pocket_cache
+                        else self._groove_pocket_vector(
+                            self._groove_states(
+                                mhc.groove1,
+                                mhc.groove2,
+                                token_states,
+                                mhc_class=mhc.class_override or mhc.mhc_class or "I",
+                            )
+                        )
+                    )
+                candidate_vectors = (
+                    interaction_cache[cache_key]
+                    if interaction_cache is not None and cache_key in interaction_cache
+                    else self._interaction_candidates(
+                        row.peptide, mhc, register_candidates, token_states, mhc_class=mhc_class
+                    )
                 )
-            )
-            hidden = self.pmhc_fusion(
-                torch.cat(
-                    [
-                        candidate_vectors,
-                        static_tail.unsqueeze(0).expand(len(register_candidates), -1),
-                    ],
-                    dim=-1,
+                hidden = self.pmhc_fusion(
+                    torch.cat(
+                        [
+                            candidate_vectors,
+                            static_tail.unsqueeze(0).expand(len(register_candidates), -1),
+                        ],
+                        dim=-1,
+                    )
                 )
-            )
-            if self.config.pmhc_pfr_conditioning:
-                hidden = hidden + self.pmhc_pfr_mlp(
-                    self._pfr_features(row.peptide, register_candidates, token_states)
-                )
-            if pocket_vec is not None:
-                hidden = hidden + pocket_vec.unsqueeze(0)
-            if self.config.pmhc_refine:
-                hidden = hidden + self.pmhc_refine(hidden)
+                if self.config.pmhc_pfr_conditioning:
+                    hidden = hidden + self.pmhc_pfr_mlp(
+                        self._pfr_features(row.peptide, register_candidates, token_states)
+                    )
+                if pocket_vec is not None:
+                    hidden = hidden + pocket_vec.unsqueeze(0)
+                if self.config.pmhc_refine:
+                    hidden = hidden + self.pmhc_refine(hidden)
             if contextual and not staged and not tcell_panel:
                 hidden = self.context_fusion(
                     torch.cat([hidden, context.expand(len(hidden), -1)], -1)
                 )
-            spec = endpoint_spec(row.endpoint)
             if staged or tcell_panel or row.endpoint in self.assay_endpoints:
                 direct_dg_cache = (
                     batch_caches.get("direct_dg") if batch_caches is not None else None
@@ -2422,12 +2776,29 @@ class Presto(nn.Module):
                     )
             else:
                 direct_dg = None
+            pre_elut_pmhc_res = (
+                elut_pmhc_res_cache[hidden_key]
+                if (elut_pmhc_res_cache is not None and hidden_key in elut_pmhc_res_cache)
+                else None
+            )
+            pre_hl_base = (
+                hl_head_cache[hidden_key]
+                if (hl_head_cache is not None and hidden_key in hl_head_cache)
+                else None
+            )
             terms = None
             if staged:
                 precomputed_affinity = None
                 if self.config.elution_shared_processing or direct_dg is not None:
                     aff_ep = self.config.elution_affinity_endpoint
-                    precomputed_affinity = self.assay_layer.score(hidden, aff_ep)
+                    precomputed_affinity = (
+                        assay_score_cache[(aff_ep, hidden_key)]
+                        if (
+                            assay_score_cache is not None
+                            and (aff_ep, hidden_key) in assay_score_cache
+                        )
+                        else self.assay_layer.score(hidden, aff_ep)
+                    )
                     if direct_dg is not None:
                         precomputed_affinity = precomputed_affinity + direct_dg
                     if self.config.elution_detach_affinity:
@@ -2535,11 +2906,18 @@ class Presto(nn.Module):
                     selection,
                     precomputed_affinity=precomputed_affinity,
                     mhc_class=mhc_class,
+                    precomputed_pmhc_res=pre_elut_pmhc_res,
+                    precomputed_stability=pre_hl_base,
                 )
                 if self.config.elution_mhc_abundance:
-                    mhc_abund = self.elution_mhc_abundance_mlp(
-                        torch.cat([encoded[mhc.groove1], encoded[mhc.groove2]], dim=-1)
-                    ).squeeze(-1)
+                    ab_g_key = (mhc.groove1, mhc.groove2)
+                    mhc_abund = (
+                        elut_ab_mlp_cache[ab_g_key]
+                        if (elut_ab_mlp_cache is not None and ab_g_key in elut_ab_mlp_cache)
+                        else self.elution_mhc_abundance_mlp(
+                            torch.cat([encoded[mhc.groove1], encoded[mhc.groove2]], dim=-1)
+                        ).squeeze(-1)
+                    )
                     value = value + mhc_abund
                     terms["mhc_abundance"] = mhc_abund
                 if state_diagnostics is not None:
@@ -2767,13 +3145,21 @@ class Presto(nn.Module):
                         tcell_panel[key].append(weight * positivity)
                         tcell_intensity_panel[key].append(weight * ordinal)
             else:
-                scores = (
-                    self._component_score(row.endpoint, "cellular", hidden)
-                    if "cellular" in spec.parts
-                    else self.assay_layer.score(hidden, row.endpoint)
-                    if row.endpoint in self.assay_endpoints
-                    else self.heads[row.endpoint](hidden).squeeze(-1)
-                )
+                if "cellular" in spec.parts:
+                    scores = self._component_score(row.endpoint, "cellular", hidden)
+                elif row.endpoint in self.assay_endpoints:
+                    scores = (
+                        assay_score_cache[(row.endpoint, hidden_key)]
+                        if (
+                            assay_score_cache is not None
+                            and (row.endpoint, hidden_key) in assay_score_cache
+                        )
+                        else self.assay_layer.score(hidden, row.endpoint)
+                    )
+                elif row.endpoint == "half_life" and pre_hl_base is not None:
+                    scores = pre_hl_base
+                else:
+                    scores = self.heads[row.endpoint](hidden).squeeze(-1)
                 if row.endpoint in self.assay_endpoints and direct_dg is not None:
                     scores = scores + direct_dg
                 cls_off_key = f"{row.endpoint}__{mhc_class}"
@@ -2785,7 +3171,7 @@ class Presto(nn.Module):
                     scores = scores + self.assay_class_offset[cls_off_key]
                 value, attention = self._pool_model_registers(scores, spec.register_direction)
             if not tcell_panel or selected_tcell is not None:
-                pooled.append(weight * value)
+                pooled.append(value if weight == 1.0 else weight * value)
             if panel:
                 cls_off_key = f"{row.endpoint}__{mhc_class}"
                 cls_off = (
@@ -2838,12 +3224,21 @@ class Presto(nn.Module):
             "auxiliary": {name: asdict(value) for name, value in auxiliary.items()},
         }
         return (
-            torch.stack(pooled).sum(0) if pooled else None,
+            (pooled[0] if len(pooled) == 1 else torch.stack(pooled).sum(0)) if pooled else None,
             identity,
             diagnostics,
-            {key: torch.stack(values).sum(0) for key, values in panel.items()},
-            {key: torch.stack(values).sum(0) for key, values in tcell_panel.items()},
-            {key: torch.stack(values).sum(0) for key, values in tcell_intensity_panel.items()},
+            {
+                key: (values[0] if len(values) == 1 else torch.stack(values).sum(0))
+                for key, values in panel.items()
+            },
+            {
+                key: (values[0] if len(values) == 1 else torch.stack(values).sum(0))
+                for key, values in tcell_panel.items()
+            },
+            {
+                key: (values[0] if len(values) == 1 else torch.stack(values).sum(0))
+                for key, values in tcell_intensity_panel.items()
+            },
         )
 
     def _precompute_row_processing(
@@ -2856,8 +3251,58 @@ class Presto(nn.Module):
         id_probs_cache: dict[tuple[str, Any], list[float]] | None,
         batch_caches: dict[str, dict],
     ) -> None:
-        """Batch staged elution processing modules across all rows in the batch."""
-        if not self.staged_elution or len(rows) < 4:
+        """Batch MS response and staged elution processing modules across all rows in the batch."""
+        if len(rows) < 4:
+            return
+        if self.has_ms:
+            ms_rows_by_domain: dict[str | None, list[tuple[Observation, torch.Tensor]]] = {}
+            cov_names = self.config.acquisition_features
+            exp_units = self.config.acquisition_units
+            for row in rows:
+                if row.endpoint == "identity":
+                    continue
+                if "ms_response" not in endpoint_spec(row.endpoint).parts:
+                    continue
+                for name in cov_names:
+                    if name in row.context.acquisition and (
+                        row.context.acquisition_units.get(name) != exp_units[name]
+                    ):
+                        raise ValueError(f"numeric feature unit/scale mismatch for {name}")
+                ms_rows_by_domain.setdefault(quantity_domain(row.endpoint), []).append(
+                    (row, encoded[row.peptide])
+                )
+            if ms_rows_by_domain:
+                ms_cache = batch_caches.setdefault("ms_base", {})
+                for dom, items_m in ms_rows_by_domain.items():
+                    pep_mat = torch.stack([emb for _, emb in items_m], dim=0)
+                    if cov_names:
+                        cov_mat = pep_mat.new_tensor(
+                            [
+                                [
+                                    item
+                                    for name in cov_names
+                                    for item in (
+                                        float(r_m.context.acquisition.get(name, 0.0)),
+                                        float(name in r_m.context.acquisition),
+                                    )
+                                ]
+                                for r_m, _ in items_m
+                            ]
+                        )
+                        ms_in = torch.cat([pep_mat, cov_mat], dim=-1)
+                    else:
+                        ms_in = pep_mat
+                    ms_h = self.ms_fusion(ms_in)
+                    head = (
+                        self.quantity_scores[dom]["ms_response"]
+                        if dom is not None
+                        else self.ms_score
+                    )
+                    ms_scores = head(ms_h).squeeze(-1).unbind(0)
+                    for (r_m, _), sc in zip(items_m, ms_scores, strict=True):
+                        ms_cache[id(r_m)] = sc
+
+        if not self.staged_elution:
             return
         row_meta_cache = batch_caches.setdefault("row_meta", {})
         proc_cache = batch_caches.setdefault("precomp_row_proc", {})
@@ -2875,6 +3320,9 @@ class Presto(nn.Module):
             ]
         ] = []
         seen_pkeys: set[tuple[int, str, Any]] = set()
+        elut_cands: list[
+            tuple[Observation, Any, str, tuple[int, str, Any], tuple[float, ...], list]
+        ] = []
 
         for row in rows:
             if row.endpoint != "elution_observation" or not row.mhc:
@@ -2896,7 +3344,7 @@ class Presto(nn.Module):
             if j_vars and len(j_vars) > 1:
                 continue
 
-            seen_row_ctx: dict[Any, torch.Tensor] = {}
+            seen_row_ctx: dict[Any, tuple[torch.Tensor, torch.Tensor]] = {}
             for mhc in eff_row.mhc:
                 identity = self._identity(eff_row, mhc, encoded, id_logits_cache=id_logits_cache)
                 probs = self._identity_probs(eff_row, mhc, identity, id_probs_cache=id_probs_cache)
@@ -2910,15 +3358,23 @@ class Presto(nn.Module):
                     tuple(tuple(species[r].probabilities) for r in self.config.context_species),
                     species["apc"].value,
                 )
-                context = seen_row_ctx.get(ctx_key)
-                if context is None:
+                cached_ctx = seen_row_ctx.get(ctx_key)
+                if cached_ctx is None:
                     context = self._context(eff_row, encoded, species, components, auxiliary, cell)
-                    seen_row_ctx[ctx_key] = context
-                if self.harmonized_apc:
-                    start_s, stop_s = self.apc_context_slice
-                    pctx = torch.cat([context[:start_s], context[stop_s:]])
+                    if self.harmonized_apc:
+                        start_s, stop_s = self.apc_context_slice
+                        pctx = torch.cat([context[:start_s], context[stop_s:]])
+                    else:
+                        pctx = context
+                    seen_row_ctx[ctx_key] = (context, pctx)
                 else:
-                    pctx = context
+                    context, pctx = cached_ctx
+                tail_probs_list = list(species["mhc1"].probabilities) + list(
+                    species["mhc2"].probabilities
+                )
+                if "mhc_pairing" in self.config.auxiliary_context:
+                    tail_probs_list.extend(auxiliary["mhc_pairing"].probabilities)
+                tail_probs_t = tuple(tail_probs_list)
                 for c_idx, weight in enumerate(class_field.probabilities):
                     if weight == 0:
                         continue
@@ -2926,9 +3382,6 @@ class Presto(nn.Module):
                     if mc not in self.config.mhc_classes:
                         continue
                     pkey = (id(eff_row), mc, ctx_key)
-                    if pkey in seen_pkeys:
-                        continue
-                    seen_pkeys.add(pkey)
                     reg_cands = candidates(
                         eff_row.peptide,
                         mc,
@@ -2936,6 +3389,10 @@ class Presto(nn.Module):
                     )
                     if not reg_cands:
                         continue
+                    elut_cands.append((eff_row, mhc, mc, pkey, tail_probs_t, reg_cands))
+                    if pkey in seen_pkeys:
+                        continue
+                    seen_pkeys.add(pkey)
                     p_feat = torch.cat([encoded[eff_row.peptide], pctx])
                     src_vec = None
                     if self.harmonized_apc:
@@ -2965,8 +3422,9 @@ class Presto(nn.Module):
                 pathway = self._class_one_hot[cls_idx].to(dtype=feats.dtype)
                 h_p = self.elution_processing[0](feats) + self.elution_pathway(pathway).unsqueeze(0)
                 scores = self.elution_processing[2](self.elution_processing[1](h_p)).squeeze(-1)
+            scores_u = scores.unbind(0)
             for pos, i in enumerate(idxs):
-                base_proc[i] = scores[pos]
+                base_proc[i] = scores_u[pos]
 
         state_diags: list[dict | None] = [None] * n_items
         if self.harmonized_apc:
@@ -3022,6 +3480,404 @@ class Presto(nn.Module):
                 "shared_inv": shared_invs[i],
             }
 
+        if elut_cands:
+            self._precompute_staged_elution(elut_cands, encoded, batch_caches)
+
+    def _precompute_staged_elution(
+        self,
+        elut_cands: list[
+            tuple[Observation, Any, str, tuple[int, str, Any], tuple[float, ...], list]
+        ],
+        encoded: dict[str, torch.Tensor],
+        batch_caches: dict[str, dict],
+    ) -> None:
+        """Vectorize per-candidate staged elution, APC selection, stability & register pooling."""
+        pmhc_hidden_cache = batch_caches.get("pmhc_hidden")
+        proc_cache = batch_caches.get("precomp_row_proc")
+        if not pmhc_hidden_cache or not proc_cache:
+            return
+        aff_ep = self.config.elution_affinity_endpoint
+        aff_dir = endpoint_spec(aff_ep).register_direction
+        assay_score_cache = batch_caches.get("assay_score")
+        direct_dg_cache = batch_caches.get("direct_dg")
+        elut_pmhc_res_cache = batch_caches.get("elut_pmhc_res")
+        hl_head_cache = batch_caches.get("hl_head")
+        elut_ab_mlp_cache = batch_caches.get("elut_ab_mlp")
+
+        valid: list[
+            tuple[
+                tuple[int, str, str, str, tuple[float, ...]],
+                Observation,
+                Any,
+                str,
+                dict[str, Any],
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor | None,
+                torch.Tensor | None,
+                torch.Tensor | None,
+            ]
+        ] = []
+        seen_out: set[tuple[int, str, str, str, tuple[float, ...]]] = set()
+        for eff_row, mhc, mc, pkey, tp, _reg_cands in elut_cands:
+            out_key = (id(eff_row), mhc.groove1, mhc.groove2, mc, tp)
+            if out_key in seen_out:
+                continue
+            h_key = (eff_row.peptide, mhc.groove1, mhc.groove2, mc, tp)
+            if h_key not in pmhc_hidden_cache or pkey not in proc_cache:
+                continue
+            if assay_score_cache is None or (aff_ep, h_key) not in assay_score_cache:
+                continue
+            c_key = (eff_row.peptide, mhc.groove1, mhc.groove2, mc)
+            dg = direct_dg_cache.get(c_key) if direct_dg_cache is not None else None
+            if self.config.direct_pocket_bilinear and dg is None:
+                continue
+            pr = elut_pmhc_res_cache.get(h_key) if elut_pmhc_res_cache is not None else None
+            if self.config.elution_pmhc_residual and pr is None:
+                continue
+            hl = hl_head_cache.get(h_key) if hl_head_cache is not None else None
+            if self.elution_stability and hl is None:
+                continue
+            seen_out.add(out_key)
+            valid.append(
+                (
+                    out_key,
+                    eff_row,
+                    mhc,
+                    mc,
+                    proc_cache[pkey],
+                    pmhc_hidden_cache[h_key],
+                    assay_score_cache[(aff_ep, h_key)],
+                    dg,
+                    pr,
+                    hl,
+                )
+            )
+        if not valid:
+            return
+
+        n_c = len(valid)
+        r_lens = [v[5].size(0) for v in valid]
+        hidden_all = torch.cat([v[5] for v in valid], dim=0)
+        dev = hidden_all.device
+        reg_to_cand_list: list[int] = []
+        spans: list[tuple[int, int]] = []
+        off = 0
+        for ci, rl in enumerate(r_lens):
+            reg_to_cand_list.extend([ci] * rl)
+            spans.append((off, off + rl))
+            off += rl
+        reg_to_cand = torch.tensor(reg_to_cand_list, dtype=torch.long, device=dev)
+
+        aff_all = torch.cat([v[6] for v in valid], dim=0)
+        if self.config.direct_pocket_bilinear:
+            aff_all = aff_all + torch.cat([v[7] for v in valid], dim=0)
+        if self.config.elution_detach_affinity:
+            aff_all = aff_all.detach()
+
+        apm_sel_all: torch.Tensor | None = None
+        if self.harmonized_apc:
+            apc_states = torch.stack([v[4]["state_diagnostics"]["state"] for v in valid], dim=0)
+            apm_sel_all = (
+                self.apm_state.selection(hidden_all) * apc_states.index_select(0, reg_to_cand)
+            ).sum(-1)
+
+        shared_sel_all: torch.Tensor | None = None
+        shared_pmhc_apc_all: torch.Tensor | None = None
+        shared_groove_shift_c: torch.Tensor | None = None
+        shared_locus_shift_c: torch.Tensor | None = None
+        shared_edit_alpha_c: torch.Tensor | None = None
+        if self.config.elution_shared_processing:
+            sh = self.elution_shared
+            reg_scores_all = torch.cat([v[4]["shared_inv"]["reg_scores"] for v in valid], dim=0)
+            al_to_idx: dict[tuple[str, str], int] = {}
+            al_list: list[tuple[str, str]] = []
+            cand_al_idx: list[int] = []
+            for v in valid:
+                gk = (v[2].groove1, v[2].groove2)
+                ai = al_to_idx.get(gk)
+                if ai is None:
+                    ai = len(al_list)
+                    al_to_idx[gk] = ai
+                    al_list.append(gk)
+                cand_al_idx.append(ai)
+            cand_al_t = torch.tensor(cand_al_idx, dtype=torch.long, device=dev)
+            groove_u = torch.stack(
+                [torch.cat([encoded[g1].detach(), encoded[g2].detach()], -1) for g1, g2 in al_list],
+                dim=0,
+            )
+            groove_c_u = nn.functional.layer_norm(groove_u, (2 * sh.d_model,))
+            zero_c = hidden_all.new_zeros(n_c)
+            shared_pmhc_apc_all = reg_scores_all.new_zeros(reg_scores_all.shape)
+            shared_groove_shift_c = zero_c
+            shared_edit_alpha_c = zero_c
+            if sh.pan_columns:
+                g_proj_u = sh.groove_proj(groove_c_u)
+                e_proj_u = sh.edit_groove(groove_c_u)
+                pmhc_apc_c = torch.stack([v[4]["shared_inv"]["pmhc_apc_vec"] for v in valid], dim=0)
+                groove_apc_c = torch.stack(
+                    [v[4]["shared_inv"]["groove_apc_vec"] for v in valid], dim=0
+                )
+                edit_apc_c = torch.stack([v[4]["shared_inv"]["edit_apc_vec"] for v in valid], dim=0)
+                pmhc_cent = nn.functional.layer_norm(hidden_all.detach(), (sh.d_model,))
+                shared_pmhc_apc_all = 0.25 * torch.tanh(
+                    (sh.pmhc_proj(pmhc_cent) * pmhc_apc_c.index_select(0, reg_to_cand)).sum(-1)
+                )
+                shared_groove_shift_c = 0.15 * torch.tanh(
+                    (g_proj_u.index_select(0, cand_al_t) * groove_apc_c).sum(-1)
+                )
+                shared_edit_alpha_c = 0.25 * torch.tanh(
+                    (e_proj_u.index_select(0, cand_al_t) * edit_apc_c).sum(-1)
+                )
+            shared_locus_shift_c = zero_c
+            if sh.hla_columns:
+                cls1_c = [ci for ci, v in enumerate(valid) if v[3] == "I"]
+                if cls1_c:
+                    from .shared_processing import nonneg_bounded
+
+                    l_gates_u = torch.sigmoid(sh.hla_locus_router(groove_c_u))
+                    l_gains = nonneg_bounded(sh.hla_locus_gain, cap=0.60)
+                    c1_t = torch.tensor(cls1_c, dtype=torch.long, device=dev)
+                    c1_al_t = cand_al_t.index_select(0, c1_t)
+                    raw_hla_c1 = torch.stack(
+                        [valid[ci][4]["shared_inv"]["raw_hla"] for ci in cls1_c], dim=0
+                    )
+                    l_vals = (
+                        l_gates_u.index_select(0, c1_al_t) * l_gains.unsqueeze(0) * raw_hla_c1
+                    ).sum(-1)
+                    shared_locus_shift_c = zero_c.index_copy(0, c1_t, l_vals.to(dtype=zero_c.dtype))
+            edit_scores_all = shared_edit_alpha_c.index_select(0, reg_to_cand) * (
+                aff_dir * aff_all.detach()
+            )
+            shared_sel_all = (
+                reg_scores_all
+                + shared_pmhc_apc_all
+                + shared_groove_shift_c.index_select(0, reg_to_cand)
+                + shared_locus_shift_c.index_select(0, reg_to_cand)
+                + edit_scores_all
+            )
+
+        total_sel_all: torch.Tensor | None = None
+        if apm_sel_all is not None and shared_sel_all is not None:
+            total_sel_all = apm_sel_all + shared_sel_all
+        elif apm_sel_all is not None:
+            total_sel_all = apm_sel_all
+        elif shared_sel_all is not None:
+            total_sel_all = shared_sel_all
+
+        pmhc_res_all = (
+            torch.cat([v[8] for v in valid], dim=0) if self.config.elution_pmhc_residual else None
+        )
+        stab_all = torch.cat([v[9] for v in valid], dim=0) if self.elution_stability else None
+
+        mhc_abund_c: torch.Tensor | None = None
+        if self.config.elution_mhc_abundance:
+            mhc_abund_c = torch.stack(
+                [
+                    elut_ab_mlp_cache[(v[2].groove1, v[2].groove2)]
+                    if (
+                        elut_ab_mlp_cache is not None
+                        and (v[2].groove1, v[2].groove2) in elut_ab_mlp_cache
+                    )
+                    else self.elution_mhc_abundance_mlp(
+                        torch.cat([encoded[v[2].groove1], encoded[v[2].groove2]], dim=-1)
+                    ).squeeze(-1)
+                    for v in valid
+                ],
+                dim=0,
+            )
+
+        proc_c_all = torch.stack([v[4]["class_processing"] for v in valid], dim=0)
+        beta = self._register_beta()
+        thermo = self.config.register_pooling_mode == "thermodynamic"
+        stab_dir = endpoint_spec("half_life").register_direction if self.elution_stability else 1
+
+        groups: dict[tuple[str, int], list[int]] = {}
+        for ci, v in enumerate(valid):
+            groups.setdefault((v[3], r_lens[ci]), []).append(ci)
+
+        staged_cache = batch_caches.setdefault("staged_elut", {})
+        for (mc, r_len), c_idxs in groups.items():
+            cls_idx = 0 if mc == "I" else 1
+            m_cnt = len(c_idxs)
+            c_idx_t = torch.tensor(c_idxs, dtype=torch.long, device=dev)
+            reg_idx_flat = [pos for ci in c_idxs for pos in range(spans[ci][0], spans[ci][1])]
+            reg_idx_t = torch.tensor(reg_idx_flat, dtype=torch.long, device=dev)
+
+            aff_b = aff_all.index_select(0, reg_idx_t).view(m_cnt, r_len)
+            proc_b = proc_c_all.index_select(0, c_idx_t)
+
+            signed_aff = aff_dir * aff_b * beta
+            if r_len == 1:
+                pooled_aff = aff_b[:, 0]
+                attn_b = aff_b.new_ones((m_cnt, 1))
+                log_w = aff_b.new_zeros((m_cnt, 1))
+            else:
+                log_w = signed_aff.log_softmax(dim=1)
+                attn_b = log_w.exp()
+                if thermo:
+                    pooled_aff = aff_dir * torch.logsumexp(signed_aff, dim=1) / beta
+                else:
+                    pooled_aff = aff_dir * (torch.logsumexp(signed_aff, dim=1) - math.log(r_len))
+
+            if self.config.elution_pmhc_residual:
+                lin_w = nn.functional.softplus(self.elution_binding_linear[cls_idx])
+                sat_g = nn.functional.softplus(self.elution_binding_sat_gain[cls_idx])
+                sat_s = nn.functional.softplus(self.elution_binding_sat_slope[cls_idx])
+                sat_c = self.elution_binding_sat_center[cls_idx]
+                binding_b = -lin_w * pooled_aff + sat_g * torch.sigmoid(
+                    -sat_s * (pooled_aff - sat_c)
+                )
+            else:
+                binding_b = -self.elution_affinity_weight * pooled_aff
+
+            total_b = binding_b + proc_b
+
+            pmhc_res_b = None
+            pmhc_res_pooled_b = None
+            if pmhc_res_all is not None:
+                pmhc_res_b = pmhc_res_all.index_select(0, reg_idx_t).view(m_cnt, r_len)
+                if r_len == 1:
+                    pmhc_res_pooled_b = pmhc_res_b[:, 0]
+                else:
+                    pmhc_res_pooled_b = torch.logsumexp(log_w + pmhc_res_b, dim=1)
+                    log_w = (log_w + pmhc_res_b).log_softmax(dim=1)
+                    attn_b = log_w.exp()
+                total_b = total_b + pmhc_res_pooled_b
+
+            aff_attn_before_sel = attn_b
+            sel_b = None
+            sel_pooled_b = None
+            if total_sel_all is not None:
+                sel_b = total_sel_all.index_select(0, reg_idx_t).view(m_cnt, r_len)
+                if r_len == 1:
+                    sel_pooled_b = sel_b[:, 0]
+                else:
+                    sel_pooled_b = torch.logsumexp(log_w + sel_b, dim=1)
+                    attn_b = (log_w + sel_b).softmax(dim=1)
+                total_b = total_b + sel_pooled_b
+
+            det_pool_b = None
+            if shared_sel_all is not None:
+                sh_sel_b = shared_sel_all.index_select(0, reg_idx_t).view(m_cnt, r_len)
+                if r_len == 1:
+                    det_pool_b = sh_sel_b[:, 0]
+                else:
+                    det_log_w = (aff_dir * aff_b.detach() * beta).log_softmax(dim=1)
+                    det_pool_b = torch.logsumexp(det_log_w + sh_sel_b, dim=1)
+
+            stab_term_b = None
+            if stab_all is not None:
+                stab_b = stab_all.index_select(0, reg_idx_t).view(m_cnt, r_len)
+                if r_len == 1:
+                    pooled_stab = stab_b[:, 0]
+                else:
+                    signed_st = stab_dir * stab_b * beta
+                    if thermo:
+                        pooled_stab = stab_dir * torch.logsumexp(signed_st, dim=1) / beta
+                    else:
+                        pooled_stab = stab_dir * (
+                            torch.logsumexp(signed_st, dim=1) - math.log(r_len)
+                        )
+                stab_w = (
+                    self.elution_stability_class_weight[cls_idx]
+                    if self.config.elution_pmhc_residual
+                    else self.elution_stability_weight
+                )
+                stab_term_b = stab_w * pooled_stab
+                total_b = total_b + stab_term_b
+
+            abund_b = None
+            if mhc_abund_c is not None:
+                abund_b = mhc_abund_c.index_select(0, c_idx_t)
+                total_b = total_b + abund_b
+
+            entropy_b = (
+                attn_b.new_zeros(m_cnt)
+                if r_len == 1
+                else -(attn_b * attn_b.clamp_min(1e-12).log()).sum(dim=1)
+            )
+
+            aff_u = aff_b.unbind(0)
+            total_u = total_b.unbind(0)
+            attn_u = attn_b.unbind(0)
+            entropy_u = entropy_b.unbind(0)
+            binding_u = binding_b.unbind(0)
+            proc_u = proc_b.unbind(0)
+            pmhc_res_p_u = pmhc_res_pooled_b.unbind(0) if pmhc_res_pooled_b is not None else None
+            pmhc_res_u = pmhc_res_b.unbind(0) if pmhc_res_b is not None else None
+            sel_p_u = sel_pooled_b.unbind(0) if sel_pooled_b is not None else None
+            sel_u = sel_b.unbind(0) if sel_b is not None else None
+            aff_attn_u = aff_attn_before_sel.unbind(0) if sel_p_u is not None else None
+            stab_u = stab_term_b.unbind(0) if stab_term_b is not None else None
+            abund_u = abund_b.unbind(0) if abund_b is not None else None
+            det_pool_u = det_pool_b.unbind(0) if det_pool_b is not None else None
+            sh_g_u = (
+                shared_groove_shift_c.index_select(0, c_idx_t).unbind(0)
+                if shared_groove_shift_c is not None
+                else None
+            )
+            sh_l_u = (
+                shared_locus_shift_c.index_select(0, c_idx_t).unbind(0)
+                if shared_locus_shift_c is not None
+                else None
+            )
+            sh_e_u = (
+                shared_edit_alpha_c.index_select(0, c_idx_t).unbind(0)
+                if shared_edit_alpha_c is not None
+                else None
+            )
+            sh_pmhc_u = (
+                shared_pmhc_apc_all.index_select(0, reg_idx_t).view(m_cnt, r_len).unbind(0)
+                if shared_pmhc_apc_all is not None
+                else None
+            )
+
+            for pos_m, ci in enumerate(c_idxs):
+                v = valid[ci]
+                proc_entry = v[4]
+                terms: dict[str, Any] = {
+                    "binding": binding_u[pos_m],
+                    "processing": proc_u[pos_m],
+                }
+                if pmhc_res_p_u is not None:
+                    terms["pmhc_residual"] = pmhc_res_p_u[pos_m]
+                    terms["pmhc_residual_scores"] = pmhc_res_u[pos_m]
+                if sel_p_u is not None:
+                    terms["selection"] = sel_p_u[pos_m]
+                    terms["selection_scores"] = sel_u[pos_m]
+                    terms["affinity_weights"] = aff_attn_u[pos_m]
+                if stab_u is not None:
+                    terms["stability"] = stab_u[pos_m]
+                if abund_u is not None:
+                    terms["mhc_abundance"] = abund_u[pos_m]
+                if proc_entry["state_diagnostics"] is not None:
+                    terms["apc_state"] = proc_entry["state_diagnostics"]
+                if proc_entry["junction_terms"] is not None:
+                    terms["junction_processing"] = proc_entry["junction_terms"]
+                if proc_entry["shared_inv"] is not None:
+                    inv = proc_entry["shared_inv"]
+                    sh_terms: dict[str, Any] = {
+                        "supply_core": inv["supply_core"],
+                        "apc_yield_shift": inv["yield_shift"],
+                        "register_overhang_scores": inv["reg_scores"],
+                        "pmhc_apc_scores": sh_pmhc_u[pos_m],
+                        "groove_apc_shift": sh_g_u[pos_m],
+                        "hla_locus_shift": sh_l_u[pos_m],
+                        "chaperone_edit_alpha": sh_e_u[pos_m],
+                        "selection_detached_pool": det_pool_u[pos_m],
+                    }
+                    if inv["masked_pan"] is not None:
+                        sh_terms["signed_apc_features"] = inv["masked_pan"]
+                    terms["shared_processing"] = sh_terms
+                staged_cache[v[0]] = (
+                    aff_u[pos_m],
+                    total_u[pos_m],
+                    attn_u[pos_m],
+                    entropy_u[pos_m],
+                    terms,
+                )
+
     def forward(self, rows: Sequence[Observation]) -> list[Prediction]:
         if not rows:
             return []
@@ -3038,10 +3894,15 @@ class Presto(nn.Module):
         encoded, token_states = self._encode(rows)
         pocket_cache: dict[tuple[str, str], torch.Tensor] = {}
         batch_caches: dict[str, dict] = {}
-        interaction_cache = self._precompute_interactions(
-            rows, token_states, pocket_cache=pocket_cache, batch_caches=batch_caches
-        )
         id_logits_cache, id_probs_cache = self._precompute_identities(rows, encoded)
+        interaction_cache = self._precompute_interactions(
+            rows,
+            token_states,
+            pocket_cache=pocket_cache,
+            batch_caches=batch_caches,
+            encoded=encoded,
+            id_probs_cache=id_probs_cache,
+        )
         self._precompute_row_processing(
             rows,
             encoded,
@@ -3052,6 +3913,12 @@ class Presto(nn.Module):
         )
         row_meta_cache = batch_caches.get("row_meta")
         precomp_row_proc = batch_caches.get("precomp_row_proc")
+        ms_base_cache = batch_caches.get("ms_base")
+        hoisted_cal_scales = (
+            1.0 + 0.50 * torch.tanh(self.elution_shared.logit_temp)
+            if (self.staged_elution and self.config.elution_shared_processing)
+            else None
+        )
         results = []
         for row in rows:
             output = Prediction(row.observation_id, row.endpoint)
@@ -3093,20 +3960,23 @@ class Presto(nn.Module):
                     ).items()
                 }
             if "ms_response" in spec.parts:
-                ms_features = torch.cat(
-                    [
-                        encoded[row.peptide],
-                        self._covariates(
-                            self.config.acquisition_features,
-                            row.context.acquisition,
-                            row.context.acquisition_units,
-                            self.config.acquisition_units,
-                        ),
-                    ]
-                )
-                output.components["ms_response"] = self._component_score(
-                    row.endpoint, "ms_response", self.ms_fusion(ms_features)
-                )
+                if ms_base_cache is not None and id(row) in ms_base_cache:
+                    output.components["ms_response"] = ms_base_cache[id(row)]
+                else:
+                    ms_features = torch.cat(
+                        [
+                            encoded[row.peptide],
+                            self._covariates(
+                                self.config.acquisition_features,
+                                row.context.acquisition,
+                                row.context.acquisition_units,
+                                self.config.acquisition_units,
+                            ),
+                        ]
+                    )
+                    output.components["ms_response"] = self._component_score(
+                        row.endpoint, "ms_response", self.ms_fusion(ms_features)
+                    )
             if route in ("bulk", "digest"):
                 enzyme = row.context.enzyme
                 if enzyme is not None and enzyme not in self.config.enzymes:
@@ -3205,9 +4075,12 @@ class Presto(nn.Module):
                         if cand_vals:
                             output.components[tc_key] = torch.stack(cand_vals).mean(0)
                 if "cellular" in spec.parts:
-                    scores = torch.stack(vectors)
                     staged = self.staged_elution and row.endpoint == "elution_observation"
-                    pooled_score = self._candidate_mean(row.endpoint, scores)
+                    if len(vectors) == 1:
+                        pooled_score = vectors[0]
+                    else:
+                        scores = torch.stack(vectors)
+                        pooled_score = self._candidate_mean(row.endpoint, scores)
                     if staged and self.config.elution_shared_processing:
                         p_i = sum(d["class"]["probabilities"][0] for d in diagnostics) / len(
                             diagnostics
@@ -3215,9 +4088,19 @@ class Presto(nn.Module):
                         p_ii = sum(d["class"]["probabilities"][1] for d in diagnostics) / len(
                             diagnostics
                         )
-                        pooled_score = self.elution_shared.calibrate_presentation(
-                            pooled_score, p_i, p_ii
-                        )
+                        if hoisted_cal_scales is not None:
+                            scale = (
+                                hoisted_cal_scales[0]
+                                if p_i == 1.0 and p_ii == 0.0
+                                else hoisted_cal_scales[1]
+                                if p_ii == 1.0 and p_i == 0.0
+                                else p_i * hoisted_cal_scales[0] + p_ii * hoisted_cal_scales[1]
+                            )
+                            pooled_score = scale.to(dtype=pooled_score.dtype) * pooled_score
+                        else:
+                            pooled_score = self.elution_shared.calibrate_presentation(
+                                pooled_score, p_i, p_ii
+                            )
                     output.components["elution_presentation" if staged else "cellular"] = (
                         pooled_score
                     )

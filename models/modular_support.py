@@ -2,6 +2,8 @@
 
 from contextlib import contextmanager
 
+import torch
+
 
 from ..data.modular import AA, CORECEPTORS, DELIVERY, EXPOSURE_STATES, STATES, identity_vocabulary
 from .apc_state import APC_PREFIXES
@@ -148,8 +150,38 @@ def feature_layout(model):
 def feature_inputs(model, *, enforce=False):
     """Observe actual endpoint-masked inputs, or reject untrained active columns."""
     handles = []
+    deferred_masks: dict[str, tuple[int, list[torch.Tensor | None]]] = {}
     try:
         for name, (axis, labels) in model.feature_layout.items():
+            param = model.get_parameter(name)
+            must_check = enforce or not param.requires_grad
+            n_labels = len(labels)
+            if not must_check:
+                expected_active = n_labels - (1 if axis == 0 else 0)
+                if len(model.exposed_features[name]) >= expected_active:
+                    continue
+                slot: list[torch.Tensor | None] = [None]
+                deferred_masks[name] = (axis, slot)
+                module = model.get_submodule(name.rsplit(".", 1)[0])
+
+                def record_async(_module, args, axis=axis, n_labels=n_labels, slot=slot):
+                    values = args[0].detach()
+                    if axis == 0:
+                        buf = slot[0]
+                        if buf is None or buf.device != values.device:
+                            buf = torch.zeros(n_labels, dtype=torch.bool, device=values.device)
+                            slot[0] = buf
+                        buf.index_fill_(0, values.reshape(-1).long(), True)
+                    else:
+                        col_active = values.reshape(-1, n_labels).ne(0).any(0)
+                        if slot[0] is None:
+                            slot[0] = col_active
+                        else:
+                            slot[0] = slot[0] | col_active
+
+                handles.append(module.register_forward_pre_hook(record_async))
+                continue
+
             module = model.get_submodule(name.rsplit(".", 1)[0])
 
             def inspect(_module, args, name=name, axis=axis, labels=labels):
@@ -166,32 +198,41 @@ def feature_inputs(model, *, enforce=False):
                         .cpu()
                         .tolist()
                     )
-                if enforce or not model.get_parameter(name).requires_grad:
-                    missing = active - model.trained_features[name]
-                    if missing:
-                        raise ValueError(
-                            "untrained input features: "
-                            + ", ".join(labels[i] for i in sorted(missing))
-                        )
-                else:
-                    model.exposed_features[name].update(active)
+                missing = active - model.trained_features[name]
+                if missing:
+                    raise ValueError(
+                        "untrained input features: " + ", ".join(labels[i] for i in sorted(missing))
+                    )
 
             handles.append(module.register_forward_pre_hook(inspect))
         yield
     finally:
         for handle in handles:
             handle.remove()
+        for name, (axis, slot) in deferred_masks.items():
+            mask = slot[0]
+            if mask is None:
+                continue
+            if axis == 0:
+                mask[0] = False
+            idx_list = mask.nonzero().flatten().cpu().tolist()
+            if idx_list:
+                model.exposed_features[name].update(idx_list)
 
 
 def record_feature_updates(model, before):
+    pending: list[tuple[str, torch.Tensor]] = []
     for name, (axis, _) in model.feature_layout.items():
         parameter = model.get_parameter(name)
         if parameter.grad is None:
             continue
         # Require a gradient and actual movement on the same weight element.
-        evidence = parameter.grad.ne(0) & (parameter.detach() - before[name]).ne(0)
-        trained = evidence.any(dim=1 - axis).nonzero().flatten().cpu().tolist()
-        model.trained_features[name].update(trained)
+        evidence = parameter.grad.ne(0) & parameter.detach().ne(before[name])
+        pending.append((name, evidence.any(dim=1 - axis)))
+    for name, active_mask in pending:
+        trained = active_mask.nonzero().flatten().cpu().tolist()
+        if trained:
+            model.trained_features[name].update(trained)
 
 
 def feature_report(model):

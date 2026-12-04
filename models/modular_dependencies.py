@@ -62,6 +62,9 @@ def staged_elution_parameters(model):
 
 def parameter_dependencies(model, target):
     """Conservative full input-domain dependency set, not only a scalar head."""
+    cache = getattr(model, "_param_dep_cache", None)
+    if cache is not None and target in cache:
+        return set(cache[target])
     parameters = dict(model.named_parameters())
     prefixes = {"encoder."}
     exact = set()
@@ -169,9 +172,15 @@ def parameter_dependencies(model, target):
         component(parts[1], parts[2] if len(parts) == 3 else None)
     else:
         raise ValueError(f"unknown dependency target: {target}")
-    return exact | {
-        name for name in parameters if any(name.startswith(prefix) for prefix in prefixes)
-    }
+    result = frozenset(
+        exact | {name for name in parameters if any(name.startswith(prefix) for prefix in prefixes)}
+    )
+    cache = getattr(model, "_param_dep_cache", None)
+    if cache is None:
+        cache = {}
+        model._param_dep_cache = cache
+    cache[target] = result
+    return set(result)
 
 
 def frozen_output(model, target):

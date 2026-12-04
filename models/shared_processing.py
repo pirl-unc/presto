@@ -699,16 +699,21 @@ class SharedProcessingModule(nn.Module):
         )
         supply_shifts = supply_cores + yield_shifts
 
-        reg_pfr_list: list[torch.Tensor] = []
+        reg_pfr_chunks: list[torch.Tensor] = []
         reg_scalar_rows: list[list[float]] = []
         reg_spans: list[tuple[int, int]] = []
         reg_item_idx: list[int] = []
+        pfr_pad = _pad(self.pfr_window)
+        pfr_dev = ref.device
+        pfr_dtype = ref.dtype
         r_off = 0
         for i, (row, register_candidates, mhc_class, _cell, _apc_s) in enumerate(items):
             pep = row.peptide
             pep_len = len(pep)
             pep_states = token_states[pep]
-            for start, core, _ in register_candidates:
+            n_rc = len(register_candidates)
+            if n_rc == 1:
+                start, core, _ = register_candidates[0]
                 end = start + len(core)
                 left_len = start
                 right_len = pep_len - end
@@ -722,9 +727,39 @@ class SharedProcessingModule(nn.Module):
                     if right_len > 0
                     else zero_vec
                 )
+                reg_pfr_chunks.append(torch.cat([left_pfr, right_pfr], 0).unsqueeze(0))
+            else:
+                w = self.pfr_window
+                padded = torch.cat([pfr_pad, pep_states, pfr_pad], dim=0)
+                starts_t = torch.tensor(
+                    [rc[0] for rc in register_candidates], dtype=torch.long, device=pfr_dev
+                )
+                ends_t = torch.tensor(
+                    [rc[0] + len(rc[1]) for rc in register_candidates],
+                    dtype=torch.long,
+                    device=pfr_dev,
+                )
+                left_sum = padded.index_select(0, starts_t)
+                for off_w in range(1, w):
+                    left_sum = left_sum + padded.index_select(0, starts_t + off_w)
+                left_cnt = starts_t.clamp(max=w).clamp_min(1).to(dtype=pfr_dtype).unsqueeze(-1)
+                left_pfr_b = left_sum / left_cnt
+                right_sum = padded.index_select(0, ends_t + w)
+                for off_w in range(1, w):
+                    right_sum = right_sum + padded.index_select(0, ends_t + w + off_w)
+                right_cnt = (
+                    (pep_len - ends_t).clamp(max=w).clamp_min(1).to(dtype=pfr_dtype).unsqueeze(-1)
+                )
+                right_pfr_b = right_sum / right_cnt
+                reg_pfr_chunks.append(torch.cat([left_pfr_b, right_pfr_b], dim=-1))
+            is_i = float(mhc_class == "I")
+            is_ii = float(mhc_class == "II")
+            for start, core, _ in register_candidates:
+                end = start + len(core)
+                left_len = start
+                right_len = pep_len - end
                 left_seq = pep[max(0, start - self.pfr_window) : start]
                 right_seq = pep[end : min(pep_len, end + self.pfr_window)]
-                reg_pfr_list.append(torch.cat([left_pfr, right_pfr], 0))
                 reg_scalar_rows.append(
                     [
                         math.log1p(left_len),
@@ -733,17 +768,16 @@ class SharedProcessingModule(nn.Module):
                         abs(left_len - right_len) / 8.0,
                         float("P" in left_seq),
                         float("P" in right_seq),
-                        float(mhc_class == "I"),
-                        float(mhc_class == "II"),
+                        is_i,
+                        is_ii,
                     ]
                 )
                 reg_item_idx.append(i)
-            n_rc = len(register_candidates)
             reg_spans.append((r_off, r_off + n_rc))
             r_off += n_rc
 
         reg_feats_all = torch.cat(
-            [torch.stack(reg_pfr_list, dim=0), ref.new_tensor(reg_scalar_rows)], dim=-1
+            [torch.cat(reg_pfr_chunks, dim=0), ref.new_tensor(reg_scalar_rows)], dim=-1
         )
         reg_hidden_all = self.register_norm(F.gelu(self.register_input(reg_feats_all)))
         if apc_vecs is not None:
@@ -763,17 +797,26 @@ class SharedProcessingModule(nn.Module):
                 for pos, i in enumerate(cls1_idxs):
                     raw_hlas[i] = hla_t[pos]
 
+        sc_u = supply_cores.unbind(0)
+        ys_u = yield_shifts.unbind(0)
+        ss_u = supply_shifts.unbind(0)
+        av_u = apc_vecs.unbind(0) if apc_vecs is not None else None
+        pav_u = pmhc_apc_vecs.unbind(0) if pmhc_apc_vecs is not None else None
+        gav_u = groove_apc_vecs.unbind(0) if groove_apc_vecs is not None else None
+        eav_u = edit_apc_vecs.unbind(0) if edit_apc_vecs is not None else None
+        mp_u = masked_pans.unbind(0) if masked_pans is not None else None
+        reg_splits = torch.split(reg_scores_all, [e - s for s, e in reg_spans], dim=0)
         return [
             {
-                "supply_core": supply_cores[i],
-                "yield_shift": yield_shifts[i],
-                "supply_shift": supply_shifts[i],
-                "apc_vec": apc_vecs[i] if apc_vecs is not None else None,
-                "pmhc_apc_vec": pmhc_apc_vecs[i] if pmhc_apc_vecs is not None else None,
-                "groove_apc_vec": groove_apc_vecs[i] if groove_apc_vecs is not None else None,
-                "edit_apc_vec": edit_apc_vecs[i] if edit_apc_vecs is not None else None,
-                "masked_pan": masked_pans[i] if masked_pans is not None else None,
-                "reg_scores": reg_scores_all[reg_spans[i][0] : reg_spans[i][1]],
+                "supply_core": sc_u[i],
+                "yield_shift": ys_u[i],
+                "supply_shift": ss_u[i],
+                "apc_vec": av_u[i] if av_u is not None else None,
+                "pmhc_apc_vec": pav_u[i] if pav_u is not None else None,
+                "groove_apc_vec": gav_u[i] if gav_u is not None else None,
+                "edit_apc_vec": eav_u[i] if eav_u is not None else None,
+                "masked_pan": mp_u[i] if mp_u is not None else None,
+                "reg_scores": reg_splits[i],
                 "raw_hla": raw_hlas[i],
                 "zero": zero_scalar,
             }

@@ -757,43 +757,12 @@ class _SingleClassPocketBilinear(nn.Module):
             s_idx_u = torch.arange(self.n_mhc, device=dev).unsqueeze(0).expand(u_cnt, -1)
             v_u = self.mhc_v[s_idx_u, unique_pocket_ids]
             mb = self.mhc_bias[s_idx_u, unique_pocket_ids].sum(-1).index_select(0, allele_indices)
-            if allele_groups is not None and u_cnt * 4 <= bsz:
-                e_chunks: list[torch.Tensor] = []
-                idx_chunks: list[torch.Tensor] = []
-                small_idx: list[torch.Tensor] = []
-                for u_i, idx_t in allele_groups:
-                    if idx_t.numel() >= 4:
-                        e_chunks.append(
-                            torch.einsum("mpr,sr->mps", u.index_select(0, idx_t), v_u[u_i])
-                            * inv_sqrt_r
-                        )
-                        idx_chunks.append(idx_t)
-                    else:
-                        small_idx.append(idx_t)
-                if small_idx:
-                    s_idx_t = torch.cat(small_idx, dim=0)
-                    s_al = allele_indices.index_select(0, s_idx_t)
-                    e_chunks.append(
-                        torch.einsum(
-                            "bpr,bsr->bps", u.index_select(0, s_idx_t), v_u.index_select(0, s_al)
-                        )
-                        * inv_sqrt_r
-                    )
-                    idx_chunks.append(s_idx_t)
-                all_e = torch.cat(e_chunks, dim=0)
-                all_idx = torch.cat(idx_chunks, dim=0)
-                e_mat = all_e.new_empty(all_e.shape)
-                e_mat.index_copy_(0, all_idx, all_e)
-            else:
-                e_mat = (
-                    torch.einsum("bpr,bsr->bps", u, v_u.index_select(0, allele_indices))
-                    * inv_sqrt_r
-                )
+            e_mat = torch.bmm(u, v_u.index_select(0, allele_indices).transpose(1, 2)) * inv_sqrt_r
         else:
             s_idx = torch.arange(self.n_mhc, device=dev).unsqueeze(0).expand(bsz, -1)
             v = self.mhc_v[s_idx, pocket_ids]  # (B, S, R)
             mb = self.mhc_bias[s_idx, pocket_ids].sum(-1)
-            e_mat = torch.einsum("bpr,bsr->bps", u, v) * inv_sqrt_r
+            e_mat = torch.bmm(u, v.transpose(1, 2)) * inv_sqrt_r
         flat = torch.cat([e_mat.reshape(bsz, -1), pfr.to(dtype=u.dtype)], dim=-1)
         return pb + mb + self.linear_energy(flat).squeeze(-1) + self.mlp(flat).squeeze(-1)
 
