@@ -481,9 +481,19 @@ class TestResolutionIsDefinedOnce:
         open modelling question -- their provenance is not understood -- but
         it is not something to change while calling it a refactor.
         """
-        from presto.data.flank_selection import (
-            MAPPING_CATEGORY_UNMAPPED,
-            UNRESOLVED_MAPPING_CATEGORIES,
-        )
+        pd = pytest.importorskip("pandas")
+        from presto.data.hitlist_source import _mask_unresolved_mapping_context
 
-        assert MAPPING_CATEGORY_UNMAPPED in UNRESOLVED_MAPPING_CATEGORIES
+        frame = pd.DataFrame(
+            {
+                "source_mapping_category": ["unmapped", "single"],
+                "n_flank": ["AAA", "GGG"],
+                "c_flank": ["CCC", "TTT"],
+                "position": [7, 12],
+            }
+        )
+        masked = _mask_unresolved_mapping_context(frame)
+        assert masked["source_mapping_context_masked"].tolist() == [True, False]
+        assert masked["n_flank"].tolist() == ["", "GGG"]
+        assert masked["c_flank"].tolist() == ["", "TTT"]
+        assert masked["position"].tolist() == [7, 12]
