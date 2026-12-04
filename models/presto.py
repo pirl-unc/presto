@@ -1280,7 +1280,7 @@ class Presto(nn.Module):
         k_u = k_u.view(u_cnt, max_g, n_heads, head_dim).transpose(1, 2)
         v_u = v_u.view(u_cnt, max_g, n_heads, head_dim).transpose(1, 2)
 
-        drop_p = float(mha.dropout) if self.training else 0.0
+        drop_p = float(mha.dropout) if mha.training else 0.0
         out_chunks: list[torch.Tensor] = []
         idx_chunks: list[torch.Tensor] = []
         small_idx_list: list[torch.Tensor] = []
@@ -2857,7 +2857,7 @@ class Presto(nn.Module):
         batch_caches: dict[str, dict],
     ) -> None:
         """Batch staged elution processing modules across all rows in the batch."""
-        if not self.staged_elution:
+        if not self.staged_elution or len(rows) < 4:
             return
         row_meta_cache = batch_caches.setdefault("row_meta", {})
         proc_cache = batch_caches.setdefault("precomp_row_proc", {})

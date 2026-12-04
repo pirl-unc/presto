@@ -1309,7 +1309,7 @@ def _fit_index(index, output_dir, *, device, resume):
                 scales,
                 identity_rows=identity_rows,
                 identity_weight=training["identity_weight"],
-                track_coverage=track_cov,
+                **({"track_coverage": False} if not track_cov else {}),
                 **(
                     {
                         "processing_pairs": processing_pairs,
