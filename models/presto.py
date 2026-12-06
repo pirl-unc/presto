@@ -729,8 +729,10 @@ class Presto(nn.Module):
             nn.Linear(d_model, 1),
         )
         # Initialize final layer to zero so PFR adjustment defaults to zero
-        nn.init.zeros_(self.class2_pfr_score[-1].weight)
-        nn.init.zeros_(self.class2_pfr_score[-1].bias)
+        final_pfr_layer = self.class2_pfr_score[-1]
+        assert isinstance(final_pfr_layer, nn.Linear)
+        nn.init.zeros_(final_pfr_layer.weight)
+        nn.init.zeros_(final_pfr_layer.bias)
 
         # Processing: peptide terminal residue projection and length embedding.
         # The processing latent no longer sees the full peptide token sequence,
@@ -1149,11 +1151,11 @@ class Presto(nn.Module):
         return self.affinity_predictor.assay_heads
 
     @property
-    def kd_assay_bias(self) -> nn.Module:
+    def kd_assay_bias(self) -> Optional[nn.Module]:
         return self.affinity_predictor.kd_assay_bias
 
     @kd_assay_bias.setter
-    def kd_assay_bias(self, module: nn.Module) -> None:
+    def kd_assay_bias(self, module: Optional[nn.Module]) -> None:
         self.affinity_predictor.kd_assay_bias = module
 
     @property
@@ -1715,7 +1717,10 @@ class Presto(nn.Module):
 
         q = self.latent_queries[name].view(1, 1, -1).expand(batch_size, 1, -1)
         collected_attn: List[torch.Tensor] = []
-        for layer in self.latent_layers[name]:
+        latent_layer_list = self.latent_layers[name]
+        assert isinstance(latent_layer_list, nn.ModuleList)
+        for layer in latent_layer_list:
+            assert isinstance(layer, nn.ModuleDict)
             attn_out, attn_weights = layer["attn"](
                 layer["norm1"](q),
                 kv,
@@ -1935,6 +1940,7 @@ class Presto(nn.Module):
 
         collected_attn: List[torch.Tensor] = []
         layers = self.latent_layers[name]
+        assert isinstance(layers, nn.ModuleList)
         has_self_attn = (
             self.binding_n_queries > 1
             and self.binding_use_decoder_layers
@@ -1942,8 +1948,12 @@ class Presto(nn.Module):
         )
 
         for layer_idx, layer in enumerate(layers):
+            assert isinstance(layer, nn.ModuleDict)
             if has_self_attn:
-                sa_layer = self.binding_query_self_attn[name][layer_idx]
+                sa_layers = self.binding_query_self_attn[name]
+                assert isinstance(sa_layers, nn.ModuleList)
+                sa_layer = sa_layers[layer_idx]
+                assert isinstance(sa_layer, nn.ModuleDict)
                 sa_out, _ = sa_layer["self_attn"](
                     sa_layer["norm"](q),
                     sa_layer["norm"](q),
@@ -2019,6 +2029,7 @@ class Presto(nn.Module):
             mhc_pad[mhc_all_masked, 0] = False
 
         for layer in self.pmhc_interaction:
+            assert isinstance(layer, nn.ModuleDict)
             pep_out, _ = layer["pep_to_mhc_attn"](
                 layer["pep_norm1"](pep_h),
                 mhc_h,
@@ -2269,6 +2280,8 @@ class Presto(nn.Module):
         )
         core_window_prior_logit = self.core_window_prior(prior_features).squeeze(-1)
         if self.core_refinement_mode == "class_specific":
+            assert self.core_window_score_class1 is not None
+            assert self.core_window_score_class2 is not None
             class1_score = self.core_window_score_class1(core_only_vec).squeeze(-1)
             class2_score = self.core_window_score_class2(core_only_vec).squeeze(-1)
             class1_weight = class_probs[:, :1].expand(-1, max_candidates)
@@ -2405,7 +2418,7 @@ class Presto(nn.Module):
         )
         map_len = core_lens.gather(1, map_idx).squeeze(1)
 
-        diagnostics: Dict[str, torch.Tensor] = {
+        diagnostics: Dict[str, Any] = {
             "core_window_mask": candidate_mask,
             "core_window_start": starts,
             "core_window_length": core_lens,
@@ -3358,6 +3371,8 @@ class Presto(nn.Module):
         # Only computed when a direct-segment mode is active; the projections
         # are not allocated when the mode is "off".
         if self.binding_direct_segment_mode != "off":
+            assert self.binding_direct_segment_affinity_proj is not None
+            assert self.binding_direct_segment_stability_proj is not None
             direct_segment_input = torch.cat([pep_vec, mhc_a_vec, mhc_b_vec], dim=-1)
             direct_affinity_vec = self.binding_direct_segment_affinity_proj(direct_segment_input)
             direct_stability_vec = self.binding_direct_segment_stability_proj(direct_segment_input)
@@ -3367,6 +3382,7 @@ class Presto(nn.Module):
             binding_affinity_vec = binding_affinity_vec + direct_affinity_vec
             binding_stability_vec = binding_stability_vec + direct_stability_vec
         elif self.binding_direct_segment_mode == "gated_affinity":
+            assert self.binding_direct_segment_gate is not None
             gate = torch.sigmoid(
                 self.binding_direct_segment_gate(
                     torch.cat([binding_affinity_vec, direct_affinity_vec], dim=-1)
@@ -3403,6 +3419,10 @@ class Presto(nn.Module):
             ]
         else:
             # Class-specific processing projections
+            assert self.processing_class1_proj is not None
+            assert self.processing_class2_proj is not None
+            assert self.presentation_class1_mlp is not None
+            assert self.presentation_class2_mlp is not None
             processing_class1_vec = self.processing_class1_proj(processing_vec)
             processing_class2_vec = self.processing_class2_proj(processing_vec)
 

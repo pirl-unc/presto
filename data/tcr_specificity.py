@@ -58,7 +58,8 @@ def load_tcr_specificity_csv(path: str | Path, *, max_chain_length: int = 512):
     required = set(TCRSpecificityRecord.__dataclass_fields__)
     with path.open(newline="") as stream:
         reader = csv.DictReader(stream)
-        if set(reader.fieldnames or ()) != required or len(reader.fieldnames) != len(required):
+        fieldnames = reader.fieldnames
+        if fieldnames is None or set(fieldnames) != required or len(fieldnames) != len(required):
             raise ValueError(f"Expected normalized Presto columns: {sorted(required)}")
         for line, row in enumerate(reader, start=2):
             if None in row or any(value is None for value in row.values()):

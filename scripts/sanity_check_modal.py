@@ -22,16 +22,17 @@ binding preferences.
 from __future__ import annotations
 
 import csv
+import importlib
 import json
 import os
 import subprocess
 import sys
 import time
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional, Set
 
-import modal
+modal = importlib.import_module("modal")
 
 DEFAULT_GPU = os.environ.get("PRESTO_MODAL_GPU", "H100!")
 DEFAULT_TIMEOUT_SECONDS = int(os.environ.get("PRESTO_MODAL_TIMEOUT_SECONDS", 3600))
@@ -288,7 +289,7 @@ def sanity_check(
 
     Returns dict with training metrics, probe trajectory, and pass/fail verdict.
     """
-    run_id = "sanity-" + datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    run_id = "sanity-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     run_dir = Path("/checkpoints") / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
     checkpoint = run_dir / "presto.pt"

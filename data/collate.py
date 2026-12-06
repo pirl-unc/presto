@@ -6,7 +6,7 @@ Handles batching of variable-length sequences with proper padding.
 import math
 import re
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 import torch
 
@@ -264,7 +264,7 @@ class PrestoSample:
     mil_mhc_a_list: Optional[List[str]] = None
     mil_mhc_b_list: Optional[List[str]] = None
     mil_mhc_class_list: Optional[List[str]] = None
-    mil_species_list: Optional[List[str]] = None
+    mil_species_list: Optional[List[Optional[str]]] = None
     # Optional Hitlist #1038 host-mapped candidate peptide set for joint
     # (candidate peptide x candidate allele) elution MIL supervision.
     mil_peptide_candidates: Optional[List[Any]] = None
@@ -629,7 +629,7 @@ class PrestoCollator:
 
     def __init__(
         self,
-        tokenizer: Tokenizer = None,
+        tokenizer: Optional[Tokenizer] = None,
         max_pep_len: int = 50,
         max_mhc_len: int = 120,
         max_tcr_len: int = 200,
@@ -752,7 +752,7 @@ class PrestoCollator:
 
     @staticmethod
     def _expand_with_fallback(
-        values: Optional[List[str]],
+        values: Optional[Sequence[Optional[str]]],
         n_instances: int,
         fallback: str,
     ) -> List[str]:
@@ -777,7 +777,7 @@ class PrestoCollator:
 
     @staticmethod
     def _split_indices_by_mhc_class(
-        mhc_classes: List[Optional[str]],
+        mhc_classes: Sequence[Optional[str]],
     ) -> List[tuple[str, List[int]]]:
         groups: Dict[str, List[int]] = {}
         order: List[str] = []
@@ -1515,7 +1515,7 @@ class PrestoCollator:
         self,
         samples: List[PrestoSample],
     ) -> tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor], Dict[str, torch.Tensor]]:
-        context_ids: Dict[str, List[int]] = {
+        context_ids: Dict[str, List[Any]] = {
             "assay_method_idx": [],
             "assay_readout_idx": [],
             "apc_type_idx": [],
@@ -2201,7 +2201,9 @@ class PrestoCollator:
         )
 
 
-def collate_dict_batch(batch: List[Dict[str, Any]], tokenizer: Tokenizer = None) -> Dict[str, Any]:
+def collate_dict_batch(
+    batch: List[Dict[str, Any]], tokenizer: Optional[Tokenizer] = None
+) -> Dict[str, Any]:
     """Collate a batch of dict samples (simpler interface).
 
     Args:

@@ -56,8 +56,10 @@ def parse_mhc_allele(allele: str) -> Dict[str, Any]:
         Dict with keys: gene, species, mhc_class, chain_type_id
     """
     result = parse_allele_name(allele) if allele else None
-    gene = getattr(result.gene, "name", None) if getattr(result, "gene", None) else None
-    species = getattr(result.species, "name", None) if getattr(result, "species", None) else None
+    gene_obj = getattr(result, "gene", None)
+    species_obj = getattr(result, "species", None)
+    gene = getattr(gene_obj, "name", None) if gene_obj else None
+    species = getattr(species_obj, "name", None) if species_obj else None
     mhc_class = normalize_mhc_class(getattr(result, "mhc_class", None), default=None)
     if gene is None and allele:
         gene = infer_gene(allele)
@@ -570,10 +572,10 @@ class MHCPairingTask(Task):
         # Class II: check valid alpha-beta combinations
         return 1 if (a_norm, b_norm) in MHC_VALID_PAIRINGS else 0
 
-    def generate_negatives(self, positives, all_samples, n_per_positive=1):
+    def generate_negatives(self, positive_samples, all_samples, n_per_positive=1):
         """Generate negative pairings by shuffling chains."""
         return generate_shuffled_negatives(
-            positives,
+            positive_samples,
             all_samples,
             field_a="mhc_a_seq",
             field_b="mhc_b_seq",
@@ -698,10 +700,10 @@ class ElutionTask(Task):
         negative_ratio=5.0,  # More negatives for positive-only
     )
 
-    def generate_negatives(self, positives, all_samples, n_per_positive=5):
+    def generate_negatives(self, positive_samples, all_samples, n_per_positive=5):
         """Generate negatives with random peptides not in positive set."""
         return generate_random_negatives(
-            positives,
+            positive_samples,
             all_samples,
             swap_field="pep_seq",
             keep_fields=["mhc_allele"],
@@ -818,10 +820,10 @@ class ImmunogenicityTask(Task):
         negative_ratio=1.0,
     )
 
-    def generate_negatives(self, positives, all_samples, n_per_positive=1):
+    def generate_negatives(self, positive_samples, all_samples, n_per_positive=1):
         """Generate negatives from binding data that didn't elicit response."""
         return generate_random_negatives(
-            positives,
+            positive_samples,
             all_samples,
             swap_field="pep_seq",
             keep_fields=["mhc_allele"],
@@ -999,7 +1001,7 @@ class TaskTracker:
         self.losses = {name: [] for name in task_names}
         self.metrics = {name: [] for name in task_names}
 
-    def update(self, task_name: str, loss: float, metrics: Dict[str, float] = None):
+    def update(self, task_name: str, loss: float, metrics: Optional[Dict[str, float]] = None):
         """Record a training step for a task."""
         self.steps[task_name] += 1
         self.losses[task_name].append(loss)

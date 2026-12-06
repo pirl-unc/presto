@@ -87,10 +87,15 @@ def load_frozen_hitlist_bundle(
     function never follows unpinned URLs or silently regenerates input data.
     """
     try:
-        import hitlist
+        import importlib
+
+        hitlist = importlib.import_module("hitlist")
         from datacache import inspect_bundle, install_bundle
-        from hitlist.training_bundle import verify_training_bundle
-        from hitlist.downloads import data_dir
+
+        verify_training_bundle = importlib.import_module(
+            "hitlist.training_bundle"
+        ).verify_training_bundle
+        data_dir = importlib.import_module("hitlist.downloads").data_dir
     except ImportError as exc:
         raise ImportError(
             "Frozen Hitlist inputs require presto[hitlist] with Hitlist >=1.74.0"
@@ -150,9 +155,14 @@ def training_frames(bundle: FrozenHitlistBundle, *, include_flanks: bool, **filt
     Restriction-set matching follows Hitlist's recorded restriction, not donor
     typing or its larger candidate-allele set. ``species`` means MHC species.
     """
+    import importlib
     import pandas as pd
-    import pyarrow.parquet as pq
-    from hitlist.curation import mhc_class_spellings, normalize_species, resolve_allele_identity
+
+    pq = importlib.import_module("pyarrow.parquet")
+    hitlist_curation = importlib.import_module("hitlist.curation")
+    mhc_class_spellings = hitlist_curation.mhc_class_spellings
+    normalize_species = hitlist_curation.normalize_species
+    resolve_allele_identity = hitlist_curation.resolve_allele_identity
 
     from .hitlist_source import (
         OPTIONAL_MS_EQUIVALENCE_COLUMNS,
@@ -177,7 +187,7 @@ def training_frames(bundle: FrozenHitlistBundle, *, include_flanks: bool, **filt
     for family in ("binding", "ms"):
         if frame.evidence_kind.eq(family).any():
             assert_columns_present(frame, family, include_flanks=include_flanks)
-    obs_base = frame.drop(columns=sorted(set(frame) & PROTEIN_MAPPING_COLUMNS))
+    obs_base = frame.drop(columns=[col for col in sorted(PROTEIN_MAPPING_COLUMNS) if col in frame])
     nested_cols = [c for c in ("candidates", "peptide_candidates") if c in obs_base.columns]
     if nested_cols:
         # Arrow list<struct> columns deserialize to unhashable numpy arrays/dicts;
@@ -237,7 +247,8 @@ def training_frames(bundle: FrozenHitlistBundle, *, include_flanks: bool, **filt
             # supplies an empty schema only, never values for observed rows.
             selected = selected.reindex(
                 columns=sorted(
-                    set(selected) | set(training_columns(family, include_flanks=include_flanks))
+                    {str(c) for c in selected.columns}
+                    | set(training_columns(family, include_flanks=include_flanks))
                 )
             )
         result.append(selected)

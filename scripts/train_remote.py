@@ -65,13 +65,17 @@ experiment arm without edits — freeze the env in the experiment's
 
 from __future__ import annotations
 
+import importlib
 import os
 import shlex
 import subprocess
 import sys
 
 try:
-    from runplz import App, BrevConfig, Image
+    _runplz = importlib.import_module("runplz")
+    App = _runplz.App
+    BrevConfig = _runplz.BrevConfig
+    Image = _runplz.Image
 except ImportError as exc:  # pragma: no cover - exercised via install docs
     raise SystemExit(
         "runplz is required for remote launches. Install it with "
@@ -290,7 +294,7 @@ def train() -> None:
 
     # Fail loudly rather than training on nothing: a shadowed or unbuilt
     # hitlist would otherwise surface as an empty corpus much later.
-    import hitlist
+    hitlist = importlib.import_module("hitlist")
 
     if getattr(hitlist, "__file__", None) is None:
         raise SystemExit("hitlist resolved to an empty namespace package")

@@ -387,7 +387,12 @@ def cmd_data_process(args: Any) -> int:
                 print(f"  {name}: Download incomplete, skipping")
             continue
 
-        local_path = Path(state.processed_path or state.local_path)
+        raw_local_path = state.processed_path or state.local_path
+        if not raw_local_path:
+            if verbose:
+                print(f"  {name}: Missing local file path, skipping")
+            continue
+        local_path = Path(raw_local_path)
         if not local_path.exists():
             if verbose:
                 print(f"  {name}: File not found at {local_path}, skipping")
@@ -562,7 +567,7 @@ def _process_dataset(
                             continue
 
                 # Deduplicate if requested
-                if deduplicate:
+                if seen is not None:
                     # Create key from peptide + allele
                     allele = None
                     for col in ['allele', 'Allele', 'mhc_allele', 'MHC Allele', 'mhc.a']:
@@ -1046,8 +1051,9 @@ def cmd_data_mhc_index_report(args: Any) -> int:
     rows.append(("total_records", "", report["total_records"]))
     for metric in ("by_source", "by_species", "by_mhc_class", "by_gene"):
         counts = report.get(metric, {})
-        for key, value in counts.items():
-            rows.append((metric, key, value))
+        if isinstance(counts, dict):
+            for key, value in counts.items():
+                rows.append((metric, key, value))
 
     out = output_path.open("w", newline="", encoding="utf-8") if output_path else sys.stdout
     try:

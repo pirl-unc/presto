@@ -11,7 +11,7 @@ This module contains reusable pMHC components used by the canonical
 end-to-end production architecture in `models/presto.py`.
 """
 
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -83,7 +83,7 @@ def posterior_attribution(probs: torch.Tensor, eps: float = 1e-7) -> torch.Tenso
 def enumerate_core_windows(
     peptide: str,
     core_lens: Tuple[int, ...] = (9,),
-) -> List[Dict[str, any]]:
+) -> List[Dict[str, Any]]:
     """Enumerate all possible core windows for a peptide.
 
     For MHC-II, the binding core can be 8-10 residues with PFRs on either side.
@@ -689,6 +689,7 @@ class CoreWindowScorer(nn.Module):
         for idx, aa in enumerate("ACDEFGHIKLMNPQRSTVWY"):
             aa20_lookup[AA_TO_IDX[aa]] = idx
         self.register_buffer("aa20_lookup", aa20_lookup, persistent=False)
+        self.aa20_lookup: torch.Tensor
 
     def _enumerate_core_window_grid(
         self, max_len: int, device: torch.device

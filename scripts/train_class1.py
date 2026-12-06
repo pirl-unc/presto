@@ -120,7 +120,7 @@ def _build_extra_args(args: argparse.Namespace) -> List[str]:
         "--affinity-loss-mode",
         args.loss_mode,
         "--affinity-target-encoding",
-        DEFAULTS["target_encoding"],
+        str(DEFAULTS["target_encoding"]),
         "--lr",
         str(args.lr),
         "--lr-schedule",

@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List
 
-from experiment_registry import default_agent_label, initialize_experiment_dir
+from presto.scripts.experiment_registry import default_agent_label, initialize_experiment_dir
 
 
 BASE_ALLELES = (

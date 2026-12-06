@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Sequence
 
-from experiment_registry import default_agent_label, initialize_experiment_dir
+from presto.scripts.experiment_registry import default_agent_label, initialize_experiment_dir
 
 DEFAULT_ALLELES = (
     "HLA-A*02:01",
@@ -223,7 +223,7 @@ def _launch(
                     if m:
                         app_id = m.group(0)
                         break
-                if proc.poll() is not None and not app_id:
+                if proc.poll() is not None:
                     break
                 time.sleep(0.5)
             if not app_id:

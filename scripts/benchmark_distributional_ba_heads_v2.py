@@ -21,7 +21,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Sequence
 
-from experiment_registry import default_agent_label, initialize_experiment_dir
+from presto.scripts.experiment_registry import default_agent_label, initialize_experiment_dir
 from presto.scripts.distributional_ba.config_v2 import CONDITIONS_V2, ConditionSpec
 
 DEFAULT_ALLELES = (

@@ -358,7 +358,7 @@ def _as_float_vector(tensor: torch.Tensor) -> torch.Tensor:
 
 
 def _groove_baseline_loss(
-    model: GrooveBaselineModel,
+    model: nn.Module,
     batch: Any,
     device: str,
     regularization: Optional[Mapping[str, float]] = None,
@@ -445,7 +445,7 @@ def _groove_baseline_loss(
 
 
 def _mean_groove_baseline_loss(
-    model: GrooveBaselineModel,
+    model: nn.Module,
     loader: DataLoader,
     device: str,
     regularization: Optional[Mapping[str, float]] = None,
@@ -468,7 +468,7 @@ def _mean_groove_baseline_loss(
 
 
 def _evaluate_probe_panel_baseline(
-    model: GrooveBaselineModel,
+    model: nn.Module,
     tokenizer: Tokenizer,
     allele_sequences: Mapping[str, str],
     peptides: Sequence[str],
@@ -556,7 +556,7 @@ def _parse_curriculum(spec: str) -> List[CurriculumPhase]:
 
 
 def _allele_classification_loss(
-    model: nn.Module,
+    model: Any,
     batch: Any,
     allele_to_idx: Dict[str, int],
     device: str,
@@ -1193,7 +1193,7 @@ def main() -> None:
                 if not losses:
                     continue
 
-                total_loss = sum(losses)
+                total_loss = torch.stack(losses).sum()
                 optimizer.zero_grad(set_to_none=True)
                 total_loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)

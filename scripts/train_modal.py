@@ -12,6 +12,7 @@ Example:
 from __future__ import annotations
 
 import csv
+import importlib
 import json
 import os
 import sys
@@ -19,11 +20,11 @@ import subprocess
 import time
 import zipfile
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-import modal
+modal = importlib.import_module("modal")
 
 
 THIS_DIR = Path(__file__).resolve().parent
@@ -457,13 +458,13 @@ def train_long_run(
     checkpoint_name: str = "presto.pt",
     data_dir: str = "/data",
     extra_args: str = "",
-) -> Dict[str, str]:
+) -> Dict[str, Any]:
     """Run long Presto training on Modal and return checkpoint metadata."""
     if mode not in {"synthetic", "unified", "iedb"}:
         raise ValueError("mode must be one of {'synthetic', 'unified', 'iedb'}")
     resolved_mode = "unified" if mode == "iedb" else mode
 
-    resolved_run_id = run_id or datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    resolved_run_id = run_id or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     if isinstance(extra_args, str):
         resolved_extra_args = [arg for arg in extra_args.split(" ") if arg]
     else:
@@ -621,7 +622,9 @@ def sweep_20m_runs(
         raise RuntimeError("No architecture candidates found in requested parameter band.")
 
     sweep_id = (
-        (run_id_prefix or "sweep20m").strip() + "-" + datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        (run_id_prefix or "sweep20m").strip()
+        + "-"
+        + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     )
     sweep_dir = Path("/checkpoints") / sweep_id
     sweep_dir.mkdir(parents=True, exist_ok=True)
@@ -860,9 +863,9 @@ def probe_training_run(
     data_dir: str = "/data",
     run_id: Optional[str] = None,
     extra_args: str = "",
-) -> Dict[str, str]:
+) -> Dict[str, Any]:
     """Run probe_training.py on Modal with GPU and return artifacts."""
-    resolved_run_id = run_id or datetime.now(UTC).strftime("probe_%Y%m%dT%H%M%SZ")
+    resolved_run_id = run_id or datetime.now(timezone.utc).strftime("probe_%Y%m%dT%H%M%SZ")
     out_dir = Path("/checkpoints") / resolved_run_id
 
     env = dict(os.environ)
@@ -929,9 +932,11 @@ def focused_binding_run(
     data_dir: str = "/data",
     run_id: Optional[str] = None,
     extra_args: str = "",
-) -> Dict[str, str]:
+) -> Dict[str, Any]:
     """Run focused allele-panel binding diagnostic on Modal."""
-    resolved_run_id = run_id or datetime.now(UTC).strftime("focused_binding_%Y%m%dT%H%M%SZ")
+    resolved_run_id = run_id or datetime.now(timezone.utc).strftime(
+        "focused_binding_%Y%m%dT%H%M%SZ"
+    )
     out_dir = Path("/checkpoints") / resolved_run_id
 
     env = dict(os.environ)
@@ -997,9 +1002,11 @@ def groove_baseline_run(
     data_dir: str = "/data",
     run_id: Optional[str] = None,
     extra_args: str = "",
-) -> Dict[str, str]:
+) -> Dict[str, Any]:
     """Run groove baseline binding diagnostic on Modal."""
-    resolved_run_id = run_id or datetime.now(UTC).strftime("groove_baseline_%Y%m%dT%H%M%SZ")
+    resolved_run_id = run_id or datetime.now(timezone.utc).strftime(
+        "groove_baseline_%Y%m%dT%H%M%SZ"
+    )
     out_dir = Path("/checkpoints") / resolved_run_id
 
     env = dict(os.environ)
@@ -1065,9 +1072,9 @@ def assay_ablation_run(
     data_dir: str = "/data",
     run_id: Optional[str] = None,
     extra_args: str = "",
-) -> Dict[str, str]:
+) -> Dict[str, Any]:
     """Run assay head ablation experiment on Modal."""
-    resolved_run_id = run_id or datetime.now(UTC).strftime("assay_ablation_%Y%m%dT%H%M%SZ")
+    resolved_run_id = run_id or datetime.now(timezone.utc).strftime("assay_ablation_%Y%m%dT%H%M%SZ")
     out_dir = Path("/checkpoints") / resolved_run_id
 
     env = dict(os.environ)
@@ -1134,9 +1141,9 @@ def distributional_ba_run(
     data_dir: str = "/data",
     run_id: Optional[str] = None,
     extra_args: str = "",
-) -> Dict[str, str]:
+) -> Dict[str, Any]:
     """Run distributional BA head experiment for one condition on Modal."""
-    resolved_run_id = run_id or datetime.now(UTC).strftime(
+    resolved_run_id = run_id or datetime.now(timezone.utc).strftime(
         f"distributional_ba_c{cond_id:02d}_%Y%m%dT%H%M%SZ"
     )
     out_dir = Path("/checkpoints") / resolved_run_id
@@ -1208,9 +1215,9 @@ def distributional_ba_v2_run(
     data_dir: str = "/data",
     run_id: Optional[str] = None,
     extra_args: str = "",
-) -> Dict[str, str]:
+) -> Dict[str, Any]:
     """Run distributional BA v2 experiment (bin sweep + uncertainty heads) on Modal."""
-    resolved_run_id = run_id or datetime.now(UTC).strftime(
+    resolved_run_id = run_id or datetime.now(timezone.utc).strftime(
         f"distributional_ba_v2_c{cond_id:02d}_%Y%m%dT%H%M%SZ"
     )
     out_dir = Path("/checkpoints") / resolved_run_id
@@ -1284,9 +1291,9 @@ def distributional_ba_v3_run(
     data_dir: str = "/data",
     run_id: Optional[str] = None,
     extra_args: str = "",
-) -> Dict[str, str]:
+) -> Dict[str, Any]:
     """Run MHCflurry MAX × embed_dim sweep (v3) on Modal."""
-    resolved_run_id = run_id or datetime.now(UTC).strftime(
+    resolved_run_id = run_id or datetime.now(timezone.utc).strftime(
         f"distributional_ba_v3_c{cond_id:02d}_%Y%m%dT%H%M%SZ"
     )
     out_dir = Path("/checkpoints") / resolved_run_id
@@ -1360,9 +1367,9 @@ def distributional_ba_v4_run(
     data_dir: str = "/data",
     run_id: Optional[str] = None,
     extra_args: str = "",
-) -> Dict[str, str]:
+) -> Dict[str, Any]:
     """Run fine-grained embed_dim sweep (v4) on Modal."""
-    resolved_run_id = run_id or datetime.now(UTC).strftime(
+    resolved_run_id = run_id or datetime.now(timezone.utc).strftime(
         f"distributional_ba_v4_c{cond_id:02d}_%Y%m%dT%H%M%SZ"
     )
     out_dir = Path("/checkpoints") / resolved_run_id
@@ -1436,9 +1443,9 @@ def distributional_ba_v5_run(
     data_dir: str = "/data",
     run_id: Optional[str] = None,
     extra_args: str = "",
-) -> Dict[str, str]:
+) -> Dict[str, Any]:
     """Run content-conditioned assay context sweep (v5) on Modal."""
-    resolved_run_id = run_id or datetime.now(UTC).strftime(
+    resolved_run_id = run_id or datetime.now(timezone.utc).strftime(
         f"distributional_ba_v5_c{cond_id:02d}_%Y%m%dT%H%M%SZ"
     )
     out_dir = Path("/checkpoints") / resolved_run_id
@@ -1515,7 +1522,7 @@ def distributional_ba_v6_run(
     data_dir: str = "/data",
     run_id: Optional[str] = None,
     extra_args: str = "",
-) -> Dict[str, str]:
+) -> Dict[str, Any]:
     """Run 32-condition factorial sweep (v6) on Modal.
 
     16 condition specs × 2 content_conditioned settings = 32 runs.
@@ -1523,7 +1530,7 @@ def distributional_ba_v6_run(
     × max_nM {50k,100k} × content_conditioned {yes,no}.
     """
     cc_tag = "cc1" if content_conditioned else "cc0"
-    resolved_run_id = run_id or datetime.now(UTC).strftime(
+    resolved_run_id = run_id or datetime.now(timezone.utc).strftime(
         f"distributional_ba_v6_c{cond_id:02d}_{cc_tag}_%Y%m%dT%H%M%SZ"
     )
     out_dir = Path("/checkpoints") / resolved_run_id
@@ -1605,9 +1612,9 @@ def mhc_pretrain_groove_run(
     data_dir: str = "/data",
     run_id: Optional[str] = None,
     extra_args: str = "",
-) -> Dict[str, str]:
+) -> Dict[str, Any]:
     """Pretrain GrooveTransformerModel encoder on MHC species + class."""
-    resolved_run_id = run_id or datetime.now(UTC).strftime(
+    resolved_run_id = run_id or datetime.now(timezone.utc).strftime(
         f"mhc_pretrain_groove_d{embed_dim}_%Y%m%dT%H%M%SZ"
     )
     out_dir = Path("/checkpoints") / resolved_run_id
@@ -1667,8 +1674,8 @@ def _experiment_local_distributional_run(
     data_dir: str,
     run_id: Optional[str],
     extra_args: str,
-) -> Dict[str, str]:
-    resolved_run_id = run_id or datetime.now(UTC).strftime(
+) -> Dict[str, Any]:
+    resolved_run_id = run_id or datetime.now(timezone.utc).strftime(
         f"{run_id_prefix}_c{cond_id:02d}_%Y%m%dT%H%M%SZ"
     )
     out_dir = Path("/checkpoints") / resolved_run_id
@@ -1746,7 +1753,7 @@ def distributional_ba_clean_run(
     data_dir: str = "/data",
     run_id: Optional[str] = None,
     extra_args: str = "",
-) -> Dict[str, str]:
+) -> Dict[str, Any]:
     """Run the self-contained clean distributional BA experiment on Modal."""
     return _experiment_local_distributional_run(
         experiment_dir_name="2026-03-13_1445_codex_clean-distributional-ba-heads",
@@ -1775,7 +1782,7 @@ def distributional_ba_regwarm_run(
     data_dir: str = "/data",
     run_id: Optional[str] = None,
     extra_args: str = "",
-) -> Dict[str, str]:
+) -> Dict[str, Any]:
     """Run the self-contained regression warm-start BA experiment on Modal."""
     return _experiment_local_distributional_run(
         experiment_dir_name="2026-03-14_1047_codex_mhcflurry-logmse-warmstart-20ep",
@@ -1804,9 +1811,9 @@ def mhc_pretrain_run(
     run_id: Optional[str] = None,
     checkpoint_name: str = "mhc_pretrain.pt",
     extra_args: str = "",
-) -> Dict[str, str]:
+) -> Dict[str, Any]:
     """Run MHC-only warm-start pretraining on Modal."""
-    resolved_run_id = run_id or datetime.now(UTC).strftime("mhc_pretrain_%Y%m%dT%H%M%SZ")
+    resolved_run_id = run_id or datetime.now(timezone.utc).strftime("mhc_pretrain_%Y%m%dT%H%M%SZ")
     out_dir = Path("/checkpoints") / resolved_run_id
 
     env = dict(os.environ)

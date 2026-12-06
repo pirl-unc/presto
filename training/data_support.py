@@ -7,7 +7,7 @@ import hashlib
 import json
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterable, Mapping, Optional, Sequence
+from typing import Any, Dict, Mapping, Optional, Protocol, Sequence
 
 import torch
 
@@ -182,8 +182,13 @@ def _accumulate_row_support(entries, batch):
             add(counts, torch.tensor([value == source for value in sources], dtype=torch.bool))
 
 
+class _IndexableDataset(Protocol):
+    def __len__(self) -> int: ...
+    def __getitem__(self, index: int) -> Any: ...
+
+
 def audit_split_support(
-    splits: Mapping[str, Iterable[Any]],
+    splits: Mapping[str, _IndexableDataset],
     *,
     collator: Optional[PrestoCollator] = None,
     binary_targets: Sequence[str] = tuple(DEFAULT_BINARY_TARGETS),

@@ -25,7 +25,7 @@ otherwise needs only torch/numpy.
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Union
 
 import numpy as np
 
@@ -199,7 +199,7 @@ def binding_threshold_metrics(
     qualifiers: np.ndarray,
     *,
     threshold_nm: float = 500.0,
-    raw_target_nm: Optional[Sequence[float]] = None,
+    raw_target_nm: Optional[Union[Sequence[float], np.ndarray]] = None,
 ) -> Dict[str, float]:
     """Qualifier-aware binding classification at an affinity threshold.
 
@@ -534,7 +534,8 @@ class TaskPredictionAccumulator:
         if self.loss_type == "bce" and self._sources:
             sources = np.asarray(self._sources, dtype=object)
             is_synthetic = np.asarray(
-                [str(src).startswith("synthetic_negative") for src in sources]
+                [str(src).startswith("synthetic_negative") for src in sources],
+                dtype=bool,
             )
             if is_synthetic.any():
                 positives = true_all >= 0.5
@@ -860,7 +861,12 @@ def _add_row_predictions(accumulators, predictions, batch, batch_index):
                 "loss_reduction_weight": weights[i],
                 "observation_weight": observation_weights[i],
             }
-            if is_ce and target.mask[i] > 0:
+            if (
+                is_ce
+                and target.mask[i] > 0
+                and class_logits is not None
+                and class_probabilities is not None
+            ):
                 info.update(
                     class_names=json.dumps(class_names),
                     # String -inf preserves structurally masked classes in valid JSON.

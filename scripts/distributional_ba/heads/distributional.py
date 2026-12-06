@@ -40,6 +40,8 @@ class DistributionalBase(AffinityHead):
         centers = 0.5 * (edges[:-1] + edges[1:])
         self.register_buffer("bin_edges", edges)
         self.register_buffer("bin_centers", centers)
+        self.bin_edges: torch.Tensor
+        self.bin_centers: torch.Tensor
         self.bin_width = float(edges[1] - edges[0])
 
         # MLP: encoder repr → K logits

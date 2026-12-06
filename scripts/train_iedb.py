@@ -21,7 +21,7 @@ import sys
 from collections import Counter, defaultdict
 from dataclasses import asdict, replace
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, cast
 
 import torch
 import torch.nn as nn
@@ -390,7 +390,7 @@ def _call_train_epoch_compat(
     output_tracker=None,
 ) -> Tuple[float, Dict[str, float]]:
     """Call train_epoch across old/new script signatures."""
-    kwargs = {}
+    kwargs: Dict[str, Any] = {}
     params = inspect.signature(train_epoch).parameters
     if "uncertainty_weighting" in params:
         kwargs["uncertainty_weighting"] = uncertainty_weighting
@@ -438,7 +438,7 @@ def _call_evaluate_compat(
     batch_receipts: Optional[list] = None,
 ) -> Tuple[float, Dict[str, float]]:
     """Call evaluate across old/new script signatures."""
-    kwargs = {}
+    kwargs: Dict[str, Any] = {}
     params = inspect.signature(evaluate).parameters
     if "regularization" in params:
         kwargs["regularization"] = regularization_config
@@ -605,7 +605,7 @@ def _resolve_probe_specs(
         if not full_seq:
             continue
 
-        cls = normalize_mhc_class(infer_mhc_class(allele), default="I")
+        cls = normalize_mhc_class(infer_mhc_class(allele), default="I") or "I"
         prepared = prepare_mhc_input(
             mhc_a=full_seq,
             mhc_class=cls,
@@ -2297,7 +2297,7 @@ def augment_elution_records_with_synthetic_negatives(
         pep_len = (
             len(source.peptide)
             if source.peptide
-            else _class_default_peptide_length(source.mhc_class, rng)
+            else _class_default_peptide_length(source.mhc_class or "I", rng)
         )
         peptide = source.peptide
         alleles = list(source.alleles)
@@ -2459,7 +2459,7 @@ def augment_processing_records_with_synthetic_negatives(
         flank_n_len = max(6, len(source.flank_n) if source.flank_n else 10)
         flank_c_len = max(6, len(source.flank_c) if source.flank_c else 10)
         peptide = source.peptide or _random_peptide(
-            rng, _class_default_peptide_length(source.mhc_class, rng)
+            rng, _class_default_peptide_length(source.mhc_class or "I", rng)
         )
         flank_n = source.flank_n or _random_peptide(rng, flank_n_len)
         flank_c = source.flank_c or _random_peptide(rng, flank_c_len)
@@ -2476,7 +2476,9 @@ def augment_processing_records_with_synthetic_negatives(
         else:
             peptide = _scramble_sequence(rng, peptide) or _random_peptide(
                 rng,
-                len(peptide) if peptide else _class_default_peptide_length(source.mhc_class, rng),
+                len(peptide)
+                if peptide
+                else _class_default_peptide_length(source.mhc_class or "I", rng),
             )
 
         mode_counts[mode] += 1
@@ -5994,7 +5996,7 @@ def run(args: argparse.Namespace) -> None:
     if use_amp:
         print("AMP enabled: bf16 autocast on CUDA")
     if use_compile:
-        model = torch.compile(model, mode="reduce-overhead")
+        model = cast(Presto, torch.compile(model, mode="reduce-overhead"))
         print("torch.compile enabled (mode=reduce-overhead)")
     if max_mil_instances > 0:
         print(f"MIL instance cap: {max_mil_instances} per batch")
@@ -6334,7 +6336,7 @@ def run(args: argparse.Namespace) -> None:
                 best_val_loss = val_loss
                 if args.checkpoint:
                     # Unwrap compiled model for checkpoint config extraction
-                    raw_model = getattr(model, "_orig_mod", model)
+                    raw_model = cast(Presto, getattr(model, "_orig_mod", model))
                     save_model_checkpoint(
                         args.checkpoint,
                         model=raw_model,

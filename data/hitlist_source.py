@@ -56,6 +56,7 @@ set is public, asserted on load, and pinned in
 
 from __future__ import annotations
 
+import importlib
 import math
 import random
 import sys
@@ -1063,7 +1064,7 @@ def load_records_from_hitlist(
     if cap_sampling not in algorithms:
         raise ValueError(f"Unknown cap_sampling {cap_sampling!r}; expected {sorted(algorithms)}")
     try:
-        import hitlist
+        hitlist = importlib.import_module("hitlist")
     except ImportError as exc:  # pragma: no cover - exercised via install docs
         raise SystemExit(
             "hitlist is required for --data-source hitlist. Install it with "
@@ -1101,7 +1102,7 @@ def load_records_from_hitlist(
     else:
         if bundle_sha256 is not None:
             raise ValueError("bundle_sha256 requires bundle_dir")
-        from hitlist.export import generate_training_table
+        generate_training_table = importlib.import_module("hitlist.export").generate_training_table
 
         binding_frame = generate_training_table(
             include_evidence="binding",
@@ -1211,7 +1212,7 @@ def load_records_from_hitlist(
             skipped_inequality += 1
             continue
         assay_method = _clean(row.get("assay_method")) or None
-        common = dict(
+        common: Dict[str, Any] = dict(
             peptide=peptide,
             mhc_allele=allele,
             mhc_class=_clean(row.get("mhc_class")) or None,
@@ -1389,9 +1390,7 @@ def load_records_from_hitlist(
         if not records:
             return 0.0
         with_flank = sum(
-            1
-            for r in records
-            if (getattr(r, "flank_n", "") or "") or (getattr(r, "flank_c", "") or "")
+            1 for r in records if bool(getattr(r, "flank_n", "")) or bool(getattr(r, "flank_c", ""))
         )
         return with_flank / len(records)
 

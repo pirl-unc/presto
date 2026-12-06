@@ -24,9 +24,14 @@ from __future__ import annotations
 
 import random
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Protocol
 
 from .vocab import ENCODABLE_RESIDUES
+
+
+class _RandomSource(Protocol):
+    def random(self) -> float: ...
+
 
 #: What an undetermined flank looks like on a sample: absent. The model
 #: supplies the unknown-context embedding from the tensor side, padding the
@@ -71,7 +76,7 @@ class AugmentationConfig:
         )
 
 
-def corrupt_residues(sequence: str, rate: float, rng: random.Random) -> str:
+def corrupt_residues(sequence: str, rate: float, rng: _RandomSource) -> str:
     """Replace each residue with `X` independently with probability ``rate``.
 
     Only real residues are corrupted. A flank marker (`^`, `$`, `?`) already
@@ -98,9 +103,9 @@ def augment_sample_sequences(
     """
     if not config.is_active:
         return
-    rng = rng or random
+    active_rng: _RandomSource = rng if rng is not None else random
 
-    if config.flank_dropout_rate > 0.0 and rng.random() < config.flank_dropout_rate:
+    if config.flank_dropout_rate > 0.0 and active_rng.random() < config.flank_dropout_rate:
         # Both sides together. Dropping one and keeping the other would teach
         # a correlation between the two that does not exist -- a peptide whose
         # source protein is unknown has neither flank, not one.
@@ -116,13 +121,13 @@ def augment_sample_sequences(
 
     if config.flank_residue_dropout_rate > 0.0:
         sample.flank_n = corrupt_residues(
-            sample.flank_n or "", config.flank_residue_dropout_rate, rng
+            sample.flank_n or "", config.flank_residue_dropout_rate, active_rng
         )
         sample.flank_c = corrupt_residues(
-            sample.flank_c or "", config.flank_residue_dropout_rate, rng
+            sample.flank_c or "", config.flank_residue_dropout_rate, active_rng
         )
 
     if config.peptide_residue_dropout_rate > 0.0:
         sample.peptide = corrupt_residues(
-            sample.peptide or "", config.peptide_residue_dropout_rate, rng
+            sample.peptide or "", config.peptide_residue_dropout_rate, active_rng
         )

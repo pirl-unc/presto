@@ -98,7 +98,7 @@ class Config:
 
         return convert(self)
 
-    def to_yaml(self, path: str = None) -> str:
+    def to_yaml(self, path: Optional[str] = None) -> str:
         """Serialize config to YAML."""
         try:
             import yaml
@@ -116,7 +116,7 @@ class Config:
             Path(path).write_text(serialized)
         return serialized
 
-    def to_json(self, path: str = None) -> str:
+    def to_json(self, path: Optional[str] = None) -> str:
         """Serialize config to JSON."""
         serialized = json.dumps(self.to_dict(), indent=2)
         if path:

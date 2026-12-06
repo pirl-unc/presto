@@ -138,10 +138,10 @@ def build_model_config(model: Presto) -> Dict[str, Any]:
 
 
 def _extract_state_and_config(
-    checkpoint_payload: Union[Dict[str, Any], Dict[str, torch.Tensor]],
+    checkpoint_payload: Dict[str, Any],
 ) -> Tuple[Dict[str, torch.Tensor], Dict[str, Any]]:
     if isinstance(checkpoint_payload, dict) and "model_state_dict" in checkpoint_payload:
-        state_dict = checkpoint_payload["model_state_dict"]
+        state_dict: Dict[str, torch.Tensor] = checkpoint_payload["model_state_dict"]
         model_config = (
             checkpoint_payload.get("model_config") or checkpoint_payload.get("config") or {}
         )

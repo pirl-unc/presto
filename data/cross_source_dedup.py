@@ -12,13 +12,14 @@ import csv
 import io
 import json
 import re
+import sys
 import time
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from functools import lru_cache
 from pathlib import Path
-from typing import Dict, List, Optional, Iterator, Tuple, Any, Iterable
+from typing import TYPE_CHECKING, Dict, List, Optional, Iterator, Tuple, Any, Iterable
 import zipfile
 from tqdm.auto import tqdm
 
@@ -38,7 +39,7 @@ _MURINE_ALLELE_SHORTHAND_RE = re.compile(r"^H2-[A-Z0-9]+$", re.IGNORECASE)
 _STAR_ALLELE_RE = re.compile(r"^[A-Z0-9-]+\*[A-Z0-9:]+$", re.IGNORECASE)
 
 
-@dataclass(slots=True)
+@dataclass
 class UnifiedRecord:
     """Unified record format for cross-source deduplication.
 
@@ -74,7 +75,7 @@ class UnifiedRecord:
     mhc_allele_set: Optional[str] = None
     mhc_allele_provenance: Optional[str] = None
     mhc_allele_bag_size: Optional[int] = None
-    mhc_class: str = "I"
+    mhc_class: Optional[str] = "I"
     pmid: Optional[str] = None
     doi: Optional[str] = None
     reference_text: Optional[str] = None
@@ -148,6 +149,10 @@ class UnifiedRecord:
         if self.pmid:
             return f"pmid:{self.pmid}"
         return f"source:{self.source}"
+
+
+if not TYPE_CHECKING and sys.version_info >= (3, 10):
+    UnifiedRecord = dataclass(slots=True)(UnifiedRecord)
 
 
 def normalize_pmid(raw_pmid: str) -> Optional[str]:
@@ -1020,7 +1025,7 @@ class CrossSourceDeduplicator:
         self.prefer_sources = prefer_sources or ["iedb", "vdjdb", "mcpas", "cedar"]
         self._source_order = {source: idx for idx, source in enumerate(self.prefer_sources)}
         self.reference_similarity_threshold = float(reference_similarity_threshold)
-        self.stats = {
+        self.stats: Dict[str, Any] = {
             "total_input": 0,
             "total_output": 0,
             "input_by_source": defaultdict(int),
@@ -1974,14 +1979,15 @@ def _filter_elution_without_cell_hla(
             kept.append(rec)
         else:
             stats["elution_rows_dropped_missing_allele_set"] += 1
+    out_stats: Dict[str, Any] = dict(stats)
     if stats["elution_rows_total"] > 0:
-        stats["elution_rows_with_allele_set_fraction"] = float(
+        out_stats["elution_rows_with_allele_set_fraction"] = float(
             stats["elution_rows_kept_with_allele_set"] / float(stats["elution_rows_total"])
         )
     else:
-        stats["elution_rows_with_allele_set_fraction"] = 0.0
-    stats["output_total_after_elution_filter"] = len(kept)
-    return kept, dict(stats)
+        out_stats["elution_rows_with_allele_set_fraction"] = 0.0
+    out_stats["output_total_after_elution_filter"] = len(kept)
+    return kept, out_stats
 
 
 def _annotate_and_filter_cell_hla(
@@ -2057,25 +2063,26 @@ def _annotate_and_filter_cell_hla(
         kept.append(rec)
         continue
 
+    out_filter_stats: Dict[str, Any] = dict(filter_stats)
     if filter_stats["elution_rows_total"] > 0:
-        filter_stats["elution_rows_with_allele_set_fraction"] = float(
+        out_filter_stats["elution_rows_with_allele_set_fraction"] = float(
             filter_stats["elution_rows_kept_with_allele_set"]
             / float(filter_stats["elution_rows_total"])
         )
     else:
-        filter_stats["elution_rows_with_allele_set_fraction"] = 0.0
+        out_filter_stats["elution_rows_with_allele_set_fraction"] = 0.0
 
     if filter_stats["cellular_rows_total_non_elution"] > 0:
-        filter_stats["cellular_rows_with_allele_set_fraction"] = float(
+        out_filter_stats["cellular_rows_with_allele_set_fraction"] = float(
             filter_stats["cellular_rows_kept_with_allele_set"]
             / float(filter_stats["cellular_rows_total_non_elution"])
         )
     else:
-        filter_stats["cellular_rows_with_allele_set_fraction"] = 0.0
+        out_filter_stats["cellular_rows_with_allele_set_fraction"] = 0.0
 
-    filter_stats["output_total_after_elution_filter"] = len(kept)
+    out_filter_stats["output_total_after_elution_filter"] = len(kept)
 
-    return kept, dict(annotate_stats), dict(filter_stats)
+    return kept, dict(annotate_stats), out_filter_stats
 
 
 def _write_merge_funnel_artifacts(

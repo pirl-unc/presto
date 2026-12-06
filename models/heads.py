@@ -621,6 +621,8 @@ class AssayHeads(nn.Module):
                 residual_input=residual_input,
             )
         kd_base_target_logit = self._target_logit(kd_base)
+        assert self.ic50_residual is not None
+        assert self.ec50_residual is not None
         ic50 = self._affinity_residual_output(
             base_log10=kd_base,
             base_target_logit=kd_base_target_logit,
@@ -633,6 +635,8 @@ class AssayHeads(nn.Module):
         )
         outputs = {"KD_nM": kd_base, "IC50_nM": ic50, "EC50_nM": ec50}
         if self.kd_grouping_mode == "split_kd_proxy":
+            assert self.kd_proxy_ic50_residual is not None
+            assert self.kd_proxy_ec50_residual is not None
             outputs["KD_proxy_ic50_nM"] = self._affinity_residual_output(
                 base_log10=kd_base,
                 base_target_logit=kd_base_target_logit,
@@ -654,6 +658,10 @@ class AssayHeads(nn.Module):
         kd_base: torch.Tensor,
         residual_input: torch.Tensor,
     ) -> Dict[str, torch.Tensor]:
+        assert self.ic50_family_residual is not None
+        assert self.ec50_family_residual is not None
+        assert self.ic50_leaf_residual is not None
+        assert self.ec50_leaf_residual is not None
         ic50_family = self._affinity_residual_output(
             base_log10=kd_base,
             residual=self.ic50_family_residual(residual_input),
@@ -676,6 +684,8 @@ class AssayHeads(nn.Module):
             ),
         }
         if self.kd_grouping_mode == "split_kd_proxy":
+            assert self.kd_proxy_ic50_leaf_residual is not None
+            assert self.kd_proxy_ec50_leaf_residual is not None
             outputs["KD_proxy_ic50_nM"] = self._affinity_residual_output(
                 base_log10=ic50_family,
                 residual=self.kd_proxy_ic50_leaf_residual(residual_input),
@@ -689,6 +699,8 @@ class AssayHeads(nn.Module):
             outputs["KD_proxy_ec50_nM"] = kd_base
 
         if self.affinity_assay_residual_mode == "dag_method_leaf":
+            assert self.ic50_method_leaf_residuals is not None
+            assert self.ec50_method_leaf_residuals is not None
             outputs.update(
                 self._method_leaf_outputs(
                     base_name="IC50_nM",
@@ -706,6 +718,10 @@ class AssayHeads(nn.Module):
                 )
             )
         elif self.affinity_assay_residual_mode == "dag_prep_readout_leaf":
+            assert self.ic50_prep_leaf_residuals is not None
+            assert self.ic50_readout_leaf_residuals is not None
+            assert self.ec50_prep_leaf_residuals is not None
+            assert self.ec50_readout_leaf_residuals is not None
             outputs.update(
                 self._prep_readout_leaf_outputs(
                     base_name="IC50_nM",
@@ -1130,7 +1146,7 @@ class TCellAssayHead(nn.Module):
 
     @staticmethod
     def _sum_parts(parts: Dict[str, torch.Tensor]) -> torch.Tensor:
-        return sum(parts.values())
+        return torch.stack(list(parts.values()), dim=0).sum(dim=0)
 
     def _predict_with_ctx(
         self,
@@ -1223,7 +1239,7 @@ class TCellAssayHead(nn.Module):
             axis: str,
             weight: torch.Tensor,
         ) -> torch.Tensor:
-            fixed = sum(v for k, v in parts.items() if k != axis)
+            fixed = torch.stack([v for k, v in parts.items() if k != axis], dim=0).sum(dim=0)
             ctx_axis = fixed.unsqueeze(1) + weight.unsqueeze(0)
             return self._predict_with_ctx(
                 ctx_axis,
@@ -1447,6 +1463,8 @@ class ExcisionHead(nn.Module):
                     self.p1_profile_c[machinery_idx] = row
         self.register_buffer("pinned_mask", pinned_mask)
         self.register_buffer("pinned_profile", pinned_profile)
+        self.pinned_mask: torch.Tensor
+        self.pinned_profile: torch.Tensor
 
         # Internal cleavage sites. A peptide can have both termini match an
         # enzyme's rule and still be an implausible product if it carries many
@@ -1464,6 +1482,7 @@ class ExcisionHead(nn.Module):
                 if residue in aa_to_idx:
                     site_mask[machinery_idx, aa_to_idx[residue]] = 1.0
         self.register_buffer("p1_site_mask", site_mask)
+        self.p1_site_mask: torch.Tensor
         self.missed_cleavage_penalty = nn.Parameter(torch.zeros(self.n_machinery))
 
         blocked = torch.zeros(self.n_machinery, self.n_aa)
@@ -1472,6 +1491,7 @@ class ExcisionHead(nn.Module):
                 if residue in aa_to_idx:
                     blocked[machinery_idx, aa_to_idx[residue]] = 1.0
         self.register_buffer("p1_prime_blocked", blocked)
+        self.p1_prime_blocked: torch.Tensor
         self.p1_prime_penalty = nn.Parameter(torch.ones(self.n_machinery))
 
         self.mixture_target = mixture_target
@@ -1487,6 +1507,8 @@ class ExcisionHead(nn.Module):
             self.register_buffer("mixture_component_idx", torch.zeros(0, dtype=torch.long))
             self.mixture_logits = nn.Parameter(torch.zeros(0))
             self.register_buffer("mixture_target_onehot", torch.zeros(self.n_machinery))
+        self.mixture_component_idx: torch.Tensor
+        self.mixture_target_onehot: torch.Tensor
 
         # Positive per-machinery scale so a pinned +/-1 profile can set its own
         # magnitude without the rule itself drifting.

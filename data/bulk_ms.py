@@ -280,7 +280,9 @@ def load_bulk_ms_records(
     the returned stats. This raw-table path produces no detectability labels.
     """
     try:
-        from hitlist.bulk_proteomics import load_bulk_peptides
+        import importlib
+
+        load_bulk_peptides = importlib.import_module("hitlist.bulk_proteomics").load_bulk_peptides
     except ImportError as exc:  # pragma: no cover - exercised via install docs
         raise SystemExit(
             "hitlist is required for the bulk MS corpus. Install it with `pip install hitlist`."

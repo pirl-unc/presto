@@ -25,9 +25,9 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from presto.models.presto import Presto
 
@@ -221,7 +221,7 @@ def _json_default(value):
     return str(value)
 
 
-def write_summary_csv(path: Path, rows: Sequence[Dict[str, object]]) -> None:
+def write_summary_csv(path: Path, rows: Sequence[Dict[str, Any]]) -> None:
     fieldnames: List[str] = []
     for row in rows:
         for key in row.keys():
@@ -238,7 +238,7 @@ def write_summary_csv(path: Path, rows: Sequence[Dict[str, object]]) -> None:
 def _plot_results(
     *,
     runs: Sequence[CandidateRun],
-    summary_rows: Sequence[Dict[str, object]],
+    summary_rows: Sequence[Dict[str, Any]],
     out_curves: Path,
     out_speed: Path,
     out_scatter: Path,
@@ -435,12 +435,12 @@ def run_candidate(
 def _resolve_sweep_dir(path_arg: Optional[str]) -> Path:
     if path_arg:
         return Path(path_arg)
-    ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     return Path("artifacts") / "sweeps" / f"20m_loss_drop_{ts}"
 
 
-def _to_summary_row(run: CandidateRun, ranking_metric: str) -> Dict[str, object]:
-    row: Dict[str, object] = {
+def _to_summary_row(run: CandidateRun, ranking_metric: str) -> Dict[str, Any]:
+    row: Dict[str, Any] = {
         "tag": run.candidate.tag,
         "d_model": run.candidate.d_model,
         "n_layers": run.candidate.n_layers,
@@ -459,7 +459,7 @@ def _to_summary_row(run: CandidateRun, ranking_metric: str) -> Dict[str, object]
     return row
 
 
-def _print_ranked_table(summary_rows: Sequence[Dict[str, object]], ranking_metric: str) -> None:
+def _print_ranked_table(summary_rows: Sequence[Dict[str, Any]], ranking_metric: str) -> None:
     usable = [row for row in summary_rows if isinstance(row.get("ranking_value"), float)]
     usable = [row for row in usable if row["ranking_value"] == row["ranking_value"]]
     usable = sorted(usable, key=lambda row: float(row["ranking_value"]), reverse=True)

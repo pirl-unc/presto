@@ -82,15 +82,17 @@ def summarize_run(run_dir: Path) -> tuple[dict, pd.DataFrame, pd.DataFrame]:
         if "epoch_time_s" in epoch_df:
             row["mean_epoch_s"] = float(epoch_df["epoch_time_s"].mean())
         if "val_loss" in epoch_df:
-            best_loss_idx = epoch_df["val_loss"].astype(float).idxmin()
-            row["best_val_loss"] = float(epoch_df.loc[best_loss_idx, "val_loss"])
-            row["best_val_loss_epoch"] = int(epoch_df.loc[best_loss_idx, "epoch"])
-            row["final_val_loss"] = float(epoch_df["val_loss"].iloc[-1])
+            val_loss_series = epoch_df["val_loss"].astype(float)
+            best_loss_pos = int(np.nanargmin(val_loss_series.to_numpy(dtype=float)))
+            row["best_val_loss"] = float(val_loss_series.iloc[best_loss_pos])
+            row["best_val_loss_epoch"] = int(epoch_df["epoch"].iloc[best_loss_pos])
+            row["final_val_loss"] = float(val_loss_series.iloc[-1])
         if "val_spearman" in epoch_df:
-            best_spr_idx = epoch_df["val_spearman"].astype(float).idxmax()
-            row["best_val_spearman"] = float(epoch_df.loc[best_spr_idx, "val_spearman"])
-            row["best_val_spearman_epoch"] = int(epoch_df.loc[best_spr_idx, "epoch"])
-            row["final_val_spearman"] = float(epoch_df["val_spearman"].iloc[-1])
+            val_spr_series = epoch_df["val_spearman"].astype(float)
+            best_spr_pos = int(np.nanargmax(val_spr_series.to_numpy(dtype=float)))
+            row["best_val_spearman"] = float(val_spr_series.iloc[best_spr_pos])
+            row["best_val_spearman_epoch"] = int(epoch_df["epoch"].iloc[best_spr_pos])
+            row["final_val_spearman"] = float(val_spr_series.iloc[-1])
 
     test_metrics = summary.get("test_metrics", {})
     for key in TEST_METRICS:
@@ -193,13 +195,13 @@ def plot_probe_heatmap(probe_df: pd.DataFrame, out_path: Path) -> None:
     )
     if pivot.empty:
         return
-    values = np.log10(pivot.astype(float).clip(lower=1e-6))
+    values = np.log10(pivot.astype(float).clip(lower=1e-6).to_numpy(dtype=float))
     fig, ax = plt.subplots(figsize=(max(8, 0.6 * values.shape[1]), max(4, 0.5 * values.shape[0])))
-    image = ax.imshow(values.values, aspect="auto", cmap="viridis")
+    image = ax.imshow(values, aspect="auto", cmap="viridis")
     ax.set_xticks(range(values.shape[1]))
-    ax.set_xticklabels(values.columns, rotation=45, ha="right", fontsize=8)
+    ax.set_xticklabels(list(pivot.columns), rotation=45, ha="right", fontsize=8)
     ax.set_yticks(range(values.shape[0]))
-    ax.set_yticklabels(values.index, fontsize=8)
+    ax.set_yticklabels(list(pivot.index), fontsize=8)
     ax.set_title("Final Probe Predictions (log10 nM)")
     fig.colorbar(image, ax=ax, label="log10(IC50 nM)")
     fig.tight_layout()

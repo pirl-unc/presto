@@ -4,6 +4,7 @@ import hashlib
 import json
 from dataclasses import asdict
 from pathlib import Path
+from typing import Any
 
 from .output_coverage import COUNT_FIELDS, OutputCoverageCensus
 from .target_policy import affinity_target_policies
@@ -35,7 +36,7 @@ def evaluate_supported_outputs(
         for endpoint, spec in contract.outputs.items()
         for column in (spec.columns or ("",))
     }
-    decisions = {
+    decisions: dict[tuple[str, str], dict[str, Any]] = {
         cell: {
             "endpoint": cell[0],
             "column": cell[1],

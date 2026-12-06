@@ -81,8 +81,10 @@ def prepare_scoped_partitions(
     cache_dir=None,
 ):
     """Publish membership and honest overlap audits; biological independence is unresolved."""
+    import importlib
     import datacache
-    from hitlist.downloads import data_dir
+
+    data_dir = importlib.import_module("hitlist.downloads").data_dir
 
     source = stats["frozen_bundle"]
     source_dir = Path(source["directory"])
@@ -205,10 +207,16 @@ def prepare_scoped_partitions(
             or not external.source_partition.isin(PARTITIONS).all()
         ):
             raise ValueError("External scoped assignments conflict with selected source membership")
-        indexed = external.set_index("sample_id")
-        if any(indexed.loc[row.sample_id, "peptide"] != row.peptide for row in frame.itertuples()):
+        external_peptides = dict(zip(external["sample_id"], external["peptide"]))
+        if any(
+            external_peptides[sample_id] != peptide
+            for sample_id, peptide in zip(frame["sample_id"], frame["peptide"])
+        ):
             raise ValueError("External scoped assignments changed peptide identities")
-        assigned = {identity: (row.source_partition, "") for identity, row in indexed.iterrows()}
+        assigned = {
+            identity: (partition, "")
+            for identity, partition in zip(external["sample_id"], external["source_partition"])
+        }
     frame["source_partition"] = frame.sample_id.map(lambda identity: assigned[identity][0])
     wanted = {"train", "val", "test"} if test_frac else {"train", "val"}
     if set(frame.source_partition) != wanted:

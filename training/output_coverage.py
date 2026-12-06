@@ -109,12 +109,13 @@ class OutputCoverageCensus:
 
     def __init__(self, contract: OutputContract, path: Path | str | None = None):
         self.contract = contract
-        self._temporary = (
-            tempfile.TemporaryDirectory(prefix="presto-output-coverage-") if path is None else None
-        )
-        self.path = (
-            Path(path) if path is not None else Path(self._temporary.name) / "coverage.sqlite"
-        )
+        if path is None:
+            temp_dir = tempfile.TemporaryDirectory(prefix="presto-output-coverage-")
+            self._temporary: tempfile.TemporaryDirectory[str] | None = temp_dir
+            self.path = Path(temp_dir.name) / "coverage.sqlite"
+        else:
+            self._temporary = None
+            self.path = Path(path)
         if self.path.exists():
             raise FileExistsError(f"Refusing to overwrite an existing census: {self.path}")
         self.path.parent.mkdir(parents=True, exist_ok=True)

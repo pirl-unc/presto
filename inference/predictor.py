@@ -110,12 +110,12 @@ class Predictor:
     def __init__(
         self,
         model: Presto,
-        tokenizer: Tokenizer = None,
-        allele_sequences: Dict[str, str] = None,
+        tokenizer: Optional[Tokenizer] = None,
+        allele_sequences: Optional[Dict[str, str]] = None,
         index_csv: Optional[Union[str, Path]] = None,
         auto_load_index_csv: bool = True,
         strict_allele_resolution: bool = True,
-        device: str = None,
+        device: Optional[str] = None,
         binding_midpoint_nM: Optional[float] = None,
         binding_log10_scale: Optional[float] = None,
     ):
@@ -257,7 +257,7 @@ class Predictor:
         d_model: Optional[int] = None,
         n_layers: Optional[int] = None,
         n_heads: Optional[int] = None,
-        device: str = None,
+        device: Optional[str] = None,
         **kwargs,
     ) -> "Predictor":
         """Load predictor from checkpoint.
@@ -282,7 +282,9 @@ class Predictor:
 
         return cls(model, device=device, **kwargs)
 
-    def _get_mhc_sequence(self, allele: str = None, mhc_sequence: str = None) -> str:
+    def _get_mhc_sequence(
+        self, allele: Optional[str] = None, mhc_sequence: Optional[str] = None
+    ) -> str:
         """Resolve MHC sequence from allele name or direct sequence."""
         if mhc_sequence:
             return str(mhc_sequence).strip().upper()
@@ -314,7 +316,7 @@ class Predictor:
 
         return ""
 
-    def _infer_mhc_class(self, allele: str = None) -> str:
+    def _infer_mhc_class(self, allele: Optional[str] = None) -> str:
         """Infer MHC class from allele name via mhcgnomes."""
         normalized = normalize_mhc_class(allele)
         if normalized is not None:
@@ -326,7 +328,9 @@ class Predictor:
             raise ValueError(f"mhcgnomes failed to infer MHC class for allele: {allele!r}")
         return inferred
 
-    def _resolve_species(self, allele: str = None, species: str = None) -> Optional[str]:
+    def _resolve_species(
+        self, allele: Optional[str] = None, species: Optional[str] = None
+    ) -> Optional[str]:
         """Resolve species from explicit value or allele prefix."""
         explicit = normalize_species_label(species)
         if explicit is not None:
@@ -444,16 +448,16 @@ class Predictor:
     def predict_presentation(
         self,
         peptide: str,
-        allele: str = None,
-        mhc_sequence: str = None,
-        mhc_b_sequence: str = None,
-        mhc_class: str = None,
-        species: str = None,
-        mhc_species: str = None,
-        immune_species: str = None,
-        species_of_origin: str = None,
-        flank_n: str = None,
-        flank_c: str = None,
+        allele: Optional[str] = None,
+        mhc_sequence: Optional[str] = None,
+        mhc_b_sequence: Optional[str] = None,
+        mhc_class: Optional[str] = None,
+        species: Optional[str] = None,
+        mhc_species: Optional[str] = None,
+        immune_species: Optional[str] = None,
+        species_of_origin: Optional[str] = None,
+        flank_n: Optional[str] = None,
+        flank_c: Optional[str] = None,
         require_species_for_class_i_b2m: bool = True,
         flank_n_is_terminus: bool = False,
         flank_c_is_terminus: bool = False,
@@ -577,14 +581,14 @@ class Predictor:
     def predict_tiled_presentation(
         self,
         protein_sequence: str,
-        allele: str = None,
-        mhc_sequence: str = None,
-        mhc_b_sequence: str = None,
-        mhc_class: str = None,
-        species: str = None,
-        mhc_species: str = None,
-        immune_species: str = None,
-        species_of_origin: str = None,
+        allele: Optional[str] = None,
+        mhc_sequence: Optional[str] = None,
+        mhc_b_sequence: Optional[str] = None,
+        mhc_class: Optional[str] = None,
+        species: Optional[str] = None,
+        mhc_species: Optional[str] = None,
+        immune_species: Optional[str] = None,
+        species_of_origin: Optional[str] = None,
         min_length: int = 8,
         max_length: int = 15,
         flank_size: int = 15,
@@ -704,11 +708,14 @@ class Predictor:
                 flank_n_tok=flank_n_tok,
                 flank_c_tok=flank_c_tok,
                 flank_n_is_terminus=torch.tensor(
-                    [tile["start"] == len(tile["flank_n"]) for tile in batch_tiles],
+                    [int(tile["start"]) == len(str(tile["flank_n"])) for tile in batch_tiles],
                     device=self.device,
                 ),
                 flank_c_is_terminus=torch.tensor(
-                    [tile["end"] + len(tile["flank_c"]) == seq_len for tile in batch_tiles],
+                    [
+                        int(tile["end"]) + len(str(tile["flank_c"])) == seq_len
+                        for tile in batch_tiles
+                    ],
                     device=self.device,
                 ),
             )
@@ -782,13 +789,13 @@ class Predictor:
     def predict_presentation_multi_allele(
         self,
         peptide: str,
-        alleles: List[str] = None,
-        mhc_sequences: List[str] = None,
+        alleles: Optional[List[str]] = None,
+        mhc_sequences: Optional[List[str]] = None,
         mhc_class: Optional[str] = None,
-        species: str = None,
-        mhc_species: str = None,
-        immune_species: str = None,
-        species_of_origin: str = None,
+        species: Optional[str] = None,
+        mhc_species: Optional[str] = None,
+        immune_species: Optional[str] = None,
+        species_of_origin: Optional[str] = None,
         require_species_for_class_i_b2m: bool = True,
     ) -> Dict[str, Any]:
         """Predict presentation with multiple alleles (MS/EL scenario).
@@ -857,14 +864,14 @@ class Predictor:
     def predict_recognition(
         self,
         peptide: str,
-        allele: str = None,
-        mhc_sequence: str = None,
-        mhc_b_sequence: str = None,
-        mhc_class: str = None,
-        species: str = None,
-        mhc_species: str = None,
-        immune_species: str = None,
-        species_of_origin: str = None,
+        allele: Optional[str] = None,
+        mhc_sequence: Optional[str] = None,
+        mhc_b_sequence: Optional[str] = None,
+        mhc_class: Optional[str] = None,
+        species: Optional[str] = None,
+        mhc_species: Optional[str] = None,
+        immune_species: Optional[str] = None,
+        species_of_origin: Optional[str] = None,
         require_species_for_class_i_b2m: bool = True,
     ) -> RecognitionResult:
         """Predict repertoire-level recognition and immunogenicity.
@@ -925,14 +932,14 @@ class Predictor:
     def embed_pmhc(
         self,
         peptide: str,
-        allele: str = None,
-        mhc_sequence: str = None,
-        mhc_b_sequence: str = None,
-        mhc_class: str = None,
-        species: str = None,
-        mhc_species: str = None,
-        immune_species: str = None,
-        species_of_origin: str = None,
+        allele: Optional[str] = None,
+        mhc_sequence: Optional[str] = None,
+        mhc_b_sequence: Optional[str] = None,
+        mhc_class: Optional[str] = None,
+        species: Optional[str] = None,
+        mhc_species: Optional[str] = None,
+        immune_species: Optional[str] = None,
+        species_of_origin: Optional[str] = None,
         require_species_for_class_i_b2m: bool = True,
     ) -> torch.Tensor:
         """Get pMHC embedding.

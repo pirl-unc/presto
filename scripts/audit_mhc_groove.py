@@ -307,8 +307,8 @@ def main():
     print()
 
     # Alpha1 length distribution
-    a1_lens = [r.alpha1_len for r in ok_results]
-    a2_lens = [r.alpha2_len for r in ok_results]
+    a1_lens = [r.alpha1_len for r in ok_results if r.alpha1_len is not None]
+    a2_lens = [r.alpha2_len for r in ok_results if r.alpha2_len is not None]
     print("=== Alpha1 (groove half 1) length distribution ===")
     a1_counter = Counter(a1_lens)
     for length, count in sorted(a1_counter.items()):
@@ -412,7 +412,7 @@ def main():
     # Per-species summary for successful parses
     print()
     print("=== Per-species groove dimensions (successful parses) ===")
-    species_stats = defaultdict(lambda: {"count": 0, "a1_lens": [], "a2_lens": []})
+    species_stats: dict = defaultdict(lambda: {"count": 0, "a1_lens": [], "a2_lens": []})
     for r in ok_results:
         sp = r.species or "(empty)"
         species_stats[sp]["count"] += 1

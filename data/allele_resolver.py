@@ -140,7 +140,7 @@ def _mhcgnomes_parse_errors() -> tuple:
     Cached so the import cost is paid once rather than per parse.
     """
     try:
-        from mhcgnomes.errors import ParseError  # type: ignore
+        from mhcgnomes.errors import ParseError
 
         return (ParseError,)
     except Exception:  # pragma: no cover - depends on mhcgnomes internals
@@ -791,7 +791,7 @@ class AlleleResolver:
             sequence=sequence,
             gene=infer_gene(normalized),
             mhc_class=infer_mhc_class(normalized),
-            species=infer_species(normalized),
+            species=infer_species(normalized) or "",
         )
 
         self.records[normalized] = record
@@ -955,7 +955,9 @@ class AlleleResolver:
         matches = sum(1 for a, b in zip(s1[:min_len], s2[:min_len]) if a == b)
         return matches / max(len(s1), len(s2))
 
-    def list_alleles(self, gene: str = None, mhc_class: str = None) -> List[str]:
+    def list_alleles(
+        self, gene: Optional[str] = None, mhc_class: Optional[str] = None
+    ) -> List[str]:
         """List available alleles.
 
         Args:
