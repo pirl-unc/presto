@@ -60,7 +60,7 @@ import importlib
 import math
 import random
 import sys
-from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple, TypedDict, Union
 
 from .species_context import NATIVE_SPECIES_COLUMNS, native_species_context
 
@@ -1078,14 +1078,27 @@ def load_records_from_hitlist(
             f"got {source_mapping_policy!r}"
         )
 
-    shared_filters = dict(
-        mhc_class=mhc_class,
-        species=species,
-        mhc_allele=list(mhc_allele) if isinstance(mhc_allele, (list, tuple)) else mhc_allele,
-        length_min=length_min,
-        length_max=length_max,
-        map_source_proteins=include_flanks,
+    class _SharedFilters(TypedDict):
+        mhc_class: Optional[str]
+        species: Optional[str]
+        mhc_allele: Optional[Union[str, List[str]]]
+        length_min: int
+        length_max: int
+        map_source_proteins: bool
+
+    normalized_mhc_allele: Optional[Union[str, List[str]]] = (
+        None
+        if mhc_allele is None
+        else (mhc_allele if isinstance(mhc_allele, str) else list(mhc_allele))
     )
+    shared_filters: _SharedFilters = {
+        "mhc_class": mhc_class,
+        "species": species,
+        "mhc_allele": normalized_mhc_allele,
+        "length_min": length_min,
+        "length_max": length_max,
+        "map_source_proteins": include_flanks,
+    }
 
     # Empty unless flanks were requested; the ambiguity only exists in the
     # exploded protein-mapping frame.
