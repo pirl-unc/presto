@@ -447,7 +447,7 @@ def train_and_eval_arm(
         "pretrained": {
             "path": "v49_parent.pt",
             "sha256": parent_sha,
-            "allow_interaction_expansion": True,
+            "allow_interaction_expansion": False,
             "allow_apc_vocab_expansion": False,
             "allow_task_removal": False,
         },
