@@ -27,7 +27,6 @@ from .modular import save_checkpoint
 RESUME_VERSION = "presto.modular.resume.v1"
 SOURCE_FILES = (
     "data/modular.py",
-    "data/affinity_matching.py",
     "data/assay_measurement.py",
     "data/measurement_curation.py",
     "data/modular_context.py",
@@ -35,10 +34,8 @@ SOURCE_FILES = (
     "data/modular_quantitative.py",
     "data/modular_sources.py",
     "data/modular_lineage.py",
-    "data/modular_preparation.py",
-    "data/modular_auxiliary.py",
     "data/tcell_assay.py",
-    "data/vocab.py",
+    "models/defaults.py",
     "models/modular_dependencies.py",
     "models/modular.py",
     "models/presto.py",
@@ -49,8 +46,11 @@ SOURCE_FILES = (
     "models/shared_processing.py",
     "models/assay_measurement.py",
     "models/tcell_assay.py",
+    "models/ms_assay.py",
+    "models/imgt_groove.py",
     "cli/train.py",
     "training/trainer.py",
+    "training/on_the_fly_decoys.py",
     "models/modular_support.py",
     "models/encoders.py",
     "training/modular.py",
@@ -62,7 +62,6 @@ SOURCE_FILES = (
     "training/modular_resume.py",
     "training/modular_evaluation.py",
     "cli/training_sources.py",
-    "scripts/train_iedb.py",
 )
 
 

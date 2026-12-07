@@ -286,6 +286,7 @@ def project_apc_context(
     cytokines: Sequence[str] = (),
     processing_pathways: Sequence[str] = (),
     interventions: Sequence[str] = (),
+    components: Sequence[str] = (),
     shared_gene_perturbations: bool = False,
 ) -> Context:
     """Explicitly omit unrepresented APC categories, retaining their source claims.
@@ -295,11 +296,21 @@ def project_apc_context(
     Apply to original source context for each checkpoint, not a previous projection.
     """
     omitted, changes = {}, {}
-    supported_genes = (
-        frozenset(supported_perturbation_genes(interventions))
-        if shared_gene_perturbations
-        else frozenset()
+    supported_genes_set = (
+        set(supported_perturbation_genes(interventions)) if shared_gene_perturbations else set()
     )
+    if shared_gene_perturbations and components:
+        for comp in components:
+            norm_comp = str(comp).strip().upper().replace("_", "-")
+            if norm_comp in ("HLA-DMA", "HLA-DMB"):
+                supported_genes_set.add("HLA-DM")
+            elif norm_comp in ("HLA-DOA", "HLA-DOB"):
+                supported_genes_set.add("HLA-DO")
+            else:
+                cg = canonical_perturbation_gene(norm_comp)
+                if cg is not None:
+                    supported_genes_set.add(cg)
+    supported_genes = frozenset(supported_genes_set)
     effective = context.cell_type_override or context.cell_type
     if effective is not None and effective not in cell_types:
         # An unsupported override cannot expose a superseded supplied identity.

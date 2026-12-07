@@ -6,6 +6,7 @@ import gzip
 import json
 from pathlib import Path
 import pandas as pd
+import pytest
 
 from presto.data.assay_measurement import observation_track
 from presto.data.hitlist_binding_expansion import (
@@ -31,6 +32,19 @@ def test_protected_identity_index_blocks_exact_8mer_and_hamming1(tmp_path: Path)
     assert idx.is_protected("SIINFEKA")  # Hamming-1
     assert idx.is_protected("GILGFVFTL")  # from val.jsonl
     assert not idx.is_protected("NLVPMVATV")
+
+
+def test_missing_declared_validation_panel_fails(tmp_path: Path):
+    sealed = tmp_path / "sealed.txt.gz"
+    with gzip.open(sealed, "wt") as stream:
+        stream.write("AAAAAAAAA\n")
+    present = tmp_path / "first-val.jsonl"
+    present.write_text('{"peptide": "CCCCCCCCC"}\n')
+    missing = tmp_path / "second-val.jsonl"
+
+    with pytest.raises(FileNotFoundError) as error:
+        load_protected_identity_index(sealed, [present, missing])
+    assert Path(error.value.filename) == missing
 
 
 def test_build_hitlist_binding_expansion_slices_and_isolation(tmp_path: Path, monkeypatch):

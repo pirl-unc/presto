@@ -1,0 +1,42 @@
+{
+  "experiment_id": "2026-12-06_1435_antigravity_presto-v49-maxdata-bio-priors-topology",
+  "agent": "antigravity",
+  "date": "2026-12-06",
+  "git_commit": "a0e615c23a0067253508b610843663d7b07aee29",
+  "git_branch": "presto-omni-imgt-pocket-slots-165",
+  "git_dirty": true,
+  "requested_gpu": "H100!",
+  "observed_gpu": "NVIDIA H100 80GB HBM3 (79.19 GB)",
+  "corpus_vol_dir": "2026-12-06_full-hitlist281-maxdata-parquet",
+  "test_accessed": false,
+  "revision": "r4",
+  "revision_note": "r3 at bs=256 with 1:12 OTF hit 78.30/79.19 GiB OOM on B2 around step 220; r4 lowers bs=256->192 and lr=1.5e-4->1.3e-4 while preserving full 1:12 OTF (k_unif=10, k_same=2) and class2_core_fraction=0.50 across all 4 arms.",
+  "steps": 3500,
+  "batch_size": 192,
+  "lr": 0.00013,
+  "warmup_steps": 200,
+  "eval_every_steps": 500,
+  "arms": {
+    "B1_base_k12_c2core": {
+      "app_id": "ap-L8R23RKOtybSmmCNWGXjCD",
+      "fc_id": "fc-01M96PQE1HMTFXF0RYN043NCAJ",
+      "outputs_dir": "modal_runs/2026-12-06_presto-v49_r4_B1_base_k12_c2core"
+    },
+    "B2_topo_k12_c2core": {
+      "app_id": "ap-ZcsfZolgd9qCothilWUluw",
+      "fc_id": "fc-01M96PQZ5CG8DWQZG8B4VQVM1B",
+      "outputs_dir": "modal_runs/2026-12-06_presto-v49_r4_B2_topo_k12_c2core"
+    },
+    "B3_topo_monotone186": {
+      "app_id": "ap-M40VxGEiddwFWDhfHc8kso",
+      "fc_id": "fc-01M96PRJ5JHQ08TX6DZVEF0KJ9",
+      "outputs_dir": "modal_runs/2026-12-06_presto-v49_r4_B3_topo_monotone186"
+    },
+    "B4_topo_fromA3_u2": {
+      "app_id": "ap-maQgp0IlgQnX1rc0u6RFaH",
+      "fc_id": "fc-01M96PS3S4W241TS6WNBZ2EEZH",
+      "outputs_dir": "modal_runs/2026-12-06_presto-v49_r4_B4_topo_fromA3_u2"
+    }
+  },
+  "launcher_script": "experiments/2026-12-06_1435_antigravity_presto-v49-maxdata-bio-priors-topology/reproduce/source/runplz_modal_presto_v49.py"
+}

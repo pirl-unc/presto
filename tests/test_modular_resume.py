@@ -347,7 +347,7 @@ def test_resume_restores_patience_and_earlier_selection(tmp_path, monkeypatch):
 
 def test_registered_cli_resume_preserves_recipe_and_closes_once(tmp_path, monkeypatch):
     from presto.cli.main import main
-    from presto.scripts.train_iedb import main as script_main
+    from presto.cli.train import main as script_main
     from presto.scripts import experiment_registry as registry
 
     path = manifest_fixture(tmp_path, replay=False)
@@ -372,7 +372,7 @@ def test_registered_cli_resume_preserves_recipe_and_closes_once(tmp_path, monkey
         str(output),
         "--modular-resume",
     ]
-    assert main(["train", "unified", *cli]) == 0
+    assert main(["train", *cli]) == 0
     monkeypatch.setattr(runner, "evaluate", lambda *a, **k: pytest.fail("unexpected rescoring"))
     script_main(cli)
     assert (output / "reproduce/launch.json").read_bytes() == launch

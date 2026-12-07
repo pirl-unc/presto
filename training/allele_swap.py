@@ -154,18 +154,9 @@ class AlleleSwapPool:
         return groups
 
 
-def allele_swap_loss(
-    model,
+def flatten_allele_swap_pairs(
     groups: Sequence[AlleleSwapGroup],
-    *,
-    temperature: float = 0.5,
-) -> tuple[torch.Tensor | None, dict[str, float]]:
-    """Compute class-balanced shift-invariant InfoNCE over pure pMHC binding scores."""
-    if not groups:
-        return None, {}
-    if temperature <= 0:
-        raise ValueError("allele_swap temperature must be positive")
-
+) -> tuple[list[tuple[str, MHCInput, str]], list[tuple[str, int, int]]]:
     flat_pairs: list[tuple[str, MHCInput, str]] = []
     spans: list[tuple[str, int, int]] = []
     offset = 0
@@ -176,9 +167,29 @@ def allele_swap_loss(
         length = 1 + len(grp.negative_peptides)
         spans.append((grp.mhc_class, offset, offset + length))
         offset += length
+    return flat_pairs, spans
+
+
+def allele_swap_loss(
+    model,
+    groups: Sequence[AlleleSwapGroup],
+    *,
+    temperature: float = 0.5,
+    precomputed_outputs=None,
+) -> tuple[torch.Tensor | None, dict[str, float]]:
+    """Compute class-balanced shift-invariant InfoNCE over pure pMHC binding scores."""
+    if not groups:
+        return None, {}
+    if temperature <= 0:
+        raise ValueError("allele_swap temperature must be positive")
+
+    flat_pairs, spans = flatten_allele_swap_pairs(groups)
 
     # Pure calibrated binding scores (lower = tighter binding, exact 0.0 processing/MS)
-    binding_scores = model.score_binding_pairs(flat_pairs)
+    if precomputed_outputs is not None:
+        binding_scores = torch.stack([pred.value for pred in precomputed_outputs])
+    else:
+        binding_scores = model.score_binding_pairs(flat_pairs)
     by_cls_losses: dict[str, list[torch.Tensor]] = {"I": [], "II": []}
     by_cls_acc: dict[str, list[float]] = {"I": [], "II": []}
     zero_target = torch.zeros(1, dtype=torch.long, device=binding_scores.device)

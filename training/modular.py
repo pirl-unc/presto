@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 import contextlib
 from dataclasses import asdict
+import math
 import os
 from pathlib import Path
 from typing import Any, Sequence
@@ -21,9 +22,9 @@ from ..data.modular import (
     identity_vocabulary,
     has_identity_input,
 )
-from .allele_diff import allele_diff_loss
-from .allele_swap import allele_swap_loss
-from .apc_contrasts import apc_contrast_loss
+from .allele_diff import allele_diff_loss, flatten_allele_diff_queries
+from .allele_swap import allele_swap_loss, flatten_allele_swap_pairs
+from .apc_contrasts import apc_contrast_loss, flatten_apc_contrast_rows
 from .modular_controls import ranking_loss, state_contrast_loss, tcell_ranking_loss
 from .processing_pairs import pair_loss, validate_pair
 from ..models.imgt_groove import (
@@ -63,8 +64,15 @@ def observation_loss(
     scales: dict[str, TargetScale],
     *,
     tcell_ordinal_weight: float = 1.0,
+    elution_neg_focal_gamma: float = 0.0,
 ) -> torch.Tensor | None:
-    parts = observation_loss_parts(output, row, scales)
+    parts = observation_loss_parts(
+        output,
+        row,
+        scales,
+        elution_neg_focal_gamma=elution_neg_focal_gamma,
+        include_ordinal=bool(tcell_ordinal_weight != 0),
+    )
     if parts is None:
         return None
     if tcell_ordinal_weight == 0 or "conditional_ordinal" not in parts:
@@ -73,7 +81,12 @@ def observation_loss(
 
 
 def observation_loss_parts(
-    output: Prediction, row: Observation, scales: dict[str, TargetScale]
+    output: Prediction,
+    row: Observation,
+    scales: dict[str, TargetScale],
+    *,
+    elution_neg_focal_gamma: float = 0.0,
+    include_ordinal: bool = True,
 ) -> dict[str, torch.Tensor] | None:
     if row.value is None:
         return None
@@ -82,12 +95,12 @@ def observation_loss_parts(
     value = observation_target(row)
     spec = endpoint_spec(row.endpoint)
     if spec.binary:
-        parts = {
-            "primary": F.binary_cross_entropy_with_logits(
-                output.value, output.value.new_tensor(value)
-            )
-        }
-        if row.tcell_intensity is not None:
+        primary = F.binary_cross_entropy_with_logits(output.value, output.value.new_tensor(value))
+        if elution_neg_focal_gamma > 0.0 and row.endpoint == "elution_observation" and value == 0.0:
+            p_pos = output.value.sigmoid().detach().clamp_min(1e-4)
+            primary = primary * p_pos.pow(float(elution_neg_focal_gamma))
+        parts = {"primary": primary}
+        if include_ordinal and row.tcell_intensity is not None:
             logits = output.tcell_intensity_value
             if logits is None or logits.shape != (2,):
                 raise ValueError("missing conditional T-cell intensity prediction")
@@ -100,6 +113,23 @@ def observation_loss_parts(
         return parts
     if row.endpoint not in scales:
         raise ValueError(f"missing training-only scaler for {row.endpoint}")
+    cand_vals = (getattr(output, "diagnostics", None) or {}).get("pmhc_candidate_values")
+    if isinstance(cand_vals, torch.Tensor) and cand_vals.numel() > 1:
+        residuals = (
+            (cand_vals - value) / scales[row.endpoint].scale
+            if spec.quantitative
+            else cand_vals - scales[row.endpoint].encode(value)
+        )
+        if row.qualifier in ("<", "<="):
+            residuals = residuals.clamp_min(0)
+        elif row.qualifier in (">", ">="):
+            residuals = residuals.clamp_max(0)
+        per_cand_sq = residuals.square()
+        # Exact marginal mixture log-likelihood over unknown single allele in a
+        # serotype/haplotype/single-chain bag: 2 * (-logsumexp(-0.5 * r_k^2) + log K).
+        # Reduces identically to r_0^2 for K == 1 (EM weights softmax(-0.5 r_k^2)).
+        nll = -torch.logsumexp(-0.5 * per_cand_sq, dim=0) + math.log(float(per_cand_sq.numel()))
+        return {"primary": 2.0 * nll}
     residual = (
         (output.value - value) / scales[row.endpoint].scale
         if spec.quantitative
@@ -124,50 +154,186 @@ def batch_loss(
     """Mean loss per observation, or (per_endpoint) a weighted mean of endpoint means."""
     if len(rows) != len(outputs):
         raise ValueError("prediction/observation alignment mismatch")
-    losses, keys, counts = [], [], Counter()
-    for row, output in zip(rows, outputs, strict=True):
-        if row.observation_id != output.observation_id or row.endpoint != output.endpoint:
-            raise ValueError("prediction identity mismatch")
-        if row.endpoint == "identity":
-            for name, target in identity_targets(row, model).items():
-                if name not in output.identity:
-                    raise ValueError(f"identity input missing for {name}")
-                logits = output.identity[name]
-                losses.append(
-                    F.cross_entropy(logits[None], torch.tensor([target], device=logits.device))
-                )
-                counts[identity_head(name)] += 1
-                keys.append(identity_head(name))
-        else:
+    tcell_ord_w = float(getattr(model.config, "tcell_ordinal_loss_weight", 1.0))
+    elut_focal = float(getattr(model.config, "elution_neg_focal_gamma", 0.0))
+    counts: Counter[str] = Counter()
+
+    if normalization == "observation_mean" and len(rows) >= 4:
+        bin_preds: list[torch.Tensor] = []
+        bin_tgts: list[float] = []
+        bin_is_elut_neg: list[bool] = []
+        flat_bin_groups: dict[int, tuple[torch.Tensor, list[int], list[float], list[bool]]] = {}
+        cont_preds: list[torch.Tensor] = []
+        cont_offsets: list[float] = []
+        cont_inv_scales: list[float] = []
+        cont_lo_mask: list[bool] = []
+        cont_hi_mask: list[bool] = []
+        fallback_losses: list[torch.Tensor] = []
+
+        for row, output in zip(rows, outputs, strict=True):
+            if row.observation_id != output.observation_id or row.endpoint != output.endpoint:
+                raise ValueError("prediction identity mismatch")
+            if row.endpoint == "identity":
+                for name, target in identity_targets(row, model).items():
+                    if name not in output.identity:
+                        raise ValueError(f"identity input missing for {name}")
+                    logits = output.identity[name]
+                    fallback_losses.append(
+                        F.cross_entropy(logits[None], torch.tensor([target], device=logits.device))
+                    )
+                    counts[identity_head(name)] += 1
+                continue
+            if row.value is None:
+                continue
+            flat_ref = getattr(output, "_flat_value_ref", None)
+            if flat_ref is None and output.value is None:
+                raise ValueError("missing assay prediction")
+            spec = endpoint_spec(row.endpoint)
+            if spec.binary and not (tcell_ord_w != 0.0 and row.tcell_intensity is not None):
+                val = observation_target(row)
+                is_en = elut_focal > 0.0 and row.endpoint == "elution_observation" and val == 0.0
+                if flat_ref is not None:
+                    tid = id(flat_ref.tensor)
+                    grp = flat_bin_groups.get(tid)
+                    if grp is None:
+                        grp = (flat_ref.tensor, [], [], [])
+                        flat_bin_groups[tid] = grp
+                    grp[1].append(flat_ref.idx)
+                    grp[2].append(float(val))
+                    grp[3].append(is_en)
+                else:
+                    bin_preds.append(output.value)
+                    bin_tgts.append(float(val))
+                    bin_is_elut_neg.append(is_en)
+                counts[row.endpoint] += 1
+                continue
+            cand_vals = (getattr(output, "diagnostics", None) or {}).get("pmhc_candidate_values")
+            if not spec.binary and not (
+                isinstance(cand_vals, torch.Tensor) and cand_vals.numel() > 1
+            ):
+                if row.endpoint not in scales:
+                    raise ValueError(f"missing training-only scaler for {row.endpoint}")
+                val = observation_target(row)
+                sc = scales[row.endpoint]
+                cont_preds.append(output.value)
+                if spec.quantitative:
+                    cont_offsets.append(float(val))
+                    cont_inv_scales.append(1.0 / float(sc.scale))
+                else:
+                    cont_offsets.append(float(sc.encode(val)))
+                    cont_inv_scales.append(1.0)
+                cont_lo_mask.append(row.qualifier in ("<", "<="))
+                cont_hi_mask.append(row.qualifier in (">", ">="))
+                counts[row.endpoint] += 1
+                continue
             loss = observation_loss(
                 output,
                 row,
                 scales,
-                tcell_ordinal_weight=getattr(model.config, "tcell_ordinal_loss_weight", 1.0),
+                tcell_ordinal_weight=tcell_ord_w,
+                elution_neg_focal_gamma=elut_focal,
             )
             if loss is not None:
-                losses.append(loss)
+                fallback_losses.append(loss)
                 counts[row.endpoint] += 1
-                keys.append(row.endpoint)
-    if not losses:
-        raise ValueError("batch has no supported measured labels")
-    if normalization == "per_endpoint":
-        weights = endpoint_weights or {}
-        members = {key: [] for key in dict.fromkeys(keys)}
-        for key, loss in zip(keys, losses, strict=True):
-            members[key].append(loss)
-        total = sum(weights.get(key, 1.0) for key in members)
-        return (
-            sum(
-                weights.get(key, 1.0) * torch.stack(values).mean()
-                for key, values in members.items()
+
+        loss_chunks: list[torch.Tensor] = []
+        if flat_bin_groups or bin_preds:
+            bp_parts: list[torch.Tensor] = []
+            bt_all: list[float] = []
+            ben_all: list[bool] = []
+            for f_ten, f_idxs, f_tgts, f_en in flat_bin_groups.values():
+                if len(f_idxs) == f_ten.size(0) and f_idxs == list(range(f_ten.size(0))):
+                    bp_parts.append(f_ten)
+                else:
+                    bp_parts.append(
+                        f_ten.index_select(
+                            0, torch.tensor(f_idxs, dtype=torch.long, device=f_ten.device)
+                        )
+                    )
+                bt_all.extend(f_tgts)
+                ben_all.extend(f_en)
+            if bin_preds:
+                bp_parts.append(torch.stack(bin_preds, dim=0))
+                bt_all.extend(bin_tgts)
+                ben_all.extend(bin_is_elut_neg)
+            bp = bp_parts[0] if len(bp_parts) == 1 else torch.cat(bp_parts, dim=0)
+            bt = bp.new_tensor(bt_all)
+            bl = F.binary_cross_entropy_with_logits(bp, bt, reduction="none")
+            if elut_focal > 0.0 and any(ben_all):
+                neg_mask = torch.tensor(ben_all, dtype=torch.bool, device=bp.device)
+                p_pos = bp.sigmoid().detach().clamp_min(1e-4)
+                bl = torch.where(neg_mask, bl * p_pos.pow(elut_focal), bl)
+            loss_chunks.append(bl)
+        if cont_preds:
+            cp = torch.stack(cont_preds, dim=0)
+            res = (cp - cp.new_tensor(cont_offsets)) * cp.new_tensor(cont_inv_scales)
+            if any(cont_lo_mask):
+                lo_m = torch.tensor(cont_lo_mask, dtype=torch.bool, device=cp.device)
+                res = torch.where(lo_m, res.clamp_min(0.0), res)
+            if any(cont_hi_mask):
+                hi_m = torch.tensor(cont_hi_mask, dtype=torch.bool, device=cp.device)
+                res = torch.where(hi_m, res.clamp_max(0.0), res)
+            loss_chunks.append(res.square())
+        if fallback_losses:
+            loss_chunks.append(torch.stack(fallback_losses, dim=0))
+        if not loss_chunks:
+            raise ValueError("batch has no supported measured labels")
+        all_losses = loss_chunks[0] if len(loss_chunks) == 1 else torch.cat(loss_chunks, dim=0)
+        base_loss = all_losses.mean()
+    else:
+        losses, keys = [], []
+        for row, output in zip(rows, outputs, strict=True):
+            if row.observation_id != output.observation_id or row.endpoint != output.endpoint:
+                raise ValueError("prediction identity mismatch")
+            if row.endpoint == "identity":
+                for name, target in identity_targets(row, model).items():
+                    if name not in output.identity:
+                        raise ValueError(f"identity input missing for {name}")
+                    logits = output.identity[name]
+                    losses.append(
+                        F.cross_entropy(logits[None], torch.tensor([target], device=logits.device))
+                    )
+                    counts[identity_head(name)] += 1
+                    keys.append(identity_head(name))
+            else:
+                loss = observation_loss(
+                    output,
+                    row,
+                    scales,
+                    tcell_ordinal_weight=tcell_ord_w,
+                    elution_neg_focal_gamma=elut_focal,
+                )
+                if loss is not None:
+                    losses.append(loss)
+                    counts[row.endpoint] += 1
+                    keys.append(row.endpoint)
+        if not losses:
+            raise ValueError("batch has no supported measured labels")
+        if normalization == "per_endpoint":
+            weights = endpoint_weights or {}
+            members = {key: [] for key in dict.fromkeys(keys)}
+            for key, loss in zip(keys, losses, strict=True):
+                members[key].append(loss)
+            total = sum(weights.get(key, 1.0) for key in members)
+            base_loss = (
+                sum(
+                    weights.get(key, 1.0) * torch.stack(values).mean()
+                    for key, values in members.items()
+                )
+                / total
             )
-            / total,
-            dict(counts),
-        )
-    if normalization != "observation_mean":
-        raise ValueError("unsupported loss normalization")
-    return torch.stack(losses).mean(), dict(counts)
+        elif normalization == "observation_mean":
+            base_loss = torch.stack(losses).mean()
+        else:
+            raise ValueError("unsupported loss normalization")
+    if (
+        getattr(model.config, "assay_head_mode", "nonlinear") == "monotone_calibrated"
+        and hasattr(model, "assay_layer")
+        and hasattr(model.assay_layer, "artifact_l2_penalty")
+    ):
+        base_loss = base_loss + 0.002 * model.assay_layer.artifact_l2_penalty()
+    return base_loss, dict(counts)
 
 
 def optimizer_membership(model: ModularPresto, optimizer: torch.optim.Optimizer) -> None:
@@ -207,6 +373,15 @@ def train_step(
     amp_bfloat16: bool = False,
     elution_pmhc_residual_l2_weight: float = 0.0,
     ms_response_elution_l2_weight: float = 0.0,
+    ms_elution_delta_l2_weight: float = 0.0,
+    processing_bulk_decorr_weight: float = 0.0,
+    flank_dropout_prob: float = 0.0,
+    tcr_raw_l2_weight: float = 0.0,
+    tcell_track_bias_l2_weight: float = 0.0,
+    tcell_tcr_drop_prob: float = 0.0,
+    tcell_coreceptor_swap_prob: float = 0.0,
+    crystal_register_loss_weight: float = 0.0,
+    track_coverage: bool = True,
 ) -> dict[str, Any]:
     """One measured vote per row/bag; identity replay is a separate mean CE."""
     if type(model) is not ModularPresto:
@@ -215,6 +390,10 @@ def train_step(
         )
     if any(row.split != "train" for row in (*rows, *identity_rows)):
         raise ValueError("training may not consume held-out observations")
+    if not 0 <= tcell_coreceptor_swap_prob <= 1:
+        raise ValueError("tcell_coreceptor_swap_prob must be in [0, 1]")
+    if tcell_coreceptor_swap_prob and not model.config.tcell_class_coreceptor:
+        raise ValueError("coreceptor augmentation requires tcell_class_coreceptor")
     if processing_pairs:
         if not model.staged_elution or model.frozen_parameters:
             raise ValueError("processing pair training requires unfrozen staged presentation")
@@ -241,8 +420,102 @@ def train_step(
     amp_ctx = (
         torch.amp.autocast("cuda", dtype=torch.bfloat16) if use_amp else contextlib.nullcontext()
     )
-    with feature_inputs(model), amp_ctx:
-        outputs = model(rows)
+    eff_rows = rows
+    if flank_dropout_prob > 0:
+        from dataclasses import replace as _dc_replace
+
+        dropped_rows = []
+        for r in rows:
+            if (
+                r.endpoint == "elution_observation"
+                and (r.context.source_n or r.context.source_c)
+                and float(torch.rand(()).item()) < float(flank_dropout_prob)
+            ):
+                dropped_rows.append(
+                    _dc_replace(
+                        r,
+                        context=_dc_replace(
+                            r.context,
+                            source_n=None,
+                            source_c=None,
+                            n_terminus=None,
+                            c_terminus=None,
+                            candidate_junctions=(),
+                        ),
+                    )
+                )
+            else:
+                dropped_rows.append(r)
+        eff_rows = dropped_rows
+    pair_rows = [r for pair in processing_pairs for r in pair] if processing_pairs else []
+    sel_draws, yld_draws, quant_draws = (), (), ()
+    apc_flat_rows: list[Observation] = []
+    if apc_contrasts is not None and apc_contrast_options is not None:
+        if len(apc_contrasts) == 3:
+            sel_draws, yld_draws, quant_draws = apc_contrasts
+        else:
+            sel_draws, yld_draws = apc_contrasts
+        if sel_draws or yld_draws or quant_draws:
+            apc_flat_rows = flatten_apc_contrast_rows(sel_draws, yld_draws, quant_draws)
+    swap_rows: list[Observation] = []
+    if allele_swap_groups and allele_swap_weight > 0:
+        swap_pairs, _ = flatten_allele_swap_pairs(allele_swap_groups)
+        swap_rows = model.build_binding_pair_rows(swap_pairs, id_prefix="allele_swap")
+    diff_rows: list[Observation] = []
+    if allele_diff_pairs and allele_diff_weight > 0:
+        diff_queries = flatten_allele_diff_queries(allele_diff_pairs)
+        diff_rows = model.build_binding_pair_rows(diff_queries, id_prefix="allele_diff")
+    id_rows = list(identity_rows) if (identity_rows and identity_weight > 0) else []
+
+    combined_rows = [*eff_rows, *pair_rows, *apc_flat_rows, *swap_rows, *diff_rows, *id_rows]
+    n_main = len(eff_rows)
+    n_pair = len(pair_rows)
+    n_apc = len(apc_flat_rows)
+    n_swap = len(swap_rows)
+    n_diff = len(diff_rows)
+    n_id = len(id_rows)
+
+    prev_tcr_drop = float(getattr(model, "_tcell_tcr_drop_prob", 0.0))
+    prev_fast_diag = bool(getattr(model, "_fast_train_diagnostics", False))
+    prev_need_pmhc_res = bool(getattr(model, "_need_pmhc_residual_diag", False))
+    prev_full_diag_ids = getattr(model, "_full_diag_row_ids", None)
+    full_diag_ids: set[int] = set()
+    if pair_rows:
+        full_diag_ids.update(id(r) for r in pair_rows)
+    if apc_flat_rows:
+        full_diag_ids.update(id(r) for r in apc_flat_rows)
+    if crystal_register_loss_weight > 0:
+        for r in eff_rows:
+            if isinstance(r.provenance.get("crystal_register"), dict):
+                full_diag_ids.add(id(r))
+    if state_contrast is not None:
+        full_diag_ids.update(id(r) for r in eff_rows)
+    model._tcell_tcr_drop_prob = float(tcell_tcr_drop_prob)
+    model._fast_train_diagnostics = True
+    model._need_pmhc_residual_diag = bool(elution_pmhc_residual_l2_weight > 0)
+    model._full_diag_row_ids = full_diag_ids
+    try:
+        with feature_inputs(model), amp_ctx:
+            all_outputs = model(combined_rows)
+    finally:
+        model._tcell_tcr_drop_prob = prev_tcr_drop
+        model._fast_train_diagnostics = prev_fast_diag
+        model._need_pmhc_residual_diag = prev_need_pmhc_res
+        model._full_diag_row_ids = prev_full_diag_ids
+
+    cur = 0
+    outputs = all_outputs[cur : cur + n_main]
+    cur += n_main
+    pair_outputs = all_outputs[cur : cur + n_pair]
+    cur += n_pair
+    apc_outputs = all_outputs[cur : cur + n_apc]
+    cur += n_apc
+    swap_outputs = all_outputs[cur : cur + n_swap]
+    cur += n_swap
+    diff_outputs = all_outputs[cur : cur + n_diff]
+    cur += n_diff
+    id_outputs = all_outputs[cur : cur + n_id]
+
     loss, counts = batch_loss(
         model,
         rows,
@@ -253,8 +526,6 @@ def train_step(
     )
     loss_parts = {"primary": float(loss.detach())}
     if processing_pairs:
-        with feature_inputs(model), amp_ctx:
-            pair_outputs = model([r for pair in processing_pairs for r in pair])
         paired_loss = pair_loss(
             pair_outputs,
             logit_weight=processing_pair_logit_weight,
@@ -271,42 +542,41 @@ def train_step(
             loss_parts["processing_pair_selection_weight"] = processing_pair_selection_weight
         if processing_pair_margin:
             loss_parts["processing_pair_margin"] = processing_pair_margin
-    if apc_contrasts is not None and apc_contrast_options is not None:
-        if len(apc_contrasts) == 3:
-            sel_draws, yld_draws, quant_draws = apc_contrasts
-        else:
-            sel_draws, yld_draws = apc_contrasts
-            quant_draws = ()
-        if sel_draws or yld_draws or quant_draws:
-            with feature_inputs(model), amp_ctx:
-                apc_term, apc_parts = apc_contrast_loss(
-                    model,
-                    sel_draws,
-                    yld_draws,
-                    quant_draws=quant_draws,
-                    yield_weight=apc_contrast_options.get("yield_weight", 0.5),
-                    margin=apc_contrast_options.get("margin", 0.25),
-                    quant_weight=apc_contrast_options.get("quant_weight", 0.5),
-                    quant_rank_weight=apc_contrast_options.get("quant_rank_weight", 0.5),
-                    quant_scale=apc_contrast_options.get("quant_scale", 0.40),
-                )
-            if apc_term is not None:
-                loss = loss + apc_contrast_options["weight"] * apc_term.float()
-                loss_parts["apc_contrast_loss"] = float(apc_term.detach())
-                loss_parts.update(apc_parts)
-    if allele_swap_groups and allele_swap_weight > 0:
-        with feature_inputs(model), amp_ctx:
-            swap_term, swap_parts = allele_swap_loss(
-                model, allele_swap_groups, temperature=allele_swap_temperature
-            )
+    if apc_flat_rows:
+        apc_term, apc_parts = apc_contrast_loss(
+            model,
+            sel_draws,
+            yld_draws,
+            quant_draws=quant_draws,
+            yield_weight=apc_contrast_options.get("yield_weight", 0.5),
+            margin=apc_contrast_options.get("margin", 0.25),
+            quant_weight=apc_contrast_options.get("quant_weight", 0.5),
+            quant_rank_weight=apc_contrast_options.get("quant_rank_weight", 0.5),
+            quant_scale=apc_contrast_options.get("quant_scale", 0.40),
+            precomputed_outputs=apc_outputs,
+        )
+        if apc_term is not None:
+            loss = loss + apc_contrast_options["weight"] * apc_term.float()
+            loss_parts["apc_contrast_loss"] = float(apc_term.detach())
+            loss_parts.update(apc_parts)
+    if swap_rows:
+        swap_term, swap_parts = allele_swap_loss(
+            model,
+            allele_swap_groups,
+            temperature=allele_swap_temperature,
+            precomputed_outputs=swap_outputs,
+        )
         if swap_term is not None:
             loss = loss + float(allele_swap_weight) * swap_term.float()
             loss_parts.update(swap_parts)
-    if allele_diff_pairs and allele_diff_weight > 0:
-        with feature_inputs(model), amp_ctx:
-            diff_term, diff_parts = allele_diff_loss(
-                model, allele_diff_pairs, scales, beta=allele_diff_beta
-            )
+    if diff_rows:
+        diff_term, diff_parts = allele_diff_loss(
+            model,
+            allele_diff_pairs,
+            scales,
+            beta=allele_diff_beta,
+            precomputed_outputs=diff_outputs,
+        )
         if diff_term is not None:
             loss = loss + float(allele_diff_weight) * diff_term.float()
             loss_parts.update(diff_parts)
@@ -316,16 +586,83 @@ def train_step(
             loss = loss + float(tcell_ranking_weight) * tc_rank.float()
             loss_parts["tcell_ranking_loss"] = float(tc_rank.detach())
             loss_parts["tcell_ranking_pairs"] = tc_pairs
-    tcell_binary, tcell_ordinal = [], []
+    if tcr_raw_l2_weight > 0:
+        raw_tcr_terms = []
+        for row, output in zip(rows, outputs, strict=True):
+            if row.endpoint != "tcell_response":
+                continue
+            for cand in output.diagnostics.get("candidates", ()):
+                for reg in cand.get("registers", ()):
+                    tt = reg.get("tcell_terms")
+                    if tt and "tcr_raw_propensity" in tt:
+                        raw_tcr_terms.append(tt["tcr_raw_propensity"].float().pow(2))
+        if raw_tcr_terms:
+            tcr_raw_l2 = torch.stack(raw_tcr_terms).mean()
+            loss = loss + float(tcr_raw_l2_weight) * tcr_raw_l2
+            loss_parts["tcr_raw_l2"] = float(tcr_raw_l2.detach())
+    if (
+        tcell_track_bias_l2_weight > 0
+        and getattr(model, "tcell_staged_head", None) is not None
+        and any(row.endpoint == "tcell_response" for row in rows)
+    ):
+        tb_l2 = model.tcell_staged_head.track_bias_l2().float()
+        loss = loss + float(tcell_track_bias_l2_weight) * tb_l2
+        loss_parts["tcell_track_bias_l2"] = float(tb_l2.detach())
+    tcell_binary_preds, tcell_binary_tgts, tcell_ordinal, swapped_logits = [], [], [], []
+    include_tcell_ord = bool(getattr(model.config, "tcell_ordinal_loss_weight", 1.0) != 0)
     for row, output in zip(rows, outputs, strict=True):
         if row.endpoint != "tcell_response" or row.value is None:
             continue
-        parts = observation_loss_parts(output, row, scales)
-        tcell_binary.append(parts["primary"])
-        if "conditional_ordinal" in parts:
-            tcell_ordinal.append(parts["conditional_ordinal"])
-    if tcell_binary:
-        loss_parts["tcell_binary"] = float(torch.stack(tcell_binary).mean().detach())
+        if include_tcell_ord and row.tcell_intensity is not None:
+            with torch.no_grad():
+                parts = observation_loss_parts(
+                    output, row, scales, include_ordinal=include_tcell_ord
+                )
+                tcell_binary_preds.append(parts["primary"])
+                if "conditional_ordinal" in parts:
+                    tcell_ordinal.append(parts["conditional_ordinal"])
+        else:
+            tcell_binary_preds.append(output.value.detach())
+            tcell_binary_tgts.append(float(observation_target(row)))
+        if (
+            tcell_coreceptor_swap_prob
+            and row.value == 1
+            and row.tcell_track is not None
+            and len(row.mhc) == 1
+            and row.mhc[0].class_override is None
+            and row.context.coreceptor_override is None
+        ):
+            cls = row.mhc[0].mhc_class
+            observed = row.context.coreceptor
+            swapped = {("I", "CD8"): "CD4", ("II", "CD4"): "CD8"}.get((cls, observed))
+            if swapped and torch.rand(()).item() < tcell_coreceptor_swap_prob:
+                swapped_logits.append(
+                    model.tcell_staged_head.swapped_coreceptor_logit(
+                        output.value, cls, observed, swapped
+                    )
+                )
+    if tcell_coreceptor_swap_prob:
+        loss_parts["tcell_coreceptor_synthetic_n"] = len(swapped_logits)
+        if swapped_logits:
+            # BCE(target=0), scaled per measured assay row so the draw probability
+            # controls the strength of the auxiliary signal even in small batches.
+            swap_loss = F.softplus(torch.stack(swapped_logits)).sum() / len(rows)
+            loss = loss + swap_loss
+            loss_parts["tcell_coreceptor_synthetic_loss"] = float(swap_loss.detach())
+    if tcell_binary_preds:
+        with torch.no_grad():
+            if len(tcell_binary_tgts) == len(tcell_binary_preds):
+                tb_p = torch.stack(tcell_binary_preds, dim=0)
+                tb_t = tb_p.new_tensor(tcell_binary_tgts)
+                loss_parts["tcell_binary"] = float(F.binary_cross_entropy_with_logits(tb_p, tb_t))
+            else:
+                # Mixed ordinal + non-ordinal rows: recompute cleanly in batch
+                tb_losses = [
+                    observation_loss_parts(output, row, scales, include_ordinal=False)["primary"]
+                    for row, output in zip(rows, outputs, strict=True)
+                    if row.endpoint == "tcell_response" and row.value is not None
+                ]
+                loss_parts["tcell_binary"] = float(torch.stack(tb_losses).mean().detach())
     if tcell_ordinal:
         loss_parts["tcell_conditional_ordinal"] = float(torch.stack(tcell_ordinal).mean().detach())
         loss_parts["tcell_ordinal_weight"] = model.config.tcell_ordinal_loss_weight
@@ -348,10 +685,15 @@ def train_step(
             loss = loss + state_contrast["weight"] * contrast
             loss_parts["state_contrast"] = float(contrast.detach())
         loss_parts["state_contrast_rows"] = contrast_rows
+    fast_elut_aux = getattr(model, "_last_fast_elution_aux", None)
+    fast_elut_rids = fast_elut_aux["row_ids"] if fast_elut_aux is not None else frozenset()
     if elution_pmhc_residual_l2_weight > 0:
+        res_chunks: list[torch.Tensor] = []
+        if fast_elut_aux is not None and fast_elut_aux.get("pmhc_residual") is not None:
+            res_chunks.append(fast_elut_aux["pmhc_residual"].float().pow(2))
         res_terms = []
         for row, output in zip(rows, outputs, strict=True):
-            if row.endpoint != "elution_observation":
+            if row.endpoint != "elution_observation" or id(row) in fast_elut_rids:
                 continue
             for cand in output.diagnostics.get("candidates", ()):
                 for reg in cand.get("registers", ()):
@@ -359,72 +701,234 @@ def train_step(
                     if et and "pmhc_residual" in et:
                         res_terms.append(et["pmhc_residual"].float().pow(2))
         if res_terms:
-            res_l2 = torch.stack(res_terms).mean()
+            res_chunks.append(torch.stack(res_terms))
+        if res_chunks:
+            res_all = res_chunks[0] if len(res_chunks) == 1 else torch.cat(res_chunks, dim=0)
+            res_l2 = res_all.mean()
             loss = loss + float(elution_pmhc_residual_l2_weight) * res_l2
             loss_parts["pmhc_residual_l2"] = float(res_l2.detach())
     if ms_response_elution_l2_weight > 0:
+        ms_chunks: list[torch.Tensor] = []
+        if fast_elut_aux is not None and fast_elut_aux.get("ms_response") is not None:
+            ms_chunks.append(fast_elut_aux["ms_response"].float().pow(2))
         ms_terms = [
             output.components["ms_response"].float().pow(2)
             for row, output in zip(rows, outputs, strict=True)
-            if row.endpoint == "elution_observation" and "ms_response" in output.components
+            if row.endpoint == "elution_observation"
+            and id(row) not in fast_elut_rids
+            and "ms_response" in output.components
         ]
         if ms_terms:
-            ms_l2 = torch.stack(ms_terms).mean()
+            ms_chunks.append(torch.stack(ms_terms))
+        if ms_chunks:
+            ms_all = ms_chunks[0] if len(ms_chunks) == 1 else torch.cat(ms_chunks, dim=0)
+            ms_l2 = ms_all.mean()
             loss = loss + float(ms_response_elution_l2_weight) * ms_l2
             loss_parts["ms_response_elution_l2"] = float(ms_l2.detach())
-    if identity_rows and identity_weight > 0:
-        with feature_inputs(model), amp_ctx:
-            id_outputs = model(identity_rows)
+    if ms_elution_delta_l2_weight > 0:
+        delta_chunks: list[torch.Tensor] = []
+        if fast_elut_aux is not None and fast_elut_aux.get("ms_elution_delta") is not None:
+            delta_chunks.append(fast_elut_aux["ms_elution_delta"].float().pow(2))
+        delta_terms = [
+            output.diagnostics["ms_elution_delta"].float().pow(2)
+            for row, output in zip(rows, outputs, strict=True)
+            if row.endpoint == "elution_observation"
+            and id(row) not in fast_elut_rids
+            and "ms_elution_delta" in output.diagnostics
+        ]
+        if delta_terms:
+            delta_chunks.append(torch.stack(delta_terms))
+        if delta_chunks:
+            delta_all = (
+                delta_chunks[0] if len(delta_chunks) == 1 else torch.cat(delta_chunks, dim=0)
+            )
+            delta_l2 = delta_all.mean()
+            loss = loss + float(ms_elution_delta_l2_weight) * delta_l2
+            loss_parts["ms_elution_delta_l2"] = float(delta_l2.detach())
+    if processing_bulk_decorr_weight > 0 and hasattr(model, "bulk_processing_probe"):
+        bulk_items = [
+            (row, output.components["ms_response"].float().detach())
+            for row, output in zip(rows, outputs, strict=True)
+            if row.endpoint == "bulk_observation" and "ms_response" in output.components
+        ]
+        if len(bulk_items) >= 4:
+            bulk_rows = [row_b for row_b, _ in bulk_items]
+            ms_list = []
+            use_elut_delta = getattr(
+                model.config, "ms_elution_alkylation_delta", False
+            ) and hasattr(model, "ms_elution_alkylation")
+            with torch.no_grad():
+                for row_b, ms_b in bulk_items:
+                    if use_elut_delta:
+                        _, elut_d = model.ms_elution_alkylation(
+                            row_b.peptide,
+                            is_elution=True,
+                            device=ms_b.device,
+                            dtype=ms_b.dtype,
+                        )
+                        ms_list.append(ms_b + elut_d.float().detach())
+                    else:
+                        ms_list.append(ms_b)
+            ms_vec = torch.stack(ms_list)
+            ms_norm = (ms_vec - ms_vec.mean()) / (ms_vec.std(unbiased=False) + 1e-6)
+            decorr_terms = []
+            for cls_b in model.config.mhc_classes:
+                p_vec = model.bulk_processing_probe(bulk_rows, cls_b).float()
+                p_std = p_vec.std(unbiased=False)
+                if float(p_std.detach()) > 1e-6:
+                    p_norm = (p_vec - p_vec.mean()) / (p_std + 1e-6)
+                    decorr_terms.append((p_norm * ms_norm).mean().pow(2))
+            if decorr_terms:
+                decorr_loss = torch.stack(decorr_terms).mean()
+                loss = loss + float(processing_bulk_decorr_weight) * decorr_loss
+                loss_parts["processing_bulk_decorr"] = float(decorr_loss.detach())
+    if crystal_register_loss_weight > 0:
+        reg_ce_terms = []
+        reg_scale = (
+            math.log(10.0)
+            if getattr(model.config, "register_pooling_mode", "normalized") == "thermodynamic"
+            else 1.0
+        )
+        for row_cr, out_cr in zip(rows, outputs, strict=True):
+            cr_meta = row_cr.provenance.get("crystal_register")
+            if not isinstance(cr_meta, dict) or "core_start" not in cr_meta:
+                continue
+            target_start = int(cr_meta["core_start"])
+            cands_diag = out_cr.diagnostics.get("candidates") or ()
+            if not cands_diag:
+                continue
+            regs = cands_diag[0].get("registers") or ()
+            if not regs:
+                continue
+            reg0 = regs[0]
+            starts = reg0.get("starts") or ()
+            cand_scores = reg0.get("candidate_scores")
+            direction = int(reg0.get("direction", 1))
+            if cand_scores is None or len(starts) < 2 or target_start not in starts:
+                continue
+            t_idx = starts.index(target_start)
+            log_probs = F.log_softmax(direction * cand_scores.float() * reg_scale, dim=0)
+            reg_ce_terms.append(-log_probs[t_idx])
+        if reg_ce_terms:
+            reg_ce = torch.stack(reg_ce_terms).mean()
+            loss = loss + float(crystal_register_loss_weight) * reg_ce
+            loss_parts["crystal_register_ce"] = float(reg_ce.detach())
+            loss_parts["crystal_register_n"] = len(reg_ce_terms)
+    if id_rows:
         identity_loss, identity_counts = batch_loss(model, identity_rows, id_outputs, scales)
         loss = loss + identity_weight * identity_loss
         loss_parts["identity"] = float(identity_loss.detach())
-        if identity_weight > 0:
-            counts = dict(Counter(counts) + Counter(identity_counts))
+        counts = dict(Counter(counts) + Counter(identity_counts))
     loss = loss.float()
     if not torch.isfinite(loss):
         raise ValueError("nonfinite training loss")
     if not loss.requires_grad:
         raise ValueError("batch contains no trainable loss; frozen rows belong in evaluation")
     loss.backward()
-    before, coverage = {}, {}
-    for name, parameter in model.named_parameters():
+    named_params = list(model.named_parameters())
+    coverage: dict[str, dict[str, Any]] = {}
+    grad_names: list[str] = []
+    grad_tensors: list[torch.Tensor] = []
+    for name, parameter in named_params:
         gradient = parameter.grad
-        if gradient is not None and not torch.isfinite(gradient).all():
-            optimizer.zero_grad(set_to_none=True)
-            raise ValueError(f"nonfinite gradient: {name}")
-        before[name] = parameter.detach().clone()
-        coverage[name] = {
-            "gradient_norm": float(gradient.norm()) if gradient is not None else 0.0,
-            "gradient_present": gradient is not None,
-            "frozen": name in model.frozen_parameters,
-        }
+        if gradient is not None:
+            grad_names.append(name)
+            grad_tensors.append(gradient.detach())
+        if track_coverage:
+            coverage[name] = {
+                "gradient_norm": 0.0,
+                "gradient_present": gradient is not None,
+                "frozen": name in model.frozen_parameters,
+            }
+    if grad_tensors:
+        # Single fused multi-tensor norm check (replaces 400+ individual .norm() + isfinite() ops).
+        if track_coverage:
+            g_norms_t = torch._foreach_norm(grad_tensors)
+            g_norm_list = torch.stack([t.float() for t in g_norms_t]).cpu().tolist()
+            for name, g_t, g_norm in zip(grad_names, grad_tensors, g_norm_list, strict=True):
+                if not math.isfinite(g_norm) and not bool(torch.isfinite(g_t).all()):
+                    optimizer.zero_grad(set_to_none=True)
+                    raise ValueError(f"nonfinite gradient: {name}")
+                coverage[name]["gradient_norm"] = float(g_norm)
+        elif grad_clip_norm is None:
+            # Fast single-bool finite check when grad_clip_norm_ won't already check norm
+            g_norms_t = torch._foreach_norm(grad_tensors)
+            g_stack = torch.stack(
+                g_norms_t if g_norms_t[0].dtype == torch.float32 else [t.float() for t in g_norms_t]
+            )
+            if not bool(torch.isfinite(g_stack).all().item()):
+                for name, g_t, g_norm in zip(
+                    grad_names, grad_tensors, g_stack.cpu().tolist(), strict=True
+                ):
+                    if not math.isfinite(g_norm) and not bool(torch.isfinite(g_t).all()):
+                        optimizer.zero_grad(set_to_none=True)
+                        raise ValueError(f"nonfinite gradient: {name}")
+    before: dict[str, torch.Tensor] = {}
+    if track_coverage:
+        for name, parameter in named_params:
+            before[name] = parameter.detach().clone()
     grad_norm = None
     if grad_clip_norm is not None:
         grad_norm = float(
             torch.nn.utils.clip_grad_norm_(
-                [parameter for parameter in model.parameters() if parameter.grad is not None],
+                [parameter for _, parameter in named_params if parameter.grad is not None],
                 grad_clip_norm,
             )
         )
+        if not track_coverage and not math.isfinite(grad_norm):
+            for name, g_t in zip(grad_names, grad_tensors, strict=True):
+                if not bool(torch.isfinite(g_t).all()):
+                    optimizer.zero_grad(set_to_none=True)
+                    raise ValueError(f"nonfinite gradient: {name}")
     optimizer.step()
-    record_feature_updates(model, before)
-    for name, parameter in model.named_parameters():
-        if not torch.isfinite(parameter).all():
-            raise ValueError(f"nonfinite parameter after optimizer update: {name}")
-        change = (parameter.detach() - before[name]).norm().item()
-        coverage[name]["update_norm"] = change
-        evidence = (
-            (parameter.grad.ne(0) & parameter.detach().ne(before[name]))
-            if parameter.grad is not None
-            else torch.zeros_like(parameter, dtype=torch.bool)
+    if track_coverage:
+        record_feature_updates(model, before)
+        p_dets = [parameter.detach() for _, parameter in named_params]
+        b_dets = [before[name] for name, _ in named_params]
+        p_norms_t = torch._foreach_norm(p_dets) if p_dets else ()
+        diffs = torch._foreach_sub(p_dets, b_dets) if p_dets else ()
+        c_norms_t = torch._foreach_norm(diffs) if diffs else ()
+        ev_counts_t: list[torch.Tensor] = []
+        for (name, parameter), p_det, b_det in zip(named_params, p_dets, b_dets, strict=True):
+            if parameter.grad is not None:
+                evidence = parameter.grad.ne(0) & p_det.ne(b_det)
+                model.trained_elements[name] = (
+                    model.trained_elements[name].to(parameter.device) | evidence
+                )
+                ev_counts_t.append(evidence.sum())
+            else:
+                ev_counts_t.append(p_det.new_zeros((), dtype=torch.long))
+        if named_params:
+            p_norm_list = torch.stack([t.float() for t in p_norms_t]).cpu().tolist()
+            for (name, parameter), p_norm in zip(named_params, p_norm_list, strict=True):
+                if not math.isfinite(p_norm) and not bool(torch.isfinite(parameter.detach()).all()):
+                    raise ValueError(f"nonfinite parameter after optimizer update: {name}")
+            c_norm_list = torch.stack([t.float() for t in c_norms_t]).cpu().tolist()
+            ev_cnt_list = torch.stack(ev_counts_t).cpu().tolist()
+            for (name, _), change, count in zip(
+                named_params, c_norm_list, ev_cnt_list, strict=True
+            ):
+                coverage[name]["update_norm"] = float(change)
+                coverage[name]["gradient_and_update"] = int(count) > 0
+                coverage[name]["gradient_and_update_elements"] = int(count)
+        model.trained_parameters.update(
+            name for name, evidence in coverage.items() if evidence["gradient_and_update"]
         )
-        model.trained_elements[name] = model.trained_elements[name].to(parameter.device) | evidence
-        count = int(evidence.sum())
-        coverage[name]["gradient_and_update"] = count > 0
-        coverage[name]["gradient_and_update_elements"] = count
-    model.trained_parameters.update(
-        name for name, evidence in coverage.items() if evidence["gradient_and_update"]
-    )
+    else:
+        if named_params:
+            p_dets = [parameter.detach() for _, parameter in named_params]
+            p_norms_t = torch._foreach_norm(p_dets)
+            p_stack = torch.stack(
+                p_norms_t if p_norms_t[0].dtype == torch.float32 else [t.float() for t in p_norms_t]
+            )
+            if not bool(torch.isfinite(p_stack).all().item()):
+                for (name, parameter), p_norm in zip(
+                    named_params, p_stack.cpu().tolist(), strict=True
+                ):
+                    if not math.isfinite(p_norm) and not bool(
+                        torch.isfinite(parameter.detach()).all()
+                    ):
+                        raise ValueError(f"nonfinite parameter after optimizer update: {name}")
     for row in rows:
         if row.value is not None and row.endpoint != "identity":
             track = model.assay_selection(row)
@@ -439,23 +943,24 @@ def train_step(
     for target, support in model.support.items():
         if parameter_dependencies(model, target) & updated:
             support["validation"] = "not_evaluated"
-    for row in (*rows, *(identity_rows if identity_weight > 0 else ())):
-        if row.endpoint != "identity":
-            continue
-        for name, label in row.identity_labels.items():
-            if name.startswith("peptide_source:"):
-                category = name.split(":", 1)[1]
-                index = model.config.source_categories.index(category)
-                parameter_name = "identity_heads.peptide_source.weight"
-                parameter = model.get_parameter(parameter_name)
-                if (
-                    parameter.grad is not None
-                    and (
-                        parameter.grad[index].ne(0)
-                        & (parameter.detach()[index] - before[parameter_name][index]).ne(0)
-                    ).any()
-                ):
-                    model.source_label_support[category].add(label)
+    if track_coverage:
+        for row in (*rows, *(identity_rows if identity_weight > 0 else ())):
+            if row.endpoint != "identity":
+                continue
+            for name, label in row.identity_labels.items():
+                if name.startswith("peptide_source:"):
+                    category = name.split(":", 1)[1]
+                    index = model.config.source_categories.index(category)
+                    parameter_name = "identity_heads.peptide_source.weight"
+                    parameter = model.get_parameter(parameter_name)
+                    if (
+                        parameter.grad is not None
+                        and (
+                            parameter.grad[index].ne(0)
+                            & (parameter.detach()[index] - before[parameter_name][index]).ne(0)
+                        ).any()
+                    ):
+                        model.source_label_support[category].add(label)
     for name, count in counts.items():
         model.support[name]["observations"] += count
         prefix = (
@@ -476,7 +981,7 @@ def train_step(
                 else parameter.startswith(prefix)
             )
         )
-        if name == "tcell_response" and model.config.tcell_tracks:
+        if name == "tcell_response" and model.config.tcell_tracks and track_coverage:
             trained = any(
                 coverage[parameter]["gradient_and_update"]
                 for parameter in model.tcell_assay_layer.dependencies(ordinal=False)
@@ -738,6 +1243,8 @@ def initialize_from_checkpoint(
     new_im = new.get("interaction_mode", "mean")
     old_gse = bool(old.get("groove_segment_embedding", False))
     new_gse = bool(new.get("groove_segment_embedding", False))
+    old_gte = bool(old.get("groove_topology_embedding", False))
+    new_gte = bool(new.get("groove_topology_embedding", False))
     old_imgt = bool(old.get("imgt_groove_embedding", False))
     new_imgt = bool(new.get("imgt_groove_embedding", False))
     old_ipc = bool(old.get("imgt_pocket_cross", False))
@@ -761,6 +1268,36 @@ def initialize_from_checkpoint(
     new_ccao = bool(new.get("class_conditioned_assay_offset", False))
     old_dpb = bool(old.get("direct_pocket_bilinear", False))
     new_dpb = bool(new.get("direct_pocket_bilinear", False))
+    old_dpbs = bool(old.get("direct_pocket_bilinear_shared", False))
+    new_dpbs = bool(new.get("direct_pocket_bilinear_shared", False))
+    old_ipae = bool(old.get("imgt_pocket_allele_encoder", False))
+    new_ipae = bool(new.get("imgt_pocket_allele_encoder", False))
+    old_msad = bool(old.get("ms_elution_alkylation_delta", False))
+    new_msad = bool(new.get("ms_elution_alkylation_delta", False))
+    old_bdbo = bool(old.get("bulk_digest_boundary_only", False))
+    new_bdbo = bool(new.get("bulk_digest_boundary_only", False))
+    old_bdmc = bool(old.get("bulk_digest_missed_cleavage", False))
+    new_bdmc = bool(new.get("bulk_digest_missed_cleavage", False))
+    old_efcw = bool(old.get("elution_flank_cnn_w12", False))
+    new_efcw = bool(new.get("elution_flank_cnn_w12", False))
+    old_tcth = bool(old.get("tcell_thymic_tolerance", False))
+    new_tcth = bool(new.get("tcell_thymic_tolerance", False))
+    old_tccb = bool(old.get("tcell_class_bias", False))
+    new_tccb = bool(new.get("tcell_class_bias", False))
+    old_mtpm = bool(old.get("monotonic_tpm_gate", False))
+    new_mtpm = bool(new.get("monotonic_tpm_gate", False))
+    old_mdap = bool(old.get("monotonic_discrete_apm_gate", False))
+    new_mdap = bool(new.get("monotonic_discrete_apm_gate", False))
+    old_tstr = bool(old.get("tcell_shared_tcr_trunk", False))
+    new_tstr = bool(new.get("tcell_shared_tcr_trunk", False))
+    old_tutf = bool(old.get("tcell_unknown_track_fallback", False))
+    new_tutf = bool(new.get("tcell_unknown_track_fallback", False))
+    old_iaao = bool(old.get("imgt_allele_assay_offset", False))
+    new_iaao = bool(new.get("imgt_allele_assay_offset", False))
+    old_epb = bool(old.get("elution_pocket_bilinear", False))
+    new_epb = bool(new.get("elution_pocket_bilinear", False))
+    old_spb = bool(old.get("stability_pocket_bilinear", False))
+    new_spb = bool(new.get("stability_pocket_bilinear", False))
     old_gcc = bool(old.get("groove_cross_chain", False))
     new_gcc = bool(new.get("groove_cross_chain", False))
     old_qae = bool(old.get("query_anchor_embedding", False))
@@ -775,9 +1312,20 @@ def initialize_from_checkpoint(
     new_ref = bool(new.get("pmhc_refine", False))
     old_rpm = old.get("register_pooling_mode", "normalized")
     new_rpm = new.get("register_pooling_mode", "normalized")
+    old_ahm = str(old.get("assay_head_mode", "nonlinear"))
+    new_ahm = str(new.get("assay_head_mode", "nonlinear"))
+    assay_head_upgraded = old_ahm == "nonlinear" and new_ahm in (
+        "monotone_scalar",
+        "monotone_calibrated",
+    )
+    old_etg = bool(old.get("elution_transmission_gating", False))
+    new_etg = bool(new.get("elution_transmission_gating", False))
+    old_mal = bool(old.get("ms_assay_layer", False))
+    new_mal = bool(new.get("ms_assay_layer", False))
     interaction_expanded = (
         (old_im == "anchor_v2" and new_im == "anchor_v3")
         or (not old_gse and new_gse)
+        or (not old_gte and new_gte)
         or (not old_imgt and new_imgt)
         or (not old_ipc and new_ipc)
         or pocket_scheme_upgraded
@@ -787,6 +1335,22 @@ def initialize_from_checkpoint(
         or (not old_tras and new_tras)
         or (not old_ccao and new_ccao)
         or (not old_dpb and new_dpb)
+        or (not old_dpbs and new_dpbs)
+        or (not old_ipae and new_ipae)
+        or (not old_msad and new_msad)
+        or (not old_bdbo and new_bdbo)
+        or (not old_bdmc and new_bdmc)
+        or (not old_efcw and new_efcw)
+        or (not old_tcth and new_tcth)
+        or (not old_tccb and new_tccb)
+        or (not previous.config.tcell_class_coreceptor and model.config.tcell_class_coreceptor)
+        or (not old_mtpm and new_mtpm)
+        or (not old_mdap and new_mdap)
+        or (not old_tstr and new_tstr)
+        or (not old_tutf and new_tutf)
+        or (not old_iaao and new_iaao)
+        or (not old_epb and new_epb)
+        or (not old_spb and new_spb)
         or (not old_gcc and new_gcc)
         or (not old_qae and new_qae)
         or (not old_gpp and new_gpp)
@@ -794,11 +1358,16 @@ def initialize_from_checkpoint(
         or (not old_pfr and new_pfr)
         or (not old_ref and new_ref)
         or (old_rpm == "normalized" and new_rpm == "thermodynamic")
+        or assay_head_upgraded
+        or (not old_etg and new_etg)
+        or (not old_mal and new_mal)
     )
     if old_im != new_im and not (old_im == "anchor_v2" and new_im == "anchor_v3"):
         raise ValueError(f"unsupported interaction_mode migration: {old_im} -> {new_im}")
     if old_gse and not new_gse:
         raise ValueError("cannot remove pretrained groove_segment_embedding")
+    if old_gte and not new_gte:
+        raise ValueError("cannot remove pretrained groove_topology_embedding")
     if old_imgt and not new_imgt:
         raise ValueError("cannot remove pretrained imgt_groove_embedding")
     if old_ipc and not new_ipc:
@@ -817,6 +1386,34 @@ def initialize_from_checkpoint(
         raise ValueError("cannot remove pretrained class_conditioned_assay_offset")
     if old_dpb and not new_dpb:
         raise ValueError("cannot remove pretrained direct_pocket_bilinear")
+    if old_dpbs and not new_dpbs:
+        raise ValueError("cannot remove pretrained direct_pocket_bilinear_shared")
+    if old_ipae and not new_ipae:
+        raise ValueError("cannot remove pretrained imgt_pocket_allele_encoder")
+    if old_msad and not new_msad:
+        raise ValueError("cannot remove pretrained ms_elution_alkylation_delta")
+    if old_bdbo and not new_bdbo:
+        raise ValueError("cannot remove pretrained bulk_digest_boundary_only")
+    if old_bdmc and not new_bdmc:
+        raise ValueError("cannot remove pretrained bulk_digest_missed_cleavage")
+    if old_efcw and not new_efcw:
+        raise ValueError("cannot remove pretrained elution_flank_cnn_w12")
+    if old_tcth and not new_tcth:
+        raise ValueError("cannot remove pretrained tcell_thymic_tolerance")
+    if previous.config.tcell_class_coreceptor and not model.config.tcell_class_coreceptor:
+        raise ValueError("cannot remove pretrained tcell_class_coreceptor")
+    if old_tccb and not new_tccb:
+        raise ValueError("cannot remove pretrained tcell_class_bias")
+    if old_mtpm and not new_mtpm:
+        raise ValueError("cannot remove pretrained monotonic_tpm_gate")
+    if old_mdap and not new_mdap:
+        raise ValueError("cannot remove pretrained monotonic_discrete_apm_gate")
+    if old_iaao and not new_iaao:
+        raise ValueError("cannot remove pretrained imgt_allele_assay_offset")
+    if old_epb and not new_epb:
+        raise ValueError("cannot remove pretrained elution_pocket_bilinear")
+    if old_spb and not new_spb:
+        raise ValueError("cannot remove pretrained stability_pocket_bilinear")
     if old_gcc and not new_gcc:
         raise ValueError("cannot remove pretrained groove_cross_chain")
     if old_qae and not new_qae:
@@ -831,6 +1428,8 @@ def initialize_from_checkpoint(
         raise ValueError("cannot remove pretrained pmhc_refine")
     if old_rpm != new_rpm and not (old_rpm == "normalized" and new_rpm == "thermodynamic"):
         raise ValueError(f"unsupported register_pooling_mode migration: {old_rpm} -> {new_rpm}")
+    if old_ahm != new_ahm and not assay_head_upgraded:
+        raise ValueError(f"unsupported assay_head_mode migration: {old_ahm} -> {new_ahm}")
     if allow_interaction_expansion != interaction_expanded:
         raise ValueError(
             "expanding pMHC interaction/readout architecture requires explicit "
@@ -1021,6 +1620,17 @@ def initialize_from_checkpoint(
                     and name == "tcell_staged_head.stab_weight_raw.II"
                     and new_tcst
                 )
+                or (
+                    allow_interaction_expansion
+                    and name.startswith("digest_fusion.")
+                    and getattr(model.config, "bulk_digest_boundary_only", False)
+                    and not getattr(previous.config, "bulk_digest_boundary_only", False)
+                )
+                or (
+                    allow_interaction_expansion
+                    and assay_head_upgraded
+                    and name.startswith("assay_layer.factors.")
+                )
             ):
                 continue
             raise ValueError(f"incompatible pretrained module: {name}")
@@ -1075,11 +1685,49 @@ def initialize_from_checkpoint(
             if allow_apc_vocab_expansion and name in (
                 "apm_state.mask_i",
                 "apm_state.mask_ii",
+                "apm_state.tpm_mono_mask",
+                "apm_state.discrete_mono_sign",
                 "elution_shared.apc_mask_i",
                 "elution_shared.apc_mask_ii",
                 "elution_shared.pan_yield_caps",
             ):
                 pass
+            elif (
+                allow_apc_vocab_expansion
+                and name in ("apm_state.tpm_mono_raw", "apm_state.discrete_mono_raw")
+                and hasattr(previous, "apm_state")
+                and hasattr(model, "apm_state")
+            ):
+                old_cols = {col[0]: idx for idx, col in enumerate(previous.apm_state.columns)}
+                current[name].zero_()
+                for j, col in enumerate(model.apm_state.columns):
+                    if col[0] in old_cols:
+                        current[name][j] = value[old_cols[col[0]]]
+            elif allow_apc_vocab_expansion and name in (
+                "tcell_staged_head.context_proj.weight",
+                "tcell_assay_layer.intensity_decoder.0.weight",
+                "tcell_assay_layer.positivity_decoder.0.weight",
+            ):
+                from ..models.modular_support import tcell_context_feature_names
+
+                d_m = model.config.d_model
+                old_ctx = tcell_context_feature_names(previous)
+                new_ctx = tcell_context_feature_names(model)
+                old_pos = {lbl: idx for idx, lbl in enumerate(old_ctx)}
+                current[name].zero_()
+                if name == "tcell_staged_head.context_proj.weight":
+                    for j, lbl in enumerate(new_ctx):
+                        if lbl in old_pos:
+                            current[name][:, j] = value[:, old_pos[lbl]]
+                else:
+                    # [pmhc(d_m), tcell_context(len(ctx)), track_factors(tail)]
+                    tail_w = value.shape[1] - d_m - len(old_ctx)
+                    current[name][:, :d_m] = value[:, :d_m]
+                    for j, lbl in enumerate(new_ctx):
+                        if lbl in old_pos:
+                            current[name][:, d_m + j] = value[:, d_m + old_pos[lbl]]
+                    if tail_w > 0:
+                        current[name][:, -tail_w:] = value[:, -tail_w:]
             elif (
                 allow_apc_vocab_expansion
                 and name == "elution_shared.yield_theta"
@@ -1126,6 +1774,14 @@ def initialize_from_checkpoint(
                             :, p * old_n_pockets + old_s
                         ]
                 current[name][:, -3:] = value[:, -3:]
+            elif (
+                allow_interaction_expansion
+                and assay_head_upgraded
+                and name == "assay_layer.decoder.0.weight"
+            ):
+                # Slice biological d_model columns from legacy [hidden, assay_factors] decoder,
+                # excising the nonlinear assay-factor shortcut while preserving learned ΔG weights.
+                current[name] = value[:, : current[name].shape[1]].clone()
             else:
                 raise ValueError(f"incompatible pretrained module: {name}")
         else:
@@ -1136,6 +1792,28 @@ def initialize_from_checkpoint(
         and "elution_stability_weight" not in previous.state_dict()
     ):
         current["elution_stability_weight"].zero_()
+    # Exact lossless warm-start decomposition when upgrading DirectPocketBilinearHead
+    # from class-disjoint -> shared + Δ_class (`u_shared + u_delta[c] == u_old[c]` exactly).
+    shared_dpb_decomposed: list[str] = []
+    if (
+        allow_interaction_expansion
+        and getattr(model.config, "direct_pocket_bilinear_shared", False)
+        and not getattr(previous.config, "direct_pocket_bilinear_shared", False)
+        and "I" in model.config.mhc_classes
+        and "II" in model.config.mhc_classes
+    ):
+        for suffix in ("pep_u", "mhc_v", "pep_bias", "mhc_bias"):
+            k_i = f"direct_pocket_bilinear.by_class.I.{suffix}"
+            k_ii = f"direct_pocket_bilinear.by_class.II.{suffix}"
+            k_s = f"direct_pocket_bilinear.shared_{suffix}"
+            if k_i in current and k_ii in current and k_s in current:
+                v_i = current[k_i].clone()
+                v_ii = current[k_ii].clone()
+                avg = 0.5 * (v_i + v_ii)
+                current[k_s] = avg
+                current[k_i] = v_i - avg
+                current[k_ii] = v_ii - avg
+                shared_dpb_decomposed.append(suffix)
     model.load_state_dict(current, strict=True)
     model.assay_support = {key: previous.assay_support.get(key, 0) for key in model.assay_support}
     model.tcell_support = {
@@ -1161,6 +1839,49 @@ def initialize_from_checkpoint(
                     model.trained_elements[name][:, j] = old_mask[:, i]
                 else:
                     model.trained_elements[name][j] = old_mask[i]
+        elif (
+            allow_apc_vocab_expansion
+            and name in ("apm_state.tpm_mono_raw", "apm_state.discrete_mono_raw")
+            and hasattr(previous, "apm_state")
+            and hasattr(model, "apm_state")
+            and old_mask.shape != model.trained_elements[name].shape
+        ):
+            model.trained_elements[name] = model.trained_elements[name].to(model.device)
+            model.trained_elements[name].zero_()
+            old_cols = {col[0]: idx for idx, col in enumerate(previous.apm_state.columns)}
+            for j, col in enumerate(model.apm_state.columns):
+                if col[0] in old_cols:
+                    model.trained_elements[name][j] = old_mask[old_cols[col[0]]]
+        elif (
+            allow_apc_vocab_expansion
+            and name
+            in (
+                "tcell_staged_head.context_proj.weight",
+                "tcell_assay_layer.intensity_decoder.0.weight",
+                "tcell_assay_layer.positivity_decoder.0.weight",
+            )
+            and old_mask.shape != model.trained_elements[name].shape
+        ):
+            from ..models.modular_support import tcell_context_feature_names
+
+            d_m = model.config.d_model
+            old_ctx = tcell_context_feature_names(previous)
+            new_ctx = tcell_context_feature_names(model)
+            old_pos = {lbl: idx for idx, lbl in enumerate(old_ctx)}
+            model.trained_elements[name] = model.trained_elements[name].to(model.device)
+            model.trained_elements[name].zero_()
+            if name == "tcell_staged_head.context_proj.weight":
+                for j, lbl in enumerate(new_ctx):
+                    if lbl in old_pos:
+                        model.trained_elements[name][:, j] = old_mask[:, old_pos[lbl]]
+            else:
+                tail_w = old_mask.shape[1] - d_m - len(old_ctx)
+                model.trained_elements[name][:, :d_m] = old_mask[:, :d_m]
+                for j, lbl in enumerate(new_ctx):
+                    if lbl in old_pos:
+                        model.trained_elements[name][:, d_m + j] = old_mask[:, d_m + old_pos[lbl]]
+                if tail_w > 0:
+                    model.trained_elements[name][:, -tail_w:] = old_mask[:, -tail_w:]
         elif (
             allow_apc_vocab_expansion
             and name == "elution_shared.yield_theta"
@@ -1209,8 +1930,36 @@ def initialize_from_checkpoint(
                         :, p * old_n_pockets + old_s
                     ]
             model.trained_elements[name][:, -3:] = old_mask[:, -3:]
+        elif (
+            allow_interaction_expansion
+            and assay_head_upgraded
+            and name == "assay_layer.decoder.0.weight"
+            and old_mask.shape != model.trained_elements[name].shape
+        ):
+            w_cols = model.trained_elements[name].shape[1]
+            model.trained_elements[name] = old_mask[:, :w_cols].clone()
         else:
             model.trained_elements[name] = old_mask.clone()
+    for pname, param in model.named_parameters():
+        if pname in model.trained_elements and model.trained_elements[pname].shape != param.shape:
+            raise RuntimeError(
+                f"trained_elements shape mismatch after warm-start for {pname}: "
+                f"{tuple(model.trained_elements[pname].shape)} != {tuple(param.shape)}"
+            )
+    for suffix in shared_dpb_decomposed:
+        k_i = f"direct_pocket_bilinear.by_class.I.{suffix}"
+        k_ii = f"direct_pocket_bilinear.by_class.II.{suffix}"
+        k_s = f"direct_pocket_bilinear.shared_{suffix}"
+        if (
+            k_s in model.trained_elements
+            and k_i in model.trained_elements
+            and k_ii in model.trained_elements
+        ):
+            model.trained_elements[k_s] = model.trained_elements[k_i].to(
+                model.device
+            ) | model.trained_elements[k_ii].to(model.device)
+            if k_i in model.trained_parameters or k_ii in model.trained_parameters:
+                model.trained_parameters.add(k_s)
     for category, values in previous.source_label_support.items():
         if category in model.source_label_support:
             model.source_label_support[category] = set(values)

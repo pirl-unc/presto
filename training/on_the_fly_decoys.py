@@ -1,0 +1,420 @@
+"""On-the-fly uniform-length & same-protein elution decoy sampler for positive-only Parquet corpora.
+
+Avoids materializing tens of millions of static negative rows on disk. For every sampled real MS
+positive (`elution_observation` or `elution_processing_observation`, `value == 1.0`), generates
+fresh proteome & same-protein decoys in memory at batch time:
+
+  - Class I uniform-length proteome decoys: 8..15-mers (matches NetMHCpan / MHCflurry Bayes prior)
+  - Class II uniform-length proteome decoys: 11..30-mers (11-mer through max Class II ligand length)
+  - Same-protein disjoint decoys when `source_protein` / `protein_id` is in the proteome table
+
+Every decoy strictly excludes all observed MS positive I/L-isobaric keys and all protected
+VAL / sealed-TEST peptides & 8-mers, carries real 15-aa proteome N/C flanks & terminal flags, and
+inherits the parent positive's exact MHC bag, cell_type, cytokines, interventions, TPM components,
+and `#1037` `ms_assay` protocol metadata.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+import gzip
+from pathlib import Path
+import random
+from typing import Mapping, Sequence
+
+from ..data.modular import Observation
+from ..data.multi_prior_negatives import CLASS_I_UNIFORM_LENGTHS, CLASS_II_UNIFORM_LENGTHS
+
+_AA20 = frozenset("ACDEFGHIKLMNPQRSTVWY")
+
+
+def _il_key(seq: str) -> str:
+    return seq.replace("I", "L")
+
+
+def _clean_protein(seq: str) -> str:
+    s = seq.strip().upper()
+    if len(s) < 16:
+        return ""
+    if not _AA20.issuperset(s):
+        # Keep only canonical 20-AA stretches if occasional X/U/B appears
+        return ""
+    return s
+
+
+def _load_excluded_keys(path: str | Path | None) -> tuple[frozenset[str], frozenset[str]]:
+    """Load exact `il_key` and optional protected 8-mer sets from txt/gz/parquet."""
+    if not path:
+        return frozenset(), frozenset()
+    p = Path(path)
+    if not p.exists():
+        raise FileNotFoundError(f"excluded_il_keys_path not found: {p}")
+    il_keys: set[str] = set()
+    kmers8: set[str] = set()
+    if p.suffix.lower() == ".parquet":
+        import pyarrow.parquet as pq
+
+        tbl = pq.read_table(p)
+        if "il_key" in tbl.column_names:
+            for v in tbl.column("il_key").to_pylist():
+                if v:
+                    il_keys.add(str(v))
+        if "kmer8" in tbl.column_names:
+            for v in tbl.column("kmer8").to_pylist():
+                if v:
+                    kmers8.add(str(v))
+    elif p.name.endswith(".gz"):
+        with gzip.open(p, "rt", encoding="utf-8") as fh:
+            for line in fh:
+                tok = line.strip()
+                if not tok:
+                    continue
+                if tok.startswith("8:"):
+                    kmers8.add(tok[2:])
+                else:
+                    il_keys.add(tok)
+    else:
+        for line in p.read_text(encoding="utf-8").splitlines():
+            tok = line.strip()
+            if not tok:
+                continue
+            if tok.startswith("8:"):
+                kmers8.add(tok[2:])
+            else:
+                il_keys.add(tok)
+    return frozenset(il_keys), frozenset(kmers8)
+
+
+def _load_proteome_parquet(
+    path: str | Path,
+    *,
+    default_proteome_substr: str = "human",
+) -> tuple[dict[str, str], dict[str, list[tuple[str, str]]], str]:
+    """Load `host_protein_sequences.parquet` into `by_pid` and `by_proteome` maps."""
+    import pyarrow.parquet as pq
+
+    p = Path(path)
+    if not p.exists():
+        raise FileNotFoundError(f"proteome_parquet not found: {p}")
+    tbl = pq.read_table(p, columns=["proteome_id", "protein_id", "sequence"])
+    pids_col = tbl.column("protein_id").to_pylist()
+    prots_col = tbl.column("proteome_id").to_pylist()
+    seqs_col = tbl.column("sequence").to_pylist()
+
+    by_pid: dict[str, str] = {}
+    by_proteome: dict[str, list[tuple[str, str]]] = {}
+    for prot_id, pid, seq in zip(prots_col, pids_col, seqs_col):
+        if not pid or not seq:
+            continue
+        clean = _clean_protein(str(seq))
+        if not clean:
+            continue
+        pid_s = str(pid)
+        prot_s = str(prot_id or "default")
+        by_pid[pid_s] = clean
+        # Also index version-stripped Ensembl/UniProt prefix for fast lookup
+        if "." in pid_s:
+            by_pid.setdefault(pid_s.split(".", 1)[0], clean)
+        by_proteome.setdefault(prot_s, []).append((pid_s, clean))
+
+    if not by_proteome:
+        raise ValueError(f"no valid canonical proteins loaded from {p}")
+
+    # Pick human proteome as default when present, else largest proteome
+    default_key = max(by_proteome, key=lambda k: len(by_proteome[k]))
+    for k in sorted(by_proteome, key=lambda kk: -len(by_proteome[kk])):
+        kl = k.lower()
+        if default_proteome_substr in kl or "hsap" in kl or "homo" in kl or "up000005640" in kl:
+            default_key = k
+            break
+    return by_pid, by_proteome, default_key
+
+
+class OnTheFlyElutionDecoySampler:
+    """Fast in-memory on-the-fly decoy generator for positive-only MS elution training batches."""
+
+    def __init__(
+        self,
+        *,
+        proteome_parquet: str | Path | None = None,
+        proteins_by_id: Mapping[str, str] | None = None,
+        excluded_il_keys_path: str | Path | None = None,
+        excluded_il_keys: Sequence[str] | frozenset[str] = (),
+        excluded_kmers8: Sequence[str] | frozenset[str] = (),
+        k_uniform: int = 4,
+        k_same_protein: int = 2,
+        class1_lengths: Sequence[int] = CLASS_I_UNIFORM_LENGTHS,
+        class2_lengths: Sequence[int] = CLASS_II_UNIFORM_LENGTHS,
+        class2_core_lengths: Sequence[int] = tuple(range(13, 20)),
+        class2_core_fraction: float = 0.0,
+        class2_parent_length_fraction: float = 0.0,
+        flank_len: int = 15,
+        apply_to_all_elution_positives: bool = False,
+        target_sources: Sequence[str] = (),
+    ) -> None:
+        if k_uniform < 0 or k_same_protein < 0 or (k_uniform + k_same_protein) <= 0:
+            raise ValueError("k_uniform and k_same_protein must be >= 0 with positive sum")
+        c2_core_f = float(class2_core_fraction)
+        c2_parent_f = float(class2_parent_length_fraction)
+        if not (0.0 <= c2_core_f <= 1.0) or not (0.0 <= c2_parent_f <= 1.0):
+            raise ValueError(
+                "class2_core_fraction and class2_parent_length_fraction must be in [0, 1]"
+            )
+        if c2_core_f + c2_parent_f > 1.0 + 1e-9:
+            raise ValueError("class2_core_fraction + class2_parent_length_fraction must be <= 1.0")
+        self.k_uniform = int(k_uniform)
+        self.k_same_protein = int(k_same_protein)
+        self.class1_lengths = tuple(int(x) for x in class1_lengths)
+        self.class2_lengths = tuple(int(x) for x in class2_lengths)
+        self.class2_core_lengths = tuple(int(x) for x in class2_core_lengths)
+        if c2_core_f > 0.0 and not self.class2_core_lengths:
+            raise ValueError("class2_core_lengths must be non-empty when class2_core_fraction > 0")
+        self.class2_core_fraction = c2_core_f
+        self.class2_parent_length_fraction = c2_parent_f
+        self.flank_len = int(flank_len)
+        self.apply_to_all_elution_positives = bool(apply_to_all_elution_positives)
+        self.target_sources = frozenset(str(s) for s in target_sources)
+
+        if proteome_parquet is not None:
+            self.by_pid, self.by_proteome, self.default_proteome = _load_proteome_parquet(
+                proteome_parquet
+            )
+        elif proteins_by_id is not None:
+            clean_map = {str(k): _clean_protein(str(v)) for k, v in proteins_by_id.items()}
+            self.by_pid = {k: v for k, v in clean_map.items() if v}
+            if not self.by_pid:
+                raise ValueError("proteins_by_id contains no valid canonical sequences")
+            self.default_proteome = "default"
+            self.by_proteome = {"default": list(self.by_pid.items())}
+        else:
+            raise ValueError("either proteome_parquet or proteins_by_id must be provided")
+
+        file_il, file_k8 = _load_excluded_keys(excluded_il_keys_path)
+        self.excluded_il_keys = frozenset(file_il | set(excluded_il_keys))
+        self.excluded_kmers8 = frozenset(file_k8 | set(excluded_kmers8))
+        self.counts: Counter[str] = Counter()
+        self._decoy_seq_counter = 0
+
+    def _is_forbidden(self, peptide: str) -> bool:
+        if _il_key(peptide) in self.excluded_il_keys:
+            return True
+        if self.excluded_kmers8 and len(peptide) >= 8:
+            for i in range(len(peptide) - 7):
+                if peptide[i : i + 8] in self.excluded_kmers8:
+                    return True
+        return False
+
+    def _slice_with_flanks(
+        self, seq: str, start: int, length: int
+    ) -> tuple[str, str, str, bool, bool]:
+        end = start + length
+        pep = seq[start:end]
+        sn = seq[max(0, start - self.flank_len) : start]
+        sc = seq[end : min(len(seq), end + self.flank_len)]
+        return pep, sn, sc, (start == 0), (end == len(seq))
+
+    def _sample_from_protein(
+        self,
+        seq: str,
+        length: int,
+        rng: random.Random,
+        *,
+        avoid_peptide: str = "",
+        max_tries: int = 16,
+    ) -> tuple[str, str, str, bool, bool] | None:
+        max_start = len(seq) - length
+        if max_start < 0:
+            return None
+        avoid_il = _il_key(avoid_peptide) if avoid_peptide else ""
+        for _ in range(max_tries):
+            start = rng.randint(0, max_start)
+            pep = seq[start : start + length]
+            if avoid_il and _il_key(pep) == avoid_il:
+                continue
+            if self._is_forbidden(pep):
+                continue
+            return self._slice_with_flanks(seq, start, length)
+        return None
+
+    def _sample_uniform_proteome(
+        self,
+        proteome_key: str,
+        lengths: tuple[int, ...],
+        rng: random.Random,
+        *,
+        avoid_peptide: str = "",
+        max_tries: int = 32,
+    ) -> tuple[str, str, str, str, bool, bool] | None:
+        pool = self.by_proteome.get(proteome_key) or self.by_proteome[self.default_proteome]
+        n_pool = len(pool)
+        n_len = len(lengths)
+        rand_f = rng.random
+        length = lengths[int(rand_f() * n_len)]
+        for _ in range(max_tries):
+            pid, seq = pool[int(rand_f() * n_pool)]
+            if len(seq) < length:
+                continue
+            got = self._sample_from_protein(
+                seq, length, rng, avoid_peptide=avoid_peptide, max_tries=4
+            )
+            if got is not None:
+                pep, sn, sc, nt, ct = got
+                return pid, pep, sn, sc, nt, ct
+        return None
+
+    def _row_needs_decoys(self, row: Observation) -> bool:
+        if row.endpoint not in (
+            "elution_observation",
+            "elution_processing_observation",
+            "untyped_mhc_ms_observation",
+        ):
+            return False
+        if row.value is None or float(row.value) < 0.5:
+            return False
+        if row.provenance.get("requires_on_the_fly_decoys") is True:
+            return True
+        if self.target_sources and row.source in self.target_sources:
+            return True
+        return self.apply_to_all_elution_positives
+
+    def _row_mhc_class(self, row: Observation) -> str:
+        for m in row.mhc:
+            cls = m.class_override or m.mhc_class
+            if cls in ("I", "II"):
+                return cls
+        pcls = row.provenance.get("processing_mhc_class")
+        if pcls in ("I", "II"):
+            return str(pcls)
+        return "I" if len(row.peptide) <= 14 else "II"
+
+    def _resolve_proteome_key(self, row: Observation) -> str:
+        pk = row.provenance.get("proteome_id")
+        if isinstance(pk, str) and pk in self.by_proteome:
+            return pk
+        return self.default_proteome
+
+    def _make_decoy_obs(
+        self,
+        parent: Observation,
+        *,
+        peptide: str,
+        source_n: str,
+        source_c: str,
+        n_terminus: bool,
+        c_terminus: bool,
+        protein_id: str,
+        method: str,
+        mhc_class: str,
+    ) -> Observation:
+        self._decoy_seq_counter += 1
+        seq_id = self._decoy_seq_counter
+        # Direct shallow clone avoids dataclasses.replace() reflection (~18x faster in tight loops)
+        p_ctx = parent.context
+        ctx = object.__new__(type(p_ctx))
+        ctx_d = p_ctx.__dict__.copy()
+        ctx_d["source_n"] = source_n
+        ctx_d["source_c"] = source_c
+        ctx_d["n_terminus"] = n_terminus
+        ctx_d["c_terminus"] = c_terminus
+        ctx.__dict__.update(ctx_d)
+
+        prov = parent.provenance.copy()
+        prov["background_method"] = method
+        prov["parent_observation_id"] = parent.observation_id
+        prov["source_protein"] = protein_id
+        prov["requires_on_the_fly_decoys"] = False
+        prov["measurement_lineage"] = {
+            "namespace": f"{parent.source}:otf_decoy",
+            "measurement_id": f"{parent.observation_id}:neg:{seq_id}",
+        }
+        self.counts[method] += 1
+        self.counts[f"class_{mhc_class}"] += 1
+
+        obs = object.__new__(type(parent))
+        obs_d = parent.__dict__.copy()
+        obs_d["observation_id"] = f"{parent.observation_id}:otf:{seq_id}"
+        obs_d["peptide"] = peptide
+        obs_d["value"] = 0.0
+        obs_d["qualifier"] = "="
+        obs_d["context"] = ctx
+        obs_d["provenance"] = prov
+        obs.__dict__.update(obs_d)
+        return obs
+
+    def augment_batch(self, rows: Sequence[Observation], rng: random.Random) -> list[Observation]:
+        out: list[Observation] = list(rows)
+        for row in rows:
+            if not self._row_needs_decoys(row):
+                continue
+            mhc_class = self._row_mhc_class(row)
+            lengths = self.class1_lengths if mhc_class == "I" else self.class2_lengths
+            prot_key = self._resolve_proteome_key(row)
+            parent_pid = str(
+                row.provenance.get("source_protein") or row.provenance.get("protein_id") or ""
+            )
+            parent_seq = self.by_pid.get(parent_pid) or (
+                self.by_pid.get(parent_pid.split(".", 1)[0]) if "." in parent_pid else None
+            )
+
+            # 1. Same-protein disjoint decoys (matched length to parent positive to isolate
+            #    binding + cleavage from protein abundance; fallback to uniform-length proteome)
+            n_same_done = 0
+            if self.k_same_protein > 0 and parent_seq is not None:
+                p_len = len(row.peptide)
+                for _ in range(self.k_same_protein):
+                    got = self._sample_from_protein(
+                        parent_seq, p_len, rng, avoid_peptide=row.peptide
+                    )
+                    if got is not None:
+                        pep, sn, sc, nt, ct = got
+                        out.append(
+                            self._make_decoy_obs(
+                                row,
+                                peptide=pep,
+                                source_n=sn,
+                                source_c=sc,
+                                n_terminus=nt,
+                                c_terminus=ct,
+                                protein_id=parent_pid,
+                                method="whole_protein_disjoint",
+                                mhc_class=mhc_class,
+                            )
+                        )
+                        n_same_done += 1
+
+            # 2. Proteome decoys (8-15 Class I; Class II splits across core 13-19, parent-length,
+            #    and broad uniform 11-30 when configured) + same-protein fallback count.
+            n_unif_needed = self.k_uniform + (self.k_same_protein - n_same_done)
+            p_len = len(row.peptide)
+            for _ in range(n_unif_needed):
+                sample_lengths = lengths
+                decoy_method = "uniform_length_proteome"
+                if mhc_class == "II" and (
+                    self.class2_core_fraction > 0.0 or self.class2_parent_length_fraction > 0.0
+                ):
+                    u_draw = rng.random()
+                    if u_draw < self.class2_parent_length_fraction and p_len > 0:
+                        sample_lengths = (p_len,)
+                        decoy_method = "parent_length_proteome"
+                    elif u_draw < self.class2_parent_length_fraction + self.class2_core_fraction:
+                        sample_lengths = self.class2_core_lengths
+                        decoy_method = "core_length_proteome"
+                got_u = self._sample_uniform_proteome(
+                    prot_key, sample_lengths, rng, avoid_peptide=row.peptide
+                )
+                if got_u is not None:
+                    pid, pep, sn, sc, nt, ct = got_u
+                    out.append(
+                        self._make_decoy_obs(
+                            row,
+                            peptide=pep,
+                            source_n=sn,
+                            source_c=sc,
+                            n_terminus=nt,
+                            c_terminus=ct,
+                            protein_id=pid,
+                            method=decoy_method,
+                            mhc_class=mhc_class,
+                        )
+                    )
+        return out

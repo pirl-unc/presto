@@ -315,6 +315,17 @@ def test_evaluation_preserves_track_panels_and_ordinal_metrics():
     assert set(metrics["tcell_response"]["by_tcell_track"]) == {ACTIVATION.key}
 
 
+def test_evaluation_handles_zero_ordinal_loss_weight():
+    cfg = replace(config(), tcell_ordinal_loss_weight=0.0)
+    model = Presto(cfg).eval()
+    rows = [row(ACTIVATION, intensity=0), row(ACTIVATION, intensity=2)]
+    metrics, records = evaluate(model, rows, [0, 1], {})
+    assert len(records) == 2
+    ordinal = metrics["tcell_response"]["conditional_intensity"]
+    assert ordinal["n"] == 2
+    assert ordinal["loss"] >= 0.0
+
+
 def test_empty_configuration_has_no_tcell_state_or_serialized_contract_delta():
     model = Presto(PrestoConfig(d_model=16, n_layers=1, n_heads=2, d_ff=32))
     assert not hasattr(model, "tcell_assay_layer")

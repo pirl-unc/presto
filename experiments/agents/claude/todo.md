@@ -1,3 +1,8 @@
 # Claude Experiment TODO
 
 Use this file for coarse-grained, agent-specific experimental backlog items.
+
+- [ ] **pirl-unc/presto#165**: Replace hand-coded `_CANONICAL_CONTACT_SPECS` in `models/imgt_groove.py` with `mhcseqs.IMGT_PAN_CLASS_POCKET_SLOTS` (fixes 9 missing NetMHCpan/NetMHCIIpan pocket contacts) — implemented locally on branch `presto-omni-imgt-pocket-slots-165` (`a0e615c2`, PR `#166`); verify & merge to `main` to close `#165`.
+- [x] **Presto v4.8 closeout**: All 3 `H100!` arms (`A1`, `A2`, `A3`) collected, `v4.8-Ens3` evaluated (`Cls I 1:99 = 0.5314`, `Cls I 1:999 = 0.2116 A3 / 0.1946 Ens3`, `Cls II 1:99 = 0.3833 A2`, `Cls II 1:999 = 0.2250 Ens3`, `IC50 I = 0.8053`, `RM I/II = 0.7545/0.6663`), closed out in `README.md` + `experiments/experiment_log.md`.
+- [x] **Presto v4.9 complete & closed out** (`2026-12-06_1435_antigravity_presto-v49-maxdata-bio-priors-topology`): 4 parallel `H100!` arms (`B1`–`B4`, `3.5k × bs=192`, `1:12` OTF, 50/50 Class II `13–19`-mer decoys, max-data `hitlist 2.81.0` + `netmhcstabpan`) + `v4.9-Ens3_nonlin` (`Cls I 1:99 = 0.5367`, `Cls II 1:999 = 0.2500` beating NetMHCIIpan 4.3 `0.2417`, `IC50 I = 0.8116`, `half_life = 0.5622`) + `v4.9-Ens4_all` (`Cls II 1:999 = 0.2667`, `IC50 II RMSE = 0.7446`). Verified `grooves_on_same_chain` (`B2 > B1`) and `#186 monotone_calibrated` (`B3` deep-tail & calibration regularizer).
+- [ ] **Presto v4.10**: Default `groove_topology_embedding=True`, consume `hitlist 2.80.0` Wave 3 `specimen_lineage` (`81.52%`) + optional `bulk_proteomics.parquet`, target Class I `1:999` (`0.1938` → `>0.2321`) & Class II `1:99` (`0.4083` → `>0.4333`) via hard-negative mining / `bs=256` grad-accum, and strictly sign-constrain `B2M` KO & `IFNG` yield vs selectivity in `APCState`.

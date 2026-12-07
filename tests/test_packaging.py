@@ -142,10 +142,10 @@ def test_pytest_uses_importlib_mode(pytestconfig):
 @pytest.mark.parametrize(
     "module",
     [
-        "presto.legacy.scripts.distributional_ba",
-        "presto.legacy.scripts.distributional_ba.heads",
+        "presto.models.defaults",
+        "presto.data.corpus_builder",
     ],
 )
 def test_the_previously_missing_packages_import(module):
-    """Named explicitly: these are the two that had drifted out."""
+    """Named explicitly: canonical modern subpackages must import cleanly."""
     __import__(module)

@@ -33,10 +33,20 @@ CONTROL_DEFAULTS = {
     "apc_contrast_training": None,
     "allele_swap_training": None,
     "allele_diff_training": None,
+    "synthetic_negative_training": None,
+    "on_the_fly_elution_decoys": None,
     "tcell_ranking_weight": 0.0,
+    "tcr_raw_l2_weight": 0.0,
+    "tcell_track_bias_l2_weight": 0.0,
+    "tcell_tcr_drop_prob": 0.0,
+    "tcell_coreceptor_swap_prob": 0.0,
+    "crystal_register_loss_weight": 0.0,
     "amp_bfloat16": False,
     "elution_pmhc_residual_l2_weight": 0.0,
     "ms_response_elution_l2_weight": 0.0,
+    "ms_elution_delta_l2_weight": 0.0,
+    "processing_bulk_decorr_weight": 0.0,
+    "flank_dropout_prob": 0.0,
     "cell_batching": None,
     "selection_metric": "validation_loss",
     "selection_spearman_endpoints": [],
@@ -92,11 +102,72 @@ def validate_controls(training, config, balance_by):
     for reg_key in (
         "elution_pmhc_residual_l2_weight",
         "ms_response_elution_l2_weight",
+        "ms_elution_delta_l2_weight",
+        "processing_bulk_decorr_weight",
         "tcell_ranking_weight",
+        "tcr_raw_l2_weight",
+        "tcell_track_bias_l2_weight",
     ):
         val = control(training, reg_key)
         if not _number(val) or val < 0:
             raise ValueError(f"{reg_key} must be nonnegative finite")
+    swap_prob = control(training, "tcell_coreceptor_swap_prob")
+    if not _number(swap_prob) or not 0 <= swap_prob <= 1:
+        raise ValueError("tcell_coreceptor_swap_prob must be in [0, 1]")
+    if swap_prob and not config.tcell_class_coreceptor:
+        raise ValueError("coreceptor augmentation requires tcell_class_coreceptor")
+    synth_neg = control(training, "synthetic_negative_training")
+    if synth_neg is not None:
+        _check_options(
+            synth_neg,
+            {"avg_fraction", "schedule", "include_tier2_ko", "include_invariance"},
+            "synthetic_negative_training",
+        )
+        avg_f = synth_neg.get("avg_fraction")
+        if not _number(avg_f) or not (0.0 < avg_f <= 1.0):
+            raise ValueError("synthetic_negative_training avg_fraction must be in (0, 1]")
+        sched = synth_neg.get("schedule", "cosine_decay")
+        if sched not in ("cosine_decay", "constant"):
+            raise ValueError(
+                "synthetic_negative_training schedule must be 'cosine_decay' or 'constant'"
+            )
+        for flag_k in ("include_tier2_ko", "include_invariance"):
+            if flag_k in synth_neg and type(synth_neg[flag_k]) is not bool:
+                raise ValueError(f"synthetic_negative_training {flag_k} must be boolean")
+    otf_decoys = control(training, "on_the_fly_elution_decoys")
+    if otf_decoys is not None:
+        _check_options(
+            otf_decoys,
+            {
+                "proteome_parquet",
+                "excluded_il_keys_path",
+                "k_uniform",
+                "k_same_protein",
+                "class1_lengths",
+                "class2_lengths",
+                "class2_core_lengths",
+                "class2_core_fraction",
+                "class2_parent_length_fraction",
+                "flank_len",
+                "apply_to_all_elution_positives",
+                "target_sources",
+            },
+            "on_the_fly_elution_decoys",
+        )
+        if not isinstance(otf_decoys.get("proteome_parquet"), str) or not otf_decoys.get(
+            "proteome_parquet"
+        ):
+            raise ValueError("on_the_fly_elution_decoys requires non-empty proteome_parquet path")
+        ku = int(otf_decoys.get("k_uniform", 4))
+        ks = int(otf_decoys.get("k_same_protein", 2))
+        if ku < 0 or ks < 0 or (ku + ks) <= 0:
+            raise ValueError(
+                "on_the_fly_elution_decoys requires k_uniform >= 0, k_same_protein >= 0, sum > 0"
+            )
+    for prob_key in ("flank_dropout_prob", "tcell_tcr_drop_prob"):
+        pval = control(training, prob_key)
+        if not _number(pval) or not (0.0 <= pval < 1.0):
+            raise ValueError(f"{prob_key} must be in [0, 1)")
     allele_swap = control(training, "allele_swap_training")
     if allele_swap is not None:
         _check_options(
@@ -523,10 +594,13 @@ def tcell_ranking_loss(rows, outputs):
 
     Scores `output.components["tcell_recognition"]` when staged (track-free biological
     immunogenicity) or `output.value` otherwise, contrasting positive (`1.0`) vs negative
-    (`0.0`) rows within each `(mhc_class, track_family)` group (and within-study when present).
+    (`0.0`) rows within each `(mhc_class, study)`, `(mhc_class, track_family)`, and global
+    `(mhc_class,)` group (so foreign-vs-self peptides across studies supervise thymic
+    central tolerance cleanly without track bias).
     """
     by_family = defaultdict(list)
     by_study = defaultdict(list)
+    by_class = defaultdict(list)
     for row, output in zip(rows, outputs, strict=True):
         if row.endpoint != "tcell_response" or row.value is None:
             continue
@@ -538,12 +612,13 @@ def tcell_ranking_loss(rows, outputs):
             continue
         fam = row.tcell_track.family if row.tcell_track is not None else "default"
         by_family[(mhc_cls, fam)].append((float(row.value), score))
+        by_class[mhc_cls].append((float(row.value), score))
         study = study_of(row.provenance)
         if study is not None:
             by_study[(mhc_cls, str(study))].append((float(row.value), score))
 
     losses = []
-    for bucket in (*by_study.values(), *by_family.values()):
+    for bucket in (*by_study.values(), *by_family.values(), *by_class.values()):
         pos = [sc for y, sc in bucket if y == 1.0]
         neg = [sc for y, sc in bucket if y == 0.0]
         if not pos or not neg:

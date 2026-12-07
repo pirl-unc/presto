@@ -15,12 +15,18 @@ def staged_elution_parameters(model):
                 "elution_pathway.",
                 "elution_junction.",
                 "elution_shared.",
+                "elution_flank_cnn.",
                 "elution_pmhc_mlp.",
+                "elution_pocket_bilinear.",
                 "elution_mhc_abundance_",
+                "qual_binding_allele_offset.",
                 "elution_binding_",
                 "groove_segment.",
+                "groove_topology_emb.",
+                "pmhc_topology_emb.",
                 "imgt_slot_embedding.",
                 "imgt_pocket_cross.",
+                "imgt_pocket_allele_encoder.",
                 "direct_pocket_bilinear.",
                 "groove_self_attn.",
                 "groove_self_norm.",
@@ -52,7 +58,17 @@ def staged_elution_parameters(model):
             "elution_stability_weight",
             "elution_stability_class_weight",
         )
-        or (model.elution_stability and name.startswith("heads.half_life."))
+        or (
+            model.elution_stability
+            and name.startswith(
+                (
+                    "heads.half_life.",
+                    "stability_pocket_bilinear.",
+                    "stability_dg_coupling.",
+                    "stability_class_offset.",
+                )
+            )
+        )
     }
     if hasattr(model, "register_score"):
         names.update(n for n in dict(model.named_parameters()) if n.startswith("register_score."))
@@ -62,6 +78,9 @@ def staged_elution_parameters(model):
 
 def parameter_dependencies(model, target):
     """Conservative full input-domain dependency set, not only a scalar head."""
+    cache = getattr(model, "_param_dep_cache", None)
+    if cache is not None and target in cache:
+        return set(cache[target])
     parameters = dict(model.named_parameters())
     prefixes = {"encoder."}
     exact = set()
@@ -70,8 +89,11 @@ def parameter_dependencies(model, target):
         prefixes.update(
             (
                 "groove_segment.",
+                "groove_topology_emb.",
+                "pmhc_topology_emb.",
                 "imgt_slot_embedding.",
                 "imgt_pocket_cross.",
+                "imgt_pocket_allele_encoder.",
                 "direct_pocket_bilinear.",
                 "groove_self_attn.",
                 "groove_self_norm.",
@@ -109,7 +131,11 @@ def parameter_dependencies(model, target):
     def component(part, domain=None):
         if domain is None:
             name = "ms_score" if part == "ms_response" else f"{part}_score"
-            staged = part == "cellular" and getattr(model, "staged_elution", False)
+            staged = (
+                (part == "cellular" and getattr(model, "staged_elution", False))
+                or (part == "processing" and hasattr(model, "elution_processing"))
+                or (part == "untyped_mhc_nuisance" and hasattr(model, "untyped_mhc_nuisance"))
+            )
             if not staged and not hasattr(model, name):
                 raise ValueError(f"component is not allocated: {part}")
             if not staged:
@@ -120,8 +146,34 @@ def parameter_dependencies(model, target):
             prefixes.add(f"quantity_scores.{domain}.{part}.")
         if part == "ms_response":
             prefixes.add("ms_fusion.")
+            if getattr(model.config, "ms_elution_alkylation_delta", False):
+                if target in (
+                    "elution_observation",
+                    "elution_processing_observation",
+                    "untyped_mhc_ms_observation",
+                ):
+                    prefixes.add("ms_elution_alkylation.")
+                else:
+                    prefixes.add("ms_elution_alkylation.biophys.")
+            if getattr(model.config, "ms_assay_layer", False):
+                prefixes.add("ms_assay.")
+            if getattr(model.config, "elution_transmission_gating", False):
+                prefixes.update(("elution_ms_gate_", "elution_proc_gate_"))
         elif part == "digest":
-            prefixes.add("digest_fusion.")
+            if getattr(model.config, "bulk_digest_boundary_only", False):
+                prefixes.add("boundary_digest.")
+            else:
+                prefixes.add("digest_fusion.")
+        elif part == "processing":
+            prefixes.add("elution_processing.")
+            if getattr(model.config, "elution_junction_processing", False):
+                prefixes.add("elution_junction.")
+            if getattr(model.config, "elution_shared_processing", False):
+                prefixes.add("elution_shared.")
+            if getattr(model.config, "elution_flank_cnn_w12", False):
+                prefixes.add("elution_flank_cnn.")
+        elif part == "untyped_mhc_nuisance":
+            prefixes.add("untyped_mhc_nuisance.")
         elif part == "cellular":
             pmhc(contextual=True)
             if getattr(model, "staged_elution", False):
@@ -162,6 +214,15 @@ def parameter_dependencies(model, target):
                         exact.add(f"assay_class_offset.{cls_key}")
         else:
             prefixes.add(f"heads.{target}.")
+            if target == "half_life" and getattr(model.config, "stability_pocket_bilinear", False):
+                prefixes.update(
+                    (
+                        "stability_pocket_bilinear.",
+                        "stability_dg_coupling.",
+                        "stability_class_offset.",
+                        "stability_method_offset.",
+                    )
+                )
     elif target.startswith("component:"):
         parts = target.split(":")
         if len(parts) not in (2, 3):
@@ -169,9 +230,15 @@ def parameter_dependencies(model, target):
         component(parts[1], parts[2] if len(parts) == 3 else None)
     else:
         raise ValueError(f"unknown dependency target: {target}")
-    return exact | {
-        name for name in parameters if any(name.startswith(prefix) for prefix in prefixes)
-    }
+    result = frozenset(
+        exact | {name for name in parameters if any(name.startswith(prefix) for prefix in prefixes)}
+    )
+    cache = getattr(model, "_param_dep_cache", None)
+    if cache is None:
+        cache = {}
+        model._param_dep_cache = cache
+    cache[target] = result
+    return set(result)
 
 
 def frozen_output(model, target):

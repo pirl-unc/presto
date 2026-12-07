@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from .cuda_prefetch import CudaBatchPrefetcher, prepared_batch_context
 import contextlib
 from dataclasses import asdict
 import json
@@ -351,7 +352,37 @@ def preflight(index: ObservationIndex):
     assay_track_counts = Counter()
     tcell_track_counts = Counter()
     tcell_intensity_levels = defaultdict(set)
-    for row in index:
+    # Fast strided preflight for giant binary training shards in diagnostic mode:
+    # ALWAYS inspect 100% of quantitative endpoints (for exact TargetScaleFitter),
+    # 100% of validation/test/identity rows, and up to 16,384 evenly-strided rows
+    # per large binary training (source, endpoint) shard.
+    fast_binary_preflight = training["coverage_policy"] == "diagnostic" and len(index) > 50_000
+    if fast_binary_preflight:
+        by_bin_bucket: dict[tuple[str, str], list[int]] = defaultdict(list)
+        scan_indices: list[int] = []
+        for idx_i in range(len(index)):
+            meta = index.metadata(idx_i)
+            if meta.split == "train" and meta.endpoint in (
+                "elution_observation",
+                "elution_processing_observation",
+                "untyped_mhc_ms_observation",
+                "qualitative_binding",
+            ):
+                by_bin_bucket[(meta.source, meta.endpoint)].append(idx_i)
+            else:
+                scan_indices.append(idx_i)
+        max_per_bin = 16384
+        for idxs in by_bin_bucket.values():
+            if len(idxs) <= max_per_bin:
+                scan_indices.extend(idxs)
+            else:
+                step = len(idxs) / max_per_bin
+                scan_indices.extend(idxs[int(k * step)] for k in range(max_per_bin))
+        scan_indices.sort()
+        row_iter = (index[idx_i] for idx_i in scan_indices)
+    else:
+        row_iter = iter(index)
+    for row in row_iter:
         if "processing_pair_positive_id" in row.provenance:
             if row.split != "train" or control(training, "processing_pair_training") is None:
                 raise ValueError(
@@ -550,7 +581,10 @@ def preflight(index: ObservationIndex):
         raise ValueError("class_study_mean requires every configured MHC class")
     if training["selection_reduction"] == "study_mean" and not validation_assay:
         raise ValueError("study_mean selection requires trainable assay validation outcomes")
-    scales = {**inherited_scales, **scale_fitter.finish()}
+    scales = {
+        **inherited_scales,
+        **scale_fitter.finish(allow_degenerate=training["coverage_policy"] == "diagnostic"),
+    }
     for track in config.assay_tracks:
         if not assay_track_counts[track.key] and not frozen_output(validator, track.endpoint):
             raise ValueError(f"declared assay track has no training observations: {track.key}")
@@ -610,7 +644,7 @@ def preflight(index: ObservationIndex):
         ):
             raise ValueError(f"component effect lacks contrasted training states: {name}")
     missing_cells = set(config.cell_types) - cell_types
-    if missing_cells and not context_frozen:
+    if missing_cells and not context_frozen and not fast_binary_preflight:
         raise ValueError(f"cell types have no observed training labels: {sorted(missing_cells)}")
     for name, scale in config.ordinal_scales.items():
         missing = set(scale.levels) - ordinal_levels[name]
@@ -619,8 +653,10 @@ def preflight(index: ObservationIndex):
     for name in config.cytokines:
         required = {"present", "absent"} if require_contrasts else set()
         if (
-            not required <= cytokine_states[name] or not cytokine_states[name] - {"unknown"}
-        ) and not context_frozen:
+            (not required <= cytokine_states[name] or not cytokine_states[name] - {"unknown"})
+            and not context_frozen
+            and not fast_binary_preflight
+        ):
             raise ValueError(f"cytokine effect lacks present/absent training contrast: {name}")
     for family, configured in (
         ("pathway", config.processing_pathways),
@@ -629,9 +665,13 @@ def preflight(index: ObservationIndex):
         for name in configured:
             required = {"present", "absent"} if require_contrasts else set()
             if (
-                not required <= assertion_states[family][name]
-                or not assertion_states[family][name] - {"unknown"}
-            ) and not context_frozen:
+                (
+                    not required <= assertion_states[family][name]
+                    or not assertion_states[family][name] - {"unknown"}
+                )
+                and not context_frozen
+                and not fast_binary_preflight
+            ):
                 raise ValueError(f"{family} lacks present/absent training contrast: {name}")
     for suffix, names in (
         ("dose", config.cytokine_dose_units),
@@ -668,7 +708,11 @@ def preflight(index: ObservationIndex):
         ):
             raise ValueError(f"preparation feature lacks varied training values: {name}")
     pruning = []
-    if validator.has_pmhc and "pmhc_fusion.0.weight" not in validator.frozen_parameters:
+    if (
+        validator.has_pmhc
+        and "pmhc_fusion.0.weight" not in validator.frozen_parameters
+        and training["coverage_policy"] != "diagnostic"
+    ):
         if set(config.mhc_classes) - assay_classes:
             raise ValueError("declared MHC branch has no admitted assay training support")
     if training["test_policy"] == "evaluate_selected_once" and not validation_trainable:
@@ -882,10 +926,12 @@ def _accumulate_coverage(total, step):
         record["max_gradient_norm"] = max(record["max_gradient_norm"], evidence["gradient_norm"])
 
 
-def fit_index(index, output_dir, *, device="cpu", resume=False):
+def fit_index(index, output_dir, *, device="cpu", resume=False, on_checkpoint=None):
     """Library training core; launchers must register experiments before calling."""
     with run_lock(output_dir):
-        return _fit_index(index, output_dir, device=device, resume=resume)
+        return _fit_index(
+            index, output_dir, device=device, resume=resume, on_checkpoint=on_checkpoint
+        )
 
 
 def trainable_indices(index, model):
@@ -912,7 +958,7 @@ def _record_host(output_dir, host, drift):
         stream.write(json.dumps(entry, sort_keys=True) + "\n")
 
 
-def _fit_index(index, output_dir, *, device, resume):
+def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
     config, training, scales, admission = preflight(index)
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -974,51 +1020,116 @@ def _fit_index(index, output_dir, *, device, resume):
         )
     new_lr_scale = control(training, "new_module_lr_scale")
     if new_lr_scale is not None:
+        thymic_prefixes = ("tcell_staged_head.thymic_theta_raw.",)
+        tcell_scalar_prefixes = (
+            "tcell_staged_head.class_biases.",
+            "tcell_staged_head.bind_weight_raw.",
+            "tcell_staged_head.stab_weight_raw.",
+            "tcell_staged_head.elut_weight_raw.",
+            "apm_state.tpm_mono_raw",
+            "stability_dg_coupling.",
+            "stability_class_offset.",
+            "stability_method_offset.",
+            "assay_layer.scale_factors.",
+            "assay_layer.bias_factors.",
+            "elution_proc_gate_",
+            "elution_ms_gate_",
+        )
+        flank_prefixes = ("elution_flank_cnn.",)
+        abundance_prefixes = ("elution_mhc_abundance_", "qual_binding_allele_offset.")
         fast_prefixes = (
             "elution_shared.",
             "elution_junction.",
             "elution_pmhc_mlp.",
+            "elution_pocket_bilinear.",
+            "stability_pocket_bilinear.",
             "elution_binding_",
             "heads.half_life.",
             "offsets.half_life.",
             "elution_stability_weight",
             "elution_stability_class_weight",
             "groove_segment.",
+            "groove_topology_emb.",
+            "pmhc_topology_emb.",
             "imgt_slot_embedding.",
             "imgt_pocket_cross.",
             "direct_pocket_bilinear.",
-            "elution_mhc_abundance_",
             "assay_class_offset.",
             "tcell_staged_head.tcr_norm_ii.",
             "tcell_staged_head.tcr_mlp_ii.",
+            "imgt_pocket_allele_encoder.",
+            "ms_elution_alkylation.",
+            "ms_assay.",
+            "assay_layer.allele_method_weights.",
+            "assay_layer.pep_artifact_weights.",
+            "boundary_digest.",
             "interaction_anchor_proj.",
             "interaction_anchor_norm.",
         )
         mid_prefixes = ("apm_state.", "elution_processing.", "tcell_staged_head.")
-        backbone_params, mid_params, fast_params = [], [], []
+        (
+            backbone_params,
+            mid_params,
+            fast_params,
+            abundance_params,
+            flank_params,
+            tcell_scalar_params,
+            thymic_params,
+        ) = ([], [], [], [], [], [], [])
         for name, parameter in model.named_parameters():
             if not parameter.requires_grad:
                 continue
-            if name.startswith(fast_prefixes):
+            if name.startswith(thymic_prefixes):
+                thymic_params.append(parameter)
+            elif name.startswith(tcell_scalar_prefixes):
+                tcell_scalar_params.append(parameter)
+            elif name.startswith(flank_prefixes):
+                flank_params.append(parameter)
+            elif name.startswith(abundance_prefixes):
+                abundance_params.append(parameter)
+            elif name.startswith(fast_prefixes):
                 fast_params.append(parameter)
             elif name.startswith(mid_prefixes):
                 mid_params.append(parameter)
             else:
                 backbone_params.append(parameter)
+        base_wd = float(training["weight_decay"])
         mid_scale = math.sqrt(float(new_lr_scale))
+        fast_scale = float(new_lr_scale)
+        abundance_scale = max(fast_scale, 25.0)
+        flank_scale = max(fast_scale, 35.0)
+        tcell_scalar_scale = max(fast_scale, 40.0)
+        thymic_scale = max(fast_scale, 150.0)
+        # Normalize decoupled AdamW weight_decay by lr scale (wd = base_wd / scale) so
+        # boosted sparse-batch heads get identical physical decay (lr * wd) to the backbone
+        # instead of 8x-35x weight-decay suppression.
         param_groups = [
-            {"params": group_params, "lr": training["learning_rate"] * scale, "lr_scale": scale}
-            for group_params, scale in (
-                (backbone_params, 1.0),
-                (mid_params, mid_scale),
-                (fast_params, float(new_lr_scale)),
+            {
+                "params": group_params,
+                "lr": training["learning_rate"] * scale,
+                "lr_scale": scale,
+                "weight_decay": wd,
+            }
+            for group_params, scale, wd in (
+                (backbone_params, 1.0, base_wd),
+                (mid_params, mid_scale, base_wd / mid_scale),
+                (fast_params, fast_scale, base_wd / fast_scale),
+                (abundance_params, abundance_scale, base_wd / abundance_scale),
+                (flank_params, flank_scale, base_wd / flank_scale),
+                (tcell_scalar_params, tcell_scalar_scale, 0.0),
+                (thymic_params, thymic_scale, 0.0),
             )
             if group_params
         ]
-        optimizer = torch.optim.AdamW(param_groups, weight_decay=training["weight_decay"])
+        use_fused_adam = str(device).startswith("cuda") and torch.cuda.is_available()
+        optimizer = torch.optim.AdamW(param_groups, fused=use_fused_adam)
     else:
+        use_fused_adam = str(device).startswith("cuda") and torch.cuda.is_available()
         optimizer = torch.optim.AdamW(
-            trainable, lr=training["learning_rate"], weight_decay=training["weight_decay"]
+            trainable,
+            lr=training["learning_rate"],
+            weight_decay=training["weight_decay"],
+            fused=use_fused_adam,
         )
     if saved is not None:
         if saved["optimizer_names"] != optimizer_names(model, optimizer):
@@ -1076,6 +1187,75 @@ def _fit_index(index, output_dir, *, device, resume):
             max_pairs_per_group=int(allele_diff_options.get("max_pairs_per_group", 12)),
         )
         logging.info("allele_diff_pool initialized: %s", allele_diff_pool.counts)
+    synth_neg_options = control(training, "synthetic_negative_training")
+    synth_neg_layerer = None
+    if synth_neg_options is not None:
+        from .synthetic_negatives import SyntheticNegativeLayerer
+
+        pool_stride = max(1, len(trainable_assays) // 8192)
+        pool_seed_rows = [index[i] for i in trainable_assays[::pool_stride]]
+        synth_neg_layerer = SyntheticNegativeLayerer(
+            pool_seed_rows,
+            supported_interventions=getattr(config, "interventions", ()),
+            avg_fraction=float(synth_neg_options["avg_fraction"]),
+            schedule=str(synth_neg_options.get("schedule", "cosine_decay")),
+            include_tier2_ko=bool(synth_neg_options.get("include_tier2_ko", True)),
+            include_invariance=bool(synth_neg_options.get("include_invariance", True)),
+            seed=int(training["seed"]),
+        )
+        logging.info(
+            "synthetic_negative_layerer initialized: avg_fraction=%.3f schedule=%s "
+            "mhc_pools={I:%d, II:%d} ko_vocab=%d",
+            synth_neg_layerer.avg_fraction,
+            synth_neg_layerer.schedule,
+            len(synth_neg_layerer.mhc_pools.get("I", ())),
+            len(synth_neg_layerer.mhc_pools.get("II", ())),
+            len(synth_neg_layerer.supported_interventions),
+        )
+    otf_decoy_options = control(training, "on_the_fly_elution_decoys")
+    otf_decoy_sampler = None
+    if otf_decoy_options is not None:
+        from .on_the_fly_decoys import OnTheFlyElutionDecoySampler
+
+        otf_kwargs = {
+            "proteome_parquet": otf_decoy_options["proteome_parquet"],
+            "excluded_il_keys_path": otf_decoy_options.get("excluded_il_keys_path"),
+            "k_uniform": int(otf_decoy_options.get("k_uniform", 4)),
+            "k_same_protein": int(otf_decoy_options.get("k_same_protein", 2)),
+            "flank_len": int(otf_decoy_options.get("flank_len", 15)),
+            "apply_to_all_elution_positives": bool(
+                otf_decoy_options.get("apply_to_all_elution_positives", False)
+            ),
+            "target_sources": tuple(otf_decoy_options.get("target_sources") or ()),
+        }
+        if otf_decoy_options.get("class1_lengths"):
+            otf_kwargs["class1_lengths"] = tuple(
+                int(x) for x in otf_decoy_options["class1_lengths"]
+            )
+        if otf_decoy_options.get("class2_lengths"):
+            otf_kwargs["class2_lengths"] = tuple(
+                int(x) for x in otf_decoy_options["class2_lengths"]
+            )
+        if otf_decoy_options.get("class2_core_lengths"):
+            otf_kwargs["class2_core_lengths"] = tuple(
+                int(x) for x in otf_decoy_options["class2_core_lengths"]
+            )
+        if "class2_core_fraction" in otf_decoy_options:
+            otf_kwargs["class2_core_fraction"] = float(otf_decoy_options["class2_core_fraction"])
+        if "class2_parent_length_fraction" in otf_decoy_options:
+            otf_kwargs["class2_parent_length_fraction"] = float(
+                otf_decoy_options["class2_parent_length_fraction"]
+            )
+        otf_decoy_sampler = OnTheFlyElutionDecoySampler(**otf_kwargs)
+        logging.info(
+            "on_the_fly_elution_decoys initialized: proteomes=%d proteins=%d excluded_il=%d "
+            "k_uniform=%d k_same_protein=%d",
+            len(otf_decoy_sampler.by_proteome),
+            len(otf_decoy_sampler.by_pid),
+            len(otf_decoy_sampler.excluded_il_keys),
+            otf_decoy_sampler.k_uniform,
+            otf_decoy_sampler.k_same_protein,
+        )
     replay_indices = trainable_identity if trainable_assays else []
     if not base_indices:
         raise ValueError("no observations with a trainable supervised loss")
@@ -1155,10 +1335,11 @@ def _fit_index(index, output_dir, *, device, resume):
         extra_step_options["ranking"] = ranking
     if state_contrast is not None:
         extra_step_options["state_contrast"] = state_contrast
+    if str(device).startswith("cuda"):
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cudnn.benchmark = True
     if control(training, "amp_bfloat16"):
         extra_step_options["amp_bfloat16"] = True
-        if str(device).startswith("cuda"):
-            torch.set_float32_matmul_precision("high")
     if control(training, "grad_clip_norm") is not None:
         extra_step_options["grad_clip_norm"] = control(training, "grad_clip_norm")
     if control(training, "elution_pmhc_residual_l2_weight") > 0:
@@ -1169,9 +1350,35 @@ def _fit_index(index, output_dir, *, device, resume):
         extra_step_options["ms_response_elution_l2_weight"] = float(
             control(training, "ms_response_elution_l2_weight")
         )
+    if control(training, "ms_elution_delta_l2_weight") > 0:
+        extra_step_options["ms_elution_delta_l2_weight"] = float(
+            control(training, "ms_elution_delta_l2_weight")
+        )
+    if control(training, "processing_bulk_decorr_weight") > 0:
+        extra_step_options["processing_bulk_decorr_weight"] = float(
+            control(training, "processing_bulk_decorr_weight")
+        )
+    if control(training, "flank_dropout_prob") > 0:
+        extra_step_options["flank_dropout_prob"] = float(control(training, "flank_dropout_prob"))
     if control(training, "tcell_ranking_weight") > 0:
         extra_step_options["tcell_ranking_weight"] = float(
             control(training, "tcell_ranking_weight")
+        )
+    if control(training, "tcr_raw_l2_weight") > 0:
+        extra_step_options["tcr_raw_l2_weight"] = float(control(training, "tcr_raw_l2_weight"))
+    if control(training, "tcell_track_bias_l2_weight") > 0:
+        extra_step_options["tcell_track_bias_l2_weight"] = float(
+            control(training, "tcell_track_bias_l2_weight")
+        )
+    if control(training, "tcell_coreceptor_swap_prob") > 0:
+        extra_step_options["tcell_coreceptor_swap_prob"] = control(
+            training, "tcell_coreceptor_swap_prob"
+        )
+    if control(training, "tcell_tcr_drop_prob") > 0:
+        extra_step_options["tcell_tcr_drop_prob"] = float(control(training, "tcell_tcr_drop_prob"))
+    if control(training, "crystal_register_loss_weight") > 0:
+        extra_step_options["crystal_register_loss_weight"] = float(
+            control(training, "crystal_register_loss_weight")
         )
 
     def snapshot():
@@ -1191,6 +1398,8 @@ def _fit_index(index, output_dir, *, device, resume):
             host,
             device=device,
         )
+        if on_checkpoint is not None:
+            on_checkpoint(output_dir, int(state.get("steps", 0)), model, scales)
 
     if saved is None:
         snapshot()
@@ -1228,134 +1437,282 @@ def _fit_index(index, output_dir, *, device, resume):
                 )
         order = state["order"]
         epoch_exposures = Counter(state["epoch_exposures"])
-        while (
-            not state.get("validation_pending", False)
-            and state["position"] < len(order)
-            and (training["max_steps"] is None or state["steps"] < training["max_steps"])
-            and segment_for(schedule, state["steps"]) == state.get("segment", 0)
-        ):
-            selected = order[state["position"] : state["position"] + training["batch_size"]]
-            rows = [index[i] for i in selected]
-            identity_rows = []
-            if replay_indices:
-                for _ in range(training["identity_batch_size"]):
-                    if state["replay_position"] == len(state["replay_order"]):
-                        state["replay_order"] = list(replay_indices)
-                        identity_rng.shuffle(state["replay_order"])
-                        state["replay_position"] = 0
-                    identity_rows.append(index[state["replay_order"][state["replay_position"]]])
-                    state["replay_position"] += 1
-            if lr_schedule is not None:
-                rate = learning_rate(
-                    training["learning_rate"], lr_schedule, state["steps"], training["max_steps"]
-                )
-                for group in optimizer.param_groups:
-                    group["lr"] = rate * group.get("lr_scale", 1.0)
-            processing_pairs = (
-                pair_pool.draw(index, rng, pair_options["pairs_per_class"])
-                if pair_pool is not None
-                else ()
+        use_prefetch = (
+            pair_pool is None
+            and apc_pool is None
+            and allele_swap_pool is None
+            and allele_diff_pool is None
+            and synth_neg_layerer is None
+            and not replay_indices
+            and len(order) - state["position"] >= training["batch_size"] * 4
+        )
+        prefetch_depth = 4
+        prefetcher = (
+            CudaBatchPrefetcher(
+                config=model.config,
+                device=device,
+                max_workers=2,
+                prefetch_depth=prefetch_depth,
             )
-            apc_contrasts = (
-                apc_pool.draw(
-                    index,
-                    rng,
-                    apc_options.get("selectivity_per_step", 4),
-                    apc_options.get("yield_per_step", 4),
-                    apc_options.get("quant_per_step", 0),
-                )
-                if apc_pool is not None
-                else None
-            )
-            allele_swap_groups = (
-                allele_swap_pool.sample_groups(
-                    rows,
-                    rng,
-                    anchors_per_class=int(allele_swap_options.get("anchors_per_class", 12)),
-                    negatives_per_anchor=int(allele_swap_options.get("negatives_per_anchor", 16)),
-                )
-                if allele_swap_pool is not None
-                else ()
-            )
-            allele_diff_pairs = (
-                allele_diff_pool.sample_pairs(
-                    rng,
-                    pairs_per_class=int(allele_diff_options.get("pairs_per_class", 12)),
-                    hard_close_fraction=float(allele_diff_options.get("hard_close_fraction", 0.65)),
-                )
-                if allele_diff_pool is not None
-                else ()
-            )
-            step = train_step(
-                model,
-                optimizer,
-                rows,
-                scales,
-                identity_rows=identity_rows,
-                identity_weight=training["identity_weight"],
-                **(
-                    {
-                        "processing_pairs": processing_pairs,
-                        "processing_pair_weight": pair_options["weight"],
-                        "processing_pair_logit_weight": pair_options.get("logit_weight", 0.0),
-                        "processing_pair_selection_weight": pair_options.get(
-                            "selection_weight", 0.0
-                        ),
-                        "processing_pair_margin": pair_options.get("margin", 0.0),
-                    }
+            if use_prefetch
+            else None
+        )
+        prefetch_pos = state["position"]
+
+        def _prepare_batch(sel_indices: list[int], batch_seed: int | None):
+            b_rows = [index[i] for i in sel_indices]
+            if otf_decoy_sampler is not None:
+                local_rng = random.Random(batch_seed) if batch_seed is not None else rng
+                b_rows = otf_decoy_sampler.augment_batch(b_rows, local_rng)
+            return b_rows, sel_indices
+
+        def _refill_prefetch(
+            pf_ref=prefetcher,
+            ord_ref=order,
+            depth_ref=prefetch_depth,
+        ) -> None:
+            nonlocal prefetch_pos
+            if pf_ref is None:
+                return
+            bs_local = training["batch_size"]
+            max_st = training["max_steps"]
+            while pf_ref.pending_count() < depth_ref and prefetch_pos < len(ord_ref):
+                pend = pf_ref.pending_count()
+                if max_st is not None and (state["steps"] + pend) >= max_st:
+                    break
+                if segment_for(schedule, state["steps"] + pend) != state.get("segment", 0):
+                    break
+                sel_i = ord_ref[prefetch_pos : prefetch_pos + bs_local]
+                b_seed = rng.randrange(2**63) if otf_decoy_sampler is not None else None
+                pf_ref.submit(lambda _s=sel_i, _b=b_seed: _prepare_batch(_s, _b))
+                prefetch_pos += len(sel_i)
+
+        try:
+            _refill_prefetch()
+            while (
+                not state.get("validation_pending", False)
+                and state["position"] < len(order)
+                and (training["max_steps"] is None or state["steps"] < training["max_steps"])
+                and segment_for(schedule, state["steps"]) == state.get("segment", 0)
+            ):
+                prepared_batch = None
+                if prefetcher is not None and prefetcher.pending_count() > 0:
+                    prepared_batch = prefetcher.pop_ready()
+                    step_rows = prepared_batch.rows
+                    selected = prepared_batch.payload
+                    rows = step_rows
+                    identity_rows = []
+                    _refill_prefetch()
+                    prefetcher.kick_h2d()
+                else:
+                    selected = order[state["position"] : state["position"] + training["batch_size"]]
+                    rows = [index[i] for i in selected]
+                    identity_rows = []
+                    if replay_indices:
+                        for _ in range(training["identity_batch_size"]):
+                            if state["replay_position"] == len(state["replay_order"]):
+                                state["replay_order"] = list(replay_indices)
+                                identity_rng.shuffle(state["replay_order"])
+                                state["replay_position"] = 0
+                            identity_rows.append(
+                                index[state["replay_order"][state["replay_position"]]]
+                            )
+                            state["replay_position"] += 1
+                    step_rows = rows
+                    if otf_decoy_sampler is not None:
+                        step_rows = otf_decoy_sampler.augment_batch(step_rows, rng)
+                if lr_schedule is not None:
+                    rate = learning_rate(
+                        training["learning_rate"],
+                        lr_schedule,
+                        state["steps"],
+                        training["max_steps"],
+                    )
+                    for group in optimizer.param_groups:
+                        group["lr"] = rate * group.get("lr_scale", 1.0)
+                processing_pairs = (
+                    pair_pool.draw(index, rng, pair_options["pairs_per_class"])
                     if pair_pool is not None
-                    else {}
-                ),
-                **(
-                    {
-                        "apc_contrasts": apc_contrasts,
-                        "apc_contrast_options": apc_options,
-                    }
-                    if apc_pool is not None
-                    else {}
-                ),
-                **(
-                    {
-                        "allele_swap_groups": allele_swap_groups,
-                        "allele_swap_weight": float(allele_swap_options["weight"]),
-                        "allele_swap_temperature": float(
-                            allele_swap_options.get("temperature", 0.5)
-                        ),
-                    }
-                    if allele_swap_pool is not None
-                    else {}
-                ),
-                **(
-                    {
-                        "allele_diff_pairs": allele_diff_pairs,
-                        "allele_diff_weight": float(allele_diff_options["weight"]),
-                        "allele_diff_beta": float(allele_diff_options.get("beta", 0.5)),
-                    }
-                    if allele_diff_pool is not None
-                    else {}
-                ),
-                **extra_step_options,
-            )
-            if pair_pool is not None:
-                state["processing_pair_draws"].append(
-                    [b.observation_id for _, b in processing_pairs]
+                    else ()
                 )
-            if ema is not None:
-                ema.update(model)
-            _accumulate_coverage(coverage, step)
-            exposures.update(step["counts"])
-            epoch_exposures.update(step["counts"])
-            state["exposures"] = dict(exposures)
-            state["epoch_exposures"] = dict(epoch_exposures)
-            state["position"] += len(selected)
-            state["epoch_losses"].append(step["loss"])
-            state["steps"] += 1
-            if validation_interval and state["steps"] % validation_interval == 0:
-                state["validation_pending"] = True
-            if state["steps"] % training["checkpoint_every_steps"] == 0:
-                snapshot()
-            if validation_interval and state["steps"] % validation_interval == 0:
-                break
+                apc_contrasts = (
+                    apc_pool.draw(
+                        index,
+                        rng,
+                        apc_options.get("selectivity_per_step", 4),
+                        apc_options.get("yield_per_step", 4),
+                        apc_options.get("quant_per_step", 0),
+                    )
+                    if apc_pool is not None
+                    else None
+                )
+                allele_swap_groups = (
+                    allele_swap_pool.sample_groups(
+                        rows,
+                        rng,
+                        anchors_per_class=int(allele_swap_options.get("anchors_per_class", 12)),
+                        negatives_per_anchor=int(
+                            allele_swap_options.get("negatives_per_anchor", 16)
+                        ),
+                    )
+                    if allele_swap_pool is not None
+                    else ()
+                )
+                allele_diff_pairs = (
+                    allele_diff_pool.sample_pairs(
+                        rng,
+                        pairs_per_class=int(allele_diff_options.get("pairs_per_class", 12)),
+                        hard_close_fraction=float(
+                            allele_diff_options.get("hard_close_fraction", 0.65)
+                        ),
+                    )
+                    if allele_diff_pool is not None
+                    else ()
+                )
+                if synth_neg_layerer is not None:
+                    planned_steps = training["max_steps"] or max(
+                        1,
+                        int(training["max_epochs"])
+                        * max(
+                            1, math.ceil(len(base_indices) / max(1, int(training["batch_size"])))
+                        ),
+                    )
+                    step_rows, _ = synth_neg_layerer.augment_batch(
+                        step_rows,
+                        step=state["steps"],
+                        total_steps=planned_steps,
+                        rng=rng,
+                    )
+                next_step_num = state["steps"] + 1
+                track_cov = (
+                    training["coverage_policy"] != "diagnostic"
+                    or next_step_num <= 64
+                    or next_step_num % 25 == 0
+                    or next_step_num % training["checkpoint_every_steps"] == 0
+                    or (
+                        training["max_steps"] is not None and next_step_num >= training["max_steps"]
+                    )
+                )
+                with prepared_batch_context(model, prepared_batch):
+                    step = train_step(
+                        model,
+                        optimizer,
+                        step_rows,
+                        scales,
+                        identity_rows=identity_rows,
+                        identity_weight=training["identity_weight"],
+                        **({"track_coverage": False} if not track_cov else {}),
+                        **(
+                            {
+                                "processing_pairs": processing_pairs,
+                                "processing_pair_weight": pair_options["weight"],
+                                "processing_pair_logit_weight": pair_options.get(
+                                    "logit_weight", 0.0
+                                ),
+                                "processing_pair_selection_weight": pair_options.get(
+                                    "selection_weight", 0.0
+                                ),
+                                "processing_pair_margin": pair_options.get("margin", 0.0),
+                            }
+                            if pair_pool is not None
+                            else {}
+                        ),
+                        **(
+                            {
+                                "apc_contrasts": apc_contrasts,
+                                "apc_contrast_options": apc_options,
+                            }
+                            if apc_pool is not None
+                            else {}
+                        ),
+                        **(
+                            {
+                                "allele_swap_groups": allele_swap_groups,
+                                "allele_swap_weight": float(allele_swap_options["weight"]),
+                                "allele_swap_temperature": float(
+                                    allele_swap_options.get("temperature", 0.5)
+                                ),
+                            }
+                            if allele_swap_pool is not None
+                            else {}
+                        ),
+                        **(
+                            {
+                                "allele_diff_pairs": allele_diff_pairs,
+                                "allele_diff_weight": float(allele_diff_options["weight"]),
+                                "allele_diff_beta": float(allele_diff_options.get("beta", 0.5)),
+                            }
+                            if allele_diff_pool is not None
+                            else {}
+                        ),
+                        **extra_step_options,
+                    )
+                if pair_pool is not None:
+                    state["processing_pair_draws"].append(
+                        [b.observation_id for _, b in processing_pairs]
+                    )
+                if ema is not None:
+                    ema.update(model)
+                _accumulate_coverage(coverage, step)
+                exposures.update(step["counts"])
+                epoch_exposures.update(step["counts"])
+                state["exposures"] = dict(exposures)
+                state["epoch_exposures"] = dict(epoch_exposures)
+                state["position"] += len(selected)
+                state["epoch_losses"].append(step["loss"])
+                state["steps"] += 1
+                _cur_step = state["steps"]
+                _el = elapsed_before + (time.monotonic() - start_time)
+                _cur_lr = float(optimizer.param_groups[0]["lr"])
+                _cur_gn = step.get("grad_norm")
+                if _cur_step == 1 or _cur_step % 25 == 0:
+                    _recent = state["epoch_losses"][-100:]
+                    _rmean = sum(_recent) / len(_recent) if _recent else step["loss"]
+                    _vram_gb = (
+                        round(torch.cuda.max_memory_allocated() / (1024**3), 2)
+                        if torch.cuda.is_available() and str(device).startswith("cuda")
+                        else 0.0
+                    )
+                    _telem_row = {
+                        "step": _cur_step,
+                        "loss": float(step["loss"]),
+                        "loss_ma100": float(_rmean),
+                        "loss_parts": {
+                            k: float(v)
+                            for k, v in (step.get("loss_parts") or {}).items()
+                            if isinstance(v, (int, float))
+                        },
+                        "lr": _cur_lr,
+                        "grad_norm": None if _cur_gn is None else float(_cur_gn),
+                        "elapsed_s": round(_el, 2),
+                        "cum_s_per_step": round(_el / max(1, _cur_step), 4),
+                        "step_rows": int(sum((step.get("counts") or {}).values())),
+                        "total_rows_seen": int(sum(exposures.values())),
+                        "vram_gb": _vram_gb,
+                        "counts": dict(step.get("counts") or {}),
+                    }
+                    with (output_dir / "telemetry.jsonl").open("a", encoding="utf-8") as _tf:
+                        _tf.write(json.dumps(_telem_row, sort_keys=True) + "\n")
+                if _cur_step == 25 or _cur_step % 100 == 0:
+                    _recent = state["epoch_losses"][-100:]
+                    _rmean = sum(_recent) / len(_recent) if _recent else step["loss"]
+                    _tgt = f"/{training['max_steps']}" if training.get("max_steps") else ""
+                    _gn_str = f" gnorm={_cur_gn:.2f}" if _cur_gn is not None else ""
+                    print(
+                        f"modular step={_cur_step}{_tgt} loss={_rmean:.4f} "
+                        f"lr={_cur_lr:.2e}{_gn_str} "
+                        f"s/step={_el / max(1, _cur_step):.2f} elapsed={_el:.0f}s",
+                        flush=True,
+                    )
+                if validation_interval and state["steps"] % validation_interval == 0:
+                    state["validation_pending"] = True
+                if state["steps"] % training["checkpoint_every_steps"] == 0:
+                    snapshot()
+                if validation_interval and state["steps"] % validation_interval == 0:
+                    break
+        finally:
+            if prefetcher is not None:
+                prefetcher.close()
         if (
             schedule
             and not state.get("validation_pending", False)
@@ -1451,6 +1808,17 @@ def _fit_index(index, output_dir, *, device, resume):
                             if apc_pool is not None
                             else {}
                         ),
+                        **(
+                            {
+                                "synthetic_negative_training": {
+                                    "options": synth_neg_options,
+                                    "counts": dict(synth_neg_layerer.counts),
+                                    "draw_steps": state["steps"],
+                                }
+                            }
+                            if synth_neg_layerer is not None
+                            else {}
+                        ),
                         "coverage": coverage,
                         "selection_metric": score,
                         **(
@@ -1518,6 +1886,8 @@ def _fit_index(index, output_dir, *, device, resume):
     if state["selected_bytes"] is None:
         raise ValueError("evaluation phase has no selected checkpoint")
     atomic_bytes(output_dir / "selected.pt", state["selected_bytes"])
+    if on_checkpoint is not None:
+        on_checkpoint(output_dir, int(state.get("steps", 0)), model, scales)
     selected, scales, payload = load_checkpoint(output_dir / "selected.pt", device=device)
     metrics, overall_losses, evaluation_populations = {}, {}, {}
     aux_all = set()
@@ -1657,6 +2027,18 @@ def _fit_index(index, output_dir, *, device, resume):
         summary["apc_contrast_training"] = {
             "options": apc_options,
             "pool": apc_pool.counts,
+            "draw_steps": state["steps"],
+        }
+    if synth_neg_layerer is not None:
+        summary["synthetic_negative_training"] = {
+            "options": synth_neg_options,
+            "counts": dict(synth_neg_layerer.counts),
+            "draw_steps": state["steps"],
+        }
+    if otf_decoy_sampler is not None:
+        summary["on_the_fly_elution_decoys"] = {
+            "options": otf_decoy_options,
+            "counts": dict(otf_decoy_sampler.counts),
             "draw_steps": state["steps"],
         }
     _json(output_dir / "summary.json", summary)

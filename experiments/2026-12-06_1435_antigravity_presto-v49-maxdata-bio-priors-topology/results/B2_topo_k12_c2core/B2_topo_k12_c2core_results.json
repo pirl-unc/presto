@@ -1,0 +1,660 @@
+{
+  "arm_name": "B2_topo_k12_c2core",
+  "batch_size": 192,
+  "censoring_summary": {
+    "audit_path": "/Users/iskander/code/presto/artifacts/2026-12-06_full-hitlist281-maxdata-parquet/censoring_audit.json",
+    "by_qualifier": {
+      "<=": 525,
+      ">=": 4482
+    },
+    "by_scope": {
+      "lab_allele": 135,
+      "lab_allele_len": 565,
+      "lab_assay": 14,
+      "lab_assay_len": 84,
+      "study": 254,
+      "study_len": 3955
+    },
+    "n_inferred_bounds": 5007,
+    "n_needs_review": 339,
+    "n_screened_conc_rows": 243574
+  },
+  "corpus_vol_dir": "2026-12-06_full-hitlist281-maxdata-parquet",
+  "eval_seconds": 1005.9,
+  "exp_name": "2026-12-06_1435_antigravity_presto-v49-maxdata-bio-priors-topology",
+  "fit_seconds": 16135.1,
+  "hitlist_version": "2.81.0",
+  "lr": 0.00013,
+  "metrics": {
+    "affinity": {
+      "all_clsI": {
+        "accuracy_500nm": 0.8313817330210773,
+        "auprc_500nm": 0.9218460236437221,
+        "auroc_500nm": 0.8884606261859582,
+        "balanced_accuracy_500nm": 0.8149193548387097,
+        "f1_500nm": 0.8686131386861314,
+        "n": 427,
+        "pearson": 0.756824894136361,
+        "precision_500nm": 0.8623188405797102,
+        "recall_500nm": 0.875,
+        "rmse_log10_nm": 0.9860617370313692,
+        "spearman": 0.76910079270816
+      },
+      "all_clsII": {
+        "accuracy_500nm": 0.7138009049773756,
+        "auprc_500nm": 0.6981450618649792,
+        "auroc_500nm": 0.7987114159099906,
+        "balanced_accuracy_500nm": 0.702686288449286,
+        "f1_500nm": 0.6155015197568389,
+        "n": 1768,
+        "pearson": 0.6111670723917771,
+        "precision_500nm": 0.5712270803949224,
+        "recall_500nm": 0.6672158154859967,
+        "rmse_log10_nm": 0.8096165255064015,
+        "spearman": 0.5478584097292771
+      },
+      "ic50_clsI": {
+        "accuracy_500nm": 0.9053254437869822,
+        "auprc_500nm": 0.9923070116341192,
+        "auroc_500nm": 0.9612694997310381,
+        "balanced_accuracy_500nm": 0.881118881118881,
+        "f1_500nm": 0.9424460431654677,
+        "n": 169,
+        "pearson": 0.8164855955034217,
+        "precision_500nm": 0.9703703703703703,
+        "recall_500nm": 0.916083916083916,
+        "rmse_log10_nm": 0.9593123698280392,
+        "spearman": 0.7991269280028469
+      },
+      "ic50_clsII": {
+        "accuracy_500nm": 0.7025641025641025,
+        "auprc_500nm": 0.7628140493175708,
+        "auroc_500nm": 0.8182472432873703,
+        "balanced_accuracy_500nm": 0.7206060624660493,
+        "f1_500nm": 0.678373382624769,
+        "n": 1170,
+        "pearson": 0.6510274967978427,
+        "precision_500nm": 0.5872,
+        "recall_500nm": 0.8030634573304157,
+        "rmse_log10_nm": 0.7769836339762318,
+        "spearman": 0.6166563840611744
+      },
+      "ic50_incl_censored_clsI": {
+        "accuracy_500nm": 0.9534883720930233,
+        "auprc_500nm": 0.9922651180438387,
+        "auroc_500nm": 0.9949552934627562,
+        "balanced_accuracy_500nm": 0.948091709285739,
+        "f1_500nm": 0.9424460431654677,
+        "n": 344,
+        "pearson": 0.9460424047773723,
+        "precision_500nm": 0.9703703703703703,
+        "recall_500nm": 0.916083916083916,
+        "rmse_log10_nm": 0.6862507065212607,
+        "spearman": 0.9143361624798908
+      },
+      "ic50_incl_censored_clsII": {
+        "accuracy_500nm": 0.7214684756584198,
+        "auprc_500nm": 0.7621794682158032,
+        "auroc_500nm": 0.83547524273446,
+        "balanced_accuracy_500nm": 0.7388432864541525,
+        "f1_500nm": 0.6777469990766389,
+        "n": 1253,
+        "pearson": 0.6864091483720534,
+        "precision_500nm": 0.5862619808306709,
+        "recall_500nm": 0.8030634573304157,
+        "rmse_log10_nm": 0.7601588679010691,
+        "spearman": 0.6704584742097045
+      }
+    },
+    "bio_priors": {
+      "dPres_II_B2M_KO": 0.0,
+      "dPres_II_CIITA_KO": -0.18575,
+      "dPres_II_HLADM_transduction": 0.31283,
+      "dPres_II_HLA_DOA_KO": 0.10608,
+      "dPres_II_IFNG": -0.8144,
+      "dPres_I_B2M_KO": 0.03452,
+      "dPres_I_IFNG": -0.30342,
+      "dPres_I_TAP1_KO": -0.31192,
+      "dPres_I_TAP2_KO": -0.21651
+    },
+    "cohorts": {
+      "apc_clsI": {
+        "aff_auroc": 0.8740328361660308,
+        "ms_obs_auroc": 0.9279361775927852,
+        "n": 1860,
+        "pres_auprc": 0.9410851402860897,
+        "pres_auroc": 0.9280090183836283,
+        "proc_auroc": 0.7917736154468725
+      },
+      "apc_clsII": {
+        "aff_auroc": 0.7980980460168806,
+        "ms_obs_auroc": 0.8139091224419008,
+        "n": 372,
+        "pres_auprc": 0.8531950036255522,
+        "pres_auroc": 0.813822407214707,
+        "proc_auroc": 0.6481385131229045
+      },
+      "expanded_clsI": {
+        "aff_auroc": 0.8240828402366864,
+        "ms_obs_auroc": 0.8548717948717948,
+        "n": 780,
+        "pres_auprc": 0.8814257596676331,
+        "pres_auroc": 0.8549441157133465,
+        "proc_auroc": 0.6999211045364891
+      },
+      "expanded_clsII": {
+        "aff_auroc": 0.7231467218841275,
+        "ms_obs_auroc": 0.8457502476087866,
+        "n": 1194,
+        "pres_auprc": 0.8759198631234371,
+        "pres_auroc": 0.8457923340880842,
+        "proc_auroc": 0.7514372532680151
+      },
+      "rank-matched_clsI": {
+        "aff_auroc": 0.5417916256495959,
+        "ms_obs_auroc": 0.6657585677983562,
+        "n": 418,
+        "pres_auprc": 0.6730633962056444,
+        "pres_auroc": 0.6656898880520135,
+        "proc_auroc": 0.7552024907854674
+      },
+      "rank-matched_clsII": {
+        "aff_auroc": 0.5287442058713837,
+        "ms_obs_auroc": 0.6016303479141136,
+        "n": 274,
+        "pres_auprc": 0.6433022321247193,
+        "pres_auroc": 0.6016836272577121,
+        "proc_auroc": 0.6452661303212744
+      }
+    },
+    "half_life_clsI": {
+      "n": 498,
+      "pearson": 0.7187900601753336,
+      "rmse_log10_min": 0.8705097557976369,
+      "spearman": 0.5653643543766239
+    },
+    "part_b_ppv": {
+      "clsII_1to99": {
+        "mean_aff": 0.3666666666666667,
+        "mean_ms_obs": 0.3916666666666667,
+        "mean_pres": 0.3916666666666667,
+        "per_allele": {
+          "HLA-DPA1*02:01/DPB1*01:01": {
+            "aff": 0.06666666666666667,
+            "ms_obs": 0.0,
+            "pres": 0.0
+          },
+          "HLA-DPA1*02:01/DPB1*11:01": {
+            "aff": 0.7333333333333333,
+            "ms_obs": 0.7333333333333333,
+            "pres": 0.7333333333333333
+          },
+          "HLA-DQA1*02:01/DQB1*02:02": {
+            "aff": 0.06666666666666667,
+            "ms_obs": 0.2,
+            "pres": 0.2
+          },
+          "HLA-DRB1*01:02": {
+            "aff": 0.26666666666666666,
+            "ms_obs": 0.26666666666666666,
+            "pres": 0.26666666666666666
+          },
+          "HLA-DRB1*04:01": {
+            "aff": 0.4,
+            "ms_obs": 0.5333333333333333,
+            "pres": 0.5333333333333333
+          },
+          "HLA-DRB1*12:01": {
+            "aff": 0.06666666666666667,
+            "ms_obs": 0.26666666666666666,
+            "pres": 0.26666666666666666
+          },
+          "HLA-DRB3*02:02": {
+            "aff": 0.9333333333333333,
+            "ms_obs": 0.8,
+            "pres": 0.8
+          },
+          "HLA-DRB4*01:03": {
+            "aff": 0.4,
+            "ms_obs": 0.3333333333333333,
+            "pres": 0.3333333333333333
+          }
+        }
+      },
+      "clsII_1to999": {
+        "mean_aff": 0.14166666666666666,
+        "mean_ms_obs": 0.2583333333333333,
+        "mean_pres": 0.2583333333333333,
+        "per_allele": {
+          "HLA-DPA1*02:01/DPB1*01:01": {
+            "aff": 0.0,
+            "ms_obs": 0.0,
+            "pres": 0.0
+          },
+          "HLA-DPA1*02:01/DPB1*11:01": {
+            "aff": 0.26666666666666666,
+            "ms_obs": 0.3333333333333333,
+            "pres": 0.3333333333333333
+          },
+          "HLA-DQA1*02:01/DQB1*02:02": {
+            "aff": 0.0,
+            "ms_obs": 0.06666666666666667,
+            "pres": 0.06666666666666667
+          },
+          "HLA-DRB1*01:02": {
+            "aff": 0.06666666666666667,
+            "ms_obs": 0.26666666666666666,
+            "pres": 0.26666666666666666
+          },
+          "HLA-DRB1*04:01": {
+            "aff": 0.26666666666666666,
+            "ms_obs": 0.5333333333333333,
+            "pres": 0.5333333333333333
+          },
+          "HLA-DRB1*12:01": {
+            "aff": 0.06666666666666667,
+            "ms_obs": 0.13333333333333333,
+            "pres": 0.13333333333333333
+          },
+          "HLA-DRB3*02:02": {
+            "aff": 0.4666666666666667,
+            "ms_obs": 0.6,
+            "pres": 0.6
+          },
+          "HLA-DRB4*01:03": {
+            "aff": 0.0,
+            "ms_obs": 0.13333333333333333,
+            "pres": 0.13333333333333333
+          }
+        }
+      },
+      "clsI_1to99": {
+        "mean_aff": 0.4123391812865497,
+        "mean_ms_obs": 0.5203216374269006,
+        "mean_pres": 0.5203216374269006,
+        "per_allele": {
+          "HLA-A*01:01": {
+            "aff": 0.3333333333333333,
+            "ms_obs": 0.3333333333333333,
+            "pres": 0.3333333333333333
+          },
+          "HLA-A*02:01": {
+            "aff": 0.3,
+            "ms_obs": 0.45,
+            "pres": 0.45
+          },
+          "HLA-A*11:01": {
+            "aff": 0.2631578947368421,
+            "ms_obs": 0.3157894736842105,
+            "pres": 0.3157894736842105
+          },
+          "HLA-A*33:01": {
+            "aff": 0.8,
+            "ms_obs": 0.8666666666666667,
+            "pres": 0.8666666666666667
+          },
+          "HLA-B*13:01": {
+            "aff": 0.2222222222222222,
+            "ms_obs": 0.5555555555555556,
+            "pres": 0.5555555555555556
+          },
+          "HLA-B*27:05": {
+            "aff": 0.3157894736842105,
+            "ms_obs": 0.5263157894736842,
+            "pres": 0.5263157894736842
+          },
+          "HLA-B*40:02": {
+            "aff": 0.4,
+            "ms_obs": 0.6,
+            "pres": 0.6
+          },
+          "HLA-B*51:01": {
+            "aff": 0.5,
+            "ms_obs": 0.5,
+            "pres": 0.5
+          },
+          "HLA-B*57:01": {
+            "aff": 0.3888888888888889,
+            "ms_obs": 0.3888888888888889,
+            "pres": 0.3888888888888889
+          },
+          "HLA-C*08:02": {
+            "aff": 0.6,
+            "ms_obs": 0.6666666666666666,
+            "pres": 0.6666666666666666
+          }
+        }
+      },
+      "clsI_1to999": {
+        "mean_aff": 0.14219298245614037,
+        "mean_ms_obs": 0.17660818713450294,
+        "mean_pres": 0.17660818713450294,
+        "per_allele": {
+          "HLA-A*01:01": {
+            "aff": 0.2222222222222222,
+            "ms_obs": 0.1111111111111111,
+            "pres": 0.1111111111111111
+          },
+          "HLA-A*02:01": {
+            "aff": 0.15,
+            "ms_obs": 0.15,
+            "pres": 0.15
+          },
+          "HLA-A*11:01": {
+            "aff": 0.05263157894736842,
+            "ms_obs": 0.15789473684210525,
+            "pres": 0.15789473684210525
+          },
+          "HLA-A*33:01": {
+            "aff": 0.3333333333333333,
+            "ms_obs": 0.26666666666666666,
+            "pres": 0.26666666666666666
+          },
+          "HLA-B*13:01": {
+            "aff": 0.0,
+            "ms_obs": 0.1111111111111111,
+            "pres": 0.1111111111111111
+          },
+          "HLA-B*27:05": {
+            "aff": 0.05263157894736842,
+            "ms_obs": 0.05263157894736842,
+            "pres": 0.05263157894736842
+          },
+          "HLA-B*40:02": {
+            "aff": 0.0,
+            "ms_obs": 0.2,
+            "pres": 0.2
+          },
+          "HLA-B*51:01": {
+            "aff": 0.1,
+            "ms_obs": 0.15,
+            "pres": 0.15
+          },
+          "HLA-B*57:01": {
+            "aff": 0.1111111111111111,
+            "ms_obs": 0.16666666666666666,
+            "pres": 0.16666666666666666
+          },
+          "HLA-C*08:02": {
+            "aff": 0.4,
+            "ms_obs": 0.4,
+            "pres": 0.4
+          }
+        }
+      }
+    },
+    "tcell": {
+      "clsI": {
+        "n": 6005,
+        "n_pos": 3227,
+        "recog_auprc": 0.69798792257368,
+        "recog_auroc": 0.6591425211548616,
+        "track_auroc": 0.5661087615005055
+      },
+      "clsII": {
+        "n": 1432,
+        "n_pos": 1112,
+        "recog_auprc": 0.8355358216335019,
+        "recog_auroc": 0.589337904676259,
+        "track_auroc": 0.5679251910971224
+      },
+      "n_unknown_track_fallback": 79
+    }
+  },
+  "n_train_rows": 5826504,
+  "observed_gpu": "NVIDIA H100 80GB HBM3",
+  "observed_gpu_mem_gb": 79.19,
+  "on_the_fly_elution_decoys": {
+    "counts": {
+      "class_I": 2224656,
+      "class_II": 2222376,
+      "core_length_proteome": 930072,
+      "uniform_length_proteome": 2804563,
+      "whole_protein_disjoint": 712397
+    },
+    "draw_steps": 3500,
+    "options": {
+      "class1_lengths": [
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15
+      ],
+      "class2_core_fraction": 0.5,
+      "class2_core_lengths": [
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "class2_lengths": [
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30
+      ],
+      "excluded_il_keys_path": "/tmp/presto-v49-stage/2026-12-06_full-hitlist281-maxdata-parquet/excluded_ms_and_protected_il_keys.txt.gz",
+      "flank_len": 15,
+      "k_same_protein": 2,
+      "k_uniform": 10,
+      "proteome_parquet": "/tmp/presto-v49-stage/2026-12-06_full-hitlist281-maxdata-parquet/host_protein_sequences.parquet",
+      "target_sources": [
+        "hitlist273_ms_clsI",
+        "hitlist273_ms_clsII"
+      ]
+    }
+  },
+  "parent_checkpoint": "2026-12-06_0945_antigravity_presto-v48-deep-tail-polish-censoring/fits/A2_k8_f150_proc065/last.pt",
+  "parent_sha256": "432dc966b969a386721bb2997a594baf89b3af26df6b7af65abdea2ca786cbbe",
+  "peak_vram_gb": 63.19,
+  "preset": {
+    "assay_head_mode": "nonlinear",
+    "class2_core_fraction": 0.5,
+    "groove_topology_embedding": true,
+    "k_same_protein": 2,
+    "k_uniform": 10,
+    "parent_ckpt": "2026-12-06_0945_antigravity_presto-v48-deep-tail-polish-censoring/fits/A2_k8_f150_proc065/last.pt",
+    "seed": 43,
+    "untyped_mhc_budget": 0.0
+  },
+  "requested_gpu": "H100!",
+  "sec_per_step": 4.61,
+  "seed": 43,
+  "steps": 3500,
+  "stratum_weights": [
+    {
+      "values": [
+        "ec50",
+        "I"
+      ],
+      "weight": 0.005468053709376405
+    },
+    {
+      "values": [
+        "ec50",
+        "II"
+      ],
+      "weight": 0.004256478010550664
+    },
+    {
+      "values": [
+        "elution_observation",
+        "I"
+      ],
+      "weight": 0.27604166666666663
+    },
+    {
+      "values": [
+        "elution_observation",
+        "II"
+      ],
+      "weight": 0.2760416666666667
+    },
+    {
+      "values": [
+        "half_life",
+        "I"
+      ],
+      "weight": 0.025404340474945095
+    },
+    {
+      "values": [
+        "half_life",
+        "II"
+      ],
+      "weight": 0.007352376643917577
+    },
+    {
+      "values": [
+        "ic50",
+        "I"
+      ],
+      "weight": 0.02892108156190627
+    },
+    {
+      "values": [
+        "ic50",
+        "II"
+      ],
+      "weight": 0.05687312933621146
+    },
+    {
+      "values": [
+        "kd",
+        "I"
+      ],
+      "weight": 0.02511404564631291
+    },
+    {
+      "values": [
+        "kd",
+        "II"
+      ],
+      "weight": 0.013310157501761545
+    },
+    {
+      "values": [
+        "kd_via_ec50",
+        "I"
+      ],
+      "weight": 0.034285512149053836
+    },
+    {
+      "values": [
+        "kd_via_ec50",
+        "II"
+      ],
+      "weight": 0.02108399990153211
+    },
+    {
+      "values": [
+        "kd_via_ic50",
+        "I"
+      ],
+      "weight": 0.04683630693335056
+    },
+    {
+      "values": [
+        "kd_via_ic50",
+        "II"
+      ],
+      "weight": 0.04510123524994422
+    },
+    {
+      "values": [
+        "koff",
+        "I"
+      ],
+      "weight": 0.0010721801272804057
+    },
+    {
+      "values": [
+        "koff",
+        "II"
+      ],
+      "weight": 0.0009545053632319821
+    },
+    {
+      "values": [
+        "kon",
+        "I"
+      ],
+      "weight": 0.0008584311216395734
+    },
+    {
+      "values": [
+        "kon",
+        "II"
+      ],
+      "weight": 0.0005510839284049265
+    },
+    {
+      "values": [
+        "qualitative_binding",
+        "I"
+      ],
+      "weight": 0.026041666666666664
+    },
+    {
+      "values": [
+        "qualitative_binding",
+        "II"
+      ],
+      "weight": 0.04687499999999999
+    },
+    {
+      "values": [
+        "tcell_response",
+        "I"
+      ],
+      "weight": 0.026041666666666664
+    },
+    {
+      "values": [
+        "tcell_response",
+        "II"
+      ],
+      "weight": 0.026041666666666664
+    },
+    {
+      "values": [
+        "td50",
+        "I"
+      ],
+      "weight": 0.003915048276134921
+    },
+    {
+      "values": [
+        "td50",
+        "II"
+      ],
+      "weight": 0.0015587007311121813
+    }
+  ],
+  "test_accessed": false,
+  "total_seconds": 17324.9,
+  "warmup_steps": 200
+}

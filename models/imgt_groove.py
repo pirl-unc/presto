@@ -1,9 +1,9 @@
 """Pan-class 202-slot IMGT structural groove coordinate mapping and direct pocket interaction.
 
-Uses `mhcseqs >= 2.17.0` (`IMGT_PAN_CLASS_GROOVE_SLOTS`, 100 HALF1 + 102 HALF2 = 202 slots;
+Uses `mhcseqs >= 2.26.0` (`IMGT_PAN_CLASS_GROOVE_SLOTS`, 100 HALF1 + 102 HALF2 = 202 slots;
 `IMGT_PAN_CLASS_POCKET_SLOTS`, exact 3D-verified 46-slot NetMHCpan-34 ∪ NetMHCIIpan-34 union;
-`IMGT_PAN_CLASS_NETMHCPAN_SLOTS`, 34 Class I contacts; and `IMGT_PAN_CLASS_NETMHCIIPAN_SLOTS`,
-34 Class II contacts) to:
+`IMGT_PAN_CLASS_NETMHCPAN_SLOTS`, 34 Class I contacts; `IMGT_PAN_CLASS_NETMHCIIPAN_SLOTS`,
+34 Class II contacts; and order-preserving pan-class alignments) to:
   1. Map every residue of `(groove1, groove2, mhc_class)` onto its exact 3D-homologous IMGT
      slot (`0..201`, `202` overflow), eliminating indel frame shifts across HLA-A/B/C/E/F/G,
      HLA-DR/DP/DQ (e.g., `DQA1*05:01`'s `55->61` helix deletion), and non-human MHC.
@@ -424,6 +424,7 @@ def imgt_pan_class_aa_ids(groove1: str, groove2: str, mhc_class: str = "I") -> t
     return pan_ids
 
 
+@lru_cache(maxsize=65536)
 def peptide_core_aa_ids(core: str) -> tuple[int, ...]:
     """Map peptide core characters to `0..21` IDs matching `IMGT_AA_VOCAB_SIZE`."""
     return tuple(_AA_TO_ID.get(ch, _UNK_ID) for ch in core)
@@ -542,10 +543,19 @@ class IMGTPocketCrossInteraction(nn.Module):
         self,
         core_states: torch.Tensor,
         core_aa_ids: torch.Tensor,
-        pan_groove_ids: torch.Tensor,
+        pan_groove_ids: torch.Tensor | None,
         mhc_class: str,
+        *,
+        unique_pan_groove_ids: torch.Tensor | None = None,
+        allele_indices: torch.Tensor | None = None,
+        allele_groups: list[tuple[int, torch.Tensor]] | None = None,
     ) -> torch.Tensor:
-        """Compute `(B, d_model)` unblurred IMGT pocket-interaction residual."""
+        """Compute `(B, d_model)` unblurred IMGT pocket-interaction residual.
+
+        When ``unique_pan_groove_ids`` `(U, 202)` and ``allele_indices`` `(B,)` are supplied,
+        groove embeddings, LayerNorm, K/V projections, and pocket direct embeddings are computed
+        once per unique allele instead of duplicated `B` times.
+        """
         bsz = core_states.size(0)
         cls_idx = 0 if mhc_class == "I" else 1
 
@@ -556,26 +566,73 @@ class IMGTPocketCrossInteraction(nn.Module):
             + _gather_nine_slots(pep_raw)
             + self.pocket_query_emb[cls_idx].unsqueeze(0)
         )
-        groove_raw = self.groove_norm(
-            self.groove_aa_emb(pan_groove_ids) + self.slot_pos_emb.weight.unsqueeze(0)
-        )
-
         q = self.q_proj(pep_9).view(bsz, 9, self.n_heads, self.head_dim).transpose(1, 2)
-        k = (
-            self.k_proj(groove_raw)
-            .view(bsz, IMGT_PAN_CLASS_NUM_SLOTS, self.n_heads, self.head_dim)
-            .transpose(1, 2)
-        )
-        v = (
-            self.v_proj(groove_raw)
-            .view(bsz, IMGT_PAN_CLASS_NUM_SLOTS, self.n_heads, self.head_dim)
-            .transpose(1, 2)
-        )
         scale = self.head_dim**-0.5
         bias = self.contact_bias[cls_idx].unsqueeze(0)
-        logits = torch.matmul(q, k.transpose(-2, -1)) * scale + bias
-        attn = self.attn_dropout(F.softmax(logits, dim=-1))
-        ctx = torch.matmul(attn, v).transpose(1, 2).contiguous().view(bsz, 9, self.d_model)
+
+        use_unique = unique_pan_groove_ids is not None and allele_indices is not None
+        if use_unique:
+            u_cnt = unique_pan_groove_ids.size(0)
+            groove_raw_u = self.groove_norm(
+                self.groove_aa_emb(unique_pan_groove_ids) + self.slot_pos_emb.weight.unsqueeze(0)
+            )
+            k_u = (
+                self.k_proj(groove_raw_u)
+                .view(u_cnt, IMGT_PAN_CLASS_NUM_SLOTS, self.n_heads, self.head_dim)
+                .transpose(1, 2)
+            )
+            v_u = (
+                self.v_proj(groove_raw_u)
+                .view(u_cnt, IMGT_PAN_CLASS_NUM_SLOTS, self.n_heads, self.head_dim)
+                .transpose(1, 2)
+            )
+            chunk_sz = 4096
+            if bsz <= chunk_sz:
+                k = k_u.index_select(0, allele_indices)
+                v = v_u.index_select(0, allele_indices)
+                logits = torch.matmul(q, k.transpose(-2, -1)) * scale + bias
+                attn = self.attn_dropout(F.softmax(logits, dim=-1))
+                ctx = torch.matmul(attn, v).transpose(1, 2).contiguous().view(bsz, 9, self.d_model)
+            else:
+                ctx_parts: list[torch.Tensor] = []
+                for st in range(0, bsz, chunk_sz):
+                    en = min(bsz, st + chunk_sz)
+                    al_c = allele_indices[st:en]
+                    logits_c = (
+                        torch.matmul(q[st:en], k_u.index_select(0, al_c).transpose(-2, -1)) * scale
+                        + bias
+                    )
+                    attn_c = self.attn_dropout(F.softmax(logits_c, dim=-1))
+                    ctx_parts.append(torch.matmul(attn_c, v_u.index_select(0, al_c)))
+                ctx = (
+                    torch.cat(ctx_parts, dim=0)
+                    .transpose(1, 2)
+                    .contiguous()
+                    .view(bsz, 9, self.d_model)
+                )
+            pocket_ids_u = unique_pan_groove_ids.index_select(1, self.pocket_slot_idx)
+            pocket_direct_u = self.direct_pocket_emb(pocket_ids_u).reshape(u_cnt, -1)
+            pocket_direct = pocket_direct_u.index_select(0, allele_indices)
+        else:
+            groove_raw = self.groove_norm(
+                self.groove_aa_emb(pan_groove_ids) + self.slot_pos_emb.weight.unsqueeze(0)
+            )
+            k = (
+                self.k_proj(groove_raw)
+                .view(bsz, IMGT_PAN_CLASS_NUM_SLOTS, self.n_heads, self.head_dim)
+                .transpose(1, 2)
+            )
+            v = (
+                self.v_proj(groove_raw)
+                .view(bsz, IMGT_PAN_CLASS_NUM_SLOTS, self.n_heads, self.head_dim)
+                .transpose(1, 2)
+            )
+            logits = torch.matmul(q, k.transpose(-2, -1)) * scale + bias
+            attn = self.attn_dropout(F.softmax(logits, dim=-1))
+            ctx = torch.matmul(attn, v).transpose(1, 2).contiguous().view(bsz, 9, self.d_model)
+            pocket_ids = pan_groove_ids.index_select(1, self.pocket_slot_idx)
+            pocket_direct = self.direct_pocket_emb(pocket_ids).reshape(bsz, -1)
+
         pocket_ctx = self.attn_out(ctx)
 
         pair_feat = torch.cat([pep_9, pocket_ctx, pep_9 * pocket_ctx], dim=-1)
@@ -584,8 +641,6 @@ class IMGTPocketCrossInteraction(nn.Module):
 
         # 2. Direct softmax-free unblurred 9-pep x S-pocket pseudo-sequence MLP
         pep_9_direct = _gather_nine_slots(self.direct_pep_emb(core_aa_ids)).reshape(bsz, -1)
-        pocket_ids = pan_groove_ids.index_select(1, self.pocket_slot_idx)
-        pocket_direct = self.direct_pocket_emb(pocket_ids).reshape(bsz, -1)
         cls_oh = core_states.new_zeros((bsz, 2))
         cls_oh[:, cls_idx] = 1.0
         direct_out = self.direct_mlp(torch.cat([pep_9_direct, pocket_direct, cls_oh], dim=-1))
@@ -628,73 +683,129 @@ class _SingleClassPocketBilinear(nn.Module):
         nn.init.zeros_(self.linear_energy.bias)
         nn.init.zeros_(self.mlp[-1].weight)
         nn.init.zeros_(self.mlp[-1].bias)
+        # Non-persistent index buffers (avoid per-bucket arange/tensor H2D calls)
+        self.register_buffer(
+            "_p9_idx", torch.arange(9, dtype=torch.long).unsqueeze(0), persistent=False
+        )
+        self.register_buffer(
+            "_anchor_slots",
+            torch.tensor([[0, 1, 2, 3, 5, 6, 7, 8]], dtype=torch.long),
+            persistent=False,
+        )
+        self.register_buffer(
+            "_s_idx", torch.arange(self.n_mhc, dtype=torch.long).unsqueeze(0), persistent=False
+        )
 
     def forward(
         self,
         core_aa_ids: torch.Tensor,
         pocket_ids: torch.Tensor,
         pfr: torch.Tensor,
+        *,
+        shared_u: torch.Tensor | None = None,
+        shared_v: torch.Tensor | None = None,
+        shared_pb: torch.Tensor | None = None,
+        shared_mb: torch.Tensor | None = None,
+        shared_linear: nn.Linear | None = None,
+        len_u: torch.Tensor | None = None,
+        len_bias: torch.Tensor | None = None,
+        len_linear: nn.Linear | None = None,
+        unique_pocket_ids: torch.Tensor | None = None,
+        allele_indices: torch.Tensor | None = None,
+        allele_groups: list[tuple[int, torch.Tensor]] | None = None,
     ) -> torch.Tensor:
         """core_aa_ids: (B, L>=8), pocket_ids: (B, S), pfr: (B, 3) -> scalar delta_G (B,)."""
         bsz, length = core_aa_ids.shape
         dev = core_aa_ids.device
+        pep_u = self.pep_u + shared_u if shared_u is not None else self.pep_u
+        mhc_v = self.mhc_v + shared_v if shared_v is not None else self.mhc_v
+        pep_bias = self.pep_bias + shared_pb if shared_pb is not None else self.pep_bias
+        mhc_bias = self.mhc_bias + shared_mb if shared_mb is not None else self.mhc_bias
         # Gather canonical 9 peptide pocket factors [P1..P4, P5_mid, P6..P9] without losing
         # N/C anchors on 8-14mer Class I peptides; exact 1:1 on all 9-mer cores.
         if length == 9:
-            p_idx = torch.arange(9, device=dev).unsqueeze(0).expand(bsz, -1)
-            u = self.pep_u[p_idx, core_aa_ids]  # (B, 9, R)
-            pb = self.pep_bias[p_idx, core_aa_ids].sum(-1)
+            p_idx = self._p9_idx.expand(bsz, -1)
+            u = pep_u[p_idx, core_aa_ids]  # (B, 9, R)
+            pb = pep_bias[p_idx, core_aa_ids].sum(-1)
         else:
-            u_slots = [
-                self.pep_u[0, core_aa_ids[:, 0]],
-                self.pep_u[1, core_aa_ids[:, min(1, length - 1)]],
-                self.pep_u[2, core_aa_ids[:, min(2, length - 1)]],
-                self.pep_u[3, core_aa_ids[:, min(3, length - 1)]],
+            # Vectorized 8-anchor gather [P1..P4, P6..P9] + 1 middle-slot mean P5
+            # (eliminates 18 per-slot Python indexing ops & 2 stacks per Class I bucket).
+            anchor_pos = [
+                0,
+                min(1, length - 1),
+                min(2, length - 1),
+                min(3, length - 1),
+                max(0, length - 4),
+                max(0, length - 3),
+                max(0, length - 2),
+                length - 1,
             ]
-            pb_slots = [
-                self.pep_bias[0, core_aa_ids[:, 0]],
-                self.pep_bias[1, core_aa_ids[:, min(1, length - 1)]],
-                self.pep_bias[2, core_aa_ids[:, min(2, length - 1)]],
-                self.pep_bias[3, core_aa_ids[:, min(3, length - 1)]],
-            ]
+            anchor_ids = core_aa_ids[:, anchor_pos]  # (B, 8)
+            a_slots = self._anchor_slots
+            u_anch = pep_u[a_slots, anchor_ids]  # (B, 8, R)
+            pb_anch = pep_bias[a_slots, anchor_ids]  # (B, 8)
             if length >= 9:
                 mid_ids = core_aa_ids[:, 4 : length - 4]
-                u_slots.append(self.pep_u[4, mid_ids].mean(dim=1))
-                pb_slots.append(self.pep_bias[4, mid_ids].mean(dim=1))
             elif length == 8:
                 mid_ids = core_aa_ids[:, 3:5]
-                u_slots.append(self.pep_u[4, mid_ids].mean(dim=1))
-                pb_slots.append(self.pep_bias[4, mid_ids].mean(dim=1))
             else:
-                u_slots.append(self.pep_u[4, core_aa_ids].mean(dim=1))
-                pb_slots.append(self.pep_bias[4, core_aa_ids].mean(dim=1))
-            for slot_i, pos_i in (
-                (5, max(0, length - 4)),
-                (6, max(0, length - 3)),
-                (7, max(0, length - 2)),
-                (8, length - 1),
-            ):
-                u_slots.append(self.pep_u[slot_i, core_aa_ids[:, pos_i]])
-                pb_slots.append(self.pep_bias[slot_i, core_aa_ids[:, pos_i]])
-            u = torch.stack(u_slots, dim=1)
-            pb = torch.stack(pb_slots, dim=1).sum(-1)
+                mid_ids = core_aa_ids
+            u_mid = pep_u[4, mid_ids].mean(dim=1, keepdim=True)  # (B, 1, R)
+            pb_mid = pep_bias[4, mid_ids].mean(dim=1)  # (B,)
+            u = torch.cat([u_anch[:, :4], u_mid, u_anch[:, 4:]], dim=1)  # (B, 9, R)
+            pb = pb_anch.sum(-1) + pb_mid
 
-        s_idx = torch.arange(self.n_mhc, device=dev).unsqueeze(0).expand(bsz, -1)
-        v = self.mhc_v[s_idx, pocket_ids]  # (B, S, R)
-        mb = self.mhc_bias[s_idx, pocket_ids].sum(-1)
-        e_mat = torch.einsum("bpr,bsr->bps", u, v) / math.sqrt(self.d_rank)
+        inv_sqrt_r = 1.0 / math.sqrt(self.d_rank)
+        use_unique = unique_pocket_ids is not None and allele_indices is not None
+        if use_unique:
+            u_cnt = unique_pocket_ids.size(0)
+            s_idx_u = self._s_idx.expand(u_cnt, -1)
+            v_u = mhc_v[s_idx_u, unique_pocket_ids]  # (U, S, R)
+            mb = mhc_bias[s_idx_u, unique_pocket_ids].sum(-1).index_select(0, allele_indices)
+            # Single batched matmul (avoids per-allele Python loop; v_u is tiny [U, 46, R]).
+            e_mat = torch.bmm(u, v_u.index_select(0, allele_indices).transpose(1, 2)) * inv_sqrt_r
+        else:
+            s_idx = self._s_idx.expand(bsz, -1)
+            v = mhc_v[s_idx, pocket_ids]  # (B, S, R)
+            mb = mhc_bias[s_idx, pocket_ids].sum(-1)
+            e_mat = torch.bmm(u, v.transpose(1, 2)) * inv_sqrt_r
+
         flat = torch.cat([e_mat.reshape(bsz, -1), pfr.to(dtype=u.dtype)], dim=-1)
-        return pb + mb + self.linear_energy(flat).squeeze(-1) + self.mlp(flat).squeeze(-1)
+        out = pb + mb + self.linear_energy(flat).squeeze(-1) + self.mlp(flat).squeeze(-1)
+        if shared_linear is not None:
+            out = out + shared_linear(flat).squeeze(-1)
+        if len_u is not None and len_bias is not None and len_linear is not None:
+            # Exact full peptide length bucket (<=8, 9, 10, 11, 12, 13, 14+) from pfr[:, 2]=log1p(L)
+            pep_len = torch.round(torch.expm1(pfr[:, 2].float())).long()
+            l_bucket = (pep_len - 8).clamp(min=0, max=6).to(device=dev)
+            if use_unique:
+                # Compute (U, 7) allele x length-bucket linear scores ONCE instead of (B, S, R)
+                e_len_u = torch.einsum("lr,usr->uls", len_u.to(dtype=v_u.dtype), v_u) * inv_sqrt_r
+                len_scores_u = len_linear(e_len_u).squeeze(-1)  # (U, 7)
+                out = (
+                    out
+                    + len_bias[l_bucket].to(dtype=out.dtype)
+                    + len_scores_u[allele_indices, l_bucket]
+                )
+            else:
+                lu = len_u[l_bucket].to(dtype=v.dtype)
+                e_len = torch.einsum("br,bsr->bs", lu, v) * inv_sqrt_r
+                out = out + len_bias[l_bucket].to(dtype=out.dtype) + len_linear(e_len).squeeze(-1)
+        return out
 
 
 class DirectPocketBilinearHead(nn.Module):
-    """Pan-class, class-specific unblurred `9 × S` IMGT contact-energy scalar head.
+    """Pan-class unblurred `9 × S` IMGT contact-energy scalar head.
 
     Uses the exact 46-slot 3D-verified `mhcseqs.IMGT_PAN_CLASS_POCKET_SLOTS` union by default
     (or 58 legacy slots strictly when loading pre-#165 checkpoints). Added directly to
     per-register affinity scores (`assay_layer.score`) BEFORE register pooling — zero
     intervening Transformer or `LayerNorm` blur — so 2-3 residue MHC polymorphisms
     (`DRB1*04:01/04/05`, `DQ`, `HLA-A/B/C`) produce direct `O(1)` free-energy shifts `ΔG_contact`.
+
+    When `shared_factor=True`, decomposes peptide/pocket factors as `shared + Δ_class` so the
+    22 shared 3D IMGT pocket slots transfer contact chemistry causally across Class I & II
+    (improving both full Class II and zero-shot Leave-Allele-Out generalization).
     """
 
     def __init__(
@@ -705,10 +816,12 @@ class DirectPocketBilinearHead(nn.Module):
         d_hidden: int = 192,
         dropout: float = 0.15,
         pocket_slot_scheme: str = POCKET_SLOT_SCHEME_UNION46,
+        shared_factor: bool = False,
     ):
         super().__init__()
         self.mhc_classes = tuple(mhc_classes)
         self.pocket_slot_scheme = str(pocket_slot_scheme)
+        self.shared_factor = bool(shared_factor)
         pocket_idx = torch.tensor(
             canonical_pocket_slot_indices(self.pocket_slot_scheme), dtype=torch.long
         )
@@ -725,13 +838,170 @@ class DirectPocketBilinearHead(nn.Module):
                 for cls in self.mhc_classes
             }
         )
+        if self.shared_factor:
+            self.shared_pep_u = nn.Parameter(torch.zeros(9, IMGT_AA_VOCAB_SIZE, int(d_rank)))
+            self.shared_mhc_v = nn.Parameter(
+                torch.zeros(self.n_pocket_slots, IMGT_AA_VOCAB_SIZE, int(d_rank))
+            )
+            self.shared_pep_bias = nn.Parameter(torch.zeros(9, IMGT_AA_VOCAB_SIZE))
+            self.shared_mhc_bias = nn.Parameter(
+                torch.zeros(self.n_pocket_slots, IMGT_AA_VOCAB_SIZE)
+            )
+            self.shared_linear_energy = nn.Linear(9 * self.n_pocket_slots + 3, 1)
+            nn.init.zeros_(self.shared_linear_energy.weight)
+            nn.init.zeros_(self.shared_linear_energy.bias)
+            # Allele x Peptide-Length bilinear preference ΔG(allele, L) across 7 length buckets
+            # (<=8, 9, 10, 11, 12, 13, 14+); zero-init readout -> exact 0.0 step-0 perturbation.
+            self.len_u = nn.Parameter(torch.randn(2, 7, int(d_rank)) * 0.1)
+            self.len_bias = nn.Parameter(torch.zeros(2, 7))
+            self.len_linear = nn.Linear(self.n_pocket_slots, 1)
+            nn.init.zeros_(self.len_linear.weight)
+            nn.init.zeros_(self.len_linear.bias)
 
     def forward(
         self,
         core_aa_ids: torch.Tensor,
-        pan_groove_ids: torch.Tensor,
+        pan_groove_ids: torch.Tensor | None,
         pfr: torch.Tensor,
         mhc_class: str,
+        *,
+        unique_pan_groove_ids: torch.Tensor | None = None,
+        allele_indices: torch.Tensor | None = None,
+        allele_groups: list[tuple[int, torch.Tensor]] | None = None,
     ) -> torch.Tensor:
-        pocket_ids = pan_groove_ids.index_select(1, self.pocket_slot_idx)
-        return self.by_class[mhc_class](core_aa_ids, pocket_ids, pfr)
+        unique_pocket_ids = (
+            unique_pan_groove_ids.index_select(1, self.pocket_slot_idx)
+            if unique_pan_groove_ids is not None
+            else None
+        )
+        pocket_ids = (
+            pan_groove_ids.index_select(1, self.pocket_slot_idx)
+            if (pan_groove_ids is not None and unique_pocket_ids is None)
+            else None
+        )
+        if self.shared_factor:
+            cls_idx = 0 if mhc_class == "I" else 1
+            return self.by_class[mhc_class](
+                core_aa_ids,
+                pocket_ids,
+                pfr,
+                shared_u=self.shared_pep_u,
+                shared_v=self.shared_mhc_v,
+                shared_pb=self.shared_pep_bias,
+                shared_mb=self.shared_mhc_bias,
+                shared_linear=self.shared_linear_energy,
+                len_u=self.len_u[cls_idx],
+                len_bias=self.len_bias[cls_idx],
+                len_linear=self.len_linear,
+                unique_pocket_ids=unique_pocket_ids,
+                allele_indices=allele_indices,
+                allele_groups=allele_groups,
+            )
+        return self.by_class[mhc_class](
+            core_aa_ids,
+            pocket_ids,
+            pfr,
+            unique_pocket_ids=unique_pocket_ids,
+            allele_indices=allele_indices,
+            allele_groups=allele_groups,
+        )
+
+
+class IMGTPocketAlleleEncoder(nn.Module):
+    """Direct 46-slot 3D IMGT pocket allele encoder (unblurred residual onto `pocket_vec`).
+
+    Replaces scaffold-dominated global pooling with exact 3D peptide-contacting residue
+    identities on `mhcseqs.IMGT_PAN_CLASS_POCKET_SLOTS`. Zero-init final projection yields
+    exact `0.0` step-0 warm-start perturbation with immediate `O(1)` step-1 gradients.
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        *,
+        d_aa: int = 16,
+        dropout: float = 0.1,
+        pocket_slot_scheme: str = POCKET_SLOT_SCHEME_UNION46,
+    ):
+        super().__init__()
+        self.d_model = int(d_model)
+        self.d_aa = int(d_aa)
+        self.pocket_slot_scheme = str(pocket_slot_scheme)
+        pocket_idx = torch.tensor(
+            canonical_pocket_slot_indices(self.pocket_slot_scheme), dtype=torch.long
+        )
+        self.n_pocket_slots = int(pocket_idx.numel())
+        self.register_buffer("pocket_slot_idx", pocket_idx, persistent=False)
+        self.pocket_aa_emb = nn.Embedding(IMGT_AA_VOCAB_SIZE, self.d_aa)
+        in_dim = self.n_pocket_slots * self.d_aa + 2
+        self.mlp = nn.Sequential(
+            nn.LayerNorm(in_dim),
+            nn.Linear(in_dim, self.d_model),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.LayerNorm(self.d_model),
+            nn.Linear(self.d_model, self.d_model),
+        )
+        nn.init.zeros_(self.mlp[-1].weight)
+        nn.init.zeros_(self.mlp[-1].bias)
+
+    def forward(self, pan_groove_ids: torch.Tensor, mhc_class: str) -> torch.Tensor:
+        """pan_groove_ids: (202,) or (B, 202) -> (d_model,) or (B, d_model)."""
+        single = pan_groove_ids.dim() == 1
+        ids = pan_groove_ids.unsqueeze(0) if single else pan_groove_ids
+        pocket_ids = ids.index_select(1, self.pocket_slot_idx)
+        emb = self.pocket_aa_emb(pocket_ids).reshape(ids.size(0), -1)
+        cls_oh = emb.new_zeros((ids.size(0), 2))
+        cls_oh[:, 0 if mhc_class == "I" else 1] = 1.0
+        out = self.mlp(torch.cat([emb, cls_oh], dim=-1))
+        return out.squeeze(0) if single else out
+
+
+class IMGTPocketScalarOffset(nn.Module):
+    """Zero-init unblurred 46-slot IMGT pocket allele scalar offset.
+
+    Used to absorb allele-specific non-thermodynamic base-rate shifts in MS elution
+    (`elution_mhc_abundance_pocket`) and qualitative/HT yeast-display binding
+    (`qual_binding_allele_offset`) so those assays transfer pure within-allele motif
+    ranking into `pmhc_binding` without warping calibrated quantitative `IC50` intercepts.
+    """
+
+    def __init__(
+        self,
+        *,
+        d_aa: int = 8,
+        d_hidden: int = 64,
+        dropout: float = 0.1,
+        pocket_slot_scheme: str = POCKET_SLOT_SCHEME_UNION46,
+    ):
+        super().__init__()
+        self.d_aa = int(d_aa)
+        self.d_hidden = int(d_hidden)
+        self.pocket_slot_scheme = str(pocket_slot_scheme)
+        pocket_idx = torch.tensor(
+            canonical_pocket_slot_indices(self.pocket_slot_scheme), dtype=torch.long
+        )
+        self.n_pocket_slots = int(pocket_idx.numel())
+        self.register_buffer("pocket_slot_idx", pocket_idx, persistent=False)
+        self.pocket_aa_emb = nn.Embedding(IMGT_AA_VOCAB_SIZE, self.d_aa)
+        in_dim = self.n_pocket_slots * self.d_aa + 2
+        self.mlp = nn.Sequential(
+            nn.LayerNorm(in_dim),
+            nn.Linear(in_dim, self.d_hidden),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(self.d_hidden, 1),
+        )
+        nn.init.zeros_(self.mlp[-1].weight)
+        nn.init.zeros_(self.mlp[-1].bias)
+
+    def forward(self, pan_groove_ids: torch.Tensor, mhc_class: str) -> torch.Tensor:
+        """pan_groove_ids: (202,) or (B, 202) -> scalar or (B,)."""
+        single = pan_groove_ids.dim() == 1
+        ids = pan_groove_ids.unsqueeze(0) if single else pan_groove_ids
+        pocket_ids = ids.index_select(1, self.pocket_slot_idx)
+        emb = self.pocket_aa_emb(pocket_ids).reshape(ids.size(0), -1)
+        cls_oh = emb.new_zeros((ids.size(0), 2))
+        cls_oh[:, 0 if mhc_class == "I" else 1] = 1.0
+        out = self.mlp(torch.cat([emb, cls_oh], dim=-1)).squeeze(-1)
+        return out.squeeze(0) if single else out

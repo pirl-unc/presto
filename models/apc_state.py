@@ -10,12 +10,51 @@ from __future__ import annotations
 import math
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 from ..data.modular import STATES, EXPOSURE_STATES
 from . import apm_state as biology
 
 
 APC_PREFIXES = ("component:", "activity:", "cell_type:", "cytokine:", "pathway:", "intervention:")
+
+# Canonical positive antigen-processing / presentation machinery genes whose continuous RNA
+# abundance (log1p TPM) biologically supports presentation in their scoped MHC class.
+# Explicitly excludes inhibitory regulators such as HLA-DO (HLA-DOA / HLA-DOB).
+POSITIVE_APM_TPM_GENES = frozenset(
+    {
+        "B2M",
+        "TAP1",
+        "TAP2",
+        "TAPBP",
+        "ERAP1",
+        "ERAP2",
+        "PSMB8",
+        "PSMB9",
+        "PSMB10",
+        "CALR",
+        "CANX",
+        "PDIA3",
+        "CIITA",
+        "HLA_DMA",
+        "HLA_DMB",
+        "HLA_DM",
+        "CTSS",
+        "CD74",
+    }
+)
+
+# Canonical inhibitory / negative-regulator APM genes whose overexpression suppresses
+# canonical antigen presentation and whose knockout relieves suppression (e.g. HLA-DO
+# inhibits HLA-DM peptide editing; USP7 KO increases Class I yield to ~132% of WT in
+# Shapiro 2025 HAP1 immunopeptidomics).
+INHIBITORY_APM_GENES = frozenset({"HLA-DO", "HLA-DOA", "HLA-DOB", "USP7"})
+
+
+def apm_gene_direction(gene: str) -> float:
+    """Return +1.0 for presentation-supporting APM genes, -1.0 for inhibitory regulators."""
+    norm = gene.strip().upper().replace("_", "-")
+    return -1.0 if norm in INHIBITORY_APM_GENES else 1.0
 
 
 def factor_classes(name):
@@ -96,11 +135,48 @@ class HarmonizedAPCState(nn.Module):
         nn.init.zeros_(self.supply.weight)
         nn.init.zeros_(self.supply.bias)
         nn.init.zeros_(self.selection.weight)
+        self.monotonic_tpm_gate = bool(getattr(config, "monotonic_tpm_gate", False))
+        if self.monotonic_tpm_gate:
+            mono_mask = []
+            for _, family, name, part, _ in self.columns:
+                norm_name = name.upper().replace("-", "_")
+                norm_name = {"ERAAP": "ERAP1", "GILT": "IFI30"}.get(norm_name, norm_name)
+                is_pos_tpm = (
+                    family == "activity" and part == "value" and norm_name in POSITIVE_APM_TPM_GENES
+                )
+                mono_mask.append(1.0 if is_pos_tpm else 0.0)
+            self.register_buffer("tpm_mono_mask", torch.tensor(mono_mask, dtype=torch.float32))
+            self.tpm_mono_raw = nn.Parameter(torch.zeros(len(self.columns)))
+        self.monotonic_discrete_apm_gate = bool(
+            getattr(config, "monotonic_discrete_apm_gate", False)
+        )
+        if self.monotonic_discrete_apm_gate:
+            disc_signs = []
+            for _, family, name, part, _ in self.columns:
+                sign = 0.0
+                if family == "component" and part in ("lost", "reduced"):
+                    norm_name = name.upper().replace("-", "_")
+                    norm_name = {"ERAAP": "ERAP1", "GILT": "IFI30"}.get(norm_name, norm_name)
+                    scale = 1.0 if part == "lost" else 0.5
+                    if norm_name in POSITIVE_APM_TPM_GENES:
+                        sign = -scale
+                    elif name.upper().replace("_", "-") in INHIBITORY_APM_GENES:
+                        sign = +scale
+                elif family == "cytokine" and name.upper() == "IFNG":
+                    if part == "present":
+                        sign = +1.0
+                    elif part == "absent":
+                        sign = -1.0
+                disc_signs.append(sign)
+            self.register_buffer(
+                "discrete_mono_sign", torch.tensor(disc_signs, dtype=torch.float32)
+            )
+            self.discrete_mono_raw = nn.Parameter(torch.zeros(len(self.columns)))
 
     def residual_penalty(self):
         return self.encoder.weight.square().sum()
 
-    def features(self, components, cell):
+    def _feature_values(self, components, cell) -> list[float]:
         values = []
         for _, family, name, part, _ in self.columns:
             if family == "component":
@@ -144,17 +220,121 @@ class HarmonizedAPCState(nn.Module):
                 )
                 value = float(claims[name].state == part)
             values.append(value)
-        return self.encoder.weight.new_tensor(values)
+        return values
 
-    def forward(self, components, cell, mhc_class, source_vector, mhc_hidden):
+    def features(self, components, cell):
+        return self.encoder.weight.new_tensor(self._feature_values(components, cell))
+
+    def compute_state_and_supply_flat(
+        self,
+        meta_items: list[tuple[dict, object, str]],
+        source_vecs: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Flat-tensor equivalent of ``compute_state_and_supply_batch`` (zero unbind/re-stack)."""
+        feat_rows = [self._feature_values(comps, cell) for comps, cell, _ in meta_items]
+        features = self.encoder.weight.new_tensor(feat_rows)
+        cls_idx = torch.tensor(
+            [0 if mc == "I" else 1 for _, _, mc in meta_items],
+            dtype=torch.long,
+            device=features.device,
+        )
+        masks_2 = torch.stack([self.mask_i, self.mask_ii], dim=0)
+        masks = masks_2.index_select(0, cls_idx)
+        masked_feats = features * masks
+        states = torch.tanh(self.encoder(masked_feats))
+        supplies = (self.supply(source_vecs) * states).sum(-1)
+        if self.monotonic_tpm_gate:
+            raw = F.softplus(self.tpm_mono_raw) - math.log(2.0)
+            pos = raw.clamp_min(0.0)
+            ste = pos + (raw - pos) - (raw - pos).detach()
+            w_pos = 0.5 * torch.tanh(ste)
+            tpm_bonus = (masked_feats * self.tpm_mono_mask.unsqueeze(0) * w_pos.unsqueeze(0)).sum(
+                -1
+            )
+            supplies = supplies + tpm_bonus
+        if self.monotonic_discrete_apm_gate:
+            d_raw = F.softplus(self.discrete_mono_raw) - math.log(2.0)
+            d_pos = d_raw.clamp_min(0.0)
+            d_ste = d_pos + (d_raw - d_pos) - (d_raw - d_pos).detach()
+            d_w = 1.0 * torch.tanh(d_ste)
+            disc_bonus = (
+                masked_feats * self.discrete_mono_sign.unsqueeze(0) * d_w.unsqueeze(0)
+            ).sum(-1)
+            supplies = supplies + disc_bonus
+        return supplies, states
+
+    def compute_state_and_supply_batch(
+        self,
+        items: list[tuple[dict, object, str, torch.Tensor]],
+    ) -> list[tuple[torch.Tensor, dict]]:
+        """Batched equivalent of ``compute_state_and_supply`` across multiple rows."""
+        if not items:
+            return []
+        feat_rows = [self._feature_values(comps, cell) for comps, cell, _, _ in items]
+        features = self.encoder.weight.new_tensor(feat_rows)
+        masks = torch.stack(
+            [self.mask_i if mc == "I" else self.mask_ii for _, _, mc, _ in items], dim=0
+        )
+        source_vecs = torch.stack([sv for _, _, _, sv in items], dim=0)
+        masked_feats = features * masks
+        states = torch.tanh(self.encoder(masked_feats))
+        supplies = (self.supply(source_vecs) * states).sum(-1)
+        if self.monotonic_tpm_gate:
+            raw = F.softplus(self.tpm_mono_raw) - math.log(2.0)
+            pos = raw.clamp_min(0.0)
+            ste = pos + (raw - pos) - (raw - pos).detach()
+            w_pos = 0.5 * torch.tanh(ste)
+            tpm_bonus = (masked_feats * self.tpm_mono_mask.unsqueeze(0) * w_pos.unsqueeze(0)).sum(
+                -1
+            )
+            supplies = supplies + tpm_bonus
+        if self.monotonic_discrete_apm_gate:
+            d_raw = F.softplus(self.discrete_mono_raw) - math.log(2.0)
+            d_pos = d_raw.clamp_min(0.0)
+            d_ste = d_pos + (d_raw - d_pos) - (d_raw - d_pos).detach()
+            d_w = 1.0 * torch.tanh(d_ste)
+            disc_bonus = (
+                masked_feats * self.discrete_mono_sign.unsqueeze(0) * d_w.unsqueeze(0)
+            ).sum(-1)
+            supplies = supplies + disc_bonus
+        feat_names = [c[0] for c in self.columns]
+        sup_u = supplies.unbind(0)
+        feat_u = features.unbind(0)
+        st_u = states.unbind(0)
+        return [
+            (
+                sup_u[i],
+                {
+                    "feature_names": feat_names,
+                    "features": feat_u[i],
+                    "pathway_mask": self.mask_i if items[i][2] == "I" else self.mask_ii,
+                    "state": st_u[i],
+                },
+            )
+            for i in range(len(items))
+        ]
+
+    def compute_state_and_supply(self, components, cell, mhc_class, source_vector):
         features = self.features(components, cell)
         mask = self.mask_i if mhc_class == "I" else self.mask_ii
         state = torch.tanh(self.encoder(features * mask))
         supply = (self.supply(source_vector) * state).sum(-1)
-        selection = (self.selection(mhc_hidden) * state).sum(-1)
+        if self.monotonic_tpm_gate:
+            raw = F.softplus(self.tpm_mono_raw) - math.log(2.0)
+            pos = raw.clamp_min(0.0)
+            ste = pos + (raw - pos) - (raw - pos).detach()
+            w_pos = 0.5 * torch.tanh(ste)
+            tpm_bonus = (features * mask * self.tpm_mono_mask * w_pos).sum(-1)
+            supply = supply + tpm_bonus
+        if self.monotonic_discrete_apm_gate:
+            d_raw = F.softplus(self.discrete_mono_raw) - math.log(2.0)
+            d_pos = d_raw.clamp_min(0.0)
+            d_ste = d_pos + (d_raw - d_pos) - (d_raw - d_pos).detach()
+            d_w = 1.0 * torch.tanh(d_ste)
+            disc_bonus = (features * mask * self.discrete_mono_sign * d_w).sum(-1)
+            supply = supply + disc_bonus
         return (
             supply,
-            selection,
             {
                 "feature_names": [c[0] for c in self.columns],
                 "features": features,
@@ -162,3 +342,13 @@ class HarmonizedAPCState(nn.Module):
                 "state": state,
             },
         )
+
+    def compute_selection(self, state, mhc_hidden):
+        return (self.selection(mhc_hidden) * state).sum(-1)
+
+    def forward(self, components, cell, mhc_class, source_vector, mhc_hidden):
+        supply, diagnostics = self.compute_state_and_supply(
+            components, cell, mhc_class, source_vector
+        )
+        selection = self.compute_selection(diagnostics["state"], mhc_hidden)
+        return supply, selection, diagnostics

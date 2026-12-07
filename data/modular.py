@@ -17,6 +17,7 @@ from .tcell_assay import INTENSITY_LEVELS, TCellTrack
 
 SCHEMA = "presto.modular.observation.v1"
 AA = "ACDEFGHIKLMNPQRSTVWY"
+_AA_SET = frozenset(AA)
 STATES = ("reference", "intact", "reduced", "lost", "unknown")
 EXPOSURE_STATES = ("present", "absent", "unknown")
 ROLES = ("mhc1", "mhc2", "immune", "apc", "repertoire", "tcr_a", "tcr_b", "antigen")
@@ -116,6 +117,18 @@ ENDPOINTS = {
     ),
     "ms_response": Endpoint("detector", "binary", binary=True, parts=("ms_response",)),
     "digest_observation": Endpoint("digest", "binary", binary=True, parts=("digest",)),
+    "proteasome_observation": Endpoint(
+        "proteasome", "binary", binary=True, parts=("processing", "ms_response")
+    ),
+    "elution_processing_observation": Endpoint(
+        "elution_processing", "binary", binary=True, parts=("processing", "ms_response")
+    ),
+    "untyped_mhc_ms_observation": Endpoint(
+        "untyped_mhc_ms",
+        "binary",
+        binary=True,
+        parts=("untyped_mhc_nuisance", "ms_response"),
+    ),
     "tcell_response": Endpoint("cellular", "binary", binary=True),
     "tcr_binding": Endpoint("tcr", "binary", binary=True),
     "tcr_response": Endpoint("tcr_cellular", "binary", binary=True),
@@ -143,7 +156,7 @@ def sequence(value: str, *, required: bool = True, max_length: int = 512) -> str
     """Validate, never normalize away unsupported residues or truncate."""
     if not isinstance(value, str) or (required and not value):
         raise ValueError("required canonical amino-acid sequence is missing")
-    if set(value) - set(AA) or len(value) > max_length:
+    if len(value) > max_length or not _AA_SET.issuperset(value):
         raise ValueError("unsupported residues or sequence length")
     return value
 
@@ -157,6 +170,7 @@ class MHCInput:
     species1: str | None = None
     species2: str | None = None
     provenance: dict[str, Any] = field(default_factory=dict)
+    grooves_on_same_chain: bool | None = None
 
     def validate(self, max_length: int = 512, *, allow_partial: bool = False) -> None:
         sequence(self.groove1, required=not allow_partial, max_length=max_length)
@@ -166,6 +180,21 @@ class MHCInput:
         for value in (self.mhc_class, self.class_override):
             if value is not None and value not in ("I", "II"):
                 raise ValueError(f"unsupported MHC class: {value}")
+        if self.grooves_on_same_chain is not None and type(self.grooves_on_same_chain) is not bool:
+            raise ValueError("grooves_on_same_chain must be boolean or None")
+
+
+def mhc_grooves_on_same_chain(mhc: MHCInput, mhc_class: str) -> bool:
+    """Return True when groove1 and groove2 sit on the same polypeptide chain.
+
+    Natural MHC Class I (alpha1 + alpha2 on one heavy chain) -> True;
+    natural MHC Class II (alpha1 + beta1 heterodimer) -> False.
+    An explicit boolean override on ``MHCInput.grooves_on_same_chain`` takes precedence
+    (e.g. engineered single-chain Class II constructs).
+    """
+    if mhc.grooves_on_same_chain is not None:
+        return bool(mhc.grooves_on_same_chain)
+    return str(mhc_class).upper() == "I"
 
 
 @dataclass(frozen=True)
@@ -307,8 +336,13 @@ class Context:
     ordinal_overrides: dict[str, OrdinalValue] = field(default_factory=dict)
     preparation: dict[str, float] = field(default_factory=dict)
     preparation_units: dict[str, str] = field(default_factory=dict)
+    ms_assay: dict[str, str] = field(default_factory=dict)
 
     def validate(self, max_length: int = 512) -> None:
+        if self.ms_assay:
+            from ..models.ms_assay import validate_ms_assay_context
+
+            validate_ms_assay_context(self.ms_assay)
         for values in (self.ordinal_values, self.ordinal_overrides):
             if any(
                 not isinstance(name, str) or not name.strip() or not isinstance(value, OrdinalValue)
@@ -443,8 +477,20 @@ class Observation:
             sequence(self.peptide, max_length=max_length)
             if route in ("pmhc", "cellular", "tcr", "tcr_cellular") and not self.mhc:
                 raise ValueError("endpoint requires resolved MHC grooves")
-            if len(self.mhc) > 1 and "cellular" not in spec.parts:
-                raise ValueError("only elution observations support candidate MHC bags")
+            if route in ("elution_processing", "untyped_mhc_ms"):
+                if self.mhc:
+                    raise ValueError(f"{self.endpoint} is allele-less and forbids MHC grooves")
+                if self.provenance.get("processing_mhc_class") not in ("I", "II"):
+                    raise ValueError(
+                        f"{self.endpoint} requires "
+                        "provenance['processing_mhc_class'] in ('I', 'II')"
+                    )
+            if (
+                len(self.mhc) > 1
+                and route not in ("cellular", "pmhc")
+                and "cellular" not in spec.parts
+            ):
+                raise ValueError("only cellular and pMHC observations support candidate MHC bags")
             if route in ("tcr", "tcr_cellular") and not (self.tcr_a and self.tcr_b):
                 raise ValueError("paired TCR sequences required")
             if self.value is not None:
@@ -467,6 +513,11 @@ class Observation:
             del data["tcell_intensity"]
         if not self.context.candidate_junctions:
             del data["context"]["candidate_junctions"]
+        if not self.context.ms_assay:
+            del data["context"]["ms_assay"]
+        for cand in data.get("mhc", ()):
+            if cand.get("grooves_on_same_chain") is None:
+                cand.pop("grooves_on_same_chain", None)
         return data
 
     @classmethod
@@ -612,11 +663,16 @@ class TargetScaleFitter:
             m2 += delta * (value - mean)
             self.moments[row.endpoint] = [count, mean, m2, first, varied or value != first]
 
-    def finish(self, floor: float = 1e-3) -> dict[str, TargetScale]:
+    def finish(
+        self, floor: float = 1e-3, *, allow_degenerate: bool = False
+    ) -> dict[str, TargetScale]:
         result = {}
         for endpoint in sorted(self.active):
             count, mean, m2, _, varied = self.moments.get(endpoint, [0, 0.0, 0.0, None, False])
             if count < 2 or not varied:
+                if allow_degenerate and count >= 1:
+                    result[endpoint] = TargetScale(mean, 1.0, max(2, count), floor)
+                    continue
                 raise ValueError(f"{endpoint}: need two distinct exact training values")
             result[endpoint] = TargetScale(
                 mean, max(floor, math.sqrt(max(0.0, m2) / count)), count, floor

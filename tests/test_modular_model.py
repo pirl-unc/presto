@@ -247,7 +247,10 @@ def test_candidate_bag_is_one_loss_and_duplicate_candidates_do_not_change_score(
     duplicated = replace(original, mhc=original.mhc * 2)
     torch.testing.assert_close(network([original])[0].value, network([duplicated])[0].value)
     multi = replace(original, mhc=(*original.mhc, MHCInput("VVVVVVVV", "YYYYYYYY", "I")))
+    reversed_multi = replace(multi, mhc=tuple(reversed(multi.mhc)))
     outputs = network([multi])
+    rev_outputs = network([reversed_multi])
+    torch.testing.assert_close(outputs[0].value, rev_outputs[0].value, atol=0.0, rtol=0.0)
     loss, counts = batch_loss(network, [multi], outputs, {})
     assert counts == {"elution_observation": 1}
     assert loss.item() == pytest.approx(torch.nn.functional.softplus(-outputs[0].value).item())

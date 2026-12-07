@@ -237,8 +237,11 @@ def test_qualitative_binding_reverses_concentration_decoder_polarity():
 
 
 def test_route_validation_and_unknown_registry():
-    with pytest.raises(ValueError, match="biological endpoint route"):
-        PrestoConfig(assay_tracks=(replace(RADIO, preparation="cellular"),))
+    with pytest.raises(ValueError, match="unsupported assay preparation"):
+        PrestoConfig(assay_tracks=(replace(RADIO, preparation="bulk"),))
+    # Cellular binding assays (e.g. live-cell competitive IC50/KD) are allowed on pmhc endpoints.
+    cfg_cell = PrestoConfig(assay_tracks=(replace(RADIO, preparation="cellular"),))
+    assert len(cfg_cell.assay_tracks) == 1
     cellular = AssayTrack("tcell_response", "cellular", "functional", "fluorescence")
     with pytest.raises(ValueError, match="factorized assay-track endpoint"):
         PrestoConfig(endpoints=("tcell_response",), assay_tracks=(cellular,))

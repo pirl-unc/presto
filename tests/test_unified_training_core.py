@@ -1,19 +1,15 @@
 """Shared execution and full-context software fixtures; no accuracy claims."""
 
 from dataclasses import asdict, replace
-import importlib
-import json
 from pathlib import Path
 
 import pytest
 import torch
 
-from presto.cli import train as cli
 from presto.data.modular import AA, MHCInput, Observation, TargetScale, fit_target_scales
 from presto.models import Presto, PrestoConfig
 from presto.models.modular import ModularConfig, ModularPresto
 from presto.models.presto import MODEL_VERSION, candidates
-from presto.training import Trainer
 from presto.training.modular import (
     initialize_from_checkpoint,
     load_checkpoint,
@@ -92,15 +88,16 @@ def test_single_nine_mer_uses_identical_interaction_for_both_classes():
 
 @pytest.mark.parametrize("direction", [-1, 1])
 def test_register_pool_is_normalized_monotone_and_has_softmax_derivatives(direction):
+    model = Presto(PrestoConfig(dropout=0)).eval()
     scores = torch.tensor([-2.0, 0.7, 3.0], requires_grad=True)
-    pooled, weights = Presto._pool_registers(scores, direction)
+    pooled, weights = model._pool_registers(scores, direction)
     gradient = torch.autograd.grad(pooled, scores)[0]
     torch.testing.assert_close(gradient, weights)
     assert torch.all(gradient > 0)
     assert weights.argmax() == (0 if direction == -1 else 2)
-    duplicate, _ = Presto._pool_registers(scores.repeat(2), direction)
+    duplicate, _ = model._pool_registers(scores.repeat(2), direction)
     torch.testing.assert_close(duplicate, pooled)
-    singleton, singleton_weights = Presto._pool_registers(scores[:1], direction)
+    singleton, singleton_weights = model._pool_registers(scores[:1], direction)
     assert torch.equal(singleton, scores[0])
     assert torch.equal(singleton_weights, torch.ones(1))
 
@@ -121,7 +118,7 @@ def test_i_only_training_learns_exact_parameters_used_by_ii_registers():
         assert torch.equal(tensor, expanded.state_dict()[name])
     candidate = expanded([row()])[0]
     registers = candidate.diagnostics["candidates"][0]["registers"][0]
-    expected, weights = Presto._pool_registers(registers["candidate_scores"], -1)
+    expected, weights = expanded._pool_registers(registers["candidate_scores"], -1)
     torch.testing.assert_close(candidate.value, expected)
     torch.testing.assert_close(registers["weights"], weights)
     # Retain the original model's supported-class boundary.
@@ -249,36 +246,6 @@ def test_historical_modular_checkpoint_replays_but_cannot_train(tmp_path, versio
         initialize_from_checkpoint(Presto(PrestoConfig()), path)
 
 
-def test_all_script_launchers_are_aliases_of_one_manifest_entrypoint(tmp_path, capsys):
-    from test_modular_training import fixture_manifest
-
-    root = Path(__file__).resolve().parents[1]
-    inventory = json.loads((root / "tasks/unified_training_core_20261027_archive.json").read_text())
-    names = inventory["active_launchers"] + [
-        "distributional_ba.train",
-        "distributional_ba.pretrain_mhc",
-    ]
-    manifest, _ = fixture_manifest(tmp_path)
-    for name in names:
-        module = importlib.import_module(f"presto.scripts.{name}")
-        assert module.main is cli.main
-        assert module.run is cli.run
-        result = module.main(["--manifest", str(manifest), "--preflight"])
-        assert result["training_labels"] == {"ic50": 2}
-        capsys.readouterr()
-
-
-def test_public_trainer_executes_the_canonical_fit(tmp_path):
-    from test_modular_training import fixture_manifest
-
-    manifest, _ = fixture_manifest(tmp_path)
-    trainer = Trainer(manifest)
-    result = trainer.fit(tmp_path / "run")
-    model, _, _ = load_checkpoint(tmp_path / "run/selected.pt")
-    assert type(model) is Presto
-    assert result["steps"] == 2
-
-
 def test_active_training_has_one_optimizer_step():
     """An added standalone loop must not escape the shared training contract."""
     import ast
@@ -299,11 +266,8 @@ def test_active_training_has_one_optimizer_step():
     assert backward_files == step_files == {"training/modular.py"}
 
 
-def test_observation_predictor_is_an_alias_and_legacy_wrapper_cannot_be_created():
+def test_observation_predictor_is_an_alias():
     from presto.inference import ObservationPredictor
     from presto.inference.modular import ModularPredictor
-    from presto.models.tcr_specificity import TCRSpecificityModel
 
     assert ObservationPredictor is ModularPredictor
-    with pytest.raises(ValueError, match="Separate TCR models are retired"):
-        TCRSpecificityModel(None)

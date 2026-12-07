@@ -20,6 +20,7 @@ invariant to cellular/APC context and flanking sequence context.
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import torch
 from torch import nn
@@ -246,11 +247,11 @@ class SharedProcessingModule(nn.Module):
                 merged[key] = assertion.state
         return merged
 
-    def _encode_apc_columns(
+    def _encode_apc_values(
         self, cell, columns: tuple[tuple[str, str, str, tuple[str, ...]], ...]
-    ) -> torch.Tensor:
+    ) -> list[float]:
         if not columns:
-            return self.supply_readout.weight.new_zeros(0)
+            return []
         claims = self._effective_interventions(cell)
         by_gene: dict[str, list[tuple[str, str]]] = {}
         for key, state in claims.items():
@@ -258,7 +259,7 @@ class SharedProcessingModule(nn.Module):
             if parsed is not None:
                 by_gene.setdefault(parsed[1], []).append((parsed[0], state))
 
-        values = []
+        values: list[float] = []
         for _, family, name, _ in columns:
             if family == "gene":
                 loss = 0.0
@@ -287,7 +288,14 @@ class SharedProcessingModule(nn.Module):
                     values.append(-0.35)
                 else:
                     values.append(0.0)
-        return self.supply_readout.weight.new_tensor(values)
+        return values
+
+    def _encode_apc_columns(
+        self, cell, columns: tuple[tuple[str, str, str, tuple[str, ...]], ...]
+    ) -> torch.Tensor:
+        if not columns:
+            return self.supply_readout.weight.new_zeros(0)
+        return self.supply_readout.weight.new_tensor(self._encode_apc_values(cell, columns))
 
     def apc_features(self, cell) -> torch.Tensor:
         return self._encode_apc_columns(cell, self.pan_columns)
@@ -431,26 +439,9 @@ class SharedProcessingModule(nn.Module):
             else torch.cat([interior, exterior], 0)
         )
 
-    def forward(
-        self,
-        row,
-        mhc,
-        encoded: dict[str, torch.Tensor],
-        token_states: dict[str, torch.Tensor],
-        register_candidates: list[tuple[int, str, list[float]]],
-        mhc_class: str,
-        cell,
-        affinity_scores: torch.Tensor,
-        affinity_direction: int,
-        apc_state: torch.Tensor | None = None,
-        pmhc_hidden: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
-        """Return `(supply_shift, register_selection, diagnostics)`.
-
-        `supply_shift` is strictly MHC-candidate-independent; `register_selection`
-        carries register overhang/PFR scores, pMHC-specific APC compatibility,
-        sequence-routed HLA locus gating, and chaperone editing selectivity.
-        """
+    def _base_supply_hidden(
+        self, row, token_states: dict[str, torch.Tensor], mhc_class: str
+    ) -> torch.Tensor:
         pep_states = token_states[row.peptide]
         feat_n = self._boundary_features(row, token_states, mhc_class, "N")
         feat_c = self._boundary_features(row, token_states, mhc_class, "C")
@@ -473,9 +464,29 @@ class SharedProcessingModule(nn.Module):
             all_pool = conv_feat.mean(-1)
             conv_hidden = self.junction_conv_proj(torch.cat([cut_pool, all_pool], dim=-1)).sum(0)
             base_in = F.gelu(b_hidden + l_hidden + conv_hidden)
-            base_hidden = self.supply_norm(base_in + self.boundary_mlp(base_in))
-        else:
-            base_hidden = self.supply_norm(F.gelu(b_hidden + l_hidden))
+            return self.supply_norm(base_in + self.boundary_mlp(base_in))
+        return self.supply_norm(F.gelu(b_hidden + l_hidden))
+
+    def supply_core_only(
+        self, row, token_states: dict[str, torch.Tensor], mhc_class: str
+    ) -> torch.Tensor:
+        """Pure peptide+flank processing supply (zero MHC/APC dependency)."""
+        base_hidden = self._base_supply_hidden(row, token_states, mhc_class)
+        supply_cap = 2.25 if self.v2 else 1.35
+        return supply_cap * torch.tanh(self.supply_readout(base_hidden).squeeze(-1))
+
+    def compute_allele_invariant(
+        self,
+        row,
+        token_states: dict[str, torch.Tensor],
+        register_candidates: list[tuple[int, str, list[float]]],
+        mhc_class: str,
+        cell,
+        apc_state: torch.Tensor | None = None,
+    ) -> dict[str, Any]:
+        """Compute all MHC-allele-independent supply and register-overhang terms once per row."""
+        pep_states = token_states[row.peptide]
+        base_hidden = self._base_supply_hidden(row, token_states, mhc_class)
 
         gamma = pep_states.new_zeros(self.d_model)
         if self.state_width and apc_state is not None:
@@ -499,36 +510,425 @@ class SharedProcessingModule(nn.Module):
         )
         supply_shift = supply_core + yield_shift
 
-        # Register PFR / overhang selection + pMHC/groove x APC selection + chaperone editing
         reg_feats = self._register_features(row.peptide, pep_states, register_candidates, mhc_class)
         reg_hidden = self.register_norm(F.gelu(self.register_input(reg_feats)))
         if apc_vec is not None:
             reg_hidden = (1.0 + 0.30 * torch.tanh(self.register_apc_film(apc_vec))) * reg_hidden
         reg_scores = 0.65 * torch.tanh(self.register_readout(reg_hidden).squeeze(-1))
 
-        groove_repr = torch.cat([encoded[mhc.groove1].detach(), encoded[mhc.groove2].detach()], -1)
-        groove_centered = F.layer_norm(groove_repr, (2 * self.d_model,))
+        raw_hla = (
+            self._encode_apc_columns(cell, self.hla_columns)
+            if (self.hla_columns and mhc_class == "I")
+            else None
+        )
+        pmhc_apc_vec = self.pmhc_apc_proj(apc_vec) if apc_vec is not None else None
+        groove_apc_vec = self.groove_apc_proj(apc_vec) if apc_vec is not None else None
+        edit_apc_vec = self.edit_apc(apc_vec) if apc_vec is not None else None
+        return {
+            "supply_core": supply_core,
+            "yield_shift": yield_shift,
+            "supply_shift": supply_shift,
+            "apc_vec": apc_vec,
+            "pmhc_apc_vec": pmhc_apc_vec,
+            "groove_apc_vec": groove_apc_vec,
+            "edit_apc_vec": edit_apc_vec,
+            "masked_pan": masked_pan,
+            "reg_scores": reg_scores,
+            "raw_hla": raw_hla,
+            "zero": pep_states.new_zeros(()),
+        }
+
+    def compute_allele_invariant_batch(
+        self,
+        items: list[
+            tuple[object, list[tuple[int, str, list[float]]], str, object, torch.Tensor | None]
+        ],
+        token_states: dict[str, torch.Tensor],
+        *,
+        apc_states_mat: torch.Tensor | None = None,
+        return_flat: bool = False,
+    ) -> list[dict[str, Any]] | dict[str, Any]:
+        """Batched equivalent of ``compute_allele_invariant`` across multiple rows.
+
+        Collapses per-row boundary/length/conv/APC/register MLPs and hundreds of per-register
+        `new_tensor` CPU->GPU transfers into single batched tensor operations.
+        """
+        if not items:
+            return {} if return_flat else []
+        bsz = len(items)
+        ref = (
+            token_states.bucket_states[0]
+            if hasattr(token_states, "bucket_states")
+            else next(iter(token_states.values()))
+        )
+        dev, dtype = ref.device, ref.dtype
+        zero_scalar = ref.new_zeros(())
+        r = self.radius
+
+        # 1. Flat token buffer gather for ALL N & C boundary + v2 junction features!
+        seq_off: dict[str, int] = {}
+        buf_parts: list[torch.Tensor] = [torch.zeros((1, self.d_model), device=dev, dtype=dtype)]
+        buf_len = 1
+
+        def _reg(seq: str) -> tuple[int, int]:
+            nonlocal buf_len
+            if not seq:
+                return 0, 0
+            off = seq_off.get(seq)
+            if off is None:
+                off = buf_len
+                st = token_states[seq]
+                seq_off[seq] = off
+                buf_parts.append(st)
+                buf_len += st.size(0)
+            return off, len(seq)
+
+        b_gather_idxs: list[int] = []
+        j_gather_idxs: list[int] = []
+        b_flag_rows: list[list[float]] = []
+        len_rows: list[list[float]] = []
+
+        for row, _rc, mhc_class, _cell, _apc_s in items:
+            pep = row.peptide
+            pep_len = len(pep)
+            p_off, _ = _reg(pep)
+            context = row.context
+            len_rows.append(
+                [
+                    math.log(pep_len / 9.0),
+                    (pep_len - 12.0) / 8.0,
+                    9.0 / pep_len,
+                    *[
+                        math.exp(-0.5 * ((pep_len - center) / sigma) ** 2)
+                        for center, sigma in _LENGTH_RBF_BASIS
+                    ],
+                    float(mhc_class == "I"),
+                    float(mhc_class == "II"),
+                ]
+            )
+            int_take = min(r, pep_len)
+            int_pad = r - int_take
+            for side in ("N", "C"):
+                flank = context.source_n if side == "N" else context.source_c
+                if side == "N":
+                    int_b = list(range(p_off, p_off + int_take)) + [0] * int_pad
+                    int_j = int_b
+                    term_aa = pep[0]
+                    penult_aa = pep[1] if pep_len > 1 else pep[0]
+                else:
+                    c_start = p_off + pep_len - int_take
+                    int_raw = list(range(c_start, c_start + int_take))
+                    int_b = int_raw + [0] * int_pad
+                    int_j = ([0] * int_pad + int_raw) if int_pad else int_raw
+                    term_aa = pep[-1]
+                    penult_aa = pep[-2] if pep_len > 1 else pep[-1]
+                if flank:
+                    f_off, f_len = _reg(flank)
+                    ext_take = min(r, f_len)
+                    pad_len = r - ext_take
+                    if side == "N":
+                        ext_idx = [0] * pad_len + list(
+                            range(f_off + f_len - ext_take, f_off + f_len)
+                        )
+                        ext_present = [0.0] * pad_len + [1.0] * ext_take
+                    else:
+                        ext_idx = list(range(f_off, f_off + ext_take)) + [0] * pad_len
+                        ext_present = [1.0] * ext_take + [0.0] * pad_len
+                else:
+                    ext_idx = [0] * r
+                    ext_present = [0.0] * r
+                terminus = context.n_terminus if side == "N" else context.c_terminus
+                b_gather_idxs.extend(int_b)
+                b_gather_idxs.extend(ext_idx)
+                b_flag_rows.append(
+                    [
+                        *ext_present,
+                        float(term_aa in _HYDROPHOBIC),
+                        float(term_aa in _BASIC),
+                        float(term_aa in _ACIDIC),
+                        float(term_aa == "P"),
+                        float(penult_aa == "P"),
+                        float(penult_aa in _ACIDIC),
+                        float(penult_aa in _HYDROPHOBIC),
+                        float(flank is not None),
+                        float(side == "N"),
+                        float(side == "C"),
+                        float(terminus or False),
+                        float(terminus is not None),
+                        float(mhc_class == "I"),
+                        float(mhc_class == "II"),
+                    ]
+                )
+                if self.v2:
+                    if side == "N":
+                        j_gather_idxs.extend(ext_idx)
+                        j_gather_idxs.extend(int_j)
+                    else:
+                        j_gather_idxs.extend(int_j)
+                        j_gather_idxs.extend(ext_idx)
+
+        flat_buf = torch.cat(buf_parts, dim=0)
+        b_idx_t = torch.tensor(b_gather_idxs, dtype=torch.long, device=dev)
+        b_int_ext_mat = flat_buf.index_select(0, b_idx_t).view(2 * bsz, 2 * r * self.d_model)
+        b_feats = torch.cat([b_int_ext_mat, ref.new_tensor(b_flag_rows)], dim=-1)
+        b_hidden = self.boundary_input(b_feats).view(bsz, 2, -1).sum(dim=1)
+        l_hidden = self.length_input(ref.new_tensor(len_rows))
+        if self.v2:
+            j_idx_t = torch.tensor(j_gather_idxs, dtype=torch.long, device=dev)
+            j_seq = (
+                flat_buf.index_select(0, j_idx_t).view(2 * bsz, 2 * r, self.d_model).transpose(1, 2)
+            )
+            conv_feat = torch.cat(
+                [F.gelu(self.junction_conv3(j_seq)), F.gelu(self.junction_conv5(j_seq))], dim=1
+            )
+            cut_pool = conv_feat[:, :, self.radius - 2 : self.radius + 2].mean(-1)
+            all_pool = conv_feat.mean(-1)
+            conv_hidden = (
+                self.junction_conv_proj(torch.cat([cut_pool, all_pool], dim=-1))
+                .view(bsz, 2, -1)
+                .sum(dim=1)
+            )
+            base_in = F.gelu(b_hidden + l_hidden + conv_hidden)
+            base_hidden = self.supply_norm(base_in + self.boundary_mlp(base_in))
+        else:
+            base_hidden = self.supply_norm(F.gelu(b_hidden + l_hidden))
+
+        # 2. Batched APC state FiLM + pan-APC yield & projections
+        gamma = base_hidden.new_zeros((bsz, self.d_model))
+        if self.state_width:
+            if apc_states_mat is not None:
+                gamma = gamma + 0.35 * torch.tanh(self.state_film(apc_states_mat))
+            else:
+                has_state_idx = [i for i, it in enumerate(items) if it[4] is not None]
+                if has_state_idx:
+                    st_stack = torch.stack([items[i][4] for i in has_state_idx], dim=0)
+                    st_film = 0.35 * torch.tanh(self.state_film(st_stack))
+                    if len(has_state_idx) == bsz:
+                        gamma = gamma + st_film
+                    else:
+                        idx_t = torch.tensor(has_state_idx, dtype=torch.long, device=gamma.device)
+                        gamma = gamma.index_add(0, idx_t, st_film.to(dtype=gamma.dtype))
+
+        yield_shifts = base_hidden.new_zeros(bsz)
+        apc_vecs = None
+        masked_pans = None
+        pmhc_apc_vecs = None
+        groove_apc_vecs = None
+        edit_apc_vecs = None
+        if self.pan_columns:
+            pan_rows = [
+                self._encode_apc_values(cell, self.pan_columns) for _, _, _, cell, _ in items
+            ]
+            raw_pans = self.supply_readout.weight.new_tensor(pan_rows)
+            pan_masks = torch.stack(
+                [self.apc_mask_i if mc == "I" else self.apc_mask_ii for _, _, mc, _, _ in items],
+                dim=0,
+            )
+            masked_pans = raw_pans * pan_masks
+            apc_vecs = torch.tanh(self.apc_encoder(masked_pans))
+            gamma = gamma + 0.15 * torch.tanh(self.apc_film(apc_vecs))
+            pan_weights = nonneg_bounded(self.yield_theta, cap=1.0) * self.pan_yield_caps
+            yield_shifts = (masked_pans * pan_weights.unsqueeze(0)).sum(dim=-1)
+            pmhc_apc_vecs = self.pmhc_apc_proj(apc_vecs)
+            groove_apc_vecs = self.groove_apc_proj(apc_vecs)
+            edit_apc_vecs = self.edit_apc(apc_vecs)
+
+        supply_cap = 2.25 if self.v2 else 1.35
+        supply_cores = supply_cap * torch.tanh(
+            self.supply_readout((1.0 + gamma) * base_hidden).squeeze(-1)
+        )
+        supply_shifts = supply_cores + yield_shifts
+
+        # 3. Batched register overhang features (1 flat token buffer across all items!)
+        w = self.pfr_window
+        pfr_dev = ref.device
+        pfr_dtype = ref.dtype
+        pep_buf_off: dict[str, int] = {}
+        pep_buf_parts: list[torch.Tensor] = [
+            torch.zeros((1, self.d_model), device=pfr_dev, dtype=pfr_dtype)
+        ]
+        buf_off = 1
+        left_idxs: list[list[int]] = [[] for _ in range(w)]
+        right_idxs: list[list[int]] = [[] for _ in range(w)]
+        left_cnts: list[float] = []
+        right_cnts: list[float] = []
+        reg_scalar_rows: list[list[float]] = []
+        reg_spans: list[tuple[int, int]] = []
+        reg_item_idx: list[int] = []
+        r_off = 0
+        for i, (row, register_candidates, mhc_class, _cell, _apc_s) in enumerate(items):
+            pep = row.peptide
+            pep_len = len(pep)
+            p_off = pep_buf_off.get(pep)
+            if p_off is None:
+                p_off = buf_off
+                pep_buf_off[pep] = p_off
+                pep_buf_parts.append(token_states[pep])
+                buf_off += pep_len
+            n_rc = len(register_candidates)
+            is_i = float(mhc_class == "I")
+            is_ii = float(mhc_class == "II")
+            for start, core, _ in register_candidates:
+                end = start + len(core)
+                left_len = start
+                right_len = pep_len - end
+                for k_w in range(w):
+                    l_pos = start - w + k_w
+                    left_idxs[k_w].append(p_off + l_pos if l_pos >= 0 else 0)
+                    r_pos = end + k_w
+                    right_idxs[k_w].append(p_off + r_pos if r_pos < pep_len else 0)
+                left_cnts.append(float(max(1, min(w, left_len))))
+                right_cnts.append(float(max(1, min(w, right_len))))
+                left_seq = pep[max(0, start - w) : start]
+                right_seq = pep[end : min(pep_len, end + w)]
+                reg_scalar_rows.append(
+                    [
+                        math.log1p(left_len),
+                        math.log1p(right_len),
+                        min(left_len, right_len) / 6.0,
+                        abs(left_len - right_len) / 8.0,
+                        float("P" in left_seq),
+                        float("P" in right_seq),
+                        is_i,
+                        is_ii,
+                    ]
+                )
+                reg_item_idx.append(i)
+            reg_spans.append((r_off, r_off + n_rc))
+            r_off += n_rc
+
+        flat_pep_buf = torch.cat(pep_buf_parts, dim=0)
+        # Pack all 2*w left/right index lists into ONE H2D transfer (vs 6 separate transfers!)
+        lr_idx_mat = torch.tensor([*left_idxs, *right_idxs], dtype=torch.long, device=pfr_dev)
+        left_sum = flat_pep_buf.index_select(0, lr_idx_mat[0])
+        for k_w in range(1, w):
+            left_sum = left_sum + flat_pep_buf.index_select(0, lr_idx_mat[k_w])
+        right_sum = flat_pep_buf.index_select(0, lr_idx_mat[w])
+        for k_w in range(1, w):
+            right_sum = right_sum + flat_pep_buf.index_select(0, lr_idx_mat[w + k_w])
+        cnt_mat = torch.tensor([left_cnts, right_cnts], dtype=pfr_dtype, device=pfr_dev)
+        left_pfr_all = left_sum / cnt_mat[0].unsqueeze(-1)
+        right_pfr_all = right_sum / cnt_mat[1].unsqueeze(-1)
+
+        reg_feats_all = torch.cat(
+            [left_pfr_all, right_pfr_all, ref.new_tensor(reg_scalar_rows)], dim=-1
+        )
+        reg_hidden_all = self.register_norm(F.gelu(self.register_input(reg_feats_all)))
+        if apc_vecs is not None:
+            reg_film_per_item = 1.0 + 0.30 * torch.tanh(self.register_apc_film(apc_vecs))
+            reg_idx_t = torch.tensor(reg_item_idx, dtype=torch.long, device=reg_hidden_all.device)
+            reg_hidden_all = reg_hidden_all * reg_film_per_item.index_select(0, reg_idx_t)
+        reg_scores_all = 0.65 * torch.tanh(self.register_readout(reg_hidden_all).squeeze(-1))
+
+        # 4. Optional Class I HLA columns (batched)
+        raw_hlas: list[torch.Tensor | None] = [None] * bsz
+        raw_hla_flat_t: torch.Tensor | None = None
+        raw_hla_item_to_pos: dict[int, int] = {}
+        if self.hla_columns:
+            cls1_idxs = [i for i, it in enumerate(items) if it[2] == "I"]
+            if cls1_idxs:
+                hla_rows = [
+                    self._encode_apc_values(items[i][3], self.hla_columns) for i in cls1_idxs
+                ]
+                raw_hla_flat_t = self.supply_readout.weight.new_tensor(hla_rows)
+                for pos, i in enumerate(cls1_idxs):
+                    raw_hla_item_to_pos[i] = pos
+                    if not return_flat:
+                        raw_hlas[i] = raw_hla_flat_t[pos]
+
+        if return_flat:
+            return {
+                "supply_shifts": supply_shifts,
+                "pmhc_apc_vecs": pmhc_apc_vecs,
+                "groove_apc_vecs": groove_apc_vecs,
+                "edit_apc_vecs": edit_apc_vecs,
+                "reg_scores_all": reg_scores_all,
+                "reg_spans": reg_spans,
+                "raw_hla_flat": raw_hla_flat_t,
+                "raw_hla_item_to_pos": raw_hla_item_to_pos,
+            }
+
+        sc_u = supply_cores.unbind(0)
+        ys_u = yield_shifts.unbind(0)
+        ss_u = supply_shifts.unbind(0)
+        av_u = apc_vecs.unbind(0) if apc_vecs is not None else None
+        pav_u = pmhc_apc_vecs.unbind(0) if pmhc_apc_vecs is not None else None
+        gav_u = groove_apc_vecs.unbind(0) if groove_apc_vecs is not None else None
+        eav_u = edit_apc_vecs.unbind(0) if edit_apc_vecs is not None else None
+        mp_u = masked_pans.unbind(0) if masked_pans is not None else None
+        reg_splits = torch.split(reg_scores_all, [e - s for s, e in reg_spans], dim=0)
+        return [
+            {
+                "supply_core": sc_u[i],
+                "yield_shift": ys_u[i],
+                "supply_shift": ss_u[i],
+                "apc_vec": av_u[i] if av_u is not None else None,
+                "pmhc_apc_vec": pav_u[i] if pav_u is not None else None,
+                "groove_apc_vec": gav_u[i] if gav_u is not None else None,
+                "edit_apc_vec": eav_u[i] if eav_u is not None else None,
+                "masked_pan": mp_u[i] if mp_u is not None else None,
+                "reg_scores": reg_splits[i],
+                "raw_hla": raw_hlas[i],
+                "zero": zero_scalar,
+            }
+            for i in range(bsz)
+        ]
+
+    def compute_allele_specific(
+        self,
+        mhc,
+        encoded: dict[str, torch.Tensor],
+        mhc_class: str,
+        affinity_scores: torch.Tensor,
+        affinity_direction: int,
+        invariant: dict[str, Any],
+        pmhc_hidden: torch.Tensor | None = None,
+        allele_groove_cache: dict[tuple[str, str], dict[str, torch.Tensor]] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
+        """Combine cached row-level supply with MHC-candidate-specific selection terms."""
+        reg_scores = invariant["reg_scores"]
+        apc_vec = invariant["apc_vec"]
+        zero = invariant["zero"]
+
+        g_key = (mhc.groove1, mhc.groove2)
+        g_cached = allele_groove_cache.get(g_key) if allele_groove_cache is not None else None
+        if g_cached is None:
+            groove_repr = torch.cat(
+                [encoded[mhc.groove1].detach(), encoded[mhc.groove2].detach()], -1
+            )
+            groove_centered = F.layer_norm(groove_repr, (2 * self.d_model,))
+            g_cached = {
+                "groove_proj": self.groove_proj(groove_centered) if self.pan_columns else None,
+                "edit_groove": self.edit_groove(groove_centered) if self.pan_columns else None,
+                "locus_gates": (
+                    torch.sigmoid(self.hla_locus_router(groove_centered))
+                    if self.hla_columns
+                    else None
+                ),
+            }
+            if allele_groove_cache is not None:
+                allele_groove_cache[g_key] = g_cached
 
         pmhc_apc_scores = reg_scores.new_zeros(reg_scores.shape)
-        groove_shift = pep_states.new_zeros(())
-        edit_alpha = pep_states.new_zeros(())
+        groove_shift = zero
+        edit_alpha = zero
         if apc_vec is not None:
             if pmhc_hidden is not None:
                 pmhc_centered = F.layer_norm(pmhc_hidden.detach(), (self.d_model,))
                 pmhc_apc_scores = 0.25 * torch.tanh(
-                    (self.pmhc_proj(pmhc_centered) * self.pmhc_apc_proj(apc_vec)).sum(-1)
+                    (self.pmhc_proj(pmhc_centered) * invariant["pmhc_apc_vec"]).sum(-1)
                 )
             groove_shift = 0.15 * torch.tanh(
-                (self.groove_proj(groove_centered) * self.groove_apc_proj(apc_vec)).sum(-1)
+                (g_cached["groove_proj"] * invariant["groove_apc_vec"]).sum(-1)
             )
             edit_alpha = 0.25 * torch.tanh(
-                (self.edit_groove(groove_centered) * self.edit_apc(apc_vec)).sum(-1)
+                (g_cached["edit_groove"] * invariant["edit_apc_vec"]).sum(-1)
             )
 
-        locus_shift = pep_states.new_zeros(())
-        if self.hla_columns and mhc_class == "I":
-            raw_hla = self._encode_apc_columns(cell, self.hla_columns)
-            locus_gates = torch.sigmoid(self.hla_locus_router(groove_centered))
+        locus_shift = zero
+        raw_hla = invariant["raw_hla"]
+        if raw_hla is not None and mhc_class == "I":
+            locus_gates = g_cached["locus_gates"]
             locus_gains = nonneg_bounded(self.hla_locus_gain, cap=0.60)
             locus_shift = (locus_gates * locus_gains * raw_hla).sum(-1)
 
@@ -536,17 +936,51 @@ class SharedProcessingModule(nn.Module):
         total_selection = reg_scores + pmhc_apc_scores + groove_shift + locus_shift + edit_scores
 
         diagnostics = {
-            "supply_core": supply_core,
-            "apc_yield_shift": yield_shift,
+            "supply_core": invariant["supply_core"],
+            "apc_yield_shift": invariant["yield_shift"],
             "register_overhang_scores": reg_scores,
             "pmhc_apc_scores": pmhc_apc_scores,
             "groove_apc_shift": groove_shift,
             "hla_locus_shift": locus_shift,
             "chaperone_edit_alpha": edit_alpha,
         }
+        masked_pan = invariant["masked_pan"]
         if masked_pan is not None:
             diagnostics["signed_apc_features"] = masked_pan
-        return supply_shift, total_selection, diagnostics
+        return invariant["supply_shift"], total_selection, diagnostics
+
+    def forward(
+        self,
+        row,
+        mhc,
+        encoded: dict[str, torch.Tensor],
+        token_states: dict[str, torch.Tensor],
+        register_candidates: list[tuple[int, str, list[float]]],
+        mhc_class: str,
+        cell,
+        affinity_scores: torch.Tensor,
+        affinity_direction: int,
+        apc_state: torch.Tensor | None = None,
+        pmhc_hidden: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
+        """Return `(supply_shift, register_selection, diagnostics)`.
+
+        `supply_shift` is strictly MHC-candidate-independent; `register_selection`
+        carries register overhang/PFR scores, pMHC-specific APC compatibility,
+        sequence-routed HLA locus gating, and chaperone editing selectivity.
+        """
+        invariant = self.compute_allele_invariant(
+            row, token_states, register_candidates, mhc_class, cell, apc_state=apc_state
+        )
+        return self.compute_allele_specific(
+            mhc,
+            encoded,
+            mhc_class,
+            affinity_scores,
+            affinity_direction,
+            invariant,
+            pmhc_hidden=pmhc_hidden,
+        )
 
     def calibrate_presentation(self, score: torch.Tensor, p_i: float, p_ii: float) -> torch.Tensor:
         """Per-class rank-preserving temperature (`1.0` at zero init, strictly positive)."""

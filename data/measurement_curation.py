@@ -7,13 +7,128 @@ source qualifiers. No rule uses model predictions or universal nM thresholds.
 
 from collections import defaultdict
 from dataclasses import asdict, dataclass
+from functools import lru_cache
 import hashlib
 import json
 import math
 import re
+import unicodedata
 
 
 POLICY = "presto.measurement-curation.v1"
+_DEGREE_OR_SUFFIX = frozenset(
+    {
+        "phd",
+        "md",
+        "msc",
+        "ms",
+        "bs",
+        "ba",
+        "ma",
+        "mph",
+        "dvm",
+        "dds",
+        "dr",
+        "prof",
+        "jr",
+        "sr",
+        "ii",
+        "iii",
+        "iv",
+        "2nd",
+        "3rd",
+    }
+)
+
+
+def _fold_ascii(text: str) -> str:
+    norm = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in norm if not unicodedata.combining(ch))
+
+
+def _parse_author_identities(authors_raw: str) -> list[tuple[str, str]]:
+    """Parse an author list into normalized ``(first_initial, surname)`` pairs."""
+    s = _fold_ascii(str(authors_raw or "")).strip()
+    if not s:
+        return []
+    # Strip dotted degrees/titles before splitting on commas
+    s = re.sub(
+        r"\b(?:Ph\.?\s*D\.?|M\.?\s*D\.?|M\.?\s*Sc\.?|B\.?\s*Sc\.?|M\.?\s*P\.?\s*H\.?)\b",
+        "",
+        s,
+        flags=re.IGNORECASE,
+    )
+    if ";" in s:
+        raw_parts = [p.strip() for p in s.split(";")]
+    else:
+        # Replace " and " with comma before splitting
+        raw_parts = [p.strip() for p in re.split(r"\s+and\s+|,", s) if p.strip()]
+    identities: list[tuple[str, str]] = []
+    for part in raw_parts:
+        if not part:
+            continue
+        # Handle "Surname, Given" inside semicolon-delimited strings
+        if "," in part:
+            chunks = [c.strip() for c in part.split(",") if c.strip()]
+            tokens_left = [
+                t.lower()
+                for t in re.findall(r"[A-Za-z]+", chunks[0])
+                if t.lower() not in _DEGREE_OR_SUFFIX
+            ]
+            tokens_right = [
+                t.lower()
+                for t in re.findall(r"[A-Za-z]+", " ".join(chunks[1:]))
+                if t.lower() not in _DEGREE_OR_SUFFIX
+            ]
+            if tokens_left and tokens_right:
+                identities.append((tokens_right[0][0], tokens_left[-1]))
+                continue
+        tokens = [
+            t.lower() for t in re.findall(r"[A-Za-z]+", part) if t.lower() not in _DEGREE_OR_SUFFIX
+        ]
+        if not tokens:
+            continue
+        if len(tokens) == 1:
+            identities.append(("", tokens[0]))
+        else:
+            identities.append((tokens[0][0], tokens[-1]))
+    return identities
+
+
+@lru_cache(maxsize=16384)
+def _infer_lab_key_str(authors: str) -> str | None:
+    ids = _parse_author_identities(authors)
+    if not ids:
+        return None
+    id_set = set(ids)
+    # Recognize high-volume multi-study MHC binding assay cores even on
+    # collaborative submissions where a clinical/virology PI is last author.
+    if ("j", "sidney") in id_set and (("a", "sette") in id_set or ("b", "peters") in id_set):
+        return "lab:sette_sidney"
+    if ("s", "buus") in id_set:
+        return "lab:buus"
+    first_init, surname = ids[-1]
+    if not surname:
+        return None
+    return f"lab:{first_init}.{surname}" if first_init else f"lab:{surname}"
+
+
+def infer_lab_key(raw: dict) -> str | None:
+    """Derive a stable per-lab identifier from ``reference_authors``.
+
+    Groups multiple papers/submissions from the same experimental binding lab so
+    explicit censoring bounds and protocol ceilings/floors can inform unlabeled
+    submissions from the same lab and assay. Recognizes high-volume multi-study
+    binding assay core labs when they appear as co-authors on collaborative
+    submissions (e.g. Sidney/Sette, Buus), and otherwise uses the normalized
+    senior (last) author ``(first_initial, surname)``.
+    """
+    authors = raw.get("reference_authors")
+    if not isinstance(authors, str) or not authors.strip():
+        return None
+    return _infer_lab_key_str(authors)
+
+
 CONCENTRATION_RESPONSES = frozenset(
     {
         "half maximal inhibitory concentration (IC50)",
@@ -180,6 +295,40 @@ class CensorScreenPolicy:
     min_qualitative_agreement: float = 0.8
     min_distinct_values: int = 3
     floor_gap_ratio: float = 4.0
+    scope: str = "study"  # "study" | "lab_and_study"
+    stratify_by_peptide_length: bool = False
+    max_beyond_fraction: float = 0.0
+    min_heap_spike_ratio: float | None = None
+    min_spike_qualitative_agreement: float = 0.9
+    min_lab_assay_alleles: int = 2
+    min_lab_assay_qualitative_agreement: float = 0.95
+
+    @classmethod
+    def lab_assay_default(cls) -> "CensorScreenPolicy":
+        """Canonical per-lab & per-study length-aware censoring policy.
+
+        Shares explicit bounds and extreme-heap evidence across submissions from
+        the same lab and assay while remaining 100% scale-invariant (no universal
+        nM cutoffs, never overriding explicit inequalities). Requires continuous
+        resolution (``min_distinct_values=8``) so coarse 3–5 bucket discrete
+        dilution grids are never misclassified as assay floors.
+        """
+        return cls(
+            min_panel_rows=20,
+            min_heap_rows=5,
+            min_heap_fraction=0.05,
+            inference_heap_fraction=0.20,
+            min_qualitative_agreement=0.80,
+            min_distinct_values=8,
+            floor_gap_ratio=4.0,
+            scope="lab_and_study",
+            stratify_by_peptide_length=True,
+            max_beyond_fraction=0.02,
+            min_heap_spike_ratio=5.0,
+            min_spike_qualitative_agreement=0.90,
+            min_lab_assay_alleles=2,
+            min_lab_assay_qualitative_agreement=0.95,
+        )
 
     def __post_init__(self):
         if self.min_panel_rows < 1 or self.min_heap_rows < 1 or self.min_distinct_values < 2:
@@ -188,6 +337,183 @@ class CensorScreenPolicy:
             raise ValueError("invalid heap fractions")
         if not 0.5 < self.min_qualitative_agreement <= 1 or self.floor_gap_ratio <= 1:
             raise ValueError("invalid limit inference support")
+        if self.scope not in ("study", "lab_and_study"):
+            raise ValueError("unsupported censor screen scope")
+        if not (0.0 <= self.max_beyond_fraction < 0.25):
+            raise ValueError("max_beyond_fraction must be in [0, 0.25)")
+        if self.min_heap_spike_ratio is not None and self.min_heap_spike_ratio <= 1.0:
+            raise ValueError("min_heap_spike_ratio must be > 1.0")
+        if not (0.5 < self.min_spike_qualitative_agreement <= 1.0):
+            raise ValueError("invalid min_spike_qualitative_agreement")
+        if self.min_lab_assay_alleles < 2:
+            raise ValueError("min_lab_assay_alleles must be >= 2")
+        if not (0.5 < self.min_lab_assay_qualitative_agreement <= 1.0):
+            raise ValueError("invalid min_lab_assay_qualitative_agreement")
+
+
+_SCOPE_PRIORITY = {
+    "study_len": 0,
+    "study": 1,
+    "lab_allele_len": 2,
+    "lab_allele": 3,
+    "lab_assay_len": 4,
+    "lab_assay": 5,
+}
+
+
+def _evaluate_panel_extremes(
+    scope_name: str,
+    panel_key: tuple,
+    rows: list[dict],
+    policy: CensorScreenPolicy,
+    policy_dict: dict,
+    *,
+    is_assay_wide: bool = False,
+) -> tuple[list[tuple[str, CensorDecision]], list[dict]]:
+    if len(rows) < policy.min_panel_rows:
+        return [], []
+    by_val: dict[float, list[dict]] = defaultdict(list)
+    for r in rows:
+        by_val[r["value"]].append(r)
+    values = sorted(by_val.keys())
+    if len(values) < policy.min_distinct_values:
+        return [], []
+
+    n_rows = len(rows)
+    max_beyond = int(math.floor(policy.max_beyond_fraction * n_rows))
+    out_decisions: list[tuple[str, CensorDecision]] = []
+    out_audit: list[dict] = []
+
+    for direction in ("floor", "ceiling"):
+        ordered = values if direction == "floor" else list(reversed(values))
+        beyond_count = 0
+        for idx, value in enumerate(ordered):
+            if beyond_count > max_beyond:
+                break
+            at_value = by_val[value]
+            exact = [r for r in at_value if r["qualifier"] == "="]
+            fraction = len(exact) / n_rows
+            meets_heap = len(exact) >= policy.min_heap_rows and fraction >= policy.min_heap_fraction
+            # Also allow smaller fraction if explicit same-direction bounds exist at exact value
+            same = ("<", "<=") if direction == "floor" else (">", ">=")
+            opposite = (">", ">=") if direction == "floor" else ("<", "<=")
+            same_bounds = sum(r["qualifier"] in same for r in at_value)
+            opposite_bounds = sum(r["qualifier"] in opposite for r in at_value)
+            if not meets_heap and not (
+                policy.scope == "lab_and_study"
+                and not is_assay_wide
+                and same_bounds >= 1
+                and len(exact) >= 1
+            ):
+                beyond_count += len(at_value)
+                continue
+
+            if idx + 1 >= len(ordered):
+                beyond_count += len(at_value)
+                continue
+            neighbor_val = ordered[idx + 1]
+            neighbor_count = len(by_val[neighbor_val])
+            gap = (neighbor_val / value) if direction == "floor" else (value / neighbor_val)
+            spike_ratio = len(exact) / max(1, neighbor_count)
+
+            label = "positive" if direction == "floor" else "negative"
+            agree = sum(r["qualitative"].startswith(label) for r in exact) / len(exact)
+
+            if is_assay_wide:
+                alleles_at_val = {r["allele"] for r in at_value}
+                if len(alleles_at_val) < policy.min_lab_assay_alleles:
+                    beyond_count += len(at_value)
+                    continue
+                if opposite_bounds > 0 or agree < policy.min_lab_assay_qualitative_agreement:
+                    beyond_count += len(at_value)
+                    continue
+                pos_high_frac = sum(r["qualitative"] == "positive-high" for r in exact) / len(exact)
+                spike_ok = (
+                    policy.min_heap_spike_ratio is not None
+                    and spike_ratio >= policy.min_heap_spike_ratio
+                    and (
+                        direction == "ceiling"
+                        or pos_high_frac >= 0.80
+                        or not any(r["qualitative"] for r in exact)
+                    )
+                )
+                if not (same_bounds > 0 or spike_ok):
+                    beyond_count += len(at_value)
+                    continue
+                inferred = True
+            else:
+                qualitative_support = (
+                    fraction >= policy.inference_heap_fraction
+                    and agree >= policy.min_qualitative_agreement
+                    and (
+                        direction == "ceiling"
+                        or (
+                            gap >= policy.floor_gap_ratio
+                            and (policy.min_heap_spike_ratio is None or spike_ratio >= 2.0)
+                        )
+                    )
+                )
+                spike_support = (
+                    policy.min_heap_spike_ratio is not None
+                    and len(exact) >= policy.min_heap_rows
+                    and spike_ratio >= policy.min_heap_spike_ratio
+                    and agree >= policy.min_spike_qualitative_agreement
+                    and (
+                        direction == "ceiling"
+                        or any(r["qualitative"] == "positive-high" for r in exact)
+                        or not any(r["qualitative"] for r in exact)
+                    )
+                )
+                has_qual = any(r["qualitative"] for r in exact)
+                explicit_support = same_bounds > 0 and (
+                    agree >= policy.min_qualitative_agreement if has_qual else True
+                )
+                inferred = not opposite_bounds and (
+                    explicit_support or qualitative_support or spike_support
+                )
+
+            evidence = dict(
+                panel=list(panel_key),
+                scope=scope_name,
+                direction=direction,
+                value_nM=value,
+                panel_rows=n_rows,
+                exact_heap_rows=len(exact),
+                heap_fraction=fraction,
+                beyond_rows=beyond_count,
+                same_direction_explicit_bounds=same_bounds,
+                opposite_direction_bounds=opposite_bounds,
+                qualitative_agreement=agree,
+                neighbor_gap_ratio=gap,
+                heap_spike_ratio=spike_ratio,
+                screen_policy=policy_dict,
+                interpretation="Statistical source-panel inference; not a verified assay protocol.",
+            )
+            status = "inferred_panel_limit" if inferred else "needs_review"
+            qualifier = ("<=" if direction == "floor" else ">=") if inferred else None
+            out_audit.append({**evidence, "status": status, "effective_qualifier": qualifier})
+            for row in exact:
+                sha = row["source_sha256"]
+                if sha is None:
+                    sha = source_fingerprint(row["raw"])
+                    row["source_sha256"] = sha
+                out_decisions.append(
+                    (
+                        row["assay_iri"],
+                        CensorDecision(
+                            row["assay_iri"],
+                            sha,
+                            qualifier,
+                            status,
+                            evidence,
+                        ),
+                    )
+                )
+            beyond_count += len(at_value)
+            # Only consider the outermost valid extreme per direction
+            if inferred:
+                break
+    return out_decisions, out_audit
 
 
 def screen_censoring(records, policy=None):
@@ -197,9 +523,15 @@ def screen_censoring(records, policy=None):
     value is retained as exact. Extreme heaps with insufficient directional
     evidence require review. Strong statistical floors/ceilings use inclusive
     inequalities and remain explicitly inferred. Explicit bounds are unchanged.
+
+    With ``policy=CensorScreenPolicy.lab_assay_default()``, additionally screens
+    peptide-length-stratified panels (catching mass-concentration ceilings that
+    scale as ``1 / len(peptide)``) and same-lab panels (so explicit bounds or
+    clamped assay floors/ceilings transfer across papers from the same lab and
+    assay method).
     """
     policy = CensorScreenPolicy() if policy is None else policy
-    panels = defaultdict(list)
+    parsed_rows: list[dict] = []
     seen = set()
     for raw in records:
         if (
@@ -223,73 +555,129 @@ def screen_censoring(records, policy=None):
         if identity in seen:
             raise MeasurementCurationError("duplicate_assay_identity_in_censor_screen")
         seen.add(identity)
-        key = (
-            str(study),
-            raw.get("mhc_class"),
-            raw["mhc_restriction"],
-            raw["assay_method"],
-            raw["response_measured"],
-        )
-        panels[key].append(
+        pep = raw.get("peptide") or ""
+        parsed_rows.append(
             dict(
                 assay_iri=identity,
-                source_sha256=source_fingerprint(raw),
+                source_sha256=None,
+                raw=raw,
+                study=str(study),
+                lab=infer_lab_key(raw) if policy.scope == "lab_and_study" else None,
+                mhc_class=raw.get("mhc_class"),
+                allele=raw["mhc_restriction"],
+                method=raw["assay_method"],
+                response=raw["response_measured"],
+                pep_len=len(pep) if isinstance(pep, str) and pep else None,
                 value=value,
                 qualifier=parsed["effective_qualifier"],
                 qualitative=(raw.get("qualitative_measurement") or "").lower(),
             )
         )
-    decisions, audit = {}, []
-    for panel, rows in panels.items():
-        if len(rows) < policy.min_panel_rows:
-            continue
-        values = sorted({r["value"] for r in rows})
-        if len(values) < policy.min_distinct_values:
-            continue
-        for direction, value in (("floor", values[0]), ("ceiling", values[-1])):
-            at_value = [r for r in rows if r["value"] == value]
-            exact = [r for r in at_value if r["qualifier"] == "="]
-            fraction = len(exact) / len(rows)
-            if len(exact) < policy.min_heap_rows or fraction < policy.min_heap_fraction:
-                continue
-            same = ("<", "<=") if direction == "floor" else (">", ">=")
-            opposite = (">", ">=") if direction == "floor" else ("<", "<=")
-            same_bounds = sum(r["qualifier"] in same for r in at_value)
-            opposite_bounds = sum(r["qualifier"] in opposite for r in at_value)
-            label = "positive" if direction == "floor" else "negative"
-            agree = sum(r["qualitative"].startswith(label) for r in exact) / len(exact)
-            gap = values[1] / value if direction == "floor" else value / values[-2]
-            qualitative_support = (
-                fraction >= policy.inference_heap_fraction
-                and agree >= policy.min_qualitative_agreement
-                and (direction == "ceiling" or gap >= policy.floor_gap_ratio)
+
+    policy_dict = asdict(policy)
+    scope_panels: list[tuple[str, bool, dict[tuple, list[dict]]]] = []
+    # 1. Study-scoped panels (always run)
+    if policy.stratify_by_peptide_length:
+        p_study_len: dict[tuple, list[dict]] = defaultdict(list)
+        for r in parsed_rows:
+            if r["pep_len"] is not None:
+                p_study_len[
+                    (
+                        r["study"],
+                        r["mhc_class"],
+                        r["allele"],
+                        r["method"],
+                        r["response"],
+                        r["pep_len"],
+                    )
+                ].append(r)
+        scope_panels.append(("study_len", False, p_study_len))
+
+    p_study: dict[tuple, list[dict]] = defaultdict(list)
+    for r in parsed_rows:
+        p_study[(r["study"], r["mhc_class"], r["allele"], r["method"], r["response"])].append(r)
+    scope_panels.append(("study", False, p_study))
+
+    # 2. Lab-scoped panels (when scope == "lab_and_study")
+    if policy.scope == "lab_and_study":
+        if policy.stratify_by_peptide_length:
+            p_lab_al_len: dict[tuple, list[dict]] = defaultdict(list)
+            for r in parsed_rows:
+                if r["lab"] and r["pep_len"] is not None:
+                    p_lab_al_len[
+                        (
+                            r["lab"],
+                            r["mhc_class"],
+                            r["allele"],
+                            r["method"],
+                            r["response"],
+                            r["pep_len"],
+                        )
+                    ].append(r)
+            scope_panels.append(("lab_allele_len", False, p_lab_al_len))
+
+        p_lab_al: dict[tuple, list[dict]] = defaultdict(list)
+        for r in parsed_rows:
+            if r["lab"]:
+                p_lab_al[
+                    (r["lab"], r["mhc_class"], r["allele"], r["method"], r["response"])
+                ].append(r)
+        scope_panels.append(("lab_allele", False, p_lab_al))
+
+        if policy.stratify_by_peptide_length:
+            p_lab_assay_len: dict[tuple, list[dict]] = defaultdict(list)
+            for r in parsed_rows:
+                if r["lab"] and r["pep_len"] is not None:
+                    p_lab_assay_len[
+                        (r["lab"], r["mhc_class"], r["method"], r["response"], r["pep_len"])
+                    ].append(r)
+            scope_panels.append(("lab_assay_len", True, p_lab_assay_len))
+
+        p_lab_assay: dict[tuple, list[dict]] = defaultdict(list)
+        for r in parsed_rows:
+            if r["lab"]:
+                p_lab_assay[(r["lab"], r["mhc_class"], r["method"], r["response"])].append(r)
+        scope_panels.append(("lab_assay", True, p_lab_assay))
+
+    candidates: dict[str, list[CensorDecision]] = defaultdict(list)
+    audit: list[dict] = []
+    for scope_name, is_assay_wide, panels in scope_panels:
+        for panel_key, rows in panels.items():
+            decs, aud = _evaluate_panel_extremes(
+                scope_name, panel_key, rows, policy, policy_dict, is_assay_wide=is_assay_wide
             )
-            inferred = not opposite_bounds and (same_bounds > 0 or qualitative_support)
-            evidence = dict(
-                panel=list(panel),
-                direction=direction,
-                value_nM=value,
-                panel_rows=len(rows),
-                exact_heap_rows=len(exact),
-                heap_fraction=fraction,
-                same_direction_explicit_bounds=same_bounds,
-                opposite_direction_bounds=opposite_bounds,
-                qualitative_agreement=agree,
-                neighbor_gap_ratio=gap,
-                screen_policy=asdict(policy),
-                interpretation="Statistical source-panel inference; not a verified assay protocol.",
-            )
-            status = "inferred_panel_limit" if inferred else "needs_review"
-            qualifier = ("<=" if direction == "floor" else ">=") if inferred else None
-            audit.append({**evidence, "status": status, "effective_qualifier": qualifier})
-            for row in exact:
-                decisions[row["assay_iri"]] = CensorDecision(
-                    row["assay_iri"],
-                    row["source_sha256"],
-                    qualifier,
-                    status,
-                    evidence,
+            audit.extend(aud)
+            for iri, dec in decs:
+                candidates[iri].append(dec)
+
+    decisions: dict[str, CensorDecision] = {}
+    for iri, dec_list in candidates.items():
+        inferred_list = [d for d in dec_list if d.status == "inferred_panel_limit"]
+        if inferred_list:
+            quals = {d.qualifier for d in inferred_list}
+            if len(quals) > 1:
+                # Conflicting directions across scopes -> defer to needs_review
+                first = inferred_list[0]
+                decisions[iri] = CensorDecision(
+                    iri,
+                    first.source_sha256,
+                    None,
+                    "needs_review",
+                    {
+                        **first.evidence,
+                        "conflict_scopes": [d.evidence.get("scope") for d in inferred_list],
+                    },
                 )
+            else:
+                inferred_list.sort(
+                    key=lambda d: _SCOPE_PRIORITY.get(str(d.evidence.get("scope", "study")), 99)
+                )
+                decisions[iri] = inferred_list[0]
+        else:
+            dec_list.sort(
+                key=lambda d: _SCOPE_PRIORITY.get(str(d.evidence.get("scope", "study")), 99)
+            )
+            decisions[iri] = dec_list[0]
     return decisions, audit
 
 

@@ -29,7 +29,7 @@ from ..data.modular_context import (
     parse_gene_perturbation,
     supported_perturbation_genes,
 )
-from ..models.apc_state import factor_classes
+from ..models.apc_state import apm_gene_direction, factor_classes
 from .modular_controls import study_of
 from .processing_pairs import PAIR_KEY
 
@@ -187,7 +187,18 @@ class APCContrastPool:
         study_arm_donor_idx: dict[tuple[str, str], dict[tuple, int]] = defaultdict(dict)
         aux_pairs: list[tuple[int, int, str, str | None, tuple]] = []
 
-        for idx, row in enumerate(index):
+        if hasattr(index, "iter_indices") and hasattr(index, "metadata"):
+            sel = [
+                i
+                for i in range(len(index))
+                if (m := index.metadata(i)).split == "train"
+                and m.endpoint == "elution_observation"
+                and m.source != "hitlist_elution_refresh_v41"
+            ]
+            row_iter = index.iter_indices(sel)
+        else:
+            row_iter = enumerate(index)
+        for idx, row in row_iter:
             if row.split != "train":
                 continue
             if QUANT_CONTRAST_KEY in row.provenance:
@@ -343,7 +354,8 @@ class APCContrastPool:
             if parsed is None:
                 continue
             kind, gene = parsed
-            sign = -1.0 if kind in ("knockout", "knockdown") else 1.0
+            polarity = apm_gene_direction(gene)
+            sign = (-1.0 if kind in ("knockout", "knockdown") else 1.0) * polarity
             severity = 0.5 if kind == "knockdown" else 1.0
             if gene in HLA_LOCUS_GENES:
                 pool = by_hla_locus.get(gene, [])
@@ -410,6 +422,7 @@ class APCContrastPool:
                             (idx, {f"overexpression:{gene}": "present"}, {}, {}, {}, 0.8)
                         )
                     continue
+                polarity = apm_gene_direction(gene)
                 for cls in factor_classes(gene):
                     if cls not in config.mhc_classes:
                         continue
@@ -421,14 +434,28 @@ class APCContrastPool:
                                 {},
                                 {f"knockdown:{gene}": "present"},
                                 {},
-                                -0.5,
+                                -0.5 * polarity,
                             )
                         )
                         self.yield_buckets[f"gene:{gene}"].append(
-                            (idx, {f"knockdown:{gene}": "present"}, {}, {}, {}, -0.5)
+                            (
+                                idx,
+                                {f"knockdown:{gene}": "present"},
+                                {},
+                                {},
+                                {},
+                                -0.5 * polarity,
+                            )
                         )
                         self.yield_buckets[f"gene:{gene}"].append(
-                            (idx, {f"overexpression:{gene}": "present"}, {}, {}, {}, 0.8)
+                            (
+                                idx,
+                                {f"overexpression:{gene}": "present"},
+                                {},
+                                {},
+                                {},
+                                0.8 * polarity,
+                            )
                         )
 
         # Combined endogenous HLA-A+C KO orthogonality on HLA-B rows
@@ -592,6 +619,20 @@ def _shared_directional_shift(output) -> torch.Tensor | None:
     return torch.stack(vals).mean() if vals else None
 
 
+def flatten_apc_contrast_rows(selectivity_draws, yield_draws, quant_draws=()) -> list:
+    """Flatten APC contrast draws into a single Observation list in canonical order."""
+    flat_rows = []
+    for quad in selectivity_draws:
+        flat_rows.extend(quad)
+    for pert_row, ref_row, _ in yield_draws:
+        flat_rows.append(pert_row)
+        flat_rows.append(ref_row)
+    for trt_row, ctrl_row, _, _ in quant_draws:
+        flat_rows.append(trt_row)
+        flat_rows.append(ctrl_row)
+    return flat_rows
+
+
 def apc_contrast_loss(
     model,
     selectivity_draws,
@@ -603,24 +644,20 @@ def apc_contrast_loss(
     quant_weight: float = 0.5,
     quant_rank_weight: float = 0.5,
     quant_scale: float = 0.40,
+    precomputed_outputs=None,
 ) -> tuple[torch.Tensor | None, dict[str, float]]:
     """Compute cross-condition selectivity, hinged yield, and quantitative fold-change loss."""
-    flat_rows = []
-    for quad in selectivity_draws:
-        flat_rows.extend(quad)
-    sel_split = len(flat_rows)
-    for pert_row, ref_row, _ in yield_draws:
-        flat_rows.append(pert_row)
-        flat_rows.append(ref_row)
-    yld_split = len(flat_rows)
-    for trt_row, ctrl_row, _, _ in quant_draws:
-        flat_rows.append(trt_row)
-        flat_rows.append(ctrl_row)
-
-    if not flat_rows:
+    sel_split = 4 * len(selectivity_draws)
+    yld_split = sel_split + 2 * len(yield_draws)
+    total_rows = yld_split + 2 * len(quant_draws)
+    if total_rows == 0:
         return None, {}
 
-    outputs = model(flat_rows)
+    if precomputed_outputs is not None:
+        outputs = precomputed_outputs
+    else:
+        flat_rows = flatten_apc_contrast_rows(selectivity_draws, yield_draws, quant_draws)
+        outputs = model(flat_rows)
     parts: dict[str, float] = {}
     total: torch.Tensor | None = None
 

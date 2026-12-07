@@ -37,6 +37,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from dataclasses import asdict
+from itertools import groupby
 import gzip
 import hashlib
 import json
@@ -104,6 +105,29 @@ class ProtectedIdentityIndex:
         return self.reason(peptide) is not None
 
 
+def embargo_training_groups(rows, protected: ProtectedIdentityIndex, counts: Counter):
+    """Keep contiguous v4.1 source pairs intact when excluding protected peptides."""
+
+    def group_key(row):
+        pair = row["provenance"].get("pair_id")
+        return ("pair", pair) if pair else ("row", row["observation_id"])
+
+    for (kind, _), members in groupby(rows, group_key):
+        group = list(members)
+        if any(row["split"] != "train" for row in group):
+            raise ValueError("expected only training rows in a v4.1 addition")
+        # Builders emit exactly one positive followed by its sampled backgrounds.
+        if kind == "pair" and (
+            len(group) < 2 or group[0]["value"] != 1 or any(r["value"] != 0 for r in group[1:])
+        ):
+            raise ValueError("incomplete or interleaved v4.1 positive/background pair")
+        if any(protected.is_protected(row["peptide"]) for row in group):
+            counts["blocked_rows"] += len(group)
+        else:
+            counts["admitted_rows"] += len(group)
+            yield from group
+
+
 def load_protected_identity_index(
     embargo_path: Path, val_jsonl_paths: list[Path]
 ) -> tuple[ProtectedIdentityIndex, dict[str, Any]]:
@@ -120,8 +144,6 @@ def load_protected_identity_index(
     counts["sealed_identity_lines"] = n_emb
 
     for vf in val_jsonl_paths:
-        if not vf.exists():
-            continue
         nv = 0
         with vf.open(encoding="utf-8") as f:
             for line in f:
@@ -186,10 +208,37 @@ class FastGrooveResolver:
 
         self._lookup_cache: dict[str, Any] = {}
         self._pair_cache: dict[tuple[str, str], tuple[str, str] | None] = {}
+        self._bag_cache: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
+        self._catalog: Any = None
+        if hasattr(mhcseqs, "AlleleCatalog"):
+            try:
+                if mhc_full_seqs_csv is None and hasattr(mhcseqs, "load_catalog"):
+                    self._catalog = mhcseqs.load_catalog()
+                elif hasattr(mhcseqs.AlleleCatalog, "from_csv"):
+                    self._catalog = mhcseqs.AlleleCatalog.from_csv(csv_path)
+            except Exception:  # noqa: BLE001
+                self._catalog = None
         dra = self._safe_lookup("HLA-DRA*01:01")
         self._dra_g1: str = dra.groove1 if dra and dra.ok and dra.groove1 else ""
         if not self._dra_g1:
             raise RuntimeError(f"Failed to resolve HLA-DRA*01:01 groove1 from {csv_path}")
+        # Verified chicken monomorphic Class II alpha (Gaga-BLA, UniProt Q4U5Z6_CHICK;
+        # PDB 6T3Y) used as fallback until upstream pirl-unc/mhcseqs#238 adds canonical
+        # Gaga-BLA / Gaga-BLB* mapping and avian monomorphic-alpha resolve_pair support.
+        gaga_bla = self._safe_lookup("Gaga-BLA") or self._safe_lookup(
+            "GallusGallus-BLA*uniprot:Q4U5Z6"
+        )
+        self._gaga_bla_g1: str = (
+            gaga_bla.groove1 if gaga_bla and gaga_bla.ok and gaga_bla.groove1 else ""
+        )
+
+    # Verified UniProt fallbacks already present in mhcseqs for canonical avian Class II
+    # alleles not yet indexed under canonical Gaga-* names (pirl-unc/mhcseqs#238).
+    # Hosomichi et al. GenBank AB426141 (chicken B2 haplotype) / Halabi et al. 2021 (PMID 33901176).
+    _VERIFIED_AVIAN_CLASS2_BETA_FALLBACK: dict[str, str] = {
+        "GAGA-BLB1*02:01": "GallusGallus-BLB1*uniprot:B5BS98",
+        "GAGA-BLB2*02:01": "GallusGallus-BLB2*uniprot:B5BSA0",
+    }
 
     def _decompose_row(self, row: dict[str, str]) -> Any:
         try:
@@ -285,26 +334,351 @@ class FastGrooveResolver:
             self._pair_cache[key] = None
             return None
         result: tuple[str, str] | None = None
-        if "/" in al_s:
+        if self._catalog is not None:
+            if cls == "II" and hasattr(self._catalog, "resolve_pair"):
+                try:
+                    alpha_e, beta_e = self._catalog.resolve_pair(al_s, allow_default_dra=True)
+                    if alpha_e and beta_e and alpha_e.groove1 and beta_e.groove2:
+                        result = (alpha_e.groove1, beta_e.groove2)
+                except Exception:  # noqa: BLE001
+                    result = None
+            elif cls == "I" and hasattr(self._catalog, "lookup"):
+                try:
+                    rec_c1 = self._catalog.lookup(al_s)
+                    if rec_c1 and rec_c1.groove1 and rec_c1.groove2:
+                        result = (rec_c1.groove1, rec_c1.groove2)
+                except Exception:  # noqa: BLE001
+                    result = None
+        if result is None and "/" in al_s:
             a1, a2 = [x.strip() for x in al_s.split("/", 1)]
             prefix = a1.split("-", 1)[0] if "-" in a1 else ""
             r1 = self._safe_lookup(a1)
             r2 = self._lookup_beta_with_aliases(prefix, a2)
             if r1 and r2 and r1.groove1 and r2.groove2:
                 result = (r1.groove1, r2.groove2)
-        else:
+        elif result is None:
             r = self._safe_lookup(al_s)
             if r:
                 if cls == "I" and r.groove1 and r.groove2:
                     result = (r.groove1, r.groove2)
                 elif cls == "II" and al_s.startswith("HLA-DRB") and self._dra_g1 and r.groove2:
                     result = (self._dra_g1, r.groove2)
+                elif (
+                    cls == "II"
+                    and al_s.upper().startswith(("GAGA-BLB", "GALLUSGALLUS-BLB"))
+                    and self._gaga_bla_g1
+                    and r.groove2
+                ):
+                    result = (self._gaga_bla_g1, r.groove2)
+            elif cls == "II" and self._gaga_bla_g1:
+                uniprot_key = self._VERIFIED_AVIAN_CLASS2_BETA_FALLBACK.get(al_s.upper())
+                if uniprot_key:
+                    r_gaga = self._safe_lookup(uniprot_key)
+                    if r_gaga and r_gaga.groove2:
+                        result = (self._gaga_bla_g1, r_gaga.groove2)
         if result is not None:
             g1, g2 = result
             if not (set(g1) <= AA_SET and set(g2) <= AA_SET):
                 result = None
         self._pair_cache[key] = result
         return result
+
+    # Canonical compact candidate bags (K <= 5) for low-resolution Class II serotypes,
+    # haplotypes, and single-chain DPB1/DQB1 observations (used strictly with multi-allele
+    # MIL / exact marginal mixture likelihood, never silently collapsing to one allele).
+    _CLASS2_SEROTYPE_BAGS: dict[str, tuple[str, ...]] = {
+        "HLA-DR1": ("HLA-DRB1*01:01", "HLA-DRB1*01:02", "HLA-DRB1*01:03"),
+        "HLA-DR2": ("HLA-DRB1*15:01", "HLA-DRB5*01:01", "HLA-DRB1*16:01"),
+        "HLA-DR3": ("HLA-DRB1*03:01", "HLA-DRB1*03:02", "HLA-DRB3*01:01"),
+        "HLA-DR4": (
+            "HLA-DRB1*04:01",
+            "HLA-DRB1*04:04",
+            "HLA-DRB1*04:05",
+            "HLA-DRB1*04:02",
+            "HLA-DRB1*04:03",
+        ),
+        "HLA-DR7": ("HLA-DRB1*07:01", "HLA-DRB4*01:01"),
+        "HLA-DR8": ("HLA-DRB1*08:01", "HLA-DRB1*08:02", "HLA-DRB1*08:03"),
+        "HLA-DR9": ("HLA-DRB1*09:01", "HLA-DRB4*01:01"),
+        "HLA-DR11": ("HLA-DRB1*11:01", "HLA-DRB1*11:04", "HLA-DRB3*02:02"),
+        "HLA-DR12": ("HLA-DRB1*12:01", "HLA-DRB3*02:02"),
+        "HLA-DR13": ("HLA-DRB1*13:01", "HLA-DRB1*13:02", "HLA-DRB1*13:03"),
+        "HLA-DR14": ("HLA-DRB1*14:01", "HLA-DRB1*14:02", "HLA-DRB3*02:02"),
+        "HLA-DR15": ("HLA-DRB1*15:01", "HLA-DRB1*15:02", "HLA-DRB5*01:01"),
+        "HLA-DR16": ("HLA-DRB1*16:01", "HLA-DRB5*02:02"),
+        "HLA-DQ2": ("HLA-DQA1*05:01/DQB1*02:01", "HLA-DQA1*02:01/DQB1*02:02"),
+        "HLA-DQ8": ("HLA-DQA1*03:01/DQB1*03:02",),
+        "H2-B": ("H2-AA*b/AB*b",),
+        "H2-B CLASS II": ("H2-AA*b/AB*b",),
+        "H2-D": ("H2-AA*d/AB*d", "H2-EA*d/EB*d"),
+        "H2-D CLASS II": ("H2-AA*d/AB*d", "H2-EA*d/EB*d"),
+        "H2-K": ("H2-AA*k/AB*k", "H2-EA*k/EB*k"),
+        "H2-K CLASS II": ("H2-AA*k/AB*k", "H2-EA*k/EB*k"),
+        "H2-S": ("H2-AA*s/AB*s",),
+        "H2-S CLASS II": ("H2-AA*s/AB*s",),
+        "H2-Q": ("H2-AA*q/AB*q",),
+        "H2-Q CLASS II": ("H2-AA*q/AB*q",),
+        "HLA-DPW4": ("HLA-DPA1*01:03/DPB1*04:01", "HLA-DPA1*01:03/DPB1*04:02"),
+        "HLA-DPW2": ("HLA-DPA1*01:03/DPB1*02:01",),
+        "HLA-DR5": ("HLA-DRB1*11:01", "HLA-DRB1*12:01"),
+        "HLA-DR6": ("HLA-DRB1*13:01", "HLA-DRB1*14:01"),
+        "HLA-DR17": ("HLA-DRB1*03:01",),
+        "HLA-DQ6": ("HLA-DQA1*01:02/DQB1*06:02", "HLA-DQA1*01:03/DQB1*06:03"),
+    }
+    _COMMON_DPA1: tuple[str, ...] = ("HLA-DPA1*01:03", "HLA-DPA1*02:01", "HLA-DPA1*02:02")
+    _LINKED_DQA1_BY_DQB1: dict[str, tuple[str, ...]] = {
+        "02:01": ("HLA-DQA1*05:01", "HLA-DQA1*02:01"),
+        "02:02": ("HLA-DQA1*02:01", "HLA-DQA1*05:01"),
+        "03:01": ("HLA-DQA1*05:05", "HLA-DQA1*03:01", "HLA-DQA1*03:03"),
+        "03:02": ("HLA-DQA1*03:01", "HLA-DQA1*03:02"),
+        "03:03": ("HLA-DQA1*02:01", "HLA-DQA1*03:02"),
+        "04:02": ("HLA-DQA1*04:01", "HLA-DQA1*03:03"),
+        "05:01": ("HLA-DQA1*01:01", "HLA-DQA1*01:02"),
+        "05:02": ("HLA-DQA1*01:02", "HLA-DQA1*01:01"),
+        "05:03": ("HLA-DQA1*01:04", "HLA-DQA1*01:01"),
+        "06:01": ("HLA-DQA1*01:03",),
+        "06:02": ("HLA-DQA1*01:02",),
+        "06:03": ("HLA-DQA1*01:03", "HLA-DQA1*01:02"),
+        "06:04": ("HLA-DQA1*01:02",),
+    }
+
+    _CLASS1_SEROTYPE_BAGS: dict[str, tuple[str, ...]] = {
+        "HLA-A1": ("HLA-A*01:01",),
+        "HLA-A2": ("HLA-A*02:01", "HLA-A*02:06", "HLA-A*02:03"),
+        "HLA-A3": ("HLA-A*03:01",),
+        "HLA-A11": ("HLA-A*11:01",),
+        "HLA-A24": ("HLA-A*24:02",),
+        "HLA-A29": ("HLA-A*29:02",),
+        "HLA-B7": ("HLA-B*07:02",),
+        "HLA-B8": ("HLA-B*08:01",),
+        "HLA-B15": ("HLA-B*15:01", "HLA-B*15:02", "HLA-B*15:03"),
+        "HLA-B18": ("HLA-B*18:01",),
+        "HLA-B27": ("HLA-B*27:05", "HLA-B*27:02", "HLA-B*27:04"),
+        "HLA-B35": ("HLA-B*35:01", "HLA-B*35:03"),
+        "HLA-B37": ("HLA-B*37:01",),
+        "HLA-B39": ("HLA-B*39:01", "HLA-B*39:06"),
+        "HLA-B40": ("HLA-B*40:01", "HLA-B*40:02"),
+        "HLA-B44": ("HLA-B*44:02", "HLA-B*44:03"),
+        "HLA-B51": ("HLA-B*51:01",),
+        "HLA-B57": ("HLA-B*57:01",),
+        "HLA-B58": ("HLA-B*58:01",),
+        "HLA-B62": ("HLA-B*15:01",),
+        "HLA-E": ("HLA-E*01:01", "HLA-E*01:03"),
+        "HLA-G": ("HLA-G*01:01",),
+        "H2-B CLASS I": ("H2-Kb", "H2-Db"),
+        "H2-D CLASS I": ("H2-Kd", "H2-Dd", "H2-Ld"),
+        "H2-K CLASS I": ("H2-Kk", "H2-Dk"),
+        "H2-Q CLASS I": ("H2-Kq", "H2-Dq"),
+        "H2-S CLASS I": ("H2-Ks", "H2-Ds"),
+    }
+
+    def resolve_bag(self, restriction: str, mhc_class: str) -> list[tuple[str, str, str]]:
+        """Resolve exact allele or compact biologically canonical candidate bag.
+
+        Returns `[(allele_name, groove1, groove2), ...]`. Exact alleles return length 1;
+        low-resolution serotypes, haplotypes, and single-chain HLA-DPB1/DQB1 strings expand
+        to a deduplicated candidate bag (`K <= 5`) for MIL / marginal-mixture training.
+        """
+        key = (str(restriction or "").strip(), str(mhc_class or "").strip())
+        if key in self._bag_cache:
+            return self._bag_cache[key]
+        al_s, cls = key
+        exact = self.resolve(al_s, cls)
+        if exact is not None:
+            out = [(al_s, exact[0], exact[1])]
+            self._bag_cache[key] = out
+            return out
+        if not al_s:
+            self._bag_cache[key] = []
+            return []
+
+        al_up = al_s.upper()
+        candidates: list[str] = []
+        if cls == "I":
+            if al_up in self._CLASS1_SEROTYPE_BAGS:
+                candidates = list(self._CLASS1_SEROTYPE_BAGS[al_up])
+        elif cls == "II":
+            if al_up in self._CLASS2_SEROTYPE_BAGS:
+                candidates = list(self._CLASS2_SEROTYPE_BAGS[al_up])
+            elif al_up.startswith("HLA-DPB1*") and "/" not in al_up:
+                beta_part = al_s.split("-", 1)[1]
+                candidates = [f"{alpha}/{beta_part}" for alpha in self._COMMON_DPA1]
+            elif al_up.startswith("HLA-DQB1*") and "/" not in al_up:
+                beta_part = al_s.split("-", 1)[1]
+                allele_code = beta_part.split("*", 1)[1] if "*" in beta_part else ""
+                alphas = self._LINKED_DQA1_BY_DQB1.get(
+                    allele_code, ("HLA-DQA1*01:02", "HLA-DQA1*03:01", "HLA-DQA1*05:01")
+                )
+                candidates = [f"{alpha}/{beta_part}" for alpha in alphas]
+            elif al_up.startswith("H2-AA*") and "/" not in al_up:
+                hap = al_s.split("*", 1)[1]
+                candidates = [f"H2-AA*{hap}/AB1*{hap}"]
+            elif al_up.startswith("H2-EA*") and "/" not in al_up:
+                hap = al_s.split("*", 1)[1]
+                candidates = [f"H2-EA*{hap}/EB1*{hap}"]
+
+        out: list[tuple[str, str, str]] = []
+        seen_grooves: set[tuple[str, str]] = set()
+        for cand in candidates:
+            pair = self.resolve(cand, cls)
+            if pair is not None and pair not in seen_grooves:
+                seen_grooves.add(pair)
+                out.append((cand, pair[0], pair[1]))
+        self._bag_cache[key] = out
+        return out
+
+    def resolve_allele_set(
+        self,
+        raw_allele_set: str,
+        mhc_class: str,
+        *,
+        restriction: str = "",
+        max_alleles: int = 12,
+    ) -> tuple[list[tuple[str, str, str]], dict[str, int]]:
+        """Resolve a semicolon-delimited allele set with automatic Class II heterodimer pairing.
+
+        Recovers `>500k` dropped Class II mentions in hitlist `observations.parquet` where
+        `HLA-DQA1*`/`HLA-DQB1*` and `HLA-DPA1*`/`HLA-DPB1*` (or mouse `H2-AA*`/`H2-AB*`) appear
+        as separate `;`-delimited tokens instead of paired `alpha/beta` heterodimers.
+        """
+        stats: dict[str, int] = {
+            "exact": 0,
+            "paired_dq_from_sample": 0,
+            "paired_dq_cis_ld": 0,
+            "paired_dp_from_sample": 0,
+            "paired_dp_fallback": 0,
+            "paired_h2": 0,
+            "serotype_bag_recovered": 0,
+            "unresolved_tokens": 0,
+        }
+        cls = "II" if str(mhc_class or "").strip() == "II" else "I"
+        tokens = [t.strip() for t in str(raw_allele_set or "").split(";") if t.strip()]
+        out: list[tuple[str, str, str]] = []
+        seen_grooves: set[tuple[str, str]] = set()
+
+        def _add(name: str, g1: str, g2: str, stat_key: str) -> None:
+            pair_g = (g1, g2)
+            if pair_g not in seen_grooves:
+                seen_grooves.add(pair_g)
+                out.append((name, g1, g2))
+                stats[stat_key] += 1
+
+        if not tokens:
+            rest = str(restriction or "").strip()
+            if rest:
+                for name, g1, g2 in self.resolve_bag(rest, cls):
+                    _add(name, g1, g2, "serotype_bag_recovered")
+            return (out if len(out) <= max_alleles else []), stats
+
+        dqa_toks: list[str] = []
+        dqb_toks: list[str] = []
+        dpa_toks: list[str] = []
+        dpb_toks: list[str] = []
+        h2_aa_toks: list[str] = []
+        h2_ab_toks: list[str] = []
+        h2_ea_toks: list[str] = []
+        h2_eb_toks: list[str] = []
+        unpaired_other: list[str] = []
+
+        for tok in tokens:
+            pair = self.resolve(tok, cls)
+            if pair is not None:
+                _add(tok, pair[0], pair[1], "exact")
+                continue
+            if cls == "II" and "/" not in tok:
+                up = tok.upper()
+                if up.startswith("HLA-DQA1*"):
+                    dqa_toks.append(tok)
+                    continue
+                if up.startswith("HLA-DQB1*"):
+                    dqb_toks.append(tok)
+                    continue
+                if up.startswith("HLA-DPA1*"):
+                    dpa_toks.append(tok)
+                    continue
+                if up.startswith("HLA-DPB1*"):
+                    dpb_toks.append(tok)
+                    continue
+                if up.startswith("H2-AA*"):
+                    h2_aa_toks.append(tok)
+                    continue
+                if up.startswith(("H2-AB*", "H2-AB1*")):
+                    h2_ab_toks.append(tok)
+                    continue
+                if up.startswith("H2-EA*"):
+                    h2_ea_toks.append(tok)
+                    continue
+                if up.startswith(("H2-EB*", "H2-EB1*")):
+                    h2_eb_toks.append(tok)
+                    continue
+            unpaired_other.append(tok)
+
+        # Pair explicit sample DQA1 x DQB1 heterodimers (or cis-LD fallback if only DQB1 typed)
+        if dqa_toks and dqb_toks:
+            for a in dqa_toks:
+                for b in dqb_toks:
+                    b_short = b.split("-", 1)[1] if "-" in b else b
+                    cand = f"{a}/{b_short}"
+                    pair = self.resolve(cand, "II")
+                    if pair is not None:
+                        _add(cand, pair[0], pair[1], "paired_dq_from_sample")
+        elif dqb_toks:
+            for b in dqb_toks:
+                for name, g1, g2 in self.resolve_bag(b, "II"):
+                    _add(name, g1, g2, "paired_dq_cis_ld")
+
+        # Pair explicit sample DPA1 x DPB1 heterodimers (or DPA1*01:03 fallback if only DPB1 typed)
+        if dpa_toks and dpb_toks:
+            for a in dpa_toks:
+                for b in dpb_toks:
+                    b_short = b.split("-", 1)[1] if "-" in b else b
+                    cand = f"{a}/{b_short}"
+                    pair = self.resolve(cand, "II")
+                    if pair is not None:
+                        _add(cand, pair[0], pair[1], "paired_dp_from_sample")
+        elif dpb_toks:
+            for b in dpb_toks:
+                for name, g1, g2 in self.resolve_bag(b, "II"):
+                    _add(name, g1, g2, "paired_dp_fallback")
+
+        # Mouse H2 Class II chain pairing
+        if h2_aa_toks and h2_ab_toks:
+            for a in h2_aa_toks:
+                for b in h2_ab_toks:
+                    b_short = b.split("-", 1)[1] if "-" in b else b
+                    cand = f"{a}/{b_short}"
+                    pair = self.resolve(cand, "II")
+                    if pair is not None:
+                        _add(cand, pair[0], pair[1], "paired_h2")
+        elif h2_aa_toks:
+            for a in h2_aa_toks:
+                for name, g1, g2 in self.resolve_bag(a, "II"):
+                    _add(name, g1, g2, "paired_h2")
+        if h2_ea_toks and h2_eb_toks:
+            for a in h2_ea_toks:
+                for b in h2_eb_toks:
+                    b_short = b.split("-", 1)[1] if "-" in b else b
+                    cand = f"{a}/{b_short}"
+                    pair = self.resolve(cand, "II")
+                    if pair is not None:
+                        _add(cand, pair[0], pair[1], "paired_h2")
+        elif h2_ea_toks:
+            for a in h2_ea_toks:
+                for name, g1, g2 in self.resolve_bag(a, "II"):
+                    _add(name, g1, g2, "paired_h2")
+
+        # Try serotype bags for remaining tokens
+        for tok in unpaired_other:
+            bag = self.resolve_bag(tok, cls)
+            if bag:
+                for name, g1, g2 in bag:
+                    _add(name, g1, g2, "serotype_bag_recovered")
+            else:
+                stats["unresolved_tokens"] += 1
+
+        if len(out) > max_alleles:
+            return [], stats
+        return out, stats
 
 
 def _clean_peptide(raw: Any, mhc_class: str) -> str | None:
@@ -351,6 +725,7 @@ def build_hitlist_binding_expansion(
     include_nonhuman_quant: bool = True,
     include_pmid12135423_kd: bool = True,
     include_human_quant_expansion: bool = False,
+    include_allele_bags: bool = False,
     existing_pep_allele_ep: set[tuple[str, str, str]] | None = None,
 ) -> dict[str, Any]:
     """Build leak-free purified binding expansion JSONL from hitlist binding.parquet."""
@@ -514,8 +889,12 @@ def build_hitlist_binding_expansion(
                 continue
             ep = CONC_RESPONSE_TO_ENDPOINT[str(rec["response_measured"])]
             al = str(rec.get("mhc_restriction") or "").strip()
-            grooves = resolver.resolve(al, cls)
-            if grooves is None:
+            bag = (
+                resolver.resolve_bag(al, cls)
+                if include_allele_bags
+                else ([(al, *g)] if (g := resolver.resolve(al, cls)) is not None else [])
+            )
+            if not bag:
                 stats["slice2_nonhuman_quant"]["drop_groove"] += 1
                 continue
             try:
@@ -543,18 +922,25 @@ def build_hitlist_binding_expansion(
                 continue
             seen_keys.add(dk)
             oid = _obs_id("nh_q", (ep, pmid, al, pep, round(nm, 4), qual))
-            mhc = MHCInput(
-                groove1=grooves[0],
-                groove2=grooves[1],
-                mhc_class=cls,
-                provenance={"reported_restriction": al, "mhc_species": sp_name},
+            mhc_tuple = tuple(
+                MHCInput(
+                    groove1=g1,
+                    groove2=g2,
+                    mhc_class=cls,
+                    provenance={
+                        "reported_restriction": al,
+                        "mhc_species": sp_name,
+                        **({"bag_candidate": cand_name} if len(bag) > 1 else {}),
+                    },
+                )
+                for cand_name, g1, g2 in bag
             )
             obs = Observation(
                 observation_id=oid,
                 source="hitlist_nonhuman_purified_quant",
                 endpoint=ep,
                 peptide=pep,
-                mhc=(mhc,),
+                mhc=mhc_tuple,
                 value=float(nm),
                 unit="nM",
                 qualifier=qual,
@@ -566,6 +952,7 @@ def build_hitlist_binding_expansion(
                     "study_id": f"nh_q:{pmid}",
                     "pmid": pmid,
                     "mhc_species": sp_name,
+                    "is_allele_bag": len(bag) > 1,
                     "measurement_lineage": {
                         "namespace": "hitlist_nonhuman_purified_quant",
                         "measurement_id": str(rec.get("assay_iri") or oid),
@@ -575,6 +962,8 @@ def build_hitlist_binding_expansion(
             obs.validate(512)
             rows_out.append(asdict(obs))
             stats["slice2_nonhuman_quant"]["admitted"] += 1
+            if len(bag) > 1:
+                stats["slice2_nonhuman_quant"]["admitted_bags"] += 1
             stats["slice2_by_species"][sp_name] += 1
             stats["slice2_by_endpoint_class"][f"{ep}_{cls}"] += 1
 
@@ -683,8 +1072,12 @@ def build_hitlist_binding_expansion(
             if (ep, pep, al) in existing_set:
                 stats["slice4_human_quant"]["drop_already_in_train"] += 1
                 continue
-            grooves = resolver.resolve(al, cls)
-            if grooves is None:
+            bag = (
+                resolver.resolve_bag(al, cls)
+                if include_allele_bags
+                else ([(al, *g)] if (g := resolver.resolve(al, cls)) is not None else [])
+            )
+            if not bag:
                 stats["slice4_human_quant"]["drop_groove"] += 1
                 continue
             try:
@@ -710,18 +1103,25 @@ def build_hitlist_binding_expansion(
                 continue
             seen_keys.add(dk)
             oid = _obs_id("hu_q", (ep, pmid, al, pep, round(nm, 4), qual))
-            mhc = MHCInput(
-                groove1=grooves[0],
-                groove2=grooves[1],
-                mhc_class=cls,
-                provenance={"reported_restriction": al, "mhc_species": "Homo sapiens"},
+            mhc_tuple = tuple(
+                MHCInput(
+                    groove1=g1,
+                    groove2=g2,
+                    mhc_class=cls,
+                    provenance={
+                        "reported_restriction": al,
+                        "mhc_species": "Homo sapiens",
+                        **({"bag_candidate": cand_name} if len(bag) > 1 else {}),
+                    },
+                )
+                for cand_name, g1, g2 in bag
             )
             obs = Observation(
                 observation_id=oid,
                 source="hitlist_human_quant_expansion",
                 endpoint=ep,
                 peptide=pep,
-                mhc=(mhc,),
+                mhc=mhc_tuple,
                 value=float(nm),
                 unit="nM",
                 qualifier=qual,
@@ -733,6 +1133,7 @@ def build_hitlist_binding_expansion(
                     "study_id": f"hu_q:{pmid}",
                     "pmid": pmid,
                     "reported_restriction": al,
+                    "is_allele_bag": len(bag) > 1,
                     "measurement_lineage": {
                         "namespace": "hitlist_human_quant_expansion",
                         "measurement_id": str(rec.get("assay_iri") or oid),
@@ -742,6 +1143,8 @@ def build_hitlist_binding_expansion(
             obs.validate(512)
             rows_out.append(asdict(obs))
             stats["slice4_human_quant"]["admitted"] += 1
+            if len(bag) > 1:
+                stats["slice4_human_quant"]["admitted_bags"] += 1
             stats["slice4_by_endpoint_class"][f"{ep}_{cls}"] += 1
 
     out_path.parent.mkdir(parents=True, exist_ok=True)

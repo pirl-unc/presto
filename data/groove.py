@@ -16,7 +16,15 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Optional
 
-from .allele_resolver import normalize_mhc_class
+
+def normalize_mhc_class(value: str | None) -> str:
+    """Normalize an MHC class token into 'I' or 'II'."""
+    tok = str(value or "").strip().upper()
+    if tok in ("II", "CLASS II", "CLASS_II", "2", "MHC-II", "MHCII"):
+        return "II"
+    if tok in ("I", "CLASS I", "CLASS_I", "1", "MHC-I", "MHCI"):
+        return "I"
+    return tok or "I"
 
 
 IG_SEP_MIN = 48

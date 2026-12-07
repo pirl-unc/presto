@@ -6,9 +6,8 @@ from presto.cli import train as train_cli
 from presto.cli.main import create_parser
 
 
-@pytest.mark.parametrize("mode", [None, "unified", "synthetic", "pretrain", "finetune"])
-def test_every_training_alias_has_one_contract(mode):
-    argv = ["train", *([mode] if mode else []), "--manifest", "fixture.json", "--preflight"]
+def test_training_cli_has_one_manifest_contract():
+    argv = ["train", "--manifest", "fixture.json", "--preflight"]
     args = create_parser().parse_args(argv)
     assert args.func is train_cli.cmd_train
     assert args.observations_manifest == "fixture.json"

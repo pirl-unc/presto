@@ -6,7 +6,10 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from ..data.modular import CORECEPTORS
 from ..data.tcell_assay import AXES
+from .shared_processing import nonneg_bounded
+from .thymic_tolerance import THYMIC_FEATURE_DIM
 
 # Kyte-Doolittle hydropathy and Zamyatnin side-chain volume (A^3) for TCR-facing bulge priors.
 _KD_HYDRO: dict[str, float] = {
@@ -238,6 +241,10 @@ class TCellStagedHead(nn.Module):
         has_stability: bool = True,
         has_presentation: bool = True,
         class_specific_tcr: bool = False,
+        shared_tcr_trunk: bool = False,
+        thymic_tolerance: bool = False,
+        class_bias: bool = False,
+        coreceptor_start: int | None = None,
     ):
         super().__init__()
         self.tracks = tracks
@@ -246,6 +253,9 @@ class TCellStagedHead(nn.Module):
         self.has_stability = bool(has_stability)
         self.has_presentation = bool(has_presentation)
         self.class_specific_tcr = bool(class_specific_tcr)
+        self.shared_tcr_trunk = bool(shared_tcr_trunk)
+        self.thymic_tolerance = bool(thymic_tolerance)
+        self.class_bias = bool(class_bias)
         self.vocabulary = {
             axis: tuple(sorted({getattr(track, axis) for track in tracks})) for axis in AXES
         }
@@ -298,7 +308,19 @@ class TCellStagedHead(nn.Module):
             self.elut_weight_raw = nn.ParameterDict(
                 {cls: nn.Parameter(torch.tensor(-1.2)) for cls in self.mhc_classes}
             )
+        if self.thymic_tolerance:
+            # Strictly non-negative (STE) monotonic negative-selection foreignness weights:
+            # exact 0.0 forward at theta=0 (zero step-0 warm-start perturbation) + full O(1) grad.
+            self.thymic_theta_raw = nn.ParameterDict(
+                {cls: nn.Parameter(torch.zeros(THYMIC_FEATURE_DIM)) for cls in self.mhc_classes}
+            )
         self.global_bias = nn.Parameter(torch.zeros(1))
+        if self.class_bias:
+            # Per-class intercept OUTSIDE tanh so class-specific positivity priors (e.g.
+            # Class II 77.5% positive rate) never saturate `2*tanh(0.5*raw_tcr)`.
+            self.class_biases = nn.ParameterDict(
+                {cls: nn.Parameter(torch.zeros(1)) for cls in self.mhc_classes}
+            )
         self.track_biases = nn.ModuleDict(
             {
                 axis: nn.ParameterDict({value: nn.Parameter(torch.zeros(1)) for value in values})
@@ -309,11 +331,67 @@ class TCellStagedHead(nn.Module):
         if self.context_proj is not None:
             nn.init.zeros_(self.context_proj.weight)
 
-    def track_offset(self, track) -> torch.Tensor:
+        self.coreceptor_slice = None
+        if coreceptor_start is not None:
+            self.coreceptor_slice = slice(coreceptor_start, coreceptor_start + len(CORECEPTORS))
+            self.coreceptor_offsets = nn.ParameterDict(
+                {cls: nn.Parameter(torch.zeros(len(CORECEPTORS))) for cls in self.mhc_classes}
+            )
+
+    def _context_offset(self, context, mhc_class, reference):
+        if self.context_proj is None or context is None:
+            return reference.new_zeros(())
+        delta = self.context_proj(context).squeeze(-1)
+        if self.coreceptor_slice is not None:
+            delta = delta + context[..., self.coreceptor_slice] @ self.coreceptor_offsets[mhc_class]
+        return delta
+
+    def swapped_coreceptor_logit(self, measured_logit, mhc_class, observed, swapped):
+        """Score a swapped assay with gradients only to its class-specific coreceptor offset."""
+        source = CORECEPTORS.index(observed)
+        target = CORECEPTORS.index(swapped)
+        shared = self.context_proj.weight[0, self.coreceptor_slice]
+        offsets = self.coreceptor_offsets[mhc_class]
+        baseline = measured_logit.float() - offsets[source] + shared[target] - shared[source]
+        return baseline.detach() + offsets[target]
+
+    def track_offset(self, track, *, allow_unknown: bool = False) -> torch.Tensor:
         total = self.global_bias.squeeze(0)
         for axis in AXES:
-            total = total + self.track_biases[axis][getattr(track, axis)].squeeze(0)
+            val = getattr(track, axis)
+            axis_dict = self.track_biases[axis]
+            if val in axis_dict:
+                total = total + axis_dict[val].squeeze(0)
+            elif not allow_unknown:
+                raise KeyError(f"Unknown T-cell track {axis}={val!r}")
         return total
+
+    def track_bias_l2(self) -> torch.Tensor:
+        """Mean squared magnitude of factorized track intercepts (shrinks prevalence drift)."""
+        sq = [
+            param.squeeze(0).pow(2) for axis in AXES for param in self.track_biases[axis].values()
+        ]
+        if not sq:
+            return self.global_bias.new_zeros(())
+        return torch.stack(sq).mean()
+
+    def _thymic_term(
+        self,
+        mhc_class: str,
+        thymic_features: torch.Tensor | None,
+        *,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> torch.Tensor:
+        if (
+            self.thymic_tolerance
+            and thymic_features is not None
+            and hasattr(self, "thymic_theta_raw")
+            and mhc_class in self.thymic_theta_raw
+        ):
+            w = nonneg_bounded(self.thymic_theta_raw[mhc_class], cap=1.5)
+            return (w * thymic_features.to(dtype=dtype, device=device)).sum()
+        return torch.zeros((), dtype=dtype, device=device)
 
     def score_registers(
         self,
@@ -327,14 +405,25 @@ class TCellStagedHead(nn.Module):
         detached_stability: torch.Tensor | None,
         detached_presentation: torch.Tensor | None = None,
         context: torch.Tensor | None,
-    ) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return (per_track_positivity, recognition, tcr_propensity, pmhc_supply)."""
+        thymic_features: torch.Tensor | None = None,
+        tcr_drop_prob: float = 0.0,
+        return_raw: bool = False,
+        only_track=None,
+        extra_track=None,
+        allow_unknown_track: bool = False,
+    ):
+        """Return (per_track_positivity, recognition, tcr_propensity, supply[, tcr_raw])."""
         cls_idx = 0 if mhc_class == "I" else 1
         cls_oh = hidden.new_zeros((len(hidden), 2))
         cls_oh[:, cls_idx] = 1.0
         feats = torch.cat([bulge_mean, bulge_max, physicochem, cls_oh], dim=-1)
         if self.class_specific_tcr and mhc_class == "II" and hasattr(self, "tcr_mlp_ii"):
-            raw_tcr = self.tcr_mlp_ii(self.tcr_norm_ii(feats)).squeeze(-1)
+            if self.shared_tcr_trunk:
+                raw_tcr = self.tcr_mlp(self.tcr_norm(feats)).squeeze(-1) + self.tcr_mlp_ii(
+                    self.tcr_norm_ii(feats)
+                ).squeeze(-1)
+            else:
+                raw_tcr = self.tcr_mlp_ii(self.tcr_norm_ii(feats)).squeeze(-1)
         else:
             raw_tcr = self.tcr_mlp(self.tcr_norm(feats)).squeeze(-1)
         tcr_propensity = 2.0 * torch.tanh(0.5 * raw_tcr)
@@ -355,15 +444,37 @@ class TCellStagedHead(nn.Module):
             elut_w = F.softplus(self.elut_weight_raw[mhc_class])
             supply = supply + elut_w * detached_presentation
 
-        recognition = supply + tcr_propensity
-        ctx_delta = (
-            self.context_proj(context).squeeze(-1)
-            if (self.context_proj is not None and context is not None)
+        thymic_delta = self._thymic_term(
+            mhc_class, thymic_features, dtype=supply.dtype, device=supply.device
+        )
+        drop_tcr = (
+            self.training
+            and tcr_drop_prob > 0.0
+            and float(torch.rand(()).item()) < float(tcr_drop_prob)
+        )
+        recognition = (
+            supply + thymic_delta if drop_tcr else (supply + tcr_propensity + thymic_delta)
+        )
+        cls_bias = (
+            self.class_biases[mhc_class].squeeze(0)
+            if (
+                self.class_bias and hasattr(self, "class_biases") and mhc_class in self.class_biases
+            )
             else hidden.new_zeros(())
         )
+        ctx_delta = self._context_offset(context, mhc_class, hidden)
+        iter_tracks = (only_track,) if only_track is not None else self.tracks
+        if extra_track is not None and all(t.key != extra_track.key for t in iter_tracks):
+            iter_tracks = (*iter_tracks, extra_track)
         per_track = {
-            track.key: recognition + self.track_offset(track) + ctx_delta for track in self.tracks
+            track.key: recognition
+            + cls_bias
+            + self.track_offset(track, allow_unknown=allow_unknown_track)
+            + ctx_delta
+            for track in iter_tracks
         }
+        if return_raw:
+            return per_track, recognition, tcr_propensity, supply, raw_tcr
         return per_track, recognition, tcr_propensity, supply
 
     def score_aligned(
@@ -378,7 +489,13 @@ class TCellStagedHead(nn.Module):
         pooled_stability: torch.Tensor | None,
         pooled_presentation: torch.Tensor | None,
         context: torch.Tensor | None,
-    ) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor, torch.Tensor]:
+        thymic_features: torch.Tensor | None = None,
+        tcr_drop_prob: float = 0.0,
+        return_raw: bool = False,
+        only_track=None,
+        extra_track=None,
+        allow_unknown_track: bool = False,
+    ):
         """Register-aligned peptide-MHC-level T-cell scoring (zero `log(K)` length artifact).
 
         Pools each detached biophysical supply (`-ic50`, Class I `half_life`, full no-flank
@@ -391,12 +508,18 @@ class TCellStagedHead(nn.Module):
         cls_oh[:, cls_idx] = 1.0
         feats = torch.cat([bulge_mean, bulge_max, physicochem, cls_oh], dim=-1)
         if self.class_specific_tcr and mhc_class == "II" and hasattr(self, "tcr_mlp_ii"):
-            raw_tcr = self.tcr_mlp_ii(self.tcr_norm_ii(feats)).squeeze(-1)
+            if self.shared_tcr_trunk:
+                raw_tcr = self.tcr_mlp(self.tcr_norm(feats)).squeeze(-1) + self.tcr_mlp_ii(
+                    self.tcr_norm_ii(feats)
+                ).squeeze(-1)
+            else:
+                raw_tcr = self.tcr_mlp_ii(self.tcr_norm_ii(feats)).squeeze(-1)
         else:
             raw_tcr = self.tcr_mlp(self.tcr_norm(feats)).squeeze(-1)
         tcr_per_reg = 2.0 * torch.tanh(0.5 * raw_tcr)
         attn = register_attention.detach().to(dtype=tcr_per_reg.dtype)
         tcr_propensity = (attn * tcr_per_reg).sum()
+        tcr_raw = (attn * raw_tcr).sum()
 
         supply = bulge_mean.new_zeros(())
         if self.has_affinity and pooled_affinity is not None:
@@ -414,15 +537,37 @@ class TCellStagedHead(nn.Module):
             elut_w = F.softplus(self.elut_weight_raw[mhc_class])
             supply = supply + elut_w * pooled_presentation
 
-        recognition = supply + tcr_propensity
-        ctx_delta = (
-            self.context_proj(context).squeeze(-1)
-            if (self.context_proj is not None and context is not None)
+        thymic_delta = self._thymic_term(
+            mhc_class, thymic_features, dtype=supply.dtype, device=supply.device
+        )
+        drop_tcr = (
+            self.training
+            and tcr_drop_prob > 0.0
+            and float(torch.rand(()).item()) < float(tcr_drop_prob)
+        )
+        recognition = (
+            supply + thymic_delta if drop_tcr else (supply + tcr_propensity + thymic_delta)
+        )
+        cls_bias = (
+            self.class_biases[mhc_class].squeeze(0)
+            if (
+                self.class_bias and hasattr(self, "class_biases") and mhc_class in self.class_biases
+            )
             else bulge_mean.new_zeros(())
         )
+        ctx_delta = self._context_offset(context, mhc_class, bulge_mean)
+        iter_tracks = (only_track,) if only_track is not None else self.tracks
+        if extra_track is not None and all(t.key != extra_track.key for t in iter_tracks):
+            iter_tracks = (*iter_tracks, extra_track)
         per_track = {
-            track.key: recognition + self.track_offset(track) + ctx_delta for track in self.tracks
+            track.key: recognition
+            + cls_bias
+            + self.track_offset(track, allow_unknown=allow_unknown_track)
+            + ctx_delta
+            for track in iter_tracks
         }
+        if return_raw:
+            return per_track, recognition, tcr_propensity, supply, tcr_raw
         return per_track, recognition, tcr_propensity, supply
 
     def dependencies(self, track=None) -> set[str]:

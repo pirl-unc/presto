@@ -194,12 +194,23 @@ class AlleleDiffPool:
         return drawn
 
 
+def flatten_allele_diff_queries(
+    pairs: Sequence[AlleleDiffPair],
+) -> list[tuple[str, MHCInput, str]]:
+    flat_queries: list[tuple[str, MHCInput, str]] = []
+    for p in pairs:
+        flat_queries.append((p.peptide, p.mhc_a, p.mhc_class))
+        flat_queries.append((p.peptide, p.mhc_b, p.mhc_class))
+    return flat_queries
+
+
 def allele_diff_loss(
     model,
     pairs: Sequence[AlleleDiffPair],
     scales: dict[str, Any],
     *,
     beta: float = 0.5,
+    precomputed_outputs=None,
 ) -> tuple[torch.Tensor | None, dict[str, float]]:
     """Compute class-balanced Huber loss on within-peptide cross-allele binding differences."""
     if not pairs:
@@ -207,12 +218,11 @@ def allele_diff_loss(
     ic50_scale = scales.get("ic50")
     denom = float(ic50_scale.scale) if (ic50_scale is not None and ic50_scale.scale > 0) else 1.0
 
-    flat_queries: list[tuple[str, MHCInput, str]] = []
-    for p in pairs:
-        flat_queries.append((p.peptide, p.mhc_a, p.mhc_class))
-        flat_queries.append((p.peptide, p.mhc_b, p.mhc_class))
-
-    preds = model.score_binding_pairs(flat_queries).float()
+    if precomputed_outputs is not None:
+        preds = torch.stack([pred.value for pred in precomputed_outputs]).float()
+    else:
+        flat_queries = flatten_allele_diff_queries(pairs)
+        preds = model.score_binding_pairs(flat_queries).float()
     pred_a = preds[0::2]
     pred_b = preds[1::2]
     pred_diff = pred_a - pred_b

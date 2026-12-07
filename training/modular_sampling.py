@@ -34,7 +34,16 @@ def stratum(row, fields):
                 if isinstance(row, ObservationMetadata)
                 else {mhc.class_override or mhc.mhc_class for mhc in row.mhc}
             )
-            if not classes and endpoint_spec(row.endpoint).route in ("bulk", "digest", "detector"):
+            route = endpoint_spec(row.endpoint).route
+            if (
+                not classes
+                and route in ("elution_processing", "untyped_mhc_ms")
+                and not isinstance(row, ObservationMetadata)
+            ):
+                proc_cls = row.provenance.get("processing_mhc_class")
+                if proc_cls in ("I", "II"):
+                    classes = {proc_cls}
+            if not classes and route in ("bulk", "digest", "detector", "proteasome"):
                 values.append("none")
             elif len(classes) != 1 or not classes <= {"I", "II"}:
                 raise ValueError("balanced mhc_class sampling requires one explicit class per row")

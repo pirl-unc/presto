@@ -191,13 +191,25 @@ def evaluate(model, index, indices, scales, *, batch_size=64, require_support=Fa
                                 key: _plain(item)
                                 for key, item in output.tcell_intensity_values.items()
                             }
-                        if row.tcell_intensity is not None:
+                        if (
+                            row.tcell_intensity is not None
+                            and output.tcell_intensity_value is not None
+                        ):
                             logits = output.tcell_intensity_value
                             greater = logits.sigmoid()
                             probabilities = torch.stack(
                                 (1 - greater[0], greater[0] - greater[1], greater[1])
                             )
-                            parts = observation_loss_parts(output, row, scales)
+                            parts = observation_loss_parts(
+                                output,
+                                row,
+                                scales,
+                                include_ordinal=True,
+                            )
+                            if "conditional_ordinal" in parts:
+                                record["conditional_intensity_loss"] = float(
+                                    parts["conditional_ordinal"]
+                                )
                             record.update(
                                 {
                                     "conditional_intensity_target": row.tcell_intensity,
@@ -206,9 +218,6 @@ def evaluate(model, index, indices, scales, *, batch_size=64, require_support=Fa
                                     "conditional_intensity_prediction": int(probabilities.argmax()),
                                     "conditional_intensity_expected": float(
                                         (probabilities * probabilities.new_tensor([0, 1, 2])).sum()
-                                    ),
-                                    "conditional_intensity_loss": float(
-                                        parts["conditional_ordinal"]
                                     ),
                                 }
                             )
@@ -253,9 +262,18 @@ def summarize(
                 targets = [row["conditional_intensity_target"] for row in ordinal]
                 predictions = [row["conditional_intensity_prediction"] for row in ordinal]
                 expected = [row["conditional_intensity_expected"] for row in ordinal]
+                ord_losses = [
+                    row["conditional_intensity_loss"]
+                    for row in ordinal
+                    if "conditional_intensity_loss" in row
+                ]
                 metrics["conditional_intensity"] = {
                     "n": len(ordinal),
-                    "loss": float(np.mean([row["conditional_intensity_loss"] for row in ordinal])),
+                    **(
+                        {"loss": float(np.mean(ord_losses))}
+                        if ord_losses
+                        else {"loss": float("nan")}
+                    ),
                     "spearman": _correlation(_ranks(targets), _ranks(expected)),
                     "accuracy": float(np.mean(np.asarray(targets) == predictions)),
                     "within_one_level": float(

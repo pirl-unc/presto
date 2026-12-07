@@ -9,7 +9,7 @@ from typing import Tuple
 import torch
 import torch.nn as nn
 
-from ..data.vocab import AA_VOCAB
+_DEFAULT_VOCAB_SIZE = 26
 
 
 def l2_normalize(x: torch.Tensor, dim: int = -1, eps: float = 1e-8) -> torch.Tensor:
@@ -97,7 +97,7 @@ class SequenceEncoder(nn.Module):
         self.d_model = d_model
         self.pool = pool
 
-        vocab_size = vocab_size or len(AA_VOCAB)
+        vocab_size = vocab_size or _DEFAULT_VOCAB_SIZE
         d_ff = d_ff or 4 * d_model
 
         self.embedding = nn.Embedding(vocab_size, d_model, padding_idx=0)

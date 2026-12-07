@@ -36,19 +36,22 @@ def randomize(net):
 
 
 def test_central_adapter_namespaced_factors_have_model_effects():
-    from presto.data.modular_hitlist_ms import source_condition, study_factor_vocabulary
+    from presto.data.corpus_builder import parse_sample_conditions
 
     raw = dict(
-        pmid="fixture",
-        condition_id="ko",
-        condition_status="annotated",
-        condition_evidence="curated_text",
-        sample_attribution="discriminated",
+        sample_id="fixture:ko",
         condition_knockout_genes="B2M",
         condition_drugs="decitabine",
     )
-    context = source_condition(raw, study_factor_vocabulary([raw])["fixture"])
+    _, raw_interventions, _ = parse_sample_conditions(raw)
+    context = Context(
+        interventions={
+            k: ContextAssertion(v["state"], v.get("evidence", {}))
+            for k, v in raw_interventions.items()
+        }
+    )
     assert context.interventions["knockout:B2M"].state == "present"
+    assert context.interventions["drug:decitabine"].state == "present"
     net = build()
     randomize(net)
     a, b = net([elution(), replace(elution(), context=context)])
@@ -158,21 +161,18 @@ def test_warmstart_roundtrip_dependency_and_training(tmp_path):
 
 
 def test_ko_and_rescue_are_separate_concurrent_factors():
-    from presto.data.modular_hitlist_ms import source_condition
+    from presto.data.corpus_builder import parse_sample_conditions
 
     raw = dict(
-        condition_status="annotated",
-        condition_evidence="curated_text",
         condition_id="rescue",
-        sample_attribution="elution_conditions",
         condition_knockout_genes="TAPBPR",
         condition_transduction="TAPBPR",
         condition_genetic_variants="TAPBPR:M29",
     )
-    ctx = source_condition(raw, {})
-    assert set(ctx.interventions) == {
-        "knockout:TAPBPR",
-        "transduction:TAPBPR",
+    _, interventions, _ = parse_sample_conditions(raw)
+    assert set(interventions) == {
+        "knockout:TAPBPL",
+        "transduction:TAPBPL",
         "genetic_variant:TAPBPR:M29",
     }
 

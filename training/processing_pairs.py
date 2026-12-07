@@ -32,13 +32,30 @@ def validate_pair(positive, background):
         raise ValueError("processing background needs synthetic status and original positive ID")
     if positive.peptide == background.peptide or len(positive.peptide) != len(background.peptide):
         raise ValueError("processing pair peptides must differ and have equal length")
+    match_scope = p.get("pair_match_scope", "same_protein")
+    if match_scope not in ("same_protein", "same_expression_decile"):
+        raise ValueError(f"unsupported pair_match_scope: {match_scope}")
     if (
         not positive.group_id
         or positive.group_id != background.group_id
         or not p.get("source_protein")
-        or p["source_protein"] != positive.provenance.get("source_protein")
     ):
-        raise ValueError("processing pairs require identical source protein and split group")
+        raise ValueError("processing pairs require identical split group and source protein")
+    if match_scope == "same_protein":
+        if p["source_protein"] != positive.provenance.get("source_protein"):
+            raise ValueError("processing pairs require identical source protein and split group")
+    else:
+        bg_dec = p.get("expression_decile")
+        pos_dec = p.get("positive_expression_decile")
+        if (
+            type(bg_dec) is not int
+            or type(pos_dec) is not int
+            or bg_dec != pos_dec
+            or not (0 <= bg_dec <= 9)
+        ):
+            raise ValueError(
+                "same_expression_decile pairs require matching integer expression deciles"
+            )
     if positive.provenance.get("study_id") != p.get("study_id") or not p.get("study_id"):
         raise ValueError("processing pairs require identical explicit study")
     keys = {candidate_key(m) for m in positive.mhc}
@@ -159,7 +176,17 @@ class PairPool:
 
     def __init__(self, index):
         locations, auxiliary = {}, []
-        for i, row in enumerate(index):
+        if hasattr(index, "iter_indices") and hasattr(index, "metadata"):
+            sel = [
+                i
+                for i in range(len(index))
+                if (m := index.metadata(i)).endpoint == "elution_observation"
+                and m.source != "hitlist_elution_refresh_v41"
+            ]
+            row_iter = index.iter_indices(sel)
+        else:
+            row_iter = enumerate(index)
+        for i, row in row_iter:
             if row.split == "train":
                 locations[row.observation_id] = i
             if PAIR_KEY in row.provenance:
