@@ -23,7 +23,7 @@ import hashlib
 import torch
 from torch.nn import functional as F
 
-from ..data.modular import ContextAssertion, Exposure
+from ..data.modular import Component, Context, ContextAssertion, Exposure
 from ..data.modular_context import (
     HLA_LOCUS_GENES,
     parse_gene_perturbation,
@@ -737,3 +737,181 @@ def apc_contrast_loss(
         total = quant_weight * q_term if total is None else total + quant_weight * q_term
 
     return total, parts
+
+
+def biological_prior_anchor_loss(
+    model,
+    rows,
+    *,
+    margin: float = 0.45,
+    ifng_margin: float = 0.15,
+    max_anchors_per_class: int = 2,
+) -> tuple[torch.Tensor | None, dict[str, float]]:
+    """Enforce canonical biological APC surface-yield directions strictly on ``apm_state``.
+
+    Evaluates paired neutral vs perturbed ``elution_presentation`` logits on up to
+    ``max_anchors_per_class`` Class I and Class II positive elution rows from the current batch
+    while temporarily freezing all parameters outside ``model.apm_state``. Because per-row BCE
+    with fixed decoy ratios cannot observe total surface-yield changes (e.g., B2M/TAP/CIITA KO
+    collapsing total presentation or IFNG/HLA-DM elevating overall yield), this hinge anchor
+    keeps ``apm_state`` aligned with canonical immunology without distorting intrinsic binding
+    or peptide-specific cleavage selectivity.
+    """
+    if getattr(model, "apm_state", None) is None:
+        return None, {}
+    cfg = model.config
+    comp_set = set(cfg.components)
+    cyt_set = set(cfg.cytokines)
+    interv_set = set(cfg.interventions)
+
+    anchors: dict[str, list] = {"I": [], "II": []}
+    for row in rows:
+        if row.endpoint != "elution_observation" or row.value is None or float(row.value) < 0.5:
+            continue
+        if not row.mhc:
+            continue
+        cls_k = row.mhc[0].class_override or row.mhc[0].mhc_class
+        if cls_k in anchors and len(anchors[cls_k]) < max_anchors_per_class:
+            anchors[cls_k].append(row)
+        if (
+            len(anchors["I"]) >= max_anchors_per_class
+            and len(anchors["II"]) >= max_anchors_per_class
+        ):
+            break
+
+    probe_rows = []
+    # Each spec: (wt_idx, pert_idx, sign, target_margin, is_ifng_class)
+    pair_specs: list[tuple[int, int, float, float, str | None]] = []
+
+    def _neutral_ctx(row):
+        return Context(
+            source_n=row.context.source_n,
+            source_c=row.context.source_c,
+            n_terminus=row.context.n_terminus,
+            c_terminus=row.context.c_terminus,
+        )
+
+    for cls_k, cls_rows in anchors.items():
+        if not cls_rows:
+            continue
+        pert_defs: list[tuple[Context, float, float, str | None]] = []
+        if cls_k == "I":
+            for gene in ("B2M", "TAP1", "TAP2"):
+                if gene in comp_set:
+                    pert_defs.append(
+                        (Context(components={gene: Component("lost")}), -1.0, margin, None)
+                    )
+                if f"knockout:{gene}" in interv_set:
+                    pert_defs.append(
+                        (
+                            Context(
+                                interventions={f"knockout:{gene}": ContextAssertion("present")}
+                            ),
+                            -1.0,
+                            margin,
+                            None,
+                        )
+                    )
+            if "IFNG" in cyt_set:
+                pert_defs.append(
+                    (Context(cytokines={"IFNG": Exposure("present")}), +1.0, ifng_margin, "I")
+                )
+        else:
+            if "CIITA" in comp_set:
+                pert_defs.append(
+                    (Context(components={"CIITA": Component("lost")}), -1.0, margin, None)
+                )
+            if "knockout:CIITA" in interv_set:
+                pert_defs.append(
+                    (
+                        Context(interventions={"knockout:CIITA": ContextAssertion("present")}),
+                        -1.0,
+                        margin,
+                        None,
+                    )
+                )
+            if "HLA-DOA" in comp_set:
+                pert_defs.append(
+                    (Context(components={"HLA-DOA": Component("lost")}), +1.0, ifng_margin, None)
+                )
+            if "transduction:HLA-DM" in interv_set:
+                pert_defs.append(
+                    (
+                        Context(interventions={"transduction:HLA-DM": ContextAssertion("present")}),
+                        +1.0,
+                        0.25,
+                        None,
+                    )
+                )
+            if "IFNG" in cyt_set:
+                pert_defs.append(
+                    (Context(cytokines={"IFNG": Exposure("present")}), +1.0, ifng_margin, "II")
+                )
+        if not pert_defs:
+            continue
+        for row in cls_rows:
+            base_ctx = _neutral_ctx(row)
+            wt_idx = len(probe_rows)
+            probe_rows.append(
+                replace(
+                    row,
+                    observation_id=f"bio_anchor:{cls_k}:wt:{wt_idx}",
+                    context=base_ctx,
+                )
+            )
+            for p_ctx, sgn, mrg, ifng_cls in pert_defs:
+                merged_ctx = replace(
+                    base_ctx,
+                    components=p_ctx.components,
+                    cytokines=p_ctx.cytokines,
+                    interventions=p_ctx.interventions,
+                )
+                p_idx = len(probe_rows)
+                probe_rows.append(
+                    replace(
+                        row,
+                        observation_id=f"bio_anchor:{cls_k}:p:{p_idx}",
+                        context=merged_ctx,
+                    )
+                )
+                pair_specs.append((wt_idx, p_idx, sgn, mrg, ifng_cls))
+
+    if not pair_specs:
+        return None, {}
+
+    apc_params = {id(p) for p in model.apm_state.parameters()}
+    saved_req_grad: list[tuple[torch.nn.Parameter, bool]] = []
+    prev_fast = getattr(model, "_fast_train_diagnostics", False)
+    try:
+        for p in model.parameters():
+            if id(p) not in apc_params and p.requires_grad:
+                saved_req_grad.append((p, True))
+                p.requires_grad_(False)
+        model._fast_train_diagnostics = False
+        outputs = model(probe_rows)
+    finally:
+        model._fast_train_diagnostics = prev_fast
+        for p, orig in saved_req_grad:
+            p.requires_grad_(orig)
+
+    def _pres_logit(out):
+        return out.components.get("elution_presentation", out.value)
+
+    losses: list[torch.Tensor] = []
+    ifng_deltas: dict[str, list[torch.Tensor]] = {"I": [], "II": []}
+    for wt_idx, p_idx, sgn, mrg, ifng_cls in pair_specs:
+        delta = _pres_logit(outputs[p_idx]) - _pres_logit(outputs[wt_idx])
+        if ifng_cls is not None:
+            ifng_deltas[ifng_cls].append(delta)
+        else:
+            losses.append(F.relu(mrg - sgn * delta))
+    # Mean-yield constraint for IFNG preserves per-peptide immunoproteasome selectivity
+    for cls_k in ("I", "II"):
+        if ifng_deltas[cls_k]:
+            mean_d = torch.stack(ifng_deltas[cls_k]).mean()
+            losses.append(F.relu(ifng_margin - mean_d))
+
+    if not losses:
+        return None, {}
+    anchor_loss = torch.stack(losses).mean()
+    return anchor_loss, {"bio_prior_anchor": float(anchor_loss.detach())}

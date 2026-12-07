@@ -250,6 +250,7 @@ def default_model_config(**overrides: Any) -> dict[str, Any]:
         "source_context": True,
         "interaction_mode": "anchor_v3",
         "groove_segment_embedding": True,
+        "groove_topology_embedding": True,
         "groove_cross_chain": True,
         "interaction_cooperativity": True,
         "query_anchor_embedding": True,

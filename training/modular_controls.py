@@ -38,6 +38,7 @@ CONTROL_DEFAULTS = {
     "tcell_ranking_weight": 0.0,
     "tcr_raw_l2_weight": 0.0,
     "tcell_track_bias_l2_weight": 0.0,
+    "bio_prior_anchor_weight": 0.0,
     "tcell_tcr_drop_prob": 0.0,
     "tcell_coreceptor_swap_prob": 0.0,
     "crystal_register_loss_weight": 0.0,
@@ -148,6 +149,10 @@ def validate_controls(training, config, balance_by):
                 "class2_core_lengths",
                 "class2_core_fraction",
                 "class2_parent_length_fraction",
+                "hard_pool_size",
+                "k_hard",
+                "hard_negative_weight",
+                "hard_score_chunk_size",
                 "flank_len",
                 "apply_to_all_elution_positives",
                 "target_sources",
@@ -160,14 +165,25 @@ def validate_controls(training, config, balance_by):
             raise ValueError("on_the_fly_elution_decoys requires non-empty proteome_parquet path")
         ku = int(otf_decoys.get("k_uniform", 4))
         ks = int(otf_decoys.get("k_same_protein", 2))
-        if ku < 0 or ks < 0 or (ku + ks) <= 0:
+        kh = int(otf_decoys.get("k_hard", 0))
+        hp = int(otf_decoys.get("hard_pool_size", 0))
+        if ku < 0 or ks < 0 or kh < 0 or hp < 0 or (ku + ks + kh) <= 0:
             raise ValueError(
-                "on_the_fly_elution_decoys requires k_uniform >= 0, k_same_protein >= 0, sum > 0"
+                "on_the_fly_elution_decoys requires k_uniform, k_same_protein, k_hard >= 0 "
+                "with positive sum"
             )
+        if kh > 0 and hp < kh:
+            raise ValueError("on_the_fly_elution_decoys requires hard_pool_size >= k_hard")
+        hw = float(otf_decoys.get("hard_negative_weight", 1.0))
+        if not _number(hw) or hw <= 0:
+            raise ValueError("on_the_fly_elution_decoys hard_negative_weight must be positive")
     for prob_key in ("flank_dropout_prob", "tcell_tcr_drop_prob"):
         pval = control(training, prob_key)
         if not _number(pval) or not (0.0 <= pval < 1.0):
             raise ValueError(f"{prob_key} must be in [0, 1)")
+    bio_anchor_w = control(training, "bio_prior_anchor_weight")
+    if not _number(bio_anchor_w) or bio_anchor_w < 0:
+        raise ValueError("bio_prior_anchor_weight must be nonnegative finite")
     allele_swap = control(training, "allele_swap_training")
     if allele_swap is not None:
         _check_options(

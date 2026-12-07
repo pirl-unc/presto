@@ -20,7 +20,7 @@ from collections import Counter
 import gzip
 from pathlib import Path
 import random
-from typing import Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 from ..data.modular import Observation
 from ..data.multi_prior_negatives import CLASS_I_UNIFORM_LENGTHS, CLASS_II_UNIFORM_LENGTHS
@@ -148,12 +148,21 @@ class OnTheFlyElutionDecoySampler:
         class2_core_lengths: Sequence[int] = tuple(range(13, 20)),
         class2_core_fraction: float = 0.0,
         class2_parent_length_fraction: float = 0.0,
+        hard_pool_size: int = 0,
+        k_hard: int = 0,
+        hard_negative_weight: float = 1.0,
         flank_len: int = 15,
         apply_to_all_elution_positives: bool = False,
         target_sources: Sequence[str] = (),
     ) -> None:
-        if k_uniform < 0 or k_same_protein < 0 or (k_uniform + k_same_protein) <= 0:
-            raise ValueError("k_uniform and k_same_protein must be >= 0 with positive sum")
+        if k_uniform < 0 or k_same_protein < 0 or (k_uniform + k_same_protein + k_hard) <= 0:
+            raise ValueError("k_uniform, k_same_protein, and k_hard must be >= 0 with positive sum")
+        if hard_pool_size < 0 or k_hard < 0:
+            raise ValueError("hard_pool_size and k_hard must be >= 0")
+        if k_hard > 0 and hard_pool_size < k_hard:
+            raise ValueError("hard_pool_size must be >= k_hard when k_hard > 0")
+        if float(hard_negative_weight) <= 0.0:
+            raise ValueError("hard_negative_weight must be positive")
         c2_core_f = float(class2_core_fraction)
         c2_parent_f = float(class2_parent_length_fraction)
         if not (0.0 <= c2_core_f <= 1.0) or not (0.0 <= c2_parent_f <= 1.0):
@@ -164,6 +173,9 @@ class OnTheFlyElutionDecoySampler:
             raise ValueError("class2_core_fraction + class2_parent_length_fraction must be <= 1.0")
         self.k_uniform = int(k_uniform)
         self.k_same_protein = int(k_same_protein)
+        self.hard_pool_size = int(hard_pool_size)
+        self.k_hard = int(k_hard)
+        self.hard_negative_weight = float(hard_negative_weight)
         self.class1_lengths = tuple(int(x) for x in class1_lengths)
         self.class2_lengths = tuple(int(x) for x in class2_lengths)
         self.class2_core_lengths = tuple(int(x) for x in class2_core_lengths)
@@ -305,6 +317,8 @@ class OnTheFlyElutionDecoySampler:
         protein_id: str,
         method: str,
         mhc_class: str,
+        loss_weight: float | None = None,
+        count_metric: bool = True,
     ) -> Observation:
         self._decoy_seq_counter += 1
         seq_id = self._decoy_seq_counter
@@ -323,12 +337,15 @@ class OnTheFlyElutionDecoySampler:
         prov["parent_observation_id"] = parent.observation_id
         prov["source_protein"] = protein_id
         prov["requires_on_the_fly_decoys"] = False
+        if loss_weight is not None and float(loss_weight) != 1.0:
+            prov["loss_weight"] = float(loss_weight)
         prov["measurement_lineage"] = {
             "namespace": f"{parent.source}:otf_decoy",
             "measurement_id": f"{parent.observation_id}:neg:{seq_id}",
         }
-        self.counts[method] += 1
-        self.counts[f"class_{mhc_class}"] += 1
+        if count_metric:
+            self.counts[method] += 1
+            self.counts[f"class_{mhc_class}"] += 1
 
         obs = object.__new__(type(parent))
         obs_d = parent.__dict__.copy()
@@ -418,3 +435,127 @@ class OnTheFlyElutionDecoySampler:
                         )
                     )
         return out
+
+    def sample_hard_candidates(
+        self, rows: Sequence[Observation], rng: random.Random
+    ) -> list[tuple[str, list[Observation]]]:
+        """Sample CPU candidate proteome decoys per positive for online hard-negative mining.
+
+        Only mines for typed ``elution_observation`` positives (not allele-less or untyped MS).
+        Returns ``[(mhc_class, candidates), ...]`` without incrementing selected decoy counts.
+        """
+        if self.k_hard <= 0 or self.hard_pool_size <= 0:
+            return []
+        groups: list[tuple[str, list[Observation]]] = []
+        for row in rows:
+            if row.endpoint != "elution_observation" or not self._row_needs_decoys(row):
+                continue
+            mhc_class = self._row_mhc_class(row)
+            lengths = self.class1_lengths if mhc_class == "I" else self.class2_lengths
+            prot_key = self._resolve_proteome_key(row)
+            p_len = len(row.peptide)
+            cands: list[Observation] = []
+            seen_il: set[str] = {_il_key(row.peptide)}
+            for _ in range(self.hard_pool_size):
+                sample_lengths = lengths
+                if mhc_class == "II" and (
+                    self.class2_core_fraction > 0.0 or self.class2_parent_length_fraction > 0.0
+                ):
+                    u_draw = rng.random()
+                    if u_draw < self.class2_parent_length_fraction and p_len > 0:
+                        sample_lengths = (p_len,)
+                    elif u_draw < self.class2_parent_length_fraction + self.class2_core_fraction:
+                        sample_lengths = self.class2_core_lengths
+                got_u = self._sample_uniform_proteome(
+                    prot_key, sample_lengths, rng, avoid_peptide=row.peptide
+                )
+                if got_u is None:
+                    continue
+                pid, pep, sn, sc, nt, ct = got_u
+                ik = _il_key(pep)
+                if ik in seen_il:
+                    continue
+                seen_il.add(ik)
+                cands.append(
+                    self._make_decoy_obs(
+                        row,
+                        peptide=pep,
+                        source_n=sn,
+                        source_c=sc,
+                        n_terminus=nt,
+                        c_terminus=ct,
+                        protein_id=pid,
+                        method="hard_mined_proteome",
+                        mhc_class=mhc_class,
+                        loss_weight=self.hard_negative_weight,
+                        count_metric=False,
+                    )
+                )
+            if cands:
+                groups.append((mhc_class, cands))
+        return groups
+
+    def select_hard_decoys(
+        self,
+        model: Any,
+        candidate_groups: Sequence[tuple[str, list[Observation]]],
+        *,
+        amp_bfloat16: bool = False,
+        chunk_size: int = 512,
+    ) -> tuple[list[Observation], dict[str, float]]:
+        """Score candidate pools under ``torch.no_grad()`` and pick top-``k_hard`` per positive."""
+        import contextlib
+        import torch
+
+        if not candidate_groups or self.k_hard <= 0:
+            return [], {}
+        flat_cands: list[Observation] = []
+        spans: list[tuple[str, int, int]] = []
+        for mhc_class, cands in candidate_groups:
+            st = len(flat_cands)
+            flat_cands.extend(cands)
+            spans.append((mhc_class, st, len(flat_cands)))
+        if not flat_cands:
+            return [], {}
+
+        was_training = model.training
+        prev_fast_diag = getattr(model, "_fast_train_diagnostics", False)
+        use_bf16 = bool(amp_bfloat16) and any(p.is_cuda for p in model.parameters())
+        amp_ctx = (
+            torch.amp.autocast("cuda", dtype=torch.bfloat16)
+            if use_bf16
+            else contextlib.nullcontext()
+        )
+        scores: list[float] = []
+        try:
+            model.eval()
+            model._fast_train_diagnostics = True
+            with torch.no_grad(), amp_ctx:
+                step_cs = max(1, int(chunk_size))
+                for i in range(0, len(flat_cands), step_cs):
+                    preds = model(flat_cands[i : i + step_cs])
+                    for pr in preds:
+                        v = pr.components.get("elution_presentation", pr.value)
+                        scores.append(float(v.detach().item()))
+        finally:
+            model._fast_train_diagnostics = prev_fast_diag
+            model.train(was_training)
+
+        selected: list[Observation] = []
+        sel_scores: list[float] = []
+        all_scores_sum = sum(scores)
+        for mhc_class, st, en in spans:
+            idxs = list(range(st, en))
+            idxs.sort(key=lambda idx: scores[idx], reverse=True)
+            chosen = idxs[: self.k_hard]
+            for idx in chosen:
+                selected.append(flat_cands[idx])
+                sel_scores.append(scores[idx])
+                self.counts["hard_mined_proteome"] += 1
+                self.counts[f"class_{mhc_class}"] += 1
+        stats = {
+            "hnm_pool_mean": all_scores_sum / max(1, len(scores)),
+            "hnm_selected_mean": sum(sel_scores) / max(1, len(sel_scores)),
+            "hnm_selected_count": float(len(selected)),
+        }
+        return selected, stats

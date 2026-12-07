@@ -24,7 +24,11 @@ from ..data.modular import (
 )
 from .allele_diff import allele_diff_loss, flatten_allele_diff_queries
 from .allele_swap import allele_swap_loss, flatten_allele_swap_pairs
-from .apc_contrasts import apc_contrast_loss, flatten_apc_contrast_rows
+from .apc_contrasts import (
+    apc_contrast_loss,
+    biological_prior_anchor_loss,
+    flatten_apc_contrast_rows,
+)
 from .modular_controls import ranking_loss, state_contrast_loss, tcell_ranking_loss
 from .processing_pairs import pair_loss, validate_pair
 from ..models.imgt_groove import (
@@ -99,6 +103,9 @@ def observation_loss_parts(
         if elution_neg_focal_gamma > 0.0 and row.endpoint == "elution_observation" and value == 0.0:
             p_pos = output.value.sigmoid().detach().clamp_min(1e-4)
             primary = primary * p_pos.pow(float(elution_neg_focal_gamma))
+        row_w = row.provenance.get("loss_weight")
+        if row_w is not None and float(row_w) != 1.0:
+            primary = primary * float(row_w)
         parts = {"primary": primary}
         if include_ordinal and row.tcell_intensity is not None:
             logits = output.tcell_intensity_value
@@ -162,7 +169,10 @@ def batch_loss(
         bin_preds: list[torch.Tensor] = []
         bin_tgts: list[float] = []
         bin_is_elut_neg: list[bool] = []
-        flat_bin_groups: dict[int, tuple[torch.Tensor, list[int], list[float], list[bool]]] = {}
+        bin_weights: list[float] = []
+        flat_bin_groups: dict[
+            int, tuple[torch.Tensor, list[int], list[float], list[bool], list[float]]
+        ] = {}
         cont_preds: list[torch.Tensor] = []
         cont_offsets: list[float] = []
         cont_inv_scales: list[float] = []
@@ -192,19 +202,22 @@ def batch_loss(
             if spec.binary and not (tcell_ord_w != 0.0 and row.tcell_intensity is not None):
                 val = observation_target(row)
                 is_en = elut_focal > 0.0 and row.endpoint == "elution_observation" and val == 0.0
+                row_w = float(row.provenance.get("loss_weight", 1.0))
                 if flat_ref is not None:
                     tid = id(flat_ref.tensor)
                     grp = flat_bin_groups.get(tid)
                     if grp is None:
-                        grp = (flat_ref.tensor, [], [], [])
+                        grp = (flat_ref.tensor, [], [], [], [])
                         flat_bin_groups[tid] = grp
                     grp[1].append(flat_ref.idx)
                     grp[2].append(float(val))
                     grp[3].append(is_en)
+                    grp[4].append(row_w)
                 else:
                     bin_preds.append(output.value)
                     bin_tgts.append(float(val))
                     bin_is_elut_neg.append(is_en)
+                    bin_weights.append(row_w)
                 counts[row.endpoint] += 1
                 continue
             cand_vals = (getattr(output, "diagnostics", None) or {}).get("pmhc_candidate_values")
@@ -242,7 +255,8 @@ def batch_loss(
             bp_parts: list[torch.Tensor] = []
             bt_all: list[float] = []
             ben_all: list[bool] = []
-            for f_ten, f_idxs, f_tgts, f_en in flat_bin_groups.values():
+            bw_all: list[float] = []
+            for f_ten, f_idxs, f_tgts, f_en, f_w in flat_bin_groups.values():
                 if len(f_idxs) == f_ten.size(0) and f_idxs == list(range(f_ten.size(0))):
                     bp_parts.append(f_ten)
                 else:
@@ -253,10 +267,12 @@ def batch_loss(
                     )
                 bt_all.extend(f_tgts)
                 ben_all.extend(f_en)
+                bw_all.extend(f_w)
             if bin_preds:
                 bp_parts.append(torch.stack(bin_preds, dim=0))
                 bt_all.extend(bin_tgts)
                 ben_all.extend(bin_is_elut_neg)
+                bw_all.extend(bin_weights)
             bp = bp_parts[0] if len(bp_parts) == 1 else torch.cat(bp_parts, dim=0)
             bt = bp.new_tensor(bt_all)
             bl = F.binary_cross_entropy_with_logits(bp, bt, reduction="none")
@@ -264,6 +280,8 @@ def batch_loss(
                 neg_mask = torch.tensor(ben_all, dtype=torch.bool, device=bp.device)
                 p_pos = bp.sigmoid().detach().clamp_min(1e-4)
                 bl = torch.where(neg_mask, bl * p_pos.pow(elut_focal), bl)
+            if any(w != 1.0 for w in bw_all):
+                bl = bl * bp.new_tensor(bw_all)
             loss_chunks.append(bl)
         if cont_preds:
             cp = torch.stack(cont_preds, dim=0)
@@ -378,6 +396,7 @@ def train_step(
     flank_dropout_prob: float = 0.0,
     tcr_raw_l2_weight: float = 0.0,
     tcell_track_bias_l2_weight: float = 0.0,
+    bio_prior_anchor_weight: float = 0.0,
     tcell_tcr_drop_prob: float = 0.0,
     tcell_coreceptor_swap_prob: float = 0.0,
     crystal_register_loss_weight: float = 0.0,
@@ -559,6 +578,12 @@ def train_step(
             loss = loss + apc_contrast_options["weight"] * apc_term.float()
             loss_parts["apc_contrast_loss"] = float(apc_term.detach())
             loss_parts.update(apc_parts)
+    if bio_prior_anchor_weight > 0 and getattr(model, "apm_state", None) is not None:
+        with amp_ctx:
+            bio_term, bio_parts = biological_prior_anchor_loss(model, rows)
+        if bio_term is not None:
+            loss = loss + float(bio_prior_anchor_weight) * bio_term.float()
+            loss_parts.update(bio_parts)
     if swap_rows:
         swap_term, swap_parts = allele_swap_loss(
             model,
@@ -1784,6 +1809,10 @@ def initialize_from_checkpoint(
                 current[name] = value[:, : current[name].shape[1]].clone()
             else:
                 raise ValueError(f"incompatible pretrained module: {name}")
+        elif name == "apm_state.discrete_mono_sign":
+            # Deterministic structural sign mask from current apc_columns(); never overwrite with
+            # older checkpoints that predated intervention-column sign entries.
+            pass
         else:
             current[name] = value
         inherited.append(name)

@@ -1214,6 +1214,7 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
         )
     otf_decoy_options = control(training, "on_the_fly_elution_decoys")
     otf_decoy_sampler = None
+    otf_hard_chunk_size = 512
     if otf_decoy_options is not None:
         from .on_the_fly_decoys import OnTheFlyElutionDecoySampler
 
@@ -1246,15 +1247,25 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
             otf_kwargs["class2_parent_length_fraction"] = float(
                 otf_decoy_options["class2_parent_length_fraction"]
             )
+        if "hard_pool_size" in otf_decoy_options:
+            otf_kwargs["hard_pool_size"] = int(otf_decoy_options["hard_pool_size"])
+        if "k_hard" in otf_decoy_options:
+            otf_kwargs["k_hard"] = int(otf_decoy_options["k_hard"])
+        if "hard_negative_weight" in otf_decoy_options:
+            otf_kwargs["hard_negative_weight"] = float(otf_decoy_options["hard_negative_weight"])
+        otf_hard_chunk_size = int(otf_decoy_options.get("hard_score_chunk_size", 512))
         otf_decoy_sampler = OnTheFlyElutionDecoySampler(**otf_kwargs)
         logging.info(
             "on_the_fly_elution_decoys initialized: proteomes=%d proteins=%d excluded_il=%d "
-            "k_uniform=%d k_same_protein=%d",
+            "k_uniform=%d k_same_protein=%d k_hard=%d hard_pool=%d hard_w=%.2f",
             len(otf_decoy_sampler.by_proteome),
             len(otf_decoy_sampler.by_pid),
             len(otf_decoy_sampler.excluded_il_keys),
             otf_decoy_sampler.k_uniform,
             otf_decoy_sampler.k_same_protein,
+            otf_decoy_sampler.k_hard,
+            otf_decoy_sampler.hard_pool_size,
+            otf_decoy_sampler.hard_negative_weight,
         )
     replay_indices = trainable_identity if trainable_assays else []
     if not base_indices:
@@ -1370,6 +1381,10 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
         extra_step_options["tcell_track_bias_l2_weight"] = float(
             control(training, "tcell_track_bias_l2_weight")
         )
+    if control(training, "bio_prior_anchor_weight") > 0:
+        extra_step_options["bio_prior_anchor_weight"] = float(
+            control(training, "bio_prior_anchor_weight")
+        )
     if control(training, "tcell_coreceptor_swap_prob") > 0:
         extra_step_options["tcell_coreceptor_swap_prob"] = control(
             training, "tcell_coreceptor_swap_prob"
@@ -1460,11 +1475,16 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
         prefetch_pos = state["position"]
 
         def _prepare_batch(sel_indices: list[int], batch_seed: int | None):
-            b_rows = [index[i] for i in sel_indices]
+            base_rows = [index[i] for i in sel_indices]
+            hard_cands = []
             if otf_decoy_sampler is not None:
                 local_rng = random.Random(batch_seed) if batch_seed is not None else rng
-                b_rows = otf_decoy_sampler.augment_batch(b_rows, local_rng)
-            return b_rows, sel_indices
+                b_rows = otf_decoy_sampler.augment_batch(base_rows, local_rng)
+                if otf_decoy_sampler.k_hard > 0:
+                    hard_cands = otf_decoy_sampler.sample_hard_candidates(base_rows, local_rng)
+            else:
+                b_rows = base_rows
+            return b_rows, (sel_indices, hard_cands)
 
         def _refill_prefetch(
             pf_ref=prefetcher,
@@ -1496,10 +1516,11 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
                 and segment_for(schedule, state["steps"]) == state.get("segment", 0)
             ):
                 prepared_batch = None
+                hard_cands = []
                 if prefetcher is not None and prefetcher.pending_count() > 0:
                     prepared_batch = prefetcher.pop_ready()
                     step_rows = prepared_batch.rows
-                    selected = prepared_batch.payload
+                    selected, hard_cands = prepared_batch.payload
                     rows = step_rows
                     identity_rows = []
                     _refill_prefetch()
@@ -1521,6 +1542,18 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
                     step_rows = rows
                     if otf_decoy_sampler is not None:
                         step_rows = otf_decoy_sampler.augment_batch(step_rows, rng)
+                        if otf_decoy_sampler.k_hard > 0:
+                            hard_cands = otf_decoy_sampler.sample_hard_candidates(rows, rng)
+                if otf_decoy_sampler is not None and hard_cands:
+                    hard_selected, _hnm_stats = otf_decoy_sampler.select_hard_decoys(
+                        model,
+                        hard_cands,
+                        amp_bfloat16=bool(control(training, "amp_bfloat16")),
+                        chunk_size=otf_hard_chunk_size,
+                    )
+                    if hard_selected:
+                        step_rows = list(step_rows) + hard_selected
+                        prepared_batch = None
                 if lr_schedule is not None:
                     rate = learning_rate(
                         training["learning_rate"],

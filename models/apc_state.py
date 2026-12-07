@@ -167,6 +167,23 @@ class HarmonizedAPCState(nn.Module):
                         sign = +1.0
                     elif part == "absent":
                         sign = -1.0
+                elif family == "intervention" and part == "present" and ":" in name:
+                    kind, raw_g = name.split(":", 1)
+                    norm_h = raw_g.strip().upper().replace("_", "-")
+                    norm_u = norm_h.replace("-", "_")
+                    norm_u = {"ERAAP": "ERAP1", "GILT": "IFI30"}.get(norm_u, norm_u)
+                    g_dir = 0.0
+                    if norm_u in POSITIVE_APM_TPM_GENES:
+                        g_dir = +1.0
+                    elif norm_h in INHIBITORY_APM_GENES:
+                        g_dir = -1.0
+                    if g_dir != 0.0:
+                        if kind == "knockout":
+                            sign = -1.0 * g_dir
+                        elif kind == "knockdown":
+                            sign = -0.5 * g_dir
+                        elif kind in ("overexpression", "transduction"):
+                            sign = +0.5 * g_dir
                 disc_signs.append(sign)
             self.register_buffer(
                 "discrete_mono_sign", torch.tensor(disc_signs, dtype=torch.float32)
