@@ -28,17 +28,19 @@ hitlist = [
 ]
 dev = [
   "pytest>=7.0",
-  # Pinned, not a floor, and matching CI (.github/workflows/ci.yml) and
-  # `required-version` in ruff.toml.
-  #
-  # `ruff format --check .` is a blocking gate and formatter output is not
-  # stable across ruff minors, so a contributor on a newer ruff and a CI on an
-  # older one disagree about files neither of them touched. An earlier comment
-  # here claimed the floor was needed because old ruff lacks `extend-exclude`;
-  # that is false -- it predates 0.1 -- and a reader who checked would have
-  # concluded the pin was cargo-cult and relaxed it.
-  "ruff==0.16.0",
+  "ruff>=0.16.0",
+  "ty>=1.1,<2",
+  "pandas-stubs>=3,<4; python_version >= '3.11'",
+  "pandas-stubs>=2,<3; python_version < '3.11'",
   "mkdocs>=1.5.0",
+]
+
+[dependency-groups]
+lint = [
+  "ruff>=0.16.0",
+  "ty>=1.1,<2",
+  "pandas-stubs>=3,<4; python_version >= '3.11'",
+  "pandas-stubs>=2,<3; python_version < '3.11'",
 ]
 
 [project.scripts]
@@ -84,3 +86,22 @@ version = {attr = "presto.__version__"}
 # worked, because `ruff check` kept reporting clean. Removed rather than
 # reconciled: two configs where one is silently dead is worse than a narrow
 # config that is honest about its scope.
+
+[tool.ty.environment]
+python-version = "3.9"
+
+[tool.ty.src]
+include = [
+  "__init__.py",
+  "__main__.py",
+  "cli",
+  "data",
+  "inference",
+  "models",
+  "training",
+  "scripts",
+]
+
+[tool.ty.rules]
+unused-ignore-comment = "error"
+unused-type-ignore-comment = "error"

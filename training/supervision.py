@@ -494,7 +494,7 @@ def _resolve_task_prediction(outputs, batch, spec: TaskLossSpec) -> Optional[tor
     return pred
 
 
-def _infer_fine_chain_types_for_batch(batch) -> Optional[list]:
+def _infer_fine_chain_types_for_batch(batch) -> Optional[Tuple[list, list, list, list]]:
     """Infer fine MHC chain types for alpha and beta chains from batch metadata."""
     classes = getattr(batch, "mhc_class", None)
     alleles = getattr(batch, "primary_alleles", None)

@@ -316,10 +316,10 @@ def create_synthetic_data(
 
     # Save to files
     data_dir.mkdir(parents=True, exist_ok=True)
-    write_binding_csv(binding_data, data_dir / "binding.csv")
-    write_elution_csv(elution_data, data_dir / "elution.csv")
-    write_tcr_csv(tcr_data, data_dir / "tcr.csv")
-    write_mhc_fasta(mhc_sequences, data_dir / "mhc.fasta")
+    write_binding_csv(binding_data, str(data_dir / "binding.csv"))
+    write_elution_csv(elution_data, str(data_dir / "elution.csv"))
+    write_tcr_csv(tcr_data, str(data_dir / "tcr.csv"))
+    write_mhc_fasta(mhc_sequences, str(data_dir / "mhc.fasta"))
 
     print(f"  Binding samples: {len(binding_data)}")
     print(f"  Elution samples: {len(elution_data)}")
@@ -1101,8 +1101,8 @@ def _compute_consistency_losses(
                     if reduced is not None:
                         pairwise_terms.append(reduced)
                 if pairwise_terms:
-                    losses["consistency_affinity_heads"] = affinity_w * (
-                        sum(pairwise_terms) / len(pairwise_terms)
+                    losses["consistency_affinity_heads"] = (
+                        affinity_w * torch.stack(pairwise_terms).mean()
                     )
 
     if assay_pres_w > 0:
@@ -1136,9 +1136,7 @@ def _compute_consistency_losses(
                 if reduced is not None:
                     loss_terms.append(reduced)
         if loss_terms:
-            losses["consistency_assay_presentation"] = assay_pres_w * (
-                sum(loss_terms) / len(loss_terms)
-            )
+            losses["consistency_assay_presentation"] = assay_pres_w * torch.stack(loss_terms).mean()
 
     if (
         no_b2m_w > 0
@@ -1176,8 +1174,8 @@ def _compute_consistency_losses(
                     if reduced is not None:
                         prior_terms.append(reduced)
                 if prior_terms:
-                    losses["consistency_chain_assembly"] = no_b2m_w * (
-                        sum(prior_terms) / len(prior_terms)
+                    losses["consistency_chain_assembly"] = (
+                        no_b2m_w * torch.stack(prior_terms).mean()
                     )
 
     if tcell_ctx_w > 0 and "tcell_logit" in outputs and "immunogenicity_logit" in outputs:
@@ -1214,8 +1212,8 @@ def _compute_consistency_losses(
                         torch.relu(delta[ex_vivo_mask] - ex_vivo_margin).square().mean()
                     )
                 if ctx_terms:
-                    losses["consistency_tcell_context"] = tcell_ctx_w * (
-                        sum(ctx_terms) / len(ctx_terms)
+                    losses["consistency_tcell_context"] = (
+                        tcell_ctx_w * torch.stack(ctx_terms).mean()
                     )
 
     if (
@@ -1503,7 +1501,7 @@ def train_epoch(
     device,
     scheduler=None,
     uncertainty_weighting=None,
-    pcgrad: PCGrad = None,
+    pcgrad: Optional[PCGrad] = None,
     regularization: Optional[Mapping[str, float]] = None,
     show_progress: bool = True,
     profile_performance: bool = False,

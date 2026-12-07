@@ -16,7 +16,7 @@
 - Never mark a task complete without proving it works
 - Diff behavior between the latest code and your changes when relevant
 - Ask yourself: "Would a staff engineer approve this?"
-- Run tests, check logs, demonstrate correctness
+- Run `./lint.sh` (`ruff check`, `ruff format --check`, and `ty check --error-on-warning`) and `./test.sh`, check logs, demonstrate correctness
 
 ### 4. Demand Elegance (Balanced)
 - For non-trivial changes: pause and ask "is there a more elegant way?"

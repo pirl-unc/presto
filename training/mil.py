@@ -430,7 +430,9 @@ def predict_mil_channel(
             model, channel=chunk, device=device, provenance=chunk.get("provenance")
         )
         bag_index = membership[keep]
-        accum_index = group_index[keep] if use_peptide_groups else bag_index
+        accum_index = (
+            group_index[keep] if (use_peptide_groups and group_index is not None) else bag_index
+        )
         present = set()
         for name, target in active.items():
             logits = outputs
@@ -460,7 +462,7 @@ def predict_mil_channel(
         available = present
         del outputs
 
-    if use_peptide_groups:
+    if use_peptide_groups and group_to_bag is not None:
         return {
             name: MILPrediction(
                 active[name],

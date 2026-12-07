@@ -9,7 +9,7 @@ from __future__ import annotations
 import inspect
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Dict, Sequence
 
 import torch
 from torch import nn
@@ -58,7 +58,8 @@ class TCRSpecificityModel(nn.Module):
         if n_layers < 1 or max_chain_length < 1 or not 0 <= dropout < 1:
             raise ValueError("Require positive layers/chain length and dropout in [0, 1)")
         self.backbone = backbone
-        self.config = dict(
+        self.max_chain_length = int(max_chain_length)
+        self.config: Dict[str, Any] = dict(
             d_model=d_model,
             n_layers=n_layers,
             n_heads=n_heads,
@@ -67,15 +68,20 @@ class TCRSpecificityModel(nn.Module):
             freeze_backbone=freeze_backbone,
         )
         self.tokenizer = Tokenizer()
-        encoder_args = dict(
+        self.alpha_encoder = SequenceEncoder(
             d_model=d_model,
             n_layers=n_layers,
             n_heads=n_heads,
             dropout=dropout,
             max_len=max_chain_length,
         )
-        self.alpha_encoder = SequenceEncoder(**encoder_args)
-        self.beta_encoder = SequenceEncoder(**encoder_args)
+        self.beta_encoder = SequenceEncoder(
+            d_model=d_model,
+            n_layers=n_layers,
+            n_heads=n_heads,
+            dropout=dropout,
+            max_len=max_chain_length,
+        )
         self.receptor_projection = nn.Sequential(
             nn.Linear(2 * d_model, d_model), nn.GELU(), nn.LayerNorm(d_model)
         )
@@ -110,9 +116,7 @@ class TCRSpecificityModel(nn.Module):
         return self
 
     def _tokens(self, chains: Sequence[str]) -> torch.Tensor:
-        sequences = [
-            validate_chain(chain, max_length=self.config["max_chain_length"]) for chain in chains
-        ]
+        sequences = [validate_chain(chain, max_length=self.max_chain_length) for chain in chains]
         tokens = self.tokenizer.batch_encode(sequences, max_len=max(map(len, sequences)), pad=True)
         return tokens.to(self.alpha_encoder.embedding.weight.device)
 

@@ -26,7 +26,7 @@ import pandas as pd
 # Reuse functions from aggregate_summary_runs
 # ---------------------------------------------------------------------------
 sys.path.insert(0, str(Path(__file__).parent))
-from aggregate_summary_runs import (
+from presto.scripts.aggregate_summary_runs import (
     plot_metric_grid,
     plot_metric_ranking,
     plot_probe_heatmap,
@@ -393,7 +393,7 @@ def write_readme(exp_dir: Path, spec: dict, summary_df: pd.DataFrame) -> None:
         sep = "| " + " | ".join("---" for _ in cols) + " |"
         lines.append(header)
         lines.append(sep)
-        for _, row in summary_df.iterrows():
+        for row in summary_df.to_dict("records"):
             vals = []
             for c in cols:
                 v = row.get(c, "")
@@ -867,7 +867,7 @@ def generate_log_entry(spec: dict, summary_df: pd.DataFrame, exp_dirname: str) -
         sep = "| " + " | ".join("---" for _ in col_headers) + " |"
         lines.append(header)
         lines.append(sep)
-        for _, row in summary_df.head(10).iterrows():
+        for row in summary_df.head(10).to_dict("records"):
             vals = []
             for c in cols:
                 v = row.get(c, "")

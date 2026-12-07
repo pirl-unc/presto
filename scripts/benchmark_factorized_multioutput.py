@@ -14,7 +14,7 @@ import re
 import subprocess
 from typing import Any, Dict, List, Sequence
 
-from experiment_registry import default_agent_label, initialize_experiment_dir
+from presto.scripts.experiment_registry import default_agent_label, initialize_experiment_dir
 
 
 DEFAULT_ALLELES = (

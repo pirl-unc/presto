@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import torch
 
@@ -150,7 +151,7 @@ class OutputUpdateTracker:
         self._gradient_cells = set()
         self._labels = defaultdict(Counter)
         self._label_positive = Counter()
-        self._snapshots = {}
+        self._snapshots: dict[Any, Any] = {}
         aborted = True
         try:
             self._observe_labels(batch)
@@ -290,7 +291,7 @@ class OutputUpdateTracker:
         if not self._active:
             return
         in_optimizer = {id(p) for group in optimizer.param_groups for p in group["params"]}
-        self._snapshots = {}
+        self._snapshots: dict[Any, Any] = {}
         for name in self._tracked_names:
             parameter = self._parameters[name]
             self._snapshots[name] = parameter.detach().clone()

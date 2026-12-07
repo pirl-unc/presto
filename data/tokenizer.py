@@ -1,6 +1,6 @@
 """Tokenizer for amino acid sequences."""
 
-from typing import Dict, List, Literal, Tuple, Union
+from typing import Dict, List, Literal, Optional, Tuple, Union, overload
 import torch
 
 from .vocab import AA_VOCAB, AA_TO_IDX
@@ -44,7 +44,7 @@ class Tokenizer:
     def encode(
         self,
         seq: str,
-        max_len: int = None,
+        max_len: Optional[int] = None,
         add_bos: bool = False,
         add_eos: bool = False,
         truncate: str = "right",
@@ -140,6 +140,43 @@ class Tokenizer:
             tokens = [self.idx_to_aa.get(i, "<UNK>") for i in ids]
 
         return "".join(tokens)
+
+    @overload
+    def batch_encode(
+        self,
+        seqs: List[str],
+        max_len: int,
+        pad: bool = True,
+        add_bos: bool = False,
+        add_eos: bool = False,
+        return_lengths: Literal[False] = False,
+        truncate: str = "right",
+    ) -> torch.Tensor: ...
+
+    @overload
+    def batch_encode(
+        self,
+        seqs: List[str],
+        max_len: int,
+        pad: bool = True,
+        add_bos: bool = False,
+        add_eos: bool = False,
+        *,
+        return_lengths: Literal[True],
+        truncate: str = "right",
+    ) -> Tuple[torch.Tensor, torch.Tensor]: ...
+
+    @overload
+    def batch_encode(
+        self,
+        seqs: List[str],
+        max_len: int,
+        pad: bool,
+        add_bos: bool,
+        add_eos: bool,
+        return_lengths: Literal[True],
+        truncate: str = "right",
+    ) -> Tuple[torch.Tensor, torch.Tensor]: ...
 
     def batch_encode(
         self,

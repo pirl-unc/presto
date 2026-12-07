@@ -279,7 +279,7 @@ _HLA_DRB1_0101_G2 = (
 def _mutant_fixture_lookup():
     entries = [
         ExactMHCInput(
-            allele="HomoSapiens-B*27:05",
+            allele="HLA-B*27:05",
             sequence=_HLA_B2705_SEQ,
             groove1=_HLA_B2705_G1,
             groove2=_HLA_B2705_G2,
@@ -289,7 +289,7 @@ def _mutant_fixture_lookup():
             source="mhcseqs",
         ),
         ExactMHCInput(
-            allele="MusMusculus-K*b",
+            allele="H2-K*b",
             sequence=_H2_KB_SEQ,
             groove1=_H2_KB_G1,
             groove2=_H2_KB_G2,
@@ -299,7 +299,7 @@ def _mutant_fixture_lookup():
             source="mhcseqs",
         ),
         ExactMHCInput(
-            allele="HomoSapiens-DRA*01:01",
+            allele="HLA-DRA*01:01",
             sequence=_HLA_DRA0101_SEQ,
             groove1=_HLA_DRA0101_G1,
             groove2="",
@@ -309,7 +309,7 @@ def _mutant_fixture_lookup():
             source="mhcseqs",
         ),
         ExactMHCInput(
-            allele="HomoSapiens-DRB1*01:01",
+            allele="HLA-DRB1*01:01",
             sequence=_HLA_DRB1_0101_SEQ,
             groove1="",
             groove2=_HLA_DRB1_0101_G2,
@@ -422,7 +422,7 @@ def test_lookup_exact_mhc_input_rejects_mismatched_or_out_of_range_mutant(monkey
 def test_lookup_exact_mhc_input_resolves_historical_allele_aliases(monkeypatch):
     entries = [
         ExactMHCInput(
-            allele="MacacaMulatta-A1*001:01",
+            allele="Mamu-A1*001:01",
             sequence="M" * 365,
             groove1="A" * 90,
             groove2="B" * 92,
@@ -432,7 +432,7 @@ def test_lookup_exact_mhc_input_resolves_historical_allele_aliases(monkeypatch):
             source="mhcseqs",
         ),
         ExactMHCInput(
-            allele="MacacaFascicularis-DRA*01:01",
+            allele="Mafa-DRA*01:01",
             sequence="D" * 254,
             groove1="C" * 84,
             groove2="",
@@ -442,7 +442,7 @@ def test_lookup_exact_mhc_input_resolves_historical_allele_aliases(monkeypatch):
             source="mhcseqs",
         ),
         ExactMHCInput(
-            allele="MacacaFascicularis-DRB*W005:01",
+            allele="Mafa-DRB*W005:01",
             sequence="E" * 266,
             groove1="",
             groove2="F" * 94,
@@ -452,7 +452,7 @@ def test_lookup_exact_mhc_input_resolves_historical_allele_aliases(monkeypatch):
             source="mhcseqs",
         ),
         ExactMHCInput(
-            allele="GallusGallus-BF2*004:01",
+            allele="Gaga-BF2*004:01",
             sequence="G" * 355,
             groove1="H" * 88,
             groove2="I" * 92,
@@ -470,11 +470,11 @@ def test_lookup_exact_mhc_input_resolves_historical_allele_aliases(monkeypatch):
 
     mamu = resolver.lookup_exact_mhc_input("Mamu-A*01")
     assert mamu is not None
-    assert mamu.allele == "MacacaMulatta-A1*001:01"
+    assert mamu.allele == "Mamu-A1*001:01"
 
     mafa_drb = resolver.lookup_exact_mhc_input("Mafa-DRB*W501")
     assert mafa_drb is not None
-    assert mafa_drb.allele == "MacacaFascicularis-DRB*W005:01"
+    assert mafa_drb.allele == "Mafa-DRB*W005:01"
 
     mafa_pair = resolver.lookup_exact_mhc_input("Mafa-DRA*01:01/DRB*W501")
     assert mafa_pair is not None
@@ -484,13 +484,13 @@ def test_lookup_exact_mhc_input_resolves_historical_allele_aliases(monkeypatch):
 
     gaga = resolver.lookup_exact_mhc_input("Gaga-BF2*13:01")
     assert gaga is not None
-    assert gaga.allele == "GallusGallus-BF2*004:01"
+    assert gaga.allele == "Gaga-BF2*004:01"
 
 
 def test_lookup_exact_mhc_input_resolves_dpa_alias_and_mouse_ab1_unification(monkeypatch):
     entries = [
         ExactMHCInput(
-            allele="HomoSapiens-DPA1*01:03",
+            allele="HLA-DPA1*01:03",
             sequence="P" * 260,
             groove1="P" * 84,
             groove2="",
@@ -500,7 +500,7 @@ def test_lookup_exact_mhc_input_resolves_dpa_alias_and_mouse_ab1_unification(mon
             source="mhcseqs",
         ),
         ExactMHCInput(
-            allele="MusMusculus-AA*b",
+            allele="H2-AA*b",
             sequence="Q" * 256,
             groove1="Q" * 85,
             groove2="",
@@ -510,7 +510,7 @@ def test_lookup_exact_mhc_input_resolves_dpa_alias_and_mouse_ab1_unification(mon
             source="mhcseqs",
         ),
         ExactMHCInput(
-            allele="MusMusculus-AB*b",
+            allele="H2-AB*b",
             sequence="R" * 264,
             groove1="",
             groove2="R" * 95,
@@ -528,11 +528,11 @@ def test_lookup_exact_mhc_input_resolves_dpa_alias_and_mouse_ab1_unification(mon
 
     dpa = resolver.lookup_exact_mhc_input("HLA-DPA*01:03")
     assert dpa is not None
-    assert dpa.allele == "HomoSapiens-DPA1*01:03"
+    assert dpa.allele == "HLA-DPA1*01:03"
 
     ab1 = resolver.lookup_exact_mhc_input("H2-Ab1*b")
     assert ab1 is not None
-    assert ab1.allele == "MusMusculus-AB*b"
+    assert ab1.allele == "H2-AB*b"
 
     pair_ab1 = resolver.lookup_exact_mhc_input("H2-AA*b/Ab1*b")
     assert pair_ab1 is not None

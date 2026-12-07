@@ -207,8 +207,8 @@ class BindingDataset(Dataset):
     def __len__(self) -> int:
         return len(self.samples)
 
-    def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
-        s = self.samples[idx]
+    def __getitem__(self, index: int) -> Dict[str, torch.Tensor]:
+        s = self.samples[index]
         return {
             "pep_tok": s.pep_tok,
             "mhc_a_tok": s.mhc_a_tok,

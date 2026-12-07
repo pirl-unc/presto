@@ -4,7 +4,7 @@ Simple transformer-based sequence encoder with pooling options.
 """
 
 import math
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -31,6 +31,7 @@ class SinusoidalPE(nn.Module):
         pe[:, 1::2] = torch.cos(position * div_term)
         pe = pe.unsqueeze(0)  # (1, max_len, d_model)
         self.register_buffer("pe", pe)
+        self.pe: torch.Tensor
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Add positional encoding to input.
@@ -76,11 +77,11 @@ class SequenceEncoder(nn.Module):
         d_model: int = 256,
         n_layers: int = 4,
         n_heads: int = 8,
-        d_ff: int = None,
+        d_ff: Optional[int] = None,
         dropout: float = 0.1,
         pool: str = "mean",
         max_len: int = 512,
-        vocab_size: int = None,
+        vocab_size: Optional[int] = None,
     ):
         """
         Args:
@@ -122,8 +123,8 @@ class SequenceEncoder(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        mask: torch.Tensor = None,
-        lengths: torch.Tensor = None,
+        mask: Optional[torch.Tensor] = None,
+        lengths: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Encode sequences.
 
@@ -185,7 +186,7 @@ class ProjectionHead(nn.Module):
     Used for contrastive learning objectives.
     """
 
-    def __init__(self, d_in: int, d_out: int, hidden: int = None):
+    def __init__(self, d_in: int, d_out: int, hidden: Optional[int] = None):
         super().__init__()
         hidden = hidden or d_in * 2
         self.net = nn.Sequential(

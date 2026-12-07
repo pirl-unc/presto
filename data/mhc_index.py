@@ -14,7 +14,7 @@ import re
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterable, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from .allele_resolver import (
     infer_gene,
@@ -410,7 +410,9 @@ def build_mhc_index(
                 gene = infer_gene(normalized)
             if not mhc_class:
                 mhc_class = infer_mhc_class(normalized)
-            mhc_class = normalize_mhc_class(mhc_class, default=infer_mhc_class(normalized))
+            mhc_class = normalize_mhc_class(
+                mhc_class, default=infer_mhc_class(normalized)
+            ) or infer_mhc_class(normalized)
             if not species:
                 species = infer_species_identity(normalized) or infer_species(normalized) or ""
 
@@ -1087,7 +1089,7 @@ def resolve_alleles(
 
     def _resolve_record(
         key: str,
-    ) -> Tuple[Optional[MHCIndexRecord], Optional[Dict[str, object]]]:
+    ) -> Tuple[Optional[MHCIndexRecord], Optional[Dict[str, Any]]]:
         for variant in (key, key.upper(), key.lower()):
             ambiguous = ambiguous_aliases.get(variant)
             if ambiguous is not None:
@@ -1158,7 +1160,7 @@ def resolve_alleles(
                 break
 
         if rec is None:
-            row = {
+            row: Dict[str, object] = {
                 "input": allele,
                 "normalized": normalized,
                 "resolved": "",
@@ -1167,8 +1169,9 @@ def resolve_alleles(
             if ambiguity is not None:
                 row["ambiguous"] = True
                 row["ambiguity_reason"] = str(ambiguity.get("kind", "ambiguous"))
-                row["candidate_count"] = len(ambiguity.get("candidates", ()))
-                row["candidate_alleles"] = list(ambiguity.get("candidates", ()))
+                candidates = ambiguity.get("candidates", ())
+                row["candidate_count"] = len(candidates)
+                row["candidate_alleles"] = list(candidates)
                 if ambiguity.get("candidate_lengths"):
                     row["candidate_lengths"] = list(ambiguity["candidate_lengths"])
             if parse_error is not None:
@@ -1176,7 +1179,7 @@ def resolve_alleles(
             results.append(row)
             continue
 
-        row = {
+        resolved_row: Dict[str, object] = {
             "input": allele,
             "normalized": normalized or fallback,
             "resolved": rec.representative_allele or rec.normalized,
@@ -1188,28 +1191,28 @@ def resolve_alleles(
             "seq_len": rec.seq_len,
         }
         if rec.representative_allele:
-            row["representative_allele"] = rec.representative_allele
+            resolved_row["representative_allele"] = rec.representative_allele
         if rec.representative_policy:
-            row["representative_policy"] = rec.representative_policy
+            resolved_row["representative_policy"] = rec.representative_policy
         if rec.mature_start is not None:
-            row["mature_start"] = rec.mature_start
+            resolved_row["mature_start"] = rec.mature_start
         if rec.groove_half_1:
-            row["groove_half_1"] = rec.groove_half_1
+            resolved_row["groove_half_1"] = rec.groove_half_1
         if rec.groove_half_2:
-            row["groove_half_2"] = rec.groove_half_2
+            resolved_row["groove_half_2"] = rec.groove_half_2
         if rec.groove_status:
-            row["groove_status"] = rec.groove_status
+            resolved_row["groove_status"] = rec.groove_status
         if rec.is_null:
-            row["is_null"] = rec.is_null
+            resolved_row["is_null"] = rec.is_null
         if rec.is_questionable:
-            row["is_questionable"] = rec.is_questionable
+            resolved_row["is_questionable"] = rec.is_questionable
         if rec.is_pseudogene:
-            row["is_pseudogene"] = rec.is_pseudogene
+            resolved_row["is_pseudogene"] = rec.is_pseudogene
         if rec.is_functional is not None:
-            row["is_functional"] = rec.is_functional
+            resolved_row["is_functional"] = rec.is_functional
         if include_sequence:
-            row["sequence"] = rec.sequence
-        results.append(row)
+            resolved_row["sequence"] = rec.sequence
+        results.append(resolved_row)
 
     return results
 

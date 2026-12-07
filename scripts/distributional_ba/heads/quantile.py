@@ -8,7 +8,7 @@ interquartile range (q75 - q25) or full 80% interval (q90 - q10).
 from __future__ import annotations
 
 import math
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -43,6 +43,7 @@ class QuantileHead(AffinityHead):
             "tau",
             torch.tensor(QUANTILE_LEVELS, dtype=torch.float32),
         )
+        self.tau: torch.Tensor
 
         self.mlp = nn.Sequential(
             nn.Linear(in_dim, in_dim // 2),
@@ -90,7 +91,7 @@ class QuantileHead(AffinityHead):
 
     def predict_distribution(
         self, h: torch.Tensor, assay_emb: torch.Tensor
-    ) -> Optional[Dict[str, torch.Tensor]]:
+    ) -> Optional[Dict[str, Any]]:
         out = self.forward(h, assay_emb)
         q = out["quantiles"]
         return {

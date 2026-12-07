@@ -79,7 +79,7 @@ class OutputConfiguration:
 
     @classmethod
     def from_object(cls, value):
-        values = {
+        values: dict[str, Any] = {
             name: getattr(value, name, f.default) for name, f in cls.__dataclass_fields__.items()
         }
         if values["core_window_lengths"] is None:

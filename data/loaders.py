@@ -24,7 +24,7 @@ import math
 import warnings
 from collections import defaultdict
 from pathlib import Path
-from typing import Dict, List, Optional, Iterator, Union, Any, Tuple, Mapping, Sequence
+from typing import Dict, List, Optional, Iterator, Union, Any, Tuple, Mapping, Sequence, Sized
 from dataclasses import dataclass, field
 import random
 import re
@@ -2037,19 +2037,19 @@ class PrestoDataset(Dataset):
 
     def __init__(
         self,
-        binding_records: List[BindingRecord] = None,
-        bulk_ms_records: List[BulkMSRecord] = None,
-        kinetics_records: List[KineticsRecord] = None,
-        stability_records: List[StabilityRecord] = None,
-        processing_records: List[ProcessingRecord] = None,
-        elution_records: List[ElutionRecord] = None,
-        tcell_records: List[TCellRecord] = None,
-        tcr_evidence_records: List[TcrEvidenceRecord] = None,
-        vdjdb_records: List[VDJdbRecord] = None,
-        sc10x_records: List[Sc10xVDJRecord] = None,
-        mhc_sequences: Dict[str, str] = None,
-        mhc_exact_inputs: Mapping[str, Union[ExactMHCInput, Mapping[str, Any]]] = None,
-        allele_resolver: AlleleResolver = None,
+        binding_records: Optional[List[BindingRecord]] = None,
+        bulk_ms_records: Optional[List[BulkMSRecord]] = None,
+        kinetics_records: Optional[List[KineticsRecord]] = None,
+        stability_records: Optional[List[StabilityRecord]] = None,
+        processing_records: Optional[List[ProcessingRecord]] = None,
+        elution_records: Optional[List[ElutionRecord]] = None,
+        tcell_records: Optional[List[TCellRecord]] = None,
+        tcr_evidence_records: Optional[List[TcrEvidenceRecord]] = None,
+        vdjdb_records: Optional[List[VDJdbRecord]] = None,
+        sc10x_records: Optional[List[Sc10xVDJRecord]] = None,
+        mhc_sequences: Optional[Dict[str, str]] = None,
+        mhc_exact_inputs: Optional[Mapping[str, Union[ExactMHCInput, Mapping[str, Any]]]] = None,
+        allele_resolver: Optional[AlleleResolver] = None,
         strict_mhc_resolution: bool = True,
         dataset_index_offset: int = 0,
         ms_low_res_weight: float = 0.0,
@@ -2058,7 +2058,7 @@ class PrestoDataset(Dataset):
         ms_drop_biological_non_ngly1_ptm: bool = True,
         ms_retain_prep_artifact_bare: bool = True,
         # Backward compatibility
-        tcr_records: List[TCellRecord] = None,
+        tcr_records: Optional[List[TCellRecord]] = None,
     ):
         # Handle backward compatibility: tcr_records -> tcell_records
         if tcr_records is not None and tcell_records is None:
@@ -2499,7 +2499,7 @@ class PrestoDataset(Dataset):
             mil_mhc_a_list: List[str] = []
             mil_mhc_b_list: List[str] = []
             mil_mhc_class_list: List[str] = []
-            mil_species_list: List[str] = []
+            mil_species_list: List[Optional[str]] = []
             resolved_alleles: List[str] = []
 
             alleles = rec.alleles if rec.alleles else [None]
@@ -2982,7 +2982,9 @@ class PrestoDataset(Dataset):
             return resolved
 
         mhc_a_seq = (
-            self._get_mhc_sequence(allele, direct_seq_clean) if (allele or direct_seq_clean) else ""
+            self._get_mhc_sequence(allele or "", direct_seq_clean)
+            if (allele or direct_seq_clean)
+            else ""
         )
         mhc_b_seq = ""
         if cls == "II":
@@ -3187,8 +3189,8 @@ class PrestoDataset(Dataset):
     def __len__(self) -> int:
         return len(self.samples)
 
-    def __getitem__(self, idx: int) -> PrestoSample:
-        return self.samples[idx]
+    def __getitem__(self, index: int) -> PrestoSample:
+        return self.samples[index]
 
 
 def _use_file_system_sharing() -> None:
@@ -3255,7 +3257,7 @@ def create_dataloader(
     pin_memory: bool = False,
     persistent_workers: bool = True,
     prefetch_factor: int = 2,
-    collator: PrestoCollator = None,
+    collator: Optional[PrestoCollator] = None,
     balanced: bool = False,
     seed: int = 42,
     drop_last: bool = False,
@@ -3326,6 +3328,8 @@ class BalancedMiniBatchSampler(Sampler[List[int]]):
         self.max_candidates_per_draw = max(16, int(max_candidates_per_draw))
         self._epoch = 0
 
+        if not isinstance(dataset, Sized):
+            raise TypeError("BalancedMiniBatchSampler requires a sized dataset")
         self._all_indices = list(range(len(dataset)))
         self._task_to_indices: Dict[str, List[int]] = defaultdict(list)
         self._task_label_to_indices: Dict[str, Dict[str, List[int]]] = defaultdict(
@@ -4486,7 +4490,7 @@ def random_flank(length: int = 10) -> str:
 
 def generate_synthetic_binding_data(
     n_samples: int = 100,
-    alleles: List[str] = None,
+    alleles: Optional[List[str]] = None,
     include_class_ii: bool = True,
 ) -> List[BindingRecord]:
     """Generate realistic synthetic binding data."""
@@ -4534,7 +4538,7 @@ def generate_synthetic_binding_data(
 
 def generate_synthetic_kinetics_data(
     n_samples: int = 50,
-    alleles: List[str] = None,
+    alleles: Optional[List[str]] = None,
 ) -> List[KineticsRecord]:
     """Generate realistic synthetic kinetics data."""
     alleles = alleles or CLASS_I_ALLELES[:10]
@@ -4567,7 +4571,7 @@ def generate_synthetic_kinetics_data(
 
 def generate_synthetic_stability_data(
     n_samples: int = 50,
-    alleles: List[str] = None,
+    alleles: Optional[List[str]] = None,
 ) -> List[StabilityRecord]:
     """Generate realistic synthetic stability data."""
     alleles = alleles or CLASS_I_ALLELES[:10]
@@ -4622,7 +4626,7 @@ def generate_synthetic_processing_data(
 
 def generate_synthetic_elution_data(
     n_samples: int = 50,
-    alleles: List[str] = None,
+    alleles: Optional[List[str]] = None,
 ) -> List[ElutionRecord]:
     """Generate realistic synthetic MS/elution data."""
     alleles = alleles or CLASS_I_ALLELES[:10]
@@ -4656,7 +4660,7 @@ def generate_synthetic_elution_data(
 
 def generate_synthetic_tcell_data(
     n_samples: int = 50,
-    alleles: List[str] = None,
+    alleles: Optional[List[str]] = None,
     include_tcr: bool = True,
 ) -> List[TCellRecord]:
     """Generate realistic synthetic T-cell assay data."""
@@ -4694,7 +4698,7 @@ def generate_synthetic_tcell_data(
 
 def generate_synthetic_vdjdb_data(
     n_samples: int = 50,
-    alleles: List[str] = None,
+    alleles: Optional[List[str]] = None,
 ) -> List[VDJdbRecord]:
     """Generate realistic synthetic VDJdb data."""
     alleles = alleles or CLASS_I_ALLELES[:10]
@@ -4733,7 +4737,7 @@ def generate_synthetic_vdjdb_data(
 
 
 def generate_synthetic_mhc_sequences(
-    alleles: List[str] = None,
+    alleles: Optional[List[str]] = None,
 ) -> Dict[str, str]:
     """Generate synthetic MHC sequences for testing."""
     if alleles is None:

@@ -9,7 +9,7 @@ for censored samples.
 from __future__ import annotations
 
 import math
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -85,7 +85,7 @@ class GaussianHead(AffinityHead):
 
     def predict_distribution(
         self, h: torch.Tensor, assay_emb: torch.Tensor
-    ) -> Optional[Dict[str, torch.Tensor]]:
+    ) -> Optional[Dict[str, Any]]:
         out = self.forward(h, assay_emb)
         return {
             "mu": out["pred_log1p"],

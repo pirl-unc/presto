@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -67,7 +67,7 @@ class AffinityHead(nn.Module, ABC):
         self,
         h: torch.Tensor,
         assay_emb: torch.Tensor,
-    ) -> Optional[Dict[str, torch.Tensor]]:
+    ) -> Optional[Dict[str, Any]]:
         """Return distributional prediction (only for distributional heads).
 
         Returns None for regression heads. For distributional heads returns

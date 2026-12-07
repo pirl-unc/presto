@@ -56,10 +56,11 @@ set is public, asserted on load, and pinned in
 
 from __future__ import annotations
 
+import importlib
 import math
 import random
 import sys
-from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple, TypedDict, Union
 
 from .species_context import NATIVE_SPECIES_COLUMNS, native_species_context
 
@@ -1063,7 +1064,7 @@ def load_records_from_hitlist(
     if cap_sampling not in algorithms:
         raise ValueError(f"Unknown cap_sampling {cap_sampling!r}; expected {sorted(algorithms)}")
     try:
-        import hitlist
+        hitlist = importlib.import_module("hitlist")
     except ImportError as exc:  # pragma: no cover - exercised via install docs
         raise SystemExit(
             "hitlist is required for --data-source hitlist. Install it with "
@@ -1077,14 +1078,27 @@ def load_records_from_hitlist(
             f"got {source_mapping_policy!r}"
         )
 
-    shared_filters = dict(
-        mhc_class=mhc_class,
-        species=species,
-        mhc_allele=list(mhc_allele) if isinstance(mhc_allele, (list, tuple)) else mhc_allele,
-        length_min=length_min,
-        length_max=length_max,
-        map_source_proteins=include_flanks,
+    class _SharedFilters(TypedDict):
+        mhc_class: Optional[str]
+        species: Optional[str]
+        mhc_allele: Optional[Union[str, List[str]]]
+        length_min: int
+        length_max: int
+        map_source_proteins: bool
+
+    normalized_mhc_allele: Optional[Union[str, List[str]]] = (
+        None
+        if mhc_allele is None
+        else (mhc_allele if isinstance(mhc_allele, str) else list(mhc_allele))
     )
+    shared_filters: _SharedFilters = {
+        "mhc_class": mhc_class,
+        "species": species,
+        "mhc_allele": normalized_mhc_allele,
+        "length_min": length_min,
+        "length_max": length_max,
+        "map_source_proteins": include_flanks,
+    }
 
     # Empty unless flanks were requested; the ambiguity only exists in the
     # exploded protein-mapping frame.
@@ -1101,7 +1115,7 @@ def load_records_from_hitlist(
     else:
         if bundle_sha256 is not None:
             raise ValueError("bundle_sha256 requires bundle_dir")
-        from hitlist.export import generate_training_table
+        generate_training_table = importlib.import_module("hitlist.export").generate_training_table
 
         binding_frame = generate_training_table(
             include_evidence="binding",
@@ -1211,7 +1225,7 @@ def load_records_from_hitlist(
             skipped_inequality += 1
             continue
         assay_method = _clean(row.get("assay_method")) or None
-        common = dict(
+        common: Dict[str, Any] = dict(
             peptide=peptide,
             mhc_allele=allele,
             mhc_class=_clean(row.get("mhc_class")) or None,
@@ -1389,9 +1403,7 @@ def load_records_from_hitlist(
         if not records:
             return 0.0
         with_flank = sum(
-            1
-            for r in records
-            if (getattr(r, "flank_n", "") or "") or (getattr(r, "flank_c", "") or "")
+            1 for r in records if bool(getattr(r, "flank_n", "")) or bool(getattr(r, "flank_c", ""))
         )
         return with_flank / len(records)
 

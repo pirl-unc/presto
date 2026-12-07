@@ -7,7 +7,7 @@ and inference probabilities stay consistent.
 from __future__ import annotations
 
 import math
-from typing import Optional, Union
+from typing import Optional, Union, overload
 
 import torch
 
@@ -30,6 +30,24 @@ def max_log10_nM(max_affinity_nM: float = DEFAULT_MAX_AFFINITY_NM) -> float:
     return math.log10(max(float(max_affinity_nM), 1e-12))
 
 
+@overload
+def affinity_nm_to_log10(
+    value: torch.Tensor,
+    *,
+    min_affinity_nM: float = DEFAULT_MIN_AFFINITY_NM,
+    max_affinity_nM: float = DEFAULT_MAX_AFFINITY_NM,
+) -> torch.Tensor: ...
+
+
+@overload
+def affinity_nm_to_log10(
+    value: Number,
+    *,
+    min_affinity_nM: float = DEFAULT_MIN_AFFINITY_NM,
+    max_affinity_nM: float = DEFAULT_MAX_AFFINITY_NM,
+) -> float: ...
+
+
 def affinity_nm_to_log10(
     value: Union[torch.Tensor, Number],
     *,
@@ -45,11 +63,37 @@ def affinity_nm_to_log10(
     return math.log10(min(max(float(value), min_nm), max_nm))
 
 
+@overload
+def affinity_log10_to_nm(value: torch.Tensor) -> torch.Tensor: ...
+
+
+@overload
+def affinity_log10_to_nm(value: Number) -> float: ...
+
+
 def affinity_log10_to_nm(value: Union[torch.Tensor, Number]) -> Union[torch.Tensor, float]:
     """Convert affinity values from log10(nM) -> nM."""
     if isinstance(value, torch.Tensor):
         return torch.pow(10.0, value.float())
     return float(10.0 ** float(value))
+
+
+@overload
+def binding_logit_from_kd_log10(
+    kd_log10_nM: torch.Tensor,
+    *,
+    midpoint_nM: float = DEFAULT_BINDING_MIDPOINT_NM,
+    log10_scale: float = DEFAULT_BINDING_LOG10_SCALE,
+) -> torch.Tensor: ...
+
+
+@overload
+def binding_logit_from_kd_log10(
+    kd_log10_nM: Number,
+    *,
+    midpoint_nM: float = DEFAULT_BINDING_MIDPOINT_NM,
+    log10_scale: float = DEFAULT_BINDING_LOG10_SCALE,
+) -> float: ...
 
 
 def binding_logit_from_kd_log10(
@@ -64,6 +108,24 @@ def binding_logit_from_kd_log10(
     if isinstance(kd_log10_nM, torch.Tensor):
         return (kd_log10_nM.float() - midpoint_log10).neg() / scale
     return (midpoint_log10 - float(kd_log10_nM)) / scale
+
+
+@overload
+def binding_prob_from_kd_log10(
+    kd_log10_nM: torch.Tensor,
+    *,
+    midpoint_nM: float = DEFAULT_BINDING_MIDPOINT_NM,
+    log10_scale: float = DEFAULT_BINDING_LOG10_SCALE,
+) -> torch.Tensor: ...
+
+
+@overload
+def binding_prob_from_kd_log10(
+    kd_log10_nM: Number,
+    *,
+    midpoint_nM: float = DEFAULT_BINDING_MIDPOINT_NM,
+    log10_scale: float = DEFAULT_BINDING_LOG10_SCALE,
+) -> float: ...
 
 
 def binding_prob_from_kd_log10(

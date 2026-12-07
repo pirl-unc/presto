@@ -414,7 +414,7 @@ HEAD_CLASSES: Dict[str, type] = {
 class AblationModel(nn.Module):
     """Encoder + head wrapper for ablation experiments."""
 
-    def __init__(self, encoder: nn.Module, head: nn.Module, variant: str):
+    def __init__(self, encoder: GrooveTransformerModel, head: nn.Module, variant: str):
         super().__init__()
         self.encoder = encoder
         self.head = head
@@ -555,7 +555,7 @@ def _typed_loss(
         # Fallback to unified target if no typed targets available
         return _unified_loss(outputs["ic50"], batch, device)
 
-    loss = sum(loss_parts) / max(total_support, 1.0)
+    loss = torch.stack(loss_parts).sum() / max(total_support, 1.0)
     metrics["support_total"] = total_support
     return loss, metrics
 
@@ -895,6 +895,7 @@ def main() -> None:
                 mhc_sequences=mhc_sequences,
                 negative_ratio=float(args.negative_ratio),
                 seed=epoch_seed,
+                class_i_anchor_strategy="none",
                 modes=synthetic_modes,
             )
         ds = PrestoDataset(

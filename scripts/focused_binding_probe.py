@@ -23,7 +23,7 @@ from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from statistics import median
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Sized, Tuple, Union, cast
 
 import torch
 import torch.nn as nn
@@ -672,18 +672,18 @@ class CombinedSampleDataset(Dataset):
     def __len__(self) -> int:
         return sum(end - start for start, end, _ in self._ranges)
 
-    def __getitem__(self, idx: int) -> Any:
+    def __getitem__(self, index: int) -> Any:
         for start, end, dataset in self._ranges:
-            if start <= idx < end:
-                return dataset[idx - start]
-        raise IndexError(idx)
+            if start <= index < end:
+                return dataset[index - start]
+        raise IndexError(index)
 
 
 @dataclass
 class EpochTrainState:
     train_records: List[Any]
     synthetic_records: List[Any]
-    train_dataset: Dataset
+    train_dataset: Union[PrestoDataset, CombinedSampleDataset]
     train_loader: DataLoader
     synthetic_stats: Dict[str, Any]
     record_groove_audit: Dict[str, Any]
@@ -1779,7 +1779,7 @@ def _audit_record_groove_preparation(
 
 
 def _audit_dataset_groove_inputs(
-    dataset: PrestoDataset,
+    dataset: Union[PrestoDataset, CombinedSampleDataset],
     *,
     max_per_source: int = DEFAULT_GROOVE_AUDIT_CAP_PER_SOURCE,
 ) -> Dict[str, Any]:
@@ -4150,7 +4150,7 @@ def main() -> None:
         seed=int(args.seed),
     )
     if bool(args.torch_compile):
-        model = torch.compile(model, mode="reduce-overhead")
+        model = cast(Presto, torch.compile(model, mode="reduce-overhead"))
     setup_stage_timings["model_init_and_warm_start_s"] = time.perf_counter() - model_stage_start
     optimizer = torch.optim.AdamW(
         model.parameters(),
@@ -4308,7 +4308,7 @@ def main() -> None:
     def _build_run_summary(
         *,
         train_records: Sequence[BindingRecord],
-        train_dataset: Dataset,
+        train_dataset: Sized,
         synthetic_stats: Mapping[str, Any],
         record_groove_audit: Mapping[str, Any],
         dataset_groove_audit: Mapping[str, Any],
@@ -4460,7 +4460,7 @@ def main() -> None:
                 "checkpoint": str(args.init_checkpoint or ""),
                 "filter_stats": warm_start_filter_stats,
                 "checkpoint_epoch": (
-                    int(warm_start_payload.get("epoch"))
+                    int(warm_start_payload["epoch"])
                     if isinstance(warm_start_payload, dict)
                     and warm_start_payload.get("epoch") is not None
                     else None
@@ -4477,7 +4477,7 @@ def main() -> None:
     divergence_epoch: Optional[int] = None
     divergence_reason = ""
     final_train_records: List[BindingRecord] = list(real_train_records)
-    final_train_dataset: Dataset = real_train_dataset
+    final_train_dataset: Sized = real_train_dataset
     final_synthetic_stats: Dict[str, Any] = {}
     final_record_groove_audit: Dict[str, Any] = {}
     final_dataset_groove_audit: Dict[str, Any] = {}
@@ -4536,7 +4536,7 @@ def main() -> None:
             final_dataset_groove_audit = dict(dataset_groove_audit)
             train_loss_sum = 0.0
             train_batches = 0
-            grad_metrics_sum: Counter[str] = Counter()
+            grad_metrics_sum: Dict[str, float] = defaultdict(float)
             batch_metrics: Dict[str, float] = {}
             train_data_wait_s = 0.0
             train_forward_loss_s = 0.0
@@ -4831,8 +4831,6 @@ def main() -> None:
     # Probe head agreement: rank correlation of KD vs IC50 across alleles per peptide
     probe_head_rank_corrs: List[float] = []
     if probe_rows:
-        from collections import defaultdict
-
         peptide_allele_preds: Dict[str, Dict[str, Dict[str, Optional[float]]]] = defaultdict(
             lambda: defaultdict(dict)
         )

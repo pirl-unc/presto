@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List
+from typing import Any, Dict, List
 
 import torch
 import torch.nn as nn
@@ -147,8 +147,9 @@ class DistributionalModel(nn.Module):
 
     def encode_input(self, pep_tok, mhc_a_tok, mhc_b_tok):
         """Get (B, 3*embed_dim) representation from encoder."""
-        if hasattr(self.encoder, 'encode'):
-            return self.encoder.encode(pep_tok, mhc_a_tok, mhc_b_tok)
+        encode_fn = getattr(self.encoder, "encode", None)
+        if callable(encode_fn):
+            return encode_fn(pep_tok, mhc_a_tok, mhc_b_tok)
         return self.encoder(pep_tok, mhc_a_tok, mhc_b_tok)
 
     def _compute_assay_emb(
@@ -250,12 +251,16 @@ def build_model(
         n_heads=n_heads,
         n_layers=n_layers,
     )
-    repr_dim = encoder.out_dim if content_conditioned else 0
+    out_dim = encoder.out_dim
+    assert isinstance(out_dim, int)
+    in_dim = out_dim  # 3 * embed_dim
+    repr_dim = in_dim if content_conditioned else 0
     assay_ctx = AssayContextEncoder(ctx_dim=ctx_dim, repr_dim=repr_dim)
-    in_dim = encoder.out_dim  # 3 * embed_dim
 
     head_cls = HEAD_REGISTRY[spec.head_type]
-    kwargs = dict(in_dim=in_dim, ctx_dim=ctx_dim, max_nM=spec.max_nM, assay_mode=spec.assay_mode)
+    kwargs: Dict[str, Any] = dict(
+        in_dim=in_dim, ctx_dim=ctx_dim, max_nM=spec.max_nM, assay_mode=spec.assay_mode
+    )
     if spec.head_type in ("twohot", "hlgauss"):
         kwargs["n_bins"] = spec.n_bins
     if spec.head_type == "hlgauss":

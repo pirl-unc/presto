@@ -4,7 +4,7 @@ Canonical production training is unified mixed-source (`scripts/train_iedb.py`).
 """
 
 from pathlib import Path
-from typing import Dict, Any
+from typing import Dict, Any, Optional
 
 import torch
 
@@ -33,7 +33,7 @@ class Trainer:
         lr: float = 1e-4,
         weight_decay: float = 0.01,
         use_pcgrad: bool = False,
-        device: str = None,
+        device: Optional[str] = None,
     ):
         """Initialize trainer.
 
@@ -236,7 +236,7 @@ class Trainer:
 
         # Combine losses / update
         if losses:
-            if self.use_pcgrad and len(losses) > 1:
+            if self.pcgrad is not None and len(losses) > 1:
                 # PCGrad handles backward + optimizer step internally.
                 mean_loss = self.pcgrad.step(list(losses.values()), self.model.parameters())
                 total_loss = torch.tensor(

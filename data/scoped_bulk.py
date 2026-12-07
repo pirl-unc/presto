@@ -51,16 +51,19 @@ def _read_json(path):
 
 
 def _admit_bundle(directory, expected_sha256, cache_dir):
-    import hitlist
+    import importlib
     from datacache import install_bundle
-    from hitlist.downloads import data_dir
+
+    hitlist = importlib.import_module("hitlist")
+    data_dir = importlib.import_module("hitlist.downloads").data_dir
 
     from .hitlist_source import _parse_version
 
     if (_parse_version(hitlist.__version__) or ()) < MINIMUM_SCOPED_HITLIST_VERSION:
         wanted = ".".join(map(str, MINIMUM_SCOPED_HITLIST_VERSION))
         raise RuntimeError(f"Scoped proteomics requires Hitlist >={wanted}")
-    from hitlist import load_pxd013455_bundle, verify_pxd013455_bundle
+    load_pxd013455_bundle = hitlist.load_pxd013455_bundle
+    verify_pxd013455_bundle = hitlist.verify_pxd013455_bundle
 
     root = Path(cache_dir) if cache_dir is not None else data_dir() / "presto-scoped-proteomics"
     if directory is None:
@@ -89,7 +92,9 @@ def _admit_bundle(directory, expected_sha256, cache_dir):
 
 
 def _batches(path, columns=None):
-    import pyarrow.parquet as pq
+    import importlib
+
+    pq = importlib.import_module("pyarrow.parquet")
 
     for batch in pq.ParquetFile(path).iter_batches(batch_size=5000, columns=columns):
         yield batch.to_pylist()
@@ -143,8 +148,10 @@ def _projection(directory, digest, manifest, root):
     }
 
     def build(inputs, outputs):
-        import pyarrow as pa
-        import pyarrow.parquet as pq
+        import importlib
+
+        pa = importlib.import_module("pyarrow")
+        pq = importlib.import_module("pyarrow.parquet")
 
         columns = (
             "peptide",
@@ -405,7 +412,7 @@ def load_scoped_bulk_records(
                 source_protocol_id=registry["scope"]["protocol_id"],
                 source_reference_sha256=candidates["search_reference"]["sha256"],
                 source_parent_assignment_basis=registry["acquisition"]["protein_observation_basis"],
-                source_endpoint=POLICY["endpoint"],
+                source_endpoint=str(POLICY["endpoint"]),
                 source_units="binary",
                 reference_iri=registry["citations"]["reanalysis"]["url"],
                 pmid=registry["citations"]["reanalysis"]["pmid"],

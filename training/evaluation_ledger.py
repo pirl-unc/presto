@@ -5,6 +5,7 @@ import json
 import math
 from collections import defaultdict
 from pathlib import Path
+from typing import Any, Dict, List
 
 
 def evaluation_receipt(batch_index, total_loss, losses, metrics):
@@ -153,7 +154,7 @@ def reconcile_prediction_artifact(path, collection, expected_batches=None):
             if task in groups and groups[task] != group:
                 raise ValueError("prediction artifact changes the loss group for a task")
             groups[task] = group
-    receipts = []
+    receipts: List[Dict[str, Any]] = []
     task_values = defaultdict(list)
     for index in range(n_batches):
         if dict(counts[index]) != collection.batch_observation_counts[index]:
@@ -202,7 +203,7 @@ def reconcile_prediction_artifact(path, collection, expected_batches=None):
         ),
         "batches": receipts,
         "task_losses": {name: sum(values) / len(values) for name, values in task_values.items()},
-        "overall_loss": sum(item["reconstructed_overall_loss"] for item in receipts)
+        "overall_loss": sum(float(item["reconstructed_overall_loss"]) for item in receipts)
         / max(n_batches, 1)
         if expected_batches is not None
         else None,

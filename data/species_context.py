@@ -68,11 +68,12 @@ def _molecular_species(alleles):
     if not alleles:
         return "", "", "unknown"
     identities = [infer_species_identity(allele) for allele in alleles]
-    if any(not identity for identity in identities):
+    resolved_identities = [identity for identity in identities if identity]
+    if len(resolved_identities) != len(identities):
         return "", "", "unresolved"
-    if len({identity.casefold() for identity in identities}) != 1:
+    if len({identity.casefold() for identity in resolved_identities}) != 1:
         return "", "", "mixed"
-    identity = identities[0]
+    identity = resolved_identities[0]
     bucket = normalize_species_label(identity)
     return identity, bucket or "", "resolved" if bucket else "unsupported"
 

@@ -49,7 +49,7 @@ SCOPED_SOURCE_LINEAGE_FIELDS = (
 ALL_SOURCE_LINEAGE_FIELDS = SOURCE_LINEAGE_FIELDS + SCOPED_SOURCE_LINEAGE_FIELDS
 
 
-def source_lineage_fields(source: Any, *, include_scoped: bool = False) -> dict[str, str]:
+def source_lineage_fields(source: Any, *, include_scoped: bool = False) -> dict[str, Any]:
     """Copy available source values without deriving IDs or conflating their roles.
 
     Merged rows and typed records share this policy: absent/None becomes an
@@ -58,7 +58,7 @@ def source_lineage_fields(source: Any, *, include_scoped: bool = False) -> dict[
     Scoped candidate fields require explicit opt-in because ordinary assay-record
     constructors accept only the common observation/publication contract.
     """
-    values = {}
+    values: dict[str, Any] = {}
     fields = ALL_SOURCE_LINEAGE_FIELDS if include_scoped else SOURCE_LINEAGE_FIELDS
     for name in fields:
         value = source.get(name) if isinstance(source, Mapping) else getattr(source, name, None)

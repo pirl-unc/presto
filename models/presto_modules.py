@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 import torch
 import torch.nn as nn
@@ -283,7 +283,7 @@ class AffinityPredictor(nn.Module):
             kd_bias_input_dim = d_model + 1
         else:
             kd_bias_input_dim = 0
-        self.kd_assay_bias = (
+        self.kd_assay_bias: Optional[nn.Module] = (
             nn.Sequential(
                 nn.Linear(kd_bias_input_dim, d_model // 2),
                 nn.GELU(),
@@ -311,7 +311,9 @@ class AffinityPredictor(nn.Module):
         batch_size = binding_affinity_vec.shape[0]
         panel: Dict[str, torch.Tensor] = {}
         for axis, size in self.assay_panel_axes.items():
-            table = self.assay_panel_embed[axis].weight
+            embed = self.assay_panel_embed[axis]
+            assert isinstance(embed, nn.Embedding)
+            table = embed.weight
             expanded_vec = binding_affinity_vec.unsqueeze(1).expand(
                 batch_size, size, binding_affinity_vec.shape[-1]
             )
@@ -333,8 +335,8 @@ class AffinityPredictor(nn.Module):
         mhc_b_vec: Optional[torch.Tensor] = None,
         mhc_class: Optional[object] = None,
         binding_context: Optional[Dict[str, torch.Tensor]] = None,
-    ) -> Dict[str, torch.Tensor]:
-        outputs: Dict[str, torch.Tensor] = {}
+    ) -> Dict[str, Any]:
+        outputs: Dict[str, Any] = {}
         assay_context_vec = binding_affinity_vec.new_zeros(binding_affinity_vec.shape)
         outputs["binding_assay_context_vec"] = assay_context_vec
 
@@ -375,6 +377,7 @@ class AffinityPredictor(nn.Module):
         elif self.binding_kinetic_input_mode == "interaction_vec":
             binding_input = interaction_vec
         else:
+            assert self.binding_input_fuse is not None
             binding_input = self.binding_input_fuse(
                 torch.cat([interaction_vec, binding_affinity_vec], dim=-1)
             )

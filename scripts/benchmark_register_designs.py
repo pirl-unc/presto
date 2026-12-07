@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
-from experiment_registry import default_agent_label, initialize_experiment_dir
+from presto.scripts.experiment_registry import default_agent_label, initialize_experiment_dir
 
 
 DEFAULT_ALLELES = (
@@ -209,7 +209,7 @@ def _launch_run(
         "seed": int(seed),
         "epochs": int(epochs),
         "batch_size": int(batch_size),
-        "app_id": match.group(0) if match else None,
+        "app_id": match.group(0),
         "launch_cmd": cmd,
         "launch_output": output.strip(),
         "status": "launched" if not timed_out else "launched_detached",
@@ -271,6 +271,8 @@ def _probe_value_at_epoch(
             and str(row.get("allele", "")).strip() == allele
         ):
             raw = row.get("ic50_nM") or row.get("kd_nM")
+            if raw is None:
+                return None
             try:
                 return float(raw)
             except (TypeError, ValueError):

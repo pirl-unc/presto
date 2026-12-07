@@ -145,7 +145,7 @@ class UncertaintyWeighting(nn.Module):
         Returns:
             Weighted total loss
         """
-        total = 0.0
+        total = self.log_vars.new_tensor(0.0)
         for i, loss in enumerate(losses):
             # Weight = 1 / (2 * variance) = 1 / (2 * exp(log_var))
             # Plus log(variance) = log_var as regularization
@@ -243,7 +243,7 @@ class PCGrad:
         # Average projected gradients and step.
         self._optimizer.zero_grad(set_to_none=True)
         for p_idx, param in enumerate(params):
-            merged = sum(g[p_idx] for g in projected) / len(projected)
+            merged = torch.stack([g[p_idx] for g in projected], dim=0).mean(dim=0)
             param.grad = merged
         self._optimizer.step()
 

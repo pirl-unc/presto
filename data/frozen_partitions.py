@@ -36,8 +36,10 @@ def _identities(value):
 
 def _components(identities, contributors, registry, policy):
     """Join actual reuse, shared sequence and requested reviewed identity axes."""
-    from hitlist.lineage import canonical_identities
-    from hitlist.split_audit import POLICIES
+    import importlib
+
+    canonical_identities = importlib.import_module("hitlist.lineage").canonical_identities
+    POLICIES = importlib.import_module("hitlist.split_audit").POLICIES
 
     if policy not in POLICIES and policy != "il_key_disjoint":
         raise ValueError(f"Unknown frozen partition policy: {policy}")
@@ -184,9 +186,11 @@ def prepare_frozen_partitions(
     cache_dir=None,
 ):
     """Select and publish membership after source/MHC filtering, before controls."""
+    import importlib
     import datacache
-    from hitlist import audit_splits
-    from hitlist.downloads import data_dir
+
+    audit_splits = importlib.import_module("hitlist").audit_splits
+    data_dir = importlib.import_module("hitlist.downloads").data_dir
 
     selected = sorted(
         {record.evidence_row_id for rows in record_groups.values() for record in rows}
@@ -410,9 +414,11 @@ def augment_within_partitions(function, *, record_groups, enabled, **kwargs):
 
 def finalize_frozen_membership(partitions, dataset, record_groups, *, cache_dir=None):
     """Audit actual samples and all parent edges, then publish reusable membership."""
+    import importlib
     import datacache
-    from hitlist import audit_splits
-    from hitlist.downloads import data_dir
+
+    audit_splits = importlib.import_module("hitlist").audit_splits
+    data_dir = importlib.import_module("hitlist.downloads").data_dir
     from .source_lineage import record_lineage_id, source_lineage_fields
     from .assay_context import assay_context_fields
     from .species_context import (

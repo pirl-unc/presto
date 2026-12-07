@@ -211,8 +211,11 @@ def select_source_mapping(
         return str(row.get("transcript_id") or row.get(protein_field) or "").strip()
 
     def _position(row: Mapping[str, Any]) -> float:
+        raw_pos = row.get("position")
+        if raw_pos is None:
+            return float("inf")
         try:
-            return float(row.get("position"))
+            return float(raw_pos)
         except (TypeError, ValueError):
             return float("inf")
 
