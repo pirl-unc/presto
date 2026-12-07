@@ -1,7 +1,5 @@
-"""Inference: predictor API."""
+"""Observation prediction for current modular Presto models."""
 
-from .predictor import (
-    Predictor,
-    PresentationResult,
-    RecognitionResult,
-)
+from .modular import ModularPredictor, ModularPredictor as ObservationPredictor
+
+__all__ = ["ModularPredictor", "ObservationPredictor"]

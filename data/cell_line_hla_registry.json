@@ -1,0 +1,106 @@
+{
+  "schema": "presto.cell_line_hla_registry.v1",
+  "notes": "Verified endogenous HLA genotypes for clonal human cell lines. Transfected monoallelic hosts (e.g. C1R, K562, 721.221, HeLa Class II transfectants) and generic tissue/lineage strings are intentionally excluded.",
+  "transfected_host_blocklist": [
+    "c1r",
+    "hmy2.c1r",
+    "k562",
+    "721.221",
+    "b721.221",
+    "b721",
+    "t2",
+    "t2 cell"
+  ],
+  "generic_lineage_blocklist": [
+    "b cell",
+    "t cell",
+    "pbmc",
+    "lymphocyte",
+    "lymphoblast",
+    "fibroblast",
+    "macrophage",
+    "monocyte",
+    "dendritic cell",
+    "splenocyte",
+    "stem cell",
+    "cell found in tissue",
+    "endothelial cell",
+    "epithelial cell",
+    "mononuclear cell",
+    "other",
+    "unknown",
+    "tumor",
+    "melanoma",
+    "carcinoma",
+    "leukemia",
+    "lymphoma"
+  ],
+  "cell_lines": {
+    "hap1": {
+      "canonical_name": "HAP1",
+      "species": "Homo sapiens",
+      "aliases": ["hap1", "hap-1", "hap1 cell", "hap1 wildtype", "hap1 calr ko", "hap1 canx ko"],
+      "I": "HLA-A*02:01;HLA-B*40:01;HLA-C*03:04",
+      "evidence": "Haploid KBM-7 derivative endogenous HLA-I (PMID 40113210; Boegel et al. TRON Cell Line Portal)"
+    },
+    "a549": {
+      "canonical_name": "A-549",
+      "species": "Homo sapiens",
+      "aliases": ["a549", "a-549", "a-549 cell (epithelial cell)", "a549 cell"],
+      "I": "HLA-A*25:01;HLA-A*30:01;HLA-B*18:01;HLA-B*44:03;HLA-C*12:03;HLA-C*16:01",
+      "II": "HLA-DPA1*01:03/DPB1*03:01;HLA-DPA1*01:03/DPB1*06:01;HLA-DQA1*02:01/DQB1*02:02;HLA-DQA1*02:01/DQB1*03:01;HLA-DQA1*05:05/DQB1*02:02;HLA-DQA1*05:05/DQB1*03:01;HLA-DRB1*07:01;HLA-DRB1*11:04;HLA-DRB3*02:02;HLA-DRB4*01:01",
+      "evidence": "Hitlist 2.17.0 consensus (14,288 polyallelic rows) + TRON Cell Line Portal"
+    },
+    "hek293": {
+      "canonical_name": "HEK293",
+      "species": "Homo sapiens",
+      "aliases": ["hek293", "hek-293", "hek 293", "293t", "hek293t", "hek293 cell (epithelial cell)"],
+      "I": "HLA-A*03:01;HLA-B*07:02;HLA-C*07:02",
+      "II": "HLA-DPA1*01:03/DPB1*04:02;HLA-DQA1*01:02/DQB1*06:02;HLA-DRB1*15:01;HLA-DRB5*01:01",
+      "evidence": "Hitlist 2.17.0 consensus (10,496 polyallelic rows) + TRON Cell Line Portal"
+    },
+    "hct116": {
+      "canonical_name": "HCT 116",
+      "species": "Homo sapiens",
+      "aliases": ["hct116", "hct-116", "hct 116", "hct 116 cell (epithelial cell)"],
+      "I": "HLA-A*01:01;HLA-A*02:01;HLA-B*18:01;HLA-B*45:01;HLA-C*05:01;HLA-C*07:01",
+      "evidence": "Hitlist 2.17.0 consensus (23,797 polyallelic rows) + TRON Cell Line Portal"
+    },
+    "jy": {
+      "canonical_name": "JY",
+      "species": "Homo sapiens",
+      "aliases": ["jy", "jy cell", "jy cell (b cell)", "jy b-lcl"],
+      "I": "HLA-A*02:01;HLA-B*07:02;HLA-C*07:02",
+      "II": "HLA-DRB1*04:04;HLA-DRB1*13:01;HLA-DRB3*01:01;HLA-DRB3*02:01;HLA-DRB4*01:01;HLA-DPA1*01:03/DPB1*02:01;HLA-DPA1*01:03/DPB1*04:01",
+      "evidence": "Hitlist 2.17.0 consensus (16,153 Class I + 1,116 Class II polyallelic rows) + IHWG reference B-LCL"
+    },
+    "mda_mb_468": {
+      "canonical_name": "MDA-MB-468",
+      "species": "Homo sapiens",
+      "aliases": ["mda-mb-468", "mdamb468", "mda-mb-468 cell (epithelial cell)"],
+      "I": "HLA-A*23:01;HLA-A*30:02;HLA-B*27:03;HLA-B*53:01;HLA-C*02:02;HLA-C*04:01",
+      "evidence": "Hitlist 2.17.0 consensus (251 polyallelic rows) + TRON Cell Line Portal"
+    },
+    "sup_t1": {
+      "canonical_name": "SUP-T1",
+      "species": "Homo sapiens",
+      "aliases": ["sup-t1", "supt1", "sup-t1 cell (t cell)"],
+      "II": "HLA-DRB1*03:01;HLA-DRB1*13:01;HLA-DRB3*01:01;HLA-DRB3*02:02",
+      "evidence": "Hitlist 2.17.0 consensus (84 Class II polyallelic rows)"
+    },
+    "mcf7": {
+      "canonical_name": "MCF-7",
+      "species": "Homo sapiens",
+      "aliases": ["mcf-7", "mcf7", "mcf-7/ly2", "mcf-7/ly2 cell (epithelial cell)", "mcf-7 cell (epithelial cell)"],
+      "I": "HLA-A*02:01;HLA-B*18:01;HLA-B*44:02;HLA-C*05:01",
+      "evidence": "Hitlist 2.17.0 consensus (446 polyallelic rows) + TRON Cell Line Portal"
+    },
+    "hela": {
+      "canonical_name": "HeLa",
+      "species": "Homo sapiens",
+      "aliases": ["hela", "hela cell", "hela cell (epithelial cell)"],
+      "I": "HLA-A*03:19;HLA-A*68:02;HLA-B*15:03;HLA-C*12:03",
+      "evidence": "Hitlist 2.17.0 consensus (7,929 Class I polyallelic rows; Class II omitted because HeLa-II lines are frequently allele-transfected)"
+    }
+  }
+}
