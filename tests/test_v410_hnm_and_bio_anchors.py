@@ -217,7 +217,7 @@ def test_online_hnm_selects_top_k_hardest_decoys_without_grad_and_respects_exclu
     assert float(single_75) == pytest.approx(0.75 * float(single_1), rel=1e-5)
 
 
-def test_biological_prior_anchor_loss_isolates_apc_grads_and_drives_all_signs():
+def test_biological_prior_anchor_loss_isolates_apc_grads_and_drives_all_signs(tmp_path):
     model = _tiny_model(seed=11)
     mhc_i, mhc_ii = _mhc_pair()
     rows = [
@@ -304,6 +304,14 @@ def test_biological_prior_anchor_loss_isolates_apc_grads_and_drives_all_signs():
         _pres("II", "PKYVKQNTLKLAT", mhc_ii, Context(cytokines={"IFNG": Exposure("present")}))
         > base_ii
     )
+
+    # Regression: bio_prior_anchor_loss must record exposed_features so checkpoints reload cleanly.
+    from presto.training.modular import load_checkpoint, save_checkpoint
+
+    ckpt_path = tmp_path / "bio_anchor_ckpt.pt"
+    save_checkpoint(ckpt_path, model, scales)
+    reloaded, _, _ = load_checkpoint(ckpt_path)
+    assert reloaded is not None
 
 
 def test_v410_controls_validation():

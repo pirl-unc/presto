@@ -1,5 +1,11 @@
 # Lessons
 
+## 2026-12-07
+
+- **Prefer Google Colab (`runplz colab`) when possible** for GPU validation ablations and training runs (`ColabConfig(auth="oauth2", on_finish="stop")`, staging parquets/checkpoints from `presto-checkpoints` Modal Volume via `MODAL_TOKEN_*`), reserving Modal `H100!` for runs that specifically require 80GB H100 VRAM/speed or multi-arm parallelism.
+- **Wrap every gradient-producing auxiliary forward pass in `with feature_inputs(model):`** (`training/modular.py`) — omitting it on `biological_prior_anchor_loss` caused `trained_features - exposed_features != empty` and broke `load_checkpoint()` right after step 3,500 finished. Always include a `save_checkpoint` → `load_checkpoint` round-trip in unit tests for any new auxiliary loss!
+- **Always audit raw `measurement_units` before assuming physical units:** 100% of `on rate` (`kon`) rows in Hitlist `2.81.0` `binding.parquet` are in `nM^-1 s^-1`, not `1/(M*s)` — silently omitting `× 1e9` creates a 9-order-of-magnitude bug when coupling $K_d = k_{\text{off}}/k_{\text{on}}$.
+
 ## 2026-12-05
 
 - Do not spin or celebrate cherry-picked per-allele wins ("beat NetMHCpan on X of Y alleles") when macro performance trails SoTA — lead honestly with the overall macro gap and use per-allele breakdowns strictly to diagnose why training underperformed.

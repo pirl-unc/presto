@@ -579,7 +579,7 @@ def train_step(
             loss_parts["apc_contrast_loss"] = float(apc_term.detach())
             loss_parts.update(apc_parts)
     if bio_prior_anchor_weight > 0 and getattr(model, "apm_state", None) is not None:
-        with amp_ctx:
+        with feature_inputs(model), amp_ctx:
             bio_term, bio_parts = biological_prior_anchor_loss(model, rows)
         if bio_term is not None:
             loss = loss + float(bio_prior_anchor_weight) * bio_term.float()
