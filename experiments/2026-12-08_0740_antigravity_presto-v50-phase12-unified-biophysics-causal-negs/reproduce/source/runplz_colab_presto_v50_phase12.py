@@ -1196,7 +1196,22 @@ def run_v50_phase12_suite(
         t_fit = time.monotonic()
         if torch.cuda.is_available():
             torch.cuda.reset_peak_memory_stats()
-        summary = fit_index(index, raw_out, device=device, on_checkpoint=_on_checkpoint)
+        try:
+            summary = fit_index(index, raw_out, device=device, on_checkpoint=_on_checkpoint)
+        except Exception:
+            import traceback
+
+            tb_txt = traceback.format_exc()
+            print(f"[v50-p12:{arm_name}] FATAL ERROR:\n{tb_txt}", flush=True)
+            err_p = out_dir / "error.txt"
+            err_p.write_text(tb_txt, encoding="utf-8")
+            sync_err = [(err_p, f"{vol_arm_prefix}/error.txt")]
+            if (raw_out / "telemetry.jsonl").is_file():
+                shutil.copy2(raw_out / "telemetry.jsonl", out_dir / "telemetry.jsonl")
+                sync_err.append((raw_out / "telemetry.jsonl", f"{vol_arm_prefix}/telemetry.jsonl"))
+            with contextlib.suppress(Exception):
+                _sync_files_to_volume(sync_err)
+            raise
         fit_seconds = time.monotonic() - t_fit
         peak_vram_gb = (
             round(torch.cuda.max_memory_allocated() / (1024**3), 2)

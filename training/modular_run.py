@@ -1995,7 +1995,7 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
                     }
                     with (output_dir / "telemetry.jsonl").open("a", encoding="utf-8") as _tf:
                         _tf.write(json.dumps(_telem_row, sort_keys=True) + "\n")
-                if _cur_step == 25 or _cur_step % 100 == 0:
+                if _cur_step in (1, 10, 25) or _cur_step % 100 == 0:
                     _recent = state["epoch_losses"][-100:]
                     _rmean = sum(_recent) / len(_recent) if _recent else step["loss"]
                     _tgt = f"/{training['max_steps']}" if training.get("max_steps") else ""
@@ -2003,10 +2003,17 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
                     _avg_wait_ms = sum(step_wait_ms_hist) / max(1, len(step_wait_ms_hist))
                     _avg_wall_ms = sum(step_wall_ms_hist) / max(1, len(step_wall_ms_hist))
                     _gpu_str = ""
-                    if step_gpu_ms_hist:
-                        _avg_gpu_ms = sum(step_gpu_ms_hist) / len(step_gpu_ms_hist)
-                        _busy_pct = min(100.0, 100.0 * _avg_gpu_ms / max(1e-3, _avg_wall_ms))
-                        _gpu_str = f" wait={_avg_wait_ms:.1f}ms gpu_busy={_busy_pct:.0f}%"
+                    if is_cuda_dev:
+                        _vram_now = torch.cuda.max_memory_allocated() / (1024**3)
+                        if step_gpu_ms_hist:
+                            _avg_gpu_ms = sum(step_gpu_ms_hist) / len(step_gpu_ms_hist)
+                            _busy_pct = min(100.0, 100.0 * _avg_gpu_ms / max(1e-3, _avg_wall_ms))
+                            _gpu_str = (
+                                f" wait={_avg_wait_ms:.1f}ms gpu_busy={_busy_pct:.0f}%"
+                                f" vram={_vram_now:.1f}GB"
+                            )
+                        else:
+                            _gpu_str = f" wait={_avg_wait_ms:.1f}ms vram={_vram_now:.1f}GB"
                     print(
                         f"modular step={_cur_step}{_tgt} loss={_rmean:.4f} "
                         f"lr={_cur_lr:.2e}{_gn_str} "

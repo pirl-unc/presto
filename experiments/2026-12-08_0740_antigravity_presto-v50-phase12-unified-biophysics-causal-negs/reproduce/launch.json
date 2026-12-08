@@ -10,8 +10,8 @@
   "parent_checkpoint": "2026-12-06_1435_antigravity_presto-v49-maxdata-bio-priors-topology/fits/B3_topo_monotone186/last.pt",
   "test_accessed": false,
   "steps": 2000,
-  "batch_size": 128,
-  "lr": 0.00015,
+  "batch_size": 88,
+  "lr": 0.00012,
   "warmup_steps": 150,
   "eval_every_steps": 500,
   "arms": [
