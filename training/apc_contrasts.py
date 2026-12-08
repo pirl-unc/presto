@@ -184,8 +184,10 @@ class APCContrastPool:
         by_hla_locus: dict[str, list[int]] = defaultdict(list)
         by_present_claim: dict[tuple[str, str], list[int]] = defaultdict(list)
         train_pos_by_id: dict[str, int] = {}
+        pep_by_idx: dict[int, str] = {}
         study_arm_donor_idx: dict[tuple[str, str], dict[tuple, int]] = defaultdict(dict)
         aux_pairs: list[tuple[int, int, str, str | None, tuple]] = []
+        keep_pos_by_id = True
 
         if hasattr(index, "iter_indices") and hasattr(index, "metadata"):
             sel = [
@@ -195,6 +197,79 @@ class APCContrastPool:
                 and m.endpoint == "elution_observation"
                 and m.source != "hitlist_elution_refresh_v41"
             ]
+            # Fast Parquet pre-filter for multi-million-row corpora: avoid hydrating millions
+            # of unperturbed rows when only perturbed studies + a balanced unperturbed reservoir
+            # contribute to APC contrasts (cuts 5M-row init from ~35 min / 15 GB to ~10 s / 200 MB).
+            parquet_rows = getattr(index, "_parquet_rows", None)
+            offsets = getattr(index, "offsets", None)
+            if len(sel) > 50_000 and parquet_rows and offsets:
+                perturbed_sel: list[int] = []
+                perturbed_studies: set[str] = set()
+                has_pair_key = False
+                unpert_by_study: dict[str, list[int]] = defaultdict(list)
+                unpert_by_cls: dict[str, list[int]] = defaultdict(list)
+                for i in sel:
+                    path_i, row_idx_i = offsets[i]
+                    arr_i = parquet_rows.get(path_i)
+                    if arr_i is None:
+                        perturbed_sel.append(i)
+                        has_pair_key = True
+                        continue
+                    raw_s = arr_i[row_idx_i].as_py()
+                    if PAIR_KEY in raw_s:
+                        has_pair_key = True
+                        perturbed_sel.append(i)
+                        continue
+                    is_pert = (
+                        QUANT_CONTRAST_KEY in raw_s
+                        or (
+                            ('"interventions":{' in raw_s and '"interventions":{}' not in raw_s)
+                            or (
+                                '"interventions": {' in raw_s and '"interventions": {}' not in raw_s
+                            )
+                        )
+                        or (
+                            ('"cytokines":{' in raw_s and '"cytokines":{}' not in raw_s)
+                            or ('"cytokines": {' in raw_s and '"cytokines": {}' not in raw_s)
+                        )
+                        or (
+                            '"intervention_overrides":{' in raw_s
+                            and '"intervention_overrides":{}' not in raw_s
+                        )
+                        or (
+                            '"cytokine_overrides":{' in raw_s
+                            and '"cytokine_overrides":{}' not in raw_s
+                        )
+                    )
+                    m_i = index.metadata(i)
+                    if is_pert:
+                        perturbed_sel.append(i)
+                        if m_i.study_id:
+                            perturbed_studies.add(str(m_i.study_id))
+                    else:
+                        if m_i.study_id:
+                            unpert_by_study[str(m_i.study_id)].append(i)
+                        cls_tag = ",".join(sorted(str(c) for c in m_i.mhc_classes if c))
+                        unpert_by_cls[cls_tag].append(i)
+                if not has_pair_key:
+                    keep_pos_by_id = False
+                    chosen: set[int] = set(perturbed_sel)
+                    # Keep up to 1,024 matched unperturbed rows per perturbed multi-arm study
+                    for st_id in perturbed_studies:
+                        cand_s = unpert_by_study.get(st_id, ())
+                        if len(cand_s) <= 1024:
+                            chosen.update(cand_s)
+                        else:
+                            stride_s = max(1, len(cand_s) // 1024)
+                            chosen.update(cand_s[::stride_s][:1024])
+                    # Keep a balanced deterministic unperturbed reservoir (8,192 per class)
+                    for cand_c in unpert_by_cls.values():
+                        if len(cand_c) <= 8192:
+                            chosen.update(cand_c)
+                        else:
+                            stride_c = max(1, len(cand_c) // 8192)
+                            chosen.update(cand_c[::stride_c][:8192])
+                    sel = sorted(chosen)
             row_iter = index.iter_indices(sel)
         else:
             row_iter = enumerate(index)
@@ -222,7 +297,9 @@ class APCContrastPool:
                 continue
             if row.endpoint != "elution_observation" or row.value != 1.0 or row.qualifier != "=":
                 continue
-            train_pos_by_id[row.observation_id] = idx
+            if keep_pos_by_id:
+                train_pos_by_id[row.observation_id] = idx
+            pep_by_idx[idx] = row.peptide
             gsig = _mhc_groove_signature(row)
             if gsig is None:
                 continue
@@ -253,11 +330,15 @@ class APCContrastPool:
             pi, pc = cond_key
             return {k: "present" for k in pi}, {k: "present" for k in pc}
 
+        def _pep_of(i: int) -> str:
+            p = pep_by_idx.get(i)
+            return p if p is not None else index[i].peptide
+
         def _register_arm_contrasts(arms_map, *, max_pairs_per_arm: int, only_missing: bool):
             conds = sorted(arms_map.keys())
             if len(conds) < 2:
                 return
-            pep_sets = {c: {index[i].peptide for i in arms_map[c]} for c in conds}
+            pep_sets = {c: {_pep_of(i) for i in arms_map[c]} for c in conds}
             for i_a in range(len(conds)):
                 for i_b in range(i_a + 1, len(conds)):
                     ca, cb = conds[i_a], conds[i_b]
@@ -273,8 +354,8 @@ class APCContrastPool:
                     ]
                     if not target_factors:
                         continue
-                    excl_a = [idx for idx in arms_map[ca] if index[idx].peptide not in pep_sets[cb]]
-                    excl_b = [idx for idx in arms_map[cb] if index[idx].peptide not in pep_sets[ca]]
+                    excl_a = [idx for idx in arms_map[ca] if _pep_of(idx) not in pep_sets[cb]]
+                    excl_b = [idx for idx in arms_map[cb] if _pep_of(idx) not in pep_sets[ca]]
                     if not excl_a or not excl_b:
                         continue
                     ia_dict, ca_dict = _cond_dicts(ca)
