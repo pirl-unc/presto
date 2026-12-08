@@ -156,17 +156,18 @@ def _apply_apc_condition(
     row,
     interventions: dict[str, str],
     cytokines: dict[str, str],
+    components: dict[str, str] | None = None,
 ):
-    return replace(
-        row,
-        context=replace(
-            row.context,
-            interventions={k: ContextAssertion(v) for k, v in interventions.items()},
-            intervention_overrides={},
-            cytokines={k: Exposure(v) for k, v in cytokines.items()},
-            cytokine_overrides={},
-        ),
-    )
+    ctx_kwargs: dict = {
+        "interventions": {k: ContextAssertion(v) for k, v in interventions.items()},
+        "intervention_overrides": {},
+        "cytokines": {k: Exposure(v) for k, v in cytokines.items()},
+        "cytokine_overrides": {},
+    }
+    if components is not None:
+        ctx_kwargs["components"] = {k: Component(v) for k, v in components.items()}
+        ctx_kwargs["component_overrides"] = {}
+    return replace(row, context=replace(row.context, **ctx_kwargs))
 
 
 class APCContrastPool:
@@ -285,7 +286,16 @@ class APCContrastPool:
                 fc = float(qmeta["target_log2_fc"])
                 ctrl_i = dict(qmeta.get("control_interventions") or {})
                 ctrl_c = dict(qmeta.get("control_cytokines") or {})
-                self.quant_buckets[plex_id].append((idx, fc, ctrl_i, ctrl_c))
+                ctrl_comp_raw = qmeta.get("control_components")
+                extra_meta = {
+                    "calibration_mode": str(qmeta.get("calibration_mode") or "absolute"),
+                    "fc_censor_status": str(qmeta.get("fc_censor_status") or "exact"),
+                    "weight": float(qmeta.get("weight", 1.0)),
+                    "control_components": (
+                        dict(ctrl_comp_raw) if isinstance(ctrl_comp_raw, dict) else None
+                    ),
+                }
+                self.quant_buckets[plex_id].append((idx, fc, ctrl_i, ctrl_c, extra_meta))
                 continue
             if PAIR_KEY in row.provenance:
                 classes = {m.class_override or m.mhc_class for m in row.mhc}
@@ -668,18 +678,22 @@ class APCContrastPool:
                 bucket = self.quant_buckets[pkey]
                 take = min(per_plex, quant_per_step - len(quant_draws))
                 for _ in range(take):
-                    idx, fc, ctrl_i, ctrl_c = rng.choice(bucket)
+                    entry = rng.choice(bucket)
+                    if len(entry) == 5:
+                        idx, fc, ctrl_i, ctrl_c, q_extra = entry
+                    else:
+                        idx, fc, ctrl_i, ctrl_c = entry
+                        q_extra = {}
                     row = index[idx]
                     if row.split != "train":
                         raise ValueError("APC quantitative draw must be TRAIN only")
-                    quant_draws.append(
-                        (
-                            row,
-                            _apply_apc_condition(row, ctrl_i, ctrl_c),
-                            fc,
-                            pkey,
-                        )
+                    ctrl_row = _apply_apc_condition(
+                        row,
+                        ctrl_i,
+                        ctrl_c,
+                        components=q_extra.get("control_components"),
                     )
+                    quant_draws.append((row, ctrl_row, fc, pkey, q_extra))
         return selectivity_draws, yield_draws, quant_draws
 
 
@@ -710,7 +724,8 @@ def flatten_apc_contrast_rows(selectivity_draws, yield_draws, quant_draws=()) ->
     for pert_row, ref_row, _ in yield_draws:
         flat_rows.append(pert_row)
         flat_rows.append(ref_row)
-    for trt_row, ctrl_row, _, _ in quant_draws:
+    for q_item in quant_draws:
+        trt_row, ctrl_row = q_item[0], q_item[1]
         flat_rows.append(trt_row)
         flat_rows.append(ctrl_row)
     return flat_rows
@@ -791,33 +806,82 @@ def apc_contrast_loss(
 
     if quant_draws and quant_weight > 0:
         q_reg_losses = []
-        by_plex: dict[str, list[tuple[torch.Tensor, float]]] = defaultdict(list)
+        q_reg_weights = []
+        by_plex: dict[str, list[tuple[torch.Tensor, float, str, str, float]]] = defaultdict(list)
         cursor = yld_split
-        for _, _, fc, plex_id in quant_draws:
+        for q_item in quant_draws:
+            fc = float(q_item[2])
+            plex_id = str(q_item[3])
+            q_extra = q_item[4] if len(q_item) >= 5 and isinstance(q_item[4], dict) else {}
+            cal_mode = str(q_extra.get("calibration_mode") or "absolute")
+            censor = str(q_extra.get("fc_censor_status") or "exact")
+            item_w = max(0.0, float(q_extra.get("weight", 1.0)))
             delta_logit = outputs[cursor].value - outputs[cursor + 1].value
             cursor += 2
-            clamped_fc = max(-4.0, min(4.0, float(fc)))
-            target_t = delta_logit.new_tensor(quant_scale * clamped_fc)
-            q_reg_losses.append(F.smooth_l1_loss(delta_logit, target_t, beta=0.35))
-            by_plex[plex_id].append((delta_logit, float(fc)))
-        q_term = torch.stack(q_reg_losses).mean()
-        rank_losses = []
-        if quant_rank_weight > 0:
-            for items in by_plex.values():
-                for i in range(len(items)):
-                    for j in range(i + 1, len(items)):
-                        d_i, fc_i = items[i]
-                        d_j, fc_j = items[j]
-                        if abs(fc_i - fc_j) < 0.5:
-                            continue
-                        sgn = 1.0 if fc_i > fc_j else -1.0
-                        rank_losses.append(F.softplus(0.15 - sgn * (d_i - d_j), beta=4.0))
-        if rank_losses:
-            q_rank = torch.stack(rank_losses).mean()
-            parts["apc_quant_rank_loss"] = float(q_rank.detach())
-            q_term = q_term + quant_rank_weight * q_rank
-        parts["apc_quant_loss"] = float(q_term.detach())
-        total = quant_weight * q_term if total is None else total + quant_weight * q_term
+            by_plex[plex_id].append((delta_logit, fc, cal_mode, censor, item_w))
+
+        for items in by_plex.values():
+            # For uncalibrated relative LFQ/DIA-LFQ plexes, mean-center exact rows within the
+            # plex so arbitrary MS injection/normalization offsets never distort total yield,
+            # while 100% of sequence/length/allele selectivity flows cleanly.
+            rel_exact = [
+                (d, max(-4.0, min(4.0, fc)))
+                for d, fc, cm, cs, _ in items
+                if cs == "exact" and cm in ("lfq_relative", "dia_lfq_relative")
+            ]
+            rel_mean_d = (
+                torch.stack([d for d, _ in rel_exact]).mean() if len(rel_exact) >= 2 else None
+            )
+            rel_mean_fc = (
+                sum(fc for _, fc in rel_exact) / len(rel_exact) if len(rel_exact) >= 2 else None
+            )
+            for delta_logit, fc, cal_mode, censor, item_w in items:
+                if item_w <= 0.0:
+                    continue
+                clamped_fc = max(-4.0, min(4.0, fc))
+                if censor == "right_censored_gain":
+                    # Peptide undetected in control, strongly detected in perturbed arm (e.g. TEIPP
+                    # or ERAP1-KO gain): hinge penalizes only if predicted gain is too small.
+                    target_t = delta_logit.new_tensor(quant_scale * clamped_fc)
+                    loss_i = F.relu(target_t - delta_logit)
+                elif censor == "left_censored_loss":
+                    # Peptide detected in control, lost in perturbed arm (TAP/TAPBP/B2M KO):
+                    # hinge penalizes only if predicted drop is not sufficiently negative.
+                    target_t = delta_logit.new_tensor(quant_scale * clamped_fc)
+                    loss_i = F.relu(delta_logit - target_t)
+                elif (
+                    cal_mode in ("lfq_relative", "dia_lfq_relative")
+                    and rel_mean_d is not None
+                    and rel_mean_fc is not None
+                ):
+                    centered_d = delta_logit - rel_mean_d
+                    centered_t = delta_logit.new_tensor(quant_scale * (clamped_fc - rel_mean_fc))
+                    loss_i = F.smooth_l1_loss(centered_d, centered_t, beta=0.35)
+                else:
+                    target_t = delta_logit.new_tensor(quant_scale * clamped_fc)
+                    loss_i = F.smooth_l1_loss(delta_logit, target_t, beta=0.35)
+                q_reg_losses.append(item_w * loss_i)
+                q_reg_weights.append(item_w)
+
+        if q_reg_losses:
+            q_term = torch.stack(q_reg_losses).sum() / max(1e-6, sum(q_reg_weights))
+            rank_losses = []
+            if quant_rank_weight > 0:
+                for items in by_plex.values():
+                    for i in range(len(items)):
+                        for j in range(i + 1, len(items)):
+                            d_i, fc_i = items[i][0], items[i][1]
+                            d_j, fc_j = items[j][0], items[j][1]
+                            if abs(fc_i - fc_j) < 0.5:
+                                continue
+                            sgn = 1.0 if fc_i > fc_j else -1.0
+                            rank_losses.append(F.softplus(0.15 - sgn * (d_i - d_j), beta=4.0))
+            if rank_losses:
+                q_rank = torch.stack(rank_losses).mean()
+                parts["apc_quant_rank_loss"] = float(q_rank.detach())
+                q_term = q_term + quant_rank_weight * q_rank
+            parts["apc_quant_loss"] = float(q_term.detach())
+            total = quant_weight * q_term if total is None else total + quant_weight * q_term
 
     return total, parts
 
