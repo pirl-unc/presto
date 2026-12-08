@@ -12,21 +12,24 @@ calibration, censoring, perturbation-mode, and bulk-proteomics adjustment metada
      ligands) and an explicit B2M-KO non-specific IP-background contaminant guard.
   2. `sanz_bravo_2018b_erap2_oe` (PMID 29769354, PXD007679):
      Quantitative **ERAP2 overexpression** (`PF-ERAP2` vs. ERAP2-negative `PF-GFP` control
-     on `HLA-A*29:02`) — explicitly encoded as `transfection:ERAP2` + `Component("present")`
+     on `HLA-A*29:02`) — explicitly encoded as `transfection:ERAP2` + `Component("intact")`
      vs. `Component("lost")` (NOT mislabeled as a KO), `calibration_mode="lfq_relative"`.
   3. `stopfer_2020_hipmhc_tmt` (PMID 32488085, hitlist `quantitative_ms.parquet`):
      Absolute **hipMHC-calibrated TMT** `IFNG` vs. `DMSO` and `palbociclib` vs. `DMSO` across
      `SK-MEL-5`, `SK-MEL-2`, `SK-MEL-28`, and `IPC-298` (`calibration_mode="hipmhc_absolute"`),
      preserving true absolute surface-yield elevation alongside within-plex selectivity.
 
-Every peptide is strictly filtered against `excluded_ms_and_protected_il_keys.txt.gz`
-(I/L-normalized validation + sealed test exclusion; `test_accessed = False`).
+Every peptide is strictly screened against the canonical Class I validation + sealed test
+embargo (`ClassSeparatedProtectedIndex`: exact + 8-mer + equal-length Hamming-1,
+`test_accessed = False`) and/or an explicit `excluded_il_keys` file.
 """
 
 from __future__ import annotations
 
 import argparse
 from collections import Counter
+from collections.abc import Callable
+from functools import lru_cache
 import gzip
 import hashlib
 import json
@@ -301,6 +304,7 @@ def build_shapiro_2025_hap1_contrasts(
     resolver: FastGrooveResolver,
     *,
     excluded_il_keys: set[str] | None = None,
+    is_protected: Callable[[str], bool] | None = None,
     proteome: dict[str, str] | None = None,
     hap1_alleles: tuple[str, ...] = ("HLA-A*02:01", "HLA-B*40:01", "HLA-C*03:04"),
     min_censor_reps: int = 2,
@@ -315,24 +319,41 @@ def build_shapiro_2025_hap1_contrasts(
     if not mhc_tuple:
         raise RuntimeError(f"Failed to resolve HAP1 alleles: {hap1_alleles}")
 
+    pf = pq.ParquetFile(quant_ms_parquet)
+    avail_cols = set(pf.schema_arrow.names)
+    read_cols = [
+        "condition_id",
+        "measured_pool",
+        "peptide",
+        "parent_protein_raw",
+        "quantitative_value",
+        "value_status",
+        "biological_replicate",
+    ]
+    for opt_col in ("quantity_scale", "quantity_kind"):
+        if opt_col in avail_cols:
+            read_cols.append(opt_col)
     df = pq.read_table(
         quant_ms_parquet,
         filters=[("dataset_id", "=", "shapiro_2025_hap1")],
-        columns=[
-            "condition_id",
-            "measured_pool",
-            "peptide",
-            "parent_protein_raw",
-            "quantitative_value",
-            "value_status",
-            "biological_replicate",
-        ],
+        columns=read_cols,
     ).to_pandas()
 
     # 1. Build bulk-proteomics protein log2(KO / WT) map per (acc, condition_id)
-    bulk = df[
-        (df["measured_pool"] == "matched_bulk_proteomics") & (df["value_status"] == "observed")
-    ]
+    # Strictly filter to one consistent scale (`normalized` + `lfq_intensity`) when present,
+    # never pooling `lfq_intensity` (~1e8) with `relative_abundance` (~0.3)!
+    bulk_mask = (df["measured_pool"] == "matched_bulk_proteomics") & (
+        df["value_status"] == "observed"
+    )
+    if "quantity_scale" in df.columns and "quantity_kind" in df.columns:
+        lfq_mask = (
+            bulk_mask
+            & (df["quantity_scale"] == "normalized")
+            & (df["quantity_kind"] == "lfq_intensity")
+        )
+        if bool(lfq_mask.any()):
+            bulk_mask = lfq_mask
+    bulk = df[bulk_mask]
     bulk_acc_list = [extract_uniprot_accessions(x) for x in bulk["parent_protein_raw"]]
     bulk_valid_mask = [len(a) > 0 for a in bulk_acc_list]
     bulk = bulk.loc[bulk_valid_mask].copy()
@@ -372,7 +393,7 @@ def build_shapiro_2025_hap1_contrasts(
             stats["dropped_invalid_pep"] += 1
             keep_rows.append(False)
             continue
-        if il_norm(p_s) in excl:
+        if il_norm(p_s) in excl or (is_protected is not None and is_protected(p_s)):
             stats["dropped_val_test_leak"] += 1
             keep_rows.append(False)
             continue
@@ -528,6 +549,7 @@ def build_sanz_bravo_2018b_erap2_oe_contrasts(
     resolver: FastGrooveResolver,
     *,
     excluded_il_keys: set[str] | None = None,
+    is_protected: Callable[[str], bool] | None = None,
     proteome: dict[str, str] | None = None,
     min_censor_reps: int = 2,
     censored_fc_magnitude: float = 3.0,
@@ -566,7 +588,7 @@ def build_sanz_bravo_2018b_erap2_oe_contrasts(
         if not is_valid_class1_peptide(pep):
             stats["dropped_invalid_pep"] += 1
             continue
-        if il_norm(pep) in excl:
+        if il_norm(pep) in excl or (is_protected is not None and is_protected(pep)):
             stats["dropped_val_test_leak"] += 1
             continue
         neg_vals = [float(rec[c]) for c in neg_cols if pd.notna(rec.get(c)) and float(rec[c]) > 0]
@@ -681,6 +703,7 @@ def build_stopfer_2020_hipmhc_contrasts(
     *,
     cell_line_alleles: dict[str, tuple[str, ...]] | None = None,
     excluded_il_keys: set[str] | None = None,
+    is_protected: Callable[[str], bool] | None = None,
     proteome: dict[str, str] | None = None,
     source_name: str = "hitlist_quant_apc_v1",
 ) -> tuple[list[Observation], dict[str, Any]]:
@@ -716,22 +739,39 @@ def build_stopfer_2020_hipmhc_contrasts(
     }
     mhc_by_line = {ln: resolve_mhc_tuple(als, resolver) for ln, als in default_alleles.items()}
 
+    pf = pq.ParquetFile(quant_ms_parquet)
+    avail_cols = set(pf.schema_arrow.names)
+    read_cols = [
+        "condition_id",
+        "control_condition_id",
+        "peptide",
+        "quantitative_value",
+        "value_status",
+        "parent_protein_raw",
+    ]
+    for opt_col in ("quantity_scale", "quantity_kind"):
+        if opt_col in avail_cols:
+            read_cols.append(opt_col)
     df = pq.read_table(
         quant_ms_parquet,
         filters=[("dataset_id", "=", "stopfer_2020_hipmhc_tmt")],
-        columns=[
-            "condition_id",
-            "control_condition_id",
-            "peptide",
-            "quantitative_value",
-            "value_status",
-            "parent_protein_raw",
-        ],
+        columns=read_cols,
     ).to_pandas()
-    obs_df = df[df["value_status"] == "observed"].copy()
+    obs_mask = df["value_status"] == "observed"
+    if "quantity_scale" in df.columns and "quantity_kind" in df.columns:
+        norm_mask = (
+            obs_mask
+            & (df["quantity_scale"] == "normalized")
+            & (df["quantity_kind"] == "tmt_intensity")
+        )
+        if bool(norm_mask.any()):
+            obs_mask = norm_mask
+    obs_df = df[obs_mask].copy()
     obs_df["pep_clean"] = obs_df["peptide"].str.strip().str.upper()
 
     stats: Counter[str] = Counter()
+    pep_to_raw_prot = obs_df.groupby("pep_clean")["parent_protein_raw"].first().to_dict()
+    pep_accs = {p: extract_uniprot_accessions(raw) for p, raw in pep_to_raw_prot.items()}
     agg = obs_df.groupby(["condition_id", "pep_clean"])["quantitative_value"].median()
 
     observations: list[Observation] = []
@@ -755,7 +795,7 @@ def build_stopfer_2020_hipmhc_contrasts(
             if not is_valid_class1_peptide(pep):
                 stats["dropped_invalid_pep"] += 1
                 continue
-            if il_norm(pep) in excl:
+            if il_norm(pep) in excl or (is_protected is not None and is_protected(pep)):
                 stats["dropped_val_test_leak"] += 1
                 continue
             tv, cv = float(trt_s[pep]), float(ctrl_s[pep])
@@ -763,7 +803,7 @@ def build_stopfer_2020_hipmhc_contrasts(
                 continue
             lfc = math.log2(tv / cv)
             lfcs.append(lfc)
-            src_n, src_c, n_term, c_term = lookup_flanks(pep, [], prot_idx)
+            src_n, src_c, n_term, c_term = lookup_flanks(pep, pep_accs.get(pep, []), prot_idx)
             if mode == "cytokine":
                 ctx = Context(
                     source_n=src_n,
@@ -835,11 +875,26 @@ def build_all_quantitative_apc_contrasts(
     quant_ms_parquet: str | Path,
     sanz_bravo_peptides_txt: str | Path | None = None,
     excluded_il_keys_path: str | Path | None = None,
+    embargo_dir: str | Path | None = None,
+    panels_dir: str | Path | None = None,
+    split_v2_dir: str | Path | None = None,
     proteome_parquet: str | Path | None = None,
     source_name: str = "hitlist_quant_apc_v1",
 ) -> dict[str, Any]:
     """Build combined leak-free v2 ZSTD Parquet shard + audit receipt."""
     excl = load_excluded_il_keys(excluded_il_keys_path)
+    prot_meta: dict[str, Any] | None = None
+    is_protected: Callable[[str], bool] | None = None
+    if embargo_dir is not None and panels_dir is not None:
+        from .corpus_builder import _load_protected
+
+        (protected_idx, prot_meta), _ = _load_protected(
+            Path(embargo_dir),
+            Path(panels_dir),
+            Path(split_v2_dir) if split_v2_dir is not None else None,
+        )
+        is_protected = lru_cache(200000)(lambda pep: bool(protected_idx.is_protected(pep, "I")))
+
     prot = load_proteome_index(proteome_parquet)
     resolver = FastGrooveResolver()
 
@@ -851,6 +906,7 @@ def build_all_quantitative_apc_contrasts(
             quant_ms_parquet,
             resolver,
             excluded_il_keys=excl,
+            is_protected=is_protected,
             proteome=prot,
             source_name=source_name,
         )
@@ -861,6 +917,7 @@ def build_all_quantitative_apc_contrasts(
             quant_ms_parquet,
             resolver,
             excluded_il_keys=excl,
+            is_protected=is_protected,
             proteome=prot,
             source_name=source_name,
         )
@@ -872,6 +929,7 @@ def build_all_quantitative_apc_contrasts(
             sanz_bravo_peptides_txt,
             resolver,
             excluded_il_keys=excl,
+            is_protected=is_protected,
             proteome=prot,
             source_name=source_name,
         )
@@ -892,6 +950,7 @@ def build_all_quantitative_apc_contrasts(
         "source_name": source_name,
         "total_observations": len(all_obs),
         "excluded_il_keys_loaded": len(excl),
+        "protected_index": prot_meta,
         "proteome_proteins_loaded": len(prot),
         "test_accessed": False,
         "parquet_write_stats": write_stats,
@@ -915,6 +974,9 @@ def main() -> None:
         default=Path.home() / ".hitlist/sanz_bravo_2018b_erap2_29769354/peptides.txt",
     )
     ap.add_argument("--excluded-il-keys", type=Path, default=None)
+    ap.add_argument("--embargo-dir", type=Path, default=None)
+    ap.add_argument("--panels-dir", type=Path, default=None)
+    ap.add_argument("--split-v2-dir", type=Path, default=None)
     ap.add_argument("--proteome-parquet", type=Path, default=None)
     ap.add_argument("--out-parquet", type=Path, required=True)
     args = ap.parse_args()
@@ -924,6 +986,9 @@ def main() -> None:
         quant_ms_parquet=args.quant_ms_parquet,
         sanz_bravo_peptides_txt=args.sanz_bravo_peptides_txt,
         excluded_il_keys_path=args.excluded_il_keys,
+        embargo_dir=args.embargo_dir,
+        panels_dir=args.panels_dir,
+        split_v2_dir=args.split_v2_dir,
         proteome_parquet=args.proteome_parquet,
     )
     print(json.dumps(rec, indent=2, sort_keys=True))

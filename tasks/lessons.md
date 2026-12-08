@@ -1,5 +1,10 @@
 # Lessons
 
+## 2026-12-08
+
+- **Never stack heavy local Python builds and multi-worker `pytest-xdist` suites on this 32 GB Mac:** `hitlist`'s local bundle rebuild (`35.75 GB` peak footprint) + concurrent `vaxrank` (`-n auto` = 10 workers), `varcode` (`-n 4`, up to `3.9 GB` RSS/worker), `topiary`, `oncoref`, and `presto` drove `29.7 GB` swap and DoS'd the machine. On this laptop, treat `PER_WORKER_GB` as `>= 3.0 GB` (not `1.5 GB`), cap xdist workers conservatively (`-n 2` to `-n 4`, never `-n auto`), never launch a second overlapping `pytest` while one is already running in the background, and check `vm_stat` / `sysctl vm.swapusage` before running heavy local data builds.
+- **Never pass `excluded_ms_and_protected_il_keys.txt.gz` as a positive-training filter:** that file contains the union of ALL 1.98M training MS peptides + protected VAL/TEST peptides (meant for negative decoy exclusion only). Positive-observation builders (like `data/quantitative_processing_ingestion.py`) must screen against `ClassSeparatedProtectedIndex` via `corpus_builder._load_protected()` (VAL panels + sealed TEST `split_manifest.json`, `test_accessed=False`).
+
 ## 2026-12-07
 
 - **Prefer Google Colab (`runplz colab`) when possible** for GPU validation ablations and training runs (`ColabConfig(auth="oauth2", on_finish="stop")`, staging parquets/checkpoints from `presto-checkpoints` Modal Volume via `MODAL_TOKEN_*`), reserving Modal `H100!` for runs that specifically require 80GB H100 VRAM/speed or multi-arm parallelism.

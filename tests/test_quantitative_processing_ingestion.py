@@ -516,3 +516,115 @@ def test_sanz_bravo_erap2_oe_and_end_to_end_parquet_pool_roundtrip(tmp_path):
     assert trt_row.context.components["ERAP2"] == Component("intact")
     assert ctrl_row.context.components["ERAP2"] == Component("lost")
     assert q_extra["calibration_mode"] == "lfq_relative"
+
+    # Verify is_protected callback blocks Hamming-1 / 8-mer embargoed peptides cleanly
+    obs_filt, rec_filt = build_sanz_bravo_2018b_erap2_oe_contrasts(
+        sb_path,
+        _StubResolver(),
+        is_protected=lambda pep: pep == "RLLQHLIGY",
+    )
+    assert [o.peptide for o in obs_filt] == ["ALLQHLIGY"]
+    assert rec_filt["counts"]["dropped_val_test_leak"] == 1
+
+
+def test_shapiro_bulk_does_not_mix_lfq_and_relative_scales(tmp_path):
+    """Mixing `relative/abundance` (~0.3) and `normalized/lfq_intensity` (~1e8) must never occur."""
+    df = pd.DataFrame(
+        [
+            # Normalized LFQ bulk: P11111 unchanged (1e8 -> 1e8 => 0.0 log2FC)
+            (
+                "shapiro_2025_hap1",
+                "hap1_wildtype",
+                "matched_bulk_proteomics",
+                "DUMMY",
+                "sp|P11111|PROT1_HUMAN",
+                1e8,
+                "observed",
+                1,
+                "normalized",
+                "lfq_intensity",
+            ),
+            (
+                "shapiro_2025_hap1",
+                "hap1_b2m_ko",
+                "matched_bulk_proteomics",
+                "DUMMY",
+                "sp|P11111|PROT1_HUMAN",
+                1e8,
+                "observed",
+                1,
+                "normalized",
+                "lfq_intensity",
+            ),
+            # Distractor relative_abundance rows in WT only (shifts median to 0.3 if pooled)
+            (
+                "shapiro_2025_hap1",
+                "hap1_wildtype",
+                "matched_bulk_proteomics",
+                "DUMMY",
+                "sp|P11111|PROT1_HUMAN",
+                0.3,
+                "observed",
+                2,
+                "relative",
+                "abundance",
+            ),
+            (
+                "shapiro_2025_hap1",
+                "hap1_wildtype",
+                "matched_bulk_proteomics",
+                "DUMMY",
+                "sp|P11111|PROT1_HUMAN",
+                0.3,
+                "observed",
+                3,
+                "relative",
+                "abundance",
+            ),
+            # Elution peptide collapsing 4x in B2M KO (-2.0 raw)
+            (
+                "shapiro_2025_hap1",
+                "hap1_wildtype",
+                "hla_class_i_elution",
+                "KLMNPQRST",
+                "sp|P11111|PROT1_HUMAN",
+                400.0,
+                "observed",
+                1,
+                "normalized",
+                "intensity",
+            ),
+            (
+                "shapiro_2025_hap1",
+                "hap1_b2m_ko",
+                "hla_class_i_elution",
+                "KLMNPQRST",
+                "sp|P11111|PROT1_HUMAN",
+                100.0,
+                "observed",
+                1,
+                "normalized",
+                "intensity",
+            ),
+        ],
+        columns=[
+            "dataset_id",
+            "condition_id",
+            "measured_pool",
+            "peptide",
+            "parent_protein_raw",
+            "quantitative_value",
+            "value_status",
+            "biological_replicate",
+            "quantity_scale",
+            "quantity_kind",
+        ],
+    )
+    pq_path = tmp_path / "qms_scales.parquet"
+    pq.write_table(pa.Table.from_pandas(df, preserve_index=False), pq_path)
+
+    obs, _ = build_shapiro_2025_hap1_contrasts(pq_path, _StubResolver())
+    assert len(obs) == 1
+    qm = obs[0].provenance["apc_quantitative_contrast"]
+    assert qm["bulk_prot_log2_fc"] == pytest.approx(0.0, abs=1e-4)
+    assert qm["target_log2_fc"] == pytest.approx(-2.0, abs=1e-4)
