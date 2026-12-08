@@ -422,6 +422,7 @@ def train_step(
     pre_apc_flat_rows: Sequence[Observation] | None = None,
     pre_swap_rows: Sequence[Observation] | None = None,
     pre_diff_rows: Sequence[Observation] | None = None,
+    micro_batch_max_rows: int | None = None,
 ) -> dict[str, Any]:
     """One measured vote per row/bag; identity replay is a separate mean CE."""
     if type(model) is not ModularPresto:
@@ -523,6 +524,15 @@ def train_step(
     n_diff = len(diff_rows)
     n_id = len(id_rows)
 
+    loss_parts: dict[str, Any] = {}
+    deferred_loss_parts: dict[str, torch.Tensor] = {}
+
+    def _record_part(name: str, val: Any) -> None:
+        if isinstance(val, torch.Tensor):
+            deferred_loss_parts[name] = val.detach().float().reshape(())
+        else:
+            loss_parts[name] = val
+
     prev_tcr_drop = float(getattr(model, "_tcell_tcr_drop_prob", 0.0))
     prev_fast_diag = bool(getattr(model, "_fast_train_diagnostics", False))
     prev_need_pmhc_res = bool(getattr(model, "_need_pmhc_residual_diag", False))
@@ -538,364 +548,725 @@ def train_step(
                 full_diag_ids.add(id(r))
     if state_contrast is not None:
         full_diag_ids.update(id(r) for r in eff_rows)
-    model._tcell_tcr_drop_prob = float(tcell_tcr_drop_prob)
-    model._fast_train_diagnostics = True
-    model._need_pmhc_residual_diag = bool(elution_pmhc_residual_l2_weight > 0)
-    model._full_diag_row_ids = full_diag_ids
-    try:
-        with feature_inputs(model), amp_ctx:
-            all_outputs = model(combined_rows)
-    finally:
-        model._tcell_tcr_drop_prob = prev_tcr_drop
-        model._fast_train_diagnostics = prev_fast_diag
-        model._need_pmhc_residual_diag = prev_need_pmhc_res
-        model._full_diag_row_ids = prev_full_diag_ids
 
-    cur = 0
-    outputs = all_outputs[cur : cur + n_main]
-    cur += n_main
-    pair_outputs = all_outputs[cur : cur + n_pair]
-    cur += n_pair
-    apc_outputs = all_outputs[cur : cur + n_apc]
-    cur += n_apc
-    swap_outputs = all_outputs[cur : cur + n_swap]
-    cur += n_swap
-    diff_outputs = all_outputs[cur : cur + n_diff]
-    cur += n_diff
-    id_outputs = all_outputs[cur : cur + n_id]
-
-    loss, counts = batch_loss(
-        model,
-        rows,
-        outputs,
-        scales,
-        normalization=normalization,
-        endpoint_weights=endpoint_weights,
+    use_microbatch = (
+        micro_batch_max_rows is not None
+        and int(micro_batch_max_rows) > 0
+        and n_main > int(micro_batch_max_rows)
+        and normalization == "observation_mean"
+        and ranking is None
+        and state_contrast is None
+        and processing_bulk_decorr_weight == 0
     )
-    loss_parts: dict[str, Any] = {}
-    deferred_loss_parts: dict[str, torch.Tensor] = {}
 
-    def _record_part(name: str, val: Any) -> None:
-        if isinstance(val, torch.Tensor):
-            deferred_loss_parts[name] = val.detach().float().reshape(())
-        else:
-            loss_parts[name] = val
+    if use_microbatch:
+        mb_cap = int(micro_batch_max_rows)  # type: ignore[arg-type]
+        n_chunks = math.ceil(n_main / mb_cap)
+        chunk_size = math.ceil(n_main / n_chunks)
+        eff_chunks = [eff_rows[i : i + chunk_size] for i in range(0, n_main, chunk_size)]
+        orig_chunks = [rows[i : i + chunk_size] for i in range(0, n_main, chunk_size)]
+        chunk_obs_counts = [
+            sum(1 for r in ch if r.value is not None or r.endpoint == "identity")
+            for ch in orig_chunks
+        ]
+        total_obs_count = max(1, sum(chunk_obs_counts))
+        total_elut_count = max(1, sum(1 for r in rows if r.endpoint == "elution_observation"))
+        total_tcell_count = max(1, sum(1 for r in rows if r.endpoint == "tcell_response"))
+        counts_counter: Counter[str] = Counter()
+        loss_accum = torch.zeros((), device=model.device, dtype=torch.float32)
+        primary_accum = torch.zeros((), device=model.device, dtype=torch.float32)
+        res_l2_accum = torch.zeros((), device=model.device, dtype=torch.float32)
+        ms_l2_accum = torch.zeros((), device=model.device, dtype=torch.float32)
+        delta_l2_accum = torch.zeros((), device=model.device, dtype=torch.float32)
+        tcr_l2_accum = torch.zeros((), device=model.device, dtype=torch.float32)
+        tb_l2_accum = torch.zeros((), device=model.device, dtype=torch.float32)
+        saw_res_l2 = saw_ms_l2 = saw_delta_l2 = saw_tcr_l2 = saw_tb_l2 = False
+        has_grad = False
+        is_cuda_step = model.device.type == "cuda"
 
-    _record_part("primary", loss)
-    if processing_pairs:
-        paired_loss = pair_loss(
-            pair_outputs,
-            logit_weight=processing_pair_logit_weight,
-            selection_weight=processing_pair_selection_weight,
-            margin=processing_pair_margin,
-        )
-        loss = loss + processing_pair_weight * paired_loss
-        loss_parts["processing_pairs"] = len(processing_pairs)
-        _record_part("processing_pair_loss", paired_loss)
-        loss_parts["processing_pair_weight"] = processing_pair_weight
-        if processing_pair_logit_weight:
-            loss_parts["processing_pair_logit_weight"] = processing_pair_logit_weight
-        if processing_pair_selection_weight:
-            loss_parts["processing_pair_selection_weight"] = processing_pair_selection_weight
-        if processing_pair_margin:
-            loss_parts["processing_pair_margin"] = processing_pair_margin
-    if apc_flat_rows:
-        apc_term, apc_parts = apc_contrast_loss(
-            model,
-            sel_draws,
-            yld_draws,
-            quant_draws=quant_draws,
-            yield_weight=apc_contrast_options.get("yield_weight", 0.5),
-            margin=apc_contrast_options.get("margin", 0.25),
-            quant_weight=apc_contrast_options.get("quant_weight", 0.5),
-            quant_rank_weight=apc_contrast_options.get("quant_rank_weight", 0.5),
-            quant_scale=apc_contrast_options.get("quant_scale", 0.40),
-            precomputed_outputs=apc_outputs,
-            defer_sync=True,
-        )
-        if apc_term is not None:
-            loss = loss + apc_contrast_options["weight"] * apc_term.float()
-            _record_part("apc_contrast_loss", apc_term)
-            for _k, _v in apc_parts.items():
-                _record_part(_k, _v)
-    if bio_prior_anchor_weight > 0 and getattr(model, "apm_state", None) is not None:
-        with feature_inputs(model), amp_ctx:
-            bio_term, bio_parts = biological_prior_anchor_loss(model, rows, defer_sync=True)
-        if bio_term is not None:
-            loss = loss + float(bio_prior_anchor_weight) * bio_term.float()
-            for _k, _v in bio_parts.items():
-                _record_part(_k, _v)
-    if swap_rows:
-        swap_term, swap_parts = allele_swap_loss(
-            model,
-            allele_swap_groups,
-            temperature=allele_swap_temperature,
-            precomputed_outputs=swap_outputs,
-            defer_sync=True,
-        )
-        if swap_term is not None:
-            loss = loss + float(allele_swap_weight) * swap_term.float()
-            for _k, _v in swap_parts.items():
-                _record_part(_k, _v)
-    if diff_rows:
-        diff_term, diff_parts = allele_diff_loss(
-            model,
-            allele_diff_pairs,
-            scales,
-            beta=allele_diff_beta,
-            precomputed_outputs=diff_outputs,
-            defer_sync=True,
-        )
-        if diff_term is not None:
-            loss = loss + float(allele_diff_weight) * diff_term.float()
-            for _k, _v in diff_parts.items():
-                _record_part(_k, _v)
-    if tcell_ranking_weight > 0:
-        tc_rank, tc_pairs = tcell_ranking_loss(rows, outputs)
-        if tc_rank is not None:
-            loss = loss + float(tcell_ranking_weight) * tc_rank.float()
-            _record_part("tcell_ranking_loss", tc_rank)
-            loss_parts["tcell_ranking_pairs"] = tc_pairs
-    if tcr_raw_l2_weight > 0:
-        raw_tcr_terms = []
-        for row, output in zip(rows, outputs, strict=True):
-            if row.endpoint != "tcell_response":
-                continue
-            for cand in output.diagnostics.get("candidates", ()):
-                for reg in cand.get("registers", ()):
-                    tt = reg.get("tcell_terms")
-                    if tt and "tcr_raw_propensity" in tt:
-                        raw_tcr_terms.append(tt["tcr_raw_propensity"].float().pow(2))
-        if raw_tcr_terms:
-            tcr_raw_l2 = torch.stack(raw_tcr_terms).mean()
-            loss = loss + float(tcr_raw_l2_weight) * tcr_raw_l2
-            _record_part("tcr_raw_l2", tcr_raw_l2)
-    if (
-        tcell_track_bias_l2_weight > 0
-        and getattr(model, "tcell_staged_head", None) is not None
-        and any(row.endpoint == "tcell_response" for row in rows)
-    ):
-        tb_l2 = model.tcell_staged_head.track_bias_l2().float()
-        loss = loss + float(tcell_track_bias_l2_weight) * tb_l2
-        _record_part("tcell_track_bias_l2", tb_l2)
-    tcell_binary_preds, tcell_binary_tgts, tcell_ordinal, swapped_logits = [], [], [], []
-    include_tcell_ord = bool(getattr(model.config, "tcell_ordinal_loss_weight", 1.0) != 0)
-    for row, output in zip(rows, outputs, strict=True):
-        if row.endpoint != "tcell_response" or row.value is None:
-            continue
-        if include_tcell_ord and row.tcell_intensity is not None:
-            with torch.no_grad():
-                parts = observation_loss_parts(
-                    output, row, scales, include_ordinal=include_tcell_ord
-                )
-                tcell_binary_preds.append(parts["primary"])
-                if "conditional_ordinal" in parts:
-                    tcell_ordinal.append(parts["conditional_ordinal"])
-        else:
-            tcell_binary_preds.append(output.value.detach())
-            tcell_binary_tgts.append(float(observation_target(row)))
-        if (
-            tcell_coreceptor_swap_prob
-            and row.value == 1
-            and row.tcell_track is not None
-            and len(row.mhc) == 1
-            and row.mhc[0].class_override is None
-            and row.context.coreceptor_override is None
-        ):
-            cls = row.mhc[0].mhc_class
-            observed = row.context.coreceptor
-            swapped = {("I", "CD8"): "CD4", ("II", "CD4"): "CD8"}.get((cls, observed))
-            if swapped and torch.rand(()).item() < tcell_coreceptor_swap_prob:
-                swapped_logits.append(
-                    model.tcell_staged_head.swapped_coreceptor_logit(
-                        output.value, cls, observed, swapped
+        model._tcell_tcr_drop_prob = float(tcell_tcr_drop_prob)
+        model._fast_train_diagnostics = True
+        model._need_pmhc_residual_diag = bool(elution_pmhc_residual_l2_weight > 0)
+        model._full_diag_row_ids = full_diag_ids
+        try:
+            with feature_inputs(model):
+                for ch_eff, ch_orig, ch_n in zip(
+                    eff_chunks, orig_chunks, chunk_obs_counts, strict=True
+                ):
+                    if ch_n <= 0:
+                        continue
+                    w_k = float(ch_n) / float(total_obs_count)
+                    ch_elut_n = sum(1 for r in ch_orig if r.endpoint == "elution_observation")
+                    ch_tc_n = sum(1 for r in ch_orig if r.endpoint == "tcell_response")
+                    w_elut = float(ch_elut_n) / float(total_elut_count)
+                    w_tc = float(ch_tc_n) / float(total_tcell_count)
+                    with amp_ctx:
+                        ch_out = model(ch_eff)
+                    ch_primary, ch_counts = batch_loss(
+                        model,
+                        ch_orig,
+                        ch_out,
+                        scales,
+                        normalization=normalization,
+                        endpoint_weights=endpoint_weights,
                     )
-                )
-    if tcell_coreceptor_swap_prob:
-        loss_parts["tcell_coreceptor_synthetic_n"] = len(swapped_logits)
-        if swapped_logits:
-            # BCE(target=0), scaled per measured assay row so the draw probability
-            # controls the strength of the auxiliary signal even in small batches.
-            swap_loss = F.softplus(torch.stack(swapped_logits)).sum() / len(rows)
-            loss = loss + swap_loss
-            _record_part("tcell_coreceptor_synthetic_loss", swap_loss)
-    if tcell_binary_preds:
-        with torch.no_grad():
-            if len(tcell_binary_tgts) == len(tcell_binary_preds):
-                tb_p = torch.stack(tcell_binary_preds, dim=0)
-                tb_t = tb_p.new_tensor(tcell_binary_tgts)
-                _record_part("tcell_binary", F.binary_cross_entropy_with_logits(tb_p, tb_t))
-            else:
-                # Mixed ordinal + non-ordinal rows: recompute cleanly in batch
-                tb_losses = [
-                    observation_loss_parts(output, row, scales, include_ordinal=False)["primary"]
-                    for row, output in zip(rows, outputs, strict=True)
-                    if row.endpoint == "tcell_response" and row.value is not None
-                ]
-                _record_part("tcell_binary", torch.stack(tb_losses).mean())
-    if tcell_ordinal:
-        _record_part("tcell_conditional_ordinal", torch.stack(tcell_ordinal).mean())
-        loss_parts["tcell_ordinal_weight"] = model.config.tcell_ordinal_loss_weight
-    if ranking is not None:
-        pairwise, pairs = ranking_loss(
+                    counts_counter.update(ch_counts)
+                    weighted_ch = w_k * ch_primary.float()
+                    primary_accum = primary_accum + w_k * ch_primary.detach().float()
+                    if tcell_ranking_weight > 0 and ch_tc_n > 0:
+                        tc_rank, _ = tcell_ranking_loss(ch_orig, ch_out)
+                        if tc_rank is not None:
+                            weighted_ch = (
+                                weighted_ch + w_tc * float(tcell_ranking_weight) * tc_rank.float()
+                            )
+                    if tcr_raw_l2_weight > 0 and ch_tc_n > 0:
+                        raw_tcr_terms = [
+                            reg["tcell_terms"]["tcr_raw_propensity"].float().pow(2)
+                            for row_t, out_t in zip(ch_orig, ch_out, strict=True)
+                            if row_t.endpoint == "tcell_response"
+                            for cand in out_t.diagnostics.get("candidates", ())
+                            for reg in cand.get("registers", ())
+                            if reg.get("tcell_terms") and "tcr_raw_propensity" in reg["tcell_terms"]
+                        ]
+                        if raw_tcr_terms:
+                            tcr_l2 = torch.stack(raw_tcr_terms).mean()
+                            weighted_ch = weighted_ch + w_tc * float(tcr_raw_l2_weight) * tcr_l2
+                            tcr_l2_accum = tcr_l2_accum + w_tc * tcr_l2.detach()
+                            saw_tcr_l2 = True
+                    if (
+                        tcell_track_bias_l2_weight > 0
+                        and getattr(model, "tcell_staged_head", None) is not None
+                        and ch_tc_n > 0
+                    ):
+                        tb_l2 = model.tcell_staged_head.track_bias_l2().float()
+                        weighted_ch = weighted_ch + w_tc * float(tcell_track_bias_l2_weight) * tb_l2
+                        tb_l2_accum = tb_l2_accum + w_tc * tb_l2.detach()
+                        saw_tb_l2 = True
+                    if tcell_coreceptor_swap_prob and ch_tc_n > 0:
+                        swapped_logits = []
+                        for row_t, out_t in zip(ch_orig, ch_out, strict=True):
+                            if (
+                                row_t.endpoint == "tcell_response"
+                                and row_t.value == 1
+                                and row_t.tcell_track is not None
+                                and len(row_t.mhc) == 1
+                                and row_t.mhc[0].class_override is None
+                                and row_t.context.coreceptor_override is None
+                            ):
+                                cls_t = row_t.mhc[0].mhc_class
+                                obs_c = row_t.context.coreceptor
+                                sw_c = {("I", "CD8"): "CD4", ("II", "CD4"): "CD8"}.get(
+                                    (cls_t, obs_c)
+                                )
+                                if sw_c and torch.rand(()).item() < tcell_coreceptor_swap_prob:
+                                    swapped_logits.append(
+                                        model.tcell_staged_head.swapped_coreceptor_logit(
+                                            out_t.value, cls_t, obs_c, sw_c
+                                        )
+                                    )
+                        if swapped_logits:
+                            weighted_ch = weighted_ch + (
+                                F.softplus(torch.stack(swapped_logits)).sum() / len(rows)
+                            )
+                    fast_elut_aux = getattr(model, "_last_fast_elution_aux", None)
+                    fast_elut_rids = (
+                        fast_elut_aux["row_ids"] if fast_elut_aux is not None else frozenset()
+                    )
+                    if elution_pmhc_residual_l2_weight > 0 and ch_elut_n > 0:
+                        res_chunks: list[torch.Tensor] = []
+                        if (
+                            fast_elut_aux is not None
+                            and fast_elut_aux.get("pmhc_residual") is not None
+                        ):
+                            res_chunks.append(fast_elut_aux["pmhc_residual"].float().pow(2))
+                        res_terms = [
+                            reg["elution_terms"]["pmhc_residual"].float().pow(2)
+                            for row_e, out_e in zip(ch_orig, ch_out, strict=True)
+                            if row_e.endpoint == "elution_observation"
+                            and id(row_e) not in fast_elut_rids
+                            for cand in out_e.diagnostics.get("candidates", ())
+                            for reg in cand.get("registers", ())
+                            if reg.get("elution_terms") and "pmhc_residual" in reg["elution_terms"]
+                        ]
+                        if res_terms:
+                            res_chunks.append(torch.stack(res_terms))
+                        if res_chunks:
+                            res_l2 = (
+                                res_chunks[0]
+                                if len(res_chunks) == 1
+                                else torch.cat(res_chunks, dim=0)
+                            ).mean()
+                            weighted_ch = (
+                                weighted_ch
+                                + w_elut * float(elution_pmhc_residual_l2_weight) * res_l2
+                            )
+                            res_l2_accum = res_l2_accum + w_elut * res_l2.detach()
+                            saw_res_l2 = True
+                    if ms_response_elution_l2_weight > 0 and ch_elut_n > 0:
+                        ms_chunks: list[torch.Tensor] = []
+                        if (
+                            fast_elut_aux is not None
+                            and fast_elut_aux.get("ms_response") is not None
+                        ):
+                            ms_chunks.append(fast_elut_aux["ms_response"].float().pow(2))
+                        ms_terms = [
+                            out_e.components["ms_response"].float().pow(2)
+                            for row_e, out_e in zip(ch_orig, ch_out, strict=True)
+                            if row_e.endpoint == "elution_observation"
+                            and id(row_e) not in fast_elut_rids
+                            and "ms_response" in out_e.components
+                        ]
+                        if ms_terms:
+                            ms_chunks.append(torch.stack(ms_terms))
+                        if ms_chunks:
+                            ms_l2 = (
+                                ms_chunks[0] if len(ms_chunks) == 1 else torch.cat(ms_chunks, dim=0)
+                            ).mean()
+                            weighted_ch = (
+                                weighted_ch + w_elut * float(ms_response_elution_l2_weight) * ms_l2
+                            )
+                            ms_l2_accum = ms_l2_accum + w_elut * ms_l2.detach()
+                            saw_ms_l2 = True
+                    if ms_elution_delta_l2_weight > 0 and ch_elut_n > 0:
+                        delta_chunks: list[torch.Tensor] = []
+                        if (
+                            fast_elut_aux is not None
+                            and fast_elut_aux.get("ms_elution_delta") is not None
+                        ):
+                            delta_chunks.append(fast_elut_aux["ms_elution_delta"].float().pow(2))
+                        delta_terms = [
+                            out_e.diagnostics["ms_elution_delta"].float().pow(2)
+                            for row_e, out_e in zip(ch_orig, ch_out, strict=True)
+                            if row_e.endpoint == "elution_observation"
+                            and id(row_e) not in fast_elut_rids
+                            and "ms_elution_delta" in out_e.diagnostics
+                        ]
+                        if delta_terms:
+                            delta_chunks.append(torch.stack(delta_terms))
+                        if delta_chunks:
+                            delta_l2 = (
+                                delta_chunks[0]
+                                if len(delta_chunks) == 1
+                                else torch.cat(delta_chunks, dim=0)
+                            ).mean()
+                            weighted_ch = (
+                                weighted_ch + w_elut * float(ms_elution_delta_l2_weight) * delta_l2
+                            )
+                            delta_l2_accum = delta_l2_accum + w_elut * delta_l2.detach()
+                            saw_delta_l2 = True
+                    if crystal_register_loss_weight > 0:
+                        reg_ce_terms = []
+                        reg_scale = (
+                            math.log(10.0)
+                            if getattr(model.config, "register_pooling_mode", "normalized")
+                            == "thermodynamic"
+                            else 1.0
+                        )
+                        for row_cr, out_cr in zip(ch_orig, ch_out, strict=True):
+                            cr_meta = row_cr.provenance.get("crystal_register")
+                            if not isinstance(cr_meta, dict) or "core_start" not in cr_meta:
+                                continue
+                            target_start = int(cr_meta["core_start"])
+                            cands_diag = out_cr.diagnostics.get("candidates") or ()
+                            if not cands_diag:
+                                continue
+                            regs = cands_diag[0].get("registers") or ()
+                            if not regs:
+                                continue
+                            reg0 = regs[0]
+                            starts = reg0.get("starts") or ()
+                            cand_scores = reg0.get("candidate_scores")
+                            direction = int(reg0.get("direction", 1))
+                            if cand_scores is None or len(starts) < 2 or target_start not in starts:
+                                continue
+                            t_idx = starts.index(target_start)
+                            log_probs = F.log_softmax(
+                                direction * cand_scores.float() * reg_scale, dim=0
+                            )
+                            reg_ce_terms.append(-log_probs[t_idx])
+                        if reg_ce_terms:
+                            weighted_ch = weighted_ch + (
+                                w_k
+                                * float(crystal_register_loss_weight)
+                                * torch.stack(reg_ce_terms).mean()
+                            )
+                    if weighted_ch.requires_grad:
+                        has_grad = True
+                        if not is_cuda_step and not torch.isfinite(weighted_ch):
+                            raise ValueError("nonfinite training loss")
+                        weighted_ch.backward()
+                    loss_accum = loss_accum + weighted_ch.detach()
+                    del ch_out, weighted_ch
+
+                # Auxiliary contrast & bio-prior pass (compact ~24-56 rows)
+                aux_rows = [*pair_rows, *apc_flat_rows, *swap_rows, *diff_rows, *id_rows]
+                aux_loss_terms: list[torch.Tensor] = []
+                if aux_rows:
+                    with amp_ctx:
+                        aux_outputs = model(aux_rows)
+                    acur = 0
+                    pair_outputs = aux_outputs[acur : acur + n_pair]
+                    acur += n_pair
+                    apc_outputs = aux_outputs[acur : acur + n_apc]
+                    acur += n_apc
+                    swap_outputs = aux_outputs[acur : acur + n_swap]
+                    acur += n_swap
+                    diff_outputs = aux_outputs[acur : acur + n_diff]
+                    acur += n_diff
+                    id_outputs = aux_outputs[acur : acur + n_id]
+                    if processing_pairs:
+                        paired_loss = pair_loss(
+                            pair_outputs,
+                            logit_weight=processing_pair_logit_weight,
+                            selection_weight=processing_pair_selection_weight,
+                            margin=processing_pair_margin,
+                        )
+                        aux_loss_terms.append(processing_pair_weight * paired_loss.float())
+                        loss_parts["processing_pairs"] = len(processing_pairs)
+                        _record_part("processing_pair_loss", paired_loss)
+                        loss_parts["processing_pair_weight"] = processing_pair_weight
+                    if apc_flat_rows and apc_contrast_options is not None:
+                        apc_term, apc_parts = apc_contrast_loss(
+                            model,
+                            sel_draws,
+                            yld_draws,
+                            quant_draws=quant_draws,
+                            yield_weight=apc_contrast_options.get("yield_weight", 0.5),
+                            margin=apc_contrast_options.get("margin", 0.25),
+                            quant_weight=apc_contrast_options.get("quant_weight", 0.5),
+                            quant_rank_weight=apc_contrast_options.get("quant_rank_weight", 0.5),
+                            quant_scale=apc_contrast_options.get("quant_scale", 0.40),
+                            precomputed_outputs=apc_outputs,
+                            defer_sync=True,
+                        )
+                        if apc_term is not None:
+                            aux_loss_terms.append(apc_contrast_options["weight"] * apc_term.float())
+                            _record_part("apc_contrast_loss", apc_term)
+                            for _k, _v in apc_parts.items():
+                                _record_part(_k, _v)
+                    if swap_rows:
+                        swap_term, swap_parts = allele_swap_loss(
+                            model,
+                            allele_swap_groups,
+                            temperature=allele_swap_temperature,
+                            precomputed_outputs=swap_outputs,
+                            defer_sync=True,
+                        )
+                        if swap_term is not None:
+                            aux_loss_terms.append(float(allele_swap_weight) * swap_term.float())
+                            for _k, _v in swap_parts.items():
+                                _record_part(_k, _v)
+                    if diff_rows:
+                        diff_term, diff_parts = allele_diff_loss(
+                            model,
+                            allele_diff_pairs,
+                            scales,
+                            beta=allele_diff_beta,
+                            precomputed_outputs=diff_outputs,
+                            defer_sync=True,
+                        )
+                        if diff_term is not None:
+                            aux_loss_terms.append(float(allele_diff_weight) * diff_term.float())
+                            for _k, _v in diff_parts.items():
+                                _record_part(_k, _v)
+                    if id_rows:
+                        identity_loss, identity_counts = batch_loss(
+                            model, identity_rows, id_outputs, scales
+                        )
+                        aux_loss_terms.append(identity_weight * identity_loss.float())
+                        _record_part("identity", identity_loss)
+                        counts_counter.update(identity_counts)
+                if bio_prior_anchor_weight > 0 and getattr(model, "apm_state", None) is not None:
+                    with amp_ctx:
+                        bio_term, bio_parts = biological_prior_anchor_loss(
+                            model, rows, defer_sync=True
+                        )
+                    if bio_term is not None:
+                        aux_loss_terms.append(float(bio_prior_anchor_weight) * bio_term.float())
+                        for _k, _v in bio_parts.items():
+                            _record_part(_k, _v)
+                if aux_loss_terms:
+                    aux_total = sum(aux_loss_terms[1:], aux_loss_terms[0])
+                    if aux_total.requires_grad:
+                        has_grad = True
+                        if not is_cuda_step and not torch.isfinite(aux_total):
+                            raise ValueError("nonfinite training loss")
+                        aux_total.backward()
+                    loss_accum = loss_accum + aux_total.detach()
+        finally:
+            model._tcell_tcr_drop_prob = prev_tcr_drop
+            model._fast_train_diagnostics = prev_fast_diag
+            model._need_pmhc_residual_diag = prev_need_pmhc_res
+            model._full_diag_row_ids = prev_full_diag_ids
+
+        if not has_grad:
+            raise ValueError("batch contains no trainable loss; frozen rows belong in evaluation")
+        counts = dict(counts_counter)
+        loss = loss_accum
+        _record_part("primary", primary_accum)
+        loss_parts["micro_batches"] = len(eff_chunks)
+        if saw_res_l2:
+            _record_part("pmhc_residual_l2", res_l2_accum)
+        if saw_ms_l2:
+            _record_part("ms_response_elution_l2", ms_l2_accum)
+        if saw_delta_l2:
+            _record_part("ms_elution_delta_l2", delta_l2_accum)
+        if saw_tcr_l2:
+            _record_part("tcr_raw_l2", tcr_l2_accum)
+        if saw_tb_l2:
+            _record_part("tcell_track_bias_l2", tb_l2_accum)
+    else:
+        model._tcell_tcr_drop_prob = float(tcell_tcr_drop_prob)
+        model._fast_train_diagnostics = True
+        model._need_pmhc_residual_diag = bool(elution_pmhc_residual_l2_weight > 0)
+        model._full_diag_row_ids = full_diag_ids
+        try:
+            with feature_inputs(model), amp_ctx:
+                all_outputs = model(combined_rows)
+        finally:
+            model._tcell_tcr_drop_prob = prev_tcr_drop
+            model._fast_train_diagnostics = prev_fast_diag
+            model._need_pmhc_residual_diag = prev_need_pmhc_res
+            model._full_diag_row_ids = prev_full_diag_ids
+
+        cur = 0
+        outputs = all_outputs[cur : cur + n_main]
+        cur += n_main
+        pair_outputs = all_outputs[cur : cur + n_pair]
+        cur += n_pair
+        apc_outputs = all_outputs[cur : cur + n_apc]
+        cur += n_apc
+        swap_outputs = all_outputs[cur : cur + n_swap]
+        cur += n_swap
+        diff_outputs = all_outputs[cur : cur + n_diff]
+        cur += n_diff
+        id_outputs = all_outputs[cur : cur + n_id]
+
+        loss, counts = batch_loss(
+            model,
             rows,
             outputs,
-            ranking["endpoints"],
-            grouping=ranking.get("grouping", "study"),
-            include_censored=bool(ranking.get("include_censored", False)),
+            scales,
+            normalization=normalization,
+            endpoint_weights=endpoint_weights,
         )
-        if pairwise is not None:
-            loss = loss + ranking["weight"] * pairwise
-            _record_part("ranking", pairwise)
-        loss_parts["ranking_pairs"] = pairs
-    if state_contrast is not None:
-        with feature_inputs(model):
-            contrast, contrast_rows = state_contrast_loss(model, rows)
-        if contrast is not None:
-            loss = loss + state_contrast["weight"] * contrast
-            _record_part("state_contrast", contrast)
-        loss_parts["state_contrast_rows"] = contrast_rows
-    fast_elut_aux = getattr(model, "_last_fast_elution_aux", None)
-    fast_elut_rids = fast_elut_aux["row_ids"] if fast_elut_aux is not None else frozenset()
-    if elution_pmhc_residual_l2_weight > 0:
-        res_chunks: list[torch.Tensor] = []
-        if fast_elut_aux is not None and fast_elut_aux.get("pmhc_residual") is not None:
-            res_chunks.append(fast_elut_aux["pmhc_residual"].float().pow(2))
-        res_terms = []
-        for row, output in zip(rows, outputs, strict=True):
-            if row.endpoint != "elution_observation" or id(row) in fast_elut_rids:
-                continue
-            for cand in output.diagnostics.get("candidates", ()):
-                for reg in cand.get("registers", ()):
-                    et = reg.get("elution_terms")
-                    if et and "pmhc_residual" in et:
-                        res_terms.append(et["pmhc_residual"].float().pow(2))
-        if res_terms:
-            res_chunks.append(torch.stack(res_terms))
-        if res_chunks:
-            res_all = res_chunks[0] if len(res_chunks) == 1 else torch.cat(res_chunks, dim=0)
-            res_l2 = res_all.mean()
-            loss = loss + float(elution_pmhc_residual_l2_weight) * res_l2
-            _record_part("pmhc_residual_l2", res_l2)
-    if ms_response_elution_l2_weight > 0:
-        ms_chunks: list[torch.Tensor] = []
-        if fast_elut_aux is not None and fast_elut_aux.get("ms_response") is not None:
-            ms_chunks.append(fast_elut_aux["ms_response"].float().pow(2))
-        ms_terms = [
-            output.components["ms_response"].float().pow(2)
-            for row, output in zip(rows, outputs, strict=True)
-            if row.endpoint == "elution_observation"
-            and id(row) not in fast_elut_rids
-            and "ms_response" in output.components
-        ]
-        if ms_terms:
-            ms_chunks.append(torch.stack(ms_terms))
-        if ms_chunks:
-            ms_all = ms_chunks[0] if len(ms_chunks) == 1 else torch.cat(ms_chunks, dim=0)
-            ms_l2 = ms_all.mean()
-            loss = loss + float(ms_response_elution_l2_weight) * ms_l2
-            _record_part("ms_response_elution_l2", ms_l2)
-    if ms_elution_delta_l2_weight > 0:
-        delta_chunks: list[torch.Tensor] = []
-        if fast_elut_aux is not None and fast_elut_aux.get("ms_elution_delta") is not None:
-            delta_chunks.append(fast_elut_aux["ms_elution_delta"].float().pow(2))
-        delta_terms = [
-            output.diagnostics["ms_elution_delta"].float().pow(2)
-            for row, output in zip(rows, outputs, strict=True)
-            if row.endpoint == "elution_observation"
-            and id(row) not in fast_elut_rids
-            and "ms_elution_delta" in output.diagnostics
-        ]
-        if delta_terms:
-            delta_chunks.append(torch.stack(delta_terms))
-        if delta_chunks:
-            delta_all = (
-                delta_chunks[0] if len(delta_chunks) == 1 else torch.cat(delta_chunks, dim=0)
+        _record_part("primary", loss)
+        if processing_pairs:
+            paired_loss = pair_loss(
+                pair_outputs,
+                logit_weight=processing_pair_logit_weight,
+                selection_weight=processing_pair_selection_weight,
+                margin=processing_pair_margin,
             )
-            delta_l2 = delta_all.mean()
-            loss = loss + float(ms_elution_delta_l2_weight) * delta_l2
-            _record_part("ms_elution_delta_l2", delta_l2)
-    if processing_bulk_decorr_weight > 0 and hasattr(model, "bulk_processing_probe"):
-        bulk_items = [
-            (row, output.components["ms_response"].float().detach())
-            for row, output in zip(rows, outputs, strict=True)
-            if row.endpoint == "bulk_observation" and "ms_response" in output.components
-        ]
-        if len(bulk_items) >= 4:
-            bulk_rows = [row_b for row_b, _ in bulk_items]
-            ms_list = []
-            use_elut_delta = getattr(
-                model.config, "ms_elution_alkylation_delta", False
-            ) and hasattr(model, "ms_elution_alkylation")
-            with torch.no_grad():
-                for row_b, ms_b in bulk_items:
-                    if use_elut_delta:
-                        _, elut_d = model.ms_elution_alkylation(
-                            row_b.peptide,
-                            is_elution=True,
-                            device=ms_b.device,
-                            dtype=ms_b.dtype,
+            loss = loss + processing_pair_weight * paired_loss
+            loss_parts["processing_pairs"] = len(processing_pairs)
+            _record_part("processing_pair_loss", paired_loss)
+            loss_parts["processing_pair_weight"] = processing_pair_weight
+            if processing_pair_logit_weight:
+                loss_parts["processing_pair_logit_weight"] = processing_pair_logit_weight
+            if processing_pair_selection_weight:
+                loss_parts["processing_pair_selection_weight"] = processing_pair_selection_weight
+            if processing_pair_margin:
+                loss_parts["processing_pair_margin"] = processing_pair_margin
+        if apc_flat_rows:
+            apc_term, apc_parts = apc_contrast_loss(
+                model,
+                sel_draws,
+                yld_draws,
+                quant_draws=quant_draws,
+                yield_weight=apc_contrast_options.get("yield_weight", 0.5),
+                margin=apc_contrast_options.get("margin", 0.25),
+                quant_weight=apc_contrast_options.get("quant_weight", 0.5),
+                quant_rank_weight=apc_contrast_options.get("quant_rank_weight", 0.5),
+                quant_scale=apc_contrast_options.get("quant_scale", 0.40),
+                precomputed_outputs=apc_outputs,
+                defer_sync=True,
+            )
+            if apc_term is not None:
+                loss = loss + apc_contrast_options["weight"] * apc_term.float()
+                _record_part("apc_contrast_loss", apc_term)
+                for _k, _v in apc_parts.items():
+                    _record_part(_k, _v)
+        if bio_prior_anchor_weight > 0 and getattr(model, "apm_state", None) is not None:
+            with feature_inputs(model), amp_ctx:
+                bio_term, bio_parts = biological_prior_anchor_loss(model, rows, defer_sync=True)
+            if bio_term is not None:
+                loss = loss + float(bio_prior_anchor_weight) * bio_term.float()
+                for _k, _v in bio_parts.items():
+                    _record_part(_k, _v)
+        if swap_rows:
+            swap_term, swap_parts = allele_swap_loss(
+                model,
+                allele_swap_groups,
+                temperature=allele_swap_temperature,
+                precomputed_outputs=swap_outputs,
+                defer_sync=True,
+            )
+            if swap_term is not None:
+                loss = loss + float(allele_swap_weight) * swap_term.float()
+                for _k, _v in swap_parts.items():
+                    _record_part(_k, _v)
+        if diff_rows:
+            diff_term, diff_parts = allele_diff_loss(
+                model,
+                allele_diff_pairs,
+                scales,
+                beta=allele_diff_beta,
+                precomputed_outputs=diff_outputs,
+                defer_sync=True,
+            )
+            if diff_term is not None:
+                loss = loss + float(allele_diff_weight) * diff_term.float()
+                for _k, _v in diff_parts.items():
+                    _record_part(_k, _v)
+        if tcell_ranking_weight > 0:
+            tc_rank, tc_pairs = tcell_ranking_loss(rows, outputs)
+            if tc_rank is not None:
+                loss = loss + float(tcell_ranking_weight) * tc_rank.float()
+                _record_part("tcell_ranking_loss", tc_rank)
+                loss_parts["tcell_ranking_pairs"] = tc_pairs
+        if tcr_raw_l2_weight > 0:
+            raw_tcr_terms = []
+            for row, output in zip(rows, outputs, strict=True):
+                if row.endpoint != "tcell_response":
+                    continue
+                for cand in output.diagnostics.get("candidates", ()):
+                    for reg in cand.get("registers", ()):
+                        tt = reg.get("tcell_terms")
+                        if tt and "tcr_raw_propensity" in tt:
+                            raw_tcr_terms.append(tt["tcr_raw_propensity"].float().pow(2))
+            if raw_tcr_terms:
+                tcr_raw_l2 = torch.stack(raw_tcr_terms).mean()
+                loss = loss + float(tcr_raw_l2_weight) * tcr_raw_l2
+                _record_part("tcr_raw_l2", tcr_raw_l2)
+        if (
+            tcell_track_bias_l2_weight > 0
+            and getattr(model, "tcell_staged_head", None) is not None
+            and any(row.endpoint == "tcell_response" for row in rows)
+        ):
+            tb_l2 = model.tcell_staged_head.track_bias_l2().float()
+            loss = loss + float(tcell_track_bias_l2_weight) * tb_l2
+            _record_part("tcell_track_bias_l2", tb_l2)
+        tcell_binary_preds, tcell_binary_tgts, tcell_ordinal, swapped_logits = [], [], [], []
+        include_tcell_ord = bool(getattr(model.config, "tcell_ordinal_loss_weight", 1.0) != 0)
+        for row, output in zip(rows, outputs, strict=True):
+            if row.endpoint != "tcell_response" or row.value is None:
+                continue
+            if include_tcell_ord and row.tcell_intensity is not None:
+                with torch.no_grad():
+                    parts = observation_loss_parts(
+                        output, row, scales, include_ordinal=include_tcell_ord
+                    )
+                    tcell_binary_preds.append(parts["primary"])
+                    if "conditional_ordinal" in parts:
+                        tcell_ordinal.append(parts["conditional_ordinal"])
+            else:
+                tcell_binary_preds.append(output.value.detach())
+                tcell_binary_tgts.append(float(observation_target(row)))
+            if (
+                tcell_coreceptor_swap_prob
+                and row.value == 1
+                and row.tcell_track is not None
+                and len(row.mhc) == 1
+                and row.mhc[0].class_override is None
+                and row.context.coreceptor_override is None
+            ):
+                cls = row.mhc[0].mhc_class
+                observed = row.context.coreceptor
+                swapped = {("I", "CD8"): "CD4", ("II", "CD4"): "CD8"}.get((cls, observed))
+                if swapped and torch.rand(()).item() < tcell_coreceptor_swap_prob:
+                    swapped_logits.append(
+                        model.tcell_staged_head.swapped_coreceptor_logit(
+                            output.value, cls, observed, swapped
                         )
-                        ms_list.append(ms_b + elut_d.float().detach())
-                    else:
-                        ms_list.append(ms_b)
-            ms_vec = torch.stack(ms_list)
-            ms_norm = (ms_vec - ms_vec.mean()) / (ms_vec.std(unbiased=False) + 1e-6)
-            decorr_terms = []
-            for cls_b in model.config.mhc_classes:
-                p_vec = model.bulk_processing_probe(bulk_rows, cls_b).float()
-                p_std = p_vec.std(unbiased=False)
-                p_valid = (p_std > 1e-6).to(dtype=p_vec.dtype)
-                p_norm = (p_vec - p_vec.mean()) / (p_std + 1e-6)
-                decorr_terms.append(p_valid * (p_norm * ms_norm).mean().pow(2))
-            if decorr_terms:
-                decorr_loss = torch.stack(decorr_terms).mean()
-                loss = loss + float(processing_bulk_decorr_weight) * decorr_loss
-                _record_part("processing_bulk_decorr", decorr_loss)
-    if crystal_register_loss_weight > 0:
-        reg_ce_terms = []
-        reg_scale = (
-            math.log(10.0)
-            if getattr(model.config, "register_pooling_mode", "normalized") == "thermodynamic"
-            else 1.0
-        )
-        for row_cr, out_cr in zip(rows, outputs, strict=True):
-            cr_meta = row_cr.provenance.get("crystal_register")
-            if not isinstance(cr_meta, dict) or "core_start" not in cr_meta:
-                continue
-            target_start = int(cr_meta["core_start"])
-            cands_diag = out_cr.diagnostics.get("candidates") or ()
-            if not cands_diag:
-                continue
-            regs = cands_diag[0].get("registers") or ()
-            if not regs:
-                continue
-            reg0 = regs[0]
-            starts = reg0.get("starts") or ()
-            cand_scores = reg0.get("candidate_scores")
-            direction = int(reg0.get("direction", 1))
-            if cand_scores is None or len(starts) < 2 or target_start not in starts:
-                continue
-            t_idx = starts.index(target_start)
-            log_probs = F.log_softmax(direction * cand_scores.float() * reg_scale, dim=0)
-            reg_ce_terms.append(-log_probs[t_idx])
-        if reg_ce_terms:
-            reg_ce = torch.stack(reg_ce_terms).mean()
-            loss = loss + float(crystal_register_loss_weight) * reg_ce
-            _record_part("crystal_register_ce", reg_ce)
-            loss_parts["crystal_register_n"] = len(reg_ce_terms)
-    if id_rows:
-        identity_loss, identity_counts = batch_loss(model, identity_rows, id_outputs, scales)
-        loss = loss + identity_weight * identity_loss
-        _record_part("identity", identity_loss)
-        counts = dict(Counter(counts) + Counter(identity_counts))
-    loss = loss.float()
-    if not loss.requires_grad:
-        raise ValueError("batch contains no trainable loss; frozen rows belong in evaluation")
-    is_cuda_step = loss.device.type == "cuda"
-    if not is_cuda_step and not torch.isfinite(loss):
-        raise ValueError("nonfinite training loss")
-    loss.backward()
+                    )
+        if tcell_coreceptor_swap_prob:
+            loss_parts["tcell_coreceptor_synthetic_n"] = len(swapped_logits)
+            if swapped_logits:
+                # BCE(target=0), scaled per measured assay row so the draw probability
+                # controls the strength of the auxiliary signal even in small batches.
+                swap_loss = F.softplus(torch.stack(swapped_logits)).sum() / len(rows)
+                loss = loss + swap_loss
+                _record_part("tcell_coreceptor_synthetic_loss", swap_loss)
+        if tcell_binary_preds:
+            with torch.no_grad():
+                if len(tcell_binary_tgts) == len(tcell_binary_preds):
+                    tb_p = torch.stack(tcell_binary_preds, dim=0)
+                    tb_t = tb_p.new_tensor(tcell_binary_tgts)
+                    _record_part("tcell_binary", F.binary_cross_entropy_with_logits(tb_p, tb_t))
+                else:
+                    # Mixed ordinal + non-ordinal rows: recompute cleanly in batch
+                    tb_losses = [
+                        observation_loss_parts(output, row, scales, include_ordinal=False)[
+                            "primary"
+                        ]
+                        for row, output in zip(rows, outputs, strict=True)
+                        if row.endpoint == "tcell_response" and row.value is not None
+                    ]
+                    _record_part("tcell_binary", torch.stack(tb_losses).mean())
+        if tcell_ordinal:
+            _record_part("tcell_conditional_ordinal", torch.stack(tcell_ordinal).mean())
+            loss_parts["tcell_ordinal_weight"] = model.config.tcell_ordinal_loss_weight
+        if ranking is not None:
+            pairwise, pairs = ranking_loss(
+                rows,
+                outputs,
+                ranking["endpoints"],
+                grouping=ranking.get("grouping", "study"),
+                include_censored=bool(ranking.get("include_censored", False)),
+            )
+            if pairwise is not None:
+                loss = loss + ranking["weight"] * pairwise
+                _record_part("ranking", pairwise)
+            loss_parts["ranking_pairs"] = pairs
+        if state_contrast is not None:
+            with feature_inputs(model):
+                contrast, contrast_rows = state_contrast_loss(model, rows)
+            if contrast is not None:
+                loss = loss + state_contrast["weight"] * contrast
+                _record_part("state_contrast", contrast)
+            loss_parts["state_contrast_rows"] = contrast_rows
+        fast_elut_aux = getattr(model, "_last_fast_elution_aux", None)
+        fast_elut_rids = fast_elut_aux["row_ids"] if fast_elut_aux is not None else frozenset()
+        if elution_pmhc_residual_l2_weight > 0:
+            res_chunks: list[torch.Tensor] = []
+            if fast_elut_aux is not None and fast_elut_aux.get("pmhc_residual") is not None:
+                res_chunks.append(fast_elut_aux["pmhc_residual"].float().pow(2))
+            res_terms = []
+            for row, output in zip(rows, outputs, strict=True):
+                if row.endpoint != "elution_observation" or id(row) in fast_elut_rids:
+                    continue
+                for cand in output.diagnostics.get("candidates", ()):
+                    for reg in cand.get("registers", ()):
+                        et = reg.get("elution_terms")
+                        if et and "pmhc_residual" in et:
+                            res_terms.append(et["pmhc_residual"].float().pow(2))
+            if res_terms:
+                res_chunks.append(torch.stack(res_terms))
+            if res_chunks:
+                res_all = res_chunks[0] if len(res_chunks) == 1 else torch.cat(res_chunks, dim=0)
+                res_l2 = res_all.mean()
+                loss = loss + float(elution_pmhc_residual_l2_weight) * res_l2
+                _record_part("pmhc_residual_l2", res_l2)
+        if ms_response_elution_l2_weight > 0:
+            ms_chunks: list[torch.Tensor] = []
+            if fast_elut_aux is not None and fast_elut_aux.get("ms_response") is not None:
+                ms_chunks.append(fast_elut_aux["ms_response"].float().pow(2))
+            ms_terms = [
+                output.components["ms_response"].float().pow(2)
+                for row, output in zip(rows, outputs, strict=True)
+                if row.endpoint == "elution_observation"
+                and id(row) not in fast_elut_rids
+                and "ms_response" in output.components
+            ]
+            if ms_terms:
+                ms_chunks.append(torch.stack(ms_terms))
+            if ms_chunks:
+                ms_all = ms_chunks[0] if len(ms_chunks) == 1 else torch.cat(ms_chunks, dim=0)
+                ms_l2 = ms_all.mean()
+                loss = loss + float(ms_response_elution_l2_weight) * ms_l2
+                _record_part("ms_response_elution_l2", ms_l2)
+        if ms_elution_delta_l2_weight > 0:
+            delta_chunks: list[torch.Tensor] = []
+            if fast_elut_aux is not None and fast_elut_aux.get("ms_elution_delta") is not None:
+                delta_chunks.append(fast_elut_aux["ms_elution_delta"].float().pow(2))
+            delta_terms = [
+                output.diagnostics["ms_elution_delta"].float().pow(2)
+                for row, output in zip(rows, outputs, strict=True)
+                if row.endpoint == "elution_observation"
+                and id(row) not in fast_elut_rids
+                and "ms_elution_delta" in output.diagnostics
+            ]
+            if delta_terms:
+                delta_chunks.append(torch.stack(delta_terms))
+            if delta_chunks:
+                delta_all = (
+                    delta_chunks[0] if len(delta_chunks) == 1 else torch.cat(delta_chunks, dim=0)
+                )
+                delta_l2 = delta_all.mean()
+                loss = loss + float(ms_elution_delta_l2_weight) * delta_l2
+                _record_part("ms_elution_delta_l2", delta_l2)
+        if processing_bulk_decorr_weight > 0 and hasattr(model, "bulk_processing_probe"):
+            bulk_items = [
+                (row, output.components["ms_response"].float().detach())
+                for row, output in zip(rows, outputs, strict=True)
+                if row.endpoint == "bulk_observation" and "ms_response" in output.components
+            ]
+            if len(bulk_items) >= 4:
+                bulk_rows = [row_b for row_b, _ in bulk_items]
+                ms_list = []
+                use_elut_delta = getattr(
+                    model.config, "ms_elution_alkylation_delta", False
+                ) and hasattr(model, "ms_elution_alkylation")
+                with torch.no_grad():
+                    for row_b, ms_b in bulk_items:
+                        if use_elut_delta:
+                            _, elut_d = model.ms_elution_alkylation(
+                                row_b.peptide,
+                                is_elution=True,
+                                device=ms_b.device,
+                                dtype=ms_b.dtype,
+                            )
+                            ms_list.append(ms_b + elut_d.float().detach())
+                        else:
+                            ms_list.append(ms_b)
+                ms_vec = torch.stack(ms_list)
+                ms_norm = (ms_vec - ms_vec.mean()) / (ms_vec.std(unbiased=False) + 1e-6)
+                decorr_terms = []
+                for cls_b in model.config.mhc_classes:
+                    p_vec = model.bulk_processing_probe(bulk_rows, cls_b).float()
+                    p_std = p_vec.std(unbiased=False)
+                    p_valid = (p_std > 1e-6).to(dtype=p_vec.dtype)
+                    p_norm = (p_vec - p_vec.mean()) / (p_std + 1e-6)
+                    decorr_terms.append(p_valid * (p_norm * ms_norm).mean().pow(2))
+                if decorr_terms:
+                    decorr_loss = torch.stack(decorr_terms).mean()
+                    loss = loss + float(processing_bulk_decorr_weight) * decorr_loss
+                    _record_part("processing_bulk_decorr", decorr_loss)
+        if crystal_register_loss_weight > 0:
+            reg_ce_terms = []
+            reg_scale = (
+                math.log(10.0)
+                if getattr(model.config, "register_pooling_mode", "normalized") == "thermodynamic"
+                else 1.0
+            )
+            for row_cr, out_cr in zip(rows, outputs, strict=True):
+                cr_meta = row_cr.provenance.get("crystal_register")
+                if not isinstance(cr_meta, dict) or "core_start" not in cr_meta:
+                    continue
+                target_start = int(cr_meta["core_start"])
+                cands_diag = out_cr.diagnostics.get("candidates") or ()
+                if not cands_diag:
+                    continue
+                regs = cands_diag[0].get("registers") or ()
+                if not regs:
+                    continue
+                reg0 = regs[0]
+                starts = reg0.get("starts") or ()
+                cand_scores = reg0.get("candidate_scores")
+                direction = int(reg0.get("direction", 1))
+                if cand_scores is None or len(starts) < 2 or target_start not in starts:
+                    continue
+                t_idx = starts.index(target_start)
+                log_probs = F.log_softmax(direction * cand_scores.float() * reg_scale, dim=0)
+                reg_ce_terms.append(-log_probs[t_idx])
+            if reg_ce_terms:
+                reg_ce = torch.stack(reg_ce_terms).mean()
+                loss = loss + float(crystal_register_loss_weight) * reg_ce
+                _record_part("crystal_register_ce", reg_ce)
+                loss_parts["crystal_register_n"] = len(reg_ce_terms)
+        if id_rows:
+            identity_loss, identity_counts = batch_loss(model, identity_rows, id_outputs, scales)
+            loss = loss + identity_weight * identity_loss
+            _record_part("identity", identity_loss)
+            counts = dict(Counter(counts) + Counter(identity_counts))
+        loss = loss.float()
+        if not loss.requires_grad:
+            raise ValueError("batch contains no trainable loss; frozen rows belong in evaluation")
+        is_cuda_step = loss.device.type == "cuda"
+        if not is_cuda_step and not torch.isfinite(loss):
+            raise ValueError("nonfinite training loss")
+        loss.backward()
     named_params = list(model.named_parameters())
     coverage: dict[str, dict[str, Any]] = {}
     grad_names: list[str] = []

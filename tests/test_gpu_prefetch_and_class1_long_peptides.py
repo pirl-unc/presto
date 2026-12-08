@@ -294,3 +294,94 @@ def test_prefetch_row_ids_fastpath_and_deferred_sync_with_apc_and_cneg():
     # Also verify prepack_batch_cpu directly produces identical encode buckets to fallback
     direct = prepack_batch_cpu(combined, config=model.config, pin_memory=False)
     assert [bn for bn, _ in direct.encode_buckets] == [bn for bn, _ in prepared.encode_buckets]
+
+
+def test_microbatch_gradient_accumulation_matches_full_batch_exactly():
+    """Verify microbatch gradient accumulation matches full-batch loss & parameter updates."""
+    import copy
+
+    torch.manual_seed(99)
+    mhc = _mhc_i()
+    model_full = _v50_small_model(class1_overhang=True)
+    for mod in model_full.modules():
+        if isinstance(mod, torch.nn.Dropout):
+            mod.p = 0.0
+    scales = {
+        ep: TargetScale(2.0, 1.0, 100)
+        for ep in model_full.config.endpoints
+        if not endpoint_spec(ep).binary
+    }
+    model_full.biophysics_core.set_target_scales(scales)
+    model_mb = copy.deepcopy(model_full)
+
+    rows = [
+        Observation(
+            observation_id=f"r_ic_{i}",
+            source="iedb",
+            endpoint="ic50",
+            peptide=f"SIINFEK{aa}",
+            mhc=(mhc,),
+            value=50.0 + 100.0 * i,
+            unit="nM",
+            qualifier="=",
+            split="train",
+        )
+        for i, aa in enumerate("ACDEF")
+    ] + [
+        Observation(
+            observation_id=f"r_el_{i}",
+            source="ms",
+            endpoint="elution_observation",
+            peptide=f"GILGFVF{aa}L",
+            mhc=(mhc,),
+            value=1.0 if i % 2 == 0 else 0.0,
+            unit="binary",
+            qualifier="=",
+            split="train",
+            context=Context(source_n="MKTLL", source_c="GAAVL"),
+        )
+        for i, aa in enumerate("GHIKL")
+    ]
+
+    pert = rows[-2]
+    ref = rows[-1]
+    apc_contrasts = ((), [(pert, ref, 1.0)], ())
+    apc_opts = {"weight": 0.15, "yield_weight": 0.5, "margin": 0.25}
+
+    opt_full = torch.optim.AdamW(model_full.parameters(), lr=1e-3)
+    opt_mb = torch.optim.AdamW(model_mb.parameters(), lr=1e-3)
+
+    step_full = train_step(
+        model_full,
+        opt_full,
+        rows,
+        scales,
+        apc_contrasts=apc_contrasts,
+        apc_contrast_options=apc_opts,
+        ms_response_elution_l2_weight=0.05,
+        grad_clip_norm=1.0,
+        track_coverage=True,
+        micro_batch_max_rows=None,
+    )
+    step_mb = train_step(
+        model_mb,
+        opt_mb,
+        rows,
+        scales,
+        apc_contrasts=apc_contrasts,
+        apc_contrast_options=apc_opts,
+        ms_response_elution_l2_weight=0.05,
+        grad_clip_norm=1.0,
+        track_coverage=True,
+        micro_batch_max_rows=3,
+    )
+
+    assert step_mb["loss_parts"]["micro_batches"] == 4
+    assert abs(step_full["loss"] - step_mb["loss"]) < 1e-4
+    assert abs(step_full["grad_norm"] - step_mb["grad_norm"]) < 1e-3
+    assert step_full["counts"] == step_mb["counts"]
+    for (n1, p1), (n2, p2) in zip(
+        model_full.named_parameters(), model_mb.named_parameters(), strict=True
+    ):
+        assert n1 == n2
+        assert torch.allclose(p1.detach(), p2.detach(), atol=1e-4), f"param mismatch on {n1}"

@@ -1193,11 +1193,49 @@ def run_v50_phase12_suite(
                     flush=True,
                 )
 
+        resume_arm = False
+        if resume_skip_done and _vol_file_exists(f"{vol_arm_prefix}/resume.pt"):
+            try:
+                res_p = _fetch_one(f"{vol_arm_prefix}/resume.pt", f"resume/{arm_name}/resume.pt")
+                res_hdr = torch.load(res_p, map_location="cpu", weights_only=True)
+                res_steps = int((res_hdr.get("state") or {}).get("steps", 0))
+                if res_steps > 0:
+                    shutil.copy2(res_p, raw_out / "resume.pt")
+                    for aux_fn in ("telemetry.jsonl", "val_trajectory.jsonl", "history.json"):
+                        if _vol_file_exists(f"{vol_arm_prefix}/{aux_fn}"):
+                            aux_p = _fetch_one(
+                                f"{vol_arm_prefix}/{aux_fn}", f"resume/{arm_name}/{aux_fn}"
+                            )
+                            shutil.copy2(aux_p, raw_out / aux_fn)
+                    if val_traj_path.is_file():
+                        for line in val_traj_path.read_text(encoding="utf-8").splitlines():
+                            if line.strip():
+                                with contextlib.suppress(Exception):
+                                    evaluated_steps.add(int(json.loads(line)["step"]))
+                    resume_arm = True
+                    print(
+                        f"[v50-p12:{arm_name}] Resuming from saved Modal Volume resume.pt "
+                        f"at step={res_steps}/{steps}!",
+                        flush=True,
+                    )
+            except Exception as exc:
+                print(
+                    f"[v50-p12:{arm_name}] Ignoring unreadable remote resume.pt ({exc}); "
+                    "starting fresh.",
+                    flush=True,
+                )
+
         t_fit = time.monotonic()
         if torch.cuda.is_available():
             torch.cuda.reset_peak_memory_stats()
         try:
-            summary = fit_index(index, raw_out, device=device, on_checkpoint=_on_checkpoint)
+            summary = fit_index(
+                index,
+                raw_out,
+                device=device,
+                resume=resume_arm,
+                on_checkpoint=_on_checkpoint,
+            )
         except Exception:
             import traceback
 

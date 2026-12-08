@@ -1525,6 +1525,22 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
         order = state["order"]
         epoch_exposures = Counter(state["epoch_exposures"])
         is_cuda_dev = str(device).startswith("cuda") and torch.cuda.is_available()
+        auto_micro_max_rows: int | None = None
+        if is_cuda_dev:
+            _env_mb = os.environ.get("PRESTO_MICRO_BATCH_MAX_ROWS", "").strip()
+            if _env_mb:
+                auto_micro_max_rows = max(32, int(_env_mb))
+            else:
+                _total_vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024**3)
+                # Empirically ~36 MB worst-case peak VRAM/expanded row (Class II 25-mer spikes);
+                # reserve 5 GB for model + AdamW + CUDA context and budget 78% of remaining VRAM.
+                _safe_vram_gb = max(4.0, (_total_vram_gb - 5.0) * 0.78)
+                auto_micro_max_rows = max(64, (int(_safe_vram_gb / 0.036) // 32) * 32)
+            logging.info(
+                "vram-budget: total_vram=%.2fGB -> auto_micro_max_rows=%d",
+                torch.cuda.get_device_properties(device).total_memory / (1024**3),
+                auto_micro_max_rows,
+            )
         use_prefetch = (
             not replay_indices and len(order) - state["position"] >= training["batch_size"] * 2
         )
@@ -1864,64 +1880,87 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
                 )
                 if ev_gpu_start is not None:
                     ev_gpu_start.record()
-                with prepared_batch_context(model, prepared_batch):
-                    step = train_step(
-                        model,
-                        optimizer,
-                        step_rows,
-                        scales,
-                        identity_rows=identity_rows,
-                        identity_weight=training["identity_weight"],
-                        pre_dropped_flanks=pre_dropped_flanks,
-                        pre_apc_flat_rows=pre_apc_flat_rows,
-                        pre_swap_rows=pre_swap_rows,
-                        pre_diff_rows=pre_diff_rows,
-                        **({"track_coverage": False} if not track_cov else {}),
-                        **(
-                            {
-                                "processing_pairs": processing_pairs,
-                                "processing_pair_weight": pair_options["weight"],
-                                "processing_pair_logit_weight": pair_options.get(
-                                    "logit_weight", 0.0
-                                ),
-                                "processing_pair_selection_weight": pair_options.get(
-                                    "selection_weight", 0.0
-                                ),
-                                "processing_pair_margin": pair_options.get("margin", 0.0),
-                            }
-                            if pair_pool is not None
-                            else {}
-                        ),
-                        **(
-                            {
-                                "apc_contrasts": apc_contrasts,
-                                "apc_contrast_options": apc_options,
-                            }
-                            if apc_pool is not None
-                            else {}
-                        ),
-                        **(
-                            {
-                                "allele_swap_groups": allele_swap_groups,
-                                "allele_swap_weight": float(allele_swap_options["weight"]),
-                                "allele_swap_temperature": float(
-                                    allele_swap_options.get("temperature", 0.5)
-                                ),
-                            }
-                            if allele_swap_pool is not None
-                            else {}
-                        ),
-                        **(
-                            {
-                                "allele_diff_pairs": allele_diff_pairs,
-                                "allele_diff_weight": float(allele_diff_options["weight"]),
-                                "allele_diff_beta": float(allele_diff_options.get("beta", 0.5)),
-                            }
-                            if allele_diff_pool is not None
-                            else {}
-                        ),
-                        **extra_step_options,
-                    )
+                step_kwargs = {
+                    "identity_rows": identity_rows,
+                    "identity_weight": training["identity_weight"],
+                    "pre_dropped_flanks": pre_dropped_flanks,
+                    "pre_apc_flat_rows": pre_apc_flat_rows,
+                    "pre_swap_rows": pre_swap_rows,
+                    "pre_diff_rows": pre_diff_rows,
+                    **({"track_coverage": False} if not track_cov else {}),
+                    **(
+                        {
+                            "processing_pairs": processing_pairs,
+                            "processing_pair_weight": pair_options["weight"],
+                            "processing_pair_logit_weight": pair_options.get("logit_weight", 0.0),
+                            "processing_pair_selection_weight": pair_options.get(
+                                "selection_weight", 0.0
+                            ),
+                            "processing_pair_margin": pair_options.get("margin", 0.0),
+                        }
+                        if pair_pool is not None
+                        else {}
+                    ),
+                    **(
+                        {
+                            "apc_contrasts": apc_contrasts,
+                            "apc_contrast_options": apc_options,
+                        }
+                        if apc_pool is not None
+                        else {}
+                    ),
+                    **(
+                        {
+                            "allele_swap_groups": allele_swap_groups,
+                            "allele_swap_weight": float(allele_swap_options["weight"]),
+                            "allele_swap_temperature": float(
+                                allele_swap_options.get("temperature", 0.5)
+                            ),
+                        }
+                        if allele_swap_pool is not None
+                        else {}
+                    ),
+                    **(
+                        {
+                            "allele_diff_pairs": allele_diff_pairs,
+                            "allele_diff_weight": float(allele_diff_options["weight"]),
+                            "allele_diff_beta": float(allele_diff_options.get("beta", 0.5)),
+                        }
+                        if allele_diff_pool is not None
+                        else {}
+                    ),
+                    **extra_step_options,
+                }
+                step = None
+                for _oom_attempt in range(4):
+                    try:
+                        with prepared_batch_context(model, prepared_batch):
+                            step = train_step(
+                                model,
+                                optimizer,
+                                step_rows,
+                                scales,
+                                micro_batch_max_rows=auto_micro_max_rows,
+                                **step_kwargs,
+                            )
+                        break
+                    except torch.OutOfMemoryError:
+                        if not is_cuda_dev or _oom_attempt >= 3:
+                            raise
+                        optimizer.zero_grad(set_to_none=True)
+                        prepared_batch = None
+                        torch.cuda.empty_cache()
+                        prev_cap = auto_micro_max_rows or len(step_rows)
+                        auto_micro_max_rows = max(
+                            32, min(prev_cap // 2, max(32, len(step_rows) // 2))
+                        )
+                        print(
+                            f"[oom-backoff] step={next_step_num} OOM at rows={len(step_rows)} "
+                            f"cap={prev_cap} -> retrying with micro_batch_max_rows="
+                            f"{auto_micro_max_rows}",
+                            flush=True,
+                        )
+                assert step is not None
                 if ev_gpu_end is not None:
                     ev_gpu_end.record()
                 if pair_pool is not None:

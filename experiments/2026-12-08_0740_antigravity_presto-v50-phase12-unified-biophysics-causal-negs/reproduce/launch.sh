@@ -9,8 +9,8 @@ SCRIPT="experiments/2026-12-08_0740_antigravity_presto-v50-phase12-unified-bioph
   --outputs-dir "modal_runs/2026-12-08_presto-v50-p12_colab_A100" \
   --arms "V0_ctrl_monotone_legacy,V1_uni_biophys_hard,V2_uni_biophys_soft,V3_uni_biophys_cneg,V4_uni_biophys_qapc" \
   --steps 2000 \
-  --batch-size 88 \
-  --lr 1.2e-4 \
+  --batch-size 128 \
+  --lr 1.5e-4 \
   --warmup-steps 150 \
   --eval-every-steps 500 \
   "$@"
