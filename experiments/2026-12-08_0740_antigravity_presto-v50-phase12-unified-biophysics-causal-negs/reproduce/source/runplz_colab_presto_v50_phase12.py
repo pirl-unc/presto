@@ -48,12 +48,13 @@ ORIG_PARENT_REL = (
 PROC_EXP = "2026-11-17_2330_codex_affinity-conditioned-processing"
 PARENT_CKPT_REL = f"{V49_EXP_DIR}/fits/B3_topo_monotone186/last.pt"
 
-REQUESTED_GPU = os.environ.get("PRESTO_MODAL_GPU") or os.environ.get("PRESTO_COLAB_GPU", "H100!")
+REQUESTED_GPU = os.environ.get("PRESTO_MODAL_GPU") or os.environ.get("PRESTO_COLAB_GPU", "A100")
 _USE_MODAL_VOL = bool(os.environ.get("PRESTO_MODAL_GPU"))
 _MIN_VRAM_GB = (
     70 if "H100" in REQUESTED_GPU.upper() else 38 if "A100" in REQUESTED_GPU.upper() else 20
 )
 _MIN_MEM_GB = 64 if "H100" in REQUESTED_GPU.upper() else 12
+_COLAB_HIGH_MEM = "A100" not in REQUESTED_GPU.upper()
 
 ARM_PRESETS: dict[str, dict[str, Any]] = {
     "V0_ctrl_monotone_legacy": {
@@ -245,7 +246,7 @@ app = App(
     modal_config=_make_modal_config(),
     colab_config=ColabConfig(
         auth="oauth2",
-        high_mem=True,
+        high_mem=_COLAB_HIGH_MEM,
         fallback_to_standard_mem=True,
         on_finish="stop",
         max_runtime_seconds=36000,

@@ -16,7 +16,8 @@ from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 import contextlib
 from dataclasses import dataclass
-from typing import Any, Callable, Iterator, Sequence
+import time
+from typing import Any, Callable, Generator, Sequence
 
 import numpy as np
 import torch
@@ -38,6 +39,7 @@ class PreparedBatch:
     rows: list[Observation]
     encode_buckets: list[tuple[list[str], torch.Tensor]]
     validated_row_ids: frozenset[int]
+    row_ids_tuple: tuple[int, ...] = ()
     payload: Any = None
     copy_event: Any = None
 
@@ -163,6 +165,7 @@ def prepack_batch_cpu(
             getattr(config, "imgt_groove_embedding", False)
             or getattr(config, "direct_pocket_bilinear", False)
             or getattr(config, "imgt_pocket_cross", False)
+            or getattr(config, "unified_pocket_bilinear", False)
         )
         c1_overhang = bool(config.class1_overhang_registers)
         for row in rows:
@@ -197,6 +200,7 @@ def prepack_batch_cpu(
         rows=rows,
         encode_buckets=encode_buckets,
         validated_row_ids=frozenset(valid_ids),
+        row_ids_tuple=tuple(valid_ids),
         payload=payload,
     )
 
@@ -220,6 +224,7 @@ class CudaBatchPrefetcher:
         self._cpu_q: deque[Future[PreparedBatch]] = deque()
         self._staged_next: PreparedBatch | None = None
         self._copy_stream = torch.cuda.Stream(self.device) if self.is_cuda else None
+        self.last_wait_ms: float = 0.0
 
     def submit(self, fn: Callable[[], tuple[list[Observation], Any]]) -> None:
         """Schedule a background CPU job returning ``(rows, payload)`` -> ``PreparedBatch``."""
@@ -262,11 +267,13 @@ class CudaBatchPrefetcher:
 
     def pop_ready(self) -> PreparedBatch:
         """Return next batch ready on compute stream and immediately kick async H2D for N+1."""
+        t0 = time.perf_counter()
         if self._staged_next is not None:
             ready = self._staged_next
             self._staged_next = None
         else:
             ready = self._stage_one_h2d(self._cpu_q.popleft().result())
+        self.last_wait_ms = (time.perf_counter() - t0) * 1000.0
 
         if self.is_cuda and ready.copy_event is not None:
             compute_stream = torch.cuda.current_stream(self.device)
@@ -285,17 +292,22 @@ class CudaBatchPrefetcher:
 
 
 @contextlib.contextmanager
-def prepared_batch_context(model: Any, prepared: PreparedBatch | None) -> Iterator[None]:
+def prepared_batch_context(
+    model: Any, prepared: PreparedBatch | None
+) -> Generator[None, None, None]:
     """Attach prepacked GPU/pinned encode buckets & prevalidated row IDs to `model`."""
     if prepared is None:
         yield
         return
     prev_buckets = getattr(model, "_prepacked_encode_buckets", None)
     prev_valid = getattr(model, "_prevalidated_row_ids", None)
+    prev_row_ids = getattr(model, "_prepacked_row_ids", None)
     model._prepacked_encode_buckets = prepared.encode_buckets
     model._prevalidated_row_ids = prepared.validated_row_ids
+    model._prepacked_row_ids = prepared.row_ids_tuple or None
     try:
         yield
     finally:
         model._prepacked_encode_buckets = prev_buckets
         model._prevalidated_row_ids = prev_valid
+        model._prepacked_row_ids = prev_row_ids

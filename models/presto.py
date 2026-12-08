@@ -1841,83 +1841,97 @@ class Presto(nn.Module):
         return (torch.logsumexp(scores * factor, 0) - math.log(len(scores))) / factor
 
     def _encode(self, rows: Sequence[Observation]):
-        sequences: dict[str, None] = {}
-        for row in rows:
-            route = endpoint_spec(row.endpoint).route if row.endpoint != "identity" else "identity"
-            receptor = route in ("tcr", "tcr_cellular") or any(
-                name.startswith("tcr") for name in self.config.identity_tasks
-            )
-            for value in (
-                row.peptide,
-                row.tcr_a if receptor else "",
-                row.tcr_b if receptor else "",
-            ):
-                if value:
-                    sequences[value] = None
-            pmhc = route in ("pmhc", "cellular", "tcr", "tcr_cellular", "identity")
-            for mhc in row.mhc if pmhc else ():
-                for value in (mhc.groove1, mhc.groove2):
-                    if value:
-                        sequences[value] = None
-                known = mhc.class_override or mhc.mhc_class
-                need_sliding_9mers = ("II" in self.config.mhc_classes and known != "I") or (
-                    self.config.class1_overhang_registers and len(row.peptide) >= 15
-                )
-                if row.peptide and need_sliding_9mers:
-                    for start in range(max(0, len(row.peptide) - 8)):
-                        sequences[row.peptide[start : start + 9]] = None
-            if self.config.source_context and route in (
-                "cellular",
-                "tcr_cellular",
-                "bulk",
-                "digest",
-                "proteasome",
-                "elution_processing",
-            ):
-                for value in (row.context.source_n, row.context.source_c):
-                    if value:
-                        sequences[value] = None
-                if self.config.candidate_junction_mode != "masked":
-                    for cand_j in row.context.candidate_junctions:
-                        for value in (cand_j.source_n, cand_j.source_c):
-                            if value:
-                                sequences[value] = None
-        names = list(sequences)
-        if not names:
-            return {}, {}
         prepacked = getattr(self, "_prepacked_encode_buckets", None)
+        prepacked_row_ids = getattr(self, "_prepacked_row_ids", None)
         is_cuda = self.device.type == "cuda"
-        if prepacked is not None and sum(len(bn) for bn, _ in prepacked) == len(names):
+        bucket_items = None
+        if (
+            prepacked is not None
+            and prepacked_row_ids is not None
+            and len(rows) == len(prepacked_row_ids)
+            and all(id(r) == rid for r, rid in zip(rows, prepacked_row_ids))
+        ):
+            if not prepacked:
+                return {}, {}
             bucket_items = prepacked
-        else:
-            buckets: dict[int, list[str]] = {}
-            for value in names:
-                length = len(value)
-                b = (
-                    0
-                    if length == 9
-                    else 1
-                    if length == 15
-                    else 2
-                    if length <= 16
-                    else 3
-                    if length <= 32
-                    else 4
-                    if length <= 128
-                    else 5
+        if bucket_items is None:
+            sequences: dict[str, None] = {}
+            for row in rows:
+                route = (
+                    endpoint_spec(row.endpoint).route if row.endpoint != "identity" else "identity"
                 )
-                buckets.setdefault(b, []).append(value)
-            bucket_items = []
-            for b_names in buckets.values():
-                max_len = max(map(len, b_names))
-                arr = np.zeros((len(b_names), max_len), dtype=np.int64)
-                for row_i, val in enumerate(b_names):
-                    raw_b = np.frombuffer(val.encode("ascii"), dtype=np.uint8)
-                    arr[row_i, : raw_b.size] = _AA_ASCII_LUT[raw_b]
-                cpu_tokens = torch.from_numpy(arr)
-                if is_cuda:
-                    cpu_tokens = cpu_tokens.pin_memory()
-                bucket_items.append((b_names, cpu_tokens))
+                receptor = route in ("tcr", "tcr_cellular") or any(
+                    name.startswith("tcr") for name in self.config.identity_tasks
+                )
+                for value in (
+                    row.peptide,
+                    row.tcr_a if receptor else "",
+                    row.tcr_b if receptor else "",
+                ):
+                    if value:
+                        sequences[value] = None
+                pmhc = route in ("pmhc", "cellular", "tcr", "tcr_cellular", "identity")
+                for mhc in row.mhc if pmhc else ():
+                    for value in (mhc.groove1, mhc.groove2):
+                        if value:
+                            sequences[value] = None
+                    known = mhc.class_override or mhc.mhc_class
+                    need_sliding_9mers = ("II" in self.config.mhc_classes and known != "I") or (
+                        self.config.class1_overhang_registers and len(row.peptide) >= 15
+                    )
+                    if row.peptide and need_sliding_9mers:
+                        for start in range(max(0, len(row.peptide) - 8)):
+                            sequences[row.peptide[start : start + 9]] = None
+                if self.config.source_context and route in (
+                    "cellular",
+                    "tcr_cellular",
+                    "bulk",
+                    "digest",
+                    "proteasome",
+                    "elution_processing",
+                ):
+                    for value in (row.context.source_n, row.context.source_c):
+                        if value:
+                            sequences[value] = None
+                    if self.config.candidate_junction_mode != "masked":
+                        for cand_j in row.context.candidate_junctions:
+                            for value in (cand_j.source_n, cand_j.source_c):
+                                if value:
+                                    sequences[value] = None
+            names = list(sequences)
+            if not names:
+                return {}, {}
+            if prepacked is not None and sum(len(bn) for bn, _ in prepacked) == len(names):
+                bucket_items = prepacked
+            else:
+                buckets: dict[int, list[str]] = {}
+                for value in names:
+                    length = len(value)
+                    b = (
+                        0
+                        if length == 9
+                        else 1
+                        if length == 15
+                        else 2
+                        if length <= 16
+                        else 3
+                        if length <= 32
+                        else 4
+                        if length <= 128
+                        else 5
+                    )
+                    buckets.setdefault(b, []).append(value)
+                bucket_items = []
+                for b_names in buckets.values():
+                    max_len = max(map(len, b_names))
+                    arr = np.zeros((len(b_names), max_len), dtype=np.int64)
+                    for row_i, val in enumerate(b_names):
+                        raw_b = np.frombuffer(val.encode("ascii"), dtype=np.uint8)
+                        arr[row_i, : raw_b.size] = _AA_ASCII_LUT[raw_b]
+                    cpu_tokens = torch.from_numpy(arr)
+                    if is_cuda:
+                        cpu_tokens = cpu_tokens.pin_memory()
+                    bucket_items.append((b_names, cpu_tokens))
 
         pooled_chunks: list[torch.Tensor] = []
         bucket_states_list: list[torch.Tensor] = []

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
+import threading
 from typing import Iterable, Sequence
 
 from ..data.modular import Context, MHCInput, Observation
@@ -83,6 +84,7 @@ class CausalCrossEndpointNegativeGenerator:
             frozenset(excluded_il_keys) if excluded_il_keys is not None else frozenset()
         )
         self.counts: Counter[str] = Counter()
+        self._counts_lock = threading.Lock()
         for row in train_rows:
             if row.split != "train" or row.value is None or float(row.value) < 0.5:
                 continue
@@ -234,5 +236,7 @@ class CausalCrossEndpointNegativeGenerator:
                 )
                 step_counts[f"{rule_tag}:tcell"] += 1
 
-        self.counts.update(step_counts)
+        if step_counts:
+            with self._counts_lock:
+                self.counts.update(step_counts)
         return [*real_rows, *emitted], step_counts

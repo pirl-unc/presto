@@ -19,6 +19,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import replace
 import hashlib
+from typing import Any
 
 import torch
 from torch.nn import functional as F
@@ -743,7 +744,8 @@ def apc_contrast_loss(
     quant_rank_weight: float = 0.5,
     quant_scale: float = 0.40,
     precomputed_outputs=None,
-) -> tuple[torch.Tensor | None, dict[str, float]]:
+    defer_sync: bool = False,
+) -> tuple[torch.Tensor | None, dict[str, Any]]:
     """Compute cross-condition selectivity, hinged yield, and quantitative fold-change loss."""
     sel_split = 4 * len(selectivity_draws)
     yld_split = sel_split + 2 * len(yield_draws)
@@ -756,7 +758,7 @@ def apc_contrast_loss(
     else:
         flat_rows = flatten_apc_contrast_rows(selectivity_draws, yield_draws, quant_draws)
         outputs = model(flat_rows)
-    parts: dict[str, float] = {}
+    parts: dict[str, Any] = {}
     total: torch.Tensor | None = None
 
     if selectivity_draws:
@@ -766,7 +768,9 @@ def apc_contrast_loss(
             double_diff = (a_ca - a_cb) - (b_ca - b_cb)
             sel_losses.append(F.softplus(0.20 - double_diff, beta=4.0))
         sel_term = torch.stack(sel_losses).mean()
-        parts["apc_selectivity_loss"] = float(sel_term.detach())
+        parts["apc_selectivity_loss"] = (
+            sel_term.detach() if defer_sync else float(sel_term.detach())
+        )
         total = sel_term
 
     if yield_draws and yield_weight > 0:
@@ -801,7 +805,7 @@ def apc_contrast_loss(
                     item_loss = 0.5 * item_loss + 0.5 * dir_loss
                 yield_losses.append(item_loss)
         yield_term = torch.stack(yield_losses).mean()
-        parts["apc_yield_loss"] = float(yield_term.detach())
+        parts["apc_yield_loss"] = yield_term.detach() if defer_sync else float(yield_term.detach())
         total = yield_weight * yield_term if total is None else total + yield_weight * yield_term
 
     if quant_draws and quant_weight > 0:
@@ -878,9 +882,11 @@ def apc_contrast_loss(
                             rank_losses.append(F.softplus(0.15 - sgn * (d_i - d_j), beta=4.0))
             if rank_losses:
                 q_rank = torch.stack(rank_losses).mean()
-                parts["apc_quant_rank_loss"] = float(q_rank.detach())
+                parts["apc_quant_rank_loss"] = (
+                    q_rank.detach() if defer_sync else float(q_rank.detach())
+                )
                 q_term = q_term + quant_rank_weight * q_rank
-            parts["apc_quant_loss"] = float(q_term.detach())
+            parts["apc_quant_loss"] = q_term.detach() if defer_sync else float(q_term.detach())
             total = quant_weight * q_term if total is None else total + quant_weight * q_term
 
     return total, parts
@@ -914,7 +920,8 @@ def biological_prior_anchor_loss(
     margin: float = 0.45,
     ifng_margin: float = 0.35,
     max_anchors_per_class: int = 2,
-) -> tuple[torch.Tensor | None, dict[str, float]]:
+    defer_sync: bool = False,
+) -> tuple[torch.Tensor | None, dict[str, Any]]:
     """Enforce canonical biological APC surface-yield directions strictly on ``apm_state``.
 
     Evaluates paired neutral vs perturbed ``elution_presentation`` logits on up to
@@ -1088,4 +1095,6 @@ def biological_prior_anchor_loss(
     if not losses:
         return None, {}
     anchor_loss = torch.stack(losses).mean()
-    return anchor_loss, {"bio_prior_anchor": float(anchor_loss.detach())}
+    return anchor_loss, {
+        "bio_prior_anchor": anchor_loss.detach() if defer_sync else float(anchor_loss.detach())
+    }

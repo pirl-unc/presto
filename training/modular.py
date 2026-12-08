@@ -391,7 +391,11 @@ def train_step(
     processing_pair_logit_weight: float = 0.0,
     processing_pair_selection_weight: float = 0.0,
     processing_pair_margin: float = 0.0,
-    apc_contrasts: tuple[Sequence[Any], Sequence[Any]] | None = None,
+    apc_contrasts: (
+        tuple[Sequence[Any], Sequence[Any]]
+        | tuple[Sequence[Any], Sequence[Any], Sequence[Any]]
+        | None
+    ) = None,
     apc_contrast_options: dict[str, Any] | None = None,
     allele_swap_groups: Sequence[Any] = (),
     allele_swap_weight: float = 0.0,
@@ -414,6 +418,10 @@ def train_step(
     tcell_coreceptor_swap_prob: float = 0.0,
     crystal_register_loss_weight: float = 0.0,
     track_coverage: bool = True,
+    pre_dropped_flanks: bool = False,
+    pre_apc_flat_rows: Sequence[Observation] | None = None,
+    pre_swap_rows: Sequence[Observation] | None = None,
+    pre_diff_rows: Sequence[Observation] | None = None,
 ) -> dict[str, Any]:
     """One measured vote per row/bag; identity replay is a separate mean CE."""
     if type(model) is not ModularPresto:
@@ -453,7 +461,7 @@ def train_step(
         torch.amp.autocast("cuda", dtype=torch.bfloat16) if use_amp else contextlib.nullcontext()
     )
     eff_rows = rows
-    if flank_dropout_prob > 0:
+    if flank_dropout_prob > 0 and not pre_dropped_flanks:
         from dataclasses import replace as _dc_replace
 
         dropped_rows = []
@@ -487,16 +495,24 @@ def train_step(
             sel_draws, yld_draws, quant_draws = apc_contrasts
         else:
             sel_draws, yld_draws = apc_contrasts
-        if sel_draws or yld_draws or quant_draws:
+        if pre_apc_flat_rows is not None:
+            apc_flat_rows = list(pre_apc_flat_rows)
+        elif sel_draws or yld_draws or quant_draws:
             apc_flat_rows = flatten_apc_contrast_rows(sel_draws, yld_draws, quant_draws)
     swap_rows: list[Observation] = []
     if allele_swap_groups and allele_swap_weight > 0:
-        swap_pairs, _ = flatten_allele_swap_pairs(allele_swap_groups)
-        swap_rows = model.build_binding_pair_rows(swap_pairs, id_prefix="allele_swap")
+        if pre_swap_rows is not None:
+            swap_rows = list(pre_swap_rows)
+        else:
+            swap_pairs, _ = flatten_allele_swap_pairs(allele_swap_groups)
+            swap_rows = model.build_binding_pair_rows(swap_pairs, id_prefix="allele_swap")
     diff_rows: list[Observation] = []
     if allele_diff_pairs and allele_diff_weight > 0:
-        diff_queries = flatten_allele_diff_queries(allele_diff_pairs)
-        diff_rows = model.build_binding_pair_rows(diff_queries, id_prefix="allele_diff")
+        if pre_diff_rows is not None:
+            diff_rows = list(pre_diff_rows)
+        else:
+            diff_queries = flatten_allele_diff_queries(allele_diff_pairs)
+            diff_rows = model.build_binding_pair_rows(diff_queries, id_prefix="allele_diff")
     id_rows = list(identity_rows) if (identity_rows and identity_weight > 0) else []
 
     combined_rows = [*eff_rows, *pair_rows, *apc_flat_rows, *swap_rows, *diff_rows, *id_rows]
@@ -556,7 +572,16 @@ def train_step(
         normalization=normalization,
         endpoint_weights=endpoint_weights,
     )
-    loss_parts = {"primary": float(loss.detach())}
+    loss_parts: dict[str, Any] = {}
+    deferred_loss_parts: dict[str, torch.Tensor] = {}
+
+    def _record_part(name: str, val: Any) -> None:
+        if isinstance(val, torch.Tensor):
+            deferred_loss_parts[name] = val.detach().float().reshape(())
+        else:
+            loss_parts[name] = val
+
+    _record_part("primary", loss)
     if processing_pairs:
         paired_loss = pair_loss(
             pair_outputs,
@@ -566,7 +591,7 @@ def train_step(
         )
         loss = loss + processing_pair_weight * paired_loss
         loss_parts["processing_pairs"] = len(processing_pairs)
-        loss_parts["processing_pair_loss"] = float(paired_loss.detach())
+        _record_part("processing_pair_loss", paired_loss)
         loss_parts["processing_pair_weight"] = processing_pair_weight
         if processing_pair_logit_weight:
             loss_parts["processing_pair_logit_weight"] = processing_pair_logit_weight
@@ -586,27 +611,32 @@ def train_step(
             quant_rank_weight=apc_contrast_options.get("quant_rank_weight", 0.5),
             quant_scale=apc_contrast_options.get("quant_scale", 0.40),
             precomputed_outputs=apc_outputs,
+            defer_sync=True,
         )
         if apc_term is not None:
             loss = loss + apc_contrast_options["weight"] * apc_term.float()
-            loss_parts["apc_contrast_loss"] = float(apc_term.detach())
-            loss_parts.update(apc_parts)
+            _record_part("apc_contrast_loss", apc_term)
+            for _k, _v in apc_parts.items():
+                _record_part(_k, _v)
     if bio_prior_anchor_weight > 0 and getattr(model, "apm_state", None) is not None:
         with feature_inputs(model), amp_ctx:
-            bio_term, bio_parts = biological_prior_anchor_loss(model, rows)
+            bio_term, bio_parts = biological_prior_anchor_loss(model, rows, defer_sync=True)
         if bio_term is not None:
             loss = loss + float(bio_prior_anchor_weight) * bio_term.float()
-            loss_parts.update(bio_parts)
+            for _k, _v in bio_parts.items():
+                _record_part(_k, _v)
     if swap_rows:
         swap_term, swap_parts = allele_swap_loss(
             model,
             allele_swap_groups,
             temperature=allele_swap_temperature,
             precomputed_outputs=swap_outputs,
+            defer_sync=True,
         )
         if swap_term is not None:
             loss = loss + float(allele_swap_weight) * swap_term.float()
-            loss_parts.update(swap_parts)
+            for _k, _v in swap_parts.items():
+                _record_part(_k, _v)
     if diff_rows:
         diff_term, diff_parts = allele_diff_loss(
             model,
@@ -614,15 +644,17 @@ def train_step(
             scales,
             beta=allele_diff_beta,
             precomputed_outputs=diff_outputs,
+            defer_sync=True,
         )
         if diff_term is not None:
             loss = loss + float(allele_diff_weight) * diff_term.float()
-            loss_parts.update(diff_parts)
+            for _k, _v in diff_parts.items():
+                _record_part(_k, _v)
     if tcell_ranking_weight > 0:
         tc_rank, tc_pairs = tcell_ranking_loss(rows, outputs)
         if tc_rank is not None:
             loss = loss + float(tcell_ranking_weight) * tc_rank.float()
-            loss_parts["tcell_ranking_loss"] = float(tc_rank.detach())
+            _record_part("tcell_ranking_loss", tc_rank)
             loss_parts["tcell_ranking_pairs"] = tc_pairs
     if tcr_raw_l2_weight > 0:
         raw_tcr_terms = []
@@ -637,7 +669,7 @@ def train_step(
         if raw_tcr_terms:
             tcr_raw_l2 = torch.stack(raw_tcr_terms).mean()
             loss = loss + float(tcr_raw_l2_weight) * tcr_raw_l2
-            loss_parts["tcr_raw_l2"] = float(tcr_raw_l2.detach())
+            _record_part("tcr_raw_l2", tcr_raw_l2)
     if (
         tcell_track_bias_l2_weight > 0
         and getattr(model, "tcell_staged_head", None) is not None
@@ -645,7 +677,7 @@ def train_step(
     ):
         tb_l2 = model.tcell_staged_head.track_bias_l2().float()
         loss = loss + float(tcell_track_bias_l2_weight) * tb_l2
-        loss_parts["tcell_track_bias_l2"] = float(tb_l2.detach())
+        _record_part("tcell_track_bias_l2", tb_l2)
     tcell_binary_preds, tcell_binary_tgts, tcell_ordinal, swapped_logits = [], [], [], []
     include_tcell_ord = bool(getattr(model.config, "tcell_ordinal_loss_weight", 1.0) != 0)
     for row, output in zip(rows, outputs, strict=True):
@@ -686,13 +718,13 @@ def train_step(
             # controls the strength of the auxiliary signal even in small batches.
             swap_loss = F.softplus(torch.stack(swapped_logits)).sum() / len(rows)
             loss = loss + swap_loss
-            loss_parts["tcell_coreceptor_synthetic_loss"] = float(swap_loss.detach())
+            _record_part("tcell_coreceptor_synthetic_loss", swap_loss)
     if tcell_binary_preds:
         with torch.no_grad():
             if len(tcell_binary_tgts) == len(tcell_binary_preds):
                 tb_p = torch.stack(tcell_binary_preds, dim=0)
                 tb_t = tb_p.new_tensor(tcell_binary_tgts)
-                loss_parts["tcell_binary"] = float(F.binary_cross_entropy_with_logits(tb_p, tb_t))
+                _record_part("tcell_binary", F.binary_cross_entropy_with_logits(tb_p, tb_t))
             else:
                 # Mixed ordinal + non-ordinal rows: recompute cleanly in batch
                 tb_losses = [
@@ -700,9 +732,9 @@ def train_step(
                     for row, output in zip(rows, outputs, strict=True)
                     if row.endpoint == "tcell_response" and row.value is not None
                 ]
-                loss_parts["tcell_binary"] = float(torch.stack(tb_losses).mean().detach())
+                _record_part("tcell_binary", torch.stack(tb_losses).mean())
     if tcell_ordinal:
-        loss_parts["tcell_conditional_ordinal"] = float(torch.stack(tcell_ordinal).mean().detach())
+        _record_part("tcell_conditional_ordinal", torch.stack(tcell_ordinal).mean())
         loss_parts["tcell_ordinal_weight"] = model.config.tcell_ordinal_loss_weight
     if ranking is not None:
         pairwise, pairs = ranking_loss(
@@ -714,14 +746,14 @@ def train_step(
         )
         if pairwise is not None:
             loss = loss + ranking["weight"] * pairwise
-            loss_parts["ranking"] = float(pairwise.detach())
+            _record_part("ranking", pairwise)
         loss_parts["ranking_pairs"] = pairs
     if state_contrast is not None:
         with feature_inputs(model):
             contrast, contrast_rows = state_contrast_loss(model, rows)
         if contrast is not None:
             loss = loss + state_contrast["weight"] * contrast
-            loss_parts["state_contrast"] = float(contrast.detach())
+            _record_part("state_contrast", contrast)
         loss_parts["state_contrast_rows"] = contrast_rows
     fast_elut_aux = getattr(model, "_last_fast_elution_aux", None)
     fast_elut_rids = fast_elut_aux["row_ids"] if fast_elut_aux is not None else frozenset()
@@ -744,7 +776,7 @@ def train_step(
             res_all = res_chunks[0] if len(res_chunks) == 1 else torch.cat(res_chunks, dim=0)
             res_l2 = res_all.mean()
             loss = loss + float(elution_pmhc_residual_l2_weight) * res_l2
-            loss_parts["pmhc_residual_l2"] = float(res_l2.detach())
+            _record_part("pmhc_residual_l2", res_l2)
     if ms_response_elution_l2_weight > 0:
         ms_chunks: list[torch.Tensor] = []
         if fast_elut_aux is not None and fast_elut_aux.get("ms_response") is not None:
@@ -762,7 +794,7 @@ def train_step(
             ms_all = ms_chunks[0] if len(ms_chunks) == 1 else torch.cat(ms_chunks, dim=0)
             ms_l2 = ms_all.mean()
             loss = loss + float(ms_response_elution_l2_weight) * ms_l2
-            loss_parts["ms_response_elution_l2"] = float(ms_l2.detach())
+            _record_part("ms_response_elution_l2", ms_l2)
     if ms_elution_delta_l2_weight > 0:
         delta_chunks: list[torch.Tensor] = []
         if fast_elut_aux is not None and fast_elut_aux.get("ms_elution_delta") is not None:
@@ -782,7 +814,7 @@ def train_step(
             )
             delta_l2 = delta_all.mean()
             loss = loss + float(ms_elution_delta_l2_weight) * delta_l2
-            loss_parts["ms_elution_delta_l2"] = float(delta_l2.detach())
+            _record_part("ms_elution_delta_l2", delta_l2)
     if processing_bulk_decorr_weight > 0 and hasattr(model, "bulk_processing_probe"):
         bulk_items = [
             (row, output.components["ms_response"].float().detach())
@@ -813,13 +845,13 @@ def train_step(
             for cls_b in model.config.mhc_classes:
                 p_vec = model.bulk_processing_probe(bulk_rows, cls_b).float()
                 p_std = p_vec.std(unbiased=False)
-                if float(p_std.detach()) > 1e-6:
-                    p_norm = (p_vec - p_vec.mean()) / (p_std + 1e-6)
-                    decorr_terms.append((p_norm * ms_norm).mean().pow(2))
+                p_valid = (p_std > 1e-6).to(dtype=p_vec.dtype)
+                p_norm = (p_vec - p_vec.mean()) / (p_std + 1e-6)
+                decorr_terms.append(p_valid * (p_norm * ms_norm).mean().pow(2))
             if decorr_terms:
                 decorr_loss = torch.stack(decorr_terms).mean()
                 loss = loss + float(processing_bulk_decorr_weight) * decorr_loss
-                loss_parts["processing_bulk_decorr"] = float(decorr_loss.detach())
+                _record_part("processing_bulk_decorr", decorr_loss)
     if crystal_register_loss_weight > 0:
         reg_ce_terms = []
         reg_scale = (
@@ -850,18 +882,19 @@ def train_step(
         if reg_ce_terms:
             reg_ce = torch.stack(reg_ce_terms).mean()
             loss = loss + float(crystal_register_loss_weight) * reg_ce
-            loss_parts["crystal_register_ce"] = float(reg_ce.detach())
+            _record_part("crystal_register_ce", reg_ce)
             loss_parts["crystal_register_n"] = len(reg_ce_terms)
     if id_rows:
         identity_loss, identity_counts = batch_loss(model, identity_rows, id_outputs, scales)
         loss = loss + identity_weight * identity_loss
-        loss_parts["identity"] = float(identity_loss.detach())
+        _record_part("identity", identity_loss)
         counts = dict(Counter(counts) + Counter(identity_counts))
     loss = loss.float()
-    if not torch.isfinite(loss):
-        raise ValueError("nonfinite training loss")
     if not loss.requires_grad:
         raise ValueError("batch contains no trainable loss; frozen rows belong in evaluation")
+    is_cuda_step = loss.device.type == "cuda"
+    if not is_cuda_step and not torch.isfinite(loss):
+        raise ValueError("nonfinite training loss")
     loss.backward()
     named_params = list(model.named_parameters())
     coverage: dict[str, dict[str, Any]] = {}
@@ -878,6 +911,50 @@ def train_step(
                 "gradient_present": gradient is not None,
                 "frozen": name in model.frozen_parameters,
             }
+    before: dict[str, torch.Tensor] = {}
+    if track_coverage:
+        for name, parameter in named_params:
+            before[name] = parameter.detach().clone()
+    grad_norm_t: torch.Tensor | None = None
+    if grad_clip_norm is not None:
+        grad_norm_t = torch.nn.utils.clip_grad_norm_(
+            [parameter for _, parameter in named_params if parameter.grad is not None],
+            grad_clip_norm,
+        )
+    # Single batched host transfer for loss, grad_norm, and all deferred loss_parts
+    # (eliminates 12-20 mid-step CUDA pipeline flushes before backward/optimizer.step).
+    scalar_keys = list(deferred_loss_parts.keys())
+    scalar_tensors: list[torch.Tensor] = [loss.detach().float().reshape(())]
+    if grad_norm_t is not None:
+        scalar_tensors.append(grad_norm_t.detach().float().reshape(()))
+    g_stack_fast: torch.Tensor | None = None
+    if grad_tensors and not track_coverage and grad_clip_norm is None:
+        g_norms_t = torch._foreach_norm(grad_tensors)
+        g_stack_fast = torch.stack(
+            g_norms_t if g_norms_t[0].dtype == torch.float32 else [t.float() for t in g_norms_t]
+        )
+        scalar_tensors.append(torch.isfinite(g_stack_fast).all().float().reshape(()))
+    for sk in scalar_keys:
+        scalar_tensors.append(deferred_loss_parts[sk].to(device=loss.device, dtype=torch.float32))
+    scalar_vals = torch.stack(scalar_tensors).cpu().tolist()
+    val_cursor = 0
+    loss_val = float(scalar_vals[val_cursor])
+    val_cursor += 1
+    grad_norm: float | None = None
+    if grad_norm_t is not None:
+        grad_norm = float(scalar_vals[val_cursor])
+        val_cursor += 1
+    g_all_finite = True
+    if g_stack_fast is not None:
+        g_all_finite = bool(scalar_vals[val_cursor] > 0.5)
+        val_cursor += 1
+    for sk in scalar_keys:
+        loss_parts[sk] = float(scalar_vals[val_cursor])
+        val_cursor += 1
+
+    if not math.isfinite(loss_val):
+        optimizer.zero_grad(set_to_none=True)
+        raise ValueError("nonfinite training loss")
     if grad_tensors:
         # Single fused multi-tensor norm check (replaces 400+ individual .norm() + isfinite() ops).
         if track_coverage:
@@ -889,31 +966,14 @@ def train_step(
                     raise ValueError(f"nonfinite gradient: {name}")
                 coverage[name]["gradient_norm"] = float(g_norm)
         elif grad_clip_norm is None:
-            # Fast single-bool finite check when grad_clip_norm_ won't already check norm
-            g_norms_t = torch._foreach_norm(grad_tensors)
-            g_stack = torch.stack(
-                g_norms_t if g_norms_t[0].dtype == torch.float32 else [t.float() for t in g_norms_t]
-            )
-            if not bool(torch.isfinite(g_stack).all().item()):
+            if not g_all_finite and g_stack_fast is not None:
                 for name, g_t, g_norm in zip(
-                    grad_names, grad_tensors, g_stack.cpu().tolist(), strict=True
+                    grad_names, grad_tensors, g_stack_fast.cpu().tolist(), strict=True
                 ):
                     if not math.isfinite(g_norm) and not bool(torch.isfinite(g_t).all()):
                         optimizer.zero_grad(set_to_none=True)
                         raise ValueError(f"nonfinite gradient: {name}")
-    before: dict[str, torch.Tensor] = {}
-    if track_coverage:
-        for name, parameter in named_params:
-            before[name] = parameter.detach().clone()
-    grad_norm = None
-    if grad_clip_norm is not None:
-        grad_norm = float(
-            torch.nn.utils.clip_grad_norm_(
-                [parameter for _, parameter in named_params if parameter.grad is not None],
-                grad_clip_norm,
-            )
-        )
-        if not track_coverage and not math.isfinite(grad_norm):
+        elif grad_norm is not None and not math.isfinite(grad_norm):
             for name, g_t in zip(grad_names, grad_tensors, strict=True):
                 if not bool(torch.isfinite(g_t).all()):
                     optimizer.zero_grad(set_to_none=True)
@@ -952,7 +1012,7 @@ def train_step(
         model.trained_parameters.update(
             name for name, evidence in coverage.items() if evidence["gradient_and_update"]
         )
-    else:
+    elif not is_cuda_step:
         if named_params:
             p_dets = [parameter.detach() for _, parameter in named_params]
             p_norms_t = torch._foreach_norm(p_dets)
@@ -1029,7 +1089,7 @@ def train_step(
         if model.support[name]["status"] != "pretrained_frozen":
             model.support[name]["validation"] = "not_evaluated"
     return {
-        "loss": float(loss.detach()),
+        "loss": loss_val,
         "loss_parts": loss_parts,
         **({"grad_norm": grad_norm} if grad_clip_norm is not None else {}),
         "counts": counts,

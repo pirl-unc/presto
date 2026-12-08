@@ -19,6 +19,7 @@ from __future__ import annotations
 from collections import Counter
 import math
 import random
+import threading
 from typing import Iterable, Sequence
 
 from ..data.binding_negatives import BindingNegativeConfig, generate_binding_negatives
@@ -89,6 +90,7 @@ class SyntheticNegativeLayerer:
         self.supported_interventions = tuple(supported_interventions)
         self.mhc_pools = collect_mhc_pools_by_class(list(train_rows))
         self.counts: Counter[str] = Counter()
+        self._counts_lock = threading.Lock()
 
     def augment_batch(
         self,
@@ -197,5 +199,7 @@ class SyntheticNegativeLayerer:
                 kind = str(row.provenance.get("negative_prior", "ko_prior"))
                 step_counts[f"ko:{kind}"] += 1
 
-        self.counts.update(step_counts)
+        if step_counts:
+            with self._counts_lock:
+                self.counts.update(step_counts)
         return [*real_rows, *synth_rows], step_counts

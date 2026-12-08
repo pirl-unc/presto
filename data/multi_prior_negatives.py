@@ -39,9 +39,10 @@ from typing import Callable, Sequence
 from .hitlist_binding_expansion import AA_SET
 from .presentation import junction
 
-CLASS_I_BROAD_LENGTHS: tuple[int, ...] = tuple(range(7, 21))
+CLASS_I_BROAD_LENGTHS: tuple[int, ...] = tuple(range(7, 26))
 CLASS_II_BROAD_LENGTHS: tuple[int, ...] = tuple(range(9, 31))
 CLASS_I_UNIFORM_LENGTHS: tuple[int, ...] = tuple(range(8, 16))
+CLASS_I_LONG_LENGTHS: tuple[int, ...] = tuple(range(16, 26))
 CLASS_II_UNIFORM_LENGTHS: tuple[int, ...] = tuple(range(11, 31))
 
 DEFAULT_MAPPED_ELUTION_RECIPE: tuple[str, ...] = (

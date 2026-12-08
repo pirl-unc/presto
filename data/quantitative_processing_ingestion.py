@@ -86,7 +86,7 @@ def il_norm(peptide: str) -> str:
     return peptide.strip().upper().replace("I", "L")
 
 
-def is_valid_class1_peptide(peptide: str, *, min_len: int = 8, max_len: int = 15) -> bool:
+def is_valid_class1_peptide(peptide: str, *, min_len: int = 8, max_len: int = 25) -> bool:
     p = peptide.strip().upper()
     return min_len <= len(p) <= max_len and set(p).issubset(VALID_AA)
 

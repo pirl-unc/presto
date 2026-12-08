@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from .cuda_prefetch import CudaBatchPrefetcher, prepared_batch_context
 import contextlib
-from dataclasses import asdict
+from dataclasses import asdict, replace as _dc_replace
 import json
 import logging
 import math
@@ -1295,6 +1295,16 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
             otf_kwargs["class1_lengths"] = tuple(
                 int(x) for x in otf_decoy_options["class1_lengths"]
             )
+        if otf_decoy_options.get("class1_long_lengths"):
+            otf_kwargs["class1_long_lengths"] = tuple(
+                int(x) for x in otf_decoy_options["class1_long_lengths"]
+            )
+        if "class1_long_fraction" in otf_decoy_options:
+            otf_kwargs["class1_long_fraction"] = float(otf_decoy_options["class1_long_fraction"])
+        if "class1_parent_length_fraction" in otf_decoy_options:
+            otf_kwargs["class1_parent_length_fraction"] = float(
+                otf_decoy_options["class1_parent_length_fraction"]
+            )
         if otf_decoy_options.get("class2_lengths"):
             otf_kwargs["class2_lengths"] = tuple(
                 int(x) for x in otf_decoy_options["class2_lengths"]
@@ -1514,41 +1524,164 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
                 )
         order = state["order"]
         epoch_exposures = Counter(state["epoch_exposures"])
+        is_cuda_dev = str(device).startswith("cuda") and torch.cuda.is_available()
         use_prefetch = (
-            pair_pool is None
-            and apc_pool is None
-            and allele_swap_pool is None
-            and allele_diff_pool is None
-            and synth_neg_layerer is None
-            and not replay_indices
-            and len(order) - state["position"] >= training["batch_size"] * 4
+            not replay_indices and len(order) - state["position"] >= training["batch_size"] * 2
         )
         prefetch_depth = 4
+        prefetch_workers = 4 if is_cuda_dev else 2
         prefetcher = (
             CudaBatchPrefetcher(
                 config=model.config,
                 device=device,
-                max_workers=2,
+                max_workers=prefetch_workers,
                 prefetch_depth=prefetch_depth,
             )
             if use_prefetch
             else None
         )
         prefetch_pos = state["position"]
+        flank_drop_p = float(extra_step_options.get("flank_dropout_prob", 0.0))
+        supported_endpoints_set = frozenset(model.config.endpoints)
+        planned_steps_for_prefetch = training["max_steps"] or max(
+            1,
+            int(training["max_epochs"])
+            * max(1, math.ceil(len(base_indices) / max(1, int(training["batch_size"])))),
+        )
+        from .allele_diff import flatten_allele_diff_queries
+        from .allele_swap import flatten_allele_swap_pairs
+        from .apc_contrasts import flatten_apc_contrast_rows
 
-        def _prepare_batch(sel_indices: list[int], batch_seed: int | None):
+        def _prepare_batch(
+            sel_indices: list[int],
+            batch_seed: int,
+            step_num: int,
+            _planned_steps: int = planned_steps_for_prefetch,
+            _supported_eps: frozenset[str] = supported_endpoints_set,
+            _flank_drop_p: float = flank_drop_p,
+        ):
+            local_rng = random.Random(batch_seed)
             base_rows = [index[i] for i in sel_indices]
-            hard_cands = []
+            step_rows_loc = base_rows
+            hard_cands_loc = []
             if otf_decoy_sampler is not None:
-                local_rng = random.Random(batch_seed) if batch_seed is not None else rng
-                b_rows = otf_decoy_sampler.augment_batch(base_rows, local_rng)
+                step_rows_loc = otf_decoy_sampler.augment_batch(step_rows_loc, local_rng)
                 if otf_decoy_sampler.k_hard > 0:
-                    hard_cands = otf_decoy_sampler.sample_hard_candidates(base_rows, local_rng)
-            else:
-                b_rows = base_rows
-            return b_rows, (sel_indices, hard_cands)
+                    hard_cands_loc = otf_decoy_sampler.sample_hard_candidates(base_rows, local_rng)
+            proc_pairs_loc = (
+                pair_pool.draw(index, local_rng, pair_options["pairs_per_class"])
+                if pair_pool is not None
+                else ()
+            )
+            apc_contrasts_loc = (
+                apc_pool.draw(
+                    index,
+                    local_rng,
+                    apc_options.get("selectivity_per_step", 4),
+                    apc_options.get("yield_per_step", 4),
+                    apc_options.get("quant_per_step", 0),
+                )
+                if apc_pool is not None
+                else None
+            )
+            swap_groups_loc = (
+                allele_swap_pool.sample_groups(
+                    base_rows,
+                    local_rng,
+                    anchors_per_class=int(allele_swap_options.get("anchors_per_class", 12)),
+                    negatives_per_anchor=int(allele_swap_options.get("negatives_per_anchor", 16)),
+                )
+                if allele_swap_pool is not None
+                else ()
+            )
+            diff_pairs_loc = (
+                allele_diff_pool.sample_pairs(
+                    local_rng,
+                    pairs_per_class=int(allele_diff_options.get("pairs_per_class", 12)),
+                    hard_close_fraction=float(allele_diff_options.get("hard_close_fraction", 0.65)),
+                )
+                if allele_diff_pool is not None
+                else ()
+            )
+            if synth_neg_layerer is not None:
+                step_rows_loc, _ = synth_neg_layerer.augment_batch(
+                    step_rows_loc,
+                    step=step_num,
+                    total_steps=_planned_steps,
+                    rng=local_rng,
+                )
+            if causal_neg_gen is not None:
+                step_rows_loc, _ = causal_neg_gen.augment_batch(
+                    step_rows_loc,
+                    supported_endpoints=_supported_eps,
+                )
+            pre_dropped_loc = False
+            if _flank_drop_p > 0.0:
+                pre_dropped_loc = True
+                dropped_rows = []
+                for r in step_rows_loc:
+                    if (
+                        r.endpoint == "elution_observation"
+                        and (r.context.source_n or r.context.source_c)
+                        and local_rng.random() < _flank_drop_p
+                    ):
+                        dropped_rows.append(
+                            _dc_replace(
+                                r,
+                                context=_dc_replace(
+                                    r.context,
+                                    source_n=None,
+                                    source_c=None,
+                                    n_terminus=None,
+                                    c_terminus=None,
+                                    candidate_junctions=(),
+                                ),
+                            )
+                        )
+                    else:
+                        dropped_rows.append(r)
+                step_rows_loc = dropped_rows
+            pair_rows_loc = [r for pair in proc_pairs_loc for r in pair] if proc_pairs_loc else []
+            apc_flat_loc = (
+                flatten_apc_contrast_rows(*apc_contrasts_loc)
+                if (apc_contrasts_loc is not None and any(apc_contrasts_loc))
+                else []
+            )
+            swap_rows_loc = []
+            if swap_groups_loc and float(allele_swap_options["weight"]) > 0:
+                swap_pairs_loc, _ = flatten_allele_swap_pairs(swap_groups_loc)
+                swap_rows_loc = model.build_binding_pair_rows(
+                    swap_pairs_loc, id_prefix="allele_swap"
+                )
+            diff_rows_loc = []
+            if diff_pairs_loc and float(allele_diff_options["weight"]) > 0:
+                diff_queries_loc = flatten_allele_diff_queries(diff_pairs_loc)
+                diff_rows_loc = model.build_binding_pair_rows(
+                    diff_queries_loc, id_prefix="allele_diff"
+                )
+            combined_rows_loc = [
+                *step_rows_loc,
+                *pair_rows_loc,
+                *apc_flat_loc,
+                *swap_rows_loc,
+                *diff_rows_loc,
+            ]
+            return combined_rows_loc, {
+                "selected": sel_indices,
+                "step_rows": step_rows_loc,
+                "hard_cands": hard_cands_loc,
+                "processing_pairs": proc_pairs_loc,
+                "apc_contrasts": apc_contrasts_loc,
+                "apc_flat_rows": apc_flat_loc,
+                "allele_swap_groups": swap_groups_loc,
+                "swap_rows": swap_rows_loc,
+                "allele_diff_pairs": diff_pairs_loc,
+                "diff_rows": diff_rows_loc,
+                "pre_dropped_flanks": pre_dropped_loc,
+            }
 
         def _refill_prefetch(
+            in_flight: int = 0,
             pf_ref=prefetcher,
             ord_ref=order,
             depth_ref=prefetch_depth,
@@ -1558,17 +1691,31 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
                 return
             bs_local = training["batch_size"]
             max_st = training["max_steps"]
+            ckpt_every = int(training.get("checkpoint_every_steps") or 0)
+            base_step = state["steps"] + in_flight
             while pf_ref.pending_count() < depth_ref and prefetch_pos < len(ord_ref):
                 pend = pf_ref.pending_count()
-                if max_st is not None and (state["steps"] + pend) >= max_st:
+                q_step = base_step + pend
+                if max_st is not None and q_step >= max_st:
                     break
-                if segment_for(schedule, state["steps"] + pend) != state.get("segment", 0):
+                if (
+                    validation_interval
+                    and q_step > state["steps"]
+                    and q_step % validation_interval == 0
+                ):
+                    break
+                if ckpt_every and q_step > state["steps"] and q_step % ckpt_every == 0:
+                    break
+                if segment_for(schedule, q_step) != state.get("segment", 0):
                     break
                 sel_i = ord_ref[prefetch_pos : prefetch_pos + bs_local]
-                b_seed = rng.randrange(2**63) if otf_decoy_sampler is not None else None
-                pf_ref.submit(lambda _s=sel_i, _b=b_seed: _prepare_batch(_s, _b))
+                b_seed = rng.randrange(2**63)
+                pf_ref.submit(lambda _s=sel_i, _b=b_seed, _n=q_step: _prepare_batch(_s, _b, _n))
                 prefetch_pos += len(sel_i)
 
+        step_wait_ms_hist: list[float] = []
+        step_wall_ms_hist: list[float] = []
+        step_gpu_ms_hist: list[float] = []
         try:
             _refill_prefetch()
             while (
@@ -1577,17 +1724,34 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
                 and (training["max_steps"] is None or state["steps"] < training["max_steps"])
                 and segment_for(schedule, state["steps"]) == state.get("segment", 0)
             ):
+                t_step_wall_0 = time.perf_counter()
                 prepared_batch = None
                 hard_cands = []
+                pre_dropped_flanks = False
+                pre_apc_flat_rows = None
+                pre_swap_rows = None
+                pre_diff_rows = None
+                step_wait_ms = 0.0
                 if prefetcher is not None and prefetcher.pending_count() > 0:
                     prepared_batch = prefetcher.pop_ready()
-                    step_rows = prepared_batch.rows
-                    selected, hard_cands = prepared_batch.payload
-                    rows = step_rows
+                    step_wait_ms = prefetcher.last_wait_ms
+                    pl = prepared_batch.payload
+                    selected = pl["selected"]
+                    step_rows = pl["step_rows"]
+                    hard_cands = pl["hard_cands"]
+                    processing_pairs = pl["processing_pairs"]
+                    apc_contrasts = pl["apc_contrasts"]
+                    pre_apc_flat_rows = pl["apc_flat_rows"]
+                    allele_swap_groups = pl["allele_swap_groups"]
+                    pre_swap_rows = pl["swap_rows"]
+                    allele_diff_pairs = pl["allele_diff_pairs"]
+                    pre_diff_rows = pl["diff_rows"]
+                    pre_dropped_flanks = bool(pl["pre_dropped_flanks"])
                     identity_rows = []
-                    _refill_prefetch()
+                    _refill_prefetch(in_flight=1)
                     prefetcher.kick_h2d()
                 else:
+                    t_prep_sync_0 = time.perf_counter()
                     selected = order[state["position"] : state["position"] + training["batch_size"]]
                     rows = [index[i] for i in selected]
                     identity_rows = []
@@ -1606,6 +1770,58 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
                         step_rows = otf_decoy_sampler.augment_batch(step_rows, rng)
                         if otf_decoy_sampler.k_hard > 0:
                             hard_cands = otf_decoy_sampler.sample_hard_candidates(rows, rng)
+                    processing_pairs = (
+                        pair_pool.draw(index, rng, pair_options["pairs_per_class"])
+                        if pair_pool is not None
+                        else ()
+                    )
+                    apc_contrasts = (
+                        apc_pool.draw(
+                            index,
+                            rng,
+                            apc_options.get("selectivity_per_step", 4),
+                            apc_options.get("yield_per_step", 4),
+                            apc_options.get("quant_per_step", 0),
+                        )
+                        if apc_pool is not None
+                        else None
+                    )
+                    allele_swap_groups = (
+                        allele_swap_pool.sample_groups(
+                            rows,
+                            rng,
+                            anchors_per_class=int(allele_swap_options.get("anchors_per_class", 12)),
+                            negatives_per_anchor=int(
+                                allele_swap_options.get("negatives_per_anchor", 16)
+                            ),
+                        )
+                        if allele_swap_pool is not None
+                        else ()
+                    )
+                    allele_diff_pairs = (
+                        allele_diff_pool.sample_pairs(
+                            rng,
+                            pairs_per_class=int(allele_diff_options.get("pairs_per_class", 12)),
+                            hard_close_fraction=float(
+                                allele_diff_options.get("hard_close_fraction", 0.65)
+                            ),
+                        )
+                        if allele_diff_pool is not None
+                        else ()
+                    )
+                    if synth_neg_layerer is not None:
+                        step_rows, _ = synth_neg_layerer.augment_batch(
+                            step_rows,
+                            step=state["steps"],
+                            total_steps=planned_steps_for_prefetch,
+                            rng=rng,
+                        )
+                    if causal_neg_gen is not None:
+                        step_rows, _ = causal_neg_gen.augment_batch(
+                            step_rows,
+                            supported_endpoints=supported_endpoints_set,
+                        )
+                    step_wait_ms = (time.perf_counter() - t_prep_sync_0) * 1000.0
                 if otf_decoy_sampler is not None and hard_cands:
                     hard_selected, _hnm_stats = otf_decoy_sampler.select_hard_decoys(
                         model,
@@ -1625,65 +1841,6 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
                     )
                     for group in optimizer.param_groups:
                         group["lr"] = rate * group.get("lr_scale", 1.0)
-                processing_pairs = (
-                    pair_pool.draw(index, rng, pair_options["pairs_per_class"])
-                    if pair_pool is not None
-                    else ()
-                )
-                apc_contrasts = (
-                    apc_pool.draw(
-                        index,
-                        rng,
-                        apc_options.get("selectivity_per_step", 4),
-                        apc_options.get("yield_per_step", 4),
-                        apc_options.get("quant_per_step", 0),
-                    )
-                    if apc_pool is not None
-                    else None
-                )
-                allele_swap_groups = (
-                    allele_swap_pool.sample_groups(
-                        rows,
-                        rng,
-                        anchors_per_class=int(allele_swap_options.get("anchors_per_class", 12)),
-                        negatives_per_anchor=int(
-                            allele_swap_options.get("negatives_per_anchor", 16)
-                        ),
-                    )
-                    if allele_swap_pool is not None
-                    else ()
-                )
-                allele_diff_pairs = (
-                    allele_diff_pool.sample_pairs(
-                        rng,
-                        pairs_per_class=int(allele_diff_options.get("pairs_per_class", 12)),
-                        hard_close_fraction=float(
-                            allele_diff_options.get("hard_close_fraction", 0.65)
-                        ),
-                    )
-                    if allele_diff_pool is not None
-                    else ()
-                )
-                if synth_neg_layerer is not None:
-                    planned_steps = training["max_steps"] or max(
-                        1,
-                        int(training["max_epochs"])
-                        * max(
-                            1, math.ceil(len(base_indices) / max(1, int(training["batch_size"])))
-                        ),
-                    )
-                    step_rows, _ = synth_neg_layerer.augment_batch(
-                        step_rows,
-                        step=state["steps"],
-                        total_steps=planned_steps,
-                        rng=rng,
-                    )
-                if causal_neg_gen is not None:
-                    step_rows, _ = causal_neg_gen.augment_batch(
-                        step_rows,
-                        supported_endpoints=set(model.config.endpoints),
-                    )
-                    prepared_batch = None
                 next_step_num = state["steps"] + 1
                 track_cov = (
                     training["coverage_policy"] != "diagnostic"
@@ -1694,6 +1851,19 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
                         training["max_steps"] is not None and next_step_num >= training["max_steps"]
                     )
                 )
+                log_telem_now = next_step_num == 1 or next_step_num % 25 == 0
+                ev_gpu_start = (
+                    torch.cuda.Event(enable_timing=True)
+                    if (is_cuda_dev and log_telem_now)
+                    else None
+                )
+                ev_gpu_end = (
+                    torch.cuda.Event(enable_timing=True)
+                    if (is_cuda_dev and log_telem_now)
+                    else None
+                )
+                if ev_gpu_start is not None:
+                    ev_gpu_start.record()
                 with prepared_batch_context(model, prepared_batch):
                     step = train_step(
                         model,
@@ -1702,6 +1872,10 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
                         scales,
                         identity_rows=identity_rows,
                         identity_weight=training["identity_weight"],
+                        pre_dropped_flanks=pre_dropped_flanks,
+                        pre_apc_flat_rows=pre_apc_flat_rows,
+                        pre_swap_rows=pre_swap_rows,
+                        pre_diff_rows=pre_diff_rows,
                         **({"track_coverage": False} if not track_cov else {}),
                         **(
                             {
@@ -1748,6 +1922,8 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
                         ),
                         **extra_step_options,
                     )
+                if ev_gpu_end is not None:
+                    ev_gpu_end.record()
                 if pair_pool is not None:
                     state["processing_pair_draws"].append(
                         [b.observation_id for _, b in processing_pairs]
@@ -1766,12 +1942,32 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
                 _el = elapsed_before + (time.monotonic() - start_time)
                 _cur_lr = float(optimizer.param_groups[0]["lr"])
                 _cur_gn = step.get("grad_norm")
+                _step_wall_ms = (time.perf_counter() - t_step_wall_0) * 1000.0
+                step_wait_ms_hist.append(step_wait_ms)
+                step_wall_ms_hist.append(_step_wall_ms)
+                if len(step_wait_ms_hist) > 100:
+                    del step_wait_ms_hist[:-100]
+                    del step_wall_ms_hist[:-100]
                 if _cur_step == 1 or _cur_step % 25 == 0:
+                    _gpu_ms = 0.0
+                    if ev_gpu_start is not None and ev_gpu_end is not None:
+                        ev_gpu_end.synchronize()
+                        _gpu_ms = float(ev_gpu_start.elapsed_time(ev_gpu_end))
+                        step_gpu_ms_hist.append(_gpu_ms)
+                        if len(step_gpu_ms_hist) > 20:
+                            del step_gpu_ms_hist[:-20]
+                    _avg_wait_ms = sum(step_wait_ms_hist) / max(1, len(step_wait_ms_hist))
+                    _avg_wall_ms = sum(step_wall_ms_hist) / max(1, len(step_wall_ms_hist))
+                    _gpu_util_pct = (
+                        round(min(100.0, 100.0 * _gpu_ms / max(1e-3, _step_wall_ms)), 1)
+                        if _gpu_ms > 0.0
+                        else 0.0
+                    )
                     _recent = state["epoch_losses"][-100:]
                     _rmean = sum(_recent) / len(_recent) if _recent else step["loss"]
                     _vram_gb = (
                         round(torch.cuda.max_memory_allocated() / (1024**3), 2)
-                        if torch.cuda.is_available() and str(device).startswith("cuda")
+                        if is_cuda_dev
                         else 0.0
                     )
                     _telem_row = {
@@ -1790,6 +1986,11 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
                         "step_rows": int(sum((step.get("counts") or {}).values())),
                         "total_rows_seen": int(sum(exposures.values())),
                         "vram_gb": _vram_gb,
+                        "prefetch_enabled": bool(prefetcher is not None),
+                        "prep_wait_ms_ma": round(_avg_wait_ms, 2),
+                        "step_wall_ms_ma": round(_avg_wall_ms, 2),
+                        "gpu_step_ms": round(_gpu_ms, 2),
+                        "gpu_busy_pct": _gpu_util_pct,
                         "counts": dict(step.get("counts") or {}),
                     }
                     with (output_dir / "telemetry.jsonl").open("a", encoding="utf-8") as _tf:
@@ -1799,10 +2000,17 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
                     _rmean = sum(_recent) / len(_recent) if _recent else step["loss"]
                     _tgt = f"/{training['max_steps']}" if training.get("max_steps") else ""
                     _gn_str = f" gnorm={_cur_gn:.2f}" if _cur_gn is not None else ""
+                    _avg_wait_ms = sum(step_wait_ms_hist) / max(1, len(step_wait_ms_hist))
+                    _avg_wall_ms = sum(step_wall_ms_hist) / max(1, len(step_wall_ms_hist))
+                    _gpu_str = ""
+                    if step_gpu_ms_hist:
+                        _avg_gpu_ms = sum(step_gpu_ms_hist) / len(step_gpu_ms_hist)
+                        _busy_pct = min(100.0, 100.0 * _avg_gpu_ms / max(1e-3, _avg_wall_ms))
+                        _gpu_str = f" wait={_avg_wait_ms:.1f}ms gpu_busy={_busy_pct:.0f}%"
                     print(
                         f"modular step={_cur_step}{_tgt} loss={_rmean:.4f} "
                         f"lr={_cur_lr:.2e}{_gn_str} "
-                        f"s/step={_el / max(1, _cur_step):.2f} elapsed={_el:.0f}s",
+                        f"s/step={_el / max(1, _cur_step):.2f}{_gpu_str} elapsed={_el:.0f}s",
                         flush=True,
                     )
                 if validation_interval and state["steps"] % validation_interval == 0:
@@ -1811,6 +2019,8 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
                     snapshot()
                 if validation_interval and state["steps"] % validation_interval == 0:
                     break
+                if prefetcher is not None and prefetcher.pending_count() == 0:
+                    _refill_prefetch(in_flight=0)
         finally:
             if prefetcher is not None:
                 prefetcher.close()

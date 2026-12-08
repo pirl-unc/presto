@@ -18,12 +18,18 @@ from __future__ import annotations
 
 from collections import Counter
 import gzip
+import itertools
 from pathlib import Path
 import random
+import threading
 from typing import Any, Mapping, Sequence
 
 from ..data.modular import Observation
-from ..data.multi_prior_negatives import CLASS_I_UNIFORM_LENGTHS, CLASS_II_UNIFORM_LENGTHS
+from ..data.multi_prior_negatives import (
+    CLASS_I_LONG_LENGTHS,
+    CLASS_I_UNIFORM_LENGTHS,
+    CLASS_II_UNIFORM_LENGTHS,
+)
 
 _AA20 = frozenset("ACDEFGHIKLMNPQRSTVWY")
 
@@ -144,6 +150,9 @@ class OnTheFlyElutionDecoySampler:
         k_uniform: int = 4,
         k_same_protein: int = 2,
         class1_lengths: Sequence[int] = CLASS_I_UNIFORM_LENGTHS,
+        class1_long_lengths: Sequence[int] = CLASS_I_LONG_LENGTHS,
+        class1_long_fraction: float = 0.0,
+        class1_parent_length_fraction: float = 0.0,
         class2_lengths: Sequence[int] = CLASS_II_UNIFORM_LENGTHS,
         class2_core_lengths: Sequence[int] = tuple(range(13, 20)),
         class2_core_fraction: float = 0.0,
@@ -163,6 +172,14 @@ class OnTheFlyElutionDecoySampler:
             raise ValueError("hard_pool_size must be >= k_hard when k_hard > 0")
         if float(hard_negative_weight) <= 0.0:
             raise ValueError("hard_negative_weight must be positive")
+        c1_long_f = float(class1_long_fraction)
+        c1_parent_f = float(class1_parent_length_fraction)
+        if not (0.0 <= c1_long_f <= 1.0) or not (0.0 <= c1_parent_f <= 1.0):
+            raise ValueError(
+                "class1_long_fraction and class1_parent_length_fraction must be in [0, 1]"
+            )
+        if c1_long_f + c1_parent_f > 1.0 + 1e-9:
+            raise ValueError("class1_long_fraction + class1_parent_length_fraction must be <= 1.0")
         c2_core_f = float(class2_core_fraction)
         c2_parent_f = float(class2_parent_length_fraction)
         if not (0.0 <= c2_core_f <= 1.0) or not (0.0 <= c2_parent_f <= 1.0):
@@ -177,6 +194,11 @@ class OnTheFlyElutionDecoySampler:
         self.k_hard = int(k_hard)
         self.hard_negative_weight = float(hard_negative_weight)
         self.class1_lengths = tuple(int(x) for x in class1_lengths)
+        self.class1_long_lengths = tuple(int(x) for x in class1_long_lengths)
+        if c1_long_f > 0.0 and not self.class1_long_lengths:
+            raise ValueError("class1_long_lengths must be non-empty when class1_long_fraction > 0")
+        self.class1_long_fraction = c1_long_f
+        self.class1_parent_length_fraction = c1_parent_f
         self.class2_lengths = tuple(int(x) for x in class2_lengths)
         self.class2_core_lengths = tuple(int(x) for x in class2_core_lengths)
         if c2_core_f > 0.0 and not self.class2_core_lengths:
@@ -205,7 +227,8 @@ class OnTheFlyElutionDecoySampler:
         self.excluded_il_keys = frozenset(file_il | set(excluded_il_keys))
         self.excluded_kmers8 = frozenset(file_k8 | set(excluded_kmers8))
         self.counts: Counter[str] = Counter()
-        self._decoy_seq_counter = 0
+        self._counts_lock = threading.Lock()
+        self._decoy_seq_iter = itertools.count(1)
 
     def _is_forbidden(self, peptide: str) -> bool:
         if _il_key(peptide) in self.excluded_il_keys:
@@ -320,8 +343,7 @@ class OnTheFlyElutionDecoySampler:
         loss_weight: float | None = None,
         count_metric: bool = True,
     ) -> Observation:
-        self._decoy_seq_counter += 1
-        seq_id = self._decoy_seq_counter
+        seq_id = next(self._decoy_seq_iter)
         # Direct shallow clone avoids dataclasses.replace() reflection (~18x faster in tight loops)
         p_ctx = parent.context
         ctx = object.__new__(type(p_ctx))
@@ -344,8 +366,9 @@ class OnTheFlyElutionDecoySampler:
             "measurement_id": f"{parent.observation_id}:neg:{seq_id}",
         }
         if count_metric:
-            self.counts[method] += 1
-            self.counts[f"class_{mhc_class}"] += 1
+            with self._counts_lock:
+                self.counts[method] += 1
+                self.counts[f"class_{mhc_class}"] += 1
 
         obs = object.__new__(type(parent))
         obs_d = parent.__dict__.copy()
@@ -406,7 +429,17 @@ class OnTheFlyElutionDecoySampler:
             for _ in range(n_unif_needed):
                 sample_lengths = lengths
                 decoy_method = "uniform_length_proteome"
-                if mhc_class == "II" and (
+                if mhc_class == "I" and (
+                    self.class1_long_fraction > 0.0 or self.class1_parent_length_fraction > 0.0
+                ):
+                    u_draw = rng.random()
+                    if u_draw < self.class1_parent_length_fraction and p_len > 0:
+                        sample_lengths = (p_len,)
+                        decoy_method = "parent_length_proteome"
+                    elif u_draw < self.class1_parent_length_fraction + self.class1_long_fraction:
+                        sample_lengths = self.class1_long_lengths
+                        decoy_method = "long_tail_proteome"
+                elif mhc_class == "II" and (
                     self.class2_core_fraction > 0.0 or self.class2_parent_length_fraction > 0.0
                 ):
                     u_draw = rng.random()
@@ -458,7 +491,15 @@ class OnTheFlyElutionDecoySampler:
             seen_il: set[str] = {_il_key(row.peptide)}
             for _ in range(self.hard_pool_size):
                 sample_lengths = lengths
-                if mhc_class == "II" and (
+                if mhc_class == "I" and (
+                    self.class1_long_fraction > 0.0 or self.class1_parent_length_fraction > 0.0
+                ):
+                    u_draw = rng.random()
+                    if u_draw < self.class1_parent_length_fraction and p_len > 0:
+                        sample_lengths = (p_len,)
+                    elif u_draw < self.class1_parent_length_fraction + self.class1_long_fraction:
+                        sample_lengths = self.class1_long_lengths
+                elif mhc_class == "II" and (
                     self.class2_core_fraction > 0.0 or self.class2_parent_length_fraction > 0.0
                 ):
                     u_draw = rng.random()

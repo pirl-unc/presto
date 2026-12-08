@@ -211,7 +211,8 @@ def allele_diff_loss(
     *,
     beta: float = 0.5,
     precomputed_outputs=None,
-) -> tuple[torch.Tensor | None, dict[str, float]]:
+    defer_sync: bool = False,
+) -> tuple[torch.Tensor | None, dict[str, Any]]:
     """Compute class-balanced Huber loss on within-peptide cross-allele binding differences."""
     if not pairs:
         return None, {}
@@ -238,7 +239,7 @@ def allele_diff_loss(
         by_cls_idx[p.mhc_class].append(i)
 
     cls_losses: list[torch.Tensor] = []
-    stats: dict[str, float] = {"allele_diff_pairs": float(len(pairs))}
+    stats: dict[str, Any] = {"allele_diff_pairs": float(len(pairs))}
     for mhc_class in ("I", "II"):
         idxs = by_cls_idx[mhc_class]
         if not idxs:
@@ -249,15 +250,21 @@ def allele_diff_loss(
         c_loss = F.smooth_l1_loss(pd_c, td_c, beta=float(beta))
         cls_losses.append(c_loss)
         with torch.no_grad():
-            mae_log10 = float((pd_c - td_c).abs().mean().item() * denom)
-            sign_acc = float(((pd_c * td_c) > 0).float().mean().item())
-        stats[f"allele_diff_loss_{mhc_class}"] = float(c_loss.detach())
-        stats[f"allele_diff_mae_log10_{mhc_class}"] = mae_log10
-        stats[f"allele_diff_sign_acc_{mhc_class}"] = sign_acc
+            mae_t = (pd_c - td_c).abs().mean() * denom
+            sign_t = ((pd_c * td_c) > 0).float().mean()
+        stats[f"allele_diff_loss_{mhc_class}"] = (
+            c_loss.detach() if defer_sync else float(c_loss.detach())
+        )
+        stats[f"allele_diff_mae_log10_{mhc_class}"] = (
+            mae_t.detach() if defer_sync else float(mae_t.item())
+        )
+        stats[f"allele_diff_sign_acc_{mhc_class}"] = (
+            sign_t.detach() if defer_sync else float(sign_t.item())
+        )
         stats[f"allele_diff_pairs_{mhc_class}"] = float(len(idxs))
 
     if not cls_losses:
         return None, {}
     total = torch.stack(cls_losses).mean()
-    stats["allele_diff_loss"] = float(total.detach())
+    stats["allele_diff_loss"] = total.detach() if defer_sync else float(total.detach())
     return total, stats
