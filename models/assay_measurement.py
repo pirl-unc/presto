@@ -36,17 +36,23 @@ class AssayMeasurementLayer(nn.Module):
         head_mode="nonlinear",
         direct_dg_polarity_aligned=False,
         allele_width=None,
+        external_dg=False,
     ):
         super().__init__()
         if head_mode not in ASSAY_HEAD_MODES:
             raise ValueError(
                 f"assay head_mode must be one of {ASSAY_HEAD_MODES}; got {head_mode!r}"
             )
+        if external_dg and head_mode not in ("monotone_scalar", "monotone_calibrated"):
+            raise ValueError(
+                "external_dg requires monotone_scalar or monotone_calibrated head_mode"
+            )
         self.tracks = tracks
         self.embedding_dim = embedding_dim
         self.head_mode = head_mode
         self.direct_dg_polarity_aligned = bool(direct_dg_polarity_aligned)
         self.allele_width = int(allele_width) if allele_width is not None else int(width)
+        self.external_dg = bool(external_dg)
         self.vocabulary = {
             axis: tuple(
                 sorted(
@@ -58,10 +64,14 @@ class AssayMeasurementLayer(nn.Module):
             for axis in AXES
         }
         if head_mode in ("monotone_scalar", "monotone_calibrated"):
-            self.decoder = nn.Sequential(
-                nn.Linear(width, width),
-                nn.GELU(),
-                nn.Linear(width, 1),
+            self.decoder = (
+                None
+                if self.external_dg
+                else nn.Sequential(
+                    nn.Linear(width, width),
+                    nn.GELU(),
+                    nn.Linear(width, 1),
+                )
             )
             self.scale_factors = nn.ModuleDict(
                 {
@@ -300,8 +310,57 @@ class AssayMeasurementLayer(nn.Module):
             values = values + dg_sign * direct_dg.to(dtype=values.dtype).unsqueeze(0)
         return {track.key: values[idx] for idx, track in enumerate(endpoint_tracks)}
 
+    def score_from_dg(
+        self,
+        dg: torch.Tensor,
+        endpoint: str,
+        track=None,
+        *,
+        allele_repr=None,
+        peptide=None,
+    ) -> torch.Tensor:
+        """Map an externally computed physical free-energy latent `dg` to an assay readout."""
+        return self._monotone_affine(
+            dg,
+            endpoint,
+            track,
+            allele_repr=allele_repr,
+            peptide=peptide,
+        )
+
+    def forward_from_dg(
+        self,
+        dg: torch.Tensor,
+        endpoint: str,
+        *,
+        allele_repr=None,
+        peptide=None,
+        only_track=None,
+    ) -> dict[str, torch.Tensor]:
+        endpoint_tracks = (
+            [only_track]
+            if only_track is not None
+            else [track for track in self.tracks if track.endpoint == endpoint]
+        )
+        if not endpoint_tracks:
+            return {}
+        return {
+            track.key: self._monotone_affine(
+                dg,
+                endpoint,
+                track,
+                allele_repr=allele_repr,
+                peptide=peptide,
+            )
+            for track in endpoint_tracks
+        }
+
     def dependencies(self, endpoint):
-        names = {f"assay_layer.decoder.{name}" for name, _ in self.decoder.named_parameters()}
+        names = (
+            {f"assay_layer.decoder.{name}" for name, _ in self.decoder.named_parameters()}
+            if self.decoder is not None
+            else set()
+        )
         if self.head_mode in ("monotone_scalar", "monotone_calibrated"):
             names.add(f"assay_layer.scale_factors.endpoint.{endpoint}")
             names.add(f"assay_layer.bias_factors.endpoint.{endpoint}")
@@ -318,7 +377,11 @@ class AssayMeasurementLayer(nn.Module):
         return names
 
     def trained(self, track, evidence):
-        names = {f"assay_layer.decoder.{name}" for name, _ in self.decoder.named_parameters()}
+        names = (
+            {f"assay_layer.decoder.{name}" for name, _ in self.decoder.named_parameters()}
+            if self.decoder is not None
+            else set()
+        )
         if self.head_mode in ("monotone_scalar", "monotone_calibrated"):
             for axis in AXES:
                 names.add(f"assay_layer.scale_factors.{axis}.{getattr(track, axis)}")

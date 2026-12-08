@@ -1,0 +1,517 @@
+"""Unit tests for Presto v5.0 PMHCBiophysicsCore and CausalCrossEndpointNegativeGenerator."""
+
+from __future__ import annotations
+
+import math
+
+import pytest
+import torch
+
+from presto.data.modular import Context, MHCInput, Observation, TargetScale
+from presto.models.kinetics_latent import LOG10_LN2_OVER_60, PMHCBiophysicsCore
+from presto.training.causal_negatives import (
+    CausalCrossEndpointNegativeGenerator,
+    CausalNegativeConfig,
+)
+
+
+def _sample_mhc(cls_k: str = "I") -> MHCInput:
+    if cls_k == "I":
+        return MHCInput(
+            groove1="GSHSMRYFFTSVSRPGRGEPRFIAVGYVDDTQFVRFDSDAASQRMEPRAPWIEQEGPEYWDGETRKVKAHSQTHRVDLGTLRGYYNQSEA",
+            groove2="GSHTVQRMYGCDVGSDWRFLRGYHQYAYDGKDYIALKEDLRSWTAADMAAQTTKHKWEAAHVAEQLRAYLEGTCVEWLRRYLENGKETLQR",
+            mhc_class="I",
+        )
+    return MHCInput(
+        groove1="IKEEHVIIQAEFYLNPDQSGEFMFDFDGDEIFHVDMAKKETVWRLEEFGRFASFEAQGALANIAVDKANLEIMTKRSNYTPITN",
+        groove2="GDTRPRFLWQLKFECHFFNGTERVRLLERCIYNQEESVRFDSDVGEYRAVTELGRPDAEYWNSQKDLLEQRRAAVDTYCRHNYGVGESFTVQR",
+        mhc_class="II",
+    )
+
+
+def test_biophysics_core_exact_identities_and_target_scale_roundtrip():
+    torch.manual_seed(0)
+    core = PMHCBiophysicsCore(d_model=32, soft_coop=False, use_study_offset=True)
+    scales = {
+        "ic50": TargetScale(2.31, 1.42, 1000),
+        "kd": TargetScale(2.10, 1.35, 500),
+        "koff": TargetScale(-3.20, 1.15, 42),
+        "kon": TargetScale(3.85, 0.95, 26),
+        "half_life": TargetScale(1.98, 0.88, 21000),
+        "td50": TargetScale(51.7, 9.8, 520),
+    }
+    core.set_target_scales(scales)
+    core.eval()
+
+    with torch.no_grad():
+        hidden = torch.randn(6, 32)
+        direct_dg = torch.randn(6) * 0.5
+        stab_pb = torch.randn(6) * 0.3
+        lat = core.intrinsic_latents(hidden, direct_dg=direct_dg, stability_pb=stab_pb)
+
+        # 1. kon strictly bounded in [1.5, 7.5] even for huge inputs
+        big_lat = core.intrinsic_latents(torch.randn(4, 32) * 500.0)
+        assert float(big_lat["log10_kon"].min()) >= 1.5 - 1e-5
+        assert float(big_lat["log10_kon"].max()) <= 7.5 + 1e-5
+
+        # 2. Exact physical identities preserved through TargetScale encode -> decode
+        pred_koff = core.predict_kinetic_encoded("koff", lat, "I", include_assay_offset=False)
+        pred_kon = core.predict_kinetic_encoded("kon", lat, "I", include_assay_offset=False)
+        pred_hl = core.predict_kinetic_encoded("half_life", lat, "I", include_assay_offset=False)
+        pred_kd = core.encode_physical("kd", lat["log10_kd"])
+
+        for i in range(6):
+            koff_phys = scales["koff"].decode(float(pred_koff[i]))
+            kon_phys = scales["kon"].decode(float(pred_kon[i]))
+            hl_phys = scales["half_life"].decode(float(pred_hl[i]))
+            kd_phys = scales["kd"].decode(float(pred_kd[i]))
+            assert hl_phys == pytest.approx(LOG10_LN2_OVER_60 - koff_phys, abs=1e-5)
+            assert kd_phys == pytest.approx(koff_phys - kon_phys + 9.0, abs=1e-5)
+            # Check physical half-life vs koff in linear units: t1/2(min) == ln(2) / (60 * koff)
+            assert 10.0**hl_phys == pytest.approx(
+                math.log(2.0) / (60.0 * (10.0**koff_phys)), rel=1e-4
+            )
+
+
+def test_biophysics_core_bidirectional_gradients_and_eval_zero_study_offset():
+    torch.manual_seed(1)
+    core = PMHCBiophysicsCore(d_model=16, soft_coop=False, use_study_offset=True)
+    with torch.no_grad():
+        core.study_offset.weight.fill_(0.75)
+
+    hidden = torch.randn(3, 16, requires_grad=True)
+    direct_dg = torch.randn(3, requires_grad=True)
+    row = Observation(
+        observation_id="hl1",
+        source="iedb",
+        endpoint="half_life",
+        peptide="SIINFEKL",
+        mhc=(_sample_mhc("I"),),
+        value=60.0,
+        unit="min",
+        split="train",
+        provenance={"study_id": "PMID:12345"},
+    )
+
+    core.train()
+    lat_tr = core.intrinsic_latents(hidden, direct_dg=direct_dg)
+    out_tr = core.predict_kinetic_encoded("half_life", lat_tr, "I", row=row)
+    # Study offset must be active during training and exact 0.0 during eval
+    core.eval()
+    out_ev = core.predict_kinetic_encoded("half_life", lat_tr, "I", row=row)
+    assert float((out_tr - out_ev).detach().abs().mean()) > 0.1
+
+    # Half-life loss must backpropagate directly into direct_dg and koff_head (bidirectional!)
+    core.train()
+    out_tr.sum().backward()
+    assert direct_dg.grad is not None and float(direct_dg.grad.abs().sum()) > 0.0
+    assert core.koff_head.weight.grad is not None
+    assert float(core.koff_head.weight.grad.abs().sum()) > 0.0
+
+    # Td50 loss must backpropagate into both koff_head and kon_head
+    core.zero_grad(set_to_none=True)
+    lat2 = core.intrinsic_latents(torch.randn(3, 16))
+    td = core.predict_kinetic_encoded("td50", lat2, "I")
+    td.sum().backward()
+    assert core.kon_head.weight.grad is not None
+    assert float(core.kon_head.weight.grad.abs().sum()) > 0.0
+
+
+def test_causal_cross_endpoint_negatives_rules_and_guardrails():
+    mhc_i = _sample_mhc("I")
+    mhc_ii = _sample_mhc("II")
+    # Existing positive MS observation with I/L equivalent peptide ("NLVPMVATV" vs "NIVPMVATV")
+    train_pos = [
+        Observation(
+            observation_id="pos_elut",
+            source="ms",
+            endpoint="elution_observation",
+            peptide="NIVPMVATV",
+            mhc=(mhc_i,),
+            value=1.0,
+            unit="binary",
+            split="train",
+        ),
+    ]
+    gen = CausalCrossEndpointNegativeGenerator(
+        train_pos,
+        config=CausalNegativeConfig(
+            enable_quant_nonbinder=True,
+            enable_qual_nonbinder=True,
+            enable_unstable_half_life=True,
+        ),
+    )
+
+    batch = [
+        # Eligible C1a quant non-binder (Class I) -> emits elution + CD8+ tcell
+        Observation(
+            observation_id="nb_q1",
+            source="iedb",
+            endpoint="ic50",
+            peptide="AAAAAAAAA",
+            mhc=(mhc_i,),
+            value=50000.0,
+            qualifier=">",
+            unit="nM",
+            split="train",
+        ),
+        # Excluded from elution because I/L-equivalent pair was observed positive in MS!
+        Observation(
+            observation_id="nb_collision",
+            source="iedb",
+            endpoint="ic50",
+            peptide="NLVPMVATV",
+            mhc=(mhc_i,),
+            value=50000.0,
+            qualifier=">",
+            unit="nM",
+            split="train",
+        ),
+        # Multi-allele bag must be skipped
+        Observation(
+            observation_id="nb_multi",
+            source="iedb",
+            endpoint="ic50",
+            peptide="CCCCCCCCC",
+            mhc=(mhc_i, mhc_i),
+            value=50000.0,
+            qualifier=">",
+            unit="nM",
+            split="train",
+        ),
+        # Eligible C2 ultra-unstable Class I half-life (<= 5 min)
+        Observation(
+            observation_id="hl_fast",
+            source="stab",
+            endpoint="half_life",
+            peptide="DDDDDDDDD",
+            mhc=(mhc_i,),
+            value=1.5,
+            qualifier="=",
+            unit="min",
+            split="train",
+        ),
+        # Eligible C1b Class II HT qualitative non-binder (downweighted to 0.10)
+        Observation(
+            observation_id="nb_ht2",
+            source="ht_multiplexed_binding",
+            endpoint="qualitative_binding",
+            peptide="PKYVKQNTLKLAT",
+            mhc=(mhc_ii,),
+            value=0.0,
+            qualifier="=",
+            unit="binary",
+            split="train",
+        ),
+        # Biologically INVALID reverse cases: negative T-cell & negative elution MUST emit nothing
+        Observation(
+            observation_id="neg_tc",
+            source="iedb",
+            endpoint="tcell_response",
+            peptide="EEEEEEEEE",
+            mhc=(mhc_i,),
+            value=0.0,
+            unit="binary",
+            split="train",
+            context=Context(coreceptor="CD8"),
+        ),
+        Observation(
+            observation_id="neg_elut",
+            source="ms",
+            endpoint="elution_observation",
+            peptide="FFFFFFFFF",
+            mhc=(mhc_i,),
+            value=0.0,
+            unit="binary",
+            split="train",
+        ),
+    ]
+
+    augmented, counts = gen.augment_batch(batch)
+    emitted = augmented[len(batch) :]
+    ids = {r.observation_id for r in emitted}
+
+    assert "cneg_elut:nb_q1" in ids and "cneg_tc:nb_q1" in ids
+    # Collision skipped for elution, still allowed for tcell
+    assert "cneg_elut:nb_collision" not in ids and "cneg_tc:nb_collision" in ids
+    # Multi-allele skipped completely
+    assert "cneg_elut:nb_multi" not in ids and "cneg_tc:nb_multi" not in ids
+    # Ultra-unstable half_life emits both
+    assert "cneg_elut:hl_fast" in ids and "cneg_tc:hl_fast" in ids
+    # HT Class II qualitative non-binder gets downweighted 0.10
+    ht_elut = next(r for r in emitted if r.observation_id == "cneg_elut:nb_ht2")
+    assert ht_elut.provenance["loss_weight"] == pytest.approx(0.10)
+    ht_tc = next(r for r in emitted if r.observation_id == "cneg_tc:nb_ht2")
+    assert ht_tc.context.coreceptor == "CD4"
+    # Reverse invalid sources emitted nothing
+    assert not any(oid.endswith(":neg_tc") or oid.endswith(":neg_elut") for oid in ids)
+    assert counts["c1a_quant_nonbinder:elution"] == 1
+    assert counts["c2_unstable_hl:elution"] == 1
+
+
+def test_unified_pocket_bilinear_param_savings_parity_and_grad_scaling():
+    from presto.models.imgt_groove import DirectPocketBilinearHead, UnifiedPocketBilinearBasis
+
+    torch.manual_seed(7)
+    old_params = (
+        sum(
+            p.numel()
+            for p in DirectPocketBilinearHead(
+                ("I", "II"), d_rank=24, d_hidden=192, shared_factor=True
+            ).parameters()
+        )
+        + sum(
+            p.numel()
+            for p in DirectPocketBilinearHead(
+                ("I", "II"), d_rank=24, d_hidden=192, shared_factor=True
+            ).parameters()
+        )
+        + sum(
+            p.numel()
+            for p in DirectPocketBilinearHead(
+                ("I", "II"), d_rank=16, d_hidden=128, shared_factor=True
+            ).parameters()
+        )
+    )
+    uni = UnifiedPocketBilinearBasis(
+        ("I", "II"), d_rank=32, d_hidden=96, elution_basis_grad_scale=0.0
+    )
+    uni_params = sum(p.numel() for p in uni.parameters())
+    assert uni_params < old_params * 0.55, (
+        f"expected >45% param savings: {uni_params} vs {old_params}"
+    )
+
+    uni.eval()
+    core_ids = torch.randint(0, 20, (4, 9))
+    pan_ids = torch.randint(0, 20, (4, 202))
+    pfr = torch.tensor([[0.0, 0.0, math.log1p(9.0)]] * 4)
+    a_all, e_all, s_all = uni.forward_all(core_ids, pan_ids, pfr, "I", same_chain=True)
+    assert torch.allclose(
+        a_all, uni.forward_task("affinity", core_ids, pan_ids, pfr, "I", same_chain=True), atol=1e-6
+    )
+    assert torch.allclose(
+        e_all, uni.forward_task("elution", core_ids, pan_ids, pfr, "I", same_chain=True), atol=1e-6
+    )
+    assert torch.allclose(
+        s_all,
+        uni.forward_task("stability", core_ids, pan_ids, pfr, "I", same_chain=True),
+        atol=1e-6,
+    )
+
+    # With elution_basis_grad_scale=0.0, elution loss must produce exact 0.0 grad on shared_mhc_v
+    uni.train()
+    uni.zero_grad(set_to_none=True)
+    with torch.no_grad():
+        uni.task_readouts["elution"].shared_linear.weight.fill_(0.05)
+    e_out = uni.forward_task("elution", core_ids, pan_ids, pfr, "I", same_chain=True)
+    e_out.sum().backward()
+    assert uni.shared_mhc_v.grad is None or float(uni.shared_mhc_v.grad.abs().sum()) == 0.0
+
+
+def test_full_modular_presto_v50_unified_biophysics_end_to_end_and_warmstart(tmp_path):
+    from presto.models.defaults import default_model_config
+    from presto.models.presto import Presto, PrestoConfig
+    from presto.training.modular import (
+        initialize_from_checkpoint,
+        load_checkpoint,
+        save_checkpoint,
+        train_step,
+    )
+
+    torch.manual_seed(11)
+    mhc_i = _sample_mhc("I")
+    mhc_ii = _sample_mhc("II")
+    base_d = default_model_config(
+        d_model=32,
+        n_layers=1,
+        n_heads=4,
+        d_ff=64,
+        assay_head_mode="monotone_calibrated",
+        groove_topology_embedding=True,
+        unified_pocket_bilinear=True,
+        unified_pocket_elution_grad_scale=0.25,
+        pmhc_biophysics_core=True,
+        pmhc_biophysics_soft_coop=False,
+    )
+    cfg = PrestoConfig.from_dict(base_d)
+    model = Presto(cfg)
+
+    # Confirm 3 legacy pocket bilinears & 4 disconnected kinetic heads are deleted!
+    assert hasattr(model, "unified_pocket_bilinear")
+    assert hasattr(model, "biophysics_core")
+    assert not hasattr(model, "direct_pocket_bilinear")
+    assert not hasattr(model, "elution_pocket_bilinear")
+    assert not hasattr(model, "stability_pocket_bilinear")
+    for k_ep in ("half_life", "koff", "kon", "td50"):
+        assert k_ep not in model.heads
+    assert model.assay_layer.decoder is None
+
+    scales = {
+        ep: TargetScale(mean, std, 100)
+        for ep, (mean, std) in {
+            "ic50": (2.5, 1.4),
+            "ec50": (2.5, 1.4),
+            "kd": (2.4, 1.3),
+            "kd_via_ic50": (2.4, 1.3),
+            "kd_via_ec50": (2.4, 1.3),
+            "half_life": (2.0, 0.9),
+            "koff": (-3.5, 1.1),
+            "kon": (4.0, 0.8),
+            "td50": (52.0, 9.0),
+        }.items()
+    }
+    model.biophysics_core.set_target_scales(scales)
+
+    rows = [
+        Observation(
+            "r_ic50", "iedb", "ic50", "NLVPMVATV", (mhc_i,), value=120.0, unit="nM", split="train"
+        ),
+        Observation(
+            "r_hl",
+            "stab",
+            "half_life",
+            "NLVPMVATV",
+            (mhc_i,),
+            value=240.0,
+            unit="min",
+            split="train",
+        ),
+        Observation(
+            "r_koff", "iedb", "koff", "NLVPMVATV", (mhc_i,), value=5e-5, unit="1/s", split="train"
+        ),
+        Observation(
+            "r_kon", "iedb", "kon", "NLVPMVATV", (mhc_i,), value=1e4, unit="1/(M*s)", split="train"
+        ),
+        Observation(
+            "r_td50", "iedb", "td50", "NLVPMVATV", (mhc_i,), value=58.0, unit="C", split="train"
+        ),
+        Observation(
+            "r_qb",
+            "iedb",
+            "qualitative_binding",
+            "PKYVKQNTLKLAT",
+            (mhc_ii,),
+            value=1.0,
+            unit="binary",
+            split="train",
+        ),
+        Observation(
+            "r_elut_p",
+            "ms",
+            "elution_observation",
+            "NLVPMVATV",
+            (mhc_i,),
+            value=1.0,
+            unit="binary",
+            split="train",
+        ),
+        Observation(
+            "r_elut_n",
+            "ms",
+            "elution_observation",
+            "AAAAAAAAA",
+            (mhc_i,),
+            value=0.0,
+            unit="binary",
+            split="train",
+        ),
+        Observation(
+            "r_tc",
+            "iedb",
+            "tcell_response",
+            "NLVPMVATV",
+            (mhc_i,),
+            value=1.0,
+            unit="binary",
+            split="train",
+            context=Context(coreceptor="CD8"),
+            tcell_track=cfg.tcell_tracks[0],
+        ),
+    ]
+
+    # Check vectorized vs non-vectorized exact parity
+    model.eval()
+    with torch.no_grad():
+        model._disable_batch_vectorization = False
+        out_vec = model(rows)
+        model._disable_batch_vectorization = True
+        out_seq = model(rows)
+        model._disable_batch_vectorization = False
+    for pv, ps in zip(out_vec, out_seq, strict=True):
+        assert float(pv.value) == pytest.approx(float(ps.value), abs=1e-4)
+
+    # Run train_step + save_checkpoint -> load_checkpoint round-trip
+    model.train()
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    res = train_step(model, opt, rows, scales, bio_prior_anchor_weight=0.05)
+    assert math.isfinite(float(res["loss"]))
+    ckpt_v5 = tmp_path / "v50.pt"
+    save_checkpoint(ckpt_v5, model, scales)
+    reloaded, _, _ = load_checkpoint(ckpt_v5)
+    assert hasattr(reloaded, "unified_pocket_bilinear") and hasattr(reloaded, "biophysics_core")
+
+    # Warm-start migration from legacy v4.10 checkpoint -> v5.0 unified biophysics model
+    v410_d = default_model_config(
+        d_model=32,
+        n_layers=1,
+        n_heads=4,
+        d_ff=64,
+        assay_head_mode="nonlinear",
+        groove_topology_embedding=True,
+    )
+    v410_model = Presto(PrestoConfig.from_dict(v410_d))
+    ckpt_v4 = tmp_path / "v410_parent.pt"
+    save_checkpoint(ckpt_v4, v410_model, scales)
+
+    v5_fresh = Presto(cfg)
+    migration = initialize_from_checkpoint(v5_fresh, ckpt_v4, allow_interaction_expansion=True)
+    assert len(migration["inherited_parameters"]) > 20
+
+    # Also verify pmhc_biophysics_soft_coop=True works end-to-end with finite loss & regularization
+    soft_d = dict(base_d)
+    soft_d["pmhc_biophysics_soft_coop"] = True
+    soft_model = Presto(PrestoConfig.from_dict(soft_d))
+    soft_model.biophysics_core.set_target_scales(scales)
+    soft_opt = torch.optim.AdamW(soft_model.parameters(), lr=1e-3)
+    soft_res = train_step(soft_model, soft_opt, rows, scales, bio_prior_anchor_weight=0.05)
+    assert math.isfinite(float(soft_res["loss"]))
+
+
+def test_teipp_guard_skips_tap_ko_anchors_on_signal_peptides():
+    from presto.training.apc_contrasts import _looks_like_teipp_or_signal
+
+    mhc_i = _sample_mhc("I")
+    sig_row = Observation(
+        "s1",
+        "ms",
+        "elution_observation",
+        "LLALLLVLL",
+        (mhc_i,),
+        value=1.0,
+        unit="binary",
+        split="train",
+        context=Context(n_terminus=True),
+    )
+    hydro_row = Observation(
+        "s2",
+        "ms",
+        "elution_observation",
+        "MLAVVLLLA",
+        (mhc_i,),
+        value=1.0,
+        unit="binary",
+        split="train",
+    )
+    cyto_row = Observation(
+        "c1",
+        "ms",
+        "elution_observation",
+        "NLVPMVATV",
+        (mhc_i,),
+        value=1.0,
+        unit="binary",
+        split="train",
+    )
+    assert _looks_like_teipp_or_signal(sig_row) is True
+    assert _looks_like_teipp_or_signal(hydro_row) is True
+    assert _looks_like_teipp_or_signal(cyto_row) is False

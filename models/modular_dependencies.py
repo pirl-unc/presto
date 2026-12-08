@@ -18,6 +18,8 @@ def staged_elution_parameters(model):
                 "elution_flank_cnn.",
                 "elution_pmhc_mlp.",
                 "elution_pocket_bilinear.",
+                "unified_pocket_bilinear.",
+                "biophysics_core.",
                 "elution_mhc_abundance_",
                 "qual_binding_allele_offset.",
                 "elution_binding_",
@@ -28,6 +30,8 @@ def staged_elution_parameters(model):
                 "imgt_pocket_cross.",
                 "imgt_pocket_allele_encoder.",
                 "direct_pocket_bilinear.",
+                "unified_pocket_bilinear.",
+                "biophysics_core.",
                 "groove_self_attn.",
                 "groove_self_norm.",
                 "groove_self_gate",
@@ -95,6 +99,8 @@ def parameter_dependencies(model, target):
                 "imgt_pocket_cross.",
                 "imgt_pocket_allele_encoder.",
                 "direct_pocket_bilinear.",
+                "unified_pocket_bilinear.",
+                "biophysics_core.",
                 "groove_self_attn.",
                 "groove_self_norm.",
                 "groove_self_gate",
@@ -208,12 +214,25 @@ def parameter_dependencies(model, target):
             exact.update(model.assay_layer.dependencies(target))
             if hasattr(model, "direct_pocket_bilinear"):
                 prefixes.add("direct_pocket_bilinear.")
+            if hasattr(model, "unified_pocket_bilinear"):
+                prefixes.add("unified_pocket_bilinear.")
+            if hasattr(model, "biophysics_core"):
+                prefixes.add("biophysics_core.")
             if hasattr(model, "assay_class_offset"):
                 for cls_key in (f"{target}__I", f"{target}__II"):
                     if cls_key in model.assay_class_offset:
                         exact.add(f"assay_class_offset.{cls_key}")
         else:
             prefixes.add(f"heads.{target}.")
+            if hasattr(model, "biophysics_core") and target in (
+                "half_life",
+                "koff",
+                "kon",
+                "td50",
+            ):
+                prefixes.add("biophysics_core.")
+                if hasattr(model, "unified_pocket_bilinear"):
+                    prefixes.add("unified_pocket_bilinear.")
             if target == "half_life" and getattr(model.config, "stability_pocket_bilinear", False):
                 prefixes.update(
                     (

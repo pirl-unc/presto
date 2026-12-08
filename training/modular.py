@@ -351,6 +351,19 @@ def batch_loss(
         and hasattr(model.assay_layer, "artifact_l2_penalty")
     ):
         base_loss = base_loss + 0.002 * model.assay_layer.artifact_l2_penalty()
+    if hasattr(model, "biophysics_core"):
+        bio_buf = getattr(model, "_last_biophysics_latents", None) or []
+        agg_lat = None
+        if bio_buf:
+            kon_all = torch.cat([b["log10_kon"].reshape(-1) for b in bio_buf], dim=0)
+            coop_list = [
+                b["delta_coop"].reshape(-1) for b in bio_buf if b.get("delta_coop") is not None
+            ]
+            agg_lat = {
+                "log10_kon": kon_all,
+                "delta_coop": torch.cat(coop_list, dim=0) if coop_list else None,
+            }
+        base_loss = base_loss + model.biophysics_core.regularization_penalty(agg_lat)
     return base_loss, dict(counts)
 
 
@@ -1347,6 +1360,10 @@ def initialize_from_checkpoint(
     new_etg = bool(new.get("elution_transmission_gating", False))
     old_mal = bool(old.get("ms_assay_layer", False))
     new_mal = bool(new.get("ms_assay_layer", False))
+    old_upb = bool(old.get("unified_pocket_bilinear", False))
+    new_upb = bool(new.get("unified_pocket_bilinear", False))
+    old_pbc = bool(old.get("pmhc_biophysics_core", False))
+    new_pbc = bool(new.get("pmhc_biophysics_core", False))
     interaction_expanded = (
         (old_im == "anchor_v2" and new_im == "anchor_v3")
         or (not old_gse and new_gse)
@@ -1386,6 +1403,8 @@ def initialize_from_checkpoint(
         or assay_head_upgraded
         or (not old_etg and new_etg)
         or (not old_mal and new_mal)
+        or (not old_upb and new_upb)
+        or (not old_pbc and new_pbc)
     )
     if old_im != new_im and not (old_im == "anchor_v2" and new_im == "anchor_v3"):
         raise ValueError(f"unsupported interaction_mode migration: {old_im} -> {new_im}")
@@ -1409,9 +1428,9 @@ def initialize_from_checkpoint(
         raise ValueError("cannot remove pretrained tcell_register_aligned_supply")
     if old_ccao and not new_ccao:
         raise ValueError("cannot remove pretrained class_conditioned_assay_offset")
-    if old_dpb and not new_dpb:
+    if old_dpb and not new_dpb and not new_upb:
         raise ValueError("cannot remove pretrained direct_pocket_bilinear")
-    if old_dpbs and not new_dpbs:
+    if old_dpbs and not new_dpbs and not new_upb:
         raise ValueError("cannot remove pretrained direct_pocket_bilinear_shared")
     if old_ipae and not new_ipae:
         raise ValueError("cannot remove pretrained imgt_pocket_allele_encoder")
@@ -1435,9 +1454,9 @@ def initialize_from_checkpoint(
         raise ValueError("cannot remove pretrained monotonic_discrete_apm_gate")
     if old_iaao and not new_iaao:
         raise ValueError("cannot remove pretrained imgt_allele_assay_offset")
-    if old_epb and not new_epb:
+    if old_epb and not new_epb and not new_upb:
         raise ValueError("cannot remove pretrained elution_pocket_bilinear")
-    if old_spb and not new_spb:
+    if old_spb and not new_spb and not new_upb and not new_pbc:
         raise ValueError("cannot remove pretrained stability_pocket_bilinear")
     if old_gcc and not new_gcc:
         raise ValueError("cannot remove pretrained groove_cross_chain")
@@ -1655,6 +1674,35 @@ def initialize_from_checkpoint(
                     allow_interaction_expansion
                     and assay_head_upgraded
                     and name.startswith("assay_layer.factors.")
+                )
+                or (
+                    allow_interaction_expansion
+                    and new_upb
+                    and name.startswith(
+                        (
+                            "direct_pocket_bilinear.",
+                            "elution_pocket_bilinear.",
+                            "stability_pocket_bilinear.",
+                        )
+                    )
+                )
+                or (
+                    allow_interaction_expansion
+                    and new_pbc
+                    and name.startswith(
+                        (
+                            "heads.half_life.",
+                            "heads.koff.",
+                            "heads.kon.",
+                            "heads.td50.",
+                            "assay_layer.decoder.",
+                            "assay_class_offset.",
+                            "stability_pocket_bilinear.",
+                            "stability_dg_coupling.",
+                            "stability_class_offset.",
+                            "stability_method_offset.",
+                        )
+                    )
                 )
             ):
                 continue

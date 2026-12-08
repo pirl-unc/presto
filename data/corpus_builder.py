@@ -1525,8 +1525,19 @@ def _build_binding_and_other_shards(
                 and math.isfinite(qv)
                 and qv > 0
             ):
+                u_raw = _s(rec.get("measurement_units")).lower().replace(" ", "")
+                # Hitlist/IEDB `on rate` is typically stored in `nM^-1s^-1` (1/(nM*s));
+                # convert explicitly to canonical `1/(M*s)` so Kd = koff / kon holds.
+                if "nm" in u_raw:
+                    kon_mult = 1e9
+                elif "um" in u_raw or "µm" in u_raw or "μm" in u_raw:
+                    kon_mult = 1e6
+                elif "mm" in u_raw:
+                    kon_mult = 1e3
+                else:
+                    kon_mult = 1.0
                 ep = "kon"
-                val = float(qv)
+                val = float(qv) * kon_mult
                 unit = "1/(M*s)"
                 ineq = _s(rec.get("measurement_inequality"))
                 qual = ineq if ineq in ("=", "<", ">") else "="

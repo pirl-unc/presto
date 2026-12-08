@@ -34,6 +34,7 @@ CONTROL_DEFAULTS = {
     "allele_swap_training": None,
     "allele_diff_training": None,
     "synthetic_negative_training": None,
+    "causal_cross_endpoint_negatives": None,
     "on_the_fly_elution_decoys": None,
     "tcell_ranking_weight": 0.0,
     "tcr_raw_l2_weight": 0.0,

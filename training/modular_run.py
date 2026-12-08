@@ -1009,10 +1009,14 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
     identity_rng = random.Random(training["seed"] + 1)
     if saved is None:
         model, inherited = initialized_model(config, index, device=device)
+        if hasattr(model, "biophysics_core"):
+            model.biophysics_core.set_target_scales(scales)
     else:
         model, restored_scales, saved_payload = load_checkpoint(snapshot_path, device=device)
         if model.config.to_dict() != config.to_dict() or restored_scales != scales:
             raise ValueError("resume model/scalers differ from the frozen execution contract")
+        if hasattr(model, "biophysics_core"):
+            model.biophysics_core.set_target_scales(scales)
     trainable = [parameter for parameter in model.parameters() if parameter.requires_grad]
     if not trainable:
         raise ValueError(
@@ -1043,6 +1047,8 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
             "elution_pmhc_mlp.",
             "elution_pocket_bilinear.",
             "stability_pocket_bilinear.",
+            "unified_pocket_bilinear.",
+            "biophysics_core.",
             "elution_binding_",
             "heads.half_life.",
             "offsets.half_life.",
@@ -1211,6 +1217,62 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
             len(synth_neg_layerer.mhc_pools.get("I", ())),
             len(synth_neg_layerer.mhc_pools.get("II", ())),
             len(synth_neg_layerer.supported_interventions),
+        )
+    causal_neg_options = control(training, "causal_cross_endpoint_negatives")
+    causal_neg_gen = None
+    if causal_neg_options is not None:
+        import gzip as _gzip
+
+        from .causal_negatives import (
+            CausalCrossEndpointNegativeGenerator,
+            CausalNegativeConfig,
+        )
+
+        excl_il: set[str] | None = None
+        excl_path = causal_neg_options.get("excluded_il_keys_path") or (
+            (control(training, "on_the_fly_elution_decoys") or {}).get("excluded_il_keys_path")
+        )
+        if excl_path and Path(excl_path).is_file():
+            opener = _gzip.open if str(excl_path).endswith(".gz") else open
+            with opener(excl_path, "rt", encoding="utf-8") as fh:
+                excl_il = {line.strip() for line in fh if line.strip()}
+        pos_excl_rows = []
+        if len(trainable_assays) <= 50000:
+            for idx_i in trainable_assays:
+                r_i = index[idx_i]
+                if (
+                    r_i.endpoint in ("elution_observation", "tcell_response", "tcr_response")
+                    and r_i.value is not None
+                    and float(r_i.value) >= 0.5
+                ):
+                    pos_excl_rows.append(r_i)
+        c_cfg = CausalNegativeConfig(
+            enable_quant_nonbinder=bool(causal_neg_options.get("enable_quant_nonbinder", True)),
+            quant_min_nm=float(causal_neg_options.get("quant_min_nm", 20000.0)),
+            quant_elution_weight=float(causal_neg_options.get("quant_elution_weight", 0.25)),
+            quant_tcell_weight=float(causal_neg_options.get("quant_tcell_weight", 0.20)),
+            enable_qual_nonbinder=bool(causal_neg_options.get("enable_qual_nonbinder", False)),
+            qual_elution_weight=float(causal_neg_options.get("qual_elution_weight", 0.20)),
+            qual_ht_cls2_elution_weight=float(
+                causal_neg_options.get("qual_ht_cls2_elution_weight", 0.10)
+            ),
+            qual_tcell_weight=float(causal_neg_options.get("qual_tcell_weight", 0.10)),
+            enable_unstable_half_life=bool(
+                causal_neg_options.get("enable_unstable_half_life", True)
+            ),
+            unstable_max_min=float(causal_neg_options.get("unstable_max_min", 5.0)),
+            unstable_elution_weight=float(causal_neg_options.get("unstable_elution_weight", 0.15)),
+            unstable_tcell_weight=float(causal_neg_options.get("unstable_tcell_weight", 0.15)),
+            max_emitted_per_step=int(causal_neg_options.get("max_emitted_per_step", 96)),
+        )
+        causal_neg_gen = CausalCrossEndpointNegativeGenerator(
+            pos_excl_rows, config=c_cfg, excluded_il_keys=excl_il
+        )
+        logging.info(
+            "causal_cross_endpoint_negatives initialized: excl_il=%d pos_elut=%d pos_tc=%d",
+            len(causal_neg_gen.excluded_il_keys),
+            len(causal_neg_gen.positive_elution_pairs),
+            len(causal_neg_gen.positive_tcell_pairs),
         )
     otf_decoy_options = control(training, "on_the_fly_elution_decoys")
     otf_decoy_sampler = None
@@ -1616,6 +1678,12 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
                         total_steps=planned_steps,
                         rng=rng,
                     )
+                if causal_neg_gen is not None:
+                    step_rows, _ = causal_neg_gen.augment_batch(
+                        step_rows,
+                        supported_endpoints=set(model.config.endpoints),
+                    )
+                    prepared_batch = None
                 next_step_num = state["steps"] + 1
                 track_cov = (
                     training["coverage_policy"] != "diagnostic"

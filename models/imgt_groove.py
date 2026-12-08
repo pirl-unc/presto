@@ -1005,3 +1005,331 @@ class IMGTPocketScalarOffset(nn.Module):
         cls_oh[:, 0 if mhc_class == "I" else 1] = 1.0
         out = self.mlp(torch.cat([emb, cls_oh], dim=-1)).squeeze(-1)
         return out.squeeze(0) if single else out
+
+
+class _BasisGradScale(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, scale: float) -> torch.Tensor:
+        ctx.scale = float(scale)
+        return x.view_as(x)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        if ctx.scale == 0.0:
+            return torch.zeros_like(grad_output), None
+        if ctx.scale == 1.0:
+            return grad_output, None
+        return grad_output * ctx.scale, None
+
+
+class _PocketTaskReadout(nn.Module):
+    """Lightweight zero-init per-task readout over shared `9 x S` IMGT contact features."""
+
+    def __init__(
+        self,
+        in_dim: int,
+        mhc_classes: tuple[str, ...] = ("I", "II"),
+        *,
+        d_hidden: int = 96,
+        dropout: float = 0.15,
+    ) -> None:
+        super().__init__()
+        self.shared_linear = nn.Linear(in_dim, 1)
+        nn.init.zeros_(self.shared_linear.weight)
+        nn.init.zeros_(self.shared_linear.bias)
+        self.by_class = nn.ModuleDict()
+        for cls in mhc_classes:
+            lin = nn.Linear(in_dim, 1)
+            mlp = nn.Sequential(
+                nn.Linear(in_dim, d_hidden),
+                nn.GELU(),
+                nn.Dropout(dropout),
+                nn.Linear(d_hidden, d_hidden // 2),
+                nn.GELU(),
+                nn.Dropout(dropout),
+                nn.Linear(d_hidden // 2, 1),
+            )
+            nn.init.zeros_(lin.weight)
+            nn.init.zeros_(lin.bias)
+            nn.init.zeros_(mlp[-1].weight)
+            nn.init.zeros_(mlp[-1].bias)
+            self.by_class[cls] = nn.ModuleDict({"linear": lin, "mlp": mlp})
+
+    def forward(self, flat: torch.Tensor, mhc_class: str) -> torch.Tensor:
+        head = self.by_class[mhc_class]
+        return (
+            self.shared_linear(flat).squeeze(-1)
+            + head["linear"](flat).squeeze(-1)
+            + head["mlp"](flat).squeeze(-1)
+        )
+
+
+class UnifiedPocketBilinearBasis(nn.Module):
+    """Single shared pan-class IMGT-46 pocket basis feeding affinity, stability, and elution.
+
+    Replaces three independent `DirectPocketBilinearHead` tables (`767k` params) with ONE
+    shared `(pep_u, mhc_v)` factorizer (`~310k` params total, `-59%`) modulated by chain
+    topology (`same_chain`: `1` for MHC-I single chain, `0` for MHC-II heterodimer). Computes
+    the `9 x 46` bilinear contact matrix ONCE per batch bucket and fans out to three compact
+    task readouts (`affinity`, `stability`, `elution`) with configurable `elution` gradient
+    scaling so MS elution sharpens rare-allele MHC pocket embeddings without drowning IC50.
+    """
+
+    def __init__(
+        self,
+        mhc_classes: tuple[str, ...] = ("I", "II"),
+        *,
+        d_rank: int = 32,
+        d_hidden: int = 96,
+        dropout: float = 0.15,
+        pocket_slot_scheme: str = POCKET_SLOT_SCHEME_UNION46,
+        elution_basis_grad_scale: float = 0.25,
+    ) -> None:
+        super().__init__()
+        self.mhc_classes = tuple(mhc_classes)
+        self.d_rank = int(d_rank)
+        self.d_hidden = int(d_hidden)
+        self.pocket_slot_scheme = str(pocket_slot_scheme)
+        self.elution_basis_grad_scale = float(elution_basis_grad_scale)
+
+        pocket_idx = torch.tensor(
+            canonical_pocket_slot_indices(self.pocket_slot_scheme), dtype=torch.long
+        )
+        self.n_pep = 9
+        self.n_pocket_slots = int(pocket_idx.numel())
+        self.register_buffer("pocket_slot_idx", pocket_idx, persistent=False)
+        self.register_buffer(
+            "_p9_idx", torch.arange(9, dtype=torch.long).unsqueeze(0), persistent=False
+        )
+        self.register_buffer(
+            "_anchor_slots",
+            torch.tensor([[0, 1, 2, 3, 5, 6, 7, 8]], dtype=torch.long),
+            persistent=False,
+        )
+        self.register_buffer(
+            "_s_idx",
+            torch.arange(self.n_pocket_slots, dtype=torch.long).unsqueeze(0),
+            persistent=False,
+        )
+
+        # Shared pan-class peptide & IMGT-46 MHC contact factor tables
+        self.shared_pep_u = nn.Parameter(
+            torch.randn(self.n_pep, IMGT_AA_VOCAB_SIZE, self.d_rank) * 0.1
+        )
+        self.shared_mhc_v = nn.Parameter(
+            torch.randn(self.n_pocket_slots, IMGT_AA_VOCAB_SIZE, self.d_rank) * 0.1
+        )
+        self.shared_pep_bias = nn.Parameter(torch.zeros(self.n_pep, IMGT_AA_VOCAB_SIZE))
+        self.shared_mhc_bias = nn.Parameter(torch.zeros(self.n_pocket_slots, IMGT_AA_VOCAB_SIZE))
+
+        # Zero-init chain-topology modulation (0=separate chains MHC-II, 1=same chain MHC-I)
+        self.topo_pep_u = nn.Parameter(torch.zeros(2, self.n_pep, self.d_rank))
+        self.topo_mhc_v = nn.Parameter(torch.zeros(2, self.n_pocket_slots, self.d_rank))
+
+        # Shared allele x peptide-length preference (7 buckets: <=8, 9, 10, 11, 12, 13, 14+)
+        self.len_u = nn.Parameter(torch.randn(2, 7, self.d_rank) * 0.1)
+        self.len_bias = nn.Parameter(torch.zeros(2, 7))
+        self.len_linear = nn.Linear(self.n_pocket_slots, 1)
+        nn.init.zeros_(self.len_linear.weight)
+        nn.init.zeros_(self.len_linear.bias)
+
+        in_dim = self.n_pep * self.n_pocket_slots + 3
+        self.task_readouts = nn.ModuleDict(
+            {
+                task: _PocketTaskReadout(
+                    in_dim,
+                    self.mhc_classes,
+                    d_hidden=self.d_hidden,
+                    dropout=dropout,
+                )
+                for task in ("affinity", "stability", "elution")
+            }
+        )
+        self.task_bias_scale = nn.ParameterDict(
+            {
+                "affinity": nn.Parameter(torch.tensor(1.0)),
+                "stability": nn.Parameter(torch.tensor(0.0)),
+                "elution": nn.Parameter(torch.tensor(0.0)),
+            }
+        )
+        self.task_len_scale = nn.ParameterDict(
+            {
+                "affinity": nn.Parameter(torch.tensor(1.0)),
+                "stability": nn.Parameter(torch.tensor(0.0)),
+                "elution": nn.Parameter(torch.tensor(0.5)),
+            }
+        )
+
+    def _compute_shared_contacts(
+        self,
+        core_aa_ids: torch.Tensor,
+        pan_groove_ids: torch.Tensor | None,
+        pfr: torch.Tensor,
+        mhc_class: str,
+        *,
+        same_chain: bool | None = None,
+        unique_pan_groove_ids: torch.Tensor | None = None,
+        allele_indices: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        bsz, length = core_aa_ids.shape
+        dev = core_aa_ids.device
+        topo_id = 1 if (same_chain if same_chain is not None else mhc_class == "I") else 0
+        cls_idx = 0 if mhc_class == "I" else 1
+
+        pep_u = self.shared_pep_u + self.topo_pep_u[topo_id].unsqueeze(1)
+        mhc_v = self.shared_mhc_v + self.topo_mhc_v[topo_id].unsqueeze(1)
+
+        if length == 9:
+            p_idx = self._p9_idx.expand(bsz, -1)
+            u = pep_u[p_idx, core_aa_ids]
+            pb = self.shared_pep_bias[p_idx, core_aa_ids].sum(-1)
+        else:
+            anchor_pos = [
+                0,
+                min(1, length - 1),
+                min(2, length - 1),
+                min(3, length - 1),
+                max(0, length - 4),
+                max(0, length - 3),
+                max(0, length - 2),
+                length - 1,
+            ]
+            anchor_ids = core_aa_ids[:, anchor_pos]
+            a_slots = self._anchor_slots
+            u_anch = pep_u[a_slots, anchor_ids]
+            pb_anch = self.shared_pep_bias[a_slots, anchor_ids]
+            if length >= 9:
+                mid_ids = core_aa_ids[:, 4 : length - 4]
+            elif length == 8:
+                mid_ids = core_aa_ids[:, 3:5]
+            else:
+                mid_ids = core_aa_ids
+            u_mid = pep_u[4, mid_ids].mean(dim=1, keepdim=True)
+            pb_mid = self.shared_pep_bias[4, mid_ids].mean(dim=1)
+            u = torch.cat([u_anch[:, :4], u_mid, u_anch[:, 4:]], dim=1)
+            pb = pb_anch.sum(-1) + pb_mid
+
+        inv_sqrt_r = 1.0 / math.sqrt(self.d_rank)
+        use_unique = unique_pan_groove_ids is not None and allele_indices is not None
+        if use_unique:
+            unique_pocket_ids = unique_pan_groove_ids.index_select(1, self.pocket_slot_idx)
+            u_cnt = unique_pocket_ids.size(0)
+            s_idx_u = self._s_idx.expand(u_cnt, -1)
+            v_u = mhc_v[s_idx_u, unique_pocket_ids]
+            mb = (
+                self.shared_mhc_bias[s_idx_u, unique_pocket_ids]
+                .sum(-1)
+                .index_select(0, allele_indices)
+            )
+            e_mat = torch.bmm(u, v_u.index_select(0, allele_indices).transpose(1, 2)) * inv_sqrt_r
+        else:
+            pocket_ids = pan_groove_ids.index_select(1, self.pocket_slot_idx)
+            s_idx = self._s_idx.expand(bsz, -1)
+            v = mhc_v[s_idx, pocket_ids]
+            mb = self.shared_mhc_bias[s_idx, pocket_ids].sum(-1)
+            e_mat = torch.bmm(u, v.transpose(1, 2)) * inv_sqrt_r
+
+        flat = torch.cat([e_mat.reshape(bsz, -1), pfr.to(dtype=u.dtype)], dim=-1)
+        base_bias = pb + mb
+
+        pep_len = torch.round(torch.expm1(pfr[:, 2].float())).long()
+        l_bucket = (pep_len - 8).clamp(min=0, max=6).to(device=dev)
+        lu_cls = self.len_u[cls_idx]
+        lb_cls = self.len_bias[cls_idx]
+        if use_unique:
+            e_len_u = torch.einsum("lr,usr->uls", lu_cls.to(dtype=v_u.dtype), v_u) * inv_sqrt_r
+            len_scores_u = self.len_linear(e_len_u).squeeze(-1)
+            len_score = (
+                lb_cls[l_bucket].to(dtype=flat.dtype) + len_scores_u[allele_indices, l_bucket]
+            )
+        else:
+            lu = lu_cls[l_bucket].to(dtype=v.dtype)
+            e_len = torch.einsum("br,bsr->bs", lu, v) * inv_sqrt_r
+            len_score = lb_cls[l_bucket].to(dtype=flat.dtype) + self.len_linear(e_len).squeeze(-1)
+
+        return flat, base_bias, len_score
+
+    def _score_from_shared(
+        self,
+        task: str,
+        flat: torch.Tensor,
+        base_bias: torch.Tensor,
+        len_score: torch.Tensor,
+        mhc_class: str,
+    ) -> torch.Tensor:
+        if task == "elution" and self.elution_basis_grad_scale != 1.0:
+            t_flat = _BasisGradScale.apply(flat, self.elution_basis_grad_scale)
+            t_bias = _BasisGradScale.apply(base_bias, self.elution_basis_grad_scale)
+            t_len = _BasisGradScale.apply(len_score, self.elution_basis_grad_scale)
+        else:
+            t_flat, t_bias, t_len = flat, base_bias, len_score
+        return (
+            self.task_readouts[task](t_flat, mhc_class)
+            + self.task_bias_scale[task].to(dtype=t_bias.dtype) * t_bias
+            + self.task_len_scale[task].to(dtype=t_len.dtype) * t_len
+        )
+
+    def forward_all(
+        self,
+        core_aa_ids: torch.Tensor,
+        pan_groove_ids: torch.Tensor | None,
+        pfr: torch.Tensor,
+        mhc_class: str,
+        *,
+        need_affinity: bool = True,
+        need_elution: bool = True,
+        need_stability: bool = True,
+        same_chain: bool | None = None,
+        unique_pan_groove_ids: torch.Tensor | None = None,
+        allele_indices: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        if not (need_affinity or need_elution or need_stability):
+            return None, None, None
+        flat, base_bias, len_score = self._compute_shared_contacts(
+            core_aa_ids,
+            pan_groove_ids,
+            pfr,
+            mhc_class,
+            same_chain=same_chain,
+            unique_pan_groove_ids=unique_pan_groove_ids,
+            allele_indices=allele_indices,
+        )
+        aff = (
+            self._score_from_shared("affinity", flat, base_bias, len_score, mhc_class)
+            if need_affinity
+            else None
+        )
+        elut = (
+            self._score_from_shared("elution", flat, base_bias, len_score, mhc_class)
+            if need_elution
+            else None
+        )
+        stab = (
+            self._score_from_shared("stability", flat, base_bias, len_score, mhc_class)
+            if need_stability
+            else None
+        )
+        return aff, elut, stab
+
+    def forward_task(
+        self,
+        task: str,
+        core_aa_ids: torch.Tensor,
+        pan_groove_ids: torch.Tensor | None,
+        pfr: torch.Tensor,
+        mhc_class: str,
+        *,
+        same_chain: bool | None = None,
+        unique_pan_groove_ids: torch.Tensor | None = None,
+        allele_indices: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        flat, base_bias, len_score = self._compute_shared_contacts(
+            core_aa_ids,
+            pan_groove_ids,
+            pfr,
+            mhc_class,
+            same_chain=same_chain,
+            unique_pan_groove_ids=unique_pan_groove_ids,
+            allele_indices=allele_indices,
+        )
+        return self._score_from_shared(task, flat, base_bias, len_score, mhc_class)

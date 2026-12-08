@@ -739,12 +739,33 @@ def apc_contrast_loss(
     return total, parts
 
 
+def _looks_like_teipp_or_signal(row) -> bool:
+    """True if row is an ER signal-peptide / hydrophobic TEIPP candidate (TAP-independent)."""
+    if getattr(row.context, "n_terminus", False):
+        return True
+    pep = str(getattr(row, "peptide", "") or "").upper()
+    if not pep:
+        return False
+    hydro = sum(ch in "AILMFWV" for ch in pep)
+    if hydro / len(pep) >= 0.78:
+        return True
+    run = 0
+    for ch in pep:
+        if ch in "AILMFWV":
+            run += 1
+            if run >= 5:
+                return True
+        else:
+            run = 0
+    return False
+
+
 def biological_prior_anchor_loss(
     model,
     rows,
     *,
     margin: float = 0.45,
-    ifng_margin: float = 0.15,
+    ifng_margin: float = 0.35,
     max_anchors_per_class: int = 2,
 ) -> tuple[torch.Tensor | None, dict[str, float]]:
     """Enforce canonical biological APC surface-yield directions strictly on ``apm_state``.
@@ -850,6 +871,7 @@ def biological_prior_anchor_loss(
         if not pert_defs:
             continue
         for row in cls_rows:
+            is_teipp = cls_k == "I" and _looks_like_teipp_or_signal(row)
             base_ctx = _neutral_ctx(row)
             wt_idx = len(probe_rows)
             probe_rows.append(
@@ -860,6 +882,11 @@ def biological_prior_anchor_loss(
                 )
             )
             for p_ctx, sgn, mrg, ifng_cls in pert_defs:
+                if is_teipp and (
+                    any(g in p_ctx.components for g in ("TAP1", "TAP2"))
+                    or any(k in p_ctx.interventions for k in ("knockout:TAP1", "knockout:TAP2"))
+                ):
+                    continue
                 merged_ctx = replace(
                     base_ctx,
                     components=p_ctx.components,

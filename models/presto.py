@@ -61,10 +61,12 @@ from .imgt_groove import (
     IMGTPocketAlleleEncoder,
     IMGTPocketCrossInteraction,
     IMGTPocketScalarOffset,
+    UnifiedPocketBilinearBasis,
     imgt_groove_slot_indices,
     imgt_pan_class_aa_ids,
     peptide_core_aa_ids,
 )
+from .kinetics_latent import KINETIC_ENDPOINTS, PMHCBiophysicsCore
 from .thymic_tolerance import thymic_foreignness_vector
 from .modular_support import feature_inputs, feature_layout
 from .modular_dependencies import frozen_output, staged_elution_parameters
@@ -466,6 +468,11 @@ class PrestoConfig:
     elution_proc_gate_max_scale: float | None = None
     elution_ms_gate_max_scale: float | None = None
     elution_neg_focal_gamma: float = 0.0
+    # Presto v5.0 unified shared pocket basis & physics-coupled kinetic/thermodynamic core.
+    unified_pocket_bilinear: bool = False
+    unified_pocket_elution_grad_scale: float = 0.25
+    pmhc_biophysics_core: bool = False
+    pmhc_biophysics_soft_coop: bool = False
     # Output-side APM state bottleneck (0 = off; omitted from to_dict, contracts unchanged).
     state_bottleneck: int = 0
     state_mode: str = "structured"
@@ -640,9 +647,29 @@ class PrestoConfig:
             "groove_topology_embedding",
             "elution_stability_positive",
             "monotonic_discrete_apm_gate",
+            "unified_pocket_bilinear",
+            "pmhc_biophysics_core",
+            "pmhc_biophysics_soft_coop",
         ):
             if type(getattr(self, bname)) is not bool:
                 raise ValueError(f"{bname} must be boolean")
+        if (
+            isinstance(self.unified_pocket_elution_grad_scale, bool)
+            or not isinstance(self.unified_pocket_elution_grad_scale, (int, float))
+            or not math.isfinite(self.unified_pocket_elution_grad_scale)
+            or not (0.0 <= float(self.unified_pocket_elution_grad_scale) <= 1.0)
+        ):
+            raise ValueError("unified_pocket_elution_grad_scale must be finite in [0, 1]")
+        if self.pmhc_biophysics_core and self.assay_head_mode not in (
+            "monotone_scalar",
+            "monotone_calibrated",
+        ):
+            raise ValueError(
+                "pmhc_biophysics_core requires assay_head_mode in "
+                "('monotone_scalar', 'monotone_calibrated')"
+            )
+        if self.pmhc_biophysics_soft_coop and not self.pmhc_biophysics_core:
+            raise ValueError("pmhc_biophysics_soft_coop requires pmhc_biophysics_core=True")
         if type(self.elution_shared_processing) is not bool:
             raise ValueError("elution_shared_processing must be boolean")
         if self.elution_shared_processing and (
@@ -974,8 +1001,16 @@ class PrestoConfig:
             and not self.imgt_allele_assay_offset
             and not self.elution_pocket_bilinear
             and not self.stability_pocket_bilinear
+            and not self.unified_pocket_bilinear
+            and not self.pmhc_biophysics_core
         ):
             del data["imgt_pocket_slot_scheme"]
+        if not self.unified_pocket_bilinear:
+            del data["unified_pocket_bilinear"]
+            del data["unified_pocket_elution_grad_scale"]
+        if not self.pmhc_biophysics_core:
+            del data["pmhc_biophysics_core"]
+            del data["pmhc_biophysics_soft_coop"]
         if not self.shared_processing_v2:
             del data["shared_processing_v2"]
         if self.candidate_junction_mode == "masked":
@@ -1390,7 +1425,7 @@ class Presto(nn.Module):
                 )
                 nn.init.zeros_(self.elution_pmhc_mlp[-1].weight)
                 nn.init.zeros_(self.elution_pmhc_mlp[-1].bias)
-                if config.elution_pocket_bilinear:
+                if config.elution_pocket_bilinear and not config.unified_pocket_bilinear:
                     with torch.random.fork_rng(devices=[]):
                         self.elution_pocket_bilinear = DirectPocketBilinearHead(
                             config.mhc_classes,
@@ -1521,10 +1556,30 @@ class Presto(nn.Module):
                 self.offsets[name] = ObservationOffset(
                     2 * len(config.observation_features) if spec.observation_covariates else 0
                 )
-            elif name not in self.assay_endpoints and not (
-                name == "tcell_response" and config.tcell_tracks
+            elif (
+                name not in self.assay_endpoints
+                and not (name == "tcell_response" and config.tcell_tracks)
+                and not (config.pmhc_biophysics_core and name in KINETIC_ENDPOINTS)
             ):
                 self.heads[name] = nn.Linear(config.d_model, 1)
+        if config.unified_pocket_bilinear and self.has_pmhc:
+            with torch.random.fork_rng(devices=[]):
+                self.unified_pocket_bilinear = UnifiedPocketBilinearBasis(
+                    mhc_classes=config.mhc_classes,
+                    d_rank=32,
+                    d_hidden=96,
+                    dropout=config.dropout,
+                    pocket_slot_scheme=config.imgt_pocket_slot_scheme,
+                    elution_basis_grad_scale=config.unified_pocket_elution_grad_scale,
+                )
+        if config.pmhc_biophysics_core and self.has_pmhc:
+            with torch.random.fork_rng(devices=[]):
+                self.biophysics_core = PMHCBiophysicsCore(
+                    config.d_model,
+                    mhc_classes=config.mhc_classes,
+                    pocket_slot_scheme=config.imgt_pocket_slot_scheme,
+                    soft_coop=config.pmhc_biophysics_soft_coop,
+                )
         if self.assay_endpoints:
             with torch.random.fork_rng(devices=[]):
                 self.assay_layer = AssayMeasurementLayer(
@@ -1534,8 +1589,9 @@ class Presto(nn.Module):
                     head_mode=config.assay_head_mode,
                     direct_dg_polarity_aligned=config.direct_dg_polarity_aligned,
                     allele_width=config.d_model,
+                    external_dg=config.pmhc_biophysics_core,
                 )
-            if config.direct_pocket_bilinear:
+            if config.direct_pocket_bilinear and not config.unified_pocket_bilinear:
                 with torch.random.fork_rng(devices=[]):
                     self.direct_pocket_bilinear = DirectPocketBilinearHead(
                         mhc_classes=config.mhc_classes,
@@ -1545,7 +1601,11 @@ class Presto(nn.Module):
                         pocket_slot_scheme=config.imgt_pocket_slot_scheme,
                         shared_factor=config.direct_pocket_bilinear_shared,
                     )
-            if config.class_conditioned_assay_offset and "II" in config.mhc_classes:
+            if (
+                config.class_conditioned_assay_offset
+                and "II" in config.mhc_classes
+                and not config.pmhc_biophysics_core
+            ):
                 self.assay_class_offset = nn.ParameterDict(
                     {
                         f"{ep}__II": nn.Parameter(torch.zeros(()))
@@ -1553,16 +1613,21 @@ class Presto(nn.Module):
                         if ep in self.assay_endpoints
                     }
                 )
-        if config.stability_pocket_bilinear and "half_life" in config.endpoints:
-            with torch.random.fork_rng(devices=[]):
-                self.stability_pocket_bilinear = DirectPocketBilinearHead(
-                    mhc_classes=config.mhc_classes,
-                    d_rank=24,
-                    d_hidden=192,
-                    dropout=config.dropout,
-                    pocket_slot_scheme=config.imgt_pocket_slot_scheme,
-                    shared_factor=True,
-                )
+        if (
+            config.stability_pocket_bilinear
+            and "half_life" in config.endpoints
+            and not config.pmhc_biophysics_core
+        ):
+            if not config.unified_pocket_bilinear:
+                with torch.random.fork_rng(devices=[]):
+                    self.stability_pocket_bilinear = DirectPocketBilinearHead(
+                        mhc_classes=config.mhc_classes,
+                        d_rank=24,
+                        d_hidden=192,
+                        dropout=config.dropout,
+                        pocket_slot_scheme=config.imgt_pocket_slot_scheme,
+                        shared_factor=True,
+                    )
             self.stability_dg_coupling = nn.ParameterDict(
                 {cls: nn.Parameter(torch.zeros(())) for cls in config.mhc_classes}
             )
@@ -2187,65 +2252,10 @@ class Presto(nn.Module):
         mhc_class: str,
         device: torch.device,
     ) -> torch.Tensor | None:
-        """Compute unblurred `9 × 58` IMGT bilinear contact-energy scalar per register."""
-        if not self.config.direct_pocket_bilinear or not hasattr(self, "direct_pocket_bilinear"):
-            return None
-        core_ids = torch.tensor(
-            [peptide_core_aa_ids(core) for _, core, _ in register_candidates],
-            dtype=torch.long,
-            device=device,
-        )
-        pan_one = imgt_pan_class_aa_ids(mhc.groove1, mhc.groove2, mhc_class)
-        pan_ids = torch.tensor(
-            [pan_one] * len(register_candidates),
-            dtype=torch.long,
-            device=device,
-        )
-        pfr = torch.tensor(
-            [pfr_vals for _, _, pfr_vals in register_candidates],
-            dtype=torch.float32,
-            device=device,
-        )
-        return self.direct_pocket_bilinear(core_ids, pan_ids, pfr, mhc_class)
-
-    def _elution_pocket_bilinear_scores(
-        self,
-        mhc,
-        register_candidates,
-        mhc_class: str,
-        device: torch.device,
-    ) -> torch.Tensor | None:
-        """Compute unblurred `9 × 46` IMGT elution-residual bilinear score per register."""
-        if not self.config.elution_pocket_bilinear or not hasattr(self, "elution_pocket_bilinear"):
-            return None
-        core_ids = torch.tensor(
-            [peptide_core_aa_ids(core) for _, core, _ in register_candidates],
-            dtype=torch.long,
-            device=device,
-        )
-        pan_one = imgt_pan_class_aa_ids(mhc.groove1, mhc.groove2, mhc_class)
-        pan_ids = torch.tensor(
-            [pan_one] * len(register_candidates),
-            dtype=torch.long,
-            device=device,
-        )
-        pfr = torch.tensor(
-            [pfr_vals for _, _, pfr_vals in register_candidates],
-            dtype=torch.float32,
-            device=device,
-        )
-        return self.elution_pocket_bilinear(core_ids, pan_ids, pfr, mhc_class)
-
-    def _stability_pocket_bilinear_scores(
-        self,
-        mhc,
-        register_candidates,
-        mhc_class: str,
-        device: torch.device,
-    ) -> torch.Tensor | None:
-        """Compute unblurred `9 × 46` IMGT kinetic-stability bilinear score per register."""
-        if not self.config.stability_pocket_bilinear or not hasattr(
-            self, "stability_pocket_bilinear"
+        """Compute unblurred `9 × S` IMGT bilinear contact-energy scalar per register."""
+        use_uni = self.config.unified_pocket_bilinear and hasattr(self, "unified_pocket_bilinear")
+        if not use_uni and (
+            not self.config.direct_pocket_bilinear or not hasattr(self, "direct_pocket_bilinear")
         ):
             return None
         core_ids = torch.tensor(
@@ -2264,6 +2274,96 @@ class Presto(nn.Module):
             dtype=torch.float32,
             device=device,
         )
+        if use_uni:
+            return self.unified_pocket_bilinear.forward_task(
+                "affinity",
+                core_ids,
+                pan_ids,
+                pfr,
+                mhc_class,
+                same_chain=mhc_grooves_on_same_chain(mhc, mhc_class),
+            )
+        return self.direct_pocket_bilinear(core_ids, pan_ids, pfr, mhc_class)
+
+    def _elution_pocket_bilinear_scores(
+        self,
+        mhc,
+        register_candidates,
+        mhc_class: str,
+        device: torch.device,
+    ) -> torch.Tensor | None:
+        """Compute unblurred `9 × 46` IMGT elution-residual bilinear score per register."""
+        use_uni = self.config.unified_pocket_bilinear and hasattr(self, "unified_pocket_bilinear")
+        if not use_uni and (
+            not self.config.elution_pocket_bilinear or not hasattr(self, "elution_pocket_bilinear")
+        ):
+            return None
+        core_ids = torch.tensor(
+            [peptide_core_aa_ids(core) for _, core, _ in register_candidates],
+            dtype=torch.long,
+            device=device,
+        )
+        pan_one = imgt_pan_class_aa_ids(mhc.groove1, mhc.groove2, mhc_class)
+        pan_ids = torch.tensor(
+            [pan_one] * len(register_candidates),
+            dtype=torch.long,
+            device=device,
+        )
+        pfr = torch.tensor(
+            [pfr_vals for _, _, pfr_vals in register_candidates],
+            dtype=torch.float32,
+            device=device,
+        )
+        if use_uni:
+            return self.unified_pocket_bilinear.forward_task(
+                "elution",
+                core_ids,
+                pan_ids,
+                pfr,
+                mhc_class,
+                same_chain=mhc_grooves_on_same_chain(mhc, mhc_class),
+            )
+        return self.elution_pocket_bilinear(core_ids, pan_ids, pfr, mhc_class)
+
+    def _stability_pocket_bilinear_scores(
+        self,
+        mhc,
+        register_candidates,
+        mhc_class: str,
+        device: torch.device,
+    ) -> torch.Tensor | None:
+        """Compute unblurred `9 × 46` IMGT kinetic-stability bilinear score per register."""
+        use_uni = self.config.unified_pocket_bilinear and hasattr(self, "unified_pocket_bilinear")
+        if not use_uni and (
+            not self.config.stability_pocket_bilinear
+            or not hasattr(self, "stability_pocket_bilinear")
+        ):
+            return None
+        core_ids = torch.tensor(
+            [peptide_core_aa_ids(core) for _, core, _ in register_candidates],
+            dtype=torch.long,
+            device=device,
+        )
+        pan_one = imgt_pan_class_aa_ids(mhc.groove1, mhc.groove2, mhc_class)
+        pan_ids = torch.tensor(
+            [pan_one] * len(register_candidates),
+            dtype=torch.long,
+            device=device,
+        )
+        pfr = torch.tensor(
+            [pfr_vals for _, _, pfr_vals in register_candidates],
+            dtype=torch.float32,
+            device=device,
+        )
+        if use_uni:
+            return self.unified_pocket_bilinear.forward_task(
+                "stability",
+                core_ids,
+                pan_ids,
+                pfr,
+                mhc_class,
+                same_chain=mhc_grooves_on_same_chain(mhc, mhc_class),
+            )
         return self.stability_pocket_bilinear(core_ids, pan_ids, pfr, mhc_class)
 
     def _half_life_intrinsic_scores(
@@ -2544,14 +2644,17 @@ class Presto(nn.Module):
         """Batch known-class residue cross-attentions, IMGT pocket heads, and pMHC MLPs."""
         if not self.has_pmhc:
             return {}
-        has_direct_dg = self.config.direct_pocket_bilinear and hasattr(
-            self, "direct_pocket_bilinear"
+        has_unified_pb = self.config.unified_pocket_bilinear and hasattr(
+            self, "unified_pocket_bilinear"
         )
-        has_elution_pb = self.config.elution_pocket_bilinear and hasattr(
-            self, "elution_pocket_bilinear"
+        has_direct_dg = has_unified_pb or (
+            self.config.direct_pocket_bilinear and hasattr(self, "direct_pocket_bilinear")
         )
-        has_stability_pb = self.config.stability_pocket_bilinear and hasattr(
-            self, "stability_pocket_bilinear"
+        has_elution_pb = has_unified_pb or (
+            self.config.elution_pocket_bilinear and hasattr(self, "elution_pocket_bilinear")
+        )
+        has_stability_pb = has_unified_pb or (
+            self.config.stability_pocket_bilinear and hasattr(self, "stability_pocket_bilinear")
         )
         has_allele_enc = self.config.imgt_pocket_allele_encoder and hasattr(
             self, "imgt_pocket_allele_encoder"
@@ -2611,23 +2714,28 @@ class Presto(nn.Module):
                     if "ic50" in self.assay_endpoints
                     else (self.assay_endpoints[0] if self.assay_endpoints else None)
                 )
-                if aff_ep is not None and aff_ep in self.assay_endpoints:
+                if (
+                    aff_ep is not None
+                    and aff_ep in self.assay_endpoints
+                    and not self.config.pmhc_biophysics_core
+                ):
                     need_assay_eps.add(aff_ep)
-            elif row.endpoint == "half_life":
+            elif row.endpoint in KINETIC_ENDPOINTS:
                 need_stability_pb = need_stability_pb or has_stability_pb
-                if "half_life" in self.heads:
+                if row.endpoint == "half_life" and "half_life" in self.heads:
                     need_half_life_head = True
             elif row.endpoint == "qualitative_binding":
                 need_qb_offset = need_qb_offset or has_qb_offset
-                if row.endpoint in self.assay_endpoints:
+                if row.endpoint in self.assay_endpoints and not self.config.pmhc_biophysics_core:
                     need_assay_eps.add(row.endpoint)
-            elif row.endpoint in self.assay_endpoints:
+            elif row.endpoint in self.assay_endpoints and not self.config.pmhc_biophysics_core:
                 need_assay_eps.add(row.endpoint)
             fast_track_sel = (
                 self.assay_selection(row)
                 if (
                     batch_caches is not None
                     and encoded is not None
+                    and not self.config.pmhc_biophysics_core
                     and getattr(self, "_fast_train_diagnostics", False)
                     and row.endpoint in self.assay_endpoints
                     and self.config.assay_head_mode in ("nonlinear", "monotone_scalar")
@@ -3015,45 +3123,60 @@ class Presto(nn.Module):
                 if need_pfr_batch
                 else None
             )
-            direct_dg_all = (
-                self.direct_pocket_bilinear(
-                    core_ids_t,
-                    None,
-                    pfr_t,
-                    mhc_class,
-                    unique_pan_groove_ids=unique_pan_ids_t,
-                    allele_indices=allele_idx_t,
-                    allele_groups=allele_groups,
+            if has_unified_pb:
+                direct_dg_all, elution_pb_all, stability_pb_all = (
+                    self.unified_pocket_bilinear.forward_all(
+                        core_ids_t,
+                        None,
+                        pfr_t,
+                        mhc_class,
+                        need_affinity=(direct_dg_cache is not None and has_direct_dg),
+                        need_elution=(elution_pb_cache is not None and need_elution_pb),
+                        need_stability=(stability_pb_cache is not None and need_stability_pb),
+                        unique_pan_groove_ids=unique_pan_ids_t,
+                        allele_indices=allele_idx_t,
+                    )
                 )
-                if (direct_dg_cache is not None and has_direct_dg)
-                else None
-            )
-            elution_pb_all = (
-                self.elution_pocket_bilinear(
-                    core_ids_t,
-                    None,
-                    pfr_t,
-                    mhc_class,
-                    unique_pan_groove_ids=unique_pan_ids_t,
-                    allele_indices=allele_idx_t,
-                    allele_groups=allele_groups,
+            else:
+                direct_dg_all = (
+                    self.direct_pocket_bilinear(
+                        core_ids_t,
+                        None,
+                        pfr_t,
+                        mhc_class,
+                        unique_pan_groove_ids=unique_pan_ids_t,
+                        allele_indices=allele_idx_t,
+                        allele_groups=allele_groups,
+                    )
+                    if (direct_dg_cache is not None and has_direct_dg)
+                    else None
                 )
-                if (elution_pb_cache is not None and need_elution_pb)
-                else None
-            )
-            stability_pb_all = (
-                self.stability_pocket_bilinear(
-                    core_ids_t,
-                    None,
-                    pfr_t,
-                    mhc_class,
-                    unique_pan_groove_ids=unique_pan_ids_t,
-                    allele_indices=allele_idx_t,
-                    allele_groups=allele_groups,
+                elution_pb_all = (
+                    self.elution_pocket_bilinear(
+                        core_ids_t,
+                        None,
+                        pfr_t,
+                        mhc_class,
+                        unique_pan_groove_ids=unique_pan_ids_t,
+                        allele_indices=allele_idx_t,
+                        allele_groups=allele_groups,
+                    )
+                    if (elution_pb_cache is not None and need_elution_pb)
+                    else None
                 )
-                if (stability_pb_cache is not None and need_stability_pb)
-                else None
-            )
+                stability_pb_all = (
+                    self.stability_pocket_bilinear(
+                        core_ids_t,
+                        None,
+                        pfr_t,
+                        mhc_class,
+                        unique_pan_groove_ids=unique_pan_ids_t,
+                        allele_indices=allele_idx_t,
+                        allele_groups=allele_groups,
+                    )
+                    if (stability_pb_cache is not None and need_stability_pb)
+                    else None
+                )
             cache.add_bucket(pooled, spans)
             if direct_dg_all is not None:
                 direct_dg_cache.add_bucket(direct_dg_all, spans)
@@ -3295,7 +3418,7 @@ class Presto(nn.Module):
                     hidden_all = hidden_all + self.pmhc_refine(hidden_all)
 
                 ep_scores_all: dict[str, torch.Tensor] = {}
-                if assay_score_cache is not None:
+                if assay_score_cache is not None and not self.config.pmhc_biophysics_core:
                     for ep in need_assay_eps:
                         ep_scores_all[ep] = self.assay_layer.score(hidden_all, ep)
                 if need_assay_tracks and batch_caches is not None:
@@ -3329,7 +3452,7 @@ class Presto(nn.Module):
                     ).squeeze(-1)
                 hl_all = (
                     self.heads["half_life"](hidden_all).squeeze(-1)
-                    if hl_head_cache is not None
+                    if (hl_head_cache is not None and "half_life" in self.heads)
                     else None
                 )
                 pmhc_hidden_cache.add_bucket(hidden_all, h_spans)
@@ -4440,13 +4563,21 @@ class Presto(nn.Module):
                     torch.cat([hidden, context.expand(len(hidden), -1)], -1)
                 )
             spec = endpoint_spec(row.endpoint)
+            use_biophys = self.config.pmhc_biophysics_core and hasattr(self, "biophysics_core")
+            has_any_dg = self.config.direct_pocket_bilinear or self.config.unified_pocket_bilinear
+            has_any_stab_pb = (
+                self.config.stability_pocket_bilinear or self.config.unified_pocket_bilinear
+            )
+            has_any_elut_pb = (
+                self.config.elution_pocket_bilinear or self.config.unified_pocket_bilinear
+            )
             need_direct_dg = (
                 staged
                 or tcell_panel
                 or row.endpoint in self.assay_endpoints
-                or (row.endpoint == "half_life" and self.config.stability_pocket_bilinear)
+                or (row.endpoint in KINETIC_ENDPOINTS and (has_any_stab_pb or use_biophys))
             )
-            if need_direct_dg and self.config.direct_pocket_bilinear:
+            if need_direct_dg and has_any_dg:
                 dg_cache = batch_caches.get("direct_dg") if batch_caches is not None else None
                 direct_dg = (
                     dg_cache[cache_key]
@@ -4457,10 +4588,15 @@ class Presto(nn.Module):
                 )
             else:
                 direct_dg = None
-            need_stab_pb = self.config.stability_pocket_bilinear and (
-                row.endpoint == "half_life"
-                or (staged and self.elution_stability)
-                or (tcell_panel and self.config.tcell_staged and "half_life" in self.heads)
+            need_stab_pb = has_any_stab_pb and (
+                row.endpoint in KINETIC_ENDPOINTS
+                or (use_biophys and row.endpoint in self.assay_endpoints)
+                or (staged and (self.elution_stability or use_biophys))
+                or (
+                    tcell_panel
+                    and self.config.tcell_staged
+                    and ("half_life" in self.heads or use_biophys)
+                )
             )
             if need_stab_pb:
                 spb_cache = batch_caches.get("stability_pb") if batch_caches is not None else None
@@ -4473,6 +4609,24 @@ class Presto(nn.Module):
                 )
             else:
                 stab_pb = None
+            bio_lat = (
+                self.biophysics_core.intrinsic_latents(
+                    hidden, direct_dg=direct_dg, stability_pb=stab_pb
+                )
+                if use_biophys
+                else None
+            )
+            if bio_lat is not None and self.training:
+                buf = getattr(self, "_last_biophysics_latents", None)
+                if buf is not None:
+                    buf.append(bio_lat)
+
+            def _biophys_dg_for_ep(ep_name: str, _bio_lat=bio_lat) -> torch.Tensor:
+                assert _bio_lat is not None
+                if ep_name == "qualitative_binding":
+                    return (_bio_lat["log10_kd"] - 2.7) / 1.5
+                return self.biophysics_core.encode_physical(ep_name, _bio_lat["log10_kd"])
+
             pre_hl_base = (
                 hl_head_cache[hidden_key]
                 if (hl_head_cache is not None and hidden_key in hl_head_cache)
@@ -4486,20 +4640,26 @@ class Presto(nn.Module):
             terms = None
             if staged:
                 precomputed_affinity = None
-                if self.config.elution_shared_processing or direct_dg is not None:
+                if self.config.elution_shared_processing or direct_dg is not None or use_biophys:
                     aff_ep = self.config.elution_affinity_endpoint
-                    precomputed_affinity = (
-                        assay_score_cache[(aff_ep, hidden_key)]
-                        if (
-                            assay_score_cache is not None
-                            and (aff_ep, hidden_key) in assay_score_cache
+                    if use_biophys:
+                        precomputed_affinity = self.assay_layer.score_from_dg(
+                            _biophys_dg_for_ep(aff_ep), aff_ep
                         )
-                        else self.assay_layer.score(hidden, aff_ep)
-                    )
-                    if direct_dg is not None:
+                    else:
                         precomputed_affinity = (
-                            precomputed_affinity + self.assay_layer.signed_scale(aff_ep) * direct_dg
+                            assay_score_cache[(aff_ep, hidden_key)]
+                            if (
+                                assay_score_cache is not None
+                                and (aff_ep, hidden_key) in assay_score_cache
+                            )
+                            else self.assay_layer.score(hidden, aff_ep)
                         )
+                        if direct_dg is not None:
+                            precomputed_affinity = (
+                                precomputed_affinity
+                                + self.assay_layer.signed_scale(aff_ep) * direct_dg
+                            )
                     precomputed_affinity = self._apply_elution_affinity_grad_scale(
                         precomputed_affinity
                     )
@@ -4604,17 +4764,17 @@ class Presto(nn.Module):
                 epb_cache = batch_caches.get("elution_pb") if batch_caches is not None else None
                 elut_direct_res = (
                     epb_cache[cache_key]
-                    if (
-                        self.config.elution_pocket_bilinear
-                        and epb_cache is not None
-                        and cache_key in epb_cache
-                    )
+                    if (has_any_elut_pb and epb_cache is not None and cache_key in epb_cache)
                     else self._elution_pocket_bilinear_scores(
                         mhc, register_candidates, mhc_class, hidden.device
                     )
                 )
                 staged_stab = (
-                    self._half_life_intrinsic_scores(
+                    self.biophysics_core.predict_kinetic_encoded(
+                        "half_life", bio_lat, mhc_class, include_assay_offset=False
+                    )
+                    if (self.elution_stability and use_biophys)
+                    else self._half_life_intrinsic_scores(
                         hidden,
                         direct_dg,
                         stab_pb,
@@ -4733,22 +4893,29 @@ class Presto(nn.Module):
                         if "ic50" in self.assay_endpoints
                         else (self.assay_endpoints[0] if self.assay_endpoints else None)
                     )
-                    aff_raw = (
-                        assay_score_cache[(aff_ep, hidden_key)]
-                        if (
-                            aff_ep is not None
-                            and assay_score_cache is not None
-                            and (aff_ep, hidden_key) in assay_score_cache
+                    if use_biophys and aff_ep is not None and self.assay_endpoints:
+                        aff_raw = self.assay_layer.score_from_dg(_biophys_dg_for_ep(aff_ep), aff_ep)
+                    else:
+                        aff_raw = (
+                            assay_score_cache[(aff_ep, hidden_key)]
+                            if (
+                                aff_ep is not None
+                                and assay_score_cache is not None
+                                and (aff_ep, hidden_key) in assay_score_cache
+                            )
+                            else self.assay_layer.score(hidden, aff_ep)
+                            if aff_ep is not None and self.assay_endpoints
+                            else None
                         )
-                        else self.assay_layer.score(hidden, aff_ep)
-                        if aff_ep is not None and self.assay_endpoints
-                        else None
-                    )
-                    if aff_raw is not None and direct_dg is not None:
-                        aff_raw = aff_raw + self.assay_layer.signed_scale(aff_ep) * direct_dg
+                        if aff_raw is not None and direct_dg is not None:
+                            aff_raw = aff_raw + self.assay_layer.signed_scale(aff_ep) * direct_dg
                     det_aff = aff_raw.detach() if aff_raw is not None else None
                     det_stab = (
-                        self._half_life_intrinsic_scores(
+                        self.biophysics_core.predict_kinetic_encoded(
+                            "half_life", bio_lat, mhc_class, include_assay_offset=False
+                        ).detach()
+                        if use_biophys
+                        else self._half_life_intrinsic_scores(
                             hidden,
                             direct_dg,
                             stab_pb,
@@ -5072,7 +5239,27 @@ class Presto(nn.Module):
                         tcell_panel[key].append(weight * positivity)
                         tcell_intensity_panel[key].append(weight * ordinal)
             else:
-                if row.endpoint == "half_life" and self.config.stability_pocket_bilinear:
+                if use_biophys and row.endpoint in KINETIC_ENDPOINTS:
+                    tm0_off = (
+                        self._pocket_scalar_offset(
+                            self.biophysics_core.tm0_pocket, mhc, mhc_class, hidden.device
+                        )
+                        if row.endpoint == "td50"
+                        else None
+                    )
+                    scores = self.biophysics_core.predict_kinetic_encoded(
+                        row.endpoint,
+                        bio_lat,
+                        mhc_class,
+                        row=row,
+                        tm0_allele_offset=tm0_off,
+                        include_assay_offset=True,
+                    )
+                elif use_biophys and row.endpoint in self.assay_endpoints:
+                    scores = self.assay_layer.score_from_dg(
+                        _biophys_dg_for_ep(row.endpoint), row.endpoint
+                    )
+                elif row.endpoint == "half_life" and self.config.stability_pocket_bilinear:
                     scores = self._half_life_intrinsic_scores(
                         hidden,
                         direct_dg,
@@ -5100,7 +5287,11 @@ class Presto(nn.Module):
                         if (row.endpoint == "half_life" and pre_hl_base is not None)
                         else self.heads[row.endpoint](hidden).squeeze(-1)
                     )
-                if row.endpoint in self.assay_endpoints and direct_dg is not None:
+                if (
+                    not use_biophys
+                    and row.endpoint in self.assay_endpoints
+                    and direct_dg is not None
+                ):
                     scores = scores + self.assay_layer.signed_scale(row.endpoint) * direct_dg
                 cls_off_key = f"{row.endpoint}__{mhc_class}"
                 if (
@@ -5182,14 +5373,25 @@ class Presto(nn.Module):
                         if self.config.assay_head_mode == "monotone_calibrated"
                         else None
                     )
-                    for key, assay_scores in self.assay_layer(
-                        hidden,
-                        row.endpoint,
-                        direct_dg=direct_dg,
-                        allele_repr=allele_repr_panel,
-                        peptide=row.peptide,
-                        only_track=selected_assay if fast_single_assay else None,
-                    ).items():
+                    panel_iter = (
+                        self.assay_layer.forward_from_dg(
+                            _biophys_dg_for_ep(row.endpoint),
+                            row.endpoint,
+                            allele_repr=allele_repr_panel,
+                            peptide=row.peptide,
+                            only_track=selected_assay if fast_single_assay else None,
+                        ).items()
+                        if use_biophys
+                        else self.assay_layer(
+                            hidden,
+                            row.endpoint,
+                            direct_dg=direct_dg,
+                            allele_repr=allele_repr_panel,
+                            peptide=row.peptide,
+                            only_track=selected_assay if fast_single_assay else None,
+                        ).items()
+                    )
+                    for key, assay_scores in panel_iter:
                         if cls_off is not None:
                             assay_scores = assay_scores + cls_off
                         if qb_al_off_panel is not None:
@@ -6030,6 +6232,12 @@ class Presto(nn.Module):
                 tuple[str, str, str, str],  # c_key
             ]
         ] = []
+        use_biophys = self.config.pmhc_biophysics_core and hasattr(self, "biophysics_core")
+        has_any_dg = self.config.direct_pocket_bilinear or self.config.unified_pocket_bilinear
+        has_any_elut_pb = self.config.elution_pocket_bilinear or self.config.unified_pocket_bilinear
+        has_any_stab_pb = (
+            self.config.stability_pocket_bilinear or self.config.unified_pocket_bilinear
+        )
         seen_out: set[tuple[int, str, str, str, tuple[float, ...]]] = set()
         for eff_row, mhc, mc, pkey, tp, _reg_cands in elut_cands:
             out_key = (id(eff_row), mhc.groove1, mhc.groove2, mc, tp)
@@ -6046,26 +6254,28 @@ class Presto(nn.Module):
                 if pkey not in proc_cache:
                     continue
                 p_ref = proc_cache[pkey]
-            if assay_score_cache is None or (aff_ep, h_key) not in assay_score_cache:
+            if not use_biophys and (
+                assay_score_cache is None or (aff_ep, h_key) not in assay_score_cache
+            ):
                 continue
             c_key = (eff_row.peptide, mhc.groove1, mhc.groove2, mc)
-            if self.config.direct_pocket_bilinear and (
-                direct_dg_cache is None or c_key not in direct_dg_cache
-            ):
+            if has_any_dg and (direct_dg_cache is None or c_key not in direct_dg_cache):
                 continue
-            if self.config.elution_pocket_bilinear and (
-                epb_cache is None or c_key not in epb_cache
-            ):
+            if has_any_elut_pb and (epb_cache is None or c_key not in epb_cache):
                 continue
             if self.config.elution_pmhc_residual and (
                 elut_pmhc_res_cache is None or h_key not in elut_pmhc_res_cache
             ):
                 continue
-            if self.elution_stability and (hl_head_cache is None or h_key not in hl_head_cache):
-                continue
             if (
                 self.elution_stability
-                and self.config.stability_pocket_bilinear
+                and not use_biophys
+                and (hl_head_cache is None or h_key not in hl_head_cache)
+            ):
+                continue
+            if (
+                (self.elution_stability or use_biophys)
+                and has_any_stab_pb
                 and (stab_pb_cache is None or c_key not in stab_pb_cache)
             ):
                 continue
@@ -6081,19 +6291,47 @@ class Presto(nn.Module):
         if is_span_hidden:
             r_lens = [pmhc_hidden_cache.span_len(hk) for hk in h_keys]
             hidden_all = pmhc_hidden_cache.gather_keys(h_keys)
-            aff_all = assay_score_cache.gather_keys([(aff_ep, hk) for hk in h_keys])
-            direct_dg_all = (
-                direct_dg_cache.gather_keys(c_keys) if self.config.direct_pocket_bilinear else None
+            aff_all = (
+                None
+                if use_biophys
+                else assay_score_cache.gather_keys([(aff_ep, hk) for hk in h_keys])
             )
+            direct_dg_all = direct_dg_cache.gather_keys(c_keys) if has_any_dg else None
         else:
             r_lens = [pmhc_hidden_cache[hk].size(0) for hk in h_keys]
             hidden_all = torch.cat([pmhc_hidden_cache[hk] for hk in h_keys], dim=0)
-            aff_all = torch.cat([assay_score_cache[(aff_ep, hk)] for hk in h_keys], dim=0)
+            aff_all = (
+                None
+                if use_biophys
+                else torch.cat([assay_score_cache[(aff_ep, hk)] for hk in h_keys], dim=0)
+            )
             direct_dg_all = (
-                torch.cat([direct_dg_cache[ck] for ck in c_keys], dim=0)
-                if self.config.direct_pocket_bilinear
+                torch.cat([direct_dg_cache[ck] for ck in c_keys], dim=0) if has_any_dg else None
+            )
+        bio_lat_all: dict[str, torch.Tensor] | None = None
+        if use_biophys:
+            spb_for_bio = (
+                (
+                    stab_pb_cache.gather_keys(c_keys)
+                    if isinstance(stab_pb_cache, _SpanTensorIndex)
+                    else torch.cat([stab_pb_cache[ck] for ck in c_keys], dim=0)
+                )
+                if has_any_stab_pb
                 else None
             )
+            bio_lat_all = self.biophysics_core.intrinsic_latents(
+                hidden_all, direct_dg=direct_dg_all, stability_pb=spb_for_bio
+            )
+            if self.training:
+                buf = getattr(self, "_last_biophysics_latents", None)
+                if buf is not None:
+                    buf.append(bio_lat_all)
+            dg_std_all = (
+                (bio_lat_all["log10_kd"] - 2.7) / 1.5
+                if aff_ep == "qualitative_binding"
+                else self.biophysics_core.encode_physical(aff_ep, bio_lat_all["log10_kd"])
+            )
+            aff_all = self.assay_layer.score_from_dg(dg_std_all, aff_ep)
         dev = hidden_all.device
         reg_to_cand_list: list[int] = []
         spans: list[tuple[int, int]] = []
@@ -6110,7 +6348,7 @@ class Presto(nn.Module):
         )
 
         # 1. Batched calibrated affinity with grad scaling
-        if direct_dg_all is not None:
+        if not use_biophys and direct_dg_all is not None:
             aff_all = aff_all + self.assay_layer.signed_scale(aff_ep) * direct_dg_all
         aff_all = self._apply_elution_affinity_grad_scale(aff_all)
 
@@ -6262,7 +6500,7 @@ class Presto(nn.Module):
                 if isinstance(elut_pmhc_res_cache, _SpanTensorIndex)
                 else torch.cat([elut_pmhc_res_cache[hk] for hk in h_keys], dim=0)
             )
-            if self.config.elution_pocket_bilinear:
+            if has_any_elut_pb:
                 epb_all = (
                     epb_cache.gather_keys(c_keys)
                     if isinstance(epb_cache, _SpanTensorIndex)
@@ -6272,70 +6510,85 @@ class Presto(nn.Module):
 
         stab_all: torch.Tensor | None = None
         if self.elution_stability:
-            stab_all = (
-                hl_head_cache.gather_keys(h_keys)
-                if isinstance(hl_head_cache, _SpanTensorIndex)
-                else torch.cat([hl_head_cache[hk] for hk in h_keys], dim=0)
-            )
-            if self.config.stability_pocket_bilinear:
-                spb_all = (
-                    (
-                        stab_pb_cache.gather_keys(c_keys)
-                        if isinstance(stab_pb_cache, _SpanTensorIndex)
-                        else torch.cat([stab_pb_cache[ck] for ck in c_keys], dim=0)
-                    )
-                    .detach()
-                    .to(dtype=stab_all.dtype)
+            if use_biophys and bio_lat_all is not None:
+                stab_all = self.biophysics_core.predict_kinetic_encoded(
+                    "half_life", bio_lat_all, "I", include_assay_offset=False
                 )
-                stab_all = stab_all + spb_all
-                cand_cls_t: torch.Tensor | None = None
-                if direct_dg_all is not None and hasattr(self, "stability_dg_coupling"):
-                    has_c_i = "I" in self.stability_dg_coupling
-                    has_c_ii = "II" in self.stability_dg_coupling
-                    if has_c_i or has_c_ii:
-                        z0 = stab_all.new_zeros(())
-                        coup_2 = torch.stack(
-                            [
-                                self.stability_dg_coupling["I"].detach().to(dtype=stab_all.dtype)
-                                if has_c_i
-                                else z0,
-                                self.stability_dg_coupling["II"].detach().to(dtype=stab_all.dtype)
-                                if has_c_ii
-                                else z0,
-                            ],
-                            dim=0,
+            else:
+                stab_all = (
+                    hl_head_cache.gather_keys(h_keys)
+                    if isinstance(hl_head_cache, _SpanTensorIndex)
+                    else torch.cat([hl_head_cache[hk] for hk in h_keys], dim=0)
+                )
+                if has_any_stab_pb:
+                    spb_all = (
+                        (
+                            stab_pb_cache.gather_keys(c_keys)
+                            if isinstance(stab_pb_cache, _SpanTensorIndex)
+                            else torch.cat([stab_pb_cache[ck] for ck in c_keys], dim=0)
                         )
-                        cand_cls_t = torch.tensor(
-                            [0 if v[3] == "I" else 1 for v in valid], dtype=torch.long, device=dev
-                        )
-                        c_vec = coup_2.index_select(0, cand_cls_t.index_select(0, reg_to_cand))
-                        stab_all = stab_all + c_vec * direct_dg_all.detach().to(
-                            dtype=stab_all.dtype
-                        )
-                if hasattr(self, "stability_class_offset"):
-                    has_o_i = "I" in self.stability_class_offset
-                    has_o_ii = "II" in self.stability_class_offset
-                    if has_o_i or has_o_ii:
-                        z0 = stab_all.new_zeros(())
-                        off_2 = torch.stack(
-                            [
-                                self.stability_class_offset["I"].detach().to(dtype=stab_all.dtype)
-                                if has_o_i
-                                else z0,
-                                self.stability_class_offset["II"].detach().to(dtype=stab_all.dtype)
-                                if has_o_ii
-                                else z0,
-                            ],
-                            dim=0,
-                        )
-                        if cand_cls_t is None:
+                        .detach()
+                        .to(dtype=stab_all.dtype)
+                    )
+                    stab_all = stab_all + spb_all
+                    cand_cls_t: torch.Tensor | None = None
+                    if direct_dg_all is not None and hasattr(self, "stability_dg_coupling"):
+                        has_c_i = "I" in self.stability_dg_coupling
+                        has_c_ii = "II" in self.stability_dg_coupling
+                        if has_c_i or has_c_ii:
+                            z0 = stab_all.new_zeros(())
+                            coup_2 = torch.stack(
+                                [
+                                    self.stability_dg_coupling["I"]
+                                    .detach()
+                                    .to(dtype=stab_all.dtype)
+                                    if has_c_i
+                                    else z0,
+                                    self.stability_dg_coupling["II"]
+                                    .detach()
+                                    .to(dtype=stab_all.dtype)
+                                    if has_c_ii
+                                    else z0,
+                                ],
+                                dim=0,
+                            )
                             cand_cls_t = torch.tensor(
                                 [0 if v[3] == "I" else 1 for v in valid],
                                 dtype=torch.long,
                                 device=dev,
                             )
-                        o_vec = off_2.index_select(0, cand_cls_t.index_select(0, reg_to_cand))
-                        stab_all = stab_all + o_vec
+                            c_vec = coup_2.index_select(0, cand_cls_t.index_select(0, reg_to_cand))
+                            stab_all = stab_all + c_vec * direct_dg_all.detach().to(
+                                dtype=stab_all.dtype
+                            )
+                    if hasattr(self, "stability_class_offset"):
+                        has_o_i = "I" in self.stability_class_offset
+                        has_o_ii = "II" in self.stability_class_offset
+                        if has_o_i or has_o_ii:
+                            z0 = stab_all.new_zeros(())
+                            off_2 = torch.stack(
+                                [
+                                    self.stability_class_offset["I"]
+                                    .detach()
+                                    .to(dtype=stab_all.dtype)
+                                    if has_o_i
+                                    else z0,
+                                    self.stability_class_offset["II"]
+                                    .detach()
+                                    .to(dtype=stab_all.dtype)
+                                    if has_o_ii
+                                    else z0,
+                                ],
+                                dim=0,
+                            )
+                            if cand_cls_t is None:
+                                cand_cls_t = torch.tensor(
+                                    [0 if v[3] == "I" else 1 for v in valid],
+                                    dtype=torch.long,
+                                    device=dev,
+                                )
+                            o_vec = off_2.index_select(0, cand_cls_t.index_select(0, reg_to_cand))
+                            stab_all = stab_all + o_vec
 
         # 5. Batched MHC abundance per unique (groove1, groove2, mhc_class)
         mhc_abund_c: torch.Tensor | None = None
@@ -6680,6 +6933,7 @@ class Presto(nn.Module):
     def forward(self, rows: Sequence[Observation]) -> list[Prediction]:
         if not rows:
             return []
+        self._last_biophysics_latents = [] if hasattr(self, "biophysics_core") else None
         prevalidated: frozenset[int] | None = getattr(self, "_prevalidated_row_ids", None)
         for row in rows:
             if prevalidated is None or id(row) not in prevalidated:
