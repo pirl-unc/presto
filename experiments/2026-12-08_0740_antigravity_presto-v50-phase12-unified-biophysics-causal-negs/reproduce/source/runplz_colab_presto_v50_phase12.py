@@ -304,7 +304,6 @@ def run_v50_phase12_suite(
         Exposure,
         MHCInput,
         Observation,
-        endpoint_spec,
     )
     from presto.data.modular_context import project_apc_context
     from presto.data.modular_sources import (
@@ -1141,11 +1140,23 @@ def run_v50_phase12_suite(
         _sync_files_to_volume([(manifest_path, f"{vol_arm_prefix}/manifest.json")])
         val_traj_path = raw_out / "val_trajectory.jsonl"
         evaluated_steps: set[int] = set()
+        synced_initial_artifacts = False
 
         def _on_checkpoint(
             fit_dir: Path, step_num: int, live_model: Any, live_scales: Any
         ) -> None:
+            nonlocal synced_initial_artifacts
             sync_pairs = []
+            if not synced_initial_artifacts:
+                init_names = ("initial.pt", "admission.json", "resolved-config.json")
+                init_pairs = [
+                    (fit_dir / fn, f"{vol_arm_prefix}/{fn}")
+                    for fn in init_names
+                    if (fit_dir / fn).is_file() and (fit_dir / fn).stat().st_size > 0
+                ]
+                if len(init_pairs) == len(init_names):
+                    sync_pairs.extend(init_pairs)
+                    synced_initial_artifacts = True
             for fn in ("resume.pt", "last.pt", "selected.pt", "history.json", "telemetry.jsonl"):
                 src = fit_dir / fn
                 if src.is_file() and src.stat().st_size > 0:
@@ -1194,15 +1205,20 @@ def run_v50_phase12_suite(
                 )
 
         resume_arm = False
-        if resume_skip_done and _vol_file_exists(f"{vol_arm_prefix}/resume.pt"):
+        if resume_skip_done and _vol_exists(f"{vol_arm_prefix}/resume.pt"):
             try:
                 res_p = _fetch_one(f"{vol_arm_prefix}/resume.pt", f"resume/{arm_name}/resume.pt")
                 res_hdr = torch.load(res_p, map_location="cpu", weights_only=True)
-                res_steps = int((res_hdr.get("state") or {}).get("steps", 0))
-                if res_steps > 0:
+                res_state = res_hdr.get("state") or {}
+                res_steps = int(res_state.get("steps", 0))
+                req_init = list((res_state.get("initial_artifacts") or {}).keys())
+                if res_steps > 0 and all(_vol_exists(f"{vol_arm_prefix}/{fn}") for fn in req_init):
                     shutil.copy2(res_p, raw_out / "resume.pt")
+                    for fn in req_init:
+                        init_p = _fetch_one(f"{vol_arm_prefix}/{fn}", f"resume/{arm_name}/{fn}")
+                        shutil.copy2(init_p, raw_out / fn)
                     for aux_fn in ("telemetry.jsonl", "val_trajectory.jsonl", "history.json"):
-                        if _vol_file_exists(f"{vol_arm_prefix}/{aux_fn}"):
+                        if _vol_exists(f"{vol_arm_prefix}/{aux_fn}"):
                             aux_p = _fetch_one(
                                 f"{vol_arm_prefix}/{aux_fn}", f"resume/{arm_name}/{aux_fn}"
                             )
@@ -1212,6 +1228,7 @@ def run_v50_phase12_suite(
                             if line.strip():
                                 with contextlib.suppress(Exception):
                                     evaluated_steps.add(int(json.loads(line)["step"]))
+                    synced_initial_artifacts = True
                     resume_arm = True
                     print(
                         f"[v50-p12:{arm_name}] Resuming from saved Modal Volume resume.pt "
@@ -1219,6 +1236,8 @@ def run_v50_phase12_suite(
                         flush=True,
                     )
             except Exception as exc:
+                for fn in ("resume.pt", "initial.pt", "admission.json", "resolved-config.json", "history.json"):
+                    (raw_out / fn).unlink(missing_ok=True)
                 print(
                     f"[v50-p12:{arm_name}] Ignoring unreadable remote resume.pt ({exc}); "
                     "starting fresh.",
