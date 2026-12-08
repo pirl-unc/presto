@@ -577,7 +577,7 @@ def run_v50_phase12_suite(
                 "decay": "cosine",
                 "min_lr_fraction": 0.05,
             },
-            checkpoint_every_steps=int(eval_every_steps),
+            checkpoint_every_steps=min(250, int(eval_every_steps)) if int(eval_every_steps) > 0 else 250,
             coverage_exception_reason=(
                 f"Presto v5.0 Phase 1+2 arm {arm_name} on kon-fixed Hitlist 2.81.0 + "
                 "NetMHCstabpan v2 corpus (test_accessed=False)."
@@ -1158,6 +1158,8 @@ def run_v50_phase12_suite(
                     sync_pairs.extend(init_pairs)
                     synced_initial_artifacts = True
             for fn in ("resume.pt", "last.pt", "selected.pt", "history.json", "telemetry.jsonl"):
+                if fn == "resume.pt" and int(step_num) <= 0:
+                    continue
                 src = fit_dir / fn
                 if src.is_file() and src.stat().st_size > 0:
                     sync_pairs.append((src, f"{vol_arm_prefix}/{fn}"))
@@ -1209,7 +1211,8 @@ def run_v50_phase12_suite(
             try:
                 res_p = _fetch_one(f"{vol_arm_prefix}/resume.pt", f"resume/{arm_name}/resume.pt")
                 res_hdr = torch.load(res_p, map_location="cpu", weights_only=True)
-                res_state = res_hdr.get("state") or {}
+                res_meta = (res_hdr.get("metadata") or {}).get("resume") or {}
+                res_state = res_meta.get("state") or {}
                 res_steps = int(res_state.get("steps", 0))
                 req_init = list((res_state.get("initial_artifacts") or {}).keys())
                 if res_steps > 0 and all(_vol_exists(f"{vol_arm_prefix}/{fn}") for fn in req_init):
