@@ -1,0 +1,25 @@
+{
+  "experiment": "2026-12-08_0740_antigravity_presto-v50-phase12-unified-biophysics-causal-negs",
+  "agent": "antigravity",
+  "git_branch": "presto-v50-biophysics",
+  "git_commit": "03b2ceac",
+  "backend": "modal (runplz modal --detach, 5 parallel H100! containers)",
+  "requested_gpu": "H100!",
+  "corpus_volume_dir": "2026-12-06_full-hitlist281-maxdata-parquet",
+  "konfixed_binding_dir": "2026-12-07_hitlist281-konfixed-binding",
+  "quant_apc_volume_dir": "2026-12-08_hitlist286-quant-apc-contrasts",
+  "parent_checkpoint": "2026-12-06_1435_antigravity_presto-v49-maxdata-bio-priors-topology/fits/B3_topo_monotone186/last.pt",
+  "test_accessed": false,
+  "steps": 2000,
+  "batch_size": 128,
+  "lr": 0.00015,
+  "warmup_steps": 150,
+  "eval_every_steps": 500,
+  "arms": [
+    "V0_ctrl_monotone_legacy",
+    "V1_uni_biophys_hard",
+    "V2_uni_biophys_soft",
+    "V3_uni_biophys_cneg",
+    "V4_uni_biophys_qapc"
+  ]
+}

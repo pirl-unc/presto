@@ -1043,11 +1043,21 @@ CANONICAL_CORPUS_SHARDS: tuple[tuple[str, str, str, bool], ...] = (
 )
 
 
+#: Optional auxiliary quantitative APC contrast shard (routed strictly to APCContrastPool).
+QUANT_APC_CONTRASTS_SHARD: tuple[str, str, str, bool] = (
+    "quantitative_apc_contrasts_v1.parquet",
+    "hitlist_quant_apc_v1",
+    "I",
+    False,
+)
+
+
 def discover_corpus_sources(
     corpus_dir: str | Path,
     *,
     classes: tuple[str, ...] = ("I", "II"),
     include_untyped_mhc: bool = True,
+    include_quant_apc: bool = False,
     population: str = "full_hitlist_corpus",
     split_policy: str = "embargo_disjoint_train_only",
 ) -> tuple[list[dict[str, Any]], list[str]]:
@@ -1062,7 +1072,10 @@ def discover_corpus_sources(
     cls_set = set(classes)
     sources: list[dict[str, Any]] = []
     target_otf: list[str] = []
-    for fname, src_name, cls_tag, needs_otf in CANONICAL_CORPUS_SHARDS:
+    shard_specs = list(CANONICAL_CORPUS_SHARDS)
+    if include_quant_apc:
+        shard_specs.append(QUANT_APC_CONTRASTS_SHARD)
+    for fname, src_name, cls_tag, needs_otf in shard_specs:
         if cls_tag == "both":
             if not include_untyped_mhc:
                 continue
