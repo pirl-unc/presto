@@ -172,6 +172,8 @@ def _apply_apc_condition(
 class APCContrastPool:
     """Deterministic TRAIN-only pool for cross-condition selectivity and yield ordering."""
 
+    _PARQUET_FAST_FILTER_MIN_ROWS = 50_000
+
     def __init__(self, index, config):
         self.selectivity_buckets: dict[str, list] = defaultdict(list)
         self.yield_buckets: dict[str, list] = defaultdict(list)
@@ -202,7 +204,7 @@ class APCContrastPool:
             # contribute to APC contrasts (cuts 5M-row init from ~35 min / 15 GB to ~10 s / 200 MB).
             parquet_rows = getattr(index, "_parquet_rows", None)
             offsets = getattr(index, "offsets", None)
-            if len(sel) > 50_000 and parquet_rows and offsets:
+            if len(sel) > self._PARQUET_FAST_FILTER_MIN_ROWS and parquet_rows and offsets:
                 perturbed_sel: list[int] = []
                 perturbed_studies: set[str] = set()
                 has_pair_key = False
@@ -244,11 +246,11 @@ class APCContrastPool:
                     m_i = index.metadata(i)
                     if is_pert:
                         perturbed_sel.append(i)
-                        if m_i.study_id:
-                            perturbed_studies.add(str(m_i.study_id))
+                        if m_i.study:
+                            perturbed_studies.add(str(m_i.study))
                     else:
-                        if m_i.study_id:
-                            unpert_by_study[str(m_i.study_id)].append(i)
+                        if m_i.study:
+                            unpert_by_study[str(m_i.study)].append(i)
                         cls_tag = ",".join(sorted(str(c) for c in m_i.mhc_classes if c))
                         unpert_by_cls[cls_tag].append(i)
                 if not has_pair_key:
