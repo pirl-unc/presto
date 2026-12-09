@@ -83,9 +83,14 @@ def stratum(row, fields):
     return tuple(values)
 
 
-def index_stratum(index, i, fields):
+def index_stratum(index, i, fields, *, verified: bool = False):
     """Reuse verified metadata when available; retain ordinary row-list support."""
-    row = index.metadata(i) if hasattr(index, "metadata") else index[i]
+    if verified and hasattr(index, "metadata_unchecked"):
+        row = index.metadata_unchecked(i)
+    elif hasattr(index, "metadata"):
+        row = index.metadata(i)
+    else:
+        row = index[i]
     return stratum(row, fields)
 
 
@@ -152,9 +157,11 @@ def epoch_order(index, indices, fields, rng, weights=()):
         order = list(indices)
         rng.shuffle(order)
         return order
+    if hasattr(index, "verify_files"):
+        index.verify_files()
     groups = defaultdict(list)
     for i in indices:
-        groups[index_stratum(index, i, fields)].append(i)
+        groups[index_stratum(index, i, fields, verified=True)].append(i)
     if not groups:
         if parsed:
             raise ValueError("stratum_weights supplied without training strata")
@@ -197,9 +204,11 @@ def weighted_step_order(index, indices, fields, rng, weights, count):
     """
     if type(count) is not int or count <= 0:
         raise ValueError("weighted_steps requires a positive draw count")
+    if hasattr(index, "verify_files"):
+        index.verify_files()
     groups = defaultdict(list)
     for i in indices:
-        groups[index_stratum(index, i, fields)].append(i)
+        groups[index_stratum(index, i, fields, verified=True)].append(i)
     parsed = validate_stratum_weights(fields, weights, groups)
     if not groups or parsed is None:
         raise ValueError("weighted_steps requires observations and explicit stratum weights")

@@ -17,9 +17,14 @@ Uses strictly real, exact (`qualifier == 0`) training split rows — zero synthe
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+import hashlib
+import json
 import math
+import os
+from pathlib import Path
 import random
+import tempfile
 from typing import Any, Sequence
 
 import torch
@@ -28,6 +33,7 @@ from torch.nn import functional as F
 from ..data.modular import MHCInput, Observation, observation_target
 
 _QUANT_ENDPOINTS = frozenset(("ic50", "kd_via_ic50", "kd_via_ec50", "kd"))
+ALLELE_DIFF_CACHE_VERSION = 1
 
 
 def _groove_identity(m1: MHCInput, m2: MHCInput) -> float:
@@ -163,6 +169,153 @@ class AlleleDiffPool:
             general[mhc_class].extend(group_gen)
 
         return cls(hard_close, general, total_groups=multi_groups)
+
+    def to_cache_dict(self, *, cache_key: str) -> dict[str, Any]:
+        mhc_catalog: list[dict[str, Any]] = []
+        mhc_to_id: dict[str, int] = {}
+
+        def _mhc_id(m: MHCInput) -> int:
+            raw = asdict(m)
+            key = json.dumps(raw, sort_keys=True, separators=(",", ":"))
+            idx = mhc_to_id.get(key)
+            if idx is None:
+                idx = len(mhc_catalog)
+                mhc_to_id[key] = idx
+                mhc_catalog.append(raw)
+            return idx
+
+        def _pack(pairs_by_cls: dict[str, list[AlleleDiffPair]]) -> dict[str, list[tuple]]:
+            return {
+                c: [
+                    (
+                        p.peptide,
+                        p.mhc_class,
+                        p.endpoint,
+                        _mhc_id(p.mhc_a),
+                        _mhc_id(p.mhc_b),
+                        float(p.target_diff_log10),
+                        float(p.groove_identity),
+                    )
+                    for p in plist
+                ]
+                for c, plist in pairs_by_cls.items()
+            }
+
+        return {
+            "version": ALLELE_DIFF_CACHE_VERSION,
+            "cache_key": cache_key,
+            "total_groups": int(self.total_groups),
+            "mhc_catalog": mhc_catalog,
+            "hard_close_by_class": _pack(self.hard_close_by_class),
+            "general_by_class": _pack(self.general_by_class),
+        }
+
+    @classmethod
+    def from_cache_dict(cls, payload: dict[str, Any], *, expected_key: str) -> AlleleDiffPool:
+        if (
+            not isinstance(payload, dict)
+            or payload.get("version") != ALLELE_DIFF_CACHE_VERSION
+            or payload.get("cache_key") != expected_key
+        ):
+            raise ValueError("AlleleDiffPool cache key/version mismatch")
+        mhc_objs = [MHCInput(**d) for d in payload["mhc_catalog"]]
+
+        def _unpack(packed: dict[str, list[tuple]]) -> dict[str, list[AlleleDiffPair]]:
+            return {
+                c: [
+                    AlleleDiffPair(
+                        peptide=str(rec[0]),
+                        mhc_class=str(rec[1]),
+                        endpoint=str(rec[2]),
+                        mhc_a=mhc_objs[int(rec[3])],
+                        mhc_b=mhc_objs[int(rec[4])],
+                        target_diff_log10=float(rec[5]),
+                        groove_identity=float(rec[6]),
+                    )
+                    for rec in plist
+                ]
+                for c, plist in packed.items()
+            }
+
+        return cls(
+            _unpack(payload["hard_close_by_class"]),
+            _unpack(payload["general_by_class"]),
+            total_groups=int(payload.get("total_groups", 0)),
+        )
+
+    @classmethod
+    def load_or_build(
+        cls,
+        index,
+        trainable_assays: Sequence[int],
+        *,
+        min_diff_log10: float = 0.15,
+        close_identity_threshold: float = 0.78,
+        max_pairs_per_group: int = 12,
+        cache_dir: str | Path | None = None,
+    ) -> AlleleDiffPool:
+        raw_dir = (
+            cache_dir
+            if cache_dir is not None
+            else (os.environ.get("PRESTO_POOL_CACHE_DIR", "").strip() or None)
+        )
+        corpus_key = getattr(index, "corpus_cache_key", None)
+        key = (
+            hashlib.sha256(
+                json.dumps(
+                    {
+                        "version": ALLELE_DIFF_CACHE_VERSION,
+                        "corpus_cache_key": str(corpus_key),
+                        "min_diff_log10": float(min_diff_log10),
+                        "close_identity_threshold": float(close_identity_threshold),
+                        "max_pairs_per_group": int(max_pairs_per_group),
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            ).hexdigest()
+            if (raw_dir and corpus_key)
+            else None
+        )
+        cache_file = (
+            Path(raw_dir).resolve() / f"allele_diff_pool_{key[:20]}.pt"
+            if (raw_dir and key)
+            else None
+        )
+        if cache_file is not None and key is not None and cache_file.is_file():
+            try:
+                payload = torch.load(cache_file, map_location="cpu", weights_only=True)
+                return cls.from_cache_dict(payload, expected_key=key)
+            except Exception:  # noqa: BLE001
+                pass
+        if hasattr(index, "verify_files"):
+            index.verify_files()
+        _meta_fn = (
+            index.metadata_unchecked if hasattr(index, "metadata_unchecked") else index.metadata
+        )
+        quant_train_rows = [
+            index[i] for i in trainable_assays if _meta_fn(i).endpoint in _QUANT_ENDPOINTS
+        ]
+        pool = cls.from_observations(
+            quant_train_rows,
+            min_diff_log10=min_diff_log10,
+            close_identity_threshold=close_identity_threshold,
+            max_pairs_per_group=max_pairs_per_group,
+        )
+        if cache_file is not None and key is not None:
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                dir=cache_file.parent, prefix=f".{cache_file.name}.", suffix=".tmp"
+            )
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+            try:
+                torch.save(pool.to_cache_dict(cache_key=key), tmp_path)
+                os.replace(tmp_path, cache_file)
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
+        return pool
 
     def sample_pairs(
         self,

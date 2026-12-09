@@ -119,6 +119,7 @@ class SequenceEncoder(nn.Module):
             enable_nested_tensor=False,  # keep norm_first without nested tensor warnings
         )
         self.norm = nn.LayerNorm(d_model)
+        self.gradient_checkpointing: bool = False
 
     def forward(
         self,
@@ -161,8 +162,25 @@ class SequenceEncoder(nn.Module):
         # Fix: ensure at least one position is attended to per sequence
         attn_mask[:, 0] = attn_mask[:, 0] & has_content
 
-        # Transform
-        h = self.transformer(h, src_key_padding_mask=attn_mask)
+        # Transform (with optional per-layer activation checkpointing for <=24 GB GPUs)
+        if (
+            self.gradient_checkpointing
+            and self.training
+            and torch.is_grad_enabled()
+            and h.requires_grad
+        ):
+            from torch.utils.checkpoint import checkpoint as _ckpt
+
+            for layer in self.transformer.layers:
+                h = _ckpt(
+                    lambda x, _l=layer, _m=attn_mask: _l(x, src_key_padding_mask=_m),
+                    h,
+                    use_reentrant=False,
+                )
+            if self.transformer.norm is not None:
+                h = self.transformer.norm(h)
+        else:
+            h = self.transformer(h, src_key_padding_mask=attn_mask)
         h = self.norm(h)
 
         # Pool

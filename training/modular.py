@@ -1456,22 +1456,48 @@ def train_step(
                         model.source_label_support[category].add(label)
     for name, count in counts.items():
         model.support[name]["observations"] += count
-        prefix = (
-            f"identity_heads.{name}."
-            if name in model.config.identity_tasks
-            else f"assay_layer.factors.endpoint.{name}"
-            if name in model.assay_endpoints
-            else f"heads.{name}."
-            if name in model.heads
-            else f"offsets.{name}."
-        )
+        if name in model.config.identity_tasks:
+            prefixes = (f"identity_heads.{name}.",)
+            exact_match = False
+        elif name in model.assay_endpoints:
+            if getattr(model.config, "assay_head_mode", "nonlinear") in (
+                "monotone_scalar",
+                "monotone_calibrated",
+            ):
+                prefixes = (
+                    f"assay_layer.scale_factors.endpoint.{name}",
+                    f"assay_layer.bias_factors.endpoint.{name}",
+                )
+            else:
+                prefixes = (f"assay_layer.factors.endpoint.{name}",)
+            exact_match = True
+        elif getattr(model.config, "pmhc_biophysics_core", False) and name in (
+            "half_life",
+            "koff",
+            "kon",
+            "td50",
+        ):
+            prefixes = (
+                ("biophysics_core.kon_head.", "biophysics_core.kon_pocket_scale")
+                if name == "kon"
+                else ("biophysics_core.td50_",)
+                if name == "td50"
+                else ("biophysics_core.koff_head.",)
+            )
+            exact_match = False
+        elif name in model.heads:
+            prefixes = (f"heads.{name}.",)
+            exact_match = False
+        else:
+            prefixes = (f"offsets.{name}.",)
+            exact_match = False
         trained = any(
             evidence["gradient_and_update"]
             for parameter, evidence in coverage.items()
             if (
-                parameter == prefix
-                if name in model.assay_endpoints
-                else parameter.startswith(prefix)
+                parameter in prefixes
+                if exact_match
+                else any(parameter.startswith(p) for p in prefixes)
             )
         )
         if name == "tcell_response" and model.config.tcell_tracks and track_coverage:

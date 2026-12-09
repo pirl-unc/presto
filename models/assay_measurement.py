@@ -369,6 +369,15 @@ class AssayMeasurementLayer(nn.Module):
                     for axis in AXES:
                         names.add(f"assay_layer.scale_factors.{axis}.{getattr(track, axis)}")
                         names.add(f"assay_layer.bias_factors.{axis}.{getattr(track, axis)}")
+                    if self.head_mode == "monotone_calibrated":
+                        for axis in ("mechanism", "detector"):
+                            names.add(
+                                f"assay_layer.allele_method_weights.{axis}.{getattr(track, axis)}"
+                            )
+                        for axis in AXES[1:]:
+                            names.add(
+                                f"assay_layer.pep_artifact_weights.{axis}.{getattr(track, axis)}"
+                            )
             return names
         names.add(f"assay_layer.factors.endpoint.{endpoint}")
         for track in self.tracks:

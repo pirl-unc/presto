@@ -1007,19 +1007,14 @@ class IMGTPocketScalarOffset(nn.Module):
         return out.squeeze(0) if single else out
 
 
-class _BasisGradScale(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, x: torch.Tensor, scale: float) -> torch.Tensor:
-        ctx.scale = float(scale)
-        return x.view_as(x)
-
-    @staticmethod
-    def backward(ctx, grad_output: torch.Tensor):
-        if ctx.scale == 0.0:
-            return torch.zeros_like(grad_output), None
-        if ctx.scale == 1.0:
-            return grad_output, None
-        return grad_output * ctx.scale, None
+def _scale_grad(x: torch.Tensor, scale: float) -> torch.Tensor:
+    """Scale backward gradient without custom autograd.Function (torch.compile / Inductor safe)."""
+    s = float(scale)
+    if s == 1.0:
+        return x
+    if s == 0.0:
+        return x.detach()
+    return s * x + (1.0 - s) * x.detach()
 
 
 class _PocketTaskReadout(nn.Module):
@@ -1258,9 +1253,9 @@ class UnifiedPocketBilinearBasis(nn.Module):
         mhc_class: str,
     ) -> torch.Tensor:
         if task == "elution" and self.elution_basis_grad_scale != 1.0:
-            t_flat = _BasisGradScale.apply(flat, self.elution_basis_grad_scale)
-            t_bias = _BasisGradScale.apply(base_bias, self.elution_basis_grad_scale)
-            t_len = _BasisGradScale.apply(len_score, self.elution_basis_grad_scale)
+            t_flat = _scale_grad(flat, self.elution_basis_grad_scale)
+            t_bias = _scale_grad(base_bias, self.elution_basis_grad_scale)
+            t_len = _scale_grad(len_score, self.elution_basis_grad_scale)
         else:
             t_flat, t_bias, t_len = flat, base_bias, len_score
         return (

@@ -517,6 +517,42 @@ def run_v50_phase12_suite(
     excl_p = corpus_local_dir / "excluded_ms_and_protected_il_keys.txt.gz"
     thymic_p = corpus_local_dir / "human_thymic_index_v1.npz"
     os.environ["PRESTO_THYMIC_INDEX_PATH"] = str(thymic_p.resolve())
+    cache_local_dir = corpus_local_dir / "_cache"
+    cache_local_dir.mkdir(parents=True, exist_ok=True)
+    os.environ["PRESTO_INDEX_CACHE_DIR"] = str(cache_local_dir)
+    os.environ["PRESTO_POOL_CACHE_DIR"] = str(cache_local_dir)
+    # Pull any previously built ObservationIndex / APCContrastPool caches from Modal Volume
+    vol_cache_prefix = f"{CORPUS_VOL_DIR}/_cache"
+    try:
+        if has_vol_mount:
+            v_cache_dir = Path("/volume") / vol_cache_prefix
+            if v_cache_dir.is_dir():
+                for fp in v_cache_dir.glob("*.pt"):
+                    shutil.copy2(fp, cache_local_dir / fp.name)
+        else:
+            for entry in vol.listdir(vol_cache_prefix):
+                ep = entry.path.lstrip("/")
+                if ep.endswith(".pt"):
+                    _fetch_one(ep, f"{CORPUS_VOL_DIR}/_cache/{Path(ep).name}")
+    except Exception:
+        pass
+    synced_cache_files: set[str] = {fp.name for fp in cache_local_dir.glob("*.pt")}
+    shared_pools: dict[str, Any] = {}
+
+    def _sync_new_cache_files() -> None:
+        new_pairs: list[tuple[Path, str]] = []
+        for fp in cache_local_dir.glob("*.pt"):
+            if fp.name not in synced_cache_files:
+                new_pairs.append((fp, f"{vol_cache_prefix}/{fp.name}"))
+                synced_cache_files.add(fp.name)
+        if new_pairs:
+            with contextlib.suppress(Exception):
+                _sync_files_to_volume(new_pairs)
+                print(
+                    f"[v50-p12] Synced {len(new_pairs)} index/pool cache file(s) to Modal Volume: "
+                    f"{[p.name for p, _ in new_pairs]}",
+                    flush=True,
+                )
 
     def _load_jsonl(p: Path) -> list[dict]:
         return [
@@ -663,6 +699,9 @@ def run_v50_phase12_suite(
             )
         if preset.get("new_module_lr_scale") is not None:
             training_cfg["new_module_lr_scale"] = float(preset["new_module_lr_scale"])
+        training_cfg["gradient_checkpointing"] = "auto"
+        training_cfg["compile_hot_modules"] = True
+        training_cfg["pool_cache_dir"] = str(cache_local_dir)
 
         use_qapc = bool(preset.get("include_quant_apc", False))
         arm_sources = (
@@ -691,12 +730,14 @@ def run_v50_phase12_suite(
 
         t_idx = time.monotonic()
         if use_qapc not in shared_indices:
-            shared_indices[use_qapc] = ObservationIndex(manifest_path)
+            shared_indices[use_qapc] = ObservationIndex(manifest_path, cache_dir=cache_local_dir)
             print(
                 f"[v50-p12] Loaded shared ObservationIndex(qapc={use_qapc})="
-                f"{len(shared_indices[use_qapc]):,} rows in {time.monotonic() - t_idx:.1f}s",
+                f"{len(shared_indices[use_qapc]):,} rows in {time.monotonic() - t_idx:.1f}s "
+                f"(cached={shared_indices[use_qapc].loaded_from_cache})",
                 flush=True,
             )
+            _sync_new_cache_files()
         index = shared_indices[use_qapc]
         index.manifest_path = manifest_path
         index.manifest = manifest
@@ -728,7 +769,10 @@ def run_v50_phase12_suite(
         index.manifest["pretrained"] = manifest["pretrained"]
 
         train_idx = index.partitions.get("train:assay", [])
-        obs_strata = Counter(index_stratum(index, i, ["endpoint", "mhc_class"]) for i in train_idx)
+        index.verify_files()
+        obs_strata = Counter(
+            index_stratum(index, i, ["endpoint", "mhc_class"], verified=True) for i in train_idx
+        )
         stratum_weights = compute_joint_class_stratum_weights(
             obs_strata, classes=("I", "II"), untyped_mhc_budget=0.0
         )
@@ -1238,6 +1282,7 @@ def run_v50_phase12_suite(
                     if fn in ("telemetry.jsonl", "history.json"):
                         shutil.copy2(src, out_dir / fn)
             _sync_files_to_volume(sync_pairs)
+            _sync_new_cache_files()
             if (
                 eval_every_steps > 0
                 and step_num > 0
@@ -1363,7 +1408,9 @@ def run_v50_phase12_suite(
                     device=device,
                     resume=resume_arm,
                     on_checkpoint=_on_checkpoint,
+                    shared_pools=shared_pools,
                 )
+                _sync_new_cache_files()
             except Exception:
                 import traceback
 

@@ -44,6 +44,9 @@ CONTROL_DEFAULTS = {
     "tcell_coreceptor_swap_prob": 0.0,
     "crystal_register_loss_weight": 0.0,
     "amp_bfloat16": False,
+    "gradient_checkpointing": False,
+    "compile_hot_modules": False,
+    "pool_cache_dir": None,
     "elution_pmhc_residual_l2_weight": 0.0,
     "ms_response_elution_l2_weight": 0.0,
     "ms_elution_delta_l2_weight": 0.0,
@@ -101,6 +104,14 @@ def validate_controls(training, config, balance_by):
             )
     if type(control(training, "amp_bfloat16")) is not bool:
         raise ValueError("amp_bfloat16 must be boolean")
+    gc_opt = control(training, "gradient_checkpointing")
+    if not (type(gc_opt) is bool or gc_opt == "auto"):
+        raise ValueError("gradient_checkpointing must be boolean or 'auto'")
+    if type(control(training, "compile_hot_modules")) is not bool:
+        raise ValueError("compile_hot_modules must be boolean")
+    pc_opt = control(training, "pool_cache_dir")
+    if pc_opt is not None and (not isinstance(pc_opt, str) or not pc_opt.strip()):
+        raise ValueError("pool_cache_dir must be a non-empty string or null")
     for reg_key in (
         "elution_pmhc_residual_l2_weight",
         "ms_response_elution_l2_weight",

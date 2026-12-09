@@ -16,6 +16,7 @@ import re
 import shutil
 import sys
 import time
+from typing import Any
 
 import torch
 
@@ -191,7 +192,11 @@ def check_training_strata(index, training, indices):
         if weights is None:
             continue
         if sizes is None:
-            sizes = Counter(index_stratum(index, i, training["balance_by"]) for i in indices)
+            if hasattr(index, "verify_files"):
+                index.verify_files()
+            sizes = Counter(
+                index_stratum(index, i, training["balance_by"], verified=True) for i in indices
+            )
         validate_stratum_weights(training["balance_by"], declared, sizes)
         weighted_quotas(sizes, weights)
 
@@ -358,10 +363,15 @@ def preflight(index: ObservationIndex):
     # per large binary training (source, endpoint) shard.
     fast_binary_preflight = training["coverage_policy"] == "diagnostic" and len(index) > 50_000
     if fast_binary_preflight:
+        if hasattr(index, "verify_files"):
+            index.verify_files()
+        _meta_fn = (
+            index.metadata_unchecked if hasattr(index, "metadata_unchecked") else index.metadata
+        )
         by_bin_bucket: dict[tuple[str, str], list[int]] = defaultdict(list)
         scan_indices: list[int] = []
         for idx_i in range(len(index)):
-            meta = index.metadata(idx_i)
+            meta = _meta_fn(idx_i)
             if meta.split == "train" and meta.endpoint in (
                 "elution_observation",
                 "elution_processing_observation",
@@ -926,11 +936,24 @@ def _accumulate_coverage(total, step):
         record["max_gradient_norm"] = max(record["max_gradient_norm"], evidence["gradient_norm"])
 
 
-def fit_index(index, output_dir, *, device="cpu", resume=False, on_checkpoint=None):
+def fit_index(
+    index,
+    output_dir,
+    *,
+    device="cpu",
+    resume=False,
+    on_checkpoint=None,
+    shared_pools: dict[str, Any] | None = None,
+):
     """Library training core; launchers must register experiments before calling."""
     with run_lock(output_dir):
         return _fit_index(
-            index, output_dir, device=device, resume=resume, on_checkpoint=on_checkpoint
+            index,
+            output_dir,
+            device=device,
+            resume=resume,
+            on_checkpoint=on_checkpoint,
+            shared_pools=shared_pools,
         )
 
 
@@ -941,12 +964,11 @@ def trainable_indices(index, model):
         for target in (*model.config.endpoints, *model.config.identity_tasks)
         if not frozen_output(model, target)
     }
+    if hasattr(index, "verify_files"):
+        index.verify_files()
+    _meta_fn = index.metadata_unchecked if hasattr(index, "metadata_unchecked") else index.metadata
     return tuple(
-        [
-            i
-            for i in index.partitions.get(f"train:{family}", [])
-            if index.metadata(i).targets & targets
-        ]
+        [i for i in index.partitions.get(f"train:{family}", []) if _meta_fn(i).targets & targets]
         for family in ("assay", "identity")
     )
 
@@ -958,7 +980,7 @@ def _record_host(output_dir, host, drift):
         stream.write(json.dumps(entry, sort_keys=True) + "\n")
 
 
-def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
+def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_pools=None):
     config, training, scales, admission = preflight(index)
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -1152,6 +1174,9 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
             raise ValueError("processing pair training requires an unfrozen model")
         pair_pool = PairPool(index)
         base_indices = [i for i in base_indices if i not in pair_pool.auxiliary_indices]
+    pool_cache_dir = control(training, "pool_cache_dir") or (
+        os.environ.get("PRESTO_POOL_CACHE_DIR", "").strip() or None
+    )
     apc_options = control(training, "apc_contrast_training")
     apc_pool = None
     if apc_options is not None:
@@ -1159,7 +1184,19 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
 
         if model.frozen_parameters:
             raise ValueError("APC contrast training requires an unfrozen model")
-        apc_pool = APCContrastPool(index, config)
+        apc_cache_key = APCContrastPool.cache_key(index, config)
+        if (
+            shared_pools is not None
+            and apc_cache_key is not None
+            and shared_pools.get("apc_pool_key") == apc_cache_key
+            and shared_pools.get("apc_pool") is not None
+        ):
+            apc_pool = shared_pools["apc_pool"]
+        else:
+            apc_pool = APCContrastPool.load_or_build(index, config, cache_dir=pool_cache_dir)
+            if shared_pools is not None and apc_cache_key is not None:
+                shared_pools["apc_pool_key"] = apc_cache_key
+                shared_pools["apc_pool"] = apc_pool
         if apc_pool.auxiliary_indices:
             base_indices = [i for i in base_indices if i not in apc_pool.auxiliary_indices]
     allele_swap_options = control(training, "allele_swap_training")
@@ -1179,18 +1216,15 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
 
         if model.frozen_parameters:
             raise ValueError("allele diff training requires an unfrozen model")
-        quant_train_rows = [
-            index[i]
-            for i in trainable_assays
-            if index.metadata(i).endpoint in ("ic50", "kd_via_ic50", "kd_via_ec50", "kd")
-        ]
-        allele_diff_pool = AlleleDiffPool.from_observations(
-            quant_train_rows,
+        allele_diff_pool = AlleleDiffPool.load_or_build(
+            index,
+            trainable_assays,
             min_diff_log10=float(allele_diff_options.get("min_diff_log10", 0.15)),
             close_identity_threshold=float(
                 allele_diff_options.get("close_identity_threshold", 0.78)
             ),
             max_pairs_per_group=int(allele_diff_options.get("max_pairs_per_group", 12)),
+            cache_dir=pool_cache_dir,
         )
         logging.info("allele_diff_pool initialized: %s", allele_diff_pool.counts)
     synth_neg_options = control(training, "synthetic_negative_training")
@@ -1217,62 +1251,6 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
             len(synth_neg_layerer.mhc_pools.get("I", ())),
             len(synth_neg_layerer.mhc_pools.get("II", ())),
             len(synth_neg_layerer.supported_interventions),
-        )
-    causal_neg_options = control(training, "causal_cross_endpoint_negatives")
-    causal_neg_gen = None
-    if causal_neg_options is not None:
-        import gzip as _gzip
-
-        from .causal_negatives import (
-            CausalCrossEndpointNegativeGenerator,
-            CausalNegativeConfig,
-        )
-
-        excl_il: set[str] | None = None
-        excl_path = causal_neg_options.get("excluded_il_keys_path") or (
-            (control(training, "on_the_fly_elution_decoys") or {}).get("excluded_il_keys_path")
-        )
-        if excl_path and Path(excl_path).is_file():
-            opener = _gzip.open if str(excl_path).endswith(".gz") else open
-            with opener(excl_path, "rt", encoding="utf-8") as fh:
-                excl_il = {line.strip() for line in fh if line.strip()}
-        pos_excl_rows = []
-        if len(trainable_assays) <= 50000:
-            for idx_i in trainable_assays:
-                r_i = index[idx_i]
-                if (
-                    r_i.endpoint in ("elution_observation", "tcell_response", "tcr_response")
-                    and r_i.value is not None
-                    and float(r_i.value) >= 0.5
-                ):
-                    pos_excl_rows.append(r_i)
-        c_cfg = CausalNegativeConfig(
-            enable_quant_nonbinder=bool(causal_neg_options.get("enable_quant_nonbinder", True)),
-            quant_min_nm=float(causal_neg_options.get("quant_min_nm", 20000.0)),
-            quant_elution_weight=float(causal_neg_options.get("quant_elution_weight", 0.25)),
-            quant_tcell_weight=float(causal_neg_options.get("quant_tcell_weight", 0.20)),
-            enable_qual_nonbinder=bool(causal_neg_options.get("enable_qual_nonbinder", False)),
-            qual_elution_weight=float(causal_neg_options.get("qual_elution_weight", 0.20)),
-            qual_ht_cls2_elution_weight=float(
-                causal_neg_options.get("qual_ht_cls2_elution_weight", 0.10)
-            ),
-            qual_tcell_weight=float(causal_neg_options.get("qual_tcell_weight", 0.10)),
-            enable_unstable_half_life=bool(
-                causal_neg_options.get("enable_unstable_half_life", True)
-            ),
-            unstable_max_min=float(causal_neg_options.get("unstable_max_min", 5.0)),
-            unstable_elution_weight=float(causal_neg_options.get("unstable_elution_weight", 0.15)),
-            unstable_tcell_weight=float(causal_neg_options.get("unstable_tcell_weight", 0.15)),
-            max_emitted_per_step=int(causal_neg_options.get("max_emitted_per_step", 96)),
-        )
-        causal_neg_gen = CausalCrossEndpointNegativeGenerator(
-            pos_excl_rows, config=c_cfg, excluded_il_keys=excl_il
-        )
-        logging.info(
-            "causal_cross_endpoint_negatives initialized: excl_il=%d pos_elut=%d pos_tc=%d",
-            len(causal_neg_gen.excluded_il_keys),
-            len(causal_neg_gen.positive_elution_pairs),
-            len(causal_neg_gen.positive_tcell_pairs),
         )
     otf_decoy_options = control(training, "on_the_fly_elution_decoys")
     otf_decoy_sampler = None
@@ -1326,7 +1304,18 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
         if "hard_negative_weight" in otf_decoy_options:
             otf_kwargs["hard_negative_weight"] = float(otf_decoy_options["hard_negative_weight"])
         otf_hard_chunk_size = int(otf_decoy_options.get("hard_score_chunk_size", 512))
-        otf_decoy_sampler = OnTheFlyElutionDecoySampler(**otf_kwargs)
+        otf_cache_key = json.dumps(otf_kwargs, sort_keys=True, default=str)
+        if (
+            shared_pools is not None
+            and shared_pools.get("otf_key") == otf_cache_key
+            and shared_pools.get("otf_sampler") is not None
+        ):
+            otf_decoy_sampler = shared_pools["otf_sampler"]
+        else:
+            otf_decoy_sampler = OnTheFlyElutionDecoySampler(**otf_kwargs)
+            if shared_pools is not None:
+                shared_pools["otf_key"] = otf_cache_key
+                shared_pools["otf_sampler"] = otf_decoy_sampler
         logging.info(
             "on_the_fly_elution_decoys initialized: proteomes=%d proteins=%d excluded_il=%d "
             "k_uniform=%d k_same_protein=%d k_hard=%d hard_pool=%d hard_w=%.2f",
@@ -1338,6 +1327,77 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
             otf_decoy_sampler.k_hard,
             otf_decoy_sampler.hard_pool_size,
             otf_decoy_sampler.hard_negative_weight,
+        )
+    causal_neg_options = control(training, "causal_cross_endpoint_negatives")
+    causal_neg_gen = None
+    if causal_neg_options is not None:
+        import gzip as _gzip
+
+        from .causal_negatives import (
+            CausalCrossEndpointNegativeGenerator,
+            CausalNegativeConfig,
+        )
+
+        excl_il: set[str] | frozenset[str] | None = None
+        excl_path = causal_neg_options.get("excluded_il_keys_path") or (
+            (control(training, "on_the_fly_elution_decoys") or {}).get("excluded_il_keys_path")
+        )
+        # Reuse already-parsed excluded_il_keys from OnTheFlyElutionDecoySampler when paths match.
+        if (
+            otf_decoy_sampler is not None
+            and excl_path
+            and excl_path == (otf_decoy_options or {}).get("excluded_il_keys_path")
+        ):
+            excl_il = otf_decoy_sampler.excluded_il_keys
+        elif excl_path and Path(excl_path).is_file():
+            opener = _gzip.open if str(excl_path).endswith(".gz") else open
+            with opener(excl_path, "rt", encoding="utf-8") as fh:
+                excl_il = {line.strip() for line in fh if line.strip()}
+        if hasattr(index, "verify_files"):
+            index.verify_files()
+        _meta_fn_c = (
+            index.metadata_unchecked if hasattr(index, "metadata_unchecked") else index.metadata
+        )
+        # Always scan T-cell/TCR positives (even on multi-million-row corpora) so known positive
+        # T-cell (peptide, allele) pairs are never turned into synthetic tcell_response=0 negatives;
+        # scan elution positives only when excluded_il_keys was not already supplied.
+        scan_eps = (
+            ("elution_observation", "tcell_response", "tcr_response")
+            if (excl_il is None or len(trainable_assays) <= 50000)
+            else ("tcell_response", "tcr_response")
+        )
+        cand_pos_indices = [i for i in trainable_assays if _meta_fn_c(i).endpoint in scan_eps]
+        pos_excl_rows = []
+        for _, r_i in index.iter_indices(cand_pos_indices):
+            if r_i.value is not None and float(r_i.value) >= 0.5:
+                pos_excl_rows.append(r_i)
+        c_cfg = CausalNegativeConfig(
+            enable_quant_nonbinder=bool(causal_neg_options.get("enable_quant_nonbinder", True)),
+            quant_min_nm=float(causal_neg_options.get("quant_min_nm", 20000.0)),
+            quant_elution_weight=float(causal_neg_options.get("quant_elution_weight", 0.25)),
+            quant_tcell_weight=float(causal_neg_options.get("quant_tcell_weight", 0.20)),
+            enable_qual_nonbinder=bool(causal_neg_options.get("enable_qual_nonbinder", False)),
+            qual_elution_weight=float(causal_neg_options.get("qual_elution_weight", 0.20)),
+            qual_ht_cls2_elution_weight=float(
+                causal_neg_options.get("qual_ht_cls2_elution_weight", 0.10)
+            ),
+            qual_tcell_weight=float(causal_neg_options.get("qual_tcell_weight", 0.10)),
+            enable_unstable_half_life=bool(
+                causal_neg_options.get("enable_unstable_half_life", True)
+            ),
+            unstable_max_min=float(causal_neg_options.get("unstable_max_min", 5.0)),
+            unstable_elution_weight=float(causal_neg_options.get("unstable_elution_weight", 0.15)),
+            unstable_tcell_weight=float(causal_neg_options.get("unstable_tcell_weight", 0.15)),
+            max_emitted_per_step=int(causal_neg_options.get("max_emitted_per_step", 96)),
+        )
+        causal_neg_gen = CausalCrossEndpointNegativeGenerator(
+            pos_excl_rows, config=c_cfg, excluded_il_keys=excl_il
+        )
+        logging.info(
+            "causal_cross_endpoint_negatives initialized: excl_il=%d pos_elut=%d pos_tc=%d",
+            len(causal_neg_gen.excluded_il_keys),
+            len(causal_neg_gen.positive_elution_pairs),
+            len(causal_neg_gen.positive_tcell_pairs),
         )
     replay_indices = trainable_identity if trainable_assays else []
     if not base_indices:
@@ -1493,6 +1553,7 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
     coverage, history = state["coverage"], state["history"]
     exposures = Counter(state["exposures"])
     validation_interval = training["validation_every_steps"]
+    hot_modules_compiled = False
     while state["phase"] == "training":
         epoch = state["epoch"]
         if not state["order"]:
@@ -1537,17 +1598,43 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
         auto_micro_max_rows: int | None = None
         _env_mb_pinned = False
         vram_probed = False
+        _total_vram_gb = (
+            torch.cuda.get_device_properties(device).total_memory / (1024**3)
+            if is_cuda_dev
+            else 0.0
+        )
+        _env_gc = os.environ.get("PRESTO_GRADIENT_CHECKPOINTING", "").strip().lower()
+        _gc_opt = (
+            True
+            if _env_gc in ("1", "true", "yes")
+            else False
+            if _env_gc in ("0", "false", "no")
+            else "auto"
+            if _env_gc == "auto"
+            else control(training, "gradient_checkpointing")
+        )
+        _use_grad_ckpt = bool(
+            _gc_opt is True or (_gc_opt == "auto" and is_cuda_dev and _total_vram_gb <= 28.0)
+        )
+        if hasattr(model, "set_gradient_checkpointing"):
+            model.set_gradient_checkpointing(_use_grad_ckpt)
+        if _use_grad_ckpt or _gc_opt == "auto":
+            logging.info(
+                "grad-checkpoint: enabled=%s (opt=%s total_vram=%.2fGB)",
+                _use_grad_ckpt,
+                _gc_opt,
+                _total_vram_gb,
+            )
         if is_cuda_dev:
             _env_mb = os.environ.get("PRESTO_MICRO_BATCH_MAX_ROWS", "").strip()
             if _env_mb:
                 auto_micro_max_rows = max(32, int(_env_mb))
                 _env_mb_pinned = True
             else:
-                _total_vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024**3)
                 auto_micro_max_rows = analytic_micro_batch_max_rows(_total_vram_gb)
             logging.info(
                 "vram-budget: total_vram=%.2fGB -> analytic_micro_max_rows=%d%s",
-                torch.cuda.get_device_properties(device).total_memory / (1024**3),
+                _total_vram_gb,
                 auto_micro_max_rows,
                 " (env-pinned)" if _env_mb_pinned else "",
             )
@@ -1992,6 +2079,23 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
                             auto_micro_max_rows,
                         )
                         auto_micro_max_rows = _probed_cap
+                if (
+                    is_cuda_dev
+                    and not hot_modules_compiled
+                    and (
+                        bool(control(training, "compile_hot_modules"))
+                        or os.environ.get("PRESTO_COMPILE_HOT_MODULES", "").strip() == "1"
+                    )
+                    and os.environ.get("PRESTO_DISABLE_COMPILE", "").strip() != "1"
+                    and hasattr(model, "compile_hot_submodules")
+                ):
+                    hot_modules_compiled = True
+                    _compiled_mods = model.compile_hot_submodules(dynamic=True)
+                    logging.info(
+                        "torch-compile: compiled %d hot submodules: %s",
+                        len(_compiled_mods),
+                        ", ".join(_compiled_mods),
+                    )
                 step = None
                 for _oom_attempt in range(5):
                     try:

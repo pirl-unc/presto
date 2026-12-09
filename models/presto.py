@@ -1223,6 +1223,8 @@ class Presto(nn.Module):
             max_len=config.max_length,
             dropout=config.dropout,
         )
+        self._gradient_checkpointing: bool = False
+        self._compiled_submodules: list[str] = []
         routes = {endpoint_spec(name).route for name in config.endpoints}
         self.has_pmhc = bool(routes & {"pmhc", "cellular", "tcr", "tcr_cellular"})
         self.has_cellular = bool(routes & {"cellular", "tcr_cellular"})
@@ -1806,6 +1808,58 @@ class Presto(nn.Module):
     @property
     def device(self):
         return self.encoder.embedding.weight.device
+
+    def set_gradient_checkpointing(self, enabled: bool) -> None:
+        """Toggle activation checkpointing on SequenceEncoder and pMHC interaction buckets.
+
+        Runtime-only memory optimization: zero effect on checkpoint state_dict, contract digest,
+        or forward/backward math (uses `use_reentrant=False` with RNG preservation).
+        """
+        flag = bool(enabled)
+        self._gradient_checkpointing = flag
+        self.encoder.gradient_checkpointing = flag
+
+    def compile_hot_submodules(self, *, dynamic: bool = True) -> list[str]:
+        """Compile pure-tensor hot submodules in-place via PyTorch 2.x `module.compile()`.
+
+        Uses in-place `.compile()` rather than wrapping child modules so `state_dict()`,
+        `named_parameters()`, `optimizer_names()`, and `feature_inputs` pre-hooks stay 100%
+        free of `_orig_mod.` prefixes. Falls back gracefully if Inductor is unavailable.
+        """
+        if not hasattr(torch, "compile"):
+            return []
+        compiled: list[str] = []
+        if self._gradient_checkpointing:
+            for idx, layer in enumerate(self.encoder.transformer.layers):
+                try:
+                    layer.compile(dynamic=dynamic)
+                    compiled.append(f"encoder.transformer.layers.{idx}")
+                except Exception:  # noqa: BLE001
+                    break
+        else:
+            try:
+                self.encoder.transformer.compile(dynamic=dynamic)
+                compiled.append("encoder.transformer")
+            except Exception:  # noqa: BLE001
+                pass
+        for attr in ("imgt_pocket_cross", "interaction_ffn", "pmhc_refine"):
+            mod = getattr(self, attr, None)
+            if isinstance(mod, nn.Module):
+                try:
+                    mod.compile(dynamic=dynamic)
+                    compiled.append(attr)
+                except Exception:  # noqa: BLE001
+                    pass
+        if hasattr(self, "unified_pocket_bilinear"):
+            try:
+                self.unified_pocket_bilinear._compute_shared_contacts = torch.compile(
+                    self.unified_pocket_bilinear._compute_shared_contacts, dynamic=dynamic
+                )
+                compiled.append("unified_pocket_bilinear._compute_shared_contacts")
+            except Exception:  # noqa: BLE001
+                pass
+        self._compiled_submodules = compiled
+        return compiled
 
     def _tensor(self, values) -> torch.Tensor:
         return torch.tensor(values, dtype=self.encoder.embedding.weight.dtype, device=self.device)
@@ -3082,66 +3136,95 @@ class Presto(nn.Module):
             pos_g_b = (
                 None if same_g_len_b else torch.arange(max_g_b, device=queries.device).unsqueeze(0)
             )
-            precomp_g_b = (g_pad_b, same_g_len_b, g_lens_t_b, pos_g_b)
-            interaction = self._batched_cross_attention(
-                self.residue_interaction,
-                queries,
-                bucket_grooves,
-                allele_idx_t,
-                allele_groups,
-                precomputed_grooves=precomp_g_b,
-            )
-            out = self.interaction_norm(queries + interaction)
-            if self.config.interaction_mode in ("anchor_v2", "anchor_v3"):
-                out = self.interaction_ffn_norm(out + self.interaction_ffn(out))
-                if self.config.interaction_cooperativity:
-                    # Chunk SDPA along batch dim to stay safely under CUDA's gridDim.y <= 65535
-                    # limit (N * num_heads <= 65535) at deep OTF decoy ratios (e.g., k >= 10).
-                    if out.size(0) > 8192:
-                        self_out = torch.cat(
-                            [
-                                self.interaction_self_attn(
-                                    out[s : s + 8192],
-                                    out[s : s + 8192],
-                                    out[s : s + 8192],
-                                    need_weights=False,
-                                )[0]
-                                for s in range(0, out.size(0), 8192)
-                            ],
-                            dim=0,
-                        )
-                    else:
-                        self_out, _ = self.interaction_self_attn(out, out, out, need_weights=False)
-                    out = out + self.interaction_self_gate * self.interaction_self_norm(self_out)
-                interaction2 = self._batched_cross_attention(
-                    self.residue_interaction_2,
-                    out,
-                    bucket_grooves,
-                    allele_idx_t,
-                    allele_groups,
-                    precomputed_grooves=precomp_g_b,
-                )
-                out = self.interaction_norm_2(out + interaction2)
-            pooled = self._anchor_readout(out)
             core_ids_t = None
             unique_pan_ids_t = None
             if need_any_pocket_pair:
-                core_ids_t = torch.tensor(core_id_rows, dtype=torch.long, device=out.device)
+                core_ids_t = torch.tensor(core_id_rows, dtype=torch.long, device=queries.device)
                 unique_pan_ids_t = torch.tensor(
-                    bucket_pan_id_rows, dtype=torch.long, device=out.device
+                    bucket_pan_id_rows, dtype=torch.long, device=queries.device
                 )
-            if self.config.imgt_pocket_cross:
-                pooled = pooled + self.imgt_pocket_cross(
-                    out,
-                    core_ids_t,
-                    None,
-                    mhc_class,
-                    unique_pan_groove_ids=unique_pan_ids_t,
-                    allele_indices=allele_idx_t,
-                    allele_groups=allele_groups,
+
+            def _run_interaction_bucket(
+                q_in: torch.Tensor,
+                g_in: torch.Tensor,
+                _bucket_grooves: list[torch.Tensor] = bucket_grooves,
+                _same_g: bool = same_g_len_b,
+                _g_lens: torch.Tensor | None = g_lens_t_b,
+                _pos_g: torch.Tensor | None = pos_g_b,
+                _allele_idx: torch.Tensor = allele_idx_t,
+                _allele_groups: list[tuple[int, torch.Tensor]] = allele_groups,
+                _core_ids: torch.Tensor | None = core_ids_t,
+                _unique_pan: torch.Tensor | None = unique_pan_ids_t,
+                _mhc_cls: str = mhc_class,
+            ) -> torch.Tensor:
+                p_g = (g_in, _same_g, _g_lens, _pos_g)
+                inter = self._batched_cross_attention(
+                    self.residue_interaction,
+                    q_in,
+                    _bucket_grooves,
+                    _allele_idx,
+                    _allele_groups,
+                    precomputed_grooves=p_g,
                 )
+                h_out = self.interaction_norm(q_in + inter)
+                if self.config.interaction_mode in ("anchor_v2", "anchor_v3"):
+                    h_out = self.interaction_ffn_norm(h_out + self.interaction_ffn(h_out))
+                    if self.config.interaction_cooperativity:
+                        if h_out.size(0) > 8192:
+                            s_out = torch.cat(
+                                [
+                                    self.interaction_self_attn(
+                                        h_out[s : s + 8192],
+                                        h_out[s : s + 8192],
+                                        h_out[s : s + 8192],
+                                        need_weights=False,
+                                    )[0]
+                                    for s in range(0, h_out.size(0), 8192)
+                                ],
+                                dim=0,
+                            )
+                        else:
+                            s_out, _ = self.interaction_self_attn(
+                                h_out, h_out, h_out, need_weights=False
+                            )
+                        h_out = h_out + self.interaction_self_gate * self.interaction_self_norm(
+                            s_out
+                        )
+                    inter2 = self._batched_cross_attention(
+                        self.residue_interaction_2,
+                        h_out,
+                        _bucket_grooves,
+                        _allele_idx,
+                        _allele_groups,
+                        precomputed_grooves=p_g,
+                    )
+                    h_out = self.interaction_norm_2(h_out + inter2)
+                p_out = self._anchor_readout(h_out)
+                if self.config.imgt_pocket_cross:
+                    p_out = p_out + self.imgt_pocket_cross(
+                        h_out,
+                        _core_ids,
+                        None,
+                        _mhc_cls,
+                        unique_pan_groove_ids=_unique_pan,
+                        allele_indices=_allele_idx,
+                        allele_groups=_allele_groups,
+                    )
+                return p_out
+
+            if (
+                self._gradient_checkpointing
+                and self.training
+                and torch.is_grad_enabled()
+                and (queries.requires_grad or g_pad_b.requires_grad)
+            ):
+                from torch.utils.checkpoint import checkpoint as _ckpt
+
+                pooled = _ckpt(_run_interaction_bucket, queries, g_pad_b, use_reentrant=False)
+            else:
+                pooled = _run_interaction_bucket(queries, g_pad_b)
             pfr_t = (
-                torch.tensor(pfr_rows, dtype=torch.float32, device=out.device)
+                torch.tensor(pfr_rows, dtype=torch.float32, device=pooled.device)
                 if need_pfr_batch
                 else None
             )
@@ -5012,7 +5095,10 @@ class Presto(nn.Module):
                                     nf_elut_direct_res = (
                                         epb_cache_nf[cache_key]
                                         if (
-                                            self.config.elution_pocket_bilinear
+                                            (
+                                                self.config.elution_pocket_bilinear
+                                                or self.config.unified_pocket_bilinear
+                                            )
                                             and epb_cache_nf is not None
                                             and cache_key in epb_cache_nf
                                         )

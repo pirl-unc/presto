@@ -177,10 +177,15 @@ class PairPool:
     def __init__(self, index):
         locations, auxiliary = {}, []
         if hasattr(index, "iter_indices") and hasattr(index, "metadata"):
+            if hasattr(index, "verify_files"):
+                index.verify_files()
+            _meta_fn = (
+                index.metadata_unchecked if hasattr(index, "metadata_unchecked") else index.metadata
+            )
             sel = [
                 i
                 for i in range(len(index))
-                if (m := index.metadata(i)).endpoint == "elution_observation"
+                if (m := _meta_fn(i)).endpoint == "elution_observation"
                 and m.source != "hitlist_elution_refresh_v41"
             ]
             row_iter = index.iter_indices(sel)

@@ -12,7 +12,9 @@ from dataclasses import dataclass, replace
 from itertools import groupby
 import hashlib
 import json
+import os
 from pathlib import Path
+import tempfile
 from typing import Any, Iterable
 
 try:
@@ -25,6 +27,7 @@ from .modular import MHCInput, Observation, endpoint_spec, sequence, supervised_
 from .modular_lineage import measurement_key
 
 MANIFEST_VERSION = "presto.modular.manifest.v1"
+INDEX_CACHE_VERSION = 1
 PARQUET_MHC_CATALOG_KEY = b"presto.mhc_catalog"
 PARQUET_COLUMNAR_META_KEY = b"presto.columnar_meta_v1"
 _PARQUET_REQUIRED_FAST_COLS = (
@@ -670,7 +673,12 @@ class ObservationMetadata:
 class ObservationIndex:
     """Hash-pinned observation index supporting both streaming JSONL and columnar ZSTD Parquet."""
 
-    def __init__(self, manifest_path: str | Path):
+    def __init__(
+        self,
+        manifest_path: str | Path,
+        *,
+        cache_dir: str | Path | None = None,
+    ):
         self.manifest_path = Path(manifest_path).resolve()
         self.manifest = json.loads(self.manifest_path.read_text())
         if self.manifest.get("schema") != MANIFEST_VERSION:
@@ -680,16 +688,19 @@ class ObservationIndex:
         self.offsets: list[tuple[Path, int]] = []
         self.partitions: dict[str, list[int]] = {}
         self.census = Counter()
-        ids, groups, peptides, identities, measurements = set(), {}, {}, {}, {}
-        identity_chains = {}
-        self.source_paths = []
-        self.file_states = {}
-        self.label_policies = {}
+        self.source_paths: list[Path] = []
+        self.file_states: dict[Path, tuple[int, int, int]] = {}
+        self.label_policies: dict[Path, str] = {}
         self._parquet_rows: dict[Path, Any] = {}
         self._parquet_mhc_catalog: dict[Path, list[dict[str, Any]] | None] = {}
         self._metadata_codes = array("I")
-        self._metadata_values = []
-        metadata_codes = {}
+        self._metadata_values: list[ObservationMetadata] = []
+        self.loaded_from_cache = False
+        self.cache_path: Path | None = None
+
+        # Step 1: Validate every manifest source declaration & pin cryptographic SHA-256 upfront.
+        validated_sources: list[tuple[dict[str, Any], Path, str | None]] = []
+        cache_sig: list[tuple[str, str, str, str, str]] = []
         for source in self.manifest["sources"]:
             required = ("path", "sha256", "source", "population", "label_policy", "split_policy")
             if any(not source.get(key) for key in required):
@@ -705,6 +716,46 @@ class ObservationIndex:
                 raise ValueError(f"source hash mismatch: {path}")
             self.file_states[path] = self._file_state(path)
             self.label_policies[path] = source["label_policy"]
+            validated_sources.append((source, path, declared_split))
+            cache_sig.append(
+                (
+                    str(source["sha256"]),
+                    str(source["source"]),
+                    str(source["label_policy"]),
+                    str(declared_split or ""),
+                    str(source["split_policy"]),
+                )
+            )
+        self.corpus_cache_key = hashlib.sha256(
+            json.dumps(
+                {"version": INDEX_CACHE_VERSION, "sources": cache_sig},
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+
+        raw_cache_dir = (
+            cache_dir
+            if cache_dir is not None
+            else (os.environ.get("PRESTO_INDEX_CACHE_DIR", "").strip() or None)
+        )
+        resolved_cache_dir = Path(raw_cache_dir).resolve() if raw_cache_dir else None
+        cache_file = (
+            resolved_cache_dir / f"obs_index_{self.corpus_cache_key[:20]}.pt"
+            if resolved_cache_dir is not None
+            else None
+        )
+        if cache_file is not None and cache_file.is_file():
+            if self._try_load_cache(cache_file, validated_sources):
+                self.loaded_from_cache = True
+                self.cache_path = cache_file
+                self.manifest_sha256 = file_sha256(self.manifest_path)
+                return
+
+        ids, groups, peptides, identities, measurements = set(), {}, {}, {}, {}
+        identity_chains = {}
+        metadata_codes: dict[ObservationMetadata, int] = {}
+        for source, path, declared_split in validated_sources:
 
             def _admit_row(
                 raw_dict: dict[str, Any],
@@ -939,6 +990,120 @@ class ObservationIndex:
                             break
                         _admit_row(_loads_json(line), offset, "byte")
         self.manifest_sha256 = file_sha256(self.manifest_path)
+        if cache_file is not None:
+            self._save_cache(cache_file)
+            self.cache_path = cache_file
+
+    def _try_load_cache(
+        self,
+        cache_file: Path,
+        validated_sources: list[tuple[dict[str, Any], Path, str | None]],
+    ) -> bool:
+        """Load cryptographically SHA-256-matched ObservationIndex arrays & Parquet row_json."""
+        try:
+            import torch
+
+            payload = torch.load(cache_file, map_location="cpu", weights_only=True)
+            if (
+                not isinstance(payload, dict)
+                or payload.get("version") != INDEX_CACHE_VERSION
+                or payload.get("corpus_cache_key") != self.corpus_cache_key
+                or int(payload.get("n_sources", -1)) != len(self.source_paths)
+            ):
+                return False
+            shard_idx_list = payload["shard_indices"].tolist()
+            row_off_list = payload["row_offsets"].tolist()
+            paths_ref = self.source_paths
+            self.offsets = [
+                (paths_ref[s_i], r_o) for s_i, r_o in zip(shard_idx_list, row_off_list, strict=True)
+            ]
+            self.partitions = {k: v.tolist() for k, v in payload["partitions"].items()}
+            self.census = Counter({k: int(v) for k, v in payload["census"].items()})
+            self._metadata_values = [
+                ObservationMetadata(
+                    endpoint=rec[0],
+                    split=rec[1],
+                    mhc_classes=frozenset(rec[2]),
+                    targets=frozenset(rec[3]),
+                    group_id=rec[4],
+                    tcell_track=rec[5],
+                    source=rec[6],
+                    study=rec[7],
+                )
+                for rec in payload["metadata_values"]
+            ]
+            self._metadata_codes = array("I", payload["metadata_codes"].tolist())
+            # Load only Parquet `row_json` + schema MHC catalog (skips 14-col admission loop).
+            for _, path, _ in validated_sources:
+                if path.suffix.lower() == ".parquet":
+                    import pyarrow.parquet as pq
+
+                    pf = pq.ParquetFile(path)
+                    schema_meta = {
+                        **(pf.metadata.metadata or {}),
+                        **(pf.schema_arrow.metadata or {}),
+                    }
+                    mhc_catalog: list[dict[str, Any]] | None = None
+                    if PARQUET_MHC_CATALOG_KEY in schema_meta:
+                        mhc_catalog = _loads_json(schema_meta[PARQUET_MHC_CATALOG_KEY])["mhc"]
+                    self._parquet_mhc_catalog[path] = mhc_catalog
+                    table = pf.read(columns=["row_json"])
+                    self._parquet_rows[path] = table.column("row_json").combine_chunks()
+            return True
+        except Exception:  # noqa: BLE001
+            self.offsets = []
+            self.partitions = {}
+            self.census = Counter()
+            self._metadata_values = []
+            self._metadata_codes = array("I")
+            self._parquet_rows = {}
+            self._parquet_mhc_catalog = {}
+            return False
+
+    def _save_cache(self, cache_file: Path) -> None:
+        """Atomically persist validated index arrays as weights_only-safe primitives."""
+        import torch
+
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        path_to_idx = {p: i for i, p in enumerate(self.source_paths)}
+        shard_indices = torch.tensor([path_to_idx[p] for p, _ in self.offsets], dtype=torch.int16)
+        row_offsets = torch.tensor([off for _, off in self.offsets], dtype=torch.int64)
+        partitions = {k: torch.tensor(v, dtype=torch.int64) for k, v in self.partitions.items()}
+        metadata_values = [
+            (
+                m.endpoint,
+                m.split,
+                sorted(m.mhc_classes, key=lambda x: (x is None, str(x))),
+                sorted(m.targets),
+                m.group_id,
+                m.tcell_track,
+                m.source,
+                m.study,
+            )
+            for m in self._metadata_values
+        ]
+        payload = {
+            "version": INDEX_CACHE_VERSION,
+            "corpus_cache_key": self.corpus_cache_key,
+            "n_sources": len(self.source_paths),
+            "shard_indices": shard_indices,
+            "row_offsets": row_offsets,
+            "partitions": partitions,
+            "census": dict(self.census),
+            "metadata_values": metadata_values,
+            "metadata_codes": torch.tensor(list(self._metadata_codes), dtype=torch.int64),
+        }
+        fd, tmp_name = tempfile.mkstemp(
+            dir=cache_file.parent, prefix=f".{cache_file.name}.", suffix=".tmp"
+        )
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            torch.save(payload, tmp_path)
+            os.replace(tmp_path, cache_file)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
     @staticmethod
     def _disjoint(assignments, key, split, label):
@@ -951,8 +1116,18 @@ class ObservationIndex:
         state = path.stat()
         return state.st_ino, state.st_size, state.st_mtime_ns
 
+    def verify_files(self) -> None:
+        """Verify every pinned source file once before a bulk scan."""
+        for path, expected in self.file_states.items():
+            if self._file_state(path) != expected:
+                raise ValueError("pinned input changed after admission")
+
     def __len__(self):
         return len(self.offsets)
+
+    def metadata_unchecked(self, index: int) -> ObservationMetadata:
+        """Read interned metadata without per-row stat(); call verify_files() before bulk scans."""
+        return self._metadata_values[self._metadata_codes[index]]
 
     def metadata(self, index: int) -> ObservationMetadata:
         """Read admitted metadata with the same source-integrity check as a row."""

@@ -19,6 +19,10 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import replace
 import hashlib
+import json
+import os
+from pathlib import Path
+import tempfile
 from typing import Any
 
 import torch
@@ -35,6 +39,7 @@ from .modular_controls import study_of
 from .processing_pairs import PAIR_KEY
 
 QUANT_CONTRAST_KEY = "apc_quantitative_contrast"
+APC_POOL_CACHE_VERSION = 1
 
 
 def _active_apc_signature(
@@ -194,10 +199,15 @@ class APCContrastPool:
         keep_pos_by_id = True
 
         if hasattr(index, "iter_indices") and hasattr(index, "metadata"):
+            if hasattr(index, "verify_files"):
+                index.verify_files()
+            _meta_fn = (
+                index.metadata_unchecked if hasattr(index, "metadata_unchecked") else index.metadata
+            )
             sel = [
                 i
                 for i in range(len(index))
-                if (m := index.metadata(i)).split == "train"
+                if (m := _meta_fn(i)).split == "train"
                 and m.endpoint == "elution_observation"
                 and m.source != "hitlist_elution_refresh_v41"
             ]
@@ -245,7 +255,7 @@ class APCContrastPool:
                             and '"cytokine_overrides":{}' not in raw_s
                         )
                     )
-                    m_i = index.metadata(i)
+                    m_i = _meta_fn(i)
                     if is_pert:
                         perturbed_sel.append(i)
                         if m_i.study:
@@ -592,6 +602,104 @@ class APCContrastPool:
             "quant_plexes": len(self.quant_keys),
             "quant_items": sum(len(self.quant_buckets[k]) for k in self.quant_keys),
         }
+
+    @staticmethod
+    def cache_key(index, config) -> str | None:
+        corpus_key = getattr(index, "corpus_cache_key", None)
+        if not corpus_key:
+            return None
+        sig = {
+            "version": APC_POOL_CACHE_VERSION,
+            "corpus_cache_key": str(corpus_key),
+            "mhc_classes": list(getattr(config, "mhc_classes", ())),
+            "interventions": sorted(getattr(config, "interventions", ())),
+            "cytokines": sorted(getattr(config, "cytokines", ())),
+            "elution_shared_processing": bool(getattr(config, "elution_shared_processing", False)),
+        }
+        return hashlib.sha256(
+            json.dumps(sig, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+
+    def to_cache_dict(self, *, cache_key: str) -> dict[str, Any]:
+        return {
+            "version": APC_POOL_CACHE_VERSION,
+            "cache_key": cache_key,
+            "selectivity_buckets": {k: list(v) for k, v in self.selectivity_buckets.items() if v},
+            "yield_buckets": {k: list(v) for k, v in self.yield_buckets.items() if v},
+            "quant_buckets": {k: list(v) for k, v in self.quant_buckets.items() if v},
+            "auxiliary_indices": sorted(self.auxiliary_indices),
+        }
+
+    @classmethod
+    def from_cache_dict(cls, payload: dict[str, Any], *, expected_key: str) -> APCContrastPool:
+        if (
+            not isinstance(payload, dict)
+            or payload.get("version") != APC_POOL_CACHE_VERSION
+            or payload.get("cache_key") != expected_key
+        ):
+            raise ValueError("APCContrastPool cache key/version mismatch")
+        obj = cls.__new__(cls)
+        obj.selectivity_buckets = defaultdict(
+            list, {k: [tuple(x) for x in v] for k, v in payload["selectivity_buckets"].items()}
+        )
+        obj.yield_buckets = defaultdict(
+            list, {k: [tuple(x) for x in v] for k, v in payload["yield_buckets"].items()}
+        )
+        obj.quant_buckets = defaultdict(
+            list, {k: [tuple(x) for x in v] for k, v in payload["quant_buckets"].items()}
+        )
+        obj.auxiliary_indices = set(int(x) for x in payload["auxiliary_indices"])
+        obj.selectivity_keys = tuple(sorted(k for k, v in obj.selectivity_buckets.items() if v))
+        obj.yield_keys = tuple(sorted(k for k, v in obj.yield_buckets.items() if v))
+        obj.quant_keys = tuple(sorted(k for k, v in obj.quant_buckets.items() if v))
+        obj.counts = {
+            "selectivity_factors": len(obj.selectivity_keys),
+            "selectivity_pairs": sum(len(obj.selectivity_buckets[k]) for k in obj.selectivity_keys),
+            "yield_factors": len(obj.yield_keys),
+            "yield_items": sum(len(obj.yield_buckets[k]) for k in obj.yield_keys),
+            "quant_plexes": len(obj.quant_keys),
+            "quant_items": sum(len(obj.quant_buckets[k]) for k in obj.quant_keys),
+        }
+        return obj
+
+    @classmethod
+    def load_or_build(
+        cls,
+        index,
+        config,
+        *,
+        cache_dir: str | Path | None = None,
+    ) -> APCContrastPool:
+        raw_dir = (
+            cache_dir
+            if cache_dir is not None
+            else (os.environ.get("PRESTO_POOL_CACHE_DIR", "").strip() or None)
+        )
+        key = cls.cache_key(index, config) if raw_dir else None
+        cache_file = (
+            Path(raw_dir).resolve() / f"apc_pool_{key[:20]}.pt" if (raw_dir and key) else None
+        )
+        if cache_file is not None and cache_file.is_file():
+            try:
+                payload = torch.load(cache_file, map_location="cpu", weights_only=True)
+                return cls.from_cache_dict(payload, expected_key=key)
+            except Exception:  # noqa: BLE001
+                pass
+        pool = cls(index, config)
+        if cache_file is not None and key is not None:
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                dir=cache_file.parent, prefix=f".{cache_file.name}.", suffix=".tmp"
+            )
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+            try:
+                torch.save(pool.to_cache_dict(cache_key=key), tmp_path)
+                os.replace(tmp_path, cache_file)
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
+        return pool
 
     def draw(
         self,
