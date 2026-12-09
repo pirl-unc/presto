@@ -1959,6 +1959,8 @@ def initialize_from_checkpoint(
     new_upb = bool(new.get("unified_pocket_bilinear", False))
     old_pbc = bool(old.get("pmhc_biophysics_core", False))
     new_pbc = bool(new.get("pmhc_biophysics_core", False))
+    old_adaln = bool(old.get("apc_adaln_swiglu", False))
+    new_adaln = bool(new.get("apc_adaln_swiglu", False))
     interaction_expanded = (
         (old_im == "anchor_v2" and new_im == "anchor_v3")
         or (not old_gse and new_gse)
@@ -2000,6 +2002,7 @@ def initialize_from_checkpoint(
         or (not old_mal and new_mal)
         or (not old_upb and new_upb)
         or (not old_pbc and new_pbc)
+        or (not old_adaln and new_adaln)
     )
     if old_im != new_im and not (old_im == "anchor_v2" and new_im == "anchor_v3"):
         raise ValueError(f"unsupported interaction_mode migration: {old_im} -> {new_im}")
@@ -2053,6 +2056,8 @@ def initialize_from_checkpoint(
         raise ValueError("cannot remove pretrained elution_pocket_bilinear")
     if old_spb and not new_spb and not new_upb and not new_pbc:
         raise ValueError("cannot remove pretrained stability_pocket_bilinear")
+    if old_adaln and not new_adaln:
+        raise ValueError("cannot remove pretrained apc_adaln_swiglu")
     if old_gcc and not new_gcc:
         raise ValueError("cannot remove pretrained groove_cross_chain")
     if old_qae and not new_qae:

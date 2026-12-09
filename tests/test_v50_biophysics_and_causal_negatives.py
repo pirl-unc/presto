@@ -919,13 +919,18 @@ def test_apc_expressive_asinh_parity_gradients_editor_exemption_and_prefetch_sub
     assert encoded_sub[subset_rows[0].peptide].shape == (cfg.d_model,)
 
 
-def test_wave3_famo_balancer_vectorized_per_endpoint_and_adaln_swiglu_parity():
+def test_wave3_famo_balancer_vectorized_per_endpoint_and_adaln_swiglu_parity(tmp_path):
     """Verify Wave 3 FAMO adaptive multi-modal balancing & AdaLN-Zero SwiGLU exact parity."""
     from presto.data.modular import ContextAssertion
     from presto.models.defaults import default_model_config
     from presto.models.presto import Presto, PrestoConfig
     from presto.training.famo import FAMOBalancer
-    from presto.training.modular import batch_loss, train_step
+    from presto.training.modular import (
+        batch_loss,
+        initialize_from_checkpoint,
+        save_checkpoint,
+        train_step,
+    )
 
     torch.manual_seed(321)
     mhc_i = _sample_mhc("I")
@@ -1063,3 +1068,18 @@ def test_wave3_famo_balancer_vectorized_per_endpoint_and_adaln_swiglu_parity():
     assert math.isfinite(float(res["loss"]))
     assert "famo_w_elution" in res["loss_parts"]
     assert "famo_w_stability" in res["loss_parts"]
+
+    # 4. Warm-start migration from apc_adaln_swiglu=False -> True succeeds cleanly
+    from presto.data.modular import endpoint_spec
+
+    full_scales = {
+        ep: TargetScale(2.5, 1.4, 100) for ep in cfg.endpoints if not endpoint_spec(ep).binary
+    }
+    parent_d = dict(cfg_d)
+    parent_d["apc_adaln_swiglu"] = False
+    parent_m = Presto(PrestoConfig.from_dict(parent_d))
+    ckpt_p = tmp_path / "parent_no_adaln.pt"
+    save_checkpoint(ckpt_p, parent_m, full_scales)
+    child_m = Presto(cfg)
+    mig = initialize_from_checkpoint(child_m, ckpt_p, allow_interaction_expansion=True)
+    assert len(mig["inherited_parameters"]) > 20
