@@ -45,8 +45,36 @@ _UNK_ID = 21
 IMGT_AA_VOCAB_SIZE = 22  # 20 canonical AAs + '-' gap (20) + 'X'/unknown (21)
 
 POCKET_SLOT_SCHEME_UNION46 = "mhcseqs_union46"
+POCKET_SLOT_SCHEME_UNION58 = "mhcseqs_union58"
 POCKET_SLOT_SCHEME_LEGACY58 = "legacy58"
-VALID_POCKET_SLOT_SCHEMES = (POCKET_SLOT_SCHEME_UNION46, POCKET_SLOT_SCHEME_LEGACY58)
+VALID_POCKET_SLOT_SCHEMES = (
+    POCKET_SLOT_SCHEME_UNION46,
+    POCKET_SLOT_SCHEME_UNION58,
+    POCKET_SLOT_SCHEME_LEGACY58,
+)
+
+# 5 extra Class I positions used by MHCflurry 2.5.38 (mature 16, 19, 21, 47, 91) beyond
+# NetMHCpan-34; disambiguates 150 HLA-A/B/C NetMHCpan-34 equivalence classes.
+_MHCFLURRY_EXTRA_CLASS_I_5_SLOTS: tuple[tuple[str, str], ...] = (
+    ("HALF1", "16"),
+    ("HALF1", "19"),
+    ("HALF1", "21"),
+    ("HALF1", "47"),
+    ("HALF2", "1"),
+)
+
+# 7 highest-polymorphism Class II groove/pocket-rim IMGT positions outside union46
+# (verified on human DRB1/DQB1/DPB1/DQA1/DPA1 in mhcseqs: alpha-50/P1 flank, beta-4,
+# beta-37/38 P9 pocket, beta-56/57 P9 salt-bridge, beta-82 P1 rim).
+_POLYMORPHIC_EXTRA_CLASS_II_7_SLOTS: tuple[tuple[str, str], ...] = (
+    ("HALF1", "54"),
+    ("HALF2", "4"),
+    ("HALF2", "33"),
+    ("HALF2", "34"),
+    ("HALF2", "56"),
+    ("HALF2", "57"),
+    ("HALF2", "82"),
+)
 
 # Static mirror of mhcseqs==2.17.0 verified 3D-aligned pocket contacts (used only if an older
 # mhcseqs < 2.17.0 is installed; when mhcseqs >= 2.17.0 is present we import directly from it).
@@ -283,6 +311,15 @@ def pocket_slot_specs(scheme: str = POCKET_SLOT_SCHEME_UNION46) -> tuple[tuple[s
     """Return the `(half, imgt_pos)` slot tuple for the requested pocket slot scheme."""
     if scheme == POCKET_SLOT_SCHEME_UNION46:
         return _mhcseqs_pocket_specs()[0]
+    if scheme == POCKET_SLOT_SCHEME_UNION58:
+        base = _mhcseqs_pocket_specs()[0]
+        seen = set(base)
+        extras = tuple(
+            s
+            for s in (*_MHCFLURRY_EXTRA_CLASS_I_5_SLOTS, *_POLYMORPHIC_EXTRA_CLASS_II_7_SLOTS)
+            if s not in seen
+        )
+        return base + extras
     if scheme == POCKET_SLOT_SCHEME_LEGACY58:
         return _LEGACY_58_CONTACT_SPECS
     raise ValueError(
@@ -297,6 +334,11 @@ def class_contact_prior_specs(
     if scheme == POCKET_SLOT_SCHEME_UNION46:
         _, c1, c2 = _mhcseqs_pocket_specs()
         return c1 if str(mhc_class).upper() == "I" else c2
+    if scheme == POCKET_SLOT_SCHEME_UNION58:
+        _, c1, c2 = _mhcseqs_pocket_specs()
+        if str(mhc_class).upper() == "I":
+            return c1 + tuple(s for s in _MHCFLURRY_EXTRA_CLASS_I_5_SLOTS if s not in set(c1))
+        return c2 + tuple(s for s in _POLYMORPHIC_EXTRA_CLASS_II_7_SLOTS if s not in set(c2))
     if scheme == POCKET_SLOT_SCHEME_LEGACY58:
         return _LEGACY_58_CONTACT_SPECS
     raise ValueError(
@@ -305,7 +347,32 @@ def class_contact_prior_specs(
 
 
 NUM_CANONICAL_POCKET_SLOTS = len(pocket_slot_specs(POCKET_SLOT_SCHEME_UNION46))  # 46
+NUM_UNION58_POCKET_SLOTS = len(pocket_slot_specs(POCKET_SLOT_SCHEME_UNION58))  # 58
 NUM_LEGACY_POCKET_SLOTS = len(_LEGACY_58_CONTACT_SPECS)  # 58
+
+CONTINUOUS_LENGTH_FEAT_DIM = 11
+_LOG_50 = math.log(50.0)
+
+
+def continuous_length_features(pep_len: torch.Tensor) -> torch.Tensor:
+    """Smooth scale-free multi-octave log-length basis for any peptide length L >= 1.
+
+    Returns `(..., 11)`: `[log(L/9), (L-12)/10, 9/L, sin/cos(2^k * pi * log(L)/log(50))_{k=0..3}]`.
+    Resolves sharp Class I 8/9/10-mer peaks AND unconstrained 14-42+mer tails with no bucket cap.
+    """
+    L = pep_len.float().clamp(min=1.0)
+    log_l = torch.log(L)
+    phase_base = (math.pi / _LOG_50) * log_l
+    feats = [
+        log_l - math.log(9.0),
+        (L - 12.0) / 10.0,
+        9.0 / L,
+    ]
+    for k in range(4):
+        ang = (2**k) * phase_base
+        feats.append(torch.sin(ang))
+        feats.append(torch.cos(ang))
+    return torch.stack(feats, dim=-1)
 
 
 @lru_cache(maxsize=1)
@@ -710,6 +777,9 @@ class _SingleClassPocketBilinear(nn.Module):
         len_u: torch.Tensor | None = None,
         len_bias: torch.Tensor | None = None,
         len_linear: nn.Linear | None = None,
+        len_cont_net: nn.Module | None = None,
+        len_cont_linear: nn.Linear | None = None,
+        cls_idx: int = 0,
         unique_pocket_ids: torch.Tensor | None = None,
         allele_indices: torch.Tensor | None = None,
         allele_groups: list[tuple[int, torch.Tensor]] | None = None,
@@ -791,6 +861,18 @@ class _SingleClassPocketBilinear(nn.Module):
                 lu = len_u[l_bucket].to(dtype=v.dtype)
                 e_len = torch.einsum("br,bsr->bs", lu, v) * inv_sqrt_r
                 out = out + len_bias[l_bucket].to(dtype=out.dtype) + len_linear(e_len).squeeze(-1)
+        if len_cont_net is not None and len_cont_linear is not None:
+            # Unconstrained continuous Fourier/log-length residual ΔG_len(allele, L) across all L
+            pep_len_f = torch.round(torch.expm1(pfr[:, 2].float())).clamp(min=1.0).to(device=dev)
+            c_feats = continuous_length_features(pep_len_f).to(dtype=out.dtype)
+            c_oh = c_feats.new_zeros((bsz, 2))
+            c_oh[:, 0 if cls_idx == 0 else 1] = 1.0
+            cont_out = len_cont_net(torch.cat([c_feats, c_oh], dim=-1))
+            du = cont_out[:, : self.d_rank]
+            db = cont_out[:, -1]
+            v_mat = v_u.index_select(0, allele_indices) if use_unique else v
+            e_cont = torch.einsum("br,bsr->bs", du.to(dtype=v_mat.dtype), v_mat) * inv_sqrt_r
+            out = out + db.to(dtype=out.dtype) + len_cont_linear(e_cont).squeeze(-1)
         return out
 
 
@@ -817,11 +899,13 @@ class DirectPocketBilinearHead(nn.Module):
         dropout: float = 0.15,
         pocket_slot_scheme: str = POCKET_SLOT_SCHEME_UNION46,
         shared_factor: bool = False,
+        continuous_length_encoder: bool = False,
     ):
         super().__init__()
         self.mhc_classes = tuple(mhc_classes)
         self.pocket_slot_scheme = str(pocket_slot_scheme)
         self.shared_factor = bool(shared_factor)
+        self.continuous_length_encoder = bool(continuous_length_encoder)
         pocket_idx = torch.tensor(
             canonical_pocket_slot_indices(self.pocket_slot_scheme), dtype=torch.long
         )
@@ -857,6 +941,18 @@ class DirectPocketBilinearHead(nn.Module):
             self.len_linear = nn.Linear(self.n_pocket_slots, 1)
             nn.init.zeros_(self.len_linear.weight)
             nn.init.zeros_(self.len_linear.bias)
+        if self.continuous_length_encoder:
+            # Zero-init residual continuous Fourier/log-length encoder (exact 0.0 step-0 shift,
+            # O(1) step-1 gradients via len_cont_linear, unconstrained 5..50+mer resolution).
+            self.len_cont_net = nn.Sequential(
+                nn.Linear(CONTINUOUS_LENGTH_FEAT_DIM + 2, 32),
+                nn.GELU(),
+                nn.Linear(32, int(d_rank) + 1),
+            )
+            nn.init.zeros_(self.len_cont_net[-1].weight)
+            nn.init.zeros_(self.len_cont_net[-1].bias)
+            self.len_cont_linear = nn.Linear(self.n_pocket_slots, 1, bias=False)
+            nn.init.normal_(self.len_cont_linear.weight, std=1.0 / math.sqrt(self.n_pocket_slots))
 
     def forward(
         self,
@@ -879,8 +975,10 @@ class DirectPocketBilinearHead(nn.Module):
             if (pan_groove_ids is not None and unique_pocket_ids is None)
             else None
         )
+        cls_idx = 0 if mhc_class == "I" else 1
+        cont_net = self.len_cont_net if self.continuous_length_encoder else None
+        cont_lin = self.len_cont_linear if self.continuous_length_encoder else None
         if self.shared_factor:
-            cls_idx = 0 if mhc_class == "I" else 1
             return self.by_class[mhc_class](
                 core_aa_ids,
                 pocket_ids,
@@ -893,6 +991,9 @@ class DirectPocketBilinearHead(nn.Module):
                 len_u=self.len_u[cls_idx],
                 len_bias=self.len_bias[cls_idx],
                 len_linear=self.len_linear,
+                len_cont_net=cont_net,
+                len_cont_linear=cont_lin,
+                cls_idx=cls_idx,
                 unique_pocket_ids=unique_pocket_ids,
                 allele_indices=allele_indices,
                 allele_groups=allele_groups,
@@ -901,6 +1002,9 @@ class DirectPocketBilinearHead(nn.Module):
             core_aa_ids,
             pocket_ids,
             pfr,
+            len_cont_net=cont_net,
+            len_cont_linear=cont_lin,
+            cls_idx=cls_idx,
             unique_pocket_ids=unique_pocket_ids,
             allele_indices=allele_indices,
             allele_groups=allele_groups,

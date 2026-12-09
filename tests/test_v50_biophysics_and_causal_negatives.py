@@ -1083,3 +1083,518 @@ def test_wave3_famo_balancer_vectorized_per_endpoint_and_adaln_swiglu_parity(tmp
     child_m = Presto(cfg)
     mig = initialize_from_checkpoint(child_m, ckpt_p, allow_interaction_expansion=True)
     assert len(mig["inherited_parameters"]) > 20
+
+
+def test_wave4_erap_exemption_teipp_guard_and_exogenous_loading_bypass():
+    """Verify ERAP1/2/TAPBPL monotonic gate exemption, TEIPP TAP guard, and exogenous bypass."""
+    from presto.data.modular import ContextAssertion
+    from presto.models.defaults import default_model_config
+    from presto.models.presto import Presto, PrestoConfig
+    from presto.training.apc_contrasts import APCContrastPool
+
+    torch.manual_seed(401)
+    mhc_i = _sample_mhc("I")
+    cfg_d = default_model_config(
+        d_model=32,
+        n_layers=1,
+        n_heads=4,
+        d_ff=64,
+        dropout=0.0,
+        assay_head_mode="monotone_calibrated",
+        groove_topology_embedding=True,
+        monotonic_tpm_gate=True,
+        monotonic_discrete_apm_gate=True,
+        apc_expressive_asinh=True,
+        apc_adaln_swiglu=True,
+        exogenous_loading_bypass=True,
+    )
+    cfg_d["interventions"] = [
+        "knockout:TAP1",
+        "knockout:B2M",
+        "knockout:ERAP1",
+        "knockout:ERAP2",
+        "knockout:TAPBPL",
+    ]
+    cfg = PrestoConfig.from_dict(cfg_d)
+    assert cfg.to_dict()["exogenous_loading_bypass"] is True
+    model = Presto(cfg)
+
+    # 1. ERAP1, ERAP2, TAPBPL exempted from both monotonic_tpm_gate & monotonic_discrete_apm_gate
+    cols = model.apm_state.columns
+    tpm_mask = model.apm_state.tpm_mono_mask
+    disc_sign = model.apm_state.discrete_mono_sign
+    for idx, (_key, fam, name, part, _cls) in enumerate(cols):
+        norm = name.upper().replace("-", "_")
+        if fam == "activity" and part == "value" and norm in ("ERAP1", "ERAP2", "TAPBPL"):
+            assert float(tpm_mask[idx]) == 0.0
+        if fam == "activity" and part == "value" and norm in ("B2M", "TAP1"):
+            assert float(tpm_mask[idx]) == 1.0
+        if fam == "component" and part == "lost" and norm in ("ERAP1", "ERAP2", "TAPBPL"):
+            assert float(disc_sign[idx]) == 0.0
+        if fam == "component" and part == "lost" and norm in ("B2M", "TAP1"):
+            assert float(disc_sign[idx]) == -1.0
+        if (
+            fam == "intervention"
+            and part == "present"
+            and name
+            in (
+                "knockout:ERAP1",
+                "knockout:ERAP2",
+                "knockout:TAPBPL",
+            )
+        ):
+            assert float(disc_sign[idx]) == 0.0
+        if (
+            fam == "intervention"
+            and part == "present"
+            and name in ("knockout:B2M", "knockout:TAP1")
+        ):
+            assert float(disc_sign[idx]) == -1.0
+
+    # Legacy apc_expressive_asinh=False preserves historical ERAP1/2 monotonic masks
+    legacy_d = dict(cfg_d)
+    legacy_d["apc_expressive_asinh"] = False
+    legacy_m = Presto(PrestoConfig.from_dict(legacy_d))
+    erap1_disc_legacy = [
+        float(legacy_m.apm_state.discrete_mono_sign[i])
+        for i, (_, fam, name, part, _) in enumerate(legacy_m.apm_state.columns)
+        if fam == "intervention" and name == "knockout:ERAP1" and part == "present"
+    ]
+    assert erap1_disc_legacy == [-1.0]
+
+    # 2. TEIPP / ER signal-peptide rows skipped in TAP1 yield_buckets (but cytosolic kept)
+    cytosolic = Observation(
+        "cyto",
+        "ms",
+        "elution_observation",
+        "NLVPMVATV",
+        (mhc_i,),
+        value=1.0,
+        unit="binary",
+        split="train",
+        context=Context(source_n="KDRST", source_c="GPEQK", n_terminus=False),
+    )
+    sig_teipp = Observation(
+        "sig_teipp",
+        "ms",
+        "elution_observation",
+        "MLLAVLYCL",
+        (mhc_i,),
+        value=1.0,
+        unit="binary",
+        split="train",
+        context=Context(n_terminus=True),
+    )
+    hydro_teipp = Observation(
+        "hydro_teipp",
+        "ms",
+        "elution_observation",
+        "VLLLVLLVL",
+        (mhc_i,),
+        value=1.0,
+        unit="binary",
+        split="train",
+        context=Context(n_terminus=False),
+    )
+    pool = APCContrastPool([cytosolic, sig_teipp, hydro_teipp], cfg)
+    tap_idxs = {item[0] for item in pool.yield_buckets["gene:TAP1"]}
+    assert 0 in tap_idxs
+    assert 1 not in tap_idxs
+    assert 2 not in tap_idxs
+
+    # 3. Exogenous loading bypass: delivery="peptide" zeroes gated_processing (TAP1 KO & flanks
+    #    have no processing gate effect), while delivery="endogenous" keeps gated_processing active
+    #    and vectorized == scalar parity holds across mixed endogenous + exogenous rows.
+    with torch.no_grad():
+        for p in model.elution_shared.parameters():
+            if p.dim() >= 1:
+                p.normal_(0.0, 0.25)
+        model.elution_shared.pmhc_adaln_alpha.fill_(0.5)
+        model.apm_state.discrete_mono_raw.fill_(1.0)
+
+    exo_wt = Observation(
+        "exo_wt",
+        "ms",
+        "elution_observation",
+        "NLVPMVATV",
+        (mhc_i,),
+        value=1.0,
+        unit="binary",
+        split="train",
+        context=Context(delivery="peptide", source_n="AAAAA", source_c="DDDDD"),
+    )
+    exo_tap_ko = Observation(
+        "exo_tap_ko",
+        "ms",
+        "elution_observation",
+        "NLVPMVATV",
+        (mhc_i,),
+        value=1.0,
+        unit="binary",
+        split="train",
+        context=Context(
+            delivery="peptide",
+            source_n="KKKKK",
+            source_c="RRRRR",
+            interventions={"knockout:TAP1": ContextAssertion("present")},
+        ),
+    )
+    exo_tapbpr = Observation(
+        "exo_tapbpr",
+        "ms",
+        "elution_observation",
+        "NLVPMVATV",
+        (mhc_i,),
+        value=1.0,
+        unit="binary",
+        split="train",
+        context=Context(
+            delivery="peptide",
+            interventions={"knockout:TAPBPL": ContextAssertion("present")},
+        ),
+    )
+    endo_wt = Observation(
+        "endo_wt",
+        "ms",
+        "elution_observation",
+        "NLVPMVATV",
+        (mhc_i,),
+        value=1.0,
+        unit="binary",
+        split="train",
+        context=Context(delivery="endogenous", source_n="AAAAA", source_c="DDDDD"),
+    )
+    endo_tap_ko = Observation(
+        "endo_tap_ko",
+        "ms",
+        "elution_observation",
+        "NLVPMVATV",
+        (mhc_i,),
+        value=1.0,
+        unit="binary",
+        split="train",
+        context=Context(
+            delivery="endogenous",
+            source_n="AAAAA",
+            source_c="DDDDD",
+            interventions={"knockout:TAP1": ContextAssertion("present")},
+        ),
+    )
+    mixed = [exo_wt, exo_tap_ko, exo_tapbpr, endo_wt, endo_tap_ko]
+    model.eval()
+    with torch.no_grad():
+        model._disable_batch_vectorization = False
+        out_v = model(mixed)
+        model._disable_batch_vectorization = True
+        out_s = model(mixed)
+        model._disable_batch_vectorization = False
+    for pv, ps in zip(out_v, out_s, strict=True):
+        assert float(pv.value) == pytest.approx(float(ps.value), abs=1e-4)
+    # Exogenous gated_processing must be exactly 0.0; endogenous must be non-zero
+    exo_gp = out_s[0].diagnostics["candidates"][0]["registers"][0]["elution_terms"][
+        "gated_processing"
+    ]
+    endo_gp = out_s[3].diagnostics["candidates"][0]["registers"][0]["elution_terms"][
+        "gated_processing"
+    ]
+    assert float(exo_gp) == pytest.approx(0.0, abs=1e-7)
+    assert abs(float(endo_gp)) > 1e-3
+    # Exogenous TAPBPR chaperone editing still produces a distinct prediction vs exo_wt
+    assert abs(float(out_s[2].value) - float(out_s[0].value)) > 1e-4
+
+
+def test_wave4_continuous_length_union58_and_empirical_otf_lengths(tmp_path):
+    """Verify continuous length encoder, union46->union58 migration, and empirical OTF lengths."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from presto.data.modular import endpoint_spec
+    from presto.models.defaults import default_model_config
+    from presto.models.imgt_groove import (
+        POCKET_SLOT_SCHEME_UNION46,
+        POCKET_SLOT_SCHEME_UNION58,
+        pocket_slot_overlap_mapping,
+        pocket_slot_specs,
+    )
+    from presto.models.presto import Presto, PrestoConfig
+    from presto.training.modular import initialize_from_checkpoint, save_checkpoint
+    from presto.training.on_the_fly_decoys import derive_empirical_elution_lengths
+
+    torch.manual_seed(402)
+    mhc_i = _sample_mhc("I")
+    mhc_ii = _sample_mhc("II")
+
+    # 1. union58 pocket scheme contract: exact 58 slots, strict superset of union46
+    s46 = pocket_slot_specs(POCKET_SLOT_SCHEME_UNION46)
+    s58 = pocket_slot_specs(POCKET_SLOT_SCHEME_UNION58)
+    assert len(s46) == 46
+    assert len(s58) == 58
+    assert set(s46) < set(s58)
+    for extra_c1 in (
+        ("HALF1", "16"),
+        ("HALF1", "19"),
+        ("HALF1", "21"),
+        ("HALF1", "47"),
+        ("HALF2", "1"),
+    ):
+        assert extra_c1 in s58
+    for extra_c2 in (("HALF1", "54"), ("HALF2", "33"), ("HALF2", "56"), ("HALF2", "57")):
+        assert extra_c2 in s58
+    assert (
+        len(pocket_slot_overlap_mapping(POCKET_SLOT_SCHEME_UNION46, POCKET_SLOT_SCHEME_UNION58))
+        == 46
+    )
+
+    # 2. Exact step-0 warm-start invariance for continuous_length_encoder=False -> True
+    base_d = default_model_config(
+        d_model=32,
+        n_layers=1,
+        n_heads=4,
+        d_ff=64,
+        dropout=0.0,
+        assay_head_mode="monotone_calibrated",
+        groove_topology_embedding=True,
+        imgt_pocket_slot_scheme=POCKET_SLOT_SCHEME_UNION46,
+        apc_expressive_asinh=True,
+        apc_adaln_swiglu=True,
+    )
+    parent_cfg = PrestoConfig.from_dict(base_d)
+    parent_m = Presto(parent_cfg)
+    with torch.no_grad():
+        for p in parent_m.direct_pocket_bilinear.parameters():
+            p.normal_(0.0, 0.15)
+        for p in parent_m.elution_pocket_bilinear.parameters():
+            p.normal_(0.0, 0.15)
+        for p in parent_m.stability_pocket_bilinear.parameters():
+            p.normal_(0.0, 0.15)
+        parent_m.elution_shared.supply_readout.weight.normal_(0.0, 0.2)
+    full_scales = {
+        ep: TargetScale(2.5, 1.4, 100)
+        for ep in parent_cfg.endpoints
+        if not endpoint_spec(ep).binary
+    }
+    ckpt_p = tmp_path / "parent_u46.pt"
+    save_checkpoint(ckpt_p, parent_m, full_scales)
+
+    long_rows = [
+        Observation(
+            "i8",
+            "ms",
+            "elution_observation",
+            "NLVPMVAT",
+            (mhc_i,),
+            value=1.0,
+            unit="binary",
+            split="train",
+        ),
+        Observation(
+            "i15",
+            "ms",
+            "elution_observation",
+            "NLVPMVATVAAKLMN",
+            (mhc_i,),
+            value=1.0,
+            unit="binary",
+            split="train",
+        ),
+        Observation(
+            "i24",
+            "ms",
+            "elution_observation",
+            "NLVPMVATVAAKLMNPQRSTVWYA",
+            (mhc_i,),
+            value=1.0,
+            unit="binary",
+            split="train",
+        ),
+        Observation(
+            "ii15",
+            "ms",
+            "elution_observation",
+            "PKYVKQNTLKLATAA",
+            (mhc_ii,),
+            value=1.0,
+            unit="binary",
+            split="train",
+        ),
+        Observation(
+            "ii36",
+            "ms",
+            "elution_observation",
+            "PKYVKQNTLKLATAAAGGGSSSQQQLLLMMMNNNPP",
+            (mhc_ii,),
+            value=1.0,
+            unit="binary",
+            split="train",
+        ),
+        Observation(
+            "ic24",
+            "iedb",
+            "ic50",
+            "NLVPMVATVAAKLMNPQRSTVWYA",
+            (mhc_i,),
+            value=100.0,
+            unit="nM",
+            split="train",
+        ),
+    ]
+
+    cle_d = dict(base_d, continuous_length_encoder=True)
+    cle_m = Presto(PrestoConfig.from_dict(cle_d))
+    initialize_from_checkpoint(cle_m, ckpt_p, allow_interaction_expansion=True)
+    parent_m.eval()
+    cle_m.eval()
+    with torch.no_grad():
+        p_out = parent_m(long_rows)
+        c_out = cle_m(long_rows)
+    for po, co in zip(p_out, c_out, strict=True):
+        assert float(co.value) == pytest.approx(float(po.value), abs=1e-5)
+
+    # Non-zero step-1 gradients on len_cont_net & length_cont_mlp + vectorized==scalar parity
+    cle_m.train()
+    loss = sum(o.value.square() for o in cle_m(long_rows))
+    loss.backward()
+    assert float(cle_m.direct_pocket_bilinear.len_cont_net[-1].weight.grad.abs().max()) > 0.0
+    assert float(cle_m.elution_shared.length_cont_mlp[-1].weight.grad.abs().max()) > 0.0
+
+    with torch.no_grad():
+        cle_m.direct_pocket_bilinear.len_cont_net[-1].weight.normal_(0.0, 0.2)
+        cle_m.elution_shared.length_cont_mlp[-1].weight.normal_(0.0, 0.2)
+    cle_m.eval()
+    with torch.no_grad():
+        cle_m._disable_batch_vectorization = False
+        ov = cle_m(long_rows)
+        cle_m._disable_batch_vectorization = True
+        os_ = cle_m(long_rows)
+        cle_m._disable_batch_vectorization = False
+    for pv, ps in zip(ov, os_, strict=True):
+        assert float(pv.value) == pytest.approx(float(ps.value), abs=1e-4)
+
+    # 3. Lossless union46 -> union58 migration (exact 0.0 shift on all 3 DirectPocketBilinearHeads)
+    u58_d = dict(
+        base_d, imgt_pocket_slot_scheme=POCKET_SLOT_SCHEME_UNION58, continuous_length_encoder=True
+    )
+    u58_m = Presto(PrestoConfig.from_dict(u58_d))
+    mig58 = initialize_from_checkpoint(u58_m, ckpt_p, allow_interaction_expansion=True)
+    assert len(mig58["inherited_parameters"]) > 30
+    u58_m.eval()
+    # DirectPocketBilinearHead exact zero-perturbation check across Class I & II
+    with torch.no_grad():
+        from presto.models.imgt_groove import imgt_pan_class_aa_ids, peptide_core_aa_ids
+
+        pan_i = torch.tensor(
+            [imgt_pan_class_aa_ids(mhc_i.groove1, mhc_i.groove2, "I")], dtype=torch.long
+        )
+        core_i = torch.tensor([peptide_core_aa_ids("NLVPMVATV")], dtype=torch.long)
+        pfr_i = torch.tensor([[0.0, 0.0, math.log1p(9.0)]])
+        for attr in (
+            "direct_pocket_bilinear",
+            "elution_pocket_bilinear",
+            "stability_pocket_bilinear",
+        ):
+            v46 = getattr(parent_m, attr)(core_i, pan_i, pfr_i, "I")
+            v58 = getattr(u58_m, attr)(core_i, pan_i, pfr_i, "I")
+            assert float(v58) == pytest.approx(float(v46), abs=1e-5)
+    # Verify the 12 newly added union58 pocket slots get non-zero step-1 gradients
+    u58_m.train()
+    u58_loss = sum(o.value.square() for o in u58_m(long_rows))
+    u58_loss.backward()
+    g_lin_i = u58_m.direct_pocket_bilinear.by_class["I"].linear_energy.weight.grad
+    assert g_lin_i is not None
+    new12_grad = sum(
+        float(g_lin_i[:, p * 58 + s].abs().sum()) for p in range(9) for s in range(46, 58)
+    )
+    assert new12_grad > 0.0
+
+    # 4. Data-driven derive_empirical_elution_lengths (both in-memory and Parquet fast path)
+    mem_rows = [
+        *[
+            Observation(
+                f"c1_{k}_{j}",
+                "ms",
+                "elution_observation",
+                "A" * k,
+                (mhc_i,),
+                value=1.0,
+                unit="binary",
+                split="train",
+            )
+            for k in (8, 9, 25)
+            for j in range(3)
+        ],
+        # Single rare outlier (count=1 < min_count=3) and val/neg rows must be ignored
+        Observation(
+            "c1_rare",
+            "ms",
+            "elution_observation",
+            "A" * 35,
+            (mhc_i,),
+            value=1.0,
+            unit="binary",
+            split="train",
+        ),
+        Observation(
+            "c1_val",
+            "ms",
+            "elution_observation",
+            "A" * 30,
+            (mhc_i,),
+            value=1.0,
+            unit="binary",
+            split="val",
+        ),
+        Observation(
+            "c1_neg",
+            "ms",
+            "elution_observation",
+            "A" * 30,
+            (mhc_i,),
+            value=0.0,
+            unit="binary",
+            split="train",
+        ),
+        *[
+            Observation(
+                f"c2_{k}_{j}",
+                "ms",
+                "elution_observation",
+                "A" * k,
+                (mhc_ii,),
+                value=1.0,
+                unit="binary",
+                split="train",
+            )
+            for k in (11, 15, 42)
+            for j in range(3)
+        ],
+    ]
+    c1_l, c2_l, emp_cnt = derive_empirical_elution_lengths(mem_rows, min_count=3)
+    assert c1_l == tuple(range(8, 26))
+    assert c2_l == tuple(range(11, 43))
+    assert emp_cnt["I"][25] == 3 and emp_cnt["II"][42] == 3
+
+    # Parquet fast path verification
+    pq_path = tmp_path / "emp_elut.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "split": ["train"] * 12 + ["val"],
+                "endpoint": ["elution_observation"] * 13,
+                "mhc_class": ["I"] * 6 + ["II"] * 6 + ["I"],
+                "peptide_len": [8, 8, 8, 22, 22, 22, 12, 12, 12, 38, 38, 38, 45],
+                "value": [1.0] * 13,
+            }
+        ),
+        pq_path,
+    )
+
+    class _FakeParquetIndex:
+        def __init__(self, p):
+            self._parquet_rows = {p: None}
+
+        def __len__(self):
+            return 0
+
+    c1_p, c2_p, _ = derive_empirical_elution_lengths(_FakeParquetIndex(pq_path), min_count=3)
+    assert c1_p == tuple(range(8, 23))
+    assert c2_p == tuple(range(12, 39))

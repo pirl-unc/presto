@@ -137,6 +137,113 @@ def _load_proteome_parquet(
     return by_pid, by_proteome, default_key
 
 
+def derive_empirical_elution_lengths(
+    index: Any,
+    *,
+    min_count: int = 5,
+    min_len_floor: int = 5,
+    max_len_ceil: int = 60,
+    fallback_c1: Sequence[int] = CLASS_I_UNIFORM_LENGTHS,
+    fallback_c2: Sequence[int] = CLASS_II_UNIFORM_LENGTHS,
+) -> tuple[tuple[int, ...], tuple[int, ...], dict[str, dict[int, int]]]:
+    """Derive contiguous Class I & II OTF decoy length ranges directly from TRAIN MS positives.
+
+    Scans Parquet metadata columns directly when available (<0.2s on 5M+ rows), falling back
+    to row iteration for JSONL or in-memory test indices. Keeps every length with at least
+    ``min_count`` observed TRAIN positives (within ``[min_len_floor, max_len_ceil]``) and
+    returns ``(class1_lengths, class2_lengths, counts_by_class)``.
+    """
+    counts: dict[str, Counter[int]] = {"I": Counter(), "II": Counter()}
+    min_c = max(1, int(min_count))
+
+    parquet_paths: list[Path] = []
+    pq_map = getattr(index, "_parquet_rows", None)
+    if pq_map:
+        parquet_paths = [Path(p) for p in pq_map.keys() if Path(p).is_file()]
+
+    used_parquet = False
+    if parquet_paths:
+        try:
+            import pyarrow as pa
+            import pyarrow.compute as pc
+            import pyarrow.parquet as pq
+
+            for p in parquet_paths:
+                schema_names = set(pq.read_schema(p).names)
+                if not {"split", "endpoint", "mhc_class", "peptide_len", "value"} <= schema_names:
+                    used_parquet = False
+                    counts = {"I": Counter(), "II": Counter()}
+                    break
+                tbl = pq.read_table(
+                    p, columns=["split", "endpoint", "mhc_class", "peptide_len", "value"]
+                )
+                ep_set = pa.array(
+                    ["elution_observation", "elution_processing_observation"],
+                    type=tbl["endpoint"].type,
+                )
+                mask = pc.and_(
+                    pc.equal(tbl["split"], "train"),
+                    pc.and_(
+                        pc.is_in(tbl["endpoint"], value_set=ep_set),
+                        pc.greater_equal(tbl["value"], 0.5),
+                    ),
+                )
+                sub = tbl.filter(mask)
+                if len(sub) > 0:
+                    cls_col = sub["mhc_class"].to_pylist()
+                    len_col = sub["peptide_len"].to_pylist()
+                    for cls_v, plen in zip(cls_col, len_col):
+                        if cls_v in ("I", "II") and plen is not None:
+                            l_int = int(plen)
+                            if min_len_floor <= l_int <= max_len_ceil:
+                                counts[cls_v][l_int] += 1
+                used_parquet = True
+        except Exception:  # noqa: BLE001
+            used_parquet = False
+            counts = {"I": Counter(), "II": Counter()}
+
+    if not used_parquet:
+        meta_fn = getattr(index, "metadata_unchecked", None) or getattr(index, "metadata", None)
+        for i in range(len(index)):
+            if meta_fn is not None:
+                m = meta_fn(i)
+                if m.split != "train" or m.endpoint not in (
+                    "elution_observation",
+                    "elution_processing_observation",
+                ):
+                    continue
+            row = index[i]
+            if row.split != "train" or row.endpoint not in (
+                "elution_observation",
+                "elution_processing_observation",
+            ):
+                continue
+            if row.value is None or float(row.value) < 0.5:
+                continue
+            plen = len(getattr(row, "peptide", "") or "")
+            if not (min_len_floor <= plen <= max_len_ceil):
+                continue
+            classes = {mhc.class_override or mhc.mhc_class for mhc in getattr(row, "mhc", ())}
+            if not classes:
+                p_cls = (getattr(row, "provenance", None) or {}).get("processing_mhc_class")
+                if p_cls in ("I", "II"):
+                    classes = {p_cls}
+            if len(classes) == 1:
+                cls_v = next(iter(classes))
+                if cls_v in ("I", "II"):
+                    counts[cls_v][plen] += 1
+
+    def _span(cls_k: str, fallback: Sequence[int]) -> tuple[int, ...]:
+        kept = sorted(length for length, n in counts[cls_k].items() if n >= min_c)
+        if not kept:
+            return tuple(int(x) for x in fallback)
+        return tuple(range(kept[0], kept[-1] + 1))
+
+    c1_lens = _span("I", fallback_c1)
+    c2_lens = _span("II", fallback_c2)
+    return c1_lens, c2_lens, {k: dict(sorted(v.items())) for k, v in counts.items()}
+
+
 class OnTheFlyElutionDecoySampler:
     """Fast in-memory on-the-fly decoy generator for positive-only MS elution training batches."""
 

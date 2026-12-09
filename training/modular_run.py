@@ -1268,7 +1268,10 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
     otf_decoy_sampler = None
     otf_hard_chunk_size = 512
     if otf_decoy_options is not None:
-        from .on_the_fly_decoys import OnTheFlyElutionDecoySampler
+        from .on_the_fly_decoys import (
+            OnTheFlyElutionDecoySampler,
+            derive_empirical_elution_lengths,
+        )
 
         otf_kwargs = {
             "proteome_parquet": otf_decoy_options["proteome_parquet"],
@@ -1281,7 +1284,27 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
             ),
             "target_sources": tuple(otf_decoy_options.get("target_sources") or ()),
         }
-        if otf_decoy_options.get("class1_lengths"):
+        if bool(otf_decoy_options.get("empirical_length_range", False)):
+            emp_min_count = int(otf_decoy_options.get("empirical_min_count", 5))
+            emp_c1, emp_c2, emp_counts = derive_empirical_elution_lengths(
+                index, min_count=emp_min_count
+            )
+            otf_kwargs["class1_lengths"] = emp_c1
+            otf_kwargs["class2_lengths"] = emp_c2
+            logging.info(
+                "on_the_fly_elution_decoys empirical_length_range (min_count=%d): "
+                "Class I=%d..%d (%d pos) Class II=%d..%d (%d pos)",
+                emp_min_count,
+                emp_c1[0],
+                emp_c1[-1],
+                sum(emp_counts.get("I", {}).values()),
+                emp_c2[0],
+                emp_c2[-1],
+                sum(emp_counts.get("II", {}).values()),
+            )
+        if otf_decoy_options.get("class1_lengths") and not bool(
+            otf_decoy_options.get("empirical_length_range", False)
+        ):
             otf_kwargs["class1_lengths"] = tuple(
                 int(x) for x in otf_decoy_options["class1_lengths"]
             )
@@ -1295,7 +1318,9 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
             otf_kwargs["class1_parent_length_fraction"] = float(
                 otf_decoy_options["class1_parent_length_fraction"]
             )
-        if otf_decoy_options.get("class2_lengths"):
+        if otf_decoy_options.get("class2_lengths") and not bool(
+            otf_decoy_options.get("empirical_length_range", False)
+        ):
             otf_kwargs["class2_lengths"] = tuple(
                 int(x) for x in otf_decoy_options["class2_lengths"]
             )

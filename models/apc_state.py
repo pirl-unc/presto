@@ -44,6 +44,12 @@ POSITIVE_APM_TPM_GENES = frozenset(
     }
 )
 
+# Repertoire trimmers & kinetic editors remodel peptide length and motif selectivity rather
+# than acting as uniform positive bulk-yield multipliers (e.g. ERAP1 KO increases 10-25mer
+# abundance; TAPBPR catalyzes non-ER kinetic proofreading). Under `apc_expressive_asinh=True`,
+# exempt them from hardcoded monotonic supply gates so direction & length are learned from data.
+REPERTOIRE_EDITOR_APM_GENES = frozenset({"ERAP1", "ERAP2", "TAPBPL", "TAPBPR"})
+
 # Canonical inhibitory / negative-regulator APM genes whose overexpression suppresses
 # canonical antigen presentation and whose knockout relieves suppression (e.g. HLA-DO
 # inhibits HLA-DM peptide editing; USP7 KO increases Class I yield to ~132% of WT in
@@ -137,13 +143,19 @@ class HarmonizedAPCState(nn.Module):
         nn.init.zeros_(self.supply.bias)
         nn.init.zeros_(self.selection.weight)
         self.monotonic_tpm_gate = bool(getattr(config, "monotonic_tpm_gate", False))
+        exempt_editors = self.expressive_asinh
         if self.monotonic_tpm_gate:
             mono_mask = []
             for _, family, name, part, _ in self.columns:
                 norm_name = name.upper().replace("-", "_")
-                norm_name = {"ERAAP": "ERAP1", "GILT": "IFI30"}.get(norm_name, norm_name)
+                norm_name = {"ERAAP": "ERAP1", "GILT": "IFI30", "TAPBPR": "TAPBPL"}.get(
+                    norm_name, norm_name
+                )
                 is_pos_tpm = (
-                    family == "activity" and part == "value" and norm_name in POSITIVE_APM_TPM_GENES
+                    family == "activity"
+                    and part == "value"
+                    and norm_name in POSITIVE_APM_TPM_GENES
+                    and not (exempt_editors and norm_name in REPERTOIRE_EDITOR_APM_GENES)
                 )
                 mono_mask.append(1.0 if is_pos_tpm else 0.0)
             self.register_buffer("tpm_mono_mask", torch.tensor(mono_mask, dtype=torch.float32))
@@ -157,9 +169,13 @@ class HarmonizedAPCState(nn.Module):
                 sign = 0.0
                 if family == "component" and part in ("lost", "reduced"):
                     norm_name = name.upper().replace("-", "_")
-                    norm_name = {"ERAAP": "ERAP1", "GILT": "IFI30"}.get(norm_name, norm_name)
+                    norm_name = {"ERAAP": "ERAP1", "GILT": "IFI30", "TAPBPR": "TAPBPL"}.get(
+                        norm_name, norm_name
+                    )
                     scale = 1.0 if part == "lost" else 0.5
-                    if norm_name in POSITIVE_APM_TPM_GENES:
+                    if exempt_editors and norm_name in REPERTOIRE_EDITOR_APM_GENES:
+                        sign = 0.0
+                    elif norm_name in POSITIVE_APM_TPM_GENES:
                         sign = -scale
                     elif name.upper().replace("_", "-") in INHIBITORY_APM_GENES:
                         sign = +scale
@@ -172,9 +188,13 @@ class HarmonizedAPCState(nn.Module):
                     kind, raw_g = name.split(":", 1)
                     norm_h = raw_g.strip().upper().replace("_", "-")
                     norm_u = norm_h.replace("-", "_")
-                    norm_u = {"ERAAP": "ERAP1", "GILT": "IFI30"}.get(norm_u, norm_u)
+                    norm_u = {"ERAAP": "ERAP1", "GILT": "IFI30", "TAPBPR": "TAPBPL"}.get(
+                        norm_u, norm_u
+                    )
                     g_dir = 0.0
-                    if norm_u in POSITIVE_APM_TPM_GENES:
+                    if exempt_editors and norm_u in REPERTOIRE_EDITOR_APM_GENES:
+                        g_dir = 0.0
+                    elif norm_u in POSITIVE_APM_TPM_GENES:
                         g_dir = +1.0
                     elif norm_h in INHIBITORY_APM_GENES:
                         g_dir = -1.0

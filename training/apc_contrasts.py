@@ -39,7 +39,7 @@ from .modular_controls import study_of
 from .processing_pairs import PAIR_KEY
 
 QUANT_CONTRAST_KEY = "apc_quantitative_contrast"
-APC_POOL_CACHE_VERSION = 3
+APC_POOL_CACHE_VERSION = 4
 
 # Biologically validated cytokine -> MHC presentation upregulator scope.
 # Excludes IL2 (T-cell proliferation/survival cytokine, not an APC MHC upregulator).
@@ -508,6 +508,7 @@ class APCContrastPool:
                 continue
 
             allowed_classes = factor_classes(gene)
+            is_tap_gene = gene in ("TAP1", "TAP2")
             for cls in allowed_classes:
                 if cls not in config.mhc_classes:
                     continue
@@ -515,6 +516,11 @@ class APCContrastPool:
                 ref_rows = by_class_unperturbed.get(cls, [])
                 candidates = (claim_rows[:128] + ref_rows[:128])[:256]
                 for idx in candidates:
+                    # ER signal-peptide / hydrophobic TEIPP candidates escape TAP1/TAP2 KO;
+                    # never enforce a flat negative TAP-KO yield prior on them.
+                    if exempt_editors and is_tap_gene and cls == "I":
+                        if _looks_like_teipp_or_signal(index[idx]):
+                            continue
                     self.yield_buckets[f"gene:{gene}"].append(
                         (idx, {claim: "present"}, {}, {}, {}, sign * severity)
                     )
@@ -545,10 +551,14 @@ class APCContrastPool:
                         )
                     continue
                 polarity = apm_gene_direction(gene)
+                is_tap_gene = gene in ("TAP1", "TAP2")
                 for cls in factor_classes(gene):
                     if cls not in config.mhc_classes:
                         continue
                     for idx in by_class_unperturbed.get(cls, [])[:128]:
+                        if exempt_editors and is_tap_gene and cls == "I":
+                            if _looks_like_teipp_or_signal(index[idx]):
+                                continue
                         self.yield_buckets[f"gene:{gene}"].append(
                             (
                                 idx,

@@ -35,6 +35,7 @@ from ..data.modular_context import (
     supported_perturbation_genes,
 )
 from .apc_state import factor_classes
+from .imgt_groove import CONTINUOUS_LENGTH_FEAT_DIM, continuous_length_features
 
 __all__ = [
     "HLA_LOCUS_GENES",
@@ -98,6 +99,7 @@ class SharedProcessingModule(nn.Module):
         self.v2 = bool(getattr(config, "shared_processing_v2", False))
         self.expressive_asinh = bool(getattr(config, "apc_expressive_asinh", False))
         self.adaln_swiglu = bool(getattr(config, "apc_adaln_swiglu", False))
+        self.continuous_length_encoder = bool(getattr(config, "continuous_length_encoder", False))
         self.state_width = config.state_bottleneck if config.state_mode == "harmonized" else 0
         all_columns = build_shared_apc_columns(config)
         self.pan_columns = tuple(
@@ -116,6 +118,16 @@ class SharedProcessingModule(nn.Module):
 
         self.boundary_input = nn.Linear(self.boundary_width, self.d_model)
         self.length_input = nn.Linear(self.length_width, self.d_model)
+        if self.continuous_length_encoder:
+            # Zero-init continuous Fourier/log-length residual (exact 0.0 step-0 shift;
+            # removes the 21-mer RBF ceiling for unconstrained 5..50+mer ERAP/length curves).
+            self.length_cont_mlp = nn.Sequential(
+                nn.Linear(CONTINUOUS_LENGTH_FEAT_DIM + 2, 64),
+                nn.GELU(),
+                nn.Linear(64, self.d_model),
+            )
+            nn.init.zeros_(self.length_cont_mlp[-1].weight)
+            nn.init.zeros_(self.length_cont_mlp[-1].bias)
         if self.v2:
             half_d = self.d_model // 2
             self.junction_conv3 = nn.Conv1d(self.d_model, half_d, kernel_size=3, padding=1)
@@ -460,6 +472,14 @@ class SharedProcessingModule(nn.Module):
         # Stack N and C through boundary_input in one call so feature_inputs sees both sides
         b_hidden = self.boundary_input(torch.stack([feat_n, feat_c])).sum(0)
         l_hidden = self.length_input(feat_len)
+        if self.continuous_length_encoder:
+            c_len = continuous_length_features(pep_states.new_tensor(float(len(row.peptide)))).to(
+                dtype=l_hidden.dtype
+            )
+            c_oh = pep_states.new_tensor([float(mhc_class == "I"), float(mhc_class == "II")]).to(
+                dtype=l_hidden.dtype
+            )
+            l_hidden = l_hidden + self.length_cont_mlp(torch.cat([c_len, c_oh], dim=-1))
         if self.v2:
             j_seq = torch.stack(
                 [
@@ -713,6 +733,15 @@ class SharedProcessingModule(nn.Module):
         b_feats = torch.cat([b_int_ext_mat, ref.new_tensor(b_flag_rows)], dim=-1)
         b_hidden = self.boundary_input(b_feats).view(bsz, 2, -1).sum(dim=1)
         l_hidden = self.length_input(ref.new_tensor(len_rows))
+        if self.continuous_length_encoder:
+            lens_t = torch.tensor(
+                [float(len(row.peptide)) for row, *_ in items], device=dev, dtype=torch.float32
+            )
+            c_len = continuous_length_features(lens_t).to(dtype=l_hidden.dtype)
+            c_oh = ref.new_tensor(
+                [[float(mc == "I"), float(mc == "II")] for _, _, mc, _, _ in items]
+            ).to(dtype=l_hidden.dtype)
+            l_hidden = l_hidden + self.length_cont_mlp(torch.cat([c_len, c_oh], dim=-1))
         if self.v2:
             j_idx_t = torch.tensor(j_gather_idxs, dtype=torch.long, device=dev)
             j_seq = (

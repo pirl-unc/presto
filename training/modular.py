@@ -35,6 +35,7 @@ from ..models.imgt_groove import (
     NUM_LEGACY_POCKET_SLOTS,
     POCKET_SLOT_SCHEME_LEGACY58,
     POCKET_SLOT_SCHEME_UNION46,
+    POCKET_SLOT_SCHEME_UNION58,
     pocket_slot_overlap_mapping,
     pocket_slot_specs,
 )
@@ -1884,10 +1885,20 @@ def initialize_from_checkpoint(
     new_ipc = bool(new.get("imgt_pocket_cross", False))
     old_pss = str(old.get("imgt_pocket_slot_scheme", POCKET_SLOT_SCHEME_UNION46))
     new_pss = str(new.get("imgt_pocket_slot_scheme", POCKET_SLOT_SCHEME_UNION46))
-    pocket_scheme_upgraded = (
-        (old_ipc or bool(old.get("direct_pocket_bilinear", False)))
-        and old_pss == POCKET_SLOT_SCHEME_LEGACY58
-        and new_pss == POCKET_SLOT_SCHEME_UNION46
+    has_any_pocket_module = (
+        old_ipc
+        or bool(old.get("direct_pocket_bilinear", False))
+        or bool(old.get("elution_pocket_bilinear", False))
+        or bool(old.get("stability_pocket_bilinear", False))
+        or bool(old.get("imgt_pocket_allele_encoder", False))
+        or bool(old.get("imgt_allele_assay_offset", False))
+    )
+    pocket_scheme_upgraded = has_any_pocket_module and (
+        (old_pss == POCKET_SLOT_SCHEME_LEGACY58 and new_pss == POCKET_SLOT_SCHEME_UNION46)
+        or (old_pss == POCKET_SLOT_SCHEME_UNION46 and new_pss == POCKET_SLOT_SCHEME_UNION58)
+    )
+    pocket_scheme_superset = (
+        old_pss == POCKET_SLOT_SCHEME_UNION46 and new_pss == POCKET_SLOT_SCHEME_UNION58
     )
     old_ema = bool(old.get("elution_mhc_abundance", False))
     new_ema = bool(new.get("elution_mhc_abundance", False))
@@ -1961,6 +1972,10 @@ def initialize_from_checkpoint(
     new_pbc = bool(new.get("pmhc_biophysics_core", False))
     old_adaln = bool(old.get("apc_adaln_swiglu", False))
     new_adaln = bool(new.get("apc_adaln_swiglu", False))
+    old_cle = bool(old.get("continuous_length_encoder", False))
+    new_cle = bool(new.get("continuous_length_encoder", False))
+    old_exo = bool(old.get("exogenous_loading_bypass", False))
+    new_exo = bool(new.get("exogenous_loading_bypass", False))
     interaction_expanded = (
         (old_im == "anchor_v2" and new_im == "anchor_v3")
         or (not old_gse and new_gse)
@@ -2003,6 +2018,8 @@ def initialize_from_checkpoint(
         or (not old_upb and new_upb)
         or (not old_pbc and new_pbc)
         or (not old_adaln and new_adaln)
+        or (not old_cle and new_cle)
+        or (not old_exo and new_exo)
     )
     if old_im != new_im and not (old_im == "anchor_v2" and new_im == "anchor_v3"):
         raise ValueError(f"unsupported interaction_mode migration: {old_im} -> {new_im}")
@@ -2248,9 +2265,48 @@ def initialize_from_checkpoint(
     old_n_pockets = len(pocket_slot_specs(old_pss)) if pocket_scheme_upgraded else 0
     new_n_pockets = len(pocket_slot_specs(new_pss)) if pocket_scheme_upgraded else 0
     inherited, projected = [], {}
+    dpb_prefixes = (
+        "direct_pocket_bilinear.",
+        "elution_pocket_bilinear.",
+        "stability_pocket_bilinear.",
+    )
+    ln_pocket_mlp_specs = (
+        ("imgt_pocket_cross.direct_mlp.", 9, 16),
+        ("imgt_pocket_allele_encoder.mlp.", 0, 16),
+        ("qual_binding_allele_offset.mlp.", 0, 8),
+        ("elution_mhc_abundance_pocket.mlp.", 0, 8),
+        ("biophysics_core.tm0_pocket.mlp.", 0, 8),
+    )
+
+    def _migrate_ln_pocket_tensor(
+        dst: torch.Tensor, src: torch.Tensor, prefix_slots: int, d_aa: int
+    ) -> None:
+        dst.zero_()
+        pref = prefix_slots * d_aa
+        if dst.dim() == 1:
+            if pref > 0:
+                dst[:pref] = src[:pref]
+            for old_s, new_s in pocket_overlap:
+                o0 = pref + old_s * d_aa
+                n0 = pref + new_s * d_aa
+                dst[n0 : n0 + d_aa] = src[o0 : o0 + d_aa]
+            dst[-2:] = src[-2:]
+        else:
+            if pref > 0:
+                dst[:, :pref] = src[:, :pref]
+            for old_s, new_s in pocket_overlap:
+                o0 = pref + old_s * d_aa
+                n0 = pref + new_s * d_aa
+                dst[:, n0 : n0 + d_aa] = src[:, o0 : o0 + d_aa]
+            dst[:, -2:] = src[:, -2:]
+
     for name, value in previous.state_dict().items():
-        if pocket_scheme_upgraded and name.startswith("imgt_pocket_cross.direct_mlp."):
-            # Re-init direct_mlp cleanly (final layer is zero-init -> exact 0.0 step-0 shift).
+        if (
+            pocket_scheme_upgraded
+            and not pocket_scheme_superset
+            and name.startswith("imgt_pocket_cross.direct_mlp.")
+        ):
+            # Re-init direct_mlp cleanly for non-superset legacy58 -> union46 migration.
             continue
         if name not in current:
             if (
@@ -2429,16 +2485,31 @@ def initialize_from_checkpoint(
             elif (
                 allow_interaction_expansion
                 and pocket_scheme_upgraded
-                and name.startswith("direct_pocket_bilinear.by_class.")
-                and (name.endswith(".mhc_v") or name.endswith(".mhc_bias"))
+                and name.startswith(dpb_prefixes)
+                and (
+                    name.endswith(".mhc_v")
+                    or name.endswith(".mhc_bias")
+                    or name.endswith(".shared_mhc_v")
+                    or name.endswith(".shared_mhc_bias")
+                )
             ):
+                # Keep random init on newly added `by_class.*.mhc_v` slots so bilinear
+                # readouts receive O(1) step-1 gradients (no 0*0 saddle point), while
+                # zeroing `mhc_bias`/`shared_mhc_v`/`shared_mhc_bias` guarantees exact 0.0
+                # step-0 output shift because readout weights on new slots are zero-init.
+                if not name.endswith(".mhc_v") or name.endswith(".shared_mhc_v"):
+                    current[name].zero_()
                 for old_s, new_s in pocket_overlap:
                     current[name][new_s] = value[old_s]
             elif (
                 allow_interaction_expansion
                 and pocket_scheme_upgraded
-                and name.startswith("direct_pocket_bilinear.by_class.")
-                and (name.endswith(".linear_energy.weight") or name.endswith(".mlp.0.weight"))
+                and name.startswith(dpb_prefixes)
+                and (
+                    name.endswith(".linear_energy.weight")
+                    or name.endswith(".shared_linear_energy.weight")
+                    or name.endswith(".mlp.0.weight")
+                )
             ):
                 current[name].zero_()
                 for p in range(9):
@@ -2449,6 +2520,30 @@ def initialize_from_checkpoint(
                 current[name][:, -3:] = value[:, -3:]
             elif (
                 allow_interaction_expansion
+                and pocket_scheme_upgraded
+                and name.startswith(dpb_prefixes)
+                and (
+                    name.endswith(".len_linear.weight") or name.endswith(".len_cont_linear.weight")
+                )
+            ):
+                current[name].zero_()
+                for old_s, new_s in pocket_overlap:
+                    current[name][:, new_s] = value[:, old_s]
+            elif (
+                allow_interaction_expansion
+                and pocket_scheme_upgraded
+                and pocket_scheme_superset
+                and any(
+                    name.startswith(pfx) and name[len(pfx) :] in ("0.weight", "0.bias", "1.weight")
+                    for pfx, _, _ in ln_pocket_mlp_specs
+                )
+            ):
+                for pfx, pref_slots, d_aa in ln_pocket_mlp_specs:
+                    if name.startswith(pfx):
+                        _migrate_ln_pocket_tensor(current[name], value, pref_slots, d_aa)
+                        break
+            elif (
+                allow_interaction_expansion
                 and assay_head_upgraded
                 and name == "assay_layer.decoder.0.weight"
             ):
@@ -2457,9 +2552,9 @@ def initialize_from_checkpoint(
                 current[name] = value[:, : current[name].shape[1]].clone()
             else:
                 raise ValueError(f"incompatible pretrained module: {name}")
-        elif name == "apm_state.discrete_mono_sign":
-            # Deterministic structural sign mask from current apc_columns(); never overwrite with
-            # older checkpoints that predated intervention-column sign entries.
+        elif name in ("apm_state.discrete_mono_sign", "apm_state.tpm_mono_mask"):
+            # Deterministic structural sign/mask buffers from current config & apc_columns();
+            # never overwrite with older checkpoints (e.g. pre-repertoire-editor exemption).
             pass
         else:
             current[name] = value
@@ -2781,8 +2876,13 @@ def initialize_from_checkpoint(
         elif (
             allow_interaction_expansion
             and pocket_scheme_upgraded
-            and name.startswith("direct_pocket_bilinear.by_class.")
-            and (name.endswith(".mhc_v") or name.endswith(".mhc_bias"))
+            and name.startswith(dpb_prefixes)
+            and (
+                name.endswith(".mhc_v")
+                or name.endswith(".mhc_bias")
+                or name.endswith(".shared_mhc_v")
+                or name.endswith(".shared_mhc_bias")
+            )
             and old_mask.shape != model.trained_elements[name].shape
         ):
             model.trained_elements[name] = model.trained_elements[name].to(model.device)
@@ -2792,8 +2892,12 @@ def initialize_from_checkpoint(
         elif (
             allow_interaction_expansion
             and pocket_scheme_upgraded
-            and name.startswith("direct_pocket_bilinear.by_class.")
-            and (name.endswith(".linear_energy.weight") or name.endswith(".mlp.0.weight"))
+            and name.startswith(dpb_prefixes)
+            and (
+                name.endswith(".linear_energy.weight")
+                or name.endswith(".shared_linear_energy.weight")
+                or name.endswith(".mlp.0.weight")
+            )
             and old_mask.shape != model.trained_elements[name].shape
         ):
             model.trained_elements[name] = model.trained_elements[name].to(model.device)
@@ -2804,6 +2908,34 @@ def initialize_from_checkpoint(
                         :, p * old_n_pockets + old_s
                     ]
             model.trained_elements[name][:, -3:] = old_mask[:, -3:]
+        elif (
+            allow_interaction_expansion
+            and pocket_scheme_upgraded
+            and name.startswith(dpb_prefixes)
+            and (name.endswith(".len_linear.weight") or name.endswith(".len_cont_linear.weight"))
+            and old_mask.shape != model.trained_elements[name].shape
+        ):
+            model.trained_elements[name] = model.trained_elements[name].to(model.device)
+            model.trained_elements[name].zero_()
+            for old_s, new_s in pocket_overlap:
+                model.trained_elements[name][:, new_s] = old_mask[:, old_s]
+        elif (
+            allow_interaction_expansion
+            and pocket_scheme_upgraded
+            and pocket_scheme_superset
+            and old_mask.shape != model.trained_elements[name].shape
+            and any(
+                name.startswith(pfx) and name[len(pfx) :] in ("0.weight", "0.bias", "1.weight")
+                for pfx, _, _ in ln_pocket_mlp_specs
+            )
+        ):
+            model.trained_elements[name] = model.trained_elements[name].to(model.device)
+            for pfx, pref_slots, d_aa in ln_pocket_mlp_specs:
+                if name.startswith(pfx):
+                    _migrate_ln_pocket_tensor(
+                        model.trained_elements[name], old_mask, pref_slots, d_aa
+                    )
+                    break
         elif (
             allow_interaction_expansion
             and assay_head_upgraded

@@ -479,6 +479,13 @@ class PrestoConfig:
     apc_expressive_asinh: bool = False
     # DiT AdaLN-Zero + SwiGLU peptide-MHC x APC conditioning (Wave 3, zero-init at WT & step 0).
     apc_adaln_swiglu: bool = False
+    # Unconstrained continuous Fourier/log-length residual encoders (Wave 4, zero-init at step 0;
+    # replaces 14+mer pocket bucket cap & 21-mer RBF ceiling across 5..50+mer peptides).
+    continuous_length_encoder: bool = False
+    # Bypass intracellular proteasome/TAP/ERAP processing gate on exogenous/cell-free loading
+    # (`delivery in ("peptide", "preformed_pmhc")`, e.g. Morozov TAPBPR loading & T2 pulsing)
+    # while keeping intrinsic binding, stability, and chaperone editing active.
+    exogenous_loading_bypass: bool = False
     # Output-side APM state bottleneck (0 = off; omitted from to_dict, contracts unchanged).
     state_bottleneck: int = 0
     state_mode: str = "structured"
@@ -1035,6 +1042,10 @@ class PrestoConfig:
             del data["apc_expressive_asinh"]
         if not self.apc_adaln_swiglu:
             del data["apc_adaln_swiglu"]
+        if not self.continuous_length_encoder:
+            del data["continuous_length_encoder"]
+        if not self.exogenous_loading_bypass:
+            del data["exogenous_loading_bypass"]
         if self.candidate_junction_mode == "masked":
             del data["candidate_junction_mode"]
             del data["candidate_junction_temp"]
@@ -1458,6 +1469,7 @@ class Presto(nn.Module):
                             dropout=config.dropout,
                             pocket_slot_scheme=config.imgt_pocket_slot_scheme,
                             shared_factor=True,
+                            continuous_length_encoder=config.continuous_length_encoder,
                         )
                 self.elution_binding_linear = nn.Parameter(torch.full((2,), 0.54132485))
                 self.elution_binding_sat_gain = nn.Parameter(torch.zeros(2))
@@ -1626,6 +1638,7 @@ class Presto(nn.Module):
                         dropout=config.dropout,
                         pocket_slot_scheme=config.imgt_pocket_slot_scheme,
                         shared_factor=config.direct_pocket_bilinear_shared,
+                        continuous_length_encoder=config.continuous_length_encoder,
                     )
             if (
                 config.class_conditioned_assay_offset
@@ -1653,6 +1666,7 @@ class Presto(nn.Module):
                         dropout=config.dropout,
                         pocket_slot_scheme=config.imgt_pocket_slot_scheme,
                         shared_factor=True,
+                        continuous_length_encoder=config.continuous_length_encoder,
                     )
             self.stability_dg_coupling = nn.ParameterDict(
                 {cls: nn.Parameter(torch.zeros(())) for cls in config.mhc_classes}
@@ -4102,6 +4116,7 @@ class Presto(nn.Module):
         elution_direct_res: torch.Tensor | None = None,
         precomputed_stability: torch.Tensor | None = None,
         precomputed_pmhc_res: torch.Tensor | None = None,
+        exogenous_loading: bool = False,
     ):
         """Elution logit with binding/stability entering only via their own scores.
 
@@ -4129,7 +4144,15 @@ class Presto(nn.Module):
             binding = -lin_w * pooled + sat_g * torch.sigmoid(-sat_s * (pooled - sat_c))
         else:
             binding = -self.elution_affinity_weight * pooled
-        if self.config.elution_transmission_gating:
+        if exogenous_loading:
+            zero_proc = binding.new_zeros(())
+            total = binding
+            terms = (
+                {"binding": binding, "processing": zero_proc, "gated_processing": zero_proc}
+                if self.config.elution_transmission_gating
+                else {"binding": binding, "processing": zero_proc}
+            )
+        elif self.config.elution_transmission_gating:
             cls_idx = 0 if (mhc_class or "I") == "I" else 1
             proc_scale = nn.functional.softplus(self.elution_proc_gate_scale[cls_idx])
             if self.config.elution_proc_gate_max_scale is not None:
@@ -4914,6 +4937,10 @@ class Presto(nn.Module):
                     if self.elution_stability
                     else None
                 )
+                exo_loading = bool(
+                    self.config.exogenous_loading_bypass
+                    and row.context.delivery in ("peptide", "preformed_pmhc")
+                )
                 scores, value, attention, terms = self._staged_elution(
                     hidden,
                     class_processing,
@@ -4923,6 +4950,7 @@ class Presto(nn.Module):
                     elution_direct_res=elut_direct_res,
                     precomputed_stability=staged_stab,
                     precomputed_pmhc_res=pre_elut_pmhc_res,
+                    exogenous_loading=exo_loading,
                 )
                 if self.config.elution_mhc_abundance:
                     ab_g_key = (mhc.groove1, mhc.groove2)
@@ -5128,6 +5156,10 @@ class Presto(nn.Module):
                                             mhc, register_candidates, mhc_class, hidden.device
                                         )
                                     )
+                                    nf_exo_loading = bool(
+                                        self.config.exogenous_loading_bypass
+                                        and row.context.delivery in ("peptide", "preformed_pmhc")
+                                    )
                                     _, nf_val, _, _ = self._staged_elution(
                                         hidden,
                                         nf_cp,
@@ -5141,6 +5173,7 @@ class Presto(nn.Module):
                                             if pre_elut_pmhc_res is not None
                                             else None
                                         ),
+                                        exogenous_loading=nf_exo_loading,
                                     )
                                     if self.config.elution_mhc_abundance:
                                         ab_g_key = (mhc.groove1, mhc.groove2)
@@ -6870,6 +6903,14 @@ class Presto(nn.Module):
             else:
                 binding_b = -self.elution_affinity_weight * pooled_aff
 
+            exo_mask_b = None
+            if self.config.exogenous_loading_bypass:
+                exo_flags = [
+                    0.0 if valid[ci][1].context.delivery in ("peptide", "preformed_pmhc") else 1.0
+                    for ci in c_idxs
+                ]
+                if any(f == 0.0 for f in exo_flags):
+                    exo_mask_b = binding_b.new_tensor(exo_flags)
             gated_proc_b = None
             if self.config.elution_transmission_gating:
                 proc_scale = nn.functional.softplus(self.elution_proc_gate_scale[cls_idx])
@@ -6880,8 +6921,13 @@ class Presto(nn.Module):
                 gated_proc_b = proc_scale * nn.functional.logsigmoid(
                     proc_b + self.elution_proc_gate_bias[cls_idx]
                 )
+                if exo_mask_b is not None:
+                    gated_proc_b = gated_proc_b * exo_mask_b
+                    proc_b = proc_b * exo_mask_b
                 total_b = binding_b + gated_proc_b
             else:
+                if exo_mask_b is not None:
+                    proc_b = proc_b * exo_mask_b
                 total_b = binding_b + proc_b
 
             pmhc_res_b = None
