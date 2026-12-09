@@ -291,6 +291,189 @@ ARM_PRESETS: dict[str, dict[str, Any]] = {
             "on hard 1:999 false-positive elution tail"
         ),
     },
+    "W2A_legacy_otfnorm_asinh": {
+        "seed": 42,
+        "unified_pocket_bilinear": False,
+        "unified_pocket_elution_grad_scale": 0.25,
+        "pmhc_biophysics_core": False,
+        "pmhc_biophysics_soft_coop": False,
+        "apc_expressive_asinh": True,
+        "learning_rate": 6e-5,
+        "new_module_lr_scale": 4.0,
+        "ema_decay": 0.995,
+        "elution_neg_focal_gamma": 1.50,
+        "decoy_loss_weight": 2.0 / 13.0,
+        "decoy_weight_schedule": "cosine_decay",
+        "decoy_min_weight": 0.06,
+        "causal_cross_endpoint_negatives": {
+            "enable_quant_nonbinder": True,
+            "quant_min_nm": 20000.0,
+            "quant_elution_weight": 0.25,
+            "quant_tcell_weight": 0.20,
+            "enable_qual_nonbinder": False,
+            "enable_unstable_half_life": True,
+            "unstable_max_min": 5.0,
+            "unstable_elution_weight": 0.15,
+            "unstable_tcell_weight": 0.15,
+            "max_emitted_per_step": 96,
+            "schedule": "cosine_decay",
+            "min_weight_scale": 0.25,
+        },
+        "include_quant_apc": True,
+        "quant_per_step": 16,
+        "quant_weight": 0.35,
+        "quant_rank_weight": 0.15,
+        "bio_prior_anchor_weight": 0.05,
+        "description": (
+            "Wave 2A: Proven v4.9 separate pocket bilinears + decoupled kinetics + "
+            "asinh APC/proofreading + 40x/10x gate LR + OTF cosine decay + EMA(0.995) + quant APC"
+        ),
+    },
+    "W2B_legacy_per_endpoint_asinh": {
+        "seed": 42,
+        "unified_pocket_bilinear": False,
+        "unified_pocket_elution_grad_scale": 0.25,
+        "pmhc_biophysics_core": False,
+        "pmhc_biophysics_soft_coop": False,
+        "apc_expressive_asinh": True,
+        "learning_rate": 6e-5,
+        "new_module_lr_scale": 4.0,
+        "ema_decay": 0.995,
+        "elution_neg_focal_gamma": 1.50,
+        "decoy_loss_weight": 0.25,
+        "decoy_weight_schedule": "cosine_decay",
+        "decoy_min_weight": 0.10,
+        "loss_normalization": "per_endpoint",
+        "endpoint_loss_weights": {
+            "elution_observation": 4.0,
+            "ic50": 1.5,
+            "kd": 1.0,
+            "ec50": 0.8,
+            "kd_via_ic50": 0.8,
+            "kd_via_ec50": 0.6,
+            "qualitative_binding": 0.6,
+            "half_life": 1.5,
+            "koff": 0.5,
+            "kon": 0.5,
+            "td50": 0.5,
+            "tcell_response": 1.2,
+        },
+        "causal_cross_endpoint_negatives": {
+            "enable_quant_nonbinder": True,
+            "quant_min_nm": 20000.0,
+            "quant_elution_weight": 0.25,
+            "quant_tcell_weight": 0.20,
+            "enable_qual_nonbinder": False,
+            "enable_unstable_half_life": True,
+            "unstable_max_min": 5.0,
+            "unstable_elution_weight": 0.15,
+            "unstable_tcell_weight": 0.15,
+            "max_emitted_per_step": 96,
+            "schedule": "cosine_decay",
+            "min_weight_scale": 0.25,
+        },
+        "include_quant_apc": True,
+        "quant_per_step": 16,
+        "quant_weight": 0.35,
+        "quant_rank_weight": 0.15,
+        "bio_prior_anchor_weight": 0.05,
+        "description": (
+            "Wave 2B: W2A + true multi-modal per_endpoint loss balancing "
+            "(guaranteed gradient share for IC50, half_life, kinetics, T-cell, elution)"
+        ),
+    },
+    "W2C_legacy_focal25_asinh": {
+        "seed": 42,
+        "unified_pocket_bilinear": False,
+        "unified_pocket_elution_grad_scale": 0.25,
+        "pmhc_biophysics_core": False,
+        "pmhc_biophysics_soft_coop": False,
+        "apc_expressive_asinh": True,
+        "learning_rate": 6e-5,
+        "new_module_lr_scale": 4.0,
+        "ema_decay": 0.995,
+        "elution_neg_focal_gamma": 2.50,
+        "decoy_loss_weight": 2.0 / 13.0,
+        "decoy_weight_schedule": "cosine_decay",
+        "decoy_min_weight": 0.06,
+        "causal_cross_endpoint_negatives": {
+            "enable_quant_nonbinder": True,
+            "quant_min_nm": 20000.0,
+            "quant_elution_weight": 0.25,
+            "quant_tcell_weight": 0.20,
+            "enable_qual_nonbinder": False,
+            "enable_unstable_half_life": True,
+            "unstable_max_min": 5.0,
+            "unstable_elution_weight": 0.15,
+            "unstable_tcell_weight": 0.15,
+            "max_emitted_per_step": 96,
+            "schedule": "cosine_decay",
+            "min_weight_scale": 0.25,
+        },
+        "include_quant_apc": True,
+        "quant_per_step": 16,
+        "quant_weight": 0.35,
+        "quant_rank_weight": 0.15,
+        "bio_prior_anchor_weight": 0.05,
+        "description": (
+            "Wave 2C: W2A + hard-negative focal gamma=2.50 targeting 1:999 false-positive tail"
+        ),
+    },
+    "W2D_v5fix_per_endpoint_asinh": {
+        "seed": 42,
+        "unified_pocket_bilinear": True,
+        "unified_pocket_class_residual": True,
+        "unified_pocket_elution_grad_scale": 0.50,
+        "pmhc_biophysics_core": True,
+        "pmhc_biophysics_soft_coop": True,
+        "pmhc_biophysics_mlp_koff": True,
+        "apc_expressive_asinh": True,
+        "learning_rate": 6e-5,
+        "new_module_lr_scale": 4.0,
+        "ema_decay": 0.995,
+        "elution_neg_focal_gamma": 1.50,
+        "decoy_loss_weight": 0.25,
+        "decoy_weight_schedule": "cosine_decay",
+        "decoy_min_weight": 0.10,
+        "loss_normalization": "per_endpoint",
+        "endpoint_loss_weights": {
+            "elution_observation": 4.0,
+            "ic50": 1.5,
+            "kd": 1.0,
+            "ec50": 0.8,
+            "kd_via_ic50": 0.8,
+            "kd_via_ec50": 0.6,
+            "qualitative_binding": 0.6,
+            "half_life": 1.5,
+            "koff": 0.5,
+            "kon": 0.5,
+            "td50": 0.5,
+            "tcell_response": 1.2,
+        },
+        "causal_cross_endpoint_negatives": {
+            "enable_quant_nonbinder": True,
+            "quant_min_nm": 20000.0,
+            "quant_elution_weight": 0.25,
+            "quant_tcell_weight": 0.20,
+            "enable_qual_nonbinder": False,
+            "enable_unstable_half_life": True,
+            "unstable_max_min": 5.0,
+            "unstable_elution_weight": 0.15,
+            "unstable_tcell_weight": 0.15,
+            "max_emitted_per_step": 96,
+            "schedule": "cosine_decay",
+            "min_weight_scale": 0.25,
+        },
+        "include_quant_apc": True,
+        "quant_per_step": 16,
+        "quant_weight": 0.35,
+        "quant_rank_weight": 0.15,
+        "bio_prior_anchor_weight": 0.05,
+        "description": (
+            "Wave 2D: Fixed v5.0 UnifiedPocketBilinear (class AA residual + 0.50 elut grad) + "
+            "PMHCBiophysicsCore (soft_coop) matched head-to-head against W2B per_endpoint"
+        ),
+    },
 }
 
 _REPO_EXCLUDES = (
@@ -750,6 +933,7 @@ def run_v50_phase12_suite(
             assay_head_mode="monotone_calibrated",
             unified_pocket_bilinear=bool(preset["unified_pocket_bilinear"]),
             unified_pocket_elution_grad_scale=float(preset["unified_pocket_elution_grad_scale"]),
+            unified_pocket_class_residual=bool(preset.get("unified_pocket_class_residual", False)),
             pmhc_biophysics_core=bool(preset["pmhc_biophysics_core"]),
             pmhc_biophysics_soft_coop=bool(preset["pmhc_biophysics_soft_coop"]),
             pmhc_biophysics_mlp_koff=bool(preset.get("pmhc_biophysics_mlp_koff", False)),
@@ -891,6 +1075,18 @@ def run_v50_phase12_suite(
         )
         manifest["training"]["stratum_weights"] = stratum_weights
         index.manifest["training"]["stratum_weights"] = stratum_weights
+        if preset.get("loss_normalization") is not None:
+            manifest["training"]["loss_normalization"] = str(preset["loss_normalization"])
+            index.manifest["training"]["loss_normalization"] = str(preset["loss_normalization"])
+        if preset.get("endpoint_loss_weights"):
+            active_eps = set(manifest["model"].get("endpoints") or ())
+            ep_w = {
+                k: float(v)
+                for k, v in dict(preset["endpoint_loss_weights"]).items()
+                if k in active_eps
+            }
+            manifest["training"]["endpoint_loss_weights"] = ep_w
+            index.manifest["training"]["endpoint_loss_weights"] = ep_w
         manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         index.manifest_sha256 = file_sha256(manifest_path)
         print(
@@ -1551,6 +1747,52 @@ def run_v50_phase12_suite(
         t_eval = time.monotonic()
         model, scales, _payload = load_checkpoint(ckpt_src, device=device)
         n_params = sum(p.numel() for p in model.parameters())
+        # Module-group weight-movement audit (||w_final - w_init|| / (||w_init|| + 1e-6))
+        grad_flow_audit: dict[str, dict[str, float]] = {}
+        try:
+            init_ckpt = raw_out / "initial.pt"
+            if init_ckpt.is_file():
+                init_sd = torch.load(init_ckpt, map_location="cpu", weights_only=True).get(
+                    "state_dict", {}
+                )
+                groups_def = (
+                    ("encoder", lambda n: n.startswith("encoder.")),
+                    ("interaction_self_attn", lambda n: "interaction_self_attn" in n),
+                    ("scalar_gates", lambda n: n.endswith("_self_gate") or "yield_theta" in n or "hla_locus_gain" in n),
+                    ("pocket_bilinear", lambda n: "pocket_bilinear" in n),
+                    ("assay_layer", lambda n: n.startswith("assay_layer.")),
+                    ("biophysics_core", lambda n: n.startswith("biophysics_core.")),
+                    ("elution_shared", lambda n: n.startswith("elution_shared.") and "yield_theta" not in n and "hla_locus_gain" not in n),
+                    ("apm_state", lambda n: n.startswith("apm_state.")),
+                    ("heads_half_life", lambda n: n.startswith("heads.half_life.")),
+                    ("tcell", lambda n: "tcell" in n),
+                )
+                for gname, pred_fn in groups_def:
+                    sq_d, sq_0, n_el = 0.0, 0.0, 0
+                    for pname, p in model.named_parameters():
+                        if pred_fn(pname) and pname in init_sd and init_sd[pname].shape == p.shape:
+                            p_cur = p.detach().float().cpu()
+                            p_0 = init_sd[pname].float()
+                            sq_d += float((p_cur - p_0).square().sum().item())
+                            sq_0 += float(p_0.square().sum().item())
+                            n_el += int(p.numel())
+                    if n_el > 0:
+                        nd, n0 = math.sqrt(sq_d), math.sqrt(sq_0)
+                        grad_flow_audit[gname] = {
+                            "n_params": float(n_el),
+                            "delta_norm": round(nd, 4),
+                            "init_norm": round(n0, 4),
+                            "rel_update": round(nd / (n0 + 1e-6), 5),
+                        }
+                print(
+                    f"[grad-flow:{arm_name}] "
+                    + " | ".join(
+                        f"{k}={v['rel_update']:.4f}" for k, v in grad_flow_audit.items()
+                    ),
+                    flush=True,
+                )
+        except Exception as exc:  # noqa: BLE001
+            print(f"[grad-flow:{arm_name}] audit skipped: {exc}", flush=True)
         metrics, arrays = _eval_heldout(
             model,
             scales,
@@ -1559,6 +1801,8 @@ def run_v50_phase12_suite(
             include_tcell_and_priors=True,
             ckpt_path_for_ko_probes=ckpt_src,
         )
+        if grad_flow_audit:
+            metrics["grad_flow_audit"] = grad_flow_audit
         eval_seconds = round(time.monotonic() - t_eval, 1)
 
         final_snap = {
@@ -1655,16 +1899,45 @@ def main(
     warmup_steps: int = 150,
     eval_every_steps: int = 500,
     resume_skip_done: bool = True,
+    parallel: bool = False,
 ) -> None:
-    res = run_v50_phase12_suite.remote(
-        arms_csv=arms,
-        steps=steps,
-        batch_size=batch_size,
-        lr=lr,
-        warmup_steps=warmup_steps,
-        eval_every_steps=eval_every_steps,
-        resume_skip_done=resume_skip_done,
-    )
+    arm_list = [a.strip() for a in arms.split(",") if a.strip()]
+    if parallel and len(arm_list) > 1:
+        handles = [
+            (
+                arm_name,
+                run_v50_phase12_suite.spawn(
+                    arms_csv=arm_name,
+                    steps=steps,
+                    batch_size=batch_size,
+                    lr=lr,
+                    warmup_steps=warmup_steps,
+                    eval_every_steps=eval_every_steps,
+                    resume_skip_done=resume_skip_done,
+                ),
+            )
+            for arm_name in arm_list
+        ]
+        print(
+            f"[local] Spawned {len(handles)} parallel workers: {[a for a, _ in handles]}",
+            flush=True,
+        )
+        merged: dict[str, Any] = {}
+        for arm_name, handle in handles:
+            part = handle.get()
+            if isinstance(part, dict):
+                merged.update(part)
+        res: Any = merged
+    else:
+        res = run_v50_phase12_suite.remote(
+            arms_csv=arms,
+            steps=steps,
+            batch_size=batch_size,
+            lr=lr,
+            warmup_steps=warmup_steps,
+            eval_every_steps=eval_every_steps,
+            resume_skip_done=resume_skip_done,
+        )
     if isinstance(res, dict):
         exp_results_dir = Path("experiments") / EXP_NAME / "results"
         exp_results_dir.mkdir(parents=True, exist_ok=True)

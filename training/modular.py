@@ -2437,32 +2437,76 @@ def initialize_from_checkpoint(
                         if f"direct_pocket_bilinear.by_class.{c}.pep_u" in prev_sd
                     ]
 
-                    def _dpb_mean(suffix: str) -> torch.Tensor:
-                        parts = []
-                        s_key = f"direct_pocket_bilinear.shared_{suffix}"
-                        s_val = prev_sd.get(s_key)
+                    def _dpb_by_class(suffix: str) -> dict[str, torch.Tensor]:
+                        out_c: dict[str, torch.Tensor] = {}
+                        s_val = prev_sd.get(f"direct_pocket_bilinear.shared_{suffix}")
                         for c in classes_avail:
                             val = prev_sd[f"direct_pocket_bilinear.by_class.{c}.{suffix}"]
                             if s_val is not None:
                                 val = val + s_val
-                            parts.append(val)
+                            out_c[c] = val
+                        return out_c
+
+                    def _dpb_mean(suffix: str) -> torch.Tensor:
+                        parts = list(_dpb_by_class(suffix).values())
                         return sum(parts[1:], parts[0].clone()) / float(len(parts))
 
                     if classes_avail:
-                        for target_k, suffix in (
-                            ("unified_pocket_bilinear.shared_pep_u", "pep_u"),
-                            ("unified_pocket_bilinear.shared_mhc_v", "mhc_v"),
+                        has_cls_res = bool(
+                            getattr(model.unified_pocket_bilinear, "class_aa_residual", False)
+                        )
+                        for target_k, cls_k, suffix in (
+                            (
+                                "unified_pocket_bilinear.shared_pep_u",
+                                "unified_pocket_bilinear.cls_pep_u",
+                                "pep_u",
+                            ),
+                            (
+                                "unified_pocket_bilinear.shared_mhc_v",
+                                "unified_pocket_bilinear.cls_mhc_v",
+                                "mhc_v",
+                            ),
                         ):
+                            by_c = _dpb_by_class(suffix)
+                            mean_v = sum(list(by_c.values())[1:], next(iter(by_c.values())).clone())
+                            mean_v = mean_v / float(len(by_c))
                             dst = current[target_k].clone()
-                            dst[..., :r_old] = _dpb_mean(suffix).to(dtype=dst.dtype) * rank_scale
+                            dst[..., :r_old] = mean_v.to(dtype=dst.dtype) * rank_scale
                             if r_new > r_old:
                                 dst[..., r_old:] = dst[..., r_old:] * 0.05
                             current[target_k] = dst
-                        for target_k, suffix in (
-                            ("unified_pocket_bilinear.shared_pep_bias", "pep_bias"),
-                            ("unified_pocket_bilinear.shared_mhc_bias", "mhc_bias"),
+                            if has_cls_res and cls_k in current:
+                                cls_dst = torch.zeros_like(current[cls_k])
+                                for c_i, c_name in enumerate(("I", "II")):
+                                    if c_name in by_c:
+                                        cls_dst[c_i, ..., :r_old] = (by_c[c_name] - mean_v).to(
+                                            dtype=cls_dst.dtype
+                                        ) * rank_scale
+                                current[cls_k] = cls_dst
+                        for target_k, cls_k, suffix in (
+                            (
+                                "unified_pocket_bilinear.shared_pep_bias",
+                                "unified_pocket_bilinear.cls_pep_bias",
+                                "pep_bias",
+                            ),
+                            (
+                                "unified_pocket_bilinear.shared_mhc_bias",
+                                "unified_pocket_bilinear.cls_mhc_bias",
+                                "mhc_bias",
+                            ),
                         ):
-                            current[target_k] = _dpb_mean(suffix).to(dtype=current[target_k].dtype)
+                            by_c = _dpb_by_class(suffix)
+                            mean_v = sum(list(by_c.values())[1:], next(iter(by_c.values())).clone())
+                            mean_v = mean_v / float(len(by_c))
+                            current[target_k] = mean_v.to(dtype=current[target_k].dtype)
+                            if has_cls_res and cls_k in current:
+                                cls_dst = torch.zeros_like(current[cls_k])
+                                for c_i, c_name in enumerate(("I", "II")):
+                                    if c_name in by_c:
+                                        cls_dst[c_i] = (by_c[c_name] - mean_v).to(
+                                            dtype=cls_dst.dtype
+                                        )
+                                current[cls_k] = cls_dst
                         if "direct_pocket_bilinear.len_u" in prev_sd:
                             dst_lu = current["unified_pocket_bilinear.len_u"].clone()
                             dst_lu[..., :r_old] = (

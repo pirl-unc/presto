@@ -1079,6 +1079,7 @@ class UnifiedPocketBilinearBasis(nn.Module):
         dropout: float = 0.15,
         pocket_slot_scheme: str = POCKET_SLOT_SCHEME_UNION46,
         elution_basis_grad_scale: float = 0.25,
+        class_aa_residual: bool = False,
     ) -> None:
         super().__init__()
         self.mhc_classes = tuple(mhc_classes)
@@ -1086,6 +1087,7 @@ class UnifiedPocketBilinearBasis(nn.Module):
         self.d_hidden = int(d_hidden)
         self.pocket_slot_scheme = str(pocket_slot_scheme)
         self.elution_basis_grad_scale = float(elution_basis_grad_scale)
+        self.class_aa_residual = bool(class_aa_residual)
 
         pocket_idx = torch.tensor(
             canonical_pocket_slot_indices(self.pocket_slot_scheme), dtype=torch.long
@@ -1120,6 +1122,20 @@ class UnifiedPocketBilinearBasis(nn.Module):
         # Zero-init chain-topology modulation (0=separate chains MHC-II, 1=same chain MHC-I)
         self.topo_pep_u = nn.Parameter(torch.zeros(2, self.n_pep, self.d_rank))
         self.topo_mhc_v = nn.Parameter(torch.zeros(2, self.n_pocket_slots, self.d_rank))
+        if self.class_aa_residual:
+            # Zero-init per-class amino-acid residual factors (shared + delta_class): preserves
+            # Class-I (closed A-F groove) vs Class-II (open P1/P4/P6/P9 groove) pocket chemistry
+            # without colliding AA factors while keeping pan-class transfer in shared_pep_u/mhc_v.
+            self.cls_pep_u = nn.Parameter(
+                torch.zeros(2, self.n_pep, IMGT_AA_VOCAB_SIZE, self.d_rank)
+            )
+            self.cls_mhc_v = nn.Parameter(
+                torch.zeros(2, self.n_pocket_slots, IMGT_AA_VOCAB_SIZE, self.d_rank)
+            )
+            self.cls_pep_bias = nn.Parameter(torch.zeros(2, self.n_pep, IMGT_AA_VOCAB_SIZE))
+            self.cls_mhc_bias = nn.Parameter(
+                torch.zeros(2, self.n_pocket_slots, IMGT_AA_VOCAB_SIZE)
+            )
 
         # Shared allele x peptide-length preference (7 buckets: <=8, 9, 10, 11, 12, 13, 14+)
         self.len_u = nn.Parameter(torch.randn(2, 7, self.d_rank) * 0.1)
@@ -1173,11 +1189,18 @@ class UnifiedPocketBilinearBasis(nn.Module):
 
         pep_u = self.shared_pep_u + self.topo_pep_u[topo_id].unsqueeze(1)
         mhc_v = self.shared_mhc_v + self.topo_mhc_v[topo_id].unsqueeze(1)
+        pep_bias_tbl = self.shared_pep_bias
+        mhc_bias_tbl = self.shared_mhc_bias
+        if self.class_aa_residual:
+            pep_u = pep_u + self.cls_pep_u[cls_idx]
+            mhc_v = mhc_v + self.cls_mhc_v[cls_idx]
+            pep_bias_tbl = pep_bias_tbl + self.cls_pep_bias[cls_idx]
+            mhc_bias_tbl = mhc_bias_tbl + self.cls_mhc_bias[cls_idx]
 
         if length == 9:
             p_idx = self._p9_idx.expand(bsz, -1)
             u = pep_u[p_idx, core_aa_ids]
-            pb = self.shared_pep_bias[p_idx, core_aa_ids].sum(-1)
+            pb = pep_bias_tbl[p_idx, core_aa_ids].sum(-1)
         else:
             anchor_pos = [
                 0,
@@ -1192,7 +1215,7 @@ class UnifiedPocketBilinearBasis(nn.Module):
             anchor_ids = core_aa_ids[:, anchor_pos]
             a_slots = self._anchor_slots
             u_anch = pep_u[a_slots, anchor_ids]
-            pb_anch = self.shared_pep_bias[a_slots, anchor_ids]
+            pb_anch = pep_bias_tbl[a_slots, anchor_ids]
             if length >= 9:
                 mid_ids = core_aa_ids[:, 4 : length - 4]
             elif length == 8:
@@ -1200,7 +1223,7 @@ class UnifiedPocketBilinearBasis(nn.Module):
             else:
                 mid_ids = core_aa_ids
             u_mid = pep_u[4, mid_ids].mean(dim=1, keepdim=True)
-            pb_mid = self.shared_pep_bias[4, mid_ids].mean(dim=1)
+            pb_mid = pep_bias_tbl[4, mid_ids].mean(dim=1)
             u = torch.cat([u_anch[:, :4], u_mid, u_anch[:, 4:]], dim=1)
             pb = pb_anch.sum(-1) + pb_mid
 
@@ -1211,17 +1234,13 @@ class UnifiedPocketBilinearBasis(nn.Module):
             u_cnt = unique_pocket_ids.size(0)
             s_idx_u = self._s_idx.expand(u_cnt, -1)
             v_u = mhc_v[s_idx_u, unique_pocket_ids]
-            mb = (
-                self.shared_mhc_bias[s_idx_u, unique_pocket_ids]
-                .sum(-1)
-                .index_select(0, allele_indices)
-            )
+            mb = mhc_bias_tbl[s_idx_u, unique_pocket_ids].sum(-1).index_select(0, allele_indices)
             e_mat = torch.bmm(u, v_u.index_select(0, allele_indices).transpose(1, 2)) * inv_sqrt_r
         else:
             pocket_ids = pan_groove_ids.index_select(1, self.pocket_slot_idx)
             s_idx = self._s_idx.expand(bsz, -1)
             v = mhc_v[s_idx, pocket_ids]
-            mb = self.shared_mhc_bias[s_idx, pocket_ids].sum(-1)
+            mb = mhc_bias_tbl[s_idx, pocket_ids].sum(-1)
             e_mat = torch.bmm(u, v.transpose(1, 2)) * inv_sqrt_r
 
         flat = torch.cat([e_mat.reshape(bsz, -1), pfr.to(dtype=u.dtype)], dim=-1)

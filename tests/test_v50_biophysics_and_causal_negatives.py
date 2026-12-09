@@ -594,6 +594,36 @@ def test_v50_warm_start_transfers_decoder_and_pocket_bilinear_with_low_step0_sho
     for po, pn in zip(out_old, out_new, strict=True):
         assert float(pn.value) == pytest.approx(float(po.value), abs=1e-2)
 
+    # Warm-start with unified_pocket_class_residual=True preserves distinct Class I & II factors
+    torch.manual_seed(88)
+    mhc_ii = _sample_mhc("II")
+    with torch.no_grad():
+        legacy_m.direct_pocket_bilinear.by_class["II"].pep_u.normal_(0.0, 0.3)
+        legacy_m.direct_pocket_bilinear.by_class["II"].mhc_v.normal_(0.0, 0.3)
+        legacy_m.direct_pocket_bilinear.by_class["II"].pep_bias.normal_(0.0, 0.2)
+        legacy_m.direct_pocket_bilinear.by_class["II"].mhc_bias.normal_(0.0, 0.2)
+    ckpt_v4_cls = tmp_path / "legacy_b3_cls.pt"
+    save_checkpoint(ckpt_v4_cls, legacy_m, scales)
+    v5_cls_d = dict(v5_d)
+    v5_cls_d["unified_pocket_class_residual"] = True
+    v5_cls_m = Presto(PrestoConfig.from_dict(v5_cls_d))
+    initialize_from_checkpoint(v5_cls_m, ckpt_v4_cls, allow_interaction_expansion=True)
+    probe_both = [
+        Observation(
+            "ic1", "iedb", "ic50", "NLVPMVATV", (mhc_i,), value=100.0, unit="nM", split="train"
+        ),
+        Observation(
+            "ic2", "iedb", "ic50", "PKYVKQNTLKLAT", (mhc_ii,), value=500.0, unit="nM", split="train"
+        ),
+    ]
+    legacy_m.eval()
+    v5_cls_m.eval()
+    with torch.no_grad():
+        out_old2 = legacy_m(probe_both)
+        out_new2 = v5_cls_m(probe_both)
+    for po, pn in zip(out_old2, out_new2, strict=True):
+        assert float(pn.value) == pytest.approx(float(po.value), abs=1e-2)
+
 
 def test_negative_schedules_and_biological_apc_yield_priors():
     """Verify cosine decay schedules for causal/OTF negatives & biologically scoped APC priors."""

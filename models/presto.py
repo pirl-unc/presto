@@ -471,6 +471,7 @@ class PrestoConfig:
     # Presto v5.0 unified shared pocket basis & physics-coupled kinetic/thermodynamic core.
     unified_pocket_bilinear: bool = False
     unified_pocket_elution_grad_scale: float = 0.25
+    unified_pocket_class_residual: bool = False
     pmhc_biophysics_core: bool = False
     pmhc_biophysics_soft_coop: bool = False
     pmhc_biophysics_mlp_koff: bool = False
@@ -651,6 +652,7 @@ class PrestoConfig:
             "elution_stability_positive",
             "monotonic_discrete_apm_gate",
             "unified_pocket_bilinear",
+            "unified_pocket_class_residual",
             "pmhc_biophysics_core",
             "pmhc_biophysics_soft_coop",
             "pmhc_biophysics_mlp_koff",
@@ -1015,6 +1017,9 @@ class PrestoConfig:
         if not self.unified_pocket_bilinear:
             del data["unified_pocket_bilinear"]
             del data["unified_pocket_elution_grad_scale"]
+            del data["unified_pocket_class_residual"]
+        elif not self.unified_pocket_class_residual:
+            del data["unified_pocket_class_residual"]
         if not self.pmhc_biophysics_core:
             del data["pmhc_biophysics_core"]
             del data["pmhc_biophysics_soft_coop"]
@@ -1585,6 +1590,7 @@ class Presto(nn.Module):
                     dropout=config.dropout,
                     pocket_slot_scheme=config.imgt_pocket_slot_scheme,
                     elution_basis_grad_scale=config.unified_pocket_elution_grad_scale,
+                    class_aa_residual=config.unified_pocket_class_residual,
                 )
         if config.pmhc_biophysics_core and self.has_pmhc:
             with torch.random.fork_rng(devices=[]):
