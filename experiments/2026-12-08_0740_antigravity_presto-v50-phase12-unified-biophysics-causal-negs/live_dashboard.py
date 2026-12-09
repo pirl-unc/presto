@@ -33,6 +33,13 @@ ARMS = [
     "V2_warm_biophys_soft",
     "V3_warm_biophys_cneg",
     "V4_warm_biophys_qapc",
+    "W2A_legacy_otfnorm_asinh",
+    "W2B_legacy_per_endpoint_asinh",
+    "W2C_legacy_focal25_asinh",
+    "W2D_v5fix_per_endpoint_asinh",
+    "W3A_famo_adaln_swiglu",
+    "W3B_wmean_adaln_focal25",
+    "W3C_famo_adaln_longlen",
 ]
 
 ARM_COLORS = {
@@ -42,6 +49,13 @@ ARM_COLORS = {
     "V2_warm_biophys_soft": "#34d399",
     "V3_warm_biophys_cneg": "#fbbf24",
     "V4_warm_biophys_qapc": "#c084fc",
+    "W2A_legacy_otfnorm_asinh": "#22d3ee",
+    "W2B_legacy_per_endpoint_asinh": "#4ade80",
+    "W2C_legacy_focal25_asinh": "#fb923c",
+    "W2D_v5fix_per_endpoint_asinh": "#f472b6",
+    "W3A_famo_adaln_swiglu": "#a3e635",
+    "W3B_wmean_adaln_focal25": "#e879f9",
+    "W3C_famo_adaln_longlen": "#facc15",
 }
 
 SOTA_BASELINES = [

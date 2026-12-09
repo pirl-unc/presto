@@ -485,16 +485,17 @@ ARM_PRESETS: dict[str, dict[str, Any]] = {
         "learning_rate": 6e-5,
         "new_module_lr_scale": 4.0,
         "ema_decay": 0.995,
-        "elution_neg_focal_gamma": 1.50,
-        "decoy_loss_weight": 0.25,
+        "elution_neg_focal_gamma": 2.50,
+        "decoy_loss_weight": 0.35,
         "decoy_weight_schedule": "cosine_decay",
-        "decoy_min_weight": 0.10,
+        "decoy_min_weight": 0.15,
         "loss_normalization": "famo",
         "famo_options": {
+            "prior_weights": {"elution": 0.45, "affinity": 0.27, "stability": 0.16, "tcell": 0.12},
             "lr": 0.025,
             "gamma": 0.01,
             "min_weight": 0.08,
-            "max_weight": 0.55,
+            "max_weight": 0.58,
         },
         "causal_cross_endpoint_negatives": {
             "enable_quant_nonbinder": True,
@@ -516,11 +517,11 @@ ARM_PRESETS: dict[str, dict[str, Any]] = {
         "quant_rank_weight": 0.15,
         "bio_prior_anchor_weight": 0.05,
         "description": (
-            "Wave 3A: O(1) FAMO adaptive multi-modal loss balancing + DiT AdaLN-Zero SwiGLU "
-            "peptide-MHC x APC conditioning + expressive asinh + EMA(0.995)"
+            "Wave 3A: O(1) FAMO coarse-family adaptive balancing (with <4-row variance guard + "
+            "effective-weight denominator) + DiT AdaLN-Zero SwiGLU + focal=2.50 + asinh + EMA(0.995)"
         ),
     },
-    "W3B_famo_adaln_longlen": {
+    "W3B_wmean_adaln_focal25": {
         "seed": 42,
         "unified_pocket_bilinear": False,
         "unified_pocket_elution_grad_scale": 0.25,
@@ -531,10 +532,49 @@ ARM_PRESETS: dict[str, dict[str, Any]] = {
         "learning_rate": 6e-5,
         "new_module_lr_scale": 4.0,
         "ema_decay": 0.995,
-        "elution_neg_focal_gamma": 1.50,
-        "decoy_loss_weight": 0.25,
+        "elution_neg_focal_gamma": 2.50,
+        "decoy_loss_weight": 0.35,
         "decoy_weight_schedule": "cosine_decay",
-        "decoy_min_weight": 0.10,
+        "decoy_min_weight": 0.15,
+        "causal_cross_endpoint_negatives": {
+            "enable_quant_nonbinder": True,
+            "quant_min_nm": 20000.0,
+            "quant_elution_weight": 0.25,
+            "quant_tcell_weight": 0.20,
+            "enable_qual_nonbinder": False,
+            "enable_unstable_half_life": True,
+            "unstable_max_min": 5.0,
+            "unstable_elution_weight": 0.15,
+            "unstable_tcell_weight": 0.15,
+            "max_emitted_per_step": 96,
+            "schedule": "cosine_decay",
+            "min_weight_scale": 0.25,
+        },
+        "include_quant_apc": True,
+        "quant_per_step": 16,
+        "quant_weight": 0.35,
+        "quant_rank_weight": 0.15,
+        "bio_prior_anchor_weight": 0.05,
+        "description": (
+            "Wave 3B: Fixed true-weighted-mean obs_mean (sum(w*l)/sum(w), decoy 0.35->0.15) + "
+            "DiT AdaLN-Zero SwiGLU + focal=2.50 + asinh + EMA(0.995)"
+        ),
+    },
+    "W3C_famo_adaln_longlen": {
+        "seed": 42,
+        "unified_pocket_bilinear": False,
+        "unified_pocket_elution_grad_scale": 0.25,
+        "pmhc_biophysics_core": False,
+        "pmhc_biophysics_soft_coop": False,
+        "apc_expressive_asinh": True,
+        "apc_adaln_swiglu": True,
+        "learning_rate": 6e-5,
+        "new_module_lr_scale": 4.0,
+        "ema_decay": 0.995,
+        "elution_neg_focal_gamma": 2.50,
+        "decoy_loss_weight": 0.35,
+        "decoy_weight_schedule": "cosine_decay",
+        "decoy_min_weight": 0.15,
         "otf_extra": {
             "class1_long_lengths": list(range(16, 26)),
             "class1_long_fraction": 0.12,
@@ -544,10 +584,11 @@ ARM_PRESETS: dict[str, dict[str, Any]] = {
         },
         "loss_normalization": "famo",
         "famo_options": {
+            "prior_weights": {"elution": 0.45, "affinity": 0.27, "stability": 0.16, "tcell": 0.12},
             "lr": 0.025,
             "gamma": 0.01,
             "min_weight": 0.08,
-            "max_weight": 0.55,
+            "max_weight": 0.58,
         },
         "causal_cross_endpoint_negatives": {
             "enable_quant_nonbinder": True,
@@ -569,56 +610,8 @@ ARM_PRESETS: dict[str, dict[str, Any]] = {
         "quant_rank_weight": 0.15,
         "bio_prior_anchor_weight": 0.05,
         "description": (
-            "Wave 3B: W3A + full empirical Class I (8-25mer) & Class II (11-42mer) OTF decoy "
+            "Wave 3C: W3A + full empirical Class I (8-25mer) & Class II (11-42mer) OTF decoy "
             "length coverage for Morozov/TAP-free/ERAP-free broad-length repertoires"
-        ),
-    },
-    "W3C_v5fix_famo_adaln": {
-        "seed": 42,
-        "unified_pocket_bilinear": True,
-        "unified_pocket_class_residual": True,
-        "unified_pocket_elution_grad_scale": 0.50,
-        "pmhc_biophysics_core": True,
-        "pmhc_biophysics_soft_coop": True,
-        "pmhc_biophysics_mlp_koff": True,
-        "apc_expressive_asinh": True,
-        "apc_adaln_swiglu": True,
-        "learning_rate": 6e-5,
-        "new_module_lr_scale": 4.0,
-        "ema_decay": 0.995,
-        "elution_neg_focal_gamma": 1.50,
-        "decoy_loss_weight": 0.25,
-        "decoy_weight_schedule": "cosine_decay",
-        "decoy_min_weight": 0.10,
-        "loss_normalization": "famo",
-        "famo_options": {
-            "lr": 0.025,
-            "gamma": 0.01,
-            "min_weight": 0.08,
-            "max_weight": 0.55,
-        },
-        "causal_cross_endpoint_negatives": {
-            "enable_quant_nonbinder": True,
-            "quant_min_nm": 20000.0,
-            "quant_elution_weight": 0.25,
-            "quant_tcell_weight": 0.20,
-            "enable_qual_nonbinder": False,
-            "enable_unstable_half_life": True,
-            "unstable_max_min": 5.0,
-            "unstable_elution_weight": 0.15,
-            "unstable_tcell_weight": 0.15,
-            "max_emitted_per_step": 96,
-            "schedule": "cosine_decay",
-            "min_weight_scale": 0.25,
-        },
-        "include_quant_apc": True,
-        "quant_per_step": 16,
-        "quant_weight": 0.35,
-        "quant_rank_weight": 0.15,
-        "bio_prior_anchor_weight": 0.05,
-        "description": (
-            "Wave 3C: Fixed v5.0 UnifiedPocketBilinear + PMHCBiophysicsCore + FAMO + "
-            "DiT AdaLN-Zero SwiGLU + expressive asinh"
         ),
     },
 }
