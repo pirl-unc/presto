@@ -40,6 +40,9 @@ ARMS = [
     "W3A_famo_adaln_swiglu",
     "W3B_wmean_adaln_focal25",
     "W3C_famo_adaln_longlen",
+    "W4A_famo_contlen_emplen",
+    "W4B_famo_contlen_union58",
+    "W4C_wmean_focal25_union58",
 ]
 
 ARM_COLORS = {
@@ -56,6 +59,9 @@ ARM_COLORS = {
     "W3A_famo_adaln_swiglu": "#a3e635",
     "W3B_wmean_adaln_focal25": "#e879f9",
     "W3C_famo_adaln_longlen": "#facc15",
+    "W4A_famo_contlen_emplen": "#2dd4bf",
+    "W4B_famo_contlen_union58": "#60a5fa",
+    "W4C_wmean_focal25_union58": "#fb7185",
 }
 
 SOTA_BASELINES = [

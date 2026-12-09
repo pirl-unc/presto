@@ -614,6 +614,173 @@ ARM_PRESETS: dict[str, dict[str, Any]] = {
             "length coverage for Morozov/TAP-free/ERAP-free broad-length repertoires"
         ),
     },
+    "W4A_famo_contlen_emplen": {
+        "seed": 42,
+        "unified_pocket_bilinear": False,
+        "unified_pocket_elution_grad_scale": 0.25,
+        "pmhc_biophysics_core": False,
+        "pmhc_biophysics_soft_coop": False,
+        "apc_expressive_asinh": True,
+        "apc_adaln_swiglu": True,
+        "continuous_length_encoder": True,
+        "exogenous_loading_bypass": True,
+        "imgt_pocket_slot_scheme": "mhcseqs_union46",
+        "learning_rate": 6e-5,
+        "new_module_lr_scale": 4.0,
+        "ema_decay": 0.995,
+        "elution_neg_focal_gamma": 2.50,
+        "decoy_loss_weight": 0.50,
+        "decoy_weight_schedule": "cosine_decay",
+        "decoy_min_weight": 0.35,
+        "otf_extra": {
+            "empirical_length_range": True,
+            "empirical_min_count": 5,
+            "class1_long_fraction": 0.0,
+            "class1_parent_length_fraction": 0.35,
+            "class2_core_fraction": 0.0,
+            "class2_parent_length_fraction": 0.35,
+        },
+        "loss_normalization": "famo",
+        "famo_options": {
+            "prior_weights": {"elution": 0.50, "affinity": 0.25, "stability": 0.15, "tcell": 0.10},
+            "lr": 0.10,
+            "gamma": 0.005,
+            "min_weight": 0.08,
+            "max_weight": 0.62,
+        },
+        "causal_cross_endpoint_negatives": {
+            "enable_quant_nonbinder": True,
+            "quant_min_nm": 20000.0,
+            "quant_elution_weight": 0.25,
+            "quant_tcell_weight": 0.20,
+            "enable_qual_nonbinder": False,
+            "enable_unstable_half_life": True,
+            "unstable_max_min": 5.0,
+            "unstable_elution_weight": 0.15,
+            "unstable_tcell_weight": 0.15,
+            "max_emitted_per_step": 96,
+            "schedule": "cosine_decay",
+            "min_weight_scale": 0.25,
+        },
+        "include_quant_apc": True,
+        "quant_per_step": 16,
+        "quant_weight": 0.35,
+        "quant_rank_weight": 0.15,
+        "bio_prior_anchor_weight": 0.05,
+        "description": (
+            "Wave 4A: FAMO(lr=0.10) + AdaLN-SwiGLU + ERAP1/2/TAPBPL monotonic-gate exemption + "
+            "TEIPP TAP1/2 guard + exogenous loading bypass + continuous Fourier/log-length "
+            "encoders + empirical data-driven OTF decoy lengths (union46)"
+        ),
+    },
+    "W4B_famo_contlen_union58": {
+        "seed": 42,
+        "unified_pocket_bilinear": False,
+        "unified_pocket_elution_grad_scale": 0.25,
+        "pmhc_biophysics_core": False,
+        "pmhc_biophysics_soft_coop": False,
+        "apc_expressive_asinh": True,
+        "apc_adaln_swiglu": True,
+        "continuous_length_encoder": True,
+        "exogenous_loading_bypass": True,
+        "imgt_pocket_slot_scheme": "mhcseqs_union58",
+        "learning_rate": 6e-5,
+        "new_module_lr_scale": 4.0,
+        "ema_decay": 0.995,
+        "elution_neg_focal_gamma": 2.50,
+        "decoy_loss_weight": 0.50,
+        "decoy_weight_schedule": "cosine_decay",
+        "decoy_min_weight": 0.35,
+        "otf_extra": {
+            "empirical_length_range": True,
+            "empirical_min_count": 5,
+            "class1_long_fraction": 0.0,
+            "class1_parent_length_fraction": 0.35,
+            "class2_core_fraction": 0.0,
+            "class2_parent_length_fraction": 0.35,
+        },
+        "loss_normalization": "famo",
+        "famo_options": {
+            "prior_weights": {"elution": 0.50, "affinity": 0.25, "stability": 0.15, "tcell": 0.10},
+            "lr": 0.10,
+            "gamma": 0.005,
+            "min_weight": 0.08,
+            "max_weight": 0.62,
+        },
+        "causal_cross_endpoint_negatives": {
+            "enable_quant_nonbinder": True,
+            "quant_min_nm": 20000.0,
+            "quant_elution_weight": 0.25,
+            "quant_tcell_weight": 0.20,
+            "enable_qual_nonbinder": False,
+            "enable_unstable_half_life": True,
+            "unstable_max_min": 5.0,
+            "unstable_elution_weight": 0.15,
+            "unstable_tcell_weight": 0.15,
+            "max_emitted_per_step": 96,
+            "schedule": "cosine_decay",
+            "min_weight_scale": 0.25,
+        },
+        "include_quant_apc": True,
+        "quant_per_step": 16,
+        "quant_weight": 0.35,
+        "quant_rank_weight": 0.15,
+        "bio_prior_anchor_weight": 0.05,
+        "description": (
+            "Wave 4B: W4A + lossless mhcseqs_union58 pocket expansion (+5 MHCflurry 2.5.38 "
+            "Class I slots -> 39/39 full coverage + 7 polymorphic Class II P1/P9/flank slots)"
+        ),
+    },
+    "W4C_wmean_focal25_union58": {
+        "seed": 42,
+        "unified_pocket_bilinear": False,
+        "unified_pocket_elution_grad_scale": 0.25,
+        "pmhc_biophysics_core": False,
+        "pmhc_biophysics_soft_coop": False,
+        "apc_expressive_asinh": True,
+        "apc_adaln_swiglu": True,
+        "continuous_length_encoder": True,
+        "exogenous_loading_bypass": True,
+        "imgt_pocket_slot_scheme": "mhcseqs_union58",
+        "learning_rate": 6e-5,
+        "new_module_lr_scale": 4.0,
+        "ema_decay": 0.995,
+        "elution_neg_focal_gamma": 2.50,
+        "decoy_loss_weight": 0.50,
+        "decoy_weight_schedule": "cosine_decay",
+        "decoy_min_weight": 0.35,
+        "otf_extra": {
+            "empirical_length_range": True,
+            "empirical_min_count": 5,
+            "class1_long_fraction": 0.0,
+            "class1_parent_length_fraction": 0.35,
+            "class2_core_fraction": 0.0,
+            "class2_parent_length_fraction": 0.35,
+        },
+        "causal_cross_endpoint_negatives": {
+            "enable_quant_nonbinder": True,
+            "quant_min_nm": 20000.0,
+            "quant_elution_weight": 0.25,
+            "quant_tcell_weight": 0.20,
+            "enable_qual_nonbinder": False,
+            "enable_unstable_half_life": True,
+            "unstable_max_min": 5.0,
+            "unstable_elution_weight": 0.15,
+            "unstable_tcell_weight": 0.15,
+            "max_emitted_per_step": 96,
+            "schedule": "cosine_decay",
+            "min_weight_scale": 0.25,
+        },
+        "include_quant_apc": True,
+        "quant_per_step": 16,
+        "quant_weight": 0.35,
+        "quant_rank_weight": 0.15,
+        "bio_prior_anchor_weight": 0.05,
+        "description": (
+            "Wave 4C: True weighted-mean focal-2.5 + ALL Wave 4 upgrades (continuous length, "
+            "ERAP/TAP TEIPP/exogenous biology, empirical OTF lengths, mhcseqs_union58)"
+        ),
+    },
 }
 
 _REPO_EXCLUDES = (
@@ -1079,6 +1246,9 @@ def run_v50_phase12_suite(
             pmhc_biophysics_mlp_koff=bool(preset.get("pmhc_biophysics_mlp_koff", False)),
             apc_expressive_asinh=bool(preset.get("apc_expressive_asinh", False)),
             apc_adaln_swiglu=bool(preset.get("apc_adaln_swiglu", False)),
+            continuous_length_encoder=bool(preset.get("continuous_length_encoder", False)),
+            exogenous_loading_bypass=bool(preset.get("exogenous_loading_bypass", False)),
+            imgt_pocket_slot_scheme=str(preset.get("imgt_pocket_slot_scheme", "mhcseqs_union46")),
         )
         arm_lr = float(preset.get("learning_rate", lr))
         training_cfg = default_training_config(
@@ -1155,6 +1325,9 @@ def run_v50_phase12_suite(
             bool(preset["unified_pocket_bilinear"])
             or bool(preset["pmhc_biophysics_core"])
             or bool(preset.get("apc_adaln_swiglu", False))
+            or bool(preset.get("continuous_length_encoder", False))
+            or bool(preset.get("exogenous_loading_bypass", False))
+            or str(preset.get("imgt_pocket_slot_scheme", "mhcseqs_union46")) != "mhcseqs_union46"
         )
         manifest_path = work_fit / "manifest.json"
         manifest: dict[str, Any] = {
