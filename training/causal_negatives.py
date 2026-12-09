@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
+import math
 import threading
 from typing import Iterable, Sequence
 
@@ -65,6 +66,8 @@ class CausalNegativeConfig:
     emit_elution: bool = True
     emit_tcell: bool = True
     max_emitted_per_step: int = 96
+    schedule: str = "constant"
+    min_weight_scale: float = 0.20
 
 
 class CausalCrossEndpointNegativeGenerator:
@@ -95,16 +98,30 @@ class CausalCrossEndpointNegativeGenerator:
                 for mhc in row.mhc:
                     self.positive_tcell_pairs.add(_pair_key(row.peptide, mhc))
 
+    def weight_scale(self, step: int | None = None, total_steps: int | None = None) -> float:
+        """Schedule multiplier for causal negative loss weights (`constant` or `cosine_decay`)."""
+        cfg = self.config
+        if cfg.schedule != "cosine_decay" or step is None or not total_steps or total_steps <= 0:
+            return 1.0
+        progress = min(1.0, max(0.0, float(step) / float(total_steps)))
+        floor = min(1.0, max(0.0, float(cfg.min_weight_scale)))
+        return floor + (1.0 - floor) * 0.5 * (1.0 + math.cos(math.pi * progress))
+
     def augment_batch(
         self,
         real_rows: Sequence[Observation],
         *,
         supported_endpoints: set[str] | frozenset[str] | None = None,
+        step: int | None = None,
+        total_steps: int | None = None,
     ) -> tuple[list[Observation], Counter[str]]:
         """Append causally justified virtual negative observations for eligible batch rows."""
         cfg = self.config
         emitted: list[Observation] = []
         step_counts: Counter[str] = Counter()
+        sched_scale = self.weight_scale(step=step, total_steps=total_steps)
+        if sched_scale <= 0.0:
+            return list(real_rows), step_counts
 
         allow_elut = cfg.emit_elution and (
             supported_endpoints is None or "elution_observation" in supported_endpoints
@@ -200,7 +217,7 @@ class CausalCrossEndpointNegativeGenerator:
                             "synthetic": True,
                             "causal_neg": f"{rule_tag}_to_elution",
                             "parent_observation_id": row.observation_id,
-                            "loss_weight": float(w_elut),
+                            "loss_weight": float(w_elut * sched_scale),
                         },
                     )
                 )
@@ -230,7 +247,7 @@ class CausalCrossEndpointNegativeGenerator:
                             "synthetic": True,
                             "causal_neg": f"{rule_tag}_to_tcell",
                             "parent_observation_id": row.observation_id,
-                            "loss_weight": float(w_tc),
+                            "loss_weight": float(w_tc * sched_scale),
                         },
                     )
                 )

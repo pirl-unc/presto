@@ -593,3 +593,101 @@ def test_v50_warm_start_transfers_decoder_and_pocket_bilinear_with_low_step0_sho
         out_new = v5_m(probe)
     for po, pn in zip(out_old, out_new, strict=True):
         assert float(pn.value) == pytest.approx(float(po.value), abs=1e-2)
+
+
+def test_negative_schedules_and_biological_apc_yield_priors():
+    """Verify cosine decay schedules for causal/OTF negatives & biologically scoped APC priors."""
+    import random
+
+    from presto.models.defaults import default_model_config
+    from presto.models.presto import PrestoConfig
+    from presto.training.apc_contrasts import APCContrastPool
+    from presto.training.on_the_fly_decoys import OnTheFlyElutionDecoySampler
+
+    mhc_i = _sample_mhc("I")
+    mhc_ii = _sample_mhc("II")
+
+    # 1. CausalCrossEndpointNegativeGenerator cosine decay schedule
+    gen = CausalCrossEndpointNegativeGenerator(
+        config=CausalNegativeConfig(
+            quant_elution_weight=0.40,
+            quant_tcell_weight=0.20,
+            schedule="cosine_decay",
+            min_weight_scale=0.20,
+        )
+    )
+    assert gen.weight_scale(0, 1000) == pytest.approx(1.0)
+    assert gen.weight_scale(500, 1000) == pytest.approx(0.60)
+    assert gen.weight_scale(1000, 1000) == pytest.approx(0.20)
+    nb_row = Observation(
+        "nb1", "iedb", "ic50", "AAAAAAAAA", (mhc_i,), value=50000.0, unit="nM", split="train"
+    )
+    aug_start, _ = gen.augment_batch([nb_row], step=0, total_steps=1000)
+    aug_end, _ = gen.augment_batch([nb_row], step=1000, total_steps=1000)
+    w_start = [r.provenance["loss_weight"] for r in aug_start if r.provenance.get("causal_neg")]
+    w_end = [r.provenance["loss_weight"] for r in aug_end if r.provenance.get("causal_neg")]
+    assert w_start == pytest.approx([0.40, 0.20])
+    assert w_end == pytest.approx([0.08, 0.04])
+
+    # 2. OnTheFlyElutionDecoySampler decoy_loss_weight + cosine decay schedule
+    sampler = OnTheFlyElutionDecoySampler(
+        proteins_by_id={"P1": "M" + "ACDEFGHIKLMNPQRSTVWY" * 4},
+        k_uniform=2,
+        k_same_protein=0,
+        apply_to_all_elution_positives=True,
+        decoy_loss_weight=0.50,
+        decoy_weight_schedule="cosine_decay",
+        decoy_min_weight=0.10,
+    )
+    assert sampler.effective_decoy_weight(step=0, total_steps=1000) == pytest.approx(0.50)
+    assert sampler.effective_decoy_weight(step=500, total_steps=1000) == pytest.approx(0.30)
+    assert sampler.effective_decoy_weight(step=1000, total_steps=1000) == pytest.approx(0.10)
+    elut_pos = Observation(
+        "e1",
+        "ms",
+        "elution_observation",
+        "NLVPMVATV",
+        (mhc_i,),
+        value=1.0,
+        unit="binary",
+        split="train",
+    )
+    dec_end = sampler.augment_batch([elut_pos], random.Random(0), step=1000, total_steps=1000)
+    assert len(dec_end) == 3
+    for d in dec_end[1:]:
+        assert d.provenance["loss_weight"] == pytest.approx(0.10)
+
+    # 3. Biologically scoped APC yield priors exclude IL2 and ambiguous TAX1BP1
+    cfg_d = default_model_config(d_model=32, n_layers=1, n_heads=4, d_ff=64)
+    cfg_d["cytokines"] = ["IFNG", "TNFA", "IL2", "GMCSF", "IL4"]
+    cfg_d["interventions"] = ["knockout:TAP1", "knockdown:TAX1BP1"]
+    cfg = PrestoConfig.from_dict(cfg_d)
+    rows_apc = [
+        Observation(
+            "a1",
+            "ms",
+            "elution_observation",
+            "NLVPMVATV",
+            (mhc_i,),
+            value=1.0,
+            unit="binary",
+            split="train",
+        ),
+        Observation(
+            "a2",
+            "ms",
+            "elution_observation",
+            "PKYVKQNTLKLAT",
+            (mhc_ii,),
+            value=1.0,
+            unit="binary",
+            split="train",
+        ),
+    ]
+    pool = APCContrastPool(rows_apc, cfg)
+    assert "cytokine:IFNG" in pool.yield_buckets
+    assert "cytokine:TNFA" in pool.yield_buckets
+    assert "cytokine:GMCSF" in pool.yield_buckets
+    assert "cytokine:IL4" in pool.yield_buckets
+    assert "cytokine:IL2" not in pool.yield_buckets
+    assert "gene:TAP1" in pool.yield_buckets

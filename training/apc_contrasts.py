@@ -39,7 +39,16 @@ from .modular_controls import study_of
 from .processing_pairs import PAIR_KEY
 
 QUANT_CONTRAST_KEY = "apc_quantitative_contrast"
-APC_POOL_CACHE_VERSION = 1
+APC_POOL_CACHE_VERSION = 2
+
+# Biologically validated cytokine -> MHC presentation upregulator scope.
+# Excludes IL2 (T-cell proliferation/survival cytokine, not an APC MHC upregulator).
+_CYTOKINE_YIELD_CLASSES: dict[str, tuple[str, ...]] = {
+    "IFNG": ("I", "II"),
+    "TNFA": ("I",),
+    "GMCSF": ("II",),
+    "IL4": ("II",),
+}
 
 
 def _active_apc_signature(
@@ -577,7 +586,10 @@ class APCContrastPool:
                 )
 
         for cytokine in config.cytokines:
+            cyto_classes = _CYTOKINE_YIELD_CLASSES.get(cytokine.strip().upper(), ())
             for cls in config.mhc_classes:
+                if cls not in cyto_classes:
+                    continue
                 cyto_rows = by_present_claim.get((cls, f"cytokine:{cytokine}"), [])
                 ref_rows = by_class_unperturbed.get(cls, [])
                 candidates = (cyto_rows[:128] + ref_rows[:128])[:256]
@@ -907,8 +919,11 @@ def apc_contrast_loss(
                 )
                 if dir_pert is not None and dir_ref is not None:
                     gap_dir = direction * (dir_pert - dir_ref)
-                    dir_loss = F.relu(target_margin - gap_dir) + 0.15 * F.relu(
-                        gap_dir - 3.5 * target_margin
+                    # Cap direct-gain margin to elution_shared's linear tanh headroom (~0.22)
+                    # while `gap_total` enforces the full `target_margin` across all heads.
+                    dir_margin = min(target_margin, 0.22 * abs(signed_dir))
+                    dir_loss = F.relu(dir_margin - gap_dir) + 0.15 * F.relu(
+                        gap_dir - 3.5 * dir_margin
                     )
                     item_loss = 0.5 * item_loss + 0.5 * dir_loss
                 yield_losses.append(item_loss)

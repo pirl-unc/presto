@@ -1060,6 +1060,12 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
             "assay_layer.bias_factors.",
             "elution_proc_gate_",
             "elution_ms_gate_",
+            "elution_shared.yield_theta",
+            "elution_shared.hla_locus_gain",
+        )
+        gate_scalar_prefixes = (
+            "interaction_self_gate",
+            "groove_self_gate",
         )
         flank_prefixes = ("elution_flank_cnn.",)
         abundance_prefixes = ("elution_mhc_abundance_", "qual_binding_allele_offset.")
@@ -1099,11 +1105,12 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
             backbone_params,
             mid_params,
             fast_params,
+            gate_scalar_params,
             abundance_params,
             flank_params,
             tcell_scalar_params,
             thymic_params,
-        ) = ([], [], [], [], [], [], [])
+        ) = ([], [], [], [], [], [], [], [])
         for name, parameter in model.named_parameters():
             if not parameter.requires_grad:
                 continue
@@ -1111,6 +1118,8 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
                 thymic_params.append(parameter)
             elif name.startswith(tcell_scalar_prefixes):
                 tcell_scalar_params.append(parameter)
+            elif name.startswith(gate_scalar_prefixes):
+                gate_scalar_params.append(parameter)
             elif name.startswith(flank_prefixes):
                 flank_params.append(parameter)
             elif name.startswith(abundance_prefixes):
@@ -1124,6 +1133,7 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
         base_wd = float(training["weight_decay"])
         mid_scale = math.sqrt(float(new_lr_scale))
         fast_scale = float(new_lr_scale)
+        gate_scalar_scale = max(fast_scale, 10.0)
         abundance_scale = max(fast_scale, 25.0)
         flank_scale = max(fast_scale, 35.0)
         tcell_scalar_scale = max(fast_scale, 40.0)
@@ -1142,6 +1152,7 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
                 (backbone_params, 1.0, base_wd),
                 (mid_params, mid_scale, base_wd / mid_scale),
                 (fast_params, fast_scale, base_wd / fast_scale),
+                (gate_scalar_params, gate_scalar_scale, 0.0),
                 (abundance_params, abundance_scale, base_wd / abundance_scale),
                 (flank_params, flank_scale, base_wd / flank_scale),
                 (tcell_scalar_params, tcell_scalar_scale, 0.0),
@@ -1303,6 +1314,12 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
             otf_kwargs["k_hard"] = int(otf_decoy_options["k_hard"])
         if "hard_negative_weight" in otf_decoy_options:
             otf_kwargs["hard_negative_weight"] = float(otf_decoy_options["hard_negative_weight"])
+        if "decoy_loss_weight" in otf_decoy_options:
+            otf_kwargs["decoy_loss_weight"] = float(otf_decoy_options["decoy_loss_weight"])
+        if "decoy_weight_schedule" in otf_decoy_options:
+            otf_kwargs["decoy_weight_schedule"] = str(otf_decoy_options["decoy_weight_schedule"])
+        if "decoy_min_weight" in otf_decoy_options:
+            otf_kwargs["decoy_min_weight"] = float(otf_decoy_options["decoy_min_weight"])
         otf_hard_chunk_size = int(otf_decoy_options.get("hard_score_chunk_size", 512))
         otf_cache_key = json.dumps(otf_kwargs, sort_keys=True, default=str)
         if (
@@ -1389,6 +1406,8 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
             unstable_elution_weight=float(causal_neg_options.get("unstable_elution_weight", 0.15)),
             unstable_tcell_weight=float(causal_neg_options.get("unstable_tcell_weight", 0.15)),
             max_emitted_per_step=int(causal_neg_options.get("max_emitted_per_step", 96)),
+            schedule=str(causal_neg_options.get("schedule", "constant")),
+            min_weight_scale=float(causal_neg_options.get("min_weight_scale", 0.20)),
         )
         causal_neg_gen = CausalCrossEndpointNegativeGenerator(
             pos_excl_rows, config=c_cfg, excluded_il_keys=excl_il
@@ -1546,7 +1565,8 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
             device=device,
         )
         if on_checkpoint is not None:
-            on_checkpoint(output_dir, int(state.get("steps", 0)), model, scales)
+            with ema.swap(model) if ema is not None else contextlib.nullcontext():
+                on_checkpoint(output_dir, int(state.get("steps", 0)), model, scales)
 
     if saved is None:
         snapshot()
@@ -1697,7 +1717,12 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
             step_rows_loc = base_rows
             hard_cands_loc = []
             if otf_decoy_sampler is not None:
-                step_rows_loc = otf_decoy_sampler.augment_batch(step_rows_loc, local_rng)
+                step_rows_loc = otf_decoy_sampler.augment_batch(
+                    step_rows_loc,
+                    local_rng,
+                    step=step_num,
+                    total_steps=_planned_steps,
+                )
                 if otf_decoy_sampler.k_hard > 0:
                     hard_cands_loc = otf_decoy_sampler.sample_hard_candidates(base_rows, local_rng)
             proc_pairs_loc = (
@@ -1746,6 +1771,8 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
                 step_rows_loc, _ = causal_neg_gen.augment_batch(
                     step_rows_loc,
                     supported_endpoints=_supported_eps,
+                    step=step_num,
+                    total_steps=_planned_steps,
                 )
             pre_dropped_loc = False
             if _flank_drop_p > 0.0:
@@ -1899,7 +1926,12 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
                             state["replay_position"] += 1
                     step_rows = rows
                     if otf_decoy_sampler is not None:
-                        step_rows = otf_decoy_sampler.augment_batch(step_rows, rng)
+                        step_rows = otf_decoy_sampler.augment_batch(
+                            step_rows,
+                            rng,
+                            step=state["steps"],
+                            total_steps=planned_steps_for_prefetch,
+                        )
                         if otf_decoy_sampler.k_hard > 0:
                             hard_cands = otf_decoy_sampler.sample_hard_candidates(rows, rng)
                     processing_pairs = (
@@ -1952,6 +1984,8 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
                         step_rows, _ = causal_neg_gen.augment_batch(
                             step_rows,
                             supported_endpoints=supported_endpoints_set,
+                            step=state["steps"],
+                            total_steps=planned_steps_for_prefetch,
                         )
                     step_wait_ms = (time.perf_counter() - t_prep_sync_0) * 1000.0
                 if otf_decoy_sampler is not None and hard_cands:

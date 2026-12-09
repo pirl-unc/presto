@@ -19,6 +19,7 @@ from __future__ import annotations
 from collections import Counter
 import gzip
 import itertools
+import math
 from pathlib import Path
 import random
 import threading
@@ -160,6 +161,9 @@ class OnTheFlyElutionDecoySampler:
         hard_pool_size: int = 0,
         k_hard: int = 0,
         hard_negative_weight: float = 1.0,
+        decoy_loss_weight: float = 1.0,
+        decoy_weight_schedule: str = "constant",
+        decoy_min_weight: float = 0.25,
         flank_len: int = 15,
         apply_to_all_elution_positives: bool = False,
         target_sources: Sequence[str] = (),
@@ -172,6 +176,12 @@ class OnTheFlyElutionDecoySampler:
             raise ValueError("hard_pool_size must be >= k_hard when k_hard > 0")
         if float(hard_negative_weight) <= 0.0:
             raise ValueError("hard_negative_weight must be positive")
+        if float(decoy_loss_weight) <= 0.0:
+            raise ValueError("decoy_loss_weight must be positive")
+        if decoy_weight_schedule not in ("constant", "cosine_decay"):
+            raise ValueError("decoy_weight_schedule must be 'constant' or 'cosine_decay'")
+        if float(decoy_min_weight) < 0.0 or float(decoy_min_weight) > float(decoy_loss_weight):
+            raise ValueError("decoy_min_weight must be in [0, decoy_loss_weight]")
         c1_long_f = float(class1_long_fraction)
         c1_parent_f = float(class1_parent_length_fraction)
         if not (0.0 <= c1_long_f <= 1.0) or not (0.0 <= c1_parent_f <= 1.0):
@@ -193,6 +203,9 @@ class OnTheFlyElutionDecoySampler:
         self.hard_pool_size = int(hard_pool_size)
         self.k_hard = int(k_hard)
         self.hard_negative_weight = float(hard_negative_weight)
+        self.decoy_loss_weight = float(decoy_loss_weight)
+        self.decoy_weight_schedule = str(decoy_weight_schedule)
+        self.decoy_min_weight = float(decoy_min_weight)
         self.class1_lengths = tuple(int(x) for x in class1_lengths)
         self.class1_long_lengths = tuple(int(x) for x in class1_long_lengths)
         if c1_long_f > 0.0 and not self.class1_long_lengths:
@@ -381,8 +394,33 @@ class OnTheFlyElutionDecoySampler:
         obs.__dict__.update(obs_d)
         return obs
 
-    def augment_batch(self, rows: Sequence[Observation], rng: random.Random) -> list[Observation]:
+    def effective_decoy_weight(
+        self, *, step: int | None = None, total_steps: int | None = None
+    ) -> float:
+        """Compute current per-decoy loss weight under `constant` or `cosine_decay` schedule."""
+        base = self.decoy_loss_weight
+        if (
+            self.decoy_weight_schedule != "cosine_decay"
+            or step is None
+            or not total_steps
+            or total_steps <= 0
+        ):
+            return base
+        progress = min(1.0, max(0.0, float(step) / float(total_steps)))
+        return self.decoy_min_weight + (base - self.decoy_min_weight) * 0.5 * (
+            1.0 + math.cos(math.pi * progress)
+        )
+
+    def augment_batch(
+        self,
+        rows: Sequence[Observation],
+        rng: random.Random,
+        *,
+        step: int | None = None,
+        total_steps: int | None = None,
+    ) -> list[Observation]:
         out: list[Observation] = list(rows)
+        decoy_w = self.effective_decoy_weight(step=step, total_steps=total_steps)
         for row in rows:
             if not self._row_needs_decoys(row):
                 continue
@@ -418,6 +456,7 @@ class OnTheFlyElutionDecoySampler:
                                 protein_id=parent_pid,
                                 method="whole_protein_disjoint",
                                 mhc_class=mhc_class,
+                                loss_weight=decoy_w,
                             )
                         )
                         n_same_done += 1
@@ -465,6 +504,7 @@ class OnTheFlyElutionDecoySampler:
                             protein_id=pid,
                             method=decoy_method,
                             mhc_class=mhc_class,
+                            loss_weight=decoy_w,
                         )
                     )
         return out
