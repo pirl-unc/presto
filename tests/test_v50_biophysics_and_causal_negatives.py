@@ -917,3 +917,149 @@ def test_apc_expressive_asinh_parity_gradients_editor_exemption_and_prefetch_sub
     # Reusing the prepacked batch encodes all 20 unique peptides in one pass (including p19)
     assert many_rows[19].peptide in encoded_sub
     assert encoded_sub[subset_rows[0].peptide].shape == (cfg.d_model,)
+
+
+def test_wave3_famo_balancer_vectorized_per_endpoint_and_adaln_swiglu_parity():
+    """Verify Wave 3 FAMO adaptive multi-modal balancing & AdaLN-Zero SwiGLU exact parity."""
+    from presto.data.modular import ContextAssertion
+    from presto.models.defaults import default_model_config
+    from presto.models.presto import Presto, PrestoConfig
+    from presto.training.famo import FAMOBalancer
+    from presto.training.modular import batch_loss, train_step
+
+    torch.manual_seed(321)
+    mhc_i = _sample_mhc("I")
+    mhc_ii = _sample_mhc("II")
+
+    # 1. FAMO upweights slower-improving families and respects [min_weight, max_weight] clamps
+    bal = FAMOBalancer(lr=0.25, gamma=0.0, ema_beta=0.5, min_weight=0.08, max_weight=0.55)
+    w0 = bal.weights()
+    assert sum(w0.values()) == pytest.approx(1.0)
+    bal.update({"elution": 0.50, "affinity": 1.00, "stability": 1.00, "tcell": 0.60})
+    for _ in range(10):
+        # Elution drops fast, stability stalls -> FAMO boosts stability vs elution
+        bal.update({"elution": 0.15, "affinity": 0.70, "stability": 1.00, "tcell": 0.45})
+    w1 = bal.weights()
+    assert w1["stability"] > w0["stability"]
+    assert all(0.08 - 1e-6 <= v <= 0.55 + 1e-6 for v in w1.values())
+    st = bal.state_dict()
+    bal2 = FAMOBalancer()
+    bal2.load_state_dict(st)
+    assert bal2.weights() == pytest.approx(w1)
+
+    # 2. AdaLN-Zero + SwiGLU APC conditioning: exact 0 at WT/step-0 & vectorized==scalar parity
+    cfg_d = default_model_config(
+        d_model=32,
+        n_layers=1,
+        n_heads=4,
+        d_ff=64,
+        dropout=0.0,
+        assay_head_mode="monotone_calibrated",
+        groove_topology_embedding=True,
+        apc_expressive_asinh=True,
+        apc_adaln_swiglu=True,
+    )
+    cfg_d["interventions"] = ["knockout:TAPBP", "knockout:ERAP1", "knockout:TAP1"]
+    cfg = PrestoConfig.from_dict(cfg_d)
+    assert cfg.to_dict()["apc_adaln_swiglu"] is True
+    model = Presto(cfg)
+
+    wt_row = Observation(
+        "wt",
+        "ms",
+        "elution_observation",
+        "NLVPMVATV",
+        (mhc_i,),
+        value=1.0,
+        unit="binary",
+        split="train",
+    )
+    ko_row = Observation(
+        "ko",
+        "ms",
+        "elution_observation",
+        "NLVPMVATV",
+        (mhc_i,),
+        value=1.0,
+        unit="binary",
+        split="train",
+        context=Context(interventions={"knockout:TAPBP": ContextAssertion("present")}),
+    )
+    ko_row2 = Observation(
+        "ko2",
+        "ms",
+        "elution_observation",
+        "ANLVPMVATV",
+        (mhc_i,),
+        value=1.0,
+        unit="binary",
+        split="train",
+        context=Context(interventions={"knockout:ERAP1": ContextAssertion("present")}),
+    )
+    ic_row = Observation(
+        "ic1", "iedb", "ic50", "NLVPMVATV", (mhc_i,), value=50.0, unit="nM", split="train"
+    )
+    hl_row = Observation(
+        "hl1", "iedb", "half_life", "NLVPMVATV", (mhc_i,), value=120.0, unit="min", split="train"
+    )
+    tc_row = Observation(
+        "tc1",
+        "iedb",
+        "tcell_response",
+        "PKYVKQNTLKLAT",
+        (mhc_ii,),
+        value=1.0,
+        unit="binary",
+        split="train",
+        context=Context(coreceptor="CD4"),
+        tcell_track=cfg.tcell_tracks[0],
+    )
+
+    # Exact step-0 invariance (pmhc_adaln_alpha == 0) + exact WT invariance (apc_vec == 0)
+    with torch.no_grad():
+        model.elution_shared.pmhc_adaln_alpha.fill_(0.75)
+        model.elution_shared.pmhc_swiglu_down.weight.normal_(0.0, 0.5)
+        # On WT row, apc_vec is 0 -> AdaLN SwiGLU delta must be exactly 0.0
+        zero_apc = torch.zeros(model.elution_shared.apc_dim)
+        h_dummy = torch.randn(3, cfg.d_model)
+        assert torch.allclose(
+            model.elution_shared.compute_adaln_swiglu_pmhc(h_dummy, zero_apc),
+            torch.zeros(3),
+            atol=1e-7,
+        )
+
+    batch = [wt_row, ko_row, ko_row2, ic_row, hl_row, tc_row]
+    model.eval()
+    with torch.no_grad():
+        model._disable_batch_vectorization = False
+        out_v = model(batch)
+        model._disable_batch_vectorization = True
+        out_s = model(batch)
+        model._disable_batch_vectorization = False
+    for pv, ps in zip(out_v, out_s, strict=True):
+        assert float(pv.value) == pytest.approx(float(ps.value), abs=1e-4)
+
+    # 3. Vectorized per_endpoint & FAMO train_step run cleanly with finite loss & famo_w_* logs
+    scales = {"ic50": TargetScale(2.5, 1.4, 100), "half_life": TargetScale(2.0, 0.9, 100)}
+    l_pe, _ = batch_loss(
+        model,
+        batch,
+        out_v,
+        scales,
+        normalization="per_endpoint",
+        endpoint_weights={"elution_observation": 3.0, "ic50": 1.5, "half_life": 1.5},
+    )
+    assert math.isfinite(float(l_pe.detach()))
+    model.train()
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    res = train_step(
+        model,
+        opt,
+        batch,
+        scales,
+        normalization="famo",
+        famo_balancer=bal,
+    )
+    assert math.isfinite(float(res["loss"]))
+    assert "famo_w_elution" in res["loss_parts"]
+    assert "famo_w_stability" in res["loss_parts"]

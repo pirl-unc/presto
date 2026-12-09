@@ -149,6 +149,59 @@ def observation_loss_parts(
     return {"primary": residual.square()}
 
 
+def _reduce_grouped_losses(
+    all_losses: torch.Tensor,
+    all_keys: Sequence[str],
+    *,
+    normalization: str,
+    endpoint_weights: dict[str, float] | None = None,
+    famo_balancer: Any = None,
+    famo_family_losses_out: dict[str, float] | None = None,
+) -> torch.Tensor:
+    """Vectorized reduction of per-observation losses for obs_mean/per_endpoint/famo."""
+    if normalization == "observation_mean":
+        return all_losses.mean()
+    if normalization == "per_endpoint":
+        weights = endpoint_weights or {}
+        uniq_keys = list(dict.fromkeys(all_keys))
+        k_to_i = {k: i for i, k in enumerate(uniq_keys)}
+        idx_t = torch.tensor(
+            [k_to_i[k] for k in all_keys], dtype=torch.long, device=all_losses.device
+        )
+        k_cnt = len(uniq_keys)
+        sums = torch.zeros(k_cnt, dtype=all_losses.dtype, device=all_losses.device)
+        cnts = torch.zeros(k_cnt, dtype=all_losses.dtype, device=all_losses.device)
+        sums.scatter_add_(0, idx_t, all_losses)
+        cnts.scatter_add_(0, idx_t, torch.ones_like(all_losses))
+        means = sums / cnts.clamp_min(1.0)
+        w_vec = all_losses.new_tensor([float(weights.get(k, 1.0)) for k in uniq_keys])
+        return (w_vec * means).sum() / w_vec.sum().clamp_min(1e-8)
+    if normalization == "famo":
+        from .famo import FAMOBalancer, endpoint_family
+
+        balancer = famo_balancer if famo_balancer is not None else FAMOBalancer()
+        fam_keys = [endpoint_family(k) for k in all_keys]
+        uniq_fams = list(dict.fromkeys(fam_keys))
+        f_to_i = {f: i for i, f in enumerate(uniq_fams)}
+        idx_t = torch.tensor(
+            [f_to_i[f] for f in fam_keys], dtype=torch.long, device=all_losses.device
+        )
+        f_cnt = len(uniq_fams)
+        sums = torch.zeros(f_cnt, dtype=all_losses.dtype, device=all_losses.device)
+        cnts = torch.zeros(f_cnt, dtype=all_losses.dtype, device=all_losses.device)
+        sums.scatter_add_(0, idx_t, all_losses)
+        cnts.scatter_add_(0, idx_t, torch.ones_like(all_losses))
+        means = sums / cnts.clamp_min(1.0)
+        if famo_family_losses_out is not None:
+            m_cpu = means.detach().float().cpu().tolist()
+            for f_name, m_val in zip(uniq_fams, m_cpu, strict=True):
+                famo_family_losses_out[f_name] = float(m_val)
+        cur_w = balancer.weights()
+        w_vec = all_losses.new_tensor([float(cur_w.get(f, 0.10)) for f in uniq_fams])
+        return (w_vec * means).sum() / w_vec.sum().clamp_min(1e-8)
+    raise ValueError("unsupported loss normalization")
+
+
 def batch_loss(
     model: ModularPresto,
     rows: Sequence[Observation],
@@ -157,28 +210,33 @@ def batch_loss(
     *,
     normalization: str = "observation_mean",
     endpoint_weights: dict[str, float] | None = None,
+    famo_balancer: Any = None,
+    famo_family_losses_out: dict[str, float] | None = None,
 ) -> tuple[torch.Tensor, dict[str, int]]:
-    """Mean loss per observation, or (per_endpoint) a weighted mean of endpoint means."""
+    """Mean loss per observation, per_endpoint weighted mean, or FAMO family-balanced mean."""
     if len(rows) != len(outputs):
         raise ValueError("prediction/observation alignment mismatch")
     tcell_ord_w = float(getattr(model.config, "tcell_ordinal_loss_weight", 1.0))
     elut_focal = float(getattr(model.config, "elution_neg_focal_gamma", 0.0))
     counts: Counter[str] = Counter()
 
-    if normalization == "observation_mean" and len(rows) >= 4:
+    if len(rows) >= 4:
         bin_preds: list[torch.Tensor] = []
         bin_tgts: list[float] = []
         bin_is_elut_neg: list[bool] = []
         bin_weights: list[float] = []
+        bin_keys: list[str] = []
         flat_bin_groups: dict[
-            int, tuple[torch.Tensor, list[int], list[float], list[bool], list[float]]
+            int, tuple[torch.Tensor, list[int], list[float], list[bool], list[float], list[str]]
         ] = {}
         cont_preds: list[torch.Tensor] = []
         cont_offsets: list[float] = []
         cont_inv_scales: list[float] = []
         cont_lo_mask: list[bool] = []
         cont_hi_mask: list[bool] = []
+        cont_keys: list[str] = []
         fallback_losses: list[torch.Tensor] = []
+        fallback_keys: list[str] = []
 
         for row, output in zip(rows, outputs, strict=True):
             if row.observation_id != output.observation_id or row.endpoint != output.endpoint:
@@ -191,7 +249,9 @@ def batch_loss(
                     fallback_losses.append(
                         F.cross_entropy(logits[None], torch.tensor([target], device=logits.device))
                     )
-                    counts[identity_head(name)] += 1
+                    ikey = identity_head(name)
+                    fallback_keys.append(ikey)
+                    counts[ikey] += 1
                 continue
             if row.value is None:
                 continue
@@ -207,17 +267,19 @@ def batch_loss(
                     tid = id(flat_ref.tensor)
                     grp = flat_bin_groups.get(tid)
                     if grp is None:
-                        grp = (flat_ref.tensor, [], [], [], [])
+                        grp = (flat_ref.tensor, [], [], [], [], [])
                         flat_bin_groups[tid] = grp
                     grp[1].append(flat_ref.idx)
                     grp[2].append(float(val))
                     grp[3].append(is_en)
                     grp[4].append(row_w)
+                    grp[5].append(row.endpoint)
                 else:
                     bin_preds.append(output.value)
                     bin_tgts.append(float(val))
                     bin_is_elut_neg.append(is_en)
                     bin_weights.append(row_w)
+                    bin_keys.append(row.endpoint)
                 counts[row.endpoint] += 1
                 continue
             cand_vals = (getattr(output, "diagnostics", None) or {}).get("pmhc_candidate_values")
@@ -237,6 +299,7 @@ def batch_loss(
                     cont_inv_scales.append(1.0)
                 cont_lo_mask.append(row.qualifier in ("<", "<="))
                 cont_hi_mask.append(row.qualifier in (">", ">="))
+                cont_keys.append(row.endpoint)
                 counts[row.endpoint] += 1
                 continue
             loss = observation_loss(
@@ -248,15 +311,18 @@ def batch_loss(
             )
             if loss is not None:
                 fallback_losses.append(loss)
+                fallback_keys.append(row.endpoint)
                 counts[row.endpoint] += 1
 
         loss_chunks: list[torch.Tensor] = []
+        all_keys: list[str] = []
         if flat_bin_groups or bin_preds:
             bp_parts: list[torch.Tensor] = []
             bt_all: list[float] = []
             ben_all: list[bool] = []
             bw_all: list[float] = []
-            for f_ten, f_idxs, f_tgts, f_en, f_w in flat_bin_groups.values():
+            bk_all: list[str] = []
+            for f_ten, f_idxs, f_tgts, f_en, f_w, f_k in flat_bin_groups.values():
                 if len(f_idxs) == f_ten.size(0) and f_idxs == list(range(f_ten.size(0))):
                     bp_parts.append(f_ten)
                 else:
@@ -268,11 +334,13 @@ def batch_loss(
                 bt_all.extend(f_tgts)
                 ben_all.extend(f_en)
                 bw_all.extend(f_w)
+                bk_all.extend(f_k)
             if bin_preds:
                 bp_parts.append(torch.stack(bin_preds, dim=0))
                 bt_all.extend(bin_tgts)
                 ben_all.extend(bin_is_elut_neg)
                 bw_all.extend(bin_weights)
+                bk_all.extend(bin_keys)
             bp = bp_parts[0] if len(bp_parts) == 1 else torch.cat(bp_parts, dim=0)
             bt = bp.new_tensor(bt_all)
             bl = F.binary_cross_entropy_with_logits(bp, bt, reduction="none")
@@ -283,6 +351,7 @@ def batch_loss(
             if any(w != 1.0 for w in bw_all):
                 bl = bl * bp.new_tensor(bw_all)
             loss_chunks.append(bl)
+            all_keys.extend(bk_all)
         if cont_preds:
             cp = torch.stack(cont_preds, dim=0)
             res = (cp - cp.new_tensor(cont_offsets)) * cp.new_tensor(cont_inv_scales)
@@ -293,12 +362,21 @@ def batch_loss(
                 hi_m = torch.tensor(cont_hi_mask, dtype=torch.bool, device=cp.device)
                 res = torch.where(hi_m, res.clamp_max(0.0), res)
             loss_chunks.append(res.square())
+            all_keys.extend(cont_keys)
         if fallback_losses:
             loss_chunks.append(torch.stack(fallback_losses, dim=0))
+            all_keys.extend(fallback_keys)
         if not loss_chunks:
             raise ValueError("batch has no supported measured labels")
         all_losses = loss_chunks[0] if len(loss_chunks) == 1 else torch.cat(loss_chunks, dim=0)
-        base_loss = all_losses.mean()
+        base_loss = _reduce_grouped_losses(
+            all_losses,
+            all_keys,
+            normalization=normalization,
+            endpoint_weights=endpoint_weights,
+            famo_balancer=famo_balancer,
+            famo_family_losses_out=famo_family_losses_out,
+        )
     else:
         losses, keys = [], []
         for row, output in zip(rows, outputs, strict=True):
@@ -328,23 +406,14 @@ def batch_loss(
                     keys.append(row.endpoint)
         if not losses:
             raise ValueError("batch has no supported measured labels")
-        if normalization == "per_endpoint":
-            weights = endpoint_weights or {}
-            members = {key: [] for key in dict.fromkeys(keys)}
-            for key, loss in zip(keys, losses, strict=True):
-                members[key].append(loss)
-            total = sum(weights.get(key, 1.0) for key in members)
-            base_loss = (
-                sum(
-                    weights.get(key, 1.0) * torch.stack(values).mean()
-                    for key, values in members.items()
-                )
-                / total
-            )
-        elif normalization == "observation_mean":
-            base_loss = torch.stack(losses).mean()
-        else:
-            raise ValueError("unsupported loss normalization")
+        base_loss = _reduce_grouped_losses(
+            torch.stack(losses),
+            keys,
+            normalization=normalization,
+            endpoint_weights=endpoint_weights,
+            famo_balancer=famo_balancer,
+            famo_family_losses_out=famo_family_losses_out,
+        )
     if (
         getattr(model.config, "assay_head_mode", "nonlinear") == "monotone_calibrated"
         and hasattr(model, "assay_layer")
@@ -424,6 +493,7 @@ def train_step(
     pre_diff_rows: Sequence[Observation] | None = None,
     micro_batch_max_rows: int | None = None,
     bucket_microbatches: bool = True,
+    famo_balancer: Any = None,
 ) -> dict[str, Any]:
     """One measured vote per row/bag; identity replay is a separate mean CE."""
     if type(model) is not ModularPresto:
@@ -966,6 +1036,7 @@ def train_step(
         cur += n_diff
         id_outputs = all_outputs[cur : cur + n_id]
 
+        famo_fam_losses: dict[str, float] = {}
         loss, counts = batch_loss(
             model,
             rows,
@@ -973,7 +1044,13 @@ def train_step(
             scales,
             normalization=normalization,
             endpoint_weights=endpoint_weights,
+            famo_balancer=famo_balancer,
+            famo_family_losses_out=famo_fam_losses if normalization == "famo" else None,
         )
+        if normalization == "famo" and famo_balancer is not None and famo_fam_losses:
+            famo_w_after = famo_balancer.update(famo_fam_losses)
+            for _fk, _fw in famo_w_after.items():
+                loss_parts[f"famo_w_{_fk}"] = round(float(_fw), 4)
         _record_part("primary", loss)
         if processing_pairs:
             paired_loss = pair_loss(

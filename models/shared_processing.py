@@ -97,6 +97,7 @@ class SharedProcessingModule(nn.Module):
         self.d_model = config.d_model
         self.v2 = bool(getattr(config, "shared_processing_v2", False))
         self.expressive_asinh = bool(getattr(config, "apc_expressive_asinh", False))
+        self.adaln_swiglu = bool(getattr(config, "apc_adaln_swiglu", False))
         self.state_width = config.state_bottleneck if config.state_mode == "harmonized" else 0
         all_columns = build_shared_apc_columns(config)
         self.pan_columns = tuple(
@@ -163,6 +164,14 @@ class SharedProcessingModule(nn.Module):
             self.pmhc_proj = nn.Linear(self.d_model, self.apc_dim, bias=False)
             self.pmhc_apc_proj = nn.Linear(self.apc_dim, self.apc_dim, bias=False)
             nn.init.zeros_(self.pmhc_apc_proj.weight)
+            if self.adaln_swiglu:
+                # DiT AdaLN-Zero + LLaMA-3 SwiGLU peptide-MHC x APC conditioning:
+                # RMSNorm(h) -> SiLU(W_gate(h_norm)) * W_up(apc_vec) -> W_down scaled by
+                # zero-init residual gate alpha (exact 0 at WT or step 0, zero saturation).
+                self.pmhc_swiglu_gate = nn.Linear(self.d_model, self.apc_dim, bias=False)
+                self.pmhc_swiglu_up = nn.Linear(self.apc_dim, self.apc_dim, bias=False)
+                self.pmhc_swiglu_down = nn.Linear(self.apc_dim, 1, bias=False)
+                self.pmhc_adaln_alpha = nn.Parameter(torch.zeros(()))
 
             self.groove_proj = nn.Linear(2 * self.d_model, self.apc_dim, bias=False)
             self.groove_apc_proj = nn.Linear(self.apc_dim, self.apc_dim, bias=False)
@@ -898,6 +907,7 @@ class SharedProcessingModule(nn.Module):
         if return_flat:
             return {
                 "supply_shifts": supply_shifts,
+                "apc_vecs": apc_vecs,
                 "pmhc_apc_vecs": pmhc_apc_vecs,
                 "groove_apc_vecs": groove_apc_vecs,
                 "edit_apc_vecs": edit_apc_vecs,
@@ -932,6 +942,19 @@ class SharedProcessingModule(nn.Module):
             }
             for i in range(bsz)
         ]
+
+    def compute_adaln_swiglu_pmhc(
+        self, pmhc_hidden: torch.Tensor, apc_vec: torch.Tensor
+    ) -> torch.Tensor:
+        """AdaLN-Zero + SwiGLU peptide-MHC x APC interaction (exact 0 at WT or step 0)."""
+        h_det = pmhc_hidden.detach()
+        rms = h_det.pow(2).mean(dim=-1, keepdim=True).add(1e-6).rsqrt()
+        h_norm = h_det * rms
+        gate = F.silu(self.pmhc_swiglu_gate(h_norm))
+        up = self.pmhc_swiglu_up(apc_vec)
+        return self.pmhc_adaln_alpha.to(dtype=h_norm.dtype) * self.pmhc_swiglu_down(
+            gate * up
+        ).squeeze(-1)
 
     def compute_allele_specific(
         self,
@@ -981,6 +1004,10 @@ class SharedProcessingModule(nn.Module):
                     if self.expressive_asinh
                     else 0.25 * torch.tanh(raw_pa)
                 )
+                if self.adaln_swiglu:
+                    pmhc_apc_scores = pmhc_apc_scores + self.compute_adaln_swiglu_pmhc(
+                        pmhc_hidden, apc_vec
+                    )
             raw_gs = (g_cached["groove_proj"] * invariant["groove_apc_vec"]).sum(-1)
             groove_shift = (
                 0.75 * torch.asinh(raw_gs) if self.expressive_asinh else 0.15 * torch.tanh(raw_gs)

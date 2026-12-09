@@ -1066,6 +1066,7 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
         gate_scalar_prefixes = (
             "interaction_self_gate",
             "groove_self_gate",
+            "elution_shared.pmhc_adaln_alpha",
         )
         flank_prefixes = ("elution_flank_cnn.",)
         abundance_prefixes = ("elution_mhc_abundance_", "qual_binding_allele_offset.")
@@ -1504,9 +1505,17 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
     # Lazily populated row -> comparison-cell map (only touches rows actually drawn in `order`).
     cell_keys = {}
     extra_step_options = {}
+    famo_balancer = None
     if control(training, "loss_normalization") != "observation_mean":
         extra_step_options["normalization"] = control(training, "loss_normalization")
         extra_step_options["endpoint_weights"] = control(training, "endpoint_loss_weights")
+        if control(training, "loss_normalization") == "famo":
+            from .famo import FAMOBalancer
+
+            famo_opts = dict(control(training, "famo_options") or {})
+            famo_balancer = FAMOBalancer(**famo_opts)
+            famo_balancer.load_state_dict(state.get("famo"))
+            extra_step_options["famo_balancer"] = famo_balancer
     if ranking is not None:
         extra_step_options["ranking"] = ranking
     if state_contrast is not None:
@@ -1565,6 +1574,8 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
         state["elapsed_seconds"] = elapsed_before + time.monotonic() - start_time
         if ema is not None:
             state["ema"] = ema.state()
+        if famo_balancer is not None:
+            state["famo"] = famo_balancer.state_dict()
         save_resume(
             snapshot_path,
             model,

@@ -474,6 +474,153 @@ ARM_PRESETS: dict[str, dict[str, Any]] = {
             "PMHCBiophysicsCore (soft_coop) matched head-to-head against W2B per_endpoint"
         ),
     },
+    "W3A_famo_adaln_swiglu": {
+        "seed": 42,
+        "unified_pocket_bilinear": False,
+        "unified_pocket_elution_grad_scale": 0.25,
+        "pmhc_biophysics_core": False,
+        "pmhc_biophysics_soft_coop": False,
+        "apc_expressive_asinh": True,
+        "apc_adaln_swiglu": True,
+        "learning_rate": 6e-5,
+        "new_module_lr_scale": 4.0,
+        "ema_decay": 0.995,
+        "elution_neg_focal_gamma": 1.50,
+        "decoy_loss_weight": 0.25,
+        "decoy_weight_schedule": "cosine_decay",
+        "decoy_min_weight": 0.10,
+        "loss_normalization": "famo",
+        "famo_options": {
+            "lr": 0.025,
+            "gamma": 0.01,
+            "min_weight": 0.08,
+            "max_weight": 0.55,
+        },
+        "causal_cross_endpoint_negatives": {
+            "enable_quant_nonbinder": True,
+            "quant_min_nm": 20000.0,
+            "quant_elution_weight": 0.25,
+            "quant_tcell_weight": 0.20,
+            "enable_qual_nonbinder": False,
+            "enable_unstable_half_life": True,
+            "unstable_max_min": 5.0,
+            "unstable_elution_weight": 0.15,
+            "unstable_tcell_weight": 0.15,
+            "max_emitted_per_step": 96,
+            "schedule": "cosine_decay",
+            "min_weight_scale": 0.25,
+        },
+        "include_quant_apc": True,
+        "quant_per_step": 16,
+        "quant_weight": 0.35,
+        "quant_rank_weight": 0.15,
+        "bio_prior_anchor_weight": 0.05,
+        "description": (
+            "Wave 3A: O(1) FAMO adaptive multi-modal loss balancing + DiT AdaLN-Zero SwiGLU "
+            "peptide-MHC x APC conditioning + expressive asinh + EMA(0.995)"
+        ),
+    },
+    "W3B_famo_adaln_longlen": {
+        "seed": 42,
+        "unified_pocket_bilinear": False,
+        "unified_pocket_elution_grad_scale": 0.25,
+        "pmhc_biophysics_core": False,
+        "pmhc_biophysics_soft_coop": False,
+        "apc_expressive_asinh": True,
+        "apc_adaln_swiglu": True,
+        "learning_rate": 6e-5,
+        "new_module_lr_scale": 4.0,
+        "ema_decay": 0.995,
+        "elution_neg_focal_gamma": 1.50,
+        "decoy_loss_weight": 0.25,
+        "decoy_weight_schedule": "cosine_decay",
+        "decoy_min_weight": 0.10,
+        "otf_extra": {
+            "class1_long_lengths": list(range(16, 26)),
+            "class1_long_fraction": 0.12,
+            "class1_parent_length_fraction": 0.25,
+            "class2_lengths": list(range(11, 43)),
+            "class2_parent_length_fraction": 0.25,
+        },
+        "loss_normalization": "famo",
+        "famo_options": {
+            "lr": 0.025,
+            "gamma": 0.01,
+            "min_weight": 0.08,
+            "max_weight": 0.55,
+        },
+        "causal_cross_endpoint_negatives": {
+            "enable_quant_nonbinder": True,
+            "quant_min_nm": 20000.0,
+            "quant_elution_weight": 0.25,
+            "quant_tcell_weight": 0.20,
+            "enable_qual_nonbinder": False,
+            "enable_unstable_half_life": True,
+            "unstable_max_min": 5.0,
+            "unstable_elution_weight": 0.15,
+            "unstable_tcell_weight": 0.15,
+            "max_emitted_per_step": 96,
+            "schedule": "cosine_decay",
+            "min_weight_scale": 0.25,
+        },
+        "include_quant_apc": True,
+        "quant_per_step": 16,
+        "quant_weight": 0.35,
+        "quant_rank_weight": 0.15,
+        "bio_prior_anchor_weight": 0.05,
+        "description": (
+            "Wave 3B: W3A + full empirical Class I (8-25mer) & Class II (11-42mer) OTF decoy "
+            "length coverage for Morozov/TAP-free/ERAP-free broad-length repertoires"
+        ),
+    },
+    "W3C_v5fix_famo_adaln": {
+        "seed": 42,
+        "unified_pocket_bilinear": True,
+        "unified_pocket_class_residual": True,
+        "unified_pocket_elution_grad_scale": 0.50,
+        "pmhc_biophysics_core": True,
+        "pmhc_biophysics_soft_coop": True,
+        "pmhc_biophysics_mlp_koff": True,
+        "apc_expressive_asinh": True,
+        "apc_adaln_swiglu": True,
+        "learning_rate": 6e-5,
+        "new_module_lr_scale": 4.0,
+        "ema_decay": 0.995,
+        "elution_neg_focal_gamma": 1.50,
+        "decoy_loss_weight": 0.25,
+        "decoy_weight_schedule": "cosine_decay",
+        "decoy_min_weight": 0.10,
+        "loss_normalization": "famo",
+        "famo_options": {
+            "lr": 0.025,
+            "gamma": 0.01,
+            "min_weight": 0.08,
+            "max_weight": 0.55,
+        },
+        "causal_cross_endpoint_negatives": {
+            "enable_quant_nonbinder": True,
+            "quant_min_nm": 20000.0,
+            "quant_elution_weight": 0.25,
+            "quant_tcell_weight": 0.20,
+            "enable_qual_nonbinder": False,
+            "enable_unstable_half_life": True,
+            "unstable_max_min": 5.0,
+            "unstable_elution_weight": 0.15,
+            "unstable_tcell_weight": 0.15,
+            "max_emitted_per_step": 96,
+            "schedule": "cosine_decay",
+            "min_weight_scale": 0.25,
+        },
+        "include_quant_apc": True,
+        "quant_per_step": 16,
+        "quant_weight": 0.35,
+        "quant_rank_weight": 0.15,
+        "bio_prior_anchor_weight": 0.05,
+        "description": (
+            "Wave 3C: Fixed v5.0 UnifiedPocketBilinear + PMHCBiophysicsCore + FAMO + "
+            "DiT AdaLN-Zero SwiGLU + expressive asinh"
+        ),
+    },
 }
 
 _REPO_EXCLUDES = (
@@ -938,6 +1085,7 @@ def run_v50_phase12_suite(
             pmhc_biophysics_soft_coop=bool(preset["pmhc_biophysics_soft_coop"]),
             pmhc_biophysics_mlp_koff=bool(preset.get("pmhc_biophysics_mlp_koff", False)),
             apc_expressive_asinh=bool(preset.get("apc_expressive_asinh", False)),
+            apc_adaln_swiglu=bool(preset.get("apc_adaln_swiglu", False)),
         )
         arm_lr = float(preset.get("learning_rate", lr))
         training_cfg = default_training_config(
@@ -988,6 +1136,10 @@ def run_v50_phase12_suite(
             training_cfg["on_the_fly_elution_decoys"]["decoy_min_weight"] = float(
                 preset["decoy_min_weight"]
             )
+        if preset.get("otf_extra"):
+            training_cfg["on_the_fly_elution_decoys"].update(dict(preset["otf_extra"]))
+        if preset.get("famo_options") is not None:
+            training_cfg["famo_options"] = dict(preset["famo_options"])
         if preset.get("ema_decay") is not None:
             training_cfg["ema_decay"] = float(preset["ema_decay"])
         if preset.get("causal_cross_endpoint_negatives") is not None:
@@ -1006,8 +1158,10 @@ def run_v50_phase12_suite(
             if (use_qapc and shared_sources_qapc is not None)
             else shared_sources_base
         )
-        is_arch_upgrade = bool(preset["unified_pocket_bilinear"]) or bool(
-            preset["pmhc_biophysics_core"]
+        is_arch_upgrade = (
+            bool(preset["unified_pocket_bilinear"])
+            or bool(preset["pmhc_biophysics_core"])
+            or bool(preset.get("apc_adaln_swiglu", False))
         )
         manifest_path = work_fit / "manifest.json"
         manifest: dict[str, Any] = {

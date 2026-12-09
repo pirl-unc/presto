@@ -477,6 +477,8 @@ class PrestoConfig:
     pmhc_biophysics_mlp_koff: bool = False
     # Non-saturating asinh + widened sequence/length/allele APC/chaperone caps (v5.0 Phase 2b).
     apc_expressive_asinh: bool = False
+    # DiT AdaLN-Zero + SwiGLU peptide-MHC x APC conditioning (Wave 3, zero-init at WT & step 0).
+    apc_adaln_swiglu: bool = False
     # Output-side APM state bottleneck (0 = off; omitted from to_dict, contracts unchanged).
     state_bottleneck: int = 0
     state_mode: str = "structured"
@@ -657,6 +659,7 @@ class PrestoConfig:
             "pmhc_biophysics_soft_coop",
             "pmhc_biophysics_mlp_koff",
             "apc_expressive_asinh",
+            "apc_adaln_swiglu",
         ):
             if type(getattr(self, bname)) is not bool:
                 raise ValueError(f"{bname} must be boolean")
@@ -1030,6 +1033,8 @@ class PrestoConfig:
             del data["shared_processing_v2"]
         if not self.apc_expressive_asinh:
             del data["apc_expressive_asinh"]
+        if not self.apc_adaln_swiglu:
+            del data["apc_adaln_swiglu"]
         if self.candidate_junction_mode == "masked":
             del data["candidate_junction_mode"]
             del data["candidate_junction_temp"]
@@ -6575,6 +6580,16 @@ class Presto(nn.Module):
                     shared_pmhc_apc_all = 0.25 * torch.tanh(raw_pa_all)
                     shared_groove_shift_c = 0.15 * torch.tanh(raw_gs_c)
                     shared_edit_alpha_c = 0.25 * torch.tanh(raw_ea_c)
+                if sh.adaln_swiglu:
+                    if sh_flat is not None:
+                        apc_vec_c = sh_flat["apc_vecs"].index_select(0, cand_item_t)
+                    else:
+                        apc_vec_c = torch.stack(
+                            [v[4]["shared_inv"]["apc_vec"] for v in valid], dim=0
+                        )
+                    shared_pmhc_apc_all = shared_pmhc_apc_all + sh.compute_adaln_swiglu_pmhc(
+                        hidden_all, apc_vec_c.index_select(0, reg_to_cand)
+                    )
             shared_locus_shift_c = zero_c
             if sh.hla_columns:
                 cls1_c = [ci for ci, v in enumerate(valid) if v[3] == "I"]

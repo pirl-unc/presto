@@ -22,6 +22,7 @@ CONTROL_DEFAULTS = {
     "sampling_mode": "epoch",
     "loss_normalization": "observation_mean",
     "endpoint_loss_weights": {},
+    "famo_options": None,
     "schedule": [],
     "lr_schedule": None,
     "new_module_lr_scale": None,
@@ -298,8 +299,17 @@ def validate_controls(training, config, balance_by):
                 raise ValueError(f"apc_contrast_training {opt_key} must be nonnegative finite")
         if config.elution_staging != "affinity_downstream":
             raise ValueError("apc_contrast_training requires staged presentation")
-    if control(training, "loss_normalization") not in ("observation_mean", "per_endpoint"):
+    if control(training, "loss_normalization") not in ("observation_mean", "per_endpoint", "famo"):
         raise ValueError("unsupported loss_normalization")
+    famo_opts = control(training, "famo_options")
+    if famo_opts is not None:
+        if not isinstance(famo_opts, dict):
+            raise ValueError("famo_options must be an object or null")
+        _check_options(
+            famo_opts,
+            {"prior_weights", "lr", "gamma", "ema_beta", "min_weight", "max_weight"},
+            "famo_options",
+        )
     weights = control(training, "endpoint_loss_weights")
     if not isinstance(weights, dict):
         raise ValueError("endpoint_loss_weights must be an object")
