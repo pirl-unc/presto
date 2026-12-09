@@ -83,6 +83,7 @@ class PMHCBiophysicsCore(nn.Module):
         mhc_classes: tuple[str, ...] = ("I", "II"),
         pocket_slot_scheme: str = POCKET_SLOT_SCHEME_UNION46,
         soft_coop: bool = False,
+        mlp_koff_head: bool = False,
         kon_center: float = 4.0,
         kon_half_range: float = 3.0,
         koff_center: float = -3.5,
@@ -93,6 +94,7 @@ class PMHCBiophysicsCore(nn.Module):
         self.d_model = int(d_model)
         self.mhc_classes = tuple(mhc_classes)
         self.soft_coop = bool(soft_coop)
+        self.mlp_koff_head = bool(mlp_koff_head)
         self.kon_center = float(kon_center)
         self.kon_half_range = float(kon_half_range)
         self.koff_center = float(koff_center)
@@ -100,7 +102,15 @@ class PMHCBiophysicsCore(nn.Module):
         self.study_buckets = int(study_buckets)
 
         # Primary intrinsic rate predictors over post-interaction register representation h_r.
-        self.koff_head = nn.Linear(self.d_model, 1)
+        self.koff_head: nn.Module = (
+            nn.Sequential(
+                nn.Linear(self.d_model, self.d_model),
+                nn.GELU(),
+                nn.Linear(self.d_model, 1),
+            )
+            if self.mlp_koff_head
+            else nn.Linear(self.d_model, 1)
+        )
         self.kon_head = nn.Linear(self.d_model, 1)
         nn.init.zeros_(self.kon_head.weight)
         nn.init.zeros_(self.kon_head.bias)

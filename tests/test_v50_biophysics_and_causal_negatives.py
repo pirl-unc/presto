@@ -520,3 +520,76 @@ def test_teipp_guard_skips_tap_ko_anchors_on_signal_peptides():
     assert _looks_like_teipp_or_signal(sig_row) is True
     assert _looks_like_teipp_or_signal(hydro_row) is True
     assert _looks_like_teipp_or_signal(cyto_row) is False
+
+
+def test_v50_warm_start_transfers_decoder_and_pocket_bilinear_with_low_step0_shock(tmp_path):
+    """Migrating legacy v4 monotone_calibrated -> v5 MLP-koff + UnifiedPocketBilinear matches."""
+    from presto.models.defaults import default_model_config
+    from presto.models.presto import Presto, PrestoConfig
+    from presto.training.modular import initialize_from_checkpoint, save_checkpoint
+
+    torch.manual_seed(77)
+    mhc_i = _sample_mhc("I")
+    scales = {
+        ep: TargetScale(mean, std, 100)
+        for ep, (mean, std) in {
+            "ic50": (2.5, 1.4),
+            "ec50": (2.5, 1.4),
+            "kd": (2.4, 1.3),
+            "kd_via_ic50": (2.4, 1.3),
+            "kd_via_ec50": (2.4, 1.3),
+            "half_life": (2.0, 0.9),
+            "koff": (-3.5, 1.1),
+            "kon": (4.0, 0.8),
+            "td50": (52.0, 9.0),
+        }.items()
+    }
+    legacy_d = default_model_config(
+        d_model=32,
+        n_layers=1,
+        n_heads=4,
+        d_ff=64,
+        dropout=0.0,
+        assay_head_mode="monotone_calibrated",
+        groove_topology_embedding=True,
+    )
+    legacy_m = Presto(PrestoConfig.from_dict(legacy_d))
+    # Give direct_pocket_bilinear zero MLP so linear/bilinear transfer is testable directly
+    with torch.no_grad():
+        for cls in ("I", "II"):
+            nn_mod = legacy_m.direct_pocket_bilinear.by_class[cls]
+            nn_mod.mlp[-1].weight.zero_()
+            nn_mod.mlp[-1].bias.zero_()
+            # Make I and II factors identical so shared average is exact
+            nn_mod.pep_u.copy_(legacy_m.direct_pocket_bilinear.by_class["I"].pep_u)
+            nn_mod.mhc_v.copy_(legacy_m.direct_pocket_bilinear.by_class["I"].mhc_v)
+            nn_mod.pep_bias.copy_(legacy_m.direct_pocket_bilinear.by_class["I"].pep_bias)
+            nn_mod.mhc_bias.copy_(legacy_m.direct_pocket_bilinear.by_class["I"].mhc_bias)
+    ckpt_v4 = tmp_path / "legacy_b3.pt"
+    save_checkpoint(ckpt_v4, legacy_m, scales)
+
+    v5_d = dict(legacy_d)
+    v5_d["unified_pocket_bilinear"] = True
+    v5_d["pmhc_biophysics_core"] = True
+    v5_d["pmhc_biophysics_soft_coop"] = True
+    v5_d["pmhc_biophysics_mlp_koff"] = True
+    v5_m = Presto(PrestoConfig.from_dict(v5_d))
+    mig = initialize_from_checkpoint(v5_m, ckpt_v4, allow_interaction_expansion=True)
+    assert "biophysics_core.koff_head<-assay_layer.decoder" in mig["v50_warm_transferred"]
+    assert "unified_pocket_bilinear<-direct_pocket_bilinear" in mig["v50_warm_transferred"]
+
+    probe = [
+        Observation(
+            "ic1", "iedb", "ic50", "NLVPMVATV", (mhc_i,), value=100.0, unit="nM", split="train"
+        ),
+        Observation(
+            "ic2", "iedb", "ic50", "GILGFVFTL", (mhc_i,), value=5000.0, unit="nM", split="train"
+        ),
+    ]
+    legacy_m.eval()
+    v5_m.eval()
+    with torch.no_grad():
+        out_old = legacy_m(probe)
+        out_new = v5_m(probe)
+    for po, pn in zip(out_old, out_new, strict=True):
+        assert float(pn.value) == pytest.approx(float(po.value), abs=1e-2)

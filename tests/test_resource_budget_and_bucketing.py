@@ -19,8 +19,10 @@ from presto.training.resource_budget import (
     auto_prefetch_budget,
     available_host_ram_gb,
     configure_cpu_thread_budget,
+    estimate_row_work_units,
     microbatch_bucket_key,
     next_oom_backoff_rows,
+    pack_microbatch_indices,
     probe_micro_batch_max_rows,
 )
 
@@ -359,3 +361,112 @@ def test_auto_prefetch_and_cpu_thread_budget_respects_resources_and_overrides(
     )
     assert owned3 is False
     assert os.environ["OMP_NUM_THREADS"] == "3"
+
+
+def test_register_work_microbatch_packing_and_42mer_parity():
+    """Verify continuous register-work packing across 9mer I, 25mer I, 42mer II + parity."""
+    torch.manual_seed(202)
+    mhc_i = _mhc_i(0)
+    mhc_ii = _mhc_ii()
+
+    short_i = [
+        Observation(
+            observation_id=f"c1_9_{i}",
+            source="ms",
+            endpoint="elution_observation",
+            peptide="GILGFVFTL",
+            mhc=(mhc_i,),
+            value=float(i % 2),
+            unit="binary",
+            qualifier="=",
+            split="train",
+            context=Context(source_n="AAK", source_c="LLL"),
+        )
+        for i in range(6)
+    ]
+    long_i_25 = Observation(
+        observation_id="c1_25",
+        source="ms",
+        endpoint="elution_observation",
+        peptide="GILGFVFTLAAKKLLMMNNPPQQRR",
+        mhc=(mhc_i,),
+        value=1.0,
+        unit="binary",
+        qualifier="=",
+        split="train",
+    )
+    long_ii_42 = Observation(
+        observation_id="c2_42",
+        source="ms",
+        endpoint="elution_observation",
+        peptide="PKYVKQNTLKLATGMRNVPEKQTRAAKKLLMMNNPPQQRRSS",
+        mhc=(mhc_ii,),
+        value=1.0,
+        unit="binary",
+        qualifier="=",
+        split="train",
+    )
+    med_ii_15 = Observation(
+        observation_id="c2_15",
+        source="iedb",
+        endpoint="ic50",
+        peptide="PKYVKQNTLKLATGM",
+        mhc=(mhc_ii,),
+        value=250.0,
+        unit="nM",
+        qualifier="=",
+        split="train",
+    )
+
+    assert estimate_row_work_units(short_i[0]) < estimate_row_work_units(med_ii_15)
+    assert estimate_row_work_units(med_ii_15) < estimate_row_work_units(long_i_25)
+    assert estimate_row_work_units(long_i_25) < estimate_row_work_units(long_ii_42)
+
+    mixed = [long_ii_42, short_i[0], long_i_25, med_ii_15, *short_i[1:]]
+    # With max_rows=5 (max_work=7.5), short Class I rows pack together while 42-mer II isolates
+    chunks = pack_microbatch_indices(mixed, max_rows=5, class1_overhang=True)
+    assert len(chunks) >= 3
+    assert [mixed[i].observation_id for i in chunks[-1]] == ["c2_42"]
+
+    model_full = _small_model()
+    for mod in model_full.modules():
+        if isinstance(mod, torch.nn.Dropout):
+            mod.p = 0.0
+    scales = {
+        ep: TargetScale(2.0, 1.0, 100)
+        for ep in model_full.config.endpoints
+        if not endpoint_spec(ep).binary
+    }
+    model_full.biophysics_core.set_target_scales(scales)
+    model_mb = copy.deepcopy(model_full)
+    opt_full = torch.optim.AdamW(model_full.parameters(), lr=1e-3)
+    opt_mb = torch.optim.AdamW(model_mb.parameters(), lr=1e-3)
+
+    rf = train_step(
+        model_full,
+        opt_full,
+        mixed,
+        scales,
+        micro_batch_max_rows=None,
+        grad_clip_norm=5.0,
+        ms_response_elution_l2_weight=0.05,
+        track_coverage=False,
+    )
+    rm = train_step(
+        model_mb,
+        opt_mb,
+        mixed,
+        scales,
+        micro_batch_max_rows=5,
+        bucket_microbatches=True,
+        grad_clip_norm=5.0,
+        ms_response_elution_l2_weight=0.05,
+        track_coverage=False,
+    )
+    assert abs(rm["loss"] - rf["loss"]) < 1e-4
+    assert abs(rm["grad_norm"] - rf["grad_norm"]) < 1e-3
+    for (nf, pf), (nm, pm) in zip(
+        model_full.named_parameters(), model_mb.named_parameters(), strict=True
+    ):
+        assert nf == nm
+        assert torch.allclose(pf, pm, atol=1e-4), f"Param mismatch on {nf}"

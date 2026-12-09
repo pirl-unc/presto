@@ -8,7 +8,7 @@ from dataclasses import asdict
 import math
 import os
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import torch
 from torch.nn import functional as F
@@ -550,34 +550,32 @@ def train_step(
     if state_contrast is not None:
         full_diag_ids.update(id(r) for r in eff_rows)
 
-    use_microbatch = (
+    mb_chunks_idx: list[list[int]] | None = None
+    if (
         micro_batch_max_rows is not None
         and int(micro_batch_max_rows) > 0
-        and n_main > int(micro_batch_max_rows)
+        and n_main > 1
         and normalization == "observation_mean"
         and ranking is None
         and state_contrast is None
         and processing_bulk_decorr_weight == 0
-    )
+    ):
+        from .resource_budget import pack_microbatch_indices
 
-    if use_microbatch:
-        from .resource_budget import microbatch_bucket_key
+        cand_chunks = pack_microbatch_indices(
+            eff_rows,
+            int(micro_batch_max_rows),
+            class1_overhang=bool(getattr(model.config, "class1_overhang_registers", False)),
+            bucket=bool(bucket_microbatches),
+        )
+        if len(cand_chunks) > 1:
+            mb_chunks_idx = cand_chunks
 
-        mb_cap = int(micro_batch_max_rows)  # type: ignore[arg-type]
-        n_chunks = math.ceil(n_main / mb_cap)
-        chunk_size = math.ceil(n_main / n_chunks)
-        if bucket_microbatches and n_main > 1:
-            bucket_order = sorted(
-                range(n_main),
-                key=lambda idx: microbatch_bucket_key(eff_rows[idx]),
-            )
-            ordered_eff = [eff_rows[idx] for idx in bucket_order]
-            ordered_orig = [rows[idx] for idx in bucket_order]
-        else:
-            ordered_eff = eff_rows
-            ordered_orig = list(rows)
-        eff_chunks = [ordered_eff[i : i + chunk_size] for i in range(0, n_main, chunk_size)]
-        orig_chunks = [ordered_orig[i : i + chunk_size] for i in range(0, n_main, chunk_size)]
+    use_microbatch = mb_chunks_idx is not None
+
+    if use_microbatch and mb_chunks_idx is not None:
+        eff_chunks = [[eff_rows[idx] for idx in idxs] for idxs in mb_chunks_idx]
+        orig_chunks = [[rows[idx] for idx in idxs] for idxs in mb_chunks_idx]
         chunk_obs_counts = [
             sum(1 for r in ch if r.value is not None or r.endpoint == "identity")
             for ch in orig_chunks
@@ -2348,6 +2346,159 @@ def initialize_from_checkpoint(
                 current[k_i] = v_i - avg
                 current[k_ii] = v_ii - avg
                 shared_dpb_decomposed.append(suffix)
+    # Warm-start migration from legacy v4.x (assay_layer.decoder + direct_pocket_bilinear)
+    # into v5.0 (PMHCBiophysicsCore + UnifiedPocketBilinearBasis) with near-zero step-0 shock.
+    v50_warm_transferred: list[str] = []
+    if allow_interaction_expansion:
+        prev_sd = previous.state_dict()
+        ic50_sc = scales.get("ic50") if isinstance(scales, Mapping) else None
+        mu_ic50 = float(ic50_sc.mean) if ic50_sc is not None else 2.5
+        sd_ic50 = max(1e-6, float(ic50_sc.scale)) if ic50_sc is not None else 1.4
+        if hasattr(model, "biophysics_core") and not hasattr(previous, "biophysics_core"):
+            if isinstance(scales, Mapping):
+                model.biophysics_core.set_target_scales(scales)
+                current["biophysics_core.scale_means"] = (
+                    model.biophysics_core.scale_means.detach().clone()
+                )
+                current["biophysics_core.scale_stds"] = (
+                    model.biophysics_core.scale_stds.detach().clone()
+                )
+            base_kd = float(
+                model.biophysics_core.koff_center - model.biophysics_core.kon_center + 9.0
+            )
+            if (
+                "biophysics_core.koff_head.0.weight" in current
+                and "assay_layer.decoder.0.weight" in prev_sd
+                and current["biophysics_core.koff_head.0.weight"].shape
+                == prev_sd["assay_layer.decoder.0.weight"].shape
+                and current["biophysics_core.koff_head.2.weight"].shape
+                == prev_sd["assay_layer.decoder.2.weight"].shape
+            ):
+                current["biophysics_core.koff_head.0.weight"] = prev_sd[
+                    "assay_layer.decoder.0.weight"
+                ].to(dtype=current["biophysics_core.koff_head.0.weight"].dtype)
+                current["biophysics_core.koff_head.0.bias"] = prev_sd[
+                    "assay_layer.decoder.0.bias"
+                ].to(dtype=current["biophysics_core.koff_head.0.bias"].dtype)
+                current["biophysics_core.koff_head.2.weight"] = (
+                    prev_sd["assay_layer.decoder.2.weight"].to(
+                        dtype=current["biophysics_core.koff_head.2.weight"].dtype
+                    )
+                    * sd_ic50
+                )
+                current["biophysics_core.koff_head.2.bias"] = prev_sd[
+                    "assay_layer.decoder.2.bias"
+                ].to(dtype=current["biophysics_core.koff_head.2.bias"].dtype) * sd_ic50 + (
+                    mu_ic50 - base_kd
+                )
+                v50_warm_transferred.append("biophysics_core.koff_head<-assay_layer.decoder")
+        if (
+            hasattr(model, "unified_pocket_bilinear")
+            and not hasattr(previous, "unified_pocket_bilinear")
+            and hasattr(previous, "direct_pocket_bilinear")
+            and model.unified_pocket_bilinear.n_pocket_slots
+            == previous.direct_pocket_bilinear.n_pocket_slots
+        ):
+            r_new = int(model.unified_pocket_bilinear.d_rank)
+            old_u_key = "direct_pocket_bilinear.by_class.I.pep_u"
+            if old_u_key in prev_sd:
+                r_old = int(prev_sd[old_u_key].shape[-1])
+                if r_new >= r_old > 0:
+                    rank_scale = (float(r_new) / float(r_old)) ** 0.25
+                    classes_avail = [
+                        c
+                        for c in ("I", "II")
+                        if f"direct_pocket_bilinear.by_class.{c}.pep_u" in prev_sd
+                    ]
+
+                    def _dpb_mean(suffix: str) -> torch.Tensor:
+                        parts = []
+                        s_key = f"direct_pocket_bilinear.shared_{suffix}"
+                        s_val = prev_sd.get(s_key)
+                        for c in classes_avail:
+                            val = prev_sd[f"direct_pocket_bilinear.by_class.{c}.{suffix}"]
+                            if s_val is not None:
+                                val = val + s_val
+                            parts.append(val)
+                        return sum(parts[1:], parts[0].clone()) / float(len(parts))
+
+                    if classes_avail:
+                        for target_k, suffix in (
+                            ("unified_pocket_bilinear.shared_pep_u", "pep_u"),
+                            ("unified_pocket_bilinear.shared_mhc_v", "mhc_v"),
+                        ):
+                            dst = current[target_k].clone()
+                            dst[..., :r_old] = _dpb_mean(suffix).to(dtype=dst.dtype) * rank_scale
+                            if r_new > r_old:
+                                dst[..., r_old:] = dst[..., r_old:] * 0.05
+                            current[target_k] = dst
+                        for target_k, suffix in (
+                            ("unified_pocket_bilinear.shared_pep_bias", "pep_bias"),
+                            ("unified_pocket_bilinear.shared_mhc_bias", "mhc_bias"),
+                        ):
+                            current[target_k] = _dpb_mean(suffix).to(dtype=current[target_k].dtype)
+                        if "direct_pocket_bilinear.len_u" in prev_sd:
+                            dst_lu = current["unified_pocket_bilinear.len_u"].clone()
+                            dst_lu[..., :r_old] = (
+                                prev_sd["direct_pocket_bilinear.len_u"].to(dtype=dst_lu.dtype)
+                                * rank_scale
+                            )
+                            if r_new > r_old:
+                                dst_lu[..., r_old:] = dst_lu[..., r_old:] * 0.05
+                            current["unified_pocket_bilinear.len_u"] = dst_lu
+                            current["unified_pocket_bilinear.len_bias"] = prev_sd[
+                                "direct_pocket_bilinear.len_bias"
+                            ].to(dtype=current["unified_pocket_bilinear.len_bias"].dtype)
+                            current["unified_pocket_bilinear.len_linear.weight"] = prev_sd[
+                                "direct_pocket_bilinear.len_linear.weight"
+                            ].to(dtype=current["unified_pocket_bilinear.len_linear.weight"].dtype)
+                            current["unified_pocket_bilinear.len_linear.bias"] = prev_sd[
+                                "direct_pocket_bilinear.len_linear.bias"
+                            ].to(dtype=current["unified_pocket_bilinear.len_linear.bias"].dtype)
+                        aff_mult = sd_ic50 if hasattr(model, "biophysics_core") else 1.0
+                        if "direct_pocket_bilinear.shared_linear_energy.weight" in prev_sd:
+                            for p_end in ("weight", "bias"):
+                                src_k = f"direct_pocket_bilinear.shared_linear_energy.{p_end}"
+                                dst_k = (
+                                    f"unified_pocket_bilinear.task_readouts.affinity"
+                                    f".shared_linear.{p_end}"
+                                )
+                                current[dst_k] = (
+                                    prev_sd[src_k].to(dtype=current[dst_k].dtype) * aff_mult
+                                )
+                        for c in classes_avail:
+                            for p_end in ("weight", "bias"):
+                                src_k = f"direct_pocket_bilinear.by_class.{c}.linear_energy.{p_end}"
+                                dst_k = (
+                                    f"unified_pocket_bilinear.task_readouts.affinity"
+                                    f".by_class.{c}.linear.{p_end}"
+                                )
+                                if src_k in prev_sd and dst_k in current:
+                                    current[dst_k] = (
+                                        prev_sd[src_k].to(dtype=current[dst_k].dtype) * aff_mult
+                                    )
+                        current["unified_pocket_bilinear.task_bias_scale.affinity"] = torch.tensor(
+                            aff_mult,
+                            dtype=current["unified_pocket_bilinear.task_bias_scale.affinity"].dtype,
+                            device=current[
+                                "unified_pocket_bilinear.task_bias_scale.affinity"
+                            ].device,
+                        )
+                        current["unified_pocket_bilinear.task_len_scale.affinity"] = torch.tensor(
+                            aff_mult,
+                            dtype=current["unified_pocket_bilinear.task_len_scale.affinity"].dtype,
+                            device=current[
+                                "unified_pocket_bilinear.task_len_scale.affinity"
+                            ].device,
+                        )
+                        current["unified_pocket_bilinear.task_len_scale.elution"] = torch.tensor(
+                            0.0,
+                            dtype=current["unified_pocket_bilinear.task_len_scale.elution"].dtype,
+                            device=current["unified_pocket_bilinear.task_len_scale.elution"].device,
+                        )
+                        v50_warm_transferred.append(
+                            "unified_pocket_bilinear<-direct_pocket_bilinear"
+                        )
     model.load_state_dict(current, strict=True)
     model.assay_support = {key: previous.assay_support.get(key, 0) for key in model.assay_support}
     model.tcell_support = {
@@ -2525,6 +2676,7 @@ def initialize_from_checkpoint(
         "added_tcell_tracks": sorted(track.key for track in new_tcell_tracks - old_tcell_tracks),
         "removed_tcell_tracks": sorted(track.key for track in removed_tcell_tracks),
         "feature_projection": projected,
+        "v50_warm_transferred": v50_warm_transferred,
         "scales": {name: scale for name, scale in scales.items() if name in model.config.endpoints},
         "metadata": payload["metadata"],
     }

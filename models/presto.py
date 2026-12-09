@@ -473,6 +473,7 @@ class PrestoConfig:
     unified_pocket_elution_grad_scale: float = 0.25
     pmhc_biophysics_core: bool = False
     pmhc_biophysics_soft_coop: bool = False
+    pmhc_biophysics_mlp_koff: bool = False
     # Output-side APM state bottleneck (0 = off; omitted from to_dict, contracts unchanged).
     state_bottleneck: int = 0
     state_mode: str = "structured"
@@ -650,6 +651,7 @@ class PrestoConfig:
             "unified_pocket_bilinear",
             "pmhc_biophysics_core",
             "pmhc_biophysics_soft_coop",
+            "pmhc_biophysics_mlp_koff",
         ):
             if type(getattr(self, bname)) is not bool:
                 raise ValueError(f"{bname} must be boolean")
@@ -670,6 +672,8 @@ class PrestoConfig:
             )
         if self.pmhc_biophysics_soft_coop and not self.pmhc_biophysics_core:
             raise ValueError("pmhc_biophysics_soft_coop requires pmhc_biophysics_core=True")
+        if self.pmhc_biophysics_mlp_koff and not self.pmhc_biophysics_core:
+            raise ValueError("pmhc_biophysics_mlp_koff requires pmhc_biophysics_core=True")
         if type(self.elution_shared_processing) is not bool:
             raise ValueError("elution_shared_processing must be boolean")
         if self.elution_shared_processing and (
@@ -1011,6 +1015,9 @@ class PrestoConfig:
         if not self.pmhc_biophysics_core:
             del data["pmhc_biophysics_core"]
             del data["pmhc_biophysics_soft_coop"]
+            del data["pmhc_biophysics_mlp_koff"]
+        elif not self.pmhc_biophysics_mlp_koff:
+            del data["pmhc_biophysics_mlp_koff"]
         if not self.shared_processing_v2:
             del data["shared_processing_v2"]
         if self.candidate_junction_mode == "masked":
@@ -1579,6 +1586,7 @@ class Presto(nn.Module):
                     mhc_classes=config.mhc_classes,
                     pocket_slot_scheme=config.imgt_pocket_slot_scheme,
                     soft_coop=config.pmhc_biophysics_soft_coop,
+                    mlp_koff_head=config.pmhc_biophysics_mlp_koff,
                 )
         if self.assay_endpoints:
             with torch.random.fork_rng(devices=[]):

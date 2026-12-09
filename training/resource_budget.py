@@ -44,6 +44,73 @@ def microbatch_bucket_key(row: Any) -> tuple[int, int, int, int]:
     return (is_cls2, pep_len, len(mhc_tuple), flank_len)
 
 
+def estimate_row_work_units(row: Any, *, class1_overhang: bool = True) -> float:
+    """Continuous relative VRAM/compute cost of one row across all peptide lengths (7..42+).
+
+    Normalized so a single-allele 9-mer Class I row with 30-aa flanks costs ~1.0 unit:
+    - 8-14mer Class I (1 reg): ~1.0 unit
+    - 15mer Class II (7 regs): ~2.27 units
+    - 25mer Class I overhang (17 regs): ~4.85 units
+    - 42mer Class II (34 regs): ~10.5 units
+    - 6-allele donor bag: scales by 1 + 0.65 * (n_alleles - 1)
+    """
+    mhc_tuple = getattr(row, "mhc", ()) or ()
+    is_cls2 = any(getattr(m, "mhc_class", None) == "II" for m in mhc_tuple)
+    n_alleles = max(1, len(mhc_tuple))
+    pep_len = len(getattr(row, "peptide", "") or "")
+    ctx = getattr(row, "context", None)
+    flank_len = len(getattr(ctx, "source_n", None) or "") + len(
+        getattr(ctx, "source_c", None) or ""
+    )
+    n_regs = max(1, pep_len - 8) if (is_cls2 or (class1_overhang and pep_len >= 15)) else 1
+    reg_factor = 1.0 + 0.18 * float(max(0, n_regs - 1))
+    len_factor = 1.0 + float(max(0, pep_len + flank_len - 39)) / 64.0
+    allele_factor = 1.0 + 0.65 * float(max(0, n_alleles - 1))
+    return reg_factor * len_factor * allele_factor
+
+
+def pack_microbatch_indices(
+    rows: list[Any] | tuple[Any, ...],
+    max_rows: int,
+    *,
+    class1_overhang: bool = True,
+    bucket: bool = True,
+    work_multiplier: float = 1.5,
+) -> list[list[int]]:
+    """Pack row indices into length-sorted, register-work-budgeted microbatch chunks.
+
+    Each chunk holds at most ``max_rows`` rows AND at most ``max_rows * work_multiplier``
+    estimated work units (always at least 1 row per chunk), preventing long Class I
+    (15-25mer) or Class II (25-42mer) rows from concentrating into an OOM-inducing tail
+    chunk while keeping short Class I chunks wide and compute-saturated.
+    """
+    n = len(rows)
+    if n == 0:
+        return []
+    cap_rows = max(1, int(max_rows))
+    max_work = float(cap_rows) * max(1.0, float(work_multiplier))
+    order = (
+        sorted(range(n), key=lambda idx: microbatch_bucket_key(rows[idx]))
+        if (bucket and n > 1)
+        else list(range(n))
+    )
+    chunks: list[list[int]] = []
+    cur: list[int] = []
+    cur_work = 0.0
+    for idx in order:
+        w = estimate_row_work_units(rows[idx], class1_overhang=class1_overhang)
+        if cur and (len(cur) >= cap_rows or cur_work + w > max_work):
+            chunks.append(cur)
+            cur = [idx]
+            cur_work = w
+        else:
+            cur.append(idx)
+            cur_work += w
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
 def available_host_ram_gb() -> float | None:
     """Return available host RAM in GiB on Linux or macOS, or None if unreadable."""
     if sys.platform.startswith("linux"):

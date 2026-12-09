@@ -125,6 +125,75 @@ ARM_PRESETS: dict[str, dict[str, Any]] = {
             "Stopfer hipMHC abs + Sanz-Bravo ERAP2-OE)"
         ),
     },
+    "V1_warm_biophys_hard": {
+        "seed": 42,
+        "unified_pocket_bilinear": True,
+        "unified_pocket_elution_grad_scale": 0.25,
+        "pmhc_biophysics_core": True,
+        "pmhc_biophysics_soft_coop": False,
+        "pmhc_biophysics_mlp_koff": True,
+        "new_module_lr_scale": 2.5,
+        "causal_cross_endpoint_negatives": None,
+        "bio_prior_anchor_weight": 0.05,
+        "description": (
+            "Warm-transferred UnifiedPocketBilinearBasis + MLP koff_head PMHCBiophysicsCore "
+            "(hard Kd=koff/kon, zero step-0 shock, 2.5x new-module LR)"
+        ),
+    },
+    "V2_warm_biophys_soft": {
+        "seed": 42,
+        "unified_pocket_bilinear": True,
+        "unified_pocket_elution_grad_scale": 0.25,
+        "pmhc_biophysics_core": True,
+        "pmhc_biophysics_soft_coop": True,
+        "pmhc_biophysics_mlp_koff": True,
+        "new_module_lr_scale": 2.5,
+        "causal_cross_endpoint_negatives": None,
+        "bio_prior_anchor_weight": 0.05,
+        "description": (
+            "Warm-transferred UnifiedPocketBilinearBasis + MLP koff_head PMHCBiophysicsCore "
+            "(soft L2-shrunk delta_coop, zero step-0 shock, 2.5x new-module LR)"
+        ),
+    },
+    "V3_warm_biophys_cneg": {
+        "seed": 42,
+        "unified_pocket_bilinear": True,
+        "unified_pocket_elution_grad_scale": 0.25,
+        "pmhc_biophysics_core": True,
+        "pmhc_biophysics_soft_coop": True,
+        "pmhc_biophysics_mlp_koff": True,
+        "new_module_lr_scale": 2.5,
+        "causal_cross_endpoint_negatives": {
+            "enable_quant_nonbinder": True,
+            "quant_min_nm": 20000.0,
+            "quant_elution_weight": 0.25,
+            "quant_tcell_weight": 0.20,
+            "enable_qual_nonbinder": False,
+            "enable_unstable_half_life": True,
+            "unstable_max_min": 5.0,
+            "unstable_elution_weight": 0.15,
+            "unstable_tcell_weight": 0.15,
+            "max_emitted_per_step": 96,
+        },
+        "bio_prior_anchor_weight": 0.05,
+        "description": "V2_warm + CausalCrossEndpointNegativeGenerator (C1a>=20k nM + C2<=5 min)",
+    },
+    "V4_warm_biophys_qapc": {
+        "seed": 42,
+        "unified_pocket_bilinear": True,
+        "unified_pocket_elution_grad_scale": 0.25,
+        "pmhc_biophysics_core": True,
+        "pmhc_biophysics_soft_coop": True,
+        "pmhc_biophysics_mlp_koff": True,
+        "new_module_lr_scale": 2.5,
+        "causal_cross_endpoint_negatives": None,
+        "include_quant_apc": True,
+        "quant_per_step": 16,
+        "quant_weight": 0.35,
+        "quant_rank_weight": 0.15,
+        "bio_prior_anchor_weight": 0.05,
+        "description": "V2_warm + 201.9k quantitative APC contrasts",
+    },
 }
 
 _REPO_EXCLUDES = (
@@ -550,6 +619,7 @@ def run_v50_phase12_suite(
             unified_pocket_elution_grad_scale=float(preset["unified_pocket_elution_grad_scale"]),
             pmhc_biophysics_core=bool(preset["pmhc_biophysics_core"]),
             pmhc_biophysics_soft_coop=bool(preset["pmhc_biophysics_soft_coop"]),
+            pmhc_biophysics_mlp_koff=bool(preset.get("pmhc_biophysics_mlp_koff", False)),
         )
         training_cfg = default_training_config(
             steps=int(steps),
@@ -591,6 +661,8 @@ def run_v50_phase12_suite(
             training_cfg["causal_cross_endpoint_negatives"] = dict(
                 preset["causal_cross_endpoint_negatives"]
             )
+        if preset.get("new_module_lr_scale") is not None:
+            training_cfg["new_module_lr_scale"] = float(preset["new_module_lr_scale"])
 
         use_qapc = bool(preset.get("include_quant_apc", False))
         arm_sources = (
@@ -1206,8 +1278,11 @@ def run_v50_phase12_suite(
                     flush=True,
                 )
 
+        eval_only_saved_last = bool(
+            resume_skip_done and _vol_exists(f"{vol_arm_prefix}/last.pt")
+        )
         resume_arm = False
-        if resume_skip_done and _vol_exists(f"{vol_arm_prefix}/resume.pt"):
+        if not eval_only_saved_last and resume_skip_done and _vol_exists(f"{vol_arm_prefix}/resume.pt"):
             try:
                 res_p = _fetch_one(f"{vol_arm_prefix}/resume.pt", f"resume/{arm_name}/resume.pt")
                 res_hdr = torch.load(res_p, map_location="cpu", weights_only=True)
@@ -1247,37 +1322,70 @@ def run_v50_phase12_suite(
                     flush=True,
                 )
 
-        t_fit = time.monotonic()
-        if torch.cuda.is_available():
-            torch.cuda.reset_peak_memory_stats()
-        try:
-            summary = fit_index(
-                index,
-                raw_out,
-                device=device,
-                resume=resume_arm,
-                on_checkpoint=_on_checkpoint,
-            )
-        except Exception:
-            import traceback
-
-            tb_txt = traceback.format_exc()
-            print(f"[v50-p12:{arm_name}] FATAL ERROR:\n{tb_txt}", flush=True)
-            err_p = out_dir / "error.txt"
-            err_p.write_text(tb_txt, encoding="utf-8")
-            sync_err = [(err_p, f"{vol_arm_prefix}/error.txt")]
+        summary: dict[str, Any] = {}
+        fit_seconds = 0.0
+        peak_vram_gb = 0.0
+        if eval_only_saved_last:
+            last_p = _fetch_one(f"{vol_arm_prefix}/last.pt", f"resume/{arm_name}/last.pt")
+            shutil.copy2(last_p, raw_out / "last.pt")
+            for aux_fn in ("telemetry.jsonl", "val_trajectory.jsonl", "history.json"):
+                if _vol_exists(f"{vol_arm_prefix}/{aux_fn}"):
+                    aux_p = _fetch_one(
+                        f"{vol_arm_prefix}/{aux_fn}", f"resume/{arm_name}/{aux_fn}"
+                    )
+                    shutil.copy2(aux_p, raw_out / aux_fn)
+                    if aux_fn in ("telemetry.jsonl", "val_trajectory.jsonl", "history.json"):
+                        shutil.copy2(aux_p, out_dir / aux_fn)
             if (raw_out / "telemetry.jsonl").is_file():
-                shutil.copy2(raw_out / "telemetry.jsonl", out_dir / "telemetry.jsonl")
-                sync_err.append((raw_out / "telemetry.jsonl", f"{vol_arm_prefix}/telemetry.jsonl"))
-            with contextlib.suppress(Exception):
-                _sync_files_to_volume(sync_err)
-            raise
-        fit_seconds = time.monotonic() - t_fit
-        peak_vram_gb = (
-            round(torch.cuda.max_memory_allocated() / (1024**3), 2)
-            if torch.cuda.is_available()
-            else 0.0
-        )
+                t_lines = [
+                    json.loads(ln)
+                    for ln in (raw_out / "telemetry.jsonl").read_text(encoding="utf-8").splitlines()
+                    if ln.strip()
+                ]
+                if t_lines:
+                    fit_seconds = float(t_lines[-1].get("elapsed_s", 0.0))
+                    peak_vram_gb = float(
+                        max(float(r.get("vram_peak_gb", r.get("vram_gb", 0.0))) for r in t_lines)
+                    )
+            print(
+                f"[v50-p12:{arm_name}] Found completed last.pt on Modal Volume — "
+                f"skipping training and running final held-out eval directly!",
+                flush=True,
+            )
+        else:
+            t_fit = time.monotonic()
+            if torch.cuda.is_available():
+                torch.cuda.reset_peak_memory_stats()
+            try:
+                summary = fit_index(
+                    index,
+                    raw_out,
+                    device=device,
+                    resume=resume_arm,
+                    on_checkpoint=_on_checkpoint,
+                )
+            except Exception:
+                import traceback
+
+                tb_txt = traceback.format_exc()
+                print(f"[v50-p12:{arm_name}] FATAL ERROR:\n{tb_txt}", flush=True)
+                err_p = out_dir / "error.txt"
+                err_p.write_text(tb_txt, encoding="utf-8")
+                sync_err = [(err_p, f"{vol_arm_prefix}/error.txt")]
+                if (raw_out / "telemetry.jsonl").is_file():
+                    shutil.copy2(raw_out / "telemetry.jsonl", out_dir / "telemetry.jsonl")
+                    sync_err.append(
+                        (raw_out / "telemetry.jsonl", f"{vol_arm_prefix}/telemetry.jsonl")
+                    )
+                with contextlib.suppress(Exception):
+                    _sync_files_to_volume(sync_err)
+                raise
+            fit_seconds = time.monotonic() - t_fit
+            peak_vram_gb = (
+                round(torch.cuda.max_memory_allocated() / (1024**3), 2)
+                if torch.cuda.is_available()
+                else 0.0
+            )
 
         ckpt_src = raw_out / "last.pt"
         t_eval = time.monotonic()
