@@ -449,6 +449,11 @@ def test_full_modular_presto_v50_unified_biophysics_end_to_end_and_warmstart(tmp
     save_checkpoint(ckpt_v5, model, scales)
     reloaded, _, _ = load_checkpoint(ckpt_v5)
     assert hasattr(reloaded, "unified_pocket_bilinear") and hasattr(reloaded, "biophysics_core")
+    from presto.models.modular_dependencies import staged_elution_parameters
+
+    elut_deps = staged_elution_parameters(reloaded)
+    assert not any("kinetic_method_offset" in p for p in elut_deps)
+    assert not any("tm0_" in p or "td50_" in p for p in elut_deps)
 
     # Warm-start migration from legacy v4.10 checkpoint -> v5.0 unified biophysics model
     v410_d = default_model_config(

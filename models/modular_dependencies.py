@@ -3,6 +3,16 @@
 from ..data.modular import endpoint_spec, supervised_targets
 from ..data.modular_quantitative import quantity_domain
 
+# Core intrinsic thermodynamic/kinetic parameters shared by binding, stability, and elution.
+# Excludes optional per-assay-method / td50-only / training-only study offsets so predict()
+# on elution or binding never flags unobserved kinetic AssayMethod tokens as untrained.
+_BIOPHYSICS_CORE_PREFIXES = (
+    "biophysics_core.koff_head.",
+    "biophysics_core.kon_head.",
+    "biophysics_core.kon_pocket_scale",
+    "biophysics_core.coop_head.",
+)
+
 
 def staged_elution_parameters(model):
     """Parameters on the staged elution path: affinity decoder, stability head, processing."""
@@ -19,7 +29,7 @@ def staged_elution_parameters(model):
                 "elution_pmhc_mlp.",
                 "elution_pocket_bilinear.",
                 "unified_pocket_bilinear.",
-                "biophysics_core.",
+                *_BIOPHYSICS_CORE_PREFIXES,
                 "elution_mhc_abundance_",
                 "qual_binding_allele_offset.",
                 "elution_binding_",
@@ -30,8 +40,6 @@ def staged_elution_parameters(model):
                 "imgt_pocket_cross.",
                 "imgt_pocket_allele_encoder.",
                 "direct_pocket_bilinear.",
-                "unified_pocket_bilinear.",
-                "biophysics_core.",
                 "groove_self_attn.",
                 "groove_self_norm.",
                 "groove_self_gate",
@@ -100,7 +108,7 @@ def parameter_dependencies(model, target):
                 "imgt_pocket_allele_encoder.",
                 "direct_pocket_bilinear.",
                 "unified_pocket_bilinear.",
-                "biophysics_core.",
+                *_BIOPHYSICS_CORE_PREFIXES,
                 "groove_self_attn.",
                 "groove_self_norm.",
                 "groove_self_gate",
@@ -217,7 +225,7 @@ def parameter_dependencies(model, target):
             if hasattr(model, "unified_pocket_bilinear"):
                 prefixes.add("unified_pocket_bilinear.")
             if hasattr(model, "biophysics_core"):
-                prefixes.add("biophysics_core.")
+                prefixes.update(_BIOPHYSICS_CORE_PREFIXES)
             if hasattr(model, "assay_class_offset"):
                 for cls_key in (f"{target}__I", f"{target}__II"):
                     if cls_key in model.assay_class_offset:
@@ -230,7 +238,23 @@ def parameter_dependencies(model, target):
                 "kon",
                 "td50",
             ):
-                prefixes.add("biophysics_core.")
+                prefixes.update(_BIOPHYSICS_CORE_PREFIXES)
+                prefixes.update(
+                    (
+                        f"biophysics_core.kinetic_endpoint_bias.{target}",
+                        f"biophysics_core.kinetic_log_scale.{target}",
+                        f"biophysics_core.kinetic_class_offset.{target}__",
+                    )
+                )
+                if target == "td50":
+                    prefixes.update(
+                        (
+                            "biophysics_core.tm0_base.",
+                            "biophysics_core.tm0_pocket.",
+                            "biophysics_core.td50_alpha_raw",
+                            "biophysics_core.td50_beta_raw",
+                        )
+                    )
                 if hasattr(model, "unified_pocket_bilinear"):
                     prefixes.add("unified_pocket_bilinear.")
             if target == "half_life" and getattr(model.config, "stability_pocket_bilinear", False):
