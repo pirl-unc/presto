@@ -637,14 +637,18 @@ def test_negative_schedules_and_biological_apc_yield_priors():
     mhc_i = _sample_mhc("I")
     mhc_ii = _sample_mhc("II")
 
-    # 1. CausalCrossEndpointNegativeGenerator cosine decay schedule
+    # 1. CausalCrossEndpointNegativeGenerator cosine decay schedule + tcell_track train_step check
+    cfg_tc_d = default_model_config(d_model=32, n_layers=1, n_heads=4, d_ff=64, dropout=0.0)
+    cfg_tc = PrestoConfig.from_dict(cfg_tc_d)
+    assert len(cfg_tc.tcell_tracks) > 0
     gen = CausalCrossEndpointNegativeGenerator(
         config=CausalNegativeConfig(
             quant_elution_weight=0.40,
             quant_tcell_weight=0.20,
             schedule="cosine_decay",
             min_weight_scale=0.20,
-        )
+        ),
+        default_tcell_track=cfg_tc.tcell_tracks[0],
     )
     assert gen.weight_scale(0, 1000) == pytest.approx(1.0)
     assert gen.weight_scale(500, 1000) == pytest.approx(0.60)
@@ -658,6 +662,20 @@ def test_negative_schedules_and_biological_apc_yield_priors():
     w_end = [r.provenance["loss_weight"] for r in aug_end if r.provenance.get("causal_neg")]
     assert w_start == pytest.approx([0.40, 0.20])
     assert w_end == pytest.approx([0.08, 0.04])
+    tc_emitted = [r for r in aug_start if r.endpoint == "tcell_response"]
+    assert len(tc_emitted) == 1 and tc_emitted[0].tcell_track == cfg_tc.tcell_tracks[0]
+    from presto.models.presto import Presto
+    from presto.training.modular import train_step
+
+    tc_model = Presto(cfg_tc)
+    tc_opt = torch.optim.AdamW(tc_model.parameters(), lr=1e-3)
+    tc_res = train_step(
+        tc_model,
+        tc_opt,
+        aug_start,
+        {"ic50": TargetScale(2.5, 1.4, 100)},
+    )
+    assert math.isfinite(float(tc_res["loss"]))
 
     # 2. OnTheFlyElutionDecoySampler decoy_loss_weight + cosine decay schedule
     sampler = OnTheFlyElutionDecoySampler(

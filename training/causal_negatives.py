@@ -28,7 +28,7 @@ import math
 import threading
 from typing import Iterable, Sequence
 
-from ..data.modular import Context, MHCInput, Observation
+from ..data.modular import Context, MHCInput, Observation, TCellTrack
 from ..data.ms_equivalence import il_key
 
 _QUANT_BINDING_ENDPOINTS = frozenset({"ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50"})
@@ -79,8 +79,10 @@ class CausalCrossEndpointNegativeGenerator:
         *,
         config: CausalNegativeConfig | None = None,
         excluded_il_keys: set[str] | frozenset[str] | None = None,
+        default_tcell_track: TCellTrack | None = None,
     ) -> None:
         self.config = config or CausalNegativeConfig()
+        self.default_tcell_track = default_tcell_track
         self.positive_elution_pairs: set[tuple[str, str, str, str]] = set()
         self.positive_tcell_pairs: set[tuple[str, str, str, str]] = set()
         self.excluded_il_keys: frozenset[str] = (
@@ -243,6 +245,7 @@ class CausalCrossEndpointNegativeGenerator:
                         qualifier="=",
                         split="train",
                         context=Context(coreceptor="CD8" if cls_k == "I" else "CD4"),
+                        tcell_track=self.default_tcell_track,
                         provenance={
                             "synthetic": True,
                             "causal_neg": f"{rule_tag}_to_tcell",

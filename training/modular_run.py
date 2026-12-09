@@ -1409,8 +1409,22 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
             schedule=str(causal_neg_options.get("schedule", "constant")),
             min_weight_scale=float(causal_neg_options.get("min_weight_scale", 0.20)),
         )
+        default_tc_track = None
+        if model.config.tcell_tracks:
+            default_tc_track = next(
+                (
+                    t
+                    for t in model.config.tcell_tracks
+                    if "ifn" in str(getattr(t, "readout", "")).lower()
+                    or "elispot" in str(getattr(t, "assay_method", "")).lower()
+                ),
+                model.config.tcell_tracks[0],
+            )
         causal_neg_gen = CausalCrossEndpointNegativeGenerator(
-            pos_excl_rows, config=c_cfg, excluded_il_keys=excl_il
+            pos_excl_rows,
+            config=c_cfg,
+            excluded_il_keys=excl_il,
+            default_tcell_track=default_tc_track,
         )
         logging.info(
             "causal_cross_endpoint_negatives initialized: excl_il=%d pos_elut=%d pos_tc=%d",
