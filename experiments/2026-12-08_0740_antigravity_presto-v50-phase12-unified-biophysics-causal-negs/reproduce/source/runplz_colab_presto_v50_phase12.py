@@ -1899,45 +1899,16 @@ def main(
     warmup_steps: int = 150,
     eval_every_steps: int = 500,
     resume_skip_done: bool = True,
-    parallel: bool = False,
 ) -> None:
-    arm_list = [a.strip() for a in arms.split(",") if a.strip()]
-    if parallel and len(arm_list) > 1:
-        handles = [
-            (
-                arm_name,
-                run_v50_phase12_suite.spawn(
-                    arms_csv=arm_name,
-                    steps=steps,
-                    batch_size=batch_size,
-                    lr=lr,
-                    warmup_steps=warmup_steps,
-                    eval_every_steps=eval_every_steps,
-                    resume_skip_done=resume_skip_done,
-                ),
-            )
-            for arm_name in arm_list
-        ]
-        print(
-            f"[local] Spawned {len(handles)} parallel workers: {[a for a, _ in handles]}",
-            flush=True,
-        )
-        merged: dict[str, Any] = {}
-        for arm_name, handle in handles:
-            part = handle.get()
-            if isinstance(part, dict):
-                merged.update(part)
-        res: Any = merged
-    else:
-        res = run_v50_phase12_suite.remote(
-            arms_csv=arms,
-            steps=steps,
-            batch_size=batch_size,
-            lr=lr,
-            warmup_steps=warmup_steps,
-            eval_every_steps=eval_every_steps,
-            resume_skip_done=resume_skip_done,
-        )
+    res = run_v50_phase12_suite.remote(
+        arms_csv=arms,
+        steps=steps,
+        batch_size=batch_size,
+        lr=lr,
+        warmup_steps=warmup_steps,
+        eval_every_steps=eval_every_steps,
+        resume_skip_done=resume_skip_done,
+    )
     if isinstance(res, dict):
         exp_results_dir = Path("experiments") / EXP_NAME / "results"
         exp_results_dir.mkdir(parents=True, exist_ok=True)
