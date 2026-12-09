@@ -1598,3 +1598,20 @@ def test_wave4_continuous_length_union58_and_empirical_otf_lengths(tmp_path):
     c1_p, c2_p, _ = derive_empirical_elution_lengths(_FakeParquetIndex(pq_path), min_count=3)
     assert c1_p == tuple(range(8, 23))
     assert c2_p == tuple(range(12, 39))
+
+    # validate_controls accepts empirical_length_range and empirical_min_count cleanly
+    from presto.training.modular_controls import validate_controls
+
+    validate_controls(
+        {
+            "on_the_fly_elution_decoys": {
+                "proteome_parquet": str(pq_path),
+                "empirical_length_range": True,
+                "empirical_min_count": 5,
+                "k_uniform": 10,
+                "k_same_protein": 2,
+            }
+        },
+        parent_cfg,
+        ["endpoint", "mhc_class"],
+    )

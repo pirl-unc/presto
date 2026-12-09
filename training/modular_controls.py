@@ -165,6 +165,8 @@ def validate_controls(training, config, balance_by):
                 "class2_core_lengths",
                 "class2_core_fraction",
                 "class2_parent_length_fraction",
+                "empirical_length_range",
+                "empirical_min_count",
                 "hard_pool_size",
                 "k_hard",
                 "hard_negative_weight",
