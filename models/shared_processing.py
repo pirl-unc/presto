@@ -96,6 +96,7 @@ class SharedProcessingModule(nn.Module):
         self.config = config
         self.d_model = config.d_model
         self.v2 = bool(getattr(config, "shared_processing_v2", False))
+        self.expressive_asinh = bool(getattr(config, "apc_expressive_asinh", False))
         self.state_width = config.state_bottleneck if config.state_mode == "harmonized" else 0
         all_columns = build_shared_apc_columns(config)
         self.pan_columns = tuple(
@@ -473,7 +474,12 @@ class SharedProcessingModule(nn.Module):
         """Pure peptide+flank processing supply (zero MHC/APC dependency)."""
         base_hidden = self._base_supply_hidden(row, token_states, mhc_class)
         supply_cap = 2.25 if self.v2 else 1.35
-        return supply_cap * torch.tanh(self.supply_readout(base_hidden).squeeze(-1))
+        raw_s = self.supply_readout(base_hidden).squeeze(-1)
+        return (
+            supply_cap * torch.asinh(raw_s)
+            if self.expressive_asinh
+            else supply_cap * torch.tanh(raw_s)
+        )
 
     def compute_allele_invariant(
         self,
@@ -490,7 +496,11 @@ class SharedProcessingModule(nn.Module):
 
         gamma = pep_states.new_zeros(self.d_model)
         if self.state_width and apc_state is not None:
-            gamma = gamma + 0.35 * torch.tanh(self.state_film(apc_state))
+            gamma = gamma + (
+                0.60 * torch.asinh(self.state_film(apc_state))
+                if self.expressive_asinh
+                else 0.35 * torch.tanh(self.state_film(apc_state))
+            )
 
         yield_shift = pep_states.new_zeros(())
         apc_vec = None
@@ -499,22 +509,43 @@ class SharedProcessingModule(nn.Module):
             raw_pan = self.apc_features(cell)
             mask = self.apc_mask_i if mhc_class == "I" else self.apc_mask_ii
             masked_pan = raw_pan * mask
-            apc_vec = torch.tanh(self.apc_encoder(masked_pan))
-            gamma = gamma + 0.15 * torch.tanh(self.apc_film(apc_vec))
+            apc_vec = (
+                torch.asinh(self.apc_encoder(masked_pan))
+                if self.expressive_asinh
+                else torch.tanh(self.apc_encoder(masked_pan))
+            )
+            gamma = gamma + (
+                0.50 * torch.asinh(self.apc_film(apc_vec))
+                if self.expressive_asinh
+                else 0.15 * torch.tanh(self.apc_film(apc_vec))
+            )
             pan_weights = nonneg_bounded(self.yield_theta, cap=1.0) * self.pan_yield_caps
             yield_shift = (pan_weights * masked_pan).sum()
 
         supply_cap = 2.25 if self.v2 else 1.35
-        supply_core = supply_cap * torch.tanh(
-            self.supply_readout((1.0 + gamma) * base_hidden).squeeze(-1)
+        supply_raw = self.supply_readout((1.0 + gamma) * base_hidden).squeeze(-1)
+        supply_core = (
+            supply_cap * torch.asinh(supply_raw)
+            if self.expressive_asinh
+            else supply_cap * torch.tanh(supply_raw)
         )
         supply_shift = supply_core + yield_shift
 
         reg_feats = self._register_features(row.peptide, pep_states, register_candidates, mhc_class)
         reg_hidden = self.register_norm(F.gelu(self.register_input(reg_feats)))
         if apc_vec is not None:
-            reg_hidden = (1.0 + 0.30 * torch.tanh(self.register_apc_film(apc_vec))) * reg_hidden
-        reg_scores = 0.65 * torch.tanh(self.register_readout(reg_hidden).squeeze(-1))
+            reg_hidden = (
+                1.0
+                + (
+                    0.60 * torch.asinh(self.register_apc_film(apc_vec))
+                    if self.expressive_asinh
+                    else 0.30 * torch.tanh(self.register_apc_film(apc_vec))
+                )
+            ) * reg_hidden
+        reg_raw = self.register_readout(reg_hidden).squeeze(-1)
+        reg_scores = (
+            1.25 * torch.asinh(reg_raw) if self.expressive_asinh else 0.65 * torch.tanh(reg_raw)
+        )
 
         raw_hla = (
             self._encode_apc_columns(cell, self.hla_columns)
@@ -697,12 +728,20 @@ class SharedProcessingModule(nn.Module):
         gamma = base_hidden.new_zeros((bsz, self.d_model))
         if self.state_width:
             if apc_states_mat is not None:
-                gamma = gamma + 0.35 * torch.tanh(self.state_film(apc_states_mat))
+                gamma = gamma + (
+                    0.60 * torch.asinh(self.state_film(apc_states_mat))
+                    if self.expressive_asinh
+                    else 0.35 * torch.tanh(self.state_film(apc_states_mat))
+                )
             else:
                 has_state_idx = [i for i, it in enumerate(items) if it[4] is not None]
                 if has_state_idx:
                     st_stack = torch.stack([items[i][4] for i in has_state_idx], dim=0)
-                    st_film = 0.35 * torch.tanh(self.state_film(st_stack))
+                    st_film = (
+                        0.60 * torch.asinh(self.state_film(st_stack))
+                        if self.expressive_asinh
+                        else 0.35 * torch.tanh(self.state_film(st_stack))
+                    )
                     if len(has_state_idx) == bsz:
                         gamma = gamma + st_film
                     else:
@@ -725,8 +764,16 @@ class SharedProcessingModule(nn.Module):
                 dim=0,
             )
             masked_pans = raw_pans * pan_masks
-            apc_vecs = torch.tanh(self.apc_encoder(masked_pans))
-            gamma = gamma + 0.15 * torch.tanh(self.apc_film(apc_vecs))
+            apc_vecs = (
+                torch.asinh(self.apc_encoder(masked_pans))
+                if self.expressive_asinh
+                else torch.tanh(self.apc_encoder(masked_pans))
+            )
+            gamma = gamma + (
+                0.50 * torch.asinh(self.apc_film(apc_vecs))
+                if self.expressive_asinh
+                else 0.15 * torch.tanh(self.apc_film(apc_vecs))
+            )
             pan_weights = nonneg_bounded(self.yield_theta, cap=1.0) * self.pan_yield_caps
             yield_shifts = (masked_pans * pan_weights.unsqueeze(0)).sum(dim=-1)
             pmhc_apc_vecs = self.pmhc_apc_proj(apc_vecs)
@@ -734,8 +781,11 @@ class SharedProcessingModule(nn.Module):
             edit_apc_vecs = self.edit_apc(apc_vecs)
 
         supply_cap = 2.25 if self.v2 else 1.35
-        supply_cores = supply_cap * torch.tanh(
-            self.supply_readout((1.0 + gamma) * base_hidden).squeeze(-1)
+        supply_raws = self.supply_readout((1.0 + gamma) * base_hidden).squeeze(-1)
+        supply_cores = (
+            supply_cap * torch.asinh(supply_raws)
+            if self.expressive_asinh
+            else supply_cap * torch.tanh(supply_raws)
         )
         supply_shifts = supply_cores + yield_shifts
 
@@ -815,10 +865,19 @@ class SharedProcessingModule(nn.Module):
         )
         reg_hidden_all = self.register_norm(F.gelu(self.register_input(reg_feats_all)))
         if apc_vecs is not None:
-            reg_film_per_item = 1.0 + 0.30 * torch.tanh(self.register_apc_film(apc_vecs))
+            reg_film_per_item = 1.0 + (
+                0.60 * torch.asinh(self.register_apc_film(apc_vecs))
+                if self.expressive_asinh
+                else 0.30 * torch.tanh(self.register_apc_film(apc_vecs))
+            )
             reg_idx_t = torch.tensor(reg_item_idx, dtype=torch.long, device=reg_hidden_all.device)
             reg_hidden_all = reg_hidden_all * reg_film_per_item.index_select(0, reg_idx_t)
-        reg_scores_all = 0.65 * torch.tanh(self.register_readout(reg_hidden_all).squeeze(-1))
+        reg_raw_all = self.register_readout(reg_hidden_all).squeeze(-1)
+        reg_scores_all = (
+            1.25 * torch.asinh(reg_raw_all)
+            if self.expressive_asinh
+            else 0.65 * torch.tanh(reg_raw_all)
+        )
 
         # 4. Optional Class I HLA columns (batched)
         raw_hlas: list[torch.Tensor | None] = [None] * bsz
@@ -884,6 +943,7 @@ class SharedProcessingModule(nn.Module):
         invariant: dict[str, Any],
         pmhc_hidden: torch.Tensor | None = None,
         allele_groove_cache: dict[tuple[str, str], dict[str, torch.Tensor]] | None = None,
+        stability_scores: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
         """Combine cached row-level supply with MHC-candidate-specific selection terms."""
         reg_scores = invariant["reg_scores"]
@@ -915,14 +975,19 @@ class SharedProcessingModule(nn.Module):
         if apc_vec is not None:
             if pmhc_hidden is not None:
                 pmhc_centered = F.layer_norm(pmhc_hidden.detach(), (self.d_model,))
-                pmhc_apc_scores = 0.25 * torch.tanh(
-                    (self.pmhc_proj(pmhc_centered) * invariant["pmhc_apc_vec"]).sum(-1)
+                raw_pa = (self.pmhc_proj(pmhc_centered) * invariant["pmhc_apc_vec"]).sum(-1)
+                pmhc_apc_scores = (
+                    1.00 * torch.asinh(raw_pa)
+                    if self.expressive_asinh
+                    else 0.25 * torch.tanh(raw_pa)
                 )
-            groove_shift = 0.15 * torch.tanh(
-                (g_cached["groove_proj"] * invariant["groove_apc_vec"]).sum(-1)
+            raw_gs = (g_cached["groove_proj"] * invariant["groove_apc_vec"]).sum(-1)
+            groove_shift = (
+                0.75 * torch.asinh(raw_gs) if self.expressive_asinh else 0.15 * torch.tanh(raw_gs)
             )
-            edit_alpha = 0.25 * torch.tanh(
-                (g_cached["edit_groove"] * invariant["edit_apc_vec"]).sum(-1)
+            raw_ea = (g_cached["edit_groove"] * invariant["edit_apc_vec"]).sum(-1)
+            edit_alpha = (
+                0.60 * torch.asinh(raw_ea) if self.expressive_asinh else 0.25 * torch.tanh(raw_ea)
             )
 
         locus_shift = zero
@@ -932,7 +997,10 @@ class SharedProcessingModule(nn.Module):
             locus_gains = nonneg_bounded(self.hla_locus_gain, cap=0.60)
             locus_shift = (locus_gates * locus_gains * raw_hla).sum(-1)
 
-        edit_scores = edit_alpha * (affinity_direction * affinity_scores.detach())
+        edit_signal = affinity_direction * affinity_scores.detach()
+        if self.expressive_asinh and stability_scores is not None:
+            edit_signal = 0.5 * edit_signal + 0.5 * stability_scores.detach()
+        edit_scores = edit_alpha * edit_signal
         total_selection = reg_scores + pmhc_apc_scores + groove_shift + locus_shift + edit_scores
 
         diagnostics = {

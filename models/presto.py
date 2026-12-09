@@ -474,6 +474,8 @@ class PrestoConfig:
     pmhc_biophysics_core: bool = False
     pmhc_biophysics_soft_coop: bool = False
     pmhc_biophysics_mlp_koff: bool = False
+    # Non-saturating asinh + widened sequence/length/allele APC/chaperone caps (v5.0 Phase 2b).
+    apc_expressive_asinh: bool = False
     # Output-side APM state bottleneck (0 = off; omitted from to_dict, contracts unchanged).
     state_bottleneck: int = 0
     state_mode: str = "structured"
@@ -652,6 +654,7 @@ class PrestoConfig:
             "pmhc_biophysics_core",
             "pmhc_biophysics_soft_coop",
             "pmhc_biophysics_mlp_koff",
+            "apc_expressive_asinh",
         ):
             if type(getattr(self, bname)) is not bool:
                 raise ValueError(f"{bname} must be boolean")
@@ -1020,6 +1023,8 @@ class PrestoConfig:
             del data["pmhc_biophysics_mlp_koff"]
         if not self.shared_processing_v2:
             del data["shared_processing_v2"]
+        if not self.apc_expressive_asinh:
+            del data["apc_expressive_asinh"]
         if self.candidate_junction_mode == "masked":
             del data["candidate_junction_mode"]
             del data["candidate_junction_temp"]
@@ -1893,17 +1898,22 @@ class Presto(nn.Module):
     def _encode(self, rows: Sequence[Observation]):
         prepacked = getattr(self, "_prepacked_encode_buckets", None)
         prepacked_row_ids = getattr(self, "_prepacked_row_ids", None)
+        prevalid_ids = getattr(self, "_prevalidated_row_ids", None)
         is_cuda = self.device.type == "cuda"
         bucket_items = None
-        if (
-            prepacked is not None
-            and prepacked_row_ids is not None
-            and len(rows) == len(prepacked_row_ids)
-            and all(id(r) == rid for r, rid in zip(rows, prepacked_row_ids))
-        ):
-            if not prepacked:
-                return {}, {}
-            bucket_items = prepacked
+        if prepacked is not None and prepacked_row_ids is not None:
+            if len(rows) == len(prepacked_row_ids) and all(
+                id(r) == rid for r, rid in zip(rows, prepacked_row_ids)
+            ):
+                if not prepacked:
+                    return {}, {}
+                bucket_items = prepacked
+            elif (
+                len(rows) >= max(16, int(0.5 * len(prepacked_row_ids)))
+                and isinstance(prevalid_ids, (set, frozenset))
+                and all(id(r) in prevalid_ids for r in rows)
+            ):
+                bucket_items = prepacked
         if bucket_items is None:
             sequences: dict[str, None] = {}
             for row in rows:
@@ -4149,7 +4159,11 @@ class Presto(nn.Module):
             pmhc_res_pooled = torch.logsumexp(log_weights + pmhc_res_scores, 0)
             if self.config.elution_transmission_gating:
                 cap = float(self.config.elution_pmhc_residual_cap or 1.5)
-                pmhc_res_pooled = cap * torch.tanh(pmhc_res_pooled / cap)
+                pmhc_res_pooled = (
+                    cap * torch.asinh(pmhc_res_pooled / cap)
+                    if self.config.apc_expressive_asinh
+                    else cap * torch.tanh(pmhc_res_pooled / cap)
+                )
             terms["pmhc_residual"] = pmhc_res_pooled
             terms["pmhc_residual_scores"] = pmhc_res_scores
             total = total + pmhc_res_pooled
@@ -4234,6 +4248,7 @@ class Presto(nn.Module):
         hidden: torch.Tensor,
         precomputed_affinity: torch.Tensor | None,
         *,
+        precomputed_stability: torch.Tensor | None = None,
         batch_caches: dict[str, dict] | None = None,
         row_proc_cache: dict[tuple[Any, ...], dict[str, Any]] | None = None,
         proc_cache_key: tuple[Any, ...] | None = None,
@@ -4341,6 +4356,7 @@ class Presto(nn.Module):
                 shared_inv,
                 pmhc_hidden=hidden,
                 allele_groove_cache=allele_groove_cache,
+                stability_scores=precomputed_stability,
             )
             detached_log_w = (
                 endpoint_spec(aff_ep).register_direction
@@ -4756,6 +4772,13 @@ class Presto(nn.Module):
                     precomputed_affinity = self._apply_elution_affinity_grad_scale(
                         precomputed_affinity
                     )
+                staged_bio_stab = (
+                    self.biophysics_core.predict_kinetic_encoded(
+                        "half_life", bio_lat, mhc_class, include_assay_offset=False
+                    )
+                    if (self.elution_stability and use_biophys)
+                    else None
+                )
 
                 junc_attn_weights = None
                 if junction_variants and len(junction_variants) > 1:
@@ -4780,6 +4803,7 @@ class Presto(nn.Module):
                             cell,
                             hidden,
                             precomputed_affinity,
+                            precomputed_stability=staged_bio_stab,
                             batch_caches=batch_caches,
                             row_proc_cache=row_proc_cache,
                             proc_cache_key=(id(row_m), mhc_class, ctx_key),
@@ -4850,6 +4874,7 @@ class Presto(nn.Module):
                         cell,
                         hidden,
                         precomputed_affinity,
+                        precomputed_stability=staged_bio_stab,
                         batch_caches=batch_caches,
                         row_proc_cache=row_proc_cache,
                         proc_cache_key=(id(row), mhc_class, ctx_key),
@@ -4863,9 +4888,7 @@ class Presto(nn.Module):
                     )
                 )
                 staged_stab = (
-                    self.biophysics_core.predict_kinetic_encoded(
-                        "half_life", bio_lat, mhc_class, include_assay_offset=False
-                    )
+                    staged_bio_stab
                     if (self.elution_stability and use_biophys)
                     else self._half_life_intrinsic_scores(
                         hidden,
@@ -6465,6 +6488,7 @@ class Presto(nn.Module):
         shared_groove_shift_c: torch.Tensor | None = None
         shared_locus_shift_c: torch.Tensor | None = None
         shared_edit_alpha_c: torch.Tensor | None = None
+        bio_stab_for_edit: torch.Tensor | None = None
         if self.config.elution_shared_processing:
             sh = self.elution_shared
             sh_flat = proc_flat["shared_flat"] if proc_flat is not None else None
@@ -6532,15 +6556,19 @@ class Presto(nn.Module):
                         [v[4]["shared_inv"]["edit_apc_vec"] for v in valid], dim=0
                     )
                 pmhc_cent = nn.functional.layer_norm(hidden_all.detach(), (sh.d_model,))
-                shared_pmhc_apc_all = 0.25 * torch.tanh(
-                    (sh.pmhc_proj(pmhc_cent) * pmhc_apc_c.index_select(0, reg_to_cand)).sum(-1)
-                )
-                shared_groove_shift_c = 0.15 * torch.tanh(
-                    (g_proj_u.index_select(0, cand_al_t) * groove_apc_c).sum(-1)
-                )
-                shared_edit_alpha_c = 0.25 * torch.tanh(
-                    (e_proj_u.index_select(0, cand_al_t) * edit_apc_c).sum(-1)
-                )
+                raw_pa_all = (
+                    sh.pmhc_proj(pmhc_cent) * pmhc_apc_c.index_select(0, reg_to_cand)
+                ).sum(-1)
+                raw_gs_c = (g_proj_u.index_select(0, cand_al_t) * groove_apc_c).sum(-1)
+                raw_ea_c = (e_proj_u.index_select(0, cand_al_t) * edit_apc_c).sum(-1)
+                if sh.expressive_asinh:
+                    shared_pmhc_apc_all = 1.00 * torch.asinh(raw_pa_all)
+                    shared_groove_shift_c = 0.75 * torch.asinh(raw_gs_c)
+                    shared_edit_alpha_c = 0.60 * torch.asinh(raw_ea_c)
+                else:
+                    shared_pmhc_apc_all = 0.25 * torch.tanh(raw_pa_all)
+                    shared_groove_shift_c = 0.15 * torch.tanh(raw_gs_c)
+                    shared_edit_alpha_c = 0.25 * torch.tanh(raw_ea_c)
             shared_locus_shift_c = zero_c
             if sh.hla_columns:
                 cls1_c = [ci for ci, v in enumerate(valid) if v[3] == "I"]
@@ -6569,9 +6597,17 @@ class Presto(nn.Module):
                         l_gates_u.index_select(0, c1_al_t) * l_gains.unsqueeze(0) * raw_hla_c1
                     ).sum(-1)
                     shared_locus_shift_c = zero_c.index_copy(0, c1_t, l_vals.to(dtype=zero_c.dtype))
-            edit_scores_all = shared_edit_alpha_c.index_select(0, reg_to_cand) * (
-                aff_dir * aff_all.detach()
+            bio_stab_for_edit = (
+                self.biophysics_core.predict_kinetic_encoded(
+                    "half_life", bio_lat_all, "I", include_assay_offset=False
+                )
+                if (self.elution_stability and use_biophys and bio_lat_all is not None)
+                else None
             )
+            edit_sig_all = aff_dir * aff_all.detach()
+            if sh.expressive_asinh and bio_stab_for_edit is not None:
+                edit_sig_all = 0.5 * edit_sig_all + 0.5 * bio_stab_for_edit.detach()
+            edit_scores_all = shared_edit_alpha_c.index_select(0, reg_to_cand) * edit_sig_all
             shared_sel_all = (
                 reg_scores_all
                 + shared_pmhc_apc_all
@@ -6607,8 +6643,12 @@ class Presto(nn.Module):
         stab_all: torch.Tensor | None = None
         if self.elution_stability:
             if use_biophys and bio_lat_all is not None:
-                stab_all = self.biophysics_core.predict_kinetic_encoded(
-                    "half_life", bio_lat_all, "I", include_assay_offset=False
+                stab_all = (
+                    bio_stab_for_edit
+                    if (self.config.elution_shared_processing and bio_stab_for_edit is not None)
+                    else self.biophysics_core.predict_kinetic_encoded(
+                        "half_life", bio_lat_all, "I", include_assay_offset=False
+                    )
                 )
             else:
                 stab_all = (
@@ -6833,7 +6873,11 @@ class Presto(nn.Module):
                     pmhc_res_pooled_b = torch.logsumexp(log_w + pmhc_res_b, dim=1)
                 if self.config.elution_transmission_gating:
                     cap = float(self.config.elution_pmhc_residual_cap or 1.5)
-                    pmhc_res_pooled_b = cap * torch.tanh(pmhc_res_pooled_b / cap)
+                    pmhc_res_pooled_b = (
+                        cap * torch.asinh(pmhc_res_pooled_b / cap)
+                        if self.config.apc_expressive_asinh
+                        else cap * torch.tanh(pmhc_res_pooled_b / cap)
+                    )
                 total_b = total_b + pmhc_res_pooled_b
                 if r_len > 1:
                     log_w = (log_w + pmhc_res_b).log_softmax(dim=1)

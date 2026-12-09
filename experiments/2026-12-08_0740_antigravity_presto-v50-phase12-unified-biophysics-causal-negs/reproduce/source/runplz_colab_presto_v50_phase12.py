@@ -194,6 +194,103 @@ ARM_PRESETS: dict[str, dict[str, Any]] = {
         "bio_prior_anchor_weight": 0.05,
         "description": "V2_warm + 201.9k quantitative APC contrasts",
     },
+    "L1_lowlr_ema": {
+        "seed": 42,
+        "unified_pocket_bilinear": True,
+        "unified_pocket_elution_grad_scale": 0.25,
+        "pmhc_biophysics_core": True,
+        "pmhc_biophysics_soft_coop": True,
+        "pmhc_biophysics_mlp_koff": True,
+        "apc_expressive_asinh": True,
+        "learning_rate": 6e-5,
+        "new_module_lr_scale": 4.0,
+        "ema_decay": 0.995,
+        "elution_neg_focal_gamma": 1.50,
+        "causal_cross_endpoint_negatives": None,
+        "bio_prior_anchor_weight": 0.05,
+        "description": (
+            "Phase 2b: V2_warm + gentler backbone lr=6e-5 (4x new-module LR) + "
+            "EMA(0.995) + expressive non-saturating asinh APC/chaperone pathways"
+        ),
+    },
+    "L2_otfnorm_asinh": {
+        "seed": 42,
+        "unified_pocket_bilinear": True,
+        "unified_pocket_elution_grad_scale": 0.25,
+        "pmhc_biophysics_core": True,
+        "pmhc_biophysics_soft_coop": True,
+        "pmhc_biophysics_mlp_koff": True,
+        "apc_expressive_asinh": True,
+        "learning_rate": 6e-5,
+        "new_module_lr_scale": 4.0,
+        "ema_decay": 0.995,
+        "elution_neg_focal_gamma": 1.50,
+        "decoy_loss_weight": 2.0 / 13.0,
+        "decoy_weight_schedule": "cosine_decay",
+        "decoy_min_weight": 0.06,
+        "causal_cross_endpoint_negatives": {
+            "enable_quant_nonbinder": True,
+            "quant_min_nm": 20000.0,
+            "quant_elution_weight": 0.25,
+            "quant_tcell_weight": 0.20,
+            "enable_qual_nonbinder": False,
+            "enable_unstable_half_life": True,
+            "unstable_max_min": 5.0,
+            "unstable_elution_weight": 0.15,
+            "unstable_tcell_weight": 0.15,
+            "max_emitted_per_step": 96,
+            "schedule": "cosine_decay",
+            "min_weight_scale": 0.25,
+        },
+        "include_quant_apc": True,
+        "quant_per_step": 16,
+        "quant_weight": 0.35,
+        "quant_rank_weight": 0.15,
+        "bio_prior_anchor_weight": 0.05,
+        "description": (
+            "Phase 2b: L1 + OTF decoy weight normalization (2/13 -> 0.06 cosine decay) + "
+            "cosine-decayed causal negatives + 201.9k quant APC contrasts"
+        ),
+    },
+    "L3_otfnorm_focal_asinh": {
+        "seed": 42,
+        "unified_pocket_bilinear": True,
+        "unified_pocket_elution_grad_scale": 0.25,
+        "pmhc_biophysics_core": True,
+        "pmhc_biophysics_soft_coop": True,
+        "pmhc_biophysics_mlp_koff": True,
+        "apc_expressive_asinh": True,
+        "learning_rate": 6e-5,
+        "new_module_lr_scale": 4.0,
+        "ema_decay": 0.995,
+        "elution_neg_focal_gamma": 2.50,
+        "decoy_loss_weight": 2.0 / 13.0,
+        "decoy_weight_schedule": "cosine_decay",
+        "decoy_min_weight": 0.06,
+        "causal_cross_endpoint_negatives": {
+            "enable_quant_nonbinder": True,
+            "quant_min_nm": 20000.0,
+            "quant_elution_weight": 0.25,
+            "quant_tcell_weight": 0.20,
+            "enable_qual_nonbinder": False,
+            "enable_unstable_half_life": True,
+            "unstable_max_min": 5.0,
+            "unstable_elution_weight": 0.15,
+            "unstable_tcell_weight": 0.15,
+            "max_emitted_per_step": 96,
+            "schedule": "cosine_decay",
+            "min_weight_scale": 0.25,
+        },
+        "include_quant_apc": True,
+        "quant_per_step": 16,
+        "quant_weight": 0.35,
+        "quant_rank_weight": 0.15,
+        "bio_prior_anchor_weight": 0.05,
+        "description": (
+            "Phase 2b: L2 + stronger negative focal gamma=2.50 to concentrate gradient "
+            "on hard 1:999 false-positive elution tail"
+        ),
+    },
 }
 
 _REPO_EXCLUDES = (
@@ -641,7 +738,7 @@ def run_v50_phase12_suite(
         shutil.copy2(parent_src, parent_local)
 
         model_cfg = default_model_config(
-            elution_neg_focal_gamma=1.50,
+            elution_neg_focal_gamma=float(preset.get("elution_neg_focal_gamma", 1.50)),
             elution_proc_gate_max_scale=0.65,
             elution_ms_gate_max_scale=1.50,
             elution_stability_positive=True,
@@ -656,11 +753,13 @@ def run_v50_phase12_suite(
             pmhc_biophysics_core=bool(preset["pmhc_biophysics_core"]),
             pmhc_biophysics_soft_coop=bool(preset["pmhc_biophysics_soft_coop"]),
             pmhc_biophysics_mlp_koff=bool(preset.get("pmhc_biophysics_mlp_koff", False)),
+            apc_expressive_asinh=bool(preset.get("apc_expressive_asinh", False)),
         )
+        arm_lr = float(preset.get("learning_rate", lr))
         training_cfg = default_training_config(
             steps=int(steps),
             batch_size=int(batch_size),
-            learning_rate=float(lr),
+            learning_rate=arm_lr,
             seed=seed,
             proteome_parquet=str(proteome_p.resolve()),
             excluded_il_keys_path=str(excl_p.resolve()),
@@ -693,6 +792,20 @@ def run_v50_phase12_suite(
         training_cfg["on_the_fly_elution_decoys"]["k_same_protein"] = 2
         training_cfg["on_the_fly_elution_decoys"]["class2_core_lengths"] = list(range(13, 20))
         training_cfg["on_the_fly_elution_decoys"]["class2_core_fraction"] = 0.50
+        if preset.get("decoy_loss_weight") is not None:
+            training_cfg["on_the_fly_elution_decoys"]["decoy_loss_weight"] = float(
+                preset["decoy_loss_weight"]
+            )
+        if preset.get("decoy_weight_schedule") is not None:
+            training_cfg["on_the_fly_elution_decoys"]["decoy_weight_schedule"] = str(
+                preset["decoy_weight_schedule"]
+            )
+        if preset.get("decoy_min_weight") is not None:
+            training_cfg["on_the_fly_elution_decoys"]["decoy_min_weight"] = float(
+                preset["decoy_min_weight"]
+            )
+        if preset.get("ema_decay") is not None:
+            training_cfg["ema_decay"] = float(preset["ema_decay"])
         if preset.get("causal_cross_endpoint_negatives") is not None:
             training_cfg["causal_cross_endpoint_negatives"] = dict(
                 preset["causal_cross_endpoint_negatives"]

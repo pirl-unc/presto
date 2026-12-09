@@ -691,3 +691,181 @@ def test_negative_schedules_and_biological_apc_yield_priors():
     assert "cytokine:IL4" in pool.yield_buckets
     assert "cytokine:IL2" not in pool.yield_buckets
     assert "gene:TAP1" in pool.yield_buckets
+
+
+def test_apc_expressive_asinh_parity_gradients_editor_exemption_and_prefetch_subset():
+    """Verify apc_expressive_asinh parity, non-vanishing grads, editor exemption & prefetch."""
+    from presto.data.modular import ContextAssertion
+    from presto.models.defaults import default_model_config
+    from presto.models.presto import Presto, PrestoConfig
+    from presto.training.apc_contrasts import APCContrastPool
+
+    torch.manual_seed(123)
+    mhc_i = _sample_mhc("I")
+    mhc_ii = _sample_mhc("II")
+    cfg_d = default_model_config(
+        d_model=32,
+        n_layers=1,
+        n_heads=4,
+        d_ff=64,
+        dropout=0.0,
+        assay_head_mode="monotone_calibrated",
+        groove_topology_embedding=True,
+        unified_pocket_bilinear=True,
+        pmhc_biophysics_core=True,
+        pmhc_biophysics_soft_coop=True,
+        pmhc_biophysics_mlp_koff=True,
+        apc_expressive_asinh=True,
+    )
+    cfg_d["interventions"] = [
+        "knockout:TAP1",
+        "knockout:TAPBP",
+        "knockout:ERAP1",
+        "knockout:ERAP2",
+        "knockout:TAPBPR",
+        "knockout:HLA-DM",
+    ]
+    cfg = PrestoConfig.from_dict(cfg_d)
+    assert cfg.to_dict()["apc_expressive_asinh"] is True
+    model = Presto(cfg)
+    model.biophysics_core.set_target_scales(
+        {
+            "ic50": TargetScale(2.5, 1.4, 100),
+            "half_life": TargetScale(2.0, 0.9, 100),
+            "koff": TargetScale(-3.5, 1.1, 100),
+            "kon": TargetScale(4.0, 0.8, 100),
+            "td50": TargetScale(52.0, 9.0, 100),
+        }
+    )
+
+    # Give non-zero weights to zero-initialized residual/edit/APC projections so parity is strict
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if (
+                any(
+                    k in name
+                    for k in (
+                        "elution_shared.",
+                        "apm_state.",
+                        "elution_pmhc_mlp",
+                    )
+                )
+                and p.ndim >= 2
+            ):
+                p.normal_(0.0, 0.25)
+
+    rows = [
+        Observation(
+            "wt1",
+            "ms",
+            "elution_observation",
+            "NLVPMVATV",
+            (mhc_i,),
+            value=1.0,
+            unit="binary",
+            split="train",
+            context=Context(source_n="KLMNP", source_c="QRSTV"),
+        ),
+        Observation(
+            "tapbp_ko",
+            "ms",
+            "elution_observation",
+            "NLVPMVATV",
+            (mhc_i,),
+            value=1.0,
+            unit="binary",
+            split="train",
+            context=Context(
+                source_n="KLMNP",
+                source_c="QRSTV",
+                interventions={"knockout:TAPBP": ContextAssertion("present")},
+            ),
+        ),
+        Observation(
+            "erap1_ko",
+            "ms",
+            "elution_observation",
+            "ANLVPMVATV",
+            (mhc_i,),
+            value=1.0,
+            unit="binary",
+            split="train",
+            context=Context(
+                source_n="KLMNP",
+                source_c="QRSTV",
+                interventions={"knockout:ERAP1": ContextAssertion("present")},
+            ),
+        ),
+        Observation(
+            "tap1_ko",
+            "ms",
+            "elution_observation",
+            "NLVPMVATV",
+            (mhc_i,),
+            value=0.0,
+            unit="binary",
+            split="train",
+            context=Context(interventions={"knockout:TAP1": ContextAssertion("present")}),
+        ),
+        Observation(
+            "dm_ko_ii",
+            "ms",
+            "elution_observation",
+            "PKYVKQNTLKLAT",
+            (mhc_ii,),
+            value=1.0,
+            unit="binary",
+            split="train",
+            context=Context(interventions={"knockout:HLA-DM": ContextAssertion("present")}),
+        ),
+    ]
+
+    # 1. Exact vectorized vs non-vectorized parity under apc_expressive_asinh + biophysics_core
+    model.eval()
+    with torch.no_grad():
+        model._disable_batch_vectorization = False
+        out_vec = model(rows)
+        model._disable_batch_vectorization = True
+        out_seq = model(rows)
+        model._disable_batch_vectorization = False
+    for pv, ps in zip(out_vec, out_seq, strict=True):
+        assert float(pv.value) == pytest.approx(float(ps.value), abs=1e-4)
+
+    # 2. Non-vanishing asinh gradient vs saturating tanh at large pre-activation (z=5.0)
+    z_asinh = torch.tensor(5.0, requires_grad=True)
+    torch.asinh(z_asinh).backward()
+    z_tanh = torch.tensor(5.0, requires_grad=True)
+    torch.tanh(z_tanh).backward()
+    assert float(z_asinh.grad) > 100.0 * float(z_tanh.grad)
+
+    # 3. Repertoire trimmers/editors (ERAP1/ERAP2/TAPBPR) exempted from flat yield_buckets
+    pool = APCContrastPool(rows, cfg)
+    assert "gene:TAP1" in pool.yield_buckets
+    assert "gene:ERAP1" not in pool.yield_buckets
+    assert "gene:ERAP2" not in pool.yield_buckets
+    assert "gene:TAPBPR" not in pool.yield_buckets
+
+    # 4. Prefetcher subset hit in _encode(): subset of >=16 & >=50% prepacked rows reuses cache
+    from presto.training.cuda_prefetch import prepack_batch_cpu, prepared_batch_context
+
+    aa = "ACDEFGHIKLMNPQRSTVWY"
+    many_rows = [
+        Observation(
+            f"p{i}",
+            "ms",
+            "elution_observation",
+            f"NLVPMVA{aa[i % 20]}{aa[(i * 3) % 20]}",
+            (mhc_i,),
+            value=1.0,
+            unit="binary",
+            split="train",
+        )
+        for i in range(20)
+    ]
+    prepacked = prepack_batch_cpu(many_rows, config=cfg, pin_memory=False, warm_caches=False)
+    subset_rows = many_rows[:18]
+    with prepared_batch_context(model, prepacked), torch.no_grad():
+        encoded_sub, _ = model._encode(subset_rows)
+    # Reusing the prepacked batch encodes all 20 unique peptides in one pass (including p19)
+    assert many_rows[19].peptide in encoded_sub
+    assert encoded_sub[subset_rows[0].peptide].shape == (cfg.d_model,)

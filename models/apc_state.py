@@ -123,6 +123,7 @@ class HarmonizedAPCState(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.config = config
+        self.expressive_asinh = bool(getattr(config, "apc_expressive_asinh", False))
         self.columns = apc_columns(config)
         if not self.columns:
             raise ValueError("harmonized APC state requires allocated context inputs")
@@ -258,7 +259,11 @@ class HarmonizedAPCState(nn.Module):
         masks_2 = torch.stack([self.mask_i, self.mask_ii], dim=0)
         masks = masks_2.index_select(0, cls_idx)
         masked_feats = features * masks
-        states = torch.tanh(self.encoder(masked_feats))
+        states = (
+            torch.asinh(self.encoder(masked_feats))
+            if self.expressive_asinh
+            else torch.tanh(self.encoder(masked_feats))
+        )
         supplies = (self.supply(source_vecs) * states).sum(-1)
         if self.monotonic_tpm_gate:
             raw = F.softplus(self.tpm_mono_raw) - math.log(2.0)
@@ -294,7 +299,11 @@ class HarmonizedAPCState(nn.Module):
         )
         source_vecs = torch.stack([sv for _, _, _, sv in items], dim=0)
         masked_feats = features * masks
-        states = torch.tanh(self.encoder(masked_feats))
+        states = (
+            torch.asinh(self.encoder(masked_feats))
+            if self.expressive_asinh
+            else torch.tanh(self.encoder(masked_feats))
+        )
         supplies = (self.supply(source_vecs) * states).sum(-1)
         if self.monotonic_tpm_gate:
             raw = F.softplus(self.tpm_mono_raw) - math.log(2.0)
@@ -334,7 +343,11 @@ class HarmonizedAPCState(nn.Module):
     def compute_state_and_supply(self, components, cell, mhc_class, source_vector):
         features = self.features(components, cell)
         mask = self.mask_i if mhc_class == "I" else self.mask_ii
-        state = torch.tanh(self.encoder(features * mask))
+        state = (
+            torch.asinh(self.encoder(features * mask))
+            if self.expressive_asinh
+            else torch.tanh(self.encoder(features * mask))
+        )
         supply = (self.supply(source_vector) * state).sum(-1)
         if self.monotonic_tpm_gate:
             raw = F.softplus(self.tpm_mono_raw) - math.log(2.0)

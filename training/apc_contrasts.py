@@ -39,7 +39,7 @@ from .modular_controls import study_of
 from .processing_pairs import PAIR_KEY
 
 QUANT_CONTRAST_KEY = "apc_quantitative_contrast"
-APC_POOL_CACHE_VERSION = 2
+APC_POOL_CACHE_VERSION = 3
 
 # Biologically validated cytokine -> MHC presentation upregulator scope.
 # Excludes IL2 (T-cell proliferation/survival cytokine, not an APC MHC upregulator).
@@ -49,6 +49,10 @@ _CYTOKINE_YIELD_CLASSES: dict[str, tuple[str, ...]] = {
     "GMCSF": ("II",),
     "IL4": ("II",),
 }
+# Repertoire trimmers/editors remodel sequence & length specificity rather than collapsing
+# uniform bulk surface yield (e.g. ERAP1/2 KO rescues long 10-25mer peptides; TAPBPR edits
+# kinetically in non-ER compartments). Supervise them via selectivity & quant FC, not flat yield.
+_REPERTOIRE_EDITOR_GENES: frozenset[str] = frozenset({"ERAP1", "ERAP2", "TAPBPL", "TAPBPR"})
 
 
 def _active_apc_signature(
@@ -462,11 +466,14 @@ class APCContrastPool:
 
         # Signed counterfactual yield buckets + HLA cross-locus orthogonality
         configured_interventions = set(config.interventions)
+        exempt_editors = bool(getattr(config, "apc_expressive_asinh", False))
         for claim in config.interventions:
             parsed = parse_gene_perturbation(claim)
             if parsed is None:
                 continue
             kind, gene = parsed
+            if exempt_editors and gene in _REPERTOIRE_EDITOR_GENES:
+                continue
             polarity = apm_gene_direction(gene)
             sign = (-1.0 if kind in ("knockout", "knockdown") else 1.0) * polarity
             severity = 0.5 if kind == "knockdown" else 1.0
@@ -515,6 +522,8 @@ class APCContrastPool:
         # Complete adjacent KO < KD < WT < OE severity ladder inside each gene's yield bucket
         if getattr(config, "elution_shared_processing", False):
             for gene in supported_perturbation_genes(config.interventions):
+                if exempt_editors and gene in _REPERTOIRE_EDITOR_GENES:
+                    continue
                 if gene in HLA_LOCUS_GENES:
                     pool = by_hla_locus.get(gene, [])[:128]
                     for idx in pool:
@@ -627,6 +636,7 @@ class APCContrastPool:
             "interventions": sorted(getattr(config, "interventions", ())),
             "cytokines": sorted(getattr(config, "cytokines", ())),
             "elution_shared_processing": bool(getattr(config, "elution_shared_processing", False)),
+            "apc_expressive_asinh": bool(getattr(config, "apc_expressive_asinh", False)),
         }
         return hashlib.sha256(
             json.dumps(sig, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -691,7 +701,7 @@ class APCContrastPool:
         cache_file = (
             Path(raw_dir).resolve() / f"apc_pool_{key[:20]}.pt" if (raw_dir and key) else None
         )
-        if cache_file is not None and cache_file.is_file():
+        if cache_file is not None and key is not None and cache_file.is_file():
             try:
                 payload = torch.load(cache_file, map_location="cpu", weights_only=True)
                 return cls.from_cache_dict(payload, expected_key=key)
