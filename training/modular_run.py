@@ -1525,27 +1525,56 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
         order = state["order"]
         epoch_exposures = Counter(state["epoch_exposures"])
         is_cuda_dev = str(device).startswith("cuda") and torch.cuda.is_available()
+        from .resource_budget import (
+            analytic_micro_batch_max_rows,
+            auto_prefetch_budget,
+            available_host_ram_gb,
+            configure_cpu_thread_budget,
+            next_oom_backoff_rows,
+            probe_micro_batch_max_rows,
+        )
+
         auto_micro_max_rows: int | None = None
+        _env_mb_pinned = False
+        vram_probed = False
         if is_cuda_dev:
             _env_mb = os.environ.get("PRESTO_MICRO_BATCH_MAX_ROWS", "").strip()
             if _env_mb:
                 auto_micro_max_rows = max(32, int(_env_mb))
+                _env_mb_pinned = True
             else:
                 _total_vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024**3)
-                # Empirically ~36 MB worst-case peak VRAM/expanded row (Class II 25-mer spikes);
-                # reserve 5 GB for model + AdamW + CUDA context and budget 78% of remaining VRAM.
-                _safe_vram_gb = max(4.0, (_total_vram_gb - 5.0) * 0.78)
-                auto_micro_max_rows = max(64, (int(_safe_vram_gb / 0.036) // 32) * 32)
+                auto_micro_max_rows = analytic_micro_batch_max_rows(_total_vram_gb)
             logging.info(
-                "vram-budget: total_vram=%.2fGB -> auto_micro_max_rows=%d",
+                "vram-budget: total_vram=%.2fGB -> analytic_micro_max_rows=%d%s",
                 torch.cuda.get_device_properties(device).total_memory / (1024**3),
                 auto_micro_max_rows,
+                " (env-pinned)" if _env_mb_pinned else "",
             )
         use_prefetch = (
             not replay_indices and len(order) - state["position"] >= training["batch_size"] * 2
         )
-        prefetch_depth = 4
-        prefetch_workers = 4 if is_cuda_dev else 2
+        _avail_ram_gb = available_host_ram_gb()
+        prefetch_workers, prefetch_depth = auto_prefetch_budget(
+            is_cuda=is_cuda_dev,
+            available_ram_gb=_avail_ram_gb,
+        )
+        _cpu_threads, _cpu_threads_auto = configure_cpu_thread_budget(
+            prefetch_workers=prefetch_workers if use_prefetch else 0,
+            is_cuda=is_cuda_dev,
+        )
+        logging.info(
+            "host-budget: cpus=%d avail_ram=%s -> prefetch_workers=%d prefetch_depth=%d "
+            "cpu_threads=%d (%s)",
+            os.cpu_count() or 1,
+            f"{_avail_ram_gb:.1f}GB" if _avail_ram_gb is not None else "unknown",
+            prefetch_workers if use_prefetch else 0,
+            prefetch_depth if use_prefetch else 0,
+            _cpu_threads,
+            "auto" if _cpu_threads_auto else "env",
+        )
+        lifetime_peak_vram_gb = 0.0
+        last_win_vram_gb = 0.0
         prefetcher = (
             CudaBatchPrefetcher(
                 config=model.config,
@@ -1931,8 +1960,40 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
                     ),
                     **extra_step_options,
                 }
+                if (
+                    is_cuda_dev
+                    and not vram_probed
+                    and not _env_mb_pinned
+                    and auto_micro_max_rows is not None
+                    and os.environ.get("PRESTO_DISABLE_VRAM_PROBE", "").strip() != "1"
+                ):
+                    vram_probed = True
+                    _probe_amp = (
+                        torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
+                        if bool(control(training, "amp_bfloat16"))
+                        else contextlib.nullcontext()
+                    )
+                    _probed_cap, _probe_info = probe_micro_batch_max_rows(
+                        model,
+                        step_rows,
+                        scales,
+                        device,
+                        analytic_cap=auto_micro_max_rows,
+                        amp_ctx=_probe_amp,
+                    )
+                    if _probe_info.get("probed"):
+                        logging.info(
+                            "vram-probe: probe_rows=%d mb_per_row=%.2f non_torch=%.2fGB -> "
+                            "auto_micro_max_rows=%d (analytic=%d)",
+                            int(_probe_info.get("probe_rows", 0)),
+                            float(_probe_info.get("mb_per_row", 0.0)),
+                            float(_probe_info.get("non_torch_gb", 0.0)),
+                            _probed_cap,
+                            auto_micro_max_rows,
+                        )
+                        auto_micro_max_rows = _probed_cap
                 step = None
-                for _oom_attempt in range(4):
+                for _oom_attempt in range(5):
                     try:
                         with prepared_batch_context(model, prepared_batch):
                             step = train_step(
@@ -1945,14 +2006,18 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
                             )
                         break
                     except torch.OutOfMemoryError:
-                        if not is_cuda_dev or _oom_attempt >= 3:
+                        if not is_cuda_dev or _oom_attempt >= 4:
                             raise
                         optimizer.zero_grad(set_to_none=True)
                         prepared_batch = None
                         torch.cuda.empty_cache()
                         prev_cap = auto_micro_max_rows or len(step_rows)
-                        auto_micro_max_rows = max(
-                            32, min(prev_cap // 2, max(32, len(step_rows) // 2))
+                        auto_micro_max_rows = next_oom_backoff_rows(
+                            prev_cap,
+                            len(step_rows),
+                            factor=0.75,
+                            min_rows=32,
+                            step=16,
                         )
                         print(
                             f"[oom-backoff] step={next_step_num} OOM at rows={len(step_rows)} "
@@ -2004,11 +2069,13 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
                     )
                     _recent = state["epoch_losses"][-100:]
                     _rmean = sum(_recent) / len(_recent) if _recent else step["loss"]
-                    _vram_gb = (
-                        round(torch.cuda.max_memory_allocated() / (1024**3), 2)
-                        if is_cuda_dev
-                        else 0.0
-                    )
+                    _vram_gb = 0.0
+                    if is_cuda_dev:
+                        _vram_raw = torch.cuda.max_memory_allocated(device) / (1024**3)
+                        lifetime_peak_vram_gb = max(lifetime_peak_vram_gb, _vram_raw)
+                        last_win_vram_gb = _vram_raw
+                        _vram_gb = round(_vram_raw, 2)
+                        torch.cuda.reset_peak_memory_stats(device)
                     _telem_row = {
                         "step": _cur_step,
                         "loss": float(step["loss"]),
@@ -2025,6 +2092,8 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
                         "step_rows": int(sum((step.get("counts") or {}).values())),
                         "total_rows_seen": int(sum(exposures.values())),
                         "vram_gb": _vram_gb,
+                        "vram_peak_gb": round(lifetime_peak_vram_gb, 2),
+                        "micro_batch_max_rows": auto_micro_max_rows,
                         "prefetch_enabled": bool(prefetcher is not None),
                         "prep_wait_ms_ma": round(_avg_wait_ms, 2),
                         "step_wall_ms_ma": round(_avg_wall_ms, 2),
@@ -2043,16 +2112,20 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None):
                     _avg_wall_ms = sum(step_wall_ms_hist) / max(1, len(step_wall_ms_hist))
                     _gpu_str = ""
                     if is_cuda_dev:
-                        _vram_now = torch.cuda.max_memory_allocated() / (1024**3)
+                        if _cur_step == 1 or _cur_step % 25 == 0:
+                            _vram_now = last_win_vram_gb
+                        else:
+                            _vram_now = torch.cuda.max_memory_allocated(device) / (1024**3)
+                            lifetime_peak_vram_gb = max(lifetime_peak_vram_gb, _vram_now)
+                        _vram_txt = f"vram={_vram_now:.1f}/{lifetime_peak_vram_gb:.1f}GB"
                         if step_gpu_ms_hist:
                             _avg_gpu_ms = sum(step_gpu_ms_hist) / len(step_gpu_ms_hist)
                             _busy_pct = min(100.0, 100.0 * _avg_gpu_ms / max(1e-3, _avg_wall_ms))
                             _gpu_str = (
-                                f" wait={_avg_wait_ms:.1f}ms gpu_busy={_busy_pct:.0f}%"
-                                f" vram={_vram_now:.1f}GB"
+                                f" wait={_avg_wait_ms:.1f}ms gpu_busy={_busy_pct:.0f}% {_vram_txt}"
                             )
                         else:
-                            _gpu_str = f" wait={_avg_wait_ms:.1f}ms vram={_vram_now:.1f}GB"
+                            _gpu_str = f" wait={_avg_wait_ms:.1f}ms {_vram_txt}"
                     print(
                         f"modular step={_cur_step}{_tgt} loss={_rmean:.4f} "
                         f"lr={_cur_lr:.2e}{_gn_str} "

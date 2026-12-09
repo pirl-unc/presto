@@ -1,0 +1,361 @@
+"""Unit and exact gradient-parity tests for resource_budget and length-bucketed microbatching."""
+
+from __future__ import annotations
+
+import copy
+import contextlib
+import math
+import os
+
+import pytest
+import torch
+
+from presto.data.modular import Context, MHCInput, Observation, TargetScale, endpoint_spec
+from presto.models.defaults import default_model_config
+from presto.models.modular import ModularConfig, ModularPresto
+from presto.training.modular import train_step
+from presto.training.resource_budget import (
+    analytic_micro_batch_max_rows,
+    auto_prefetch_budget,
+    available_host_ram_gb,
+    configure_cpu_thread_budget,
+    microbatch_bucket_key,
+    next_oom_backoff_rows,
+    probe_micro_batch_max_rows,
+)
+
+
+def _mhc_i(seed: int = 0) -> MHCInput:
+    g1 = (
+        "GSHSMRYFFTSVSRPGRGEPRFIAVGYVDDTQFVRFDSDAASQRMEPRAPWIEQEGPEYWDGETRKVKAHSQTHRVDLGTLRGYYNQSEA"
+    )
+    g2 = (
+        "GSHTVQRMYGCDVGSDWRFLRGYHQYAYDGKDYIALKEDLRSWTAA"
+        "DMAAQTTKHKWEAAHVAEQLRAYLEGTCVEWLRRYLENGKETLQR"
+    )
+    if seed:
+        g1 = g1[:-1] + "A"
+    return MHCInput(
+        groove1=g1,
+        groove2=g2,
+        mhc_class="I",
+        species1="human",
+        species2="human",
+        grooves_on_same_chain=True,
+    )
+
+
+def _mhc_ii() -> MHCInput:
+    g1 = "IKEEHVIIQAEFYLNPDQSGEFMFDFDGDEIFHVDMAKKETVWRLEEFGRFASFEAQGALANIAVDKANLEIMTKRSNYTPITN"
+    g2 = (
+        "GDTRPRFLWQLKFECHFFNGTERVRLLERCIYNQEESVRFDSDVGE"
+        "YRAVTELGRPDAEYWNSQKDLLEQRRAAVDTYCRHNYGVGESFTVQRRV"
+    )
+    return MHCInput(
+        groove1=g1,
+        groove2=g2,
+        mhc_class="II",
+        species1="human",
+        species2="human",
+        grooves_on_same_chain=False,
+    )
+
+
+def _small_model() -> ModularPresto:
+    base_d = default_model_config(
+        d_model=16,
+        n_layers=1,
+        n_heads=2,
+        d_ff=32,
+        dropout=0.0,
+        assay_head_mode="monotone_calibrated",
+        groove_topology_embedding=True,
+        unified_pocket_bilinear=True,
+        unified_pocket_elution_grad_scale=0.25,
+        pmhc_biophysics_core=True,
+        pmhc_biophysics_soft_coop=True,
+        class1_overhang_registers=True,
+    )
+    cfg = ModularConfig.from_dict(base_d)
+    return ModularPresto(cfg)
+
+
+def test_bucketed_microbatch_exact_gradient_and_adamw_parity_mixed_classes():
+    """Mixed Class I (8-11mer) + Class II (15-25mer) bucketed microbatches match K=1."""
+    torch.manual_seed(101)
+    model_full = _small_model()
+    for mod in model_full.modules():
+        if isinstance(mod, torch.nn.Dropout):
+            mod.p = 0.0
+    scales = {
+        ep: TargetScale(2.0, 1.0, 100)
+        for ep in model_full.config.endpoints
+        if not endpoint_spec(ep).binary
+    }
+    model_full.biophysics_core.set_target_scales(scales)
+    model_mb = copy.deepcopy(model_full)
+
+    mhc_i_a = _mhc_i(0)
+    mhc_i_b = _mhc_i(1)
+    mhc_ii = _mhc_ii()
+    track0 = model_full.config.tcell_tracks[0]
+
+    # Deliberately interleave short Class I and long/multi-allele Class II rows
+    rows = [
+        Observation(
+            observation_id="c2_long_0",
+            source="ms",
+            endpoint="elution_observation",
+            peptide="PKYVKQNTLKLATGMRNVPEKQTR",
+            mhc=(mhc_ii,),
+            value=1.0,
+            unit="binary",
+            qualifier="=",
+            split="train",
+            context=Context(source_n="MKTLL", source_c="GAAVL"),
+        ),
+        Observation(
+            observation_id="c1_short_0",
+            source="ms",
+            endpoint="elution_observation",
+            peptide="GILGFVFTL",
+            mhc=(mhc_i_a,),
+            value=1.0,
+            unit="binary",
+            qualifier="=",
+            split="train",
+            context=Context(source_n="AAK", source_c="LLL"),
+        ),
+        Observation(
+            observation_id="c2_ic50_0",
+            source="iedb",
+            endpoint="ic50",
+            peptide="AAYVKQNTLKLATGMR",
+            mhc=(mhc_ii,),
+            value=120.0,
+            unit="nM",
+            qualifier="=",
+            split="train",
+        ),
+        Observation(
+            observation_id="c1_short_1",
+            source="ms",
+            endpoint="elution_observation",
+            peptide="NLVPMVAT",
+            mhc=(mhc_i_a,),
+            value=0.0,
+            unit="binary",
+            qualifier="=",
+            split="train",
+        ),
+        Observation(
+            observation_id="c1_bag_0",
+            source="ms",
+            endpoint="elution_observation",
+            peptide="SIINFEKLAA",
+            mhc=(mhc_i_a, mhc_i_b),
+            value=1.0,
+            unit="binary",
+            qualifier="=",
+            split="train",
+        ),
+        Observation(
+            observation_id="c2_long_1",
+            source="ms",
+            endpoint="elution_observation",
+            peptide="QKYVKQNTLKLATGMRNVPEK",
+            mhc=(mhc_ii,),
+            value=0.0,
+            unit="binary",
+            qualifier="=",
+            split="train",
+        ),
+        Observation(
+            observation_id="c1_hl_0",
+            source="stab",
+            endpoint="half_life",
+            peptide="YLQPRTFLL",
+            mhc=(mhc_i_a,),
+            value=240.0,
+            unit="min",
+            qualifier="=",
+            split="train",
+        ),
+        Observation(
+            observation_id="c1_tc_0",
+            source="iedb",
+            endpoint="tcell_response",
+            peptide="GILGFVFTL",
+            mhc=(mhc_i_a,),
+            value=1.0,
+            unit="binary",
+            qualifier="=",
+            split="train",
+            tcell_track=track0,
+        ),
+        Observation(
+            observation_id="c2_tc_0",
+            source="iedb",
+            endpoint="tcell_response",
+            peptide="PKYVKQNTLKLATGMR",
+            mhc=(mhc_ii,),
+            value=0.0,
+            unit="binary",
+            qualifier="=",
+            split="train",
+            tcell_track=track0,
+        ),
+    ]
+
+    # Verify bucket sort separates Class I from Class II and orders short -> long
+    sorted_keys = [microbatch_bucket_key(r) for r in sorted(rows, key=microbatch_bucket_key)]
+    cls_seq = [k[0] for k in sorted_keys]
+    assert cls_seq == sorted(cls_seq)
+    c1_lens = [k[1] for k in sorted_keys if k[0] == 0]
+    c2_lens = [k[1] for k in sorted_keys if k[0] == 1]
+    assert c1_lens == sorted(c1_lens)
+    assert c2_lens == sorted(c2_lens)
+
+    # Exact parity check: K=1 full batch vs K=3 bucketed microbatches
+    opt_full = torch.optim.AdamW(model_full.parameters(), lr=1e-3)
+    opt_mb = torch.optim.AdamW(model_mb.parameters(), lr=1e-3)
+
+    res_full = train_step(
+        model_full,
+        opt_full,
+        rows,
+        scales,
+        micro_batch_max_rows=None,
+        grad_clip_norm=5.0,
+        elution_pmhc_residual_l2_weight=0.02,
+        ms_response_elution_l2_weight=0.05,
+        tcr_raw_l2_weight=0.01,
+        tcell_track_bias_l2_weight=0.02,
+        track_coverage=False,
+    )
+    res_mb = train_step(
+        model_mb,
+        opt_mb,
+        rows,
+        scales,
+        micro_batch_max_rows=3,
+        bucket_microbatches=True,
+        grad_clip_norm=5.0,
+        elution_pmhc_residual_l2_weight=0.02,
+        ms_response_elution_l2_weight=0.05,
+        tcr_raw_l2_weight=0.01,
+        tcell_track_bias_l2_weight=0.02,
+        track_coverage=False,
+    )
+
+    assert math.isfinite(res_full["loss"]) and math.isfinite(res_mb["loss"])
+    assert abs(res_mb["loss"] - res_full["loss"]) < 1e-4
+    assert abs(res_mb["grad_norm"] - res_full["grad_norm"]) < 1e-3
+    assert res_mb["counts"] == res_full["counts"]
+    for (n_f, p_f), (n_m, p_m) in zip(
+        model_full.named_parameters(), model_mb.named_parameters(), strict=True
+    ):
+        assert n_f == n_m
+        assert torch.allclose(p_f, p_m, atol=1e-4), f"Param mismatch after AdamW on {n_f}"
+
+
+def test_oom_backoff_rows_gentle_and_strictly_decreasing():
+    # L4 case: 352 -> 256 (0.75x) -> 192 -> 144 -> 96 -> 64 -> 48 -> 32
+    seq = []
+    cap = 352
+    for _ in range(10):
+        nxt = next_oom_backoff_rows(cap, batch_rows=980, factor=0.75, min_rows=32, step=16)
+        seq.append(nxt)
+        if nxt == 32:
+            break
+        assert nxt < cap
+        cap = nxt
+    assert seq[0] == 256
+    assert seq[1] == 192
+    assert seq[-1] == 32
+    # When batch_rows < prev_cap, backoff starts from batch_rows
+    assert next_oom_backoff_rows(512, batch_rows=200, factor=0.75, min_rows=32, step=16) == 144
+
+
+def test_analytic_vram_and_probe_cpu_fallback():
+    assert analytic_micro_batch_max_rows(22.03) >= 320
+    assert analytic_micro_batch_max_rows(39.49) >= 700
+    assert analytic_micro_batch_max_rows(79.19) >= 1600
+
+    # On CPU (or no CUDA), probe_micro_batch_max_rows cleanly returns analytic_cap untouched
+    model = _small_model()
+    scales = {"ic50": TargetScale(2.3, 1.4, 100)}
+    rows = [
+        Observation(
+            observation_id="p1",
+            source="ms",
+            endpoint="elution_observation",
+            peptide="GILGFVFTL",
+            mhc=(_mhc_i(),),
+            value=1.0,
+            unit="binary",
+            qualifier="=",
+            split="train",
+        )
+    ]
+    cap, info = probe_micro_batch_max_rows(
+        model,
+        rows,
+        scales,
+        device="cpu",
+        analytic_cap=352,
+        amp_ctx=contextlib.nullcontext(),
+    )
+    assert cap == 352
+    assert info["probed"] == 0.0
+
+
+def test_auto_prefetch_and_cpu_thread_budget_respects_resources_and_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    for key in (
+        "PRESTO_PREFETCH_WORKERS",
+        "PRESTO_PREFETCH_DEPTH",
+        "OMP_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "PRESTO_OMP_NUM_THREADS_AUTO",
+        "PRESTO_MKL_NUM_THREADS_AUTO",
+        "PRESTO_OPENBLAS_NUM_THREADS_AUTO",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    # Colab L4/A100: 12 vCPUs, 53 GB RAM -> (4, 4)
+    assert auto_prefetch_budget(is_cuda=True, cpu_count=12, available_ram_gb=53.0) == (4, 4)
+    # Tight CPU box: 4 vCPUs, 32 GB RAM -> (1, 4)
+    assert auto_prefetch_budget(is_cuda=True, cpu_count=4, available_ram_gb=32.0) == (1, 4)
+    # Tight RAM box: 12 vCPUs, 10 GB RAM -> (2, 2); 6 GB RAM -> (1, 1)
+    assert auto_prefetch_budget(is_cuda=True, cpu_count=12, available_ram_gb=10.0) == (2, 2)
+    assert auto_prefetch_budget(is_cuda=True, cpu_count=12, available_ram_gb=6.0) == (1, 1)
+
+    # Host RAM detection returns None or positive float without raising
+    ram = available_host_ram_gb()
+    assert ram is None or ram > 0.0
+
+    # Auto thread budgeting writes OMP/MKL/OPENBLAS and allows re-tuning when auto-owned
+    t1, owned1 = configure_cpu_thread_budget(
+        prefetch_workers=4, is_cuda=True, cpu_count=12, apply_torch_threads=False
+    )
+    assert owned1 is True
+    assert t1 == 6
+    assert os.environ["OMP_NUM_THREADS"] == "6"
+
+    t2, owned2 = configure_cpu_thread_budget(
+        prefetch_workers=2, is_cuda=True, cpu_count=12, apply_torch_threads=False
+    )
+    assert owned2 is True
+    assert t2 == 8
+    assert os.environ["OMP_NUM_THREADS"] == "8"
+
+    # Caller-pinned OMP_NUM_THREADS is never overwritten
+    monkeypatch.setenv("OMP_NUM_THREADS", "3")
+    _, owned3 = configure_cpu_thread_budget(
+        prefetch_workers=4, is_cuda=True, cpu_count=12, apply_torch_threads=False
+    )
+    assert owned3 is False
+    assert os.environ["OMP_NUM_THREADS"] == "3"

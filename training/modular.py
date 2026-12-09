@@ -423,6 +423,7 @@ def train_step(
     pre_swap_rows: Sequence[Observation] | None = None,
     pre_diff_rows: Sequence[Observation] | None = None,
     micro_batch_max_rows: int | None = None,
+    bucket_microbatches: bool = True,
 ) -> dict[str, Any]:
     """One measured vote per row/bag; identity replay is a separate mean CE."""
     if type(model) is not ModularPresto:
@@ -560,11 +561,23 @@ def train_step(
     )
 
     if use_microbatch:
+        from .resource_budget import microbatch_bucket_key
+
         mb_cap = int(micro_batch_max_rows)  # type: ignore[arg-type]
         n_chunks = math.ceil(n_main / mb_cap)
         chunk_size = math.ceil(n_main / n_chunks)
-        eff_chunks = [eff_rows[i : i + chunk_size] for i in range(0, n_main, chunk_size)]
-        orig_chunks = [rows[i : i + chunk_size] for i in range(0, n_main, chunk_size)]
+        if bucket_microbatches and n_main > 1:
+            bucket_order = sorted(
+                range(n_main),
+                key=lambda idx: microbatch_bucket_key(eff_rows[idx]),
+            )
+            ordered_eff = [eff_rows[idx] for idx in bucket_order]
+            ordered_orig = [rows[idx] for idx in bucket_order]
+        else:
+            ordered_eff = eff_rows
+            ordered_orig = list(rows)
+        eff_chunks = [ordered_eff[i : i + chunk_size] for i in range(0, n_main, chunk_size)]
+        orig_chunks = [ordered_orig[i : i + chunk_size] for i in range(0, n_main, chunk_size)]
         chunk_obs_counts = [
             sum(1 for r in ch if r.value is not None or r.endpoint == "identity")
             for ch in orig_chunks
@@ -795,6 +808,19 @@ def train_step(
                         if not is_cuda_step and not torch.isfinite(weighted_ch):
                             raise ValueError("nonfinite training loss")
                         weighted_ch.backward()
+                        # Guard against PyTorch AccumulateGrad view-aliasing: summed
+                        # scalar/1-elem parameters (e.g. bias + squeeze(0)) can share
+                        # one .grad storage on their first backward(), causing subsequent
+                        # microbatch in-place grad accumulation to corrupt peer params.
+                        seen_grad_ptrs: set[int] = set()
+                        for p_chk in model.parameters():
+                            g_chk = p_chk.grad
+                            if g_chk is not None:
+                                sptr = g_chk.untyped_storage().data_ptr()
+                                if sptr in seen_grad_ptrs:
+                                    p_chk.grad = g_chk.clone()
+                                else:
+                                    seen_grad_ptrs.add(sptr)
                     loss_accum = loss_accum + weighted_ch.detach()
                     del ch_out, weighted_ch
 
