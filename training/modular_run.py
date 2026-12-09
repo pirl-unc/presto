@@ -2070,9 +2070,12 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
                     )
                     if _probe_info.get("probed"):
                         logging.info(
-                            "vram-probe: probe_rows=%d mb_per_row=%.2f non_torch=%.2fGB -> "
+                            "vram-probe: probe_rows=%d work=%.1f peak_alloc=%.2fGB "
+                            "mb_per_work=%.2f non_torch=%.2fGB -> "
                             "auto_micro_max_rows=%d (analytic=%d)",
                             int(_probe_info.get("probe_rows", 0)),
+                            float(_probe_info.get("probe_work", 0.0)),
+                            float(_probe_info.get("peak_alloc_gb", 0.0)),
                             float(_probe_info.get("mb_per_row", 0.0)),
                             float(_probe_info.get("non_torch_gb", 0.0)),
                             _probed_cap,

@@ -371,35 +371,52 @@ def probe_micro_batch_max_rows(
             )
         torch.cuda.synchronize(dev_idx)
         peak_alloc = int(torch.cuda.max_memory_allocated(dev_idx))
-        peak_reserved = int(torch.cuda.max_memory_reserved(dev_idx))
-
         del grads, out, loss
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats(dev_idx)
 
-        incr_bytes = max(peak_alloc - base_alloc, peak_reserved - base_reserved)
-        if incr_bytes <= 0:
+        alloc_delta = max(0, peak_alloc - base_alloc)
+        if alloc_delta <= 0:
             return int(analytic_cap), info
 
-        bytes_per_row = float(incr_bytes) / float(n_probe)
-        # Account for AdamW optimizer states (~2x param bytes) if not yet materialized
+        # Subtract fixed O(1) gradient-buffer allocation from torch.autograd.grad so dividing by
+        # n_probe doesn't attribute fixed model overhead to every row, then apply a 1.20x caching-
+        # allocator fragmentation factor instead of raw cold-slab peak_reserved.
         param_bytes = sum(int(p.nelement()) * int(p.element_size()) for p in model.parameters())
+        act_bytes = max(float(n_probe) * _MIB, float(alloc_delta - param_bytes)) * 1.20
+        class1_overhang = bool(getattr(model.config, "class1_overhang_registers", True))
+        probe_work = sum(
+            estimate_row_work_units(r, class1_overhang=class1_overhang) for r in probe_slice
+        )
+        probe_work = max(float(n_probe), float(probe_work))
+        bytes_per_work = act_bytes / probe_work
+        # Account for AdamW optimizer states (~2x param bytes) + grad buffers (~1x param bytes).
         fixed_bytes = base_alloc + non_torch_bytes + reserve_bytes + 3 * param_bytes
         usable_bytes = max(0.0, float(total_bytes - fixed_bytes)) / max(
             1.0, float(safety_multiplier)
         )
-        probed_raw = int(usable_bytes / max(1.0, bytes_per_row))
+        # pack_microbatch_indices uses max_work = 1.5 * max_rows, so convert usable work budget
+        # back to max_rows in the exact same scale (no double-penalizing worst-case rows).
+        probed_max_work = usable_bytes / max(1.0, bytes_per_work)
+        probed_raw = int(probed_max_work / 1.5)
         step_i = max(1, int(step))
         probed_cap = (probed_raw // step_i) * step_i
-        # Clamp safely: allow tightening below analytic_cap or modest growth (up to 1.5x)
-        upper = max(int(analytic_cap), int(analytic_cap * 1.5))
+        # Allow much larger microbatches (up to K=1) when activation checkpointing is active.
+        grad_ckpt_on = bool(getattr(model, "_gradient_checkpointing", False))
+        upper = (
+            min(2048, max(int(analytic_cap) * 4, 1024))
+            if grad_ckpt_on
+            else max(int(analytic_cap), int(analytic_cap * 1.5))
+        )
         upper = (upper // step_i) * step_i
         calibrated = max(int(min_rows), min(upper, probed_cap))
         info.update(
             {
                 "probed": 1.0,
                 "probe_rows": float(n_probe),
-                "mb_per_row": round(bytes_per_row / _MIB, 2),
+                "probe_work": round(probe_work, 1),
+                "peak_alloc_gb": round(peak_alloc / _GIB, 2),
+                "mb_per_row": round(bytes_per_work / _MIB, 2),
                 "non_torch_gb": round(non_torch_bytes / _GIB, 2),
                 "probed_cap": float(probed_cap),
                 "calibrated_cap": float(calibrated),

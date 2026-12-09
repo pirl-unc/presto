@@ -1809,53 +1809,41 @@ class Presto(nn.Module):
     def device(self):
         return self.encoder.embedding.weight.device
 
-    def set_gradient_checkpointing(self, enabled: bool) -> None:
-        """Toggle activation checkpointing on SequenceEncoder and pMHC interaction buckets.
+    def set_gradient_checkpointing(
+        self, enabled: bool, *, checkpoint_encoder: bool = False
+    ) -> None:
+        """Toggle activation checkpointing on pMHC interaction buckets (and optionally encoder).
 
         Runtime-only memory optimization: zero effect on checkpoint state_dict, contract digest,
-        or forward/backward math (uses `use_reentrant=False` with RNG preservation).
+        or forward/backward math (uses `use_reentrant=False` with RNG preservation). Checkpointing
+        `_precompute_interactions` alone saves ~85% of activation VRAM (the B x R cross-attention +
+        IMGT pocket cross block) while keeping the small deduplicated SequenceEncoder fast.
         """
         flag = bool(enabled)
         self._gradient_checkpointing = flag
-        self.encoder.gradient_checkpointing = flag
+        self.encoder.gradient_checkpointing = bool(flag and checkpoint_encoder)
 
     def compile_hot_submodules(self, *, dynamic: bool = True) -> list[str]:
-        """Compile pure-tensor hot submodules in-place via PyTorch 2.x `module.compile()`.
+        """Compile pure-tensor SequenceEncoder transformer in-place via PyTorch 2.x `.compile()`.
 
-        Uses in-place `.compile()` rather than wrapping child modules so `state_dict()`,
-        `named_parameters()`, `optimizer_names()`, and `feature_inputs` pre-hooks stay 100%
-        free of `_orig_mod.` prefixes. Falls back gracefully if Inductor is unavailable.
+        Avoids compiling raw `nn.Sequential` instances (which collide on shared `Sequential.forward`
+        code objects) or modules with Python `mhc_class` / variable `allele_groups` branches, and
+        uses in-place `.compile()` so `state_dict()` and `named_parameters()` stay free of
+        `_orig_mod.` prefixes.
         """
         if not hasattr(torch, "compile"):
             return []
+        try:
+            import torch._dynamo as _dynamo
+
+            _dynamo.config.cache_size_limit = max(32, int(_dynamo.config.cache_size_limit))
+        except Exception:  # noqa: BLE001
+            pass
         compiled: list[str] = []
-        if self._gradient_checkpointing:
-            for idx, layer in enumerate(self.encoder.transformer.layers):
-                try:
-                    layer.compile(dynamic=dynamic)
-                    compiled.append(f"encoder.transformer.layers.{idx}")
-                except Exception:  # noqa: BLE001
-                    break
-        else:
+        if not self.encoder.gradient_checkpointing:
             try:
                 self.encoder.transformer.compile(dynamic=dynamic)
                 compiled.append("encoder.transformer")
-            except Exception:  # noqa: BLE001
-                pass
-        for attr in ("imgt_pocket_cross", "interaction_ffn", "pmhc_refine"):
-            mod = getattr(self, attr, None)
-            if isinstance(mod, nn.Module):
-                try:
-                    mod.compile(dynamic=dynamic)
-                    compiled.append(attr)
-                except Exception:  # noqa: BLE001
-                    pass
-        if hasattr(self, "unified_pocket_bilinear"):
-            try:
-                self.unified_pocket_bilinear._compute_shared_contacts = torch.compile(
-                    self.unified_pocket_bilinear._compute_shared_contacts, dynamic=dynamic
-                )
-                compiled.append("unified_pocket_bilinear._compute_shared_contacts")
             except Exception:  # noqa: BLE001
                 pass
         self._compiled_submodules = compiled

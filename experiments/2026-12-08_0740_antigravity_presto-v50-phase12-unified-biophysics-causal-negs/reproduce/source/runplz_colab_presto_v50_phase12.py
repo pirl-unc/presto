@@ -700,7 +700,7 @@ def run_v50_phase12_suite(
         if preset.get("new_module_lr_scale") is not None:
             training_cfg["new_module_lr_scale"] = float(preset["new_module_lr_scale"])
         training_cfg["gradient_checkpointing"] = "auto"
-        training_cfg["compile_hot_modules"] = True
+        training_cfg["compile_hot_modules"] = False
         training_cfg["pool_cache_dir"] = str(cache_local_dir)
 
         use_qapc = bool(preset.get("include_quant_apc", False))

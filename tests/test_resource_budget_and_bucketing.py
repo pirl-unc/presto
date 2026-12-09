@@ -714,7 +714,7 @@ def test_gradient_checkpointing_exact_parity_and_v50_support_tracking(tmp_path):
     }
     model_eager.biophysics_core.set_target_scales(scales)
     model_ckpt = copy.deepcopy(model_eager)
-    model_ckpt.set_gradient_checkpointing(True)
+    model_ckpt.set_gradient_checkpointing(True, checkpoint_encoder=True)
 
     assert list(model_ckpt.state_dict().keys()) == list(model_eager.state_dict().keys())
 
@@ -737,9 +737,10 @@ def test_gradient_checkpointing_exact_parity_and_v50_support_tracking(tmp_path):
     assert model_ckpt.support["half_life"]["status"] == "directly_supervised"
 
     # Verify compile_hot_submodules leaves state_dict & checkpoint roundtrip free of _orig_mod
+    model_ckpt.set_gradient_checkpointing(True, checkpoint_encoder=False)
     keys_before = list(model_ckpt.state_dict().keys())
     compiled = model_ckpt.compile_hot_submodules(dynamic=True)
-    assert compiled
+    assert compiled == ["encoder.transformer"]
     assert list(model_ckpt.state_dict().keys()) == keys_before
     assert not any("_orig_mod" in k for k in model_ckpt.state_dict())
     ckpt_p = tmp_path / "compiled_roundtrip.pt"
