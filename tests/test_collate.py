@@ -127,12 +127,16 @@ class TestPrestoCollator:
         """Peptides of different lengths are padded."""
         samples = [
             PrestoSample(peptide="AAA", mhc_a=""),
-            PrestoSample(peptide="AAAAAAAAAA", mhc_a=""),
+            PrestoSample(peptide="ACDEFGHIKL", mhc_a=""),
         ]
         batch = collator(samples)
 
-        # Both should have same length after padding
-        assert batch.pep_tok.shape[1] == batch.pep_tok.shape[1]
+        assert batch.pep_tok.shape == (2, collator.max_pep_len)
+        assert batch.pep_lengths.tolist() == [3, 10]
+        for row, sample in zip(batch.pep_tok, samples, strict=True):
+            length = len(sample.peptide)
+            assert row[:length].tolist() == collator.tokenizer.encode(sample.peptide)
+            assert (row[length:] == collator.tokenizer.pad_idx).all()
 
     def test_collator_returns_lengths(self, collator, simple_samples):
         """Collator returns peptide lengths."""
