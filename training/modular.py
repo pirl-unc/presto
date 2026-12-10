@@ -2056,6 +2056,8 @@ def initialize_from_checkpoint(
     new_cle = bool(new.get("continuous_length_encoder", False))
     old_exo = bool(old.get("exogenous_loading_bypass", False))
     new_exo = bool(new.get("exogenous_loading_bypass", False))
+    old_cpw = bool(old.get("composable_processing_pathways", False))
+    new_cpw = bool(new.get("composable_processing_pathways", False))
     interaction_expanded = (
         (old_im == "anchor_v2" and new_im == "anchor_v3")
         or (not old_gse and new_gse)
@@ -2100,6 +2102,7 @@ def initialize_from_checkpoint(
         or (not old_adaln and new_adaln)
         or (not old_cle and new_cle)
         or (not old_exo and new_exo)
+        or (not old_cpw and new_cpw)
     )
     if old_im != new_im and not (old_im == "anchor_v2" and new_im == "anchor_v3"):
         raise ValueError(f"unsupported interaction_mode migration: {old_im} -> {new_im}")

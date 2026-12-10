@@ -83,6 +83,59 @@ def build_shared_apc_columns(config) -> tuple[tuple[str, str, str, tuple[str, ..
     return tuple(columns)
 
 
+def resolve_composable_pathway_gates(context) -> tuple[float, float, float, float, float]:
+    """Resolve `(cleavage_gate, tap_gate, length_gate, plc_gate, tapbpr_level)` from Context.
+
+    Unifies cellular presentation, Morozov-style partial-processing TAPBPR loading,
+    and exogenous/cell-free peptide loading using `Context.processing_pathways`
+    (with `Context.pathway_overrides` taking precedence):
+      - `cytosolic_proteasome`: gates boundary/junction cleavage (`scale` in evidence allowed)
+      - `tap_transport`: gates ER transport/TAP pathway
+      - `erap_trimming`: gates ERAP length narrowing (absent -> intrinsic broad length)
+      - `plc_tapasin`: gates peptide loading complex / tapasin
+      - `tapbpr`: activates TAPBPR kinetic proofreading (`1.0` when `present`)
+    When `processing_pathways` & `pathway_overrides` are both empty:
+      - `delivery in ("peptide", "preformed_pmhc")` -> `(0.0, 0.0, 0.0, 0.0, 0.0)`
+      - otherwise (standard cellular) -> `(1.0, 1.0, 1.0, 1.0, 0.0)` (exact WT invariance).
+    """
+    pws = getattr(context, "processing_pathways", None) or {}
+    ov = getattr(context, "pathway_overrides", None) or {}
+    merged = {**pws, **ov} if (pws or ov) else {}
+    is_exo = getattr(context, "delivery", "unknown") in ("peptide", "preformed_pmhc")
+    if not merged:
+        if is_exo:
+            return (0.0, 0.0, 0.0, 0.0, 0.0)
+        return (1.0, 1.0, 1.0, 1.0, 0.0)
+
+    def _gate(name: str, default: float) -> float:
+        a = merged.get(name)
+        if a is None or a.state == "unknown":
+            return default
+        if a.state == "absent":
+            return 0.0
+        ev_scale = (a.evidence or {}).get("scale")
+        if isinstance(ev_scale, (int, float)) and not isinstance(ev_scale, bool):
+            return max(0.0, min(1.0, float(ev_scale)))
+        return 1.0
+
+    default_cell = 0.0 if is_exo else 1.0
+    cleavage_g = _gate("cytosolic_proteasome", default_cell)
+    tap_g = _gate("tap_transport", default_cell)
+    length_g = _gate("erap_trimming", default_cell)
+    plc_g = _gate("plc_tapasin", default_cell)
+    tapbpr_a = merged.get("tapbpr")
+    if tapbpr_a is not None and tapbpr_a.state == "present":
+        ev_s = (tapbpr_a.evidence or {}).get("scale")
+        tapbpr_lvl = (
+            max(0.0, min(2.0, float(ev_s)))
+            if isinstance(ev_s, (int, float)) and not isinstance(ev_s, bool)
+            else 1.0
+        )
+    else:
+        tapbpr_lvl = 0.0
+    return (cleavage_g, tap_g, length_g, plc_g, tapbpr_lvl)
+
+
 class SharedProcessingModule(nn.Module):
     """Unified Class-I/II boundary/length supply, register overhang, and signed APC module."""
 
@@ -100,6 +153,7 @@ class SharedProcessingModule(nn.Module):
         self.expressive_asinh = bool(getattr(config, "apc_expressive_asinh", False))
         self.adaln_swiglu = bool(getattr(config, "apc_adaln_swiglu", False))
         self.continuous_length_encoder = bool(getattr(config, "continuous_length_encoder", False))
+        self.composable_pathways = bool(getattr(config, "composable_processing_pathways", False))
         self.state_width = config.state_bottleneck if config.state_mode == "harmonized" else 0
         all_columns = build_shared_apc_columns(config)
         self.pan_columns = tuple(
@@ -192,6 +246,13 @@ class SharedProcessingModule(nn.Module):
             self.edit_groove = nn.Linear(2 * self.d_model, self.edit_dim, bias=False)
             self.edit_apc = nn.Linear(self.apc_dim, self.edit_dim, bias=False)
             nn.init.zeros_(self.edit_apc.weight)
+
+        if self.composable_pathways:
+            # Zero-init allele-specific TAPBPR kinetic proofreading head (exact 0 at step 0
+            # or whenever pathway `tapbpr` is not explicitly asserted `present`).
+            self.tapbpr_edit_groove = nn.Linear(2 * self.d_model, 1, bias=True)
+            nn.init.zeros_(self.tapbpr_edit_groove.weight)
+            nn.init.zeros_(self.tapbpr_edit_groove.bias)
 
         if self.hla_columns:
             self.hla_locus_router = nn.Linear(2 * self.d_model, len(self.hla_columns), bias=True)
@@ -480,6 +541,14 @@ class SharedProcessingModule(nn.Module):
                 dtype=l_hidden.dtype
             )
             l_hidden = l_hidden + self.length_cont_mlp(torch.cat([c_len, c_oh], dim=-1))
+        cleav_g = 1.0
+        len_g = 1.0
+        if self.composable_pathways:
+            cleav_g, _tap_g, len_g, _plc_g, _tb_lvl = resolve_composable_pathway_gates(row.context)
+            if cleav_g != 1.0:
+                b_hidden = b_hidden * cleav_g
+            if len_g != 1.0:
+                l_hidden = l_hidden * len_g
         if self.v2:
             j_seq = torch.stack(
                 [
@@ -493,6 +562,8 @@ class SharedProcessingModule(nn.Module):
             cut_pool = conv_feat[:, :, self.radius - 2 : self.radius + 2].mean(-1)
             all_pool = conv_feat.mean(-1)
             conv_hidden = self.junction_conv_proj(torch.cat([cut_pool, all_pool], dim=-1)).sum(0)
+            if self.composable_pathways and cleav_g != 1.0:
+                conv_hidden = conv_hidden * cleav_g
             base_in = F.gelu(b_hidden + l_hidden + conv_hidden)
             return self.supply_norm(base_in + self.boundary_mlp(base_in))
         return self.supply_norm(F.gelu(b_hidden + l_hidden))
@@ -584,6 +655,9 @@ class SharedProcessingModule(nn.Module):
         pmhc_apc_vec = self.pmhc_apc_proj(apc_vec) if apc_vec is not None else None
         groove_apc_vec = self.groove_apc_proj(apc_vec) if apc_vec is not None else None
         edit_apc_vec = self.edit_apc(apc_vec) if apc_vec is not None else None
+        tapbpr_lvl = (
+            resolve_composable_pathway_gates(row.context)[4] if self.composable_pathways else 0.0
+        )
         return {
             "supply_core": supply_core,
             "yield_shift": yield_shift,
@@ -595,6 +669,7 @@ class SharedProcessingModule(nn.Module):
             "masked_pan": masked_pan,
             "reg_scores": reg_scores,
             "raw_hla": raw_hla,
+            "tapbpr_level": tapbpr_lvl,
             "zero": pep_states.new_zeros(()),
         }
 
@@ -742,6 +817,18 @@ class SharedProcessingModule(nn.Module):
                 [[float(mc == "I"), float(mc == "II")] for _, _, mc, _, _ in items]
             ).to(dtype=l_hidden.dtype)
             l_hidden = l_hidden + self.length_cont_mlp(torch.cat([c_len, c_oh], dim=-1))
+        cleav_vec: torch.Tensor | None = None
+        tapbpr_levels_list: list[float] | None = None
+        if self.composable_pathways:
+            pw_tuples = [resolve_composable_pathway_gates(row.context) for row, *_ in items]
+            cleav_list = [p[0] for p in pw_tuples]
+            len_list = [p[2] for p in pw_tuples]
+            tapbpr_levels_list = [p[4] for p in pw_tuples]
+            if any(g != 1.0 for g in cleav_list):
+                cleav_vec = b_hidden.new_tensor(cleav_list).unsqueeze(-1)
+                b_hidden = b_hidden * cleav_vec
+            if any(g != 1.0 for g in len_list):
+                l_hidden = l_hidden * l_hidden.new_tensor(len_list).unsqueeze(-1)
         if self.v2:
             j_idx_t = torch.tensor(j_gather_idxs, dtype=torch.long, device=dev)
             j_seq = (
@@ -757,6 +844,8 @@ class SharedProcessingModule(nn.Module):
                 .view(bsz, 2, -1)
                 .sum(dim=1)
             )
+            if cleav_vec is not None:
+                conv_hidden = conv_hidden * cleav_vec
             base_in = F.gelu(b_hidden + l_hidden + conv_hidden)
             base_hidden = self.supply_norm(base_in + self.boundary_mlp(base_in))
         else:
@@ -944,6 +1033,7 @@ class SharedProcessingModule(nn.Module):
                 "reg_spans": reg_spans,
                 "raw_hla_flat": raw_hla_flat_t,
                 "raw_hla_item_to_pos": raw_hla_item_to_pos,
+                "tapbpr_levels": tapbpr_levels_list,
             }
 
         sc_u = supply_cores.unbind(0)
@@ -967,6 +1057,7 @@ class SharedProcessingModule(nn.Module):
                 "masked_pan": mp_u[i] if mp_u is not None else None,
                 "reg_scores": reg_splits[i],
                 "raw_hla": raw_hlas[i],
+                "tapbpr_level": tapbpr_levels_list[i] if tapbpr_levels_list is not None else 0.0,
                 "zero": zero_scalar,
             }
             for i in range(bsz)
@@ -1012,6 +1103,11 @@ class SharedProcessingModule(nn.Module):
             g_cached = {
                 "groove_proj": self.groove_proj(groove_centered) if self.pan_columns else None,
                 "edit_groove": self.edit_groove(groove_centered) if self.pan_columns else None,
+                "tapbpr_edit": (
+                    0.60 * torch.asinh(self.tapbpr_edit_groove(groove_centered).squeeze(-1))
+                    if self.composable_pathways
+                    else None
+                ),
                 "locus_gates": (
                     torch.sigmoid(self.hla_locus_router(groove_centered))
                     if self.hla_columns
@@ -1045,6 +1141,9 @@ class SharedProcessingModule(nn.Module):
             edit_alpha = (
                 0.60 * torch.asinh(raw_ea) if self.expressive_asinh else 0.25 * torch.tanh(raw_ea)
             )
+        tb_lvl = float(invariant.get("tapbpr_level", 0.0))
+        if self.composable_pathways and tb_lvl > 0.0 and g_cached.get("tapbpr_edit") is not None:
+            edit_alpha = edit_alpha + tb_lvl * g_cached["tapbpr_edit"]
 
         locus_shift = zero
         raw_hla = invariant["raw_hla"]
