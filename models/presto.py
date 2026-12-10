@@ -486,6 +486,9 @@ class PrestoConfig:
     # (`delivery in ("peptide", "preformed_pmhc")`, e.g. Morozov TAPBPR loading & T2 pulsing)
     # while keeping intrinsic binding, stability, and chaperone editing active.
     exogenous_loading_bypass: bool = False
+    # Composable processing_pathways gates (`cytosolic_proteasome`, `tap_transport`,
+    # `erap_trimming`, `plc_tapasin`, `tapbpr`) for partial-machinery & Morozov TAPBPR loading.
+    composable_processing_pathways: bool = False
     # Output-side APM state bottleneck (0 = off; omitted from to_dict, contracts unchanged).
     state_bottleneck: int = 0
     state_mode: str = "structured"
@@ -1046,6 +1049,8 @@ class PrestoConfig:
             del data["continuous_length_encoder"]
         if not self.exogenous_loading_bypass:
             del data["exogenous_loading_bypass"]
+        if not self.composable_processing_pathways:
+            del data["composable_processing_pathways"]
         if self.candidate_junction_mode == "masked":
             del data["candidate_junction_mode"]
             del data["candidate_junction_temp"]
@@ -4144,7 +4149,11 @@ class Presto(nn.Module):
             binding = -lin_w * pooled + sat_g * torch.sigmoid(-sat_s * (pooled - sat_c))
         else:
             binding = -self.elution_affinity_weight * pooled
-        if exogenous_loading:
+        if exogenous_loading is True or (
+            isinstance(exogenous_loading, (int, float))
+            and not isinstance(exogenous_loading, bool)
+            and float(exogenous_loading) <= 0.0
+        ):
             zero_proc = binding.new_zeros(())
             total = binding
             terms = (
@@ -4162,6 +4171,15 @@ class Presto(nn.Module):
             gated_proc = proc_scale * nn.functional.logsigmoid(
                 processing + self.elution_proc_gate_bias[cls_idx]
             )
+            pg_val = (
+                float(exogenous_loading)
+                if isinstance(exogenous_loading, (int, float))
+                and not isinstance(exogenous_loading, bool)
+                else 1.0
+            )
+            if pg_val != 1.0:
+                gated_proc = gated_proc * pg_val
+                processing = processing * pg_val
             total = binding + gated_proc
             terms = {
                 "binding": binding,
@@ -4169,6 +4187,14 @@ class Presto(nn.Module):
                 "gated_processing": gated_proc,
             }
         else:
+            pg_val = (
+                float(exogenous_loading)
+                if isinstance(exogenous_loading, (int, float))
+                and not isinstance(exogenous_loading, bool)
+                else 1.0
+            )
+            if pg_val != 1.0:
+                processing = processing * pg_val
             total = binding + processing
             terms = {"binding": binding, "processing": processing}
         log_weights = (
@@ -4937,10 +4963,16 @@ class Presto(nn.Module):
                     if self.elution_stability
                     else None
                 )
-                exo_loading = bool(
-                    self.config.exogenous_loading_bypass
-                    and row.context.delivery in ("peptide", "preformed_pmhc")
-                )
+                if self.config.composable_processing_pathways:
+                    from .shared_processing import resolve_composable_pathway_gates
+
+                    cg_s, tg_s, lg_s, _, _ = resolve_composable_pathway_gates(row.context)
+                    exo_loading: bool | float = max(cg_s, tg_s, lg_s)
+                else:
+                    exo_loading = bool(
+                        self.config.exogenous_loading_bypass
+                        and row.context.delivery in ("peptide", "preformed_pmhc")
+                    )
                 scores, value, attention, terms = self._staged_elution(
                     hidden,
                     class_processing,
@@ -5156,10 +5188,21 @@ class Presto(nn.Module):
                                             mhc, register_candidates, mhc_class, hidden.device
                                         )
                                     )
-                                    nf_exo_loading = bool(
-                                        self.config.exogenous_loading_bypass
-                                        and row.context.delivery in ("peptide", "preformed_pmhc")
-                                    )
+                                    if self.config.composable_processing_pathways:
+                                        from .shared_processing import (
+                                            resolve_composable_pathway_gates,
+                                        )
+
+                                        cg_n, tg_n, lg_n, _, _ = resolve_composable_pathway_gates(
+                                            row.context
+                                        )
+                                        nf_exo_loading: bool | float = max(cg_n, tg_n, lg_n)
+                                    else:
+                                        nf_exo_loading = bool(
+                                            self.config.exogenous_loading_bypass
+                                            and row.context.delivery
+                                            in ("peptide", "preformed_pmhc")
+                                        )
                                     _, nf_val, _, _ = self._staged_elution(
                                         hidden,
                                         nf_cp,
@@ -6623,6 +6666,22 @@ class Presto(nn.Module):
                     shared_pmhc_apc_all = shared_pmhc_apc_all + sh.compute_adaln_swiglu_pmhc(
                         hidden_all, apc_vec_c.index_select(0, reg_to_cand)
                     )
+            if sh.composable_pathways and hasattr(sh, "tapbpr_edit_groove"):
+                if sh_flat is not None:
+                    tb_raw = sh_flat.get("tapbpr_levels")
+                    tb_c_list = (
+                        [tb_raw[int(v[4])] for v in valid]
+                        if tb_raw is not None
+                        else [0.0] * len(valid)
+                    )
+                else:
+                    tb_c_list = [float(v[4]["shared_inv"].get("tapbpr_level", 0.0)) for v in valid]
+                if any(x > 0.0 for x in tb_c_list):
+                    tb_u = 0.60 * torch.asinh(sh.tapbpr_edit_groove(groove_c_u).squeeze(-1))
+                    tb_lvl_t = shared_edit_alpha_c.new_tensor(tb_c_list)
+                    shared_edit_alpha_c = shared_edit_alpha_c + tb_lvl_t * tb_u.index_select(
+                        0, cand_al_t
+                    )
             shared_locus_shift_c = zero_c
             if sh.hla_columns:
                 cls1_c = [ci for ci, v in enumerate(valid) if v[3] == "I"]
@@ -6904,7 +6963,15 @@ class Presto(nn.Module):
                 binding_b = -self.elution_affinity_weight * pooled_aff
 
             exo_mask_b = None
-            if self.config.exogenous_loading_bypass:
+            if self.config.composable_processing_pathways:
+                from .shared_processing import resolve_composable_pathway_gates
+
+                exo_flags = [
+                    max(resolve_composable_pathway_gates(valid[ci][1].context)[:3]) for ci in c_idxs
+                ]
+                if any(f != 1.0 for f in exo_flags):
+                    exo_mask_b = binding_b.new_tensor(exo_flags)
+            elif self.config.exogenous_loading_bypass:
                 exo_flags = [
                     0.0 if valid[ci][1].context.delivery in ("peptide", "preformed_pmhc") else 1.0
                     for ci in c_idxs

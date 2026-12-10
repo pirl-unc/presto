@@ -132,3 +132,149 @@ def test_wave6_pr1_same_assay_scoped_ic50_ranking_preserves_halflife():
     validate_controls({"quant_pairwise_same_assay": True}, cfg, ["endpoint", "mhc_class"])
     with pytest.raises(ValueError, match="quant_pairwise_same_assay"):
         validate_controls({"quant_pairwise_same_assay": "yes"}, cfg, ["endpoint", "mhc_class"])
+
+
+def test_wave6_pr2_composable_processing_pathways_morozov_and_parity(tmp_path):
+    """PR 2: Composable processing_pathways gates (Morozov TAPBPR, warm-start, scalar==vec)."""
+    from presto.data.modular import Context, ContextAssertion, TargetScale, endpoint_spec
+    from presto.models.shared_processing import resolve_composable_pathway_gates
+    from presto.training.modular import initialize_from_checkpoint, save_checkpoint
+
+    torch.manual_seed(602)
+    mhc_i = _sample_mhc("I")
+
+    # 1. Pure gate resolution across WT, exogenous, and Morozov partial-machinery TAPBPR
+    wt_ctx = Context(source_n="KLMNP", source_c="QRSTV")
+    exo_ctx = Context(delivery="peptide")
+    morozov_ctx = Context(
+        delivery="peptide",
+        source_n="KLMNP",
+        source_c="QRSTV",
+        processing_pathways={
+            "cytosolic_proteasome": ContextAssertion("present", evidence={"scale": 0.5}),
+            "tap_transport": ContextAssertion("absent"),
+            "erap_trimming": ContextAssertion("absent"),
+            "plc_tapasin": ContextAssertion("absent"),
+            "tapbpr": ContextAssertion("present"),
+        },
+    )
+    assert resolve_composable_pathway_gates(wt_ctx) == (1.0, 1.0, 1.0, 1.0, 0.0)
+    assert resolve_composable_pathway_gates(exo_ctx) == (0.0, 0.0, 0.0, 0.0, 0.0)
+    assert resolve_composable_pathway_gates(morozov_ctx) == (0.5, 0.0, 0.0, 0.0, 1.0)
+
+    # 2. Lossless warm-start from legacy (composable=False) -> composable=True: exact 0.0 WT shift
+    base_d = default_model_config(
+        d_model=32,
+        n_layers=1,
+        n_heads=4,
+        d_ff=64,
+        dropout=0.0,
+        apc_expressive_asinh=True,
+        apc_adaln_swiglu=True,
+        continuous_length_encoder=True,
+        exogenous_loading_bypass=True,
+        imgt_pocket_slot_scheme="mhcseqs_union58",
+    )
+    parent = Presto(PrestoConfig.from_dict(base_d))
+    ckpt = tmp_path / "parent_w5.pt"
+    scales = {
+        ep: TargetScale(2.0, 1.0, 10)
+        for ep in parent.config.endpoints
+        if not endpoint_spec(ep).binary
+    }
+    save_checkpoint(ckpt, parent, scales)
+
+    child_d = dict(base_d)
+    child_d["composable_processing_pathways"] = True
+    child = Presto(PrestoConfig.from_dict(child_d))
+    initialize_from_checkpoint(child, ckpt, allow_interaction_expansion=True)
+
+    wt_row = Observation(
+        "wt_cell",
+        "ms",
+        "elution_observation",
+        "NLVPMVATV",
+        (mhc_i,),
+        value=1.0,
+        unit="binary",
+        split="train",
+        context=wt_ctx,
+    )
+    exo_row = Observation(
+        "exo_pep",
+        "ms",
+        "elution_observation",
+        "NLVPMVATV",
+        (mhc_i,),
+        value=1.0,
+        unit="binary",
+        split="train",
+        context=exo_ctx,
+    )
+    morozov_row = Observation(
+        "morozov_20mer",
+        "ms",
+        "elution_observation",
+        "NLVPMVATVKLMNPQRSTVA",
+        (mhc_i,),
+        value=1.0,
+        unit="binary",
+        split="train",
+        context=morozov_ctx,
+    )
+    parent.eval()
+    child.eval()
+    with torch.no_grad():
+        p_wt = float(parent([wt_row])[0].value)
+        c_wt = float(child([wt_row])[0].value)
+        assert c_wt == pytest.approx(p_wt, abs=1e-5)
+
+    # 3. Non-zero TAPBPR editing effect & exact scalar==vectorized parity across mixed batch
+    with torch.no_grad():
+        child.elution_shared.tapbpr_edit_groove.weight.fill_(0.25)
+        child.elution_shared.tapbpr_edit_groove.bias.fill_(0.30)
+    mixed = [wt_row, exo_row, morozov_row]
+    with torch.no_grad():
+        child._disable_batch_vectorization = False
+        out_vec = child(mixed)
+        child._disable_batch_vectorization = True
+        out_seq = child(mixed)
+        child._disable_batch_vectorization = False
+    for pv, ps in zip(out_vec, out_seq, strict=True):
+        assert float(pv.value) == pytest.approx(float(ps.value), abs=1e-4)
+
+    # Morozov row with tapbpr=present must differ from tapbpr=absent once tapbpr_edit_groove != 0
+    morozov_no_tb = Observation(
+        "morozov_no_tb",
+        "ms",
+        "elution_observation",
+        "NLVPMVATVKLMNPQRSTVA",
+        (mhc_i,),
+        value=1.0,
+        unit="binary",
+        split="train",
+        context=Context(
+            delivery="peptide",
+            source_n="KLMNP",
+            source_c="QRSTV",
+            processing_pathways={
+                "cytosolic_proteasome": ContextAssertion("present", evidence={"scale": 0.5}),
+                "tap_transport": ContextAssertion("absent"),
+                "erap_trimming": ContextAssertion("absent"),
+                "plc_tapasin": ContextAssertion("absent"),
+                "tapbpr": ContextAssertion("absent"),
+            },
+        ),
+    )
+    with torch.no_grad():
+        v_tb = float(child([morozov_row])[0].value)
+        v_no = float(child([morozov_no_tb])[0].value)
+        assert abs(v_tb - v_no) > 1e-3
+
+    # Gradient flows into tapbpr_edit_groove on Morozov row!
+    child.train()
+    child.zero_grad()
+    loss_m = child([morozov_row])[0].value.square()
+    loss_m.backward()
+    assert child.elution_shared.tapbpr_edit_groove.bias.grad is not None
+    assert float(child.elution_shared.tapbpr_edit_groove.bias.grad.abs()) > 0.0
