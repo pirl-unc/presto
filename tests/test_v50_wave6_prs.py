@@ -278,3 +278,154 @@ def test_wave6_pr2_composable_processing_pathways_morozov_and_parity(tmp_path):
     loss_m.backward()
     assert child.elution_shared.tapbpr_edit_groove.bias.grad is not None
     assert float(child.elution_shared.tapbpr_edit_groove.bias.grad.abs()) > 0.0
+
+
+def test_wave6_pr3_source_expression_localization_and_tap_escape(tmp_path):
+    """PR 3: Optional source_expression & source_localization (missing-safe, parity, TAP escape)."""
+    from presto.data.modular import Context, ContextAssertion, TargetScale, endpoint_spec
+    from presto.training.modular import initialize_from_checkpoint, save_checkpoint
+
+    torch.manual_seed(603)
+    mhc_i = _sample_mhc("I")
+    mhc_ii = _sample_mhc("II")
+
+    # 1. Serialization round-trip + byte-preserving omission when None
+    base_obs = Observation(
+        "plain",
+        "ms",
+        "elution_observation",
+        "NLVPMVATV",
+        (mhc_i,),
+        value=1.0,
+        unit="binary",
+        split="train",
+    )
+    d_plain = base_obs.to_dict()
+    assert "source_expression" not in d_plain["context"]
+    assert "source_localization" not in d_plain["context"]
+
+    rich_obs = Observation(
+        "rich_er",
+        "ms",
+        "elution_observation",
+        "NLVPMVATV",
+        (mhc_i,),
+        value=1.0,
+        unit="binary",
+        split="train",
+        context=Context(
+            source_expression=250.0,
+            source_expression_unit="tpm",
+            source_localization="er_lumen_signal",
+            interventions={"knockout:TAP1": ContextAssertion("present")},
+        ),
+    )
+    rich_rt = Observation.from_dict(rich_obs.to_dict())
+    assert rich_rt.context.source_expression == pytest.approx(250.0)
+    assert rich_rt.context.source_localization == "er_lumen_signal"
+
+    with pytest.raises(ValueError, match="source_localization"):
+        Context(source_localization="mars").validate()
+    with pytest.raises(ValueError, match="source_expression"):
+        Context(source_expression=-5.0).validate()
+
+    # 2. Lossless warm-start -> exact 0.0 shift on missing-context observations
+    parent_d = default_model_config(
+        d_model=32,
+        n_layers=1,
+        n_heads=4,
+        d_ff=64,
+        dropout=0.0,
+        apc_expressive_asinh=True,
+        apc_adaln_swiglu=True,
+        continuous_length_encoder=True,
+        exogenous_loading_bypass=True,
+        composable_processing_pathways=True,
+        imgt_pocket_slot_scheme="mhcseqs_union58",
+    )
+    parent_d["interventions"] = ["knockout:TAP1"]
+    parent = Presto(PrestoConfig.from_dict(parent_d))
+    ckpt = tmp_path / "parent_pr2.pt"
+    scales = {
+        ep: TargetScale(2.0, 1.0, 10)
+        for ep in parent.config.endpoints
+        if not endpoint_spec(ep).binary
+    }
+    save_checkpoint(ckpt, parent, scales)
+
+    child_d = dict(parent_d)
+    child_d["source_context_abundance"] = True
+    child = Presto(PrestoConfig.from_dict(child_d))
+    initialize_from_checkpoint(child, ckpt, allow_interaction_expansion=True)
+
+    parent.eval()
+    child.eval()
+    with torch.no_grad():
+        assert float(child([base_obs])[0].value) == pytest.approx(
+            float(parent([base_obs])[0].value), abs=1e-5
+        )
+        # Even after activating non-zero weights, plain (None) observation stays untouched!
+        child.elution_shared.source_expr_mlp[-1].weight.fill_(0.25)
+        child.elution_shared.source_expr_mlp[-1].bias.fill_(0.20)
+        child.elution_shared.source_loc_table.fill_(0.35)
+        child.elution_shared.source_loc_tap_escape.fill_(0.50)
+        assert float(child([base_obs])[0].value) == pytest.approx(
+            float(parent([base_obs])[0].value), abs=1e-5
+        )
+
+    # 3. Exact scalar == vectorized parity across plain / high-TPM / ER-signal+TAP1-KO / Class II
+    endo_ii = Observation(
+        "endo_ii",
+        "ms",
+        "elution_observation",
+        "PKYVKQNTLKLAT",
+        (mhc_ii,),
+        value=1.0,
+        unit="binary",
+        split="train",
+        context=Context(
+            source_expression=4.5,
+            source_expression_unit="log1p_tpm",
+            source_localization="endosomal",
+        ),
+    )
+    cyt_tap = Observation(
+        "cyt_tap",
+        "ms",
+        "elution_observation",
+        "NLVPMVATV",
+        (mhc_i,),
+        value=1.0,
+        unit="binary",
+        split="train",
+        context=Context(
+            source_expression=250.0,
+            source_expression_unit="tpm",
+            source_localization="cytosolic",
+            interventions={"knockout:TAP1": ContextAssertion("present")},
+        ),
+    )
+    # Give ER lumen signal positive TAP escape vs cytosolic negative/zero
+    with torch.no_grad():
+        child.elution_shared.source_loc_tap_escape.zero_()
+        child.elution_shared.source_loc_tap_escape[1] = 0.80  # er_lumen_signal
+    mixed = [base_obs, rich_obs, cyt_tap, endo_ii]
+    with torch.no_grad():
+        child._disable_batch_vectorization = False
+        out_v = child(mixed)
+        child._disable_batch_vectorization = True
+        out_s = child(mixed)
+        child._disable_batch_vectorization = False
+    for pv, ps in zip(out_v, out_s, strict=True):
+        assert float(pv.value) == pytest.approx(float(ps.value), abs=1e-4)
+    # ER lumen signal escapes TAP1 KO strictly above cytosolic protein at identical expression
+    assert float(out_v[1].value) > float(out_v[2].value) + 0.08
+
+    # Gradients flow into source_expr_mlp, source_loc_table, and source_loc_tap_escape
+    child.train()
+    child.zero_grad()
+    loss_r = child([rich_obs])[0].value.square()
+    loss_r.backward()
+    assert float(child.elution_shared.source_expr_mlp[-1].weight.grad.abs().sum()) > 0.0
+    assert float(child.elution_shared.source_loc_table.grad.abs().sum()) > 0.0
+    assert float(child.elution_shared.source_loc_tap_escape.grad.abs().sum()) > 0.0

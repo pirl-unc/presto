@@ -23,6 +23,16 @@ EXPOSURE_STATES = ("present", "absent", "unknown")
 ROLES = ("mhc1", "mhc2", "immune", "apc", "repertoire", "tcr_a", "tcr_b", "antigen")
 CORECEPTORS = ("CD4", "CD8", "both", "neither", "unknown")
 DELIVERY = ("endogenous", "protein", "peptide", "preformed_pmhc", "unknown")
+SOURCE_LOCALIZATIONS = (
+    "cytosolic",
+    "er_lumen_signal",
+    "transmembrane",
+    "endosomal",
+    "secreted",
+    "nuclear",
+    "mitochondrial",
+)
+SOURCE_EXPRESSION_UNITS = ("tpm", "log1p_tpm")
 IDENTITY_TASKS = (
     "mhc_class",
     "mhc_species",
@@ -337,6 +347,9 @@ class Context:
     preparation: dict[str, float] = field(default_factory=dict)
     preparation_units: dict[str, str] = field(default_factory=dict)
     ms_assay: dict[str, str] = field(default_factory=dict)
+    source_expression: float | None = None
+    source_expression_unit: str | None = None
+    source_localization: str | None = None
 
     def validate(self, max_length: int = 512) -> None:
         if self.ms_assay:
@@ -393,6 +406,28 @@ class Context:
         for features in (self.acquisition, self.observation, self.preparation):
             if any(not math.isfinite(value) for value in features.values()):
                 raise ValueError("nonfinite context covariate")
+        if self.source_expression is not None:
+            if (
+                isinstance(self.source_expression, bool)
+                or not isinstance(self.source_expression, (int, float))
+                or not math.isfinite(self.source_expression)
+                or self.source_expression < 0.0
+            ):
+                raise ValueError("source_expression must be nonnegative finite or None")
+            if (
+                self.source_expression_unit is not None
+                and self.source_expression_unit not in SOURCE_EXPRESSION_UNITS
+            ):
+                raise ValueError(
+                    f"source_expression_unit must be in {SOURCE_EXPRESSION_UNITS} or None"
+                )
+        elif self.source_expression_unit is not None:
+            raise ValueError("source_expression_unit requires source_expression")
+        if (
+            self.source_localization is not None
+            and self.source_localization not in SOURCE_LOCALIZATIONS
+        ):
+            raise ValueError(f"source_localization must be in {SOURCE_LOCALIZATIONS} or None")
 
 
 @dataclass(frozen=True)
@@ -515,6 +550,12 @@ class Observation:
             del data["context"]["candidate_junctions"]
         if not self.context.ms_assay:
             del data["context"]["ms_assay"]
+        if self.context.source_expression is None:
+            data["context"].pop("source_expression", None)
+        if self.context.source_expression_unit is None:
+            data["context"].pop("source_expression_unit", None)
+        if self.context.source_localization is None:
+            data["context"].pop("source_localization", None)
         for cand in data.get("mhc", ()):
             if cand.get("grooves_on_same_chain") is None:
                 cand.pop("grooves_on_same_chain", None)

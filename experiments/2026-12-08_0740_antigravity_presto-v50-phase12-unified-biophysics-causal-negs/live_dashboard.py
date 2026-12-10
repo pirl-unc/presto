@@ -46,6 +46,9 @@ ARMS = [
     "W5A_w4b_infonce_rank",
     "W5B_w4b_infonce_rank_curr",
     "W5C_w4c_wmean_infonce_curr",
+    "W6A_w5b_scoped_lowinfonce",
+    "W6B_w5c_scoped_lowinfonce",
+    "W6C_w6a_composable_sourcectx",
 ]
 
 ARM_COLORS = {
@@ -68,6 +71,9 @@ ARM_COLORS = {
     "W5A_w4b_infonce_rank": "#38bdf8",
     "W5B_w4b_infonce_rank_curr": "#34d399",
     "W5C_w4c_wmean_infonce_curr": "#f59e0b",
+    "W6A_w5b_scoped_lowinfonce": "#06b6d4",
+    "W6B_w5c_scoped_lowinfonce": "#8b5cf6",
+    "W6C_w6a_composable_sourcectx": "#10b981",
 }
 
 SOTA_BASELINES = [
@@ -180,7 +186,7 @@ def _sync_modal_small_files() -> None:
             if (
                 dst.is_file()
                 and dst.stat().st_size > 10
-                and not arm.startswith("W5")
+                and not arm.startswith(("W5", "W6"))
                 and (arm_dir / "metrics.json").is_file()
             ):
                 continue
