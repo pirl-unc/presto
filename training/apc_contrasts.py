@@ -176,6 +176,7 @@ def _apply_apc_condition(
     interventions: dict[str, str],
     cytokines: dict[str, str],
     components: dict[str, str] | None = None,
+    pathways: dict[str, str] | None = None,
 ):
     ctx_kwargs: dict = {
         "interventions": {k: ContextAssertion(v) for k, v in interventions.items()},
@@ -186,6 +187,9 @@ def _apply_apc_condition(
     if components is not None:
         ctx_kwargs["components"] = {k: Component(v) for k, v in components.items()}
         ctx_kwargs["component_overrides"] = {}
+    if pathways is not None:
+        ctx_kwargs["processing_pathways"] = {k: ContextAssertion(v) for k, v in pathways.items()}
+        ctx_kwargs["pathway_overrides"] = {}
     return replace(row, context=replace(row.context, **ctx_kwargs))
 
 
@@ -311,12 +315,16 @@ class APCContrastPool:
                 ctrl_i = dict(qmeta.get("control_interventions") or {})
                 ctrl_c = dict(qmeta.get("control_cytokines") or {})
                 ctrl_comp_raw = qmeta.get("control_components")
+                ctrl_path_raw = qmeta.get("control_pathways")
                 extra_meta = {
                     "calibration_mode": str(qmeta.get("calibration_mode") or "absolute"),
                     "fc_censor_status": str(qmeta.get("fc_censor_status") or "exact"),
                     "weight": float(qmeta.get("weight", 1.0)),
                     "control_components": (
                         dict(ctrl_comp_raw) if isinstance(ctrl_comp_raw, dict) else None
+                    ),
+                    "control_pathways": (
+                        dict(ctrl_path_raw) if isinstance(ctrl_path_raw, dict) else None
                     ),
                 }
                 self.quant_buckets[plex_id].append((idx, fc, ctrl_i, ctrl_c, extra_meta))
@@ -833,6 +841,7 @@ class APCContrastPool:
                         ctrl_i,
                         ctrl_c,
                         components=q_extra.get("control_components"),
+                        pathways=q_extra.get("control_pathways"),
                     )
                     quant_draws.append((row, ctrl_row, fc, pkey, q_extra))
         return selectivity_draws, yield_draws, quant_draws
@@ -974,7 +983,8 @@ def apc_contrast_loss(
             rel_exact = [
                 (d, max(-4.0, min(4.0, fc)))
                 for d, fc, cm, cs, _ in items
-                if cs == "exact" and cm in ("lfq_relative", "dia_lfq_relative")
+                if cs == "exact"
+                and cm in ("lfq_relative", "dia_lfq_relative", "mapp_proteasome_relative")
             ]
             rel_mean_d = (
                 torch.stack([d for d, _ in rel_exact]).mean() if len(rel_exact) >= 2 else None
@@ -997,7 +1007,7 @@ def apc_contrast_loss(
                     target_t = delta_logit.new_tensor(quant_scale * clamped_fc)
                     loss_i = F.relu(delta_logit - target_t)
                 elif (
-                    cal_mode in ("lfq_relative", "dia_lfq_relative")
+                    cal_mode in ("lfq_relative", "dia_lfq_relative", "mapp_proteasome_relative")
                     and rel_mean_d is not None
                     and rel_mean_fc is not None
                 ):

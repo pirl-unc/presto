@@ -86,9 +86,25 @@ def il_norm(peptide: str) -> str:
     return peptide.strip().upper().replace("I", "L")
 
 
-def is_valid_class1_peptide(peptide: str, *, min_len: int = 8, max_len: int = 25) -> bool:
+def is_valid_peptide(
+    peptide: str,
+    *,
+    mhc_class: str = "I",
+    min_len: int | None = None,
+    max_len: int | None = None,
+) -> bool:
     p = peptide.strip().upper()
-    return min_len <= len(p) <= max_len and set(p).issubset(VALID_AA)
+    lo = (
+        min_len
+        if min_len is not None
+        else (8 if mhc_class == "I" else 11 if mhc_class == "II" else 7)
+    )
+    hi = max_len if max_len is not None else (25 if mhc_class == "I" else 42)
+    return lo <= len(p) <= hi and set(p).issubset(VALID_AA)
+
+
+def is_valid_class1_peptide(peptide: str, *, min_len: int = 8, max_len: int = 25) -> bool:
+    return is_valid_peptide(peptide, mhc_class="I", min_len=min_len, max_len=max_len)
 
 
 def load_excluded_il_keys(path: str | Path | None) -> set[str]:
@@ -208,25 +224,51 @@ def lookup_flanks(
     return sn_fb, sc_fb, n_term_fb, c_term_fb
 
 
+def _canonicalize_allele_for_groove(allele: str) -> str:
+    al = str(allele).strip()
+    if al.upper() == "HLA-E":
+        return "HLA-E*01:01"
+    return al
+
+
+def _infer_species(allele: str, default: str = "human") -> str:
+    u = str(allele).strip().upper()
+    if u.startswith(("H2-", "H-2")):
+        return "mouse"
+    if u.startswith("HLA-"):
+        return "human"
+    return default
+
+
 def resolve_mhc_tuple(
     alleles: list[str] | tuple[str, ...] | frozenset[str],
     resolver: FastGrooveResolver,
     *,
-    species: str = "human",
+    mhc_class: str = "I",
+    species: str | None = None,
 ) -> tuple[MHCInput, ...]:
-    """Resolve sorted HLA Class I allele strings into canonical IMGT MHCInput objects."""
+    """Resolve sorted MHC Class I/II allele strings into canonical IMGT MHCInput objects."""
     out: list[MHCInput] = []
-    for al in sorted(set(alleles)):
-        pair = resolver.resolve(al, "I")
+    seen_grooves: set[tuple[str, str, str]] = set()
+    for raw_al in sorted(set(alleles)):
+        al = _canonicalize_allele_for_groove(raw_al)
+        if not al:
+            continue
+        pair = resolver.resolve(al, mhc_class)
         if pair is not None and pair[0] and pair[1]:
             g1, g2 = pair
+            sig = (mhc_class, g1, g2)
+            if sig in seen_grooves:
+                continue
+            seen_grooves.add(sig)
+            sp = species if species is not None else _infer_species(al)
             out.append(
                 MHCInput(
                     groove1=g1,
                     groove2=g2,
-                    mhc_class="I",
-                    species1=species,
-                    species2=species,
+                    mhc_class=mhc_class,
+                    species1=sp,
+                    species2=sp,
                     provenance={"reported_restriction": al},
                 )
             )
@@ -255,6 +297,8 @@ def _make_quant_observation(
     fc_censor_status: str,
     weight: float,
     extra_provenance: dict[str, Any],
+    control_pathways: dict[str, str] | None = None,
+    processing_pathway_label: str = "endogenous_whole_cell_quantitative_contrast",
 ) -> Observation:
     """Build a canonical Observation carrying `QUANT_CONTRAST_KEY` metadata."""
     qmeta: dict[str, Any] = {
@@ -268,6 +312,8 @@ def _make_quant_observation(
     }
     if control_components is not None:
         qmeta["control_components"] = dict(control_components)
+    if control_pathways is not None:
+        qmeta["control_pathways"] = dict(control_pathways)
     qmeta.update(extra_provenance)
 
     # Value is set to 1.0 (binary) to satisfy admitted elution_observation schema;
@@ -288,7 +334,7 @@ def _make_quant_observation(
         provenance={
             "study_id": study_id,
             "pmid": extra_provenance.get("pmid"),
-            "processing_pathway": "endogenous_whole_cell_quantitative_contrast",
+            "processing_pathway": processing_pathway_label,
             "measurement_lineage": {
                 "namespace": source,
                 "measurement_id": obs_id,
@@ -961,12 +1007,964 @@ def build_all_quantitative_apc_contrasts(
     return full_receipt
 
 
+_EXCLUDED_ELIGIBILITY_STATUSES: frozenset[str] = frozenset(
+    {
+        "failed_qc",
+        "reverse_decoy_flagged",
+        "contaminant_flagged",
+        "excluded_batch_per_author_legend",
+        "calibration_standard",
+        "capture_control_iso",
+        "capture_control_gap",
+        "unresolved_header_alias",
+        "exceeds_methods_pep_0_1",
+        "source_evidence_not_training_admitted",
+    }
+)
+
+_SPECIALIZED_V1_DATASETS: frozenset[str] = frozenset(
+    {"shapiro_2025_hap1", "stopfer_2020_hipmhc_tmt", "sanz_bravo_2018b_erap2_oe"}
+)
+
+_MAPP_DATASETS: frozenset[str] = frozenset(
+    {
+        "goldberg_2025_mapp",
+        "wolf_levy_2018_mapp",
+        "wolf_levy_2018_mapp_cytokine_timecourse",
+        "wolf_levy_2018_mapp_epoxomicin",
+    }
+)
+
+# Cell-line fallback HLA-I genotypes when a dataset omits mhc_allele_set on individual rows
+_CELL_LINE_ALLELE_FALLBACKS: dict[str, tuple[str, ...]] = {
+    "SK-MEL-5": (
+        "HLA-A*02:01",
+        "HLA-A*11:01",
+        "HLA-B*40:01",
+        "HLA-C*03:03",
+        "HLA-C*03:04",
+    ),
+}
+
+_TARGETED_ABSOLUTE_DATASETS: frozenset[str] = frozenset(
+    {"tsao_2024_erap_hlae", "stopfer_2021_surequant_isomhc", "pollock_2021_tomahaq"}
+)
+
+_GENE_CANON_MAP: dict[str, str] = {
+    "TAPBPR": "TAPBPR",
+    "TAPBPL": "TAPBPR",
+    "TAPBP": "TAPBP",
+    "ERAP1": "ERAP1",
+    "ERAP2": "ERAP2",
+    "B2M": "B2M",
+    "HLA-E": "HLA-E",
+    "HLA-DM": "HLA-DM",
+    "HLA-DO": "HLA-DO",
+    "H2-O": "HLA-DO",
+    "PROTEASOME": "proteasome",
+}
+
+
+def _split_semicolon_tokens(raw: Any) -> list[str]:
+    if raw is None or (isinstance(raw, float) and math.isnan(raw)):
+        return []
+    return [tok.strip() for tok in str(raw).split(";") if tok.strip()]
+
+
+def _map_perturbation_to_context(
+    pert_target: str,
+    pert_mode: str,
+    cond_id: str,
+) -> (
+    tuple[
+        dict[str, ContextAssertion],
+        dict[str, Exposure],
+        dict[str, Component],
+        dict[str, str],
+        dict[str, str],
+        dict[str, str] | None,
+    ]
+    | None
+):
+    """Map canonical hitlist (perturbation_target, perturbation_mode) to Context + control."""
+    mode = str(pert_mode or "").strip().lower()
+    targets = _split_semicolon_tokens(pert_target)
+    if not targets or mode in ("", "none", "allotype_variant"):
+        return None
+
+    interventions: dict[str, ContextAssertion] = {}
+    cytokines: dict[str, Exposure] = {}
+    components: dict[str, Component] = {}
+    ctrl_i: dict[str, str] = {}
+    ctrl_c: dict[str, str] = {}
+    ctrl_comp: dict[str, str] | None = None
+
+    if mode in ("knockout", "knockdown", "inhibitor"):
+        prefix = (
+            "knockout"
+            if mode == "knockout"
+            else "knockdown"
+            if mode == "knockdown"
+            else "inhibitor"
+        )
+        for t in targets:
+            g = _GENE_CANON_MAP.get(t.upper(), t)
+            interventions[f"{prefix}:{g}"] = ContextAssertion("present")
+        return interventions, cytokines, components, ctrl_i, ctrl_c, ctrl_comp
+
+    if mode in ("overexpression", "transfection", "transduction"):
+        ctrl_comp = {}
+        for t in targets:
+            g = _GENE_CANON_MAP.get(t.upper(), t)
+            interventions[f"transfection:{g}"] = ContextAssertion("present")
+            components[g] = Component("intact")
+            ctrl_comp[g] = "lost"
+        return interventions, cytokines, components, ctrl_i, ctrl_c, ctrl_comp
+
+    if mode == "cytokine":
+        # Map immunoproteasome cytokine induction (PSMB8;PSMB9;PSMB10) cleanly to IFNG/TNF
+        upper_t = {t.upper() for t in targets}
+        if upper_t & {"PSMB8", "PSMB9", "PSMB10"}:
+            cid_l = cond_id.lower()
+            if "ifng" in cid_l:
+                cytokines["IFNG"] = Exposure("present")
+                ctrl_c["IFNG"] = "absent"
+            if "tnf" in cid_l or not cytokines:
+                cytokines["TNF"] = Exposure("present")
+                ctrl_c["TNF"] = "absent"
+        else:
+            for t in targets:
+                cyto = t.upper()
+                cytokines[cyto] = Exposure("present")
+                ctrl_c[cyto] = "absent"
+        return interventions, cytokines, components, ctrl_i, ctrl_c, ctrl_comp
+
+    if mode in ("drug", "other"):
+        tag = "_".join(targets[:2]).lower().replace(" ", "_")
+        interventions[f"drug:{tag}"] = ContextAssertion("present")
+        return interventions, cytokines, components, ctrl_i, ctrl_c, ctrl_comp
+
+    return None
+
+
+def build_hitlist_quant_ms_generic_contrasts(
+    quant_ms_parquet: str | Path,
+    resolver: FastGrooveResolver,
+    *,
+    excluded_il_keys: set[str] | None = None,
+    is_protected: Callable[[str, str], bool] | None = None,
+    proteome: dict[str, str] | None = None,
+    min_censor_reps: int = 2,
+    censored_fc_magnitude: float = 3.0,
+    source_name: str = "hitlist_quant_apc_v2",
+) -> tuple[list[Observation], dict[str, Any]]:
+    """Ingest paired-contrast MHC-elution datasets from hitlist 2.109+ quantitative_ms.parquet."""
+    excl = excluded_il_keys or set()
+    prot_idx = proteome or {}
+
+    needed_cols = [
+        "dataset_id",
+        "pmid",
+        "mhc_class",
+        "mhc_allele_set",
+        "cell_line_name",
+        "condition_id",
+        "control_condition_id",
+        "perturbation_target",
+        "perturbation_mode",
+        "peptide",
+        "parent_protein_raw",
+        "measured_pool",
+        "quantity_kind",
+        "quantitative_value",
+        "value_status",
+        "log2_fc_vs_control",
+        "eligibility_status",
+    ]
+    df = pd.read_parquet(quant_ms_parquet, columns=needed_cols)
+    df = df[~df["dataset_id"].isin(_SPECIALIZED_V1_DATASETS | _MAPP_DATASETS)]
+    df = df[~df["eligibility_status"].isin(_EXCLUDED_ELIGIBILITY_STATUSES)]
+    df = df[df["mhc_class"].isin(["I", "II"])].copy()
+    df["pep_clean"] = df["peptide"].astype(str).str.strip().str.upper()
+
+    observations: list[Observation] = []
+    per_dataset: dict[str, Any] = {}
+
+    for ds_id, g in df.groupby("dataset_id", sort=True):
+        ds = str(ds_id)
+        stats: Counter[str] = Counter()
+        cal_mode = "targeted_absolute" if ds in _TARGETED_ABSOLUTE_DATASETS else "lfq_relative"
+        # Prefer direct intensity/area/abundance/psm rows for paired aggregation,
+        # and also support pre-computed log2_fold_change rows when no raw intensities exist.
+        raw_df = g[g["quantity_kind"] != "log2_fold_change"]
+        if raw_df.empty:
+            continue
+
+        # Identify distinct (condition_id, control_condition_id, measured_pool) contrast pairs
+        cond_meta = (
+            raw_df[
+                (raw_df["control_condition_id"].fillna("") != "")
+                & (raw_df["perturbation_mode"].fillna("") != "allotype_variant")
+            ][
+                [
+                    "condition_id",
+                    "control_condition_id",
+                    "measured_pool",
+                    "mhc_class",
+                    "mhc_allele_set",
+                    "cell_line_name",
+                    "perturbation_target",
+                    "perturbation_mode",
+                    "pmid",
+                ]
+            ]
+            .drop_duplicates(subset=["condition_id", "control_condition_id", "measured_pool"])
+            .sort_values(["condition_id", "measured_pool"])
+        )
+        if cond_meta.empty:
+            continue
+
+        ds_obs_start = len(observations)
+        per_cond: dict[str, dict[str, int]] = {}
+
+        for _, cm in cond_meta.iterrows():
+            cond_id = str(cm["condition_id"])
+            ctrl_id = str(cm["control_condition_id"])
+            pool_name = str(cm["measured_pool"] or "")
+            mhc_cls = str(cm["mhc_class"])
+            cell_line = str(cm["cell_line_name"] or "").strip()
+            pmid = str(cm["pmid"] or "").strip()
+
+            mapped = _map_perturbation_to_context(
+                str(cm["perturbation_target"] or ""),
+                str(cm["perturbation_mode"] or ""),
+                cond_id,
+            )
+            if mapped is None:
+                continue
+            interventions, cytokines, components, ctrl_i, ctrl_c, ctrl_comp = mapped
+
+            alleles = _split_semicolon_tokens(cm["mhc_allele_set"])
+            if not alleles and cell_line in _CELL_LINE_ALLELE_FALLBACKS:
+                alleles = list(_CELL_LINE_ALLELE_FALLBACKS[cell_line])
+            mhc_tuple = resolve_mhc_tuple(alleles, resolver, mhc_class=mhc_cls)
+            if not mhc_tuple:
+                stats["skipped_unresolved_mhc"] += 1
+                continue
+
+            sub_pool = raw_df[raw_df["measured_pool"].fillna("") == pool_name]
+            trt_df = sub_pool[sub_pool["condition_id"] == cond_id]
+            ctrl_df = sub_pool[sub_pool["condition_id"] == ctrl_id]
+            if trt_df.empty or ctrl_df.empty:
+                continue
+
+            # Precompute protein accessions per peptide
+            prot_map = (
+                pd.concat(
+                    [
+                        trt_df[["pep_clean", "parent_protein_raw"]],
+                        ctrl_df[["pep_clean", "parent_protein_raw"]],
+                    ]
+                )
+                .dropna(subset=["parent_protein_raw"])
+                .groupby("pep_clean")["parent_protein_raw"]
+                .first()
+                .to_dict()
+            )
+
+            trt_obs = trt_df[
+                (trt_df["value_status"] == "observed")
+                & (trt_df["quantitative_value"].notna())
+                & (trt_df["quantitative_value"] > 0)
+            ]
+            ctrl_obs = ctrl_df[
+                (ctrl_df["value_status"] == "observed")
+                & (ctrl_df["quantitative_value"].notna())
+                & (ctrl_df["quantitative_value"] > 0)
+            ]
+
+            trt_med = trt_obs.groupby("pep_clean")["quantitative_value"].median()
+            trt_cnt = trt_obs.groupby("pep_clean")["quantitative_value"].size()
+            ctrl_med = ctrl_obs.groupby("pep_clean")["quantitative_value"].median()
+            ctrl_cnt = ctrl_obs.groupby("pep_clean")["quantitative_value"].size()
+
+            trt_unobs = set(
+                trt_df[trt_df["value_status"].isin(["zero_reported", "missing"])]["pep_clean"]
+            )
+            ctrl_unobs = set(
+                ctrl_df[ctrl_df["value_status"].isin(["zero_reported", "missing"])]["pep_clean"]
+            )
+
+            all_peps = sorted(set(trt_med.index) | set(ctrl_med.index))
+            plex_id = f"{ds}:{cond_id}:{pool_name}" if pool_name else f"{ds}:{cond_id}"
+            n_exact = n_gain = n_loss = 0
+
+            for pep in all_peps:
+                if not is_valid_peptide(pep, mhc_class=mhc_cls):
+                    stats["dropped_invalid_pep"] += 1
+                    continue
+                if il_norm(pep) in excl or (
+                    is_protected is not None and is_protected(pep, mhc_cls)
+                ):
+                    stats["dropped_val_test_leak"] += 1
+                    continue
+
+                in_trt = pep in trt_med.index
+                in_ctrl = pep in ctrl_med.index
+                if in_trt and in_ctrl:
+                    tv, cv = float(trt_med[pep]), float(ctrl_med[pep])
+                    lfc = math.log2(tv / cv)
+                    censor_status = "exact"
+                    row_w = 1.0
+                    n_exact += 1
+                elif (
+                    in_trt
+                    and not in_ctrl
+                    and int(trt_cnt[pep]) >= min_censor_reps
+                    and pep in ctrl_unobs
+                ):
+                    lfc = float(censored_fc_magnitude)
+                    censor_status = "right_censored_gain"
+                    row_w = 0.65
+                    n_gain += 1
+                elif (
+                    in_ctrl
+                    and not in_trt
+                    and int(ctrl_cnt[pep]) >= min_censor_reps
+                    and pep in trt_unobs
+                ):
+                    lfc = -float(censored_fc_magnitude)
+                    censor_status = "left_censored_loss"
+                    row_w = 0.65
+                    n_loss += 1
+                else:
+                    continue
+
+                accs = extract_uniprot_accessions(prot_map.get(pep))
+                src_n, src_c, n_term, c_term = lookup_flanks(pep, accs, prot_idx)
+                ctx = Context(
+                    source_n=src_n,
+                    source_c=src_c,
+                    n_terminus=n_term,
+                    c_terminus=c_term,
+                    interventions=dict(interventions),
+                    cytokines=dict(cytokines),
+                    components=dict(components),
+                )
+                obs_id = _stable_obs_id(f"qms2_{ds}", cond_id, pool_name, pep)
+                observations.append(
+                    _make_quant_observation(
+                        obs_id=obs_id,
+                        source=source_name,
+                        peptide=pep,
+                        mhc=mhc_tuple,
+                        context=ctx,
+                        study_id=ds,
+                        plex_id=plex_id,
+                        target_log2_fc=lfc,
+                        control_interventions=ctrl_i,
+                        control_cytokines=ctrl_c,
+                        control_components=ctrl_comp,
+                        calibration_mode=cal_mode,
+                        fc_censor_status=censor_status,
+                        weight=row_w,
+                        extra_provenance={
+                            "pmid": pmid,
+                            "dataset_id": ds,
+                            "mhc_class": mhc_cls,
+                            "condition_id": cond_id,
+                            "control_condition_id": ctrl_id,
+                            "perturbation_target": str(cm["perturbation_target"] or ""),
+                            "perturbation_mode": str(cm["perturbation_mode"] or ""),
+                        },
+                    )
+                )
+            if n_exact + n_gain + n_loss > 0:
+                per_cond[f"{cond_id} ({pool_name})"] = {
+                    "exact": n_exact,
+                    "right_censored_gain": n_gain,
+                    "left_censored_loss": n_loss,
+                }
+
+        per_dataset[ds] = {
+            "n_observations": len(observations) - ds_obs_start,
+            "calibration_mode": cal_mode,
+            "filter_stats": dict(stats),
+            "per_condition": per_cond,
+        }
+
+    return observations, per_dataset
+
+
+def build_mapp_proteasome_contrasts(
+    quant_ms_parquet: str | Path,
+    resolver: FastGrooveResolver,
+    *,
+    excluded_il_keys: set[str] | None = None,
+    is_protected: Callable[[str, str], bool] | None = None,
+    proteome: dict[str, str] | None = None,
+    min_censor_reps: int = 2,
+    censored_fc_magnitude: float = 3.0,
+    source_name: str = "hitlist_quant_apc_v2",
+) -> tuple[list[Observation], dict[str, Any]]:
+    """Ingest MHC-free MAPP proteasome-associated contrasts (Wolf-Levy 2018 & Goldberg 2025).
+
+    Uses identical anchor MHC across treated and control arms with composable
+    ``processing_pathways`` isolating ``cytosolic_proteasome=present`` (and ``tap=erap=plc=absent``)
+    so ``delta_logit = out_trt - out_ctrl`` cancels MHC groove binding identically and routes 100%
+    of gradient through proteolytic cleavage / immunoproteasome conditioning.
+    """
+    excl = excluded_il_keys or set()
+    prot_idx = proteome or {}
+    anchor_mhc = resolve_mhc_tuple(["HLA-A*02:01"], resolver, mhc_class="I", species="human")
+    if not anchor_mhc:
+        return [], {"error": "unable to resolve anchor HLA-A*02:01"}
+
+    mapp_pathways = {
+        "cytosolic_proteasome": ContextAssertion("present"),
+        "tap_transport": ContextAssertion("absent"),
+        "erap_trimming": ContextAssertion("absent"),
+        "plc_tapasin": ContextAssertion("absent"),
+        "tapbpr": ContextAssertion("absent"),
+    }
+    mapp_pathways_str = {k: v.state for k, v in mapp_pathways.items()}
+
+    needed_cols = [
+        "dataset_id",
+        "pmid",
+        "condition_id",
+        "control_condition_id",
+        "perturbation_target",
+        "perturbation_mode",
+        "peptide",
+        "parent_protein_raw",
+        "measured_pool",
+        "quantitative_value",
+        "value_status",
+        "eligibility_status",
+    ]
+    df = pd.read_parquet(quant_ms_parquet, columns=needed_cols)
+    df = df[df["dataset_id"].isin(_MAPP_DATASETS)]
+    df = df[~df["eligibility_status"].isin(_EXCLUDED_ELIGIBILITY_STATUSES)]
+    df = df[df["measured_pool"] == "proteasome_associated_peptides"].copy()
+    df["pep_clean"] = df["peptide"].astype(str).str.strip().str.upper()
+
+    observations: list[Observation] = []
+    per_dataset: dict[str, Any] = {}
+
+    for ds_id, g in df.groupby("dataset_id", sort=True):
+        ds = str(ds_id)
+        stats: Counter[str] = Counter()
+        cond_meta = (
+            g[g["control_condition_id"].fillna("") != ""][
+                [
+                    "condition_id",
+                    "control_condition_id",
+                    "perturbation_target",
+                    "perturbation_mode",
+                    "pmid",
+                ]
+            ]
+            .drop_duplicates(subset=["condition_id", "control_condition_id"])
+            .sort_values("condition_id")
+        )
+        ds_start = len(observations)
+        per_cond: dict[str, dict[str, int]] = {}
+        for _, cm in cond_meta.iterrows():
+            cond_id = str(cm["condition_id"])
+            ctrl_id = str(cm["control_condition_id"])
+            pmid = str(cm["pmid"] or "").strip()
+            mapped = _map_perturbation_to_context(
+                str(cm["perturbation_target"] or ""),
+                str(cm["perturbation_mode"] or ""),
+                cond_id,
+            )
+            if mapped is None:
+                continue
+            interventions, cytokines, components, ctrl_i, ctrl_c, ctrl_comp = mapped
+
+            trt_df = g[g["condition_id"] == cond_id]
+            ctrl_df = g[g["condition_id"] == ctrl_id]
+            if trt_df.empty or ctrl_df.empty:
+                continue
+            prot_map = (
+                pd.concat(
+                    [
+                        trt_df[["pep_clean", "parent_protein_raw"]],
+                        ctrl_df[["pep_clean", "parent_protein_raw"]],
+                    ]
+                )
+                .dropna(subset=["parent_protein_raw"])
+                .groupby("pep_clean")["parent_protein_raw"]
+                .first()
+                .to_dict()
+            )
+            trt_obs = trt_df[
+                (trt_df["value_status"] == "observed")
+                & (trt_df["quantitative_value"].notna())
+                & (trt_df["quantitative_value"] > 0)
+            ]
+            ctrl_obs = ctrl_df[
+                (ctrl_df["value_status"] == "observed")
+                & (ctrl_df["quantitative_value"].notna())
+                & (ctrl_df["quantitative_value"] > 0)
+            ]
+            trt_med = trt_obs.groupby("pep_clean")["quantitative_value"].median()
+            trt_cnt = trt_obs.groupby("pep_clean")["quantitative_value"].size()
+            ctrl_med = ctrl_obs.groupby("pep_clean")["quantitative_value"].median()
+            ctrl_cnt = ctrl_obs.groupby("pep_clean")["quantitative_value"].size()
+            trt_unobs = set(
+                trt_df[trt_df["value_status"].isin(["zero_reported", "missing"])]["pep_clean"]
+            )
+            ctrl_unobs = set(
+                ctrl_df[ctrl_df["value_status"].isin(["zero_reported", "missing"])]["pep_clean"]
+            )
+
+            # Wolf-Levy 2018 main table stores log10 median intensity; convert differences cleanly
+            is_log10 = ds == "wolf_levy_2018_mapp"
+            n_exact = n_gain = n_loss = 0
+            for pep in sorted(set(trt_med.index) | set(ctrl_med.index)):
+                if not is_valid_peptide(pep, mhc_class="I", min_len=8, max_len=25):
+                    stats["dropped_invalid_pep"] += 1
+                    continue
+                if il_norm(pep) in excl or (
+                    is_protected is not None and (is_protected(pep, "I") or is_protected(pep, "II"))
+                ):
+                    stats["dropped_val_test_leak"] += 1
+                    continue
+                in_trt = pep in trt_med.index
+                in_ctrl = pep in ctrl_med.index
+                if in_trt and in_ctrl:
+                    tv, cv = float(trt_med[pep]), float(ctrl_med[pep])
+                    lfc = (tv - cv) * math.log2(10.0) if is_log10 else math.log2(tv / cv)
+                    censor_status = "exact"
+                    row_w = 0.85
+                    n_exact += 1
+                elif (
+                    in_trt
+                    and not in_ctrl
+                    and int(trt_cnt[pep]) >= min_censor_reps
+                    and pep in ctrl_unobs
+                ):
+                    lfc = float(censored_fc_magnitude)
+                    censor_status = "right_censored_gain"
+                    row_w = 0.50
+                    n_gain += 1
+                elif (
+                    in_ctrl
+                    and not in_trt
+                    and int(ctrl_cnt[pep]) >= min_censor_reps
+                    and pep in trt_unobs
+                ):
+                    lfc = -float(censored_fc_magnitude)
+                    censor_status = "left_censored_loss"
+                    row_w = 0.50
+                    n_loss += 1
+                else:
+                    continue
+
+                accs = extract_uniprot_accessions(prot_map.get(pep))
+                src_n, src_c, n_term, c_term = lookup_flanks(pep, accs, prot_idx)
+                ctx = Context(
+                    source_n=src_n,
+                    source_c=src_c,
+                    n_terminus=n_term,
+                    c_terminus=c_term,
+                    interventions=dict(interventions),
+                    cytokines=dict(cytokines),
+                    components=dict(components),
+                    processing_pathways=dict(mapp_pathways),
+                )
+                obs_id = _stable_obs_id(f"mapp_{ds}", cond_id, pep)
+                observations.append(
+                    _make_quant_observation(
+                        obs_id=obs_id,
+                        source=source_name,
+                        peptide=pep,
+                        mhc=anchor_mhc,
+                        context=ctx,
+                        study_id=ds,
+                        plex_id=f"mapp:{ds}:{cond_id}",
+                        target_log2_fc=lfc,
+                        control_interventions=ctrl_i,
+                        control_cytokines=ctrl_c,
+                        control_components=ctrl_comp,
+                        control_pathways=mapp_pathways_str,
+                        calibration_mode="mapp_proteasome_relative",
+                        fc_censor_status=censor_status,
+                        weight=row_w,
+                        processing_pathway_label="intracellular_proteasome_mapp",
+                        extra_provenance={
+                            "pmid": pmid,
+                            "dataset_id": ds,
+                            "condition_id": cond_id,
+                            "control_condition_id": ctrl_id,
+                            "perturbation_target": str(cm["perturbation_target"] or ""),
+                            "perturbation_mode": str(cm["perturbation_mode"] or ""),
+                        },
+                    )
+                )
+            if n_exact + n_gain + n_loss > 0:
+                per_cond[cond_id] = {
+                    "exact": n_exact,
+                    "right_censored_gain": n_gain,
+                    "left_censored_loss": n_loss,
+                }
+        per_dataset[ds] = {
+            "n_observations": len(observations) - ds_start,
+            "filter_stats": dict(stats),
+            "per_condition": per_cond,
+        }
+    return observations, per_dataset
+
+
+def build_mechanistic_processing_v1(
+    *,
+    out_parquet: str | Path,
+    proc_assays_parquet: str | Path,
+    excluded_il_keys_path: str | Path | None = None,
+    embargo_dir: str | Path | None = None,
+    panels_dir: str | Path | None = None,
+    split_v2_dir: str | Path | None = None,
+    proteome_parquet: str | Path | None = None,
+    source_name: str = "hitlist_mech_proc_v1",
+) -> dict[str, Any]:
+    """Build mechanistic processing shard from hitlist 2.109+ processing_assays.parquet.
+
+    Directly wires:
+      1. ``mcshan_morozov_2021_tapbpr``: Paired quantitative TAPBPR WT vs TAPBPR loss-of-function
+         contrasts (``processing_pathways={"tapbpr": "present", ...}`` vs ``{"tapbpr": "absent"}``)
+         covering 8-25mer Class I TAPBPR editing without TAP/ERAP/PLC.
+      2. ``marijt_2018_teipp_panel``: TAP1-KO ER-signal/TEIPP escape contrasts directly supervising
+         ``source_localization="er_lumen_signal"`` under ``knockout:TAP1``.
+      3. Full embargo-screened dataset inventory receipt for all 10 processing_assays datasets.
+    """
+    excl = load_excluded_il_keys(excluded_il_keys_path)
+    prot_meta: dict[str, Any] | None = None
+    is_protected: Callable[[str, str], bool] | None = None
+    if embargo_dir is not None and panels_dir is not None:
+        from .corpus_builder import _load_protected
+
+        (protected_idx, prot_meta), _ = _load_protected(
+            Path(embargo_dir),
+            Path(panels_dir),
+            Path(split_v2_dir) if split_v2_dir is not None else None,
+        )
+        is_protected = lru_cache(200000)(
+            lambda pep, cls: bool(protected_idx.is_protected(pep, cls))
+        )
+
+    prot_idx = load_proteome_index(proteome_parquet)
+    resolver = FastGrooveResolver()
+    df = pd.read_parquet(proc_assays_parquet)
+    admitted = df[df["eligibility_status"] == "admitted"].copy()
+
+    observations: list[Observation] = []
+    receipts: dict[str, Any] = {}
+    inventory = {
+        str(ds): {
+            "total_rows": int(len(g)),
+            "admitted_rows": int((g["eligibility_status"] == "admitted").sum()),
+            "endpoints": g["endpoint"].value_counts().to_dict(),
+        }
+        for ds, g in df.groupby("dataset_id", sort=True)
+    }
+
+    # 1. McShan / Morozov 2021 TAPBPR WT vs LOF quantitative contrasts (non-ER, TAPBPR-only)
+    moro = admitted[admitted["dataset_id"] == "mcshan_morozov_2021_tapbpr"].copy()
+    if not moro.empty:
+        moro["pep_clean"] = moro["peptide"].astype(str).str.strip().str.upper()
+        stats_m: Counter[str] = Counter()
+        moro_start = len(observations)
+        wt_path = {
+            "cytosolic_proteasome": ContextAssertion("absent"),
+            "tap_transport": ContextAssertion("absent"),
+            "erap_trimming": ContextAssertion("absent"),
+            "plc_tapasin": ContextAssertion("absent"),
+            "tapbpr": ContextAssertion("present"),
+        }
+        lof_path_str = {
+            "cytosolic_proteasome": "absent",
+            "tap_transport": "absent",
+            "erap_trimming": "absent",
+            "plc_tapasin": "absent",
+            "tapbpr": "absent",
+        }
+        for al_raw, ga in moro.groupby("mhc_allele_set", sort=True):
+            alleles = _split_semicolon_tokens(al_raw)
+            mhc_tuple = resolve_mhc_tuple(alleles, resolver, mhc_class="I")
+            if not mhc_tuple:
+                stats_m["skipped_unresolved_mhc"] += len(ga)
+                continue
+            wt_g = ga[ga["perturbation_mode"].fillna("none") == "none"]
+            lof_g = ga[ga["perturbation_mode"].fillna("") == "loss_of_function"]
+            wt_med = wt_g[wt_g["quant_value"] > 0].groupby("pep_clean")["quant_value"].median()
+            lof_med = lof_g[lof_g["quant_value"] > 0].groupby("pep_clean")["quant_value"].median()
+            for pep in sorted(wt_med.index.intersection(lof_med.index)):
+                if not is_valid_peptide(pep, mhc_class="I", min_len=8, max_len=25):
+                    stats_m["dropped_invalid_pep"] += 1
+                    continue
+                if il_norm(pep) in excl or (is_protected is not None and is_protected(pep, "I")):
+                    stats_m["dropped_val_test_leak"] += 1
+                    continue
+                wv, lv = float(wt_med[pep]), float(lof_med[pep])
+                if not (wv > 0 and lv > 0):
+                    continue
+                lfc = math.log2(wv / lv)
+                ctx = Context(
+                    processing_pathways=dict(wt_path),
+                )
+                obs_id = _stable_obs_id("morozov2021_tapbpr", str(al_raw), pep)
+                observations.append(
+                    _make_quant_observation(
+                        obs_id=obs_id,
+                        source=source_name,
+                        peptide=pep,
+                        mhc=mhc_tuple,
+                        context=ctx,
+                        study_id="mcshan_morozov_2021_tapbpr",
+                        plex_id=f"morozov2021_tapbpr:{al_raw}",
+                        target_log2_fc=lfc,
+                        control_interventions={},
+                        control_cytokines={},
+                        control_components=None,
+                        control_pathways=lof_path_str,
+                        calibration_mode="lfq_relative",
+                        fc_censor_status="exact",
+                        weight=1.0,
+                        processing_pathway_label="tapbpr_bound_intermediate",
+                        extra_provenance={
+                            "pmid": "33568652",
+                            "dataset_id": "mcshan_morozov_2021_tapbpr",
+                            "mhc_class": "I",
+                            "perturbation_target": "TAPBPR",
+                            "perturbation_mode": "wt_vs_loss_of_function",
+                        },
+                    )
+                )
+        receipts["mcshan_morozov_2021_tapbpr"] = {
+            "n_observations": len(observations) - moro_start,
+            "filter_stats": dict(stats_m),
+        }
+
+    # 2. Marijt 2018 TEIPP panel: ER-lumen / TAP-independent escape under TAP1 KO
+    teipp = admitted[admitted["dataset_id"] == "marijt_2018_teipp_panel"].copy()
+    if not teipp.empty:
+        teipp["pep_clean"] = teipp["peptide"].astype(str).str.strip().str.upper()
+        stats_t: Counter[str] = Counter()
+        t_start = len(observations)
+        for _, row in teipp.iterrows():
+            pep = str(row["pep_clean"])
+            if not is_valid_peptide(pep, mhc_class="I", min_len=8, max_len=25):
+                stats_t["dropped_invalid_pep"] += 1
+                continue
+            if il_norm(pep) in excl or (is_protected is not None and is_protected(pep, "I")):
+                stats_t["dropped_val_test_leak"] += 1
+                continue
+            alleles = _split_semicolon_tokens(row["mhc_allele_set"])
+            mhc_tuple = resolve_mhc_tuple(alleles, resolver, mhc_class="I")
+            if not mhc_tuple:
+                continue
+            accs = extract_uniprot_accessions(row.get("substrate_uniprot"))
+            src_n, src_c, n_term, c_term = lookup_flanks(pep, accs, prot_idx)
+            ctx = Context(
+                source_n=src_n,
+                source_c=src_c,
+                n_terminus=n_term,
+                c_terminus=c_term,
+                interventions={"knockout:TAP1": ContextAssertion("present")},
+                source_localization="er_lumen_signal",
+            )
+            obs_id = _stable_obs_id("marijt2018_teipp", str(row["mhc_allele_set"]), pep)
+            observations.append(
+                _make_quant_observation(
+                    obs_id=obs_id,
+                    source=source_name,
+                    peptide=pep,
+                    mhc=mhc_tuple,
+                    context=ctx,
+                    study_id="marijt_2018_teipp_panel",
+                    plex_id="marijt_2018_teipp:tap1_ko",
+                    target_log2_fc=2.0,
+                    control_interventions={},
+                    control_cytokines={},
+                    control_components=None,
+                    calibration_mode="targeted_absolute",
+                    fc_censor_status="right_censored_gain",
+                    weight=1.0,
+                    processing_pathway_label="tap_independent_teipp",
+                    extra_provenance={
+                        "dataset_id": "marijt_2018_teipp_panel",
+                        "mhc_class": "I",
+                        "perturbation_target": "TAP1",
+                        "perturbation_mode": "knockout",
+                    },
+                )
+            )
+        receipts["marijt_2018_teipp_panel"] = {
+            "n_observations": len(observations) - t_start,
+            "filter_stats": dict(stats_t),
+        }
+
+    out_path = Path(out_parquet)
+    write_stats = write_observations_parquet(
+        out_path,
+        observations,
+        compact_mhc_catalog=True,
+        overwrite=True,
+        label_policy="measured",
+    )
+    full_receipt = {
+        "schema": "presto.mechanistic_processing.v1",
+        "out_parquet": str(out_path),
+        "source_name": source_name,
+        "total_observations": len(observations),
+        "excluded_il_keys_loaded": len(excl),
+        "protected_index": prot_meta,
+        "test_accessed": False,
+        "parquet_write_stats": write_stats,
+        "datasets": receipts,
+        "hitlist_processing_assays_inventory": inventory,
+    }
+    out_path.with_suffix(".receipt.json").write_text(
+        json.dumps(full_receipt, indent=2, sort_keys=True) + "\n"
+    )
+    return full_receipt
+
+
+def build_all_quantitative_apc_contrasts_v2(
+    *,
+    out_parquet: str | Path,
+    quant_ms_parquet: str | Path,
+    sanz_bravo_peptides_txt: str | Path | None = None,
+    excluded_il_keys_path: str | Path | None = None,
+    embargo_dir: str | Path | None = None,
+    panels_dir: str | Path | None = None,
+    split_v2_dir: str | Path | None = None,
+    proteome_parquet: str | Path | None = None,
+    include_mapp: bool = True,
+    source_name: str = "hitlist_quant_apc_v2",
+) -> dict[str, Any]:
+    """Build v2 leak-free ZSTD Parquet shard across all paired quant MS & MAPP datasets."""
+    excl = load_excluded_il_keys(excluded_il_keys_path)
+    prot_meta: dict[str, Any] | None = None
+    is_protected_cls: Callable[[str, str], bool] | None = None
+    is_protected_i: Callable[[str], bool] | None = None
+    if embargo_dir is not None and panels_dir is not None:
+        from .corpus_builder import _load_protected
+
+        (protected_idx, prot_meta), _ = _load_protected(
+            Path(embargo_dir),
+            Path(panels_dir),
+            Path(split_v2_dir) if split_v2_dir is not None else None,
+        )
+        is_protected_cls = lru_cache(200000)(
+            lambda pep, cls: bool(protected_idx.is_protected(pep, cls))
+        )
+        is_protected_i = lambda pep: bool(is_protected_cls(pep, "I"))  # noqa: E731
+
+    prot = load_proteome_index(proteome_parquet)
+    resolver = FastGrooveResolver()
+
+    all_obs: list[Observation] = []
+    receipts: dict[str, Any] = {}
+
+    if Path(quant_ms_parquet).is_file():
+        obs_sh, rec_sh = build_shapiro_2025_hap1_contrasts(
+            quant_ms_parquet,
+            resolver,
+            excluded_il_keys=excl,
+            is_protected=is_protected_i,
+            proteome=prot,
+            source_name=source_name,
+        )
+        all_obs.extend(obs_sh)
+        receipts["shapiro_2025_hap1"] = rec_sh
+
+        obs_st, rec_st = build_stopfer_2020_hipmhc_contrasts(
+            quant_ms_parquet,
+            resolver,
+            excluded_il_keys=excl,
+            is_protected=is_protected_i,
+            proteome=prot,
+            source_name=source_name,
+        )
+        all_obs.extend(obs_st)
+        receipts["stopfer_2020_hipmhc_tmt"] = rec_st
+
+        obs_gen, rec_gen = build_hitlist_quant_ms_generic_contrasts(
+            quant_ms_parquet,
+            resolver,
+            excluded_il_keys=excl,
+            is_protected=is_protected_cls,
+            proteome=prot,
+            source_name=source_name,
+        )
+        all_obs.extend(obs_gen)
+        receipts.update(rec_gen)
+
+        if include_mapp:
+            obs_mapp, rec_mapp = build_mapp_proteasome_contrasts(
+                quant_ms_parquet,
+                resolver,
+                excluded_il_keys=excl,
+                is_protected=is_protected_cls,
+                proteome=prot,
+                source_name=source_name,
+            )
+            all_obs.extend(obs_mapp)
+            receipts.update(rec_mapp)
+
+    if sanz_bravo_peptides_txt is not None and Path(sanz_bravo_peptides_txt).is_file():
+        obs_sb, rec_sb = build_sanz_bravo_2018b_erap2_oe_contrasts(
+            sanz_bravo_peptides_txt,
+            resolver,
+            excluded_il_keys=excl,
+            is_protected=is_protected_i,
+            proteome=prot,
+            source_name=source_name,
+        )
+        all_obs.extend(obs_sb)
+        receipts["sanz_bravo_2018b_erap2_oe"] = rec_sb
+
+    out_path = Path(out_parquet)
+    write_stats = write_observations_parquet(
+        out_path,
+        all_obs,
+        compact_mhc_catalog=True,
+        overwrite=True,
+        label_policy="measured",
+    )
+    full_receipt = {
+        "schema": "presto.quantitative_apc_contrasts.v2",
+        "out_parquet": str(out_path),
+        "source_name": source_name,
+        "total_observations": len(all_obs),
+        "n_datasets": len(receipts),
+        "excluded_il_keys_loaded": len(excl),
+        "protected_index": prot_meta,
+        "proteome_proteins_loaded": len(prot),
+        "test_accessed": False,
+        "parquet_write_stats": write_stats,
+        "datasets": receipts,
+    }
+    out_path.with_suffix(".receipt.json").write_text(
+        json.dumps(full_receipt, indent=2, sort_keys=True) + "\n"
+    )
+    return full_receipt
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument(
         "--quant-ms-parquet",
         type=Path,
         default=Path.home() / ".hitlist/quantitative_ms/quantitative_ms.parquet",
+    )
+    ap.add_argument(
+        "--proc-assays-parquet",
+        type=Path,
+        default=Path.home() / ".hitlist/processing_assays/processing_assays.parquet",
     )
     ap.add_argument(
         "--sanz-bravo-peptides-txt",
@@ -979,18 +1977,42 @@ def main() -> None:
     ap.add_argument("--split-v2-dir", type=Path, default=None)
     ap.add_argument("--proteome-parquet", type=Path, default=None)
     ap.add_argument("--out-parquet", type=Path, required=True)
+    ap.add_argument("--out-mech-parquet", type=Path, default=None)
+    ap.add_argument("--schema-version", choices=("v1", "v2"), default="v2")
     args = ap.parse_args()
 
-    rec = build_all_quantitative_apc_contrasts(
-        out_parquet=args.out_parquet,
-        quant_ms_parquet=args.quant_ms_parquet,
-        sanz_bravo_peptides_txt=args.sanz_bravo_peptides_txt,
-        excluded_il_keys_path=args.excluded_il_keys,
-        embargo_dir=args.embargo_dir,
-        panels_dir=args.panels_dir,
-        split_v2_dir=args.split_v2_dir,
-        proteome_parquet=args.proteome_parquet,
-    )
+    if args.schema_version == "v1":
+        rec = build_all_quantitative_apc_contrasts(
+            out_parquet=args.out_parquet,
+            quant_ms_parquet=args.quant_ms_parquet,
+            sanz_bravo_peptides_txt=args.sanz_bravo_peptides_txt,
+            excluded_il_keys_path=args.excluded_il_keys,
+            embargo_dir=args.embargo_dir,
+            panels_dir=args.panels_dir,
+            split_v2_dir=args.split_v2_dir,
+            proteome_parquet=args.proteome_parquet,
+        )
+    else:
+        rec = build_all_quantitative_apc_contrasts_v2(
+            out_parquet=args.out_parquet,
+            quant_ms_parquet=args.quant_ms_parquet,
+            sanz_bravo_peptides_txt=args.sanz_bravo_peptides_txt,
+            excluded_il_keys_path=args.excluded_il_keys,
+            embargo_dir=args.embargo_dir,
+            panels_dir=args.panels_dir,
+            split_v2_dir=args.split_v2_dir,
+            proteome_parquet=args.proteome_parquet,
+        )
+    if args.out_mech_parquet is not None and args.proc_assays_parquet.is_file():
+        rec["mechanistic_processing"] = build_mechanistic_processing_v1(
+            out_parquet=args.out_mech_parquet,
+            proc_assays_parquet=args.proc_assays_parquet,
+            excluded_il_keys_path=args.excluded_il_keys,
+            embargo_dir=args.embargo_dir,
+            panels_dir=args.panels_dir,
+            split_v2_dir=args.split_v2_dir,
+            proteome_parquet=args.proteome_parquet,
+        )
     print(json.dumps(rec, indent=2, sort_keys=True))
 
 

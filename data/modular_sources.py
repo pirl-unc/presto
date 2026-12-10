@@ -1218,11 +1218,23 @@ CANONICAL_CORPUS_SHARDS: tuple[tuple[str, str, str, bool], ...] = (
 )
 
 
-#: Optional auxiliary quantitative APC contrast shard (routed strictly to APCContrastPool).
+#: Optional auxiliary quantitative APC contrast shards (routed strictly to APCContrastPool).
 QUANT_APC_CONTRASTS_SHARD: tuple[str, str, str, bool] = (
     "quantitative_apc_contrasts_v1.parquet",
     "hitlist_quant_apc_v1",
     "I",
+    False,
+)
+QUANT_APC_CONTRASTS_V2_SHARD: tuple[str, str, str, bool] = (
+    "quantitative_apc_contrasts_v2.parquet",
+    "hitlist_quant_apc_v2",
+    "any",
+    False,
+)
+MECHANISTIC_PROCESSING_SHARD: tuple[str, str, str, bool] = (
+    "mechanistic_processing_v1.parquet",
+    "hitlist_mech_proc_v1",
+    "any",
     False,
 )
 
@@ -1233,6 +1245,7 @@ def discover_corpus_sources(
     classes: tuple[str, ...] = ("I", "II"),
     include_untyped_mhc: bool = True,
     include_quant_apc: bool = False,
+    include_mechanistic_processing: bool = False,
     population: str = "full_hitlist_corpus",
     split_policy: str = "embargo_disjoint_train_only",
 ) -> tuple[list[dict[str, Any]], list[str]]:
@@ -1249,11 +1262,18 @@ def discover_corpus_sources(
     target_otf: list[str] = []
     shard_specs = list(CANONICAL_CORPUS_SHARDS)
     if include_quant_apc:
-        shard_specs.append(QUANT_APC_CONTRASTS_SHARD)
+        if (cdir / QUANT_APC_CONTRASTS_V2_SHARD[0]).exists():
+            shard_specs.append(QUANT_APC_CONTRASTS_V2_SHARD)
+        else:
+            shard_specs.append(QUANT_APC_CONTRASTS_SHARD)
+    if include_mechanistic_processing:
+        shard_specs.append(MECHANISTIC_PROCESSING_SHARD)
     for fname, src_name, cls_tag, needs_otf in shard_specs:
         if cls_tag == "both":
             if not include_untyped_mhc:
                 continue
+        elif cls_tag == "any":
+            pass
         elif cls_tag not in cls_set:
             continue
         sp = cdir / fname
