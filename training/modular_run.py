@@ -1594,6 +1594,9 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
         extra_step_options["quant_pairwise_min_diff"] = float(
             control(training, "quant_pairwise_min_diff")
         )
+        extra_step_options["quant_pairwise_same_assay"] = bool(
+            control(training, "quant_pairwise_same_assay")
+        )
     if control(training, "tcr_raw_l2_weight") > 0:
         extra_step_options["tcr_raw_l2_weight"] = float(control(training, "tcr_raw_l2_weight"))
     if control(training, "tcell_track_bias_l2_weight") > 0:
