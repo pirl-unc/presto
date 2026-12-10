@@ -278,7 +278,10 @@ def write_observations_parquet(
         obs.validate()
         if obs.endpoint == "identity":
             has_identity = True
-        mkey = measurement_key(obs)
+        try:
+            mkey = measurement_key(obs)
+        except ValueError:
+            mkey = None
         if mkey is None:
             all_have_lineage = False
             mhash = ""
@@ -369,6 +372,42 @@ def write_observations_parquet(
         "rows": total_rows,
         "mhc_catalog_size": len(mhc_catalog),
     }
+
+
+def read_observations_parquet(path: str | Path) -> list[Observation]:
+    """Read canonical Observation objects from a Presto ZSTD Parquet shard."""
+    import pyarrow.parquet as pq
+
+    p = Path(path)
+    pf = pq.ParquetFile(p)
+    schema_meta = {
+        **(pf.metadata.metadata or {}),
+        **(pf.schema_arrow.metadata or {}),
+    }
+    mhc_cat: list[dict[str, Any]] | None = None
+    if PARQUET_MHC_CATALOG_KEY in schema_meta:
+        mhc_cat = _loads_json(schema_meta[PARQUET_MHC_CATALOG_KEY])["mhc"]
+    tbl = pf.read(columns=["row_json"])
+    out: list[Observation] = []
+    for raw_s in tbl["row_json"].to_pylist():
+        d = _inflate_parquet_row(_loads_json(raw_s), mhc_cat)
+        out.append(Observation.from_dict(d))
+    return out
+
+
+def load_observations_file(path: str | Path) -> list[Observation]:
+    """Load Observation list from ZSTD `.parquet` (preferred) or legacy `.jsonl`/`.jsonl.gz`."""
+    p = Path(path)
+    if p.suffix == ".parquet":
+        return read_observations_parquet(p)
+    pq_alt = p.with_suffix(".parquet")
+    if pq_alt.exists():
+        return read_observations_parquet(pq_alt)
+    import gzip
+
+    opener = gzip.open if p.suffix == ".gz" else open
+    with opener(p, "rt", encoding="utf-8") as fh:
+        return [Observation.from_dict(json.loads(line)) for line in fh if line.strip()]
 
 
 class ParquetObservationWriter:
