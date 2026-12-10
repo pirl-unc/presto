@@ -26,6 +26,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from ..data.modular import SOURCE_LOCALIZATIONS
 from ..data.modular_context import (
     HLA_LOCUS_GENES,
     PERTURBATION_KINDS,
@@ -154,6 +155,7 @@ class SharedProcessingModule(nn.Module):
         self.adaln_swiglu = bool(getattr(config, "apc_adaln_swiglu", False))
         self.continuous_length_encoder = bool(getattr(config, "continuous_length_encoder", False))
         self.composable_pathways = bool(getattr(config, "composable_processing_pathways", False))
+        self.source_context_abundance = bool(getattr(config, "source_context_abundance", False))
         self.state_width = config.state_bottleneck if config.state_mode == "harmonized" else 0
         all_columns = build_shared_apc_columns(config)
         self.pan_columns = tuple(
@@ -253,6 +255,19 @@ class SharedProcessingModule(nn.Module):
             self.tapbpr_edit_groove = nn.Linear(2 * self.d_model, 1, bias=True)
             nn.init.zeros_(self.tapbpr_edit_groove.weight)
             nn.init.zeros_(self.tapbpr_edit_groove.bias)
+
+        if self.source_context_abundance:
+            # Zero-init missing-masked optional source protein expression & subcellular
+            # localization heads (identically 0.0 when source_expression/localization are None).
+            self.source_expr_mlp = nn.Sequential(
+                nn.Linear(3, 16),
+                nn.GELU(),
+                nn.Linear(16, 1),
+            )
+            nn.init.zeros_(self.source_expr_mlp[-1].weight)
+            nn.init.zeros_(self.source_expr_mlp[-1].bias)
+            self.source_loc_table = nn.Parameter(torch.zeros(len(SOURCE_LOCALIZATIONS), 2))
+            self.source_loc_tap_escape = nn.Parameter(torch.zeros(len(SOURCE_LOCALIZATIONS)))
 
         if self.hla_columns:
             self.hla_locus_router = nn.Linear(2 * self.d_model, len(self.hla_columns), bias=True)
@@ -629,7 +644,12 @@ class SharedProcessingModule(nn.Module):
             if self.expressive_asinh
             else supply_cap * torch.tanh(supply_raw)
         )
-        supply_shift = supply_core + yield_shift
+        source_shift = (
+            self._source_context_shift(row.context, mhc_class, pep_states)
+            if self.source_context_abundance
+            else pep_states.new_zeros(())
+        )
+        supply_shift = supply_core + yield_shift + source_shift
 
         reg_feats = self._register_features(row.peptide, pep_states, register_candidates, mhc_class)
         reg_hidden = self.register_norm(F.gelu(self.register_input(reg_feats)))
@@ -914,7 +934,12 @@ class SharedProcessingModule(nn.Module):
             if self.expressive_asinh
             else supply_cap * torch.tanh(supply_raws)
         )
-        supply_shifts = supply_cores + yield_shifts
+        source_shifts = (
+            self._source_context_shifts_batch(items, ref)
+            if self.source_context_abundance
+            else base_hidden.new_zeros(bsz)
+        )
+        supply_shifts = supply_cores + yield_shifts + source_shifts
 
         # 3. Batched register overhang features (1 flat token buffer across all items!)
         w = self.pfr_window
@@ -1062,6 +1087,96 @@ class SharedProcessingModule(nn.Module):
             }
             for i in range(bsz)
         ]
+
+    @staticmethod
+    def _is_tap_deficient(context) -> bool:
+        ints = getattr(context, "interventions", None) or {}
+        ovs = getattr(context, "intervention_overrides", None) or {}
+        merged_i = {**ints, **ovs}
+        for k in ("knockout:TAP1", "knockout:TAP2", "knockdown:TAP1", "knockdown:TAP2"):
+            a = merged_i.get(k)
+            if a is not None and a.state == "present":
+                return True
+        pws = getattr(context, "processing_pathways", None) or {}
+        pw_ov = getattr(context, "pathway_overrides", None) or {}
+        tap_a = pw_ov.get("tap_transport") or pws.get("tap_transport")
+        return tap_a is not None and tap_a.state == "absent"
+
+    @staticmethod
+    def _norm_source_expr(context) -> tuple[float, float]:
+        val = getattr(context, "source_expression", None)
+        if val is None:
+            return 0.0, 0.0
+        unit = getattr(context, "source_expression_unit", None) or "tpm"
+        log_v = float(val) if unit == "log1p_tpm" else math.log1p(max(0.0, float(val)))
+        return (log_v - 3.0) / 3.0, 1.0
+
+    def _source_context_shift(self, context, mhc_class: str, ref: torch.Tensor) -> torch.Tensor:
+        out = ref.new_zeros(())
+        expr_norm, has_expr = self._norm_source_expr(context)
+        if has_expr > 0.0:
+            x = ref.new_tensor([expr_norm, float(mhc_class == "I"), float(mhc_class == "II")])
+            out = out + 1.0 * torch.asinh(self.source_expr_mlp(x).squeeze(-1))
+        loc = getattr(context, "source_localization", None)
+        if loc is not None and loc in SOURCE_LOCALIZATIONS:
+            loc_i = SOURCE_LOCALIZATIONS.index(loc)
+            cls_i = 0 if mhc_class == "I" else 1
+            out = out + 1.0 * torch.asinh(self.source_loc_table[loc_i, cls_i])
+            if mhc_class == "I" and self._is_tap_deficient(context):
+                out = out + 1.25 * torch.asinh(self.source_loc_tap_escape[loc_i])
+        return out
+
+    def _source_context_shifts_batch(self, items: list[Any], ref: torch.Tensor) -> torch.Tensor:
+        bsz = len(items)
+        out = ref.new_zeros(bsz)
+        expr_idxs: list[int] = []
+        expr_feats: list[list[float]] = []
+        loc_idxs: list[int] = []
+        loc_rows: list[int] = []
+        loc_cls: list[int] = []
+        tap_idxs: list[int] = []
+        tap_locs: list[int] = []
+        for i, (row, _rc, mc, _cell, _apc_s) in enumerate(items):
+            ctx = row.context
+            en, he = self._norm_source_expr(ctx)
+            if he > 0.0:
+                expr_idxs.append(i)
+                expr_feats.append([en, float(mc == "I"), float(mc == "II")])
+            loc = getattr(ctx, "source_localization", None)
+            if loc is not None and loc in SOURCE_LOCALIZATIONS:
+                li = SOURCE_LOCALIZATIONS.index(loc)
+                loc_idxs.append(i)
+                loc_rows.append(li)
+                loc_cls.append(0 if mc == "I" else 1)
+                if mc == "I" and self._is_tap_deficient(ctx):
+                    tap_idxs.append(i)
+                    tap_locs.append(li)
+        if expr_idxs:
+            e_t = ref.new_tensor(expr_feats)
+            e_vals = 1.0 * torch.asinh(self.source_expr_mlp(e_t).squeeze(-1)).to(dtype=out.dtype)
+            out = out.index_add(
+                0, torch.tensor(expr_idxs, dtype=torch.long, device=ref.device), e_vals
+            )
+        if loc_idxs:
+            l_vals = 1.0 * torch.asinh(
+                self.source_loc_table[
+                    torch.tensor(loc_rows, dtype=torch.long, device=ref.device),
+                    torch.tensor(loc_cls, dtype=torch.long, device=ref.device),
+                ]
+            ).to(dtype=out.dtype)
+            out = out.index_add(
+                0, torch.tensor(loc_idxs, dtype=torch.long, device=ref.device), l_vals
+            )
+        if tap_idxs:
+            t_vals = 1.25 * torch.asinh(
+                self.source_loc_tap_escape[
+                    torch.tensor(tap_locs, dtype=torch.long, device=ref.device)
+                ]
+            ).to(dtype=out.dtype)
+            out = out.index_add(
+                0, torch.tensor(tap_idxs, dtype=torch.long, device=ref.device), t_vals
+            )
+        return out
 
     def compute_adaln_swiglu_pmhc(
         self, pmhc_hidden: torch.Tensor, apc_vec: torch.Tensor

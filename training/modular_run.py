@@ -1707,7 +1707,7 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
             else control(training, "gradient_checkpointing")
         )
         _use_grad_ckpt = bool(
-            _gc_opt is True or (_gc_opt == "auto" and is_cuda_dev and _total_vram_gb <= 28.0)
+            _gc_opt is True or (_gc_opt == "auto" and is_cuda_dev and _total_vram_gb <= 45.0)
         )
         if hasattr(model, "set_gradient_checkpointing"):
             model.set_gradient_checkpointing(_use_grad_ckpt)

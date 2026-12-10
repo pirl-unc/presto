@@ -489,6 +489,9 @@ class PrestoConfig:
     # Composable processing_pathways gates (`cytosolic_proteasome`, `tap_transport`,
     # `erap_trimming`, `plc_tapasin`, `tapbpr`) for partial-machinery & Morozov TAPBPR loading.
     composable_processing_pathways: bool = False
+    # Zero-init optional source_expression (TPM) & source_localization (ER/TEIPP/endosomal/...)
+    # conditioning in SharedProcessingModule (exact 0.0 when absent).
+    source_context_abundance: bool = False
     # Output-side APM state bottleneck (0 = off; omitted from to_dict, contracts unchanged).
     state_bottleneck: int = 0
     state_mode: str = "structured"
@@ -1051,6 +1054,8 @@ class PrestoConfig:
             del data["exogenous_loading_bypass"]
         if not self.composable_processing_pathways:
             del data["composable_processing_pathways"]
+        if not self.source_context_abundance:
+            del data["source_context_abundance"]
         if self.candidate_junction_mode == "masked":
             del data["candidate_junction_mode"]
             del data["candidate_junction_temp"]
