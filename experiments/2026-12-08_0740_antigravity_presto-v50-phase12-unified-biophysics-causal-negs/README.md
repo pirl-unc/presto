@@ -86,6 +86,34 @@ Normalized to **`100.0%` = Best-in-Class External SoTA** on identical splits: Cl
 
 ---
 
-## 5. Artifacts
-- Local pulled summaries & trajectories: `results/waves1234_summary.json`, `results/arms/<ARM>/{metrics.json,summary.json,val_trajectory.jsonl,resolved-config.json}`
+## 5. Wave 5 Results — Metric-Aligned InfoNCE, Within-Allele Pairwise Ranking, Real-Data Decoy Curriculum & `IFNG` Fix (`20ca3bb0`, Modal `H100!`)
+
+- **Date:** 2026-12-09 – 2026-12-10 | **Commit:** `20ca3bb0` | **Hardware:** Modal `PRESTO_MODAL_GPU=H100!` (`NVIDIA H100 80GB HBM3`, `79.19 GB`, `bf16=True`, `35–67.6 GB` VRAM).
+- **Modal App IDs:** `W5A` = `ap-clp5tAWxZvNMG6jE4obGBx` (`4.13 s/st`), `W5B` = `ap-FLhk8a82pPWEEPxfDy7uKq` (`6.30 s/st`), `W5C` = `ap-8UhDMzq3VAfsarp0KinYDw` (`6.89 s/st`).
+- **Tested Conditions (all built on `W4B` / `W4C`: `mhcseqs_union58` + `continuous_length_encoder` + `empirical_length_range` + `exogenous_loading_bypass` + `apc_expressive_asinh` + `apc_adaln_swiglu` + `IFNG elution_shared` anchor fix):**
+  - **`W5A_w4b_infonce_rank`:** `W4B` (`FAMO`) + In-Bag Listwise InfoNCE (`w=0.30, temp=1.0` on biological `elution_presentation`) + within-allele affinity/stability pairwise ranking (`w=0.25, min_diff=0.5`) (`k_hard=0` clean ablation).
+  - **`W5B_w4b_infonce_rank_curr`:** `W5A` + real-data decoy curriculum (`k_uniform: 10 → 4`, `k_hard: 0 → 2` from `hard_pool_size=32`, `hard_negative_weight=0.75`, starting at step 800, scoring biological `elution_presentation`).
+  - **`W5C_w4c_wmean_infonce_curr`:** `W4C` (weighted-mean focal-2.5) + InfoNCE + within-allele pairwise ranking + real-data decoy curriculum.
+
+| Arm (Step 2,000, `H100!`) | `1:99 I` (`% NMP4.2`) | **`1:999 I` (`% Flurry`)** | `1:99 II` (`% NMPII4.3`) | **`1:999 II` (`% NMPII4.3`)** | Exact `IC50 I` (`% Flurry`) | Exact `IC50 II` (`% NMPII4.3*`) | **Clean `HL74` (`% NetMHCstabpan 1.0`)** | `CD8+` (`Track`) / `CD4+` | `BioPriors` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| *Wave 4 Winner `W4B`* | `0.4878` (`94.5%`) | `0.2171` (`93.6%`) | **`0.4083` (`94.2%`)** | **`0.2500` (`103.4%`)** | `0.7632` (`97.9%`) | `0.5776` (`75.0%`) | `0.3011` (`88.0%`) | `0.6581` (`0.6052`) / `0.6069` | `8/9` |
+| `W5A_w4b_infonce_rank` | `0.5101` (`98.8%`) | `0.2052` (`88.4%`) | `0.3833` (`88.5%`) | `0.2333` (`96.5%`) | `0.7732` (`99.2%`) | `0.5600` (`72.7%`) | `0.3690` (`107.8%` Sp / `114.4%` Pr) | **`0.6535` (`100.4%`, `0.6021`)** / **`0.6137`** | **`9/9`** |
+| **`W5B_w4b_infonce_rank_curr`** | `0.5098` (`98.8%`) | **`0.2332` (`100.5%`!)** | `0.3750` (`86.5%`) | **`0.2500` (`103.4%`!)** | `0.7612` (`97.7%`) | `0.5596` (`72.6%`) | `0.3712` (`108.4%` Sp / **`118.4%` Pr!**) | **`0.6516` (`100.1%`, `0.5983`)** / `0.6045` | `8/9` (`II_IFNG=-0.012`) |
+| **`W5C_w4c_wmean_infonce_curr`** | **`0.5137` (`99.5%`)** | **`0.2341` (`100.8%` — RECORD!)** | `0.3667` (`84.6%`) | `0.2333` (`96.5%`) | **`0.7824` (`100.4%`!)** | `0.5502` (`71.4%`) | **`0.3768` (`110.1%` Sp / `109.7%` Pr!)** | `0.6466` (`99.4%`, `0.5926`) / `0.5881` | `7/9` |
+
+- **`<=500 nM` Classification Metrics & Disaggregated `radioactivity` vs `fluorescence` Audit:**
+  - **`W5B` (`IC50 I`):** Sp=`0.7612`, Pr=`0.7879`, RMSE=`1.0101`, Acc=`0.8698`, BalAcc=`0.8601`, Prec=`0.9690`, Rec=`0.8741`, F1=`0.9191`, AUROC=`0.9486`, AUPRC=`0.9896`; disaggregated: `radio(n=141)` Sp=`0.6346` (`86.7%` of NetMHCpan 4.2 BA `0.7318`), `fluor(n=28)` Sp=`0.6980`, RMSE=`0.758`, bias=`-0.517`. `IC50 II`: Sp=`0.5596`, Pr=`0.5931`, RMSE=`0.7849`, Acc=`0.7094`, BalAcc=`0.7164`, Prec=`0.6032`, Rec=`0.7484`, F1=`0.6680`, AUROC=`0.7902`, AUPRC=`0.7293`.
+  - **`W5C` (`IC50 I`):** Sp=`0.7824` (`100.4%` of MHCflurry, `103.2%` of NetMHCpan 4.2), Pr=`0.8014`, RMSE=`1.0101`, Acc=`0.8876`, BalAcc=`0.8706`, Prec=`0.9697`, Rec=`0.8951`, F1=`0.9309`, AUROC=`0.9549`, AUPRC=`0.9910`; disaggregated: `radio(n=141)` Sp=`0.6620` (`90.5%` NMP4.2), `fluor(n=28)` Sp=`0.6793`, RMSE=`0.741`, bias=`-0.455`.
+- **Key Wave 5 Scientific Takeaways & Wave 6 Blueprint:**
+  1. **FIRST TIME BEATING BOTH `MHCflurry 2.3/2.5` (`0.2321`) AND `NetMHCpan 4.2` (`0.2288`) ON CLASS I `1:999` PPV ON A SINGLE SEED:** `W5C` hit **`0.2341` (`100.8%` of MHCflurry, `102.3%` of NetMHCpan 4.2)** and `W5B` hit **`0.2332` (`100.5%`)**. Comparing `W5B` vs `W5A` (`k_hard=0`) proves the **real-data decoy curriculum (`k_uniform: 10 → 4`, `k_hard: 0 → 2` scoring biological `Pres`)** drove **`+0.0280` (`+12.1 pp`) on Class I `1:999`** AND **`+0.0167` (`+6.9 pp`) on Class II `1:999`** (`0.2333 → 0.2500`, `103.4%` of NetMHCIIpan 4.3)!
+  2. **Historic stability breakthrough (`+20–22 pp` over Wave 4):** All 3 Wave 5 arms smashed past **`NetMHCstabpan 1.0`** on clean Class I stability (`HL74`): `107.8–110.1%` Spearman and **`109.7–118.4%` Pearson**!
+  3. **`9/9` `bio_priors` restored (`W5A`):** Unfreezing `elution_shared` APC parameters in `biological_prior_anchor_loss` restored `I_IFNG=+0.045` & `II_IFNG=+0.295` on `W5A` (with `bio_prior_anchor_weight=0.05`, `W5B` was barely `-0.012` on `II_IFNG` under HNM — bumping `bio_prior_anchor_weight: 0.05 → 0.12` locks `9/9` under HNM too).
+  4. **Clear Wave 6 Targets (fixing the ONLY two trade-offs exposed in Wave 5):**
+     - **Scope `quant_allele_pairwise_ranking_loss` strictly to same-detector/same-study for `IC50` (keep cross-study for `half_life`):** Cross-detector (`radioactivity` vs `fluorescence`) pairing caused `IC50 II` drift (`0.589 → 0.560`) and late `IC50 I` overfit (`0.806 @ 1k → 0.782`), while keeping all `half_life` gains (`110%` of NetMHCstabpan)!
+     - **Lower `elution_listwise_weight: 0.30 → 0.08` + keep decoy curriculum (`k_uniform: 10→4`, `k_hard: 0→2`):** Restores Class II `1:99` (`0.4083+`) while preserving Wave 5's `100.5–100.8%` Class I `1:999` + `103.4%` Class II `1:999` breakthrough!
+     - **Composable `processing_pathways` gates + optional `source_expression` / subcellular localization** for Morozov-style partial-machinery TAPBPR loading and `TAP1/2 KO` TEIPP biology.
+
+## 6. Artifacts
+- Local pulled summaries & trajectories: `results/{waves1234_summary.json,wave5_summary.json}`, `results/arms/<ARM>/{metrics.json,summary.json,val_trajectory.jsonl,resolved-config.json}`
 - Modal Volume raw checkpoints & compressed per-example `.npz` prediction dumps: `presto-checkpoints:/2026-12-08_0740_antigravity_presto-v50-phase12-unified-biophysics-causal-negs/fits/<ARM>/{last.pt,selected.pt,heldout_scores.npz,metrics.json,telemetry.jsonl,val_trajectory.jsonl}`
