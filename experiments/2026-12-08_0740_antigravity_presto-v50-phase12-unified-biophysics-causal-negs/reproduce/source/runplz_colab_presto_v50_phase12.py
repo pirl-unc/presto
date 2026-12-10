@@ -1255,6 +1255,87 @@ ARM_PRESETS: dict[str, dict[str, Any]] = {
             "+ MAPP + Morozov/TEIPP mechanistic processing + delivery-gated T-cell bio context)"
         ),
     },
+    "W7S_scale_d384_L6_4k": {
+        "seed": 42,
+        "from_scratch": True,
+        "steps": 4000,
+        "warmup_steps": 300,
+        "d_model": 384,
+        "n_layers": 6,
+        "n_heads": 12,
+        "d_ff": 1536,
+        "unified_pocket_bilinear": False,
+        "unified_pocket_elution_grad_scale": 0.25,
+        "pmhc_biophysics_core": False,
+        "pmhc_biophysics_soft_coop": False,
+        "apc_expressive_asinh": True,
+        "apc_adaln_swiglu": True,
+        "continuous_length_encoder": True,
+        "exogenous_loading_bypass": True,
+        "composable_processing_pathways": True,
+        "source_context_abundance": True,
+        "tcell_bio_context": True,
+        "imgt_pocket_slot_scheme": "mhcseqs_union58",
+        "learning_rate": 2e-4,
+        "new_module_lr_scale": 1.0,
+        "ema_decay": 0.995,
+        "elution_neg_focal_gamma": 2.50,
+        "elution_listwise_weight": 0.08,
+        "elution_listwise_temp": 1.0,
+        "quant_pairwise_rank_weight": 0.25,
+        "quant_pairwise_min_diff": 0.50,
+        "quant_pairwise_same_assay": True,
+        "decoy_loss_weight": 0.50,
+        "decoy_weight_schedule": "cosine_decay",
+        "decoy_min_weight": 0.35,
+        "otf_extra": {
+            "empirical_length_range": True,
+            "empirical_min_count": 5,
+            "class1_long_fraction": 0.0,
+            "class1_parent_length_fraction": 0.35,
+            "class2_core_fraction": 0.0,
+            "class2_parent_length_fraction": 0.35,
+            "k_uniform_final": 4,
+            "k_hard": 0,
+            "k_hard_final": 2,
+            "hard_pool_size": 32,
+            "hard_negative_weight": 0.75,
+            "curriculum_start_frac": 0.40,
+        },
+        "loss_normalization": "famo",
+        "famo_options": {
+            "prior_weights": {"elution": 0.50, "affinity": 0.25, "stability": 0.15, "tcell": 0.10},
+            "lr": 0.10,
+            "gamma": 0.005,
+            "min_weight": 0.08,
+            "max_weight": 0.62,
+        },
+        "causal_cross_endpoint_negatives": {
+            "enable_quant_nonbinder": True,
+            "quant_min_nm": 20000.0,
+            "quant_elution_weight": 0.25,
+            "quant_tcell_weight": 0.20,
+            "enable_qual_nonbinder": False,
+            "enable_unstable_half_life": True,
+            "unstable_max_min": 5.0,
+            "unstable_elution_weight": 0.15,
+            "unstable_tcell_weight": 0.15,
+            "max_emitted_per_step": 96,
+            "schedule": "cosine_decay",
+            "min_weight_scale": 0.25,
+        },
+        "include_quant_apc": True,
+        "quant_apc_version": "v2",
+        "include_mechanistic_processing": True,
+        "quant_per_step": 20,
+        "quant_weight": 0.35,
+        "quant_rank_weight": 0.15,
+        "bio_prior_anchor_weight": 0.12,
+        "description": (
+            "Wave 7S Scaling Frontier: d_model=384, n_layers=6, n_heads=12, d_ff=1536 (~26M params) "
+            "from scratch for 4,000 steps with full Wave 7 stack on Google Colab GPU"
+        ),
+    },
 }
 
 _REPO_EXCLUDES = (
@@ -1721,6 +1802,10 @@ def run_v50_phase12_suite(
         shutil.copy2(parent_src, parent_local)
 
         model_cfg = default_model_config(
+            d_model=int(preset.get("d_model", 256)),
+            n_layers=int(preset.get("n_layers", 4)),
+            n_heads=int(preset.get("n_heads", 8)),
+            d_ff=int(preset.get("d_ff", 1024)),
             elution_neg_focal_gamma=float(preset.get("elution_neg_focal_gamma", 1.50)),
             elution_proc_gate_max_scale=0.65,
             elution_ms_gate_max_scale=1.50,
@@ -1747,8 +1832,10 @@ def run_v50_phase12_suite(
             imgt_pocket_slot_scheme=str(preset.get("imgt_pocket_slot_scheme", "mhcseqs_union46")),
         )
         arm_lr = float(preset.get("learning_rate", lr))
+        arm_steps = int(preset.get("steps", steps))
+        arm_warmup = int(preset.get("warmup_steps", warmup_steps))
         training_cfg = default_training_config(
-            steps=int(steps),
+            steps=arm_steps,
             batch_size=int(batch_size),
             learning_rate=arm_lr,
             seed=seed,
@@ -1769,7 +1856,7 @@ def run_v50_phase12_suite(
                 "quant_rank_weight": float(preset.get("quant_rank_weight", 0.15)),
             },
             lr_schedule={
-                "warmup_steps": int(warmup_steps),
+                "warmup_steps": arm_warmup,
                 "decay": "cosine",
                 "min_lr_fraction": 0.05,
             },
@@ -1838,20 +1925,22 @@ def run_v50_phase12_suite(
             or bool(preset.get("tcell_bio_context", False))
             or str(preset.get("imgt_pocket_slot_scheme", "mhcseqs_union46")) != "mhcseqs_union46"
         )
+        from_scratch = bool(preset.get("from_scratch", False))
         manifest_path = work_fit / "manifest.json"
         manifest: dict[str, Any] = {
             "schema": MANIFEST_VERSION,
             "sources": arm_sources,
             "model": model_cfg,
             "training": training_cfg,
-            "pretrained": {
+        }
+        if not from_scratch:
+            manifest["pretrained"] = {
                 "path": "v49_parent.pt",
                 "sha256": parent_sha,
                 "allow_interaction_expansion": is_arch_upgrade,
                 "allow_apc_vocab_expansion": False,
                 "allow_task_removal": False,
-            },
-        }
+            }
         manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
         t_idx = time.monotonic()
@@ -1889,10 +1978,13 @@ def run_v50_phase12_suite(
         removed_eps = set(parent_cfg_dict.get("endpoints") or ()) - set(
             manifest["model"].get("endpoints") or ()
         )
-        manifest["pretrained"]["allow_apc_vocab_expansion"] = bool(apc_vocab_expanded)
-        manifest["pretrained"]["allow_task_removal"] = bool(removed_eps)
+        if not from_scratch and "pretrained" in manifest:
+            manifest["pretrained"]["allow_apc_vocab_expansion"] = bool(apc_vocab_expanded)
+            manifest["pretrained"]["allow_task_removal"] = bool(removed_eps)
+            index.manifest["pretrained"] = manifest["pretrained"]
+        else:
+            index.manifest.pop("pretrained", None)
         index.manifest["model"] = manifest["model"]
-        index.manifest["pretrained"] = manifest["pretrained"]
 
         train_idx = index.partitions.get("train:assay", [])
         index.verify_files()

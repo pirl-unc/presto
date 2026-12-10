@@ -50,6 +50,7 @@ ARMS = [
     "W6B_w5c_scoped_lowinfonce",
     "W6C_w6a_composable_sourcectx",
     "W7A_w6c_hitlist2109_v2_mech",
+    "W7S_scale_d384_L6_4k",
 ]
 
 ARM_COLORS = {
@@ -76,6 +77,7 @@ ARM_COLORS = {
     "W6B_w5c_scoped_lowinfonce": "#8b5cf6",
     "W6C_w6a_composable_sourcectx": "#10b981",
     "W7A_w6c_hitlist2109_v2_mech": "#f43f5e",
+    "W7S_scale_d384_L6_4k": "#eab308",
 }
 
 SOTA_BASELINES = [
