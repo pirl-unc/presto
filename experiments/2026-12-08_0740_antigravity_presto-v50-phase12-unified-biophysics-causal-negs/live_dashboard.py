@@ -104,7 +104,7 @@ SOTA_BASELINES = [
         "cd4": 0.5850,
     },
     {
-        "name": "NetMHCpan 4.2",
+        "name": "NetMHCpan 4.2 — EL (%Rank_EL)",
         "ppv99_i": 0.5162,
         "ppv99_ii": None,
         "ppv999_i": 0.2288,
@@ -116,10 +116,34 @@ SOTA_BASELINES = [
         "cd4": None,
     },
     {
-        "name": "MHCflurry 2.3",
+        "name": "NetMHCpan 4.2 — BA (%Rank_BA)",
+        "ppv99_i": 0.4088,
+        "ppv99_ii": None,
+        "ppv999_i": 0.1586,
+        "ppv999_ii": None,
+        "ic50_i": 0.7584,
+        "ic50_ii": None,
+        "hl_rho": None,
+        "cd8": None,
+        "cd4": None,
+    },
+    {
+        "name": "MHCflurry 2.3 — Presentation",
         "ppv99_i": 0.5051,
         "ppv99_ii": None,
         "ppv999_i": 0.2321,
+        "ppv999_ii": None,
+        "ic50_i": None,
+        "ic50_ii": None,
+        "hl_rho": None,
+        "cd8": None,
+        "cd4": None,
+    },
+    {
+        "name": "MHCflurry 2.3 — Affinity",
+        "ppv99_i": 0.4659,
+        "ppv99_ii": None,
+        "ppv999_i": 0.1502,
         "ppv999_ii": None,
         "ic50_i": 0.7794,
         "ic50_ii": None,
@@ -128,11 +152,23 @@ SOTA_BASELINES = [
         "cd4": None,
     },
     {
-        "name": "NetMHCIIpan 4.3",
+        "name": "NetMHCIIpan 4.3 — EL (%Rank_EL)",
         "ppv99_i": None,
         "ppv99_ii": 0.4333,
         "ppv999_i": None,
         "ppv999_ii": 0.2417,
+        "ic50_i": None,
+        "ic50_ii": None,
+        "hl_rho": None,
+        "cd8": None,
+        "cd4": None,
+    },
+    {
+        "name": "NetMHCIIpan 4.3 — BA (%Rank_BA)",
+        "ppv99_i": None,
+        "ppv99_ii": 0.2333,
+        "ppv999_i": None,
+        "ppv999_ii": 0.0938,
         "ic50_i": None,
         "ic50_ii": 0.7705,
         "hl_rho": None,
@@ -295,9 +331,13 @@ def _extract_val_point(step: int, m: dict[str, Any]) -> dict[str, Any]:
     return {
         "step": int(step),
         "ppv99_i": pb.get("clsI_1to99", {}).get("mean_pres"),
+        "ms99_i": pb.get("clsI_1to99", {}).get("mean_ms_obs"),
         "ppv99_ii": pb.get("clsII_1to99", {}).get("mean_pres"),
+        "ms99_ii": pb.get("clsII_1to99", {}).get("mean_ms_obs"),
         "ppv999_i": pb.get("clsI_1to999", {}).get("mean_pres"),
+        "ms999_i": pb.get("clsI_1to999", {}).get("mean_ms_obs"),
         "ppv999_ii": pb.get("clsII_1to999", {}).get("mean_pres"),
+        "ms999_ii": pb.get("clsII_1to999", {}).get("mean_ms_obs"),
         "ic50_i": af.get("ic50_clsI", {}).get("spearman"),
         "ic50_ii": af.get("ic50_clsII", {}).get("spearman"),
         "hl_rho": hl.get("spearman"),
@@ -660,16 +700,16 @@ async function refreshNow() {
       {y:0.3423, label:'NetMHCstabpan 1.0 (clean74)', color:'#fb923c'},
     ], {ymin:0.20, ymax:0.65, ydec:3});
 
-    let rows = `<thead><tr><th>Arm / Baseline</th><th>Status</th><th>Step</th><th>1:99 I<br><span style="font-size:9px;color:#64748b">NetMHCpan 4.2</span></th><th>1:99 II<br><span style="font-size:9px;color:#64748b">NetMHCIIpan 4.3</span></th><th>1:999 I<br><span style="font-size:9px;color:#64748b">MHCflurry 2.3</span></th><th>1:999 II<br><span style="font-size:9px;color:#64748b">NetMHCIIpan 4.3</span></th><th>IC50 I<br><span style="font-size:9px;color:#64748b">MHCflurry 2.3</span></th><th>IC50 II<br><span style="font-size:9px;color:#64748b">NetMHCIIpan 4.3*</span></th><th>HL I &rho;<br><span style="font-size:9px;color:#64748b">NetMHCstabpan 1.0</span></th><th>BioPriors</th></tr></thead><tbody>`;
+    let rows = `<thead><tr><th>Arm / Baseline</th><th>Status</th><th>Step</th><th>1:99 I Pres<br><span style="font-size:9px;color:#64748b">no MS / NMP4.2 EL</span></th><th>1:99 I MS<br><span style="font-size:9px;color:#64748b">MS_Obs</span></th><th>1:99 II Pres<br><span style="font-size:9px;color:#64748b">no MS / NMPII4.3 EL</span></th><th>1:99 II MS<br><span style="font-size:9px;color:#64748b">MS_Obs</span></th><th>1:999 I Pres<br><span style="font-size:9px;color:#64748b">no MS / MHCf Pres</span></th><th>1:999 I MS<br><span style="font-size:9px;color:#64748b">MS_Obs</span></th><th>1:999 II Pres<br><span style="font-size:9px;color:#64748b">no MS / NMPII4.3 EL</span></th><th>1:999 II MS<br><span style="font-size:9px;color:#64748b">MS_Obs</span></th><th>IC50 I<br><span style="font-size:9px;color:#64748b">MHCf Aff</span></th><th>IC50 II<br><span style="font-size:9px;color:#64748b">NMPII4.3*</span></th><th>HL I &rho;<br><span style="font-size:9px;color:#64748b">NetMHCstab</span></th><th>BioPriors</th></tr></thead><tbody>`;
     armEntries.forEach(([n, a]) => {
       const v = a.final || (a.val.length ? a.val[a.val.length - 1] : {});
       const stepNum = a.final ? 2000 : (a.latest_step ? a.latest_step.step : (v.step ?? '—'));
       const hlVal = v.hl_clean74 ?? v.hl_rho;
       const hlKey = v.hl_clean74 != null ? 'hl_clean74' : 'hl_rho';
-      rows += `<tr><td><i class="dot" style="background:${a.color};margin-right:6px;"></i>${n}</td><td>${a.status}</td><td>${stepNum}</td><td>${fmtCell(v.ppv99_i,'ppv99_i')}</td><td>${fmtCell(v.ppv99_ii,'ppv99_ii')}</td><td>${fmtCell(v.ppv999_i,'ppv999_i')}</td><td>${fmtCell(v.ppv999_ii,'ppv999_ii')}</td><td>${fmtCell(v.ic50_i,'ic50_i')}</td><td>${fmtCell(v.ic50_ii,'ic50_ii')}</td><td>${fmtCell(hlVal, hlKey)}</td><td>${v.bio_priors_pass ?? '—'}</td></tr>`;
+      rows += `<tr><td><i class="dot" style="background:${a.color};margin-right:6px;"></i>${n}</td><td>${a.status}</td><td>${stepNum}</td><td>${fmtCell(v.ppv99_i,'ppv99_i')}</td><td>${fmtCell(v.ms99_i,'ppv99_i')}</td><td>${fmtCell(v.ppv99_ii,'ppv99_ii')}</td><td>${fmtCell(v.ms99_ii,'ppv99_ii')}</td><td>${fmtCell(v.ppv999_i,'ppv999_i')}</td><td>${fmtCell(v.ms999_i,'ppv999_i')}</td><td>${fmtCell(v.ppv999_ii,'ppv999_ii')}</td><td>${fmtCell(v.ms999_ii,'ppv999_ii')}</td><td>${fmtCell(v.ic50_i,'ic50_i')}</td><td>${fmtCell(v.ic50_ii,'ic50_ii')}</td><td>${fmtCell(hlVal, hlKey)}</td><td>${v.bio_priors_pass ?? '—'}</td></tr>`;
     });
     (data.sota || []).forEach(s => {
-      rows += `<tr class="sota"><td>${s.name}</td><td>REF</td><td>—</td><td>${fmtCell(s.ppv99_i,'ppv99_i')}</td><td>${fmtCell(s.ppv99_ii,'ppv99_ii')}</td><td>${fmtCell(s.ppv999_i,'ppv999_i')}</td><td>${fmtCell(s.ppv999_ii,'ppv999_ii')}</td><td>${fmtCell(s.ic50_i,'ic50_i')}</td><td>${fmtCell(s.ic50_ii,'ic50_ii')}</td><td>${fmtCell(s.hl_rho,'hl_rho')}</td><td>—</td></tr>`;
+      rows += `<tr class="sota"><td>${s.name}</td><td>REF</td><td>—</td><td>${fmtCell(s.ppv99_i,'ppv99_i')}</td><td>—</td><td>${fmtCell(s.ppv99_ii,'ppv99_ii')}</td><td>—</td><td>${fmtCell(s.ppv999_i,'ppv999_i')}</td><td>—</td><td>${fmtCell(s.ppv999_ii,'ppv999_ii')}</td><td>—</td><td>${fmtCell(s.ic50_i,'ic50_i')}</td><td>${fmtCell(s.ic50_ii,'ic50_ii')}</td><td>${fmtCell(s.hl_rho,'hl_rho')}</td><td>—</td></tr>`;
     });
     rows += '</tbody>';
     document.getElementById('cmp-table').innerHTML = rows;

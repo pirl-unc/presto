@@ -2020,6 +2020,33 @@ def run_v50_phase12_suite(
                 else contextlib.nullcontext()
             )
 
+            def _extract_elut_terms(pr: Any, fallback_aff: float) -> tuple[float, float]:
+                cands = (pr.diagnostics or {}).get("candidates") or ()
+                aff_vals: list[float] = []
+                proc_vals: list[float] = []
+                for cand in cands:
+                    regs = cand.get("registers") or ()
+                    c_aff = 0.0
+                    c_proc = 0.0
+                    seen_r = False
+                    for reg in regs:
+                        et = reg.get("elution_terms")
+                        if not isinstance(et, dict):
+                            continue
+                        w_c = float(reg.get("class_probability", 1.0))
+                        if "binding" in et:
+                            c_aff += w_c * float(et["binding"])
+                            seen_r = True
+                        if "processing" in et:
+                            c_proc += w_c * float(et["processing"])
+                            seen_r = True
+                    if seen_r:
+                        aff_vals.append(c_aff)
+                        proc_vals.append(c_proc)
+                if not aff_vals:
+                    return fallback_aff, 0.0
+                return float(max(aff_vals)), float(max(proc_vals))
+
             def _score_elut(obs_list: list[Observation], bs: int = 256) -> np.ndarray:
                 arr = np.empty((len(obs_list), 4), dtype=np.float32)
                 eval_model._fast_train_diagnostics = False
@@ -2030,8 +2057,7 @@ def run_v50_phase12_suite(
                             c = pr.components
                             ms_v = float(pr.value)
                             pres_v = float(c.get("elution_presentation", ms_v))
-                            aff_v = float(c.get("elution_affinity_term", pres_v))
-                            proc_v = float(c.get("elution_processing", 0.0))
+                            aff_v, proc_v = _extract_elut_terms(pr, pres_v)
                             arr[st + j] = (ms_v, pres_v, aff_v, proc_v)
                 return arr
 
