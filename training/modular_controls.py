@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections import defaultdict
 import hashlib
 import math
+from typing import Any
 
 import torch
 from torch.nn import functional as F
@@ -41,6 +42,7 @@ CONTROL_DEFAULTS = {
     "elution_listwise_temp": 1.0,
     "quant_pairwise_rank_weight": 0.0,
     "quant_pairwise_min_diff": 0.5,
+    "quant_pairwise_same_assay": False,
     "tcell_ranking_weight": 0.0,
     "tcr_raw_l2_weight": 0.0,
     "tcell_track_bias_l2_weight": 0.0,
@@ -135,6 +137,8 @@ def validate_controls(training, config, balance_by):
         pval = control(training, pos_key)
         if not _number(pval) or pval <= 0:
             raise ValueError(f"{pos_key} must be positive finite")
+    if type(control(training, "quant_pairwise_same_assay")) is not bool:
+        raise ValueError("quant_pairwise_same_assay must be boolean")
     swap_prob = control(training, "tcell_coreceptor_swap_prob")
     if not _number(swap_prob) or not 0 <= swap_prob <= 1:
         raise ValueError("tcell_coreceptor_swap_prob must be in [0, 1]")
@@ -773,15 +777,18 @@ def quant_allele_pairwise_ranking_loss(
     margin: float = 0.15,
     beta: float = 4.0,
     include_censored: bool = True,
+    same_assay_for_affinity: bool = False,
 ):
-    """Within-(endpoint, allele-groove) pairwise ranking loss for affinity & stability.
+    """Within-(endpoint, allele-groove[, assay, study]) pairwise ranking loss.
 
-    Unlike ``ranking_loss`` (which requires same ``study_id``), this pairs exact and valid
-    censored observations across studies for the same MHC groove sequence whenever their
-    target difference is at least ``min_diff`` log10 units, directly aligning training with
-    held-out Spearman correlation on IC50 (Class I/II) and half_life.
+    When ``same_assay_for_affinity=True`` (Wave 6 default), quantitative affinity endpoints
+    (``ic50``, ``kd``, ``ec50``, ``kd_via_*``) are grouped by
+    ``(endpoint, groove1, groove2, detector, mechanism, study)`` so radioactivity and
+    fluorescence assays (which carry a ~1.0 log10 scale offset) never form noisy cross-assay
+    ranking pairs, while ``half_life`` retains cross-study allele pairing (which drove +20 pp
+    gains past NetMHCstabpan 1.0 in Wave 5).
     """
-    groups: dict[tuple[str, str, str], list[tuple[float, str, torch.Tensor]]] = defaultdict(list)
+    groups: dict[tuple[Any, ...], list[tuple[float, str, torch.Tensor]]] = defaultdict(list)
     for row, output in zip(rows, outputs, strict=True):
         if row.endpoint not in _QUANT_RANK_ENDPOINTS or row.value is None or output.value is None:
             continue
@@ -792,7 +799,19 @@ def quant_allele_pairwise_ranking_loss(
         if not include_censored and row.qualifier != "=":
             continue
         mhc = row.mhc[0]
-        key = (row.endpoint, mhc.groove1, mhc.groove2)
+        if same_assay_for_affinity and row.endpoint != "half_life":
+            method = observation_method(row)
+            study = study_of(row.provenance)
+            key: tuple[Any, ...] = (
+                row.endpoint,
+                mhc.groove1,
+                mhc.groove2,
+                method.detector,
+                method.mechanism,
+                str(study) if study is not None else "",
+            )
+        else:
+            key = (row.endpoint, mhc.groove1, mhc.groove2)
         groups[key].append((float(observation_target(row)), row.qualifier, output.value))
 
     pair_losses: list[torch.Tensor] = []

@@ -1511,6 +1511,8 @@ def run_v50_phase12_suite(
             training_cfg["quant_pairwise_rank_weight"] = float(preset["quant_pairwise_rank_weight"])
         if preset.get("quant_pairwise_min_diff") is not None:
             training_cfg["quant_pairwise_min_diff"] = float(preset["quant_pairwise_min_diff"])
+        if preset.get("quant_pairwise_same_assay") is not None:
+            training_cfg["quant_pairwise_same_assay"] = bool(preset["quant_pairwise_same_assay"])
         training_cfg["gradient_checkpointing"] = "auto"
         training_cfg["compile_hot_modules"] = False
         training_cfg["pool_cache_dir"] = str(cache_local_dir)
@@ -1747,6 +1749,30 @@ def run_v50_phase12_suite(
                 if collect_arrays:
                     arrays["aff_pred_log10"] = aff_pred_log10
                 aff_metrics: dict[str, Any] = {}
+                from presto.data.assay_measurement import observation_method as _obs_method
+
+                def _aff_entry(idxs_a: list[int]) -> dict[str, Any]:
+                    yt = np.array([math.log10(float(aff_raw[i]["value"])) for i in idxs_a])
+                    yp = aff_pred_log10[idxs_a]
+                    y_bin = (yt <= math.log10(500.0)).astype(int)
+                    p_bin = (yp <= math.log10(500.0)).astype(int)
+                    ent: dict[str, Any] = {
+                        "n": len(idxs_a),
+                        "spearman": float(spearmanr(yt, yp).statistic),
+                        "pearson": float(pearsonr(yt, yp).statistic),
+                        "rmse_log10_nm": float(np.sqrt(np.mean((yt - yp) ** 2))),
+                        "bias_log10_nm": float(np.mean(yp - yt)),
+                        "acc_500nm": float(accuracy_score(y_bin, p_bin)),
+                        "bal_acc_500nm": float(balanced_accuracy_score(y_bin, p_bin)),
+                        "precision_500nm": float(precision_score(y_bin, p_bin, zero_division=0)),
+                        "recall_500nm": float(recall_score(y_bin, p_bin, zero_division=0)),
+                        "f1_500nm": float(f1_score(y_bin, p_bin, zero_division=0)),
+                    }
+                    if len(np.unique(y_bin)) == 2:
+                        ent["auroc_500nm"] = float(roc_auc_score(y_bin, -yp))
+                        ent["auprc_500nm"] = float(average_precision_score(y_bin, -yp))
+                    return ent
+
                 for cls_k in ("I", "II"):
                     idxs = [
                         i
@@ -1759,25 +1785,13 @@ def run_v50_phase12_suite(
                     ]
                     if len(idxs) < 5:
                         continue
-                    yt = np.array([math.log10(float(aff_raw[i]["value"])) for i in idxs])
-                    yp = aff_pred_log10[idxs]
-                    y_bin = (yt <= math.log10(500.0)).astype(int)
-                    p_bin = (yp <= math.log10(500.0)).astype(int)
-                    entry: dict[str, Any] = {
-                        "n": len(idxs),
-                        "spearman": float(spearmanr(yt, yp).statistic),
-                        "pearson": float(pearsonr(yt, yp).statistic),
-                        "rmse_log10_nm": float(np.sqrt(np.mean((yt - yp) ** 2))),
-                        "acc_500nm": float(accuracy_score(y_bin, p_bin)),
-                        "bal_acc_500nm": float(balanced_accuracy_score(y_bin, p_bin)),
-                        "precision_500nm": float(precision_score(y_bin, p_bin, zero_division=0)),
-                        "recall_500nm": float(recall_score(y_bin, p_bin, zero_division=0)),
-                        "f1_500nm": float(f1_score(y_bin, p_bin, zero_division=0)),
-                    }
-                    if len(np.unique(y_bin)) == 2:
-                        entry["auroc_500nm"] = float(roc_auc_score(y_bin, -yp))
-                        entry["auprc_500nm"] = float(average_precision_score(y_bin, -yp))
-                    aff_metrics[f"ic50_cls{cls_k}"] = entry
+                    aff_metrics[f"ic50_cls{cls_k}"] = _aff_entry(idxs)
+                    for det_k in ("radioactivity", "fluorescence"):
+                        det_idxs = [
+                            i for i in idxs if _obs_method(aff_obs_cached[i]).detector == det_k
+                        ]
+                        if len(det_idxs) >= 5:
+                            aff_metrics[f"ic50_cls{cls_k}_{det_k}"] = _aff_entry(det_idxs)
                 metrics["affinity"] = aff_metrics
 
                 # 2. Held-out Half-Life (pure Class I + clean non-1014192/194 slice + Class II + legacy pooled)

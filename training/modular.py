@@ -547,6 +547,7 @@ def train_step(
     elution_listwise_temp: float = 1.0,
     quant_pairwise_rank_weight: float = 0.0,
     quant_pairwise_min_diff: float = 0.5,
+    quant_pairwise_same_assay: bool = False,
     grad_clip_norm: float | None = None,
     amp_bfloat16: bool = False,
     elution_pmhc_residual_l2_weight: float = 0.0,
@@ -1163,6 +1164,7 @@ def train_step(
                 rows,
                 outputs,
                 min_diff=quant_pairwise_min_diff,
+                same_assay_for_affinity=quant_pairwise_same_assay,
             )
             if q_rank is not None:
                 loss = loss + float(quant_pairwise_rank_weight) * q_rank.float()
