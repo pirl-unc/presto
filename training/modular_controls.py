@@ -711,6 +711,22 @@ def tcell_ranking_loss(rows, outputs):
 _QUANT_RANK_ENDPOINTS = frozenset({"ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50", "half_life"})
 
 
+def count_elution_listwise_bags(rows, *, min_decoys: int = 2) -> int:
+    """Count valid positive+decoy InfoNCE bags purely from rows (for exact microbatch scaling)."""
+    pos_ids: set[str] = set()
+    neg_counts: dict[str, int] = defaultdict(int)
+    for row in rows:
+        if row.endpoint != "elution_observation" or row.value is None:
+            continue
+        if float(row.value) >= 0.5:
+            pos_ids.add(row.observation_id)
+        else:
+            parent_id = row.provenance.get("parent_observation_id")
+            if isinstance(parent_id, str) and parent_id:
+                neg_counts[parent_id] += 1
+    return sum(1 for pid in pos_ids if neg_counts.get(pid, 0) >= min_decoys)
+
+
 def elution_listwise_loss(
     rows,
     outputs,
@@ -767,6 +783,67 @@ def elution_listwise_loss(
     if not bag_losses:
         return None, 0
     return torch.stack(bag_losses).mean(), len(bag_losses)
+
+
+def count_quant_pairwise_pairs(
+    rows,
+    *,
+    min_diff: float = 0.5,
+    include_censored: bool = True,
+    same_assay_for_affinity: bool = False,
+) -> int:
+    """Count valid within-allele quantitative ranking pairs purely from rows."""
+    groups: dict[tuple[Any, ...], list[tuple[float, str]]] = defaultdict(list)
+    for row in rows:
+        if row.endpoint not in _QUANT_RANK_ENDPOINTS or row.value is None:
+            continue
+        if len(row.mhc) != 1:
+            continue
+        if row.qualifier not in ("=", "<", "<=", ">", ">="):
+            continue
+        if not include_censored and row.qualifier != "=":
+            continue
+        mhc = row.mhc[0]
+        if same_assay_for_affinity and row.endpoint != "half_life":
+            method = observation_method(row)
+            study = study_of(row.provenance)
+            key: tuple[Any, ...] = (
+                row.endpoint,
+                mhc.groove1,
+                mhc.groove2,
+                method.detector,
+                method.mechanism,
+                str(study) if study is not None else "",
+            )
+        else:
+            key = (row.endpoint, mhc.groove1, mhc.groove2)
+        groups[key].append((float(observation_target(row)), row.qualifier))
+
+    md = float(min_diff)
+    total = 0
+    for members in groups.values():
+        n = len(members)
+        if n < 2:
+            continue
+        for i in range(n):
+            ti, qi = members[i]
+            if include_censored and qi not in ("=", "<", "<="):
+                continue
+            for j in range(n):
+                if i == j:
+                    continue
+                tj, qj = members[j]
+                if (tj - ti) < md:
+                    continue
+                if not include_censored:
+                    total += 1
+                elif qj in ("=", ">", ">=") and (
+                    (qi == "=" and qj == "=")
+                    or (qi in ("=", "<", "<=") and qj in (">", ">="))
+                    or (qi in ("<", "<=") and qj == "=")
+                ):
+                    total += 1
+    return total
 
 
 def quant_allele_pairwise_ranking_loss(

@@ -30,6 +30,8 @@ from .apc_contrasts import (
     flatten_apc_contrast_rows,
 )
 from .modular_controls import (
+    count_elution_listwise_bags,
+    count_quant_pairwise_pairs,
     elution_listwise_loss,
     quant_allele_pairwise_ranking_loss,
     ranking_loss,
@@ -156,6 +158,82 @@ def observation_loss_parts(
     return {"primary": residual.square()}
 
 
+def _precompute_microbatch_key_scales(
+    model: ModularPresto,
+    rows: Sequence[Observation],
+    *,
+    normalization: str,
+    endpoint_weights: dict[str, float] | None = None,
+    famo_balancer: Any = None,
+) -> tuple[dict[str, float], dict[str, float], dict[str, int]]:
+    """Precompute exact global per-key multipliers for exact microbatch gradient accumulation.
+
+    For ``observation_mean``, ``per_endpoint``, and ``famo``, the full-batch primary loss is
+    exact linear sum ``sum_i alpha[key_i] * (w_i * l_i)`` where ``alpha[key_i]`` depends only
+    on full-batch weights/counts and current FAMO weights (known before forward).
+    Returns ``(key_scales, famo_denoms, famo_counts)``.
+    """
+    key_weights: dict[str, float] = {}
+    for row in rows:
+        if row.endpoint == "identity":
+            for name in identity_targets(row, model):
+                ikey = identity_head(name)
+                key_weights[ikey] = key_weights.get(ikey, 0.0) + 1.0
+            continue
+        if row.value is None:
+            continue
+        spec = endpoint_spec(row.endpoint)
+        rw = float(row.provenance.get("loss_weight", 1.0)) if spec.binary else 1.0
+        key_weights[row.endpoint] = key_weights.get(row.endpoint, 0.0) + rw
+
+    if normalization == "observation_mean":
+        denom = max(1.0, sum(key_weights.values()))
+        return {k: 1.0 / denom for k in key_weights}, {}, {}
+    if normalization == "per_endpoint":
+        ew = endpoint_weights or {}
+        w_sum = max(1e-8, sum(float(ew.get(k, 1.0)) for k in key_weights))
+        return (
+            {
+                k: (float(ew.get(k, 1.0)) / w_sum) / max(1e-6, w_tot)
+                for k, w_tot in key_weights.items()
+            },
+            {},
+            {},
+        )
+    if normalization == "famo":
+        from .famo import FAMOBalancer, endpoint_family
+
+        balancer = famo_balancer if famo_balancer is not None else FAMOBalancer()
+        fam_denoms: dict[str, float] = {}
+        fam_counts: dict[str, int] = {}
+        for row in rows:
+            if row.endpoint == "identity":
+                for name in identity_targets(row, model):
+                    fam = endpoint_family(identity_head(name))
+                    fam_denoms[fam] = fam_denoms.get(fam, 0.0) + 1.0
+                    fam_counts[fam] = fam_counts.get(fam, 0) + 1
+                continue
+            if row.value is None:
+                continue
+            spec = endpoint_spec(row.endpoint)
+            rw = float(row.provenance.get("loss_weight", 1.0)) if spec.binary else 1.0
+            fam = endpoint_family(row.endpoint)
+            fam_denoms[fam] = fam_denoms.get(fam, 0.0) + rw
+            fam_counts[fam] = fam_counts.get(fam, 0) + 1
+        cur_w = balancer.weights()
+        fam_eff_w = {
+            f: float(cur_w.get(f, 0.10)) * math.sqrt(min(1.0, float(fam_counts[f]) / 4.0))
+            for f in fam_denoms
+        }
+        eff_sum = max(1e-8, sum(fam_eff_w.values()))
+        key_scales = {
+            k: (fam_eff_w[endpoint_family(k)] / eff_sum) / max(1e-6, fam_denoms[endpoint_family(k)])
+            for k in key_weights
+        }
+        return key_scales, fam_denoms, fam_counts
+    raise ValueError("unsupported loss normalization")
+
+
 def _reduce_grouped_losses(
     all_losses: torch.Tensor,
     all_keys: Sequence[str],
@@ -166,6 +244,8 @@ def _reduce_grouped_losses(
     famo_balancer: Any = None,
     famo_family_losses_out: dict[str, float] | None = None,
     raw_family_losses_out: dict[str, torch.Tensor] | None = None,
+    precomputed_key_scales: dict[str, float] | None = None,
+    famo_family_sums_out: dict[str, float] | None = None,
 ) -> torch.Tensor:
     """Vectorized reduction of per-observation losses for obs_mean/per_endpoint/famo."""
     if raw_family_losses_out is not None and all_keys:
@@ -190,6 +270,19 @@ def _reduce_grouped_losses(
             rf_means = rf_sums / rf_cnts.clamp_min(1.0)
             for rf_i, rf_name in enumerate(rf_uniq):
                 raw_family_losses_out[rf_name] = rf_means[rf_i]
+    if precomputed_key_scales is not None:
+        if famo_family_sums_out is not None and all_keys:
+            from .famo import endpoint_family
+
+            with torch.no_grad():
+                vals_cpu = all_losses.detach().float().cpu().tolist()
+                for k_name, v_val in zip(all_keys, vals_cpu, strict=True):
+                    fname = endpoint_family(k_name)
+                    famo_family_sums_out[fname] = famo_family_sums_out.get(fname, 0.0) + float(
+                        v_val
+                    )
+        scales_t = all_losses.new_tensor([float(precomputed_key_scales[k]) for k in all_keys])
+        return (all_losses * scales_t).sum()
     if normalization == "observation_mean":
         if all_weights is not None:
             return all_losses.sum() / all_weights.sum().clamp_min(1.0)
@@ -256,6 +349,9 @@ def batch_loss(
     famo_balancer: Any = None,
     famo_family_losses_out: dict[str, float] | None = None,
     raw_family_losses_out: dict[str, torch.Tensor] | None = None,
+    precomputed_key_scales: dict[str, float] | None = None,
+    famo_family_sums_out: dict[str, float] | None = None,
+    artifact_l2_scale: float = 1.0,
 ) -> tuple[torch.Tensor, dict[str, int]]:
     """Mean loss per observation, per_endpoint weighted mean, or FAMO family-balanced mean."""
     if len(rows) != len(outputs):
@@ -445,9 +541,11 @@ def batch_loss(
             famo_balancer=famo_balancer,
             famo_family_losses_out=famo_family_losses_out,
             raw_family_losses_out=raw_family_losses_out,
+            precomputed_key_scales=precomputed_key_scales,
+            famo_family_sums_out=famo_family_sums_out,
         )
     else:
-        losses, keys = [], []
+        losses, keys, weights_list = [], [], []
         for row, output in zip(rows, outputs, strict=True):
             if row.observation_id != output.observation_id or row.endpoint != output.endpoint:
                 raise ValueError("prediction identity mismatch")
@@ -461,6 +559,7 @@ def batch_loss(
                     )
                     counts[identity_head(name)] += 1
                     keys.append(identity_head(name))
+                    weights_list.append(1.0)
             else:
                 loss = observation_loss(
                     output,
@@ -473,23 +572,36 @@ def batch_loss(
                     losses.append(loss)
                     counts[row.endpoint] += 1
                     keys.append(row.endpoint)
+                    spec = endpoint_spec(row.endpoint)
+                    weights_list.append(
+                        float(row.provenance.get("loss_weight", 1.0)) if spec.binary else 1.0
+                    )
         if not losses:
             raise ValueError("batch has no supported measured labels")
+        stacked_losses = torch.stack(losses)
+        all_weights_small = (
+            stacked_losses.new_tensor(weights_list) if any(w != 1.0 for w in weights_list) else None
+        )
         base_loss = _reduce_grouped_losses(
-            torch.stack(losses),
+            stacked_losses,
             keys,
             normalization=normalization,
+            all_weights=all_weights_small,
             endpoint_weights=endpoint_weights,
             famo_balancer=famo_balancer,
             famo_family_losses_out=famo_family_losses_out,
             raw_family_losses_out=raw_family_losses_out,
+            precomputed_key_scales=precomputed_key_scales,
+            famo_family_sums_out=famo_family_sums_out,
         )
     if (
         getattr(model.config, "assay_head_mode", "nonlinear") == "monotone_calibrated"
         and hasattr(model, "assay_layer")
         and hasattr(model.assay_layer, "artifact_l2_penalty")
     ):
-        base_loss = base_loss + 0.002 * model.assay_layer.artifact_l2_penalty()
+        base_loss = (
+            base_loss + float(artifact_l2_scale) * 0.002 * model.assay_layer.artifact_l2_penalty()
+        )
     if hasattr(model, "biophysics_core"):
         bio_buf = getattr(model, "_last_biophysics_latents", None) or []
         agg_lat = None
@@ -502,7 +614,9 @@ def batch_loss(
                 "log10_kon": kon_all,
                 "delta_coop": torch.cat(coop_list, dim=0) if coop_list else None,
             }
-        base_loss = base_loss + model.biophysics_core.regularization_penalty(agg_lat)
+        base_loss = base_loss + float(
+            artifact_l2_scale
+        ) * model.biophysics_core.regularization_penalty(agg_lat)
     return base_loss, dict(counts)
 
 
@@ -700,10 +814,8 @@ def train_step(
         micro_batch_max_rows is not None
         and int(micro_batch_max_rows) > 0
         and n_main > 1
-        and normalization == "observation_mean"
+        and normalization in ("observation_mean", "per_endpoint", "famo")
         and ranking is None
-        and elution_listwise_weight == 0.0
-        and quant_pairwise_rank_weight == 0.0
         and state_contrast is None
         and processing_bulk_decorr_weight == 0
     ):
@@ -714,6 +826,7 @@ def train_step(
             int(micro_batch_max_rows),
             class1_overhang=bool(getattr(model.config, "class1_overhang_registers", False)),
             bucket=bool(bucket_microbatches),
+            keep_groups=bool(elution_listwise_weight > 0.0 or quant_pairwise_rank_weight > 0.0),
         )
         if len(cand_chunks) > 1:
             mb_chunks_idx = cand_chunks
@@ -730,9 +843,31 @@ def train_step(
         total_obs_count = max(1, sum(chunk_obs_counts))
         total_elut_count = max(1, sum(1 for r in rows if r.endpoint == "elution_observation"))
         total_tcell_count = max(1, sum(1 for r in rows if r.endpoint == "tcell_response"))
+        mb_key_scales, mb_famo_denoms, mb_famo_counts = _precompute_microbatch_key_scales(
+            model,
+            rows,
+            normalization=normalization,
+            endpoint_weights=endpoint_weights,
+            famo_balancer=famo_balancer,
+        )
+        mb_famo_sums: dict[str, float] = {}
+        total_elut_bags = count_elution_listwise_bags(rows) if elution_listwise_weight > 0.0 else 0
+        total_q_pairs = (
+            count_quant_pairwise_pairs(
+                rows,
+                min_diff=quant_pairwise_min_diff,
+                same_assay_for_affinity=quant_pairwise_same_assay,
+            )
+            if quant_pairwise_rank_weight > 0.0
+            else 0
+        )
         counts_counter: Counter[str] = Counter()
         loss_accum = torch.zeros((), device=model.device, dtype=torch.float32)
         primary_accum = torch.zeros((), device=model.device, dtype=torch.float32)
+        elut_lw_accum = torch.zeros((), device=model.device, dtype=torch.float32)
+        q_rank_accum = torch.zeros((), device=model.device, dtype=torch.float32)
+        elut_lw_bags_seen = 0
+        q_rank_pairs_seen = 0
         res_l2_accum = torch.zeros((), device=model.device, dtype=torch.float32)
         ms_l2_accum = torch.zeros((), device=model.device, dtype=torch.float32)
         delta_l2_accum = torch.zeros((), device=model.device, dtype=torch.float32)
@@ -770,7 +905,11 @@ def train_step(
                         scales,
                         normalization=normalization,
                         endpoint_weights=endpoint_weights,
+                        famo_balancer=famo_balancer,
                         raw_family_losses_out=ch_raw_fam,
+                        precomputed_key_scales=mb_key_scales,
+                        famo_family_sums_out=mb_famo_sums if normalization == "famo" else None,
+                        artifact_l2_scale=w_k,
                     )
                     for _rf_k, _rf_v in ch_raw_fam.items():
                         raw_fam_accum[_rf_k] = (
@@ -780,8 +919,39 @@ def train_step(
                         )
                         raw_fam_w[_rf_k] = raw_fam_w.get(_rf_k, 0.0) + w_k
                     counts_counter.update(ch_counts)
-                    weighted_ch = w_k * ch_primary.float()
-                    primary_accum = primary_accum + w_k * ch_primary.detach().float()
+                    weighted_ch = ch_primary.float()
+                    primary_accum = primary_accum + ch_primary.detach().float()
+                    fast_elut_aux = getattr(model, "_last_fast_elution_aux", None)
+                    if elution_listwise_weight > 0.0 and total_elut_bags > 0 and ch_elut_n > 0:
+                        ch_elut_lw, ch_bags = elution_listwise_loss(
+                            ch_orig,
+                            ch_out,
+                            temperature=elution_listwise_temp,
+                            fast_elut_aux=fast_elut_aux,
+                        )
+                        if ch_elut_lw is not None and ch_bags > 0:
+                            w_bag = float(ch_bags) / float(total_elut_bags)
+                            weighted_ch = (
+                                weighted_ch
+                                + w_bag * float(elution_listwise_weight) * ch_elut_lw.float()
+                            )
+                            elut_lw_accum = elut_lw_accum + w_bag * ch_elut_lw.detach().float()
+                            elut_lw_bags_seen += ch_bags
+                    if quant_pairwise_rank_weight > 0.0 and total_q_pairs > 0:
+                        ch_q_rank, ch_q_pairs = quant_allele_pairwise_ranking_loss(
+                            ch_orig,
+                            ch_out,
+                            min_diff=quant_pairwise_min_diff,
+                            same_assay_for_affinity=quant_pairwise_same_assay,
+                        )
+                        if ch_q_rank is not None and ch_q_pairs > 0:
+                            w_qp = float(ch_q_pairs) / float(total_q_pairs)
+                            weighted_ch = (
+                                weighted_ch
+                                + w_qp * float(quant_pairwise_rank_weight) * ch_q_rank.float()
+                            )
+                            q_rank_accum = q_rank_accum + w_qp * ch_q_rank.detach().float()
+                            q_rank_pairs_seen += ch_q_pairs
                     if tcell_ranking_weight > 0 and ch_tc_n > 0:
                         tc_rank, _ = tcell_ranking_loss(ch_orig, ch_out)
                         if tc_rank is not None:
@@ -1085,7 +1255,25 @@ def train_step(
             raise ValueError("batch contains no trainable loss; frozen rows belong in evaluation")
         counts = dict(counts_counter)
         loss = loss_accum
+        if normalization == "famo" and famo_balancer is not None:
+            famo_fam_losses_mb = {
+                f: float(mb_famo_sums.get(f, 0.0)) / max(1e-6, float(mb_famo_denoms[f]))
+                for f in mb_famo_denoms
+                if mb_famo_counts.get(f, 0) >= 2
+            }
+            if famo_fam_losses_mb:
+                famo_w_after = famo_balancer.update(famo_fam_losses_mb)
+                for _fk, _fw in famo_w_after.items():
+                    loss_parts[f"famo_w_{_fk}"] = round(float(_fw), 4)
         _record_part("primary", primary_accum)
+        if elution_listwise_weight > 0.0:
+            if elut_lw_bags_seen > 0:
+                _record_part("elution_listwise_loss", elut_lw_accum)
+            loss_parts["elution_listwise_bags"] = elut_lw_bags_seen
+        if quant_pairwise_rank_weight > 0.0:
+            if q_rank_pairs_seen > 0:
+                _record_part("quant_pairwise_rank_loss", q_rank_accum)
+            loss_parts["quant_pairwise_rank_pairs"] = q_rank_pairs_seen
         for _rf_k, _rf_v in raw_fam_accum.items():
             if raw_fam_w.get(_rf_k, 0.0) > 0.0:
                 _record_part(f"raw_fam_{_rf_k}", _rf_v / raw_fam_w[_rf_k])

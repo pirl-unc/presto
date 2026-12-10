@@ -69,6 +69,31 @@ def estimate_row_work_units(row: Any, *, class1_overhang: bool = True) -> float:
     return reg_factor * len_factor * allele_factor
 
 
+_QUANT_GROUP_ENDPOINTS = frozenset(
+    {"ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50", "half_life"}
+)
+
+
+def _microbatch_group_key(row: Any, idx: int) -> tuple[Any, ...]:
+    """Atomic grouping key so listwise elution bags and quant allele pairs stay intact."""
+    ep = getattr(row, "endpoint", "")
+    if ep == "elution_observation":
+        val = getattr(row, "value", None)
+        prov = getattr(row, "provenance", None) or {}
+        if val is not None and float(val) < 0.5:
+            pid = prov.get("parent_observation_id")
+            if isinstance(pid, str) and pid:
+                return ("elut_bag", pid)
+        oid = getattr(row, "observation_id", None)
+        if isinstance(oid, str) and oid:
+            return ("elut_bag", oid)
+    elif ep in _QUANT_GROUP_ENDPOINTS:
+        mhc = getattr(row, "mhc", ()) or ()
+        if len(mhc) == 1:
+            return ("quant", ep, getattr(mhc[0], "groove1", ""), getattr(mhc[0], "groove2", ""))
+    return ("row", idx)
+
+
 def pack_microbatch_indices(
     rows: list[Any] | tuple[Any, ...],
     max_rows: int,
@@ -76,36 +101,65 @@ def pack_microbatch_indices(
     class1_overhang: bool = True,
     bucket: bool = True,
     work_multiplier: float = 1.5,
+    keep_groups: bool = False,
 ) -> list[list[int]]:
     """Pack row indices into length-sorted, register-work-budgeted microbatch chunks.
 
     Each chunk holds at most ``max_rows`` rows AND at most ``max_rows * work_multiplier``
-    estimated work units (always at least 1 row per chunk), preventing long Class I
-    (15-25mer) or Class II (25-42mer) rows from concentrating into an OOM-inducing tail
-    chunk while keeping short Class I chunks wide and compute-saturated.
+    estimated work units (always at least 1 row or atomic group per chunk), preventing long
+    Class I (15-25mer) or Class II (25-42mer) rows from concentrating into an OOM-inducing
+    tail chunk while keeping short Class I chunks wide and compute-saturated.
+
+    When ``keep_groups=True``, elution positive+decoy bags (``parent_observation_id``) and
+    same-``(endpoint, groove1, groove2)`` quantitative groups are kept intact inside one
+    microbatch so in-bag InfoNCE and within-allele pairwise ranking have exact gradient parity.
     """
     n = len(rows)
     if n == 0:
         return []
     cap_rows = max(1, int(max_rows))
     max_work = float(cap_rows) * max(1.0, float(work_multiplier))
-    order = (
-        sorted(range(n), key=lambda idx: microbatch_bucket_key(rows[idx]))
-        if (bucket and n > 1)
-        else list(range(n))
-    )
-    chunks: list[list[int]] = []
-    cur: list[int] = []
-    cur_work = 0.0
-    for idx in order:
-        w = estimate_row_work_units(rows[idx], class1_overhang=class1_overhang)
-        if cur and (len(cur) >= cap_rows or cur_work + w > max_work):
+    if not keep_groups:
+        order = (
+            sorted(range(n), key=lambda idx: microbatch_bucket_key(rows[idx]))
+            if (bucket and n > 1)
+            else list(range(n))
+        )
+        chunks: list[list[int]] = []
+        cur: list[int] = []
+        cur_work = 0.0
+        for idx in order:
+            w = estimate_row_work_units(rows[idx], class1_overhang=class1_overhang)
+            if cur and (len(cur) >= cap_rows or cur_work + w > max_work):
+                chunks.append(cur)
+                cur = [idx]
+                cur_work = w
+            else:
+                cur.append(idx)
+                cur_work += w
+        if cur:
             chunks.append(cur)
-            cur = [idx]
-            cur_work = w
+        return chunks
+
+    groups_map: dict[tuple[Any, ...], list[int]] = {}
+    for idx in range(n):
+        gkey = _microbatch_group_key(rows[idx], idx)
+        groups_map.setdefault(gkey, []).append(idx)
+    groups: list[list[int]] = list(groups_map.values())
+    if bucket and len(groups) > 1:
+        groups.sort(key=lambda g: max(microbatch_bucket_key(rows[i]) for i in g))
+    chunks = []
+    cur = []
+    cur_work = 0.0
+    for grp in groups:
+        gw = sum(estimate_row_work_units(rows[i], class1_overhang=class1_overhang) for i in grp)
+        if cur and (len(cur) + len(grp) > cap_rows or cur_work + gw > max_work):
+            chunks.append(cur)
+            cur = list(grp)
+            cur_work = gw
         else:
-            cur.append(idx)
-            cur_work += w
+            cur.extend(grp)
+            cur_work += gw
     if cur:
         chunks.append(cur)
     return chunks

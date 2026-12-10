@@ -429,3 +429,158 @@ def test_wave6_pr3_source_expression_localization_and_tap_escape(tmp_path):
     assert float(child.elution_shared.source_expr_mlp[-1].weight.grad.abs().sum()) > 0.0
     assert float(child.elution_shared.source_loc_table.grad.abs().sum()) > 0.0
     assert float(child.elution_shared.source_loc_tap_escape.grad.abs().sum()) > 0.0
+
+
+def test_wave6_famo_infonce_pairwise_microbatch_exact_parity():
+    """Microbatching under FAMO + InfoNCE + pairwise ranking has exact gradient parity."""
+    import copy
+
+    from presto.data.modular import TargetScale, endpoint_spec
+    from presto.training.famo import FAMOBalancer
+    from presto.training.modular import train_step
+
+    torch.manual_seed(604)
+    mhc_i = _sample_mhc("I")
+    cfg = PrestoConfig.from_dict(
+        default_model_config(
+            d_model=32,
+            n_layers=1,
+            n_heads=4,
+            d_ff=64,
+            dropout=0.0,
+            apc_expressive_asinh=True,
+            apc_adaln_swiglu=True,
+            continuous_length_encoder=True,
+            imgt_pocket_slot_scheme="mhcseqs_union58",
+        )
+    )
+    m_full = Presto(cfg)
+    for mod in m_full.modules():
+        if isinstance(mod, torch.nn.Dropout):
+            mod.p = 0.0
+    m_mb = copy.deepcopy(m_full)
+    scales = {
+        ep: TargetScale(2.0, 1.0, 10)
+        for ep in m_full.config.endpoints
+        if not endpoint_spec(ep).binary
+    }
+
+    rows: list[Observation] = []
+    # 3 elution positive+decoy bags (each 1 pos + 3 decoys with non-unit weight=0.35)
+    for b_idx, pep in enumerate(("NLVPMVATV", "GILGFVFTL", "YLQPRTFLL")):
+        pid = f"elut_pos_{b_idx}"
+        rows.append(
+            Observation(
+                pid,
+                "ms",
+                "elution_observation",
+                pep,
+                (mhc_i,),
+                value=1.0,
+                unit="binary",
+                split="train",
+            )
+        )
+        for d_idx, dpep in enumerate(("AAAAAAAAA", "GGGGGGGGG", "SSSSSSSSS")):
+            rows.append(
+                Observation(
+                    f"{pid}_d{d_idx}",
+                    "ms",
+                    "elution_observation",
+                    dpep,
+                    (mhc_i,),
+                    value=0.0,
+                    unit="binary",
+                    split="train",
+                    provenance={"parent_observation_id": pid, "loss_weight": 0.35},
+                )
+            )
+    # 4 quantitative IC50 (same assay) + 2 half_life rows
+    m_rad = AssayMethod(preparation="purified", mechanism="competitive", detector="radioactivity")
+    for idx, (pep, val) in enumerate(
+        (("NLVPMVATV", 10.0), ("GILGFVFTL", 500.0), ("YLQPRTFLL", 5000.0), ("KLGGALQAK", 25000.0))
+    ):
+        rows.append(
+            Observation(
+                f"ic50_{idx}",
+                "binding",
+                "ic50",
+                pep,
+                (mhc_i,),
+                value=val,
+                qualifier="=",
+                unit="nM",
+                split="train",
+                assay_method=m_rad,
+                provenance={"study_id": "study_a"},
+            )
+        )
+    for idx, (pep, val, st) in enumerate((("NLVPMVATV", 5.0, "s1"), ("GILGFVFTL", 250.0, "s2"))):
+        rows.append(
+            Observation(
+                f"hl_{idx}",
+                "stability",
+                "half_life",
+                pep,
+                (mhc_i,),
+                value=val,
+                qualifier="=",
+                unit="min",
+                split="train",
+                provenance={"study": st},
+            )
+        )
+
+    opt_full = torch.optim.SGD(m_full.parameters(), lr=0.0)
+    opt_mb = torch.optim.SGD(m_mb.parameters(), lr=0.0)
+    famo_full = FAMOBalancer()
+    famo_mb = FAMOBalancer()
+
+    common = dict(
+        normalization="famo",
+        elution_listwise_weight=0.30,
+        elution_listwise_temp=1.0,
+        quant_pairwise_rank_weight=0.25,
+        quant_pairwise_min_diff=0.5,
+        quant_pairwise_same_assay=True,
+    )
+    res_full = train_step(
+        m_full,
+        opt_full,
+        rows,
+        scales,
+        famo_balancer=famo_full,
+        micro_batch_max_rows=None,
+        **common,
+    )
+    res_mb = train_step(
+        m_mb,
+        opt_mb,
+        rows,
+        scales,
+        famo_balancer=famo_mb,
+        micro_batch_max_rows=8,
+        **common,
+    )
+    parts_full = res_full["loss_parts"]
+    parts_mb = res_mb["loss_parts"]
+
+    assert parts_mb.get("micro_batches", 1) >= 2
+    assert parts_mb["elution_listwise_bags"] == parts_full["elution_listwise_bags"] == 3
+    assert parts_mb["quant_pairwise_rank_pairs"] == parts_full["quant_pairwise_rank_pairs"] > 0
+    assert float(res_mb["loss"]) == pytest.approx(float(res_full["loss"]), abs=1e-4)
+    assert float(parts_mb["primary"]) == pytest.approx(float(parts_full["primary"]), abs=1e-4)
+    for fk, fw in famo_full.weights().items():
+        assert famo_mb.weights()[fk] == pytest.approx(fw, abs=1e-5)
+
+    # Strict parameter-by-parameter gradient parity across the entire network
+    max_diff = 0.0
+    for (n1, p1), (n2, p2) in zip(m_full.named_parameters(), m_mb.named_parameters(), strict=True):
+        assert n1 == n2
+        if p1.grad is None and p2.grad is None:
+            continue
+        assert p1.grad is not None and p2.grad is not None, f"grad presence mismatch on {n1}"
+        diff = float((p1.grad - p2.grad).abs().max().item())
+        if diff > max_diff:
+            max_diff = diff
+    assert max_diff < 1e-4, f"max gradient diff {max_diff} exceeded 1e-4"
