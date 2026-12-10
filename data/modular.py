@@ -33,6 +33,29 @@ SOURCE_LOCALIZATIONS = (
     "mitochondrial",
 )
 SOURCE_EXPRESSION_UNITS = ("tpm", "log1p_tpm")
+TCELL_EXPOSURE_CONTEXTS = (
+    "infection",
+    "vaccination",
+    "cancer",
+    "autoimmunity",
+    "healthy_naive",
+    "allergy_or_transplant",
+)
+TCELL_CULTURE_PROTOCOLS = (
+    "direct_ex_vivo",
+    "in_vitro_restimulated",
+    "in_vitro_primed",
+    "clone_or_hybridoma",
+)
+TCELL_APC_CONTEXTS = (
+    "pbmc",
+    "modc",
+    "b_lcl",
+    "t2_tap_deficient",
+    "monoallelic_line",
+    "tumor_target",
+    "none_multimer",
+)
 IDENTITY_TASKS = (
     "mhc_class",
     "mhc_species",
@@ -350,6 +373,9 @@ class Context:
     source_expression: float | None = None
     source_expression_unit: str | None = None
     source_localization: str | None = None
+    in_vivo_exposure: str | None = None
+    culture_protocol: str | None = None
+    apc_context: str | None = None
 
     def validate(self, max_length: int = 512) -> None:
         if self.ms_assay:
@@ -428,6 +454,18 @@ class Context:
             and self.source_localization not in SOURCE_LOCALIZATIONS
         ):
             raise ValueError(f"source_localization must be in {SOURCE_LOCALIZATIONS} or None")
+        if (
+            self.in_vivo_exposure is not None
+            and self.in_vivo_exposure not in TCELL_EXPOSURE_CONTEXTS
+        ):
+            raise ValueError(f"in_vivo_exposure must be in {TCELL_EXPOSURE_CONTEXTS} or None")
+        if (
+            self.culture_protocol is not None
+            and self.culture_protocol not in TCELL_CULTURE_PROTOCOLS
+        ):
+            raise ValueError(f"culture_protocol must be in {TCELL_CULTURE_PROTOCOLS} or None")
+        if self.apc_context is not None and self.apc_context not in TCELL_APC_CONTEXTS:
+            raise ValueError(f"apc_context must be in {TCELL_APC_CONTEXTS} or None")
 
 
 @dataclass(frozen=True)
@@ -556,6 +594,12 @@ class Observation:
             data["context"].pop("source_expression_unit", None)
         if self.context.source_localization is None:
             data["context"].pop("source_localization", None)
+        if self.context.in_vivo_exposure is None:
+            data["context"].pop("in_vivo_exposure", None)
+        if self.context.culture_protocol is None:
+            data["context"].pop("culture_protocol", None)
+        if self.context.apc_context is None:
+            data["context"].pop("apc_context", None)
         for cand in data.get("mhc", ()):
             if cand.get("grooves_on_same_chain") is None:
                 cand.pop("grooves_on_same_chain", None)

@@ -492,6 +492,9 @@ class PrestoConfig:
     # Zero-init optional source_expression (TPM) & source_localization (ER/TEIPP/endosomal/...)
     # conditioning in SharedProcessingModule (exact 0.0 when absent).
     source_context_abundance: bool = False
+    # Zero-init delivery-gated T-cell biological context (in_vivo_exposure, culture_protocol,
+    # apc_context) + distinct tcell_multimer_binding vs tcell_functional_response outputs.
+    tcell_bio_context: bool = False
     # Output-side APM state bottleneck (0 = off; omitted from to_dict, contracts unchanged).
     state_bottleneck: int = 0
     state_mode: str = "structured"
@@ -1056,6 +1059,8 @@ class PrestoConfig:
             del data["composable_processing_pathways"]
         if not self.source_context_abundance:
             del data["source_context_abundance"]
+        if not self.tcell_bio_context:
+            del data["tcell_bio_context"]
         if self.candidate_junction_mode == "masked":
             del data["candidate_junction_mode"]
             del data["candidate_junction_temp"]
@@ -1726,6 +1731,7 @@ class Presto(nn.Module):
                             if config.tcell_class_coreceptor
                             else None
                         ),
+                        bio_context=config.tcell_bio_context,
                     )
         if config.elution_pathway_conditioning:
             # Preserve all existing initial weights and the caller's RNG stream.
@@ -5275,6 +5281,19 @@ class Presto(nn.Module):
                                 .detach()
                             )
                             pooled_pres = (aff_attn.detach() * det_pres_reg).sum()
+                        if self.config.tcell_bio_context and (
+                            row.context.delivery == "unknown"
+                            or row.context.in_vivo_exposure is None
+                            or row.context.culture_protocol is None
+                            or row.context.apc_context is None
+                        ):
+                            from ..data.tcell_context_mapping import (
+                                enrich_tcell_observation_context,
+                            )
+
+                            tc_row_ctx = enrich_tcell_observation_context(row).context
+                        else:
+                            tc_row_ctx = row.context
                         pos_by_track, recog_pooled, tcr_pooled, sup_pooled, tcr_raw = (
                             self.tcell_staged_head.score_aligned(
                                 bulge_mean,
@@ -5300,6 +5319,8 @@ class Presto(nn.Module):
                                     else None
                                 ),
                                 allow_unknown_track=self.config.tcell_unknown_track_fallback,
+                                row_context=tc_row_ctx,
+                                row_track=selected_tcell,
                             )
                         )
                         scores = recog_pooled.expand(len(hidden))
@@ -5311,6 +5332,14 @@ class Presto(nn.Module):
                             "tcr_raw_propensity": tcr_raw,
                             "tcell_pmhc_supply": sup_pooled,
                         }
+                        if "__tcell_multimer_binding__" in pos_by_track:
+                            terms["tcell_multimer_binding"] = pos_by_track[
+                                "__tcell_multimer_binding__"
+                            ]
+                        if "__tcell_functional_response__" in pos_by_track:
+                            terms["tcell_functional_response"] = pos_by_track[
+                                "__tcell_functional_response__"
+                            ]
                         if fast_single_tcell:
                             tcell_panel[selected_tcell.key].append(
                                 weight * pos_by_track[selected_tcell.key]
@@ -5353,6 +5382,19 @@ class Presto(nn.Module):
                                 .squeeze(-1)
                                 .detach()
                             )
+                        if self.config.tcell_bio_context and (
+                            row.context.delivery == "unknown"
+                            or row.context.in_vivo_exposure is None
+                            or row.context.culture_protocol is None
+                            or row.context.apc_context is None
+                        ):
+                            from ..data.tcell_context_mapping import (
+                                enrich_tcell_observation_context,
+                            )
+
+                            tc_row_ctx = enrich_tcell_observation_context(row).context
+                        else:
+                            tc_row_ctx = row.context
                         pos_by_track, recog_scores, tcr_scores, sup_scores, tcr_raw_scores = (
                             self.tcell_staged_head.score_registers(
                                 hidden,
@@ -5378,6 +5420,8 @@ class Presto(nn.Module):
                                     else None
                                 ),
                                 allow_unknown_track=self.config.tcell_unknown_track_fallback,
+                                row_context=tc_row_ctx,
+                                row_track=selected_tcell,
                             )
                         )
                         scores = recog_scores
@@ -5396,6 +5440,18 @@ class Presto(nn.Module):
                             "tcr_raw_propensity": tcr_raw_pooled,
                             "tcell_pmhc_supply": sup_pooled,
                         }
+                        if "__tcell_multimer_binding__" in pos_by_track:
+                            mm_p, _ = self._pool_registers(
+                                pos_by_track["__tcell_multimer_binding__"],
+                                spec.register_direction,
+                            )
+                            terms["tcell_multimer_binding"] = mm_p
+                        if "__tcell_functional_response__" in pos_by_track:
+                            fn_p, _ = self._pool_registers(
+                                pos_by_track["__tcell_functional_response__"],
+                                spec.register_direction,
+                            )
+                            terms["tcell_functional_response"] = fn_p
                         if fast_single_tcell:
                             positivity, _ = self._pool_registers(
                                 pos_by_track[selected_tcell.key], spec.register_direction
@@ -7820,7 +7876,13 @@ class Presto(nn.Module):
                 output.diagnostics["candidates"] = diagnostics
                 cand_assay_panels: dict[str, torch.Tensor] = {}
                 if row.endpoint == "tcell_response" and self.config.tcell_staged:
-                    tc_keys = ("tcell_recognition", "tcr_bulge_propensity", "tcell_pmhc_supply")
+                    tc_keys = (
+                        "tcell_recognition",
+                        "tcr_bulge_propensity",
+                        "tcell_pmhc_supply",
+                        "tcell_multimer_binding",
+                        "tcell_functional_response",
+                    )
                     for tc_key in tc_keys:
                         cand_vals = []
                         for diag in diagnostics:

@@ -1181,6 +1181,80 @@ ARM_PRESETS: dict[str, dict[str, Any]] = {
             "source_context_abundance for Morozov TAPBPR & TEIPP/abundance conditioning)"
         ),
     },
+    "W7A_w6c_hitlist2109_v2_mech": {
+        "seed": 42,
+        "unified_pocket_bilinear": False,
+        "unified_pocket_elution_grad_scale": 0.25,
+        "pmhc_biophysics_core": False,
+        "pmhc_biophysics_soft_coop": False,
+        "apc_expressive_asinh": True,
+        "apc_adaln_swiglu": True,
+        "continuous_length_encoder": True,
+        "exogenous_loading_bypass": True,
+        "composable_processing_pathways": True,
+        "source_context_abundance": True,
+        "tcell_bio_context": True,
+        "imgt_pocket_slot_scheme": "mhcseqs_union58",
+        "learning_rate": 6e-5,
+        "new_module_lr_scale": 4.0,
+        "ema_decay": 0.995,
+        "elution_neg_focal_gamma": 2.50,
+        "elution_listwise_weight": 0.08,
+        "elution_listwise_temp": 1.0,
+        "quant_pairwise_rank_weight": 0.25,
+        "quant_pairwise_min_diff": 0.50,
+        "quant_pairwise_same_assay": True,
+        "decoy_loss_weight": 0.50,
+        "decoy_weight_schedule": "cosine_decay",
+        "decoy_min_weight": 0.35,
+        "otf_extra": {
+            "empirical_length_range": True,
+            "empirical_min_count": 5,
+            "class1_long_fraction": 0.0,
+            "class1_parent_length_fraction": 0.35,
+            "class2_core_fraction": 0.0,
+            "class2_parent_length_fraction": 0.35,
+            "k_uniform_final": 4,
+            "k_hard": 0,
+            "k_hard_final": 2,
+            "hard_pool_size": 32,
+            "hard_negative_weight": 0.75,
+            "curriculum_start_frac": 0.40,
+        },
+        "loss_normalization": "famo",
+        "famo_options": {
+            "prior_weights": {"elution": 0.50, "affinity": 0.25, "stability": 0.15, "tcell": 0.10},
+            "lr": 0.10,
+            "gamma": 0.005,
+            "min_weight": 0.08,
+            "max_weight": 0.62,
+        },
+        "causal_cross_endpoint_negatives": {
+            "enable_quant_nonbinder": True,
+            "quant_min_nm": 20000.0,
+            "quant_elution_weight": 0.25,
+            "quant_tcell_weight": 0.20,
+            "enable_qual_nonbinder": False,
+            "enable_unstable_half_life": True,
+            "unstable_max_min": 5.0,
+            "unstable_elution_weight": 0.15,
+            "unstable_tcell_weight": 0.15,
+            "max_emitted_per_step": 96,
+            "schedule": "cosine_decay",
+            "min_weight_scale": 0.25,
+        },
+        "include_quant_apc": True,
+        "quant_apc_version": "v2",
+        "include_mechanistic_processing": True,
+        "quant_per_step": 20,
+        "quant_weight": 0.35,
+        "quant_rank_weight": 0.15,
+        "bio_prior_anchor_weight": 0.12,
+        "description": (
+            "Wave 7A: Full Wave 7 PR1+PR2+PR3 stack (W6C + Hitlist 2.109.0 20-dataset quant MS v2 "
+            "+ MAPP + Morozov/TEIPP mechanistic processing + delivery-gated T-cell bio context)"
+        ),
+    },
 }
 
 _REPO_EXCLUDES = (
@@ -1618,6 +1692,7 @@ def run_v50_phase12_suite(
             classes=("I", "II"),
             include_untyped_mhc=False,
             include_quant_apc=True,
+            include_mechanistic_processing=needs_mech_proc,
             population="hitlist281_v50_p12",
         )
     shared_indices: dict[bool, ObservationIndex] = {}
@@ -1668,6 +1743,7 @@ def run_v50_phase12_suite(
             exogenous_loading_bypass=bool(preset.get("exogenous_loading_bypass", False)),
             composable_processing_pathways=bool(preset.get("composable_processing_pathways", False)),
             source_context_abundance=bool(preset.get("source_context_abundance", False)),
+            tcell_bio_context=bool(preset.get("tcell_bio_context", False)),
             imgt_pocket_slot_scheme=str(preset.get("imgt_pocket_slot_scheme", "mhcseqs_union46")),
         )
         arm_lr = float(preset.get("learning_rate", lr))
@@ -1759,6 +1835,7 @@ def run_v50_phase12_suite(
             or bool(preset.get("exogenous_loading_bypass", False))
             or bool(preset.get("composable_processing_pathways", False))
             or bool(preset.get("source_context_abundance", False))
+            or bool(preset.get("tcell_bio_context", False))
             or str(preset.get("imgt_pocket_slot_scheme", "mhcseqs_union46")) != "mhcseqs_union46"
         )
         manifest_path = work_fit / "manifest.json"

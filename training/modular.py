@@ -2248,6 +2248,8 @@ def initialize_from_checkpoint(
     new_cpw = bool(new.get("composable_processing_pathways", False))
     old_sca = bool(old.get("source_context_abundance", False))
     new_sca = bool(new.get("source_context_abundance", False))
+    old_tbc = bool(old.get("tcell_bio_context", False))
+    new_tbc = bool(new.get("tcell_bio_context", False))
     interaction_expanded = (
         (old_im == "anchor_v2" and new_im == "anchor_v3")
         or (not old_gse and new_gse)
@@ -2294,6 +2296,7 @@ def initialize_from_checkpoint(
         or (not old_exo and new_exo)
         or (not old_cpw and new_cpw)
         or (not old_sca and new_sca)
+        or (not old_tbc and new_tbc)
     )
     if old_im != new_im and not (old_im == "anchor_v2" and new_im == "anchor_v3"):
         raise ValueError(f"unsupported interaction_mode migration: {old_im} -> {new_im}")
