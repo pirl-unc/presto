@@ -465,7 +465,10 @@ HTML_PAGE = r"""<!doctype html>
 </div>
 
 <div class="card" style="margin-bottom:18px;">
-  <h2>Arm &amp; SoTA Comparison Table</h2>
+  <h2>
+    <span>Arm &amp; SoTA Comparison Table (<span id="mode-label">% of Best-in-Class External SoTA</span>)</span>
+    <button id="mode-btn" onclick="togglePctMode()">Show Raw</button>
+  </h2>
   <div style="overflow-x:auto;"><table id="cmp-table"></table></div>
 </div>
 
@@ -476,6 +479,31 @@ HTML_PAGE = r"""<!doctype html>
 
 <script>
 const fmt = (v, d=4) => (v === null || v === undefined || Number.isNaN(v)) ? '—' : Number(v).toFixed(d);
+const BEST_EXT_SOTA = {
+  ppv99_i:  { val: 0.5162, tool: 'NetMHCpan 4.2' },
+  ppv99_ii: { val: 0.4333, tool: 'NetMHCIIpan 4.3' },
+  ppv999_i: { val: 0.2321, tool: 'MHCflurry 2.3' },
+  ppv999_ii:{ val: 0.2417, tool: 'NetMHCIIpan 4.3' },
+  ic50_i:   { val: 0.7794, tool: 'MHCflurry 2.3' },
+  ic50_ii:  { val: 0.7705, tool: 'NetMHCIIpan 4.3*' },
+  hl_rho:   { val: 0.5796, tool: 'Presto v4.10 C2' },
+};
+let showPct = true;
+function togglePctMode() {
+  showPct = !showPct;
+  document.getElementById('mode-label').textContent = showPct ? '% of Best-in-Class External SoTA' : 'Raw Metrics';
+  document.getElementById('mode-btn').textContent = showPct ? 'Show Raw' : 'Show % of SoTA';
+  refreshNow();
+}
+function fmtCell(v, key) {
+  if (v === null || v === undefined || Number.isNaN(v)) return '—';
+  const num = Number(v);
+  const ref = BEST_EXT_SOTA[key];
+  if (!showPct || !ref) return fmt(num, 4);
+  const pct = (100.0 * num) / ref.val;
+  const col = pct >= 100.0 ? '#4ade80' : (pct >= 92.0 ? '#facc15' : '#f87171');
+  return `<span title="Raw: ${num.toFixed(4)} vs ${ref.tool} (${ref.val.toFixed(4)})" style="color:${col};font-weight:600;">${pct.toFixed(1)}%</span>`;
+}
 
 function renderSVG(svgId, legId, seriesList, refs, opts={}) {
   const svg = document.getElementById(svgId);
@@ -597,14 +625,14 @@ async function refreshNow() {
       {y:0.5796, label:'v4.10 C2', color:'#94a3b8'},
     ], {ymin:0.35, ymax:0.65, ydec:3});
 
-    let rows = `<thead><tr><th>Arm / Baseline</th><th>Status</th><th>Step</th><th>1:99 I</th><th>1:99 II</th><th>1:999 I</th><th>1:999 II</th><th>IC50 I</th><th>IC50 II</th><th>HL I &rho;</th><th>BioPriors</th></tr></thead><tbody>`;
+    let rows = `<thead><tr><th>Arm / Baseline</th><th>Status</th><th>Step</th><th>1:99 I<br><span style="font-size:9px;color:#64748b">NetMHCpan 4.2</span></th><th>1:99 II<br><span style="font-size:9px;color:#64748b">NetMHCIIpan 4.3</span></th><th>1:999 I<br><span style="font-size:9px;color:#64748b">MHCflurry 2.3</span></th><th>1:999 II<br><span style="font-size:9px;color:#64748b">NetMHCIIpan 4.3</span></th><th>IC50 I<br><span style="font-size:9px;color:#64748b">MHCflurry 2.3</span></th><th>IC50 II<br><span style="font-size:9px;color:#64748b">NetMHCIIpan 4.3*</span></th><th>HL I &rho;<br><span style="font-size:9px;color:#64748b">v4.10 C2*</span></th><th>BioPriors</th></tr></thead><tbody>`;
     armEntries.forEach(([n, a]) => {
       const v = a.final || (a.val.length ? a.val[a.val.length - 1] : {});
       const stepNum = a.final ? 2000 : (a.latest_step ? a.latest_step.step : (v.step ?? '—'));
-      rows += `<tr><td><i class="dot" style="background:${a.color};margin-right:6px;"></i>${n}</td><td>${a.status}</td><td>${stepNum}</td><td>${fmt(v.ppv99_i)}</td><td>${fmt(v.ppv99_ii)}</td><td>${fmt(v.ppv999_i)}</td><td>${fmt(v.ppv999_ii)}</td><td>${fmt(v.ic50_i)}</td><td>${fmt(v.ic50_ii)}</td><td>${fmt(v.hl_rho)}</td><td>${v.bio_priors_pass ?? '—'}</td></tr>`;
+      rows += `<tr><td><i class="dot" style="background:${a.color};margin-right:6px;"></i>${n}</td><td>${a.status}</td><td>${stepNum}</td><td>${fmtCell(v.ppv99_i,'ppv99_i')}</td><td>${fmtCell(v.ppv99_ii,'ppv99_ii')}</td><td>${fmtCell(v.ppv999_i,'ppv999_i')}</td><td>${fmtCell(v.ppv999_ii,'ppv999_ii')}</td><td>${fmtCell(v.ic50_i,'ic50_i')}</td><td>${fmtCell(v.ic50_ii,'ic50_ii')}</td><td>${fmtCell(v.hl_rho,'hl_rho')}</td><td>${v.bio_priors_pass ?? '—'}</td></tr>`;
     });
     (data.sota || []).forEach(s => {
-      rows += `<tr class="sota"><td>${s.name}</td><td>REF</td><td>—</td><td>${fmt(s.ppv99_i)}</td><td>${fmt(s.ppv99_ii)}</td><td>${fmt(s.ppv999_i)}</td><td>${fmt(s.ppv999_ii)}</td><td>${fmt(s.ic50_i)}</td><td>${fmt(s.ic50_ii)}</td><td>${fmt(s.hl_rho)}</td><td>—</td></tr>`;
+      rows += `<tr class="sota"><td>${s.name}</td><td>REF</td><td>—</td><td>${fmtCell(s.ppv99_i,'ppv99_i')}</td><td>${fmtCell(s.ppv99_ii,'ppv99_ii')}</td><td>${fmtCell(s.ppv999_i,'ppv999_i')}</td><td>${fmtCell(s.ppv999_ii,'ppv999_ii')}</td><td>${fmtCell(s.ic50_i,'ic50_i')}</td><td>${fmtCell(s.ic50_ii,'ic50_ii')}</td><td>${fmtCell(s.hl_rho,'hl_rho')}</td><td>—</td></tr>`;
     });
     rows += '</tbody>';
     document.getElementById('cmp-table').innerHTML = rows;
