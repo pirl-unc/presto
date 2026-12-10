@@ -40,6 +40,8 @@ VOLUME_NAME = os.environ.get("PRESTO_MODAL_VOLUME", "presto-checkpoints")
 CORPUS_VOL_DIR = "2026-12-06_full-hitlist281-maxdata-parquet"
 KONFIXED_VOL_DIR = "2026-12-07_hitlist281-konfixed-binding"
 QUANT_APC_VOL_DIR = "2026-12-08_hitlist286-quant-apc-contrasts"
+QUANT_APC_V2_VOL_DIR = "2026-12-10_hitlist2109-quant-and-mech"
+VAL_PARQUET_VOL_DIR = "2026-12-10_canonical-val-parquet"
 V49_EXP_DIR = "2026-12-06_1435_antigravity_presto-v49-maxdata-bio-priors-topology"
 PPV_EXP_NAME = "2026-12-02_1010_antigravity_v44-ppv-percentile-rank-ms-benchmark"
 ORIG_PARENT_REL = (
@@ -1464,12 +1466,12 @@ def run_v50_phase12_suite(
         (f"{CORPUS_VOL_DIR}/human_thymic_index_v1.npz", None),
         (f"{PPV_EXP_NAME}/inputs/allele_catalog.json", None),
         (f"{PPV_EXP_NAME}/inputs/part_b_proteome_decoy_suite.json.gz", None),
-        (f"{ORIG_PARENT_REL}/validation-inputs/affinity-validation.jsonl", None),
-        (f"{ORIG_PARENT_REL}/validation-inputs/apc-validation.jsonl", None),
-        (f"{ORIG_PARENT_REL}/validation-inputs/expanded-validation.jsonl", None),
-        (f"{PROC_EXP}/inputs/rank-matched-validation.jsonl", None),
-        (f"{CORPUS_VOL_DIR}/val_extras/purified-half_life-validation.jsonl", None),
-        (f"{CORPUS_VOL_DIR}/val_extras/tcell-val.jsonl", None),
+        (f"{VAL_PARQUET_VOL_DIR}/affinity-validation.parquet", None),
+        (f"{VAL_PARQUET_VOL_DIR}/apc-validation.parquet", None),
+        (f"{VAL_PARQUET_VOL_DIR}/expanded-validation.parquet", None),
+        (f"{VAL_PARQUET_VOL_DIR}/rank-matched-validation.parquet", None),
+        (f"{VAL_PARQUET_VOL_DIR}/purified-half_life-validation.parquet", None),
+        (f"{VAL_PARQUET_VOL_DIR}/tcell-val.parquet", None),
     ]
     for fname, _, _, _ in CANONICAL_CORPUS_SHARDS:
         if "untyped" in fname:
@@ -1479,11 +1481,32 @@ def run_v50_phase12_suite(
         else:
             stage_jobs.append((f"{CORPUS_VOL_DIR}/{fname}", None))
     needs_quant_apc = any(bool(ARM_PRESETS[a].get("include_quant_apc")) for a in requested_arms)
+    needs_quant_v2 = any(
+        str(ARM_PRESETS[a].get("quant_apc_version", "v1")) == "v2" for a in requested_arms
+    )
+    needs_mech_proc = any(
+        bool(ARM_PRESETS[a].get("include_mechanistic_processing")) for a in requested_arms
+    )
     if needs_quant_apc:
+        if needs_quant_v2:
+            stage_jobs.append(
+                (
+                    f"{QUANT_APC_V2_VOL_DIR}/quantitative_apc_contrasts_v2.parquet",
+                    f"{CORPUS_VOL_DIR}/quantitative_apc_contrasts_v2.parquet",
+                )
+            )
+        else:
+            stage_jobs.append(
+                (
+                    f"{QUANT_APC_VOL_DIR}/quantitative_apc_contrasts_v1.parquet",
+                    f"{CORPUS_VOL_DIR}/quantitative_apc_contrasts_v1.parquet",
+                )
+            )
+    if needs_mech_proc:
         stage_jobs.append(
             (
-                f"{QUANT_APC_VOL_DIR}/quantitative_apc_contrasts_v1.parquet",
-                f"{CORPUS_VOL_DIR}/quantitative_apc_contrasts_v1.parquet",
+                f"{QUANT_APC_V2_VOL_DIR}/mechanistic_processing_v1.parquet",
+                f"{CORPUS_VOL_DIR}/mechanistic_processing_v1.parquet",
             )
         )
 
@@ -1539,13 +1562,12 @@ def run_v50_phase12_suite(
                     flush=True,
                 )
 
-    def _load_jsonl(p: Path) -> list[dict]:
-        return [
-            json.loads(line)
-            for line in p.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
+    from presto.data.modular_sources import load_observations_file as _load_obs_file
 
+    def _load_obs_dicts(p: Path) -> list[dict]:
+        return [o.to_dict() for o in _load_obs_file(p)]
+
+    val_pq_dir = stage / VAL_PARQUET_VOL_DIR
     cat_raw = json.loads(
         (stage / PPV_EXP_NAME / "inputs/allele_catalog.json").read_text(encoding="utf-8")
     )
@@ -1553,15 +1575,13 @@ def run_v50_phase12_suite(
         stage / PPV_EXP_NAME / "inputs/part_b_proteome_decoy_suite.json.gz", "rt", encoding="utf-8"
     ) as gz_f:
         part_b = json.load(gz_f)
-    aff_raw = _load_jsonl(stage / ORIG_PARENT_REL / "validation-inputs/affinity-validation.jsonl")
-    hl_raw = _load_jsonl(corpus_local_dir / "val_extras/purified-half_life-validation.jsonl")
-    tc_raw = _load_jsonl(corpus_local_dir / "val_extras/tcell-val.jsonl")
+    aff_raw = _load_obs_dicts(val_pq_dir / "affinity-validation.parquet")
+    hl_raw = _load_obs_dicts(val_pq_dir / "purified-half_life-validation.parquet")
+    tc_raw = _load_obs_dicts(val_pq_dir / "tcell-val.parquet")
     cohort_raw = {
-        "apc": _load_jsonl(stage / ORIG_PARENT_REL / "validation-inputs/apc-validation.jsonl"),
-        "expanded": _load_jsonl(
-            stage / ORIG_PARENT_REL / "validation-inputs/expanded-validation.jsonl"
-        ),
-        "rank-matched": _load_jsonl(stage / PROC_EXP / "inputs/rank-matched-validation.jsonl"),
+        "apc": _load_obs_dicts(val_pq_dir / "apc-validation.parquet"),
+        "expanded": _load_obs_dicts(val_pq_dir / "expanded-validation.parquet"),
+        "rank-matched": _load_obs_dicts(val_pq_dir / "rank-matched-validation.parquet"),
     }
 
     mhc_map: dict[str, dict[str, MHCInput]] = {"I": {}, "II": {}}
@@ -2003,6 +2023,15 @@ def run_v50_phase12_suite(
                         if len(det_idxs) >= 5:
                             aff_metrics[f"ic50_cls{cls_k}_{det_k}"] = _aff_entry(det_idxs)
                 metrics["affinity"] = aff_metrics
+                from presto.training.isolated_assay_eval import (
+                    compute_isolated_affinity_metrics,
+                    compute_isolated_half_life_metrics,
+                    compute_isolated_tcell_metrics,
+                )
+
+                metrics["isolated_affinity"] = compute_isolated_affinity_metrics(
+                    aff_obs_cached, aff_pred_log10
+                )
 
                 # 2. Held-out Half-Life (pure Class I + clean non-1014192/194 slice + Class II + legacy pooled)
                 hl_pred_log10 = _score_quant(hl_obs_cached)
@@ -2045,6 +2074,9 @@ def run_v50_phase12_suite(
                     metrics["half_life_clsII"] = _hl_summary(hl_c2_idxs)
                 if len(hl_all_idxs) >= 5:
                     metrics["half_life_pooled_all"] = _hl_summary(hl_all_idxs)
+                metrics["isolated_half_life"] = compute_isolated_half_life_metrics(
+                    hl_obs_cached, hl_pred_log10
+                )
 
                 # 3. Presentation Cohorts (APC, Expanded, Rank-Matched)
                 cohort_metrics: dict[str, Any] = {}
@@ -2155,7 +2187,12 @@ def run_v50_phase12_suite(
                                     n_fb += 1
                     if collect_arrays:
                         arrays["tcell_scores"] = tc_arr
-                    tc_metrics: dict[str, Any] = {"n_unknown_track_fallback": n_fb}
+                    tc_metrics: dict[str, Any] = {
+                        "n_unknown_track_fallback": n_fb,
+                        "isolated_by_family": compute_isolated_tcell_metrics(
+                            tc_obs_cached, tc_arr[:, 0], tc_arr[:, 1]
+                        ),
+                    }
                     for cls_k in ("I", "II"):
                         idxs = [
                             i
