@@ -267,6 +267,9 @@ class OnTheFlyElutionDecoySampler:
         class2_parent_length_fraction: float = 0.0,
         hard_pool_size: int = 0,
         k_hard: int = 0,
+        k_uniform_final: int | None = None,
+        k_hard_final: int | None = None,
+        curriculum_start_frac: float = 0.40,
         hard_negative_weight: float = 1.0,
         decoy_loss_weight: float = 1.0,
         decoy_weight_schedule: str = "constant",
@@ -279,8 +282,15 @@ class OnTheFlyElutionDecoySampler:
             raise ValueError("k_uniform, k_same_protein, and k_hard must be >= 0 with positive sum")
         if hard_pool_size < 0 or k_hard < 0:
             raise ValueError("hard_pool_size and k_hard must be >= 0")
-        if k_hard > 0 and hard_pool_size < k_hard:
-            raise ValueError("hard_pool_size must be >= k_hard when k_hard > 0")
+        if k_uniform_final is not None and int(k_uniform_final) < 0:
+            raise ValueError("k_uniform_final must be >= 0")
+        if k_hard_final is not None and int(k_hard_final) < 0:
+            raise ValueError("k_hard_final must be >= 0")
+        if not (0.0 <= float(curriculum_start_frac) < 1.0):
+            raise ValueError("curriculum_start_frac must be in [0, 1)")
+        max_k_hard = max(int(k_hard), int(k_hard_final) if k_hard_final is not None else 0)
+        if max_k_hard > 0 and hard_pool_size < max_k_hard:
+            raise ValueError("hard_pool_size must be >= max(k_hard, k_hard_final)")
         if float(hard_negative_weight) <= 0.0:
             raise ValueError("hard_negative_weight must be positive")
         if float(decoy_loss_weight) <= 0.0:
@@ -309,6 +319,9 @@ class OnTheFlyElutionDecoySampler:
         self.k_same_protein = int(k_same_protein)
         self.hard_pool_size = int(hard_pool_size)
         self.k_hard = int(k_hard)
+        self.k_uniform_final = int(k_uniform_final) if k_uniform_final is not None else None
+        self.k_hard_final = int(k_hard_final) if k_hard_final is not None else None
+        self.curriculum_start_frac = float(curriculum_start_frac)
         self.hard_negative_weight = float(hard_negative_weight)
         self.decoy_loss_weight = float(decoy_loss_weight)
         self.decoy_weight_schedule = str(decoy_weight_schedule)
@@ -518,6 +531,32 @@ class OnTheFlyElutionDecoySampler:
             1.0 + math.cos(math.pi * progress)
         )
 
+    def effective_counts(
+        self, *, step: int | None = None, total_steps: int | None = None
+    ) -> tuple[int, int]:
+        """Return scheduled ``(k_uniform, k_hard)`` for real-data decoy curriculum."""
+        ku = self.k_uniform
+        kh = self.k_hard
+        if (
+            (self.k_uniform_final is None and self.k_hard_final is None)
+            or step is None
+            or not total_steps
+            or total_steps <= 0
+        ):
+            return ku, kh
+        progress = min(1.0, max(0.0, float(step) / float(total_steps)))
+        start = self.curriculum_start_frac
+        if progress <= start:
+            return ku, kh
+        alpha = min(1.0, max(0.0, (progress - start) / max(1e-6, 1.0 - start)))
+        if self.k_uniform_final is not None:
+            ku = max(0, round(self.k_uniform + alpha * (self.k_uniform_final - self.k_uniform)))
+        if self.k_hard_final is not None:
+            kh = max(0, round(self.k_hard + alpha * (self.k_hard_final - self.k_hard)))
+        if ku + self.k_same_protein + kh <= 0:
+            ku = 1
+        return ku, kh
+
     def augment_batch(
         self,
         rows: Sequence[Observation],
@@ -528,6 +567,7 @@ class OnTheFlyElutionDecoySampler:
     ) -> list[Observation]:
         out: list[Observation] = list(rows)
         decoy_w = self.effective_decoy_weight(step=step, total_steps=total_steps)
+        eff_k_uniform, _ = self.effective_counts(step=step, total_steps=total_steps)
         for row in rows:
             if not self._row_needs_decoys(row):
                 continue
@@ -570,7 +610,7 @@ class OnTheFlyElutionDecoySampler:
 
             # 2. Proteome decoys (8-15 Class I; Class II splits across core 13-19, parent-length,
             #    and broad uniform 11-30 when configured) + same-protein fallback count.
-            n_unif_needed = self.k_uniform + (self.k_same_protein - n_same_done)
+            n_unif_needed = eff_k_uniform + (self.k_same_protein - n_same_done)
             p_len = len(row.peptide)
             for _ in range(n_unif_needed):
                 sample_lengths = lengths
@@ -617,14 +657,20 @@ class OnTheFlyElutionDecoySampler:
         return out
 
     def sample_hard_candidates(
-        self, rows: Sequence[Observation], rng: random.Random
+        self,
+        rows: Sequence[Observation],
+        rng: random.Random,
+        *,
+        step: int | None = None,
+        total_steps: int | None = None,
     ) -> list[tuple[str, list[Observation]]]:
         """Sample CPU candidate proteome decoys per positive for online hard-negative mining.
 
         Only mines for typed ``elution_observation`` positives (not allele-less or untyped MS).
         Returns ``[(mhc_class, candidates), ...]`` without incrementing selected decoy counts.
         """
-        if self.k_hard <= 0 or self.hard_pool_size <= 0:
+        _, eff_k_hard = self.effective_counts(step=step, total_steps=total_steps)
+        if eff_k_hard <= 0 or self.hard_pool_size <= 0:
             return []
         groups: list[tuple[str, list[Observation]]] = []
         for row in rows:
@@ -690,12 +736,14 @@ class OnTheFlyElutionDecoySampler:
         *,
         amp_bfloat16: bool = False,
         chunk_size: int = 512,
+        k_hard_override: int | None = None,
     ) -> tuple[list[Observation], dict[str, float]]:
         """Score candidate pools under ``torch.no_grad()`` and pick top-``k_hard`` per positive."""
         import contextlib
         import torch
 
-        if not candidate_groups or self.k_hard <= 0:
+        eff_k_hard = self.k_hard if k_hard_override is None else int(k_hard_override)
+        if not candidate_groups or eff_k_hard <= 0:
             return [], {}
         flat_cands: list[Observation] = []
         spans: list[tuple[str, int, int]] = []
@@ -721,8 +769,20 @@ class OnTheFlyElutionDecoySampler:
             with torch.no_grad(), amp_ctx:
                 step_cs = max(1, int(chunk_size))
                 for i in range(0, len(flat_cands), step_cs):
-                    preds = model(flat_cands[i : i + step_cs])
-                    for pr in preds:
+                    chunk = flat_cands[i : i + step_cs]
+                    preds = model(chunk)
+                    aux = getattr(model, "_last_fast_elution_aux", None)
+                    aux_pres = aux.get("elution_presentation") if aux is not None else None
+                    aux_slot = aux.get("row_id_to_slot") if aux is not None else None
+                    aux_pres_cpu = (
+                        aux_pres.detach().float().cpu().tolist() if aux_pres is not None else None
+                    )
+                    for row_c, pr in zip(chunk, preds, strict=True):
+                        if aux_pres_cpu is not None and aux_slot is not None:
+                            sl = aux_slot.get(id(row_c))
+                            if sl is not None:
+                                scores.append(float(aux_pres_cpu[sl]))
+                                continue
                         v = pr.components.get("elution_presentation", pr.value)
                         scores.append(float(v.detach().item()))
         finally:
@@ -735,7 +795,7 @@ class OnTheFlyElutionDecoySampler:
         for mhc_class, st, en in spans:
             idxs = list(range(st, en))
             idxs.sort(key=lambda idx: scores[idx], reverse=True)
-            chosen = idxs[: self.k_hard]
+            chosen = idxs[:eff_k_hard]
             for idx in chosen:
                 selected.append(flat_cands[idx])
                 sel_scores.append(scores[idx])

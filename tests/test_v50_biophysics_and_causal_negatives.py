@@ -1615,3 +1615,259 @@ def test_wave4_continuous_length_union58_and_empirical_otf_lengths(tmp_path):
         parent_cfg,
         ["endpoint", "mhc_class"],
     )
+
+
+def test_wave5_listwise_infonce_quant_ranking_curriculum_and_ifng_anchor(tmp_path):
+    """Verify Wave 5 metric-aligned ranking losses, decoy curriculum, IFNG fix & telemetry."""
+    import random
+
+    from presto.data.modular import Observation, TargetScale
+    from presto.models.defaults import default_model_config
+    from presto.models.presto import Presto, PrestoConfig
+    from presto.training.apc_contrasts import biological_prior_anchor_loss
+    from presto.training.famo import FAMOBalancer
+    from presto.training.modular import train_step
+    from presto.training.modular_controls import (
+        elution_listwise_loss,
+        quant_allele_pairwise_ranking_loss,
+        validate_controls,
+    )
+    from presto.training.on_the_fly_decoys import OnTheFlyElutionDecoySampler
+
+    torch.manual_seed(505)
+    mhc_i = _sample_mhc("I")
+    mhc_ii = _sample_mhc("II")
+
+    cfg_d = default_model_config(
+        d_model=32,
+        n_layers=1,
+        n_heads=4,
+        d_ff=64,
+        dropout=0.0,
+        assay_head_mode="monotone_calibrated",
+        groove_topology_embedding=True,
+        apc_expressive_asinh=True,
+        apc_adaln_swiglu=True,
+        continuous_length_encoder=True,
+        exogenous_loading_bypass=True,
+        imgt_pocket_slot_scheme="mhcseqs_union58",
+    )
+    cfg_d["interventions"] = [
+        "knockout:TAP1",
+        "knockout:TAP2",
+        "knockout:B2M",
+        "knockout:CIITA",
+        "knockout:HLA-DM",
+    ]
+    cfg_d["cytokines"] = ["IFNG"]
+    cfg = PrestoConfig.from_dict(cfg_d)
+    model = Presto(cfg)
+
+    # 1. Decoy curriculum: k_uniform 10->4, k_hard 0->2 starting at 40%
+    sampler = OnTheFlyElutionDecoySampler(
+        proteins_by_id={
+            "P1": "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY",
+            "P2": "MNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKL",
+        },
+        k_uniform=10,
+        k_same_protein=2,
+        k_hard=0,
+        k_uniform_final=4,
+        k_hard_final=2,
+        hard_pool_size=8,
+        curriculum_start_frac=0.40,
+        apply_to_all_elution_positives=True,
+    )
+    assert sampler.effective_counts(step=0, total_steps=1000) == (10, 0)
+    assert sampler.effective_counts(step=400, total_steps=1000) == (10, 0)
+    assert sampler.effective_counts(step=700, total_steps=1000) == (7, 1)
+    assert sampler.effective_counts(step=1000, total_steps=1000) == (4, 2)
+
+    elut_pos = [
+        Observation(
+            "e_pos_1",
+            "ms",
+            "elution_observation",
+            "NLVPMVATV",
+            (mhc_i,),
+            value=1.0,
+            unit="binary",
+            split="train",
+            provenance={"source_protein": "P1"},
+        ),
+        Observation(
+            "e_pos_2",
+            "ms",
+            "elution_observation",
+            "PKYVKQNTLKLAT",
+            (mhc_ii,),
+            value=1.0,
+            unit="binary",
+            split="train",
+            provenance={"source_protein": "P2"},
+        ),
+    ]
+    rng = random.Random(17)
+    early_rows = sampler.augment_batch(elut_pos, rng, step=100, total_steps=1000)
+    assert len(early_rows) == 2 + 2 * (10 + 2)
+    assert sampler.sample_hard_candidates(elut_pos, rng, step=100, total_steps=1000) == []
+
+    late_rows = sampler.augment_batch(elut_pos, rng, step=1000, total_steps=1000)
+    assert len(late_rows) == 2 + 2 * (4 + 2)
+    hard_cands = sampler.sample_hard_candidates(elut_pos, rng, step=1000, total_steps=1000)
+    assert len(hard_cands) == 2
+    hard_sel, hnm_stats = sampler.select_hard_decoys(model, hard_cands, k_hard_override=2)
+    assert len(hard_sel) == 4
+    assert hnm_stats["hnm_selected_count"] == 4.0
+    assert hnm_stats["hnm_selected_mean"] >= hnm_stats["hnm_pool_mean"] - 1e-6
+
+    # 2. In-bag listwise InfoNCE uses biological elution_presentation & is shift-invariant
+    model.train()
+    model._fast_train_diagnostics = True
+    batch_elut = late_rows + hard_sel
+    outs_elut = model(batch_elut)
+    aux = getattr(model, "_last_fast_elution_aux", None)
+    assert aux is not None and "elution_presentation" in aux and "row_id_to_slot" in aux
+    lw_loss, lw_bags = elution_listwise_loss(batch_elut, outs_elut, fast_elut_aux=aux)
+    assert lw_loss is not None and lw_bags == 2 and float(lw_loss.detach()) > 0.0
+    # Shift invariance: adding +5.0 to all presentation logits leaves InfoNCE identical
+    aux_shifted = {**aux, "elution_presentation": aux["elution_presentation"] + 5.0}
+    lw_shifted, _ = elution_listwise_loss(batch_elut, outs_elut, fast_elut_aux=aux_shifted)
+    assert float(lw_shifted.detach()) == pytest.approx(float(lw_loss.detach()), abs=1e-5)
+    # Must NOT backprop into ms_response head
+    model.zero_grad()
+    lw_loss.backward()
+    if hasattr(model, "ms_head"):
+        for p in model.ms_head.parameters():
+            assert p.grad is None or float(p.grad.abs().max()) == 0.0
+
+    # 3. Within-allele pairwise ranking loss across studies (exact + censored IC50 + half_life)
+    quant_rows = [
+        Observation(
+            "ic_strong",
+            "iedb",
+            "ic50",
+            "NLVPMVATV",
+            (mhc_i,),
+            value=10.0,
+            qualifier="=",
+            unit="nM",
+            split="train",
+            provenance={"study_id": "S1"},
+        ),
+        Observation(
+            "ic_weak",
+            "iedb",
+            "ic50",
+            "GGGGGGGGG",
+            (mhc_i,),
+            value=5000.0,
+            qualifier=">",
+            unit="nM",
+            split="train",
+            provenance={"study_id": "S2"},
+        ),
+        Observation(
+            "hl_short",
+            "iedb",
+            "half_life",
+            "AAAAAAAAA",
+            (mhc_i,),
+            value=2.0,
+            qualifier="=",
+            unit="min",
+            split="train",
+        ),
+        Observation(
+            "hl_long",
+            "iedb",
+            "half_life",
+            "GILGFVFTL",
+            (mhc_i,),
+            value=600.0,
+            qualifier="=",
+            unit="min",
+            split="train",
+        ),
+    ]
+    model._fast_train_diagnostics = False
+    q_outs = model(quant_rows)
+    qr_loss, qr_pairs = quant_allele_pairwise_ranking_loss(quant_rows, q_outs, min_diff=0.5)
+    assert qr_loss is not None and qr_pairs == 2 and float(qr_loss.detach()) > 0.0
+
+    # 4. IFNG anchor fix: unfreezes elution_shared APC params + apm_state, keeps trunk frozen
+    model.zero_grad()
+    bio_l, bio_parts = biological_prior_anchor_loss(model, elut_pos)
+    assert bio_l is not None and "bio_prior_anchor" in bio_parts
+    bio_l.backward()
+    assert model.elution_shared.yield_theta.grad is not None
+    assert float(model.elution_shared.yield_theta.grad.abs().sum()) > 0.0
+    for name, p in model.named_parameters():
+        if name.startswith("encoder.") or name.startswith("direct_pocket_bilinear."):
+            assert p.grad is None, f"non-APC param {name} leaked gradient in bio_prior_anchor_loss"
+
+    # 5. End-to-end train_step with FAMO + Wave 5 losses + unweighted raw_fam_* telemetry
+    scales = {
+        "ic50": TargetScale(0.0, 1.0, 2),
+        "half_life": TargetScale(0.0, 1.0, 2),
+    }
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    famo = FAMOBalancer()
+    step_out = train_step(
+        model,
+        opt,
+        batch_elut + quant_rows,
+        scales,
+        normalization="famo",
+        famo_balancer=famo,
+        elution_listwise_weight=0.30,
+        elution_listwise_temp=1.0,
+        quant_pairwise_rank_weight=0.25,
+        quant_pairwise_min_diff=0.50,
+        bio_prior_anchor_weight=0.05,
+        track_coverage=False,
+    )
+    lp = step_out["loss_parts"]
+    assert lp["elution_listwise_bags"] == 2
+    assert lp["elution_listwise_loss"] > 0.0
+    assert lp["quant_pairwise_rank_pairs"] == 2
+    assert lp["quant_pairwise_rank_loss"] > 0.0
+    for fam_k in ("raw_fam_elution", "raw_fam_affinity", "raw_fam_stability"):
+        assert fam_k in lp and lp[fam_k] >= 0.0
+
+    # 6. validate_controls accepts Wave 5 options and rejects invalid hard_pool_size < k_hard_final
+    validate_controls(
+        {
+            "elution_listwise_weight": 0.30,
+            "elution_listwise_temp": 1.0,
+            "quant_pairwise_rank_weight": 0.25,
+            "quant_pairwise_min_diff": 0.50,
+            "on_the_fly_elution_decoys": {
+                "proteome_parquet": str(tmp_path / "p.parquet"),
+                "k_uniform": 10,
+                "k_same_protein": 2,
+                "k_hard": 0,
+                "k_uniform_final": 4,
+                "k_hard_final": 2,
+                "hard_pool_size": 32,
+                "curriculum_start_frac": 0.40,
+            },
+        },
+        cfg,
+        ["endpoint", "mhc_class"],
+    )
+    with pytest.raises(ValueError, match="hard_pool_size"):
+        validate_controls(
+            {
+                "on_the_fly_elution_decoys": {
+                    "proteome_parquet": str(tmp_path / "p.parquet"),
+                    "k_uniform": 10,
+                    "k_same_protein": 2,
+                    "k_hard": 0,
+                    "k_hard_final": 2,
+                    "hard_pool_size": 1,
+                }
+            },
+            cfg,
+            ["endpoint", "mhc_class"],
+        )

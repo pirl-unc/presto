@@ -29,7 +29,13 @@ from .apc_contrasts import (
     biological_prior_anchor_loss,
     flatten_apc_contrast_rows,
 )
-from .modular_controls import ranking_loss, state_contrast_loss, tcell_ranking_loss
+from .modular_controls import (
+    elution_listwise_loss,
+    quant_allele_pairwise_ranking_loss,
+    ranking_loss,
+    state_contrast_loss,
+    tcell_ranking_loss,
+)
 from .processing_pairs import pair_loss, validate_pair
 from ..models.imgt_groove import (
     NUM_LEGACY_POCKET_SLOTS,
@@ -159,8 +165,31 @@ def _reduce_grouped_losses(
     endpoint_weights: dict[str, float] | None = None,
     famo_balancer: Any = None,
     famo_family_losses_out: dict[str, float] | None = None,
+    raw_family_losses_out: dict[str, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Vectorized reduction of per-observation losses for obs_mean/per_endpoint/famo."""
+    if raw_family_losses_out is not None and all_keys:
+        from .famo import endpoint_family
+
+        with torch.no_grad():
+            raw_obs = (
+                all_losses.detach().float() / all_weights.detach().float().clamp_min(1e-6)
+                if all_weights is not None
+                else all_losses.detach().float()
+            )
+            rf_keys = [endpoint_family(k) for k in all_keys]
+            rf_uniq = list(dict.fromkeys(rf_keys))
+            rf_map = {f: i for i, f in enumerate(rf_uniq)}
+            rf_idx = torch.tensor(
+                [rf_map[f] for f in rf_keys], dtype=torch.long, device=raw_obs.device
+            )
+            rf_sums = torch.zeros(len(rf_uniq), dtype=raw_obs.dtype, device=raw_obs.device)
+            rf_cnts = torch.zeros(len(rf_uniq), dtype=raw_obs.dtype, device=raw_obs.device)
+            rf_sums.scatter_add_(0, rf_idx, raw_obs)
+            rf_cnts.scatter_add_(0, rf_idx, torch.ones_like(raw_obs))
+            rf_means = rf_sums / rf_cnts.clamp_min(1.0)
+            for rf_i, rf_name in enumerate(rf_uniq):
+                raw_family_losses_out[rf_name] = rf_means[rf_i]
     if normalization == "observation_mean":
         if all_weights is not None:
             return all_losses.sum() / all_weights.sum().clamp_min(1.0)
@@ -226,6 +255,7 @@ def batch_loss(
     endpoint_weights: dict[str, float] | None = None,
     famo_balancer: Any = None,
     famo_family_losses_out: dict[str, float] | None = None,
+    raw_family_losses_out: dict[str, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, dict[str, int]]:
     """Mean loss per observation, per_endpoint weighted mean, or FAMO family-balanced mean."""
     if len(rows) != len(outputs):
@@ -414,6 +444,7 @@ def batch_loss(
             endpoint_weights=endpoint_weights,
             famo_balancer=famo_balancer,
             famo_family_losses_out=famo_family_losses_out,
+            raw_family_losses_out=raw_family_losses_out,
         )
     else:
         losses, keys = [], []
@@ -451,6 +482,7 @@ def batch_loss(
             endpoint_weights=endpoint_weights,
             famo_balancer=famo_balancer,
             famo_family_losses_out=famo_family_losses_out,
+            raw_family_losses_out=raw_family_losses_out,
         )
     if (
         getattr(model.config, "assay_head_mode", "nonlinear") == "monotone_calibrated"
@@ -511,6 +543,10 @@ def train_step(
     allele_diff_weight: float = 0.0,
     allele_diff_beta: float = 0.5,
     tcell_ranking_weight: float = 0.0,
+    elution_listwise_weight: float = 0.0,
+    elution_listwise_temp: float = 1.0,
+    quant_pairwise_rank_weight: float = 0.0,
+    quant_pairwise_min_diff: float = 0.5,
     grad_clip_norm: float | None = None,
     amp_bfloat16: bool = False,
     elution_pmhc_residual_l2_weight: float = 0.0,
@@ -665,6 +701,8 @@ def train_step(
         and n_main > 1
         and normalization == "observation_mean"
         and ranking is None
+        and elution_listwise_weight == 0.0
+        and quant_pairwise_rank_weight == 0.0
         and state_contrast is None
         and processing_bulk_decorr_weight == 0
     ):
@@ -699,6 +737,8 @@ def train_step(
         delta_l2_accum = torch.zeros((), device=model.device, dtype=torch.float32)
         tcr_l2_accum = torch.zeros((), device=model.device, dtype=torch.float32)
         tb_l2_accum = torch.zeros((), device=model.device, dtype=torch.float32)
+        raw_fam_accum: dict[str, torch.Tensor] = {}
+        raw_fam_w: dict[str, float] = {}
         saw_res_l2 = saw_ms_l2 = saw_delta_l2 = saw_tcr_l2 = saw_tb_l2 = False
         has_grad = False
         is_cuda_step = model.device.type == "cuda"
@@ -721,6 +761,7 @@ def train_step(
                     w_tc = float(ch_tc_n) / float(total_tcell_count)
                     with amp_ctx:
                         ch_out = model(ch_eff)
+                    ch_raw_fam: dict[str, torch.Tensor] = {}
                     ch_primary, ch_counts = batch_loss(
                         model,
                         ch_orig,
@@ -728,7 +769,15 @@ def train_step(
                         scales,
                         normalization=normalization,
                         endpoint_weights=endpoint_weights,
+                        raw_family_losses_out=ch_raw_fam,
                     )
+                    for _rf_k, _rf_v in ch_raw_fam.items():
+                        raw_fam_accum[_rf_k] = (
+                            raw_fam_accum[_rf_k] + w_k * _rf_v
+                            if _rf_k in raw_fam_accum
+                            else w_k * _rf_v
+                        )
+                        raw_fam_w[_rf_k] = raw_fam_w.get(_rf_k, 0.0) + w_k
                     counts_counter.update(ch_counts)
                     weighted_ch = w_k * ch_primary.float()
                     primary_accum = primary_accum + w_k * ch_primary.detach().float()
@@ -1036,6 +1085,9 @@ def train_step(
         counts = dict(counts_counter)
         loss = loss_accum
         _record_part("primary", primary_accum)
+        for _rf_k, _rf_v in raw_fam_accum.items():
+            if raw_fam_w.get(_rf_k, 0.0) > 0.0:
+                _record_part(f"raw_fam_{_rf_k}", _rf_v / raw_fam_w[_rf_k])
         loss_parts["micro_batches"] = len(eff_chunks)
         if saw_res_l2:
             _record_part("pmhc_residual_l2", res_l2_accum)
@@ -1075,6 +1127,7 @@ def train_step(
         id_outputs = all_outputs[cur : cur + n_id]
 
         famo_fam_losses: dict[str, float] = {}
+        raw_fam_losses: dict[str, torch.Tensor] = {}
         loss, counts = batch_loss(
             model,
             rows,
@@ -1084,12 +1137,37 @@ def train_step(
             endpoint_weights=endpoint_weights,
             famo_balancer=famo_balancer,
             famo_family_losses_out=famo_fam_losses if normalization == "famo" else None,
+            raw_family_losses_out=raw_fam_losses,
         )
+        for _rf_k, _rf_v in raw_fam_losses.items():
+            _record_part(f"raw_fam_{_rf_k}", _rf_v)
         if normalization == "famo" and famo_balancer is not None and famo_fam_losses:
             famo_w_after = famo_balancer.update(famo_fam_losses)
             for _fk, _fw in famo_w_after.items():
                 loss_parts[f"famo_w_{_fk}"] = round(float(_fw), 4)
         _record_part("primary", loss)
+        fast_elut_aux_pre = getattr(model, "_last_fast_elution_aux", None)
+        if elution_listwise_weight > 0:
+            elut_lw, elut_bags = elution_listwise_loss(
+                rows,
+                outputs,
+                temperature=elution_listwise_temp,
+                fast_elut_aux=fast_elut_aux_pre,
+            )
+            if elut_lw is not None:
+                loss = loss + float(elution_listwise_weight) * elut_lw.float()
+                _record_part("elution_listwise_loss", elut_lw)
+            loss_parts["elution_listwise_bags"] = elut_bags
+        if quant_pairwise_rank_weight > 0:
+            q_rank, q_pairs = quant_allele_pairwise_ranking_loss(
+                rows,
+                outputs,
+                min_diff=quant_pairwise_min_diff,
+            )
+            if q_rank is not None:
+                loss = loss + float(quant_pairwise_rank_weight) * q_rank.float()
+                _record_part("quant_pairwise_rank_loss", q_rank)
+            loss_parts["quant_pairwise_rank_pairs"] = q_pairs
         if processing_pairs:
             paired_loss = pair_loss(
                 pair_outputs,

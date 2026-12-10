@@ -1204,6 +1204,31 @@ def biological_prior_anchor_loss(
         return None, {}
 
     apc_params = {id(p) for p in model.apm_state.parameters()}
+    elut_shared = getattr(model, "elution_shared", None)
+    if elut_shared is not None:
+        # Also unfreeze pure APC-pathway parameters in SharedProcessingModule (all
+        # multiplied by zero-at-WT apc_vec, so neutral-context predictions stay frozen)
+        # so IFNG / cytokine yield & AdaLN-SwiGLU perturbations stay anchored.
+        for attr in (
+            "apc_encoder",
+            "apc_film",
+            "register_apc_film",
+            "yield_theta",
+            "pmhc_apc_proj",
+            "pmhc_swiglu_gate",
+            "pmhc_swiglu_up",
+            "pmhc_swiglu_down",
+            "pmhc_adaln_alpha",
+            "groove_apc_proj",
+            "edit_apc",
+            "hla_locus_gain",
+            "state_film",
+        ):
+            sub = getattr(elut_shared, attr, None)
+            if isinstance(sub, torch.nn.Parameter):
+                apc_params.add(id(sub))
+            elif isinstance(sub, torch.nn.Module):
+                apc_params.update(id(p) for p in sub.parameters())
     saved_req_grad: list[tuple[torch.nn.Parameter, bool]] = []
     prev_fast = getattr(model, "_fast_train_diagnostics", False)
     try:

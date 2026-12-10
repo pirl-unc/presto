@@ -781,6 +781,198 @@ ARM_PRESETS: dict[str, dict[str, Any]] = {
             "ERAP/TAP TEIPP/exogenous biology, empirical OTF lengths, mhcseqs_union58)"
         ),
     },
+    "W5A_w4b_infonce_rank": {
+        "seed": 42,
+        "unified_pocket_bilinear": False,
+        "unified_pocket_elution_grad_scale": 0.25,
+        "pmhc_biophysics_core": False,
+        "pmhc_biophysics_soft_coop": False,
+        "apc_expressive_asinh": True,
+        "apc_adaln_swiglu": True,
+        "continuous_length_encoder": True,
+        "exogenous_loading_bypass": True,
+        "imgt_pocket_slot_scheme": "mhcseqs_union58",
+        "learning_rate": 6e-5,
+        "new_module_lr_scale": 4.0,
+        "ema_decay": 0.995,
+        "elution_neg_focal_gamma": 2.50,
+        "elution_listwise_weight": 0.30,
+        "elution_listwise_temp": 1.0,
+        "quant_pairwise_rank_weight": 0.25,
+        "quant_pairwise_min_diff": 0.50,
+        "decoy_loss_weight": 0.50,
+        "decoy_weight_schedule": "cosine_decay",
+        "decoy_min_weight": 0.35,
+        "otf_extra": {
+            "empirical_length_range": True,
+            "empirical_min_count": 5,
+            "class1_long_fraction": 0.0,
+            "class1_parent_length_fraction": 0.35,
+            "class2_core_fraction": 0.0,
+            "class2_parent_length_fraction": 0.35,
+        },
+        "loss_normalization": "famo",
+        "famo_options": {
+            "prior_weights": {"elution": 0.50, "affinity": 0.25, "stability": 0.15, "tcell": 0.10},
+            "lr": 0.10,
+            "gamma": 0.005,
+            "min_weight": 0.08,
+            "max_weight": 0.62,
+        },
+        "causal_cross_endpoint_negatives": {
+            "enable_quant_nonbinder": True,
+            "quant_min_nm": 20000.0,
+            "quant_elution_weight": 0.25,
+            "quant_tcell_weight": 0.20,
+            "enable_qual_nonbinder": False,
+            "enable_unstable_half_life": True,
+            "unstable_max_min": 5.0,
+            "unstable_elution_weight": 0.15,
+            "unstable_tcell_weight": 0.15,
+            "max_emitted_per_step": 96,
+            "schedule": "cosine_decay",
+            "min_weight_scale": 0.25,
+        },
+        "include_quant_apc": True,
+        "quant_per_step": 16,
+        "quant_weight": 0.35,
+        "quant_rank_weight": 0.15,
+        "bio_prior_anchor_weight": 0.05,
+        "description": (
+            "Wave 5A: W4B (FAMO + union58 + continuous length + AdaLN-SwiGLU) + metric-aligned "
+            "In-Bag Listwise InfoNCE (w=0.30, Pres logit) + within-allele IC50/half_life pairwise "
+            "ranking (w=0.25) + IFNG elution_shared anchor fix (clean ablation, k_hard=0)"
+        ),
+    },
+    "W5B_w4b_infonce_rank_curr": {
+        "seed": 42,
+        "unified_pocket_bilinear": False,
+        "unified_pocket_elution_grad_scale": 0.25,
+        "pmhc_biophysics_core": False,
+        "pmhc_biophysics_soft_coop": False,
+        "apc_expressive_asinh": True,
+        "apc_adaln_swiglu": True,
+        "continuous_length_encoder": True,
+        "exogenous_loading_bypass": True,
+        "imgt_pocket_slot_scheme": "mhcseqs_union58",
+        "learning_rate": 6e-5,
+        "new_module_lr_scale": 4.0,
+        "ema_decay": 0.995,
+        "elution_neg_focal_gamma": 2.50,
+        "elution_listwise_weight": 0.30,
+        "elution_listwise_temp": 1.0,
+        "quant_pairwise_rank_weight": 0.25,
+        "quant_pairwise_min_diff": 0.50,
+        "decoy_loss_weight": 0.50,
+        "decoy_weight_schedule": "cosine_decay",
+        "decoy_min_weight": 0.35,
+        "otf_extra": {
+            "empirical_length_range": True,
+            "empirical_min_count": 5,
+            "class1_long_fraction": 0.0,
+            "class1_parent_length_fraction": 0.35,
+            "class2_core_fraction": 0.0,
+            "class2_parent_length_fraction": 0.35,
+            "k_uniform_final": 4,
+            "k_hard": 0,
+            "k_hard_final": 2,
+            "hard_pool_size": 32,
+            "hard_negative_weight": 0.75,
+            "curriculum_start_frac": 0.40,
+        },
+        "loss_normalization": "famo",
+        "famo_options": {
+            "prior_weights": {"elution": 0.50, "affinity": 0.25, "stability": 0.15, "tcell": 0.10},
+            "lr": 0.10,
+            "gamma": 0.005,
+            "min_weight": 0.08,
+            "max_weight": 0.62,
+        },
+        "causal_cross_endpoint_negatives": {
+            "enable_quant_nonbinder": True,
+            "quant_min_nm": 20000.0,
+            "quant_elution_weight": 0.25,
+            "quant_tcell_weight": 0.20,
+            "enable_qual_nonbinder": False,
+            "enable_unstable_half_life": True,
+            "unstable_max_min": 5.0,
+            "unstable_elution_weight": 0.15,
+            "unstable_tcell_weight": 0.15,
+            "max_emitted_per_step": 96,
+            "schedule": "cosine_decay",
+            "min_weight_scale": 0.25,
+        },
+        "include_quant_apc": True,
+        "quant_per_step": 16,
+        "quant_weight": 0.35,
+        "quant_rank_weight": 0.15,
+        "bio_prior_anchor_weight": 0.05,
+        "description": (
+            "Wave 5B: W5A + real-data decoy curriculum (k_uniform: 10->4, k_hard: 0->2 from "
+            "hard_pool_size=32 starting at 40% of training, scoring Pres logit)"
+        ),
+    },
+    "W5C_w4c_wmean_infonce_curr": {
+        "seed": 42,
+        "unified_pocket_bilinear": False,
+        "unified_pocket_elution_grad_scale": 0.25,
+        "pmhc_biophysics_core": False,
+        "pmhc_biophysics_soft_coop": False,
+        "apc_expressive_asinh": True,
+        "apc_adaln_swiglu": True,
+        "continuous_length_encoder": True,
+        "exogenous_loading_bypass": True,
+        "imgt_pocket_slot_scheme": "mhcseqs_union58",
+        "learning_rate": 6e-5,
+        "new_module_lr_scale": 4.0,
+        "ema_decay": 0.995,
+        "elution_neg_focal_gamma": 2.50,
+        "elution_listwise_weight": 0.30,
+        "elution_listwise_temp": 1.0,
+        "quant_pairwise_rank_weight": 0.25,
+        "quant_pairwise_min_diff": 0.50,
+        "decoy_loss_weight": 0.50,
+        "decoy_weight_schedule": "cosine_decay",
+        "decoy_min_weight": 0.35,
+        "otf_extra": {
+            "empirical_length_range": True,
+            "empirical_min_count": 5,
+            "class1_long_fraction": 0.0,
+            "class1_parent_length_fraction": 0.35,
+            "class2_core_fraction": 0.0,
+            "class2_parent_length_fraction": 0.35,
+            "k_uniform_final": 4,
+            "k_hard": 0,
+            "k_hard_final": 2,
+            "hard_pool_size": 32,
+            "hard_negative_weight": 0.75,
+            "curriculum_start_frac": 0.40,
+        },
+        "causal_cross_endpoint_negatives": {
+            "enable_quant_nonbinder": True,
+            "quant_min_nm": 20000.0,
+            "quant_elution_weight": 0.25,
+            "quant_tcell_weight": 0.20,
+            "enable_qual_nonbinder": False,
+            "enable_unstable_half_life": True,
+            "unstable_max_min": 5.0,
+            "unstable_elution_weight": 0.15,
+            "unstable_tcell_weight": 0.15,
+            "max_emitted_per_step": 96,
+            "schedule": "cosine_decay",
+            "min_weight_scale": 0.25,
+        },
+        "include_quant_apc": True,
+        "quant_per_step": 16,
+        "quant_weight": 0.35,
+        "quant_rank_weight": 0.15,
+        "bio_prior_anchor_weight": 0.05,
+        "description": (
+            "Wave 5C: W4C (true weighted-mean focal-2.5 + union58 + continuous length) + In-Bag "
+            "Listwise InfoNCE + within-allele IC50/half_life pairwise rank + real-data decoy "
+            "curriculum (k_uniform 10->4, k_hard 0->2) + IFNG anchor fix"
+        ),
+    },
 }
 
 _REPO_EXCLUDES = (
@@ -1311,6 +1503,14 @@ def run_v50_phase12_suite(
             )
         if preset.get("new_module_lr_scale") is not None:
             training_cfg["new_module_lr_scale"] = float(preset["new_module_lr_scale"])
+        if preset.get("elution_listwise_weight") is not None:
+            training_cfg["elution_listwise_weight"] = float(preset["elution_listwise_weight"])
+        if preset.get("elution_listwise_temp") is not None:
+            training_cfg["elution_listwise_temp"] = float(preset["elution_listwise_temp"])
+        if preset.get("quant_pairwise_rank_weight") is not None:
+            training_cfg["quant_pairwise_rank_weight"] = float(preset["quant_pairwise_rank_weight"])
+        if preset.get("quant_pairwise_min_diff") is not None:
+            training_cfg["quant_pairwise_min_diff"] = float(preset["quant_pairwise_min_diff"])
         training_cfg["gradient_checkpointing"] = "auto"
         training_cfg["compile_hot_modules"] = False
         training_cfg["pool_cache_dir"] = str(cache_local_dir)
@@ -1580,26 +1780,47 @@ def run_v50_phase12_suite(
                     aff_metrics[f"ic50_cls{cls_k}"] = entry
                 metrics["affinity"] = aff_metrics
 
-                # 2. Held-out Half-Life (Class I stability)
+                # 2. Held-out Half-Life (pure Class I + clean non-1014192/194 slice + Class II + legacy pooled)
                 hl_pred_log10 = _score_quant(hl_obs_cached)
                 if collect_arrays:
                     arrays["hl_pred_log10"] = hl_pred_log10
-                hl_idxs = [
+
+                def _hl_cls(r_hl: dict[str, Any]) -> str:
+                    m0 = (r_hl.get("mhc") or [{}])[0]
+                    return str(m0.get("class_override") or m0.get("mhc_class") or "")
+
+                def _is_suspect_101419x(r_hl: dict[str, Any]) -> bool:
+                    p_str = str(r_hl.get("provenance") or "")
+                    return "1014192" in p_str or "1014194" in p_str
+
+                def _hl_summary(idxs_s: list[int]) -> dict[str, Any]:
+                    yt_s = np.array([math.log10(float(hl_raw[i]["value"])) for i in idxs_s])
+                    yp_s = hl_pred_log10[idxs_s]
+                    return {
+                        "n": len(idxs_s),
+                        "spearman": float(spearmanr(yt_s, yp_s).statistic),
+                        "pearson": float(pearsonr(yt_s, yp_s).statistic),
+                        "rmse_log10_min": float(np.sqrt(np.mean((yt_s - yp_s) ** 2))),
+                    }
+
+                hl_all_idxs = [
                     i
                     for i, r in enumerate(hl_raw)
                     if r.get("qualifier", "=") == "="
                     and r.get("value") is not None
                     and float(r["value"]) > 0
                 ]
-                if len(hl_idxs) >= 5:
-                    yt_hl = np.array([math.log10(float(hl_raw[i]["value"])) for i in hl_idxs])
-                    yp_hl = hl_pred_log10[hl_idxs]
-                    metrics["half_life_clsI"] = {
-                        "n": len(hl_idxs),
-                        "spearman": float(spearmanr(yt_hl, yp_hl).statistic),
-                        "pearson": float(pearsonr(yt_hl, yp_hl).statistic),
-                        "rmse_log10_min": float(np.sqrt(np.mean((yt_hl - yp_hl) ** 2))),
-                    }
+                hl_c1_idxs = [i for i in hl_all_idxs if _hl_cls(hl_raw[i]) == "I"]
+                hl_c1_clean = [i for i in hl_c1_idxs if not _is_suspect_101419x(hl_raw[i])]
+                hl_c2_idxs = [i for i in hl_all_idxs if _hl_cls(hl_raw[i]) == "II"]
+                if len(hl_c1_idxs) >= 5:
+                    metrics["half_life_clsI"] = _hl_summary(hl_c1_idxs)
+                if len(hl_c1_clean) >= 5:
+                    metrics["half_life_clsI_clean74"] = _hl_summary(hl_c1_clean)
+                if len(hl_c2_idxs) >= 5:
+                    metrics["half_life_clsII"] = _hl_summary(hl_c2_idxs)
+                if len(hl_all_idxs) >= 5:
+                    metrics["half_life_pooled_all"] = _hl_summary(hl_all_idxs)
 
                 # 3. Presentation Cohorts (APC, Expanded, Rank-Matched)
                 cohort_metrics: dict[str, Any] = {}

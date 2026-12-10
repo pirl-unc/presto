@@ -1338,6 +1338,12 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
             otf_kwargs["hard_pool_size"] = int(otf_decoy_options["hard_pool_size"])
         if "k_hard" in otf_decoy_options:
             otf_kwargs["k_hard"] = int(otf_decoy_options["k_hard"])
+        if otf_decoy_options.get("k_uniform_final") is not None:
+            otf_kwargs["k_uniform_final"] = int(otf_decoy_options["k_uniform_final"])
+        if otf_decoy_options.get("k_hard_final") is not None:
+            otf_kwargs["k_hard_final"] = int(otf_decoy_options["k_hard_final"])
+        if "curriculum_start_frac" in otf_decoy_options:
+            otf_kwargs["curriculum_start_frac"] = float(otf_decoy_options["curriculum_start_frac"])
         if "hard_negative_weight" in otf_decoy_options:
             otf_kwargs["hard_negative_weight"] = float(otf_decoy_options["hard_negative_weight"])
         if "decoy_loss_weight" in otf_decoy_options:
@@ -1574,6 +1580,20 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
         extra_step_options["tcell_ranking_weight"] = float(
             control(training, "tcell_ranking_weight")
         )
+    if control(training, "elution_listwise_weight") > 0:
+        extra_step_options["elution_listwise_weight"] = float(
+            control(training, "elution_listwise_weight")
+        )
+        extra_step_options["elution_listwise_temp"] = float(
+            control(training, "elution_listwise_temp")
+        )
+    if control(training, "quant_pairwise_rank_weight") > 0:
+        extra_step_options["quant_pairwise_rank_weight"] = float(
+            control(training, "quant_pairwise_rank_weight")
+        )
+        extra_step_options["quant_pairwise_min_diff"] = float(
+            control(training, "quant_pairwise_min_diff")
+        )
     if control(training, "tcr_raw_l2_weight") > 0:
         extra_step_options["tcr_raw_l2_weight"] = float(control(training, "tcr_raw_l2_weight"))
     if control(training, "tcell_track_bias_l2_weight") > 0:
@@ -1766,15 +1786,26 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
             base_rows = [index[i] for i in sel_indices]
             step_rows_loc = base_rows
             hard_cands_loc = []
+            eff_kh_loc = 0
+            eff_ku_loc = 0
             if otf_decoy_sampler is not None:
+                eff_ku_loc, eff_kh_loc = otf_decoy_sampler.effective_counts(
+                    step=step_num,
+                    total_steps=_planned_steps,
+                )
                 step_rows_loc = otf_decoy_sampler.augment_batch(
                     step_rows_loc,
                     local_rng,
                     step=step_num,
                     total_steps=_planned_steps,
                 )
-                if otf_decoy_sampler.k_hard > 0:
-                    hard_cands_loc = otf_decoy_sampler.sample_hard_candidates(base_rows, local_rng)
+                if eff_kh_loc > 0:
+                    hard_cands_loc = otf_decoy_sampler.sample_hard_candidates(
+                        base_rows,
+                        local_rng,
+                        step=step_num,
+                        total_steps=_planned_steps,
+                    )
             proc_pairs_loc = (
                 pair_pool.draw(index, local_rng, pair_options["pairs_per_class"])
                 if pair_pool is not None
@@ -1879,6 +1910,8 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
                 "selected": sel_indices,
                 "step_rows": step_rows_loc,
                 "hard_cands": hard_cands_loc,
+                "eff_k_hard": eff_kh_loc,
+                "eff_k_uniform": eff_ku_loc,
                 "processing_pairs": proc_pairs_loc,
                 "apc_contrasts": apc_contrasts_loc,
                 "apc_flat_rows": apc_flat_loc,
@@ -1925,6 +1958,7 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
         step_wait_ms_hist: list[float] = []
         step_wall_ms_hist: list[float] = []
         step_gpu_ms_hist: list[float] = []
+        roll25_hist: dict[str, list[float]] = {}
         try:
             _refill_prefetch()
             while (
@@ -1936,6 +1970,8 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
                 t_step_wall_0 = time.perf_counter()
                 prepared_batch = None
                 hard_cands = []
+                eff_k_hard = 0
+                eff_k_uniform = 0
                 pre_dropped_flanks = False
                 pre_apc_flat_rows = None
                 pre_swap_rows = None
@@ -1948,6 +1984,8 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
                     selected = pl["selected"]
                     step_rows = pl["step_rows"]
                     hard_cands = pl["hard_cands"]
+                    eff_k_hard = int(pl.get("eff_k_hard", 0))
+                    eff_k_uniform = int(pl.get("eff_k_uniform", 0))
                     processing_pairs = pl["processing_pairs"]
                     apc_contrasts = pl["apc_contrasts"]
                     pre_apc_flat_rows = pl["apc_flat_rows"]
@@ -1976,14 +2014,23 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
                             state["replay_position"] += 1
                     step_rows = rows
                     if otf_decoy_sampler is not None:
+                        eff_k_uniform, eff_k_hard = otf_decoy_sampler.effective_counts(
+                            step=state["steps"],
+                            total_steps=planned_steps_for_prefetch,
+                        )
                         step_rows = otf_decoy_sampler.augment_batch(
                             step_rows,
                             rng,
                             step=state["steps"],
                             total_steps=planned_steps_for_prefetch,
                         )
-                        if otf_decoy_sampler.k_hard > 0:
-                            hard_cands = otf_decoy_sampler.sample_hard_candidates(rows, rng)
+                        if eff_k_hard > 0:
+                            hard_cands = otf_decoy_sampler.sample_hard_candidates(
+                                rows,
+                                rng,
+                                step=state["steps"],
+                                total_steps=planned_steps_for_prefetch,
+                            )
                     processing_pairs = (
                         pair_pool.draw(index, rng, pair_options["pairs_per_class"])
                         if pair_pool is not None
@@ -2038,12 +2085,14 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
                             total_steps=planned_steps_for_prefetch,
                         )
                     step_wait_ms = (time.perf_counter() - t_prep_sync_0) * 1000.0
-                if otf_decoy_sampler is not None and hard_cands:
+                _hnm_stats: dict[str, float] = {}
+                if otf_decoy_sampler is not None and hard_cands and eff_k_hard > 0:
                     hard_selected, _hnm_stats = otf_decoy_sampler.select_hard_decoys(
                         model,
                         hard_cands,
                         amp_bfloat16=bool(control(training, "amp_bfloat16")),
                         chunk_size=otf_hard_chunk_size,
+                        k_hard_override=eff_k_hard,
                     )
                     if hard_selected:
                         step_rows = list(step_rows) + hard_selected
@@ -2243,6 +2292,23 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
                 if len(step_wait_ms_hist) > 100:
                     del step_wait_ms_hist[:-100]
                     del step_wall_ms_hist[:-100]
+                _lp_step = step.get("loss_parts") or {}
+                for _rk in (
+                    "raw_fam_elution",
+                    "raw_fam_affinity",
+                    "raw_fam_stability",
+                    "raw_fam_tcell",
+                    "elution_listwise_loss",
+                    "quant_pairwise_rank_loss",
+                    "apc_quant_loss",
+                    "apc_selectivity_loss",
+                ):
+                    _rv = _lp_step.get(_rk)
+                    if isinstance(_rv, (int, float)) and math.isfinite(_rv):
+                        _buf = roll25_hist.setdefault(_rk, [])
+                        _buf.append(float(_rv))
+                        if len(_buf) > 25:
+                            del _buf[:-25]
                 if _cur_step == 1 or _cur_step % 25 == 0:
                     _gpu_ms = 0.0
                     if ev_gpu_start is not None and ev_gpu_end is not None:
@@ -2276,6 +2342,22 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
                             for k, v in (step.get("loss_parts") or {}).items()
                             if isinstance(v, (int, float))
                         },
+                        "roll25": {
+                            k: round(sum(vals) / len(vals), 5)
+                            for k, vals in roll25_hist.items()
+                            if vals
+                        },
+                        **(
+                            {
+                                "otf_curriculum": {
+                                    "k_uniform": int(eff_k_uniform),
+                                    "k_hard": int(eff_k_hard),
+                                    **{k: round(float(v), 4) for k, v in _hnm_stats.items()},
+                                }
+                            }
+                            if otf_decoy_sampler is not None
+                            else {}
+                        ),
                         "lr": _cur_lr,
                         "grad_norm": None if _cur_gn is None else float(_cur_gn),
                         "elapsed_s": round(_el, 2),

@@ -37,6 +37,10 @@ CONTROL_DEFAULTS = {
     "synthetic_negative_training": None,
     "causal_cross_endpoint_negatives": None,
     "on_the_fly_elution_decoys": None,
+    "elution_listwise_weight": 0.0,
+    "elution_listwise_temp": 1.0,
+    "quant_pairwise_rank_weight": 0.0,
+    "quant_pairwise_min_diff": 0.5,
     "tcell_ranking_weight": 0.0,
     "tcr_raw_l2_weight": 0.0,
     "tcell_track_bias_l2_weight": 0.0,
@@ -119,12 +123,18 @@ def validate_controls(training, config, balance_by):
         "ms_elution_delta_l2_weight",
         "processing_bulk_decorr_weight",
         "tcell_ranking_weight",
+        "elution_listwise_weight",
+        "quant_pairwise_rank_weight",
         "tcr_raw_l2_weight",
         "tcell_track_bias_l2_weight",
     ):
         val = control(training, reg_key)
         if not _number(val) or val < 0:
             raise ValueError(f"{reg_key} must be nonnegative finite")
+    for pos_key in ("elution_listwise_temp", "quant_pairwise_min_diff"):
+        pval = control(training, pos_key)
+        if not _number(pval) or pval <= 0:
+            raise ValueError(f"{pos_key} must be positive finite")
     swap_prob = control(training, "tcell_coreceptor_swap_prob")
     if not _number(swap_prob) or not 0 <= swap_prob <= 1:
         raise ValueError("tcell_coreceptor_swap_prob must be in [0, 1]")
@@ -169,6 +179,9 @@ def validate_controls(training, config, balance_by):
                 "empirical_min_count",
                 "hard_pool_size",
                 "k_hard",
+                "k_uniform_final",
+                "k_hard_final",
+                "curriculum_start_frac",
                 "hard_negative_weight",
                 "hard_score_chunk_size",
                 "decoy_loss_weight",
@@ -188,13 +201,25 @@ def validate_controls(training, config, balance_by):
         ks = int(otf_decoys.get("k_same_protein", 2))
         kh = int(otf_decoys.get("k_hard", 0))
         hp = int(otf_decoys.get("hard_pool_size", 0))
+        kuf = otf_decoys.get("k_uniform_final")
+        khf = otf_decoys.get("k_hard_final")
+        cstart = float(otf_decoys.get("curriculum_start_frac", 0.40))
         if ku < 0 or ks < 0 or kh < 0 or hp < 0 or (ku + ks + kh) <= 0:
             raise ValueError(
                 "on_the_fly_elution_decoys requires k_uniform, k_same_protein, k_hard >= 0 "
                 "with positive sum"
             )
-        if kh > 0 and hp < kh:
-            raise ValueError("on_the_fly_elution_decoys requires hard_pool_size >= k_hard")
+        if kuf is not None and (type(kuf) is not int or kuf < 0):
+            raise ValueError("on_the_fly_elution_decoys k_uniform_final must be integer >= 0")
+        if khf is not None and (type(khf) is not int or khf < 0):
+            raise ValueError("on_the_fly_elution_decoys k_hard_final must be integer >= 0")
+        if not _number(cstart) or not (0.0 <= cstart < 1.0):
+            raise ValueError("on_the_fly_elution_decoys curriculum_start_frac must be in [0, 1)")
+        max_kh = max(kh, int(khf) if khf is not None else 0)
+        if max_kh > 0 and hp < max_kh:
+            raise ValueError(
+                "on_the_fly_elution_decoys requires hard_pool_size >= max(k_hard, k_hard_final)"
+            )
         hw = float(otf_decoys.get("hard_negative_weight", 1.0))
         if not _number(hw) or hw <= 0:
             raise ValueError("on_the_fly_elution_decoys hard_negative_weight must be positive")
@@ -677,6 +702,138 @@ def tcell_ranking_loss(rows, outputs):
         return None, 0
     all_pairs = torch.cat(losses)
     return all_pairs.mean(), int(all_pairs.numel())
+
+
+_QUANT_RANK_ENDPOINTS = frozenset({"ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50", "half_life"})
+
+
+def elution_listwise_loss(
+    rows,
+    outputs,
+    *,
+    temperature: float = 1.0,
+    fast_elut_aux=None,
+    min_decoys: int = 2,
+):
+    """In-bag listwise InfoNCE ranking loss for MS elution positives vs same-parent decoys.
+
+    Uses biological ``elution_presentation`` logits (from ``fast_elut_aux`` when under fast
+    training mode, else ``output.components["elution_presentation"]``, falling back to
+    ``output.value``) so gradients directly optimize top-of-list 1:99 / 1:999 PPV without
+    inflating MS-detectability bias or drifting the global intercept.
+    """
+    tau = max(1e-4, float(temperature))
+    fast_pres = fast_elut_aux.get("elution_presentation") if fast_elut_aux is not None else None
+    fast_slot = fast_elut_aux.get("row_id_to_slot") if fast_elut_aux is not None else None
+
+    pos_scores: dict[str, torch.Tensor] = {}
+    neg_groups: dict[str, list[torch.Tensor]] = defaultdict(list)
+
+    for row, output in zip(rows, outputs, strict=True):
+        if row.endpoint != "elution_observation" or row.value is None:
+            continue
+        score = None
+        if fast_pres is not None and fast_slot is not None:
+            slot = fast_slot.get(id(row))
+            if slot is not None:
+                score = fast_pres[slot]
+        if score is None:
+            score = output.components.get("elution_presentation", output.value)
+        if score is None:
+            continue
+        val = float(row.value)
+        if val >= 0.5:
+            pos_scores[row.observation_id] = score
+        else:
+            parent_id = row.provenance.get("parent_observation_id")
+            if isinstance(parent_id, str) and parent_id:
+                neg_groups[parent_id].append(score)
+
+    if not pos_scores or not neg_groups:
+        return None, 0
+
+    bag_losses: list[torch.Tensor] = []
+    for pid, s_pos in pos_scores.items():
+        negs = neg_groups.get(pid)
+        if not negs or len(negs) < min_decoys:
+            continue
+        logits = torch.stack([s_pos, *negs]).float() / tau
+        # -log softmax(logits)[0] = logsumexp(logits) - logits[0]
+        bag_losses.append(torch.logsumexp(logits, dim=0) - logits[0])
+    if not bag_losses:
+        return None, 0
+    return torch.stack(bag_losses).mean(), len(bag_losses)
+
+
+def quant_allele_pairwise_ranking_loss(
+    rows,
+    outputs,
+    *,
+    min_diff: float = 0.5,
+    margin: float = 0.15,
+    beta: float = 4.0,
+    include_censored: bool = True,
+):
+    """Within-(endpoint, allele-groove) pairwise ranking loss for affinity & stability.
+
+    Unlike ``ranking_loss`` (which requires same ``study_id``), this pairs exact and valid
+    censored observations across studies for the same MHC groove sequence whenever their
+    target difference is at least ``min_diff`` log10 units, directly aligning training with
+    held-out Spearman correlation on IC50 (Class I/II) and half_life.
+    """
+    groups: dict[tuple[str, str, str], list[tuple[float, str, torch.Tensor]]] = defaultdict(list)
+    for row, output in zip(rows, outputs, strict=True):
+        if row.endpoint not in _QUANT_RANK_ENDPOINTS or row.value is None or output.value is None:
+            continue
+        if len(row.mhc) != 1:
+            continue
+        if row.qualifier not in ("=", "<", "<=", ">", ">="):
+            continue
+        if not include_censored and row.qualifier != "=":
+            continue
+        mhc = row.mhc[0]
+        key = (row.endpoint, mhc.groove1, mhc.groove2)
+        groups[key].append((float(observation_target(row)), row.qualifier, output.value))
+
+    pair_losses: list[torch.Tensor] = []
+    md = float(min_diff)
+    mrg = float(margin)
+    b = float(beta)
+    for members in groups.values():
+        n = len(members)
+        if n < 2:
+            continue
+        preds = torch.stack([m[2] for m in members]).float()
+        targets = torch.tensor([m[0] for m in members], dtype=torch.float32, device=preds.device)
+        quals = [m[1] for m in members]
+        if not include_censored or all(q == "=" for q in quals):
+            # Pair (i, j) where target[j] - target[i] >= min_diff => want pred[j] > pred[i]
+            valid = (targets[None, :] - targets[:, None]) >= md
+        else:
+            valid = torch.zeros((n, n), dtype=torch.bool, device=preds.device)
+            for i in range(n):
+                ti, qi = members[i][0], quals[i]
+                if qi not in ("=", "<", "<="):
+                    continue
+                for j in range(n):
+                    if i == j:
+                        continue
+                    tj, qj = members[j][0], quals[j]
+                    if qj not in ("=", ">", ">="):
+                        continue
+                    if qi == "=" and qj == "=" and (tj - ti) >= md:
+                        valid[i, j] = True
+                    elif (qi in ("=", "<", "<=") and qj in (">", ">=")) and (tj - ti) >= md:
+                        valid[i, j] = True
+                    elif (qi in ("<", "<=") and qj == "=") and (tj - ti) >= md:
+                        valid[i, j] = True
+        if valid.any():
+            pred_diff = preds[None, :] - preds[:, None]
+            pair_losses.append(F.softplus(mrg - pred_diff[valid], beta=b))
+    if not pair_losses:
+        return None, 0
+    all_p = torch.cat(pair_losses)
+    return all_p.mean(), int(all_p.numel())
 
 
 def spearman_cells(records, endpoints, minimum):

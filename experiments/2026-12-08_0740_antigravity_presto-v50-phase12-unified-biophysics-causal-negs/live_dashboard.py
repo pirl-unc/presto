@@ -43,6 +43,9 @@ ARMS = [
     "W4A_famo_contlen_emplen",
     "W4B_famo_contlen_union58",
     "W4C_wmean_focal25_union58",
+    "W5A_w4b_infonce_rank",
+    "W5B_w4b_infonce_rank_curr",
+    "W5C_w4c_wmean_infonce_curr",
 ]
 
 ARM_COLORS = {
@@ -62,6 +65,9 @@ ARM_COLORS = {
     "W4A_famo_contlen_emplen": "#2dd4bf",
     "W4B_famo_contlen_union58": "#60a5fa",
     "W4C_wmean_focal25_union58": "#fb7185",
+    "W5A_w4b_infonce_rank": "#38bdf8",
+    "W5B_w4b_infonce_rank_curr": "#34d399",
+    "W5C_w4c_wmean_infonce_curr": "#f59e0b",
 }
 
 SOTA_BASELINES = [
@@ -125,6 +131,19 @@ SOTA_BASELINES = [
         "cd8": None,
         "cd4": None,
     },
+    {
+        "name": "NetMHCstabpan 1.0 (clean74)",
+        "ppv99_i": None,
+        "ppv99_ii": None,
+        "ppv999_i": None,
+        "ppv999_ii": None,
+        "ic50_i": None,
+        "ic50_ii": None,
+        "hl_rho": 0.3423,
+        "hl_clean74": 0.3423,
+        "cd8": None,
+        "cd4": None,
+    },
 ]
 
 _STEP_RE = re.compile(
@@ -156,9 +175,14 @@ def _sync_modal_small_files() -> None:
         arm_dir = SYNC_DIR / arm
         arm_dir.mkdir(parents=True, exist_ok=True)
         for fn in ("metrics.json", "val_trajectory.jsonl", "telemetry.jsonl"):
-            # Skip already-complete metrics.json on historical arms to keep sync super fast
+            # Skip already-complete files on finished historical arms to keep sync fast
             dst = arm_dir / fn
-            if fn == "metrics.json" and dst.is_file() and arm in ("V0_ctrl_monotone_legacy", "V1_uni_biophys_hard"):
+            if (
+                dst.is_file()
+                and dst.stat().st_size > 10
+                and not arm.startswith("W5")
+                and (arm_dir / "metrics.json").is_file()
+            ):
                 continue
             remote = f"{EXP_NAME}/fits/{arm}/{fn}"
             subprocess.run(
@@ -257,6 +281,7 @@ def _extract_val_point(step: int, m: dict[str, Any]) -> dict[str, Any]:
     pb = m.get("part_b_ppv", {})
     af = m.get("affinity", {})
     hl = m.get("half_life_clsI", {})
+    hl_clean = m.get("half_life_clsI_clean74", {})
     tc = m.get("tcell", {})
     bp = m.get("bio_priors", {})
     return {
@@ -268,6 +293,7 @@ def _extract_val_point(step: int, m: dict[str, Any]) -> dict[str, Any]:
         "ic50_i": af.get("ic50_clsI", {}).get("spearman"),
         "ic50_ii": af.get("ic50_clsII", {}).get("spearman"),
         "hl_rho": hl.get("spearman"),
+        "hl_clean74": hl_clean.get("spearman"),
         "hl_r": hl.get("pearson"),
         "cd8": (tc.get("clsI_cd8_recog") or tc.get("cd8") or {}).get("auroc")
         if isinstance(tc, dict)
@@ -486,7 +512,8 @@ const BEST_EXT_SOTA = {
   ppv999_ii:{ val: 0.2417, tool: 'NetMHCIIpan 4.3' },
   ic50_i:   { val: 0.7794, tool: 'MHCflurry 2.3' },
   ic50_ii:  { val: 0.7705, tool: 'NetMHCIIpan 4.3*' },
-  hl_rho:   { val: 0.5796, tool: 'Presto v4.10 C2' },
+  hl_rho:   { val: 0.3423, tool: 'NetMHCstabpan 1.0 (clean74)' },
+  hl_clean74: { val: 0.3423, tool: 'NetMHCstabpan 1.0 (clean74)' },
 };
 let showPct = true;
 function togglePctMode() {
@@ -621,15 +648,17 @@ async function refreshNow() {
       {y:0.7794, label:'MHCflurry 2.3', color:'#a78bfa'},
       {y:0.8053, label:'v4.10 C4', color:'#94a3b8'},
     ], {ymin:0.70, ymax:0.83, ydec:3});
-    renderSVG('svg-hl', 'leg-hl', armEntries.map(([n,a]) => ({name:n.replace('_biophys',''), color:a.color, pts:a.val.map(p=>({x:p.step,y:p.hl_rho}))})), [
-      {y:0.5796, label:'v4.10 C2', color:'#94a3b8'},
-    ], {ymin:0.35, ymax:0.65, ydec:3});
+    renderSVG('svg-hl', 'leg-hl', armEntries.map(([n,a]) => ({name:n.replace('_biophys',''), color:a.color, pts:a.val.map(p=>({x:p.step,y:(p.hl_clean74 ?? p.hl_rho)}))})), [
+      {y:0.3423, label:'NetMHCstabpan 1.0 (clean74)', color:'#fb923c'},
+    ], {ymin:0.20, ymax:0.65, ydec:3});
 
-    let rows = `<thead><tr><th>Arm / Baseline</th><th>Status</th><th>Step</th><th>1:99 I<br><span style="font-size:9px;color:#64748b">NetMHCpan 4.2</span></th><th>1:99 II<br><span style="font-size:9px;color:#64748b">NetMHCIIpan 4.3</span></th><th>1:999 I<br><span style="font-size:9px;color:#64748b">MHCflurry 2.3</span></th><th>1:999 II<br><span style="font-size:9px;color:#64748b">NetMHCIIpan 4.3</span></th><th>IC50 I<br><span style="font-size:9px;color:#64748b">MHCflurry 2.3</span></th><th>IC50 II<br><span style="font-size:9px;color:#64748b">NetMHCIIpan 4.3*</span></th><th>HL I &rho;<br><span style="font-size:9px;color:#64748b">v4.10 C2*</span></th><th>BioPriors</th></tr></thead><tbody>`;
+    let rows = `<thead><tr><th>Arm / Baseline</th><th>Status</th><th>Step</th><th>1:99 I<br><span style="font-size:9px;color:#64748b">NetMHCpan 4.2</span></th><th>1:99 II<br><span style="font-size:9px;color:#64748b">NetMHCIIpan 4.3</span></th><th>1:999 I<br><span style="font-size:9px;color:#64748b">MHCflurry 2.3</span></th><th>1:999 II<br><span style="font-size:9px;color:#64748b">NetMHCIIpan 4.3</span></th><th>IC50 I<br><span style="font-size:9px;color:#64748b">MHCflurry 2.3</span></th><th>IC50 II<br><span style="font-size:9px;color:#64748b">NetMHCIIpan 4.3*</span></th><th>HL I &rho;<br><span style="font-size:9px;color:#64748b">NetMHCstabpan 1.0</span></th><th>BioPriors</th></tr></thead><tbody>`;
     armEntries.forEach(([n, a]) => {
       const v = a.final || (a.val.length ? a.val[a.val.length - 1] : {});
       const stepNum = a.final ? 2000 : (a.latest_step ? a.latest_step.step : (v.step ?? '—'));
-      rows += `<tr><td><i class="dot" style="background:${a.color};margin-right:6px;"></i>${n}</td><td>${a.status}</td><td>${stepNum}</td><td>${fmtCell(v.ppv99_i,'ppv99_i')}</td><td>${fmtCell(v.ppv99_ii,'ppv99_ii')}</td><td>${fmtCell(v.ppv999_i,'ppv999_i')}</td><td>${fmtCell(v.ppv999_ii,'ppv999_ii')}</td><td>${fmtCell(v.ic50_i,'ic50_i')}</td><td>${fmtCell(v.ic50_ii,'ic50_ii')}</td><td>${fmtCell(v.hl_rho,'hl_rho')}</td><td>${v.bio_priors_pass ?? '—'}</td></tr>`;
+      const hlVal = v.hl_clean74 ?? v.hl_rho;
+      const hlKey = v.hl_clean74 != null ? 'hl_clean74' : 'hl_rho';
+      rows += `<tr><td><i class="dot" style="background:${a.color};margin-right:6px;"></i>${n}</td><td>${a.status}</td><td>${stepNum}</td><td>${fmtCell(v.ppv99_i,'ppv99_i')}</td><td>${fmtCell(v.ppv99_ii,'ppv99_ii')}</td><td>${fmtCell(v.ppv999_i,'ppv999_i')}</td><td>${fmtCell(v.ppv999_ii,'ppv999_ii')}</td><td>${fmtCell(v.ic50_i,'ic50_i')}</td><td>${fmtCell(v.ic50_ii,'ic50_ii')}</td><td>${fmtCell(hlVal, hlKey)}</td><td>${v.bio_priors_pass ?? '—'}</td></tr>`;
     });
     (data.sota || []).forEach(s => {
       rows += `<tr class="sota"><td>${s.name}</td><td>REF</td><td>—</td><td>${fmtCell(s.ppv99_i,'ppv99_i')}</td><td>${fmtCell(s.ppv99_ii,'ppv99_ii')}</td><td>${fmtCell(s.ppv999_i,'ppv999_i')}</td><td>${fmtCell(s.ppv999_ii,'ppv999_ii')}</td><td>${fmtCell(s.ic50_i,'ic50_i')}</td><td>${fmtCell(s.ic50_ii,'ic50_ii')}</td><td>${fmtCell(s.hl_rho,'hl_rho')}</td><td>—</td></tr>`;

@@ -7354,6 +7354,8 @@ class Presto(nn.Module):
                     )
                 self._last_fast_elution_aux = {
                     "row_ids": frozenset(id(r) for r in fe_rows),
+                    "row_id_to_slot": {id(r): i for i, r in enumerate(fe_rows)},
+                    "elution_presentation": pooled_fe,
                     "ms_response": ms_fe_vec,
                     "ms_elution_delta": (
                         elut_delta_flat.index_select(0, ms_idx_t)
