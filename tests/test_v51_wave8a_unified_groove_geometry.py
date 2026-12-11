@@ -406,3 +406,44 @@ def test_wave8a_warmstart_train_step_grads_and_audit(tmp_path: Path):
     assert audit["alleles"]["HLA-DRB1*01:01"]["open_n"] > audit["alleles"]["HLA-A*02:01"]["open_n"]
     assert "clsI_10_14mer" in audit["register_modes"]
     assert "clsII_12_25mer" in audit["register_modes"]
+
+
+def test_wave8a_cuda_prefetch_prepack_encodes_all_unified_cores():
+    """Regression test: CUDA prefetcher must pre-pack ALL unified sliding 9/10-mer Class I cores."""
+    from presto.training.cuda_prefetch import prepack_batch_cpu, prepared_batch_context
+
+    torch.manual_seed(7)
+    model = Presto(_mini_cfg(unified_groove_geometry=True)).eval()
+    m1 = _mhc_i()
+    # 11-mer & 12-mer Class I peptides generate sliding 9-mer & 10-mer cores under unified geometry
+    rows = [
+        _obs(
+            observation_id=f"pf_{i}",
+            endpoint="elution_observation",
+            peptide=pep,
+            mhc=(m1,),
+            split="train",
+            value=i % 2,
+        )
+        for i, pep in enumerate(
+            [
+                "EEVAIILASRK",  # 11-mer containing 9-mer 'EEVAIILAS'
+                "NLVPMVATVKA",
+                "PKYVKQNTLKLAT",  # 13-mer
+                "SIINFEKL",
+                "GILGFVFTL",
+                "YLQPRTFLLK",
+            ]
+            * 3
+        )
+    ]
+    prepared = prepack_batch_cpu(rows, config=model.config, pin_memory=False)
+    packed_seqs = {seq for b_names, _ in prepared.encode_buckets for seq in b_names}
+    assert "EEVAIILAS" in packed_seqs
+    assert "EEVAIILASR" in packed_seqs
+    with torch.no_grad():
+        ref_outs = model(rows)
+        with prepared_batch_context(model, prepared):
+            pref_outs = model(rows)
+    for ro, po in zip(ref_outs, pref_outs, strict=True):
+        assert abs(float(ro.value) - float(po.value)) < 1e-5
