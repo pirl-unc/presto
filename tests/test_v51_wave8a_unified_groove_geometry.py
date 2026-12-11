@@ -395,17 +395,27 @@ def test_wave8a_warmstart_train_step_grads_and_audit(tmp_path: Path):
     )
     assert moved >= 5
 
-    # Verify interpretability audit
+    # Verify interpretability audit (including 11-mer Class II support & pct_any_ext)
+    cls2_11mer = _obs(
+        observation_id="tr_e11_ii",
+        endpoint="elution_observation",
+        peptide="PKYVKQNTLKL",  # 11-mer Class II binder
+        mhc=(m2,),
+        split="validation",
+        value=1,
+    )
     audit = compute_groove_geometry_audit(
         child,
         allele_catalog={"I": {"HLA-A*02:01": m1}, "II": {"HLA-DRB1*01:01": m2}},
-        elution_rows=batch[:4],
+        elution_rows=batch[:4] + [cls2_11mer],
     )
     assert "HLA-A*02:01" in audit["alleles"]
     assert "HLA-DRB1*01:01" in audit["alleles"]
     assert audit["alleles"]["HLA-DRB1*01:01"]["open_n"] > audit["alleles"]["HLA-A*02:01"]["open_n"]
     assert "clsI_10_14mer" in audit["register_modes"]
-    assert "clsII_12_25mer" in audit["register_modes"]
+    assert "clsII_11_25mer" in audit["register_modes"]
+    assert "pct_any_ext" in audit["register_modes"]["clsII_11_25mer"]
+    assert audit["register_modes"]["clsII_11_25mer"]["n"] >= 2
 
 
 def test_wave8a_cuda_prefetch_prepack_encodes_all_unified_cores():

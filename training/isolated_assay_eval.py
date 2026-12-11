@@ -508,21 +508,29 @@ def compute_groove_geometry_audit(
                     and _mhc_class_of(r) == "I"
                     and 10 <= len(str(r.peptide)) <= 14
                 ][:max_rows_per_slice],
-                "clsI_15_25mer": [
+                "clsI_15mer": [
                     r
                     for r in elution_rows
                     if getattr(r, "value", None) is not None
                     and float(r.value) >= 0.5
                     and _mhc_class_of(r) == "I"
-                    and 15 <= len(str(r.peptide)) <= 25
+                    and len(str(r.peptide)) == 15
                 ][:max_rows_per_slice],
-                "clsII_12_25mer": [
+                "clsI_16_25mer": [
+                    r
+                    for r in elution_rows
+                    if getattr(r, "value", None) is not None
+                    and float(r.value) >= 0.5
+                    and _mhc_class_of(r) == "I"
+                    and 16 <= len(str(r.peptide)) <= 25
+                ][:max_rows_per_slice],
+                "clsII_11_25mer": [
                     r
                     for r in elution_rows
                     if getattr(r, "value", None) is not None
                     and float(r.value) >= 0.5
                     and _mhc_class_of(r) == "II"
-                    and 12 <= len(str(r.peptide)) <= 25
+                    and 11 <= len(str(r.peptide)) <= 25
                 ][:max_rows_per_slice],
             }
             for sname, srows in slices.items():
@@ -562,9 +570,11 @@ def compute_groove_geometry_audit(
                         counts["both_ext"] += 1
                 tot = sum(counts.values())
                 if tot > 0:
+                    any_ext = tot - counts["bulge"]
                     audit["register_modes"][sname] = {
                         "n": tot,
                         "mean_core_len": round(float(np.mean(core_lens)), 2),
+                        "pct_any_ext": round(100.0 * any_ext / tot, 1),
                         **{f"pct_{k}": round(100.0 * v / tot, 1) for k, v in counts.items()},
                     }
     finally:

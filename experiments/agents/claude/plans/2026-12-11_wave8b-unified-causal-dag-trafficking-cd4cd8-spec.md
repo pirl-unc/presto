@@ -22,7 +22,7 @@
 ### B. CONVERT FROM INPUT $\to$ SIMULTANEOUS OUTPUTS (Eliminate Sparse Conditioning!)
 | Formerly an Input | Now Emitted Simultaneously as Outputs |
 |---|---|
-| `coreceptor` (`CD4` / `CD8`) | **Simultaneous `CD8+` and `CD4+` outputs** for ANY `(peptide, mhc)` via learned `coreceptor_compat(g1, g2) -> [compat_CD8, compat_CD4]`. |
+| `coreceptor` (`CD4` / `CD8`) | **Species- & receptor-agnostic sequence docking** `receptor_compat(mhc_ectodomain, receptor_seq)` taking required 4-domain MHC `(groove1, groove2, stalk1, stalk2)` (`α1, α2, α3, β2m` for Class I; `α1, β1, α2, β2` for Class II) and any effector receptor `(receptor_chain1, receptor_chain2)` — with friendly category → sequence API lookups (`resolve_mhc`, `resolve_receptor`) emitting standard `[human_CD8, human_CD4, coreceptor_independent, NKG2A/C, KIR]` simultaneously or any vertebrate receptor (mouse, chicken, cod, shark) without a mammalian enum! |
 | `tcell_track` (`pmhc_multimer`, `soluble_factor_release`, `activation_or_proliferation`, `cytotoxicity`) | **All T-cell assay families emitted simultaneously** with distinct causal wiring (`pmhc_multimer` = Stage 2 intrinsic $K_d, t_{1/2}$ + TCR recognition, bypassing APC processing; functional assays = Stage 3 `N_surface` + TCR recognition + assay calibration). |
 | `delivery` (`preformed_pmhc` vs. `peptide` vs. `endogenous`), `in_vivo_exposure`, `culture_protocol`, `apc_context` | **`preformed_pmhc`** is already the `pmhc_multimer` output; **`exogenous_peptide`** vs. **`endogenous_presented`** and **`exposure_regime`** (`infection/vaccine`, `cancer`, `naive/autoimmune`) become **distinct counterfactual output branches** (sharing one recognition latent + regime intercept) supervised wherever training labels exist — zero missing-input ambiguity at inference! |
 | `assay_method` (`prep × mech × detector`) | **One shared Stage-1 intrinsic binding & kinetics block** across MHC-I and MHC-II emitting latent $(K_d, k_{\text{off}}, k_{\text{on}}, t_{1/2}, T_m)$ plus all calibrated assay-track readouts simultaneously. |
@@ -32,7 +32,7 @@ Every kept input must either already have strong corpus support OR be backfilled
 
 | Input Tier | Field | Current Support | Wave 8B Rule |
 |---|---|---:|---|
-| **Core Molecular (Always Present)** | `peptide`, `mhc[(groove1, groove2)]` | `100%` / `91.7%` *(8.3% allele-less bulk/untyped MS)* | Always present; zero metadata shortcuts. *(Optional `tcr_a`/`tcr_b` stays isolated in a separate receptor wrapper until paired-TCR phase.)* |
+| **Core Molecular (Always Present)** | `peptide`, `mhc[(groove1, groove2, stalk1, stalk2)]` | `100%` / `91.7%` *(96.3% direct 4-domain `mhcseqs 2.49.1` coverage; 100% with locus/species `B2M` fallback; friendly `resolve_mhc("HLA-A*02:01")` API)* | Required 4-domain MHC ectodomain across all jawed vertebrates; zero metadata shortcuts. *(Optional `tcr_a`/`tcr_b` stays isolated in a separate receptor wrapper until paired-TCR phase.)* |
 | **Flanks & Precursor Context** | `source_n`, `source_c`, `n_terminus`, `c_terminus` | **`82.5%`** (`94–100%` MS/bulk; backfill T-cell `0% -> ~39%`) | Drives **precursor-aware** N-extension enumeration `q = source_n[-k:] + p` (`k = 0..4`) AND **destructive internal cleavage** avoidance! |
 | **Cellular / Perturbation State** | `cell_type` (`70.9%`), `components` (`74.9%`, `71.8%` TPM), `interventions` (`11.0%`), `cytokines` (`2.5%`), `processing_pathways` (`0.6%`), `enzyme` (`100%` bulk) | Strong & perturbation-grounded | Unified conditioning for Stage 1–3 cellular reaction network & `MHCTraffickingModule`. |
 | **Proteome-Backed Source Context** *(Backfill to >80% or Drop!)* | `source_expression` (ORF/gene TPM / matched proteomics), `source_degradation_flux` (SILAC half-life / rapid-DRiP pool), **residue-level** `local_topology_localization` (SignalP / DeepTMHMM / UniProt: cytosolic vs. ER-lumen vs. TM vs. extracellular), `local_structure` (AlphaFoldDB pLDDT, RSA, distance to IDR initiation site) | Currently `0%` / `0.0002%` | **Backfill automatically via UniProt + AlphaFoldDB + PaxDb/GTEx/Shapiro matched proteomics (same pattern as `FlankResolver`), OR remove unused slots if not backfilled!** |
@@ -54,7 +54,14 @@ Inputs (Minimal Supported Causal Set):
 ─────────────────────────────────────────────────────────────────────────────────────────
 QUANTITY 0 — Intrinsic pMHC Biophysics (Shared MHC-I & MHC-II Block)
   [Strict isolation: depends ONLY on (peptide, groove1, groove2)]
-  • GrooveGeometryModule -> (open_n, open_c, pref_core_len, bulge_stiffness, reg_beta_scale)
+  • GrooveGeometryModule v2 -> (open_n, open_c, pref_core_len, stretch_stiffness,
+      bulge_stiffness, empty_a_pocket_cost, empty_f_pocket_cost, reg_beta_scale)
+      - Asymmetric stretch (L_core < pref_core_len, pulled taut) vs. bulge (L_core > pref_core_len)
+      - Explicit `_GAP_ID=20` vacant/water-bridged pocket alignments for short cores (L=7,8:
+        Mode A stretched flat `[p0..p3, GAP, p4..p7]` + Mode B vacant A-pocket `[GAP, p0..p7]`
+        like Tax8/HLA-A*02:01 + vacant F-pocket `[p0..p7, GAP]`)
+      - Variable per-allele subcore lengths: sliding 8-mer + 9-mer cores + bulged 10..15-mer cores
+        (Class II binders supported natively down to <=11-mer, including 9-11mers)
   • PMHCBiophysicsCore   -> (log10_koff, log10_kon -> log10_kd, log10_half_life, tm, td50)
   • Shared AssayMeasurementLayer -> ALL (endpoint × prep × mech × detector) binding outputs
 
@@ -102,10 +109,13 @@ QUANTITY 4 — Conditional MS Recovery & Identification Probability:  P(Y_{p,e}=
         treating unobserved peptides as unlabeled evidence rather than hard biological zeros!
 
 ─────────────────────────────────────────────────────────────────────────────────────────
-QUANTITY 5 — Simultaneous CD8+ & CD4+ T-Cell Recognition & Multi-Assay Panels
-  • Learned groove-to-coreceptor compatibility: compat(g1, g2) -> [compat_CD8, compat_CD4]
+QUANTITY 5 — Sequence-Conditioned Effector Receptor Docking & Multi-Assay T-Cell Panels
+  • Species- & receptor-agnostic docking:
+      receptor_compat(mhc[(groove1, groove2, stalk1, stalk2)], receptor_seq)
+    (friendly API maps `"CD8"`, `"CD4"`, `"NKG2A"`, `"KIR"`, `"mouse_CD8"`, `"shark_CD4"`, etc.
+     to canonical amino-acid sequences via `resolve_receptor`; emits standard bundle simultaneously)
   • Peptide-intrinsic TCR-facing recognition + thymic foreignness
-  • Emits BOTH CD8+ and CD4+ across distinct assay-causal heads for ANY MHC input:
+  • Emits all effector/assay tracks simultaneously for ANY MHC input:
       - pmhc_multimer:      f(Q0 [Kd, t_1/2], TCR_recog, compat)        [NO APC processing!]
       - functional_exog:    f(Q0 [Kd, t_1/2], TCR_recog, compat, regime) [exogenous peptide pulse]
       - functional_endog:   f(Q3 [N_surface], TCR_recog, compat, regime) [endogenous processing]
