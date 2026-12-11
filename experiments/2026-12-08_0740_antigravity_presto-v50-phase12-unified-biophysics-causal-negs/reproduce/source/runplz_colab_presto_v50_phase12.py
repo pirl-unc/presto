@@ -1591,6 +1591,160 @@ ARM_PRESETS: dict[str, dict[str, Any]] = {
             "quant_weight=0.50, quant_per_step=24"
         ),
     },
+    "W8A1_unified_groove_topo": {
+        "seed": 42,
+        "unified_pocket_bilinear": False,
+        "unified_pocket_elution_grad_scale": 0.25,
+        "pmhc_biophysics_core": False,
+        "pmhc_biophysics_soft_coop": False,
+        "apc_expressive_asinh": True,
+        "apc_adaln_swiglu": True,
+        "continuous_length_encoder": True,
+        "exogenous_loading_bypass": True,
+        "composable_processing_pathways": True,
+        "source_context_abundance": True,
+        "tcell_bio_context": True,
+        "unified_groove_geometry": True,
+        "groove_geometry_use_topology": True,
+        "imgt_pocket_slot_scheme": "mhcseqs_union58",
+        "learning_rate": 6e-5,
+        "new_module_lr_scale": 4.0,
+        "ema_decay": 0.995,
+        "elution_neg_focal_gamma": 2.50,
+        "elution_listwise_weight": 0.08,
+        "elution_listwise_temp": 1.0,
+        "quant_pairwise_rank_weight": 0.25,
+        "quant_pairwise_min_diff": 0.50,
+        "quant_pairwise_same_assay": True,
+        "decoy_loss_weight": 0.50,
+        "decoy_weight_schedule": "cosine_decay",
+        "decoy_min_weight": 0.35,
+        "otf_extra": {
+            "empirical_length_range": True,
+            "empirical_min_count": 5,
+            "class1_long_fraction": 0.0,
+            "class1_parent_length_fraction": 0.35,
+            "class2_core_fraction": 0.0,
+            "class2_parent_length_fraction": 0.35,
+            "k_uniform_final": 4,
+            "k_hard": 0,
+            "k_hard_final": 2,
+            "hard_pool_size": 32,
+            "hard_negative_weight": 0.75,
+            "curriculum_start_frac": 0.40,
+        },
+        "loss_normalization": "famo",
+        "famo_options": {
+            "prior_weights": {"elution": 0.50, "affinity": 0.25, "stability": 0.15, "tcell": 0.10},
+            "lr": 0.10,
+            "gamma": 0.005,
+            "min_weight": 0.08,
+            "max_weight": 0.62,
+        },
+        "causal_cross_endpoint_negatives": {
+            "enable_quant_nonbinder": True,
+            "quant_min_nm": 20000.0,
+            "quant_elution_weight": 0.25,
+            "quant_tcell_weight": 0.20,
+            "enable_qual_nonbinder": False,
+            "enable_unstable_half_life": True,
+            "unstable_max_min": 5.0,
+            "unstable_elution_weight": 0.15,
+            "unstable_tcell_weight": 0.15,
+            "max_emitted_per_step": 96,
+            "schedule": "cosine_decay",
+            "min_weight_scale": 0.25,
+        },
+        "include_quant_apc": True,
+        "quant_apc_version": "v2",
+        "include_mechanistic_processing": True,
+        "quant_per_step": 20,
+        "quant_weight": 0.35,
+        "quant_rank_weight": 0.15,
+        "bio_prior_anchor_weight": 0.12,
+        "description": (
+            "Wave 8A1: W7A winning stack (99.3%-flanked quant_apc_v2) + Unified Groove Geometry "
+            "(class-agnostic bulge+N/C overhang+sliding registers, allele-learned open_n/open_c/"
+            "pref_len/bulge_stiffness/reg_beta, openness-gated PFRs, gentle topology init)"
+        ),
+    },
+    "W8A2_unified_groove_seqonly": {
+        "seed": 42,
+        "unified_pocket_bilinear": False,
+        "unified_pocket_elution_grad_scale": 0.25,
+        "pmhc_biophysics_core": False,
+        "pmhc_biophysics_soft_coop": False,
+        "apc_expressive_asinh": True,
+        "apc_adaln_swiglu": True,
+        "continuous_length_encoder": True,
+        "exogenous_loading_bypass": True,
+        "composable_processing_pathways": True,
+        "source_context_abundance": True,
+        "tcell_bio_context": True,
+        "unified_groove_geometry": True,
+        "groove_geometry_use_topology": False,
+        "imgt_pocket_slot_scheme": "mhcseqs_union58",
+        "learning_rate": 6e-5,
+        "new_module_lr_scale": 4.0,
+        "ema_decay": 0.995,
+        "elution_neg_focal_gamma": 2.50,
+        "elution_listwise_weight": 0.08,
+        "elution_listwise_temp": 1.0,
+        "quant_pairwise_rank_weight": 0.25,
+        "quant_pairwise_min_diff": 0.50,
+        "quant_pairwise_same_assay": True,
+        "decoy_loss_weight": 0.50,
+        "decoy_weight_schedule": "cosine_decay",
+        "decoy_min_weight": 0.35,
+        "otf_extra": {
+            "empirical_length_range": True,
+            "empirical_min_count": 5,
+            "class1_long_fraction": 0.0,
+            "class1_parent_length_fraction": 0.35,
+            "class2_core_fraction": 0.0,
+            "class2_parent_length_fraction": 0.35,
+            "k_uniform_final": 4,
+            "k_hard": 0,
+            "k_hard_final": 2,
+            "hard_pool_size": 32,
+            "hard_negative_weight": 0.75,
+            "curriculum_start_frac": 0.40,
+        },
+        "loss_normalization": "famo",
+        "famo_options": {
+            "prior_weights": {"elution": 0.50, "affinity": 0.25, "stability": 0.15, "tcell": 0.10},
+            "lr": 0.10,
+            "gamma": 0.005,
+            "min_weight": 0.08,
+            "max_weight": 0.62,
+        },
+        "causal_cross_endpoint_negatives": {
+            "enable_quant_nonbinder": True,
+            "quant_min_nm": 20000.0,
+            "quant_elution_weight": 0.25,
+            "quant_tcell_weight": 0.20,
+            "enable_qual_nonbinder": False,
+            "enable_unstable_half_life": True,
+            "unstable_max_min": 5.0,
+            "unstable_elution_weight": 0.15,
+            "unstable_tcell_weight": 0.15,
+            "max_emitted_per_step": 96,
+            "schedule": "cosine_decay",
+            "min_weight_scale": 0.25,
+        },
+        "include_quant_apc": True,
+        "quant_apc_version": "v2",
+        "include_mechanistic_processing": True,
+        "quant_per_step": 20,
+        "quant_weight": 0.35,
+        "quant_rank_weight": 0.15,
+        "bio_prior_anchor_weight": 0.12,
+        "description": (
+            "Wave 8A2 (Pure Sequence-Only Groove Openness): Identical to W8A1 with ZERO "
+            "topology/class hint on open_n/open_c — must discover groove openness & bulge "
+            "stiffness 100% from MHC groove sequence + data"
+        ),
+    },
 }
 
 _REPO_EXCLUDES = (
@@ -1621,9 +1775,11 @@ _REPO_EXCLUDES = (
     "data/joint-apc-*",
     "data/shared-presentation-*",
     "data/presentation-*",
+    "data/reference",
     "data/mhc_index.csv",
     "*.pt",
     "*.ckpt",
+    "*.npz",
     "*.parquet",
     "*.jsonl",
     "*.jsonl.gz",
@@ -2101,6 +2257,8 @@ def run_v50_phase12_suite(
             tcell_unknown_track_fallback=True,
             monotonic_discrete_apm_gate=bool(preset.get("monotonic_discrete_apm_gate", True)),
             class2_register_temp=float(preset.get("class2_register_temp", 1.0)),
+            unified_groove_geometry=bool(preset.get("unified_groove_geometry", False)),
+            groove_geometry_use_topology=bool(preset.get("groove_geometry_use_topology", True)),
             groove_topology_embedding=True,
             assay_head_mode="monotone_calibrated",
             unified_pocket_bilinear=bool(preset["unified_pocket_bilinear"]),
@@ -2212,6 +2370,7 @@ def run_v50_phase12_suite(
             or use_bulk
             or not bool(preset.get("monotonic_discrete_apm_gate", True))
             or abs(float(preset.get("class2_register_temp", 1.0)) - 1.0) > 1e-9
+            or bool(preset.get("unified_groove_geometry", False))
             or str(preset.get("imgt_pocket_slot_scheme", "mhcseqs_union46")) != "mhcseqs_union46"
         )
         from_scratch = bool(preset.get("from_scratch", False))
@@ -2852,7 +3011,10 @@ def run_v50_phase12_suite(
                         metrics["ko_motif_probes"] = run_ko_motif_probes(ko_pred, use_mhcseqs=True)
 
                 # 4-point MS-bias separation audit (runs at every eval checkpoint)
-                from presto.training.isolated_assay_eval import compute_ms_bias_audit
+                from presto.training.isolated_assay_eval import (
+                    compute_groove_geometry_audit,
+                    compute_ms_bias_audit,
+                )
 
                 metrics["ms_bias_audit"] = compute_ms_bias_audit(
                     eval_model,
@@ -2863,6 +3025,15 @@ def run_v50_phase12_suite(
                     max_tcell=800 if include_tcell_and_priors else 400,
                     max_aff=600 if include_tcell_and_priors else 300,
                 )
+                if getattr(eval_model.config, "unified_groove_geometry", False):
+                    metrics["groove_geometry_audit"] = compute_groove_geometry_audit(
+                        eval_model,
+                        allele_catalog=mhc_map,
+                        elution_rows=[
+                            *cohort_obs_cached.get("apc", ()),
+                            *cohort_obs_cached.get("expanded", ()),
+                        ],
+                    )
             finally:
                 eval_model._fast_train_diagnostics = prev_fd
                 eval_model.train(was_training)

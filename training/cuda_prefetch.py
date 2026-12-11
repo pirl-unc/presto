@@ -52,8 +52,11 @@ def collect_encode_sequences(
     class1_overhang_registers: bool,
     source_context: bool,
     candidate_junction_mode: str,
+    unified_groove_geometry: bool = False,
 ) -> list[str]:
     """Collect deduplicated sequences in exact `Presto._encode` order."""
+    from ..models.groove_geometry import unified_candidates_cached
+
     has_tcr_id = any(name.startswith("tcr") for name in identity_tasks)
     has_c2 = "II" in mhc_classes
     sequences: dict[str, None] = {}
@@ -75,13 +78,18 @@ def collect_encode_sequences(
                     sequences[mhc.groove1] = None
                 if mhc.groove2:
                     sequences[mhc.groove2] = None
-                known = mhc.class_override or mhc.mhc_class
-                need_sliding_9mers = (has_c2 and known != "I") or (
-                    class1_overhang_registers and pep_len >= 15
-                )
-                if pep and need_sliding_9mers:
-                    for start in range(max(0, pep_len - 8)):
-                        sequences[pep[start : start + 9]] = None
+                if unified_groove_geometry:
+                    if pep:
+                        for _, core_seq, _ in unified_candidates_cached(pep):
+                            sequences[core_seq] = None
+                else:
+                    known = mhc.class_override or mhc.mhc_class
+                    need_sliding_9mers = (has_c2 and known != "I") or (
+                        class1_overhang_registers and pep_len >= 15
+                    )
+                    if pep and need_sliding_9mers:
+                        for start in range(max(0, pep_len - 8)):
+                            sequences[pep[start : start + 9]] = None
         if source_context and route in (
             "cellular",
             "tcr_cellular",
@@ -125,6 +133,7 @@ def prepack_batch_cpu(
         class1_overhang_registers=bool(config.class1_overhang_registers),
         source_context=bool(config.source_context),
         candidate_junction_mode=str(config.candidate_junction_mode),
+        unified_groove_geometry=bool(getattr(config, "unified_groove_geometry", False)),
     )
 
     buckets: dict[int, list[str]] = {}

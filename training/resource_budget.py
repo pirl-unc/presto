@@ -44,7 +44,12 @@ def microbatch_bucket_key(row: Any) -> tuple[int, int, int, int]:
     return (is_cls2, pep_len, len(mhc_tuple), flank_len)
 
 
-def estimate_row_work_units(row: Any, *, class1_overhang: bool = True) -> float:
+def estimate_row_work_units(
+    row: Any,
+    *,
+    class1_overhang: bool = True,
+    unified_groove_geometry: bool = False,
+) -> float:
     """Continuous relative VRAM/compute cost of one row across all peptide lengths (7..42+).
 
     Normalized so a single-allele 9-mer Class I row with 30-aa flanks costs ~1.0 unit:
@@ -62,7 +67,17 @@ def estimate_row_work_units(row: Any, *, class1_overhang: bool = True) -> float:
     flank_len = len(getattr(ctx, "source_n", None) or "") + len(
         getattr(ctx, "source_c", None) or ""
     )
-    n_regs = max(1, pep_len - 8) if (is_cls2 or (class1_overhang and pep_len >= 15)) else 1
+    if unified_groove_geometry:
+        if pep_len <= 9:
+            n_regs = 1
+        elif pep_len == 10:
+            n_regs = 3
+        elif pep_len <= 15:
+            n_regs = (pep_len - 8) + 3
+        else:
+            n_regs = pep_len - 8
+    else:
+        n_regs = max(1, pep_len - 8) if (is_cls2 or (class1_overhang and pep_len >= 15)) else 1
     reg_factor = 1.0 + 0.18 * float(max(0, n_regs - 1))
     len_factor = 1.0 + float(max(0, pep_len + flank_len - 39)) / 64.0
     allele_factor = 1.0 + 0.65 * float(max(0, n_alleles - 1))
@@ -99,6 +114,7 @@ def pack_microbatch_indices(
     max_rows: int,
     *,
     class1_overhang: bool = True,
+    unified_groove_geometry: bool = False,
     bucket: bool = True,
     work_multiplier: float = 1.5,
     keep_groups: bool = False,
@@ -129,7 +145,11 @@ def pack_microbatch_indices(
         cur: list[int] = []
         cur_work = 0.0
         for idx in order:
-            w = estimate_row_work_units(rows[idx], class1_overhang=class1_overhang)
+            w = estimate_row_work_units(
+                rows[idx],
+                class1_overhang=class1_overhang,
+                unified_groove_geometry=unified_groove_geometry,
+            )
             if cur and (len(cur) >= cap_rows or cur_work + w > max_work):
                 chunks.append(cur)
                 cur = [idx]
@@ -152,7 +172,14 @@ def pack_microbatch_indices(
     cur = []
     cur_work = 0.0
     for grp in groups:
-        gw = sum(estimate_row_work_units(rows[i], class1_overhang=class1_overhang) for i in grp)
+        gw = sum(
+            estimate_row_work_units(
+                rows[i],
+                class1_overhang=class1_overhang,
+                unified_groove_geometry=unified_groove_geometry,
+            )
+            for i in grp
+        )
         if cur and (len(cur) + len(grp) > cap_rows or cur_work + gw > max_work):
             chunks.append(cur)
             cur = list(grp)
@@ -439,8 +466,12 @@ def probe_micro_batch_max_rows(
         param_bytes = sum(int(p.nelement()) * int(p.element_size()) for p in model.parameters())
         act_bytes = max(float(n_probe) * _MIB, float(alloc_delta - param_bytes)) * 1.20
         class1_overhang = bool(getattr(model.config, "class1_overhang_registers", True))
+        unified_groove = bool(getattr(model.config, "unified_groove_geometry", False))
         probe_work = sum(
-            estimate_row_work_units(r, class1_overhang=class1_overhang) for r in probe_slice
+            estimate_row_work_units(
+                r, class1_overhang=class1_overhang, unified_groove_geometry=unified_groove
+            )
+            for r in probe_slice
         )
         probe_work = max(float(n_probe), float(probe_work))
         bytes_per_work = act_bytes / probe_work
