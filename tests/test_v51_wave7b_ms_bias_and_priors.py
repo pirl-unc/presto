@@ -260,6 +260,23 @@ def test_in_silico_digest_and_4enzyme_bulk_ingestion(tmp_path: Path):
         corpus_dir, classes=("I", "II"), include_bulk_proteomics=True
     )
     assert any(s["source"] == "hitlist2109_bulk_4enzyme" for s in sources)
+    # Verify ObservationIndex admits every row cleanly (measurement_lineage + group_id)
+    from presto.data.modular_sources import MANIFEST_VERSION, ObservationIndex
+
+    m_path = tmp_path / "bulk_manifest.json"
+    m_path.write_text(
+        json.dumps(
+            {
+                "schema": MANIFEST_VERSION,
+                "sources": sources,
+                "model": _mini_wave7b_config().to_dict(),
+                "training": {"max_steps": 1, "batch_size": 4, "learning_rate": 1e-4, "seed": 1},
+            }
+        ),
+        encoding="utf-8",
+    )
+    bulk_idx = ObservationIndex(m_path)
+    assert len(bulk_idx) == receipt["n_rows"]
     strata = Counter(
         {
             ("elution_observation", "I"): 1000,

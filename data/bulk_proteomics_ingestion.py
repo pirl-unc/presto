@@ -329,17 +329,19 @@ def build_bulk_proteomics_4enzyme_shard(
             n_pos += 1
             if "C" in pep:
                 pos_cys += 1
+            pos_oid = f"bulk4e:{enz}:pos:{n_pos}"
             observations.append(
                 Observation(
-                    observation_id=f"bulk4e:{enz}:pos:{n_pos}",
+                    observation_id=pos_oid,
                     source="hitlist2109_bulk_4enzyme",
                     endpoint="bulk_observation",
                     peptide=pep,
                     mhc=(),
-                    value=1.0,
+                    value=1,
                     unit="binary",
                     qualifier="=",
                     split="train",
+                    group_id=f"bulk4e:{matched_pid}",
                     context=Context(
                         source_n=nf,
                         source_c=cf,
@@ -355,6 +357,10 @@ def build_bulk_proteomics_4enzyme_shard(
                         "enzyme": enz,
                         "negative_kind": None,
                         "measured_outcome": True,
+                        "measurement_lineage": {
+                            "namespace": "hitlist2109_bulk_4enzyme",
+                            "measurement_id": pos_oid,
+                        },
                     },
                 )
             )
@@ -365,17 +371,19 @@ def build_bulk_proteomics_4enzyme_shard(
                 if "C" in np_seq:
                     neg_cys += 1
                 nnf, ncf, nis_n, nis_c = _flanks(seq, st_n, en_n)
+                neg_oid = f"bulk4e:{enz}:neg:{n_neg}"
                 observations.append(
                     Observation(
-                        observation_id=f"bulk4e:{enz}:neg:{n_neg}",
+                        observation_id=neg_oid,
                         source="hitlist2109_bulk_4enzyme",
                         endpoint="bulk_observation",
                         peptide=np_seq,
                         mhc=(),
-                        value=0.0,
+                        value=0,
                         unit="binary",
                         qualifier="=",
                         split="train",
+                        group_id=f"bulk4e:{matched_pid}",
                         context=Context(
                             source_n=nnf,
                             source_c=ncf,
@@ -391,6 +399,10 @@ def build_bulk_proteomics_4enzyme_shard(
                             "enzyme": enz,
                             "negative_kind": "same_protein_undetected_digest",
                             "measured_outcome": False,
+                            "measurement_lineage": {
+                                "namespace": "hitlist2109_bulk_4enzyme",
+                                "measurement_id": neg_oid,
+                            },
                         },
                     )
                 )
