@@ -1,118 +1,128 @@
-# Wave 8B Spec: Unified Single-Pass Causal DAG, Learned MHC Subcellular Trafficking, and Simultaneous CD4+/CD8+ Multi-Assay T-Cell Outputs
+# Wave 8B Redesign Spec: Fewer Supported Inputs → Causal Flux Latents → Rich Simultaneous Outputs
 
 **Date:** 2026-12-11
-**Status:** Design Spec (to implement cleanly after Wave 8A Colab L4 evaluation)
-**Builds on:** PR #199 (Wave 7B MS bias & biological priors) + PR #200 (Wave 8A `GrooveGeometryModule`)
+**Status:** Architectural Redesign Spec (builds directly on Wave 8A `GrooveGeometryModule`, PR #200)
+**Core Design Principle:** **Fewer inputs with high real-data support; more simultaneous, mechanistically interpretable outputs along a single generative causal chain** — eliminating dead/0% inputs, eliminating runtime `provenance` injection inside `forward()`, and reframing Presto from an endpoint-routed classifier into a **generative flux model of the immunopeptidome and T-cell response**.
 
 ---
 
-## 1. Motivation & Core Architectural Thesis
+## 1. Input Audit Decisions: Delete vs. Convert-to-Output vs. Keep/Backfill
 
-Presto models a single biological causal graph from molecular sequences and cellular state to latent biophysical quantities, and from those latents plus measurement apparatus descriptors to observed assay readouts. Today, `Presto.forward()` still branches per `Observation.endpoint`, duplicating presentation/binding/stability paths across `_pmhc`, `_staged_elution`, `_precompute_staged_elution_batch`, and `_tcell_response`, and relying on hard `if mhc_class == "I" else "II"` routing for antigen-processing machinery and T-cell lineage.
+### A. DELETE (Zero Data Support or Redundant)
+| Field | Train Coverage | Decision & Rationale |
+|---|---:|---|
+| `mhc.class_override` | `0.00%` | **DELETE.** `(groove1, groove2)` predicts MHC class to `>99.9%` accuracy and Wave 8A `GrooveGeometryModule` + Wave 8B `MHCTraffickingModule` remove hard class branching. |
+| `mhc.grooves_on_same_chain` | `0.00%` explicit | **DELETE as input** (pending Wave 8A `W8A2_seqonly` confirmation). Zero single-chain MHC-II training examples exist; sequence alone encodes chain architecture. |
+| `ordinal_values` | `0.00%` | **DELETE.** Unused dead schema surface. |
+| `auxiliary_values` | `0.00%` | **DELETE.** Unused dead schema surface. |
+| `candidate_junctions` | `0.00%` | **DELETE** (use single resolved `source_n` / `source_c` + precursor enumeration). |
+| `acquisition` / `observation` / `preparation` numeric dicts | `0.00%` | **DELETE.** Unused dead schema surface. |
+| Runtime `provenance` enrichment inside `Presto.forward()` | bridge hack | **DELETE from model.** All metadata parsing belongs strictly in offline data curation, never inside `forward()`. |
 
-Wave 8B completes the transition to the original unified causal DAG design:
+### B. CONVERT FROM INPUT $\to$ SIMULTANEOUS OUTPUTS (Eliminate Sparse Conditioning!)
+| Formerly an Input | Now Emitted Simultaneously as Outputs |
+|---|---|
+| `coreceptor` (`CD4` / `CD8`) | **Simultaneous `CD8+` and `CD4+` outputs** for ANY `(peptide, mhc)` via learned `coreceptor_compat(g1, g2) -> [compat_CD8, compat_CD4]`. |
+| `tcell_track` (`pmhc_multimer`, `soluble_factor_release`, `activation_or_proliferation`, `cytotoxicity`) | **All T-cell assay families emitted simultaneously** with distinct causal wiring (`pmhc_multimer` = Stage 2 intrinsic $K_d, t_{1/2}$ + TCR recognition, bypassing APC processing; functional assays = Stage 3 `N_surface` + TCR recognition + assay calibration). |
+| `delivery` (`preformed_pmhc` vs. `peptide` vs. `endogenous`), `in_vivo_exposure`, `culture_protocol`, `apc_context` | **`preformed_pmhc`** is already the `pmhc_multimer` output; **`exogenous_peptide`** vs. **`endogenous_presented`** and **`exposure_regime`** (`infection/vaccine`, `cancer`, `naive/autoimmune`) become **distinct counterfactual output branches** (sharing one recognition latent + regime intercept) supervised wherever training labels exist — zero missing-input ambiguity at inference! |
+| `assay_method` (`prep × mech × detector`) | **One shared Stage-1 intrinsic binding & kinetics block** across MHC-I and MHC-II emitting latent $(K_d, k_{\text{off}}, k_{\text{on}}, t_{1/2}, T_m)$ plus all calibrated assay-track readouts simultaneously. |
+
+### C. KEEP (High Data Support) & BACKFILL-OR-DROP RULE
+Every kept input must either already have strong corpus support OR be backfilled to broad coverage from public proteome resources before entering the model (no `0.0002%` orphan features!):
+
+| Input Tier | Field | Current Support | Wave 8B Rule |
+|---|---|---:|---|
+| **Core Molecular (Always Present)** | `peptide`, `mhc[(groove1, groove2)]` | `100%` / `91.7%` *(8.3% allele-less bulk/untyped MS)* | Always present; zero metadata shortcuts. *(Optional `tcr_a`/`tcr_b` stays isolated in a separate receptor wrapper until paired-TCR phase.)* |
+| **Flanks & Precursor Context** | `source_n`, `source_c`, `n_terminus`, `c_terminus` | **`82.5%`** (`94–100%` MS/bulk; backfill T-cell `0% -> ~39%`) | Drives **precursor-aware** N-extension enumeration `q = source_n[-k:] + p` (`k = 0..4`) AND **destructive internal cleavage** avoidance! |
+| **Cellular / Perturbation State** | `cell_type` (`70.9%`), `components` (`74.9%`, `71.8%` TPM), `interventions` (`11.0%`), `cytokines` (`2.5%`), `processing_pathways` (`0.6%`), `enzyme` (`100%` bulk) | Strong & perturbation-grounded | Unified conditioning for Stage 1–3 cellular reaction network & `MHCTraffickingModule`. |
+| **Proteome-Backed Source Context** *(Backfill to >80% or Drop!)* | `source_expression` (ORF/gene TPM / matched proteomics), `source_degradation_flux` (SILAC half-life / rapid-DRiP pool), **residue-level** `local_topology_localization` (SignalP / DeepTMHMM / UniProt: cytosolic vs. ER-lumen vs. TM vs. extracellular), `local_structure` (AlphaFoldDB pLDDT, RSA, distance to IDR initiation site) | Currently `0%` / `0.0002%` | **Backfill automatically via UniProt + AlphaFoldDB + PaxDb/GTEx/Shapiro matched proteomics (same pattern as `FlankResolver`), OR remove unused slots if not backfilled!** |
+| **Observation Apparatus** *(Stage 4 Only)* | `ms_assay` (7 LC-MS axes) | **`78.6%`** (`96–100%` elution/bulk) | Strictly confined to Stage 4 MS recovery & detectability model. |
+
+---
+
+## 2. Generative Causal Flux Architecture (4 + 1 Interpretable Quantities)
+
+Instead of a binary eluted-ligand classifier, Presto computes a **single top-to-bottom causal DAG** emitting **five distinct, physically interpretable latent quantities** simultaneously for any input:
 
 ```text
-Inputs (All Causal Factors):
-  Sequences:   peptide, mhc[(groove1, groove2)], source_n/c (+ termini), optional tcr_a/b
-  Cell State:  cell_type, APM components (discrete KO + continuous TPM), cytokines,
-               interventions, composable processing_pathways, delivery,
-               source_expression, source_localization, species
-  T-Cell Ctx:  in_vivo_exposure, culture_protocol, apc_context
-  Apparatus:   assay_method (prep/mech/detector), ms_assay (7 LC-MS axes), tcell_track
+Inputs (Minimal Supported Causal Set):
+  Molecular:   peptide, mhc[(groove1, groove2)], source_n/c (+ termini)
+  Source*:     [backfilled proteome context: ORF expr, deg flux, residue-level topology/loc, IDR/pLDDT]
+  Cell State:  cell_type, APM components (KO + TPM), cytokines, interventions, pathways
+  Apparatus:   ms_assay (Stage 4 observation model only)
 
-                           │
-                           ▼
-Stage 0 — Sequence-Only Trunk & Identity Auxiliaries
-  • Independent SequenceEncoder(peptide, groove1, groove2, flanks, optional TCR)
-  • Identity heads: mhc_class, mhc_species, mhc_pairing, peptide_source
+─────────────────────────────────────────────────────────────────────────────────────────
+QUANTITY 0 — Intrinsic pMHC Biophysics (Shared MHC-I & MHC-II Block)
+  [Strict isolation: depends ONLY on (peptide, groove1, groove2)]
+  • GrooveGeometryModule -> (open_n, open_c, pref_core_len, bulge_stiffness, reg_beta_scale)
+  • PMHCBiophysicsCore   -> (log10_koff, log10_kon -> log10_kd, log10_half_life, tm, td50)
+  • Shared AssayMeasurementLayer -> ALL (endpoint × prep × mech × detector) binding outputs
 
-                           │
-                           ▼
-Stage 1 — Shared Intrinsic pMHC Biophysics Block (UNIFIED across MHC-I & MHC-II)
-  [Strict boundary: NO flanks, NO APC state, NO cytokines, NO MS/T-cell context]
-  • GrooveGeometryModule(g1, g2) -> (open_n, open_c, pref_core_len, bulge_stiffness, reg_beta_scale)
-  • Unified register scoring + openness-gated PFRs + steric clash / bulge ΔG
-  • PMHCBiophysicsCore -> (log10_koff, log10_kon -> log10_kd, log10_half_life, tm, td50)
-  • Shared AssayMeasurementLayer -> ALL (endpoint × prep × mechanism × detector) binding tracks
+─────────────────────────────────────────────────────────────────────────────────────────
+QUANTITY 1 — Intracellular Peptide Generation & Availability Flux:  log J_avail(p | source, cell)
+  • Two-pool source degradation flux:  J_deg = f_rapid * J_transl + k_deg * P_mature
+    (modulates by localization/topology + IDR/proteasome initiation accessibility)
+  • Precursor-aware competing reaction network over N-extensions q in {source_n[-k:] + p}:
+      J_avail(p) = sum_{q >= p} J_gen(q) * P_survive_internal(q) * P_route_transport(q) * P_trim(q -> p)
+    explicitly scoring:
+      (a) productive C/N terminal cleavage vs. DESTRUCTIVE internal cleavage inside p,
+      (b) cytosolic survival vs. TAP transport of N-extended precursors (rescues P2-Pro!),
+      (c) ERAP1/2 sequential trimming & over-trimming protection,
+      (d) alternative routes: signal-peptide / TEIPP (ER-lumen), endosomal cathepsins, autophagy.
+  • Direct supervision: MAPP proteasome degradome, in vitro digests, Shapiro TAP1/2/ERAP1/PSMB KOs,
+    ERAP1/2 KD/OE/inhibitors, TEIPP/Morozov mechanistic datasets.
 
-                           │
-                           ▼
-Stage 2 — Learned MHC Trafficking & Loading Compartment + Cellular Presentation
-  • MHCTraffickingModule(g1, g2, apc_state, cell_type, delivery) ->
-      continuous compartment / machinery weights:
-        w_er_plc         (ER / proteasome / TAP / ERAP / tapasin PLC)
-        w_tapbpr         (post-ER / Golgi / surface TAPBPR kinetic editing)
-        w_endosomal_miic (MIIC / late endosome / CD74 / cathepsins / HLA-DM / HLA-DO;
-                          also supports professional-APC cross-presentation for Class I!)
-        w_tap_indep      (ER-lumen signal peptide / TEIPP / non-TAP route)
-  • Compartment-gated SharedProcessingModule -> processing_score
-  • Combined with Stage 1 (binding + stability) + MHC abundance ->
-      elution_presentation ("Pres", MS-free biological presentation)
+─────────────────────────────────────────────────────────────────────────────────────────
+QUANTITY 2 — Mature pMHC Loading & Editing Rate:  log J_load(p, a | J_avail, Q0, trafficking, cell)
+  • MHCTraffickingModule(g1, g2, cell_type, pathways) -> continuous route weights:
+      (w_er_plc, w_tapbpr, w_endosomal_miic, w_autophagy_ii, w_tap_indep)
+    ("where does this MHC live and how does it get loaded?")
+  • Combines route-matched J_avail(p) + available receptive HLA capacity (B2M, NLRC5, IRF2, locus TPM)
+    + association/affinity (k_on, K_d) + chaperone kinetic editing (tapasin/TAPBPR/HLA-DM/DO on k_off)
+    + cell-state competition intercept (e.g., IFNγ global competing pool shift!).
+  • Direct supervision: TAPBP/CALR/CANX/PDIA3/GANAB/SPPL3/TAPBPR/HLA-DM/HLA-DO KOs & titrations.
 
-                           │
-         ┌─────────────────┴───────────────────┐
-         ▼                                     ▼
-Stage 3A — Assay-Disentangled MS       Stage 3B — Simultaneous CD8+ & CD4+ T-Cell Panels
-  • ms_response(p, ms_assay)             • Learned coreceptor_compat(g1, g2) -> (compat_cd8, compat_cd4)
-    (anchored on 4-protease bulk MS)     • TCR-facing bulge recognition + thymic foreignness
-  • ms_observation = Pres + ms_response  • Assay-family-specific causal wiring for BOTH CD8+ and CD4+:
-                                           - pmhc_multimer:
-                                               f(Stage 1 Kd & t_1/2, recognition, compat_lineage)
-                                               [bypasses endogenous APC processing!]
-                                           - soluble_factor_release / cytotoxicity / activation:
-                                               f(Stage 2 Pres [delivery/APC-gated], recognition,
-                                                 compat_lineage, in_vivo_exposure, culture_protocol)
-                                           + per-track intercept + conditional ordinal intensity
+─────────────────────────────────────────────────────────────────────────────────────────
+QUANTITY 3 — Steady-State pMHC Abundance (Surface & Intracellular):  log N_surface(p, a, c)
+  • Physical steady-state balance:
+      log N_surface(p, a, c) = log J_load(p, a, c) + log tau_residence(k_off, cell_state)
+    separating high-flux loading from long-persistence surface accumulation, with an optional
+    intracellular-retention offset for whole-cell lysate IP vs. intact-cell surface mild acid elution.
+  • Direct supervision: isotope-calibrated quantitative MS (hipMHC-TMT, SureQuant, TOMAHAQ, LC-MRM,
+    AQUA-PRM copies/cell & fmol), mild-acid surface vs. whole-cell IP, and functional T-cell assays.
+
+─────────────────────────────────────────────────────────────────────────────────────────
+QUANTITY 4 — Conditional MS Recovery & Identification Probability:  P(Y_{p,e}=1 | N, R, D)
+  • Independent observation model (never leaks back into Q0–Q3!):
+      - IP / wash recovery R(k_off, prep_protocol)
+      - LC-MS/MS peptide detectability D(p, ms_assay) anchored on 4-protease bulk proteomics
+        (+ ProteomeTools synthetic non-tryptic spectra when ingested)
+      - Positive-unlabeled (PU) / calibrated observation likelihood:
+          P(Y=1) = sigmoid(alpha_e + beta_e * log(1 + D * R * sum_a N_{p,a,c}))
+        treating unobserved peptides as unlabeled evidence rather than hard biological zeros!
+
+─────────────────────────────────────────────────────────────────────────────────────────
+QUANTITY 5 — Simultaneous CD8+ & CD4+ T-Cell Recognition & Multi-Assay Panels
+  • Learned groove-to-coreceptor compatibility: compat(g1, g2) -> [compat_CD8, compat_CD4]
+  • Peptide-intrinsic TCR-facing recognition + thymic foreignness
+  • Emits BOTH CD8+ and CD4+ across distinct assay-causal heads for ANY MHC input:
+      - pmhc_multimer:      f(Q0 [Kd, t_1/2], TCR_recog, compat)        [NO APC processing!]
+      - functional_exog:    f(Q0 [Kd, t_1/2], TCR_recog, compat, regime) [exogenous peptide pulse]
+      - functional_endog:   f(Q3 [N_surface], TCR_recog, compat, regime) [endogenous processing]
+      - per-track readouts (ELISpot, ICS, proliferation, cytotoxicity) + ordinal intensity (low/med/high)
 ```
 
 ---
 
-## 2. Detailed Component Specifications
+## 3. Phased Execution Plan (No Big-Bang Risk)
 
-### 2.1 Simultaneous Full-DAG Inference (`Presto.predict_all(...)`)
-- Single clean API taking `(peptide, mhc, context=Context(), ...)` (or batched `Sequence[Observation]`):
-  - Runs Stage 0 $\to$ Stage 1 $\to$ Stage 2 $\to$ Stage 3A & 3B in **one shared pass**.
-  - Returns a structured `FullPrediction` containing:
-    - `biophysics`: `{log10_kd, log10_koff, log10_kon, log10_half_life, tm, td50}`
-    - `binding_tracks`: all `(endpoint, prep, mech, detector)` values (shared block for MHC-I and MHC-II)
-    - `groove_geometry`: `{open_n, open_c, pref_core_len, bulge_stiffness, reg_beta_scale, register_weights}`
-    - `trafficking`: `{w_er_plc, w_tapbpr, w_endosomal_miic, w_tap_indep}`
-    - `processing`: `{cleavage, transport, trimming, chaperone_edit, total_processing}`
-    - `presentation`: `{elution_presentation (Pres), ms_response, ms_observation (MS_Obs)}`
-    - `tcell`: `{"CD8": {track_key: (logit, intensity_logits), ...}, "CD4": {track_key: (logit, intensity_logits), ...}}` plus `coreceptor_compatibility`
-    - `identity`: `{mhc_class, mhc_species, mhc_pairing, peptide_source}`
-- **Training compatibility:** During `train()`, the exact same unified DAG runs, skipping ONLY leaf autograd heads whose loss weight is `0` for a given row (e.g., skipping 36 CD4/CD8 T-cell track readouts on 840 synthetic elution decoys) while guaranteeing **100% identical** Stage 1 & Stage 2 math across all endpoints.
-
-### 2.2 `MHCTraffickingModule`: Where an MHC Lives & How It Gets Loaded
-- Predicts 4 bounded compartment weights in `[0, 1]` from `(enc_g1, enc_g2)` + APC cell-type/pathway context:
-  1. `w_er_plc`: gates `PSMB5/8/9/10`, `TAP1/2`, `ERAP1/2`, `TAPBP`, `CALR`, `CANX`, `PDIA3`, `GANAB`, `B2M`, `NLRC5`. Captures continuous allele-to-allele tapasin dependence (e.g., `HLA-B*44:02` high vs. `HLA-B*27:05` low) instead of a binary Class I flag.
-  2. `w_tapbpr`: gates TAPBPR kinetic proofreading (high on TAPBPR-interactive allotypes like `HLA-A*68:02`/`A*02:01`, or explicitly activated via `processing_pathways["tapbpr"]`).
-  3. `w_endosomal_miic`: gates `CIITA`, `CD74`, `CTSS/L/B`, `LGMN`, `IFI30`, `HLA_DM`, `HLA_DO`. High for MHC-II heterodimers, and conditioned on APC `cell_type` so professional cross-presenting APCs (`modc`, `cDC1`) can learn nonzero endosomal/vacuolar cross-presentation for Class I!
-  4. `w_tap_indep`: gates ER-lumen signal-peptide / TEIPP presentation (boosted when `source_localization == "er_lumen_signal"` and resilient under `TAP1/2 == lost`).
-- **Causal invariance preserved:** When a compartment weight approaches `0` (e.g., `w_er_plc -> 0` for Class II, `w_endosomal_miic -> 0` for non-cross-presenting Class I), knockouts in the irrelevant compartment automatically produce `0` effect, recovering our verified `II_B2M = 0.000` and `I_CIITA = 0.000` invariants continuously!
-
-### 2.3 Simultaneous CD4+ and CD8+ T-Cell Outputs with Assay-Specific Causal Logic
-- Every `(peptide, mhc, context)` produces BOTH `CD8` and `CD4` predictions across all T-cell assay families:
-  - **Coreceptor compatibility head:** `compat_logits = coreceptor_head(enc_g1, enc_g2)` (`2`-dim: `[CD8, CD4]`), supervised by observed T-cell lineage labels plus MHC-class compatibility priors, adding an explicit physical compatibility term to each lineage's outputs (so Class I naturally suppresses `CD4` and Class II naturally suppresses `CD8`, without hardcoding cross-reactive exceptions to $-\infty$).
-  - **Assay-family-specific causal wiring:**
-    - `pmhc_multimer`: reads `binding_supply` ($K_d$) + `stability_supply` ($t_{1/2}$) + `tcr_recognition` + `compat[lineage]` — **explicitly zero weight on endogenous APC processing** (multimers are preformed in vitro!).
-    - `soluble_factor_release`, `cytotoxicity`, `activation_or_proliferation`: read full `elution_presentation` (`Pres`, which already respects `delivery="peptide"` vs. `"endogenous"` and `apc_context="t2_tap_deficient"`!) + `tcr_recognition` + `compat[lineage]` + `bio_context(in_vivo_exposure, culture_protocol, apc_context)`.
-
----
-
-## 3. Data Readiness & Corpus Backfill Prerequisites
-
-*(Populated directly from exact `6.68M`-row corpus coverage audit — see `scratch/corpus_input_coverage.json`.)*
-Before launching Wave 8B, backfill the highest-leverage sparse metadata fields that ALREADY exist in raw Hitlist tables:
-1. `tcell_cls1` / `tcell_cls2` flanks (`0% -> ~39%` directly mappable in `peptide_mappings.parquet`), `delivery`, `in_vivo_exposure`, `culture_protocol`, and `apc_context`.
-2. `source_expression` & `source_localization` from matched proteomics / UniProt subcellular annotations (especially for Shapiro HAP1 bulk proteomics + TEIPP TAP-KO).
-3. `ms_assay` protocol tags (`alkylation_state`, `fragmentation_mode`, `labeling_chemistry`, `acquisition_mode`) from Hitlist 2.109 metadata.
-
----
-
-## 4. Verification Plan
-1. Strict full-DAG consistency test: `model.predict_all(obs)` values match `model.forward([obs_ep])` to `< 1e-5` for every endpoint (`ic50`, `half_life`, `elution_observation`, `tcell_response` CD8 & CD4).
-2. Strict causal isolation test: perturbing `source_n/c`, `APC` KOs, `cytokines`, `ms_assay`, or `in_vivo_exposure` causes **exact `0.000000`** change to Stage 1 (`biophysics`, `binding_tracks`, `groove_geometry`).
-3. Multimer causal bypass test: perturbing `TAP1 KO` or `source_n/c` causes **exact `0.000000`** change to `tcell["CD8"]["pmhc_multimer"]`, while strongly shifting endogenous `tcell["CD8"]["soluble_factor_release"]`.
-4. Controlled Colab L4 ablation (`W8B1_full_dag_trafficking_cd4cd8`) anchored against the Wave 8A winner.
+1. **Wave 8A (LIVE NOW on Colab L4):** Validate `GrooveGeometryModule` (`W8A1_topo` vs. `W8A2_seqonly`) — proves whether `(groove1, groove2)` sequence alone discovers continuous N/C openness and eliminates `grooves_on_same_chain` + `class_override`.
+2. **Wave 8B-1 — Clean Corpus & Input Pruning:**
+   - Materialize T-cell biological metadata + flanks directly into `tcell_cls1/2.parquet` and delete runtime `provenance` injection from `models/presto.py`.
+   - Backfill **Tier-1/2 proteome-wide static features** (`local_topology_localization` via UniProt/SignalP/TM, `local_structure` via AlphaFoldDB pLDDT/IDR, `source_expression` / `degradation_flux` from PaxDb/Shapiro/SILAC) to `>80%` coverage across mapped human/mouse rows (dropping any field that stays sparse!).
+   - Prune dead `0%` input fields (`class_override`, `ordinal_values`, `auxiliary_values`, `candidate_junctions`, empty numeric dicts).
+3. **Wave 8B-2 — Unified Single-Pass Full-DAG & 4-Quantity Flux Factorization:**
+   - Implement `Presto.predict_all(...)` emitting Q0–Q5 simultaneously from one shared forward pass.
+   - Add precursor-aware N-extension & internal-cleavage scoring (`Q1`), `MHCTraffickingModule` (`Q2`), explicit `log J_load + log tau_res` steady-state abundance (`Q3`), `k_off`-aware IP recovery + PU MS observation (`Q4`), and simultaneous `CD8+` & `CD4+` assay-causal T-cell panels (`Q5`).
+4. **Wave 8B-3 — Disambiguating Evaluation & Ablations:**
+   - Hold out entire **source proteins, protein families, cell lines, HLA alleles, and laboratories** separately alongside our existing strict zero-overlap embargo, so every new source/flux feature must prove genuine out-of-protein & out-of-lab lift!
