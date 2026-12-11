@@ -483,14 +483,14 @@ class APCContrastPool:
             if exempt_editors and gene in _REPERTOIRE_EDITOR_GENES:
                 continue
             polarity = apm_gene_direction(gene)
-            sign = (-1.0 if kind in ("knockout", "knockdown") else 1.0) * polarity
-            severity = 0.5 if kind == "knockdown" else 1.0
+            sign = (-1.0 if kind in ("knockout", "knockdown", "inhibitor") else 1.0) * polarity
+            severity = 0.5 if kind in ("knockdown", "inhibitor") else 1.0
             if gene in HLA_LOCUS_GENES:
                 pool = by_hla_locus.get(gene, [])
                 if not pool and gene == "HLA-B":
                     pool = by_present_claim.get(("I", f"intervention:{claim}"), [])
                 for idx in pool[:256]:
-                    if kind in ("knockout", "knockdown"):
+                    if kind in ("knockout", "knockdown", "inhibitor"):
                         self.yield_buckets[f"gene:{gene}"].append(
                             (idx, {claim: "present"}, {}, {}, {}, -1.0 * severity)
                         )
