@@ -1777,7 +1777,6 @@ _REPO_EXCLUDES = (
     "data/presentation-*",
     "data/reference",
     "data/mhc_index.csv",
-    "legacy",
     "*.pt",
     "*.ckpt",
     "*.npz",
