@@ -427,6 +427,7 @@ class PrestoConfig:
     pmhc_pfr_conditioning: bool = False
     pmhc_refine: bool = False
     register_pooling_mode: str = "normalized"
+    class2_register_temp: float = 1.0
     elution_pmhc_residual: bool = False
     elution_mhc_abundance: bool = False
     class1_overhang_registers: bool = False
@@ -530,6 +531,13 @@ class PrestoConfig:
             raise ValueError("pmhc_refine must be boolean")
         if self.register_pooling_mode not in ("normalized", "thermodynamic"):
             raise ValueError("register_pooling_mode must be 'normalized' or 'thermodynamic'")
+        if (
+            isinstance(self.class2_register_temp, bool)
+            or not isinstance(self.class2_register_temp, (int, float))
+            or not math.isfinite(float(self.class2_register_temp))
+            or float(self.class2_register_temp) <= 0.0
+        ):
+            raise ValueError("class2_register_temp must be a positive finite float")
         if type(self.elution_pmhc_residual) is not bool:
             raise ValueError("elution_pmhc_residual must be boolean")
         if self.elution_pmhc_residual and self.elution_staging != "affinity_downstream":
@@ -980,6 +988,8 @@ class PrestoConfig:
             del data["pmhc_refine"]
         if self.register_pooling_mode == "normalized":
             del data["register_pooling_mode"]
+        if float(self.class2_register_temp) == 1.0:
+            del data["class2_register_temp"]
         if not self.elution_pmhc_residual:
             del data["elution_pmhc_residual"]
         if not self.elution_mhc_abundance:
@@ -3688,19 +3698,29 @@ class Presto(nn.Module):
                     _eval_head(hname, ks, feats)
         return logits_cache, probs_cache
 
-    def _register_beta(self) -> float:
-        return math.log(10.0) if self.config.register_pooling_mode == "thermodynamic" else 1.0
+    def _register_beta(self, mhc_class: str | None = None) -> float:
+        base = math.log(10.0) if self.config.register_pooling_mode == "thermodynamic" else 1.0
+        if mhc_class == "II" and float(self.config.class2_register_temp) != 1.0:
+            return base / float(self.config.class2_register_temp)
+        return base
 
     @staticmethod
-    def _pool_registers_impl(scores, direction, *, mode: str = "normalized"):
+    def _pool_registers_impl(
+        scores,
+        direction,
+        *,
+        mode: str = "normalized",
+        temp: float = 1.0,
+    ):
         """Pool candidate binding registers (`normalized` or physical `thermodynamic`).
 
         In `thermodynamic` mode, uses physical log10 partition-function pooling
-        `direction * logsumexp(ln(10) * direction * scores) / ln(10)` without the
-        unphysical `-log(R)` penalty against longer peptides; Class I singletons
-        (`R == 1`) are exact identities under both modes.
+        `direction * logsumexp(beta * direction * scores) / beta` (where
+        `beta = ln(10) / temp`) without the unphysical `-log(R)` penalty against
+        longer peptides; Class I singletons (`R == 1`) are exact identities.
         """
-        beta = math.log(10.0) if mode == "thermodynamic" else 1.0
+        base = math.log(10.0) if mode == "thermodynamic" else 1.0
+        beta = base / float(temp) if float(temp) != 1.0 else base
         signed = direction * scores * beta
         weights = signed.softmax(0)
         if len(scores) == 1:
@@ -3708,17 +3728,22 @@ class Presto(nn.Module):
         if mode == "thermodynamic":
             value = direction * torch.logsumexp(signed, 0) / beta
         else:
-            value = direction * (torch.logsumexp(signed, 0) - math.log(len(scores)))
+            value = direction * (torch.logsumexp(signed, 0) - math.log(len(scores))) / beta
         return value, weights
 
     class _PoolRegistersBinding:
         def __get__(self, instance, owner=None):
             if instance is None:
                 return owner._pool_registers_impl
-            return lambda scores, direction, *, mode=None: owner._pool_registers_impl(
-                scores,
-                direction,
-                mode=instance.config.register_pooling_mode if mode is None else mode,
+            return lambda scores, direction, *, mode=None, mhc_class=None: (
+                owner._pool_registers_impl(
+                    scores,
+                    direction,
+                    mode=instance.config.register_pooling_mode if mode is None else mode,
+                    temp=(
+                        float(instance.config.class2_register_temp) if mhc_class == "II" else 1.0
+                    ),
+                )
             )
 
     _pool_registers = _PoolRegistersBinding()
@@ -4149,7 +4174,9 @@ class Presto(nn.Module):
         if precomputed_affinity is None:
             affinity = self._apply_elution_affinity_grad_scale(affinity)
         pooled, attention = self._pool_registers(
-            affinity, endpoint_spec(affinity_endpoint).register_direction
+            affinity,
+            endpoint_spec(affinity_endpoint).register_direction,
+            mhc_class=mhc_class,
         )
         if self.config.elution_pmhc_residual:
             cls_idx = 0 if (mhc_class or "I") == "I" else 1
@@ -4209,7 +4236,9 @@ class Presto(nn.Module):
             total = binding + processing
             terms = {"binding": binding, "processing": processing}
         log_weights = (
-            endpoint_spec(affinity_endpoint).register_direction * affinity * self._register_beta()
+            endpoint_spec(affinity_endpoint).register_direction
+            * affinity
+            * self._register_beta(mhc_class)
         ).log_softmax(0)
         if self.config.elution_pmhc_residual:
             if precomputed_pmhc_res is not None:
@@ -4256,6 +4285,7 @@ class Presto(nn.Module):
             stability, _ = self._pool_registers(
                 stab_scores,
                 endpoint_spec("half_life").register_direction,
+                mhc_class=mhc_class,
             )
             if self.config.elution_pmhc_residual:
                 cls_idx = 0 if (mhc_class or "I") == "I" else 1
@@ -4432,7 +4462,7 @@ class Presto(nn.Module):
             detached_log_w = (
                 endpoint_spec(aff_ep).register_direction
                 * precomputed_affinity.detach()
-                * self._register_beta()
+                * self._register_beta(mhc_class)
             ).log_softmax(0)
             shared_terms["selection_detached_pool"] = torch.logsumexp(
                 detached_log_w + shared_selection, 0
@@ -4481,7 +4511,12 @@ class Presto(nn.Module):
             null_ctx = pep_emb.new_zeros(ctx_width)
             val = self._processing_score(torch.cat([pep_emb, null_ctx]), mhc_class)
             if self.config.elution_junction_processing:
-                corr_j, _ = self.elution_junction(row_b, token_states, mhc_class, None)
+                j_state = (
+                    pep_emb.new_zeros(self.elution_junction.state_width)
+                    if getattr(self.elution_junction, "state_width", 0)
+                    else None
+                )
+                corr_j, _ = self.elution_junction(row_b, token_states, mhc_class, j_state)
                 val = val + corr_j
             if self.config.elution_shared_processing:
                 val = val + self.elution_shared.supply_core_only(row_b, token_states, mhc_class)
@@ -5126,12 +5161,16 @@ class Presto(nn.Module):
                     )
                     if self.config.tcell_register_aligned_supply:
                         if det_aff is not None:
-                            pooled_aff, aff_attn = self._pool_registers(det_aff, -1)
+                            pooled_aff, aff_attn = self._pool_registers(
+                                det_aff, -1, mhc_class=mhc_class
+                            )
                         else:
                             pooled_aff = None
                             aff_attn = hidden.new_full((len(hidden),), 1.0 / max(1, len(hidden)))
                         pooled_stab = (
-                            self._pool_registers(det_stab, 1)[0] if det_stab is not None else None
+                            self._pool_registers(det_stab, 1, mhc_class=mhc_class)[0]
+                            if det_stab is not None
+                            else None
                         )
                         pooled_pres = None
                         if self.staged_elution and self.has_cellular:
@@ -5352,6 +5391,7 @@ class Presto(nn.Module):
                                         self._pool_registers(
                                             values["conditional_intensity"][:, level],
                                             spec.register_direction,
+                                            mhc_class=mhc_class,
                                         )[0]
                                         for level in range(
                                             values["conditional_intensity"].shape[-1]
@@ -5425,15 +5465,21 @@ class Presto(nn.Module):
                             )
                         )
                         scores = recog_scores
-                        value, attention = self._pool_registers(scores, spec.register_direction)
+                        value, attention = self._pool_registers(
+                            scores, spec.register_direction, mhc_class=mhc_class
+                        )
                         recog_pooled, _ = self._pool_registers(
-                            recog_scores, spec.register_direction
+                            recog_scores, spec.register_direction, mhc_class=mhc_class
                         )
-                        tcr_pooled, _ = self._pool_registers(tcr_scores, spec.register_direction)
+                        tcr_pooled, _ = self._pool_registers(
+                            tcr_scores, spec.register_direction, mhc_class=mhc_class
+                        )
                         tcr_raw_pooled, _ = self._pool_registers(
-                            tcr_raw_scores, spec.register_direction
+                            tcr_raw_scores, spec.register_direction, mhc_class=mhc_class
                         )
-                        sup_pooled, _ = self._pool_registers(sup_scores, spec.register_direction)
+                        sup_pooled, _ = self._pool_registers(
+                            sup_scores, spec.register_direction, mhc_class=mhc_class
+                        )
                         terms = {
                             "tcell_recognition": recog_pooled,
                             "tcr_bulge_propensity": tcr_pooled,
@@ -5444,29 +5490,36 @@ class Presto(nn.Module):
                             mm_p, _ = self._pool_registers(
                                 pos_by_track["__tcell_multimer_binding__"],
                                 spec.register_direction,
+                                mhc_class=mhc_class,
                             )
                             terms["tcell_multimer_binding"] = mm_p
                         if "__tcell_functional_response__" in pos_by_track:
                             fn_p, _ = self._pool_registers(
                                 pos_by_track["__tcell_functional_response__"],
                                 spec.register_direction,
+                                mhc_class=mhc_class,
                             )
                             terms["tcell_functional_response"] = fn_p
                         if fast_single_tcell:
                             positivity, _ = self._pool_registers(
-                                pos_by_track[selected_tcell.key], spec.register_direction
+                                pos_by_track[selected_tcell.key],
+                                spec.register_direction,
+                                mhc_class=mhc_class,
                             )
                             tcell_panel[selected_tcell.key].append(weight * positivity)
                         else:
                             for key, values in track_outputs.items():
                                 positivity, _ = self._pool_registers(
-                                    pos_by_track[key], spec.register_direction
+                                    pos_by_track[key],
+                                    spec.register_direction,
+                                    mhc_class=mhc_class,
                                 )
                                 ordinal = torch.stack(
                                     [
                                         self._pool_registers(
                                             values["conditional_intensity"][:, level],
                                             spec.register_direction,
+                                            mhc_class=mhc_class,
                                         )[0]
                                         for level in range(
                                             values["conditional_intensity"].shape[-1]
@@ -5481,7 +5534,9 @@ class Presto(nn.Module):
                                 and selected_tcell.key in pos_by_track
                             ):
                                 positivity, _ = self._pool_registers(
-                                    pos_by_track[selected_tcell.key], spec.register_direction
+                                    pos_by_track[selected_tcell.key],
+                                    spec.register_direction,
+                                    mhc_class=mhc_class,
                                 )
                                 tcell_panel[selected_tcell.key].append(weight * positivity)
                 else:
@@ -5489,16 +5544,21 @@ class Presto(nn.Module):
                     # output descriptor cannot alter biological computation or attention.
                     diagnostic_key = next(iter(tcell_panel))
                     scores = track_outputs[diagnostic_key]["positivity"]
-                    value, attention = self._pool_registers(scores, spec.register_direction)
+                    value, attention = self._pool_registers(
+                        scores, spec.register_direction, mhc_class=mhc_class
+                    )
                     for key, values in track_outputs.items():
                         positivity, _ = self._pool_registers(
-                            values["positivity"], spec.register_direction
+                            values["positivity"],
+                            spec.register_direction,
+                            mhc_class=mhc_class,
                         )
                         ordinal = torch.stack(
                             [
                                 self._pool_registers(
                                     values["conditional_intensity"][:, level],
                                     spec.register_direction,
+                                    mhc_class=mhc_class,
                                 )[0]
                                 for level in range(values["conditional_intensity"].shape[-1])
                             ]
@@ -5583,7 +5643,9 @@ class Presto(nn.Module):
                     ).to(dtype=scores.dtype)
                 if qb_al_off is not None:
                     scores = scores + qb_al_off
-                value, attention = self._pool_registers(scores, spec.register_direction)
+                value, attention = self._pool_registers(
+                    scores, spec.register_direction, mhc_class=mhc_class
+                )
             if not tcell_panel or selected_tcell is not None:
                 pooled.append(weight * value)
             if panel:
@@ -5632,7 +5694,9 @@ class Presto(nn.Module):
                         assay_scores = assay_scores + cls_off
                     if qb_al_off_panel is not None:
                         assay_scores = assay_scores + qb_al_off_panel.to(dtype=assay_scores.dtype)
-                    track_value, _ = self._pool_registers(assay_scores, spec.register_direction)
+                    track_value, _ = self._pool_registers(
+                        assay_scores, spec.register_direction, mhc_class=mhc_class
+                    )
                     panel[selected_assay.key].append(weight * track_value)
                 else:
                     allele_repr_panel = (
@@ -5665,7 +5729,9 @@ class Presto(nn.Module):
                             assay_scores = assay_scores + qb_al_off_panel.to(
                                 dtype=assay_scores.dtype
                             )
-                        track_value, _ = self._pool_registers(assay_scores, spec.register_direction)
+                        track_value, _ = self._pool_registers(
+                            assay_scores, spec.register_direction, mhc_class=mhc_class
+                        )
                         panel[key].append(weight * track_value)
             fast_diag_flag = bool(getattr(self, "_fast_train_diagnostics", False))
             register_info.append(
@@ -6944,7 +7010,6 @@ class Presto(nn.Module):
             if proc_flat is not None
             else torch.stack([v[4]["class_processing"] for v in valid], dim=0)
         )
-        beta = self._register_beta()
         thermo = self.config.register_pooling_mode == "thermodynamic"
         stab_dir = endpoint_spec("half_life").register_direction if self.elution_stability else 1
         fast_diag = bool(getattr(self, "_fast_train_diagnostics", False))
@@ -6988,6 +7053,7 @@ class Presto(nn.Module):
 
         for grp_i, ((mc, r_len), c_idxs) in enumerate(group_items):
             cls_idx = 0 if mc == "I" else 1
+            beta = self._register_beta(mc)
             m_cnt = len(c_idxs)
             c_idx_t = c_idx_splits[grp_i]
             reg_idx_t = reg_idx_splits[grp_i]
@@ -7010,7 +7076,9 @@ class Presto(nn.Module):
                 if thermo:
                     pooled_aff = aff_dir * torch.logsumexp(signed_aff, dim=1) / beta
                 else:
-                    pooled_aff = aff_dir * (torch.logsumexp(signed_aff, dim=1) - math.log(r_len))
+                    pooled_aff = (
+                        aff_dir * (torch.logsumexp(signed_aff, dim=1) - math.log(r_len)) / beta
+                    )
 
             if self.config.elution_pmhc_residual:
                 lin_w = nn.functional.softplus(self.elution_binding_linear[cls_idx])
@@ -7113,8 +7181,8 @@ class Presto(nn.Module):
                     if thermo:
                         pooled_stab = stab_dir * torch.logsumexp(signed_st, dim=1) / beta
                     else:
-                        pooled_stab = stab_dir * (
-                            torch.logsumexp(signed_st, dim=1) - math.log(r_len)
+                        pooled_stab = (
+                            stab_dir * (torch.logsumexp(signed_st, dim=1) - math.log(r_len)) / beta
                         )
                 if self.config.elution_pmhc_residual:
                     raw_sw = self.elution_stability_class_weight[cls_idx]

@@ -659,6 +659,7 @@ def train_step(
     tcell_ranking_weight: float = 0.0,
     elution_listwise_weight: float = 0.0,
     elution_listwise_temp: float = 1.0,
+    elution_listwise_target: str = "presentation",
     quant_pairwise_rank_weight: float = 0.0,
     quant_pairwise_min_diff: float = 0.5,
     quant_pairwise_same_assay: bool = False,
@@ -817,7 +818,6 @@ def train_step(
         and normalization in ("observation_mean", "per_endpoint", "famo")
         and ranking is None
         and state_contrast is None
-        and processing_bulk_decorr_weight == 0
     ):
         from .resource_budget import pack_microbatch_indices
 
@@ -875,6 +875,7 @@ def train_step(
         tb_l2_accum = torch.zeros((), device=model.device, dtype=torch.float32)
         raw_fam_accum: dict[str, torch.Tensor] = {}
         raw_fam_w: dict[str, float] = {}
+        mb_bulk_items: list[tuple[Observation, torch.Tensor]] = []
         saw_res_l2 = saw_ms_l2 = saw_delta_l2 = saw_tcr_l2 = saw_tb_l2 = False
         has_grad = False
         is_cuda_step = model.device.type == "cuda"
@@ -927,6 +928,7 @@ def train_step(
                             ch_orig,
                             ch_out,
                             temperature=elution_listwise_temp,
+                            target=elution_listwise_target,
                             fast_elut_aux=fast_elut_aux,
                         )
                         if ch_elut_lw is not None and ch_bags > 0:
@@ -1129,6 +1131,17 @@ def train_step(
                                 * float(crystal_register_loss_weight)
                                 * torch.stack(reg_ce_terms).mean()
                             )
+                    if processing_bulk_decorr_weight > 0 and hasattr(
+                        model, "bulk_processing_probe"
+                    ):
+                        for row_b, out_b in zip(ch_orig, ch_out, strict=True):
+                            if (
+                                row_b.endpoint == "bulk_observation"
+                                and "ms_response" in out_b.components
+                            ):
+                                mb_bulk_items.append(
+                                    (row_b, out_b.components["ms_response"].float().detach())
+                                )
                     if weighted_ch.requires_grad:
                         has_grad = True
                         if not is_cuda_step and not torch.isfinite(weighted_ch):
@@ -1237,6 +1250,41 @@ def train_step(
                         aux_loss_terms.append(float(bio_prior_anchor_weight) * bio_term.float())
                         for _k, _v in bio_parts.items():
                             _record_part(_k, _v)
+                if (
+                    processing_bulk_decorr_weight > 0
+                    and hasattr(model, "bulk_processing_probe")
+                    and len(mb_bulk_items) >= 4
+                ):
+                    bulk_rows = [row_b for row_b, _ in mb_bulk_items]
+                    ms_list = []
+                    use_elut_delta = getattr(
+                        model.config, "ms_elution_alkylation_delta", False
+                    ) and hasattr(model, "ms_elution_alkylation")
+                    with torch.no_grad():
+                        for row_b, ms_b in mb_bulk_items:
+                            if use_elut_delta:
+                                _, elut_d = model.ms_elution_alkylation(
+                                    row_b.peptide,
+                                    is_elution=True,
+                                    device=ms_b.device,
+                                    dtype=ms_b.dtype,
+                                )
+                                ms_list.append(ms_b + elut_d.float().detach())
+                            else:
+                                ms_list.append(ms_b)
+                    ms_vec = torch.stack(ms_list)
+                    ms_norm = (ms_vec - ms_vec.mean()) / (ms_vec.std(unbiased=False) + 1e-6)
+                    decorr_terms = []
+                    for cls_b in model.config.mhc_classes:
+                        p_vec = model.bulk_processing_probe(bulk_rows, cls_b).float()
+                        p_std = p_vec.std(unbiased=False)
+                        p_valid = (p_std > 1e-6).to(dtype=p_vec.dtype)
+                        p_norm = (p_vec - p_vec.mean()) / (p_std + 1e-6)
+                        decorr_terms.append(p_valid * (p_norm * ms_norm).mean().pow(2))
+                    if decorr_terms:
+                        decorr_loss = torch.stack(decorr_terms).mean()
+                        aux_loss_terms.append(float(processing_bulk_decorr_weight) * decorr_loss)
+                        _record_part("processing_bulk_decorr", decorr_loss)
                 if aux_loss_terms:
                     aux_total = sum(aux_loss_terms[1:], aux_loss_terms[0])
                     if aux_total.requires_grad:
@@ -1341,6 +1389,7 @@ def train_step(
                 rows,
                 outputs,
                 temperature=elution_listwise_temp,
+                target=elution_listwise_target,
                 fast_elut_aux=fast_elut_aux_pre,
             )
             if elut_lw is not None:
@@ -2250,6 +2299,8 @@ def initialize_from_checkpoint(
     new_sca = bool(new.get("source_context_abundance", False))
     old_tbc = bool(old.get("tcell_bio_context", False))
     new_tbc = bool(new.get("tcell_bio_context", False))
+    old_c2t = float(old.get("class2_register_temp", 1.0))
+    new_c2t = float(new.get("class2_register_temp", 1.0))
     interaction_expanded = (
         (old_im == "anchor_v2" and new_im == "anchor_v3")
         or (not old_gse and new_gse)
@@ -2273,7 +2324,7 @@ def initialize_from_checkpoint(
         or (not old_tccb and new_tccb)
         or (not previous.config.tcell_class_coreceptor and model.config.tcell_class_coreceptor)
         or (not old_mtpm and new_mtpm)
-        or (not old_mdap and new_mdap)
+        or (old_mdap != new_mdap)
         or (not old_tstr and new_tstr)
         or (not old_tutf and new_tutf)
         or (not old_iaao and new_iaao)
@@ -2297,6 +2348,7 @@ def initialize_from_checkpoint(
         or (not old_cpw and new_cpw)
         or (not old_sca and new_sca)
         or (not old_tbc and new_tbc)
+        or (abs(old_c2t - new_c2t) > 1e-9)
     )
     if old_im != new_im and not (old_im == "anchor_v2" and new_im == "anchor_v3"):
         raise ValueError(f"unsupported interaction_mode migration: {old_im} -> {new_im}")
@@ -2342,7 +2394,7 @@ def initialize_from_checkpoint(
         raise ValueError("cannot remove pretrained tcell_class_bias")
     if old_mtpm and not new_mtpm:
         raise ValueError("cannot remove pretrained monotonic_tpm_gate")
-    if old_mdap and not new_mdap:
+    if old_mdap and not new_mdap and not allow_interaction_expansion:
         raise ValueError("cannot remove pretrained monotonic_discrete_apm_gate")
     if old_iaao and not new_iaao:
         raise ValueError("cannot remove pretrained imgt_allele_assay_offset")
@@ -2636,6 +2688,12 @@ def initialize_from_checkpoint(
                             "stability_method_offset.",
                         )
                     )
+                )
+                or (
+                    allow_interaction_expansion
+                    and old_mdap
+                    and not new_mdap
+                    and name in ("apm_state.discrete_mono_raw", "apm_state.discrete_mono_sign")
                 )
             ):
                 continue

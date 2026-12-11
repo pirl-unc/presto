@@ -40,6 +40,7 @@ CONTROL_DEFAULTS = {
     "on_the_fly_elution_decoys": None,
     "elution_listwise_weight": 0.0,
     "elution_listwise_temp": 1.0,
+    "elution_listwise_target": "presentation",
     "quant_pairwise_rank_weight": 0.0,
     "quant_pairwise_min_diff": 0.5,
     "quant_pairwise_same_assay": False,
@@ -137,6 +138,8 @@ def validate_controls(training, config, balance_by):
         pval = control(training, pos_key)
         if not _number(pval) or pval <= 0:
             raise ValueError(f"{pos_key} must be positive finite")
+    if control(training, "elution_listwise_target") not in ("presentation", "ms_observation"):
+        raise ValueError("elution_listwise_target must be 'presentation' or 'ms_observation'")
     if type(control(training, "quant_pairwise_same_assay")) is not bool:
         raise ValueError("quant_pairwise_same_assay must be boolean")
     swap_prob = control(training, "tcell_coreceptor_swap_prob")
@@ -732,18 +735,24 @@ def elution_listwise_loss(
     outputs,
     *,
     temperature: float = 1.0,
+    target: str = "presentation",
     fast_elut_aux=None,
     min_decoys: int = 2,
 ):
     """In-bag listwise InfoNCE ranking loss for MS elution positives vs same-parent decoys.
 
-    Uses biological ``elution_presentation`` logits (from ``fast_elut_aux`` when under fast
-    training mode, else ``output.components["elution_presentation"]``, falling back to
-    ``output.value``) so gradients directly optimize top-of-list 1:99 / 1:999 PPV without
-    inflating MS-detectability bias or drifting the global intercept.
+    Supports ``target="presentation"`` (biological ``elution_presentation`` logits) and
+    ``target="ms_observation"`` (full ``output.value = Pres + ms_response + offset``, allowing
+    the MS transmission gate to absorb LC-MS detectability / Cysteine dropout while keeping
+    ``elution_presentation`` deconfounded for non-MS T-cell biology).
     """
     tau = max(1e-4, float(temperature))
-    fast_pres = fast_elut_aux.get("elution_presentation") if fast_elut_aux is not None else None
+    use_ms_obs = str(target) == "ms_observation"
+    fast_pres = (
+        None
+        if use_ms_obs
+        else (fast_elut_aux.get("elution_presentation") if fast_elut_aux is not None else None)
+    )
     fast_slot = fast_elut_aux.get("row_id_to_slot") if fast_elut_aux is not None else None
 
     pos_scores: dict[str, torch.Tensor] = {}
@@ -753,12 +762,15 @@ def elution_listwise_loss(
         if row.endpoint != "elution_observation" or row.value is None:
             continue
         score = None
-        if fast_pres is not None and fast_slot is not None:
-            slot = fast_slot.get(id(row))
-            if slot is not None:
-                score = fast_pres[slot]
-        if score is None:
-            score = output.components.get("elution_presentation", output.value)
+        if use_ms_obs:
+            score = output.value
+        else:
+            if fast_pres is not None and fast_slot is not None:
+                slot = fast_slot.get(id(row))
+                if slot is not None:
+                    score = fast_pres[slot]
+            if score is None:
+                score = output.components.get("elution_presentation", output.value)
         if score is None:
             continue
         val = float(row.value)

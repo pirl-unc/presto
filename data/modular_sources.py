@@ -1276,6 +1276,12 @@ MECHANISTIC_PROCESSING_SHARD: tuple[str, str, str, bool] = (
     "any",
     False,
 )
+BULK_PROTEOMICS_4ENZYME_SHARD: tuple[str, str, str, bool] = (
+    "bulk_proteomics_4enzyme_v1.parquet",
+    "hitlist2109_bulk_4enzyme",
+    "any",
+    False,
+)
 
 
 def discover_corpus_sources(
@@ -1285,6 +1291,7 @@ def discover_corpus_sources(
     include_untyped_mhc: bool = True,
     include_quant_apc: bool = False,
     include_mechanistic_processing: bool = False,
+    include_bulk_proteomics: bool = False,
     population: str = "full_hitlist_corpus",
     split_policy: str = "embargo_disjoint_train_only",
 ) -> tuple[list[dict[str, Any]], list[str]]:
@@ -1307,6 +1314,8 @@ def discover_corpus_sources(
             shard_specs.append(QUANT_APC_CONTRASTS_SHARD)
     if include_mechanistic_processing:
         shard_specs.append(MECHANISTIC_PROCESSING_SHARD)
+    if include_bulk_proteomics:
+        shard_specs.append(BULK_PROTEOMICS_4ENZYME_SHARD)
     for fname, src_name, cls_tag, needs_otf in shard_specs:
         if cls_tag == "both":
             if not include_untyped_mhc:
@@ -1341,6 +1350,7 @@ def compute_joint_class_stratum_weights(
     *,
     classes: tuple[str, ...] = ("I", "II"),
     untyped_mhc_budget: float = 0.04,
+    bulk_budget: float = 0.05,
 ) -> list[dict[str, Any]]:
     """Canonical equal-class joint stratum weights across ``(endpoint, mhc_class)`` strata.
 
@@ -1401,6 +1411,28 @@ def compute_joint_class_stratum_weights(
             sqrt_tot = sum(math.sqrt(max(1, n)) for n in sub.values()) or 1.0
             for k, n in sub.items():
                 weights[k] = f_mass * (math.sqrt(max(1, n)) / sqrt_tot)
+    unmatched_untyped = [
+        k
+        for k in obs_strata
+        if len(k) >= 1 and k[0] == "untyped_mhc_ms_observation" and k not in weights
+    ]
+    if unmatched_untyped and float(untyped_mhc_budget) > 0.0:
+        u_share = min(0.25, float(untyped_mhc_budget))
+        scale_other = (1.0 - u_share) / (sum(weights.values()) or 1.0)
+        for k in list(weights):
+            weights[k] *= scale_other
+        per_uk = u_share / len(unmatched_untyped)
+        for uk in unmatched_untyped:
+            weights[uk] = per_uk
+    bulk_keys = [k for k in obs_strata if len(k) >= 1 and k[0] == "bulk_observation"]
+    if bulk_keys and float(bulk_budget) > 0.0:
+        b_share = min(0.25, float(bulk_budget))
+        scale_other = (1.0 - b_share) / (sum(weights.values()) or 1.0)
+        for k in list(weights):
+            weights[k] *= scale_other
+        per_bk = b_share / len(bulk_keys)
+        for bk in bulk_keys:
+            weights[bk] = per_bk
     for k in obs_strata:
         if k not in weights:
             weights[k] = 1e-4

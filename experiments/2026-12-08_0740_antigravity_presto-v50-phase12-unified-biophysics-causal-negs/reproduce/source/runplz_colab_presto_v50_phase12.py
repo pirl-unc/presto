@@ -1336,6 +1336,261 @@ ARM_PRESETS: dict[str, dict[str, Any]] = {
             "from scratch for 4,000 steps with full Wave 7 stack on Google Colab GPU"
         ),
     },
+    "W7B1_datadriven_structural_priors": {
+        "seed": 42,
+        "unified_pocket_bilinear": False,
+        "unified_pocket_elution_grad_scale": 0.25,
+        "pmhc_biophysics_core": False,
+        "pmhc_biophysics_soft_coop": False,
+        "apc_expressive_asinh": True,
+        "apc_adaln_swiglu": True,
+        "continuous_length_encoder": True,
+        "exogenous_loading_bypass": True,
+        "composable_processing_pathways": True,
+        "source_context_abundance": True,
+        "tcell_bio_context": True,
+        "imgt_pocket_slot_scheme": "mhcseqs_union58",
+        "monotonic_discrete_apm_gate": False,
+        "class2_register_temp": 1.0,
+        "learning_rate": 6e-5,
+        "new_module_lr_scale": 4.0,
+        "ema_decay": 0.995,
+        "elution_neg_focal_gamma": 2.50,
+        "elution_listwise_weight": 0.08,
+        "elution_listwise_temp": 1.0,
+        "elution_listwise_target": "ms_observation",
+        "ms_response_elution_l2_weight": 0.002,
+        "ms_elution_delta_l2_weight": 0.002,
+        "processing_bulk_decorr_weight": 0.0,
+        "quant_pairwise_rank_weight": 0.25,
+        "quant_pairwise_min_diff": 0.50,
+        "quant_pairwise_same_assay": True,
+        "decoy_loss_weight": 0.50,
+        "decoy_weight_schedule": "cosine_decay",
+        "decoy_min_weight": 0.35,
+        "otf_extra": {
+            "empirical_length_range": True,
+            "empirical_min_count": 5,
+            "class1_long_fraction": 0.0,
+            "class1_parent_length_fraction": 0.35,
+            "class2_core_fraction": 0.0,
+            "class2_parent_length_fraction": 0.35,
+            "k_uniform_final": 4,
+            "k_hard": 0,
+            "k_hard_final": 2,
+            "hard_pool_size": 32,
+            "hard_negative_weight": 0.75,
+            "curriculum_start_frac": 0.40,
+        },
+        "loss_normalization": "famo",
+        "famo_options": {
+            "prior_weights": {"elution": 0.50, "affinity": 0.25, "stability": 0.15, "tcell": 0.10},
+            "lr": 0.10,
+            "gamma": 0.005,
+            "min_weight": 0.08,
+            "max_weight": 0.62,
+        },
+        "causal_cross_endpoint_negatives": {
+            "enable_quant_nonbinder": True,
+            "quant_min_nm": 20000.0,
+            "quant_elution_weight": 0.25,
+            "quant_tcell_weight": 0.20,
+            "enable_qual_nonbinder": False,
+            "enable_unstable_half_life": True,
+            "unstable_max_min": 5.0,
+            "unstable_elution_weight": 0.15,
+            "unstable_tcell_weight": 0.15,
+            "max_emitted_per_step": 96,
+            "schedule": "cosine_decay",
+            "min_weight_scale": 0.25,
+        },
+        "include_quant_apc": True,
+        "quant_apc_version": "v2",
+        "include_mechanistic_processing": True,
+        "include_untyped_mhc": True,
+        "include_bulk_proteomics": True,
+        "untyped_mhc_budget": 0.04,
+        "bulk_budget": 0.05,
+        "quant_per_step": 20,
+        "quant_weight": 0.35,
+        "quant_rank_weight": 0.15,
+        "bio_prior_anchor_weight": 0.0,
+        "description": (
+            "Wave 7B1 (Data-Driven Structural Priors): MS_Obs = Pres + MS_Bias anchored by "
+            "4-protease bulk proteomics + untyped MHC MS, InfoNCE on MS_Obs, bio_prior_anchor=0.0, "
+            "monotonic_discrete_apm_gate=False (pure DAG + multi-modal data)"
+        ),
+    },
+    "W7B2_hybrid_ms_bulk_priors": {
+        "seed": 42,
+        "unified_pocket_bilinear": False,
+        "unified_pocket_elution_grad_scale": 0.25,
+        "pmhc_biophysics_core": False,
+        "pmhc_biophysics_soft_coop": False,
+        "apc_expressive_asinh": True,
+        "apc_adaln_swiglu": True,
+        "continuous_length_encoder": True,
+        "exogenous_loading_bypass": True,
+        "composable_processing_pathways": True,
+        "source_context_abundance": True,
+        "tcell_bio_context": True,
+        "imgt_pocket_slot_scheme": "mhcseqs_union58",
+        "monotonic_discrete_apm_gate": True,
+        "class2_register_temp": 0.55,
+        "learning_rate": 6e-5,
+        "new_module_lr_scale": 4.0,
+        "ema_decay": 0.995,
+        "elution_neg_focal_gamma": 2.50,
+        "elution_listwise_weight": 0.08,
+        "elution_listwise_temp": 1.0,
+        "elution_listwise_target": "ms_observation",
+        "ms_response_elution_l2_weight": 0.002,
+        "ms_elution_delta_l2_weight": 0.002,
+        "processing_bulk_decorr_weight": 0.05,
+        "quant_pairwise_rank_weight": 0.25,
+        "quant_pairwise_min_diff": 0.50,
+        "quant_pairwise_same_assay": True,
+        "decoy_loss_weight": 0.50,
+        "decoy_weight_schedule": "cosine_decay",
+        "decoy_min_weight": 0.35,
+        "otf_extra": {
+            "empirical_length_range": True,
+            "empirical_min_count": 5,
+            "class1_long_fraction": 0.0,
+            "class1_parent_length_fraction": 0.35,
+            "class2_core_fraction": 0.0,
+            "class2_parent_length_fraction": 0.35,
+            "k_uniform_final": 4,
+            "k_hard": 0,
+            "k_hard_final": 2,
+            "hard_pool_size": 32,
+            "hard_negative_weight": 0.75,
+            "curriculum_start_frac": 0.40,
+        },
+        "loss_normalization": "famo",
+        "famo_options": {
+            "prior_weights": {"elution": 0.50, "affinity": 0.25, "stability": 0.15, "tcell": 0.10},
+            "lr": 0.10,
+            "gamma": 0.005,
+            "min_weight": 0.08,
+            "max_weight": 0.62,
+        },
+        "causal_cross_endpoint_negatives": {
+            "enable_quant_nonbinder": True,
+            "quant_min_nm": 20000.0,
+            "quant_elution_weight": 0.25,
+            "quant_tcell_weight": 0.20,
+            "enable_qual_nonbinder": False,
+            "enable_unstable_half_life": True,
+            "unstable_max_min": 5.0,
+            "unstable_elution_weight": 0.15,
+            "unstable_tcell_weight": 0.15,
+            "max_emitted_per_step": 96,
+            "schedule": "cosine_decay",
+            "min_weight_scale": 0.25,
+        },
+        "include_quant_apc": True,
+        "quant_apc_version": "v2",
+        "include_mechanistic_processing": True,
+        "include_untyped_mhc": True,
+        "include_bulk_proteomics": True,
+        "untyped_mhc_budget": 0.04,
+        "bulk_budget": 0.05,
+        "quant_per_step": 20,
+        "quant_weight": 0.35,
+        "quant_rank_weight": 0.15,
+        "bio_prior_anchor_weight": 0.08,
+        "description": (
+            "Wave 7B2 (Hybrid MS+Bulk+Soft Priors): MS_Obs = Pres + MS_Bias anchored by "
+            "4-protease bulk + untyped MHC MS, InfoNCE on MS_Obs, processing_bulk_decorr=0.05, "
+            "class2_register_temp=0.55, bio_prior_anchor=0.08, monotonic_discrete_apm_gate=True"
+        ),
+    },
+    "W7B3_strong_decorr_sharpreg_priors": {
+        "seed": 42,
+        "unified_pocket_bilinear": False,
+        "unified_pocket_elution_grad_scale": 0.25,
+        "pmhc_biophysics_core": False,
+        "pmhc_biophysics_soft_coop": False,
+        "apc_expressive_asinh": True,
+        "apc_adaln_swiglu": True,
+        "continuous_length_encoder": True,
+        "exogenous_loading_bypass": True,
+        "composable_processing_pathways": True,
+        "source_context_abundance": True,
+        "tcell_bio_context": True,
+        "imgt_pocket_slot_scheme": "mhcseqs_union58",
+        "monotonic_discrete_apm_gate": True,
+        "class2_register_temp": 0.40,
+        "learning_rate": 6e-5,
+        "new_module_lr_scale": 4.0,
+        "ema_decay": 0.995,
+        "elution_neg_focal_gamma": 2.50,
+        "elution_listwise_weight": 0.08,
+        "elution_listwise_temp": 1.0,
+        "elution_listwise_target": "ms_observation",
+        "ms_response_elution_l2_weight": 0.0,
+        "ms_elution_delta_l2_weight": 0.005,
+        "processing_bulk_decorr_weight": 0.12,
+        "quant_pairwise_rank_weight": 0.25,
+        "quant_pairwise_min_diff": 0.50,
+        "quant_pairwise_same_assay": True,
+        "decoy_loss_weight": 0.50,
+        "decoy_weight_schedule": "cosine_decay",
+        "decoy_min_weight": 0.35,
+        "otf_extra": {
+            "empirical_length_range": True,
+            "empirical_min_count": 5,
+            "class1_long_fraction": 0.0,
+            "class1_parent_length_fraction": 0.35,
+            "class2_core_fraction": 0.0,
+            "class2_parent_length_fraction": 0.35,
+            "k_uniform_final": 4,
+            "k_hard": 0,
+            "k_hard_final": 2,
+            "hard_pool_size": 32,
+            "hard_negative_weight": 0.75,
+            "curriculum_start_frac": 0.40,
+        },
+        "loss_normalization": "famo",
+        "famo_options": {
+            "prior_weights": {"elution": 0.50, "affinity": 0.25, "stability": 0.15, "tcell": 0.10},
+            "lr": 0.10,
+            "gamma": 0.005,
+            "min_weight": 0.08,
+            "max_weight": 0.62,
+        },
+        "causal_cross_endpoint_negatives": {
+            "enable_quant_nonbinder": True,
+            "quant_min_nm": 20000.0,
+            "quant_elution_weight": 0.25,
+            "quant_tcell_weight": 0.20,
+            "enable_qual_nonbinder": False,
+            "enable_unstable_half_life": True,
+            "unstable_max_min": 5.0,
+            "unstable_elution_weight": 0.15,
+            "unstable_tcell_weight": 0.15,
+            "max_emitted_per_step": 96,
+            "schedule": "cosine_decay",
+            "min_weight_scale": 0.25,
+        },
+        "include_quant_apc": True,
+        "quant_apc_version": "v2",
+        "include_mechanistic_processing": True,
+        "include_untyped_mhc": True,
+        "include_bulk_proteomics": True,
+        "untyped_mhc_budget": 0.04,
+        "bulk_budget": 0.05,
+        "quant_per_step": 24,
+        "quant_weight": 0.50,
+        "quant_rank_weight": 0.20,
+        "bio_prior_anchor_weight": 0.08,
+        "description": (
+            "Wave 7B3 (Strong MS Decorr + Sharp Class II Register + Heavy Perturbation Contrasts): "
+            "ms_response_l2=0.0, processing_bulk_decorr=0.12, class2_register_temp=0.40, "
+            "quant_weight=0.50, quant_per_step=24"
+        ),
+    },
 }
 
 _REPO_EXCLUDES = (
@@ -1628,8 +1883,14 @@ def run_v50_phase12_suite(
         (f"{VAL_PARQUET_VOL_DIR}/purified-half_life-validation.parquet", None),
         (f"{VAL_PARQUET_VOL_DIR}/tcell-val.parquet", None),
     ]
+    needs_untyped_mhc = any(
+        bool(ARM_PRESETS[a].get("include_untyped_mhc")) for a in requested_arms
+    )
+    needs_bulk_prot = any(
+        bool(ARM_PRESETS[a].get("include_bulk_proteomics")) for a in requested_arms
+    )
     for fname, _, _, _ in CANONICAL_CORPUS_SHARDS:
-        if "untyped" in fname:
+        if "untyped" in fname and not needs_untyped_mhc:
             continue
         if fname in ("binding_and_stability_cls1.parquet", "binding_and_stability_cls2.parquet"):
             stage_jobs.append((f"{KONFIXED_VOL_DIR}/{fname}", f"{CORPUS_VOL_DIR}/{fname}"))
@@ -1662,6 +1923,13 @@ def run_v50_phase12_suite(
             (
                 f"{QUANT_APC_V2_VOL_DIR}/mechanistic_processing_v1.parquet",
                 f"{CORPUS_VOL_DIR}/mechanistic_processing_v1.parquet",
+            )
+        )
+    if needs_bulk_prot:
+        stage_jobs.append(
+            (
+                f"{QUANT_APC_V2_VOL_DIR}/bulk_proteomics_4enzyme_v1.parquet",
+                f"{CORPUS_VOL_DIR}/bulk_proteomics_4enzyme_v1.parquet",
             )
         )
 
@@ -1758,25 +2026,25 @@ def run_v50_phase12_suite(
         flush=True,
     )
 
-    # Build shared ObservationIndex per source-mode (base vs +quant_apc) so V0..V3 stay bit-for-bit untouched
-    shared_sources_base, shared_target_otf = discover_corpus_sources(
-        corpus_local_dir,
-        classes=("I", "II"),
-        include_untyped_mhc=False,
-        include_quant_apc=False,
-        population="hitlist281_v50_p12",
-    )
-    shared_sources_qapc: list[dict[str, Any]] | None = None
-    if needs_quant_apc:
-        shared_sources_qapc, _ = discover_corpus_sources(
-            corpus_local_dir,
-            classes=("I", "II"),
-            include_untyped_mhc=False,
-            include_quant_apc=True,
-            include_mechanistic_processing=needs_mech_proc,
-            population="hitlist281_v50_p12",
-        )
-    shared_indices: dict[bool, ObservationIndex] = {}
+    # Build shared ObservationIndex per source-mode tuple so earlier arms stay bit-for-bit untouched
+    shared_sources_cache: dict[tuple[bool, bool, bool, bool], tuple[list[dict[str, Any]], list[str]]] = {}
+    shared_indices: dict[tuple[bool, bool, bool, bool], ObservationIndex] = {}
+
+    def _get_arm_sources(
+        use_qapc: bool, use_mech: bool, use_untyped: bool, use_bulk: bool
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        key = (use_qapc, use_mech, use_untyped, use_bulk)
+        if key not in shared_sources_cache:
+            shared_sources_cache[key] = discover_corpus_sources(
+                corpus_local_dir,
+                classes=("I", "II"),
+                include_untyped_mhc=use_untyped,
+                include_quant_apc=use_qapc,
+                include_mechanistic_processing=use_mech,
+                include_bulk_proteomics=use_bulk,
+                population="hitlist281_v50_p12",
+            )
+        return shared_sources_cache[key]
 
     suite_results: dict[str, Any] = {}
 
@@ -1801,6 +2069,24 @@ def run_v50_phase12_suite(
         parent_local = work_fit / "v49_parent.pt"
         shutil.copy2(parent_src, parent_local)
 
+        use_qapc = bool(preset.get("include_quant_apc", False))
+        use_mech = bool(preset.get("include_mechanistic_processing", False))
+        use_untyped = bool(preset.get("include_untyped_mhc", False))
+        use_bulk = bool(preset.get("include_bulk_proteomics", False))
+        arm_sources, arm_target_otf = _get_arm_sources(use_qapc, use_mech, use_untyped, use_bulk)
+
+        model_overrides: dict[str, Any] = {}
+        if use_bulk:
+            from presto.models.defaults import CANONICAL_ENDPOINTS
+
+            eps = list(CANONICAL_ENDPOINTS)
+            if "bulk_observation" not in eps:
+                eps.append("bulk_observation")
+            model_overrides["endpoints"] = eps
+            model_overrides["bulk_digest_boundary_only"] = True
+            model_overrides["bulk_digest_missed_cleavage"] = True
+            model_overrides["enzymes"] = ["chymotrypsin", "gluc", "lysc", "trypsin"]
+
         model_cfg = default_model_config(
             d_model=int(preset.get("d_model", 256)),
             n_layers=int(preset.get("n_layers", 4)),
@@ -1813,7 +2099,8 @@ def run_v50_phase12_suite(
             elution_stability_grad_scale=0.10,
             tcell_shared_tcr_trunk=True,
             tcell_unknown_track_fallback=True,
-            monotonic_discrete_apm_gate=True,
+            monotonic_discrete_apm_gate=bool(preset.get("monotonic_discrete_apm_gate", True)),
+            class2_register_temp=float(preset.get("class2_register_temp", 1.0)),
             groove_topology_embedding=True,
             assay_head_mode="monotone_calibrated",
             unified_pocket_bilinear=bool(preset["unified_pocket_bilinear"]),
@@ -1830,6 +2117,7 @@ def run_v50_phase12_suite(
             source_context_abundance=bool(preset.get("source_context_abundance", False)),
             tcell_bio_context=bool(preset.get("tcell_bio_context", False)),
             imgt_pocket_slot_scheme=str(preset.get("imgt_pocket_slot_scheme", "mhcseqs_union46")),
+            **model_overrides,
         )
         arm_lr = float(preset.get("learning_rate", lr))
         arm_steps = int(preset.get("steps", steps))
@@ -1841,8 +2129,10 @@ def run_v50_phase12_suite(
             seed=seed,
             proteome_parquet=str(proteome_p.resolve()),
             excluded_il_keys_path=str(excl_p.resolve()),
-            target_otf_sources=shared_target_otf,
-            ms_response_elution_l2_weight=0.05,
+            target_otf_sources=arm_target_otf,
+            ms_response_elution_l2_weight=float(preset.get("ms_response_elution_l2_weight", 0.05)),
+            ms_elution_delta_l2_weight=float(preset.get("ms_elution_delta_l2_weight", 0.002)),
+            processing_bulk_decorr_weight=float(preset.get("processing_bulk_decorr_weight", 0.0)),
             tcell_track_bias_l2_weight=0.02,
             bio_prior_anchor_weight=float(preset["bio_prior_anchor_weight"]),
             apc_contrast_training={
@@ -1898,6 +2188,8 @@ def run_v50_phase12_suite(
             training_cfg["elution_listwise_weight"] = float(preset["elution_listwise_weight"])
         if preset.get("elution_listwise_temp") is not None:
             training_cfg["elution_listwise_temp"] = float(preset["elution_listwise_temp"])
+        if preset.get("elution_listwise_target") is not None:
+            training_cfg["elution_listwise_target"] = str(preset["elution_listwise_target"])
         if preset.get("quant_pairwise_rank_weight") is not None:
             training_cfg["quant_pairwise_rank_weight"] = float(preset["quant_pairwise_rank_weight"])
         if preset.get("quant_pairwise_min_diff") is not None:
@@ -1908,12 +2200,6 @@ def run_v50_phase12_suite(
         training_cfg["compile_hot_modules"] = False
         training_cfg["pool_cache_dir"] = str(cache_local_dir)
 
-        use_qapc = bool(preset.get("include_quant_apc", False))
-        arm_sources = (
-            shared_sources_qapc
-            if (use_qapc and shared_sources_qapc is not None)
-            else shared_sources_base
-        )
         is_arch_upgrade = (
             bool(preset["unified_pocket_bilinear"])
             or bool(preset["pmhc_biophysics_core"])
@@ -1923,6 +2209,9 @@ def run_v50_phase12_suite(
             or bool(preset.get("composable_processing_pathways", False))
             or bool(preset.get("source_context_abundance", False))
             or bool(preset.get("tcell_bio_context", False))
+            or use_bulk
+            or not bool(preset.get("monotonic_discrete_apm_gate", True))
+            or abs(float(preset.get("class2_register_temp", 1.0)) - 1.0) > 1e-9
             or str(preset.get("imgt_pocket_slot_scheme", "mhcseqs_union46")) != "mhcseqs_union46"
         )
         from_scratch = bool(preset.get("from_scratch", False))
@@ -1944,16 +2233,18 @@ def run_v50_phase12_suite(
         manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
         t_idx = time.monotonic()
-        if use_qapc not in shared_indices:
-            shared_indices[use_qapc] = ObservationIndex(manifest_path, cache_dir=cache_local_dir)
+        src_key = (use_qapc, use_mech, use_untyped, use_bulk)
+        if src_key not in shared_indices:
+            shared_indices[src_key] = ObservationIndex(manifest_path, cache_dir=cache_local_dir)
             print(
-                f"[v50-p12] Loaded shared ObservationIndex(qapc={use_qapc})="
-                f"{len(shared_indices[use_qapc]):,} rows in {time.monotonic() - t_idx:.1f}s "
-                f"(cached={shared_indices[use_qapc].loaded_from_cache})",
+                f"[v50-p12] Loaded shared ObservationIndex(qapc={use_qapc},mech={use_mech},"
+                f"untyped={use_untyped},bulk={use_bulk})="
+                f"{len(shared_indices[src_key]):,} rows in {time.monotonic() - t_idx:.1f}s "
+                f"(cached={shared_indices[src_key].loaded_from_cache})",
                 flush=True,
             )
             _sync_new_cache_files()
-        index = shared_indices[use_qapc]
+        index = shared_indices[src_key]
         index.manifest_path = manifest_path
         index.manifest = manifest
         populate_manifest_vocab_from_index(manifest, index)
@@ -1992,7 +2283,12 @@ def run_v50_phase12_suite(
             index_stratum(index, i, ["endpoint", "mhc_class"], verified=True) for i in train_idx
         )
         stratum_weights = compute_joint_class_stratum_weights(
-            obs_strata, classes=("I", "II"), untyped_mhc_budget=0.0
+            obs_strata,
+            classes=("I", "II"),
+            untyped_mhc_budget=float(preset.get("untyped_mhc_budget", 0.04))
+            if use_untyped
+            else 0.0,
+            bulk_budget=float(preset.get("bulk_budget", 0.05)) if use_bulk else 0.0,
         )
         manifest["training"]["stratum_weights"] = stratum_weights
         index.manifest["training"]["stratum_weights"] = stratum_weights
@@ -2554,6 +2850,19 @@ def run_v50_phase12_suite(
                     if ckpt_path_for_ko_probes is not None and ckpt_path_for_ko_probes.is_file():
                         ko_pred = ModularPredictor(ckpt_path_for_ko_probes, device=device)
                         metrics["ko_motif_probes"] = run_ko_motif_probes(ko_pred, use_mhcseqs=True)
+
+                # 4-point MS-bias separation audit (runs at every eval checkpoint)
+                from presto.training.isolated_assay_eval import compute_ms_bias_audit
+
+                metrics["ms_bias_audit"] = compute_ms_bias_audit(
+                    eval_model,
+                    elution_rows=cohort_obs_cached.get("apc", ()),
+                    tcell_rows=tc_obs_cached,
+                    aff_rows=aff_obs_cached,
+                    max_elution=800 if include_tcell_and_priors else 400,
+                    max_tcell=800 if include_tcell_and_priors else 400,
+                    max_aff=600 if include_tcell_and_priors else 300,
+                )
             finally:
                 eval_model._fast_train_diagnostics = prev_fd
                 eval_model.train(was_training)
@@ -2620,12 +2929,20 @@ def run_v50_phase12_suite(
                 p2 = val_m["part_b_ppv"]["clsII_1to99"]
                 af = val_m["affinity"]
                 hl_r = val_m.get("half_life_clsI", {}).get("spearman", 0.0)
+                msb_e = (val_m.get("ms_bias_audit") or {}).get("elution") or {}
+                msb_std = msb_e.get("ms_minus_pres_std")
+                msb_cys = msb_e.get("delta_cys_ms_response")
+                msb_s = (
+                    f" | dMS={msb_std:.3f} dCys={msb_cys:+.3f}"
+                    if (msb_std is not None and msb_cys is not None)
+                    else ""
+                )
                 print(
                     f"[v50-val:{arm_name}] step={step_num:4d} ({ev_s:.1f}s) | "
                     f"1:99 I={p1['mean_pres']:.4f} (MS={p1['mean_ms_obs']:.4f}) | "
-                    f"II={p2['mean_pres']:.4f} | "
+                    f"II={p2['mean_pres']:.4f} (MS={p2['mean_ms_obs']:.4f}) | "
                     f"IC50 I={af.get('ic50_clsI', {}).get('spearman', 0.0):.4f} "
-                    f"II={af.get('ic50_clsII', {}).get('spearman', 0.0):.4f} HL={hl_r:.4f}",
+                    f"II={af.get('ic50_clsII', {}).get('spearman', 0.0):.4f} HL={hl_r:.4f}{msb_s}",
                     flush=True,
                 )
 
