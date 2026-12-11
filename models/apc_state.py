@@ -201,7 +201,7 @@ class HarmonizedAPCState(nn.Module):
                     if g_dir != 0.0:
                         if kind == "knockout":
                             sign = -1.0 * g_dir
-                        elif kind == "knockdown":
+                        elif kind in ("knockdown", "inhibitor"):
                             sign = -0.5 * g_dir
                         elif kind in ("overexpression", "transduction"):
                             sign = +0.5 * g_dir

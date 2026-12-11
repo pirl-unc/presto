@@ -367,7 +367,7 @@ class SharedProcessingModule(nn.Module):
                         continue
                     if kind == "knockout":
                         loss = min(loss, -1.0)
-                    elif kind == "knockdown":
+                    elif kind in ("knockdown", "inhibitor"):
                         loss = min(loss, -0.5) if loss < 0 else -0.5
                     elif kind in ("overexpression", "transduction", "transfection"):
                         gain = max(gain, 1.0)
