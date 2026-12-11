@@ -19,6 +19,7 @@ from .modular_ordinal import OrdinalScale, OrdinalValue
 PERTURBATION_KINDS = (
     "knockout",
     "knockdown",
+    "inhibitor",
     "overexpression",
     "transduction",
     "transfection",

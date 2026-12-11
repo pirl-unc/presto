@@ -430,6 +430,22 @@ def test_wave6_pr3_source_expression_localization_and_tap_escape(tmp_path):
     assert float(child.elution_shared.source_loc_table.grad.abs().sum()) > 0.0
     assert float(child.elution_shared.source_loc_tap_escape.grad.abs().sum()) > 0.0
 
+    # Optional missing-safe conditional residuals must not block predict() when unobserved
+    from presto.models.modular_dependencies import staged_elution_parameters
+
+    req = staged_elution_parameters(child)
+    assert all(
+        not n.startswith(
+            (
+                "elution_shared.source_expr_mlp.",
+                "elution_shared.source_loc_table",
+                "elution_shared.source_loc_tap_escape",
+                "elution_shared.tapbpr_edit_groove.",
+            )
+        )
+        for n in req
+    )
+
 
 def test_wave6_famo_infonce_pairwise_microbatch_exact_parity():
     """Microbatching under FAMO + InfoNCE + pairwise ranking has exact gradient parity."""

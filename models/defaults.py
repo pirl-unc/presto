@@ -431,14 +431,15 @@ def populate_manifest_vocab_from_index(manifest: dict[str, Any], index: Any) -> 
                             "mechanism": t.mechanism,
                             "detector": t.detector,
                         }
-        elif "elution" in pname:
+        elif "elution" in pname or "apc" in pname or "processing" in pname:
             n_rows = len(row_arr)
             ct_stride = max(1, n_rows // 32768)
             for i in range(n_rows):
                 s = row_arr[i].as_py()
                 has_cy = '"cytokines":{}' not in s
                 has_iv = '"interventions":{}' not in s
-                if not has_cy and not has_iv and (i % ct_stride != 0):
+                has_qc = '"quant_apc_contrast"' in s
+                if not has_cy and not has_iv and not has_qc and (i % ct_stride != 0):
                     continue
                 d = loads(s)
                 ctx = d.get("context") or {}
@@ -453,6 +454,16 @@ def populate_manifest_vocab_from_index(manifest: dict[str, Any], index: Any) -> 
                     iv = ctx.get("interventions")
                     if iv:
                         obs_intervs.update(iv.keys())
+                if has_qc:
+                    qc = (d.get("provenance") or {}).get("quant_apc_contrast") or {}
+                    for qk in ("control_cytokines", "perturb_cytokines"):
+                        qv = qc.get(qk)
+                        if isinstance(qv, dict):
+                            obs_cyts.update(qv.keys())
+                    for qk in ("control_interventions", "perturb_interventions"):
+                        qv = qc.get(qk)
+                        if isinstance(qv, dict):
+                            obs_intervs.update(qv.keys())
     if obs_at:
         model_cfg["assay_tracks"] = [obs_at[k] for k in sorted(obs_at)]
     model_cfg["cell_types"] = sorted(obs_cells)

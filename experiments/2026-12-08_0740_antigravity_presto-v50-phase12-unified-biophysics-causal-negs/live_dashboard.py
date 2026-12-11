@@ -49,6 +49,8 @@ ARMS = [
     "W6A_w5b_scoped_lowinfonce",
     "W6B_w5c_scoped_lowinfonce",
     "W6C_w6a_composable_sourcectx",
+    "W7A_w6c_hitlist2109_v2_mech",
+    "W7S_scale_d384_L6_4k",
 ]
 
 ARM_COLORS = {
@@ -74,6 +76,8 @@ ARM_COLORS = {
     "W6A_w5b_scoped_lowinfonce": "#06b6d4",
     "W6B_w5c_scoped_lowinfonce": "#8b5cf6",
     "W6C_w6a_composable_sourcectx": "#10b981",
+    "W7A_w6c_hitlist2109_v2_mech": "#f43f5e",
+    "W7S_scale_d384_L6_4k": "#eab308",
 }
 
 SOTA_BASELINES = [
@@ -102,7 +106,7 @@ SOTA_BASELINES = [
         "cd4": 0.5850,
     },
     {
-        "name": "NetMHCpan 4.2",
+        "name": "NetMHCpan 4.2 — EL (%Rank_EL)",
         "ppv99_i": 0.5162,
         "ppv99_ii": None,
         "ppv999_i": 0.2288,
@@ -114,10 +118,34 @@ SOTA_BASELINES = [
         "cd4": None,
     },
     {
-        "name": "MHCflurry 2.3",
+        "name": "NetMHCpan 4.2 — BA (%Rank_BA)",
+        "ppv99_i": 0.4088,
+        "ppv99_ii": None,
+        "ppv999_i": 0.1586,
+        "ppv999_ii": None,
+        "ic50_i": 0.7584,
+        "ic50_ii": None,
+        "hl_rho": None,
+        "cd8": None,
+        "cd4": None,
+    },
+    {
+        "name": "MHCflurry 2.3 — Presentation",
         "ppv99_i": 0.5051,
         "ppv99_ii": None,
         "ppv999_i": 0.2321,
+        "ppv999_ii": None,
+        "ic50_i": None,
+        "ic50_ii": None,
+        "hl_rho": None,
+        "cd8": None,
+        "cd4": None,
+    },
+    {
+        "name": "MHCflurry 2.3 — Affinity",
+        "ppv99_i": 0.4659,
+        "ppv99_ii": None,
+        "ppv999_i": 0.1502,
         "ppv999_ii": None,
         "ic50_i": 0.7794,
         "ic50_ii": None,
@@ -126,11 +154,23 @@ SOTA_BASELINES = [
         "cd4": None,
     },
     {
-        "name": "NetMHCIIpan 4.3",
+        "name": "NetMHCIIpan 4.3 — EL (%Rank_EL)",
         "ppv99_i": None,
         "ppv99_ii": 0.4333,
         "ppv999_i": None,
         "ppv999_ii": 0.2417,
+        "ic50_i": None,
+        "ic50_ii": None,
+        "hl_rho": None,
+        "cd8": None,
+        "cd4": None,
+    },
+    {
+        "name": "NetMHCIIpan 4.3 — BA (%Rank_BA)",
+        "ppv99_i": None,
+        "ppv99_ii": 0.2333,
+        "ppv999_i": None,
+        "ppv999_ii": 0.0938,
         "ic50_i": None,
         "ic50_ii": 0.7705,
         "hl_rho": None,
@@ -186,7 +226,7 @@ def _sync_modal_small_files() -> None:
             if (
                 dst.is_file()
                 and dst.stat().st_size > 10
-                and not arm.startswith(("W5", "W6"))
+                and not arm.startswith(("W5", "W6", "W7"))
                 and (arm_dir / "metrics.json").is_file()
             ):
                 continue
@@ -293,9 +333,13 @@ def _extract_val_point(step: int, m: dict[str, Any]) -> dict[str, Any]:
     return {
         "step": int(step),
         "ppv99_i": pb.get("clsI_1to99", {}).get("mean_pres"),
+        "ms99_i": pb.get("clsI_1to99", {}).get("mean_ms_obs"),
         "ppv99_ii": pb.get("clsII_1to99", {}).get("mean_pres"),
+        "ms99_ii": pb.get("clsII_1to99", {}).get("mean_ms_obs"),
         "ppv999_i": pb.get("clsI_1to999", {}).get("mean_pres"),
+        "ms999_i": pb.get("clsI_1to999", {}).get("mean_ms_obs"),
         "ppv999_ii": pb.get("clsII_1to999", {}).get("mean_pres"),
+        "ms999_ii": pb.get("clsII_1to999", {}).get("mean_ms_obs"),
         "ic50_i": af.get("ic50_clsI", {}).get("spearman"),
         "ic50_ii": af.get("ic50_clsII", {}).get("spearman"),
         "hl_rho": hl.get("spearman"),
@@ -490,18 +534,23 @@ HTML_PAGE = r"""<!doctype html>
   <div class="card"><h2>Smoothed Loss (loss_ma100, zoomed 0.06–0.22)</h2><div class="legend" id="leg-loss"></div><svg id="svg-loss"></svg></div>
   <div class="card"><h2>Primary Loss vs APC Contrast Loss (synced)</h2><div class="legend" id="leg-parts"></div><svg id="svg-parts"></svg></div>
   <div class="card"><h2>Gradient Norm</h2><div class="legend" id="leg-gnorm"></div><svg id="svg-gnorm"></svg></div>
-  <div class="card"><h2>Class I 1:99 PPV (vs NetMHCpan 4.2 / MHCflurry 2.3)</h2><div class="legend" id="leg-ppv1"></div><svg id="svg-ppv1"></svg></div>
-  <div class="card"><h2>Class II 1:99 PPV (vs NetMHCIIpan 4.3)</h2><div class="legend" id="leg-ppv2"></div><svg id="svg-ppv2"></svg></div>
+  <div class="card"><h2>Class I 1:99 MS_Obs PPV (vs NetMHCpan 4.2 EL / MHCflurry 2.3 Pres)</h2><div class="legend" id="leg-ppv1"></div><svg id="svg-ppv1"></svg></div>
+  <div class="card"><h2>Class II 1:99 MS_Obs PPV (vs NetMHCIIpan 4.3 EL)</h2><div class="legend" id="leg-ppv2"></div><svg id="svg-ppv2"></svg></div>
   <div class="card"><h2>Exact IC50 Spearman (Class I)</h2><div class="legend" id="leg-ic1"></div><svg id="svg-ic1"></svg></div>
   <div class="card"><h2>Purified Half-Life Class I Spearman</h2><div class="legend" id="leg-hl"></div><svg id="svg-hl"></svg></div>
 </div>
 
 <div class="card" style="margin-bottom:18px;">
   <h2>
-    <span>Arm &amp; SoTA Comparison Table (<span id="mode-label">% of Best-in-Class External SoTA</span>)</span>
+    <span>Main Benchmark Table — Mass Spec uses MS_Obs (<span id="mode-label">% of Best-in-Class External SoTA</span>)</span>
     <button id="mode-btn" onclick="togglePctMode()">Show Raw</button>
   </h2>
   <div style="overflow-x:auto;"><table id="cmp-table"></table></div>
+</div>
+
+<div class="card" style="margin-bottom:18px;">
+  <h2><span>Separate Analysis: Unbiased Presentation Pres (no MS) vs. MS_Obs (&Delta; = MS_Obs &minus; Pres)</span></h2>
+  <div style="overflow-x:auto;"><table id="pres-ms-table"></table></div>
 </div>
 
 <div class="card">
@@ -642,12 +691,12 @@ async function refreshNow() {
     });
     renderSVG('svg-parts', 'leg-parts', partSeries, [], {ymin:0.04, ymax:0.26, ydec:3});
     renderSVG('svg-gnorm', 'leg-gnorm', armEntries.map(([n,a]) => ({name:n.replace('_biophys',''), color:a.color, pts:a.telemetry.map(p=>({x:p.step,y:Math.min(6.0, p.gnorm)}))})), [], {ymin:0, ymax:6, ydec:1});
-    renderSVG('svg-ppv1', 'leg-ppv1', armEntries.map(([n,a]) => ({name:n.replace('_biophys',''), color:a.color, pts:a.val.map(p=>({x:p.step,y:p.ppv99_i}))})), [
-      {y:0.5162, label:'NetMHCpan 4.2', color:'#fb923c'},
-      {y:0.5051, label:'MHCflurry 2.3', color:'#a78bfa'},
+    renderSVG('svg-ppv1', 'leg-ppv1', armEntries.map(([n,a]) => ({name:n.replace('_biophys',''), color:a.color, pts:a.val.map(p=>({x:p.step,y:(p.ms99_i ?? p.ppv99_i)}))})), [
+      {y:0.5162, label:'NetMHCpan 4.2 EL', color:'#fb923c'},
+      {y:0.5051, label:'MHCflurry 2.3 Pres', color:'#a78bfa'},
     ], {ymin:0.44, ymax:0.56, ydec:3});
-    renderSVG('svg-ppv2', 'leg-ppv2', armEntries.map(([n,a]) => ({name:n.replace('_biophys',''), color:a.color, pts:a.val.map(p=>({x:p.step,y:p.ppv99_ii}))})), [
-      {y:0.4333, label:'NetMHCIIpan 4.3', color:'#fb923c'},
+    renderSVG('svg-ppv2', 'leg-ppv2', armEntries.map(([n,a]) => ({name:n.replace('_biophys',''), color:a.color, pts:a.val.map(p=>({x:p.step,y:(p.ms99_ii ?? p.ppv99_ii)}))})), [
+      {y:0.4333, label:'NetMHCIIpan 4.3 EL', color:'#fb923c'},
       {y:0.3917, label:'v4.9 B3', color:'#94a3b8'},
     ], {ymin:0.28, ymax:0.45, ydec:3});
     renderSVG('svg-ic1', 'leg-ic1', armEntries.map(([n,a]) => ({name:n.replace('_biophys',''), color:a.color, pts:a.val.map(p=>({x:p.step,y:p.ic50_i}))})), [
@@ -658,19 +707,26 @@ async function refreshNow() {
       {y:0.3423, label:'NetMHCstabpan 1.0 (clean74)', color:'#fb923c'},
     ], {ymin:0.20, ymax:0.65, ydec:3});
 
-    let rows = `<thead><tr><th>Arm / Baseline</th><th>Status</th><th>Step</th><th>1:99 I<br><span style="font-size:9px;color:#64748b">NetMHCpan 4.2</span></th><th>1:99 II<br><span style="font-size:9px;color:#64748b">NetMHCIIpan 4.3</span></th><th>1:999 I<br><span style="font-size:9px;color:#64748b">MHCflurry 2.3</span></th><th>1:999 II<br><span style="font-size:9px;color:#64748b">NetMHCIIpan 4.3</span></th><th>IC50 I<br><span style="font-size:9px;color:#64748b">MHCflurry 2.3</span></th><th>IC50 II<br><span style="font-size:9px;color:#64748b">NetMHCIIpan 4.3*</span></th><th>HL I &rho;<br><span style="font-size:9px;color:#64748b">NetMHCstabpan 1.0</span></th><th>BioPriors</th></tr></thead><tbody>`;
+    let rows = `<thead><tr><th>Arm / Baseline</th><th>Status</th><th>Step</th><th>1:99 I MS_Obs<br><span style="font-size:9px;color:#64748b">vs NMP4.2 EL</span></th><th>1:99 II MS_Obs<br><span style="font-size:9px;color:#64748b">vs NMPII4.3 EL</span></th><th>1:999 I MS_Obs<br><span style="font-size:9px;color:#64748b">vs MHCf Pres</span></th><th>1:999 II MS_Obs<br><span style="font-size:9px;color:#64748b">vs NMPII4.3 EL</span></th><th>IC50 I<br><span style="font-size:9px;color:#64748b">MHCf Aff</span></th><th>IC50 II<br><span style="font-size:9px;color:#64748b">NMPII4.3*</span></th><th>HL I &rho;<br><span style="font-size:9px;color:#64748b">NetMHCstab</span></th><th>BioPriors</th></tr></thead><tbody>`;
+    let pmRows = `<thead><tr><th>Arm</th><th>Step</th><th>1:99 I Pres</th><th>1:99 I MS_Obs</th><th>&Delta; (I 1:99)</th><th>1:99 II Pres</th><th>1:99 II MS_Obs</th><th>&Delta; (II 1:99)</th><th>1:999 I Pres</th><th>1:999 I MS_Obs</th><th>&Delta; (I 1:999)</th><th>1:999 II Pres</th><th>1:999 II MS_Obs</th><th>&Delta; (II 1:999)</th></tr></thead><tbody>`;
+    const fmtDelta = (m, p) => (m == null || p == null) ? '—' : ((m - p) >= 0 ? `+${(m-p).toFixed(4)}` : (m-p).toFixed(4));
     armEntries.forEach(([n, a]) => {
       const v = a.final || (a.val.length ? a.val[a.val.length - 1] : {});
       const stepNum = a.final ? 2000 : (a.latest_step ? a.latest_step.step : (v.step ?? '—'));
       const hlVal = v.hl_clean74 ?? v.hl_rho;
       const hlKey = v.hl_clean74 != null ? 'hl_clean74' : 'hl_rho';
-      rows += `<tr><td><i class="dot" style="background:${a.color};margin-right:6px;"></i>${n}</td><td>${a.status}</td><td>${stepNum}</td><td>${fmtCell(v.ppv99_i,'ppv99_i')}</td><td>${fmtCell(v.ppv99_ii,'ppv99_ii')}</td><td>${fmtCell(v.ppv999_i,'ppv999_i')}</td><td>${fmtCell(v.ppv999_ii,'ppv999_ii')}</td><td>${fmtCell(v.ic50_i,'ic50_i')}</td><td>${fmtCell(v.ic50_ii,'ic50_ii')}</td><td>${fmtCell(hlVal, hlKey)}</td><td>${v.bio_priors_pass ?? '—'}</td></tr>`;
+      rows += `<tr><td><i class="dot" style="background:${a.color};margin-right:6px;"></i>${n}</td><td>${a.status}</td><td>${stepNum}</td><td>${fmtCell(v.ms99_i ?? v.ppv99_i,'ppv99_i')}</td><td>${fmtCell(v.ms99_ii ?? v.ppv99_ii,'ppv99_ii')}</td><td>${fmtCell(v.ms999_i ?? v.ppv999_i,'ppv999_i')}</td><td>${fmtCell(v.ms999_ii ?? v.ppv999_ii,'ppv999_ii')}</td><td>${fmtCell(v.ic50_i,'ic50_i')}</td><td>${fmtCell(v.ic50_ii,'ic50_ii')}</td><td>${fmtCell(hlVal, hlKey)}</td><td>${v.bio_priors_pass ?? '—'}</td></tr>`;
+      if (v.ppv99_i != null || v.ms99_i != null) {
+        pmRows += `<tr><td><i class="dot" style="background:${a.color};margin-right:6px;"></i>${n}</td><td>${stepNum}</td><td>${fmt(v.ppv99_i,4)}</td><td>${fmt(v.ms99_i,4)}</td><td>${fmtDelta(v.ms99_i, v.ppv99_i)}</td><td>${fmt(v.ppv99_ii,4)}</td><td>${fmt(v.ms99_ii,4)}</td><td>${fmtDelta(v.ms99_ii, v.ppv99_ii)}</td><td>${fmt(v.ppv999_i,4)}</td><td>${fmt(v.ms999_i,4)}</td><td>${fmtDelta(v.ms999_i, v.ppv999_i)}</td><td>${fmt(v.ppv999_ii,4)}</td><td>${fmt(v.ms999_ii,4)}</td><td>${fmtDelta(v.ms999_ii, v.ppv999_ii)}</td></tr>`;
+      }
     });
     (data.sota || []).forEach(s => {
       rows += `<tr class="sota"><td>${s.name}</td><td>REF</td><td>—</td><td>${fmtCell(s.ppv99_i,'ppv99_i')}</td><td>${fmtCell(s.ppv99_ii,'ppv99_ii')}</td><td>${fmtCell(s.ppv999_i,'ppv999_i')}</td><td>${fmtCell(s.ppv999_ii,'ppv999_ii')}</td><td>${fmtCell(s.ic50_i,'ic50_i')}</td><td>${fmtCell(s.ic50_ii,'ic50_ii')}</td><td>${fmtCell(s.hl_rho,'hl_rho')}</td><td>—</td></tr>`;
     });
     rows += '</tbody>';
+    pmRows += '</tbody>';
     document.getElementById('cmp-table').innerHTML = rows;
+    document.getElementById('pres-ms-table').innerHTML = pmRows;
     document.getElementById('log-name').textContent = live.log_file || '';
     document.getElementById('log-tail').textContent = (live.tail || []).join('\n');
   } catch (e) {

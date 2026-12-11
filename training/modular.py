@@ -2248,6 +2248,8 @@ def initialize_from_checkpoint(
     new_cpw = bool(new.get("composable_processing_pathways", False))
     old_sca = bool(old.get("source_context_abundance", False))
     new_sca = bool(new.get("source_context_abundance", False))
+    old_tbc = bool(old.get("tcell_bio_context", False))
+    new_tbc = bool(new.get("tcell_bio_context", False))
     interaction_expanded = (
         (old_im == "anchor_v2" and new_im == "anchor_v3")
         or (not old_gse and new_gse)
@@ -2294,6 +2296,7 @@ def initialize_from_checkpoint(
         or (not old_exo and new_exo)
         or (not old_cpw and new_cpw)
         or (not old_sca and new_sca)
+        or (not old_tbc and new_tbc)
     )
     if old_im != new_im and not (old_im == "anchor_v2" and new_im == "anchor_v3"):
         raise ValueError(f"unsupported interaction_mode migration: {old_im} -> {new_im}")
@@ -2745,6 +2748,24 @@ def initialize_from_checkpoint(
                     if col[0] in old_pan:
                         current[name][j] = value[old_pan[col[0]]]
             elif (
+                allow_apc_vocab_expansion
+                and name
+                in (
+                    "elution_shared.hla_locus_gain",
+                    "elution_shared.hla_locus_router.weight",
+                    "elution_shared.hla_locus_router.bias",
+                )
+                and hasattr(previous, "elution_shared")
+                and hasattr(model, "elution_shared")
+            ):
+                old_hla = {
+                    col[0]: idx for idx, col in enumerate(previous.elution_shared.hla_columns)
+                }
+                current[name].zero_()
+                for j, col in enumerate(model.elution_shared.hla_columns):
+                    if col[0] in old_hla:
+                        current[name][j] = value[old_hla[col[0]]]
+            elif (
                 allow_interaction_expansion
                 and name == "interaction_anchor_proj.weight"
                 and old_im == "anchor_v2"
@@ -3135,6 +3156,24 @@ def initialize_from_checkpoint(
             for j, col in enumerate(model.elution_shared.pan_columns):
                 if col[0] in old_pan:
                     model.trained_elements[name][j] = old_mask[old_pan[col[0]]]
+        elif (
+            allow_apc_vocab_expansion
+            and name
+            in (
+                "elution_shared.hla_locus_gain",
+                "elution_shared.hla_locus_router.weight",
+                "elution_shared.hla_locus_router.bias",
+            )
+            and hasattr(previous, "elution_shared")
+            and hasattr(model, "elution_shared")
+            and old_mask.shape != model.trained_elements[name].shape
+        ):
+            old_hla = {col[0]: idx for idx, col in enumerate(previous.elution_shared.hla_columns)}
+            model.trained_elements[name] = model.trained_elements[name].to(model.device)
+            model.trained_elements[name].zero_()
+            for j, col in enumerate(model.elution_shared.hla_columns):
+                if col[0] in old_hla:
+                    model.trained_elements[name][j] = old_mask[old_hla[col[0]]]
         elif (
             allow_interaction_expansion
             and name == "interaction_anchor_proj.weight"

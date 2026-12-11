@@ -6,7 +6,12 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from ..data.modular import CORECEPTORS
+from ..data.modular import (
+    CORECEPTORS,
+    TCELL_APC_CONTEXTS,
+    TCELL_CULTURE_PROTOCOLS,
+    TCELL_EXPOSURE_CONTEXTS,
+)
 from ..data.tcell_assay import AXES
 from .shared_processing import nonneg_bounded
 from .thymic_tolerance import THYMIC_FEATURE_DIM
@@ -217,6 +222,30 @@ class TCellAssayLayer(nn.Module):
         return all(name in evidence and bool(evidence[name].any()) for name in names)
 
 
+_EXPOSURE_TO_IDX: dict[str, int] = {k: i for i, k in enumerate(TCELL_EXPOSURE_CONTEXTS)}
+_CULTURE_TO_IDX: dict[str, int] = {k: i for i, k in enumerate(TCELL_CULTURE_PROTOCOLS)}
+_APC_CTX_TO_IDX: dict[str, int] = {k: i for i, k in enumerate(TCELL_APC_CONTEXTS)}
+
+
+def resolve_tcell_pres_gate(row_context, row_track=None) -> float:
+    """Gate endogenous APC processing supply in T-cell assays by antigen delivery.
+
+    Returns ``0.0`` for physical pMHC multimers (``pmhc_multimer`` / ``preformed_pmhc``) and
+    exogenous synthetic peptide pulsing (``delivery="peptide"`` or TAP-deficient ``T2`` APCs),
+    so endogenous antigen-processing penalties never suppress preformed/pulsed pMHC assays, and
+    ``1.0`` for endogenous protein/virus/mRNA or unannotated legacy assays.
+    """
+    if row_track is not None and getattr(row_track, "family", None) == "pmhc_multimer":
+        return 0.0
+    if row_context is None:
+        return 1.0
+    if getattr(row_context, "delivery", "unknown") in ("preformed_pmhc", "peptide"):
+        return 0.0
+    if getattr(row_context, "apc_context", None) in ("none_multimer", "t2_tap_deficient"):
+        return 0.0
+    return 1.0
+
+
 class TCellStagedHead(nn.Module):
     """PRIME-inspired staged T-cell immunogenicity head for Class I and Class II.
 
@@ -245,6 +274,7 @@ class TCellStagedHead(nn.Module):
         thymic_tolerance: bool = False,
         class_bias: bool = False,
         coreceptor_start: int | None = None,
+        bio_context: bool = False,
     ):
         super().__init__()
         self.tracks = tracks
@@ -256,6 +286,7 @@ class TCellStagedHead(nn.Module):
         self.shared_tcr_trunk = bool(shared_tcr_trunk)
         self.thymic_tolerance = bool(thymic_tolerance)
         self.class_bias = bool(class_bias)
+        self.bio_context = bool(bio_context)
         self.vocabulary = {
             axis: tuple(sorted({getattr(track, axis) for track in tracks})) for axis in AXES
         }
@@ -337,6 +368,62 @@ class TCellStagedHead(nn.Module):
             self.coreceptor_offsets = nn.ParameterDict(
                 {cls: nn.Parameter(torch.zeros(len(CORECEPTORS))) for cls in self.mhc_classes}
             )
+        if self.bio_context:
+            # Zero-init biological observation-layer conditioning (exact 0.0 when absent or at
+            # warm-start step 0, preserving clean neutral intrinsic `tcell_recognition`).
+            self.exposure_offsets = nn.ParameterDict(
+                {
+                    cls: nn.Parameter(torch.zeros(len(TCELL_EXPOSURE_CONTEXTS)))
+                    for cls in self.mhc_classes
+                }
+            )
+            self.exposure_thymic_scale = nn.ParameterDict(
+                {
+                    cls: nn.Parameter(torch.zeros(len(TCELL_EXPOSURE_CONTEXTS)))
+                    for cls in self.mhc_classes
+                }
+            )
+            self.culture_offsets = nn.ParameterDict(
+                {
+                    cls: nn.Parameter(torch.zeros(len(TCELL_CULTURE_PROTOCOLS)))
+                    for cls in self.mhc_classes
+                }
+            )
+            self.apc_ctx_offsets = nn.ParameterDict(
+                {
+                    cls: nn.Parameter(torch.zeros(len(TCELL_APC_CONTEXTS)))
+                    for cls in self.mhc_classes
+                }
+            )
+            self.multimer_offset = nn.ParameterDict(
+                {cls: nn.Parameter(torch.zeros(1)) for cls in self.mhc_classes}
+            )
+
+    def _bio_context_deltas(
+        self,
+        row_context,
+        mhc_class: str,
+        thymic_delta: torch.Tensor,
+        reference: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute zero-when-absent exposure/culture/APC observation-layer shift."""
+        if not self.bio_context or row_context is None:
+            return reference.new_zeros(())
+        delta = reference.new_zeros(())
+        exp = getattr(row_context, "in_vivo_exposure", None)
+        if exp is not None and exp in _EXPOSURE_TO_IDX:
+            eidx = _EXPOSURE_TO_IDX[exp]
+            delta = delta + self.exposure_offsets[mhc_class][eidx]
+            delta = delta + (
+                0.5 * torch.asinh(self.exposure_thymic_scale[mhc_class][eidx]) * thymic_delta
+            )
+        cult = getattr(row_context, "culture_protocol", None)
+        if cult is not None and cult in _CULTURE_TO_IDX:
+            delta = delta + self.culture_offsets[mhc_class][_CULTURE_TO_IDX[cult]]
+        apc = getattr(row_context, "apc_context", None)
+        if apc is not None and apc in _APC_CTX_TO_IDX:
+            delta = delta + self.apc_ctx_offsets[mhc_class][_APC_CTX_TO_IDX[apc]]
+        return delta
 
     def _context_offset(self, context, mhc_class, reference):
         if self.context_proj is None or context is None:
@@ -411,6 +498,8 @@ class TCellStagedHead(nn.Module):
         only_track=None,
         extra_track=None,
         allow_unknown_track: bool = False,
+        row_context=None,
+        row_track=None,
     ):
         """Return (per_track_positivity, recognition, tcr_propensity, supply[, tcr_raw])."""
         cls_idx = 0 if mhc_class == "I" else 1
@@ -428,10 +517,10 @@ class TCellStagedHead(nn.Module):
             raw_tcr = self.tcr_mlp(self.tcr_norm(feats)).squeeze(-1)
         tcr_propensity = 2.0 * torch.tanh(0.5 * raw_tcr)
 
-        supply = hidden.new_zeros(len(hidden))
+        supply_intrinsic = hidden.new_zeros(len(hidden))
         if self.has_affinity and detached_affinity is not None:
             bind_w = F.softplus(self.bind_weight_raw[mhc_class])
-            supply = supply + bind_w * (-detached_affinity)
+            supply_intrinsic = supply_intrinsic + bind_w * (-detached_affinity)
         if (
             self.has_stability
             and detached_stability is not None
@@ -439,10 +528,13 @@ class TCellStagedHead(nn.Module):
             and mhc_class in self.stab_weight_raw
         ):
             stab_w = F.softplus(self.stab_weight_raw[mhc_class])
-            supply = supply + stab_w * detached_stability
+            supply_intrinsic = supply_intrinsic + stab_w * detached_stability
+        pres_term = hidden.new_zeros(len(hidden))
         if self.has_presentation and detached_presentation is not None:
             elut_w = F.softplus(self.elut_weight_raw[mhc_class])
-            supply = supply + elut_w * detached_presentation
+            pres_term = elut_w * detached_presentation
+        pres_gate = resolve_tcell_pres_gate(row_context, row_track) if self.bio_context else 1.0
+        supply = supply_intrinsic + pres_gate * pres_term
 
         thymic_delta = self._thymic_term(
             mhc_class, thymic_features, dtype=supply.dtype, device=supply.device
@@ -452,9 +544,8 @@ class TCellStagedHead(nn.Module):
             and tcr_drop_prob > 0.0
             and float(torch.rand(()).item()) < float(tcr_drop_prob)
         )
-        recognition = (
-            supply + thymic_delta if drop_tcr else (supply + tcr_propensity + thymic_delta)
-        )
+        tcr_active = hidden.new_zeros(len(hidden)) if drop_tcr else tcr_propensity
+        recognition = supply + tcr_active + thymic_delta
         cls_bias = (
             self.class_biases[mhc_class].squeeze(0)
             if (
@@ -463,16 +554,28 @@ class TCellStagedHead(nn.Module):
             else hidden.new_zeros(())
         )
         ctx_delta = self._context_offset(context, mhc_class, hidden)
+        bio_delta = self._bio_context_deltas(row_context, mhc_class, thymic_delta, hidden)
         iter_tracks = (only_track,) if only_track is not None else self.tracks
         if extra_track is not None and all(t.key != extra_track.key for t in iter_tracks):
             iter_tracks = (*iter_tracks, extra_track)
-        per_track = {
-            track.key: recognition
-            + cls_bias
-            + self.track_offset(track, allow_unknown=allow_unknown_track)
-            + ctx_delta
-            for track in iter_tracks
-        }
+        per_track = {}
+        for track in iter_tracks:
+            if self.bio_context and track.family == "pmhc_multimer":
+                base = (
+                    supply_intrinsic
+                    + tcr_active
+                    + thymic_delta
+                    + self.multimer_offset[mhc_class].squeeze(0)
+                )
+            else:
+                base = recognition
+            per_track[track.key] = (
+                base
+                + cls_bias
+                + self.track_offset(track, allow_unknown=allow_unknown_track)
+                + ctx_delta
+                + bio_delta
+            )
         if return_raw:
             return per_track, recognition, tcr_propensity, supply, raw_tcr
         return per_track, recognition, tcr_propensity, supply
@@ -495,6 +598,8 @@ class TCellStagedHead(nn.Module):
         only_track=None,
         extra_track=None,
         allow_unknown_track: bool = False,
+        row_context=None,
+        row_track=None,
     ):
         """Register-aligned peptide-MHC-level T-cell scoring (zero `log(K)` length artifact).
 
@@ -521,10 +626,10 @@ class TCellStagedHead(nn.Module):
         tcr_propensity = (attn * tcr_per_reg).sum()
         tcr_raw = (attn * raw_tcr).sum()
 
-        supply = bulge_mean.new_zeros(())
+        supply_intrinsic = bulge_mean.new_zeros(())
         if self.has_affinity and pooled_affinity is not None:
             bind_w = F.softplus(self.bind_weight_raw[mhc_class])
-            supply = supply + bind_w * (-pooled_affinity)
+            supply_intrinsic = supply_intrinsic + bind_w * (-pooled_affinity)
         if (
             self.has_stability
             and pooled_stability is not None
@@ -532,10 +637,13 @@ class TCellStagedHead(nn.Module):
             and mhc_class in self.stab_weight_raw
         ):
             stab_w = F.softplus(self.stab_weight_raw[mhc_class])
-            supply = supply + stab_w * pooled_stability
+            supply_intrinsic = supply_intrinsic + stab_w * pooled_stability
+        pres_term = bulge_mean.new_zeros(())
         if self.has_presentation and pooled_presentation is not None:
             elut_w = F.softplus(self.elut_weight_raw[mhc_class])
-            supply = supply + elut_w * pooled_presentation
+            pres_term = elut_w * pooled_presentation
+        pres_gate = resolve_tcell_pres_gate(row_context, row_track) if self.bio_context else 1.0
+        supply = supply_intrinsic + pres_gate * pres_term
 
         thymic_delta = self._thymic_term(
             mhc_class, thymic_features, dtype=supply.dtype, device=supply.device
@@ -545,9 +653,8 @@ class TCellStagedHead(nn.Module):
             and tcr_drop_prob > 0.0
             and float(torch.rand(()).item()) < float(tcr_drop_prob)
         )
-        recognition = (
-            supply + thymic_delta if drop_tcr else (supply + tcr_propensity + thymic_delta)
-        )
+        tcr_active = bulge_mean.new_zeros(()) if drop_tcr else tcr_propensity
+        recognition = supply + tcr_active + thymic_delta
         cls_bias = (
             self.class_biases[mhc_class].squeeze(0)
             if (
@@ -556,26 +663,56 @@ class TCellStagedHead(nn.Module):
             else bulge_mean.new_zeros(())
         )
         ctx_delta = self._context_offset(context, mhc_class, bulge_mean)
+        bio_delta = self._bio_context_deltas(row_context, mhc_class, thymic_delta, bulge_mean)
+        multimer_score = (
+            supply_intrinsic
+            + tcr_active
+            + thymic_delta
+            + (
+                self.multimer_offset[mhc_class].squeeze(0)
+                if self.bio_context
+                else bulge_mean.new_zeros(())
+            )
+        )
+        functional_score = supply_intrinsic + pres_term + tcr_active + thymic_delta + bio_delta
         iter_tracks = (only_track,) if only_track is not None else self.tracks
         if extra_track is not None and all(t.key != extra_track.key for t in iter_tracks):
             iter_tracks = (*iter_tracks, extra_track)
-        per_track = {
-            track.key: recognition
-            + cls_bias
-            + self.track_offset(track, allow_unknown=allow_unknown_track)
-            + ctx_delta
-            for track in iter_tracks
-        }
+        per_track = {}
+        for track in iter_tracks:
+            base = (
+                multimer_score
+                if (self.bio_context and track.family == "pmhc_multimer")
+                else recognition
+            )
+            per_track[track.key] = (
+                base
+                + cls_bias
+                + self.track_offset(track, allow_unknown=allow_unknown_track)
+                + ctx_delta
+                + bio_delta
+            )
+        if self.bio_context:
+            per_track["__tcell_multimer_binding__"] = multimer_score
+            per_track["__tcell_functional_response__"] = functional_score
         if return_raw:
             return per_track, recognition, tcr_propensity, supply, tcr_raw
         return per_track, recognition, tcr_propensity, supply
 
     def dependencies(self, track=None) -> set[str]:
         selected = self.tracks if track is None else (track,)
+        _optional_prefixes = (
+            "track_biases.",
+            "exposure_offsets.",
+            "exposure_thymic_scale.",
+            "culture_offsets.",
+            "apc_ctx_offsets.",
+            "multimer_offset.",
+        )
         names = {
             f"tcell_staged_head.{name}"
             for name, _ in self.named_parameters()
-            if not name.startswith("track_biases.")
+            if not name.startswith(_optional_prefixes)
         }
         for candidate in selected:
             names.update(

@@ -13,6 +13,17 @@ _BIOPHYSICS_CORE_PREFIXES = (
     "biophysics_core.coop_head.",
 )
 
+# Optional missing-safe conditional residuals on SharedProcessingModule (zero-initialized;
+# only receive gradients when training rows explicitly carry TAPBPR / source-abundance /
+# subcellular-localization / exogenous-loading annotations).
+_OPTIONAL_SHARED_PROCESSING_PREFIXES = (
+    "elution_shared.tapbpr_edit_groove.",
+    "elution_shared.source_expr_mlp.",
+    "elution_shared.source_loc_table",
+    "elution_shared.source_loc_tap_escape",
+    "elution_shared.exogenous_bypass_logit",
+)
+
 
 def staged_elution_parameters(model):
     """Parameters on the staged elution path: affinity decoder, stability head, processing."""
@@ -85,6 +96,7 @@ def staged_elution_parameters(model):
     if hasattr(model, "register_score"):
         names.update(n for n in dict(model.named_parameters()) if n.startswith("register_score."))
     names.update(model.assay_layer.dependencies(model.config.elution_affinity_endpoint))
+    names = {n for n in names if not n.startswith(_OPTIONAL_SHARED_PROCESSING_PREFIXES)}
     return names
 
 
