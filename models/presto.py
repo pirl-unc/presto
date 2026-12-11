@@ -3698,6 +3698,42 @@ class Presto(nn.Module):
                     _eval_head(hname, ks, feats)
         return logits_cache, probs_cache
 
+    def _tcell_presentation_row(self, row: Observation) -> Observation:
+        """Build the presentation-supply proxy row for a T-cell observation.
+
+        Under `tcell_bio_context=True`, preserves source flanks (`source_n`/`source_c`),
+        antigen `delivery` (auto-enriched when unknown so exogenous synthetic peptide /
+        preformed pMHC bypasses endogenous cleavage while endogenous viral/protein/mRNA
+        uses cleavage flanks), and APC presentation state. Legacy models keep `Context()`.
+        """
+        if not self.config.tcell_bio_context:
+            return replace(row, endpoint="elution_observation", context=Context())
+        ctx = row.context
+        if ctx.delivery == "unknown":
+            from ..data.tcell_context_mapping import enrich_tcell_observation_context
+
+            ctx = enrich_tcell_observation_context(row).context
+        pres_ctx = Context(
+            source_n=ctx.source_n,
+            source_c=ctx.source_c,
+            n_terminus=ctx.n_terminus,
+            c_terminus=ctx.c_terminus,
+            delivery=ctx.delivery,
+            cell_type=ctx.cell_type,
+            cell_type_override=ctx.cell_type_override,
+            cytokines=dict(ctx.cytokines),
+            cytokine_overrides=dict(ctx.cytokine_overrides),
+            components=dict(ctx.components),
+            component_overrides=dict(ctx.component_overrides),
+            interventions=dict(ctx.interventions),
+            intervention_overrides=dict(ctx.intervention_overrides),
+            processing_pathways=dict(ctx.processing_pathways),
+            pathway_overrides=dict(ctx.pathway_overrides),
+            source_expression=ctx.source_expression,
+            source_localization=ctx.source_localization,
+        )
+        return replace(row, endpoint="elution_observation", context=pres_ctx)
+
     def _register_beta(self, mhc_class: str | None = None) -> float:
         base = math.log(10.0) if self.config.register_pooling_mode == "thermodynamic" else 1.0
         if mhc_class == "II" and float(self.config.class2_register_temp) != 1.0:
@@ -5190,11 +5226,7 @@ class Presto(nn.Module):
                                 pooled_pres = tcell_nf_cache[tcell_nf_key]
                             else:
                                 with torch.no_grad():
-                                    nf_row = replace(
-                                        row,
-                                        endpoint="elution_observation",
-                                        context=Context(),
-                                    )
+                                    nf_row = self._tcell_presentation_row(row)
                                     nf_ctx = self._context(
                                         nf_row, encoded, species, components, auxiliary, cell
                                     )
@@ -6123,11 +6155,7 @@ class Presto(nn.Module):
             if is_elut and j_vars and len(j_vars) > 1:
                 continue
 
-            nf_row = (
-                replace(eff_row, endpoint="elution_observation", context=Context())
-                if is_tc_nf
-                else eff_row
-            )
+            nf_row = self._tcell_presentation_row(eff_row) if is_tc_nf else eff_row
             seen_row_ctx: dict[Any, list[float]] = {}
             for mhc in eff_row.mhc:
                 identity = self._identity(eff_row, mhc, encoded, id_logits_cache=id_logits_cache)

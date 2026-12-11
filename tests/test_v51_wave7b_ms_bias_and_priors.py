@@ -74,7 +74,12 @@ def _mini_wave7b_config(**overrides) -> PrestoConfig:
                 "family": "pmhc_multimer",
                 "response": "qualitative_binding",
                 "method": "multimer_tetramer",
-            }
+            },
+            {
+                "family": "soluble_factor_release",
+                "response": "ifng_release",
+                "method": "elispot",
+            },
         ],
         components=["B2M", "TAP1", "TAP2", "ERAP1", "ERAP2", "TAPBP", "TAPBPL", "CIITA", "HLA-DOA"],
         component_activity_units={
@@ -672,3 +677,141 @@ def test_compute_ms_bias_audit_reports_all_four_probes():
     assert audit["alkylation_probe"]["alkylation_cys_rescue"] is not None
     assert audit["tcell_non_ms"]["pres_auroc"] is not None
     assert audit["purified_binding_independence"]["ms_response_auroc_ic50_500nm"] is not None
+
+
+def test_flank_resolver_and_tcell_flank_delivery_gating(tmp_path: Path):
+    from presto.data.flank_enrichment import FlankResolver
+
+    # 1. FlankResolver: peptide_mappings + host proteome 7-mer fallback + endpoint eligibility
+    bdir = tmp_path / "hitlist_b"
+    bdir.mkdir()
+    prot_seq = "MGLSDGEWQLVLNVWGKVEADIPGHGQEVLIRLFKGHPETLEKFDKFKHLKSEDEMKASEDLKKHGATVLTALGGILK"
+    pq.write_table(
+        pa.table(
+            {
+                "peptide": ["VEADIPGHGQEVLIR"],
+                "proteome": ["Homo sapiens"],
+                "n_flank": ["WQLVLNVWGK"],
+                "c_flank": ["LFKGHPETLE"],
+                "position": [17],
+                "is_canonical_transcript": [True],
+                "protein_id": ["ENSP0001"],
+                "gene_name": ["MYG"],
+            }
+        ),
+        bdir / "peptide_mappings.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "proteome_id": ["Homo sapiens"],
+                "protein_id": ["ENSP0001"],
+                "sequence": [prot_seq],
+            }
+        ),
+        bdir / "host_protein_sequences.parquet",
+    )
+    fr = FlankResolver.from_hitlist_dir(bdir, enable_proteome_fallback=True)
+    elut_row = _obs(
+        observation_id="el_1",
+        endpoint="elution_observation",
+        peptide="VEADIPGHGQEVLIR",
+        mhc=(_mhc_i(),),
+        split="train",
+        value=1,
+    )
+    tcell_row = _obs(
+        observation_id="tc_1",
+        endpoint="tcell_response",
+        peptide="HGATVLTALGGILK",  # Resolved via 7-mer proteome fallback
+        mhc=(_mhc_i(),),
+        split="train",
+        value=1,
+    )
+    ic50_row = _obs(
+        observation_id="ic_1",
+        endpoint="ic50",
+        peptide="VEADIPGHGQEVLIR",
+        mhc=(_mhc_i(),),
+        split="train",
+        value=50.0,
+    )
+    enriched, stats = fr.enrich_observations([elut_row, tcell_row, ic50_row])
+    assert stats["enriched"] == 2 and stats["skipped"] == 1
+    assert enriched[0].context.source_n == "WQLVLNVWGK"
+    assert enriched[0].context.source_c == "LFKGHPETLE"
+    assert enriched[1].context.source_n == "LKSEDEMKASEDLKK"
+    assert enriched[1].context.c_terminus is True
+    assert enriched[2].context.source_n is None  # synthetic binding untouched
+
+    # 2. T-cell presentation supply preserves flanks for endogenous delivery & bypasses for peptide
+    torch.manual_seed(42)
+    model = ModularPresto(_mini_wave7b_config(tcell_bio_context=True)).eval()
+    # Give elution_flank_cnn and tcell_staged_head non-zero weights so flank effect is observable
+    with torch.no_grad():
+        for p in model.elution_flank_cnn.parameters():
+            p.normal_(0.0, 0.25)
+        model.tcell_staged_head.elut_weight_raw["I"].fill_(1.0)
+
+    from presto.data.tcell_assay import TCellTrack
+
+    mhc_i = _mhc_i()
+    el_track = TCellTrack("soluble_factor_release", "ifng_release", "elispot")
+    tc_endo_a = _obs(
+        observation_id="tc_ea",
+        endpoint="tcell_response",
+        peptide="NLVPMVATV",
+        mhc=(mhc_i,),
+        context=Context(delivery="endogenous", source_n="AAAAAAAAAA", source_c="AAAAAAAAAA"),
+        tcell_track=el_track,
+        split="validation",
+        value=1,
+    )
+    tc_endo_b = _obs(
+        observation_id="tc_eb",
+        endpoint="tcell_response",
+        peptide="NLVPMVATV",
+        mhc=(mhc_i,),
+        context=Context(delivery="endogenous", source_n="KKKKKKKKKK", source_c="DDDDDDDDDD"),
+        tcell_track=el_track,
+        split="validation",
+        value=1,
+    )
+    tc_exo_a = _obs(
+        observation_id="tc_xa",
+        endpoint="tcell_response",
+        peptide="NLVPMVATV",
+        mhc=(mhc_i,),
+        context=Context(delivery="peptide", source_n="AAAAAAAAAA", source_c="AAAAAAAAAA"),
+        tcell_track=el_track,
+        split="validation",
+        value=1,
+    )
+    tc_exo_b = _obs(
+        observation_id="tc_xb",
+        endpoint="tcell_response",
+        peptide="NLVPMVATV",
+        mhc=(mhc_i,),
+        context=Context(delivery="peptide", source_n="KKKKKKKKKK", source_c="DDDDDDDDDD"),
+        tcell_track=el_track,
+        split="validation",
+        value=1,
+    )
+    with torch.no_grad():
+        model._fast_train_diagnostics = False
+        outs_full = model([tc_endo_a, tc_endo_b, tc_exo_a, tc_exo_b])
+        model._fast_train_diagnostics = True
+        outs_fast = model([tc_endo_a, tc_endo_b, tc_exo_a, tc_exo_b])
+
+    # Scalar vs vectorized parity
+    for o_f, o_v in zip(outs_full, outs_fast, strict=True):
+        assert abs(float(o_f.value) - float(o_v.value)) < 1e-4
+
+    # Endogenous protein delivery responds to flanks; exogenous peptide bypasses flank cleavage!
+    def _sup(out):
+        return float(
+            out.diagnostics["candidates"][0]["registers"][0]["tcell_terms"]["tcell_pmhc_supply"]
+        )
+
+    assert abs(_sup(outs_full[0]) - _sup(outs_full[1])) > 1e-3
+    assert abs(_sup(outs_full[2]) - _sup(outs_full[3])) < 1e-5

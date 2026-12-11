@@ -1806,6 +1806,20 @@ def build_mechanistic_processing_v1(
             "filter_stats": dict(stats_t),
         }
 
+    # Automatically backfill missing source-protein flanks from Hitlist mapping tables / proteome
+    from .flank_enrichment import FlankResolver, resolve_default_hitlist_bundle_dir
+
+    flank_stats: dict[str, int] | None = None
+    _bdir = Path(proc_assays_parquet).parent if proc_assays_parquet else None
+    if _bdir is None or not (_bdir / "peptide_mappings.parquet").is_file():
+        _bdir = resolve_default_hitlist_bundle_dir()
+    if _bdir is not None and observations:
+        _fr = FlankResolver.from_hitlist_dir(
+            _bdir,
+            target_peptides={o.peptide for o in observations},
+        )
+        observations, flank_stats = _fr.enrich_observations(observations)
+
     out_path = Path(out_parquet)
     write_stats = write_observations_parquet(
         out_path,
@@ -1821,6 +1835,7 @@ def build_mechanistic_processing_v1(
         "total_observations": len(observations),
         "excluded_il_keys_loaded": len(excl),
         "protected_index": prot_meta,
+        "flank_enrichment": flank_stats,
         "test_accessed": False,
         "parquet_write_stats": write_stats,
         "datasets": receipts,
@@ -1927,6 +1942,21 @@ def build_all_quantitative_apc_contrasts_v2(
         all_obs.extend(obs_sb)
         receipts["sanz_bravo_2018b_erap2_oe"] = rec_sb
 
+    # Automatically backfill missing source-protein flanks from Hitlist mapping tables / proteome
+    from .flank_enrichment import FlankResolver, resolve_default_hitlist_bundle_dir
+
+    flank_stats: dict[str, int] | None = None
+    _bdir = Path(quant_ms_parquet).parent if Path(quant_ms_parquet).is_file() else None
+    if _bdir is None or not (_bdir / "peptide_mappings.parquet").is_file():
+        _bdir = resolve_default_hitlist_bundle_dir()
+    if (_bdir is not None or proteome_parquet is not None) and all_obs:
+        _fr = FlankResolver.from_hitlist_dir(
+            _bdir if _bdir is not None else Path(proteome_parquet).parent,  # type: ignore[arg-type]
+            host_proteome_parquet=proteome_parquet,
+            target_peptides={o.peptide for o in all_obs},
+        )
+        all_obs, flank_stats = _fr.enrich_observations(all_obs)
+
     out_path = Path(out_parquet)
     write_stats = write_observations_parquet(
         out_path,
@@ -1944,6 +1974,7 @@ def build_all_quantitative_apc_contrasts_v2(
         "excluded_il_keys_loaded": len(excl),
         "protected_index": prot_meta,
         "proteome_proteins_loaded": len(prot),
+        "flank_enrichment": flank_stats,
         "test_accessed": False,
         "parquet_write_stats": write_stats,
         "datasets": receipts,

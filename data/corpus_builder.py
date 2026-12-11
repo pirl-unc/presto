@@ -1881,6 +1881,7 @@ def _build_tcell_and_tcr_shards(
     out_dir: Path,
     protected,
     resolver: FastGrooveResolver,
+    flank_idx: dict[tuple[str, str], tuple[str, str, bool, bool, str, str]] | None = None,
 ) -> dict[str, Any]:
     """Ingest 100% of embargo-clean IEDB + CEDAR + VDJdb + McPAS-TCR + STCRDab T-cell/TCR data."""
     t0 = time.monotonic()
@@ -1918,8 +1919,20 @@ def _build_tcell_and_tcr_shards(
             for d in mhc_dicts:
                 d["species1"] = sp_norm
                 d["species2"] = sp_norm
+        flank_hit = None
+        if flank_idx:
+            flank_hit = flank_idx.get((pep, sp_norm or "")) or flank_idx.get((pep, ""))
+        if flank_hit is not None:
+            _sn, _sc, _nt, _ct, _pid, _gene = flank_hit
+            counts["tcell_flank_enriched"] += 1
+        else:
+            _sn, _sc, _nt, _ct, _pid, _gene = None, None, None, None, "", ""
         ctx = {
             **_BASE_CONTEXT_DICT,
+            "source_n": _sn or None,
+            "source_c": _sc or None,
+            "n_terminus": _nt,
+            "c_terminus": _ct,
             "coreceptor": coreceptor,
             **({"species": {"immune": sp_norm, "repertoire": sp_norm}} if sp_norm else {}),
         }
@@ -2461,7 +2474,7 @@ def main(argv: list[str] | None = None) -> None:
         sample_cache=sample_cache,
         flank_idx=flank_idx,
     )
-    del flank_idx, sample_cache, line_apm_expr
+    del sample_cache, line_apm_expr
 
     bd_res = _build_binding_and_other_shards(
         bundle_dir=bundle_dir,
@@ -2475,7 +2488,9 @@ def main(argv: list[str] | None = None) -> None:
         out_dir=args.out_dir,
         protected=protected,
         resolver=resolver,
+        flank_idx=flank_idx,
     )
+    del flank_idx
 
     host_res = _stage_host_proteome_and_thymic_index(
         bundle_dir=bundle_dir,

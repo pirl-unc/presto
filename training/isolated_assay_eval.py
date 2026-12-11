@@ -228,7 +228,7 @@ def compute_ms_bias_audit(
         pres_l, ms_l, obs_l = [], [], []
         prev_fast = bool(getattr(model, "_fast_train_diagnostics", False))
         model.eval()
-        model._fast_train_diagnostics = True
+        model._fast_train_diagnostics = False
         try:
             with torch.inference_mode():
                 for i in range(0, len(obs_list), batch_size):
