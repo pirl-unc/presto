@@ -2304,6 +2304,12 @@ def initialize_from_checkpoint(
     new_c2t = float(new.get("class2_register_temp", 1.0))
     old_ugg = bool(old.get("unified_groove_geometry", False))
     new_ugg = bool(new.get("unified_groove_geometry", False))
+    old_gg2 = bool(old.get("groove_geometry_v2", False))
+    new_gg2 = bool(new.get("groove_geometry_v2", False))
+    old_rd = bool(old.get("receptor_docking", False))
+    new_rd = bool(new.get("receptor_docking", False))
+    old_mt = bool(old.get("mhc_trafficking", False))
+    new_mt = bool(new.get("mhc_trafficking", False))
     interaction_expanded = (
         (old_im == "anchor_v2" and new_im == "anchor_v3")
         or (not old_gse and new_gse)
@@ -2353,6 +2359,9 @@ def initialize_from_checkpoint(
         or (not old_tbc and new_tbc)
         or (abs(old_c2t - new_c2t) > 1e-9)
         or (not old_ugg and new_ugg)
+        or (not old_gg2 and new_gg2)
+        or (not old_rd and new_rd)
+        or (not old_mt and new_mt)
     )
     if old_im != new_im and not (old_im == "anchor_v2" and new_im == "anchor_v3"):
         raise ValueError(f"unsupported interaction_mode migration: {old_im} -> {new_im}")
@@ -2402,6 +2411,12 @@ def initialize_from_checkpoint(
         raise ValueError("cannot remove pretrained monotonic_discrete_apm_gate")
     if old_ugg and not new_ugg:
         raise ValueError("cannot remove pretrained unified_groove_geometry")
+    if old_gg2 and not new_gg2:
+        raise ValueError("cannot remove pretrained groove_geometry_v2")
+    if old_rd and not new_rd:
+        raise ValueError("cannot remove pretrained receptor_docking")
+    if old_mt and not new_mt:
+        raise ValueError("cannot remove pretrained mhc_trafficking")
     if old_iaao and not new_iaao:
         raise ValueError("cannot remove pretrained imgt_allele_assay_offset")
     if old_epb and not new_epb and not new_upb:

@@ -57,7 +57,12 @@ from .groove_geometry import (
     GrooveGeometryModule,
     unified_candidates,
     unified_candidates_cached,
+    unified_candidates_v2,
+    unified_candidates_v2_cached,
 )
+from .mhc_trafficking import MHCTraffickingModule, TRAFFICKING_ROUTES
+from .receptor_docking import ReceptorDockingModule
+from ..data.ectodomain import STANDARD_RECEPTOR_BUNDLE, ReceptorInput, resolve_receptor
 from .imgt_groove import (
     IMGT_VOCAB_SIZE,
     POCKET_SLOT_SCHEME_UNION46,
@@ -436,6 +441,10 @@ class PrestoConfig:
     class2_register_temp: float = 1.0
     unified_groove_geometry: bool = False
     groove_geometry_use_topology: bool = True
+    groove_geometry_v2: bool = False
+    receptor_docking: bool = False
+    mhc_trafficking: bool = False
+    allow_runtime_provenance_enrichment: bool = True
     elution_pmhc_residual: bool = False
     elution_mhc_abundance: bool = False
     class1_overhang_registers: bool = False
@@ -550,6 +559,16 @@ class PrestoConfig:
             raise ValueError("unified_groove_geometry must be boolean")
         if type(self.groove_geometry_use_topology) is not bool:
             raise ValueError("groove_geometry_use_topology must be boolean")
+        if type(self.groove_geometry_v2) is not bool:
+            raise ValueError("groove_geometry_v2 must be boolean")
+        if self.groove_geometry_v2 and not self.unified_groove_geometry:
+            raise ValueError("groove_geometry_v2 requires unified_groove_geometry=True")
+        if type(self.receptor_docking) is not bool:
+            raise ValueError("receptor_docking must be boolean")
+        if type(self.mhc_trafficking) is not bool:
+            raise ValueError("mhc_trafficking must be boolean")
+        if type(self.allow_runtime_provenance_enrichment) is not bool:
+            raise ValueError("allow_runtime_provenance_enrichment must be boolean")
         if type(self.elution_pmhc_residual) is not bool:
             raise ValueError("elution_pmhc_residual must be boolean")
         if self.elution_pmhc_residual and self.elution_staging != "affinity_downstream":
@@ -1006,6 +1025,14 @@ class PrestoConfig:
             del data["unified_groove_geometry"]
         if self.groove_geometry_use_topology:
             del data["groove_geometry_use_topology"]
+        if not self.groove_geometry_v2:
+            del data["groove_geometry_v2"]
+        if not self.receptor_docking:
+            del data["receptor_docking"]
+        if not self.mhc_trafficking:
+            del data["mhc_trafficking"]
+        if self.allow_runtime_provenance_enrichment:
+            del data["allow_runtime_provenance_enrichment"]
         if not self.elution_pmhc_residual:
             del data["elution_pmhc_residual"]
         if not self.elution_mhc_abundance:
@@ -1511,6 +1538,8 @@ class Presto(nn.Module):
                             pocket_slot_scheme=config.imgt_pocket_slot_scheme,
                             shared_factor=True,
                             continuous_length_encoder=config.continuous_length_encoder,
+                            gap_aligned_short_cores=config.groove_geometry_v2,
+                            energy_direction=1,
                         )
                 self.elution_binding_linear = nn.Parameter(torch.full((2,), 0.54132485))
                 self.elution_binding_sat_gain = nn.Parameter(torch.zeros(2))
@@ -1578,7 +1607,14 @@ class Presto(nn.Module):
                 self.groove_geometry = GrooveGeometryModule(
                     config.d_model,
                     use_topology_hint=config.groove_geometry_use_topology,
+                    asymmetric_stretch_bulge=config.groove_geometry_v2,
                 )
+        if self.has_pmhc and config.receptor_docking:
+            with torch.random.fork_rng(devices=[]):
+                self.receptor_docking = ReceptorDockingModule(config.d_model)
+        if self.has_pmhc and config.mhc_trafficking:
+            with torch.random.fork_rng(devices=[]):
+                self.mhc_trafficking = MHCTraffickingModule(config.d_model)
         if self.has_ms:
             self.ms_fusion = self._fusion(config.d_model + 2 * len(config.acquisition_features))
             if config.ms_elution_alkylation_delta:
@@ -1686,6 +1722,8 @@ class Presto(nn.Module):
                         pocket_slot_scheme=config.imgt_pocket_slot_scheme,
                         shared_factor=config.direct_pocket_bilinear_shared,
                         continuous_length_encoder=config.continuous_length_encoder,
+                        gap_aligned_short_cores=config.groove_geometry_v2,
+                        energy_direction=-1,
                     )
             if (
                 config.class_conditioned_assay_offset
@@ -1714,6 +1752,8 @@ class Presto(nn.Module):
                         pocket_slot_scheme=config.imgt_pocket_slot_scheme,
                         shared_factor=True,
                         continuous_length_encoder=config.continuous_length_encoder,
+                        gap_aligned_short_cores=config.groove_geometry_v2,
+                        energy_direction=1,
                     )
             self.stability_dg_coupling = nn.ParameterDict(
                 {cls: nn.Parameter(torch.zeros(())) for cls in config.mhc_classes}
@@ -2014,7 +2054,12 @@ class Presto(nn.Module):
                     )
                     if row.peptide:
                         if self.config.unified_groove_geometry:
-                            for _, core_seq, _ in unified_candidates_cached(row.peptide):
+                            cand_fn = (
+                                unified_candidates_v2_cached
+                                if self.config.groove_geometry_v2
+                                else unified_candidates_cached
+                            )
+                            for _, core_seq, _ in cand_fn(row.peptide):
                                 sequences[core_seq] = None
                         elif need_sliding_9mers:
                             for start in range(max(0, len(row.peptide) - 8)):
@@ -2400,6 +2445,8 @@ class Presto(nn.Module):
         self, peptide: str, mhc_class: str
     ) -> list[tuple[int, str, list[float]]]:
         if self.config.unified_groove_geometry:
+            if self.config.groove_geometry_v2:
+                return unified_candidates_v2(peptide)
             return unified_candidates(peptide)
         return candidates(
             peptide,
@@ -4017,7 +4064,7 @@ class Presto(nn.Module):
         if not self.config.tcell_bio_context:
             return replace(row, endpoint="elution_observation", context=Context())
         ctx = row.context
-        if ctx.delivery == "unknown":
+        if ctx.delivery == "unknown" and self.config.allow_runtime_provenance_enrichment:
             from ..data.tcell_context_mapping import enrich_tcell_observation_context
 
             ctx = enrich_tcell_observation_context(row).context
@@ -5718,11 +5765,15 @@ class Presto(nn.Module):
                                 .detach()
                             )
                             pooled_pres = (aff_attn.detach() * det_pres_reg).sum()
-                        if self.config.tcell_bio_context and (
-                            row.context.delivery == "unknown"
-                            or row.context.in_vivo_exposure is None
-                            or row.context.culture_protocol is None
-                            or row.context.apc_context is None
+                        if (
+                            self.config.tcell_bio_context
+                            and self.config.allow_runtime_provenance_enrichment
+                            and (
+                                row.context.delivery == "unknown"
+                                or row.context.in_vivo_exposure is None
+                                or row.context.culture_protocol is None
+                                or row.context.apc_context is None
+                            )
                         ):
                             from ..data.tcell_context_mapping import (
                                 enrich_tcell_observation_context,
@@ -5820,11 +5871,15 @@ class Presto(nn.Module):
                                 .squeeze(-1)
                                 .detach()
                             )
-                        if self.config.tcell_bio_context and (
-                            row.context.delivery == "unknown"
-                            or row.context.in_vivo_exposure is None
-                            or row.context.culture_protocol is None
-                            or row.context.apc_context is None
+                        if (
+                            self.config.tcell_bio_context
+                            and self.config.allow_runtime_provenance_enrichment
+                            and (
+                                row.context.delivery == "unknown"
+                                or row.context.in_vivo_exposure is None
+                                or row.context.culture_protocol is None
+                                or row.context.apc_context is None
+                            )
                         ):
                             from ..data.tcell_context_mapping import (
                                 enrich_tcell_observation_context,
@@ -8820,5 +8875,293 @@ class Presto(nn.Module):
                 for output in result:
                     output.diagnostics["support"] = self.capabilities()
                 return result
+        finally:
+            self.train(was_training)
+
+    def _encode_sequence_map(self, seqs: Sequence[str]) -> dict[str, torch.Tensor]:
+        """Encode a deduplicated list of canonical AA sequences to pooled `(d_model,)` vectors."""
+        uniq = list(dict.fromkeys(s for s in seqs if s))
+        if not uniq:
+            return {}
+        dev = next(self.parameters()).device
+        by_len: dict[int, list[str]] = {}
+        for s in uniq:
+            by_len.setdefault(len(s), []).append(s)
+        out: dict[str, torch.Tensor] = {}
+        for length, bucket in by_len.items():
+            arr = np.zeros((len(bucket), length), dtype=np.int64)
+            for row_i, s in enumerate(bucket):
+                raw_b = np.frombuffer(s.encode("ascii"), dtype=np.uint8)
+                arr[row_i, : raw_b.size] = _AA_ASCII_LUT[raw_b]
+            tokens = torch.from_numpy(arr).to(device=dev)
+            pooled, _ = self.encoder(tokens)
+            for idx, s in enumerate(bucket):
+                out[s] = pooled[idx]
+        return out
+
+    def predict_all(
+        self,
+        rows: Sequence[Observation],
+        *,
+        receptors: Sequence[str | ReceptorInput] = STANDARD_RECEPTOR_BUNDLE,
+    ) -> list[dict[str, Any]]:
+        """Simultaneous full-DAG inference emitting Q0–Q5 for every input observation.
+
+        Guarantees causal isolation by construction:
+          - **Q0 (`q0_biophysics`)**: Intrinsic pMHC binding, kinetics (`K_d, k_off, k_on, t_1/2`),
+            groove geometry, identity, and all counterfactual binding assay tracks — evaluated with
+            a stripped empty `Context()` so flanks/APC/MS/T-cell metadata can NEVER leak into Q0.
+          - **Q1 (`q1_peptide_availability`)**: Intracellular generation/processing terms from
+            flanks, cellular APC state, and pathway gates.
+          - **Q2 (`q2_loading_trafficking`)**: Continuous 5-route `MHCTraffickingModule` simplex
+            `(er_plc, tap_independent_er, non_er_tapbpr, endosomal_miic, autophagy_ii)` + APC
+            chaperone/editing selection terms.
+          - **Q3 (`q3_surface_abundance`)**: MS-free presentation (`Pres` = `log N_surface`).
+          - **Q4 (`q4_ms_observation`)**: Apparatus-conditioned `ms_response` and `ms_observation`.
+          - **Q5 (`q5_effector_and_tcell`)**: Sequence-conditioned `ReceptorDockingModule` scores
+            across any requested vertebrate receptors (`CD8`, `CD4`, `NKG2A`, `KIR3DS1`, `LILRB1`,
+            `coreceptor_independent`, or custom `ReceptorInput`), plus simultaneous T-cell assay
+            tracks (`pmhc_multimer` strictly bypassing APC processing!) and ordinal intensities.
+        """
+        if not rows:
+            return []
+        was_training = self.training
+        self.eval()
+        try:
+            with torch.no_grad():
+                has_ic50 = "ic50" in self.assay_endpoints or "ic50" in self.config.endpoints
+                has_hl = "half_life" in self.config.endpoints
+                has_elut = "elution_observation" in self.config.endpoints
+                has_tc = "tcell_response" in self.config.endpoints
+
+                pmhc_idx = [i for i, r in enumerate(rows) if r.mhc and r.peptide]
+
+                # Q0: Strict context-free intrinsic pMHC binding & stability
+                ic50_by_i: dict[int, Prediction] = {}
+                hl_by_i: dict[int, Prediction] = {}
+                if pmhc_idx and has_ic50:
+                    ic50_rows = [
+                        replace(rows[i], endpoint="ic50", context=Context()) for i in pmhc_idx
+                    ]
+                    for i, pred in zip(pmhc_idx, self(ic50_rows), strict=True):
+                        ic50_by_i[i] = pred
+                if pmhc_idx and has_hl:
+                    hl_rows = [
+                        replace(rows[i], endpoint="half_life", context=Context()) for i in pmhc_idx
+                    ]
+                    for i, pred in zip(pmhc_idx, self(hl_rows), strict=True):
+                        hl_by_i[i] = pred
+
+                # Q1–Q4: Cellular processing, presentation (Pres), and MS observation
+                elut_by_i: dict[int, Prediction] = {}
+                if pmhc_idx and has_elut:
+                    elut_rows = [replace(rows[i], endpoint="elution_observation") for i in pmhc_idx]
+                    for i, pred in zip(pmhc_idx, self(elut_rows), strict=True):
+                        elut_by_i[i] = pred
+
+                # Q5 (T-cell): Simultaneous TCellTracks + multimer (strictly APC-free) vs functional
+                tc_by_i: dict[int, Prediction] = {}
+                if pmhc_idx and has_tc:
+                    tc_rows = [replace(rows[i], endpoint="tcell_response") for i in pmhc_idx]
+                    for i, pred in zip(pmhc_idx, self(tc_rows), strict=True):
+                        tc_by_i[i] = pred
+
+                # Shared sequence encoding for Q0 groove geometry, Q2 trafficking & Q5 docking
+                resolved_recs = [resolve_receptor(r) for r in receptors]
+                need_extra_enc = bool(
+                    pmhc_idx
+                    and (
+                        hasattr(self, "groove_geometry")
+                        or hasattr(self, "mhc_trafficking")
+                        or hasattr(self, "receptor_docking")
+                    )
+                )
+                enc_map: dict[str, torch.Tensor] = {}
+                if need_extra_enc:
+                    seq_list: list[str] = []
+                    for i in pmhc_idx:
+                        for m in rows[i].mhc:
+                            seq_list.extend([m.groove1, m.groove2])
+                            if m.stalk1:
+                                seq_list.append(m.stalk1)
+                            if m.stalk2:
+                                seq_list.append(m.stalk2)
+                    if hasattr(self, "receptor_docking"):
+                        for rec in resolved_recs:
+                            if rec.chain1:
+                                seq_list.append(rec.chain1)
+                            if rec.chain2:
+                                seq_list.append(rec.chain2)
+                    enc_map = self._encode_sequence_map(seq_list)
+
+                outputs: list[dict[str, Any]] = []
+                for idx, row in enumerate(rows):
+                    ic_p = ic50_by_i.get(idx)
+                    hl_p = hl_by_i.get(idx)
+                    el_p = elut_by_i.get(idx)
+                    tc_p = tc_by_i.get(idx)
+
+                    # Extract Q0 groove geometry per MHC candidate
+                    gg_list: list[dict[str, float]] = []
+                    if idx in ic50_by_i or idx in elut_by_i:
+                        if hasattr(self, "groove_geometry"):
+                            for m in row.mhc:
+                                mc = m.class_override or m.mhc_class or "I"
+                                sc = 1.0 if mhc_grooves_on_same_chain(m, mc) else 0.0
+                                g1_e = enc_map[m.groove1].unsqueeze(0)
+                                g2_e = enc_map[m.groove2].unsqueeze(0)
+                                gp = self.groove_geometry.predict_allele_params(
+                                    g1_e, g2_e, g1_e.new_tensor([[sc]])
+                                )
+                                gg_list.append({k: float(v.item()) for k, v in gp.items()})
+
+                    q0: dict[str, Any] | None = None
+                    if row.mhc and row.peptide:
+                        kinetics: dict[str, Any] = {}
+                        if ic_p is not None:
+                            for k in ("log10_kd", "log10_koff", "log10_kon", "log10_half_life"):
+                                if k in ic_p.components:
+                                    kinetics[k] = ic_p.components[k]
+                        if hl_p is not None and hl_p.value is not None:
+                            kinetics["half_life"] = hl_p.value
+                        q0 = {
+                            "ic50": ic_p.value if ic_p is not None else None,
+                            "binding_assays": dict(ic_p.assay_values) if ic_p is not None else {},
+                            "kinetics": kinetics,
+                            "groove_geometry": gg_list,
+                            "identity": dict(ic_p.identity) if ic_p is not None else {},
+                        }
+
+                    # Q1 & Q2 & Q3 & Q4 from elution DAG + MHCTraffickingModule
+                    q1: dict[str, Any] | None = None
+                    q2: dict[str, Any] | None = None
+                    q3: dict[str, Any] | None = None
+                    q4: dict[str, Any] | None = None
+                    if el_p is not None:
+                        cands_diag = el_p.diagnostics.get("candidates") or ()
+                        e_terms = (
+                            dict(cands_diag[0].get("elution_terms") or {})
+                            if cands_diag and isinstance(cands_diag[0], dict)
+                            else {}
+                        )
+                        q1 = {
+                            "processing": e_terms.get("processing"),
+                            "delivery": row.context.delivery,
+                            "has_flanks": bool(row.context.source_n or row.context.source_c),
+                        }
+                        traff_list: list[dict[str, float]] = []
+                        if hasattr(self, "mhc_trafficking"):
+                            pw_map = {
+                                **dict(row.context.processing_pathways),
+                                **dict(row.context.pathway_overrides),
+                            }
+                            pw_names = (
+                                "cytosolic_proteasome",
+                                "tap_transport",
+                                "erap_trimming",
+                                "plc_tapasin",
+                                "tapbpr",
+                            )
+                            pg_vals = [
+                                0.0
+                                if (
+                                    pw_map.get(pn) is not None
+                                    and getattr(pw_map[pn], "state", "unknown") == "absent"
+                                )
+                                else 1.0
+                                for pn in pw_names
+                            ]
+                            for m in row.mhc:
+                                g1_e = enc_map[m.groove1].unsqueeze(0)
+                                g2_e = enc_map[m.groove2].unsqueeze(0)
+                                s1_e = enc_map[m.stalk1].unsqueeze(0) if m.stalk1 else None
+                                s2_e = enc_map[m.stalk2].unsqueeze(0) if m.stalk2 else None
+                                pg_t = g1_e.new_tensor([pg_vals])
+                                tr = self.mhc_trafficking(
+                                    g1_e, g2_e, s1_e, s2_e, pathway_gates=pg_t
+                                )
+                                traff_list.append(
+                                    {
+                                        r_n: float(tr["by_route"][r_n].item())
+                                        for r_n in TRAFFICKING_ROUTES
+                                    }
+                                )
+                        q2 = {
+                            "trafficking_routes": traff_list,
+                            "apc_selection": e_terms.get("apc_selection"),
+                            "mhc_abundance": e_terms.get("mhc_abundance"),
+                            "binding_term": e_terms.get("binding"),
+                            "stability_term": e_terms.get("stability"),
+                        }
+                        pres_t = el_p.components.get("elution_presentation")
+                        ms_t = el_p.components.get("ms_response")
+                        q3 = {
+                            "elution_presentation": pres_t,
+                            "surface_abundance_logit": pres_t,
+                        }
+                        q4 = {
+                            "ms_response": ms_t,
+                            "ms_observation": el_p.value,
+                        }
+
+                    # Q5: Sequence-conditioned receptor docking + simultaneous T-cell tracks
+                    q5: dict[str, Any] | None = None
+                    if row.mhc and row.peptide:
+                        dock_by_rec: dict[str, list[dict[str, float]]] = {}
+                        if hasattr(self, "receptor_docking"):
+                            for rec in resolved_recs:
+                                per_mhc: list[dict[str, float]] = []
+                                r1_e = enc_map[rec.chain1].unsqueeze(0) if rec.chain1 else None
+                                r2_e = enc_map[rec.chain2].unsqueeze(0) if rec.chain2 else None
+                                for m in row.mhc:
+                                    g1_e = enc_map[m.groove1].unsqueeze(0)
+                                    g2_e = enc_map[m.groove2].unsqueeze(0)
+                                    s1_e = enc_map[m.stalk1].unsqueeze(0) if m.stalk1 else None
+                                    s2_e = enc_map[m.stalk2].unsqueeze(0) if m.stalk2 else None
+                                    dk = self.receptor_docking(g1_e, g2_e, s1_e, s2_e, r1_e, r2_e)
+                                    per_mhc.append(
+                                        {
+                                            "logit": float(dk["logit"].item()),
+                                            "prob": float(dk["prob"].item()),
+                                            "stalk_score": float(dk["stalk_score"].item()),
+                                            "groove_score": float(dk["groove_score"].item()),
+                                        }
+                                    )
+                                dock_by_rec[rec.name] = per_mhc
+                        q5 = {
+                            "receptor_docking": dock_by_rec,
+                            "tcell_recognition": (
+                                tc_p.components.get("tcell_recognition")
+                                if tc_p is not None
+                                else None
+                            ),
+                            "tcell_multimer_binding": (
+                                tc_p.components.get("tcell_multimer_binding")
+                                if tc_p is not None
+                                else None
+                            ),
+                            "tcell_functional_response": (
+                                tc_p.components.get("tcell_functional_response")
+                                if tc_p is not None
+                                else None
+                            ),
+                            "tcell_values": dict(tc_p.tcell_values) if tc_p is not None else {},
+                            "tcell_intensity_values": (
+                                dict(tc_p.tcell_intensity_values) if tc_p is not None else {}
+                            ),
+                        }
+
+                    outputs.append(
+                        {
+                            "observation_id": row.observation_id,
+                            "q0_biophysics": q0,
+                            "q1_peptide_availability": q1,
+                            "q2_loading_trafficking": q2,
+                            "q3_surface_abundance": q3,
+                            "q4_ms_observation": q4,
+                            "q5_effector_and_tcell": q5,
+                        }
+                    )
+                return outputs
         finally:
             self.train(was_training)

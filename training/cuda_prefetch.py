@@ -53,9 +53,10 @@ def collect_encode_sequences(
     source_context: bool,
     candidate_junction_mode: str,
     unified_groove_geometry: bool = False,
+    groove_geometry_v2: bool = False,
 ) -> list[str]:
     """Collect deduplicated sequences in exact `Presto._encode` order."""
-    from ..models.groove_geometry import unified_candidates_cached
+    from ..models.groove_geometry import unified_candidates_cached, unified_candidates_v2_cached
 
     has_tcr_id = any(name.startswith("tcr") for name in identity_tasks)
     has_c2 = "II" in mhc_classes
@@ -80,7 +81,12 @@ def collect_encode_sequences(
                     sequences[mhc.groove2] = None
                 if unified_groove_geometry:
                     if pep:
-                        for _, core_seq, _ in unified_candidates_cached(pep):
+                        cand_fn = (
+                            unified_candidates_v2_cached
+                            if groove_geometry_v2
+                            else unified_candidates_cached
+                        )
+                        for _, core_seq, _ in cand_fn(pep):
                             sequences[core_seq] = None
                 else:
                     known = mhc.class_override or mhc.mhc_class
@@ -134,6 +140,7 @@ def prepack_batch_cpu(
         source_context=bool(config.source_context),
         candidate_junction_mode=str(config.candidate_junction_mode),
         unified_groove_geometry=bool(getattr(config, "unified_groove_geometry", False)),
+        groove_geometry_v2=bool(getattr(config, "groove_geometry_v2", False)),
     )
 
     buckets: dict[int, list[str]] = {}

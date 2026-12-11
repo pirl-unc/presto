@@ -204,12 +204,18 @@ class MHCInput:
     species2: str | None = None
     provenance: dict[str, Any] = field(default_factory=dict)
     grooves_on_same_chain: bool | None = None
+    stalk1: str | None = None
+    stalk2: str | None = None
 
     def validate(self, max_length: int = 512, *, allow_partial: bool = False) -> None:
         sequence(self.groove1, required=not allow_partial, max_length=max_length)
         sequence(self.groove2, required=not allow_partial, max_length=max_length)
         if not (self.groove1 or self.groove2):
             raise ValueError("at least one actual MHC groove sequence required")
+        if self.stalk1 is not None:
+            sequence(self.stalk1, required=False, max_length=max_length)
+        if self.stalk2 is not None:
+            sequence(self.stalk2, required=False, max_length=max_length)
         for value in (self.mhc_class, self.class_override):
             if value is not None and value not in ("I", "II"):
                 raise ValueError(f"unsupported MHC class: {value}")

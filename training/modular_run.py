@@ -1284,7 +1284,36 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
             ),
             "target_sources": tuple(otf_decoy_options.get("target_sources") or ()),
         }
-        if bool(otf_decoy_options.get("empirical_length_range", False)):
+        if bool(otf_decoy_options.get("unified_length_range", False)):
+            from .on_the_fly_decoys import derive_unified_elution_lengths
+
+            emp_min_count = int(otf_decoy_options.get("empirical_min_count", 5))
+            pad_below = int(otf_decoy_options.get("unified_pad_below_min", 2))
+            u_lens, u_counts = derive_unified_elution_lengths(
+                index, min_count=emp_min_count, pad_below_min=pad_below
+            )
+            otf_kwargs["unified_lengths"] = u_lens
+            logging.info(
+                "on_the_fly_elution_decoys unified_length_range (min_count=%d, pad_below=%d): "
+                "shared=%d..%d (I=%d pos, II=%d pos)",
+                emp_min_count,
+                pad_below,
+                u_lens[0],
+                u_lens[-1],
+                sum(u_counts.get("I", {}).values()),
+                sum(u_counts.get("II", {}).values()),
+            )
+        elif otf_decoy_options.get("unified_lengths"):
+            otf_kwargs["unified_lengths"] = tuple(
+                int(x) for x in otf_decoy_options["unified_lengths"]
+            )
+        if "unified_parent_length_fraction" in otf_decoy_options:
+            otf_kwargs["unified_parent_length_fraction"] = float(
+                otf_decoy_options["unified_parent_length_fraction"]
+            )
+        if bool(otf_decoy_options.get("empirical_length_range", False)) and not bool(
+            otf_decoy_options.get("unified_length_range", False)
+        ):
             emp_min_count = int(otf_decoy_options.get("empirical_min_count", 5))
             emp_c1, emp_c2, emp_counts = derive_empirical_elution_lengths(
                 index, min_count=emp_min_count

@@ -244,6 +244,41 @@ def derive_empirical_elution_lengths(
     return c1_lens, c2_lens, {k: dict(sorted(v.items())) for k, v in counts.items()}
 
 
+def derive_unified_elution_lengths(
+    index: Any,
+    *,
+    min_count: int = 5,
+    min_len_floor: int = 5,
+    max_len_ceil: int = 42,
+    pad_below_min: int = 2,
+    fallback: Sequence[int] = tuple(range(5, 43)),
+) -> tuple[tuple[int, ...], dict[str, dict[int, int]]]:
+    """Derive ONE shared class-agnostic OTF decoy length range across all MHC classes.
+
+    Extends `pad_below_min` residues below the shortest observed positive (clamped at
+    `min_len_floor=5`) so both Class I (<7) and Class II (<11) lower cliffs AND Class I
+    upper cliffs emerge purely from data without per-class length splitting.
+    """
+    emp_c1, emp_c2, counts = derive_empirical_elution_lengths(
+        index,
+        min_count=min_count,
+        min_len_floor=min_len_floor,
+        max_len_ceil=max_len_ceil,
+    )
+    obs_all = [
+        int(k) for cls_c in counts.values() for k, v in cls_c.items() if v >= max(1, int(min_count))
+    ]
+    if not obs_all:
+        obs_all = list(emp_c1) + list(emp_c2)
+    if not obs_all:
+        return tuple(int(x) for x in fallback), counts
+    lo = max(int(min_len_floor), min(obs_all) - max(0, int(pad_below_min)))
+    hi = min(int(max_len_ceil), max(obs_all))
+    if lo > hi:
+        return tuple(int(x) for x in fallback), counts
+    return tuple(range(lo, hi + 1)), counts
+
+
 class OnTheFlyElutionDecoySampler:
     """Fast in-memory on-the-fly decoy generator for positive-only MS elution training batches."""
 
@@ -265,6 +300,8 @@ class OnTheFlyElutionDecoySampler:
         class2_core_lengths: Sequence[int] = tuple(range(13, 20)),
         class2_core_fraction: float = 0.0,
         class2_parent_length_fraction: float = 0.0,
+        unified_lengths: Sequence[int] | None = None,
+        unified_parent_length_fraction: float = 0.0,
         hard_pool_size: int = 0,
         k_hard: int = 0,
         k_uniform_final: int | None = None,
@@ -338,6 +375,15 @@ class OnTheFlyElutionDecoySampler:
             raise ValueError("class2_core_lengths must be non-empty when class2_core_fraction > 0")
         self.class2_core_fraction = c2_core_f
         self.class2_parent_length_fraction = c2_parent_f
+        u_parent_f = float(unified_parent_length_fraction)
+        if not (0.0 <= u_parent_f <= 1.0):
+            raise ValueError("unified_parent_length_fraction must be in [0, 1]")
+        self.unified_lengths = (
+            tuple(int(x) for x in unified_lengths) if unified_lengths is not None else None
+        )
+        if self.unified_lengths is not None and not self.unified_lengths:
+            raise ValueError("unified_lengths must be non-empty when provided")
+        self.unified_parent_length_fraction = u_parent_f
         self.flank_len = int(flank_len)
         self.apply_to_all_elution_positives = bool(apply_to_all_elution_positives)
         self.target_sources = frozenset(str(s) for s in target_sources)
@@ -572,7 +618,11 @@ class OnTheFlyElutionDecoySampler:
             if not self._row_needs_decoys(row):
                 continue
             mhc_class = self._row_mhc_class(row)
-            lengths = self.class1_lengths if mhc_class == "I" else self.class2_lengths
+            lengths = (
+                self.unified_lengths
+                if self.unified_lengths is not None
+                else (self.class1_lengths if mhc_class == "I" else self.class2_lengths)
+            )
             prot_key = self._resolve_proteome_key(row)
             parent_pid = str(
                 row.provenance.get("source_protein") or row.provenance.get("protein_id") or ""
@@ -614,8 +664,17 @@ class OnTheFlyElutionDecoySampler:
             p_len = len(row.peptide)
             for _ in range(n_unif_needed):
                 sample_lengths = lengths
-                decoy_method = "uniform_length_proteome"
-                if mhc_class == "I" and (
+                decoy_method = (
+                    "unified_length_proteome"
+                    if self.unified_lengths is not None
+                    else "uniform_length_proteome"
+                )
+                if self.unified_lengths is not None:
+                    if self.unified_parent_length_fraction > 0.0 and p_len > 0:
+                        if rng.random() < self.unified_parent_length_fraction:
+                            sample_lengths = (p_len,)
+                            decoy_method = "parent_length_proteome"
+                elif mhc_class == "I" and (
                     self.class1_long_fraction > 0.0 or self.class1_parent_length_fraction > 0.0
                 ):
                     u_draw = rng.random()
@@ -677,14 +736,25 @@ class OnTheFlyElutionDecoySampler:
             if row.endpoint != "elution_observation" or not self._row_needs_decoys(row):
                 continue
             mhc_class = self._row_mhc_class(row)
-            lengths = self.class1_lengths if mhc_class == "I" else self.class2_lengths
+            lengths = (
+                self.unified_lengths
+                if self.unified_lengths is not None
+                else (self.class1_lengths if mhc_class == "I" else self.class2_lengths)
+            )
             prot_key = self._resolve_proteome_key(row)
             p_len = len(row.peptide)
             cands: list[Observation] = []
             seen_il: set[str] = {_il_key(row.peptide)}
             for _ in range(self.hard_pool_size):
                 sample_lengths = lengths
-                if mhc_class == "I" and (
+                if self.unified_lengths is not None:
+                    if (
+                        self.unified_parent_length_fraction > 0.0
+                        and p_len > 0
+                        and rng.random() < self.unified_parent_length_fraction
+                    ):
+                        sample_lengths = (p_len,)
+                elif mhc_class == "I" and (
                     self.class1_long_fraction > 0.0 or self.class1_parent_length_fraction > 0.0
                 ):
                     u_draw = rng.random()
