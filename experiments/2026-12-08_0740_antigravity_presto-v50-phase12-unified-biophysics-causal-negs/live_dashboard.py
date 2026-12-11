@@ -54,6 +54,8 @@ ARMS = [
     "W7B1_datadriven_structural_priors",
     "W7B2_hybrid_ms_bulk_priors",
     "W7B3_strong_decorr_sharpreg_priors",
+    "W8A1_unified_groove_topo",
+    "W8A2_unified_groove_seqonly",
 ]
 
 ARM_COLORS = {
@@ -84,6 +86,8 @@ ARM_COLORS = {
     "W7B1_datadriven_structural_priors": "#38bdf8",
     "W7B2_hybrid_ms_bulk_priors": "#22c55e",
     "W7B3_strong_decorr_sharpreg_priors": "#d946ef",
+    "W8A1_unified_groove_topo": "#14b8a6",
+    "W8A2_unified_groove_seqonly": "#f97316",
 }
 
 SOTA_BASELINES = [

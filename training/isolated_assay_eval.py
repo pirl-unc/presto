@@ -419,3 +419,155 @@ def compute_ms_bias_audit(
         }
 
     return audit
+
+
+def compute_groove_geometry_audit(
+    model: Any,
+    *,
+    allele_catalog: dict[str, dict[str, Any]] | None = None,
+    elution_rows: list[Any] = (),
+    max_rows_per_slice: int = 128,
+) -> dict[str, Any]:
+    """Audit learned `(open_n, open_c, pref_core_len, bulge_stiffness, reg_beta_scale)`
+    and dominant binding-mode fractions (`bulge`, `c_ext`, `n_ext`, `both_ext`)."""
+    import torch
+
+    if not getattr(model.config, "unified_groove_geometry", False) or not hasattr(
+        model, "groove_geometry"
+    ):
+        return {}
+
+    from ..data.modular import Context, Observation, mhc_grooves_on_same_chain
+
+    audit: dict[str, Any] = {"alleles": {}, "register_modes": {}}
+    was_training = model.training
+    prev_fast = bool(getattr(model, "_fast_train_diagnostics", False))
+    model.eval()
+    model._fast_train_diagnostics = False
+    try:
+        with torch.inference_mode():
+            if allele_catalog:
+                probe_targets = [
+                    ("I", "HLA-A*02:01"),
+                    ("I", "HLA-B*07:02"),
+                    ("I", "HLA-B*08:01"),
+                    ("I", "HLA-A*11:01"),
+                    ("I", "HLA-B*57:01"),
+                    ("I", "HLA-A*68:01"),
+                    ("I", "HLA-A*24:02"),
+                    ("II", "HLA-DRB1*01:01"),
+                    ("II", "HLA-DRB1*15:01"),
+                    ("II", "HLA-DPA1*01:03/DPB1*04:01"),
+                    ("II", "HLA-DPA1*02:01/DPB1*11:01"),
+                    ("II", "HLA-DQA1*01:02/DQB1*06:02"),
+                ]
+                valid_targets = []
+                for cls_k, al_name in probe_targets:
+                    m_obj = (allele_catalog.get(cls_k) or {}).get(al_name)
+                    if m_obj is None:
+                        continue
+                    valid_targets.append((cls_k, al_name, m_obj))
+                if valid_targets:
+                    dummy_rows = [
+                        Observation(
+                            observation_id=f"gg_audit_{idx}",
+                            source="groove_geom_audit",
+                            endpoint="elution_observation",
+                            peptide="SIINFEKL",
+                            mhc=(m_obj,),
+                            context=Context(),
+                            split="validation",
+                            value=None,
+                        )
+                        for idx, (_, _, m_obj) in enumerate(valid_targets)
+                    ]
+                    encoded_g, _ = model._encode(dummy_rows)
+                    for cls_k, al_name, m_obj in valid_targets:
+                        sc = 1.0 if mhc_grooves_on_same_chain(m_obj, cls_k) else 0.0
+                        g1_e = encoded_g[m_obj.groove1].unsqueeze(0)
+                        g2_e = encoded_g[m_obj.groove2].unsqueeze(0)
+                        gp = model.groove_geometry.predict_allele_params(
+                            g1_e, g2_e, g1_e.new_tensor([[sc]])
+                        )
+                        audit["alleles"][al_name] = {
+                            "mhc_class": cls_k,
+                            "open_n": round(float(gp["open_n"].item()), 4),
+                            "open_c": round(float(gp["open_c"].item()), 4),
+                            "pref_core_len": round(float(gp["pref_core_len"].item()), 3),
+                            "bulge_stiffness": round(float(gp["bulge_stiffness"].item()), 4),
+                            "reg_beta_scale": round(float(gp["reg_beta_scale"].item()), 4),
+                        }
+
+            # Register mode breakdown on positive held-out elution peptides across length regimes
+            slices = {
+                "clsI_10_14mer": [
+                    r
+                    for r in elution_rows
+                    if getattr(r, "value", None) is not None
+                    and float(r.value) >= 0.5
+                    and _mhc_class_of(r) == "I"
+                    and 10 <= len(str(r.peptide)) <= 14
+                ][:max_rows_per_slice],
+                "clsI_15_25mer": [
+                    r
+                    for r in elution_rows
+                    if getattr(r, "value", None) is not None
+                    and float(r.value) >= 0.5
+                    and _mhc_class_of(r) == "I"
+                    and 15 <= len(str(r.peptide)) <= 25
+                ][:max_rows_per_slice],
+                "clsII_12_25mer": [
+                    r
+                    for r in elution_rows
+                    if getattr(r, "value", None) is not None
+                    and float(r.value) >= 0.5
+                    and _mhc_class_of(r) == "II"
+                    and 12 <= len(str(r.peptide)) <= 25
+                ][:max_rows_per_slice],
+            }
+            for sname, srows in slices.items():
+                if not srows:
+                    continue
+                outs = model(srows)
+                counts = {"bulge": 0, "c_ext": 0, "n_ext": 0, "both_ext": 0}
+                core_lens: list[int] = []
+                for row_s, out_s in zip(srows, outs, strict=True):
+                    cands = out_s.diagnostics.get("candidates") or ()
+                    if not cands:
+                        continue
+                    regs = cands[0].get("registers") or ()
+                    if not regs:
+                        continue
+                    reg0 = regs[0]
+                    w = reg0.get("weights")
+                    if w is None or len(w) == 0:
+                        continue
+                    best_i = int(torch.argmax(w).item())
+                    mc_s = str(reg0.get("class") or _mhc_class_of(row_s))
+                    rc_list = model._register_candidates(row_s.peptide, mc_s)
+                    if best_i >= len(rc_list):
+                        continue
+                    st, core, _ = rc_list[best_i]
+                    L = len(row_s.peptide)
+                    n_e = st
+                    c_e = L - st - len(core)
+                    core_lens.append(len(core))
+                    if n_e == 0 and c_e == 0:
+                        counts["bulge"] += 1
+                    elif n_e == 0 and c_e > 0:
+                        counts["c_ext"] += 1
+                    elif n_e > 0 and c_e == 0:
+                        counts["n_ext"] += 1
+                    else:
+                        counts["both_ext"] += 1
+                tot = sum(counts.values())
+                if tot > 0:
+                    audit["register_modes"][sname] = {
+                        "n": tot,
+                        "mean_core_len": round(float(np.mean(core_lens)), 2),
+                        **{f"pct_{k}": round(100.0 * v / tot, 1) for k, v in counts.items()},
+                    }
+    finally:
+        model._fast_train_diagnostics = prev_fast
+        model.train(was_training)
+    return audit

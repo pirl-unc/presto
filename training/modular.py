@@ -825,6 +825,7 @@ def train_step(
             eff_rows,
             int(micro_batch_max_rows),
             class1_overhang=bool(getattr(model.config, "class1_overhang_registers", False)),
+            unified_groove_geometry=bool(getattr(model.config, "unified_groove_geometry", False)),
             bucket=bool(bucket_microbatches),
             keep_groups=bool(elution_listwise_weight > 0.0 or quant_pairwise_rank_weight > 0.0),
         )
@@ -2301,6 +2302,8 @@ def initialize_from_checkpoint(
     new_tbc = bool(new.get("tcell_bio_context", False))
     old_c2t = float(old.get("class2_register_temp", 1.0))
     new_c2t = float(new.get("class2_register_temp", 1.0))
+    old_ugg = bool(old.get("unified_groove_geometry", False))
+    new_ugg = bool(new.get("unified_groove_geometry", False))
     interaction_expanded = (
         (old_im == "anchor_v2" and new_im == "anchor_v3")
         or (not old_gse and new_gse)
@@ -2349,6 +2352,7 @@ def initialize_from_checkpoint(
         or (not old_sca and new_sca)
         or (not old_tbc and new_tbc)
         or (abs(old_c2t - new_c2t) > 1e-9)
+        or (not old_ugg and new_ugg)
     )
     if old_im != new_im and not (old_im == "anchor_v2" and new_im == "anchor_v3"):
         raise ValueError(f"unsupported interaction_mode migration: {old_im} -> {new_im}")
@@ -2396,6 +2400,8 @@ def initialize_from_checkpoint(
         raise ValueError("cannot remove pretrained monotonic_tpm_gate")
     if old_mdap and not new_mdap and not allow_interaction_expansion:
         raise ValueError("cannot remove pretrained monotonic_discrete_apm_gate")
+    if old_ugg and not new_ugg:
+        raise ValueError("cannot remove pretrained unified_groove_geometry")
     if old_iaao and not new_iaao:
         raise ValueError("cannot remove pretrained imgt_allele_assay_offset")
     if old_epb and not new_epb and not new_upb:

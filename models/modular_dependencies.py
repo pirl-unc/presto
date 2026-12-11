@@ -58,6 +58,7 @@ def staged_elution_parameters(model):
                 "query_c_anchor.",
                 "query_class_emb.",
                 "groove_pocket_",
+                "groove_geometry.",
                 "pmhc_fusion.",
                 "pmhc_pfr_mlp.",
                 "pmhc_refine.",
@@ -128,6 +129,7 @@ def parameter_dependencies(model, target):
                 "query_c_anchor.",
                 "query_class_emb.",
                 "groove_pocket_",
+                "groove_geometry.",
                 "pmhc_fusion.",
                 "pmhc_pfr_mlp.",
                 "pmhc_refine.",
@@ -146,6 +148,8 @@ def parameter_dependencies(model, target):
         )
         if hasattr(model, "register_score"):
             prefixes.add("register_score.")
+        if hasattr(model, "groove_geometry"):
+            prefixes.add("groove_geometry.")
         if contextual:
             prefixes.add("context_fusion.")
         for name in model.config.identity_tasks:
