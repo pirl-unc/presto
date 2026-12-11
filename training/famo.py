@@ -24,6 +24,8 @@ FAMO_FAMILIES: tuple[str, ...] = ("elution", "affinity", "stability", "tcell")
 _ENDPOINT_TO_FAMILY: dict[str, str] = {
     "elution_observation": "elution",
     "elution_processing_observation": "elution",
+    "bulk_observation": "ms_detect",
+    "untyped_mhc_ms_observation": "ms_detect",
     "ic50": "affinity",
     "kd": "affinity",
     "ec50": "affinity",

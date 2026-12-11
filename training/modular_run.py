@@ -1587,6 +1587,9 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
         extra_step_options["elution_listwise_temp"] = float(
             control(training, "elution_listwise_temp")
         )
+        extra_step_options["elution_listwise_target"] = str(
+            control(training, "elution_listwise_target")
+        )
     if control(training, "quant_pairwise_rank_weight") > 0:
         extra_step_options["quant_pairwise_rank_weight"] = float(
             control(training, "quant_pairwise_rank_weight")

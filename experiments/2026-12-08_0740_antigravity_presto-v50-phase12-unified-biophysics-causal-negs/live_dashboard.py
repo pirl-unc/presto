@@ -51,6 +51,9 @@ ARMS = [
     "W6C_w6a_composable_sourcectx",
     "W7A_w6c_hitlist2109_v2_mech",
     "W7S_scale_d384_L6_4k",
+    "W7B1_datadriven_structural_priors",
+    "W7B2_hybrid_ms_bulk_priors",
+    "W7B3_strong_decorr_sharpreg_priors",
 ]
 
 ARM_COLORS = {
@@ -78,6 +81,9 @@ ARM_COLORS = {
     "W6C_w6a_composable_sourcectx": "#10b981",
     "W7A_w6c_hitlist2109_v2_mech": "#f43f5e",
     "W7S_scale_d384_L6_4k": "#eab308",
+    "W7B1_datadriven_structural_priors": "#38bdf8",
+    "W7B2_hybrid_ms_bulk_priors": "#22c55e",
+    "W7B3_strong_decorr_sharpreg_priors": "#d946ef",
 }
 
 SOTA_BASELINES = [
