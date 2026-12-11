@@ -2592,7 +2592,7 @@ def run_v50_phase12_suite(
             if (
                 eval_every_steps > 0
                 and step_num > 0
-                and step_num < int(steps)
+                and step_num < arm_steps
                 and step_num % eval_every_steps == 0
                 and step_num not in evaluated_steps
             ):
@@ -2803,7 +2803,7 @@ def run_v50_phase12_suite(
         eval_seconds = round(time.monotonic() - t_eval, 1)
 
         final_snap = {
-            "step": int(steps),
+            "step": arm_steps,
             "elapsed_s": round(time.monotonic() - t0, 1),
             "eval_seconds": eval_seconds,
             "metrics": metrics,
@@ -2820,16 +2820,16 @@ def run_v50_phase12_suite(
             "preset": preset,
             "parent_ckpt": PARENT_CKPT_REL,
             "parent_sha256": parent_sha,
-            "steps": int(steps),
+            "steps": arm_steps,
             "batch_size": int(batch_size),
-            "lr": float(lr),
+            "lr": arm_lr,
             "n_params": int(n_params),
             "requested_gpu": REQUESTED_GPU,
             "observed_gpu": gpu_name,
             "observed_vram_gb": gpu_mem_gb,
             "peak_vram_gb": peak_vram_gb,
             "fit_seconds": round(fit_seconds, 1),
-            "sec_per_step": round(fit_seconds / max(1, int(steps)), 3),
+            "sec_per_step": round(fit_seconds / max(1, arm_steps), 3),
             "eval_seconds": eval_seconds,
             "total_seconds": round(time.monotonic() - t0, 1),
             "test_accessed": False,
@@ -2865,7 +2865,7 @@ def run_v50_phase12_suite(
         cd4 = metrics.get("tcell", {}).get("clsII", {}).get("recog_auroc", 0.0)
         print(
             f"[v50-DONE:{arm_name}] params={n_params:,} fit={fit_seconds:.0f}s "
-            f"({fit_seconds / max(1, int(steps)):.3f}s/st, {peak_vram_gb:.1f}GB) | "
+            f"({fit_seconds / max(1, arm_steps):.3f}s/st, {peak_vram_gb:.1f}GB) | "
             f"1:99={p1_99:.4f}/{p2_99:.4f} 1:999={p1_999:.4f}/{p2_999:.4f} | "
             f"IC50={ic1:.4f}/{ic2:.4f} HL={hl1:.4f} CD8={cd8:.4f} CD4={cd4:.4f}",
             flush=True,
