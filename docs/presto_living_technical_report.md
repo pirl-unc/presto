@@ -5,6 +5,7 @@
 > - **Last Updated:** 2026-12-11
 > - **Live Experiments Pending Integration:** `W7B1_datadriven_structural_priors` (Colab L4 #1), `W7B3_strong_decorr_sharpreg_priors` (Colab L4 #2), and Wave 8A (`W8A1_unified_groove_topo`, `W8A2_unified_groove_seqonly` — queued on Colab L4).
 > - **Companion Manuscript:** [`docs/presto_draft_preprint.md`](presto_draft_preprint.md)
+> - **Biological Priors & Causal Chains Audit:** [`docs/biological_priors_and_causal_chains.md`](biological_priors_and_causal_chains.md)
 > - **Canonical Experiment Registry:** [`experiments/experiment_log.md`](../experiments/experiment_log.md)
 
 ---
