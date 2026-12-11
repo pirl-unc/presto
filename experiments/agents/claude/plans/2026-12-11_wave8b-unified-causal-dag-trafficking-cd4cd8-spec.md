@@ -53,15 +53,16 @@ Inputs (Minimal Supported Causal Set):
 
 ─────────────────────────────────────────────────────────────────────────────────────────
 QUANTITY 0 — Intrinsic pMHC Biophysics (Shared MHC-I & MHC-II Block)
-  [Strict isolation: depends ONLY on (peptide, groove1, groove2)]
+  [Strict isolation: depends ONLY on (peptide, groove1, groove2); NO size-splitting heuristics]
   • GrooveGeometryModule v2 -> (open_n, open_c, pref_core_len, stretch_stiffness,
       bulge_stiffness, empty_a_pocket_cost, empty_f_pocket_cost, reg_beta_scale)
-      - Asymmetric stretch (L_core < pref_core_len, pulled taut) vs. bulge (L_core > pref_core_len)
-      - Explicit `_GAP_ID=20` vacant/water-bridged pocket alignments for short cores (L=7,8:
-        Mode A stretched flat `[p0..p3, GAP, p4..p7]` + Mode B vacant A-pocket `[GAP, p0..p7]`
-        like Tax8/HLA-A*02:01 + vacant F-pocket `[p0..p7, GAP]`)
-      - Variable per-allele subcore lengths: sliding 8-mer + 9-mer cores + bulged 10..15-mer cores
-        (Class II binders supported natively down to <=11-mer, including 9-11mers)
+      - Single class-agnostic, length-agnostic physical scoring rule (size slices are strictly
+        for post-hoc analysis, never baked into architecture or per-class decoy ranges!)
+      - Asymmetric stretch (L_core < pref_core_len) vs. bulge (L_core > pref_core_len)
+      - Uniform `_GAP_ID=20` vacant-pocket alignment whenever `core_len < 9` (no residue duplication)
+      - One shared empirical background OTF decoy length distribution across ALL MHC (`5..42`,
+        extending slightly below the shortest observed ligand) so both lower (Class I <7, Class II <11)
+        and upper length cliffs emerge purely from data without per-class length splitting
   • PMHCBiophysicsCore   -> (log10_koff, log10_kon -> log10_kd, log10_half_life, tm, td50)
   • Shared AssayMeasurementLayer -> ALL (endpoint × prep × mech × detector) binding outputs
 

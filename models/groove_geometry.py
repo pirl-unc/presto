@@ -75,8 +75,60 @@ def unified_candidates(peptide: str) -> list[tuple[int, str, list[float]]]:
     return [(s, c, list(pfr)) for s, c, pfr in unified_candidates_cached(peptide)]
 
 
+@lru_cache(maxsize=65536)
+def unified_candidates_v2_cached(
+    peptide: str,
+) -> tuple[tuple[int, str, tuple[float, float, float]], ...]:
+    """Wave 8B unified variable-core candidate enumeration (class-agnostic, no size splits).
+
+    - Rejects physically invalid oligopeptides (`L < 5`).
+    - For `5 <= L <= 15`: includes full-span anchored/bulged core `(0, peptide)`.
+    - For `L >= 9`: includes all sliding 9-mer cores `(s, peptide[s:s+9])`.
+    - For `9 <= L <= 12`: also includes sliding 8-mer cores `(s, peptide[s:s+8])` so
+      8-mer-preferring alleles/species (H-2K^b, HLA-B*18, chicken BF2*04:01) can use an
+      8-mer core + overhang on 9-12mers.
+    - For `11 <= L <= 15`: also includes terminal-anchored 10-mer overhang cores.
+    """
+    L = len(peptide)
+    if L < 5:
+        raise ValueError(f"peptide length must be >= 5 for MHC binding/presentation (got {L})")
+    lp = math.log1p(L)
+    if L <= 8:
+        return ((0, peptide, (0.0, 0.0, lp)),)
+
+    out: list[tuple[int, str, tuple[float, float, float]]] = []
+    seen: set[tuple[int, int]] = set()
+
+    def _add(start: int, core_len: int) -> None:
+        key = (start, core_len)
+        if key in seen:
+            return
+        seen.add(key)
+        right = L - start - core_len
+        out.append(
+            (start, peptide[start : start + core_len], (math.log1p(start), math.log1p(right), lp))
+        )
+
+    if L <= 15:
+        _add(0, L)
+    for s in range(L - 8):
+        _add(s, 9)
+    if L <= 12:
+        for s in range(L - 7):
+            _add(s, 8)
+    if 11 <= L <= 15:
+        _add(0, 10)
+        _add(L - 10, 10)
+    return tuple(out)
+
+
+def unified_candidates_v2(peptide: str) -> list[tuple[int, str, list[float]]]:
+    """Return mutable list of Wave 8B unified variable-core registers."""
+    return [(s, c, list(pfr)) for s, c, pfr in unified_candidates_v2_cached(peptide)]
+
+
 class GrooveGeometryModule(nn.Module):
-    """Predict per-allele groove opening, preferred core length, bulge stiffness & sharpness."""
+    """Predict per-allele groove openness, core length, stretch/bulge stiffness & sharpness."""
 
     def __init__(
         self,
@@ -84,10 +136,12 @@ class GrooveGeometryModule(nn.Module):
         *,
         use_topology_hint: bool = True,
         hidden_dim: int = 64,
+        asymmetric_stretch_bulge: bool = False,
     ) -> None:
         super().__init__()
         self.d_model = int(d_model)
         self.use_topology_hint = bool(use_topology_hint)
+        self.asymmetric_stretch_bulge = bool(asymmetric_stretch_bulge)
         in_dim = 2 * self.d_model + (1 if self.use_topology_hint else 0)
         out_proj = nn.Linear(hidden_dim, 5)
         # Near-zero init on readout so warm-start begins smoothly and learns allele specialization
@@ -118,6 +172,15 @@ class GrooveGeometryModule(nn.Module):
             torch.tensor(-0.55)
         )  # softplus ~ 0.45 step cost at ext>0
         self.bulge_scale_raw = nn.Parameter(torch.tensor(-1.8))  # softplus ~ 0.15
+        if self.asymmetric_stretch_bulge:
+            # Separate allele-conditioned stretch stiffness for short cores (L_core < pref_len).
+            # Pulling a backbone taut across the groove is stiffer than bulging into solvent.
+            stretch_proj = nn.Linear(hidden_dim, 1)
+            nn.init.zeros_(stretch_proj.weight)
+            with torch.no_grad():
+                stretch_proj.bias.fill_(-0.5)
+            self.stretch_head = stretch_proj
+            self.stretch_scale_raw = nn.Parameter(torch.tensor(-0.7))  # softplus ~ 0.40 (> bulge)
 
     def predict_allele_params(
         self,
@@ -142,7 +205,9 @@ class GrooveGeometryModule(nn.Module):
             sc = None
             feats = torch.cat([enc_g1, enc_g2], dim=-1)
 
-        raw = self.net(feats)
+        # Share trunk hidden representation cleanly between base readout & optional v2 stretch head
+        h = self.net[2](self.net[1](self.net[0](feats)))
+        raw = self.net[3](h)
         open_n_logit = raw[..., 0]
         open_c_logit = raw[..., 1]
         pref_len_logit = raw[..., 2]
@@ -151,7 +216,6 @@ class GrooveGeometryModule(nn.Module):
 
         if self.use_topology_hint and sc is not None:
             sc_s = sc.squeeze(-1)
-            # sc_s=1 (Class I): bias + sc_s*topo_open -> 1.8 - 1.8*? Wait: want 0->+1.8, 1->-1.8
             open_n_logit = open_n_logit + self.topo_open_bias + sc_s * (2.0 * self.topo_open_n)
             open_c_logit = open_c_logit + self.topo_open_bias + sc_s * (2.0 * self.topo_open_c)
             bulge_raw = bulge_raw + (1.0 - sc_s) * (-self.topo_bulge_shift)
@@ -163,13 +227,19 @@ class GrooveGeometryModule(nn.Module):
         bulge_stiffness = F.softplus(self.bulge_scale_raw) * F.softplus(bulge_raw)
         # reg_beta_scale in (0.5, 4.0), centered near 1.0 at beta_raw=0 (Class II starts ~1.3-1.5x)
         reg_beta_scale = 0.5 + 3.5 * torch.sigmoid(beta_raw - 1.7918)
-        return {
+        out: dict[str, torch.Tensor] = {
             "open_n": open_n,
             "open_c": open_c,
             "pref_core_len": pref_core_len,
             "bulge_stiffness": bulge_stiffness,
             "reg_beta_scale": reg_beta_scale,
         }
+        if self.asymmetric_stretch_bulge:
+            stretch_raw = self.stretch_head(h).squeeze(-1)
+            out["stretch_stiffness"] = F.softplus(self.stretch_scale_raw) * F.softplus(stretch_raw)
+        else:
+            out["stretch_stiffness"] = bulge_stiffness
+        return out
 
     def register_energy_delta(
         self,
@@ -182,7 +252,9 @@ class GrooveGeometryModule(nn.Module):
 
         All inputs are broadcastable tensors (`[R]` or `[M]`).
         - Strictly 0 clash when `n_ext == 0` / `c_ext == 0`, or when `open_n == 1` / `open_c == 1`.
-        - Strictly 0 bulge penalty when `core_len == pref_core_len`.
+        - Strictly 0 stretch/bulge penalty when `core_len == pref_core_len`.
+        - When `asymmetric_stretch_bulge=True`, applies distinct stiffness to taut stretching
+          (`core_len < pref_core_len`) vs. solvent bulging (`core_len > pref_core_len`).
         """
         alpha_n = F.softplus(self.clash_scale_n_raw)
         alpha_c = F.softplus(self.clash_scale_c_raw)
@@ -196,9 +268,17 @@ class GrooveGeometryModule(nn.Module):
         clash_n = alpha_n * (1.0 - params["open_n"]) * phi_n
         clash_c = alpha_c * (1.0 - params["open_c"]) * phi_c
 
-        diff = (core_len - params["pref_core_len"]).abs()
-        # Smooth, non-negative deviation penalty: 0 at diff=0, linear growth for large bulges
         base_sp = math.log1p(math.exp(-0.5))
-        psi_bulge = (F.softplus(diff - 0.5) - base_sp).clamp_min(0.0)
-        bulge_pen = params["bulge_stiffness"] * psi_bulge
-        return clash_n + clash_c + bulge_pen
+        if self.asymmetric_stretch_bulge:
+            diff_bulge = (core_len - params["pref_core_len"]).clamp_min(0.0)
+            diff_stretch = (params["pref_core_len"] - core_len).clamp_min(0.0)
+            psi_bulge = (F.softplus(diff_bulge - 0.5) - base_sp).clamp_min(0.0)
+            psi_stretch = (F.softplus(diff_stretch - 0.5) - base_sp).clamp_min(0.0)
+            geom_pen = (
+                params["bulge_stiffness"] * psi_bulge + params["stretch_stiffness"] * psi_stretch
+            )
+        else:
+            diff = (core_len - params["pref_core_len"]).abs()
+            psi_bulge = (F.softplus(diff - 0.5) - base_sp).clamp_min(0.0)
+            geom_pen = params["bulge_stiffness"] * psi_bulge
+        return clash_n + clash_c + geom_pen
