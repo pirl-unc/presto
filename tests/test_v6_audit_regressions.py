@@ -680,12 +680,13 @@ def test_issue_209_exogenous_tcell_routing_and_host_species_receptors() -> None:
     # 2. Mixed human + mouse batch must resolve BOTH mouse_CD8/CD4 AND human_CD8/CD4
     assert "mouse_CD8" in b["dock_unique"] and "mouse_CD4" in b["dock_unique"]
     assert "human_CD8" in b["dock_unique"] and "human_CD4" in b["dock_unique"]
-    # 3. Backprop on exogenous peptide row must populate func_exog_aff_w.grad!
+    # 3. Backprop on exogenous peptide row populates soluble_factor_release exog weight!
     model.zero_grad()
     loss, _ = compute_v6_batch_loss(model, [r_mouse_exog])
     loss.backward()
-    assert model.effector_tcell.func_exog_aff_w.grad is not None
-    assert abs(float(model.effector_tcell.func_exog_aff_w.grad.item())) > 1e-6
+    exog_w = model.effector_tcell.family_exog_aff_w["soluble_factor_release"]
+    assert exog_w.grad is not None
+    assert abs(float(exog_w.grad.item())) > 1e-6
 
 
 # ---------------------------------------------------------------------------

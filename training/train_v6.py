@@ -24,24 +24,62 @@ chunking, and FAMO is updated exactly once per logical step.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import math
 from typing import Any, Sequence
 
 import torch
 from torch.nn import functional as F
 
 from ..data.ectodomain import ReceptorInput, resolve_receptor
-from ..data.modular import Observation, observation_target
+from ..data.modular import Component, ContextAssertion, Exposure, Observation, observation_target
 from ..models.presto_v6 import PrestoV6
+from .apc_contrasts import QUANT_CONTRAST_KEY
 from .famo import FAMOBalancer
 
 _AFFINITY_EPS = frozenset({"ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50"})
 _STABILITY_EPS = frozenset({"half_life", "koff", "kon", "tm", "td50"})
+_STABILITY_CELSIUS_EPS = frozenset({"tm", "td50"})
+_STABILITY_CELSIUS_SCALE = 0.1  # 10 C == 1.0 log10 unit in SmoothL1 loss
+_SUSPECT_STABILITY_STUDY_SUBSTRS = ("1014192", "1014194")
+# Verified zero-overlap IEDB assay_iri numeric range for 1014192/1014194 (~60x hrs-as-min)
+_SUSPECT_STABILITY_ASSAY_ID_MIN = 1621688
+_SUSPECT_STABILITY_ASSAY_ID_MAX = 1630645
 _PROCESSING_EPS = frozenset(
     {"digest_observation", "proteasome_observation", "elution_processing_observation"}
 )
 _ELUTION_EPS = frozenset({"elution_observation", "untyped_mhc_ms_observation"})
 _MS_DETECT_EPS = frozenset({"bulk_observation", "ms_response"})
+
+
+def is_unit_suspect_stability_row(row: Observation) -> bool:
+    """Detect unit-suspect half-life studies (IEDB 1014192/1014194, ~60x hours-as-minutes).
+
+    Checks both explicit study/reference provenance strings AND the verified zero-overlap
+    IEDB ``assay_iri`` ID range ``[1621688, 1630645]`` (for legacy shards where missing PMIDs
+    collapsed ``study_id`` to ``bd:stability_half_life``).
+    """
+    if row.endpoint != "half_life":
+        return False
+    prov = row.provenance or {}
+    raw_obj = prov.get("raw_record")
+    raw: dict[str, Any] = raw_obj if isinstance(raw_obj, dict) else {}
+    for k in ("study_id", "study", "reference_id", "reference_iri"):
+        val = prov.get(k)
+        if val is None:
+            val = raw.get(k)
+        if val is not None:
+            s = str(val)
+            if any(tok in s for tok in _SUSPECT_STABILITY_STUDY_SUBSTRS):
+                return True
+    airi = prov.get("assay_iri") or raw.get("assay_iri")
+    if airi is not None:
+        tail = str(airi).rstrip("/").rsplit("/", 1)[-1]
+        if tail.isdigit():
+            aid = int(tail)
+            if _SUSPECT_STABILITY_ASSAY_ID_MIN <= aid <= _SUSPECT_STABILITY_ASSAY_ID_MAX:
+                return True
+    return False
 
 
 def build_v6_param_groups(
@@ -86,10 +124,16 @@ def build_v6_param_groups(
         "mm_aff_w",
         "mm_stab_w",
         "mm_bias",
+        "family_pres_w",
+        "family_exog_aff_w",
+        "family_stab_w",
         "func_pres_w",
         "func_exog_aff_w",
         "func_bias",
         "destructive_weight_raw",
+        "endo_destructive_weight_raw",
+        "pathway_flux_suppress_raw",
+        "signal_nterm_bonus",
         "empty_a_cost_raw",
         "empty_f_cost_raw",
     )
@@ -290,6 +334,8 @@ class _BatchDenominatorPlan:
     proc_w: float
     elut_w: float
     elut_infonce_bags: int
+    elut_obs_n: int
+    elut_cand_n: int
     msdet_w: float
     tc_w: float
     dock_n: int
@@ -351,6 +397,8 @@ def _build_batch_plan(
     stab_w = 0.0
     proc_w = 0.0
     elut_w = 0.0
+    elut_obs_n = 0
+    elut_cand_n = 0
     msdet_w = 0.0
     tc_w = 0.0
     dock_n = 0
@@ -380,15 +428,23 @@ def _build_batch_plan(
             qual_w += w
         elif ep in _STABILITY_EPS:
             y_t = observation_target(row)
+            y_scaled = y_t * _STABILITY_CELSIUS_SCALE if ep in _STABILITY_CELSIUS_EPS else y_t
             qc = _qualifier_code(row.qualifier)
-            stab_w += w
+            is_suspect = is_unit_suspect_stability_row(row)
+            if not is_suspect:
+                stab_w += w
             if qc == 0:
-                stab_ex_y.append(y_t)
-                stab_ex_g.append((_mhc_bag_identity(row), ep))
+                stab_ex_y.append(y_scaled)
+                if is_suspect:
+                    stab_ex_g.append(("suspect_1014192_194", _mhc_bag_identity(row), ep))
+                else:
+                    stab_ex_g.append(("clean", _mhc_bag_identity(row), ep))
         elif ep in _PROCESSING_EPS:
             proc_w += w
         elif ep in _ELUTION_EPS:
             elut_w += w
+            elut_obs_n += 1
+            elut_cand_n += len(row.mhc)
         elif ep in _MS_DETECT_EPS:
             msdet_w += w
         elif ep == "tcell_response":
@@ -402,10 +458,11 @@ def _build_batch_plan(
         ):
             dock_n += 1
 
+    stab_pair_groups = _count_eligible_pair_groups(stab_ex_y, stab_ex_g)
     active: list[str] = []
     if aff_reg_w > 0.0 or qual_w > 0.0:
         active.append("affinity")
-    if stab_w > 0.0:
+    if stab_w > 0.0 or stab_pair_groups > 0:
         active.append("stability")
     if proc_w > 0.0:
         active.append("processing")
@@ -422,10 +479,12 @@ def _build_batch_plan(
         qual_w=qual_w,
         aff_pair_groups=_count_eligible_pair_groups(aff_ex_y, aff_ex_g),
         stab_w=stab_w,
-        stab_pair_groups=_count_eligible_pair_groups(stab_ex_y, stab_ex_g),
+        stab_pair_groups=stab_pair_groups,
         proc_w=proc_w,
         elut_w=elut_w,
         elut_infonce_bags=_count_eligible_infonce_bags(rows),
+        elut_obs_n=elut_obs_n,
+        elut_cand_n=elut_cand_n,
         msdet_w=msdet_w,
         tc_w=tc_w,
         dock_n=dock_n,
@@ -459,7 +518,8 @@ def _pack_atomic_microbatches(
                 det = r.assay_method.detector if r.assay_method else "unknown"
                 gkey = ("aff_rank", _mhc_bag_identity(r), r.endpoint, det, study)
         elif r.endpoint in _STABILITY_EPS and r.qualifier == "=" and r.value is not None:
-            gkey = ("stab_rank", _mhc_bag_identity(r), r.endpoint)
+            cohort = "suspect_1014192_194" if is_unit_suspect_stability_row(r) else "clean"
+            gkey = ("stab_rank", cohort, _mhc_bag_identity(r), r.endpoint)
         grouped.setdefault(gkey, []).append(r)
 
     atomic_groups = list(grouped.values())
@@ -488,6 +548,8 @@ def _compute_chunk_contribution(
     elution_listwise_weight: float = 0.08,
     quant_pairwise_weight: float = 0.25,
     docking_loss_weight: float = 0.25,
+    pres_residual_l2_weight: float = 0.0,
+    ms_response_elution_l2_weight: float = 0.0,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Evaluate one chunk using exact full-batch denominators & frozen family weights."""
     b = model.forward_batch(rows, receptors=receptors, compute_receptors=True)
@@ -503,11 +565,16 @@ def _compute_chunk_contribution(
     qual_y: list[float] = []
     qual_w: list[float] = []
 
-    stab_i: list[int] = []
-    stab_y: list[float] = []
-    stab_q: list[int] = []
-    stab_w: list[float] = []
+    stab_reg_i: list[int] = []
+    stab_reg_y: list[float] = []
+    stab_reg_q: list[int] = []
+    stab_reg_w: list[float] = []
+    stab_reg_s: list[float] = []
+    stab_rank_i: list[int] = []
+    stab_rank_y: list[float] = []
+    stab_rank_s: list[float] = []
     stab_rank_g: list[tuple[Any, ...] | None] = []
+    stab_suspect_n = 0
 
     proc_i: list[int] = []
     proc_y: list[float] = []
@@ -560,12 +627,23 @@ def _compute_chunk_contribution(
             qual_w.append(w)
         elif ep in _STABILITY_EPS:
             y_t = observation_target(row)
+            scale = _STABILITY_CELSIUS_SCALE if ep in _STABILITY_CELSIUS_EPS else 1.0
             qc = _qualifier_code(row.qualifier)
-            stab_i.append(idx)
-            stab_y.append(y_t)
-            stab_q.append(qc)
-            stab_w.append(w)
-            stab_rank_g.append((_mhc_bag_identity(row), ep))
+            is_suspect = is_unit_suspect_stability_row(row)
+            if is_suspect:
+                stab_suspect_n += 1
+            else:
+                stab_reg_i.append(idx)
+                stab_reg_y.append(y_t * scale)
+                stab_reg_q.append(qc)
+                stab_reg_w.append(w)
+                stab_reg_s.append(scale)
+            if qc == 0:
+                stab_rank_i.append(idx)
+                stab_rank_y.append(y_t * scale)
+                stab_rank_s.append(scale)
+                cohort = "suspect_1014192_194" if is_suspect else "clean"
+                stab_rank_g.append((cohort, _mhc_bag_identity(row), ep))
         elif ep in _PROCESSING_EPS:
             proc_i.append(idx)
             proc_y.append(observation_target(row))
@@ -646,27 +724,32 @@ def _compute_chunk_contribution(
         fam_contribs["affinity"] = torch.stack(aff_parts).sum()
         metrics["loss_affinity"] = float(fam_contribs["affinity"].detach().item())
 
-    # Stability family (canonical unit-converted censored Smooth-L1 + cross-study pairwise rank)
-    if stab_i:
-        p = prim[torch.tensor(stab_i, dtype=torch.long, device=dev)]
-        y = torch.tensor(stab_y, device=dev, dtype=dt)
-        q = torch.tensor(stab_q, device=dev, dtype=torch.long)
-        w_t = torch.tensor(stab_w, device=dev, dtype=dt)
-        s_loss = _weighted_sum_over(_censored_smooth_l1_vec(p, y, q), w_t, plan.stab_w)
-        if quant_pairwise_weight > 0.0 and plan.stab_pair_groups > 0:
-            exact_idx = [i for i, qq in enumerate(stab_q) if qq == 0]
-            if len(exact_idx) >= 2:
-                ei = torch.tensor(exact_idx, dtype=torch.long, device=dev)
-                pr_sum, pr_cnt = _pairwise_rank_terms(
-                    p.index_select(0, ei),
-                    y.index_select(0, ei),
-                    [stab_rank_g[i] for i in exact_idx],
-                )
-                if pr_sum is not None and pr_cnt > 0:
-                    s_loss = s_loss + float(quant_pairwise_weight) * (
-                        pr_sum / float(plan.stab_pair_groups)
-                    )
-                    metrics["stab_rank_groups"] = float(pr_cnt)
+    # Stability family (clean unit-converted censored Smooth-L1 w/ Celsius scaling +
+    # cohort-isolated pairwise rank; unit-suspect 1014192/1014194 strictly rank-only)
+    if stab_suspect_n > 0:
+        metrics["stab_suspect_quarantined"] = float(stab_suspect_n)
+    stab_parts: list[torch.Tensor] = []
+    if stab_reg_i and plan.stab_w > 0.0:
+        p = prim[torch.tensor(stab_reg_i, dtype=torch.long, device=dev)]
+        s_t = torch.tensor(stab_reg_s, device=dev, dtype=dt)
+        y = torch.tensor(stab_reg_y, device=dev, dtype=dt)
+        q = torch.tensor(stab_reg_q, device=dev, dtype=torch.long)
+        w_t = torch.tensor(stab_reg_w, device=dev, dtype=dt)
+        stab_parts.append(
+            _weighted_sum_over(_censored_smooth_l1_vec(p * s_t, y, q), w_t, plan.stab_w)
+        )
+    if quant_pairwise_weight > 0.0 and plan.stab_pair_groups > 0 and len(stab_rank_i) >= 2:
+        p_r = prim[torch.tensor(stab_rank_i, dtype=torch.long, device=dev)]
+        s_r = torch.tensor(stab_rank_s, device=dev, dtype=dt)
+        y_r = torch.tensor(stab_rank_y, device=dev, dtype=dt)
+        pr_sum, pr_cnt = _pairwise_rank_terms(p_r * s_r, y_r, stab_rank_g)
+        if pr_sum is not None and pr_cnt > 0:
+            stab_parts.append(
+                float(quant_pairwise_weight) * (pr_sum / float(plan.stab_pair_groups))
+            )
+            metrics["stab_rank_groups"] = float(pr_cnt)
+    if stab_parts:
+        s_loss = torch.stack(stab_parts).sum()
         fam_contribs["stability"] = s_loss
         metrics["loss_stability"] = float(s_loss.detach().item())
 
@@ -762,10 +845,167 @@ def _compute_chunk_contribution(
     if dock_contrib is not None:
         total = total + float(docking_loss_weight) * dock_contrib
 
+    # Shortcut & MS-bias regularization (Codex 4B) with exact full-batch denominators!
+    if pres_residual_l2_weight > 0.0 and elut_i and plan.elut_cand_n > 0:
+        q23_c = b.get("q23_cands")
+        row_spans = b.get("row_cand_spans") or ()
+        if q23_c is not None and "pmhc_pres_res" in q23_c:
+            elut_cand_idxs: list[int] = []
+            for ri in elut_i:
+                cs0, cs1 = row_spans[ri]
+                elut_cand_idxs.extend(range(cs0, cs1))
+            if elut_cand_idxs:
+                ci_t = torch.tensor(elut_cand_idxs, dtype=torch.long, device=dev)
+                pres_res = q23_c["pmhc_pres_res"].index_select(0, ci_t)
+                elut_c = q23_c["elut_contact"].index_select(0, ci_t)
+                reg_pres = (pres_res.pow(2) + 0.25 * elut_c.pow(2)).sum() / float(plan.elut_cand_n)
+                total = total + float(pres_residual_l2_weight) * reg_pres
+                metrics["loss_pres_res_l2"] = float(reg_pres.detach().item())
+
+    if ms_response_elution_l2_weight > 0.0 and elut_i and plan.elut_obs_n > 0:
+        ms_det = b["q4"]["ms_detectability"][torch.tensor(elut_i, dtype=torch.long, device=dev)]
+        reg_ms = ms_det.pow(2).sum() / float(plan.elut_obs_n)
+        total = total + float(ms_response_elution_l2_weight) * reg_ms
+        metrics["loss_ms_elut_l2"] = float(reg_ms.detach().item())
+
     if not total.requires_grad:
         total = total.requires_grad_(True)
     metrics["loss_total"] = float(total.detach().item())
     return total, metrics
+
+
+def _make_control_observation(row: Observation, contrast: dict[str, Any]) -> Observation:
+    """Construct the paired biological control Observation for an ``apc_quantitative_contrast``."""
+    ctx = row.context
+    ctrl_comps = dict(ctx.components)
+    for k, st in (contrast.get("control_components") or {}).items():
+        if st in ("absent", "none", None):
+            ctrl_comps.pop(str(k), None)
+        else:
+            ctrl_comps[str(k)] = Component(state=str(st))
+    ctrl_cyto = dict(ctx.cytokines)
+    for k, st in (contrast.get("control_cytokines") or {}).items():
+        if st in ("absent", "none", None):
+            ctrl_cyto.pop(str(k), None)
+        else:
+            ctrl_cyto[str(k)] = Exposure(state=str(st))
+    ctrl_interv = dict(ctx.interventions)
+    for k, st in (contrast.get("control_interventions") or {}).items():
+        if st in ("absent", "none", None):
+            ctrl_interv.pop(str(k), None)
+        else:
+            ctrl_interv[str(k)] = ContextAssertion(state=str(st))
+    ctrl_pw = dict(ctx.processing_pathways)
+    for k, st in (contrast.get("control_pathways") or {}).items():
+        if st in ("none", None):
+            ctrl_pw.pop(str(k), None)
+        else:
+            ctrl_pw[str(k)] = ContextAssertion(state=str(st))
+    # Clear perturbed-arm overrides so control represents the explicit control arm
+    ctrl_ctx = replace(
+        ctx,
+        components=ctrl_comps,
+        component_overrides={},
+        cytokines=ctrl_cyto,
+        cytokine_overrides={},
+        interventions=ctrl_interv,
+        intervention_overrides={},
+        processing_pathways=ctrl_pw,
+        pathway_overrides={},
+    )
+    return replace(row, observation_id=f"{row.observation_id}:ctrl", context=ctrl_ctx)
+
+
+def compute_v6_apc_contrast_loss(
+    model: PrestoV6,
+    contrast_rows: Sequence[Observation],
+) -> tuple[torch.Tensor | None, dict[str, float]]:
+    """Batched paired-control quantitative APC perturbation loss (Q1/Q2/Q3 identifiability).
+
+    Supervises ``(log_n_surface(pert) - log_n_surface(ctrl)) / ln(2)`` (or Q1 ``log_j_avail``
+    for MHC-free MAPP rows) against measured exact and censored ``target_log2_fc`` from
+    Shapiro 2025 HAP1 CRISPR KOs, HLA-DM/DO ratios, ERAP1/2, TAPBPR, Stopfer hipMHC TMT,
+    Morozov cell-free TAPBPR, and MAPP proteasome contrasts.
+    """
+    valid_pert: list[Observation] = []
+    valid_ctrl: list[Observation] = []
+    metas: list[dict[str, Any]] = []
+    for row in contrast_rows:
+        prov = row.provenance or {}
+        c = prov.get(QUANT_CONTRAST_KEY)
+        if not isinstance(c, dict):
+            continue
+        tgt = c.get("target_log2_fc")
+        if tgt is None or not math.isfinite(float(tgt)):
+            continue
+        valid_pert.append(row)
+        valid_ctrl.append(_make_control_observation(row, c))
+        metas.append(c)
+
+    if not valid_pert:
+        return None, {}
+
+    m = len(valid_pert)
+    b = model.forward_batch(valid_pert + valid_ctrl, compute_receptors=False)
+    surf = b["row_log_n_surface"]
+    q1_avail = b["q1"]["log_j_avail"]
+    dev, dt = surf.device, surf.dtype
+
+    use_q1 = torch.tensor(
+        [
+            (not r.mhc) or str(c.get("calibration_mode") or "") == "mapp_proteasome_relative"
+            for r, c in zip(valid_pert, metas, strict=True)
+        ],
+        device=dev,
+        dtype=torch.bool,
+    )
+    score_pert = torch.where(use_q1, q1_avail[:m], surf[:m])
+    score_ctrl = torch.where(use_q1, q1_avail[m:], surf[m:])
+    pred_fc = (score_pert - score_ctrl) / math.log(2.0)
+
+    tgt_fc = torch.tensor([float(c["target_log2_fc"]) for c in metas], device=dev, dtype=dt)
+    weights = torch.tensor(
+        [max(0.0, float(c.get("weight", 1.0))) for c in metas], device=dev, dtype=dt
+    )
+    censor = [str(c.get("fc_censor_status") or "exact") for c in metas]
+
+    # Center relative LFQ/MAPP plexes with >=2 exact rows to supervise selectivity without
+    # conflating uncalibrated per-plex normalization offsets with absolute yield.
+    plex_exact: dict[str, list[int]] = {}
+    for i, c in enumerate(metas):
+        cal = str(c.get("calibration_mode") or "")
+        if censor[i] == "exact" and cal in (
+            "lfq_relative",
+            "dia_lfq_relative",
+            "mapp_proteasome_relative",
+        ):
+            pid = str(c.get("plex_id") or c.get("dataset_id") or "")
+            if pid:
+                plex_exact.setdefault(pid, []).append(i)
+
+    pred_adj = pred_fc.clone()
+    tgt_adj = tgt_fc.clone()
+    for idxs in plex_exact.values():
+        if len(idxs) >= 2:
+            ii = torch.tensor(idxs, dtype=torch.long, device=dev)
+            pred_adj[ii] = pred_fc[ii] - pred_fc[ii].mean()
+            tgt_adj[ii] = tgt_fc[ii] - tgt_fc[ii].mean()
+
+    qual_codes = torch.tensor(
+        [
+            -1 if cs == "left_censored_loss" else (1 if cs == "right_censored_gain" else 0)
+            for cs in censor
+        ],
+        device=dev,
+        dtype=torch.long,
+    )
+    # Clamp target FC magnitude to [-6, 6] log2 so extreme censored caps don't explode gradients
+    err = _censored_smooth_l1_vec(pred_adj, tgt_adj.clamp(-6.0, 6.0), qual_codes, beta=0.5)
+    loss = (err * weights).sum() / weights.sum().clamp_min(1e-6)
+    return loss, {
+        "loss_apc_contrast": float(loss.detach().item()),
+        "apc_contrast_pairs": float(m),
+    }
 
 
 def compute_v6_batch_loss(
@@ -777,6 +1017,8 @@ def compute_v6_batch_loss(
     elution_listwise_weight: float = 0.08,
     quant_pairwise_weight: float = 0.25,
     docking_loss_weight: float = 0.25,
+    pres_residual_l2_weight: float = 0.0,
+    ms_response_elution_l2_weight: float = 0.0,
     famo_balancer: FAMOBalancer | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Run one vectorized ``PrestoV6.forward_batch`` pass and compute exact grouped losses."""
@@ -790,6 +1032,8 @@ def compute_v6_batch_loss(
         elution_listwise_weight=elution_listwise_weight,
         quant_pairwise_weight=quant_pairwise_weight,
         docking_loss_weight=docking_loss_weight,
+        pres_residual_l2_weight=pres_residual_l2_weight,
+        ms_response_elution_l2_weight=ms_response_elution_l2_weight,
     )
     if famo_balancer is not None:
         famo_losses = {
@@ -812,6 +1056,10 @@ def train_step_v6(
     elution_listwise_weight: float = 0.08,
     quant_pairwise_weight: float = 0.25,
     docking_loss_weight: float = 0.25,
+    pres_residual_l2_weight: float = 0.0,
+    ms_response_elution_l2_weight: float = 0.0,
+    apc_contrast_rows: Sequence[Observation] = (),
+    apc_contrast_weight: float = 0.15,
     max_grad_norm: float = 5.0,
     micro_batch_max_rows: int = 0,
     use_bf16: bool = False,
@@ -838,10 +1086,22 @@ def train_step_v6(
                 elution_listwise_weight=elution_listwise_weight,
                 quant_pairwise_weight=quant_pairwise_weight,
                 docking_loss_weight=docking_loss_weight,
+                pres_residual_l2_weight=pres_residual_l2_weight,
+                ms_response_elution_l2_weight=ms_response_elution_l2_weight,
             )
             loss_c.backward()
         for k, v in m_chunk.items():
             agg_metrics[k] = agg_metrics.get(k, 0.0) + v
+
+    if apc_contrast_rows and apc_contrast_weight > 0.0:
+        with amp_ctx:
+            c_loss, c_metrics = compute_v6_apc_contrast_loss(model, apc_contrast_rows)
+            if c_loss is not None:
+                (float(apc_contrast_weight) * c_loss).backward()
+                agg_metrics.update(c_metrics)
+                agg_metrics["loss_total"] = agg_metrics.get("loss_total", 0.0) + float(
+                    apc_contrast_weight
+                ) * float(c_loss.detach().item())
 
     if famo_balancer is not None:
         famo_losses = {

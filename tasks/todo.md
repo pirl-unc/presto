@@ -1,3 +1,46 @@
+# 2026-12-12 PrestoV6 v4 — Codex-Aligned Mechanistic & Predictive Upgrade
+
+Spec: [2026-12-12_presto-v6-v4-codex-mechanistic-upgrade.md](experiments/agents/claude/plans/2026-12-12_presto-v6-v4-codex-mechanistic-upgrade.md)
+
+- [x] **P0 (In Flight on Colab A100):** `V6_v3_audited` (`M_5.3M`, step 1,200/6,000, ~4.1–4.5 s/step, 8.1 GB VRAM; step-1k jumped `1:99 I 0.254->0.389`, `II 0.042->0.158 (MS=0.225)`, `IC50 I 0.553->0.615`). Diagnosed hidden `1,941` `1014192`/`1014194` rows disguised as `bd:stability_half_life` (`assay_id 1621688..1630645`, median `0.80 min`) + unscaled °C `td50` spikes (`stab=2.11`) + unregularized Q4 `ms_response` absorbing `+6.7pp` Class II signal.
+- [x] **P1–P4 Architecture (`models/imgt_groove.py`, `models/presto_v6.py`):** Pure sequence-only IMGT profile alignment (zero `mhc_class` hint), 5-route parallel-flux Q1→Q2 `logsumexp`, pure-physics `log_n_surface_physics` readout, detached Q4 IP-recovery `log10_hl`, distinct per-family T-cell heads (`pmhc_multimer`, `soluble_factor_release`, `activation_or_proliferation`, `cytotoxicity`).
+- [x] **P1–P2 Training (`training/train_v6.py`, `training/on_the_fly_decoys.py`):** Quarantine `1014192`/`1014194` from absolute regression & cross-study ranking, normalize °C `td50`/`tm` loss scale (`0.1×`), add `pres_residual_l2_weight` & `ms_response_elution_l2_weight` with microbatch parity, native `PrestoV6` GPU hard-negative mining (`select_hard_decoys`), and batched `apc_quantitative_contrast` loss (Shapiro 2025 KOs, HLA-DM/DO, ERAP, TAPBPR, MAPP).
+- [x] **P2+P4 Runner & 4 Release Gates (`scripts/runplz_presto_v6.py`, `training/v6_release_gates.py`):** Wire `quantitative_apc_contrasts_v2.parquet` + `mechanistic_processing_v1.parquet`, `unified_parent_length_fraction=0.70`, gentle HNM (`k_hard=0->2`), and Codex's 4 Release Gates (pure-physics PPV, Cys double-dissociation + IC50 independence, seq-only class-label invariance, KO counterfactual probes).
+- [x] **Verification:** `40 passed in 12.84s` across all 7 V6/Wave8/decoy/IMGT test suites (`tests/test_v6_v4_codex_gates.py` + `test_v6_audit_regressions.py` + `test_v6_unified_causal_presto.py` + Wave 8/IMGT/OTF), `ruff check` & `ruff format --check` 100% clean across all 8 modified files, `ty check` 0 diagnostics across all 5 V6 modules/scripts/tests.
+
+# 2026-12-12 Presto architecture assessment
+
+Assess whether the current v6 design can support Presto's intended predictions and biological interpretations. Use the published revision as the baseline, distinguish pending local edits, and avoid changing code or accessing protected examples.
+
+- [x] Establish the project goals from the README, technical report and pan-species plan. Check PR #202 against the supplied run update.
+- [x] Map each goal to model inputs, computation, training signals, evaluation and available aggregate results. Check which previous findings still apply to v2.
+- [x] Distinguish predictive performance from causal interpretation, verify source references and record the assessment here.
+
+## Review
+
+Reviewed PR #202 at `53ec0cd8` against `docs/pan_mhc_pan_species_strategy.md` and local aggregate validation logs. The step-4,000 v2 checkpoint improved IC50 and 1:99 presentation relative to step 1,000, while clean half-life correlation declined. Class II presentation still trails the warm-started W8B2 reference. Different training histories prevent an architecture-only comparison.
+
+Keep the shared predictor. The five route weights enter loading through one scalar, several functional readouts differ only by offsets, and elution alone cannot calibrate surface abundance. Require independent checks of these claims and held-out groups before interpreting mechanisms or species transfer. Verify #204 before comparing model sizes. Local edits to the training and model paths postdate the reviewed snapshot and have no bearing on the reported validation.
+
+An isolated snapshot passed 25 targeted cases via `./test.sh`. Ruff passed, while `./lint.sh` failed at ty with 603 diagnostics. No training, TEST access or implementation edits for this assessment.
+
+# 2026-12-11 Presto v6 GitHub review
+
+Scope is a review of the published PR stack and plans. Preserve local edits, leave implementation unchanged and avoid remote jobs, training and held-out data access.
+
+- [x] Identify the active v6 PR, its base branches, design documents, existing discussion and related open issues.
+- [x] Check the published code against the promised inputs, outputs and evaluation protocol. Trace launcher, adapter, loss, validation and artifact paths. Distinguish deferred milestones from silent failure.
+- [x] Check concrete counterexamples using source inspection, focused tests and small synthetic fixtures on a clean snapshot. Record what the repository lint and test scripts cover.
+- [x] Recheck the head and existing reports. Publish distinct, reproducible findings on GitHub with impact, pinned evidence and acceptance criteria. Verify links and summarize priorities here.
+
+## Review
+
+Reviewed #202 through `90e908ac`, with #201 at `e2e609db` and #200 at `2fbfa252`. Verified the text and links of 11 open issues (#203–#213) and comments on [#200](https://github.com/pirl-unc/presto/pull/200#issuecomment-7644823447), [#201](https://github.com/pirl-unc/presto/pull/201#issuecomment-7644815042) and [#202](https://github.com/pirl-unc/presto/pull/202#issuecomment-7644884569).
+
+- Resolve empty PPV evaluation (#203), hardware-dependent loss (#204), resume identity and state (#211), and run collisions (#212) before comparing sizes. The remaining issues cover labels, ranking groups, candidate and batch dependence, assay and host routing, and Wave 9 source and split coverage.
+- On an isolated snapshot, `./test.sh` passed 25 focused cases across v6, Wave 8A/B, Wave 7 assay and T-cell tests and Wave 6. Synthetic fixtures reproduced the review findings. No training runs or held-out data access.
+- `./lint.sh` passed Ruff and failed ty. Compared with the base, 602 diagnostics were unchanged and one was added for `tomllib` under the configured Python 3.9 target. [CI](https://github.com/pirl-unc/presto/actions/runs/48932912486) failed before tests because ty was missing and the docs job stopped at 40 warnings. Both also occurred on the base.
+
 # 2026-12-10 Presto v5.1 (Wave 7) — Hitlist 2.109.0 Full Quant MS + Mechanistic Processing, All-Parquet Val & Biologically Factored T-Cell Context
 
 - [x] **Spec**: Write unified biological DAG & stacked PR spec to [2026-12-10_wave7-hitlist2109-unified-biology-spec.md](experiments/agents/claude/plans/2026-12-10_wave7-hitlist2109-unified-biology-spec.md).

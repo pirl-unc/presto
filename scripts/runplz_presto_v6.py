@@ -30,7 +30,7 @@ from typing import Any, Mapping, Sequence
 from runplz import App, ColabConfig, Image, ModalConfig
 
 EXP_NAME = "2026-12-12_presto-v6-unified-causal-dag"
-CORPUS_MODE = "legacy_hitlist281_plus_bulk4enz"
+CORPUS_MODE = "hitlist281_plus_bulk4enz_plus_quantapc2109"
 VOLUME_NAME = os.environ.get("PRESTO_MODAL_VOLUME", "presto-checkpoints")
 CORPUS_VOL_DIR = "2026-12-06_full-hitlist281-maxdata-parquet"
 KONFIXED_VOL_DIR = "2026-12-07_hitlist281-konfixed-binding"
@@ -366,8 +366,10 @@ def evaluate_v6_suites(
     step_num: int,
     include_999: bool = False,
     chunk_size: int = 256,
+    val_history: Sequence[Mapping[str, Any]] = (),
+    corpus_manifest: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Run held-out validation with canonical targets, method tracks, and Part B checks."""
+    """Run held-out validation with canonical targets, method tracks, Part B & 4 Release Gates."""
     import numpy as np
     from scipy.stats import spearmanr
     from sklearn.metrics import roc_auc_score
@@ -379,6 +381,10 @@ def evaluate_v6_suites(
         compute_isolated_affinity_metrics,
         compute_isolated_half_life_metrics,
         compute_isolated_tcell_metrics,
+    )
+    from presto.training.v6_release_gates import (
+        run_v6_mechanistic_audit,
+        summarize_release_gates,
     )
 
     validate_part_b_suite(ppv_suite, allele_cat, include_999=include_999)
@@ -398,11 +404,14 @@ def evaluate_v6_suites(
 
     @torch.no_grad()
     def _score_batches(obs_list: Sequence[Observation]) -> dict[str, np.ndarray]:
-        pres_l, ms_l, prim_l, mm_l = [], [], [], []
+        pres_l, phys_l, ms_l, prim_l, mm_l = [], [], [], [], []
         for i in range(0, len(obs_list), chunk_size):
             sub = obs_list[i : i + chunk_size]
             b = model.forward_batch(sub, compute_receptors=False)
-            pres_l.append(b["row_log_n_surface"].float().cpu().numpy())
+            surf = b["row_log_n_surface"].float().cpu().numpy()
+            phys = b.get("row_log_n_surface_physics", b["row_log_n_surface"]).float().cpu().numpy()
+            pres_l.append(surf)
+            phys_l.append(phys)
             ms_l.append(b["q4"]["ms_observation"].float().cpu().numpy())
             prim_l.append(b["primary_values"].float().cpu().numpy())
             q5_c = b.get("q5_cands")
@@ -420,6 +429,7 @@ def evaluate_v6_suites(
             mm_l.append(mm_arr)
         return {
             "pres": np.concatenate(pres_l) if pres_l else np.array([], dtype=np.float64),
+            "phys": np.concatenate(phys_l) if phys_l else np.array([], dtype=np.float64),
             "ms": np.concatenate(ms_l) if ms_l else np.array([], dtype=np.float64),
             "prim": np.concatenate(prim_l) if prim_l else np.array([], dtype=np.float64),
             "mm": np.concatenate(mm_l) if mm_l else np.array([], dtype=np.float64),
@@ -514,8 +524,9 @@ def evaluate_v6_suites(
     else:
         hl_clean_rho, hl_clean_pr = round(hl_sp, 4), None
 
-    # 3. Part B Proteome Decoy PPV (1:99 and optional 1:999) for Class I & II (Pres & MS_Obs)
+    # 3. Part B Proteome Decoy PPV (1:99 and optional 1:999) for Class I & II (Pres, Phys & MS_Obs)
     ppv_res: dict[str, float] = {}
+    ppv_per_allele: dict[str, dict[str, float]] = {}
     ppv_counts: dict[str, dict[str, int]] = {}
     ratios = ((99, "1to99"), (999, "1to999")) if include_999 else ((99, "1to99"),)
     for cls_k in ("I", "II"):
@@ -545,7 +556,8 @@ def evaluate_v6_suites(
             al: [j for j, r in enumerate(valid_pos) if r["allele"] == al] for al in alleles_k
         }
         for mult, ratio_key in ratios:
-            pres_ppvs, ms_ppvs = [], []
+            pres_ppvs, phys_ppvs, ms_ppvs = [], [], []
+            per_al_pres: dict[str, float] = {}
             tot_pos_scored = 0
             tot_dec_scored = 0
             for al_name in alleles_k:
@@ -580,14 +592,24 @@ def evaluate_v6_suites(
                 labels = np.concatenate(
                     [np.ones(n_pos, dtype=np.float64), np.zeros(len(dec_obs), dtype=np.float64)]
                 )
-                for mode_k, arr_out in (("pres", pres_ppvs), ("ms", ms_ppvs)):
+                for mode_k, arr_out in (
+                    ("pres", pres_ppvs),
+                    ("phys", phys_ppvs),
+                    ("ms", ms_ppvs),
+                ):
                     scores = np.concatenate([pos_sc[mode_k][p_idxs], dec_sc[mode_k]])
                     top_idx = np.argsort(-scores)[:n_pos]
-                    arr_out.append(float(labels[top_idx].mean()))
+                    val_ppv = float(labels[top_idx].mean())
+                    arr_out.append(val_ppv)
+                    if mode_k == "pres" and ratio_key == "1to99":
+                        per_al_pres[al_name] = round(val_ppv, 4)
             if not pres_ppvs:
                 raise ValueError(f"Zero alleles scored for Part B {ratio_key} class {cls_k}")
             ppv_res[f"ppv_{ratio_key}_{cls_k}_pres"] = float(np.mean(pres_ppvs))
+            ppv_res[f"ppv_{ratio_key}_{cls_k}_physics"] = float(np.mean(phys_ppvs))
             ppv_res[f"ppv_{ratio_key}_{cls_k}_ms"] = float(np.mean(ms_ppvs))
+            if ratio_key == "1to99":
+                ppv_per_allele[f"ppv_1to99_{cls_k}_per_allele"] = per_al_pres
             ppv_counts[f"{ratio_key}_{cls_k}"] = {
                 "n_alleles": len(pres_ppvs),
                 "n_pos": tot_pos_scored,
@@ -633,6 +655,20 @@ def evaluate_v6_suites(
                 )
                 gg_audit[al] = {k: round(float(v.item()), 4) for k, v in gp.items()}
 
+    # 6. Codex Gate 3 & Gate 4 mechanistic interpretability audit
+    mech_audit: dict[str, Any] = {}
+    if hasattr(model, "groove_physics") and hasattr(model, "forward_batch"):
+        c1_al = next(iter(ppv_suite["class_I_alleles"]), None)
+        c2_al = next(iter(ppv_suite["class_II_alleles"]), None)
+        if c1_al and c2_al:
+            mech_audit = run_v6_mechanistic_audit(
+                model,
+                mhc_cls1=_mhc_from_cat("I", c1_al),
+                mhc_cls2=_mhc_from_cat("II", c2_al),
+                aff_val=aff_valid,
+                chunk_size=chunk_size,
+            )
+
     rec = {
         "step": step_num,
         "eval_sec": round(time.monotonic() - t_ev, 1),
@@ -655,16 +691,23 @@ def evaluate_v6_suites(
         "cd4_soluble_auc": _tc_fam("II__soluble_factor_release"),
         "cd4_act_auc": _tc_fam("II__activation_or_proliferation"),
         **{k: round(v, 4) for k, v in ppv_res.items()},
+        **ppv_per_allele,
         "ppv_eval_counts": ppv_counts,
         "isolated_binding": iso_bind,
         "isolated_half_life": iso_hl,
         "isolated_tcell": iso_tc,
         "groove_geometry": gg_audit,
+        "mechanistic_audit": mech_audit,
     }
+    rec["release_gates"] = summarize_release_gates(
+        rec, val_history=val_history, corpus_manifest=corpus_manifest
+    )
     print(
         f"[v6-val] step={step_num:4d} ({rec['eval_sec']}s) | "
-        f"1:99 I={rec['ppv_1to99_I_pres']:.4f} (MS={rec['ppv_1to99_I_ms']:.4f}) | "
-        f"II={rec['ppv_1to99_II_pres']:.4f} (MS={rec['ppv_1to99_II_ms']:.4f}) | "
+        f"1:99 I={rec['ppv_1to99_I_pres']:.4f} "
+        f"(Phys={rec['ppv_1to99_I_physics']:.4f} MS={rec['ppv_1to99_I_ms']:.4f}) | "
+        f"II={rec['ppv_1to99_II_pres']:.4f} "
+        f"(Phys={rec['ppv_1to99_II_physics']:.4f} MS={rec['ppv_1to99_II_ms']:.4f}) | "
         f"IC50 I={rec['ic50_i']:.4f} II={rec['ic50_ii']:.4f} | "
         f"HL74={rec['hl_clean74_rho']:.4f} | "
         f"CD8={rec['cd8_auc']:.4f} (MM={rec['cd8_multimer_auc']}) "
@@ -815,7 +858,11 @@ def run_presto_v6(
     from presto.models.presto_v6 import PrestoV6, PrestoV6Config
     from presto.training.famo import FAMOBalancer
     from presto.training.on_the_fly_decoys import OnTheFlyElutionDecoySampler
-    from presto.training.train_v6 import build_v6_param_groups, train_step_v6
+    from presto.training.train_v6 import (
+        build_v6_param_groups,
+        is_unit_suspect_stability_row,
+        train_step_v6,
+    )
 
     if resume_from and warm_start_from:
         raise ValueError("Pass at most one of resume_from (full continuation) or warm_start_from")
@@ -930,6 +977,8 @@ def run_presto_v6(
         ("tc1", f"{CORPUS_VOL_DIR}/tcell_and_tcr_cls1.parquet", None),
         ("tc2", f"{CORPUS_VOL_DIR}/tcell_and_tcr_cls2.parquet", None),
         ("bulk", f"{QUANT_APC_V2_VOL_DIR}/bulk_proteomics_4enzyme_v1.parquet", None),
+        ("quant_apc", f"{QUANT_APC_V2_VOL_DIR}/quantitative_apc_contrasts_v2.parquet", None),
+        ("mech_proc", f"{QUANT_APC_V2_VOL_DIR}/mechanistic_processing_v1.parquet", None),
         ("allele_cat", f"{PPV_EXP_NAME}/inputs/allele_catalog.json", None),
         ("ppv_suite", f"{PPV_EXP_NAME}/inputs/part_b_proteome_decoy_suite.json.gz", None),
         ("aff_val", f"{VAL_PARQUET_VOL_DIR}/affinity-validation.parquet", None),
@@ -1012,51 +1061,70 @@ def run_presto_v6(
     tcell_i = _load_pool("tcell_i", paths["tc1"], curate_tc=True)
     tcell_ii = _load_pool("tcell_ii", paths["tc2"], curate_tc=True)
     bulk_rows = _load_pool("bulk", paths["bulk"], max_rows=100_000)
+    quant_apc_rows = _load_pool("quant_apc", paths["quant_apc"], max_rows=150_000)
+    mech_proc_rows = _load_pool("mech_proc", paths["mech_proc"])
+    apc_contrast_pool = quant_apc_rows + mech_proc_rows
 
-    stab_rows = [
+    stab_all = [
         r for r in (bind_i + bind_ii) if r.endpoint in ("half_life", "koff", "kon", "tm", "td50")
     ]
+    stab_rows = [r for r in stab_all if not is_unit_suspect_stability_row(r)]
+    n_stab_quarantined = len(stab_all) - len(stab_rows)
     aff_i = [r for r in bind_i if r.endpoint not in ("half_life", "koff", "kon", "tm", "td50")]
     aff_ii = [r for r in bind_ii if r.endpoint not in ("half_life", "koff", "kon", "tm", "td50")]
     print(
         f"[v6] Loaded pools in {time.monotonic() - t_load:.1f}s: "
         f"elut_I={len(elut_i):,} elut_II={len(elut_ii):,} "
         f"aff_I={len(aff_i):,} aff_II={len(aff_ii):,} "
-        f"stab={len(stab_rows):,} tc_I={len(tcell_i):,} tc_II={len(tcell_ii):,} "
-        f"bulk={len(bulk_rows):,}",
+        f"stab_clean={len(stab_rows):,} (quarantined_1014192_194={n_stab_quarantined:,}) "
+        f"tc_I={len(tcell_i):,} tc_II={len(tcell_ii):,} "
+        f"bulk={len(bulk_rows):,} apc_contrasts={len(apc_contrast_pool):,}",
         flush=True,
     )
 
     corpus_manifest = {
         "corpus_mode": CORPUS_MODE,
+        "stability_quarantine_enabled": True,
+        "stability_clean_rows": len(stab_rows),
+        "stability_quarantined_1014192_194": n_stab_quarantined,
         "staged_pools": pool_stats,
         "wave9_adapters_status": {
-            "proteometools_ms1": "not_staged_in_this_runner",
-            "soh2024_digestion": "not_staged_in_this_runner",
-            "mapp_proteasome": "not_staged_in_this_runner",
-            "canine_ligands": "not_staged_in_this_runner",
-            "offline_tcell_flank_enrichment": "not_staged_in_this_runner",
+            "quantitative_apc_contrasts_v2": (
+                f"staged_and_supervised ({len(quant_apc_rows):,} rows)"
+            ),
+            "mechanistic_processing_v1": f"staged_and_supervised ({len(mech_proc_rows):,} rows)",
+            "bulk_proteomics_4enzyme_v1": f"staged_and_supervised ({len(bulk_rows):,} rows)",
+            "proteometools_ms1": "pending_upstream_staging",
+            "soh2024_digestion": "pending_upstream_staging",
+            "canine_ligands": "pending_upstream_staging",
         },
         "holdout_coverage": {
-            "part_b_proteome_decoy_ppv": "evaluated",
+            "part_b_proteome_decoy_ppv": "evaluated (Pres + Pure-Physics + MS_Obs + per-allele)",
             "affinity_validation_isolated": "evaluated",
             "purified_half_life_clean74": "evaluated",
-            "tcell_validation_isolated": "evaluated",
+            "tcell_validation_isolated": "evaluated (4 distinct assay-family heads)",
+            "mechanistic_ko_and_cys_audit": "evaluated",
             "out_of_protein_holdout": "not_implemented",
             "out_of_species_holdout": "not_implemented",
             "out_of_lab_holdout": "not_implemented",
         },
     }
 
-    # ONE shared class-agnostic 5..40 OTF decoy sampler (zero per-class length splitting!)
+    # ONE shared class-agnostic 5..40 OTF decoy sampler with 70% parent-length matching
+    # + gentle same-length online hard-negative mining (k_hard: 0 -> 2 after 25% warmup)
     otf = OnTheFlyElutionDecoySampler(
         proteome_parquet=paths["proteome"],
         excluded_il_keys_path=paths["excl"],
         k_uniform=10,
         k_same_protein=2,
         unified_lengths=tuple(range(5, 41)),
-        unified_parent_length_fraction=0.40,
+        unified_parent_length_fraction=0.70,
+        hard_pool_size=16,
+        k_hard=0,
         k_uniform_final=6,
+        k_hard_final=2,
+        curriculum_start_frac=0.25,
+        hard_negative_weight=0.75,
         decoy_loss_weight=0.85,
         decoy_weight_schedule="cosine_decay",
         decoy_min_weight=0.50,
@@ -1172,6 +1240,24 @@ def run_presto_v6(
             + rng.sample(bulk_rows, min(n_bulk, len(bulk_rows)))
         )
         batch = otf.augment_batch(raw_batch, rng, step=step, total_steps=steps)
+        _, eff_k_hard = otf.effective_counts(step=step, total_steps=steps)
+        if eff_k_hard > 0:
+            hard_groups = otf.sample_hard_candidates(raw_batch, rng, step=step, total_steps=steps)
+            if hard_groups:
+                hard_decoys, _ = otf.select_hard_decoys(
+                    model,
+                    hard_groups,
+                    amp_bfloat16=torch.cuda.is_available(),
+                    chunk_size=micro_cap,
+                    k_hard_override=eff_k_hard,
+                )
+                batch.extend(hard_decoys)
+
+        apc_batch = (
+            rng.sample(apc_contrast_pool, min(16, len(apc_contrast_pool)))
+            if apc_contrast_pool
+            else []
+        )
 
         focal_g = 0.0 if step < int(0.30 * steps) else 1.5
         t_s = time.monotonic()
@@ -1183,6 +1269,10 @@ def run_presto_v6(
             elution_listwise_weight=0.25,
             quant_pairwise_weight=0.35,
             docking_loss_weight=0.25,
+            pres_residual_l2_weight=0.02,
+            ms_response_elution_l2_weight=0.02,
+            apc_contrast_rows=apc_batch,
+            apc_contrast_weight=0.15,
             micro_batch_max_rows=micro_cap,
             use_bf16=torch.cuda.is_available(),
             famo_balancer=famo,
@@ -1228,6 +1318,8 @@ def run_presto_v6(
                 allele_cat=allele_cat,
                 step_num=step,
                 include_999=(step % 2000 == 0 or step == steps),
+                val_history=val_hist,
+                corpus_manifest=corpus_manifest,
             )
             v_rec["run_id"] = run_id
             v_rec["run_name"] = run_name

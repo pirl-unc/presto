@@ -840,6 +840,11 @@ class OnTheFlyElutionDecoySampler:
                 step_cs = max(1, int(chunk_size))
                 for i in range(0, len(flat_cands), step_cs):
                     chunk = flat_cands[i : i + step_cs]
+                    if hasattr(model, "forward_batch"):
+                        b_out = model.forward_batch(chunk, compute_receptors=False)
+                        surf = b_out["row_log_n_surface"].detach().float().cpu().tolist()
+                        scores.extend(float(v) for v in surf)
+                        continue
                     preds = model(chunk)
                     aux = getattr(model, "_last_fast_elution_aux", None)
                     aux_pres = aux.get("elution_presentation") if aux is not None else None

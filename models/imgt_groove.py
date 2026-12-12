@@ -25,6 +25,7 @@ from __future__ import annotations
 from functools import lru_cache
 import logging
 import math
+from typing import Any, Callable
 
 import torch
 import torch.nn as nn
@@ -376,7 +377,7 @@ def continuous_length_features(pep_len: torch.Tensor) -> torch.Tensor:
 
 
 @lru_cache(maxsize=1)
-def _slot_lookup() -> tuple[dict[tuple[str, str], int], object] | None:
+def _slot_lookup() -> tuple[dict[tuple[str, str], int], Callable[..., Any]] | None:
     try:
         from mhcseqs.imgt import IMGT_PAN_CLASS_GROOVE_SLOTS, align_groove_to_imgt
     except Exception:  # noqa: BLE001
@@ -488,6 +489,70 @@ def imgt_groove_slot_indices(
 def imgt_pan_class_aa_ids(groove1: str, groove2: str, mhc_class: str = "I") -> tuple[int, ...]:
     """Return cached 202-length tuple of raw AA/gap IDs (`0..21`) on the pan-class IMGT grid."""
     _, _, pan_ids = _align_groove_cached(groove1, groove2, mhc_class)
+    return pan_ids
+
+
+@lru_cache(maxsize=8192)
+def _align_groove_seqonly_cached(
+    groove1: str, groove2: str
+) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
+    """Pure sequence-only IMGT groove alignment (zero ``mhc_class`` metadata or length heuristics).
+
+    Scores ``(groove1, groove2)`` against both the Class I (G-ALPHA1/G-ALPHA2) and Class II
+    (G-ALPHA/G-BETA) IMGT domain profiles and selects whichever profile achieves the higher
+    total sequence alignment score, mapping both onto the shared 202-slot pan-class IMGT grid.
+    """
+    n1, n2 = len(groove1), len(groove2)
+    loaded = _slot_lookup()
+    if loaded is not None and n1 >= 50 and n2 >= 50:
+        slot_to_idx, align_fn = loaded
+        best_aln = None
+        best_score = float("-inf")
+        for cand_cls in ("I", "II"):
+            try:
+                aln = align_fn(groove1, groove2, mhc_class=cand_cls)
+                s_h1 = float(getattr(aln.half1, "score", 0.0)) if aln.half1 is not None else -1e9
+                s_h2 = float(getattr(aln.half2, "score", 0.0)) if aln.half2 is not None else -1e9
+                tot_s = s_h1 + s_h2
+                if tot_s > best_score:
+                    best_score = tot_s
+                    best_aln = aln
+            except Exception:  # noqa: BLE001
+                continue
+        if best_aln is not None:
+            q1 = best_aln.half1.query_index_to_imgt
+            q2 = best_aln.half2.query_index_to_imgt
+            ov = IMGT_OVERFLOW_SLOT
+            s1 = tuple(slot_to_idx.get(("HALF1", q1[i]), ov) if i in q1 else ov for i in range(n1))
+            s2 = tuple(slot_to_idx.get(("HALF2", q2[j]), ov) if j in q2 else ov for j in range(n2))
+            pan_seq = best_aln.pan_class_fixed_seq
+            if len(pan_seq) == IMGT_PAN_CLASS_NUM_SLOTS:
+                pan_ids = tuple(
+                    _GAP_ID if ch == "-" else _AA_TO_ID.get(ch, _UNK_ID) for ch in pan_seq
+                )
+                return s1, s2, pan_ids
+
+    s1 = tuple(min(i, 99) for i in range(n1))
+    s2 = tuple(100 + min(j, 101) for j in range(n2))
+    pan_list = [_GAP_ID] * IMGT_PAN_CLASS_NUM_SLOTS
+    for i, ch in enumerate(groove1[:100]):
+        pan_list[i] = _AA_TO_ID.get(ch, _UNK_ID)
+    for j, ch in enumerate(groove2[:102]):
+        pan_list[100 + j] = _AA_TO_ID.get(ch, _UNK_ID)
+    return s1, s2, tuple(pan_list)
+
+
+def imgt_groove_slot_indices_seqonly(
+    groove1: str, groove2: str
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Return sequence-only cached ``(half1_slots, half2_slots)`` in ``0..202``."""
+    s1, s2, _ = _align_groove_seqonly_cached(groove1, groove2)
+    return s1, s2
+
+
+def imgt_pan_class_aa_ids_seqonly(groove1: str, groove2: str) -> tuple[int, ...]:
+    """Return sequence-only cached 202-length tuple of AA/gap IDs on the pan-class IMGT grid."""
+    _, _, pan_ids = _align_groove_seqonly_cached(groove1, groove2)
     return pan_ids
 
 

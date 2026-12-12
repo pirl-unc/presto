@@ -1,0 +1,584 @@
+"""Comprehensive tests for PrestoV6 v4 Codex-aligned mechanistic & predictive upgrades.
+
+Covers:
+  - P4a (Codex 4D): Pure sequence-only IMGT alignment & zero mhc_class sensitivity
+  - P2a (Codex 4A): Route-distinct 5-route parallel-flux Q1 -> Q2 trafficking
+  - P3  (Codex 4C): Distinct per-assay-family T-cell heads + APC-free multimer/exogenous
+  - P1a (Codex §3): 1014192/1014194 quarantine (study_id + assay_iri), °C td50 scaling,
+                    and detached Q4 IP-recovery log10_hl
+  - P1b (Codex 4B): Pure-physics surface readout, shortcut L2 w/ exact microbatch parity,
+                    and native PrestoV6 GPU/CPU hard-negative mining
+  - P2b & P4b (Codex §6): Batched Wave 9 APC contrast supervision & 4 Release Gates
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+import random
+
+import pytest
+import torch
+
+from presto.data.ectodomain import resolve_mhc
+from presto.data.modular import (
+    Component,
+    Context,
+    ContextAssertion,
+    Exposure,
+    Observation,
+)
+from presto.data.tcell_assay import TCellTrack
+from presto.models.imgt_groove import (
+    imgt_groove_slot_indices,
+    imgt_groove_slot_indices_seqonly,
+    imgt_pan_class_aa_ids,
+    imgt_pan_class_aa_ids_seqonly,
+)
+from presto.models.presto_v6 import PrestoV6, PrestoV6Config
+from presto.training.apc_contrasts import QUANT_CONTRAST_KEY
+from presto.training.famo import FAMOBalancer
+from presto.training.on_the_fly_decoys import OnTheFlyElutionDecoySampler
+from presto.training.train_v6 import (
+    _build_batch_plan,
+    compute_v6_apc_contrast_loss,
+    compute_v6_batch_loss,
+    is_unit_suspect_stability_row,
+    train_step_v6,
+)
+from presto.training.v6_release_gates import run_v6_mechanistic_audit, summarize_release_gates
+
+
+def _mini_v6(seed: int = 7) -> PrestoV6:
+    torch.manual_seed(seed)
+    return PrestoV6(
+        PrestoV6Config(
+            d_model=32,
+            n_layers=1,
+            n_heads=4,
+            d_ff=64,
+            dropout=0.0,
+            pocket_rank=8,
+            pocket_hidden=32,
+            apc_dim=16,
+        )
+    )
+
+
+def test_p4a_seqonly_imgt_alignment_matches_explicit_class_across_species() -> None:
+    alleles = ("HLA-A*02:01", "HLA-DRB1*01:01", "H2-Kb", "DLA-88*508:01", "BF2*21:01")
+    for al in alleles:
+        m = resolve_mhc(al)
+        assert m.mhc_class in ("I", "II")
+        assert imgt_groove_slot_indices_seqonly(m.groove1, m.groove2) == imgt_groove_slot_indices(
+            m.groove1, m.groove2, m.mhc_class
+        )
+        assert imgt_pan_class_aa_ids_seqonly(m.groove1, m.groove2) == imgt_pan_class_aa_ids(
+            m.groove1, m.groove2, m.mhc_class
+        )
+
+
+def test_p4a_presto_v6_strict_class_label_invariance() -> None:
+    model = _mini_v6().eval()
+    a02 = resolve_mhc("HLA-A*02:01")
+    dr1 = resolve_mhc("HLA-DRB1*01:01")
+    rows = [
+        Observation(
+            observation_id=f"{tag}:{lbl}",
+            endpoint="elution_observation",
+            source="test",
+            peptide=pep,
+            mhc=(replace(m, mhc_class=lbl),),
+            context=Context(),
+            split="validation",
+        )
+        for tag, m, pep in (("a02", a02, "NLVPMVATV"), ("dr1", dr1, "PKYVKQNTLKLAT"))
+        for lbl in ("I", "II", None)
+    ]
+    with torch.no_grad():
+        b = model.forward_batch(rows, compute_receptors=False)
+    surf = b["row_log_n_surface"]
+    phys = b["row_log_n_surface_physics"]
+    ms = b["q4"]["ms_observation"]
+    assert torch.allclose(surf[0], surf[1], atol=1e-6)
+    assert torch.allclose(surf[0], surf[2], atol=1e-6)
+    assert torch.allclose(surf[3], surf[4], atol=1e-6)
+    assert torch.allclose(surf[3], surf[5], atol=1e-6)
+    assert torch.allclose(phys[0], phys[2], atol=1e-6)
+    assert torch.allclose(ms[3], ms[5], atol=1e-6)
+
+
+def test_p2a_route_distinct_parallel_flux_trafficking_and_exogenous_zero() -> None:
+    model = _mini_v6().eval()
+    a02 = resolve_mhc("HLA-A*02:01")
+    row_wt = Observation(
+        observation_id="wt",
+        endpoint="elution_observation",
+        source="ms",
+        peptide="NLVPMVATV",
+        mhc=(a02,),
+        context=Context(source_n="ACDEFGH", source_c="IKLMNPQ", delivery="endogenous"),
+        split="validation",
+    )
+    row_tap_off = Observation(
+        observation_id="tap_off",
+        endpoint="elution_observation",
+        source="ms",
+        peptide="NLVPMVATV",
+        mhc=(a02,),
+        context=Context(
+            source_n="ACDEFGH",
+            source_c="IKLMNPQ",
+            delivery="endogenous",
+            processing_pathways={"tap_transport": ContextAssertion("absent")},
+        ),
+        split="validation",
+    )
+    row_exog = Observation(
+        observation_id="exog",
+        endpoint="elution_observation",
+        source="ms",
+        peptide="NLVPMVATV",
+        mhc=(a02,),
+        context=Context(source_n="ACDEFGH", source_c="IKLMNPQ", delivery="peptide"),
+        split="validation",
+    )
+    with torch.no_grad():
+        b = model.forward_batch([row_wt, row_tap_off, row_exog], compute_receptors=False)
+    r_j = b["q1"]["route_log_j_avail"]
+    assert r_j.shape == (3, 5)
+    # Distinct cytosolic vs endosomal fluxes on WT (not all identical!)
+    assert float(r_j[0].std().item()) > 1e-4
+    # TAP absence suppresses er_plc (route 0) while leaving tap_independent_er (route 1) untouched!
+    assert float(r_j[1, 0].item()) < float(r_j[0, 0].item()) - 0.5
+    assert torch.allclose(r_j[1, 1], r_j[0, 1], atol=1e-6)
+    # Exogenous delivery yields exact 0.0 parallel-flux log_j_supply!
+    assert torch.allclose(r_j[2], torch.zeros(5), atol=1e-7)
+    assert abs(float(b["q23_cands"]["log_j_supply"][2].item())) < 1e-6
+
+
+def test_p3_distinct_tcell_family_rankings_and_apc_isolation() -> None:
+    model = _mini_v6()
+    a02 = resolve_mhc("HLA-A*02:01")
+    opt = torch.optim.AdamW(model.parameters(), lr=2e-2)
+
+    # Train opposite labels on soluble_factor_release vs cytotoxicity for identical peptides!
+    peps = ("NLVPMVATV", "GILGFVFTL", "SLLQHLIGL", "YLQPRTFLL")
+    train_rows: list[Observation] = []
+    for idx, pep in enumerate(peps):
+        sol_y = 1.0 if idx < 2 else 0.0
+        cyt_y = 0.0 if idx < 2 else 1.0
+        train_rows.append(
+            Observation(
+                observation_id=f"sol:{idx}",
+                endpoint="tcell_response",
+                source="iedb",
+                peptide=pep,
+                mhc=(a02,),
+                tcell_track=TCellTrack("soluble_factor_release", "ifng_release", "elispot"),
+                context=Context(delivery="endogenous"),
+                value=sol_y,
+                unit="binary",
+                split="train",
+            )
+        )
+        train_rows.append(
+            Observation(
+                observation_id=f"cyt:{idx}",
+                endpoint="tcell_response",
+                source="iedb",
+                peptide=pep,
+                mhc=(a02,),
+                tcell_track=TCellTrack("cytotoxicity", "target_lysis", "chromium_release"),
+                context=Context(delivery="endogenous"),
+                value=cyt_y,
+                unit="binary",
+                split="train",
+            )
+        )
+    for _ in range(12):
+        train_step_v6(model, opt, train_rows)
+
+    model.eval()
+    eval_rows = [
+        Observation(
+            observation_id=f"ev:{i}",
+            endpoint="tcell_response",
+            source="val",
+            peptide=pep,
+            mhc=(a02,),
+            context=Context(delivery="endogenous"),
+            split="validation",
+        )
+        for i, pep in enumerate(peps)
+    ]
+    with torch.no_grad():
+        b = model.forward_batch(eval_rows, compute_receptors=False)
+    tv = b["q5_cands"]["tcell_values"]
+    sol_sc = tv["soluble_factor_release"]
+    cyt_sc = tv["cytotoxicity"]
+    # Non-constant difference proves distinct per-family rankings (Codex 4C fixed!)
+    diff = (sol_sc - sol_sc.mean()) - (cyt_sc - cyt_sc.mean())
+    assert float(diff.abs().max().item()) > 0.1
+
+    # Multimer and exogenous delivery remain strictly APC-free
+    row_mm_wt = Observation(
+        observation_id="mm_wt",
+        endpoint="tcell_response",
+        source="val",
+        peptide="NLVPMVATV",
+        mhc=(a02,),
+        tcell_track=TCellTrack("pmhc_multimer", "multimer_binding", "multimer"),
+        context=Context(delivery="endogenous"),
+        split="validation",
+    )
+    row_mm_ko = replace(
+        row_mm_wt,
+        observation_id="mm_ko",
+        context=Context(
+            delivery="endogenous",
+            source_n="WWWWWWWW",
+            components={"TAP1": Component("lost")},
+            cytokines={"IFNG": Exposure("present")},
+        ),
+    )
+    with torch.no_grad():
+        b_mm = model.forward_batch([row_mm_wt, row_mm_ko], compute_receptors=False)
+    assert torch.allclose(b_mm["primary_values"][0], b_mm["primary_values"][1], atol=1e-6)
+
+
+def test_p1a_stability_quarantine_celsius_scaling_and_q4_ip_detach() -> None:
+    a02 = resolve_mhc("HLA-A*02:01")
+    r_clean_pmid = Observation(
+        observation_id="hl_clean_1",
+        endpoint="half_life",
+        source="stab",
+        peptide="NLVPMVATV",
+        mhc=(a02,),
+        value=120.0,
+        unit="min",
+        provenance={"study_id": "pmid:27402703"},
+        split="train",
+    )
+    r_clean_bd = Observation(
+        observation_id="hl_clean_2",
+        endpoint="half_life",
+        source="stab",
+        peptide="GILGFVFTL",
+        mhc=(a02,),
+        value=180.0,
+        unit="min",
+        provenance={
+            "study_id": "bd:stability_half_life",
+            "assay_iri": "http://www.iedb.org/assay/2145671",
+        },
+        split="train",
+    )
+    r_suspect_ref = Observation(
+        observation_id="hl_sus_ref",
+        endpoint="half_life",
+        source="stab",
+        peptide="SLLQHLIGL",
+        mhc=(a02,),
+        value=0.8,
+        unit="min",
+        provenance={"study_id": "reference:http://www.iedb.org/reference/1014192"},
+        split="train",
+    )
+    r_suspect_iri = Observation(
+        observation_id="hl_sus_iri",
+        endpoint="half_life",
+        source="stab",
+        peptide="YLQPRTFLL",
+        mhc=(a02,),
+        value=0.4,
+        unit="min",
+        provenance={
+            "study_id": "bd:stability_half_life",
+            "assay_iri": "http://www.iedb.org/assay/1621823",
+        },
+        split="train",
+    )
+    assert not is_unit_suspect_stability_row(r_clean_pmid)
+    assert not is_unit_suspect_stability_row(r_clean_bd)
+    assert is_unit_suspect_stability_row(r_suspect_ref)
+    assert is_unit_suspect_stability_row(r_suspect_iri)
+
+    # Suspect-only batch has zero absolute regression weight (plan.stab_w == 0)
+    plan_sus = _build_batch_plan([r_suspect_ref])
+    assert plan_sus.stab_w == 0.0
+    assert "stability" not in plan_sus.active_core_fams
+
+    # Mixed 1 clean + 1 suspect must NEVER form a cross-cohort stability pair group!
+    plan_mix = _build_batch_plan([r_clean_pmid, r_suspect_iri])
+    assert plan_mix.stab_w == pytest.approx(1.0)
+    assert plan_mix.stab_pair_groups == 0
+
+    # Two suspect rows with >= 0.5 log10 difference CAN still form an isolated suspect rank group
+    r_suspect_hi = replace(r_suspect_iri, observation_id="hl_sus_hi", value=4.0)
+    plan_sus_pair = _build_batch_plan([r_suspect_iri, r_suspect_hi])
+    assert plan_sus_pair.stab_w == 0.0
+    assert plan_sus_pair.stab_pair_groups == 1
+
+    # Celsius td50 loss is normalized by 0.1 (no 50x explosion vs half_life!)
+    model = _mini_v6()
+    r_td50 = Observation(
+        observation_id="td50_1",
+        endpoint="td50",
+        source="stab",
+        peptide="NLVPMVATV",
+        mhc=(a02,),
+        value=55.0,
+        unit="C",
+        split="train",
+    )
+    loss_td50, _ = compute_v6_batch_loss(model, [r_td50])
+    assert float(loss_td50.item()) < 3.0
+
+    # Q4 IP-recovery detaches log10_hl so MS-only loss on ms_response does NOT hit koff_head
+    model.zero_grad(set_to_none=True)
+    b = model.forward_batch([r_clean_pmid], compute_receptors=False)
+    b["q4"]["ms_response"].sum().backward()
+    assert model.groove_physics.koff_head.weight.grad is None
+
+
+def test_p1b_shortcut_l2_microbatch_parity_and_v6_hard_negative_mining() -> None:
+    a02 = resolve_mhc("HLA-A*02:01")
+    dr1 = resolve_mhc("HLA-DRB1*01:01")
+    rows = [
+        Observation(
+            observation_id="pos1",
+            endpoint="elution_observation",
+            source="ms",
+            peptide="NLVPMVATV",
+            mhc=(a02,),
+            value=1.0,
+            unit="binary",
+            split="train",
+        ),
+        Observation(
+            observation_id="neg1",
+            endpoint="elution_observation",
+            source="ms",
+            peptide="ACDEFGHIK",
+            mhc=(a02,),
+            value=0.0,
+            unit="binary",
+            provenance={"parent_observation_id": "pos1"},
+            split="train",
+        ),
+        Observation(
+            observation_id="pos2",
+            endpoint="elution_observation",
+            source="ms",
+            peptide="PKYVKQNTLKLAT",
+            mhc=(dr1,),
+            value=1.0,
+            unit="binary",
+            split="train",
+        ),
+        Observation(
+            observation_id="neg2",
+            endpoint="elution_observation",
+            source="ms",
+            peptide="MNPQRSTVWYACD",
+            mhc=(dr1,),
+            value=0.0,
+            unit="binary",
+            provenance={"parent_observation_id": "pos2"},
+            split="train",
+        ),
+        Observation(
+            observation_id="hl1",
+            endpoint="half_life",
+            source="stab",
+            peptide="GILGFVFTL",
+            mhc=(a02,),
+            value=100.0,
+            unit="min",
+            split="train",
+        ),
+        Observation(
+            observation_id="hl_sus",
+            endpoint="half_life",
+            source="stab",
+            peptide="SLLQHLIGL",
+            mhc=(a02,),
+            value=0.5,
+            unit="min",
+            provenance={"assay_iri": "http://www.iedb.org/assay/1622000"},
+            split="train",
+        ),
+    ]
+
+    m1 = _mini_v6(seed=11)
+    m2 = _mini_v6(seed=11)
+    o1 = torch.optim.SGD(m1.parameters(), lr=1e-2)
+    o2 = torch.optim.SGD(m2.parameters(), lr=1e-2)
+    f1 = FAMOBalancer(prior_weights={"elution": 0.6, "stability": 0.4})
+    f2 = FAMOBalancer(prior_weights={"elution": 0.6, "stability": 0.4})
+
+    met1 = train_step_v6(
+        m1,
+        o1,
+        rows,
+        pres_residual_l2_weight=0.05,
+        ms_response_elution_l2_weight=0.05,
+        micro_batch_max_rows=0,
+        famo_balancer=f1,
+    )
+    met2 = train_step_v6(
+        m2,
+        o2,
+        rows,
+        pres_residual_l2_weight=0.05,
+        ms_response_elution_l2_weight=0.05,
+        micro_batch_max_rows=2,
+        famo_balancer=f2,
+    )
+    assert met2["micro_batches"] >= 2.0
+    assert met1["loss_total"] == pytest.approx(met2["loss_total"], rel=1e-4, abs=1e-5)
+    for (n1, p1), (_, p2) in zip(m1.named_parameters(), m2.named_parameters(), strict=True):
+        assert torch.allclose(p1, p2, atol=1e-5, rtol=1e-4), f"Microbatch drift on {n1}"
+        if p1.grad is not None or p2.grad is not None:
+            assert p1.grad is not None and p2.grad is not None
+            assert torch.allclose(p1.grad, p2.grad, atol=1e-5, rtol=1e-4), (
+                f"Microbatch grad drift on {n1}"
+            )
+
+    # Native PrestoV6 hard-negative mining via forward_batch
+    otf = OnTheFlyElutionDecoySampler(
+        proteins_by_id={
+            "P1": "MKTLLLTLVVVTIVCLDLGYT" + "ACDEFGHIKLMNPQRSTVWY" * 4,
+            "P2": "MNPQRSTVWYACDEFGHIKL" * 5,
+        },
+        k_uniform=2,
+        k_same_protein=0,
+        unified_lengths=(9, 13),
+        unified_parent_length_fraction=0.7,
+        hard_pool_size=6,
+        k_hard=2,
+        apply_to_all_elution_positives=True,
+    )
+    rng = random.Random(42)
+    groups = otf.sample_hard_candidates([rows[0], rows[2]], rng)
+    selected, stats = otf.select_hard_decoys(m1, groups, chunk_size=4)
+    assert len(selected) == 4
+    assert stats["hnm_selected_count"] == 4.0
+    assert stats["hnm_selected_mean"] >= stats["hnm_pool_mean"] - 1e-6
+
+
+def test_p2b_wave9_apc_contrast_loss_and_p4b_release_gates() -> None:
+    model = _mini_v6()
+    a02 = resolve_mhc("HLA-A*02:01")
+    dr1 = resolve_mhc("HLA-DRB1*01:01")
+
+    contrast_rows = [
+        Observation(
+            observation_id="shapiro:b2m:1",
+            endpoint="elution_observation",
+            source="hitlist_quant_apc_v2",
+            peptide="NLVPMVATV",
+            mhc=(a02,),
+            context=Context(
+                delivery="endogenous",
+                components={"B2M": Component("lost")},
+            ),
+            value=1.0,
+            unit="binary",
+            provenance={
+                QUANT_CONTRAST_KEY: {
+                    "dataset_id": "shapiro_2025_hap1",
+                    "plex_id": "shapiro:b2m",
+                    "calibration_mode": "dia_lfq_relative",
+                    "fc_censor_status": "left_censored_loss",
+                    "target_log2_fc": -3.5,
+                    "weight": 0.75,
+                    "control_components": {"B2M": "intact"},
+                }
+            },
+            split="train",
+        ),
+        Observation(
+            observation_id="mapp:epox:1",
+            endpoint="elution_observation",
+            source="hitlist_quant_apc_v2",
+            peptide="GILGFVFTL",
+            mhc=(),
+            context=Context(
+                delivery="endogenous",
+                interventions={"epoxomicin": ContextAssertion("present")},
+            ),
+            value=1.0,
+            unit="binary",
+            provenance={
+                QUANT_CONTRAST_KEY: {
+                    "dataset_id": "wolf_levy_2018_mapp_epoxomicin",
+                    "plex_id": "mapp:epox",
+                    "calibration_mode": "mapp_proteasome_relative",
+                    "fc_censor_status": "exact",
+                    "target_log2_fc": -1.8,
+                    "weight": 1.0,
+                    "control_interventions": {"epoxomicin": "absent"},
+                }
+            },
+            split="train",
+        ),
+    ]
+    c_loss, c_met = compute_v6_apc_contrast_loss(model, contrast_rows)
+    assert c_loss is not None and torch.isfinite(c_loss)
+    assert c_met["apc_contrast_pairs"] == 2.0
+    model.zero_grad(set_to_none=True)
+    c_loss.backward()
+    assert model.processing_flux.apc_route_head.weight.grad is not None
+    assert float(model.processing_flux.apc_route_head.weight.grad.abs().sum().item()) > 0.0
+
+    # Verify Hitlist APC alias normalization produces non-zero apc_state (no silent drops!)
+    alias_rows = [
+        Observation(
+            observation_id="alias:hlado",
+            endpoint="elution_observation",
+            source="test",
+            peptide="PKYVKQNTLKLAT",
+            mhc=(dr1,),
+            context=Context(
+                components={"HLA-DO": Component("lost")},
+                cytokines={"TNF": Exposure("present")},
+                interventions={
+                    "drug:palbociclib": ContextAssertion("present"),
+                    "transfection:ERAP2": ContextAssertion("present"),
+                    "knockdown:TAPBPR": ContextAssertion("present"),
+                },
+                cell_type="melanoma",
+            ),
+            split="validation",
+        )
+    ]
+    with torch.no_grad():
+        b_al = model.forward_batch(alias_rows, compute_receptors=False)
+    assert float(b_al["q1"]["apc_state"].abs().sum().item()) > 0.0
+
+    # Gate 1-4 audit suite
+    audit = run_v6_mechanistic_audit(model, mhc_cls1=a02, mhc_cls2=dr1)
+    assert audit["seqonly_class_invariance_pass"] is True
+    assert audit["seqonly_class_invariance_max_diff"] < 1e-6
+    assert "dPres_I_B2M_KO" in audit["ko_counterfactual_probes"]
+    assert "dPres_I_TAP1_KO_teipp" in audit["ko_counterfactual_probes"]
+
+    gates = summarize_release_gates(
+        {
+            "hl_clean74_rho": 0.35,
+            "ppv_1to99_I_pres": 0.50,
+            "ppv_1to99_I_physics": 0.48,
+            "ppv_1to99_I_ms": 0.51,
+            "ppv_1to99_II_pres": 0.38,
+            "ppv_1to99_II_physics": 0.35,
+            "ppv_1to99_II_ms": 0.39,
+            "mechanistic_audit": audit,
+        },
+        val_history=[{"hl_clean74_rho": 0.34}],
+    )
+    assert gates["gate1_training_consistency"]["status"] == "PASS"
+    assert gates["gate2_joint_predictive"]["hl_non_degrading"] is True
+    assert gates["gate2_joint_predictive"]["ms_bias_bounded"] is True
+    assert gates["gate4_mechanistic_interpretability"]["seqonly_class_invariance_pass"] is True
+    assert gates["gate4_mechanistic_interpretability"]["shortcut_delta_I"] == pytest.approx(0.02)
