@@ -5,7 +5,7 @@
   "backend": "colab",
   "requested_gpu": "L4",
   "observed_gpu": "NVIDIA L4 (22.03 GB)",
-  "run_name": "V6_v4_codex_wave9b",
+  "run_name": "V6_v4b_codex_smooth_thymic",
   "size_preset": "M_5.3M",
   "steps": 6000,
   "batch_size": 256,
@@ -13,7 +13,8 @@
   "warmup_steps": 300,
   "eval_every_steps": 1000,
   "seed": 42,
-  "outputs_dir": "modal_runs/2026-12-12_presto-v6_colab_L4_v4_wave9b_M",
+  "use_thymic_tolerance": true,
+  "outputs_dir": "modal_runs/2026-12-12_presto-v6_colab_L4_v4b_smooth_thymic_M",
   "corpus_mode": "hitlist281_plus_bulk4enz_plus_quantapc2109_plus_wave9b_q1",
   "test_accessed": false,
   "key_controls": {
@@ -27,9 +28,13 @@
     "hnm_k_hard_schedule": "0->2 (pool=16, start=0.25, w=0.75)",
     "pres_residual_l2_weight": 0.02,
     "ms_response_elution_l2_weight": 0.02,
-    "apc_contrast_weight": 0.15,
+    "apc_contrast_weight": 0.30,
+    "apc_contrast_pairs_per_step": 32,
+    "smooth_zero_at_wt_bilinear_apc_chaperone": true,
+    "seqonly_groove_geometry_5route_prior": true,
     "seqonly_imgt_alignment": true,
     "parallel_flux_5route_trafficking": true,
-    "distinct_tcell_family_heads": true
+    "distinct_tcell_family_heads": true,
+    "q5_human_thymic_tolerance": true
   }
 }
