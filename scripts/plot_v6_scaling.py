@@ -42,12 +42,12 @@ import numpy as np
 EXTERNAL_SOTA: dict[str, tuple[str, float]] = {
     "ppv_1to99_I_ms": ("Class I MS 1:99\n(% NMP4.2 EL)", 0.5162),
     "ppv_1to999_I_ms": ("Class I MS 1:999\n(% MHCf2.3 Pres)", 0.2321),
-    "ppv_1to99_II_ms": ("Class II MS 1:99\n(% NMPII4.3 EL)", 0.4331),
-    "ppv_1to999_II_ms": ("Class II MS 1:999\n(% NMPII4.3 EL)", 0.1497),
+    "ppv_1to99_II_ms": ("Class II MS 1:99\n(% NMPII4.3 EL)", 0.4333),
+    "ppv_1to999_II_ms": ("Class II MS 1:999\n(% NMPII4.3 EL)", 0.2417),
     "ic50_i": ("Exact IC50 I\n(% MHCf2.3 Aff)", 0.7794),
-    "ic50_ii": ("Exact IC50 II\n(% NMPII4.3 BA)", 0.7702),
-    "hl_clean74_rho": ("Clean HL74\n(% NetMHCstabpan)", 0.3424),
-    "cd8_auc": ("CD8+ T-cell\n(% External SoTA)", 0.6540),
+    "ic50_ii": ("Exact IC50 II\n(% NMPII4.3 BA)", 0.7705),
+    "hl_clean74_rho": ("Clean HL74\n(% NetMHCstabpan)", 0.3423),
+    "cd8_auc": ("CD8+ T-cell\n(% MHCf2.3 / Ext)", 0.6508),
 }
 
 # Additional external + legacy Presto reference lines (raw -> % of EXTERNAL_SOTA)
@@ -64,13 +64,13 @@ EXTRA_REFERENCES: dict[str, list[tuple[str, float, str]]] = {
         ("Presto v5.2 (W5C)", 0.2341, "#c62828"),
     ],
     "ppv_1to99_II_ms": [
-        ("NetMHCIIpan 4.3 EL", 0.4331, "#2e7d32"),
+        ("NetMHCIIpan 4.3 EL", 0.4333, "#2e7d32"),
         ("NetMHCIIpan 4.3 BA", 0.2890, "#757575"),
         ("Presto v5.1 (W3C)", 0.4167, "#c62828"),
     ],
     "ppv_1to999_II_ms": [
-        ("NetMHCIIpan 4.3 EL", 0.1497, "#2e7d32"),
-        ("Presto v5.1 (W5B)", 0.1548, "#c62828"),
+        ("NetMHCIIpan 4.3 EL", 0.2417, "#2e7d32"),
+        ("Presto v5.1 (W5B)", 0.2500, "#c62828"),
     ],
     "ic50_i": [
         ("MHCflurry 2.3 Aff", 0.7794, "#1565c0"),
@@ -82,11 +82,11 @@ EXTRA_REFERENCES: dict[str, list[tuple[str, float, str]]] = {
         ("Presto v5.1 (W6A)", 0.5916, "#c62828"),
     ],
     "hl_clean74_rho": [
-        ("NetMHCstabpan 1.0", 0.3424, "#2e7d32"),
+        ("NetMHCstabpan 1.0", 0.3423, "#2e7d32"),
         ("Presto v5.1 (W5C)", 0.3770, "#c62828"),
     ],
     "cd8_auc": [
-        ("External SoTA", 0.6540, "#2e7d32"),
+        ("MHCflurry 2.3 / Ext", 0.6508, "#2e7d32"),
         ("Presto v5.1 (W5B)", 0.6546, "#c62828"),
     ],
 }
@@ -416,7 +416,7 @@ def render_convergence_and_pres_vs_ms_figure(records: list[dict[str, Any]], out_
 
     conv_specs = [
         ("ppv_1to99_I_ms", "Class I MS 1:99 (% NMP4.2 EL)", 0.5162),
-        ("ppv_1to99_II_ms", "Class II MS 1:99 (% NMPII4.3 EL)", 0.4331),
+        ("ppv_1to99_II_ms", "Class II MS 1:99 (% NMPII4.3 EL)", 0.4333),
         ("ic50_i", "Exact IC50 I (% MHCf2.3 Aff)", 0.7794),
     ]
     for col, (m_key, title, denom) in enumerate(conv_specs):
@@ -454,7 +454,7 @@ def render_convergence_and_pres_vs_ms_figure(records: list[dict[str, Any]], out_
     ms_pairs = [
         ("ppv_1to99_I_pres", "ppv_1to99_I_ms", "Class I 1:99 (Pres vs. MS_Obs)", 0.5162),
         ("ppv_1to999_I_pres", "ppv_1to999_I_ms", "Class I 1:999 (Pres vs. MS_Obs)", 0.2321),
-        ("ppv_1to99_II_pres", "ppv_1to99_II_ms", "Class II 1:99 (Pres vs. MS_Obs)", 0.4331),
+        ("ppv_1to99_II_pres", "ppv_1to99_II_ms", "Class II 1:99 (Pres vs. MS_Obs)", 0.4333),
     ]
     x_pos = np.arange(len(sizes))
     w = 0.36
@@ -778,7 +778,7 @@ def render_codex_gates_figure(
                 linewidth=2.0,
                 label=str(by_run[rid][-1].get("run_name") or rid)[:24],
             )
-    ax_b.axhline(0.3424, color="#2e7d32", linestyle="--", linewidth=1.4, label="NetMHCstabpan 1.0")
+    ax_b.axhline(0.3423, color="#2e7d32", linestyle="--", linewidth=1.4, label="NetMHCstabpan 1.0")
     ax_b.set_xlabel("Training Step")
     ax_b.set_ylabel("Clean HL74 Spearman ρ")
     ax_b.set_title("Gate 2: Clean HL74 Stability Non-Degradation", fontsize=10.5, fontweight="bold")
