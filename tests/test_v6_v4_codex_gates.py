@@ -45,7 +45,12 @@ from presto.training.train_v6 import (
     is_unit_suspect_stability_row,
     train_step_v6,
 )
-from presto.training.v6_release_gates import run_v6_mechanistic_audit, summarize_release_gates
+from presto.training.v6_release_gates import (
+    evaluate_cross_species_suite,
+    evaluate_q1_direct_cleavage,
+    run_v6_mechanistic_audit,
+    summarize_release_gates,
+)
 
 
 def _mini_v6(seed: int = 7) -> PrestoV6:
@@ -582,3 +587,79 @@ def test_p2b_wave9_apc_contrast_loss_and_p4b_release_gates() -> None:
     assert gates["gate2_joint_predictive"]["ms_bias_bounded"] is True
     assert gates["gate4_mechanistic_interpretability"]["seqonly_class_invariance_pass"] is True
     assert gates["gate4_mechanistic_interpretability"]["shortcut_delta_I"] == pytest.approx(0.02)
+
+    # Cathepsin digest routes to endo_cleavage; proteasome routes to log_j_avail
+    q1_rows = [
+        Observation(
+            observation_id="q1_prot_pos",
+            endpoint="digest_observation",
+            source="invitrospi_2023_proteasome",
+            peptide="NLVPMVATV",
+            mhc=(),
+            context=Context(source_n="ACDEF", source_c="GHIKL", enzyme="proteasome_20s"),
+            value=1.0,
+            unit="binary",
+            split="validation",
+        ),
+        Observation(
+            observation_id="q1_prot_neg",
+            endpoint="digest_observation",
+            source="invitrospi_2023_proteasome",
+            peptide="MNPQRSTVW",
+            mhc=(),
+            context=Context(source_n="ACDEF", source_c="GHIKL", enzyme="proteasome_20s"),
+            value=0.0,
+            unit="binary",
+            split="validation",
+        ),
+        Observation(
+            observation_id="q1_cat_pos",
+            endpoint="digest_observation",
+            source="merops_2022_endolysosomal_proteases",
+            peptide="PKYVKQNTL",
+            mhc=(),
+            context=Context(source_n="ACDEF", source_c="GHIKL", enzyme="cathepsin_s"),
+            value=1.0,
+            unit="binary",
+            split="validation",
+        ),
+    ]
+    with torch.no_grad():
+        bq1 = model.forward_batch(q1_rows, compute_receptors=False)
+    assert torch.allclose(bq1["primary_values"][0], bq1["q1"]["log_j_avail"][0], atol=1e-6)
+    assert torch.allclose(bq1["primary_values"][2], bq1["q1"]["endo_cleavage"][2], atol=1e-6)
+    q1_eval = evaluate_q1_direct_cleavage(model, q1_rows[:2])
+    assert "invitrospi_2023_proteasome__proteasome_20s" in q1_eval
+    assert q1_eval["invitrospi_2023_proteasome__proteasome_20s"]["auroc"] is not None
+
+    # Cross-species suite evaluation
+    xsp_rows = [
+        Observation(
+            observation_id="xsp_pos",
+            endpoint="elution_observation",
+            source="cross_species_val:chicken_clsII_BLB_02_01",
+            peptide="PKYVKQNTLKLAT",
+            mhc=(dr1,),
+            context=Context(delivery="endogenous"),
+            value=1.0,
+            unit="binary",
+            provenance={"cohort": "chicken_clsII_BLB_02_01", "species": "Gallus gallus"},
+            split="validation",
+        ),
+        Observation(
+            observation_id="xsp_neg",
+            endpoint="elution_observation",
+            source="cross_species_val:chicken_clsII_BLB_02_01",
+            peptide="ACDEFGHIKLMNP",
+            mhc=(dr1,),
+            context=Context(delivery="endogenous"),
+            value=0.0,
+            unit="binary",
+            provenance={"cohort": "chicken_clsII_BLB_02_01", "species": "Gallus gallus"},
+            split="validation",
+        ),
+    ]
+    xsp_eval = evaluate_cross_species_suite(model, xsp_rows)
+    assert "chicken_clsII_BLB_02_01" in xsp_eval
+    assert xsp_eval["chicken_clsII_BLB_02_01"]["auroc_pres"] is not None
+    assert xsp_eval["chicken_clsII_BLB_02_01"]["ppv_physics"] is not None

@@ -26,7 +26,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 from scipy.stats import spearmanr
-from sklearn.metrics import roc_auc_score
+from sklearn.metrics import average_precision_score, roc_auc_score
 import torch
 
 from ..data.modular import Component, Context, Exposure, MHCInput, Observation
@@ -276,6 +276,124 @@ def run_v6_mechanistic_audit(
         model.train(was_training)
 
 
+def _safe_auroc(y: np.ndarray, s: np.ndarray) -> float | None:
+    if len(y) < 2 or len(set(y.tolist())) < 2:
+        return None
+    return round(float(roc_auc_score(y, s)), 4)
+
+
+def _safe_auprc(y: np.ndarray, s: np.ndarray) -> float | None:
+    if len(y) < 2 or len(set(y.tolist())) < 2:
+        return None
+    return round(float(average_precision_score(y, s)), 4)
+
+
+@torch.no_grad()
+def evaluate_q1_direct_cleavage(
+    model: Any,
+    rows: Sequence[Observation],
+    *,
+    chunk_size: int = 256,
+) -> dict[str, dict[str, Any]]:
+    """Evaluate strictly out-of-protein Q1 direct-cleavage & TAP transport validation rows."""
+    valid = [r for r in rows if r.value is not None and len(r.peptide) >= 5]
+    if not valid:
+        return {}
+    was_training = model.training
+    model.eval()
+    try:
+        preds: list[np.ndarray] = []
+        for i in range(0, len(valid), chunk_size):
+            sub = valid[i : i + chunk_size]
+            b = model.forward_batch(sub, compute_receptors=False)
+            preds.append(b["primary_values"].float().cpu().numpy())
+        scores = np.concatenate(preds)
+    finally:
+        model.train(was_training)
+
+    by_group: dict[str, list[tuple[int, float]]] = {}
+    for row, sc in zip(valid, scores, strict=True):
+        enz = str(row.context.enzyme or "none").lower()
+        key = f"{row.source}__{enz}"
+        by_group.setdefault(key, []).append((int(round(float(row.value or 0.0))), float(sc)))
+
+    out: dict[str, dict[str, Any]] = {}
+    for key, pts in sorted(by_group.items()):
+        y = np.array([p[0] for p in pts], dtype=int)
+        s = np.array([p[1] for p in pts], dtype=np.float64)
+        out[key] = {
+            "n": int(len(y)),
+            "n_pos": int(y.sum()),
+            "auroc": _safe_auroc(y, s),
+            "auprc": _safe_auprc(y, s),
+        }
+    return out
+
+
+@torch.no_grad()
+def evaluate_cross_species_suite(
+    model: Any,
+    rows: Sequence[Observation],
+    *,
+    chunk_size: int = 256,
+) -> dict[str, dict[str, Any]]:
+    """Evaluate held-out unseen-peptide non-human vertebrate cohorts (Gate 3 out-of-species)."""
+    valid = [r for r in rows if r.value is not None and r.mhc and len(r.peptide) >= 5]
+    if not valid:
+        return {}
+    was_training = model.training
+    model.eval()
+    try:
+        pres_l, phys_l, ms_l = [], [], []
+        for i in range(0, len(valid), chunk_size):
+            sub = valid[i : i + chunk_size]
+            b = model.forward_batch(sub, compute_receptors=False)
+            surf = b["row_log_n_surface"].float().cpu().numpy()
+            phys = b.get("row_log_n_surface_physics", b["row_log_n_surface"]).float().cpu().numpy()
+            ms = b["q4"]["ms_observation"].float().cpu().numpy()
+            pres_l.append(surf)
+            phys_l.append(phys)
+            ms_l.append(ms)
+        s_pres = np.concatenate(pres_l)
+        s_phys = np.concatenate(phys_l)
+        s_ms = np.concatenate(ms_l)
+    finally:
+        model.train(was_training)
+
+    by_cohort: dict[str, list[int]] = {}
+    for idx, row in enumerate(valid):
+        prov = row.provenance or {}
+        cname = str(prov.get("cohort") or row.source)
+        by_cohort.setdefault(cname, []).append(idx)
+
+    out: dict[str, dict[str, Any]] = {}
+    for cname, idxs in sorted(by_cohort.items()):
+        ii = np.array(idxs, dtype=int)
+        y = np.array([int(round(float(valid[i].value or 0.0))) for i in idxs], dtype=int)
+        n_pos = int(y.sum())
+        if n_pos <= 0 or n_pos == len(y):
+            continue
+
+        def _ppv(sc: np.ndarray, labels: np.ndarray = y, k: int = n_pos) -> float:
+            top = np.argsort(-sc)[:k]
+            return round(float(labels[top].mean()), 4)
+
+        sp = str((valid[idxs[0]].provenance or {}).get("species") or "unknown")
+        out[cname] = {
+            "species": sp,
+            "n": int(len(y)),
+            "n_pos": n_pos,
+            "auroc_pres": _safe_auroc(y, s_pres[ii]),
+            "auroc_physics": _safe_auroc(y, s_phys[ii]),
+            "auroc_ms": _safe_auroc(y, s_ms[ii]),
+            "auprc_pres": _safe_auprc(y, s_pres[ii]),
+            "ppv_pres": _ppv(s_pres[ii]),
+            "ppv_physics": _ppv(s_phys[ii]),
+            "ppv_ms": _ppv(s_ms[ii]),
+        }
+    return out
+
+
 def summarize_release_gates(
     val_record: Mapping[str, Any],
     *,
@@ -337,6 +455,8 @@ def summarize_release_gates(
         "gate3_generalization": {
             "per_allele_ppv_1to99_I": val_record.get("ppv_1to99_I_per_allele"),
             "per_allele_ppv_1to99_II": val_record.get("ppv_1to99_II_per_allele"),
+            "cross_species_val": val_record.get("cross_species_val"),
+            "q1_direct_cleavage_val": val_record.get("q1_direct_cleavage_val"),
             "tcell_functional_separation": mech.get("tcell_functional_separation"),
             "holdout_coverage": (corpus_manifest or {}).get("holdout_coverage"),
         },

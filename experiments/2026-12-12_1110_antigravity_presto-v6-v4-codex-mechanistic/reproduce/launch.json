@@ -3,7 +3,8 @@
   "agent": "antigravity_gemini4_neon",
   "branch": "feat/v6-unified-causal-presto",
   "backend": "colab",
-  "requested_gpu": "A100",
+  "requested_gpu": "L4",
+  "observed_gpu": "NVIDIA L4 (22.03 GB)",
   "run_name": "V6_v4_codex_mechanistic",
   "size_preset": "M_5.3M",
   "steps": 6000,
@@ -12,7 +13,7 @@
   "warmup_steps": 300,
   "eval_every_steps": 1000,
   "seed": 42,
-  "outputs_dir": "modal_runs/2026-12-12_presto-v6_colab_A100_v4_M",
+  "outputs_dir": "modal_runs/2026-12-12_presto-v6_colab_L4_v4_M",
   "corpus_mode": "hitlist281_plus_bulk4enz_plus_quantapc2109",
   "test_accessed": false,
   "key_controls": {

@@ -1776,7 +1776,11 @@ class PrestoV6(nn.Module):
             bc_q0 = row_best_q0_cand[r_i]
             if bc_q0 < 0:
                 if ep == "digest_observation":
-                    prim_list.append(q1["log_j_avail"][r_i])
+                    enz_l = str(row.context.enzyme or "").lower()
+                    if enz_l.startswith("cathepsin"):
+                        prim_list.append(q1["endo_cleavage"][r_i])
+                    else:
+                        prim_list.append(q1["log_j_avail"][r_i])
                 elif ep in (
                     "proteasome_observation",
                     "bulk_observation",

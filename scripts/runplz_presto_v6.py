@@ -30,11 +30,12 @@ from typing import Any, Mapping, Sequence
 from runplz import App, ColabConfig, Image, ModalConfig
 
 EXP_NAME = "2026-12-12_presto-v6-unified-causal-dag"
-CORPUS_MODE = "hitlist281_plus_bulk4enz_plus_quantapc2109"
+CORPUS_MODE = "hitlist281_plus_bulk4enz_plus_quantapc2109_plus_wave9b_q1"
 VOLUME_NAME = os.environ.get("PRESTO_MODAL_VOLUME", "presto-checkpoints")
 CORPUS_VOL_DIR = "2026-12-06_full-hitlist281-maxdata-parquet"
 KONFIXED_VOL_DIR = "2026-12-07_hitlist281-konfixed-binding"
 QUANT_APC_V2_VOL_DIR = "2026-12-10_hitlist2109-quant-and-mech"
+WAVE9B_VOL_DIR = "2026-12-12_wave9b-q1-cleavage-and-species"
 VAL_PARQUET_VOL_DIR = "2026-12-10_canonical-val-parquet"
 PPV_EXP_NAME = "2026-12-02_1010_antigravity_v44-ppv-percentile-rank-ms-benchmark"
 
@@ -366,6 +367,8 @@ def evaluate_v6_suites(
     step_num: int,
     include_999: bool = False,
     chunk_size: int = 256,
+    q1_proc_val: Sequence[Any] = (),
+    cross_species_val: Sequence[Any] = (),
     val_history: Sequence[Mapping[str, Any]] = (),
     corpus_manifest: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -383,6 +386,8 @@ def evaluate_v6_suites(
         compute_isolated_tcell_metrics,
     )
     from presto.training.v6_release_gates import (
+        evaluate_cross_species_suite,
+        evaluate_q1_direct_cleavage,
         run_v6_mechanistic_audit,
         summarize_release_gates,
     )
@@ -655,7 +660,17 @@ def evaluate_v6_suites(
                 )
                 gg_audit[al] = {k: round(float(v.item()), 4) for k, v in gp.items()}
 
-    # 6. Codex Gate 3 & Gate 4 mechanistic interpretability audit
+    # 6. Codex Gate 3 (out-of-protein Q1 & cross-species) + Gate 4 mechanistic audit
+    q1_cleave_val = (
+        evaluate_q1_direct_cleavage(model, q1_proc_val, chunk_size=chunk_size)
+        if q1_proc_val
+        else {}
+    )
+    xsp_val = (
+        evaluate_cross_species_suite(model, cross_species_val, chunk_size=chunk_size)
+        if cross_species_val
+        else {}
+    )
     mech_audit: dict[str, Any] = {}
     if hasattr(model, "groove_physics") and hasattr(model, "forward_batch"):
         c1_al = next(iter(ppv_suite["class_I_alleles"]), None)
@@ -696,6 +711,8 @@ def evaluate_v6_suites(
         "isolated_binding": iso_bind,
         "isolated_half_life": iso_hl,
         "isolated_tcell": iso_tc,
+        "q1_direct_cleavage_val": q1_cleave_val,
+        "cross_species_val": xsp_val,
         "groove_geometry": gg_audit,
         "mechanistic_audit": mech_audit,
     }
@@ -979,6 +996,8 @@ def run_presto_v6(
         ("bulk", f"{QUANT_APC_V2_VOL_DIR}/bulk_proteomics_4enzyme_v1.parquet", None),
         ("quant_apc", f"{QUANT_APC_V2_VOL_DIR}/quantitative_apc_contrasts_v2.parquet", None),
         ("mech_proc", f"{QUANT_APC_V2_VOL_DIR}/mechanistic_processing_v1.parquet", None),
+        ("q1_cleave", f"{WAVE9B_VOL_DIR}/wave9b_q1_direct_cleavage_v1.parquet", None),
+        ("xsp_val", f"{WAVE9B_VOL_DIR}/wave9b_cross_species_val_v1.parquet", None),
         ("allele_cat", f"{PPV_EXP_NAME}/inputs/allele_catalog.json", None),
         ("ppv_suite", f"{PPV_EXP_NAME}/inputs/part_b_proteome_decoy_suite.json.gz", None),
         ("aff_val", f"{VAL_PARQUET_VOL_DIR}/affinity-validation.parquet", None),
@@ -1064,6 +1083,10 @@ def run_presto_v6(
     quant_apc_rows = _load_pool("quant_apc", paths["quant_apc"], max_rows=150_000)
     mech_proc_rows = _load_pool("mech_proc", paths["mech_proc"])
     apc_contrast_pool = quant_apc_rows + mech_proc_rows
+    q1_all = read_observations_parquet(paths["q1_cleave"])
+    q1_proc_train = [r for r in q1_all if r.split == "train" and len(r.peptide) >= 5]
+    q1_proc_val = [r for r in q1_all if r.split == "validation" and len(r.peptide) >= 5]
+    xsp_val_rows = read_observations_parquet(paths["xsp_val"])
 
     stab_all = [
         r for r in (bind_i + bind_ii) if r.endpoint in ("half_life", "koff", "kon", "tm", "td50")
@@ -1078,7 +1101,8 @@ def run_presto_v6(
         f"aff_I={len(aff_i):,} aff_II={len(aff_ii):,} "
         f"stab_clean={len(stab_rows):,} (quarantined_1014192_194={n_stab_quarantined:,}) "
         f"tc_I={len(tcell_i):,} tc_II={len(tcell_ii):,} "
-        f"bulk={len(bulk_rows):,} apc_contrasts={len(apc_contrast_pool):,}",
+        f"bulk={len(bulk_rows):,} apc_contrasts={len(apc_contrast_pool):,} "
+        f"q1_proc={len(q1_proc_train):,}/{len(q1_proc_val):,} xsp_val={len(xsp_val_rows):,}",
         flush=True,
     )
 
@@ -1094,9 +1118,11 @@ def run_presto_v6(
             ),
             "mechanistic_processing_v1": f"staged_and_supervised ({len(mech_proc_rows):,} rows)",
             "bulk_proteomics_4enzyme_v1": f"staged_and_supervised ({len(bulk_rows):,} rows)",
+            "wave9b_q1_direct_cleavage_v1": (
+                f"staged_and_supervised (train={len(q1_proc_train):,}, val={len(q1_proc_val):,})"
+            ),
+            "wave9b_cross_species_val_v1": f"evaluated ({len(xsp_val_rows):,} rows)",
             "proteometools_ms1": "pending_upstream_staging",
-            "soh2024_digestion": "pending_upstream_staging",
-            "canine_ligands": "pending_upstream_staging",
         },
         "holdout_coverage": {
             "part_b_proteome_decoy_ppv": "evaluated (Pres + Pure-Physics + MS_Obs + per-allele)",
@@ -1104,8 +1130,8 @@ def run_presto_v6(
             "purified_half_life_clean74": "evaluated",
             "tcell_validation_isolated": "evaluated (4 distinct assay-family heads)",
             "mechanistic_ko_and_cys_audit": "evaluated",
-            "out_of_protein_holdout": "not_implemented",
-            "out_of_species_holdout": "not_implemented",
+            "out_of_protein_holdout": "evaluated (Q1 direct proteasome/TAP cleavage)",
+            "out_of_species_holdout": "evaluated (avian BLB, bovine BoLA, porcine SLA unseen)",
             "out_of_lab_holdout": "not_implemented",
         },
     }
@@ -1226,8 +1252,18 @@ def run_presto_v6(
         n_stab = max(1, int(round(batch_size * 0.08)))
         n_tc_i = max(1, int(round(batch_size * 0.07)))
         n_tc_ii = max(1, int(round(batch_size * 0.07)))
+        n_proc = max(1, int(round(batch_size * 0.05))) if q1_proc_train else 0
         n_bulk = max(
-            1, batch_size - n_elut_i - n_elut_ii - n_aff_i - n_aff_ii - n_stab - n_tc_i - n_tc_ii
+            1,
+            batch_size
+            - n_elut_i
+            - n_elut_ii
+            - n_aff_i
+            - n_aff_ii
+            - n_stab
+            - n_tc_i
+            - n_tc_ii
+            - n_proc,
         )
         raw_batch = (
             rng.sample(elut_i, min(n_elut_i, len(elut_i)))
@@ -1237,6 +1273,7 @@ def run_presto_v6(
             + rng.sample(stab_rows, min(n_stab, len(stab_rows)))
             + rng.sample(tcell_i, min(n_tc_i, len(tcell_i)))
             + rng.sample(tcell_ii, min(n_tc_ii, len(tcell_ii)))
+            + (rng.sample(q1_proc_train, min(n_proc, len(q1_proc_train))) if n_proc > 0 else [])
             + rng.sample(bulk_rows, min(n_bulk, len(bulk_rows)))
         )
         batch = otf.augment_batch(raw_batch, rng, step=step, total_steps=steps)
@@ -1318,6 +1355,8 @@ def run_presto_v6(
                 allele_cat=allele_cat,
                 step_num=step,
                 include_999=(step % 2000 == 0 or step == steps),
+                q1_proc_val=q1_proc_val,
+                cross_species_val=xsp_val_rows,
                 val_history=val_hist,
                 corpus_manifest=corpus_manifest,
             )
