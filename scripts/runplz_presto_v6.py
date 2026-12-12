@@ -289,6 +289,11 @@ def run_presto_v6(
     )
     from presto.models.presto_v6 import PrestoV6, PrestoV6Config
     from presto.training.famo import FAMOBalancer
+    from presto.training.isolated_assay_eval import (
+        compute_isolated_affinity_metrics,
+        compute_isolated_half_life_metrics,
+        compute_isolated_tcell_metrics,
+    )
     from presto.training.on_the_fly_decoys import OnTheFlyElutionDecoySampler
     from presto.training.train_v6 import train_step_v6
 
@@ -552,57 +557,73 @@ def run_presto_v6(
                 "fn": np.concatenate(fn_l) if fn_l else np.array([]),
             }
 
-        # 1. Exact IC50 I & II Spearman
-        ic_i = [
-            r
-            for r in aff_val
+        # 1. Exact + isolated binding assay metrics (radioactivity vs. fluorescence, IC50 I/II)
+        aff_valid = [r for r in aff_val if r.mhc and len(r.peptide) >= 5]
+        s_aff_all = _score_batches(aff_valid)["ic50"] if aff_valid else np.array([])
+        iso_bind = compute_isolated_affinity_metrics(aff_valid, s_aff_all) if aff_valid else {}
+        ic_i_idx = [
+            i
+            for i, r in enumerate(aff_valid)
             if r.endpoint == "ic50"
             and r.qualifier == "="
             and r.value is not None
-            and r.mhc
             and r.mhc[0].mhc_class == "I"
-            and len(r.peptide) >= 5
         ]
-        ic_ii = [
-            r
-            for r in aff_val
+        ic_ii_idx = [
+            i
+            for i, r in enumerate(aff_valid)
             if r.endpoint == "ic50"
             and r.qualifier == "="
             and r.value is not None
-            and r.mhc
             and r.mhc[0].mhc_class == "II"
-            and len(r.peptide) >= 5
         ]
-        s_i = _score_batches(ic_i)["ic50"]
-        s_ii = _score_batches(ic_ii)["ic50"]
         ic50_i_sp = (
             float(
                 spearmanr(
-                    [math.log10(max(float(r.value or 0.0), 1e-6)) for r in ic_i],
-                    s_i,
+                    [math.log10(max(float(aff_valid[i].value or 0.0), 1e-6)) for i in ic_i_idx],
+                    s_aff_all[ic_i_idx],
                 ).statistic
             )
-            if ic_i
+            if ic_i_idx
             else 0.0
         )
         ic50_ii_sp = (
             float(
                 spearmanr(
-                    [math.log10(max(float(r.value or 0.0), 1e-6)) for r in ic_ii],
-                    s_ii,
+                    [math.log10(max(float(aff_valid[i].value or 0.0), 1e-6)) for i in ic_ii_idx],
+                    s_aff_all[ic_ii_idx],
                 ).statistic
             )
-            if ic_ii
+            if ic_ii_idx
             else 0.0
         )
 
-        # 2. Half-life Spearman
+        def _iso_sp(prefix: str) -> float | None:
+            vals = [
+                (float(v["n_exact"]), float(v["spearman"]))
+                for k, v in iso_bind.items()
+                if k.startswith(prefix)
+                and v.get("spearman") is not None
+                and int(v.get("n_exact", 0)) > 0
+            ]
+            if not vals:
+                return None
+            tot = sum(n for n, _ in vals)
+            return round(sum(n * sp for n, sp in vals) / max(tot, 1.0), 4)
+
+        ic50_i_radio = _iso_sp("I__ic50__competitive__radioactivity")
+        ic50_i_fluor = _iso_sp("I__ic50__competitive__fluorescence")
+        ic50_ii_radio = _iso_sp("II__ic50__competitive__radioactivity")
+        ic50_ii_fluor = _iso_sp("II__ic50__competitive__fluorescence")
+
+        # 2. Half-life Spearman (pooled + Clean HL74 excluding unit-suspect 1014192/1014194)
         hl_ex = [
             r
             for r in hl_val
             if r.qualifier == "=" and r.value is not None and r.mhc and len(r.peptide) >= 5
         ]
-        s_hl = _score_batches(hl_ex)["hl"]
+        s_hl = _score_batches(hl_ex)["hl"] if hl_ex else np.array([])
+        iso_hl = compute_isolated_half_life_metrics(hl_ex, s_hl) if hl_ex else {}
         hl_sp = (
             float(
                 spearmanr(
@@ -613,6 +634,23 @@ def run_presto_v6(
             if hl_ex
             else 0.0
         )
+        clean_hl_entries = [
+            v for k, v in iso_hl.items() if k.startswith("I__") and k.endswith("__clean")
+        ]
+        if clean_hl_entries:
+            tot_c = sum(int(v["n"]) for v in clean_hl_entries)
+            hl_clean_rho = round(
+                sum(int(v["n"]) * float(v["spearman"] or 0.0) for v in clean_hl_entries)
+                / max(1, tot_c),
+                4,
+            )
+            hl_clean_pr = round(
+                sum(int(v["n"]) * float(v["pearson"] or 0.0) for v in clean_hl_entries)
+                / max(1, tot_c),
+                4,
+            )
+        else:
+            hl_clean_rho, hl_clean_pr = round(hl_sp, 4), None
 
         # 3. 1:99 (and optional 1:999) PPV for Class I & II (both Pres and MS_Obs)
         ppv_res: dict[str, float] = {}
@@ -656,25 +694,46 @@ def run_presto_v6(
                 )
                 ppv_res[f"ppv_{ratio_key}_{cls_k}_ms"] = float(np.mean(ms_ppvs)) if ms_ppvs else 0.0
 
-        # 4. T-cell AUROC (CD8+ vs CD4+)
-        tc_cd8 = [
-            r
-            for r in tc_val
-            if r.value is not None and r.mhc and r.mhc[0].mhc_class == "I" and len(r.peptide) >= 5
-        ]
-        tc_cd4 = [
-            r
-            for r in tc_val
-            if r.value is not None and r.mhc and r.mhc[0].mhc_class == "II" and len(r.peptide) >= 5
-        ]
-        sc_8 = _score_batches(tc_cd8)
-        sc_4 = _score_batches(tc_cd4)
+        # 4. T-cell AUROC (pooled CD8/CD4 + pure assay families: multimer, soluble, act, cyto)
+        tc_valid = [r for r in tc_val if r.value is not None and r.mhc and len(r.peptide) >= 5]
+        sc_tc = _score_batches(tc_valid) if tc_valid else {"mm": np.array([]), "fn": np.array([])}
+        tc_track_sc = np.array(
+            [
+                sc_tc["mm"][i]
+                if (
+                    r.tcell_track is not None
+                    and getattr(r.tcell_track, "family", "") == "pmhc_multimer"
+                )
+                else sc_tc["fn"][i]
+                for i, r in enumerate(tc_valid)
+            ],
+            dtype=np.float64,
+        )
+        iso_tc = (
+            compute_isolated_tcell_metrics(tc_valid, sc_tc["mm"], tc_track_sc) if tc_valid else {}
+        )
+        cd8_idx = [i for i, r in enumerate(tc_valid) if r.mhc[0].mhc_class == "I"]
+        cd4_idx = [i for i, r in enumerate(tc_valid) if r.mhc[0].mhc_class == "II"]
         cd8_auc = (
-            float(roc_auc_score([int(r.value or 0) for r in tc_cd8], sc_8["fn"])) if tc_cd8 else 0.0
+            float(
+                roc_auc_score([int(tc_valid[i].value or 0) for i in cd8_idx], tc_track_sc[cd8_idx])
+            )
+            if cd8_idx
+            else 0.0
         )
         cd4_auc = (
-            float(roc_auc_score([int(r.value or 0) for r in tc_cd4], sc_4["fn"])) if tc_cd4 else 0.0
+            float(
+                roc_auc_score([int(tc_valid[i].value or 0) for i in cd4_idx], tc_track_sc[cd4_idx])
+            )
+            if cd4_idx
+            else 0.0
         )
+
+        def _tc_fam(key: str) -> float | None:
+            ent = iso_tc.get(key)
+            if not ent or ent.get("track_auroc") is None:
+                return None
+            return round(float(ent["track_auroc"]), 4)
 
         # 5. GrooveGeometry audit (Class I vs Class II learned openness & stretch/bulge stiffness)
         gg_audit: dict[str, dict[str, float]] = {}
@@ -696,11 +755,27 @@ def run_presto_v6(
             "step": step_num,
             "eval_sec": round(time.monotonic() - t_ev, 1),
             "ic50_i": round(ic50_i_sp, 4),
+            "ic50_i_radio": ic50_i_radio,
+            "ic50_i_fluor": ic50_i_fluor,
             "ic50_ii": round(ic50_ii_sp, 4),
+            "ic50_ii_radio": ic50_ii_radio,
+            "ic50_ii_fluor": ic50_ii_fluor,
             "hl_rho": round(hl_sp, 4),
+            "hl_clean74_rho": hl_clean_rho,
+            "hl_clean74_pr": hl_clean_pr,
             "cd8_auc": round(cd8_auc, 4),
+            "cd8_multimer_auc": _tc_fam("I__pmhc_multimer"),
+            "cd8_soluble_auc": _tc_fam("I__soluble_factor_release"),
+            "cd8_act_auc": _tc_fam("I__activation_or_proliferation"),
+            "cd8_cyto_auc": _tc_fam("I__cytotoxicity"),
             "cd4_auc": round(cd4_auc, 4),
+            "cd4_multimer_auc": _tc_fam("II__pmhc_multimer"),
+            "cd4_soluble_auc": _tc_fam("II__soluble_factor_release"),
+            "cd4_act_auc": _tc_fam("II__activation_or_proliferation"),
             **{k: round(v, 4) for k, v in ppv_res.items()},
+            "isolated_binding": iso_bind,
+            "isolated_half_life": iso_hl,
+            "isolated_tcell": iso_tc,
             "groove_geometry": gg_audit,
         }
         print(
@@ -708,7 +783,9 @@ def run_presto_v6(
             f"1:99 I={rec['ppv_1to99_I_pres']:.4f} (MS={rec['ppv_1to99_I_ms']:.4f}) | "
             f"II={rec['ppv_1to99_II_pres']:.4f} (MS={rec['ppv_1to99_II_ms']:.4f}) | "
             f"IC50 I={rec['ic50_i']:.4f} II={rec['ic50_ii']:.4f} | "
-            f"HL={rec['hl_rho']:.4f} | CD8={rec['cd8_auc']:.4f} CD4={rec['cd4_auc']:.4f}",
+            f"HL74={rec['hl_clean74_rho']:.4f} | "
+            f"CD8={rec['cd8_auc']:.4f} (MM={rec['cd8_multimer_auc']}) "
+            f"CD4={rec['cd4_auc']:.4f} (MM={rec['cd4_multimer_auc']})",
             flush=True,
         )
         return rec
@@ -828,7 +905,7 @@ def run_presto_v6(
                 )
 
         if step % eval_every_steps == 0 or step == steps:
-            v_rec = _eval_v6(model, step, include_999=(step == steps))
+            v_rec = _eval_v6(model, step, include_999=(step % 1000 == 0 or step == steps))
             v_rec["run_name"] = run_name
             v_rec["size_preset"] = size_preset
             v_rec["params"] = n_params

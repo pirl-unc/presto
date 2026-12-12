@@ -485,15 +485,50 @@ class GroovePhysicsCore(nn.Module):
         unique_pan_t = torch.tensor(pan_id_rows, dtype=torch.long, device=dev)
         v_u, mb_u = self.pocket_basis.precompute_unique_alleles(unique_pan_t)
 
-        # 2. Flatten all candidate registers across all pairs and bucket ONLY by core_len
+        # 2. Run pair-level IMGT cross-attention ONCE per unique (peptide, allele) pair!
+        # Because cross_attn_1 -> norm1 -> SwiGLU -> cross_attn_2 -> norm2 is strictly
+        # positionwise across query residues (each peptide residue attends only to g_bank[al]),
+        # slicing registers out of h_pair via O(1) prefix sums is mathematically identical to
+        # running cross-attention per register — with ~10–30x less VRAM and compute on 15–42mers!
+        pair_al_t = torch.tensor(pair_allele_idx, dtype=torch.long, device=dev)
+        pep_lens = [len(pep) for pep, _, _, _ in unique_pairs]
+        max_p = max(pep_lens)
+        p_bank = torch.zeros((n_pairs, max_p, self.d_model), device=dev, dtype=dt)
+        for p_i, (pep, _, _, _) in enumerate(unique_pairs):
+            ps = enc_states[pep]
+            p_bank[p_i, : ps.size(0)] = ps
+
+        h_pair = torch.empty((n_pairs, max_p, self.d_model), device=dev, dtype=dt)
+        pair_chunk = 256
+        for s0 in range(0, n_pairs, pair_chunk):
+            s1 = min(n_pairs, s0 + pair_chunk)
+            q_c = p_bank[s0:s1]
+            al_c = pair_al_t[s0:s1]
+            kv_c = g_bank.index_select(0, al_c)
+            kpm_c = g_pad_mask.index_select(0, al_c)
+            h1, _ = self.cross_attn_1(q_c, kv_c, kv_c, key_padding_mask=kpm_c, need_weights=False)
+            hc = self.cross_norm_1(q_c + h1)
+            fn = self.ffn_norm(hc)
+            hc = hc + self.ffn_down(F.silu(self.ffn_gate(fn)) * self.ffn_up(fn))
+            h2, _ = self.cross_attn_2(hc, kv_c, kv_c, key_padding_mask=kpm_c, need_weights=False)
+            h_pair[s0:s1] = self.cross_norm_2(hc + h2)
+
+        # Prefix sums for O(1) register + PFR mean pooling across all candidate registers
+        zero_col = torch.zeros((n_pairs, 1, self.d_model), device=dev, dtype=dt)
+        h_csum = torch.cat([zero_col, h_pair.cumsum(dim=1)], dim=1)  # (P, max_p + 1, d)
+        p_csum = torch.cat([zero_col, p_bank.cumsum(dim=1)], dim=1)  # (P, max_p + 1, d)
+
+        # 3. Flatten all candidate registers across all pairs
         reg_pair_ids: list[int] = []
         reg_allele_ids: list[int] = []
+        reg_starts: list[int] = []
+        reg_ends: list[int] = []
+        reg_pep_lens: list[int] = []
         reg_n_ext: list[float] = []
         reg_c_ext: list[float] = []
         reg_c_len: list[float] = []
-        by_core_len: dict[
-            int, list[tuple[int, int, int, str, int, str, tuple[float, float, float]]]
-        ] = {}
+        reg_pfr_nums: list[tuple[float, float, float]] = []
+        by_core_len: dict[int, list[tuple[int, int, tuple[int, ...]]]] = {}
         pair_reg_spans: list[tuple[int, int]] = []
         pair_reg_cands: list[tuple[tuple[int, str, tuple[float, float, float]], ...]] = []
 
@@ -506,77 +541,73 @@ class GroovePhysicsCore(nn.Module):
             lp = len(pep)
             for st, core, pfr_vals in cands:
                 cl = len(core)
-                by_core_len.setdefault(cl, []).append((r_cursor, p_i, ai, pep, st, core, pfr_vals))
+                by_core_len.setdefault(cl, []).append((r_cursor, ai, peptide_core_aa_ids(core)))
                 reg_pair_ids.append(p_i)
                 reg_allele_ids.append(ai)
+                reg_starts.append(st)
+                reg_ends.append(st + cl)
+                reg_pep_lens.append(lp)
                 reg_n_ext.append(float(st))
                 reg_c_ext.append(float(max(0, lp - st - cl)))
                 reg_c_len.append(float(cl))
+                reg_pfr_nums.append(pfr_vals)
                 r_cursor += 1
 
         n_reg_tot = r_cursor
-        reg_hidden = torch.empty((n_reg_tot, self.d_model), device=dev, dtype=dt)
+        r_pair_t = torch.tensor(reg_pair_ids, dtype=torch.long, device=dev)
+        r_al_t = torch.tensor(reg_allele_ids, dtype=torch.long, device=dev)
+        r_st_t = torch.tensor(reg_starts, dtype=torch.long, device=dev)
+        r_en_t = torch.tensor(reg_ends, dtype=torch.long, device=dev)
+        r_lp_t = torch.tensor(reg_pep_lens, dtype=torch.long, device=dev)
+        r_cl_f = torch.tensor(reg_c_len, device=dev, dtype=dt)
+        r_ne_f = torch.tensor(reg_n_ext, device=dev, dtype=dt)
+        r_ce_f = torch.tensor(reg_c_ext, device=dev, dtype=dt)
+
+        # Vectorized O(1) register pooling + openness-gated PFRs
+        h_mean = (h_csum[r_pair_t, r_en_t] - h_csum[r_pair_t, r_st_t]) / r_cl_f.unsqueeze(-1)
+        h_first = h_pair[r_pair_t, r_st_t]
+        h_last = h_pair[r_pair_t, r_en_t - 1]
+        pooled_all = 0.5 * h_mean + 0.25 * h_first + 0.25 * h_last
+
+        op_n_all = geom_u["open_n"].index_select(0, r_al_t)
+        op_c_all = geom_u["open_c"].index_select(0, r_al_t)
+        pfr_n_raw = p_csum[r_pair_t, r_st_t] / r_ne_f.clamp_min(1.0).unsqueeze(-1)
+        pfr_n_raw = pfr_n_raw * (r_st_t > 0).to(dt).unsqueeze(-1)
+        pfr_c_raw = (p_csum[r_pair_t, r_lp_t] - p_csum[r_pair_t, r_en_t]) / r_ce_f.clamp_min(
+            1.0
+        ).unsqueeze(-1)
+        pfr_c_raw = pfr_c_raw * (r_en_t < r_lp_t).to(dt).unsqueeze(-1)
+        pfr_t_all = torch.tensor(reg_pfr_nums, device=dev, dtype=dt)
+        pfr_gated_all = torch.stack(
+            [pfr_t_all[:, 0] * op_n_all, pfr_t_all[:, 1] * op_c_all, pfr_t_all[:, 2]], dim=-1
+        )
+        reg_hidden = pooled_all + self.pfr_proj(
+            torch.cat(
+                [
+                    pfr_n_raw * op_n_all.unsqueeze(-1),
+                    pfr_c_raw * op_c_all.unsqueeze(-1),
+                    pfr_gated_all,
+                ],
+                dim=-1,
+            )
+        )
+
+        # Compact rank-32 pocket bilinear per core_len bucket (tiny integer AA gather!)
         dg_pb_all = torch.empty((n_reg_tot,), device=dev, dtype=dt)
         koff_pb_all = torch.empty((n_reg_tot,), device=dev, dtype=dt)
-        zero_d = torch.zeros((self.d_model,), device=dev, dtype=dt)
-
-        # 3. ONE batched cross-attn + SwiGLU + pocket GEMM per core_len bucket across entire batch!
-        for cl, items in by_core_len.items():
+        for _cl, items in by_core_len.items():
             r_idxs = torch.tensor([x[0] for x in items], dtype=torch.long, device=dev)
-            al_idxs = torch.tensor([x[2] for x in items], dtype=torch.long, device=dev)
-
-            q_list: list[torch.Tensor] = []
-            pfr_n_list: list[torch.Tensor] = []
-            pfr_c_list: list[torch.Tensor] = []
-            pfr_num_list: list[tuple[float, float, float]] = []
-            core_id_list: list[tuple[int, ...]] = []
-            for _ri, _pi, _ai, pep, st, core, pfr_vals in items:
-                ps = enc_states[pep]
-                q_list.append(ps[st : st + cl])
-                pfr_n_list.append(ps[:st].mean(dim=0) if st > 0 else zero_d)
-                end = st + cl
-                pfr_c_list.append(ps[end:].mean(dim=0) if end < len(pep) else zero_d)
-                pfr_num_list.append(pfr_vals)
-                core_id_list.append(peptide_core_aa_ids(core))
-
-            q = torch.stack(q_list, dim=0)  # (m, cl, d)
-            kv = g_bank.index_select(0, al_idxs)  # (m, max_g, d)
-            kpm = g_pad_mask.index_select(0, al_idxs)  # (m, max_g)
-            h1, _ = self.cross_attn_1(q, kv, kv, key_padding_mask=kpm, need_weights=False)
-            h = self.cross_norm_1(q + h1)
-            fn = self.ffn_norm(h)
-            h = h + self.ffn_down(F.silu(self.ffn_gate(fn)) * self.ffn_up(fn))
-            h2, _ = self.cross_attn_2(h, kv, kv, key_padding_mask=kpm, need_weights=False)
-            h = self.cross_norm_2(h + h2)
-            pooled_r = 0.5 * h.mean(dim=1) + 0.25 * h[:, 0] + 0.25 * h[:, -1]
-
-            op_n = geom_u["open_n"].index_select(0, al_idxs)
-            op_c = geom_u["open_c"].index_select(0, al_idxs)
-            pfr_n = torch.stack(pfr_n_list, dim=0) * op_n.unsqueeze(-1)
-            pfr_c = torch.stack(pfr_c_list, dim=0) * op_c.unsqueeze(-1)
-            pfr_t = torch.tensor(pfr_num_list, device=dev, dtype=dt)
-            pfr_gated = torch.stack([pfr_t[:, 0] * op_n, pfr_t[:, 1] * op_c, pfr_t[:, 2]], dim=-1)
-            pooled_r = pooled_r + self.pfr_proj(torch.cat([pfr_n, pfr_c, pfr_gated], dim=-1))
-
-            core_ids_t = torch.tensor(core_id_list, dtype=torch.long, device=dev)
+            al_idxs = torch.tensor([x[1] for x in items], dtype=torch.long, device=dev)
+            core_ids_t = torch.tensor([x[2] for x in items], dtype=torch.long, device=dev)
             dg_pb, koff_pb = self.pocket_basis.forward_precomputed(
-                core_ids_t, v_u, mb_u, al_idxs, pfr_gated
+                core_ids_t, v_u, mb_u, al_idxs, pfr_gated_all.index_select(0, r_idxs)
             )
-
-            reg_hidden.index_copy_(0, r_idxs, pooled_r)
             dg_pb_all.index_copy_(0, r_idxs, dg_pb)
             koff_pb_all.index_copy_(0, r_idxs, koff_pb)
 
         # 4. Vectorized geometry penalty + coupled kinetics + thermodynamic segment pooling!
-        r_pair_t = torch.tensor(reg_pair_ids, dtype=torch.long, device=dev)
-        r_al_t = torch.tensor(reg_allele_ids, dtype=torch.long, device=dev)
         geom_r = {k: v.index_select(0, r_al_t) for k, v in geom_u.items()}
-        dg_geom = self.geometry.register_energy_delta(
-            geom_r,
-            torch.tensor(reg_n_ext, device=dev, dtype=dt),
-            torch.tensor(reg_c_ext, device=dev, dtype=dt),
-            torch.tensor(reg_c_len, device=dev, dtype=dt),
-        )
+        dg_geom = self.geometry.register_energy_delta(geom_r, r_ne_f, r_ce_f, r_cl_f)
 
         log10_koff_r = (
             self.koff_head(reg_hidden).squeeze(-1)
@@ -588,7 +619,6 @@ class GroovePhysicsCore(nn.Module):
         )
         log10_kd_r = (log10_koff_r - log10_kon_r) + 9.0
 
-        pair_al_t = torch.tensor(pair_allele_idx, dtype=torch.long, device=dev)
         beta_r = geom_r["reg_beta_scale"]
         beta_p = geom_u["reg_beta_scale"].index_select(0, pair_al_t)
         lse_neg, reg_weights = _segment_logsumexp_and_softmax(
