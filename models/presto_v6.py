@@ -840,7 +840,10 @@ class UnifiedProcessingAndFlux(nn.Module):
         self.destructive_weight_raw = nn.Parameter(torch.tensor(-0.5))
         self.endo_destructive_weight_raw = nn.Parameter(torch.tensor(-0.5))
         self.pathway_flux_suppress_raw = nn.Parameter(torch.tensor(1.5))
-        self.signal_nterm_bonus = nn.Parameter(torch.tensor(0.25))
+        self.b2m_assembly_suppress_raw = nn.Parameter(torch.tensor(2.0))
+        self.ciita_class2_suppress_raw = nn.Parameter(torch.tensor(1.5))
+        self.tap_indep_barrier_raw = nn.Parameter(torch.tensor(1.2))
+        self.signal_nterm_bonus = nn.Parameter(torch.tensor(0.8))
 
         apc_in = (
             2 * len(self.components)
@@ -856,17 +859,26 @@ class UnifiedProcessingAndFlux(nn.Module):
             nn.GELU(),
             nn.Linear(self.apc_dim, self.apc_dim, bias=False),
         )
-        # Route-specific APC & localization projections (5 distinct routes; exact 0.0 at WT)
-        self.apc_route_head = nn.Linear(
-            self.apc_dim + config.d_model, NUM_TRAFFICKING_ROUTES, bias=False
+        # Smooth, continuous, exact-zero-at-WT bilinear APC route modulation (zero step-function
+        # jump from pep_pooled when any perturbation or cell_type turns non-zero!).
+        self._apc_route_rank = 16
+        self.apc_route_direct = nn.Linear(self.apc_dim, NUM_TRAFFICKING_ROUTES, bias=False)
+        nn.init.zeros_(self.apc_route_direct.weight)
+        self.apc_route_u = nn.Linear(
+            self.apc_dim, NUM_TRAFFICKING_ROUTES * self._apc_route_rank, bias=False
         )
-        nn.init.zeros_(self.apc_route_head.weight)
+        nn.init.zeros_(self.apc_route_u.weight)
+        self.apc_route_v = nn.Linear(config.d_model, self._apc_route_rank, bias=False)
 
         self.source_expr_w = nn.Parameter(torch.zeros(()))
         self.source_loc_route_emb = nn.Embedding(
             len(SOURCE_LOCALIZATIONS) + 1, NUM_TRAFFICKING_ROUTES, padding_idx=0
         )
         nn.init.zeros_(self.source_loc_route_emb.weight)
+        # Physical localization prior: ER-lumen signal peptides favor TAP-independent ER route
+        if "er_lumen_signal" in _LOC_TO_IDX:
+            with torch.no_grad():
+                self.source_loc_route_emb.weight[_LOC_TO_IDX["er_lumen_signal"] + 1, 1] = 1.5
 
     def forward_batch(
         self,
@@ -885,6 +897,8 @@ class UnifiedProcessingAndFlux(nn.Module):
         # Pack APC raw features, pathway gates, exogenous flags, flanks & source metadata on CPU
         raw_apc = np.zeros((n, self.apc_in_dim), dtype=np.float32)
         pw_gates_np = np.ones((n, n_pw), dtype=np.float32)
+        b2m_loss_np = np.zeros((n,), dtype=np.float32)
+        ciita_loss_np = np.zeros((n,), dtype=np.float32)
         exog_np = np.zeros((n,), dtype=np.bool_)
         enz_np = np.full((n,), len(self.enzymes), dtype=np.int64)
         nt_np = np.zeros((n, 1), dtype=np.float32)
@@ -932,6 +946,17 @@ class UnifiedProcessingAndFlux(nn.Module):
                             raw_apc[i, ci] = c_val
                         if act_val is not None:
                             raw_apc[i, off_tpm + ci] = act_val
+                        cname_resolved = self.components[ci]
+                        if c_val < 0.0:
+                            mag = -c_val  # 1.0 for lost, 0.5 for reduced
+                            if cname_resolved == "B2M":
+                                b2m_loss_np[i] = max(b2m_loss_np[i], mag)
+                            elif cname_resolved in ("CIITA", "CD74"):
+                                ciita_loss_np[i] = max(ciita_loss_np[i], mag)
+                            elif cname_resolved in ("TAP1", "TAP2"):
+                                pw_gates_np[i, 1] = min(pw_gates_np[i, 1], 1.0 - mag)
+                            elif cname_resolved == "TAPBPL":
+                                pw_gates_np[i, 4] = min(pw_gates_np[i, 4], 1.0 - mag)
             if ctx.cytokines or ctx.cytokine_overrides:
                 merged_cy = (
                     {**ctx.cytokines, **ctx.cytokine_overrides}
@@ -1087,18 +1112,25 @@ class UnifiedProcessingAndFlux(nn.Module):
             endo_productive - F.softplus(self.endo_destructive_weight_raw) * endo_destructive
         )
 
-        apc_gate = (apc_vec.abs().sum(dim=-1) > 0).to(dtype=dt).unsqueeze(-1)
-        apc_route = apc_gate * self.apc_route_head(torch.cat([apc_vec, pep_pooled], dim=-1))
+        apc_u = self.apc_route_u(apc_vec).view(n, NUM_TRAFFICKING_ROUTES, self._apc_route_rank)
+        pep_v = torch.tanh(self.apc_route_v(pep_pooled))
+        apc_route = self.apc_route_direct(apc_vec) + torch.einsum("nkr,nr->nk", apc_u, pep_v)
         src_expr = self.source_expr_w * torch.from_numpy(expr_np).to(device=dev, dtype=dt)
         loc_route = self.source_loc_route_emb(torch.from_numpy(loc_np).to(device=dev))
 
         # Distinct physical flux per trafficking route (breaks 5-route scalar degeneracy!):
-        #   0: er_plc            — cytosolic proteasome × TAP × ERAP (suppressed when any absent)
-        #   1: tap_independent_er — ER signal / TEIPP flux (bypasses TAP; N-terminal signal bonus)
-        #   2: non_er_tapbpr     — TAPBPR-gated post-ER/surface editing flux
-        #   3: endosomal_miic    — endolysosomal cathepsin cleavage + membrane/endosomal route
-        #   4: autophagy_ii      — hybrid cytosolic + endolysosomal autophagy route
+        #   0: er_plc             — cytosolic proteasome × TAP × ERAP + B2M assembly
+        #   1: tap_independent_er — ER signal / TEIPP flux (bypasses TAP; requires B2M)
+        #   2: non_er_tapbpr      — TAPBPR-gated post-ER/surface editing flux (requires B2M)
+        #   3: endosomal_miic     — endolysosomal cathepsin cleavage + CIITA/CD74 class II flux
+        #   4: autophagy_ii       — hybrid cytosolic + endolysosomal autophagy + CIITA flux
         pw_sup = F.softplus(self.pathway_flux_suppress_raw)
+        b2m_sup = F.softplus(self.b2m_assembly_suppress_raw) * torch.from_numpy(b2m_loss_np).to(
+            device=dev, dtype=dt
+        )
+        ciita_sup = F.softplus(self.ciita_class2_suppress_raw) * torch.from_numpy(ciita_loss_np).to(
+            device=dev, dtype=dt
+        )
         avail_er_plc = (pw_gates[:, 0] * pw_gates[:, 1] * pw_gates[:, 2]).clamp(0.0, 1.0)
         avail_tapbpr = pw_gates[:, 4].clamp(0.0, 1.0)
         j_er_plc = (
@@ -1107,13 +1139,16 @@ class UnifiedProcessingAndFlux(nn.Module):
             + src_expr
             + loc_route[:, 0]
             - pw_sup * (1.0 - avail_er_plc)
+            - b2m_sup
         )
         j_tap_indep = (
             cyto_cleave
+            - F.softplus(self.tap_indep_barrier_raw)
             + self.signal_nterm_bonus * nt_t.squeeze(-1)
             + apc_route[:, 1]
             + src_expr
             + loc_route[:, 1]
+            - b2m_sup
         )
         j_tapbpr = (
             cyto_cleave
@@ -1121,10 +1156,16 @@ class UnifiedProcessingAndFlux(nn.Module):
             + src_expr
             + loc_route[:, 2]
             - pw_sup * (1.0 - avail_tapbpr)
+            - 0.8 * pw_sup * (1.0 - avail_er_plc)
+            - b2m_sup
         )
-        j_endosomal = endo_cleave + apc_route[:, 3] + src_expr + loc_route[:, 3]
+        j_endosomal = endo_cleave + apc_route[:, 3] + src_expr + loc_route[:, 3] - ciita_sup
         j_autophagy = (
-            0.5 * (cyto_cleave + endo_cleave) + apc_route[:, 4] + src_expr + loc_route[:, 4]
+            0.5 * (cyto_cleave + endo_cleave)
+            + apc_route[:, 4]
+            + src_expr
+            + loc_route[:, 4]
+            - ciita_sup
         )
 
         keep = (~torch.from_numpy(exog_np).to(device=dev)).to(dtype=dt)
@@ -1151,8 +1192,16 @@ class UnifiedLoadingAndSurface(nn.Module):
         d = int(config.d_model)
         self.trafficking = MHCTraffickingModule(d, d_context=config.apc_dim, hidden_dim=64)
         self.route_avail_scale = nn.Parameter(torch.ones(len(TRAFFICKING_ROUTES)))
-        self.chaperone_edit_head = nn.Linear(config.apc_dim + d, 2, bias=False)
-        nn.init.zeros_(self.chaperone_edit_head.weight)
+        # Learnable sequence-only groove-openness prior on trafficking routes (closed -> ER,
+        # open -> endosomal/MIIC) so Class I and Class II never collapse onto the same route.
+        self.geom_route_prior_raw = nn.Parameter(torch.tensor(1.5))
+        # Smooth, continuous, exact-zero-at-WT bilinear chaperone editing modulation
+        self._chap_rank = 16
+        self.chap_direct = nn.Linear(config.apc_dim, 2, bias=False)
+        nn.init.zeros_(self.chap_direct.weight)
+        self.chap_u = nn.Linear(config.apc_dim, 2 * self._chap_rank, bias=False)
+        nn.init.zeros_(self.chap_u.weight)
+        self.chap_v = nn.Linear(d, self._chap_rank, bias=False)
         self.aff_scale_raw = nn.Parameter(torch.tensor(1.5))
         self.aff_center = nn.Parameter(torch.tensor(2.6))
         self.tau_scale_raw = nn.Parameter(torch.tensor(-0.2))
@@ -1193,6 +1242,8 @@ class UnifiedLoadingAndSurface(nn.Module):
         has_stalk: torch.Tensor | None = None,
         has_s1: torch.Tensor | None = None,
         has_s2: torch.Tensor | None = None,
+        open_n: torch.Tensor | None = None,
+        open_c: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Batched Q2/Q3 over all ``M`` `(row, mhc)` candidates in ONE pass."""
         traff = self.trafficking(
@@ -1206,7 +1257,23 @@ class UnifiedLoadingAndSurface(nn.Module):
             pathway_gates=pw_gates,
             context_vec=apc_vec,
         )
-        route_w = traff["weights"]  # (M, 5)
+        route_logits = traff["logits"]  # (M, 5)
+        if open_n is not None and open_c is not None:
+            open_mean = 0.5 * (open_n + open_c)  # sequence-only groove openness in [0, 1]
+            g_scale = F.softplus(self.geom_route_prior_raw)
+            closed = 1.0 - open_mean
+            geom_bias = torch.stack(
+                [
+                    g_scale * closed,
+                    0.35 * g_scale * closed,
+                    0.35 * g_scale * closed,
+                    g_scale * open_mean,
+                    0.35 * g_scale * open_mean,
+                ],
+                dim=-1,
+            )
+            route_logits = route_logits + geom_bias
+        route_w = F.softmax(route_logits, dim=-1)  # (M, 5)
         if log_j_avail.ndim == 1:
             route_j = log_j_avail.unsqueeze(-1).expand(-1, route_w.size(-1))
         else:
@@ -1219,8 +1286,10 @@ class UnifiedLoadingAndSurface(nn.Module):
 
         aff_drive = F.softplus(self.aff_scale_raw) * (self.aff_center - log10_kd)
         pmhc_pres_res = self.pmhc_pres_head(pooled_hidden).squeeze(-1)
+        chap_u = self.chap_u(apc_vec).view(-1, 2, self._chap_rank)
+        chap_v = torch.tanh(self.chap_v(pooled_hidden))
         edit_alpha = torch.asinh(
-            self.chaperone_edit_head(torch.cat([apc_vec, pooled_hidden], dim=-1))
+            self.chap_direct(apc_vec) + torch.einsum("nkr,nr->nk", chap_u, chap_v)
         )
         chaperone_edit = edit_alpha[:, 0] * aff_drive + edit_alpha[:, 1] * log10_hl
         mhc_abund = self.mhc_abundance_head(torch.cat([enc_g1, enc_g2], dim=-1)).squeeze(-1)
@@ -1729,6 +1798,8 @@ class PrestoV6(nn.Module):
                 has_stalk=has_stalk_u.index_select(0, cm_t),
                 has_s1=has_s1_u.index_select(0, cm_t),
                 has_s2=has_s2_u.index_select(0, cm_t),
+                open_n=c_on,
+                open_c=c_oc,
             )
 
             # Vectorized MIL bag aggregation per row (logmeanexp over MHC bag)

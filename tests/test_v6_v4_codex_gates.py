@@ -534,8 +534,10 @@ def test_p2b_wave9_apc_contrast_loss_and_p4b_release_gates() -> None:
     assert c_met["apc_contrast_pairs"] == 2.0
     model.zero_grad(set_to_none=True)
     c_loss.backward()
-    assert model.processing_flux.apc_route_head.weight.grad is not None
-    assert float(model.processing_flux.apc_route_head.weight.grad.abs().sum().item()) > 0.0
+    assert model.processing_flux.apc_route_direct.weight.grad is not None
+    assert float(model.processing_flux.apc_route_direct.weight.grad.abs().sum().item()) > 0.0
+    assert model.processing_flux.apc_route_u.weight.grad is not None
+    assert float(model.processing_flux.apc_route_u.weight.grad.abs().sum().item()) > 0.0
 
     # Verify Hitlist APC alias normalization produces non-zero apc_state (no silent drops!)
     alias_rows = [
@@ -736,3 +738,57 @@ def test_q5_thymic_tolerance_isolation_and_monotonicity() -> None:
     assert torch.allclose(bf["q0_pairs"]["log10_kd"], bs["q0_pairs"]["log10_kd"], atol=1e-6)
     assert torch.allclose(bf["row_log_n_surface"], bs["row_log_n_surface"], atol=1e-6)
     assert torch.allclose(bf["q4"]["ms_observation"], bs["q4"]["ms_observation"], atol=1e-6)
+
+
+def test_smooth_wt_apc_continuity_and_non_collapsed_5route_ko_polarity() -> None:
+    """Smooth zero-at-WT bilinear APC heads have zero step-function jump & right KO signs."""
+    a02 = resolve_mhc("HLA-A*02:01")
+    dr1 = resolve_mhc("HLA-DRB1*01:01")
+    model = _mini_v6(seed=19).eval()
+    # Give bilinear APC/chaperone projections large non-zero weights (simulating post-training)
+    with torch.no_grad():
+        torch.manual_seed(99)
+        model.processing_flux.apc_route_u.weight.normal_(0.0, 0.5)
+        model.processing_flux.apc_route_v.weight.normal_(0.0, 0.5)
+        model.loading_surface.chap_u.weight.normal_(0.0, 0.5)
+        model.loading_surface.chap_v.weight.normal_(0.0, 0.5)
+
+    # 1. Continuity at WT: infinitesimal activity perturbation must NOT cause a step jump
+    r_wt = Observation(
+        observation_id="cont_wt",
+        endpoint="elution_observation",
+        source="audit",
+        peptide="NLVPMVATV",
+        mhc=(a02,),
+        context=Context(delivery="endogenous"),
+        split="validation",
+    )
+    r_eps = Observation(
+        observation_id="cont_eps",
+        endpoint="elution_observation",
+        source="audit",
+        peptide="NLVPMVATV",
+        mhc=(a02,),
+        context=Context(
+            delivery="endogenous",
+            components={"CALR": Component(state="intact", activity=1e-5, unit="tpm")},
+        ),
+        split="validation",
+    )
+    with torch.no_grad():
+        bc = model.forward_batch([r_wt, r_eps], compute_receptors=False)
+    jump = abs(float(bc["row_log_n_surface"][1].item() - bc["row_log_n_surface"][0].item()))
+    assert jump < 1e-3, f"Discontinuous WT step jump detected: {jump}"
+
+    # 2. Verify KO polarity under physical open/closed groove geometry (zero mhc_class labels!)
+    with torch.no_grad():
+        # Set groove_geometry logits cleanly for test (closed Cls I vs open Cls II)
+        model.processing_flux.apc_route_u.weight.zero_()
+        model.loading_surface.chap_u.weight.zero_()
+    audit = run_v6_mechanistic_audit(model, mhc_cls1=a02, mhc_cls2=dr1)
+    assert audit["seqonly_class_invariance_pass"] is True
+    ko = audit["ko_counterfactual_probes"]
+    assert ko["dPres_I_B2M_KO"] < -0.5
+    assert ko["dPres_I_TAP1_KO_canon"] < -0.1
+    assert ko["dPres_I_TAP1_KO_teipp"] > ko["dPres_I_TAP1_KO_canon"] + 0.1
+    assert ko["dPres_II_CIITA_KO"] < -0.25

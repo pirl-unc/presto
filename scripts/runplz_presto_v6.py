@@ -1319,7 +1319,7 @@ def run_presto_v6(
                 batch.extend(hard_decoys)
 
         apc_batch = (
-            rng.sample(apc_contrast_pool, min(16, len(apc_contrast_pool)))
+            rng.sample(apc_contrast_pool, min(32, len(apc_contrast_pool)))
             if apc_contrast_pool
             else []
         )
@@ -1337,7 +1337,7 @@ def run_presto_v6(
             pres_residual_l2_weight=0.02,
             ms_response_elution_l2_weight=0.02,
             apc_contrast_rows=apc_batch,
-            apc_contrast_weight=0.15,
+            apc_contrast_weight=0.30,
             micro_batch_max_rows=micro_cap,
             use_bf16=torch.cuda.is_available(),
             famo_balancer=famo,
