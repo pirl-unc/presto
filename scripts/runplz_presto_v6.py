@@ -21,6 +21,7 @@ import math
 import os
 from pathlib import Path
 import random
+import sys
 import time
 from typing import Any
 
@@ -243,6 +244,14 @@ def _detect_backend() -> str:
     return "local"
 
 
+_USE_MODAL_VOLUME_MOUNT = os.environ.get("PRESTO_MOUNT_VOLUME", "").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+) or ("modal" in sys.argv[:3] and "colab" not in sys.argv[:3])
+_VOLUMES = {"/volume": VOLUME_NAME} if _USE_MODAL_VOLUME_MOUNT else None
+
+
 @app.function(
     image=image,
     gpu=REQUESTED_GPU,
@@ -250,7 +259,7 @@ def _detect_backend() -> str:
     min_memory=16,
     timeout=36000,
     env=_BASE_ENV,
-    volumes={"/volume": VOLUME_NAME},
+    volumes=_VOLUMES,
     preconditions={"gpu_count": 1, "gpu_memory_gb": _MIN_VRAM_GB, "disk_free_gb": 25},
 )
 def run_presto_v6(
