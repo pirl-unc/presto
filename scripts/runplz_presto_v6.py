@@ -1093,12 +1093,19 @@ def run_presto_v6(
     ]
     stab_rows = [r for r in stab_all if not is_unit_suspect_stability_row(r)]
     n_stab_quarantined = len(stab_all) - len(stab_rows)
-    aff_i = [r for r in bind_i if r.endpoint not in ("half_life", "koff", "kon", "tm", "td50")]
-    aff_ii = [r for r in bind_ii if r.endpoint not in ("half_life", "koff", "kon", "tm", "td50")]
+    aff_quant_i = [
+        r for r in bind_i if r.endpoint in ("ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50")
+    ]
+    aff_qual_i = [r for r in bind_i if r.endpoint == "qualitative_binding"]
+    aff_quant_ii = [
+        r for r in bind_ii if r.endpoint in ("ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50")
+    ]
+    aff_qual_ii = [r for r in bind_ii if r.endpoint == "qualitative_binding"]
     print(
         f"[v6] Loaded pools in {time.monotonic() - t_load:.1f}s: "
         f"elut_I={len(elut_i):,} elut_II={len(elut_ii):,} "
-        f"aff_I={len(aff_i):,} aff_II={len(aff_ii):,} "
+        f"affQ_I={len(aff_quant_i):,} affQual_I={len(aff_qual_i):,} "
+        f"affQ_II={len(aff_quant_ii):,} affQual_II={len(aff_qual_ii):,} "
         f"stab_clean={len(stab_rows):,} (quarantined_1014192_194={n_stab_quarantined:,}) "
         f"tc_I={len(tcell_i):,} tc_II={len(tcell_ii):,} "
         f"bulk={len(bulk_rows):,} apc_contrasts={len(apc_contrast_pool):,} "
@@ -1247,19 +1254,25 @@ def run_presto_v6(
 
         n_elut_i = max(1, int(round(batch_size * 0.22)))
         n_elut_ii = max(1, int(round(batch_size * 0.20)))
-        n_aff_i = max(1, int(round(batch_size * 0.16)))
-        n_aff_ii = max(1, int(round(batch_size * 0.14)))
+        # Balanced 75% quantitative / 25% qualitative split for BOTH Class I and Class II
+        # (prevents 462k Class II yeast-display qualitative rows from drowning 63k quant IC50 II)
+        n_aff_qi = max(1, int(round(batch_size * 0.12)))
+        n_aff_li = max(1, int(round(batch_size * 0.04)))
+        n_aff_qii = max(1, int(round(batch_size * 0.11)))
+        n_aff_lii = max(1, int(round(batch_size * 0.03)))
         n_stab = max(1, int(round(batch_size * 0.08)))
         n_tc_i = max(1, int(round(batch_size * 0.07)))
         n_tc_ii = max(1, int(round(batch_size * 0.07)))
-        n_proc = max(1, int(round(batch_size * 0.05))) if q1_proc_train else 0
+        n_proc = max(1, int(round(batch_size * 0.04))) if q1_proc_train else 0
         n_bulk = max(
             1,
             batch_size
             - n_elut_i
             - n_elut_ii
-            - n_aff_i
-            - n_aff_ii
+            - n_aff_qi
+            - n_aff_li
+            - n_aff_qii
+            - n_aff_lii
             - n_stab
             - n_tc_i
             - n_tc_ii
@@ -1268,8 +1281,10 @@ def run_presto_v6(
         raw_batch = (
             rng.sample(elut_i, min(n_elut_i, len(elut_i)))
             + rng.sample(elut_ii, min(n_elut_ii, len(elut_ii)))
-            + rng.sample(aff_i, min(n_aff_i, len(aff_i)))
-            + rng.sample(aff_ii, min(n_aff_ii, len(aff_ii)))
+            + rng.sample(aff_quant_i, min(n_aff_qi, len(aff_quant_i)))
+            + rng.sample(aff_qual_i, min(n_aff_li, len(aff_qual_i)))
+            + rng.sample(aff_quant_ii, min(n_aff_qii, len(aff_quant_ii)))
+            + rng.sample(aff_qual_ii, min(n_aff_lii, len(aff_qual_ii)))
             + rng.sample(stab_rows, min(n_stab, len(stab_rows)))
             + rng.sample(tcell_i, min(n_tc_i, len(tcell_i)))
             + rng.sample(tcell_ii, min(n_tc_ii, len(tcell_ii)))

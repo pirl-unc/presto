@@ -688,12 +688,153 @@ def render_isolated_assays_and_geometry_figure(
     plt.close(fig)
 
 
+def render_codex_gates_figure(
+    records: list[dict[str, Any]],
+    out_path: Path,
+) -> None:
+    """Figure 5: Codex Gates 2–4 (Pure-Physics vs Pres vs MS, HL74, Cross-Species & KO Probes)."""
+    fig, axes = plt.subplots(2, 2, figsize=(14.5, 10.2), constrained_layout=True)
+
+    # Group trajectories by run_id (latest checkpoint per run for bar charts)
+    by_run: dict[str, list[dict[str, Any]]] = {}
+    for r in records:
+        rid = str(r.get("run_id") or r.get("run_name") or "unknown")
+        by_run.setdefault(rid, []).append(r)
+    for lst in by_run.values():
+        lst.sort(key=lambda x: int(x.get("step", 0)))
+    run_ids = sorted(by_run.keys())
+    latest = [by_run[rid][-1] for rid in run_ids]
+    short_labels = [
+        f"{str(r.get('run_name') or r.get('run_id', ''))[:20]}@{r.get('step', 0)}" for r in latest
+    ]
+
+    # Panel A: Pure-Physics vs Full Pres vs MS_Obs 1:99 PPV (Codex Gate 4 / 4B)
+    ax_a = axes[0, 0]
+    x = np.arange(len(latest))
+    w = 0.25
+    i_phys = [float(r.get("ppv_1to99_I_physics") or 0.0) for r in latest]
+    i_pres = [float(r.get("ppv_1to99_I_pres") or 0.0) for r in latest]
+    i_ms = [float(r.get("ppv_1to99_I_ms") or 0.0) for r in latest]
+    ii_phys = [float(r.get("ppv_1to99_II_physics") or 0.0) for r in latest]
+    ii_pres = [float(r.get("ppv_1to99_II_pres") or 0.0) for r in latest]
+    ii_ms = [float(r.get("ppv_1to99_II_ms") or 0.0) for r in latest]
+    ax_a.bar(x - w, i_phys, width=w, color="#43a047", label="Cls I Pure-Physics")
+    ax_a.bar(x, i_pres, width=w, color="#1e88e5", label="Cls I Full Pres")
+    ax_a.bar(x + w, i_ms, width=w, color="#1565c0", alpha=0.65, label="Cls I MS_Obs")
+    ax_a.plot(x - w, ii_phys, "o--", color="#fb8c00", label="Cls II Pure-Physics")
+    ax_a.plot(x, ii_pres, "s-", color="#e53935", label="Cls II Full Pres")
+    ax_a.plot(x + w, ii_ms, "^:", color="#8e24aa", label="Cls II MS_Obs")
+    ax_a.set_xticks(x)
+    ax_a.set_xticklabels(short_labels, rotation=20, ha="right", fontsize=8)
+    ax_a.set_ylabel("Part B 1:99 PPV")
+    ax_a.set_title("Gate 4B: Pure-Physics vs Full Pres vs MS_Obs", fontsize=10.5, fontweight="bold")
+    ax_a.legend(fontsize=7.5, ncol=2)
+    ax_a.grid(True, alpha=0.25)
+
+    # Panel B: Clean HL74 Stability Trajectory (Codex Gate 2 non-degradation)
+    ax_b = axes[0, 1]
+    for rid in run_ids:
+        pts = [
+            (int(r["step"]), float(r["hl_clean74_rho"]))
+            for r in by_run[rid]
+            if r.get("hl_clean74_rho") is not None
+        ]
+        if pts:
+            ax_b.plot(
+                [p[0] for p in pts],
+                [p[1] for p in pts],
+                marker="o",
+                linewidth=2.0,
+                label=str(by_run[rid][-1].get("run_name") or rid)[:24],
+            )
+    ax_b.axhline(0.3424, color="#2e7d32", linestyle="--", linewidth=1.4, label="NetMHCstabpan 1.0")
+    ax_b.set_xlabel("Training Step")
+    ax_b.set_ylabel("Clean HL74 Spearman ρ")
+    ax_b.set_title("Gate 2: Clean HL74 Stability Non-Degradation", fontsize=10.5, fontweight="bold")
+    ax_b.legend(fontsize=8)
+    ax_b.grid(True, alpha=0.25)
+
+    # Panel C: Gate 3 Out-of-Species Unseen-Peptide AUROC
+    ax_c = axes[1, 0]
+    xsp_runs = [r for r in latest if r.get("cross_species_val")]
+    if xsp_runs:
+        cohorts = sorted({c for r in xsp_runs for c in (r.get("cross_species_val") or {}).keys()})
+        xc = np.arange(len(cohorts))
+        wc = 0.8 / max(1, len(xsp_runs))
+        for ri, r in enumerate(xsp_runs):
+            vals = [
+                float((r["cross_species_val"].get(c) or {}).get("auroc_pres") or 0.0)
+                for c in cohorts
+            ]
+            ax_c.bar(
+                xc + (ri - 0.5 * (len(xsp_runs) - 1)) * wc,
+                vals,
+                width=wc,
+                label=str(r.get("run_name") or r.get("run_id"))[:22],
+            )
+        ax_c.axhline(0.5, color="#757575", linestyle=":", linewidth=1.0)
+        ax_c.set_xticks(xc)
+        ax_c.set_xticklabels(cohorts, rotation=20, ha="right", fontsize=8)
+        ax_c.set_ylim(0.0, 1.02)
+        ax_c.set_ylabel("Unseen-Peptide Pres AUROC")
+        ax_c.legend(fontsize=8)
+    else:
+        ax_c.text(
+            0.5,
+            0.5,
+            "Cross-species AUROC populates once Wave 9B eval runs",
+            ha="center",
+            va="center",
+            fontsize=9,
+        )
+    ax_c.set_title(
+        "Gate 3: Out-Of-Species Generalization (Unseen)", fontsize=10.5, fontweight="bold"
+    )
+    ax_c.grid(True, alpha=0.25)
+
+    # Panel D: Gate 4 Mechanistic KO Counterfactual Probes (latest run with audit)
+    ax_d = axes[1, 1]
+    ko_runs = [
+        r for r in latest if (r.get("mechanistic_audit") or {}).get("ko_counterfactual_probes")
+    ]
+    if ko_runs:
+        probes = ko_runs[-1]["mechanistic_audit"]["ko_counterfactual_probes"]
+        p_keys = list(probes.keys())
+        p_vals = [float(probes[k]) for k in p_keys]
+        cols = ["#c62828" if v < 0 else "#2e7d32" for v in p_vals]
+        ax_d.barh(np.arange(len(p_keys)), p_vals, color=cols)
+        ax_d.axvline(0.0, color="#212121", linewidth=1.0)
+        ax_d.set_yticks(np.arange(len(p_keys)))
+        ax_d.set_yticklabels(p_keys, fontsize=8)
+        ax_d.set_xlabel("Δ log N_surface (Perturbed − WT)")
+    else:
+        ax_d.text(
+            0.5,
+            0.5,
+            "KO counterfactual probes populate on v4+ checkpoints",
+            ha="center",
+            va="center",
+            fontsize=9,
+        )
+    ax_d.set_title("Gate 4: Mechanistic KO & Cytokine Probes", fontsize=10.5, fontweight="bold")
+    ax_d.grid(True, alpha=0.25)
+
+    fig.suptitle(
+        "PrestoV6 Codex Release Gates (Physics vs Shortcuts, HL74, Cross-Species & KO Probes)",
+        fontsize=13,
+        fontweight="bold",
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=180)
+    plt.close(fig)
+
+
 def render_all_figures(
     records: list[dict[str, Any]],
     telem_stats: dict[str, dict[str, float]],
     out_dir: Path,
 ) -> list[Path]:
-    """Generate all 4 scaling & multi-assay figures into ``out_dir``."""
+    """Generate all 5 scaling, multi-assay, and Codex Gate 1–4 figures into ``out_dir``."""
     if not records:
         raise ValueError("No scaling records found; verify val_trajectory.jsonl paths.")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -701,11 +842,13 @@ def render_all_figures(
     p2 = out_dir / "02_scaling_curves_by_assay.png"
     p3 = out_dir / "03_convergence_and_pres_vs_ms.png"
     p4 = out_dir / "04_isolated_assays_and_groove_geometry.png"
+    p5 = out_dir / "05_codex_gates_physics_and_species.png"
     render_heatmaps_figure(records, p1)
     render_scaling_curves_figure(records, p2)
     render_convergence_and_pres_vs_ms_figure(records, p3)
     render_isolated_assays_and_geometry_figure(records, telem_stats, p4)
-    return [p1, p2, p3, p4]
+    render_codex_gates_figure(records, p5)
+    return [p1, p2, p3, p4, p5]
 
 
 def main() -> None:
