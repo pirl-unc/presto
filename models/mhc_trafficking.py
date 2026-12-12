@@ -69,6 +69,9 @@ class MHCTraffickingModule(nn.Module):
         enc_s1: torch.Tensor | None = None,
         enc_s2: torch.Tensor | None = None,
         *,
+        has_stalk: torch.Tensor | None = None,
+        has_s1: torch.Tensor | None = None,
+        has_s2: torch.Tensor | None = None,
         pathway_gates: torch.Tensor | None = None,
         context_vec: torch.Tensor | None = None,
     ) -> dict[str, Any]:
@@ -82,17 +85,44 @@ class MHCTraffickingModule(nn.Module):
         """
         lead = enc_g1.shape[:-1]
         dev, dt = enc_g1.device, enc_g1.dtype
-        s1 = (
-            self.missing_stalk1.to(device=dev, dtype=dt).expand(*lead, -1)
-            if enc_s1 is None
-            else enc_s1.to(device=dev, dtype=dt)
-        )
-        s2 = (
-            self.missing_stalk2.to(device=dev, dtype=dt).expand(*lead, -1)
-            if enc_s2 is None
-            else enc_s2.to(device=dev, dtype=dt)
-        )
-        hs = enc_g1.new_full((*lead, 1), 1.0 if (enc_s1 is not None or enc_s2 is not None) else 0.0)
+        miss1 = self.missing_stalk1.to(device=dev, dtype=dt).expand(*lead, -1)
+        miss2 = self.missing_stalk2.to(device=dev, dtype=dt).expand(*lead, -1)
+        if enc_s1 is None:
+            s1 = miss1
+        else:
+            s1_raw = enc_s1.to(device=dev, dtype=dt)
+            if has_s1 is not None:
+                m1 = has_s1.to(device=dev, dtype=dt).reshape(*lead, 1) > 0.5
+                s1 = torch.where(m1, s1_raw, miss1)
+            else:
+                s1 = s1_raw
+        if enc_s2 is None:
+            s2 = miss2
+        else:
+            s2_raw = enc_s2.to(device=dev, dtype=dt)
+            if has_s2 is not None:
+                m2 = has_s2.to(device=dev, dtype=dt).reshape(*lead, 1) > 0.5
+                s2 = torch.where(m2, s2_raw, miss2)
+            else:
+                s2 = s2_raw
+        if has_stalk is not None:
+            hs = has_stalk.to(device=dev, dtype=dt).reshape(*lead, 1)
+        elif has_s1 is not None or has_s2 is not None:
+            h1 = (
+                has_s1.to(device=dev, dtype=dt).reshape(*lead, 1)
+                if has_s1 is not None
+                else enc_g1.new_full((*lead, 1), 1.0 if enc_s1 is not None else 0.0)
+            )
+            h2 = (
+                has_s2.to(device=dev, dtype=dt).reshape(*lead, 1)
+                if has_s2 is not None
+                else enc_g1.new_full((*lead, 1), 1.0 if enc_s2 is not None else 0.0)
+            )
+            hs = ((h1 > 0.5) | (h2 > 0.5)).to(dtype=dt)
+        else:
+            hs = enc_g1.new_full(
+                (*lead, 1), 1.0 if (enc_s1 is not None or enc_s2 is not None) else 0.0
+            )
         if pathway_gates is None:
             pg = enc_g1.new_ones((*lead, 5))
         else:

@@ -155,6 +155,14 @@ DEFAULT_BINDING_ENDPOINTS: tuple[str, ...] = (
     "kd_via_ec50",
     "qualitative_binding",
 )
+DEFAULT_VERIFIED_ASSAY_TRACKS: tuple[AssayTrack, ...] = (
+    AssayTrack("ic50", "purified", "competitive", "radioactivity"),
+    AssayTrack("ic50", "purified", "competitive", "fluorescence"),
+    AssayTrack("kd", "purified", "direct", "fluorescence"),
+    AssayTrack("ec50", "purified", "direct", "fluorescence"),
+    AssayTrack("kd_via_ic50", "purified", "competitive", "radioactivity"),
+    AssayTrack("kd_via_ec50", "purified", "direct", "fluorescence"),
+)
 DEFAULT_TCELL_FAMILIES: tuple[str, ...] = (
     "pmhc_multimer",
     "soluble_factor_release",
@@ -199,7 +207,7 @@ class PrestoV6Config:
     cell_types: tuple[str, ...] = DEFAULT_CELL_TYPES
     interventions: tuple[str, ...] = DEFAULT_INTERVENTIONS
     enzymes: tuple[str, ...] = DEFAULT_ENZYMES
-    assay_tracks: tuple[AssayTrack, ...] = ()
+    assay_tracks: tuple[AssayTrack, ...] = DEFAULT_VERIFIED_ASSAY_TRACKS
     tcell_tracks: tuple[TCellTrack, ...] = ()
 
 
@@ -723,11 +731,32 @@ class GroovePhysicsCore(nn.Module):
             return delta
         for axis in ("preparation", "mechanism", "detector"):
             val = getattr(assay_method, axis, None)
-            if val:
+            if val and val != "unknown":
                 k = f"{axis}__{val}"
                 if k in self.method_axis_bias:
                     delta = delta + self.method_axis_bias[k]
         return delta
+
+    def select_binding_value(
+        self,
+        q0_pairs: Mapping[str, Any],
+        pair_idx: int,
+        endpoint: str,
+        assay_method: Any = None,
+    ) -> torch.Tensor:
+        """Select configured method-specific track or exact endpoint + method-axis fallback."""
+        assays = q0_pairs["binding_assays"]
+        if endpoint != "qualitative_binding" and assay_method is not None:
+            prep = getattr(assay_method, "preparation", None)
+            mech = getattr(assay_method, "mechanism", None)
+            det = getattr(assay_method, "detector", None)
+            if prep and mech and det:
+                tk = "/".join((endpoint, str(prep), str(mech), str(det)))
+                if tk in assays:
+                    return assays[tk][pair_idx]
+            base = assays[endpoint][pair_idx]
+            return base + self.method_axis_offset(assay_method, base)
+        return assays[endpoint][pair_idx]
 
 
 class UnifiedProcessingAndFlux(nn.Module):
@@ -1004,6 +1033,10 @@ class UnifiedLoadingAndSurface(nn.Module):
         enc_g2: torch.Tensor,
         enc_s1: torch.Tensor | None,
         enc_s2: torch.Tensor | None,
+        *,
+        has_stalk: torch.Tensor | None = None,
+        has_s1: torch.Tensor | None = None,
+        has_s2: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Batched Q2/Q3 over all ``M`` `(row, mhc)` candidates in ONE pass."""
         traff = self.trafficking(
@@ -1011,6 +1044,9 @@ class UnifiedLoadingAndSurface(nn.Module):
             enc_g2,
             enc_s1,
             enc_s2,
+            has_stalk=has_stalk,
+            has_s1=has_s1,
+            has_s2=has_s2,
             pathway_gates=pw_gates,
             context_vec=apc_vec,
         )
@@ -1085,7 +1121,12 @@ class UnifiedMSObservationHead(nn.Module):
 
 
 class UnifiedEffectorAndTCellHead(nn.Module):
-    """Module 6 (Q5): Deduplicated batched receptor docking + assay-causal T-cell panels."""
+    """Module 6 (Q5): Assay-causal T-cell panels + auxiliary sequence-conditioned docking.
+
+    Note: ``ReceptorDockingModule`` emits simultaneous, sequence-conditioned MHC–receptor
+    compatibility logits as an independent auxiliary Q5 output supervised by CD8/CD4 host
+    biology (it is not wired as a multiplicative gate into TCR recognition logits).
+    """
 
     def __init__(self, config: PrestoV6Config) -> None:
         super().__init__()
@@ -1142,6 +1183,16 @@ class UnifiedEffectorAndTCellHead(nn.Module):
             "functional_exogenous": func_exog,
             "functional_endogenous": func_endog,
         }
+        tcell_values_exogenous = {
+            "pmhc_multimer": mm_logit + self.track_offsets["pmhc_multimer"],
+            "soluble_factor_release": func_exog + self.track_offsets["soluble_factor_release"],
+            "activation_or_proliferation": (
+                func_exog + self.track_offsets["activation_or_proliferation"]
+            ),
+            "cytotoxicity": func_exog + self.track_offsets["cytotoxicity"],
+            "functional_exogenous": func_exog,
+            "functional_endogenous": func_endog,
+        }
         ordinal_logits = self.ordinal_head(
             torch.cat([pooled_hidden, mm_logit.unsqueeze(-1), func_endog.unsqueeze(-1)], dim=-1)
         )
@@ -1151,6 +1202,7 @@ class UnifiedEffectorAndTCellHead(nn.Module):
             "tcell_functional_exogenous": func_exog,
             "tcell_functional_endogenous": func_endog,
             "tcell_values": tcell_values,
+            "tcell_values_exogenous": tcell_values_exogenous,
             "ordinal_intensity_logits": ordinal_logits,
         }
 
@@ -1162,6 +1214,9 @@ class UnifiedEffectorAndTCellHead(nn.Module):
         enc_s2_u: torch.Tensor | None,
         has_stalk_u: torch.Tensor,
         receptor_encs: Sequence[tuple[str, torch.Tensor | None, torch.Tensor | None]],
+        *,
+        has_s1_u: torch.Tensor | None = None,
+        has_s2_u: torch.Tensor | None = None,
     ) -> dict[str, dict[str, torch.Tensor]]:
         """Score docking ONCE per unique 4-domain MHC × receptor ``[U_mhc]`` (30× faster)."""
         u_m = enc_g1_u.size(0)
@@ -1170,7 +1225,15 @@ class UnifiedEffectorAndTCellHead(nn.Module):
             r1_b = r1_e.unsqueeze(0).expand(u_m, -1) if r1_e is not None else None
             r2_b = r2_e.unsqueeze(0).expand(u_m, -1) if r2_e is not None else None
             dock_by_rec[r_name] = self.docking(
-                enc_g1_u, enc_g2_u, enc_s1_u, enc_s2_u, r1_b, r2_b, has_stalk=has_stalk_u
+                enc_g1_u,
+                enc_g2_u,
+                enc_s1_u,
+                enc_s2_u,
+                r1_b,
+                r2_b,
+                has_stalk=has_stalk_u,
+                has_s1=has_s1_u,
+                has_s2=has_s2_u,
             )
         return dock_by_rec
 
@@ -1235,7 +1298,37 @@ class PrestoV6(nn.Module):
         if n == 0:
             return {"n": 0, "primary_values": torch.zeros((0,), device=dev, dtype=dt)}
 
-        resolved_recs = [resolve_receptor(r) for r in receptors] if compute_receptors else []
+        # Resolve host-appropriate receptors for every distinct host species in the batch
+        resolved_recs: list[ReceptorInput] = []
+        dock_missing_species: list[tuple[str, str]] = []
+        if compute_receptors:
+            host_species: list[str | None] = [None]
+            seen_sp: set[str | None] = {None}
+            for row in rows:
+                sp_cands: list[str | None] = [row.context.species.get("immune")]
+                for m in row.mhc:
+                    sp_cands.append(m.species1)
+                for sp in sp_cands:
+                    if sp and sp not in seen_sp:
+                        seen_sp.add(sp)
+                        host_species.append(sp)
+            seen_rec_names: set[str] = set()
+            for r in receptors:
+                if isinstance(r, ReceptorInput):
+                    if r.name not in seen_rec_names:
+                        seen_rec_names.add(r.name)
+                        resolved_recs.append(r)
+                    continue
+                for sp in host_species:
+                    try:
+                        rr = resolve_receptor(r, species=sp)
+                    except KeyError:
+                        if sp is not None:
+                            dock_missing_species.append((str(sp), str(r)))
+                        continue
+                    if rr.name not in seen_rec_names:
+                        seen_rec_names.add(rr.name)
+                        resolved_recs.append(rr)
         seq_bag: list[str] = []
         for row in rows:
             if row.peptide:
@@ -1302,6 +1395,7 @@ class PrestoV6(nn.Module):
         row_log_n_surface = torch.zeros((n,), device=dev, dtype=dt)
         row_log10_hl = torch.zeros((n,), device=dev, dtype=dt)
         row_best_cand = [-1] * n
+        row_best_q0_cand = [-1] * n
 
         q0_pairs: dict[str, Any] | None = None
         q23_cands: dict[str, torch.Tensor] | None = None
@@ -1321,21 +1415,15 @@ class PrestoV6(nn.Module):
             c_on = q0_pairs["groove_geometry"]["open_n"].index_select(0, cand_pair_t)
             c_oc = q0_pairs["groove_geometry"]["open_c"].index_select(0, cand_pair_t)
 
-            # Build deduplicated 4-domain MHC embeddings once [U_mhc, d]
+            # Build deduplicated 4-domain MHC embeddings + exact per-row stalk masks [U_mhc, d]
             g1_u = torch.stack([enc_pooled[m[0]] for m in unique_mhc4d], dim=0)
             g2_u = torch.stack([enc_pooled[m[1]] for m in unique_mhc4d], dim=0)
             any_s1 = any(m[2] is not None for m in unique_mhc4d)
             any_s2 = any(m[3] is not None for m in unique_mhc4d)
+            zero_d = torch.zeros((self.config.d_model,), device=dev, dtype=dt)
             s1_u = (
                 torch.stack(
-                    [
-                        enc_pooled[m[2]]
-                        if m[2] is not None
-                        else self.loading_surface.trafficking.missing_stalk1.to(
-                            device=dev, dtype=dt
-                        )
-                        for m in unique_mhc4d
-                    ],
+                    [enc_pooled[m[2]] if m[2] is not None else zero_d for m in unique_mhc4d],
                     dim=0,
                 )
                 if any_s1
@@ -1343,27 +1431,22 @@ class PrestoV6(nn.Module):
             )
             s2_u = (
                 torch.stack(
-                    [
-                        enc_pooled[m[3]]
-                        if m[3] is not None
-                        else self.loading_surface.trafficking.missing_stalk2.to(
-                            device=dev, dtype=dt
-                        )
-                        for m in unique_mhc4d
-                    ],
+                    [enc_pooled[m[3]] if m[3] is not None else zero_d for m in unique_mhc4d],
                     dim=0,
                 )
                 if any_s2
                 else None
             )
-            has_stalk_u = torch.tensor(
-                [1.0 if (m[2] is not None or m[3] is not None) else 0.0 for m in unique_mhc4d],
-                device=dev,
-                dtype=dt,
+            has_s1_u = torch.tensor(
+                [1.0 if m[2] is not None else 0.0 for m in unique_mhc4d], device=dev, dtype=dt
             )
+            has_s2_u = torch.tensor(
+                [1.0 if m[3] is not None else 0.0 for m in unique_mhc4d], device=dev, dtype=dt
+            )
+            has_stalk_u = ((has_s1_u > 0.5) | (has_s2_u > 0.5)).to(dtype=dt)
 
             cm_t = torch.tensor(cand_mhc4d_ids, dtype=torch.long, device=dev)
-            # Q2 & Q3: ONE batched loading + trafficking + surface pass
+            # Q2 & Q3: ONE batched loading + trafficking + surface pass (strict per-candidate masks)
             q23_cands = self.loading_surface.forward_batch(
                 c_kd,
                 c_hl,
@@ -1376,6 +1459,9 @@ class PrestoV6(nn.Module):
                 g2_u.index_select(0, cm_t),
                 s1_u.index_select(0, cm_t) if s1_u is not None else None,
                 s2_u.index_select(0, cm_t) if s2_u is not None else None,
+                has_stalk=has_stalk_u.index_select(0, cm_t),
+                has_s1=has_s1_u.index_select(0, cm_t),
+                has_s2=has_s2_u.index_select(0, cm_t),
             )
 
             # Vectorized MIL bag aggregation per row (logmeanexp over MHC bag)
@@ -1387,15 +1473,22 @@ class PrestoV6(nn.Module):
                 bag_counts > 0.5, lse_bag - torch.log(bag_counts.clamp_min(1.0)), row_log_n_surface
             )
 
-            # Select best-presenting candidate per row for Q0/Q5 readout & Q4 IP recovery
+            # Separate causal selectors:
+            #   - row_best_q0_cand: argmin(log10_kd) (Q0 sequence-only for Q0 & multimer)
+            #   - row_best_cand:    argmax(log_n_surface) (Q3 surface for Q3/Q4/endog)
+            c_kd_det = c_kd.detach()
             c_surf_det = q23_cands["log_n_surface"].detach()
             best_c_list: list[int] = []
             best_r_list: list[int] = []
             for r_i, (s0, s1) in enumerate(row_cand_spans):
                 if s1 > s0:
-                    bi = s0 if (s1 - s0 == 1) else s0 + int(torch.argmax(c_surf_det[s0:s1]).item())
-                    row_best_cand[r_i] = bi
-                    best_c_list.append(bi)
+                    bi_q0 = s0 if (s1 - s0 == 1) else s0 + int(torch.argmin(c_kd_det[s0:s1]).item())
+                    bi_sf = (
+                        s0 if (s1 - s0 == 1) else s0 + int(torch.argmax(c_surf_det[s0:s1]).item())
+                    )
+                    row_best_q0_cand[r_i] = bi_q0
+                    row_best_cand[r_i] = bi_sf
+                    best_c_list.append(bi_sf)
                     best_r_list.append(r_i)
             best_c_t = torch.tensor(best_c_list, dtype=torch.long, device=dev)
             best_r_t = torch.tensor(best_r_list, dtype=torch.long, device=dev)
@@ -1421,7 +1514,14 @@ class PrestoV6(nn.Module):
                     for rec in resolved_recs
                 ]
                 dock_unique = self.effector_tcell.forward_docking_unique(
-                    g1_u, g2_u, s1_u, s2_u, has_stalk_u, rec_encs
+                    g1_u,
+                    g2_u,
+                    s1_u,
+                    s2_u,
+                    has_stalk_u,
+                    rec_encs,
+                    has_s1_u=has_s1_u,
+                    has_s2_u=has_s2_u,
                 )
 
         # Q4: ONE batched MS observation pass across all N rows
@@ -1433,12 +1533,13 @@ class PrestoV6(nn.Module):
             has_mhc_mask=has_mhc_mask,
         )
 
-        # Resolve per-row primary scalar vector (100% vectorized gather!)
+        # Resolve per-row primary scalar vector (strictly causal selector per endpoint!)
         prim_list: list[torch.Tensor] = []
         for r_i, row in enumerate(rows):
             ep = row.endpoint
-            bc = row_best_cand[r_i]
-            if bc < 0:
+            bc_sf = row_best_cand[r_i]
+            bc_q0 = row_best_q0_cand[r_i]
+            if bc_q0 < 0:
                 if ep == "digest_observation":
                     prim_list.append(q1["log_j_avail"][r_i])
                 elif ep in (
@@ -1450,40 +1551,48 @@ class PrestoV6(nn.Module):
                 else:
                     prim_list.append(q4["ms_observation"][r_i])
             else:
-                pi = cand_pair_ids[bc]
+                pi_q0 = cand_pair_ids[bc_q0]
                 assert q0_pairs is not None and q5_cands is not None
                 if ep in ("elution_observation", "untyped_mhc_ms_observation"):
                     prim_list.append(q4["ms_observation"][r_i])
                 elif ep == "ms_response":
                     prim_list.append(q4["ms_detectability"][r_i])
                 elif ep in DEFAULT_BINDING_ENDPOINTS:
-                    val_b = q0_pairs["binding_assays"][ep][pi]
-                    if ep != "qualitative_binding" and row.assay_method is not None:
-                        val_b = val_b + self.groove_physics.method_axis_offset(
-                            row.assay_method, val_b
+                    prim_list.append(
+                        self.groove_physics.select_binding_value(
+                            q0_pairs, pi_q0, ep, row.assay_method
                         )
-                    prim_list.append(val_b)
+                    )
                 elif ep == "half_life":
-                    prim_list.append(q0_pairs["log10_half_life"][pi])
+                    prim_list.append(q0_pairs["log10_half_life"][pi_q0])
                 elif ep == "koff":
-                    prim_list.append(q0_pairs["log10_koff"][pi])
+                    prim_list.append(q0_pairs["log10_koff"][pi_q0])
                 elif ep == "kon":
-                    prim_list.append(q0_pairs["log10_kon"][pi])
+                    prim_list.append(q0_pairs["log10_kon"][pi_q0])
                 elif ep == "tm":
-                    prim_list.append(q0_pairs["tm"][pi])
+                    prim_list.append(q0_pairs["tm"][pi_q0])
                 elif ep == "td50":
-                    prim_list.append(q0_pairs["td50"][pi])
+                    prim_list.append(q0_pairs["td50"][pi_q0])
                 elif ep == "tcell_response":
                     fam = (
                         row.tcell_track.family
                         if row.tcell_track is not None
                         else "soluble_factor_release"
                     )
-                    prim_list.append(
-                        q5_cands["tcell_values"].get(fam, q5_cands["tcell_functional_endogenous"])[
-                            bc
-                        ]
-                    )
+                    if fam == "pmhc_multimer":
+                        prim_list.append(q5_cands["tcell_values"]["pmhc_multimer"][bc_q0])
+                    elif row.context.delivery in ("peptide", "preformed_pmhc"):
+                        prim_list.append(
+                            q5_cands["tcell_values_exogenous"].get(
+                                fam, q5_cands["tcell_functional_exogenous"]
+                            )[bc_q0]
+                        )
+                    else:
+                        prim_list.append(
+                            q5_cands["tcell_values"].get(
+                                fam, q5_cands["tcell_functional_endogenous"]
+                            )[bc_sf]
+                        )
                 else:
                     prim_list.append(q4["ms_observation"][r_i])
 
@@ -1496,8 +1605,10 @@ class PrestoV6(nn.Module):
             "q4": q4,
             "q5_cands": q5_cands,
             "dock_unique": dock_unique,
+            "dock_missing_species": dock_missing_species,
             "row_log_n_surface": row_log_n_surface,
             "row_best_cand": row_best_cand,
+            "row_best_q0_cand": row_best_q0_cand,
             "row_cand_spans": row_cand_spans,
             "cand_pair_ids": cand_pair_ids,
             "cand_mhc4d_ids": cand_mhc4d_ids,
@@ -1522,6 +1633,8 @@ class PrestoV6(nn.Module):
         q5_c = b["q5_cands"]
         dock_u = b["dock_unique"]
         row_best = b["row_best_cand"]
+        row_best_q0 = b["row_best_q0_cand"]
+        row_spans = b["row_cand_spans"]
         row_surf = b["row_log_n_surface"]
         cand_pair = b["cand_pair_ids"]
         cand_m4 = b["cand_mhc4d_ids"]
@@ -1530,8 +1643,9 @@ class PrestoV6(nn.Module):
         for r_i, row in enumerate(rows):
             q1_r = {k: v[r_i] for k, v in q1.items()}
             q4_r = {k: v[r_i] for k, v in q4.items()}
-            bc = row_best[r_i]
-            if bc < 0:
+            bc_sf = row_best[r_i]
+            bc_q0 = row_best_q0[r_i]
+            if bc_q0 < 0:
                 results.append(
                     CausalPrediction(
                         observation_id=row.observation_id,
@@ -1546,45 +1660,66 @@ class PrestoV6(nn.Module):
                 )
                 continue
 
-            pi = cand_pair[bc]
-            mi = cand_m4[bc]
+            pi_q0 = cand_pair[bc_q0]
+            mi_q0 = cand_m4[bc_q0]
             assert q0_p is not None and q23_c is not None and q5_c is not None
-            rs0, rs1 = q0_p["pair_reg_spans"][pi]
+            rs0, rs1 = q0_p["pair_reg_spans"][pi_q0]
             q0_r = {
-                "log10_kd": q0_p["log10_kd"][pi],
-                "log10_koff": q0_p["log10_koff"][pi],
-                "log10_kon": q0_p["log10_kon"][pi],
-                "log10_half_life": q0_p["log10_half_life"][pi],
-                "tm": q0_p["tm"][pi],
-                "td50": q0_p["td50"][pi],
-                "binding_assays": {k: v[pi] for k, v in q0_p["binding_assays"].items()},
-                "groove_geometry": {k: v[pi] for k, v in q0_p["groove_geometry"].items()},
+                "log10_kd": q0_p["log10_kd"][pi_q0],
+                "log10_koff": q0_p["log10_koff"][pi_q0],
+                "log10_kon": q0_p["log10_kon"][pi_q0],
+                "log10_half_life": q0_p["log10_half_life"][pi_q0],
+                "tm": q0_p["tm"][pi_q0],
+                "td50": q0_p["td50"][pi_q0],
+                "binding_assays": {k: v[pi_q0] for k, v in q0_p["binding_assays"].items()},
+                "groove_geometry": {k: v[pi_q0] for k, v in q0_p["groove_geometry"].items()},
                 "register_weights": q0_p["register_weights_flat"][rs0:rs1],
-                "register_candidates": q0_p["pair_reg_cands"][pi],
-                "pooled_hidden": q0_p["pooled_hidden"][pi],
+                "register_candidates": q0_p["pair_reg_cands"][pi_q0],
+                "pooled_hidden": q0_p["pooled_hidden"][pi_q0],
             }
-            rw = q23_c["route_weights"][bc]
+            rw = q23_c["route_weights"][bc_sf]
             q2_r = {
                 "trafficking_routes": {rn: rw[idx] for idx, rn in enumerate(TRAFFICKING_ROUTES)},
                 "route_weights": rw,
-                "log_j_load": q23_c["log_j_load"][bc],
+                "log_j_load": q23_c["log_j_load"][bc_sf],
             }
             q3_r = {
                 "log_n_surface": row_surf[r_i],
                 "elution_presentation": row_surf[r_i],
             }
             dock_r = {
-                rec_name: {k: v[mi] for k, v in d_map.items()} for rec_name, d_map in dock_u.items()
+                rec_name: {k: v[mi_q0] for k, v in d_map.items()}
+                for rec_name, d_map in dock_u.items()
             }
             q5_r = {
                 "receptor_docking": dock_r,
-                "tcell_recognition": q5_c["tcell_recognition"][bc],
-                "tcell_multimer_binding": q5_c["tcell_multimer_binding"][bc],
-                "tcell_functional_exogenous": q5_c["tcell_functional_exogenous"][bc],
-                "tcell_functional_endogenous": q5_c["tcell_functional_endogenous"][bc],
-                "tcell_values": {k: v[bc] for k, v in q5_c["tcell_values"].items()},
-                "ordinal_intensity_logits": q5_c["ordinal_intensity_logits"][bc],
+                "tcell_recognition": q5_c["tcell_recognition"][bc_q0],
+                "tcell_multimer_binding": q5_c["tcell_multimer_binding"][bc_q0],
+                "tcell_functional_exogenous": q5_c["tcell_functional_exogenous"][bc_q0],
+                "tcell_functional_endogenous": q5_c["tcell_functional_endogenous"][bc_sf],
+                "tcell_values": {
+                    k: (v[bc_q0] if k in ("pmhc_multimer", "functional_exogenous") else v[bc_sf])
+                    for k, v in q5_c["tcell_values"].items()
+                },
+                "tcell_values_exogenous": {
+                    k: v[bc_q0] for k, v in q5_c["tcell_values_exogenous"].items()
+                },
+                "ordinal_intensity_logits": q5_c["ordinal_intensity_logits"][bc_sf],
             }
+            cs0, cs1 = row_spans[r_i]
+            diag: dict[str, Any] = {
+                "best_q0_candidate_index": bc_q0 - cs0,
+                "best_surface_candidate_index": bc_sf - cs0,
+                "dock_missing_species": list(b["dock_missing_species"]),
+            }
+            if cs1 - cs0 > 1:
+                diag["per_candidate_q0"] = [
+                    {
+                        "log10_kd": q0_p["log10_kd"][cand_pair[ci]],
+                        "log10_half_life": q0_p["log10_half_life"][cand_pair[ci]],
+                    }
+                    for ci in range(cs0, cs1)
+                ]
             results.append(
                 CausalPrediction(
                     observation_id=row.observation_id,
@@ -1595,6 +1730,7 @@ class PrestoV6(nn.Module):
                     q4_ms_observation=q4_r,
                     q5_effector_and_tcell=q5_r,
                     primary_value=prim[r_i],
+                    diagnostics=diag,
                 )
             )
         return results

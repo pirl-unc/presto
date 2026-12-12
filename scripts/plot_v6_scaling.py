@@ -19,10 +19,13 @@ from one or more local run directories — or fetches them directly from the Mod
        assay families (pMHC multimer vs. soluble/activation/cytotoxicity for CD8+ & CD4+),
        learned continuous GrooveGeometry openness per allele, and training speed/VRAM scaling.
 
-Usage:
-    python scripts/plot_v6_scaling.py \
-        --runs-dir modal_runs/2026-12-12_presto-v6-scaling \
-        --out-dir figures/presto_v6_scaling
+Replicate Aggregation Policy (#212):
+  - Every run is keyed by its immutable ``run_id`` (falling back to resolved directory path +
+    ``(run_name, params)`` when loading pre-#212 directories), so distinct sizes sharing a
+    ``run_name`` are never dropped.
+  - Conflicting duplicate ``(run_id, step)`` records raise ``ValueError`` explicitly.
+  - All 4 figures use ONE consistent replicate rule: **mean ± SD across replicates (seeds)**
+    with replicate counts (``n=...``) and error bars / individual traces shown.
 """
 
 from __future__ import annotations
@@ -113,6 +116,18 @@ def _metric_value(rec: dict[str, Any], key: str) -> float | None:
         return None
 
 
+def _records_conflict(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    if int(a.get("params", 0)) != int(b.get("params", 0)):
+        return True
+    for k in HEADLINE_8:
+        va, vb = _metric_value(a, k), _metric_value(b, k)
+        if (va is None) != (vb is None):
+            return True
+        if va is not None and vb is not None and abs(va - vb) > 1e-9:
+            return True
+    return False
+
+
 def fetch_from_modal_volume(volume_name: str, prefix: str, dst_dir: Path) -> Path:
     """Download ``val_trajectory.jsonl``, ``summary.json``, and ``telemetry.jsonl`` from Modal."""
     import modal
@@ -135,10 +150,10 @@ def fetch_from_modal_volume(volume_name: str, prefix: str, dst_dir: Path) -> Pat
 def load_scaling_records(
     runs_dirs: list[Path],
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, float]]]:
-    """Collect ``val_trajectory.jsonl`` records and per-run median ``telemetry.jsonl`` stats."""
+    """Collect ``val_trajectory.jsonl`` records keyed by immutable ``(run_id, step)`` (#212)."""
     records: list[dict[str, Any]] = []
     telem_stats: dict[str, dict[str, float]] = {}
-    seen: set[tuple[str, int]] = set()
+    seen: dict[tuple[str, int], dict[str, Any]] = {}
     for root in runs_dirs:
         for traj_p in sorted(root.rglob("val_trajectory.jsonl")):
             run_dir = traj_p.parent
@@ -152,6 +167,7 @@ def load_scaling_records(
                     meta = {}
 
             run_name_default = str(meta.get("run_name") or run_dir.name)
+            telem_entry: dict[str, float] | None = None
             if telem_p.is_file():
                 s_vals, v_vals = [], []
                 for line in telem_p.read_text(encoding="utf-8").splitlines():
@@ -167,7 +183,7 @@ def load_scaling_records(
                     if tr.get("vram_gb") is not None:
                         v_vals.append(float(tr["vram_gb"]))
                 if s_vals or v_vals:
-                    telem_stats[run_name_default] = {
+                    telem_entry = {
                         "median_s_per_step": float(np.median(s_vals)) if s_vals else 0.0,
                         "peak_vram_gb": float(np.max(v_vals)) if v_vals else 0.0,
                     }
@@ -182,17 +198,31 @@ def load_scaling_records(
                 params = int(rec.get("params") or meta.get("params") or 0)
                 if params <= 0 or step <= 0:
                     continue
-                key = (run_name, step)
-                if key in seen:
-                    continue
-                seen.add(key)
+                # Immutable identity: explicit run_id, else unique resolved directory + params
+                run_id = str(
+                    rec.get("run_id")
+                    or meta.get("run_id")
+                    or f"{run_dir.resolve()}::{run_name}::{params}"
+                )
                 rec = dict(rec)
+                rec["run_id"] = run_id
                 rec["run_name"] = run_name
                 rec["params"] = params
                 rec["size_preset"] = str(
                     rec.get("size_preset") or meta.get("size_preset") or f"{params / 1e6:.1f}M"
                 )
+                key = (run_id, step)
+                if key in seen:
+                    if _records_conflict(seen[key], rec):
+                        raise ValueError(
+                            f"Conflicting duplicate scaling record for run_id={run_id!r}, "
+                            f"step={step}: params {seen[key]['params']} vs {rec['params']}"
+                        )
+                    continue
+                seen[key] = rec
                 records.append(rec)
+                if telem_entry is not None:
+                    telem_stats[run_id] = telem_entry
     return records, telem_stats
 
 
@@ -207,35 +237,52 @@ def _size_groups(records: list[dict[str, Any]]) -> tuple[list[int], dict[int, st
     return sizes, labels, steps
 
 
-def _latest_per_size(records: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
-    latest: dict[int, dict[str, Any]] = {}
+def _latest_replicates_per_size(records: list[dict[str, Any]]) -> dict[int, list[dict[str, Any]]]:
+    """Return all replicate records at each size's latest step (consistent across all figures)."""
+    by_size_step: dict[tuple[int, int], list[dict[str, Any]]] = {}
+    max_step_by_size: dict[int, int] = {}
     for r in records:
         p = int(r["params"])
-        if p not in latest or int(r["step"]) > int(latest[p]["step"]):
-            latest[p] = r
-    return latest
+        st = int(r["step"])
+        by_size_step.setdefault((p, st), []).append(r)
+        if p not in max_step_by_size or st > max_step_by_size[p]:
+            max_step_by_size[p] = st
+    return {p: by_size_step[(p, st)] for p, st in max_step_by_size.items()}
+
+
+def _mean_std_n(vals: list[float]) -> tuple[float, float, int]:
+    arr = np.asarray(vals, dtype=np.float64)
+    if arr.size == 0:
+        return float("nan"), 0.0, 0
+    return float(arr.mean()), float(arr.std(ddof=0)) if arr.size > 1 else 0.0, int(arr.size)
 
 
 def render_heatmaps_figure(records: list[dict[str, Any]], out_path: Path) -> None:
-    """Figure 1: 2×4 grid of ``Model Size (x) × Training Steps (y)`` in ``% Best External SoTA``."""
+    """Figure 1: 2×4 ``Model Size (x) × Steps (y)`` heatmaps (mean % Best External SoTA + n)."""
     sizes, size_labels, steps = _size_groups(records)
     fig, axes = plt.subplots(2, 4, figsize=(18.5, 8.8), constrained_layout=True)
 
     for idx, m_key in enumerate(HEADLINE_8):
         ax = axes[idx // 4, idx % 4]
         title, denom = EXTERNAL_SOTA[m_key]
-        grid = np.full((len(steps), len(sizes)), np.nan, dtype=np.float64)
-        for r in records:
-            fv = _metric_value(r, m_key)
-            if fv is None:
-                continue
-            si = sizes.index(int(r["params"]))
-            ti = steps.index(int(r["step"]))
-            pct = 100.0 * fv / denom
-            if np.isnan(grid[ti, si]) or pct > grid[ti, si]:
-                grid[ti, si] = pct
+        grid_mean = np.full((len(steps), len(sizes)), np.nan, dtype=np.float64)
+        grid_n = np.zeros((len(steps), len(sizes)), dtype=np.int64)
+        for ti, st in enumerate(steps):
+            for si, sz in enumerate(sizes):
+                vals = [
+                    100.0 * v / denom
+                    for r in records
+                    if int(r["params"]) == sz and int(r["step"]) == st
+                    if (v := _metric_value(r, m_key)) is not None
+                ]
+                if vals:
+                    mu, _, cnt = _mean_std_n(vals)
+                    grid_mean[ti, si] = mu
+                    grid_n[ti, si] = cnt
 
-        im = ax.imshow(grid, aspect="auto", origin="lower", cmap="viridis", vmin=65.0, vmax=110.0)
+        im = ax.imshow(
+            grid_mean, aspect="auto", origin="lower", cmap="viridis", vmin=65.0, vmax=110.0
+        )
         ax.set_xticks(range(len(sizes)))
         ax.set_xticklabels([size_labels[s] for s in sizes], fontsize=8)
         ax.set_yticks(range(len(steps)))
@@ -247,22 +294,24 @@ def render_heatmaps_figure(records: list[dict[str, Any]], out_path: Path) -> Non
             ax.set_ylabel("Training Steps")
         for ti in range(len(steps)):
             for si in range(len(sizes)):
-                v = grid[ti, si]
+                v = grid_mean[ti, si]
+                cnt = int(grid_n[ti, si])
                 if not np.isnan(v):
+                    txt = f"{v:.1f}%\n(n={cnt})" if cnt > 1 else f"{v:.1f}%"
                     ax.text(
                         si,
                         ti,
-                        f"{v:.1f}%",
+                        txt,
                         ha="center",
                         va="center",
                         color="black" if v >= 94.0 else "white",
-                        fontsize=8,
+                        fontsize=7.6,
                         fontweight="bold",
                     )
         fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
 
     fig.suptitle(
-        "PrestoV6 Scaling Grid: Model Size × Training Steps (% of Best External SoTA)",
+        "PrestoV6 Scaling Grid: Model Size × Training Steps (Mean % of Best External SoTA)",
         fontsize=13,
         fontweight="bold",
     )
@@ -272,7 +321,7 @@ def render_heatmaps_figure(records: list[dict[str, Any]], out_path: Path) -> Non
 
 
 def render_scaling_curves_figure(records: list[dict[str, Any]], out_path: Path) -> None:
-    """Figure 2: 2×4 log-param scaling curves overlaid with external SoTA & v5.2 reference lines."""
+    """Figure 2: 2×4 log-param scaling curves (mean ± SD across replicates + individual points)."""
     sizes, _, steps = _size_groups(records)
     fig, axes = plt.subplots(2, 4, figsize=(18.5, 8.8), constrained_layout=True)
     cmap = plt.get_cmap("plasma")
@@ -282,20 +331,31 @@ def render_scaling_curves_figure(records: list[dict[str, Any]], out_path: Path) 
         title, denom = EXTERNAL_SOTA[m_key]
 
         for ti, st in enumerate(steps):
-            xs, ys = [], []
+            xs, ys, sds = [], [], []
+            raw_x, raw_y = [], []
             for sz in sizes:
                 vals = [
-                    _metric_value(r, m_key)
+                    100.0 * v / denom
                     for r in records
                     if int(r["params"]) == sz and int(r["step"]) == st
+                    if (v := _metric_value(r, m_key)) is not None
                 ]
-                vals_clean = [v for v in vals if v is not None]
-                if vals_clean:
+                if vals:
+                    mu, sd, _ = _mean_std_n(vals)
                     xs.append(sz / 1e6)
-                    ys.append(100.0 * max(vals_clean) / denom)
+                    ys.append(mu)
+                    sds.append(sd)
+                    for vv in vals:
+                        raw_x.append(sz / 1e6)
+                        raw_y.append(vv)
             if xs:
                 color = cmap(0.12 + 0.76 * ti / max(1, len(steps) - 1))
                 ax.plot(xs, ys, marker="o", linewidth=2.1, color=color, label=f"step {st}")
+                if any(s > 0 for s in sds):
+                    y_arr = np.array(ys)
+                    s_arr = np.array(sds)
+                    ax.fill_between(xs, y_arr - s_arr, y_arr + s_arr, color=color, alpha=0.16)
+                    ax.scatter(raw_x, raw_y, color=color, s=16, alpha=0.55)
 
         for ref_name, ref_raw, ref_col in EXTRA_REFERENCES.get(m_key, []):
             ref_pct = 100.0 * ref_raw / denom
@@ -312,7 +372,7 @@ def render_scaling_curves_figure(records: list[dict[str, Any]], out_path: Path) 
         ax.legend(fontsize=6.8, loc="lower right", framealpha=0.88)
 
     fig.suptitle(
-        "PrestoV6 Log-Parameter Scaling Curves vs. External Predictors & Legacy v5.2",
+        "PrestoV6 Log-Parameter Scaling Curves (Mean ± SD Across Replicates vs. External SoTA)",
         fontsize=13,
         fontweight="bold",
     )
@@ -322,13 +382,12 @@ def render_scaling_curves_figure(records: list[dict[str, Any]], out_path: Path) 
 
 
 def render_convergence_and_pres_vs_ms_figure(records: list[dict[str, Any]], out_path: Path) -> None:
-    """Figure 3: Step convergence trajectories + MS-free ``Pres`` vs. ``MS_Obs`` separation."""
-    sizes, size_labels, _ = _size_groups(records)
-    latest = _latest_per_size(records)
+    """Figure 3: Step convergence trajectories (mean ± SD) + MS-free ``Pres`` vs. ``MS_Obs``."""
+    sizes, size_labels, steps = _size_groups(records)
+    latest_reps = _latest_replicates_per_size(records)
     fig, axes = plt.subplots(2, 3, figsize=(16.5, 9.0), constrained_layout=True)
     cmap = plt.get_cmap("tab10")
 
-    # Top row: convergence vs. training step per model size
     conv_specs = [
         ("ppv_1to99_I_ms", "Class I MS 1:99 (% NMP4.2 EL)", 0.5162),
         ("ppv_1to99_II_ms", "Class II MS 1:99 (% NMPII4.3 EL)", 0.4331),
@@ -337,20 +396,27 @@ def render_convergence_and_pres_vs_ms_figure(records: list[dict[str, Any]], out_
     for col, (m_key, title, denom) in enumerate(conv_specs):
         ax = axes[0, col]
         for si, sz in enumerate(sizes):
-            pts = sorted(
-                (int(r["step"]), _metric_value(r, m_key)) for r in records if int(r["params"]) == sz
-            )
-            pts_c = [(st, 100.0 * v / denom) for st, v in pts if v is not None]
-            if pts_c:
+            xs, ys, sds = [], [], []
+            for st in steps:
+                vals = [
+                    100.0 * v / denom
+                    for r in records
+                    if int(r["params"]) == sz and int(r["step"]) == st
+                    if (v := _metric_value(r, m_key)) is not None
+                ]
+                if vals:
+                    mu, sd, _ = _mean_std_n(vals)
+                    xs.append(st)
+                    ys.append(mu)
+                    sds.append(sd)
+            if xs:
                 lbl = size_labels[sz].replace("\n", " ")
-                ax.plot(
-                    [x[0] for x in pts_c],
-                    [x[1] for x in pts_c],
-                    marker="o",
-                    linewidth=2.0,
-                    color=cmap(si % 10),
-                    label=lbl,
-                )
+                c = cmap(si % 10)
+                ax.plot(xs, ys, marker="o", linewidth=2.0, color=c, label=lbl)
+                if any(s > 0 for s in sds):
+                    y_arr = np.array(ys)
+                    s_arr = np.array(sds)
+                    ax.fill_between(xs, y_arr - s_arr, y_arr + s_arr, color=c, alpha=0.16)
         ax.axhline(100.0, color="#2e7d32", linestyle="--", linewidth=1.2, label="100% SoTA")
         ax.set_title(f"Convergence: {title}", fontsize=10, fontweight="bold")
         ax.set_xlabel("Training Step")
@@ -359,7 +425,6 @@ def render_convergence_and_pres_vs_ms_figure(records: list[dict[str, Any]], out_
         ax.grid(True, alpha=0.25)
         ax.legend(fontsize=7.5, loc="lower right")
 
-    # Bottom row: MS-free Pres vs MS_Obs (Pres + ms_response) across model sizes
     ms_pairs = [
         ("ppv_1to99_I_pres", "ppv_1to99_I_ms", "Class I 1:99 (Pres vs. MS_Obs)", 0.5162),
         ("ppv_1to999_I_pres", "ppv_1to999_I_ms", "Class I 1:999 (Pres vs. MS_Obs)", 0.2321),
@@ -369,11 +434,41 @@ def render_convergence_and_pres_vs_ms_figure(records: list[dict[str, Any]], out_
     w = 0.36
     for col, (k_pres, k_ms, title, denom) in enumerate(ms_pairs):
         ax = axes[1, col]
-        p_vals = [100.0 * (_metric_value(latest[s], k_pres) or 0.0) / denom for s in sizes]
-        m_vals = [100.0 * (_metric_value(latest[s], k_ms) or 0.0) / denom for s in sizes]
-        b1 = ax.bar(x_pos - w / 2, p_vals, width=w, label="Pres (MS-free)", color="#42a5f5")
+        p_mu, p_sd, m_mu, m_sd = [], [], [], []
+        for s in sizes:
+            pv = [
+                100.0 * v / denom
+                for r in latest_reps[s]
+                if (v := _metric_value(r, k_pres)) is not None
+            ]
+            mv = [
+                100.0 * v / denom
+                for r in latest_reps[s]
+                if (v := _metric_value(r, k_ms)) is not None
+            ]
+            pm, ps, _ = _mean_std_n(pv) if pv else (0.0, 0.0, 0)
+            mm, ms, _ = _mean_std_n(mv) if mv else (0.0, 0.0, 0)
+            p_mu.append(pm)
+            p_sd.append(ps)
+            m_mu.append(mm)
+            m_sd.append(ms)
+        b1 = ax.bar(
+            x_pos - w / 2,
+            p_mu,
+            yerr=p_sd if any(p_sd) else None,
+            capsize=3,
+            width=w,
+            label="Pres (MS-free)",
+            color="#42a5f5",
+        )
         b2 = ax.bar(
-            x_pos + w / 2, m_vals, width=w, label="MS_Obs (Pres + MS Bias)", color="#1e88e5"
+            x_pos + w / 2,
+            m_mu,
+            yerr=m_sd if any(m_sd) else None,
+            capsize=3,
+            width=w,
+            label="MS_Obs (Pres + MS Bias)",
+            color="#1e88e5",
         )
         ax.axhline(100.0, color="#2e7d32", linestyle="--", linewidth=1.2, label="100% Ext EL/Pres")
         ax.set_xticks(x_pos)
@@ -397,7 +492,7 @@ def render_convergence_and_pres_vs_ms_figure(records: list[dict[str, Any]], out_
         ax.legend(fontsize=7.5, loc="lower right")
 
     fig.suptitle(
-        "PrestoV6 Training Convergence & Biological Presentation (Pres) vs. MS_Obs Lift",
+        "PrestoV6 Convergence & Presentation (Pres) vs. MS_Obs Lift (Mean ± SD Across Replicates)",
         fontsize=13,
         fontweight="bold",
     )
@@ -413,11 +508,10 @@ def render_isolated_assays_and_geometry_figure(
 ) -> None:
     """Figure 4: Isolated binding assays, pure T-cell families, GrooveGeometry, and speed/VRAM."""
     sizes, size_labels, _ = _size_groups(records)
-    latest = _latest_per_size(records)
+    latest_reps = _latest_replicates_per_size(records)
     fig, axes = plt.subplots(2, 2, figsize=(16.0, 10.5), constrained_layout=True)
     cmap = plt.get_cmap("tab10")
 
-    # Panel A: Isolated Binding & Stability Assays
     ax_b = axes[0, 0]
     bind_keys = [
         ("ic50_i", "IC50 I\n(All)"),
@@ -431,9 +525,22 @@ def render_isolated_assays_and_geometry_figure(
     xb = np.arange(len(bind_keys))
     wb = 0.78 / max(1, len(sizes))
     for si, sz in enumerate(sizes):
-        vals = [_metric_value(latest[sz], k) or 0.0 for k, _ in bind_keys]
-        lbl = size_labels[sz].replace("\n", " ")
-        ax_b.bar(xb + (si - (len(sizes) - 1) / 2) * wb, vals, width=wb, label=lbl, color=cmap(si))
+        mus, sds = [], []
+        for k, _ in bind_keys:
+            vs = [v for r in latest_reps[sz] if (v := _metric_value(r, k)) is not None]
+            m_v, s_v, _ = _mean_std_n(vs) if vs else (0.0, 0.0, 0)
+            mus.append(m_v)
+            sds.append(s_v)
+        lbl = f"{size_labels[sz].replace(chr(10), ' ')} (n={len(latest_reps[sz])})"
+        ax_b.bar(
+            xb + (si - (len(sizes) - 1) / 2) * wb,
+            mus,
+            yerr=sds if any(sds) else None,
+            capsize=2.5,
+            width=wb,
+            label=lbl,
+            color=cmap(si),
+        )
     ax_b.set_xticks(xb)
     ax_b.set_xticklabels([lbl for _, lbl in bind_keys], fontsize=8)
     ax_b.set_ylabel("Spearman / Pearson Correlation")
@@ -442,7 +549,6 @@ def render_isolated_assays_and_geometry_figure(
     ax_b.grid(True, axis="y", alpha=0.25)
     ax_b.legend(fontsize=7.5)
 
-    # Panel B: Pure T-cell Assay Families (Multimer vs. Functional)
     ax_t = axes[0, 1]
     tc_keys = [
         ("cd8_multimer_auc", "CD8\nMultimer"),
@@ -456,9 +562,22 @@ def render_isolated_assays_and_geometry_figure(
     xt = np.arange(len(tc_keys))
     wt = 0.78 / max(1, len(sizes))
     for si, sz in enumerate(sizes):
-        vals = [_metric_value(latest[sz], k) or 0.0 for k, _ in tc_keys]
-        lbl = size_labels[sz].replace("\n", " ")
-        ax_t.bar(xt + (si - (len(sizes) - 1) / 2) * wt, vals, width=wt, label=lbl, color=cmap(si))
+        mus, sds = [], []
+        for k, _ in tc_keys:
+            vs = [v for r in latest_reps[sz] if (v := _metric_value(r, k)) is not None]
+            m_v, s_v, _ = _mean_std_n(vs) if vs else (0.0, 0.0, 0)
+            mus.append(m_v)
+            sds.append(s_v)
+        lbl = f"{size_labels[sz].replace(chr(10), ' ')} (n={len(latest_reps[sz])})"
+        ax_t.bar(
+            xt + (si - (len(sizes) - 1) / 2) * wt,
+            mus,
+            yerr=sds if any(sds) else None,
+            capsize=2.5,
+            width=wt,
+            label=lbl,
+            color=cmap(si),
+        )
     ax_t.axhline(0.5, color="#9e9e9e", linestyle=":", linewidth=1.1, label="Chance (0.50)")
     ax_t.set_xticks(xt)
     ax_t.set_xticklabels([lbl for _, lbl in tc_keys], fontsize=8)
@@ -472,15 +591,36 @@ def render_isolated_assays_and_geometry_figure(
     ax_t.grid(True, axis="y", alpha=0.25)
     ax_t.legend(fontsize=7.5)
 
-    # Panel C: Learned Continuous GrooveGeometry Openness (Largest Trained Model)
+    # Panel C: Mean learned GrooveGeometry openness across largest-size replicates
     ax_g = axes[1, 0]
-    best_rec = latest[sizes[-1]]
-    gg = best_rec.get("groove_geometry") or {}
-    alleles = list(gg.keys())
+    largest_reps = latest_reps[sizes[-1]]
+    alleles = sorted({a for r in largest_reps for a in (r.get("groove_geometry") or {})})
     if alleles:
         xg = np.arange(len(alleles))
-        open_n = [float(gg[a].get("open_n", 0.0)) for a in alleles]
-        open_c = [float(gg[a].get("open_c", 0.0)) for a in alleles]
+        open_n = [
+            float(
+                np.mean(
+                    [
+                        float((r.get("groove_geometry") or {})[a]["open_n"])
+                        for r in largest_reps
+                        if a in (r.get("groove_geometry") or {})
+                    ]
+                )
+            )
+            for a in alleles
+        ]
+        open_c = [
+            float(
+                np.mean(
+                    [
+                        float((r.get("groove_geometry") or {})[a]["open_c"])
+                        for r in largest_reps
+                        if a in (r.get("groove_geometry") or {})
+                    ]
+                )
+            )
+            for a in alleles
+        ]
         ax_g.bar(xg - 0.18, open_n, width=0.35, label="open_n (N-term)", color="#26a69a")
         ax_g.bar(xg + 0.18, open_c, width=0.35, label="open_c (C-term)", color="#ab47bc")
         ax_g.set_xticks(xg)
@@ -497,16 +637,19 @@ def render_isolated_assays_and_geometry_figure(
     )
     ax_g.grid(True, axis="y", alpha=0.25)
 
-    # Panel D: Training Throughput & Peak VRAM vs. Model Size
+    # Panel D: Training Throughput & Peak VRAM vs. Model Size (mean across replicates)
     ax_e = axes[1, 1]
     xs_m, sps, vram = [], [], []
     for sz in sizes:
-        rn = str(latest[sz].get("run_name", ""))
-        ts = telem_stats.get(rn)
-        if ts:
+        ts_list = [
+            telem_stats[str(r.get("run_id") or r.get("run_name", ""))]
+            for r in latest_reps[sz]
+            if str(r.get("run_id") or r.get("run_name", "")) in telem_stats
+        ]
+        if ts_list:
             xs_m.append(sz / 1e6)
-            sps.append(ts["median_s_per_step"])
-            vram.append(ts["peak_vram_gb"])
+            sps.append(float(np.mean([t["median_s_per_step"] for t in ts_list])))
+            vram.append(float(np.mean([t["peak_vram_gb"] for t in ts_list])))
     if xs_m:
         ln1 = ax_e.plot(
             xs_m, sps, marker="o", linewidth=2.0, color="#ef6c00", label="Median s/step"
@@ -536,7 +679,7 @@ def render_isolated_assays_and_geometry_figure(
     ax_e.grid(True, alpha=0.25)
 
     fig.suptitle(
-        "PrestoV6 Isolated Assay Breakdown, Learned Groove Physics & Compute Scaling",
+        "PrestoV6 Isolated Assay Breakdown, Learned Groove Physics & Compute Scaling (Mean ± SD)",
         fontsize=13,
         fontweight="bold",
     )
