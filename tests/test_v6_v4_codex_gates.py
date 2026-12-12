@@ -663,3 +663,76 @@ def test_p2b_wave9_apc_contrast_loss_and_p4b_release_gates() -> None:
     assert "chicken_clsII_BLB_02_01" in xsp_eval
     assert xsp_eval["chicken_clsII_BLB_02_01"]["auroc_pres"] is not None
     assert xsp_eval["chicken_clsII_BLB_02_01"]["ppv_physics"] is not None
+
+
+def test_q5_thymic_tolerance_isolation_and_monotonicity() -> None:
+    """Q5 thymic tolerance strictly boosts foreign vs self human T-cell without touching Q0–Q4."""
+    from presto.models.thymic_tolerance import HumanThymicIndex
+
+    # Synthetic mini human proteome containing "NLVPMVATV" as a self peptide
+    idx_self = HumanThymicIndex.from_sequences(["AAACCCNLVPMVATVGGGDDD"], source_label="mini_self")
+    idx_foreign = HumanThymicIndex.from_sequences(
+        ["MMMMMMMMMMMMMMMMMMMMM"], source_label="mini_for"
+    )
+
+    a02 = resolve_mhc("HLA-A*02:01")
+    a02_mouse = replace(a02, species1="Mus musculus", species2="Mus musculus")
+    cfg = PrestoV6Config(
+        d_model=32,
+        n_layers=1,
+        n_heads=4,
+        d_ff=64,
+        pocket_rank=8,
+        pocket_hidden=16,
+        apc_dim=16,
+        use_thymic_tolerance=True,
+    )
+    torch.manual_seed(7)
+    m_self = PrestoV6(cfg, thymic_index=idx_self).eval()
+    m_for = PrestoV6(cfg, thymic_index=idx_foreign).eval()
+    m_for.load_state_dict(m_self.state_dict())
+
+    row_human = Observation(
+        observation_id="thym_h",
+        endpoint="tcell_response",
+        source="iedb",
+        peptide="NLVPMVATV",
+        mhc=(a02,),
+        context=Context(species={"host": "Homo sapiens"}, delivery="exogenous_peptide"),
+        tcell_track=TCellTrack(family="pmhc_multimer", response="binding", method="multimer"),
+        split="validation",
+    )
+    row_mouse = Observation(
+        observation_id="thym_m",
+        endpoint="tcell_response",
+        source="iedb",
+        peptide="NLVPMVATV",
+        mhc=(a02_mouse,),
+        context=Context(species={"host": "Mus musculus"}, delivery="exogenous_peptide"),
+        tcell_track=TCellTrack(family="pmhc_multimer", response="binding", method="multimer"),
+        split="validation",
+    )
+
+    with torch.no_grad():
+        bs = m_self.forward_batch([row_human, row_mouse], compute_receptors=False)
+        bf = m_for.forward_batch([row_human, row_mouse], compute_receptors=False)
+
+    # 1. Human foreign score strictly exceeds human self score across all T-cell families
+    assert float(bf["primary_values"][0].item()) > float(bs["primary_values"][0].item()) + 0.1
+    for fam in (
+        "pmhc_multimer",
+        "soluble_factor_release",
+        "activation_or_proliferation",
+        "cytotoxicity",
+    ):
+        assert float(bf["q5_cands"]["tcell_values"][fam][0].item()) > float(
+            bs["q5_cands"]["tcell_values"][fam][0].item()
+        )
+
+    # 2. Non-human host is strictly masked to 0.0 (no cross-species leakage of human proteome)
+    assert torch.allclose(bf["primary_values"][1], bs["primary_values"][1], atol=1e-6)
+
+    # 3. Q0, Q3, and Q4 are 100% invariant to thymic tolerance
+    assert torch.allclose(bf["q0_pairs"]["log10_kd"], bs["q0_pairs"]["log10_kd"], atol=1e-6)
+    assert torch.allclose(bf["row_log_n_surface"], bs["row_log_n_surface"], atol=1e-6)
+    assert torch.allclose(bf["q4"]["ms_observation"], bs["q4"]["ms_observation"], atol=1e-6)

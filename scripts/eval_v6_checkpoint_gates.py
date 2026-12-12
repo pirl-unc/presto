@@ -99,7 +99,7 @@ def load_v6_model_from_checkpoint(ckpt_path: Path, device: torch.device) -> tupl
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
     mc = dict(ckpt.get("model_config") or {})
     cfg_fields = set(PrestoV6Config.__dataclass_fields__.keys())
-    clean_mc = {}
+    clean_mc: dict[str, Any] = {}
     for k, v in mc.items():
         if k not in cfg_fields:
             continue

@@ -70,6 +70,7 @@ from .imgt_groove import (
 from .mhc_trafficking import MHCTraffickingModule, NUM_TRAFFICKING_ROUTES, TRAFFICKING_ROUTES
 from .ms_assay import MSAssayLayer, PEP_BIOPHYS_DIM, peptide_biophys_25
 from .receptor_docking import ReceptorDockingModule
+from .thymic_tolerance import THYMIC_FEATURE_DIM, HumanThymicIndex, thymic_foreignness_vector
 
 _LN2_OVER_60_LOG10 = math.log10(math.log(2.0) / 60.0)
 _AA_ASCII_LUT = np.zeros(128, dtype=np.int64)
@@ -250,6 +251,7 @@ class PrestoV6Config:
     enzymes: tuple[str, ...] = DEFAULT_ENZYMES
     assay_tracks: tuple[AssayTrack, ...] = DEFAULT_VERIFIED_ASSAY_TRACKS
     tcell_tracks: tuple[TCellTrack, ...] = ()
+    use_thymic_tolerance: bool = False
 
 
 @dataclass
@@ -1360,7 +1362,29 @@ class UnifiedEffectorAndTCellHead(nn.Module):
         self.track_offsets = nn.ParameterDict(
             {fam: nn.Parameter(torch.zeros(())) for fam in DEFAULT_TCELL_FAMILIES}
         )
+        self.use_thymic_tolerance = bool(config.use_thymic_tolerance)
+        if self.use_thymic_tolerance:
+            # Non-negative bounded weights on the 4 [0, 1] human proteome foreignness features:
+            # strictly Q5-only (zero connection to Q0–Q4) and monotonically increasing in
+            # foreignness (models central thymic negative selection).
+            self.family_thymic_theta_raw = nn.ParameterDict(
+                {
+                    fam: nn.Parameter(torch.full((THYMIC_FEATURE_DIM,), -1.5))
+                    for fam in DEFAULT_TCELL_FAMILIES
+                }
+            )
         self.ordinal_head = nn.Linear(d + 2, 3)
+
+    def _thymic_delta(
+        self,
+        fam: str,
+        thymic_feats: torch.Tensor | None,
+        like: torch.Tensor,
+    ) -> torch.Tensor:
+        if not self.use_thymic_tolerance or thymic_feats is None:
+            return torch.zeros_like(like)
+        w = F.softplus(self.family_thymic_theta_raw[fam]).clamp(max=1.5)
+        return (thymic_feats.to(device=like.device, dtype=like.dtype) * w).sum(dim=-1)
 
     def forward_tcell_batch(
         self,
@@ -1371,6 +1395,8 @@ class UnifiedEffectorAndTCellHead(nn.Module):
         open_c: torch.Tensor,
         q3_pres: torch.Tensor,
         pep_pooled: torch.Tensor,
+        *,
+        thymic_feats: torch.Tensor | None = None,
     ) -> dict[str, Any]:
         """Batched per-family T-cell propensities & causal delivery logits over all ``M`` cands."""
         open_pair = torch.stack([open_n, open_c], dim=-1)
@@ -1378,11 +1404,13 @@ class UnifiedEffectorAndTCellHead(nn.Module):
         tcr_recog = self.tcr_recog_head(rec_in).squeeze(-1)
         aff_sig = 2.6 - log10_kd
 
+        mm_thym = self._thymic_delta("pmhc_multimer", thymic_feats, tcr_recog)
         mm_recog = tcr_recog + self.family_recog_heads["pmhc_multimer"](rec_in).squeeze(-1)
         mm_logit = (
             mm_recog
             + F.softplus(self.mm_aff_w) * aff_sig
             + F.softplus(self.mm_stab_w) * log10_hl
+            + mm_thym
             + self.mm_bias
         )
 
@@ -1396,11 +1424,13 @@ class UnifiedEffectorAndTCellHead(nn.Module):
             if fam == "pmhc_multimer":
                 continue
             fam_recog = tcr_recog + self.family_recog_heads[fam](rec_in).squeeze(-1)
+            fam_thym = self._thymic_delta(fam, thymic_feats, tcr_recog)
             stab_term = F.softplus(self.family_stab_w[fam]) * log10_hl
             endog_fam = (
                 fam_recog
                 + F.softplus(self.family_pres_w[fam]) * q3_pres
                 + stab_term
+                + fam_thym
                 + self.func_bias
                 + self.track_offsets[fam]
             )
@@ -1408,6 +1438,7 @@ class UnifiedEffectorAndTCellHead(nn.Module):
                 fam_recog
                 + F.softplus(self.family_exog_aff_w[fam]) * aff_sig
                 + stab_term
+                + fam_thym
                 + self.func_bias
                 + self.track_offsets[fam]
             )
@@ -1469,9 +1500,15 @@ class UnifiedEffectorAndTCellHead(nn.Module):
 class PrestoV6(nn.Module):
     """Vectorized, zero-sidecar 6-module pan-MHC-class, pan-species causal DAG."""
 
-    def __init__(self, config: PrestoV6Config | None = None) -> None:
+    def __init__(
+        self,
+        config: PrestoV6Config | None = None,
+        *,
+        thymic_index: HumanThymicIndex | None = None,
+    ) -> None:
         super().__init__()
         self.config = config or PrestoV6Config()
+        self._thymic_index = thymic_index
         self.encoder = SequenceEncoder(
             d_model=self.config.d_model,
             n_layers=self.config.n_layers,
@@ -1730,6 +1767,32 @@ class PrestoV6(nn.Module):
             row_log10_hl = row_log10_hl.index_copy(0, best_r_t, c_hl.index_select(0, best_c_t))
 
             # Q5: ONE batched T-cell head + ONE deduplicated docking pass [U_mhc × R]
+            cand_thymic: torch.Tensor | None = None
+            if self.config.use_thymic_tolerance:
+                thym_rows: list[tuple[float, float, float, float]] = []
+                for obs in rows:
+                    sp_map = {
+                        **(obs.context.species or {}),
+                        **(obs.context.species_overrides or {}),
+                    }
+                    sp_raw = str(
+                        sp_map.get("host")
+                        or sp_map.get("tcell")
+                        or sp_map.get("apc")
+                        or (obs.mhc[0].species1 if obs.mhc else "")
+                        or (obs.mhc[0].species2 if obs.mhc else "")
+                        or ""
+                    ).lower()
+                    is_human = ("homo" in sp_raw or "human" in sp_raw) if sp_raw else True
+                    if is_human:
+                        thym_rows.append(
+                            thymic_foreignness_vector(obs.peptide, index=self._thymic_index)
+                        )
+                    else:
+                        thym_rows.append((0.0, 0.0, 0.0, 0.0))
+                row_thymic = torch.tensor(thym_rows, device=dev, dtype=dt)
+                cand_thymic = row_thymic.index_select(0, cand_row_t)
+
             q5_cands = self.effector_tcell.forward_tcell_batch(
                 c_kd,
                 c_hl,
@@ -1738,6 +1801,7 @@ class PrestoV6(nn.Module):
                 c_oc,
                 q23_cands["log_n_surface"],
                 pep_pooled.index_select(0, cand_row_t),
+                thymic_feats=cand_thymic,
             )
             if resolved_recs:
                 rec_encs = [

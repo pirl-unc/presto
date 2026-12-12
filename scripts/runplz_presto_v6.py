@@ -857,6 +857,7 @@ def run_presto_v6(
     sync_volume: bool = True,
     resume_from: str = "",
     warm_start_from: str = "",
+    use_thymic_tolerance: bool = False,
 ) -> dict[str, Any]:
     from collections import Counter
 
@@ -1175,8 +1176,20 @@ def run_presto_v6(
         d_ff=arch_dims["d_ff"],
         pocket_rank=arch_dims["pocket_rank"],
         pocket_hidden=arch_dims["pocket_hidden"],
+        use_thymic_tolerance=bool(use_thymic_tolerance),
     )
-    model = PrestoV6(v6_cfg).to(device)
+    thym_idx = None
+    if use_thymic_tolerance:
+        from presto.models.thymic_tolerance import HumanThymicIndex
+
+        thym_p = _fetch("reference/human_thymic_index_v1.npz")
+        os.environ["PRESTO_THYMIC_INDEX_PATH"] = str(thym_p)
+        thym_idx = HumanThymicIndex.load(thym_p)
+        print(
+            f"[v6] Loaded HumanThymicIndex ({thym_idx.num_proteins:,} proteins) from {thym_p}",
+            flush=True,
+        )
+    model = PrestoV6(v6_cfg, thymic_index=thym_idx).to(device)
     n_params = sum(p.numel() for p in model.parameters())
     opt = torch.optim.AdamW(build_v6_param_groups(model, lr=lr, weight_decay=1e-2))
     famo = FAMOBalancer(
@@ -1447,6 +1460,7 @@ def main(
     sync_volume: bool = True,
     resume_from: str = "",
     warm_start_from: str = "",
+    use_thymic_tolerance: bool = False,
 ) -> None:
     res = run_presto_v6.remote(
         run_name=run_name,
@@ -1467,5 +1481,6 @@ def main(
         sync_volume=sync_volume,
         resume_from=resume_from,
         warm_start_from=warm_start_from,
+        use_thymic_tolerance=use_thymic_tolerance,
     )
     print(json.dumps(res, indent=2))
