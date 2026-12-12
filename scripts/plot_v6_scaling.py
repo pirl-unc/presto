@@ -223,6 +223,32 @@ def load_scaling_records(
                 records.append(rec)
                 if telem_entry is not None:
                     telem_stats[run_id] = telem_entry
+
+        # Enrich matching (run_id, step) records with offline Gate 1–4 audits when present
+        # without mutating native val_trajectory headline metrics.
+        for gate_p in sorted(root.rglob("gates_report.json")):
+            try:
+                gr = json.loads(gate_p.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            ci = gr.get("checkpoint_info") or {}
+            g_rid = str(ci.get("run_id") or "")
+            g_step = int(gr.get("step") or ci.get("step") or 0)
+            if not g_rid or g_step <= 0:
+                continue
+            target = seen.get((g_rid, g_step))
+            if target is None:
+                continue
+            for field in (
+                "ppv_1to99_I_physics",
+                "ppv_1to99_II_physics",
+                "cross_species_val",
+                "q1_direct_cleavage_val",
+                "mechanistic_audit",
+                "release_gates",
+            ):
+                if target.get(field) is None and gr.get(field) is not None:
+                    target[field] = gr[field]
     return records, telem_stats
 
 
@@ -712,16 +738,21 @@ def render_codex_gates_figure(
     ax_a = axes[0, 0]
     x = np.arange(len(latest))
     w = 0.25
-    i_phys = [float(r.get("ppv_1to99_I_physics") or 0.0) for r in latest]
+    i_phys_raw = [_metric_value(r, "ppv_1to99_I_physics") for r in latest]
     i_pres = [float(r.get("ppv_1to99_I_pres") or 0.0) for r in latest]
     i_ms = [float(r.get("ppv_1to99_I_ms") or 0.0) for r in latest]
-    ii_phys = [float(r.get("ppv_1to99_II_physics") or 0.0) for r in latest]
+    ii_phys_raw = [_metric_value(r, "ppv_1to99_II_physics") for r in latest]
     ii_pres = [float(r.get("ppv_1to99_II_pres") or 0.0) for r in latest]
     ii_ms = [float(r.get("ppv_1to99_II_ms") or 0.0) for r in latest]
-    ax_a.bar(x - w, i_phys, width=w, color="#43a047", label="Cls I Pure-Physics")
+    i_phys_x = [xi - w for xi, v in zip(x, i_phys_raw, strict=True) if v is not None]
+    i_phys_y = [float(v) for v in i_phys_raw if v is not None]
+    if i_phys_y:
+        ax_a.bar(i_phys_x, i_phys_y, width=w, color="#43a047", label="Cls I Pure-Physics")
     ax_a.bar(x, i_pres, width=w, color="#1e88e5", label="Cls I Full Pres")
     ax_a.bar(x + w, i_ms, width=w, color="#1565c0", alpha=0.65, label="Cls I MS_Obs")
-    ax_a.plot(x - w, ii_phys, "o--", color="#fb8c00", label="Cls II Pure-Physics")
+    ii_phys_arr = [float(v) if v is not None else float("nan") for v in ii_phys_raw]
+    if any(v is not None for v in ii_phys_raw):
+        ax_a.plot(x - w, ii_phys_arr, "o--", color="#fb8c00", label="Cls II Pure-Physics")
     ax_a.plot(x, ii_pres, "s-", color="#e53935", label="Cls II Full Pres")
     ax_a.plot(x + w, ii_ms, "^:", color="#8e24aa", label="Cls II MS_Obs")
     ax_a.set_xticks(x)
@@ -754,29 +785,48 @@ def render_codex_gates_figure(
     ax_b.legend(fontsize=8)
     ax_b.grid(True, alpha=0.25)
 
-    # Panel C: Gate 3 Out-of-Species Unseen-Peptide AUROC
+    # Panel C: Gate 3 Out-of-Species Unseen-Peptide AUROC (Pure-Physics vs Full Pres)
     ax_c = axes[1, 0]
     xsp_runs = [r for r in latest if r.get("cross_species_val")]
     if xsp_runs:
         cohorts = sorted({c for r in xsp_runs for c in (r.get("cross_species_val") or {}).keys()})
         xc = np.arange(len(cohorts))
-        wc = 0.8 / max(1, len(xsp_runs))
-        for ri, r in enumerate(xsp_runs):
-            vals = [
-                float((r["cross_species_val"].get(c) or {}).get("auroc_pres") or 0.0)
+        if len(xsp_runs) == 1:
+            r0 = xsp_runs[0]
+            pres_v = [
+                float((r0["cross_species_val"].get(c) or {}).get("auroc_pres") or 0.0)
                 for c in cohorts
             ]
-            ax_c.bar(
-                xc + (ri - 0.5 * (len(xsp_runs) - 1)) * wc,
-                vals,
-                width=wc,
-                label=str(r.get("run_name") or r.get("run_id"))[:22],
-            )
+            phys_v = [
+                float((r0["cross_species_val"].get(c) or {}).get("auroc_physics") or 0.0)
+                for c in cohorts
+            ]
+            ms_v = [
+                float((r0["cross_species_val"].get(c) or {}).get("auroc_ms") or 0.0)
+                for c in cohorts
+            ]
+            wc = 0.26
+            ax_c.bar(xc - wc, phys_v, width=wc, color="#43a047", label="Pure-Physics")
+            ax_c.bar(xc, pres_v, width=wc, color="#1e88e5", label="Full Pres")
+            ax_c.bar(xc + wc, ms_v, width=wc, color="#8e24aa", alpha=0.75, label="MS_Obs")
+        else:
+            wc = 0.8 / max(1, len(xsp_runs))
+            for ri, r in enumerate(xsp_runs):
+                vals = [
+                    float((r["cross_species_val"].get(c) or {}).get("auroc_pres") or 0.0)
+                    for c in cohorts
+                ]
+                ax_c.bar(
+                    xc + (ri - 0.5 * (len(xsp_runs) - 1)) * wc,
+                    vals,
+                    width=wc,
+                    label=str(r.get("run_name") or r.get("run_id"))[:22],
+                )
         ax_c.axhline(0.5, color="#757575", linestyle=":", linewidth=1.0)
         ax_c.set_xticks(xc)
         ax_c.set_xticklabels(cohorts, rotation=20, ha="right", fontsize=8)
-        ax_c.set_ylim(0.0, 1.02)
-        ax_c.set_ylabel("Unseen-Peptide Pres AUROC")
+        ax_c.set_ylim(0.0, 1.05)
+        ax_c.set_ylabel("Unseen-Peptide AUROC")
         ax_c.legend(fontsize=8)
     else:
         ax_c.text(
