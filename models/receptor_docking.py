@@ -83,6 +83,8 @@ class ReceptorDockingModule(nn.Module):
         enc_r2: torch.Tensor | None,
         *,
         has_stalk: torch.Tensor | None = None,
+        has_s1: torch.Tensor | None = None,
+        has_s2: torch.Tensor | None = None,
         has_r1: torch.Tensor | None = None,
         has_r2: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
@@ -90,20 +92,46 @@ class ReceptorDockingModule(nn.Module):
         lead = enc_g1.shape[:-1]
         dev, dt = enc_g1.device, enc_g1.dtype
 
+        miss1 = self.missing_stalk1.to(device=dev, dtype=dt).expand(*lead, -1)
+        miss2 = self.missing_stalk2.to(device=dev, dtype=dt).expand(*lead, -1)
         if enc_s1 is None:
-            s1 = self.missing_stalk1.to(device=dev, dtype=dt).expand(*lead, -1)
+            s1 = miss1
         else:
-            s1 = enc_s1.to(device=dev, dtype=dt)
+            s1_raw = enc_s1.to(device=dev, dtype=dt)
+            if has_s1 is not None:
+                s1 = torch.where(
+                    has_s1.to(device=dev, dtype=dt).reshape(*lead, 1) > 0.5, s1_raw, miss1
+                )
+            else:
+                s1 = s1_raw
         if enc_s2 is None:
-            s2 = self.missing_stalk2.to(device=dev, dtype=dt).expand(*lead, -1)
+            s2 = miss2
         else:
-            s2 = enc_s2.to(device=dev, dtype=dt)
-        if has_stalk is None:
+            s2_raw = enc_s2.to(device=dev, dtype=dt)
+            if has_s2 is not None:
+                s2 = torch.where(
+                    has_s2.to(device=dev, dtype=dt).reshape(*lead, 1) > 0.5, s2_raw, miss2
+                )
+            else:
+                s2 = s2_raw
+        if has_stalk is not None:
+            hs = has_stalk.to(device=dev, dtype=dt).reshape(*lead, 1)
+        elif has_s1 is not None or has_s2 is not None:
+            h1 = (
+                has_s1.to(device=dev, dtype=dt).reshape(*lead, 1)
+                if has_s1 is not None
+                else enc_g1.new_full((*lead, 1), 1.0 if enc_s1 is not None else 0.0)
+            )
+            h2 = (
+                has_s2.to(device=dev, dtype=dt).reshape(*lead, 1)
+                if has_s2 is not None
+                else enc_g1.new_full((*lead, 1), 1.0 if enc_s2 is not None else 0.0)
+            )
+            hs = ((h1 > 0.5) | (h2 > 0.5)).to(dtype=dt)
+        else:
             hs = enc_g1.new_full(
                 (*lead, 1), 1.0 if (enc_s1 is not None or enc_s2 is not None) else 0.0
             )
-        else:
-            hs = has_stalk.to(device=dev, dtype=dt).reshape(*lead, 1)
 
         if enc_r1 is None:
             r1 = self.missing_rec1.to(device=dev, dtype=dt).expand(*lead, -1)
