@@ -243,6 +243,14 @@ def main() -> None:
     xsp_val = read_observations_parquet(xsp_p)
 
     model, ckpt_info = load_v6_model_from_checkpoint(ckpt_p, device)
+    if model.config.use_thymic_tolerance:
+        from presto.models.thymic_tolerance import HumanThymicIndex
+
+        thym_p = _get(
+            "reference/human_thymic_index_v1.npz",
+            Path("data/reference/human_thymic_index_v1.npz"),
+        )
+        model._thymic_index = HumanThymicIndex.load(thym_p)
     rec = evaluate_v6_suites(
         model,
         aff_val=aff_val,
