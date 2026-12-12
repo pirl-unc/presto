@@ -939,7 +939,7 @@ def test_issue_212_immutable_run_ids_and_plot_replicates(tmp_path: Path) -> None
     rep_recs, rep_telem = plot_v6.load_scaling_records([d_rep])
     assert len(rep_recs) == 2
     figs = plot_v6.render_all_figures(rep_recs, rep_telem, tmp_path / "figs")
-    assert len(figs) == 4 and all(p.is_file() and p.stat().st_size > 15_000 for p in figs)
+    assert len(figs) == 5 and all(p.is_file() and p.stat().st_size > 15_000 for p in figs)
 
 
 # ---------------------------------------------------------------------------
