@@ -1,16 +1,20 @@
-"""Presto v6 From-Scratch Colab Training & Full Held-Out Validation Runner.
+"""Presto v6 Backend-Agnostic Training & Full Held-Out Validation Runner (via ``runplz``).
 
-Trains the 6-module, zero-sidecar ``PrestoV6`` (5.29M params) from scratch on Google Colab
-(A100 or L4, zero Modal GPU spend) across the full multi-modality Hitlist + NetMHCstabpan
-corpus with ONE shared class-agnostic ``5..40`` OTF decoy pool, FAMO, In-Bag Listwise
-InfoNCE, scoped pairwise ranking, and live sequence-conditioned ``ReceptorDockingModule``
-supervision — evaluated apples-to-apples on our exact held-out 1:99 / 1:999 PPV, IC50 I/II,
-Clean HL74, CD8/CD4 T-cell, and continuous GrooveGeometry benchmarks.
+Trains the 6-module, zero-sidecar ``PrestoV6`` from scratch across any ``runplz`` backend:
+
+  - Google Colab: ``PRESTO_GPU=L4 runplz colab scripts/runplz_presto_v6.py ...``
+  - Modal GPU:    ``PRESTO_GPU=H100! runplz modal scripts/runplz_presto_v6.py ...``
+  - Local Docker: ``runplz local scripts/runplz_presto_v6.py ...``
+
+Supports built-in scaling presets (``S_2.6M``, ``M_5.3M``, ``L_15M``, ``XL_32M``) plus
+custom architecture overrides and logs full ``(size_preset, params, step, val_metrics)``
+trajectories for ``scripts/plot_v6_scaling.py``.
 """
 
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
 import gzip
 import json
 import math
@@ -20,7 +24,7 @@ import random
 import time
 from typing import Any
 
-from runplz import App, ColabConfig, Image
+from runplz import App, ColabConfig, Image, ModalConfig
 
 EXP_NAME = "2026-12-12_presto-v6-unified-causal-dag"
 VOLUME_NAME = os.environ.get("PRESTO_MODAL_VOLUME", "presto-checkpoints")
@@ -30,9 +34,54 @@ QUANT_APC_V2_VOL_DIR = "2026-12-10_hitlist2109-quant-and-mech"
 VAL_PARQUET_VOL_DIR = "2026-12-10_canonical-val-parquet"
 PPV_EXP_NAME = "2026-12-02_1010_antigravity_v44-ppv-percentile-rank-ms-benchmark"
 
-REQUESTED_GPU = os.environ.get("PRESTO_COLAB_GPU", "L4")
-_MIN_VRAM_GB = 38 if "A100" in REQUESTED_GPU.upper() else 20
-_COLAB_HIGH_MEM = "A100" not in REQUESTED_GPU.upper()
+SIZE_PRESETS: dict[str, dict[str, int]] = {
+    "S_2.6M": {
+        "d_model": 192,
+        "n_layers": 3,
+        "n_heads": 6,
+        "d_ff": 768,
+        "pocket_rank": 24,
+        "pocket_hidden": 128,
+    },
+    "M_5.3M": {
+        "d_model": 256,
+        "n_layers": 4,
+        "n_heads": 8,
+        "d_ff": 1024,
+        "pocket_rank": 32,
+        "pocket_hidden": 192,
+    },
+    "L_15M": {
+        "d_model": 384,
+        "n_layers": 6,
+        "n_heads": 8,
+        "d_ff": 1536,
+        "pocket_rank": 48,
+        "pocket_hidden": 256,
+    },
+    "XL_32M": {
+        "d_model": 512,
+        "n_layers": 8,
+        "n_heads": 8,
+        "d_ff": 2048,
+        "pocket_rank": 64,
+        "pocket_hidden": 384,
+    },
+}
+
+REQUESTED_GPU = (
+    os.environ.get("PRESTO_GPU")
+    or os.environ.get("PRESTO_MODAL_GPU")
+    or os.environ.get("PRESTO_COLAB_GPU")
+    or "L4"
+)
+_GPU_UPPER = REQUESTED_GPU.upper()
+_MIN_VRAM_GB = (
+    75
+    if ("H100" in _GPU_UPPER or "H200" in _GPU_UPPER or "A100-80" in _GPU_UPPER)
+    else (38 if "A100" in _GPU_UPPER else 20)
+)
+_COLAB_HIGH_MEM = "A100" not in _GPU_UPPER and "H100" not in _GPU_UPPER
 
 _REPO_EXCLUDES = (
     ".git",
@@ -114,6 +163,8 @@ _BASE_ENV = {
     "PYTHONDONTWRITEBYTECODE": "1",
     "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     "PRESTO_MODAL_VOLUME": VOLUME_NAME,
+    "PRESTO_GPU": REQUESTED_GPU,
+    "PRESTO_MODAL_GPU": REQUESTED_GPU,
     "PRESTO_COLAB_GPU": REQUESTED_GPU,
     **_resolve_local_modal_env(),
 }
@@ -138,6 +189,10 @@ image = (
 
 app = App(
     "presto-v6-unified-causal-dag",
+    modal_config=ModalConfig(
+        detach=False,
+        exclude=_REPO_EXCLUDES,
+    ),
     colab_config=ColabConfig(
         auth="oauth2",
         high_mem=_COLAB_HIGH_MEM,
@@ -149,25 +204,74 @@ app = App(
 )
 
 
+def resolve_v6_model_config(
+    size_preset: str = "M_5.3M",
+    *,
+    d_model: int = 0,
+    n_layers: int = 0,
+    n_heads: int = 0,
+    d_ff: int = 0,
+    pocket_rank: int = 0,
+    pocket_hidden: int = 0,
+) -> dict[str, int]:
+    """Resolve a named ``PrestoV6`` size preset plus optional positive integer overrides."""
+    if size_preset not in SIZE_PRESETS:
+        valid = ", ".join(sorted(SIZE_PRESETS))
+        raise ValueError(f"Unknown size_preset {size_preset!r}; choose from: {valid}")
+    cfg = dict(SIZE_PRESETS[size_preset])
+    overrides = {
+        "d_model": d_model,
+        "n_layers": n_layers,
+        "n_heads": n_heads,
+        "d_ff": d_ff,
+        "pocket_rank": pocket_rank,
+        "pocket_hidden": pocket_hidden,
+    }
+    for k, v in overrides.items():
+        if v > 0:
+            cfg[k] = int(v)
+    return cfg
+
+
+def _detect_backend() -> str:
+    if Path("/volume").is_dir() and os.environ.get("MODAL_TASK_ID"):
+        return "modal"
+    if os.environ.get("COLAB_RELEASE_TAG") or os.environ.get("COLAB_GPU"):
+        return "colab"
+    if os.environ.get("RUNPLZ_OUT"):
+        return "runplz_other"
+    return "local"
+
+
 @app.function(
     image=image,
     gpu=REQUESTED_GPU,
     min_cpu=8,
-    min_memory=12,
+    min_memory=16,
     timeout=36000,
     env=_BASE_ENV,
+    volumes={"/volume": VOLUME_NAME},
     preconditions={"gpu_count": 1, "gpu_memory_gb": _MIN_VRAM_GB, "disk_free_gb": 25},
 )
 def run_presto_v6(
     run_name: str = "V6_unified_6mod_scratch",
+    size_preset: str = "M_5.3M",
     steps: int = 3000,
     batch_size: int = 128,
     lr: float = 3e-4,
     warmup_steps: int = 200,
     eval_every_steps: int = 500,
     seed: int = 42,
+    d_model: int = 0,
+    n_layers: int = 0,
+    n_heads: int = 0,
+    d_ff: int = 0,
+    pocket_rank: int = 0,
+    pocket_hidden: int = 0,
+    local_data_dir: str = "",
+    sync_volume: bool = True,
+    resume_from: str = "",
 ) -> dict[str, Any]:
-    import modal
     import numpy as np
     import pyarrow.parquet as pq
     from scipy.stats import spearmanr
@@ -198,64 +302,115 @@ def run_presto_v6(
         if torch.cuda.is_available()
         else 0.0
     )
+    backend = _detect_backend()
+    arch_dims = resolve_v6_model_config(
+        size_preset,
+        d_model=d_model,
+        n_layers=n_layers,
+        n_heads=n_heads,
+        d_ff=d_ff,
+        pocket_rank=pocket_rank,
+        pocket_hidden=pocket_hidden,
+    )
     print(
-        f"[v6] Starting {run_name} steps={steps} bs={batch_size} lr={lr} "
-        f"gpu={gpu_name} ({vram_gb:.2f} GB)",
+        f"[v6] Starting {run_name} backend={backend} preset={size_preset} "
+        f"dims={arch_dims} steps={steps} bs={batch_size} lr={lr} "
+        f"requested_gpu={REQUESTED_GPU} observed_gpu={gpu_name} ({vram_gb:.2f} GB)",
         flush=True,
     )
 
-    vol = modal.Volume.from_name(VOLUME_NAME)
+    mounted_vol = Path("/volume")
+    local_root = Path(local_data_dir) if local_data_dir else None
+    vol: Any | None = None
+
+    def _get_modal_volume() -> Any | None:
+        nonlocal vol
+        if vol is not None:
+            return vol
+        try:
+            import modal
+
+            vol = modal.Volume.from_name(VOLUME_NAME)
+            return vol
+        except Exception as exc:
+            print(f"[v6] Modal volume unavailable ({exc}); staying local-only.", flush=True)
+            return None
+
     stage = Path("/tmp/presto_v6_stage")
     stage.mkdir(parents=True, exist_ok=True)
-    out_dir = Path("/tmp/presto_v6_out") / run_name
+    out_root = Path(os.environ.get("RUNPLZ_OUT", "/tmp/presto_v6_out"))
+    out_dir = out_root / run_name
     out_dir.mkdir(parents=True, exist_ok=True)
     vol_out_prefix = f"{EXP_NAME}/{run_name}"
 
     def _fetch(rel: str, dst_rel: str | None = None) -> Path:
+        if local_root is not None:
+            cand = local_root / rel
+            if cand.is_file() and cand.stat().st_size > 0:
+                return cand
+        mounted_cand = mounted_vol / rel
+        if mounted_cand.is_file() and mounted_cand.stat().st_size > 0:
+            return mounted_cand
         dst = stage / (dst_rel or rel)
         dst.parent.mkdir(parents=True, exist_ok=True)
         if dst.is_file() and dst.stat().st_size > 0:
             return dst
+        v = _get_modal_volume()
+        if v is None:
+            raise FileNotFoundError(
+                f"Could not find {rel!r} locally, in /volume, or via Modal Volume {VOLUME_NAME!r}"
+            )
         tmp = dst.with_suffix(dst.suffix + ".tmp")
         with tmp.open("wb") as fh:
-            for chunk in vol.read_file(rel):
+            for chunk in v.read_file(rel):
                 fh.write(chunk)
         tmp.replace(dst)
         return dst
 
     def _sync(files: list[Path]) -> None:
+        if not sync_volume:
+            return
         valid = [p for p in files if p.is_file() and p.stat().st_size > 0]
         if not valid:
             return
-        with vol.batch_upload(force=True) as batch:
-            for p in valid:
-                batch.put_file(str(p), f"{vol_out_prefix}/{p.name}")
+        v = _get_modal_volume()
+        if v is None:
+            return
+        try:
+            with v.batch_upload(force=True) as batch:
+                for p in valid:
+                    batch.put_file(str(p), f"{vol_out_prefix}/{p.name}")
+        except Exception as exc:
+            print(f"[v6] Warning: volume sync failed ({exc}); local outputs intact.", flush=True)
 
     t0 = time.monotonic()
     stage_jobs = [
-        (f"{CORPUS_VOL_DIR}/host_protein_sequences.parquet", None),
-        (f"{CORPUS_VOL_DIR}/excluded_ms_and_protected_il_keys.txt.gz", None),
+        ("proteome", f"{CORPUS_VOL_DIR}/host_protein_sequences.parquet", None),
+        ("excl", f"{CORPUS_VOL_DIR}/excluded_ms_and_protected_il_keys.txt.gz", None),
         (
+            "bind1",
             f"{KONFIXED_VOL_DIR}/binding_and_stability_cls1.parquet",
             f"{CORPUS_VOL_DIR}/bind1.parquet",
         ),
         (
+            "bind2",
             f"{KONFIXED_VOL_DIR}/binding_and_stability_cls2.parquet",
             f"{CORPUS_VOL_DIR}/bind2.parquet",
         ),
-        (f"{CORPUS_VOL_DIR}/elution_ms_positives_cls1.parquet", None),
-        (f"{CORPUS_VOL_DIR}/elution_ms_positives_cls2.parquet", None),
-        (f"{CORPUS_VOL_DIR}/tcell_and_tcr_cls1.parquet", None),
-        (f"{CORPUS_VOL_DIR}/tcell_and_tcr_cls2.parquet", None),
-        (f"{QUANT_APC_V2_VOL_DIR}/bulk_proteomics_4enzyme_v1.parquet", None),
-        (f"{PPV_EXP_NAME}/inputs/allele_catalog.json", None),
-        (f"{PPV_EXP_NAME}/inputs/part_b_proteome_decoy_suite.json.gz", None),
-        (f"{VAL_PARQUET_VOL_DIR}/affinity-validation.parquet", None),
-        (f"{VAL_PARQUET_VOL_DIR}/purified-half_life-validation.parquet", None),
-        (f"{VAL_PARQUET_VOL_DIR}/tcell-val.parquet", None),
+        ("elut1", f"{CORPUS_VOL_DIR}/elution_ms_positives_cls1.parquet", None),
+        ("elut2", f"{CORPUS_VOL_DIR}/elution_ms_positives_cls2.parquet", None),
+        ("tc1", f"{CORPUS_VOL_DIR}/tcell_and_tcr_cls1.parquet", None),
+        ("tc2", f"{CORPUS_VOL_DIR}/tcell_and_tcr_cls2.parquet", None),
+        ("bulk", f"{QUANT_APC_V2_VOL_DIR}/bulk_proteomics_4enzyme_v1.parquet", None),
+        ("allele_cat", f"{PPV_EXP_NAME}/inputs/allele_catalog.json", None),
+        ("ppv_suite", f"{PPV_EXP_NAME}/inputs/part_b_proteome_decoy_suite.json.gz", None),
+        ("aff_val", f"{VAL_PARQUET_VOL_DIR}/affinity-validation.parquet", None),
+        ("hl_val", f"{VAL_PARQUET_VOL_DIR}/purified-half_life-validation.parquet", None),
+        ("tc_val", f"{VAL_PARQUET_VOL_DIR}/tcell-val.parquet", None),
     ]
     with ThreadPoolExecutor(max_workers=4) as pool:
-        list(pool.map(lambda x: _fetch(x[0], x[1]), stage_jobs))
+        fetched = list(pool.map(lambda x: (x[0], _fetch(x[1], x[2])), stage_jobs))
+    paths = dict(fetched)
     print(f"[v6] Staged all shards & val suites in {time.monotonic() - t0:.1f}s", flush=True)
 
     # Load stratified training pools quickly (sample row indices BEFORE JSON parsing!)
@@ -287,19 +442,13 @@ def run_presto_v6(
         return rows
 
     t_load = time.monotonic()
-    elut_i = _load_pool(
-        stage / CORPUS_VOL_DIR / "elution_ms_positives_cls1.parquet", max_rows=250_000
-    )
-    elut_ii = _load_pool(
-        stage / CORPUS_VOL_DIR / "elution_ms_positives_cls2.parquet", max_rows=200_000
-    )
-    bind_i = _load_pool(stage / CORPUS_VOL_DIR / "bind1.parquet")
-    bind_ii = _load_pool(stage / CORPUS_VOL_DIR / "bind2.parquet")
-    tcell_i = _load_pool(stage / CORPUS_VOL_DIR / "tcell_and_tcr_cls1.parquet", curate_tc=True)
-    tcell_ii = _load_pool(stage / CORPUS_VOL_DIR / "tcell_and_tcr_cls2.parquet", curate_tc=True)
-    bulk_rows = _load_pool(
-        stage / QUANT_APC_V2_VOL_DIR / "bulk_proteomics_4enzyme_v1.parquet", max_rows=100_000
-    )
+    elut_i = _load_pool(paths["elut1"], max_rows=250_000)
+    elut_ii = _load_pool(paths["elut2"], max_rows=200_000)
+    bind_i = _load_pool(paths["bind1"])
+    bind_ii = _load_pool(paths["bind2"])
+    tcell_i = _load_pool(paths["tc1"], curate_tc=True)
+    tcell_ii = _load_pool(paths["tc2"], curate_tc=True)
+    bulk_rows = _load_pool(paths["bulk"], max_rows=100_000)
 
     stab_rows = [
         r for r in (bind_i + bind_ii) if r.endpoint in ("half_life", "koff", "kon", "tm", "td50")
@@ -319,8 +468,8 @@ def run_presto_v6(
 
     # ONE shared class-agnostic 5..40 OTF decoy sampler (zero per-class length splitting!)
     otf = OnTheFlyElutionDecoySampler(
-        proteome_parquet=stage / CORPUS_VOL_DIR / "host_protein_sequences.parquet",
-        excluded_il_keys_path=stage / CORPUS_VOL_DIR / "excluded_ms_and_protected_il_keys.txt.gz",
+        proteome_parquet=paths["proteome"],
+        excluded_il_keys_path=paths["excl"],
         k_uniform=8,
         k_same_protein=2,
         unified_lengths=tuple(range(5, 41)),
@@ -333,16 +482,11 @@ def run_presto_v6(
     )
 
     # Load held-out validation suites (identical to v5.x apples-to-apples!)
-    aff_val = read_observations_parquet(stage / VAL_PARQUET_VOL_DIR / "affinity-validation.parquet")
-    hl_val = read_observations_parquet(
-        stage / VAL_PARQUET_VOL_DIR / "purified-half_life-validation.parquet"
-    )
-    tc_val = [
-        curate_tcell_observation(r)
-        for r in read_observations_parquet(stage / VAL_PARQUET_VOL_DIR / "tcell-val.parquet")
-    ]
-    allele_cat = json.loads((stage / PPV_EXP_NAME / "inputs/allele_catalog.json").read_text())
-    with gzip.open(stage / PPV_EXP_NAME / "inputs/part_b_proteome_decoy_suite.json.gz", "rt") as fh:
+    aff_val = read_observations_parquet(paths["aff_val"])
+    hl_val = read_observations_parquet(paths["hl_val"])
+    tc_val = [curate_tcell_observation(r) for r in read_observations_parquet(paths["tc_val"])]
+    allele_cat = json.loads(paths["allele_cat"].read_text())
+    with gzip.open(paths["ppv_suite"], "rt") as fh:
         ppv_suite = json.load(fh)
 
     def _mhc_from_cat(cls_k: str, al: str) -> MHCInput | None:
@@ -414,6 +558,7 @@ def run_presto_v6(
             for r in aff_val
             if r.endpoint == "ic50"
             and r.qualifier == "="
+            and r.value is not None
             and r.mhc
             and r.mhc[0].mhc_class == "I"
             and len(r.peptide) >= 5
@@ -423,6 +568,7 @@ def run_presto_v6(
             for r in aff_val
             if r.endpoint == "ic50"
             and r.qualifier == "="
+            and r.value is not None
             and r.mhc
             and r.mhc[0].mhc_class == "II"
             and len(r.peptide) >= 5
@@ -430,21 +576,40 @@ def run_presto_v6(
         s_i = _score_batches(ic_i)["ic50"]
         s_ii = _score_batches(ic_ii)["ic50"]
         ic50_i_sp = (
-            float(spearmanr([math.log10(max(float(r.value), 1e-6)) for r in ic_i], s_i).statistic)
+            float(
+                spearmanr(
+                    [math.log10(max(float(r.value or 0.0), 1e-6)) for r in ic_i],
+                    s_i,
+                ).statistic
+            )
             if ic_i
             else 0.0
         )
         ic50_ii_sp = (
-            float(spearmanr([math.log10(max(float(r.value), 1e-6)) for r in ic_ii], s_ii).statistic)
+            float(
+                spearmanr(
+                    [math.log10(max(float(r.value or 0.0), 1e-6)) for r in ic_ii],
+                    s_ii,
+                ).statistic
+            )
             if ic_ii
             else 0.0
         )
 
         # 2. Half-life Spearman
-        hl_ex = [r for r in hl_val if r.qualifier == "=" and r.mhc and len(r.peptide) >= 5]
+        hl_ex = [
+            r
+            for r in hl_val
+            if r.qualifier == "=" and r.value is not None and r.mhc and len(r.peptide) >= 5
+        ]
         s_hl = _score_batches(hl_ex)["hl"]
         hl_sp = (
-            float(spearmanr([math.log10(max(float(r.value), 1e-6)) for r in hl_ex], s_hl).statistic)
+            float(
+                spearmanr(
+                    [math.log10(max(float(r.value or 0.0), 1e-6)) for r in hl_ex],
+                    s_hl,
+                ).statistic
+            )
             if hl_ex
             else 0.0
         )
@@ -492,15 +657,23 @@ def run_presto_v6(
                 ppv_res[f"ppv_{ratio_key}_{cls_k}_ms"] = float(np.mean(ms_ppvs)) if ms_ppvs else 0.0
 
         # 4. T-cell AUROC (CD8+ vs CD4+)
-        tc_cd8 = [r for r in tc_val if r.mhc and r.mhc[0].mhc_class == "I" and len(r.peptide) >= 5]
-        tc_cd4 = [r for r in tc_val if r.mhc and r.mhc[0].mhc_class == "II" and len(r.peptide) >= 5]
+        tc_cd8 = [
+            r
+            for r in tc_val
+            if r.value is not None and r.mhc and r.mhc[0].mhc_class == "I" and len(r.peptide) >= 5
+        ]
+        tc_cd4 = [
+            r
+            for r in tc_val
+            if r.value is not None and r.mhc and r.mhc[0].mhc_class == "II" and len(r.peptide) >= 5
+        ]
         sc_8 = _score_batches(tc_cd8)
         sc_4 = _score_batches(tc_cd4)
         cd8_auc = (
-            float(roc_auc_score([int(r.value) for r in tc_cd8], sc_8["fn"])) if tc_cd8 else 0.0
+            float(roc_auc_score([int(r.value or 0) for r in tc_cd8], sc_8["fn"])) if tc_cd8 else 0.0
         )
         cd4_auc = (
-            float(roc_auc_score([int(r.value) for r in tc_cd4], sc_4["fn"])) if tc_cd4 else 0.0
+            float(roc_auc_score([int(r.value or 0) for r in tc_cd4], sc_4["fn"])) if tc_cd4 else 0.0
         )
 
         # 5. GrooveGeometry audit (Class I vs Class II learned openness & stretch/bulge stiffness)
@@ -540,9 +713,32 @@ def run_presto_v6(
         )
         return rec
 
-    model = PrestoV6(PrestoV6Config()).to(device)
+    v6_cfg = PrestoV6Config(
+        d_model=arch_dims["d_model"],
+        n_layers=arch_dims["n_layers"],
+        n_heads=arch_dims["n_heads"],
+        d_ff=arch_dims["d_ff"],
+        pocket_rank=arch_dims["pocket_rank"],
+        pocket_hidden=arch_dims["pocket_hidden"],
+    )
+    model = PrestoV6(v6_cfg).to(device)
     n_params = sum(p.numel() for p in model.parameters())
-    print(f"[v6] Built PrestoV6 ({n_params:,} params across 6 zero-sidecar modules)", flush=True)
+    start_step = 0
+    if resume_from:
+        ckpt_file = (
+            Path(resume_from)
+            if Path(resume_from).is_file()
+            else _fetch(resume_from, f"resume/{Path(resume_from).name}")
+        )
+        ckpt_obj = torch.load(ckpt_file, map_location=device, weights_only=False)
+        model.load_state_dict(ckpt_obj["model_state_dict"], strict=True)
+        start_step = int(ckpt_obj.get("step", 0))
+        print(f"[v6] Resumed from {resume_from} at step={start_step}", flush=True)
+    print(
+        f"[v6] Built PrestoV6 preset={size_preset} "
+        f"({n_params:,} params across 6 zero-sidecar modules)",
+        flush=True,
+    )
 
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-2)
     famo = FAMOBalancer(
@@ -552,13 +748,16 @@ def run_presto_v6(
         min_weight=0.08,
         max_weight=0.62,
     )
-    micro_cap = 512 if vram_gb >= 35.0 else 256
+    # VRAM- and width-aware microbatch cap so S/M/L/XL all fit cleanly across L4/A100/H100
+    width_scale = (256.0 / float(max(128, v6_cfg.d_model))) ** 1.5
+    base_cap = 1024 if vram_gb >= 70.0 else (512 if vram_gb >= 35.0 else 256)
+    micro_cap = max(64, int(round(base_cap * width_scale / 32.0)) * 32)
     telem_path = out_dir / "telemetry.jsonl"
     val_path = out_dir / "val_trajectory.jsonl"
     val_hist: list[dict[str, Any]] = []
 
     t_train = time.monotonic()
-    for step in range(1, steps + 1):
+    for step in range(start_step + 1, steps + 1):
         # Cosine LR schedule with linear warmup
         if step <= warmup_steps:
             cur_lr = lr * float(step) / float(max(1, warmup_steps))
@@ -630,18 +829,40 @@ def run_presto_v6(
 
         if step % eval_every_steps == 0 or step == steps:
             v_rec = _eval_v6(model, step, include_999=(step == steps))
+            v_rec["run_name"] = run_name
+            v_rec["size_preset"] = size_preset
+            v_rec["params"] = n_params
+            v_rec["backend"] = backend
+            v_rec["observed_gpu"] = gpu_name
             val_hist.append(v_rec)
             with val_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(v_rec) + "\n")
             ckpt_p = out_dir / "last.pt"
-            torch.save({"step": step, "model_state_dict": model.state_dict()}, ckpt_p)
+            torch.save(
+                {
+                    "step": step,
+                    "size_preset": size_preset,
+                    "model_config": asdict(v6_cfg),
+                    "model_state_dict": model.state_dict(),
+                },
+                ckpt_p,
+            )
             _sync([telem_path, val_path, ckpt_p])
 
     summary = {
         "run_name": run_name,
-        "gpu": gpu_name,
+        "backend": backend,
+        "requested_gpu": REQUESTED_GPU,
+        "observed_gpu": gpu_name,
+        "vram_gb": round(vram_gb, 2),
+        "size_preset": size_preset,
+        "model_config": arch_dims,
         "params": n_params,
         "steps": steps,
+        "batch_size": batch_size,
+        "lr": lr,
+        "seed": seed,
+        "micro_cap": micro_cap,
         "elapsed_sec": round(time.monotonic() - t_train, 1),
         "final_val": val_hist[-1] if val_hist else None,
         "val_history": val_hist,
@@ -655,20 +876,40 @@ def run_presto_v6(
 @app.local_entrypoint()
 def main(
     run_name: str = "V6_unified_6mod_scratch",
+    size_preset: str = "M_5.3M",
     steps: int = 3000,
     batch_size: int = 128,
     lr: float = 3e-4,
     warmup_steps: int = 200,
     eval_every_steps: int = 500,
     seed: int = 42,
+    d_model: int = 0,
+    n_layers: int = 0,
+    n_heads: int = 0,
+    d_ff: int = 0,
+    pocket_rank: int = 0,
+    pocket_hidden: int = 0,
+    local_data_dir: str = "",
+    sync_volume: bool = True,
+    resume_from: str = "",
 ) -> None:
     res = run_presto_v6.remote(
         run_name=run_name,
+        size_preset=size_preset,
         steps=steps,
         batch_size=batch_size,
         lr=lr,
         warmup_steps=warmup_steps,
         eval_every_steps=eval_every_steps,
         seed=seed,
+        d_model=d_model,
+        n_layers=n_layers,
+        n_heads=n_heads,
+        d_ff=d_ff,
+        pocket_rank=pocket_rank,
+        pocket_hidden=pocket_hidden,
+        local_data_dir=local_data_dir,
+        sync_volume=sync_volume,
+        resume_from=resume_from,
     )
     print(json.dumps(res, indent=2))
