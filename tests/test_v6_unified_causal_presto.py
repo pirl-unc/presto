@@ -417,3 +417,129 @@ def test_v6_all_hitlist_modalities_and_full_gradient_flow():
             for pn, p in getattr(model, mod_name).named_parameters()
         )
         assert moved, f"Module {mod_name} received ZERO gradient updates!"
+
+
+def test_v6_batched_vs_single_row_parity_and_microbatching():
+    """Verify exact <1e-4 numerical parity between mixed-length batched forward and 1-row calls."""
+    torch.manual_seed(99)
+    model = PrestoV6(_mini_v6_cfg()).eval()
+    a02 = resolve_mhc("HLA-A*02:01")
+    dr1 = resolve_mhc("HLA-DRB1*01:01")
+    h2kb = resolve_mhc("H2-K*b")
+
+    rows = [
+        Observation(
+            observation_id="p5",
+            source="ms",
+            endpoint="elution_observation",
+            peptide="NLVPM",
+            mhc=(a02,),
+            context=Context(source_n="ACDEF", source_c="GHIKL"),
+            split="validation",
+            value=0,
+            unit="binary",
+        ),
+        Observation(
+            observation_id="p7",
+            source="ms",
+            endpoint="elution_observation",
+            peptide="NLVPMVA",
+            mhc=(a02,),
+            context=Context(source_n="ACDEF", source_c="GHIKL"),
+            split="validation",
+            value=1,
+            unit="binary",
+        ),
+        Observation(
+            observation_id="p8",
+            source="iedb",
+            endpoint="ic50",
+            peptide="SIINFEKL",
+            mhc=(h2kb,),
+            split="validation",
+            value=20.0,
+            unit="nM",
+        ),
+        Observation(
+            observation_id="p9",
+            source="ms",
+            endpoint="elution_observation",
+            peptide="NLVPMVATV",
+            mhc=(a02,),
+            context=Context(
+                source_n="ACDEF",
+                source_c="GHIKL",
+                ms_assay={"alkylation_state": "alkylated"},
+            ),
+            split="validation",
+            value=1,
+            unit="binary",
+        ),
+        Observation(
+            observation_id="p15_ii",
+            source="ms",
+            endpoint="elution_observation",
+            peptide="PKYVKQNTLKLATGR",
+            mhc=(dr1,),
+            context=Context(source_n="QRSTV", source_c="WYACD"),
+            split="validation",
+            value=1,
+            unit="binary",
+        ),
+        Observation(
+            observation_id="p_mil",
+            source="ms",
+            endpoint="elution_observation",
+            peptide="NLVPMVATVKA",
+            mhc=(a02, dr1),
+            split="validation",
+            value=1,
+            unit="binary",
+        ),
+        Observation(
+            observation_id="p_pt",
+            source="proteometools",
+            endpoint="ms_response",
+            peptide="GILGFVFTL",
+            mhc=(),
+            context=Context(ms_assay={"alkylation_state": "unalkylated"}),
+            split="validation",
+            value=1,
+            unit="binary",
+        ),
+    ]
+
+    with torch.no_grad():
+        batched = model(rows, receptors=("CD8", "CD4", "coreceptor_independent"))
+        singles = [model([r], receptors=("CD8", "CD4", "coreceptor_independent"))[0] for r in rows]
+
+    for bo, so in zip(batched, singles, strict=True):
+        assert bo.primary_value is not None and so.primary_value is not None
+        assert abs(float(bo.primary_value) - float(so.primary_value)) < 1e-4, (
+            f"Parity mismatch on {bo.observation_id}: "
+            f"{float(bo.primary_value)} vs {float(so.primary_value)}"
+        )
+        if bo.q0_biophysics is not None and so.q0_biophysics is not None:
+            assert (
+                abs(float(bo.q0_biophysics["log10_kd"]) - float(so.q0_biophysics["log10_kd"]))
+                < 1e-4
+            )
+        if bo.q3_surface_abundance is not None and so.q3_surface_abundance is not None:
+            assert (
+                abs(
+                    float(bo.q3_surface_abundance["log_n_surface"])
+                    - float(so.q3_surface_abundance["log_n_surface"])
+                )
+                < 1e-4
+            )
+
+    # Also verify microbatching runs cleanly on train_step_v6
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    m_res = train_step_v6(
+        model,
+        opt,
+        rows,
+        micro_batch_max_rows=3,
+        famo_balancer=FAMOBalancer(),
+    )
+    assert m_res["micro_batches"] == 3.0 and math.isfinite(m_res["loss_total"])
