@@ -261,9 +261,10 @@ class _UnifiedPocketBasis(nn.Module):
         self.empty_f_cost_raw = nn.Parameter(torch.tensor(0.55))
 
         in_dim = 9 * self.n_mhc + 3
-        self.linear_out = nn.Linear(in_dim, 2)
-        mlp_out = nn.Linear(d_hidden // 2, 2)
-        nn.init.zeros_(self.linear_out.weight)
+        self.linear_out = nn.Linear(in_dim, 3)
+        mlp_out = nn.Linear(d_hidden // 2, 3)
+        # Small non-zero init on linear_out so Step-1 gradients flow immediately into pep_u & mhc_v
+        nn.init.normal_(self.linear_out.weight, mean=0.0, std=0.02)
         nn.init.zeros_(self.linear_out.bias)
         nn.init.zeros_(mlp_out.weight)
         nn.init.zeros_(mlp_out.bias)
@@ -316,7 +317,7 @@ class _UnifiedPocketBasis(nn.Module):
         flat = torch.cat([e_mat.reshape(bsz, -1), pfr.to(dtype=u.dtype)], dim=-1)
         out = self.linear_out(flat) + self.mlp(flat)
         base = (pb + mb).unsqueeze(-1)
-        return out + torch.cat([base, base * 0.5], dim=-1)
+        return out + torch.cat([base, base * 0.5, -base], dim=-1)
 
     def precompute_unique_alleles(
         self, unique_pan_ids: torch.Tensor
@@ -333,8 +334,8 @@ class _UnifiedPocketBasis(nn.Module):
         mb_unique: torch.Tensor,
         allele_indices: torch.Tensor,
         pfr: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return ``(dg_contact, koff_contact)`` with `_GAP_ID` Mode A/B/C for L<9."""
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return ``(dg_contact, koff_contact, elut_contact)`` with `_GAP_ID` Mode A/B/C for L<9."""
         bsz, length = core_ids.shape
         if length < 9:
             mode_a, mode_b, mode_c = _short_core_gap_alignments(core_ids)
@@ -342,7 +343,7 @@ class _UnifiedPocketBasis(nn.Module):
             out_3 = self._score_ids(
                 all_9, v_unique, mb_unique, allele_indices.repeat(3), pfr.repeat(3, 1)
             )
-            dg_3, koff_3 = out_3.view(3, bsz, 2).unbind(-1)
+            dg_3, koff_3, elut_3 = out_3.view(3, bsz, 3).unbind(-1)
             c_a = F.softplus(self.empty_a_cost_raw)
             c_f = F.softplus(self.empty_f_cost_raw)
             dg_pen = torch.stack([dg_3[0], dg_3[1] + c_a, dg_3[2] + c_f], dim=0)
@@ -350,9 +351,10 @@ class _UnifiedPocketBasis(nn.Module):
             weights = F.softmax(-beta * dg_pen, dim=0)
             dg = -torch.logsumexp(-beta * dg_pen, dim=0) / beta
             koff = (weights * koff_3).sum(dim=0)
-            return dg, koff
+            elut = (weights * elut_3).sum(dim=0)
+            return dg, koff, elut
         out = self._score_ids(core_ids, v_unique, mb_unique, allele_indices, pfr)
-        return out[:, 0], out[:, 1]
+        return out[:, 0], out[:, 1], out[:, 2]
 
 
 class GroovePhysicsCore(nn.Module):
@@ -408,6 +410,17 @@ class GroovePhysicsCore(nn.Module):
         self.td50_offset = nn.Parameter(torch.tensor(-2.0))
         self.pocket_dg_scale = nn.Parameter(torch.tensor(1.0))
         self.pocket_koff_scale = nn.Parameter(torch.tensor(0.5))
+        self.pocket_elut_scale = nn.Parameter(torch.tensor(1.0))
+        # Continuous sequence-conditioned allele x peptide-length preference (zero class splits)
+        al_len_out = nn.Linear(64, 1)
+        nn.init.zeros_(al_len_out.weight)
+        nn.init.zeros_(al_len_out.bias)
+        self.allele_len_head = nn.Sequential(
+            nn.LayerNorm(2 * d + 4),
+            nn.Linear(2 * d + 4, 64),
+            nn.GELU(),
+            al_len_out,
+        )
 
         self.endpoint_bias = nn.ParameterDict(
             {ep: nn.Parameter(torch.zeros(())) for ep in DEFAULT_BINDING_ENDPOINTS}
@@ -595,15 +608,17 @@ class GroovePhysicsCore(nn.Module):
         # Compact rank-32 pocket bilinear per core_len bucket (tiny integer AA gather!)
         dg_pb_all = torch.empty((n_reg_tot,), device=dev, dtype=dt)
         koff_pb_all = torch.empty((n_reg_tot,), device=dev, dtype=dt)
+        elut_pb_all = torch.empty((n_reg_tot,), device=dev, dtype=dt)
         for _cl, items in by_core_len.items():
             r_idxs = torch.tensor([x[0] for x in items], dtype=torch.long, device=dev)
             al_idxs = torch.tensor([x[1] for x in items], dtype=torch.long, device=dev)
             core_ids_t = torch.tensor([x[2] for x in items], dtype=torch.long, device=dev)
-            dg_pb, koff_pb = self.pocket_basis.forward_precomputed(
+            dg_pb, koff_pb, elut_pb = self.pocket_basis.forward_precomputed(
                 core_ids_t, v_u, mb_u, al_idxs, pfr_gated_all.index_select(0, r_idxs)
             )
             dg_pb_all.index_copy_(0, r_idxs, dg_pb)
             koff_pb_all.index_copy_(0, r_idxs, koff_pb)
+            elut_pb_all.index_copy_(0, r_idxs, elut_pb)
 
         # 4. Vectorized geometry penalty + coupled kinetics + thermodynamic segment pooling!
         geom_r = {k: v.index_select(0, r_al_t) for k, v in geom_u.items()}
@@ -627,6 +642,30 @@ class GroovePhysicsCore(nn.Module):
         log10_kd = -lse_neg / beta_p
         log10_koff = torch.zeros((n_pairs,), device=dev, dtype=dt).index_add_(
             0, r_pair_t, reg_weights * log10_koff_r
+        )
+        # Continuous allele x length preference on intrinsic elution/binding affinity
+        lp_f = torch.tensor(pep_lens, device=dev, dtype=dt)
+        len_feats = torch.stack(
+            [
+                torch.log(lp_f.clamp_min(1.0) / 9.0),
+                (lp_f - 9.0) / 10.0,
+                lp_f.clamp(max=15.0) / 15.0,
+                (lp_f - 15.0).clamp(min=0.0) / 15.0,
+            ],
+            dim=-1,
+        )
+        al_len_delta = self.allele_len_head(
+            torch.cat(
+                [g1_u.index_select(0, pair_al_t), g2_u.index_select(0, pair_al_t), len_feats],
+                dim=-1,
+            )
+        ).squeeze(-1)
+        elut_contact = (
+            self.pocket_elut_scale
+            * torch.zeros((n_pairs,), device=dev, dtype=dt).index_add_(
+                0, r_pair_t, reg_weights * elut_pb_all
+            )
+            + al_len_delta
         )
         # Exact macroscopic kinetic identity: K_d = k_off / k_on and t_1/2 = ln(2) / k_off
         log10_kon = log10_koff - log10_kd + 9.0
@@ -671,10 +710,24 @@ class GroovePhysicsCore(nn.Module):
             "binding_assays": binding_assays,
             "groove_geometry": geom_p,
             "pooled_hidden": pooled_hidden,
+            "elut_contact": elut_contact,
             "register_weights_flat": reg_weights,
             "pair_reg_spans": pair_reg_spans,
             "pair_reg_cands": pair_reg_cands,
         }
+
+    def method_axis_offset(self, assay_method: Any, ref: torch.Tensor) -> torch.Tensor:
+        """Additive Cheng–Prusoff method-axis offset for an observed ``AssayMethod``."""
+        delta = ref.new_zeros(())
+        if assay_method is None:
+            return delta
+        for axis in ("preparation", "mechanism", "detector"):
+            val = getattr(assay_method, axis, None)
+            if val:
+                k = f"{axis}__{val}"
+                if k in self.method_axis_bias:
+                    delta = delta + self.method_axis_bias[k]
+        return delta
 
 
 class UnifiedProcessingAndFlux(nn.Module):
@@ -915,9 +968,18 @@ class UnifiedLoadingAndSurface(nn.Module):
         self.route_avail_scale = nn.Parameter(torch.ones(len(TRAFFICKING_ROUTES)))
         self.chaperone_edit_head = nn.Linear(config.apc_dim + d, 2, bias=False)
         nn.init.zeros_(self.chaperone_edit_head.weight)
-        self.aff_scale_raw = nn.Parameter(torch.tensor(0.5413))
+        self.aff_scale_raw = nn.Parameter(torch.tensor(1.5))
         self.aff_center = nn.Parameter(torch.tensor(2.6))
-        self.tau_scale_raw = nn.Parameter(torch.tensor(-0.5))
+        self.tau_scale_raw = nn.Parameter(torch.tensor(-0.2))
+        pres_res_out = nn.Linear(64, 1)
+        nn.init.zeros_(pres_res_out.weight)
+        nn.init.zeros_(pres_res_out.bias)
+        self.pmhc_pres_head = nn.Sequential(
+            nn.LayerNorm(d),
+            nn.Linear(d, 64),
+            nn.GELU(),
+            pres_res_out,
+        )
         abund_out = nn.Linear(64, 1)
         nn.init.zeros_(abund_out.weight)
         nn.init.zeros_(abund_out.bias)
@@ -927,13 +989,14 @@ class UnifiedLoadingAndSurface(nn.Module):
             nn.GELU(),
             abund_out,
         )
-        self.pres_bias = nn.Parameter(torch.tensor(-2.0))
+        self.pres_bias = nn.Parameter(torch.tensor(-3.0))
 
     def forward_batch(
         self,
         log10_kd: torch.Tensor,
         log10_hl: torch.Tensor,
         pooled_hidden: torch.Tensor,
+        elut_contact: torch.Tensor,
         log_j_avail: torch.Tensor,
         apc_vec: torch.Tensor,
         pw_gates: torch.Tensor,
@@ -954,13 +1017,21 @@ class UnifiedLoadingAndSurface(nn.Module):
         route_w = traff["weights"]  # (M, 5)
         route_gain = (route_w * F.softplus(self.route_avail_scale).unsqueeze(0)).sum(dim=-1)
         aff_drive = F.softplus(self.aff_scale_raw) * (self.aff_center - log10_kd)
+        pmhc_pres_res = self.pmhc_pres_head(pooled_hidden).squeeze(-1)
         edit_alpha = torch.asinh(
             self.chaperone_edit_head(torch.cat([apc_vec, pooled_hidden], dim=-1))
         )
         chaperone_edit = edit_alpha[:, 0] * aff_drive + edit_alpha[:, 1] * log10_hl
         mhc_abund = self.mhc_abundance_head(torch.cat([enc_g1, enc_g2], dim=-1)).squeeze(-1)
 
-        log_j_load = route_gain * log_j_avail + aff_drive + chaperone_edit + mhc_abund
+        log_j_load = (
+            route_gain * log_j_avail
+            + aff_drive
+            + elut_contact
+            + pmhc_pres_res
+            + chaperone_edit
+            + mhc_abund
+        )
         log_n_surface = self.pres_bias + log_j_load + F.softplus(self.tau_scale_raw) * log10_hl
         return {
             "route_weights": route_w,
@@ -1246,6 +1317,7 @@ class PrestoV6(nn.Module):
             c_kd = q0_pairs["log10_kd"].index_select(0, cand_pair_t)
             c_hl = q0_pairs["log10_half_life"].index_select(0, cand_pair_t)
             c_hid = q0_pairs["pooled_hidden"].index_select(0, cand_pair_t)
+            c_elut_c = q0_pairs["elut_contact"].index_select(0, cand_pair_t)
             c_on = q0_pairs["groove_geometry"]["open_n"].index_select(0, cand_pair_t)
             c_oc = q0_pairs["groove_geometry"]["open_c"].index_select(0, cand_pair_t)
 
@@ -1296,6 +1368,7 @@ class PrestoV6(nn.Module):
                 c_kd,
                 c_hl,
                 c_hid,
+                c_elut_c,
                 q1["log_j_avail"].index_select(0, cand_row_t),
                 q1["apc_state"].index_select(0, cand_row_t),
                 q1["pathway_gates"].index_select(0, cand_row_t),
@@ -1384,7 +1457,12 @@ class PrestoV6(nn.Module):
                 elif ep == "ms_response":
                     prim_list.append(q4["ms_detectability"][r_i])
                 elif ep in DEFAULT_BINDING_ENDPOINTS:
-                    prim_list.append(q0_pairs["binding_assays"][ep][pi])
+                    val_b = q0_pairs["binding_assays"][ep][pi]
+                    if ep != "qualitative_binding" and row.assay_method is not None:
+                        val_b = val_b + self.groove_physics.method_axis_offset(
+                            row.assay_method, val_b
+                        )
+                    prim_list.append(val_b)
                 elif ep == "half_life":
                     prim_list.append(q0_pairs["log10_half_life"][pi])
                 elif ep == "koff":

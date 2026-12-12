@@ -32,9 +32,104 @@ _STABILITY_EPS = frozenset({"half_life", "koff", "kon", "tm", "td50"})
 _PROCESSING_EPS = frozenset(
     {"digest_observation", "proteasome_observation", "elution_processing_observation"}
 )
-_MS_EPS = frozenset(
-    {"elution_observation", "bulk_observation", "untyped_mhc_ms_observation", "ms_response"}
-)
+_ELUTION_EPS = frozenset({"elution_observation", "untyped_mhc_ms_observation"})
+_MS_DETECT_EPS = frozenset({"bulk_observation", "ms_response"})
+
+
+def build_v6_param_groups(
+    model: PrestoV6,
+    *,
+    lr: float = 3e-4,
+    weight_decay: float = 1e-2,
+    scalar_lr_mult: float = 8.0,
+    pocket_lr_mult: float = 2.5,
+) -> list[dict[str, Any]]:
+    """Build AdamW parameter groups that prevent starved physics scalars and pocket factors.
+
+    - 0-D / small physics calibration scalars (``aff_scale_raw``, ``pres_bias``, ``tau_scale_raw``,
+      ``endpoint_slope_raw``, ``endpoint_bias``, ``method_axis_bias``, ``pocket_*_scale``,
+      ``koff_head.bias``, ``kon_head.bias``, ``track_offsets``): ``scalar_lr_mult * lr``, ``wd=0``.
+    - Pocket bilinear contact factors (``pocket_basis.pep_u/mhc_v/pep_bias/mhc_bias``):
+      ``pocket_lr_mult * lr``, ``wd=0``.
+    - Normalization / bias parameters: ``1.0 * lr``, ``wd=0``.
+    - Core weight matrices: ``1.0 * lr``, ``wd=weight_decay``.
+    """
+    scalar_keys = (
+        "aff_scale_raw",
+        "aff_center",
+        "pres_bias",
+        "tau_scale_raw",
+        "route_avail_scale",
+        "pocket_dg_scale",
+        "pocket_koff_scale",
+        "pocket_elut_scale",
+        "endpoint_slope_raw",
+        "endpoint_bias",
+        "method_axis_bias",
+        "qual_temp_raw",
+        "qual_cutoff",
+        "tm_slope_raw",
+        "tm_intercept",
+        "td50_offset",
+        "ip_koff_recovery_raw",
+        "track_offsets",
+        "koff_head.bias",
+        "kon_head.bias",
+        "mm_aff_w",
+        "mm_stab_w",
+        "mm_bias",
+        "func_pres_w",
+        "func_exog_aff_w",
+        "func_bias",
+        "destructive_weight_raw",
+        "empty_a_cost_raw",
+        "empty_f_cost_raw",
+    )
+    pocket_keys = (
+        "pocket_basis.pep_u",
+        "pocket_basis.mhc_v",
+        "pocket_basis.pep_bias",
+        "pocket_basis.mhc_bias",
+    )
+    g_scalar: list[torch.nn.Parameter] = []
+    g_pocket: list[torch.nn.Parameter] = []
+    g_nodecay: list[torch.nn.Parameter] = []
+    g_decay: list[torch.nn.Parameter] = []
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if any(k in name for k in scalar_keys):
+            g_scalar.append(p)
+        elif any(k in name for k in pocket_keys):
+            g_pocket.append(p)
+        elif p.ndim < 2 or name.endswith(".bias") or "norm" in name.lower():
+            g_nodecay.append(p)
+        else:
+            g_decay.append(p)
+    groups: list[dict[str, Any]] = []
+    if g_decay:
+        groups.append({"params": g_decay, "lr": lr, "weight_decay": weight_decay, "lr_mult": 1.0})
+    if g_nodecay:
+        groups.append({"params": g_nodecay, "lr": lr, "weight_decay": 0.0, "lr_mult": 1.0})
+    if g_pocket:
+        groups.append(
+            {
+                "params": g_pocket,
+                "lr": lr * pocket_lr_mult,
+                "weight_decay": 0.0,
+                "lr_mult": pocket_lr_mult,
+            }
+        )
+    if g_scalar:
+        groups.append(
+            {
+                "params": g_scalar,
+                "lr": lr * scalar_lr_mult,
+                "weight_decay": 0.0,
+                "lr_mult": scalar_lr_mult,
+            }
+        )
+    return groups
 
 
 def _censored_smooth_l1_vec(
@@ -156,6 +251,10 @@ def compute_v6_batch_loss(
     elut_focal: list[bool] = []
     elut_obs_i: list[int] = []
 
+    msdet_i: list[int] = []
+    msdet_y: list[float] = []
+    msdet_w: list[float] = []
+
     tc_i: list[int] = []
     tc_y: list[float] = []
     tc_w: list[float] = []
@@ -201,13 +300,17 @@ def compute_v6_batch_loss(
             proc_i.append(idx)
             proc_y.append(val)
             proc_w.append(w)
-        elif ep in _MS_EPS:
+        elif ep in _ELUTION_EPS:
             elut_i.append(idx)
             elut_y.append(val)
             elut_w.append(w)
             elut_focal.append(ep == "elution_observation")
             if ep == "elution_observation":
                 elut_obs_i.append(idx)
+        elif ep in _MS_DETECT_EPS:
+            msdet_i.append(idx)
+            msdet_y.append(val)
+            msdet_w.append(w)
         elif ep == "tcell_response":
             tc_i.append(idx)
             tc_y.append(val)
@@ -314,6 +417,15 @@ def compute_v6_batch_loss(
                 metrics["loss_elution_infonce"] = float(nce.detach().item())
         mean_by_fam["elution"] = e_loss
         metrics["loss_elution"] = float(e_loss.detach().item())
+
+    # Auxiliary bulk MS detectability (isolated from elution BCE so y=1 bulk never inflates decoys)
+    if msdet_i:
+        p = prim[torch.tensor(msdet_i, dtype=torch.long, device=dev)]
+        y = torch.tensor(msdet_y, device=dev, dtype=dt)
+        w_t = torch.tensor(msdet_w, device=dev, dtype=dt)
+        m_loss = _weighted_mean(F.binary_cross_entropy_with_logits(p, y, reduction="none"), w_t)
+        mean_by_fam["ms_detect"] = m_loss
+        metrics["loss_ms_detect"] = float(m_loss.detach().item())
 
     # T-cell family
     if tc_i:

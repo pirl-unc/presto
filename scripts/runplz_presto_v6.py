@@ -304,7 +304,7 @@ def run_presto_v6(
         compute_isolated_tcell_metrics,
     )
     from presto.training.on_the_fly_decoys import OnTheFlyElutionDecoySampler
-    from presto.training.train_v6 import train_step_v6
+    from presto.training.train_v6 import build_v6_param_groups, train_step_v6
 
     torch.manual_seed(seed)
     np.random.seed(seed)
@@ -456,8 +456,8 @@ def run_presto_v6(
         return rows
 
     t_load = time.monotonic()
-    elut_i = _load_pool(paths["elut1"], max_rows=250_000)
-    elut_ii = _load_pool(paths["elut2"], max_rows=200_000)
+    elut_i = _load_pool(paths["elut1"], max_rows=400_000)
+    elut_ii = _load_pool(paths["elut2"], max_rows=300_000)
     bind_i = _load_pool(paths["bind1"])
     bind_ii = _load_pool(paths["bind2"])
     tcell_i = _load_pool(paths["tc1"], curate_tc=True)
@@ -467,16 +467,14 @@ def run_presto_v6(
     stab_rows = [
         r for r in (bind_i + bind_ii) if r.endpoint in ("half_life", "koff", "kon", "tm", "td50")
     ]
-    aff_rows = [
-        r
-        for r in (bind_i + bind_ii)
-        if r.endpoint not in ("half_life", "koff", "kon", "tm", "td50")
-    ]
-    tcell_rows = tcell_i + tcell_ii
+    aff_i = [r for r in bind_i if r.endpoint not in ("half_life", "koff", "kon", "tm", "td50")]
+    aff_ii = [r for r in bind_ii if r.endpoint not in ("half_life", "koff", "kon", "tm", "td50")]
     print(
         f"[v6] Loaded pools in {time.monotonic() - t_load:.1f}s: "
-        f"elut_I={len(elut_i):,} elut_II={len(elut_ii):,} aff={len(aff_rows):,} "
-        f"stab={len(stab_rows):,} tcell={len(tcell_rows):,} bulk={len(bulk_rows):,}",
+        f"elut_I={len(elut_i):,} elut_II={len(elut_ii):,} "
+        f"aff_I={len(aff_i):,} aff_II={len(aff_ii):,} "
+        f"stab={len(stab_rows):,} tc_I={len(tcell_i):,} tc_II={len(tcell_ii):,} "
+        f"bulk={len(bulk_rows):,}",
         flush=True,
     )
 
@@ -484,14 +482,14 @@ def run_presto_v6(
     otf = OnTheFlyElutionDecoySampler(
         proteome_parquet=paths["proteome"],
         excluded_il_keys_path=paths["excl"],
-        k_uniform=8,
+        k_uniform=10,
         k_same_protein=2,
         unified_lengths=tuple(range(5, 41)),
-        unified_parent_length_fraction=0.35,
-        k_uniform_final=4,
-        decoy_loss_weight=0.50,
+        unified_parent_length_fraction=0.40,
+        k_uniform_final=6,
+        decoy_loss_weight=0.85,
         decoy_weight_schedule="cosine_decay",
-        decoy_min_weight=0.35,
+        decoy_min_weight=0.50,
         apply_to_all_elution_positives=True,
     )
 
@@ -522,22 +520,17 @@ def run_presto_v6(
         t_ev = time.monotonic()
 
         def _score_batches(obs_list: list[Observation], chunk: int = 256) -> dict[str, np.ndarray]:
-            pres_l, ms_l, kd_l, hl_l, mm_l, fn_l = [], [], [], [], [], []
+            pres_l, ms_l, prim_l, hl_l, mm_l, fn_l = [], [], [], [], [], []
             for i in range(0, len(obs_list), chunk):
                 sub = obs_list[i : i + chunk]
                 b = model.forward_batch(sub, compute_receptors=False)
                 pres_l.append(b["row_log_n_surface"].float().cpu().numpy())
                 ms_l.append(b["q4"]["ms_observation"].float().cpu().numpy())
+                prim_l.append(b["primary_values"].float().cpu().numpy())
                 q0_p = b["q0_pairs"]
                 q5_c = b["q5_cands"]
                 rb = b["row_best_cand"]
                 cp = b["cand_pair_ids"]
-                kd_arr = np.array(
-                    [
-                        float(q0_p["binding_assays"]["ic50"][cp[bc]].item()) if bc >= 0 else 0.0
-                        for bc in rb
-                    ]
-                )
                 hl_arr = np.array(
                     [float(q0_p["log10_half_life"][cp[bc]].item()) if bc >= 0 else 0.0 for bc in rb]
                 )
@@ -553,14 +546,13 @@ def run_presto_v6(
                         for bc in rb
                     ]
                 )
-                kd_l.append(kd_arr)
                 hl_l.append(hl_arr)
                 mm_l.append(mm_arr)
                 fn_l.append(fn_arr)
             return {
                 "pres": np.concatenate(pres_l) if pres_l else np.array([]),
                 "ms": np.concatenate(ms_l) if ms_l else np.array([]),
-                "ic50": np.concatenate(kd_l) if kd_l else np.array([]),
+                "ic50": np.concatenate(prim_l) if prim_l else np.array([]),
                 "hl": np.concatenate(hl_l) if hl_l else np.array([]),
                 "mm": np.concatenate(mm_l) if mm_l else np.array([]),
                 "fn": np.concatenate(fn_l) if fn_l else np.array([]),
@@ -661,42 +653,75 @@ def run_presto_v6(
         else:
             hl_clean_rho, hl_clean_pr = round(hl_sp, 4), None
 
-        # 3. 1:99 (and optional 1:999) PPV for Class I & II (both Pres and MS_Obs)
+        # 3. Part B Proteome Decoy PPV (1:99 and optional 1:999) for Class I & II (Pres & MS_Obs)
         ppv_res: dict[str, float] = {}
-        for ratio_key in ("1to99", "1to999") if include_999 else ("1to99",):
-            suite_r = ppv_suite.get(ratio_key) or {}
-            for cls_k in ("I", "II"):
-                per_al = suite_r.get(cls_k) or {}
+        ratios = ((99, "1to99"), (999, "1to999")) if include_999 else ((99, "1to99"),)
+        for cls_k in ("I", "II"):
+            alleles_k = list(ppv_suite.get(f"class_{cls_k}_alleles") or [])
+            pos_list_k = list((ppv_suite.get("positives") or {}).get(cls_k) or [])
+            dec_pool_k = list((ppv_suite.get("decoy_pools") or {}).get(cls_k) or [])
+            mhc_by_al: dict[str, MHCInput] = {}
+            for al in alleles_k:
+                m_i = _mhc_from_cat(cls_k, al)
+                if m_i is not None:
+                    mhc_by_al[al] = m_i
+            valid_pos = [
+                r
+                for r in pos_list_k
+                if r["allele"] in mhc_by_al and len(str(r.get("peptide", ""))) >= 5
+            ]
+            pos_obs = [
+                Observation(
+                    observation_id=f"p:{cls_k}:{j}",
+                    source="val",
+                    endpoint="elution_observation",
+                    peptide=r["peptide"],
+                    mhc=(mhc_by_al[r["allele"]],),
+                    context=Context(source_n=r.get("source_n"), source_c=r.get("source_c")),
+                    split="validation",
+                )
+                for j, r in enumerate(valid_pos)
+            ]
+            pos_sc = (
+                _score_batches(pos_obs) if pos_obs else {"pres": np.array([]), "ms": np.array([])}
+            )
+            pos_by_a = {
+                al: [j for j, r in enumerate(valid_pos) if r["allele"] == al] for al in alleles_k
+            }
+            for mult, ratio_key in ratios:
                 pres_ppvs, ms_ppvs = [], []
-                for al_name, items in per_al.items():
-                    m_obj = _mhc_from_cat(cls_k, al_name)
-                    if m_obj is None:
+                for al_name in alleles_k:
+                    m_obj = mhc_by_al.get(al_name)
+                    p_idxs = pos_by_a.get(al_name) or []
+                    n_pos = len(p_idxs)
+                    if m_obj is None or n_pos <= 0:
                         continue
-                    obs_al = [
+                    n_dec = min(len(dec_pool_k), n_pos * mult)
+                    dec_obs = [
                         Observation(
-                            observation_id=f"{ratio_key}:{al_name}:{j}",
+                            observation_id=f"d:{ratio_key}:{al_name}:{j}",
                             source="val",
                             endpoint="elution_observation",
-                            peptide=it["peptide"],
+                            peptide=dec_pool_k[j]["peptide"],
                             mhc=(m_obj,),
                             context=Context(
-                                source_n=it.get("source_n"),
-                                source_c=it.get("source_c"),
+                                source_n=dec_pool_k[j].get("source_n"),
+                                source_c=dec_pool_k[j].get("source_c"),
                             ),
                             split="validation",
                         )
-                        for j, it in enumerate(items)
-                        if len(str(it.get("peptide", ""))) >= 5
+                        for j in range(n_dec)
+                        if len(str(dec_pool_k[j].get("peptide", ""))) >= 5
                     ]
-                    labels = np.array(
-                        [int(it["label"]) for it in items if len(str(it.get("peptide", ""))) >= 5]
-                    )
-                    n_pos = int(labels.sum())
-                    if n_pos <= 0:
+                    if not dec_obs:
                         continue
-                    sc = _score_batches(obs_al)
+                    dec_sc = _score_batches(dec_obs)
+                    labels = np.concatenate(
+                        [np.ones(n_pos, dtype=np.float64), np.zeros(len(dec_obs), dtype=np.float64)]
+                    )
                     for mode_k, arr_out in (("pres", pres_ppvs), ("ms", ms_ppvs)):
-                        top_idx = np.argsort(-sc[mode_k])[:n_pos]
+                        scores = np.concatenate([pos_sc[mode_k][p_idxs], dec_sc[mode_k]])
+                        top_idx = np.argsort(-scores)[:n_pos]
                         arr_out.append(float(labels[top_idx].mean()))
                 ppv_res[f"ppv_{ratio_key}_{cls_k}_pres"] = (
                     float(np.mean(pres_ppvs)) if pres_ppvs else 0.0
@@ -826,9 +851,9 @@ def run_presto_v6(
         flush=True,
     )
 
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-2)
+    opt = torch.optim.AdamW(build_v6_param_groups(model, lr=lr, weight_decay=1e-2))
     famo = FAMOBalancer(
-        prior_weights={"elution": 0.50, "affinity": 0.25, "stability": 0.15, "tcell": 0.10},
+        prior_weights={"elution": 0.48, "affinity": 0.28, "stability": 0.14, "tcell": 0.10},
         lr=0.10,
         gamma=0.005,
         min_weight=0.08,
@@ -836,7 +861,7 @@ def run_presto_v6(
     )
     # VRAM- and width-aware microbatch cap so S/M/L/XL all fit cleanly across L4/A100/H100
     width_scale = (256.0 / float(max(128, v6_cfg.d_model))) ** 1.5
-    base_cap = 1024 if vram_gb >= 70.0 else (512 if vram_gb >= 35.0 else 256)
+    base_cap = 1024 if vram_gb >= 70.0 else (768 if vram_gb >= 35.0 else 512)
     micro_cap = max(64, int(round(base_cap * width_scale / 32.0)) * 32)
     telem_path = out_dir / "telemetry.jsonl"
     val_path = out_dir / "val_trajectory.jsonl"
@@ -844,40 +869,48 @@ def run_presto_v6(
 
     t_train = time.monotonic()
     for step in range(start_step + 1, steps + 1):
-        # Cosine LR schedule with linear warmup
+        # Cosine LR schedule with linear warmup, preserving per-group scalar/pocket multipliers
         if step <= warmup_steps:
             cur_lr = lr * float(step) / float(max(1, warmup_steps))
         else:
             prog = float(step - warmup_steps) / float(max(1, steps - warmup_steps))
             cur_lr = lr * (0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog)))
         for pg in opt.param_groups:
-            pg["lr"] = cur_lr
+            pg["lr"] = cur_lr * float(pg.get("lr_mult", 1.0))
 
-        # Balanced multi-modality real batch + unified 5..40 OTF decoys
-        n_elut_i = max(1, batch_size // 4)
-        n_elut_ii = max(1, batch_size // 5)
-        n_aff = max(1, batch_size // 4)
-        n_stab = max(1, batch_size // 10)
-        n_tc = max(1, batch_size // 10)
-        n_bulk = max(1, batch_size - n_elut_i - n_elut_ii - n_aff - n_stab - n_tc)
+        # Balanced Class I / Class II multi-modality real batch + unified 5..40 OTF decoys
+        n_elut_i = max(1, int(round(batch_size * 0.22)))
+        n_elut_ii = max(1, int(round(batch_size * 0.20)))
+        n_aff_i = max(1, int(round(batch_size * 0.16)))
+        n_aff_ii = max(1, int(round(batch_size * 0.14)))
+        n_stab = max(1, int(round(batch_size * 0.08)))
+        n_tc_i = max(1, int(round(batch_size * 0.07)))
+        n_tc_ii = max(1, int(round(batch_size * 0.07)))
+        n_bulk = max(
+            1, batch_size - n_elut_i - n_elut_ii - n_aff_i - n_aff_ii - n_stab - n_tc_i - n_tc_ii
+        )
         raw_batch = (
-            rng.sample(elut_i, n_elut_i)
-            + rng.sample(elut_ii, n_elut_ii)
-            + rng.sample(aff_rows, n_aff)
-            + rng.sample(stab_rows, n_stab)
-            + rng.sample(tcell_rows, n_tc)
-            + rng.sample(bulk_rows, n_bulk)
+            rng.sample(elut_i, min(n_elut_i, len(elut_i)))
+            + rng.sample(elut_ii, min(n_elut_ii, len(elut_ii)))
+            + rng.sample(aff_i, min(n_aff_i, len(aff_i)))
+            + rng.sample(aff_ii, min(n_aff_ii, len(aff_ii)))
+            + rng.sample(stab_rows, min(n_stab, len(stab_rows)))
+            + rng.sample(tcell_i, min(n_tc_i, len(tcell_i)))
+            + rng.sample(tcell_ii, min(n_tc_ii, len(tcell_ii)))
+            + rng.sample(bulk_rows, min(n_bulk, len(bulk_rows)))
         )
         batch = otf.augment_batch(raw_batch, rng, step=step, total_steps=steps)
 
+        # Warm up focal gamma: 0.0 for first 30% so decoys collapse cleanly, then 1.5 for hard tail
+        focal_g = 0.0 if step < int(0.30 * steps) else 1.5
         t_s = time.monotonic()
         metrics = train_step_v6(
             model,
             opt,
             batch,
-            neg_focal_gamma=2.5,
-            elution_listwise_weight=0.08,
-            quant_pairwise_weight=0.25,
+            neg_focal_gamma=focal_g,
+            elution_listwise_weight=0.25,
+            quant_pairwise_weight=0.35,
             docking_loss_weight=0.25,
             micro_batch_max_rows=micro_cap,
             use_bf16=torch.cuda.is_available(),
@@ -914,7 +947,7 @@ def run_presto_v6(
                 )
 
         if step % eval_every_steps == 0 or step == steps:
-            v_rec = _eval_v6(model, step, include_999=(step % 1000 == 0 or step == steps))
+            v_rec = _eval_v6(model, step, include_999=(step % 2000 == 0 or step == steps))
             v_rec["run_name"] = run_name
             v_rec["size_preset"] = size_preset
             v_rec["params"] = n_params
