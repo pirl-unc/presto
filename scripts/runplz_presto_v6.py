@@ -643,6 +643,28 @@ def evaluate_v6_suites(
             return None
         return round(float(ent["track_auroc"]), 4)
 
+    cd8_fam_aucs = [
+        v
+        for k in (
+            "I__pmhc_multimer",
+            "I__soluble_factor_release",
+            "I__activation_or_proliferation",
+            "I__cytotoxicity",
+        )
+        if (v := _tc_fam(k)) is not None
+    ]
+    cd4_fam_aucs = [
+        v
+        for k in (
+            "II__pmhc_multimer",
+            "II__soluble_factor_release",
+            "II__activation_or_proliferation",
+        )
+        if (v := _tc_fam(k)) is not None
+    ]
+    cd8_macro_auc = round(float(np.mean(cd8_fam_aucs)), 4) if cd8_fam_aucs else round(cd8_auc, 4)
+    cd4_macro_auc = round(float(np.mean(cd4_fam_aucs)), 4) if cd4_fam_aucs else round(cd4_auc, 4)
+
     # 5. GrooveGeometry audit (Class I vs Class II learned openness & stretch/bulge stiffness)
     gg_audit: dict[str, dict[str, float]] = {}
     if hasattr(model, "_encode_all") and hasattr(model, "groove_physics"):
@@ -697,11 +719,13 @@ def evaluate_v6_suites(
         "hl_clean74_rho": hl_clean_rho,
         "hl_clean74_pr": hl_clean_pr,
         "cd8_auc": round(cd8_auc, 4),
+        "cd8_macro_auc": cd8_macro_auc,
         "cd8_multimer_auc": _tc_fam("I__pmhc_multimer"),
         "cd8_soluble_auc": _tc_fam("I__soluble_factor_release"),
         "cd8_act_auc": _tc_fam("I__activation_or_proliferation"),
         "cd8_cyto_auc": _tc_fam("I__cytotoxicity"),
         "cd4_auc": round(cd4_auc, 4),
+        "cd4_macro_auc": cd4_macro_auc,
         "cd4_multimer_auc": _tc_fam("II__pmhc_multimer"),
         "cd4_soluble_auc": _tc_fam("II__soluble_factor_release"),
         "cd4_act_auc": _tc_fam("II__activation_or_proliferation"),
@@ -727,8 +751,8 @@ def evaluate_v6_suites(
         f"(Phys={rec['ppv_1to99_II_physics']:.4f} MS={rec['ppv_1to99_II_ms']:.4f}) | "
         f"IC50 I={rec['ic50_i']:.4f} II={rec['ic50_ii']:.4f} | "
         f"HL74={rec['hl_clean74_rho']:.4f} | "
-        f"CD8={rec['cd8_auc']:.4f} (MM={rec['cd8_multimer_auc']}) "
-        f"CD4={rec['cd4_auc']:.4f} (MM={rec['cd4_multimer_auc']})",
+        f"CD8={rec['cd8_macro_auc']:.4f} (pool={rec['cd8_auc']:.4f} MM={rec['cd8_multimer_auc']}) "
+        f"CD4={rec['cd4_macro_auc']:.4f} (MM={rec['cd4_multimer_auc']})",
         flush=True,
     )
     return rec
@@ -747,8 +771,9 @@ def save_v6_checkpoint(
     famo: Any,
     rng: random.Random,
     val_history: Sequence[Mapping[str, Any]],
+    ema: Any | None = None,
 ) -> None:
-    """Save complete continuation checkpoint (weights + optimizer + FAMO + RNG + history) (#211)."""
+    """Save complete continuation checkpoint (weights + EMA + optimizer + FAMO + RNG) (#211)."""
     import numpy as np
     import torch
 
@@ -766,6 +791,7 @@ def save_v6_checkpoint(
         "size_preset": str(size_preset),
         "model_config": dict(model_config),
         "model_state_dict": model.state_dict(),
+        "ema_state_dict": ema.state() if ema is not None else None,
         "optimizer_state_dict": optimizer.state_dict(),
         "famo_state_dict": famo.state_dict() if famo is not None else None,
         "rng_state": rng_state,
@@ -784,6 +810,7 @@ def restore_v6_checkpoint(
     famo: Any | None,
     rng: random.Random | None,
     device: Any,
+    ema: Any | None = None,
     weights_only_warm_start: bool = False,
 ) -> tuple[int, list[dict[str, Any]], str | None]:
     """Restore full continuation state (or explicit weights-only warm start) (#211)."""
@@ -794,6 +821,11 @@ def restore_v6_checkpoint(
     model.load_state_dict(ckpt["model_state_dict"], strict=True)
     if weights_only_warm_start:
         return 0, [], ckpt.get("run_id")
+    if ema is not None and ckpt.get("ema_state_dict") is not None:
+        saved_ema = ckpt["ema_state_dict"]
+        if list(saved_ema.get("shadow", {})) == list(ema.names):
+            ema.updates = int(saved_ema.get("updates", 0))
+            ema.shadow = {n: saved_ema["shadow"][n].to(device) for n in ema.names}
     if optimizer is not None and ckpt.get("optimizer_state_dict") is not None:
         optimizer.load_state_dict(ckpt["optimizer_state_dict"])
     if famo is not None and ckpt.get("famo_state_dict") is not None:
@@ -874,8 +906,16 @@ def run_presto_v6(
         read_observations_parquet,
     )
     from presto.models.presto_v6 import PrestoV6, PrestoV6Config
+    from presto.training.allele_swap import AlleleSwapPool
+    from presto.training.apc_contrasts import QUANT_CONTRAST_KEY
+    from presto.training.causal_negatives import (
+        CausalCrossEndpointNegativeGenerator,
+        CausalNegativeConfig,
+    )
     from presto.training.famo import FAMOBalancer
+    from presto.training.modular_controls import EMA
     from presto.training.on_the_fly_decoys import OnTheFlyElutionDecoySampler
+    from presto.training.synthetic_negatives import SyntheticNegativeLayerer
     from presto.training.train_v6 import (
         build_v6_param_groups,
         is_unit_suspect_stability_row,
@@ -1074,14 +1114,23 @@ def run_presto_v6(
         return rows
 
     t_load = time.monotonic()
-    elut_i = _load_pool("elut_i", paths["elut1"], max_rows=400_000)
-    elut_ii = _load_pool("elut_ii", paths["elut2"], max_rows=300_000)
+    # RAM-aware pool caps: use full 2.0M elution + all 302k APC contrasts on >=45 GB hosts
+    # (Colab A100 / Modal H100) while staying CPU-RAM-safe on smaller VMs.
+    try:
+        sys_ram_gb = (os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) / (1024**3)
+    except Exception:  # noqa: BLE001
+        sys_ram_gb = 32.0
+    high_ram = sys_ram_gb >= 45.0
+    elut_i = _load_pool("elut_i", paths["elut1"], max_rows=1_200_000 if high_ram else 500_000)
+    elut_ii = _load_pool("elut_ii", paths["elut2"], max_rows=800_000 if high_ram else 350_000)
     bind_i = _load_pool("bind_i", paths["bind1"])
     bind_ii = _load_pool("bind_ii", paths["bind2"])
     tcell_i = _load_pool("tcell_i", paths["tc1"], curate_tc=True)
     tcell_ii = _load_pool("tcell_ii", paths["tc2"], curate_tc=True)
-    bulk_rows = _load_pool("bulk", paths["bulk"], max_rows=100_000)
-    quant_apc_rows = _load_pool("quant_apc", paths["quant_apc"], max_rows=150_000)
+    bulk_rows = _load_pool("bulk", paths["bulk"], max_rows=120_000)
+    quant_apc_rows = _load_pool(
+        "quant_apc", paths["quant_apc"], max_rows=None if high_ram else 200_000
+    )
     mech_proc_rows = _load_pool("mech_proc", paths["mech_proc"])
     apc_contrast_pool = quant_apc_rows + mech_proc_rows
     q1_all = read_observations_parquet(paths["q1_cleave"])
@@ -1102,14 +1151,74 @@ def run_presto_v6(
         r for r in bind_ii if r.endpoint in ("ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50")
     ]
     aff_qual_ii = [r for r in bind_ii if r.endpoint == "qualitative_binding"]
+
+    # Stratify every output sub-family so EVERY minibatch supervises all heads cleanly
+    def _group_buckets(rows_in: list[Observation], key_fn: Any) -> list[list[Observation]]:
+        by_k: dict[Any, list[Observation]] = {}
+        for r in rows_in:
+            by_k.setdefault(key_fn(r), []).append(r)
+        return [v for v in by_k.values() if v]
+
+    def _sample_stratified(buckets: list[list[Observation]], n_req: int) -> list[Observation]:
+        if not buckets or n_req <= 0:
+            return []
+        out: list[Observation] = []
+        order = list(range(len(buckets)))
+        rng.shuffle(order)
+        base = max(1, n_req // len(buckets))
+        for bi in order:
+            b = buckets[bi]
+            take = min(base, len(b), n_req - len(out))
+            if take > 0:
+                out.extend(rng.sample(b, take))
+            if len(out) >= n_req:
+                break
+        if len(out) < n_req:
+            for bi in order:
+                b = buckets[bi]
+                need = n_req - len(out)
+                if need <= 0:
+                    break
+                out.append(b[rng.randrange(len(b))])
+        return out[:n_req]
+
+    stab_buckets = _group_buckets(
+        stab_rows,
+        lambda r: (
+            (r.mhc[0].class_override or r.mhc[0].mhc_class) if r.mhc else "U",
+            r.endpoint,
+            r.assay_method.detector if r.assay_method else "unknown",
+        ),
+    )
+    tc_i_buckets = _group_buckets(
+        tcell_i,
+        lambda r: r.tcell_track.family if r.tcell_track is not None else "soluble_factor_release",
+    )
+    tc_ii_buckets = _group_buckets(
+        tcell_ii,
+        lambda r: r.tcell_track.family if r.tcell_track is not None else "soluble_factor_release",
+    )
+    q1_buckets = _group_buckets(
+        q1_proc_train,
+        lambda r: (r.source, str(r.context.enzyme or "none").lower()),
+    )
+    apc_buckets = _group_buckets(
+        apc_contrast_pool,
+        lambda r: str(
+            ((r.provenance or {}).get(QUANT_CONTRAST_KEY) or {}).get("dataset_id") or r.source
+        ),
+    )
     print(
-        f"[v6] Loaded pools in {time.monotonic() - t_load:.1f}s: "
+        f"[v6] Loaded pools in {time.monotonic() - t_load:.1f}s (sys_ram={sys_ram_gb:.1f}GB): "
         f"elut_I={len(elut_i):,} elut_II={len(elut_ii):,} "
         f"affQ_I={len(aff_quant_i):,} affQual_I={len(aff_qual_i):,} "
         f"affQ_II={len(aff_quant_ii):,} affQual_II={len(aff_qual_ii):,} "
-        f"stab_clean={len(stab_rows):,} (quarantined_1014192_194={n_stab_quarantined:,}) "
-        f"tc_I={len(tcell_i):,} tc_II={len(tcell_ii):,} "
+        f"stab_clean={len(stab_rows):,} ({len(stab_buckets)} strata, "
+        f"quarantined_1014192_194={n_stab_quarantined:,}) "
+        f"tc_I={len(tcell_i):,} ({len(tc_i_buckets)} fams) "
+        f"tc_II={len(tcell_ii):,} ({len(tc_ii_buckets)} fams) "
         f"bulk={len(bulk_rows):,} apc_contrasts={len(apc_contrast_pool):,} "
+        f"({len(apc_buckets)} studies) "
         f"q1_proc={len(q1_proc_train):,}/{len(q1_proc_val):,} xsp_val={len(xsp_val_rows):,}",
         flush=True,
     )
@@ -1145,7 +1254,7 @@ def run_presto_v6(
     }
 
     # ONE shared class-agnostic 5..40 OTF decoy sampler with 70% parent-length matching
-    # + gentle same-length online hard-negative mining (k_hard: 0 -> 2 after 25% warmup)
+    # + gentle same-length online hard-negative mining (k_hard: 0 -> 2 after 20% warmup)
     otf = OnTheFlyElutionDecoySampler(
         proteome_parquet=paths["proteome"],
         excluded_il_keys_path=paths["excl"],
@@ -1153,16 +1262,58 @@ def run_presto_v6(
         k_same_protein=2,
         unified_lengths=tuple(range(5, 41)),
         unified_parent_length_fraction=0.70,
-        hard_pool_size=16,
+        hard_pool_size=24,
         k_hard=0,
         k_uniform_final=6,
         k_hard_final=2,
-        curriculum_start_frac=0.25,
+        curriculum_start_frac=0.20,
         hard_negative_weight=0.75,
         decoy_loss_weight=0.85,
         decoy_weight_schedule="cosine_decay",
         decoy_min_weight=0.50,
         apply_to_all_elution_positives=True,
+    )
+
+    # Smart biologically grounded negatives (cosine-decayed ratios, zero train-pos conflict):
+    # 1. Causal cross-endpoint biophysical negatives (IC50>=20k nM or HL<=5min -> elut=0, tc=0)
+    causal_neg_gen = CausalCrossEndpointNegativeGenerator(
+        train_rows=elut_i + elut_ii + tcell_i + tcell_ii,
+        config=CausalNegativeConfig(
+            enable_quant_nonbinder=True,
+            quant_min_nm=20000.0,
+            quant_elution_weight=0.25,
+            quant_tcell_weight=0.20,
+            enable_qual_nonbinder=False,
+            enable_unstable_half_life=True,
+            unstable_max_min=5.0,
+            unstable_elution_weight=0.15,
+            unstable_tcell_weight=0.15,
+            emit_elution=True,
+            emit_tcell=True,
+            max_emitted_per_step=48,
+            schedule="cosine_decay",
+            min_weight_scale=0.20,
+        ),
+        excluded_il_keys=otf.excluded_il_keys,
+    )
+    # 2. Pocket-scrambled + AA-matched binding negatives + cross-class MHC swaps
+    #    (supported_interventions=() keeps KO supervision 100% real Hitlist!)
+    synth_layerer = SyntheticNegativeLayerer(
+        train_rows=aff_quant_i[:20_000]
+        + aff_quant_ii[:20_000]
+        + elut_i[:20_000]
+        + elut_ii[:20_000],
+        supported_interventions=(),
+        avg_fraction=0.10,
+        schedule="cosine_decay",
+        include_tier2_ko=False,
+        include_invariance=False,
+        seed=seed,
+    )
+    # 3. Cross-allele MS-eluted binding InfoNCE pool (pure Q0 pocket specificity, Cls I & II)
+    allele_swap_pool = AlleleSwapPool(max_buffer_per_class=1024)
+    allele_swap_pool.observe_batch(
+        rng.sample(elut_i, min(512, len(elut_i))) + rng.sample(elut_ii, min(512, len(elut_ii)))
     )
 
     aff_val = read_observations_parquet(paths["aff_val"])
@@ -1192,12 +1343,13 @@ def run_presto_v6(
     model = PrestoV6(v6_cfg, thymic_index=thym_idx).to(device)
     n_params = sum(p.numel() for p in model.parameters())
     opt = torch.optim.AdamW(build_v6_param_groups(model, lr=lr, weight_decay=1e-2))
+    ema = EMA(model, decay=0.995)
     famo = FAMOBalancer(
-        prior_weights={"elution": 0.48, "affinity": 0.28, "stability": 0.14, "tcell": 0.10},
+        prior_weights={"elution": 0.44, "affinity": 0.28, "stability": 0.16, "tcell": 0.12},
         lr=0.10,
         gamma=0.005,
-        min_weight=0.08,
-        max_weight=0.62,
+        min_weight=0.12,
+        max_weight=0.58,
     )
 
     start_step = 0
@@ -1209,7 +1361,7 @@ def run_presto_v6(
             else _fetch(resume_from, force_refresh=True)
         )
         start_step, val_hist, prev_rid = restore_v6_checkpoint(
-            ckpt_file, model=model, optimizer=opt, famo=famo, rng=rng, device=device
+            ckpt_file, model=model, optimizer=opt, famo=famo, rng=rng, device=device, ema=ema
         )
         print(
             f"[v6] Full continuation resume from {resume_from} (prev_run_id={prev_rid}) "
@@ -1298,13 +1450,23 @@ def run_presto_v6(
             + rng.sample(aff_qual_i, min(n_aff_li, len(aff_qual_i)))
             + rng.sample(aff_quant_ii, min(n_aff_qii, len(aff_quant_ii)))
             + rng.sample(aff_qual_ii, min(n_aff_lii, len(aff_qual_ii)))
-            + rng.sample(stab_rows, min(n_stab, len(stab_rows)))
-            + rng.sample(tcell_i, min(n_tc_i, len(tcell_i)))
-            + rng.sample(tcell_ii, min(n_tc_ii, len(tcell_ii)))
-            + (rng.sample(q1_proc_train, min(n_proc, len(q1_proc_train))) if n_proc > 0 else [])
+            + _sample_stratified(stab_buckets, n_stab)
+            + _sample_stratified(tc_i_buckets, n_tc_i)
+            + _sample_stratified(tc_ii_buckets, n_tc_ii)
+            + (_sample_stratified(q1_buckets, n_proc) if n_proc > 0 else [])
             + rng.sample(bulk_rows, min(n_bulk, len(bulk_rows)))
         )
+        # Smart cross-allele MS binding InfoNCE groups (pure Q0 pocket specificity)
+        as_groups = allele_swap_pool.sample_groups(
+            raw_batch, rng, anchors_per_class=16, negatives_per_anchor=16
+        )
+        # Smart biologically grounded negatives: OTF proteome + causal cross-endpoint +
+        # pocket-scrambled binding & cross-class swaps (all cosine-decayed!)
+        synth_aug, _ = synth_layerer.augment_batch(raw_batch, step=step, total_steps=steps, rng=rng)
+        synth_only = [r for r in synth_aug[len(raw_batch) :] if len(r.peptide) >= 5]
         batch = otf.augment_batch(raw_batch, rng, step=step, total_steps=steps)
+        batch, _ = causal_neg_gen.augment_batch(batch, step=step, total_steps=steps)
+        batch.extend(synth_only)
         _, eff_k_hard = otf.effective_counts(step=step, total_steps=steps)
         if eff_k_hard > 0:
             hard_groups = otf.sample_hard_candidates(raw_batch, rng, step=step, total_steps=steps)
@@ -1318,11 +1480,7 @@ def run_presto_v6(
                 )
                 batch.extend(hard_decoys)
 
-        apc_batch = (
-            rng.sample(apc_contrast_pool, min(32, len(apc_contrast_pool)))
-            if apc_contrast_pool
-            else []
-        )
+        apc_batch = _sample_stratified(apc_buckets, 32) if apc_buckets else []
 
         focal_g = 0.0 if step < int(0.30 * steps) else 1.5
         t_s = time.monotonic()
@@ -1334,14 +1492,19 @@ def run_presto_v6(
             elution_listwise_weight=0.25,
             quant_pairwise_weight=0.35,
             docking_loss_weight=0.25,
+            tcell_rank_weight=0.15,
             pres_residual_l2_weight=0.02,
             ms_response_elution_l2_weight=0.02,
             apc_contrast_rows=apc_batch,
             apc_contrast_weight=0.30,
+            allele_swap_groups=as_groups,
+            allele_swap_weight=0.20,
+            allele_swap_temperature=0.25,
             micro_batch_max_rows=micro_cap,
             use_bf16=torch.cuda.is_available(),
             famo_balancer=famo,
         )
+        ema.update(model)
         dt_s = time.monotonic() - t_s
 
         if step == 1 or step % 25 == 0 or step == steps:
@@ -1374,20 +1537,22 @@ def run_presto_v6(
                 )
 
         if step % eval_every_steps == 0 or step == steps:
-            v_rec = evaluate_v6_suites(
-                model,
-                aff_val=aff_val,
-                hl_val=hl_val,
-                tc_val=tc_val,
-                ppv_suite=ppv_suite,
-                allele_cat=allele_cat,
-                step_num=step,
-                include_999=(step % 2000 == 0 or step == steps),
-                q1_proc_val=q1_proc_val,
-                cross_species_val=xsp_val_rows,
-                val_history=val_hist,
-                corpus_manifest=corpus_manifest,
-            )
+            with ema.swap(model):
+                v_rec = evaluate_v6_suites(
+                    model,
+                    aff_val=aff_val,
+                    hl_val=hl_val,
+                    tc_val=tc_val,
+                    ppv_suite=ppv_suite,
+                    allele_cat=allele_cat,
+                    step_num=step,
+                    include_999=(step % 2000 == 0 or step == steps),
+                    q1_proc_val=q1_proc_val,
+                    cross_species_val=xsp_val_rows,
+                    val_history=val_hist,
+                    corpus_manifest=corpus_manifest,
+                )
+            v_rec["eval_ema"] = True
             v_rec["run_id"] = run_id
             v_rec["run_name"] = run_name
             v_rec["seed"] = seed
@@ -1411,6 +1576,7 @@ def run_presto_v6(
                 famo=famo,
                 rng=rng,
                 val_history=val_hist,
+                ema=ema,
             )
             _sync([telem_path, val_path, ckpt_p])
 

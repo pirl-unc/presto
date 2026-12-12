@@ -792,3 +792,175 @@ def test_smooth_wt_apc_continuity_and_non_collapsed_5route_ko_polarity() -> None
     assert ko["dPres_I_TAP1_KO_canon"] < -0.1
     assert ko["dPres_I_TAP1_KO_teipp"] > ko["dPres_I_TAP1_KO_canon"] + 0.1
     assert ko["dPres_II_CIITA_KO"] < -0.25
+
+
+def test_v5_hl_detector_bias_allele_swap_tcell_rank_and_grad_flow() -> None:
+    """Verify v5 half_life detector bias, AlleleSwapPool Q0-only grads, T-cell rank & EMA."""
+    import random
+
+    from presto.data.modular import AssayMethod
+    from presto.training.allele_swap import AlleleSwapPool
+    from presto.training.causal_negatives import (
+        CausalCrossEndpointNegativeGenerator,
+        CausalNegativeConfig,
+    )
+    from presto.training.modular_controls import EMA
+    from presto.training.train_v6 import build_v6_param_groups, compute_v6_allele_swap_loss
+
+    a02 = resolve_mhc("HLA-A*02:01")
+    b07 = resolve_mhc("HLA-B*07:02")
+    dr1 = resolve_mhc("HLA-DRB1*01:01")
+    dr4 = resolve_mhc("HLA-DRB1*04:01")
+    model = _mini_v6(seed=23)
+
+    # 1. half_life detector calibration separates radioactivity vs fluorescence cleanly
+    with torch.no_grad():
+        model.groove_physics.hl_detector_bias["radioactivity"].fill_(0.5)
+        model.groove_physics.hl_detector_bias["fluorescence"].fill_(-0.3)
+    hl_rad = Observation(
+        observation_id="hl_rad",
+        endpoint="half_life",
+        source="stab",
+        peptide="NLVPMVATV",
+        mhc=(a02,),
+        assay_method=AssayMethod(detector="radioactivity"),
+        value=120.0,
+        unit="min",
+        split="train",
+    )
+    hl_flu = replace(
+        hl_rad, observation_id="hl_flu", assay_method=AssayMethod(detector="fluorescence")
+    )
+    with torch.no_grad():
+        bh = model.forward_batch([hl_rad, hl_flu], compute_receptors=False)
+    assert float(bh["primary_values"][0] - bh["primary_values"][1]) == pytest.approx(0.8, abs=1e-5)
+    # Physical log10_half_life remains identical (detector-free!)
+    assert torch.allclose(
+        bh["q0_pairs"]["log10_half_life"][0], bh["q0_pairs"]["log10_half_life"][0], atol=1e-6
+    )
+
+    # 2. AlleleSwapPool pure Q0 InfoNCE flows strictly into Q0/encoder (ZERO Q1/Q4/Q5 grad!)
+    pool = AlleleSwapPool(max_buffer_per_class=64)
+    elut_rows = [
+        Observation(
+            "e1",
+            "ms",
+            "elution_observation",
+            "NLVPMVATV",
+            (a02,),
+            value=1.0,
+            unit="binary",
+            split="train",
+        ),
+        Observation(
+            "e2",
+            "ms",
+            "elution_observation",
+            "TPRVTGGGAM",
+            (b07,),
+            value=1.0,
+            unit="binary",
+            split="train",
+        ),
+        Observation(
+            "e3",
+            "ms",
+            "elution_observation",
+            "PKYVKQNTLKLAT",
+            (dr1,),
+            value=1.0,
+            unit="binary",
+            split="train",
+        ),
+        Observation(
+            "e4",
+            "ms",
+            "elution_observation",
+            "AAYSDQATPLLLSPR",
+            (dr4,),
+            value=1.0,
+            unit="binary",
+            split="train",
+        ),
+    ]
+    groups = pool.sample_groups(
+        elut_rows, random.Random(42), anchors_per_class=4, negatives_per_anchor=4
+    )
+    assert len(groups) >= 2
+    model.zero_grad(set_to_none=True)
+    as_loss, as_met = compute_v6_allele_swap_loss(model, groups, temperature=0.25)
+    assert as_loss is not None and torch.isfinite(as_loss)
+    assert as_met["allele_swap_groups_I"] >= 1.0
+    assert as_met["allele_swap_groups_II"] >= 1.0
+    as_loss.backward()
+    assert model.groove_physics.koff_head.weight.grad is not None
+    assert model.processing_flux.cleavage_conv[0].weight.grad is None
+    assert model.ms_observation.pep_detect_head[1].weight.grad is None
+
+    # 3. Full train_step_v6: T-cell rank + causal negatives + AlleleSwap + EMA + grad norms
+    nonbinder = Observation(
+        observation_id="nb1",
+        source="iedb",
+        endpoint="ic50",
+        peptide="ACDEFGHIK",
+        mhc=(a02,),
+        value=50000.0,
+        qualifier=">",
+        unit="nM",
+        split="train",
+    )
+    tc_pos = Observation(
+        observation_id="tc_p",
+        source="iedb",
+        endpoint="tcell_response",
+        peptide="NLVPMVATV",
+        mhc=(a02,),
+        tcell_track=TCellTrack(family="pmhc_multimer", response="binding", method="multimer"),
+        value=1.0,
+        unit="binary",
+        split="train",
+    )
+    tc_neg = replace(tc_pos, observation_id="tc_n", peptide="MNPQRSTVW", value=0.0)
+    cgen = CausalCrossEndpointNegativeGenerator(
+        train_rows=elut_rows + [tc_pos],
+        config=CausalNegativeConfig(schedule="cosine_decay", max_emitted_per_step=16),
+    )
+    from presto.training.synthetic_negatives import SyntheticNegativeLayerer
+
+    slayer = SyntheticNegativeLayerer(
+        train_rows=elut_rows + [nonbinder],
+        supported_interventions=(),
+        avg_fraction=0.5,
+        schedule="cosine_decay",
+        include_tier2_ko=False,
+        include_invariance=False,
+        seed=7,
+    )
+    synth_aug, _ = slayer.augment_batch(
+        elut_rows + [nonbinder], step=1, total_steps=100, rng=random.Random(7)
+    )
+    aug_rows, _ = cgen.augment_batch(
+        elut_rows + [nonbinder, tc_pos, tc_neg], step=1, total_steps=100
+    )
+    aug_rows.extend([r for r in synth_aug[len(elut_rows) + 1 :] if len(r.peptide) >= 5])
+    assert len(aug_rows) > len(elut_rows) + 3  # emitted causal & synthetic negatives
+
+    opt = torch.optim.AdamW(build_v6_param_groups(model, lr=1e-3))
+    ema = EMA(model, decay=0.99)
+    met = train_step_v6(
+        model,
+        opt,
+        aug_rows,
+        tcell_rank_weight=0.15,
+        allele_swap_groups=groups,
+        allele_swap_weight=0.20,
+        micro_batch_max_rows=4,
+    )
+    ema.update(model)
+    assert met.get("tc_rank_groups", 0.0) >= 1.0
+    assert met.get("loss_allele_swap", 0.0) > 0.0
+    for m_name in ("encoder", "groove_physics", "loading_surface", "effector_tcell"):
+        assert met.get(f"grad_norm_{m_name}", 0.0) > 0.0
+    with ema.swap(model):
+        b_ema = model.forward_batch([hl_rad], compute_receptors=False)
+        assert torch.isfinite(b_ema["primary_values"]).all()

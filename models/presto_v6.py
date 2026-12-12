@@ -489,6 +489,15 @@ class GroovePhysicsCore(nn.Module):
                 if val != "unknown"
             }
         )
+        # Assay-detector calibration offset for kinetic half_life (separates radioactivity SPA
+        # vs fluorescence assay offsets while keeping intrinsic physical log10_half_life shared)
+        self.hl_detector_bias = nn.ParameterDict(
+            {
+                str(val): nn.Parameter(torch.zeros(()))
+                for val in ASSAY_AXES.get("detector", ())
+                if val != "unknown"
+            }
+        )
         self.assay_tracks = tuple(config.assay_tracks)
 
     def score_pairs_batch(
@@ -768,6 +777,18 @@ class GroovePhysicsCore(nn.Module):
             "pair_reg_spans": pair_reg_spans,
             "pair_reg_cands": pair_reg_cands,
         }
+
+    def select_half_life_value(
+        self, q0_pairs: Mapping[str, Any], pair_idx: int, assay_method: Any
+    ) -> torch.Tensor:
+        """Select detector-calibrated ``log10_half_life`` (physical ``k_off`` + detector offset)."""
+        base = q0_pairs["log10_half_life"][pair_idx]
+        if assay_method is None:
+            return base
+        det = getattr(assay_method, "detector", None)
+        if det and str(det) in self.hl_detector_bias:
+            return base + self.hl_detector_bias[str(det)]
+        return base
 
     def method_axis_offset(self, assay_method: Any, ref: torch.Tensor) -> torch.Tensor:
         """Additive Cheng–Prusoff method-axis offset for an observed ``AssayMethod``."""
@@ -1938,7 +1959,11 @@ class PrestoV6(nn.Module):
                         )
                     )
                 elif ep == "half_life":
-                    prim_list.append(q0_pairs["log10_half_life"][pi_q0])
+                    prim_list.append(
+                        self.groove_physics.select_half_life_value(
+                            q0_pairs, pi_q0, row.assay_method
+                        )
+                    )
                 elif ep == "koff":
                     prim_list.append(q0_pairs["log10_koff"][pi_q0])
                 elif ep == "kon":

@@ -1,5 +1,11 @@
 # Lessons
 
+## 2026-12-12
+
+- **Ground biological parameterization in real Hitlist experimental data (KOs, species, cell types, assays) — never rely on unverified heuristic priors like `HumanThymicIndex` as default:** Keep `use_thymic_tolerance=False` by default (strictly opt-in ablation only). Focus on real Hitlist datasets (Shapiro 2025 CRISPR KOs, Olsson 2022 DM/DO, ERAP/TAPBPR/MAPP/Stopfer, multi-species elution/binding, diverse cell types), biologically valid one-way causal negatives (`CausalCrossEndpointNegativeGenerator`), pocket-scrambled / cross-allele binding contrasts (`AlleleSwapPool`), and clean gradient flow across all 6 sub-modules.
+- **Always report `% of Best External SoTA` alongside raw held-out validation metrics** using the canonical `experiment_log.md` denominators (`1:99 I = 0.5162`, `1:999 I = 0.2321`, `1:99 II = 0.4333`, `1:999 II = 0.2417`, `IC50 I = 0.7794`, `IC50 II = 0.7705*`, `HL74 = 0.3423`, `CD8+ = 0.6508`).
+- **Never gate a linear concatenation `Linear([apc_vec, pep_pooled])` with a discontinuous `(apc_vec != 0)` indicator:** That creates a large step-function jump from `W_pep @ pep_pooled` whenever any perturbation or cell type turns non-zero (inverting KO counterfactual signs). Always use smooth zero-at-WT bilinear modulation (`W_direct(apc) + einsum(U(apc), tanh(V(pep)))`).
+
 ## 2026-12-08
 
 - **Never stack heavy local Python builds and multi-worker `pytest-xdist` suites on this 32 GB Mac:** `hitlist`'s local bundle rebuild (`35.75 GB` peak footprint) + concurrent `vaxrank` (`-n auto` = 10 workers), `varcode` (`-n 4`, up to `3.9 GB` RSS/worker), `topiary`, `oncoref`, and `presto` drove `29.7 GB` swap and DoS'd the machine. On this laptop, treat `PER_WORKER_GB` as `>= 3.0 GB` (not `1.5 GB`), cap xdist workers conservatively (`-n 2` to `-n 4`, never `-n auto`), never launch a second overlapping `pytest` while one is already running in the background, and check `vm_stat` / `sysctl vm.swapusage` before running heavy local data builds.

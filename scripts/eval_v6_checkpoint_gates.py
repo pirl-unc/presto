@@ -114,6 +114,11 @@ def load_v6_model_from_checkpoint(ckpt_path: Path, device: torch.device) -> tupl
     cfg = PrestoV6Config(**clean_mc)
     model = PrestoV6(cfg).to(device)
     sd = dict(ckpt["model_state_dict"])
+    ema_sd = ckpt.get("ema_state_dict")
+    if isinstance(ema_sd, dict) and isinstance(ema_sd.get("shadow"), dict):
+        for k, v in ema_sd["shadow"].items():
+            if k in sd:
+                sd[k] = v
     # Cleanly map legacy v3 scalar T-cell keys if evaluating a pre-v4 checkpoint
     if "effector_tcell.func_pres_w" in sd:
         w_p = sd.pop("effector_tcell.func_pres_w")

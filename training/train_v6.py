@@ -34,6 +34,7 @@ from torch.nn import functional as F
 from ..data.ectodomain import ReceptorInput, resolve_receptor
 from ..data.modular import Component, ContextAssertion, Exposure, Observation, observation_target
 from ..models.presto_v6 import PrestoV6
+from .allele_swap import AlleleSwapGroup, flatten_allele_swap_pairs
 from .apc_contrasts import QUANT_CONTRAST_KEY
 from .famo import FAMOBalancer
 
@@ -112,6 +113,11 @@ def build_v6_param_groups(
         "endpoint_slope_raw",
         "endpoint_bias",
         "method_axis_bias",
+        "hl_detector_bias",
+        "b2m_assembly_suppress_raw",
+        "ciita_class2_suppress_raw",
+        "tap_indep_barrier_raw",
+        "geom_route_prior_raw",
         "qual_temp_raw",
         "qual_cutoff",
         "tm_slope_raw",
@@ -338,6 +344,7 @@ class _BatchDenominatorPlan:
     elut_cand_n: int
     msdet_w: float
     tc_w: float
+    tc_rank_groups: int
     dock_n: int
     active_core_fams: tuple[str, ...]
     fixed_famo_weights: dict[str, float] | None
@@ -407,6 +414,8 @@ def _build_batch_plan(
     aff_ex_g: list[tuple[Any, ...] | None] = []
     stab_ex_y: list[float] = []
     stab_ex_g: list[tuple[Any, ...] | None] = []
+    tc_rank_y: list[float] = []
+    tc_rank_g: list[tuple[Any, ...] | None] = []
 
     for row in rows:
         if row.value is None:
@@ -435,10 +444,11 @@ def _build_batch_plan(
                 stab_w += w
             if qc == 0:
                 stab_ex_y.append(y_scaled)
+                det = row.assay_method.detector if row.assay_method else "unknown"
                 if is_suspect:
-                    stab_ex_g.append(("suspect_1014192_194", _mhc_bag_identity(row), ep))
+                    stab_ex_g.append(("suspect_1014192_194", _mhc_bag_identity(row), ep, det))
                 else:
-                    stab_ex_g.append(("clean", _mhc_bag_identity(row), ep))
+                    stab_ex_g.append(("clean", _mhc_bag_identity(row), ep, det))
         elif ep in _PROCESSING_EPS:
             proc_w += w
         elif ep in _ELUTION_EPS:
@@ -449,6 +459,14 @@ def _build_batch_plan(
             msdet_w += w
         elif ep == "tcell_response":
             tc_w += w
+            if row.mhc:
+                fam = (
+                    row.tcell_track.family
+                    if row.tcell_track is not None
+                    else "soluble_factor_release"
+                )
+                tc_rank_y.append(observation_target(row))
+                tc_rank_g.append((_mhc_bag_identity(row), fam))
 
         if (
             row.mhc
@@ -487,6 +505,7 @@ def _build_batch_plan(
         elut_cand_n=elut_cand_n,
         msdet_w=msdet_w,
         tc_w=tc_w,
+        tc_rank_groups=_count_eligible_pair_groups(tc_rank_y, tc_rank_g, min_diff=0.5),
         dock_n=dock_n,
         active_core_fams=tuple(active),
         fixed_famo_weights=fixed_w,
@@ -519,7 +538,11 @@ def _pack_atomic_microbatches(
                 gkey = ("aff_rank", _mhc_bag_identity(r), r.endpoint, det, study)
         elif r.endpoint in _STABILITY_EPS and r.qualifier == "=" and r.value is not None:
             cohort = "suspect_1014192_194" if is_unit_suspect_stability_row(r) else "clean"
-            gkey = ("stab_rank", cohort, _mhc_bag_identity(r), r.endpoint)
+            det = r.assay_method.detector if r.assay_method else "unknown"
+            gkey = ("stab_rank", cohort, _mhc_bag_identity(r), r.endpoint, det)
+        elif r.endpoint == "tcell_response" and r.value is not None and r.mhc:
+            fam = r.tcell_track.family if r.tcell_track is not None else "soluble_factor_release"
+            gkey = ("tc_rank", _mhc_bag_identity(r), fam)
         grouped.setdefault(gkey, []).append(r)
 
     atomic_groups = list(grouped.values())
@@ -548,6 +571,7 @@ def _compute_chunk_contribution(
     elution_listwise_weight: float = 0.08,
     quant_pairwise_weight: float = 0.25,
     docking_loss_weight: float = 0.25,
+    tcell_rank_weight: float = 0.0,
     pres_residual_l2_weight: float = 0.0,
     ms_response_elution_l2_weight: float = 0.0,
 ) -> tuple[torch.Tensor, dict[str, float]]:
@@ -593,6 +617,7 @@ def _compute_chunk_contribution(
     tc_i: list[int] = []
     tc_y: list[float] = []
     tc_w: list[float] = []
+    tc_rank_g: list[tuple[Any, ...] | None] = []
 
     dock_logits_cd8: list[torch.Tensor] = []
     dock_logits_cd4: list[torch.Tensor] = []
@@ -643,7 +668,8 @@ def _compute_chunk_contribution(
                 stab_rank_y.append(y_t * scale)
                 stab_rank_s.append(scale)
                 cohort = "suspect_1014192_194" if is_suspect else "clean"
-                stab_rank_g.append((cohort, _mhc_bag_identity(row), ep))
+                det = row.assay_method.detector if row.assay_method else "unknown"
+                stab_rank_g.append((cohort, _mhc_bag_identity(row), ep, det))
         elif ep in _PROCESSING_EPS:
             proc_i.append(idx)
             proc_y.append(observation_target(row))
@@ -663,6 +689,15 @@ def _compute_chunk_contribution(
             tc_i.append(idx)
             tc_y.append(observation_target(row))
             tc_w.append(w)
+            if row.mhc:
+                fam = (
+                    row.tcell_track.family
+                    if row.tcell_track is not None
+                    else "soluble_factor_release"
+                )
+                tc_rank_g.append((_mhc_bag_identity(row), fam))
+            else:
+                tc_rank_g.append(None)
 
         bc = row_best_q0[idx]
         if (
@@ -796,7 +831,7 @@ def _compute_chunk_contribution(
         fam_contribs["ms_detect"] = m_loss
         metrics["loss_ms_detect"] = float(m_loss.detach().item())
 
-    # T-cell family
+    # T-cell family (BCE + optional within-(MHC, assay_family) pairwise ranking)
     if tc_i:
         p = prim[torch.tensor(tc_i, dtype=torch.long, device=dev)]
         y = torch.tensor(tc_y, device=dev, dtype=dt)
@@ -804,6 +839,11 @@ def _compute_chunk_contribution(
         t_loss = _weighted_sum_over(
             F.binary_cross_entropy_with_logits(p, y, reduction="none"), w_t, plan.tc_w
         )
+        if tcell_rank_weight > 0.0 and plan.tc_rank_groups > 0 and len(tc_i) >= 2:
+            tr_sum, tr_cnt = _pairwise_rank_terms(p, y, tc_rank_g, min_diff=0.5, margin=0.25)
+            if tr_sum is not None and tr_cnt > 0:
+                t_loss = t_loss + float(tcell_rank_weight) * (tr_sum / float(plan.tc_rank_groups))
+                metrics["tc_rank_groups"] = float(tr_cnt)
         fam_contribs["tcell"] = t_loss
         metrics["loss_tcell"] = float(t_loss.detach().item())
 
@@ -1008,6 +1048,56 @@ def compute_v6_apc_contrast_loss(
     }
 
 
+def compute_v6_allele_swap_loss(
+    model: PrestoV6,
+    groups: Sequence[AlleleSwapGroup],
+    *,
+    temperature: float = 0.25,
+) -> tuple[torch.Tensor | None, dict[str, float]]:
+    """Pure Q0 cross-allele binding InfoNCE (Processing ⊥ Binding, MS ⊥ Binding).
+
+    Scores real MS-eluted ligands from disjoint alleles strictly through ``groove_physics``
+    (``-log10_kd`` ONLY — zero Q1 processing, zero flanks, zero Q4 MS detectability) via
+    shift-invariant InfoNCE, balanced evenly between Class I and Class II groups.
+    """
+    if not groups:
+        return None, {}
+    flat_pairs, spans = flatten_allele_swap_pairs(groups)
+    if not flat_pairs:
+        return None, {}
+    all_seqs: list[str] = []
+    pair_tuples: list[tuple[str, str, str]] = []
+    for pep, mhc, _ in flat_pairs:
+        all_seqs.extend((pep, mhc.groove1, mhc.groove2))
+        pair_tuples.append((pep, mhc.groove1, mhc.groove2))
+    enc_pooled, enc_states = model._encode_all(all_seqs)
+    q0 = model.groove_physics.score_pairs_batch(pair_tuples, enc_pooled, enc_states)
+    neg_kd = -q0["log10_kd"]  # higher = tighter binding
+
+    inv_t = 1.0 / max(float(temperature), 1e-4)
+    by_cls: dict[str, list[torch.Tensor]] = {"I": [], "II": []}
+    for cls_k, s0, s1 in spans:
+        if s1 - s0 < 2:
+            continue
+        logits = neg_kd[s0:s1] * inv_t
+        loss_g = torch.logsumexp(logits, dim=0) - logits[0]
+        by_cls.setdefault(cls_k, []).append(loss_g)
+
+    cls_means: list[torch.Tensor] = []
+    met: dict[str, float] = {}
+    for cls_k in ("I", "II"):
+        if by_cls[cls_k]:
+            cm = torch.stack(by_cls[cls_k]).mean()
+            cls_means.append(cm)
+            met[f"allele_swap_groups_{cls_k}"] = float(len(by_cls[cls_k]))
+            met[f"loss_allele_swap_{cls_k}"] = float(cm.detach().item())
+    if not cls_means:
+        return None, {}
+    loss = torch.stack(cls_means).mean()
+    met["loss_allele_swap"] = float(loss.detach().item())
+    return loss, met
+
+
 def compute_v6_batch_loss(
     model: PrestoV6,
     rows: Sequence[Observation],
@@ -1017,6 +1107,7 @@ def compute_v6_batch_loss(
     elution_listwise_weight: float = 0.08,
     quant_pairwise_weight: float = 0.25,
     docking_loss_weight: float = 0.25,
+    tcell_rank_weight: float = 0.0,
     pres_residual_l2_weight: float = 0.0,
     ms_response_elution_l2_weight: float = 0.0,
     famo_balancer: FAMOBalancer | None = None,
@@ -1032,6 +1123,7 @@ def compute_v6_batch_loss(
         elution_listwise_weight=elution_listwise_weight,
         quant_pairwise_weight=quant_pairwise_weight,
         docking_loss_weight=docking_loss_weight,
+        tcell_rank_weight=tcell_rank_weight,
         pres_residual_l2_weight=pres_residual_l2_weight,
         ms_response_elution_l2_weight=ms_response_elution_l2_weight,
     )
@@ -1046,6 +1138,28 @@ def compute_v6_batch_loss(
     return total, metrics
 
 
+def _module_grad_norms(model: PrestoV6) -> dict[str, float]:
+    """Compute per-module L2 gradient norms across all 6 PrestoV6 sub-modules."""
+    out: dict[str, float] = {}
+    for m_name in (
+        "encoder",
+        "groove_physics",
+        "processing_flux",
+        "loading_surface",
+        "ms_observation",
+        "effector_tcell",
+    ):
+        sub = getattr(model, m_name, None)
+        if sub is None:
+            continue
+        sq = 0.0
+        for p in sub.parameters():
+            if p.grad is not None:
+                sq += float(p.grad.detach().float().pow(2).sum().item())
+        out[f"grad_norm_{m_name}"] = round(math.sqrt(sq), 4)
+    return out
+
+
 def train_step_v6(
     model: PrestoV6,
     optimizer: torch.optim.Optimizer,
@@ -1056,10 +1170,14 @@ def train_step_v6(
     elution_listwise_weight: float = 0.08,
     quant_pairwise_weight: float = 0.25,
     docking_loss_weight: float = 0.25,
+    tcell_rank_weight: float = 0.0,
     pres_residual_l2_weight: float = 0.0,
     ms_response_elution_l2_weight: float = 0.0,
     apc_contrast_rows: Sequence[Observation] = (),
     apc_contrast_weight: float = 0.15,
+    allele_swap_groups: Sequence[AlleleSwapGroup] = (),
+    allele_swap_weight: float = 0.20,
+    allele_swap_temperature: float = 0.25,
     max_grad_norm: float = 5.0,
     micro_batch_max_rows: int = 0,
     use_bf16: bool = False,
@@ -1086,6 +1204,7 @@ def train_step_v6(
                 elution_listwise_weight=elution_listwise_weight,
                 quant_pairwise_weight=quant_pairwise_weight,
                 docking_loss_weight=docking_loss_weight,
+                tcell_rank_weight=tcell_rank_weight,
                 pres_residual_l2_weight=pres_residual_l2_weight,
                 ms_response_elution_l2_weight=ms_response_elution_l2_weight,
             )
@@ -1103,6 +1222,18 @@ def train_step_v6(
                     apc_contrast_weight
                 ) * float(c_loss.detach().item())
 
+    if allele_swap_groups and allele_swap_weight > 0.0:
+        with amp_ctx:
+            as_loss, as_metrics = compute_v6_allele_swap_loss(
+                model, allele_swap_groups, temperature=allele_swap_temperature
+            )
+            if as_loss is not None:
+                (float(allele_swap_weight) * as_loss).backward()
+                agg_metrics.update(as_metrics)
+                agg_metrics["loss_total"] = agg_metrics.get("loss_total", 0.0) + float(
+                    allele_swap_weight
+                ) * float(as_loss.detach().item())
+
     if famo_balancer is not None:
         famo_losses = {
             fam: agg_metrics[f"loss_{fam}"]
@@ -1112,6 +1243,7 @@ def train_step_v6(
         if famo_losses:
             famo_balancer.update(famo_losses)
 
+    agg_metrics.update(_module_grad_norms(model))
     gnorm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm).item())
     optimizer.step()
     agg_metrics["gnorm"] = gnorm
