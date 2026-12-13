@@ -1117,23 +1117,20 @@ class GroovePhysicsCore(nn.Module):
         pep_lens = [len(pair[0]) for pair in unique_pairs]
         max_p = max(pep_lens)
         p_bank = torch.zeros((n_pairs, max_p, self.d_model), device=dev, dtype=dt)
-        p_pad_mask = torch.ones((n_pairs, max_p), device=dev, dtype=torch.bool)
-        dn_idx = torch.zeros((n_pairs, max_p), dtype=torch.long, device=dev)
-        dc_idx = torch.zeros((n_pairs, max_p), dtype=torch.long, device=dev)
-        p_geom_f = torch.zeros((n_pairs, max_p, 3), device=dev, dtype=dt)
         for p_i, pair in enumerate(unique_pairs):
             ps = enc_states[pair[0]]
-            lp = ps.size(0)
-            p_bank[p_i, :lp] = ps
-            p_pad_mask[p_i, :lp] = False
-            denom = float(max(1, lp - 1))
-            log_l = math.log(float(max(1, lp))) / 4.0
-            for pos in range(lp):
-                dn_idx[p_i, pos] = min(pos, 15)
-                dc_idx[p_i, pos] = min(lp - 1 - pos, 15)
-                p_geom_f[p_i, pos, 0] = float(pos) / denom
-                p_geom_f[p_i, pos, 1] = float(lp - 1 - pos) / denom
-                p_geom_f[p_i, pos, 2] = log_l
+            p_bank[p_i, : ps.size(0)] = ps
+        lp_t = torch.tensor(pep_lens, dtype=torch.long, device=dev)
+        pos_grid = torch.arange(max_p, dtype=torch.long, device=dev).unsqueeze(0)  # (1, max_p)
+        p_pad_mask = pos_grid >= lp_t.unsqueeze(1)
+        dn_idx = pos_grid.clamp(max=15).expand(n_pairs, max_p)
+        dc_idx = (lp_t.unsqueeze(1) - 1 - pos_grid).clamp(min=0, max=15)
+        denom = (lp_t - 1).clamp_min(1).to(dtype=dt).unsqueeze(1)
+        pos_f = pos_grid.to(dtype=dt)
+        f_n = (pos_f / denom).clamp(0.0, 1.0)
+        f_c = ((lp_t.to(dtype=dt).unsqueeze(1) - 1.0 - pos_f) / denom).clamp(0.0, 1.0)
+        f_l = (torch.log(lp_t.to(dtype=dt).clamp_min(1.0)) / 4.0).unsqueeze(1).expand(-1, max_p)
+        p_geom_f = torch.stack([f_n, f_c, f_l], dim=-1)
         p_valid = (~p_pad_mask).to(dtype=dt).unsqueeze(-1)
         p_bank = (
             p_bank
