@@ -38,7 +38,7 @@ import pyarrow.parquet as pq
 from .corpus_builder import _load_protected
 from .ectodomain import resolve_mhc
 from .modular import Context, MHCInput, Observation
-from .modular_sources import write_observations_parquet
+from .modular_sources import PARQUET_MHC_CATALOG_KEY, write_observations_parquet
 
 _AA20_RE = re.compile(r"^[ACDEFGHIKLMNPQRSTVWY]+$")
 
@@ -287,26 +287,85 @@ def _load_proteome_seqs(proteome_parquet: Path) -> dict[str, list[str]]:
     return by_p
 
 
-def _pick_proteome(by_p: dict[str, list[str]], species: str) -> list[str]:
+def _pick_proteome(by_p: dict[str, list[str]], species: str) -> tuple[str, list[str], bool]:
+    """Select the native species proteome when available (returns ``(id, seqs, matched)``)."""
     sp = species.lower()
-    tokens = (
-        ("gallus", "chicken", "up000000539")
-        if "gallus" in sp
-        else (
-            ("canis", "dog", "up000002254")
-            if "canis" in sp
-            else (
-                ("macaca", "macaque", "up000006718")
-                if "macaca" in sp
-                else ("homo", "human", "up000005640")
-            )
-        )
-    )
+    if "gallus" in sp or "chicken" in sp:
+        tokens: tuple[str, ...] = ("gallus", "chicken", "up000000539")
+    elif "bos" in sp or "taurus" in sp or "cattle" in sp or "bovine" in sp:
+        tokens = ("bos", "taurus", "cattle", "bovine", "up000009136")
+    elif "sus" in sp or "scrofa" in sp or "pig" in sp or "porcine" in sp:
+        tokens = ("sus", "scrofa", "pig", "porcine", "up000008227")
+    elif "canis" in sp or "dog" in sp:
+        tokens = ("canis", "dog", "up000002254")
+    elif "macaca" in sp or "macaque" in sp:
+        tokens = ("macaca", "macaque", "up000006718")
+    elif "mus" in sp or "mouse" in sp:
+        tokens = ("mus", "mouse", "up000000589")
+    elif "rattus" in sp or "rat" in sp:
+        tokens = ("rattus", "rat", "up000002494")
+    elif "sarcophilus" in sp or "devil" in sp:
+        tokens = ("sarcophilus", "harrisii", "devil")
+    elif "homo" in sp or "human" in sp:
+        tokens = ("homo", "human", "up000005640")
+    else:
+        tokens = tuple(w for w in re.split(r"[^a-z0-9]+", sp) if len(w) >= 3)
     for k, seqs in sorted(by_p.items(), key=lambda kv: -len(kv[1])):
-        if any(t in k for t in tokens) and len(seqs) >= 200:
-            return seqs
-    # Fallback to largest proteome (human)
-    return max(by_p.values(), key=len)
+        if tokens and any(t in k for t in tokens) and len(seqs) >= 200:
+            return k, seqs, True
+    # Fallback to largest proteome (human) and flag matched=False explicitly (#216)
+    fb_k, fb_seqs = max(by_p.items(), key=lambda kv: len(kv[1]))
+    return fb_k, fb_seqs, False
+
+
+def _count_train_mhc_groove_overlaps(
+    corpus_dir: Path,
+    target_grooves: set[tuple[str, str]],
+) -> dict[tuple[str, str], dict[str, int]]:
+    """Count exact ``(groove1, groove2)`` training-row overlaps across corpus shards (#216)."""
+    overlaps: dict[tuple[str, str], dict[str, int]] = {g: {} for g in target_grooves}
+    if not target_grooves:
+        return overlaps
+    shards = (
+        "elution_ms_positives_cls1.parquet",
+        "elution_ms_positives_cls2.parquet",
+        "binding_and_stability_cls1.parquet",
+        "binding_and_stability_cls2.parquet",
+        "tcell_and_tcr_cls1.parquet",
+        "tcell_and_tcr_cls2.parquet",
+    )
+    for fname in shards:
+        p = corpus_dir / fname
+        if not p.is_file():
+            continue
+        pf = pq.ParquetFile(p)
+        meta = {**(pf.metadata.metadata or {}), **(pf.schema_arrow.metadata or {})}
+        if PARQUET_MHC_CATALOG_KEY not in meta:
+            continue
+        mhc_cat = json.loads(meta[PARQUET_MHC_CATALOG_KEY].decode("utf-8")).get("mhc") or []
+        idx_to_g: dict[int, tuple[str, str]] = {}
+        for idx, entry in enumerate(mhc_cat):
+            g_pair = (str(entry.get("groove1") or ""), str(entry.get("groove2") or ""))
+            if g_pair in target_grooves:
+                idx_to_g[idx] = g_pair
+        if not idx_to_g:
+            continue
+        shard_counts: Counter[tuple[str, str]] = Counter()
+        for batch in pf.iter_batches(batch_size=65536, columns=["split", "row_json"]):
+            splits = batch["split"].to_pylist()
+            raws = batch["row_json"].to_pylist()
+            for sp, raw_s in zip(splits, raws, strict=True):
+                if sp != "train" or not raw_s:
+                    continue
+                row_d = json.loads(raw_s)
+                mhc_ids = row_d.get("mhc_ids") or ()
+                matched_in_row = {idx_to_g[mid] for mid in mhc_ids if mid in idx_to_g}
+                for g_pair in matched_in_row:
+                    shard_counts[g_pair] += 1
+        for g_pair, cnt in shard_counts.items():
+            if cnt > 0:
+                overlaps[g_pair][fname] = int(cnt)
+    return overlaps
 
 
 def build_wave9b_cross_species_val(
@@ -403,6 +462,11 @@ def build_wave9b_cross_species_val(
             )
             cohort_rows[bag_tag] = (sp_name, tuple(mhc_list), plist)
 
+    target_grooves = {
+        (m.groove1, m.groove2) for (_, mhc_bag, _) in cohort_rows.values() for m in mhc_bag
+    }
+    groove_overlaps = _count_train_mhc_groove_overlaps(corpus_dir, target_grooves)
+
     obs_list: list[Observation] = []
     cohort_stats: dict[str, dict[str, Any]] = {}
 
@@ -422,7 +486,23 @@ def build_wave9b_cross_species_val(
         if len(pos_items) < 20:
             continue
 
-        prot_pool = _pick_proteome(by_p, species)
+        prot_id, prot_pool, prot_matched = _pick_proteome(by_p, species)
+        per_shard_ov: Counter[str] = Counter()
+        for m in mhc_bag:
+            for sh_name, cnt in groove_overlaps.get((m.groove1, m.groove2), {}).items():
+                per_shard_ov[sh_name] += cnt
+        tot_mhc_overlap = int(sum(per_shard_ov.values()))
+        holdout_type = (
+            "unseen_mhc_and_peptide" if tot_mhc_overlap == 0 else "unseen_peptide_known_mhc"
+        )
+        base_prov: dict[str, Any] = {
+            "cohort": cohort_name,
+            "species": species,
+            "decoy_proteome_id": prot_id,
+            "decoy_proteome_matched_species": prot_matched,
+            "holdout_type": holdout_type,
+            "train_mhc_groove_overlap_rows": tot_mhc_overlap,
+        }
         n_pos = len(pos_items)
         n_dec = 0
         for j, (pep, sn, sc) in enumerate(pos_items):
@@ -441,7 +521,7 @@ def build_wave9b_cross_species_val(
                     split="validation",
                     value=1.0,
                     unit="binary",
-                    provenance={"cohort": cohort_name, "species": species},
+                    provenance=dict(base_prov),
                 )
             )
             lp = len(pep)
@@ -476,13 +556,18 @@ def build_wave9b_cross_species_val(
                         split="validation",
                         value=0.0,
                         unit="binary",
-                        provenance={"cohort": cohort_name, "species": species},
+                        provenance=dict(base_prov),
                     )
                 )
                 made += 1
                 n_dec += 1
         cohort_stats[cohort_name] = {
             "species": species,
+            "decoy_proteome_id": prot_id,
+            "decoy_proteome_matched_species": prot_matched,
+            "holdout_type": holdout_type,
+            "train_mhc_groove_overlap_rows": tot_mhc_overlap,
+            "train_mhc_groove_overlap_by_shard": dict(sorted(per_shard_ov.items())),
             "n_raw": len(raw_peps),
             "n_unseen_pos": n_pos,
             "n_decoys": n_dec,
@@ -534,25 +619,29 @@ def main() -> None:
         default=Path("artifacts/2026-12-03_clean-disjoint-split-v2"),
     )
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--species-only", action="store_true")
+    ap.add_argument("--species-out-name", default="wave9b_cross_species_val_v2.parquet")
     args = ap.parse_args()
 
     is_prot, prot_meta = _load_protected_checker(
         args.embargo_dir, args.panels_dir, args.split_v2_dir
     )
-    q1_rec = build_wave9b_q1_direct_cleavage(
-        args.out_dir / "wave9b_q1_direct_cleavage_v1.parquet",
-        is_protected=is_prot,
-        prot_meta=prot_meta,
-        seed=args.seed,
-    )
-    sp_rec = build_wave9b_cross_species_val(
-        args.out_dir / "wave9b_cross_species_val_v1.parquet",
+    out_summary: dict[str, Any] = {}
+    if not args.species_only:
+        out_summary["q1_direct_cleavage"] = build_wave9b_q1_direct_cleavage(
+            args.out_dir / "wave9b_q1_direct_cleavage_v1.parquet",
+            is_protected=is_prot,
+            prot_meta=prot_meta,
+            seed=args.seed,
+        )
+    out_summary["cross_species_val"] = build_wave9b_cross_species_val(
+        args.out_dir / args.species_out_name,
         corpus_dir=args.corpus_dir,
         proteome_parquet=args.corpus_dir / "host_protein_sequences.parquet",
         is_protected=is_prot,
         seed=args.seed,
     )
-    print(json.dumps({"q1_direct_cleavage": q1_rec, "cross_species_val": sp_rec}, indent=2))
+    print(json.dumps(out_summary, indent=2))
 
 
 if __name__ == "__main__":

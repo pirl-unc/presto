@@ -15,7 +15,7 @@ resume vs. weights-only warm-start (#211), canonical unit-aware & method-aware e
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import gzip
 import hashlib
 import json
@@ -245,17 +245,18 @@ def resolve_run_identity(
     seed: int,
     *,
     warm_start_from: str = "",
+    extra_config: Mapping[str, Any] | None = None,
 ) -> str:
     """Build an immutable run identifier encoding name, size preset, seed, and config digest."""
-    payload = json.dumps(
-        {
-            "size_preset": size_preset,
-            "arch_dims": dict(sorted(arch_dims.items())),
-            "seed": int(seed),
-            "warm_start_from": str(warm_start_from),
-        },
-        sort_keys=True,
-    )
+    payload_obj: dict[str, Any] = {
+        "size_preset": size_preset,
+        "arch_dims": dict(sorted(arch_dims.items())),
+        "seed": int(seed),
+        "warm_start_from": str(warm_start_from),
+    }
+    if extra_config:
+        payload_obj["extra_config"] = {str(k): extra_config[k] for k in sorted(extra_config)}
+    payload = json.dumps(payload_obj, sort_keys=True)
     digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:8]
     base = (run_name or "presto_v6").strip().replace("/", "_")
     return f"{base}__{size_preset}__s{int(seed)}__{digest}"
@@ -343,15 +344,17 @@ def validate_part_b_suite(
                 raise ValueError(f"Part B class {cls_k} allele {al!r} has zero valid positives")
             max_pos_al = max(max_pos_al, n_p)
         needed = max_pos_al * min_mult
-        if len(dec_pool) < needed:
+        n_valid_dec = sum(1 for r in dec_pool if len(str(r.get("peptide", ""))) >= 5)
+        if n_valid_dec < needed:
             raise ValueError(
-                f"Part B class {cls_k} decoy pool too small for 1:{min_mult}: "
-                f"have {len(dec_pool)}, need >= {needed}"
+                f"Part B class {cls_k} valid decoy pool too small for 1:{min_mult}: "
+                f"have {n_valid_dec} valid (of {len(dec_pool)} raw), need >= {needed}"
             )
         counts[cls_k] = {
             "n_alleles": len(alleles),
             "n_positives": len(pos_list),
             "n_decoys": len(dec_pool),
+            "n_valid_decoys": n_valid_dec,
         }
     return counts
 
@@ -388,6 +391,7 @@ def evaluate_v6_suites(
     from presto.training.v6_release_gates import (
         evaluate_cross_species_suite,
         evaluate_q1_direct_cleavage,
+        expected_top_k_ppv,
         run_v6_mechanistic_audit,
         summarize_release_gates,
     )
@@ -537,7 +541,9 @@ def evaluate_v6_suites(
     for cls_k in ("I", "II"):
         alleles_k = list(ppv_suite[f"class_{cls_k}_alleles"])
         pos_list_k = list(ppv_suite["positives"][cls_k])
-        dec_pool_k = list(ppv_suite["decoy_pools"][cls_k])
+        dec_pool_k = [
+            r for r in ppv_suite["decoy_pools"][cls_k] if len(str(r.get("peptide", ""))) >= 5
+        ]
         mhc_by_al = {al: _mhc_from_cat(cls_k, al) for al in alleles_k}
         valid_pos = [
             r
@@ -565,11 +571,17 @@ def evaluate_v6_suites(
             per_al_pres: dict[str, float] = {}
             tot_pos_scored = 0
             tot_dec_scored = 0
+            max_cutoff_ties = 1
             for al_name in alleles_k:
                 m_obj = mhc_by_al[al_name]
                 p_idxs = pos_by_a[al_name]
                 n_pos = len(p_idxs)
                 n_dec = n_pos * mult
+                if len(dec_pool_k) < n_dec:
+                    raise ValueError(
+                        f"Insufficient valid decoys for {ratio_key} {cls_k} {al_name}: "
+                        f"{len(dec_pool_k)} < {n_dec}"
+                    )
                 dec_obs = [
                     Observation(
                         observation_id=f"d:{ratio_key}:{al_name}:{j}",
@@ -584,13 +596,7 @@ def evaluate_v6_suites(
                         split="validation",
                     )
                     for j in range(n_dec)
-                    if len(str(dec_pool_k[j].get("peptide", ""))) >= 5
                 ]
-                if len(dec_obs) < n_pos:
-                    raise ValueError(
-                        f"Insufficient valid decoys for {ratio_key} {cls_k} {al_name}: "
-                        f"{len(dec_obs)} < {n_pos}"
-                    )
                 dec_sc = _score_batches(dec_obs)
                 tot_pos_scored += n_pos
                 tot_dec_scored += len(dec_obs)
@@ -603,8 +609,8 @@ def evaluate_v6_suites(
                     ("ms", ms_ppvs),
                 ):
                     scores = np.concatenate([pos_sc[mode_k][p_idxs], dec_sc[mode_k]])
-                    top_idx = np.argsort(-scores)[:n_pos]
-                    val_ppv = float(labels[top_idx].mean())
+                    val_ppv, n_tie = expected_top_k_ppv(scores, labels, n_pos)
+                    max_cutoff_ties = max(max_cutoff_ties, n_tie)
                     arr_out.append(val_ppv)
                     if mode_k == "pres" and ratio_key == "1to99":
                         per_al_pres[al_name] = round(val_ppv, 4)
@@ -619,6 +625,7 @@ def evaluate_v6_suites(
                 "n_alleles": len(pres_ppvs),
                 "n_pos": tot_pos_scored,
                 "n_dec": tot_dec_scored,
+                "max_cutoff_ties": max_cutoff_ties,
             }
 
     # 4. T-cell AUROC using delivery- & assay-causal primary_values (exogenous vs endogenous)
@@ -890,6 +897,8 @@ def run_presto_v6(
     resume_from: str = "",
     warm_start_from: str = "",
     use_thymic_tolerance: bool = False,
+    allele_swap_weight: float = 0.12,
+    allele_swap_temperature: float = 0.50,
 ) -> dict[str, Any]:
     from collections import Counter
 
@@ -898,7 +907,8 @@ def run_presto_v6(
     import torch
 
     from presto.data.curate_tcell_context import curate_tcell_observation
-    from presto.data.modular import Observation
+    from presto.data.ectodomain import ensure_4domain_mhc
+    from presto.data.modular import MHCInput, Observation
     from presto.data.modular_sources import (
         PARQUET_MHC_CATALOG_KEY,
         _inflate_parquet_row,
@@ -946,7 +956,21 @@ def run_presto_v6(
         pocket_hidden=pocket_hidden,
     )
     run_id = resolve_run_identity(
-        run_name, size_preset, arch_dims, seed, warm_start_from=warm_start_from
+        run_name,
+        size_preset,
+        arch_dims,
+        seed,
+        warm_start_from=warm_start_from,
+        extra_config={
+            "steps": int(steps),
+            "batch_size": int(batch_size),
+            "lr": float(lr),
+            "warmup_steps": int(warmup_steps),
+            "use_thymic_tolerance": bool(use_thymic_tolerance),
+            "corpus_mode": CORPUS_MODE,
+            "allele_swap_weight": float(allele_swap_weight),
+            "allele_swap_temperature": float(allele_swap_temperature),
+        },
     )
     print(
         f"[v6] Starting run_id={run_id} backend={backend} corpus_mode={CORPUS_MODE} "
@@ -1038,7 +1062,6 @@ def run_presto_v6(
         ("quant_apc", f"{QUANT_APC_V2_VOL_DIR}/quantitative_apc_contrasts_v2.parquet", None),
         ("mech_proc", f"{QUANT_APC_V2_VOL_DIR}/mechanistic_processing_v1.parquet", None),
         ("q1_cleave", f"{WAVE9B_VOL_DIR}/wave9b_q1_direct_cleavage_v1.parquet", None),
-        ("xsp_val", f"{WAVE9B_VOL_DIR}/wave9b_cross_species_val_v1.parquet", None),
         ("allele_cat", f"{PPV_EXP_NAME}/inputs/allele_catalog.json", None),
         ("ppv_suite", f"{PPV_EXP_NAME}/inputs/part_b_proteome_decoy_suite.json.gz", None),
         ("aff_val", f"{VAL_PARQUET_VOL_DIR}/affinity-validation.parquet", None),
@@ -1048,6 +1071,10 @@ def run_presto_v6(
     with ThreadPoolExecutor(max_workers=4) as pool:
         fetched = list(pool.map(lambda x: (x[0], _fetch(x[1], x[2])), stage_jobs))
     paths = dict(fetched)
+    try:
+        paths["xsp_val"] = _fetch(f"{WAVE9B_VOL_DIR}/wave9b_cross_species_val_v2.parquet", None)
+    except Exception:  # noqa: BLE001
+        paths["xsp_val"] = _fetch(f"{WAVE9B_VOL_DIR}/wave9b_cross_species_val_v1.parquet", None)
     print(f"[v6] Staged all shards & val suites in {time.monotonic() - t0:.1f}s", flush=True)
 
     # Validate Part B schema upfront before wasting GPU time (#203)
@@ -1058,7 +1085,24 @@ def run_presto_v6(
     print(f"[v6] Verified Part B suite: {part_b_check}", flush=True)
 
     # Load stratified training pools with explicit loaded/skipped/stalk-coverage telemetry (#213)
+    # Enrich unique MHC entries ONCE per shard with 4-domain stalks + species metadata.
     pool_stats: dict[str, dict[str, Any]] = {}
+    _mhc_4d_cache: dict[tuple[Any, ...], MHCInput] = {}
+
+    def _enrich_mhc_4d(m: MHCInput) -> MHCInput:
+        if m.stalk1 and m.stalk2:
+            return m
+        prov_al = (
+            m.provenance.get("allele")
+            or m.provenance.get("resolved_allele")
+            or m.provenance.get("mhc_allele")
+        )
+        ckey = (m.groove1, m.groove2, m.mhc_class, m.species1, str(prov_al or ""))
+        hit = _mhc_4d_cache.get(ckey)
+        if hit is None:
+            hit = ensure_4domain_mhc(m)
+            _mhc_4d_cache[ckey] = hit
+        return hit
 
     def _load_pool(
         pool_key: str, path: Path, max_rows: int | None = None, curate_tc: bool = False
@@ -1070,6 +1114,8 @@ def run_presto_v6(
             if PARQUET_MHC_CATALOG_KEY in schema_meta
             else None
         )
+        if mhc_cat is not None:
+            mhc_cat = [asdict(_enrich_mhc_4d(MHCInput(**entry))) for entry in mhc_cat]
         tbl = pf.read(columns=["row_json"])
         raw_col = tbl["row_json"]
         n_tot = len(raw_col)
@@ -1094,6 +1140,8 @@ def run_presto_v6(
             if len(obs.peptide) < 5:
                 skipped_short += 1
                 continue
+            if mhc_cat is None and obs.mhc:
+                obs = replace(obs, mhc=tuple(_enrich_mhc_4d(m) for m in obs.mhc))
             final_obs = curate_tcell_observation(obs) if curate_tc else obs
             rows.append(final_obs)
             ep_counts[final_obs.endpoint] += 1
@@ -1114,14 +1162,14 @@ def run_presto_v6(
         return rows
 
     t_load = time.monotonic()
-    # RAM-aware pool caps: use full 2.0M elution + all 302k APC contrasts on >=45 GB hosts
-    # (Colab A100 / Modal H100) while staying CPU-RAM-safe on smaller VMs.
+    # RAM-aware pool caps: use full 2.0M elution + all 302k APC contrasts on >=75 GB hosts
+    # (Colab A100 83.5GB / Modal H100) while staying OOM-safe on 53 GB Colab L4 hosts.
     try:
         sys_ram_gb = (os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) / (1024**3)
     except Exception:  # noqa: BLE001
         sys_ram_gb = 32.0
-    high_ram = sys_ram_gb >= 45.0
-    elut_i = _load_pool("elut_i", paths["elut1"], max_rows=1_200_000 if high_ram else 500_000)
+    high_ram = sys_ram_gb >= 75.0
+    elut_i = _load_pool("elut_i", paths["elut1"], max_rows=1_200_000 if high_ram else 450_000)
     elut_ii = _load_pool("elut_ii", paths["elut2"], max_rows=800_000 if high_ram else 350_000)
     bind_i = _load_pool("bind_i", paths["bind1"])
     bind_ii = _load_pool("bind_ii", paths["bind2"])
@@ -1223,8 +1271,22 @@ def run_presto_v6(
         flush=True,
     )
 
+    xsp_cohort_meta: dict[str, dict[str, Any]] = {}
+    for xr in xsp_val_rows:
+        xp = xr.provenance or {}
+        cname = str(xp.get("cohort") or xr.source)
+        if cname not in xsp_cohort_meta:
+            xsp_cohort_meta[cname] = {
+                "species": xp.get("species"),
+                "decoy_proteome_id": xp.get("decoy_proteome_id"),
+                "holdout_type": xp.get("holdout_type") or "unseen_peptide",
+                "train_mhc_groove_overlap_rows": xp.get("train_mhc_groove_overlap_rows"),
+            }
+
     corpus_manifest = {
+        "run_id": run_id,
         "corpus_mode": CORPUS_MODE,
+        "exact_microbatch_parity": True,
         "stability_quarantine_enabled": True,
         "stability_clean_rows": len(stab_rows),
         "stability_quarantined_1014192_194": n_stab_quarantined,
@@ -1238,7 +1300,9 @@ def run_presto_v6(
             "wave9b_q1_direct_cleavage_v1": (
                 f"staged_and_supervised (train={len(q1_proc_train):,}, val={len(q1_proc_val):,})"
             ),
-            "wave9b_cross_species_val_v1": f"evaluated ({len(xsp_val_rows):,} rows)",
+            "wave9b_cross_species_val": (
+                f"evaluated ({paths['xsp_val'].name}, {len(xsp_val_rows):,} rows)"
+            ),
             "proteometools_ms1": "pending_upstream_staging",
         },
         "holdout_coverage": {
@@ -1248,7 +1312,7 @@ def run_presto_v6(
             "tcell_validation_isolated": "evaluated (4 distinct assay-family heads)",
             "mechanistic_ko_and_cys_audit": "evaluated",
             "out_of_protein_holdout": "evaluated (Q1 direct proteasome/TAP cleavage)",
-            "out_of_species_holdout": "evaluated (avian BLB, bovine BoLA, porcine SLA unseen)",
+            "cross_species_holdout": xsp_cohort_meta,
             "out_of_lab_holdout": "not_implemented",
         },
     }
@@ -1498,8 +1562,8 @@ def run_presto_v6(
             apc_contrast_rows=apc_batch,
             apc_contrast_weight=0.30,
             allele_swap_groups=as_groups,
-            allele_swap_weight=0.20,
-            allele_swap_temperature=0.25,
+            allele_swap_weight=allele_swap_weight,
+            allele_swap_temperature=allele_swap_temperature,
             micro_batch_max_rows=micro_cap,
             use_bf16=torch.cuda.is_available(),
             famo_balancer=famo,
@@ -1627,6 +1691,8 @@ def main(
     resume_from: str = "",
     warm_start_from: str = "",
     use_thymic_tolerance: bool = False,
+    allele_swap_weight: float = 0.12,
+    allele_swap_temperature: float = 0.50,
 ) -> None:
     res = run_presto_v6.remote(
         run_name=run_name,
@@ -1648,5 +1714,7 @@ def main(
         resume_from=resume_from,
         warm_start_from=warm_start_from,
         use_thymic_tolerance=use_thymic_tolerance,
+        allele_swap_weight=allele_swap_weight,
+        allele_swap_temperature=allele_swap_temperature,
     )
     print(json.dumps(res, indent=2))

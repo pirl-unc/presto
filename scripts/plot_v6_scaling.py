@@ -224,14 +224,16 @@ def load_scaling_records(
                 if telem_entry is not None:
                     telem_stats[run_id] = telem_entry
 
-        # Enrich matching (run_id, step) records with offline Gate 1–4 audits when present
-        # without mutating native val_trajectory headline metrics.
+        # Enrich matching (run_id, step) records with STRICTLY compatible offline Gate 1–4 audits
+        # only (#214: never merge non-strict legacy checkpoint audits onto trajectories).
         for gate_p in sorted(root.rglob("gates_report.json")):
             try:
                 gr = json.loads(gate_p.read_text(encoding="utf-8"))
             except Exception:
                 continue
             ci = gr.get("checkpoint_info") or {}
+            if ci.get("strict_load") is not True:
+                continue
             g_rid = str(ci.get("run_id") or "")
             g_step = int(gr.get("step") or ci.get("step") or 0)
             if not g_rid or g_step <= 0:

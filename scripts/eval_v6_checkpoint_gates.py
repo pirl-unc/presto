@@ -94,8 +94,18 @@ def _threshold_metrics_500nm(
     return out
 
 
-def load_v6_model_from_checkpoint(ckpt_path: Path, device: torch.device) -> tuple[PrestoV6, dict]:
-    """Load a ``PrestoV6`` checkpoint (supporting both v3 and v4 checkpoints cleanly)."""
+def load_v6_model_from_checkpoint(
+    ckpt_path: Path,
+    device: torch.device,
+    *,
+    allow_incompatible_legacy: bool = False,
+) -> tuple[PrestoV6, dict]:
+    """Load a ``PrestoV6`` checkpoint with strict architecture verification by default (#214).
+
+    Raises ``RuntimeError`` if any parameter keys are missing or unexpected unless
+    ``allow_incompatible_legacy=True`` is explicitly requested (in which case
+    ``info["strict_load"]`` is set to ``False`` and plotting refuses to merge it).
+    """
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
     mc = dict(ckpt.get("model_config") or {})
     cfg_fields = set(PrestoV6Config.__dataclass_fields__.keys())
@@ -115,28 +125,33 @@ def load_v6_model_from_checkpoint(ckpt_path: Path, device: torch.device) -> tupl
     model = PrestoV6(cfg).to(device)
     sd = dict(ckpt["model_state_dict"])
     ema_sd = ckpt.get("ema_state_dict")
+    used_ema = False
     if isinstance(ema_sd, dict) and isinstance(ema_sd.get("shadow"), dict):
         for k, v in ema_sd["shadow"].items():
             if k in sd:
                 sd[k] = v
-    # Cleanly map legacy v3 scalar T-cell keys if evaluating a pre-v4 checkpoint
-    if "effector_tcell.func_pres_w" in sd:
-        w_p = sd.pop("effector_tcell.func_pres_w")
-        for fam in ("soluble_factor_release", "activation_or_proliferation", "cytotoxicity"):
-            sd.setdefault(f"effector_tcell.family_pres_w.{fam}", w_p.clone())
-    if "effector_tcell.func_exog_aff_w" in sd:
-        w_e = sd.pop("effector_tcell.func_exog_aff_w")
-        for fam in ("soluble_factor_release", "activation_or_proliferation", "cytotoxicity"):
-            sd.setdefault(f"effector_tcell.family_exog_aff_w.{fam}", w_e.clone())
-    missing, unexpected = model.load_state_dict(sd, strict=False)
+                used_ema = True
+    if allow_incompatible_legacy:
+        missing, unexpected = model.load_state_dict(sd, strict=False)
+    else:
+        missing, unexpected = model.load_state_dict(sd, strict=False)
+        if missing or unexpected:
+            raise RuntimeError(
+                f"Incompatible PrestoV6 checkpoint {ckpt_path} (#214): "
+                f"{len(missing)} missing keys (e.g. {missing[:5]}), "
+                f"{len(unexpected)} unexpected keys (e.g. {unexpected[:5]}). "
+                "Evaluate with the matching commit or pass --allow-incompatible-legacy."
+            )
     info = {
         "step": int(ckpt.get("step", 0)),
         "run_id": ckpt.get("run_id"),
         "run_name": ckpt.get("run_name"),
         "size_preset": ckpt.get("size_preset"),
+        "used_ema": used_ema,
         "strict_load": len(missing) == 0 and len(unexpected) == 0,
         "missing_keys": list(missing),
         "unexpected_keys": list(unexpected),
+        "val_history": list(ckpt.get("val_history") or []),
     }
     model.eval()
     return model, info
@@ -189,6 +204,11 @@ def main() -> None:
     ap.add_argument("--include-999", action="store_true")
     ap.add_argument("--chunk-size", type=int, default=256)
     ap.add_argument("--stage-dir", type=Path, default=Path("/tmp/presto_v6_eval_stage"))
+    ap.add_argument(
+        "--allow-incompatible-legacy",
+        action="store_true",
+        help="Allow non-strict loading of older checkpoints (stamped strict_load=False).",
+    )
     args = ap.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -231,12 +251,20 @@ def main() -> None:
             "artifacts/2026-12-12_wave9b-q1-cleavage-and-species/wave9b_q1_direct_cleavage_v1.parquet"
         ),
     )
-    xsp_p = _get(
-        f"{WAVE9B_VOL_DIR}/wave9b_cross_species_val_v1.parquet",
-        Path(
-            "artifacts/2026-12-12_wave9b-q1-cleavage-and-species/wave9b_cross_species_val_v1.parquet"
-        ),
-    )
+    try:
+        xsp_p = _get(
+            f"{WAVE9B_VOL_DIR}/wave9b_cross_species_val_v2.parquet",
+            Path(
+                "artifacts/2026-12-12_wave9b-q1-cleavage-and-species/wave9b_cross_species_val_v2.parquet"
+            ),
+        )
+    except Exception:  # noqa: BLE001
+        xsp_p = _get(
+            f"{WAVE9B_VOL_DIR}/wave9b_cross_species_val_v1.parquet",
+            Path(
+                "artifacts/2026-12-12_wave9b-q1-cleavage-and-species/wave9b_cross_species_val_v1.parquet"
+            ),
+        )
 
     allele_cat = json.loads(allele_cat_p.read_text(encoding="utf-8"))
     with gzip.open(ppv_suite_p, "rt", encoding="utf-8") as fh:
@@ -247,7 +275,9 @@ def main() -> None:
     q1_val = [r for r in read_observations_parquet(q1_p) if r.split == "validation"]
     xsp_val = read_observations_parquet(xsp_p)
 
-    model, ckpt_info = load_v6_model_from_checkpoint(ckpt_p, device)
+    model, ckpt_info = load_v6_model_from_checkpoint(
+        ckpt_p, device, allow_incompatible_legacy=bool(args.allow_incompatible_legacy)
+    )
     if model.config.use_thymic_tolerance:
         from presto.models.thymic_tolerance import HumanThymicIndex
 
@@ -256,6 +286,19 @@ def main() -> None:
             Path("data/reference/human_thymic_index_v1.npz"),
         )
         model._thymic_index = HumanThymicIndex.load(thym_p)
+    val_hist = list(ckpt_info.pop("val_history", []))
+    # Also check sibling val_trajectory.jsonl so Gate 2 never loses historical evidence (#215)
+    sib_traj = ckpt_p.parent / "val_trajectory.jsonl"
+    if not val_hist and sib_traj.is_file():
+        val_hist = [
+            json.loads(line)
+            for line in sib_traj.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+    sib_summary = ckpt_p.parent / "summary.json"
+    corpus_manifest: dict[str, Any] | None = None
+    if sib_summary.is_file():
+        corpus_manifest = json.loads(sib_summary.read_text(encoding="utf-8")).get("corpus_manifest")
     rec = evaluate_v6_suites(
         model,
         aff_val=aff_val,
@@ -268,6 +311,8 @@ def main() -> None:
         chunk_size=args.chunk_size,
         q1_proc_val=q1_val,
         cross_species_val=xsp_val,
+        val_history=val_hist,
+        corpus_manifest=corpus_manifest,
     )
 
     # Full <=500 nM thresholded binding metrics + per-example prediction dump

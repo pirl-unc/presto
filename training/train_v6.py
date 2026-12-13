@@ -33,7 +33,7 @@ from torch.nn import functional as F
 
 from ..data.ectodomain import ReceptorInput, resolve_receptor
 from ..data.modular import Component, ContextAssertion, Exposure, Observation, observation_target
-from ..models.presto_v6 import PrestoV6
+from ..models.presto_v6 import PrestoV6, resolve_row_immune_species
 from .allele_swap import AlleleSwapGroup, flatten_allele_swap_pairs
 from .apc_contrasts import QUANT_CONTRAST_KEY
 from .famo import FAMOBalancer
@@ -231,12 +231,7 @@ def _parent_bag_key(row: Observation) -> str | None:
 
 
 def _row_host_species(row: Observation) -> str | None:
-    sp = row.context.species.get("immune")
-    if sp:
-        return str(sp)
-    if row.mhc and row.mhc[0].species1:
-        return str(row.mhc[0].species1)
-    return None
+    return resolve_row_immune_species(row)
 
 
 def _censored_smooth_l1_vec(

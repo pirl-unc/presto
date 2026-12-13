@@ -573,6 +573,7 @@ def test_p2b_wave9_apc_contrast_loss_and_p4b_release_gates() -> None:
 
     gates = summarize_release_gates(
         {
+            "step": 2000,
             "hl_clean74_rho": 0.35,
             "ppv_1to99_I_pres": 0.50,
             "ppv_1to99_I_physics": 0.48,
@@ -582,7 +583,11 @@ def test_p2b_wave9_apc_contrast_loss_and_p4b_release_gates() -> None:
             "ppv_1to99_II_ms": 0.39,
             "mechanistic_audit": audit,
         },
-        val_history=[{"hl_clean74_rho": 0.34}],
+        val_history=[{"step": 1000, "hl_clean74_rho": 0.34}],
+        corpus_manifest={
+            "exact_microbatch_parity": True,
+            "stability_quarantine_enabled": True,
+        },
     )
     assert gates["gate1_training_consistency"]["status"] == "PASS"
     assert gates["gate2_joint_predictive"]["hl_non_degrading"] is True
@@ -700,7 +705,7 @@ def test_q5_thymic_tolerance_isolation_and_monotonicity() -> None:
         source="iedb",
         peptide="NLVPMVATV",
         mhc=(a02,),
-        context=Context(species={"host": "Homo sapiens"}, delivery="exogenous_peptide"),
+        context=Context(species={"immune": "Homo sapiens"}, delivery="peptide"),
         tcell_track=TCellTrack(family="pmhc_multimer", response="binding", method="multimer"),
         split="validation",
     )
@@ -710,14 +715,28 @@ def test_q5_thymic_tolerance_isolation_and_monotonicity() -> None:
         source="iedb",
         peptide="NLVPMVATV",
         mhc=(a02_mouse,),
-        context=Context(species={"host": "Mus musculus"}, delivery="exogenous_peptide"),
+        context=Context(species={"immune": "Mus musculus"}, delivery="peptide"),
         tcell_track=TCellTrack(family="pmhc_multimer", response="binding", method="multimer"),
         split="validation",
     )
+    # Transgenic mouse expressing human HLA-A*02:01: immune host is Mus musculus (#217)
+    row_tg_mouse = Observation(
+        observation_id="thym_tg_m",
+        endpoint="tcell_response",
+        source="iedb",
+        peptide="NLVPMVATV",
+        mhc=(a02,),
+        context=Context(species={"immune": "Mus musculus"}, delivery="peptide"),
+        tcell_track=TCellTrack(family="pmhc_multimer", response="binding", method="multimer"),
+        split="validation",
+    )
+    row_human.validate()
+    row_mouse.validate()
+    row_tg_mouse.validate()
 
     with torch.no_grad():
-        bs = m_self.forward_batch([row_human, row_mouse], compute_receptors=False)
-        bf = m_for.forward_batch([row_human, row_mouse], compute_receptors=False)
+        bs = m_self.forward_batch([row_human, row_mouse, row_tg_mouse], compute_receptors=False)
+        bf = m_for.forward_batch([row_human, row_mouse, row_tg_mouse], compute_receptors=False)
 
     # 1. Human foreign score strictly exceeds human self score across all T-cell families
     assert float(bf["primary_values"][0].item()) > float(bs["primary_values"][0].item()) + 0.1
@@ -731,10 +750,18 @@ def test_q5_thymic_tolerance_isolation_and_monotonicity() -> None:
             bs["q5_cands"]["tcell_values"][fam][0].item()
         )
 
-    # 2. Non-human host is strictly masked to 0.0 (no cross-species leakage of human proteome)
+    # 2. Non-human host (both native mouse and HLA-transgenic mouse) strictly masked to 0.0 (#217)
     assert torch.allclose(bf["primary_values"][1], bs["primary_values"][1], atol=1e-6)
+    assert torch.allclose(bf["primary_values"][2], bs["primary_values"][2], atol=1e-6)
 
-    # 3. Q0, Q3, and Q4 are 100% invariant to thymic tolerance
+    # 3. Receptor docking host resolution matches thymic host resolution (#217)
+    from presto.models.presto_v6 import resolve_row_immune_species
+    from presto.training.train_v6 import _row_host_species
+
+    assert resolve_row_immune_species(row_tg_mouse) == "Mus musculus"
+    assert _row_host_species(row_tg_mouse) == "Mus musculus"
+
+    # 4. Q0, Q3, and Q4 are 100% invariant to thymic tolerance
     assert torch.allclose(bf["q0_pairs"]["log10_kd"], bs["q0_pairs"]["log10_kd"], atol=1e-6)
     assert torch.allclose(bf["row_log_n_surface"], bs["row_log_n_surface"], atol=1e-6)
     assert torch.allclose(bf["q4"]["ms_observation"], bs["q4"]["ms_observation"], atol=1e-6)
@@ -964,3 +991,152 @@ def test_v5_hl_detector_bias_allele_swap_tcell_rank_and_grad_flow() -> None:
     with ema.swap(model):
         b_ema = model.forward_batch([hl_rad], compute_receptors=False)
         assert torch.isfinite(b_ema["primary_values"]).all()
+
+
+def test_codex_audit2_gates_strict_load_ppv_ties_proteomes_and_run_id(tmp_path) -> None:
+    """Regression suite for Codex 2nd Audit (#214, #215, #216, tie-safe PPV, decoys, run_id)."""
+    import numpy as np
+
+    from presto.data.build_wave9_q1_and_species import _pick_proteome
+    from presto.scripts.eval_v6_checkpoint_gates import load_v6_model_from_checkpoint
+    from presto.scripts.runplz_presto_v6 import resolve_run_identity, validate_part_b_suite
+    from presto.training.v6_release_gates import expected_top_k_ppv
+
+    # 1. #214: strict checkpoint loading rejects missing/unexpected keys by default
+    model = _mini_v6(seed=11)
+    sd = dict(model.state_dict())
+    dropped_key = next(iter(sd.keys()))
+    sd.pop(dropped_key)
+    sd["legacy_unexpected_weight"] = torch.zeros(2)
+    ckpt_p = tmp_path / "incompat.pt"
+    torch.save(
+        {
+            "step": 100,
+            "run_id": "test_incompat",
+            "model_config": {
+                "d_model": 32,
+                "n_layers": 1,
+                "n_heads": 4,
+                "d_ff": 64,
+                "dropout": 0.0,
+                "pocket_rank": 8,
+                "pocket_hidden": 32,
+                "apc_dim": 16,
+            },
+            "model_state_dict": sd,
+        },
+        ckpt_p,
+    )
+    with pytest.raises(RuntimeError, match="Incompatible PrestoV6 checkpoint"):
+        load_v6_model_from_checkpoint(ckpt_p, torch.device("cpu"))
+    _, legacy_info = load_v6_model_from_checkpoint(
+        ckpt_p, torch.device("cpu"), allow_incompatible_legacy=True
+    )
+    assert legacy_info["strict_load"] is False
+    assert dropped_key in legacy_info["missing_keys"]
+    assert "legacy_unexpected_weight" in legacy_info["unexpected_keys"]
+
+    # 2. #215: release gates never silently PASS without evidence
+    v3_rec = {
+        "step": 6000,
+        "hl_clean74_rho": 0.2376,
+        "ppv_1to99_I_pres": 0.4395,
+        "ppv_1to99_I_ms": 0.4728,
+        "ppv_1to99_II_pres": 0.3583,
+        "ppv_1to99_II_ms": 0.4167,
+    }
+    g_no_ev = summarize_release_gates(v3_rec, val_history=(), corpus_manifest=None)
+    assert g_no_ev["gate1_training_consistency"]["status"] == "UNVERIFIED"
+    assert g_no_ev["gate1_training_consistency"]["exact_microbatch_parity"] is None
+    assert g_no_ev["gate2_joint_predictive"]["hl_non_degrading"] is None
+    assert g_no_ev["gate2_joint_predictive"]["hl_status"] == "INSUFFICIENT_HISTORY"
+    assert g_no_ev["gate2_joint_predictive"]["ms_bias_bounded"] is False
+    assert g_no_ev["gate2_joint_predictive"]["status"] == "FAIL"
+    assert g_no_ev["gate4_mechanistic_interpretability"]["status"] == "UNVERIFIED"
+
+    # With historical trajectory reproducing V3 peak 0.2726 -> 0.2376 (drop 0.035 > 0.03), FAIL!
+    g_hist = summarize_release_gates(
+        v3_rec,
+        val_history=[{"step": 1000, "hl_clean74_rho": 0.2726}],
+        corpus_manifest={
+            "exact_microbatch_parity": True,
+            "stability_quarantine_enabled": True,
+        },
+    )
+    assert g_hist["gate1_training_consistency"]["status"] == "PASS"
+    assert g_hist["gate2_joint_predictive"]["hl_non_degrading"] is False
+    assert g_hist["gate2_joint_predictive"]["hl_clean74_drop_from_peak"] == pytest.approx(0.035)
+
+    # 3. #215: mechanistic audit checks Q0 & Q5 (detects class-label leakage in Q0/Q5!)
+    a02 = resolve_mhc("HLA-A*02:01")
+    dr1 = resolve_mhc("HLA-DRB1*01:01")
+    audit_ok = run_v6_mechanistic_audit(model, mhc_cls1=a02, mhc_cls2=dr1)
+    assert set(audit_ok["seqonly_class_invariance_by_stage"].keys()) == {"q0", "q3", "q4", "q5"}
+    assert audit_ok["seqonly_class_invariance_pass"] is True
+
+    class _LeakyQ5Wrapper:
+        training = False
+
+        def eval(self) -> None:
+            pass
+
+        def train(self, mode: bool = True) -> None:
+            pass
+
+        def forward_batch(self, rows, compute_receptors: bool = False):
+            out = model.forward_batch(rows, compute_receptors=compute_receptors)
+            # Inject class-label leakage ONLY into Q5 multimer!
+            if rows and rows[0].mhc and rows[0].mhc[0].mhc_class == "II":
+                out["q5_cands"]["tcell_multimer_binding"] = (
+                    out["q5_cands"]["tcell_multimer_binding"] + 0.5
+                )
+            return out
+
+    audit_leaky = run_v6_mechanistic_audit(_LeakyQ5Wrapper(), mhc_cls1=a02, mhc_cls2=dr1)
+    assert audit_leaky["seqonly_class_invariance_pass"] is False
+    assert audit_leaky["seqonly_class_invariance_by_stage"]["q5"] >= 0.49
+
+    # 4. #216: native cattle & pig proteomes selected instead of human fallback
+    fake_prots = {
+        "homo sapiens": ["A" * 30] * 1000,
+        "bos taurus": ["C" * 30] * 500,
+        "sus scrofa": ["D" * 30] * 300,
+    }
+    pid_bos, _, matched_bos = _pick_proteome(fake_prots, "Bos taurus")
+    pid_sus, _, matched_sus = _pick_proteome(fake_prots, "Sus scrofa")
+    pid_unk, _, matched_unk = _pick_proteome(fake_prots, "Equus caballus")
+    assert pid_bos == "bos taurus" and matched_bos is True
+    assert pid_sus == "sus scrofa" and matched_sus is True
+    assert pid_unk == "homo sapiens" and matched_unk is False
+
+    # 5. Tie-safe PPV: constant scores get exact chance (0.01 for 1:99, 0.001 for 1:999), never 1.0
+    labels_99 = np.concatenate([np.ones(10), np.zeros(990)])
+    ppv_const, n_ties = expected_top_k_ppv(np.zeros(1000), labels_99, 10)
+    assert ppv_const == pytest.approx(0.01, abs=1e-6)
+    assert n_ties == 1000
+
+    # 6. Malformed decoy pool with only 1 valid len>=5 peptide fails validate_part_b_suite
+    cat = {
+        "I": {"A02": {"groove1": a02.groove1, "groove2": a02.groove2}},
+        "II": {"DR1": {"groove1": dr1.groove1, "groove2": dr1.groove2}},
+    }
+    bad_suite = {
+        "class_I_alleles": ["A02"],
+        "class_II_alleles": ["DR1"],
+        "positives": {
+            "I": [{"allele": "A02", "peptide": "NLVPMVATV"}],
+            "II": [{"allele": "DR1", "peptide": "PKYVKQNTLKLAT"}],
+        },
+        "decoy_pools": {
+            "I": [{"peptide": "GILGFVFTL"}] + [{"peptide": "ABC"}] * 998,
+            "II": [{"peptide": "AAYSDQATPLLLSPR"}] * 999,
+        },
+    }
+    with pytest.raises(ValueError, match="valid decoy pool too small"):
+        validate_part_b_suite(bad_suite, cat, include_999=True)
+
+    # 7. resolve_run_identity changes digest when extra_config (lr/steps/thymic) changes
+    dims = {"d_model": 256, "n_layers": 4}
+    id_a = resolve_run_identity("run", "M_5.3M", dims, 42, extra_config={"lr": 3e-4, "steps": 6000})
+    id_b = resolve_run_identity("run", "M_5.3M", dims, 42, extra_config={"lr": 5e-4, "steps": 6000})
+    assert id_a != id_b

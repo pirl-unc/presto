@@ -1587,6 +1587,29 @@ class UnifiedEffectorAndTCellHead(nn.Module):
         return dock_by_rec
 
 
+def resolve_row_immune_species(row: Observation) -> str | None:
+    """Resolve canonical host immune species using schema-valid ``ROLES`` (#217).
+
+    Priority: ``context.species_overrides`` > ``context.species`` across schema-valid
+    host roles (``immune``, ``repertoire``, ``apc``), falling back to ``mhc[0].species1`` /
+    ``species2``. Used identically by receptor docking and optional thymic tolerance.
+    """
+    sp_map = {
+        **(row.context.species or {}),
+        **(row.context.species_overrides or {}),
+    }
+    for role in ("immune", "repertoire", "apc"):
+        val = sp_map.get(role)
+        if val and str(val).strip():
+            return str(val).strip()
+    if row.mhc:
+        if row.mhc[0].species1 and str(row.mhc[0].species1).strip():
+            return str(row.mhc[0].species1).strip()
+        if row.mhc[0].species2 and str(row.mhc[0].species2).strip():
+            return str(row.mhc[0].species2).strip()
+    return None
+
+
 class PrestoV6(nn.Module):
     """Vectorized, zero-sidecar 6-module pan-MHC-class, pan-species causal DAG."""
 
@@ -1660,9 +1683,10 @@ class PrestoV6(nn.Module):
             host_species: list[str | None] = [None]
             seen_sp: set[str | None] = {None}
             for row in rows:
-                sp_cands: list[str | None] = [row.context.species.get("immune")]
+                sp_cands: list[str | None] = [resolve_row_immune_species(row)]
                 for m in row.mhc:
                     sp_cands.append(m.species1)
+                    sp_cands.append(m.species2)
                 for sp in sp_cands:
                     if sp and sp not in seen_sp:
                         seen_sp.add(sp)
@@ -1863,19 +1887,8 @@ class PrestoV6(nn.Module):
             if self.config.use_thymic_tolerance:
                 thym_rows: list[tuple[float, float, float, float]] = []
                 for obs in rows:
-                    sp_map = {
-                        **(obs.context.species or {}),
-                        **(obs.context.species_overrides or {}),
-                    }
-                    sp_raw = str(
-                        sp_map.get("host")
-                        or sp_map.get("tcell")
-                        or sp_map.get("apc")
-                        or (obs.mhc[0].species1 if obs.mhc else "")
-                        or (obs.mhc[0].species2 if obs.mhc else "")
-                        or ""
-                    ).lower()
-                    is_human = ("homo" in sp_raw or "human" in sp_raw) if sp_raw else True
+                    sp_raw = (resolve_row_immune_species(obs) or "").lower()
+                    is_human = bool(sp_raw and ("homo" in sp_raw or "human" in sp_raw))
                     if is_human:
                         thym_rows.append(
                             thymic_foreignness_vector(obs.peptide, index=self._thymic_index)

@@ -192,8 +192,18 @@ def test_issue_203_part_b_ppv_perfect_ranker_and_malformed_rejection() -> None:
         "ppv_1to999_II_ms",
     ):
         assert res[key] == pytest.approx(1.0), f"{key}={res[key]}"
-    assert res["ppv_eval_counts"]["1to999_I"] == {"n_alleles": 1, "n_pos": 1, "n_dec": 999}
-    assert res["ppv_eval_counts"]["1to999_II"] == {"n_alleles": 1, "n_pos": 1, "n_dec": 999}
+    assert res["ppv_eval_counts"]["1to999_I"] == {
+        "n_alleles": 1,
+        "n_pos": 1,
+        "n_dec": 999,
+        "max_cutoff_ties": 1,
+    }
+    assert res["ppv_eval_counts"]["1to999_II"] == {
+        "n_alleles": 1,
+        "n_pos": 1,
+        "n_dec": 999,
+        "max_cutoff_ties": 1,
+    }
 
     # Malformed suite must fail loudly instead of silently returning 0.0
     with pytest.raises(ValueError, match="Malformed Part B suite"):
