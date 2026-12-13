@@ -90,10 +90,11 @@ def build_wave9b_q1_direct_cleavage(
     *,
     is_protected: Callable[[str], bool],
     prot_meta: dict[str, Any],
+    proteome_parquet: Path | None = None,
     flank_len: int = 15,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Build protein-disjoint Q1 direct-cleavage & TAP transport Parquet."""
+    """Build protein-disjoint Q1 direct-cleavage, endosomal cathepsin & TAP Parquet."""
     import hitlist
 
     rng = random.Random(seed)
@@ -102,7 +103,6 @@ def build_wave9b_q1_direct_cleavage(
     cleave_datasets = (
         "invitrospi_2023_proteasome",
         "zittlau_2025_intact_degradomics",
-        "merops_2022_endolysosomal_proteases",
     )
     # Group positive peptides by (dataset_id, enzyme, substrate_seq)
     grouped: dict[tuple[str, str, str], dict[str, tuple[str, str, bool, bool]]] = defaultdict(dict)
@@ -242,6 +242,179 @@ def build_wave9b_q1_direct_cleavage(
             )
         )
         by_ds_split[f"deeptap_2023_tap_classification__{split}"] += 1
+
+    # Add Peters 2003 quantitative human TAP binding rows (binary <=500 nM, disjoint from DeepTAP)
+    sub_peters = df[df["dataset_id"] == "peters_2003_tap_affinity"]
+    for j, row in enumerate(sub_peters.itertuples(index=False)):
+        if str(getattr(row, "eligibility_status", "") or "") != "admitted":
+            continue
+        pep = _clean_aa(getattr(row, "peptide", None), min_len=5, max_len=40)
+        if pep is None or _il_key(pep) in seen_tap:
+            continue
+        qv = getattr(row, "quant_value", None)
+        if qv is None:
+            continue
+        qv_f = float(qv)
+        if not (qv_f > 0.0):
+            continue
+        bin_y = 1.0 if qv_f <= 500.0 else 0.0
+        split = _protein_split(f"tap:{_il_key(pep)}")
+        if split == "train" and is_protected(pep):
+            stats["dropped_protected_peters_tap"] += 1
+            continue
+        seen_tap.add(_il_key(pep))
+        obs_list.append(
+            Observation(
+                observation_id=f"w9q1:peters_tap:{j}",
+                endpoint="proteasome_observation",
+                source="peters_2003_tap_affinity",
+                peptide=pep,
+                mhc=(),
+                context=Context(enzyme="none", delivery="endogenous"),
+                split=split,
+                value=bin_y,
+                unit="binary",
+                provenance={"assay": "tap_ic50_le500nm", "ic50_nm": qv_f},
+            )
+        )
+        by_ds_split[f"peters_2003_tap_affinity__{split}"] += 1
+
+    # Add MEROPS 2022 endolysosomal protease cleavage sites (CTSS/CTSL/CTSB/LGMN/...) mapped to
+    # full human Ensembl proteins via exact 8-mer P4..P4' cleavage windows (supervises z_endo!).
+    if proteome_parquet is not None and proteome_parquet.is_file():
+        sub_m = df[df["dataset_id"] == "merops_2022_endolysosomal_proteases"]
+        merops_raw: list[tuple[str, str, str]] = []
+        windows_needed: set[str] = set()
+        for row in sub_m.itertuples(index=False):
+            if str(getattr(row, "eligibility_status", "") or "") != "admitted":
+                continue
+            nf = _clean_aa(getattr(row, "n_flank_15", None), min_len=4, max_len=15)
+            cf = _clean_aa(getattr(row, "c_flank_15", None), min_len=4, max_len=15)
+            if nf is None or cf is None:
+                stats["skipped_merops_short_window"] += 1
+                continue
+            win = nf[-4:] + cf[:4]
+            iso = str(getattr(row, "enzyme_isoform", "") or "")
+            enz = _map_cleavage_enzyme("merops_2022_endolysosomal_proteases", iso)
+            merops_raw.append((enz, iso, win))
+            windows_needed.add(win)
+
+        if windows_needed:
+            by_p = _load_proteome_seqs(proteome_parquet)
+            _, human_seqs, _ = _pick_proteome(by_p, "Homo sapiens")
+            win_to_site: dict[str, tuple[str, int]] = {}
+            for seq in human_seqs:
+                if len(seq) < 30:
+                    continue
+                for i in range(len(seq) - 7):
+                    w8 = seq[i : i + 8]
+                    if w8 in windows_needed and w8 not in win_to_site:
+                        win_to_site[w8] = (seq, i + 4)  # scissile bond between P1 and P1'
+                if len(win_to_site) == len(windows_needed):
+                    break
+
+            merops_grouped: dict[tuple[str, str], dict[int, str]] = defaultdict(dict)
+            for enz, iso, win in merops_raw:
+                hit = win_to_site.get(win)
+                if hit is None:
+                    stats["skipped_merops_unmapped"] += 1
+                    continue
+                seq, cut_pos = hit
+                if cut_pos < 4 or cut_pos + 12 > len(seq):
+                    stats["skipped_merops_edge"] += 1
+                    continue
+                merops_grouped[(enz, seq)].setdefault(cut_pos, iso)
+
+            merops_pep_len = 12
+            for (enz, sub_seq), cut_map in sorted(merops_grouped.items()):
+                split = _protein_split(sub_seq)
+                cut_positions = set(cut_map.keys())
+                sub_hash = hashlib.sha256(sub_seq.encode("utf-8")).hexdigest()[:10]
+                for j, (cut_pos, iso) in enumerate(sorted(cut_map.items())):
+                    pep = sub_seq[cut_pos : cut_pos + merops_pep_len]
+                    if split == "train" and is_protected(pep):
+                        stats["dropped_protected_merops_pos"] += 1
+                        continue
+                    sn = sub_seq[max(0, cut_pos - flank_len) : cut_pos]
+                    sc = sub_seq[
+                        cut_pos + merops_pep_len : min(
+                            len(sub_seq), cut_pos + merops_pep_len + flank_len
+                        )
+                    ]
+                    neg_cut: int | None = None
+                    lo_c = 4
+                    hi_c = len(sub_seq) - merops_pep_len
+                    if hi_c > lo_c:
+                        for _ in range(24):
+                            cand_pos = rng.randint(lo_c, hi_c)
+                            if any(abs(cand_pos - cp) <= 3 for cp in cut_positions):
+                                continue
+                            cand_pep = sub_seq[cand_pos : cand_pos + merops_pep_len]
+                            if split == "train" and is_protected(cand_pep):
+                                continue
+                            neg_cut = cand_pos
+                            break
+                    if neg_cut is None:
+                        stats["skipped_merops_no_neg"] += 1
+                        continue
+                    n_pep = sub_seq[neg_cut : neg_cut + merops_pep_len]
+                    n_sn = sub_seq[max(0, neg_cut - flank_len) : neg_cut]
+                    n_sc = sub_seq[
+                        neg_cut + merops_pep_len : min(
+                            len(sub_seq), neg_cut + merops_pep_len + flank_len
+                        )
+                    ]
+                    obs_list.append(
+                        Observation(
+                            observation_id=f"w9q1:merops:{enz}:{sub_hash}:pos:{j}",
+                            endpoint="digest_observation",
+                            source="merops_2022_endolysosomal_proteases",
+                            peptide=pep,
+                            mhc=(),
+                            context=Context(
+                                source_n=sn,
+                                source_c=sc,
+                                n_terminus=False,
+                                c_terminus=(cut_pos + merops_pep_len) == len(sub_seq),
+                                enzyme=enz,
+                                delivery="endogenous",
+                            ),
+                            split=split,
+                            value=1.0,
+                            unit="binary",
+                            provenance={
+                                "substrate_hash": sub_hash,
+                                "enzyme": enz,
+                                "enzyme_isoform": iso,
+                            },
+                        )
+                    )
+                    obs_list.append(
+                        Observation(
+                            observation_id=f"w9q1:merops:{enz}:{sub_hash}:neg:{j}",
+                            endpoint="digest_observation",
+                            source="merops_2022_endolysosomal_proteases",
+                            peptide=n_pep,
+                            mhc=(),
+                            context=Context(
+                                source_n=n_sn,
+                                source_c=n_sc,
+                                n_terminus=False,
+                                c_terminus=(neg_cut + merops_pep_len) == len(sub_seq),
+                                enzyme=enz,
+                                delivery="endogenous",
+                            ),
+                            split=split,
+                            value=0.0,
+                            unit="binary",
+                            provenance={
+                                "substrate_hash": sub_hash,
+                                "enzyme": enz,
+                                "enzyme_isoform": iso,
+                            },
+                        )
+                    )
+                    by_ds_split[f"merops_2022_endolysosomal_proteases__{enz}__{split}"] += 2
 
     out_parquet.parent.mkdir(parents=True, exist_ok=True)
     if out_parquet.exists():
@@ -620,6 +793,8 @@ def main() -> None:
     )
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--species-only", action="store_true")
+    ap.add_argument("--q1-only", action="store_true")
+    ap.add_argument("--q1-out-name", default="wave9c_q1_direct_cleavage_v2.parquet")
     ap.add_argument("--species-out-name", default="wave9b_cross_species_val_v2.parquet")
     args = ap.parse_args()
 
@@ -629,18 +804,20 @@ def main() -> None:
     out_summary: dict[str, Any] = {}
     if not args.species_only:
         out_summary["q1_direct_cleavage"] = build_wave9b_q1_direct_cleavage(
-            args.out_dir / "wave9b_q1_direct_cleavage_v1.parquet",
+            args.out_dir / args.q1_out_name,
             is_protected=is_prot,
             prot_meta=prot_meta,
+            proteome_parquet=args.corpus_dir / "host_protein_sequences.parquet",
             seed=args.seed,
         )
-    out_summary["cross_species_val"] = build_wave9b_cross_species_val(
-        args.out_dir / args.species_out_name,
-        corpus_dir=args.corpus_dir,
-        proteome_parquet=args.corpus_dir / "host_protein_sequences.parquet",
-        is_protected=is_prot,
-        seed=args.seed,
-    )
+    if not args.q1_only:
+        out_summary["cross_species_val"] = build_wave9b_cross_species_val(
+            args.out_dir / args.species_out_name,
+            corpus_dir=args.corpus_dir,
+            proteome_parquet=args.corpus_dir / "host_protein_sequences.parquet",
+            is_protected=is_prot,
+            seed=args.seed,
+        )
     print(json.dumps(out_summary, indent=2))
 
 

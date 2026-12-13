@@ -1375,3 +1375,62 @@ def test_five_version_causal_latent_spectrum_and_bounded_allele_swap() -> None:
         assert met["loss_total"] > 0.0 and torch.isfinite(torch.tensor(met["loss_total"]))
         for m_name in ("encoder", "groove_physics", "processing_flux", "loading_surface"):
             assert met.get(f"grad_norm_{m_name}", 0.0) > 0.0, (variant, m_name)
+
+
+def test_v4_dual_geom_latent_synthesis_and_regularized_pocket_groups() -> None:
+    """Verify v4_dual_geom_latent combines GrooveGeometry + dual_latent + pocket weight decay."""
+    from presto.data.modular import Context, Observation
+    from presto.models.presto_v6 import PrestoV6, PrestoV6Config
+    from presto.training.train_v6 import build_v6_param_groups, train_step_v6
+
+    cfg = PrestoV6Config(
+        d_model=64,
+        n_layers=1,
+        n_heads=4,
+        d_ff=128,
+        pocket_rank=8,
+        pocket_hidden=32,
+        arch_variant="v4_dual_geom_latent",
+    )
+    model = PrestoV6(cfg)
+    assert model.groove_physics.geometry is not None
+    assert model.groove_physics.pocket_basis is not None
+    assert model.processing_flux.processing_style == "dual_latent"
+    assert model.loading_surface.loading_style == "dual_gate_film"
+
+    groups = build_v6_param_groups(
+        model, lr=3e-4, weight_decay=1e-2, pocket_lr_mult=1.25, pocket_weight_decay=1e-2
+    )
+    pocket_grps = [g for g in groups if abs(float(g["lr_mult"]) - 1.25) < 1e-9]
+    assert len(pocket_grps) == 1
+    assert pocket_grps[0]["weight_decay"] == pytest.approx(1e-2)
+
+    cat_rows = [
+        Observation(
+            observation_id="cat_pos",
+            source="merops_2022_endolysosomal_proteases",
+            endpoint="digest_observation",
+            peptide="TAAPQRSDEFGH",
+            mhc=(),
+            context=Context(source_n="ACDEFAAAT", source_c="IKLMNPQ", enzyme="cathepsin_s"),
+            value=1.0,
+            unit="binary",
+            split="train",
+        ),
+        Observation(
+            observation_id="cat_neg",
+            source="merops_2022_endolysosomal_proteases",
+            endpoint="digest_observation",
+            peptide="GGGGGGAAAAAA",
+            mhc=(),
+            context=Context(source_n="PPPPPPPPP", source_c="WWWWWWW", enzyme="cathepsin_l"),
+            value=0.0,
+            unit="binary",
+            split="train",
+        ),
+    ]
+    opt = torch.optim.AdamW(groups)
+    met = train_step_v6(model, opt, cat_rows, use_bf16=True)
+    assert met["loss_total"] > 0.0 and torch.isfinite(torch.tensor(met["loss_total"]))
+    assert model.processing_flux.endo_score_head.weight.grad is not None
+    assert float(model.processing_flux.endo_score_head.weight.grad.abs().sum().item()) > 0.0

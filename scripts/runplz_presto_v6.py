@@ -906,6 +906,11 @@ def run_presto_v6(
     allele_swap_weight: float = 0.06,
     allele_swap_temperature: float = 0.50,
     allele_swap_margin: float = 1.5,
+    q1_parquet_name: str = "wave9b_q1_direct_cleavage_v1.parquet",
+    apc_batch_size: int = 32,
+    apc_stratify_by_target: bool = False,
+    pocket_lr_mult: float = 2.5,
+    pocket_weight_decay: float = 0.0,
 ) -> dict[str, Any]:
     from collections import Counter
 
@@ -962,25 +967,36 @@ def run_presto_v6(
         pocket_rank=pocket_rank,
         pocket_hidden=pocket_hidden,
     )
+    extra_id_cfg: dict[str, Any] = {
+        "arch_variant": str(arch_variant),
+        "pool_cap_mode": str(pool_cap_mode),
+        "steps": int(steps),
+        "batch_size": int(batch_size),
+        "lr": float(lr),
+        "warmup_steps": int(warmup_steps),
+        "use_thymic_tolerance": bool(use_thymic_tolerance),
+        "corpus_mode": CORPUS_MODE,
+        "allele_swap_weight": float(allele_swap_weight),
+        "allele_swap_temperature": float(allele_swap_temperature),
+        "allele_swap_margin": float(allele_swap_margin),
+    }
+    if q1_parquet_name != "wave9b_q1_direct_cleavage_v1.parquet":
+        extra_id_cfg["q1_parquet_name"] = str(q1_parquet_name)
+    if int(apc_batch_size) != 32:
+        extra_id_cfg["apc_batch_size"] = int(apc_batch_size)
+    if bool(apc_stratify_by_target):
+        extra_id_cfg["apc_stratify_by_target"] = True
+    if float(pocket_lr_mult) != 2.5:
+        extra_id_cfg["pocket_lr_mult"] = float(pocket_lr_mult)
+    if float(pocket_weight_decay) != 0.0:
+        extra_id_cfg["pocket_weight_decay"] = float(pocket_weight_decay)
     run_id = resolve_run_identity(
         run_name,
         size_preset,
         arch_dims,
         seed,
         warm_start_from=warm_start_from,
-        extra_config={
-            "arch_variant": str(arch_variant),
-            "pool_cap_mode": str(pool_cap_mode),
-            "steps": int(steps),
-            "batch_size": int(batch_size),
-            "lr": float(lr),
-            "warmup_steps": int(warmup_steps),
-            "use_thymic_tolerance": bool(use_thymic_tolerance),
-            "corpus_mode": CORPUS_MODE,
-            "allele_swap_weight": float(allele_swap_weight),
-            "allele_swap_temperature": float(allele_swap_temperature),
-            "allele_swap_margin": float(allele_swap_margin),
-        },
+        extra_config=extra_id_cfg,
     )
     print(
         f"[v6] Starting run_id={run_id} arch={arch_variant} backend={backend} "
@@ -1072,7 +1088,7 @@ def run_presto_v6(
         ("bulk", f"{QUANT_APC_V2_VOL_DIR}/bulk_proteomics_4enzyme_v1.parquet", None),
         ("quant_apc", f"{QUANT_APC_V2_VOL_DIR}/quantitative_apc_contrasts_v2.parquet", None),
         ("mech_proc", f"{QUANT_APC_V2_VOL_DIR}/mechanistic_processing_v1.parquet", None),
-        ("q1_cleave", f"{WAVE9B_VOL_DIR}/wave9b_q1_direct_cleavage_v1.parquet", None),
+        ("q1_cleave", f"{WAVE9B_VOL_DIR}/{q1_parquet_name}", None),
         ("allele_cat", f"{PPV_EXP_NAME}/inputs/allele_catalog.json", None),
         ("ppv_suite", f"{PPV_EXP_NAME}/inputs/part_b_proteome_decoy_suite.json.gz", None),
         ("aff_val", f"{VAL_PARQUET_VOL_DIR}/affinity-validation.parquet", None),
@@ -1261,12 +1277,28 @@ def run_presto_v6(
         q1_proc_train,
         lambda r: (r.source, str(r.context.enzyme or "none").lower()),
     )
-    apc_buckets = _group_buckets(
-        apc_contrast_pool,
-        lambda r: str(
-            ((r.provenance or {}).get(QUANT_CONTRAST_KEY) or {}).get("dataset_id") or r.source
-        ),
-    )
+    if apc_stratify_by_target:
+        apc_buckets = _group_buckets(
+            apc_contrast_pool,
+            lambda r: (
+                str(
+                    ((r.provenance or {}).get(QUANT_CONTRAST_KEY) or {}).get("dataset_id")
+                    or r.source
+                ),
+                str(
+                    ((r.provenance or {}).get(QUANT_CONTRAST_KEY) or {}).get("perturbation_target")
+                    or ((r.provenance or {}).get(QUANT_CONTRAST_KEY) or {}).get("condition_id")
+                    or "default"
+                ),
+            ),
+        )
+    else:
+        apc_buckets = _group_buckets(
+            apc_contrast_pool,
+            lambda r: str(
+                ((r.provenance or {}).get(QUANT_CONTRAST_KEY) or {}).get("dataset_id") or r.source
+            ),
+        )
     print(
         f"[v6] Loaded pools in {time.monotonic() - t_load:.1f}s (sys_ram={sys_ram_gb:.1f}GB): "
         f"elut_I={len(elut_i):,} elut_II={len(elut_ii):,} "
@@ -1418,7 +1450,15 @@ def run_presto_v6(
         )
     model = PrestoV6(v6_cfg, thymic_index=thym_idx).to(device)
     n_params = sum(p.numel() for p in model.parameters())
-    opt = torch.optim.AdamW(build_v6_param_groups(model, lr=lr, weight_decay=1e-2))
+    opt = torch.optim.AdamW(
+        build_v6_param_groups(
+            model,
+            lr=lr,
+            weight_decay=1e-2,
+            pocket_lr_mult=pocket_lr_mult,
+            pocket_weight_decay=pocket_weight_decay,
+        )
+    )
     ema = EMA(model, decay=0.995)
     famo = FAMOBalancer(
         prior_weights={"elution": 0.44, "affinity": 0.28, "stability": 0.16, "tcell": 0.12},
@@ -1504,7 +1544,8 @@ def run_presto_v6(
         n_stab = max(1, int(round(batch_size * 0.08)))
         n_tc_i = max(1, int(round(batch_size * 0.07)))
         n_tc_ii = max(1, int(round(batch_size * 0.07)))
-        n_proc = max(1, int(round(batch_size * 0.04))) if q1_proc_train else 0
+        proc_frac = 0.06 if len(q1_buckets) >= 5 else 0.04
+        n_proc = max(1, int(round(batch_size * proc_frac))) if q1_proc_train else 0
         n_bulk = max(
             1,
             batch_size
@@ -1556,7 +1597,9 @@ def run_presto_v6(
                 )
                 batch.extend(hard_decoys)
 
-        apc_batch = _sample_stratified(apc_buckets, 32) if apc_buckets else []
+        apc_batch = (
+            _sample_stratified(apc_buckets, max(1, int(apc_batch_size))) if apc_buckets else []
+        )
 
         focal_g = 0.0 if step < int(0.30 * steps) else 1.5
         t_s = time.monotonic()
@@ -1711,6 +1754,11 @@ def main(
     allele_swap_weight: float = 0.06,
     allele_swap_temperature: float = 0.50,
     allele_swap_margin: float = 1.5,
+    q1_parquet_name: str = "wave9b_q1_direct_cleavage_v1.parquet",
+    apc_batch_size: int = 32,
+    apc_stratify_by_target: bool = False,
+    pocket_lr_mult: float = 2.5,
+    pocket_weight_decay: float = 0.0,
 ) -> None:
     res = run_presto_v6.remote(
         run_name=run_name,
@@ -1737,5 +1785,10 @@ def main(
         allele_swap_weight=allele_swap_weight,
         allele_swap_temperature=allele_swap_temperature,
         allele_swap_margin=allele_swap_margin,
+        q1_parquet_name=q1_parquet_name,
+        apc_batch_size=apc_batch_size,
+        apc_stratify_by_target=apc_stratify_by_target,
+        pocket_lr_mult=pocket_lr_mult,
+        pocket_weight_decay=pocket_weight_decay,
     )
     print(json.dumps(res, indent=2))

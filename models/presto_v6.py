@@ -234,6 +234,7 @@ VALID_ARCH_VARIANTS: tuple[str, ...] = (
     "v2_imgt_latent",
     "v3_pocket_latent",
     "v4_dual_proc_latent",
+    "v4_dual_geom_latent",
     "v5_biophys_fixed",
 )
 
@@ -441,9 +442,13 @@ class GroovePhysicsCore(nn.Module):
         self.use_pocket_basis = self.arch_variant in (
             "v3_pocket_latent",
             "v4_dual_proc_latent",
+            "v4_dual_geom_latent",
             "v5_biophys_fixed",
         )
-        self.use_groove_geometry = self.arch_variant == "v5_biophys_fixed"
+        self.use_groove_geometry = self.arch_variant in (
+            "v4_dual_geom_latent",
+            "v5_biophys_fixed",
+        )
 
         if self.use_groove_geometry:
             self.geometry: GrooveGeometryModule | None = GrooveGeometryModule(
@@ -991,7 +996,11 @@ class UnifiedProcessingAndFlux(nn.Module):
         self.processing_style = (
             "five_route_biophys"
             if self.arch_variant == "v5_biophys_fixed"
-            else ("dual_latent" if self.arch_variant == "v4_dual_proc_latent" else "single_latent")
+            else (
+                "dual_latent"
+                if self.arch_variant in ("v4_dual_proc_latent", "v4_dual_geom_latent")
+                else "single_latent"
+            )
         )
         self.flank_window = int(config.flank_window)
         self.apc_dim = int(config.apc_dim)
@@ -1437,7 +1446,9 @@ class UnifiedLoadingAndSurface(nn.Module):
             "five_route_biophys"
             if self.arch_variant == "v5_biophys_fixed"
             else (
-                "dual_gate_film" if self.arch_variant == "v4_dual_proc_latent" else "general_film"
+                "dual_gate_film"
+                if self.arch_variant in ("v4_dual_proc_latent", "v4_dual_geom_latent")
+                else "general_film"
             )
         )
         self.proc_dim = int(config.proc_dim)

@@ -90,6 +90,7 @@ def build_v6_param_groups(
     weight_decay: float = 1e-2,
     scalar_lr_mult: float = 8.0,
     pocket_lr_mult: float = 2.5,
+    pocket_weight_decay: float = 0.0,
 ) -> list[dict[str, Any]]:
     """Build AdamW parameter groups that prevent starved physics scalars and pocket factors.
 
@@ -178,7 +179,7 @@ def build_v6_param_groups(
             {
                 "params": g_pocket,
                 "lr": lr * pocket_lr_mult,
-                "weight_decay": 0.0,
+                "weight_decay": pocket_weight_decay,
                 "lr_mult": pocket_lr_mult,
             }
         )
