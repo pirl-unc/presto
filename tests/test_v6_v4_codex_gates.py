@@ -920,7 +920,8 @@ def test_v5_hl_detector_bias_allele_swap_tcell_rank_and_grad_flow() -> None:
     assert as_met["allele_swap_groups_I"] >= 1.0
     assert as_met["allele_swap_groups_II"] >= 1.0
     as_loss.backward()
-    assert model.groove_physics.koff_head.weight.grad is not None
+    assert model.groove_physics.kd_head.weight.grad is not None
+    assert model.groove_physics.koff_head.weight.grad is None
     assert model.processing_flux.cleavage_conv[0].weight.grad is None
     assert model.ms_observation.pep_detect_head[1].weight.grad is None
 
@@ -1140,3 +1141,236 @@ def test_codex_audit2_gates_strict_load_ppv_ties_proteomes_and_run_id(tmp_path) 
     id_a = resolve_run_identity("run", "M_5.3M", dims, 42, extra_config={"lr": 3e-4, "steps": 6000})
     id_b = resolve_run_identity("run", "M_5.3M", dims, 42, extra_config={"lr": 5e-4, "steps": 6000})
     assert id_a != id_b
+
+
+def test_five_version_causal_latent_spectrum_and_bounded_allele_swap() -> None:
+    """Verify all 5 arch_variants preserve causal invariants, 9-slot sensitivity & anti-swamping."""
+    from presto.models.presto_v6 import VALID_ARCH_VARIANTS
+    from presto.training.allele_swap import AlleleSwapPool
+    from presto.training.train_v6 import build_v6_param_groups, compute_v6_allele_swap_loss
+
+    a02 = resolve_mhc("HLA-A*02:01")
+    b07 = resolve_mhc("HLA-B*07:02")
+    dr1 = resolve_mhc("HLA-DRB1*01:01")
+    dp1 = resolve_mhc("HLA-DPA1*01:03/DPB1*04:01")
+
+    for variant in VALID_ARCH_VARIANTS:
+        torch.manual_seed(17)
+        model = PrestoV6(
+            PrestoV6Config(
+                d_model=32,
+                n_layers=1,
+                n_heads=4,
+                d_ff=64,
+                dropout=0.0,
+                arch_variant=variant,
+                pocket_rank=8,
+                pocket_hidden=32,
+                apc_dim=16,
+                proc_dim=16,
+                pres_dim=32,
+            )
+        ).eval()
+
+        # 1. Sequence-only class-label invariance across Q0, Q3, Q4, Q5
+        audit = run_v6_mechanistic_audit(model, mhc_cls1=a02, mhc_cls2=dr1)
+        assert audit["seqonly_class_invariance_pass"] is True, variant
+
+        # 2. Strict causal isolation: Q0 invariant to KOs/flanks; multimer invariant to KOs/flanks
+        r_wt = Observation(
+            observation_id="wt",
+            source="test",
+            endpoint="elution_observation",
+            peptide="NLVPMVATV",
+            mhc=(a02,),
+            context=Context(delivery="endogenous"),
+            split="validation",
+        )
+        r_ko = Observation(
+            observation_id="ko",
+            source="test",
+            endpoint="elution_observation",
+            peptide="NLVPMVATV",
+            mhc=(a02,),
+            context=Context(
+                delivery="endogenous",
+                source_n="WWWWWWWW",
+                components={"B2M": Component("lost"), "TAP1": Component("lost")},
+                cytokines={"IFNG": Exposure("present")},
+            ),
+            split="validation",
+        )
+        r_mm_wt = replace(
+            r_wt,
+            observation_id="mm_wt",
+            endpoint="tcell_response",
+            tcell_track=TCellTrack("pmhc_multimer", "binding", "multimer"),
+        )
+        r_mm_ko = replace(
+            r_ko,
+            observation_id="mm_ko",
+            endpoint="tcell_response",
+            tcell_track=TCellTrack("pmhc_multimer", "binding", "multimer"),
+        )
+        with torch.no_grad():
+            preds = model([r_wt, r_ko, r_mm_wt, r_mm_ko], compute_receptors=True)
+        assert preds[0].q0_biophysics is not None and preds[1].q0_biophysics is not None
+        assert torch.allclose(
+            preds[0].q0_biophysics["log10_kd"], preds[1].q0_biophysics["log10_kd"], atol=1e-6
+        ), variant
+        assert torch.allclose(
+            preds[0].q0_biophysics["log10_half_life"],
+            preds[1].q0_biophysics["log10_half_life"],
+            atol=1e-6,
+        ), variant
+        assert preds[2].primary_value is not None and preds[3].primary_value is not None
+        assert torch.allclose(preds[2].primary_value, preds[3].primary_value, atol=1e-6), variant
+
+        # 3. 9-slot register sensitivity: swapping P4 vs P6 inside a 15-mer changes log10_kd
+        r_p46_a = Observation(
+            observation_id="p46a",
+            source="iedb",
+            endpoint="ic50",
+            peptide="AAAKAWAFAAAAAAA",
+            mhc=(dr1,),
+            split="validation",
+        )
+        r_p46_b = Observation(
+            observation_id="p46b",
+            source="iedb",
+            endpoint="ic50",
+            peptide="AAAKAFAWAAAAAAA",
+            mhc=(dr1,),
+            split="validation",
+        )
+        with torch.no_grad():
+            b_sw = model.forward_batch([r_p46_a, r_p46_b], compute_receptors=False)
+        assert not torch.allclose(
+            b_sw["q0_pairs"]["log10_kd"][0], b_sw["q0_pairs"]["log10_kd"][1], atol=1e-6
+        ), f"9-slot register failed to distinguish P4 vs P6 in {variant}"
+
+        # 4. Decoupled stability anti-swamping: pure elution loss produces ZERO grad on koff_head
+        model.train()
+        model.zero_grad(set_to_none=True)
+        b_el = model.forward_batch([r_wt], compute_receptors=False)
+        b_el["q4"]["ms_observation"].sum().backward()
+        assert model.groove_physics.koff_head.weight.grad is None, variant
+
+        # 5. End-to-end train_step_v6 with bounded allele_swap + APC contrast + all endpoints
+        train_rows = [
+            replace(r_wt, observation_id="tr_el1", value=1.0, unit="binary", split="train"),
+            Observation(
+                observation_id="tr_el2",
+                source="ms",
+                endpoint="elution_observation",
+                peptide="PKYVKQNTLKLATAA",
+                mhc=(dr1,),
+                value=1.0,
+                unit="binary",
+                split="train",
+            ),
+            Observation(
+                observation_id="tr_aff",
+                source="iedb",
+                endpoint="ic50",
+                peptide="GILGFVFTL",
+                mhc=(a02,),
+                value=50.0,
+                unit="nM",
+                split="train",
+            ),
+            Observation(
+                observation_id="tr_hl",
+                source="iedb",
+                endpoint="half_life",
+                peptide="GILGFVFTL",
+                mhc=(a02,),
+                value=120.0,
+                unit="min",
+                split="train",
+            ),
+            Observation(
+                observation_id="tr_q1",
+                source="invitrospi",
+                endpoint="digest_observation",
+                peptide="GILGFVFTL",
+                mhc=(),
+                context=Context(source_n="ACDEF", source_c="GHIKL", enzyme="proteasome_20s"),
+                value=1.0,
+                unit="binary",
+                split="train",
+            ),
+            replace(r_mm_wt, observation_id="tr_tc", value=1.0, unit="binary", split="train"),
+        ]
+        pool = AlleleSwapPool(max_buffer_per_class=64)
+        swap_seed_rows = [
+            Observation(
+                observation_id="s1",
+                source="ms",
+                endpoint="elution_observation",
+                peptide="NLVPMVATV",
+                mhc=(a02,),
+                value=1.0,
+                split="train",
+            ),
+            Observation(
+                observation_id="s2",
+                source="ms",
+                endpoint="elution_observation",
+                peptide="TPRVTGGGA",
+                mhc=(b07,),
+                value=1.0,
+                split="train",
+            ),
+            Observation(
+                observation_id="s3",
+                source="ms",
+                endpoint="elution_observation",
+                peptide="PKYVKQNTLKLATAA",
+                mhc=(dr1,),
+                value=1.0,
+                split="train",
+            ),
+            Observation(
+                observation_id="s4",
+                source="ms",
+                endpoint="elution_observation",
+                peptide="AAYSDQATPLLLSPR",
+                mhc=(dp1,),
+                value=1.0,
+                split="train",
+            ),
+            Observation(
+                observation_id="s5",
+                source="ms",
+                endpoint="elution_observation",
+                peptide="AAYSDQATPLLLSPRGGGGGG",
+                mhc=(dp1,),
+                value=1.0,
+                split="train",
+            ),
+        ]
+        groups = pool.sample_groups(
+            swap_seed_rows, random.Random(42), anchors_per_class=4, negatives_per_anchor=1
+        )
+        # Verify length-matched negative chosen for 15-mer Class II anchor ("s3" -> 15-mer "s4")
+        ii_grps = [
+            g for g in groups if g.mhc_class == "II" and g.positive_peptide == "PKYVKQNTLKLATAA"
+        ]
+        assert ii_grps and len(ii_grps[0].negative_peptides[0]) == 15
+        as_loss, _ = compute_v6_allele_swap_loss(model, groups, temperature=0.5, margin=1.5)
+        assert as_loss is not None and torch.isfinite(as_loss)
+
+        opt = torch.optim.AdamW(build_v6_param_groups(model, lr=1e-3))
+        met = train_step_v6(
+            model,
+            opt,
+            train_rows,
+            allele_swap_groups=groups,
+            allele_swap_weight=0.06,
+            allele_swap_temperature=0.50,
+            allele_swap_margin=1.5,
+        )
+        assert met["loss_total"] > 0.0 and torch.isfinite(torch.tensor(met["loss_total"]))
+        for m_name in ("encoder", "groove_physics", "processing_flux", "loading_surface"):
+            assert met.get(f"grad_norm_{m_name}", 0.0) > 0.0, (variant, m_name)

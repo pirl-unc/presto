@@ -126,6 +126,10 @@ def build_v6_param_groups(
         "ip_koff_recovery_raw",
         "track_offsets",
         "koff_head.bias",
+        "kd_head.bias",
+        "hl_bias",
+        "hl_kd_slope_raw",
+        "reg_beta_raw",
         "kon_head.bias",
         "mm_aff_w",
         "mm_stab_w",
@@ -1047,13 +1051,15 @@ def compute_v6_allele_swap_loss(
     model: PrestoV6,
     groups: Sequence[AlleleSwapGroup],
     *,
-    temperature: float = 0.25,
+    temperature: float = 0.50,
+    margin: float = 1.5,
 ) -> tuple[torch.Tensor | None, dict[str, float]]:
-    """Pure Q0 cross-allele binding InfoNCE (Processing ⊥ Binding, MS ⊥ Binding).
+    """Bounded pure-Q0 cross-allele binding margin contrast (equal Class I & II).
 
-    Scores real MS-eluted ligands from disjoint alleles strictly through ``groove_physics``
-    (``-log10_kd`` ONLY — zero Q1 processing, zero flanks, zero Q4 MS detectability) via
-    shift-invariant InfoNCE, balanced evenly between Class I and Class II groups.
+    Scores real length-matched MS-eluted ligands from groove-dissimilar alleles strictly
+    through ``groove_physics`` (``log10_kd`` ONLY — zero processing, flanks, or MS bias).
+    Uses a smooth bounded hinge ``T * softplus((margin - (kd_neg - kd_pos)) / T)`` so it
+    sharpens Class I & II pocket specificity without stretching ``log10_kd`` scale to ±∞.
     """
     if not groups:
         return None, {}
@@ -1067,15 +1073,17 @@ def compute_v6_allele_swap_loss(
         pair_tuples.append((pep, mhc.groove1, mhc.groove2))
     enc_pooled, enc_states = model._encode_all(all_seqs)
     q0 = model.groove_physics.score_pairs_batch(pair_tuples, enc_pooled, enc_states)
-    neg_kd = -q0["log10_kd"]  # higher = tighter binding
+    kd = q0["log10_kd"]  # lower = tighter binding
 
-    inv_t = 1.0 / max(float(temperature), 1e-4)
+    temp = max(float(temperature), 1e-4)
     by_cls: dict[str, list[torch.Tensor]] = {"I": [], "II": []}
     for cls_k, s0, s1 in spans:
         if s1 - s0 < 2:
             continue
-        logits = neg_kd[s0:s1] * inv_t
-        loss_g = torch.logsumexp(logits, dim=0) - logits[0]
+        kd_pos = kd[s0]
+        kd_negs = kd[s0 + 1 : s1]
+        gap = kd_negs - kd_pos  # want gap >= margin (neg weaker than pos)
+        loss_g = (temp * F.softplus((float(margin) - gap) / temp)).mean()
         by_cls.setdefault(cls_k, []).append(loss_g)
 
     cls_means: list[torch.Tensor] = []
@@ -1171,8 +1179,9 @@ def train_step_v6(
     apc_contrast_rows: Sequence[Observation] = (),
     apc_contrast_weight: float = 0.15,
     allele_swap_groups: Sequence[AlleleSwapGroup] = (),
-    allele_swap_weight: float = 0.20,
-    allele_swap_temperature: float = 0.25,
+    allele_swap_weight: float = 0.06,
+    allele_swap_temperature: float = 0.50,
+    allele_swap_margin: float = 1.5,
     max_grad_norm: float = 5.0,
     micro_batch_max_rows: int = 0,
     use_bf16: bool = False,
@@ -1220,7 +1229,10 @@ def train_step_v6(
     if allele_swap_groups and allele_swap_weight > 0.0:
         with amp_ctx:
             as_loss, as_metrics = compute_v6_allele_swap_loss(
-                model, allele_swap_groups, temperature=allele_swap_temperature
+                model,
+                allele_swap_groups,
+                temperature=allele_swap_temperature,
+                margin=allele_swap_margin,
             )
             if as_loss is not None:
                 (float(allele_swap_weight) * as_loss).backward()

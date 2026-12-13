@@ -1,0 +1,26 @@
+{
+  "experiment_id": "2026-12-13_0105_antigravity_presto-v6-5version-causal-latent-spectrum",
+  "agent": "antigravity",
+  "branch": "feat/v6-unified-causal-presto",
+  "script": "scripts/runplz_presto_v6.py",
+  "size_preset": "M_5.3M",
+  "pool_cap_mode": "uniform_450k",
+  "steps": 3000,
+  "batch_size": 256,
+  "lr": 3.5e-4,
+  "warmup_steps": 300,
+  "eval_every_steps": 1000,
+  "seed": 42,
+  "use_thymic_tolerance": false,
+  "allele_swap_weight": 0.06,
+  "allele_swap_temperature": 0.50,
+  "allele_swap_margin": 1.5,
+  "variants": [
+    "v1_minimal_latent",
+    "v2_imgt_latent",
+    "v3_pocket_latent",
+    "v4_dual_proc_latent",
+    "v5_biophys_fixed"
+  ],
+  "test_accessed": false
+}

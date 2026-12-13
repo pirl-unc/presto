@@ -229,6 +229,15 @@ def _segment_logsumexp_and_softmax(
     return lse, weights
 
 
+VALID_ARCH_VARIANTS: tuple[str, ...] = (
+    "v1_minimal_latent",
+    "v2_imgt_latent",
+    "v3_pocket_latent",
+    "v4_dual_proc_latent",
+    "v5_biophys_fixed",
+)
+
+
 @dataclass(frozen=True)
 class PrestoV6Config:
     """Compact, sidecar-free configuration for ``PrestoV6``."""
@@ -239,10 +248,13 @@ class PrestoV6Config:
     d_ff: int = 1024
     dropout: float = 0.1
     max_length: int = 512
+    arch_variant: str = "v5_biophys_fixed"
     pocket_slot_scheme: str = POCKET_SLOT_SCHEME_UNION58
     pocket_rank: int = 32
     pocket_hidden: int = 192
     apc_dim: int = 64
+    proc_dim: int = 64
+    pres_dim: int = 128
     flank_window: int = 8
     components: tuple[str, ...] = DEFAULT_APM_COMPONENTS
     cytokines: tuple[str, ...] = DEFAULT_CYTOKINES
@@ -252,6 +264,12 @@ class PrestoV6Config:
     assay_tracks: tuple[AssayTrack, ...] = DEFAULT_VERIFIED_ASSAY_TRACKS
     tcell_tracks: tuple[TCellTrack, ...] = ()
     use_thymic_tolerance: bool = False
+
+    def __post_init__(self) -> None:
+        if self.arch_variant not in VALID_ARCH_VARIANTS:
+            raise ValueError(
+                f"Unknown arch_variant={self.arch_variant!r}; expected one of {VALID_ARCH_VARIANTS}"
+            )
 
 
 @dataclass
@@ -319,15 +337,16 @@ class _UnifiedPocketBasis(nn.Module):
         nn.init.zeros_(self.linear_out.bias)
         nn.init.zeros_(mlp_out.weight)
         nn.init.zeros_(mlp_out.bias)
-        self.mlp = nn.Sequential(
+        self.mlp_trunk = nn.Sequential(
             nn.Linear(in_dim, d_hidden),
             nn.GELU(),
             nn.Dropout(dropout),
             nn.Linear(d_hidden, d_hidden // 2),
             nn.GELU(),
             nn.Dropout(dropout),
-            mlp_out,
         )
+        self.mlp_out = mlp_out
+        self.hidden_dim = d_hidden // 2
 
     def _score_ids(
         self,
@@ -336,7 +355,7 @@ class _UnifiedPocketBasis(nn.Module):
         mb_unique: torch.Tensor,
         allele_indices: torch.Tensor,
         pfr: torch.Tensor,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         bsz, length = core_ids.shape
         if length == 9:
             p_idx = self._p9_idx.expand(bsz, -1)
@@ -366,9 +385,10 @@ class _UnifiedPocketBasis(nn.Module):
         mb = mb_unique.index_select(0, allele_indices)
         e_mat = torch.bmm(u, v.transpose(1, 2)) * (1.0 / math.sqrt(self.d_rank))
         flat = torch.cat([e_mat.reshape(bsz, -1), pfr.to(dtype=u.dtype)], dim=-1)
-        out = self.linear_out(flat) + self.mlp(flat)
+        hid = self.mlp_trunk(flat)
+        out = self.linear_out(flat) + self.mlp_out(hid)
         base = (pb + mb).unsqueeze(-1)
-        return out + torch.cat([base, base * 0.5, -base], dim=-1)
+        return out + torch.cat([base, base * 0.5, -base], dim=-1), hid
 
     def precompute_unique_alleles(
         self, unique_pan_ids: torch.Tensor
@@ -385,13 +405,13 @@ class _UnifiedPocketBasis(nn.Module):
         mb_unique: torch.Tensor,
         allele_indices: torch.Tensor,
         pfr: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return ``(dg_contact, koff_contact, elut_contact)`` with `_GAP_ID` Mode A/B/C for L<9."""
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return ``(dg, koff, elut, pocket_hid)`` with `_GAP_ID` Mode A/B/C for L<9."""
         bsz, length = core_ids.shape
         if length < 9:
             mode_a, mode_b, mode_c = _short_core_gap_alignments(core_ids)
             all_9 = torch.cat([mode_a, mode_b, mode_c], dim=0)
-            out_3 = self._score_ids(
+            out_3, hid_3 = self._score_ids(
                 all_9, v_unique, mb_unique, allele_indices.repeat(3), pfr.repeat(3, 1)
             )
             dg_3, koff_3, elut_3 = out_3.view(3, bsz, 3).unbind(-1)
@@ -403,23 +423,53 @@ class _UnifiedPocketBasis(nn.Module):
             dg = -torch.logsumexp(-beta * dg_pen, dim=0) / beta
             koff = (weights * koff_3).sum(dim=0)
             elut = (weights * elut_3).sum(dim=0)
-            return dg, koff, elut
-        out = self._score_ids(core_ids, v_unique, mb_unique, allele_indices, pfr)
-        return out[:, 0], out[:, 1], out[:, 2]
+            hid = (weights.unsqueeze(-1) * hid_3.view(3, bsz, -1)).sum(dim=0)
+            return dg, koff, elut, hid
+        out, hid = self._score_ids(core_ids, v_unique, mb_unique, allele_indices, pfr)
+        return out[:, 0], out[:, 1], out[:, 2], hid
 
 
 class GroovePhysicsCore(nn.Module):
-    """Module 2 (Q0): Fully batched, strictly isolated intrinsic pMHC biophysics."""
+    """Module 2 (Q0): Fully batched, strictly isolated intrinsic pMHC binding & stability."""
 
     def __init__(self, config: PrestoV6Config) -> None:
         super().__init__()
         d = int(config.d_model)
         self.d_model = d
-        self.geometry = GrooveGeometryModule(
-            d, use_topology_hint=False, hidden_dim=64, asymmetric_stretch_bulge=True
+        self.arch_variant = str(config.arch_variant)
+        self.use_imgt_slots = self.arch_variant != "v1_minimal_latent"
+        self.use_pocket_basis = self.arch_variant in (
+            "v3_pocket_latent",
+            "v4_dual_proc_latent",
+            "v5_biophys_fixed",
         )
-        self.imgt_slot_emb = nn.Embedding(IMGT_VOCAB_SIZE, d)
-        nn.init.normal_(self.imgt_slot_emb.weight, std=0.02)
+        self.use_groove_geometry = self.arch_variant == "v5_biophys_fixed"
+
+        if self.use_groove_geometry:
+            self.geometry: GrooveGeometryModule | None = GrooveGeometryModule(
+                d, use_topology_hint=False, hidden_dim=64, asymmetric_stretch_bulge=True
+            )
+            self.reg_geom_mlp: nn.Module | None = None
+            self.reg_beta_raw: nn.Parameter | None = None
+        else:
+            self.geometry = None
+            # General allele-conditioned register geometry MLP replacing fragile 6-param equation
+            reg_g_out = nn.Linear(64, 1)
+            nn.init.zeros_(reg_g_out.weight)
+            nn.init.zeros_(reg_g_out.bias)
+            self.reg_geom_mlp = nn.Sequential(
+                nn.LayerNorm(2 * d + 6),
+                nn.Linear(2 * d + 6, 64),
+                nn.GELU(),
+                reg_g_out,
+            )
+            self.reg_beta_raw = nn.Parameter(torch.tensor(0.5413))  # 1.0 + softplus ~ 2.0
+
+        if self.use_imgt_slots:
+            self.imgt_slot_emb: nn.Embedding | None = nn.Embedding(IMGT_VOCAB_SIZE, d)
+            nn.init.normal_(self.imgt_slot_emb.weight, std=0.02)
+        else:
+            self.imgt_slot_emb = None
 
         self.cross_attn_1 = nn.MultiheadAttention(
             d, config.n_heads, dropout=config.dropout, batch_first=True
@@ -434,6 +484,17 @@ class GroovePhysicsCore(nn.Module):
         )
         self.cross_norm_2 = nn.LayerNorm(d)
 
+        # Explicit 9-slot register representation [R, 9, d] -> [R, d] (preserves P1..P9 anchors
+        # cleanly on sliding Class II 15-30mers instead of collapsing P2..P8 into one mean!)
+        self.d_slot = max(16, d // 4)
+        self.reg_slot_w = nn.Parameter(torch.randn(9, d, self.d_slot) * (1.0 / math.sqrt(d)))
+        self.reg_slot_out = nn.Sequential(
+            nn.LayerNorm(9 * self.d_slot),
+            nn.Linear(9 * self.d_slot, d),
+            nn.GELU(),
+            nn.Linear(d, d),
+        )
+
         pfr_out = nn.Linear(d, d)
         nn.init.zeros_(pfr_out.weight)
         nn.init.zeros_(pfr_out.bias)
@@ -444,18 +505,33 @@ class GroovePhysicsCore(nn.Module):
             pfr_out,
         )
 
-        self.pocket_basis = _UnifiedPocketBasis(
-            pocket_slot_scheme=config.pocket_slot_scheme,
-            d_rank=config.pocket_rank,
-            d_hidden=config.pocket_hidden,
-            dropout=config.dropout,
-        )
+        if self.use_pocket_basis:
+            self.pocket_basis: _UnifiedPocketBasis | None = _UnifiedPocketBasis(
+                pocket_slot_scheme=config.pocket_slot_scheme,
+                d_rank=config.pocket_rank,
+                d_hidden=config.pocket_hidden,
+                dropout=config.dropout,
+            )
+            pk_h_out = nn.Linear(self.pocket_basis.hidden_dim, d)
+            nn.init.zeros_(pk_h_out.weight)
+            nn.init.zeros_(pk_h_out.bias)
+            self.pocket_hid_proj: nn.Module | None = nn.Sequential(
+                nn.LayerNorm(self.pocket_basis.hidden_dim),
+                pk_h_out,
+            )
+        else:
+            self.pocket_basis = None
+            self.pocket_hid_proj = None
 
+        # Equilibrium affinity head (trained by binding + elution) + decoupled kinetic stability
+        # head (reads z_bind + detached log10_kd so 2M elution rows can NEVER swamp half_life!)
+        self.kd_head = nn.Linear(d, 1)
         self.koff_head = nn.Linear(d, 1)
-        self.kon_head = nn.Linear(d, 1)
         with torch.no_grad():
-            self.koff_head.bias.fill_(-3.2)
-            self.kon_head.bias.fill_(4.8)
+            self.kd_head.bias.fill_(2.6)
+            self.koff_head.bias.fill_(0.0)
+        self.hl_bias = nn.Parameter(torch.tensor(2.0))  # ~100 min baseline
+        self.hl_kd_slope_raw = nn.Parameter(torch.tensor(-0.6))  # softplus ~ 0.44
         self.tm_slope_raw = nn.Parameter(torch.tensor(2.0))
         self.tm_intercept = nn.Parameter(torch.tensor(48.0))
         self.td50_offset = nn.Parameter(torch.tensor(-2.0))
@@ -508,9 +584,7 @@ class GroovePhysicsCore(nn.Module):
     ) -> dict[str, Any]:
         """Batched Q0 scoring across deduplicated ``(peptide, groove1, groove2)`` pairs.
 
-        Strictly sequence-only (zero ``mhc_class`` metadata or groove-length heuristics):
-        runs ONE geometry pass + sequence-only IMGT profile alignment per unique allele,
-        ONE pair-level cross-attention pass per unique pair, and vectorized register pooling.
+        Strictly sequence-only (zero ``mhc_class`` metadata or groove-length heuristics).
         """
         n_pairs = len(unique_pairs)
         first_t = next(iter(enc_pooled.values()))
@@ -533,20 +607,35 @@ class GroovePhysicsCore(nn.Module):
         n_al = len(unique_alleles)
         g1_u = torch.stack([enc_pooled[g1] for g1, _ in unique_alleles], dim=0)
         g2_u = torch.stack([enc_pooled[g2] for _, g2 in unique_alleles], dim=0)
-        geom_u = self.geometry.predict_allele_params(g1_u, g2_u)
+        if self.geometry is not None:
+            geom_u = self.geometry.predict_allele_params(g1_u, g2_u)
+        else:
+            half = torch.full((n_al,), 0.5, device=dev, dtype=dt)
+            geom_u = {
+                "open_n": half,
+                "open_c": half,
+                "pref_core_len": torch.full((n_al,), 9.0, device=dev, dtype=dt),
+                "bulge_stiffness": torch.zeros((n_al,), device=dev, dtype=dt),
+                "reg_beta_scale": torch.full((n_al,), 2.0, device=dev, dtype=dt),
+                "stretch_stiffness": torch.zeros((n_al,), device=dev, dtype=dt),
+            }
 
-        # Build padded sequence-only IMGT-aligned groove bank [U_al, L_g_max, d]
+        # Build padded groove bank [U_al, L_g_max, d] (with or without IMGT slot embeddings)
         g_tok_list: list[torch.Tensor] = []
         pan_id_rows: list[tuple[int, ...]] = []
         for g1, g2 in unique_alleles:
-            s1_idx, s2_idx = imgt_groove_slot_indices_seqonly(g1, g2)
             st1, st2 = enc_states[g1], enc_states[g2]
-            i1 = torch.tensor(s1_idx[: st1.size(0)], dtype=torch.long, device=dev)
-            i2 = torch.tensor(s2_idx[: st2.size(0)], dtype=torch.long, device=dev)
-            g_tok_list.append(
-                torch.cat([st1 + self.imgt_slot_emb(i1), st2 + self.imgt_slot_emb(i2)], dim=0)
-            )
-            pan_id_rows.append(imgt_pan_class_aa_ids_seqonly(g1, g2))
+            if self.imgt_slot_emb is not None:
+                s1_idx, s2_idx = imgt_groove_slot_indices_seqonly(g1, g2)
+                i1 = torch.tensor(s1_idx[: st1.size(0)], dtype=torch.long, device=dev)
+                i2 = torch.tensor(s2_idx[: st2.size(0)], dtype=torch.long, device=dev)
+                g_tok_list.append(
+                    torch.cat([st1 + self.imgt_slot_emb(i1), st2 + self.imgt_slot_emb(i2)], dim=0)
+                )
+            else:
+                g_tok_list.append(torch.cat([st1, st2], dim=0))
+            if self.pocket_basis is not None:
+                pan_id_rows.append(imgt_pan_class_aa_ids_seqonly(g1, g2))
 
         max_g = max(t.size(0) for t in g_tok_list)
         g_bank = torch.zeros((n_al, max_g, self.d_model), device=dev, dtype=dt)
@@ -556,14 +645,13 @@ class GroovePhysicsCore(nn.Module):
             g_bank[i, :lg] = gt
             g_pad_mask[i, :lg] = False
 
-        unique_pan_t = torch.tensor(pan_id_rows, dtype=torch.long, device=dev)
-        v_u, mb_u = self.pocket_basis.precompute_unique_alleles(unique_pan_t)
+        v_u: torch.Tensor | None = None
+        mb_u: torch.Tensor | None = None
+        if self.pocket_basis is not None:
+            unique_pan_t = torch.tensor(pan_id_rows, dtype=torch.long, device=dev)
+            v_u, mb_u = self.pocket_basis.precompute_unique_alleles(unique_pan_t)
 
-        # 2. Run pair-level IMGT cross-attention ONCE per unique (peptide, allele) pair!
-        # Because cross_attn_1 -> norm1 -> SwiGLU -> cross_attn_2 -> norm2 is strictly
-        # positionwise across query residues (each peptide residue attends only to g_bank[al]),
-        # slicing registers out of h_pair via O(1) prefix sums is mathematically identical to
-        # running cross-attention per register — with ~10–30x less VRAM and compute on 15–42mers!
+        # 2. Run pair-level cross-attention ONCE per unique (peptide, allele) pair
         pair_al_t = torch.tensor(pair_allele_idx, dtype=torch.long, device=dev)
         pep_lens = [len(pair[0]) for pair in unique_pairs]
         max_p = max(pep_lens)
@@ -587,7 +675,6 @@ class GroovePhysicsCore(nn.Module):
             h2, _ = self.cross_attn_2(hc, kv_c, kv_c, key_padding_mask=kpm_c, need_weights=False)
             h_pair[s0:s1] = self.cross_norm_2(hc + h2)
 
-        # Prefix sums for O(1) register + PFR mean pooling across all candidate registers
         zero_col = torch.zeros((n_pairs, 1, self.d_model), device=dev, dtype=dt)
         h_csum = torch.cat([zero_col, h_pair.cumsum(dim=1)], dim=1)  # (P, max_p + 1, d)
         p_csum = torch.cat([zero_col, p_bank.cumsum(dim=1)], dim=1)  # (P, max_p + 1, d)
@@ -616,7 +703,8 @@ class GroovePhysicsCore(nn.Module):
             lp = len(pep)
             for st, core, pfr_vals in cands:
                 cl = len(core)
-                by_core_len.setdefault(cl, []).append((r_cursor, ai, peptide_core_aa_ids(core)))
+                if self.pocket_basis is not None:
+                    by_core_len.setdefault(cl, []).append((r_cursor, ai, peptide_core_aa_ids(core)))
                 reg_pair_ids.append(p_i)
                 reg_allele_ids.append(ai)
                 reg_starts.append(st)
@@ -634,15 +722,49 @@ class GroovePhysicsCore(nn.Module):
         r_st_t = torch.tensor(reg_starts, dtype=torch.long, device=dev)
         r_en_t = torch.tensor(reg_ends, dtype=torch.long, device=dev)
         r_lp_t = torch.tensor(reg_pep_lens, dtype=torch.long, device=dev)
+        r_cl_i = r_en_t - r_st_t
         r_cl_f = torch.tensor(reg_c_len, device=dev, dtype=dt)
         r_ne_f = torch.tensor(reg_n_ext, device=dev, dtype=dt)
         r_ce_f = torch.tensor(reg_c_ext, device=dev, dtype=dt)
 
-        # Vectorized O(1) register pooling + openness-gated PFRs
+        # Explicit 9-slot register extraction [R, 9, d] (P1,P2,P3,P4,P5_mid,P6,P7,P8,P9)
         h_mean = (h_csum[r_pair_t, r_en_t] - h_csum[r_pair_t, r_st_t]) / r_cl_f.unsqueeze(-1)
-        h_first = h_pair[r_pair_t, r_st_t]
-        h_last = h_pair[r_pair_t, r_en_t - 1]
-        pooled_all = 0.5 * h_mean + 0.25 * h_first + 0.25 * h_last
+        idx_p1 = r_st_t
+        idx_p2 = r_st_t + torch.clamp(r_cl_i - 1, max=1)
+        idx_p3 = r_st_t + torch.clamp(r_cl_i - 1, max=2)
+        idx_p4 = r_st_t + torch.clamp(r_cl_i - 1, max=3)
+        idx_p6 = r_st_t + torch.clamp(r_cl_i - 4, min=0)
+        idx_p7 = r_st_t + torch.clamp(r_cl_i - 3, min=0)
+        idx_p8 = r_st_t + torch.clamp(r_cl_i - 2, min=0)
+        idx_p9 = r_en_t - 1
+        # Mid bulge slot P5: exact residue st+4 for 9-mers, mean of [st+4..en-4) for >9, mid for <9
+        mid_lo = r_st_t + 4
+        mid_hi = r_en_t - 4
+        has_bulge = r_cl_i >= 9
+        mid_span = (mid_hi - mid_lo).clamp_min(1).to(dtype=dt).unsqueeze(-1)
+        p5_bulge = (
+            h_csum[r_pair_t, mid_hi.clamp_min(0)] - h_csum[r_pair_t, mid_lo.clamp(max=max_p)]
+        ) / mid_span
+        p5_short = h_pair[r_pair_t, r_st_t + (r_cl_i // 2)]
+        h_p5 = torch.where(has_bulge.unsqueeze(-1), p5_bulge, p5_short)
+        slots_9 = torch.stack(
+            [
+                h_pair[r_pair_t, idx_p1],
+                h_pair[r_pair_t, idx_p2],
+                h_pair[r_pair_t, idx_p3],
+                h_pair[r_pair_t, idx_p4],
+                h_p5,
+                h_pair[r_pair_t, idx_p6],
+                h_pair[r_pair_t, idx_p7],
+                h_pair[r_pair_t, idx_p8],
+                h_pair[r_pair_t, idx_p9],
+            ],
+            dim=1,
+        )  # (R, 9, d)
+        slot_proj = torch.einsum("rpd,pdk->rpk", slots_9, self.reg_slot_w).reshape(
+            n_reg_tot, 9 * self.d_slot
+        )
+        pooled_all = 0.5 * h_mean + self.reg_slot_out(slot_proj)
 
         op_n_all = geom_u["open_n"].index_select(0, r_al_t)
         op_c_all = geom_u["open_c"].index_select(0, r_al_t)
@@ -653,58 +775,99 @@ class GroovePhysicsCore(nn.Module):
         ).unsqueeze(-1)
         pfr_c_raw = pfr_c_raw * (r_en_t < r_lp_t).to(dt).unsqueeze(-1)
         pfr_t_all = torch.tensor(reg_pfr_nums, device=dev, dtype=dt)
-        pfr_gated_all = torch.stack(
-            [pfr_t_all[:, 0] * op_n_all, pfr_t_all[:, 1] * op_c_all, pfr_t_all[:, 2]], dim=-1
-        )
+        if self.use_groove_geometry:
+            pfr_gated_all = torch.stack(
+                [pfr_t_all[:, 0] * op_n_all, pfr_t_all[:, 1] * op_c_all, pfr_t_all[:, 2]], dim=-1
+            )
+            pfr_n_in = pfr_n_raw * op_n_all.unsqueeze(-1)
+            pfr_c_in = pfr_c_raw * op_c_all.unsqueeze(-1)
+        else:
+            pfr_gated_all = pfr_t_all
+            pfr_n_in = pfr_n_raw
+            pfr_c_in = pfr_c_raw
         reg_hidden = pooled_all + self.pfr_proj(
-            torch.cat(
+            torch.cat([pfr_n_in, pfr_c_in, pfr_gated_all], dim=-1)
+        )
+
+        # Optional unblurred 9x58 IMGT pocket basis (v3, v4, v5)
+        dg_pb_all = torch.zeros((n_reg_tot,), device=dev, dtype=dt)
+        koff_pb_all = torch.zeros((n_reg_tot,), device=dev, dtype=dt)
+        elut_pb_all = torch.zeros((n_reg_tot,), device=dev, dtype=dt)
+        if self.pocket_basis is not None and v_u is not None and mb_u is not None:
+            pk_hid_all = torch.empty(
+                (n_reg_tot, self.pocket_basis.hidden_dim), device=dev, dtype=dt
+            )
+            for _cl, items in by_core_len.items():
+                r_idxs = torch.tensor([x[0] for x in items], dtype=torch.long, device=dev)
+                al_idxs = torch.tensor([x[1] for x in items], dtype=torch.long, device=dev)
+                core_ids_t = torch.tensor([x[2] for x in items], dtype=torch.long, device=dev)
+                dg_pb, koff_pb, elut_pb, pk_hid = self.pocket_basis.forward_precomputed(
+                    core_ids_t, v_u, mb_u, al_idxs, pfr_gated_all.index_select(0, r_idxs)
+                )
+                dg_pb_all.index_copy_(0, r_idxs, dg_pb)
+                koff_pb_all.index_copy_(0, r_idxs, koff_pb)
+                elut_pb_all.index_copy_(0, r_idxs, elut_pb)
+                pk_hid_all.index_copy_(0, r_idxs, pk_hid)
+            if self.pocket_hid_proj is not None:
+                reg_hidden = reg_hidden + self.pocket_hid_proj(pk_hid_all)
+
+        # 4. Register geometry penalty / learned gate + thermodynamic pooling + decoupled stability
+        if self.geometry is not None:
+            geom_r = {k: v.index_select(0, r_al_t) for k, v in geom_u.items()}
+            dg_geom = self.geometry.register_energy_delta(geom_r, r_ne_f, r_ce_f, r_cl_f)
+            beta_r = geom_r["reg_beta_scale"].clamp_min(1.0)
+            beta_p = geom_u["reg_beta_scale"].index_select(0, pair_al_t).clamp_min(1.0)
+        else:
+            assert self.reg_geom_mlp is not None and self.reg_beta_raw is not None
+            geom_feats = torch.stack(
                 [
-                    pfr_n_raw * op_n_all.unsqueeze(-1),
-                    pfr_c_raw * op_c_all.unsqueeze(-1),
-                    pfr_gated_all,
+                    torch.log1p(r_ne_f),
+                    torch.log1p(r_ce_f),
+                    (r_cl_f - 9.0) / 4.0,
+                    (r_ne_f > 0.0).to(dtype=dt),
+                    (r_ce_f > 0.0).to(dtype=dt),
+                    torch.log1p(r_lp_t.to(dtype=dt)) / 4.0,
                 ],
                 dim=-1,
             )
-        )
+            dg_geom = self.reg_geom_mlp(
+                torch.cat(
+                    [g1_u.index_select(0, r_al_t), g2_u.index_select(0, r_al_t), geom_feats],
+                    dim=-1,
+                )
+            ).squeeze(-1)
+            beta_scalar = 1.0 + F.softplus(self.reg_beta_raw)
+            beta_r = beta_scalar.expand(n_reg_tot)
+            beta_p = beta_scalar.expand(n_pairs)
 
-        # Compact rank-32 pocket bilinear per core_len bucket (tiny integer AA gather!)
-        dg_pb_all = torch.empty((n_reg_tot,), device=dev, dtype=dt)
-        koff_pb_all = torch.empty((n_reg_tot,), device=dev, dtype=dt)
-        elut_pb_all = torch.empty((n_reg_tot,), device=dev, dtype=dt)
-        for _cl, items in by_core_len.items():
-            r_idxs = torch.tensor([x[0] for x in items], dtype=torch.long, device=dev)
-            al_idxs = torch.tensor([x[1] for x in items], dtype=torch.long, device=dev)
-            core_ids_t = torch.tensor([x[2] for x in items], dtype=torch.long, device=dev)
-            dg_pb, koff_pb, elut_pb = self.pocket_basis.forward_precomputed(
-                core_ids_t, v_u, mb_u, al_idxs, pfr_gated_all.index_select(0, r_idxs)
-            )
-            dg_pb_all.index_copy_(0, r_idxs, dg_pb)
-            koff_pb_all.index_copy_(0, r_idxs, koff_pb)
-            elut_pb_all.index_copy_(0, r_idxs, elut_pb)
+        log10_kd_r = self.kd_head(reg_hidden).squeeze(-1) + dg_geom
+        if self.use_pocket_basis:
+            log10_kd_r = log10_kd_r + self.pocket_dg_scale * dg_pb_all
 
-        # 4. Vectorized geometry penalty + coupled kinetics + thermodynamic segment pooling!
-        geom_r = {k: v.index_select(0, r_al_t) for k, v in geom_u.items()}
-        dg_geom = self.geometry.register_energy_delta(geom_r, r_ne_f, r_ce_f, r_cl_f)
-
-        log10_koff_r = (
-            self.koff_head(reg_hidden).squeeze(-1)
-            + self.pocket_koff_scale * koff_pb_all
-            + 0.5 * dg_geom
-        )
-        log10_kon_r = self.kon_head(reg_hidden).squeeze(-1) - 0.5 * (
-            self.pocket_dg_scale * dg_pb_all + dg_geom
-        )
-        log10_kd_r = (log10_koff_r - log10_kon_r) + 9.0
-
-        beta_r = geom_r["reg_beta_scale"]
-        beta_p = geom_u["reg_beta_scale"].index_select(0, pair_al_t)
         lse_neg, reg_weights = _segment_logsumexp_and_softmax(
             -beta_r * log10_kd_r, r_pair_t, n_pairs
         )
         log10_kd = -lse_neg / beta_p
-        log10_koff = torch.zeros((n_pairs,), device=dev, dtype=dt).index_add_(
-            0, r_pair_t, reg_weights * log10_koff_r
+
+        pooled_hidden = torch.zeros((n_pairs, self.d_model), device=dev, dtype=dt).index_add_(
+            0, r_pair_t, reg_weights.unsqueeze(-1) * reg_hidden
         )
+
+        # Decoupled kinetic stability head: inherits equilibrium affinity (detached!) + learns
+        # kinetic residual strictly from stability data (100% immune to elution swamping!).
+        hl_kd_term = F.softplus(self.hl_kd_slope_raw) * (2.6 - log10_kd.detach())
+        log10_hl = self.hl_bias + hl_kd_term + self.koff_head(pooled_hidden).squeeze(-1)
+        if self.use_pocket_basis:
+            koff_pb_pooled = torch.zeros((n_pairs,), device=dev, dtype=dt).index_add_(
+                0, r_pair_t, reg_weights * koff_pb_all
+            )
+            log10_hl = log10_hl - self.pocket_koff_scale * koff_pb_pooled
+        # Exact physical identities preserved: t_1/2 = ln(2)/k_off and K_d = k_off/k_on
+        log10_koff = _LN2_OVER_60_LOG10 - log10_hl
+        log10_kon = log10_koff - log10_kd + 9.0
+        tm = self.tm_intercept + F.softplus(self.tm_slope_raw) * log10_hl
+        td50 = tm + self.td50_offset
+
         # Continuous allele x length preference on intrinsic elution/binding affinity
         lp_f = torch.tensor(pep_lens, device=dev, dtype=dt)
         len_feats = torch.stack(
@@ -722,22 +885,16 @@ class GroovePhysicsCore(nn.Module):
                 dim=-1,
             )
         ).squeeze(-1)
-        elut_contact = (
-            self.pocket_elut_scale
-            * torch.zeros((n_pairs,), device=dev, dtype=dt).index_add_(
-                0, r_pair_t, reg_weights * elut_pb_all
+        if self.use_pocket_basis:
+            elut_contact = (
+                self.pocket_elut_scale
+                * torch.zeros((n_pairs,), device=dev, dtype=dt).index_add_(
+                    0, r_pair_t, reg_weights * elut_pb_all
+                )
+                + al_len_delta
             )
-            + al_len_delta
-        )
-        # Exact macroscopic kinetic identity: K_d = k_off / k_on and t_1/2 = ln(2) / k_off
-        log10_kon = log10_koff - log10_kd + 9.0
-        log10_hl = _LN2_OVER_60_LOG10 - log10_koff
-        tm = self.tm_intercept + F.softplus(self.tm_slope_raw) * log10_hl
-        td50 = tm + self.td50_offset
-
-        pooled_hidden = torch.zeros((n_pairs, self.d_model), device=dev, dtype=dt).index_add_(
-            0, r_pair_t, reg_weights.unsqueeze(-1) * reg_hidden
-        )
+        else:
+            elut_contact = al_len_delta
 
         # 5. Simultaneous monotone Cheng–Prusoff binding assay outputs (vectorized over all pairs)
         binding_assays: dict[str, torch.Tensor] = {}
@@ -826,12 +983,19 @@ class GroovePhysicsCore(nn.Module):
 
 
 class UnifiedProcessingAndFlux(nn.Module):
-    """Module 3 (Q1): Fully batched flank/internal-cleavage Conv1d + `asinh` APC state."""
+    """Module 3 (Q1): Flank-aware peptide processing & zero-at-WT cellular context."""
 
     def __init__(self, config: PrestoV6Config) -> None:
         super().__init__()
+        self.arch_variant = str(config.arch_variant)
+        self.processing_style = (
+            "five_route_biophys"
+            if self.arch_variant == "v5_biophys_fixed"
+            else ("dual_latent" if self.arch_variant == "v4_dual_proc_latent" else "single_latent")
+        )
         self.flank_window = int(config.flank_window)
         self.apc_dim = int(config.apc_dim)
+        self.proc_dim = int(config.proc_dim)
         self.components = tuple(config.components)
         self.comp_to_idx = {c: i for i, c in enumerate(self.components)}
         self.cytokines = tuple(config.cytokines)
@@ -851,20 +1015,6 @@ class UnifiedProcessingAndFlux(nn.Module):
             nn.GELU(),
         )
         self.enzyme_emb = nn.Embedding(len(self.enzymes) + 1, 16)
-        self.n_cut_head = nn.Linear(48 + 16 + 1, 1)
-        self.c_cut_head = nn.Linear(48 + 16 + 1, 1)
-        self.internal_cut_head = nn.Linear(48 + 16, 1)
-        # Distinct endolysosomal/cathepsin cleavage projections over shared Conv1d features
-        self.endo_n_cut_head = nn.Linear(48 + 16 + 1, 1)
-        self.endo_c_cut_head = nn.Linear(48 + 16 + 1, 1)
-        self.endo_internal_cut_head = nn.Linear(48 + 16, 1)
-        self.destructive_weight_raw = nn.Parameter(torch.tensor(-0.5))
-        self.endo_destructive_weight_raw = nn.Parameter(torch.tensor(-0.5))
-        self.pathway_flux_suppress_raw = nn.Parameter(torch.tensor(1.5))
-        self.b2m_assembly_suppress_raw = nn.Parameter(torch.tensor(2.0))
-        self.ciita_class2_suppress_raw = nn.Parameter(torch.tensor(1.5))
-        self.tap_indep_barrier_raw = nn.Parameter(torch.tensor(1.2))
-        self.signal_nterm_bonus = nn.Parameter(torch.tensor(0.8))
 
         apc_in = (
             2 * len(self.components)
@@ -880,26 +1030,59 @@ class UnifiedProcessingAndFlux(nn.Module):
             nn.GELU(),
             nn.Linear(self.apc_dim, self.apc_dim, bias=False),
         )
-        # Smooth, continuous, exact-zero-at-WT bilinear APC route modulation (zero step-function
-        # jump from pep_pooled when any perturbation or cell_type turns non-zero!).
-        self._apc_route_rank = 16
-        self.apc_route_direct = nn.Linear(self.apc_dim, NUM_TRAFFICKING_ROUTES, bias=False)
-        nn.init.zeros_(self.apc_route_direct.weight)
-        self.apc_route_u = nn.Linear(
-            self.apc_dim, NUM_TRAFFICKING_ROUTES * self._apc_route_rank, bias=False
-        )
-        nn.init.zeros_(self.apc_route_u.weight)
-        self.apc_route_v = nn.Linear(config.d_model, self._apc_route_rank, bias=False)
-
         self.source_expr_w = nn.Parameter(torch.zeros(()))
-        self.source_loc_route_emb = nn.Embedding(
-            len(SOURCE_LOCALIZATIONS) + 1, NUM_TRAFFICKING_ROUTES, padding_idx=0
-        )
-        nn.init.zeros_(self.source_loc_route_emb.weight)
-        # Physical localization prior: ER-lumen signal peptides favor TAP-independent ER route
-        if "er_lumen_signal" in _LOC_TO_IDX:
-            with torch.no_grad():
-                self.source_loc_route_emb.weight[_LOC_TO_IDX["er_lumen_signal"] + 1, 1] = 1.5
+
+        if self.processing_style == "five_route_biophys":
+            self.n_cut_head = nn.Linear(48 + 16 + 1, 1)
+            self.c_cut_head = nn.Linear(48 + 16 + 1, 1)
+            self.internal_cut_head = nn.Linear(48 + 16, 1)
+            self.endo_n_cut_head = nn.Linear(48 + 16 + 1, 1)
+            self.endo_c_cut_head = nn.Linear(48 + 16 + 1, 1)
+            self.endo_internal_cut_head = nn.Linear(48 + 16, 1)
+            self.destructive_weight_raw = nn.Parameter(torch.tensor(-0.5))
+            self.endo_destructive_weight_raw = nn.Parameter(torch.tensor(-0.5))
+            self.pathway_flux_suppress_raw = nn.Parameter(torch.tensor(1.5))
+            self.b2m_assembly_suppress_raw = nn.Parameter(torch.tensor(2.0))
+            self.ciita_class2_suppress_raw = nn.Parameter(torch.tensor(1.5))
+            self.tap_indep_barrier_raw = nn.Parameter(torch.tensor(1.2))
+            self.signal_nterm_bonus = nn.Parameter(torch.tensor(0.8))
+            self._apc_route_rank = 16
+            self.apc_route_direct = nn.Linear(self.apc_dim, NUM_TRAFFICKING_ROUTES, bias=False)
+            nn.init.zeros_(self.apc_route_direct.weight)
+            self.apc_route_u = nn.Linear(
+                self.apc_dim, NUM_TRAFFICKING_ROUTES * self._apc_route_rank, bias=False
+            )
+            nn.init.zeros_(self.apc_route_u.weight)
+            self.apc_route_v = nn.Linear(config.d_model, self._apc_route_rank, bias=False)
+            self.source_loc_route_emb = nn.Embedding(
+                len(SOURCE_LOCALIZATIONS) + 1, NUM_TRAFFICKING_ROUTES, padding_idx=0
+            )
+            nn.init.zeros_(self.source_loc_route_emb.weight)
+            if "er_lumen_signal" in _LOC_TO_IDX:
+                with torch.no_grad():
+                    self.source_loc_route_emb.weight[_LOC_TO_IDX["er_lumen_signal"] + 1, 1] = 1.5
+        else:
+            # Clean general latent processing vector(s) z_proc [N, proc_dim] (no rigid flux eqs)
+            conv_feat_dim = 48 * 4 + 16 + 2
+            self.proc_proj = nn.Sequential(
+                nn.LayerNorm(conv_feat_dim),
+                nn.Linear(conv_feat_dim, self.proc_dim),
+                nn.GELU(),
+                nn.Linear(self.proc_dim, self.proc_dim),
+            )
+            self.proc_score_head = nn.Linear(self.proc_dim, 1)
+            self.source_loc_emb = nn.Embedding(
+                len(SOURCE_LOCALIZATIONS) + 1, self.proc_dim, padding_idx=0
+            )
+            nn.init.zeros_(self.source_loc_emb.weight)
+            if self.processing_style == "dual_latent":
+                self.endo_proc_proj = nn.Sequential(
+                    nn.LayerNorm(conv_feat_dim),
+                    nn.Linear(conv_feat_dim, self.proc_dim),
+                    nn.GELU(),
+                    nn.Linear(self.proc_dim, self.proc_dim),
+                )
+                self.endo_score_head = nn.Linear(self.proc_dim, 1)
 
     def forward_batch(
         self,
@@ -1095,6 +1278,51 @@ class UnifiedProcessingAndFlux(nn.Module):
 
         row_idx = torch.arange(n, device=dev)
         c_pos = torch.tensor([w + lp - 1 for lp in pep_lens], dtype=torch.long, device=dev)
+        keep = (~torch.from_numpy(exog_np).to(device=dev)).to(dtype=dt)
+        src_expr = self.source_expr_w * torch.from_numpy(expr_np).to(device=dev, dtype=dt)
+
+        if self.processing_style != "five_route_biophys":
+            # Vectorized masked peptide-interior mean & max pooling from shared Conv1d
+            pep_conv = conv[:, w : w + max_p]  # (N, max_p, 48)
+            p_grid = torch.arange(max_p, device=dev).unsqueeze(0)
+            p_lens_t = torch.tensor(pep_lens, device=dev)
+            p_mask = p_grid < p_lens_t.unsqueeze(1)
+            pep_mean = (pep_conv * p_mask.unsqueeze(-1).to(dtype=dt)).sum(
+                dim=1
+            ) / p_lens_t.clamp_min(1).to(dtype=dt).unsqueeze(-1)
+            if max_p > 2:
+                inner = conv[:, w + 1 : w + max_p - 1]
+                t_in = inner.size(1)
+                in_lens = (p_lens_t - 2).clamp_min(0)
+                in_mask = torch.arange(t_in, device=dev).unsqueeze(0) < in_lens.unsqueeze(1)
+                in_max = inner.masked_fill(~in_mask.unsqueeze(-1), -1e4).max(dim=1).values
+                in_max = in_max * (in_lens > 0).to(dtype=dt).unsqueeze(-1)
+            else:
+                in_max = torch.zeros((n, 48), device=dev, dtype=dt)
+            conv_feats = torch.cat(
+                [conv[:, w], conv[row_idx, c_pos], in_max, pep_mean, enz_e, nt_t, ct_t], dim=-1
+            )
+            loc_e = self.source_loc_emb(torch.from_numpy(loc_np).to(device=dev))
+            z_proc = keep.unsqueeze(-1) * (self.proc_proj(conv_feats) + loc_e)
+            proc_sc = keep * (self.proc_score_head(z_proc).squeeze(-1) + src_expr)
+            if self.processing_style == "dual_latent":
+                z_endo = keep.unsqueeze(-1) * (self.endo_proc_proj(conv_feats) + loc_e)
+                endo_sc = keep * (self.endo_score_head(z_endo).squeeze(-1) + src_expr)
+            else:
+                z_endo = z_proc
+                endo_sc = proc_sc
+            return {
+                "z_proc": z_proc,
+                "z_endo": z_endo,
+                "log_j_avail": proc_sc,
+                "route_log_j_avail": proc_sc.unsqueeze(-1).expand(-1, NUM_TRAFFICKING_ROUTES),
+                "productive_cleavage": proc_sc,
+                "destructive_internal": torch.zeros((n,), device=dev, dtype=dt),
+                "endo_cleavage": endo_sc,
+                "apc_state": apc_vec,
+                "pathway_gates": pw_gates,
+            }
+
         n_feat = torch.cat([conv[:, w], enz_e, nt_t], dim=-1)
         c_feat = torch.cat([conv[row_idx, c_pos], enz_e, ct_t], dim=-1)
         n_cut = self.n_cut_head(n_feat).squeeze(-1)
@@ -1136,15 +1364,9 @@ class UnifiedProcessingAndFlux(nn.Module):
         apc_u = self.apc_route_u(apc_vec).view(n, NUM_TRAFFICKING_ROUTES, self._apc_route_rank)
         pep_v = torch.tanh(self.apc_route_v(pep_pooled))
         apc_route = self.apc_route_direct(apc_vec) + torch.einsum("nkr,nr->nk", apc_u, pep_v)
-        src_expr = self.source_expr_w * torch.from_numpy(expr_np).to(device=dev, dtype=dt)
         loc_route = self.source_loc_route_emb(torch.from_numpy(loc_np).to(device=dev))
 
-        # Distinct physical flux per trafficking route (breaks 5-route scalar degeneracy!):
-        #   0: er_plc             — cytosolic proteasome × TAP × ERAP + B2M assembly
-        #   1: tap_independent_er — ER signal / TEIPP flux (bypasses TAP; requires B2M)
-        #   2: non_er_tapbpr      — TAPBPR-gated post-ER/surface editing flux (requires B2M)
-        #   3: endosomal_miic     — endolysosomal cathepsin cleavage + CIITA/CD74 class II flux
-        #   4: autophagy_ii       — hybrid cytosolic + endolysosomal autophagy + CIITA flux
+        # Distinct physical flux per trafficking route (v5_biophys_fixed)
         pw_sup = F.softplus(self.pathway_flux_suppress_raw)
         b2m_sup = F.softplus(self.b2m_assembly_suppress_raw) * torch.from_numpy(b2m_loss_np).to(
             device=dev, dtype=dt
@@ -1189,7 +1411,6 @@ class UnifiedProcessingAndFlux(nn.Module):
             - ciita_sup
         )
 
-        keep = (~torch.from_numpy(exog_np).to(device=dev)).to(dtype=dt)
         route_log_j_avail = keep.unsqueeze(-1) * torch.stack(
             [j_er_plc, j_tap_indep, j_tapbpr, j_endosomal, j_autophagy], dim=-1
         )
@@ -1206,45 +1427,92 @@ class UnifiedProcessingAndFlux(nn.Module):
 
 
 class UnifiedLoadingAndSurface(nn.Module):
-    """Module 4 (Q2 & Q3): Batched 5-route trafficking, chaperone editing & `log N_surface`."""
+    """Module 4 (Q2 & Q3): Surface presentation latent & score (general FiLM or 5-route)."""
 
     def __init__(self, config: PrestoV6Config) -> None:
         super().__init__()
         d = int(config.d_model)
-        self.trafficking = MHCTraffickingModule(d, d_context=config.apc_dim, hidden_dim=64)
-        self.route_avail_scale = nn.Parameter(torch.ones(len(TRAFFICKING_ROUTES)))
-        # Learnable sequence-only groove-openness prior on trafficking routes (closed -> ER,
-        # open -> endosomal/MIIC) so Class I and Class II never collapse onto the same route.
-        self.geom_route_prior_raw = nn.Parameter(torch.tensor(1.5))
-        # Smooth, continuous, exact-zero-at-WT bilinear chaperone editing modulation
-        self._chap_rank = 16
-        self.chap_direct = nn.Linear(config.apc_dim, 2, bias=False)
-        nn.init.zeros_(self.chap_direct.weight)
-        self.chap_u = nn.Linear(config.apc_dim, 2 * self._chap_rank, bias=False)
-        nn.init.zeros_(self.chap_u.weight)
-        self.chap_v = nn.Linear(d, self._chap_rank, bias=False)
+        self.arch_variant = str(config.arch_variant)
+        self.loading_style = (
+            "five_route_biophys"
+            if self.arch_variant == "v5_biophys_fixed"
+            else (
+                "dual_gate_film" if self.arch_variant == "v4_dual_proc_latent" else "general_film"
+            )
+        )
+        self.proc_dim = int(config.proc_dim)
+        self.pres_dim = int(config.pres_dim)
         self.aff_scale_raw = nn.Parameter(torch.tensor(1.5))
         self.aff_center = nn.Parameter(torch.tensor(2.6))
-        self.tau_scale_raw = nn.Parameter(torch.tensor(-0.2))
-        pres_res_out = nn.Linear(64, 1)
-        nn.init.zeros_(pres_res_out.weight)
-        nn.init.zeros_(pres_res_out.bias)
-        self.pmhc_pres_head = nn.Sequential(
-            nn.LayerNorm(d),
-            nn.Linear(d, 64),
-            nn.GELU(),
-            pres_res_out,
-        )
-        abund_out = nn.Linear(64, 1)
-        nn.init.zeros_(abund_out.weight)
-        nn.init.zeros_(abund_out.bias)
-        self.mhc_abundance_head = nn.Sequential(
-            nn.LayerNorm(2 * d),
-            nn.Linear(2 * d, 64),
-            nn.GELU(),
-            abund_out,
-        )
         self.pres_bias = nn.Parameter(torch.tensor(-3.0))
+
+        if self.loading_style == "five_route_biophys":
+            self.trafficking = MHCTraffickingModule(d, d_context=config.apc_dim, hidden_dim=64)
+            self.route_avail_scale = nn.Parameter(torch.ones(len(TRAFFICKING_ROUTES)))
+            self.geom_route_prior_raw = nn.Parameter(torch.tensor(1.5))
+            self._chap_rank = 16
+            self.chap_direct = nn.Linear(config.apc_dim, 2, bias=False)
+            nn.init.zeros_(self.chap_direct.weight)
+            self.chap_u = nn.Linear(config.apc_dim, 2 * self._chap_rank, bias=False)
+            nn.init.zeros_(self.chap_u.weight)
+            self.chap_v = nn.Linear(d, self._chap_rank, bias=False)
+            self.tau_scale_raw = nn.Parameter(torch.tensor(-0.2))
+            pres_res_out = nn.Linear(64, 1)
+            nn.init.zeros_(pres_res_out.weight)
+            nn.init.zeros_(pres_res_out.bias)
+            self.pmhc_pres_head = nn.Sequential(
+                nn.LayerNorm(d),
+                nn.Linear(d, 64),
+                nn.GELU(),
+                pres_res_out,
+            )
+            abund_out = nn.Linear(64, 1)
+            nn.init.zeros_(abund_out.weight)
+            nn.init.zeros_(abund_out.bias)
+            self.mhc_abundance_head = nn.Sequential(
+                nn.LayerNorm(2 * d),
+                nn.Linear(2 * d, 64),
+                nn.GELU(),
+                abund_out,
+            )
+        else:
+            # General batch-independent 4-domain MHC summary + FiLM/bilinear WT-continuous head
+            mhc_dim = 64
+            self.mhc_g_proj = nn.Sequential(nn.LayerNorm(2 * d), nn.Linear(2 * d, mhc_dim))
+            s1_lin = nn.Linear(d, mhc_dim, bias=False)
+            s2_lin = nn.Linear(d, mhc_dim, bias=False)
+            nn.init.zeros_(s1_lin.weight)
+            nn.init.zeros_(s2_lin.weight)
+            self.mhc_s1_proj = s1_lin
+            self.mhc_s2_proj = s2_lin
+            if self.loading_style == "dual_gate_film":
+                self.comp_gate = nn.Sequential(
+                    nn.LayerNorm(mhc_dim + config.apc_dim),
+                    nn.Linear(mhc_dim + config.apc_dim, 32),
+                    nn.GELU(),
+                    nn.Linear(32, 2),
+                )
+            trunk_in = d + self.proc_dim + mhc_dim + 2
+            self.pres_trunk = nn.Sequential(
+                nn.LayerNorm(trunk_in),
+                nn.Linear(trunk_in, self.pres_dim),
+                nn.GELU(),
+                nn.Linear(self.pres_dim, self.pres_dim),
+                nn.GELU(),
+            )
+            # Smooth exact-zero-at-WT context modulation (FiLM + peptide*MHC*ctx bilinear!)
+            self.ctx_scale = nn.Linear(config.apc_dim, self.pres_dim, bias=False)
+            self.ctx_shift = nn.Linear(config.apc_dim, self.pres_dim, bias=False)
+            self.ctx_direct = nn.Linear(config.apc_dim, 1, bias=False)
+            self._ctx_rank = 16
+            self.ctx_u = nn.Linear(config.apc_dim, self._ctx_rank, bias=False)
+            self.ctx_v = nn.Linear(self.pres_dim + mhc_dim, self._ctx_rank, bias=False)
+            for mod in (self.ctx_scale, self.ctx_shift, self.ctx_direct, self.ctx_u):
+                nn.init.zeros_(mod.weight)
+            pres_out = nn.Linear(self.pres_dim, 1)
+            nn.init.zeros_(pres_out.weight)
+            nn.init.zeros_(pres_out.bias)
+            self.pres_out = pres_out
 
     def forward_batch(
         self,
@@ -1265,8 +1533,61 @@ class UnifiedLoadingAndSurface(nn.Module):
         has_s2: torch.Tensor | None = None,
         open_n: torch.Tensor | None = None,
         open_c: torch.Tensor | None = None,
+        z_proc: torch.Tensor | None = None,
+        z_endo: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Batched Q2/Q3 over all ``M`` `(row, mhc)` candidates in ONE pass."""
+        aff_drive = F.softplus(self.aff_scale_raw) * (self.aff_center - log10_kd)
+        hl_det = log10_hl.detach()
+
+        if self.loading_style != "five_route_biophys":
+            mhc_vec = self.mhc_g_proj(torch.cat([enc_g1, enc_g2], dim=-1))
+            if enc_s1 is not None and has_s1 is not None:
+                mhc_vec = mhc_vec + has_s1.unsqueeze(-1) * self.mhc_s1_proj(enc_s1)
+            if enc_s2 is not None and has_s2 is not None:
+                mhc_vec = mhc_vec + has_s2.unsqueeze(-1) * self.mhc_s2_proj(enc_s2)
+            assert z_proc is not None
+            if self.loading_style == "dual_gate_film" and z_endo is not None:
+                comp_w = F.softmax(self.comp_gate(torch.cat([mhc_vec, apc_vec], dim=-1)), dim=-1)
+                z_proc_eff = comp_w[:, 0:1] * z_proc + comp_w[:, 1:2] * z_endo
+                route_w = comp_w
+            else:
+                z_proc_eff = z_proc
+                route_w = torch.ones(
+                    (mhc_vec.size(0), 1), device=mhc_vec.device, dtype=mhc_vec.dtype
+                )
+            trunk_in = torch.cat(
+                [
+                    pooled_hidden,
+                    z_proc_eff,
+                    mhc_vec,
+                    (self.aff_center - log10_kd).unsqueeze(-1),
+                    hl_det.unsqueeze(-1),
+                ],
+                dim=-1,
+            )
+            h_base = self.pres_trunk(trunk_in)
+            gamma = 0.5 * torch.tanh(self.ctx_scale(apc_vec))
+            beta = self.ctx_shift(apc_vec)
+            z_pres = h_base * (1.0 + gamma) + beta
+            ctx_bilin = self.ctx_direct(apc_vec).squeeze(-1) + (
+                self.ctx_u(apc_vec) * torch.tanh(self.ctx_v(torch.cat([h_base, mhc_vec], dim=-1)))
+            ).sum(dim=-1)
+            pres_res = self.pres_out(z_pres).squeeze(-1)
+            log_n_surface_physics = self.pres_bias + aff_drive + pres_res + ctx_bilin
+            log_n_surface = log_n_surface_physics + elut_contact
+            return {
+                "route_weights": route_w,
+                "z_pres": z_pres,
+                "log_j_supply": torch.zeros_like(log_n_surface),
+                "log_j_load": log_n_surface - self.pres_bias,
+                "log_j_load_physics": log_n_surface_physics - self.pres_bias,
+                "log_n_surface": log_n_surface,
+                "log_n_surface_physics": log_n_surface_physics,
+                "pmhc_pres_res": pres_res,
+                "elut_contact": elut_contact,
+            }
+
         traff = self.trafficking(
             enc_g1,
             enc_g2,
@@ -1280,7 +1601,8 @@ class UnifiedLoadingAndSurface(nn.Module):
         )
         route_logits = traff["logits"]  # (M, 5)
         if open_n is not None and open_c is not None:
-            open_mean = 0.5 * (open_n + open_c)  # sequence-only groove openness in [0, 1]
+            # Detach Q0 groove openness so Q2/Q3 elution gradients NEVER invert open_n/open_c!
+            open_mean = 0.5 * (open_n.detach() + open_c.detach())
             g_scale = F.softplus(self.geom_route_prior_raw)
             closed = 1.0 - open_mean
             geom_bias = torch.stack(
@@ -1299,29 +1621,26 @@ class UnifiedLoadingAndSurface(nn.Module):
             route_j = log_j_avail.unsqueeze(-1).expand(-1, route_w.size(-1))
         else:
             route_j = log_j_avail
-        # Physical parallel-flux mass-action: log(sum_r w_r * exp(s_r * log_J_avail_r)).
-        # Preserves exact 0.0 supply when route_j == 0 (exogenous delivery).
         log_route_w = torch.log(route_w.clamp_min(1e-7))
         route_fluxes = log_route_w + F.softplus(self.route_avail_scale).unsqueeze(0) * route_j
         log_j_supply = torch.logsumexp(route_fluxes, dim=-1)
 
-        aff_drive = F.softplus(self.aff_scale_raw) * (self.aff_center - log10_kd)
         pmhc_pres_res = self.pmhc_pres_head(pooled_hidden).squeeze(-1)
         chap_u = self.chap_u(apc_vec).view(-1, 2, self._chap_rank)
         chap_v = torch.tanh(self.chap_v(pooled_hidden))
         edit_alpha = torch.asinh(
             self.chap_direct(apc_vec) + torch.einsum("nkr,nr->nk", chap_u, chap_v)
         )
-        chaperone_edit = edit_alpha[:, 0] * aff_drive + edit_alpha[:, 1] * log10_hl
+        chaperone_edit = edit_alpha[:, 0] * aff_drive + edit_alpha[:, 1] * hl_det
         mhc_abund = self.mhc_abundance_head(torch.cat([enc_g1, enc_g2], dim=-1)).squeeze(-1)
 
         # Pure-physics surface presentation (zero pmhc_pres_res or elut_contact shortcuts!)
         log_j_load_physics = log_j_supply + aff_drive + chaperone_edit + mhc_abund
         log_n_surface_physics = (
-            self.pres_bias + log_j_load_physics + F.softplus(self.tau_scale_raw) * log10_hl
+            self.pres_bias + log_j_load_physics + F.softplus(self.tau_scale_raw) * hl_det
         )
         log_j_load = log_j_load_physics + elut_contact + pmhc_pres_res
-        log_n_surface = self.pres_bias + log_j_load + F.softplus(self.tau_scale_raw) * log10_hl
+        log_n_surface = self.pres_bias + log_j_load + F.softplus(self.tau_scale_raw) * hl_det
         return {
             "route_weights": route_w,
             "route_fluxes": route_fluxes,
@@ -1464,6 +1783,15 @@ class UnifiedEffectorAndTCellHead(nn.Module):
                 }
             )
         self.ordinal_head = nn.Linear(d + 2, 3)
+        self.pres_dim = int(config.pres_dim)
+        pres_lat_heads: dict[str, nn.Module] = {}
+        for fam in DEFAULT_TCELL_FAMILIES:
+            if fam == "pmhc_multimer":
+                continue
+            pl = nn.Linear(self.pres_dim, 1, bias=False)
+            nn.init.zeros_(pl.weight)
+            pres_lat_heads[fam] = pl
+        self.family_pres_latent_heads = nn.ModuleDict(pres_lat_heads)
 
     def _thymic_delta(
         self,
@@ -1487,9 +1815,12 @@ class UnifiedEffectorAndTCellHead(nn.Module):
         pep_pooled: torch.Tensor,
         *,
         thymic_feats: torch.Tensor | None = None,
+        z_pres: torch.Tensor | None = None,
     ) -> dict[str, Any]:
         """Batched per-family T-cell propensities & causal delivery logits over all ``M`` cands."""
-        open_pair = torch.stack([open_n, open_c], dim=-1)
+        # Detach open_n/open_c & log10_hl so Q5 T-cell supervision never corrupts Q0 geometry/k_off!
+        open_pair = torch.stack([open_n.detach(), open_c.detach()], dim=-1)
+        hl_det = log10_hl.detach()
         rec_in = torch.cat([pooled_hidden, pep_pooled, open_pair], dim=-1)
         tcr_recog = self.tcr_recog_head(rec_in).squeeze(-1)
         aff_sig = 2.6 - log10_kd
@@ -1499,7 +1830,7 @@ class UnifiedEffectorAndTCellHead(nn.Module):
         mm_logit = (
             mm_recog
             + F.softplus(self.mm_aff_w) * aff_sig
-            + F.softplus(self.mm_stab_w) * log10_hl
+            + F.softplus(self.mm_stab_w) * hl_det
             + mm_thym
             + self.mm_bias
         )
@@ -1515,10 +1846,16 @@ class UnifiedEffectorAndTCellHead(nn.Module):
                 continue
             fam_recog = tcr_recog + self.family_recog_heads[fam](rec_in).squeeze(-1)
             fam_thym = self._thymic_delta(fam, thymic_feats, tcr_recog)
-            stab_term = F.softplus(self.family_stab_w[fam]) * log10_hl
+            stab_term = F.softplus(self.family_stab_w[fam]) * hl_det
+            pres_lat_term = (
+                self.family_pres_latent_heads[fam](z_pres).squeeze(-1)
+                if z_pres is not None
+                else 0.0
+            )
             endog_fam = (
                 fam_recog
                 + F.softplus(self.family_pres_w[fam]) * q3_pres
+                + pres_lat_term
                 + stab_term
                 + fam_thym
                 + self.func_bias
@@ -1827,7 +2164,7 @@ class PrestoV6(nn.Module):
             has_stalk_u = ((has_s1_u > 0.5) | (has_s2_u > 0.5)).to(dtype=dt)
 
             cm_t = torch.tensor(cand_mhc4d_ids, dtype=torch.long, device=dev)
-            # Q2 & Q3: ONE batched loading + 5-route parallel-flux trafficking + surface pass
+            # Q2 & Q3: ONE batched surface presentation pass
             q23_cands = self.loading_surface.forward_batch(
                 c_kd,
                 c_hl,
@@ -1845,6 +2182,8 @@ class PrestoV6(nn.Module):
                 has_s2=has_s2_u.index_select(0, cm_t),
                 open_n=c_on,
                 open_c=c_oc,
+                z_proc=(q1["z_proc"].index_select(0, cand_row_t) if "z_proc" in q1 else None),
+                z_endo=(q1["z_endo"].index_select(0, cand_row_t) if "z_endo" in q1 else None),
             )
 
             # Vectorized MIL bag aggregation per row (logmeanexp over MHC bag)
@@ -1907,6 +2246,7 @@ class PrestoV6(nn.Module):
                 q23_cands["log_n_surface"],
                 pep_pooled.index_select(0, cand_row_t),
                 thymic_feats=cand_thymic,
+                z_pres=q23_cands.get("z_pres"),
             )
             if resolved_recs:
                 rec_encs = [
@@ -2092,14 +2432,20 @@ class PrestoV6(nn.Module):
                 "pooled_hidden": q0_p["pooled_hidden"][pi_q0],
             }
             rw = q23_c["route_weights"][bc_sf]
-            q2_r = {
-                "trafficking_routes": {rn: rw[idx] for idx, rn in enumerate(TRAFFICKING_ROUTES)},
+            q2_r: dict[str, Any] = {
                 "route_weights": rw,
-                "route_fluxes": q23_c["route_fluxes"][bc_sf],
                 "log_j_supply": q23_c["log_j_supply"][bc_sf],
                 "log_j_load": q23_c["log_j_load"][bc_sf],
                 "log_j_load_physics": q23_c["log_j_load_physics"][bc_sf],
             }
+            if rw.numel() == len(TRAFFICKING_ROUTES):
+                q2_r["trafficking_routes"] = {
+                    rn: rw[idx] for idx, rn in enumerate(TRAFFICKING_ROUTES)
+                }
+            if "route_fluxes" in q23_c:
+                q2_r["route_fluxes"] = q23_c["route_fluxes"][bc_sf]
+            if "z_pres" in q23_c:
+                q2_r["z_pres"] = q23_c["z_pres"][bc_sf]
             q3_r = {
                 "log_n_surface": row_surf[r_i],
                 "log_n_surface_physics": row_surf_phys[r_i],

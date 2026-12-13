@@ -1,0 +1,1741 @@
+"""Presto v6 Backend-Agnostic Training & Full Held-Out Validation Runner (via ``runplz``).
+
+Trains the 6-module, zero-sidecar ``PrestoV6`` from scratch across any ``runplz`` backend:
+
+  - Google Colab: ``PRESTO_GPU=L4 runplz colab scripts/runplz_presto_v6.py ...``
+  - Modal GPU:    ``PRESTO_GPU=H100! runplz modal scripts/runplz_presto_v6.py ...``
+  - Local Docker: ``runplz local scripts/runplz_presto_v6.py ...``
+
+Supports built-in scaling presets (``S_2.6M``, ``M_5.3M``, ``L_15M``, ``XL_32M``) plus
+custom architecture overrides, immutable run identities (#212), collision-safe full-state
+resume vs. weights-only warm-start (#211), canonical unit-aware & method-aware evaluation
+(#203, #205, #209, #210), and explicit corpus/holdout manifests (#213).
+"""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, replace
+import gzip
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import random
+import sys
+import time
+from typing import Any, Mapping, Sequence
+
+from runplz import App, ColabConfig, Image, ModalConfig
+
+EXP_NAME = "2026-12-12_presto-v6-unified-causal-dag"
+CORPUS_MODE = "hitlist281_plus_bulk4enz_plus_quantapc2109_plus_wave9b_q1"
+VOLUME_NAME = os.environ.get("PRESTO_MODAL_VOLUME", "presto-checkpoints")
+CORPUS_VOL_DIR = "2026-12-06_full-hitlist281-maxdata-parquet"
+KONFIXED_VOL_DIR = "2026-12-07_hitlist281-konfixed-binding"
+QUANT_APC_V2_VOL_DIR = "2026-12-10_hitlist2109-quant-and-mech"
+WAVE9B_VOL_DIR = "2026-12-12_wave9b-q1-cleavage-and-species"
+VAL_PARQUET_VOL_DIR = "2026-12-10_canonical-val-parquet"
+PPV_EXP_NAME = "2026-12-02_1010_antigravity_v44-ppv-percentile-rank-ms-benchmark"
+
+SIZE_PRESETS: dict[str, dict[str, int]] = {
+    "S_2.6M": {
+        "d_model": 192,
+        "n_layers": 3,
+        "n_heads": 6,
+        "d_ff": 768,
+        "pocket_rank": 24,
+        "pocket_hidden": 128,
+    },
+    "M_5.3M": {
+        "d_model": 256,
+        "n_layers": 4,
+        "n_heads": 8,
+        "d_ff": 1024,
+        "pocket_rank": 32,
+        "pocket_hidden": 192,
+    },
+    "L_15M": {
+        "d_model": 384,
+        "n_layers": 6,
+        "n_heads": 8,
+        "d_ff": 1536,
+        "pocket_rank": 48,
+        "pocket_hidden": 256,
+    },
+    "XL_32M": {
+        "d_model": 512,
+        "n_layers": 8,
+        "n_heads": 8,
+        "d_ff": 2048,
+        "pocket_rank": 64,
+        "pocket_hidden": 384,
+    },
+}
+
+REQUESTED_GPU = (
+    os.environ.get("PRESTO_GPU")
+    or os.environ.get("PRESTO_MODAL_GPU")
+    or os.environ.get("PRESTO_COLAB_GPU")
+    or "L4"
+)
+_GPU_UPPER = REQUESTED_GPU.upper()
+_MIN_VRAM_GB = (
+    75
+    if ("H100" in _GPU_UPPER or "H200" in _GPU_UPPER or "A100-80" in _GPU_UPPER)
+    else (38 if "A100" in _GPU_UPPER else 20)
+)
+_COLAB_HIGH_MEM = "A100" not in _GPU_UPPER and "H100" not in _GPU_UPPER
+
+_REPO_EXCLUDES = (
+    ".git",
+    ".venv",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    "__pycache__",
+    "artifacts",
+    "experiments",
+    "modal_runs",
+    "brev_runs",
+    "out",
+    "figures",
+    "tasks",
+    "tests",
+    "docs",
+    "site",
+    "build",
+    "data/iedb",
+    "data/vdjdb",
+    "data/imgt",
+    "data/ipd_mhc",
+    "data/10x",
+    "data/mcpas",
+    "data/stcrdab",
+    "data/joint-apc-*",
+    "data/shared-presentation-*",
+    "data/presentation-*",
+    "data/reference",
+    "*.pt",
+    "*.ckpt",
+    "*.npz",
+    "*.parquet",
+    "*.jsonl",
+    "*.jsonl.gz",
+    "*.tsv",
+    "*.zip",
+    "*.tar.gz",
+    "*.png",
+    "*.pdf",
+    "*.svg",
+)
+
+
+def _resolve_local_modal_env() -> dict[str, str]:
+    tid = os.environ.get("MODAL_TOKEN_ID", "").strip()
+    tsec = os.environ.get("MODAL_TOKEN_SECRET", "").strip()
+    if tid and tsec:
+        return {"MODAL_TOKEN_ID": tid, "MODAL_TOKEN_SECRET": tsec}
+    cfg = Path.home() / ".modal.toml"
+    if not cfg.exists():
+        return {}
+    try:
+        import tomllib
+
+        data = tomllib.loads(cfg.read_text(encoding="utf-8"))
+        for prof in data.values():
+            if isinstance(prof, dict) and prof.get("token_id") and prof.get("token_secret"):
+                if prof.get("active"):
+                    return {
+                        "MODAL_TOKEN_ID": str(prof["token_id"]),
+                        "MODAL_TOKEN_SECRET": str(prof["token_secret"]),
+                    }
+        for prof in data.values():
+            if isinstance(prof, dict) and prof.get("token_id") and prof.get("token_secret"):
+                return {
+                    "MODAL_TOKEN_ID": str(prof["token_id"]),
+                    "MODAL_TOKEN_SECRET": str(prof["token_secret"]),
+                }
+    except Exception:
+        return {}
+    return {}
+
+
+_BASE_ENV = {
+    "OMP_NUM_THREADS": "4",
+    "MKL_NUM_THREADS": "4",
+    "PYTHONDONTWRITEBYTECODE": "1",
+    "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+    "PRESTO_MODAL_VOLUME": VOLUME_NAME,
+    "PRESTO_GPU": REQUESTED_GPU,
+    "PRESTO_MODAL_GPU": REQUESTED_GPU,
+    "PRESTO_COLAB_GPU": REQUESTED_GPU,
+    **_resolve_local_modal_env(),
+}
+
+image = (
+    Image.from_registry("pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime")
+    .apt_install("g++")
+    .pip_install(
+        "runplz",
+        "modal>=1.1,<2",
+        "pyyaml",
+        "orjson",
+        "pyarrow",
+        "mhcgnomes>=3.103.4",
+        "mhcseqs>=2.49.0",
+        "scipy",
+        "scikit-learn",
+        "psutil",
+    )
+    .pip_install_local_dir(".", editable=True)
+)
+
+app = App(
+    "presto-v6-unified-causal-dag",
+    modal_config=ModalConfig(
+        detach=False,
+        exclude=_REPO_EXCLUDES,
+    ),
+    colab_config=ColabConfig(
+        auth="oauth2",
+        high_mem=_COLAB_HIGH_MEM,
+        fallback_to_standard_mem=True,
+        on_finish="stop",
+        max_runtime_seconds=36000,
+        exclude=_REPO_EXCLUDES,
+    ),
+)
+
+
+def resolve_v6_model_config(
+    size_preset: str = "M_5.3M",
+    *,
+    d_model: int = 0,
+    n_layers: int = 0,
+    n_heads: int = 0,
+    d_ff: int = 0,
+    pocket_rank: int = 0,
+    pocket_hidden: int = 0,
+) -> dict[str, int]:
+    """Resolve a named ``PrestoV6`` size preset plus optional positive integer overrides."""
+    if size_preset not in SIZE_PRESETS:
+        valid = ", ".join(sorted(SIZE_PRESETS))
+        raise ValueError(f"Unknown size_preset {size_preset!r}; choose from: {valid}")
+    cfg = dict(SIZE_PRESETS[size_preset])
+    overrides = {
+        "d_model": d_model,
+        "n_layers": n_layers,
+        "n_heads": n_heads,
+        "d_ff": d_ff,
+        "pocket_rank": pocket_rank,
+        "pocket_hidden": pocket_hidden,
+    }
+    for k, v in overrides.items():
+        if v > 0:
+            cfg[k] = int(v)
+    return cfg
+
+
+def resolve_run_identity(
+    run_name: str,
+    size_preset: str,
+    arch_dims: Mapping[str, int],
+    seed: int,
+    *,
+    warm_start_from: str = "",
+    extra_config: Mapping[str, Any] | None = None,
+) -> str:
+    """Build an immutable run identifier encoding name, size preset, seed, and config digest."""
+    payload_obj: dict[str, Any] = {
+        "size_preset": size_preset,
+        "arch_dims": dict(sorted(arch_dims.items())),
+        "seed": int(seed),
+        "warm_start_from": str(warm_start_from),
+    }
+    if extra_config:
+        payload_obj["extra_config"] = {str(k): extra_config[k] for k in sorted(extra_config)}
+    payload = json.dumps(payload_obj, sort_keys=True)
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:8]
+    base = (run_name or "presto_v6").strip().replace("/", "_")
+    return f"{base}__{size_preset}__s{int(seed)}__{digest}"
+
+
+def fetch_volume_file_safe(
+    vol: Any | None,
+    volume_name: str,
+    rel: str,
+    stage_dir: Path,
+    *,
+    local_root: Path | None = None,
+    mounted_vol: Path | None = None,
+    dst_rel: str | None = None,
+    force_refresh: bool = False,
+) -> Path:
+    """Collision-safe artifact fetcher keyed by ``(volume_name, full rel path)`` (#211)."""
+    if local_root is not None:
+        cand = local_root / rel
+        if cand.is_file() and cand.stat().st_size > 0:
+            return cand
+    if mounted_vol is not None:
+        mounted_cand = mounted_vol / rel
+        if mounted_cand.is_file() and mounted_cand.stat().st_size > 0:
+            return mounted_cand
+    if dst_rel is not None:
+        dst = stage_dir / dst_rel
+    else:
+        path_hash = hashlib.sha256(f"{volume_name}:{rel}".encode("utf-8")).hexdigest()[:16]
+        dst = stage_dir / "by_path" / f"{path_hash}_{Path(rel).name}"
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if not force_refresh and dst.is_file() and dst.stat().st_size > 0:
+        return dst
+    if vol is None:
+        raise FileNotFoundError(
+            f"Could not find {rel!r} locally, in /volume, or via Modal Volume {volume_name!r}"
+        )
+    tmp = dst.with_suffix(dst.suffix + ".tmp")
+    with tmp.open("wb") as fh:
+        for chunk in vol.read_file(rel):
+            fh.write(chunk)
+    tmp.replace(dst)
+    return dst
+
+
+def validate_part_b_suite(
+    ppv_suite: Mapping[str, Any],
+    allele_cat: Mapping[str, Any],
+    *,
+    include_999: bool = False,
+) -> dict[str, dict[str, int]]:
+    """Validate canonical Part B PPV schema upfront; fail loudly instead of returning 0 (#203)."""
+    if not isinstance(ppv_suite, Mapping):
+        raise ValueError("Part B suite must be a mapping")
+    for req_key in ("class_I_alleles", "class_II_alleles", "positives", "decoy_pools"):
+        if req_key not in ppv_suite:
+            raise ValueError(
+                f"Malformed Part B suite: missing required key {req_key!r} "
+                f"(found keys: {sorted(ppv_suite.keys())})"
+            )
+    min_mult = 999 if include_999 else 99
+    counts: dict[str, dict[str, int]] = {}
+    for cls_k in ("I", "II"):
+        alleles = list(ppv_suite.get(f"class_{cls_k}_alleles") or [])
+        pos_list = list((ppv_suite.get("positives") or {}).get(cls_k) or [])
+        dec_pool = list((ppv_suite.get("decoy_pools") or {}).get(cls_k) or [])
+        if not alleles:
+            raise ValueError(f"Part B suite has empty class_{cls_k}_alleles")
+        if not pos_list:
+            raise ValueError(f"Part B suite has empty positives[{cls_k!r}]")
+        if not dec_pool:
+            raise ValueError(f"Part B suite has empty decoy_pools[{cls_k!r}]")
+        cat_cls = allele_cat.get(cls_k) or {}
+        missing_al = [a for a in alleles if a not in cat_cls]
+        if missing_al:
+            raise ValueError(
+                f"Part B class {cls_k} alleles missing from allele_catalog: {missing_al[:5]}"
+            )
+        max_pos_al = 0
+        for al in alleles:
+            n_p = sum(
+                1 for r in pos_list if r.get("allele") == al and len(str(r.get("peptide", ""))) >= 5
+            )
+            if n_p <= 0:
+                raise ValueError(f"Part B class {cls_k} allele {al!r} has zero valid positives")
+            max_pos_al = max(max_pos_al, n_p)
+        needed = max_pos_al * min_mult
+        n_valid_dec = sum(1 for r in dec_pool if len(str(r.get("peptide", ""))) >= 5)
+        if n_valid_dec < needed:
+            raise ValueError(
+                f"Part B class {cls_k} valid decoy pool too small for 1:{min_mult}: "
+                f"have {n_valid_dec} valid (of {len(dec_pool)} raw), need >= {needed}"
+            )
+        counts[cls_k] = {
+            "n_alleles": len(alleles),
+            "n_positives": len(pos_list),
+            "n_decoys": len(dec_pool),
+            "n_valid_decoys": n_valid_dec,
+        }
+    return counts
+
+
+def evaluate_v6_suites(
+    model: Any,
+    *,
+    aff_val: Sequence[Any],
+    hl_val: Sequence[Any],
+    tc_val: Sequence[Any],
+    ppv_suite: Mapping[str, Any],
+    allele_cat: Mapping[str, Any],
+    step_num: int,
+    include_999: bool = False,
+    chunk_size: int = 256,
+    q1_proc_val: Sequence[Any] = (),
+    cross_species_val: Sequence[Any] = (),
+    val_history: Sequence[Mapping[str, Any]] = (),
+    corpus_manifest: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run held-out validation with canonical targets, method tracks, Part B & 4 Release Gates."""
+    import numpy as np
+    from scipy.stats import spearmanr
+    from sklearn.metrics import roc_auc_score
+    import torch
+
+    from presto.data.ectodomain import ensure_4domain_mhc
+    from presto.data.modular import Context, MHCInput, Observation, observation_target
+    from presto.training.isolated_assay_eval import (
+        compute_isolated_affinity_metrics,
+        compute_isolated_half_life_metrics,
+        compute_isolated_tcell_metrics,
+    )
+    from presto.training.v6_release_gates import (
+        evaluate_cross_species_suite,
+        evaluate_q1_direct_cleavage,
+        expected_top_k_ppv,
+        run_v6_mechanistic_audit,
+        summarize_release_gates,
+    )
+
+    validate_part_b_suite(ppv_suite, allele_cat, include_999=include_999)
+    model.eval()
+    t_ev = time.monotonic()
+
+    def _mhc_from_cat(cls_k: str, al: str) -> MHCInput:
+        info = allele_cat[cls_k][al]
+        return ensure_4domain_mhc(
+            MHCInput(
+                groove1=info["groove1"],
+                groove2=info["groove2"],
+                mhc_class=cls_k,
+                provenance={"allele": al},
+            )
+        )
+
+    @torch.no_grad()
+    def _score_batches(obs_list: Sequence[Observation]) -> dict[str, np.ndarray]:
+        pres_l, phys_l, ms_l, prim_l, mm_l = [], [], [], [], []
+        for i in range(0, len(obs_list), chunk_size):
+            sub = obs_list[i : i + chunk_size]
+            b = model.forward_batch(sub, compute_receptors=False)
+            surf = b["row_log_n_surface"].float().cpu().numpy()
+            phys = b.get("row_log_n_surface_physics", b["row_log_n_surface"]).float().cpu().numpy()
+            pres_l.append(surf)
+            phys_l.append(phys)
+            ms_l.append(b["q4"]["ms_observation"].float().cpu().numpy())
+            prim_l.append(b["primary_values"].float().cpu().numpy())
+            q5_c = b.get("q5_cands")
+            rb_q0 = b.get("row_best_q0_cand") or b["row_best_cand"]
+            if q5_c is not None:
+                mm_arr = np.array(
+                    [
+                        float(q5_c["tcell_multimer_binding"][bc].item()) if bc >= 0 else 0.0
+                        for bc in rb_q0
+                    ],
+                    dtype=np.float64,
+                )
+            else:
+                mm_arr = np.zeros((len(sub),), dtype=np.float64)
+            mm_l.append(mm_arr)
+        return {
+            "pres": np.concatenate(pres_l) if pres_l else np.array([], dtype=np.float64),
+            "phys": np.concatenate(phys_l) if phys_l else np.array([], dtype=np.float64),
+            "ms": np.concatenate(ms_l) if ms_l else np.array([], dtype=np.float64),
+            "prim": np.concatenate(prim_l) if prim_l else np.array([], dtype=np.float64),
+            "mm": np.concatenate(mm_l) if mm_l else np.array([], dtype=np.float64),
+        }
+
+    # 1. Exact + isolated binding assay metrics using canonical observation_target & primary_values
+    aff_valid = [r for r in aff_val if r.mhc and len(r.peptide) >= 5]
+    s_aff_all = _score_batches(aff_valid)["prim"] if aff_valid else np.array([], dtype=np.float64)
+    iso_bind = compute_isolated_affinity_metrics(aff_valid, s_aff_all) if aff_valid else {}
+    ic_i_idx = [
+        i
+        for i, r in enumerate(aff_valid)
+        if r.endpoint == "ic50"
+        and r.qualifier == "="
+        and r.value is not None
+        and r.mhc[0].mhc_class == "I"
+    ]
+    ic_ii_idx = [
+        i
+        for i, r in enumerate(aff_valid)
+        if r.endpoint == "ic50"
+        and r.qualifier == "="
+        and r.value is not None
+        and r.mhc[0].mhc_class == "II"
+    ]
+    ic50_i_sp = (
+        float(
+            spearmanr(
+                [observation_target(aff_valid[i]) for i in ic_i_idx],
+                s_aff_all[ic_i_idx],
+            ).statistic
+        )
+        if len(ic_i_idx) >= 2
+        else 0.0
+    )
+    ic50_ii_sp = (
+        float(
+            spearmanr(
+                [observation_target(aff_valid[i]) for i in ic_ii_idx],
+                s_aff_all[ic_ii_idx],
+            ).statistic
+        )
+        if len(ic_ii_idx) >= 2
+        else 0.0
+    )
+
+    def _iso_sp(prefix: str) -> float | None:
+        vals = [
+            (float(v["n_exact"]), float(v["spearman"]))
+            for k, v in iso_bind.items()
+            if k.startswith(prefix)
+            and v.get("spearman") is not None
+            and int(v.get("n_exact", 0)) > 0
+        ]
+        if not vals:
+            return None
+        tot = sum(n for n, _ in vals)
+        return round(sum(n * sp for n, sp in vals) / max(tot, 1.0), 4)
+
+    ic50_i_radio = _iso_sp("I__ic50__competitive__radioactivity")
+    ic50_i_fluor = _iso_sp("I__ic50__competitive__fluorescence")
+    ic50_ii_radio = _iso_sp("II__ic50__competitive__radioactivity")
+    ic50_ii_fluor = _iso_sp("II__ic50__competitive__fluorescence")
+
+    # 2. Half-life Spearman (pooled + Clean HL74 via canonical observation_target)
+    hl_ex = [
+        r
+        for r in hl_val
+        if r.qualifier == "=" and r.value is not None and r.mhc and len(r.peptide) >= 5
+    ]
+    s_hl = _score_batches(hl_ex)["prim"] if hl_ex else np.array([], dtype=np.float64)
+    iso_hl = compute_isolated_half_life_metrics(hl_ex, s_hl) if hl_ex else {}
+    hl_sp = (
+        float(spearmanr([observation_target(r) for r in hl_ex], s_hl).statistic)
+        if len(hl_ex) >= 2
+        else 0.0
+    )
+    clean_hl_entries = [
+        v for k, v in iso_hl.items() if k.startswith("I__") and k.endswith("__clean")
+    ]
+    if clean_hl_entries:
+        tot_c = sum(int(v["n"]) for v in clean_hl_entries)
+        hl_clean_rho = round(
+            sum(int(v["n"]) * float(v["spearman"] or 0.0) for v in clean_hl_entries)
+            / max(1, tot_c),
+            4,
+        )
+        hl_clean_pr: float | None = round(
+            sum(int(v["n"]) * float(v["pearson"] or 0.0) for v in clean_hl_entries) / max(1, tot_c),
+            4,
+        )
+    else:
+        hl_clean_rho, hl_clean_pr = round(hl_sp, 4), None
+
+    # 3. Part B Proteome Decoy PPV (1:99 and optional 1:999) for Class I & II (Pres, Phys & MS_Obs)
+    ppv_res: dict[str, float] = {}
+    ppv_per_allele: dict[str, dict[str, float]] = {}
+    ppv_counts: dict[str, dict[str, int]] = {}
+    ratios = ((99, "1to99"), (999, "1to999")) if include_999 else ((99, "1to99"),)
+    for cls_k in ("I", "II"):
+        alleles_k = list(ppv_suite[f"class_{cls_k}_alleles"])
+        pos_list_k = list(ppv_suite["positives"][cls_k])
+        dec_pool_k = [
+            r for r in ppv_suite["decoy_pools"][cls_k] if len(str(r.get("peptide", ""))) >= 5
+        ]
+        mhc_by_al = {al: _mhc_from_cat(cls_k, al) for al in alleles_k}
+        valid_pos = [
+            r
+            for r in pos_list_k
+            if r["allele"] in mhc_by_al and len(str(r.get("peptide", ""))) >= 5
+        ]
+        pos_obs = [
+            Observation(
+                observation_id=f"p:{cls_k}:{j}",
+                source="val",
+                endpoint="elution_observation",
+                peptide=r["peptide"],
+                mhc=(mhc_by_al[r["allele"]],),
+                context=Context(source_n=r.get("source_n"), source_c=r.get("source_c")),
+                split="validation",
+            )
+            for j, r in enumerate(valid_pos)
+        ]
+        pos_sc = _score_batches(pos_obs)
+        pos_by_a = {
+            al: [j for j, r in enumerate(valid_pos) if r["allele"] == al] for al in alleles_k
+        }
+        for mult, ratio_key in ratios:
+            pres_ppvs, phys_ppvs, ms_ppvs = [], [], []
+            per_al_pres: dict[str, float] = {}
+            tot_pos_scored = 0
+            tot_dec_scored = 0
+            max_cutoff_ties = 1
+            for al_name in alleles_k:
+                m_obj = mhc_by_al[al_name]
+                p_idxs = pos_by_a[al_name]
+                n_pos = len(p_idxs)
+                n_dec = n_pos * mult
+                if len(dec_pool_k) < n_dec:
+                    raise ValueError(
+                        f"Insufficient valid decoys for {ratio_key} {cls_k} {al_name}: "
+                        f"{len(dec_pool_k)} < {n_dec}"
+                    )
+                dec_obs = [
+                    Observation(
+                        observation_id=f"d:{ratio_key}:{al_name}:{j}",
+                        source="val",
+                        endpoint="elution_observation",
+                        peptide=dec_pool_k[j]["peptide"],
+                        mhc=(m_obj,),
+                        context=Context(
+                            source_n=dec_pool_k[j].get("source_n"),
+                            source_c=dec_pool_k[j].get("source_c"),
+                        ),
+                        split="validation",
+                    )
+                    for j in range(n_dec)
+                ]
+                dec_sc = _score_batches(dec_obs)
+                tot_pos_scored += n_pos
+                tot_dec_scored += len(dec_obs)
+                labels = np.concatenate(
+                    [np.ones(n_pos, dtype=np.float64), np.zeros(len(dec_obs), dtype=np.float64)]
+                )
+                for mode_k, arr_out in (
+                    ("pres", pres_ppvs),
+                    ("phys", phys_ppvs),
+                    ("ms", ms_ppvs),
+                ):
+                    scores = np.concatenate([pos_sc[mode_k][p_idxs], dec_sc[mode_k]])
+                    val_ppv, n_tie = expected_top_k_ppv(scores, labels, n_pos)
+                    max_cutoff_ties = max(max_cutoff_ties, n_tie)
+                    arr_out.append(val_ppv)
+                    if mode_k == "pres" and ratio_key == "1to99":
+                        per_al_pres[al_name] = round(val_ppv, 4)
+            if not pres_ppvs:
+                raise ValueError(f"Zero alleles scored for Part B {ratio_key} class {cls_k}")
+            ppv_res[f"ppv_{ratio_key}_{cls_k}_pres"] = float(np.mean(pres_ppvs))
+            ppv_res[f"ppv_{ratio_key}_{cls_k}_physics"] = float(np.mean(phys_ppvs))
+            ppv_res[f"ppv_{ratio_key}_{cls_k}_ms"] = float(np.mean(ms_ppvs))
+            if ratio_key == "1to99":
+                ppv_per_allele[f"ppv_1to99_{cls_k}_per_allele"] = per_al_pres
+            ppv_counts[f"{ratio_key}_{cls_k}"] = {
+                "n_alleles": len(pres_ppvs),
+                "n_pos": tot_pos_scored,
+                "n_dec": tot_dec_scored,
+                "max_cutoff_ties": max_cutoff_ties,
+            }
+
+    # 4. T-cell AUROC using delivery- & assay-causal primary_values (exogenous vs endogenous)
+    tc_valid = [r for r in tc_val if r.value is not None and r.mhc and len(r.peptide) >= 5]
+    sc_tc = (
+        _score_batches(tc_valid)
+        if tc_valid
+        else {"mm": np.array([], dtype=np.float64), "prim": np.array([], dtype=np.float64)}
+    )
+    tc_track_sc = sc_tc["prim"]
+    iso_tc = compute_isolated_tcell_metrics(tc_valid, sc_tc["mm"], tc_track_sc) if tc_valid else {}
+    cd8_idx = [i for i, r in enumerate(tc_valid) if r.mhc[0].mhc_class == "I"]
+    cd4_idx = [i for i, r in enumerate(tc_valid) if r.mhc[0].mhc_class == "II"]
+    cd8_y = [int(tc_valid[i].value or 0) for i in cd8_idx]
+    cd4_y = [int(tc_valid[i].value or 0) for i in cd4_idx]
+    cd8_auc = float(roc_auc_score(cd8_y, tc_track_sc[cd8_idx])) if len(set(cd8_y)) >= 2 else 0.0
+    cd4_auc = float(roc_auc_score(cd4_y, tc_track_sc[cd4_idx])) if len(set(cd4_y)) >= 2 else 0.0
+
+    def _tc_fam(key: str) -> float | None:
+        ent = iso_tc.get(key)
+        if not ent or ent.get("track_auroc") is None:
+            return None
+        return round(float(ent["track_auroc"]), 4)
+
+    cd8_fam_aucs = [
+        v
+        for k in (
+            "I__pmhc_multimer",
+            "I__soluble_factor_release",
+            "I__activation_or_proliferation",
+            "I__cytotoxicity",
+        )
+        if (v := _tc_fam(k)) is not None
+    ]
+    cd4_fam_aucs = [
+        v
+        for k in (
+            "II__pmhc_multimer",
+            "II__soluble_factor_release",
+            "II__activation_or_proliferation",
+        )
+        if (v := _tc_fam(k)) is not None
+    ]
+    cd8_macro_auc = round(float(np.mean(cd8_fam_aucs)), 4) if cd8_fam_aucs else round(cd8_auc, 4)
+    cd4_macro_auc = round(float(np.mean(cd4_fam_aucs)), 4) if cd4_fam_aucs else round(cd4_auc, 4)
+
+    # 5. GrooveGeometry audit (only when model uses explicit GrooveGeometryModule)
+    gg_audit: dict[str, dict[str, float]] = {}
+    if (
+        hasattr(model, "_encode_all")
+        and hasattr(model, "groove_physics")
+        and getattr(model.groove_physics, "geometry", None) is not None
+    ):
+        for cls_k, al_list in (
+            ("I", ("HLA-A*02:01", "HLA-B*07:02", "HLA-A*11:01")),
+            ("II", ("HLA-DRB1*01:01", "HLA-DRB1*04:01")),
+        ):
+            for al in al_list:
+                if al not in (allele_cat.get(cls_k) or {}):
+                    continue
+                m_obj = _mhc_from_cat(cls_k, al)
+                ep, _ = model._encode_all([m_obj.groove1, m_obj.groove2])
+                gp = model.groove_physics.geometry.predict_allele_params(
+                    ep[m_obj.groove1].unsqueeze(0), ep[m_obj.groove2].unsqueeze(0)
+                )
+                gg_audit[al] = {k: round(float(v.item()), 4) for k, v in gp.items()}
+
+    # 6. Codex Gate 3 (out-of-protein Q1 & cross-species) + Gate 4 mechanistic audit
+    q1_cleave_val = (
+        evaluate_q1_direct_cleavage(model, q1_proc_val, chunk_size=chunk_size)
+        if q1_proc_val
+        else {}
+    )
+    xsp_val = (
+        evaluate_cross_species_suite(model, cross_species_val, chunk_size=chunk_size)
+        if cross_species_val
+        else {}
+    )
+    mech_audit: dict[str, Any] = {}
+    if hasattr(model, "groove_physics") and hasattr(model, "forward_batch"):
+        c1_al = next(iter(ppv_suite["class_I_alleles"]), None)
+        c2_al = next(iter(ppv_suite["class_II_alleles"]), None)
+        if c1_al and c2_al:
+            mech_audit = run_v6_mechanistic_audit(
+                model,
+                mhc_cls1=_mhc_from_cat("I", c1_al),
+                mhc_cls2=_mhc_from_cat("II", c2_al),
+                aff_val=aff_valid,
+                chunk_size=chunk_size,
+            )
+
+    rec = {
+        "step": step_num,
+        "eval_sec": round(time.monotonic() - t_ev, 1),
+        "ic50_i": round(ic50_i_sp, 4),
+        "ic50_i_radio": ic50_i_radio,
+        "ic50_i_fluor": ic50_i_fluor,
+        "ic50_ii": round(ic50_ii_sp, 4),
+        "ic50_ii_radio": ic50_ii_radio,
+        "ic50_ii_fluor": ic50_ii_fluor,
+        "hl_rho": round(hl_sp, 4),
+        "hl_clean74_rho": hl_clean_rho,
+        "hl_clean74_pr": hl_clean_pr,
+        "cd8_auc": round(cd8_auc, 4),
+        "cd8_macro_auc": cd8_macro_auc,
+        "cd8_multimer_auc": _tc_fam("I__pmhc_multimer"),
+        "cd8_soluble_auc": _tc_fam("I__soluble_factor_release"),
+        "cd8_act_auc": _tc_fam("I__activation_or_proliferation"),
+        "cd8_cyto_auc": _tc_fam("I__cytotoxicity"),
+        "cd4_auc": round(cd4_auc, 4),
+        "cd4_macro_auc": cd4_macro_auc,
+        "cd4_multimer_auc": _tc_fam("II__pmhc_multimer"),
+        "cd4_soluble_auc": _tc_fam("II__soluble_factor_release"),
+        "cd4_act_auc": _tc_fam("II__activation_or_proliferation"),
+        **{k: round(v, 4) for k, v in ppv_res.items()},
+        **ppv_per_allele,
+        "ppv_eval_counts": ppv_counts,
+        "isolated_binding": iso_bind,
+        "isolated_half_life": iso_hl,
+        "isolated_tcell": iso_tc,
+        "q1_direct_cleavage_val": q1_cleave_val,
+        "cross_species_val": xsp_val,
+        "groove_geometry": gg_audit,
+        "mechanistic_audit": mech_audit,
+    }
+    rec["release_gates"] = summarize_release_gates(
+        rec, val_history=val_history, corpus_manifest=corpus_manifest
+    )
+    print(
+        f"[v6-val] step={step_num:4d} ({rec['eval_sec']}s) | "
+        f"1:99 I={rec['ppv_1to99_I_pres']:.4f} "
+        f"(Phys={rec['ppv_1to99_I_physics']:.4f} MS={rec['ppv_1to99_I_ms']:.4f}) | "
+        f"II={rec['ppv_1to99_II_pres']:.4f} "
+        f"(Phys={rec['ppv_1to99_II_physics']:.4f} MS={rec['ppv_1to99_II_ms']:.4f}) | "
+        f"IC50 I={rec['ic50_i']:.4f} II={rec['ic50_ii']:.4f} | "
+        f"HL74={rec['hl_clean74_rho']:.4f} | "
+        f"CD8={rec['cd8_macro_auc']:.4f} (pool={rec['cd8_auc']:.4f} MM={rec['cd8_multimer_auc']}) "
+        f"CD4={rec['cd4_macro_auc']:.4f} (MM={rec['cd4_multimer_auc']})",
+        flush=True,
+    )
+    return rec
+
+
+def save_v6_checkpoint(
+    path: Path,
+    *,
+    step: int,
+    run_id: str,
+    run_name: str,
+    size_preset: str,
+    model_config: Mapping[str, Any],
+    model: Any,
+    optimizer: Any,
+    famo: Any,
+    rng: random.Random,
+    val_history: Sequence[Mapping[str, Any]],
+    ema: Any | None = None,
+) -> None:
+    """Save complete continuation checkpoint (weights + EMA + optimizer + FAMO + RNG) (#211)."""
+    import numpy as np
+    import torch
+
+    rng_state: dict[str, Any] = {
+        "py": rng.getstate(),
+        "np": np.random.get_state(),
+        "torch_cpu": torch.get_rng_state(),
+    }
+    if torch.cuda.is_available():
+        rng_state["torch_cuda"] = torch.cuda.get_rng_state_all()
+    payload = {
+        "step": int(step),
+        "run_id": str(run_id),
+        "run_name": str(run_name),
+        "size_preset": str(size_preset),
+        "model_config": dict(model_config),
+        "model_state_dict": model.state_dict(),
+        "ema_state_dict": ema.state() if ema is not None else None,
+        "optimizer_state_dict": optimizer.state_dict(),
+        "famo_state_dict": famo.state_dict() if famo is not None else None,
+        "rng_state": rng_state,
+        "val_history": list(val_history),
+    }
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    torch.save(payload, tmp)
+    tmp.replace(path)
+
+
+def restore_v6_checkpoint(
+    path: Path,
+    *,
+    model: Any,
+    optimizer: Any | None,
+    famo: Any | None,
+    rng: random.Random | None,
+    device: Any,
+    ema: Any | None = None,
+    weights_only_warm_start: bool = False,
+) -> tuple[int, list[dict[str, Any]], str | None]:
+    """Restore full continuation state (or explicit weights-only warm start) (#211)."""
+    import numpy as np
+    import torch
+
+    ckpt = torch.load(path, map_location=device, weights_only=False)
+    model.load_state_dict(ckpt["model_state_dict"], strict=True)
+    if weights_only_warm_start:
+        return 0, [], ckpt.get("run_id")
+    if ema is not None and ckpt.get("ema_state_dict") is not None:
+        saved_ema = ckpt["ema_state_dict"]
+        if list(saved_ema.get("shadow", {})) == list(ema.names):
+            ema.updates = int(saved_ema.get("updates", 0))
+            ema.shadow = {n: saved_ema["shadow"][n].to(device) for n in ema.names}
+    if optimizer is not None and ckpt.get("optimizer_state_dict") is not None:
+        optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+    if famo is not None and ckpt.get("famo_state_dict") is not None:
+        famo.load_state_dict(ckpt["famo_state_dict"])
+    rs = ckpt.get("rng_state") or {}
+    if rng is not None and "py" in rs:
+        rng.setstate(rs["py"])
+    if "np" in rs:
+        np.random.set_state(rs["np"])
+    if "torch_cpu" in rs:
+        torch.set_rng_state(rs["torch_cpu"])
+    if torch.cuda.is_available() and "torch_cuda" in rs:
+        torch.cuda.set_rng_state_all(rs["torch_cuda"])
+    return int(ckpt.get("step", 0)), list(ckpt.get("val_history") or []), ckpt.get("run_id")
+
+
+def _detect_backend() -> str:
+    if Path("/volume").is_dir() and os.environ.get("MODAL_TASK_ID"):
+        return "modal"
+    if os.environ.get("COLAB_RELEASE_TAG") or os.environ.get("COLAB_GPU"):
+        return "colab"
+    if os.environ.get("RUNPLZ_OUT"):
+        return "runplz_other"
+    return "local"
+
+
+_USE_MODAL_VOLUME_MOUNT = os.environ.get("PRESTO_MOUNT_VOLUME", "").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+) or ("modal" in sys.argv[:3] and "colab" not in sys.argv[:3])
+_VOLUMES = {"/volume": VOLUME_NAME} if _USE_MODAL_VOLUME_MOUNT else None
+
+
+@app.function(
+    image=image,
+    gpu=REQUESTED_GPU,
+    min_cpu=8,
+    min_memory=12,
+    timeout=36000,
+    env=_BASE_ENV,
+    volumes=_VOLUMES,
+    preconditions={"gpu_count": 1, "gpu_memory_gb": _MIN_VRAM_GB, "disk_free_gb": 25},
+)
+def run_presto_v6(
+    run_name: str = "V6_unified_6mod",
+    size_preset: str = "M_5.3M",
+    steps: int = 3000,
+    batch_size: int = 128,
+    lr: float = 3e-4,
+    warmup_steps: int = 200,
+    eval_every_steps: int = 500,
+    seed: int = 42,
+    d_model: int = 0,
+    n_layers: int = 0,
+    n_heads: int = 0,
+    d_ff: int = 0,
+    pocket_rank: int = 0,
+    pocket_hidden: int = 0,
+    local_data_dir: str = "",
+    sync_volume: bool = True,
+    resume_from: str = "",
+    warm_start_from: str = "",
+    use_thymic_tolerance: bool = False,
+    arch_variant: str = "v5_biophys_fixed",
+    pool_cap_mode: str = "auto",
+    allele_swap_weight: float = 0.06,
+    allele_swap_temperature: float = 0.50,
+    allele_swap_margin: float = 1.5,
+) -> dict[str, Any]:
+    from collections import Counter
+
+    import numpy as np
+    import pyarrow.parquet as pq
+    import torch
+
+    from presto.data.curate_tcell_context import curate_tcell_observation
+    from presto.data.ectodomain import ensure_4domain_mhc
+    from presto.data.modular import MHCInput, Observation
+    from presto.data.modular_sources import (
+        PARQUET_MHC_CATALOG_KEY,
+        _inflate_parquet_row,
+        _loads_json,
+        read_observations_parquet,
+    )
+    from presto.models.presto_v6 import PrestoV6, PrestoV6Config
+    from presto.training.allele_swap import AlleleSwapPool
+    from presto.training.apc_contrasts import QUANT_CONTRAST_KEY
+    from presto.training.causal_negatives import (
+        CausalCrossEndpointNegativeGenerator,
+        CausalNegativeConfig,
+    )
+    from presto.training.famo import FAMOBalancer
+    from presto.training.modular_controls import EMA
+    from presto.training.on_the_fly_decoys import OnTheFlyElutionDecoySampler
+    from presto.training.synthetic_negatives import SyntheticNegativeLayerer
+    from presto.training.train_v6 import (
+        build_v6_param_groups,
+        is_unit_suspect_stability_row,
+        train_step_v6,
+    )
+
+    if resume_from and warm_start_from:
+        raise ValueError("Pass at most one of resume_from (full continuation) or warm_start_from")
+
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    rng = random.Random(seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"
+    vram_gb = (
+        torch.cuda.get_device_properties(0).total_memory / (1024**3)
+        if torch.cuda.is_available()
+        else 0.0
+    )
+    backend = _detect_backend()
+    arch_dims = resolve_v6_model_config(
+        size_preset,
+        d_model=d_model,
+        n_layers=n_layers,
+        n_heads=n_heads,
+        d_ff=d_ff,
+        pocket_rank=pocket_rank,
+        pocket_hidden=pocket_hidden,
+    )
+    run_id = resolve_run_identity(
+        run_name,
+        size_preset,
+        arch_dims,
+        seed,
+        warm_start_from=warm_start_from,
+        extra_config={
+            "arch_variant": str(arch_variant),
+            "pool_cap_mode": str(pool_cap_mode),
+            "steps": int(steps),
+            "batch_size": int(batch_size),
+            "lr": float(lr),
+            "warmup_steps": int(warmup_steps),
+            "use_thymic_tolerance": bool(use_thymic_tolerance),
+            "corpus_mode": CORPUS_MODE,
+            "allele_swap_weight": float(allele_swap_weight),
+            "allele_swap_temperature": float(allele_swap_temperature),
+            "allele_swap_margin": float(allele_swap_margin),
+        },
+    )
+    print(
+        f"[v6] Starting run_id={run_id} arch={arch_variant} backend={backend} "
+        f"corpus_mode={CORPUS_MODE} preset={size_preset} dims={arch_dims} steps={steps} "
+        f"bs={batch_size} lr={lr} requested_gpu={REQUESTED_GPU} observed_gpu={gpu_name} "
+        f"({vram_gb:.2f} GB)",
+        flush=True,
+    )
+
+    mounted_vol = Path("/volume")
+    local_root = Path(local_data_dir) if local_data_dir else None
+    vol: Any | None = None
+
+    def _get_modal_volume() -> Any | None:
+        nonlocal vol
+        if vol is not None:
+            return vol
+        try:
+            import modal
+
+            vol = modal.Volume.from_name(VOLUME_NAME)
+            return vol
+        except Exception as exc:
+            print(f"[v6] Modal volume unavailable ({exc}); staying local-only.", flush=True)
+            return None
+
+    stage = Path("/tmp/presto_v6_stage")
+    stage.mkdir(parents=True, exist_ok=True)
+    out_root = Path(os.environ.get("RUNPLZ_OUT", "/tmp/presto_v6_out"))
+    out_dir = out_root / run_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+    vol_out_prefix = f"{EXP_NAME}/{run_id}"
+
+    # Prevent unrelated writes from silently overwriting a different run_id (#212)
+    existing_summary = out_dir / "summary.json"
+    if existing_summary.is_file() and not resume_from:
+        prev = json.loads(existing_summary.read_text(encoding="utf-8"))
+        if prev.get("run_id") and prev.get("run_id") != run_id:
+            raise FileExistsError(
+                f"Refusing to overwrite output directory {out_dir} owned by {prev.get('run_id')!r}"
+            )
+
+    def _fetch(rel: str, dst_rel: str | None = None, *, force_refresh: bool = False) -> Path:
+        return fetch_volume_file_safe(
+            _get_modal_volume(),
+            VOLUME_NAME,
+            rel,
+            stage,
+            local_root=local_root,
+            mounted_vol=mounted_vol,
+            dst_rel=dst_rel,
+            force_refresh=force_refresh,
+        )
+
+    def _sync(files: list[Path]) -> None:
+        if not sync_volume:
+            return
+        valid = [p for p in files if p.is_file() and p.stat().st_size > 0]
+        if not valid:
+            return
+        v = _get_modal_volume()
+        if v is None:
+            return
+        try:
+            with v.batch_upload(force=True) as batch:
+                for p in valid:
+                    batch.put_file(str(p), f"{vol_out_prefix}/{p.name}")
+        except Exception as exc:
+            print(f"[v6] Warning: volume sync failed ({exc}); local outputs intact.", flush=True)
+
+    t0 = time.monotonic()
+    stage_jobs = [
+        ("proteome", f"{CORPUS_VOL_DIR}/host_protein_sequences.parquet", None),
+        ("excl", f"{CORPUS_VOL_DIR}/excluded_ms_and_protected_il_keys.txt.gz", None),
+        (
+            "bind1",
+            f"{KONFIXED_VOL_DIR}/binding_and_stability_cls1.parquet",
+            f"{CORPUS_VOL_DIR}/bind1.parquet",
+        ),
+        (
+            "bind2",
+            f"{KONFIXED_VOL_DIR}/binding_and_stability_cls2.parquet",
+            f"{CORPUS_VOL_DIR}/bind2.parquet",
+        ),
+        ("elut1", f"{CORPUS_VOL_DIR}/elution_ms_positives_cls1.parquet", None),
+        ("elut2", f"{CORPUS_VOL_DIR}/elution_ms_positives_cls2.parquet", None),
+        ("tc1", f"{CORPUS_VOL_DIR}/tcell_and_tcr_cls1.parquet", None),
+        ("tc2", f"{CORPUS_VOL_DIR}/tcell_and_tcr_cls2.parquet", None),
+        ("bulk", f"{QUANT_APC_V2_VOL_DIR}/bulk_proteomics_4enzyme_v1.parquet", None),
+        ("quant_apc", f"{QUANT_APC_V2_VOL_DIR}/quantitative_apc_contrasts_v2.parquet", None),
+        ("mech_proc", f"{QUANT_APC_V2_VOL_DIR}/mechanistic_processing_v1.parquet", None),
+        ("q1_cleave", f"{WAVE9B_VOL_DIR}/wave9b_q1_direct_cleavage_v1.parquet", None),
+        ("allele_cat", f"{PPV_EXP_NAME}/inputs/allele_catalog.json", None),
+        ("ppv_suite", f"{PPV_EXP_NAME}/inputs/part_b_proteome_decoy_suite.json.gz", None),
+        ("aff_val", f"{VAL_PARQUET_VOL_DIR}/affinity-validation.parquet", None),
+        ("hl_val", f"{VAL_PARQUET_VOL_DIR}/purified-half_life-validation.parquet", None),
+        ("tc_val", f"{VAL_PARQUET_VOL_DIR}/tcell-val.parquet", None),
+    ]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        fetched = list(pool.map(lambda x: (x[0], _fetch(x[1], x[2])), stage_jobs))
+    paths = dict(fetched)
+    try:
+        paths["xsp_val"] = _fetch(f"{WAVE9B_VOL_DIR}/wave9b_cross_species_val_v2.parquet", None)
+    except Exception:  # noqa: BLE001
+        paths["xsp_val"] = _fetch(f"{WAVE9B_VOL_DIR}/wave9b_cross_species_val_v1.parquet", None)
+    print(f"[v6] Staged all shards & val suites in {time.monotonic() - t0:.1f}s", flush=True)
+
+    # Validate Part B schema upfront before wasting GPU time (#203)
+    allele_cat = json.loads(paths["allele_cat"].read_text(encoding="utf-8"))
+    with gzip.open(paths["ppv_suite"], "rt", encoding="utf-8") as fh:
+        ppv_suite = json.load(fh)
+    part_b_check = validate_part_b_suite(ppv_suite, allele_cat, include_999=True)
+    print(f"[v6] Verified Part B suite: {part_b_check}", flush=True)
+
+    # Load stratified training pools with explicit loaded/skipped/stalk-coverage telemetry (#213)
+    # Enrich unique MHC entries ONCE per shard with 4-domain stalks + species metadata.
+    pool_stats: dict[str, dict[str, Any]] = {}
+    _mhc_4d_cache: dict[tuple[Any, ...], MHCInput] = {}
+
+    def _enrich_mhc_4d(m: MHCInput) -> MHCInput:
+        if m.stalk1 and m.stalk2:
+            return m
+        prov_al = (
+            m.provenance.get("allele")
+            or m.provenance.get("resolved_allele")
+            or m.provenance.get("mhc_allele")
+        )
+        ckey = (m.groove1, m.groove2, m.mhc_class, m.species1, str(prov_al or ""))
+        hit = _mhc_4d_cache.get(ckey)
+        if hit is None:
+            hit = ensure_4domain_mhc(m)
+            _mhc_4d_cache[ckey] = hit
+        return hit
+
+    def _load_pool(
+        pool_key: str, path: Path, max_rows: int | None = None, curate_tc: bool = False
+    ) -> list[Observation]:
+        pf = pq.ParquetFile(path)
+        schema_meta = {**(pf.metadata.metadata or {}), **(pf.schema_arrow.metadata or {})}
+        mhc_cat = (
+            _loads_json(schema_meta[PARQUET_MHC_CATALOG_KEY])["mhc"]
+            if PARQUET_MHC_CATALOG_KEY in schema_meta
+            else None
+        )
+        if mhc_cat is not None:
+            mhc_cat = [asdict(_enrich_mhc_4d(MHCInput(**entry))) for entry in mhc_cat]
+        tbl = pf.read(columns=["row_json"])
+        raw_col = tbl["row_json"]
+        n_tot = len(raw_col)
+        idxs = (
+            sorted(rng.sample(range(n_tot), max_rows))
+            if (max_rows is not None and n_tot > max_rows)
+            else range(n_tot)
+        )
+        rows: list[Observation] = []
+        skipped_split = 0
+        skipped_short = 0
+        ep_counts: Counter[str] = Counter()
+        mhc_rows = 0
+        stalk_rows = 0
+        for idx in idxs:
+            raw_s = raw_col[idx].as_py()
+            d = _inflate_parquet_row(_loads_json(raw_s), mhc_cat)
+            obs = Observation.from_dict(d)
+            if obs.split != "train":
+                skipped_split += 1
+                continue
+            if len(obs.peptide) < 5:
+                skipped_short += 1
+                continue
+            if mhc_cat is None and obs.mhc:
+                obs = replace(obs, mhc=tuple(_enrich_mhc_4d(m) for m in obs.mhc))
+            final_obs = curate_tcell_observation(obs) if curate_tc else obs
+            rows.append(final_obs)
+            ep_counts[final_obs.endpoint] += 1
+            if final_obs.mhc:
+                mhc_rows += 1
+                if any(m.stalk1 is not None or m.stalk2 is not None for m in final_obs.mhc):
+                    stalk_rows += 1
+        pool_stats[pool_key] = {
+            "total_in_shard": n_tot,
+            "sampled": len(idxs),
+            "loaded_train": len(rows),
+            "skipped_non_train": skipped_split,
+            "skipped_len_lt5": skipped_short,
+            "endpoints": dict(ep_counts),
+            "mhc_rows": mhc_rows,
+            "rows_with_4domain_stalks": stalk_rows,
+        }
+        return rows
+
+    t_load = time.monotonic()
+    # RAM-aware pool caps: use full 2.0M elution + all 302k APC contrasts on >=75 GB hosts
+    # (Colab A100 83.5GB / Modal H100) while staying OOM-safe on 53 GB Colab L4 hosts.
+    try:
+        sys_ram_gb = (os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) / (1024**3)
+    except Exception:  # noqa: BLE001
+        sys_ram_gb = 32.0
+    high_ram = (sys_ram_gb >= 75.0) if pool_cap_mode == "auto" else (pool_cap_mode == "full")
+    elut_i = _load_pool("elut_i", paths["elut1"], max_rows=1_200_000 if high_ram else 450_000)
+    elut_ii = _load_pool("elut_ii", paths["elut2"], max_rows=800_000 if high_ram else 350_000)
+    bind_i = _load_pool("bind_i", paths["bind1"])
+    bind_ii = _load_pool("bind_ii", paths["bind2"])
+    tcell_i = _load_pool("tcell_i", paths["tc1"], curate_tc=True)
+    tcell_ii = _load_pool("tcell_ii", paths["tc2"], curate_tc=True)
+    bulk_rows = _load_pool("bulk", paths["bulk"], max_rows=120_000)
+    quant_apc_rows = _load_pool(
+        "quant_apc", paths["quant_apc"], max_rows=None if high_ram else 200_000
+    )
+    mech_proc_rows = _load_pool("mech_proc", paths["mech_proc"])
+    apc_contrast_pool = quant_apc_rows + mech_proc_rows
+    q1_all = read_observations_parquet(paths["q1_cleave"])
+    q1_proc_train = [r for r in q1_all if r.split == "train" and len(r.peptide) >= 5]
+    q1_proc_val = [r for r in q1_all if r.split == "validation" and len(r.peptide) >= 5]
+    xsp_val_rows = read_observations_parquet(paths["xsp_val"])
+
+    stab_all = [
+        r for r in (bind_i + bind_ii) if r.endpoint in ("half_life", "koff", "kon", "tm", "td50")
+    ]
+    stab_rows = [r for r in stab_all if not is_unit_suspect_stability_row(r)]
+    n_stab_quarantined = len(stab_all) - len(stab_rows)
+    aff_quant_i = [
+        r for r in bind_i if r.endpoint in ("ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50")
+    ]
+    aff_qual_i = [r for r in bind_i if r.endpoint == "qualitative_binding"]
+    aff_quant_ii = [
+        r for r in bind_ii if r.endpoint in ("ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50")
+    ]
+    aff_qual_ii = [r for r in bind_ii if r.endpoint == "qualitative_binding"]
+
+    # Stratify every output sub-family so EVERY minibatch supervises all heads cleanly
+    def _group_buckets(rows_in: list[Observation], key_fn: Any) -> list[list[Observation]]:
+        by_k: dict[Any, list[Observation]] = {}
+        for r in rows_in:
+            by_k.setdefault(key_fn(r), []).append(r)
+        return [v for v in by_k.values() if v]
+
+    def _sample_stratified(buckets: list[list[Observation]], n_req: int) -> list[Observation]:
+        if not buckets or n_req <= 0:
+            return []
+        out: list[Observation] = []
+        order = list(range(len(buckets)))
+        rng.shuffle(order)
+        base = max(1, n_req // len(buckets))
+        for bi in order:
+            b = buckets[bi]
+            take = min(base, len(b), n_req - len(out))
+            if take > 0:
+                out.extend(rng.sample(b, take))
+            if len(out) >= n_req:
+                break
+        if len(out) < n_req:
+            for bi in order:
+                b = buckets[bi]
+                need = n_req - len(out)
+                if need <= 0:
+                    break
+                out.append(b[rng.randrange(len(b))])
+        return out[:n_req]
+
+    stab_buckets = _group_buckets(
+        stab_rows,
+        lambda r: (
+            (r.mhc[0].class_override or r.mhc[0].mhc_class) if r.mhc else "U",
+            r.endpoint,
+            r.assay_method.detector if r.assay_method else "unknown",
+        ),
+    )
+    tc_i_buckets = _group_buckets(
+        tcell_i,
+        lambda r: r.tcell_track.family if r.tcell_track is not None else "soluble_factor_release",
+    )
+    tc_ii_buckets = _group_buckets(
+        tcell_ii,
+        lambda r: r.tcell_track.family if r.tcell_track is not None else "soluble_factor_release",
+    )
+    q1_buckets = _group_buckets(
+        q1_proc_train,
+        lambda r: (r.source, str(r.context.enzyme or "none").lower()),
+    )
+    apc_buckets = _group_buckets(
+        apc_contrast_pool,
+        lambda r: str(
+            ((r.provenance or {}).get(QUANT_CONTRAST_KEY) or {}).get("dataset_id") or r.source
+        ),
+    )
+    print(
+        f"[v6] Loaded pools in {time.monotonic() - t_load:.1f}s (sys_ram={sys_ram_gb:.1f}GB): "
+        f"elut_I={len(elut_i):,} elut_II={len(elut_ii):,} "
+        f"affQ_I={len(aff_quant_i):,} affQual_I={len(aff_qual_i):,} "
+        f"affQ_II={len(aff_quant_ii):,} affQual_II={len(aff_qual_ii):,} "
+        f"stab_clean={len(stab_rows):,} ({len(stab_buckets)} strata, "
+        f"quarantined_1014192_194={n_stab_quarantined:,}) "
+        f"tc_I={len(tcell_i):,} ({len(tc_i_buckets)} fams) "
+        f"tc_II={len(tcell_ii):,} ({len(tc_ii_buckets)} fams) "
+        f"bulk={len(bulk_rows):,} apc_contrasts={len(apc_contrast_pool):,} "
+        f"({len(apc_buckets)} studies) "
+        f"q1_proc={len(q1_proc_train):,}/{len(q1_proc_val):,} xsp_val={len(xsp_val_rows):,}",
+        flush=True,
+    )
+
+    xsp_cohort_meta: dict[str, dict[str, Any]] = {}
+    for xr in xsp_val_rows:
+        xp = xr.provenance or {}
+        cname = str(xp.get("cohort") or xr.source)
+        if cname not in xsp_cohort_meta:
+            xsp_cohort_meta[cname] = {
+                "species": xp.get("species"),
+                "decoy_proteome_id": xp.get("decoy_proteome_id"),
+                "holdout_type": xp.get("holdout_type") or "unseen_peptide",
+                "train_mhc_groove_overlap_rows": xp.get("train_mhc_groove_overlap_rows"),
+            }
+
+    corpus_manifest = {
+        "run_id": run_id,
+        "corpus_mode": CORPUS_MODE,
+        "exact_microbatch_parity": True,
+        "stability_quarantine_enabled": True,
+        "stability_clean_rows": len(stab_rows),
+        "stability_quarantined_1014192_194": n_stab_quarantined,
+        "staged_pools": pool_stats,
+        "wave9_adapters_status": {
+            "quantitative_apc_contrasts_v2": (
+                f"staged_and_supervised ({len(quant_apc_rows):,} rows)"
+            ),
+            "mechanistic_processing_v1": f"staged_and_supervised ({len(mech_proc_rows):,} rows)",
+            "bulk_proteomics_4enzyme_v1": f"staged_and_supervised ({len(bulk_rows):,} rows)",
+            "wave9b_q1_direct_cleavage_v1": (
+                f"staged_and_supervised (train={len(q1_proc_train):,}, val={len(q1_proc_val):,})"
+            ),
+            "wave9b_cross_species_val": (
+                f"evaluated ({paths['xsp_val'].name}, {len(xsp_val_rows):,} rows)"
+            ),
+            "proteometools_ms1": "pending_upstream_staging",
+        },
+        "holdout_coverage": {
+            "part_b_proteome_decoy_ppv": "evaluated (Pres + Pure-Physics + MS_Obs + per-allele)",
+            "affinity_validation_isolated": "evaluated",
+            "purified_half_life_clean74": "evaluated",
+            "tcell_validation_isolated": "evaluated (4 distinct assay-family heads)",
+            "mechanistic_ko_and_cys_audit": "evaluated",
+            "out_of_protein_holdout": "evaluated (Q1 direct proteasome/TAP cleavage)",
+            "cross_species_holdout": xsp_cohort_meta,
+            "out_of_lab_holdout": "not_implemented",
+        },
+    }
+
+    # ONE shared class-agnostic 5..40 OTF decoy sampler with 70% parent-length matching
+    # + gentle same-length online hard-negative mining (k_hard: 0 -> 2 after 20% warmup)
+    otf = OnTheFlyElutionDecoySampler(
+        proteome_parquet=paths["proteome"],
+        excluded_il_keys_path=paths["excl"],
+        k_uniform=10,
+        k_same_protein=2,
+        unified_lengths=tuple(range(5, 41)),
+        unified_parent_length_fraction=0.55,
+        hard_pool_size=24,
+        k_hard=0,
+        k_uniform_final=6,
+        k_hard_final=2,
+        curriculum_start_frac=0.20,
+        hard_negative_weight=0.75,
+        decoy_loss_weight=0.85,
+        decoy_weight_schedule="cosine_decay",
+        decoy_min_weight=0.50,
+        apply_to_all_elution_positives=True,
+    )
+
+    # Smart biologically grounded negatives (cosine-decayed ratios, zero train-pos conflict):
+    # 1. Causal cross-endpoint biophysical negatives (IC50>=20k nM or HL<=5min -> elut=0, tc=0)
+    causal_neg_gen = CausalCrossEndpointNegativeGenerator(
+        train_rows=elut_i + elut_ii + tcell_i + tcell_ii,
+        config=CausalNegativeConfig(
+            enable_quant_nonbinder=True,
+            quant_min_nm=20000.0,
+            quant_elution_weight=0.25,
+            quant_tcell_weight=0.20,
+            enable_qual_nonbinder=False,
+            enable_unstable_half_life=True,
+            unstable_max_min=5.0,
+            unstable_elution_weight=0.15,
+            unstable_tcell_weight=0.15,
+            emit_elution=True,
+            emit_tcell=True,
+            max_emitted_per_step=48,
+            schedule="cosine_decay",
+            min_weight_scale=0.20,
+        ),
+        excluded_il_keys=otf.excluded_il_keys,
+    )
+    # 2. Pocket-scrambled + AA-matched binding negatives + cross-class MHC swaps
+    #    (supported_interventions=() keeps KO supervision 100% real Hitlist!)
+    synth_layerer = SyntheticNegativeLayerer(
+        train_rows=aff_quant_i[:20_000]
+        + aff_quant_ii[:20_000]
+        + elut_i[:20_000]
+        + elut_ii[:20_000],
+        supported_interventions=(),
+        avg_fraction=0.10,
+        schedule="cosine_decay",
+        include_tier2_ko=False,
+        include_invariance=False,
+        seed=seed,
+    )
+    # 3. Cross-allele MS-eluted binding InfoNCE pool (pure Q0 pocket specificity, Cls I & II)
+    allele_swap_pool = AlleleSwapPool(max_buffer_per_class=1024)
+    allele_swap_pool.observe_batch(
+        rng.sample(elut_i, min(512, len(elut_i))) + rng.sample(elut_ii, min(512, len(elut_ii)))
+    )
+
+    aff_val = read_observations_parquet(paths["aff_val"])
+    hl_val = read_observations_parquet(paths["hl_val"])
+    tc_val = [curate_tcell_observation(r) for r in read_observations_parquet(paths["tc_val"])]
+
+    v6_cfg = PrestoV6Config(
+        d_model=arch_dims["d_model"],
+        n_layers=arch_dims["n_layers"],
+        n_heads=arch_dims["n_heads"],
+        d_ff=arch_dims["d_ff"],
+        arch_variant=str(arch_variant),
+        pocket_rank=arch_dims["pocket_rank"],
+        pocket_hidden=arch_dims["pocket_hidden"],
+        use_thymic_tolerance=bool(use_thymic_tolerance),
+    )
+    thym_idx = None
+    if use_thymic_tolerance:
+        from presto.models.thymic_tolerance import HumanThymicIndex
+
+        thym_p = _fetch("reference/human_thymic_index_v1.npz")
+        os.environ["PRESTO_THYMIC_INDEX_PATH"] = str(thym_p)
+        thym_idx = HumanThymicIndex.load(thym_p)
+        print(
+            f"[v6] Loaded HumanThymicIndex ({thym_idx.num_proteins:,} proteins) from {thym_p}",
+            flush=True,
+        )
+    model = PrestoV6(v6_cfg, thymic_index=thym_idx).to(device)
+    n_params = sum(p.numel() for p in model.parameters())
+    opt = torch.optim.AdamW(build_v6_param_groups(model, lr=lr, weight_decay=1e-2))
+    ema = EMA(model, decay=0.995)
+    famo = FAMOBalancer(
+        prior_weights={"elution": 0.44, "affinity": 0.28, "stability": 0.16, "tcell": 0.12},
+        lr=0.10,
+        gamma=0.005,
+        min_weight=0.12,
+        max_weight=0.58,
+    )
+
+    start_step = 0
+    val_hist: list[dict[str, Any]] = []
+    if resume_from:
+        ckpt_file = (
+            Path(resume_from)
+            if Path(resume_from).is_file()
+            else _fetch(resume_from, force_refresh=True)
+        )
+        start_step, val_hist, prev_rid = restore_v6_checkpoint(
+            ckpt_file, model=model, optimizer=opt, famo=famo, rng=rng, device=device, ema=ema
+        )
+        print(
+            f"[v6] Full continuation resume from {resume_from} (prev_run_id={prev_rid}) "
+            f"at step={start_step} (restored {len(val_hist)} val checkpoints)",
+            flush=True,
+        )
+    elif warm_start_from:
+        ckpt_file = (
+            Path(warm_start_from)
+            if Path(warm_start_from).is_file()
+            else _fetch(warm_start_from, force_refresh=True)
+        )
+        _, _, prev_rid = restore_v6_checkpoint(
+            ckpt_file,
+            model=model,
+            optimizer=None,
+            famo=None,
+            rng=None,
+            device=device,
+            weights_only_warm_start=True,
+        )
+        print(
+            f"[v6] Weights-only warm start from {warm_start_from} (source_run_id={prev_rid}) "
+            f"under fresh run_id={run_id}",
+            flush=True,
+        )
+
+    print(
+        f"[v6] Built PrestoV6 preset={size_preset} "
+        f"({n_params:,} params across 6 zero-sidecar modules)",
+        flush=True,
+    )
+
+    width_scale = (256.0 / float(max(128, v6_cfg.d_model))) ** 1.5
+    base_cap = 1024 if vram_gb >= 70.0 else (768 if vram_gb >= 35.0 else 512)
+    micro_cap = max(64, int(round(base_cap * width_scale / 32.0)) * 32)
+    telem_path = out_dir / "telemetry.jsonl"
+    val_path = out_dir / "val_trajectory.jsonl"
+
+    # Preserve restored val_history in val_trajectory.jsonl if resuming into a fresh local dir
+    if val_hist and not val_path.is_file():
+        with val_path.open("w", encoding="utf-8") as fh:
+            for prev_rec in val_hist:
+                fh.write(json.dumps(prev_rec) + "\n")
+
+    t_train = time.monotonic()
+    for step in range(start_step + 1, steps + 1):
+        if step <= warmup_steps:
+            cur_lr = lr * float(step) / float(max(1, warmup_steps))
+        else:
+            prog = float(step - warmup_steps) / float(max(1, steps - warmup_steps))
+            cur_lr = lr * (0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog)))
+        for pg in opt.param_groups:
+            pg["lr"] = cur_lr * float(pg.get("lr_mult", 1.0))
+
+        n_elut_i = max(1, int(round(batch_size * 0.22)))
+        n_elut_ii = max(1, int(round(batch_size * 0.20)))
+        # Balanced 75% quantitative / 25% qualitative split for BOTH Class I and Class II
+        # (prevents 462k Class II yeast-display qualitative rows from drowning 63k quant IC50 II)
+        n_aff_qi = max(1, int(round(batch_size * 0.12)))
+        n_aff_li = max(1, int(round(batch_size * 0.04)))
+        n_aff_qii = max(1, int(round(batch_size * 0.11)))
+        n_aff_lii = max(1, int(round(batch_size * 0.03)))
+        n_stab = max(1, int(round(batch_size * 0.08)))
+        n_tc_i = max(1, int(round(batch_size * 0.07)))
+        n_tc_ii = max(1, int(round(batch_size * 0.07)))
+        n_proc = max(1, int(round(batch_size * 0.04))) if q1_proc_train else 0
+        n_bulk = max(
+            1,
+            batch_size
+            - n_elut_i
+            - n_elut_ii
+            - n_aff_qi
+            - n_aff_li
+            - n_aff_qii
+            - n_aff_lii
+            - n_stab
+            - n_tc_i
+            - n_tc_ii
+            - n_proc,
+        )
+        raw_batch = (
+            rng.sample(elut_i, min(n_elut_i, len(elut_i)))
+            + rng.sample(elut_ii, min(n_elut_ii, len(elut_ii)))
+            + rng.sample(aff_quant_i, min(n_aff_qi, len(aff_quant_i)))
+            + rng.sample(aff_qual_i, min(n_aff_li, len(aff_qual_i)))
+            + rng.sample(aff_quant_ii, min(n_aff_qii, len(aff_quant_ii)))
+            + rng.sample(aff_qual_ii, min(n_aff_lii, len(aff_qual_ii)))
+            + _sample_stratified(stab_buckets, n_stab)
+            + _sample_stratified(tc_i_buckets, n_tc_i)
+            + _sample_stratified(tc_ii_buckets, n_tc_ii)
+            + (_sample_stratified(q1_buckets, n_proc) if n_proc > 0 else [])
+            + rng.sample(bulk_rows, min(n_bulk, len(bulk_rows)))
+        )
+        # Smart cross-allele MS binding InfoNCE groups (pure Q0 pocket specificity)
+        as_groups = allele_swap_pool.sample_groups(
+            raw_batch, rng, anchors_per_class=16, negatives_per_anchor=16
+        )
+        # Smart biologically grounded negatives: OTF proteome + causal cross-endpoint +
+        # pocket-scrambled binding & cross-class swaps (all cosine-decayed!)
+        synth_aug, _ = synth_layerer.augment_batch(raw_batch, step=step, total_steps=steps, rng=rng)
+        synth_only = [r for r in synth_aug[len(raw_batch) :] if len(r.peptide) >= 5]
+        batch = otf.augment_batch(raw_batch, rng, step=step, total_steps=steps)
+        batch, _ = causal_neg_gen.augment_batch(batch, step=step, total_steps=steps)
+        batch.extend(synth_only)
+        _, eff_k_hard = otf.effective_counts(step=step, total_steps=steps)
+        if eff_k_hard > 0:
+            hard_groups = otf.sample_hard_candidates(raw_batch, rng, step=step, total_steps=steps)
+            if hard_groups:
+                hard_decoys, _ = otf.select_hard_decoys(
+                    model,
+                    hard_groups,
+                    amp_bfloat16=torch.cuda.is_available(),
+                    chunk_size=micro_cap,
+                    k_hard_override=eff_k_hard,
+                )
+                batch.extend(hard_decoys)
+
+        apc_batch = _sample_stratified(apc_buckets, 32) if apc_buckets else []
+
+        focal_g = 0.0 if step < int(0.30 * steps) else 1.5
+        t_s = time.monotonic()
+        metrics = train_step_v6(
+            model,
+            opt,
+            batch,
+            neg_focal_gamma=focal_g,
+            elution_listwise_weight=0.25,
+            quant_pairwise_weight=0.35,
+            docking_loss_weight=0.25,
+            tcell_rank_weight=0.15,
+            pres_residual_l2_weight=(0.02 if arch_variant == "v5_biophys_fixed" else 0.0),
+            ms_response_elution_l2_weight=0.02,
+            apc_contrast_rows=apc_batch,
+            apc_contrast_weight=0.30,
+            allele_swap_groups=as_groups,
+            allele_swap_weight=allele_swap_weight,
+            allele_swap_temperature=allele_swap_temperature,
+            allele_swap_margin=allele_swap_margin,
+            micro_batch_max_rows=micro_cap,
+            use_bf16=torch.cuda.is_available(),
+            famo_balancer=famo,
+        )
+        ema.update(model)
+        dt_s = time.monotonic() - t_s
+
+        if step == 1 or step % 25 == 0 or step == steps:
+            vram_pk = (
+                torch.cuda.max_memory_allocated() / (1024**3) if torch.cuda.is_available() else 0.0
+            )
+            if torch.cuda.is_available():
+                torch.cuda.reset_peak_memory_stats()
+            t_rec = {
+                "run_id": run_id,
+                "step": step,
+                "lr": round(cur_lr, 7),
+                "s_per_step": round(dt_s, 2),
+                "batch_rows": len(batch),
+                "vram_gb": round(vram_pk, 2),
+                **{k: round(v, 4) for k, v in metrics.items()},
+            }
+            with telem_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(t_rec) + "\n")
+            if step in (1, 10, 25) or step % 100 == 0 or step == steps:
+                print(
+                    f"[v6] step={step:4d}/{steps} loss={metrics['loss_total']:.4f} "
+                    f"elut={metrics.get('loss_elution', 0.0):.4f} "
+                    f"aff={metrics.get('loss_affinity', 0.0):.4f} "
+                    f"stab={metrics.get('loss_stability', 0.0):.4f} "
+                    f"tc={metrics.get('loss_tcell', 0.0):.4f} "
+                    f"dock={metrics.get('loss_docking', 0.0):.4f} "
+                    f"s/step={dt_s:.2f} rows={len(batch)} vram={vram_pk:.1f}GB",
+                    flush=True,
+                )
+
+        if step % eval_every_steps == 0 or step == steps:
+            with ema.swap(model):
+                v_rec = evaluate_v6_suites(
+                    model,
+                    aff_val=aff_val,
+                    hl_val=hl_val,
+                    tc_val=tc_val,
+                    ppv_suite=ppv_suite,
+                    allele_cat=allele_cat,
+                    step_num=step,
+                    include_999=(step % 2000 == 0 or step == steps),
+                    q1_proc_val=q1_proc_val,
+                    cross_species_val=xsp_val_rows,
+                    val_history=val_hist,
+                    corpus_manifest=corpus_manifest,
+                )
+            v_rec["eval_ema"] = True
+            v_rec["run_id"] = run_id
+            v_rec["run_name"] = run_name
+            v_rec["arch_variant"] = arch_variant
+            v_rec["seed"] = seed
+            v_rec["size_preset"] = size_preset
+            v_rec["params"] = n_params
+            v_rec["backend"] = backend
+            v_rec["observed_gpu"] = gpu_name
+            val_hist.append(v_rec)
+            with val_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(v_rec) + "\n")
+            ckpt_p = out_dir / "last.pt"
+            save_v6_checkpoint(
+                ckpt_p,
+                step=step,
+                run_id=run_id,
+                run_name=run_name,
+                size_preset=size_preset,
+                model_config=asdict(v6_cfg),
+                model=model,
+                optimizer=opt,
+                famo=famo,
+                rng=rng,
+                val_history=val_hist,
+                ema=ema,
+            )
+            _sync([telem_path, val_path, ckpt_p])
+
+    summary = {
+        "run_id": run_id,
+        "run_name": run_name,
+        "arch_variant": arch_variant,
+        "corpus_manifest": corpus_manifest,
+        "backend": backend,
+        "requested_gpu": REQUESTED_GPU,
+        "observed_gpu": gpu_name,
+        "vram_gb": round(vram_gb, 2),
+        "size_preset": size_preset,
+        "model_config": arch_dims,
+        "params": n_params,
+        "steps": steps,
+        "batch_size": batch_size,
+        "lr": lr,
+        "seed": seed,
+        "micro_cap": micro_cap,
+        "elapsed_sec": round(time.monotonic() - t_train, 1),
+        "final_val": val_hist[-1] if val_hist else None,
+        "val_history": val_hist,
+    }
+    sum_p = out_dir / "summary.json"
+    sum_p.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    _sync([telem_path, val_path, sum_p, out_dir / "last.pt"])
+    return summary
+
+
+@app.local_entrypoint()
+def main(
+    run_name: str = "V6_unified_6mod",
+    size_preset: str = "M_5.3M",
+    steps: int = 3000,
+    batch_size: int = 128,
+    lr: float = 3e-4,
+    warmup_steps: int = 200,
+    eval_every_steps: int = 500,
+    seed: int = 42,
+    d_model: int = 0,
+    n_layers: int = 0,
+    n_heads: int = 0,
+    d_ff: int = 0,
+    pocket_rank: int = 0,
+    pocket_hidden: int = 0,
+    local_data_dir: str = "",
+    sync_volume: bool = True,
+    resume_from: str = "",
+    warm_start_from: str = "",
+    use_thymic_tolerance: bool = False,
+    arch_variant: str = "v5_biophys_fixed",
+    pool_cap_mode: str = "auto",
+    allele_swap_weight: float = 0.06,
+    allele_swap_temperature: float = 0.50,
+    allele_swap_margin: float = 1.5,
+) -> None:
+    res = run_presto_v6.remote(
+        run_name=run_name,
+        size_preset=size_preset,
+        steps=steps,
+        batch_size=batch_size,
+        lr=lr,
+        warmup_steps=warmup_steps,
+        eval_every_steps=eval_every_steps,
+        seed=seed,
+        d_model=d_model,
+        n_layers=n_layers,
+        n_heads=n_heads,
+        d_ff=d_ff,
+        pocket_rank=pocket_rank,
+        pocket_hidden=pocket_hidden,
+        local_data_dir=local_data_dir,
+        sync_volume=sync_volume,
+        resume_from=resume_from,
+        warm_start_from=warm_start_from,
+        use_thymic_tolerance=use_thymic_tolerance,
+        arch_variant=arch_variant,
+        pool_cap_mode=pool_cap_mode,
+        allele_swap_weight=allele_swap_weight,
+        allele_swap_temperature=allele_swap_temperature,
+        allele_swap_margin=allele_swap_margin,
+    )
+    print(json.dumps(res, indent=2))

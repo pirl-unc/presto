@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+from functools import lru_cache
 import random
 import threading
 from typing import Any, Sequence
@@ -40,6 +41,16 @@ def _valid_peptide(peptide: str, mhc_class: str) -> bool:
 
 def _groove_key(mhc: MHCInput, mhc_class: str) -> tuple[str, str, str]:
     return (mhc_class, mhc.groove1, mhc.groove2)
+
+
+@lru_cache(maxsize=65536)
+def _groove_identity(g1a: str, g2a: str, g1b: str, g2b: str) -> float:
+    """Fast positional sequence identity between two MHC groove pairs in ``[0, 1]``."""
+    s_a = g1a + "|" + g2a
+    s_b = g1b + "|" + g2b
+    n = max(len(s_a), len(s_b), 1)
+    matches = sum(1 for a, b in zip(s_a, s_b) if a == b)
+    return float(matches) / float(n)
 
 
 @dataclass(frozen=True)
@@ -97,8 +108,11 @@ class AlleleSwapPool:
         *,
         anchors_per_class: int = 12,
         negatives_per_anchor: int = 16,
+        match_length: bool = True,
+        max_len_delta: int = 1,
+        max_groove_identity: float = 0.85,
     ) -> list[AlleleSwapGroup]:
-        """Update buffer from batch rows and draw cross-allele contrast groups per class."""
+        """Update buffer from batch rows and draw length- & dissimilarity-matched contrasts."""
         with self._lock:
             batch_anchors = self.observe_batch(rows)
             bufs_snap = {"I": list(self._buffers["I"]), "II": list(self._buffers["II"])}
@@ -136,23 +150,54 @@ class AlleleSwapPool:
 
             for pep_i, mhc_i, gkey_i in anchors:
                 forbidden = known_on_allele.get(gkey_i, set())
-                disjoint_peps = list(
-                    {
-                        b_pep
-                        for b_pep, _, b_gkey in buf
-                        if b_gkey != gkey_i and b_pep != pep_i and b_pep not in forbidden
-                    }
-                )
-                if not disjoint_peps:
+                lp_i = len(pep_i)
+                # Tiered negative selection: prefer exact/near-same length AND groove-dissimilar
+                # alleles (prevents length shortcuts and Class II DRB1 supertype false negatives).
+                tier_exact_dissim: set[str] = set()
+                tier_near_dissim: set[str] = set()
+                tier_near_any: set[str] = set()
+                tier_any: set[str] = set()
+                for b_pep, _, b_gkey in buf:
+                    if b_gkey == gkey_i or b_pep == pep_i or b_pep in forbidden:
+                        continue
+                    dl = abs(len(b_pep) - lp_i)
+                    dissim = (
+                        _groove_identity(gkey_i[1], gkey_i[2], b_gkey[1], b_gkey[2])
+                        < max_groove_identity
+                    )
+                    if match_length:
+                        if dl == 0 and dissim:
+                            tier_exact_dissim.add(b_pep)
+                        elif dl <= max_len_delta and dissim:
+                            tier_near_dissim.add(b_pep)
+                        elif dl <= max_len_delta:
+                            tier_near_any.add(b_pep)
+                        else:
+                            tier_any.add(b_pep)
+                    else:
+                        if dissim:
+                            tier_exact_dissim.add(b_pep)
+                        else:
+                            tier_any.add(b_pep)
+
+                chosen: list[str] = []
+                for tier in (tier_exact_dissim, tier_near_dissim, tier_near_any, tier_any):
+                    if not tier or len(chosen) >= negatives_per_anchor:
+                        continue
+                    pool_t = list(tier - set(chosen))
+                    need = negatives_per_anchor - len(chosen)
+                    if len(pool_t) > need:
+                        chosen.extend(rng.sample(pool_t, need))
+                    else:
+                        chosen.extend(pool_t)
+                if not chosen:
                     continue
-                if len(disjoint_peps) > negatives_per_anchor:
-                    disjoint_peps = rng.sample(disjoint_peps, negatives_per_anchor)
                 groups.append(
                     AlleleSwapGroup(
                         mhc_class=mhc_class,
                         mhc=mhc_i,
                         positive_peptide=pep_i,
-                        negative_peptides=tuple(disjoint_peps),
+                        negative_peptides=tuple(chosen),
                     )
                 )
         return groups

@@ -672,9 +672,13 @@ def evaluate_v6_suites(
     cd8_macro_auc = round(float(np.mean(cd8_fam_aucs)), 4) if cd8_fam_aucs else round(cd8_auc, 4)
     cd4_macro_auc = round(float(np.mean(cd4_fam_aucs)), 4) if cd4_fam_aucs else round(cd4_auc, 4)
 
-    # 5. GrooveGeometry audit (Class I vs Class II learned openness & stretch/bulge stiffness)
+    # 5. GrooveGeometry audit (only when model uses explicit GrooveGeometryModule)
     gg_audit: dict[str, dict[str, float]] = {}
-    if hasattr(model, "_encode_all") and hasattr(model, "groove_physics"):
+    if (
+        hasattr(model, "_encode_all")
+        and hasattr(model, "groove_physics")
+        and getattr(model.groove_physics, "geometry", None) is not None
+    ):
         for cls_k, al_list in (
             ("I", ("HLA-A*02:01", "HLA-B*07:02", "HLA-A*11:01")),
             ("II", ("HLA-DRB1*01:01", "HLA-DRB1*04:01")),
@@ -897,8 +901,11 @@ def run_presto_v6(
     resume_from: str = "",
     warm_start_from: str = "",
     use_thymic_tolerance: bool = False,
-    allele_swap_weight: float = 0.12,
+    arch_variant: str = "v5_biophys_fixed",
+    pool_cap_mode: str = "auto",
+    allele_swap_weight: float = 0.06,
     allele_swap_temperature: float = 0.50,
+    allele_swap_margin: float = 1.5,
 ) -> dict[str, Any]:
     from collections import Counter
 
@@ -962,6 +969,8 @@ def run_presto_v6(
         seed,
         warm_start_from=warm_start_from,
         extra_config={
+            "arch_variant": str(arch_variant),
+            "pool_cap_mode": str(pool_cap_mode),
             "steps": int(steps),
             "batch_size": int(batch_size),
             "lr": float(lr),
@@ -970,12 +979,14 @@ def run_presto_v6(
             "corpus_mode": CORPUS_MODE,
             "allele_swap_weight": float(allele_swap_weight),
             "allele_swap_temperature": float(allele_swap_temperature),
+            "allele_swap_margin": float(allele_swap_margin),
         },
     )
     print(
-        f"[v6] Starting run_id={run_id} backend={backend} corpus_mode={CORPUS_MODE} "
-        f"preset={size_preset} dims={arch_dims} steps={steps} bs={batch_size} lr={lr} "
-        f"requested_gpu={REQUESTED_GPU} observed_gpu={gpu_name} ({vram_gb:.2f} GB)",
+        f"[v6] Starting run_id={run_id} arch={arch_variant} backend={backend} "
+        f"corpus_mode={CORPUS_MODE} preset={size_preset} dims={arch_dims} steps={steps} "
+        f"bs={batch_size} lr={lr} requested_gpu={REQUESTED_GPU} observed_gpu={gpu_name} "
+        f"({vram_gb:.2f} GB)",
         flush=True,
     )
 
@@ -1168,7 +1179,7 @@ def run_presto_v6(
         sys_ram_gb = (os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) / (1024**3)
     except Exception:  # noqa: BLE001
         sys_ram_gb = 32.0
-    high_ram = sys_ram_gb >= 75.0
+    high_ram = (sys_ram_gb >= 75.0) if pool_cap_mode == "auto" else (pool_cap_mode == "full")
     elut_i = _load_pool("elut_i", paths["elut1"], max_rows=1_200_000 if high_ram else 450_000)
     elut_ii = _load_pool("elut_ii", paths["elut2"], max_rows=800_000 if high_ram else 350_000)
     bind_i = _load_pool("bind_i", paths["bind1"])
@@ -1325,7 +1336,7 @@ def run_presto_v6(
         k_uniform=10,
         k_same_protein=2,
         unified_lengths=tuple(range(5, 41)),
-        unified_parent_length_fraction=0.70,
+        unified_parent_length_fraction=0.55,
         hard_pool_size=24,
         k_hard=0,
         k_uniform_final=6,
@@ -1389,6 +1400,7 @@ def run_presto_v6(
         n_layers=arch_dims["n_layers"],
         n_heads=arch_dims["n_heads"],
         d_ff=arch_dims["d_ff"],
+        arch_variant=str(arch_variant),
         pocket_rank=arch_dims["pocket_rank"],
         pocket_hidden=arch_dims["pocket_hidden"],
         use_thymic_tolerance=bool(use_thymic_tolerance),
@@ -1557,13 +1569,14 @@ def run_presto_v6(
             quant_pairwise_weight=0.35,
             docking_loss_weight=0.25,
             tcell_rank_weight=0.15,
-            pres_residual_l2_weight=0.02,
+            pres_residual_l2_weight=(0.02 if arch_variant == "v5_biophys_fixed" else 0.0),
             ms_response_elution_l2_weight=0.02,
             apc_contrast_rows=apc_batch,
             apc_contrast_weight=0.30,
             allele_swap_groups=as_groups,
             allele_swap_weight=allele_swap_weight,
             allele_swap_temperature=allele_swap_temperature,
+            allele_swap_margin=allele_swap_margin,
             micro_batch_max_rows=micro_cap,
             use_bf16=torch.cuda.is_available(),
             famo_balancer=famo,
@@ -1619,6 +1632,7 @@ def run_presto_v6(
             v_rec["eval_ema"] = True
             v_rec["run_id"] = run_id
             v_rec["run_name"] = run_name
+            v_rec["arch_variant"] = arch_variant
             v_rec["seed"] = seed
             v_rec["size_preset"] = size_preset
             v_rec["params"] = n_params
@@ -1647,6 +1661,7 @@ def run_presto_v6(
     summary = {
         "run_id": run_id,
         "run_name": run_name,
+        "arch_variant": arch_variant,
         "corpus_manifest": corpus_manifest,
         "backend": backend,
         "requested_gpu": REQUESTED_GPU,
@@ -1691,8 +1706,11 @@ def main(
     resume_from: str = "",
     warm_start_from: str = "",
     use_thymic_tolerance: bool = False,
-    allele_swap_weight: float = 0.12,
+    arch_variant: str = "v5_biophys_fixed",
+    pool_cap_mode: str = "auto",
+    allele_swap_weight: float = 0.06,
     allele_swap_temperature: float = 0.50,
+    allele_swap_margin: float = 1.5,
 ) -> None:
     res = run_presto_v6.remote(
         run_name=run_name,
@@ -1714,7 +1732,10 @@ def main(
         resume_from=resume_from,
         warm_start_from=warm_start_from,
         use_thymic_tolerance=use_thymic_tolerance,
+        arch_variant=arch_variant,
+        pool_cap_mode=pool_cap_mode,
         allele_swap_weight=allele_swap_weight,
         allele_swap_temperature=allele_swap_temperature,
+        allele_swap_margin=allele_swap_margin,
     )
     print(json.dumps(res, indent=2))
