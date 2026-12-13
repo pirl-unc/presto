@@ -506,22 +506,17 @@ class GroovePhysicsCore(nn.Module):
             "v5_biophys_fixed",
         )
 
-        self.geometry: GrooveGeometryModule | None = None
-        self.reg_geom_mlp: nn.Module | None = None
-        self.reg_beta_raw: nn.Parameter | None = None
-        self.imgt_slot_emb: nn.Embedding | None = None
-        self.pocket_basis: _UnifiedPocketBasis | None = None
-        self.pocket_hid_proj: nn.Module | None = None
-
         if self.pure_learned:
             # 100% data-learned arbitrary-length binding core (zero hardcoded 9-mers, zero 58 IMGT
             # slots, zero hand-enumerated sliding registers, zero GrooveGeometry equations).
-            self.geometry = None
-            self.reg_geom_mlp = None
-            self.imgt_slot_emb = None
-            self.pocket_basis = None
-            self.pocket_hid_proj = None
-            self.reg_beta_raw = nn.Parameter(torch.tensor(0.5413))  # 1.0 + softplus ~ 2.0
+            self.geometry: GrooveGeometryModule | None = None
+            self.reg_geom_mlp: nn.Module | None = None
+            self.imgt_slot_emb: nn.Embedding | None = None
+            self.pocket_basis: _UnifiedPocketBasis | None = None
+            self.pocket_hid_proj: nn.Module | None = None
+            self.reg_beta_raw: nn.Parameter | None = nn.Parameter(
+                torch.tensor(0.5413)
+            )  # 1.0 + softplus ~ 2.0
             self.groove_chain_emb = nn.Embedding(2, d)
             nn.init.normal_(self.groove_chain_emb.weight, std=0.02)
             self.pep_dist_n_emb = nn.Embedding(16, d)
@@ -1405,45 +1400,50 @@ class UnifiedProcessingAndFlux(nn.Module):
             if "er_lumen_signal" in _LOC_TO_IDX:
                 with torch.no_grad():
                     self.source_loc_route_emb.weight[_LOC_TO_IDX["er_lumen_signal"] + 1, 1] = 1.5
-        else:
-            # Clean general latent processing vector(s) z_proc [N, proc_dim] (no rigid flux eqs)
+        elif self.processing_style == "multi_latent_learned":
+            # K unlabeled learned latent processing channels + enzyme-conditioned Q1 readout
+            # (zero hardcoded cytosolic/endosomal or 5-route assumptions!)
             conv_feat_dim = 48 * 4 + 16 + 2
             self.source_loc_emb = nn.Embedding(
                 len(SOURCE_LOCALIZATIONS) + 1, self.proc_dim, padding_idx=0
             )
             nn.init.zeros_(self.source_loc_emb.weight)
-            if self.processing_style == "multi_latent_learned":
-                # K unlabeled learned latent processing channels + enzyme-conditioned Q1 readout
-                # (zero hardcoded cytosolic/endosomal or 5-route assumptions!)
-                self.multi_proc_proj = nn.Sequential(
-                    nn.LayerNorm(conv_feat_dim),
-                    nn.Linear(conv_feat_dim, self.proc_dim * 2),
-                    nn.GELU(),
-                    nn.Linear(self.proc_dim * 2, self.num_proc_latents * self.proc_dim),
-                )
-                self.enzyme_channel_gate = nn.Linear(16, self.num_proc_latents)
-                self.enzyme_score_head = nn.Sequential(
-                    nn.LayerNorm(self.proc_dim + 16),
-                    nn.Linear(self.proc_dim + 16, self.proc_dim),
-                    nn.GELU(),
-                    nn.Linear(self.proc_dim, 1),
-                )
-            else:
-                self.proc_proj = nn.Sequential(
+            self.multi_proc_proj = nn.Sequential(
+                nn.LayerNorm(conv_feat_dim),
+                nn.Linear(conv_feat_dim, self.proc_dim * 2),
+                nn.GELU(),
+                nn.Linear(self.proc_dim * 2, self.num_proc_latents * self.proc_dim),
+            )
+            self.enzyme_channel_gate = nn.Linear(16, self.num_proc_latents)
+            self.enzyme_score_head = nn.Sequential(
+                nn.LayerNorm(self.proc_dim + 16),
+                nn.Linear(self.proc_dim + 16, self.proc_dim),
+                nn.GELU(),
+                nn.Linear(self.proc_dim, 1),
+            )
+        else:
+            # Clean general latent processing vector(s) z_proc [N, proc_dim] (no rigid flux eqs).
+            # Preserve exact attribute declaration order for optimizer_state_dict resume parity!
+            conv_feat_dim = 48 * 4 + 16 + 2
+            self.proc_proj = nn.Sequential(
+                nn.LayerNorm(conv_feat_dim),
+                nn.Linear(conv_feat_dim, self.proc_dim),
+                nn.GELU(),
+                nn.Linear(self.proc_dim, self.proc_dim),
+            )
+            self.proc_score_head = nn.Linear(self.proc_dim, 1)
+            self.source_loc_emb = nn.Embedding(
+                len(SOURCE_LOCALIZATIONS) + 1, self.proc_dim, padding_idx=0
+            )
+            nn.init.zeros_(self.source_loc_emb.weight)
+            if self.processing_style == "dual_latent":
+                self.endo_proc_proj = nn.Sequential(
                     nn.LayerNorm(conv_feat_dim),
                     nn.Linear(conv_feat_dim, self.proc_dim),
                     nn.GELU(),
                     nn.Linear(self.proc_dim, self.proc_dim),
                 )
-                self.proc_score_head = nn.Linear(self.proc_dim, 1)
-                if self.processing_style == "dual_latent":
-                    self.endo_proc_proj = nn.Sequential(
-                        nn.LayerNorm(conv_feat_dim),
-                        nn.Linear(conv_feat_dim, self.proc_dim),
-                        nn.GELU(),
-                        nn.Linear(self.proc_dim, self.proc_dim),
-                    )
-                    self.endo_score_head = nn.Linear(self.proc_dim, 1)
+                self.endo_score_head = nn.Linear(self.proc_dim, 1)
 
     def forward_batch(
         self,
