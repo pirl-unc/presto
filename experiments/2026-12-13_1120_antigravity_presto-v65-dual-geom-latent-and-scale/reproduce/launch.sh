@@ -58,7 +58,26 @@ elif [[ "${MODE}" == "l_scale" ]]; then
     --pocket-lr-mult 1.25 \
     --pocket-weight-decay 0.01 \
     --seed 42
+elif [[ "${MODE}" == "v0_pure" ]]; then
+  PRESTO_GPU="${GPU}" "${RUNPLZ}" "${BACKEND}" scripts/runplz_presto_v6.py \
+    --outputs-dir modal_runs/2026-12-13_presto-v65_v0_pure_learned_M_3k \
+    --run-name V65_v0_pure_learned \
+    --arch-variant v0_pure_learned \
+    --size-preset M_5.3M \
+    --pool-cap-mode uniform_450k \
+    --steps 3000 \
+    --batch-size 256 \
+    --lr 3.5e-4 \
+    --warmup-steps 300 \
+    --eval-every-steps 1000 \
+    --allele-swap-weight 0.06 \
+    --allele-swap-temperature 0.50 \
+    --allele-swap-margin 1.5 \
+    --q1-parquet-name wave9c_q1_direct_cleavage_v2.parquet \
+    --apc-batch-size 64 \
+    --apc-stratify-by-target \
+    --seed 42
 else
-  echo "Unknown mode: ${MODE} (expected m_ctrl or l_scale)" >&2
+  echo "Unknown mode: ${MODE} (expected m_ctrl, v0_pure, or l_scale)" >&2
   exit 1
 fi

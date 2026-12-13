@@ -846,10 +846,12 @@ def restore_v6_checkpoint(
         rng.setstate(rs["py"])
     if "np" in rs:
         np.random.set_state(rs["np"])
-    if "torch_cpu" in rs:
-        torch.set_rng_state(rs["torch_cpu"])
-    if torch.cuda.is_available() and "torch_cuda" in rs:
-        torch.cuda.set_rng_state_all(rs["torch_cuda"])
+    if "torch_cpu" in rs and rs["torch_cpu"] is not None:
+        torch.set_rng_state(rs["torch_cpu"].detach().cpu().to(dtype=torch.uint8))
+    if torch.cuda.is_available() and "torch_cuda" in rs and rs["torch_cuda"]:
+        cuda_states = [s.detach().cpu().to(dtype=torch.uint8) for s in rs["torch_cuda"]]
+        if len(cuda_states) == torch.cuda.device_count():
+            torch.cuda.set_rng_state_all(cuda_states)
     return int(ckpt.get("step", 0)), list(ckpt.get("val_history") or []), ckpt.get("run_id")
 
 

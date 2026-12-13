@@ -230,6 +230,7 @@ def _segment_logsumexp_and_softmax(
 
 
 VALID_ARCH_VARIANTS: tuple[str, ...] = (
+    "v0_pure_learned",
     "v1_minimal_latent",
     "v2_imgt_latent",
     "v3_pocket_latent",
@@ -430,6 +431,60 @@ class _UnifiedPocketBasis(nn.Module):
         return out[:, 0], out[:, 1], out[:, 2], hid
 
 
+class _PairBiasedCrossAttn(nn.Module):
+    """Multi-head cross-attention biased by a learned ``L_pep x L_mhc`` pairwise contact map."""
+
+    def __init__(self, d_model: int, n_heads: int, contact_rank: int) -> None:
+        super().__init__()
+        self.d_model = int(d_model)
+        self.n_heads = int(n_heads)
+        self.d_head = self.d_model // self.n_heads
+        self.contact_rank = int(contact_rank)
+        self.q_proj = nn.Linear(self.d_model, self.d_model, bias=False)
+        self.k_proj = nn.Linear(self.d_model, self.d_model, bias=False)
+        self.v_proj = nn.Linear(self.d_model, self.d_model, bias=False)
+        self.o_proj = nn.Linear(self.d_model, self.d_model, bias=False)
+        self.contact_u = nn.Linear(self.d_model, self.n_heads * self.contact_rank, bias=False)
+        self.contact_v = nn.Linear(self.d_model, self.n_heads * self.contact_rank, bias=False)
+        self.contact_scale = nn.Parameter(torch.full((self.n_heads,), 0.5))
+        self.contact_to_pep = nn.Linear(2 * self.n_heads, self.d_model)
+        nn.init.zeros_(self.contact_to_pep.weight)
+        nn.init.zeros_(self.contact_to_pep.bias)
+
+    def forward(
+        self,
+        q_in: torch.Tensor,
+        kv_in: torch.Tensor,
+        kv_pad_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute pair-biased cross-attention over ``(B, L_q, d)`` and ``(B, L_kv, d)``."""
+        bsz, lq, _ = q_in.shape
+        lkv = kv_in.size(1)
+        h, dh, r = self.n_heads, self.d_head, self.contact_rank
+        dt = q_in.dtype
+
+        q = self.q_proj(q_in).view(bsz, lq, h, dh).transpose(1, 2)
+        k = self.k_proj(kv_in).view(bsz, lkv, h, dh).transpose(1, 2)
+        v = self.v_proj(kv_in).view(bsz, lkv, h, dh).transpose(1, 2)
+
+        # Learned residue-by-residue contact tensor C [B, H, L_q, L_kv] (no hardcoded core)
+        u = self.contact_u(q_in).view(bsz, lq, h, r).transpose(1, 2)
+        vc = self.contact_v(kv_in).view(bsz, lkv, h, r).transpose(1, 2)
+        c_raw = torch.matmul(u, vc.transpose(-2, -1)) * (1.0 / math.sqrt(float(r)))
+        c_scaled = c_raw * self.contact_scale.view(1, h, 1, 1).to(dtype=dt)
+        pad_4d = kv_pad_mask.view(bsz, 1, 1, lkv)
+        c_masked = c_scaled.masked_fill(pad_4d, -1e4)
+
+        attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=c_masked)
+        out = self.o_proj(attn_out.transpose(1, 2).reshape(bsz, lq, self.d_model))
+
+        # Per-residue contact summary [max_j C, logsumexp_j C] fed directly back to peptide states
+        c_max = c_masked.max(dim=-1).values  # (B, H, L_q)
+        c_lse = torch.logsumexp(c_masked.float(), dim=-1).to(dtype=dt)  # (B, H, L_q)
+        c_feat = torch.cat([c_max, c_lse], dim=1).transpose(1, 2)  # (B, L_q, 2*H)
+        return out + self.contact_to_pep(c_feat)
+
+
 class GroovePhysicsCore(nn.Module):
     """Module 2 (Q0): Fully batched, strictly isolated intrinsic pMHC binding & stability."""
 
@@ -438,7 +493,8 @@ class GroovePhysicsCore(nn.Module):
         d = int(config.d_model)
         self.d_model = d
         self.arch_variant = str(config.arch_variant)
-        self.use_imgt_slots = self.arch_variant != "v1_minimal_latent"
+        self.pure_learned = self.arch_variant == "v0_pure_learned"
+        self.use_imgt_slots = self.arch_variant not in ("v0_pure_learned", "v1_minimal_latent")
         self.use_pocket_basis = self.arch_variant in (
             "v3_pocket_latent",
             "v4_dual_proc_latent",
@@ -450,109 +506,181 @@ class GroovePhysicsCore(nn.Module):
             "v5_biophys_fixed",
         )
 
-        if self.use_groove_geometry:
-            self.geometry: GrooveGeometryModule | None = GrooveGeometryModule(
-                d, use_topology_hint=False, hidden_dim=64, asymmetric_stretch_bulge=True
-            )
-            self.reg_geom_mlp: nn.Module | None = None
-            self.reg_beta_raw: nn.Parameter | None = None
-        else:
+        self.geometry: GrooveGeometryModule | None = None
+        self.reg_geom_mlp: nn.Module | None = None
+        self.reg_beta_raw: nn.Parameter | None = None
+        self.imgt_slot_emb: nn.Embedding | None = None
+        self.pocket_basis: _UnifiedPocketBasis | None = None
+        self.pocket_hid_proj: nn.Module | None = None
+
+        if self.pure_learned:
+            # 100% data-learned arbitrary-length binding core (zero hardcoded 9-mers, zero 58 IMGT
+            # slots, zero hand-enumerated sliding registers, zero GrooveGeometry equations).
             self.geometry = None
-            # General allele-conditioned register geometry MLP replacing fragile 6-param equation
-            reg_g_out = nn.Linear(64, 1)
-            nn.init.zeros_(reg_g_out.weight)
-            nn.init.zeros_(reg_g_out.bias)
-            self.reg_geom_mlp = nn.Sequential(
-                nn.LayerNorm(2 * d + 6),
-                nn.Linear(2 * d + 6, 64),
-                nn.GELU(),
-                reg_g_out,
-            )
-            self.reg_beta_raw = nn.Parameter(torch.tensor(0.5413))  # 1.0 + softplus ~ 2.0
-
-        if self.use_imgt_slots:
-            self.imgt_slot_emb: nn.Embedding | None = nn.Embedding(IMGT_VOCAB_SIZE, d)
-            nn.init.normal_(self.imgt_slot_emb.weight, std=0.02)
-        else:
+            self.reg_geom_mlp = None
             self.imgt_slot_emb = None
-
-        self.cross_attn_1 = nn.MultiheadAttention(
-            d, config.n_heads, dropout=config.dropout, batch_first=True
-        )
-        self.cross_norm_1 = nn.LayerNorm(d)
-        self.ffn_norm = nn.LayerNorm(d)
-        self.ffn_gate = nn.Linear(d, config.d_ff)
-        self.ffn_up = nn.Linear(d, config.d_ff)
-        self.ffn_down = nn.Linear(config.d_ff, d)
-        self.cross_attn_2 = nn.MultiheadAttention(
-            d, config.n_heads, dropout=config.dropout, batch_first=True
-        )
-        self.cross_norm_2 = nn.LayerNorm(d)
-
-        # Explicit 9-slot register representation [R, 9, d] -> [R, d] (preserves P1..P9 anchors
-        # cleanly on sliding Class II 15-30mers instead of collapsing P2..P8 into one mean!)
-        self.d_slot = max(16, d // 4)
-        self.reg_slot_w = nn.Parameter(torch.randn(9, d, self.d_slot) * (1.0 / math.sqrt(d)))
-        self.reg_slot_out = nn.Sequential(
-            nn.LayerNorm(9 * self.d_slot),
-            nn.Linear(9 * self.d_slot, d),
-            nn.GELU(),
-            nn.Linear(d, d),
-        )
-
-        pfr_out = nn.Linear(d, d)
-        nn.init.zeros_(pfr_out.weight)
-        nn.init.zeros_(pfr_out.bias)
-        self.pfr_proj = nn.Sequential(
-            nn.LayerNorm(2 * d + 3),
-            nn.Linear(2 * d + 3, d),
-            nn.GELU(),
-            pfr_out,
-        )
-
-        if self.use_pocket_basis:
-            self.pocket_basis: _UnifiedPocketBasis | None = _UnifiedPocketBasis(
-                pocket_slot_scheme=config.pocket_slot_scheme,
-                d_rank=config.pocket_rank,
-                d_hidden=config.pocket_hidden,
-                dropout=config.dropout,
-            )
-            pk_h_out = nn.Linear(self.pocket_basis.hidden_dim, d)
-            nn.init.zeros_(pk_h_out.weight)
-            nn.init.zeros_(pk_h_out.bias)
-            self.pocket_hid_proj: nn.Module | None = nn.Sequential(
-                nn.LayerNorm(self.pocket_basis.hidden_dim),
-                pk_h_out,
-            )
-        else:
             self.pocket_basis = None
             self.pocket_hid_proj = None
+            self.reg_beta_raw = nn.Parameter(torch.tensor(0.5413))  # 1.0 + softplus ~ 2.0
+            self.groove_chain_emb = nn.Embedding(2, d)
+            nn.init.normal_(self.groove_chain_emb.weight, std=0.02)
+            self.pep_dist_n_emb = nn.Embedding(16, d)
+            self.pep_dist_c_emb = nn.Embedding(16, d)
+            nn.init.normal_(self.pep_dist_n_emb.weight, std=0.02)
+            nn.init.normal_(self.pep_dist_c_emb.weight, std=0.02)
+            self.pep_len_proj = nn.Linear(3, d)
+            nn.init.zeros_(self.pep_len_proj.weight)
+            nn.init.zeros_(self.pep_len_proj.bias)
+
+            c_rank = max(16, d // 8)
+            self.pb_xattn_1 = _PairBiasedCrossAttn(d, config.n_heads, c_rank)
+            self.pb_norm_1 = nn.LayerNorm(d)
+            self.pb_ffn_norm_1 = nn.LayerNorm(d)
+            self.pb_ffn_gate_1 = nn.Linear(d, config.d_ff)
+            self.pb_ffn_up_1 = nn.Linear(d, config.d_ff)
+            self.pb_ffn_down_1 = nn.Linear(config.d_ff, d)
+
+            # Peptide self-attention + depthwise local convs (learns arbitrary-length binding cores)
+            self.pep_self_attn = nn.MultiheadAttention(
+                d, config.n_heads, dropout=config.dropout, batch_first=True
+            )
+            self.pep_self_norm = nn.LayerNorm(d)
+            self.pep_dw_conv3 = nn.Conv1d(d, d, kernel_size=3, padding=1, groups=d)
+            self.pep_dw_conv5 = nn.Conv1d(d, d, kernel_size=5, padding=2, groups=d)
+            self.pep_conv_out = nn.Linear(d, d)
+            nn.init.zeros_(self.pep_conv_out.weight)
+            nn.init.zeros_(self.pep_conv_out.bias)
+
+            self.pb_xattn_2 = _PairBiasedCrossAttn(d, config.n_heads, c_rank)
+            self.pb_norm_2 = nn.LayerNorm(d)
+            self.pb_ffn_norm_2 = nn.LayerNorm(d)
+            self.pb_ffn_gate_2 = nn.Linear(d, config.d_ff)
+            self.pb_ffn_up_2 = nn.Linear(d, config.d_ff)
+            self.pb_ffn_down_2 = nn.Linear(config.d_ff, d)
+
+            # Learned allele-conditioned multi-query pooling + continuous position partition energy
+            self._n_pool_q = 4
+            self.allele_pool_q = nn.Sequential(
+                nn.LayerNorm(2 * d),
+                nn.Linear(2 * d, d),
+                nn.GELU(),
+                nn.Linear(d, self._n_pool_q * d),
+            )
+            self.pool_fuse = nn.Sequential(
+                nn.LayerNorm((self._n_pool_q + 1) * d),
+                nn.Linear((self._n_pool_q + 1) * d, d),
+                nn.GELU(),
+                nn.Linear(d, d),
+            )
+            self.pos_kd_head = nn.Linear(d, 1)
+            with torch.no_grad():
+                self.pos_kd_head.bias.fill_(2.6)
+        else:
+            if self.use_groove_geometry:
+                self.geometry = GrooveGeometryModule(
+                    d, use_topology_hint=False, hidden_dim=64, asymmetric_stretch_bulge=True
+                )
+                self.reg_geom_mlp = None
+                self.reg_beta_raw = None
+            else:
+                self.geometry = None
+                # General allele-conditioned register geometry MLP replacing fragile 6-param eq
+                reg_g_out = nn.Linear(64, 1)
+                nn.init.zeros_(reg_g_out.weight)
+                nn.init.zeros_(reg_g_out.bias)
+                self.reg_geom_mlp = nn.Sequential(
+                    nn.LayerNorm(2 * d + 6),
+                    nn.Linear(2 * d + 6, 64),
+                    nn.GELU(),
+                    reg_g_out,
+                )
+                self.reg_beta_raw = nn.Parameter(torch.tensor(0.5413))  # 1.0 + softplus ~ 2.0
+
+            if self.use_imgt_slots:
+                self.imgt_slot_emb = nn.Embedding(IMGT_VOCAB_SIZE, d)
+                nn.init.normal_(self.imgt_slot_emb.weight, std=0.02)
+            else:
+                self.imgt_slot_emb = None
+
+            self.cross_attn_1 = nn.MultiheadAttention(
+                d, config.n_heads, dropout=config.dropout, batch_first=True
+            )
+            self.cross_norm_1 = nn.LayerNorm(d)
+            self.ffn_norm = nn.LayerNorm(d)
+            self.ffn_gate = nn.Linear(d, config.d_ff)
+            self.ffn_up = nn.Linear(d, config.d_ff)
+            self.ffn_down = nn.Linear(config.d_ff, d)
+            self.cross_attn_2 = nn.MultiheadAttention(
+                d, config.n_heads, dropout=config.dropout, batch_first=True
+            )
+            self.cross_norm_2 = nn.LayerNorm(d)
+
+            # Explicit 9-slot register representation [R, 9, d] -> [R, d]
+            self.d_slot = max(16, d // 4)
+            self.reg_slot_w = nn.Parameter(torch.randn(9, d, self.d_slot) * (1.0 / math.sqrt(d)))
+            self.reg_slot_out = nn.Sequential(
+                nn.LayerNorm(9 * self.d_slot),
+                nn.Linear(9 * self.d_slot, d),
+                nn.GELU(),
+                nn.Linear(d, d),
+            )
+
+            pfr_out = nn.Linear(d, d)
+            nn.init.zeros_(pfr_out.weight)
+            nn.init.zeros_(pfr_out.bias)
+            self.pfr_proj = nn.Sequential(
+                nn.LayerNorm(2 * d + 3),
+                nn.Linear(2 * d + 3, d),
+                nn.GELU(),
+                pfr_out,
+            )
+
+            if self.use_pocket_basis:
+                self.pocket_basis = _UnifiedPocketBasis(
+                    pocket_slot_scheme=config.pocket_slot_scheme,
+                    d_rank=config.pocket_rank,
+                    d_hidden=config.pocket_hidden,
+                    dropout=config.dropout,
+                )
+                pk_h_out = nn.Linear(self.pocket_basis.hidden_dim, d)
+                nn.init.zeros_(pk_h_out.weight)
+                nn.init.zeros_(pk_h_out.bias)
+                self.pocket_hid_proj = nn.Sequential(
+                    nn.LayerNorm(self.pocket_basis.hidden_dim),
+                    pk_h_out,
+                )
+            else:
+                self.pocket_basis = None
+                self.pocket_hid_proj = None
 
         # Equilibrium affinity head (trained by binding + elution) + decoupled kinetic stability
         # head (reads z_bind + detached log10_kd so 2M elution rows can NEVER swamp half_life!)
         self.kd_head = nn.Linear(d, 1)
         self.koff_head = nn.Linear(d, 1)
         with torch.no_grad():
-            self.kd_head.bias.fill_(2.6)
+            self.kd_head.bias.fill_(0.0 if self.pure_learned else 2.6)
+            if self.pure_learned:
+                nn.init.zeros_(self.kd_head.weight)
             self.koff_head.bias.fill_(0.0)
         self.hl_bias = nn.Parameter(torch.tensor(2.0))  # ~100 min baseline
         self.hl_kd_slope_raw = nn.Parameter(torch.tensor(-0.6))  # softplus ~ 0.44
         self.tm_slope_raw = nn.Parameter(torch.tensor(2.0))
         self.tm_intercept = nn.Parameter(torch.tensor(48.0))
         self.td50_offset = nn.Parameter(torch.tensor(-2.0))
-        self.pocket_dg_scale = nn.Parameter(torch.tensor(1.0))
-        self.pocket_koff_scale = nn.Parameter(torch.tensor(0.5))
-        self.pocket_elut_scale = nn.Parameter(torch.tensor(1.0))
-        # Continuous sequence-conditioned allele x peptide-length preference (zero class splits)
-        al_len_out = nn.Linear(64, 1)
-        nn.init.zeros_(al_len_out.weight)
-        nn.init.zeros_(al_len_out.bias)
-        self.allele_len_head = nn.Sequential(
-            nn.LayerNorm(2 * d + 4),
-            nn.Linear(2 * d + 4, 64),
-            nn.GELU(),
-            al_len_out,
-        )
+        if not self.pure_learned:
+            self.pocket_dg_scale = nn.Parameter(torch.tensor(1.0))
+            self.pocket_koff_scale = nn.Parameter(torch.tensor(0.5))
+            self.pocket_elut_scale = nn.Parameter(torch.tensor(1.0))
+            # Continuous sequence-conditioned allele x peptide-length preference (zero class splits)
+            al_len_out = nn.Linear(64, 1)
+            nn.init.zeros_(al_len_out.weight)
+            nn.init.zeros_(al_len_out.bias)
+            self.allele_len_head = nn.Sequential(
+                nn.LayerNorm(2 * d + 4),
+                nn.Linear(2 * d + 4, 64),
+                nn.GELU(),
+                al_len_out,
+            )
 
         self.endpoint_bias = nn.ParameterDict(
             {ep: nn.Parameter(torch.zeros(())) for ep in DEFAULT_BINDING_ENDPOINTS}
@@ -591,6 +719,9 @@ class GroovePhysicsCore(nn.Module):
 
         Strictly sequence-only (zero ``mhc_class`` metadata or groove-length heuristics).
         """
+        if self.pure_learned:
+            return self._score_pairs_pure_learned(unique_pairs, enc_pooled, enc_states)
+
         n_pairs = len(unique_pairs)
         first_t = next(iter(enc_pooled.values()))
         dev, dt = first_t.device, first_t.dtype
@@ -940,6 +1071,208 @@ class GroovePhysicsCore(nn.Module):
             "pair_reg_cands": pair_reg_cands,
         }
 
+    def _score_pairs_pure_learned(
+        self,
+        unique_pairs: Sequence[tuple[str, str, str] | tuple[str, str, str, str | None]],
+        enc_pooled: Mapping[str, torch.Tensor],
+        enc_states: Mapping[str, torch.Tensor],
+    ) -> dict[str, Any]:
+        """100% data-learned Q0 forward pass: zero hardcoded 9-mers, pockets, or IMGT slots."""
+        n_pairs = len(unique_pairs)
+        first_t = next(iter(enc_pooled.values()))
+        dev, dt = first_t.device, first_t.dtype
+
+        allele_to_idx: dict[tuple[str, str], int] = {}
+        unique_alleles: list[tuple[str, str]] = []
+        pair_allele_idx: list[int] = []
+        for pair in unique_pairs:
+            ak = (pair[1], pair[2])
+            ai = allele_to_idx.get(ak)
+            if ai is None:
+                ai = len(unique_alleles)
+                allele_to_idx[ak] = ai
+                unique_alleles.append(ak)
+            pair_allele_idx.append(ai)
+
+        n_al = len(unique_alleles)
+        g1_u = torch.stack([enc_pooled[g1] for g1, _ in unique_alleles], dim=0)
+        g2_u = torch.stack([enc_pooled[g2] for _, g2 in unique_alleles], dim=0)
+
+        # Raw MHC groove tokens with learned 2-chain identity embedding (zero IMGT alignment!)
+        c0 = self.groove_chain_emb.weight[0].to(dtype=dt)
+        c1 = self.groove_chain_emb.weight[1].to(dtype=dt)
+        g_tok_list = [
+            torch.cat([enc_states[g1] + c0, enc_states[g2] + c1], dim=0)
+            for g1, g2 in unique_alleles
+        ]
+        max_g = max(t.size(0) for t in g_tok_list)
+        g_bank = torch.zeros((n_al, max_g, self.d_model), device=dev, dtype=dt)
+        g_pad_mask = torch.ones((n_al, max_g), device=dev, dtype=torch.bool)
+        for i, gt in enumerate(g_tok_list):
+            lg = gt.size(0)
+            g_bank[i, :lg] = gt
+            g_pad_mask[i, :lg] = False
+
+        # Terminus-aware raw peptide states (works identically on ANY peptide length L=5..40)
+        pep_lens = [len(pair[0]) for pair in unique_pairs]
+        max_p = max(pep_lens)
+        p_bank = torch.zeros((n_pairs, max_p, self.d_model), device=dev, dtype=dt)
+        p_pad_mask = torch.ones((n_pairs, max_p), device=dev, dtype=torch.bool)
+        dn_idx = torch.zeros((n_pairs, max_p), dtype=torch.long, device=dev)
+        dc_idx = torch.zeros((n_pairs, max_p), dtype=torch.long, device=dev)
+        p_geom_f = torch.zeros((n_pairs, max_p, 3), device=dev, dtype=dt)
+        for p_i, pair in enumerate(unique_pairs):
+            ps = enc_states[pair[0]]
+            lp = ps.size(0)
+            p_bank[p_i, :lp] = ps
+            p_pad_mask[p_i, :lp] = False
+            denom = float(max(1, lp - 1))
+            log_l = math.log(float(max(1, lp))) / 4.0
+            for pos in range(lp):
+                dn_idx[p_i, pos] = min(pos, 15)
+                dc_idx[p_i, pos] = min(lp - 1 - pos, 15)
+                p_geom_f[p_i, pos, 0] = float(pos) / denom
+                p_geom_f[p_i, pos, 1] = float(lp - 1 - pos) / denom
+                p_geom_f[p_i, pos, 2] = log_l
+        p_valid = (~p_pad_mask).to(dtype=dt).unsqueeze(-1)
+        p_bank = (
+            p_bank
+            + self.pep_dist_n_emb(dn_idx).to(dtype=dt)
+            + self.pep_dist_c_emb(dc_idx).to(dtype=dt)
+            + self.pep_len_proj(p_geom_f)
+        ) * p_valid
+
+        # Pair-biased peptide <-> MHC interaction + peptide self-attn/conv (zero register loop!)
+        pair_al_t = torch.tensor(pair_allele_idx, dtype=torch.long, device=dev)
+        h_pair = torch.empty((n_pairs, max_p, self.d_model), device=dev, dtype=dt)
+        pair_chunk = 256
+        for s0 in range(0, n_pairs, pair_chunk):
+            s1 = min(n_pairs, s0 + pair_chunk)
+            hc = p_bank[s0:s1]
+            pm_c = p_pad_mask[s0:s1]
+            pv_c = (~pm_c).to(dtype=dt).unsqueeze(-1)
+            al_c = pair_al_t[s0:s1]
+            kv_c = g_bank.index_select(0, al_c)
+            kpm_c = g_pad_mask.index_select(0, al_c)
+
+            # Block 1: pair-biased peptide -> MHC cross-attention + SwiGLU FFN
+            hc = self.pb_norm_1(hc + self.pb_xattn_1(hc, kv_c, kpm_c)) * pv_c
+            fn1 = self.pb_ffn_norm_1(hc)
+            hc = (
+                hc + self.pb_ffn_down_1(F.silu(self.pb_ffn_gate_1(fn1)) * self.pb_ffn_up_1(fn1))
+            ) * pv_c
+
+            # Block 2: peptide self-attention + multi-scale local 1D convs (arbitrary core lengths)
+            sa, _ = self.pep_self_attn(hc, hc, hc, key_padding_mask=pm_c, need_weights=False)
+            hc = self.pep_self_norm(hc + sa) * pv_c
+            ht = hc.transpose(1, 2)
+            conv_h = F.gelu(self.pep_dw_conv3(ht)) + F.gelu(self.pep_dw_conv5(ht))
+            hc = (hc + self.pep_conv_out(conv_h.transpose(1, 2))) * pv_c
+
+            # Block 3: second pair-biased peptide -> MHC cross-attention + SwiGLU FFN
+            hc = self.pb_norm_2(hc + self.pb_xattn_2(hc, kv_c, kpm_c)) * pv_c
+            fn2 = self.pb_ffn_norm_2(hc)
+            hc = (
+                hc + self.pb_ffn_down_2(F.silu(self.pb_ffn_gate_2(fn2)) * self.pb_ffn_up_2(fn2))
+            ) * pv_c
+            h_pair[s0:s1] = hc
+
+        # Continuous learned partition function over peptide positions (discovers sliding cores!)
+        assert self.reg_beta_raw is not None
+        beta = 1.0 + F.softplus(self.reg_beta_raw)
+        kd_pos = self.pos_kd_head(h_pair).squeeze(-1)  # (P, max_p)
+        neg_scaled = (-beta * kd_pos).masked_fill(p_pad_mask, -1e4)
+        lse_neg = torch.logsumexp(neg_scaled.float(), dim=1).to(dtype=dt)
+        pos_w = F.softmax(neg_scaled.float(), dim=1).to(dtype=dt)  # (P, max_p)
+        log10_kd = -lse_neg / beta
+
+        # Learned allele-conditioned multi-query attention pooling + energy-weighted summary
+        al_emb = torch.cat(
+            [g1_u.index_select(0, pair_al_t), g2_u.index_select(0, pair_al_t)], dim=-1
+        )
+        queries = self.allele_pool_q(al_emb).view(n_pairs, self._n_pool_q, self.d_model)
+        q_scores = torch.bmm(queries, h_pair.transpose(1, 2)) * (
+            1.0 / math.sqrt(float(self.d_model))
+        )
+        q_scores = q_scores.masked_fill(p_pad_mask.unsqueeze(1), -1e4)
+        q_attn = F.softmax(q_scores.float(), dim=-1).to(dtype=dt)
+        q_pooled = torch.bmm(q_attn, h_pair).reshape(n_pairs, self._n_pool_q * self.d_model)
+        e_pooled = torch.sum(pos_w.unsqueeze(-1) * h_pair, dim=1)
+        pooled_hidden = self.pool_fuse(torch.cat([e_pooled, q_pooled], dim=-1))
+        log10_kd = log10_kd + self.kd_head(pooled_hidden).squeeze(-1)
+
+        # Decoupled kinetic stability head (strictly immune to elution swamping)
+        hl_kd_term = F.softplus(self.hl_kd_slope_raw) * (2.6 - log10_kd.detach())
+        log10_hl = self.hl_bias + hl_kd_term + self.koff_head(pooled_hidden).squeeze(-1)
+        log10_koff = _LN2_OVER_60_LOG10 - log10_hl
+        log10_kon = log10_koff - log10_kd + 9.0
+        tm = self.tm_intercept + F.softplus(self.tm_slope_raw) * log10_hl
+        td50 = tm + self.td50_offset
+
+        # Zero elut_contact shortcut: all intrinsic elution binding flows cleanly through z_bind
+        elut_contact = torch.zeros((n_pairs,), device=dev, dtype=dt)
+
+        binding_assays: dict[str, torch.Tensor] = {}
+        for ep in DEFAULT_BINDING_ENDPOINTS:
+            if ep == "qualitative_binding":
+                binding_assays[ep] = F.softplus(self.qual_temp_raw) * (self.qual_cutoff - log10_kd)
+            else:
+                binding_assays[ep] = (
+                    F.softplus(self.endpoint_slope_raw[ep]) * log10_kd + self.endpoint_bias[ep]
+                )
+        for track in self.assay_tracks:
+            base_val = binding_assays.get(track.endpoint, log10_kd)
+            delta = base_val.new_zeros(())
+            for axis, val in (
+                ("preparation", track.preparation),
+                ("mechanism", track.mechanism),
+                ("detector", track.detector),
+            ):
+                k = f"{axis}__{val}"
+                if k in self.method_axis_bias:
+                    delta = delta + self.method_axis_bias[k]
+            binding_assays[track.key] = base_val + delta
+
+        half = torch.full((n_pairs,), 0.5, device=dev, dtype=dt)
+        geom_p = {
+            "open_n": half,
+            "open_c": half,
+            "pref_core_len": torch.full((n_pairs,), 9.0, device=dev, dtype=dt),
+            "bulge_stiffness": torch.zeros((n_pairs,), device=dev, dtype=dt),
+            "reg_beta_scale": beta.expand(n_pairs),
+            "stretch_stiffness": torch.zeros((n_pairs,), device=dev, dtype=dt),
+        }
+        # Diagnostic per-residue weights (no hardcoded 9-mer candidates)
+        reg_w_parts: list[torch.Tensor] = []
+        pair_reg_spans: list[tuple[int, int]] = []
+        pair_reg_cands: list[tuple[tuple[int, str, tuple[float, float, float]], ...]] = []
+        cursor = 0
+        for p_i, pair in enumerate(unique_pairs):
+            pep = pair[0]
+            lp = len(pep)
+            reg_w_parts.append(pos_w[p_i, :lp])
+            pair_reg_spans.append((cursor, cursor + lp))
+            lp_f = math.log1p(lp)
+            pair_reg_cands.append(tuple((idx, pep[idx], (0.0, 0.0, lp_f)) for idx in range(lp)))
+            cursor += lp
+        reg_weights_flat = torch.cat(reg_w_parts, dim=0) if reg_w_parts else pos_w.new_zeros((0,))
+
+        return {
+            "log10_kd": log10_kd,
+            "log10_koff": log10_koff,
+            "log10_kon": log10_kon,
+            "log10_half_life": log10_hl,
+            "tm": tm,
+            "td50": td50,
+            "binding_assays": binding_assays,
+            "groove_geometry": geom_p,
+            "pooled_hidden": pooled_hidden,
+            "elut_contact": elut_contact,
+            "register_weights_flat": reg_weights_flat,
+            "pair_reg_spans": pair_reg_spans,
+            "pair_reg_cands": pair_reg_cands,
+        }
+
     def select_half_life_value(
         self, q0_pairs: Mapping[str, Any], pair_idx: int, assay_method: Any
     ) -> torch.Tensor:
@@ -997,11 +1330,16 @@ class UnifiedProcessingAndFlux(nn.Module):
             "five_route_biophys"
             if self.arch_variant == "v5_biophys_fixed"
             else (
-                "dual_latent"
-                if self.arch_variant in ("v4_dual_proc_latent", "v4_dual_geom_latent")
-                else "single_latent"
+                "multi_latent_learned"
+                if self.arch_variant == "v0_pure_learned"
+                else (
+                    "dual_latent"
+                    if self.arch_variant in ("v4_dual_proc_latent", "v4_dual_geom_latent")
+                    else "single_latent"
+                )
             )
         )
+        self.num_proc_latents = 4 if self.processing_style == "multi_latent_learned" else 1
         self.flank_window = int(config.flank_window)
         self.apc_dim = int(config.apc_dim)
         self.proc_dim = int(config.proc_dim)
@@ -1073,25 +1411,42 @@ class UnifiedProcessingAndFlux(nn.Module):
         else:
             # Clean general latent processing vector(s) z_proc [N, proc_dim] (no rigid flux eqs)
             conv_feat_dim = 48 * 4 + 16 + 2
-            self.proc_proj = nn.Sequential(
-                nn.LayerNorm(conv_feat_dim),
-                nn.Linear(conv_feat_dim, self.proc_dim),
-                nn.GELU(),
-                nn.Linear(self.proc_dim, self.proc_dim),
-            )
-            self.proc_score_head = nn.Linear(self.proc_dim, 1)
             self.source_loc_emb = nn.Embedding(
                 len(SOURCE_LOCALIZATIONS) + 1, self.proc_dim, padding_idx=0
             )
             nn.init.zeros_(self.source_loc_emb.weight)
-            if self.processing_style == "dual_latent":
-                self.endo_proc_proj = nn.Sequential(
+            if self.processing_style == "multi_latent_learned":
+                # K unlabeled learned latent processing channels + enzyme-conditioned Q1 readout
+                # (zero hardcoded cytosolic/endosomal or 5-route assumptions!)
+                self.multi_proc_proj = nn.Sequential(
+                    nn.LayerNorm(conv_feat_dim),
+                    nn.Linear(conv_feat_dim, self.proc_dim * 2),
+                    nn.GELU(),
+                    nn.Linear(self.proc_dim * 2, self.num_proc_latents * self.proc_dim),
+                )
+                self.enzyme_channel_gate = nn.Linear(16, self.num_proc_latents)
+                self.enzyme_score_head = nn.Sequential(
+                    nn.LayerNorm(self.proc_dim + 16),
+                    nn.Linear(self.proc_dim + 16, self.proc_dim),
+                    nn.GELU(),
+                    nn.Linear(self.proc_dim, 1),
+                )
+            else:
+                self.proc_proj = nn.Sequential(
                     nn.LayerNorm(conv_feat_dim),
                     nn.Linear(conv_feat_dim, self.proc_dim),
                     nn.GELU(),
                     nn.Linear(self.proc_dim, self.proc_dim),
                 )
-                self.endo_score_head = nn.Linear(self.proc_dim, 1)
+                self.proc_score_head = nn.Linear(self.proc_dim, 1)
+                if self.processing_style == "dual_latent":
+                    self.endo_proc_proj = nn.Sequential(
+                        nn.LayerNorm(conv_feat_dim),
+                        nn.Linear(conv_feat_dim, self.proc_dim),
+                        nn.GELU(),
+                        nn.Linear(self.proc_dim, self.proc_dim),
+                    )
+                    self.endo_score_head = nn.Linear(self.proc_dim, 1)
 
     def forward_batch(
         self,
@@ -1312,6 +1667,27 @@ class UnifiedProcessingAndFlux(nn.Module):
                 [conv[:, w], conv[row_idx, c_pos], in_max, pep_mean, enz_e, nt_t, ct_t], dim=-1
             )
             loc_e = self.source_loc_emb(torch.from_numpy(loc_np).to(device=dev))
+            if self.processing_style == "multi_latent_learned":
+                k_ch = self.num_proc_latents
+                z_multi = self.multi_proc_proj(conv_feats).view(n, k_ch, self.proc_dim)
+                z_multi = keep.view(n, 1, 1) * (z_multi + loc_e.unsqueeze(1))
+                enz_w = F.softmax(self.enzyme_channel_gate(enz_e), dim=-1)  # (N, K)
+                z_read = torch.einsum("nk,nkd->nd", enz_w, z_multi)
+                proc_sc = keep * (
+                    self.enzyme_score_head(torch.cat([z_read, enz_e], dim=-1)).squeeze(-1)
+                    + src_expr
+                )
+                return {
+                    "z_proc": z_multi,
+                    "z_endo": z_read,
+                    "log_j_avail": proc_sc,
+                    "route_log_j_avail": proc_sc.unsqueeze(-1).expand(-1, NUM_TRAFFICKING_ROUTES),
+                    "productive_cleavage": proc_sc,
+                    "destructive_internal": torch.zeros((n,), device=dev, dtype=dt),
+                    "endo_cleavage": proc_sc,
+                    "apc_state": apc_vec,
+                    "pathway_gates": pw_gates,
+                }
             z_proc = keep.unsqueeze(-1) * (self.proc_proj(conv_feats) + loc_e)
             proc_sc = keep * (self.proc_score_head(z_proc).squeeze(-1) + src_expr)
             if self.processing_style == "dual_latent":
@@ -1446,11 +1822,16 @@ class UnifiedLoadingAndSurface(nn.Module):
             "five_route_biophys"
             if self.arch_variant == "v5_biophys_fixed"
             else (
-                "dual_gate_film"
-                if self.arch_variant in ("v4_dual_proc_latent", "v4_dual_geom_latent")
-                else "general_film"
+                "multi_gate_film"
+                if self.arch_variant == "v0_pure_learned"
+                else (
+                    "dual_gate_film"
+                    if self.arch_variant in ("v4_dual_proc_latent", "v4_dual_geom_latent")
+                    else "general_film"
+                )
             )
         )
+        self.num_proc_latents = 4 if self.loading_style == "multi_gate_film" else 2
         self.proc_dim = int(config.proc_dim)
         self.pres_dim = int(config.pres_dim)
         self.aff_scale_raw = nn.Parameter(torch.tensor(1.5))
@@ -1496,12 +1877,12 @@ class UnifiedLoadingAndSurface(nn.Module):
             nn.init.zeros_(s2_lin.weight)
             self.mhc_s1_proj = s1_lin
             self.mhc_s2_proj = s2_lin
-            if self.loading_style == "dual_gate_film":
+            if self.loading_style in ("dual_gate_film", "multi_gate_film"):
                 self.comp_gate = nn.Sequential(
                     nn.LayerNorm(mhc_dim + config.apc_dim),
                     nn.Linear(mhc_dim + config.apc_dim, 32),
                     nn.GELU(),
-                    nn.Linear(32, 2),
+                    nn.Linear(32, self.num_proc_latents),
                 )
             trunk_in = d + self.proc_dim + mhc_dim + 2
             self.pres_trunk = nn.Sequential(
@@ -1558,7 +1939,11 @@ class UnifiedLoadingAndSurface(nn.Module):
             if enc_s2 is not None and has_s2 is not None:
                 mhc_vec = mhc_vec + has_s2.unsqueeze(-1) * self.mhc_s2_proj(enc_s2)
             assert z_proc is not None
-            if self.loading_style == "dual_gate_film" and z_endo is not None:
+            if self.loading_style == "multi_gate_film" and z_proc.ndim == 3:
+                comp_w = F.softmax(self.comp_gate(torch.cat([mhc_vec, apc_vec], dim=-1)), dim=-1)
+                z_proc_eff = torch.einsum("mk,mkd->md", comp_w, z_proc)
+                route_w = comp_w
+            elif self.loading_style == "dual_gate_film" and z_endo is not None:
                 comp_w = F.softmax(self.comp_gate(torch.cat([mhc_vec, apc_vec], dim=-1)), dim=-1)
                 z_proc_eff = comp_w[:, 0:1] * z_proc + comp_w[:, 1:2] * z_endo
                 route_w = comp_w
