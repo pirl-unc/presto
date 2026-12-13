@@ -1370,6 +1370,7 @@ def test_five_version_causal_latent_spectrum_and_bounded_allele_swap() -> None:
             allele_swap_weight=0.06,
             allele_swap_temperature=0.50,
             allele_swap_margin=1.5,
+            use_bf16=True,
         )
         assert met["loss_total"] > 0.0 and torch.isfinite(torch.tensor(met["loss_total"]))
         for m_name in ("encoder", "groove_physics", "processing_flux", "loading_surface"):

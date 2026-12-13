@@ -804,10 +804,10 @@ class GroovePhysicsCore(nn.Module):
                 dg_pb, koff_pb, elut_pb, pk_hid = self.pocket_basis.forward_precomputed(
                     core_ids_t, v_u, mb_u, al_idxs, pfr_gated_all.index_select(0, r_idxs)
                 )
-                dg_pb_all.index_copy_(0, r_idxs, dg_pb)
-                koff_pb_all.index_copy_(0, r_idxs, koff_pb)
-                elut_pb_all.index_copy_(0, r_idxs, elut_pb)
-                pk_hid_all.index_copy_(0, r_idxs, pk_hid)
+                dg_pb_all.index_copy_(0, r_idxs, dg_pb.to(dtype=dt))
+                koff_pb_all.index_copy_(0, r_idxs, koff_pb.to(dtype=dt))
+                elut_pb_all.index_copy_(0, r_idxs, elut_pb.to(dtype=dt))
+                pk_hid_all.index_copy_(0, r_idxs, pk_hid.to(dtype=dt))
             if self.pocket_hid_proj is not None:
                 reg_hidden = reg_hidden + self.pocket_hid_proj(pk_hid_all)
 
@@ -850,7 +850,7 @@ class GroovePhysicsCore(nn.Module):
         log10_kd = -lse_neg / beta_p
 
         pooled_hidden = torch.zeros((n_pairs, self.d_model), device=dev, dtype=dt).index_add_(
-            0, r_pair_t, reg_weights.unsqueeze(-1) * reg_hidden
+            0, r_pair_t, (reg_weights.unsqueeze(-1) * reg_hidden).to(dtype=dt)
         )
 
         # Decoupled kinetic stability head: inherits equilibrium affinity (detached!) + learns
@@ -859,7 +859,7 @@ class GroovePhysicsCore(nn.Module):
         log10_hl = self.hl_bias + hl_kd_term + self.koff_head(pooled_hidden).squeeze(-1)
         if self.use_pocket_basis:
             koff_pb_pooled = torch.zeros((n_pairs,), device=dev, dtype=dt).index_add_(
-                0, r_pair_t, reg_weights * koff_pb_all
+                0, r_pair_t, (reg_weights * koff_pb_all).to(dtype=dt)
             )
             log10_hl = log10_hl - self.pocket_koff_scale * koff_pb_pooled
         # Exact physical identities preserved: t_1/2 = ln(2)/k_off and K_d = k_off/k_on
@@ -889,7 +889,7 @@ class GroovePhysicsCore(nn.Module):
             elut_contact = (
                 self.pocket_elut_scale
                 * torch.zeros((n_pairs,), device=dev, dtype=dt).index_add_(
-                    0, r_pair_t, reg_weights * elut_pb_all
+                    0, r_pair_t, (reg_weights * elut_pb_all).to(dtype=dt)
                 )
                 + al_len_delta
             )
