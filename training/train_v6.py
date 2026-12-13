@@ -147,6 +147,8 @@ def build_v6_param_groups(
         "signal_nterm_bonus",
         "empty_a_cost_raw",
         "empty_f_cost_raw",
+        "ctx_direct",
+        "apc_proc_direct",
     )
     pocket_keys = (
         "pocket_basis.pep_u",

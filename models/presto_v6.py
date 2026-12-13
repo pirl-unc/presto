@@ -1421,6 +1421,12 @@ class UnifiedProcessingAndFlux(nn.Module):
                 nn.GELU(),
                 nn.Linear(self.proc_dim, 1),
             )
+            self.apc_proc_shift: nn.Linear | None = nn.Linear(
+                self.apc_dim, self.proc_dim, bias=False
+            )
+            self.apc_proc_direct: nn.Linear | None = nn.Linear(self.apc_dim, 1, bias=False)
+            nn.init.zeros_(self.apc_proc_shift.weight)
+            nn.init.zeros_(self.apc_proc_direct.weight)
         else:
             # Clean general latent processing vector(s) z_proc [N, proc_dim] (no rigid flux eqs).
             # Preserve exact attribute declaration order for optimizer_state_dict resume parity!
@@ -1444,6 +1450,14 @@ class UnifiedProcessingAndFlux(nn.Module):
                     nn.Linear(self.proc_dim, self.proc_dim),
                 )
                 self.endo_score_head = nn.Linear(self.proc_dim, 1)
+            if self.arch_variant == "v4_dual_geom_latent":
+                self.apc_proc_shift = nn.Linear(self.apc_dim, self.proc_dim, bias=False)
+                self.apc_proc_direct = nn.Linear(self.apc_dim, 1, bias=False)
+                nn.init.zeros_(self.apc_proc_shift.weight)
+                nn.init.zeros_(self.apc_proc_direct.weight)
+            else:
+                self.apc_proc_shift = None
+                self.apc_proc_direct = None
 
     def forward_batch(
         self,
@@ -1664,14 +1678,22 @@ class UnifiedProcessingAndFlux(nn.Module):
                 [conv[:, w], conv[row_idx, c_pos], in_max, pep_mean, enz_e, nt_t, ct_t], dim=-1
             )
             loc_e = self.source_loc_emb(torch.from_numpy(loc_np).to(device=dev))
+            apc_p_shift = self.apc_proc_shift(apc_vec) if self.apc_proc_shift is not None else None
+            apc_p_dir = (
+                self.apc_proc_direct(apc_vec).squeeze(-1)
+                if self.apc_proc_direct is not None
+                else 0.0
+            )
             if self.processing_style == "multi_latent_learned":
                 k_ch = self.num_proc_latents
                 z_multi = self.multi_proc_proj(conv_feats).view(n, k_ch, self.proc_dim)
-                z_multi = keep.view(n, 1, 1) * (z_multi + loc_e.unsqueeze(1))
+                z_add = loc_e if apc_p_shift is None else (loc_e + apc_p_shift)
+                z_multi = keep.view(n, 1, 1) * (z_multi + z_add.unsqueeze(1))
                 enz_w = F.softmax(self.enzyme_channel_gate(enz_e), dim=-1)  # (N, K)
                 z_read = torch.einsum("nk,nkd->nd", enz_w, z_multi)
                 proc_sc = keep * (
                     self.enzyme_score_head(torch.cat([z_read, enz_e], dim=-1)).squeeze(-1)
+                    + apc_p_dir
                     + src_expr
                 )
                 return {
@@ -1685,11 +1707,12 @@ class UnifiedProcessingAndFlux(nn.Module):
                     "apc_state": apc_vec,
                     "pathway_gates": pw_gates,
                 }
-            z_proc = keep.unsqueeze(-1) * (self.proc_proj(conv_feats) + loc_e)
-            proc_sc = keep * (self.proc_score_head(z_proc).squeeze(-1) + src_expr)
+            z_add = loc_e if apc_p_shift is None else (loc_e + apc_p_shift)
+            z_proc = keep.unsqueeze(-1) * (self.proc_proj(conv_feats) + z_add)
+            proc_sc = keep * (self.proc_score_head(z_proc).squeeze(-1) + apc_p_dir + src_expr)
             if self.processing_style == "dual_latent":
-                z_endo = keep.unsqueeze(-1) * (self.endo_proc_proj(conv_feats) + loc_e)
-                endo_sc = keep * (self.endo_score_head(z_endo).squeeze(-1) + src_expr)
+                z_endo = keep.unsqueeze(-1) * (self.endo_proc_proj(conv_feats) + z_add)
+                endo_sc = keep * (self.endo_score_head(z_endo).squeeze(-1) + apc_p_dir + src_expr)
             else:
                 z_endo = z_proc
                 endo_sc = proc_sc
