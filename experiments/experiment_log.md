@@ -1,3 +1,25 @@
+## 2026-12-13 — Presto V6 5-Version Causal Latent Spectrum (`v1`–`v5`), V6.5 (`L_15M` @ 4k / `v0_pure_learned`), and V7 Zero-Sidecar Holistic Wave 10 Launch
+
+- **Agent/model:** Antigravity / Claude
+- **Directories:**
+  - 5-Version Spectrum (Complete 5/5): [2026-12-13_0105_antigravity_presto-v6-5version-causal-latent-spectrum](2026-12-13_0105_antigravity_presto-v6-5version-causal-latent-spectrum/README.md)
+  - V6.5 Synthesis & Scale (`L_15M` @ 4k + `v0_pure_learned` @ 2k): [2026-12-13_1120_antigravity_presto-v65-dual-geom-latent-and-scale](2026-12-13_1120_antigravity_presto-v65-dual-geom-latent-and-scale/README.md)
+  - V7 Zero-Sidecar Holistic Gradient Flow + Wave 10 (Live): [2026-12-13_2050_antigravity_presto-v7-zero-sidecar-holistic-wave10](2026-12-13_2050_antigravity_presto-v7-zero-sidecar-holistic-wave10/README.md)
+- **Git commit:** `b2616019` (`feat/v6-unified-causal-presto`)
+- **Dataset & curation contract:** Held-out `TEST` strictly sealed (`test_accessed = False` across all runs & shards). `v1`–`v5` controlled under `pool_cap_mode=uniform_450k` (`450k` Cls I elut, `350k` Cls II elut, `134k/71k` Cls I bind, `63k/462k` Cls II bind, `20,728` clean stability with `1,941` unit-suspect `1014192/1014194` rows strictly rank-only, `125k/65k` CD8+/CD4+ T-cell, `120k` bulk proteomics, `200k` APC KO contrasts, `8.1k–24.4k` Q1 direct cleavage/TAP); 100% 4-domain MHC stalks; `use_thymic_tolerance = False`; zero `mhc_class` labels anywhere in the model. Wave 10 (`hitlist 2.127.0`) adds `923,656` leak-free specialized rows (`777.9k` continuous yeast display, `60.9k` full Q1 incl. `soh2024_digestion` & `maben_2021_erap1_kinetics`, `21.2k` synthetic `proteometools_ms1`, `43.0k` `HLA-E` × `NKG2A_CD94`/`NKG2C_CD94`, `20.7k` quantitative abundance incl. `bergseng_2015_dq`/`pollock_2021`/`wu_2019`).
+- **Held-out Validation Summary (`test_accessed = False`, EMA, % of Best External SoTA):**
+
+| Run / Variant (`#params`) | Step (GPU) | `1:99 I` (`Phys / MS`) | `1:999 I` (`Phys`) | `1:99 II` (`Phys / MS`) | `1:999 II` | `IC50 I` / `IC50 II` | `Clean HL74` | `CD8+` (`all / act`) | `Chicken II` (`0` ovlp) | Gates (`1/2/4`) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `v1_minimal_latent` (`5.60M`) | 3k (`L4`) | `0.382 / 0.411` (`74.0%`) | `0.104` (`44.7%`) | `0.242 / 0.258` (`55.8%`) | `0.058` | `0.607 / 0.377` | `0.071` | `0.634` (`97.4%`) | `0.836` | `PASS/PASS/PASS` |
+| `v2_imgt_latent` (`5.65M`) | 3k (`L4`) | `0.408 / 0.408` (`79.1%`) | `0.133` (`57.2%`) | `0.217 / 0.217` (`50.0%`) | `0.075` | `0.621 / 0.381` | `0.096` | `0.636` (`97.8%`) | `0.744` | `PASS/FAIL/PASS` |
+| `v3_pocket_latent` (`5.84M`) | 3k (`G4`) | `0.474 / 0.470` (`91.9%`) | `0.219` (`94.5%`) | `0.200 / 0.242` (`46.2%`) | `0.058` | `0.664 / 0.422` | `0.151` | `0.638` (`98.0%`) | `0.807` | `PASS/FAIL/PASS` |
+| **`v4_dual_proc_latent`** (`5.87M`) | **3k (`G4→A100`)** | `0.469 / 0.482` (`90.8%`) | **`0.2382`** (**`102.6%`**) | `0.308 / 0.308` (`71.2%`) | `0.108` | `0.677 / 0.420` | `0.185` | **`0.655`** (**`100.6%`**) | `0.785` | **`PASS/PASS/PASS`** |
+| `v5_biophys_fixed` (`5.81M`) | 3k (`G4`) | `0.476 / 0.475` (`92.3%`) | `0.209` (`90.2%`) | `0.192 / 0.208` (`44.2%`) | `0.058` | `0.660 / 0.391` | **`0.264`** (`I-flu 0.628`) | `0.525` (`80.7%`) | `0.711` | `PASS/PASS/PASS` |
+| **`v4_dual_geom_latent` `L_15M`** (`16.04M`, full) | **4k (`A100-40GB`)** | **`0.496 / 0.496`** (**`96.0%`**) | **`0.2349`** (**`101.2%`**) | **`0.325 / 0.350`** (`75.0%`) | **`0.1583`** (`65.5%`) | **`0.690 / 0.474`** | `0.174` | `0.649 / 0.701` (`CD4 MM 0.700`) | **`0.8763`** (`PPV 0.430`) | **`PASS/PASS/PASS`** |
+
+- **Winner & Next Step:** `v4_dual_proc_latent` won the 5-version sweep and `v4_dual_geom_latent` (`L_15M` @ 4k) pushed zero-overlap `Chicken II` to `0.8763`, `MEROPS CatS` to `0.9057`, and `1:999 I Pure-Physics` to `101.2%` MHCf / `102.7%` NMP with all 3 Codex Gates `PASS`. Launched **`v7_holistic_learned` + Wave 10** (`M` on Colab `L4` and `L` full-corpus on Colab `G4`) eliminating all sidecars (`imgt_groove`, `groove_geometry`, `peptide_biophys_25`, `HumanThymicIndex`) and unblocking all 5 severed gradient firewalls.
+
 ## 2026-10-16 — Molecular MHC species and independent source-role audit
 
 - **Agent/model:** Codex / GPT-6; [experiment and reproduction](2026-10-16_1440_codex_molecular-species-lineage/README.md).
