@@ -222,17 +222,18 @@ DEFAULT_TCELL_FAMILIES: tuple[str, ...] = (
 def _segment_logsumexp_and_softmax(
     values: torch.Tensor, seg_ids: torch.Tensor, n_segs: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Numerically stable vectorized segment logsumexp + softmax (CPU & CUDA, zero loops)."""
+    """Numerically stable vectorized segment logsumexp + softmax (CPU & CUDA bf16-safe)."""
     dev, dt = values.device, values.dtype
-    seg_max = torch.full((n_segs,), -1e9, device=dev, dtype=dt)
-    seg_max.scatter_reduce_(0, seg_ids, values.detach(), reduce="amax", include_self=False)
-    shifted = values - seg_max.index_select(0, seg_ids)
+    vf = values.float()
+    seg_max = torch.full((n_segs,), -1e9, device=dev, dtype=torch.float32)
+    seg_max.scatter_reduce_(0, seg_ids, vf.detach(), reduce="amax", include_self=False)
+    shifted = vf - seg_max.index_select(0, seg_ids)
     exp_v = torch.exp(shifted)
-    seg_sum = torch.zeros((n_segs,), device=dev, dtype=dt)
+    seg_sum = torch.zeros((n_segs,), device=dev, dtype=torch.float32)
     seg_sum.index_add_(0, seg_ids, exp_v)
     lse = seg_max + torch.log(seg_sum.clamp_min(1e-30))
     weights = exp_v / seg_sum.index_select(0, seg_ids).clamp_min(1e-30)
-    return lse, weights
+    return lse.to(dtype=dt), weights.to(dtype=dt)
 
 
 def _grad_scale(x: torch.Tensor, scale: float) -> torch.Tensor:

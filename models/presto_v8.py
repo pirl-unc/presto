@@ -1043,7 +1043,7 @@ class PrestoV8(nn.Module):
             hc = (
                 hc + self.pb_ffn_down_2(F.silu(self.pb_ffn_gate_2(fn2)) * self.pb_ffn_up_2(fn2))
             ) * pv_c
-            h_pair[s0:s1] = hc
+            h_pair[s0:s1] = hc.to(dtype=dt)
 
         beta_p = beta_u.index_select(0, pair_al_t)
         e_pos = self.pos_energy_head(h_pair).squeeze(-1)
@@ -1242,8 +1242,8 @@ class PrestoV8(nn.Module):
         n_cands = c_cur
         row_pres_mu = torch.zeros((n,), device=dev, dtype=dt)
         row_pres_logvar = torch.zeros((n,), device=dev, dtype=dt)
-        row_obs_mu = ms_det_mu.clone()
-        row_obs_logvar = ms_det_logvar.clone()
+        row_obs_mu = ms_det_mu.to(dtype=dt).clone()
+        row_obs_logvar = ms_det_logvar.to(dtype=dt).clone()
         row_best_q0 = [-1] * n
         row_best_sf = [-1] * n
 

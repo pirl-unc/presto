@@ -612,11 +612,18 @@ def test_all_four_interaction_modes_forward_backward_and_bf16(mode: str) -> None
     assert model.groove_cross_gate is not None
     assert model.groove_cross_gate.grad is not None
 
-    # Verify bf16 autocast also runs without NaNs on CPU
+    # Verify bf16 autocast on full all-modality batch AND direct bf16 segment-softmax safety!
     metrics_bf16 = train_step_v8(
-        model, opt, rows[:10], apc_contrast_rows=contrasts[:1], use_bf16=True
+        model, opt, rows, apc_contrast_rows=contrasts, famo_balancer=famo, use_bf16=True
     )
     assert torch.isfinite(torch.tensor(metrics_bf16["loss_total"]))
+    from presto.models.presto_v6 import _segment_logsumexp_and_softmax
+
+    lse_bf, w_bf = _segment_logsumexp_and_softmax(
+        torch.randn(6, dtype=torch.bfloat16), torch.tensor([0, 0, 1, 2, 2, 2]), 3
+    )
+    assert lse_bf.dtype == torch.bfloat16 and w_bf.dtype == torch.bfloat16
+    assert torch.isfinite(lse_bf).all() and torch.isfinite(w_bf).all()
 
 
 def test_strict_gate4_causal_invariance_and_exact_zero_at_wt() -> None:
