@@ -1,0 +1,870 @@
+"""Comprehensive tests for Presto V8 (zero-sidecar latent-chain + InteractionNode DAG)."""
+
+from __future__ import annotations
+
+import copy
+
+import pytest
+import torch
+
+from presto.data.assay_measurement import AssayMethod
+from presto.data.biology_sequences import (
+    resolve_cytokine_sequences,
+    resolve_enzyme_sequences,
+    resolve_gene_sequences,
+    resolve_intervention_sequences,
+)
+from presto.data.modular import (
+    Component,
+    Context,
+    ContextAssertion,
+    Exposure,
+    MHCInput,
+    Observation,
+    SourceJunction,
+)
+from presto.data.tcell_assay import TCellTrack
+from presto.models.presto_v8 import (
+    VALID_INTERACTION_MODES,
+    InteractionNode,
+    PrestoV8,
+    PrestoV8Config,
+    ZeroAtWTContextModulator,
+)
+from presto.training.apc_contrasts import QUANT_CONTRAST_KEY
+from presto.training.famo import FAMOBalancer
+from presto.training.train_v6 import UNIFIED_FAMO_FAMILIES
+from presto.training.train_v8 import (
+    _implied_lod_margin_terms,
+    _within_study_pearson_terms,
+    compute_v8_apc_contrast_loss,
+    heteroscedastic_tobit_loss,
+    train_step_v8,
+)
+
+# Realistic short groove & stalk sequences (distinct Class I and Class II)
+_HLA_A2_G1 = (
+    "GSHSMRYFFTSVSRPGRGEPRFIAVGYVDDTQFVRFDSDAASQRMEPRAPWIEQEGPEYWDGETRKVKAHSQTHRVDLGTLRGYYNQSEA"
+)
+_HLA_A2_G2 = (
+    "GSHTVQRMYGCDVGSDWRFLRGYHQYAYDGKDYIALKEDLRSWTAADMAAQTTKHKWEAAHVAEQLRAYLEGTCVEWLRRYLENGKETLQRT"
+)
+_HLA_A2_S1 = (
+    "APKTHMTHHAVSDHEATLRCWALSFYPAEITLTWQRDGEDQTQDTELVETRPAGDGTFQKWAAVVVPSGQEQRYTCHVQHEGLPKPLTLRW"
+)
+_B2M_S2 = (
+    "IQRTPKIQVYSRHPAENGKSNFLNCYVSGFHPSDIEVDLLKNGERIEKVE"
+    "HSDLSFSKDWSFYLLYYTEFTPTEKDEYACRVNHVTLSQPKIVKWDRDM"
+)
+
+_HLA_E_G1 = (
+    "GSHSLKYFHTSVSRPGRGEPRFISVGYVDDTQFVRFDNDAASPRMVPRAPWMEQEGSEYWDRETRSARDTAQIFRVNLRTLRGYYNQSEA"
+)
+_HLA_E_G2 = (
+    "GSHTLQWMHGCELGPDGRFLRGYEQFAYDGKDYLTLNEDLRSWTAVDTAAQISEQKSNDASEAEHQRAYLEDTCVEWLHKYLEKGKETLLHL"
+)
+
+_HLA_DR1_G1 = "IKEEHVIIQAEFYLNPDQSGEFMFDFDGDEIFHVDMAKKETVWRLEEFGRFASFEAQGALANIAVDKANLEIMTKRSNYTPITN"
+_HLA_DR1_G2 = (
+    "GDTRPRFLWQLKFECHFFNGTERVRLLERCIYNQEESVRFDSDVGEY"
+    "RAVTELGRPDAEYWNSQKDLLEQRRAAVDTYCRHNYGVGESFTVQRRV"
+)
+
+_TCR_A = (
+    "QKEVEQNSGPLSVPEGAIASLNCTYSDRGSQSFFWYRQYSGKSPELIMFIYSN"
+    "GDKEDGRFTAQLNKASQYVSLLIRDSQPSDSATYLCAVTTDSWGKLQFGAGTQVVVTP"
+)
+_TCR_B = (
+    "NAGVTQTPKFQVLKTGQSMTLQCAQDMNHEYMSWYRQDPGMGLRLIHYSVGAGI"
+    "TDQGEVPNGYNVSRSTTEDFPLRLLSAAPSQTSVYFCASSYVGNTGELFFGEGSRLTVL"
+)
+
+
+def _mhc_a2() -> MHCInput:
+    return MHCInput(
+        groove1=_HLA_A2_G1,
+        groove2=_HLA_A2_G2,
+        stalk1=_HLA_A2_S1,
+        stalk2=_B2M_S2,
+        grooves_on_same_chain=True,
+        species1="Homo sapiens",
+        species2="Homo sapiens",
+    )
+
+
+def _mhc_e() -> MHCInput:
+    return MHCInput(
+        groove1=_HLA_E_G1,
+        groove2=_HLA_E_G2,
+        stalk1=_HLA_A2_S1,
+        stalk2=_B2M_S2,
+        grooves_on_same_chain=True,
+        species1="Homo sapiens",
+        species2="Homo sapiens",
+    )
+
+
+def _mhc_dr1() -> MHCInput:
+    return MHCInput(
+        groove1=_HLA_DR1_G1,
+        groove2=_HLA_DR1_G2,
+        grooves_on_same_chain=False,
+        species1="Homo sapiens",
+        species2="Homo sapiens",
+    )
+
+
+def _tiny_v8(mode: str = "gated_add_hadamard", seed: int = 7) -> PrestoV8:
+    torch.manual_seed(seed)
+    cfg = PrestoV8Config(
+        d_model=48,
+        n_layers=1,
+        n_heads=4,
+        d_ff=96,
+        dropout=0.0,
+        interaction_mode=mode,
+        n_pockets=8,
+        n_pool_queries=2,
+        d_ctx=32,
+    )
+    return PrestoV8(cfg)
+
+
+def _build_all_modality_batch() -> tuple[list[Observation], list[Observation]]:
+    """Build a realistic batch hitting all 11 unified FAMO families + paired TCR + junctions."""
+    a2 = _mhc_a2()
+    he = _mhc_e()
+    dr1 = _mhc_dr1()
+
+    rows: list[Observation] = [
+        # 1. Calibrated affinity (exact + right-censored + qualitative)
+        Observation(
+            observation_id="aff_1",
+            source="iedb",
+            endpoint="ic50",
+            peptide="NLVPMVATV",
+            mhc=(a2,),
+            value=12.0,
+            unit="nM",
+            qualifier="=",
+            assay_method=AssayMethod(
+                preparation="purified", mechanism="competitive", detector="fluorescence"
+            ),
+            provenance={"study_key": "st_aff", "n_replicates": 3},
+        ),
+        Observation(
+            observation_id="aff_2",
+            source="iedb",
+            endpoint="ic50",
+            peptide="GILGFVFTL",
+            mhc=(a2,),
+            value=850.0,
+            unit="nM",
+            qualifier="=",
+            assay_method=AssayMethod(
+                preparation="purified", mechanism="competitive", detector="fluorescence"
+            ),
+            provenance={"study_key": "st_aff"},
+        ),
+        Observation(
+            observation_id="aff_3",
+            source="iedb",
+            endpoint="ic50",
+            peptide="AAAAAAAAA",
+            mhc=(a2,),
+            value=50000.0,
+            unit="nM",
+            qualifier=">",
+            provenance={"study_key": "st_aff"},
+        ),
+        Observation(
+            observation_id="qual_1",
+            source="iedb",
+            endpoint="qualitative_binding",
+            peptide="YLQPRTFLL",
+            mhc=(a2,),
+            value=1.0,
+            unit="binary",
+        ),
+        # 2. Uncalibrated yeast display (observed + below_lod implied LoD!)
+        Observation(
+            observation_id="yeast_1",
+            source="holec_2025_sct_class1_yeast",
+            endpoint="pmhc_quantity:holec_2025_sct_class1_yeast",
+            peptide="NLVPMVATV",
+            mhc=(a2,),
+            value=2.4,
+            qualifier="=",
+        ),
+        Observation(
+            observation_id="yeast_2",
+            source="holec_2025_sct_class1_yeast",
+            endpoint="pmhc_quantity:holec_2025_sct_class1_yeast",
+            peptide="GILGFVFTL",
+            mhc=(a2,),
+            value=0.9,
+            qualifier="=",
+        ),
+        Observation(
+            observation_id="yeast_3",
+            source="holec_2025_sct_class1_yeast",
+            endpoint="pmhc_quantity:holec_2025_sct_class1_yeast",
+            peptide="YLQPRTFLL",
+            mhc=(a2,),
+            value=-0.3,
+            qualifier="=",
+        ),
+        Observation(
+            observation_id="yeast_lod",
+            source="holec_2025_sct_class1_yeast",
+            endpoint="pmhc_quantity:holec_2025_sct_class1_yeast",
+            peptide="DDDDDDDDD",
+            mhc=(a2,),
+            value=-1.36,
+            qualifier="<",
+        ),
+        # 3. Stability (clean half_life + Tm + quarantined 1014192 rank-only)
+        Observation(
+            observation_id="stab_1",
+            source="iedb",
+            endpoint="half_life",
+            peptide="NLVPMVATV",
+            mhc=(a2,),
+            value=360.0,
+            unit="min",
+            qualifier="=",
+            provenance={"reference_id": "clean_ref"},
+        ),
+        Observation(
+            observation_id="stab_2",
+            source="iedb",
+            endpoint="half_life",
+            peptide="GILGFVFTL",
+            mhc=(a2,),
+            value=45.0,
+            unit="min",
+            qualifier="=",
+            provenance={"reference_id": "clean_ref"},
+        ),
+        Observation(
+            observation_id="stab_tm",
+            source="iedb",
+            endpoint="tm",
+            peptide="NLVPMVATV",
+            mhc=(a2,),
+            value=62.5,
+            unit="C",
+            qualifier="=",
+        ),
+        Observation(
+            observation_id="stab_susp_1",
+            source="iedb",
+            endpoint="half_life",
+            peptide="YLQPRTFLL",
+            mhc=(a2,),
+            value=10.0,
+            unit="min",
+            qualifier="=",
+            provenance={"reference_id": "http://www.iedb.org/reference/1014192"},
+        ),
+        Observation(
+            observation_id="stab_susp_2",
+            source="iedb",
+            endpoint="half_life",
+            peptide="SLLQHLIGL",
+            mhc=(a2,),
+            value=2.0,
+            unit="min",
+            qualifier="=",
+            provenance={"reference_id": "http://www.iedb.org/reference/1014192"},
+        ),
+        # 4. Direct processing (proteasome cleavage with yield_z + TAP transport + CatS)
+        Observation(
+            observation_id="proc_1",
+            source="soh2024_digestion",
+            endpoint="digest_observation",
+            peptide="NLVPMVATV",
+            value=1.0,
+            unit="binary",
+            context=Context(enzyme="proteasome_20s", source_n="AGILARN", source_c="QGQNLKY"),
+            provenance={"yield_z": 1.4},
+        ),
+        Observation(
+            observation_id="proc_2",
+            source="soh2024_digestion",
+            endpoint="digest_observation",
+            peptide="GILGFVFTL",
+            value=1.0,
+            unit="binary",
+            context=Context(enzyme="proteasome_20s", source_n="KLTKGIL", source_c="TVPSERG"),
+            provenance={"yield_z": 0.2},
+        ),
+        Observation(
+            observation_id="proc_3",
+            source="soh2024_digestion",
+            endpoint="digest_observation",
+            peptide="AAAAAAAAA",
+            value=0.0,
+            unit="binary",
+            context=Context(enzyme="proteasome_20s", source_n="PPPPPPP", source_c="PPPPPPP"),
+            provenance={"yield_z": -1.1},
+        ),
+        Observation(
+            observation_id="proc_tap",
+            source="deeptap",
+            endpoint="proteasome_observation",
+            peptide="NLVPMVATV",
+            value=1.0,
+            unit="binary",
+            context=Context(enzyme="tap"),
+        ),
+        Observation(
+            observation_id="proc_cats",
+            source="merops",
+            endpoint="digest_observation",
+            peptide="PKYVKQNTLKLAT",
+            value=1.0,
+            unit="binary",
+            context=Context(enzyme="cathepsin_s", source_n="QLEAVLP", source_c="GMRNVPE"),
+        ),
+        # 5. Elution positive + multi-allele bag + in-bag decoy (plus multi-junction!)
+        Observation(
+            observation_id="elut_pos",
+            source="ms_elution",
+            endpoint="elution_observation",
+            peptide="NLVPMVATV",
+            mhc=(a2, dr1),
+            value=1.0,
+            unit="binary",
+            context=Context(
+                candidate_junctions=(
+                    SourceJunction(source_n="AGILARN", source_c="QGQNLKY"),
+                    SourceJunction(source_n="MKSTVLA", source_c="DERFGHK", n_terminus=True),
+                ),
+                ms_assay={"alkylation": "carbamidomethyl", "fragmentation": "hcd"},
+            ),
+        ),
+        Observation(
+            observation_id="elut_neg",
+            source="ms_elution",
+            endpoint="elution_observation",
+            peptide="VVVVVVVVV",
+            mhc=(a2, dr1),
+            value=0.0,
+            unit="binary",
+            context=Context(ms_assay={"alkylation": "carbamidomethyl", "fragmentation": "hcd"}),
+            provenance={"parent_observation_id": "elut_pos"},
+        ),
+        # 6. Quantitative surface abundance (calibrated copies/cell + uncalibrated elution_quantity)
+        Observation(
+            observation_id="qab_cal",
+            source="tomahaq_abs",
+            endpoint="cellular_quantity:copies_per_cell",
+            peptide="NLVPMVATV",
+            mhc=(a2,),
+            value=2.1,
+            qualifier="=",
+        ),
+        Observation(
+            observation_id="qab_rel_1",
+            source="bergseng_2015_dq",
+            endpoint="elution_quantity:bergseng_2015_dq",
+            peptide="PKYVKQNTLKLAT",
+            mhc=(dr1,),
+            value=1.5,
+        ),
+        Observation(
+            observation_id="qab_rel_2",
+            source="bergseng_2015_dq",
+            endpoint="elution_quantity:bergseng_2015_dq",
+            peptide="GELIGILNAAKVPAD",
+            mhc=(dr1,),
+            value=0.2,
+        ),
+        Observation(
+            observation_id="qab_rel_3",
+            source="bergseng_2015_dq",
+            endpoint="elution_quantity:bergseng_2015_dq",
+            peptide="AAYVKQNTLKLAT",
+            mhc=(dr1,),
+            value=-0.9,
+        ),
+        # 7. Isolated synthetic MS1 detectability + intensity
+        Observation(
+            observation_id="ms1_1",
+            source="proteometools_ms1",
+            endpoint="ms_response",
+            peptide="NLVPMVATV",
+            value=1.0,
+            unit="binary",
+            context=Context(ms_assay={"fragmentation": "hcd"}),
+            provenance={"ms1_intensity_z": 1.2},
+        ),
+        Observation(
+            observation_id="ms1_2",
+            source="proteometools_ms1",
+            endpoint="ms_response",
+            peptide="GILGFVFTL",
+            value=1.0,
+            unit="binary",
+            context=Context(ms_assay={"fragmentation": "hcd"}),
+            provenance={"ms1_intensity_z": 0.1},
+        ),
+        Observation(
+            observation_id="ms1_3",
+            source="proteometools_ms1",
+            endpoint="ms_response",
+            peptide="CCCCCCCCC",
+            value=0.0,
+            unit="binary",
+            context=Context(ms_assay={"fragmentation": "hcd"}),
+            provenance={"ms1_intensity_z": -1.8},
+        ),
+        # 8. NK receptor recognition (NKG2A vs NKG2C on HLA-E!)
+        Observation(
+            observation_id="nk_a1",
+            source="huisman_2023_hlae_nkg2x",
+            endpoint="pmhc_quantity:nk_nkg2a_cd94",
+            peptide="VMAPRTLVL",
+            mhc=(he,),
+            value=1.9,
+        ),
+        Observation(
+            observation_id="nk_a2",
+            source="huisman_2023_hlae_nkg2x",
+            endpoint="pmhc_quantity:nk_nkg2a_cd94",
+            peptide="VMAPRTLIL",
+            mhc=(he,),
+            value=0.4,
+        ),
+        Observation(
+            observation_id="nk_a3",
+            source="huisman_2023_hlae_nkg2x",
+            endpoint="pmhc_quantity:nk_nkg2a_cd94",
+            peptide="VMAPRTLLL",
+            mhc=(he,),
+            value=-0.8,
+        ),
+        Observation(
+            observation_id="nk_c1",
+            source="huisman_2023_hlae_nkg2x",
+            endpoint="pmhc_quantity:nk_nkg2c_cd94",
+            peptide="VMAPRTLVL",
+            mhc=(he,),
+            value=-0.5,
+        ),
+        # 9. T-cell + Paired TCR + Coreceptor docking
+        Observation(
+            observation_id="tc_mm",
+            source="iedb",
+            endpoint="tcell_response",
+            peptide="NLVPMVATV",
+            mhc=(a2,),
+            tcr_a=_TCR_A,
+            tcr_b=_TCR_B,
+            value=1.0,
+            unit="binary",
+            context=Context(coreceptor="CD8", delivery="preformed_pmhc"),
+            tcell_track=TCellTrack(
+                family="pmhc_multimer", response="binding", method="flow_cytometry"
+            ),
+        ),
+        Observation(
+            observation_id="tc_neg",
+            source="iedb",
+            endpoint="tcell_response",
+            peptide="AAAAAAAAA",
+            mhc=(a2,),
+            value=0.0,
+            unit="binary",
+            context=Context(coreceptor="CD8", delivery="endogenous_antigen"),
+            tcell_track=TCellTrack(
+                family="soluble_factor_release", response="ifng", method="elispot"
+            ),
+        ),
+        Observation(
+            observation_id="tc_cd4",
+            source="iedb",
+            endpoint="tcell_response",
+            peptide="PKYVKQNTLKLAT",
+            mhc=(dr1,),
+            value=1.0,
+            unit="binary",
+            context=Context(coreceptor="CD4", delivery="endogenous_antigen"),
+            tcell_track=TCellTrack(
+                family="activation_or_proliferation",
+                response="proliferation",
+                method="flow_cytometry",
+            ),
+        ),
+    ]
+
+    # 10. Paired APC perturbation contrasts (calibrated KO + relative LFQ + drug inhibitor)
+    contrast_rows = [
+        Observation(
+            observation_id="ko_tapbp",
+            source="shapiro_2025",
+            endpoint="elution_observation",
+            peptide="NLVPMVATV",
+            mhc=(a2,),
+            value=1.0,
+            context=Context(
+                components={"TAPBP": Component(state="lost", activity=0.0, unit="relative")}
+            ),
+            provenance={
+                QUANT_CONTRAST_KEY: {
+                    "target_log2_fc": -3.0,
+                    "fc_censor_status": "exact",
+                    "calibration_mode": "calibrated_absolute",
+                    "plex_id": "shapiro_tapbp",
+                    "control_components": {"TAPBP": "intact"},
+                    "weight": 1.0,
+                }
+            },
+        ),
+        Observation(
+            observation_id="ko_erap1_drug",
+            source="erap1_study",
+            endpoint="elution_observation",
+            peptide="GILGFVFTL",
+            mhc=(a2,),
+            value=1.0,
+            context=Context(interventions={"erap1_inhibitor": ContextAssertion(state="present")}),
+            provenance={
+                QUANT_CONTRAST_KEY: {
+                    "target_log2_fc": 1.4,
+                    "fc_censor_status": "exact",
+                    "calibration_mode": "lfq_relative",
+                    "plex_id": "erap_plex_1",
+                    "control_interventions": {},
+                    "weight": 1.0,
+                }
+            },
+        ),
+        Observation(
+            observation_id="ko_erap1_drug_2",
+            source="erap1_study",
+            endpoint="elution_observation",
+            peptide="YLQPRTFLL",
+            mhc=(a2,),
+            value=1.0,
+            context=Context(interventions={"erap1_inhibitor": ContextAssertion(state="present")}),
+            provenance={
+                QUANT_CONTRAST_KEY: {
+                    "target_log2_fc": -1.2,
+                    "fc_censor_status": "exact",
+                    "calibration_mode": "lfq_relative",
+                    "plex_id": "erap_plex_1",
+                    "control_interventions": {},
+                    "weight": 1.0,
+                }
+            },
+        ),
+    ]
+    return rows, contrast_rows
+
+
+def test_biology_sequences_grounded_catalog_and_drug_target_sharing() -> None:
+    """Zero hashing: every APM gene, protease, cytokine, and drug maps to real AA sequences."""
+    erap1_gene = resolve_gene_sequences("ERAP1")
+    erap1_drug = resolve_intervention_sequences("erap1_inhibitor")
+    assert len(erap1_gene) >= 1
+    assert erap1_gene == erap1_drug, "erap1_inhibitor must share exact ERAP1 sequence chunks"
+
+    for sym in ("TAP1", "TAP2", "TAPBP", "TAPBPR", "HLA-DM", "HLA-DO", "B2M", "CIITA"):
+        seqs = resolve_gene_sequences(sym)
+        assert len(seqs) >= 1 and all(len(s) <= 512 for s in seqs), f"Failed for {sym}"
+    for enz in ("proteasome_20s", "immunoproteasome_20s", "cathepsin_s", "cathepsin_l", "tap"):
+        assert len(resolve_enzyme_sequences(enz)) >= 1, f"Failed for enzyme {enz}"
+    for cyt in ("IFNG", "TNFA", "IFNA", "IL4"):
+        assert len(resolve_cytokine_sequences(cyt)) >= 1, f"Failed for cytokine {cyt}"
+
+    # Novel unseen ortholog AA sequence passes directly without catalog lookup
+    novel_ortholog = "MKTLLLTLVVVTIVCLDLGYT" * 3
+    assert resolve_gene_sequences(novel_ortholog) == (novel_ortholog,)
+
+
+@pytest.mark.parametrize("mode", VALID_INTERACTION_MODES)
+def test_all_four_interaction_modes_forward_backward_and_bf16(mode: str) -> None:
+    """All 4 InteractionNode modes run cleanly with finite non-zero gradients across all stages."""
+    rows, contrasts = _build_all_modality_batch()
+    model = _tiny_v8(mode=mode)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    famo = FAMOBalancer(prior_weights={f: 1.0 for f in UNIFIED_FAMO_FAMILIES})
+
+    metrics = train_step_v8(
+        model, opt, rows, apc_contrast_rows=contrasts, famo_balancer=famo, use_bf16=False
+    )
+    assert metrics["loss_total"] > 0.0
+    assert metrics["gnorm"] > 0.0
+    for stage in (
+        "grad_encoder",
+        "grad_binding",
+        "grad_processing",
+        "grad_presentation",
+        "grad_ms_obs",
+        "grad_recognition",
+        "grad_readout",
+    ):
+        assert metrics[stage] > 0.0, f"{mode} had zero gradient in {stage}: {metrics}"
+
+    # Verify groove1 <-> groove2 cross-chain SA receives gradients
+    assert model.groove_cross_gate is not None
+    assert model.groove_cross_gate.grad is not None
+
+    # Verify bf16 autocast also runs without NaNs on CPU
+    metrics_bf16 = train_step_v8(
+        model, opt, rows[:10], apc_contrast_rows=contrasts[:1], use_bf16=True
+    )
+    assert torch.isfinite(torch.tensor(metrics_bf16["loss_total"]))
+
+
+def test_strict_gate4_causal_invariance_and_exact_zero_at_wt() -> None:
+    """Verify hard causal isolation (diff == 0.0) and exact zero-at-WT context modulation."""
+    model = _tiny_v8(mode="gated_add_hadamard")
+    model.eval()
+    a2 = _mhc_a2()
+    dr1 = _mhc_dr1()
+
+    # 1. ZeroAtWTContextModulator exact 0.0 identity at z_ctx = 0
+    mod = ZeroAtWTContextModulator(48, 32)
+    z_base = torch.randn(4, 48)
+    z_zero = torch.zeros(4, 32)
+    assert torch.equal(mod(z_base, z_zero), z_base)
+
+    # 2. Q0 (log10_kd, log10_half_life) invariant to flanks, KOs, cytokines, cell type, MS assay!
+    r_wt = Observation(
+        observation_id="wt",
+        source="iedb",
+        endpoint="ic50",
+        peptide="NLVPMVATV",
+        mhc=(a2,),
+        value=10.0,
+    )
+    r_pert = Observation(
+        observation_id="pert",
+        source="iedb",
+        endpoint="ic50",
+        peptide="NLVPMVATV",
+        mhc=(a2,),
+        value=10.0,
+        context=Context(
+            source_n="WWWWW",
+            source_c="KKKKK",
+            cell_type="dendritic_cell",
+            source_expression=500.0,
+            components={"TAP1": Component(state="lost", activity=0.0, unit="relative")},
+            cytokines={
+                "IFNG": Exposure(state="present", dose=100.0, unit="ng/ml", duration_hours=24.0)
+            },
+            ms_assay={"alkylation": "carbamidomethyl", "fragmentation": "etd"},
+        ),
+    )
+    with torch.no_grad():
+        out = model.forward_batch([r_wt, r_pert], compute_receptors=False)
+        assert float(out["z_ctx"][0].abs().max().item()) == 0.0, "WT row must have exact z_ctx == 0"
+        assert float(out["z_ctx"][1].abs().max().item()) > 0.0, "Perturbed row must have z_ctx != 0"
+        assert float((out["primary_mu"][0] - out["primary_mu"][1]).abs().item()) == 0.0
+        q0 = out["q0"]
+        pi0, pi1 = (
+            out["cand_pair_ids"][out["row_best_q0"][0]],
+            out["cand_pair_ids"][out["row_best_q0"][1]],
+        )
+        assert float((q0["log10_kd"][pi0] - q0["log10_kd"][pi1]).abs().item()) == 0.0
+        assert float((q0["log10_half_life"][pi0] - q0["log10_half_life"][pi1]).abs().item()) == 0.0
+
+    # 3. Q4 ms_detectability strictly invariant to MHC groove/stalk sequence!
+    r_ms_a = Observation(
+        observation_id="ms_a",
+        source="pt",
+        endpoint="ms_response",
+        peptide="NLVPMVATV",
+        mhc=(a2,),
+        value=1.0,
+    )
+    r_ms_b = Observation(
+        observation_id="ms_b",
+        source="pt",
+        endpoint="ms_response",
+        peptide="NLVPMVATV",
+        mhc=(dr1,),
+        value=1.0,
+    )
+    with torch.no_grad():
+        om = model.forward_batch([r_ms_a, r_ms_b], compute_receptors=False)
+        assert float((om["ms_det_mu"][0] - om["ms_det_mu"][1]).abs().item()) == 0.0
+
+    # 4. Q5 multimer & exogenous T-cell strictly invariant to cellular KOs/flanks/cytokines!
+    r_mm_wt = Observation(
+        observation_id="mm_wt",
+        source="iedb",
+        endpoint="tcell_response",
+        peptide="NLVPMVATV",
+        mhc=(a2,),
+        tcr_a=_TCR_A,
+        tcr_b=_TCR_B,
+        value=1.0,
+        tcell_track=TCellTrack(family="pmhc_multimer", response="binding", method="flow_cytometry"),
+    )
+    r_mm_ko = Observation(
+        observation_id="mm_ko",
+        source="iedb",
+        endpoint="tcell_response",
+        peptide="NLVPMVATV",
+        mhc=(a2,),
+        tcr_a=_TCR_A,
+        tcr_b=_TCR_B,
+        value=1.0,
+        context=Context(
+            source_n="QQQQQ",
+            components={"TAP1": Component(state="lost")},
+            cytokines={"IFNG": Exposure(state="present", dose=50.0, unit="ng/ml")},
+        ),
+        tcell_track=TCellTrack(family="pmhc_multimer", response="binding", method="flow_cytometry"),
+    )
+    with torch.no_grad():
+        omm = model.forward_batch([r_mm_wt, r_mm_ko], compute_receptors=False)
+        assert float((omm["primary_mu"][0] - omm["primary_mu"][1]).abs().item()) == 0.0
+
+    # 5. Terminal Output-Type Separation: assay_method / ms_assay NEVER alter upstream latents!
+    r_a1 = Observation(
+        observation_id="a1",
+        source="iedb",
+        endpoint="ic50",
+        peptide="NLVPMVATV",
+        mhc=(a2,),
+        value=10.0,
+        assay_method=AssayMethod(detector="radioactivity"),
+        context=Context(ms_assay={"alkylation": "none"}),
+    )
+    r_a2 = Observation(
+        observation_id="a2",
+        source="iedb",
+        endpoint="ic50",
+        peptide="NLVPMVATV",
+        mhc=(a2,),
+        value=10.0,
+        assay_method=AssayMethod(detector="fluorescence"),
+        context=Context(ms_assay={"alkylation": "carbamidomethyl"}),
+    )
+    with torch.no_grad():
+        oa = model.forward_batch([r_a1, r_a2], compute_receptors=False)
+        assert float((oa["row_pres_mu"][0] - oa["row_pres_mu"][1]).abs().item()) == 0.0
+        assert float((oa["z_ctx"][0] - oa["z_ctx"][1]).abs().max().item()) == 0.0
+
+
+def test_physics_matched_supervision_tobit_pearson_lod_and_unblocked_ko_grads() -> None:
+    """Verify Tobit censoring, affine-invariant Pearson, LoD margin, and un-detached KO grads."""
+    # 1. Tobit censoring directionality
+    mu_hi = torch.tensor([4.5], requires_grad=True)
+    mu_lo = torch.tensor([1.5], requires_grad=True)
+    lv = torch.zeros(1)
+    tgt = torch.tensor([3.0])
+    q_right = torch.tensor([1])  # > 3.0
+    q_left = torch.tensor([-1])  # < 3.0
+    assert (
+        heteroscedastic_tobit_loss(mu_hi, lv, tgt, q_right).item()
+        < heteroscedastic_tobit_loss(mu_lo, lv, tgt, q_right).item()
+    )
+    assert (
+        heteroscedastic_tobit_loss(mu_lo, lv, tgt, q_left).item()
+        < heteroscedastic_tobit_loss(mu_hi, lv, tgt, q_left).item()
+    )
+
+    # 2. Scale-free within-study Pearson is exactly invariant to positive affine transform a*y + b
+    preds = torch.tensor([0.3, 1.2, -0.5, 2.0])
+    y = torch.tensor([1.0, 2.0, 0.0, 3.0])
+    y_scaled = 7.3 * y + 142.5
+    keys = [("s1",)] * 4
+    l1, c1 = _within_study_pearson_terms(preds, y, keys)
+    l2, c2 = _within_study_pearson_terms(preds, y_scaled, keys)
+    assert l1 is not None and l2 is not None and c1 == 1 and c2 == 1
+    assert abs(float(l1.item()) - float(l2.item())) < 1e-5
+
+    # 3. Implied-LoD margin loss pushes observed above below_lod
+    p_good = torch.tensor([2.5, 2.0, -1.0])
+    p_bad = torch.tensor([-1.0, -0.5, 2.5])
+    l_good, _ = _implied_lod_margin_terms(p_good, [0, 0, -1], [("s1",)] * 3)
+    l_bad, _ = _implied_lod_margin_terms(p_bad, [0, 0, -1], [("s1",)] * 3)
+    assert l_good is not None and l_bad is not None and l_good.item() < l_bad.item()
+
+    # 4. Unblocked gradient flow: TAPBP KO contrast drives pocket_extractor & ctx_encoder!
+    _, contrasts = _build_all_modality_batch()
+    model = _tiny_v8(mode="gated_add_hadamard")
+    model.zero_grad(set_to_none=True)
+    closs, _ = compute_v8_apc_contrast_loss(model, contrasts[:1])
+    assert closs is not None
+    closs.backward()
+    ctx_grad = sum(
+        float(p.grad.abs().sum().item())
+        for p in model.ctx_encoder.parameters()
+        if p.grad is not None
+    )
+    pocket_grad = sum(
+        float(p.grad.abs().sum().item())
+        for p in model.pocket_extractor.parameters()
+        if p.grad is not None
+    )
+    assert ctx_grad > 0.0, "KO contrast must drive ctx_encoder"
+    assert pocket_grad > 0.0, "Un-detached KO contrast must drive pocket_extractor/z_bind!"
+
+
+def test_gate1_exact_microbatch_parity_across_all_11_families() -> None:
+    """Gate 1: micro_batch_max_rows=0 vs 3 yield identical losses & gradients."""
+    rows, contrasts = _build_all_modality_batch()
+    m_full = _tiny_v8(mode="gated_add_hadamard", seed=123)
+    m_micro = copy.deepcopy(m_full)
+
+    famo_full = FAMOBalancer(prior_weights={f: 1.0 for f in UNIFIED_FAMO_FAMILIES})
+    famo_micro = FAMOBalancer(prior_weights={f: 1.0 for f in UNIFIED_FAMO_FAMILIES})
+    opt_full = torch.optim.SGD(m_full.parameters(), lr=1e-2)
+    opt_micro = torch.optim.SGD(m_micro.parameters(), lr=1e-2)
+
+    met_full = train_step_v8(
+        m_full,
+        opt_full,
+        rows,
+        apc_contrast_rows=contrasts,
+        micro_batch_max_rows=0,
+        famo_balancer=famo_full,
+    )
+    met_micro = train_step_v8(
+        m_micro,
+        opt_micro,
+        rows,
+        apc_contrast_rows=contrasts,
+        micro_batch_max_rows=3,
+        famo_balancer=famo_micro,
+    )
+    assert met_micro["micro_batches"] > 1.0
+    assert abs(met_full["loss_total"] - met_micro["loss_total"]) < 1e-4
+
+    max_param_diff = max(
+        float((p1 - p2).abs().max().item())
+        for p1, p2 in zip(m_full.parameters(), m_micro.parameters(), strict=True)
+    )
+    assert max_param_diff < 1e-4, f"Microbatch parity violated: max_param_diff={max_param_diff}"
+
+
+def test_interaction_node_shapes_and_validation() -> None:
+    """Unit check for InteractionNode 2-input and 3-input contracts."""
+    for mode in VALID_INTERACTION_MODES:
+        n2 = InteractionNode((32, 32), 48, mode=mode, dropout=0.0)
+        y2 = n2(torch.randn(5, 32), torch.randn(5, 32))
+        assert y2.shape == (5, 48)
+        n3 = InteractionNode((32, 24, 16), 48, mode=mode, dropout=0.0)
+        y3 = n3(torch.randn(5, 32), torch.randn(5, 24), torch.randn(5, 16))
+        assert y3.shape == (5, 48)
+
+
+def test_v8_passes_codex_run_v6_mechanistic_audit() -> None:
+    """PrestoV8 passes Codex's official Gate 4 mechanistic audit out of the box."""
+    from presto.training.v6_release_gates import run_v6_mechanistic_audit
+
+    model = _tiny_v8(mode="gated_add_hadamard")
+    audit = run_v6_mechanistic_audit(model, mhc_cls1=_mhc_a2(), mhc_cls2=_mhc_dr1())
+    assert audit["seqonly_class_invariance_pass"] is True
+    assert audit["seqonly_class_invariance_max_diff"] == 0.0
+    assert set(audit["seqonly_class_invariance_by_stage"]) == {"q0", "q3", "q4", "q5"}
+    assert "dPres_I_B2M_KO" in audit["ko_counterfactual_probes"]
+    assert "sol_vs_cyto_max_diff" in audit["tcell_functional_separation"]

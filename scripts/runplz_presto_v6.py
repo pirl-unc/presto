@@ -936,6 +936,7 @@ def run_presto_v6(
         read_observations_parquet,
     )
     from presto.models.presto_v6 import PrestoV6, PrestoV6Config
+    from presto.models.presto_v8 import PrestoV8, PrestoV8Config
     from presto.training.allele_swap import AlleleSwapPool
     from presto.training.apc_contrasts import QUANT_CONTRAST_KEY
     from presto.training.causal_negatives import (
@@ -953,6 +954,7 @@ def run_presto_v6(
         is_unit_suspect_stability_row,
         train_step_v6,
     )
+    from presto.training.train_v8 import train_step_v8
 
     if resume_from and warm_start_from:
         raise ValueError("Pass at most one of resume_from (full continuation) or warm_start_from")
@@ -1517,38 +1519,54 @@ def run_presto_v6(
     hl_val = read_observations_parquet(paths["hl_val"])
     tc_val = [curate_tcell_observation(r) for r in read_observations_parquet(paths["tc_val"])]
 
-    v6_cfg = PrestoV6Config(
-        d_model=arch_dims["d_model"],
-        n_layers=arch_dims["n_layers"],
-        n_heads=arch_dims["n_heads"],
-        d_ff=arch_dims["d_ff"],
-        arch_variant=str(arch_variant),
-        pocket_rank=arch_dims["pocket_rank"],
-        pocket_hidden=arch_dims["pocket_hidden"],
-        use_thymic_tolerance=bool(use_thymic_tolerance),
-    )
-    thym_idx = None
-    if use_thymic_tolerance:
-        from presto.models.thymic_tolerance import HumanThymicIndex
+    is_v8 = str(arch_variant).startswith("v8_")
+    model: Any
+    model_cfg: PrestoV6Config | PrestoV8Config
+    if is_v8:
+        imode = str(arch_variant)[3:]
+        model_cfg = PrestoV8Config(
+            d_model=arch_dims["d_model"],
+            n_layers=arch_dims["n_layers"],
+            n_heads=arch_dims["n_heads"],
+            d_ff=arch_dims["d_ff"],
+            dropout=0.1,
+            interaction_mode=imode,
+        )
+        model = PrestoV8(model_cfg).to(device)
+        opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-2)
+    else:
+        model_cfg = PrestoV6Config(
+            d_model=arch_dims["d_model"],
+            n_layers=arch_dims["n_layers"],
+            n_heads=arch_dims["n_heads"],
+            d_ff=arch_dims["d_ff"],
+            arch_variant=str(arch_variant),
+            pocket_rank=arch_dims["pocket_rank"],
+            pocket_hidden=arch_dims["pocket_hidden"],
+            use_thymic_tolerance=bool(use_thymic_tolerance),
+        )
+        thym_idx = None
+        if use_thymic_tolerance:
+            from presto.models.thymic_tolerance import HumanThymicIndex
 
-        thym_p = _fetch("reference/human_thymic_index_v1.npz")
-        os.environ["PRESTO_THYMIC_INDEX_PATH"] = str(thym_p)
-        thym_idx = HumanThymicIndex.load(thym_p)
-        print(
-            f"[v6] Loaded HumanThymicIndex ({thym_idx.num_proteins:,} proteins) from {thym_p}",
-            flush=True,
+            thym_p = _fetch("reference/human_thymic_index_v1.npz")
+            os.environ["PRESTO_THYMIC_INDEX_PATH"] = str(thym_p)
+            thym_idx = HumanThymicIndex.load(thym_p)
+            print(
+                f"[v6] Loaded HumanThymicIndex ({thym_idx.num_proteins:,} proteins) from {thym_p}",
+                flush=True,
+            )
+        model = PrestoV6(model_cfg, thymic_index=thym_idx).to(device)
+        opt = torch.optim.AdamW(
+            build_v6_param_groups(
+                model,
+                lr=lr,
+                weight_decay=1e-2,
+                pocket_lr_mult=pocket_lr_mult,
+                pocket_weight_decay=pocket_weight_decay,
+            )
         )
-    model = PrestoV6(v6_cfg, thymic_index=thym_idx).to(device)
     n_params = sum(p.numel() for p in model.parameters())
-    opt = torch.optim.AdamW(
-        build_v6_param_groups(
-            model,
-            lr=lr,
-            weight_decay=1e-2,
-            pocket_lr_mult=pocket_lr_mult,
-            pocket_weight_decay=pocket_weight_decay,
-        )
-    )
     ema = EMA(model, decay=0.995)
     if unified_famo:
         famo = FAMOBalancer(
@@ -1617,13 +1635,13 @@ def run_presto_v6(
             flush=True,
         )
 
+    arch_lbl = f"PrestoV8({arch_variant})" if is_v8 else f"PrestoV6({arch_variant})"
     print(
-        f"[v6] Built PrestoV6 preset={size_preset} "
-        f"({n_params:,} params across 6 zero-sidecar modules)",
+        f"[v6] Built {arch_lbl} preset={size_preset} ({n_params:,} params, zero sidecars)",
         flush=True,
     )
 
-    width_scale = (256.0 / float(max(128, v6_cfg.d_model))) ** 1.5
+    width_scale = (256.0 / float(max(128, model_cfg.d_model))) ** 1.5
     base_cap = 1024 if vram_gb >= 70.0 else (768 if vram_gb >= 35.0 else 512)
     init_cap = max(64, int(round(base_cap * width_scale / 32.0)) * 32)
     micro_ctrl = AdaptiveMicrobatchController(init_cap, min_cap=64, max_cap=8192)
@@ -1733,27 +1751,50 @@ def run_presto_v6(
         for _oom_try in range(6):
             micro_cap = micro_ctrl.micro_cap
             try:
-                metrics = train_step_v6(
-                    model,
-                    opt,
-                    batch,
-                    neg_focal_gamma=focal_g,
-                    elution_listwise_weight=0.25,
-                    quant_pairwise_weight=0.35,
-                    docking_loss_weight=0.25,
-                    tcell_rank_weight=0.15,
-                    pres_residual_l2_weight=(0.02 if arch_variant == "v5_biophys_fixed" else 0.0),
-                    ms_response_elution_l2_weight=0.02,
-                    apc_contrast_rows=apc_batch,
-                    apc_contrast_weight=0.30,
-                    allele_swap_groups=as_groups,
-                    allele_swap_weight=allele_swap_weight,
-                    allele_swap_temperature=allele_swap_temperature,
-                    allele_swap_margin=allele_swap_margin,
-                    micro_batch_max_rows=micro_cap,
-                    use_bf16=torch.cuda.is_available(),
-                    famo_balancer=famo,
-                )
+                if is_v8:
+                    metrics = train_step_v8(
+                        model,
+                        opt,
+                        batch,
+                        neg_focal_gamma=focal_g,
+                        elution_listwise_weight=0.25,
+                        quant_pairwise_weight=0.35,
+                        docking_loss_weight=0.25,
+                        tcell_rank_weight=0.15,
+                        apc_contrast_rows=apc_batch,
+                        apc_contrast_weight=0.30,
+                        allele_swap_groups=as_groups,
+                        allele_swap_weight=allele_swap_weight,
+                        allele_swap_temperature=allele_swap_temperature,
+                        allele_swap_margin=allele_swap_margin,
+                        micro_batch_max_rows=micro_cap,
+                        use_bf16=torch.cuda.is_available(),
+                        famo_balancer=famo,
+                    )
+                else:
+                    metrics = train_step_v6(
+                        model,
+                        opt,
+                        batch,
+                        neg_focal_gamma=focal_g,
+                        elution_listwise_weight=0.25,
+                        quant_pairwise_weight=0.35,
+                        docking_loss_weight=0.25,
+                        tcell_rank_weight=0.15,
+                        pres_residual_l2_weight=(
+                            0.02 if arch_variant == "v5_biophys_fixed" else 0.0
+                        ),
+                        ms_response_elution_l2_weight=0.02,
+                        apc_contrast_rows=apc_batch,
+                        apc_contrast_weight=0.30,
+                        allele_swap_groups=as_groups,
+                        allele_swap_weight=allele_swap_weight,
+                        allele_swap_temperature=allele_swap_temperature,
+                        allele_swap_margin=allele_swap_margin,
+                        micro_batch_max_rows=micro_cap,
+                        use_bf16=torch.cuda.is_available(),
+                        famo_balancer=famo,
+                    )
                 break
             except torch.OutOfMemoryError:
                 opt.zero_grad(set_to_none=True)
@@ -1943,7 +1984,7 @@ def run_presto_v6(
                 run_id=run_id,
                 run_name=run_name,
                 size_preset=size_preset,
-                model_config=asdict(v6_cfg),
+                model_config=asdict(model_cfg),
                 model=model,
                 optimizer=opt,
                 famo=famo,

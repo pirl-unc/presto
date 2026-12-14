@@ -1,0 +1,23 @@
+{
+  "experiment_id": "2026-12-14_1740_antigravity_presto-v8-interaction-node-benchmark",
+  "agent": "antigravity",
+  "model_architecture": "PrestoV8",
+  "command": "PYTHONPATH=/tmp/ty_root_v6 /Users/iskander/code/shared-virtual-env/bin/python scripts/bench_v8_interaction_nodes.py --steps 60 --d-model 128 --n-layers 2 --lr 1.0e-3 --seed 42 --device mps",
+  "hardware": "Apple Silicon MPS (local controlled micro-benchmark)",
+  "steps": 60,
+  "d_model": 128,
+  "n_layers": 2,
+  "n_heads": 4,
+  "d_ff": 256,
+  "n_pockets": 16,
+  "d_ctx": 64,
+  "lr": 0.001,
+  "seed": 42,
+  "interaction_modes": [
+    "concat_ffn",
+    "add_proj",
+    "hadamard_proj",
+    "gated_add_hadamard"
+  ],
+  "test_accessed": false
+}
