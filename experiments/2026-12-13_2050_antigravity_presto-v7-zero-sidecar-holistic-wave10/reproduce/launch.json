@@ -1,0 +1,33 @@
+{
+  "experiment_id": "2026-12-13_2050_antigravity_presto-v7-zero-sidecar-holistic-wave10",
+  "agent": "antigravity_claude",
+  "arch_variant": "v7_holistic_learned",
+  "wave10_volume_dir": "2026-12-13_wave10-holistic-hitlist",
+  "hitlist_version": "2.127.0",
+  "test_accessed": false,
+  "use_thymic_tolerance": false,
+  "unified_famo": true,
+  "parent_length_fraction": 0.85,
+  "hard_pool_size": 40,
+  "k_hard_final": 4,
+  "apc_batch_size": 64,
+  "apc_stratify_by_target": true,
+  "arms": {
+    "v7_m_3k": {
+      "size_preset": "M_5.3M",
+      "params": 8247588,
+      "pool_cap_mode": "uniform_450k",
+      "steps": 3000,
+      "lr": 0.00035,
+      "requested_gpu": "L4"
+    },
+    "v7_l_full": {
+      "size_preset": "L_15M",
+      "params": 21430180,
+      "pool_cap_mode": "full",
+      "steps": 6000,
+      "lr": 0.0003,
+      "requested_gpu": "G4"
+    }
+  }
+}

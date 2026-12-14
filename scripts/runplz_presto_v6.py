@@ -36,6 +36,7 @@ CORPUS_VOL_DIR = "2026-12-06_full-hitlist281-maxdata-parquet"
 KONFIXED_VOL_DIR = "2026-12-07_hitlist281-konfixed-binding"
 QUANT_APC_V2_VOL_DIR = "2026-12-10_hitlist2109-quant-and-mech"
 WAVE9B_VOL_DIR = "2026-12-12_wave9b-q1-cleavage-and-species"
+WAVE10_VOL_DIR = "2026-12-13_wave10-holistic-hitlist"
 VAL_PARQUET_VOL_DIR = "2026-12-10_canonical-val-parquet"
 PPV_EXP_NAME = "2026-12-02_1010_antigravity_v44-ppv-percentile-rank-ms-benchmark"
 
@@ -913,6 +914,11 @@ def run_presto_v6(
     apc_stratify_by_target: bool = False,
     pocket_lr_mult: float = 2.5,
     pocket_weight_decay: float = 0.0,
+    use_wave10_shards: bool = False,
+    unified_famo: bool = False,
+    parent_length_fraction: float = 0.55,
+    hard_pool_size: int = 24,
+    k_hard_final: int = 2,
 ) -> dict[str, Any]:
     from collections import Counter
 
@@ -992,6 +998,14 @@ def run_presto_v6(
         extra_id_cfg["pocket_lr_mult"] = float(pocket_lr_mult)
     if float(pocket_weight_decay) != 0.0:
         extra_id_cfg["pocket_weight_decay"] = float(pocket_weight_decay)
+    if bool(use_wave10_shards):
+        extra_id_cfg["use_wave10_shards"] = True
+    if bool(unified_famo):
+        extra_id_cfg["unified_famo"] = True
+    if abs(float(parent_length_fraction) - 0.55) > 1e-6:
+        extra_id_cfg["parent_length_fraction"] = float(parent_length_fraction)
+    if int(hard_pool_size) != 24 or int(k_hard_final) != 2:
+        extra_id_cfg["hnm"] = f"{int(hard_pool_size)}to{int(k_hard_final)}"
     run_id = resolve_run_identity(
         run_name,
         size_preset,
@@ -1090,13 +1104,28 @@ def run_presto_v6(
         ("bulk", f"{QUANT_APC_V2_VOL_DIR}/bulk_proteomics_4enzyme_v1.parquet", None),
         ("quant_apc", f"{QUANT_APC_V2_VOL_DIR}/quantitative_apc_contrasts_v2.parquet", None),
         ("mech_proc", f"{QUANT_APC_V2_VOL_DIR}/mechanistic_processing_v1.parquet", None),
-        ("q1_cleave", f"{WAVE9B_VOL_DIR}/{q1_parquet_name}", None),
+        (
+            "q1_cleave",
+            f"{WAVE10_VOL_DIR}/wave10_q1_processing_full.parquet"
+            if use_wave10_shards
+            else f"{WAVE9B_VOL_DIR}/{q1_parquet_name}",
+            None,
+        ),
         ("allele_cat", f"{PPV_EXP_NAME}/inputs/allele_catalog.json", None),
         ("ppv_suite", f"{PPV_EXP_NAME}/inputs/part_b_proteome_decoy_suite.json.gz", None),
         ("aff_val", f"{VAL_PARQUET_VOL_DIR}/affinity-validation.parquet", None),
         ("hl_val", f"{VAL_PARQUET_VOL_DIR}/purified-half_life-validation.parquet", None),
         ("tc_val", f"{VAL_PARQUET_VOL_DIR}/tcell-val.parquet", None),
     ]
+    if use_wave10_shards:
+        stage_jobs.extend(
+            [
+                ("w10_yeast", f"{WAVE10_VOL_DIR}/wave10_yeast_continuous.parquet", None),
+                ("w10_ms1", f"{WAVE10_VOL_DIR}/wave10_q4_ms1_detect.parquet", None),
+                ("w10_nk", f"{WAVE10_VOL_DIR}/wave10_q5_nk_receptors.parquet", None),
+                ("w10_qabund", f"{WAVE10_VOL_DIR}/wave10_q3_quant_abundance.parquet", None),
+            ]
+        )
     with ThreadPoolExecutor(max_workers=4) as pool:
         fetched = list(pool.map(lambda x: (x[0], _fetch(x[1], x[2])), stage_jobs))
     paths = dict(fetched)
@@ -1301,6 +1330,63 @@ def run_presto_v6(
                 ((r.provenance or {}).get(QUANT_CONTRAST_KEY) or {}).get("dataset_id") or r.source
             ),
         )
+
+    # Optional Wave 10 holistic multi-modality pools (continuous yeast, ProteomeTools MS1,
+    # HLA-E x NKG2A/C receptors, quantitative surface abundance)
+    w10_yeast_buckets: list[list[Observation]] = []
+    w10_yeast_val: list[Observation] = []
+    w10_ms1_pos: list[Observation] = []
+    w10_ms1_neg: list[Observation] = []
+    w10_ms1_val: list[Observation] = []
+    w10_nk_buckets: list[list[Observation]] = []
+    w10_nk_val: list[Observation] = []
+    w10_qabund_buckets: list[list[Observation]] = []
+    w10_qabund_val: list[Observation] = []
+    if use_wave10_shards:
+
+        def _split_w10(
+            key: str, max_tr: int | None = None
+        ) -> tuple[list[Observation], list[Observation]]:
+            all_r = [r for r in read_observations_parquet(paths[key]) if len(r.peptide) >= 5]
+            tr_r = [
+                replace(r, mhc=tuple(_enrich_mhc_4d(m) for m in r.mhc)) if r.mhc else r
+                for r in all_r
+                if r.split == "train"
+            ]
+            va_r = [
+                replace(r, mhc=tuple(_enrich_mhc_4d(m) for m in r.mhc)) if r.mhc else r
+                for r in all_r
+                if r.split == "validation"
+            ]
+            if max_tr is not None and len(tr_r) > max_tr:
+                tr_r = rng.sample(tr_r, max_tr)
+            return tr_r, va_r
+
+        w10_y_cap = 200_000 if str(pool_cap_mode) == "uniform_450k" else None
+        y_tr, w10_yeast_val = _split_w10("w10_yeast", max_tr=w10_y_cap)
+        w10_yeast_buckets = _group_buckets(
+            y_tr,
+            lambda r: (
+                r.source,
+                r.mhc[0].groove1[:16] if r.mhc else "",
+                r.qualifier,
+            ),
+        )
+        m_tr, w10_ms1_val = _split_w10("w10_ms1")
+        w10_ms1_pos = [r for r in m_tr if r.value is not None and float(r.value) >= 0.5]
+        w10_ms1_neg = [r for r in m_tr if r.value is not None and float(r.value) < 0.5]
+        nk_tr, w10_nk_val = _split_w10("w10_nk")
+        w10_nk_buckets = _group_buckets(nk_tr, lambda r: (r.source, r.endpoint))
+        qa_tr, w10_qabund_val = _split_w10("w10_qabund")
+        w10_qabund_buckets = _group_buckets(qa_tr, lambda r: (r.source, r.endpoint))
+        print(
+            f"[v6] Wave 10 holistic pools loaded: "
+            f"yeast={len(y_tr):,}/{len(w10_yeast_val):,} ({len(w10_yeast_buckets)} strata) "
+            f"ms1_pos/neg={len(w10_ms1_pos):,}/{len(w10_ms1_neg):,} (val={len(w10_ms1_val):,}) "
+            f"nk={len(nk_tr):,}/{len(w10_nk_val):,} "
+            f"qabund={len(qa_tr):,}/{len(w10_qabund_val):,}",
+            flush=True,
+        )
     print(
         f"[v6] Loaded pools in {time.monotonic() - t_load:.1f}s (sys_ram={sys_ram_gb:.1f}GB): "
         f"elut_I={len(elut_i):,} elut_II={len(elut_ii):,} "
@@ -1370,11 +1456,11 @@ def run_presto_v6(
         k_uniform=10,
         k_same_protein=2,
         unified_lengths=tuple(range(5, 41)),
-        unified_parent_length_fraction=0.55,
-        hard_pool_size=24,
+        unified_parent_length_fraction=float(parent_length_fraction),
+        hard_pool_size=int(hard_pool_size),
         k_hard=0,
         k_uniform_final=6,
-        k_hard_final=2,
+        k_hard_final=int(k_hard_final),
         curriculum_start_frac=0.20,
         hard_negative_weight=0.75,
         decoy_loss_weight=0.85,
@@ -1462,13 +1548,34 @@ def run_presto_v6(
         )
     )
     ema = EMA(model, decay=0.995)
-    famo = FAMOBalancer(
-        prior_weights={"elution": 0.44, "affinity": 0.28, "stability": 0.16, "tcell": 0.12},
-        lr=0.10,
-        gamma=0.005,
-        min_weight=0.12,
-        max_weight=0.58,
-    )
+    if unified_famo:
+        famo = FAMOBalancer(
+            prior_weights={
+                "elution": 0.28,
+                "affinity": 0.18,
+                "yeast_continuous": 0.10,
+                "stability": 0.10,
+                "tcell": 0.08,
+                "apc_contrast": 0.08,
+                "processing": 0.06,
+                "ms_detect": 0.04,
+                "quant_abundance": 0.03,
+                "nk_receptor": 0.03,
+                "docking": 0.02,
+            },
+            lr=0.10,
+            gamma=0.005,
+            min_weight=0.015,
+            max_weight=0.45,
+        )
+    else:
+        famo = FAMOBalancer(
+            prior_weights={"elution": 0.44, "affinity": 0.28, "stability": 0.16, "tcell": 0.12},
+            lr=0.10,
+            gamma=0.005,
+            min_weight=0.12,
+            max_weight=0.58,
+        )
 
     start_step = 0
     val_hist: list[dict[str, Any]] = []
@@ -1575,6 +1682,16 @@ def run_presto_v6(
             + (_sample_stratified(q1_buckets, n_proc) if n_proc > 0 else [])
             + rng.sample(bulk_rows, min(n_bulk, len(bulk_rows)))
         )
+        if use_wave10_shards:
+            if w10_yeast_buckets:
+                raw_batch.extend(_sample_stratified(w10_yeast_buckets, 48))
+            if w10_ms1_pos and w10_ms1_neg:
+                raw_batch.extend(rng.sample(w10_ms1_pos, min(16, len(w10_ms1_pos))))
+                raw_batch.extend(rng.sample(w10_ms1_neg, min(16, len(w10_ms1_neg))))
+            if w10_nk_buckets:
+                raw_batch.extend(_sample_stratified(w10_nk_buckets, 32))
+            if w10_qabund_buckets:
+                raw_batch.extend(_sample_stratified(w10_qabund_buckets, 24))
         # Smart cross-allele MS binding InfoNCE groups (pure Q0 pocket specificity)
         as_groups = allele_swap_pool.sample_groups(
             raw_batch, rng, anchors_per_class=16, negatives_per_anchor=16
@@ -1674,6 +1791,101 @@ def run_presto_v6(
                     val_history=val_hist,
                     corpus_manifest=corpus_manifest,
                 )
+                if use_wave10_shards:
+                    from presto.training.isolated_assay_eval import _safe_auroc, _safe_spearman
+
+                    w10_probes: dict[str, Any] = {}
+                    model.eval()
+                    with torch.no_grad():
+
+                        def _score_val_rows(
+                            vrows: list[Observation], cap: int = 1024
+                        ) -> list[float]:
+                            sub = vrows[:cap]
+                            preds_out: list[float] = []
+                            for i0 in range(0, len(sub), 256):
+                                ch = sub[i0 : i0 + 256]
+                                fb = model.forward_batch(ch, compute_receptors=False)
+                                preds_out.extend(
+                                    fb["primary_values"].detach().float().cpu().tolist()
+                                )
+                            return preds_out
+
+                        if w10_ms1_val:
+                            m_sub = w10_ms1_val[:1024]
+                            m_p = _score_val_rows(m_sub, cap=1024)
+                            m_y = [float(r.value or 0.0) for r in m_sub]
+                            au = _safe_auroc(np.asarray(m_y), np.asarray(m_p))
+                            if au is not None:
+                                w10_probes["ms1_val_auroc"] = round(float(au), 4)
+                            obs_idx = [
+                                i
+                                for i, r in enumerate(m_sub)
+                                if (r.provenance or {}).get("ms1_intensity_z") is not None
+                            ]
+                            if len(obs_idx) >= 10:
+                                sp_m = _safe_spearman(
+                                    np.asarray(
+                                        [
+                                            float((m_sub[i].provenance or {})["ms1_intensity_z"])
+                                            for i in obs_idx
+                                        ]
+                                    ),
+                                    np.asarray([m_p[i] for i in obs_idx]),
+                                )
+                                if sp_m is not None:
+                                    w10_probes["ms1_val_intensity_spearman"] = round(float(sp_m), 4)
+                        if w10_yeast_val:
+                            y_ex = [
+                                r
+                                for r in w10_yeast_val
+                                if r.qualifier == "=" and r.value is not None
+                            ]
+                            for cls_tag, ds_list in (
+                                ("I", ("holec_2025_sct_class1_yeast",)),
+                                (
+                                    "II",
+                                    (
+                                        "huisman_2023_peptide_display_mhc2",
+                                        "huisman_2022_pathogen_scmhc2",
+                                    ),
+                                ),
+                            ):
+                                y_sub = [r for r in y_ex if r.source in ds_list][:1024]
+                                if len(y_sub) >= 10:
+                                    yp = _score_val_rows(y_sub, cap=1024)
+                                    yy = [float(r.value or 0.0) for r in y_sub]
+                                    sp_y = _safe_spearman(np.asarray(yy), np.asarray(yp))
+                                    if sp_y is not None:
+                                        w10_probes[f"yeast_{cls_tag}_spearman"] = round(
+                                            float(sp_y), 4
+                                        )
+                        if w10_nk_val:
+                            for rec_ep, tag in (
+                                ("pmhc_quantity:nk_nkg2a_cd94", "nkg2a"),
+                                ("pmhc_quantity:nk_nkg2c_cd94", "nkg2c"),
+                            ):
+                                n_sub = [r for r in w10_nk_val if r.endpoint == rec_ep][:1024]
+                                if len(n_sub) >= 10:
+                                    np_p = _score_val_rows(n_sub, cap=1024)
+                                    np_y = [float(r.value or 0.0) for r in n_sub]
+                                    sp_n = _safe_spearman(np.asarray(np_y), np.asarray(np_p))
+                                    if sp_n is not None:
+                                        w10_probes[f"nk_{tag}_spearman"] = round(float(sp_n), 4)
+                        if w10_qabund_val:
+                            qa_sub = [
+                                r
+                                for r in w10_qabund_val
+                                if r.endpoint.startswith("elution_quantity:")
+                            ][:1024]
+                            if len(qa_sub) >= 10:
+                                qp = _score_val_rows(qa_sub, cap=1024)
+                                qy = [float(r.value or 0.0) for r in qa_sub]
+                                sp_q = _safe_spearman(np.asarray(qy), np.asarray(qp))
+                                if sp_q is not None:
+                                    w10_probes["qabund_val_spearman"] = round(float(sp_q), 4)
+                    v_rec["wave10_probes"] = w10_probes
+                    print(f"[v6] step={step} Wave10 probes: {w10_probes}", flush=True)
             v_rec["eval_ema"] = True
             v_rec["run_id"] = run_id
             v_rec["run_name"] = run_name
@@ -1761,6 +1973,11 @@ def main(
     apc_stratify_by_target: bool = False,
     pocket_lr_mult: float = 2.5,
     pocket_weight_decay: float = 0.0,
+    use_wave10_shards: bool = False,
+    unified_famo: bool = False,
+    parent_length_fraction: float = 0.55,
+    hard_pool_size: int = 24,
+    k_hard_final: int = 2,
 ) -> None:
     res = run_presto_v6.remote(
         run_name=run_name,
@@ -1792,5 +2009,10 @@ def main(
         apc_stratify_by_target=apc_stratify_by_target,
         pocket_lr_mult=pocket_lr_mult,
         pocket_weight_decay=pocket_weight_decay,
+        use_wave10_shards=use_wave10_shards,
+        unified_famo=unified_famo,
+        parent_length_fraction=parent_length_fraction,
+        hard_pool_size=hard_pool_size,
+        k_hard_final=k_hard_final,
     )
     print(json.dumps(res, indent=2))

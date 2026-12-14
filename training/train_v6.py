@@ -149,6 +149,22 @@ def build_v6_param_groups(
         "empty_f_cost_raw",
         "ctx_direct",
         "apc_proc_direct",
+        "aff_lin_w",
+        "aff_sat_gain",
+        "aff_sat_slope",
+        "aff_sat_center",
+        "hl_kd_center",
+        "hl_edit_center",
+        "hl_surf_w",
+        "ctx_hl_direct",
+        "yeast_slope_raw",
+        "yeast_bias",
+        "quant_abund_slope_raw",
+        "quant_abund_bias",
+        "proc_yield_slope_raw",
+        "proc_yield_bias",
+        "ms1_cont_slope_raw",
+        "ms1_cont_bias",
     )
     pocket_keys = (
         "pocket_basis.pep_u",
@@ -330,6 +346,21 @@ def _in_bag_listwise_infonce_terms(
     return torch.stack(losses).sum(), len(losses)
 
 
+UNIFIED_FAMO_FAMILIES: tuple[str, ...] = (
+    "elution",
+    "affinity",
+    "yeast_continuous",
+    "stability",
+    "processing",
+    "quant_abundance",
+    "ms_detect",
+    "nk_receptor",
+    "tcell",
+    "docking",
+    "apc_contrast",
+)
+
+
 @dataclass(frozen=True)
 class _BatchDenominatorPlan:
     """Exact full-batch denominators & active family counts for microbatch parity."""
@@ -337,14 +368,25 @@ class _BatchDenominatorPlan:
     aff_reg_w: float
     qual_w: float
     aff_pair_groups: int
+    aff_xal_groups: int
+    yeast_w: float
+    yeast_pair_groups: int
+    yeast_xal_groups: int
     stab_w: float
     stab_pair_groups: int
     proc_w: float
+    proc_yield_w: float
     elut_w: float
     elut_infonce_bags: int
     elut_obs_n: int
     elut_cand_n: int
+    qabund_w: float
+    qabund_pair_groups: int
     msdet_w: float
+    msdet_cont_w: float
+    nk_w: float
+    nk_pair_groups: int
+    nk_xrec_groups: int
     tc_w: float
     tc_rank_groups: int
     dock_n: int
@@ -403,26 +445,41 @@ def _build_batch_plan(
 ) -> _BatchDenominatorPlan:
     aff_reg_w = 0.0
     qual_w = 0.0
+    yeast_w = 0.0
     stab_w = 0.0
     proc_w = 0.0
+    proc_yield_w = 0.0
     elut_w = 0.0
     elut_obs_n = 0
     elut_cand_n = 0
+    qabund_w = 0.0
     msdet_w = 0.0
+    msdet_cont_w = 0.0
+    nk_w = 0.0
     tc_w = 0.0
     dock_n = 0
 
     aff_ex_y: list[float] = []
     aff_ex_g: list[tuple[Any, ...] | None] = []
+    aff_xal_g: list[tuple[Any, ...] | None] = []
+    yeast_ex_y: list[float] = []
+    yeast_ex_g: list[tuple[Any, ...] | None] = []
+    yeast_xal_g: list[tuple[Any, ...] | None] = []
     stab_ex_y: list[float] = []
     stab_ex_g: list[tuple[Any, ...] | None] = []
+    qabund_y: list[float] = []
+    qabund_g: list[tuple[Any, ...] | None] = []
+    nk_y: list[float] = []
+    nk_g: list[tuple[Any, ...] | None] = []
+    nk_xrec_g: list[tuple[Any, ...] | None] = []
     tc_rank_y: list[float] = []
     tc_rank_g: list[tuple[Any, ...] | None] = []
 
     for row in rows:
         if row.value is None:
             continue
-        w = float(row.provenance.get("loss_weight", 1.0)) if row.provenance else 1.0
+        prov = row.provenance or {}
+        w = float(prov.get("loss_weight", 1.0))
         ep = row.endpoint
         if ep in _AFFINITY_EPS:
             y_t = observation_target(row)
@@ -435,8 +492,24 @@ def _build_batch_plan(
                 aff_ex_g.append(
                     (_mhc_bag_identity(row), ep, det, study) if study is not None else None
                 )
+                aff_xal_g.append((row.peptide, ep, det, study) if study is not None else None)
         elif ep == "qualitative_binding":
             qual_w += w
+        elif ep.startswith("pmhc_quantity:nk_"):
+            nk_w += w
+            rec_k = ep.split("pmhc_quantity:nk_", 1)[1]
+            y_t = float(row.value)
+            nk_y.append(y_t)
+            nk_g.append((row.source, rec_k, _mhc_bag_identity(row)))
+            nk_xrec_g.append((row.source, row.peptide, _mhc_bag_identity(row)))
+        elif ep.startswith("pmhc_quantity:"):
+            yeast_w += w
+            qc = _qualifier_code(row.qualifier)
+            if qc == 0:
+                y_t = float(row.value)
+                yeast_ex_y.append(y_t)
+                yeast_ex_g.append((ep, _mhc_bag_identity(row)))
+                yeast_xal_g.append((ep, row.peptide))
         elif ep in _STABILITY_EPS:
             y_t = observation_target(row)
             y_scaled = y_t * _STABILITY_CELSIUS_SCALE if ep in _STABILITY_CELSIUS_EPS else y_t
@@ -453,12 +526,20 @@ def _build_batch_plan(
                     stab_ex_g.append(("clean", _mhc_bag_identity(row), ep, det))
         elif ep in _PROCESSING_EPS:
             proc_w += w
+            if prov.get("yield_z") is not None:
+                proc_yield_w += w
         elif ep in _ELUTION_EPS:
             elut_w += w
             elut_obs_n += 1
             elut_cand_n += len(row.mhc)
+        elif ep.startswith("elution_quantity:"):
+            qabund_w += w
+            qabund_y.append(float(row.value))
+            qabund_g.append((ep, _mhc_bag_identity(row)))
         elif ep in _MS_DETECT_EPS:
             msdet_w += w
+            if prov.get("ms1_intensity_z") is not None:
+                msdet_cont_w += w
         elif ep == "tcell_response":
             tc_w += w
             if row.mhc:
@@ -482,14 +563,20 @@ def _build_batch_plan(
     active: list[str] = []
     if aff_reg_w > 0.0 or qual_w > 0.0:
         active.append("affinity")
+    if yeast_w > 0.0:
+        active.append("yeast_continuous")
     if stab_w > 0.0 or stab_pair_groups > 0:
         active.append("stability")
     if proc_w > 0.0:
         active.append("processing")
     if elut_w > 0.0:
         active.append("elution")
+    if qabund_w > 0.0:
+        active.append("quant_abundance")
     if msdet_w > 0.0:
         active.append("ms_detect")
+    if nk_w > 0.0:
+        active.append("nk_receptor")
     if tc_w > 0.0:
         active.append("tcell")
 
@@ -498,14 +585,25 @@ def _build_batch_plan(
         aff_reg_w=aff_reg_w,
         qual_w=qual_w,
         aff_pair_groups=_count_eligible_pair_groups(aff_ex_y, aff_ex_g),
+        aff_xal_groups=_count_eligible_pair_groups(aff_ex_y, aff_xal_g),
+        yeast_w=yeast_w,
+        yeast_pair_groups=_count_eligible_pair_groups(yeast_ex_y, yeast_ex_g),
+        yeast_xal_groups=_count_eligible_pair_groups(yeast_ex_y, yeast_xal_g),
         stab_w=stab_w,
         stab_pair_groups=stab_pair_groups,
         proc_w=proc_w,
+        proc_yield_w=proc_yield_w,
         elut_w=elut_w,
         elut_infonce_bags=_count_eligible_infonce_bags(rows),
         elut_obs_n=elut_obs_n,
         elut_cand_n=elut_cand_n,
+        qabund_w=qabund_w,
+        qabund_pair_groups=_count_eligible_pair_groups(qabund_y, qabund_g),
         msdet_w=msdet_w,
+        msdet_cont_w=msdet_cont_w,
+        nk_w=nk_w,
+        nk_pair_groups=_count_eligible_pair_groups(nk_y, nk_g),
+        nk_xrec_groups=_count_eligible_pair_groups(nk_y, nk_xrec_g),
         tc_w=tc_w,
         tc_rank_groups=_count_eligible_pair_groups(tc_rank_y, tc_rank_g, min_diff=0.5),
         dock_n=dock_n,
@@ -521,33 +619,68 @@ def _pack_atomic_microbatches(
     if max_rows <= 0 or len(rows) <= max_rows:
         return [list(rows)]
 
-    # Assign each row to an atomic comparison group key (or unique singleton key)
-    grouped: dict[Any, list[Observation]] = {}
+    # Union-Find over all comparison group keys so within-allele & cross-allele / cross-receptor
+    # ranking pairs NEVER split across microbatch boundaries (exact Gate 1 parity!).
+    n = len(rows)
+    parent = list(range(n))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    key_owner: dict[Any, int] = {}
     for idx, r in enumerate(rows):
-        gkey: Any = ("singleton", idx)
-        if r.endpoint == "elution_observation" and r.value is not None and r.mhc:
+        keys: list[Any] = []
+        ep = r.endpoint
+        if ep == "elution_observation" and r.value is not None and r.mhc:
             bm = _mhc_bag_identity(r)
             if float(r.value) >= 0.5:
-                gkey = ("elut_bag", r.observation_id, bm)
+                keys.append(("elut_bag", r.observation_id, bm))
             else:
                 pid = _parent_bag_key(r)
                 if pid is not None:
-                    gkey = ("elut_bag", pid, bm)
-        elif r.endpoint in _AFFINITY_EPS and r.qualifier == "=" and r.value is not None:
+                    keys.append(("elut_bag", pid, bm))
+        elif ep in _AFFINITY_EPS and r.qualifier == "=" and r.value is not None:
             study = _study_scope_key(r)
             if study is not None:
                 det = r.assay_method.detector if r.assay_method else "unknown"
-                gkey = ("aff_rank", _mhc_bag_identity(r), r.endpoint, det, study)
-        elif r.endpoint in _STABILITY_EPS and r.qualifier == "=" and r.value is not None:
+                keys.append(("aff_rank", _mhc_bag_identity(r), ep, det, study))
+                keys.append(("aff_xal", r.peptide, ep, det, study))
+        elif ep.startswith("pmhc_quantity:nk_") and r.value is not None:
+            rec_k = ep.split("pmhc_quantity:nk_", 1)[1]
+            bm = _mhc_bag_identity(r)
+            keys.append(("nk_rank", r.source, rec_k, bm))
+            keys.append(("nk_xrec", r.source, r.peptide, bm))
+        elif ep.startswith("pmhc_quantity:") and r.qualifier == "=" and r.value is not None:
+            keys.append(("yeast_rank", ep, _mhc_bag_identity(r)))
+            keys.append(("yeast_xal", ep, r.peptide))
+        elif ep.startswith("elution_quantity:") and r.value is not None:
+            keys.append(("qabund_rank", ep, _mhc_bag_identity(r)))
+        elif ep in _STABILITY_EPS and r.qualifier == "=" and r.value is not None:
             cohort = "suspect_1014192_194" if is_unit_suspect_stability_row(r) else "clean"
             det = r.assay_method.detector if r.assay_method else "unknown"
-            gkey = ("stab_rank", cohort, _mhc_bag_identity(r), r.endpoint, det)
-        elif r.endpoint == "tcell_response" and r.value is not None and r.mhc:
+            keys.append(("stab_rank", cohort, _mhc_bag_identity(r), ep, det))
+        elif ep == "tcell_response" and r.value is not None and r.mhc:
             fam = r.tcell_track.family if r.tcell_track is not None else "soluble_factor_release"
-            gkey = ("tc_rank", _mhc_bag_identity(r), fam)
-        grouped.setdefault(gkey, []).append(r)
+            keys.append(("tc_rank", _mhc_bag_identity(r), fam))
+        for k in keys:
+            prev = key_owner.get(k)
+            if prev is None:
+                key_owner[k] = idx
+            else:
+                _union(prev, idx)
 
-    atomic_groups = list(grouped.values())
+    comp_map: dict[int, list[Observation]] = {}
+    for idx, r in enumerate(rows):
+        comp_map.setdefault(_find(idx), []).append(r)
+    atomic_groups = list(comp_map.values())
     atomic_groups.sort(key=lambda g: max(len(x.peptide) for x in g))
 
     chunks: list[list[Observation]] = []
@@ -587,9 +720,17 @@ def _compute_chunk_contribution(
     aff_reg_q: list[int] = []
     aff_reg_w: list[float] = []
     aff_rank_g: list[tuple[Any, ...] | None] = []
+    aff_xal_g: list[tuple[Any, ...] | None] = []
     qual_i: list[int] = []
     qual_y: list[float] = []
     qual_w: list[float] = []
+
+    yeast_i: list[int] = []
+    yeast_y: list[float] = []
+    yeast_q: list[int] = []
+    yeast_w: list[float] = []
+    yeast_rank_g: list[tuple[Any, ...] | None] = []
+    yeast_xal_g: list[tuple[Any, ...] | None] = []
 
     stab_reg_i: list[int] = []
     stab_reg_y: list[float] = []
@@ -605,6 +746,9 @@ def _compute_chunk_contribution(
     proc_i: list[int] = []
     proc_y: list[float] = []
     proc_w: list[float] = []
+    proc_yield_i: list[int] = []
+    proc_yield_y: list[float] = []
+    proc_yield_w: list[float] = []
 
     elut_i: list[int] = []
     elut_y: list[float] = []
@@ -612,9 +756,23 @@ def _compute_chunk_contribution(
     elut_focal: list[bool] = []
     elut_obs_i: list[int] = []
 
+    qabund_i: list[int] = []
+    qabund_y: list[float] = []
+    qabund_w: list[float] = []
+    qabund_rank_g: list[tuple[Any, ...] | None] = []
+
     msdet_i: list[int] = []
     msdet_y: list[float] = []
     msdet_w: list[float] = []
+    msdet_cont_i: list[int] = []
+    msdet_cont_y: list[float] = []
+    msdet_cont_w: list[float] = []
+
+    nk_i: list[int] = []
+    nk_y: list[float] = []
+    nk_w: list[float] = []
+    nk_rank_g: list[tuple[Any, ...] | None] = []
+    nk_xrec_g: list[tuple[Any, ...] | None] = []
 
     tc_i: list[int] = []
     tc_y: list[float] = []
@@ -633,7 +791,8 @@ def _compute_chunk_contribution(
     for idx, row in enumerate(rows):
         if row.value is None:
             continue
-        w = float(row.provenance.get("loss_weight", 1.0)) if row.provenance else 1.0
+        prov = row.provenance or {}
+        w = float(prov.get("loss_weight", 1.0))
         ep = row.endpoint
 
         if ep in _AFFINITY_EPS:
@@ -648,10 +807,26 @@ def _compute_chunk_contribution(
             aff_rank_g.append(
                 (_mhc_bag_identity(row), ep, det, study) if study is not None else None
             )
+            aff_xal_g.append((row.peptide, ep, det, study) if study is not None else None)
         elif ep == "qualitative_binding":
             qual_i.append(idx)
             qual_y.append(observation_target(row))
             qual_w.append(w)
+        elif ep.startswith("pmhc_quantity:nk_"):
+            rec_k = ep.split("pmhc_quantity:nk_", 1)[1]
+            nk_i.append(idx)
+            nk_y.append(float(row.value))
+            nk_w.append(w)
+            nk_rank_g.append((row.source, rec_k, _mhc_bag_identity(row)))
+            nk_xrec_g.append((row.source, row.peptide, _mhc_bag_identity(row)))
+        elif ep.startswith("pmhc_quantity:"):
+            qc = _qualifier_code(row.qualifier)
+            yeast_i.append(idx)
+            yeast_y.append(float(row.value))
+            yeast_q.append(qc)
+            yeast_w.append(w)
+            yeast_rank_g.append((ep, _mhc_bag_identity(row)) if qc == 0 else None)
+            yeast_xal_g.append((ep, row.peptide) if qc == 0 else None)
         elif ep in _STABILITY_EPS:
             y_t = observation_target(row)
             scale = _STABILITY_CELSIUS_SCALE if ep in _STABILITY_CELSIUS_EPS else 1.0
@@ -676,6 +851,10 @@ def _compute_chunk_contribution(
             proc_i.append(idx)
             proc_y.append(observation_target(row))
             proc_w.append(w)
+            if prov.get("yield_z") is not None:
+                proc_yield_i.append(idx)
+                proc_yield_y.append(float(prov["yield_z"]))
+                proc_yield_w.append(w)
         elif ep in _ELUTION_EPS:
             elut_i.append(idx)
             elut_y.append(observation_target(row))
@@ -683,10 +862,19 @@ def _compute_chunk_contribution(
             elut_focal.append(ep == "elution_observation")
             if ep == "elution_observation":
                 elut_obs_i.append(idx)
+        elif ep.startswith("elution_quantity:"):
+            qabund_i.append(idx)
+            qabund_y.append(float(row.value))
+            qabund_w.append(w)
+            qabund_rank_g.append((ep, _mhc_bag_identity(row)))
         elif ep in _MS_DETECT_EPS:
             msdet_i.append(idx)
             msdet_y.append(observation_target(row))
             msdet_w.append(w)
+            if prov.get("ms1_intensity_z") is not None:
+                msdet_cont_i.append(idx)
+                msdet_cont_y.append(float(prov["ms1_intensity_z"]))
+                msdet_cont_w.append(w)
         elif ep == "tcell_response":
             tc_i.append(idx)
             tc_y.append(observation_target(row))
@@ -734,20 +922,34 @@ def _compute_chunk_contribution(
         q = torch.tensor(aff_reg_q, device=dev, dtype=torch.long)
         w_t = torch.tensor(aff_reg_w, device=dev, dtype=dt)
         aff_parts.append(_weighted_sum_over(_censored_smooth_l1_vec(p, y, q), w_t, plan.aff_reg_w))
-        if quant_pairwise_weight > 0.0 and plan.aff_pair_groups > 0:
+        if quant_pairwise_weight > 0.0 and (plan.aff_pair_groups > 0 or plan.aff_xal_groups > 0):
             exact_idx = [i for i, qq in enumerate(aff_reg_q) if qq == 0]
             if len(exact_idx) >= 2:
                 ei = torch.tensor(exact_idx, dtype=torch.long, device=dev)
-                pr_sum, pr_cnt = _pairwise_rank_terms(
-                    p.index_select(0, ei),
-                    y.index_select(0, ei),
-                    [aff_rank_g[i] for i in exact_idx],
-                )
-                if pr_sum is not None and pr_cnt > 0:
-                    aff_parts.append(
-                        float(quant_pairwise_weight) * (pr_sum / float(plan.aff_pair_groups))
+                p_ex = p.index_select(0, ei)
+                y_ex = y.index_select(0, ei)
+                if plan.aff_pair_groups > 0:
+                    pr_sum, pr_cnt = _pairwise_rank_terms(
+                        p_ex,
+                        y_ex,
+                        [aff_rank_g[i] for i in exact_idx],
                     )
-                    metrics["aff_rank_groups"] = float(pr_cnt)
+                    if pr_sum is not None and pr_cnt > 0:
+                        aff_parts.append(
+                            float(quant_pairwise_weight) * (pr_sum / float(plan.aff_pair_groups))
+                        )
+                        metrics["aff_rank_groups"] = float(pr_cnt)
+                if plan.aff_xal_groups > 0:
+                    xa_sum, xa_cnt = _pairwise_rank_terms(
+                        p_ex,
+                        y_ex,
+                        [aff_xal_g[i] for i in exact_idx],
+                    )
+                    if xa_sum is not None and xa_cnt > 0:
+                        aff_parts.append(
+                            float(quant_pairwise_weight) * (xa_sum / float(plan.aff_xal_groups))
+                        )
+                        metrics["aff_xal_groups"] = float(xa_cnt)
     if qual_i:
         p = prim[torch.tensor(qual_i, dtype=torch.long, device=dev)]
         y = torch.tensor(qual_y, device=dev, dtype=dt)
@@ -760,6 +962,37 @@ def _compute_chunk_contribution(
     if aff_parts:
         fam_contribs["affinity"] = torch.stack(aff_parts).sum()
         metrics["loss_affinity"] = float(fam_contribs["affinity"].detach().item())
+
+    # Continuous yeast-display intrinsic binding curves (exact + below_lod left-censored +
+    # within-allele AND cross-allele pairwise rank)
+    if yeast_i and plan.yeast_w > 0.0:
+        p = prim[torch.tensor(yeast_i, dtype=torch.long, device=dev)]
+        y = torch.tensor(yeast_y, device=dev, dtype=dt)
+        q = torch.tensor(yeast_q, device=dev, dtype=torch.long)
+        w_t = torch.tensor(yeast_w, device=dev, dtype=dt)
+        y_parts = [_weighted_sum_over(_censored_smooth_l1_vec(p, y, q), w_t, plan.yeast_w)]
+        if quant_pairwise_weight > 0.0 and (
+            plan.yeast_pair_groups > 0 or plan.yeast_xal_groups > 0
+        ):
+            ex_i = [i for i, qq in enumerate(yeast_q) if qq == 0]
+            if len(ex_i) >= 2:
+                ei = torch.tensor(ex_i, dtype=torch.long, device=dev)
+                p_ex = p.index_select(0, ei)
+                y_ex = y.index_select(0, ei)
+                if plan.yeast_pair_groups > 0:
+                    pr_s, pr_c = _pairwise_rank_terms(p_ex, y_ex, [yeast_rank_g[i] for i in ex_i])
+                    if pr_s is not None and pr_c > 0:
+                        y_parts.append(
+                            float(quant_pairwise_weight) * (pr_s / float(plan.yeast_pair_groups))
+                        )
+                if plan.yeast_xal_groups > 0:
+                    xa_s, xa_c = _pairwise_rank_terms(p_ex, y_ex, [yeast_xal_g[i] for i in ex_i])
+                    if xa_s is not None and xa_c > 0:
+                        y_parts.append(
+                            float(quant_pairwise_weight) * (xa_s / float(plan.yeast_xal_groups))
+                        )
+        fam_contribs["yeast_continuous"] = torch.stack(y_parts).sum()
+        metrics["loss_yeast_continuous"] = float(fam_contribs["yeast_continuous"].detach().item())
 
     # Stability family (clean unit-converted censored Smooth-L1 w/ Celsius scaling +
     # cohort-isolated pairwise rank; unit-suspect 1014192/1014194 strictly rank-only)
@@ -790,7 +1023,7 @@ def _compute_chunk_contribution(
         fam_contribs["stability"] = s_loss
         metrics["loss_stability"] = float(s_loss.detach().item())
 
-    # Processing family (Q1)
+    # Processing family (Q1 binary cleavage/TAP + continuous yield/kinetics supervision!)
     if proc_i:
         p = prim[torch.tensor(proc_i, dtype=torch.long, device=dev)]
         y = torch.tensor(proc_y, device=dev, dtype=dt)
@@ -798,6 +1031,13 @@ def _compute_chunk_contribution(
         p_loss = _weighted_sum_over(
             F.binary_cross_entropy_with_logits(p, y, reduction="none"), w_t, plan.proc_w
         )
+        if proc_yield_i and plan.proc_yield_w > 0.0 and "proc_yield_z" in b["q1"]:
+            py_p = b["q1"]["proc_yield_z"][torch.tensor(proc_yield_i, dtype=torch.long, device=dev)]
+            py_y = torch.tensor(proc_yield_y, device=dev, dtype=dt)
+            py_w = torch.tensor(proc_yield_w, device=dev, dtype=dt)
+            p_loss = p_loss + 0.5 * _weighted_sum_over(
+                F.smooth_l1_loss(py_p, py_y, reduction="none", beta=0.5), py_w, plan.proc_yield_w
+            )
         fam_contribs["processing"] = p_loss
         metrics["loss_processing"] = float(p_loss.detach().item())
 
@@ -822,7 +1062,24 @@ def _compute_chunk_contribution(
         fam_contribs["elution"] = e_loss
         metrics["loss_elution"] = float(e_loss.detach().item())
 
-    # Isolated bulk MS detectability family
+    # Quantitative surface abundance family (bergseng DQ, pollock TMT, wu copies/cell)
+    if qabund_i and plan.qabund_w > 0.0:
+        p = prim[torch.tensor(qabund_i, dtype=torch.long, device=dev)]
+        y = torch.tensor(qabund_y, device=dev, dtype=dt)
+        w_t = torch.tensor(qabund_w, device=dev, dtype=dt)
+        qa_loss = _weighted_sum_over(
+            F.smooth_l1_loss(p, y, reduction="none", beta=0.5), w_t, plan.qabund_w
+        )
+        if quant_pairwise_weight > 0.0 and plan.qabund_pair_groups > 0 and len(qabund_i) >= 2:
+            pr_s, pr_c = _pairwise_rank_terms(p, y, qabund_rank_g)
+            if pr_s is not None and pr_c > 0:
+                qa_loss = qa_loss + float(quant_pairwise_weight) * (
+                    pr_s / float(plan.qabund_pair_groups)
+                )
+        fam_contribs["quant_abundance"] = qa_loss
+        metrics["loss_quant_abundance"] = float(qa_loss.detach().item())
+
+    # Isolated MS1 detectability family (ProteomeTools binary detection + continuous MS1 intensity!)
     if msdet_i:
         p = prim[torch.tensor(msdet_i, dtype=torch.long, device=dev)]
         y = torch.tensor(msdet_y, device=dev, dtype=dt)
@@ -830,8 +1087,41 @@ def _compute_chunk_contribution(
         m_loss = _weighted_sum_over(
             F.binary_cross_entropy_with_logits(p, y, reduction="none"), w_t, plan.msdet_w
         )
+        if msdet_cont_i and plan.msdet_cont_w > 0.0 and "ms1_intensity_z" in b["q4"]:
+            mc_p = b["q4"]["ms1_intensity_z"][
+                torch.tensor(msdet_cont_i, dtype=torch.long, device=dev)
+            ]
+            mc_y = torch.tensor(msdet_cont_y, device=dev, dtype=dt)
+            mc_w = torch.tensor(msdet_cont_w, device=dev, dtype=dt)
+            m_loss = m_loss + 0.5 * _weighted_sum_over(
+                F.smooth_l1_loss(mc_p, mc_y, reduction="none", beta=0.5), mc_w, plan.msdet_cont_w
+            )
         fam_contribs["ms_detect"] = m_loss
         metrics["loss_ms_detect"] = float(m_loss.detach().item())
+
+    # Sequence-conditioned NK receptor recognition family (NKG2A_CD94 vs NKG2C_CD94 on HLA-E!)
+    if nk_i and plan.nk_w > 0.0:
+        p = prim[torch.tensor(nk_i, dtype=torch.long, device=dev)]
+        y = torch.tensor(nk_y, device=dev, dtype=dt)
+        w_t = torch.tensor(nk_w, device=dev, dtype=dt)
+        nk_loss = _weighted_sum_over(
+            F.smooth_l1_loss(p, y, reduction="none", beta=0.5), w_t, plan.nk_w
+        )
+        if quant_pairwise_weight > 0.0 and len(nk_i) >= 2:
+            if plan.nk_pair_groups > 0:
+                pr_s, pr_c = _pairwise_rank_terms(p, y, nk_rank_g)
+                if pr_s is not None and pr_c > 0:
+                    nk_loss = nk_loss + float(quant_pairwise_weight) * (
+                        pr_s / float(plan.nk_pair_groups)
+                    )
+            if plan.nk_xrec_groups > 0:
+                xr_s, xr_c = _pairwise_rank_terms(p, y, nk_xrec_g)
+                if xr_s is not None and xr_c > 0:
+                    nk_loss = nk_loss + float(quant_pairwise_weight) * (
+                        xr_s / float(plan.nk_xrec_groups)
+                    )
+        fam_contribs["nk_receptor"] = nk_loss
+        metrics["loss_nk_receptor"] = float(nk_loss.detach().item())
 
     # T-cell family (BCE + optional within-(MHC, assay_family) pairwise ranking)
     if tc_i:
@@ -885,7 +1175,11 @@ def _compute_chunk_contribution(
                 total = total + inv_n * fam_contribs[f]
 
     if dock_contrib is not None:
-        total = total + float(docking_loss_weight) * dock_contrib
+        if plan.fixed_famo_weights is not None and "docking" in plan.fixed_famo_weights:
+            dock_w = float(plan.fixed_famo_weights["docking"])
+        else:
+            dock_w = float(docking_loss_weight)
+        total = total + dock_w * dock_contrib
 
     # Shortcut & MS-bias regularization (Codex 4B) with exact full-batch denominators!
     if pres_residual_l2_weight > 0.0 and elut_i and plan.elut_cand_n > 0:
@@ -988,7 +1282,8 @@ def compute_v6_apc_contrast_loss(
         return None, {}
 
     m = len(valid_pert)
-    b = model.forward_batch(valid_pert + valid_ctrl, compute_receptors=False)
+    # Unblock kinetic-stability (log10_hl) gradients on paired chaperone/KO contrasts!
+    b = model.forward_batch(valid_pert + valid_ctrl, compute_receptors=False, unblock_hl_grad=True)
     surf = b["row_log_n_surface"]
     q1_avail = b["q1"]["log_j_avail"]
     dev, dt = surf.device, surf.dtype
@@ -1223,11 +1518,19 @@ def train_step_v6(
         with amp_ctx:
             c_loss, c_metrics = compute_v6_apc_contrast_loss(model, apc_contrast_rows)
             if c_loss is not None:
-                (float(apc_contrast_weight) * c_loss).backward()
+                eff_apc_w = (
+                    float(plan.fixed_famo_weights["apc_contrast"])
+                    if (
+                        plan.fixed_famo_weights is not None
+                        and "apc_contrast" in plan.fixed_famo_weights
+                    )
+                    else float(apc_contrast_weight)
+                )
+                (eff_apc_w * c_loss).backward()
                 agg_metrics.update(c_metrics)
-                agg_metrics["loss_total"] = agg_metrics.get("loss_total", 0.0) + float(
-                    apc_contrast_weight
-                ) * float(c_loss.detach().item())
+                agg_metrics["loss_total"] = agg_metrics.get("loss_total", 0.0) + eff_apc_w * float(
+                    c_loss.detach().item()
+                )
 
     if allele_swap_groups and allele_swap_weight > 0.0:
         with amp_ctx:

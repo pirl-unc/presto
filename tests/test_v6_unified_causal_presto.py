@@ -543,3 +543,340 @@ def test_v6_batched_vs_single_row_parity_and_microbatching():
         famo_balancer=FAMOBalancer(),
     )
     assert m_res["micro_batches"] == 3.0 and math.isfinite(m_res["loss_total"])
+
+
+def test_v7_holistic_learned_zero_sidecars_gradient_flow_and_gates() -> None:
+    """Verify v7_holistic_learned has zero sidecars, exact Gate 4 invariance,
+    unblocked chaperone->log10_hl & stability->log10_kd gradients, and exact Gate 1 parity
+    across all 11 unified FAMO families including Wave 10 continuous modalities."""
+    from presto.data.modular import Component
+    from presto.data.modular_quantitative import QuantitativeDomain
+    from presto.training.apc_contrasts import QUANT_CONTRAST_KEY
+    from presto.training.train_v6 import (
+        UNIFIED_FAMO_FAMILIES,
+        compute_v6_apc_contrast_loss,
+        compute_v6_batch_loss,
+    )
+
+    torch.manual_seed(17)
+    cfg = PrestoV6Config(
+        d_model=64,
+        n_layers=1,
+        n_heads=4,
+        d_ff=128,
+        dropout=0.0,
+        arch_variant="v7_holistic_learned",
+    )
+    model = PrestoV6(cfg)
+
+    # 1. Zero sidecars verified
+    assert model.groove_physics.pocket_basis is None
+    assert model.groove_physics.imgt_slot_emb is None
+    assert model.groove_physics.geometry is None
+    assert model.ms_observation.ms_assay is None
+    assert model.ms_observation.pure_seq_ms is True
+    assert model.config.use_thymic_tolerance is False
+
+    a02 = resolve_mhc("HLA-A*02:01")
+    b44 = resolve_mhc("HLA-B*44:02")
+    dr1 = resolve_mhc("HLA-DRB1*01:01")
+    hlae = resolve_mhc("HLA-E*01:03")
+
+    # 2. Exact Gate 4 causal invariance (Q0 context/MS/flank, Q4 MHC, Q5 multimer APC)
+    model.eval()
+    r_wt = Observation(
+        observation_id="v7_wt",
+        source="test",
+        endpoint="elution_observation",
+        peptide="GILGFVFTL",
+        mhc=(a02,),
+        context=Context(delivery="endogenous"),
+        split="validation",
+        value=1,
+        unit="binary",
+    )
+    r_pert = Observation(
+        observation_id="v7_pert",
+        source="test",
+        endpoint="elution_observation",
+        peptide="GILGFVFTL",
+        mhc=(a02,),
+        context=Context(
+            delivery="endogenous",
+            source_n="AAAAAAAA",
+            source_c="VVVVVVVV",
+            components={"TAP1": Component(state="lost"), "TAPBP": Component(state="lost")},
+            ms_assay={"alkylation_state": "alkylated", "acquisition_mode": "dda_orbitrap"},
+        ),
+        split="validation",
+        value=1,
+        unit="binary",
+    )
+    r_mhc2 = Observation(
+        observation_id="v7_mhc2",
+        source="test",
+        endpoint="elution_observation",
+        peptide="GILGFVFTL",
+        mhc=(dr1,),
+        context=Context(delivery="endogenous"),
+        split="validation",
+        value=1,
+        unit="binary",
+    )
+    with torch.no_grad():
+        out = model([r_wt, r_pert, r_mhc2], receptors=("CD8", "CD4"))
+    assert (
+        abs(float(out[0].q0_biophysics["log10_kd"]) - float(out[1].q0_biophysics["log10_kd"]))
+        == 0.0
+    )
+    assert (
+        abs(
+            float(out[0].q0_biophysics["log10_half_life"])
+            - float(out[1].q0_biophysics["log10_half_life"])
+        )
+        == 0.0
+    )
+    assert (
+        abs(
+            float(out[0].q4_ms_observation["ms_detectability"])
+            - float(out[2].q4_ms_observation["ms_detectability"])
+        )
+        == 0.0
+    )
+    assert (
+        abs(
+            float(out[0].q5_effector_and_tcell["tcell_values"]["pmhc_multimer"])
+            - float(out[1].q5_effector_and_tcell["tcell_values"]["pmhc_multimer"])
+        )
+        == 0.0
+    )
+
+    # 3. Firewall #1 FIXED: Chaperone kinetic-editing sends UN-DETACHED gradients to koff_head!
+    model.train()
+    # Non-zero init on ctx_hl_direct (simulating step > 0) so grad flows through product
+    with torch.no_grad():
+        model.loading_surface.ctx_hl_direct.weight.fill_(0.25)
+    model.zero_grad(set_to_none=True)
+    chap_row = Observation(
+        observation_id="chap_tapbp_ko",
+        source="kaur_2023_b44_tapasin",
+        endpoint="elution_observation",
+        peptide="EEFGRAFSF",
+        mhc=(b44,),
+        context=Context(
+            delivery="endogenous",
+            components={"TAPBP": Component(state="lost")},
+        ),
+        split="train",
+        value=1.0,
+        unit="binary",
+        provenance={
+            QUANT_CONTRAST_KEY: {
+                "dataset_id": "kaur_2023_b44_tapasin",
+                "target_log2_fc": -3.2,
+                "weight": 1.0,
+                "fc_censor_status": "exact",
+                "control_components": {"TAPBP": "intact"},
+            }
+        },
+    )
+    c_loss, _ = compute_v6_apc_contrast_loss(model, [chap_row])
+    assert c_loss is not None
+    c_loss.backward()
+    koff_g = model.groove_physics.koff_head.weight.grad
+    assert koff_g is not None and float(koff_g.abs().sum().item()) > 0.0
+
+    # 4. Firewall #2 FIXED: Clean half_life sends soft-scaled gradients into pocket_extractor!
+    model.zero_grad(set_to_none=True)
+    hl_row = Observation(
+        observation_id="hl_clean",
+        source="stab",
+        endpoint="half_life",
+        peptide="GILGFVFTL",
+        mhc=(a02,),
+        split="train",
+        value=180.0,
+        unit="min",
+    )
+    hl_loss, _ = compute_v6_batch_loss(model, [hl_row])
+    hl_loss.backward()
+    pk_g = model.groove_physics.pocket_extractor.pocket_queries.grad
+    assert pk_g is not None and float(pk_g.abs().sum().item()) > 0.0
+
+    # 5. All Wave 10 continuous modalities + cross-allele + cross-receptor + exact Gate 1 parity!
+    qdom_y = QuantitativeDomain("yeast_z", "z_score", "identity", "train_z", "huisman")
+    qdom_nk = QuantitativeDomain("nk_z", "z_score", "identity", "train_z", "huisman_nk")
+    qdom_ab = QuantitativeDomain("ab_z", "z_score", "identity", "train_z", "bergseng")
+    w10_batch = [
+        Observation(
+            observation_id="w10_aff1",
+            source="iedb",
+            endpoint="ic50",
+            peptide="GILGFVFTL",
+            mhc=(a02,),
+            split="train",
+            value=12.0,
+            unit="nM",
+            provenance={"study_id": "s1"},
+        ),
+        Observation(
+            observation_id="w10_aff2",
+            source="iedb",
+            endpoint="ic50",
+            peptide="GILGFVFTL",
+            mhc=(b44,),
+            split="train",
+            value=9500.0,
+            unit="nM",
+            provenance={"study_id": "s1"},
+        ),
+        Observation(
+            observation_id="w10_y1",
+            source="huisman_2023_peptide_display_mhc2",
+            endpoint="pmhc_quantity:huisman_2023_peptide_display_mhc2",
+            peptide="PKYVKQNTLKLAT",
+            mhc=(dr1,),
+            context=Context(delivery="preformed_pmhc"),
+            split="train",
+            value=1.8,
+            unit="z_score",
+            quantity_contract=qdom_y,
+        ),
+        Observation(
+            observation_id="w10_y2",
+            source="huisman_2022_pathogen_scmhc2",
+            endpoint="pmhc_quantity:huisman_2022_pathogen_scmhc2",
+            peptide="AAAFVFTLKLAT",
+            mhc=(dr1,),
+            context=Context(delivery="preformed_pmhc"),
+            split="train",
+            value=-1.5,
+            unit="z_score",
+            qualifier="<",
+            quantity_contract=qdom_y,
+        ),
+        Observation(
+            observation_id="w10_ms1_p",
+            source="proteometools_ms1",
+            endpoint="ms_response",
+            peptide="GILGFVFTL",
+            mhc=(),
+            context=Context(ms_assay={"acquisition_mode": "dda_orbitrap"}),
+            split="train",
+            value=1.0,
+            unit="binary",
+            provenance={"ms1_intensity_z": 1.2},
+        ),
+        Observation(
+            observation_id="w10_ms1_n",
+            source="proteometools_ms1",
+            endpoint="ms_response",
+            peptide="CCCCCCCCCC",
+            mhc=(),
+            context=Context(ms_assay={"acquisition_mode": "dda_orbitrap"}),
+            split="train",
+            value=0.0,
+            unit="binary",
+        ),
+        Observation(
+            observation_id="w10_nk_a",
+            source="huisman_2023_hlae_nkg2x",
+            endpoint="pmhc_quantity:nk_nkg2a_cd94",
+            peptide="VMAPRTLIL",
+            mhc=(hlae,),
+            context=Context(delivery="preformed_pmhc"),
+            split="train",
+            value=1.9,
+            unit="z_score",
+            quantity_contract=qdom_nk,
+        ),
+        Observation(
+            observation_id="w10_nk_c",
+            source="huisman_2023_hlae_nkg2x",
+            endpoint="pmhc_quantity:nk_nkg2c_cd94",
+            peptide="VMAPRTLIL",
+            mhc=(hlae,),
+            context=Context(delivery="preformed_pmhc"),
+            split="train",
+            value=-0.8,
+            unit="z_score",
+            quantity_contract=qdom_nk,
+        ),
+        Observation(
+            observation_id="w10_q1",
+            source="soh2024_digestion",
+            endpoint="digest_observation",
+            peptide="GILGFVFTL",
+            mhc=(),
+            context=Context(
+                source_n="MAAA", source_c="KKKK", enzyme="proteasome_20s", delivery="endogenous"
+            ),
+            split="train",
+            value=1.0,
+            unit="binary",
+            provenance={"yield_z": 0.7},
+        ),
+        Observation(
+            observation_id="w10_ab",
+            source="bergseng_2015_dq",
+            endpoint="elution_quantity:bergseng_2015_dq",
+            peptide="PKYVKQNTLKLAT",
+            mhc=(dr1,),
+            context=Context(delivery="endogenous"),
+            split="train",
+            value=0.9,
+            unit="z_score",
+            quantity_contract=qdom_ab,
+        ),
+    ]
+
+    famo_u = FAMOBalancer(
+        prior_weights={f: 1.0 / len(UNIFIED_FAMO_FAMILIES) for f in UNIFIED_FAMO_FAMILIES},
+        min_weight=0.015,
+        max_weight=0.45,
+    )
+    # Gate 1 exact parity: single pass vs microbatch=3 with unified FAMO!
+    model.zero_grad(set_to_none=True)
+    l_full, m_full = compute_v6_batch_loss(model, w10_batch, famo_balancer=None)
+    l_full.backward()
+    g_full = {k: p.grad.detach().clone() for k, p in model.named_parameters() if p.grad is not None}
+    assert "loss_yeast_continuous" in m_full
+    assert "loss_nk_receptor" in m_full
+    assert "loss_quant_abundance" in m_full
+    assert "loss_ms_detect" in m_full
+    assert "loss_processing" in m_full
+    assert m_full.get("aff_xal_groups", 0.0) == 1.0
+
+    # Microbatched gradient parity check
+    from presto.training.train_v6 import (
+        _build_batch_plan,
+        _compute_chunk_contribution,
+        _pack_atomic_microbatches,
+    )
+
+    model.zero_grad(set_to_none=True)
+    plan = _build_batch_plan(w10_batch, famo_balancer=None)
+    chunks = _pack_atomic_microbatches(w10_batch, 3)
+    assert len(chunks) >= 2
+    for ch in chunks:
+        lc, _ = _compute_chunk_contribution(model, ch, plan)
+        lc.backward()
+    max_diff = 0.0
+    for k, gf in g_full.items():
+        gm = dict(model.named_parameters())[k].grad
+        assert gm is not None, f"Missing microbatch grad on {k}"
+        max_diff = max(max_diff, float((gf - gm).abs().max().item()))
+    assert max_diff < 1e-4, f"Gate 1 microbatch parity failed on v7: max_diff={max_diff}"
+
+    # Full train_step_v6 with unified 11-family FAMO + chaperone contrasts + bf16-safe step
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    step_m = train_step_v6(
+        model,
+        opt,
+        w10_batch,
+        apc_contrast_rows=[chap_row],
+        micro_batch_max_rows=4,
+        famo_balancer=famo_u,
+    )
+    assert math.isfinite(step_m["loss_total"])
+    assert step_m.get("loss_apc_contrast", 0.0) >= 0.0
