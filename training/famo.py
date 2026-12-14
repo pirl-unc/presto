@@ -60,7 +60,7 @@ class FAMOBalancer:
     def __init__(
         self,
         *,
-        families: tuple[str, ...] = FAMO_FAMILIES,
+        families: tuple[str, ...] | None = None,
         prior_weights: Mapping[str, float] | None = None,
         lr: float = 0.025,
         gamma: float = 0.01,
@@ -69,9 +69,19 @@ class FAMOBalancer:
         max_weight: float = 0.60,
         eps: float = 1e-4,
     ) -> None:
-        self.families = tuple(families)
+        if families is None:
+            self.families = (
+                tuple(prior_weights.keys()) if prior_weights is not None else FAMO_FAMILIES
+            )
+        else:
+            self.families = tuple(families)
         raw_prior = {
-            f: max(1e-4, float((prior_weights or DEFAULT_FAMO_PRIOR).get(f, 1.0 / len(families))))
+            f: max(
+                1e-4,
+                float(
+                    (prior_weights or DEFAULT_FAMO_PRIOR).get(f, 1.0 / max(1, len(self.families)))
+                ),
+            )
             for f in self.families
         }
         p_sum = sum(raw_prior.values())

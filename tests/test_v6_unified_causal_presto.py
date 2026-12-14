@@ -880,3 +880,43 @@ def test_v7_holistic_learned_zero_sidecars_gradient_flow_and_gates() -> None:
     )
     assert math.isfinite(step_m["loss_total"])
     assert step_m.get("loss_apc_contrast", 0.0) >= 0.0
+
+
+def test_famo_infers_11_families_and_aimd_microbatch_controller() -> None:
+    """Verify FAMOBalancer honors all 11 prior_weights keys and AIMD micro_cap controller."""
+    from presto.training.train_v6 import UNIFIED_FAMO_FAMILIES, AdaptiveMicrobatchController
+
+    # 1. FAMOBalancer infers all 11 families from prior_weights even if families=None
+    priors = {f: 1.0 / len(UNIFIED_FAMO_FAMILIES) for f in UNIFIED_FAMO_FAMILIES}
+    famo = FAMOBalancer(prior_weights=priors, min_weight=0.015, max_weight=0.45)
+    assert famo.families == UNIFIED_FAMO_FAMILIES
+    w0 = famo.weights()
+    assert set(w0.keys()) == set(UNIFIED_FAMO_FAMILIES)
+    assert abs(sum(w0.values()) - 1.0) < 1e-6
+    famo.update({f: 1.0 for f in UNIFIED_FAMO_FAMILIES})
+    w1 = famo.update({f: (0.2 if f == "elution" else 1.0) for f in UNIFIED_FAMO_FAMILIES})
+    assert w1["elution"] < w1["stability"]
+
+    # 2. AIMD controller grows when under-utilized, shrinks near ceiling, and latches on OOM
+    ctrl = AdaptiveMicrobatchController(512, min_cap=64, max_cap=4096, probe_interval=2)
+    assert ctrl.micro_cap == 512
+    # Step 1: still waiting probe_interval
+    assert (
+        ctrl.on_step_ok(peak_vram_gb=4.2, total_vram_gb=22.0, batch_rows=1828, micro_batches=4)
+        == 512
+    )
+    # Step 2: grows 512 -> 768
+    c1 = ctrl.on_step_ok(peak_vram_gb=4.2, total_vram_gb=22.0, batch_rows=1828, micro_batches=4)
+    assert c1 == 768
+    # OOM halves 768 -> 384 and latches max_safe_cap = 384
+    c_oom = ctrl.on_oom()
+    assert c_oom == 384 and ctrl.max_safe_cap == 384 and ctrl.oom_count == 1
+    # Subsequent low-VRAM steps must NOT grow past latched max_safe_cap
+    for _ in range(5):
+        assert (
+            ctrl.on_step_ok(peak_vram_gb=2.0, total_vram_gb=22.0, batch_rows=1828, micro_batches=5)
+            <= 384
+        )
+    # High VRAM (> 86%) shrinks gently
+    c_hi = ctrl.on_step_ok(peak_vram_gb=20.0, total_vram_gb=22.0, batch_rows=1828, micro_batches=5)
+    assert c_hi < 384

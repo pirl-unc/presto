@@ -947,6 +947,8 @@ def run_presto_v6(
     from presto.training.on_the_fly_decoys import OnTheFlyElutionDecoySampler
     from presto.training.synthetic_negatives import SyntheticNegativeLayerer
     from presto.training.train_v6 import (
+        UNIFIED_FAMO_FAMILIES,
+        AdaptiveMicrobatchController,
         build_v6_param_groups,
         is_unit_suspect_stability_row,
         train_step_v6,
@@ -1550,6 +1552,7 @@ def run_presto_v6(
     ema = EMA(model, decay=0.995)
     if unified_famo:
         famo = FAMOBalancer(
+            families=UNIFIED_FAMO_FAMILIES,
             prior_weights={
                 "elution": 0.28,
                 "affinity": 0.18,
@@ -1622,7 +1625,9 @@ def run_presto_v6(
 
     width_scale = (256.0 / float(max(128, v6_cfg.d_model))) ** 1.5
     base_cap = 1024 if vram_gb >= 70.0 else (768 if vram_gb >= 35.0 else 512)
-    micro_cap = max(64, int(round(base_cap * width_scale / 32.0)) * 32)
+    init_cap = max(64, int(round(base_cap * width_scale / 32.0)) * 32)
+    micro_ctrl = AdaptiveMicrobatchController(init_cap, min_cap=64, max_cap=8192)
+    micro_cap = micro_ctrl.micro_cap
     telem_path = out_dir / "telemetry.jsonl"
     val_path = out_dir / "val_trajectory.jsonl"
 
@@ -1722,42 +1727,75 @@ def run_presto_v6(
 
         focal_g = 0.0 if step < int(0.30 * steps) else 1.5
         t_s = time.monotonic()
-        metrics = train_step_v6(
-            model,
-            opt,
-            batch,
-            neg_focal_gamma=focal_g,
-            elution_listwise_weight=0.25,
-            quant_pairwise_weight=0.35,
-            docking_loss_weight=0.25,
-            tcell_rank_weight=0.15,
-            pres_residual_l2_weight=(0.02 if arch_variant == "v5_biophys_fixed" else 0.0),
-            ms_response_elution_l2_weight=0.02,
-            apc_contrast_rows=apc_batch,
-            apc_contrast_weight=0.30,
-            allele_swap_groups=as_groups,
-            allele_swap_weight=allele_swap_weight,
-            allele_swap_temperature=allele_swap_temperature,
-            allele_swap_margin=allele_swap_margin,
-            micro_batch_max_rows=micro_cap,
-            use_bf16=torch.cuda.is_available(),
-            famo_balancer=famo,
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
+        metrics: dict[str, float] = {}
+        for _oom_try in range(6):
+            micro_cap = micro_ctrl.micro_cap
+            try:
+                metrics = train_step_v6(
+                    model,
+                    opt,
+                    batch,
+                    neg_focal_gamma=focal_g,
+                    elution_listwise_weight=0.25,
+                    quant_pairwise_weight=0.35,
+                    docking_loss_weight=0.25,
+                    tcell_rank_weight=0.15,
+                    pres_residual_l2_weight=(0.02 if arch_variant == "v5_biophys_fixed" else 0.0),
+                    ms_response_elution_l2_weight=0.02,
+                    apc_contrast_rows=apc_batch,
+                    apc_contrast_weight=0.30,
+                    allele_swap_groups=as_groups,
+                    allele_swap_weight=allele_swap_weight,
+                    allele_swap_temperature=allele_swap_temperature,
+                    allele_swap_margin=allele_swap_margin,
+                    micro_batch_max_rows=micro_cap,
+                    use_bf16=torch.cuda.is_available(),
+                    famo_balancer=famo,
+                )
+                break
+            except torch.OutOfMemoryError:
+                opt.zero_grad(set_to_none=True)
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                prev_cap = micro_cap
+                new_cap = micro_ctrl.on_oom()
+                print(
+                    f"[v6] OOM at step={step} micro_cap={prev_cap} -> backing off to "
+                    f"micro_cap={new_cap} (oom_count={micro_ctrl.oom_count})",
+                    flush=True,
+                )
+                if new_cap == prev_cap and _oom_try >= 2:
+                    raise
+        step_vram_pk = (
+            torch.cuda.max_memory_allocated() / (1024**3) if torch.cuda.is_available() else 0.0
         )
+        prev_cap = micro_ctrl.micro_cap
+        micro_cap = micro_ctrl.on_step_ok(
+            peak_vram_gb=step_vram_pk,
+            total_vram_gb=vram_gb,
+            batch_rows=len(batch),
+            micro_batches=int(metrics.get("micro_batches", 1.0)),
+        )
+        if micro_cap != prev_cap:
+            print(
+                f"[v6] AIMD micro_cap {prev_cap} -> {micro_cap} "
+                f"(peak_vram={step_vram_pk:.1f}/{vram_gb:.1f}GB, rows={len(batch)})",
+                flush=True,
+            )
         ema.update(model)
         dt_s = time.monotonic() - t_s
 
         if step == 1 or step % 25 == 0 or step == steps:
-            vram_pk = (
-                torch.cuda.max_memory_allocated() / (1024**3) if torch.cuda.is_available() else 0.0
-            )
-            if torch.cuda.is_available():
-                torch.cuda.reset_peak_memory_stats()
+            vram_pk = step_vram_pk
             t_rec = {
                 "run_id": run_id,
                 "step": step,
                 "lr": round(cur_lr, 7),
                 "s_per_step": round(dt_s, 2),
                 "batch_rows": len(batch),
+                "micro_cap": int(micro_cap),
                 "vram_gb": round(vram_pk, 2),
                 **{k: round(v, 4) for k, v in metrics.items()},
             }

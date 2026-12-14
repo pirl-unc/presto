@@ -1461,6 +1461,97 @@ def _module_grad_norms(model: PrestoV6) -> dict[str, float]:
     return out
 
 
+class AdaptiveMicrobatchController:
+    """AIMD VRAM controller for exact-parity microbatching + lossless OOM retry.
+
+    Because ``train_step_v6`` has exact Gate 1 microbatch parity, ``micro_cap`` is a pure
+    hardware throughput knob (zero effect on gradients or optimization math). This controller:
+      - Grows ``micro_cap`` (x1.5, aligned to ``step_align``) when ``peak_vram < target_low``
+        and the batch is still split across >1 microbatches.
+      - Gently shrinks ``micro_cap`` (x0.85) if ``peak_vram > target_high``.
+      - On ``torch.OutOfMemoryError``, halves ``micro_cap`` and latches ``max_safe_cap`` so
+        training retries the exact same step cleanly and never oscillates back into OOM.
+    """
+
+    def __init__(
+        self,
+        initial_cap: int,
+        *,
+        min_cap: int = 64,
+        max_cap: int = 8192,
+        step_align: int = 32,
+        target_low: float = 0.65,
+        target_high: float = 0.86,
+        grow_factor: float = 1.5,
+        shrink_factor: float = 0.85,
+        probe_interval: int = 5,
+    ) -> None:
+        self.min_cap = max(32, int(min_cap))
+        self.max_cap = max(self.min_cap, int(max_cap))
+        self.step_align = max(1, int(step_align))
+        self.target_low = float(target_low)
+        self.target_high = float(target_high)
+        self.grow_factor = float(grow_factor)
+        self.shrink_factor = float(shrink_factor)
+        self.probe_interval = max(1, int(probe_interval))
+        self.micro_cap = self._align(max(self.min_cap, min(self.max_cap, int(initial_cap))))
+        self.max_safe_cap = self.max_cap
+        self.oom_count = 0
+        self.steps_since_change = 0
+
+    def _align(self, val: int) -> int:
+        a = self.step_align
+        return max(self.min_cap, int(round(val / float(a))) * a)
+
+    def on_step_ok(
+        self,
+        *,
+        peak_vram_gb: float,
+        total_vram_gb: float,
+        batch_rows: int,
+        micro_batches: int,
+    ) -> int:
+        """Update ``micro_cap`` from observed GPU VRAM utilization; return updated cap."""
+        self.steps_since_change += 1
+        if total_vram_gb <= 0.0 or peak_vram_gb <= 0.0:
+            return self.micro_cap
+        frac = peak_vram_gb / total_vram_gb
+        if frac > self.target_high and self.micro_cap > self.min_cap:
+            new_cap = self._align(int(self.micro_cap * self.shrink_factor))
+            if new_cap < self.micro_cap:
+                self.micro_cap = new_cap
+                self.max_safe_cap = min(self.max_safe_cap, self.micro_cap)
+                self.steps_since_change = 0
+            return self.micro_cap
+        if (
+            frac < self.target_low
+            and micro_batches > 1
+            and self.micro_cap < min(batch_rows, self.max_safe_cap)
+            and self.steps_since_change >= self.probe_interval
+        ):
+            ceiling = min(max(batch_rows, self.min_cap), self.max_safe_cap)
+            grown = self._align(int(self.micro_cap * self.grow_factor))
+            if grown <= self.micro_cap:
+                grown = self._align(self.micro_cap + self.step_align)
+            new_cap = min(ceiling, grown)
+            if new_cap > self.micro_cap:
+                self.micro_cap = new_cap
+                self.steps_since_change = 0
+        return self.micro_cap
+
+    def on_oom(self) -> int:
+        """Halve ``micro_cap`` and latch ceiling on OOM so retry succeeds cleanly."""
+        self.oom_count += 1
+        prev = self.micro_cap
+        halved = self._align(max(self.min_cap, prev // 2))
+        if halved >= prev and prev > self.min_cap:
+            halved = max(self.min_cap, prev - self.step_align)
+        self.micro_cap = halved
+        self.max_safe_cap = min(self.max_safe_cap, halved)
+        self.steps_since_change = 0
+        return self.micro_cap
+
+
 def train_step_v6(
     model: PrestoV6,
     optimizer: torch.optim.Optimizer,
