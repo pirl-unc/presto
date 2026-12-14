@@ -1569,9 +1569,22 @@ def run_presto_v6(
     n_params = sum(p.numel() for p in model.parameters())
     ema = EMA(model, decay=0.995)
     if unified_famo:
-        famo = FAMOBalancer(
-            families=UNIFIED_FAMO_FAMILIES,
-            prior_weights={
+        famo_priors = (
+            {
+                "elution": 0.25,
+                "affinity": 0.20,
+                "yeast_continuous": 0.11,
+                "stability": 0.13,
+                "tcell": 0.08,
+                "apc_contrast": 0.07,
+                "processing": 0.06,
+                "ms_detect": 0.04,
+                "quant_abundance": 0.02,
+                "nk_receptor": 0.02,
+                "docking": 0.02,
+            }
+            if is_v8
+            else {
                 "elution": 0.28,
                 "affinity": 0.18,
                 "yeast_continuous": 0.10,
@@ -1583,7 +1596,11 @@ def run_presto_v6(
                 "quant_abundance": 0.03,
                 "nk_receptor": 0.03,
                 "docking": 0.02,
-            },
+            }
+        )
+        famo = FAMOBalancer(
+            families=UNIFIED_FAMO_FAMILIES,
+            prior_weights=famo_priors,
             lr=0.10,
             gamma=0.005,
             min_weight=0.015,
@@ -1666,14 +1683,13 @@ def run_presto_v6(
             pg["lr"] = cur_lr * float(pg.get("lr_mult", 1.0))
 
         n_elut_i = max(1, int(round(batch_size * 0.22)))
-        n_elut_ii = max(1, int(round(batch_size * 0.20)))
-        # Balanced 75% quantitative / 25% qualitative split for BOTH Class I and Class II
-        # (prevents 462k Class II yeast-display qualitative rows from drowning 63k quant IC50 II)
+        n_elut_ii = max(1, int(round(batch_size * (0.22 if is_v8 else 0.20))))
+        # Balanced quantitative / qualitative split (boosted Class II quant & clean stab for V8)
         n_aff_qi = max(1, int(round(batch_size * 0.12)))
-        n_aff_li = max(1, int(round(batch_size * 0.04)))
-        n_aff_qii = max(1, int(round(batch_size * 0.11)))
+        n_aff_li = max(1, int(round(batch_size * 0.03)))
+        n_aff_qii = max(1, int(round(batch_size * (0.14 if is_v8 else 0.11))))
         n_aff_lii = max(1, int(round(batch_size * 0.03)))
-        n_stab = max(1, int(round(batch_size * 0.08)))
+        n_stab = max(1, int(round(batch_size * (0.10 if is_v8 else 0.08))))
         n_tc_i = max(1, int(round(batch_size * 0.07)))
         n_tc_ii = max(1, int(round(batch_size * 0.07)))
         proc_frac = 0.06 if len(q1_buckets) >= 5 else 0.04
@@ -1707,7 +1723,7 @@ def run_presto_v6(
         )
         if use_wave10_shards:
             if w10_yeast_buckets:
-                raw_batch.extend(_sample_stratified(w10_yeast_buckets, 48))
+                raw_batch.extend(_sample_stratified(w10_yeast_buckets, 80 if is_v8 else 48))
             if w10_ms1_pos and w10_ms1_neg:
                 raw_batch.extend(rng.sample(w10_ms1_pos, min(16, len(w10_ms1_pos))))
                 raw_batch.extend(rng.sample(w10_ms1_neg, min(16, len(w10_ms1_neg))))

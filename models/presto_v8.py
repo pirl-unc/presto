@@ -122,7 +122,7 @@ class PrestoV8Config:
     max_length: int = 512
     interaction_mode: str = "gated_add_hadamard"
     n_pockets: int = 32
-    core_kernels: tuple[int, ...] = (3, 5, 7, 9, 11)
+    core_kernels: tuple[int, ...] = (3, 5, 7, 9, 11, 13)
     n_pool_queries: int = 4
     flank_window: int = 12
     d_ctx: int = 128

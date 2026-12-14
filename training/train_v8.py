@@ -360,8 +360,11 @@ def _build_v8_plan(
             tc_w += w
             if row.mhc:
                 fam = row.tcell_track.family if row.tcell_track is not None else ep
+                st_k = _study_scope_key(row)
                 tc_y.append(observation_target(row))
-                tc_g.append((_mhc_bag_identity(row), fam))
+                tc_g.append(
+                    (_mhc_bag_identity(row), fam, st_k) if st_k else (_mhc_bag_identity(row), fam)
+                )
 
         if (
             row.mhc
@@ -493,7 +496,12 @@ def _pack_v8_atomic_microbatches(
             keys.append(("ms_s", r.source))
         elif ep in ("tcell_response", "tcr_binding", "tcr_response") and r.mhc:
             fam = r.tcell_track.family if r.tcell_track is not None else ep
-            keys.append(("tc_r", _mhc_bag_identity(r), fam))
+            st_k = _study_scope_key(r)
+            keys.append(
+                ("tc_r", _mhc_bag_identity(r), fam, st_k)
+                if st_k
+                else ("tc_r", _mhc_bag_identity(r), fam)
+            )
         for k in keys:
             prev = owner.get(k)
             if prev is None:
@@ -707,7 +715,10 @@ def _compute_v8_chunk(
             tc_w.append(w)
             if row.mhc:
                 fam = row.tcell_track.family if row.tcell_track is not None else ep
-                tc_g.append((_mhc_bag_identity(row), fam))
+                st_k = _study_scope_key(row)
+                tc_g.append(
+                    (_mhc_bag_identity(row), fam, st_k) if st_k else (_mhc_bag_identity(row), fam)
+                )
             else:
                 tc_g.append(None)
 

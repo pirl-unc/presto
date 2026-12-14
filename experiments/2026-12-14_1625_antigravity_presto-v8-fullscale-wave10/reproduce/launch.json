@@ -1,0 +1,18 @@
+{
+  "experiment_id": "2026-12-14_1625_antigravity_presto-v8-fullscale-wave10",
+  "agent": "antigravity",
+  "architecture": "PrestoV8 (zero-sidecar sequence-grounded causal latent DAG + FiLM Hyper-Readout + shared physical Kd base + 6-scale core kernels 3..13)",
+  "arms": ["v8_add_proj", "v8_hadamard_proj"],
+  "size_preset": "M_5.3M",
+  "pool_cap_mode": "uniform_450k",
+  "use_wave10_shards": true,
+  "unified_famo_11_families": true,
+  "aimd_adaptive_microbatch": true,
+  "steps": 3000,
+  "eval_every_steps": 1000,
+  "batch_size": 256,
+  "lr": 0.00035,
+  "warmup_steps": 200,
+  "seed": 42,
+  "test_accessed": false
+}
