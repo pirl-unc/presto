@@ -1,0 +1,42 @@
+{
+  "experiment_id": "2026-12-14_1630_antigravity_comprehensive-external-sota-matrix",
+  "agent": "antigravity",
+  "date": "2026-12-14",
+  "branch": "feat/v6-unified-causal-presto",
+  "hardware": "Local Apple Silicon CPU (6-worker parallel subprocesses)",
+  "mhctools_version": "4.15.11",
+  "mhcflurry_version": "2.5.41 (default weights 2.3.0)",
+  "test_accessed": false,
+  "use_thymic_tolerance": false,
+  "cohorts": [
+    "artifacts/2026-12-10_canonical-val-parquet/parquet/affinity-validation.parquet",
+    "artifacts/2026-12-10_canonical-val-parquet/parquet/purified-half_life-validation.parquet",
+    "artifacts/2026-12-10_canonical-val-parquet/parquet/tcell-val.parquet",
+    "artifacts/2026-12-13_wave10-holistic-hitlist/wave10_q1_processing_full.parquet (split=validation)",
+    "experiments/2026-12-02_1010_antigravity_v44-ppv-percentile-rank-ms-benchmark/results/inputs/part_b_proteome_decoy_suite.json.gz",
+    "experiments/2026-11-18_1350_antigravity_mhctools-apc-shared-retraining/results/mhctools_benchmark/mhctools_comparison.csv"
+  ],
+  "predictors_scored": [
+    "MHCflurry 2.5 (w2.3) Pres",
+    "MHCflurry 2.5 (w2.3) BA",
+    "MHCflurry 2.5 (w2.3) Proc",
+    "NetMHCpan 4.2 EL",
+    "NetMHCpan 4.2 EL %Rank",
+    "NetMHCpan 4.2 BA",
+    "NetMHCstabpan 1.0",
+    "MixMHCpred",
+    "BigMHC_EL",
+    "BigMHC_IM",
+    "CapHLA_EL (Part A)",
+    "CapHLA_BA (Part A)",
+    "NetMHCIIpan 4.3 EL",
+    "NetMHCIIpan 4.3 EL %Rank",
+    "NetMHCIIpan 4.3 BA",
+    "MixMHC2pred",
+    "Pepsickle",
+    "NetCleave_I",
+    "NetCleave_II",
+    "ITCellCleavage (CatS)",
+    "DeepTAP"
+  ]
+}
