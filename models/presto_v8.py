@@ -272,11 +272,136 @@ class ZeroAtWTContextModulator(nn.Module):
         return z_base * (1.0 + gamma) + beta + bilin
 
 
-class OutputTypeEmbedder(nn.Module):
-    """Physically factored terminal output-type embeddings (ZERO hashing, NEVER inputs!).
+class ContinuousAssayModulator(nn.Module):
+    """Exact-zero-at-canonical continuous physical modulator (pH, temp, time, salt, conc).
 
-    Produces ``e_out`` added ONLY at ``HeteroscedasticAssayReadout(z, e_out)``.
-    Exact ``0.0`` delta for unknown/canonical physical toggles.
+    Maps normalized deviations ``dx`` (where canonical physiological defaults and missing
+    fields both equal ``0.0``) through a bias-free linear + tanh nonlinear basis:
+        ``phi(dx) = W_lin(dx) + W_out(tanh(W_hid(dx)))``
+    Because every linear layer has ``bias=False`` and ``tanh(0) == 0``, omitting any
+    modulator or passing canonical values (``pH=7.4``, ``T=37C``, ``150 mM`` salt, etc.)
+    produces an **exact 0.0** modulation vector while still modeling non-monotonic biology
+    (e.g. endosomal pH 5.5 optima or high-temperature unfolding).
+    """
+
+    # 5 canonical physical axes: [delta_pH, delta_T_C, delta_log_t, delta_log_salt, delta_log_conc]
+    N_AXES: int = 5
+
+    def __init__(self, d_model: int, *, hidden: int = 32) -> None:
+        super().__init__()
+        self.d_model = int(d_model)
+        self.w_lin = nn.Linear(self.N_AXES, self.d_model, bias=False)
+        self.w_hid = nn.Linear(self.N_AXES, hidden, bias=False)
+        self.w_out = nn.Linear(hidden, self.d_model, bias=False)
+        nn.init.normal_(self.w_lin.weight, std=0.02)
+        nn.init.normal_(self.w_hid.weight, std=0.2)
+        nn.init.normal_(self.w_out.weight, std=0.02)
+
+    @staticmethod
+    def extract_normalized_vector(ctx: Any) -> tuple[float, float, float, float, float]:
+        """Extract canonical-zero normalized ``(dpH, dT, dlog_t, dlog_salt, dlog_conc)``."""
+        if ctx is None:
+            return (0.0, 0.0, 0.0, 0.0, 0.0)
+        vals: dict[str, float] = {}
+        units: dict[str, str] = {}
+        for d_name, u_name in (
+            ("preparation", "preparation_units"),
+            ("acquisition", "acquisition_units"),
+            ("observation", "observation_units"),
+        ):
+            d_map = getattr(ctx, d_name, None) or {}
+            u_map = getattr(ctx, u_name, None) or {}
+            for k, v in d_map.items():
+                if isinstance(v, (int, float)) and math.isfinite(float(v)):
+                    kl = str(k).strip().lower()
+                    vals[kl] = float(v)
+                    if k in u_map and u_map[k]:
+                        units[kl] = str(u_map[k]).strip().lower()
+
+        if not vals:
+            return (0.0, 0.0, 0.0, 0.0, 0.0)
+
+        # 1. pH: neutral physiological 7.4 -> 0.0
+        d_ph = 0.0
+        for pk in ("ph", "buffer_ph", "assay_ph"):
+            if pk in vals:
+                d_ph = max(-4.0, min(4.0, (vals[pk] - 7.4) / 1.5))
+                break
+
+        # 2. Temperature: physiological 37 C -> 0.0 (converts Kelvin if > 150 or unit == 'k')
+        d_temp = 0.0
+        for tk in ("temperature", "temp", "temp_c", "temperature_c", "assay_temp"):
+            if tk in vals:
+                tv = vals[tk]
+                tu = units.get(tk, "")
+                if tu in ("k", "kelvin") or tv > 150.0:
+                    tv = tv - 273.15
+                d_temp = max(-4.0, min(4.0, (tv - 37.0) / 10.0))
+                break
+
+        # 3. Incubation / assay time: canonical 1.0 h -> 0.0
+        d_time = 0.0
+        for dk in ("incubation_time", "time", "duration", "duration_hours", "assay_time"):
+            if dk in vals and vals[dk] > 0.0:
+                t_hr = vals[dk]
+                tu = units.get(dk, "")
+                if tu in ("min", "mins", "minute", "minutes"):
+                    t_hr = t_hr / 60.0
+                elif tu in ("s", "sec", "secs", "second", "seconds"):
+                    t_hr = t_hr / 3600.0
+                elif tu in ("d", "day", "days"):
+                    t_hr = t_hr * 24.0
+                d_time = max(-4.0, min(4.0, math.log10(max(t_hr, 1e-3))))
+                break
+
+        # 4. Ionic strength / salt: physiological 150 mM -> 0.0
+        d_salt = 0.0
+        for sk in ("ionic_strength", "salt", "nacl", "salt_mm"):
+            if sk in vals and vals[sk] > 0.0:
+                s_mm = vals[sk]
+                if units.get(sk, "") in ("m", "mol/l"):
+                    s_mm = s_mm * 1000.0
+                d_salt = max(-3.0, min(3.0, math.log10(max(s_mm, 1.0) / 150.0)))
+                break
+
+        # 5. Peptide / competitor concentration: canonical 1.0 uM -> 0.0
+        d_conc = 0.0
+        for ck in ("concentration", "peptide_conc", "competitor_conc", "conc_um"):
+            if ck in vals and vals[ck] > 0.0:
+                c_um = vals[ck]
+                cu = units.get(ck, "")
+                if cu in ("nm", "nanomolar"):
+                    c_um = c_um / 1000.0
+                elif cu in ("mm", "millimolar"):
+                    c_um = c_um * 1000.0
+                d_conc = max(-4.0, min(4.0, math.log10(max(c_um, 1e-4))))
+                break
+
+        return (d_ph, d_temp, d_time, d_salt, d_conc)
+
+    def forward_context(
+        self, ctx: Any, *, device: torch.device, dtype: torch.dtype
+    ) -> torch.Tensor:
+        vec = self.extract_normalized_vector(ctx)
+        if vec == (0.0, 0.0, 0.0, 0.0, 0.0):
+            return torch.zeros((self.d_model,), device=device, dtype=dtype)
+        x = torch.tensor(vec, device=device, dtype=dtype)
+        return (self.w_lin(x) + self.w_out(torch.tanh(self.w_hid(x)))).to(dtype=dtype)
+
+
+_TCELL_PROTOCOL_VOCAB: dict[str, tuple[str, ...]] = {
+    "culture_protocol": ("ex_vivo", "short_term_expanded", "long_term_expanded", "in_vitro"),
+    "in_vivo_exposure": ("naive", "infected", "vaccinated", "tumor", "autoimmune"),
+    "apc_context": ("autologous_pbmc", "dendritic_cell", "b_lcl", "artificial_apc", "tumor_cell"),
+}
+
+
+class OutputTypeEmbedder(nn.Module):
+    """Physically factored terminal output-type & assay-modulator embeddings (ZERO hashing!).
+
+    Produces ``e_out + e_assay + e_phys`` added ONLY at ``HeteroscedasticAssayReadout``.
+    Exact ``0.0`` delta for unknown/canonical physical toggles and omitted continuous
+    modulators (``pH=7.4``, ``T=37C``, canonical time/salt/conc).
     """
 
     def __init__(self, d_model: int) -> None:
@@ -307,6 +432,16 @@ class OutputTypeEmbedder(nn.Module):
                 if val != "unknown"
             }
         )
+        # Optional T-cell protocol axes (strictly Q5 readout, exact 0 when omitted!)
+        self.tcell_proto_emb = nn.ParameterDict(
+            {
+                f"{axis}__{val}": nn.Parameter(torch.zeros(self.d_model))
+                for axis, vals in _TCELL_PROTOCOL_VOCAB.items()
+                for val in vals
+            }
+        )
+        # Continuous physical assay modulators (pH, temp, time, salt, conc -> exact 0 at canonical!)
+        self.continuous_mod = ContinuousAssayModulator(self.d_model)
         # Physical delivery toggle (endogenous vs exogenous/preformed)
         self.exogenous_emb = nn.Parameter(torch.zeros(self.d_model))
 
@@ -356,6 +491,33 @@ class OutputTypeEmbedder(nn.Module):
             if k in self.ms_axis_emb:
                 out = out + self.ms_axis_emb[k].to(device=device, dtype=dtype)
         return out
+
+    def embed_tcell_protocol(
+        self,
+        ctx: Any,
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        out = torch.zeros((self.d_model,), device=device, dtype=dtype)
+        if ctx is None:
+            return out
+        for axis in _TCELL_PROTOCOL_VOCAB:
+            val = getattr(ctx, axis, None)
+            if val:
+                k = f"{axis}__{str(val).strip().lower()}"
+                if k in self.tcell_proto_emb:
+                    out = out + self.tcell_proto_emb[k].to(device=device, dtype=dtype)
+        return out
+
+    def embed_continuous(
+        self,
+        ctx: Any,
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        return self.continuous_mod.forward_context(ctx, device=device, dtype=dtype)
 
 
 class HeteroscedasticAssayReadout(nn.Module):
@@ -737,18 +899,21 @@ class PrestoV8(nn.Module):
         self.proc_enzyme_node = InteractionNode((d, d), d, mode=imode, dropout=self.config.dropout)
         self.default_enzyme_vec = nn.Parameter(torch.zeros(d))
 
-        # Stage 3: Surface Presentation Interaction Node (z_bind x z_proc_ctx x z_mhc -> z_pres)
+        # Stage 3: Surface Presentation = Causal Joint Log-Prob Anchor + Loading Residual
+        # log P(pres) = log_sigmoid(-s_kd*(log10_kd - theta_kd)) + a_proc*log_sigmoid(q1) + delta
+        self.pres_kd_slope_raw = nn.Parameter(torch.tensor(1.313))  # softplus -> ~1.5
+        self.pres_kd_center = nn.Parameter(torch.tensor(2.70))  # ~500 nM
+        self.pres_proc_scale_raw = nn.Parameter(torch.tensor(-0.55))  # softplus -> ~0.45
         self.pres_interact = InteractionNode((d, d, d), d, mode=imode, dropout=self.config.dropout)
         self.pres_ctx_mod = ZeroAtWTContextModulator(d, self.config.d_ctx)
 
-        # Stage 4: MS Observation Node (MHC-free z_ms + InteractionNode(z_pres, z_ms) -> z_obs)
+        # Stage 4: Strictly MHC-free MS detectability (additive log-odds: ms_obs = pres + ms_det!)
         self.ms_seq_encoder = nn.Sequential(
             nn.LayerNorm(d),
             nn.Linear(d, d),
             nn.GELU(),
             nn.Linear(d, d),
         )
-        self.ms_obs_interact = InteractionNode((d, d), d, mode=imode, dropout=self.config.dropout)
 
         # Stage 5: Unified Immune Receptor Node (TCRa/b, CD8, CD4, NKG2A/C, KIR, LILRB1, or None)
         self.missing_rec1 = nn.Parameter(torch.zeros(d))
@@ -1174,7 +1339,9 @@ class PrestoV8(nn.Module):
         e_proc_trans = self.output_types.embed_canonical(
             "processing_transport", device=dev, dtype=dt
         )
-        e_proc_rows: list[torch.Tensor] = []
+        e_proc_canon_rows: list[torch.Tensor] = []
+        e_proc_obs_rows: list[torch.Tensor] = []
+        has_q1_cont = False
         for row in rows:
             enz_s = str(row.context.enzyme or "none").lower()
             is_tap = enz_s == "tap" or (
@@ -1187,10 +1354,30 @@ class PrestoV8(nn.Module):
                 if ev is not None
                 else self.default_enzyme_vec.to(device=dev, dtype=dt)
             )
-            e_proc_rows.append(e_proc_trans if is_tap else e_proc_cleave)
+            e_base = e_proc_trans if is_tap else e_proc_cleave
+            e_proc_canon_rows.append(e_base)
+            # Only apply continuous assay modulators to direct Q1 digest/processing measurements,
+            # never leaking T-cell or binding assay covariates into the causal Q1 -> Q3 edge!
+            is_q1_ep = row.endpoint in (
+                "digest_observation",
+                "proteasome_observation",
+                "bulk_observation",
+                "elution_processing_observation",
+            ) or row.endpoint.startswith("digest_quantity:")
+            if is_q1_ep:
+                e_c = self.output_types.embed_continuous(row.context, device=dev, dtype=dt)
+                if float(e_c.detach().abs().max().item()) > 0.0:
+                    has_q1_cont = True
+                e_proc_obs_rows.append(e_base + e_c)
+            else:
+                e_proc_obs_rows.append(e_base)
         z_enzyme = torch.stack(enz_vecs, dim=0)
         z_proc_enz = self.proc_enzyme_node(z_proc_ctx, z_enzyme)
-        q1_mu, q1_logvar = self.readout(z_proc_enz, torch.stack(e_proc_rows, dim=0))
+        q1_canon_mu, q1_canon_lv = self.readout(z_proc_enz, torch.stack(e_proc_canon_rows, dim=0))
+        if has_q1_cont:
+            q1_mu, q1_logvar = self.readout(z_proc_enz, torch.stack(e_proc_obs_rows, dim=0))
+        else:
+            q1_mu, q1_logvar = q1_canon_mu, q1_canon_lv
 
         # Stage 4a: Strictly MHC-free peptide MS detectability latent z_ms
         z_ms = self.ms_seq_encoder(pep_pooled)
@@ -1199,6 +1386,7 @@ class PrestoV8(nn.Module):
             [
                 e_ms_base
                 + self.output_types.embed_ms_assay(r.context.ms_assay, device=dev, dtype=dt)
+                + self.output_types.embed_continuous(r.context, device=dev, dtype=dt)
                 for r in rows
             ],
             dim=0,
@@ -1241,6 +1429,7 @@ class PrestoV8(nn.Module):
 
         n_cands = c_cur
         row_pres_mu = torch.zeros((n,), device=dev, dtype=dt)
+        row_pres_phys_mu = torch.zeros((n,), device=dev, dtype=dt)
         row_pres_logvar = torch.zeros((n,), device=dev, dtype=dt)
         row_obs_mu = ms_det_mu.to(dtype=dt).clone()
         row_obs_logvar = ms_det_logvar.to(dtype=dt).clone()
@@ -1296,7 +1485,7 @@ class PrestoV8(nn.Module):
                 ).unsqueeze(-1)
                 z_mhc_u = z_mhc_u + hs2 * self.mhc_s2_proj(s2_u)
 
-            # Stage 3: Surface Presentation InteractionNode(z_bind, z_proc_ctx, z_mhc) + Mod_WT0
+            # Stage 3: Surface Presentation = Causal Joint Log-Prob Anchor + Loading Residual
             c_zbind = z_bind_u.index_select(0, cand_pair_t)
             c_zproc = z_proc_ctx.index_select(0, cand_row_t)
             c_zmhc = z_mhc_u.index_select(0, cand_m4_t)
@@ -1304,23 +1493,35 @@ class PrestoV8(nn.Module):
             z_pres_base = self.pres_interact(c_zbind, c_zproc, c_zmhc)
             z_pres_c = self.pres_ctx_mod(z_pres_base, c_zctx)
 
-            e_pres = self.output_types.embed_canonical("surface_presentation", device=dev, dtype=dt)
-            c_pres_mu, c_pres_lv = self.readout(z_pres_c, e_pres.unsqueeze(0).expand(n_cands, -1))
-
-            # Stage 4b: MS Observation InteractionNode(z_pres, z_ms)
-            c_zms = z_ms.index_select(0, cand_row_t)
-            z_obs_c = self.ms_obs_interact(z_pres_c, c_zms)
-            e_elut = self.output_types.embed_canonical("elution_observation", device=dev, dtype=dt)
-            c_ms_ax = torch.stack(
+            # Biophysical joint probability gating: non-binders cannot hijack top-0.1% tail!
+            c_kd = kd_u_mu.index_select(0, cand_pair_t)
+            kd_slope = F.softplus(self.pres_kd_slope_raw).to(dtype=dt)
+            kd_center = self.pres_kd_center.to(dtype=dt)
+            proc_scale = F.softplus(self.pres_proc_scale_raw).to(dtype=dt)
+            c_endog = torch.tensor(
                 [
-                    self.output_types.embed_ms_assay(
-                        rows[ri].context.ms_assay, device=dev, dtype=dt
-                    )
+                    0.0 if rows[ri].context.delivery in ("peptide", "preformed_pmhc") else 1.0
                     for ri in cand_row_ids
                 ],
-                dim=0,
+                device=dev,
+                dtype=dt,
             )
-            c_obs_mu, c_obs_lv = self.readout(z_obs_c, e_elut.unsqueeze(0) + c_ms_ax)
+            c_q1 = q1_canon_mu.index_select(0, cand_row_t)
+            c_pres_phys = F.logsigmoid(-kd_slope * (c_kd - kd_center)) + (
+                c_endog * proc_scale * F.logsigmoid(c_q1)
+            )
+
+            e_pres = self.output_types.embed_canonical("surface_presentation", device=dev, dtype=dt)
+            c_delta_load, c_pres_lv = self.readout(
+                z_pres_c, e_pres.unsqueeze(0).expand(n_cands, -1)
+            )
+            c_pres_mu = c_pres_phys + c_delta_load
+
+            # Stage 4b: Exact additive MS log-odds factorization (100% elution grads -> pres!)
+            c_ms_mu = ms_det_mu.index_select(0, cand_row_t)
+            c_ms_lv = ms_det_logvar.index_select(0, cand_row_t)
+            c_obs_mu = c_pres_mu + c_ms_mu
+            c_obs_lv = 0.5 * (c_pres_lv + c_ms_lv)
 
             # MIL logmeanexp bag aggregation across candidate MHC alleles
             bag_cnt = torch.zeros((n,), device=dev, dtype=dt).index_add_(
@@ -1329,6 +1530,10 @@ class PrestoV8(nn.Module):
             log_bag = torch.log(bag_cnt.clamp_min(1.0))
             lse_p, w_p = _segment_logsumexp_and_softmax(c_pres_mu, cand_row_t, n)
             row_pres_mu = torch.where(bag_cnt > 0.5, (lse_p - log_bag).to(dtype=dt), row_pres_mu)
+            lse_pp, _ = _segment_logsumexp_and_softmax(c_pres_phys, cand_row_t, n)
+            row_pres_phys_mu = torch.where(
+                bag_cnt > 0.5, (lse_pp - log_bag).to(dtype=dt), row_pres_phys_mu
+            )
             row_pres_logvar = torch.zeros((n,), device=dev, dtype=dt).index_add_(
                 0, cand_row_t, (w_p * c_pres_lv).to(dtype=dt)
             )
@@ -1384,11 +1589,9 @@ class PrestoV8(nn.Module):
                     prim_mu_list.append(q1_mu[r_i])
                     prim_lv_list.append(q1_logvar[r_i])
                 elif ep in ("bulk_observation", "elution_processing_observation"):
-                    # Processing + MS interaction for MHC-free bulk proteomics
-                    z_b = self.ms_obs_interact(z_proc_enz[r_i], z_ms[r_i])
-                    m_b, lv_b = self.readout(z_b, e_ms_rows[r_i])
-                    prim_mu_list.append(m_b)
-                    prim_lv_list.append(lv_b)
+                    # Additive Processing + MS log-odds for MHC-free bulk proteomics
+                    prim_mu_list.append(q1_mu[r_i] + ms_det_mu[r_i])
+                    prim_lv_list.append(0.5 * (q1_logvar[r_i] + ms_det_logvar[r_i]))
                 else:
                     prim_mu_list.append(ms_det_mu[r_i])
                     prim_lv_list.append(ms_det_logvar[r_i])
@@ -1420,7 +1623,8 @@ class PrestoV8(nn.Module):
             ):
                 e_t = self.output_types.embed_canonical(ep, device=dev, dtype=dt)
                 e_m = self.output_types.embed_assay_method(row.assay_method, device=dev, dtype=dt)
-                mu_v, lv_v = self.readout(z_b_q0, e_t + e_m)
+                e_c = self.output_types.embed_continuous(row.context, device=dev, dtype=dt)
+                mu_v, lv_v = self.readout(z_b_q0, e_t + e_m + e_c)
                 if ep in ("tm", "td50"):
                     # Keep latent readout O(1) while returning physical degrees Celsius!
                     mu_v = mu_v * 25.0 + 50.0
@@ -1469,10 +1673,18 @@ class PrestoV8(nn.Module):
                     or fam == "pmhc_multimer"
                     or row.context.delivery in ("peptide", "preformed_pmhc")
                 )
+                e_tc_mod = self.output_types.embed_tcell_protocol(
+                    row.context, device=dev, dtype=dt
+                ) + self.output_types.embed_continuous(row.context, device=dev, dtype=dt)
                 if is_exog:
                     # Strictly APC/processing-free path!
-                    e_t = self.output_types.embed_canonical(
-                        "pmhc_multimer" if fam == "pmhc_multimer" else fam, device=dev, dtype=dt
+                    e_t = (
+                        self.output_types.embed_canonical(
+                            "pmhc_multimer" if fam == "pmhc_multimer" else fam,
+                            device=dev,
+                            dtype=dt,
+                        )
+                        + e_tc_mod
                     )
                     if fam != "pmhc_multimer" and ep != "tcr_binding":
                         e_t = e_t + self.output_types.exogenous_emb.to(device=dev, dtype=dt)
@@ -1483,7 +1695,7 @@ class PrestoV8(nn.Module):
                     mi_sf = cand_mhc4d_ids[bc_sf]
                     z_rc_sf = self.recog_interact(q0_out["z_bind"][pi_sf], z_mhc_u[mi_sf], rv)
                     z_eff = self.effector_interact(z_rc_sf, z_pres_c[bc_sf])
-                    e_t = self.output_types.embed_canonical(fam, device=dev, dtype=dt)
+                    e_t = self.output_types.embed_canonical(fam, device=dev, dtype=dt) + e_tc_mod
                     mu_v, lv_v = self.readout(z_eff, e_t)
                     tcell_ord_logits[r_i] = self.tcell_ordinal_head(z_eff)
                 prim_mu_list.append(mu_v)
@@ -1553,7 +1765,7 @@ class PrestoV8(nn.Module):
             "z_ctx": z_ctx,
             "row_pres_mu": row_pres_mu,
             "row_log_n_surface": row_pres_mu,
-            "row_log_n_surface_physics": row_pres_mu,
+            "row_log_n_surface_physics": row_pres_phys_mu,
             "row_pres_log_var": row_pres_logvar,
             "row_obs_mu": row_obs_mu,
             "row_obs_log_var": row_obs_logvar,

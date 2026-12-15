@@ -99,19 +99,25 @@ def heteroscedastic_tobit_loss(
     qual_code: torch.Tensor,
     *,
     beta: float = 0.5,
+    beta_nll: float = 0.5,
 ) -> torch.Tensor:
-    """Heteroscedastic Smooth-L1 NLL for exact rows + exact Gaussian Tobit NLL for ``<`` / ``>``.
+    """Seitzer et al. (ICLR 2022) beta-NLL Smooth-L1 + exact Gaussian Tobit censoring NLL.
+
+    Multiplying exact heteroscedastic NLL by ``sigma^(2*beta_nll).detach()`` preserves the
+    unbiased MLE variance fixed point while preventing early ``log_var`` inflation from
+    attenuating gradients into ``mu`` (e.g. ``IC50`` / ``half_life``).
 
     ``qual_code``: ``0`` = exact ``=``, ``-1`` = left-censored ``< target``,
     ``+1`` = right-censored ``> target``.
     """
-    lv = log_var.clamp(-3.0, 3.0)
+    lv = log_var.clamp(-2.0, 2.0)
     inv_var = torch.exp(-lv)
     sigma = torch.exp(0.5 * lv).clamp_min(1e-3)
 
-    # Exact observation: heteroscedastic Smooth-L1 NLL (robust to outliers, preserves units!)
+    # Exact observation: beta-NLL Smooth-L1 (robust, unit-preserving, prevents grad collapse)
     exact_err = F.smooth_l1_loss(mu, target, reduction="none", beta=beta)
-    exact_nll = 0.5 * inv_var * exact_err + 0.5 * lv + 0.5
+    beta_scale = torch.exp(float(beta_nll) * lv.detach())
+    exact_nll = beta_scale * (0.5 * inv_var * exact_err + 0.5 * lv + 0.5)
 
     # Left-censored (< target): -log Phi((target - mu) / sigma)
     z_left = ((target - mu) / sigma).clamp(-12.0, 12.0)
@@ -1105,8 +1111,13 @@ def v8_stage_grad_norms(model: PrestoV8) -> dict[str, float]:
             "bind_fuse.",
         ),
         "processing": ("flank_", "proc_", "junc_", "ctx_encoder.", "default_enzyme_"),
-        "presentation": ("pres_interact.", "pres_ctx_mod."),
-        "ms_obs": ("ms_seq_encoder.", "ms_obs_interact."),
+        "presentation": (
+            "pres_interact.",
+            "pres_ctx_mod.",
+            "pres_kd_",
+            "pres_proc_",
+        ),
+        "ms_obs": ("ms_seq_encoder.",),
         "recognition": ("missing_rec", "rec_pair_proj.", "recog_interact.", "effector_interact."),
         "readout": ("output_types.", "readout."),
     }

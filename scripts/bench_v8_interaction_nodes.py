@@ -290,6 +290,7 @@ def main() -> None:
     ap.add_argument("--lr", type=float, default=1.2e-3)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--device", type=str, default="auto", choices=("auto", "cpu", "mps"))
+    ap.add_argument("--modes", type=str, default=",".join(VALID_INTERACTION_MODES))
     ap.add_argument(
         "--out-dir",
         type=Path,
@@ -560,7 +561,8 @@ def main() -> None:
         "grad_readout",
     ]
 
-    for mode in VALID_INTERACTION_MODES:
+    modes = [m.strip() for m in args.modes.split(",") if m.strip()]
+    for mode in modes:
         torch.manual_seed(args.seed)
         np.random.seed(args.seed)
         cfg = PrestoV8Config(

@@ -26,6 +26,7 @@ from presto.data.modular import (
 from presto.data.tcell_assay import TCellTrack
 from presto.models.presto_v8 import (
     VALID_INTERACTION_MODES,
+    ContinuousAssayModulator,
     InteractionNode,
     PrestoV8,
     PrestoV8Config,
@@ -875,3 +876,124 @@ def test_v8_passes_codex_run_v6_mechanistic_audit() -> None:
     assert set(audit["seqonly_class_invariance_by_stage"]) == {"q0", "q3", "q4", "q5"}
     assert "dPres_I_B2M_KO" in audit["ko_counterfactual_probes"]
     assert "sol_vs_cyto_max_diff" in audit["tcell_functional_separation"]
+
+
+def test_canonical_zero_continuous_and_protocol_modulators() -> None:
+    """Neutral pH=7.4, T=37C (or 310.15K), 150mM salt, 1h, 1uM, or omitted == exact 0.0."""
+    model = _tiny_v8(mode="add_proj")
+    model.eval()
+    a2 = _mhc_a2()
+
+    # Exact 0.0 check on normalized vector and modulator output
+    canon_ctxs = [
+        Context(),
+        Context(preparation={"ph": 7.4, "temperature": 37.0, "time": 1.0, "salt": 150.0}),
+        Context(
+            preparation={"ph": 7.4, "temperature": 310.15, "incubation_time": 60.0},
+            preparation_units={"temperature": "K", "incubation_time": "min"},
+        ),
+    ]
+    for ctx in canon_ctxs:
+        v = ContinuousAssayModulator.extract_normalized_vector(ctx)
+        assert max(abs(x) for x in v) < 1e-6
+        emb = model.output_types.embed_continuous(
+            ctx, device=torch.device("cpu"), dtype=torch.float32
+        )
+        assert float(emb.abs().max().item()) == 0.0
+
+    # Non-canonical pH=5.5 / T=25C modulates binding readout cleanly while preserving z_bind!
+    r_canon = Observation(
+        observation_id="c0",
+        source="iedb",
+        endpoint="ic50",
+        peptide="NLVPMVATV",
+        mhc=(a2,),
+        context=Context(),
+    )
+    r_acid = Observation(
+        observation_id="c1",
+        source="iedb",
+        endpoint="ic50",
+        peptide="NLVPMVATV",
+        mhc=(a2,),
+        context=Context(preparation={"ph": 5.5, "temperature": 25.0}),
+    )
+    r_tcell_canon = Observation(
+        observation_id="t0",
+        source="iedb",
+        endpoint="tcell_response",
+        peptide="NLVPMVATV",
+        mhc=(a2,),
+        tcell_track=TCellTrack(family="soluble_factor_release", response="ifng", method="elispot"),
+        context=Context(delivery="endogenous"),
+    )
+    r_tcell_proto = Observation(
+        observation_id="t1",
+        source="iedb",
+        endpoint="tcell_response",
+        peptide="NLVPMVATV",
+        mhc=(a2,),
+        tcell_track=TCellTrack(family="soluble_factor_release", response="ifng", method="elispot"),
+        context=Context(
+            delivery="endogenous", culture_protocol="ex_vivo", preparation={"concentration": 10.0}
+        ),
+    )
+    out = model.forward_batch(
+        [r_canon, r_acid, r_tcell_canon, r_tcell_proto], compute_receptors=False
+    )
+    # Non-canonical pH/T shifts the readout mu (non-zero delta), while canonical z_bind is shared!
+    assert abs(float((out["primary_mu"][1] - out["primary_mu"][0]).item())) > 1e-5
+    # Optional Q5 protocol/conc modulators NEVER perturb upstream biological pres_mu!
+    assert abs(float((out["row_pres_mu"][3] - out["row_pres_mu"][2]).item())) == 0.0
+
+
+def test_additive_ms_factorization_and_direct_elution_to_binding_grad() -> None:
+    """Single-allele ms_obs == pres + ms_det exactly, and elution drives z_bind + pres directly."""
+    model = _tiny_v8(mode="add_proj")
+    model.train()
+    a2 = _mhc_a2()
+    row = Observation(
+        observation_id="el_1",
+        source="iedb",
+        endpoint="elution_observation",
+        peptide="NLVPMVATV",
+        mhc=(a2,),
+        value=1.0,
+        unit="binary",
+        context=Context(source_n="AGILARN", source_c="QGQNLKY"),
+    )
+    out = model.forward_batch([row], compute_receptors=False)
+    diff = float(
+        (out["row_obs_mu"][0] - (out["row_pres_mu"][0] + out["ms_det_mu"][0])).abs().item()
+    )
+    assert diff < 1e-5, f"Additive MS factorization broken: diff={diff}"
+
+    # Verify elution loss backpropagates directly into BOTH binding pockets AND pres readout!
+    model.zero_grad()
+    loss = torch.nn.functional.binary_cross_entropy_with_logits(
+        out["row_obs_mu"], torch.tensor([1.0])
+    )
+    loss.backward()
+    bind_gn = sum(
+        float(p.grad.pow(2).sum().item())
+        for n, p in model.named_parameters()
+        if p.grad is not None and n.startswith(("pocket_extractor.", "bind_fuse."))
+    )
+    pres_gn = sum(
+        float(p.grad.pow(2).sum().item())
+        for n, p in model.named_parameters()
+        if p.grad is not None and n.startswith(("pres_interact.", "pres_kd_"))
+    )
+    assert bind_gn > 1e-6, "Elution must directly drive binding latent z_bind!"
+    assert pres_gn > 1e-6, "Elution must directly drive surface presentation!"
+
+
+def test_beta_nll_prevents_heteroscedastic_mu_gradient_collapse() -> None:
+    """Seitzer beta-NLL keeps strong gradient into mu even when log_var is inflated (+2.0)."""
+    mu = torch.tensor([1.0], requires_grad=True)
+    lv = torch.tensor([2.0], requires_grad=True)
+    loss = heteroscedastic_tobit_loss(mu, lv, torch.tensor([3.0]), torch.tensor([0]), beta_nll=0.5)
+    loss.backward()
+    assert mu.grad is not None
+    # With beta_nll=0.5, |dL/dmu| = 0.5 * exp(-0.5*2) = 0.184 (vs 0.068 without beta-NLL!)
+    assert abs(float(mu.grad.item())) > 0.15
