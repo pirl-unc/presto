@@ -691,6 +691,40 @@ def run_class2_ablation(
             "evals": evals,
         }
         (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        try:
+            import modal
+
+            modal.Volume.from_name(VOLUME_NAME).commit()
+        except Exception:
+            pass
 
     print(f"[v84-cls2-h100] ALL 7 ARMS COMPLETE -> {out_dir / 'summary.json'}", flush=True)
     return summary
+
+
+@app.local_entrypoint()
+def main(
+    steps: int = 500,
+    eval_every: int = 250,
+    d_model: int = 192,
+    n_layers: int = 3,
+    n_heads: int = 6,
+    d_ff: int = 768,
+    lr: float = 3.5e-4,
+    warmup_steps: int = 50,
+    seed: int = 42,
+    max_elut_cls2: int = 200000,
+) -> None:
+    res = run_class2_ablation.remote(
+        steps=steps,
+        eval_every=eval_every,
+        d_model=d_model,
+        n_layers=n_layers,
+        n_heads=n_heads,
+        d_ff=d_ff,
+        lr=lr,
+        warmup_steps=warmup_steps,
+        seed=seed,
+        max_elut_cls2=max_elut_cls2,
+    )
+    print(json.dumps(res, indent=2))
