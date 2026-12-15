@@ -1,0 +1,39 @@
+{
+  "experiment_id": "2026-12-15_1735_antigravity_v84-class2-core-speedup-h100",
+  "date": "2026-12-15",
+  "agent": "antigravity",
+  "branch": "feat/v6-unified-causal-presto",
+  "test_accessed": false,
+  "use_thymic_tolerance": false,
+  "requested_modal_gpu": "H100!",
+  "env": {
+    "PRESTO_BACKEND": "modal",
+    "PRESTO_GPU": "H100!",
+    "PRESTO_MODAL_GPU": "H100!",
+    "PRESTO_MOUNT_VOLUME": "1",
+    "MODAL_IMAGE_BUILDER_VERSION": "2025.06"
+  },
+  "runner": "scripts/runplz_v84_class2_ablation.py",
+  "outputs_dir": "modal_runs/2026-12-15_v84_class2_core_speedup_7arm_h100",
+  "config": {
+    "steps": 500,
+    "eval_every": 250,
+    "d_model": 192,
+    "n_layers": 3,
+    "n_heads": 6,
+    "d_ff": 768,
+    "lr": 0.00035,
+    "warmup_steps": 50,
+    "seed": 42,
+    "max_elut_cls2": 200000
+  },
+  "arms": [
+    "A_poly_grid_base",
+    "B_equiv_reg_conv",
+    "C_equiv_short_curr",
+    "D_equiv_nested_sets",
+    "E_equiv_pdb_crystals",
+    "F_all_three_combined",
+    "REF_v6_pocket"
+  ]
+}

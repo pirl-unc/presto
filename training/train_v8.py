@@ -228,8 +228,31 @@ class _V8BatchPlan:
     tc_w: float
     tc_rank_groups: int
     dock_n: int
+    core_align_n: int
     active_core_fams: tuple[str, ...]
     fixed_famo_weights: dict[str, float] | None
+
+
+def _extract_core_span(row: Observation) -> tuple[int, int, bool] | None:
+    """Return ``(start, end, is_crystal)`` if experimental core span is narrower than peptide."""
+    if not row.mhc or not row.peptide:
+        return None
+    prov = row.provenance or {}
+    lp = len(row.peptide)
+    cr = prov.get("crystal_register")
+    if isinstance(cr, dict):
+        s0 = cr.get("core_start")
+        c_seq = cr.get("core_9mer") or cr.get("core")
+        if isinstance(s0, int) and isinstance(c_seq, str) and len(c_seq) >= 5:
+            s1 = min(lp, s0 + len(c_seq))
+            if 0 <= s0 < s1 and (s1 - s0) < lp:
+                return (s0, s1, True)
+    ns = prov.get("nested_core_span")
+    if isinstance(ns, (list, tuple)) and len(ns) == 2:
+        s0, s1 = int(ns[0]), int(ns[1])
+        if 0 <= s0 < s1 <= lp and (s1 - s0) < lp:
+            return (s0, s1, False)
+    return None
 
 
 def _count_corr_groups(
@@ -269,6 +292,7 @@ def _build_v8_plan(
 ) -> _V8BatchPlan:
     aff_reg_w = qual_w = stab_w = proc_w = elut_w = qabund_cal_w = msdet_w = tc_w = 0.0
     dock_n = 0
+    core_align_n = 0
 
     aff_y: list[float] = []
     aff_g: list[tuple[Any, ...] | None] = []
@@ -379,6 +403,8 @@ def _build_v8_plan(
             and _dock_host_keys(row) is not None
         ):
             dock_n += 1
+        if _extract_core_span(row) is not None:
+            core_align_n += 1
 
     yeast_rg = _count_eligible_pair_groups(yeast_y, yeast_g)
     yeast_xg = _count_eligible_pair_groups(yeast_y, yeast_xal_g)
@@ -438,6 +464,7 @@ def _build_v8_plan(
         tc_w=tc_w,
         tc_rank_groups=_count_eligible_pair_groups(tc_y, tc_g, min_diff=0.5),
         dock_n=dock_n,
+        core_align_n=core_align_n,
         active_core_fams=tuple(active),
         fixed_famo_weights=fixed_w,
     )
@@ -544,6 +571,7 @@ def _compute_v8_chunk(
     quant_pairwise_weight: float = 0.35,
     docking_loss_weight: float = 0.25,
     tcell_rank_weight: float = 0.15,
+    core_align_weight: float = 0.0,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     b = model.forward_batch(rows, receptors=receptors, compute_receptors=True)
     mu: torch.Tensor = b["primary_mu"]
@@ -1007,6 +1035,35 @@ def _compute_v8_chunk(
         )
         total = total + dw * dock_contrib
 
+    # 11. Optional experimental core-alignment supervision (PDB crystal cores & nested-set overlaps)
+    if core_align_weight > 0.0 and plan.core_align_n > 0 and b.get("q0") is not None:
+        pos_w_all: torch.Tensor | None = b["q0"].get("pos_w")
+        cand_pair_ids: Sequence[int] = b["cand_pair_ids"]
+        if pos_w_all is not None:
+            ca_terms: list[torch.Tensor] = []
+            for idx, row in enumerate(rows):
+                span = _extract_core_span(row)
+                if span is None:
+                    continue
+                bc = row_best_q0[idx]
+                if bc < 0:
+                    continue
+                pi = cand_pair_ids[bc]
+                s0, s1, is_crys = span
+                pw = pos_w_all[pi]
+                mass = pw[s0:s1].sum().clamp_min(1e-5)
+                term = -torch.log(mass)
+                if is_crys:
+                    mid = (s0 + s1 - 1) // 2
+                    m0 = max(s0, mid - 1)
+                    m1 = min(s1, mid + 2)
+                    term = term + 0.5 * (-torch.log(pw[m0:m1].sum().clamp_min(1e-5)))
+                ca_terms.append(term.to(dtype=dt))
+            if ca_terms:
+                ca_loss = torch.stack(ca_terms).sum() / float(plan.core_align_n)
+                total = total + float(core_align_weight) * ca_loss
+                metrics["loss_core_align"] = float(ca_loss.detach().item())
+
     if not total.requires_grad:
         total = total.requires_grad_(True)
     metrics["loss_total"] = float(total.detach().item())
@@ -1183,6 +1240,37 @@ def compute_v8_allele_swap_loss(
     return loss, met
 
 
+def compute_v8_nested_consistency_loss(
+    model: PrestoV8,
+    sister_pairs: Sequence[tuple[Observation, Observation]],
+) -> tuple[torch.Tensor | None, dict[str, float]]:
+    """Enforce consistent intrinsic ``log10_kd`` across overlapping nested-set MS sisters."""
+    if not sister_pairs:
+        return None, {}
+    all_seqs: list[str] = []
+    pair_tuples: list[tuple[str, str, str, bool | None]] = []
+    for obs_a, obs_b in sister_pairs:
+        if not obs_a.mhc or not obs_b.mhc:
+            continue
+        ma, mb = obs_a.mhc[0], obs_b.mhc[0]
+        all_seqs.extend((obs_a.peptide, ma.groove1, ma.groove2))
+        all_seqs.extend((obs_b.peptide, mb.groove1, mb.groove2))
+        pair_tuples.append((obs_a.peptide, ma.groove1, ma.groove2, ma.grooves_on_same_chain))
+        pair_tuples.append((obs_b.peptide, mb.groove1, mb.groove2, mb.grooves_on_same_chain))
+    if not pair_tuples:
+        return None, {}
+    enc_pooled, enc_states = model._encode_all(all_seqs)
+    q0 = model._encode_binding_pairs(pair_tuples, enc_pooled, enc_states)
+    z_bind = q0["z_bind"]
+    e_kd = model.output_types.embed_canonical("ic50", device=z_bind.device, dtype=z_bind.dtype)
+    b_kd = model.output_types.prior_bias("ic50", device=z_bind.device, dtype=z_bind.dtype)
+    kd, _ = model.readout(z_bind, e_kd.unsqueeze(0).expand(z_bind.size(0), -1), prior_bias=b_kd)
+    kd_a = kd[0::2]
+    kd_b = kd[1::2]
+    loss = F.smooth_l1_loss(kd_a, kd_b, beta=0.25)
+    return loss, {"loss_nested_consistency": float(loss.detach().item())}
+
+
 def train_step_v8(
     model: PrestoV8,
     optimizer: torch.optim.Optimizer,
@@ -1194,6 +1282,9 @@ def train_step_v8(
     quant_pairwise_weight: float = 0.35,
     docking_loss_weight: float = 0.25,
     tcell_rank_weight: float = 0.15,
+    core_align_weight: float = 0.0,
+    nested_sister_pairs: Sequence[tuple[Observation, Observation]] = (),
+    nested_consistency_weight: float = 0.0,
     apc_contrast_rows: Sequence[Observation] = (),
     apc_contrast_weight: float = 0.25,
     allele_swap_groups: Sequence[AlleleSwapGroup] = (),
@@ -1226,10 +1317,21 @@ def train_step_v8(
                 quant_pairwise_weight=quant_pairwise_weight,
                 docking_loss_weight=docking_loss_weight,
                 tcell_rank_weight=tcell_rank_weight,
+                core_align_weight=core_align_weight,
             )
             lc.backward()
         for k, v in mc.items():
             agg[k] = agg.get(k, 0.0) + v
+
+    if nested_sister_pairs and nested_consistency_weight > 0.0:
+        with amp_ctx:
+            nl, nm = compute_v8_nested_consistency_loss(model, nested_sister_pairs)
+            if nl is not None:
+                (float(nested_consistency_weight) * nl).backward()
+                agg.update(nm)
+                agg["loss_total"] = agg.get("loss_total", 0.0) + float(
+                    nested_consistency_weight
+                ) * float(nl.detach().item())
 
     if apc_contrast_rows and apc_contrast_weight > 0.0:
         with amp_ctx:
@@ -1369,6 +1471,7 @@ __all__ = [
     "build_v8_param_groups",
     "compute_v8_allele_swap_loss",
     "compute_v8_apc_contrast_loss",
+    "compute_v8_nested_consistency_loss",
     "heteroscedastic_tobit_loss",
     "train_step_v8",
     "v8_stage_grad_norms",

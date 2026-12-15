@@ -33,8 +33,8 @@ Identical real human proteome decoy batches (`bs=16/cls`, `d=128`, `lr=3e-4`, 15
 
 ## 4. Live Detached Modal `H100!` Runs
 
-- Requested GPU: `PRESTO_MODAL_GPU=H100!` (`NVIDIA H100 80GB HBM3`), `PRESTO_MOUNT_VOLUME=1`, `MODAL_IMAGE_BUILDER_VERSION=2025.06`.
-- Arms:
-  - `V84_poly_grid_wave10_M` (`M_5.3M`, `uniform_450k`, 4,000 steps, `lr=3.5e-4`, `warmup=200`) -> `modal_runs/2026-12-15_presto-v84_poly_grid_M_4k_h100`
-  - `V84_poly_grid_wave10_L` (`L_15M`, `full_corpus`, 6,000 steps, `lr=2.5e-4`, `warmup=300`) -> `modal_runs/2026-12-15_presto-v84_poly_grid_L_6k_h100`
-- App IDs and observed GPU/VRAM metrics will be appended immediately upon launch confirmation.
+- **Requested GPU:** `PRESTO_MODAL_GPU=H100!`, `PRESTO_MOUNT_VOLUME=1`, `MODAL_IMAGE_BUILDER_VERSION=2025.06`.
+- **Observed Hardware:** `NVIDIA H100 80GB HBM3 (79.19 GB)` on both apps (`Tasks=1`, staged all shards & val suites in `0.5s`, verified Part B `10` Cls I / `8` Cls II alleles).
+- **Submitted Arms (commit `9ad8a4ab`):**
+  - **`V84_poly_grid_wave10_M`** (`M_5.3M`, `v8_poly_grid__add_proj`, `uniform_450k`, 4,000 steps, `lr=3.5e-4`, `warmup=200`): App `ap-QJWzWe987brm0dBpId8mgZ`, Call `fc-01M9XS7B01BM7XN3YKF8BDN1YR`, run_id `V84_poly_grid_wave10_M__M_5.3M__s42__fdf7e3d0` -> `modal_runs/2026-12-15_presto-v84_poly_grid_M_4k_h100`
+  - **`V84_poly_grid_wave10_L`** (`L_15M`, `v8_poly_grid__add_proj`, `full_corpus`, 6,000 steps, `lr=2.5e-4`, `warmup=300`): App `ap-6V6RdC0lwdOKUyeGdsy9jS`, Call `fc-01M9XS7583J2C72S3CT6ZFHQ1V`, run_id `V84_poly_grid_wave10_L__L_15M__s42__b8cfbc0c` -> `modal_runs/2026-12-15_presto-v84_poly_grid_L_6k_h100`

@@ -1136,7 +1136,14 @@ def test_bounded_assay_modulator_prevents_detector_shortcut_drift() -> None:
 
 @pytest.mark.parametrize(
     "q0_arch",
-    ["poly_grid", "pair_contact", "direct_xattn", "joint_transformer", "pocket_extractor"],
+    [
+        "poly_grid",
+        "poly_grid_equiv",
+        "pair_contact",
+        "direct_xattn",
+        "joint_transformer",
+        "pocket_extractor",
+    ],
 )
 @pytest.mark.parametrize("readout_mode", ["split_linear", "shared_film"])
 def test_v83_q0_arch_and_readout_modes_invariants(q0_arch: str, readout_mode: str) -> None:
@@ -1218,3 +1225,83 @@ def test_v83_q0_arch_and_readout_modes_invariants(q0_arch: str, readout_mode: st
     metrics = train_step_v8(model, opt, [r1, r2])
     assert math.isfinite(metrics["loss_total"])
     assert metrics["grad_binding"] > 0.0
+
+
+def test_class2_core_bootstrap_nested_sets_crystal_align_and_consistency() -> None:
+    """Verify nested-set intersection masks, PDB crystal core loss, and sister kd consistency."""
+    from presto.training.class2_core_bootstrap import build_nested_set_annotations
+
+    dr1 = _mhc_dr1()
+    raw = [
+        Observation(
+            observation_id="ns1",
+            source="ms_elution",
+            endpoint="elution_observation",
+            peptide="PKYVKQNTLKLAT",
+            mhc=(dr1,),
+            value=1.0,
+            unit="binary",
+        ),
+        Observation(
+            observation_id="ns2",
+            source="ms_elution",
+            endpoint="elution_observation",
+            peptide="AAAPKYVKQNTLKLATGGG",
+            mhc=(dr1,),
+            value=1.0,
+            unit="binary",
+        ),
+    ]
+    annotated, sisters = build_nested_set_annotations(raw, kmer_len=9)
+    assert len(sisters) == 1
+    assert annotated[1].provenance is not None
+    span = annotated[1].provenance.get("nested_core_span")
+    assert span == [3, 16], f"Expected nested overlap [3, 16], got {span}"
+
+    torch.manual_seed(5)
+    cfg = PrestoV8Config(
+        d_model=48,
+        n_layers=1,
+        n_heads=4,
+        d_ff=96,
+        dropout=0.0,
+        q0_arch="poly_grid_equiv",
+        readout_mode="split_linear",
+        n_q0_layers=1,
+        n_pool_queries=2,
+        d_ctx=32,
+    )
+    model = PrestoV8(cfg)
+    opt = torch.optim.AdamW(model.parameters(), lr=5e-3)
+    crys = Observation(
+        observation_id="pdb:1DLH",
+        source="rcsb_crystal_registers_v41",
+        endpoint="qualitative_binding",
+        peptide="PKYVKQNTLKLAT",
+        mhc=(dr1,),
+        value=1.0,
+        unit="binary",
+        qualifier="=",
+        provenance={"crystal_register": {"core_start": 2, "core_9mer": "YVKQNTLKL"}},
+    )
+    m0 = train_step_v8(
+        model,
+        opt,
+        [annotated[1], crys],
+        core_align_weight=0.5,
+        nested_sister_pairs=sisters,
+        nested_consistency_weight=0.25,
+    )
+    assert m0["loss_core_align"] > 0.0
+    assert m0["loss_nested_consistency"] >= 0.0
+    m_end = m0
+    for _ in range(8):
+        m_end = train_step_v8(
+            model,
+            opt,
+            [annotated[1], crys],
+            core_align_weight=0.5,
+            nested_sister_pairs=sisters,
+            nested_consistency_weight=0.25,
+        )
+    assert m_end["loss_core_align"] < m0["loss_core_align"]

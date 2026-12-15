@@ -71,6 +71,7 @@ VALID_Q0_ARCHS: tuple[str, ...] = (
     "direct_xattn",
     "pair_contact",
     "poly_grid",
+    "poly_grid_equiv",
     "joint_transformer",
 )
 VALID_READOUT_MODES: tuple[str, ...] = (
@@ -276,12 +277,14 @@ class _PolyGridBlock(nn.Module):
         *,
         n_grid: int = 64,
         n_ch: int = 4,
+        equiv_register_conv: bool = False,
         dropout: float = 0.1,
     ) -> None:
         super().__init__()
         self.d_model = int(d_model)
         self.n_grid = int(n_grid)
         self.n_ch = int(n_ch)
+        self.equiv_register_conv = bool(equiv_register_conv)
         self.r_dim = max(24, self.d_model // 4)
 
         self.p_norm = nn.LayerNorm(self.d_model)
@@ -290,6 +293,21 @@ class _PolyGridBlock(nn.Module):
         self.to_v = nn.Linear(self.d_model, self.n_ch * self.r_dim, bias=False)
         # Direct per-slot projection: every groove slot k has its own unblurred weight!
         self.slot_proj = nn.Linear(self.n_grid * self.n_ch, self.d_model)
+        if self.equiv_register_conv:
+            # Shift-equivariant multi-pocket register scan over E[b, i, k*h]:
+            # d=1 (i-2..i+2) + d=2 (i-4, i-2, i, i+2, i+4) reads all anchor spacings jointly!
+            r_reg = max(32, self.d_model // 2)
+            self.reg_bottleneck: nn.Linear | None = nn.Linear(self.n_grid * self.n_ch, r_reg)
+            self.reg_conv_d1: nn.Conv1d | None = nn.Conv1d(
+                r_reg, self.d_model, kernel_size=5, padding=2, dilation=1
+            )
+            self.reg_conv_d2: nn.Conv1d | None = nn.Conv1d(
+                r_reg, self.d_model, kernel_size=5, padding=4, dilation=2
+            )
+        else:
+            self.reg_bottleneck = None
+            self.reg_conv_d1 = None
+            self.reg_conv_d2 = None
         self.int_norm = nn.LayerNorm(self.d_model)
         self.drop1 = nn.Dropout(dropout)
 
@@ -315,7 +333,18 @@ class _PolyGridBlock(nn.Module):
         u = self.to_u(self.p_norm(p)).view(bs, lp, self.n_ch, self.r_dim)
         v = self.to_v(self.g_norm(g_grid)).view(bs, self.n_grid, self.n_ch, self.r_dim)
         e_mat = torch.einsum("bihr,bkhr->bikh", u, v) * (1.0 / math.sqrt(float(self.r_dim)))
-        int_h = self.int_norm(self.slot_proj(e_mat.reshape(bs, lp, self.n_grid * self.n_ch)))
+        e_flat = e_mat.reshape(bs, lp, self.n_grid * self.n_ch) * pv
+        proj_h = self.slot_proj(e_flat)
+        if (
+            self.equiv_register_conv
+            and self.reg_bottleneck is not None
+            and self.reg_conv_d1 is not None
+            and self.reg_conv_d2 is not None
+        ):
+            e_low = F.gelu(self.reg_bottleneck(e_flat)).transpose(1, 2)  # (B, r_reg, L_p)
+            reg_h = (self.reg_conv_d1(e_low) + self.reg_conv_d2(e_low)).transpose(1, 2)
+            proj_h = proj_h + reg_h
+        int_h = self.int_norm(proj_h)
         # First layer uses pure interaction (zero peptide-only bypass!) so allele sensitivity
         # matches peptide sensitivity 1:1 from Step 0!
         p = (self.drop1(int_h) if first_layer else (p + self.drop1(int_h))) * pv
@@ -1181,6 +1210,9 @@ class PrestoV8(nn.Module):
         self.q0_pair_blocks: nn.ModuleList | None = None
         self.q0_grid_blocks: nn.ModuleList | None = None
         self.q0_grid_slot_emb: nn.Embedding | None = None
+        self.q0_g1_norm: nn.LayerNorm | None = None
+        self.q0_g2_norm: nn.LayerNorm | None = None
+        self.q0_pep_local_conv: nn.Conv1d | None = None
         self.groove_term_gate_mlp: nn.Sequential | None = None
         self.q0_raw_aa_proj: nn.Linear | None = None
         self.q0_joint_blocks: nn.ModuleList | None = None
@@ -1238,9 +1270,10 @@ class PrestoV8(nn.Module):
             self.pep_conv_out = nn.Linear(d, d)
             nn.init.normal_(self.pep_conv_out.weight, std=0.05)
             nn.init.zeros_(self.pep_conv_out.bias)
-        elif self.q0_arch == "poly_grid":
+        elif self.q0_arch in ("poly_grid", "poly_grid_equiv"):
             self._n_grid_per_chain = 32
             self._n_grid_total = 2 * self._n_grid_per_chain
+            is_equiv = self.q0_arch == "poly_grid_equiv"
             if self.config.use_groove_cross_chain_sa:
                 self.groove_cross_sa = nn.MultiheadAttention(
                     d, self.config.n_heads, dropout=self.config.dropout, batch_first=True
@@ -1249,6 +1282,10 @@ class PrestoV8(nn.Module):
             self.q0_raw_aa_proj = nn.Linear(d, d, bias=False)
             self.q0_grid_slot_emb = nn.Embedding(self._n_grid_total, d)
             nn.init.normal_(self.q0_grid_slot_emb.weight, std=0.2)
+            if is_equiv:
+                self.q0_g1_norm = nn.LayerNorm(d)
+                self.q0_g2_norm = nn.LayerNorm(d)
+                self.q0_pep_local_conv = nn.Conv1d(d, d, kernel_size=3, padding=1, groups=d)
             self.q0_grid_blocks = nn.ModuleList(
                 [
                     _PolyGridBlock(
@@ -1257,6 +1294,7 @@ class PrestoV8(nn.Module):
                         self.config.d_ff,
                         n_grid=self._n_grid_total,
                         n_ch=4,
+                        equiv_register_conv=is_equiv,
                         dropout=self.config.dropout,
                     )
                     for _ in range(int(self.config.n_q0_layers))
@@ -1365,7 +1403,7 @@ class PrestoV8(nn.Module):
         )
         n_fuse_slots = (
             self.config.n_pool_queries + 6
-            if self.q0_arch in ("pair_contact", "poly_grid")
+            if self.q0_arch in ("pair_contact", "poly_grid", "poly_grid_equiv")
             else self.config.n_pool_queries + 1
         )
         self.bind_fuse = nn.Sequential(
@@ -1743,12 +1781,13 @@ class PrestoV8(nn.Module):
                         hc = (hc + self.pep_conv_out(conv_h.transpose(1, 2))) * pv_c
                 h_pair[s0:s1] = hc.to(dtype=dt)
 
-        elif self.q0_arch == "poly_grid":
+        elif self.q0_arch in ("poly_grid", "poly_grid_equiv"):
             assert (
                 self.q0_grid_blocks is not None
                 and self.q0_raw_aa_proj is not None
                 and self.q0_grid_slot_emb is not None
             )
+            is_equiv = self.q0_arch == "poly_grid_equiv"
             n_g = self._n_grid_per_chain
             slot_e = self.q0_grid_slot_emb.weight.to(device=dev, dtype=dt)
             grid_list: list[torch.Tensor] = []
@@ -1763,9 +1802,13 @@ class PrestoV8(nn.Module):
                 )
                 h1 = enc_states[g1] + self.q0_raw_aa_proj(r1) + c0
                 h2 = enc_states[g2] + self.q0_raw_aa_proj(r2) + c1
-                g_tok = torch.cat(
-                    [_resample_chain_to_grid(h1, n_g), _resample_chain_to_grid(h2, n_g)], dim=0
-                )
+                g1_r = _resample_chain_to_grid(h1, n_g)
+                g2_r = _resample_chain_to_grid(h2, n_g)
+                if is_equiv and self.q0_g1_norm is not None and self.q0_g2_norm is not None:
+                    # Separate chain norm prevents invariant HLA-DRA from diluting polymorphic DRB1!
+                    g1_r = self.q0_g1_norm(g1_r)
+                    g2_r = self.q0_g2_norm(g2_r)
+                g_tok = torch.cat([g1_r, g2_r], dim=0)
                 if self.groove_topology_emb is not None and same_chain is not None:
                     g_tok = g_tok + self.groove_topology_emb.weight[1 if same_chain else 0].to(
                         dtype=dt
@@ -1785,12 +1828,21 @@ class PrestoV8(nn.Module):
                 dtype=dt
             )
             c_pep = self.groove_chain_emb.weight[2].to(dtype=dt)
-            p_bank = (
-                p_bank
-                + c_pep
-                + self.q0_raw_aa_proj(p_raw_e)
-                + 0.5 * _fourier_pos_embed(p_coords, d)
-            ) * p_valid
+            if is_equiv and self.q0_pep_local_conv is not None:
+                # Strictly translation-equivariant peptide states (no absolute i/f_n/f_c!)
+                p_loc = self.q0_raw_aa_proj(p_raw_e) * p_valid
+                p_bank = (
+                    p_loc
+                    + F.gelu(self.q0_pep_local_conv(p_loc.transpose(1, 2)).transpose(1, 2))
+                    + c_pep
+                ) * p_valid
+            else:
+                p_bank = (
+                    p_bank
+                    + c_pep
+                    + self.q0_raw_aa_proj(p_raw_e)
+                    + 0.5 * _fourier_pos_embed(p_coords, d)
+                ) * p_valid
 
             h_pair = torch.empty((n_pairs, max_p, d), device=dev, dtype=dt)
             pair_chunk = 256
@@ -1927,7 +1979,7 @@ class PrestoV8(nn.Module):
         q_attn = F.softmax(q_scores.float(), dim=-1).to(dtype=dt)
         q_pooled = torch.bmm(q_attn, h_pair).reshape(n_pairs, self.config.n_pool_queries * d)
         e_pooled = torch.sum(pos_w.unsqueeze(-1) * h_pair, dim=1)
-        if self.q0_arch in ("pair_contact", "poly_grid"):
+        if self.q0_arch in ("pair_contact", "poly_grid", "poly_grid_equiv"):
             ar = torch.arange(n_pairs, device=dev)
             tg = (
                 torch.sigmoid(self.groove_term_gate_mlp(al_emb)).to(dtype=dt)
