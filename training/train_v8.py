@@ -1102,6 +1102,7 @@ def v8_stage_grad_norms(model: PrestoV8) -> dict[str, float]:
         "binding": (
             "groove_",
             "pocket_extractor.",
+            "q0_",
             "mhc_",
             "pep_",
             "contact_",
@@ -1155,7 +1156,8 @@ def compute_v8_allele_swap_loss(
     q0 = model._encode_binding_pairs(pair_tuples, enc_pooled, enc_states)
     z_bind = q0["z_bind"]
     e_kd = model.output_types.embed_canonical("ic50", device=z_bind.device, dtype=z_bind.dtype)
-    kd, _ = model.readout(z_bind, e_kd.unsqueeze(0).expand(z_bind.size(0), -1))
+    b_kd = model.output_types.prior_bias("ic50", device=z_bind.device, dtype=z_bind.dtype)
+    kd, _ = model.readout(z_bind, e_kd.unsqueeze(0).expand(z_bind.size(0), -1), prior_bias=b_kd)
 
     temp = max(float(temperature), 1e-4)
     by_cls: dict[str, list[torch.Tensor]] = {"I": [], "II": []}
@@ -1273,8 +1275,98 @@ def train_step_v8(
     return agg
 
 
+def build_v8_param_groups(
+    model: PrestoV8,
+    *,
+    lr: float = 3e-4,
+    weight_decay: float = 1e-2,
+    q0_lr_mult: float = 1.5,
+    scalar_lr_mult: float = 4.0,
+) -> list[dict[str, Any]]:
+    """Build clean AdamW parameter groups for PrestoV8 (zero WD on norms/biases/scalars/embs)."""
+    scalar_params: list[torch.nn.Parameter] = []
+    q0_decay: list[torch.nn.Parameter] = []
+    q0_nodecay: list[torch.nn.Parameter] = []
+    core_decay: list[torch.nn.Parameter] = []
+    core_nodecay: list[torch.nn.Parameter] = []
+
+    q0_prefixes = (
+        "q0_",
+        "groove_",
+        "pocket_extractor.",
+        "pep_",
+        "pb_",
+        "mhc_contact_",
+        "contact_",
+        "pos_energy_",
+        "allele_pool_",
+        "bind_fuse.",
+    )
+    scalar_keys = (
+        "pres_kd_slope_raw",
+        "pres_kd_center",
+        "pres_proc_scale_raw",
+        "type_prior_bias",
+    )
+
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if any(k in name for k in scalar_keys):
+            scalar_params.append(p)
+            continue
+        no_wd = (
+            p.ndim < 2
+            or name.endswith(".bias")
+            or "norm" in name.lower()
+            or "emb" in name.lower()
+            or name.startswith("output_types.")
+        )
+        if name.startswith(q0_prefixes):
+            (q0_nodecay if no_wd else q0_decay).append(p)
+        else:
+            (core_nodecay if no_wd else core_decay).append(p)
+
+    groups: list[dict[str, Any]] = []
+    if scalar_params:
+        groups.append(
+            {
+                "params": scalar_params,
+                "lr": lr * scalar_lr_mult,
+                "lr_mult": float(scalar_lr_mult),
+                "weight_decay": 0.0,
+            }
+        )
+    if q0_decay:
+        groups.append(
+            {
+                "params": q0_decay,
+                "lr": lr * q0_lr_mult,
+                "lr_mult": float(q0_lr_mult),
+                "weight_decay": weight_decay,
+            }
+        )
+    if q0_nodecay:
+        groups.append(
+            {
+                "params": q0_nodecay,
+                "lr": lr * q0_lr_mult,
+                "lr_mult": float(q0_lr_mult),
+                "weight_decay": 0.0,
+            }
+        )
+    if core_decay:
+        groups.append(
+            {"params": core_decay, "lr": lr, "lr_mult": 1.0, "weight_decay": weight_decay}
+        )
+    if core_nodecay:
+        groups.append({"params": core_nodecay, "lr": lr, "lr_mult": 1.0, "weight_decay": 0.0})
+    return groups
+
+
 __all__ = [
     "UNIFIED_FAMO_FAMILIES",
+    "build_v8_param_groups",
     "compute_v8_allele_swap_loss",
     "compute_v8_apc_contrast_loss",
     "heteroscedastic_tobit_loss",

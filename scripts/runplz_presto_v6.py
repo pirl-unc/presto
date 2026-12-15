@@ -954,7 +954,7 @@ def run_presto_v6(
         is_unit_suspect_stability_row,
         train_step_v6,
     )
-    from presto.training.train_v8 import train_step_v8
+    from presto.training.train_v8 import build_v8_param_groups, train_step_v8
 
     if resume_from and warm_start_from:
         raise ValueError("Pass at most one of resume_from (full continuation) or warm_start_from")
@@ -1006,6 +1006,18 @@ def run_presto_v6(
         extra_id_cfg["use_wave10_shards"] = True
     if bool(unified_famo):
         extra_id_cfg["unified_famo"] = True
+    is_v8 = str(arch_variant).startswith("v8_")
+    v8_q0_arch = "poly_grid"
+    v8_imode = "add_proj"
+    if is_v8:
+        v8_spec = str(arch_variant)[3:]
+        if "__" in v8_spec:
+            v8_q0_arch, v8_imode = v8_spec.split("__", 1)
+        else:
+            v8_imode = v8_spec
+        extra_id_cfg["v8_q0_arch"] = v8_q0_arch
+        extra_id_cfg["v8_readout_mode"] = "split_linear"
+        extra_id_cfg["v8_param_groups"] = "v84"
     if abs(float(parent_length_fraction) - 0.55) > 1e-6:
         extra_id_cfg["parent_length_fraction"] = float(parent_length_fraction)
     if int(hard_pool_size) != 24 or int(k_hard_final) != 2:
@@ -1519,21 +1531,29 @@ def run_presto_v6(
     hl_val = read_observations_parquet(paths["hl_val"])
     tc_val = [curate_tcell_observation(r) for r in read_observations_parquet(paths["tc_val"])]
 
-    is_v8 = str(arch_variant).startswith("v8_")
     model: Any
     model_cfg: PrestoV6Config | PrestoV8Config
     if is_v8:
-        imode = str(arch_variant)[3:]
         model_cfg = PrestoV8Config(
             d_model=arch_dims["d_model"],
             n_layers=arch_dims["n_layers"],
             n_heads=arch_dims["n_heads"],
             d_ff=arch_dims["d_ff"],
             dropout=0.1,
-            interaction_mode=imode,
+            interaction_mode=v8_imode,
+            q0_arch=v8_q0_arch,
+            readout_mode="split_linear",
         )
         model = PrestoV8(model_cfg).to(device)
-        opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-2)
+        opt = torch.optim.AdamW(
+            build_v8_param_groups(
+                model,
+                lr=lr,
+                weight_decay=1e-2,
+                q0_lr_mult=1.5,
+                scalar_lr_mult=4.0,
+            )
+        )
     else:
         model_cfg = PrestoV6Config(
             d_model=arch_dims["d_model"],
@@ -1652,7 +1672,9 @@ def run_presto_v6(
             flush=True,
         )
 
-    arch_lbl = f"PrestoV8({arch_variant})" if is_v8 else f"PrestoV6({arch_variant})"
+    arch_lbl = (
+        f"PrestoV8({v8_q0_arch}/{v8_imode}/split_linear)" if is_v8 else f"PrestoV6({arch_variant})"
+    )
     print(
         f"[v6] Built {arch_lbl} preset={size_preset} ({n_params:,} params, zero sidecars)",
         flush=True,

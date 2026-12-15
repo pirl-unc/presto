@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import math
 
 import pytest
 import torch
@@ -610,8 +611,13 @@ def test_all_four_interaction_modes_forward_backward_and_bf16(mode: str) -> None
         assert metrics[stage] > 0.0, f"{mode} had zero gradient in {stage}: {metrics}"
 
     # Verify groove1 <-> groove2 cross-chain SA receives gradients
-    assert model.groove_cross_gate is not None
-    assert model.groove_cross_gate.grad is not None
+    assert model.groove_cross_sa is not None
+    sa_grad = sum(
+        float(p.grad.abs().sum().item())
+        for p in model.groove_cross_sa.parameters()
+        if p.grad is not None
+    )
+    assert sa_grad > 0.0
 
     # Verify bf16 autocast on full all-modality batch AND direct bf16 segment-softmax safety!
     metrics_bf16 = train_step_v8(
@@ -808,10 +814,16 @@ def test_physics_matched_supervision_tobit_pearson_lod_and_unblocked_ko_grads() 
         for p in model.ctx_encoder.parameters()
         if p.grad is not None
     )
+    q0_mod = (
+        model.q0_grid_blocks
+        or model.q0_pair_blocks
+        or model.q0_xattn_blocks
+        or model.q0_joint_blocks
+        or model.pocket_extractor
+    )
+    assert q0_mod is not None
     pocket_grad = sum(
-        float(p.grad.abs().sum().item())
-        for p in model.pocket_extractor.parameters()
-        if p.grad is not None
+        float(p.grad.abs().sum().item()) for p in q0_mod.parameters() if p.grad is not None
     )
     assert ctx_grad > 0.0, "KO contrast must drive ctx_encoder"
     assert pocket_grad > 0.0, "Un-detached KO contrast must drive pocket_extractor/z_bind!"
@@ -977,7 +989,17 @@ def test_additive_ms_factorization_and_direct_elution_to_binding_grad() -> None:
     bind_gn = sum(
         float(p.grad.pow(2).sum().item())
         for n, p in model.named_parameters()
-        if p.grad is not None and n.startswith(("pocket_extractor.", "bind_fuse."))
+        if p.grad is not None
+        and n.startswith(
+            (
+                "pocket_extractor.",
+                "q0_xattn_blocks.",
+                "q0_pair_blocks.",
+                "q0_grid_blocks.",
+                "q0_joint_blocks.",
+                "bind_fuse.",
+            )
+        )
     )
     pres_gn = sum(
         float(p.grad.pow(2).sum().item())
@@ -1056,7 +1078,17 @@ def test_bulk_proteomics_4enzyme_sequences_and_mhc_free_bypass() -> None:
     bind_gn = sum(
         float(p.grad.pow(2).sum().item())
         for n, p in model.named_parameters()
-        if p.grad is not None and n.startswith(("pocket_extractor.", "bind_fuse."))
+        if p.grad is not None
+        and n.startswith(
+            (
+                "pocket_extractor.",
+                "q0_xattn_blocks.",
+                "q0_pair_blocks.",
+                "q0_grid_blocks.",
+                "q0_joint_blocks.",
+                "bind_fuse.",
+            )
+        )
     )
     assert proc_gn > 1e-6, "Bulk proteomics must drive enzymatic processing!"
     assert ms_gn > 1e-6, "Bulk proteomics must drive MHC-free MS detectability!"
@@ -1100,3 +1132,89 @@ def test_bounded_assay_modulator_prevents_detector_shortcut_drift() -> None:
     delta_kdec = abs(float((out["primary_mu"][2] - out["primary_mu"][0]).item()))
     assert delta_radio <= 0.5001, f"Radio detector shift exceeded +-0.5 log10 bound: {delta_radio}"
     assert delta_kdec <= 0.5001, f"kd_via_ec50 shift exceeded +-0.5 log10 bound: {delta_kdec}"
+
+
+@pytest.mark.parametrize(
+    "q0_arch",
+    ["poly_grid", "pair_contact", "direct_xattn", "joint_transformer", "pocket_extractor"],
+)
+@pytest.mark.parametrize("readout_mode", ["split_linear", "shared_film"])
+def test_v83_q0_arch_and_readout_modes_invariants(q0_arch: str, readout_mode: str) -> None:
+    """All V8.3 Q0 architectures and readout modes preserve causal isolation and train cleanly."""
+    torch.manual_seed(17)
+    cfg = PrestoV8Config(
+        d_model=48,
+        n_layers=1,
+        n_heads=4,
+        d_ff=96,
+        dropout=0.0,
+        n_pockets=8,
+        n_pool_queries=2,
+        d_ctx=32,
+        q0_arch=q0_arch,
+        readout_mode=readout_mode,
+        n_q0_layers=1,
+    )
+    model = PrestoV8(cfg)
+    model.eval()
+    a2 = _mhc_a2()
+    dr1 = _mhc_dr1()
+    r1 = Observation(
+        observation_id="i1",
+        source="iedb",
+        endpoint="ic50",
+        peptide="NLVPMVATV",
+        mhc=(a2,),
+        value=100.0,
+        unit="nM",
+        qualifier="=",
+    )
+    r1_ctx = Observation(
+        observation_id="i1_ctx",
+        source="iedb",
+        endpoint="ic50",
+        peptide="NLVPMVATV",
+        mhc=(a2,),
+        value=100.0,
+        unit="nM",
+        qualifier="=",
+        context=Context(
+            source_n="AAAAA",
+            source_c="KKKKK",
+            interventions={"erap1_inhibitor": ContextAssertion(state="present")},
+            ms_assay={"alkylation": "carbamidomethyl", "fragmentation": "hcd"},
+        ),
+    )
+    r2 = Observation(
+        observation_id="i2",
+        source="iedb",
+        endpoint="ic50",
+        peptide="PKYVKQNTLKLAT",
+        mhc=(dr1,),
+        value=30.0,
+        unit="nM",
+        qualifier="=",
+    )
+    out = model.forward_batch([r1, r1_ctx, r2], compute_receptors=False)
+    diff_kd = abs(float((out["primary_mu"][0] - out["primary_mu"][1]).item()))
+    assert diff_kd < 1e-5, f"{q0_arch}/{readout_mode} leaked cellular context into IC50: {diff_kd}"
+    # Verify Step-0 positional sensitivity (reversed peptide must NOT yield identical binding!)
+    r_rev = Observation(
+        observation_id="i1_rev",
+        source="iedb",
+        endpoint="ic50",
+        peptide="VTAVMPVLN",
+        mhc=(a2,),
+    )
+    out_rev = model.forward_batch([r1, r_rev], compute_receptors=False)
+    rev_diff = abs(float((out_rev["primary_mu"][0] - out_rev["primary_mu"][1]).item()))
+    assert rev_diff > 1e-4, (
+        f"{q0_arch}/{readout_mode} lacks Step-0 positional sensitivity: {rev_diff}"
+    )
+
+    # Verify one full train step produces finite loss & non-zero binding gradients
+    model.train()
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    metrics = train_step_v8(model, opt, [r1, r2])
+    assert math.isfinite(metrics["loss_total"])
+    assert metrics["grad_binding"] > 0.0
