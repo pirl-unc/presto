@@ -449,12 +449,18 @@ class OutputTypeEmbedder(nn.Module):
         self, output_type: str, *, device: torch.device, dtype: torch.dtype
     ) -> torch.Tensor:
         if output_type in self.aff_ep_delta:
-            base = self.type_emb.weight[_OUT_TYPE_TO_IDX["dissociation_constant"]].to(
+            return self.type_emb.weight[_OUT_TYPE_TO_IDX["dissociation_constant"]].to(
                 device=device, dtype=dtype
             )
-            return base + self.aff_ep_delta[output_type].to(device=device, dtype=dtype)
         idx = _OUT_TYPE_TO_IDX.get(output_type, 0)
         return self.type_emb.weight[idx].to(device=device, dtype=dtype)
+
+    def embed_endpoint_delta(
+        self, output_type: str, *, device: torch.device, dtype: torch.dtype
+    ) -> torch.Tensor:
+        if output_type in self.aff_ep_delta:
+            return self.aff_ep_delta[output_type].to(device=device, dtype=dtype)
+        return torch.zeros((self.d_model,), device=device, dtype=dtype)
 
     def embed_assay_method(
         self,
@@ -521,12 +527,17 @@ class OutputTypeEmbedder(nn.Module):
 
 
 class HeteroscedasticAssayReadout(nn.Module):
-    """Universal output-conditioned readout: ``(z_latent, e_out) -> (mu, log_var)``.
+    """Universal output-conditioned readout: ``(z_latent, e_out, e_mod?) -> (mu, log_var)``.
 
     Uses FiLM conditioning + dynamic output-type projection ``w(e_out) · h + b(e_out)``
-    so one universal readout supports opposite-sign and multi-scale endpoints (e.g.,
-    ``log10_kd`` lower=better vs. ``log10_half_life`` / yeast / logits higher=better)
-    with zero sign or scale collision across assay types.
+    strictly on the canonical biological output type ``e_out`` so one readout supports
+    opposite-sign and multi-scale endpoints with zero sign/scale collision.
+
+    Optional assay & physical modulators ``e_mod`` (detector, mechanism, MS assay,
+    ``ΔpH``, ``ΔT``, ``Δlog_t``, T-cell protocol) enter ONLY through a bias-free,
+    physically bounded residual ``mod_bound * tanh(delta(h, e_mod))`` on ``mu``
+    (exact ``0.0`` when ``e_mod == 0``; mathematically impossible to memorize bogus
+    ``+3.6 log10`` detector shortcuts!) while modulating ``log_var`` freely.
     """
 
     def __init__(self, d_model: int, *, dropout: float = 0.1) -> None:
@@ -555,8 +566,23 @@ class HeteroscedasticAssayReadout(nn.Module):
         nn.init.zeros_(self.to_b_lv.weight)
         nn.init.zeros_(self.to_b_lv.bias)
 
+        # Bias-free bounded assay/physical modulator head (exact 0.0 when e_mod == 0!)
+        self.mod_w_mu = nn.Linear(self.d_model, self.d_model, bias=False)
+        self.mod_b_mu = nn.Linear(self.d_model, 1, bias=False)
+        self.mod_w_lv = nn.Linear(self.d_model, self.d_model, bias=False)
+        self.mod_b_lv = nn.Linear(self.d_model, 1, bias=False)
+        nn.init.normal_(self.mod_w_mu.weight, std=0.05)
+        nn.init.normal_(self.mod_b_mu.weight, std=0.05)
+        nn.init.zeros_(self.mod_w_lv.weight)
+        nn.init.zeros_(self.mod_b_lv.weight)
+
     def forward(
-        self, z_latent: torch.Tensor, e_out: torch.Tensor
+        self,
+        z_latent: torch.Tensor,
+        e_out: torch.Tensor,
+        e_mod: torch.Tensor | None = None,
+        *,
+        mod_bound: float = 0.5,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         z_n = self.z_norm(z_latent)
         e_n = self.e_norm(e_out)
@@ -566,10 +592,23 @@ class HeteroscedasticAssayReadout(nn.Module):
         inv_sqrt_d = 1.0 / math.sqrt(float(self.d_model))
         w_mu = self.to_w_mu(e_n) * inv_sqrt_d
         b_mu = self.to_b_mu(e_n).squeeze(-1)
-        mu = (h * w_mu).sum(dim=-1) + b_mu
+        mu_canon = (h * w_mu).sum(dim=-1) + b_mu
         w_lv = self.to_w_lv(e_n) * inv_sqrt_d
         b_lv = self.to_b_lv(e_n).squeeze(-1)
-        log_var = 3.0 * torch.tanh(((h * w_lv).sum(dim=-1) + b_lv) / 3.0)
+        lv_raw = (h * w_lv).sum(dim=-1) + b_lv
+
+        if e_mod is not None:
+            m_w = self.mod_w_mu(e_mod) * inv_sqrt_d
+            m_b = self.mod_b_mu(e_mod).squeeze(-1)
+            raw_delta = (h * m_w).sum(dim=-1) + m_b
+            mu = mu_canon + float(mod_bound) * torch.tanh(raw_delta)
+            m_lvw = self.mod_w_lv(e_mod) * inv_sqrt_d
+            m_lvb = self.mod_b_lv(e_mod).squeeze(-1)
+            lv_raw = lv_raw + (h * m_lvw).sum(dim=-1) + m_lvb
+        else:
+            mu = mu_canon
+
+        log_var = 2.0 * torch.tanh(lv_raw / 2.0)
         return mu, log_var
 
 
@@ -1340,8 +1379,9 @@ class PrestoV8(nn.Module):
             "processing_transport", device=dev, dtype=dt
         )
         e_proc_canon_rows: list[torch.Tensor] = []
-        e_proc_obs_rows: list[torch.Tensor] = []
+        e_proc_mod_rows: list[torch.Tensor] = []
         has_q1_cont = False
+        zero_mod = torch.zeros((d,), device=dev, dtype=dt)
         for row in rows:
             enz_s = str(row.context.enzyme or "none").lower()
             is_tap = enz_s == "tap" or (
@@ -1368,30 +1408,37 @@ class PrestoV8(nn.Module):
                 e_c = self.output_types.embed_continuous(row.context, device=dev, dtype=dt)
                 if float(e_c.detach().abs().max().item()) > 0.0:
                     has_q1_cont = True
-                e_proc_obs_rows.append(e_base + e_c)
+                e_proc_mod_rows.append(e_c)
             else:
-                e_proc_obs_rows.append(e_base)
+                e_proc_mod_rows.append(zero_mod)
         z_enzyme = torch.stack(enz_vecs, dim=0)
         z_proc_enz = self.proc_enzyme_node(z_proc_ctx, z_enzyme)
-        q1_canon_mu, q1_canon_lv = self.readout(z_proc_enz, torch.stack(e_proc_canon_rows, dim=0))
+        e_proc_canon_t = torch.stack(e_proc_canon_rows, dim=0)
+        q1_canon_mu, q1_canon_lv = self.readout(z_proc_enz, e_proc_canon_t)
         if has_q1_cont:
-            q1_mu, q1_logvar = self.readout(z_proc_enz, torch.stack(e_proc_obs_rows, dim=0))
+            q1_mu, q1_logvar = self.readout(
+                z_proc_enz,
+                e_proc_canon_t,
+                torch.stack(e_proc_mod_rows, dim=0),
+                mod_bound=1.0,
+            )
         else:
             q1_mu, q1_logvar = q1_canon_mu, q1_canon_lv
 
         # Stage 4a: Strictly MHC-free peptide MS detectability latent z_ms
         z_ms = self.ms_seq_encoder(pep_pooled)
         e_ms_base = self.output_types.embed_canonical("ms_detectability", device=dev, dtype=dt)
-        e_ms_rows = torch.stack(
+        e_ms_mod = torch.stack(
             [
-                e_ms_base
-                + self.output_types.embed_ms_assay(r.context.ms_assay, device=dev, dtype=dt)
+                self.output_types.embed_ms_assay(r.context.ms_assay, device=dev, dtype=dt)
                 + self.output_types.embed_continuous(r.context, device=dev, dtype=dt)
                 for r in rows
             ],
             dim=0,
         )
-        ms_det_mu, ms_det_logvar = self.readout(z_ms, e_ms_rows)
+        ms_det_mu, ms_det_logvar = self.readout(
+            z_ms, e_ms_base.unsqueeze(0).expand(n, -1), e_ms_mod, mod_bound=1.5
+        )
 
         # Deduplicate (pep, g1, g2, same_chain) and 4D MHC candidates across all rows
         pair_to_idx: dict[tuple[str, str, str, bool | None], int] = {}
@@ -1622,9 +1669,13 @@ class PrestoV8(nn.Module):
                 "td50",
             ):
                 e_t = self.output_types.embed_canonical(ep, device=dev, dtype=dt)
-                e_m = self.output_types.embed_assay_method(row.assay_method, device=dev, dtype=dt)
-                e_c = self.output_types.embed_continuous(row.context, device=dev, dtype=dt)
-                mu_v, lv_v = self.readout(z_b_q0, e_t + e_m + e_c)
+                e_mod = (
+                    self.output_types.embed_endpoint_delta(ep, device=dev, dtype=dt)
+                    + self.output_types.embed_assay_method(row.assay_method, device=dev, dtype=dt)
+                    + self.output_types.embed_continuous(row.context, device=dev, dtype=dt)
+                )
+                # Bounded +-0.5 log10 (~3.16x) assay shift prevents study-composition shortcuts!
+                mu_v, lv_v = self.readout(z_b_q0, e_t, e_mod, mod_bound=0.5)
                 if ep in ("tm", "td50"):
                     # Keep latent readout O(1) while returning physical degrees Celsius!
                     mu_v = mu_v * 25.0 + 50.0
@@ -1678,25 +1729,24 @@ class PrestoV8(nn.Module):
                 ) + self.output_types.embed_continuous(row.context, device=dev, dtype=dt)
                 if is_exog:
                     # Strictly APC/processing-free path!
-                    e_t = (
-                        self.output_types.embed_canonical(
-                            "pmhc_multimer" if fam == "pmhc_multimer" else fam,
-                            device=dev,
-                            dtype=dt,
-                        )
-                        + e_tc_mod
+                    e_t = self.output_types.embed_canonical(
+                        "pmhc_multimer" if fam == "pmhc_multimer" else fam,
+                        device=dev,
+                        dtype=dt,
                     )
                     if fam != "pmhc_multimer" and ep != "tcr_binding":
-                        e_t = e_t + self.output_types.exogenous_emb.to(device=dev, dtype=dt)
-                    mu_v, lv_v = self.readout(z_rc_q0, e_t)
+                        e_tc_mod = e_tc_mod + self.output_types.exogenous_emb.to(
+                            device=dev, dtype=dt
+                        )
+                    mu_v, lv_v = self.readout(z_rc_q0, e_t, e_tc_mod, mod_bound=1.5)
                     tcell_ord_logits[r_i] = self.tcell_ordinal_head(z_rc_q0)
                 else:
                     pi_sf = cand_pair_ids[bc_sf]
                     mi_sf = cand_mhc4d_ids[bc_sf]
                     z_rc_sf = self.recog_interact(q0_out["z_bind"][pi_sf], z_mhc_u[mi_sf], rv)
                     z_eff = self.effector_interact(z_rc_sf, z_pres_c[bc_sf])
-                    e_t = self.output_types.embed_canonical(fam, device=dev, dtype=dt) + e_tc_mod
-                    mu_v, lv_v = self.readout(z_eff, e_t)
+                    e_t = self.output_types.embed_canonical(fam, device=dev, dtype=dt)
+                    mu_v, lv_v = self.readout(z_eff, e_t, e_tc_mod, mod_bound=1.5)
                     tcell_ord_logits[r_i] = self.tcell_ordinal_head(z_eff)
                 prim_mu_list.append(mu_v)
                 prim_lv_list.append(lv_v)

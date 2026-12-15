@@ -73,6 +73,16 @@ _ENZYME_TO_GENES: dict[str, tuple[str, ...]] = {
     "tap": ("TAP1", "TAP2"),
     "trypsin": ("PRSS1",),
     "chymotrypsin": ("CTRB1",),
+    "lysc": ("LYSC",),
+    "lys_c": ("LYSC",),
+    "gluc": ("GLUC",),
+    "glu_c": ("GLUC",),
+    "v8": ("GLUC",),
+    "aspn": ("ASPN",),
+    "asp_n": ("ASPN",),
+    "argc": ("ARGC",),
+    "arg_c": ("ARGC",),
+    "clostripain": ("ARGC",),
 }
 
 _INTERVENTION_TO_TARGETS: dict[str, tuple[str, ...]] = {

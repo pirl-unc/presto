@@ -997,3 +997,106 @@ def test_beta_nll_prevents_heteroscedastic_mu_gradient_collapse() -> None:
     assert mu.grad is not None
     # With beta_nll=0.5, |dL/dmu| = 0.5 * exp(-0.5*2) = 0.184 (vs 0.068 without beta-NLL!)
     assert abs(float(mu.grad.item())) > 0.15
+
+
+def test_bulk_proteomics_4enzyme_sequences_and_mhc_free_bypass() -> None:
+    """Trypsin/Chymotrypsin/Lys-C/Glu-C/Asp-N/Arg-C resolve & bulk_observation bypasses MHC."""
+    enz_seqs = {
+        e: resolve_enzyme_sequences(e)
+        for e in ("trypsin", "chymotrypsin", "lysc", "gluc", "aspn", "argc")
+    }
+    for e, chunks in enz_seqs.items():
+        assert chunks and len(chunks[0]) >= 100, f"Missing enzyme sequence for {e}"
+    assert len({chunks[0] for chunks in enz_seqs.values()}) == 6
+
+    model = _tiny_v8(mode="add_proj")
+    model.train()
+    rows = [
+        Observation(
+            observation_id="bulk_lysc",
+            source="bulk_proteomics",
+            endpoint="bulk_observation",
+            peptide="NLVPMVATVK",
+            mhc=(),
+            value=1.0,
+            unit="binary",
+            context=Context(enzyme="lysc", source_n="AGILARN", source_c="QGQNLKY"),
+        ),
+        Observation(
+            observation_id="bulk_gluc",
+            source="bulk_proteomics",
+            endpoint="bulk_observation",
+            peptide="GILGFVFTLE",
+            mhc=(),
+            value=1.0,
+            unit="binary",
+            context=Context(enzyme="gluc", source_n="KLTKGIL", source_c="TVPSERG"),
+        ),
+    ]
+    out = model.forward_batch(rows, compute_receptors=False)
+    assert out["q0"] is None, "MHC-free bulk proteomics must bypass Stage 1 MHC binding!"
+    diff = float((out["primary_mu"] - (out["q1_mu"] + out["ms_det_mu"])).abs().max().item())
+    assert diff < 1e-5, f"bulk_observation must equal q1_mu + ms_det_mu (diff={diff})"
+
+    model.zero_grad()
+    loss = torch.nn.functional.binary_cross_entropy_with_logits(
+        out["primary_mu"], torch.tensor([1.0, 1.0])
+    )
+    loss.backward()
+    proc_gn = sum(
+        float(p.grad.pow(2).sum().item())
+        for n, p in model.named_parameters()
+        if p.grad is not None and n.startswith(("flank_", "proc_"))
+    )
+    ms_gn = sum(
+        float(p.grad.pow(2).sum().item())
+        for n, p in model.named_parameters()
+        if p.grad is not None and n.startswith("ms_seq_encoder.")
+    )
+    bind_gn = sum(
+        float(p.grad.pow(2).sum().item())
+        for n, p in model.named_parameters()
+        if p.grad is not None and n.startswith(("pocket_extractor.", "bind_fuse."))
+    )
+    assert proc_gn > 1e-6, "Bulk proteomics must drive enzymatic processing!"
+    assert ms_gn > 1e-6, "Bulk proteomics must drive MHC-free MS detectability!"
+    assert bind_gn == 0.0, "MHC-free bulk proteomics must not touch MHC binding pockets!"
+
+
+def test_bounded_assay_modulator_prevents_detector_shortcut_drift() -> None:
+    """Even extreme detector/endpoint weights stay strictly within +-0.5 log10 on binding mu."""
+    model = _tiny_v8(mode="add_proj")
+    model.eval()
+    with torch.no_grad():
+        model.output_types.assay_axis_emb["detector__radioactivity"].fill_(50.0)
+        model.output_types.aff_ep_delta["kd_via_ec50"].fill_(-50.0)
+    a2 = _mhc_a2()
+    r_canon = Observation(
+        observation_id="b0",
+        source="iedb",
+        endpoint="ic50",
+        peptide="NLVPMVATV",
+        mhc=(a2,),
+    )
+    r_radio = Observation(
+        observation_id="b1",
+        source="iedb",
+        endpoint="ic50",
+        peptide="NLVPMVATV",
+        mhc=(a2,),
+        assay_method=AssayMethod(
+            preparation="purified", mechanism="competitive", detector="radioactivity"
+        ),
+    )
+    r_kdec = Observation(
+        observation_id="b2",
+        source="iedb",
+        endpoint="kd_via_ec50",
+        peptide="NLVPMVATV",
+        mhc=(a2,),
+    )
+    out = model.forward_batch([r_canon, r_radio, r_kdec], compute_receptors=False)
+    delta_radio = abs(float((out["primary_mu"][1] - out["primary_mu"][0]).item()))
+    delta_kdec = abs(float((out["primary_mu"][2] - out["primary_mu"][0]).item()))
+    assert delta_radio <= 0.5001, f"Radio detector shift exceeded +-0.5 log10 bound: {delta_radio}"
+    assert delta_kdec <= 0.5001, f"kd_via_ec50 shift exceeded +-0.5 log10 bound: {delta_kdec}"

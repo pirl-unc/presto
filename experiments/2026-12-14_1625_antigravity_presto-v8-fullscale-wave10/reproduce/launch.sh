@@ -57,8 +57,36 @@ case "${ARM}" in
       --warmup-steps 200 \
       "${COMMON_ARGS[@]}"
     ;;
+  v82_add_proj_M)
+    PRESTO_GPU="${GPU}" PRESTO_MODAL_GPU="${GPU}" "${RUNPLZ}" "${BACKEND}" "${BACKEND_FLAGS[@]}" \
+      scripts/runplz_presto_v6.py \
+      --outputs-dir modal_runs/2026-12-15_presto-v82_add_proj_M_4k_h100 \
+      --run-name V82_add_proj_wave10_M \
+      --arch-variant v8_add_proj \
+      --size-preset M_5.3M \
+      --pool-cap-mode uniform_450k \
+      --steps 4000 \
+      --eval-every-steps 1000 \
+      --lr 3.5e-4 \
+      --warmup-steps 200 \
+      "${COMMON_ARGS[@]}"
+    ;;
+  v82_add_proj_L)
+    PRESTO_GPU="${GPU}" PRESTO_MODAL_GPU="${GPU}" "${RUNPLZ}" "${BACKEND}" "${BACKEND_FLAGS[@]}" \
+      scripts/runplz_presto_v6.py \
+      --outputs-dir modal_runs/2026-12-15_presto-v82_add_proj_L_6k_h100 \
+      --run-name V82_add_proj_wave10_L \
+      --arch-variant v8_add_proj \
+      --size-preset L_15M \
+      --pool-cap-mode full_corpus \
+      --steps 6000 \
+      --eval-every-steps 1000 \
+      --lr 2.5e-4 \
+      --warmup-steps 300 \
+      "${COMMON_ARGS[@]}"
+    ;;
   *)
-    echo "Unknown arm: ${ARM} (expected v8_add_proj or v8_hadamard_proj)" >&2
+    echo "Unknown arm: ${ARM} (expected v8_add_proj, v8_hadamard_proj, v82_add_proj_M, or v82_add_proj_L)" >&2
     exit 1
     ;;
 esac
