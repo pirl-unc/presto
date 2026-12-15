@@ -2,8 +2,15 @@
 set -euo pipefail
 
 ARM="${1:-v8_add_proj}"
-GPU="${PRESTO_GPU:-L4}"
+BACKEND="${PRESTO_BACKEND:-modal}"
+GPU="${PRESTO_GPU:-H100!}"
 RUNPLZ="/Users/iskander/code/shared-virtual-env/bin/runplz"
+
+BACKEND_FLAGS=()
+if [[ "${BACKEND}" == "modal" ]]; then
+  BACKEND_FLAGS+=(--detach)
+  export PRESTO_MOUNT_VOLUME=1
+fi
 
 COMMON_ARGS=(
   --use-wave10-shards
@@ -22,7 +29,8 @@ COMMON_ARGS=(
 
 case "${ARM}" in
   v8_add_proj)
-    PRESTO_GPU="${GPU}" "${RUNPLZ}" colab scripts/runplz_presto_v6.py \
+    PRESTO_GPU="${GPU}" PRESTO_MODAL_GPU="${GPU}" "${RUNPLZ}" "${BACKEND}" "${BACKEND_FLAGS[@]}" \
+      scripts/runplz_presto_v6.py \
       --outputs-dir modal_runs/2026-12-14_presto-v8_add_proj_M_3k \
       --run-name V8_add_proj_wave10_M \
       --arch-variant v8_add_proj \
@@ -35,7 +43,8 @@ case "${ARM}" in
       "${COMMON_ARGS[@]}"
     ;;
   v8_hadamard_proj)
-    PRESTO_GPU="${GPU}" "${RUNPLZ}" colab scripts/runplz_presto_v6.py \
+    PRESTO_GPU="${GPU}" PRESTO_MODAL_GPU="${GPU}" "${RUNPLZ}" "${BACKEND}" "${BACKEND_FLAGS[@]}" \
+      scripts/runplz_presto_v6.py \
       --outputs-dir modal_runs/2026-12-14_presto-v8_hadamard_proj_M_3k \
       --run-name V8_hadamard_proj_wave10_M \
       --arch-variant v8_hadamard_proj \

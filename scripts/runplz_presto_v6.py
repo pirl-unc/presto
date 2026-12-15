@@ -871,7 +871,7 @@ _USE_MODAL_VOLUME_MOUNT = os.environ.get("PRESTO_MOUNT_VOLUME", "").strip().lowe
     "true",
     "yes",
 ) or ("modal" in sys.argv[:3] and "colab" not in sys.argv[:3])
-_VOLUMES = {"/volume": VOLUME_NAME} if _USE_MODAL_VOLUME_MOUNT else None
+_VOLUMES = {"/out": VOLUME_NAME} if _USE_MODAL_VOLUME_MOUNT else None
 
 
 @app.function(
@@ -1026,7 +1026,7 @@ def run_presto_v6(
         flush=True,
     )
 
-    mounted_vol = Path("/volume")
+    mounted_vol = Path("/volume") if Path("/volume").is_dir() else Path("/out")
     local_root = Path(local_data_dir) if local_data_dir else None
     vol: Any | None = None
 
@@ -1046,7 +1046,7 @@ def run_presto_v6(
     stage = Path("/tmp/presto_v6_stage")
     stage.mkdir(parents=True, exist_ok=True)
     out_root = Path(os.environ.get("RUNPLZ_OUT", "/tmp/presto_v6_out"))
-    out_dir = out_root / run_id
+    out_dir = (out_root / EXP_NAME / run_id) if str(out_root) == "/out" else (out_root / run_id)
     out_dir.mkdir(parents=True, exist_ok=True)
     vol_out_prefix = f"{EXP_NAME}/{run_id}"
 
