@@ -15,9 +15,22 @@
   1. **`V8_add_proj_wave10_M`** (`v8_add_proj`):
      - Modal App: `ap-e7NtZpam17uX28WBmw02qa` | Call: `fc-01M9VMJW1P8XCCMSCWZZHJ7TN6`
      - Collect: `runplz collect --outputs-dir modal_runs/2026-12-14_presto-v8_add_proj_M_3k_h100`
-  2. **`V8_hadamard_proj_wave10_M`** (`v8_hadamard_proj`):
+  2. **`V8_hadamard_proj_wave10_M`** (`v8_hadamard_proj`, V8.0 — **COMPLETED 3,000 steps**):
      - Modal App: `ap-TWOLz5owH6AkIVBwiTS2wJ` | Call: `fc-01M9VMJV2HX6H99AC1S9NXPH3Z`
      - Collect: `runplz collect --outputs-dir modal_runs/2026-12-14_presto-v8_hadamard_proj_M_3k_h100`
+
+### Live `Presto V8.2` Detached Modal `H100!` Arms (Commit `75978e63` — **RUNNING NOW**)
+
+Includes all `V8.1` + `V8.2` fixes: additive `ms_obs = pres + ms_det`, causal joint log-prob presentation anchor (`log σ(bind) + α·log σ(proc) + Δ_load`), Seitzer `β-NLL`, canonical-zero `ContinuousAssayModulator` (`ΔpH`/`ΔT`/`Δt`/`Δsalt`/`Δconc`), bounded `±0.5 tanh` assay-modulator residual on binding/stability, and verified UniProt **`Lys-C`/`Glu-C`/`Asp-N`/`Arg-C`** enzyme sequences (`49` proteins total).
+
+  3. **`V82_add_proj_wave10_M`** (`v8_add_proj`, `M_5.3M`, `uniform_450k`, `4,000` steps, `lr=3.5e-4`):
+     - Modal App: `ap-TVVJqmXAF1VzeiIMb0lTlq` | Call: `fc-01M9WVYWE7ZK6V98H2GFAMPKF4`
+     - Observed GPU: `NVIDIA H100 80GB HBM3 (79.19 GB)`
+     - Collect: `runplz collect --outputs-dir modal_runs/2026-12-15_presto-v82_add_proj_M_4k_h100`
+  4. **`V82_add_proj_wave10_L`** (`v8_add_proj`, `L_15M`, `full_corpus`, `6,000` steps, `lr=2.5e-4`):
+     - Modal App: `ap-wSxcAvAnh3yPyTDFlsguKC` | Call: `fc-01M9WVYV9EM6WH6Z8RK8CSNAKH`
+     - Observed GPU: `NVIDIA H100 80GB HBM3 (79.19 GB)`
+     - Collect: `runplz collect --outputs-dir modal_runs/2026-12-15_presto-v82_add_proj_L_6k_h100`
 
 ## 2. Key `>100%` Upgrades Included in This Run
 
