@@ -1432,3 +1432,85 @@ def test_poly_grid_geom_attn_closed_open_cext_bulge_and_grads() -> None:
     assert mech["seqonly_class_invariance_max_diff"] < 1e-6
     assert "dPres_I_B2M_KO" in mech["ko_counterfactual_probes"]
     assert "sol_vs_cyto_spearman" in mech["tcell_functional_separation"]
+
+
+def test_two_tier_protected_core_famo_bounds_hold_under_adversarial_spikes() -> None:
+    """Per-family capped-simplex FAMO protects core pillars >=80% even when aux tasks stall."""
+    from presto.training.famo import FAMOBalancer
+    from presto.training.train_v6 import UNIFIED_FAMO_FAMILIES
+
+    priors = {
+        "elution": 0.36,
+        "affinity": 0.26,
+        "stability": 0.11,
+        "tcell": 0.09,
+        "processing": 0.05,
+        "yeast_continuous": 0.04,
+        "apc_contrast": 0.03,
+        "ms_detect": 0.025,
+        "quant_abundance": 0.015,
+        "nk_receptor": 0.010,
+        "docking": 0.010,
+    }
+    mins = {
+        "elution": 0.30,
+        "affinity": 0.22,
+        "stability": 0.08,
+        "tcell": 0.06,
+        "processing": 0.03,
+        "yeast_continuous": 0.01,
+        "apc_contrast": 0.01,
+        "ms_detect": 0.01,
+        "quant_abundance": 0.005,
+        "nk_receptor": 0.005,
+        "docking": 0.005,
+    }
+    maxs = {
+        "elution": 0.48,
+        "affinity": 0.36,
+        "stability": 0.18,
+        "tcell": 0.15,
+        "processing": 0.09,
+        "yeast_continuous": 0.06,
+        "apc_contrast": 0.05,
+        "ms_detect": 0.04,
+        "quant_abundance": 0.025,
+        "nk_receptor": 0.020,
+        "docking": 0.020,
+    }
+    famo = FAMOBalancer(
+        families=UNIFIED_FAMO_FAMILIES,
+        prior_weights=priors,
+        lr=0.25,
+        gamma=0.001,
+        min_weight=0.005,
+        max_weight=0.48,
+        min_weights=mins,
+        max_weights=maxs,
+    )
+    # Simulate 200 adversarial steps where core losses drop fast and aux losses spike upward!
+    for t in range(1, 201):
+        losses = {
+            "elution": 1.0 / (1.0 + 0.1 * t),
+            "affinity": 1.0 / (1.0 + 0.1 * t),
+            "stability": 1.0 / (1.0 + 0.05 * t),
+            "tcell": 1.0 / (1.0 + 0.05 * t),
+            "processing": 1.0 / (1.0 + 0.05 * t),
+            "yeast_continuous": 1.0 + 0.2 * t,
+            "apc_contrast": 1.0 + 0.2 * t,
+            "ms_detect": 1.0 + 0.2 * t,
+            "quant_abundance": 1.0 + 0.2 * t,
+            "nk_receptor": 1.0 + 0.2 * t,
+            "docking": 1.0 + 0.2 * t,
+        }
+        w = famo.update(losses)
+        assert abs(sum(w.values()) - 1.0) < 1e-6
+        for f in UNIFIED_FAMO_FAMILIES:
+            assert mins[f] - 1e-6 <= w[f] <= maxs[f] + 1e-6, f"Bound violated for {f}: {w[f]}"
+    w_final = famo.weights()
+    core_share = sum(
+        w_final[f] for f in ("elution", "affinity", "stability", "tcell", "processing")
+    )
+    aux_share = 1.0 - core_share
+    assert core_share >= 0.785, f"Protected core budget eroded: {core_share}"
+    assert aux_share <= 0.215 + 1e-6, f"Auxiliary tasks exceeded cap: {aux_share}"

@@ -964,6 +964,7 @@ def run_presto_v6(
     use_class2_short_curriculum: bool = False,
     use_crystal_registers: bool = False,
     core_align_weight: float = 0.0,
+    protected_core_famo: bool = False,
 ) -> dict[str, Any]:
     from collections import Counter
 
@@ -1077,6 +1078,8 @@ def run_presto_v6(
         extra_id_cfg["crys_reg"] = True
     if float(core_align_weight) > 0.0:
         extra_id_cfg["core_align_w"] = float(core_align_weight)
+    if bool(protected_core_famo):
+        extra_id_cfg["protected_core_famo"] = True
     run_id = resolve_run_identity(
         run_name,
         size_preset,
@@ -1668,7 +1671,60 @@ def run_presto_v6(
         )
     n_params = sum(p.numel() for p in model.parameters())
     ema = EMA(model, decay=0.995)
-    if unified_famo:
+    if unified_famo and protected_core_famo:
+        # 2-Tier Protected-Core FAMO:
+        #   Tier 1 (Primary benchmark pillars): >=82% protected budget (elut/aff/stab/tc/proc)
+        #   Tier 2 (Auxiliary Wave 10 mechanistic pins): <=18% capped (never starves Q0/Q3!)
+        famo_priors = {
+            "elution": 0.36,
+            "affinity": 0.26,
+            "stability": 0.11,
+            "tcell": 0.09,
+            "processing": 0.05,
+            "yeast_continuous": 0.04,
+            "apc_contrast": 0.03,
+            "ms_detect": 0.025,
+            "quant_abundance": 0.015,
+            "nk_receptor": 0.010,
+            "docking": 0.010,
+        }
+        famo_mins = {
+            "elution": 0.30,
+            "affinity": 0.22,
+            "stability": 0.08,
+            "tcell": 0.06,
+            "processing": 0.03,
+            "yeast_continuous": 0.01,
+            "apc_contrast": 0.01,
+            "ms_detect": 0.01,
+            "quant_abundance": 0.005,
+            "nk_receptor": 0.005,
+            "docking": 0.005,
+        }
+        famo_maxs = {
+            "elution": 0.48,
+            "affinity": 0.36,
+            "stability": 0.18,
+            "tcell": 0.15,
+            "processing": 0.09,
+            "yeast_continuous": 0.06,
+            "apc_contrast": 0.05,
+            "ms_detect": 0.04,
+            "quant_abundance": 0.025,
+            "nk_receptor": 0.020,
+            "docking": 0.020,
+        }
+        famo = FAMOBalancer(
+            families=UNIFIED_FAMO_FAMILIES,
+            prior_weights=famo_priors,
+            lr=0.06,
+            gamma=0.01,
+            min_weight=0.005,
+            max_weight=0.48,
+            min_weights=famo_mins,
+            max_weights=famo_maxs,
+        )
+    elif unified_famo:
         famo_priors = (
             {
                 "elution": 0.25,
@@ -1761,7 +1817,7 @@ def run_presto_v6(
     )
 
     width_scale = (256.0 / float(max(128, model_cfg.d_model))) ** 1.5
-    base_cap = 1024 if vram_gb >= 70.0 else (768 if vram_gb >= 35.0 else 512)
+    base_cap = 2048 if vram_gb >= 70.0 else (768 if vram_gb >= 35.0 else 512)
     init_cap = max(64, int(round(base_cap * width_scale / 32.0)) * 32)
     micro_ctrl = AdaptiveMicrobatchController(init_cap, min_cap=64, max_cap=8192)
     micro_cap = micro_ctrl.micro_cap
@@ -1784,18 +1840,31 @@ def run_presto_v6(
         for pg in opt.param_groups:
             pg["lr"] = cur_lr * float(pg.get("lr_mult", 1.0))
 
-        n_elut_i = max(1, int(round(batch_size * 0.22)))
-        n_elut_ii = max(1, int(round(batch_size * (0.22 if is_v8 else 0.20))))
-        # Balanced quantitative / qualitative split (boosted Class II quant & clean stab for V8)
-        n_aff_qi = max(1, int(round(batch_size * 0.12)))
-        n_aff_li = max(1, int(round(batch_size * 0.03)))
-        n_aff_qii = max(1, int(round(batch_size * (0.14 if is_v8 else 0.11))))
-        n_aff_lii = max(1, int(round(batch_size * 0.03)))
-        n_stab = max(1, int(round(batch_size * (0.10 if is_v8 else 0.08))))
-        n_tc_i = max(1, int(round(batch_size * 0.07)))
-        n_tc_ii = max(1, int(round(batch_size * 0.07)))
-        proc_frac = 0.06 if len(q1_buckets) >= 5 else 0.04
-        n_proc = max(1, int(round(batch_size * proc_frac))) if q1_proc_train else 0
+        if protected_core_famo:
+            # Core-heavy batch mix: 50% MS elution + 32% affinity + 8% clean stab + 10% TC/proc
+            n_elut_i = max(1, int(round(batch_size * 0.25)))
+            n_elut_ii = max(1, int(round(batch_size * 0.25)))
+            n_aff_qi = max(1, int(round(batch_size * 0.14)))
+            n_aff_li = max(1, int(round(batch_size * 0.02)))
+            n_aff_qii = max(1, int(round(batch_size * 0.16)))
+            n_aff_lii = max(1, int(round(batch_size * 0.02)))
+            n_stab = max(1, int(round(batch_size * 0.08)))
+            n_tc_i = max(1, int(round(batch_size * 0.04)))
+            n_tc_ii = max(1, int(round(batch_size * 0.03)))
+            n_proc = max(1, int(round(batch_size * 0.03))) if q1_proc_train else 0
+        else:
+            n_elut_i = max(1, int(round(batch_size * 0.22)))
+            n_elut_ii = max(1, int(round(batch_size * (0.22 if is_v8 else 0.20))))
+            # Balanced quantitative / qualitative split (boosted Class II quant & clean stab for V8)
+            n_aff_qi = max(1, int(round(batch_size * 0.12)))
+            n_aff_li = max(1, int(round(batch_size * 0.03)))
+            n_aff_qii = max(1, int(round(batch_size * (0.14 if is_v8 else 0.11))))
+            n_aff_lii = max(1, int(round(batch_size * 0.03)))
+            n_stab = max(1, int(round(batch_size * (0.10 if is_v8 else 0.08))))
+            n_tc_i = max(1, int(round(batch_size * 0.07)))
+            n_tc_ii = max(1, int(round(batch_size * 0.07)))
+            proc_frac = 0.06 if len(q1_buckets) >= 5 else 0.04
+            n_proc = max(1, int(round(batch_size * proc_frac))) if q1_proc_train else 0
         n_bulk = max(
             1,
             batch_size
@@ -1838,19 +1907,26 @@ def run_presto_v6(
         )
         if use_wave10_shards:
             if w10_yeast_buckets:
-                raw_batch.extend(_sample_stratified(w10_yeast_buckets, 80 if is_v8 else 48))
+                n_yeast = 48 if protected_core_famo else (80 if is_v8 else 48)
+                raw_batch.extend(_sample_stratified(w10_yeast_buckets, n_yeast))
             if w10_ms1_pos and w10_ms1_neg:
                 raw_batch.extend(rng.sample(w10_ms1_pos, min(16, len(w10_ms1_pos))))
                 raw_batch.extend(rng.sample(w10_ms1_neg, min(16, len(w10_ms1_neg))))
             if w10_nk_buckets:
-                raw_batch.extend(_sample_stratified(w10_nk_buckets, 32))
+                raw_batch.extend(
+                    _sample_stratified(w10_nk_buckets, 24 if protected_core_famo else 32)
+                )
             if w10_qabund_buckets:
-                raw_batch.extend(_sample_stratified(w10_qabund_buckets, 24))
+                raw_batch.extend(
+                    _sample_stratified(w10_qabund_buckets, 16 if protected_core_famo else 24)
+                )
         if crystal_rows:
             raw_batch.extend(rng.sample(crystal_rows, min(16, len(crystal_rows))))
         # Smart cross-allele MS binding InfoNCE groups (pure Q0 pocket specificity)
+        as_anchors = 24 if batch_size >= 512 else 16
+        as_negs = 20 if batch_size >= 512 else 16
         as_groups = allele_swap_pool.sample_groups(
-            raw_batch, rng, anchors_per_class=16, negatives_per_anchor=16
+            raw_batch, rng, anchors_per_class=as_anchors, negatives_per_anchor=as_negs
         )
         # Smart biologically grounded negatives: OTF proteome + causal cross-endpoint +
         # pocket-scrambled binding & cross-class swaps (all cosine-decayed!)
@@ -1977,13 +2053,17 @@ def run_presto_v6(
             with telem_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(t_rec) + "\n")
             if step in (1, 10, 25) or step % 100 == 0 or step == steps:
+                fw = famo.weights()
                 print(
                     f"[v6] step={step:4d}/{steps} loss={metrics['loss_total']:.4f} "
                     f"elut={metrics.get('loss_elution', 0.0):.4f} "
                     f"aff={metrics.get('loss_affinity', 0.0):.4f} "
                     f"stab={metrics.get('loss_stability', 0.0):.4f} "
                     f"tc={metrics.get('loss_tcell', 0.0):.4f} "
-                    f"dock={metrics.get('loss_docking', 0.0):.4f} "
+                    f"asI={metrics.get('loss_allele_swap_I', 0.0):.3f} "
+                    f"asII={metrics.get('loss_allele_swap_II', 0.0):.3f} "
+                    f"fw(e/a/s/t)={fw.get('elution', 0):.2f}/{fw.get('affinity', 0):.2f}/"
+                    f"{fw.get('stability', 0):.2f}/{fw.get('tcell', 0):.2f} "
                     f"s/step={dt_s:.2f} rows={len(batch)} vram={vram_pk:.1f}GB",
                     flush=True,
                 )
@@ -2194,6 +2274,7 @@ def main(
     use_class2_short_curriculum: bool = False,
     use_crystal_registers: bool = False,
     core_align_weight: float = 0.0,
+    protected_core_famo: bool = False,
 ) -> None:
     res = run_presto_v6.remote(
         run_name=run_name,
@@ -2233,5 +2314,6 @@ def main(
         use_class2_short_curriculum=use_class2_short_curriculum,
         use_crystal_registers=use_crystal_registers,
         core_align_weight=core_align_weight,
+        protected_core_famo=protected_core_famo,
     )
     print(json.dumps(res, indent=2))

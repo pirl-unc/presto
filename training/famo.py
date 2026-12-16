@@ -67,6 +67,8 @@ class FAMOBalancer:
         ema_beta: float = 0.90,
         min_weight: float = 0.06,
         max_weight: float = 0.60,
+        min_weights: Mapping[str, float] | None = None,
+        max_weights: Mapping[str, float] | None = None,
         eps: float = 1e-4,
     ) -> None:
         if families is None:
@@ -93,6 +95,14 @@ class FAMOBalancer:
         self.ema_beta = float(ema_beta)
         self.min_weight = float(min_weight)
         self.max_weight = float(max_weight)
+        self.min_weights: dict[str, float] = {
+            f: float(min_weights[f]) if (min_weights and f in min_weights) else self.min_weight
+            for f in self.families
+        }
+        self.max_weights: dict[str, float] = {
+            f: float(max_weights[f]) if (max_weights and f in max_weights) else self.max_weight
+            for f in self.families
+        }
         self.eps = float(eps)
         self._ema_log_loss: dict[str, float] = {}
         self._prev_ema_log_loss: dict[str, float] = {}
@@ -104,11 +114,38 @@ class FAMOBalancer:
         exps = {f: math.exp(self.logits[f] - mx) for f in self.families}
         tot = sum(exps.values())
         probs = {f: exps[f] / tot for f in self.families}
-        # Iterative clamp-and-renormalize to keep weights in [min_weight, max_weight]
-        for _ in range(4):
-            probs = {f: min(self.max_weight, max(self.min_weight, probs[f])) for f in self.families}
+        # Exact capped-simplex projection via monotone bisection on log-multiplier tau:
+        # guarantees min_weights[f] <= w[f] <= max_weights[f] and sum(w) == 1.0!
+        lo_sum = sum(self.min_weights.values())
+        hi_sum = sum(self.max_weights.values())
+        if lo_sum <= 1.0 + 1e-9 and hi_sum >= 1.0 - 1e-9:
+            t_lo, t_hi = -30.0, 30.0
+            for _ in range(36):
+                t_mid = 0.5 * (t_lo + t_hi)
+                s_mid = sum(
+                    min(self.max_weights[f], max(self.min_weights[f], probs[f] * math.exp(t_mid)))
+                    for f in self.families
+                )
+                if s_mid < 1.0:
+                    t_lo = t_mid
+                else:
+                    t_hi = t_mid
+            t_star = 0.5 * (t_lo + t_hi)
+            probs = {
+                f: min(self.max_weights[f], max(self.min_weights[f], probs[f] * math.exp(t_star)))
+                for f in self.families
+            }
             tot_p = sum(probs.values())
-            probs = {f: probs[f] / tot_p for f in self.families}
+            if tot_p > 0.0:
+                probs = {f: probs[f] / tot_p for f in self.families}
+        else:
+            for _ in range(4):
+                probs = {
+                    f: min(self.max_weights[f], max(self.min_weights[f], probs[f]))
+                    for f in self.families
+                }
+                tot_p = sum(probs.values())
+                probs = {f: probs[f] / tot_p for f in self.families}
         return probs
 
     def update(self, family_losses: Mapping[str, float]) -> dict[str, float]:
