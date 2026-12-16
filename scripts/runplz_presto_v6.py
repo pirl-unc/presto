@@ -966,6 +966,7 @@ def run_presto_v6(
     core_align_weight: float = 0.0,
     protected_core_famo: bool = False,
 ) -> dict[str, Any]:
+    import gc
     from collections import Counter
 
     import numpy as np
@@ -1300,16 +1301,31 @@ def run_presto_v6(
         sys_ram_gb = (os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) / (1024**3)
     except Exception:  # noqa: BLE001
         sys_ram_gb = 32.0
-    high_ram = (sys_ram_gb >= 75.0) if pool_cap_mode == "auto" else (pool_cap_mode == "full")
-    elut_i = _load_pool("elut_i", paths["elut1"], max_rows=1_200_000 if high_ram else 450_000)
-    elut_ii = _load_pool("elut_ii", paths["elut2"], max_rows=800_000 if high_ram else 350_000)
+    high_ram = (
+        (sys_ram_gb >= 75.0)
+        if pool_cap_mode == "auto"
+        else (pool_cap_mode in ("full", "full_corpus") and sys_ram_gb >= 70.0)
+    )
+    tight_ram = sys_ram_gb < 60.0
+    elut_i = _load_pool(
+        "elut_i",
+        paths["elut1"],
+        max_rows=1_200_000 if high_ram else (220_000 if tight_ram else 450_000),
+    )
+    elut_ii = _load_pool(
+        "elut_ii",
+        paths["elut2"],
+        max_rows=800_000 if high_ram else (220_000 if tight_ram else 350_000),
+    )
     bind_i = _load_pool("bind_i", paths["bind1"])
-    bind_ii = _load_pool("bind_ii", paths["bind2"])
+    bind_ii = _load_pool("bind_ii", paths["bind2"], max_rows=250_000 if tight_ram else None)
     tcell_i = _load_pool("tcell_i", paths["tc1"], curate_tc=True)
     tcell_ii = _load_pool("tcell_ii", paths["tc2"], curate_tc=True)
-    bulk_rows = _load_pool("bulk", paths["bulk"], max_rows=120_000)
+    bulk_rows = _load_pool("bulk", paths["bulk"], max_rows=60_000 if tight_ram else 120_000)
     quant_apc_rows = _load_pool(
-        "quant_apc", paths["quant_apc"], max_rows=None if high_ram else 200_000
+        "quant_apc",
+        paths["quant_apc"],
+        max_rows=None if high_ram else (100_000 if tight_ram else 200_000),
     )
     mech_proc_rows = _load_pool("mech_proc", paths["mech_proc"])
     apc_contrast_pool = quant_apc_rows + mech_proc_rows
@@ -1419,25 +1435,64 @@ def run_presto_v6(
     if use_wave10_shards:
 
         def _split_w10(
-            key: str, max_tr: int | None = None
+            key: str, max_tr: int | None = None, max_val: int | None = None
         ) -> tuple[list[Observation], list[Observation]]:
-            all_r = [r for r in read_observations_parquet(paths[key]) if len(r.peptide) >= 5]
-            tr_r = [
-                replace(r, mhc=tuple(_enrich_mhc_4d(m) for m in r.mhc)) if r.mhc else r
-                for r in all_r
-                if r.split == "train"
-            ]
-            va_r = [
-                replace(r, mhc=tuple(_enrich_mhc_4d(m) for m in r.mhc)) if r.mhc else r
-                for r in all_r
-                if r.split == "validation"
-            ]
-            if max_tr is not None and len(tr_r) > max_tr:
-                tr_r = rng.sample(tr_r, max_tr)
+            # Stream row-groups & discard raw list immediately so 778k yeast rows never peak RAM!
+            pf_w = pq.ParquetFile(paths[key])
+            meta_w = {**(pf_w.metadata.metadata or {}), **(pf_w.schema_arrow.metadata or {})}
+            mhc_w = (
+                json.loads(meta_w[PARQUET_MHC_CATALOG_KEY])["mhc"]
+                if PARQUET_MHC_CATALOG_KEY in meta_w
+                else None
+            )
+            tr_r: list[Observation] = []
+            va_r: list[Observation] = []
+            seen_tr = 0
+            seen_va = 0
+            for rg_i in range(pf_w.num_row_groups):
+                tbl = pf_w.read_row_group(rg_i, columns=["row_json"])
+                for raw_j in tbl.column("row_json").to_pylist():
+                    obs = Observation.from_dict(_inflate_parquet_row(_loads_json(raw_j), mhc_w))
+                    if len(obs.peptide) < 5:
+                        continue
+                    if obs.split == "train":
+                        seen_tr += 1
+                        if max_tr is None or len(tr_r) < max_tr:
+                            tr_r.append(
+                                replace(obs, mhc=tuple(_enrich_mhc_4d(m) for m in obs.mhc))
+                                if obs.mhc
+                                else obs
+                            )
+                        else:
+                            j_r = rng.randrange(seen_tr)
+                            if j_r < max_tr:
+                                tr_r[j_r] = (
+                                    replace(obs, mhc=tuple(_enrich_mhc_4d(m) for m in obs.mhc))
+                                    if obs.mhc
+                                    else obs
+                                )
+                    elif obs.split == "validation":
+                        seen_va += 1
+                        if max_val is None or len(va_r) < max_val:
+                            va_r.append(
+                                replace(obs, mhc=tuple(_enrich_mhc_4d(m) for m in obs.mhc))
+                                if obs.mhc
+                                else obs
+                            )
+                        else:
+                            j_v = rng.randrange(seen_va)
+                            if j_v < max_val:
+                                va_r[j_v] = (
+                                    replace(obs, mhc=tuple(_enrich_mhc_4d(m) for m in obs.mhc))
+                                    if obs.mhc
+                                    else obs
+                                )
+            gc.collect()
             return tr_r, va_r
 
-        w10_y_cap = 200_000 if str(pool_cap_mode) == "uniform_450k" else None
-        y_tr, w10_yeast_val = _split_w10("w10_yeast", max_tr=w10_y_cap)
+        w10_y_cap = 100_000 if tight_ram else (200_000 if not high_ram else None)
+        w10_yv_cap = 12_000 if tight_ram else None
+        y_tr, w10_yeast_val = _split_w10("w10_yeast", max_tr=w10_y_cap, max_val=w10_yv_cap)
         w10_yeast_buckets = _group_buckets(
             y_tr,
             lambda r: (
@@ -1824,9 +1879,7 @@ def run_presto_v6(
     can_bf16 = bool(torch.cuda.is_available() and torch.cuda.is_bf16_supported())
     width_scale = (256.0 / float(max(128, model_cfg.d_model))) ** 1.5
     base_cap = (
-        2048
-        if vram_gb >= 70.0
-        else (768 if vram_gb >= 35.0 else (512 if vram_gb >= 20.0 else 256))
+        2048 if vram_gb >= 70.0 else (768 if vram_gb >= 35.0 else (512 if vram_gb >= 20.0 else 256))
     )
     init_cap = max(64, int(round(base_cap * width_scale / 32.0)) * 32)
     micro_ctrl = AdaptiveMicrobatchController(init_cap, min_cap=64, max_cap=8192)
