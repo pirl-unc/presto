@@ -748,7 +748,7 @@ def evaluate_v6_suites(
         else {}
     )
     mech_audit: dict[str, Any] = {}
-    if hasattr(model, "groove_physics") and hasattr(model, "forward_batch"):
+    if hasattr(model, "forward_batch"):
         c1_al = next(iter(ppv_suite["class_I_alleles"]), None)
         c2_al = next(iter(ppv_suite["class_II_alleles"]), None)
         if c1_al and c2_al:

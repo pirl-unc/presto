@@ -401,6 +401,7 @@ class _GrooveParameterizedCoreAttention(nn.Module):
         self,
         d_model: int,
         *,
+        n_grid: int = 64,
         n_core_slots: int = 10,
         n_candidates: int = 4,
         n_pfr_slots: int = 3,
@@ -408,21 +409,26 @@ class _GrooveParameterizedCoreAttention(nn.Module):
     ) -> None:
         super().__init__()
         self.d_model = int(d_model)
+        self.n_grid = int(n_grid)
         self.n_core_slots = int(n_core_slots)
         self.n_candidates = int(n_candidates)
         self.n_pfr_slots = int(n_pfr_slots)
         self.d_slot = max(24, self.d_model // 4)
+        self.d_grid_geom = 8
 
-        # 1. Sequence-only MHC groove -> continuous physical geometry parameters
+        # 1. Sequence-only localized MHC groove grid -> continuous physical geometry parameters
+        # Reads directly from the 64-slot groove grid (zero 1/90 mean-pool dilution on A/F pockets!)
         # Outputs: [kappa_n_raw, kappa_c_raw, w0_raw, g_short_raw, g_long_raw, b_ctr_raw, b_flx_raw]
+        self.groove_grid_geom_proj = nn.Linear(self.d_model, self.d_grid_geom)
+        geom_in_dim = 2 * self.d_model + self.n_grid * self.d_grid_geom
         geom_out = nn.Linear(64, 7)
         with torch.no_grad():
-            nn.init.normal_(geom_out.weight, std=0.02)
+            nn.init.normal_(geom_out.weight, std=0.05)
             # Gentle neutral Step-0 init: slight openness/closure symmetry, w0=8.0, balanced warp
             geom_out.bias.copy_(torch.tensor([-0.3, -0.3, 0.0, -1.5, -1.5, 0.0, 0.0]))
         self.groove_geom_mlp = nn.Sequential(
-            nn.LayerNorm(2 * self.d_model),
-            nn.Linear(2 * self.d_model, 64),
+            nn.LayerNorm(geom_in_dim),
+            nn.Linear(geom_in_dim, 64),
             nn.GELU(),
             geom_out,
         )
@@ -495,9 +501,12 @@ class _GrooveParameterizedCoreAttention(nn.Module):
         )
         self.cand_energy_head = nn.Linear(self.d_model, 1)
 
-    def groove_geometry(self, g_ctx_u: torch.Tensor) -> dict[str, torch.Tensor]:
+    def groove_geometry(
+        self, g_ctx_u: torch.Tensor, g_grid: torch.Tensor
+    ) -> dict[str, torch.Tensor]:
         """Compute interpretable groove geometry parameters per unique allele ``(n_al,)``."""
-        raw = self.groove_geom_mlp(g_ctx_u).float()
+        g_loc = self.groove_grid_geom_proj(g_grid).reshape(g_grid.size(0), -1)
+        raw = self.groove_geom_mlp(torch.cat([g_ctx_u, g_loc], dim=-1)).float()
         kappa_n_raw = raw[:, 0]
         kappa_c_raw = raw[:, 1]
         kappa_n = F.softplus(kappa_n_raw)
@@ -523,6 +532,7 @@ class _GrooveParameterizedCoreAttention(nn.Module):
         self,
         h_pair: torch.Tensor,
         g_ctx_u: torch.Tensor,
+        g_grid: torch.Tensor,
         pair_al_t: torch.Tensor,
         p_pad_mask: torch.Tensor,
         lp_t: torch.Tensor,
@@ -535,7 +545,7 @@ class _GrooveParameterizedCoreAttention(nn.Module):
         r_pfr = self.n_pfr_slots
 
         # Per-allele groove geometry & outer-rim/bulge vectors
-        g_u = self.groove_geometry(g_ctx_u)
+        g_u = self.groove_geometry(g_ctx_u, g_grid)
         g_n_rim = self.groove_n_rim(g_ctx_u).index_select(0, pair_al_t)  # (B, d)
         g_c_rim = self.groove_c_rim(g_ctx_u).index_select(0, pair_al_t)  # (B, d)
         g_bulge = self.groove_bulge_ctx(g_ctx_u).index_select(0, pair_al_t)  # (B, d)
@@ -633,6 +643,14 @@ class _GrooveParameterizedCoreAttention(nn.Module):
         lin_w = w_k.unsqueeze(-1) - warp_w
         t_slots = t0.unsqueeze(-1) + u * lin_w + warp_w * f_bulge  # (B, K, M)
 
+        # Strictly contiguous smooth core density span_box[b, k, i] over [t0, t1]
+        span_box = (
+            torch.sigmoid((idx_f.unsqueeze(1) - t0.unsqueeze(-1) + 0.5) / 0.4)
+            * torch.sigmoid((t1.unsqueeze(-1) - idx_f.unsqueeze(1) + 0.5) / 0.4)
+            * valid_f.unsqueeze(1)
+        )  # (B, K, L)
+        span_box = span_box / span_box.sum(dim=-1, keepdim=True).clamp_min(1e-5)
+
         # Localized Gaussian kernel resampling onto M ordered core slots (sigma=0.65 residues)
         idx_4d = idx_f.view(1, 1, 1, max_p)  # (1, 1, 1, L)
         pad_4d = p_pad_mask.view(bs, 1, 1, max_p)
@@ -642,7 +660,11 @@ class _GrooveParameterizedCoreAttention(nn.Module):
         core_w = F.softmax(core_logits, dim=-1).to(dtype=dt)  # (B, K, M, L)
         h_slot_in = self.core_slot_bottleneck(h_pair)  # (B, L, d_slot)
         c_slots = torch.einsum("bkml,bls->bkms", core_w, h_slot_in) * slot_mod  # (B, K, M, d_slot)
-        z_core = self.core_ordered_proj(c_slots.reshape(bs, k_cands, m_slots * self.d_slot))
+        # Direct contiguous-span residual skip gives fast Step-0 gradient into _PolyGridBlock!
+        h_span_mean = torch.einsum("bkl,bld->bkd", span_box.to(dtype=dt), h_pair)
+        z_core = self.core_ordered_proj(c_slots.reshape(bs, k_cands, m_slots * self.d_slot)) + (
+            h_span_mean
+        )
 
         # Bulge-apex representation (active only when w_k > w0, interacts with groove bulge roof)
         t_apex = t0 + b_ctr.unsqueeze(1) * w_k  # (B, K)
@@ -718,14 +740,6 @@ class _GrooveParameterizedCoreAttention(nn.Module):
         e_k = self.cand_energy_head(z_k).squeeze(-1).float() - 0.25 * e_geom  # (B, K)
         cand_probs = F.softmax(-beta_p.float().unsqueeze(1) * e_k, dim=1)  # (B, K)
         z_bind = torch.einsum("bk,bkd->bd", cand_probs.to(dtype=dt), z_k)
-
-        # Strictly contiguous smooth core density pos_w[b, i] over [t0, t1]
-        span_box = (
-            torch.sigmoid((idx_f.unsqueeze(1) - t0.unsqueeze(-1) + 0.5) / 0.4)
-            * torch.sigmoid((t1.unsqueeze(-1) - idx_f.unsqueeze(1) + 0.5) / 0.4)
-            * valid_f.unsqueeze(1)
-        )  # (B, K, L)
-        span_box = span_box / span_box.sum(dim=-1, keepdim=True).clamp_min(1e-5)
         pos_w = torch.einsum("bk,bkl->bl", cand_probs, span_box).to(dtype=dt)
 
         eff_t0 = (cand_probs * t0).sum(dim=1)
@@ -1693,6 +1707,7 @@ class PrestoV8(nn.Module):
             if self.q0_arch == "poly_grid_geom_attn":
                 self.q0_geom_attn = _GrooveParameterizedCoreAttention(
                     d,
+                    n_grid=self._n_grid_total,
                     n_core_slots=int(self.config.n_core_slots),
                     n_candidates=int(self.config.n_core_candidates),
                     dropout=self.config.dropout,
@@ -2081,6 +2096,7 @@ class PrestoV8(nn.Module):
         pair_al_t = torch.tensor(pair_allele_idx, dtype=torch.long, device=dev)
         beta_u = 0.5 + F.softplus(self.groove_beta_mlp(g_ctx_u)).squeeze(-1)
 
+        g_grid_ref: torch.Tensor | None = None
         if self.q0_arch == "direct_xattn":
             assert self.q0_xattn_blocks is not None
             g_valid = (~g_pad_mask).to(dtype=dt).unsqueeze(-1)
@@ -2212,6 +2228,7 @@ class PrestoV8(nn.Module):
                 gn = self.groove_cross_norm(g_grid)
                 g_sa, _ = self.groove_cross_sa(gn, gn, gn, need_weights=False)
                 g_grid = g_grid + g_sa
+            g_grid_ref = g_grid
 
             p_raw_ids = np.zeros((n_pairs, max_p), dtype=np.int64)
             for p_i, pair in enumerate(unique_pairs):
@@ -2363,7 +2380,10 @@ class PrestoV8(nn.Module):
 
         beta_p = beta_u.index_select(0, pair_al_t)
         if self.q0_arch == "poly_grid_geom_attn" and self.q0_geom_attn is not None:
-            ga_out = self.q0_geom_attn(h_pair, g_ctx_u, pair_al_t, p_pad_mask, lp_t, beta_p)
+            assert g_grid_ref is not None
+            ga_out = self.q0_geom_attn(
+                h_pair, g_ctx_u, g_grid_ref, pair_al_t, p_pad_mask, lp_t, beta_p
+            )
             return {
                 "z_bind": ga_out["z_bind"],
                 "beta": beta_p,

@@ -1423,3 +1423,12 @@ def test_poly_grid_geom_attn_closed_open_cext_bulge_and_grads() -> None:
     for name, p in model.q0_geom_attn.named_parameters():
         assert p.grad is not None, f"Dead parameter in q0_geom_attn: {name}"
         assert torch.isfinite(p.grad).all(), f"Non-finite grad in q0_geom_attn: {name}"
+
+    # 3. Verify Gate 4 mechanistic audit runs natively on PrestoV8(poly_grid_geom_attn)!
+    from presto.training.v6_release_gates import run_v6_mechanistic_audit
+
+    mech = run_v6_mechanistic_audit(model, mhc_cls1=a2, mhc_cls2=dr1, aff_val=rows)
+    assert mech["seqonly_class_invariance_pass"] is True
+    assert mech["seqonly_class_invariance_max_diff"] < 1e-6
+    assert "dPres_I_B2M_KO" in mech["ko_counterfactual_probes"]
+    assert "sol_vs_cyto_spearman" in mech["tcell_functional_separation"]

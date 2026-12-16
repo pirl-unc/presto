@@ -1426,6 +1426,8 @@ def build_v8_param_groups(
         "pres_kd_center",
         "pres_proc_scale_raw",
         "type_prior_bias",
+        "q0_geom_attn.groove_geom_mlp.",
+        "q0_geom_attn.groove_grid_geom_proj.",
     )
 
     for name, p in model.named_parameters():

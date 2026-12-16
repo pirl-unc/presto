@@ -1,0 +1,28 @@
+{
+  "experiment_id": "2026-12-15_2005_antigravity_presto-v85-geom-attn-wave10-h100",
+  "agent": "antigravity",
+  "requested_gpu": "H100!",
+  "script": "scripts/runplz_presto_v6.py",
+  "outputs_dir": "modal_runs/2026-12-15_v85_geom_attn_wave10_M_h100",
+  "config": {
+    "run_name": "V85_geom_attn_wave10_M",
+    "size_preset": "M_5.3M",
+    "arch_variant": "v8_poly_grid_geom_attn__add_proj",
+    "pool_cap_mode": "uniform_450k",
+    "steps": 4000,
+    "batch_size": 256,
+    "lr": 0.00035,
+    "warmup_steps": 250,
+    "eval_every_steps": 1000,
+    "seed": 42,
+    "use_wave10_shards": true,
+    "unified_famo": true,
+    "apc_stratify_by_target": true,
+    "allele_swap_weight": 0.12,
+    "use_class2_short_curriculum": true,
+    "use_crystal_registers": true,
+    "core_align_weight": 0.12,
+    "use_thymic_tolerance": false,
+    "test_accessed": false
+  }
+}
