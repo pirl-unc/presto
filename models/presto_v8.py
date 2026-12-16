@@ -72,6 +72,7 @@ VALID_Q0_ARCHS: tuple[str, ...] = (
     "pair_contact",
     "poly_grid",
     "poly_grid_equiv",
+    "poly_grid_geom_attn",
     "joint_transformer",
 )
 VALID_READOUT_MODES: tuple[str, ...] = (
@@ -378,6 +379,382 @@ def _resample_chain_to_grid(seq_states: torch.Tensor, n_slots: int) -> torch.Ten
     return w @ seq_states
 
 
+class _GrooveParameterizedCoreAttention(nn.Module):
+    """Symmetric, MHC-groove-parameterized contiguous core + bulge + PFR attention.
+
+    Zero class labels, zero IMGT tables, zero hardcoded 9-mer slicing:
+    1. MHC groove sequence ``(g1, g2)`` predicts smooth continuous structural parameters:
+       - ``kappa_n, kappa_c >= 0``: independent N-side and C-side groove closure stiffnesses
+       - ``w0 in (3, 13)``: preferred unstrained core span (inter-residue steps)
+       - ``gamma_short, gamma_long >= 0``: asymmetric stretch vs. bulge stiffnesses
+       - ``bulge_center in (0.25, 0.75)`` and ``bulge_flex in (0, 1)``: monotonic bulge warp
+    2. Global shift-equivariant proposal with differentiable sequential soft-NMS extracts
+       ``K`` distinct candidate contiguous windows ``(t0_k, t1_k)`` across any ``5..42mer``.
+    3. Each candidate resamples ``M`` ordered bulge-warped core slots, a bulge-apex vector,
+       and symmetric ``R=3`` ordered N-PFR / C-PFR slots + far tails (EXACT 0 when pinned!),
+       interacting with groove-derived N-rim, C-rim, and bulge roof representations.
+    4. Candidates combine via a Boltzmann partition function into ``z_bind`` and a strictly
+       contiguous core density ``pos_w``.
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        *,
+        n_core_slots: int = 10,
+        n_candidates: int = 4,
+        n_pfr_slots: int = 3,
+        dropout: float = 0.1,
+    ) -> None:
+        super().__init__()
+        self.d_model = int(d_model)
+        self.n_core_slots = int(n_core_slots)
+        self.n_candidates = int(n_candidates)
+        self.n_pfr_slots = int(n_pfr_slots)
+        self.d_slot = max(24, self.d_model // 4)
+
+        # 1. Sequence-only MHC groove -> continuous physical geometry parameters
+        # Outputs: [kappa_n_raw, kappa_c_raw, w0_raw, g_short_raw, g_long_raw, b_ctr_raw, b_flx_raw]
+        geom_out = nn.Linear(64, 7)
+        with torch.no_grad():
+            nn.init.normal_(geom_out.weight, std=0.02)
+            # Gentle neutral Step-0 init: slight openness/closure symmetry, w0=8.0, balanced warp
+            geom_out.bias.copy_(torch.tensor([-0.3, -0.3, 0.0, -1.5, -1.5, 0.0, 0.0]))
+        self.groove_geom_mlp = nn.Sequential(
+            nn.LayerNorm(2 * self.d_model),
+            nn.Linear(2 * self.d_model, 64),
+            nn.GELU(),
+            geom_out,
+        )
+
+        # Groove-side outer-rim & bulge-roof interaction vectors (for PFR & bulge stabilization)
+        self.groove_n_rim = nn.Sequential(
+            nn.LayerNorm(2 * self.d_model), nn.Linear(2 * self.d_model, self.d_model)
+        )
+        self.groove_c_rim = nn.Sequential(
+            nn.LayerNorm(2 * self.d_model), nn.Linear(2 * self.d_model, self.d_model)
+        )
+        self.groove_bulge_ctx = nn.Sequential(
+            nn.LayerNorm(2 * self.d_model), nn.Linear(2 * self.d_model, self.d_model)
+        )
+        self.groove_slot_mod = nn.Sequential(
+            nn.LayerNorm(2 * self.d_model),
+            nn.Linear(2 * self.d_model, self.n_core_slots * self.d_slot),
+        )
+
+        # 2. Shift-equivariant global candidate window proposal (sequential soft-NMS)
+        self.center_score = nn.Linear(self.d_model, 1)
+        self.cand_center_mod = nn.Linear(self.d_model, self.n_candidates)
+        nn.init.normal_(self.cand_center_mod.weight, std=0.05)
+        nn.init.zeros_(self.cand_center_mod.bias)
+        self.cand_emb = nn.Embedding(self.n_candidates, 32)
+        nn.init.normal_(self.cand_emb.weight, std=0.2)
+
+        # Per-candidate smooth geometry adjustment (dw, dpin_n, dpin_c)
+        win_out = nn.Linear(64, 3)
+        nn.init.zeros_(win_out.weight)
+        nn.init.zeros_(win_out.bias)
+        self.cand_win_mlp = nn.Sequential(
+            nn.LayerNorm(self.d_model + 2 * self.d_model + 32 + 6),
+            nn.Linear(self.d_model + 2 * self.d_model + 32 + 6, 64),
+            nn.GELU(),
+            win_out,
+        )
+
+        # 3. Ordered core, bulge-apex, and exact-zero-at-pinned N/C-PFR readouts
+        self.core_slot_bottleneck = nn.Linear(self.d_model, self.d_slot)
+        self.core_ordered_proj = nn.Sequential(
+            nn.LayerNorm(self.n_core_slots * self.d_slot),
+            nn.Linear(self.n_core_slots * self.d_slot, self.d_model),
+            nn.GELU(),
+            nn.Linear(self.d_model, self.d_model),
+        )
+        self.bulge_proj = nn.Linear(self.d_model, self.d_model, bias=False)
+        # Bias-free PFR projections guarantee EXACT 0.0 output when overhang == 0!
+        # Gentle Step-0 scale keeps ordered core interactions dominant before PFR/bulge learn.
+        self.n_pfr_proj = nn.Linear((self.n_pfr_slots + 1) * self.d_model, self.d_model, bias=False)
+        self.c_pfr_proj = nn.Linear((self.n_pfr_slots + 1) * self.d_model, self.d_model, bias=False)
+        self.n_pfr_len_proj = nn.Linear(1, self.d_model, bias=False)
+        self.c_pfr_len_proj = nn.Linear(1, self.d_model, bias=False)
+        for mod in (
+            self.bulge_proj,
+            self.n_pfr_proj,
+            self.c_pfr_proj,
+            self.n_pfr_len_proj,
+            self.c_pfr_len_proj,
+        ):
+            nn.init.normal_(mod.weight, std=0.02)
+
+        # 4. Candidate latent fusion + Boltzmann candidate free-energy scorer
+        self.cand_fuse = nn.Sequential(
+            nn.LayerNorm(4 * self.d_model + 5),
+            nn.Linear(4 * self.d_model + 5, self.d_model),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(self.d_model, self.d_model),
+        )
+        self.cand_energy_head = nn.Linear(self.d_model, 1)
+
+    def groove_geometry(self, g_ctx_u: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Compute interpretable groove geometry parameters per unique allele ``(n_al,)``."""
+        raw = self.groove_geom_mlp(g_ctx_u).float()
+        kappa_n_raw = raw[:, 0]
+        kappa_c_raw = raw[:, 1]
+        kappa_n = F.softplus(kappa_n_raw)
+        kappa_c = F.softplus(kappa_c_raw)
+        w0 = 3.0 + 10.0 * torch.sigmoid(raw[:, 2])  # centered at 8.0 (9 residues), range (3, 13)
+        gamma_short = F.softplus(raw[:, 3])
+        gamma_long = F.softplus(raw[:, 4])
+        bulge_center = 0.25 + 0.50 * torch.sigmoid(raw[:, 5])
+        bulge_flex = torch.sigmoid(raw[:, 6])
+        return {
+            "kappa_n_raw": kappa_n_raw,
+            "kappa_c_raw": kappa_c_raw,
+            "kappa_n": kappa_n,
+            "kappa_c": kappa_c,
+            "w0": w0,
+            "gamma_short": gamma_short,
+            "gamma_long": gamma_long,
+            "bulge_center": bulge_center,
+            "bulge_flex": bulge_flex,
+        }
+
+    def forward(
+        self,
+        h_pair: torch.Tensor,
+        g_ctx_u: torch.Tensor,
+        pair_al_t: torch.Tensor,
+        p_pad_mask: torch.Tensor,
+        lp_t: torch.Tensor,
+        beta_p: torch.Tensor,
+    ) -> dict[str, Any]:
+        bs, max_p, d = h_pair.shape
+        dev, dt = h_pair.device, h_pair.dtype
+        k_cands = self.n_candidates
+        m_slots = self.n_core_slots
+        r_pfr = self.n_pfr_slots
+
+        # Per-allele groove geometry & outer-rim/bulge vectors
+        g_u = self.groove_geometry(g_ctx_u)
+        g_n_rim = self.groove_n_rim(g_ctx_u).index_select(0, pair_al_t)  # (B, d)
+        g_c_rim = self.groove_c_rim(g_ctx_u).index_select(0, pair_al_t)  # (B, d)
+        g_bulge = self.groove_bulge_ctx(g_ctx_u).index_select(0, pair_al_t)  # (B, d)
+        slot_mod = 1.0 + 0.5 * torch.tanh(
+            self.groove_slot_mod(g_ctx_u)
+            .index_select(0, pair_al_t)
+            .view(bs, 1, m_slots, self.d_slot)
+        )
+        al_emb = g_ctx_u.index_select(0, pair_al_t)  # (B, 2*d)
+
+        kn_raw = g_u["kappa_n_raw"].index_select(0, pair_al_t)  # (B,)
+        kc_raw = g_u["kappa_c_raw"].index_select(0, pair_al_t)
+        kn = g_u["kappa_n"].index_select(0, pair_al_t)
+        kc = g_u["kappa_c"].index_select(0, pair_al_t)
+        w0 = g_u["w0"].index_select(0, pair_al_t)
+        g_short = g_u["gamma_short"].index_select(0, pair_al_t)
+        g_long = g_u["gamma_long"].index_select(0, pair_al_t)
+        b_ctr = g_u["bulge_center"].index_select(0, pair_al_t)
+        b_flx = g_u["bulge_flex"].index_select(0, pair_al_t)
+
+        # Global shift-equivariant sequential soft-NMS proposal of K distinct core centers
+        idx_f = torch.arange(max_p, device=dev, dtype=torch.float32).unsqueeze(0)  # (1, L)
+        valid_f = (~p_pad_mask).to(dtype=torch.float32)  # (B, L)
+        lp_f = lp_t.to(dtype=torch.float32)
+        l_span = (lp_f - 1.0).clamp_min(0.0)  # (B,) max valid residue index
+
+        base_c = self.center_score(h_pair).squeeze(-1).float()  # (B, L)
+        cand_c = self.cand_center_mod(h_pair).transpose(1, 2).float()  # (B, K, L)
+        repulsion = torch.zeros((bs, max_p), device=dev, dtype=torch.float32)
+        mu_list: list[torch.Tensor] = []
+        h_ctr_list: list[torch.Tensor] = []
+        for k in range(k_cands):
+            logits_k = (base_c + cand_c[:, k] - 3.0 * repulsion).masked_fill(p_pad_mask, -1e4)
+            alpha_k = F.softmax(logits_k, dim=-1)  # (B, L)
+            mu_k = (alpha_k * idx_f).sum(dim=-1)  # (B,)
+            h_ctr_k = torch.einsum("bl,bld->bd", alpha_k.to(dtype=dt), h_pair)
+            mu_list.append(mu_k)
+            h_ctr_list.append(h_ctr_k)
+            repulsion = repulsion + torch.exp(-0.5 * ((idx_f - mu_k.unsqueeze(1)) / 2.5).pow(2))
+
+        mu = torch.stack(mu_list, dim=1)  # (B, K)
+        h_ctr = torch.stack(h_ctr_list, dim=1)  # (B, K, d)
+
+        # Groove-driven window endpoints (t0, t1) with per-candidate smooth refinement
+        ce = self.cand_emb.weight.to(device=dev, dtype=dt).unsqueeze(0).expand(bs, -1, -1)
+        g_scalars = (
+            torch.stack([torch.log1p(lp_f), w0 / 10.0, kn, kc, g_short, g_long], dim=-1)
+            .to(dtype=dt)
+            .unsqueeze(1)
+            .expand(-1, k_cands, -1)
+        )
+        win_in = torch.cat(
+            [h_ctr, al_emb.unsqueeze(1).expand(-1, k_cands, -1), ce, g_scalars], dim=-1
+        )
+        win_adj = self.cand_win_mlp(win_in).float()  # (B, K, 3)
+        dw = 2.0 * torch.tanh(win_adj[..., 0])
+        pin_n = torch.sigmoid(kn_raw.unsqueeze(1) + win_adj[..., 1])
+        pin_c = torch.sigmoid(kc_raw.unsqueeze(1) + win_adj[..., 2])
+
+        l_span_k = l_span.unsqueeze(1)  # (B, 1)
+        w_base = (w0.unsqueeze(1) + dw).clamp(min=2.0).minimum(l_span_k)  # (B, K)
+        half_w = 0.5 * w_base
+        t0_base = (mu - half_w).clamp(min=0.0).minimum((l_span_k - w_base).clamp_min(0.0))
+        t1_base = t0_base + w_base
+
+        # Closed N/C grooves pin t0 -> 0 and/or t1 -> L-1; open grooves leave (t0_base, t1_base)!
+        t0 = t0_base * (1.0 - pin_n)
+        t1 = t1_base + (l_span_k - t1_base) * pin_c
+        w_k = (t1 - t0).clamp_min(0.0)
+        oh_n = t0.clamp_min(0.0)
+        oh_c = (l_span_k - t1).clamp_min(0.0)
+
+        # Smooth groove-geometry prior energy E_geom <= 0 (symmetric Class I & Class II!)
+        w0_k = w0.unsqueeze(1)
+        short_def = F.softplus(2.0 * (w0_k - w_k)) * 0.5
+        long_exc = F.softplus(2.0 * (w_k - w0_k)) * 0.5
+        e_geom = (
+            -kn.unsqueeze(1) * oh_n
+            - kc.unsqueeze(1) * oh_c
+            - 0.25 * g_short.unsqueeze(1) * short_def.pow(2)
+            - 0.25 * g_long.unsqueeze(1) * long_exc.pow(2)
+        ).clamp(min=-20.0)  # (B, K)
+
+        # Monotonic bulge-warped M ordered core coordinates in [t0, t1]
+        u = torch.linspace(0.0, 1.0, m_slots, device=dev, dtype=torch.float32).view(1, 1, m_slots)
+        rho = b_ctr.view(bs, 1, 1)
+        flx = b_flx.view(bs, 1, 1)
+        f_raw = torch.sigmoid((u - rho) / 0.14)
+        f0 = torch.sigmoid((0.0 - rho) / 0.14)
+        f1 = torch.sigmoid((1.0 - rho) / 0.14)
+        f_bulge = (f_raw - f0) / (f1 - f0).clamp_min(1e-4)  # exact 0 at u=0, exact 1 at u=1
+
+        excess_w = (w_k - w0_k).clamp_min(0.0).minimum(0.8 * w_k).unsqueeze(-1)  # (B, K, 1)
+        warp_w = flx * excess_w
+        lin_w = w_k.unsqueeze(-1) - warp_w
+        t_slots = t0.unsqueeze(-1) + u * lin_w + warp_w * f_bulge  # (B, K, M)
+
+        # Localized Gaussian kernel resampling onto M ordered core slots (sigma=0.65 residues)
+        idx_4d = idx_f.view(1, 1, 1, max_p)  # (1, 1, 1, L)
+        pad_4d = p_pad_mask.view(bs, 1, 1, max_p)
+        core_logits = (-0.5 * ((idx_4d - t_slots.unsqueeze(-1)) / 0.65).pow(2)).masked_fill(
+            pad_4d, -1e4
+        )
+        core_w = F.softmax(core_logits, dim=-1).to(dtype=dt)  # (B, K, M, L)
+        h_slot_in = self.core_slot_bottleneck(h_pair)  # (B, L, d_slot)
+        c_slots = torch.einsum("bkml,bls->bkms", core_w, h_slot_in) * slot_mod  # (B, K, M, d_slot)
+        z_core = self.core_ordered_proj(c_slots.reshape(bs, k_cands, m_slots * self.d_slot))
+
+        # Bulge-apex representation (active only when w_k > w0, interacts with groove bulge roof)
+        t_apex = t0 + b_ctr.unsqueeze(1) * w_k  # (B, K)
+        sig_bulge = 1.0 + 0.35 * excess_w.squeeze(-1)  # (B, K)
+        bulge_logits = (
+            -0.5 * ((idx_f.unsqueeze(1) - t_apex.unsqueeze(-1)) / sig_bulge.unsqueeze(-1)).pow(2)
+        ).masked_fill(p_pad_mask.unsqueeze(1), -1e4)
+        bulge_w = F.softmax(bulge_logits, dim=-1).to(dtype=dt)  # (B, K, L)
+        bulge_gate = torch.tanh(0.5 * excess_w.squeeze(-1)).to(dtype=dt).unsqueeze(-1)  # (B, K, 1)
+        h_bulge = torch.einsum("bkl,bld->bkd", bulge_w, h_pair)
+        z_bulge = bulge_gate * self.bulge_proj(h_bulge) * (1.0 + torch.tanh(g_bulge).unsqueeze(1))
+
+        # Symmetric N-PFR & C-PFR contiguous windows (EXACT 0.0 when end is pinned!)
+        r_offsets = torch.arange(r_pfr, device=dev, dtype=torch.float32).view(1, 1, r_pfr)
+        # N-PFR slots at t0 - 1, t0 - 2, t0 - 3
+        t_npfr = t0.unsqueeze(-1) - (r_offsets + 1.0)  # (B, K, R)
+        g_npfr = torch.tanh(2.0 * F.relu(oh_n.unsqueeze(-1) - (r_offsets + 0.15)))  # (B, K, R)
+        npfr_logits = (-0.5 * ((idx_4d - t_npfr.unsqueeze(-1)) / 0.65).pow(2)).masked_fill(
+            pad_4d, -1e4
+        )
+        npfr_w = F.softmax(npfr_logits, dim=-1) * g_npfr.unsqueeze(-1)  # (B, K, R, L)
+        h_npfr_slots = torch.einsum("bkrl,bld->bkrd", npfr_w.to(dtype=dt), h_pair)
+        # Far N-tail pool (residues strictly left of t0 - R)
+        n_tail_raw = F.relu(
+            t0.unsqueeze(-1) - float(r_pfr) - idx_f.unsqueeze(1)
+        ) * valid_f.unsqueeze(1)
+        n_tail_sum = n_tail_raw.sum(dim=-1, keepdim=True)
+        n_tail_w = (n_tail_raw / n_tail_sum.clamp_min(1e-5)) * torch.tanh(n_tail_sum)
+        h_ntail = torch.einsum("bkl,bld->bkd", n_tail_w.to(dtype=dt), h_pair)
+        n_oh_gate = torch.tanh(2.0 * F.relu(oh_n - 0.15)).to(dtype=dt).unsqueeze(-1)  # exact 0!
+        h_npfr_all = torch.cat([h_npfr_slots.reshape(bs, k_cands, r_pfr * d), h_ntail], dim=-1)
+        z_n_pfr = (
+            self.n_pfr_proj(h_npfr_all)
+            + self.n_pfr_len_proj(torch.log1p(F.relu(oh_n - 0.15)).to(dtype=dt).unsqueeze(-1))
+        ) * (n_oh_gate * (1.0 + torch.tanh(g_n_rim).unsqueeze(1)))
+
+        # C-PFR slots at t1 + 1, t1 + 2, t1 + 3
+        t_cpfr = t1.unsqueeze(-1) + (r_offsets + 1.0)  # (B, K, R)
+        g_cpfr = torch.tanh(2.0 * F.relu(oh_c.unsqueeze(-1) - (r_offsets + 0.15)))  # (B, K, R)
+        cpfr_logits = (-0.5 * ((idx_4d - t_cpfr.unsqueeze(-1)) / 0.65).pow(2)).masked_fill(
+            pad_4d, -1e4
+        )
+        cpfr_w = F.softmax(cpfr_logits, dim=-1) * g_cpfr.unsqueeze(-1)  # (B, K, R, L)
+        h_cpfr_slots = torch.einsum("bkrl,bld->bkrd", cpfr_w.to(dtype=dt), h_pair)
+        c_tail_raw = F.relu(idx_f.unsqueeze(1) - (t1.unsqueeze(-1) + float(r_pfr))) * (
+            valid_f.unsqueeze(1)
+        )
+        c_tail_sum = c_tail_raw.sum(dim=-1, keepdim=True)
+        c_tail_w = (c_tail_raw / c_tail_sum.clamp_min(1e-5)) * torch.tanh(c_tail_sum)
+        h_ctail = torch.einsum("bkl,bld->bkd", c_tail_w.to(dtype=dt), h_pair)
+        c_oh_gate = torch.tanh(2.0 * F.relu(oh_c - 0.15)).to(dtype=dt).unsqueeze(-1)  # exact 0!
+        h_cpfr_all = torch.cat([h_cpfr_slots.reshape(bs, k_cands, r_pfr * d), h_ctail], dim=-1)
+        z_c_pfr = (
+            self.c_pfr_proj(h_cpfr_all)
+            + self.c_pfr_len_proj(torch.log1p(F.relu(oh_c - 0.15)).to(dtype=dt).unsqueeze(-1))
+        ) * (c_oh_gate * (1.0 + torch.tanh(g_c_rim).unsqueeze(1)))
+
+        # Fuse each candidate window into a rich latent z_k and score via Boltzmann partition fn
+        geom_feats = (
+            torch.stack(
+                [
+                    torch.log1p(w_k),
+                    (w_k - w0_k) * 0.25,
+                    torch.log1p(oh_n),
+                    torch.log1p(oh_c),
+                    e_geom * 0.2,
+                ],
+                dim=-1,
+            ).to(dtype=dt)
+            * 0.1
+        )
+        z_k = self.cand_fuse(torch.cat([z_core, z_bulge, z_n_pfr, z_c_pfr, geom_feats], dim=-1))
+        e_k = self.cand_energy_head(z_k).squeeze(-1).float() - 0.25 * e_geom  # (B, K)
+        cand_probs = F.softmax(-beta_p.float().unsqueeze(1) * e_k, dim=1)  # (B, K)
+        z_bind = torch.einsum("bk,bkd->bd", cand_probs.to(dtype=dt), z_k)
+
+        # Strictly contiguous smooth core density pos_w[b, i] over [t0, t1]
+        span_box = (
+            torch.sigmoid((idx_f.unsqueeze(1) - t0.unsqueeze(-1) + 0.5) / 0.4)
+            * torch.sigmoid((t1.unsqueeze(-1) - idx_f.unsqueeze(1) + 0.5) / 0.4)
+            * valid_f.unsqueeze(1)
+        )  # (B, K, L)
+        span_box = span_box / span_box.sum(dim=-1, keepdim=True).clamp_min(1e-5)
+        pos_w = torch.einsum("bk,bkl->bl", cand_probs, span_box).to(dtype=dt)
+
+        eff_t0 = (cand_probs * t0).sum(dim=1)
+        eff_t1 = (cand_probs * t1).sum(dim=1)
+        return {
+            "z_bind": z_bind,
+            "pos_w": pos_w,
+            "geom": {
+                "kappa_n_u": g_u["kappa_n"],
+                "kappa_c_u": g_u["kappa_c"],
+                "w0_u": g_u["w0"],
+                "gamma_short_u": g_u["gamma_short"],
+                "gamma_long_u": g_u["gamma_long"],
+                "bulge_center_u": g_u["bulge_center"],
+                "bulge_flex_u": g_u["bulge_flex"],
+                "cand_t0": t0,
+                "cand_t1": t1,
+                "cand_probs": cand_probs,
+                "eff_t0": eff_t0,
+                "eff_t1": eff_t1,
+                "n_pfr_mass": (cand_probs * oh_n).sum(dim=1),
+                "c_pfr_mass": (cand_probs * oh_c).sum(dim=1),
+                "bulge_excess": (cand_probs * excess_w.squeeze(-1)).sum(dim=1),
+                "z_n_pfr_norm": (cand_probs * z_n_pfr.float().norm(dim=-1)).sum(dim=1),
+                "z_c_pfr_norm": (cand_probs * z_c_pfr.float().norm(dim=-1)).sum(dim=1),
+            },
+        }
+
+
 _AA_ASCII_LUT = np.zeros(128, dtype=np.int64)
 for _idx, _ch in enumerate(AA, start=1):
     _AA_ASCII_LUT[ord(_ch)] = _idx
@@ -444,6 +821,8 @@ class PrestoV8Config:
     readout_mode: str = "split_linear"
     n_q0_layers: int = 2
     n_pockets: int = 32
+    n_core_slots: int = 10
+    n_core_candidates: int = 4
     core_kernels: tuple[int, ...] = (3, 5, 7)
     n_pool_queries: int = 4
     flank_window: int = 12
@@ -1213,6 +1592,7 @@ class PrestoV8(nn.Module):
         self.q0_g1_norm: nn.LayerNorm | None = None
         self.q0_g2_norm: nn.LayerNorm | None = None
         self.q0_pep_local_conv: nn.Conv1d | None = None
+        self.q0_geom_attn: _GrooveParameterizedCoreAttention | None = None
         self.groove_term_gate_mlp: nn.Sequential | None = None
         self.q0_raw_aa_proj: nn.Linear | None = None
         self.q0_joint_blocks: nn.ModuleList | None = None
@@ -1270,10 +1650,10 @@ class PrestoV8(nn.Module):
             self.pep_conv_out = nn.Linear(d, d)
             nn.init.normal_(self.pep_conv_out.weight, std=0.05)
             nn.init.zeros_(self.pep_conv_out.bias)
-        elif self.q0_arch in ("poly_grid", "poly_grid_equiv"):
+        elif self.q0_arch in ("poly_grid", "poly_grid_equiv", "poly_grid_geom_attn"):
             self._n_grid_per_chain = 32
             self._n_grid_total = 2 * self._n_grid_per_chain
-            is_equiv = self.q0_arch == "poly_grid_equiv"
+            is_equiv = self.q0_arch in ("poly_grid_equiv", "poly_grid_geom_attn")
             if self.config.use_groove_cross_chain_sa:
                 self.groove_cross_sa = nn.MultiheadAttention(
                     d, self.config.n_heads, dropout=self.config.dropout, batch_first=True
@@ -1310,10 +1690,18 @@ class PrestoV8(nn.Module):
             self.pep_conv_out = nn.Linear(d, d)
             nn.init.normal_(self.pep_conv_out.weight, std=0.05)
             nn.init.zeros_(self.pep_conv_out.bias)
-            # Sequence-only groove-conditioned terminal-anchor gate (silences open-groove flanks)
-            self.groove_term_gate_mlp = nn.Sequential(
-                nn.LayerNorm(2 * d), nn.Linear(2 * d, 64), nn.GELU(), nn.Linear(64, 1)
-            )
+            if self.q0_arch == "poly_grid_geom_attn":
+                self.q0_geom_attn = _GrooveParameterizedCoreAttention(
+                    d,
+                    n_core_slots=int(self.config.n_core_slots),
+                    n_candidates=int(self.config.n_core_candidates),
+                    dropout=self.config.dropout,
+                )
+            else:
+                # Sequence-only groove-conditioned terminal-anchor gate
+                self.groove_term_gate_mlp = nn.Sequential(
+                    nn.LayerNorm(2 * d), nn.Linear(2 * d, 64), nn.GELU(), nn.Linear(64, 1)
+                )
         elif self.q0_arch == "joint_transformer":
             self.q0_cls_token = nn.Parameter(torch.randn(1, 1, d) * 0.1)
             self.q0_joint_blocks = nn.ModuleList(
@@ -1394,24 +1782,29 @@ class PrestoV8(nn.Module):
         self.groove_beta_mlp = nn.Sequential(
             nn.LayerNorm(2 * d), nn.Linear(2 * d, 64), nn.GELU(), beta_out
         )
-        self.pos_energy_head = nn.Linear(d, 1)
-        self.allele_pool_q = nn.Sequential(
-            nn.LayerNorm(2 * d),
-            nn.Linear(2 * d, d),
-            nn.GELU(),
-            nn.Linear(d, self.config.n_pool_queries * d),
-        )
-        n_fuse_slots = (
-            self.config.n_pool_queries + 6
-            if self.q0_arch in ("pair_contact", "poly_grid", "poly_grid_equiv")
-            else self.config.n_pool_queries + 1
-        )
-        self.bind_fuse = nn.Sequential(
-            nn.LayerNorm(n_fuse_slots * d),
-            nn.Linear(n_fuse_slots * d, d),
-            nn.GELU(),
-            nn.Linear(d, d),
-        )
+        if self.q0_arch == "poly_grid_geom_attn":
+            self.pos_energy_head: nn.Linear | None = None
+            self.allele_pool_q: nn.Sequential | None = None
+            self.bind_fuse: nn.Sequential | None = None
+        else:
+            self.pos_energy_head = nn.Linear(d, 1)
+            self.allele_pool_q = nn.Sequential(
+                nn.LayerNorm(2 * d),
+                nn.Linear(2 * d, d),
+                nn.GELU(),
+                nn.Linear(d, self.config.n_pool_queries * d),
+            )
+            n_fuse_slots = (
+                self.config.n_pool_queries + 6
+                if self.q0_arch in ("pair_contact", "poly_grid", "poly_grid_equiv")
+                else self.config.n_pool_queries + 1
+            )
+            self.bind_fuse = nn.Sequential(
+                nn.LayerNorm(n_fuse_slots * d),
+                nn.Linear(n_fuse_slots * d, d),
+                nn.GELU(),
+                nn.Linear(d, d),
+            )
 
         # Stage 2: Processing Node (multi-junction flank Conv -> z_proc) + Context Encoder
         self.flank_aa_emb = nn.Embedding(21, 32, padding_idx=20)
@@ -1781,13 +2174,13 @@ class PrestoV8(nn.Module):
                         hc = (hc + self.pep_conv_out(conv_h.transpose(1, 2))) * pv_c
                 h_pair[s0:s1] = hc.to(dtype=dt)
 
-        elif self.q0_arch in ("poly_grid", "poly_grid_equiv"):
+        elif self.q0_arch in ("poly_grid", "poly_grid_equiv", "poly_grid_geom_attn"):
             assert (
                 self.q0_grid_blocks is not None
                 and self.q0_raw_aa_proj is not None
                 and self.q0_grid_slot_emb is not None
             )
-            is_equiv = self.q0_arch == "poly_grid_equiv"
+            is_equiv = self.q0_arch in ("poly_grid_equiv", "poly_grid_geom_attn")
             n_g = self._n_grid_per_chain
             slot_e = self.q0_grid_slot_emb.weight.to(device=dev, dtype=dt)
             grid_list: list[torch.Tensor] = []
@@ -1898,6 +2291,7 @@ class PrestoV8(nn.Module):
                 cls_out[s0:s1] = seq_c[:, 0].to(dtype=dt)
                 h_pair[s0:s1] = (seq_c[:, 1 : 1 + max_p] * p_valid[s0:s1]).to(dtype=dt)
 
+            assert self.pos_energy_head is not None
             beta_p = beta_u.index_select(0, pair_al_t)
             e_pos = self.pos_energy_head(h_pair).squeeze(-1)
             neg_scaled = (-beta_p.unsqueeze(1) * e_pos).masked_fill(p_pad_mask, -1e4)
@@ -1968,6 +2362,20 @@ class PrestoV8(nn.Module):
                 h_pair[s0:s1] = hc.to(dtype=dt)
 
         beta_p = beta_u.index_select(0, pair_al_t)
+        if self.q0_arch == "poly_grid_geom_attn" and self.q0_geom_attn is not None:
+            ga_out = self.q0_geom_attn(h_pair, g_ctx_u, pair_al_t, p_pad_mask, lp_t, beta_p)
+            return {
+                "z_bind": ga_out["z_bind"],
+                "beta": beta_p,
+                "pos_w": ga_out["pos_w"],
+                "geom": ga_out["geom"],
+            }
+
+        assert (
+            self.pos_energy_head is not None
+            and self.allele_pool_q is not None
+            and self.bind_fuse is not None
+        )
         e_pos = self.pos_energy_head(h_pair).squeeze(-1)
         neg_scaled = (-beta_p.unsqueeze(1) * e_pos).masked_fill(p_pad_mask, -1e4)
         pos_w = F.softmax(neg_scaled.float(), dim=1).to(dtype=dt)

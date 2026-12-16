@@ -22,4 +22,6 @@ Live `H100!` `V84_poly_grid_wave10_M` crushed Class I pure-Q0 allele specificity
 
 ## 2. Results & Live Modal App Metadata
 
-- App ID, observed `H100!` VRAM, and full Step-250 / Step-500 `% of Best External Specialist SoTA` table will be filled upon completion.
+- **Modal App ID:** `ap-1D2KBbzRNBTwi4hUd55pqa` (`Call ID: fc-01M9XYMNQWPH41MTXPF1EXNMD4`, commit `8a8d030e`)
+- **Volume Output Path:** `presto-checkpoints:/runplz/39a1b1dd8a5a4ba8a03296314326a51f/summary.json` (committed after every arm!)
+- **Observed GPU & Full Step-250 / Step-500 `% of Best External Specialist SoTA` table:** Pending completion (~15–18 min on `H100!`).

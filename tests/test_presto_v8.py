@@ -1139,6 +1139,7 @@ def test_bounded_assay_modulator_prevents_detector_shortcut_drift() -> None:
     [
         "poly_grid",
         "poly_grid_equiv",
+        "poly_grid_geom_attn",
         "pair_contact",
         "direct_xattn",
         "joint_transformer",
@@ -1305,3 +1306,120 @@ def test_class2_core_bootstrap_nested_sets_crystal_align_and_consistency() -> No
             nested_consistency_weight=0.25,
         )
     assert m_end["loss_core_align"] < m0["loss_core_align"]
+
+
+def test_poly_grid_geom_attn_closed_open_cext_bulge_and_grads() -> None:
+    """Verify groove-parameterized contiguous attention regimes, exact-0 PFRs, and full grads."""
+    torch.manual_seed(23)
+    cfg = PrestoV8Config(
+        d_model=48,
+        n_layers=1,
+        n_heads=4,
+        d_ff=96,
+        dropout=0.0,
+        n_q0_layers=1,
+        n_core_slots=10,
+        n_core_candidates=4,
+        d_ctx=32,
+        q0_arch="poly_grid_geom_attn",
+        readout_mode="split_linear",
+    )
+    model = PrestoV8(cfg)
+    assert model.q0_geom_attn is not None
+    assert model.pos_energy_head is None
+    assert model.allele_pool_q is None
+    assert model.bind_fuse is None
+
+    a2 = _mhc_a2()
+    dr1 = _mhc_dr1()
+    # Mixed lengths spanning 5..42mers in a single batch (zero hardcoded 9-mers!)
+    peps = [
+        ("NLVPM", a2),
+        ("NLVPMVAT", a2),
+        ("NLVPMVATV", a2),
+        ("NLVPMVATVKLG", a2),  # 12-mer (can bulge or C-extend)
+        ("AAAPKYVKQNTLKLATGGG", dr1),  # 19-mer Class II
+        ("AAAAAPKYVKQNTLKLATGGGGGGGGGGPKYVKQNTLKLATG", dr1),  # 42-mer Class II
+    ]
+    rows = [
+        Observation(
+            observation_id=f"g{i}",
+            source="iedb",
+            endpoint="ic50",
+            peptide=p,
+            mhc=(m,),
+            value=100.0,
+            unit="nM",
+            qualifier="=",
+        )
+        for i, (p, m) in enumerate(peps)
+    ]
+
+    # 1. Verify exact geometry regimes via groove_geom_mlp bias overrides (no class labels!)
+    geom_lin = model.q0_geom_attn.groove_geom_mlp[-1]
+    assert isinstance(geom_lin, torch.nn.Linear)
+    saved_w = geom_lin.weight.detach().clone()
+    saved_b = geom_lin.bias.detach().clone()
+    model.eval()
+    try:
+        # Regime A: Closed ends (kappa_n, kappa_c >> 0) on 12-mer -> pins [0, 11], bulges, PFR==0
+        with torch.no_grad():
+            geom_lin.weight.zero_()
+            geom_lin.bias.copy_(torch.tensor([8.0, 8.0, 0.0, -1.5, -1.5, 0.0, 0.0]))
+        out_closed = model.forward_batch([rows[3]], compute_receptors=False)
+        g_cl = out_closed["q0"]["geom"]
+        assert float(g_cl["eff_t0"][0].item()) < 0.05
+        assert float(g_cl["eff_t1"][0].item()) > 10.95
+        assert float(g_cl["bulge_excess"][0].item()) > 2.5
+        assert float(g_cl["z_n_pfr_norm"][0].item()) == 0.0
+        assert float(g_cl["z_c_pfr_norm"][0].item()) == 0.0
+
+        # Regime B: C-extending (kappa_n >> 0, kappa_c << 0) on 12-mer -> N-PFR==0, C-PFR>0!
+        with torch.no_grad():
+            geom_lin.bias.copy_(torch.tensor([8.0, -8.0, 0.0, -1.5, -1.5, 0.0, 0.0]))
+        out_cext = model.forward_batch([rows[3]], compute_receptors=False)
+        g_ce = out_cext["q0"]["geom"]
+        assert float(g_ce["eff_t0"][0].item()) < 0.05
+        assert float(g_ce["z_n_pfr_norm"][0].item()) == 0.0
+        assert float(g_ce["c_pfr_mass"][0].item()) > 1.0
+        assert float(g_ce["z_c_pfr_norm"][0].item()) > 0.0
+
+        # Regime C: Open ends (kappa_n, kappa_c << 0) on 19-mer -> localized core + N/C-PFRs!
+        with torch.no_grad():
+            geom_lin.bias.copy_(torch.tensor([-8.0, -8.0, 0.0, -1.5, -1.5, 0.0, 0.0]))
+        out_open = model.forward_batch([rows[4]], compute_receptors=False)
+        g_op = out_open["q0"]["geom"]
+        span_op = float((g_op["eff_t1"][0] - g_op["eff_t0"][0]).item())
+        assert 6.0 <= span_op <= 10.5, f"Expected localized ~8-step core span, got {span_op}"
+        assert float(g_op["n_pfr_mass"][0].item()) + float(g_op["c_pfr_mass"][0].item()) > 5.0
+    finally:
+        with torch.no_grad():
+            geom_lin.weight.copy_(saved_w)
+            geom_lin.bias.copy_(saved_b)
+
+    # 2. Mixed 5..42mer batch + crystal boundary alignment + zero dead params in q0_geom_attn!
+    crys = Observation(
+        observation_id="pdb:1DLH",
+        source="rcsb_crystal_registers_v41",
+        endpoint="qualitative_binding",
+        peptide="AAAPKYVKQNTLKLATGGG",
+        mhc=(dr1,),
+        value=1.0,
+        unit="binary",
+        qualifier="=",
+        provenance={"crystal_register": {"core_start": 5, "core_9mer": "YVKQNTLKL"}},
+    )
+    model.train()
+    opt = torch.optim.AdamW(model.parameters(), lr=2e-3)
+    m0 = train_step_v8(model, opt, [*rows, crys], core_align_weight=0.5)
+    assert math.isfinite(m0["loss_total"])
+    assert m0["loss_core_align"] > 0.0
+    assert m0["grad_binding"] > 0.0
+    # Verify every parameter in q0_geom_attn received non-None gradients on backward!
+    out_b = model.forward_batch([*rows, crys], compute_receptors=False)
+    loss = out_b["primary_mu"].pow(2).mean()
+    opt.zero_grad(set_to_none=True)
+    loss.backward()
+    for name, p in model.q0_geom_attn.named_parameters():
+        assert p.grad is not None, f"Dead parameter in q0_geom_attn: {name}"
+        assert torch.isfinite(p.grad).all(), f"Non-finite grad in q0_geom_attn: {name}"

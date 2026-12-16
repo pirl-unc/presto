@@ -134,6 +134,7 @@ def run_class2_ablation(
     warmup_steps: int = 50,
     seed: int = 42,
     max_elut_cls2: int = 200000,
+    arm_filter: str = "",
 ) -> dict[str, Any]:
     import numpy as np
     import pyarrow.parquet as pq
@@ -451,6 +452,136 @@ def run_class2_ablation(
         hl74 = (len(hl_1_flu) * hl_f + len(hl_1_rad) * hl_r) / (len(hl_1_flu) + len(hl_1_rad))
         pb1 = _part_b("I")
         pb2 = _part_b("II")
+        geom_audit: dict[str, Any] = {}
+        if getattr(model, "q0_geom_attn", None) is not None:
+            cls1_als = [al for al in part_b["class_I_alleles"] if al in allele_mhc_map]
+            cls2_als = [al for al in part_b["class_II_alleles"] if al in allele_mhc_map]
+            probe_rows: list[Observation] = []
+            probe_meta: list[tuple[str, str, str]] = []
+            for al in cls1_als:
+                m_obj = allele_mhc_map[al]
+                for tag, pep in (("I_9mer", "NLVPMVATV"), ("I_12mer", "NLVPMVATVKLG")):
+                    probe_rows.append(
+                        Observation(
+                            observation_id=f"ga:{al}:{tag}",
+                            source="geom_audit",
+                            endpoint="ic50",
+                            peptide=pep,
+                            mhc=(m_obj,),
+                        )
+                    )
+                    probe_meta.append((al, "I", tag))
+            for al in cls2_als:
+                m_obj = allele_mhc_map[al]
+                for tag, pep in (
+                    ("II_15mer", "AAAPKYVKQNTLKLA"),
+                    ("II_20mer", "AAAAAPKYVKQNTLKLAGGG"),
+                ):
+                    probe_rows.append(
+                        Observation(
+                            observation_id=f"ga:{al}:{tag}",
+                            source="geom_audit",
+                            endpoint="ic50",
+                            peptide=pep,
+                            mhc=(m_obj,),
+                        )
+                    )
+                    probe_meta.append((al, "II", tag))
+            if probe_rows:
+                with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=True):
+                    gb = model.forward_batch(probe_rows, compute_receptors=False)
+                gd = (gb.get("q0") or {}).get("geom") or {}
+                if gd:
+                    eff_t0 = gd["eff_t0"].float().cpu().tolist()
+                    eff_t1 = gd["eff_t1"].float().cpu().tolist()
+                    n_pfr = gd["n_pfr_mass"].float().cpu().tolist()
+                    c_pfr = gd["c_pfr_mass"].float().cpu().tolist()
+                    b_exc = gd["bulge_excess"].float().cpu().tolist()
+                    kn_u = gd["kappa_n_u"].float().cpu().tolist()
+                    kc_u = gd["kappa_c_u"].float().cpu().tolist()
+                    w0_u = gd["w0_u"].float().cpu().tolist()
+                    gs_u = gd["gamma_short_u"].float().cpu().tolist()
+                    gl_u = gd["gamma_long_u"].float().cpu().tolist()
+                    bc_u = gd["bulge_center_u"].float().cpu().tolist()
+                    bf_u = gd["bulge_flex_u"].float().cpu().tolist()
+                    n_c1 = len(cls1_als)
+                    geom_audit = {
+                        "clsI_mean_kappa_n": round(float(np.mean(kn_u[:n_c1])), 3),
+                        "clsI_mean_kappa_c": round(float(np.mean(kc_u[:n_c1])), 3),
+                        "clsI_mean_w0": round(float(np.mean(w0_u[:n_c1])), 3),
+                        "clsI_mean_gamma_short": round(float(np.mean(gs_u[:n_c1])), 3),
+                        "clsI_mean_gamma_long": round(float(np.mean(gl_u[:n_c1])), 3),
+                        "clsI_mean_bulge_flex": round(float(np.mean(bf_u[:n_c1])), 3),
+                        "clsII_mean_kappa_n": round(float(np.mean(kn_u[n_c1:])), 3),
+                        "clsII_mean_kappa_c": round(float(np.mean(kc_u[n_c1:])), 3),
+                        "clsII_mean_w0": round(float(np.mean(w0_u[n_c1:])), 3),
+                        "clsII_mean_gamma_short": round(float(np.mean(gs_u[n_c1:])), 3),
+                        "clsII_mean_gamma_long": round(float(np.mean(gl_u[n_c1:])), 3),
+                        "clsII_mean_bulge_flex": round(float(np.mean(bf_u[n_c1:])), 3),
+                        "by_probe_tag": {
+                            tag: {
+                                "span": round(
+                                    float(
+                                        np.mean(
+                                            [
+                                                eff_t1[i] - eff_t0[i]
+                                                for i, (_, _, t) in enumerate(probe_meta)
+                                                if t == tag
+                                            ]
+                                        )
+                                    ),
+                                    3,
+                                ),
+                                "n_pfr": round(
+                                    float(
+                                        np.mean(
+                                            [
+                                                n_pfr[i]
+                                                for i, (_, _, t) in enumerate(probe_meta)
+                                                if t == tag
+                                            ]
+                                        )
+                                    ),
+                                    3,
+                                ),
+                                "c_pfr": round(
+                                    float(
+                                        np.mean(
+                                            [
+                                                c_pfr[i]
+                                                for i, (_, _, t) in enumerate(probe_meta)
+                                                if t == tag
+                                            ]
+                                        )
+                                    ),
+                                    3,
+                                ),
+                                "bulge_excess": round(
+                                    float(
+                                        np.mean(
+                                            [
+                                                b_exc[i]
+                                                for i, (_, _, t) in enumerate(probe_meta)
+                                                if t == tag
+                                            ]
+                                        )
+                                    ),
+                                    3,
+                                ),
+                            }
+                            for tag in ("I_9mer", "I_12mer", "II_15mer", "II_20mer")
+                        },
+                        "per_allele": {
+                            al: {
+                                "kappa_n": round(kn_u[ai], 3),
+                                "kappa_c": round(kc_u[ai], 3),
+                                "w0": round(w0_u[ai], 3),
+                                "gamma_long": round(gl_u[ai], 3),
+                                "bulge_center": round(bc_u[ai], 3),
+                            }
+                            for ai, al in enumerate(cls1_als + cls2_als)
+                        },
+                    }
         return {
             "ic50_ii_sp": round(ic2_sp, 4),
             "ic50_ii_pct": round(100.0 * ic2_sp / _SOTA["ic50_ii"], 1),
@@ -467,6 +598,7 @@ def run_class2_ablation(
             "hl74_sp": round(hl74, 4),
             "hl74_pct_bigmhc": round(100.0 * hl74 / _SOTA["hl74_bigmhc"], 1),
             "hl74_pct_nmpstab": round(100.0 * hl74 / _SOTA["hl74_nmpstab"], 1),
+            "geom_audit": geom_audit,
         }
 
     def _build_batches(
@@ -552,15 +684,22 @@ def run_class2_ablation(
             out_b.append((rows, as_grps, sis))
         return out_b
 
-    arms = [
+    all_arms = [
         ("A_poly_grid_base", "poly_grid", False, False, False),
         ("B_equiv_reg_conv", "poly_grid_equiv", False, False, False),
         ("C_equiv_short_curr", "poly_grid_equiv", True, False, False),
         ("D_equiv_nested_sets", "poly_grid_equiv", False, True, False),
         ("E_equiv_pdb_crystals", "poly_grid_equiv", False, False, True),
         ("F_all_three_combined", "poly_grid_equiv", True, True, True),
+        ("G_geom_attn_base", "poly_grid_geom_attn", False, False, False),
+        ("H_geom_attn_bootstrap", "poly_grid_geom_attn", True, True, True),
         ("REF_v6_pocket", "v6_ref", False, False, False),
     ]
+    if arm_filter.strip():
+        wanted = {x.strip() for x in arm_filter.split(",") if x.strip()}
+        arms = [a for a in all_arms if a[0] in wanted]
+    else:
+        arms = [a for a in all_arms if a[0] not in ("G_geom_attn_base", "H_geom_attn_bootstrap")]
 
     summary: dict[str, Any] = {
         "hardware": {
@@ -684,6 +823,20 @@ def run_class2_ablation(
                     f"HL74={ev['hl74_sp']:.3f} ({ev['hl74_pct_nmpstab']:4.1f}% NMPstab)",
                     flush=True,
                 )
+                if ev.get("geom_audit"):
+                    ga = ev["geom_audit"]
+                    pt = ga.get("by_probe_tag") or {}
+                    print(
+                        f"    [geom_audit] ClsI(kN={ga['clsI_mean_kappa_n']:.2f}, "
+                        f"kC={ga['clsI_mean_kappa_c']:.2f}, w0={ga['clsI_mean_w0']:.2f}, "
+                        f"12m_bulge={pt.get('I_12mer', {}).get('bulge_excess', 0):.2f}) | "
+                        f"ClsII(kN={ga['clsII_mean_kappa_n']:.2f}, "
+                        f"kC={ga['clsII_mean_kappa_c']:.2f}, w0={ga['clsII_mean_w0']:.2f}, "
+                        f"20m_span={pt.get('II_20mer', {}).get('span', 0):.2f}, "
+                        f"20m_pfr={pt.get('II_20mer', {}).get('n_pfr', 0):.2f}/"
+                        f"{pt.get('II_20mer', {}).get('c_pfr', 0):.2f})",
+                        flush=True,
+                    )
 
         summary["arms"][name] = {
             "params": n_params,
@@ -714,6 +867,7 @@ def main(
     warmup_steps: int = 50,
     seed: int = 42,
     max_elut_cls2: int = 200000,
+    arm_filter: str = "",
 ) -> None:
     res = run_class2_ablation.remote(
         steps=steps,
@@ -726,5 +880,6 @@ def main(
         warmup_steps=warmup_steps,
         seed=seed,
         max_elut_cls2=max_elut_cls2,
+        arm_filter=arm_filter,
     )
     print(json.dumps(res, indent=2))

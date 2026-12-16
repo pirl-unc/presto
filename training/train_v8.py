@@ -1038,6 +1038,9 @@ def _compute_v8_chunk(
     # 11. Optional experimental core-alignment supervision (PDB crystal cores & nested-set overlaps)
     if core_align_weight > 0.0 and plan.core_align_n > 0 and b.get("q0") is not None:
         pos_w_all: torch.Tensor | None = b["q0"].get("pos_w")
+        geom_d: dict[str, Any] | None = b["q0"].get("geom")
+        eff_t0_all: torch.Tensor | None = geom_d.get("eff_t0") if isinstance(geom_d, dict) else None
+        eff_t1_all: torch.Tensor | None = geom_d.get("eff_t1") if isinstance(geom_d, dict) else None
         cand_pair_ids: Sequence[int] = b["cand_pair_ids"]
         if pos_w_all is not None:
             ca_terms: list[torch.Tensor] = []
@@ -1058,6 +1061,13 @@ def _compute_v8_chunk(
                     m0 = max(s0, mid - 1)
                     m1 = min(s1, mid + 2)
                     term = term + 0.5 * (-torch.log(pw[m0:m1].sum().clamp_min(1e-5)))
+                    if eff_t0_all is not None and eff_t1_all is not None:
+                        t0_tgt = torch.tensor(float(s0), device=dev, dtype=eff_t0_all.dtype)
+                        t1_tgt = torch.tensor(float(s1 - 1), device=dev, dtype=eff_t1_all.dtype)
+                        term = term + 0.25 * (
+                            F.smooth_l1_loss(eff_t0_all[pi], t0_tgt)
+                            + F.smooth_l1_loss(eff_t1_all[pi], t1_tgt)
+                        )
                 ca_terms.append(term.to(dtype=dt))
             if ca_terms:
                 ca_loss = torch.stack(ca_terms).sum() / float(plan.core_align_n)

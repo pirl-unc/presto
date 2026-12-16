@@ -9,7 +9,7 @@ export MODAL_IMAGE_BUILDER_VERSION=2025.06
 
 PRESTO_GPU="${GPU}" PRESTO_MODAL_GPU="${GPU}" "${RUNPLZ}" modal --detach \
   scripts/runplz_v84_class2_ablation.py \
-  --outputs-dir modal_runs/2026-12-15_v84_class2_core_speedup_7arm_h100 \
+  --outputs-dir modal_runs/2026-12-15_v84_class2_core_speedup_7arm_v2_h100 \
   --steps 500 \
   --eval-every 250 \
   --d-model 192 \
