@@ -37,6 +37,7 @@ KONFIXED_VOL_DIR = "2026-12-07_hitlist281-konfixed-binding"
 QUANT_APC_V2_VOL_DIR = "2026-12-10_hitlist2109-quant-and-mech"
 WAVE9B_VOL_DIR = "2026-12-12_wave9b-q1-cleavage-and-species"
 WAVE10_VOL_DIR = "2026-12-13_wave10-holistic-hitlist"
+WAVE11_VOL_DIR = "2026-12-16_wave11-dia-dda-intensity"
 VAL_PARQUET_VOL_DIR = "2026-12-10_canonical-val-parquet"
 PPV_EXP_NAME = "2026-12-02_1010_antigravity_v44-ppv-percentile-rank-ms-benchmark"
 
@@ -957,6 +958,12 @@ def run_presto_v6(
     pocket_lr_mult: float = 2.5,
     pocket_weight_decay: float = 0.0,
     use_wave10_shards: bool = False,
+    use_wave11_shards: bool = False,
+    progressive_curriculum: bool = False,
+    stage1b_mhc_weight: float = 0.0,
+    coreceptor_swap_weight: float = 0.08,
+    tcr_infonce_weight: float = 0.15,
+    use_fp16_amp: bool = True,
     unified_famo: bool = False,
     parent_length_fraction: float = 0.55,
     hard_pool_size: int = 24,
@@ -1005,7 +1012,11 @@ def run_presto_v6(
         is_unit_suspect_stability_row,
         train_step_v6,
     )
-    from presto.training.train_v8 import build_v8_param_groups, train_step_v8
+    from presto.training.train_v8 import (
+        build_v8_param_groups,
+        resolve_v8_progressive_stage,
+        train_step_v8,
+    )
 
     if resume_from and warm_start_from:
         raise ValueError("Pass at most one of resume_from (full continuation) or warm_start_from")
@@ -1055,6 +1066,12 @@ def run_presto_v6(
         extra_id_cfg["pocket_weight_decay"] = float(pocket_weight_decay)
     if bool(use_wave10_shards):
         extra_id_cfg["use_wave10_shards"] = True
+    if bool(use_wave11_shards):
+        extra_id_cfg["use_wave11_shards"] = True
+    if bool(progressive_curriculum):
+        extra_id_cfg["progressive_curriculum"] = True
+        if float(stage1b_mhc_weight) > 0.0:
+            extra_id_cfg["stage1b_mhc_w"] = float(stage1b_mhc_weight)
     if bool(unified_famo):
         extra_id_cfg["unified_famo"] = True
     is_v8 = str(arch_variant).startswith("v8_")
@@ -1199,6 +1216,13 @@ def run_presto_v6(
                 ("w10_ms1", f"{WAVE10_VOL_DIR}/wave10_q4_ms1_detect.parquet", None),
                 ("w10_nk", f"{WAVE10_VOL_DIR}/wave10_q5_nk_receptors.parquet", None),
                 ("w10_qabund", f"{WAVE10_VOL_DIR}/wave10_q3_quant_abundance.parquet", None),
+            ]
+        )
+    if use_wave11_shards:
+        stage_jobs.extend(
+            [
+                ("w11_obs", f"{WAVE11_VOL_DIR}/wave11_dia_dda_observations.parquet", None),
+                ("w11_diadda", f"{WAVE11_VOL_DIR}/wave11_paired_dia_vs_dda.parquet", None),
             ]
         )
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -1432,67 +1456,67 @@ def run_presto_v6(
     w10_nk_val: list[Observation] = []
     w10_qabund_buckets: list[list[Observation]] = []
     w10_qabund_val: list[Observation] = []
+
+    def _split_obs_parquet(
+        key: str, max_tr: int | None = None, max_val: int | None = None
+    ) -> tuple[list[Observation], list[Observation]]:
+        # Stream row-groups & discard raw list immediately so large shards never peak RAM!
+        pf_w = pq.ParquetFile(paths[key])
+        meta_w = {**(pf_w.metadata.metadata or {}), **(pf_w.schema_arrow.metadata or {})}
+        mhc_w = (
+            json.loads(meta_w[PARQUET_MHC_CATALOG_KEY])["mhc"]
+            if PARQUET_MHC_CATALOG_KEY in meta_w
+            else None
+        )
+        tr_r: list[Observation] = []
+        va_r: list[Observation] = []
+        seen_tr = 0
+        seen_va = 0
+        for rg_i in range(pf_w.num_row_groups):
+            tbl = pf_w.read_row_group(rg_i, columns=["row_json"])
+            for raw_j in tbl.column("row_json").to_pylist():
+                obs = Observation.from_dict(_inflate_parquet_row(_loads_json(raw_j), mhc_w))
+                if len(obs.peptide) < 5:
+                    continue
+                if obs.split == "train":
+                    seen_tr += 1
+                    if max_tr is None or len(tr_r) < max_tr:
+                        tr_r.append(
+                            replace(obs, mhc=tuple(_enrich_mhc_4d(m) for m in obs.mhc))
+                            if obs.mhc
+                            else obs
+                        )
+                    else:
+                        j_r = rng.randrange(seen_tr)
+                        if j_r < max_tr:
+                            tr_r[j_r] = (
+                                replace(obs, mhc=tuple(_enrich_mhc_4d(m) for m in obs.mhc))
+                                if obs.mhc
+                                else obs
+                            )
+                elif obs.split == "validation":
+                    seen_va += 1
+                    if max_val is None or len(va_r) < max_val:
+                        va_r.append(
+                            replace(obs, mhc=tuple(_enrich_mhc_4d(m) for m in obs.mhc))
+                            if obs.mhc
+                            else obs
+                        )
+                    else:
+                        j_v = rng.randrange(seen_va)
+                        if j_v < max_val:
+                            va_r[j_v] = (
+                                replace(obs, mhc=tuple(_enrich_mhc_4d(m) for m in obs.mhc))
+                                if obs.mhc
+                                else obs
+                            )
+        gc.collect()
+        return tr_r, va_r
+
     if use_wave10_shards:
-
-        def _split_w10(
-            key: str, max_tr: int | None = None, max_val: int | None = None
-        ) -> tuple[list[Observation], list[Observation]]:
-            # Stream row-groups & discard raw list immediately so 778k yeast rows never peak RAM!
-            pf_w = pq.ParquetFile(paths[key])
-            meta_w = {**(pf_w.metadata.metadata or {}), **(pf_w.schema_arrow.metadata or {})}
-            mhc_w = (
-                json.loads(meta_w[PARQUET_MHC_CATALOG_KEY])["mhc"]
-                if PARQUET_MHC_CATALOG_KEY in meta_w
-                else None
-            )
-            tr_r: list[Observation] = []
-            va_r: list[Observation] = []
-            seen_tr = 0
-            seen_va = 0
-            for rg_i in range(pf_w.num_row_groups):
-                tbl = pf_w.read_row_group(rg_i, columns=["row_json"])
-                for raw_j in tbl.column("row_json").to_pylist():
-                    obs = Observation.from_dict(_inflate_parquet_row(_loads_json(raw_j), mhc_w))
-                    if len(obs.peptide) < 5:
-                        continue
-                    if obs.split == "train":
-                        seen_tr += 1
-                        if max_tr is None or len(tr_r) < max_tr:
-                            tr_r.append(
-                                replace(obs, mhc=tuple(_enrich_mhc_4d(m) for m in obs.mhc))
-                                if obs.mhc
-                                else obs
-                            )
-                        else:
-                            j_r = rng.randrange(seen_tr)
-                            if j_r < max_tr:
-                                tr_r[j_r] = (
-                                    replace(obs, mhc=tuple(_enrich_mhc_4d(m) for m in obs.mhc))
-                                    if obs.mhc
-                                    else obs
-                                )
-                    elif obs.split == "validation":
-                        seen_va += 1
-                        if max_val is None or len(va_r) < max_val:
-                            va_r.append(
-                                replace(obs, mhc=tuple(_enrich_mhc_4d(m) for m in obs.mhc))
-                                if obs.mhc
-                                else obs
-                            )
-                        else:
-                            j_v = rng.randrange(seen_va)
-                            if j_v < max_val:
-                                va_r[j_v] = (
-                                    replace(obs, mhc=tuple(_enrich_mhc_4d(m) for m in obs.mhc))
-                                    if obs.mhc
-                                    else obs
-                                )
-            gc.collect()
-            return tr_r, va_r
-
         w10_y_cap = 100_000 if tight_ram else (200_000 if not high_ram else None)
         w10_yv_cap = 12_000 if tight_ram else None
-        y_tr, w10_yeast_val = _split_w10("w10_yeast", max_tr=w10_y_cap, max_val=w10_yv_cap)
+        y_tr, w10_yeast_val = _split_obs_parquet("w10_yeast", max_tr=w10_y_cap, max_val=w10_yv_cap)
         w10_yeast_buckets = _group_buckets(
             y_tr,
             lambda r: (
@@ -1501,12 +1525,12 @@ def run_presto_v6(
                 r.qualifier,
             ),
         )
-        m_tr, w10_ms1_val = _split_w10("w10_ms1")
+        m_tr, w10_ms1_val = _split_obs_parquet("w10_ms1")
         w10_ms1_pos = [r for r in m_tr if r.value is not None and float(r.value) >= 0.5]
         w10_ms1_neg = [r for r in m_tr if r.value is not None and float(r.value) < 0.5]
-        nk_tr, w10_nk_val = _split_w10("w10_nk")
+        nk_tr, w10_nk_val = _split_obs_parquet("w10_nk")
         w10_nk_buckets = _group_buckets(nk_tr, lambda r: (r.source, r.endpoint))
-        qa_tr, w10_qabund_val = _split_w10("w10_qabund")
+        qa_tr, w10_qabund_val = _split_obs_parquet("w10_qabund")
         w10_qabund_buckets = _group_buckets(qa_tr, lambda r: (r.source, r.endpoint))
         print(
             f"[v6] Wave 10 holistic pools loaded: "
@@ -1514,6 +1538,44 @@ def run_presto_v6(
             f"ms1_pos/neg={len(w10_ms1_pos):,}/{len(w10_ms1_neg):,} (val={len(w10_ms1_val):,}) "
             f"nk={len(nk_tr):,}/{len(w10_nk_val):,} "
             f"qabund={len(qa_tr):,}/{len(w10_qabund_val):,}",
+            flush=True,
+        )
+
+    w11_run_buckets: list[list[Observation]] = []
+    w11_val_obs: list[Observation] = []
+    w11_diadda_train: list[tuple[str, float]] = []
+    w11_diadda_val: list[tuple[str, float]] = []
+    if use_wave11_shards:
+        w11_tr_cap = 120_000 if tight_ram else (250_000 if not high_ram else None)
+        w11_va_cap = 12_000 if tight_ram else 24_000
+        w11_tr, w11_val_obs = _split_obs_parquet("w11_obs", max_tr=w11_tr_cap, max_val=w11_va_cap)
+        # Keep whole run_groups with >=4 peptides so within-run Pearson/rank/LoD stays intact!
+        w11_by_run = _group_buckets(
+            w11_tr,
+            lambda r: (r.source, str((r.provenance or {}).get("run_group_id") or r.source)),
+        )
+        w11_run_buckets = [b for b in w11_by_run if len(b) >= 4]
+        dd_tbl = pq.read_table(paths["w11_diadda"], columns=["peptide", "delta_centered", "split"])
+        dd_by_tr: dict[str, list[float]] = {}
+        dd_by_va: dict[str, list[float]] = {}
+        for pep_d, del_d, sp_d in zip(
+            dd_tbl.column("peptide").to_pylist(),
+            dd_tbl.column("delta_centered").to_pylist(),
+            dd_tbl.column("split").to_pylist(),
+            strict=True,
+        ):
+            if pep_d is None or del_d is None or not math.isfinite(float(del_d)):
+                continue
+            if sp_d == "train":
+                dd_by_tr.setdefault(str(pep_d), []).append(float(del_d))
+            elif sp_d == "validation":
+                dd_by_va.setdefault(str(pep_d), []).append(float(del_d))
+        w11_diadda_train = [(p, float(np.median(vs))) for p, vs in sorted(dd_by_tr.items()) if vs]
+        w11_diadda_val = [(p, float(np.median(vs))) for p, vs in sorted(dd_by_va.items()) if vs]
+        print(
+            f"[v6] Wave 11 DIA/DDA pools loaded: "
+            f"run_obs={len(w11_tr):,}/{len(w11_val_obs):,} ({len(w11_run_buckets)} runs>=4) "
+            f"paired_dia_vs_dda={len(w11_diadda_train):,}/{len(w11_diadda_val):,}",
             flush=True,
         )
 
@@ -1877,10 +1939,78 @@ def run_presto_v6(
     )
 
     can_bf16 = bool(torch.cuda.is_available() and torch.cuda.is_bf16_supported())
-    width_scale = (256.0 / float(max(128, model_cfg.d_model))) ** 1.5
-    base_cap = (
-        2048 if vram_gb >= 70.0 else (768 if vram_gb >= 35.0 else (512 if vram_gb >= 20.0 else 256))
+    use_fp16_cuda = bool(use_fp16_amp and is_v8 and torch.cuda.is_available() and not can_bf16)
+    grad_scaler = torch.amp.GradScaler("cuda") if use_fp16_cuda else None
+    amp_mode_str = "bf16" if can_bf16 else ("fp16+GradScaler" if use_fp16_cuda else "fp32")
+    print(
+        f"[v6] AMP precision={amp_mode_str} progressive_curriculum={bool(progressive_curriculum)} "
+        f"wave11={bool(use_wave11_shards)} stage1b_mhc_w={float(stage1b_mhc_weight):.3f}",
+        flush=True,
     )
+    # Build unique 4-domain MHC catalog for optional Stage 1B aux pretraining
+    mhc_catalog: list[MHCInput] = []
+    if progressive_curriculum and float(stage1b_mhc_weight) > 0.0:
+        seen_m_cat: dict[tuple[str, str], MHCInput] = {}
+        for pool_src in (aff_quant_i, aff_quant_ii, elut_i[:20_000], elut_ii[:20_000]):
+            for r_m in pool_src:
+                if r_m.mhc:
+                    m0 = r_m.mhc[0]
+                    k0 = (m0.groove1, m0.groove2)
+                    if k0 not in seen_m_cat:
+                        seen_m_cat[k0] = m0
+        mhc_catalog = list(seen_m_cat.values())
+
+    # Separate population T-cell rows vs paired-TCR rows for Stage 4 vs Stage 5
+    tc_i_pop_buckets = (
+        _group_buckets(
+            [r for r in tcell_i if not r.tcr_a and not r.tcr_b],
+            lambda r: (
+                r.tcell_track.family if r.tcell_track is not None else "soluble_factor_release"
+            ),
+        )
+        or tc_i_buckets
+    )
+    tc_ii_pop_buckets = (
+        _group_buckets(
+            [r for r in tcell_ii if not r.tcr_a and not r.tcr_b],
+            lambda r: (
+                r.tcell_track.family if r.tcell_track is not None else "soluble_factor_release"
+            ),
+        )
+        or tc_ii_buckets
+    )
+    tc_paired_rows = [r for r in (tcell_i + tcell_ii) if r.tcr_a or r.tcr_b]
+
+    def _sample_wave11_runs(n_runs: int = 2, max_per_run: int = 16) -> list[Observation]:
+        if not w11_run_buckets:
+            return []
+        chosen = rng.sample(w11_run_buckets, min(n_runs, len(w11_run_buckets)))
+        out_r: list[Observation] = []
+        for rb in chosen:
+            if len(rb) <= max_per_run:
+                out_r.extend(rb)
+            else:
+                # Preserve both observed and below-LoD rows inside the same run
+                obs_r = [x for x in rb if x.qualifier == "="]
+                lod_r = [x for x in rb if x.qualifier != "="]
+                if obs_r and lod_r:
+                    n_lod = min(len(lod_r), max(2, max_per_run // 4))
+                    n_obs = min(len(obs_r), max_per_run - n_lod)
+                    out_r.extend(rng.sample(obs_r, n_obs))
+                    out_r.extend(rng.sample(lod_r, n_lod))
+                else:
+                    out_r.extend(rng.sample(rb, max_per_run))
+        return out_r
+
+    width_scale = (256.0 / float(max(128, model_cfg.d_model))) ** 1.5
+    if vram_gb >= 70.0:
+        base_cap = 2048
+    elif vram_gb >= 35.0:
+        base_cap = 768
+    elif vram_gb >= 20.0:
+        base_cap = 512
+    else:
+        base_cap = 384 if use_fp16_cuda else 256
     init_cap = max(64, int(round(base_cap * width_scale / 32.0)) * 32)
     micro_ctrl = AdaptiveMicrobatchController(init_cap, min_cap=64, max_cap=8192)
     micro_cap = micro_ctrl.micro_cap
@@ -1894,128 +2024,246 @@ def run_presto_v6(
                 fh.write(json.dumps(prev_rec) + "\n")
 
     t_train = time.monotonic()
+    last_stage_id = -1
     for step in range(start_step + 1, steps + 1):
+        stg = (
+            resolve_v8_progressive_stage(step, steps, stage1b_mhc_weight=float(stage1b_mhc_weight))
+            if (is_v8 and progressive_curriculum)
+            else {
+                "stage_id": 0,
+                "stage_name": "joint",
+                "q14_lr_scale": 1.0,
+                "mhc_pretrain_weight": 0.0,
+                "dia_dda_weight": 0.10 if use_wave11_shards else 0.0,
+                "enable_q0": True,
+                "enable_elution": True,
+                "enable_wave11_intensity": bool(use_wave11_shards),
+                "enable_tcell": True,
+                "enable_tcr": True,
+                "elution_stage_start": 1,
+            }
+        )
+        if stg["stage_id"] != last_stage_id and progressive_curriculum:
+            last_stage_id = int(stg["stage_id"])
+            print(
+                f"[v6] >>> Progressive Stage {stg['stage_id']}: {stg['stage_name']} "
+                f"(step={step}/{steps}, q14_lr_scale={stg['q14_lr_scale']}, "
+                f"q0={stg['enable_q0']}, elut={stg['enable_elution']}, "
+                f"tc={stg['enable_tcell']}, tcr={stg['enable_tcr']})",
+                flush=True,
+            )
+
         if step <= warmup_steps:
             cur_lr = lr * float(step) / float(max(1, warmup_steps))
         else:
             prog = float(step - warmup_steps) / float(max(1, steps - warmup_steps))
             cur_lr = lr * (0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog)))
         for pg in opt.param_groups:
-            pg["lr"] = cur_lr * float(pg.get("lr_mult", 1.0))
+            tag_scale = float(stg["q14_lr_scale"]) if pg.get("group_tag") == "q14_anchor" else 1.0
+            pg["lr"] = cur_lr * float(pg.get("lr_mult", 1.0)) * tag_scale
 
-        if protected_core_famo:
-            # Core-heavy batch mix: 50% MS elution + 32% affinity + 8% clean stab + 10% TC/proc
-            n_elut_i = max(1, int(round(batch_size * 0.25)))
-            n_elut_ii = max(1, int(round(batch_size * 0.25)))
-            n_aff_qi = max(1, int(round(batch_size * 0.14)))
-            n_aff_li = max(1, int(round(batch_size * 0.02)))
-            n_aff_qii = max(1, int(round(batch_size * 0.16)))
-            n_aff_lii = max(1, int(round(batch_size * 0.02)))
-            n_stab = max(1, int(round(batch_size * 0.08)))
-            n_tc_i = max(1, int(round(batch_size * 0.04)))
-            n_tc_ii = max(1, int(round(batch_size * 0.03)))
-            n_proc = max(1, int(round(batch_size * 0.03))) if q1_proc_train else 0
-        else:
-            n_elut_i = max(1, int(round(batch_size * 0.22)))
-            n_elut_ii = max(1, int(round(batch_size * (0.22 if is_v8 else 0.20))))
-            # Balanced quantitative / qualitative split (boosted Class II quant & clean stab for V8)
-            n_aff_qi = max(1, int(round(batch_size * 0.12)))
-            n_aff_li = max(1, int(round(batch_size * 0.03)))
-            n_aff_qii = max(1, int(round(batch_size * (0.14 if is_v8 else 0.11))))
-            n_aff_lii = max(1, int(round(batch_size * 0.03)))
-            n_stab = max(1, int(round(batch_size * (0.10 if is_v8 else 0.08))))
-            n_tc_i = max(1, int(round(batch_size * 0.07)))
-            n_tc_ii = max(1, int(round(batch_size * 0.07)))
-            proc_frac = 0.06 if len(q1_buckets) >= 5 else 0.04
-            n_proc = max(1, int(round(batch_size * proc_frac))) if q1_proc_train else 0
-        n_bulk = max(
-            1,
-            batch_size
-            - n_elut_i
-            - n_elut_ii
-            - n_aff_qi
-            - n_aff_li
-            - n_aff_qii
-            - n_aff_lii
-            - n_stab
-            - n_tc_i
-            - n_tc_ii
-            - n_proc,
-        )
-        elut_ii_batch = (
-            sample_class2_curriculum(
-                elut_ii_short,
-                elut_ii_long,
-                min(n_elut_ii, len(elut_ii)),
-                rng,
-                step=step,
-                warmup_steps=max(1, int(0.40 * steps)),
-                start_short_frac=0.65,
+        elut_step = max(1, step - int(stg["elution_stage_start"]) + 1)
+        elut_total = max(1, steps - int(stg["elution_stage_start"]) + 1)
+
+        if progressive_curriculum and not stg["enable_q0"]:
+            # Stage 1 (MHC-free identifiability pre-anchor: Q1 cleavage/TAP + Q4 MS1 + bulk)
+            n_proc_s1 = max(32, int(round(batch_size * 0.50)))
+            n_bulk_s1 = max(16, int(round(batch_size * 0.25)))
+            raw_batch = (
+                _sample_stratified(q1_buckets, n_proc_s1) if q1_buckets else []
+            ) + rng.sample(bulk_rows, min(n_bulk_s1, len(bulk_rows)))
+            if use_wave10_shards and w10_ms1_pos and w10_ms1_neg:
+                n_ms_half = max(16, int(round(batch_size * 0.125)))
+                raw_batch.extend(rng.sample(w10_ms1_pos, min(n_ms_half, len(w10_ms1_pos))))
+                raw_batch.extend(rng.sample(w10_ms1_neg, min(n_ms_half, len(w10_ms1_neg))))
+            as_groups = []
+            batch = list(raw_batch)
+            apc_batch = []
+            focal_g = 0.0
+        elif progressive_curriculum and not stg["enable_elution"]:
+            # Stage 2 (Q0 Binding & Stability warmup + gentle Stage 1 replay, zero elution/TC!)
+            n_aq1 = max(1, int(round(batch_size * 0.30)))
+            n_al1 = max(1, int(round(batch_size * 0.05)))
+            n_aq2 = max(1, int(round(batch_size * 0.32)))
+            n_al2 = max(1, int(round(batch_size * 0.05)))
+            n_st2 = max(1, int(round(batch_size * 0.16)))
+            n_pr2 = max(1, int(round(batch_size * 0.06))) if q1_proc_train else 0
+            n_bk2 = max(1, batch_size - n_aq1 - n_al1 - n_aq2 - n_al2 - n_st2 - n_pr2)
+            raw_batch = (
+                rng.sample(aff_quant_i, min(n_aq1, len(aff_quant_i)))
+                + rng.sample(aff_qual_i, min(n_al1, len(aff_qual_i)))
+                + rng.sample(aff_quant_ii, min(n_aq2, len(aff_quant_ii)))
+                + rng.sample(aff_qual_ii, min(n_al2, len(aff_qual_ii)))
+                + _sample_stratified(stab_buckets, n_st2)
+                + (_sample_stratified(q1_buckets, n_pr2) if n_pr2 > 0 else [])
+                + rng.sample(bulk_rows, min(n_bk2, len(bulk_rows)))
             )
-            if (use_class2_short_curriculum and elut_ii_short and elut_ii_long)
-            else rng.sample(elut_ii, min(n_elut_ii, len(elut_ii)))
-        )
-        raw_batch = (
-            rng.sample(elut_i, min(n_elut_i, len(elut_i)))
-            + elut_ii_batch
-            + rng.sample(aff_quant_i, min(n_aff_qi, len(aff_quant_i)))
-            + rng.sample(aff_qual_i, min(n_aff_li, len(aff_qual_i)))
-            + rng.sample(aff_quant_ii, min(n_aff_qii, len(aff_quant_ii)))
-            + rng.sample(aff_qual_ii, min(n_aff_lii, len(aff_qual_ii)))
-            + _sample_stratified(stab_buckets, n_stab)
-            + _sample_stratified(tc_i_buckets, n_tc_i)
-            + _sample_stratified(tc_ii_buckets, n_tc_ii)
-            + (_sample_stratified(q1_buckets, n_proc) if n_proc > 0 else [])
-            + rng.sample(bulk_rows, min(n_bulk, len(bulk_rows)))
-        )
-        if use_wave10_shards:
-            if w10_yeast_buckets:
-                n_yeast = 48 if protected_core_famo else (80 if is_v8 else 48)
-                raw_batch.extend(_sample_stratified(w10_yeast_buckets, n_yeast))
-            if w10_ms1_pos and w10_ms1_neg:
-                raw_batch.extend(rng.sample(w10_ms1_pos, min(16, len(w10_ms1_pos))))
-                raw_batch.extend(rng.sample(w10_ms1_neg, min(16, len(w10_ms1_neg))))
-            if w10_nk_buckets:
-                raw_batch.extend(
-                    _sample_stratified(w10_nk_buckets, 24 if protected_core_famo else 32)
+            if use_wave10_shards:
+                if w10_yeast_buckets:
+                    raw_batch.extend(_sample_stratified(w10_yeast_buckets, 48))
+                if w10_ms1_pos and w10_ms1_neg:
+                    raw_batch.extend(rng.sample(w10_ms1_pos, min(12, len(w10_ms1_pos))))
+                    raw_batch.extend(rng.sample(w10_ms1_neg, min(12, len(w10_ms1_neg))))
+            if crystal_rows:
+                raw_batch.extend(rng.sample(crystal_rows, min(16, len(crystal_rows))))
+            as_anchors = 24 if batch_size >= 512 else 16
+            as_negs = 20 if batch_size >= 512 else 16
+            as_groups = allele_swap_pool.sample_groups(
+                raw_batch, rng, anchors_per_class=as_anchors, negatives_per_anchor=as_negs
+            )
+            synth_aug, _ = synth_layerer.augment_batch(
+                raw_batch, step=step, total_steps=steps, rng=rng
+            )
+            batch = list(raw_batch) + [
+                r for r in synth_aug[len(raw_batch) :] if len(r.peptide) >= 5
+            ]
+            apc_batch = []
+            focal_g = 0.0
+        else:
+            # Joint mode OR Progressive Stages 3 / 4 / 5
+            if protected_core_famo:
+                # Core-heavy batch mix: 50% MS elution + 32% affinity + 8% clean stab + 10% TC/proc
+                n_elut_i = max(1, int(round(batch_size * 0.25)))
+                n_elut_ii = max(1, int(round(batch_size * 0.25)))
+                n_aff_qi = max(1, int(round(batch_size * 0.14)))
+                n_aff_li = max(1, int(round(batch_size * 0.02)))
+                n_aff_qii = max(1, int(round(batch_size * 0.16)))
+                n_aff_lii = max(1, int(round(batch_size * 0.02)))
+                n_stab = max(1, int(round(batch_size * 0.08)))
+                n_tc_i = max(1, int(round(batch_size * 0.04))) if stg["enable_tcell"] else 0
+                n_tc_ii = max(1, int(round(batch_size * 0.03))) if stg["enable_tcell"] else 0
+                n_proc = max(1, int(round(batch_size * 0.03))) if q1_proc_train else 0
+            else:
+                n_elut_i = max(1, int(round(batch_size * 0.22)))
+                n_elut_ii = max(1, int(round(batch_size * (0.22 if is_v8 else 0.20))))
+                # Balanced quant/qual split (boosted Class II quant & clean stab for V8)
+                n_aff_qi = max(1, int(round(batch_size * 0.12)))
+                n_aff_li = max(1, int(round(batch_size * 0.03)))
+                n_aff_qii = max(1, int(round(batch_size * (0.14 if is_v8 else 0.11))))
+                n_aff_lii = max(1, int(round(batch_size * 0.03)))
+                n_stab = max(1, int(round(batch_size * (0.10 if is_v8 else 0.08))))
+                n_tc_i = max(1, int(round(batch_size * 0.07))) if stg["enable_tcell"] else 0
+                n_tc_ii = max(1, int(round(batch_size * 0.07))) if stg["enable_tcell"] else 0
+                proc_frac = 0.06 if len(q1_buckets) >= 5 else 0.04
+                n_proc = max(1, int(round(batch_size * proc_frac))) if q1_proc_train else 0
+            if not stg["enable_tcell"]:
+                # Stage 3: reallocate unused T-cell slots to elution & Class II affinity
+                extra_s3 = max(0, int(round(batch_size * 0.07)))
+                n_elut_i += extra_s3 // 3
+                n_elut_ii += extra_s3 // 3
+                n_aff_qii += extra_s3 - 2 * (extra_s3 // 3)
+            n_bulk = max(
+                1,
+                batch_size
+                - n_elut_i
+                - n_elut_ii
+                - n_aff_qi
+                - n_aff_li
+                - n_aff_qii
+                - n_aff_lii
+                - n_stab
+                - n_tc_i
+                - n_tc_ii
+                - n_proc,
+            )
+            elut_ii_batch = (
+                sample_class2_curriculum(
+                    elut_ii_short,
+                    elut_ii_long,
+                    min(n_elut_ii, len(elut_ii)),
+                    rng,
+                    step=elut_step,
+                    warmup_steps=max(1, int(0.40 * elut_total)),
+                    start_short_frac=0.65,
                 )
-            if w10_qabund_buckets:
-                raw_batch.extend(
-                    _sample_stratified(w10_qabund_buckets, 16 if protected_core_famo else 24)
+                if (use_class2_short_curriculum and elut_ii_short and elut_ii_long)
+                else rng.sample(elut_ii, min(n_elut_ii, len(elut_ii)))
+            )
+            tc_i_src = tc_i_buckets if stg["enable_tcr"] else tc_i_pop_buckets
+            tc_ii_src = tc_ii_buckets if stg["enable_tcr"] else tc_ii_pop_buckets
+            raw_batch = (
+                rng.sample(elut_i, min(n_elut_i, len(elut_i)))
+                + elut_ii_batch
+                + rng.sample(aff_quant_i, min(n_aff_qi, len(aff_quant_i)))
+                + rng.sample(aff_qual_i, min(n_aff_li, len(aff_qual_i)))
+                + rng.sample(aff_quant_ii, min(n_aff_qii, len(aff_quant_ii)))
+                + rng.sample(aff_qual_ii, min(n_aff_lii, len(aff_qual_ii)))
+                + _sample_stratified(stab_buckets, n_stab)
+                + (_sample_stratified(tc_i_src, n_tc_i) if n_tc_i > 0 else [])
+                + (_sample_stratified(tc_ii_src, n_tc_ii) if n_tc_ii > 0 else [])
+                + (_sample_stratified(q1_buckets, n_proc) if n_proc > 0 else [])
+                + rng.sample(bulk_rows, min(n_bulk, len(bulk_rows)))
+            )
+            if stg["enable_tcr"] and tc_paired_rows:
+                raw_batch.extend(rng.sample(tc_paired_rows, min(16, len(tc_paired_rows))))
+            if use_wave10_shards:
+                if w10_yeast_buckets:
+                    n_yeast = 48 if protected_core_famo else (80 if is_v8 else 48)
+                    raw_batch.extend(_sample_stratified(w10_yeast_buckets, n_yeast))
+                if w10_ms1_pos and w10_ms1_neg:
+                    raw_batch.extend(rng.sample(w10_ms1_pos, min(16, len(w10_ms1_pos))))
+                    raw_batch.extend(rng.sample(w10_ms1_neg, min(16, len(w10_ms1_neg))))
+                if w10_nk_buckets and stg["enable_tcell"]:
+                    raw_batch.extend(
+                        _sample_stratified(w10_nk_buckets, 24 if protected_core_famo else 32)
+                    )
+                if w10_qabund_buckets:
+                    raw_batch.extend(
+                        _sample_stratified(w10_qabund_buckets, 16 if protected_core_famo else 24)
+                    )
+            if use_wave11_shards and stg["enable_wave11_intensity"] and w11_run_buckets:
+                raw_batch.extend(_sample_wave11_runs(n_runs=2, max_per_run=16))
+            if crystal_rows:
+                raw_batch.extend(rng.sample(crystal_rows, min(16, len(crystal_rows))))
+            # Smart cross-allele MS binding InfoNCE groups (pure Q0 pocket specificity)
+            as_anchors = 24 if batch_size >= 512 else 16
+            as_negs = 20 if batch_size >= 512 else 16
+            as_groups = allele_swap_pool.sample_groups(
+                raw_batch, rng, anchors_per_class=as_anchors, negatives_per_anchor=as_negs
+            )
+            # Smart biologically grounded negatives: OTF proteome + causal cross-endpoint +
+            # pocket-scrambled binding & cross-class swaps (all cosine-decayed!)
+            synth_aug, _ = synth_layerer.augment_batch(
+                raw_batch, step=elut_step, total_steps=elut_total, rng=rng
+            )
+            synth_only = [r for r in synth_aug[len(raw_batch) :] if len(r.peptide) >= 5]
+            batch = otf.augment_batch(raw_batch, rng, step=elut_step, total_steps=elut_total)
+            batch, _ = causal_neg_gen.augment_batch(batch, step=elut_step, total_steps=elut_total)
+            batch.extend(synth_only)
+            _, eff_k_hard = otf.effective_counts(step=elut_step, total_steps=elut_total)
+            if eff_k_hard > 0:
+                hard_groups = otf.sample_hard_candidates(
+                    raw_batch, rng, step=elut_step, total_steps=elut_total
                 )
-        if crystal_rows:
-            raw_batch.extend(rng.sample(crystal_rows, min(16, len(crystal_rows))))
-        # Smart cross-allele MS binding InfoNCE groups (pure Q0 pocket specificity)
-        as_anchors = 24 if batch_size >= 512 else 16
-        as_negs = 20 if batch_size >= 512 else 16
-        as_groups = allele_swap_pool.sample_groups(
-            raw_batch, rng, anchors_per_class=as_anchors, negatives_per_anchor=as_negs
-        )
-        # Smart biologically grounded negatives: OTF proteome + causal cross-endpoint +
-        # pocket-scrambled binding & cross-class swaps (all cosine-decayed!)
-        synth_aug, _ = synth_layerer.augment_batch(raw_batch, step=step, total_steps=steps, rng=rng)
-        synth_only = [r for r in synth_aug[len(raw_batch) :] if len(r.peptide) >= 5]
-        batch = otf.augment_batch(raw_batch, rng, step=step, total_steps=steps)
-        batch, _ = causal_neg_gen.augment_batch(batch, step=step, total_steps=steps)
-        batch.extend(synth_only)
-        _, eff_k_hard = otf.effective_counts(step=step, total_steps=steps)
-        if eff_k_hard > 0:
-            hard_groups = otf.sample_hard_candidates(raw_batch, rng, step=step, total_steps=steps)
-            if hard_groups:
-                hard_decoys, _ = otf.select_hard_decoys(
-                    model,
-                    hard_groups,
-                    amp_bfloat16=can_bf16,
-                    chunk_size=micro_cap,
-                    k_hard_override=eff_k_hard,
-                )
-                batch.extend(hard_decoys)
+                if hard_groups:
+                    hard_decoys, _ = otf.select_hard_decoys(
+                        model,
+                        hard_groups,
+                        amp_bfloat16=can_bf16,
+                        amp_float16=use_fp16_cuda,
+                        chunk_size=micro_cap,
+                        k_hard_override=eff_k_hard,
+                    )
+                    batch.extend(hard_decoys)
 
-        apc_batch = (
-            _sample_stratified(apc_buckets, max(1, int(apc_batch_size))) if apc_buckets else []
-        )
+            apc_batch = (
+                _sample_stratified(apc_buckets, max(1, int(apc_batch_size))) if apc_buckets else []
+            )
+            focal_g = 0.0 if elut_step < int(0.30 * elut_total) else 1.5
 
-        focal_g = 0.0 if step < int(0.30 * steps) else 1.5
+        mhc_pre_batch = (
+            rng.sample(mhc_catalog, min(32, len(mhc_catalog)))
+            if (mhc_catalog and float(stg["mhc_pretrain_weight"]) > 0.0)
+            else []
+        )
+        dia_dda_batch = (
+            rng.sample(w11_diadda_train, min(64, len(w11_diadda_train)))
+            if (use_wave11_shards and w11_diadda_train and float(stg["dia_dda_weight"]) > 0.0)
+            else []
+        )
+        eff_cswap_w = float(coreceptor_swap_weight) if stg["enable_tcell"] else 0.0
+        eff_tcr_w = float(tcr_infonce_weight) if stg["enable_tcr"] else 0.0
+
         t_s = time.monotonic()
         if torch.cuda.is_available():
             torch.cuda.reset_peak_memory_stats()
@@ -2040,9 +2288,17 @@ def run_presto_v6(
                         allele_swap_weight=allele_swap_weight,
                         allele_swap_temperature=allele_swap_temperature,
                         allele_swap_margin=allele_swap_margin,
+                        coreceptor_swap_weight=eff_cswap_w,
+                        tcr_infonce_weight=eff_tcr_w,
+                        mhc_pretrain_inputs=mhc_pre_batch,
+                        mhc_pretrain_weight=float(stg["mhc_pretrain_weight"]),
+                        dia_dda_pairs=dia_dda_batch,
+                        dia_dda_weight=float(stg["dia_dda_weight"]),
                         micro_batch_max_rows=micro_cap,
                         use_bf16=can_bf16,
-                        famo_balancer=famo,
+                        use_fp16=use_fp16_cuda,
+                        grad_scaler=grad_scaler,
+                        famo_balancer=famo if stg["enable_elution"] else None,
                     )
                 else:
                     metrics = train_step_v6(
@@ -2106,6 +2362,7 @@ def run_presto_v6(
             t_rec = {
                 "run_id": run_id,
                 "step": step,
+                "stage": stg["stage_name"],
                 "lr": round(cur_lr, 7),
                 "s_per_step": round(dt_s, 2),
                 "batch_rows": len(batch),
@@ -2118,11 +2375,13 @@ def run_presto_v6(
             if step in (1, 10, 25) or step % 100 == 0 or step == steps:
                 fw = famo.weights()
                 print(
-                    f"[v6] step={step:4d}/{steps} loss={metrics['loss_total']:.4f} "
+                    f"[v6] step={step:4d}/{steps} [{stg['stage_name']}] "
+                    f"loss={metrics['loss_total']:.4f} "
                     f"elut={metrics.get('loss_elution', 0.0):.4f} "
                     f"aff={metrics.get('loss_affinity', 0.0):.4f} "
                     f"stab={metrics.get('loss_stability', 0.0):.4f} "
                     f"tc={metrics.get('loss_tcell', 0.0):.4f} "
+                    f"dd={metrics.get('loss_dia_dda_contrast', 0.0):.3f} "
                     f"asI={metrics.get('loss_allele_swap_I', 0.0):.3f} "
                     f"asII={metrics.get('loss_allele_swap_II', 0.0):.3f} "
                     f"fw(e/a/s/t)={fw.get('elution', 0):.2f}/{fw.get('affinity', 0):.2f}/"
@@ -2242,6 +2501,61 @@ def run_presto_v6(
                                     w10_probes["qabund_val_spearman"] = round(float(sp_q), 4)
                     v_rec["wave10_probes"] = w10_probes
                     print(f"[v6] step={step} Wave10 probes: {w10_probes}", flush=True)
+                if use_wave11_shards and is_v8 and w11_diadda_val:
+                    from presto.training.isolated_assay_eval import _safe_spearman
+
+                    w11_probes: dict[str, Any] = {}
+                    model.eval()
+                    with torch.no_grad():
+                        va_sub = w11_diadda_val[:1024]
+                        va_peps = [p for p, _ in va_sub]
+                        va_tgts = np.asarray([d for _, d in va_sub], dtype=np.float64)
+                        dia_m = {
+                            "acquisition_mode": "dia_orbitrap",
+                            "search_mode": "library_free_dia",
+                        }
+                        dda_m = {
+                            "acquisition_mode": "dda_orbitrap",
+                            "search_mode": "database_search",
+                        }
+                        dd_preds: list[float] = []
+                        for i0 in range(0, len(va_peps), 256):
+                            ch_p = va_peps[i0 : i0 + 256]
+                            enc_p, _ = model._encode_all(ch_p)
+                            z_ms = model.ms_seq_encoder(
+                                torch.stack([enc_p[x] for x in ch_p], dim=0)
+                            )
+                            eb = (
+                                model.output_types.embed_canonical(
+                                    "ms_detectability", device=z_ms.device, dtype=z_ms.dtype
+                                )
+                                .unsqueeze(0)
+                                .expand(len(ch_p), -1)
+                            )
+                            ed = (
+                                model.output_types.embed_ms_assay(
+                                    dia_m, device=z_ms.device, dtype=z_ms.dtype
+                                )
+                                .unsqueeze(0)
+                                .expand(len(ch_p), -1)
+                            )
+                            ea = (
+                                model.output_types.embed_ms_assay(
+                                    dda_m, device=z_ms.device, dtype=z_ms.dtype
+                                )
+                                .unsqueeze(0)
+                                .expand(len(ch_p), -1)
+                            )
+                            md, _ = model.readout(z_ms, eb, ed, mod_bound=1.5)
+                            ma, _ = model.readout(z_ms, eb, ea, mod_bound=1.5)
+                            dd_preds.extend((md - ma).detach().float().cpu().tolist())
+                        sp_dd = _safe_spearman(va_tgts, np.asarray(dd_preds, dtype=np.float64))
+                        if sp_dd is not None:
+                            w11_probes["paired_dia_vs_dda_val_spearman"] = round(float(sp_dd), 4)
+                    v_rec["wave11_probes"] = w11_probes
+                    print(f"[v6] step={step} Wave11 probes: {w11_probes}", flush=True)
+            v_rec["stage_name"] = stg["stage_name"]
+            v_rec["amp_mode"] = amp_mode_str
             v_rec["eval_ema"] = True
             v_rec["run_id"] = run_id
             v_rec["run_name"] = run_name
@@ -2330,6 +2644,12 @@ def main(
     pocket_lr_mult: float = 2.5,
     pocket_weight_decay: float = 0.0,
     use_wave10_shards: bool = False,
+    use_wave11_shards: bool = False,
+    progressive_curriculum: bool = False,
+    stage1b_mhc_weight: float = 0.0,
+    coreceptor_swap_weight: float = 0.08,
+    tcr_infonce_weight: float = 0.15,
+    use_fp16_amp: bool = True,
     unified_famo: bool = False,
     parent_length_fraction: float = 0.55,
     hard_pool_size: int = 24,
@@ -2370,6 +2690,12 @@ def main(
         pocket_lr_mult=pocket_lr_mult,
         pocket_weight_decay=pocket_weight_decay,
         use_wave10_shards=use_wave10_shards,
+        use_wave11_shards=use_wave11_shards,
+        progressive_curriculum=progressive_curriculum,
+        stage1b_mhc_weight=stage1b_mhc_weight,
+        coreceptor_swap_weight=coreceptor_swap_weight,
+        tcr_infonce_weight=tcr_infonce_weight,
+        use_fp16_amp=use_fp16_amp,
         unified_famo=unified_famo,
         parent_length_fraction=parent_length_fraction,
         hard_pool_size=hard_pool_size,

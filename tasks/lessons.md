@@ -1,5 +1,11 @@
 # Lessons
 
+## 2026-12-16
+
+- **Never pretrain the shared `SequenceEncoder` on coarse `mhc_class`/`mhc_species` classification before `Q0` binding/stability:** Controlled Exp 1 (`bench_v85d_progressive_curriculum.py`) proved that even at matched Q0 steps (`60` Q0 steps), `20` steps of coarse `mhc_class`+`mhc_species` pretraining collapsed intra-class Class II polymorphism (`IC50 II`: `0.1199 -> 0.0284`, `HL74`: `0.3067 -> 0.1365`) because coarse class/species heads incentivize clustering all human DR/DQ/DP alleles onto the same vector. Keep `stage1b_mhc_weight = 0.0` by default; any standalone MHC pretraining must be polymorphism-preserving (residue-level MLM).
+- **Never recreate `AdamW` mid-run for stage-specific LR dampening, and never drop Colab T4 to fp32:** Tag parameter groups (`"group_tag": "q14_anchor"`) upfront in `build_v8_param_groups()` to scale LRs in-place without resetting Adam moments, and enable `fp16 + GradScaler` (`heteroscedastic_tobit_loss` cast internally to fp32) on non-`bf16` CUDA GPUs like Colab T4 so Turing Tensor Cores (`65` vs `8` TFLOPS) stay active.
+- **Never call `read_observations_parquet(huge_parquet)[:N]` in quick diagnostics:** Inflating 1.2M+ rows into Python objects before slicing stalls for minutes and spikes laptop swap — stream `pq.ParquetFile(...).read_row_group(0)` instead.
+
 ## 2026-12-14
 
 - **Strictly separate biological inputs from assay/protocol output types — NEVER feed experimental/assay metadata into biological latents as inputs:** Only true biological/cellular state (`components`/`component_activity`, `cytokines`/`dose`/`duration`, `cell_type`, `source_expression`, `source_localization`, plus molecular sequences `peptide`/`flanks`/`MHC`/`receptor`) enters the biological causal DAG (`z_ctx` / `z_proc`). Experimental & protocol covariates (`preparation` pH/temp/time, `acquisition`/`observation` MS metadata, `assay_method`, `ms_assay`, `tcell_track`, `culture_protocol`, `apc_context`, `in_vivo_exposure`) must ONLY define **distinct terminal output types** (`e_output_type`) added at the readout `AssayReadout(z_latent, e_output_type) -> (μ, log σ²)`, so minimal biological inputs simultaneously predict every distinct assay output type at inference time with zero assay-input shortcutting. `ordinal_values` is strictly an output head, never an input.

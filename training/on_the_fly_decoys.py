@@ -805,6 +805,7 @@ class OnTheFlyElutionDecoySampler:
         candidate_groups: Sequence[tuple[str, list[Observation]]],
         *,
         amp_bfloat16: bool = False,
+        amp_float16: bool = False,
         chunk_size: int = 512,
         k_hard_override: int | None = None,
     ) -> tuple[list[Observation], dict[str, float]]:
@@ -826,11 +827,17 @@ class OnTheFlyElutionDecoySampler:
 
         was_training = model.training
         prev_fast_diag = getattr(model, "_fast_train_diagnostics", False)
-        use_bf16 = bool(amp_bfloat16) and any(p.is_cuda for p in model.parameters())
+        has_cuda = any(p.is_cuda for p in model.parameters())
+        use_bf16 = bool(amp_bfloat16) and has_cuda
+        use_fp16 = bool(amp_float16) and (not use_bf16) and has_cuda
         amp_ctx = (
             torch.amp.autocast("cuda", dtype=torch.bfloat16)
             if use_bf16
-            else contextlib.nullcontext()
+            else (
+                torch.amp.autocast("cuda", dtype=torch.float16)
+                if use_fp16
+                else contextlib.nullcontext()
+            )
         )
         scores: list[float] = []
         try:

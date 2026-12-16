@@ -2048,6 +2048,7 @@ class PrestoV8(nn.Module):
             n_sp = len(self.config.species_vocab)
             self.identity_heads: nn.ModuleDict | None = nn.ModuleDict(
                 {
+                    "mhc_class": nn.Linear(2 * d, 2),
                     "mhc_pairing": nn.Linear(2 * d, 2),
                     "tcr_pairing": nn.Linear(2 * d, 2),
                     "mhc_species": nn.Linear(d, n_sp),
