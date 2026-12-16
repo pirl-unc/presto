@@ -85,7 +85,7 @@ _GPU_UPPER = REQUESTED_GPU.upper()
 _MIN_VRAM_GB = (
     75
     if ("H100" in _GPU_UPPER or "H200" in _GPU_UPPER or "A100-80" in _GPU_UPPER)
-    else (38 if "A100" in _GPU_UPPER else 20)
+    else (38 if "A100" in _GPU_UPPER else (14 if "T4" in _GPU_UPPER else 20))
 )
 _COLAB_HIGH_MEM = "A100" not in _GPU_UPPER and "H100" not in _GPU_UPPER
 
@@ -1823,7 +1823,11 @@ def run_presto_v6(
 
     can_bf16 = bool(torch.cuda.is_available() and torch.cuda.is_bf16_supported())
     width_scale = (256.0 / float(max(128, model_cfg.d_model))) ** 1.5
-    base_cap = 2048 if vram_gb >= 70.0 else (768 if vram_gb >= 35.0 else 512)
+    base_cap = (
+        2048
+        if vram_gb >= 70.0
+        else (768 if vram_gb >= 35.0 else (512 if vram_gb >= 20.0 else 256))
+    )
     init_cap = max(64, int(round(base_cap * width_scale / 32.0)) * 32)
     micro_ctrl = AdaptiveMicrobatchController(init_cap, min_cap=64, max_cap=8192)
     micro_cap = micro_ctrl.micro_cap
