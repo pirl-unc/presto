@@ -1264,6 +1264,8 @@ def run_presto_v6(
     def _load_pool(
         pool_key: str, path: Path, max_rows: int | None = None, curate_tc: bool = False
     ) -> list[Observation]:
+        import pyarrow as pa
+
         pf = pq.ParquetFile(path)
         schema_meta = {**(pf.metadata.metadata or {}), **(pf.schema_arrow.metadata or {})}
         mhc_cat = (
@@ -1273,44 +1275,63 @@ def run_presto_v6(
         )
         if mhc_cat is not None:
             mhc_cat = [asdict(_enrich_mhc_4d(MHCInput(**entry))) for entry in mhc_cat]
-        tbl = pf.read(columns=["row_json"])
-        raw_col = tbl["row_json"]
-        n_tot = len(raw_col)
-        idxs = (
-            sorted(rng.sample(range(n_tot), max_rows))
-            if (max_rows is not None and n_tot > max_rows)
-            else range(n_tot)
-        )
+        n_tot = int(pf.metadata.num_rows)
+        subsampled = max_rows is not None and n_tot > max_rows
+        target_idxs = sorted(rng.sample(range(n_tot), max_rows)) if subsampled else None
+        n_sampled = len(target_idxs) if target_idxs is not None else n_tot
         rows: list[Observation] = []
         skipped_split = 0
         skipped_short = 0
         ep_counts: Counter[str] = Counter()
         mhc_rows = 0
         stalk_rows = 0
-        for idx in idxs:
-            raw_s = raw_col[idx].as_py()
-            d = _inflate_parquet_row(_loads_json(raw_s), mhc_cat)
-            obs = Observation.from_dict(d)
-            if obs.split != "train":
-                skipped_split += 1
-                continue
-            if len(obs.peptide) < 5:
-                skipped_short += 1
-                continue
-            if mhc_cat is None and obs.mhc:
-                obs = replace(obs, mhc=tuple(_enrich_mhc_4d(m) for m in obs.mhc))
-            final_obs = curate_tcell_observation(obs) if curate_tc else obs
-            rows.append(final_obs)
-            ep_counts[final_obs.endpoint] += 1
-            if final_obs.mhc:
-                mhc_rows += 1
-                if any(m.stalk1 is not None or m.stalk2 is not None for m in final_obs.mhc):
-                    stalk_rows += 1
-        del tbl, raw_col
+        # Stream one row-group at a time so 12.7 GB Standard-RAM hosts never spike Arrow RSS!
+        ptr = 0
+        rg_start = 0
+        for rg_i in range(pf.num_row_groups):
+            rg_n = int(pf.metadata.row_group(rg_i).num_rows)
+            rg_end = rg_start + rg_n
+            if target_idxs is not None:
+                local_offs: list[int] = []
+                while ptr < n_sampled and target_idxs[ptr] < rg_end:
+                    local_offs.append(target_idxs[ptr] - rg_start)
+                    ptr += 1
+                if not local_offs:
+                    rg_start = rg_end
+                    continue
+                rg_tbl = pf.read_row_group(rg_i, columns=["row_json"])
+                raw_col = rg_tbl.column("row_json")
+                raw_strings = [raw_col[off].as_py() for off in local_offs]
+                del rg_tbl, raw_col
+            else:
+                rg_tbl = pf.read_row_group(rg_i, columns=["row_json"])
+                raw_strings = rg_tbl.column("row_json").to_pylist()
+                del rg_tbl
+            for raw_s in raw_strings:
+                d = _inflate_parquet_row(_loads_json(raw_s), mhc_cat)
+                obs = Observation.from_dict(d)
+                if obs.split != "train":
+                    skipped_split += 1
+                    continue
+                if len(obs.peptide) < 5:
+                    skipped_short += 1
+                    continue
+                if mhc_cat is None and obs.mhc:
+                    obs = replace(obs, mhc=tuple(_enrich_mhc_4d(m) for m in obs.mhc))
+                final_obs = curate_tcell_observation(obs) if curate_tc else obs
+                rows.append(final_obs)
+                ep_counts[final_obs.endpoint] += 1
+                if final_obs.mhc:
+                    mhc_rows += 1
+                    if any(m.stalk1 is not None or m.stalk2 is not None for m in final_obs.mhc):
+                        stalk_rows += 1
+            del raw_strings
+            rg_start = rg_end
         gc.collect()
+        pa.default_memory_pool().release_unused()
         pool_stats[pool_key] = {
             "total_in_shard": n_tot,
-            "sampled": len(idxs),
+            "sampled": n_sampled,
             "loaded_train": len(rows),
             "skipped_non_train": skipped_split,
             "skipped_len_lt5": skipped_short,
@@ -1381,6 +1402,8 @@ def run_presto_v6(
     q1_all = read_observations_parquet(paths["q1_cleave"])
     q1_proc_train = [r for r in q1_all if r.split == "train" and len(r.peptide) >= 5]
     q1_proc_val = [r for r in q1_all if r.split == "validation" and len(r.peptide) >= 5]
+    del q1_all
+    gc.collect()
     xsp_val_rows = read_observations_parquet(paths["xsp_val"])
 
     stab_all = [
@@ -1536,6 +1559,9 @@ def run_presto_v6(
                                 else obs
                             )
         gc.collect()
+        import pyarrow as pa
+
+        pa.default_memory_pool().release_unused()
         return tr_r, va_r
 
     if use_wave10_shards:
@@ -2574,27 +2600,18 @@ def run_presto_v6(
                             va_peps = [p for p, _ in va_sub]
                             va_tgts = np.asarray([d for _, d in va_sub], dtype=np.float64)
                             dia_m = {
-                                "acquisition_mode": "dia_orbitrap",
                                 "acquisition_scheme": "dia",
-                                "instrument_family": "orbitrap_fusion_lumos_eclipse",
+                                "analyzer_family": "orbitrap_high_res",
                                 "ion_mobility": "none",
-                                "ms1_resolution_tier": "high_res",
-                                "search_engine": "diann",
-                                "search_mode": "library_free_dia",
-                                "rescoring_method": "diann_nn",
-                                "quant_normalization": "diann_precursor_norm",
-                                "quantification_level": "peptide",
+                                "fragmentation_mode": "hcd",
+                                "search_mode": "spectral_library_dia",
                             }
                             dda_m = {
-                                "acquisition_mode": "dda_orbitrap",
                                 "acquisition_scheme": "dda",
-                                "instrument_family": "orbitrap_fusion_lumos_eclipse",
+                                "analyzer_family": "orbitrap_high_res",
                                 "ion_mobility": "none",
-                                "ms1_resolution_tier": "high_res",
-                                "search_engine": "ionquant",
-                                "search_mode": "database_search",
-                                "quant_normalization": "maxlfq",
-                                "quantification_level": "peptide",
+                                "fragmentation_mode": "hcd",
+                                "search_mode": "hybrid",
                             }
                             dd_preds: list[float] = []
                             for i0 in range(0, len(va_peps), 256):

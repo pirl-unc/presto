@@ -33,7 +33,7 @@
   "wave11_observations_dropped_holdout_species": 0,
   "wave11_observations_write_stats": {
     "path": "/Users/iskander/code/presto/artifacts/2026-12-16_wave11-dia-dda-intensity/wave11_dia_dda_observations.parquet",
-    "sha256": "c472dd01b7a4a6d86f7762014e4145f029dfd584e13ee7abcbd825d5c70c6332",
+    "sha256": "7ec1af86e415cbc58565b58d38b93912f7e38ddc6b30378241fb14f3c2453ce4",
     "counts": {
       "elution_quantity:dia_peak_area": 52305,
       "elution_quantity:dda_peak_area": 121529,
@@ -49,7 +49,7 @@
   "wave11_ms_physics_im_rows": 5635,
   "wave11_ms_physics_write_stats": {
     "path": "/Users/iskander/code/presto/artifacts/2026-12-16_wave11-dia-dda-intensity/wave11_ms_physics_observations.parquet",
-    "sha256": "08c1a92a8c1e5349b654c9aa1f54c53b37890d3c38631cb64f648a5b45124dc7",
+    "sha256": "1400f3a6f963b89675c3e4f40bd6f23dd055ad3eb1a8fd15f9c02223e0e194e8",
     "counts": {
       "ms_quantity:retention_time": 16142,
       "ms_quantity:ion_mobility": 5635
@@ -75,7 +75,16 @@
       "below_lod_rows": 0,
       "n_runs": 38,
       "acq": [
-        "dia_orbitrap"
+        "dia"
+      ],
+      "frag": [
+        "unknown"
+      ],
+      "alk": [
+        "unknown"
+      ],
+      "rescore": [
+        "unknown"
       ],
       "log10_p10_p50_p90": [
         0.0,
@@ -90,7 +99,16 @@
       "below_lod_rows": 326,
       "n_runs": 4,
       "acq": [
-        "dda_orbitrap"
+        "dda"
+      ],
+      "frag": [
+        "unknown"
+      ],
+      "alk": [
+        "unknown"
+      ],
+      "rescore": [
+        "unknown"
       ],
       "log10_p10_p50_p90": [
         6.1,
@@ -105,7 +123,16 @@
       "below_lod_rows": 1061,
       "n_runs": 24,
       "acq": [
-        "dda_orbitrap"
+        "dda"
+      ],
+      "frag": [
+        "unknown"
+      ],
+      "alk": [
+        "unknown"
+      ],
+      "rescore": [
+        "unknown"
       ],
       "log10_p10_p50_p90": [
         6.76,
@@ -120,7 +147,16 @@
       "below_lod_rows": 2495,
       "n_runs": 20,
       "acq": [
-        "dda_orbitrap"
+        "dda"
+      ],
+      "frag": [
+        "unknown"
+      ],
+      "alk": [
+        "alkylated"
+      ],
+      "rescore": [
+        "unknown"
       ],
       "log10_p10_p50_p90": [
         -1.78,
@@ -135,7 +171,16 @@
       "below_lod_rows": 0,
       "n_runs": 35,
       "acq": [
-        "dda_orbitrap"
+        "dda"
+      ],
+      "frag": [
+        "hcd"
+      ],
+      "alk": [
+        "unknown"
+      ],
+      "rescore": [
+        "unknown"
       ],
       "log10_p10_p50_p90": [
         6.98,
@@ -150,7 +195,16 @@
       "below_lod_rows": 0,
       "n_runs": 10,
       "acq": [
-        "dda_orbitrap"
+        "dda"
+      ],
+      "frag": [
+        "hcd"
+      ],
+      "alk": [
+        "unknown"
+      ],
+      "rescore": [
+        "unknown"
       ],
       "log10_p10_p50_p90": [
         6.77,
@@ -165,7 +219,16 @@
       "below_lod_rows": 91288,
       "n_runs": 9,
       "acq": [
-        "dda_orbitrap"
+        "dda"
+      ],
+      "frag": [
+        "unknown"
+      ],
+      "alk": [
+        "unknown"
+      ],
+      "rescore": [
+        "unknown"
       ],
       "log10_p10_p50_p90": [
         6.5,
@@ -180,7 +243,16 @@
       "below_lod_rows": 7851,
       "n_runs": 4,
       "acq": [
-        "dda_orbitrap"
+        "dda"
+      ],
+      "frag": [
+        "unknown"
+      ],
+      "alk": [
+        "unknown"
+      ],
+      "rescore": [
+        "unknown"
       ],
       "log10_p10_p50_p90": [
         5.49,
@@ -195,7 +267,16 @@
       "below_lod_rows": 1129,
       "n_runs": 18,
       "acq": [
-        "dda_orbitrap"
+        "dda"
+      ],
+      "frag": [
+        "hcd"
+      ],
+      "alk": [
+        "alkylated"
+      ],
+      "rescore": [
+        "unknown"
       ],
       "log10_p10_p50_p90": [
         7.01,
@@ -210,7 +291,16 @@
       "below_lod_rows": 6986,
       "n_runs": 41,
       "acq": [
-        "dda_orbitrap"
+        "dda"
+      ],
+      "frag": [
+        "cid"
+      ],
+      "alk": [
+        "unknown"
+      ],
+      "rescore": [
+        "unknown"
       ],
       "log10_p10_p50_p90": [
         5.13,
@@ -225,7 +315,16 @@
       "below_lod_rows": 38761,
       "n_runs": 5,
       "acq": [
-        "dda_orbitrap"
+        "dda"
+      ],
+      "frag": [
+        "unknown"
+      ],
+      "alk": [
+        "unknown"
+      ],
+      "rescore": [
+        "unknown"
       ],
       "log10_p10_p50_p90": [
         6.54,
@@ -240,7 +339,16 @@
       "below_lod_rows": 16421,
       "n_runs": 22,
       "acq": [
-        "dda_timstof_pasef"
+        "dda_pasef"
+      ],
+      "frag": [
+        "hcd"
+      ],
+      "alk": [
+        "open_cysteinylation"
+      ],
+      "rescore": [
+        "dl_neural_rescore"
       ],
       "log10_p10_p50_p90": [
         2.16,
@@ -255,7 +363,16 @@
       "below_lod_rows": 0,
       "n_runs": 28,
       "acq": [
-        "dda_orbitrap"
+        "dda"
+      ],
+      "frag": [
+        "unknown"
+      ],
+      "alk": [
+        "unknown"
+      ],
+      "rescore": [
+        "unknown"
       ],
       "log10_p10_p50_p90": [
         0.0,
@@ -270,7 +387,16 @@
       "below_lod_rows": 0,
       "n_runs": 66,
       "acq": [
-        "dda_orbitrap"
+        "dda"
+      ],
+      "frag": [
+        "unknown"
+      ],
+      "alk": [
+        "unknown"
+      ],
+      "rescore": [
+        "unknown"
       ],
       "log10_p10_p50_p90": [
         0.0,
@@ -285,7 +411,16 @@
       "below_lod_rows": 2628,
       "n_runs": 23,
       "acq": [
-        "dda_orbitrap"
+        "dda"
+      ],
+      "frag": [
+        "ethcd_etd"
+      ],
+      "alk": [
+        "unknown"
+      ],
+      "rescore": [
+        "unknown"
       ],
       "log10_p10_p50_p90": [
         6.78,
@@ -300,7 +435,16 @@
       "below_lod_rows": 0,
       "n_runs": 17,
       "acq": [
-        "dda_orbitrap"
+        "dda"
+      ],
+      "frag": [
+        "hcd"
+      ],
+      "alk": [
+        "alkylated"
+      ],
+      "rescore": [
+        "unknown"
       ],
       "log10_p10_p50_p90": [
         0.0,
@@ -315,7 +459,16 @@
       "below_lod_rows": 16876,
       "n_runs": 7,
       "acq": [
-        "dda_orbitrap"
+        "dda"
+      ],
+      "frag": [
+        "unknown"
+      ],
+      "alk": [
+        "unknown"
+      ],
+      "rescore": [
+        "unknown"
       ],
       "log10_p10_p50_p90": [
         4.63,
@@ -330,7 +483,16 @@
       "below_lod_rows": 0,
       "n_runs": 5,
       "acq": [
-        "dda_orbitrap"
+        "dda"
+      ],
+      "frag": [
+        "hcd"
+      ],
+      "alk": [
+        "unknown"
+      ],
+      "rescore": [
+        "unknown"
       ],
       "log10_p10_p50_p90": [
         0.0,
@@ -345,7 +507,16 @@
       "below_lod_rows": 99603,
       "n_runs": 11,
       "acq": [
-        "dda_orbitrap"
+        "dda"
+      ],
+      "frag": [
+        "unknown"
+      ],
+      "alk": [
+        "unknown"
+      ],
+      "rescore": [
+        "unknown"
       ],
       "log10_p10_p50_p90": [
         8.26,
@@ -360,7 +531,16 @@
       "below_lod_rows": 0,
       "n_runs": 18,
       "acq": [
-        "dda_orbitrap"
+        "dda"
+      ],
+      "frag": [
+        "unknown"
+      ],
+      "alk": [
+        "open_cysteinylation"
+      ],
+      "rescore": [
+        "unknown"
       ],
       "log10_p10_p50_p90": [
         6.06,
@@ -375,7 +555,17 @@
       "below_lod_rows": 8575,
       "n_runs": 4,
       "acq": [
-        "targeted_ms"
+        "dda",
+        "targeted_ms3"
+      ],
+      "frag": [
+        "unknown"
+      ],
+      "alk": [
+        "unknown"
+      ],
+      "rescore": [
+        "unknown"
       ],
       "log10_p10_p50_p90": [
         0.88,
@@ -390,7 +580,16 @@
       "below_lod_rows": 7620,
       "n_runs": 7,
       "acq": [
-        "dda_timstof_pasef"
+        "dda_pasef"
+      ],
+      "frag": [
+        "unknown"
+      ],
+      "alk": [
+        "open_cysteinylation"
+      ],
+      "rescore": [
+        "dl_neural_rescore"
       ],
       "log10_p10_p50_p90": [
         4.39,
@@ -405,8 +604,17 @@
       "below_lod_rows": 15230,
       "n_runs": 28,
       "acq": [
-        "dda_orbitrap",
-        "dia_orbitrap"
+        "dda",
+        "dia"
+      ],
+      "frag": [
+        "hcd"
+      ],
+      "alk": [
+        "unknown"
+      ],
+      "rescore": [
+        "unknown"
       ],
       "log10_p10_p50_p90": [
         4.73,
@@ -421,7 +629,16 @@
       "below_lod_rows": 0,
       "n_runs": 27,
       "acq": [
-        "dda_orbitrap"
+        "dda"
+      ],
+      "frag": [
+        "unknown"
+      ],
+      "alk": [
+        "unknown"
+      ],
+      "rescore": [
+        "unknown"
       ],
       "log10_p10_p50_p90": [
         0.0,
@@ -436,7 +653,16 @@
       "below_lod_rows": 15347,
       "n_runs": 6,
       "acq": [
-        "dda_orbitrap"
+        "dda"
+      ],
+      "frag": [
+        "unknown"
+      ],
+      "alk": [
+        "unknown"
+      ],
+      "rescore": [
+        "unknown"
       ],
       "log10_p10_p50_p90": [
         6.98,
@@ -451,7 +677,16 @@
       "below_lod_rows": 6,
       "n_runs": 89,
       "acq": [
-        "dda_orbitrap"
+        "dda"
+      ],
+      "frag": [
+        "hcd"
+      ],
+      "alk": [
+        "unknown"
+      ],
+      "rescore": [
+        "unknown"
       ],
       "log10_p10_p50_p90": [
         6.35,
@@ -466,7 +701,16 @@
       "below_lod_rows": 56649,
       "n_runs": 2,
       "acq": [
-        "dia_orbitrap"
+        "dia"
+      ],
+      "frag": [
+        "hcd"
+      ],
+      "alk": [
+        "alkylated"
+      ],
+      "rescore": [
+        "dl_neural_rescore"
       ],
       "log10_p10_p50_p90": [
         4.23,
@@ -481,7 +725,16 @@
       "below_lod_rows": 0,
       "n_runs": 10,
       "acq": [
-        "dda_orbitrap"
+        "dda"
+      ],
+      "frag": [
+        "hcd"
+      ],
+      "alk": [
+        "unknown"
+      ],
+      "rescore": [
+        "unknown"
       ],
       "log10_p10_p50_p90": [
         3.99,
@@ -496,7 +749,16 @@
       "below_lod_rows": 3813,
       "n_runs": 52,
       "acq": [
-        "targeted_ms"
+        "targeted_ms2"
+      ],
+      "frag": [
+        "unknown"
+      ],
+      "alk": [
+        "unknown"
+      ],
+      "rescore": [
+        "unknown"
       ],
       "log10_p10_p50_p90": [
         4.46,
@@ -511,7 +773,16 @@
       "below_lod_rows": 54,
       "n_runs": 39,
       "acq": [
-        "dda_orbitrap"
+        "dda"
+      ],
+      "frag": [
+        "hcd"
+      ],
+      "alk": [
+        "unknown"
+      ],
+      "rescore": [
+        "unknown"
       ],
       "log10_p10_p50_p90": [
         6.03,
@@ -526,7 +797,16 @@
       "below_lod_rows": 12464,
       "n_runs": 18,
       "acq": [
-        "dda_orbitrap"
+        "dda"
+      ],
+      "frag": [
+        "unknown"
+      ],
+      "alk": [
+        "unknown"
+      ],
+      "rescore": [
+        "unknown"
       ],
       "log10_p10_p50_p90": [
         6.27,
@@ -541,7 +821,16 @@
       "below_lod_rows": 21,
       "n_runs": 54,
       "acq": [
-        "targeted_ms"
+        "targeted_ms2"
+      ],
+      "frag": [
+        "unknown"
+      ],
+      "alk": [
+        "unknown"
+      ],
+      "rescore": [
+        "unknown"
       ],
       "log10_p10_p50_p90": [
         -1.98,
@@ -556,7 +845,16 @@
       "below_lod_rows": 84,
       "n_runs": 2,
       "acq": [
-        "dda_orbitrap"
+        "dda"
+      ],
+      "frag": [
+        "unknown"
+      ],
+      "alk": [
+        "alkylated"
+      ],
+      "rescore": [
+        "unknown"
       ],
       "log10_p10_p50_p90": [
         0.3,
@@ -571,7 +869,16 @@
       "below_lod_rows": 2328,
       "n_runs": 2,
       "acq": [
-        "dda_orbitrap"
+        "dda"
+      ],
+      "frag": [
+        "unknown"
+      ],
+      "alk": [
+        "unknown"
+      ],
+      "rescore": [
+        "unknown"
       ],
       "log10_p10_p50_p90": [
         6.59,
@@ -586,7 +893,16 @@
       "below_lod_rows": 16812,
       "n_runs": 12,
       "acq": [
-        "dda_orbitrap"
+        "dda"
+      ],
+      "frag": [
+        "unknown"
+      ],
+      "alk": [
+        "unknown"
+      ],
+      "rescore": [
+        "unknown"
       ],
       "log10_p10_p50_p90": [
         6.11,
@@ -601,7 +917,16 @@
       "below_lod_rows": 93596,
       "n_runs": 18,
       "acq": [
-        "dda_orbitrap"
+        "dda"
+      ],
+      "frag": [
+        "unknown"
+      ],
+      "alk": [
+        "unknown"
+      ],
+      "rescore": [
+        "unknown"
       ],
       "log10_p10_p50_p90": [
         5.8,
@@ -616,7 +941,16 @@
       "below_lod_rows": 73,
       "n_runs": 13,
       "acq": [
-        "targeted_ms"
+        "targeted_ms2"
+      ],
+      "frag": [
+        "cid"
+      ],
+      "alk": [
+        "unknown"
+      ],
+      "rescore": [
+        "unknown"
       ],
       "log10_p10_p50_p90": [
         -0.06,

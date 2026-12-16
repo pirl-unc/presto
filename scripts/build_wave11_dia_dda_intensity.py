@@ -52,30 +52,15 @@ def _is_canonical_pep(s: str) -> bool:
     return bool(s) and 5 <= len(s) <= 42 and _AA20.issuperset(s)
 
 
-def _map_acquisition(acq: str, inst: str) -> str:
+def _map_acquisition_scheme(acq: str, pool: str = "") -> str:
     a = str(acq or "").strip().lower()
-    i = str(inst or "").strip().lower()
-    if a in ("surequant", "tomahaq", "prm", "mrm"):
-        return "targeted_ms"
-    if "pasef" in a or "timstof" in i:
-        return "dia_timstof" if "dia" in a else "dda_timstof_pasef"
-    if "dia" in a:
-        return "dia_orbitrap"
-    if "dda" in a:
-        return "dda_orbitrap"
-    return "unknown"
-
-
-def _map_acquisition_scheme(acq: str) -> str:
-    a = str(acq or "").strip().lower()
-    if a == "surequant":
-        return "surequant"
+    p = str(pool or "").strip().lower()
+    if "untargeted_tmt" in p:
+        return "dda"
+    if a in ("surequant", "prm", "mrm"):
+        return "targeted_ms2"
     if a == "tomahaq":
-        return "tomahaq_ms3"
-    if a == "prm":
-        return "prm"
-    if a == "mrm":
-        return "mrm"
+        return "targeted_ms3"
     if "dia" in a and "pasef" in a:
         return "dia_pasef"
     if "dda" in a and "pasef" in a:
@@ -87,28 +72,39 @@ def _map_acquisition_scheme(acq: str) -> str:
     return "unknown"
 
 
-def _map_instrument_family(inst: str) -> str:
+def _map_analyzer_family(inst: str, res_tier: str) -> str:
     s = str(inst or "").strip().lower()
-    if not s:
-        return "unknown"
+    r = str(res_tier or "").strip().lower()
     if "timstof" in s:
-        return "timstof_pro_flex"
-    if "tripletof" in s or "qtof" in s:
-        return "qtof_tripletof"
-    if "tsq" in s or "6495" in s or "triple quad" in s:
+        return "timstof"
+    if "tripletof" in s or "qtof" in s or "q-tof" in s:
+        return "qtof_medium_res"
+    if "tsq" in s or "6495" in s or "triple quad" in s or "qqq" in s:
         return "triple_quad"
-    if ";" in s:
-        return "mixed_orbitrap" if ("orbitrap" in s or "q exactive" in s) else "unknown"
-    if "exploris" in s:
-        return "orbitrap_exploris_480"
-    if "hf-x" in s or "q exactive hf" in s:
-        return "orbitrap_qe_hf_hfx"
-    if "q exactive" in s:
-        return "orbitrap_qe_classic"
-    if "lumos" in s or "eclipse" in s or "fusion" in s:
-        return "orbitrap_fusion_lumos_eclipse"
-    if "elite" in s or "velos" in s or "ltq" in s:
-        return "orbitrap_ltq_elite_velos_ft"
+    if any(
+        tok in s
+        for tok in (
+            "orbitrap",
+            "q exactive",
+            "exploris",
+            "lumos",
+            "eclipse",
+            "fusion",
+            "elite",
+            "velos",
+            "ltq-ft",
+            "astral",
+        )
+    ):
+        return "orbitrap_high_res"
+    if "ion trap" in s or s == "ltq":
+        return "ion_trap_low_res"
+    if r == "medium_res":
+        return "qtof_medium_res"
+    if r == "low_res":
+        return "ion_trap_low_res"
+    if r == "high_res":
+        return "orbitrap_high_res"
     return "unknown"
 
 
@@ -124,141 +120,97 @@ def _map_ion_mobility(acq: str, inst: str) -> str:
     return "unknown"
 
 
-def _map_extraction(ext: str) -> str:
-    e = str(ext or "").strip().lower()
-    if e in (
-        "whole_cell_ip",
-        "whole_cell_lysate",
-        "proteasome_mapp_ip",
-        "biofluid_native",
-        "synthetic_pool",
-    ):
-        return e
-    return "unknown"
-
-
-def _map_antibody(ab: str) -> str:
-    s = str(ab or "").strip().lower()
-    if not s:
-        return "unknown"
-    if s == "none":
-        return "none"
-    if "20s proteasome" in s or "mapp" in s:
-        return "anti_20s_mapp"
-    if "y-3;28-14-8s" in s or "y-3" in s:
-        return "y3_28_14_8s_mouse"
-    if ";" in s:
-        return "pan_mixed"
-    if "strep" in s:
-        return "strep_tactin"
-    if "ila88" in s:
-        return "ila88_bola"
-    if "y3p" in s:
-        return "y3p_mouse"
-    if "b22-249" in s or "b22_249" in s:
-        return "b22_249_mouse"
-    if "w6/32" in s or "w6-32" in s or "hb-95" in s:
-        return "w632_pan_hla1"
-    if "l243" in s:
-        return "l243_dr"
-    if "spv-l3" in s or "spvl3" in s:
-        return "spvl3_dq"
-    if "b7/21" in s or "b721" in s:
-        return "b721_dp"
-    return "unknown"
-
-
-def _map_mhc_construct(mc: str, ab: str, norm: str) -> str:
-    c = str(mc or "").strip().lower()
-    a = str(ab or "").strip().lower()
-    n = str(norm or "").strip().lower()
-    if "hipmhc" in n or "hipmhc" in c:
-        return "hipmhc_internal_std"
-    if "strep" in a or "strep" in c or "soluble" in c:
-        return "strep_tagged_soluble"
-    if "mono" in c or "transduc" in c or "transfect" in c:
-        return "monoallelic_transduced"
-    if "endog" in c or "wildtype" in c or "native" in c:
-        return "endogenous_wildtype"
-    return "unknown"
-
-
-def _map_prep(prep: str, ab: str) -> str:
+def _map_prep(prep: str, ab: str, ext: str, mc: str) -> str:
     p = str(prep or "").strip().lower()
     a = str(ab or "").strip().lower()
-    if "strep" in a:
-        return "strep_tag_ip"
-    if "mapp" in p:
+    e = str(ext or "").strip().lower()
+    c = str(mc or "").strip().lower()
+    if e == "whole_cell_lysate":
+        return "whole_cell_lysate"
+    if e == "proteasome_mapp_ip" or "mapp" in p or "20s proteasome" in a:
         return "mapp_proteasome_ip"
-    if "acid_elution" in p:
+    if "strep" in a or "strep" in c:
+        return "strep_tag_ip"
+    if "soluble" in c:
+        return "soluble_mhc"
+    if "acid_elution" in p or e == "whole_cell_ip":
         return "acid_elution_ip"
     if "enzymatic" in p:
         return "enzymatic_digest"
     if "ultrafiltration" in p:
         return "ultrafiltration"
-    if "synthetic" in p:
+    if "synthetic" in p or e == "synthetic_pool":
         return "synthetic_assay"
     return "unknown"
 
 
-def _map_search_engine(eng: str) -> str:
-    e = str(eng or "").strip().lower()
-    if not e:
+def _map_rescoring(eng: str, samp_eng: str = "") -> str:
+    e = f"{eng or ''} {samp_eng or ''}".strip().lower()
+    if any(tok in e for tok in ("ms2rescore", "msbooster", "prosit", "dia-nn", "diann")):
+        return "dl_neural_rescore"
+    if any(tok in e for tok in ("percolator", "mokapot")):
+        return "ml_percolator"
+    return "unknown"
+
+
+def _map_fragmentation_str(frag: str) -> str:
+    f = str(frag or "").strip().lower()
+    if not f:
         return "unknown"
-    if "dia-nn" in e or "diann" in e:
-        return "diann"
-    if "spectronaut" in e:
-        return "spectronaut"
-    if "fragpipe" in e or "msfragger" in e:
-        return "fragpipe_msfragger"
-    if "peaks" in e and ";" not in e.replace(";ms2rescore", ""):
-        return "peaks_db"
-    if ";" in e:
-        return "multi_engine"
-    if "maxquant" in e or "andromeda" in e:
-        return "maxquant_andromeda"
-    if "spectrum mill" in e:
-        return "spectrum_mill"
-    if "ionquant" in e:
-        return "ionquant"
-    if "peaks" in e:
-        return "peaks_db"
-    if "mascot" in e:
-        return "mascot"
-    if "sequest" in e or "proteome discoverer" in e:
-        return "sequest_pd"
+    if "ethcd" in f or "etd" in f:
+        return "ethcd_etd"
+    if "hcd" in f:
+        return "hcd"
+    if "cid" in f:
+        return "cid"
     return "unknown"
 
 
-def _map_rescoring(eng: str) -> str:
-    e = str(eng or "").strip().lower()
-    if "ms2rescore" in e:
-        return "ms2rescore_ml"
-    if "prosit" in e:
-        return "prosit_ml"
-    if "percolator" in e or "mokapot" in e:
-        return "percolator_mokapot"
-    if "dia-nn" in e or "diann" in e:
-        return "diann_nn"
+def _map_alkylation_str(alk: str) -> str:
+    a = str(alk or "").strip().lower()
+    if a in ("alkylated", "unalkylated", "open_cysteinylation"):
+        return a
     return "unknown"
 
 
-def _map_quant_norm(norm: str, unit: str) -> str:
-    n = str(norm or "").strip().lower()
-    u = str(unit or "").strip().lower()
-    if "hipmhc" in n:
-        return "hipmhc_internal_std"
-    if "precursor.normalised" in n:
-        return "diann_precursor_norm"
-    if "maxlfq" in n:
-        return "maxlfq"
-    if "tmt" in n or "tmt" in u:
-        return "tmt_reporter"
-    if "percent_total_intensity" in n:
-        return "percent_total_intensity"
-    if n == "none":
-        return "raw_unnormalized"
-    return "unknown"
+def _load_v12_sample_pmid_backfill() -> tuple[dict[int, str], dict[int, str], dict[int, str]]:
+    """Backfill fragmentation, alkylation, and search_engine from Hitlist v12 samples by PMID."""
+    samp_path = Path(os.path.expanduser("~/.hitlist/training_corpus/v12/samples.parquet"))
+    if not samp_path.is_file():
+        return {}, {}, {}
+    s = pd.read_parquet(
+        samp_path, columns=["pmid", "fragmentation", "alkylation_state", "search_engine"]
+    )
+    pmid_frag: dict[int, str] = {}
+    pmid_alk: dict[int, str] = {}
+    pmid_eng: dict[int, str] = {}
+    for pmid_val, grp in s.groupby("pmid"):
+        try:
+            pid = int(pmid_val)
+        except (TypeError, ValueError):
+            continue
+        frags = [
+            _map_fragmentation_str(x)
+            for x in grp["fragmentation"].dropna().astype(str).unique()
+            if _map_fragmentation_str(x) != "unknown"
+        ]
+        if len(set(frags)) == 1:
+            pmid_frag[pid] = frags[0]
+        alks = [
+            _map_alkylation_str(x)
+            for x in grp["alkylation_state"].dropna().astype(str).unique()
+            if _map_alkylation_str(x) != "unknown"
+        ]
+        if len(set(alks)) == 1:
+            pmid_alk[pid] = alks[0]
+        engs = [
+            str(x).strip()
+            for x in grp["search_engine"].dropna().astype(str).unique()
+            if str(x).strip()
+        ]
+        if engs:
+            pmid_eng[pid] = "; ".join(sorted(set(engs)))
+    return pmid_frag, pmid_alk, pmid_eng
 
 
 def _map_id_evidence(ev: str) -> str:
@@ -282,16 +234,6 @@ def _map_search(eng: str, acq: str) -> str:
     if e:
         return "database_search"
     return "unknown"
-
-
-def _map_res(res: str) -> str:
-    r = str(res or "").strip().lower()
-    return r if r in ("high_res", "medium_res", "low_res") else "unknown"
-
-
-def _map_qlevel(ql: str) -> str:
-    q = str(ql or "").strip().lower()
-    return q if q in ("precursor", "peptide", "peptidoform") else "unknown"
 
 
 def _map_labeling(unit: str) -> str:
@@ -330,6 +272,7 @@ def build_wave11(
 
     cols = [
         "dataset_id",
+        "pmid",
         "sample_id",
         "condition_id",
         "run_id",
@@ -362,6 +305,7 @@ def build_wave11(
         "ion_mobility_inv_k0",
     ]
     df = pd.read_parquet(src, columns=cols)
+    pmid_frag, pmid_alk, pmid_eng = _load_v12_sample_pmid_backfill()
 
     # Keep peptide/precursor/peptidoform rows (exclude protein_group bulk expression rows)
     df = df[df["quantification_level"] != "protein_group"].copy()
@@ -396,62 +340,56 @@ def build_wave11(
         ["missing", "zero_reported"]
     )
 
-    # Map all 18 canonical MS_ASSAY_VOCAB axes (assay, instrument, computational)
-    df["ms_acquisition_mode"] = [
-        _map_acquisition(a, i)
-        for a, i in zip(df["acquisition_mode"], df["instrument"], strict=True)
+    # Map all 10 orthogonal MS_ASSAY_VOCAB axes (backfilling frag/alk/rescore from v12/samples)
+    pmids = df["pmid"].fillna(-1).astype(np.int64).tolist()
+    df["ms_alkylation_state"] = [pmid_alk.get(p, "unknown") for p in pmids]
+    df["ms_labeling"] = [_map_labeling(u) for u in df["measurement_unit"]]
+    df["ms_fragmentation_mode"] = [pmid_frag.get(p, "unknown") for p in pmids]
+    df["ms_prep_protocol"] = [
+        _map_prep(p, a, e, mc)
+        for p, a, e, mc in zip(
+            df["prep_protocol"],
+            df["ip_antibody"],
+            df["extraction_method"],
+            df["mhc_construct"],
+            strict=True,
+        )
     ]
-    df["ms_acquisition_scheme"] = [_map_acquisition_scheme(a) for a in df["acquisition_mode"]]
-    df["ms_instrument_family"] = [_map_instrument_family(i) for i in df["instrument"]]
+    df["ms_acquisition_scheme"] = [
+        _map_acquisition_scheme(a, pool)
+        for a, pool in zip(df["acquisition_mode"], df["measured_pool"], strict=True)
+    ]
+    df["ms_analyzer_family"] = [
+        _map_analyzer_family(i, r)
+        for i, r in zip(df["instrument"], df["ms1_resolution_tier"], strict=True)
+    ]
     df["ms_ion_mobility"] = [
         _map_ion_mobility(a, i)
         for a, i in zip(df["acquisition_mode"], df["instrument"], strict=True)
     ]
-    df["ms_extraction_method"] = [_map_extraction(e) for e in df["extraction_method"]]
-    df["ms_pulldown_antibody"] = [_map_antibody(a) for a in df["ip_antibody"]]
-    df["ms_mhc_construct"] = [
-        _map_mhc_construct(mc, ab, nm)
-        for mc, ab, nm in zip(
-            df["mhc_construct"], df["ip_antibody"], df["normalization_method"], strict=True
-        )
-    ]
-    df["ms_prep_protocol"] = [
-        _map_prep(p, a) for p, a in zip(df["prep_protocol"], df["ip_antibody"], strict=True)
-    ]
-    df["ms_search_engine"] = [_map_search_engine(e) for e in df["search_engine"]]
     df["ms_search_mode"] = [
         _map_search(e, a) for e, a in zip(df["search_engine"], df["acquisition_mode"], strict=True)
     ]
-    df["ms_rescoring_method"] = [_map_rescoring(e) for e in df["search_engine"]]
-    df["ms_quant_normalization"] = [
-        _map_quant_norm(nm, u)
-        for nm, u in zip(df["normalization_method"], df["measurement_unit"], strict=True)
+    df["ms_rescoring_method"] = [
+        _map_rescoring(e, pmid_eng.get(pid, ""))
+        for e, pid in zip(df["search_engine"], pmids, strict=True)
     ]
     df["ms_id_evidence_norm"] = [_map_id_evidence(ev) for ev in df["ms_id_evidence"]]
-    df["ms_resolution_tier"] = [_map_res(r) for r in df["ms1_resolution_tier"]]
-    df["ms_quant_level"] = [_map_qlevel(q) for q in df["quantification_level"]]
-    df["ms_labeling"] = [_map_labeling(u) for u in df["measurement_unit"]]
 
-    # Validate a sample row against Presto's strict 18-axis MS_ASSAY_VOCAB contract
+    # Validate a sample row against Presto's strict 10-axis orthogonal MS_ASSAY_VOCAB contract
     r0 = df.iloc[0]
     validate_ms_assay_context(
         {
-            "acquisition_mode": str(r0["ms_acquisition_mode"]),
-            "acquisition_scheme": str(r0["ms_acquisition_scheme"]),
-            "instrument_family": str(r0["ms_instrument_family"]),
-            "ion_mobility": str(r0["ms_ion_mobility"]),
-            "extraction_method": str(r0["ms_extraction_method"]),
-            "pulldown_antibody": str(r0["ms_pulldown_antibody"]),
-            "mhc_construct": str(r0["ms_mhc_construct"]),
+            "alkylation_state": str(r0["ms_alkylation_state"]),
+            "labeling_chemistry": str(r0["ms_labeling"]),
+            "fragmentation_mode": str(r0["ms_fragmentation_mode"]),
             "prep_protocol": str(r0["ms_prep_protocol"]),
-            "search_engine": str(r0["ms_search_engine"]),
+            "acquisition_scheme": str(r0["ms_acquisition_scheme"]),
+            "analyzer_family": str(r0["ms_analyzer_family"]),
+            "ion_mobility": str(r0["ms_ion_mobility"]),
             "search_mode": str(r0["ms_search_mode"]),
             "rescoring_method": str(r0["ms_rescoring_method"]),
-            "quant_normalization": str(r0["ms_quant_normalization"]),
             "id_evidence": str(r0["ms_id_evidence_norm"]),
-            "ms1_resolution_tier": str(r0["ms_resolution_tier"]),
-            "quantification_level": str(r0["ms_quant_level"]),
-            "labeling_chemistry": str(r0["ms_labeling"]),
         }
     )
 
@@ -537,7 +475,10 @@ def build_wave11(
             "observed_rows": int(len(obs_sel)),
             "below_lod_rows": int(g_sel["is_below_lod"].sum()),
             "n_runs": int(g_sel["run_group_id"].nunique()),
-            "acq": sorted(set(g_sel["ms_acquisition_mode"])),
+            "acq": sorted(set(g_sel["ms_acquisition_scheme"])),
+            "frag": sorted(set(g_sel["ms_fragmentation_mode"])),
+            "alk": sorted(set(g_sel["ms_alkylation_state"])),
+            "rescore": sorted(set(g_sel["ms_rescoring_method"])),
             "log10_p10_p50_p90": [round(float(q10), 2), round(float(q50), 2), round(float(q90), 2)],
         }
         parts.append(g_sel)
@@ -605,22 +546,20 @@ def build_wave11(
                 )
                 qual = "<"
             ms_ctx = {
-                "acquisition_mode": str(row.ms_acquisition_mode),
-                "acquisition_scheme": str(row.ms_acquisition_scheme),
-                "instrument_family": str(row.ms_instrument_family),
-                "ion_mobility": str(row.ms_ion_mobility),
-                "extraction_method": str(row.ms_extraction_method),
-                "pulldown_antibody": str(row.ms_pulldown_antibody),
-                "mhc_construct": str(row.ms_mhc_construct),
-                "prep_protocol": str(row.ms_prep_protocol),
-                "search_engine": str(row.ms_search_engine),
-                "search_mode": str(row.ms_search_mode),
-                "rescoring_method": str(row.ms_rescoring_method),
-                "quant_normalization": str(row.ms_quant_normalization),
-                "id_evidence": str(row.ms_id_evidence_norm),
-                "ms1_resolution_tier": str(row.ms_resolution_tier),
-                "quantification_level": str(row.ms_quant_level),
-                "labeling_chemistry": str(row.ms_labeling),
+                k: v
+                for k, v in (
+                    ("alkylation_state", str(row.ms_alkylation_state)),
+                    ("labeling_chemistry", str(row.ms_labeling)),
+                    ("fragmentation_mode", str(row.ms_fragmentation_mode)),
+                    ("prep_protocol", str(row.ms_prep_protocol)),
+                    ("acquisition_scheme", str(row.ms_acquisition_scheme)),
+                    ("analyzer_family", str(row.ms_analyzer_family)),
+                    ("ion_mobility", str(row.ms_ion_mobility)),
+                    ("search_mode", str(row.ms_search_mode)),
+                    ("rescoring_method", str(row.ms_rescoring_method)),
+                    ("id_evidence", str(row.ms_id_evidence_norm)),
+                )
+                if v and v != "unknown"
             }
             ep_unit = str(getattr(row, "measurement_unit", "") or "peak_area").strip().lower()
             base_sfx = "tmt_intensity" if "tmt" in ep_unit else "peak_area"
@@ -629,7 +568,7 @@ def build_wave11(
                 ep_pfx = "dia"
             elif sch in ("dda", "dda_pasef"):
                 ep_pfx = "dda"
-            elif sch in ("surequant", "tomahaq_ms3", "prm", "mrm"):
+            elif sch in ("targeted_ms2", "targeted_ms3"):
                 ep_pfx = "targeted"
             else:
                 ep_pfx = "shotgun"
@@ -697,11 +636,15 @@ def build_wave11(
                 if sp == "train" and is_protected(pep):
                     continue
                 ms_ctx_p = {
-                    "acquisition_mode": str(row.ms_acquisition_mode),
-                    "acquisition_scheme": str(row.ms_acquisition_scheme),
-                    "instrument_family": str(row.ms_instrument_family),
-                    "ion_mobility": str(row.ms_ion_mobility),
-                    "labeling_chemistry": str(row.ms_labeling),
+                    k: v
+                    for k, v in (
+                        ("alkylation_state", str(row.ms_alkylation_state)),
+                        ("labeling_chemistry", str(row.ms_labeling)),
+                        ("acquisition_scheme", str(row.ms_acquisition_scheme)),
+                        ("analyzer_family", str(row.ms_analyzer_family)),
+                        ("ion_mobility", str(row.ms_ion_mobility)),
+                    )
+                    if v and v != "unknown"
                 }
                 phys_list.append(
                     Observation(
@@ -740,11 +683,15 @@ def build_wave11(
                 if sp == "train" and is_protected(pep):
                     continue
                 ms_ctx_p = {
-                    "acquisition_mode": str(row.ms_acquisition_mode),
-                    "acquisition_scheme": str(row.ms_acquisition_scheme),
-                    "instrument_family": str(row.ms_instrument_family),
-                    "ion_mobility": str(row.ms_ion_mobility),
-                    "labeling_chemistry": str(row.ms_labeling),
+                    k: v
+                    for k, v in (
+                        ("alkylation_state", str(row.ms_alkylation_state)),
+                        ("labeling_chemistry", str(row.ms_labeling)),
+                        ("acquisition_scheme", str(row.ms_acquisition_scheme)),
+                        ("analyzer_family", str(row.ms_analyzer_family)),
+                        ("ion_mobility", str(row.ms_ion_mobility)),
+                    )
+                    if v and v != "unknown"
                 }
                 phys_list.append(
                     Observation(

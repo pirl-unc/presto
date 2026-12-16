@@ -1740,35 +1740,26 @@ def compute_v8_dia_dda_contrast_loss(
 
     Supervises ``elution_quantity_dia(z_ms, e_dia) - elution_quantity_dda(z_ms, e_dda)``
     against centered ``log10(DIA) - log10(DDA)`` via Smooth-L1 + Pearson correlation,
-    supervising BOTH the distinct DIA vs. DDA intensity heads AND the rich 18-axis
-    ``MS_ASSAY_VOCAB`` covariates (instrument, search engine, normalization) without touching Q0/Q3!
+    supervising BOTH the distinct DIA vs. DDA intensity heads AND the 10 orthogonal low-rank
+    ``MS_ASSAY_VOCAB`` covariates without touching Q0/Q3!
     """
     if len(peptides) < 3:
         return None, {}
     dev = next(model.parameters()).device
     dt = next(model.parameters()).dtype
     dia_m = dia_assay or {
-        "acquisition_mode": "dia_orbitrap",
         "acquisition_scheme": "dia",
-        "instrument_family": "orbitrap_fusion_lumos_eclipse",
+        "analyzer_family": "orbitrap_high_res",
         "ion_mobility": "none",
-        "ms1_resolution_tier": "high_res",
-        "search_engine": "diann",
-        "search_mode": "library_free_dia",
-        "rescoring_method": "diann_nn",
-        "quant_normalization": "diann_precursor_norm",
-        "quantification_level": "peptide",
+        "fragmentation_mode": "hcd",
+        "search_mode": "spectral_library_dia",
     }
     dda_m = dda_assay or {
-        "acquisition_mode": "dda_orbitrap",
         "acquisition_scheme": "dda",
-        "instrument_family": "orbitrap_fusion_lumos_eclipse",
+        "analyzer_family": "orbitrap_high_res",
         "ion_mobility": "none",
-        "ms1_resolution_tier": "high_res",
-        "search_engine": "ionquant",
-        "search_mode": "database_search",
-        "quant_normalization": "maxlfq",
-        "quantification_level": "peptide",
+        "fragmentation_mode": "hcd",
+        "search_mode": "hybrid",
     }
     mu_dia, _ = model.predict_ms_intensity_component(peptides, paradigm="dia", ms_assay=dia_m)
     mu_dda, _ = model.predict_ms_intensity_component(peptides, paradigm="dda", ms_assay=dda_m)
@@ -2127,7 +2118,8 @@ def build_v8_param_groups(
         if any(k in name for k in scalar_keys):
             scalar_params.append(p)
             continue
-        no_wd = (
+        is_ms_axis = name.startswith(("output_types.ms_axis_emb.", "output_types.ms_axis_proj."))
+        no_wd = (not is_ms_axis) and (
             p.ndim < 2
             or name.endswith(".bias")
             or "norm" in name.lower()

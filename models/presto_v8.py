@@ -50,7 +50,12 @@ from ..data.biology_sequences import (
 from ..data.ectodomain import STANDARD_RECEPTOR_BUNDLE, ReceptorInput, resolve_receptor
 from ..data.modular import AA, SOURCE_LOCALIZATIONS, Observation
 from .encoders import SequenceEncoder
-from .ms_assay import MS_ASSAY_AXES, MS_ASSAY_VOCAB, infer_ms_acquisition_paradigm
+from .ms_assay import (
+    MS_ASSAY_AXES,
+    MS_ASSAY_VOCAB,
+    canonicalize_ms_assay_context,
+    infer_ms_acquisition_paradigm,
+)
 from .presto_v6 import (
     DEFAULT_BINDING_ENDPOINTS,
     DEFAULT_CELL_TYPES,
@@ -1318,15 +1323,18 @@ class OutputTypeEmbedder(nn.Module):
                 if val != "unknown"
             }
         )
-        # Physical MS measurement axes (alkylation, fragmentation, acquisition, resolution)
+        # Low-rank orthogonal MS measurement axes (10 axes, d_ms=32 -> d_model; exact 0 at unknown!)
+        self.ms_axis_rank = min(32, self.d_model)
         self.ms_axis_emb = nn.ParameterDict(
             {
-                f"{axis}__{val}": nn.Parameter(torch.zeros(self.d_model))
+                f"{axis}__{val}": nn.Parameter(torch.zeros(self.ms_axis_rank))
                 for axis in MS_ASSAY_AXES
                 for val in MS_ASSAY_VOCAB[axis]
                 if val != "unknown"
             }
         )
+        self.ms_axis_proj = nn.Linear(self.ms_axis_rank, self.d_model, bias=False)
+        nn.init.normal_(self.ms_axis_proj.weight, std=1.0 / math.sqrt(self.ms_axis_rank))
         # Optional T-cell protocol axes (strictly Q5 readout, exact 0 when omitted!)
         self.tcell_proto_emb = nn.ParameterDict(
             {
@@ -1391,16 +1399,19 @@ class OutputTypeEmbedder(nn.Module):
         device: torch.device,
         dtype: torch.dtype,
     ) -> torch.Tensor:
-        out = torch.zeros((self.d_model,), device=device, dtype=dtype)
-        if not ms_assay:
-            return out
-        for axis, val in ms_assay.items():
-            if not val or val == "unknown":
-                continue
+        canon = canonicalize_ms_assay_context(ms_assay)
+        if not canon:
+            return torch.zeros((self.d_model,), device=device, dtype=dtype)
+        raw = torch.zeros((self.ms_axis_rank,), device=device, dtype=dtype)
+        any_hit = False
+        for axis, val in canon.items():
             k = f"{axis}__{val}"
             if k in self.ms_axis_emb:
-                out = out + self.ms_axis_emb[k].to(device=device, dtype=dtype)
-        return out
+                raw = raw + self.ms_axis_emb[k].to(device=device, dtype=dtype)
+                any_hit = True
+        if not any_hit:
+            return torch.zeros((self.d_model,), device=device, dtype=dtype)
+        return F.linear(raw, self.ms_axis_proj.weight.to(device=device, dtype=dtype))
 
     def embed_tcell_protocol(
         self,
@@ -3314,7 +3325,8 @@ class PrestoV8(nn.Module):
         """Predict strictly MHC-free MS intensity bias ``(mu, log_var)`` for a given paradigm.
 
         Uses distinct canonical readout heads ``elution_quantity_{dda,dia,targeted}`` (or
-        marginalized ``elution_quantity``) parameterized by all 18 ``MS_ASSAY_VOCAB`` axes.
+        marginalized ``elution_quantity``) parameterized by the 10 orthogonal low-rank
+        ``MS_ASSAY_VOCAB`` axes.
         """
         dev = next(self.parameters()).device
         dt = next(self.parameters()).dtype

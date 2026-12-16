@@ -81,8 +81,17 @@ case "${ARM}" in
       --run-name "V85d_joint_wave11_s${SEED}" \
       "${COMMON_ARGS[@]}"
     ;;
+  v85f)
+    /Users/iskander/code/shared-virtual-env/bin/runplz "${BACKEND}" ${BACKEND_FLAGS[@]+"${BACKEND_FLAGS[@]}"} \
+      scripts/runplz_presto_v6.py \
+      --outputs-dir "modal_runs/2026-12-16_v85f_progressive_diadda10lr_fp16_${SIZE}_s${SEED}_${BACKEND}_${GPU}" \
+      --run-name "V85f_progressive_diadda10lr_fp16_s${SEED}" \
+      --progressive-curriculum \
+      --stage1b-mhc-weight 0.0 \
+      "${COMMON_ARGS[@]}"
+    ;;
   *)
-    echo "Unknown ARM=${ARM}; expected progressive or joint" >&2
+    echo "Unknown ARM=${ARM}; expected progressive, joint, or v85f" >&2
     exit 1
     ;;
 esac

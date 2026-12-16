@@ -2079,44 +2079,49 @@ def test_v85e_progressive_schedule_wave11_run_lod_and_param_groups() -> None:
     assert m_empty["loss_stage1b_total"] > 0.0
 
 
-def test_v85f_distinct_dia_dda_targeted_heads_18axes_and_mhc_free_rt_im() -> None:
-    """Verify distinct DIA vs DDA vs Targeted intensity heads, 18 MS axes, and MHC-free RT/IM."""
+def test_v85f_distinct_dia_dda_targeted_heads_10axes_lowrank_and_mhc_free_rt_im() -> None:
+    """Verify distinct DIA/DDA/Targeted heads, 10 low-rank MS axes, and MHC-free RT/IM."""
     from presto.data.modular_quantitative import QuantitativeDomain
     from presto.models.ms_assay import (
         MS_ASSAY_AXES,
+        canonicalize_ms_assay_context,
         infer_ms_acquisition_paradigm,
         validate_ms_assay_context,
     )
     from presto.models.presto_v8_ensemble import PrestoV8Ensemble
     from presto.training.train_v8 import train_step_v8
 
-    assert len(MS_ASSAY_AXES) >= 18
+    assert len(MS_ASSAY_AXES) == 10
     dia_ctx = {
-        "acquisition_mode": "dia_orbitrap",
-        "acquisition_scheme": "dia",
-        "instrument_family": "orbitrap_exploris_480",
-        "ion_mobility": "none",
-        "extraction_method": "whole_cell_ip",
-        "pulldown_antibody": "w632_pan_hla1",
-        "mhc_construct": "endogenous_wildtype",
-        "prep_protocol": "acid_elution_ip",
-        "search_engine": "diann",
-        "search_mode": "library_free_dia",
-        "rescoring_method": "diann_nn",
-        "quant_normalization": "diann_precursor_norm",
-        "id_evidence": "msms_direct",
-        "quantification_level": "peptide",
-        "ms1_resolution_tier": "high_res",
+        "alkylation_state": "alkylated",
         "labeling_chemistry": "label_free",
+        "fragmentation_mode": "hcd",
+        "prep_protocol": "acid_elution_ip",
+        "acquisition_scheme": "dia",
+        "analyzer_family": "orbitrap_high_res",
+        "ion_mobility": "none",
+        "search_mode": "library_free_dia",
+        "rescoring_method": "dl_neural_rescore",
+        "id_evidence": "msms_direct",
     }
     dda_ctx = {
-        "acquisition_mode": "dda_timstof_pasef",
+        "alkylation_state": "open_cysteinylation",
+        "labeling_chemistry": "label_free",
+        "fragmentation_mode": "hcd",
+        "prep_protocol": "acid_elution_ip",
         "acquisition_scheme": "dda_pasef",
-        "instrument_family": "timstof_pro_flex",
+        "analyzer_family": "timstof",
         "ion_mobility": "tims_pasef",
+        "search_mode": "hybrid",
+        "rescoring_method": "dl_neural_rescore",
+        "id_evidence": "match_between_runs",
+    }
+    # Legacy 18-axis / older shard dicts remain valid and canonicalize identically!
+    legacy_dda_ctx = {
+        "acquisition_mode": "dda_timstof_pasef",
+        "instrument_family": "timstof_pro_flex",
         "extraction_method": "whole_cell_ip",
         "pulldown_antibody": "w632_pan_hla1",
-        "prep_protocol": "acid_elution_ip",
         "search_engine": "peaks_db",
         "search_mode": "hybrid",
         "rescoring_method": "ms2rescore_ml",
@@ -2125,9 +2130,13 @@ def test_v85f_distinct_dia_dda_targeted_heads_18axes_and_mhc_free_rt_im() -> Non
         "quantification_level": "precursor",
         "ms1_resolution_tier": "high_res",
         "labeling_chemistry": "label_free",
+        "alkylation_state": "open_cysteinylation",
+        "fragmentation_mode": "hcd",
     }
     validate_ms_assay_context(dia_ctx)
     validate_ms_assay_context(dda_ctx)
+    validate_ms_assay_context(legacy_dda_ctx)
+    assert canonicalize_ms_assay_context(legacy_dda_ctx) == dda_ctx
     assert infer_ms_acquisition_paradigm("elution_quantity:dia_peak_area", dia_ctx) == "dia"
     assert infer_ms_acquisition_paradigm("elution_quantity:dda_peak_area", dda_ctx) == "dda"
     assert infer_ms_acquisition_paradigm("elution_quantity:targeted_intensity", None) == "targeted"
@@ -2149,6 +2158,32 @@ def test_v85f_distinct_dia_dda_targeted_heads_18axes_and_mhc_free_rt_im() -> Non
         readout_mode="split_linear",
     )
     model = PrestoV8(cfg)
+    assert model.output_types.ms_axis_rank == 32
+    # Exact 0.0 at unknown / empty AND identical embedding for canonical vs legacy dict!
+    dev, dt = torch.device("cpu"), torch.float32
+    assert float(model.output_types.embed_ms_assay(None, device=dev, dtype=dt).abs().max()) == 0.0
+    assert (
+        float(
+            model.output_types.embed_ms_assay({"alkylation_state": "unknown"}, device=dev, dtype=dt)
+            .abs()
+            .max()
+        )
+        == 0.0
+    )
+    with torch.no_grad():
+        for p in model.output_types.ms_axis_emb.values():
+            p.normal_(0.0, 0.2)
+    e_canon = model.output_types.embed_ms_assay(dda_ctx, device=dev, dtype=dt)
+    e_leg = model.output_types.embed_ms_assay(legacy_dda_ctx, device=dev, dtype=dt)
+    assert float((e_canon - e_leg).abs().max().item()) < 1e-6
+    assert (
+        float(
+            model.output_types.embed_ms_assay({"alkylation_state": "unknown"}, device=dev, dtype=dt)
+            .abs()
+            .max()
+        )
+        == 0.0
+    )
     model.eval()
     a2 = _mhc_a2()
     dr1 = _mhc_dr1()

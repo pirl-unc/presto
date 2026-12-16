@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 import math
-from typing import Mapping
+from typing import Mapping, cast
 
 import torch
 from torch import nn
@@ -27,10 +27,12 @@ _AA20 = "ACDEFGHIKLMNPQRSTVWY"
 _AA_TO_ID: dict[str, int] = {aa: idx for idx, aa in enumerate(_AA20)}
 PEP_BIOPHYS_DIM = 25
 
-#: Canonical categorical MS protocol axes that dramatically alter peptide MS detectability
-#: and intensity across sample prep, instrument hardware, and computational pipelines.
+#: Canonical orthogonal MS protocol axes (10 physical/algorithmic axes; exact 0.0 at "unknown").
+#: Legacy keys (acquisition_mode, instrument_family, ms1_resolution_tier, extraction_method,
+#: pulldown_antibody, mhc_construct, search_engine, quant_normalization, quantification_level)
+#: are transparently mapped via ``canonicalize_ms_assay_context()`` for full shard compatibility.
 MS_ASSAY_VOCAB: dict[str, tuple[str, ...]] = {
-    # --- 1. Assay & Sample Prep Conditions ---
+    # --- 1. Sample Prep & Chemistry (4 axes) ---
     "alkylation_state": (
         "unalkylated",
         "alkylated",
@@ -47,18 +49,107 @@ MS_ASSAY_VOCAB: dict[str, tuple[str, ...]] = {
         "hcd",
         "cid",
         "ethcd_etd",
-        "uvpd",
         "unknown",
     ),
     "prep_protocol": (
         "acid_elution_ip",
         "mild_acid_surface",
         "soluble_mhc",
-        "enzymatic_digest",
         "strep_tag_ip",
         "mapp_proteasome_ip",
+        "enzymatic_digest",
         "ultrafiltration",
+        "whole_cell_lysate",
         "synthetic_assay",
+        "unknown",
+    ),
+    # --- 2. Acquisition Paradigm & Analyzer Physics (3 axes) ---
+    "acquisition_scheme": (
+        "dda",
+        "dda_pasef",
+        "dia",
+        "dia_pasef",
+        "targeted_ms2",
+        "targeted_ms3",
+        "unknown",
+    ),
+    "analyzer_family": (
+        "orbitrap_high_res",
+        "timstof",
+        "qtof_medium_res",
+        "ion_trap_low_res",
+        "triple_quad",
+        "unknown",
+    ),
+    "ion_mobility": (
+        "none",
+        "tims_pasef",
+        "faims",
+        "unknown",
+    ),
+    # --- 3. Computational Pipeline & Rescoring (3 axes) ---
+    "search_mode": (
+        "database_search",
+        "de_novo",
+        "hybrid",
+        "spectral_library_dia",
+        "library_free_dia",
+        "unknown",
+    ),
+    "rescoring_method": (
+        "none",
+        "ml_percolator",
+        "dl_neural_rescore",
+        "unknown",
+    ),
+    "id_evidence": (
+        "msms_direct",
+        "match_between_runs",
+        "unknown",
+    ),
+}
+
+MS_ASSAY_AXES: tuple[str, ...] = tuple(MS_ASSAY_VOCAB.keys())
+
+#: Legacy value aliases accepted on canonical axes for backward compatibility with older shards.
+_LEGACY_VALUE_ALIASES: dict[str, dict[str, str]] = {
+    "fragmentation_mode": {"uvpd": "unknown"},
+    "acquisition_scheme": {
+        "surequant": "targeted_ms2",
+        "prm": "targeted_ms2",
+        "mrm": "targeted_ms2",
+        "tomahaq_ms3": "targeted_ms3",
+    },
+    "rescoring_method": {
+        "percolator_mokapot": "ml_percolator",
+        "ms2rescore_ml": "dl_neural_rescore",
+        "diann_nn": "dl_neural_rescore",
+        "prosit_ml": "dl_neural_rescore",
+    },
+}
+
+#: Legacy axes retained for validation & deterministic canonicalization of older Parquet shards.
+MS_ASSAY_LEGACY_VOCAB: dict[str, tuple[str, ...]] = {
+    "acquisition_mode": (
+        "dda_orbitrap",
+        "dda_timstof_pasef",
+        "dia_orbitrap",
+        "dia_timstof",
+        "low_res_iontrap",
+        "targeted_ms",
+        "unknown",
+    ),
+    "ms1_resolution_tier": ("high_res", "medium_res", "low_res", "unknown"),
+    "instrument_family": (
+        "orbitrap_qe_hf_hfx",
+        "orbitrap_qe_classic",
+        "orbitrap_exploris_480",
+        "orbitrap_fusion_lumos_eclipse",
+        "orbitrap_ltq_elite_velos_ft",
+        "timstof_pro_flex",
+        "qtof_tripletof",
+        "triple_quad",
+        "mixed_orbitrap",
         "unknown",
     ),
     "extraction_method": (
@@ -91,52 +182,6 @@ MS_ASSAY_VOCAB: dict[str, tuple[str, ...]] = {
         "hipmhc_internal_std",
         "unknown",
     ),
-    # --- 2. Acquisition Paradigm & Instrument Hardware ---
-    "acquisition_mode": (
-        "dda_orbitrap",
-        "dda_timstof_pasef",
-        "dia_orbitrap",
-        "dia_timstof",
-        "low_res_iontrap",
-        "targeted_ms",
-        "unknown",
-    ),
-    "acquisition_scheme": (
-        "dda",
-        "dda_pasef",
-        "dia",
-        "dia_pasef",
-        "surequant",
-        "tomahaq_ms3",
-        "prm",
-        "mrm",
-        "unknown",
-    ),
-    "instrument_family": (
-        "orbitrap_qe_hf_hfx",
-        "orbitrap_qe_classic",
-        "orbitrap_exploris_480",
-        "orbitrap_fusion_lumos_eclipse",
-        "orbitrap_ltq_elite_velos_ft",
-        "timstof_pro_flex",
-        "qtof_tripletof",
-        "triple_quad",
-        "mixed_orbitrap",
-        "unknown",
-    ),
-    "ion_mobility": (
-        "none",
-        "tims_pasef",
-        "faims",
-        "unknown",
-    ),
-    "ms1_resolution_tier": (
-        "high_res",
-        "medium_res",
-        "low_res",
-        "unknown",
-    ),
-    # --- 3. Computational & Bioinformatic Pipeline ---
     "search_engine": (
         "diann",
         "spectronaut",
@@ -150,22 +195,6 @@ MS_ASSAY_VOCAB: dict[str, tuple[str, ...]] = {
         "multi_engine",
         "unknown",
     ),
-    "search_mode": (
-        "database_search",
-        "de_novo",
-        "hybrid",
-        "spectral_library_dia",
-        "library_free_dia",
-        "unknown",
-    ),
-    "rescoring_method": (
-        "none",
-        "ms2rescore_ml",
-        "percolator_mokapot",
-        "diann_nn",
-        "prosit_ml",
-        "unknown",
-    ),
     "quant_normalization": (
         "raw_unnormalized",
         "maxlfq",
@@ -175,20 +204,93 @@ MS_ASSAY_VOCAB: dict[str, tuple[str, ...]] = {
         "percent_total_intensity",
         "unknown",
     ),
-    "id_evidence": (
-        "msms_direct",
-        "match_between_runs",
-        "unknown",
-    ),
-    "quantification_level": (
-        "precursor",
-        "peptide",
-        "peptidoform",
-        "unknown",
-    ),
+    "quantification_level": ("precursor", "peptide", "peptidoform", "unknown"),
 }
 
-MS_ASSAY_AXES: tuple[str, ...] = tuple(MS_ASSAY_VOCAB.keys())
+
+def canonicalize_ms_assay_context(
+    ms_assay: Mapping[str, str] | None,
+) -> dict[str, str]:
+    """Deterministically normalize any canonical or legacy MS assay dict into the 10 canonical axes.
+
+    Omits ``"unknown"`` entries so an empty/all-unknown context returns ``{}``.
+    """
+    if not ms_assay:
+        return {}
+    out: dict[str, str] = {}
+
+    # 1. Direct canonical axes (with legacy value alias folding)
+    for axis in MS_ASSAY_AXES:
+        raw = ms_assay.get(axis)
+        if not isinstance(raw, str):
+            continue
+        v = raw.strip().lower()
+        if not v or v == "unknown":
+            continue
+        v = _LEGACY_VALUE_ALIASES.get(axis, {}).get(v, v)
+        if v != "unknown" and v in MS_ASSAY_VOCAB[axis]:
+            out[axis] = v
+
+    # 2. Fold legacy acquisition_mode -> acquisition_scheme + analyzer_family + ion_mobility
+    am = str(ms_assay.get("acquisition_mode", "") or "").strip().lower()
+    if am and am != "unknown":
+        if am == "dda_orbitrap":
+            out.setdefault("acquisition_scheme", "dda")
+            out.setdefault("analyzer_family", "orbitrap_high_res")
+        elif am == "dda_timstof_pasef":
+            out.setdefault("acquisition_scheme", "dda_pasef")
+            out.setdefault("analyzer_family", "timstof")
+            out.setdefault("ion_mobility", "tims_pasef")
+        elif am == "dia_orbitrap":
+            out.setdefault("acquisition_scheme", "dia")
+            out.setdefault("analyzer_family", "orbitrap_high_res")
+        elif am == "dia_timstof":
+            out.setdefault("acquisition_scheme", "dia_pasef")
+            out.setdefault("analyzer_family", "timstof")
+            out.setdefault("ion_mobility", "tims_pasef")
+        elif am == "low_res_iontrap":
+            out.setdefault("acquisition_scheme", "dda")
+            out.setdefault("analyzer_family", "ion_trap_low_res")
+        elif am == "targeted_ms":
+            out.setdefault("acquisition_scheme", "targeted_ms2")
+
+    # 3. Fold legacy instrument_family & ms1_resolution_tier -> analyzer_family
+    if "analyzer_family" not in out:
+        inst_f = str(ms_assay.get("instrument_family", "") or "").strip().lower()
+        if inst_f == "timstof_pro_flex":
+            out["analyzer_family"] = "timstof"
+        elif inst_f == "qtof_tripletof":
+            out["analyzer_family"] = "qtof_medium_res"
+        elif inst_f == "triple_quad":
+            out["analyzer_family"] = "triple_quad"
+        elif inst_f.startswith("orbitrap_") or inst_f == "mixed_orbitrap":
+            out["analyzer_family"] = "orbitrap_high_res"
+    if "analyzer_family" not in out:
+        tier = str(ms_assay.get("ms1_resolution_tier", "") or "").strip().lower()
+        if tier == "high_res":
+            out["analyzer_family"] = "orbitrap_high_res"
+        elif tier == "medium_res":
+            out["analyzer_family"] = "qtof_medium_res"
+        elif tier == "low_res":
+            out["analyzer_family"] = "ion_trap_low_res"
+
+    # 4. Fold legacy extraction_method / pulldown_antibody / mhc_construct -> prep_protocol
+    if "prep_protocol" not in out:
+        ext = str(ms_assay.get("extraction_method", "") or "").strip().lower()
+        ab = str(ms_assay.get("pulldown_antibody", "") or "").strip().lower()
+        mc = str(ms_assay.get("mhc_construct", "") or "").strip().lower()
+        if ext == "whole_cell_lysate":
+            out["prep_protocol"] = "whole_cell_lysate"
+        elif ext == "proteasome_mapp_ip" or ab == "anti_20s_mapp":
+            out["prep_protocol"] = "mapp_proteasome_ip"
+        elif ext == "synthetic_pool":
+            out["prep_protocol"] = "synthetic_assay"
+        elif ab == "strep_tactin" or mc == "strep_tagged_soluble":
+            out["prep_protocol"] = "strep_tag_ip"
+        elif ext == "whole_cell_ip":
+            out["prep_protocol"] = "acid_elution_ip"
+
+    return out
 
 
 def infer_ms_acquisition_paradigm(
@@ -198,7 +300,7 @@ def infer_ms_acquisition_paradigm(
     """Resolve MS acquisition paradigm: ``'dia'``, ``'dda'``, ``'targeted'``, or ``'unknown'``.
 
     Checks explicit endpoint domain prefix first (e.g. ``elution_quantity:dia_*``),
-    then ``acquisition_scheme``, then ``acquisition_mode`` and ``search_mode``.
+    then canonicalized ``acquisition_scheme`` and ``search_mode``.
     """
     ep = str(endpoint or "").strip().lower()
     if ":" in ep:
@@ -210,21 +312,15 @@ def infer_ms_acquisition_paradigm(
         if dom.startswith(("targeted_", "surequant", "tomahaq", "prm", "mrm")):
             return "targeted"
     if ms_assay:
-        sch = str(ms_assay.get("acquisition_scheme", "") or "").strip().lower()
+        canon = canonicalize_ms_assay_context(ms_assay)
+        sch = canon.get("acquisition_scheme", "")
         if sch in ("dia", "dia_pasef"):
             return "dia"
         if sch in ("dda", "dda_pasef"):
             return "dda"
-        if sch in ("surequant", "tomahaq_ms3", "prm", "mrm"):
+        if sch in ("targeted_ms2", "targeted_ms3"):
             return "targeted"
-        am = str(ms_assay.get("acquisition_mode", "") or "").strip().lower()
-        if am.startswith("dia"):
-            return "dia"
-        if am.startswith("dda") or am == "low_res_iontrap":
-            return "dda"
-        if am == "targeted_ms":
-            return "targeted"
-        sm = str(ms_assay.get("search_mode", "") or "").strip().lower()
+        sm = canon.get("search_mode", "")
         if "dia" in sm:
             return "dia"
     return "unknown"
@@ -269,14 +365,23 @@ def peptide_biophys_25(peptide: str) -> list[float]:
 
 
 def validate_ms_assay_context(ms_assay: Mapping[str, str]) -> None:
-    """Validate optional categorical MS protocol metadata against ``MS_ASSAY_VOCAB``."""
+    """Validate optional MS protocol metadata against ``MS_ASSAY_VOCAB`` (and legacy aliases)."""
     for axis, value in ms_assay.items():
-        if axis not in MS_ASSAY_VOCAB:
+        if axis in MS_ASSAY_VOCAB:
+            valid_vals = MS_ASSAY_VOCAB[axis]
+            legacy_vals = _LEGACY_VALUE_ALIASES.get(axis, {})
+            if not isinstance(value, str) or (value not in valid_vals and value not in legacy_vals):
+                raise ValueError(
+                    f"invalid ms_assay[{axis!r}]={value!r}; expected one of {valid_vals}"
+                )
+        elif axis in MS_ASSAY_LEGACY_VOCAB:
+            valid_legacy = MS_ASSAY_LEGACY_VOCAB[axis]
+            if not isinstance(value, str) or value not in valid_legacy:
+                raise ValueError(
+                    f"invalid ms_assay[{axis!r}]={value!r}; expected one of {valid_legacy}"
+                )
+        else:
             raise ValueError(f"unknown ms_assay axis {axis!r}; expected one of {MS_ASSAY_AXES}")
-        if not isinstance(value, str) or value not in MS_ASSAY_VOCAB[axis]:
-            raise ValueError(
-                f"invalid ms_assay[{axis!r}]={value!r}; expected one of {MS_ASSAY_VOCAB[axis]}"
-            )
 
 
 class MSAssayLayer(nn.Module):
@@ -303,6 +408,12 @@ class MSAssayLayer(nn.Module):
             }
         )
 
+    def _weight_dict(self, axis: str) -> nn.ParameterDict:
+        return cast(nn.ParameterDict, self.weights[axis])
+
+    def _bias_dict(self, axis: str) -> nn.ParameterDict:
+        return cast(nn.ParameterDict, self.biases[axis])
+
     def forward(
         self,
         peptide: str,
@@ -312,21 +423,21 @@ class MSAssayLayer(nn.Module):
         dtype: torch.dtype,
     ) -> torch.Tensor:
         """Return scalar protocol bias delta (`exact 0.0` when all axes are absent or unknown)."""
-        if not ms_assay:
+        canon = canonicalize_ms_assay_context(ms_assay)
+        if not canon:
             return torch.zeros((), device=device, dtype=dtype)
-        active: list[tuple[str, str]] = []
-        for axis, val in ms_assay.items():
-            if not val or val == "unknown":
-                continue
-            if axis in self.weights and val in self.weights[axis]:
-                active.append((axis, val))
+        active: list[tuple[str, str]] = [
+            (axis, val)
+            for axis, val in canon.items()
+            if axis in self.weights and val in self._weight_dict(axis)
+        ]
         if not active:
             return torch.zeros((), device=device, dtype=dtype)
         phi = torch.tensor(peptide_biophys_25(peptide), device=device, dtype=dtype)
         total = torch.zeros((), device=device, dtype=dtype)
         for axis, val in active:
-            w = self.weights[axis][val].to(device=device, dtype=dtype)
-            b = self.biases[axis][val].to(device=device, dtype=dtype)
+            w = self._weight_dict(axis)[val].to(device=device, dtype=dtype)
+            b = self._bias_dict(axis)[val].to(device=device, dtype=dtype)
             total = total + torch.dot(w, phi) + b
         return total
 
@@ -346,13 +457,12 @@ class MSAssayLayer(nn.Module):
         row_active_idxs: list[list[int]] = []
         active_row_positions: list[int] = []
         for idx, (_pep, ms_assay) in enumerate(items):
-            if not ms_assay:
+            canon = canonicalize_ms_assay_context(ms_assay)
+            if not canon:
                 continue
             r_idxs: list[int] = []
-            for axis, val in ms_assay.items():
-                if not val or val == "unknown":
-                    continue
-                if axis in self.weights and val in self.weights[axis]:
+            for axis, val in canon.items():
+                if axis in self.weights and val in self._weight_dict(axis):
                     ak = (axis, val)
                     ki = active_key_to_idx.get(ak)
                     if ki is None:
@@ -372,10 +482,12 @@ class MSAssayLayer(nn.Module):
         k_cnt = len(active_keys)
         m_cnt = len(active_row_positions)
         w_mat = torch.stack(
-            [self.weights[a][v].to(device=device, dtype=dtype) for a, v in active_keys], dim=0
+            [self._weight_dict(a)[v].to(device=device, dtype=dtype) for a, v in active_keys],
+            dim=0,
         )  # (K, 25)
         b_vec = torch.stack(
-            [self.biases[a][v].to(device=device, dtype=dtype) for a, v in active_keys], dim=0
+            [self._bias_dict(a)[v].to(device=device, dtype=dtype) for a, v in active_keys],
+            dim=0,
         )  # (K,)
         phi_rows = [peptide_biophys_25(items[pos][0]) for pos in active_row_positions]
         act_rows = [[0.0] * k_cnt for _ in range(m_cnt)]
@@ -408,13 +520,12 @@ class MSAssayLayer(nn.Module):
         row_active_idxs: list[list[int]] = []
         active_row_positions: list[int] = []
         for idx, (_pep, ms_assay) in enumerate(items):
-            if not ms_assay:
+            canon = canonicalize_ms_assay_context(ms_assay)
+            if not canon:
                 continue
             r_idxs: list[int] = []
-            for axis, val in ms_assay.items():
-                if not val or val == "unknown":
-                    continue
-                if axis in self.weights and val in self.weights[axis]:
+            for axis, val in canon.items():
+                if axis in self.weights and val in self._weight_dict(axis):
                     ak = (axis, val)
                     ki = active_key_to_idx.get(ak)
                     if ki is None:
@@ -432,10 +543,12 @@ class MSAssayLayer(nn.Module):
         k_cnt = len(active_keys)
         m_cnt = len(active_row_positions)
         w_mat = torch.stack(
-            [self.weights[a][v].to(device=device, dtype=dtype) for a, v in active_keys], dim=0
+            [self._weight_dict(a)[v].to(device=device, dtype=dtype) for a, v in active_keys],
+            dim=0,
         )
         b_vec = torch.stack(
-            [self.biases[a][v].to(device=device, dtype=dtype) for a, v in active_keys], dim=0
+            [self._bias_dict(a)[v].to(device=device, dtype=dtype) for a, v in active_keys],
+            dim=0,
         )
         phi_rows = [_peptide_biophys_25_cached(items[pos][0]) for pos in active_row_positions]
         act_rows = [[0.0] * k_cnt for _ in range(m_cnt)]
@@ -456,7 +569,9 @@ class MSAssayLayer(nn.Module):
     def l2_penalty(self) -> torch.Tensor:
         """Sum of squared protocol weights (excludes scalar intercepts) for L2 regularization."""
         terms = [
-            p.square().sum() for axis_dict in self.weights.values() for p in axis_dict.values()
+            p.square().sum()
+            for axis in self.weights.keys()
+            for p in self._weight_dict(axis).values()
         ]
         if not terms:
             return torch.zeros(())
@@ -466,8 +581,10 @@ class MSAssayLayer(nn.Module):
 __all__ = [
     "MSAssayLayer",
     "MS_ASSAY_AXES",
+    "MS_ASSAY_LEGACY_VOCAB",
     "MS_ASSAY_VOCAB",
     "PEP_BIOPHYS_DIM",
+    "canonicalize_ms_assay_context",
     "infer_ms_acquisition_paradigm",
     "peptide_biophys_25",
     "validate_ms_assay_context",

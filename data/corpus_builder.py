@@ -369,24 +369,40 @@ def _normalize_ms_assay(row_dict: dict[str, Any]) -> dict[str, str]:
                 out["alkylation_state"] = "unalkylated"
 
     prep = _s(row_dict.get("prep_protocol")).lower()
-    if prep in ("acid_elution_ip", "mild_acid_surface", "soluble_mhc", "enzymatic_digest"):
+    if prep in (
+        "acid_elution_ip",
+        "mild_acid_surface",
+        "soluble_mhc",
+        "strep_tag_ip",
+        "mapp_proteasome_ip",
+        "enzymatic_digest",
+        "ultrafiltration",
+        "whole_cell_lysate",
+        "synthetic_assay",
+    ):
         out["prep_protocol"] = prep
 
     smode = _s(row_dict.get("search_mode")).lower()
     if smode in ("database_search", "de_novo", "hybrid"):
         out["search_mode"] = smode
 
-    tier = _s(row_dict.get("ms1_resolution_tier")).lower()
-    if tier in ("high_res", "medium_res", "low_res"):
-        out["ms1_resolution_tier"] = tier
+    eng = (
+        _s(row_dict.get("search_engine")) + " " + _s(row_dict.get("search_engine_family"))
+    ).lower()
+    if any(tok in eng for tok in ("ms2rescore", "msbooster", "prosit", "dia-nn", "diann")):
+        out["rescoring_method"] = "dl_neural_rescore"
+    elif any(tok in eng for tok in ("percolator", "mokapot")):
+        out["rescoring_method"] = "ml_percolator"
 
+    tier = _s(row_dict.get("ms1_resolution_tier")).lower()
     acq = _s(row_dict.get("acquisition_mode")).lower()
     inst = _s(row_dict.get("instrument")).lower()
     inst_fam = _s(row_dict.get("instrument_family")).lower()
-    if acq or inst or inst_fam:
+    if acq or inst or inst_fam or tier:
         is_dia = "dia" in acq or "independent" in acq or "swath" in acq
         is_dda = "dda" in acq or "dependent" in acq
         is_tims = "timstof" in inst or "pasef" in acq or "pasef" in inst or inst_fam == "timstof"
+        is_faims = "faims" in inst or "faims" in acq
         is_orbi = inst_fam == "orbitrap" or any(
             tok in inst
             for tok in (
@@ -401,15 +417,37 @@ def _normalize_ms_assay(row_dict: dict[str, Any]) -> dict[str, str]:
             )
         )
         if is_dia and is_tims:
-            out["acquisition_mode"] = "dia_timstof"
+            out["acquisition_scheme"] = "dia_pasef"
         elif is_dia:
-            out["acquisition_mode"] = "dia_orbitrap"
+            out["acquisition_scheme"] = "dia"
         elif is_dda and is_tims:
-            out["acquisition_mode"] = "dda_timstof_pasef"
-        elif is_dda and is_orbi:
-            out["acquisition_mode"] = "dda_orbitrap"
-        elif "ion trap" in inst or "ltq" in inst or inst_fam == "ion_trap":
-            out["acquisition_mode"] = "low_res_iontrap"
+            out["acquisition_scheme"] = "dda_pasef"
+        elif is_dda:
+            out["acquisition_scheme"] = "dda"
+        elif "prm" in acq or "mrm" in acq or "srm" in acq or "surequant" in acq:
+            out["acquisition_scheme"] = "targeted_ms2"
+        elif "tomahaq" in acq:
+            out["acquisition_scheme"] = "targeted_ms3"
+
+        if is_tims:
+            out["analyzer_family"] = "timstof"
+            out["ion_mobility"] = "tims_pasef"
+        elif is_faims:
+            out["ion_mobility"] = "faims"
+        elif acq or inst:
+            out["ion_mobility"] = "none"
+
+        if "analyzer_family" not in out:
+            if "tripletof" in inst or "q-tof" in inst or "qtof" in inst or inst_fam == "tof":
+                out["analyzer_family"] = "qtof_medium_res"
+            elif "qqq" in inst or "tsq" in inst or "triple quad" in inst:
+                out["analyzer_family"] = "triple_quad"
+            elif "ion trap" in inst or inst_fam == "ion_trap" or tier == "low_res":
+                out["analyzer_family"] = "ion_trap_low_res"
+            elif is_orbi or tier == "high_res":
+                out["analyzer_family"] = "orbitrap_high_res"
+            elif tier == "medium_res":
+                out["analyzer_family"] = "qtof_medium_res"
 
     lbl = (_s(row_dict.get("labeling")) or _s(row_dict.get("quantification_method"))).lower()
     if lbl:
