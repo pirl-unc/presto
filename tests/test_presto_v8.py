@@ -1514,3 +1514,85 @@ def test_two_tier_protected_core_famo_bounds_hold_under_adversarial_spikes() -> 
     aux_share = 1.0 - core_share
     assert core_share >= 0.785, f"Protected core budget eroded: {core_share}"
     assert aux_share <= 0.215 + 1e-6, f"Auxiliary tasks exceeded cap: {aux_share}"
+
+
+def test_v8_strict_ensemble_loader_total_variance_and_gate4(tmp_path: object) -> None:
+    """Verify strict=True loader, Law of Total Variance, and Gate 4 on 3-seed ensemble."""
+    from dataclasses import asdict
+    from pathlib import Path
+
+    root = Path(str(tmp_path))
+
+    from presto.models.presto_v8_ensemble import PrestoV8Ensemble, load_v8_checkpoint_strict
+    from presto.training.v6_release_gates import run_v6_mechanistic_audit
+
+    cfg = PrestoV8Config(
+        d_model=48,
+        n_layers=1,
+        n_heads=4,
+        d_ff=96,
+        dropout=0.0,
+        n_q0_layers=1,
+        n_core_slots=10,
+        n_core_candidates=4,
+        d_ctx=32,
+        q0_arch="poly_grid_geom_attn",
+        readout_mode="split_linear",
+    )
+    ckpts = []
+    for seed in (42, 43, 44):
+        torch.manual_seed(seed)
+        m = PrestoV8(cfg)
+        cp = root / f"seed_{seed}.pt"
+        torch.save(
+            {
+                "step": 1000,
+                "run_id": f"r_{seed}",
+                "run_name": "test_ens",
+                "size_preset": "tiny",
+                "model_config": asdict(cfg),
+                "model_state": m.state_dict(),
+            },
+            cp,
+        )
+        ckpts.append(cp)
+
+    loaded = [load_v8_checkpoint_strict(cp, device="cpu", use_ema=False)[0] for cp in ckpts]
+    ens = PrestoV8Ensemble(loaded)
+    assert ens.n_members == 3
+
+    a2 = _mhc_a2()
+    dr1 = _mhc_dr1()
+    rows = [
+        Observation(
+            observation_id="e1",
+            source="iedb",
+            endpoint="ic50",
+            peptide="NLVPMVATV",
+            mhc=(a2,),
+            value=50.0,
+            unit="nM",
+            qualifier="=",
+        ),
+        Observation(
+            observation_id="e2",
+            source="iedb",
+            endpoint="ic50",
+            peptide="AAAPKYVKQNTLKLATGGG",
+            mhc=(dr1,),
+            value=120.0,
+            unit="nM",
+            qualifier="=",
+        ),
+    ]
+    out_m = [m.forward_batch(rows, compute_receptors=False) for m in loaded]
+    out_e = ens.forward_batch(rows, compute_receptors=False)
+    expected_mu = torch.stack([o["primary_mu"] for o in out_m], dim=0).mean(dim=0)
+    assert torch.allclose(out_e["primary_mu"], expected_mu, atol=1e-5)
+    # Epistemic disagreement strictly increases total predictive variance vs mean aleatoric variance
+    mean_alea = torch.stack([o["primary_log_var"].exp() for o in out_m], dim=0).mean(dim=0)
+    assert (out_e["primary_log_var"].exp() >= mean_alea - 1e-5).all()
+
+    mech = run_v6_mechanistic_audit(ens, mhc_cls1=a2, mhc_cls2=dr1, aff_val=rows)
+    assert mech["seqonly_class_invariance_pass"] is True
+    assert mech["seqonly_class_invariance_max_diff"] < 1e-6
