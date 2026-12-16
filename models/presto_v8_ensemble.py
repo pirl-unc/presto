@@ -202,5 +202,41 @@ class PrestoV8Ensemble(nn.Module):
         )
         return res
 
+    @torch.no_grad()
+    def predict_panel(
+        self,
+        rows: Sequence[Observation],
+        *,
+        receptors: Sequence[str | ReceptorInput] = STANDARD_RECEPTOR_BUNDLE,
+    ) -> list[dict[str, Any]]:
+        """Ensemble full simultaneous panel via exact Law of Total Variance."""
+        if not rows:
+            return []
+        all_panels: list[list[dict[str, Any]]] = []
+        for m in self.members:
+            assert isinstance(m, PrestoV8)
+            all_panels.append(m.predict_panel(rows, receptors=receptors))
+        if len(all_panels) == 1:
+            return all_panels[0]
+
+        def _combine_node(nodes: Sequence[Any]) -> Any:
+            first = nodes[0]
+            if first is None:
+                return None
+            if (
+                isinstance(first, tuple)
+                and len(first) == 2
+                and isinstance(first[0], torch.Tensor)
+                and isinstance(first[1], torch.Tensor)
+            ):
+                return _ensemble_moments([n[0] for n in nodes], [n[1] for n in nodes])
+            if isinstance(first, torch.Tensor):
+                return torch.stack([n.float() for n in nodes], dim=0).mean(dim=0).to(first.dtype)
+            if isinstance(first, dict):
+                return {k: _combine_node([n[k] for n in nodes]) for k in first}
+            return first
+
+        return [_combine_node([mp[i] for mp in all_panels]) for i in range(len(rows))]
+
 
 __all__ = ["PrestoV8Ensemble", "load_v8_checkpoint_strict"]

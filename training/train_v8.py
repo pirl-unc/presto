@@ -31,15 +31,16 @@ atomic microbatch packing + unified 11-family FAMO.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 from typing import Any, Sequence
 
 import torch
 from torch.nn import functional as F
 
-from ..data.ectodomain import ReceptorInput
+from ..data.ectodomain import ReceptorInput, resolve_receptor
 from ..data.modular import Observation
+from ..models.presto_v6 import resolve_row_immune_species
 from ..models.presto_v8 import PrestoV8
 from .allele_swap import AlleleSwapGroup, flatten_allele_swap_pairs
 from .apc_contrasts import QUANT_CONTRAST_KEY
@@ -1186,7 +1187,16 @@ def v8_stage_grad_norms(model: PrestoV8) -> dict[str, float]:
             "pres_proc_",
         ),
         "ms_obs": ("ms_seq_encoder.",),
-        "recognition": ("missing_rec", "rec_pair_proj.", "recog_interact.", "effector_interact."),
+        "recognition": (
+            "missing_rec",
+            "rec_pair_proj.",
+            "unspecified_coreceptor",
+            "no_coreceptor",
+            "tcr_attn.",
+            "recog_interact.",
+            "effector_interact.",
+            "tcell_ordinal_head.",
+        ),
         "readout": ("output_types.", "readout."),
     }
     sums = {k: 0.0 for k in stage_prefixes}
@@ -1288,6 +1298,203 @@ def compute_v8_nested_consistency_loss(
     return loss, {"loss_nested_consistency": float(loss.detach().item())}
 
 
+def compute_v8_coreceptor_swap_loss(
+    model: PrestoV8,
+    rows: Sequence[Observation],
+    *,
+    max_rows: int = 32,
+) -> tuple[torch.Tensor | None, dict[str, float]]:
+    """Counterfactual CD8 <-> CD4 coreceptor-swap negative loss on known-coreceptor positives.
+
+    NEVER treats missing/``unknown`` coreceptor as a negative! Only flips ``CD8 <-> CD4`` on
+    real positive T-cell / TCR rows whose actual coreceptor is known, enforcing that a mismatched
+    coreceptor cannot dock productively on the wrong MHC class.
+    """
+    swapped: list[Observation] = []
+    for row in rows:
+        if row.endpoint not in ("tcell_response", "tcr_binding", "tcr_response"):
+            continue
+        if not row.mhc or row.value is None or float(row.value) <= 0.5:
+            continue
+        prov = row.provenance or {}
+        if prov.get("synthetic") or prov.get("synthetic_negative"):
+            continue
+        eff_cr = row.context.coreceptor_override or row.context.coreceptor
+        if eff_cr not in ("CD8", "CD4"):
+            continue
+        opp = "CD4" if eff_cr == "CD8" else "CD8"
+        swapped.append(replace(row, context=replace(row.context, coreceptor_override=opp)))
+    if not swapped:
+        return None, {}
+    if len(swapped) > max_rows:
+        step = max(1, len(swapped) // max_rows)
+        swapped = swapped[::step][:max_rows]
+    b = model.forward_batch(swapped, compute_receptors=False)
+    mu = b["primary_mu"]
+    zeros = torch.zeros_like(mu)
+    loss = F.binary_cross_entropy_with_logits(mu, zeros)
+    return loss, {
+        "loss_coreceptor_swap": float(loss.detach().item()),
+        "coreceptor_swap_n": float(len(swapped)),
+    }
+
+
+def compute_v8_tcr_infonce_loss(
+    model: PrestoV8,
+    rows: Sequence[Observation],
+    *,
+    temperature: float = 0.25,
+    max_pairs: int = 24,
+) -> tuple[torch.Tensor | None, dict[str, float]]:
+    """Frequency-balanced symmetric CLIP/InfoNCE contrast over real paired ``(pMHC, TCR)`` rows.
+
+    NEVER fabricates fake TCR negatives for rows without a TCR! Uses only real positive paired
+    ``(pMHC_i, TCR_i)`` observations in the batch so every TCR and every pMHC appears symmetrically
+    as positive and negative (preventing VDJdb frequency-shortcutting).
+    """
+    selected: list[Observation] = []
+    seen_exact: set[tuple[str, str, str, str, str]] = set()
+    for row in rows:
+        if row.endpoint not in ("tcr_binding", "tcr_response"):
+            continue
+        if not row.mhc or not (row.tcr_a or row.tcr_b):
+            continue
+        if row.value is None or float(row.value) <= 0.5:
+            continue
+        prov = row.provenance or {}
+        if prov.get("synthetic") or prov.get("synthetic_negative"):
+            continue
+        m0 = row.mhc[0]
+        ek = (row.peptide, m0.groove1, m0.groove2, row.tcr_a, row.tcr_b)
+        if ek in seen_exact:
+            continue
+        seen_exact.add(ek)
+        selected.append(row)
+        if len(selected) >= max_pairs:
+            break
+
+    if len(selected) < 2:
+        return None, {}
+
+    pmhc_keys = [(r.peptide, r.mhc[0].groove1, r.mhc[0].groove2) for r in selected]
+    tcr_keys = [(r.tcr_a, r.tcr_b) for r in selected]
+    if len(set(pmhc_keys)) < 2 or len(set(tcr_keys)) < 2:
+        return None, {}
+
+    # Collect all sequences (peptides, 4D MHC, TCRa/b, and any row coreceptors)
+    seq_bag: list[str] = []
+    resolved_recs: dict[str, ReceptorInput] = {}
+    for row in selected:
+        m0 = row.mhc[0]
+        seq_bag.extend((row.peptide, m0.groove1, m0.groove2))
+        if m0.stalk1:
+            seq_bag.append(m0.stalk1)
+        if m0.stalk2:
+            seq_bag.append(m0.stalk2)
+        if row.tcr_a:
+            seq_bag.append(row.tcr_a)
+        if row.tcr_b:
+            seq_bag.append(row.tcr_b)
+        eff_cr = row.context.coreceptor_override or row.context.coreceptor
+        aliases = (
+            ("CD8", "CD4") if eff_cr == "both" else ((eff_cr,) if eff_cr in ("CD8", "CD4") else ())
+        )
+        sp = resolve_row_immune_species(row)
+        for al in aliases:
+            try:
+                rr = resolve_receptor(al, species=sp)
+            except (KeyError, ValueError):
+                rr = resolve_receptor(al)
+            if rr.name not in resolved_recs:
+                resolved_recs[rr.name] = rr
+                if rr.chain1:
+                    seq_bag.append(rr.chain1)
+                if rr.chain2:
+                    seq_bag.append(rr.chain2)
+
+    enc_pooled, enc_states = model._encode_all(seq_bag)
+    pair_tuples = [
+        (r.peptide, r.mhc[0].groove1, r.mhc[0].groove2, r.mhc[0].grooves_on_same_chain)
+        for r in selected
+    ]
+    q0 = model._encode_binding_pairs(pair_tuples, enc_pooled, enc_states)
+    z_bind = q0["z_bind"]  # (M, d)
+    dev, dt = z_bind.device, z_bind.dtype
+    m_n, d = z_bind.shape
+
+    g1_u = torch.stack([enc_pooled[r.mhc[0].groove1] for r in selected], dim=0)
+    g2_u = torch.stack([enc_pooled[r.mhc[0].groove2] for r in selected], dim=0)
+    z_mhc = model.mhc_g_proj(torch.cat([g1_u, g2_u], dim=-1))
+    zero_d = torch.zeros((d,), device=dev, dtype=dt)
+    if any(r.mhc[0].stalk1 for r in selected):
+        s1_u = torch.stack(
+            [enc_pooled[r.mhc[0].stalk1] if r.mhc[0].stalk1 else zero_d for r in selected], dim=0
+        )
+        hs1 = torch.tensor(
+            [1.0 if r.mhc[0].stalk1 else 0.0 for r in selected], device=dev, dtype=dt
+        ).unsqueeze(-1)
+        z_mhc = z_mhc + hs1 * model.mhc_s1_proj(s1_u)
+    if any(r.mhc[0].stalk2 for r in selected):
+        s2_u = torch.stack(
+            [enc_pooled[r.mhc[0].stalk2] if r.mhc[0].stalk2 else zero_d for r in selected], dim=0
+        )
+        hs2 = torch.tensor(
+            [1.0 if r.mhc[0].stalk2 else 0.0 for r in selected], device=dev, dtype=dt
+        ).unsqueeze(-1)
+        z_mhc = z_mhc + hs2 * model.mhc_s2_proj(s2_u)
+
+    rec_vecs = {
+        rn: model._encode_receptor_pair(
+            enc_pooled[rr.chain1] if rr.chain1 else None,
+            enc_pooled[rr.chain2] if rr.chain2 else None,
+            device=dev,
+            dtype=dt,
+        )
+        for rn, rr in resolved_recs.items()
+    }
+    z_cr = torch.stack(
+        [model._resolve_row_coreceptor_vec(r, rec_vecs, device=dev, dtype=dt) for r in selected],
+        dim=0,
+    )
+    z_tcr_mat = model.tcr_attn.encode_pairwise(
+        z_bind, tcr_keys, enc_pooled, enc_states
+    )  # (M, M, d)
+
+    zb_e = z_bind.unsqueeze(1).expand(m_n, m_n, d).reshape(m_n * m_n, d)
+    zm_e = z_mhc.unsqueeze(1).expand(m_n, m_n, d).reshape(m_n * m_n, d)
+    zcr_e = z_cr.unsqueeze(1).expand(m_n, m_n, d).reshape(m_n * m_n, d)
+    zt_e = z_tcr_mat.reshape(m_n * m_n, d)
+    z_rc = model.recog_interact(zb_e, zm_e, zcr_e, zt_e)
+    e_tb = model.output_types.embed_canonical("tcr_binding", device=dev, dtype=dt)
+    logits_flat, _ = model.readout(z_rc, e_tb.unsqueeze(0).expand(m_n * m_n, -1))
+    s_mat = logits_flat.view(m_n, m_n).float()
+
+    # Mask false negatives off-diagonal where pMHC_i == pMHC_j or TCR_i == TCR_j
+    fn_mask = torch.zeros((m_n, m_n), dtype=torch.bool, device=dev)
+    for i in range(m_n):
+        for j in range(m_n):
+            if i != j and (pmhc_keys[i] == pmhc_keys[j] or tcr_keys[i] == tcr_keys[j]):
+                fn_mask[i, j] = True
+
+    tau = max(float(temperature), 0.05)
+    s_masked = s_mat.masked_fill(fn_mask, -1e4) / tau
+    targets = torch.arange(m_n, device=dev)
+    valid_rows = (~fn_mask).sum(dim=1) >= 2
+    valid_cols = (~fn_mask).sum(dim=0) >= 2
+    parts: list[torch.Tensor] = []
+    if bool(valid_rows.any().item()):
+        parts.append(F.cross_entropy(s_masked[valid_rows], targets[valid_rows]))
+    if bool(valid_cols.any().item()):
+        parts.append(F.cross_entropy(s_masked.T[valid_cols], targets[valid_cols]))
+    if not parts:
+        return None, {}
+    loss = torch.stack(parts).mean().to(dtype=dt)
+    return loss, {
+        "loss_tcr_infonce": float(loss.detach().item()),
+        "tcr_infonce_pairs": float(m_n),
+    }
+
+
 def train_step_v8(
     model: PrestoV8,
     optimizer: torch.optim.Optimizer,
@@ -1308,6 +1515,9 @@ def train_step_v8(
     allele_swap_weight: float = 0.0,
     allele_swap_temperature: float = 0.50,
     allele_swap_margin: float = 1.5,
+    coreceptor_swap_weight: float = 0.08,
+    tcr_infonce_weight: float = 0.15,
+    tcr_infonce_temperature: float = 0.25,
     max_grad_norm: float = 5.0,
     micro_batch_max_rows: int = 0,
     use_bf16: bool = False,
@@ -1381,6 +1591,26 @@ def train_step_v8(
                     al.detach().item()
                 )
 
+    if coreceptor_swap_weight > 0.0:
+        with amp_ctx:
+            csl, csm = compute_v8_coreceptor_swap_loss(model, rows)
+            if csl is not None:
+                (float(coreceptor_swap_weight) * csl).backward()
+                agg.update(csm)
+                agg["loss_total"] = agg.get("loss_total", 0.0) + float(
+                    coreceptor_swap_weight
+                ) * float(csl.detach().item())
+
+    if tcr_infonce_weight > 0.0:
+        with amp_ctx:
+            til, tim = compute_v8_tcr_infonce_loss(model, rows, temperature=tcr_infonce_temperature)
+            if til is not None:
+                (float(tcr_infonce_weight) * til).backward()
+                agg.update(tim)
+                agg["loss_total"] = agg.get("loss_total", 0.0) + float(tcr_infonce_weight) * float(
+                    til.detach().item()
+                )
+
     if famo_balancer is not None:
         fl = {fam: agg[f"loss_{fam}"] for fam in famo_balancer.families if f"loss_{fam}" in agg}
         if fl:
@@ -1425,9 +1655,6 @@ def build_v8_param_groups(
         "pres_kd_slope_raw",
         "pres_kd_center",
         "pres_proc_scale_raw",
-        "type_prior_bias",
-        "q0_geom_attn.groove_geom_mlp.",
-        "q0_geom_attn.groove_grid_geom_proj.",
     )
 
     for name, p in model.named_parameters():
@@ -1490,7 +1717,9 @@ __all__ = [
     "build_v8_param_groups",
     "compute_v8_allele_swap_loss",
     "compute_v8_apc_contrast_loss",
+    "compute_v8_coreceptor_swap_loss",
     "compute_v8_nested_consistency_loss",
+    "compute_v8_tcr_infonce_loss",
     "heteroscedastic_tobit_loss",
     "train_step_v8",
     "v8_stage_grad_norms",

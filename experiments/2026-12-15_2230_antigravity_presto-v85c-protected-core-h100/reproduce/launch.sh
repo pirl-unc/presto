@@ -26,6 +26,14 @@ if [[ "${GPU}" == "T4" ]]; then
   BATCH_SIZE="${PRESTO_BATCH_SIZE:-256}"
 fi
 
+if [[ "${BATCH_SIZE}" -le 256 ]]; then
+  M_LR="${PRESTO_LR:-3.0e-4}"
+  L_LR="${PRESTO_LR:-2.5e-4}"
+else
+  M_LR="${PRESTO_LR:-4.5e-4}"
+  L_LR="${PRESTO_LR:-3.5e-4}"
+fi
+
 COMMON_ARGS=(
   --arch-variant v8_poly_grid_geom_attn__add_proj
   --pool-cap-mode "${POOL_CAP}"
@@ -58,7 +66,7 @@ case "${ARM}" in
       --run-name "V85c_protected_core_M_s${SEED}" \
       --size-preset M_5.3M \
       --steps 15000 \
-      --lr 4.5e-4 \
+      --lr "${M_LR}" \
       --warmup-steps 250 \
       "${COMMON_ARGS[@]}"
     ;;
@@ -69,7 +77,7 @@ case "${ARM}" in
       --run-name "V85c_protected_core_L_s${SEED}" \
       --size-preset L_15M \
       --steps 15000 \
-      --lr 3.5e-4 \
+      --lr "${L_LR}" \
       --warmup-steps 300 \
       "${COMMON_ARGS[@]}"
     ;;

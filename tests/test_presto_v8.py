@@ -1596,3 +1596,301 @@ def test_v8_strict_ensemble_loader_total_variance_and_gate4(tmp_path: object) ->
     mech = run_v6_mechanistic_audit(ens, mhc_cls1=a2, mhc_cls2=dr1, aff_val=rows)
     assert mech["seqonly_class_invariance_pass"] is True
     assert mech["seqonly_class_invariance_max_diff"] < 1e-6
+
+
+def test_v85d_coreceptor_localized_tcr_and_param_groups() -> None:
+    """Verify 4-way Q5 coreceptor/localized-TCR sensitivity, Q0/Q3 invariance, w0 bounds, & LRs."""
+    from presto.training.train_v8 import build_v8_param_groups
+
+    torch.manual_seed(31)
+    cfg = PrestoV8Config(
+        d_model=48,
+        n_layers=1,
+        n_heads=4,
+        d_ff=96,
+        dropout=0.0,
+        n_q0_layers=1,
+        n_core_slots=10,
+        n_core_candidates=4,
+        n_tcr_slots=8,
+        d_ctx=32,
+        q0_arch="poly_grid_geom_attn",
+        readout_mode="split_linear",
+    )
+    model = PrestoV8(cfg)
+    model.eval()
+    a2 = _mhc_a2()
+
+    # 1. Param groups: groove_geom_mlp at q0_lr_mult=1.5 & type_prior_bias at 1.0x (NOT 4.0x!)
+    groups = build_v8_param_groups(model, lr=3e-4, q0_lr_mult=1.5, scalar_lr_mult=4.0)
+    param_to_mult: dict[int, float] = {}
+    for g in groups:
+        for p in g["params"]:
+            param_to_mult[id(p)] = float(g["lr_mult"])
+    assert param_to_mult[id(model.output_types.type_prior_bias)] == pytest.approx(1.0)
+    assert model.q0_geom_attn is not None
+    for p in model.q0_geom_attn.groove_geom_mlp.parameters():
+        assert param_to_mult[id(p)] == pytest.approx(1.5)
+    assert param_to_mult[id(model.pres_kd_center)] == pytest.approx(4.0)
+
+    # 2. Coreceptor sensitivity (CD8 vs CD4 vs unknown) with EXACT 0.0 Q0/Q3 leak
+    r_cd8 = Observation(
+        observation_id="cr_cd8",
+        source="iedb",
+        endpoint="tcell_response",
+        peptide="NLVPMVATV",
+        mhc=(a2,),
+        value=1.0,
+        unit="binary",
+        context=Context(coreceptor="CD8", delivery="endogenous"),
+    )
+    r_cd4 = Observation(
+        observation_id="cr_cd4",
+        source="iedb",
+        endpoint="tcell_response",
+        peptide="NLVPMVATV",
+        mhc=(a2,),
+        value=1.0,
+        unit="binary",
+        context=Context(coreceptor="CD4", delivery="endogenous"),
+    )
+    r_unk = Observation(
+        observation_id="cr_unk",
+        source="iedb",
+        endpoint="tcell_response",
+        peptide="NLVPMVATV",
+        mhc=(a2,),
+        value=1.0,
+        unit="binary",
+        context=Context(coreceptor="unknown", delivery="endogenous"),
+    )
+    out = model.forward_batch([r_cd8, r_cd4, r_unk], compute_receptors=False)
+    assert abs(float((out["primary_mu"][0] - out["primary_mu"][1]).item())) > 1e-4
+    assert abs(float((out["primary_mu"][0] - out["primary_mu"][2]).item())) > 1e-4
+    assert abs(float((out["row_pres_mu"][0] - out["row_pres_mu"][1]).item())) < 1e-6
+    assert out["q0"] is not None
+    w0_u = out["q0"]["geom"]["w0_u"]
+    assert float(w0_u.min().item()) >= 5.0 and float(w0_u.max().item()) <= 11.0
+
+    # 3. Localized TCR CDR3 sensitivity on full-length Vb domains (no 1/120 mean-pool washout!)
+    vb_prefix = (
+        "DAGVIQSPRHEVTEMGQEVTLRCKPISGHNSLFWYRQTMMRGLELLIYFNNNVPIDDSGMPEDRFSAKMPNASFSTLKIQPSEPRDSA"
+        "VYFC"
+    )
+    tcr_b1 = vb_prefix + "ASSLAPGATNEKLFF" + "GSGTQLSVL"
+    tcr_b2 = vb_prefix + "ASSWWRGDTYEQYFG" + "GSGTQLSVL"
+    rt1 = Observation(
+        observation_id="t1",
+        source="vdjdb",
+        endpoint="tcr_binding",
+        peptide="NLVPMVATV",
+        mhc=(a2,),
+        tcr_b=tcr_b1,
+        value=1.0,
+        unit="binary",
+        context=Context(coreceptor="CD8"),
+    )
+    rt2 = Observation(
+        observation_id="t2",
+        source="vdjdb",
+        endpoint="tcr_binding",
+        peptide="NLVPMVATV",
+        mhc=(a2,),
+        tcr_b=tcr_b2,
+        value=1.0,
+        unit="binary",
+        context=Context(coreceptor="CD8"),
+    )
+    out_t = model.forward_batch([rt1, rt2], compute_receptors=False)
+    assert abs(float((out_t["primary_mu"][0] - out_t["primary_mu"][1]).item())) > 1e-4
+    assert abs(float((out_t["row_pres_mu"][0] - out_t["row_pres_mu"][1]).item())) < 1e-6
+
+
+def test_v85d_predict_panel_single_and_ensemble() -> None:
+    """Verify full simultaneous predict_panel() on MHC + bulk rows and PrestoV8Ensemble."""
+    from presto.models.presto_v8_ensemble import PrestoV8Ensemble
+
+    cfg = PrestoV8Config(
+        d_model=48,
+        n_layers=1,
+        n_heads=4,
+        d_ff=96,
+        dropout=0.0,
+        n_q0_layers=1,
+        n_core_slots=10,
+        n_core_candidates=4,
+        n_tcr_slots=8,
+        d_ctx=32,
+        q0_arch="poly_grid_geom_attn",
+        readout_mode="split_linear",
+    )
+    models = []
+    for s in (11, 12):
+        torch.manual_seed(s)
+        models.append(PrestoV8(cfg).eval())
+    ens = PrestoV8Ensemble(models)
+
+    a2 = _mhc_a2()
+    rows = [
+        Observation(
+            observation_id="full_pmhc",
+            source="vdjdb",
+            endpoint="tcr_response",
+            peptide="NLVPMVATV",
+            mhc=(a2,),
+            tcr_a="CAVNTGNQFYF",
+            tcr_b="CASSLAPGATNEKLFF",
+            context=Context(coreceptor="CD8", source_n="AAAAA", source_c="KKKKK"),
+        ),
+        Observation(
+            observation_id="bulk_only",
+            source="proteomics",
+            endpoint="bulk_observation",
+            peptide="GILGFVFTL",
+            context=Context(source_n="GGGGG", source_c="SSSSS"),
+        ),
+    ]
+    p_single = models[0].predict_panel(rows)
+    p_ens = ens.predict_panel(rows)
+    assert len(p_single) == 2 and len(p_ens) == 2
+
+    # Full pMHC row populates every biological + assay readout simultaneously
+    p0 = p_ens[0]
+    assert set(p0["binding"].keys()) == {
+        "canonical_kd",
+        "ic50",
+        "kd",
+        "ec50",
+        "qualitative_binding",
+    }
+    assert set(p0["stability"].keys()) == {"half_life", "koff", "kon", "tm", "td50"}
+    assert set(p0["processing"].keys()) == {"cleavage", "transport"}
+    assert set(p0["ms"].keys()) == {"peptide_detectability", "bulk_observation"}
+    assert set(p0["presentation"].keys()) == {
+        "surface_presentation",
+        "surface_presentation_physics",
+        "apc_ms_observation",
+        "cellular_quantity",
+    }
+    assert set(p0["receptors"]["innate_immunogenicity"].keys()) == {
+        "pmhc_multimer",
+        "soluble_factor_release",
+        "activation_or_proliferation",
+        "cytotoxicity",
+    }
+    assert "pmhc_tcr_binding" in p0["receptors"] and "pmhc_tcr_response" in p0["receptors"]
+    assert len(p0["receptors"]["coreceptor_docking"]) >= 2
+    assert p0["groove_geometry"] is not None
+
+    # MHC-free bulk row cleanly bypasses MHC stages while emitting processing & MS detectability
+    p1 = p_ens[1]
+    assert p1["binding"] is None and p1["presentation"] is None and p1["receptors"] is None
+    assert p1["processing"]["cleavage"][0].isfinite()
+    assert p1["ms"]["peptide_detectability"][0].isfinite()
+
+
+def test_v85d_coreceptor_swap_and_symmetric_tcr_infonce() -> None:
+    """Verify coreceptor-swap & symmetric TCR InfoNCE respect missing values and optimize."""
+    from presto.training.train_v8 import (
+        compute_v8_coreceptor_swap_loss,
+        compute_v8_tcr_infonce_loss,
+    )
+
+    torch.manual_seed(41)
+    cfg = PrestoV8Config(
+        d_model=48,
+        n_layers=1,
+        n_heads=4,
+        d_ff=96,
+        dropout=0.0,
+        n_q0_layers=1,
+        n_core_slots=10,
+        n_core_candidates=4,
+        n_tcr_slots=8,
+        d_ctx=32,
+        q0_arch="poly_grid_geom_attn",
+        readout_mode="split_linear",
+    )
+    model = PrestoV8(cfg)
+    a2 = _mhc_a2()
+    dr1 = _mhc_dr1()
+
+    # Rows missing coreceptor or missing TCR must NEVER trigger fake synthetic negatives!
+    unk_only = [
+        Observation(
+            observation_id="u1",
+            source="iedb",
+            endpoint="tcell_response",
+            peptide="NLVPMVATV",
+            mhc=(a2,),
+            value=1.0,
+            unit="binary",
+            context=Context(coreceptor="unknown"),
+        ),
+    ]
+    cs_none, _ = compute_v8_coreceptor_swap_loss(model, unk_only)
+    ti_none, _ = compute_v8_tcr_infonce_loss(model, unk_only)
+    assert cs_none is None
+    assert ti_none is None
+
+    # Real known-coreceptor + paired-TCR positives drive both losses cleanly with full grads!
+    paired_rows = [
+        Observation(
+            observation_id="p1",
+            source="vdjdb",
+            endpoint="tcr_binding",
+            peptide="NLVPMVATV",
+            mhc=(a2,),
+            tcr_a="CAVNTGNQFYF",
+            tcr_b="CASSLAPGATNEKLFF",
+            value=1.0,
+            unit="binary",
+            context=Context(coreceptor="CD8"),
+        ),
+        Observation(
+            observation_id="p2",
+            source="vdjdb",
+            endpoint="tcr_binding",
+            peptide="GILGFVFTL",
+            mhc=(a2,),
+            tcr_a="CAGAGGTSYGKLTF",
+            tcr_b="CASSIRSSYEQYF",
+            value=1.0,
+            unit="binary",
+            context=Context(coreceptor="CD8"),
+        ),
+        Observation(
+            observation_id="p3",
+            source="vdjdb",
+            endpoint="tcr_response",
+            peptide="PKYVKQNTLKLAT",
+            mhc=(dr1,),
+            tcr_a="CAASDTGRRALTF",
+            tcr_b="CASSQDRTGELFF",
+            value=1.0,
+            unit="binary",
+            context=Context(coreceptor="CD4"),
+        ),
+    ]
+    opt = torch.optim.AdamW(model.parameters(), lr=3e-3)
+    m0 = train_step_v8(
+        model,
+        opt,
+        paired_rows,
+        coreceptor_swap_weight=0.2,
+        tcr_infonce_weight=0.3,
+    )
+    assert m0["loss_coreceptor_swap"] > 0.0 and m0["coreceptor_swap_n"] == 3.0
+    assert m0["loss_tcr_infonce"] > 0.0 and m0["tcr_infonce_pairs"] == 3.0
+    assert m0["grad_recognition"] > 0.0
+
+    m_last = m0
+    for _ in range(6):
+        m_last = train_step_v8(
+            model,
+            opt,
+            paired_rows,
+            coreceptor_swap_weight=0.2,
+            tcr_infonce_weight=0.3,
+        )
+    assert m_last["loss_tcr_infonce"] < m0["loss_tcr_infonce"]

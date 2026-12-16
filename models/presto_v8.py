@@ -511,7 +511,7 @@ class _GrooveParameterizedCoreAttention(nn.Module):
         kappa_c_raw = raw[:, 1]
         kappa_n = F.softplus(kappa_n_raw)
         kappa_c = F.softplus(kappa_c_raw)
-        w0 = 3.0 + 10.0 * torch.sigmoid(raw[:, 2])  # centered at 8.0 (9 residues), range (3, 13)
+        w0 = 5.0 + 6.0 * torch.sigmoid(raw[:, 2])  # centered at 8.0 (9 residues), range (5, 11)
         gamma_short = F.softplus(raw[:, 3])
         gamma_long = F.softplus(raw[:, 4])
         bulge_center = 0.25 + 0.50 * torch.sigmoid(raw[:, 5])
@@ -769,6 +769,165 @@ class _GrooveParameterizedCoreAttention(nn.Module):
         }
 
 
+class _LocalizedTCRAttention(nn.Module):
+    """CDR-preserving localized TCRa/b encoder conditioned on pMHC latent ``z_bind``.
+
+    Zero IMGT tables and zero ANARCI sidecars:
+      - Resamples any variable-length ``tcr_a`` and ``tcr_b`` (full V-domains or CDR3-only
+        strings, any vertebrate species) onto ``n_slots`` localized structural slots each
+        (default ``16 + 16 = 32`` slots) via Gaussian kernel resampling, preserving hypervariable
+        CDR1/CDR2/CDR3 loop identity without 1/120 framework mean-pool dilution.
+      - Uses ``z_bind`` (aligned pMHC core+bulge representation) as a multi-head cross-attention
+        query over the localized TCR slots, fused with global chain pools and presence flags.
+      - When both ``tcr_a`` and ``tcr_b`` are absent, returns the learned
+        ``population_repertoire_tcr`` marginalization vector (never treated as a negative).
+    """
+
+    def __init__(self, d_model: int, *, n_heads: int = 8, n_slots: int = 16) -> None:
+        super().__init__()
+        self.d_model = int(d_model)
+        self.n_heads = int(n_heads) if (self.d_model % int(n_heads) == 0) else 4
+        self.d_head = self.d_model // self.n_heads
+        self.n_slots = int(n_slots)
+
+        self.slot_emb = nn.Embedding(2 * self.n_slots, self.d_model)
+        nn.init.normal_(self.slot_emb.weight, std=0.1)
+        self.population_repertoire_tcr = nn.Parameter(torch.randn(self.d_model) * 0.02)
+        self.missing_chain_vec = nn.Parameter(torch.zeros(self.d_model))
+
+        self.q_norm = nn.LayerNorm(self.d_model)
+        self.kv_norm = nn.LayerNorm(self.d_model)
+        self.to_q = nn.Linear(self.d_model, self.d_model, bias=False)
+        self.to_k = nn.Linear(self.d_model, self.d_model, bias=False)
+        self.to_v = nn.Linear(self.d_model, self.d_model, bias=False)
+        self.attn_out = nn.Linear(self.d_model, self.d_model)
+        self.fuse = nn.Sequential(
+            nn.LayerNorm(3 * self.d_model + 2),
+            nn.Linear(3 * self.d_model + 2, self.d_model),
+            nn.GELU(),
+            nn.Linear(self.d_model, self.d_model),
+        )
+
+    def _build_tcr_bank(
+        self,
+        tcr_pairs: Sequence[tuple[str, str]],
+        enc_pooled: Mapping[str, torch.Tensor],
+        enc_states: Mapping[str, torch.Tensor],
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        s = self.n_slots
+        d = self.d_model
+        se = self.slot_emb.weight.to(device=device, dtype=dtype)
+        miss_c = self.missing_chain_vec.to(device=device, dtype=dtype)
+        zero_s = torch.zeros((s, d), device=device, dtype=dtype)
+        m_valid = torch.zeros((s,), device=device, dtype=torch.bool)
+        m_pad = torch.ones((s,), device=device, dtype=torch.bool)
+
+        slots_l: list[torch.Tensor] = []
+        mask_l: list[torch.Tensor] = []
+        pa_l: list[torch.Tensor] = []
+        pb_l: list[torch.Tensor] = []
+        flg_l: list[tuple[float, float]] = []
+        for ta, tb in tcr_pairs:
+            if ta and ta in enc_states:
+                sa = _resample_chain_to_grid(enc_states[ta].to(device=device, dtype=dtype), s)
+                sa = sa + se[:s]
+                ma = m_valid
+                pa = enc_pooled[ta].to(device=device, dtype=dtype)
+                fa = 1.0
+            else:
+                sa, ma, pa, fa = zero_s, m_pad, miss_c, 0.0
+            if tb and tb in enc_states:
+                sb = _resample_chain_to_grid(enc_states[tb].to(device=device, dtype=dtype), s)
+                sb = sb + se[s:]
+                mb = m_valid
+                pb = enc_pooled[tb].to(device=device, dtype=dtype)
+                fb = 1.0
+            else:
+                sb, mb, pb, fb = zero_s, m_pad, miss_c, 0.0
+            slots_l.append(torch.cat([sa, sb], dim=0))
+            mask_l.append(torch.cat([ma, mb], dim=0))
+            pa_l.append(pa)
+            pb_l.append(pb)
+            flg_l.append((fa, fb))
+
+        return (
+            torch.stack(slots_l, dim=0),  # (M, 2S, d)
+            torch.stack(mask_l, dim=0),  # (M, 2S) True=pad
+            torch.stack(pa_l, dim=0),  # (M, d)
+            torch.stack(pb_l, dim=0),  # (M, d)
+            torch.tensor(flg_l, device=device, dtype=dtype),  # (M, 2)
+        )
+
+    def encode_batch(
+        self,
+        z_bind: torch.Tensor,
+        tcr_pairs: Sequence[tuple[str, str]],
+        enc_pooled: Mapping[str, torch.Tensor],
+        enc_states: Mapping[str, torch.Tensor],
+    ) -> torch.Tensor:
+        """Return localized ``z_tcr [B, d]`` (or ``population_repertoire_tcr`` where absent)."""
+        bs, d = z_bind.shape
+        dev, dt = z_bind.device, z_bind.dtype
+        pop = self.population_repertoire_tcr.to(device=dev, dtype=dt)
+        out = pop.unsqueeze(0).expand(bs, -1).clone()
+
+        has_idx = [i for i, (ta, tb) in enumerate(tcr_pairs) if (ta or tb)]
+        if not has_idx:
+            return out
+
+        idx_t = torch.tensor(has_idx, dtype=torch.long, device=dev)
+        sub_pairs = [tcr_pairs[i] for i in has_idx]
+        slots, pad_mask, pa, pb, flg = self._build_tcr_bank(
+            sub_pairs, enc_pooled, enc_states, device=dev, dtype=dt
+        )
+        m = len(has_idx)
+        h = self.n_heads
+        dh = self.d_head
+        zb = z_bind.index_select(0, idx_t)
+        q = self.to_q(self.q_norm(zb)).view(m, h, dh)
+        kv = self.kv_norm(slots)
+        k = self.to_k(kv).view(m, 2 * self.n_slots, h, dh)
+        v = self.to_v(kv).view(m, 2 * self.n_slots, h, dh)
+        scores = torch.einsum("mhd,mshd->mhs", q.float(), k.float()) * (1.0 / math.sqrt(float(dh)))
+        scores = scores.masked_fill(pad_mask.unsqueeze(1), -1e4)
+        attn = F.softmax(scores, dim=-1).to(dtype=dt)
+        ctx = self.attn_out(torch.einsum("mhs,mshd->mhd", attn, v).reshape(m, d))
+        z_sub = self.fuse(torch.cat([ctx, pa, pb, flg], dim=-1))
+        out[idx_t] = z_sub
+        return out
+
+    def encode_pairwise(
+        self,
+        z_bind: torch.Tensor,
+        tcr_pairs: Sequence[tuple[str, str]],
+        enc_pooled: Mapping[str, torch.Tensor],
+        enc_states: Mapping[str, torch.Tensor],
+    ) -> torch.Tensor:
+        """Compute full ``(M, M, d)`` localized ``z_tcr[i, j]`` for pMHC ``i`` x TCR ``j``."""
+        m, d = z_bind.shape
+        dev, dt = z_bind.device, z_bind.dtype
+        slots, pad_mask, pa, pb, flg = self._build_tcr_bank(
+            tcr_pairs, enc_pooled, enc_states, device=dev, dtype=dt
+        )
+        h = self.n_heads
+        dh = self.d_head
+        q = self.to_q(self.q_norm(z_bind)).view(m, h, dh)  # (M_i, h, dh)
+        kv = self.kv_norm(slots)
+        k = self.to_k(kv).view(m, 2 * self.n_slots, h, dh)  # (M_j, 2S, h, dh)
+        v = self.to_v(kv).view(m, 2 * self.n_slots, h, dh)
+        scores = torch.einsum("ihd,jshd->ijhs", q.float(), k.float()) * (1.0 / math.sqrt(float(dh)))
+        scores = scores.masked_fill(pad_mask.view(1, m, 1, 2 * self.n_slots), -1e4)
+        attn = F.softmax(scores, dim=-1).to(dtype=dt)  # (M_i, M_j, h, 2S)
+        ctx = self.attn_out(torch.einsum("ijhs,jshd->ijhd", attn, v).reshape(m, m, d))
+        pa_e = pa.unsqueeze(0).expand(m, -1, -1)
+        pb_e = pb.unsqueeze(0).expand(m, -1, -1)
+        flg_e = flg.unsqueeze(0).expand(m, -1, -1)
+        return self.fuse(torch.cat([ctx, pa_e, pb_e, flg_e], dim=-1))
+
+
 _AA_ASCII_LUT = np.zeros(128, dtype=np.int64)
 for _idx, _ch in enumerate(AA, start=1):
     _AA_ASCII_LUT[ord(_ch)] = _idx
@@ -837,6 +996,7 @@ class PrestoV8Config:
     n_pockets: int = 32
     n_core_slots: int = 10
     n_core_candidates: int = 4
+    n_tcr_slots: int = 16
     core_kernels: tuple[int, ...] = (3, 5, 7)
     n_pool_queries: int = 4
     flank_window: int = 12
@@ -1857,7 +2017,7 @@ class PrestoV8(nn.Module):
             nn.Linear(d, d),
         )
 
-        # Stage 5: Unified Immune Receptor Node (TCRa/b, CD8, CD4, NKG2A/C, KIR, LILRB1, or None)
+        # Stage 5: 4-Way Recognition Node (pMHC z_bind, 4D z_mhc, z_coreceptor, localized TCR)
         self.missing_rec1 = nn.Parameter(torch.zeros(d))
         self.missing_rec2 = nn.Parameter(torch.zeros(d))
         self.rec_pair_proj = nn.Sequential(
@@ -1866,7 +2026,14 @@ class PrestoV8(nn.Module):
             nn.GELU(),
             nn.Linear(d, d),
         )
-        self.recog_interact = InteractionNode((d, d, d), d, mode=imode, dropout=self.config.dropout)
+        self.unspecified_coreceptor = nn.Parameter(torch.randn(d) * 0.02)
+        self.no_coreceptor = nn.Parameter(torch.randn(d) * 0.02)
+        self.tcr_attn = _LocalizedTCRAttention(
+            d, n_heads=self.config.n_heads, n_slots=int(self.config.n_tcr_slots)
+        )
+        self.recog_interact = InteractionNode(
+            (d, d, d, d), d, mode=imode, dropout=self.config.dropout
+        )
         self.effector_interact = InteractionNode((d, d), d, mode=imode, dropout=self.config.dropout)
         self.tcell_ordinal_head = nn.Linear(d, 3)
 
@@ -2451,6 +2618,48 @@ class PrestoV8(nn.Module):
         )
         return self.rec_pair_proj(torch.cat([t1, t2, flags], dim=-1))
 
+    def _resolve_row_coreceptor_vec(
+        self,
+        row: Observation,
+        rec_vecs: Mapping[str, torch.Tensor],
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Resolve ``row.context.coreceptor`` to a sequence-grounded vector (never a fake neg)."""
+        eff_cr = row.context.coreceptor_override or row.context.coreceptor
+        if eff_cr == "neither":
+            return self.no_coreceptor.to(device=device, dtype=dtype)
+        if eff_cr in ("CD8", "CD4"):
+            row_sp = resolve_row_immune_species(row)
+            try:
+                rr = resolve_receptor(eff_cr, species=row_sp)
+            except (KeyError, ValueError):
+                rr = resolve_receptor(eff_cr)
+            rv = rec_vecs.get(rr.name)
+            if rv is None:
+                rr = resolve_receptor(eff_cr)
+                rv = rec_vecs.get(rr.name)
+            if rv is not None:
+                return rv.to(device=device, dtype=dtype)
+        elif eff_cr == "both":
+            row_sp = resolve_row_immune_species(row)
+            vecs: list[torch.Tensor] = []
+            for alias in ("CD8", "CD4"):
+                try:
+                    rr = resolve_receptor(alias, species=row_sp)
+                except (KeyError, ValueError):
+                    rr = resolve_receptor(alias)
+                rv = rec_vecs.get(rr.name)
+                if rv is None:
+                    rr = resolve_receptor(alias)
+                    rv = rec_vecs.get(rr.name)
+                if rv is not None:
+                    vecs.append(rv.to(device=device, dtype=dtype))
+            if vecs:
+                return torch.stack(vecs, dim=0).mean(dim=0)
+        return self.unspecified_coreceptor.to(device=device, dtype=dtype)
+
     def forward_batch(
         self,
         rows: Sequence[Observation],
@@ -2469,11 +2678,18 @@ class PrestoV8(nn.Module):
 
         # Collect unique sequences across peptides, 4D MHC, TCRa/b, receptors, and APM biology
         resolved_recs: list[ReceptorInput] = []
+        dock_rec_names: set[str] = set()
         nk_aliases: set[str] = set()
+        cr_aliases: set[str] = set()
         for row in rows:
             if row.endpoint.startswith("pmhc_quantity:nk_"):
                 nk_aliases.add(row.endpoint.split("pmhc_quantity:nk_", 1)[1])
-        if compute_receptors or nk_aliases:
+            eff_cr = row.context.coreceptor_override or row.context.coreceptor
+            if eff_cr in ("CD8", "CD4"):
+                cr_aliases.add(eff_cr)
+            elif eff_cr == "both":
+                cr_aliases.update(("CD8", "CD4"))
+        if compute_receptors or nk_aliases or cr_aliases:
             host_species: list[str | None] = [None]
             seen_sp: set[str | None] = {None}
             for row in rows:
@@ -2486,22 +2702,28 @@ class PrestoV8(nn.Module):
                         seen_sp.add(sp)
                         host_species.append(sp)
             seen_rec: set[str] = set()
-            rec_in: list[str | ReceptorInput] = list(receptors) if compute_receptors else []
-            rec_in.extend(sorted(nk_aliases))
-            for r in rec_in:
-                if isinstance(r, ReceptorInput):
-                    if r.name not in seen_rec:
-                        seen_rec.add(r.name)
-                        resolved_recs.append(r)
-                    continue
-                for sp in host_species:
-                    try:
-                        rr = resolve_receptor(r, species=sp)
-                    except (KeyError, ValueError):
+            dock_in: list[str | ReceptorInput] = list(receptors) if compute_receptors else []
+            dock_in.extend(sorted(nk_aliases))
+            extra_cr_in: list[str] = sorted(cr_aliases)
+            for is_dock, rec_list in ((True, dock_in), (False, extra_cr_in)):
+                for r in rec_list:
+                    if isinstance(r, ReceptorInput):
+                        if is_dock:
+                            dock_rec_names.add(r.name)
+                        if r.name not in seen_rec:
+                            seen_rec.add(r.name)
+                            resolved_recs.append(r)
                         continue
-                    if rr.name not in seen_rec:
-                        seen_rec.add(rr.name)
-                        resolved_recs.append(rr)
+                    for sp in host_species:
+                        try:
+                            rr = resolve_receptor(r, species=sp)
+                        except (KeyError, ValueError):
+                            continue
+                        if is_dock:
+                            dock_rec_names.add(rr.name)
+                        if rr.name not in seen_rec:
+                            seen_rec.add(rr.name)
+                            resolved_recs.append(rr)
 
         seq_bag: list[str] = []
         for row in rows:
@@ -2526,6 +2748,16 @@ class PrestoV8(nn.Module):
 
         enc_pooled, enc_states = self._encode_all(seq_bag)
         pep_pooled = torch.stack([enc_pooled[r.peptide] for r in rows], dim=0)
+
+        # Encode all resolved immune receptors (CD8/CD4/NK) once for docking & Q5 recognition
+        rec_vecs: dict[str, torch.Tensor] = {}
+        for rec in resolved_recs:
+            r1_e = enc_pooled[rec.chain1] if rec.chain1 else None
+            r2_e = enc_pooled[rec.chain2] if rec.chain2 else None
+            rec_vecs[rec.name] = self._encode_receptor_pair(r1_e, r2_e, device=dev, dtype=dt)
+        row_cr_vecs = [
+            self._resolve_row_coreceptor_vec(r, rec_vecs, device=dev, dtype=dt) for r in rows
+        ]
 
         # Stage 2: Processing z_proc (multi-junction MIL) + physiological z_ctx (0 at WT)
         z_proc = self._encode_processing_junctions(rows, device=dev, dtype=dt)
@@ -2649,7 +2881,6 @@ class PrestoV8(nn.Module):
         z_mhc_u: torch.Tensor | None = None
         z_pres_c: torch.Tensor | None = None
         dock_unique: dict[str, torch.Tensor] = {}
-        rec_vecs: dict[str, torch.Tensor] = {}
 
         if n_cands > 0:
             cand_row_t = torch.tensor(cand_row_ids, dtype=torch.long, device=dev)
@@ -2775,13 +3006,20 @@ class PrestoV8(nn.Module):
             # Stage 5a: Sequence-conditioned MHC x Receptor docking over unique MHCs
             e_dock = self.output_types.embed_canonical("receptor_docking", device=dev, dtype=dt)
             z_zero_u = torch.zeros_like(z_mhc_u)
+            z_pop_tcr_u = (
+                self.tcr_attn.population_repertoire_tcr.to(device=dev, dtype=dt)
+                .unsqueeze(0)
+                .expand(z_mhc_u.size(0), -1)
+            )
             for rec in resolved_recs:
-                r1_e = enc_pooled[rec.chain1] if rec.chain1 else None
-                r2_e = enc_pooled[rec.chain2] if rec.chain2 else None
-                rv = self._encode_receptor_pair(r1_e, r2_e, device=dev, dtype=dt)
-                rec_vecs[rec.name] = rv
+                if rec.name not in dock_rec_names:
+                    continue
+                rv = rec_vecs[rec.name]
                 z_d = self.recog_interact(
-                    z_zero_u, z_mhc_u, rv.unsqueeze(0).expand(z_mhc_u.size(0), -1)
+                    z_zero_u,
+                    z_mhc_u,
+                    rv.unsqueeze(0).expand(z_mhc_u.size(0), -1),
+                    z_pop_tcr_u,
                 )
                 d_mu, _ = self.readout(z_d, e_dock.unsqueeze(0).expand(z_mhc_u.size(0), -1))
                 dock_unique[rec.name] = d_mu
@@ -2859,7 +3097,8 @@ class PrestoV8(nn.Module):
                 if rv is None:
                     rr = resolve_receptor(rec_alias)
                     rv = rec_vecs[rr.name]
-                z_rc = self.recog_interact(z_b_q0, z_m_q0, rv)
+                z_pop_tcr = self.tcr_attn.population_repertoire_tcr.to(device=dev, dtype=dt)
+                z_rc = self.recog_interact(z_b_q0, z_m_q0, rv, z_pop_tcr)
                 e_t = self.output_types.embed_canonical("receptor_docking", device=dev, dtype=dt)
                 mu_v, lv_v = self.readout(z_rc, e_t)
                 prim_mu_list.append(mu_v)
@@ -2870,17 +3109,12 @@ class PrestoV8(nn.Module):
                 prim_mu_list.append(mu_v)
                 prim_lv_list.append(lv_v)
             elif ep in ("tcell_response", "tcr_binding", "tcr_response"):
-                # Unified receptor vector: paired TCRa/b if supplied, else generic missing rec
-                if row.tcr_a or row.tcr_b:
-                    rv = self._encode_receptor_pair(
-                        enc_pooled.get(row.tcr_a) if row.tcr_a else None,
-                        enc_pooled.get(row.tcr_b) if row.tcr_b else None,
-                        device=dev,
-                        dtype=dt,
-                    )
-                else:
-                    rv = self._encode_receptor_pair(None, None, device=dev, dtype=dt)
-                z_rc_q0 = self.recog_interact(z_b_q0, z_m_q0, rv)
+                # 4-way recognition: (z_bind, 4D z_mhc, z_coreceptor, CDR-localized z_tcr)
+                z_cr = row_cr_vecs[r_i]
+                z_tcr_q0 = self.tcr_attn.encode_batch(
+                    z_b_q0.unsqueeze(0), [(row.tcr_a, row.tcr_b)], enc_pooled, enc_states
+                ).squeeze(0)
+                z_rc_q0 = self.recog_interact(z_b_q0, z_m_q0, z_cr, z_tcr_q0)
                 fam = (
                     row.tcell_track.family
                     if row.tcell_track is not None
@@ -2910,7 +3144,15 @@ class PrestoV8(nn.Module):
                 else:
                     pi_sf = cand_pair_ids[bc_sf]
                     mi_sf = cand_mhc4d_ids[bc_sf]
-                    z_rc_sf = self.recog_interact(q0_out["z_bind"][pi_sf], z_mhc_u[mi_sf], rv)
+                    z_b_sf = q0_out["z_bind"][pi_sf]
+                    z_tcr_sf = (
+                        z_tcr_q0
+                        if pi_sf == pi_q0
+                        else self.tcr_attn.encode_batch(
+                            z_b_sf.unsqueeze(0), [(row.tcr_a, row.tcr_b)], enc_pooled, enc_states
+                        ).squeeze(0)
+                    )
+                    z_rc_sf = self.recog_interact(z_b_sf, z_mhc_u[mi_sf], z_cr, z_tcr_sf)
                     z_eff = self.effector_interact(z_rc_sf, z_pres_c[bc_sf])
                     e_t = self.output_types.embed_canonical(fam, device=dev, dtype=dt)
                     mu_v, lv_v = self.readout(z_eff, e_t, e_tc_mod, mod_bound=1.5)
@@ -2930,17 +3172,18 @@ class PrestoV8(nn.Module):
             and z_mhc_u is not None
             and z_pres_c is not None
         ):
+            cand_row_t = torch.tensor(cand_row_ids, dtype=torch.long, device=dev)
             cand_pair_t = torch.tensor(cand_pair_ids, dtype=torch.long, device=dev)
             cand_m4_t = torch.tensor(cand_mhc4d_ids, dtype=torch.long, device=dev)
-            rv_gen = (
-                self._encode_receptor_pair(None, None, device=dev, dtype=dt)
-                .unsqueeze(0)
-                .expand(n_cands, -1)
-            )
+            c_zbind_q5 = q0_out["z_bind"].index_select(0, cand_pair_t)
+            c_cr = torch.stack(row_cr_vecs, dim=0).index_select(0, cand_row_t)
+            c_tcr_pairs = [(rows[ri].tcr_a, rows[ri].tcr_b) for ri in cand_row_ids]
+            c_z_tcr = self.tcr_attn.encode_batch(c_zbind_q5, c_tcr_pairs, enc_pooled, enc_states)
             z_rc_c = self.recog_interact(
-                q0_out["z_bind"].index_select(0, cand_pair_t),
+                c_zbind_q5,
                 z_mhc_u.index_select(0, cand_m4_t),
-                rv_gen,
+                c_cr,
+                c_z_tcr,
             )
             z_eff_c = self.effector_interact(z_rc_c, z_pres_c)
             e_mm = (
@@ -3000,7 +3243,225 @@ class PrestoV8(nn.Module):
             "cand_mhc4d_ids": cand_mhc4d_ids,
             "row_cand_spans": row_cand_spans,
             "enc_pooled": enc_pooled,
+            "enc_states": None if self.training else enc_states,
+            "z_mhc_u": z_mhc_u,
+            "z_pres_c": z_pres_c,
+            "row_cr_vecs": row_cr_vecs,
         }
+
+    def predict_panel(
+        self,
+        rows: Sequence[Observation],
+        *,
+        receptors: Sequence[str | ReceptorInput] = STANDARD_RECEPTOR_BUNDLE,
+    ) -> list[dict[str, Any]]:
+        """Generate the complete simultaneous biological + assay output panel for every input row.
+
+        Every row receives all causal outputs in one pass:
+          - ``binding``: canonical Kd, IC50, Kd, EC50, qualitative binding
+          - ``stability``: half_life, koff, kon, Tm (°C), Td50 (°C)
+          - ``processing``: enzymatic cleavage (row enzyme) & TAP transport
+          - ``ms``: strictly MHC-free peptide MS detectability & bulk proteomics observation
+          - ``presentation``: APC surface presentation, physics anchor, APC MS obs, cellular qty
+          - ``receptors``: MHC x coreceptor/NK docking, innate/population immunogenicity given
+            coreceptor (all 4 T-cell assay families), and paired pMHC:TCR binding & response
+          - ``groove_geometry``: learned continuous groove parameters & core span (when present)
+        """
+        if not rows:
+            return []
+        was_training = self.training
+        b = self.forward_batch(rows, receptors=receptors, compute_receptors=True)
+        dev = next(self.parameters()).device
+        dt = next(self.parameters()).dtype
+        q0 = b["q0"]
+        z_mhc_u: torch.Tensor | None = b.get("z_mhc_u")
+        z_pres_c: torch.Tensor | None = b.get("z_pres_c")
+        z_proc_ctx: torch.Tensor = b["z_proc_ctx"]
+        row_cr_vecs: Sequence[torch.Tensor] = b["row_cr_vecs"]
+        enc_pooled: Mapping[str, torch.Tensor] = b["enc_pooled"]
+        enc_states: Mapping[str, torch.Tensor] | None = b.get("enc_states")
+        if enc_states is None and any(r.tcr_a or r.tcr_b for r in rows):
+            tcr_seqs = [s for r in rows for s in (r.tcr_a, r.tcr_b) if s]
+            _, enc_states = self._encode_all(tcr_seqs)
+
+        # TAP transport readout over z_proc_ctx (MHC-free, sequence-grounded TAP1/TAP2)
+        tap_chunks = resolve_enzyme_sequences("tap")
+        tap_missing = [c for c in tap_chunks if c not in enc_pooled]
+        if tap_missing:
+            tap_pool, _ = self._encode_all(tap_missing)
+            tap_lookup: dict[str, torch.Tensor] = {**enc_pooled, **tap_pool}
+        else:
+            tap_lookup = dict(enc_pooled)
+        tap_vec = self.ctx_encoder._pool_protein_chunks(tap_chunks, tap_lookup)
+        if tap_vec is None:
+            tap_vec = self.default_enzyme_vec.to(device=dev, dtype=dt)
+        else:
+            tap_vec = tap_vec.to(device=dev, dtype=dt)
+        z_tap = self.proc_enzyme_node(z_proc_ctx, tap_vec.unsqueeze(0).expand(len(rows), -1))
+        e_trans = self.output_types.embed_canonical("processing_transport", device=dev, dtype=dt)
+        trans_mu, trans_lv = self.readout(z_tap, e_trans.unsqueeze(0).expand(len(rows), -1))
+
+        z_pop_tcr = self.tcr_attn.population_repertoire_tcr.to(device=dev, dtype=dt)
+        dock_unique: Mapping[str, torch.Tensor] = b["dock_unique"]
+
+        panels: list[dict[str, Any]] = []
+        for i, row in enumerate(rows):
+            bc_q0 = b["row_best_q0"][i]
+            bc_sf = b["row_best_sf"][i]
+            ms_pair = (b["ms_det_mu"][i], b["ms_det_log_var"][i])
+            cleave_pair = (b["q1_mu"][i], b["q1_log_var"][i])
+            bulk_pair = (
+                b["q1_mu"][i] + b["ms_det_mu"][i],
+                0.5 * (b["q1_log_var"][i] + b["ms_det_log_var"][i]),
+            )
+            panel: dict[str, Any] = {
+                "observation_id": row.observation_id,
+                "binding": None,
+                "stability": None,
+                "processing": {
+                    "cleavage": cleave_pair,
+                    "transport": (trans_mu[i], trans_lv[i]),
+                },
+                "ms": {
+                    "peptide_detectability": ms_pair,
+                    "bulk_observation": bulk_pair,
+                },
+                "presentation": None,
+                "receptors": None,
+                "groove_geometry": None,
+            }
+            if bc_q0 < 0 or q0 is None or z_mhc_u is None or z_pres_c is None:
+                panels.append(panel)
+                continue
+
+            pi_q0 = b["cand_pair_ids"][bc_q0]
+            mi_q0 = b["cand_mhc4d_ids"][bc_q0]
+            pi_sf = b["cand_pair_ids"][bc_sf]
+            mi_sf = b["cand_mhc4d_ids"][bc_sf]
+            z_b_q0 = q0["z_bind"][pi_q0]
+            z_m_q0 = z_mhc_u[mi_q0]
+            z_b_sf = q0["z_bind"][pi_sf]
+            z_m_sf = z_mhc_u[mi_sf]
+            z_cr = row_cr_vecs[i]
+
+            e_am = self.output_types.embed_assay_method(row.assay_method, device=dev, dtype=dt)
+            e_cont = self.output_types.embed_continuous(row.context, device=dev, dtype=dt)
+
+            # Binding panel (canonical + assay-modulated endpoints)
+            binding_d: dict[str, tuple[torch.Tensor, torch.Tensor]] = {
+                "canonical_kd": (q0["log10_kd"][pi_q0], q0["log10_kd_logvar"][pi_q0]),
+            }
+            for ep_b in ("ic50", "kd", "ec50", "qualitative_binding"):
+                e_t = self.output_types.embed_canonical(ep_b, device=dev, dtype=dt)
+                b_t = self.output_types.prior_bias(ep_b, device=dev, dtype=dt)
+                e_mod = (
+                    self.output_types.embed_endpoint_delta(ep_b, device=dev, dtype=dt)
+                    + e_am
+                    + e_cont
+                )
+                binding_d[ep_b] = self.readout(z_b_q0, e_t, e_mod, mod_bound=0.5, prior_bias=b_t)
+            panel["binding"] = binding_d
+
+            # Stability panel (kinetic + thermal)
+            stab_d: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+            for ep_s in ("half_life", "koff", "kon", "tm", "td50"):
+                e_t = self.output_types.embed_canonical(ep_s, device=dev, dtype=dt)
+                b_t = self.output_types.prior_bias(ep_s, device=dev, dtype=dt)
+                mu_s, lv_s = self.readout(z_b_q0, e_t, e_am + e_cont, mod_bound=0.5, prior_bias=b_t)
+                if ep_s in ("tm", "td50"):
+                    mu_s = mu_s * 25.0 + 50.0
+                stab_d[ep_s] = (mu_s, lv_s)
+            panel["stability"] = stab_d
+
+            # Presentation panel (APC surface presentation + MS observation)
+            panel["presentation"] = {
+                "surface_presentation": (b["row_pres_mu"][i], b["row_pres_log_var"][i]),
+                "surface_presentation_physics": (
+                    b["row_log_n_surface_physics"][i],
+                    b["row_pres_log_var"][i],
+                ),
+                "apc_ms_observation": (b["row_obs_mu"][i], b["row_obs_log_var"][i]),
+                "cellular_quantity": (b["row_pres_mu"][i], b["row_pres_log_var"][i]),
+            }
+
+            # Receptors panel: docking + innate immunogenicity (given coreceptor) + pMHC:TCR
+            dock_d = {rn: dv[mi_q0] for rn, dv in dock_unique.items()}
+            e_tc_mod = self.output_types.embed_tcell_protocol(row.context, device=dev, dtype=dt) + (
+                e_cont
+            )
+            z_rc_innate_q0 = self.recog_interact(z_b_q0, z_m_q0, z_cr, z_pop_tcr)
+            z_rc_innate_sf = self.recog_interact(z_b_sf, z_m_sf, z_cr, z_pop_tcr)
+            z_eff_innate = self.effector_interact(z_rc_innate_sf, z_pres_c[bc_sf])
+            innate_d: dict[str, tuple[torch.Tensor, torch.Tensor]] = {
+                "pmhc_multimer": self.readout(
+                    z_rc_innate_q0,
+                    self.output_types.embed_canonical("pmhc_multimer", device=dev, dtype=dt),
+                    e_tc_mod,
+                    mod_bound=1.5,
+                ),
+            }
+            for fam_k in (
+                "soluble_factor_release",
+                "activation_or_proliferation",
+                "cytotoxicity",
+            ):
+                innate_d[fam_k] = self.readout(
+                    z_eff_innate,
+                    self.output_types.embed_canonical(fam_k, device=dev, dtype=dt),
+                    e_tc_mod,
+                    mod_bound=1.5,
+                )
+
+            if (row.tcr_a or row.tcr_b) and enc_states is not None:
+                z_tcr_q0 = self.tcr_attn.encode_batch(
+                    z_b_q0.unsqueeze(0), [(row.tcr_a, row.tcr_b)], enc_pooled, enc_states
+                ).squeeze(0)
+                z_tcr_sf = (
+                    z_tcr_q0
+                    if pi_sf == pi_q0
+                    else self.tcr_attn.encode_batch(
+                        z_b_sf.unsqueeze(0), [(row.tcr_a, row.tcr_b)], enc_pooled, enc_states
+                    ).squeeze(0)
+                )
+                z_rc_tcr_q0 = self.recog_interact(z_b_q0, z_m_q0, z_cr, z_tcr_q0)
+                z_eff_tcr = self.effector_interact(
+                    self.recog_interact(z_b_sf, z_m_sf, z_cr, z_tcr_sf), z_pres_c[bc_sf]
+                )
+            else:
+                z_rc_tcr_q0 = z_rc_innate_q0
+                z_eff_tcr = z_eff_innate
+            tcr_bind_pair = self.readout(
+                z_rc_tcr_q0,
+                self.output_types.embed_canonical("tcr_binding", device=dev, dtype=dt),
+                e_tc_mod,
+                mod_bound=1.5,
+            )
+            tcr_resp_pair = self.readout(
+                z_eff_tcr,
+                self.output_types.embed_canonical("tcr_response", device=dev, dtype=dt),
+                e_tc_mod,
+                mod_bound=1.5,
+            )
+            panel["receptors"] = {
+                "coreceptor_docking": dock_d,
+                "innate_immunogenicity": innate_d,
+                "pmhc_tcr_binding": tcr_bind_pair,
+                "pmhc_tcr_response": tcr_resp_pair,
+            }
+
+            if isinstance(q0.get("geom"), dict):
+                gm = q0["geom"]
+                panel["groove_geometry"] = {
+                    "eff_t0": gm["eff_t0"][pi_q0],
+                    "eff_t1": gm["eff_t1"][pi_q0],
+                    "n_pfr_mass": gm["n_pfr_mass"][pi_q0],
+                    "c_pfr_mass": gm["c_pfr_mass"][pi_q0],
+                    "bulge_excess": gm["bulge_excess"][pi_q0],
+                }
+            panels.append(panel)
+        if was_training:
+            self.train()
+        return panels
 
     def forward(
         self,
