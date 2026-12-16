@@ -673,7 +673,7 @@ def evaluate_v6_suites(
     cd8_macro_auc = round(float(np.mean(cd8_fam_aucs)), 4) if cd8_fam_aucs else round(cd8_auc, 4)
     cd4_macro_auc = round(float(np.mean(cd4_fam_aucs)), 4) if cd4_fam_aucs else round(cd4_auc, 4)
 
-    # 5. GrooveGeometry audit (only when model uses explicit GrooveGeometryModule)
+    # 5. GrooveGeometry audit (V6 GrooveGeometryModule OR V8 poly_grid_geom_attn)
     gg_audit: dict[str, dict[str, float]] = {}
     if (
         hasattr(model, "_encode_all")
@@ -693,6 +693,48 @@ def evaluate_v6_suites(
                     ep[m_obj.groove1].unsqueeze(0), ep[m_obj.groove2].unsqueeze(0)
                 )
                 gg_audit[al] = {k: round(float(v.item()), 4) for k, v in gp.items()}
+    elif getattr(model, "q0_geom_attn", None) is not None and hasattr(model, "forward_batch"):
+        probe_obs: list[Observation] = []
+        probe_als: list[tuple[str, str]] = []
+        for cls_k, al_list, pep in (
+            ("I", ("HLA-A*02:01", "HLA-B*07:02", "HLA-A*11:01", "HLA-B*57:01"), "NLVPMVATVKLG"),
+            (
+                "II",
+                ("HLA-DRB1*01:01", "HLA-DRB1*04:01", "HLA-DPA1*01:03/DPB1*04:01"),
+                "AAAAAPKYVKQNTLKLAGGG",
+            ),
+        ):
+            for al in al_list:
+                if al not in (allele_cat.get(cls_k) or {}):
+                    continue
+                probe_obs.append(
+                    Observation(
+                        observation_id=f"gg:{al}",
+                        source="geom_audit",
+                        endpoint="ic50",
+                        peptide=pep,
+                        mhc=(_mhc_from_cat(cls_k, al),),
+                    )
+                )
+                probe_als.append((al, cls_k))
+        if probe_obs:
+            gb = model.forward_batch(probe_obs, compute_receptors=False)
+            gd = (gb.get("q0") or {}).get("geom") or {}
+            if gd:
+                for i, (al, _ck) in enumerate(probe_als):
+                    gg_audit[al] = {
+                        "kappa_n": round(float(gd["kappa_n_u"][i].item()), 4),
+                        "kappa_c": round(float(gd["kappa_c_u"][i].item()), 4),
+                        "w0": round(float(gd["w0_u"][i].item()), 4),
+                        "gamma_short": round(float(gd["gamma_short_u"][i].item()), 4),
+                        "gamma_long": round(float(gd["gamma_long_u"][i].item()), 4),
+                        "bulge_center": round(float(gd["bulge_center_u"][i].item()), 4),
+                        "bulge_flex": round(float(gd["bulge_flex_u"][i].item()), 4),
+                        "probe_span": round(float((gd["eff_t1"][i] - gd["eff_t0"][i]).item()), 4),
+                        "probe_n_pfr": round(float(gd["n_pfr_mass"][i].item()), 4),
+                        "probe_c_pfr": round(float(gd["c_pfr_mass"][i].item()), 4),
+                        "probe_bulge_exc": round(float(gd["bulge_excess"][i].item()), 4),
+                    }
 
     # 6. Codex Gate 3 (out-of-protein Q1 & cross-species) + Gate 4 mechanistic audit
     q1_cleave_val = (
@@ -919,6 +961,9 @@ def run_presto_v6(
     parent_length_fraction: float = 0.55,
     hard_pool_size: int = 24,
     k_hard_final: int = 2,
+    use_class2_short_curriculum: bool = False,
+    use_crystal_registers: bool = False,
+    core_align_weight: float = 0.0,
 ) -> dict[str, Any]:
     from collections import Counter
 
@@ -942,6 +987,10 @@ def run_presto_v6(
     from presto.training.causal_negatives import (
         CausalCrossEndpointNegativeGenerator,
         CausalNegativeConfig,
+    )
+    from presto.training.class2_core_bootstrap import (
+        load_crystal_register_observations,
+        sample_class2_curriculum,
     )
     from presto.training.famo import FAMOBalancer
     from presto.training.modular_controls import EMA
@@ -1022,6 +1071,12 @@ def run_presto_v6(
         extra_id_cfg["parent_length_fraction"] = float(parent_length_fraction)
     if int(hard_pool_size) != 24 or int(k_hard_final) != 2:
         extra_id_cfg["hnm"] = f"{int(hard_pool_size)}to{int(k_hard_final)}"
+    if bool(use_class2_short_curriculum):
+        extra_id_cfg["cls2_short_curr"] = True
+    if bool(use_crystal_registers):
+        extra_id_cfg["crys_reg"] = True
+    if float(core_align_weight) > 0.0:
+        extra_id_cfg["core_align_w"] = float(core_align_weight)
     run_id = resolve_run_identity(
         run_name,
         size_preset,
@@ -1403,6 +1458,31 @@ def run_presto_v6(
             f"qabund={len(qa_tr):,}/{len(w10_qabund_val):,}",
             flush=True,
         )
+
+    elut_ii_short = [r for r in elut_ii if 11 <= len(r.peptide) <= 14]
+    elut_ii_long = [r for r in elut_ii if len(r.peptide) >= 15]
+    crystal_rows: list[Observation] = []
+    if use_crystal_registers:
+        crys_candidates = [
+            mounted_vol
+            / "2026-11-30_1500_antigravity_presto-omni-v41-corpus-refresh"
+            / "prepared"
+            / "crystal-registers-v41.jsonl.gz",
+            Path("artifacts/2026-12-13_wave10-holistic-hitlist/crystal-registers-v41.jsonl.gz"),
+        ]
+        if local_root is not None:
+            crys_candidates.insert(0, local_root / "crystal-registers-v41.jsonl.gz")
+        for cp in crys_candidates:
+            if cp.is_file():
+                crystal_rows = [
+                    replace(r, mhc=tuple(_enrich_mhc_4d(m) for m in r.mhc)) if r.mhc else r
+                    for r in load_crystal_register_observations(cp)
+                ]
+                print(
+                    f"[v6] Loaded {len(crystal_rows)} PDB crystal registers from {cp}",
+                    flush=True,
+                )
+                break
     print(
         f"[v6] Loaded pools in {time.monotonic() - t_load:.1f}s (sys_ram={sys_ram_gb:.1f}GB): "
         f"elut_I={len(elut_i):,} elut_II={len(elut_ii):,} "
@@ -1730,9 +1810,22 @@ def run_presto_v6(
             - n_tc_ii
             - n_proc,
         )
+        elut_ii_batch = (
+            sample_class2_curriculum(
+                elut_ii_short,
+                elut_ii_long,
+                min(n_elut_ii, len(elut_ii)),
+                rng,
+                step=step,
+                warmup_steps=max(1, int(0.40 * steps)),
+                start_short_frac=0.65,
+            )
+            if (use_class2_short_curriculum and elut_ii_short and elut_ii_long)
+            else rng.sample(elut_ii, min(n_elut_ii, len(elut_ii)))
+        )
         raw_batch = (
             rng.sample(elut_i, min(n_elut_i, len(elut_i)))
-            + rng.sample(elut_ii, min(n_elut_ii, len(elut_ii)))
+            + elut_ii_batch
             + rng.sample(aff_quant_i, min(n_aff_qi, len(aff_quant_i)))
             + rng.sample(aff_qual_i, min(n_aff_li, len(aff_qual_i)))
             + rng.sample(aff_quant_ii, min(n_aff_qii, len(aff_quant_ii)))
@@ -1753,6 +1846,8 @@ def run_presto_v6(
                 raw_batch.extend(_sample_stratified(w10_nk_buckets, 32))
             if w10_qabund_buckets:
                 raw_batch.extend(_sample_stratified(w10_qabund_buckets, 24))
+        if crystal_rows:
+            raw_batch.extend(rng.sample(crystal_rows, min(16, len(crystal_rows))))
         # Smart cross-allele MS binding InfoNCE groups (pure Q0 pocket specificity)
         as_groups = allele_swap_pool.sample_groups(
             raw_batch, rng, anchors_per_class=16, negatives_per_anchor=16
@@ -1799,6 +1894,7 @@ def run_presto_v6(
                         quant_pairwise_weight=0.35,
                         docking_loss_weight=0.25,
                         tcell_rank_weight=0.15,
+                        core_align_weight=float(core_align_weight),
                         apc_contrast_rows=apc_batch,
                         apc_contrast_weight=0.30,
                         allele_swap_groups=as_groups,
@@ -2095,6 +2191,9 @@ def main(
     parent_length_fraction: float = 0.55,
     hard_pool_size: int = 24,
     k_hard_final: int = 2,
+    use_class2_short_curriculum: bool = False,
+    use_crystal_registers: bool = False,
+    core_align_weight: float = 0.0,
 ) -> None:
     res = run_presto_v6.remote(
         run_name=run_name,
@@ -2131,5 +2230,8 @@ def main(
         parent_length_fraction=parent_length_fraction,
         hard_pool_size=hard_pool_size,
         k_hard_final=k_hard_final,
+        use_class2_short_curriculum=use_class2_short_curriculum,
+        use_crystal_registers=use_crystal_registers,
+        core_align_weight=core_align_weight,
     )
     print(json.dumps(res, indent=2))

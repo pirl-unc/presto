@@ -1254,7 +1254,11 @@ def compute_v8_nested_consistency_loss(
     model: PrestoV8,
     sister_pairs: Sequence[tuple[Observation, Observation]],
 ) -> tuple[torch.Tensor | None, dict[str, float]]:
-    """Enforce consistent intrinsic ``log10_kd`` across overlapping nested-set MS sisters."""
+    """Asymmetric stop-grad nested-set consistency: longer sister matches shorter sister's ``kd``.
+
+    Stopping gradient on the shorter (more core-localized) sister prevents Siamese representation
+    collapse where ``Q0`` flattens all ``kd`` predictions to a constant.
+    """
     if not sister_pairs:
         return None, {}
     all_seqs: list[str] = []
@@ -1262,11 +1266,14 @@ def compute_v8_nested_consistency_loss(
     for obs_a, obs_b in sister_pairs:
         if not obs_a.mhc or not obs_b.mhc:
             continue
-        ma, mb = obs_a.mhc[0], obs_b.mhc[0]
-        all_seqs.extend((obs_a.peptide, ma.groove1, ma.groove2))
-        all_seqs.extend((obs_b.peptide, mb.groove1, mb.groove2))
-        pair_tuples.append((obs_a.peptide, ma.groove1, ma.groove2, ma.grooves_on_same_chain))
-        pair_tuples.append((obs_b.peptide, mb.groove1, mb.groove2, mb.grooves_on_same_chain))
+        short_obs, long_obs = (
+            (obs_a, obs_b) if len(obs_a.peptide) <= len(obs_b.peptide) else (obs_b, obs_a)
+        )
+        ms, ml = short_obs.mhc[0], long_obs.mhc[0]
+        all_seqs.extend((short_obs.peptide, ms.groove1, ms.groove2))
+        all_seqs.extend((long_obs.peptide, ml.groove1, ml.groove2))
+        pair_tuples.append((short_obs.peptide, ms.groove1, ms.groove2, ms.grooves_on_same_chain))
+        pair_tuples.append((long_obs.peptide, ml.groove1, ml.groove2, ml.grooves_on_same_chain))
     if not pair_tuples:
         return None, {}
     enc_pooled, enc_states = model._encode_all(all_seqs)
@@ -1275,9 +1282,9 @@ def compute_v8_nested_consistency_loss(
     e_kd = model.output_types.embed_canonical("ic50", device=z_bind.device, dtype=z_bind.dtype)
     b_kd = model.output_types.prior_bias("ic50", device=z_bind.device, dtype=z_bind.dtype)
     kd, _ = model.readout(z_bind, e_kd.unsqueeze(0).expand(z_bind.size(0), -1), prior_bias=b_kd)
-    kd_a = kd[0::2]
-    kd_b = kd[1::2]
-    loss = F.smooth_l1_loss(kd_a, kd_b, beta=0.25)
+    kd_short = kd[0::2].detach()
+    kd_long = kd[1::2]
+    loss = F.smooth_l1_loss(kd_long, kd_short, beta=0.25)
     return loss, {"loss_nested_consistency": float(loss.detach().item())}
 
 

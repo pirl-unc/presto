@@ -12,4 +12,4 @@
 - **Tested Arms (matched 500-step budget, eval @ 250 & 500 + full Groove Geometry Interpretability Audit):**
   1. `G_geom_attn_base`: pure data (`use_curr=False, use_nested=False, use_crys=False`) — head-to-head against `A_poly_grid_base` & `B_equiv_reg_conv`.
   2. `H_geom_attn_bootstrap`: combined with short-Class-II curriculum + nested sets + 151 PDB crystal registers (with exact continuous `(eff_t0, eff_t1)` boundary supervision) — head-to-head against `F_all_three_combined`.
-- **Status:** Launching on Modal `H100!` (App ID will be recorded immediately after launch; full metrics table & groove geometry audit will be populated on completion).
+- **Status:** Running detached on Modal `H100!` — App ID: `ap-iYFawas3gzWgbj58PhQfUC`, Call ID: `fc-01M9Y4ESJ5GHR43BQTSP9A3JAJ`, Volume path: `presto-checkpoints:runplz/dcadbe161eb1426298999e9bf38c8a1e/summary.json` (commit `974dc620`, `--outputs-dir modal_runs/2026-12-15_v85_groove_geom_attn_2arm_v2_h100`). Full metrics table & groove geometry interpretability audit will be populated on completion.
