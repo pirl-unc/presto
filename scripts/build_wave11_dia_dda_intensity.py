@@ -21,6 +21,7 @@ Reads local ``~/.hitlist/quantitative_ms/quantitative_ms.parquet`` (7.98M rows) 
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import os
 from pathlib import Path
@@ -147,7 +148,7 @@ def _to_log10_intensity(val: float, scale: str) -> float | None:
 def build_wave11(
     out_dir: Path,
     max_per_dataset: int = 120_000,
-    max_obs_per_dataset: int = 25_000,
+    max_obs_per_dataset: int = 8_000,
     embargo_dir: Path = Path("artifacts/presto-v41-omni-validation"),
     panels_dir: Path = Path("artifacts/presto-v41-omni-validation"),
     split_v2_dir: Path = Path("artifacts/2026-12-03_clean-disjoint-split-v2"),
@@ -339,6 +340,9 @@ def build_wave11(
         parts.append(g_sel)
 
     out_df = pd.concat(parts, ignore_index=True)
+    total_canonical_rows = int(len(df))
+    del df, parts, pxd, dia_m, dda_m
+    gc.collect()
     out_path = out_dir / "wave11_dia_dda_intensity.parquet"
     out_df.to_parquet(out_path, index=False)
 
@@ -453,7 +457,7 @@ def build_wave11(
         "source_parquet": str(src),
         "test_accessed": False,
         "protected_meta": prot_meta,
-        "total_canonical_peptide_rows": int(len(df)),
+        "total_canonical_peptide_rows": total_canonical_rows,
         "wave11_selected_rows": int(len(out_df)),
         "wave11_observed_rows": int(out_df["is_observed"].sum()),
         "wave11_below_lod_rows": int(out_df["is_below_lod"].sum()),

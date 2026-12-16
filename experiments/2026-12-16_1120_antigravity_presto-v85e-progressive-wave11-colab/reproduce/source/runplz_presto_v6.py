@@ -1306,6 +1306,8 @@ def run_presto_v6(
                 mhc_rows += 1
                 if any(m.stalk1 is not None or m.stalk2 is not None for m in final_obs.mhc):
                     stalk_rows += 1
+        del tbl, raw_col
+        gc.collect()
         pool_stats[pool_key] = {
             "total_in_shard": n_tot,
             "sampled": len(idxs),
@@ -1331,25 +1333,48 @@ def run_presto_v6(
         else (pool_cap_mode in ("full", "full_corpus") and sys_ram_gb >= 70.0)
     )
     tight_ram = sys_ram_gb < 60.0
+    very_tight_ram = sys_ram_gb < 20.0
     elut_i = _load_pool(
         "elut_i",
         paths["elut1"],
-        max_rows=1_200_000 if high_ram else (220_000 if tight_ram else 450_000),
+        max_rows=(
+            1_200_000
+            if high_ram
+            else (75_000 if very_tight_ram else (220_000 if tight_ram else 450_000))
+        ),
     )
     elut_ii = _load_pool(
         "elut_ii",
         paths["elut2"],
-        max_rows=800_000 if high_ram else (220_000 if tight_ram else 350_000),
+        max_rows=(
+            800_000
+            if high_ram
+            else (75_000 if very_tight_ram else (220_000 if tight_ram else 350_000))
+        ),
     )
     bind_i = _load_pool("bind_i", paths["bind1"])
-    bind_ii = _load_pool("bind_ii", paths["bind2"], max_rows=250_000 if tight_ram else None)
-    tcell_i = _load_pool("tcell_i", paths["tc1"], curate_tc=True)
-    tcell_ii = _load_pool("tcell_ii", paths["tc2"], curate_tc=True)
-    bulk_rows = _load_pool("bulk", paths["bulk"], max_rows=60_000 if tight_ram else 120_000)
+    bind_ii = _load_pool(
+        "bind_ii",
+        paths["bind2"],
+        max_rows=90_000 if very_tight_ram else (250_000 if tight_ram else None),
+    )
+    tcell_i = _load_pool(
+        "tcell_i", paths["tc1"], max_rows=60_000 if very_tight_ram else None, curate_tc=True
+    )
+    tcell_ii = _load_pool(
+        "tcell_ii", paths["tc2"], max_rows=40_000 if very_tight_ram else None, curate_tc=True
+    )
+    bulk_rows = _load_pool(
+        "bulk",
+        paths["bulk"],
+        max_rows=25_000 if very_tight_ram else (60_000 if tight_ram else 120_000),
+    )
     quant_apc_rows = _load_pool(
         "quant_apc",
         paths["quant_apc"],
-        max_rows=None if high_ram else (100_000 if tight_ram else 200_000),
+        max_rows=None
+        if high_ram
+        else (35_000 if very_tight_ram else (100_000 if tight_ram else 200_000)),
     )
     mech_proc_rows = _load_pool("mech_proc", paths["mech_proc"])
     apc_contrast_pool = quant_apc_rows + mech_proc_rows
@@ -1514,8 +1539,12 @@ def run_presto_v6(
         return tr_r, va_r
 
     if use_wave10_shards:
-        w10_y_cap = 100_000 if tight_ram else (200_000 if not high_ram else None)
-        w10_yv_cap = 12_000 if tight_ram else None
+        w10_y_cap = (
+            35_000
+            if very_tight_ram
+            else (100_000 if tight_ram else (200_000 if not high_ram else None))
+        )
+        w10_yv_cap = 6_000 if very_tight_ram else (12_000 if tight_ram else None)
         y_tr, w10_yeast_val = _split_obs_parquet("w10_yeast", max_tr=w10_y_cap, max_val=w10_yv_cap)
         w10_yeast_buckets = _group_buckets(
             y_tr,
@@ -1546,8 +1575,12 @@ def run_presto_v6(
     w11_diadda_train: list[tuple[str, float]] = []
     w11_diadda_val: list[tuple[str, float]] = []
     if use_wave11_shards:
-        w11_tr_cap = 120_000 if tight_ram else (250_000 if not high_ram else None)
-        w11_va_cap = 12_000 if tight_ram else 24_000
+        w11_tr_cap = (
+            40_000
+            if very_tight_ram
+            else (120_000 if tight_ram else (250_000 if not high_ram else None))
+        )
+        w11_va_cap = 6_000 if very_tight_ram else (12_000 if tight_ram else 24_000)
         w11_tr, w11_val_obs = _split_obs_parquet("w11_obs", max_tr=w11_tr_cap, max_val=w11_va_cap)
         # Keep whole run_groups with >=4 peptides so within-run Pearson/rank/LoD stays intact!
         w11_by_run = _group_buckets(

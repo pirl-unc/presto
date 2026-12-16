@@ -1,0 +1,552 @@
+{
+  "source_parquet": "/Users/iskander/.hitlist/quantitative_ms/quantitative_ms.parquet",
+  "test_accessed": false,
+  "protected_meta": {
+    "mode": "class_separated_split_v2",
+    "split_v2_dir": "/Users/iskander/code/presto/artifacts/2026-12-03_clean-disjoint-split-v2",
+    "test_accessed": false,
+    "class_separated_protection": true,
+    "n_val_panels": 15,
+    "n_unique_protected_peptides": 64189,
+    "n_unique_protected_cls1": 51796,
+    "n_unique_protected_cls2": 21729,
+    "n_test_cls1_peptides": 5267,
+    "n_test_cls2_peptides": 2661,
+    "exclude_pmids_cls1": [
+      "40466865"
+    ],
+    "exclude_pmids_cls2": [
+      "42797554"
+    ]
+  },
+  "total_canonical_peptide_rows": 6900884,
+  "wave11_selected_rows": 1905991,
+  "wave11_observed_rows": 1383272,
+  "wave11_below_lod_rows": 522719,
+  "wave11_unique_runs": 699,
+  "wave11_datasets": 33,
+  "wave11_observations_total": 398785,
+  "wave11_observations_train": 311617,
+  "wave11_observations_val": 87168,
+  "wave11_observations_dropped_protected": 37616,
+  "wave11_observations_dropped_unresolved_mhc": 190045,
+  "wave11_observations_dropped_holdout_species": 0,
+  "wave11_observations_write_stats": {
+    "path": "/Users/iskander/code/presto/artifacts/2026-12-16_wave11-dia-dda-intensity/wave11_dia_dda_observations.parquet",
+    "sha256": "cd4676d8930332ac0fcd9a105d2fb46aabdde2d351e85aee22f94acb969624f7",
+    "counts": {
+      "elution_quantity:peak_area": 357643,
+      "elution_quantity:tmt_intensity": 41142
+    },
+    "rows": 398785,
+    "mhc_catalog_size": 70
+  },
+  "paired_dia_vs_dda_rows": 21266,
+  "paired_dia_vs_dda_train_rows": 15651,
+  "paired_dia_vs_dda_val_rows": 4118,
+  "paired_dia_vs_dda_protected_rows": 1497,
+  "paired_dia_vs_dda_unique_peptides": 8866,
+  "paired_dia_vs_dda_spearman": 0.7026,
+  "paired_dia_vs_dda_delta_iqr": [
+    -0.157,
+    0.2
+  ],
+  "datasets": {
+    "a375_2025_erap1_ko_inh": {
+      "total_rows": 16737,
+      "selected_rows": 16737,
+      "observed_rows": 16737,
+      "below_lod_rows": 0,
+      "n_runs": 38,
+      "acq": [
+        "dia_orbitrap"
+      ],
+      "log10_p10_p50_p90": [
+        0.0,
+        1.23,
+        3.66
+      ]
+    },
+    "aflalo_2025_b44_tapbpr": {
+      "total_rows": 17022,
+      "selected_rows": 17022,
+      "observed_rows": 16696,
+      "below_lod_rows": 326,
+      "n_runs": 4,
+      "acq": [
+        "dda_orbitrap"
+      ],
+      "log10_p10_p50_p90": [
+        6.1,
+        6.79,
+        7.71
+      ]
+    },
+    "altenburg_2026_mouse_tapbpr": {
+      "total_rows": 31881,
+      "selected_rows": 31881,
+      "observed_rows": 30820,
+      "below_lod_rows": 1061,
+      "n_runs": 24,
+      "acq": [
+        "dda_orbitrap"
+      ],
+      "log10_p10_p50_p90": [
+        6.76,
+        7.56,
+        8.69
+      ]
+    },
+    "alvaro_benito_2018_hla_dm": {
+      "total_rows": 5188,
+      "selected_rows": 5188,
+      "observed_rows": 2693,
+      "below_lod_rows": 2495,
+      "n_runs": 20,
+      "acq": [
+        "dda_orbitrap"
+      ],
+      "log10_p10_p50_p90": [
+        -1.78,
+        -0.97,
+        0.17
+      ]
+    },
+    "bergseng_2015_dq": {
+      "total_rows": 686448,
+      "selected_rows": 114408,
+      "observed_rows": 25102,
+      "below_lod_rows": 89306,
+      "n_runs": 9,
+      "acq": [
+        "dda_orbitrap"
+      ],
+      "log10_p10_p50_p90": [
+        6.7,
+        7.44,
+        8.35
+      ]
+    },
+    "chen_2020_b51_erap1_kd": {
+      "total_rows": 42716,
+      "selected_rows": 42716,
+      "observed_rows": 34865,
+      "below_lod_rows": 7851,
+      "n_runs": 4,
+      "acq": [
+        "dda_orbitrap"
+      ],
+      "log10_p10_p50_p90": [
+        5.49,
+        6.29,
+        7.4
+      ]
+    },
+    "chong_2018_ht_immunopeptidomics": {
+      "total_rows": 640918,
+      "selected_rows": 115560,
+      "observed_rows": 114431,
+      "below_lod_rows": 1129,
+      "n_runs": 21,
+      "acq": [
+        "dda_orbitrap"
+      ],
+      "log10_p10_p50_p90": [
+        6.95,
+        7.63,
+        8.6
+      ]
+    },
+    "de_beijer_2022_hbv_hepatocytes": {
+      "total_rows": 198695,
+      "selected_rows": 117785,
+      "observed_rows": 110466,
+      "below_lod_rows": 7319,
+      "n_runs": 41,
+      "acq": [
+        "dda_orbitrap"
+      ],
+      "log10_p10_p50_p90": [
+        5.13,
+        5.91,
+        6.86
+      ]
+    },
+    "goldberg_2025_mapp": {
+      "total_rows": 252984,
+      "selected_rows": 105410,
+      "observed_rows": 65824,
+      "below_lod_rows": 39586,
+      "n_runs": 5,
+      "acq": [
+        "dda_orbitrap"
+      ],
+      "log10_p10_p50_p90": [
+        6.56,
+        7.29,
+        8.13
+      ]
+    },
+    "gomez_zepeda_2024_pasef": {
+      "total_rows": 594850,
+      "selected_rows": 111285,
+      "observed_rows": 96491,
+      "below_lod_rows": 14794,
+      "n_runs": 15,
+      "acq": [
+        "dda_timstof_pasef"
+      ],
+      "log10_p10_p50_p90": [
+        2.18,
+        2.98,
+        3.98
+      ]
+    },
+    "kaur_2023_b44_tapasin": {
+      "total_rows": 63023,
+      "selected_rows": 63023,
+      "observed_rows": 63023,
+      "below_lod_rows": 0,
+      "n_runs": 28,
+      "acq": [
+        "dda_orbitrap"
+      ],
+      "log10_p10_p50_p90": [
+        0.0,
+        0.0,
+        0.3
+      ]
+    },
+    "meurer_2021_dp_dm": {
+      "total_rows": 21547,
+      "selected_rows": 21547,
+      "observed_rows": 21547,
+      "below_lod_rows": 0,
+      "n_runs": 66,
+      "acq": [
+        "dda_orbitrap"
+      ],
+      "log10_p10_p50_p90": [
+        0.0,
+        0.3,
+        0.6
+      ]
+    },
+    "motz_2022_pig_sla_class1": {
+      "total_rows": 362,
+      "selected_rows": 362,
+      "observed_rows": 362,
+      "below_lod_rows": 0,
+      "n_runs": 17,
+      "acq": [
+        "dda_orbitrap"
+      ],
+      "log10_p10_p50_p90": [
+        0.0,
+        0.3,
+        0.78
+      ]
+    },
+    "nanaware_2024_lymph_dc": {
+      "total_rows": 32893,
+      "selected_rows": 32893,
+      "observed_rows": 16017,
+      "below_lod_rows": 16876,
+      "n_runs": 7,
+      "acq": [
+        "dda_orbitrap"
+      ],
+      "log10_p10_p50_p90": [
+        4.63,
+        5.6,
+        6.59
+      ]
+    },
+    "nielsen_2018_bola_class1": {
+      "total_rows": 36940,
+      "selected_rows": 36940,
+      "observed_rows": 36940,
+      "below_lod_rows": 0,
+      "n_runs": 5,
+      "acq": [
+        "dda_orbitrap"
+      ],
+      "log10_p10_p50_p90": [
+        0.0,
+        0.3,
+        0.7
+      ]
+    },
+    "olsson_2022_dodm_ratio": {
+      "total_rows": 380808,
+      "selected_rows": 116358,
+      "observed_rows": 19324,
+      "below_lod_rows": 97034,
+      "n_runs": 11,
+      "acq": [
+        "dda_orbitrap"
+      ],
+      "log10_p10_p50_p90": [
+        8.33,
+        9.05,
+        9.95
+      ]
+    },
+    "pollock_2021_tomahaq": {
+      "total_rows": 18024,
+      "selected_rows": 18024,
+      "observed_rows": 9449,
+      "below_lod_rows": 8575,
+      "n_runs": 4,
+      "acq": [
+        "targeted_ms"
+      ],
+      "log10_p10_p50_p90": [
+        0.88,
+        4.85,
+        5.62
+      ]
+    },
+    "psoriatic_arthritis_2026_pasef": {
+      "total_rows": 272994,
+      "selected_rows": 109500,
+      "observed_rows": 102850,
+      "below_lod_rows": 6650,
+      "n_runs": 7,
+      "acq": [
+        "dda_timstof_pasef"
+      ],
+      "log10_p10_p50_p90": [
+        4.42,
+        4.71,
+        5.34
+      ]
+    },
+    "pxd051490_slp_dia_dda": {
+      "total_rows": 248575,
+      "selected_rows": 118085,
+      "observed_rows": 103904,
+      "below_lod_rows": 14181,
+      "n_runs": 26,
+      "acq": [
+        "dda_orbitrap",
+        "dia_orbitrap"
+      ],
+      "log10_p10_p50_p90": [
+        4.75,
+        5.51,
+        6.38
+      ]
+    },
+    "pxd054743_b44_tapasin_focusing": {
+      "total_rows": 18634,
+      "selected_rows": 18634,
+      "observed_rows": 18634,
+      "below_lod_rows": 0,
+      "n_runs": 27,
+      "acq": [
+        "dda_orbitrap"
+      ],
+      "log10_p10_p50_p90": [
+        0.0,
+        0.3,
+        0.48
+      ]
+    },
+    "sanz_bravo_2018b_erap2_oe": {
+      "total_rows": 33012,
+      "selected_rows": 33012,
+      "observed_rows": 17665,
+      "below_lod_rows": 15347,
+      "n_runs": 6,
+      "acq": [
+        "dda_orbitrap"
+      ],
+      "log10_p10_p50_p90": [
+        6.98,
+        7.75,
+        8.7
+      ]
+    },
+    "sarkizova_2020_monoallelic_hla1": {
+      "total_rows": 494072,
+      "selected_rows": 119434,
+      "observed_rows": 119433,
+      "below_lod_rows": 1,
+      "n_runs": 88,
+      "acq": [
+        "dda_orbitrap"
+      ],
+      "log10_p10_p50_p90": [
+        6.37,
+        7.16,
+        8.12
+      ]
+    },
+    "shapiro_2025_hap1": {
+      "total_rows": 1696496,
+      "selected_rows": 95760,
+      "observed_rows": 24846,
+      "below_lod_rows": 70914,
+      "n_runs": 2,
+      "acq": [
+        "dia_orbitrap"
+      ],
+      "log10_p10_p50_p90": [
+        4.5,
+        5.24,
+        6.22
+      ]
+    },
+    "stopfer_2020_hipmhc_tmt": {
+      "total_rows": 164907,
+      "selected_rows": 106245,
+      "observed_rows": 106245,
+      "below_lod_rows": 0,
+      "n_runs": 9,
+      "acq": [
+        "dda_orbitrap"
+      ],
+      "log10_p10_p50_p90": [
+        3.99,
+        4.86,
+        5.84
+      ]
+    },
+    "stopfer_2021_surequant_isomhc": {
+      "total_rows": 30166,
+      "selected_rows": 30166,
+      "observed_rows": 26353,
+      "below_lod_rows": 3813,
+      "n_runs": 52,
+      "acq": [
+        "targeted_ms"
+      ],
+      "log10_p10_p50_p90": [
+        4.46,
+        5.74,
+        8.31
+      ]
+    },
+    "strazar_2023_monoallelic_hla2": {
+      "total_rows": 711177,
+      "selected_rows": 118201,
+      "observed_rows": 118118,
+      "below_lod_rows": 83,
+      "n_runs": 44,
+      "acq": [
+        "dda_orbitrap"
+      ],
+      "log10_p10_p50_p90": [
+        5.98,
+        6.74,
+        7.89
+      ]
+    },
+    "temponeras_2022_erap2i": {
+      "total_rows": 29520,
+      "selected_rows": 29520,
+      "observed_rows": 17056,
+      "below_lod_rows": 12464,
+      "n_runs": 18,
+      "acq": [
+        "dda_orbitrap"
+      ],
+      "log10_p10_p50_p90": [
+        6.27,
+        7.06,
+        7.99
+      ]
+    },
+    "tsao_2024_erap_hlae": {
+      "total_rows": 270,
+      "selected_rows": 270,
+      "observed_rows": 249,
+      "below_lod_rows": 21,
+      "n_runs": 54,
+      "acq": [
+        "targeted_ms"
+      ],
+      "log10_p10_p50_p90": [
+        -1.98,
+        0.55,
+        2.03
+      ]
+    },
+    "welsh_2020_h2o_ko": {
+      "total_rows": 314,
+      "selected_rows": 314,
+      "observed_rows": 230,
+      "below_lod_rows": 84,
+      "n_runs": 2,
+      "acq": [
+        "dda_orbitrap"
+      ],
+      "log10_p10_p50_p90": [
+        0.3,
+        0.78,
+        1.65
+      ]
+    },
+    "wolf_levy_2018_mapp": {
+      "total_rows": 12622,
+      "selected_rows": 12622,
+      "observed_rows": 10294,
+      "below_lod_rows": 2328,
+      "n_runs": 2,
+      "acq": [
+        "dda_orbitrap"
+      ],
+      "log10_p10_p50_p90": [
+        6.59,
+        7.05,
+        7.8
+      ]
+    },
+    "wolf_levy_2018_mapp_cytokine_timecourse": {
+      "total_rows": 37752,
+      "selected_rows": 37752,
+      "observed_rows": 20940,
+      "below_lod_rows": 16812,
+      "n_runs": 12,
+      "acq": [
+        "dda_orbitrap"
+      ],
+      "log10_p10_p50_p90": [
+        6.11,
+        6.66,
+        7.41
+      ]
+    },
+    "wolf_levy_2018_mapp_epoxomicin": {
+      "total_rows": 109080,
+      "selected_rows": 109080,
+      "observed_rows": 15484,
+      "below_lod_rows": 93596,
+      "n_runs": 18,
+      "acq": [
+        "dda_orbitrap"
+      ],
+      "log10_p10_p50_p90": [
+        5.8,
+        6.4,
+        7.18
+      ]
+    },
+    "wu_2019_lc_mrm": {
+      "total_rows": 257,
+      "selected_rows": 257,
+      "observed_rows": 184,
+      "below_lod_rows": 73,
+      "n_runs": 13,
+      "acq": [
+        "targeted_ms"
+      ],
+      "log10_p10_p50_p90": [
+        -0.06,
+        1.01,
+        2.44
+      ]
+    }
+  }
+}
