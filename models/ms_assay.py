@@ -27,8 +27,10 @@ _AA20 = "ACDEFGHIKLMNPQRSTVWY"
 _AA_TO_ID: dict[str, int] = {aa: idx for idx, aa in enumerate(_AA20)}
 PEP_BIOPHYS_DIM = 25
 
-#: Canonical categorical MS protocol axes that dramatically alter peptide MS detectability.
+#: Canonical categorical MS protocol axes that dramatically alter peptide MS detectability
+#: and intensity across sample prep, instrument hardware, and computational pipelines.
 MS_ASSAY_VOCAB: dict[str, tuple[str, ...]] = {
+    # --- 1. Assay & Sample Prep Conditions ---
     "alkylation_state": (
         "unalkylated",
         "alkylated",
@@ -45,21 +47,7 @@ MS_ASSAY_VOCAB: dict[str, tuple[str, ...]] = {
         "hcd",
         "cid",
         "ethcd_etd",
-        "unknown",
-    ),
-    "acquisition_mode": (
-        "dda_orbitrap",
-        "dda_timstof_pasef",
-        "dia_orbitrap",
-        "dia_timstof",
-        "low_res_iontrap",
-        "targeted_ms",
-        "unknown",
-    ),
-    "ms1_resolution_tier": (
-        "high_res",
-        "medium_res",
-        "low_res",
+        "uvpd",
         "unknown",
     ),
     "prep_protocol": (
@@ -69,6 +57,16 @@ MS_ASSAY_VOCAB: dict[str, tuple[str, ...]] = {
         "enzymatic_digest",
         "strep_tag_ip",
         "mapp_proteasome_ip",
+        "ultrafiltration",
+        "synthetic_assay",
+        "unknown",
+    ),
+    "extraction_method": (
+        "whole_cell_ip",
+        "whole_cell_lysate",
+        "proteasome_mapp_ip",
+        "biofluid_native",
+        "synthetic_pool",
         "unknown",
     ),
     "pulldown_antibody": (
@@ -77,8 +75,79 @@ MS_ASSAY_VOCAB: dict[str, tuple[str, ...]] = {
         "spvl3_dq",
         "b721_dp",
         "strep_tactin",
+        "ila88_bola",
+        "y3p_mouse",
+        "y3_28_14_8s_mouse",
+        "b22_249_mouse",
+        "anti_20s_mapp",
         "pan_mixed",
         "none",
+        "unknown",
+    ),
+    "mhc_construct": (
+        "endogenous_wildtype",
+        "monoallelic_transduced",
+        "strep_tagged_soluble",
+        "hipmhc_internal_std",
+        "unknown",
+    ),
+    # --- 2. Acquisition Paradigm & Instrument Hardware ---
+    "acquisition_mode": (
+        "dda_orbitrap",
+        "dda_timstof_pasef",
+        "dia_orbitrap",
+        "dia_timstof",
+        "low_res_iontrap",
+        "targeted_ms",
+        "unknown",
+    ),
+    "acquisition_scheme": (
+        "dda",
+        "dda_pasef",
+        "dia",
+        "dia_pasef",
+        "surequant",
+        "tomahaq_ms3",
+        "prm",
+        "mrm",
+        "unknown",
+    ),
+    "instrument_family": (
+        "orbitrap_qe_hf_hfx",
+        "orbitrap_qe_classic",
+        "orbitrap_exploris_480",
+        "orbitrap_fusion_lumos_eclipse",
+        "orbitrap_ltq_elite_velos_ft",
+        "timstof_pro_flex",
+        "qtof_tripletof",
+        "triple_quad",
+        "mixed_orbitrap",
+        "unknown",
+    ),
+    "ion_mobility": (
+        "none",
+        "tims_pasef",
+        "faims",
+        "unknown",
+    ),
+    "ms1_resolution_tier": (
+        "high_res",
+        "medium_res",
+        "low_res",
+        "unknown",
+    ),
+    # --- 3. Computational & Bioinformatic Pipeline ---
+    "search_engine": (
+        "diann",
+        "spectronaut",
+        "maxquant_andromeda",
+        "fragpipe_msfragger",
+        "ionquant",
+        "spectrum_mill",
+        "peaks_db",
+        "mascot",
+        "sequest_pd",
+        "multi_engine",
         "unknown",
     ),
     "search_mode": (
@@ -87,6 +156,28 @@ MS_ASSAY_VOCAB: dict[str, tuple[str, ...]] = {
         "hybrid",
         "spectral_library_dia",
         "library_free_dia",
+        "unknown",
+    ),
+    "rescoring_method": (
+        "none",
+        "ms2rescore_ml",
+        "percolator_mokapot",
+        "diann_nn",
+        "prosit_ml",
+        "unknown",
+    ),
+    "quant_normalization": (
+        "raw_unnormalized",
+        "maxlfq",
+        "diann_precursor_norm",
+        "hipmhc_internal_std",
+        "tmt_reporter",
+        "percent_total_intensity",
+        "unknown",
+    ),
+    "id_evidence": (
+        "msms_direct",
+        "match_between_runs",
         "unknown",
     ),
     "quantification_level": (
@@ -98,6 +189,45 @@ MS_ASSAY_VOCAB: dict[str, tuple[str, ...]] = {
 }
 
 MS_ASSAY_AXES: tuple[str, ...] = tuple(MS_ASSAY_VOCAB.keys())
+
+
+def infer_ms_acquisition_paradigm(
+    endpoint: str = "",
+    ms_assay: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve MS acquisition paradigm: ``'dia'``, ``'dda'``, ``'targeted'``, or ``'unknown'``.
+
+    Checks explicit endpoint domain prefix first (e.g. ``elution_quantity:dia_*``),
+    then ``acquisition_scheme``, then ``acquisition_mode`` and ``search_mode``.
+    """
+    ep = str(endpoint or "").strip().lower()
+    if ":" in ep:
+        dom = ep.split(":", 1)[1]
+        if dom.startswith("dia_") or dom == "dia":
+            return "dia"
+        if dom.startswith("dda_") or dom == "dda":
+            return "dda"
+        if dom.startswith(("targeted_", "surequant", "tomahaq", "prm", "mrm")):
+            return "targeted"
+    if ms_assay:
+        sch = str(ms_assay.get("acquisition_scheme", "") or "").strip().lower()
+        if sch in ("dia", "dia_pasef"):
+            return "dia"
+        if sch in ("dda", "dda_pasef"):
+            return "dda"
+        if sch in ("surequant", "tomahaq_ms3", "prm", "mrm"):
+            return "targeted"
+        am = str(ms_assay.get("acquisition_mode", "") or "").strip().lower()
+        if am.startswith("dia"):
+            return "dia"
+        if am.startswith("dda") or am == "low_res_iontrap":
+            return "dda"
+        if am == "targeted_ms":
+            return "targeted"
+        sm = str(ms_assay.get("search_mode", "") or "").strip().lower()
+        if "dia" in sm:
+            return "dia"
+    return "unknown"
 
 
 @lru_cache(maxsize=65536)
@@ -338,6 +468,7 @@ __all__ = [
     "MS_ASSAY_AXES",
     "MS_ASSAY_VOCAB",
     "PEP_BIOPHYS_DIM",
+    "infer_ms_acquisition_paradigm",
     "peptide_biophys_25",
     "validate_ms_assay_context",
 ]

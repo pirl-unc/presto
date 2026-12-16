@@ -19,27 +19,43 @@
       "42797554"
     ]
   },
-  "total_canonical_peptide_rows": 6900884,
-  "wave11_selected_rows": 1905991,
-  "wave11_observed_rows": 1383272,
-  "wave11_below_lod_rows": 522719,
-  "wave11_unique_runs": 699,
-  "wave11_datasets": 33,
-  "wave11_observations_total": 398785,
-  "wave11_observations_train": 311617,
-  "wave11_observations_val": 87168,
-  "wave11_observations_dropped_protected": 37616,
-  "wave11_observations_dropped_unresolved_mhc": 190045,
+  "total_canonical_peptide_rows": 7218328,
+  "wave11_selected_rows": 2177730,
+  "wave11_observed_rows": 1659633,
+  "wave11_below_lod_rows": 518097,
+  "wave11_unique_runs": 788,
+  "wave11_datasets": 37,
+  "wave11_observations_total": 183870,
+  "wave11_observations_train": 143280,
+  "wave11_observations_val": 40590,
+  "wave11_observations_dropped_protected": 18635,
+  "wave11_observations_dropped_unresolved_mhc": 87802,
   "wave11_observations_dropped_holdout_species": 0,
   "wave11_observations_write_stats": {
     "path": "/Users/iskander/code/presto/artifacts/2026-12-16_wave11-dia-dda-intensity/wave11_dia_dda_observations.parquet",
-    "sha256": "cd4676d8930332ac0fcd9a105d2fb46aabdde2d351e85aee22f94acb969624f7",
+    "sha256": "c472dd01b7a4a6d86f7762014e4145f029dfd584e13ee7abcbd825d5c70c6332",
     "counts": {
-      "elution_quantity:peak_area": 357643,
-      "elution_quantity:tmt_intensity": 41142
+      "elution_quantity:dia_peak_area": 52305,
+      "elution_quantity:dda_peak_area": 121529,
+      "elution_quantity:targeted_tmt_intensity": 4428,
+      "elution_quantity:dda_tmt_intensity": 5400,
+      "elution_quantity:targeted_peak_area": 208
     },
-    "rows": 398785,
-    "mhc_catalog_size": 70
+    "rows": 183870,
+    "mhc_catalog_size": 52
+  },
+  "wave11_ms_physics_total": 21777,
+  "wave11_ms_physics_rt_rows": 16142,
+  "wave11_ms_physics_im_rows": 5635,
+  "wave11_ms_physics_write_stats": {
+    "path": "/Users/iskander/code/presto/artifacts/2026-12-16_wave11-dia-dda-intensity/wave11_ms_physics_observations.parquet",
+    "sha256": "08c1a92a8c1e5349b654c9aa1f54c53b37890d3c38631cb64f648a5b45124dc7",
+    "counts": {
+      "ms_quantity:retention_time": 16142,
+      "ms_quantity:ion_mobility": 5635
+    },
+    "rows": 21777,
+    "mhc_catalog_size": 0
   },
   "paired_dia_vs_dda_rows": 21266,
   "paired_dia_vs_dda_train_rows": 15651,
@@ -112,19 +128,49 @@
         0.17
       ]
     },
+    "bassani_sternberg_2016_melanoma": {
+      "total_rows": 173626,
+      "selected_rows": 118405,
+      "observed_rows": 118405,
+      "below_lod_rows": 0,
+      "n_runs": 35,
+      "acq": [
+        "dda_orbitrap"
+      ],
+      "log10_p10_p50_p90": [
+        6.98,
+        7.8,
+        8.78
+      ]
+    },
+    "bassani_sternberg_2017_s1": {
+      "total_rows": 63000,
+      "selected_rows": 63000,
+      "observed_rows": 63000,
+      "below_lod_rows": 0,
+      "n_runs": 10,
+      "acq": [
+        "dda_orbitrap"
+      ],
+      "log10_p10_p50_p90": [
+        6.77,
+        7.44,
+        8.38
+      ]
+    },
     "bergseng_2015_dq": {
       "total_rows": 686448,
       "selected_rows": 114408,
-      "observed_rows": 25102,
-      "below_lod_rows": 89306,
+      "observed_rows": 23120,
+      "below_lod_rows": 91288,
       "n_runs": 9,
       "acq": [
         "dda_orbitrap"
       ],
       "log10_p10_p50_p90": [
-        6.7,
-        7.44,
-        8.35
+        6.5,
+        7.29,
+        8.24
       ]
     },
     "chen_2020_b51_erap1_kd": {
@@ -144,62 +190,62 @@
     },
     "chong_2018_ht_immunopeptidomics": {
       "total_rows": 640918,
-      "selected_rows": 115560,
-      "observed_rows": 114431,
+      "selected_rows": 112865,
+      "observed_rows": 111736,
       "below_lod_rows": 1129,
-      "n_runs": 21,
+      "n_runs": 18,
       "acq": [
         "dda_orbitrap"
       ],
       "log10_p10_p50_p90": [
-        6.95,
-        7.63,
-        8.6
+        7.01,
+        7.67,
+        8.63
       ]
     },
     "de_beijer_2022_hbv_hepatocytes": {
       "total_rows": 198695,
-      "selected_rows": 117785,
-      "observed_rows": 110466,
-      "below_lod_rows": 7319,
+      "selected_rows": 116739,
+      "observed_rows": 109753,
+      "below_lod_rows": 6986,
       "n_runs": 41,
       "acq": [
         "dda_orbitrap"
       ],
       "log10_p10_p50_p90": [
         5.13,
-        5.91,
-        6.86
+        5.89,
+        6.83
       ]
     },
     "goldberg_2025_mapp": {
       "total_rows": 252984,
       "selected_rows": 105410,
-      "observed_rows": 65824,
-      "below_lod_rows": 39586,
+      "observed_rows": 66649,
+      "below_lod_rows": 38761,
       "n_runs": 5,
       "acq": [
         "dda_orbitrap"
       ],
       "log10_p10_p50_p90": [
-        6.56,
-        7.29,
-        8.13
+        6.54,
+        7.25,
+        8.1
       ]
     },
     "gomez_zepeda_2024_pasef": {
       "total_rows": 594850,
-      "selected_rows": 111285,
-      "observed_rows": 96491,
-      "below_lod_rows": 14794,
-      "n_runs": 15,
+      "selected_rows": 115742,
+      "observed_rows": 99321,
+      "below_lod_rows": 16421,
+      "n_runs": 22,
       "acq": [
         "dda_timstof_pasef"
       ],
       "log10_p10_p50_p90": [
-        2.18,
-        2.98,
-        3.98
+        2.16,
+        2.92,
+        3.95
       ]
     },
     "kaur_2023_b44_tapasin": {
@@ -230,6 +276,21 @@
         0.0,
         0.3,
         0.6
+      ]
+    },
+    "mommen_2014_gr_ethcd": {
+      "total_rows": 33768,
+      "selected_rows": 33768,
+      "observed_rows": 31140,
+      "below_lod_rows": 2628,
+      "n_runs": 23,
+      "acq": [
+        "dda_orbitrap"
+      ],
+      "log10_p10_p50_p90": [
+        6.78,
+        7.45,
+        8.43
       ]
     },
     "motz_2022_pig_sla_class1": {
@@ -280,16 +341,31 @@
     "olsson_2022_dodm_ratio": {
       "total_rows": 380808,
       "selected_rows": 116358,
-      "observed_rows": 19324,
-      "below_lod_rows": 97034,
+      "observed_rows": 16755,
+      "below_lod_rows": 99603,
       "n_runs": 11,
       "acq": [
         "dda_orbitrap"
       ],
       "log10_p10_p50_p90": [
-        8.33,
-        9.05,
-        9.95
+        8.26,
+        9.03,
+        9.94
+      ]
+    },
+    "pearson_2016_bs2017_s2": {
+      "total_rows": 47050,
+      "selected_rows": 47050,
+      "observed_rows": 47050,
+      "below_lod_rows": 0,
+      "n_runs": 18,
+      "acq": [
+        "dda_orbitrap"
+      ],
+      "log10_p10_p50_p90": [
+        6.06,
+        7.32,
+        8.54
       ]
     },
     "pollock_2021_tomahaq": {
@@ -309,33 +385,33 @@
     },
     "psoriatic_arthritis_2026_pasef": {
       "total_rows": 272994,
-      "selected_rows": 109500,
-      "observed_rows": 102850,
-      "below_lod_rows": 6650,
+      "selected_rows": 116836,
+      "observed_rows": 109216,
+      "below_lod_rows": 7620,
       "n_runs": 7,
       "acq": [
         "dda_timstof_pasef"
       ],
       "log10_p10_p50_p90": [
-        4.42,
-        4.71,
-        5.34
+        4.39,
+        4.69,
+        5.28
       ]
     },
     "pxd051490_slp_dia_dda": {
       "total_rows": 248575,
-      "selected_rows": 118085,
-      "observed_rows": 103904,
-      "below_lod_rows": 14181,
-      "n_runs": 26,
+      "selected_rows": 119687,
+      "observed_rows": 104457,
+      "below_lod_rows": 15230,
+      "n_runs": 28,
       "acq": [
         "dda_orbitrap",
         "dia_orbitrap"
       ],
       "log10_p10_p50_p90": [
-        4.75,
-        5.51,
-        6.38
+        4.73,
+        5.48,
+        6.32
       ]
     },
     "pxd054743_b44_tapasin_focusing": {
@@ -370,47 +446,47 @@
     },
     "sarkizova_2020_monoallelic_hla1": {
       "total_rows": 494072,
-      "selected_rows": 119434,
-      "observed_rows": 119433,
-      "below_lod_rows": 1,
-      "n_runs": 88,
+      "selected_rows": 119919,
+      "observed_rows": 119913,
+      "below_lod_rows": 6,
+      "n_runs": 89,
       "acq": [
         "dda_orbitrap"
       ],
       "log10_p10_p50_p90": [
-        6.37,
-        7.16,
+        6.35,
+        7.15,
         8.12
       ]
     },
     "shapiro_2025_hap1": {
       "total_rows": 1696496,
       "selected_rows": 95760,
-      "observed_rows": 24846,
-      "below_lod_rows": 70914,
+      "observed_rows": 39111,
+      "below_lod_rows": 56649,
       "n_runs": 2,
       "acq": [
         "dia_orbitrap"
       ],
       "log10_p10_p50_p90": [
-        4.5,
-        5.24,
-        6.22
+        4.23,
+        5.09,
+        6.02
       ]
     },
     "stopfer_2020_hipmhc_tmt": {
       "total_rows": 164907,
-      "selected_rows": 106245,
-      "observed_rows": 106245,
+      "selected_rows": 104265,
+      "observed_rows": 104265,
       "below_lod_rows": 0,
-      "n_runs": 9,
+      "n_runs": 10,
       "acq": [
         "dda_orbitrap"
       ],
       "log10_p10_p50_p90": [
         3.99,
-        4.86,
-        5.84
+        4.88,
+        5.87
       ]
     },
     "stopfer_2021_surequant_isomhc": {
@@ -430,17 +506,17 @@
     },
     "strazar_2023_monoallelic_hla2": {
       "total_rows": 711177,
-      "selected_rows": 118201,
-      "observed_rows": 118118,
-      "below_lod_rows": 83,
-      "n_runs": 44,
+      "selected_rows": 119558,
+      "observed_rows": 119504,
+      "below_lod_rows": 54,
+      "n_runs": 39,
       "acq": [
         "dda_orbitrap"
       ],
       "log10_p10_p50_p90": [
-        5.98,
-        6.74,
-        7.89
+        6.03,
+        6.81,
+        7.92
       ]
     },
     "temponeras_2022_erap2i": {

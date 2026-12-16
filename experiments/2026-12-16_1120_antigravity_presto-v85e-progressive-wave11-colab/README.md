@@ -33,4 +33,8 @@
 2. **`joint` (`V85d_joint_wave11_s42`):** Exact matched control with identical model, Wave 10 + Wave 11 data, `fp16+GradScaler`, Protected-Core FAMO, `coreceptor_swap`, `tcr_infonce`, and hyperparameters, without `--progressive-curriculum`.
 
 ## Live Status & Telemetry
-_LAUNCHING — updated with live Colab T4 telemetry and held-out VAL metrics once active._
+- **Arm A (`V85e_progressive_wave11_s42__M_5.3M__s42__47628ac6`, `12,485,296` params, zero sidecars):** **LIVE & TRAINING on Colab Tesla T4 High-RAM** (`14.56 GB` VRAM, `51.0 GB` host RAM, session `runplz-presto-v6-unified-causal-dag-run-presto-v6-0394fe`).
+  - Staged all shards + Wave 10 + embargo-clean Wave 11 in `77.5s`; loaded all pools cleanly in `426.4s` (zero OOM): `elut_I=220k`, `elut_II=220k`, `affQ_I=134.4k`, `affQ_II=30.2k`, `stab_clean=20.6k` (`1,941` quarantined), `tc_I=124.6k`, `tc_II=65.2k`, `apc_contrasts=100k` (39 studies), `q1_proc=48.6k/12.3k`, Wave 10 (`yeast=100k/12k`, `ms1=16.5k`, `nk=34.3k`, `qabund=15.5k`), **Wave 11 (`run_obs=120k/12k` across `264` runs>=4, `paired_dia_vs_dda=6,568/1,724`)**, and all `151` PDB crystal registers.
+  - Stage 1 (`stage1_identifiability`) live telemetry: Step 1 `loss=1.3001`, `dd=0.286`, `3.44 s/step`, `0.9 GB` VRAM → Step 25 `loss=0.9847`, `dd=0.305`, **`0.88 s/step`**, `1.0 GB` VRAM.
+  - **Precision diagnostic caught:** `torch.cuda.is_bf16_supported()` defaulted to `including_emulation=True` on PyTorch 2.5, so Arm A ran emulated `bf16` on T4; patched `scripts/runplz_presto_v6.py` to `is_bf16_supported(including_emulation=False)` so all subsequent T4 runs activate native `fp16 + GradScaler` Tensor Cores (`65` vs `8` TFLOPS).
+  - Raw log: `modal_runs/2026-12-16_v85e_progressive_wave11_M_5.3M_s42_colab_T4/runplz-presto-v6-unified-causal-dag-20261216-112644.log`.

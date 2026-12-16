@@ -406,6 +406,10 @@ def _build_v8_plan(
             if prov.get("ms1_intensity_z") is not None:
                 ms_y.append(float(prov["ms1_intensity_z"]))
                 ms_g.append((row.source,))
+        elif ep.startswith("ms_quantity:") and row.value is not None:
+            # Strictly MHC-free continuous MS physics (retention_time, ion_mobility, synthetic MS1)
+            ms_y.append(float(row.value))
+            ms_g.append((row.source, str(prov.get("run_group_id") or row.source), ep))
         elif ep in ("tcell_response", "tcr_binding", "tcr_response"):
             tc_w += w
             if row.mhc:
@@ -434,6 +438,8 @@ def _build_v8_plan(
     qa_rg = _count_eligible_pair_groups(qa_y, qa_g)
     qa_cg = _count_corr_groups(qa_y, qa_g)
     qa_lg = _count_lod_groups(qa_q, qa_lod_g)
+    ms_cg = _count_corr_groups(ms_y, ms_g)
+    ms_rg = _count_eligible_pair_groups(ms_y, ms_g)
     nk_rg = _count_eligible_pair_groups(nk_y, nk_g)
     nk_xg = _count_eligible_pair_groups(nk_y, nk_xrec_g)
     nk_cg = _count_corr_groups(nk_y, nk_g)
@@ -451,7 +457,7 @@ def _build_v8_plan(
         active.append("elution")
     if qabund_cal_w > 0.0 or (qa_rg + qa_cg + qa_lg) > 0:
         active.append("quant_abundance")
-    if msdet_w > 0.0:
+    if msdet_w > 0.0 or (ms_cg + ms_rg) > 0:
         active.append("ms_detect")
     if (nk_rg + nk_xg + nk_cg) > 0:
         active.append("nk_receptor")
@@ -479,7 +485,7 @@ def _build_v8_plan(
         qabund_corr_groups=qa_cg,
         qabund_lod_groups=qa_lg,
         msdet_w=msdet_w,
-        msdet_corr_groups=_count_corr_groups(ms_y, ms_g),
+        msdet_corr_groups=ms_cg,
         nk_rank_groups=nk_rg,
         nk_xrec_groups=nk_xg,
         nk_corr_groups=nk_cg,
@@ -551,6 +557,9 @@ def _pack_v8_atomic_microbatches(
             keys.append(("py_s", r.source, str(r.context.enzyme or "none")))
         elif ep in _MS_DETECT_EPS and (r.provenance or {}).get("ms1_intensity_z") is not None:
             keys.append(("ms_s", r.source))
+        elif ep.startswith("ms_quantity:") and r.value is not None:
+            rg_ms = str((r.provenance or {}).get("run_group_id") or r.source)
+            keys.append(("msq_s", r.source, rg_ms, ep))
         elif ep in ("tcell_response", "tcr_binding", "tcr_response") and r.mhc:
             fam = r.tcell_track.family if r.tcell_track is not None else ep
             st_k = _study_scope_key(r)
@@ -777,6 +786,10 @@ def _compute_v8_chunk(
                 msc_i.append(idx)
                 msc_y.append(float(prov["ms1_intensity_z"]))
                 msc_g.append((row.source,))
+        elif ep.startswith("ms_quantity:") and row.value is not None:
+            msc_i.append(idx)
+            msc_y.append(float(row.value))
+            msc_g.append((row.source, str(prov.get("run_group_id") or row.source), ep))
         elif ep in ("tcell_response", "tcr_binding", "tcr_response"):
             tc_i.append(idx)
             tc_y.append(observation_target(row))
@@ -977,22 +990,25 @@ def _compute_v8_chunk(
         fam_contribs["quant_abundance"] = torch.stack(qa_parts).sum()
         metrics["loss_quant_abundance"] = float(fam_contribs["quant_abundance"].detach().item())
 
-    # 7. Isolated Synthetic MS1 Detectability (binary detection + scale-free intensity correlation!)
+    # 7. Isolated MHC-Free MS Detectability & Physical MS Properties (MS1, LC-RT, 1/K0 IM)
+    ms_parts: list[torch.Tensor] = []
     if ms_i and plan.msdet_w > 0.0:
         p = mu[torch.tensor(ms_i, dtype=torch.long, device=dev)]
         y = torch.tensor(ms_y, device=dev, dtype=dt)
         w_t = torch.tensor(ms_w, device=dev, dtype=dt)
-        m_loss = _weighted_sum_over(
-            F.binary_cross_entropy_with_logits(p, y, reduction="none"), w_t, plan.msdet_w
-        )
-        if msc_i and plan.msdet_corr_groups > 0:
-            cs, cc = _within_study_pearson_terms(
-                mu[torch.tensor(msc_i, dtype=torch.long, device=dev)],
-                torch.tensor(msc_y, device=dev, dtype=dt),
-                msc_g,
+        ms_parts.append(
+            _weighted_sum_over(
+                F.binary_cross_entropy_with_logits(p, y, reduction="none"), w_t, plan.msdet_w
             )
-            if cs is not None and cc > 0:
-                m_loss = m_loss + 0.5 * (cs / float(plan.msdet_corr_groups))
+        )
+    if msc_i and plan.msdet_corr_groups > 0:
+        p_c = mu[torch.tensor(msc_i, dtype=torch.long, device=dev)]
+        y_c = torch.tensor(msc_y, device=dev, dtype=dt)
+        cs, cc = _within_study_pearson_terms(p_c, y_c, msc_g)
+        if cs is not None and cc > 0:
+            ms_parts.append(0.5 * (cs / float(plan.msdet_corr_groups)))
+    if ms_parts:
+        m_loss = torch.stack(ms_parts).sum()
         fam_contribs["ms_detect"] = m_loss
         metrics["loss_ms_detect"] = float(m_loss.detach().item())
 
@@ -1228,7 +1244,7 @@ def v8_stage_grad_norms(model: PrestoV8) -> dict[str, float]:
             "pres_kd_",
             "pres_proc_",
         ),
-        "ms_obs": ("ms_seq_encoder.",),
+        "ms_obs": ("ms_seq_encoder.", "ms_int_pres_slope_raw."),
         "recognition": (
             "missing_rec",
             "rec_pair_proj.",
@@ -1720,11 +1736,12 @@ def compute_v8_dia_dda_contrast_loss(
     dia_assay: dict[str, str] | None = None,
     dda_assay: dict[str, str] | None = None,
 ) -> tuple[torch.Tensor | None, dict[str, float]]:
-    """Paired within-sample DIA-vs-DDA MS detectability contrast (biological abundance cancels!).
+    """Paired within-sample DIA-vs-DDA MS intensity contrast (biological abundance cancels!).
 
-    Supervises ``(ms_det(p, DIA) - ms_det(p, DDA))`` against centered ``log10(DIA) - log10(DDA)``
-    via Smooth-L1 + Pearson correlation, teaching ``OutputTypeEmbedder`` and ``ms_seq_encoder``
-    how DIA and DDA differentially bias peptide ionization/detection without touching Q0 or Q3!
+    Supervises ``elution_quantity_dia(z_ms, e_dia) - elution_quantity_dda(z_ms, e_dda)``
+    against centered ``log10(DIA) - log10(DDA)`` via Smooth-L1 + Pearson correlation,
+    supervising BOTH the distinct DIA vs. DDA intensity heads AND the rich 18-axis
+    ``MS_ASSAY_VOCAB`` covariates (instrument, search engine, normalization) without touching Q0/Q3!
     """
     if len(peptides) < 3:
         return None, {}
@@ -1732,29 +1749,29 @@ def compute_v8_dia_dda_contrast_loss(
     dt = next(model.parameters()).dtype
     dia_m = dia_assay or {
         "acquisition_mode": "dia_orbitrap",
+        "acquisition_scheme": "dia",
+        "instrument_family": "orbitrap_fusion_lumos_eclipse",
+        "ion_mobility": "none",
+        "ms1_resolution_tier": "high_res",
+        "search_engine": "diann",
         "search_mode": "library_free_dia",
+        "rescoring_method": "diann_nn",
+        "quant_normalization": "diann_precursor_norm",
+        "quantification_level": "peptide",
     }
     dda_m = dda_assay or {
         "acquisition_mode": "dda_orbitrap",
+        "acquisition_scheme": "dda",
+        "instrument_family": "orbitrap_fusion_lumos_eclipse",
+        "ion_mobility": "none",
+        "ms1_resolution_tier": "high_res",
+        "search_engine": "ionquant",
         "search_mode": "database_search",
+        "quant_normalization": "maxlfq",
+        "quantification_level": "peptide",
     }
-    enc_pooled, _ = model._encode_all(peptides)
-    pep_t = torch.stack([enc_pooled[p] for p in peptides], dim=0)
-    z_ms = model.ms_seq_encoder(pep_t)
-    n = len(peptides)
-    e_base = (
-        model.output_types.embed_canonical("ms_detectability", device=dev, dtype=dt)
-        .unsqueeze(0)
-        .expand(n, -1)
-    )
-    e_dia = (
-        model.output_types.embed_ms_assay(dia_m, device=dev, dtype=dt).unsqueeze(0).expand(n, -1)
-    )
-    e_dda = (
-        model.output_types.embed_ms_assay(dda_m, device=dev, dtype=dt).unsqueeze(0).expand(n, -1)
-    )
-    mu_dia, _ = model.readout(z_ms, e_base, e_dia, mod_bound=1.5)
-    mu_dda, _ = model.readout(z_ms, e_base, e_dda, mod_bound=1.5)
+    mu_dia, _ = model.predict_ms_intensity_component(peptides, paradigm="dia", ms_assay=dia_m)
+    mu_dda, _ = model.predict_ms_intensity_component(peptides, paradigm="dda", ms_assay=dda_m)
     pred_d = (mu_dia - mu_dda).float()
     tgt_d = torch.tensor(target_deltas, device=dev, dtype=torch.float32)
 

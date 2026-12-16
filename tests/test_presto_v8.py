@@ -1765,12 +1765,26 @@ def test_v85d_predict_panel_single_and_ensemble() -> None:
     }
     assert set(p0["stability"].keys()) == {"half_life", "koff", "kon", "tm", "td50"}
     assert set(p0["processing"].keys()) == {"cleavage", "transport"}
-    assert set(p0["ms"].keys()) == {"peptide_detectability", "bulk_observation"}
+    assert set(p0["ms"].keys()) == {
+        "peptide_detectability",
+        "detectability_dda",
+        "detectability_dia",
+        "detectability_targeted",
+        "intensity_bias_dda",
+        "intensity_bias_dia",
+        "intensity_bias_targeted",
+        "retention_time",
+        "ion_mobility",
+        "bulk_observation",
+    }
     assert set(p0["presentation"].keys()) == {
         "surface_presentation",
         "surface_presentation_physics",
         "apc_ms_observation",
         "cellular_quantity",
+        "elution_intensity_dda",
+        "elution_intensity_dia",
+        "elution_intensity_targeted",
     }
     assert set(p0["receptors"]["innate_immunogenicity"].keys()) == {
         "pmhc_multimer",
@@ -1885,7 +1899,7 @@ def test_v85d_coreceptor_swap_and_symmetric_tcr_infonce() -> None:
     assert m0["grad_recognition"] > 0.0
 
     m_last = m0
-    for _ in range(6):
+    for _ in range(15):
         m_last = train_step_v8(
             model,
             opt,
@@ -2063,3 +2077,210 @@ def test_v85e_progressive_schedule_wave11_run_lod_and_param_groups() -> None:
         tcr_infonce_weight=0.0,
     )
     assert m_empty["loss_stage1b_total"] > 0.0
+
+
+def test_v85f_distinct_dia_dda_targeted_heads_18axes_and_mhc_free_rt_im() -> None:
+    """Verify distinct DIA vs DDA vs Targeted intensity heads, 18 MS axes, and MHC-free RT/IM."""
+    from presto.data.modular_quantitative import QuantitativeDomain
+    from presto.models.ms_assay import (
+        MS_ASSAY_AXES,
+        infer_ms_acquisition_paradigm,
+        validate_ms_assay_context,
+    )
+    from presto.models.presto_v8_ensemble import PrestoV8Ensemble
+    from presto.training.train_v8 import train_step_v8
+
+    assert len(MS_ASSAY_AXES) >= 18
+    dia_ctx = {
+        "acquisition_mode": "dia_orbitrap",
+        "acquisition_scheme": "dia",
+        "instrument_family": "orbitrap_exploris_480",
+        "ion_mobility": "none",
+        "extraction_method": "whole_cell_ip",
+        "pulldown_antibody": "w632_pan_hla1",
+        "mhc_construct": "endogenous_wildtype",
+        "prep_protocol": "acid_elution_ip",
+        "search_engine": "diann",
+        "search_mode": "library_free_dia",
+        "rescoring_method": "diann_nn",
+        "quant_normalization": "diann_precursor_norm",
+        "id_evidence": "msms_direct",
+        "quantification_level": "peptide",
+        "ms1_resolution_tier": "high_res",
+        "labeling_chemistry": "label_free",
+    }
+    dda_ctx = {
+        "acquisition_mode": "dda_timstof_pasef",
+        "acquisition_scheme": "dda_pasef",
+        "instrument_family": "timstof_pro_flex",
+        "ion_mobility": "tims_pasef",
+        "extraction_method": "whole_cell_ip",
+        "pulldown_antibody": "w632_pan_hla1",
+        "prep_protocol": "acid_elution_ip",
+        "search_engine": "peaks_db",
+        "search_mode": "hybrid",
+        "rescoring_method": "ms2rescore_ml",
+        "quant_normalization": "maxlfq",
+        "id_evidence": "match_between_runs",
+        "quantification_level": "precursor",
+        "ms1_resolution_tier": "high_res",
+        "labeling_chemistry": "label_free",
+    }
+    validate_ms_assay_context(dia_ctx)
+    validate_ms_assay_context(dda_ctx)
+    assert infer_ms_acquisition_paradigm("elution_quantity:dia_peak_area", dia_ctx) == "dia"
+    assert infer_ms_acquisition_paradigm("elution_quantity:dda_peak_area", dda_ctx) == "dda"
+    assert infer_ms_acquisition_paradigm("elution_quantity:targeted_intensity", None) == "targeted"
+    assert infer_ms_acquisition_paradigm("elution_observation", None) == "unknown"
+
+    torch.manual_seed(77)
+    cfg = PrestoV8Config(
+        d_model=48,
+        n_layers=1,
+        n_heads=4,
+        d_ff=96,
+        dropout=0.0,
+        n_q0_layers=1,
+        n_core_slots=10,
+        n_core_candidates=4,
+        n_tcr_slots=8,
+        d_ctx=32,
+        q0_arch="poly_grid_geom_attn",
+        readout_mode="split_linear",
+    )
+    model = PrestoV8(cfg)
+    model.eval()
+    a2 = _mhc_a2()
+    dr1 = _mhc_dr1()
+
+    # 1. DIA vs DDA intensity outputs are distinct even for identical peptide+MHC!
+    qdom = QuantitativeDomain("ms_int", "log10_intensity", "identity", "within_run", "test")
+    r_dia = Observation(
+        observation_id="q_dia",
+        source="pxd",
+        endpoint="elution_quantity:dia_peak_area",
+        peptide="NLVPMVATV",
+        mhc=(a2,),
+        value=5.2,
+        unit="log10_intensity",
+        qualifier="=",
+        quantity_contract=qdom,
+        context=Context(delivery="endogenous", ms_assay=dia_ctx),
+        provenance={"run_group_id": "run_dia"},
+    )
+    r_dda = Observation(
+        observation_id="q_dda",
+        source="pxd",
+        endpoint="elution_quantity:dda_peak_area",
+        peptide="NLVPMVATV",
+        mhc=(a2,),
+        value=4.8,
+        unit="log10_intensity",
+        qualifier="=",
+        quantity_contract=qdom,
+        context=Context(delivery="endogenous", ms_assay=dda_ctx),
+        provenance={"run_group_id": "run_dda"},
+    )
+    out = model.forward_batch([r_dia, r_dda], compute_receptors=False)
+    assert abs(float((out["primary_mu"][0] - out["primary_mu"][1]).item())) > 1e-4
+
+    # 2. RT & 1/K0 ion mobility are strictly MHC-free (0.0 diff across completely different MHCs!)
+    q_rt = QuantitativeDomain("rt", "min", "identity", "within_run", "test")
+    q_im = QuantitativeDomain("im", "inv_k0", "identity", "within_run", "test")
+    r_rt_nomhc = Observation(
+        observation_id="rt0",
+        source="pxd",
+        endpoint="ms_quantity:retention_time",
+        peptide="GILGFVFTL",
+        mhc=(),
+        value=42.5,
+        unit="min",
+        qualifier="=",
+        quantity_contract=q_rt,
+        context=Context(ms_assay=dda_ctx),
+        provenance={"run_group_id": "run_rt"},
+    )
+    r_rt_a2 = Observation(
+        observation_id="rt1",
+        source="pxd",
+        endpoint="ms_quantity:retention_time",
+        peptide="GILGFVFTL",
+        mhc=(a2,),
+        value=42.5,
+        unit="min",
+        qualifier="=",
+        quantity_contract=q_rt,
+        context=Context(ms_assay=dda_ctx),
+        provenance={"run_group_id": "run_rt"},
+    )
+    r_rt_dr1 = Observation(
+        observation_id="rt2",
+        source="pxd",
+        endpoint="ms_quantity:retention_time",
+        peptide="GILGFVFTL",
+        mhc=(dr1,),
+        value=42.5,
+        unit="min",
+        qualifier="=",
+        quantity_contract=q_rt,
+        context=Context(ms_assay=dda_ctx),
+        provenance={"run_group_id": "run_rt"},
+    )
+    o_rt = model.forward_batch([r_rt_nomhc, r_rt_a2, r_rt_dr1], compute_receptors=False)
+    assert abs(float((o_rt["primary_mu"][0] - o_rt["primary_mu"][1]).item())) < 1e-6
+    assert abs(float((o_rt["primary_mu"][0] - o_rt["primary_mu"][2]).item())) < 1e-6
+
+    # 3. Full panel & ensemble panel emit all distinct DIA/DDA/Targeted/RT/IM heads cleanly
+    panel = model.predict_panel([r_dia])[0]
+    for k in (
+        "detectability_dda",
+        "detectability_dia",
+        "detectability_targeted",
+        "intensity_bias_dda",
+        "intensity_bias_dia",
+        "intensity_bias_targeted",
+        "retention_time",
+        "ion_mobility",
+    ):
+        assert k in panel["ms"]
+    for k in ("elution_intensity_dda", "elution_intensity_dia", "elution_intensity_targeted"):
+        assert k in panel["presentation"]
+    ens = PrestoV8Ensemble([model, PrestoV8(cfg)])
+    epanel = ens.predict_panel([r_dia])[0]
+    assert "elution_intensity_dia" in epanel["presentation"]
+    assert "ion_mobility" in epanel["ms"]
+
+    # 4. Training step with run-grouped RT + IM + paired DIA-vs-DDA contrast flows cleanly
+    rt_im_rows = [
+        Observation(
+            observation_id=f"im_{i}",
+            source="gomez",
+            endpoint="ms_quantity:ion_mobility",
+            peptide=pep,
+            mhc=(),
+            value=v,
+            unit="inv_k0",
+            qualifier="=",
+            quantity_contract=q_im,
+            context=Context(ms_assay=dda_ctx),
+            provenance={"run_group_id": "gomez::run1"},
+        )
+        for i, (pep, v) in enumerate(
+            [("NLVPMVATV", 0.85), ("GILGFVFTL", 0.91), ("YLQPRTFLL", 0.95), ("SIINFEKL", 0.81)]
+        )
+    ]
+    opt = torch.optim.AdamW(model.parameters(), lr=2e-3)
+    m_tr = train_step_v8(
+        model,
+        opt,
+        rt_im_rows,
+        dia_dda_pairs=[("NLVPMVATV", 0.3), ("GILGFVFTL", -0.2), ("YLQPRTFLL", 0.1)],
+        dia_dda_weight=0.25,
+        coreceptor_swap_weight=0.0,
+        tcr_infonce_weight=0.0,
+    )
+    assert m_tr["loss_ms_detect"] > 0.0
+    assert m_tr["loss_dia_dda_contrast"] > 0.0
+    assert m_tr["grad_ms_obs"] > 0.0
+    assert m_tr["grad_binding"] == 0.0, "MHC-free RT/IM + DIA-vs-DDA must not touch Q0!"
+    assert m_tr["grad_presentation"] == 0.0, "MHC-free RT/IM + DIA-vs-DDA must not touch Q3!"

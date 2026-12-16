@@ -50,7 +50,7 @@ from ..data.biology_sequences import (
 from ..data.ectodomain import STANDARD_RECEPTOR_BUNDLE, ReceptorInput, resolve_receptor
 from ..data.modular import AA, SOURCE_LOCALIZATIONS, Observation
 from .encoders import SequenceEncoder
-from .ms_assay import MS_ASSAY_AXES, MS_ASSAY_VOCAB
+from .ms_assay import MS_ASSAY_AXES, MS_ASSAY_VOCAB, infer_ms_acquisition_paradigm
 from .presto_v6 import (
     DEFAULT_BINDING_ENDPOINTS,
     DEFAULT_CELL_TYPES,
@@ -953,8 +953,16 @@ _CANONICAL_OUTPUT_TYPES: tuple[str, ...] = (
     "surface_presentation",
     "cellular_quantity",
     "ms_detectability",
+    "ms_detectability_dda",
+    "ms_detectability_dia",
+    "ms_detectability_targeted",
+    "ms_retention_time",
+    "ms_ion_mobility",
     "elution_observation",
     "elution_quantity",
+    "elution_quantity_dda",
+    "elution_quantity_dia",
+    "elution_quantity_targeted",
     "receptor_docking",
     "tcr_binding",
     "tcr_response",
@@ -2009,12 +2017,17 @@ class PrestoV8(nn.Module):
         self.pres_interact = InteractionNode((d, d, d), d, mode=imode, dropout=self.config.dropout)
         self.pres_ctx_mod = ZeroAtWTContextModulator(d, self.config.d_ctx)
 
-        # Stage 4: Strictly MHC-free MS detectability (additive log-odds: ms_obs = pres + ms_det!)
+        # Stage 4: Strictly MHC-free MS detectability & paradigm-specific intensity physics
+        # (ms_obs = pres + ms_det; elution_quantity_{dda,dia,targeted} = alpha_m * pres + ms_int_m)
         self.ms_seq_encoder = nn.Sequential(
             nn.LayerNorm(d),
             nn.Linear(d, d),
             nn.GELU(),
             nn.Linear(d, d),
+        )
+        # Positive biological-abundance -> MS intensity slopes (softplus(0.5413) == 1.0 at step 0)
+        self.ms_int_pres_slope_raw = nn.ParameterDict(
+            {k: nn.Parameter(torch.tensor(0.5413)) for k in ("dda", "dia", "targeted", "unknown")}
         )
 
         # Stage 5: 4-Way Recognition Node (pMHC z_bind, 4D z_mhc, z_coreceptor, localized TCR)
@@ -2822,7 +2835,20 @@ class PrestoV8(nn.Module):
 
         # Stage 4a: Strictly MHC-free peptide MS detectability latent z_ms
         z_ms = self.ms_seq_encoder(pep_pooled)
-        e_ms_base = self.output_types.embed_canonical("ms_detectability", device=dev, dtype=dt)
+        row_ms_paradigms = [
+            infer_ms_acquisition_paradigm(r.endpoint, r.context.ms_assay) for r in rows
+        ]
+        e_ms_base_rows = torch.stack(
+            [
+                self.output_types.embed_canonical(
+                    f"ms_detectability_{p}" if p != "unknown" else "ms_detectability",
+                    device=dev,
+                    dtype=dt,
+                )
+                for p in row_ms_paradigms
+            ],
+            dim=0,
+        )
         e_ms_mod = torch.stack(
             [
                 self.output_types.embed_ms_assay(r.context.ms_assay, device=dev, dtype=dt)
@@ -2831,9 +2857,7 @@ class PrestoV8(nn.Module):
             ],
             dim=0,
         )
-        ms_det_mu, ms_det_logvar = self.readout(
-            z_ms, e_ms_base.unsqueeze(0).expand(n, -1), e_ms_mod, mod_bound=1.5
-        )
+        ms_det_mu, ms_det_logvar = self.readout(z_ms, e_ms_base_rows, e_ms_mod, mod_bound=1.5)
 
         # Deduplicate (pep, g1, g2, same_chain) and 4D MHC candidates across all rows
         pair_to_idx: dict[tuple[str, str, str, bool | None], int] = {}
@@ -3030,10 +3054,32 @@ class PrestoV8(nn.Module):
         prim_lv_list: list[torch.Tensor] = []
         tcell_ord_logits: dict[int, torch.Tensor] = {}
 
+        def _ms_quantity_readout(
+            row_idx: int, ep_name: str, paradigm: str
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            dom = ep_name.split(":", 1)[1].lower() if ":" in ep_name else ""
+            if dom.startswith(("retention_time", "rt")):
+                ep_c = "ms_retention_time"
+            elif dom.startswith(("ion_mobility", "im", "inv_k0")):
+                ep_c = "ms_ion_mobility"
+            else:
+                ep_c = (
+                    f"elution_quantity_{paradigm}" if paradigm != "unknown" else "elution_quantity"
+                )
+            e_c = self.output_types.embed_canonical(ep_c, device=dev, dtype=dt)
+            return self.readout(z_ms[row_idx], e_c, e_ms_mod[row_idx], mod_bound=1.5)
+
         for r_i, row in enumerate(rows):
             ep = row.endpoint
             bc_q0 = row_best_q0[r_i]
             bc_sf = row_best_sf[r_i]
+            ms_p = row_ms_paradigms[r_i]
+            if ep.startswith("ms_quantity:"):
+                # Strictly MHC-free MS physics/intensity (RT, 1/K0, synthetic MS1)
+                mq_mu, mq_lv = _ms_quantity_readout(r_i, ep, ms_p)
+                prim_mu_list.append(mq_mu)
+                prim_lv_list.append(mq_lv)
+                continue
             if bc_q0 < 0:
                 if ep in ("digest_observation", "proteasome_observation") or ep.startswith(
                     "digest_quantity:"
@@ -3055,15 +3101,21 @@ class PrestoV8(nn.Module):
             z_b_q0 = q0_out["z_bind"][pi_q0]
             z_m_q0 = z_mhc_u[mi_q0]
 
-            if ep in ("elution_observation", "untyped_mhc_ms_observation") or ep.startswith(
-                "elution_quantity:"
-            ):
+            if ep in ("elution_observation", "untyped_mhc_ms_observation"):
                 prim_mu_list.append(row_obs_mu[r_i])
                 prim_lv_list.append(row_obs_logvar[r_i])
+            elif ep.startswith("elution_quantity:"):
+                # Paradigm-distinct MS intensity: alpha_m * surface_pres + ms_int_m(z_ms, e_ms)
+                ep_q = f"elution_quantity_{ms_p}" if ms_p != "unknown" else "elution_quantity"
+                e_q = self.output_types.embed_canonical(ep_q, device=dev, dtype=dt)
+                ms_int_mu, ms_int_lv = self.readout(z_ms[r_i], e_q, e_ms_mod[r_i], mod_bound=1.5)
+                alpha_m = F.softplus(self.ms_int_pres_slope_raw[ms_p]).to(device=dev, dtype=dt)
+                prim_mu_list.append(alpha_m * row_pres_mu[r_i] + ms_int_mu)
+                prim_lv_list.append(0.5 * (row_pres_logvar[r_i] + ms_int_lv))
             elif ep.startswith("cellular_quantity:"):
                 prim_mu_list.append(row_pres_mu[r_i])
                 prim_lv_list.append(row_pres_logvar[r_i])
-            elif ep == "ms_response" or ep.startswith("ms_quantity:"):
+            elif ep == "ms_response":
                 prim_mu_list.append(ms_det_mu[r_i])
                 prim_lv_list.append(ms_det_logvar[r_i])
             elif ep in DEFAULT_BINDING_ENDPOINTS or ep in (
@@ -3232,6 +3284,8 @@ class PrestoV8(nn.Module):
             "row_obs_log_var": row_obs_logvar,
             "ms_det_mu": ms_det_mu,
             "ms_det_log_var": ms_det_logvar,
+            "z_ms": z_ms,
+            "e_ms_mod": e_ms_mod,
             "q4": {"ms_observation": row_obs_mu, "ms_detectability": ms_det_mu},
             "q5_cands": q5_cands,
             "dock_unique": dock_unique,
@@ -3249,6 +3303,39 @@ class PrestoV8(nn.Module):
             "z_pres_c": z_pres_c,
             "row_cr_vecs": row_cr_vecs,
         }
+
+    def predict_ms_intensity_component(
+        self,
+        peptides: Sequence[str],
+        *,
+        paradigm: str = "unknown",
+        ms_assay: Mapping[str, str] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Predict strictly MHC-free MS intensity bias ``(mu, log_var)`` for a given paradigm.
+
+        Uses distinct canonical readout heads ``elution_quantity_{dda,dia,targeted}`` (or
+        marginalized ``elution_quantity``) parameterized by all 18 ``MS_ASSAY_VOCAB`` axes.
+        """
+        dev = next(self.parameters()).device
+        dt = next(self.parameters()).dtype
+        n = len(peptides)
+        if n == 0:
+            z = torch.zeros((0,), device=dev, dtype=dt)
+            return z, z
+        enc_pooled, _ = self._encode_all(peptides)
+        pep_t = torch.stack([enc_pooled[p] for p in peptides], dim=0)
+        z_ms = self.ms_seq_encoder(pep_t)
+        p_key = paradigm if paradigm in ("dda", "dia", "targeted") else "unknown"
+        ep_q = f"elution_quantity_{p_key}" if p_key != "unknown" else "elution_quantity"
+        e_base = (
+            self.output_types.embed_canonical(ep_q, device=dev, dtype=dt).unsqueeze(0).expand(n, -1)
+        )
+        e_mod = (
+            self.output_types.embed_ms_assay(ms_assay, device=dev, dtype=dt)
+            .unsqueeze(0)
+            .expand(n, -1)
+        )
+        return self.readout(z_ms, e_base, e_mod, mod_bound=1.5)
 
     def predict_panel(
         self,
@@ -3304,6 +3391,29 @@ class PrestoV8(nn.Module):
 
         z_pop_tcr = self.tcr_attn.population_repertoire_tcr.to(device=dev, dtype=dt)
         dock_unique: Mapping[str, torch.Tensor] = b["dock_unique"]
+        z_ms_all: torch.Tensor = b["z_ms"]
+        e_ms_mod_all: torch.Tensor = b["e_ms_mod"]
+        n_rows = len(rows)
+
+        def _ms_head_batch(ep_name: str) -> tuple[torch.Tensor, torch.Tensor]:
+            eb = (
+                self.output_types.embed_canonical(ep_name, device=dev, dtype=dt)
+                .unsqueeze(0)
+                .expand(n_rows, -1)
+            )
+            return self.readout(z_ms_all, eb, e_ms_mod_all, mod_bound=1.5)
+
+        ms_det_dda = _ms_head_batch("ms_detectability_dda")
+        ms_det_dia = _ms_head_batch("ms_detectability_dia")
+        ms_det_targ = _ms_head_batch("ms_detectability_targeted")
+        ms_int_dda = _ms_head_batch("elution_quantity_dda")
+        ms_int_dia = _ms_head_batch("elution_quantity_dia")
+        ms_int_targ = _ms_head_batch("elution_quantity_targeted")
+        ms_rt = _ms_head_batch("ms_retention_time")
+        ms_im = _ms_head_batch("ms_ion_mobility")
+        alpha_dda = F.softplus(self.ms_int_pres_slope_raw["dda"]).to(device=dev, dtype=dt)
+        alpha_dia = F.softplus(self.ms_int_pres_slope_raw["dia"]).to(device=dev, dtype=dt)
+        alpha_targ = F.softplus(self.ms_int_pres_slope_raw["targeted"]).to(device=dev, dtype=dt)
 
         panels: list[dict[str, Any]] = []
         for i, row in enumerate(rows):
@@ -3325,6 +3435,14 @@ class PrestoV8(nn.Module):
                 },
                 "ms": {
                     "peptide_detectability": ms_pair,
+                    "detectability_dda": (ms_det_dda[0][i], ms_det_dda[1][i]),
+                    "detectability_dia": (ms_det_dia[0][i], ms_det_dia[1][i]),
+                    "detectability_targeted": (ms_det_targ[0][i], ms_det_targ[1][i]),
+                    "intensity_bias_dda": (ms_int_dda[0][i], ms_int_dda[1][i]),
+                    "intensity_bias_dia": (ms_int_dia[0][i], ms_int_dia[1][i]),
+                    "intensity_bias_targeted": (ms_int_targ[0][i], ms_int_targ[1][i]),
+                    "retention_time": (ms_rt[0][i], ms_rt[1][i]),
+                    "ion_mobility": (ms_im[0][i], ms_im[1][i]),
                     "bulk_observation": bulk_pair,
                 },
                 "presentation": None,
@@ -3374,15 +3492,26 @@ class PrestoV8(nn.Module):
                 stab_d[ep_s] = (mu_s, lv_s)
             panel["stability"] = stab_d
 
-            # Presentation panel (APC surface presentation + MS observation)
+            # Presentation panel (APC surface presentation + paradigm-distinct MS intensities)
+            p_mu_i = b["row_pres_mu"][i]
+            p_lv_i = b["row_pres_log_var"][i]
             panel["presentation"] = {
-                "surface_presentation": (b["row_pres_mu"][i], b["row_pres_log_var"][i]),
-                "surface_presentation_physics": (
-                    b["row_log_n_surface_physics"][i],
-                    b["row_pres_log_var"][i],
-                ),
+                "surface_presentation": (p_mu_i, p_lv_i),
+                "surface_presentation_physics": (b["row_log_n_surface_physics"][i], p_lv_i),
                 "apc_ms_observation": (b["row_obs_mu"][i], b["row_obs_log_var"][i]),
-                "cellular_quantity": (b["row_pres_mu"][i], b["row_pres_log_var"][i]),
+                "cellular_quantity": (p_mu_i, p_lv_i),
+                "elution_intensity_dda": (
+                    alpha_dda * p_mu_i + ms_int_dda[0][i],
+                    0.5 * (p_lv_i + ms_int_dda[1][i]),
+                ),
+                "elution_intensity_dia": (
+                    alpha_dia * p_mu_i + ms_int_dia[0][i],
+                    0.5 * (p_lv_i + ms_int_dia[1][i]),
+                ),
+                "elution_intensity_targeted": (
+                    alpha_targ * p_mu_i + ms_int_targ[0][i],
+                    0.5 * (p_lv_i + ms_int_targ[1][i]),
+                ),
             }
 
             # Receptors panel: docking + innate immunogenicity (given coreceptor) + pMHC:TCR

@@ -1572,6 +1572,8 @@ def run_presto_v6(
 
     w11_run_buckets: list[list[Observation]] = []
     w11_val_obs: list[Observation] = []
+    w11_phys_buckets: list[list[Observation]] = []
+    w11_phys_val: list[Observation] = []
     w11_diadda_train: list[tuple[str, float]] = []
     w11_diadda_val: list[tuple[str, float]] = []
     if use_wave11_shards:
@@ -1588,6 +1590,24 @@ def run_presto_v6(
             lambda r: (r.source, str((r.provenance or {}).get("run_group_id") or r.source)),
         )
         w11_run_buckets = [b for b in w11_by_run if len(b) >= 4]
+        try:
+            paths["w11_phys"] = _fetch(
+                f"{WAVE11_VOL_DIR}/wave11_ms_physics_observations.parquet", None
+            )
+            wp_tr, w11_phys_val = _split_obs_parquet(
+                "w11_phys", max_tr=30_000 if very_tight_ram else 60_000, max_val=8_000
+            )
+            wp_by_run = _group_buckets(
+                wp_tr,
+                lambda r: (
+                    r.source,
+                    str((r.provenance or {}).get("run_group_id") or r.source),
+                    r.endpoint,
+                ),
+            )
+            w11_phys_buckets = [b for b in wp_by_run if len(b) >= 4]
+        except Exception as exc:  # noqa: BLE001
+            print(f"[v6] Note: Wave 11 MS physics shard optional/unavailable ({exc})", flush=True)
         dd_tbl = pq.read_table(paths["w11_diadda"], columns=["peptide", "delta_centered", "split"])
         dd_by_tr: dict[str, list[float]] = {}
         dd_by_va: dict[str, list[float]] = {}
@@ -1608,6 +1628,7 @@ def run_presto_v6(
         print(
             f"[v6] Wave 11 DIA/DDA pools loaded: "
             f"run_obs={len(w11_tr):,}/{len(w11_val_obs):,} ({len(w11_run_buckets)} runs>=4) "
+            f"ms_phys_runs={len(w11_phys_buckets)} (val={len(w11_phys_val):,}) "
             f"paired_dia_vs_dda={len(w11_diadda_train):,}/{len(w11_diadda_val):,}",
             flush=True,
         )
@@ -1971,7 +1992,9 @@ def run_presto_v6(
         flush=True,
     )
 
-    can_bf16 = bool(torch.cuda.is_available() and torch.cuda.is_bf16_supported())
+    can_bf16 = bool(
+        torch.cuda.is_available() and torch.cuda.is_bf16_supported(including_emulation=False)
+    )
     use_fp16_cuda = bool(use_fp16_amp and is_v8 and torch.cuda.is_available() and not can_bf16)
     grad_scaler = torch.amp.GradScaler("cuda") if use_fp16_cuda else None
     amp_mode_str = "bf16" if can_bf16 else ("fp16+GradScaler" if use_fp16_cuda else "fp32")
@@ -2109,6 +2132,9 @@ def run_presto_v6(
                 n_ms_half = max(16, int(round(batch_size * 0.125)))
                 raw_batch.extend(rng.sample(w10_ms1_pos, min(n_ms_half, len(w10_ms1_pos))))
                 raw_batch.extend(rng.sample(w10_ms1_neg, min(n_ms_half, len(w10_ms1_neg))))
+            if use_wave11_shards and w11_phys_buckets:
+                for pb in rng.sample(w11_phys_buckets, min(3, len(w11_phys_buckets))):
+                    raw_batch.extend(rng.sample(pb, min(16, len(pb))))
             as_groups = []
             batch = list(raw_batch)
             apc_batch = []
@@ -2246,6 +2272,9 @@ def run_presto_v6(
                     )
             if use_wave11_shards and stg["enable_wave11_intensity"] and w11_run_buckets:
                 raw_batch.extend(_sample_wave11_runs(n_runs=2, max_per_run=16))
+            if use_wave11_shards and w11_phys_buckets:
+                for pb in rng.sample(w11_phys_buckets, min(2, len(w11_phys_buckets))):
+                    raw_batch.extend(rng.sample(pb, min(12, len(pb))))
             if crystal_rows:
                 raw_batch.extend(rng.sample(crystal_rows, min(16, len(crystal_rows))))
             # Smart cross-allele MS binding InfoNCE groups (pure Q0 pocket specificity)
@@ -2534,57 +2563,78 @@ def run_presto_v6(
                                     w10_probes["qabund_val_spearman"] = round(float(sp_q), 4)
                     v_rec["wave10_probes"] = w10_probes
                     print(f"[v6] step={step} Wave10 probes: {w10_probes}", flush=True)
-                if use_wave11_shards and is_v8 and w11_diadda_val:
+                if use_wave11_shards and is_v8 and (w11_diadda_val or w11_phys_val):
                     from presto.training.isolated_assay_eval import _safe_spearman
 
                     w11_probes: dict[str, Any] = {}
                     model.eval()
                     with torch.no_grad():
-                        va_sub = w11_diadda_val[:1024]
-                        va_peps = [p for p, _ in va_sub]
-                        va_tgts = np.asarray([d for _, d in va_sub], dtype=np.float64)
-                        dia_m = {
-                            "acquisition_mode": "dia_orbitrap",
-                            "search_mode": "library_free_dia",
-                        }
-                        dda_m = {
-                            "acquisition_mode": "dda_orbitrap",
-                            "search_mode": "database_search",
-                        }
-                        dd_preds: list[float] = []
-                        for i0 in range(0, len(va_peps), 256):
-                            ch_p = va_peps[i0 : i0 + 256]
-                            enc_p, _ = model._encode_all(ch_p)
-                            z_ms = model.ms_seq_encoder(
-                                torch.stack([enc_p[x] for x in ch_p], dim=0)
-                            )
-                            eb = (
-                                model.output_types.embed_canonical(
-                                    "ms_detectability", device=z_ms.device, dtype=z_ms.dtype
+                        if w11_diadda_val:
+                            va_sub = w11_diadda_val[:1024]
+                            va_peps = [p for p, _ in va_sub]
+                            va_tgts = np.asarray([d for _, d in va_sub], dtype=np.float64)
+                            dia_m = {
+                                "acquisition_mode": "dia_orbitrap",
+                                "acquisition_scheme": "dia",
+                                "instrument_family": "orbitrap_fusion_lumos_eclipse",
+                                "ion_mobility": "none",
+                                "ms1_resolution_tier": "high_res",
+                                "search_engine": "diann",
+                                "search_mode": "library_free_dia",
+                                "rescoring_method": "diann_nn",
+                                "quant_normalization": "diann_precursor_norm",
+                                "quantification_level": "peptide",
+                            }
+                            dda_m = {
+                                "acquisition_mode": "dda_orbitrap",
+                                "acquisition_scheme": "dda",
+                                "instrument_family": "orbitrap_fusion_lumos_eclipse",
+                                "ion_mobility": "none",
+                                "ms1_resolution_tier": "high_res",
+                                "search_engine": "ionquant",
+                                "search_mode": "database_search",
+                                "quant_normalization": "maxlfq",
+                                "quantification_level": "peptide",
+                            }
+                            dd_preds: list[float] = []
+                            for i0 in range(0, len(va_peps), 256):
+                                ch_p = va_peps[i0 : i0 + 256]
+                                md, _ = model.predict_ms_intensity_component(
+                                    ch_p, paradigm="dia", ms_assay=dia_m
                                 )
-                                .unsqueeze(0)
-                                .expand(len(ch_p), -1)
-                            )
-                            ed = (
-                                model.output_types.embed_ms_assay(
-                                    dia_m, device=z_ms.device, dtype=z_ms.dtype
+                                ma, _ = model.predict_ms_intensity_component(
+                                    ch_p, paradigm="dda", ms_assay=dda_m
                                 )
-                                .unsqueeze(0)
-                                .expand(len(ch_p), -1)
-                            )
-                            ea = (
-                                model.output_types.embed_ms_assay(
-                                    dda_m, device=z_ms.device, dtype=z_ms.dtype
+                                dd_preds.extend((md - ma).detach().float().cpu().tolist())
+                            sp_dd = _safe_spearman(va_tgts, np.asarray(dd_preds, dtype=np.float64))
+                            if sp_dd is not None:
+                                w11_probes["paired_dia_vs_dda_val_spearman"] = round(
+                                    float(sp_dd), 4
                                 )
-                                .unsqueeze(0)
-                                .expand(len(ch_p), -1)
-                            )
-                            md, _ = model.readout(z_ms, eb, ed, mod_bound=1.5)
-                            ma, _ = model.readout(z_ms, eb, ea, mod_bound=1.5)
-                            dd_preds.extend((md - ma).detach().float().cpu().tolist())
-                        sp_dd = _safe_spearman(va_tgts, np.asarray(dd_preds, dtype=np.float64))
-                        if sp_dd is not None:
-                            w11_probes["paired_dia_vs_dda_val_spearman"] = round(float(sp_dd), 4)
+                        for ep_p, tag_p in (
+                            ("ms_quantity:retention_time", "rt_val_within_run_spearman"),
+                            ("ms_quantity:ion_mobility", "im_val_within_run_spearman"),
+                        ):
+                            by_r: dict[str, list[Observation]] = {}
+                            for xr in w11_phys_val:
+                                if xr.endpoint == ep_p:
+                                    rg_k = str(
+                                        (xr.provenance or {}).get("run_group_id") or xr.source
+                                    )
+                                    by_r.setdefault(rg_k, []).append(xr)
+                            run_sps: list[float] = []
+                            for r_rows in list(by_r.values())[:16]:
+                                if len(r_rows) < 10:
+                                    continue
+                                r_sub = r_rows[:256]
+                                fb_p = model.forward_batch(r_sub, compute_receptors=False)
+                                pv = fb_p["primary_mu"].detach().float().cpu().numpy()
+                                yv = np.asarray([float(x.value or 0.0) for x in r_sub])
+                                sp_r = _safe_spearman(yv, pv)
+                                if sp_r is not None:
+                                    run_sps.append(float(sp_r))
+                            if run_sps:
+                                w11_probes[tag_p] = round(float(np.mean(run_sps)), 4)
                     v_rec["wave11_probes"] = w11_probes
                     print(f"[v6] step={step} Wave11 probes: {w11_probes}", flush=True)
             v_rec["stage_name"] = stg["stage_name"]
