@@ -1,0 +1,384 @@
+"""Canonical ``% of Best External Specialist SoTA``, cross-stage interference, and causality audit.
+
+Provides ONE single source of truth across every Presto V8 trainer, micro-benchmark, and
+multi-seed ensemble evaluator for:
+  1. Verified external specialist SoTA baselines across MHC-I, MHC-II, CD8+, CD4+, and Half-Life.
+  2. Automatic ``% of Best External SoTA`` conversion (per metric + MHC-I/II/T-cell/Overall).
+  3. Cross-stage interference drift detection (tracking peak-so-far vs. current across every
+     upstream stage output: MS physics, DIA/DDA, binding/stability, presentation, and T-cell).
+  4. Biological plausibility & causal mechanism pass/fail scorecard (pure sequence-only class
+     invariance, CRISPR KO counterfactuals, TEIPP TAP-independence, Q4 Cys double dissociation,
+     groove geometry PFR separation, and T-cell functional assay separation).
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any, Mapping, Sequence
+
+#: Verified external specialist baselines on the exact canonical held-out VAL panels
+#: (never modified or extrapolated; test_accessed = False).
+CANONICAL_EXTERNAL_SOTA: dict[str, dict[str, Any]] = {
+    "ppv_1to99_I_pres": {
+        "label": "MHC-I 1:99 Pres",
+        "group": "mhc_i",
+        "tool": "BigMHC_EL",
+        "score": 0.5550,
+        "alt_tool": "NetMHCpan_4.2_EL",
+        "alt_score": 0.5162,
+    },
+    "ppv_1to999_I_pres": {
+        "label": "MHC-I 1:999 Pres",
+        "group": "mhc_i_999",
+        "tool": "MHCflurry_Pres",
+        "score": 0.2321,
+    },
+    "ppv_1to99_II_pres": {
+        "label": "MHC-II 1:99 Pres",
+        "group": "mhc_ii",
+        "tool": "NetMHCIIpan_4.3_EL",
+        "score": 0.4333,
+    },
+    "ic50_i": {
+        "label": "MHC-I Exact IC50",
+        "group": "mhc_i",
+        "tool": "MHCflurry_2.5_BA",
+        "score": 0.7794,
+    },
+    "ic50_ii": {
+        "label": "MHC-II Exact IC50",
+        "group": "mhc_ii",
+        "tool": "NetMHCIIpan_4.3_BA",
+        "score": 0.7779,
+    },
+    "hl_clean74_rho": {
+        "label": "MHC-I Clean HL74",
+        "group": "mhc_i",
+        "tool": "NetMHCstabpan_1.0",
+        "score": 0.2903,
+        "alt_tool": "BigMHC_EL",
+        "alt_score": 0.4100,
+    },
+    "cd8_macro_auc": {
+        "label": "CD8+ T-cell (Macro)",
+        "group": "tcell",
+        "tool": "BigMHC_IM",
+        "score": 0.7013,
+        "fallback_key": "cd8_auc",
+    },
+    "cd4_macro_auc": {
+        "label": "CD4+ T-cell (Macro)",
+        "group": "tcell",
+        "tool": "NetMHCIIpan_4.3_EL",
+        "score": 0.6524,
+        "fallback_key": "cd4_auc",
+    },
+}
+
+#: Core 7 headline outputs averaged into ``overall_7metric_avg_pct`` (excludes optional 1:999).
+HEADLINE_7_KEYS: tuple[str, ...] = (
+    "ppv_1to99_I_pres",
+    "ppv_1to99_II_pres",
+    "ic50_i",
+    "ic50_ii",
+    "hl_clean74_rho",
+    "cd8_macro_auc",
+    "cd4_macro_auc",
+)
+
+#: Upstream metrics tracked for cross-stage interference across progressive stages.
+INTERFERENCE_TRACKED_KEYS: tuple[tuple[str, str], ...] = (
+    ("wave10_probes.ms1_val_intensity_spearman", "ms1_val"),
+    ("wave11_probes.rt_val_within_run_spearman", "rt_val"),
+    ("wave11_probes.im_val_within_run_spearman", "im_val"),
+    ("wave11_probes.paired_dia_vs_dda_val_spearman", "dia_dda_val"),
+    ("ic50_i", "ic50_i"),
+    ("ic50_ii", "ic50_ii"),
+    ("hl_clean74_rho", "hl74"),
+    ("ppv_1to99_I_pres", "ppv_1to99_I"),
+    ("ppv_1to99_II_pres", "ppv_1to99_II"),
+    ("cd8_macro_auc", "cd8_auc"),
+    ("cd4_macro_auc", "cd4_auc"),
+)
+
+
+def _finite(val: Any) -> float | None:
+    if val is None:
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _get_nested(rec: Mapping[str, Any], dotted_key: str) -> float | None:
+    cur: Any = rec
+    for part in dotted_key.split("."):
+        if not isinstance(cur, Mapping) or part not in cur:
+            return None
+        cur = cur[part]
+    return _finite(cur)
+
+
+def compute_sota_scoreboard(val_rec: Mapping[str, Any]) -> dict[str, Any]:
+    """Compute per-output and class-grouped ``% of Best External Specialist SoTA``."""
+    metrics: dict[str, dict[str, Any]] = {}
+    grp_pcts: dict[str, list[float]] = {"mhc_i": [], "mhc_ii": [], "tcell": []}
+    headline_pcts: list[float] = []
+
+    for key, spec in CANONICAL_EXTERNAL_SOTA.items():
+        raw = _finite(val_rec.get(key))
+        if raw is None and "fallback_key" in spec:
+            raw = _finite(val_rec.get(str(spec["fallback_key"])))
+        if raw is None:
+            continue
+        ref = float(spec["score"])
+        pct = round(100.0 * raw / ref, 1) if ref > 0 else None
+        entry: dict[str, Any] = {
+            "label": str(spec["label"]),
+            "raw": round(raw, 4),
+            "ref_tool": str(spec["tool"]),
+            "ref_score": ref,
+            "pct_of_sota": pct,
+        }
+        if "alt_score" in spec and float(spec["alt_score"]) > 0:
+            entry["alt_tool"] = str(spec["alt_tool"])
+            entry["alt_score"] = float(spec["alt_score"])
+            entry["pct_of_alt"] = round(100.0 * raw / float(spec["alt_score"]), 1)
+        metrics[key] = entry
+        if pct is not None:
+            grp = str(spec["group"])
+            if grp in grp_pcts:
+                grp_pcts[grp].append(pct)
+            if key in HEADLINE_7_KEYS:
+                headline_pcts.append(pct)
+
+    def _mean(xs: list[float]) -> float | None:
+        return round(sum(xs) / len(xs), 1) if xs else None
+
+    return {
+        "metrics": metrics,
+        "mhc_i_avg_pct": _mean(grp_pcts["mhc_i"]),
+        "mhc_ii_avg_pct": _mean(grp_pcts["mhc_ii"]),
+        "tcell_avg_pct": _mean(grp_pcts["tcell"]),
+        "overall_7metric_avg_pct": _mean(headline_pcts),
+    }
+
+
+def compute_stage_interference_report(
+    val_history: Sequence[Mapping[str, Any]],
+    *,
+    drop_threshold: float = 0.03,
+) -> dict[str, Any]:
+    """Quantify cross-stage interference by comparing current vs. prior peak on upstream outputs."""
+    if not val_history:
+        return {"n_checkpoints": 0, "tracked": {}, "interference_alerts": [], "max_drop": 0.0}
+
+    peaks: dict[str, tuple[float, int]] = {}
+    tracked: dict[str, dict[str, Any]] = {}
+    alerts: list[dict[str, Any]] = []
+    max_drop = 0.0
+
+    for rec in val_history[:-1]:
+        step_i = int(rec.get("step", 0) or 0)
+        for dotted, short_name in INTERFERENCE_TRACKED_KEYS:
+            v = _get_nested(rec, dotted)
+            if v is None:
+                continue
+            prev = peaks.get(short_name)
+            if prev is None or v > prev[0]:
+                peaks[short_name] = (v, step_i)
+
+    latest = val_history[-1]
+    latest_step = int(latest.get("step", 0) or 0)
+    for dotted, short_name in INTERFERENCE_TRACKED_KEYS:
+        cur_v = _get_nested(latest, dotted)
+        if cur_v is None:
+            continue
+        prev = peaks.get(short_name)
+        if prev is None:
+            tracked[short_name] = {
+                "current": round(cur_v, 4),
+                "prior_peak": round(cur_v, 4),
+                "peak_step": latest_step,
+                "delta_vs_peak": 0.0,
+            }
+            continue
+        peak_v, peak_step = prev
+        delta = cur_v - peak_v
+        tracked[short_name] = {
+            "current": round(cur_v, 4),
+            "prior_peak": round(peak_v, 4),
+            "peak_step": peak_step,
+            "delta_vs_peak": round(delta, 4),
+        }
+        if delta < -max_drop:
+            max_drop = -delta
+        if delta < -abs(float(drop_threshold)):
+            alerts.append(
+                {
+                    "metric": short_name,
+                    "prior_peak": round(peak_v, 4),
+                    "peak_step": peak_step,
+                    "current": round(cur_v, 4),
+                    "current_step": latest_step,
+                    "drop": round(delta, 4),
+                }
+            )
+
+    return {
+        "n_checkpoints": len(val_history),
+        "latest_step": latest_step,
+        "tracked": tracked,
+        "interference_alerts": alerts,
+        "max_drop": round(max_drop, 4),
+        "non_interfering_pass": len(alerts) == 0,
+    }
+
+
+def compute_biological_causality_scorecard(val_rec: Mapping[str, Any]) -> dict[str, Any]:
+    """Score biological plausibility & causal invariants from Gate 4 + groove geometry."""
+    mech = val_rec.get("mechanistic_audit") or {}
+    ko = mech.get("ko_counterfactual_probes") or {}
+    tc_sep = mech.get("tcell_functional_separation") or {}
+    gg = val_rec.get("groove_geometry") or {}
+
+    checks: dict[str, dict[str, Any]] = {}
+
+    def _add(name: str, passed: bool, value: Any, rule: str) -> None:
+        checks[name] = {"pass": bool(passed), "value": value, "rule": rule}
+
+    inv_diff = _finite(mech.get("seqonly_class_invariance_max_diff"))
+    if inv_diff is not None:
+        _add("seqonly_class_invariance", inv_diff < 1e-6, inv_diff, "max_diff < 1e-6")
+
+    b2m_i = _finite(ko.get("dPres_I_B2M_KO"))
+    if b2m_i is not None:
+        _add("ko_cls1_b2m_collapse", b2m_i < -0.5, b2m_i, "dPres_I_B2M_KO < -0.5")
+
+    b2m_ii = _finite(ko.get("dPres_II_B2M_KO"))
+    if b2m_ii is not None:
+        _add("ko_cls2_b2m_spared", b2m_ii > -0.35, b2m_ii, "dPres_II_B2M_KO > -0.35")
+
+    tap1_c = _finite(ko.get("dPres_I_TAP1_KO_canon"))
+    tap1_t = _finite(ko.get("dPres_I_TAP1_KO_teipp"))
+    if tap1_c is not None:
+        _add("ko_cls1_tap1_drop", tap1_c < -0.3, tap1_c, "dPres_I_TAP1_KO_canon < -0.3")
+    if tap1_c is not None and tap1_t is not None:
+        _add(
+            "ko_teipp_tap1_independence",
+            (tap1_t - tap1_c) > 0.15,
+            round(tap1_t - tap1_c, 4),
+            "TEIPP - canon > +0.15",
+        )
+
+    ifng_i = _finite(ko.get("dPres_I_IFNG"))
+    if ifng_i is not None:
+        _add("cytokine_ifng_cls1_lift", ifng_i > 0.05, ifng_i, "dPres_I_IFNG > +0.05")
+
+    doa_ii = _finite(ko.get("dPres_II_HLADOA_KO"))
+    if doa_ii is not None:
+        _add("ko_cls2_hladoa_lift", doa_ii > 0.0, doa_ii, "dPres_II_HLADOA_KO > 0.0")
+
+    cys_dd = _finite(mech.get("q4_cys_double_dissociation"))
+    if cys_dd is not None:
+        _add("q4_cys_alkylation_dissoc", cys_dd < -0.05, cys_dd, "unalk - alk Cys delta < -0.05")
+
+    # Groove geometry: Class II alleles must exhibit larger PFR mass on long peptides than Class I
+    c1_pfr: list[float] = []
+    c2_pfr: list[float] = []
+    for al, gd in gg.items():
+        if not isinstance(gd, Mapping):
+            continue
+        npfr = _finite(gd.get("probe_n_pfr"))
+        cpfr = _finite(gd.get("probe_c_pfr"))
+        if npfr is None or cpfr is None:
+            continue
+        tot_pfr = npfr + cpfr
+        al_u = str(al).upper()
+        if any(tok in al_u for tok in ("DRB", "DQA", "DQB", "DPA", "DPB", "H2-IA", "H2-IE")):
+            c2_pfr.append(tot_pfr)
+        else:
+            c1_pfr.append(tot_pfr)
+    if c1_pfr and c2_pfr:
+        m1 = sum(c1_pfr) / len(c1_pfr)
+        m2 = sum(c2_pfr) / len(c2_pfr)
+        _add(
+            "groove_cls2_open_pfr_gt_cls1",
+            m2 > m1 + 1.0,
+            {"cls1_pfr": round(m1, 3), "cls2_pfr": round(m2, 3)},
+            "cls2_pfr > cls1_pfr + 1.0",
+        )
+
+    sol_act = _finite(tc_sep.get("sol_vs_act_spearman"))
+    max_tc_d = _finite(tc_sep.get("sol_vs_cyto_max_diff"))
+    if sol_act is not None and max_tc_d is not None:
+        _add(
+            "tcell_assay_non_collapse",
+            (sol_act < 0.95) and (max_tc_d > 0.01),
+            {"sol_vs_act_rho": sol_act, "max_diff": max_tc_d},
+            "rho < 0.95 & max_diff > 0.01",
+        )
+
+    n_tot = len(checks)
+    n_pass = sum(1 for c in checks.values() if c["pass"])
+    return {
+        "passed": n_pass,
+        "total": n_tot,
+        "score_pct": round(100.0 * n_pass / n_tot, 1) if n_tot > 0 else None,
+        "checks": checks,
+    }
+
+
+def format_sota_summary_line(
+    scoreboard: Mapping[str, Any],
+    interference: Mapping[str, Any] | None = None,
+    causality: Mapping[str, Any] | None = None,
+) -> str:
+    """Format a compact single-line ``% of External SoTA`` + interference + causality summary."""
+    m = scoreboard.get("metrics") or {}
+
+    def _fmt(k: str, tag: str) -> str:
+        e = m.get(k)
+        if not e or e.get("pct_of_sota") is None:
+            return f"{tag}=n/a"
+        return f"{tag}={e['pct_of_sota']:.1f}%"
+
+    parts = [
+        _fmt("ppv_1to99_I_pres", "1:99_I"),
+        _fmt("ppv_1to99_II_pres", "1:99_II"),
+        _fmt("ic50_i", "IC50_I"),
+        _fmt("ic50_ii", "IC50_II"),
+        _fmt("hl_clean74_rho", "HL74"),
+        _fmt("cd8_macro_auc", "CD8"),
+        _fmt("cd4_macro_auc", "CD4"),
+    ]
+    cls_str = (
+        f"Grp[I={scoreboard.get('mhc_i_avg_pct')}% "
+        f"II={scoreboard.get('mhc_ii_avg_pct')}% "
+        f"TC={scoreboard.get('tcell_avg_pct')}% "
+        f"All7={scoreboard.get('overall_7metric_avg_pct')}%]"
+    )
+    extra = ""
+    if causality and causality.get("total", 0) > 0:
+        extra += f" | Causality={causality['passed']}/{causality['total']}"
+    if interference and interference.get("n_checkpoints", 0) > 1:
+        alerts = interference.get("interference_alerts") or []
+        if alerts:
+            al_s = ",".join(f"{a['metric']}({a['drop']:+.3f})" for a in alerts[:3])
+            extra += f" | INTERFERENCE_ALERT[{al_s}]"
+        else:
+            extra += f" | Interference=OK(max_drop={interference.get('max_drop', 0.0):.3f})"
+    return f"[v6-sota%] {' '.join(parts)} | {cls_str}{extra}"
+
+
+__all__ = [
+    "CANONICAL_EXTERNAL_SOTA",
+    "HEADLINE_7_KEYS",
+    "INTERFERENCE_TRACKED_KEYS",
+    "compute_biological_causality_scorecard",
+    "compute_sota_scoreboard",
+    "compute_stage_interference_report",
+    "format_sota_summary_line",
+]

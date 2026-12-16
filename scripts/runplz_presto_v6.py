@@ -972,6 +972,9 @@ def run_presto_v6(
     use_crystal_registers: bool = False,
     core_align_weight: float = 0.0,
     protected_core_famo: bool = False,
+    dedicated_ms_encoder: bool = False,
+    detach_q5_upstream: bool = False,
+    stage_anchor_weight: float = 0.0,
 ) -> dict[str, Any]:
     import gc
     from collections import Counter
@@ -1012,7 +1015,14 @@ def run_presto_v6(
         is_unit_suspect_stability_row,
         train_step_v6,
     )
+    from presto.training.sota_scoreboard import (
+        compute_biological_causality_scorecard,
+        compute_sota_scoreboard,
+        compute_stage_interference_report,
+        format_sota_summary_line,
+    )
     from presto.training.train_v8 import (
+        StageAnchorRegularizer,
         build_v8_param_groups,
         resolve_v8_progressive_stage,
         train_step_v8,
@@ -1098,6 +1108,12 @@ def run_presto_v6(
         extra_id_cfg["core_align_w"] = float(core_align_weight)
     if bool(protected_core_famo):
         extra_id_cfg["protected_core_famo"] = True
+    if bool(dedicated_ms_encoder):
+        extra_id_cfg["dedicated_ms_encoder"] = True
+    if bool(detach_q5_upstream):
+        extra_id_cfg["detach_q5_upstream"] = True
+    if float(stage_anchor_weight) > 0.0:
+        extra_id_cfg["stage_anchor_w"] = float(stage_anchor_weight)
     run_id = resolve_run_identity(
         run_name,
         size_preset,
@@ -1828,6 +1844,8 @@ def run_presto_v6(
             interaction_mode=v8_imode,
             q0_arch=v8_q0_arch,
             readout_mode="split_linear",
+            dedicated_ms_encoder=bool(dedicated_ms_encoder),
+            detach_q5_upstream=bool(detach_q5_upstream),
         )
         model = PrestoV8(model_cfg).to(device)
         opt = torch.optim.AdamW(
@@ -2107,6 +2125,9 @@ def run_presto_v6(
 
     t_train = time.monotonic()
     last_stage_id = -1
+    stage_anchor: StageAnchorRegularizer | None = (
+        StageAnchorRegularizer() if (is_v8 and float(stage_anchor_weight) > 0.0) else None
+    )
     for step in range(start_step + 1, steps + 1):
         stg = (
             resolve_v8_progressive_stage(step, steps, stage1b_mhc_weight=float(stage1b_mhc_weight))
@@ -2126,7 +2147,14 @@ def run_presto_v6(
             }
         )
         if stg["stage_id"] != last_stage_id and progressive_curriculum:
+            prev_stg_id = last_stage_id
             last_stage_id = int(stg["stage_id"])
+            if stage_anchor is not None and prev_stg_id == 2 and last_stage_id == 3 and is_v8:
+                n_anc = stage_anchor.snapshot(model)
+                print(
+                    f"[v6] Snapshotted Stage-2 Q0 anchor ({n_anc} tensors, w={stage_anchor_weight})",  # noqa: E501
+                    flush=True,
+                )
             print(
                 f"[v6] >>> Progressive Stage {stg['stage_id']}: {stg['stage_name']} "
                 f"(step={step}/{steps}, q14_lr_scale={stg['q14_lr_scale']}, "
@@ -2382,6 +2410,10 @@ def run_presto_v6(
                         mhc_pretrain_weight=float(stg["mhc_pretrain_weight"]),
                         dia_dda_pairs=dia_dda_batch,
                         dia_dda_weight=float(stg["dia_dda_weight"]),
+                        stage_anchor=stage_anchor if stg["stage_id"] >= 3 else None,
+                        stage_anchor_weight=(
+                            float(stage_anchor_weight) if stg["stage_id"] >= 3 else 0.0
+                        ),
                         micro_batch_max_rows=micro_cap,
                         use_bf16=can_bf16,
                         use_fp16=use_fp16_cuda,
@@ -2665,7 +2697,18 @@ def run_presto_v6(
             v_rec["params"] = n_params
             v_rec["backend"] = backend
             v_rec["observed_gpu"] = gpu_name
+            v_rec["sota_scoreboard"] = compute_sota_scoreboard(v_rec)
+            v_rec["biological_causality"] = compute_biological_causality_scorecard(v_rec)
             val_hist.append(v_rec)
+            v_rec["stage_interference"] = compute_stage_interference_report(val_hist)
+            print(
+                format_sota_summary_line(
+                    v_rec["sota_scoreboard"],
+                    v_rec["stage_interference"],
+                    v_rec["biological_causality"],
+                ),
+                flush=True,
+            )
             with val_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(v_rec) + "\n")
             ckpt_p = out_dir / "last.pt"
@@ -2758,6 +2801,9 @@ def main(
     use_crystal_registers: bool = False,
     core_align_weight: float = 0.0,
     protected_core_famo: bool = False,
+    dedicated_ms_encoder: bool = False,
+    detach_q5_upstream: bool = False,
+    stage_anchor_weight: float = 0.0,
 ) -> None:
     res = run_presto_v6.remote(
         run_name=run_name,
@@ -2804,5 +2850,8 @@ def main(
         use_crystal_registers=use_crystal_registers,
         core_align_weight=core_align_weight,
         protected_core_famo=protected_core_famo,
+        dedicated_ms_encoder=dedicated_ms_encoder,
+        detach_q5_upstream=detach_q5_upstream,
+        stage_anchor_weight=stage_anchor_weight,
     )
     print(json.dumps(res, indent=2))

@@ -2319,3 +2319,152 @@ def test_v85f_distinct_dia_dda_targeted_heads_10axes_lowrank_and_mhc_free_rt_im(
     assert m_tr["grad_ms_obs"] > 0.0
     assert m_tr["grad_binding"] == 0.0, "MHC-free RT/IM + DIA-vs-DDA must not touch Q0!"
     assert m_tr["grad_presentation"] == 0.0, "MHC-free RT/IM + DIA-vs-DDA must not touch Q3!"
+
+
+def test_v85g_causal_noninterference_ms_backbone_q5_detach_ewc_and_scoreboard() -> None:
+    """Verify dedicated MS encoder, Q5 stop-grad, StageAnchorRegularizer, and SoTA scoreboard."""
+    from presto.data.modular import TCellTrack
+    from presto.data.modular_quantitative import QuantitativeDomain
+    from presto.training.sota_scoreboard import (
+        compute_biological_causality_scorecard,
+        compute_sota_scoreboard,
+        compute_stage_interference_report,
+        format_sota_summary_line,
+    )
+    from presto.training.train_v8 import StageAnchorRegularizer, train_step_v8
+
+    torch.manual_seed(101)
+    cfg = PrestoV8Config(
+        d_model=48,
+        n_layers=2,
+        n_heads=4,
+        d_ff=96,
+        dropout=0.0,
+        n_q0_layers=1,
+        n_core_slots=10,
+        n_core_candidates=4,
+        n_tcr_slots=8,
+        d_ctx=32,
+        q0_arch="poly_grid_geom_attn",
+        readout_mode="split_linear",
+        dedicated_ms_encoder=True,
+        detach_q5_upstream=True,
+    )
+    model = PrestoV8(cfg)
+    assert model.ms_backbone is not None
+    a2 = _mhc_a2()
+
+    # 1. Dedicated MS backbone isolates Q4_ms gradients from shared MHC/peptide encoder!
+    q_rt = QuantitativeDomain("rt", "min", "identity", "within_run", "test")
+    rt_rows = [
+        Observation(
+            observation_id=f"rt_{i}",
+            source="pxd",
+            endpoint="ms_quantity:retention_time",
+            peptide=pep,
+            mhc=(),
+            value=val,
+            unit="min",
+            qualifier="=",
+            quantity_contract=q_rt,
+            provenance={"run_group_id": "run1"},
+        )
+        for i, (pep, val) in enumerate(
+            [("NLVPMVATV", 30.0), ("GILGFVFTL", 45.0), ("YLQPRTFLL", 55.0), ("SIINFEKL", 35.0)]
+        )
+    ]
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    m_ms = train_step_v8(
+        model,
+        opt,
+        rt_rows,
+        coreceptor_swap_weight=0.0,
+        tcr_infonce_weight=0.0,
+    )
+    assert m_ms["grad_ms_obs"] > 0.0
+    assert m_ms["grad_encoder"] == 0.0
+    assert m_ms["grad_binding"] == 0.0
+
+    # 2. detach_q5_upstream prevents noisy T-cell gradients from modifying Q0 or Q3!
+    tc_rows = [
+        Observation(
+            observation_id=f"tc_{i}",
+            source="iedb",
+            endpoint="tcell_response",
+            peptide=pep,
+            mhc=(a2,),
+            value=float(i % 2),
+            unit="binary",
+            tcell_track=TCellTrack(
+                family="soluble_factor_release", response="ifng", method="elispot"
+            ),
+            context=Context(delivery="endogenous", coreceptor="CD8"),
+        )
+        for i, pep in enumerate(["NLVPMVATV", "GILGFVFTL", "YLQPRTFLL", "SIINFEKL"])
+    ]
+    m_tc = train_step_v8(
+        model,
+        opt,
+        tc_rows,
+        coreceptor_swap_weight=0.08,
+        tcr_infonce_weight=0.0,
+    )
+    assert m_tc["grad_recognition"] > 0.0
+    assert m_tc["grad_binding"] == 0.0
+    assert m_tc["grad_presentation"] == 0.0
+
+    # 3. StageAnchorRegularizer produces exact 0.0 at snapshot and positive penalty after drift
+    anc = StageAnchorRegularizer()
+    assert anc.snapshot(model) > 0
+    p0 = anc.penalty(model)
+    assert p0 is not None and float(p0.item()) == 0.0
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if name.startswith("q0_"):
+                p.add_(0.05)
+    p1 = anc.penalty(model)
+    assert p1 is not None and float(p1.item()) > 0.0
+
+    # 4. Canonical SoTA scoreboard + interference detector + biological causality scorecard
+    rec1 = {
+        "step": 500,
+        "ppv_1to99_I_pres": 0.2775,
+        "ppv_1to99_II_pres": 0.21665,
+        "ic50_i": 0.3897,
+        "ic50_ii": 0.38895,
+        "hl_clean74_rho": 0.2903,
+        "cd8_macro_auc": 0.7013,
+        "cd4_macro_auc": 0.6524,
+        "wave11_probes": {"rt_val_within_run_spearman": 0.90},
+        "mechanistic_audit": {
+            "seqonly_class_invariance_max_diff": 0.0,
+            "q4_cys_double_dissociation": -0.5,
+            "ko_counterfactual_probes": {
+                "dPres_I_B2M_KO": -2.0,
+                "dPres_II_B2M_KO": 0.1,
+                "dPres_I_TAP1_KO_canon": -1.8,
+                "dPres_I_TAP1_KO_teipp": -0.4,
+                "dPres_I_IFNG": 0.6,
+                "dPres_II_HLADOA_KO": 0.2,
+            },
+            "tcell_functional_separation": {
+                "sol_vs_act_spearman": 0.4,
+                "sol_vs_cyto_max_diff": 0.12,
+            },
+        },
+        "groove_geometry": {
+            "HLA-A*02:01": {"probe_n_pfr": 0.2, "probe_c_pfr": 0.2},
+            "HLA-DRB1*01:01": {"probe_n_pfr": 3.5, "probe_c_pfr": 4.2},
+        },
+    }
+    sb = compute_sota_scoreboard(rec1)
+    assert sb["metrics"]["hl_clean74_rho"]["pct_of_sota"] == 100.0
+    assert sb["mhc_i_avg_pct"] is not None and sb["tcell_avg_pct"] == 100.0
+    cs = compute_biological_causality_scorecard(rec1)
+    assert cs["passed"] == cs["total"] and cs["total"] == 10
+    rec2 = dict(rec1, step=1000, wave11_probes={"rt_val_within_run_spearman": 0.80})
+    ir = compute_stage_interference_report([rec1, rec2], drop_threshold=0.03)
+    assert not ir["non_interfering_pass"]
+    assert ir["interference_alerts"][0]["metric"] == "rt_val"
+    line = format_sota_summary_line(sb, ir, cs)
+    assert "INTERFERENCE_ALERT[rt_val(-0.100)]" in line and "Causality=10/10" in line

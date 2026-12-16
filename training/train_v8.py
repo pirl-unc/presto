@@ -1244,7 +1244,7 @@ def v8_stage_grad_norms(model: PrestoV8) -> dict[str, float]:
             "pres_kd_",
             "pres_proc_",
         ),
-        "ms_obs": ("ms_seq_encoder.", "ms_int_pres_slope_raw."),
+        "ms_obs": ("ms_backbone.", "ms_seq_encoder.", "ms_int_pres_slope_raw."),
         "recognition": (
             "missing_rec",
             "rec_pair_proj.",
@@ -1514,12 +1514,12 @@ def compute_v8_tcr_infonce_loss(
         [model._resolve_row_coreceptor_vec(r, rec_vecs, device=dev, dtype=dt) for r in selected],
         dim=0,
     )
-    z_tcr_mat = model.tcr_attn.encode_pairwise(
-        z_bind, tcr_keys, enc_pooled, enc_states
-    )  # (M, M, d)
+    zb_in = z_bind.detach() if model.config.detach_q5_upstream else z_bind
+    zm_in = z_mhc.detach() if model.config.detach_q5_upstream else z_mhc
+    z_tcr_mat = model.tcr_attn.encode_pairwise(zb_in, tcr_keys, enc_pooled, enc_states)  # (M, M, d)
 
-    zb_e = z_bind.unsqueeze(1).expand(m_n, m_n, d).reshape(m_n * m_n, d)
-    zm_e = z_mhc.unsqueeze(1).expand(m_n, m_n, d).reshape(m_n * m_n, d)
+    zb_e = zb_in.unsqueeze(1).expand(m_n, m_n, d).reshape(m_n * m_n, d)
+    zm_e = zm_in.unsqueeze(1).expand(m_n, m_n, d).reshape(m_n * m_n, d)
     zcr_e = z_cr.unsqueeze(1).expand(m_n, m_n, d).reshape(m_n * m_n, d)
     zt_e = z_tcr_mat.reshape(m_n * m_n, d)
     z_rc = model.recog_interact(zb_e, zm_e, zcr_e, zt_e)
@@ -1891,6 +1891,113 @@ def resolve_v8_progressive_stage(
     }
 
 
+class StageAnchorRegularizer:
+    """Elastic Weight Consolidation (EWC) / quadratic anchor across progressive stages.
+
+    Snapshots selected parameter groups (e.g. Stage-2 ``Q0`` binding/stability parameters)
+    before Stage 3 unlocks, optionally accumulating empirical diagonal Fisher importance
+    from Stage-2 batches so downstream stages can sharpen unseen alleles without drifting
+    Stage-2 binding/stability directions.
+    """
+
+    DEFAULT_Q0_PREFIXES: tuple[str, ...] = (
+        "q0_",
+        "groove_",
+        "pocket_extractor.",
+        "pep_",
+        "pb_",
+        "mhc_contact_",
+        "contact_",
+        "pos_energy_",
+        "allele_pool_",
+        "bind_fuse.",
+    )
+
+    def __init__(self, prefixes: Sequence[str] | None = None) -> None:
+        self.prefixes: tuple[str, ...] = tuple(prefixes or self.DEFAULT_Q0_PREFIXES)
+        self.anchor_params: dict[str, torch.Tensor] = {}
+        self.fisher_diag: dict[str, torch.Tensor] = {}
+        self._fisher_steps: int = 0
+        self._finalized: bool = False
+
+    def snapshot(self, model: PrestoV8) -> int:
+        """Record current parameter values as the stage anchor."""
+        self.anchor_params.clear()
+        self.fisher_diag.clear()
+        self._fisher_steps = 0
+        self._finalized = False
+        n_tensors = 0
+        for name, p in model.named_parameters():
+            if not p.requires_grad:
+                continue
+            if name.startswith(self.prefixes):
+                self.anchor_params[name] = p.detach().float().clone()
+                n_tensors += 1
+        return n_tensors
+
+    def accumulate_fisher(self, model: PrestoV8) -> None:
+        """Accumulate squared gradients into empirical diagonal Fisher importance."""
+        if not self.anchor_params:
+            return
+        any_grad = False
+        for name, p in model.named_parameters():
+            if name not in self.anchor_params or p.grad is None:
+                continue
+            g2 = p.grad.detach().float().pow(2)
+            if name not in self.fisher_diag:
+                self.fisher_diag[name] = g2.clone()
+            else:
+                self.fisher_diag[name].add_(g2)
+            any_grad = True
+        if any_grad:
+            self._fisher_steps += 1
+            self._finalized = False
+
+    def finalize_fisher(self) -> None:
+        """Normalize diagonal Fisher weights to unit mean (clamped ``[0.1, 10.0]``)."""
+        if not self.fisher_diag or self._fisher_steps <= 0:
+            self._finalized = True
+            return
+        total_sum = 0.0
+        total_numel = 0
+        for f in self.fisher_diag.values():
+            total_sum += float(f.sum().item())
+            total_numel += int(f.numel())
+        mean_f = total_sum / max(1, total_numel)
+        if mean_f <= 1e-12:
+            self.fisher_diag.clear()
+            self._finalized = True
+            return
+        inv_mean = 1.0 / mean_f
+        for name in list(self.fisher_diag.keys()):
+            self.fisher_diag[name] = (self.fisher_diag[name] * inv_mean).clamp(0.1, 10.0)
+        self._finalized = True
+
+    def penalty(self, model: PrestoV8) -> torch.Tensor | None:
+        """Return mean-normalized Fisher-weighted quadratic drift penalty."""
+        if not self.anchor_params:
+            return None
+        if self.fisher_diag and not self._finalized:
+            self.finalize_fisher()
+        dev = next(model.parameters()).device
+        dt = next(model.parameters()).dtype
+        total = torch.zeros((), device=dev, dtype=torch.float32)
+        numel = 0
+        for name, p in model.named_parameters():
+            anc = self.anchor_params.get(name)
+            if anc is None or not p.requires_grad:
+                continue
+            diff2 = (p.float() - anc.to(device=dev)).pow(2)
+            f_w = self.fisher_diag.get(name)
+            if f_w is not None:
+                diff2 = diff2 * f_w.to(device=dev)
+            total = total + diff2.sum()
+            numel += int(p.numel())
+        if numel <= 0:
+            return None
+        return (total / float(numel)).to(dtype=dt)
+
+
 def train_step_v8(
     model: PrestoV8,
     optimizer: torch.optim.Optimizer,
@@ -1918,6 +2025,8 @@ def train_step_v8(
     mhc_pretrain_weight: float = 0.0,
     dia_dda_pairs: Sequence[tuple[str, float]] = (),
     dia_dda_weight: float = 0.0,
+    stage_anchor: StageAnchorRegularizer | None = None,
+    stage_anchor_weight: float = 0.0,
     max_grad_norm: float = 5.0,
     micro_batch_max_rows: int = 0,
     use_bf16: bool = False,
@@ -2050,6 +2159,16 @@ def train_step_v8(
                 dl.detach().item()
             )
 
+    if stage_anchor is not None and stage_anchor_weight > 0.0:
+        with amp_ctx:
+            anc_l = stage_anchor.penalty(model)
+        if anc_l is not None:
+            _backward(float(stage_anchor_weight) * anc_l)
+            agg["loss_stage_anchor"] = float(anc_l.detach().item())
+            agg["loss_total"] = agg.get("loss_total", 0.0) + float(stage_anchor_weight) * float(
+                anc_l.detach().item()
+            )
+
     if famo_balancer is not None:
         fl = {fam: agg[f"loss_{fam}"] for fam in famo_balancer.families if f"loss_{fam}" in agg}
         if fl:
@@ -2104,6 +2223,7 @@ def build_v8_param_groups(
         "flank_",
         "proc_",
         "junc_",
+        "ms_backbone.",
         "ms_seq_encoder.",
     )
     scalar_keys = (
@@ -2208,6 +2328,7 @@ def build_v8_param_groups(
 
 
 __all__ = [
+    "StageAnchorRegularizer",
     "UNIFIED_FAMO_FAMILIES",
     "build_v8_param_groups",
     "compute_v8_allele_swap_loss",

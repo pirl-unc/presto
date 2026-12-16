@@ -1017,6 +1017,8 @@ class PrestoV8Config:
     use_groove_cross_chain_sa: bool = True
     use_topology_embedding: bool = True
     enable_identity_heads: bool = True
+    dedicated_ms_encoder: bool = False
+    detach_q5_upstream: bool = False
     species_vocab: tuple[str, ...] = (
         "Homo sapiens",
         "Mus musculus",
@@ -2030,6 +2032,18 @@ class PrestoV8(nn.Module):
 
         # Stage 4: Strictly MHC-free MS detectability & paradigm-specific intensity physics
         # (ms_obs = pres + ms_det; elution_quantity_{dda,dia,targeted} = alpha_m * pres + ms_int_m)
+        if self.config.dedicated_ms_encoder:
+            self.ms_backbone: SequenceEncoder | None = SequenceEncoder(
+                d_model=d,
+                n_layers=min(2, self.config.n_layers),
+                n_heads=self.config.n_heads,
+                d_ff=max(2 * d, self.config.d_ff // 2),
+                dropout=self.config.dropout,
+                max_len=min(64, self.config.max_length),
+                vocab_size=21,
+            )
+        else:
+            self.ms_backbone = None
         self.ms_seq_encoder = nn.Sequential(
             nn.LayerNorm(d),
             nn.Linear(d, d),
@@ -2105,6 +2119,35 @@ class PrestoV8(nn.Module):
                 pooled_map[s] = pooled[i]
                 states_map[s] = states[i]
         return pooled_map, states_map
+
+    def _encode_ms_peptides(
+        self,
+        peptides: Sequence[str],
+        enc_pooled: Mapping[str, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        """Encode peptides into strictly MHC-free MS latent ``z_ms`` (dedicated or shared)."""
+        if self.ms_backbone is not None:
+            uniq = list(dict.fromkeys(p for p in peptides if p))
+            dev = next(self.parameters()).device
+            by_len: dict[int, list[str]] = {}
+            for s in uniq:
+                by_len.setdefault(len(s), []).append(s)
+            ms_map: dict[str, torch.Tensor] = {}
+            for length, bucket in by_len.items():
+                arr = np.zeros((len(bucket), length), dtype=np.int64)
+                for i, s in enumerate(bucket):
+                    raw = np.frombuffer(s.encode("ascii"), dtype=np.uint8)
+                    arr[i, : raw.size] = _AA_ASCII_LUT[raw]
+                tokens = torch.from_numpy(arr).to(device=dev)
+                pooled, _ = self.ms_backbone(tokens)
+                for i, s in enumerate(bucket):
+                    ms_map[s] = pooled[i]
+            pep_t = torch.stack([ms_map[p] for p in peptides], dim=0)
+            return self.ms_seq_encoder(pep_t)
+        if enc_pooled is None:
+            enc_pooled, _ = self._encode_all(peptides)
+        pep_t = torch.stack([enc_pooled[p] for p in peptides], dim=0)
+        return self.ms_seq_encoder(pep_t)
 
     def _encode_processing_junctions(
         self,
@@ -2772,7 +2815,6 @@ class PrestoV8(nn.Module):
         seq_bag.extend(self.ctx_encoder.collect_context_sequences(rows))
 
         enc_pooled, enc_states = self._encode_all(seq_bag)
-        pep_pooled = torch.stack([enc_pooled[r.peptide] for r in rows], dim=0)
 
         # Encode all resolved immune receptors (CD8/CD4/NK) once for docking & Q5 recognition
         rec_vecs: dict[str, torch.Tensor] = {}
@@ -2845,7 +2887,7 @@ class PrestoV8(nn.Module):
             q1_mu, q1_logvar = q1_canon_mu, q1_canon_lv
 
         # Stage 4a: Strictly MHC-free peptide MS detectability latent z_ms
-        z_ms = self.ms_seq_encoder(pep_pooled)
+        z_ms = self._encode_ms_peptides([r.peptide for r in rows], enc_pooled)
         row_ms_paradigms = [
             infer_ms_acquisition_paradigm(r.endpoint, r.context.ms_assay) for r in rows
         ]
@@ -3047,13 +3089,14 @@ class PrestoV8(nn.Module):
                 .unsqueeze(0)
                 .expand(z_mhc_u.size(0), -1)
             )
+            z_mhc_q5_u = z_mhc_u.detach() if self.config.detach_q5_upstream else z_mhc_u
             for rec in resolved_recs:
                 if rec.name not in dock_rec_names:
                     continue
                 rv = rec_vecs[rec.name]
                 z_d = self.recog_interact(
                     z_zero_u,
-                    z_mhc_u,
+                    z_mhc_q5_u,
                     rv.unsqueeze(0).expand(z_mhc_u.size(0), -1),
                     z_pop_tcr_u,
                 )
@@ -3162,7 +3205,9 @@ class PrestoV8(nn.Module):
                     rr = resolve_receptor(rec_alias)
                     rv = rec_vecs[rr.name]
                 z_pop_tcr = self.tcr_attn.population_repertoire_tcr.to(device=dev, dtype=dt)
-                z_rc = self.recog_interact(z_b_q0, z_m_q0, rv, z_pop_tcr)
+                zb_nk = z_b_q0.detach() if self.config.detach_q5_upstream else z_b_q0
+                zm_nk = z_m_q0.detach() if self.config.detach_q5_upstream else z_m_q0
+                z_rc = self.recog_interact(zb_nk, zm_nk, rv, z_pop_tcr)
                 e_t = self.output_types.embed_canonical("receptor_docking", device=dev, dtype=dt)
                 mu_v, lv_v = self.readout(z_rc, e_t)
                 prim_mu_list.append(mu_v)
@@ -3175,10 +3220,12 @@ class PrestoV8(nn.Module):
             elif ep in ("tcell_response", "tcr_binding", "tcr_response"):
                 # 4-way recognition: (z_bind, 4D z_mhc, z_coreceptor, CDR-localized z_tcr)
                 z_cr = row_cr_vecs[r_i]
+                zb_q5 = z_b_q0.detach() if self.config.detach_q5_upstream else z_b_q0
+                zm_q5 = z_m_q0.detach() if self.config.detach_q5_upstream else z_m_q0
                 z_tcr_q0 = self.tcr_attn.encode_batch(
-                    z_b_q0.unsqueeze(0), [(row.tcr_a, row.tcr_b)], enc_pooled, enc_states
+                    zb_q5.unsqueeze(0), [(row.tcr_a, row.tcr_b)], enc_pooled, enc_states
                 ).squeeze(0)
-                z_rc_q0 = self.recog_interact(z_b_q0, z_m_q0, z_cr, z_tcr_q0)
+                z_rc_q0 = self.recog_interact(zb_q5, zm_q5, z_cr, z_tcr_q0)
                 fam = (
                     row.tcell_track.family
                     if row.tcell_track is not None
@@ -3209,15 +3256,29 @@ class PrestoV8(nn.Module):
                     pi_sf = cand_pair_ids[bc_sf]
                     mi_sf = cand_mhc4d_ids[bc_sf]
                     z_b_sf = q0_out["z_bind"][pi_sf]
+                    zb_sf_q5 = z_b_sf.detach() if self.config.detach_q5_upstream else z_b_sf
+                    zm_sf_q5 = (
+                        z_mhc_u[mi_sf].detach()
+                        if self.config.detach_q5_upstream
+                        else z_mhc_u[mi_sf]
+                    )
+                    zp_sf_q5 = (
+                        z_pres_c[bc_sf].detach()
+                        if self.config.detach_q5_upstream
+                        else z_pres_c[bc_sf]
+                    )
                     z_tcr_sf = (
                         z_tcr_q0
                         if pi_sf == pi_q0
                         else self.tcr_attn.encode_batch(
-                            z_b_sf.unsqueeze(0), [(row.tcr_a, row.tcr_b)], enc_pooled, enc_states
+                            zb_sf_q5.unsqueeze(0),
+                            [(row.tcr_a, row.tcr_b)],
+                            enc_pooled,
+                            enc_states,
                         ).squeeze(0)
                     )
-                    z_rc_sf = self.recog_interact(z_b_sf, z_mhc_u[mi_sf], z_cr, z_tcr_sf)
-                    z_eff = self.effector_interact(z_rc_sf, z_pres_c[bc_sf])
+                    z_rc_sf = self.recog_interact(zb_sf_q5, zm_sf_q5, z_cr, z_tcr_sf)
+                    z_eff = self.effector_interact(z_rc_sf, zp_sf_q5)
                     e_t = self.output_types.embed_canonical(fam, device=dev, dtype=dt)
                     mu_v, lv_v = self.readout(z_eff, e_t, e_tc_mod, mod_bound=1.5)
                     tcell_ord_logits[r_i] = self.tcell_ordinal_head(z_eff)
@@ -3334,9 +3395,7 @@ class PrestoV8(nn.Module):
         if n == 0:
             z = torch.zeros((0,), device=dev, dtype=dt)
             return z, z
-        enc_pooled, _ = self._encode_all(peptides)
-        pep_t = torch.stack([enc_pooled[p] for p in peptides], dim=0)
-        z_ms = self.ms_seq_encoder(pep_t)
+        z_ms = self._encode_ms_peptides(peptides)
         p_key = paradigm if paradigm in ("dda", "dia", "targeted") else "unknown"
         ep_q = f"elution_quantity_{p_key}" if p_key != "unknown" else "elution_quantity"
         e_base = (
