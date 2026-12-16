@@ -19,10 +19,17 @@ if [[ "${BACKEND}" == "modal" ]]; then
   BACKEND_FLAGS+=(--detach)
 fi
 
+POOL_CAP="${PRESTO_POOL_CAP:-full_corpus}"
+BATCH_SIZE="${PRESTO_BATCH_SIZE:-512}"
+if [[ "${GPU}" == "T4" ]]; then
+  POOL_CAP="${PRESTO_POOL_CAP:-uniform_450k}"
+  BATCH_SIZE="${PRESTO_BATCH_SIZE:-256}"
+fi
+
 COMMON_ARGS=(
   --arch-variant v8_poly_grid_geom_attn__add_proj
-  --pool-cap-mode full_corpus
-  --batch-size 512
+  --pool-cap-mode "${POOL_CAP}"
+  --batch-size "${BATCH_SIZE}"
   --eval-every-steps 500
   --seed "${SEED}"
   --use-wave10-shards
@@ -45,7 +52,7 @@ fi
 
 case "${ARM}" in
   M)
-    /Users/iskander/code/shared-virtual-env/bin/runplz "${BACKEND}" "${BACKEND_FLAGS[@]}" \
+    /Users/iskander/code/shared-virtual-env/bin/runplz "${BACKEND}" ${BACKEND_FLAGS[@]+"${BACKEND_FLAGS[@]}"} \
       scripts/runplz_presto_v6.py \
       --outputs-dir "modal_runs/2026-12-15_v85c_protected_core_M_bs512_s${SEED}_${BACKEND}_${GPU}" \
       --run-name "V85c_protected_core_M_s${SEED}" \
@@ -56,7 +63,7 @@ case "${ARM}" in
       "${COMMON_ARGS[@]}"
     ;;
   L)
-    /Users/iskander/code/shared-virtual-env/bin/runplz "${BACKEND}" "${BACKEND_FLAGS[@]}" \
+    /Users/iskander/code/shared-virtual-env/bin/runplz "${BACKEND}" ${BACKEND_FLAGS[@]+"${BACKEND_FLAGS[@]}"} \
       scripts/runplz_presto_v6.py \
       --outputs-dir "modal_runs/2026-12-15_v85c_protected_core_L_bs512_s${SEED}_${BACKEND}_${GPU}" \
       --run-name "V85c_protected_core_L_s${SEED}" \

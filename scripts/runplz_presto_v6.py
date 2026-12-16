@@ -1821,6 +1821,7 @@ def run_presto_v6(
         flush=True,
     )
 
+    can_bf16 = bool(torch.cuda.is_available() and torch.cuda.is_bf16_supported())
     width_scale = (256.0 / float(max(128, model_cfg.d_model))) ** 1.5
     base_cap = 2048 if vram_gb >= 70.0 else (768 if vram_gb >= 35.0 else 512)
     init_cap = max(64, int(round(base_cap * width_scale / 32.0)) * 32)
@@ -1947,7 +1948,7 @@ def run_presto_v6(
                 hard_decoys, _ = otf.select_hard_decoys(
                     model,
                     hard_groups,
-                    amp_bfloat16=torch.cuda.is_available(),
+                    amp_bfloat16=can_bf16,
                     chunk_size=micro_cap,
                     k_hard_override=eff_k_hard,
                 )
@@ -1983,7 +1984,7 @@ def run_presto_v6(
                         allele_swap_temperature=allele_swap_temperature,
                         allele_swap_margin=allele_swap_margin,
                         micro_batch_max_rows=micro_cap,
-                        use_bf16=torch.cuda.is_available(),
+                        use_bf16=can_bf16,
                         famo_balancer=famo,
                     )
                 else:
@@ -2007,7 +2008,7 @@ def run_presto_v6(
                         allele_swap_temperature=allele_swap_temperature,
                         allele_swap_margin=allele_swap_margin,
                         micro_batch_max_rows=micro_cap,
-                        use_bf16=torch.cuda.is_available(),
+                        use_bf16=can_bf16,
                         famo_balancer=famo,
                     )
                 break
