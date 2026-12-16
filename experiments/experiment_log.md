@@ -1,3 +1,28 @@
+## 2026-12-15 — Presto V8.4/V8.5 Class II Core-Finding & Groove-Parameterized Contiguous Attention (`H100!` 9-Arm Controlled Ablation + Full-Scale V8.5 Launch)
+
+- **Agent/model:** Antigravity
+- **Directories:**
+  - 7-Arm Class II Core-Speedup Ablation (Complete 7/7): [2026-12-15_1735_antigravity_v84-class2-core-speedup-h100](2026-12-15_1735_antigravity_v84-class2-core-speedup-h100/README.md) (`ap-1D2KBbzRNBTwi4hUd55pqa`, commit `8a8d030e`)
+  - V8.5 Groove-Parameterized Contiguous Core + Bulge + PFR Attention (Complete 2/2): [2026-12-15_1925_antigravity_v85-groove-geom-attn-h100](2026-12-15_1925_antigravity_v85-groove-geom-attn-h100/README.md) (`ap-iYFawas3gzWgbj58PhQfUC`, commit `974dc620`)
+  - Full-Scale V8.5b `M_5.3M` Wave 10 Launch (Live): [2026-12-15_2005_antigravity_presto-v85-geom-attn-wave10-h100](2026-12-15_2005_antigravity_presto-v85-geom-attn-wave10-h100/README.md) (`ap-OzZBCTpwuesu6uPHHtq52Y`, commit `fd83ccd9`)
+- **Requested / Observed Hardware:** `H100!` (`NVIDIA H100 80GB HBM3`, `79.19 GB VRAM`).
+- **Dataset & Curation Contract:** Canonical `TEST` strictly sealed (`test_accessed = False`); `use_thymic_tolerance = False`; zero IMGT tables, zero hardcoded 9-mer slicers, zero `mhc_class` labels in Q0. Matched 500-step ablation corpus (`seed=42`, `d=192, L=3`, `lr=3.5e-4`, `warmup=50`): `60k` Cls I MS + `200k` contiguous Cls II MS (`53,419` `11–14mers`, `10,109` nested-set masks, `4,589` nested sister pairs) + `151` embargo-clean X-ray PDB Class II crystals + `40k/60k` Cls I/II affinity + clean stability (`1014192/1014194` quarantined) + OTF 1:5 matched proteome decoys + pure-Q0 `allele_swap` (`w=0.12`).
+- **Held-Out Validation Summary (Step 500, `% of Best External Specialist SoTA`):**
+
+| Arm (`d=192, L=3`, 500 steps, `H100!`) | Params | `s/st` | `asII` ↓ | `IC50 II` (`% NMPII BA`) | **`1:99 II`** (`% NMPII EL`) | `IC50 I` (`canon` / `rad %`) | `1:99 I` (`% BigMHC`) | `HL74` (`% NMPstab`) | `loss_elut` ↓ |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `A_poly_grid_base` | `5.43M` | `2.75` | `1.016` | `35.2%` | `9.6%` | `0.419` / `54.4%` | `60.1%` | `51.5%` | `0.597` |
+| `B_equiv_reg_conv` | `5.85M` | `2.63` | `0.685` | `41.4%` | `13.5%` | `0.366` / `56.1%` | `58.7%` | `68.0%` | `0.502` |
+| `C_equiv_short_curr` | `5.85M` | `2.59` | **`0.599`** | `38.6%` | `11.5%` | `0.483` / `58.4%` | `59.2%` | **`104.5%`** | `0.515` |
+| `D_equiv_nested_sets` *(symm collapse)* | `5.85M` | `2.69` | `1.533` | `25.2%` | `15.4%` | `0.023` / `39.3%` | `22.6%` | `48.1%` | `0.583` |
+| `E_equiv_pdb_crystals` | `5.85M` | `2.72` | `0.627` | `43.1%` | `9.6%` | **`0.525` / `61.0%`** | `35.8%` | `82.1%` | **`0.383`** |
+| `F_all_three_combined` *(symm collapse)* | `5.85M` | `2.82` | `1.375` | `40.0%` | `11.5%` | `0.433` / `55.8%` | `48.7%` | `41.1%` | `0.502` |
+| **`G_geom_attn_base` (V8.5 pure data!)** | `6.33M` | **`2.50`** | `0.930` | **`43.6%`** | **`25.0%`** | `0.339` / `55.1%` | `31.5%` | `73.4%` | `0.568` |
+| `H_geom_attn_bootstrap` *(pre-stopgrad)* | `6.33M` | `2.83` | `1.527` | `27.2%` | `13.5%` | `0.120` / `32.5%` | `27.7%` | `67.1%` | `0.512` |
+| `REF_v6_pocket` *(IMGT+9mer ref)* | `3.07M` | `1.19` | `0.801` | `50.3%` | `26.9%` | `0.596` / `66.0%` | `66.7%` | `35.8%` | `0.472` |
+
+- **Winner & Takeaway:** **`G_geom_attn_base` (`poly_grid_geom_attn`)** — with zero IMGT tables, zero hardcoded 9-mer slicing, and zero external curriculum — more than doubled Class II 1:99 PPV (`9.6% → 25.0%`, closing 90% of the gap to hardcoded IMGT 9-mer `REF_v6_pocket` at `26.9%`), set `#1 IC50 II` (`43.6%`) across all V8 arms, ran fastest (`2.50 s/step`), beat `REF_v6_pocket` by `>2×` on `Clean HL74` (`73.4%` vs `35.8%`), and discovered zero-overlap Class I (`0.442–0.585`) vs. Class II (`0.387–0.415`) C-terminal openness purely from MHC sequences. Symmetric `nested_consistency` caused Siamese collapse (`D`, `F`, `H`) and was fixed via asymmetric stop-grad (`ad11ddea`). Promoted **`V8.5b`** (`poly_grid_geom_attn` + localized 64-slot `g_grid` geometry + contiguous `h_span_mean` residual skip + `C` short-Class-II warmup + `E` 151 PDB crystal boundaries + native Gate 4 mechanistic audit) to full-scale `H100!` `V85_geom_attn_wave10_M` (`ap-OzZBCTpwuesu6uPHHtq52Y`).
+
 ## 2026-12-13 — Presto V6 5-Version Causal Latent Spectrum (`v1`–`v5`), V6.5 (`L_15M` @ 4k / `v0_pure_learned`), and V7 Zero-Sidecar Holistic Wave 10 Launch
 
 - **Agent/model:** Antigravity / Claude

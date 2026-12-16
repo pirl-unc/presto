@@ -10,4 +10,4 @@
   2. **Short-Class-II Warmup Curriculum** (`--use-class2-short-curriculum`, 65% `11–14mers` -> natural over first 40% steps; Arm `C` hit `asII=0.599` & `104.5%` NMPstab HL74 in 500 steps).
   3. **151 Embargo-Clean X-Ray PDB Crystal Registers** (`--use-crystal-registers --core-align-weight 0.12`, supervising both contiguous `pos_w` and exact continuous `(eff_t0, eff_t1)`; Arm `E` hit `#1 IC50 I = 61.0%` & `loss_elut = 0.383`).
   4. **Native Codex Gate 4 Mechanistic Audit + Groove Geometry Interpretability Audit** enabled at every 1k validation checkpoint.
-- **Status:** Launching detached on Modal `H100!` (App ID recorded immediately after launch).
+- **Status:** Running detached on Modal `H100!` (`NVIDIA H100 80GB HBM3`, `79.19 GB`) — App ID: `ap-OzZBCTpwuesu6uPHHtq52Y`, Call ID: `fc-01M9Y68NAMP4F2276EY1MAVFV1`, Run ID: `V85_geom_attn_wave10_M__M_5.3M__s42__a444460b`, Volume path: `presto-checkpoints:runplz/60b6922af12d4aa3b8577336c281b8a1/V85_geom_attn_wave10_M__M_5.3M__s42__a444460b/` (commit `fd83ccd9`).
