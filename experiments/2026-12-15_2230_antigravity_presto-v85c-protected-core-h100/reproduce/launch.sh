@@ -4,11 +4,20 @@ set -euo pipefail
 ARM="${1:-M}"
 SEED="${2:-42}"
 RESUME_FROM="${3:-}"
+BACKEND="${PRESTO_BACKEND:-colab}"
+GPU="${PRESTO_GPU:-A100}"
 
-export PRESTO_MOUNT_VOLUME=1
-export MODAL_IMAGE_BUILDER_VERSION="2025.06"
-export PRESTO_MODAL_GPU="H100!"
-export PRESTO_GPU="H100!"
+export PRESTO_GPU="${GPU}"
+export PRESTO_COLAB_GPU="${GPU}"
+export PRESTO_MODAL_GPU="${GPU}"
+export PRESTO_COLAB_HIGH_MEM="1"
+
+BACKEND_FLAGS=()
+if [[ "${BACKEND}" == "modal" ]]; then
+  export PRESTO_MOUNT_VOLUME=1
+  export MODAL_IMAGE_BUILDER_VERSION="2025.06"
+  BACKEND_FLAGS+=(--detach)
+fi
 
 COMMON_ARGS=(
   --arch-variant v8_poly_grid_geom_attn__add_proj
@@ -36,10 +45,9 @@ fi
 
 case "${ARM}" in
   M)
-    /Users/iskander/code/shared-virtual-env/bin/runplz modal \
+    /Users/iskander/code/shared-virtual-env/bin/runplz "${BACKEND}" "${BACKEND_FLAGS[@]}" \
       scripts/runplz_presto_v6.py \
-      --detach \
-      --outputs-dir "modal_runs/2026-12-15_v85c_protected_core_M_bs512_s${SEED}_h100" \
+      --outputs-dir "modal_runs/2026-12-15_v85c_protected_core_M_bs512_s${SEED}_${BACKEND}_${GPU}" \
       --run-name "V85c_protected_core_M_s${SEED}" \
       --size-preset M_5.3M \
       --steps 15000 \
@@ -48,10 +56,9 @@ case "${ARM}" in
       "${COMMON_ARGS[@]}"
     ;;
   L)
-    /Users/iskander/code/shared-virtual-env/bin/runplz modal \
+    /Users/iskander/code/shared-virtual-env/bin/runplz "${BACKEND}" "${BACKEND_FLAGS[@]}" \
       scripts/runplz_presto_v6.py \
-      --detach \
-      --outputs-dir "modal_runs/2026-12-15_v85c_protected_core_L_bs512_s${SEED}_h100" \
+      --outputs-dir "modal_runs/2026-12-15_v85c_protected_core_L_bs512_s${SEED}_${BACKEND}_${GPU}" \
       --run-name "V85c_protected_core_L_s${SEED}" \
       --size-preset L_15M \
       --steps 15000 \

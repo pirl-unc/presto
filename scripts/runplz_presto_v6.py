@@ -1466,26 +1466,31 @@ def run_presto_v6(
     elut_ii_long = [r for r in elut_ii if len(r.peptide) >= 15]
     crystal_rows: list[Observation] = []
     if use_crystal_registers:
+        crys_rel = (
+            "2026-11-30_1500_antigravity_presto-omni-v41-corpus-refresh"
+            "/prepared/crystal-registers-v41.jsonl.gz"
+        )
         crys_candidates = [
-            mounted_vol
-            / "2026-11-30_1500_antigravity_presto-omni-v41-corpus-refresh"
-            / "prepared"
-            / "crystal-registers-v41.jsonl.gz",
+            mounted_vol / crys_rel,
             Path("artifacts/2026-12-13_wave10-holistic-hitlist/crystal-registers-v41.jsonl.gz"),
         ]
         if local_root is not None:
             crys_candidates.insert(0, local_root / "crystal-registers-v41.jsonl.gz")
-        for cp in crys_candidates:
-            if cp.is_file():
-                crystal_rows = [
-                    replace(r, mhc=tuple(_enrich_mhc_4d(m) for m in r.mhc)) if r.mhc else r
-                    for r in load_crystal_register_observations(cp)
-                ]
-                print(
-                    f"[v6] Loaded {len(crystal_rows)} PDB crystal registers from {cp}",
-                    flush=True,
-                )
-                break
+        cp_found = next((p for p in crys_candidates if p.is_file()), None)
+        if cp_found is None:
+            try:
+                cp_found = _fetch(crys_rel)
+            except Exception as exc:
+                print(f"[v6] Warning: could not fetch crystal registers ({exc})", flush=True)
+        if cp_found is not None and cp_found.is_file():
+            crystal_rows = [
+                replace(r, mhc=tuple(_enrich_mhc_4d(m) for m in r.mhc)) if r.mhc else r
+                for r in load_crystal_register_observations(cp_found)
+            ]
+            print(
+                f"[v6] Loaded {len(crystal_rows)} PDB crystal registers from {cp_found}",
+                flush=True,
+            )
     print(
         f"[v6] Loaded pools in {time.monotonic() - t_load:.1f}s (sys_ram={sys_ram_gb:.1f}GB): "
         f"elut_I={len(elut_i):,} elut_II={len(elut_ii):,} "
