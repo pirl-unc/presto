@@ -384,6 +384,42 @@ def _resample_chain_to_grid(seq_states: torch.Tensor, n_slots: int) -> torch.Ten
     return w @ seq_states
 
 
+def _init_mhc_core_groove_contact_logits(n_core_slots: int, n_grid: int) -> torch.Tensor:
+    """Smooth antiparallel MHC alpha1 / (alpha2 or beta1) structural contact prior (ZERO IMGT).
+
+    Maps ordered peptide core positions ``u in [0, 1]`` (N-term P1/P2 -> mid -> C-term P9)
+    to normalized coordinates along ``groove1`` (``0..n_g-1``: beta-floor + alpha1 helix)
+    and ``groove2`` (``n_g..2*n_g-1``: beta-floor + antiparallel alpha2/beta1 helix):
+      - N-term peptide (P1/P2, A/B pockets): N-half of groove1 (beta-strand 1 + N-alpha1)
+        & C-half of groove2 (C-alpha2/beta1 helix).
+      - Central peptide (P4-P6): central groove1 & central groove2.
+      - C-term peptide (P8/P9, F pocket): C-half of groove1 (C-alpha1 helix) & N-half of
+        groove2 (beta-strand 1 + N-alpha2/beta1).
+    Learnable ``nn.Parameter`` logits so gradients freely adapt to 8-mers, bulges, & non-humans.
+    """
+    m = max(1, int(n_core_slots))
+    g = max(2, int(n_grid))
+    half = g // 2
+    u = torch.linspace(0.0, 1.0, m, dtype=torch.float32).unsqueeze(1)  # (M, 1)
+    x1 = torch.linspace(0.0, 1.0, half, dtype=torch.float32).unsqueeze(0)  # (1, G/2)
+    x2 = torch.linspace(0.0, 1.0, g - half, dtype=torch.float32).unsqueeze(0)
+    # Chain 1 (alpha1): beta-floor (0.05..0.45) + parallel alpha1 helix (0.55..0.95)
+    c1_beta = 0.08 + 0.36 * u
+    c1_helix = 0.56 + 0.36 * u
+    s1 = torch.logaddexp(
+        -0.5 * ((x1 - c1_beta) / 0.14).pow(2),
+        -0.5 * ((x1 - c1_helix) / 0.14).pow(2),
+    )
+    # Chain 2 (alpha2/beta1): antiparallel beta-floor (0.45..0.05) + helix (0.95..0.55)
+    c2_beta = 0.44 - 0.36 * u
+    c2_helix = 0.92 - 0.36 * u
+    s2 = torch.logaddexp(
+        -0.5 * ((x2 - c2_beta) / 0.14).pow(2),
+        -0.5 * ((x2 - c2_helix) / 0.14).pow(2),
+    )
+    return 1.2 * torch.cat([s1, s2], dim=-1)
+
+
 class _GrooveParameterizedCoreAttention(nn.Module):
     """Symmetric, MHC-groove-parameterized contiguous core + bulge + PFR attention.
 
@@ -410,6 +446,7 @@ class _GrooveParameterizedCoreAttention(nn.Module):
         n_core_slots: int = 10,
         n_candidates: int = 4,
         n_pfr_slots: int = 3,
+        use_core_groove_contact: bool = False,
         dropout: float = 0.1,
     ) -> None:
         super().__init__()
@@ -418,6 +455,7 @@ class _GrooveParameterizedCoreAttention(nn.Module):
         self.n_core_slots = int(n_core_slots)
         self.n_candidates = int(n_candidates)
         self.n_pfr_slots = int(n_pfr_slots)
+        self.use_core_groove_contact = bool(use_core_groove_contact)
         self.d_slot = max(24, self.d_model // 4)
         self.d_grid_geom = 8
 
@@ -452,6 +490,17 @@ class _GrooveParameterizedCoreAttention(nn.Module):
             nn.LayerNorm(2 * self.d_model),
             nn.Linear(2 * self.d_model, self.n_core_slots * self.d_slot),
         )
+        if self.use_core_groove_contact:
+            self.core_groove_gate: nn.Parameter | None = nn.Parameter(
+                _init_mhc_core_groove_contact_logits(self.n_core_slots, self.n_grid)
+            )
+            self.core_groove_proj: nn.Linear | None = nn.Linear(
+                self.d_model, self.d_slot, bias=False
+            )
+            nn.init.normal_(self.core_groove_proj.weight, std=0.05)
+        else:
+            self.core_groove_gate = None
+            self.core_groove_proj = None
 
         # 2. Shift-equivariant global candidate window proposal (sequential soft-NMS)
         self.center_score = nn.Linear(self.d_model, 1)
@@ -559,6 +608,10 @@ class _GrooveParameterizedCoreAttention(nn.Module):
             .index_select(0, pair_al_t)
             .view(bs, 1, m_slots, self.d_slot)
         )
+        if self.core_groove_gate is not None and self.core_groove_proj is not None:
+            cg_w = F.softmax(self.core_groove_gate.float(), dim=-1).to(dtype=dt)  # (M, 64)
+            g_slot = self.core_groove_proj(torch.einsum("mk,akd->amd", cg_w, g_grid))
+            slot_mod = slot_mod + 0.5 * torch.tanh(g_slot.index_select(0, pair_al_t).unsqueeze(1))
         al_emb = g_ctx_u.index_select(0, pair_al_t)  # (B, 2*d)
 
         kn_raw = g_u["kappa_n_raw"].index_select(0, pair_al_t)  # (B,)
@@ -988,6 +1041,52 @@ _CANONICAL_PRIOR_BIAS: dict[str, float] = {
 # Endpoints that measure the same underlying physical dissociation constant (log10 nM)
 # share ``dissociation_constant`` base embedding + a zero-init endpoint residual delta!
 _AFFINITY_ENDPOINT_DELTAS: tuple[str, ...] = ("ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50")
+# Distinct physical affinity & stability assay heads (V8.6):
+# - ``ic50_radio_purified``: canonical Kd anchor (0.000 shift vs kd_via_ic50 radio)
+# - ``ic50_fluor_purified``: (z_bind, z_mhc) -> learns +1.5 MHC-I FITC vs ~0 MHC-II DELFIA
+# - ``ic50_cellular`` & ``ec50_cellular``: live-cell displacement/stabilization (+1.5..+2.2)
+# - ``kd_direct_purified``: direct-binding folding Kd/EC50 without competitive tracer shift
+AFFINITY_ASSAY_OFFSET_BOUNDS: dict[str, float] = {
+    "ic50_fluor_purified": 2.5,
+    "ic50_cellular": 3.0,
+    "kd_direct_purified": 1.5,
+    "ec50_cellular": 3.0,
+}
+STABILITY_HALF_LIFE_HEADS: tuple[str, ...] = ("half_life_radio", "half_life_fluor")
+
+
+def resolve_binding_output_head(endpoint: str, assay_method: Any = None) -> str:
+    """Map ``(endpoint, assay_method)`` to its canonical physical equilibrium-binding head."""
+    ep = str(endpoint or "").strip().lower()
+    if ep == "qualitative_binding":
+        return "qualitative_binding"
+    det = str(getattr(assay_method, "detector", "") or "").strip().lower()
+    prep = str(getattr(assay_method, "preparation", "") or "").strip().lower()
+    if ep in ("ic50", "kd_via_ic50"):
+        if prep == "cellular":
+            return "ic50_cellular"
+        if det == "fluorescence":
+            return "ic50_fluor_purified"
+        return "ic50_radio_purified"
+    if ep == "ec50":
+        return "ec50_cellular" if prep == "cellular" else "kd_direct_purified"
+    if ep in ("kd", "kd_via_ec50"):
+        return "kd_direct_purified"
+    return ep or "ic50_radio_purified"
+
+
+def resolve_stability_output_head(endpoint: str, assay_method: Any = None) -> str:
+    """Map ``(endpoint, assay_method)`` to its canonical kinetic/thermal stability head."""
+    ep = str(endpoint or "").strip().lower()
+    if ep == "half_life":
+        det = str(getattr(assay_method, "detector", "") or "").strip().lower()
+        if det == "radioactivity":
+            return "half_life_radio"
+        if det == "fluorescence":
+            return "half_life_fluor"
+        return "half_life"
+    return ep or "half_life"
+
 
 _LN2_OVER_60_LOG10 = math.log10(math.log(2.0) / 60.0)
 
@@ -1019,6 +1118,9 @@ class PrestoV8Config:
     enable_identity_heads: bool = True
     dedicated_ms_encoder: bool = False
     detach_q5_upstream: bool = False
+    distinct_binding_assay_heads: bool = False
+    use_core_groove_contact: bool = False
+    binding_mod_bound: float = 0.5
     species_vocab: tuple[str, ...] = (
         "Homo sapiens",
         "Mus musculus",
@@ -1891,6 +1993,7 @@ class PrestoV8(nn.Module):
                     n_grid=self._n_grid_total,
                     n_core_slots=int(self.config.n_core_slots),
                     n_candidates=int(self.config.n_core_candidates),
+                    use_core_groove_contact=bool(self.config.use_core_groove_contact),
                     dropout=self.config.dropout,
                 )
             else:
@@ -2080,6 +2183,30 @@ class PrestoV8(nn.Module):
         self.readout = HeteroscedasticAssayReadout(
             d, dropout=self.config.dropout, mode=self.config.readout_mode
         )
+        # Optional V8.6 distinct z_bind-coupled physical binding & stability assay heads
+        if self.config.distinct_binding_assay_heads:
+            aff_heads: dict[str, nn.Module] = {}
+            for hk in AFFINITY_ASSAY_OFFSET_BOUNDS:
+                out_lin = nn.Linear(64, 2)
+                nn.init.zeros_(out_lin.weight)
+                nn.init.zeros_(out_lin.bias)
+                aff_heads[hk] = nn.Sequential(
+                    nn.LayerNorm(2 * d),
+                    nn.Linear(2 * d, 64),
+                    nn.GELU(),
+                    out_lin,
+                )
+            self.aff_assay_offset: nn.ModuleDict | None = nn.ModuleDict(aff_heads)
+            self.stab_head_emb: nn.ParameterDict | None = nn.ParameterDict(
+                {hk: nn.Parameter(torch.zeros(d)) for hk in STABILITY_HALF_LIFE_HEADS}
+            )
+            self.stab_head_bias: nn.ParameterDict | None = nn.ParameterDict(
+                {hk: nn.Parameter(torch.zeros(())) for hk in STABILITY_HALF_LIFE_HEADS}
+            )
+        else:
+            self.aff_assay_offset = None
+            self.stab_head_emb = None
+            self.stab_head_bias = None
 
         # Optional output-only auxiliary identity heads (restored from legacy Presto!)
         if self.config.enable_identity_heads:
@@ -3179,18 +3306,13 @@ class PrestoV8(nn.Module):
                 "tm",
                 "td50",
             ):
-                e_t = self.output_types.embed_canonical(ep, device=dev, dtype=dt)
-                b_t = self.output_types.prior_bias(ep, device=dev, dtype=dt)
-                e_mod = (
-                    self.output_types.embed_endpoint_delta(ep, device=dev, dtype=dt)
-                    + self.output_types.embed_assay_method(row.assay_method, device=dev, dtype=dt)
-                    + self.output_types.embed_continuous(row.context, device=dev, dtype=dt)
+                mu_v, lv_v = self._predict_binding_or_stability(
+                    ep,
+                    z_b_q0,
+                    z_m_q0,
+                    assay_method=row.assay_method,
+                    context=row.context,
                 )
-                # Bounded +-0.5 log10 (~3.16x) assay shift prevents study-composition shortcuts!
-                mu_v, lv_v = self.readout(z_b_q0, e_t, e_mod, mod_bound=0.5, prior_bias=b_t)
-                if ep in ("tm", "td50"):
-                    # Keep latent readout O(1) while returning physical degrees Celsius!
-                    mu_v = mu_v * 25.0 + 50.0
                 prim_mu_list.append(mu_v)
                 prim_lv_list.append(lv_v)
             elif ep.startswith("pmhc_quantity:nk_"):
@@ -3376,6 +3498,72 @@ class PrestoV8(nn.Module):
             "row_cr_vecs": row_cr_vecs,
         }
 
+    def _predict_binding_or_stability(
+        self,
+        ep: str,
+        z_b: torch.Tensor,
+        z_m: torch.Tensor,
+        *,
+        assay_method: Any = None,
+        context: Any = None,
+        override_head: str | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Predict calibrated ``(mu, log_var)`` for any equilibrium binding or stability assay.
+
+        When ``distinct_binding_assay_heads=True``:
+          - Equilibrium binding routes through shared ``canonical_kd`` (anchored by purified
+            radioactive IC50 / kd_via_ic50) plus a zero-init, ``(z_bind, z_mhc)``-conditioned
+            bounded residual per physical assay head (``ic50_fluor_purified``, ``ic50_cellular``,
+            ``kd_direct_purified``, ``ec50_cellular``) so MHC-I FITC (+1.5 log10) vs MHC-II
+            DELFIA (~0.0 log10) separate naturally from sequence with zero class labels.
+          - Kinetic half-life routes through distinct ``half_life_radio`` / ``half_life_fluor``
+            head embeddings/biases reading off the same shared ``z_bind``.
+        """
+        dev, dt = z_b.device, z_b.dtype
+        mod_b = float(self.config.binding_mod_bound)
+        e_cont = self.output_types.embed_continuous(context, device=dev, dtype=dt)
+        if self.config.distinct_binding_assay_heads and ep in DEFAULT_BINDING_ENDPOINTS:
+            head = override_head or resolve_binding_output_head(ep, assay_method)
+            if head == "qualitative_binding":
+                e_t = self.output_types.embed_canonical("qualitative_binding", device=dev, dtype=dt)
+                e_am = self.output_types.embed_assay_method(assay_method, device=dev, dtype=dt)
+                return self.readout(z_b, e_t, e_am + e_cont, mod_bound=mod_b)
+            e_t = self.output_types.embed_canonical("dissociation_constant", device=dev, dtype=dt)
+            b_t = self.output_types.prior_bias("dissociation_constant", device=dev, dtype=dt)
+            mu_v, lv_v = self.readout(z_b, e_t, e_cont, mod_bound=0.5, prior_bias=b_t)
+            if self.aff_assay_offset is not None and head in self.aff_assay_offset:
+                off_mod = self.aff_assay_offset[head]
+                off_raw = off_mod(torch.cat([z_b, z_m], dim=-1))
+                bound = float(AFFINITY_ASSAY_OFFSET_BOUNDS[head])
+                mu_v = mu_v + bound * torch.tanh(off_raw[..., 0])
+                lv_v = 2.0 * torch.tanh((lv_v + off_raw[..., 1]) / 2.0)
+            return mu_v, lv_v
+
+        if self.config.distinct_binding_assay_heads and ep == "half_life":
+            s_head = override_head or resolve_stability_output_head(ep, assay_method)
+            e_t = self.output_types.embed_canonical("half_life", device=dev, dtype=dt)
+            b_t = self.output_types.prior_bias("half_life", device=dev, dtype=dt)
+            if (
+                self.stab_head_emb is not None
+                and self.stab_head_bias is not None
+                and s_head in self.stab_head_emb
+            ):
+                e_t = e_t + self.stab_head_emb[s_head].to(device=dev, dtype=dt)
+                b_t = b_t + self.stab_head_bias[s_head].to(device=dev, dtype=dt)
+            return self.readout(z_b, e_t, e_cont, mod_bound=0.5, prior_bias=b_t)
+
+        e_t = self.output_types.embed_canonical(ep, device=dev, dtype=dt)
+        b_t = self.output_types.prior_bias(ep, device=dev, dtype=dt)
+        e_mod = (
+            self.output_types.embed_endpoint_delta(ep, device=dev, dtype=dt)
+            + self.output_types.embed_assay_method(assay_method, device=dev, dtype=dt)
+            + e_cont
+        )
+        mu_v, lv_v = self.readout(z_b, e_t, e_mod, mod_bound=mod_b, prior_bias=b_t)
+        if ep in ("tm", "td50"):
+            mu_v = mu_v * 25.0 + 50.0
+        return mu_v, lv_v
+
     def predict_ms_intensity_component(
         self,
         peptides: Sequence[str],
@@ -3534,33 +3722,58 @@ class PrestoV8(nn.Module):
             z_m_sf = z_mhc_u[mi_sf]
             z_cr = row_cr_vecs[i]
 
-            e_am = self.output_types.embed_assay_method(row.assay_method, device=dev, dtype=dt)
             e_cont = self.output_types.embed_continuous(row.context, device=dev, dtype=dt)
 
-            # Binding panel (canonical + assay-modulated endpoints)
+            # Binding panel (canonical + assay-modulated endpoints + V8.6 physical assay heads)
             binding_d: dict[str, tuple[torch.Tensor, torch.Tensor]] = {
                 "canonical_kd": (q0["log10_kd"][pi_q0], q0["log10_kd_logvar"][pi_q0]),
             }
             for ep_b in ("ic50", "kd", "ec50", "qualitative_binding"):
-                e_t = self.output_types.embed_canonical(ep_b, device=dev, dtype=dt)
-                b_t = self.output_types.prior_bias(ep_b, device=dev, dtype=dt)
-                e_mod = (
-                    self.output_types.embed_endpoint_delta(ep_b, device=dev, dtype=dt)
-                    + e_am
-                    + e_cont
+                binding_d[ep_b] = self._predict_binding_or_stability(
+                    ep_b,
+                    z_b_q0,
+                    z_m_q0,
+                    assay_method=row.assay_method,
+                    context=row.context,
                 )
-                binding_d[ep_b] = self.readout(z_b_q0, e_t, e_mod, mod_bound=0.5, prior_bias=b_t)
+            if self.config.distinct_binding_assay_heads:
+                for head_b in (
+                    "ic50_radio_purified",
+                    "ic50_fluor_purified",
+                    "ic50_cellular",
+                    "kd_direct_purified",
+                    "ec50_cellular",
+                ):
+                    binding_d[head_b] = self._predict_binding_or_stability(
+                        "ic50",
+                        z_b_q0,
+                        z_m_q0,
+                        assay_method=row.assay_method,
+                        context=row.context,
+                        override_head=head_b,
+                    )
             panel["binding"] = binding_d
 
-            # Stability panel (kinetic + thermal)
+            # Stability panel (kinetic + thermal; distinct radio/fluor half-life when enabled)
             stab_d: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
             for ep_s in ("half_life", "koff", "kon", "tm", "td50"):
-                e_t = self.output_types.embed_canonical(ep_s, device=dev, dtype=dt)
-                b_t = self.output_types.prior_bias(ep_s, device=dev, dtype=dt)
-                mu_s, lv_s = self.readout(z_b_q0, e_t, e_am + e_cont, mod_bound=0.5, prior_bias=b_t)
-                if ep_s in ("tm", "td50"):
-                    mu_s = mu_s * 25.0 + 50.0
-                stab_d[ep_s] = (mu_s, lv_s)
+                stab_d[ep_s] = self._predict_binding_or_stability(
+                    ep_s,
+                    z_b_q0,
+                    z_m_q0,
+                    assay_method=row.assay_method,
+                    context=row.context,
+                )
+            if self.config.distinct_binding_assay_heads:
+                for s_head in STABILITY_HALF_LIFE_HEADS:
+                    stab_d[s_head] = self._predict_binding_or_stability(
+                        "half_life",
+                        z_b_q0,
+                        z_m_q0,
+                        assay_method=row.assay_method,
+                        context=row.context,
+                        override_head=s_head,
+                    )
             panel["stability"] = stab_d
 
             # Presentation panel (APC surface presentation + paradigm-distinct MS intensities)
@@ -3705,3 +3918,315 @@ class PrestoV8(nn.Module):
                 )
             )
         return out
+
+
+# Standard Henikoff & Henikoff (1992) BLOSUM62 aligned to AA = "ACDEFGHIKLMNPQRSTVWY"
+_BLOSUM62_AA20: tuple[tuple[int, ...], ...] = (
+    (4, 0, -2, -1, -2, 0, -2, -1, -1, -1, -1, -2, -1, -1, -1, 1, 0, 0, -3, -2),  # A
+    (0, 9, -3, -4, -2, -3, -3, -1, -3, -1, -1, -3, -3, -3, -3, -1, -1, -1, -2, -2),  # C
+    (-2, -3, 6, 2, -3, -1, -1, -3, -1, -4, -3, 1, -1, 0, -2, 0, -1, -3, -4, -3),  # D
+    (-1, -4, 2, 5, -3, -2, 0, -3, 1, -3, -2, 0, -1, 2, 0, 0, -1, -2, -3, -2),  # E
+    (-2, -2, -3, -3, 6, -3, -1, 0, -3, 0, 0, -3, -4, -3, -3, -2, -2, -1, 1, 3),  # F
+    (0, -3, -1, -2, -3, 6, -2, -4, -2, -4, -3, 0, -2, -2, -2, 0, -2, -3, -2, -3),  # G
+    (-2, -3, -1, 0, -1, -2, 8, -3, -1, -3, -2, 1, -2, 0, 0, -1, -2, -3, -2, 2),  # H
+    (-1, -1, -3, -3, 0, -4, -3, 4, -3, 2, 1, -3, -3, -3, -3, -2, -1, 3, -3, -1),  # I
+    (-1, -3, -1, 1, -3, -2, -1, -3, 5, -2, -1, 0, -1, 1, 2, 0, -1, -2, -3, -2),  # K
+    (-1, -1, -4, -3, 0, -4, -3, 2, -2, 4, 2, -3, -3, -2, -2, -2, -1, 1, -2, -1),  # L
+    (-1, -1, -3, -2, 0, -3, -2, 1, -1, 2, 5, -2, -2, 0, -1, -1, -1, 1, -1, -1),  # M
+    (-2, -3, 1, 0, -3, 0, 1, -3, 0, -3, -2, 6, -2, 0, 0, 1, 0, -3, -4, -2),  # N
+    (-1, -3, -1, -1, -4, -2, -2, -3, -1, -3, -2, -2, 7, -1, -2, -1, -1, -2, -4, -3),  # P
+    (-1, -3, 0, 2, -3, -2, 0, -3, 1, -2, 0, 0, -1, 5, 1, 0, -1, -2, -2, -1),  # Q
+    (-1, -3, -2, 0, -3, -2, 0, -3, 2, -2, -1, 0, -2, 1, 5, -1, -1, -3, -3, -2),  # R
+    (1, -1, 0, 0, -2, 0, -1, -2, 0, -2, -1, 1, -1, 0, -1, 4, 1, -2, -3, -2),  # S
+    (0, -1, -1, -1, -2, -2, -2, -1, -1, -1, -1, 0, -1, -1, -1, 1, 5, 0, -2, -2),  # T
+    (0, -1, -3, -2, -1, -3, -3, 3, -2, 1, 1, -3, -2, -2, -3, -2, 0, 4, -3, -1),  # V
+    (-3, -2, -4, -3, 1, -2, -2, -3, -3, -2, -1, -4, -4, -2, -3, -3, -2, -3, 11, 2),  # W
+    (-2, -2, -3, -2, 3, -3, 2, -1, -2, -1, -1, -2, -3, -1, -2, -2, -2, -1, 2, 7),  # Y
+)
+# Physicochemical features per AA in "ACDEFGHIKLMNPQRSTVWY":
+# [Kyte-Doolittle hydropathy, formal charge pH7.4, volume(A^3), polarity, aromaticity]
+_PHYSCHEM_AA20: tuple[tuple[float, ...], ...] = (
+    (1.8, 0.0, 88.6, 8.1, 0.0),  # A
+    (2.5, 0.0, 108.5, 5.5, 0.0),  # C
+    (-3.5, -1.0, 111.1, 13.0, 0.0),  # D
+    (-3.5, -1.0, 138.4, 12.3, 0.0),  # E
+    (2.8, 0.0, 189.9, 5.2, 1.0),  # F
+    (-0.4, 0.0, 60.1, 9.0, 0.0),  # G
+    (-3.2, 0.1, 153.2, 10.4, 1.0),  # H
+    (4.5, 0.0, 166.7, 5.2, 0.0),  # I
+    (-3.9, 1.0, 168.6, 11.3, 0.0),  # K
+    (3.8, 0.0, 166.7, 4.9, 0.0),  # L
+    (1.9, 0.0, 162.9, 5.7, 0.0),  # M
+    (-3.5, 0.0, 114.1, 11.6, 0.0),  # N
+    (-1.6, 0.0, 112.7, 8.0, 0.0),  # P
+    (-3.5, 0.0, 143.8, 10.5, 0.0),  # Q
+    (-4.5, 1.0, 173.4, 10.5, 0.0),  # R
+    (-0.8, 0.0, 89.0, 9.2, 0.0),  # S
+    (-0.7, 0.0, 116.1, 8.6, 0.0),  # T
+    (4.2, 0.0, 140.0, 5.9, 0.0),  # V
+    (-0.9, 0.0, 227.8, 5.4, 1.0),  # W
+    (-1.3, 0.0, 193.6, 6.2, 1.0),  # Y
+)
+
+
+def _compute_groove_slot_entropy(
+    mhc_catalog: Sequence[Any], n_grid_per_chain: int = 32
+) -> np.ndarray:
+    """Compute exact normalized Shannon entropy ``H(k) in [0, 1]`` over 64 groove grid slots."""
+    n_g = int(n_grid_per_chain)
+    counts = np.zeros((2 * n_g, 20), dtype=np.float64)
+    seen: set[tuple[str, str]] = set()
+    t_grid = np.linspace(0.0, 1.0, n_g, dtype=np.float64)
+    sigma = 0.75 / float(max(n_g - 1, 1))
+    inv_2s2 = -0.5 / (sigma * sigma)
+
+    def _accum_chain(seq: str, slot_offset: int) -> None:
+        if not seq:
+            return
+        raw = np.frombuffer(seq.encode("ascii", errors="ignore"), dtype=np.uint8)
+        ids = _AA_ASCII_LUT[raw] - 1  # 0..19 for valid AAs, -1 for unknown
+        length = ids.size
+        u = (
+            np.linspace(0.0, 1.0, length, dtype=np.float64)
+            if length > 1
+            else np.zeros((1,), dtype=np.float64)
+        )
+        dist2 = (t_grid[:, None] - u[None, :]) ** 2
+        logits = inv_2s2 * dist2
+        logits = logits - logits.max(axis=1, keepdims=True)
+        w = np.exp(logits)
+        w = w / np.maximum(w.sum(axis=1, keepdims=True), 1e-12)  # (n_g, L)
+        valid = ids >= 0
+        if not np.any(valid):
+            return
+        one_hot = np.zeros((length, 20), dtype=np.float64)
+        one_hot[np.arange(length)[valid], ids[valid]] = 1.0
+        counts[slot_offset : slot_offset + n_g] += w @ one_hot
+
+    for m in mhc_catalog:
+        g1 = str(getattr(m, "groove1", "") or "")
+        g2 = str(getattr(m, "groove2", "") or "")
+        if not g1 or not g2 or (g1, g2) in seen:
+            continue
+        seen.add((g1, g2))
+        _accum_chain(g1, 0)
+        _accum_chain(g2, n_g)
+
+    if len(seen) < 2:
+        return np.full((2 * n_g,), 0.5, dtype=np.float32)
+
+    probs = counts / np.maximum(counts.sum(axis=1, keepdims=True), 1e-12)
+    ent = -(probs * np.log(np.maximum(probs, 1e-12))).sum(axis=1)
+    # Normalize each chain independently so invariant HLA-DRA does not hide DRB1 polymorphism
+    out = np.zeros_like(ent, dtype=np.float32)
+    for s0, s1 in ((0, n_g), (n_g, 2 * n_g)):
+        seg = ent[s0:s1]
+        lo, hi = float(seg.min()), float(seg.max())
+        if hi - lo > 1e-6:
+            out[s0:s1] = ((seg - lo) / (hi - lo)).astype(np.float32)
+        else:
+            out[s0:s1] = 0.5
+    return out
+
+
+@torch.no_grad()
+def initialize_v8_structural_priors(
+    model: PrestoV8,
+    mhc_catalog: Sequence[Any] = (),
+    *,
+    enable_blosum: bool = True,
+    enable_entropy: bool = True,
+    enable_geom_ridge: bool = True,
+    max_ridge_alleles: int = 256,
+) -> dict[str, Any]:
+    """Pure pre-training weight initialization prior (ZERO inference sidecars, ZERO fixed rules).
+
+    Computes deterministic structural priors strictly BEFORE Step 0; all parameters remain
+    100% unconstrained and trainable with zero runtime dependency on IMGT tables or class labels:
+      1. ``enable_blosum``: Norm-preserving BLOSUM62 + physicochemical SVD init on amino acid
+         embeddings (``encoder.embedding`` and dedicated ``ms_backbone.embedding``).
+      2. ``enable_entropy``: Shannon entropy ``H(k)`` across training MHC groove grid slots
+         scales initial ``_PolyGridBlock.slot_proj`` columns (norm-preserving) and gently biases
+         ``core_groove_gate`` toward polymorphic pocket coordinates.
+      3. ``enable_geom_ridge``: 1-second sequence-only ridge warm-init on ``groove_geom_mlp``
+         using ``same_chain=None`` features so closed (single-chain) vs open (two-chain) grooves
+         break symmetry at Step 0 while strictly preserving ``seqonly_class_invariance == 0.0``.
+    """
+    receipt: dict[str, Any] = {
+        "blosum_applied": False,
+        "entropy_applied": False,
+        "geom_ridge_applied": False,
+    }
+    dev = next(model.parameters()).device
+    dt = next(model.parameters()).dtype
+
+    # 1. Norm-preserving BLOSUM62 + physicochemical AA embedding init
+    if enable_blosum:
+        b62 = np.asarray(_BLOSUM62_AA20, dtype=np.float64)
+        phy = np.asarray(_PHYSCHEM_AA20, dtype=np.float64)
+        b62_z = (b62 - b62.mean(axis=0, keepdims=True)) / np.maximum(
+            b62.std(axis=0, keepdims=True), 1e-6
+        )
+        phy_z = (phy - phy.mean(axis=0, keepdims=True)) / np.maximum(
+            phy.std(axis=0, keepdims=True), 1e-6
+        )
+        feat = np.concatenate([b62_z, 1.5 * phy_z], axis=1)  # (20, 25)
+        u_svd, s_svd, _ = np.linalg.svd(feat, full_matrices=False)
+        # Keep biochemical similarity geometry in the top-20 whitened spectral basis
+        spec = u_svd * np.sqrt(np.maximum(s_svd, 1e-4))[None, :]  # (20, 20)
+        spec_t = torch.from_numpy(spec).to(device=dev, dtype=torch.float32)
+
+        def _init_aa_emb(emb: nn.Embedding) -> None:
+            w = emb.weight.data
+            if w.size(0) < 21:
+                return
+            d_e = w.size(1)
+            orig_rms = float(w[1:21].float().pow(2).mean().sqrt().item())
+            target_rms = orig_rms if orig_rms > 1e-4 else (1.0 / math.sqrt(float(d_e)))
+            # Mix 75% structured BLOSUM62/physchem + 25% orthogonal random residual across d_model
+            gen = torch.Generator(device="cpu").manual_seed(20261217)
+            proj_q, _ = torch.linalg.qr(torch.randn((d_e, 20), generator=gen))
+            proj_q = proj_q.to(device=dev, dtype=torch.float32)  # (d_e, 20) orthonormal
+            structured = spec_t @ proj_q.T  # (20, d_e)
+            structured = structured / structured.pow(2).mean().sqrt().clamp_min(1e-6)
+            rand_res = w[1:21].float()
+            rand_res = rand_res / rand_res.pow(2).mean().sqrt().clamp_min(1e-6)
+            blended = 0.78 * structured + 0.22 * rand_res
+            blended = blended * (target_rms / blended.pow(2).mean().sqrt().clamp_min(1e-6))
+            w[1:21].copy_(blended.to(dtype=w.dtype))
+            w[0].zero_()
+
+        _init_aa_emb(model.encoder.embedding)
+        if model.ms_backbone is not None:
+            _init_aa_emb(model.ms_backbone.embedding)
+        receipt["blosum_applied"] = True
+
+    # 2. MHC groove slot polymorphism Shannon-entropy prior on _PolyGridBlock + core_groove_gate
+    n_g_per_chain = int(getattr(model, "_n_grid_per_chain", 32))
+    h_slot: np.ndarray | None = None
+    if enable_entropy and len(mhc_catalog) >= 4:
+        h_slot = _compute_groove_slot_entropy(mhc_catalog, n_grid_per_chain=n_g_per_chain)
+        scales = torch.from_numpy(0.35 + 1.30 * h_slot).to(device=dev, dtype=torch.float32)
+        if model.q0_grid_blocks is not None:
+            for blk in model.q0_grid_blocks:
+                if isinstance(blk, _PolyGridBlock):
+                    w_sp = blk.slot_proj.weight.data.float()  # (d, n_grid * n_ch)
+                    orig_norm = w_sp.norm().clamp_min(1e-6)
+                    w_view = w_sp.view(w_sp.size(0), blk.n_grid, blk.n_ch)
+                    w_scaled = w_view * scales.view(1, blk.n_grid, 1)
+                    w_scaled = w_scaled * (orig_norm / w_scaled.norm().clamp_min(1e-6))
+                    blk.slot_proj.weight.data.copy_(w_scaled.reshape_as(w_sp).to(dtype=dt))
+        if model.q0_geom_attn is not None and model.q0_geom_attn.core_groove_gate is not None:
+            h_bias = torch.from_numpy(0.75 * (h_slot - 0.5)).to(device=dev, dtype=torch.float32)
+            model.q0_geom_attn.core_groove_gate.data.add_(h_bias.unsqueeze(0).to(dtype=dt))
+        receipt["entropy_applied"] = True
+        receipt["entropy_top_slots_g1"] = [int(i) for i in np.argsort(-h_slot[:n_g_per_chain])[:5]]
+        receipt["entropy_top_slots_g2"] = [
+            int(n_g_per_chain + i) for i in np.argsort(-h_slot[n_g_per_chain:])[:5]
+        ]
+
+    # 3. Sequence-only ridge warm-init for groove_geom_mlp (zero class labels at inference!)
+    if enable_geom_ridge and model.q0_geom_attn is not None and len(mhc_catalog) >= 4:
+        was_training = model.training
+        model.eval()
+        seen_r: dict[tuple[str, str], bool] = {}
+        cls1_pairs: list[tuple[str, str]] = []
+        cls2_pairs: list[tuple[str, str]] = []
+        for m in mhc_catalog:
+            g1 = str(getattr(m, "groove1", "") or "")
+            g2 = str(getattr(m, "groove2", "") or "")
+            sc = getattr(m, "grooves_on_same_chain", None)
+            if sc is None:
+                mc = str(getattr(m, "mhc_class", "") or "").strip().upper()
+                if mc == "I":
+                    sc = True
+                elif mc == "II":
+                    sc = False
+            if not g1 or not g2 or sc is None or (g1, g2) in seen_r:
+                continue
+            seen_r[(g1, g2)] = bool(sc)
+            if bool(sc):
+                cls1_pairs.append((g1, g2))
+            else:
+                cls2_pairs.append((g1, g2))
+        n_each = min(len(cls1_pairs), len(cls2_pairs), max_ridge_alleles // 2)
+        if n_each >= 2:
+            sampled = cls1_pairs[:n_each] + cls2_pairs[:n_each]
+            targets = torch.tensor(
+                [[1.1, 1.1, 0.0]] * n_each + [[-1.6, -1.6, 0.0]] * n_each,
+                device=dev,
+                dtype=torch.float32,
+            )  # [kappa_n_raw, kappa_c_raw, w0_raw]
+            seqs = [s for p in sampled for s in p]
+            enc_p, enc_s = model._encode_all(seqs)
+            c0 = model.groove_chain_emb.weight[0].to(dtype=dt)
+            c1 = model.groove_chain_emb.weight[1].to(dtype=dt)
+            slot_e = (
+                model.q0_grid_slot_emb.weight.to(device=dev, dtype=dt)
+                if model.q0_grid_slot_emb is not None
+                else None
+            )
+            g_ctx_l: list[torch.Tensor] = []
+            g_grid_l: list[torch.Tensor] = []
+            for g1, g2 in sampled:
+                # Strictly same_chain=None so ridge learns purely from groove sequences!
+                g_ctx_l.append(torch.cat([enc_p[g1], enc_p[g2]], dim=-1))
+                b1 = np.frombuffer(g1.encode("ascii"), dtype=np.uint8)
+                b2 = np.frombuffer(g2.encode("ascii"), dtype=np.uint8)
+                r1 = model.encoder.embedding(torch.from_numpy(_AA_ASCII_LUT[b1]).to(device=dev)).to(
+                    dtype=dt
+                )
+                r2 = model.encoder.embedding(torch.from_numpy(_AA_ASCII_LUT[b2]).to(device=dev)).to(
+                    dtype=dt
+                )
+                assert model.q0_raw_aa_proj is not None
+                h1 = enc_s[g1] + model.q0_raw_aa_proj(r1) + c0
+                h2 = enc_s[g2] + model.q0_raw_aa_proj(r2) + c1
+                g1_r = _resample_chain_to_grid(h1, n_g_per_chain)
+                g2_r = _resample_chain_to_grid(h2, n_g_per_chain)
+                if model.q0_g1_norm is not None and model.q0_g2_norm is not None:
+                    g1_r = model.q0_g1_norm(g1_r)
+                    g2_r = model.q0_g2_norm(g2_r)
+                g_tok = torch.cat([g1_r, g2_r], dim=0)
+                if slot_e is not None:
+                    g_tok = g_tok + slot_e
+                g_grid_l.append(g_tok)
+            g_ctx_u = torch.stack(g_ctx_l, dim=0)
+            g_grid = torch.stack(g_grid_l, dim=0)
+            if model.groove_cross_sa is not None and model.groove_cross_norm is not None:
+                gn = model.groove_cross_norm(g_grid)
+                g_sa, _ = model.groove_cross_sa(gn, gn, gn, need_weights=False)
+                g_grid = g_grid + g_sa
+
+            ga = model.q0_geom_attn
+            g_loc = ga.groove_grid_geom_proj(g_grid).reshape(g_grid.size(0), -1)
+            x_in = torch.cat([g_ctx_u, g_loc], dim=-1)
+            # Extract penultimate 64-dim hidden representation before final Linear(64, 7)
+            hid = x_in
+            for layer in list(ga.groove_geom_mlp)[:-1]:
+                hid = layer(hid)
+            h_f = hid.float()  # (2*n_each, 64)
+            ones = torch.ones((h_f.size(0), 1), device=dev, dtype=torch.float32)
+            x_aug = torch.cat([h_f, ones], dim=-1)  # (N, 65)
+            reg_lam = max(1.0, 0.05 * float(x_aug.size(0)))
+            reg = reg_lam * torch.eye(x_aug.size(1), device=dev, dtype=torch.float32)
+            reg[-1, -1] = 1e-3  # do not shrink intercept
+            coef = torch.linalg.solve(x_aug.T @ x_aug + reg, x_aug.T @ targets)  # (65, 3)
+            out_lin = ga.groove_geom_mlp[-1]
+            if isinstance(out_lin, nn.Linear):
+                out_lin.weight.data[:3].copy_(coef[:-1].T.to(dtype=dt))
+                out_lin.bias.data[:3].copy_(coef[-1].to(dtype=dt))
+                g_check = ga.groove_geometry(g_ctx_u, g_grid)
+                receipt["geom_ridge_applied"] = True
+                receipt["geom_ridge_n_per_class"] = int(n_each)
+                receipt["init_kappa_c_cls1_mean"] = round(
+                    float(g_check["kappa_c"][:n_each].mean().item()), 3
+                )
+                receipt["init_kappa_c_cls2_mean"] = round(
+                    float(g_check["kappa_c"][n_each:].mean().item()), 3
+                )
+                receipt["init_w0_mean"] = round(float(g_check["w0"].mean().item()), 3)
+        if was_training:
+            model.train()
+
+    return receipt

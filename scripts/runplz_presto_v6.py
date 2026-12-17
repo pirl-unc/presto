@@ -976,6 +976,9 @@ def run_presto_v6(
     dedicated_ms_encoder: bool = False,
     detach_q5_upstream: bool = False,
     stage_anchor_weight: float = 0.0,
+    distinct_binding_assay_heads: bool = False,
+    use_core_groove_contact: bool = False,
+    init_structural_priors: bool = False,
 ) -> dict[str, Any]:
     import gc
     from collections import Counter
@@ -994,7 +997,11 @@ def run_presto_v6(
         read_observations_parquet,
     )
     from presto.models.presto_v6 import PrestoV6, PrestoV6Config
-    from presto.models.presto_v8 import PrestoV8, PrestoV8Config
+    from presto.models.presto_v8 import (
+        PrestoV8,
+        PrestoV8Config,
+        initialize_v8_structural_priors,
+    )
     from presto.training.allele_swap import AlleleSwapPool
     from presto.training.apc_contrasts import QUANT_CONTRAST_KEY
     from presto.training.causal_negatives import (
@@ -1117,6 +1124,12 @@ def run_presto_v6(
         extra_id_cfg["detach_q5_upstream"] = True
     if float(stage_anchor_weight) > 0.0:
         extra_id_cfg["stage_anchor_w"] = float(stage_anchor_weight)
+    if bool(distinct_binding_assay_heads):
+        extra_id_cfg["distinct_bind_heads"] = True
+    if bool(use_core_groove_contact):
+        extra_id_cfg["core_groove_contact"] = True
+    if bool(init_structural_priors):
+        extra_id_cfg["init_struct_priors"] = True
     run_id = resolve_run_identity(
         run_name,
         size_preset,
@@ -1849,6 +1862,8 @@ def run_presto_v6(
             readout_mode="split_linear",
             dedicated_ms_encoder=bool(dedicated_ms_encoder),
             detach_q5_upstream=bool(detach_q5_upstream),
+            distinct_binding_assay_heads=bool(distinct_binding_assay_heads),
+            use_core_groove_contact=bool(use_core_groove_contact),
         )
         model = PrestoV8(model_cfg).to(device)
         opt = torch.optim.AdamW(
@@ -2050,9 +2065,11 @@ def run_presto_v6(
         f"wave11={bool(use_wave11_shards)} stage1b_mhc_w={float(stage1b_mhc_weight):.3f}",
         flush=True,
     )
-    # Build unique 4-domain MHC catalog for optional Stage 1B aux pretraining
+    # Build unique 4-domain MHC catalog for pre-training structural priors or optional Stage 1B
     mhc_catalog: list[MHCInput] = []
-    if progressive_curriculum and float(stage1b_mhc_weight) > 0.0:
+    if (progressive_curriculum and float(stage1b_mhc_weight) > 0.0) or (
+        is_v8 and bool(init_structural_priors) and start_step == 0
+    ):
         seen_m_cat: dict[tuple[str, str], MHCInput] = {}
         for pool_src in (aff_quant_i, aff_quant_ii, elut_i[:20_000], elut_ii[:20_000]):
             for r_m in pool_src:
@@ -2062,6 +2079,20 @@ def run_presto_v6(
                     if k0 not in seen_m_cat:
                         seen_m_cat[k0] = m0
         mhc_catalog = list(seen_m_cat.values())
+    if (
+        is_v8
+        and bool(init_structural_priors)
+        and start_step == 0
+        and not resume_from
+        and not warm_start_from
+    ):
+        init_rec = initialize_v8_structural_priors(model, mhc_catalog)
+        ema = EMA(model, decay=0.995)
+        print(
+            f"[v6] Applied zero-sidecar pre-training structural priors ({len(mhc_catalog)} MHC): "
+            f"{init_rec}",
+            flush=True,
+        )
 
     # Separate population T-cell rows vs paired-TCR rows for Stage 4 vs Stage 5
     tc_i_pop_buckets = (
@@ -2831,6 +2862,9 @@ def main(
     dedicated_ms_encoder: bool = False,
     detach_q5_upstream: bool = False,
     stage_anchor_weight: float = 0.0,
+    distinct_binding_assay_heads: bool = False,
+    use_core_groove_contact: bool = False,
+    init_structural_priors: bool = False,
 ) -> None:
     res = run_presto_v6.remote(
         run_name=run_name,
@@ -2881,5 +2915,8 @@ def main(
         dedicated_ms_encoder=dedicated_ms_encoder,
         detach_q5_upstream=detach_q5_upstream,
         stage_anchor_weight=stage_anchor_weight,
+        distinct_binding_assay_heads=distinct_binding_assay_heads,
+        use_core_groove_contact=use_core_groove_contact,
+        init_structural_priors=init_structural_priors,
     )
     print(json.dumps(res, indent=2))

@@ -2477,3 +2477,210 @@ def test_v85g_causal_noninterference_ms_backbone_q5_detach_ewc_and_scoreboard() 
     assert ir["interference_alerts"][0]["metric"] == "rt_val"
     line = format_sota_summary_line(sb, ir, cs)
     assert "INTERFERENCE_ALERT[rt_val(-0.100)]" in line and "Causality=10/10" in line
+
+
+def test_v86_distinct_binding_stability_heads_and_structural_init_priors() -> None:
+    """Verify V8.6 distinct binding/stability heads, core_groove_contact, and structural init."""
+    import numpy as np
+
+    from presto.data.modular import AssayMethod, MHCInput
+    from presto.models.presto_v8 import (
+        _BLOSUM62_AA20,
+        initialize_v8_structural_priors,
+        resolve_binding_output_head,
+        resolve_stability_output_head,
+    )
+    from presto.models.presto_v8_ensemble import PrestoV8Ensemble
+    from presto.training.train_v8 import train_step_v8
+
+    # 1. Exact BLOSUM62 symmetry & routing checks
+    b62 = np.asarray(_BLOSUM62_AA20, dtype=np.int64)
+    assert b62.shape == (20, 20) and np.array_equal(b62, b62.T)
+    am_rad = AssayMethod(mechanism="competitive", detector="radioactivity", preparation="purified")
+    am_flu = AssayMethod(mechanism="competitive", detector="fluorescence", preparation="purified")
+    am_cel = AssayMethod(mechanism="competitive", detector="fluorescence", preparation="cellular")
+    assert resolve_binding_output_head("ic50", am_rad) == "ic50_radio_purified"
+    assert resolve_binding_output_head("kd_via_ic50", am_rad) == "ic50_radio_purified"
+    assert resolve_binding_output_head("ic50", am_flu) == "ic50_fluor_purified"
+    assert resolve_binding_output_head("ic50", am_cel) == "ic50_cellular"
+    assert resolve_binding_output_head("kd_via_ec50", am_flu) == "kd_direct_purified"
+    assert resolve_binding_output_head("ec50", am_cel) == "ec50_cellular"
+    assert resolve_stability_output_head("half_life", am_rad) == "half_life_radio"
+    assert resolve_stability_output_head("half_life", am_flu) == "half_life_fluor"
+    assert resolve_stability_output_head("tm", am_flu) == "tm"
+
+    # 2. Build V8.6 model with distinct binding/stability heads + core_groove_contact
+    torch.manual_seed(2026)
+    cfg = PrestoV8Config(
+        d_model=48,
+        n_layers=1,
+        n_heads=4,
+        d_ff=96,
+        dropout=0.0,
+        n_q0_layers=1,
+        n_core_slots=10,
+        n_core_candidates=4,
+        n_tcr_slots=8,
+        d_ctx=32,
+        q0_arch="poly_grid_geom_attn",
+        readout_mode="split_linear",
+        dedicated_ms_encoder=True,
+        detach_q5_upstream=True,
+        distinct_binding_assay_heads=True,
+        use_core_groove_contact=True,
+    )
+    model = PrestoV8(cfg)
+    assert model.aff_assay_offset is not None and model.stab_head_emb is not None
+    assert model.q0_geom_attn is not None and model.q0_geom_attn.core_groove_gate is not None
+
+    # Record pre-init norms to verify norm-preserving structural initialization
+    pre_aa_rms = float(model.encoder.embedding.weight[1:21].pow(2).mean().sqrt().item())
+    assert model.q0_grid_blocks is not None
+    pre_sp_norm = float(model.q0_grid_blocks[0].slot_proj.weight.norm().item())
+
+    # Diverse synthetic Class I (single-chain) & Class II (heterodimer) catalog
+    a2 = _mhc_a2()
+    dr1 = _mhc_dr1()
+    mhc_cat = [
+        a2,
+        MHCInput(
+            mhc_class="I",
+            groove1=a2.groove1[:20] + "WKYR" + a2.groove1[24:],
+            groove2=a2.groove2[:25] + "DEQF" + a2.groove2[29:],
+            grooves_on_same_chain=True,
+        ),
+        MHCInput(
+            mhc_class="I",
+            groove1=a2.groove1[:10] + "LMVI" + a2.groove1[14:],
+            groove2=a2.groove2[:15] + "KRNQ" + a2.groove2[19:],
+            grooves_on_same_chain=True,
+        ),
+        dr1,
+        MHCInput(
+            mhc_class="II",
+            groove1=dr1.groove1,
+            groove2=dr1.groove2[:20] + "HYFD" + dr1.groove2[24:],
+            grooves_on_same_chain=False,
+        ),
+        MHCInput(
+            mhc_class="II",
+            groove1=dr1.groove1,
+            groove2=dr1.groove2[:35] + "RKEL" + dr1.groove2[39:],
+            grooves_on_same_chain=False,
+        ),
+    ]
+    rec = initialize_v8_structural_priors(model, mhc_cat)
+    assert rec["blosum_applied"] and rec["entropy_applied"] and rec["geom_ridge_applied"]
+    assert rec["init_kappa_c_cls1_mean"] > rec["init_kappa_c_cls2_mean"] + 0.5
+    post_aa_rms = float(model.encoder.embedding.weight[1:21].pow(2).mean().sqrt().item())
+    post_sp_norm = float(model.q0_grid_blocks[0].slot_proj.weight.norm().item())
+    assert abs(post_aa_rms - pre_aa_rms) < 1e-4
+    assert abs(post_sp_norm - pre_sp_norm) < 1e-4
+    assert float(model.encoder.embedding.weight[0].abs().max().item()) == 0.0
+
+    # 3. Exact sequence-only invariance (mhc_class label ignored even after ridge warm-init!)
+    model.eval()
+    m_i = MHCInput(
+        mhc_class="I", groove1=a2.groove1, groove2=a2.groove2, grooves_on_same_chain=None
+    )
+    m_ii = MHCInput(
+        mhc_class="II", groove1=a2.groove1, groove2=a2.groove2, grooves_on_same_chain=None
+    )
+    r_i = Observation(
+        observation_id="inv_i",
+        source="t",
+        endpoint="ic50",
+        peptide="NLVPMVATV",
+        mhc=(m_i,),
+        assay_method=am_flu,
+    )
+    r_ii = Observation(
+        observation_id="inv_ii",
+        source="t",
+        endpoint="ic50",
+        peptide="NLVPMVATV",
+        mhc=(m_ii,),
+        assay_method=am_flu,
+    )
+    out_inv = model.forward_batch([r_i, r_ii], compute_receptors=False)
+    assert abs(float((out_inv["primary_mu"][0] - out_inv["primary_mu"][1]).item())) < 1e-6
+
+    # 4. predict_panel emits all 10 binding + 7 stability keys (and works in PrestoV8Ensemble)
+    ens = PrestoV8Ensemble([model])
+    panel = ens.predict_panel([r_i])[0]
+    assert {
+        "canonical_kd",
+        "ic50",
+        "ic50_radio_purified",
+        "ic50_fluor_purified",
+        "ic50_cellular",
+        "kd",
+        "kd_direct_purified",
+        "ec50",
+        "ec50_cellular",
+        "qualitative_binding",
+    }.issubset(set(panel["binding"].keys()))
+    assert {
+        "half_life",
+        "half_life_radio",
+        "half_life_fluor",
+        "koff",
+        "kon",
+        "tm",
+        "td50",
+    }.issubset(set(panel["stability"].keys()))
+
+    # 5. Live gradient flow through core_groove_gate, aff_assay_offset, and stab_head_emb
+    model.train()
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    tr_rows = [
+        Observation(
+            observation_id="tr_rad",
+            source="iedb",
+            endpoint="ic50",
+            peptide="NLVPMVATV",
+            mhc=(a2,),
+            value=10.0,
+            unit="nM",
+            qualifier="=",
+            assay_method=am_rad,
+        ),
+        Observation(
+            observation_id="tr_flu",
+            source="iedb",
+            endpoint="ic50",
+            peptide="NLVPMVATV",
+            mhc=(a2,),
+            value=300.0,
+            unit="nM",
+            qualifier="=",
+            assay_method=am_flu,
+        ),
+        Observation(
+            observation_id="tr_hlr",
+            source="iedb",
+            endpoint="half_life",
+            peptide="NLVPMVATV",
+            mhc=(a2,),
+            value=120.0,
+            unit="min",
+            qualifier="=",
+            assay_method=am_rad,
+        ),
+        Observation(
+            observation_id="tr_hlf",
+            source="iedb",
+            endpoint="half_life",
+            peptide="GILGFVFTL",
+            mhc=(a2,),
+            value=60.0,
+            unit="min",
+            qualifier="=",
+            assay_method=am_flu,
+        ),
+    ]
+    g_before = model.q0_geom_attn.core_groove_gate.detach().clone()
+    s_before = model.stab_head_bias["half_life_radio"].detach().clone()
+    train_step_v8(model, opt, tr_rows, coreceptor_swap_weight=0.0, tcr_infonce_weight=0.0)
+    assert float((model.q0_geom_attn.core_groove_gate - g_before).abs().max().item()) > 0.0
+    assert float((model.stab_head_bias["half_life_radio"] - s_before).abs().max().item()) > 0.0

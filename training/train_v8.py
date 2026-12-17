@@ -41,7 +41,11 @@ from torch.nn import functional as F
 from ..data.ectodomain import ReceptorInput, resolve_receptor
 from ..data.modular import Observation
 from ..models.presto_v6 import resolve_row_immune_species
-from ..models.presto_v8 import PrestoV8
+from ..models.presto_v8 import (
+    PrestoV8,
+    resolve_binding_output_head,
+    resolve_stability_output_head,
+)
 from .allele_swap import AlleleSwapGroup, flatten_allele_swap_pairs
 from .apc_contrasts import QUANT_CONTRAST_KEY
 from .famo import FAMOBalancer
@@ -350,11 +354,11 @@ def _build_v8_plan(
             qc = _qualifier_code(row.qualifier)
             aff_reg_w += w
             if qc == 0:
-                det = row.assay_method.detector if row.assay_method else "unknown"
+                b_head = resolve_binding_output_head(ep, row.assay_method)
                 study = _study_scope_key(row)
                 aff_y.append(y_t)
-                aff_g.append((_mhc_bag_identity(row), ep, det, study) if study else None)
-                aff_xal_g.append((row.peptide, ep, det, study) if study else None)
+                aff_g.append((_mhc_bag_identity(row), b_head, study) if study else None)
+                aff_xal_g.append((row.peptide, b_head, study) if study else None)
         elif ep == "qualitative_binding":
             qual_w += w
         elif ep.startswith("pmhc_quantity:nk_"):
@@ -378,10 +382,10 @@ def _build_v8_plan(
             if not is_susp:
                 stab_w += w
             if qc == 0:
-                det = row.assay_method.detector if row.assay_method else "unknown"
+                s_head = resolve_stability_output_head(ep, row.assay_method)
                 cohort = "suspect_1014192_194" if is_susp else "clean"
                 stab_y.append(y_sc)
-                stab_g.append((cohort, _mhc_bag_identity(row), ep, det))
+                stab_g.append((cohort, _mhc_bag_identity(row), s_head))
         elif ep in _PROCESSING_EPS:
             proc_w += w
             if prov.get("yield_z") is not None:
@@ -534,9 +538,9 @@ def _pack_v8_atomic_microbatches(
         elif ep in _AFFINITY_EPS and r.qualifier == "=" and r.value is not None:
             study = _study_scope_key(r)
             if study:
-                det = r.assay_method.detector if r.assay_method else "unknown"
-                keys.append(("aff_r", _mhc_bag_identity(r), ep, det, study))
-                keys.append(("aff_x", r.peptide, ep, det, study))
+                b_head = resolve_binding_output_head(ep, r.assay_method)
+                keys.append(("aff_r", _mhc_bag_identity(r), b_head, study))
+                keys.append(("aff_x", r.peptide, b_head, study))
         elif ep.startswith("pmhc_quantity:nk_") and r.value is not None:
             rk = ep.split("pmhc_quantity:nk_", 1)[1]
             bm = _mhc_bag_identity(r)
@@ -551,8 +555,8 @@ def _pack_v8_atomic_microbatches(
             keys.append(("qa_s", _quant_abund_group_key(r)))
         elif ep in _STABILITY_EPS and r.qualifier == "=" and r.value is not None:
             cohort = "suspect_1014192_194" if is_unit_suspect_stability_row(r) else "clean"
-            det = r.assay_method.detector if r.assay_method else "unknown"
-            keys.append(("st_r", cohort, _mhc_bag_identity(r), ep, det))
+            s_head = resolve_stability_output_head(ep, r.assay_method)
+            keys.append(("st_r", cohort, _mhc_bag_identity(r), s_head))
         elif ep in _PROCESSING_EPS and (r.provenance or {}).get("yield_z") is not None:
             keys.append(("py_s", r.source, str(r.context.enzyme or "none")))
         elif ep in _MS_DETECT_EPS and (r.provenance or {}).get("ms1_intensity_z") is not None:
@@ -702,10 +706,10 @@ def _compute_v8_chunk(
             aff_y.append(y_t)
             aff_q.append(qc)
             aff_w.append(w)
-            det = row.assay_method.detector if row.assay_method else "unknown"
+            b_head = resolve_binding_output_head(ep, row.assay_method)
             study = _study_scope_key(row)
-            aff_rg.append((_mhc_bag_identity(row), ep, det, study) if study else None)
-            aff_xg.append((row.peptide, ep, det, study) if study else None)
+            aff_rg.append((_mhc_bag_identity(row), b_head, study) if study else None)
+            aff_xg.append((row.peptide, b_head, study) if study else None)
         elif ep == "qualitative_binding":
             qual_i.append(idx)
             qual_y.append(observation_target(row))
@@ -738,12 +742,12 @@ def _compute_v8_chunk(
                 st_reg_w.append(w)
                 st_reg_s.append(sc)
             if qc == 0:
-                det = row.assay_method.detector if row.assay_method else "unknown"
+                s_head = resolve_stability_output_head(ep, row.assay_method)
                 cohort = "suspect_1014192_194" if is_susp else "clean"
                 st_rk_i.append(idx)
                 st_rk_y.append(y_t * sc)
                 st_rk_s.append(sc)
-                st_rk_g.append((cohort, _mhc_bag_identity(row), ep, det))
+                st_rk_g.append((cohort, _mhc_bag_identity(row), s_head))
         elif ep in _PROCESSING_EPS:
             pr_i.append(idx)
             pr_y.append(observation_target(row))
