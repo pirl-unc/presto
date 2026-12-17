@@ -1,50 +1,3 @@
-## 2026-12-15 — Presto V8.4/V8.5 Class II Core-Finding & Groove-Parameterized Contiguous Attention (`H100!` 9-Arm Controlled Ablation + Full-Scale V8.5 Launch)
-
-- **Agent/model:** Antigravity
-- **Directories:**
-  - 7-Arm Class II Core-Speedup Ablation (Complete 7/7): [2026-12-15_1735_antigravity_v84-class2-core-speedup-h100](2026-12-15_1735_antigravity_v84-class2-core-speedup-h100/README.md) (`ap-1D2KBbzRNBTwi4hUd55pqa`, commit `8a8d030e`)
-  - V8.5 Groove-Parameterized Contiguous Core + Bulge + PFR Attention (Complete 2/2): [2026-12-15_1925_antigravity_v85-groove-geom-attn-h100](2026-12-15_1925_antigravity_v85-groove-geom-attn-h100/README.md) (`ap-iYFawas3gzWgbj58PhQfUC`, commit `974dc620`)
-  - Full-Scale V8.5b `M_5.3M` Wave 10 Launch (Live): [2026-12-15_2005_antigravity_presto-v85-geom-attn-wave10-h100](2026-12-15_2005_antigravity_presto-v85-geom-attn-wave10-h100/README.md) (`ap-OzZBCTpwuesu6uPHHtq52Y`, commit `fd83ccd9`)
-- **Requested / Observed Hardware:** `H100!` (`NVIDIA H100 80GB HBM3`, `79.19 GB VRAM`).
-- **Dataset & Curation Contract:** Canonical `TEST` strictly sealed (`test_accessed = False`); `use_thymic_tolerance = False`; zero IMGT tables, zero hardcoded 9-mer slicers, zero `mhc_class` labels in Q0. Matched 500-step ablation corpus (`seed=42`, `d=192, L=3`, `lr=3.5e-4`, `warmup=50`): `60k` Cls I MS + `200k` contiguous Cls II MS (`53,419` `11–14mers`, `10,109` nested-set masks, `4,589` nested sister pairs) + `151` embargo-clean X-ray PDB Class II crystals + `40k/60k` Cls I/II affinity + clean stability (`1014192/1014194` quarantined) + OTF 1:5 matched proteome decoys + pure-Q0 `allele_swap` (`w=0.12`).
-- **Held-Out Validation Summary (Step 500, `% of Best External Specialist SoTA`):**
-
-| Arm (`d=192, L=3`, 500 steps, `H100!`) | Params | `s/st` | `asII` ↓ | `IC50 II` (`% NMPII BA`) | **`1:99 II`** (`% NMPII EL`) | `IC50 I` (`canon` / `rad %`) | `1:99 I` (`% BigMHC`) | `HL74` (`% NMPstab`) | `loss_elut` ↓ |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `A_poly_grid_base` | `5.43M` | `2.75` | `1.016` | `35.2%` | `9.6%` | `0.419` / `54.4%` | `60.1%` | `51.5%` | `0.597` |
-| `B_equiv_reg_conv` | `5.85M` | `2.63` | `0.685` | `41.4%` | `13.5%` | `0.366` / `56.1%` | `58.7%` | `68.0%` | `0.502` |
-| `C_equiv_short_curr` | `5.85M` | `2.59` | **`0.599`** | `38.6%` | `11.5%` | `0.483` / `58.4%` | `59.2%` | **`104.5%`** | `0.515` |
-| `D_equiv_nested_sets` *(symm collapse)* | `5.85M` | `2.69` | `1.533` | `25.2%` | `15.4%` | `0.023` / `39.3%` | `22.6%` | `48.1%` | `0.583` |
-| `E_equiv_pdb_crystals` | `5.85M` | `2.72` | `0.627` | `43.1%` | `9.6%` | **`0.525` / `61.0%`** | `35.8%` | `82.1%` | **`0.383`** |
-| `F_all_three_combined` *(symm collapse)* | `5.85M` | `2.82` | `1.375` | `40.0%` | `11.5%` | `0.433` / `55.8%` | `48.7%` | `41.1%` | `0.502` |
-| **`G_geom_attn_base` (V8.5 pure data!)** | `6.33M` | **`2.50`** | `0.930` | **`43.6%`** | **`25.0%`** | `0.339` / `55.1%` | `31.5%` | `73.4%` | `0.568` |
-| `H_geom_attn_bootstrap` *(pre-stopgrad)* | `6.33M` | `2.83` | `1.527` | `27.2%` | `13.5%` | `0.120` / `32.5%` | `27.7%` | `67.1%` | `0.512` |
-| `REF_v6_pocket` *(IMGT+9mer ref)* | `3.07M` | `1.19` | `0.801` | `50.3%` | `26.9%` | `0.596` / `66.0%` | `66.7%` | `35.8%` | `0.472` |
-
-- **Winner & Takeaway:** **`G_geom_attn_base` (`poly_grid_geom_attn`)** — with zero IMGT tables, zero hardcoded 9-mer slicing, and zero external curriculum — more than doubled Class II 1:99 PPV (`9.6% → 25.0%`, closing 90% of the gap to hardcoded IMGT 9-mer `REF_v6_pocket` at `26.9%`), set `#1 IC50 II` (`43.6%`) across all V8 arms, ran fastest (`2.50 s/step`), beat `REF_v6_pocket` by `>2×` on `Clean HL74` (`73.4%` vs `35.8%`), and discovered zero-overlap Class I (`0.442–0.585`) vs. Class II (`0.387–0.415`) C-terminal openness purely from MHC sequences. Symmetric `nested_consistency` caused Siamese collapse (`D`, `F`, `H`) and was fixed via asymmetric stop-grad (`ad11ddea`). Promoted **`V8.5b`** (`poly_grid_geom_attn` + localized 64-slot `g_grid` geometry + contiguous `h_span_mean` residual skip + `C` short-Class-II warmup + `E` 151 PDB crystal boundaries + native Gate 4 mechanistic audit) to full-scale `H100!` `V85_geom_attn_wave10_M` (`ap-OzZBCTpwuesu6uPHHtq52Y`).
-
-## 2026-12-13 — Presto V6 5-Version Causal Latent Spectrum (`v1`–`v5`), V6.5 (`L_15M` @ 4k / `v0_pure_learned`), and V7 Zero-Sidecar Holistic Wave 10 Launch
-
-- **Agent/model:** Antigravity / Claude
-- **Directories:**
-  - 5-Version Spectrum (Complete 5/5): [2026-12-13_0105_antigravity_presto-v6-5version-causal-latent-spectrum](2026-12-13_0105_antigravity_presto-v6-5version-causal-latent-spectrum/README.md)
-  - V6.5 Synthesis & Scale (`L_15M` @ 4k + `v0_pure_learned` @ 2k): [2026-12-13_1120_antigravity_presto-v65-dual-geom-latent-and-scale](2026-12-13_1120_antigravity_presto-v65-dual-geom-latent-and-scale/README.md)
-  - V7 Zero-Sidecar Holistic Gradient Flow + Wave 10 (Live): [2026-12-13_2050_antigravity_presto-v7-zero-sidecar-holistic-wave10](2026-12-13_2050_antigravity_presto-v7-zero-sidecar-holistic-wave10/README.md)
-- **Git commit:** `b2616019` (`feat/v6-unified-causal-presto`)
-- **Dataset & curation contract:** Held-out `TEST` strictly sealed (`test_accessed = False` across all runs & shards). `v1`–`v5` controlled under `pool_cap_mode=uniform_450k` (`450k` Cls I elut, `350k` Cls II elut, `134k/71k` Cls I bind, `63k/462k` Cls II bind, `20,728` clean stability with `1,941` unit-suspect `1014192/1014194` rows strictly rank-only, `125k/65k` CD8+/CD4+ T-cell, `120k` bulk proteomics, `200k` APC KO contrasts, `8.1k–24.4k` Q1 direct cleavage/TAP); 100% 4-domain MHC stalks; `use_thymic_tolerance = False`; zero `mhc_class` labels anywhere in the model. Wave 10 (`hitlist 2.127.0`) adds `923,656` leak-free specialized rows (`777.9k` continuous yeast display, `60.9k` full Q1 incl. `soh2024_digestion` & `maben_2021_erap1_kinetics`, `21.2k` synthetic `proteometools_ms1`, `43.0k` `HLA-E` × `NKG2A_CD94`/`NKG2C_CD94`, `20.7k` quantitative abundance incl. `bergseng_2015_dq`/`pollock_2021`/`wu_2019`).
-- **Held-out Validation Summary (`test_accessed = False`, EMA, % of Best External SoTA):**
-
-| Run / Variant (`#params`) | Step (GPU) | `1:99 I` (`Phys / MS`) | `1:999 I` (`Phys`) | `1:99 II` (`Phys / MS`) | `1:999 II` | `IC50 I` / `IC50 II` | `Clean HL74` | `CD8+` (`all / act`) | `Chicken II` (`0` ovlp) | Gates (`1/2/4`) |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| `v1_minimal_latent` (`5.60M`) | 3k (`L4`) | `0.382 / 0.411` (`74.0%`) | `0.104` (`44.7%`) | `0.242 / 0.258` (`55.8%`) | `0.058` | `0.607 / 0.377` | `0.071` | `0.634` (`97.4%`) | `0.836` | `PASS/PASS/PASS` |
-| `v2_imgt_latent` (`5.65M`) | 3k (`L4`) | `0.408 / 0.408` (`79.1%`) | `0.133` (`57.2%`) | `0.217 / 0.217` (`50.0%`) | `0.075` | `0.621 / 0.381` | `0.096` | `0.636` (`97.8%`) | `0.744` | `PASS/FAIL/PASS` |
-| `v3_pocket_latent` (`5.84M`) | 3k (`G4`) | `0.474 / 0.470` (`91.9%`) | `0.219` (`94.5%`) | `0.200 / 0.242` (`46.2%`) | `0.058` | `0.664 / 0.422` | `0.151` | `0.638` (`98.0%`) | `0.807` | `PASS/FAIL/PASS` |
-| **`v4_dual_proc_latent`** (`5.87M`) | **3k (`G4→A100`)** | `0.469 / 0.482` (`90.8%`) | **`0.2382`** (**`102.6%`**) | `0.308 / 0.308` (`71.2%`) | `0.108` | `0.677 / 0.420` | `0.185` | **`0.655`** (**`100.6%`**) | `0.785` | **`PASS/PASS/PASS`** |
-| `v5_biophys_fixed` (`5.81M`) | 3k (`G4`) | `0.476 / 0.475` (`92.3%`) | `0.209` (`90.2%`) | `0.192 / 0.208` (`44.2%`) | `0.058` | `0.660 / 0.391` | **`0.264`** (`I-flu 0.628`) | `0.525` (`80.7%`) | `0.711` | `PASS/PASS/PASS` |
-| **`v4_dual_geom_latent` `L_15M`** (`16.04M`, full) | **4k (`A100-40GB`)** | **`0.496 / 0.496`** (**`96.0%`**) | **`0.2349`** (**`101.2%`**) | **`0.325 / 0.350`** (`75.0%`) | **`0.1583`** (`65.5%`) | **`0.690 / 0.474`** | `0.174` | `0.649 / 0.701` (`CD4 MM 0.700`) | **`0.8763`** (`PPV 0.430`) | **`PASS/PASS/PASS`** |
-
-- **Winner & Next Step:** `v4_dual_proc_latent` won the 5-version sweep and `v4_dual_geom_latent` (`L_15M` @ 4k) pushed zero-overlap `Chicken II` to `0.8763`, `MEROPS CatS` to `0.9057`, and `1:999 I Pure-Physics` to `101.2%` MHCf / `102.7%` NMP with all 3 Codex Gates `PASS`. Launched **`v7_holistic_learned` + Wave 10** (`M` on Colab `L4` and `L` full-corpus on Colab `G4`) eliminating all sidecars (`imgt_groove`, `groove_geometry`, `peptide_biophys_25`, `HumanThymicIndex`) and unblocking all 5 severed gradient firewalls.
-
 ## 2026-10-16 — Molecular MHC species and independent source-role audit
 
 - **Agent/model:** Codex / GPT-6; [experiment and reproduction](2026-10-16_1440_codex_molecular-species-lineage/README.md).
@@ -3234,6 +3187,29 @@ Codex / GPT-6 rebuilt the local audited elution source with four matched control
 - **Artifacts:** `modal_runs/2026-12-12_presto-v6_colab_A100_v3_M/{V6_v3_audited__M_5.3M__s42__db64cc60/,gates_audit_step6k/{gates_report.json,predictions_val.parquet}}`, `presto-checkpoints:/2026-12-12_presto-v6-unified-causal-dag/{V6_v3_audited__M_5.3M__s42__db64cc60,V6_v4_codex_wave9b__M_5.3M__s42__db64cc60}/`, `figures/presto_v6_scaling/01..05_*.png`.
 
 
+## 2026-12-13 — Presto V6 5-Version Causal Latent Spectrum (`v1`–`v5`), V6.5 (`L_15M` @ 4k / `v0_pure_learned`), and V7 Zero-Sidecar Holistic Wave 10 Launch
+
+- **Agent/model:** Antigravity / Claude
+- **Directories:**
+  - 5-Version Spectrum (Complete 5/5): [2026-12-13_0105_antigravity_presto-v6-5version-causal-latent-spectrum](2026-12-13_0105_antigravity_presto-v6-5version-causal-latent-spectrum/README.md)
+  - V6.5 Synthesis & Scale (`L_15M` @ 4k + `v0_pure_learned` @ 2k): [2026-12-13_1120_antigravity_presto-v65-dual-geom-latent-and-scale](2026-12-13_1120_antigravity_presto-v65-dual-geom-latent-and-scale/README.md)
+  - V7 Zero-Sidecar Holistic Gradient Flow + Wave 10 (Superseded by V8): [2026-12-13_2050_antigravity_presto-v7-zero-sidecar-holistic-wave10](2026-12-13_2050_antigravity_presto-v7-zero-sidecar-holistic-wave10/README.md)
+- **Git commit:** `b2616019` (`feat/v6-unified-causal-presto`)
+- **Dataset & curation contract:** Held-out `TEST` strictly sealed (`test_accessed = False` across all runs & shards). `v1`–`v5` controlled under `pool_cap_mode=uniform_450k` (`450k` Cls I elut, `350k` Cls II elut, `134k/71k` Cls I bind, `63k/462k` Cls II bind, `20,728` clean stability with `1,941` unit-suspect `1014192/1014194` rows strictly rank-only, `125k/65k` CD8+/CD4+ T-cell, `120k` bulk proteomics, `200k` APC KO contrasts, `8.1k–24.4k` Q1 direct cleavage/TAP); 100% 4-domain MHC stalks; `use_thymic_tolerance = False`; zero `mhc_class` labels anywhere in the model. Wave 10 (`hitlist 2.127.0`) adds `923,656` leak-free specialized rows (`777.9k` continuous yeast display, `60.9k` full Q1 incl. `soh2024_digestion` & `maben_2021_erap1_kinetics`, `21.2k` synthetic `proteometools_ms1`, `43.0k` `HLA-E` × `NKG2A_CD94`/`NKG2C_CD94`, `20.7k` quantitative abundance incl. `bergseng_2015_dq`/`pollock_2021`/`wu_2019`).
+- **Held-out Validation Summary (`test_accessed = False`, EMA; note pre-Dec-14 table `%` uses NetMHCpan 4.2 `0.5162` & MHCflurry `0.6508` — normalized to `BigMHC_EL 0.5550` / `BigMHC_IM 0.7013` in [docs/experiment_lineage.md](../docs/experiment_lineage.md)):**
+
+| Run / Variant (`#params`) | Step (GPU) | `1:99 I` (`Phys / MS`) | `1:999 I` (`Phys`) | `1:99 II` (`Phys / MS`) | `1:999 II` | `IC50 I` / `IC50 II` | `Clean HL74` | `CD8+` (`all / act`) | `Chicken II` (`0` ovlp) | Gates (`1/2/4`) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `v1_minimal_latent` (`5.60M`) | 3k (`L4`) | `0.382 / 0.411` (`74.0%`) | `0.104` (`44.7%`) | `0.242 / 0.258` (`55.8%`) | `0.058` | `0.607 / 0.377` | `0.071` | `0.634` (`97.4%`) | `0.836` | `PASS/PASS/PASS` |
+| `v2_imgt_latent` (`5.65M`) | 3k (`L4`) | `0.408 / 0.408` (`79.1%`) | `0.133` (`57.2%`) | `0.217 / 0.217` (`50.0%`) | `0.075` | `0.621 / 0.381` | `0.096` | `0.636` (`97.8%`) | `0.744` | `PASS/FAIL/PASS` |
+| `v3_pocket_latent` (`5.84M`) | 3k (`G4`) | `0.474 / 0.470` (`91.9%`) | `0.219` (`94.5%`) | `0.200 / 0.242` (`46.2%`) | `0.058` | `0.664 / 0.422` | `0.151` | `0.638` (`98.0%`) | `0.807` | `PASS/FAIL/PASS` |
+| **`v4_dual_proc_latent`** (`5.87M`) | **3k (`G4→A100`)** | `0.469 / 0.482` (`90.8%`) | **`0.2382`** (**`102.6%`**) | `0.308 / 0.308` (`71.2%`) | `0.108` | `0.677 / 0.420` | `0.185` | **`0.655`** (**`100.6%`**) | `0.785` | **`PASS/PASS/PASS`** |
+| `v5_biophys_fixed` (`5.81M`) | 3k (`G4`) | `0.476 / 0.475` (`92.3%`) | `0.209` (`90.2%`) | `0.192 / 0.208` (`44.2%`) | `0.058` | `0.660 / 0.391` | **`0.264`** (`I-flu 0.628`) | `0.525` (`80.7%`) | `0.711` | `PASS/PASS/PASS` |
+| **`v4_dual_geom_latent` `L_15M`** (`16.04M`, full) | **4k (`A100-40GB`)** | **`0.496 / 0.496`** (**`96.0%`**) | **`0.2349`** (**`101.2%`**) | **`0.325 / 0.350`** (`75.0%`) | **`0.1583`** (`65.5%`) | **`0.690 / 0.474`** | `0.174` | `0.649 / 0.701` (`CD4 MM 0.700`) | **`0.8763`** (`PPV 0.430`) | **`PASS/PASS/PASS`** |
+
+- **Winner & Next Step:** `v4_dual_proc_latent` won the 5-version sweep and `v4_dual_geom_latent` (`L_15M` @ 4k) pushed zero-overlap `Chicken II` to `0.8763`, `MEROPS CatS` to `0.9057`, and `1:999 I Pure-Physics` to `101.2%` MHCf / `102.7%` NMP with all 3 Codex Gates `PASS`. Launched **`v7_holistic_learned` + Wave 10** (`M` on Colab `L4` and `L` full-corpus on Colab `G4`) eliminating all sidecars (`imgt_groove`, `groove_geometry`, `peptide_biophys_25`, `HumanThymicIndex`) and unblocking all 5 severed gradient firewalls (superseded by clean-slate `PrestoV8` on Dec 14).
+
+
 ## 2026-12-14 — Presto V8 Zero-Sidecar Sequence-Grounded Causal DAG & Controlled 4-Way `InteractionNode` Benchmark (`2026-12-14_1740_antigravity_presto-v8-interaction-node-benchmark`)
 
 - **Experiment ID:** `2026-12-14_1740_antigravity_presto-v8-interaction-node-benchmark`
@@ -3284,7 +3260,7 @@ Codex / GPT-6 rebuilt the local audited elution source with four matched control
     - Class II `1:99` / `1:999`: `NetMHCIIpan 4.3 EL = 0.4333 / 0.2417` >> `BA = 0.2500 / 0.0938`. Presto `V6 M 1:99 = 0.4167` (`96.2%`), legacy `1:999 = 0.2417` (**`100.0%`**), `Rank-Matched II = 0.6703` (**`106.5%`** vs `CapHLA_EL = 0.6292`).
   - **Q1 Direct Processing & Cleavage (AUROC):** Presto `V6.5 L_15M` (4k, scratch) ALREADY beats all external specialists on `invitroSPI c20S` (`0.6304`, **`102.2%`** vs `MHCflurry Proc 0.6170`, `Pepsickle 0.6000`, `NetCleave_I 0.5933`), `invitroSPI i20S` (`0.7299`, **`109.4%`** vs `0.6669`), `MEROPS Cathepsin S` (`0.9057`, **`126.7%`** vs `ITCellCleavage 0.7147`, `NetCleave_II 0.5852`), and `MEROPS Cathepsin L` (`0.8195`, **`133.8%`** vs `0.6123`), while trailing only `DeepTAP` 5-fold specialist (`0.8502` vs `0.9343`, `91.0%`). New Wave 10 `soh2024_digestion c20S` (`n=3,000`): `MHCflurry Proc = 0.7135` vs `Pepsickle = 0.5102` (training in V8 now).
   - **T-Cell Immunogenicity (AUROC):** `CD8+` (`n=6,005`): `BigMHC_IM = 0.7013` (`0.6886` within-study) >> `MHCflurry Pres = 0.6518` > `NetMHCpan 4.2 EL = 0.6502` > `NetMHCstabpan 1.0 = 0.6202` (`0.6481` within-study); Presto `V6.5 L = 0.6485` (`92.5%` vs BigMHC_IM / `99.5%` vs MHCflurry). `CD4+` (`n=1,432`): `NetMHCIIpan 4.3 EL = 0.6524` (`BA` within-study `0.6502`); Presto `V6 M = 0.6195` (`95.0%`).
-- **Takeaway & Next Steps:** One unified Presto model already beats external specialists on `IC50 I` (`104.1%`), Class I `1:999` (`101.2–107.7%`), Class II `1:999` (`100.0%`), Class II Rank-Matched (`106.5%`), and 4/5 direct Q1 cleavage assays (`102.2%–133.8%`). The 4 remaining sub-100% targets (`IC50 II` `0.778`, `Clean HL74` `0.410`, Class I `1:99` `BigMHC_EL 0.555`, and `CD8+` `BigMHC_IM 0.701`) are directly targeted by the live detached Modal `H100!` `Presto V8` runs (`v8_add_proj` & `v8_hadamard_proj`) and subsequent `L_15M` / `XL_32M` scaling.
+- **Takeaway & Closure:** One unified Presto model already beats external specialists on `IC50 I` (`104.1%`), Class I `1:999` (`101.2–107.7%`), Class II `1:999` (`100.0%`), Class II Rank-Matched (`106.5%`), and 4/5 direct Q1 cleavage assays (`102.2%–133.8%`). The 4 remaining sub-100% targets (`IC50 II` `0.778`, `Clean HL74` `0.410`, Class I `1:99` `BigMHC_EL 0.555`, and `CD8+` `BigMHC_IM 0.701`) became our canonical `sota_scoreboard.py` denominators. The initial `V8.0`/`V8.2` H100 runs (`2026-12-14_1625`) revealed low allele/peptide sensitivity ratio (`0.036`) in early cross-attention Q0 and were closed/superseded by **`V8.4 poly_grid`** (`20×` higher allele sensitivity) on Dec 15.
 
 
 ## 2026-12-15 — Presto V8.4 (`poly_grid`): Zero-IMGT Continuous 64-Slot Groove Grid, Unsaturated Boltzmann Presentation Anchor & Local Falsification vs `PrestoV6` (`2026-12-15_1615_antigravity_presto-v84-poly-grid-h100`)
@@ -3304,7 +3280,65 @@ Codex / GPT-6 rebuilt the local audited elution source with four matched control
   - `V8.4 poly_grid` (clean, `1.89M`): `3,586 ms/st` (`17%` faster than `REF_v6_pocket`), `elut = 0.686` (vs `0.840`), Part B `1:99` Class I `Pres = 0.038` (`6.8%` vs `0.0%`), within-detector `IC50 I radio = 0.252` (`32.3%` vs `25.0%`), **`Clean HL74 = 0.377` (`92.0%` BigMHC_EL / `130.0%` NetMHCstabpan 1.0 vs `95.7%`!)**, `IC50 II = 0.180` (`23.1%`).
   - `V8.4 poly_grid` (+ groove terminal gate + `3..13` core conv, `1.93M`): boosted `IC50 II` to `0.241` (`31.0%`, `+7.9pp`) and Part B `1:99` Class II to `0.017` (`3.9%` vs `0.0%` for `REF_v6_pocket`), while showing the extra `3..13` conv bank slowed speed `+15%` and blurred Class I — motivating our final streamlined `poly_grid` + `groove_term_gate_mlp` with minimal `(3, 5, 7)` convs.
   - `REF_v6_pocket` (58-slot IMGT + 9-mer register, `1.19M`): `4,315 ms/st`, `elut = 0.840`, Part B `1:99` I/II `0.000 / 0.000`, `IC50 I radio = 0.195` (`25.0%`), `IC50 II = 0.343` (`44.1%`), `Clean HL74 = 0.278` (`67.8% / 95.7%`).
-- **Winner & Launch Decision:** Streamlined `V8.4 poly_grid` (`v8_poly_grid__add_proj`, `split_linear`, `build_v8_param_groups`) passed all 25 unit tests, `ruff`, and `ty check --error-on-warning` and was promoted to detached full-scale Modal `H100!` (`M_5.3M` 4k + `L_15M` 6k).
+- **Winner & Launch Decision:** Streamlined `V8.4 poly_grid` (`v8_poly_grid__add_proj`, `split_linear`, `build_v8_param_groups`) passed all 25 unit tests, `ruff`, and `ty check --error-on-warning` and was promoted to detached full-scale Modal `H100!` (`M_5.3M` 4k + `L_15M` 6k), then superseded later on Dec 15 by `V8.5 poly_grid_geom_attn`.
+
+
+## 2026-12-15 — Presto V8.4/V8.5 Class II Core-Finding & Groove-Parameterized Contiguous Attention (`H100!` 9-Arm Controlled Ablation + Full-Scale V8.5b Launch)
+
+- **Agent/model:** Antigravity
+- **Directories:**
+  - 7-Arm Class II Core-Speedup Ablation (Complete 7/7): [2026-12-15_1735_antigravity_v84-class2-core-speedup-h100](2026-12-15_1735_antigravity_v84-class2-core-speedup-h100/README.md) (`ap-1D2KBbzRNBTwi4hUd55pqa`, commit `8a8d030e`)
+  - V8.5 Groove-Parameterized Contiguous Core + Bulge + PFR Attention (Complete 2/2): [2026-12-15_1925_antigravity_v85-groove-geom-attn-h100](2026-12-15_1925_antigravity_v85-groove-geom-attn-h100/README.md) (`ap-iYFawas3gzWgbj58PhQfUC`, commit `974dc620`)
+  - Full-Scale V8.5b `M_5.3M` Wave 10 Launch (Superseded by V8.5c Protected-Core): [2026-12-15_2005_antigravity_presto-v85-geom-attn-wave10-h100](2026-12-15_2005_antigravity_presto-v85-geom-attn-wave10-h100/README.md) (`ap-OzZBCTpwuesu6uPHHtq52Y`, commit `fd83ccd9`)
+- **Requested / Observed Hardware:** `H100!` (`NVIDIA H100 80GB HBM3`, `79.19 GB VRAM`).
+- **Dataset & Curation Contract:** Canonical `TEST` strictly sealed (`test_accessed = False`); `use_thymic_tolerance = False`; zero IMGT tables, zero hardcoded 9-mer slicers, zero `mhc_class` labels in Q0. Matched 500-step ablation corpus (`seed=42`, `d=192, L=3`, `lr=3.5e-4`, `warmup=50`): `60k` Cls I MS + `200k` contiguous Cls II MS (`53,419` `11–14mers`, `10,109` nested-set masks, `4,589` nested sister pairs) + `151` embargo-clean X-ray PDB Class II crystals + `40k/60k` Cls I/II affinity + clean stability (`1014192/1014194` quarantined) + OTF 1:5 matched proteome decoys + pure-Q0 `allele_swap` (`w=0.12`).
+- **Held-Out Validation Summary (Step 500, `% of Best External Specialist SoTA`):**
+
+| Arm (`d=192, L=3`, 500 steps, `H100!`) | Params | `s/st` | `asII` ↓ | `IC50 II` (`% NMPII BA`) | **`1:99 II`** (`% NMPII EL`) | `IC50 I` (`canon` / `rad %`) | `1:99 I` (`% BigMHC`) | `HL74` (`% NMPstab`) | `loss_elut` ↓ |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `A_poly_grid_base` | `5.43M` | `2.75` | `1.016` | `35.2%` | `9.6%` | `0.419` / `54.4%` | `60.1%` | `51.5%` | `0.597` |
+| `B_equiv_reg_conv` | `5.85M` | `2.63` | `0.685` | `41.4%` | `13.5%` | `0.366` / `56.1%` | `58.7%` | `68.0%` | `0.502` |
+| `C_equiv_short_curr` | `5.85M` | `2.59` | **`0.599`** | `38.6%` | `11.5%` | `0.483` / `58.4%` | `59.2%` | **`104.5%`** | `0.515` |
+| `D_equiv_nested_sets` *(symm collapse)* | `5.85M` | `2.69` | `1.533` | `25.2%` | `15.4%` | `0.023` / `39.3%` | `22.6%` | `48.1%` | `0.583` |
+| `E_equiv_pdb_crystals` | `5.85M` | `2.72` | `0.627` | `43.1%` | `9.6%` | **`0.525` / `61.0%`** | `35.8%` | `82.1%` | **`0.383`** |
+| `F_all_three_combined` *(symm collapse)* | `5.85M` | `2.82` | `1.375` | `40.0%` | `11.5%` | `0.433` / `55.8%` | `48.7%` | `41.1%` | `0.502` |
+| **`G_geom_attn_base` (V8.5 pure data!)** | `6.33M` | **`2.50`** | `0.930` | **`43.6%`** | **`25.0%`** | `0.339` / `55.1%` | `31.5%` | `73.4%` | `0.568` |
+| `H_geom_attn_bootstrap` *(pre-stopgrad)* | `6.33M` | `2.83` | `1.527` | `27.2%` | `13.5%` | `0.120` / `32.5%` | `27.7%` | `67.1%` | `0.512` |
+| `REF_v6_pocket` *(IMGT+9mer ref)* | `3.07M` | `1.19` | `0.801` | `50.3%` | `26.9%` | `0.596` / `66.0%` | `66.7%` | `35.8%` | `0.472` |
+
+- **Winner & Takeaway:** **`G_geom_attn_base` (`poly_grid_geom_attn`)** — with zero IMGT tables, zero hardcoded 9-mer slicing, and zero external curriculum — more than doubled Class II 1:99 PPV (`9.6% → 25.0%`, closing 90% of the gap to hardcoded IMGT 9-mer `REF_v6_pocket` at `26.9%`), set `#1 IC50 II` (`43.6%`) across all V8 arms, ran fastest (`2.50 s/step`), beat `REF_v6_pocket` by `>2×` on `Clean HL74` (`73.4%` vs `35.8%`), and discovered zero-overlap Class I (`0.442–0.585`) vs. Class II (`0.387–0.415`) C-terminal openness purely from MHC sequences. Symmetric `nested_consistency` caused Siamese collapse (`D`, `F`, `H`) and was fixed via asymmetric stop-grad (`ad11ddea`). Promoted **`V8.5b`** (`poly_grid_geom_attn` + localized 64-slot `g_grid` geometry + contiguous `h_span_mean` residual skip + `C` short-Class-II warmup + `E` 151 PDB crystal boundaries + native Gate 4 mechanistic audit) to `V8.5c` Protected-Core FAMO.
+
+
+## 2026-12-15 — Presto V8.5c Protected-Core FAMO (`2026-12-15_2230_antigravity_presto-v85c-protected-core-h100`, Closed)
+
+- **Experiment ID:** `2026-12-15_2230_antigravity_presto-v85c-protected-core-h100` ([README.md](./2026-12-15_2230_antigravity_presto-v85c-protected-core-h100/README.md))
+- **Date:** 2026-12-15 (Colab T4 run closed 2026-12-16 after ~8h VM reclamation past Step 600)
+- **Agent / Model:** Antigravity (Gemini)
+- **Git Commit:** `19329e89` (branch `feat/v6-unified-causal-presto`)
+- **Test Split Policy:** **Canonical `TEST` strictly sealed (`test_accessed = False`).** `use_thymic_tolerance = False`.
+- **Requested / Observed Hardware:** Designed for Modal `H100!` (`bs=512`, `full_corpus`); executed on Google Colab High-RAM `Tesla T4` (`14.56 GB` VRAM, `51.0 GB` RAM, `fp32`, `bs=256`, `uniform_450k`, `~45 s/step`) while Modal spend limit was hit (`V85c_protected_core_M_s42__M_5.3M__s42__a2495dc7`, `11.88M` params).
+- **Held-Out Validation Breakthrough (Step 500, `test_accessed = False`):**
+  - **All-Time Stability Record (`Clean HL74 = 0.4174` = `143.8%` NetMHCstabpan 1.0 / `101.8%` BigMHC_EL!):** `I__radioactivity__clean` (`n=35`) Spearman=`+0.5286` (Pearson=`+0.4946`, RMSE=`0.561`), `I__fluorescence__clean` (`n=39`) Spearman=`+0.3177`, quarantined `1014192/1014194` (`n=396`) Spearman=`+0.2014`.
+  - **First Native Sequence-Only Gate 4 Mechanistic Audit PASS:** `seqonly_class_invariance_max_diff = 0.0`, `dPres_I_B2M_KO = -3.91`, `dPres_II_B2M_KO = +0.36`, `dPres_I_TAP1_KO_canon = -3.87`, `dPres_I_TAP1_KO_teipp = -2.16` (`+1.71` TEIPP TAP-independence!), `dPres_I_IFNG = +1.31`, `dPres_II_HLADOA_KO = +0.32`, `q4_cys_double_dissociation = -0.6434`, `sol_vs_act rho = 0.115`.
+  - **Cross-Species Generalization (Step 500):** Zero-overlap `Chicken II AUROC = 0.7968`, `Cattle I = 0.8760` (`MS 0.9005`), `Pig I = 0.8280` (`MS 0.8740`).
+- **Diagnostic Bugs Caught & Fixed in V8.5d:** `lr=4.5e-4 × scalar_lr_mult=4.0` was too hot at `bs=256`, pushing `dissociation_constant` `type_prior_bias` up and driving Class II `w0` down to `3.93`. Fixed in `V8.5d` (`62b669f6`: `w0` bounded to `(5.0, 11.0)`, removed `type_prior_bias`/`groove_geom_mlp` from `4×` scalar group, tied default LR to `BATCH_SIZE`).
+- **Artifacts:** `presto-checkpoints:/2026-12-12_presto-v6-unified-causal-dag/V85c_protected_core_M_s42__M_5.3M__s42__a2495dc7/`, `modal_runs/2026-12-15_v85c_protected_core_M_bs512_s42_colab_T4/`.
+
+
+## 2026-12-16 — Presto V8.5d/e/f: 4-Way Q5 Coreceptor + Localized TCR, Wave 11 DIA/DDA Intensity, 10-Axis Low-Rank MS Covariates & Native `fp16` (`2026-12-16_1120_antigravity_presto-v85e-progressive-wave11-colab`, Closed / Superseded by V8.5g)
+
+- **Experiment ID:** `2026-12-16_1120_antigravity_presto-v85e-progressive-wave11-colab` ([README.md](./2026-12-16_1120_antigravity_presto-v85e-progressive-wave11-colab/README.md))
+- **Date:** 2026-12-16
+- **Agent / Model:** Antigravity (Gemini)
+- **Git Commits:** `62b669f6` (`V8.5d`) → `590a11c3` (`V8.5e`) → `4b61ee0c` → `8fc8edef` (`V8.5f`)
+- **Test Split Policy:** **Canonical `TEST` strictly sealed (`test_accessed = False`).** `use_thymic_tolerance = False`.
+- **Architecture & Data Infrastructure Landed:**
+  1. **Mental-Model Reorganization (`V8.5d`, `62b669f6`):** 4-way `Q5` `recog_interact(z_bind, z_mhc_4d, z_coreceptor, z_tcr)`, CDR-preserving `_LocalizedTCRAttention` (16+16 continuous slots, zero IMGT tables), simultaneous `predict_panel()` on `PrestoV8` and `PrestoV8Ensemble`, counterfactual `coreceptor_swap` (CD8↔CD4), and symmetric within-batch paired-TCR InfoNCE.
+  2. **Wave 11 Quantitative MS DIA/DDA & Upstream Hitlist Issues (`#1183`, `#1272`):** Audited `7.98M` rows of `hitlist 2.144.0` `quantitative_ms.parquet`; built embargo-clean Wave 11 shards (`183.9k` run-grouped DIA/DDA intensity obs, `21.8k` MHC-free `RT`/`1/K0` physics obs, `21.3k` paired `pxd051490` DIA-vs-DDA observations) with v12 PMID backfill (`fragmentation_mode` `0→90.4k`, `alkylation_state` `0→64.6k`, `rescoring_method` `51.7k`).
+  3. **10-Axis Orthogonal Low-Rank MS Covariates (`models/ms_assay.py`, `V8.5f` `8fc8edef`):** Collapsed 18 redundant axes to 10 orthogonal physical/algorithmic axes (42 non-`"unknown"` values, `d_ms=32` low-rank zero-init embeddings with AdamW weight decay) + distinct `elution_quantity_{dia,dda,targeted}` and `ms_detectability_{dia,dda,targeted}` heads.
+  4. **Systems & Speed Fixes (`V8.5f`):** Rewrote `_load_pool()` for streaming row-group reads + `pa.default_memory_pool().release_unused()` (fits Standard-RAM 12.7 GB Colab T4 with zero OOM) and fixed `is_bf16_supported(including_emulation=False)` to unlock native T4 `fp16+GradScaler` (`2.2×` speedup in Stage 2: `2.85 s/step` vs `6.15 s/step`).
+- **Observed Step-500 VAL Telemetry (`V85f_progressive_diadda10lr_fp16_s42`, Colab Standard-RAM T4 `fp16`):** `rt_val = 0.8829`, `im_val = 0.7074`, `ms1 = 0.5919`, `paired_dia_vs_dda = 0.3414`, `IC50 I = +0.1351` (still in Stage 2 at Step 500; superseded and stopped after `V8.5g` proved `dedicated_ms_encoder` + `detach_q5_upstream` gave `+7.8pp` All-7 over shared-encoder `progressive_soft`).
+- **Artifacts:** `presto-checkpoints:/2026-12-16_wave11-dia-dda-intensity/`, `presto-checkpoints:/2026-12-12_presto-v6-unified-causal-dag/{V85e_progressive_wave11_s42__M_5.3M__s42__47628ac6,V85f_progressive_diadda10lr_fp16_s42__M_5.3M__s42__47628ac6}/`.
 
 
 ## 2026-12-16 — Presto V8.5g Controlled 4-Arm Causal Non-Interference & `% of Best External SoTA` Ablation (`2026-12-16_1625_antigravity_presto-v85g-causal-noninterference-ablation`)
@@ -3333,4 +3367,33 @@ Codex / GPT-6 rebuilt the local audited elution source with four matched control
   - Causality detail (`progressive_causal_guarded` `6/10`): Passed `seqonly_class_invariance` (`0.0`), `ko_cls1_b2m_collapse` (`-2.66`), `ko_cls1_tap1_drop` (`-2.61`), `cytokine_ifng_cls1_lift` (`+0.80`), `groove_cls2_open_pfr_gt_cls1` (sharpest separation: `cls1_pfr=3.09` vs `cls2_pfr=10.20`, `+7.11`), and `tcell_assay_non_collapse` (`rho=0.442`, `max_diff=0.315`); ONLY arm with positive TEIPP TAP-independence (`+0.121` vs `-0.100..-0.263`); missed `q4_cys_alkylation_dissoc` marginally (`-0.012` vs `-0.05` rule due to fresh `ms_backbone` + `0.2×` LR in S3–S5); all 4 arms needed >300 steps at `bs=96` to separate Class II `B2M_KO`/`HLADOA_KO` from Class I `B2M_KO`.
 - **Winner & Takeaway:** **`progressive_causal_guarded` (`dedicated_ms_encoder=True`, `detach_q5_upstream=True`, `ewc=0.0`)** won decisively on **`All-7 Avg = 40.5%`** (`+5.1pp` vs `joint_control`, `+7.8pp` vs `progressive_soft`) in `22.6%` less wall time than `joint_control`, with strictly monotonic `All-7` (`33.1% → 36.1% → 37.9% → 40.5%`), monotonic `IC50 I/II`, `HL74 = 55.7%`, and `CD8+ = 74.8%`. Mechanistically, `dedicated_ms_encoder=True` completely eliminated Stage-1 MS→MHC corruption (`IC50 I` at Step 45: `+1.7%` vs `-33.9%` on shared-encoder `progressive_soft`), and `detach_q5_upstream=True` rescued Stages 4–5 `HL74` (`17.1% → 55.7%`), `IC50 II` (`-0.5% → 18.0%`), and `CD8+` (`66.8% → 74.8%`). Early Stage-2 Fisher EWC (`progressive_causal_ewc = 34.4%`) hurt by anchoring an under-converged Step-120 `Q0` (`HL74 = -39.2% → 7.3%`). **Promotion decision:** Lock `dedicated_ms_encoder=True` + `detach_q5_upstream=True` (`ewc=0.0`) as canonical defaults for full-scale `3,000+` step GPU runs, comparing compact-warmup progressive (`5% S1 + 10% S2 → 85% S3–S5`) vs `joint + causal guards` so elution gets `85–100%` of training steps without MS↔MHC or T-cell→Q0/Q3 interference.
 - **Artifacts:** `experiments/2026-12-16_1625_antigravity_presto-v85g-causal-noninterference-ablation/{README.md,summary.json,reproduce/{launch.sh,launch.json,source/runplz_v85g_causal_ablation.py}}`, `modal_runs/2026-12-16_v85g_causal_ablation_s42_colab_T4/runplz-presto-v85g-causal-noninterference-ablation-20261216-184019.log`, `presto-checkpoints:/2026-12-16_v85g-causal-noninterference-ablation/summary.json`.
+
+
+## 2026-12-17 — Presto V8.5h Full-Scale 3,000-Step Causal-Guarded Comparison (`joint_causal` Live on L4 vs `compact_prog` Terminated on T4) & Cheng–Prusoff `I_fluor`/`I_radio` Forensic Audit (`2026-12-16_2215_antigravity_presto-v85h-causal-guarded-3k-colab`)
+
+- **Experiment ID:** `2026-12-16_2215_antigravity_presto-v85h-causal-guarded-3k-colab` ([README.md](./2026-12-16_2215_antigravity_presto-v85h-causal-guarded-3k-colab/README.md))
+- **Date:** 2026-12-16 / 2026-12-17 (Arm 2 `joint_causal` **LIVE** past Step 1,400/3,000 on Colab L4; Arm 1 `compact_prog` **STOPPED** at Step 1,500 after confirming symmetry collapse)
+- **Agent / Model:** Antigravity (Gemini)
+- **Git Commit:** `91e97b22` (branch `feat/v6-unified-causal-presto`)
+- **Test Split Policy:** **Canonical `TEST` strictly sealed (`test_accessed = False`).** `use_thymic_tolerance = False`.
+- **Reproducibility Bundle:** `experiments/2026-12-16_2215_antigravity_presto-v85h-causal-guarded-3k-colab/{README.md,reproduce/{launch.sh,launch.json,source/runplz_presto_v6.py}}`
+- **Hardware & Training Contract:** `PrestoV8(poly_grid_geom_attn/add_proj/split_linear)`, `M_5.3M` (`13,547,004` params with dedicated 2-layer `ms_backbone`, zero sidecars), `full_corpus` + Wave 10 + 10-axis low-rank Wave 11 DIA/DDA, `bs=256`, `lr=3.5e-4`, `warmup=200`, `steps=3,000`, `seed=42`, Protected-Core FAMO, `dedicated_ms_encoder=True`, `detach_q5_upstream=True`, `stage_anchor_weight=0.0`, `ms_dedicated` `0.5×` LR scale in S2–S5:
+  - **Arm 2 (`V85h_joint_causal_s42__M_5.3M__s42__1c102801`):** Colab `NVIDIA L4` (`22.03 GB` VRAM, `53.0 GB` RAM, **`AMP=bf16`**, `~12.7 s/step`, AIMD `micro_cap=1472`, `13–15 GB` VRAM).
+  - **Arm 1 (`V85h_compact_prog_causal_s42__M_5.3M__s42__02a304c8`):** Colab High-RAM `Tesla T4` (`14.56 GB` VRAM, `51.0 GB` RAM, **`AMP=fp16+GradScaler`**, `stage_fracs=(0.05, 0.10, 0.55, 0.15, 0.15)`).
+- **Mid-Run Held-Out Validation Results (`% of Best External Specialist SoTA`, `test_accessed = False`):**
+
+| Arm (GPU / AMP) | Step | `1:99 I` | `1:99 II` (`Pres / MS`) | `IC50 I` (`I_rad / I_flu` Sp) | `IC50 II` | `HL74` | `CD8+` | `CD4+` | `RT` / `IM` / `DIA-DDA` / `MS1` | **Causality** | Status |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---|
+| **`V85h_joint_causal`** (`L4 bf16`) | 500 | `29.2%` (`0.162`) | `17.3%` / `28.8%` | `15.4%` (`0.347 / 0.315`) | **`34.5%`** | **`103.0%`** (`0.299`) | **`77.4%`** | **`80.5%`** | `0.921 / 0.644 / 0.328 / 0.333` | **`10/10`** | Live |
+| **`V85h_joint_causal`** (`L4 bf16`) | **1,000** | **`40.0%`** (`0.222`) | `17.3%` / **`34.6%`** | **`38.3%`** (`0.451 / 0.414`) | `32.1%` | `73.3%` (`0.213`) | `73.6%` | `76.8%` | **`0.937 / 0.707 / 0.353 / 0.441`** | **`10/10`** | **Live (@ 1,400+)** |
+| `V85h_compact_prog` (`T4 fp16`) | 500 | `0.0%` | `3.9%` / `1.9%` | `34.5%` (`-0.123 / -0.147`) | `13.3%` | `46.4%` | `65.1%` | `75.2%` | `0.898 / 0.715 / 0.324 / 0.536` | `7/10` | Collapsed |
+| `V85h_compact_prog` (`T4 fp16`) | 1,000 | `3.9%` | `1.9%` / `15.4%` | `25.6%` (`-0.025 / +0.094`) | `10.5%` | `28.1%` | `60.6%` | `80.3%` | `0.927 / 0.724 / 0.350 / 0.334` | `9/10` | Collapsed |
+| `V85h_compact_prog` (`T4 fp16`) | 1,500 | `12.3%` | `7.7%` / `17.3%` | `15.0%` (`-0.028 / -0.082`) | `-21.9%` | `21.7%` | `59.5%` | `76.7%` | `0.933 / 0.713 / 0.352 / 0.476` | `9/10` | **Terminated** |
+
+- **Key Scientific & Engineering Findings:**
+  1. **First-Ever `10/10` Biological Causality Scorecard** on `V85h_joint_causal` at BOTH Step 500 and Step 1,000 (zero IMGT tables, zero hardcoded KO gates, zero `mhc_class` inputs) alongside `HL74 = 103.0%` @ Step 500, `RT = 0.937`, `IM = 0.707`, `DIA-DDA = 0.353`.
+  2. **Multi-Stage `SequenceEncoder` Progressive Training Dropped:** On `M_5.3M`, updating the shared `SequenceEncoder` on short MHC-free Q1 peptides in Stage 1 while spending `150/200` LR warmup steps (plus T4 `fp16` underflow) trapped `poly_grid_geom_attn` in a symmetry-collapsed saddle (`HLA-A*02:01` and `HLA-B*07:02` had identical `(0.36, 0.07, 6.95)` geometry and `asI=1.50` flat from Step 200 to 1,500!). **Decision:** Keep the **architectural** causal guards (`dedicated_ms_encoder=True` + `detach_q5_upstream=True`), drop multi-stage progressive training, and let `V85h_joint_causal` finish 3,000 steps on L4.
+  3. **Forensic Resolution of the `I_radio` vs `I_fluor` IC50 Offset (`n=498` matched pairs in `TRAIN_CLS1`):** Confirmed a **real biophysical Cheng–Prusoff calibration shift** of **`+1.221 log10(nM)` mean (`+1.076` median, IQR `[+0.706, +1.575]`, ~12–16×)** between competitive fluorescence and competitive radioactivity IC50 on exact identical `(peptide, allele)` pairs — compounded by severe canonical VAL skew (`I_radio n=141`: `100%` `<=500 nM`, mean `0.94`; `I_fluor n=28`: 1 allele, `7.1%` `<=500 nM`, mean `3.91`). Action: always report disaggregated `I_radio`/`I_fluor` alongside pooled `IC50 I`, and relax `detector` `mod_bound` from `±0.5` to `±1.0` so the assay head can absorb the real `1.22` Cheng–Prusoff shift cleanly.
+- **Artifacts:** `presto-checkpoints:/2026-12-12_presto-v6-unified-causal-dag/{V85h_joint_causal_s42__M_5.3M__s42__1c102801,V85h_compact_prog_causal_s42__M_5.3M__s42__02a304c8}/`, `modal_runs/2026-12-16_v85h_joint_causal_M_5.3M_s42_colab_L4/`.
+
 

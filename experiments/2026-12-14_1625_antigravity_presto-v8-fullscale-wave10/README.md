@@ -3,7 +3,7 @@
 - **Experiment ID:** `2026-12-14_1625_antigravity_presto-v8-fullscale-wave10`
 - **Date:** 2026-12-14
 - **Agent / Model:** Antigravity
-- **Status:** **RUNNING (Detached, Sleep-Proof on Modal `H100!`)**
+- **Status:** **CLOSED / SUPERSEDED by `V8.4 poly_grid` (`2026-12-15_1615_antigravity_presto-v84-poly-grid-h100`)** — early cross-attention Q0 showed `20×` lower within-class allele sensitivity than `poly_grid`.
 - **Test Split Policy:** **Canonical `TEST` strictly sealed (`test_accessed = False`).** `use_thymic_tolerance = False`.
 
 ## 1. Hardware & Reproducibility Contract

@@ -24,6 +24,7 @@ Presto trains on a harmonized multi-assay corpus curated through `hitlist`, `mhc
 
 ## Documentation & Reports
 
+- [Experiment lineage & normalized SoTA trajectory](experiment_lineage.md) *(visual Dec 2026 retrospective across Eras 1–5 + canonical `experiment_log.md` guide)*
 - [Current architecture, checkpoint decision and workflow](current_workflow.md)
 - [Shared model and observation contract](modular_model.md)
 - [Pinned corpus and protected presentation preparation](presentation_data.md)

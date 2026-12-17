@@ -7,6 +7,7 @@
 - **Upstream Hitlist Intensity Issue:** [`pirl-unc/hitlist#1183`](https://github.com/pirl-unc/hitlist/issues/1183)
 - **Plan Spec:** [2026-12-16_v85d_progressive_curriculum_plan.md](../agents/claude/plans/2026-12-16_v85d_progressive_curriculum_plan.md)
 - **Reproducibility Bundle:** `reproduce/launch.sh`, `reproduce/launch.json`, `reproduce/source/runplz_presto_v6.py`
+- **Status:** **CLOSED / SUPERSEDED by `V8.5g` (`2026-12-16_1625_antigravity_presto-v85g-causal-noninterference-ablation`) & `V8.5h` (`2026-12-16_2215_antigravity_presto-v85h-causal-guarded-3k-colab`)** — `V8.5f` validated streaming `_load_pool()`, 10-axis low-rank MS covariates, Wave 11 RT/IM/DIA-DDA (`Step 500: RT=0.883, IM=0.707, MS1=0.592, DIA-DDA=0.341`), and native `fp16+GradScaler` (`2.2×` Stage-2 speedup) before being superseded by causal-guarded `V8.5g/h`.
 - **Branch:** `feat/v6-unified-causal-presto`
 - **Test Split Policy:** `test_accessed = False` (sealed TEST remains untouched; all validation metrics are strictly held-out VAL).
 
