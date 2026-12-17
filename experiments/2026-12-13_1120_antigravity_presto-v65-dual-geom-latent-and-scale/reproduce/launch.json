@@ -1,0 +1,43 @@
+{
+  "experiment_id": "2026-12-13_1120_antigravity_presto-v65-dual-geom-latent-and-scale",
+  "agent": "antigravity",
+  "branch": "feat/v6-unified-causal-presto",
+  "arch_variant": "v4_dual_geom_latent",
+  "spec": "experiments/agents/claude/plans/2026-12-13_presto-v65-synthesis-and-scale.md",
+  "dataset_contract": {
+    "corpus": "hitlist 2.81 maxdata + konfixed_bind1/2 + bulk_proteomics_4enzyme_v1 + quantitative_apc_contrasts_v2 (hitlist 2.109) + mechanistic_processing_v1 + wave9c_q1_direct_cleavage_v2 (33,597 rows incl. 21,834 MEROPS cathepsin_s/l) + wave9b_cross_species_val_v2",
+    "test_accessed": false,
+    "stability_quarantine_1014192_194": true,
+    "use_thymic_tolerance": false
+  },
+  "conditions": {
+    "m_ctrl": {
+      "size_preset": "M_5.3M",
+      "pool_cap_mode": "uniform_450k",
+      "steps": 3000,
+      "batch_size": 256,
+      "lr": 0.00035,
+      "warmup_steps": 300,
+      "apc_batch_size": 64,
+      "apc_stratify_by_target": true,
+      "pocket_lr_mult": 1.25,
+      "pocket_weight_decay": 0.01,
+      "q1_parquet_name": "wave9c_q1_direct_cleavage_v2.parquet",
+      "allele_swap": {"weight": 0.06, "temperature": 0.5, "margin": 1.5}
+    },
+    "l_scale": {
+      "size_preset": "L_15M",
+      "pool_cap_mode": "auto",
+      "steps": 10000,
+      "batch_size": 256,
+      "lr": 0.0003,
+      "warmup_steps": 500,
+      "apc_batch_size": 64,
+      "apc_stratify_by_target": true,
+      "pocket_lr_mult": 1.25,
+      "pocket_weight_decay": 0.01,
+      "q1_parquet_name": "wave9c_q1_direct_cleavage_v2.parquet",
+      "allele_swap": {"weight": 0.06, "temperature": 0.5, "margin": 1.5}
+    }
+  }
+}

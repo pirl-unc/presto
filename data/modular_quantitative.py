@@ -6,6 +6,7 @@ import re
 
 
 QUANTITY_PARTS = {
+    "pmhc_quantity": ("pmhc", ("pmhc",)),
     "bulk_quantity": ("bulk", ("digest", "ms_response")),
     "elution_quantity": ("cellular", ("cellular", "ms_response")),
     "ms_quantity": ("detector", ("ms_response",)),

@@ -1,0 +1,2380 @@
+"""Physics-matched statistical supervision & training engine for ``PrestoV8``.
+
+Zero study-ID inputs and zero paper-specific nuisance parameters in the model!
+Instead, each observation is supervised strictly according to its physical measurement regime:
+
+  1. **Physically calibrated absolute units** (``ic50``, ``kd``, ``ec50``, ``kd_via_*``,
+     clean ``half_life``, ``koff``, ``kon``, ``tm``, ``td50``, ``cellular_quantity:*``,
+     calibrated KO ``log2_fc``):
+     - **NEVER mean-centered** (preserves all-binder cohort enrichment & global KO collapses!).
+     - Supervised via **Heteroscedastic Tobit / Censored NLL** combining model-predicted
+       ``(mu, log_var)``, exact Gaussian ``log_ndtr`` tail likelihoods for ``<`` / ``>`` bounds,
+       replicate-count precision weighting, and auxiliary within-allele + cross-allele rank.
+
+  2. **Arbitrary / uncalibrated study units** (yeast display ``pmhc_quantity:*``,
+     ``pmhc_quantity:nk_*``, uncalibrated ``elution_quantity:*``, ``proteometools_ms1``
+     intensity, unit-suspect ``1014192``/``1014194``):
+     - **Scale-invariant within-study correlation + pairwise rank** (invariant to any
+       ``a_s * y + b_s`` with ``a_s > 0`` — ZERO per-study scale/bias parameters in the model!).
+     - **Implied-LoD observed-vs-``below_lod`` margin loss** (for every study with both
+       observed and ``below_lod`` rows in the batch, enforces ``mu_obs > mu_lod + margin``
+       without guessing a numeric threshold!).
+
+  3. **Paired perturbation contrasts** (Shapiro CRISPR KOs, Olsson DM/DO, Kaur/TAPBPR, MAPP):
+     - Supervised via paired ``(mu_pert - mu_ctrl) / ln(2)`` with plex-centering ONLY on
+       TIC-normalized ``lfq_relative`` / ``mapp_proteasome_relative`` (never calibrated KOs!),
+       flowing **100% un-detached gradients** into ``z_bind``, ``z_proc_ctx``, and ``z_pres``.
+
+Preserves exact Gate 1 microbatch parity via full-batch denominator planning + union-find
+atomic microbatch packing + unified 11-family FAMO.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+import math
+from typing import Any, Sequence
+
+import torch
+from torch.nn import functional as F
+
+from ..data.ectodomain import ReceptorInput, resolve_receptor
+from ..data.modular import Observation
+from ..models.presto_v6 import resolve_row_immune_species
+from ..models.presto_v8 import (
+    PrestoV8,
+    resolve_binding_output_head,
+    resolve_stability_output_head,
+)
+from .allele_swap import AlleleSwapGroup, flatten_allele_swap_pairs
+from .apc_contrasts import QUANT_CONTRAST_KEY
+from .famo import FAMOBalancer
+from .train_v6 import (
+    _AFFINITY_EPS,
+    _ELUTION_EPS,
+    _MS_DETECT_EPS,
+    _PROCESSING_EPS,
+    _STABILITY_CELSIUS_EPS,
+    _STABILITY_CELSIUS_SCALE,
+    _STABILITY_EPS,
+    UNIFIED_FAMO_FAMILIES,
+    _count_eligible_infonce_bags,
+    _count_eligible_pair_groups,
+    _dock_host_keys,
+    _in_bag_listwise_infonce_terms,
+    _make_control_observation,
+    _mhc_bag_identity,
+    _pairwise_rank_terms,
+    _parent_bag_key,
+    _qualifier_code,
+    _study_scope_key,
+    _weighted_sum_over,
+    is_unit_suspect_stability_row,
+    observation_target,
+)
+
+
+_INV_SQRT2 = 1.0 / math.sqrt(2.0)
+_HALF_LOG_2PI = 0.5 * math.log(2.0 * math.pi)
+
+
+def _safe_log_ndtr(z: torch.Tensor) -> torch.Tensor:
+    """Device-portable exact ``log Phi(z)`` (CUDA, MPS, CPU) with smooth tail asymptotics."""
+    zf = z.float()
+    if zf.device.type != "mps":
+        return torch.special.log_ndtr(zf)
+    # MPS-native path: erfc for z >= -5, exact Mills-ratio asymptotic expansion for z < -5
+    safe_pos = zf.clamp_min(-5.0)
+    direct = torch.log((0.5 * torch.erfc(-safe_pos * _INV_SQRT2)).clamp_min(1e-30))
+    safe_neg = zf.clamp_max(-5.0)
+    inv_z2 = 1.0 / (safe_neg * safe_neg)
+    asymp = (
+        -0.5 * safe_neg * safe_neg
+        - torch.log(-safe_neg)
+        - _HALF_LOG_2PI
+        + torch.log((1.0 - inv_z2 + 3.0 * inv_z2 * inv_z2).clamp_min(0.1))
+    )
+    return torch.where(zf >= -5.0, direct, asymp)
+
+
+def heteroscedastic_tobit_loss(
+    mu: torch.Tensor,
+    log_var: torch.Tensor,
+    target: torch.Tensor,
+    qual_code: torch.Tensor,
+    *,
+    beta: float = 0.5,
+    beta_nll: float = 0.5,
+) -> torch.Tensor:
+    """Seitzer et al. (ICLR 2022) beta-NLL Smooth-L1 + exact Gaussian Tobit censoring NLL.
+
+    Multiplying exact heteroscedastic NLL by ``sigma^(2*beta_nll).detach()`` preserves the
+    unbiased MLE variance fixed point while preventing early ``log_var`` inflation from
+    attenuating gradients into ``mu`` (e.g. ``IC50`` / ``half_life``).
+
+    ``qual_code``: ``0`` = exact ``=``, ``-1`` = left-censored ``< target``,
+    ``+1`` = right-censored ``> target``.
+    """
+    mf = mu.float()
+    tf = target.float()
+    lv = log_var.float().clamp(-2.0, 2.0)
+    inv_var = torch.exp(-lv)
+    sigma = torch.exp(0.5 * lv).clamp_min(1e-3)
+
+    # Exact observation: beta-NLL Smooth-L1 (robust, unit-preserving, prevents grad collapse)
+    exact_err = F.smooth_l1_loss(mf, tf, reduction="none", beta=beta)
+    beta_scale = torch.exp(float(beta_nll) * lv.detach())
+    exact_nll = beta_scale * (0.5 * inv_var * exact_err + 0.5 * lv + 0.5)
+
+    # Left-censored (< target): -log Phi((target - mu) / sigma)
+    z_left = ((tf - mf) / sigma).clamp(-12.0, 12.0)
+    left_nll = -_safe_log_ndtr(z_left)
+
+    # Right-censored (> target): -log Phi((mu - target) / sigma)
+    z_right = ((mf - tf) / sigma).clamp(-12.0, 12.0)
+    right_nll = -_safe_log_ndtr(z_right)
+
+    out = torch.where(qual_code < 0, left_nll, exact_nll)
+    out = torch.where(qual_code > 0, right_nll, out)
+    return out.to(dtype=mu.dtype)
+
+
+def _within_study_pearson_terms(
+    preds: torch.Tensor,
+    targets: torch.Tensor,
+    group_keys: Sequence[tuple[Any, ...] | None],
+) -> tuple[torch.Tensor | None, int]:
+    """Scale-invariant within-study ``1 - Pearson(pred, target)`` (invariant to ``a*y+b``)."""
+    by_grp: dict[tuple[Any, ...], list[int]] = {}
+    for i, k in enumerate(group_keys):
+        if k is not None:
+            by_grp.setdefault(k, []).append(i)
+    terms: list[torch.Tensor] = []
+    for idxs in by_grp.values():
+        if len(idxs) < 3:
+            continue
+        ii = torch.tensor(idxs, dtype=torch.long, device=preds.device)
+        p = preds.index_select(0, ii).float()
+        y = targets.index_select(0, ii).float()
+        y_c = y - y.mean()
+        if float(y_c.pow(2).sum().item()) < 1e-6:
+            continue
+        p_c = p - p.mean()
+        denom = torch.sqrt(p_c.pow(2).sum().clamp_min(1e-6) * y_c.pow(2).sum().clamp_min(1e-6))
+        corr = (p_c * y_c).sum() / denom
+        terms.append((1.0 - corr).to(dtype=preds.dtype))
+    if not terms:
+        return None, 0
+    return torch.stack(terms).sum(), len(terms)
+
+
+def _implied_lod_margin_terms(
+    preds: torch.Tensor,
+    qual_codes: Sequence[int],
+    group_keys: Sequence[tuple[Any, ...] | None],
+    *,
+    margin: float = 1.0,
+) -> tuple[torch.Tensor | None, int]:
+    """Within-study implied-LoD loss: enforces ``mu_obs > mu_below_lod + margin`` with 0 params."""
+    by_grp: dict[tuple[Any, ...], tuple[list[int], list[int]]] = {}
+    for i, (q, k) in enumerate(zip(qual_codes, group_keys, strict=True)):
+        if k is None:
+            continue
+        obs_l, lod_l = by_grp.setdefault(k, ([], []))
+        if q == 0:
+            obs_l.append(i)
+        elif q < 0:
+            lod_l.append(i)
+    losses: list[torch.Tensor] = []
+    for obs_l, lod_l in by_grp.values():
+        if not obs_l or not lod_l:
+            continue
+        p_obs = preds[torch.tensor(obs_l, dtype=torch.long, device=preds.device)]
+        p_lod = preds[torch.tensor(lod_l, dtype=torch.long, device=preds.device)]
+        # Pairwise softplus margin across (observed, below_lod) pairs in the same study/allele
+        diff = p_obs.unsqueeze(1) - p_lod.unsqueeze(0)
+        losses.append(F.softplus(float(margin) - diff).mean())
+    if not losses:
+        return None, 0
+    return torch.stack(losses).sum(), len(losses)
+
+
+def _row_precision_weight(row: Observation) -> float:
+    prov = row.provenance or {}
+    base = float(prov.get("loss_weight", 1.0))
+    n_rep = prov.get("n_replicates")
+    if isinstance(n_rep, (int, float)) and n_rep > 1:
+        base *= min(2.5, math.sqrt(float(n_rep)))
+    return base
+
+
+def _quant_abund_group_key(row: Observation) -> tuple[Any, ...]:
+    """Group uncalibrated MS intensities strictly by ``run_group_id`` when present."""
+    prov = row.provenance or {}
+    rg = prov.get("run_group_id")
+    if rg:
+        return (row.source, str(rg))
+    return (row.source, _mhc_bag_identity(row))
+
+
+@dataclass(frozen=True)
+class _V8BatchPlan:
+    aff_reg_w: float
+    qual_w: float
+    aff_pair_groups: int
+    aff_xal_groups: int
+    yeast_rank_groups: int
+    yeast_xal_groups: int
+    yeast_corr_groups: int
+    yeast_lod_groups: int
+    stab_w: float
+    stab_pair_groups: int
+    proc_w: float
+    proc_yield_groups: int
+    elut_w: float
+    elut_infonce_bags: int
+    qabund_cal_w: float
+    qabund_rank_groups: int
+    qabund_corr_groups: int
+    qabund_lod_groups: int
+    msdet_w: float
+    msdet_corr_groups: int
+    nk_rank_groups: int
+    nk_xrec_groups: int
+    nk_corr_groups: int
+    tc_w: float
+    tc_rank_groups: int
+    dock_n: int
+    core_align_n: int
+    active_core_fams: tuple[str, ...]
+    fixed_famo_weights: dict[str, float] | None
+
+
+def _extract_core_span(row: Observation) -> tuple[int, int, bool] | None:
+    """Return ``(start, end, is_crystal)`` if experimental core span is narrower than peptide."""
+    if not row.mhc or not row.peptide:
+        return None
+    prov = row.provenance or {}
+    lp = len(row.peptide)
+    cr = prov.get("crystal_register")
+    if isinstance(cr, dict):
+        s0 = cr.get("core_start")
+        c_seq = cr.get("core_9mer") or cr.get("core")
+        if isinstance(s0, int) and isinstance(c_seq, str) and len(c_seq) >= 5:
+            s1 = min(lp, s0 + len(c_seq))
+            if 0 <= s0 < s1 and (s1 - s0) < lp:
+                return (s0, s1, True)
+    ns = prov.get("nested_core_span")
+    if isinstance(ns, (list, tuple)) and len(ns) == 2:
+        s0, s1 = int(ns[0]), int(ns[1])
+        if 0 <= s0 < s1 <= lp and (s1 - s0) < lp:
+            return (s0, s1, False)
+    return None
+
+
+def _count_corr_groups(
+    targets: Sequence[float],
+    group_keys: Sequence[tuple[Any, ...] | None],
+) -> int:
+    by_g: dict[tuple[Any, ...], list[float]] = {}
+    for y, k in zip(targets, group_keys, strict=True):
+        if k is not None:
+            by_g.setdefault(k, []).append(float(y))
+    cnt = 0
+    for ys in by_g.values():
+        if len(ys) >= 3:
+            mu = sum(ys) / len(ys)
+            if sum((v - mu) ** 2 for v in ys) >= 1e-6:
+                cnt += 1
+    return cnt
+
+
+def _count_lod_groups(
+    qual_codes: Sequence[int],
+    group_keys: Sequence[tuple[Any, ...] | None],
+) -> int:
+    by_g: dict[tuple[Any, ...], tuple[bool, bool]] = {}
+    for q, k in zip(qual_codes, group_keys, strict=True):
+        if k is None:
+            continue
+        ho, hl = by_g.get(k, (False, False))
+        by_g[k] = (ho or (q == 0), hl or (q < 0))
+    return sum(1 for ho, hl in by_g.values() if ho and hl)
+
+
+def _build_v8_plan(
+    rows: Sequence[Observation],
+    *,
+    famo_balancer: FAMOBalancer | None = None,
+) -> _V8BatchPlan:
+    aff_reg_w = qual_w = stab_w = proc_w = elut_w = qabund_cal_w = msdet_w = tc_w = 0.0
+    dock_n = 0
+    core_align_n = 0
+
+    aff_y: list[float] = []
+    aff_g: list[tuple[Any, ...] | None] = []
+    aff_xal_g: list[tuple[Any, ...] | None] = []
+
+    yeast_y: list[float] = []
+    yeast_q: list[int] = []
+    yeast_g: list[tuple[Any, ...] | None] = []
+    yeast_xal_g: list[tuple[Any, ...] | None] = []
+    yeast_lod_g: list[tuple[Any, ...] | None] = []
+
+    stab_y: list[float] = []
+    stab_g: list[tuple[Any, ...] | None] = []
+
+    py_y: list[float] = []
+    py_g: list[tuple[Any, ...] | None] = []
+
+    qa_y: list[float] = []
+    qa_g: list[tuple[Any, ...] | None] = []
+    qa_q: list[int] = []
+    qa_lod_g: list[tuple[Any, ...] | None] = []
+
+    ms_y: list[float] = []
+    ms_g: list[tuple[Any, ...] | None] = []
+
+    nk_y: list[float] = []
+    nk_g: list[tuple[Any, ...] | None] = []
+    nk_xrec_g: list[tuple[Any, ...] | None] = []
+
+    tc_y: list[float] = []
+    tc_g: list[tuple[Any, ...] | None] = []
+
+    for row in rows:
+        if row.value is None:
+            continue
+        prov = row.provenance or {}
+        w = _row_precision_weight(row)
+        ep = row.endpoint
+
+        if ep in _AFFINITY_EPS:
+            y_t = observation_target(row)
+            qc = _qualifier_code(row.qualifier)
+            aff_reg_w += w
+            if qc == 0:
+                b_head = resolve_binding_output_head(ep, row.assay_method)
+                study = _study_scope_key(row)
+                aff_y.append(y_t)
+                aff_g.append((_mhc_bag_identity(row), b_head, study) if study else None)
+                aff_xal_g.append((row.peptide, b_head, study) if study else None)
+        elif ep == "qualitative_binding":
+            qual_w += w
+        elif ep.startswith("pmhc_quantity:nk_"):
+            rec_k = ep.split("pmhc_quantity:nk_", 1)[1]
+            nk_y.append(float(row.value))
+            nk_g.append((row.source, rec_k, _mhc_bag_identity(row)))
+            nk_xrec_g.append((row.source, row.peptide, _mhc_bag_identity(row)))
+        elif ep.startswith("pmhc_quantity:"):
+            qc = _qualifier_code(row.qualifier)
+            yeast_q.append(qc)
+            yeast_lod_g.append((row.source, _mhc_bag_identity(row)))
+            if qc == 0:
+                yeast_y.append(float(row.value))
+                yeast_g.append((row.source, _mhc_bag_identity(row)))
+                yeast_xal_g.append((row.source, row.peptide))
+        elif ep in _STABILITY_EPS:
+            y_t = observation_target(row)
+            y_sc = y_t * _STABILITY_CELSIUS_SCALE if ep in _STABILITY_CELSIUS_EPS else y_t
+            qc = _qualifier_code(row.qualifier)
+            is_susp = is_unit_suspect_stability_row(row)
+            if not is_susp:
+                stab_w += w
+            if qc == 0:
+                s_head = resolve_stability_output_head(ep, row.assay_method)
+                cohort = "suspect_1014192_194" if is_susp else "clean"
+                stab_y.append(y_sc)
+                stab_g.append((cohort, _mhc_bag_identity(row), s_head))
+        elif ep in _PROCESSING_EPS:
+            proc_w += w
+            if prov.get("yield_z") is not None:
+                py_y.append(float(prov["yield_z"]))
+                py_g.append((row.source, str(row.context.enzyme or "none")))
+        elif ep in _ELUTION_EPS:
+            elut_w += w
+        elif ep.startswith("cellular_quantity:"):
+            qabund_cal_w += w
+            qa_y.append(float(row.value))
+            qa_g.append(_quant_abund_group_key(row))
+        elif ep.startswith("elution_quantity:"):
+            qc = _qualifier_code(row.qualifier)
+            qgk = _quant_abund_group_key(row)
+            qa_q.append(qc)
+            qa_lod_g.append(qgk)
+            if qc == 0:
+                qa_y.append(float(row.value))
+                qa_g.append(qgk)
+        elif ep in _MS_DETECT_EPS:
+            msdet_w += w
+            if prov.get("ms1_intensity_z") is not None:
+                ms_y.append(float(prov["ms1_intensity_z"]))
+                ms_g.append((row.source,))
+        elif ep.startswith("ms_quantity:") and row.value is not None:
+            # Strictly MHC-free continuous MS physics (retention_time, ion_mobility, synthetic MS1)
+            ms_y.append(float(row.value))
+            ms_g.append((row.source, str(prov.get("run_group_id") or row.source), ep))
+        elif ep in ("tcell_response", "tcr_binding", "tcr_response"):
+            tc_w += w
+            if row.mhc:
+                fam = row.tcell_track.family if row.tcell_track is not None else ep
+                st_k = _study_scope_key(row)
+                tc_y.append(observation_target(row))
+                tc_g.append(
+                    (_mhc_bag_identity(row), fam, st_k) if st_k else (_mhc_bag_identity(row), fam)
+                )
+
+        if (
+            row.mhc
+            and row.context.coreceptor in ("CD8", "CD4")
+            and (ep != "tcell_response" or float(row.value) >= 0.5)
+            and _dock_host_keys(row) is not None
+        ):
+            dock_n += 1
+        if _extract_core_span(row) is not None:
+            core_align_n += 1
+
+    yeast_rg = _count_eligible_pair_groups(yeast_y, yeast_g)
+    yeast_xg = _count_eligible_pair_groups(yeast_y, yeast_xal_g)
+    yeast_cg = _count_corr_groups(yeast_y, yeast_g)
+    yeast_lg = _count_lod_groups(yeast_q, yeast_lod_g)
+    stab_pg = _count_eligible_pair_groups(stab_y, stab_g)
+    qa_rg = _count_eligible_pair_groups(qa_y, qa_g)
+    qa_cg = _count_corr_groups(qa_y, qa_g)
+    qa_lg = _count_lod_groups(qa_q, qa_lod_g)
+    ms_cg = _count_corr_groups(ms_y, ms_g)
+    ms_rg = _count_eligible_pair_groups(ms_y, ms_g)
+    nk_rg = _count_eligible_pair_groups(nk_y, nk_g)
+    nk_xg = _count_eligible_pair_groups(nk_y, nk_xrec_g)
+    nk_cg = _count_corr_groups(nk_y, nk_g)
+
+    active: list[str] = []
+    if aff_reg_w > 0.0 or qual_w > 0.0:
+        active.append("affinity")
+    if (yeast_rg + yeast_xg + yeast_cg + yeast_lg) > 0:
+        active.append("yeast_continuous")
+    if stab_w > 0.0 or stab_pg > 0:
+        active.append("stability")
+    if proc_w > 0.0:
+        active.append("processing")
+    if elut_w > 0.0:
+        active.append("elution")
+    if qabund_cal_w > 0.0 or (qa_rg + qa_cg + qa_lg) > 0:
+        active.append("quant_abundance")
+    if msdet_w > 0.0 or (ms_cg + ms_rg) > 0:
+        active.append("ms_detect")
+    if (nk_rg + nk_xg + nk_cg) > 0:
+        active.append("nk_receptor")
+    if tc_w > 0.0:
+        active.append("tcell")
+
+    fixed_w = dict(famo_balancer.weights()) if famo_balancer is not None else None
+    return _V8BatchPlan(
+        aff_reg_w=aff_reg_w,
+        qual_w=qual_w,
+        aff_pair_groups=_count_eligible_pair_groups(aff_y, aff_g),
+        aff_xal_groups=_count_eligible_pair_groups(aff_y, aff_xal_g),
+        yeast_rank_groups=yeast_rg,
+        yeast_xal_groups=yeast_xg,
+        yeast_corr_groups=yeast_cg,
+        yeast_lod_groups=yeast_lg,
+        stab_w=stab_w,
+        stab_pair_groups=stab_pg,
+        proc_w=proc_w,
+        proc_yield_groups=_count_corr_groups(py_y, py_g),
+        elut_w=elut_w,
+        elut_infonce_bags=_count_eligible_infonce_bags(rows),
+        qabund_cal_w=qabund_cal_w,
+        qabund_rank_groups=qa_rg,
+        qabund_corr_groups=qa_cg,
+        qabund_lod_groups=qa_lg,
+        msdet_w=msdet_w,
+        msdet_corr_groups=ms_cg,
+        nk_rank_groups=nk_rg,
+        nk_xrec_groups=nk_xg,
+        nk_corr_groups=nk_cg,
+        tc_w=tc_w,
+        tc_rank_groups=_count_eligible_pair_groups(tc_y, tc_g, min_diff=0.5),
+        dock_n=dock_n,
+        core_align_n=core_align_n,
+        active_core_fams=tuple(active),
+        fixed_famo_weights=fixed_w,
+    )
+
+
+def _pack_v8_atomic_microbatches(
+    rows: Sequence[Observation], max_rows: int
+) -> list[list[Observation]]:
+    if not rows:
+        return []
+    if max_rows <= 0 or len(rows) <= max_rows:
+        return [list(rows)]
+    n = len(rows)
+    parent = list(range(n))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    owner: dict[Any, int] = {}
+    for idx, r in enumerate(rows):
+        keys: list[Any] = []
+        ep = r.endpoint
+        if ep == "elution_observation" and r.value is not None and r.mhc:
+            bm = _mhc_bag_identity(r)
+            if float(r.value) >= 0.5:
+                keys.append(("elut_bag", r.observation_id, bm))
+            else:
+                pid = _parent_bag_key(r)
+                if pid is not None:
+                    keys.append(("elut_bag", pid, bm))
+        elif ep in _AFFINITY_EPS and r.qualifier == "=" and r.value is not None:
+            study = _study_scope_key(r)
+            if study:
+                b_head = resolve_binding_output_head(ep, r.assay_method)
+                keys.append(("aff_r", _mhc_bag_identity(r), b_head, study))
+                keys.append(("aff_x", r.peptide, b_head, study))
+        elif ep.startswith("pmhc_quantity:nk_") and r.value is not None:
+            rk = ep.split("pmhc_quantity:nk_", 1)[1]
+            bm = _mhc_bag_identity(r)
+            keys.append(("nk_r", r.source, rk, bm))
+            keys.append(("nk_x", r.source, r.peptide, bm))
+        elif ep.startswith("pmhc_quantity:") and r.value is not None:
+            bm = _mhc_bag_identity(r)
+            keys.append(("y_s", r.source, bm))
+            if r.qualifier == "=":
+                keys.append(("y_x", r.source, r.peptide))
+        elif ep.startswith(("elution_quantity:", "cellular_quantity:")) and r.value is not None:
+            keys.append(("qa_s", _quant_abund_group_key(r)))
+        elif ep in _STABILITY_EPS and r.qualifier == "=" and r.value is not None:
+            cohort = "suspect_1014192_194" if is_unit_suspect_stability_row(r) else "clean"
+            s_head = resolve_stability_output_head(ep, r.assay_method)
+            keys.append(("st_r", cohort, _mhc_bag_identity(r), s_head))
+        elif ep in _PROCESSING_EPS and (r.provenance or {}).get("yield_z") is not None:
+            keys.append(("py_s", r.source, str(r.context.enzyme or "none")))
+        elif ep in _MS_DETECT_EPS and (r.provenance or {}).get("ms1_intensity_z") is not None:
+            keys.append(("ms_s", r.source))
+        elif ep.startswith("ms_quantity:") and r.value is not None:
+            rg_ms = str((r.provenance or {}).get("run_group_id") or r.source)
+            keys.append(("msq_s", r.source, rg_ms, ep))
+        elif ep in ("tcell_response", "tcr_binding", "tcr_response") and r.mhc:
+            fam = r.tcell_track.family if r.tcell_track is not None else ep
+            st_k = _study_scope_key(r)
+            keys.append(
+                ("tc_r", _mhc_bag_identity(r), fam, st_k)
+                if st_k
+                else ("tc_r", _mhc_bag_identity(r), fam)
+            )
+        for k in keys:
+            prev = owner.get(k)
+            if prev is None:
+                owner[k] = idx
+            else:
+                _union(prev, idx)
+
+    comps: dict[int, list[Observation]] = {}
+    for idx, r in enumerate(rows):
+        comps.setdefault(_find(idx), []).append(r)
+    groups = list(comps.values())
+    groups.sort(key=lambda g: max(len(x.peptide) for x in g))
+    chunks: list[list[Observation]] = []
+    cur: list[Observation] = []
+    for g in groups:
+        if cur and len(cur) + len(g) > max_rows:
+            chunks.append(cur)
+            cur = list(g)
+        else:
+            cur.extend(g)
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def _compute_v8_chunk(
+    model: PrestoV8,
+    rows: Sequence[Observation],
+    plan: _V8BatchPlan,
+    *,
+    receptors: Sequence[str | ReceptorInput] = ("CD8", "CD4", "coreceptor_independent"),
+    neg_focal_gamma: float = 1.5,
+    elution_listwise_weight: float = 0.25,
+    quant_pairwise_weight: float = 0.35,
+    docking_loss_weight: float = 0.25,
+    tcell_rank_weight: float = 0.15,
+    core_align_weight: float = 0.0,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    b = model.forward_batch(rows, receptors=receptors, compute_receptors=True)
+    mu: torch.Tensor = b["primary_mu"]
+    lv: torch.Tensor = b["primary_log_var"]
+    dev, dt = mu.device, mu.dtype
+
+    aff_i: list[int] = []
+    aff_y: list[float] = []
+    aff_q: list[int] = []
+    aff_w: list[float] = []
+    aff_rg: list[tuple[Any, ...] | None] = []
+    aff_xg: list[tuple[Any, ...] | None] = []
+    qual_i: list[int] = []
+    qual_y: list[float] = []
+    qual_w: list[float] = []
+
+    y_all_i: list[int] = []
+    y_all_q: list[int] = []
+    y_lod_g: list[tuple[Any, ...] | None] = []
+    y_ex_i: list[int] = []
+    y_ex_y: list[float] = []
+    y_ex_g: list[tuple[Any, ...] | None] = []
+    y_ex_xg: list[tuple[Any, ...] | None] = []
+
+    st_reg_i: list[int] = []
+    st_reg_y: list[float] = []
+    st_reg_q: list[int] = []
+    st_reg_w: list[float] = []
+    st_reg_s: list[float] = []
+    st_rk_i: list[int] = []
+    st_rk_y: list[float] = []
+    st_rk_s: list[float] = []
+    st_rk_g: list[tuple[Any, ...] | None] = []
+
+    pr_i: list[int] = []
+    pr_y: list[float] = []
+    pr_w: list[float] = []
+    py_i: list[int] = []
+    py_y: list[float] = []
+    py_g: list[tuple[Any, ...] | None] = []
+
+    el_i: list[int] = []
+    el_y: list[float] = []
+    el_w: list[float] = []
+    el_foc: list[bool] = []
+    el_obs_i: list[int] = []
+
+    qa_cal_i: list[int] = []
+    qa_cal_y: list[float] = []
+    qa_cal_q: list[int] = []
+    qa_cal_w: list[float] = []
+    qa_rk_i: list[int] = []
+    qa_rk_y: list[float] = []
+    qa_rk_g: list[tuple[Any, ...] | None] = []
+    qa_lod_i: list[int] = []
+    qa_lod_q: list[int] = []
+    qa_lod_g: list[tuple[Any, ...] | None] = []
+
+    ms_i: list[int] = []
+    ms_y: list[float] = []
+    ms_w: list[float] = []
+    msc_i: list[int] = []
+    msc_y: list[float] = []
+    msc_g: list[tuple[Any, ...] | None] = []
+
+    nk_i: list[int] = []
+    nk_y: list[float] = []
+    nk_g: list[tuple[Any, ...] | None] = []
+    nk_xg: list[tuple[Any, ...] | None] = []
+
+    tc_i: list[int] = []
+    tc_y: list[float] = []
+    tc_w: list[float] = []
+    tc_g: list[tuple[Any, ...] | None] = []
+
+    dock_l8: list[torch.Tensor] = []
+    dock_l4: list[torch.Tensor] = []
+    dock_y8: list[float] = []
+
+    dock_u = b["dock_unique"]
+    row_best_q0 = b["row_best_q0"]
+    cand_m4 = b["cand_mhc4d_ids"]
+
+    for idx, row in enumerate(rows):
+        if row.value is None:
+            continue
+        prov = row.provenance or {}
+        w = _row_precision_weight(row)
+        ep = row.endpoint
+
+        if ep in _AFFINITY_EPS:
+            y_t = observation_target(row)
+            qc = _qualifier_code(row.qualifier)
+            aff_i.append(idx)
+            aff_y.append(y_t)
+            aff_q.append(qc)
+            aff_w.append(w)
+            b_head = resolve_binding_output_head(ep, row.assay_method)
+            study = _study_scope_key(row)
+            aff_rg.append((_mhc_bag_identity(row), b_head, study) if study else None)
+            aff_xg.append((row.peptide, b_head, study) if study else None)
+        elif ep == "qualitative_binding":
+            qual_i.append(idx)
+            qual_y.append(observation_target(row))
+            qual_w.append(w)
+        elif ep.startswith("pmhc_quantity:nk_"):
+            rk = ep.split("pmhc_quantity:nk_", 1)[1]
+            nk_i.append(idx)
+            nk_y.append(float(row.value))
+            nk_g.append((row.source, rk, _mhc_bag_identity(row)))
+            nk_xg.append((row.source, row.peptide, _mhc_bag_identity(row)))
+        elif ep.startswith("pmhc_quantity:"):
+            qc = _qualifier_code(row.qualifier)
+            y_all_i.append(idx)
+            y_all_q.append(qc)
+            y_lod_g.append((row.source, _mhc_bag_identity(row)))
+            if qc == 0:
+                y_ex_i.append(idx)
+                y_ex_y.append(float(row.value))
+                y_ex_g.append((row.source, _mhc_bag_identity(row)))
+                y_ex_xg.append((row.source, row.peptide))
+        elif ep in _STABILITY_EPS:
+            y_t = observation_target(row)
+            sc = _STABILITY_CELSIUS_SCALE if ep in _STABILITY_CELSIUS_EPS else 1.0
+            qc = _qualifier_code(row.qualifier)
+            is_susp = is_unit_suspect_stability_row(row)
+            if not is_susp:
+                st_reg_i.append(idx)
+                st_reg_y.append(y_t * sc)
+                st_reg_q.append(qc)
+                st_reg_w.append(w)
+                st_reg_s.append(sc)
+            if qc == 0:
+                s_head = resolve_stability_output_head(ep, row.assay_method)
+                cohort = "suspect_1014192_194" if is_susp else "clean"
+                st_rk_i.append(idx)
+                st_rk_y.append(y_t * sc)
+                st_rk_s.append(sc)
+                st_rk_g.append((cohort, _mhc_bag_identity(row), s_head))
+        elif ep in _PROCESSING_EPS:
+            pr_i.append(idx)
+            pr_y.append(observation_target(row))
+            pr_w.append(w)
+            if prov.get("yield_z") is not None:
+                py_i.append(idx)
+                py_y.append(float(prov["yield_z"]))
+                py_g.append((row.source, str(row.context.enzyme or "none")))
+        elif ep in _ELUTION_EPS:
+            el_i.append(idx)
+            el_y.append(observation_target(row))
+            el_w.append(w)
+            el_foc.append(ep == "elution_observation")
+            if ep == "elution_observation":
+                el_obs_i.append(idx)
+        elif ep.startswith("cellular_quantity:"):
+            qgk = _quant_abund_group_key(row)
+            qa_cal_i.append(idx)
+            qa_cal_y.append(float(row.value))
+            qa_cal_q.append(_qualifier_code(row.qualifier))
+            qa_cal_w.append(w)
+            qa_rk_i.append(idx)
+            qa_rk_y.append(float(row.value))
+            qa_rk_g.append(qgk)
+        elif ep.startswith("elution_quantity:"):
+            qc = _qualifier_code(row.qualifier)
+            qgk = _quant_abund_group_key(row)
+            qa_lod_i.append(idx)
+            qa_lod_q.append(qc)
+            qa_lod_g.append(qgk)
+            if qc == 0:
+                qa_rk_i.append(idx)
+                qa_rk_y.append(float(row.value))
+                qa_rk_g.append(qgk)
+        elif ep in _MS_DETECT_EPS:
+            ms_i.append(idx)
+            ms_y.append(observation_target(row))
+            ms_w.append(w)
+            if prov.get("ms1_intensity_z") is not None:
+                msc_i.append(idx)
+                msc_y.append(float(prov["ms1_intensity_z"]))
+                msc_g.append((row.source,))
+        elif ep.startswith("ms_quantity:") and row.value is not None:
+            msc_i.append(idx)
+            msc_y.append(float(row.value))
+            msc_g.append((row.source, str(prov.get("run_group_id") or row.source), ep))
+        elif ep in ("tcell_response", "tcr_binding", "tcr_response"):
+            tc_i.append(idx)
+            tc_y.append(observation_target(row))
+            tc_w.append(w)
+            if row.mhc:
+                fam = row.tcell_track.family if row.tcell_track is not None else ep
+                st_k = _study_scope_key(row)
+                tc_g.append(
+                    (_mhc_bag_identity(row), fam, st_k) if st_k else (_mhc_bag_identity(row), fam)
+                )
+            else:
+                tc_g.append(None)
+
+        bc = row_best_q0[idx]
+        if (
+            bc >= 0
+            and dock_u
+            and row.context.coreceptor in ("CD8", "CD4")
+            and (ep != "tcell_response" or float(row.value) >= 0.5)
+        ):
+            hk = _dock_host_keys(row)
+            if hk is not None and hk[0] in dock_u and hk[1] in dock_u:
+                mi = cand_m4[bc]
+                dock_l8.append(dock_u[hk[0]][mi])
+                dock_l4.append(dock_u[hk[1]][mi])
+                dock_y8.append(1.0 if row.context.coreceptor == "CD8" else 0.0)
+
+    fam_contribs: dict[str, torch.Tensor] = {}
+    metrics: dict[str, float] = {}
+
+    # 1. Calibrated Affinity (preserves physical nM units via Heteroscedastic Tobit NLL!)
+    aff_parts: list[torch.Tensor] = []
+    if aff_i and plan.aff_reg_w > 0.0:
+        ii = torch.tensor(aff_i, dtype=torch.long, device=dev)
+        p, l_v = mu.index_select(0, ii), lv.index_select(0, ii)
+        y = torch.tensor(aff_y, device=dev, dtype=dt)
+        q = torch.tensor(aff_q, device=dev, dtype=torch.long)
+        w_t = torch.tensor(aff_w, device=dev, dtype=dt)
+        aff_parts.append(
+            _weighted_sum_over(heteroscedastic_tobit_loss(p, l_v, y, q), w_t, plan.aff_reg_w)
+        )
+        ex_idx = [i for i, qq in enumerate(aff_q) if qq == 0]
+        if quant_pairwise_weight > 0.0 and len(ex_idx) >= 2:
+            ei = torch.tensor(ex_idx, dtype=torch.long, device=dev)
+            pe, ye = p.index_select(0, ei), y.index_select(0, ei)
+            if plan.aff_pair_groups > 0:
+                rs, rc = _pairwise_rank_terms(pe, ye, [aff_rg[i] for i in ex_idx])
+                if rs is not None and rc > 0:
+                    aff_parts.append(
+                        float(quant_pairwise_weight) * (rs / float(plan.aff_pair_groups))
+                    )
+            if plan.aff_xal_groups > 0:
+                xs, xc = _pairwise_rank_terms(pe, ye, [aff_xg[i] for i in ex_idx])
+                if xs is not None and xc > 0:
+                    aff_parts.append(
+                        float(quant_pairwise_weight) * (xs / float(plan.aff_xal_groups))
+                    )
+    if qual_i and plan.qual_w > 0.0:
+        p = mu[torch.tensor(qual_i, dtype=torch.long, device=dev)]
+        y = torch.tensor(qual_y, device=dev, dtype=dt)
+        w_t = torch.tensor(qual_w, device=dev, dtype=dt)
+        aff_parts.append(
+            _weighted_sum_over(
+                F.binary_cross_entropy_with_logits(p, y, reduction="none"), w_t, plan.qual_w
+            )
+        )
+    if aff_parts:
+        fam_contribs["affinity"] = torch.stack(aff_parts).sum()
+        metrics["loss_affinity"] = float(fam_contribs["affinity"].detach().item())
+
+    # 2. Uncalibrated Yeast Display (0 study params: within-study Pearson + rank + implied LoD)
+    y_parts: list[torch.Tensor] = []
+    if y_ex_i:
+        p_ex = mu[torch.tensor(y_ex_i, dtype=torch.long, device=dev)]
+        y_ex = torch.tensor(y_ex_y, device=dev, dtype=dt)
+        if plan.yeast_corr_groups > 0:
+            cs, cc = _within_study_pearson_terms(p_ex, y_ex, y_ex_g)
+            if cs is not None and cc > 0:
+                y_parts.append(cs / float(plan.yeast_corr_groups))
+        if plan.yeast_rank_groups > 0:
+            rs, rc = _pairwise_rank_terms(p_ex, y_ex, y_ex_g)
+            if rs is not None and rc > 0:
+                y_parts.append(0.5 * (rs / float(plan.yeast_rank_groups)))
+        if plan.yeast_xal_groups > 0:
+            xs, xc = _pairwise_rank_terms(p_ex, y_ex, y_ex_xg)
+            if xs is not None and xc > 0:
+                y_parts.append(0.5 * (xs / float(plan.yeast_xal_groups)))
+    if y_all_i and plan.yeast_lod_groups > 0:
+        p_all = mu[torch.tensor(y_all_i, dtype=torch.long, device=dev)]
+        ls, lc = _implied_lod_margin_terms(p_all, y_all_q, y_lod_g, margin=1.0)
+        if ls is not None and lc > 0:
+            y_parts.append(ls / float(plan.yeast_lod_groups))
+    if y_parts:
+        fam_contribs["yeast_continuous"] = torch.stack(y_parts).sum()
+        metrics["loss_yeast_continuous"] = float(fam_contribs["yeast_continuous"].detach().item())
+
+    # 3. Calibrated Kinetic & Thermal Stability (Heteroscedastic Tobit NLL + quarantined rank-only)
+    st_parts: list[torch.Tensor] = []
+    if st_reg_i and plan.stab_w > 0.0:
+        ii = torch.tensor(st_reg_i, dtype=torch.long, device=dev)
+        s_t = torch.tensor(st_reg_s, device=dev, dtype=dt)
+        p = mu.index_select(0, ii) * s_t
+        l_v = lv.index_select(0, ii)
+        y = torch.tensor(st_reg_y, device=dev, dtype=dt)
+        q = torch.tensor(st_reg_q, device=dev, dtype=torch.long)
+        w_t = torch.tensor(st_reg_w, device=dev, dtype=dt)
+        st_parts.append(
+            _weighted_sum_over(heteroscedastic_tobit_loss(p, l_v, y, q), w_t, plan.stab_w)
+        )
+    if st_rk_i and plan.stab_pair_groups > 0:
+        ii = torch.tensor(st_rk_i, dtype=torch.long, device=dev)
+        s_r = torch.tensor(st_rk_s, device=dev, dtype=dt)
+        rs, rc = _pairwise_rank_terms(
+            mu.index_select(0, ii) * s_r, torch.tensor(st_rk_y, device=dev, dtype=dt), st_rk_g
+        )
+        if rs is not None and rc > 0:
+            st_parts.append(float(quant_pairwise_weight) * (rs / float(plan.stab_pair_groups)))
+    if st_parts:
+        fam_contribs["stability"] = torch.stack(st_parts).sum()
+        metrics["loss_stability"] = float(fam_contribs["stability"].detach().item())
+
+    # 4. Direct Processing (BCE + scale-invariant within-study yield correlation)
+    if pr_i and plan.proc_w > 0.0:
+        p = mu[torch.tensor(pr_i, dtype=torch.long, device=dev)]
+        y = torch.tensor(pr_y, device=dev, dtype=dt)
+        w_t = torch.tensor(pr_w, device=dev, dtype=dt)
+        p_loss = _weighted_sum_over(
+            F.binary_cross_entropy_with_logits(p, y, reduction="none"), w_t, plan.proc_w
+        )
+        if py_i and plan.proc_yield_groups > 0:
+            cs, cc = _within_study_pearson_terms(
+                mu[torch.tensor(py_i, dtype=torch.long, device=dev)],
+                torch.tensor(py_y, device=dev, dtype=dt),
+                py_g,
+            )
+            if cs is not None and cc > 0:
+                p_loss = p_loss + 0.5 * (cs / float(plan.proc_yield_groups))
+        fam_contribs["processing"] = p_loss
+        metrics["loss_processing"] = float(p_loss.detach().item())
+
+    # 5. Elution (focal BCE + in-bag listwise InfoNCE)
+    if el_i and plan.elut_w > 0.0:
+        p = mu[torch.tensor(el_i, dtype=torch.long, device=dev)]
+        y = torch.tensor(el_y, device=dev, dtype=dt)
+        w_t = torch.tensor(el_w, device=dev, dtype=dt)
+        bce = F.binary_cross_entropy_with_logits(p, y, reduction="none")
+        if neg_focal_gamma > 0.0:
+            fm = torch.tensor(el_foc, device=dev, dtype=torch.bool) & (y < 0.5)
+            prob = torch.sigmoid(p.detach()).clamp_min(1e-4)
+            bce = torch.where(fm, bce * (prob ** float(neg_focal_gamma)), bce)
+        e_loss = _weighted_sum_over(bce, w_t, plan.elut_w)
+        if elution_listwise_weight > 0.0 and el_obs_i and plan.elut_infonce_bags > 0:
+            ns, nc = _in_bag_listwise_infonce_terms(mu, rows, el_obs_i)
+            if ns is not None and nc > 0:
+                e_loss = e_loss + float(elution_listwise_weight) * (
+                    ns / float(plan.elut_infonce_bags)
+                )
+        fam_contribs["elution"] = e_loss
+        metrics["loss_elution"] = float(e_loss.detach().item())
+
+    # 6. Quantitative Surface Abundance (calibrated copies/cell -> Tobit; peak_area -> scale-free)
+    qa_parts: list[torch.Tensor] = []
+    if qa_cal_i and plan.qabund_cal_w > 0.0:
+        ii = torch.tensor(qa_cal_i, dtype=torch.long, device=dev)
+        qa_parts.append(
+            _weighted_sum_over(
+                heteroscedastic_tobit_loss(
+                    mu.index_select(0, ii),
+                    lv.index_select(0, ii),
+                    torch.tensor(qa_cal_y, device=dev, dtype=dt),
+                    torch.tensor(qa_cal_q, device=dev, dtype=torch.long),
+                ),
+                torch.tensor(qa_cal_w, device=dev, dtype=dt),
+                plan.qabund_cal_w,
+            )
+        )
+    if qa_rk_i:
+        p_q = mu[torch.tensor(qa_rk_i, dtype=torch.long, device=dev)]
+        y_q = torch.tensor(qa_rk_y, device=dev, dtype=dt)
+        if plan.qabund_corr_groups > 0:
+            cs, cc = _within_study_pearson_terms(p_q, y_q, qa_rk_g)
+            if cs is not None and cc > 0:
+                qa_parts.append(cs / float(plan.qabund_corr_groups))
+        if plan.qabund_rank_groups > 0:
+            rs, rc = _pairwise_rank_terms(p_q, y_q, qa_rk_g)
+            if rs is not None and rc > 0:
+                qa_parts.append(0.5 * (rs / float(plan.qabund_rank_groups)))
+    if qa_lod_i and plan.qabund_lod_groups > 0:
+        ls, lc = _implied_lod_margin_terms(
+            mu[torch.tensor(qa_lod_i, dtype=torch.long, device=dev)],
+            qa_lod_q,
+            qa_lod_g,
+            margin=0.75,
+        )
+        if ls is not None and lc > 0:
+            qa_parts.append(0.5 * (ls / float(plan.qabund_lod_groups)))
+    if qa_parts:
+        fam_contribs["quant_abundance"] = torch.stack(qa_parts).sum()
+        metrics["loss_quant_abundance"] = float(fam_contribs["quant_abundance"].detach().item())
+
+    # 7. Isolated MHC-Free MS Detectability & Physical MS Properties (MS1, LC-RT, 1/K0 IM)
+    ms_parts: list[torch.Tensor] = []
+    if ms_i and plan.msdet_w > 0.0:
+        p = mu[torch.tensor(ms_i, dtype=torch.long, device=dev)]
+        y = torch.tensor(ms_y, device=dev, dtype=dt)
+        w_t = torch.tensor(ms_w, device=dev, dtype=dt)
+        ms_parts.append(
+            _weighted_sum_over(
+                F.binary_cross_entropy_with_logits(p, y, reduction="none"), w_t, plan.msdet_w
+            )
+        )
+    if msc_i and plan.msdet_corr_groups > 0:
+        p_c = mu[torch.tensor(msc_i, dtype=torch.long, device=dev)]
+        y_c = torch.tensor(msc_y, device=dev, dtype=dt)
+        cs, cc = _within_study_pearson_terms(p_c, y_c, msc_g)
+        if cs is not None and cc > 0:
+            ms_parts.append(0.5 * (cs / float(plan.msdet_corr_groups)))
+    if ms_parts:
+        m_loss = torch.stack(ms_parts).sum()
+        fam_contribs["ms_detect"] = m_loss
+        metrics["loss_ms_detect"] = float(m_loss.detach().item())
+
+    # 8. NK Receptor Recognition (scale-free within-receptor + cross-receptor NKG2A vs NKG2C rank!)
+    nk_parts: list[torch.Tensor] = []
+    if nk_i:
+        p_n = mu[torch.tensor(nk_i, dtype=torch.long, device=dev)]
+        y_n = torch.tensor(nk_y, device=dev, dtype=dt)
+        if plan.nk_corr_groups > 0:
+            cs, cc = _within_study_pearson_terms(p_n, y_n, nk_g)
+            if cs is not None and cc > 0:
+                nk_parts.append(cs / float(plan.nk_corr_groups))
+        if plan.nk_rank_groups > 0:
+            rs, rc = _pairwise_rank_terms(p_n, y_n, nk_g)
+            if rs is not None and rc > 0:
+                nk_parts.append(0.5 * (rs / float(plan.nk_rank_groups)))
+        if plan.nk_xrec_groups > 0:
+            xs, xc = _pairwise_rank_terms(p_n, y_n, nk_xg)
+            if xs is not None and xc > 0:
+                nk_parts.append(0.5 * (xs / float(plan.nk_xrec_groups)))
+    if nk_parts:
+        fam_contribs["nk_receptor"] = torch.stack(nk_parts).sum()
+        metrics["loss_nk_receptor"] = float(fam_contribs["nk_receptor"].detach().item())
+
+    # 9. T-cell & Paired TCR Responses
+    if tc_i and plan.tc_w > 0.0:
+        p = mu[torch.tensor(tc_i, dtype=torch.long, device=dev)]
+        y = torch.tensor(tc_y, device=dev, dtype=dt)
+        w_t = torch.tensor(tc_w, device=dev, dtype=dt)
+        t_loss = _weighted_sum_over(
+            F.binary_cross_entropy_with_logits(p, y, reduction="none"), w_t, plan.tc_w
+        )
+        if tcell_rank_weight > 0.0 and plan.tc_rank_groups > 0 and len(tc_i) >= 2:
+            rs, rc = _pairwise_rank_terms(p, y, tc_g, min_diff=0.5, margin=0.25)
+            if rs is not None and rc > 0:
+                t_loss = t_loss + float(tcell_rank_weight) * (rs / float(plan.tc_rank_groups))
+        fam_contribs["tcell"] = t_loss
+        metrics["loss_tcell"] = float(t_loss.detach().item())
+
+    # 10. Coreceptor Docking
+    dock_contrib: torch.Tensor | None = None
+    if dock_l8 and plan.dock_n > 0:
+        l8 = torch.stack(dock_l8)
+        l4 = torch.stack(dock_l4)
+        y8 = torch.tensor(dock_y8, device=dev, dtype=dt)
+        dock_contrib = (
+            0.5
+            * (
+                F.binary_cross_entropy_with_logits(l8, y8, reduction="sum")
+                + F.binary_cross_entropy_with_logits(l4, 1.0 - y8, reduction="sum")
+            )
+            / float(plan.dock_n)
+        )
+        metrics["loss_docking"] = float(dock_contrib.detach().item())
+
+    # Combine with exact full-batch unified FAMO weights
+    total = torch.zeros((), device=dev, dtype=dt)
+    if plan.fixed_famo_weights is not None and plan.active_core_fams:
+        w_map = plan.fixed_famo_weights
+        f_act = [f for f in plan.active_core_fams if f in w_map]
+        f_ext = [f for f in plan.active_core_fams if f not in w_map]
+        w_sum = sum(w_map[f] for f in f_act)
+        if w_sum > 0.0:
+            for f in f_act:
+                if f in fam_contribs:
+                    total = total + (w_map[f] / w_sum) * fam_contribs[f]
+        if f_ext:
+            es = 0.25 / float(len(f_ext))
+            for f in f_ext:
+                if f in fam_contribs:
+                    total = total + es * fam_contribs[f]
+    elif plan.active_core_fams:
+        inv_n = 1.0 / float(len(plan.active_core_fams))
+        for f in plan.active_core_fams:
+            if f in fam_contribs:
+                total = total + inv_n * fam_contribs[f]
+
+    if dock_contrib is not None:
+        dw = (
+            float(plan.fixed_famo_weights["docking"])
+            if (plan.fixed_famo_weights is not None and "docking" in plan.fixed_famo_weights)
+            else float(docking_loss_weight)
+        )
+        total = total + dw * dock_contrib
+
+    # 11. Optional experimental core-alignment supervision (PDB crystal cores & nested-set overlaps)
+    if core_align_weight > 0.0 and plan.core_align_n > 0 and b.get("q0") is not None:
+        pos_w_all: torch.Tensor | None = b["q0"].get("pos_w")
+        geom_d: dict[str, Any] | None = b["q0"].get("geom")
+        eff_t0_all: torch.Tensor | None = geom_d.get("eff_t0") if isinstance(geom_d, dict) else None
+        eff_t1_all: torch.Tensor | None = geom_d.get("eff_t1") if isinstance(geom_d, dict) else None
+        cand_pair_ids: Sequence[int] = b["cand_pair_ids"]
+        if pos_w_all is not None:
+            ca_terms: list[torch.Tensor] = []
+            for idx, row in enumerate(rows):
+                span = _extract_core_span(row)
+                if span is None:
+                    continue
+                bc = row_best_q0[idx]
+                if bc < 0:
+                    continue
+                pi = cand_pair_ids[bc]
+                s0, s1, is_crys = span
+                pw = pos_w_all[pi]
+                mass = pw[s0:s1].sum().clamp_min(1e-5)
+                term = -torch.log(mass)
+                if is_crys:
+                    mid = (s0 + s1 - 1) // 2
+                    m0 = max(s0, mid - 1)
+                    m1 = min(s1, mid + 2)
+                    term = term + 0.5 * (-torch.log(pw[m0:m1].sum().clamp_min(1e-5)))
+                    if eff_t0_all is not None and eff_t1_all is not None:
+                        t0_tgt = torch.tensor(float(s0), device=dev, dtype=eff_t0_all.dtype)
+                        t1_tgt = torch.tensor(float(s1 - 1), device=dev, dtype=eff_t1_all.dtype)
+                        term = term + 0.25 * (
+                            F.smooth_l1_loss(eff_t0_all[pi], t0_tgt)
+                            + F.smooth_l1_loss(eff_t1_all[pi], t1_tgt)
+                        )
+                ca_terms.append(term.to(dtype=dt))
+            if ca_terms:
+                ca_loss = torch.stack(ca_terms).sum() / float(plan.core_align_n)
+                total = total + float(core_align_weight) * ca_loss
+                metrics["loss_core_align"] = float(ca_loss.detach().item())
+
+    if not total.requires_grad:
+        total = total.requires_grad_(True)
+    metrics["loss_total"] = float(total.detach().item())
+    return total, metrics
+
+
+def compute_v8_apc_contrast_loss(
+    model: PrestoV8,
+    contrast_rows: Sequence[Observation],
+) -> tuple[torch.Tensor | None, dict[str, float]]:
+    """Paired perturbation-vs-control contrast loss (plex-centering ONLY on relative LFQ/MAPP!)."""
+    valid_pert: list[Observation] = []
+    valid_ctrl: list[Observation] = []
+    metas: list[dict[str, Any]] = []
+    for row in contrast_rows:
+        c = (row.provenance or {}).get(QUANT_CONTRAST_KEY)
+        if not isinstance(c, dict):
+            continue
+        tgt = c.get("target_log2_fc")
+        if tgt is None or not math.isfinite(float(tgt)):
+            continue
+        valid_pert.append(row)
+        valid_ctrl.append(_make_control_observation(row, c))
+        metas.append(c)
+    if not valid_pert:
+        return None, {}
+
+    m = len(valid_pert)
+    b = model.forward_batch(valid_pert + valid_ctrl, compute_receptors=False)
+    surf_mu, surf_lv = b["row_pres_mu"], b["row_pres_log_var"]
+    q1_mu, q1_lv = b["q1_mu"], b["q1_log_var"]
+    dev, dt = surf_mu.device, surf_mu.dtype
+
+    use_q1 = torch.tensor(
+        [
+            (not r.mhc) or str(c.get("calibration_mode") or "") == "mapp_proteasome_relative"
+            for r, c in zip(valid_pert, metas, strict=True)
+        ],
+        device=dev,
+        dtype=torch.bool,
+    )
+    sc_p = torch.where(use_q1, q1_mu[:m], surf_mu[:m])
+    sc_c = torch.where(use_q1, q1_mu[m:], surf_mu[m:])
+    lv_pair = 0.5 * (
+        torch.where(use_q1, q1_lv[:m], surf_lv[:m]) + torch.where(use_q1, q1_lv[m:], surf_lv[m:])
+    )
+    pred_fc = (sc_p - sc_c) / math.log(2.0)
+
+    tgt_fc = torch.tensor([float(c["target_log2_fc"]) for c in metas], device=dev, dtype=dt)
+    weights = torch.tensor(
+        [max(0.0, float(c.get("weight", 1.0))) for c in metas], device=dev, dtype=dt
+    )
+    censor = [str(c.get("fc_censor_status") or "exact") for c in metas]
+
+    # Plex-center ONLY TIC-normalized relative LFQ / MAPP (NEVER calibrated KOs like B2M!)
+    plex_exact: dict[str, list[int]] = {}
+    for i, c in enumerate(metas):
+        cal = str(c.get("calibration_mode") or "")
+        if censor[i] == "exact" and cal in (
+            "lfq_relative",
+            "dia_lfq_relative",
+            "mapp_proteasome_relative",
+        ):
+            pid = str(c.get("plex_id") or c.get("dataset_id") or "")
+            if pid:
+                plex_exact.setdefault(pid, []).append(i)
+
+    pred_adj = pred_fc.clone()
+    tgt_adj = tgt_fc.clone()
+    for idxs in plex_exact.values():
+        if len(idxs) >= 2:
+            ii = torch.tensor(idxs, dtype=torch.long, device=dev)
+            pred_adj[ii] = pred_fc[ii] - pred_fc[ii].mean()
+            tgt_adj[ii] = tgt_fc[ii] - tgt_fc[ii].mean()
+
+    q_codes = torch.tensor(
+        [
+            -1 if cs == "left_censored_loss" else (1 if cs == "right_censored_gain" else 0)
+            for cs in censor
+        ],
+        device=dev,
+        dtype=torch.long,
+    )
+    err = heteroscedastic_tobit_loss(pred_adj, lv_pair, tgt_adj.clamp(-6.0, 6.0), q_codes)
+    loss = (err * weights).sum() / weights.sum().clamp_min(1e-6)
+    return loss, {"loss_apc_contrast": float(loss.detach().item()), "apc_contrast_pairs": float(m)}
+
+
+def v8_stage_grad_norms(model: PrestoV8) -> dict[str, float]:
+    """Per-stage L2 gradient norms across all causal stages (for InteractionNode benchmarks)."""
+    stage_prefixes = {
+        "encoder": ("encoder.",),
+        "binding": (
+            "groove_",
+            "pocket_extractor.",
+            "q0_",
+            "mhc_",
+            "pep_",
+            "contact_",
+            "pb_",
+            "pos_energy_",
+            "allele_pool_",
+            "bind_fuse.",
+        ),
+        "processing": ("flank_", "proc_", "junc_", "ctx_encoder.", "default_enzyme_"),
+        "presentation": (
+            "pres_interact.",
+            "pres_ctx_mod.",
+            "pres_kd_",
+            "pres_proc_",
+        ),
+        "ms_obs": ("ms_backbone.", "ms_seq_encoder.", "ms_int_pres_slope_raw."),
+        "recognition": (
+            "missing_rec",
+            "rec_pair_proj.",
+            "unspecified_coreceptor",
+            "no_coreceptor",
+            "tcr_attn.",
+            "recog_interact.",
+            "effector_interact.",
+            "tcell_ordinal_head.",
+        ),
+        "readout": ("output_types.", "readout."),
+    }
+    sums = {k: 0.0 for k in stage_prefixes}
+    for name, p in model.named_parameters():
+        if p.grad is None:
+            continue
+        val = float(p.grad.detach().float().pow(2).sum().item())
+        for st, prefs in stage_prefixes.items():
+            if name.startswith(prefs):
+                sums[st] += val
+                break
+    return {f"grad_{k}": round(math.sqrt(v), 4) for k, v in sums.items()}
+
+
+def compute_v8_allele_swap_loss(
+    model: PrestoV8,
+    groups: Sequence[AlleleSwapGroup],
+    *,
+    temperature: float = 0.50,
+    margin: float = 1.5,
+) -> tuple[torch.Tensor | None, dict[str, float]]:
+    """Bounded pure-Q0 cross-allele binding margin contrast for ``PrestoV8``."""
+    if not groups:
+        return None, {}
+    flat_pairs, spans = flatten_allele_swap_pairs(groups)
+    if not flat_pairs:
+        return None, {}
+    all_seqs: list[str] = []
+    pair_tuples: list[tuple[str, str, str, bool | None]] = []
+    for pep, mhc, _ in flat_pairs:
+        all_seqs.extend((pep, mhc.groove1, mhc.groove2))
+        pair_tuples.append((pep, mhc.groove1, mhc.groove2, mhc.grooves_on_same_chain))
+    enc_pooled, enc_states = model._encode_all(all_seqs)
+    q0 = model._encode_binding_pairs(pair_tuples, enc_pooled, enc_states)
+    z_bind = q0["z_bind"]
+    e_kd = model.output_types.embed_canonical("ic50", device=z_bind.device, dtype=z_bind.dtype)
+    b_kd = model.output_types.prior_bias("ic50", device=z_bind.device, dtype=z_bind.dtype)
+    kd, _ = model.readout(z_bind, e_kd.unsqueeze(0).expand(z_bind.size(0), -1), prior_bias=b_kd)
+
+    temp = max(float(temperature), 1e-4)
+    by_cls: dict[str, list[torch.Tensor]] = {"I": [], "II": []}
+    for cls_k, s0, s1 in spans:
+        if s1 - s0 < 2:
+            continue
+        gap = kd[s0 + 1 : s1] - kd[s0]
+        loss_g = (temp * F.softplus((float(margin) - gap) / temp)).mean()
+        by_cls.setdefault(cls_k, []).append(loss_g)
+
+    cls_means: list[torch.Tensor] = []
+    met: dict[str, float] = {}
+    for cls_k in ("I", "II"):
+        if by_cls[cls_k]:
+            cm = torch.stack(by_cls[cls_k]).mean()
+            cls_means.append(cm)
+            met[f"allele_swap_groups_{cls_k}"] = float(len(by_cls[cls_k]))
+            met[f"loss_allele_swap_{cls_k}"] = float(cm.detach().item())
+    if not cls_means:
+        return None, {}
+    loss = torch.stack(cls_means).mean()
+    met["loss_allele_swap"] = float(loss.detach().item())
+    return loss, met
+
+
+def compute_v8_nested_consistency_loss(
+    model: PrestoV8,
+    sister_pairs: Sequence[tuple[Observation, Observation]],
+) -> tuple[torch.Tensor | None, dict[str, float]]:
+    """Asymmetric stop-grad nested-set consistency: longer sister matches shorter sister's ``kd``.
+
+    Stopping gradient on the shorter (more core-localized) sister prevents Siamese representation
+    collapse where ``Q0`` flattens all ``kd`` predictions to a constant.
+    """
+    if not sister_pairs:
+        return None, {}
+    all_seqs: list[str] = []
+    pair_tuples: list[tuple[str, str, str, bool | None]] = []
+    for obs_a, obs_b in sister_pairs:
+        if not obs_a.mhc or not obs_b.mhc:
+            continue
+        short_obs, long_obs = (
+            (obs_a, obs_b) if len(obs_a.peptide) <= len(obs_b.peptide) else (obs_b, obs_a)
+        )
+        ms, ml = short_obs.mhc[0], long_obs.mhc[0]
+        all_seqs.extend((short_obs.peptide, ms.groove1, ms.groove2))
+        all_seqs.extend((long_obs.peptide, ml.groove1, ml.groove2))
+        pair_tuples.append((short_obs.peptide, ms.groove1, ms.groove2, ms.grooves_on_same_chain))
+        pair_tuples.append((long_obs.peptide, ml.groove1, ml.groove2, ml.grooves_on_same_chain))
+    if not pair_tuples:
+        return None, {}
+    enc_pooled, enc_states = model._encode_all(all_seqs)
+    q0 = model._encode_binding_pairs(pair_tuples, enc_pooled, enc_states)
+    z_bind = q0["z_bind"]
+    e_kd = model.output_types.embed_canonical("ic50", device=z_bind.device, dtype=z_bind.dtype)
+    b_kd = model.output_types.prior_bias("ic50", device=z_bind.device, dtype=z_bind.dtype)
+    kd, _ = model.readout(z_bind, e_kd.unsqueeze(0).expand(z_bind.size(0), -1), prior_bias=b_kd)
+    kd_short = kd[0::2].detach()
+    kd_long = kd[1::2]
+    loss = F.smooth_l1_loss(kd_long, kd_short, beta=0.25)
+    return loss, {"loss_nested_consistency": float(loss.detach().item())}
+
+
+def compute_v8_coreceptor_swap_loss(
+    model: PrestoV8,
+    rows: Sequence[Observation],
+    *,
+    max_rows: int = 32,
+) -> tuple[torch.Tensor | None, dict[str, float]]:
+    """Counterfactual CD8 <-> CD4 coreceptor-swap negative loss on known-coreceptor positives.
+
+    NEVER treats missing/``unknown`` coreceptor as a negative! Only flips ``CD8 <-> CD4`` on
+    real positive T-cell / TCR rows whose actual coreceptor is known, enforcing that a mismatched
+    coreceptor cannot dock productively on the wrong MHC class.
+    """
+    swapped: list[Observation] = []
+    for row in rows:
+        if row.endpoint not in ("tcell_response", "tcr_binding", "tcr_response"):
+            continue
+        if not row.mhc or row.value is None or float(row.value) <= 0.5:
+            continue
+        prov = row.provenance or {}
+        if prov.get("synthetic") or prov.get("synthetic_negative"):
+            continue
+        eff_cr = row.context.coreceptor_override or row.context.coreceptor
+        if eff_cr not in ("CD8", "CD4"):
+            continue
+        opp = "CD4" if eff_cr == "CD8" else "CD8"
+        swapped.append(replace(row, context=replace(row.context, coreceptor_override=opp)))
+    if not swapped:
+        return None, {}
+    if len(swapped) > max_rows:
+        step = max(1, len(swapped) // max_rows)
+        swapped = swapped[::step][:max_rows]
+    b = model.forward_batch(swapped, compute_receptors=False)
+    mu = b["primary_mu"]
+    zeros = torch.zeros_like(mu)
+    loss = F.binary_cross_entropy_with_logits(mu, zeros)
+    return loss, {
+        "loss_coreceptor_swap": float(loss.detach().item()),
+        "coreceptor_swap_n": float(len(swapped)),
+    }
+
+
+def compute_v8_tcr_infonce_loss(
+    model: PrestoV8,
+    rows: Sequence[Observation],
+    *,
+    temperature: float = 0.25,
+    max_pairs: int = 24,
+) -> tuple[torch.Tensor | None, dict[str, float]]:
+    """Frequency-balanced symmetric CLIP/InfoNCE contrast over real paired ``(pMHC, TCR)`` rows.
+
+    NEVER fabricates fake TCR negatives for rows without a TCR! Uses only real positive paired
+    ``(pMHC_i, TCR_i)`` observations in the batch so every TCR and every pMHC appears symmetrically
+    as positive and negative (preventing VDJdb frequency-shortcutting).
+    """
+    selected: list[Observation] = []
+    seen_exact: set[tuple[str, str, str, str, str]] = set()
+    for row in rows:
+        if row.endpoint not in ("tcr_binding", "tcr_response"):
+            continue
+        if not row.mhc or not (row.tcr_a or row.tcr_b):
+            continue
+        if row.value is None or float(row.value) <= 0.5:
+            continue
+        prov = row.provenance or {}
+        if prov.get("synthetic") or prov.get("synthetic_negative"):
+            continue
+        m0 = row.mhc[0]
+        ek = (row.peptide, m0.groove1, m0.groove2, row.tcr_a, row.tcr_b)
+        if ek in seen_exact:
+            continue
+        seen_exact.add(ek)
+        selected.append(row)
+        if len(selected) >= max_pairs:
+            break
+
+    if len(selected) < 2:
+        return None, {}
+
+    pmhc_keys = [(r.peptide, r.mhc[0].groove1, r.mhc[0].groove2) for r in selected]
+    tcr_keys = [(r.tcr_a, r.tcr_b) for r in selected]
+    if len(set(pmhc_keys)) < 2 or len(set(tcr_keys)) < 2:
+        return None, {}
+
+    # Collect all sequences (peptides, 4D MHC, TCRa/b, and any row coreceptors)
+    seq_bag: list[str] = []
+    resolved_recs: dict[str, ReceptorInput] = {}
+    for row in selected:
+        m0 = row.mhc[0]
+        seq_bag.extend((row.peptide, m0.groove1, m0.groove2))
+        if m0.stalk1:
+            seq_bag.append(m0.stalk1)
+        if m0.stalk2:
+            seq_bag.append(m0.stalk2)
+        if row.tcr_a:
+            seq_bag.append(row.tcr_a)
+        if row.tcr_b:
+            seq_bag.append(row.tcr_b)
+        eff_cr = row.context.coreceptor_override or row.context.coreceptor
+        aliases = (
+            ("CD8", "CD4") if eff_cr == "both" else ((eff_cr,) if eff_cr in ("CD8", "CD4") else ())
+        )
+        sp = resolve_row_immune_species(row)
+        for al in aliases:
+            try:
+                rr = resolve_receptor(al, species=sp)
+            except (KeyError, ValueError):
+                rr = resolve_receptor(al)
+            if rr.name not in resolved_recs:
+                resolved_recs[rr.name] = rr
+                if rr.chain1:
+                    seq_bag.append(rr.chain1)
+                if rr.chain2:
+                    seq_bag.append(rr.chain2)
+
+    enc_pooled, enc_states = model._encode_all(seq_bag)
+    pair_tuples = [
+        (r.peptide, r.mhc[0].groove1, r.mhc[0].groove2, r.mhc[0].grooves_on_same_chain)
+        for r in selected
+    ]
+    q0 = model._encode_binding_pairs(pair_tuples, enc_pooled, enc_states)
+    z_bind = q0["z_bind"]  # (M, d)
+    dev, dt = z_bind.device, z_bind.dtype
+    m_n, d = z_bind.shape
+
+    g1_u = torch.stack([enc_pooled[r.mhc[0].groove1] for r in selected], dim=0)
+    g2_u = torch.stack([enc_pooled[r.mhc[0].groove2] for r in selected], dim=0)
+    z_mhc = model.mhc_g_proj(torch.cat([g1_u, g2_u], dim=-1))
+    zero_d = torch.zeros((d,), device=dev, dtype=dt)
+    if any(r.mhc[0].stalk1 for r in selected):
+        s1_u = torch.stack(
+            [enc_pooled[r.mhc[0].stalk1] if r.mhc[0].stalk1 else zero_d for r in selected], dim=0
+        )
+        hs1 = torch.tensor(
+            [1.0 if r.mhc[0].stalk1 else 0.0 for r in selected], device=dev, dtype=dt
+        ).unsqueeze(-1)
+        z_mhc = z_mhc + hs1 * model.mhc_s1_proj(s1_u)
+    if any(r.mhc[0].stalk2 for r in selected):
+        s2_u = torch.stack(
+            [enc_pooled[r.mhc[0].stalk2] if r.mhc[0].stalk2 else zero_d for r in selected], dim=0
+        )
+        hs2 = torch.tensor(
+            [1.0 if r.mhc[0].stalk2 else 0.0 for r in selected], device=dev, dtype=dt
+        ).unsqueeze(-1)
+        z_mhc = z_mhc + hs2 * model.mhc_s2_proj(s2_u)
+
+    rec_vecs = {
+        rn: model._encode_receptor_pair(
+            enc_pooled[rr.chain1] if rr.chain1 else None,
+            enc_pooled[rr.chain2] if rr.chain2 else None,
+            device=dev,
+            dtype=dt,
+        )
+        for rn, rr in resolved_recs.items()
+    }
+    z_cr = torch.stack(
+        [model._resolve_row_coreceptor_vec(r, rec_vecs, device=dev, dtype=dt) for r in selected],
+        dim=0,
+    )
+    zb_in = z_bind.detach() if model.config.detach_q5_upstream else z_bind
+    zm_in = z_mhc.detach() if model.config.detach_q5_upstream else z_mhc
+    z_tcr_mat = model.tcr_attn.encode_pairwise(zb_in, tcr_keys, enc_pooled, enc_states)  # (M, M, d)
+
+    zb_e = zb_in.unsqueeze(1).expand(m_n, m_n, d).reshape(m_n * m_n, d)
+    zm_e = zm_in.unsqueeze(1).expand(m_n, m_n, d).reshape(m_n * m_n, d)
+    zcr_e = z_cr.unsqueeze(1).expand(m_n, m_n, d).reshape(m_n * m_n, d)
+    zt_e = z_tcr_mat.reshape(m_n * m_n, d)
+    z_rc = model.recog_interact(zb_e, zm_e, zcr_e, zt_e)
+    e_tb = model.output_types.embed_canonical("tcr_binding", device=dev, dtype=dt)
+    logits_flat, _ = model.readout(z_rc, e_tb.unsqueeze(0).expand(m_n * m_n, -1))
+    s_mat = logits_flat.view(m_n, m_n).float()
+
+    # Mask false negatives off-diagonal where pMHC_i == pMHC_j or TCR_i == TCR_j
+    fn_mask = torch.zeros((m_n, m_n), dtype=torch.bool, device=dev)
+    for i in range(m_n):
+        for j in range(m_n):
+            if i != j and (pmhc_keys[i] == pmhc_keys[j] or tcr_keys[i] == tcr_keys[j]):
+                fn_mask[i, j] = True
+
+    tau = max(float(temperature), 0.05)
+    s_masked = s_mat.masked_fill(fn_mask, -1e4) / tau
+    targets = torch.arange(m_n, device=dev)
+    valid_rows = (~fn_mask).sum(dim=1) >= 2
+    valid_cols = (~fn_mask).sum(dim=0) >= 2
+    parts: list[torch.Tensor] = []
+    if bool(valid_rows.any().item()):
+        parts.append(F.cross_entropy(s_masked[valid_rows], targets[valid_rows]))
+    if bool(valid_cols.any().item()):
+        parts.append(F.cross_entropy(s_masked.T[valid_cols], targets[valid_cols]))
+    if not parts:
+        return None, {}
+    loss = torch.stack(parts).mean().to(dtype=dt)
+    return loss, {
+        "loss_tcr_infonce": float(loss.detach().item()),
+        "tcr_infonce_pairs": float(m_n),
+    }
+
+
+def compute_v8_mhc_pretrain_loss(
+    model: PrestoV8,
+    mhc_inputs: Sequence[Any],
+    *,
+    species_labels: Sequence[str | None] | None = None,
+    class_labels: Sequence[str | None] | None = None,
+) -> tuple[torch.Tensor | None, dict[str, float]]:
+    """Stage 1B MHC-only structural pretraining (strictly output-only auxiliary heads!).
+
+    Trains the shared ``SequenceEncoder`` + 4-domain MHC projection on:
+      1. ``mhc_class`` (I vs II) strictly as an OUTPUT from ``(g1, g2)`` (never an input!),
+      2. ``mhc_species`` (vertebrate species vocabulary) from ``g1`` & ``g2``,
+      3. ``mhc_pairing`` (real matched ``(g1, g2)`` vs cross-shuffled mismatched pairs),
+      4. ``CD8`` vs ``CD4`` stalk docking (when Class I/II labels & stalks are available).
+    """
+    if not mhc_inputs or model.identity_heads is None:
+        return None, {}
+    dev = next(model.parameters()).device
+    dt = next(model.parameters()).dtype
+    d = model.config.d_model
+
+    seqs: list[str] = []
+    cd8_rec = resolve_receptor("CD8")
+    cd4_rec = resolve_receptor("CD4")
+    for rr in (cd8_rec, cd4_rec):
+        if rr.chain1:
+            seqs.append(rr.chain1)
+        if rr.chain2:
+            seqs.append(rr.chain2)
+    for m in mhc_inputs:
+        seqs.extend((m.groove1, m.groove2))
+        if m.stalk1:
+            seqs.append(m.stalk1)
+        if m.stalk2:
+            seqs.append(m.stalk2)
+    enc_pooled, _ = model._encode_all(seqs)
+
+    g1 = torch.stack([enc_pooled[m.groove1] for m in mhc_inputs], dim=0)
+    g2 = torch.stack([enc_pooled[m.groove2] for m in mhc_inputs], dim=0)
+    g_cat = torch.cat([g1, g2], dim=-1)
+    n = len(mhc_inputs)
+    parts: list[torch.Tensor] = []
+    met: dict[str, float] = {}
+
+    # 1. Output-only MHC class (I=0, II=1)
+    cls_idx: list[int] = []
+    cls_y: list[int] = []
+    for i, m in enumerate(mhc_inputs):
+        cl = (
+            class_labels[i]
+            if (class_labels is not None and class_labels[i] is not None)
+            else (m.class_override or m.mhc_class)
+        )
+        if cl in ("I", "II"):
+            cls_idx.append(i)
+            cls_y.append(0 if cl == "I" else 1)
+    if cls_idx and "mhc_class" in model.identity_heads:
+        ii = torch.tensor(cls_idx, dtype=torch.long, device=dev)
+        y_c = torch.tensor(cls_y, dtype=torch.long, device=dev)
+        l_cls = F.cross_entropy(model.identity_heads["mhc_class"](g_cat.index_select(0, ii)), y_c)
+        parts.append(l_cls)
+        met["loss_stage1b_mhc_class"] = float(l_cls.detach().item())
+
+    # 2. Output-only MHC species
+    sp_vocab = {s.lower(): idx for idx, s in enumerate(model.config.species_vocab)}
+    other_idx = sp_vocab.get("other", len(model.config.species_vocab) - 1)
+    sp_idx: list[int] = []
+    sp_y: list[int] = []
+    for i, m in enumerate(mhc_inputs):
+        sp = (
+            species_labels[i]
+            if (species_labels is not None and species_labels[i] is not None)
+            else (m.species1 or m.species2)
+        )
+        if sp:
+            sp_idx.append(i)
+            sp_y.append(sp_vocab.get(str(sp).strip().lower(), other_idx))
+    if sp_idx and "mhc_species" in model.identity_heads:
+        ii = torch.tensor(sp_idx, dtype=torch.long, device=dev)
+        y_s = torch.tensor(sp_y, dtype=torch.long, device=dev)
+        logits_s = 0.5 * (
+            model.identity_heads["mhc_species"](g1.index_select(0, ii))
+            + model.identity_heads["mhc_species"](g2.index_select(0, ii))
+        )
+        l_sp = F.cross_entropy(logits_s, y_s)
+        parts.append(l_sp)
+        met["loss_stage1b_mhc_species"] = float(l_sp.detach().item())
+
+    # 3. Real matched (g1, g2) vs rolled mismatched (g1, g2_other) pairing
+    if n >= 2 and "mhc_pairing" in model.identity_heads:
+        g2_shuf = torch.roll(g2, shifts=1, dims=0)
+        keep_neg = [i for i in range(n) if mhc_inputs[i].groove2 != mhc_inputs[(i - 1) % n].groove2]
+        if keep_neg:
+            ni = torch.tensor(keep_neg, dtype=torch.long, device=dev)
+            pos_logits = model.identity_heads["mhc_pairing"](g_cat)
+            neg_logits = model.identity_heads["mhc_pairing"](
+                torch.cat([g1.index_select(0, ni), g2_shuf.index_select(0, ni)], dim=-1)
+            )
+            l_pair = 0.5 * (
+                F.cross_entropy(pos_logits, torch.ones(n, dtype=torch.long, device=dev))
+                + F.cross_entropy(
+                    neg_logits, torch.zeros(len(keep_neg), dtype=torch.long, device=dev)
+                )
+            )
+            parts.append(l_pair)
+            met["loss_stage1b_mhc_pairing"] = float(l_pair.detach().item())
+
+    # 4. CD8 vs CD4 stalk docking on 4D MHC ectodomain
+    if cls_idx:
+        ii = torch.tensor(cls_idx, dtype=torch.long, device=dev)
+        z_mhc = model.mhc_g_proj(g_cat)
+        zero_d = torch.zeros((d,), device=dev, dtype=dt)
+        if any(m.stalk1 for m in mhc_inputs):
+            s1 = torch.stack(
+                [enc_pooled[m.stalk1] if m.stalk1 else zero_d for m in mhc_inputs], dim=0
+            )
+            hs1 = torch.tensor(
+                [1.0 if m.stalk1 else 0.0 for m in mhc_inputs], device=dev, dtype=dt
+            ).unsqueeze(-1)
+            z_mhc = z_mhc + hs1 * model.mhc_s1_proj(s1)
+        if any(m.stalk2 for m in mhc_inputs):
+            s2 = torch.stack(
+                [enc_pooled[m.stalk2] if m.stalk2 else zero_d for m in mhc_inputs], dim=0
+            )
+            hs2 = torch.tensor(
+                [1.0 if m.stalk2 else 0.0 for m in mhc_inputs], device=dev, dtype=dt
+            ).unsqueeze(-1)
+            z_mhc = z_mhc + hs2 * model.mhc_s2_proj(s2)
+        z_m_sub = z_mhc.index_select(0, ii)
+        z0 = torch.zeros_like(z_m_sub)
+        z_pop = (
+            model.tcr_attn.population_repertoire_tcr.to(device=dev, dtype=dt)
+            .unsqueeze(0)
+            .expand(len(cls_idx), -1)
+        )
+        e_dock = (
+            model.output_types.embed_canonical("receptor_docking", device=dev, dtype=dt)
+            .unsqueeze(0)
+            .expand(len(cls_idx), -1)
+        )
+        rv8 = model._encode_receptor_pair(
+            enc_pooled[cd8_rec.chain1] if cd8_rec.chain1 else None,
+            enc_pooled[cd8_rec.chain2] if cd8_rec.chain2 else None,
+            device=dev,
+            dtype=dt,
+        )
+        rv4 = model._encode_receptor_pair(
+            enc_pooled[cd4_rec.chain1] if cd4_rec.chain1 else None,
+            enc_pooled[cd4_rec.chain2] if cd4_rec.chain2 else None,
+            device=dev,
+            dtype=dt,
+        )
+        l8, _ = model.readout(
+            model.recog_interact(z0, z_m_sub, rv8.unsqueeze(0).expand(len(cls_idx), -1), z_pop),
+            e_dock,
+        )
+        l4, _ = model.readout(
+            model.recog_interact(z0, z_m_sub, rv4.unsqueeze(0).expand(len(cls_idx), -1), z_pop),
+            e_dock,
+        )
+        y8 = torch.tensor([1.0 if y == 0 else 0.0 for y in cls_y], device=dev, dtype=dt)
+        l_dock = 0.5 * (
+            F.binary_cross_entropy_with_logits(l8, y8)
+            + F.binary_cross_entropy_with_logits(l4, 1.0 - y8)
+        )
+        parts.append(l_dock)
+        met["loss_stage1b_docking"] = float(l_dock.detach().item())
+
+    if not parts:
+        return None, {}
+    loss = torch.stack(parts).mean()
+    met["loss_stage1b_total"] = float(loss.detach().item())
+    return loss, met
+
+
+def compute_v8_dia_dda_contrast_loss(
+    model: PrestoV8,
+    peptides: Sequence[str],
+    target_deltas: Sequence[float],
+    *,
+    dia_assay: dict[str, str] | None = None,
+    dda_assay: dict[str, str] | None = None,
+) -> tuple[torch.Tensor | None, dict[str, float]]:
+    """Paired within-sample DIA-vs-DDA MS intensity contrast (biological abundance cancels!).
+
+    Supervises ``elution_quantity_dia(z_ms, e_dia) - elution_quantity_dda(z_ms, e_dda)``
+    against centered ``log10(DIA) - log10(DDA)`` via Smooth-L1 + Pearson correlation,
+    supervising BOTH the distinct DIA vs. DDA intensity heads AND the 10 orthogonal low-rank
+    ``MS_ASSAY_VOCAB`` covariates without touching Q0/Q3!
+    """
+    if len(peptides) < 3:
+        return None, {}
+    dev = next(model.parameters()).device
+    dt = next(model.parameters()).dtype
+    dia_m = dia_assay or {
+        "acquisition_scheme": "dia",
+        "analyzer_family": "orbitrap_high_res",
+        "ion_mobility": "none",
+        "fragmentation_mode": "hcd",
+        "search_mode": "spectral_library_dia",
+    }
+    dda_m = dda_assay or {
+        "acquisition_scheme": "dda",
+        "analyzer_family": "orbitrap_high_res",
+        "ion_mobility": "none",
+        "fragmentation_mode": "hcd",
+        "search_mode": "hybrid",
+    }
+    mu_dia, _ = model.predict_ms_intensity_component(peptides, paradigm="dia", ms_assay=dia_m)
+    mu_dda, _ = model.predict_ms_intensity_component(peptides, paradigm="dda", ms_assay=dda_m)
+    pred_d = (mu_dia - mu_dda).float()
+    tgt_d = torch.tensor(target_deltas, device=dev, dtype=torch.float32)
+
+    pred_c = pred_d - pred_d.mean()
+    tgt_c = tgt_d - tgt_d.mean()
+    l_reg = F.smooth_l1_loss(pred_c, tgt_c, beta=0.25)
+    denom = torch.sqrt(pred_c.pow(2).sum().clamp_min(1e-6) * tgt_c.pow(2).sum().clamp_min(1e-6))
+    corr = (pred_c * tgt_c).sum() / denom
+    loss = (l_reg + 0.15 * (1.0 - corr)).to(dtype=dt)
+    return loss, {
+        "loss_dia_dda_contrast": float(loss.detach().item()),
+        "dia_dda_train_pearson": float(corr.detach().item()),
+    }
+
+
+def resolve_v8_progressive_stage(
+    step: int,
+    total_steps: int,
+    *,
+    stage_fracs: tuple[float, float, float, float, float] = (0.05, 0.17, 0.54, 0.12, 0.12),
+    stage1b_mhc_weight: float = 0.0,
+) -> dict[str, Any]:
+    """Map optimizer step -> active stage of Presto V8.5e 5-stage progressive curriculum.
+
+    Stages (with full replay & targeted Q1/Q4_ms LR dampening, zero hard freezes):
+      1. ``stage1_identifiability``: Stage 1A (MHC-free Q1+Q4_ms+DIA/DDA pre-anchoring);
+         optional Stage 1B MHC-only class/species aux is strictly opt-in (default ``0.0``
+         because coarse MHC class/species pretraining before Q0 collapses intra-class
+         Class II pocket polymorphism in controlled Exp 1 micro-ablations).
+      2. ``stage2_q0_binding``: Unlock Q0 ``poly_grid_geom_attn`` (binding + stability +
+         yeast + crystals + allele_swap) + gentle Stage 1A replay.
+      3. ``stage3_q3_elution_ms``: Unlock Q3 presentation + MS elution + APC KOs + Wave 11
+         DIA/DDA intensities, dampening Q1/Q4_ms LR to ``0.2x`` to prevent MS-bias drift!
+      4. ``stage4_q5a_immunogenicity``: Unlock 4-way Q5 coreceptor + population T-cell & NK
+         + counterfactual ``CD8 <-> CD4`` ``coreceptor_swap`` negatives + Stages 1-3 replay.
+      5. ``stage5_q5b_tcr_polish``: Unlock localized TCR ``_LocalizedTCRAttention`` +
+         symmetric ``tcr_infonce`` + full 11-family Protected-Core FAMO joint polish.
+    """
+    tot = max(5, int(total_steps))
+    s = max(1, min(int(step), tot))
+    f1, f2, f3, f4, _ = stage_fracs
+    b1 = max(1, int(round(tot * f1)))
+    b2 = max(b1 + 1, int(round(tot * (f1 + f2))))
+    b3 = max(b2 + 1, int(round(tot * (f1 + f2 + f3))))
+    b4 = max(b3 + 1, int(round(tot * (f1 + f2 + f3 + f4))))
+    m_w = max(0.0, float(stage1b_mhc_weight))
+
+    if s <= b1:
+        return {
+            "stage_id": 1,
+            "stage_name": "stage1_identifiability",
+            "q14_lr_scale": 1.0,
+            "ms_dedicated_lr_scale": 1.0,
+            "mhc_pretrain_weight": m_w,
+            "dia_dda_weight": 0.25,
+            "enable_q0": False,
+            "enable_elution": False,
+            "enable_wave11_intensity": False,
+            "enable_tcell": False,
+            "enable_tcr": False,
+            "stage_start": 1,
+            "stage_end": b1,
+            "elution_stage_start": b2 + 1,
+        }
+    if s <= b2:
+        return {
+            "stage_id": 2,
+            "stage_name": "stage2_q0_binding",
+            "q14_lr_scale": 0.5,
+            "ms_dedicated_lr_scale": 0.5,
+            "mhc_pretrain_weight": 0.25 * m_w,
+            "dia_dda_weight": 0.10,
+            "enable_q0": True,
+            "enable_elution": False,
+            "enable_wave11_intensity": False,
+            "enable_tcell": False,
+            "enable_tcr": False,
+            "stage_start": b1 + 1,
+            "stage_end": b2,
+            "elution_stage_start": b2 + 1,
+        }
+    if s <= b3:
+        return {
+            "stage_id": 3,
+            "stage_name": "stage3_q3_elution_ms",
+            "q14_lr_scale": 0.2,
+            "ms_dedicated_lr_scale": 0.5,
+            "mhc_pretrain_weight": 0.10 * m_w,
+            "dia_dda_weight": 0.10,
+            "enable_q0": True,
+            "enable_elution": True,
+            "enable_wave11_intensity": True,
+            "enable_tcell": False,
+            "enable_tcr": False,
+            "stage_start": b2 + 1,
+            "stage_end": b3,
+            "elution_stage_start": b2 + 1,
+        }
+    if s <= b4:
+        return {
+            "stage_id": 4,
+            "stage_name": "stage4_q5a_immunogenicity",
+            "q14_lr_scale": 0.2,
+            "ms_dedicated_lr_scale": 0.5,
+            "mhc_pretrain_weight": 0.05 * m_w,
+            "dia_dda_weight": 0.08,
+            "enable_q0": True,
+            "enable_elution": True,
+            "enable_wave11_intensity": True,
+            "enable_tcell": True,
+            "enable_tcr": False,
+            "stage_start": b3 + 1,
+            "stage_end": b4,
+            "elution_stage_start": b2 + 1,
+        }
+    return {
+        "stage_id": 5,
+        "stage_name": "stage5_q5b_tcr_polish",
+        "q14_lr_scale": 0.2,
+        "ms_dedicated_lr_scale": 0.5,
+        "mhc_pretrain_weight": 0.05 * m_w,
+        "dia_dda_weight": 0.08,
+        "enable_q0": True,
+        "enable_elution": True,
+        "enable_wave11_intensity": True,
+        "enable_tcell": True,
+        "enable_tcr": True,
+        "stage_start": b4 + 1,
+        "stage_end": tot,
+        "elution_stage_start": b2 + 1,
+    }
+
+
+class StageAnchorRegularizer:
+    """Elastic Weight Consolidation (EWC) / quadratic anchor across progressive stages.
+
+    Snapshots selected parameter groups (e.g. Stage-2 ``Q0`` binding/stability parameters)
+    before Stage 3 unlocks, optionally accumulating empirical diagonal Fisher importance
+    from Stage-2 batches so downstream stages can sharpen unseen alleles without drifting
+    Stage-2 binding/stability directions.
+    """
+
+    DEFAULT_Q0_PREFIXES: tuple[str, ...] = (
+        "q0_",
+        "groove_",
+        "pocket_extractor.",
+        "pep_",
+        "pb_",
+        "mhc_contact_",
+        "contact_",
+        "pos_energy_",
+        "allele_pool_",
+        "bind_fuse.",
+    )
+
+    def __init__(self, prefixes: Sequence[str] | None = None) -> None:
+        self.prefixes: tuple[str, ...] = tuple(prefixes or self.DEFAULT_Q0_PREFIXES)
+        self.anchor_params: dict[str, torch.Tensor] = {}
+        self.fisher_diag: dict[str, torch.Tensor] = {}
+        self._fisher_steps: int = 0
+        self._finalized: bool = False
+
+    def snapshot(self, model: PrestoV8) -> int:
+        """Record current parameter values as the stage anchor."""
+        self.anchor_params.clear()
+        self.fisher_diag.clear()
+        self._fisher_steps = 0
+        self._finalized = False
+        n_tensors = 0
+        for name, p in model.named_parameters():
+            if not p.requires_grad:
+                continue
+            if name.startswith(self.prefixes):
+                self.anchor_params[name] = p.detach().float().clone()
+                n_tensors += 1
+        return n_tensors
+
+    def accumulate_fisher(self, model: PrestoV8) -> None:
+        """Accumulate squared gradients into empirical diagonal Fisher importance."""
+        if not self.anchor_params:
+            return
+        any_grad = False
+        for name, p in model.named_parameters():
+            if name not in self.anchor_params or p.grad is None:
+                continue
+            g2 = p.grad.detach().float().pow(2)
+            if name not in self.fisher_diag:
+                self.fisher_diag[name] = g2.clone()
+            else:
+                self.fisher_diag[name].add_(g2)
+            any_grad = True
+        if any_grad:
+            self._fisher_steps += 1
+            self._finalized = False
+
+    def finalize_fisher(self) -> None:
+        """Normalize diagonal Fisher weights to unit mean (clamped ``[0.1, 10.0]``)."""
+        if not self.fisher_diag or self._fisher_steps <= 0:
+            self._finalized = True
+            return
+        total_sum = 0.0
+        total_numel = 0
+        for f in self.fisher_diag.values():
+            total_sum += float(f.sum().item())
+            total_numel += int(f.numel())
+        mean_f = total_sum / max(1, total_numel)
+        if mean_f <= 1e-12:
+            self.fisher_diag.clear()
+            self._finalized = True
+            return
+        inv_mean = 1.0 / mean_f
+        for name in list(self.fisher_diag.keys()):
+            self.fisher_diag[name] = (self.fisher_diag[name] * inv_mean).clamp(0.1, 10.0)
+        self._finalized = True
+
+    def penalty(self, model: PrestoV8) -> torch.Tensor | None:
+        """Return mean-normalized Fisher-weighted quadratic drift penalty."""
+        if not self.anchor_params:
+            return None
+        if self.fisher_diag and not self._finalized:
+            self.finalize_fisher()
+        dev = next(model.parameters()).device
+        dt = next(model.parameters()).dtype
+        total = torch.zeros((), device=dev, dtype=torch.float32)
+        numel = 0
+        for name, p in model.named_parameters():
+            anc = self.anchor_params.get(name)
+            if anc is None or not p.requires_grad:
+                continue
+            diff2 = (p.float() - anc.to(device=dev)).pow(2)
+            f_w = self.fisher_diag.get(name)
+            if f_w is not None:
+                diff2 = diff2 * f_w.to(device=dev)
+            total = total + diff2.sum()
+            numel += int(p.numel())
+        if numel <= 0:
+            return None
+        return (total / float(numel)).to(dtype=dt)
+
+
+def train_step_v8(
+    model: PrestoV8,
+    optimizer: torch.optim.Optimizer,
+    rows: Sequence[Observation],
+    *,
+    receptors: Sequence[str | ReceptorInput] = ("CD8", "CD4", "coreceptor_independent"),
+    neg_focal_gamma: float = 1.5,
+    elution_listwise_weight: float = 0.25,
+    quant_pairwise_weight: float = 0.35,
+    docking_loss_weight: float = 0.25,
+    tcell_rank_weight: float = 0.15,
+    core_align_weight: float = 0.0,
+    nested_sister_pairs: Sequence[tuple[Observation, Observation]] = (),
+    nested_consistency_weight: float = 0.0,
+    apc_contrast_rows: Sequence[Observation] = (),
+    apc_contrast_weight: float = 0.25,
+    allele_swap_groups: Sequence[AlleleSwapGroup] = (),
+    allele_swap_weight: float = 0.0,
+    allele_swap_temperature: float = 0.50,
+    allele_swap_margin: float = 1.5,
+    coreceptor_swap_weight: float = 0.08,
+    tcr_infonce_weight: float = 0.15,
+    tcr_infonce_temperature: float = 0.25,
+    mhc_pretrain_inputs: Sequence[Any] = (),
+    mhc_pretrain_weight: float = 0.0,
+    dia_dda_pairs: Sequence[tuple[str, float]] = (),
+    dia_dda_weight: float = 0.0,
+    stage_anchor: StageAnchorRegularizer | None = None,
+    stage_anchor_weight: float = 0.0,
+    max_grad_norm: float = 5.0,
+    micro_batch_max_rows: int = 0,
+    use_bf16: bool = False,
+    use_fp16: bool = False,
+    grad_scaler: Any | None = None,
+    famo_balancer: FAMOBalancer | None = None,
+) -> dict[str, float]:
+    """Execute one exact-parity microbatched V8 gradient step with unified FAMO & bf16/fp16 AMP."""
+    model.train()
+    optimizer.zero_grad(set_to_none=True)
+    dev_type = next(model.parameters()).device.type
+    amp_enabled = bool(use_bf16 or use_fp16) and dev_type == "cuda"
+    amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
+    amp_ctx = torch.autocast(device_type=dev_type, dtype=amp_dtype, enabled=amp_enabled)
+    use_scaler = bool(grad_scaler is not None and use_fp16 and not use_bf16 and dev_type == "cuda")
+
+    has_grad = False
+
+    def _backward(loss_t: torch.Tensor) -> None:
+        nonlocal has_grad
+        has_grad = True
+        if use_scaler and grad_scaler is not None:
+            grad_scaler.scale(loss_t).backward()
+        else:
+            loss_t.backward()
+
+    plan = _build_v8_plan(rows, famo_balancer=famo_balancer)
+    chunks = _pack_v8_atomic_microbatches(rows, micro_batch_max_rows)
+    agg: dict[str, float] = {}
+    for ch in chunks:
+        with amp_ctx:
+            lc, mc = _compute_v8_chunk(
+                model,
+                ch,
+                plan,
+                receptors=receptors,
+                neg_focal_gamma=neg_focal_gamma,
+                elution_listwise_weight=elution_listwise_weight,
+                quant_pairwise_weight=quant_pairwise_weight,
+                docking_loss_weight=docking_loss_weight,
+                tcell_rank_weight=tcell_rank_weight,
+                core_align_weight=core_align_weight,
+            )
+        _backward(lc)
+        for k, v in mc.items():
+            agg[k] = agg.get(k, 0.0) + v
+
+    if nested_sister_pairs and nested_consistency_weight > 0.0:
+        with amp_ctx:
+            nl, nm = compute_v8_nested_consistency_loss(model, nested_sister_pairs)
+        if nl is not None:
+            _backward(float(nested_consistency_weight) * nl)
+            agg.update(nm)
+            agg["loss_total"] = agg.get("loss_total", 0.0) + float(
+                nested_consistency_weight
+            ) * float(nl.detach().item())
+
+    if apc_contrast_rows and apc_contrast_weight > 0.0:
+        with amp_ctx:
+            cl, cm = compute_v8_apc_contrast_loss(model, apc_contrast_rows)
+        if cl is not None:
+            ew = (
+                float(plan.fixed_famo_weights["apc_contrast"])
+                if (
+                    plan.fixed_famo_weights is not None
+                    and "apc_contrast" in plan.fixed_famo_weights
+                )
+                else float(apc_contrast_weight)
+            )
+            _backward(ew * cl)
+            agg.update(cm)
+            agg["loss_total"] = agg.get("loss_total", 0.0) + ew * float(cl.detach().item())
+
+    if allele_swap_groups and allele_swap_weight > 0.0:
+        with amp_ctx:
+            al, am = compute_v8_allele_swap_loss(
+                model,
+                allele_swap_groups,
+                temperature=allele_swap_temperature,
+                margin=allele_swap_margin,
+            )
+        if al is not None:
+            _backward(float(allele_swap_weight) * al)
+            agg.update(am)
+            agg["loss_total"] = agg.get("loss_total", 0.0) + float(allele_swap_weight) * float(
+                al.detach().item()
+            )
+
+    if rows and coreceptor_swap_weight > 0.0:
+        with amp_ctx:
+            csl, csm = compute_v8_coreceptor_swap_loss(model, rows)
+        if csl is not None:
+            _backward(float(coreceptor_swap_weight) * csl)
+            agg.update(csm)
+            agg["loss_total"] = agg.get("loss_total", 0.0) + float(coreceptor_swap_weight) * float(
+                csl.detach().item()
+            )
+
+    if rows and tcr_infonce_weight > 0.0:
+        with amp_ctx:
+            til, tim = compute_v8_tcr_infonce_loss(model, rows, temperature=tcr_infonce_temperature)
+        if til is not None:
+            _backward(float(tcr_infonce_weight) * til)
+            agg.update(tim)
+            agg["loss_total"] = agg.get("loss_total", 0.0) + float(tcr_infonce_weight) * float(
+                til.detach().item()
+            )
+
+    if mhc_pretrain_inputs and mhc_pretrain_weight > 0.0:
+        with amp_ctx:
+            ml, mm = compute_v8_mhc_pretrain_loss(model, mhc_pretrain_inputs)
+        if ml is not None:
+            _backward(float(mhc_pretrain_weight) * ml)
+            agg.update(mm)
+            agg["loss_total"] = agg.get("loss_total", 0.0) + float(mhc_pretrain_weight) * float(
+                ml.detach().item()
+            )
+
+    if dia_dda_pairs and dia_dda_weight > 0.0:
+        with amp_ctx:
+            dl, dm = compute_v8_dia_dda_contrast_loss(
+                model,
+                [p for p, _ in dia_dda_pairs],
+                [d for _, d in dia_dda_pairs],
+            )
+        if dl is not None:
+            _backward(float(dia_dda_weight) * dl)
+            agg.update(dm)
+            agg["loss_total"] = agg.get("loss_total", 0.0) + float(dia_dda_weight) * float(
+                dl.detach().item()
+            )
+
+    if stage_anchor is not None and stage_anchor_weight > 0.0:
+        with amp_ctx:
+            anc_l = stage_anchor.penalty(model)
+        if anc_l is not None:
+            _backward(float(stage_anchor_weight) * anc_l)
+            agg["loss_stage_anchor"] = float(anc_l.detach().item())
+            agg["loss_total"] = agg.get("loss_total", 0.0) + float(stage_anchor_weight) * float(
+                anc_l.detach().item()
+            )
+
+    if famo_balancer is not None:
+        fl = {fam: agg[f"loss_{fam}"] for fam in famo_balancer.families if f"loss_{fam}" in agg}
+        if fl:
+            famo_balancer.update(fl)
+
+    if use_scaler and has_grad and grad_scaler is not None:
+        grad_scaler.unscale_(optimizer)
+    agg.update(v8_stage_grad_norms(model))
+    gnorm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm).item())
+    if has_grad:
+        if use_scaler and grad_scaler is not None:
+            grad_scaler.step(optimizer)
+            grad_scaler.update()
+        else:
+            optimizer.step()
+    agg["gnorm"] = gnorm
+    agg["micro_batches"] = float(len(chunks))
+    agg.setdefault("loss_total", 0.0)
+    return agg
+
+
+def build_v8_param_groups(
+    model: PrestoV8,
+    *,
+    lr: float = 3e-4,
+    weight_decay: float = 1e-2,
+    q0_lr_mult: float = 1.5,
+    scalar_lr_mult: float = 4.0,
+) -> list[dict[str, Any]]:
+    """Build clean AdamW parameter groups for PrestoV8 (zero WD on norms/biases/scalars/embs)."""
+    scalar_params: list[torch.nn.Parameter] = []
+    q0_decay: list[torch.nn.Parameter] = []
+    q0_nodecay: list[torch.nn.Parameter] = []
+    q14_decay: list[torch.nn.Parameter] = []
+    q14_nodecay: list[torch.nn.Parameter] = []
+    ms_ded_decay: list[torch.nn.Parameter] = []
+    ms_ded_nodecay: list[torch.nn.Parameter] = []
+    core_decay: list[torch.nn.Parameter] = []
+    core_nodecay: list[torch.nn.Parameter] = []
+
+    q0_prefixes = (
+        "q0_",
+        "groove_",
+        "pocket_extractor.",
+        "pep_",
+        "pb_",
+        "mhc_contact_",
+        "contact_",
+        "pos_energy_",
+        "allele_pool_",
+        "bind_fuse.",
+    )
+    ms_ded_prefixes = (
+        "ms_backbone.",
+        "ms_seq_encoder.",
+    )
+    q14_prefixes = (
+        "flank_",
+        "proc_",
+        "junc_",
+    ) + (() if bool(model.config.dedicated_ms_encoder) else ms_ded_prefixes)
+    scalar_keys = (
+        "pres_kd_slope_raw",
+        "pres_kd_center",
+        "pres_proc_scale_raw",
+    )
+
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if any(k in name for k in scalar_keys):
+            scalar_params.append(p)
+            continue
+        is_ms_axis = name.startswith(("output_types.ms_axis_emb.", "output_types.ms_axis_proj."))
+        no_wd = (not is_ms_axis) and (
+            p.ndim < 2
+            or name.endswith(".bias")
+            or "norm" in name.lower()
+            or "emb" in name.lower()
+            or name.startswith("output_types.")
+        )
+        if name.startswith(q0_prefixes):
+            (q0_nodecay if no_wd else q0_decay).append(p)
+        elif bool(model.config.dedicated_ms_encoder) and name.startswith(ms_ded_prefixes):
+            (ms_ded_nodecay if no_wd else ms_ded_decay).append(p)
+        elif name.startswith(q14_prefixes):
+            (q14_nodecay if no_wd else q14_decay).append(p)
+        else:
+            (core_nodecay if no_wd else core_decay).append(p)
+
+    groups: list[dict[str, Any]] = []
+    if scalar_params:
+        groups.append(
+            {
+                "params": scalar_params,
+                "lr": lr * scalar_lr_mult,
+                "lr_mult": float(scalar_lr_mult),
+                "group_tag": "scalar",
+                "weight_decay": 0.0,
+            }
+        )
+    if q0_decay:
+        groups.append(
+            {
+                "params": q0_decay,
+                "lr": lr * q0_lr_mult,
+                "lr_mult": float(q0_lr_mult),
+                "group_tag": "q0",
+                "weight_decay": weight_decay,
+            }
+        )
+    if q0_nodecay:
+        groups.append(
+            {
+                "params": q0_nodecay,
+                "lr": lr * q0_lr_mult,
+                "lr_mult": float(q0_lr_mult),
+                "group_tag": "q0",
+                "weight_decay": 0.0,
+            }
+        )
+    if q14_decay:
+        groups.append(
+            {
+                "params": q14_decay,
+                "lr": lr,
+                "lr_mult": 1.0,
+                "group_tag": "q14_anchor",
+                "weight_decay": weight_decay,
+            }
+        )
+    if q14_nodecay:
+        groups.append(
+            {
+                "params": q14_nodecay,
+                "lr": lr,
+                "lr_mult": 1.0,
+                "group_tag": "q14_anchor",
+                "weight_decay": 0.0,
+            }
+        )
+    if ms_ded_decay:
+        groups.append(
+            {
+                "params": ms_ded_decay,
+                "lr": lr,
+                "lr_mult": 1.0,
+                "group_tag": "ms_dedicated",
+                "weight_decay": weight_decay,
+            }
+        )
+    if ms_ded_nodecay:
+        groups.append(
+            {
+                "params": ms_ded_nodecay,
+                "lr": lr,
+                "lr_mult": 1.0,
+                "group_tag": "ms_dedicated",
+                "weight_decay": 0.0,
+            }
+        )
+    if core_decay:
+        groups.append(
+            {
+                "params": core_decay,
+                "lr": lr,
+                "lr_mult": 1.0,
+                "group_tag": "core",
+                "weight_decay": weight_decay,
+            }
+        )
+    if core_nodecay:
+        groups.append(
+            {
+                "params": core_nodecay,
+                "lr": lr,
+                "lr_mult": 1.0,
+                "group_tag": "core",
+                "weight_decay": 0.0,
+            }
+        )
+    return groups
+
+
+__all__ = [
+    "StageAnchorRegularizer",
+    "UNIFIED_FAMO_FAMILIES",
+    "build_v8_param_groups",
+    "compute_v8_allele_swap_loss",
+    "compute_v8_apc_contrast_loss",
+    "compute_v8_coreceptor_swap_loss",
+    "compute_v8_dia_dda_contrast_loss",
+    "compute_v8_mhc_pretrain_loss",
+    "compute_v8_nested_consistency_loss",
+    "compute_v8_tcr_infonce_loss",
+    "heteroscedastic_tobit_loss",
+    "resolve_v8_progressive_stage",
+    "train_step_v8",
+    "v8_stage_grad_norms",
+]

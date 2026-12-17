@@ -1,0 +1,49 @@
+{
+  "experiment_id": "2026-12-12_1815_antigravity_presto-v6-v5-smartneg-contrasts-ema",
+  "agent": "antigravity_gemini4_neon",
+  "branch": "feat/v6-unified-causal-presto",
+  "backend": "colab",
+  "runs": [
+    {
+      "run_name": "V6_v5_smartneg_L15M",
+      "size_preset": "L_15M",
+      "requested_gpu": "A100",
+      "steps": 10000,
+      "batch_size": 256,
+      "lr": 0.00035,
+      "warmup_steps": 400,
+      "eval_every_steps": 1000,
+      "seed": 42,
+      "use_thymic_tolerance": false,
+      "outputs_dir": "modal_runs/2026-12-12_presto-v6_colab_A100_v5_smartneg_L15M"
+    },
+    {
+      "run_name": "V6_v5_smartneg_M5M",
+      "size_preset": "M_5.3M",
+      "requested_gpu": "L4",
+      "steps": 8000,
+      "batch_size": 256,
+      "lr": 0.0004,
+      "warmup_steps": 300,
+      "eval_every_steps": 1000,
+      "seed": 42,
+      "use_thymic_tolerance": false,
+      "outputs_dir": "modal_runs/2026-12-12_presto-v6_colab_L4_v5_smartneg_M5M"
+    }
+  ],
+  "test_accessed": false,
+  "v5_upgrades": {
+    "use_thymic_tolerance": false,
+    "hl_detector_bias_calibration": true,
+    "allele_swap_pool_q0_infonce": "16 anchors/class x 16 disjoint-allele MS negatives, w=0.20, temp=0.25",
+    "tcell_within_mhc_family_pairwise_rank": "w=0.15",
+    "causal_cross_endpoint_negatives": "IC50>=20k nM & HL<=5min -> soft elut/tcell negs, cosine_decay 1.0->0.20, max 48/step",
+    "synthetic_negative_layerer": "avg_fraction=0.10, cosine_decay (pocket-scrambled + AA-random binding + cross-class swaps; supported_interventions=() so KOs are 100% real Hitlist)",
+    "otf_elution_decoys": "70% parent-len matched, k_same_protein=2, k_hard 0->2 (pool=24, start=0.20, w=0.75)",
+    "apc_contrasts_stratified": "32 pairs/step stratified across all 20 real Hitlist studies (all 302k rows on >=45GB RAM), w=0.30",
+    "every_output_stratified_per_batch": "stab_buckets (cls x endpoint x detector), tc_i/ii_buckets (4 assay families), q1_buckets (proteasome/i20S/degradomics/TAP), apc_buckets",
+    "ema_decay": 0.995,
+    "famo_floor": "min_weight=0.12, prior={elution:0.44, affinity:0.28, stability:0.16, tcell:0.12}",
+    "per_module_grad_norm_telemetry": true
+  }
+}

@@ -369,24 +369,40 @@ def _normalize_ms_assay(row_dict: dict[str, Any]) -> dict[str, str]:
                 out["alkylation_state"] = "unalkylated"
 
     prep = _s(row_dict.get("prep_protocol")).lower()
-    if prep in ("acid_elution_ip", "mild_acid_surface", "soluble_mhc", "enzymatic_digest"):
+    if prep in (
+        "acid_elution_ip",
+        "mild_acid_surface",
+        "soluble_mhc",
+        "strep_tag_ip",
+        "mapp_proteasome_ip",
+        "enzymatic_digest",
+        "ultrafiltration",
+        "whole_cell_lysate",
+        "synthetic_assay",
+    ):
         out["prep_protocol"] = prep
 
     smode = _s(row_dict.get("search_mode")).lower()
     if smode in ("database_search", "de_novo", "hybrid"):
         out["search_mode"] = smode
 
-    tier = _s(row_dict.get("ms1_resolution_tier")).lower()
-    if tier in ("high_res", "medium_res", "low_res"):
-        out["ms1_resolution_tier"] = tier
+    eng = (
+        _s(row_dict.get("search_engine")) + " " + _s(row_dict.get("search_engine_family"))
+    ).lower()
+    if any(tok in eng for tok in ("ms2rescore", "msbooster", "prosit", "dia-nn", "diann")):
+        out["rescoring_method"] = "dl_neural_rescore"
+    elif any(tok in eng for tok in ("percolator", "mokapot")):
+        out["rescoring_method"] = "ml_percolator"
 
+    tier = _s(row_dict.get("ms1_resolution_tier")).lower()
     acq = _s(row_dict.get("acquisition_mode")).lower()
     inst = _s(row_dict.get("instrument")).lower()
     inst_fam = _s(row_dict.get("instrument_family")).lower()
-    if acq or inst or inst_fam:
+    if acq or inst or inst_fam or tier:
         is_dia = "dia" in acq or "independent" in acq or "swath" in acq
         is_dda = "dda" in acq or "dependent" in acq
         is_tims = "timstof" in inst or "pasef" in acq or "pasef" in inst or inst_fam == "timstof"
+        is_faims = "faims" in inst or "faims" in acq
         is_orbi = inst_fam == "orbitrap" or any(
             tok in inst
             for tok in (
@@ -401,15 +417,37 @@ def _normalize_ms_assay(row_dict: dict[str, Any]) -> dict[str, str]:
             )
         )
         if is_dia and is_tims:
-            out["acquisition_mode"] = "dia_timstof"
+            out["acquisition_scheme"] = "dia_pasef"
         elif is_dia:
-            out["acquisition_mode"] = "dia_orbitrap"
+            out["acquisition_scheme"] = "dia"
         elif is_dda and is_tims:
-            out["acquisition_mode"] = "dda_timstof_pasef"
-        elif is_dda and is_orbi:
-            out["acquisition_mode"] = "dda_orbitrap"
-        elif "ion trap" in inst or "ltq" in inst or inst_fam == "ion_trap":
-            out["acquisition_mode"] = "low_res_iontrap"
+            out["acquisition_scheme"] = "dda_pasef"
+        elif is_dda:
+            out["acquisition_scheme"] = "dda"
+        elif "prm" in acq or "mrm" in acq or "srm" in acq or "surequant" in acq:
+            out["acquisition_scheme"] = "targeted_ms2"
+        elif "tomahaq" in acq:
+            out["acquisition_scheme"] = "targeted_ms3"
+
+        if is_tims:
+            out["analyzer_family"] = "timstof"
+            out["ion_mobility"] = "tims_pasef"
+        elif is_faims:
+            out["ion_mobility"] = "faims"
+        elif acq or inst:
+            out["ion_mobility"] = "none"
+
+        if "analyzer_family" not in out:
+            if "tripletof" in inst or "q-tof" in inst or "qtof" in inst or inst_fam == "tof":
+                out["analyzer_family"] = "qtof_medium_res"
+            elif "qqq" in inst or "tsq" in inst or "triple quad" in inst:
+                out["analyzer_family"] = "triple_quad"
+            elif "ion trap" in inst or inst_fam == "ion_trap" or tier == "low_res":
+                out["analyzer_family"] = "ion_trap_low_res"
+            elif is_orbi or tier == "high_res":
+                out["analyzer_family"] = "orbitrap_high_res"
+            elif tier == "medium_res":
+                out["analyzer_family"] = "qtof_medium_res"
 
     lbl = (_s(row_dict.get("labeling")) or _s(row_dict.get("quantification_method"))).lower()
     if lbl:
@@ -689,6 +727,7 @@ def _build_sample_context_cache(
             "condition_knockout_genes",
             "condition_knockdown_genes",
             "condition_overexpression_genes",
+            "condition_genetic_variants",
             "condition_transduction",
             "condition_transfection",
             "condition_cytokines",
@@ -699,6 +738,8 @@ def _build_sample_context_cache(
             "instrument",
             "instrument_family",
             "prep_protocol",
+            "ip_antibody",
+            "search_engine",
             "search_engine_family",
             "search_mode",
             "search_modifications",
@@ -1231,12 +1272,16 @@ def _build_ms_shards(
                         w_cls1.append(row_d)
                         counts["admitted_cls1_total"] += 1
                         counts["admitted_cls1_mono" if is_mono else "admitted_cls1_poly"] += 1
+                        if has_flanks:
+                            counts["flank_hit_cls1"] += 1
                         if cls_raw == "non-classical":
                             counts["admitted_cls1_nonclassical"] += 1
                     else:
                         w_cls2.append(row_d)
                         counts["admitted_cls2_total"] += 1
                         counts["admitted_cls2_mono" if is_mono else "admitted_cls2_poly"] += 1
+                        if has_flanks:
+                            counts["flank_hit_cls2"] += 1
                 else:
                     # Truly allele-less / pooled / untyped -> detached processing observation!
                     dedup_k = (pep, cls, sample_key)
@@ -1325,18 +1370,120 @@ def _build_ms_shards(
     }
 
 
+_KIM2014_MIXED_RESP = "molar binding affinity (mixed IC50/EC50/KD)"
+_NETMHCSTABPAN_FLOOR_MIN = 6.0  # 0.1 h SPA 37C detection floor (min positive = 0.1 h)
+
+
+def _load_v12_binding_enrichment(
+    v12_corpus_dir: Path | None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Load optional Hitlist v12 reviewed affinity/stability QC metadata keyed by provenance_id."""
+    if v12_corpus_dir is None or not v12_corpus_dir.is_dir():
+        return {}, {}
+    aff_meta: dict[str, dict[str, Any]] = {}
+    ba_path = v12_corpus_dir / "binding_affinity.parquet"
+    if ba_path.is_file():
+        ba_avail = set(pq.read_schema(ba_path).names)
+        ba_cols = [
+            c
+            for c in (
+                "provenance_id",
+                "method_review_status",
+                "reviewed_preparation",
+                "reviewed_mechanism",
+                "reviewed_detector",
+                "unit_qc_flag",
+            )
+            if c in ba_avail
+        ]
+        if "provenance_id" in ba_cols:
+            bdf = pd.read_parquet(ba_path, columns=ba_cols)
+            for rec in bdf.to_dict(orient="records"):
+                pid = _s(rec.get("provenance_id"))
+                mrs = _s(rec.get("method_review_status"))
+                uqc = _s(rec.get("unit_qc_flag"))
+                if pid and ((mrs and mrs != "not_source_reviewed") or uqc):
+                    aff_meta[pid] = {
+                        "method_review_status": mrs,
+                        "reviewed_preparation": _s(rec.get("reviewed_preparation")),
+                        "reviewed_mechanism": _s(rec.get("reviewed_mechanism")),
+                        "reviewed_detector": _s(rec.get("reviewed_detector")),
+                        "unit_qc_flag": uqc,
+                    }
+
+    stab_meta: dict[str, dict[str, Any]] = {}
+    st_path = v12_corpus_dir / "pmhc_stability.parquet"
+    if st_path.is_file():
+        st_avail = set(pq.read_schema(st_path).names)
+        st_cols = [
+            c
+            for c in (
+                "provenance_id",
+                "unit_qc_flag",
+                "assay_protocol",
+                "assay_temperature_c",
+                "assay_ph",
+            )
+            if c in st_avail
+        ]
+        if "provenance_id" in st_cols:
+            sdf = pd.read_parquet(st_path, columns=st_cols)
+            for rec in sdf.to_dict(orient="records"):
+                pid = _s(rec.get("provenance_id"))
+                if not pid:
+                    continue
+                temp_v = rec.get("assay_temperature_c")
+                ph_v = rec.get("assay_ph")
+                temp_f = (
+                    float(temp_v)
+                    if (
+                        temp_v is not None
+                        and not isinstance(temp_v, bool)
+                        and not pd.isna(temp_v)
+                        and math.isfinite(float(temp_v))
+                    )
+                    else None
+                )
+                ph_f = (
+                    float(ph_v)
+                    if (
+                        ph_v is not None
+                        and not isinstance(ph_v, bool)
+                        and not pd.isna(ph_v)
+                        and math.isfinite(float(ph_v))
+                    )
+                    else None
+                )
+                stab_meta[pid] = {
+                    "unit_qc_flag": _s(rec.get("unit_qc_flag")),
+                    "assay_protocol": _s(rec.get("assay_protocol")),
+                    "assay_temperature_c": temp_f,
+                    "assay_ph": ph_f,
+                }
+    return aff_meta, stab_meta
+
+
 def _build_binding_and_other_shards(
     *,
     bundle_dir: Path,
     out_dir: Path,
     protected,
-    resolver: FastGrooveResolver,
+    resolver: Any,
+    v12_corpus_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Emit 100% of embargo-clean binding.parquet (821.5k) + other_assays.parquet (26.7k)."""
+    """Emit embargo-clean binding.parquet (IEDB + Kim2014 + NetMHCstabpan) + other_assays."""
     t0 = time.monotonic()
     bd_path = bundle_dir / "binding.parquet"
     oa_path = bundle_dir / "other_assays.parquet"
     blocked = lru_cache(500000)(protected.is_protected)
+    v12_aff_meta, v12_stab_meta = _load_v12_binding_enrichment(v12_corpus_dir)
+    if v12_aff_meta or v12_stab_meta:
+        print(
+            f"[corpus:binding] Loaded Hitlist v12 QC enrichment: "
+            f"{len(v12_aff_meta):,} affinity review conflicts, "
+            f"{len(v12_stab_meta):,} stability protocol/QC rows",
+            flush=True,
+        )
 
     df = pd.read_parquet(bd_path)
     counts: Counter[str] = Counter()
@@ -1400,6 +1547,17 @@ def _build_binding_and_other_shards(
         if rec.get("has_ptm") is True:
             counts["drop_ptm"] += 1
             continue
+        if rec.get("is_mutant_mhc") is True:
+            counts["drop_mutant_mhc"] += 1
+            continue
+        src_ds = _s(rec.get("source")).lower()
+        ov_status = _s(rec.get("iedb_overlap_status"))
+        if src_ds == "kim2014" and ov_status and ov_status != "no_iedb_nm_overlap":
+            counts["drop_kim2014_iedb_overlap"] += 1
+            continue
+        if src_ds == "netmhcstabpan" and ov_status == "cross_reference_exact_value_overlap_warning":
+            counts["drop_stab_iedb_overlap"] += 1
+            continue
         cls_raw = _s(rec.get("mhc_class"))
         if cls_raw not in ("I", "II", "non-classical"):
             counts["drop_unknown_class"] += 1
@@ -1431,6 +1589,8 @@ def _build_binding_and_other_shards(
         sp_raw = _s(rec.get("mhc_species"))
         sp_norm = _norm_species(sp_raw)
         assay_iri = _s(rec.get("assay_iri"))
+        prov_id = _s(rec.get("provenance_id"))
+        ref_iri = _s(rec.get("reference_iri"))
         comments = _s(rec.get("assay_comments"))
         method_raw = _s(rec.get("assay_method"))
 
@@ -1440,6 +1600,9 @@ def _build_binding_and_other_shards(
         qual = "="
         am_dict: dict[str, Any] | None = None
         sub_cohort = "standard"
+        obs_phys: dict[str, float] = {}
+        obs_phys_units: dict[str, str] = {}
+        extra_prov: dict[str, Any] = {}
 
         if resp in CONC_RESPONSE_TO_ENDPOINT and rec.get("quantitative_value") is not None:
             ep = CONC_RESPONSE_TO_ENDPOINT[resp]
@@ -1468,8 +1631,33 @@ def _build_binding_and_other_shards(
             else:
                 am = normalize_assay_method(rec)
                 am_dict = asdict(am)
+            aff_enr = v12_aff_meta.get(prov_id) if prov_id else None
+            if aff_enr is not None:
+                mrs = aff_enr.get("method_review_status", "")
+                if mrs:
+                    extra_prov["method_review_status"] = mrs
+                    if "conflict" in mrs and am_dict is not None:
+                        am_dict = {**am_dict, "review_status": "protocol_citation_conflict"}
+                        counts["flagged_v12_method_conflict"] += 1
+        elif resp == _KIM2014_MIXED_RESP and rec.get("quantitative_value") is not None:
+            qv_kim = rec.get("quantitative_value")
+            if not isinstance(qv_kim, (int, float)) or isinstance(qv_kim, bool):
+                counts["drop_bad_conc_value"] += 1
+                continue
+            nm = _convert_to_nm(float(qv_kim), rec.get("measurement_units"))
+            if nm is None:
+                counts["drop_bad_conc_value"] += 1
+                continue
+            ep = "kd_via_ic50"
+            val = float(nm)
+            unit = "nM"
+            ineq = _s(rec.get("measurement_inequality"))
+            qual = ineq if ineq in ("=", "<", "<=", ">", ">=") else "="
+            am_dict = asdict(AssayMethod("purified", "unknown", "unknown", "database_curated"))
+            sub_cohort = "kim2014_mixed_affinity"
         elif resp == "half life" and rec.get("quantitative_value") is not None:
             qv = rec.get("quantitative_value")
+            stab_status = _s(rec.get("stability_value_status"))
             if (
                 isinstance(qv, (int, float))
                 and not isinstance(qv, bool)
@@ -1489,6 +1677,22 @@ def _build_binding_and_other_shards(
                     ineq = _s(rec.get("measurement_inequality"))
                     qual = "<" if ineq in ("<", "<=") else (">" if ineq in (">", ">=") else "=")
                     sub_cohort = "stability_half_life"
+                    am_dict = asdict(normalize_assay_method(rec))
+            elif (
+                stab_status == "zero_hour_nondetection_or_subthreshold"
+                and isinstance(qv, (int, float))
+                and not isinstance(qv, bool)
+                and math.isfinite(qv)
+                and qv == 0.0
+            ):
+                # Left-censored below SPA 37C assay floor (0.1 h = 6.0 min)
+                ep = "half_life"
+                val = _NETMHCSTABPAN_FLOOR_MIN
+                unit = "min"
+                qual = "<"
+                sub_cohort = "stability_half_life_subthreshold"
+                am_dict = asdict(normalize_assay_method(rec))
+                extra_prov["stability_value_status"] = stab_status
         elif resp == "50% dissociation temperature" and rec.get("quantitative_value") is not None:
             qv = rec.get("quantitative_value")
             if (
@@ -1503,6 +1707,7 @@ def _build_binding_and_other_shards(
                 ineq = _s(rec.get("measurement_inequality"))
                 qual = ineq if ineq in ("=", "<", ">") else "="
                 sub_cohort = "stability_td50"
+                am_dict = asdict(normalize_assay_method(rec))
         elif resp == "off rate" and rec.get("quantitative_value") is not None:
             qv = rec.get("quantitative_value")
             if (
@@ -1517,6 +1722,7 @@ def _build_binding_and_other_shards(
                 ineq = _s(rec.get("measurement_inequality"))
                 qual = ineq if ineq in ("=", "<", ">") else "="
                 sub_cohort = "stability_koff"
+                am_dict = asdict(normalize_assay_method(rec))
         elif resp == "on rate" and rec.get("quantitative_value") is not None:
             qv = rec.get("quantitative_value")
             if (
@@ -1542,6 +1748,7 @@ def _build_binding_and_other_shards(
                 ineq = _s(rec.get("measurement_inequality"))
                 qual = ineq if ineq in ("=", "<", ">") else "="
                 sub_cohort = "kinetics_kon"
+                am_dict = asdict(normalize_assay_method(rec))
         elif resp in ("qualitative binding", "MHC binding"):
             qm = _s(rec.get("qualitative_measurement"))
             if qm in POSITIVE_QUAL:
@@ -1567,6 +1774,23 @@ def _build_binding_and_other_shards(
             counts["drop_invalid_val"] += 1
             continue
 
+        stab_enr = (
+            v12_stab_meta.get(prov_id)
+            if (prov_id and ep in ("half_life", "td50", "koff", "kon"))
+            else None
+        )
+        if stab_enr is not None:
+            if stab_enr.get("unit_qc_flag"):
+                extra_prov["unit_qc_flag"] = stab_enr["unit_qc_flag"]
+            if stab_enr.get("assay_protocol"):
+                extra_prov["assay_protocol"] = stab_enr["assay_protocol"]
+            if stab_enr.get("assay_temperature_c") is not None:
+                obs_phys["temperature_c"] = float(stab_enr["assay_temperature_c"])
+                obs_phys_units["temperature_c"] = "C"
+            if stab_enr.get("assay_ph") is not None:
+                obs_phys["ph"] = float(stab_enr["assay_ph"])
+                obs_phys_units["ph"] = "pH"
+
         bag_sig = ";".join(a for a, _, _ in bag)
         val_r = round(val, 5)
         dk = (cls, ep, pep, bag_sig, val_r, qual, sub_cohort)
@@ -1582,6 +1806,11 @@ def _build_binding_and_other_shards(
                 d["species1"] = sp_norm
                 d["species2"] = sp_norm
 
+        ctx_bd = dict(_BASE_CONTEXT_DICT)
+        if obs_phys:
+            ctx_bd["observation"] = obs_phys
+            ctx_bd["observation_units"] = obs_phys_units
+
         row_d = {
             "observation_id": f"hl273_bd_{cls}_{ep}_{hid}",
             "source": f"hitlist273_binding_cls{cls}",
@@ -1595,11 +1824,15 @@ def _build_binding_and_other_shards(
             "qualifier": qual,
             "split": "train",
             "group_id": f"pep:{pep}",
-            "context": dict(_BASE_CONTEXT_DICT),
+            "context": ctx_bd,
             "identity_labels": {},
             "provenance": {
-                "study_id": f"pmid:{pmid}" if pmid else f"bd:{sub_cohort}",
+                "study_id": f"pmid:{pmid}"
+                if pmid
+                else (f"ref:{ref_iri}" if ref_iri else f"bd:{sub_cohort}"),
                 "pmid": pmid,
+                "source_dataset": src_ds,
+                "reference_iri": ref_iri,
                 "assay_iri": assay_iri,
                 "assay_method_raw": method_raw,
                 "response_measured_raw": resp,
@@ -1608,6 +1841,7 @@ def _build_binding_and_other_shards(
                 "is_nonclassical": cls_raw == "non-classical",
                 "is_allele_bag": len(bag) > 1,
                 "sub_cohort": sub_cohort,
+                **extra_prov,
                 "measurement_lineage": {
                     "namespace": f"hitlist273_binding_cls{cls}",
                     "measurement_id": hid,
@@ -2368,6 +2602,15 @@ def _stage_host_proteome_and_thymic_index(
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bundle-dir", type=Path, default=None)
+    parser.add_argument(
+        "--v12-corpus-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Optional Hitlist training_corpus/v12 directory for reviewed method-conflict "
+            "and stability QC/temperature/pH enrichment (auto-detected if present)."
+        ),
+    )
     parser.add_argument("--embargo-dir", type=Path, default=Path("/tmp/presto-v41-embargo"))
     parser.add_argument("--panels-dir", type=Path, default=Path("/tmp/presto-v41-omni-validation"))
     parser.add_argument(
@@ -2396,15 +2639,23 @@ def main(argv: list[str] | None = None) -> None:
 
     t_all = time.monotonic()
     repo_root = Path(__file__).resolve().parents[1]
+    import importlib.metadata
+
     import hitlist
 
+    hitlist_ver = getattr(hitlist, "__version__", None) or importlib.metadata.version("hitlist")
     bundle_dir = args.bundle_dir or Path(
         hitlist.bundle_path() if hasattr(hitlist, "bundle_path") else hitlist.latest_bundle()
     )
+    v12_corpus_dir = args.v12_corpus_dir
+    if v12_corpus_dir is None:
+        default_v12 = Path.home() / ".hitlist" / "training_corpus" / "v12"
+        if default_v12.is_dir():
+            v12_corpus_dir = default_v12
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     print(
-        f"[corpus] Building zero-cap ZSTD Parquet corpus from hitlist={hitlist.__version__} "
+        f"[corpus] Building zero-cap ZSTD Parquet corpus from hitlist={hitlist_ver} "
         f"({bundle_dir}) -> {args.out_dir} (only_binding={args.only_binding})",
         flush=True,
     )
@@ -2424,6 +2675,7 @@ def main(argv: list[str] | None = None) -> None:
             out_dir=args.out_dir,
             protected=protected,
             resolver=resolver,
+            v12_corpus_dir=v12_corpus_dir,
         )
         receipt_path = args.out_dir / "corpus_receipt.json"
         receipt = (
@@ -2435,7 +2687,7 @@ def main(argv: list[str] | None = None) -> None:
                 "protected_meta": prot_meta,
             }
         )
-        receipt["binding_hitlist_version"] = hitlist.__version__
+        receipt["binding_hitlist_version"] = hitlist_ver
         receipt["binding_bundle_dir"] = str(bundle_dir.resolve())
         receipt["binding_and_stability"] = bd_res
         receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True), encoding="utf-8")
@@ -2481,6 +2733,7 @@ def main(argv: list[str] | None = None) -> None:
         out_dir=args.out_dir,
         protected=protected,
         resolver=resolver,
+        v12_corpus_dir=v12_corpus_dir,
     )
 
     tcell_res = _build_tcell_and_tcr_shards(
@@ -2496,12 +2749,12 @@ def main(argv: list[str] | None = None) -> None:
         bundle_dir=bundle_dir,
         out_dir=args.out_dir,
         repo_root=repo_root,
-        hitlist_version=hitlist.__version__,
+        hitlist_version=hitlist_ver,
     )
 
     receipt = {
         "schema": "presto.full_hitlist_parquet_corpus.v1",
-        "hitlist_version": hitlist.__version__,
+        "hitlist_version": hitlist_ver,
         "bundle_dir": str(bundle_dir.resolve()),
         "test_accessed": False,
         "protected_meta": prot_meta,
