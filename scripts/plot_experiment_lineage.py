@@ -245,46 +245,49 @@ def plot_03_ic50_audit_and_v85h() -> None:
     """Plot Cheng-Prusoff I_fluor vs I_radio audit + V8.5h L4 joint_causal vs T4 compact_prog."""
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.8, 4.9))
 
-    # Panel A: Observed real distributions in TRAIN_CLS1 & VAL (from forensic audit)
+    # Panel A: Exact matched (peptide, groove1, groove2) fluor - radio shifts (MHC-I vs MHC-II)
     groups = [
-        "VAL I_radio\n(n=141, 9 al.\n100% <=500nM)",
-        "VAL I_fluor\n(n=28, 1 al.\n7.1% <=500nM)",
-        "TRAIN I_radio\n(n=13.4k\n61.5% <=500nM)",
-        "TRAIN I_fluor\n(n=7.0k\n13% <=500nM)",
-        "Matched Pairs\nfluor - radio\n(n=498 exact)",
+        "VAL I_radio\nPMID:16172378\n(100% binder)",
+        "VAL I_fluor\nPMID:22943201\n(7% binder)",
+        "Δ MHC-I pur\nfluor - radio\n(n=27, 96%>0)",
+        "Δ MHC-I cell\nfluor - radio\n(n=31, 97%>0)",
+        "Δ MHC-II pur\nfluor - radio\n(n=24, 54%>0)",
     ]
-    means = [0.94, 3.91, 2.20, 4.14, 1.221]
-    bar_cols = ["#2563eb", "#f97316", "#60a5fa", "#fb923c", "#dc2626"]
+    means = [0.94, 3.91, 1.537, 1.467, 0.122]
+    bar_cols = ["#2563eb", "#f97316", "#dc2626", "#b91c1c", "#64748b"]
     x = np.arange(len(groups))
     bars = ax1.bar(x, means, color=bar_cols, width=0.58, edgecolor="#1f2937", linewidth=0.7)
-    # Annotate exact IQR on matched pairs and Cheng-Prusoff interpretation
     ax1.errorbar(
-        [4],
-        [1.076],
-        yerr=[[1.076 - 0.706], [1.575 - 1.076]],
+        [2, 3, 4],
+        [1.496, 1.443, 0.056],
+        yerr=[
+            [1.496 - 0.932, 1.443 - 1.022, 0.056 - (-0.928)],
+            [2.055 - 1.496, 1.874 - 1.443, 1.173 - 0.056],
+        ],
         fmt="ko",
-        capsize=5,
-        linewidth=1.6,
-        label="Matched median + IQR [0.71, 1.58]",
+        capsize=4,
+        linewidth=1.5,
+        label="Matched median + IQR (exact g1+g2)",
     )
-    for bar, m in zip(bars, means, strict=True):
-        y_txt = 1.66 if bar is bars[-1] else m + 0.12
+    y_tops = [1.06, 4.03, 2.16, 1.98, 1.28]
+    for i, (bar, m, yt) in enumerate(zip(bars, means, y_tops, strict=True)):
         ax1.text(
             bar.get_x() + bar.get_width() / 2.0,
-            y_txt,
-            f"{m:+.2f}" if bar is bars[-1] else f"{m:.2f}",
+            yt,
+            f"{m:+.2f}" if i >= 2 else f"{m:.2f}",
             ha="center",
             va="bottom",
-            fontsize=8.8,
+            fontsize=8.6,
             fontweight="bold",
         )
+    ax1.axhline(0.0, color="#374151", linewidth=0.8)
     ax1.axhline(2.699, color="#16a34a", linestyle="--", linewidth=1.1, label="500 nM cutoff (2.70)")
     ax1.set_xticks(x)
-    ax1.set_xticklabels(groups, fontsize=8.0)
+    ax1.set_xticklabels(groups, fontsize=7.8)
     ax1.set_ylabel("log10(IC50 nM)  [or Δ log10(nM)]")
-    ax1.set_ylim(0, 5.1)
-    ax1.set_title("A. Forensic Audit: Real +1.22 log10 Cheng-Prusoff Shift + VAL Skew")
-    ax1.legend(loc="upper left", fontsize=8.0)
+    ax1.set_ylim(-1.15, 4.85)
+    ax1.set_title("A. Forensic Audit: MHC-I (+1.5) vs MHC-II (+0.1) + VAL Paper Skew")
+    ax1.legend(loc="upper right", fontsize=7.8)
 
     # Panel B: V8.5h L4 joint_causal vs T4 compact_prog at Step 1,000
     m_labels = [
