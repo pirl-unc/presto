@@ -63,6 +63,8 @@ def is_unit_suspect_stability_row(row: Observation) -> bool:
     if row.endpoint != "half_life":
         return False
     prov = row.provenance or {}
+    if str(prov.get("unit_qc_flag") or "") == "unit_suspect_hours_as_minutes":
+        return True
     raw_obj = prov.get("raw_record")
     raw: dict[str, Any] = raw_obj if isinstance(raw_obj, dict) else {}
     for k in ("study_id", "study", "reference_id", "reference_iri"):

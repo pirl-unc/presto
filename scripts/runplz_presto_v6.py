@@ -979,6 +979,8 @@ def run_presto_v6(
     distinct_binding_assay_heads: bool = False,
     use_core_groove_contact: bool = False,
     init_structural_priors: bool = False,
+    corpus_vol_dir: str = "",
+    wave11_vol_dir: str = "",
 ) -> dict[str, Any]:
     import gc
     from collections import Counter
@@ -1130,6 +1132,12 @@ def run_presto_v6(
         extra_id_cfg["core_groove_contact"] = True
     if bool(init_structural_priors):
         extra_id_cfg["init_struct_priors"] = True
+    eff_corpus_vol_dir = str(corpus_vol_dir or "").strip() or CORPUS_VOL_DIR
+    eff_wave11_vol_dir = str(wave11_vol_dir or "").strip() or WAVE11_VOL_DIR
+    if eff_corpus_vol_dir != CORPUS_VOL_DIR:
+        extra_id_cfg["corpus_vol_dir"] = eff_corpus_vol_dir
+    if bool(use_wave11_shards) and eff_wave11_vol_dir != WAVE11_VOL_DIR:
+        extra_id_cfg["wave11_vol_dir"] = eff_wave11_vol_dir
     run_id = resolve_run_identity(
         run_name,
         size_preset,
@@ -1207,24 +1215,29 @@ def run_presto_v6(
         except Exception as exc:
             print(f"[v6] Warning: volume sync failed ({exc}); local outputs intact.", flush=True)
 
+    use_unified_corpus_binding = eff_corpus_vol_dir != CORPUS_VOL_DIR
     t0 = time.monotonic()
     stage_jobs = [
-        ("proteome", f"{CORPUS_VOL_DIR}/host_protein_sequences.parquet", None),
-        ("excl", f"{CORPUS_VOL_DIR}/excluded_ms_and_protected_il_keys.txt.gz", None),
+        ("proteome", f"{eff_corpus_vol_dir}/host_protein_sequences.parquet", None),
+        ("excl", f"{eff_corpus_vol_dir}/excluded_ms_and_protected_il_keys.txt.gz", None),
         (
             "bind1",
-            f"{KONFIXED_VOL_DIR}/binding_and_stability_cls1.parquet",
-            f"{CORPUS_VOL_DIR}/bind1.parquet",
+            f"{eff_corpus_vol_dir}/binding_and_stability_cls1.parquet"
+            if use_unified_corpus_binding
+            else f"{KONFIXED_VOL_DIR}/binding_and_stability_cls1.parquet",
+            f"{eff_corpus_vol_dir}/bind1.parquet",
         ),
         (
             "bind2",
-            f"{KONFIXED_VOL_DIR}/binding_and_stability_cls2.parquet",
-            f"{CORPUS_VOL_DIR}/bind2.parquet",
+            f"{eff_corpus_vol_dir}/binding_and_stability_cls2.parquet"
+            if use_unified_corpus_binding
+            else f"{KONFIXED_VOL_DIR}/binding_and_stability_cls2.parquet",
+            f"{eff_corpus_vol_dir}/bind2.parquet",
         ),
-        ("elut1", f"{CORPUS_VOL_DIR}/elution_ms_positives_cls1.parquet", None),
-        ("elut2", f"{CORPUS_VOL_DIR}/elution_ms_positives_cls2.parquet", None),
-        ("tc1", f"{CORPUS_VOL_DIR}/tcell_and_tcr_cls1.parquet", None),
-        ("tc2", f"{CORPUS_VOL_DIR}/tcell_and_tcr_cls2.parquet", None),
+        ("elut1", f"{eff_corpus_vol_dir}/elution_ms_positives_cls1.parquet", None),
+        ("elut2", f"{eff_corpus_vol_dir}/elution_ms_positives_cls2.parquet", None),
+        ("tc1", f"{eff_corpus_vol_dir}/tcell_and_tcr_cls1.parquet", None),
+        ("tc2", f"{eff_corpus_vol_dir}/tcell_and_tcr_cls2.parquet", None),
         ("bulk", f"{QUANT_APC_V2_VOL_DIR}/bulk_proteomics_4enzyme_v1.parquet", None),
         ("quant_apc", f"{QUANT_APC_V2_VOL_DIR}/quantitative_apc_contrasts_v2.parquet", None),
         ("mech_proc", f"{QUANT_APC_V2_VOL_DIR}/mechanistic_processing_v1.parquet", None),
@@ -1253,8 +1266,8 @@ def run_presto_v6(
     if use_wave11_shards:
         stage_jobs.extend(
             [
-                ("w11_obs", f"{WAVE11_VOL_DIR}/wave11_dia_dda_observations.parquet", None),
-                ("w11_diadda", f"{WAVE11_VOL_DIR}/wave11_paired_dia_vs_dda.parquet", None),
+                ("w11_obs", f"{eff_wave11_vol_dir}/wave11_dia_dda_observations.parquet", None),
+                ("w11_diadda", f"{eff_wave11_vol_dir}/wave11_paired_dia_vs_dda.parquet", None),
             ]
         )
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -1650,7 +1663,7 @@ def run_presto_v6(
         w11_run_buckets = [b for b in w11_by_run if len(b) >= 4]
         try:
             paths["w11_phys"] = _fetch(
-                f"{WAVE11_VOL_DIR}/wave11_ms_physics_observations.parquet", None
+                f"{eff_wave11_vol_dir}/wave11_ms_physics_observations.parquet", None
             )
             wp_tr, w11_phys_val = _split_obs_parquet(
                 "w11_phys", max_tr=30_000 if very_tight_ram else 60_000, max_val=8_000
@@ -2865,6 +2878,8 @@ def main(
     distinct_binding_assay_heads: bool = False,
     use_core_groove_contact: bool = False,
     init_structural_priors: bool = False,
+    corpus_vol_dir: str = "",
+    wave11_vol_dir: str = "",
 ) -> None:
     res = run_presto_v6.remote(
         run_name=run_name,
@@ -2918,5 +2933,7 @@ def main(
         distinct_binding_assay_heads=distinct_binding_assay_heads,
         use_core_groove_contact=use_core_groove_contact,
         init_structural_priors=init_structural_priors,
+        corpus_vol_dir=corpus_vol_dir,
+        wave11_vol_dir=wave11_vol_dir,
     )
     print(json.dumps(res, indent=2))

@@ -1062,10 +1062,11 @@ def resolve_binding_output_head(endpoint: str, assay_method: Any = None) -> str:
         return "qualitative_binding"
     det = str(getattr(assay_method, "detector", "") or "").strip().lower()
     prep = str(getattr(assay_method, "preparation", "") or "").strip().lower()
+    rev = str(getattr(assay_method, "review_status", "") or "").strip().lower()
     if ep in ("ic50", "kd_via_ic50"):
         if prep == "cellular":
             return "ic50_cellular"
-        if det == "fluorescence":
+        if det == "fluorescence" and rev != "protocol_citation_conflict":
             return "ic50_fluor_purified"
         return "ic50_radio_purified"
     if ep == "ec50":

@@ -265,6 +265,21 @@ class FastGrooveResolver:
                 candidates.append(norm)
         except Exception:  # noqa: BLE001
             pass
+        # Use mhcgnomes canonical allele aliases (e.g. Mamu-A*01 -> Mamu-A1*001:01,
+        # BoLA-HD6 -> BoLA-6*013:01) without fabricating ambiguous 1-field suffixes.
+        one_field_prefixes: list[str] = []
+        try:
+            import mhcgnomes
+
+            parsed = mhcgnomes.parse(query, use_allele_aliases=True, raise_on_error=False)
+            if parsed is not None and isinstance(parsed, mhcgnomes.Allele):
+                p_str = parsed.to_string()
+                if p_str and p_str not in candidates:
+                    candidates.append(p_str)
+                if len(parsed.allele_fields) == 1 and p_str:
+                    one_field_prefixes.append(f"{p_str.upper()}:")
+        except Exception:  # noqa: BLE001
+            pass
         # Canis lupus familiaris (dog) alleles appear as DLA-* in mhcseqs>=2.12/mhcgnomes>=3.74
         # and as CanisSp-* in older catalogs; map Calu-/CanisLupus-/CanisSp- aliases cleanly.
         expanded: list[str] = []
@@ -297,6 +312,18 @@ class FastGrooveResolver:
             if not syn_rows:
                 continue
             recs = [self._decompose_row(r) for r in syn_rows]
+            valid = [r for r in recs if r is not None]
+            if valid and len({(r.groove1, r.groove2) for r in valid}) == 1:
+                self._lookup_cache[name] = valid[0]
+                return valid[0]
+
+        # Safe synonymous 1-field fallback (e.g. Mamu-B*003 / Mamu-B*008 where every
+        # 2-field allele in mhcseqs shares a single identical (groove1, groove2))
+        for pfx in one_field_prefixes:
+            pref_rows = [r for k, r in self._rows_by_key.items() if k.startswith(pfx)]
+            if not pref_rows:
+                continue
+            recs = [self._decompose_row(r) for r in pref_rows]
             valid = [r for r in recs if r is not None]
             if valid and len({(r.groove1, r.groove2) for r in valid}) == 1:
                 self._lookup_cache[name] = valid[0]

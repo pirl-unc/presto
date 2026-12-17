@@ -173,14 +173,38 @@ def _map_alkylation_str(alk: str) -> str:
     return "unknown"
 
 
-def _load_v12_sample_pmid_backfill() -> tuple[dict[int, str], dict[int, str], dict[int, str]]:
-    """Backfill fragmentation, alkylation, and search_engine from Hitlist v12 samples by PMID."""
+def _load_v12_sample_metadata() -> tuple[
+    dict[str, tuple[str, str, str, str]],
+    dict[int, str],
+    dict[int, str],
+    dict[int, str],
+]:
+    """Load exact 1:1 ``sample_id -> (frag, alk, eng, allele_set)`` + PMID fallback from v12."""
     samp_path = Path(os.path.expanduser("~/.hitlist/training_corpus/v12/samples.parquet"))
     if not samp_path.is_file():
-        return {}, {}, {}
+        return {}, {}, {}, {}
     s = pd.read_parquet(
-        samp_path, columns=["pmid", "fragmentation", "alkylation_state", "search_engine"]
+        samp_path,
+        columns=[
+            "sample_id",
+            "pmid",
+            "fragmentation",
+            "alkylation_state",
+            "search_engine",
+            "mhc_allele_set",
+        ],
     )
+    sid_meta: dict[str, tuple[str, str, str, str]] = {}
+    for row in s.itertuples(index=False):
+        sid = str(getattr(row, "sample_id", "") or "").strip()
+        if not sid:
+            continue
+        sid_meta[sid] = (
+            _map_fragmentation_str(str(getattr(row, "fragmentation", "") or "")),
+            _map_alkylation_str(str(getattr(row, "alkylation_state", "") or "")),
+            str(getattr(row, "search_engine", "") or "").strip(),
+            str(getattr(row, "mhc_allele_set", "") or "").strip(),
+        )
     pmid_frag: dict[int, str] = {}
     pmid_alk: dict[int, str] = {}
     pmid_eng: dict[int, str] = {}
@@ -210,7 +234,7 @@ def _load_v12_sample_pmid_backfill() -> tuple[dict[int, str], dict[int, str], di
         ]
         if engs:
             pmid_eng[pid] = "; ".join(sorted(set(engs)))
-    return pmid_frag, pmid_alk, pmid_eng
+    return sid_meta, pmid_frag, pmid_alk, pmid_eng
 
 
 def _map_id_evidence(ev: str) -> str:
@@ -263,24 +287,35 @@ def build_wave11(
     embargo_dir: Path = Path("artifacts/presto-v41-omni-validation"),
     panels_dir: Path = Path("artifacts/presto-v41-omni-validation"),
     split_v2_dir: Path = Path("artifacts/2026-12-03_clean-disjoint-split-v2"),
+    src_parquet: Path | None = None,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
-    src = Path(os.path.expanduser("~/.hitlist/quantitative_ms/quantitative_ms.parquet"))
+    if src_parquet is not None:
+        src = src_parquet
+    else:
+        v12_src = Path(os.path.expanduser("~/.hitlist/training_corpus/v12/quantitative_ms.parquet"))
+        legacy_src = Path(os.path.expanduser("~/.hitlist/quantitative_ms/quantitative_ms.parquet"))
+        src = v12_src if v12_src.is_file() else legacy_src
     if not src.is_file():
         raise FileNotFoundError(f"Missing hitlist quantitative_ms.parquet at {src}")
     is_protected, prot_meta = _load_protected_checker(embargo_dir, panels_dir, split_v2_dir)
 
-    cols = [
+    import pyarrow.parquet as pq
+
+    avail_cols = set(pq.read_schema(src).names)
+    val_col = "measurement_value" if "measurement_value" in avail_cols else "quantitative_value"
+    want_cols = [
         "dataset_id",
         "pmid",
         "sample_id",
+        "ms_sample_id",
         "condition_id",
         "run_id",
         "mhc_class",
         "mhc_allele_set",
         "measured_pool",
         "peptide",
-        "quantitative_value",
+        val_col,
         "value_status",
         "measurement_unit",
         "quantity_scale",
@@ -295,6 +330,7 @@ def build_wave11(
         "ip_antibody",
         "search_engine",
         "ms_id_evidence",
+        "is_match_between_runs",
         "quantification_level",
         "is_imputed",
         "perturbation_target",
@@ -304,8 +340,15 @@ def build_wave11(
         "retention_time_min",
         "ion_mobility_inv_k0",
     ]
+    cols = [c for c in want_cols if c in avail_cols]
     df = pd.read_parquet(src, columns=cols)
-    pmid_frag, pmid_alk, pmid_eng = _load_v12_sample_pmid_backfill()
+    if val_col != "quantitative_value":
+        df = df.rename(columns={val_col: "quantitative_value"})
+    if "ms_sample_id" not in df.columns:
+        df["ms_sample_id"] = ""
+    if "is_match_between_runs" not in df.columns:
+        df["is_match_between_runs"] = False
+    sid_meta, pmid_frag, pmid_alk, pmid_eng = _load_v12_sample_metadata()
 
     # Keep peptide/precursor/peptidoform rows (exclude protein_group bulk expression rows)
     df = df[df["quantification_level"] != "protein_group"].copy()
@@ -340,11 +383,39 @@ def build_wave11(
         ["missing", "zero_reported"]
     )
 
-    # Map all 10 orthogonal MS_ASSAY_VOCAB axes (backfilling frag/alk/rescore from v12/samples)
+    # Map all 10 orthogonal MS_ASSAY_VOCAB axes using exact 1:1 ms_sample_id FK join first,
+    # falling back to PMID-level backfill only when ms_sample_id is unlinked!
     pmids = df["pmid"].fillna(-1).astype(np.int64).tolist()
-    df["ms_alkylation_state"] = [pmid_alk.get(p, "unknown") for p in pmids]
+    ms_sids = df["ms_sample_id"].fillna("").astype(str).str.strip().tolist()
+    raw_al_sets = df["mhc_allele_set"].fillna("").astype(str).str.strip().tolist()
+    fk_linked_rows = 0
+    fk_allele_backfilled = 0
+    frag_out: list[str] = []
+    alk_out: list[str] = []
+    samp_eng_out: list[str] = []
+    merged_al_out: list[str] = []
+    for pid, msid, raw_al in zip(pmids, ms_sids, raw_al_sets, strict=True):
+        sm = sid_meta.get(msid) if msid else None
+        if sm is not None:
+            fk_linked_rows += 1
+            s_frag, s_alk, s_eng, s_al = sm
+            frag_out.append(s_frag if s_frag != "unknown" else pmid_frag.get(pid, "unknown"))
+            alk_out.append(s_alk if s_alk != "unknown" else pmid_alk.get(pid, "unknown"))
+            samp_eng_out.append(s_eng or pmid_eng.get(pid, ""))
+            if not raw_al and s_al:
+                merged_al_out.append(s_al)
+                fk_allele_backfilled += 1
+            else:
+                merged_al_out.append(raw_al)
+        else:
+            frag_out.append(pmid_frag.get(pid, "unknown"))
+            alk_out.append(pmid_alk.get(pid, "unknown"))
+            samp_eng_out.append(pmid_eng.get(pid, ""))
+            merged_al_out.append(raw_al)
+    df["mhc_allele_set"] = merged_al_out
+    df["ms_alkylation_state"] = alk_out
     df["ms_labeling"] = [_map_labeling(u) for u in df["measurement_unit"]]
-    df["ms_fragmentation_mode"] = [pmid_frag.get(p, "unknown") for p in pmids]
+    df["ms_fragmentation_mode"] = frag_out
     df["ms_prep_protocol"] = [
         _map_prep(p, a, e, mc)
         for p, a, e, mc in zip(
@@ -371,10 +442,14 @@ def build_wave11(
         _map_search(e, a) for e, a in zip(df["search_engine"], df["acquisition_mode"], strict=True)
     ]
     df["ms_rescoring_method"] = [
-        _map_rescoring(e, pmid_eng.get(pid, ""))
-        for e, pid in zip(df["search_engine"], pmids, strict=True)
+        _map_rescoring(e, se) for e, se in zip(df["search_engine"], samp_eng_out, strict=True)
     ]
-    df["ms_id_evidence_norm"] = [_map_id_evidence(ev) for ev in df["ms_id_evidence"]]
+    df["ms_id_evidence_norm"] = [
+        "match_between_runs" if bool(is_mbr) else _map_id_evidence(ev)
+        for ev, is_mbr in zip(
+            df["ms_id_evidence"], df["is_match_between_runs"].fillna(False), strict=True
+        )
+    ]
 
     # Validate a sample row against Presto's strict 10-axis orthogonal MS_ASSAY_VOCAB contract
     r0 = df.iloc[0]
@@ -727,6 +802,8 @@ def build_wave11(
         "test_accessed": False,
         "protected_meta": prot_meta,
         "total_canonical_peptide_rows": total_canonical_rows,
+        "fk_ms_sample_id_linked_rows": fk_linked_rows,
+        "fk_mhc_allele_set_backfilled_rows": fk_allele_backfilled,
         "wave11_selected_rows": int(len(out_df)),
         "wave11_observed_rows": int(out_df["is_observed"].sum()),
         "wave11_below_lod_rows": int(out_df["is_below_lod"].sum()),
