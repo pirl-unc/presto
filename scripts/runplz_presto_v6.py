@@ -41,6 +41,42 @@ WAVE11_VOL_DIR = "2026-12-16_wave11-dia-dda-intensity"
 VAL_PARQUET_VOL_DIR = "2026-12-10_canonical-val-parquet"
 PPV_EXP_NAME = "2026-12-02_1010_antigravity_v44-ppv-percentile-rank-ms-benchmark"
 
+
+def resolve_training_shard_dirs(
+    *,
+    unified_corpus_dir: str = "",
+    corpus_vol_dir: str = "",
+    wave11_vol_dir: str = "",
+) -> dict[str, Any]:
+    """Resolve volume directories for all Presto training shards (#219).
+
+    When ``unified_corpus_dir`` is set (e.g. ``2026-12-17_presto-v12-unified``), ALL
+    training shards (base MS/binding/T-cell/proteome, bulk/APC/mech, Wave 10 orthogonal,
+    and Wave 11 DIA/DDA/physics) resolve from that single self-contained directory.
+    Otherwise preserves backward-compatible legacy 4-folder resolution.
+    """
+    uni = str(unified_corpus_dir or "").strip()
+    if uni:
+        return {
+            "corpus": uni,
+            "binding": uni,
+            "quant_apc": uni,
+            "wave10": uni,
+            "wave11": uni,
+            "is_unified": True,
+        }
+    eff_corpus = str(corpus_vol_dir or "").strip() or CORPUS_VOL_DIR
+    eff_wave11 = str(wave11_vol_dir or "").strip() or WAVE11_VOL_DIR
+    return {
+        "corpus": eff_corpus,
+        "binding": eff_corpus if eff_corpus != CORPUS_VOL_DIR else KONFIXED_VOL_DIR,
+        "quant_apc": QUANT_APC_V2_VOL_DIR,
+        "wave10": WAVE10_VOL_DIR,
+        "wave11": eff_wave11,
+        "is_unified": False,
+    }
+
+
 SIZE_PRESETS: dict[str, dict[str, int]] = {
     "S_2.6M": {
         "d_model": 192,
@@ -979,6 +1015,7 @@ def run_presto_v6(
     distinct_binding_assay_heads: bool = False,
     use_core_groove_contact: bool = False,
     init_structural_priors: bool = False,
+    unified_corpus_dir: str = "",
     corpus_vol_dir: str = "",
     wave11_vol_dir: str = "",
 ) -> dict[str, Any]:
@@ -1132,12 +1169,23 @@ def run_presto_v6(
         extra_id_cfg["core_groove_contact"] = True
     if bool(init_structural_priors):
         extra_id_cfg["init_struct_priors"] = True
-    eff_corpus_vol_dir = str(corpus_vol_dir or "").strip() or CORPUS_VOL_DIR
-    eff_wave11_vol_dir = str(wave11_vol_dir or "").strip() or WAVE11_VOL_DIR
-    if eff_corpus_vol_dir != CORPUS_VOL_DIR:
-        extra_id_cfg["corpus_vol_dir"] = eff_corpus_vol_dir
-    if bool(use_wave11_shards) and eff_wave11_vol_dir != WAVE11_VOL_DIR:
-        extra_id_cfg["wave11_vol_dir"] = eff_wave11_vol_dir
+    shard_dirs = resolve_training_shard_dirs(
+        unified_corpus_dir=unified_corpus_dir,
+        corpus_vol_dir=corpus_vol_dir,
+        wave11_vol_dir=wave11_vol_dir,
+    )
+    eff_corpus_vol_dir = shard_dirs["corpus"]
+    eff_binding_vol_dir = shard_dirs["binding"]
+    eff_quant_apc_vol_dir = shard_dirs["quant_apc"]
+    eff_wave10_vol_dir = shard_dirs["wave10"]
+    eff_wave11_vol_dir = shard_dirs["wave11"]
+    if shard_dirs["is_unified"]:
+        extra_id_cfg["unified_corpus_dir"] = eff_corpus_vol_dir
+    else:
+        if eff_corpus_vol_dir != CORPUS_VOL_DIR:
+            extra_id_cfg["corpus_vol_dir"] = eff_corpus_vol_dir
+        if bool(use_wave11_shards) and eff_wave11_vol_dir != WAVE11_VOL_DIR:
+            extra_id_cfg["wave11_vol_dir"] = eff_wave11_vol_dir
     run_id = resolve_run_identity(
         run_name,
         size_preset,
@@ -1215,36 +1263,31 @@ def run_presto_v6(
         except Exception as exc:
             print(f"[v6] Warning: volume sync failed ({exc}); local outputs intact.", flush=True)
 
-    use_unified_corpus_binding = eff_corpus_vol_dir != CORPUS_VOL_DIR
     t0 = time.monotonic()
     stage_jobs = [
         ("proteome", f"{eff_corpus_vol_dir}/host_protein_sequences.parquet", None),
         ("excl", f"{eff_corpus_vol_dir}/excluded_ms_and_protected_il_keys.txt.gz", None),
         (
             "bind1",
-            f"{eff_corpus_vol_dir}/binding_and_stability_cls1.parquet"
-            if use_unified_corpus_binding
-            else f"{KONFIXED_VOL_DIR}/binding_and_stability_cls1.parquet",
+            f"{eff_binding_vol_dir}/binding_and_stability_cls1.parquet",
             f"{eff_corpus_vol_dir}/bind1.parquet",
         ),
         (
             "bind2",
-            f"{eff_corpus_vol_dir}/binding_and_stability_cls2.parquet"
-            if use_unified_corpus_binding
-            else f"{KONFIXED_VOL_DIR}/binding_and_stability_cls2.parquet",
+            f"{eff_binding_vol_dir}/binding_and_stability_cls2.parquet",
             f"{eff_corpus_vol_dir}/bind2.parquet",
         ),
         ("elut1", f"{eff_corpus_vol_dir}/elution_ms_positives_cls1.parquet", None),
         ("elut2", f"{eff_corpus_vol_dir}/elution_ms_positives_cls2.parquet", None),
         ("tc1", f"{eff_corpus_vol_dir}/tcell_and_tcr_cls1.parquet", None),
         ("tc2", f"{eff_corpus_vol_dir}/tcell_and_tcr_cls2.parquet", None),
-        ("bulk", f"{QUANT_APC_V2_VOL_DIR}/bulk_proteomics_4enzyme_v1.parquet", None),
-        ("quant_apc", f"{QUANT_APC_V2_VOL_DIR}/quantitative_apc_contrasts_v2.parquet", None),
-        ("mech_proc", f"{QUANT_APC_V2_VOL_DIR}/mechanistic_processing_v1.parquet", None),
+        ("bulk", f"{eff_quant_apc_vol_dir}/bulk_proteomics_4enzyme_v1.parquet", None),
+        ("quant_apc", f"{eff_quant_apc_vol_dir}/quantitative_apc_contrasts_v2.parquet", None),
+        ("mech_proc", f"{eff_quant_apc_vol_dir}/mechanistic_processing_v1.parquet", None),
         (
             "q1_cleave",
-            f"{WAVE10_VOL_DIR}/wave10_q1_processing_full.parquet"
-            if use_wave10_shards
+            f"{eff_wave10_vol_dir}/wave10_q1_processing_full.parquet"
+            if (use_wave10_shards or shard_dirs["is_unified"])
             else f"{WAVE9B_VOL_DIR}/{q1_parquet_name}",
             None,
         ),
@@ -1257,10 +1300,10 @@ def run_presto_v6(
     if use_wave10_shards:
         stage_jobs.extend(
             [
-                ("w10_yeast", f"{WAVE10_VOL_DIR}/wave10_yeast_continuous.parquet", None),
-                ("w10_ms1", f"{WAVE10_VOL_DIR}/wave10_q4_ms1_detect.parquet", None),
-                ("w10_nk", f"{WAVE10_VOL_DIR}/wave10_q5_nk_receptors.parquet", None),
-                ("w10_qabund", f"{WAVE10_VOL_DIR}/wave10_q3_quant_abundance.parquet", None),
+                ("w10_yeast", f"{eff_wave10_vol_dir}/wave10_yeast_continuous.parquet", None),
+                ("w10_ms1", f"{eff_wave10_vol_dir}/wave10_q4_ms1_detect.parquet", None),
+                ("w10_nk", f"{eff_wave10_vol_dir}/wave10_q5_nk_receptors.parquet", None),
+                ("w10_qabund", f"{eff_wave10_vol_dir}/wave10_q3_quant_abundance.parquet", None),
             ]
         )
     if use_wave11_shards:
@@ -2878,6 +2921,7 @@ def main(
     distinct_binding_assay_heads: bool = False,
     use_core_groove_contact: bool = False,
     init_structural_priors: bool = False,
+    unified_corpus_dir: str = "",
     corpus_vol_dir: str = "",
     wave11_vol_dir: str = "",
 ) -> None:
@@ -2933,6 +2977,7 @@ def main(
         distinct_binding_assay_heads=distinct_binding_assay_heads,
         use_core_groove_contact=use_core_groove_contact,
         init_structural_priors=init_structural_priors,
+        unified_corpus_dir=unified_corpus_dir,
         corpus_vol_dir=corpus_vol_dir,
         wave11_vol_dir=wave11_vol_dir,
     )

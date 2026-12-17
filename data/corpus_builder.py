@@ -1547,9 +1547,7 @@ def _build_binding_and_other_shards(
         if rec.get("has_ptm") is True:
             counts["drop_ptm"] += 1
             continue
-        if rec.get("is_mutant_mhc") is True:
-            counts["drop_mutant_mhc"] += 1
-            continue
+        is_mut_row = rec.get("is_mutant_mhc") is True
         src_ds = _s(rec.get("source")).lower()
         ov_status = _s(rec.get("iedb_overlap_status"))
         if src_ds == "kim2014" and ov_status and ov_status != "no_iedb_nm_overlap":
@@ -1584,6 +1582,13 @@ def _build_binding_and_other_shards(
         if not bag:
             counts["drop_unresolved_allele"] += 1
             continue
+        is_mut = is_mut_row or ("mutant" in al.lower())
+        if is_mut:
+            verify_fn = getattr(resolver, "verify_mutant_resolved", None)
+            if callable(verify_fn) and not verify_fn(al, cls, bag):
+                counts["drop_unverified_mutant_mhc"] += 1
+                continue
+            counts["admitted_mutant_mhc"] += 1
 
         resp = _s(rec.get("response_measured"))
         sp_raw = _s(rec.get("mhc_species"))
@@ -1839,6 +1844,7 @@ def _build_binding_and_other_shards(
                 "qualitative_measurement_raw": _s(rec.get("qualitative_measurement")),
                 "mhc_species": sp_raw,
                 "is_nonclassical": cls_raw == "non-classical",
+                "is_mutant_mhc": is_mut,
                 "is_allele_bag": len(bag) > 1,
                 "sub_cohort": sub_cohort,
                 **extra_prov,

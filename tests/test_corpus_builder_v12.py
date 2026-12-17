@@ -25,7 +25,16 @@ class _FakeResolver:
         a = str(allele or "").strip()
         if not a:
             return []
-        return [(a, "A" * 90, "G" * 90)]
+        if "C67S" in a:
+            return [(a, "A" * 66 + "S" + "A" * 23, "G" * 90)]
+        return [(a, "A" * 66 + "C" + "A" * 23, "G" * 90)]
+
+    def verify_mutant_resolved(
+        self, restriction: str, cls: str, bag: list[tuple[str, str, str]]
+    ) -> bool:
+        return "BROKEN" not in restriction and any(
+            g1 != ("A" * 66 + "C" + "A" * 23) for _, g1, _ in bag
+        )
 
 
 def test_v12_binding_kim2014_mutant_stability_and_qc_enrichment(tmp_path: Path) -> None:
@@ -84,7 +93,7 @@ def test_v12_binding_kim2014_mutant_stability_and_qc_enrichment(tmp_path: Path) 
             "stability_value_status": "",
             "provenance_id": "prov_kim_dup",
         },
-        # 3. NetMHCstabpan mutant MHC -> DROPPED
+        # 3. NetMHCstabpan C67S mutant MHC -> ADMITTED with mutated groove!
         {
             "source": "netmhcstabpan",
             "peptide": "NLVPMVATV",
@@ -106,6 +115,29 @@ def test_v12_binding_kim2014_mutant_stability_and_qc_enrichment(tmp_path: Path) 
             "iedb_overlap_status": "no_iedb_half_life_overlap",
             "stability_value_status": "positive_within_48h_window",
             "provenance_id": "prov_stab_mut",
+        },
+        # 3b. Unverified mutant MHC falling back silently to WT -> DROPPED
+        {
+            "source": "netmhcstabpan",
+            "peptide": "CLGGLLTMV",
+            "mhc_class": "I",
+            "mhc_restriction": "HLA-B*14:02 BROKEN mutant",
+            "mhc_species": "Homo sapiens",
+            "response_measured": "half life",
+            "quantitative_value": 4.5,
+            "measurement_units": "h",
+            "measurement_inequality": "",
+            "qualitative_measurement": "",
+            "assay_method": "purified MHC/direct/radioactivity",
+            "assay_iri": "stab:mut_bad",
+            "reference_iri": "ref:stab",
+            "assay_comments": "",
+            "pmid": 27226515,
+            "has_ptm": False,
+            "is_mutant_mhc": True,
+            "iedb_overlap_status": "no_iedb_half_life_overlap",
+            "stability_value_status": "positive_within_48h_window",
+            "provenance_id": "prov_stab_mut_bad",
         },
         # 4. NetMHCstabpan 0h subthreshold -> ADMITTED left-censored < 6.0 min
         {
@@ -214,14 +246,17 @@ def test_v12_binding_kim2014_mutant_stability_and_qc_enrichment(tmp_path: Path) 
     )
     c = res["counts"]
     assert c["drop_kim2014_iedb_overlap"] == 1
-    assert c["drop_mutant_mhc"] == 1
+    assert c["admitted_mutant_mhc"] == 1
+    assert c["drop_unverified_mutant_mhc"] == 1
     assert c["flagged_v12_method_conflict"] == 1
     assert c["admitted_clsI:kd_via_ic50:kim2014_mixed_affinity"] == 1
     assert c["admitted_clsI:half_life:stability_half_life_subthreshold"] == 1
 
     obs = read_observations_parquet(out / "binding_and_stability_cls1.parquet")
     by_pep = {o.peptide: o for o in obs}
-    assert set(by_pep) == {"SIINFEKL", "YLQPRTFLL", "LLWNGPMAV", "KVAELVHFL"}
+    assert set(by_pep) == {"SIINFEKL", "NLVPMVATV", "YLQPRTFLL", "LLWNGPMAV", "KVAELVHFL"}
+    assert by_pep["NLVPMVATV"].mhc[0].groove1[66] == "S"
+    assert by_pep["NLVPMVATV"].provenance.get("is_mutant_mhc") is True
 
     # Kim 2014 row
     o_kim = by_pep["SIINFEKL"]
@@ -309,3 +344,108 @@ def test_fast_groove_resolver_mhcgnomes_alias_and_safe_one_field() -> None:
     assert res.resolve("Mamu-B*008", "I") is not None
     # Ambiguous 1-field alleles (multiple distinct grooves) must NOT be fabricated
     assert res.resolve("Mamu-B*017", "I") is None
+
+    # Mutant MHC verification: real mhcseqs mutations pass; silent WT fallback is rejected!
+    bag_c67s = res.resolve_bag("HLA-B*14:02 C67S mutant", "I")
+    assert bag_c67s and bag_c67s[0][1][66] == "S"
+    assert res.verify_mutant_resolved("HLA-B*14:02 C67S mutant", "I", bag_c67s) is True
+    bag_wt = res.resolve_bag("HLA-B*14:02", "I")
+    assert res.verify_mutant_resolved("HLA-B*14:02 C67S mutant", "I", bag_wt) is False
+    # Alpha-chain Class II mutant also verified natively by mhcseqs
+    bag_dra = res.resolve_bag("HLA-DRA*01:01 F54C mutant/DRB1*01:01", "II")
+    assert res.verify_mutant_resolved("HLA-DRA*01:01 F54C mutant/DRB1*01:01", "II", bag_dra) is True
+
+
+def test_unified_v12_wave10_bat_swine_mutants_and_runner_dirs(tmp_path: Path) -> None:
+    from presto.data.build_wave10_holistic_hitlist import (
+        build_wave10_q4_ms1_detect,
+        build_wave10_yeast_continuous,
+    )
+    from presto.scripts.runplz_presto_v6 import resolve_training_shard_dirs
+
+    # 1. Unified single-directory runner resolution (#219)
+    uni = resolve_training_shard_dirs(unified_corpus_dir="2026-12-17_presto-v12-unified")
+    assert uni["is_unified"] is True
+    assert {uni["corpus"], uni["binding"], uni["quant_apc"], uni["wave10"], uni["wave11"]} == {
+        "2026-12-17_presto-v12-unified"
+    }
+    legacy = resolve_training_shard_dirs()
+    assert legacy["is_unified"] is False
+    assert legacy["corpus"] != legacy["quant_apc"]
+
+    # 2. v12 processing_assays schema + bat/swine mutants + holdout-species guard
+    pa_df = pd.DataFrame(
+        [
+            {
+                "dataset_id": "wang_2024_bat_mhci_rpld",
+                "eligibility_status": "admitted",
+                "measurement_kind": "mhc_capture_intensity",
+                "mhc_allele_set": "Ptal-N*01:01",
+                "mhc_species": "Pteropus alecto",
+                "peptide": "AAAFEGELL",
+                "value_status": "observed",
+                "display_enrichment_score": None,
+                "measurement_value": 1e6,
+                "measurement_unit": "peak_area",
+            },
+            {
+                "dataset_id": "wei_2021_swine_sla1_rpld",
+                "eligibility_status": "admitted",
+                "measurement_kind": "mhc_capture_detection",
+                "mhc_allele_set": "SLA-1*04:01 R156A mutant",
+                "mhc_species": "Sus scrofa",
+                "peptide": "AAAKLKVTF",
+                "value_status": "observed",
+                "display_enrichment_score": None,
+                "measurement_value": 92.0,
+                "measurement_unit": "percent",
+            },
+            # Holdout species (Gallus gallus) must be excluded even if present
+            {
+                "dataset_id": "wei_2021_swine_sla1_rpld",
+                "eligibility_status": "admitted",
+                "measurement_kind": "mhc_capture_detection",
+                "mhc_allele_set": "SLA-1*04:01",
+                "mhc_species": "Gallus gallus",
+                "peptide": "GGGGGGGGG",
+                "value_status": "observed",
+                "display_enrichment_score": None,
+                "measurement_value": 80.0,
+                "measurement_unit": "percent",
+            },
+            {
+                "dataset_id": "proteometools_ms1",
+                "eligibility_status": "admitted",
+                "measurement_kind": "synthetic_ms1_response",
+                "mhc_allele_set": "",
+                "mhc_species": "",
+                "peptide": "SIINFEKLA",
+                "value_status": "observed",
+                "display_enrichment_score": None,
+                "measurement_value": 1e8,
+                "measurement_unit": "intensity",
+            },
+        ]
+    )
+    mhc_cache: dict[str, Any] = {}
+    y_rec = build_wave10_yeast_continuous(
+        tmp_path / "yeast.parquet",
+        pa_df,
+        is_protected=lambda _p: False,
+        prot_meta={"test_accessed": False},
+        mhc_cache=mhc_cache,
+    )
+    assert y_rec["stats"]["skipped_holdout_species"] == 1
+    assert y_rec["n_rows"] == 2
+    y_obs = read_observations_parquet(tmp_path / "yeast.parquet")
+    assert {o.source for o in y_obs} == {"wang_2024_bat_mhci_rpld", "wei_2021_swine_sla1_rpld"}
+
+    ms1_rec = build_wave10_q4_ms1_detect(
+        tmp_path / "ms1.parquet",
+        pa_df,
+        is_protected=lambda _p: False,
+        prot_meta={"test_accessed": False},
+    )
+    assert ms1_rec["n_rows"] == 1
+    ms1_obs = read_observations_parquet(tmp_path / "ms1.parquet")
+    assert ms1_obs[0].context.ms_assay.get("acquisition_scheme") == "dda"
