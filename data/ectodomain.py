@@ -186,7 +186,6 @@ _RECEPTOR_ALIASES: dict[str, tuple[str, str | None, str | None, str]] = {
     "nkg2c": ("human_NKG2C_CD94", "human_cd94", "human_nkg2c", "nk_lectin"),
     "nkg2c_cd94": ("human_NKG2C_CD94", "human_cd94", "human_nkg2c", "nk_lectin"),
     "kir3ds1": ("human_KIR3DS1", "human_kir3ds1", None, "kir"),
-    "kir": ("human_KIR3DS1", "human_kir3ds1", None, "kir"),
     "lilrb1": ("human_LILRB1", "human_lilrb1", None, "lilr"),
     "ilt2": ("human_LILRB1", "human_lilrb1", None, "lilr"),
     "mouse_cd8": ("mouse_CD8", "mouse_cd8a", "mouse_cd8b", "coreceptor"),
@@ -210,6 +209,86 @@ _SPECIES_PREFIX_MAP: dict[str, str] = {
 }
 
 
+_MHCSEQS_SINGLE_CHAIN_RECEPTORS: dict[str, tuple[str, str, str]] = {
+    # alias -> (mhcseqs_gene, canonical_name, family)
+    "kir2dl1": ("KIR2DL1", "human_KIR2DL1", "kir"),
+    "human_kir2dl1": ("KIR2DL1", "human_KIR2DL1", "kir"),
+    "kir2dl2": ("KIR2DL2", "human_KIR2DL2", "kir"),
+    "human_kir2dl2": ("KIR2DL2", "human_KIR2DL2", "kir"),
+    "kir2dl3": ("KIR2DL3", "human_KIR2DL3", "kir"),
+    "human_kir2dl3": ("KIR2DL3", "human_KIR2DL3", "kir"),
+    "kir2ds1": ("KIR2DS1", "human_KIR2DS1", "kir"),
+    "human_kir2ds1": ("KIR2DS1", "human_KIR2DS1", "kir"),
+    "kir2ds2": ("KIR2DS2", "human_KIR2DS2", "kir"),
+    "human_kir2ds2": ("KIR2DS2", "human_KIR2DS2", "kir"),
+    "kir3dl1": ("KIR3DL1", "human_KIR3DL1", "kir"),
+    "human_kir3dl1": ("KIR3DL1", "human_KIR3DL1", "kir"),
+    "kir3ds1": ("KIR3DS1", "human_KIR3DS1", "kir"),
+    "human_kir3ds1": ("KIR3DS1", "human_KIR3DS1", "kir"),
+}
+
+_RECEPTOR_POINT_MUT_RE = re.compile(
+    r"^(?P<base>[a-z0-9]+)_(?P<orig>[a-z])(?P<pos>\d+)(?P<mut>[a-z])$"
+)
+
+
+def _lookup_mhcseqs_receptor(
+    key: str,
+    *,
+    species: str | None = None,
+) -> ReceptorInput | None:
+    """Resolve gene-specific receptors (and verified single-point mutants) from ``mhcseqs``."""
+    mut_spec: tuple[str, int, str] | None = None
+    lookup_key = key
+    if lookup_key not in _MHCSEQS_SINGLE_CHAIN_RECEPTORS:
+        m = _RECEPTOR_POINT_MUT_RE.match(key)
+        if m and m.group("base") in _MHCSEQS_SINGLE_CHAIN_RECEPTORS:
+            lookup_key = m.group("base")
+            mut_spec = (
+                m.group("orig").upper(),
+                int(m.group("pos")),
+                m.group("mut").upper(),
+            )
+        else:
+            return None
+
+    gene, canon_name, fam = _MHCSEQS_SINGLE_CHAIN_RECEPTORS[lookup_key]
+    sp_q = _SPECIES_PREFIX_MAP.get(str(species or "").strip().lower()) or "human"
+    try:
+        import mhcseqs
+
+        rec = mhcseqs.lookup_coreceptor(gene, species=sp_q)
+    except Exception:  # noqa: BLE001
+        rec = None
+    if rec is None:
+        return None
+    seq = _clean_aa(getattr(rec, "ectodomain_sequence", None) or getattr(rec, "sequence", None))
+    if not seq:
+        return None
+    if mut_spec is not None:
+        orig_aa, pos_1, mut_aa = mut_spec
+        idx = pos_1 - 1
+        if idx < 0 or idx >= len(seq) or seq[idx] != orig_aa:
+            return None
+        seq = seq[:idx] + mut_aa + seq[idx + 1 :]
+        canon_name = f"{canon_name}_{orig_aa}{pos_1}{mut_aa}"
+    if len(seq) > 512:
+        seq = seq[:512]
+    acc = getattr(rec, "uniprot_accession", None)
+    uniprots = (str(acc),) if acc else ()
+    sp_out = str(getattr(rec, "species", "") or "Homo sapiens")
+    out = ReceptorInput(
+        name=canon_name,
+        chain1=seq,
+        chain2=None,
+        species=sp_out,
+        family=fam,
+        uniprot_ids=uniprots,
+    )
+    out.validate()
+    return out
+
+
 def resolve_receptor(
     name: str | ReceptorInput,
     *,
@@ -221,6 +300,7 @@ def resolve_receptor(
       - ``resolve_receptor("CD8")`` -> human CD8αβ ectodomain (P01732 / P10966)
       - ``resolve_receptor("CD8", species="mouse")`` -> mouse CD8αβ (P01731 / P10300)
       - ``resolve_receptor("NKG2A")`` -> human CD94/NKG2A heterodimer (Q13241 / P26715)
+      - ``resolve_receptor("KIR2DL2")`` -> gene-specific human KIR2DL2 via ``mhcseqs``
       - ``resolve_receptor("coreceptor_independent")`` -> ``ReceptorInput(chain1=None)``
     """
     if isinstance(name, ReceptorInput):
@@ -229,10 +309,14 @@ def resolve_receptor(
     raw = str(name).strip().lower().replace("-", "_").replace("/", "_").replace(" ", "_")
     sp_prefix = _SPECIES_PREFIX_MAP.get(str(species or "").strip().lower())
     key = f"{sp_prefix}_{raw}" if (sp_prefix and f"{sp_prefix}_{raw}" in _RECEPTOR_ALIASES) else raw
+    # Prefer authoritative gene-specific mhcseqs references for KIR2D/KIR3D genes & verified mutants
+    mhcseqs_hit = _lookup_mhcseqs_receptor(key, species=species)
+    if mhcseqs_hit is not None:
+        return mhcseqs_hit
     if key not in _RECEPTOR_ALIASES:
-        supported = ", ".join(sorted(_RECEPTOR_ALIASES))
+        supported = ", ".join(sorted(set(_RECEPTOR_ALIASES) | set(_MHCSEQS_SINGLE_CHAIN_RECEPTORS)))
         raise ValueError(
-            f"Unknown receptor alias {name!r} (species={species!r}). "
+            f"Unknown or unresolved receptor alias {name!r} (species={species!r}). "
             f"Pass a ReceptorInput(name, chain1, chain2) for custom vertebrate sequences "
             f"or choose from: {supported}"
         )
