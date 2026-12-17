@@ -1815,6 +1815,7 @@ def resolve_v8_progressive_stage(
             "stage_id": 1,
             "stage_name": "stage1_identifiability",
             "q14_lr_scale": 1.0,
+            "ms_dedicated_lr_scale": 1.0,
             "mhc_pretrain_weight": m_w,
             "dia_dda_weight": 0.25,
             "enable_q0": False,
@@ -1831,6 +1832,7 @@ def resolve_v8_progressive_stage(
             "stage_id": 2,
             "stage_name": "stage2_q0_binding",
             "q14_lr_scale": 0.5,
+            "ms_dedicated_lr_scale": 0.5,
             "mhc_pretrain_weight": 0.25 * m_w,
             "dia_dda_weight": 0.10,
             "enable_q0": True,
@@ -1847,6 +1849,7 @@ def resolve_v8_progressive_stage(
             "stage_id": 3,
             "stage_name": "stage3_q3_elution_ms",
             "q14_lr_scale": 0.2,
+            "ms_dedicated_lr_scale": 0.5,
             "mhc_pretrain_weight": 0.10 * m_w,
             "dia_dda_weight": 0.10,
             "enable_q0": True,
@@ -1863,6 +1866,7 @@ def resolve_v8_progressive_stage(
             "stage_id": 4,
             "stage_name": "stage4_q5a_immunogenicity",
             "q14_lr_scale": 0.2,
+            "ms_dedicated_lr_scale": 0.5,
             "mhc_pretrain_weight": 0.05 * m_w,
             "dia_dda_weight": 0.08,
             "enable_q0": True,
@@ -1878,6 +1882,7 @@ def resolve_v8_progressive_stage(
         "stage_id": 5,
         "stage_name": "stage5_q5b_tcr_polish",
         "q14_lr_scale": 0.2,
+        "ms_dedicated_lr_scale": 0.5,
         "mhc_pretrain_weight": 0.05 * m_w,
         "dia_dda_weight": 0.08,
         "enable_q0": True,
@@ -2204,6 +2209,8 @@ def build_v8_param_groups(
     q0_nodecay: list[torch.nn.Parameter] = []
     q14_decay: list[torch.nn.Parameter] = []
     q14_nodecay: list[torch.nn.Parameter] = []
+    ms_ded_decay: list[torch.nn.Parameter] = []
+    ms_ded_nodecay: list[torch.nn.Parameter] = []
     core_decay: list[torch.nn.Parameter] = []
     core_nodecay: list[torch.nn.Parameter] = []
 
@@ -2219,13 +2226,15 @@ def build_v8_param_groups(
         "allele_pool_",
         "bind_fuse.",
     )
+    ms_ded_prefixes = (
+        "ms_backbone.",
+        "ms_seq_encoder.",
+    )
     q14_prefixes = (
         "flank_",
         "proc_",
         "junc_",
-        "ms_backbone.",
-        "ms_seq_encoder.",
-    )
+    ) + (() if bool(model.config.dedicated_ms_encoder) else ms_ded_prefixes)
     scalar_keys = (
         "pres_kd_slope_raw",
         "pres_kd_center",
@@ -2248,6 +2257,8 @@ def build_v8_param_groups(
         )
         if name.startswith(q0_prefixes):
             (q0_nodecay if no_wd else q0_decay).append(p)
+        elif bool(model.config.dedicated_ms_encoder) and name.startswith(ms_ded_prefixes):
+            (ms_ded_nodecay if no_wd else ms_ded_decay).append(p)
         elif name.startswith(q14_prefixes):
             (q14_nodecay if no_wd else q14_decay).append(p)
         else:
@@ -2301,6 +2312,26 @@ def build_v8_param_groups(
                 "lr": lr,
                 "lr_mult": 1.0,
                 "group_tag": "q14_anchor",
+                "weight_decay": 0.0,
+            }
+        )
+    if ms_ded_decay:
+        groups.append(
+            {
+                "params": ms_ded_decay,
+                "lr": lr,
+                "lr_mult": 1.0,
+                "group_tag": "ms_dedicated",
+                "weight_decay": weight_decay,
+            }
+        )
+    if ms_ded_nodecay:
+        groups.append(
+            {
+                "params": ms_ded_nodecay,
+                "lr": lr,
+                "lr_mult": 1.0,
+                "group_tag": "ms_dedicated",
                 "weight_decay": 0.0,
             }
         )

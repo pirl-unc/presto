@@ -960,6 +960,7 @@ def run_presto_v6(
     use_wave10_shards: bool = False,
     use_wave11_shards: bool = False,
     progressive_curriculum: bool = False,
+    stage_fracs: str = "0.05,0.17,0.54,0.12,0.12",
     stage1b_mhc_weight: float = 0.0,
     coreceptor_swap_weight: float = 0.08,
     tcr_infonce_weight: float = 0.15,
@@ -1108,6 +1109,8 @@ def run_presto_v6(
         extra_id_cfg["core_align_w"] = float(core_align_weight)
     if bool(protected_core_famo):
         extra_id_cfg["protected_core_famo"] = True
+    if bool(progressive_curriculum) and str(stage_fracs).strip() != "0.05,0.17,0.54,0.12,0.12":
+        extra_id_cfg["stage_fracs"] = str(stage_fracs).strip()
     if bool(dedicated_ms_encoder):
         extra_id_cfg["dedicated_ms_encoder"] = True
     if bool(detach_q5_upstream):
@@ -2128,14 +2131,30 @@ def run_presto_v6(
     stage_anchor: StageAnchorRegularizer | None = (
         StageAnchorRegularizer() if (is_v8 and float(stage_anchor_weight) > 0.0) else None
     )
+    parsed_stage_fracs_list = [float(x.strip()) for x in str(stage_fracs).split(",") if x.strip()]
+    if len(parsed_stage_fracs_list) != 5:
+        raise ValueError(f"stage_fracs must have 5 comma-separated floats, got: {stage_fracs!r}")
+    parsed_stage_fracs: tuple[float, float, float, float, float] = (
+        parsed_stage_fracs_list[0],
+        parsed_stage_fracs_list[1],
+        parsed_stage_fracs_list[2],
+        parsed_stage_fracs_list[3],
+        parsed_stage_fracs_list[4],
+    )
     for step in range(start_step + 1, steps + 1):
         stg = (
-            resolve_v8_progressive_stage(step, steps, stage1b_mhc_weight=float(stage1b_mhc_weight))
+            resolve_v8_progressive_stage(
+                step,
+                steps,
+                stage_fracs=parsed_stage_fracs,
+                stage1b_mhc_weight=float(stage1b_mhc_weight),
+            )
             if (is_v8 and progressive_curriculum)
             else {
                 "stage_id": 0,
                 "stage_name": "joint",
                 "q14_lr_scale": 1.0,
+                "ms_dedicated_lr_scale": 1.0,
                 "mhc_pretrain_weight": 0.0,
                 "dia_dda_weight": 0.10 if use_wave11_shards else 0.0,
                 "enable_q0": True,
@@ -2158,6 +2177,7 @@ def run_presto_v6(
             print(
                 f"[v6] >>> Progressive Stage {stg['stage_id']}: {stg['stage_name']} "
                 f"(step={step}/{steps}, q14_lr_scale={stg['q14_lr_scale']}, "
+                f"ms_lr_scale={stg.get('ms_dedicated_lr_scale', stg['q14_lr_scale'])}, "
                 f"q0={stg['enable_q0']}, elut={stg['enable_elution']}, "
                 f"tc={stg['enable_tcell']}, tcr={stg['enable_tcr']})",
                 flush=True,
@@ -2169,7 +2189,13 @@ def run_presto_v6(
             prog = float(step - warmup_steps) / float(max(1, steps - warmup_steps))
             cur_lr = lr * (0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog)))
         for pg in opt.param_groups:
-            tag_scale = float(stg["q14_lr_scale"]) if pg.get("group_tag") == "q14_anchor" else 1.0
+            gtag = pg.get("group_tag")
+            if gtag == "q14_anchor":
+                tag_scale = float(stg["q14_lr_scale"])
+            elif gtag == "ms_dedicated":
+                tag_scale = float(stg.get("ms_dedicated_lr_scale", stg["q14_lr_scale"]))
+            else:
+                tag_scale = 1.0
             pg["lr"] = cur_lr * float(pg.get("lr_mult", 1.0)) * tag_scale
 
         elut_step = max(1, step - int(stg["elution_stage_start"]) + 1)
@@ -2789,6 +2815,7 @@ def main(
     use_wave10_shards: bool = False,
     use_wave11_shards: bool = False,
     progressive_curriculum: bool = False,
+    stage_fracs: str = "0.05,0.17,0.54,0.12,0.12",
     stage1b_mhc_weight: float = 0.0,
     coreceptor_swap_weight: float = 0.08,
     tcr_infonce_weight: float = 0.15,
@@ -2838,6 +2865,7 @@ def main(
         use_wave10_shards=use_wave10_shards,
         use_wave11_shards=use_wave11_shards,
         progressive_curriculum=progressive_curriculum,
+        stage_fracs=stage_fracs,
         stage1b_mhc_weight=stage1b_mhc_weight,
         coreceptor_swap_weight=coreceptor_swap_weight,
         tcr_infonce_weight=tcr_infonce_weight,

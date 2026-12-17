@@ -2331,7 +2331,12 @@ def test_v85g_causal_noninterference_ms_backbone_q5_detach_ewc_and_scoreboard() 
         compute_stage_interference_report,
         format_sota_summary_line,
     )
-    from presto.training.train_v8 import StageAnchorRegularizer, train_step_v8
+    from presto.training.train_v8 import (
+        StageAnchorRegularizer,
+        build_v8_param_groups,
+        resolve_v8_progressive_stage,
+        train_step_v8,
+    )
 
     torch.manual_seed(101)
     cfg = PrestoV8Config(
@@ -2352,6 +2357,10 @@ def test_v85g_causal_noninterference_ms_backbone_q5_detach_ewc_and_scoreboard() 
     )
     model = PrestoV8(cfg)
     assert model.ms_backbone is not None
+    pg_tags = {g["group_tag"] for g in build_v8_param_groups(model, lr=1e-3)}
+    assert "ms_dedicated" in pg_tags
+    stg3 = resolve_v8_progressive_stage(500, 1000)
+    assert stg3["q14_lr_scale"] == 0.2 and stg3["ms_dedicated_lr_scale"] == 0.5
     a2 = _mhc_a2()
 
     # 1. Dedicated MS backbone isolates Q4_ms gradients from shared MHC/peptide encoder!
