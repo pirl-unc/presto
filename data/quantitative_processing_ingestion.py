@@ -345,6 +345,49 @@ def _make_quant_observation(
     )
 
 
+def _read_quant_ms_compat(
+    quant_ms_parquet: str | Path,
+    needed_cols: list[str],
+    *,
+    filters: list[tuple[str, str, Any]] | None = None,
+) -> pd.DataFrame:
+    """Read legacy or Hitlist v12 ``quantitative_ms.parquet`` with canonical column names."""
+    pf = pq.ParquetFile(quant_ms_parquet)
+    avail = set(pf.schema_arrow.names)
+    actual_cols: list[str] = []
+    rename_back: dict[str, str] = {}
+    for col in needed_cols:
+        if col in avail:
+            actual_cols.append(col)
+        elif col == "quantitative_value" and "measurement_value" in avail:
+            actual_cols.append("measurement_value")
+            rename_back["measurement_value"] = "quantitative_value"
+        elif col == "quantity_kind" and "measurement_kind" in avail:
+            actual_cols.append("measurement_kind")
+            rename_back["measurement_kind"] = "quantity_kind"
+    if filters is not None:
+        df = pq.read_table(quant_ms_parquet, filters=filters, columns=actual_cols).to_pandas()
+    else:
+        df = pd.read_parquet(quant_ms_parquet, columns=actual_cols)
+    if rename_back:
+        df = df.rename(columns=rename_back)
+    return df
+
+
+def _read_proc_assays_compat(proc_assays_parquet: str | Path) -> pd.DataFrame:
+    """Read legacy or Hitlist v12 ``processing_assays.parquet`` with canonical column names."""
+    df = pd.read_parquet(proc_assays_parquet)
+    ren: dict[str, str] = {}
+    cols = set(df.columns)
+    if "quant_value" not in cols and "measurement_value" in cols:
+        ren["measurement_value"] = "quant_value"
+    if "quant_unit" not in cols and "measurement_unit" in cols:
+        ren["measurement_unit"] = "quant_unit"
+    if "endpoint" not in cols and "measurement_kind" in cols:
+        ren["measurement_kind"] = "endpoint"
+    return df.rename(columns=ren) if ren else df
+
+
 def build_shapiro_2025_hap1_contrasts(
     quant_ms_parquet: str | Path,
     resolver: FastGrooveResolver,
@@ -365,8 +408,6 @@ def build_shapiro_2025_hap1_contrasts(
     if not mhc_tuple:
         raise RuntimeError(f"Failed to resolve HAP1 alleles: {hap1_alleles}")
 
-    pf = pq.ParquetFile(quant_ms_parquet)
-    avail_cols = set(pf.schema_arrow.names)
     read_cols = [
         "condition_id",
         "measured_pool",
@@ -375,15 +416,14 @@ def build_shapiro_2025_hap1_contrasts(
         "quantitative_value",
         "value_status",
         "biological_replicate",
+        "quantity_scale",
+        "quantity_kind",
     ]
-    for opt_col in ("quantity_scale", "quantity_kind"):
-        if opt_col in avail_cols:
-            read_cols.append(opt_col)
-    df = pq.read_table(
+    df = _read_quant_ms_compat(
         quant_ms_parquet,
+        read_cols,
         filters=[("dataset_id", "=", "shapiro_2025_hap1")],
-        columns=read_cols,
-    ).to_pandas()
+    )
 
     # 1. Build bulk-proteomics protein log2(KO / WT) map per (acc, condition_id)
     # Strictly filter to one consistent scale (`normalized` + `lfq_intensity`) when present,
@@ -785,8 +825,6 @@ def build_stopfer_2020_hipmhc_contrasts(
     }
     mhc_by_line = {ln: resolve_mhc_tuple(als, resolver) for ln, als in default_alleles.items()}
 
-    pf = pq.ParquetFile(quant_ms_parquet)
-    avail_cols = set(pf.schema_arrow.names)
     read_cols = [
         "condition_id",
         "control_condition_id",
@@ -794,15 +832,14 @@ def build_stopfer_2020_hipmhc_contrasts(
         "quantitative_value",
         "value_status",
         "parent_protein_raw",
+        "quantity_scale",
+        "quantity_kind",
     ]
-    for opt_col in ("quantity_scale", "quantity_kind"):
-        if opt_col in avail_cols:
-            read_cols.append(opt_col)
-    df = pq.read_table(
+    df = _read_quant_ms_compat(
         quant_ms_parquet,
+        read_cols,
         filters=[("dataset_id", "=", "stopfer_2020_hipmhc_tmt")],
-        columns=read_cols,
-    ).to_pandas()
+    )
     obs_mask = df["value_status"] == "observed"
     if "quantity_scale" in df.columns and "quantity_kind" in df.columns:
         norm_mask = (
@@ -1181,7 +1218,7 @@ def build_hitlist_quant_ms_generic_contrasts(
         "log2_fc_vs_control",
         "eligibility_status",
     ]
-    df = pd.read_parquet(quant_ms_parquet, columns=needed_cols)
+    df = _read_quant_ms_compat(quant_ms_parquet, needed_cols)
     df = df[~df["dataset_id"].isin(_SPECIALIZED_V1_DATASETS | _MAPP_DATASETS)]
     df = df[~df["eligibility_status"].isin(_EXCLUDED_ELIGIBILITY_STATUSES)]
     df = df[df["mhc_class"].isin(["I", "II"])].copy()
@@ -1443,7 +1480,7 @@ def build_mapp_proteasome_contrasts(
         "value_status",
         "eligibility_status",
     ]
-    df = pd.read_parquet(quant_ms_parquet, columns=needed_cols)
+    df = _read_quant_ms_compat(quant_ms_parquet, needed_cols)
     df = df[df["dataset_id"].isin(_MAPP_DATASETS)]
     df = df[~df["eligibility_status"].isin(_EXCLUDED_ELIGIBILITY_STATUSES)]
     df = df[df["measured_pool"] == "proteasome_associated_peptides"].copy()
@@ -1656,7 +1693,7 @@ def build_mechanistic_processing_v1(
 
     prot_idx = load_proteome_index(proteome_parquet)
     resolver = FastGrooveResolver()
-    df = pd.read_parquet(proc_assays_parquet)
+    df = _read_proc_assays_compat(proc_assays_parquet)
     admitted = df[df["eligibility_status"] == "admitted"].copy()
 
     observations: list[Observation] = []

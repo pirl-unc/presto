@@ -44,6 +44,7 @@ import json
 import math
 from pathlib import Path
 import random
+import re
 from typing import Any
 
 from presto.data.assay_measurement import AssayMethod, normalize_assay_method
@@ -409,6 +410,68 @@ class FastGrooveResolver:
                 result = None
         self._pair_cache[key] = result
         return result
+
+    def verify_mutant_resolved(
+        self,
+        restriction: str,
+        mhc_class: str,
+        bag: list[tuple[str, str, str]] | tuple[tuple[str, str, str], ...],
+    ) -> bool:
+        """Verify that a mutant MHC construct resolved with its actual sequence mutation(s).
+
+        Returns True whenever ``mhcseqs`` produced a groove sequence differing from the
+        corresponding wild-type allele (or when every parsed mutation sits outside the
+        groove domain, e.g. stalk/alpha3 mutations). Returns False if resolution silently
+        fell back to an unmutated WT groove for a groove-domain mutation.
+        """
+        if not bag:
+            return False
+        al_s = str(restriction or "").strip()
+        if not al_s:
+            return False
+        try:
+            import mhcgnomes
+
+            parsed = mhcgnomes.parse(al_s, use_allele_aliases=True, raise_on_error=False)
+        except Exception:  # noqa: BLE001
+            parsed = None
+
+        wt_str = ""
+        has_groove_mutation = True
+        if parsed is not None:
+            if isinstance(parsed, mhcgnomes.Pair):
+                a_muts = tuple(getattr(parsed.alpha, "mutations", ()) or ())
+                b_muts = tuple(getattr(parsed.beta, "mutations", ()) or ())
+                all_muts = a_muts + b_muts
+                if all_muts:
+                    has_groove_mutation = any(
+                        int(getattr(m, "pos", 0) or 0) <= 95 for m in all_muts
+                    )
+                    a_wt = parsed.alpha.copy(mutations=()).to_string()
+                    b_wt = parsed.beta.copy(mutations=()).to_string()
+                    wt_str = f"{a_wt}/{b_wt}"
+            elif isinstance(parsed, mhcgnomes.Allele):
+                muts = tuple(getattr(parsed, "mutations", ()) or ())
+                if muts:
+                    max_pos = 182 if str(mhc_class).upper() == "I" else 95
+                    has_groove_mutation = any(
+                        int(getattr(m, "pos", 0) or 0) <= max_pos for m in muts
+                    )
+                    wt_str = parsed.copy(mutations=()).to_string()
+
+        if not has_groove_mutation:
+            return True
+        if not wt_str:
+            base = re.sub(r"\s*\([^)]*\)\s*", " ", al_s)
+            base = re.sub(r"\s+mutant\b.*$", "", base, flags=re.IGNORECASE).strip()
+            base = re.sub(r"\s+[A-Z]\d+[A-Z](?:\s+[A-Z]\d+[A-Z])*$", "", base).strip()
+            wt_str = base if base and base != al_s else ""
+        if not wt_str:
+            return False
+        wt_pair = self.resolve(wt_str, mhc_class)
+        if wt_pair is None:
+            return True
+        return any((g1, g2) != wt_pair for _, g1, g2 in bag)
 
     # Canonical compact candidate bags (K <= 5) for low-resolution Class II serotypes,
     # haplotypes, and single-chain DPB1/DQB1 observations (used strictly with multi-allele

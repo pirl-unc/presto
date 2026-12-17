@@ -64,7 +64,7 @@ from .build_wave9_q1_and_species import (
     _pick_proteome,
     _protein_split,
 )
-from .ectodomain import resolve_mhc
+from .ectodomain import resolve_mhc, resolve_receptor
 from .modular import Context, MHCInput, Observation
 from .modular_quantitative import QuantitativeDomain
 from .modular_sources import write_observations_parquet
@@ -136,6 +136,30 @@ def _write_shard(out_parquet: Path, obs_list: list[Observation], receipt: dict[s
     return full_receipt
 
 
+def normalize_v12_processing_df(df: Any) -> Any:
+    """Normalize Hitlist v12 ``processing_assays.parquet`` columns to Wave 10 names."""
+    ren: dict[str, str] = {}
+    cols = set(df.columns)
+    if "quant_value" not in cols and "measurement_value" in cols:
+        ren["measurement_value"] = "quant_value"
+    if "quant_unit" not in cols and "measurement_unit" in cols:
+        ren["measurement_unit"] = "quant_unit"
+    if "endpoint" not in cols and "measurement_kind" in cols:
+        ren["measurement_kind"] = "endpoint"
+    return df.rename(columns=ren) if ren else df
+
+
+def normalize_v12_quant_ms_df(df: Any) -> Any:
+    """Normalize Hitlist v12 ``quantitative_ms.parquet`` columns to Wave 10 names."""
+    ren: dict[str, str] = {}
+    cols = set(df.columns)
+    if "quantitative_value" not in cols and "measurement_value" in cols:
+        ren["measurement_value"] = "quantitative_value"
+    if "quantity_kind" not in cols and "measurement_kind" in cols:
+        ren["measurement_kind"] = "quantity_kind"
+    return df.rename(columns=ren) if ren else df
+
+
 def build_wave10_yeast_continuous(
     out_parquet: Path,
     pa_df: Any,
@@ -144,72 +168,105 @@ def build_wave10_yeast_continuous(
     prot_meta: dict[str, Any],
     mhc_cache: dict[str, tuple[MHCInput, ...] | None],
 ) -> dict[str, Any]:
-    """Build continuous + left-censored yeast-display MHC binding curves (Q0)."""
+    """Build continuous + left-censored display/RPLD MHC binding curves (Q0).
+
+    Includes yeast display (Huisman/Holec/Rappazzo) plus Hitlist v12 non-human &
+    point-mutant RPLD panels (``wang_2024_bat_mhci_rpld`` Ptal-N*01:01 &
+    ``wei_2021_swine_sla1_rpld`` SLA-1 WT + F99Y/R156A mutants); strictly excludes
+    held-out cross-species validation species (``Gallus``, ``Canis``).
+    """
+    pa_df = normalize_v12_processing_df(pa_df)
     yeast_datasets = (
         "huisman_2023_peptide_display_mhc2",
         "huisman_2022_pathogen_scmhc2",
         "holec_2025_sct_class1_yeast",
         "rappazzo_2020_scmhc2_yeast",
+        "wang_2024_bat_mhci_rpld",
+        "wei_2021_swine_sla1_rpld",
     )
     sub = pa_df[
         (pa_df["dataset_id"].isin(yeast_datasets)) & (pa_df["eligibility_status"] == "admitted")
     ]
     stats: Counter[str] = Counter()
-    # Deduplicate (dataset_id, allele_str, peptide) -> (observed_vals, has_below_lod)
-    grouped: dict[tuple[str, str, str], tuple[list[float], bool, str]] = {}
-    ic50_rows: list[tuple[str, str, str, float]] = []
+    # Preserve arm identity in the grouping key: `(dataset_id, arm_key, allele_str, peptide)`
+    # so distinct constructs sharing an allele string (e.g. Myotis WT vs ΔMQQPW deletion arm,
+    # pirl-unc/presto#221) can NEVER merge measurements across arms!
+    grouped: dict[tuple[str, str, str, str], tuple[list[float], bool, str, str]] = {}
+    ic50_rows: list[tuple[str, str, str, str, float]] = []
 
     for row in sub.itertuples(index=False):
         did = str(row.dataset_id)
         ep = str(getattr(row, "endpoint", "") or "")
         al_str = str(getattr(row, "mhc_allele_set", "") or "").strip()
+        arm_key = str(getattr(row, "arm_id", "") or "").strip()
+        pert_mode = str(getattr(row, "perturbation_mode", "") or "").strip().lower()
+        b2m_sp = str(getattr(row, "b2m_species", "") or "").strip()
+        sp_s = str(getattr(row, "mhc_species", "") or "").lower()
+        if "gallus" in sp_s or "chicken" in sp_s or "canis" in sp_s or "dog" in sp_s:
+            stats["skipped_holdout_species"] += 1
+            continue
         pep = _clean_aa(getattr(row, "peptide", None), min_len=5, max_len=40)
         if pep is None or not al_str:
             stats["skipped_invalid"] += 1
             continue
+        # Guard perturbed/deletion constructs whose allele string carries no mutation/deletion
+        # descriptor (e.g. `mylu_b67_01_dmqqpw` sharing WT `MyotisLucifugus-B*67:01`):
+        # never conflate an unresolved deletion arm with the WT MHC sequence (#221)!
+        al_low = al_str.lower()
+        has_explicit_seq_variant = ("mutant" in al_low) or ("del" in al_low) or ("(" in al_str)
+        if pert_mode not in ("", "none", "nan") and not has_explicit_seq_variant:
+            stats[f"skipped_unresolved_construct:{did}:{arm_key or pert_mode}"] += 1
+            stats["skipped_unresolved_construct_total"] += 1
+            continue
         if _resolve_mhc_cached(al_str, mhc_cache) is None:
+            stats[f"skipped_unresolved_mhc:{did}:{al_str}"] += 1
             stats["skipped_unresolved_mhc"] += 1
             continue
         if ep == "mhc_binding_ic50":
             qv = _finite_float(getattr(row, "quant_value", None))
             if qv is not None and qv > 0.0:
-                ic50_rows.append((did, al_str, pep, qv))
+                ic50_rows.append((did, arm_key, al_str, pep, qv))
             continue
 
         vs = str(getattr(row, "value_status", "") or "").strip().lower()
         enr = _finite_float(getattr(row, "display_enrichment_score", None))
         qv = _finite_float(getattr(row, "quant_value", None))
-        unit = str(getattr(row, "quant_unit", "") or "")
+        unit = str(getattr(row, "quant_unit", "") or "").strip().lower()
         raw_val: float | None = None
+        is_bl = vs in ("below_lod", "zero_reported")
         if vs == "observed":
             if enr is not None:
                 raw_val = enr
             elif qv is not None:
                 if unit in ("read_count", "ngs_read_count"):
                     raw_val = math.log2(max(qv, 0.0) + 1.0)
+                elif unit in ("peak_area", "intensity", "ms1_intensity") and qv > 0.0:
+                    raw_val = math.log10(qv)
+                elif unit in ("peak_area", "intensity", "ms1_intensity") and qv <= 0.0:
+                    is_bl = True
                 else:
                     raw_val = qv
-        key = (did, al_str, pep)
+        key = (did, arm_key, al_str, pep)
         entry = grouped.get(key)
         if entry is None:
-            grouped[key] = ([raw_val] if raw_val is not None else [], vs == "below_lod", unit)
+            grouped[key] = ([raw_val] if raw_val is not None else [], is_bl, unit, b2m_sp)
         else:
-            vals, bl, u0 = entry
+            vals, bl, u0, b0 = entry
             if raw_val is not None:
                 vals.append(raw_val)
-            grouped[key] = (vals, bl or (vs == "below_lod"), u0 or unit)
+            grouped[key] = (vals, bl or is_bl, u0 or unit, b0 or b2m_sp)
 
-    # First pass: compute strictly TRAIN-split mean/std and p05 per dataset for z-scoring
-    train_vals_by_ds: dict[str, list[float]] = defaultdict(list)
-    for (did, _al_str, pep), (vals, _bl, _u) in grouped.items():
+    # First pass: compute strictly TRAIN-split mean/std and p05 per (dataset_id, arm_key)
+    train_vals_by_da: dict[tuple[str, str], list[float]] = defaultdict(list)
+    for (did, arm_key, _al_str, pep), (vals, _bl, _u, _b2m) in grouped.items():
         if not vals:
             continue
         split = _protein_split(f"yeast:{_il_key(pep)}")
         if split == "train" and not is_protected(pep):
-            train_vals_by_ds[did].append(float(sum(vals) / len(vals)))
+            train_vals_by_da[(did, arm_key)].append(float(sum(vals) / len(vals)))
 
-    ds_norm: dict[str, tuple[float, float, float]] = {}
-    for did, vlist in train_vals_by_ds.items():
+    ds_norm: dict[tuple[str, str], tuple[float, float, float]] = {}
+    for da_key, vlist in train_vals_by_da.items():
         arr = np.asarray(vlist, dtype=np.float64)
         mu = float(np.mean(arr))
         sd = float(np.std(arr))
@@ -217,13 +274,16 @@ def build_wave10_yeast_continuous(
             sd = 1.0
         p05 = float(np.percentile(arr, 5.0))
         z_lod = max(-3.5, min(-0.5, (p05 - mu) / sd))
-        ds_norm[did] = (mu, sd, z_lod)
+        ds_norm[da_key] = (mu, sd, z_lod)
 
     obs_list: list[Observation] = []
     by_ds_split: Counter[str] = Counter()
 
-    for idx, ((did, al_str, pep), (vals, bl, unit)) in enumerate(sorted(grouped.items())):
-        if did not in ds_norm:
+    for idx, ((did, arm_key, al_str, pep), (vals, bl, unit, b2m_sp)) in enumerate(
+        sorted(grouped.items())
+    ):
+        da_key = (did, arm_key)
+        if da_key not in ds_norm:
             continue
         split = _protein_split(f"yeast:{_il_key(pep)}")
         if split == "train" and is_protected(pep):
@@ -232,7 +292,7 @@ def build_wave10_yeast_continuous(
         mhc = _resolve_mhc_cached(al_str, mhc_cache)
         if mhc is None:
             continue
-        mu, sd, z_lod = ds_norm[did]
+        mu, sd, z_lod = ds_norm[da_key]
         if vals:
             raw_m = float(sum(vals) / len(vals))
             z_val = float(max(-5.0, min(5.0, (raw_m - mu) / sd)))
@@ -243,16 +303,28 @@ def build_wave10_yeast_continuous(
         else:
             continue
 
+        norm_scope = f"{did}:{arm_key}" if arm_key else did
         qdom = QuantitativeDomain(
             quantity="yeast_display_enrichment_z",
             unit="z_score",
             transform="identity",
-            normalization=f"train_zscore:{did}",
-            reference=did,
+            normalization=f"train_zscore:{norm_scope}",
+            reference=norm_scope,
         )
+        prov: dict[str, Any] = {
+            "dataset_id": did,
+            "raw_unit": unit,
+            "yeast_assay": True,
+            "n_replicates": len(vals),
+            "below_lod": not bool(vals) and bl,
+        }
+        if arm_key:
+            prov["arm_id"] = arm_key
+        if b2m_sp:
+            prov["b2m_species"] = b2m_sp
         obs_list.append(
             Observation(
-                observation_id=f"w10y:{did}:{idx}",
+                observation_id=f"w10y:{norm_scope}:{idx}",
                 endpoint=f"pmhc_quantity:{did}",
                 source=did,
                 peptide=pep,
@@ -263,19 +335,13 @@ def build_wave10_yeast_continuous(
                 unit="z_score",
                 qualifier=qual,
                 quantity_contract=qdom,
-                provenance={
-                    "dataset_id": did,
-                    "raw_unit": unit,
-                    "yeast_assay": True,
-                    "n_replicates": len(vals),
-                    "below_lod": not bool(vals) and bl,
-                },
+                provenance=prov,
             )
         )
-        by_ds_split[f"{did}__{split}__{qual}"] += 1
+        by_ds_split[f"{norm_scope}__{split}__{qual}"] += 1
 
     # Preserve Rappazzo 119 exact IC50 measurements as exact ic50 Observations
-    for j, (did, al_str, pep, qv) in enumerate(ic50_rows):
+    for j, (did, arm_key, al_str, pep, qv) in enumerate(ic50_rows):
         split = _protein_split(f"yeast:{_il_key(pep)}")
         if split == "train" and is_protected(pep):
             stats["dropped_protected_ic50"] += 1
@@ -283,6 +349,9 @@ def build_wave10_yeast_continuous(
         mhc = _resolve_mhc_cached(al_str, mhc_cache)
         if mhc is None:
             continue
+        prov_i: dict[str, Any] = {"dataset_id": did, "yeast_validation_ic50": True}
+        if arm_key:
+            prov_i["arm_id"] = arm_key
         obs_list.append(
             Observation(
                 observation_id=f"w10y:{did}:ic50:{j}",
@@ -295,7 +364,7 @@ def build_wave10_yeast_continuous(
                 value=float(qv),
                 unit="nM",
                 qualifier="=",
-                provenance={"dataset_id": did, "yeast_validation_ic50": True},
+                provenance=prov_i,
             )
         )
         by_ds_split[f"{did}__ic50__{split}"] += 1
@@ -306,7 +375,8 @@ def build_wave10_yeast_continuous(
         {
             "by_dataset_split": dict(sorted(by_ds_split.items())),
             "normalization_train_only": {
-                k: {"mean": v[0], "std": v[1], "z_lod": v[2]} for k, v in sorted(ds_norm.items())
+                (f"{d}:{a}" if a else d): {"mean": v[0], "std": v[1], "z_lod": v[2]}
+                for (d, a), v in sorted(ds_norm.items())
             },
             "stats": dict(sorted(stats.items())),
             "protected_meta": prot_meta,
@@ -325,6 +395,7 @@ def build_wave10_q1_processing_full(
     seed: int = 42,
 ) -> dict[str, Any]:
     """Build full Q1 direct-cleavage + TAP + ERAP1 kinetics Parquet (incl. soh2024_digestion!)."""
+    pa_df = normalize_v12_processing_df(pa_df)
     rng = random.Random(seed)
     stats: Counter[str] = Counter()
     by_ds_split: Counter[str] = Counter()
@@ -746,6 +817,7 @@ def build_wave10_q4_ms1_detect(
     prot_meta: dict[str, Any],
 ) -> dict[str, Any]:
     """Build pure assay-isolated synthetic non-tryptic MS1 detectability Parquet (Q4)."""
+    pa_df = normalize_v12_processing_df(pa_df)
     sub = pa_df[pa_df["dataset_id"] == "proteometools_ms1"]
     stats: Counter[str] = Counter()
     pos_map: dict[str, list[float]] = defaultdict(list)
@@ -779,10 +851,12 @@ def build_wave10_q4_ms1_detect(
     ms_ctx = Context(
         delivery="unknown",
         ms_assay={
-            "acquisition_mode": "dda_orbitrap",
+            "acquisition_scheme": "dda",
+            "analyzer_family": "orbitrap_high_res",
+            "ion_mobility": "none",
             "labeling_chemistry": "label_free",
             "fragmentation_mode": "hcd",
-            "ms1_resolution_tier": "high_res",
+            "prep_protocol": "synthetic_assay",
         },
     )
     obs_list: list[Observation] = []
@@ -851,6 +925,50 @@ def build_wave10_q4_ms1_detect(
     )
 
 
+_UNAMBIGUOUS_KIR_RE = re.compile(
+    r"^(?P<gene>kir(?:2dl[123]|2ds[12]|3dl1|3ds1))(?:_(?:wt|(?P<mut>[a-z]\d+[a-z])))?$"
+)
+
+
+def _resolve_nk_receptor_alias(row: Any) -> tuple[str | None, str | None]:
+    """Map an NK/KIR assay row to an exact gene-specific receptor alias or explicit skip reason.
+
+    Implements pirl-unc/presto#221:
+      - Exact NKG2A/NKG2C heterodimer labels pass cleanly.
+      - HLA-C KIR assays use gene-specific ``perturbation_target`` labels (``KIR2DL2``,
+        ``KIR2DL3``, ``KIR2DS2`` and verified single-point mutants) resolved via ``mhcseqs``
+        — never mapping generic ``"kir"`` to ``KIR3DS1``.
+      - Multi-receptor NK panels (``2DL2+2DS2+2DL3-``, etc.), conflicting ``KIR3DL3`` labels
+        (tracked by ``pirl-unc/hitlist#1264``), and unresolved receptor sequences are
+        explicitly separated and reported in ``stats``.
+    """
+    rec_fam = str(getattr(row, "effector_receptor_family", "") or "").strip().lower()
+    if rec_fam in ("nkg2a_cd94", "nkg2c_cd94"):
+        return rec_fam, None
+    if rec_fam != "kir":
+        return None, "skipped_invalid_receptor_family"
+
+    pt = str(getattr(row, "perturbation_target", "") or "").strip()
+    if not pt:
+        return None, "skipped_ambiguous_generic_kir"
+    if "+" in pt or "-" in pt:
+        return None, "skipped_ambiguous_multi_receptor"
+    pt_low = pt.lower()
+    if pt_low.startswith("kir3dl3"):
+        return None, "skipped_conflicting_receptor_label_kir3dl3"
+    m = _UNAMBIGUOUS_KIR_RE.match(pt_low)
+    if not m:
+        return None, f"skipped_ambiguous_receptor_label:{pt_low}"
+    gene = m.group("gene")
+    mut = m.group("mut")
+    alias = f"{gene}_{mut}" if mut else gene
+    try:
+        resolve_receptor(alias, species="human")
+    except ValueError:
+        return None, f"skipped_unresolved_receptor_seq:{alias}"
+    return alias, None
+
+
 def build_wave10_q5_nk_receptors(
     out_parquet: Path,
     pa_df: Any,
@@ -859,8 +977,14 @@ def build_wave10_q5_nk_receptors(
     prot_meta: dict[str, Any],
     mhc_cache: dict[str, tuple[MHCInput, ...] | None],
 ) -> dict[str, Any]:
-    """Build sequence-conditioned pMHC x NK receptor (NKG2A_CD94 vs NKG2C_CD94) Parquet (Q5)."""
-    nk_datasets = ("huisman_2023_hlae_nkg2x", "lin_2023_hlae_sp_nkg2")
+    """Build sequence-conditioned pMHC x innate NK/KIR receptor Parquet (Q5)."""
+    pa_df = normalize_v12_processing_df(pa_df)
+    nk_datasets = (
+        "huisman_2023_hlae_nkg2x",
+        "lin_2023_hlae_sp_nkg2",
+        "sim_2021_kir2dl2_3_hlac",
+        "murakoshi_2025_kir2dl2_hlac12",
+    )
     sub = pa_df[
         (pa_df["dataset_id"].isin(nk_datasets)) & (pa_df["eligibility_status"] == "admitted")
     ]
@@ -871,19 +995,23 @@ def build_wave10_q5_nk_receptors(
         did = str(row.dataset_id)
         pep = _clean_aa(getattr(row, "peptide", None), min_len=5, max_len=40)
         al_str = str(getattr(row, "mhc_allele_set", "") or "").strip()
-        rec = str(getattr(row, "effector_receptor_family", "") or "").strip().lower()
         qv = _finite_float(getattr(row, "quant_value", None))
-        if pep is None or not al_str or rec not in ("nkg2a_cd94", "nkg2c_cd94") or qv is None:
+        rec, skip_reason = _resolve_nk_receptor_alias(row)
+        if skip_reason is not None or rec is None:
+            stats[skip_reason or "skipped_invalid"] += 1
+            continue
+        if pep is None or not al_str or qv is None:
             stats["skipped_invalid"] += 1
             continue
         if _resolve_mhc_cached(al_str, mhc_cache) is None:
             stats["skipped_unresolved_mhc"] += 1
             continue
-        val = (
-            math.log10(max(qv, 0.0) + 1.0)
-            if did == "huisman_2023_hlae_nkg2x"
-            else (max(qv, 0.0) / 100.0)
-        )
+        if did == "huisman_2023_hlae_nkg2x":
+            val = math.log10(max(qv, 0.0) + 1.0)
+        elif did == "lin_2023_hlae_sp_nkg2":
+            val = max(qv, 0.0) / 100.0
+        else:
+            val = float(qv)
         grouped[(did, al_str, rec, pep)].append(val)
 
     # Train-only z-scoring per (dataset_id, receptor)
@@ -967,6 +1095,8 @@ def build_wave10_q3_quant_abundance(
     mhc_cache: dict[str, tuple[MHCInput, ...] | None],
 ) -> dict[str, Any]:
     """Build calibrated quantitative surface abundance + HLA-DQ/HLA-G Parquet (Q3)."""
+    qm_df = normalize_v12_quant_ms_df(qm_df)
+    pa_df = normalize_v12_processing_df(pa_df)
     stats: Counter[str] = Counter()
     # Group by (dataset_id, allele_str, peptide) -> list[log10_val]
     grouped: dict[tuple[str, str, str], list[float]] = defaultdict(list)
