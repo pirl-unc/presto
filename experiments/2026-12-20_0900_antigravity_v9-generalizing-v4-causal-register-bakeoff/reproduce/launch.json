@@ -3,11 +3,16 @@
   "date": "2026-12-20",
   "agent": "antigravity",
   "branch": "feat/v9-generalizing-v13",
-  "requested_modal_gpu": "H100!",
+  "git_commit": "c75ee3a4",
+  "requested_backend": "colab",
+  "requested_gpu": "T4",
+  "colab_session_A4": "runplz-presto-v6-unified-causal-dag-run-presto-v6-985399",
+  "modal_fallback_note": "Modal workspace ac-jIp1WeMGmxkiXzdiWB5ltd exceeded spend limit; Colab A100 and L4 returned HTTP 503 capacity unavailable. Running controlled sequential full-model arms on Google Colab T4 --high-mem (15GB VRAM / 51GB RAM, native FP16) with Modal Volume presto-checkpoints sync.",
   "env_overrides": {
-    "PRESTO_MODAL_GPU": "H100!",
-    "PRESTO_MOUNT_VOLUME": "1",
-    "MODAL_IMAGE_BUILDER_VERSION": "2025.06"
+    "PRESTO_BACKEND": "colab",
+    "PRESTO_GPU": "T4",
+    "PRESTO_V9_STEPS": "1500",
+    "PRESTO_COLAB_HIGH_MEM": "1"
   },
   "corpus": {
     "name": "2026-12-20_presto-v13-unified",

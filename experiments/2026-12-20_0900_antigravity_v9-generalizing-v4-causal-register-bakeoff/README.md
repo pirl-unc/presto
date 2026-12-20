@@ -3,9 +3,9 @@
 - **Experiment ID:** `2026-12-20_0900_antigravity_v9-generalizing-v4-causal-register-bakeoff`
 - **Date:** 2026-12-20
 - **Agent / Model:** Antigravity
-- **Git Branch:** `feat/v9-generalizing-v13`
-- **Status:** Launching / Running on Modal `H100!`
-- **Requested Modal GPU:** `PRESTO_MODAL_GPU=H100!` (`PRESTO_MOUNT_VOLUME=1`, `MODAL_IMAGE_BUILDER_VERSION=2025.06`)
+- **Git Branch:** `feat/v9-generalizing-v13` (`c75ee3a4`)
+- **Status:** Running on Google Colab `T4 --high-mem` (15 GB VRAM / 51 GB RAM, native FP16 Tensor Cores)
+- **Hardware / Backend Contract:** Attempted Modal `PRESTO_MODAL_GPU=H100!` first (blocked by Modal workspace spend limit `Workspace ac-jIp1WeMGmxkiXzdiWB5ltd has exceeded its spend limit`), then Colab `A100` & `L4` (HTTP 503 capacity unavailable at launch time). Launched cleanly on Google Colab `T4 --high-mem` (`PRESTO_BACKEND=colab PRESTO_GPU=T4`, 1 concurrent high-mem GPU runtime, 2,693.5 compute units available), staging `2026-12-20_presto-v13-unified` from Modal Volume `presto-checkpoints` and syncing durable checkpoints/logs back to `presto-checkpoints`. Per `AGENTS.md` Rule 10, Colab `T4 --high-mem` is recorded as a distinct hardware contract from Modal `H100!`.
 - **Canonical TEST status:** Strictly sealed (`test_accessed = False` across every shard and evaluation panel; 2,547,438 Hitlist `split_partition == "test"` rows explicitly dropped from Wave 11 quantitative MS).
 
 ---
@@ -59,7 +59,9 @@
 
 ---
 
-## 4. Modal Run Tracking & Results (Pending Completion)
+## 4. Run Tracking & Results (In Progress)
 
-- Launch command: `bash experiments/2026-12-20_0900_antigravity_v9-generalizing-v4-causal-register-bakeoff/reproduce/launch.sh all`
-- Modal App IDs, observed GPU/VRAM, held-out validation scoreboards (Dec 18 selected references), unseen-study Sarkizova RT Spearman, charge-aware IM RMSE (`1/K0`), and per-example validation prediction dumps will be populated upon run completion.
+- Launch commands:
+  - Colab A100: `PRESTO_BACKEND=colab PRESTO_GPU=A100 bash experiments/2026-12-20_0900_antigravity_v9-generalizing-v4-causal-register-bakeoff/reproduce/launch.sh <ARM>`
+  - Modal H100! (once spend limit raised): `PRESTO_BACKEND=modal PRESTO_GPU=H100! bash experiments/2026-12-20_0900_antigravity_v9-generalizing-v4-causal-register-bakeoff/reproduce/launch.sh all`
+- Observed GPU/VRAM, held-out validation scoreboards (Dec 18 selected references), unseen-study Sarkizova RT Spearman, charge-aware IM RMSE (`1/K0`), and per-example validation prediction dumps will be populated upon run completion.
