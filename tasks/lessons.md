@@ -704,3 +704,9 @@
 
 - Select the requested reference tool and output before looking at validation performance. Verify both the measured value and its units or rank direction against the cache. Label a higher-scoring alternative separately.
 - For the current panel, use NetMHCpan 4.2 BA for Class I IC50 and NetMHCstabpan 1.0 for stability. Eluted-ligand predictions are presentation scores. Keep their correlations with stability and CD4 responses as explicitly identified proxy checks. If there is no dedicated CD4 comparator, retain raw CD4 AUROC and decline to normalize it or fill a seven-output average.
+
+## 2026-12-20 — GCP Multi-GPU Orchestration & Generalization Hygiene
+
+- **Never `sudo poweroff` a scarce GPU VM when any worker exits non-zero, and never store orchestrator logs only in `/tmp`:** Always gate `--poweroff-when-done` on `all(rc == 0 for rc in rcs.values())`, keep logs on persistent disk (`~/presto_v9_run/logs/`), and rely on GCP `--max-run-duration=... --instance-termination-action=DELETE` as the billing safety net so a fast import/arg bug never releases a rare multi-GPU allocation before logs are inspected.
+- **Check `STATES` / shared schema width before extending `data/modular.py`:** V4's APC linear layer width is tied to `len(STATES) == 5`; represent overexpression perturbations via `Context.interventions={"overexpression:<GENE>": ContextAssertion(state="present")}` (`parse_intervention_name_and_sign` -> `+1.0`) rather than mutating `STATES`.
+- **On GCE Ubuntu 22.04 Deep Learning VMs inside custom VPCs with Cloud NAT, verify `resolvectl` DNS (`8.8.8.8` fallback) and use Python 3.12 (`uv venv`)** because `/usr/bin/python3` is 3.10 while `mhcgnomes>=3.103.4` requires Python >=3.11.
