@@ -2132,6 +2132,16 @@ def load_checkpoint(
         else:
             masks, complete = evidence.get("masks"), evidence.get("complete_history")
             parameters = dict(model.named_parameters())
+            if legacy_ms_only and isinstance(masks, dict) and isinstance(complete, list):
+                masks = {
+                    k: v
+                    for k, v in masks.items()
+                    if k in parameters or not k.startswith("ms_assay.")
+                }
+                for name, param in parameters.items():
+                    if name not in masks and name.startswith("ms_assay."):
+                        masks[name] = torch.zeros_like(param, dtype=torch.bool, device="cpu")
+                complete = [k for k in complete if k in parameters or not k.startswith("ms_assay.")]
             if (
                 not isinstance(masks, dict)
                 or set(masks) != set(parameters)
