@@ -2329,7 +2329,7 @@ def initialize_from_checkpoint(
         or (not old_bdbo and new_bdbo)
         or (not old_bdmc and new_bdmc)
         or (not old_efcw and new_efcw)
-        or (not old_tcth and new_tcth)
+        or (old_tcth != new_tcth)
         or (not old_tccb and new_tccb)
         or (not previous.config.tcell_class_coreceptor and model.config.tcell_class_coreceptor)
         or (not old_mtpm and new_mtpm)
@@ -2399,7 +2399,7 @@ def initialize_from_checkpoint(
         raise ValueError("cannot remove pretrained bulk_digest_missed_cleavage")
     if old_efcw and not new_efcw:
         raise ValueError("cannot remove pretrained elution_flank_cnn_w12")
-    if old_tcth and not new_tcth:
+    if old_tcth and not new_tcth and not allow_interaction_expansion:
         raise ValueError("cannot remove pretrained tcell_thymic_tolerance")
     if previous.config.tcell_class_coreceptor and not model.config.tcell_class_coreceptor:
         raise ValueError("cannot remove pretrained tcell_class_coreceptor")
@@ -2715,6 +2715,12 @@ def initialize_from_checkpoint(
                     and old_mdap
                     and not new_mdap
                     and name in ("apm_state.discrete_mono_raw", "apm_state.discrete_mono_sign")
+                )
+                or (
+                    allow_interaction_expansion
+                    and old_tcth
+                    and not new_tcth
+                    and name.startswith("tcell_staged_head.thymic_theta_raw.")
                 )
             ):
                 continue

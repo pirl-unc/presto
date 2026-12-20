@@ -451,8 +451,10 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--bundle-dir", type=Path, default=None)
     ap.add_argument(
         "--v12-corpus-dir",
+        "--corpus-dir",
+        dest="v12_corpus_dir",
         type=Path,
-        default=Path.home() / ".hitlist" / "training_corpus" / "v12",
+        default=None,
     )
     ap.add_argument(
         "--embargo-dir",
@@ -482,11 +484,20 @@ def main(argv: list[str] | None = None) -> None:
     bundle_dir = args.bundle_dir or Path(
         hitlist.bundle_path() if hasattr(hitlist, "bundle_path") else hitlist.latest_bundle()
     )
+    v12_corpus_dir = args.v12_corpus_dir
+    if v12_corpus_dir is None:
+        for cand_ver in ("v13", "v12"):
+            cand_dir = Path.home() / ".hitlist" / "training_corpus" / cand_ver
+            if cand_dir.is_dir():
+                v12_corpus_dir = cand_dir
+                break
+    if v12_corpus_dir is None:
+        v12_corpus_dir = Path.home() / ".hitlist" / "training_corpus" / "v12"
     repo_root = Path(__file__).resolve().parents[1]
     build_unified_v12_corpus(
         out_dir=args.out_dir,
         bundle_dir=bundle_dir,
-        v12_corpus_dir=args.v12_corpus_dir,
+        v12_corpus_dir=v12_corpus_dir,
         embargo_dir=args.embargo_dir,
         panels_dir=args.panels_dir,
         split_v2_dir=args.split_v2_dir,

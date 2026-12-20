@@ -589,7 +589,11 @@ def ensure_4domain_mhc(mhc: MHCInput, *, default_species: str | None = None) -> 
             )
         except Exception:
             pass
-    mc = mc_hint if mc_hint in ("I", "II") else "I"
+    if mc_hint not in ("I", "II"):
+        # Do NOT fabricate Class I human stalks or grooves_on_same_chain=True for unlabeled
+        # or novel-class MHCs; preserve None so sequence-only models stay uncorrupted.
+        return mhc
+    mc = mc_hint
     s1 = mhc.stalk1 or _locus_ig_fallback("HLA-A" if mc == "I" else "HLA-DRA", mc)
     s2 = mhc.stalk2 or (
         resolve_b2m_sequence(mhc.species1 or default_species)

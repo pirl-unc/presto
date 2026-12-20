@@ -2655,9 +2655,11 @@ def main(argv: list[str] | None = None) -> None:
     )
     v12_corpus_dir = args.v12_corpus_dir
     if v12_corpus_dir is None:
-        default_v12 = Path.home() / ".hitlist" / "training_corpus" / "v12"
-        if default_v12.is_dir():
-            v12_corpus_dir = default_v12
+        for cand_ver in ("v13", "v12"):
+            cand_dir = Path.home() / ".hitlist" / "training_corpus" / cand_ver
+            if cand_dir.is_dir():
+                v12_corpus_dir = cand_dir
+                break
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     print(

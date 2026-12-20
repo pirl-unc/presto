@@ -1014,22 +1014,23 @@ def build_wave10_q5_nk_receptors(
             val = float(qv)
         grouped[(did, al_str, rec, pep)].append(val)
 
-    # Train-only z-scoring per (dataset_id, receptor)
-    tr_by_dr: dict[tuple[str, str], list[float]] = defaultdict(list)
-    for (did, _al, rec, pep), vs in grouped.items():
+    # Train-only z-scoring per dataset_id (NOT per receptor!) so cross-receptor affinity
+    # ordering (e.g. NKG2A vs NKG2C on the same MFI scale) is preserved cleanly!
+    tr_by_ds: dict[str, list[float]] = defaultdict(list)
+    for (did, _al, _rec, pep), vs in grouped.items():
         if _protein_split(f"nk:{_il_key(pep)}") == "train" and not is_protected(pep):
-            tr_by_dr[(did, rec)].append(float(sum(vs) / len(vs)))
-    dr_norm: dict[tuple[str, str], tuple[float, float]] = {}
-    for k, vl in tr_by_dr.items():
+            tr_by_ds[did].append(float(sum(vs) / len(vs)))
+    ds_norm: dict[str, tuple[float, float]] = {}
+    for k, vl in tr_by_ds.items():
         mu = float(np.mean(vl))
         sd = float(np.std(vl))
-        dr_norm[k] = (mu, sd if (math.isfinite(sd) and sd > 1e-4) else 1.0)
+        ds_norm[k] = (mu, sd if (math.isfinite(sd) and sd > 1e-4) else 1.0)
 
     obs_list: list[Observation] = []
     by_dr_split: Counter[str] = Counter()
 
     for idx, ((did, al_str, rec, pep), vs) in enumerate(sorted(grouped.items())):
-        if (did, rec) not in dr_norm:
+        if did not in ds_norm:
             continue
         split = _protein_split(f"nk:{_il_key(pep)}")
         if split == "train" and is_protected(pep):
@@ -1038,14 +1039,14 @@ def build_wave10_q5_nk_receptors(
         mhc = _resolve_mhc_cached(al_str, mhc_cache)
         if mhc is None:
             continue
-        mu, sd = dr_norm[(did, rec)]
+        mu, sd = ds_norm[did]
         raw_m = float(sum(vs) / len(vs))
         z_v = float(max(-4.0, min(4.0, (raw_m - mu) / sd)))
         qdom = QuantitativeDomain(
             quantity="nk_receptor_binding_z",
             unit="z_score",
             transform="identity",
-            normalization=f"train_zscore:{did}:{rec}",
+            normalization=f"train_zscore:{did}",
             reference=did,
         )
         obs_list.append(
@@ -1055,7 +1056,7 @@ def build_wave10_q5_nk_receptors(
                 source=did,
                 peptide=pep,
                 mhc=mhc,
-                context=Context(delivery="preformed_pmhc"),
+                context=Context(delivery="preformed_pmhc", coreceptor="neither"),
                 split=split,
                 value=z_v,
                 unit="z_score",
@@ -1077,7 +1078,7 @@ def build_wave10_q5_nk_receptors(
         {
             "by_dataset_receptor_split": dict(sorted(by_dr_split.items())),
             "normalization_train_only": {
-                f"{d}__{r}": {"mean": m, "std": s} for (d, r), (m, s) in sorted(dr_norm.items())
+                d: {"mean": m, "std": s} for d, (m, s) in sorted(ds_norm.items())
             },
             "stats": dict(sorted(stats.items())),
             "protected_meta": prot_meta,
@@ -1144,35 +1145,66 @@ def build_wave10_q3_quant_abundance(
             continue
         mu, sd = ds_norm[did]
         raw_m = float(sum(vs) / len(vs))
-        z_v = float(max(-4.0, min(4.0, (raw_m - mu) / sd)))
-        qdom = QuantitativeDomain(
-            quantity="surface_abundance_log10_z",
-            unit="z_score",
-            transform="identity",
-            normalization=f"train_zscore:{did}",
-            reference=did,
-        )
-        obs_list.append(
-            Observation(
-                observation_id=f"w10q3:{did}:{idx}",
-                endpoint=f"elution_quantity:{did}",
-                source=did,
-                peptide=pep,
-                mhc=mhc,
-                context=Context(delivery="endogenous"),
-                split=split,
-                value=z_v,
-                unit="z_score",
-                qualifier="=",
-                quantity_contract=qdom,
-                provenance={
-                    "dataset_id": did,
-                    "quant_abundance": True,
-                    "log10_raw": raw_m,
-                    "n_replicates": len(vs),
-                },
+        if did == "wu_2019_lc_mrm":
+            # Preserve true calibrated physical copies/cell (never erase with z-scoring!)
+            qdom = QuantitativeDomain(
+                quantity="surface_copies_per_cell_log10",
+                unit="log10_copies_per_cell",
+                transform="identity",
+                normalization="none",
+                reference=did,
             )
-        )
+            obs_list.append(
+                Observation(
+                    observation_id=f"w10q3:{did}:{idx}",
+                    endpoint="cellular_quantity:copies_per_cell",
+                    source=did,
+                    peptide=pep,
+                    mhc=mhc,
+                    context=Context(delivery="endogenous"),
+                    split=split,
+                    value=raw_m,
+                    unit="log10_copies_per_cell",
+                    qualifier="=",
+                    quantity_contract=qdom,
+                    provenance={
+                        "dataset_id": did,
+                        "quant_abundance": True,
+                        "log10_raw": raw_m,
+                        "n_replicates": len(vs),
+                    },
+                )
+            )
+        else:
+            z_v = float(max(-4.0, min(4.0, (raw_m - mu) / sd)))
+            qdom = QuantitativeDomain(
+                quantity="surface_abundance_log10_z",
+                unit="z_score",
+                transform="identity",
+                normalization=f"train_zscore:{did}",
+                reference=did,
+            )
+            obs_list.append(
+                Observation(
+                    observation_id=f"w10q3:{did}:{idx}",
+                    endpoint=f"elution_quantity:{did}",
+                    source=did,
+                    peptide=pep,
+                    mhc=mhc,
+                    context=Context(delivery="endogenous"),
+                    split=split,
+                    value=z_v,
+                    unit="z_score",
+                    qualifier="=",
+                    quantity_contract=qdom,
+                    provenance={
+                        "dataset_id": did,
+                        "quant_abundance": True,
+                        "log10_raw": raw_m,
+                        "n_replicates": len(vs),
+                    },
+                )
+            )
         by_ds_split[f"{did}__{split}"] += 1
 
     # Add Morales 2025 HLA-G / HLA-E positive capture observations

@@ -1,3 +1,23 @@
+# 2026-12-20 V9 Generalizing Full-Model Bakeoff (Hitlist v13 — Adapted V4 vs Causal DAG & Register Priors)
+
+Spec: [2026-12-20_v9-generalizing-v4-causal-register-bakeoff.md](../experiments/agents/claude/plans/2026-12-20_v9-generalizing-v4-causal-register-bakeoff.md)
+
+- [x] **Step 1 — Separate Dirty Branch State:** Split mixed uncommitted V8.7 (`feat/presto-v87-dense-scan-io` @ `eec42e02`) and Codex Dec 18–19 (`archive/codex-v9-ms-and-hybrid-20261219` @ `7e02dcb6`) cleanly off `af46c0a1`, and branch clean active `feat/v9-generalizing-v13` (`f1092b16`) with synced registry/lessons.
+- [x] **Step 2a — Exhaustive Generalization-Killer Audit:** Audited V4, V6, V8.7, V9, corpus builders, and trainers for `run_id`/study-ID lookups, closed vocabs, unseen-entity abstention, target-normalization traps, and dead OOD perturbations.
+- [x] **Step 2b — Fix Generalization Traps in Code & Ingestion:**
+  - `scripts/build_wave11_dia_dda_intensity.py` + `data/build_v12_unified_corpus.py`: upgraded to Hitlist `v13` (`2.172.0`), enforced `split_partition != "test"` (`2,547,438` TEST rows dropped), held out `sarkizova_2020_monoallelic_hla1` strictly in VAL (`19,442` unseen-study RT rows), preserved physical `precursor_charge` (`21,731` IM rows), raised whole-run RT/IM caps (`121,611` MS physics rows).
+  - `data/build_wave10_holistic_hitlist.py`: preserved physical `log10(copies/cell)` on `wu_2019_lc_mrm` (`cellular_quantity:copies_per_cell`) and z-scored NK assays per dataset (not per receptor).
+  - `data/ectodomain.py`: stopped forcing unknown-class MHCs to Class I `HLA-A*02:01 + human B2M` with `grooves_on_same_chain=True`.
+  - `models/presto_v8.py` + `training/train_v8.py` + `training/modular.py`: physical `precursor_charge` Q4 MS conditioning (iRT standardized RT + physical `1/K0` IM with 25% missing-charge dropout), fixed `PhysiologicalContextEncoder` (all 14 corpus cell types case-insensitively, no double-`log1p` on `log1p_tpm`, exact `0.0` at WT), zero-init `ContinuousAssayModulator`, gated `e_ms_mod` continuous context to MS/digest rows, gated exogenous processing `c_zproc` + unified `predict_panel()` delivery, anchored `kon` physically, constrained `aff_assay_offset` peptide rank distortion + kept `mechanism`, fixed `ms_backbone` `max_len=512`, aligned `species_vocab`, added `groove_topology_dropout_p=0.15`, and enabled clean V4 `tcell_thymic_tolerance=True -> False` warm-start migration.
+- [x] **Step 3 — Compile & Stage Latest Hitlist v13 Unified Corpus:** Compiled `artifacts/2026-12-20_presto-v13-unified` from `hitlist==2.172.0` (`2026-12-17T21-04-53Z` + `training_corpus/v13`) under strict `ClassSeparatedProtectedIndex` embargo (`test_accessed = False`) and uploaded to `presto-checkpoints:/2026-12-20_presto-v13-unified/`.
+- [x] **Step 4 — Implement Dual-Proc + 3 Binding-Register Priors & Adapted V4 Launcher:**
+  - Added V6 `v4` dual-path processing (`z_cyto`/`z_endo` + learned MHC+ctx gate) and clean `q0_arch` options (`poly_grid_geom_attn`, `sliding_xattn`, `sliding_softpocket`) to `models/presto_v8.py` & `scripts/runplz_presto_v6.py`.
+  - Added reproducible `A1_v4_adapted_v13` launcher adapting V4.9 B2 on Hitlist v13 with generalization killers stripped (`tcell_thymic_tolerance=False`, `allow_runtime_provenance_enrichment=False`, `tcell_unknown_track_fallback=True`, causal `bio_prior_anchor_weight=0.10`, matched Dec 18 6-metric scoreboard).
+- [x] **Step 5 — Verification (`ruff`, `ty`, `pytest`):** 71/71 focused tests pass (`test_presto_v8.py`, `test_corpus_builder_v12.py`, `test_v6_audit_regressions.py`, `test_sota_scoreboard.py`, `test_isolated_metric_units.py`); `ruff check` & `ruff format` clean on all 10 edited Python files + `A1` launcher; `ty check --error-on-warning` clean across `data/ectodomain.py`, `data/build_v12_unified_corpus.py`, `data/build_wave10_holistic_hitlist.py`, `models/presto_v8.py`, `training/train_v8.py`; CPU dry-run verified A2 (7.84M), A3 (6.68M), A4 (6.14M) and V4 `tcell_thymic_tolerance=True->False` warm-start migration.
+- [ ] **Step 6 — Launch & Close Out 4-Arm Full-Model `H100!` Bakeoff:** Launch `A1_v4_adapted_v13`, `A2_v9_dense_scan_dualproc`, `A3_v9_sliding_xattn_dualproc`, `A4_v9_sliding_softpocket_dualproc` on Modal `H100!` with frozen reproducibility bundles and full unseen-lab/unseen-species/6-metric validation evaluation (`test_accessed = False`).
+
+---
+
 # 2026-12-19 V9 and V4 observation I/O
 
 Follow the [compatibility specification](../experiments/agents/codex/plans/2026-12-19_v9-observation-io.md).

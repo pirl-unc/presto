@@ -51,6 +51,7 @@ from ..data.biology_sequences import (
 from ..data.ectodomain import STANDARD_RECEPTOR_BUNDLE, ReceptorInput, resolve_receptor
 from ..data.modular import AA, SOURCE_LOCALIZATIONS, Observation
 from .encoders import SequenceEncoder
+from .groove_geometry import unified_candidates_v2_cached
 from .ms_assay import (
     MS_ASSAY_AXES,
     MS_ASSAY_VOCAB,
@@ -79,6 +80,8 @@ VALID_Q0_ARCHS: tuple[str, ...] = (
     "poly_grid",
     "poly_grid_equiv",
     "poly_grid_geom_attn",
+    "sliding_xattn",
+    "sliding_softpocket",
     "joint_transformer",
 )
 VALID_READOUT_MODES: tuple[str, ...] = (
@@ -901,6 +904,398 @@ class _GrooveParameterizedCoreAttention(nn.Module):
         }
 
 
+class _SlidingRegisterBindingHead(nn.Module):
+    """Explicit sliding contiguous core register interaction (ZERO IMGT tables, ZERO class labels).
+
+    Enumerates contiguous binding core candidates via ``unified_candidates_v2_cached(peptide)``
+    (full-span for short peptides + sliding 9-mers with explicit N/C PFRs) and supports two
+    clean, apples-to-apples register-interaction modes:
+      - ``mode="xattn"`` (V4-style explicit register cross-attention, zero IMGT):
+        2 layers of ``_PreLNCrossAttnBlock`` attending from ordered 9-slot cores directly
+        into raw encoded MHC groove residues ``(g1, g2)`` + learned groove geometric prior.
+      - ``mode="softpocket"`` (V4/V6-style unblurred ``9 x 64`` pocket chemistry, zero IMGT):
+        direct multi-channel bilinear contact energies ``E[cand, slot_9, pocket_64, ch]``
+        against the 64-slot localized groove grid (entropy + PDB crystal contact prior init,
+        100% unconstrained!) + 1 layer of core-to-grid cross-attention + geometric prior.
+
+    Both modes combine candidates via an exact Boltzmann partition function into ``z_bind``
+    and project register probabilities back onto peptide residues to emit contiguous ``pos_w``
+    (enabling identical PDB crystal ``core_align`` supervision across all Q0 architectures).
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        *,
+        mode: str = "softpocket",
+        n_heads: int = 8,
+        d_ff: int = 1024,
+        n_grid: int = 64,
+        n_core_slots: int = 9,
+        n_ch: int = 4,
+        n_layers: int = 2,
+        dropout: float = 0.1,
+    ) -> None:
+        super().__init__()
+        if mode not in ("xattn", "softpocket"):
+            raise ValueError(f"Unknown _SlidingRegisterBindingHead mode={mode!r}")
+        self.d_model = int(d_model)
+        self.mode = str(mode)
+        self.n_grid = int(n_grid)
+        self.n_core_slots = int(n_core_slots)
+        self.n_ch = int(n_ch)
+        self.d_slot = max(24, self.d_model // 4)
+        self.d_grid_geom = 8
+
+        # 1. Sequence-only MHC groove geometry prior: (kappa_n, kappa_c, w0, g_short, g_long)
+        self.groove_grid_geom_proj = nn.Linear(self.d_model, self.d_grid_geom)
+        geom_in_dim = 2 * self.d_model + self.n_grid * self.d_grid_geom
+        geom_out = nn.Linear(64, 7)
+        with torch.no_grad():
+            nn.init.normal_(geom_out.weight, std=0.05)
+            geom_out.bias.copy_(torch.tensor([-0.3, -0.3, 0.0, -1.5, -1.5, 0.0, 0.0]))
+        self.groove_geom_mlp = nn.Sequential(
+            nn.LayerNorm(geom_in_dim),
+            nn.Linear(geom_in_dim, 64),
+            nn.GELU(),
+            geom_out,
+        )
+
+        # Ordered 9-slot core positional embeddings
+        self.core_slot_emb = nn.Embedding(self.n_core_slots, self.d_model)
+        nn.init.normal_(self.core_slot_emb.weight, std=0.2)
+
+        # 2. Core-to-groove interaction blocks (mode-specific)
+        if self.mode == "xattn":
+            self.xattn_blocks = nn.ModuleList(
+                [
+                    _PreLNCrossAttnBlock(self.d_model, n_heads, d_ff, dropout=dropout)
+                    for _ in range(max(1, int(n_layers)))
+                ]
+            )
+            self.core_norm: nn.LayerNorm | None = None
+            self.grid_norm: nn.LayerNorm | None = None
+            self.to_u: nn.Linear | None = None
+            self.to_v: nn.Linear | None = None
+            self.core_groove_gate: nn.Parameter | None = None
+            self.pocket_slot_proj: nn.Linear | None = None
+            self.pocket_energy_proj: nn.Sequential | None = None
+        else:
+            r_dim = max(24, self.d_model // 4)
+            self.r_dim = r_dim
+            self.core_norm = nn.LayerNorm(self.d_model)
+            self.grid_norm = nn.LayerNorm(self.d_model)
+            self.to_u = nn.Linear(self.d_model, self.n_ch * r_dim, bias=False)
+            self.to_v = nn.Linear(self.d_model, self.n_ch * r_dim, bias=False)
+            self.core_groove_gate = nn.Parameter(
+                _init_mhc_core_groove_contact_logits(self.n_core_slots, self.n_grid)
+            )
+            self.pocket_slot_proj = nn.Linear(self.n_grid * self.n_ch, self.d_model)
+            self.pocket_energy_proj = nn.Sequential(
+                nn.LayerNorm(self.n_core_slots * self.n_ch),
+                nn.Linear(self.n_core_slots * self.n_ch, self.d_model),
+                nn.GELU(),
+                nn.Linear(self.d_model, self.d_model),
+            )
+            self.xattn_blocks = nn.ModuleList(
+                [_PreLNCrossAttnBlock(self.d_model, n_heads, d_ff, dropout=dropout)]
+            )
+
+        # 3. Ordered 9-slot core readout + bias-free PFR readouts (exact 0 when overhang == 0!)
+        self.core_slot_bottleneck = nn.Linear(self.d_model, self.d_slot)
+        self.core_ordered_proj = nn.Sequential(
+            nn.LayerNorm(self.n_core_slots * self.d_slot),
+            nn.Linear(self.n_core_slots * self.d_slot, self.d_model),
+            nn.GELU(),
+            nn.Linear(self.d_model, self.d_model),
+        )
+        self.groove_n_rim = nn.Sequential(
+            nn.LayerNorm(2 * self.d_model), nn.Linear(2 * self.d_model, self.d_model)
+        )
+        self.groove_c_rim = nn.Sequential(
+            nn.LayerNorm(2 * self.d_model), nn.Linear(2 * self.d_model, self.d_model)
+        )
+        self.n_pfr_proj = nn.Linear(2 * self.d_model, self.d_model, bias=False)
+        self.c_pfr_proj = nn.Linear(2 * self.d_model, self.d_model, bias=False)
+        self.n_pfr_len_proj = nn.Linear(1, self.d_model, bias=False)
+        self.c_pfr_len_proj = nn.Linear(1, self.d_model, bias=False)
+        for mod in (self.n_pfr_proj, self.c_pfr_proj, self.n_pfr_len_proj, self.c_pfr_len_proj):
+            nn.init.normal_(mod.weight, std=0.02)
+
+        fuse_in = (4 if self.mode == "softpocket" else 3) * self.d_model + 5
+        self.cand_fuse = nn.Sequential(
+            nn.LayerNorm(fuse_in),
+            nn.Linear(fuse_in, self.d_model),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(self.d_model, self.d_model),
+        )
+        self.cand_energy_head = nn.Linear(self.d_model, 1)
+
+    def groove_geometry(
+        self, g_ctx_u: torch.Tensor, g_grid: torch.Tensor
+    ) -> dict[str, torch.Tensor]:
+        """Compute interpretable groove geometry parameters per unique allele ``(n_al,)``."""
+        g_loc = self.groove_grid_geom_proj(g_grid).reshape(g_grid.size(0), -1)
+        raw = self.groove_geom_mlp(torch.cat([g_ctx_u, g_loc], dim=-1)).float()
+        kappa_n_raw = raw[:, 0]
+        kappa_c_raw = raw[:, 1]
+        kappa_n = F.softplus(kappa_n_raw)
+        kappa_c = F.softplus(kappa_c_raw)
+        w0 = 6.0 + 4.0 * torch.sigmoid(raw[:, 2])  # centered at 8.0 (9 residues)
+        gamma_short = F.softplus(raw[:, 3])
+        gamma_long = F.softplus(raw[:, 4])
+        bulge_center = 0.25 + 0.50 * torch.sigmoid(raw[:, 5])
+        bulge_flex = torch.sigmoid(raw[:, 6])
+        return {
+            "kappa_n_raw": kappa_n_raw,
+            "kappa_c_raw": kappa_c_raw,
+            "kappa_n": kappa_n,
+            "kappa_c": kappa_c,
+            "w0": w0,
+            "gamma_short": gamma_short,
+            "gamma_long": gamma_long,
+            "bulge_center": bulge_center,
+            "bulge_flex": bulge_flex,
+        }
+
+    def forward(
+        self,
+        peptides: Sequence[str],
+        p_bank: torch.Tensor,
+        g_ctx_u: torch.Tensor,
+        g_grid: torch.Tensor,
+        g_bank: torch.Tensor,
+        g_pad_mask: torch.Tensor,
+        pair_al_t: torch.Tensor,
+        beta_p: torch.Tensor,
+    ) -> dict[str, Any]:
+        n_pairs, max_p, d = p_bank.shape
+        dev, dt = p_bank.device, p_bank.dtype
+        m_slots = self.n_core_slots
+
+        g_u = self.groove_geometry(g_ctx_u, g_grid)
+        g_n_rim_u = self.groove_n_rim(g_ctx_u)
+        g_c_rim_u = self.groove_c_rim(g_ctx_u)
+
+        # Enumerate contiguous core windows per unique pair (zero mhc_class branch!)
+        cand_pair_idx: list[int] = []
+        cand_starts: list[int] = []
+        cand_lens: list[int] = []
+        cand_pep_lens: list[int] = []
+        for p_i, pep in enumerate(peptides):
+            lp = len(pep)
+            if lp >= 5:
+                cands = unified_candidates_v2_cached(pep)
+            else:
+                cands = ((0, pep, (0.0, 0.0, 0.0, 0.0)),)
+            for start, core_seq, _pfr in cands:
+                cand_pair_idx.append(p_i)
+                cand_starts.append(int(start))
+                cand_lens.append(len(core_seq))
+                cand_pep_lens.append(lp)
+
+        n_c = len(cand_pair_idx)
+        c_pair_t = torch.tensor(cand_pair_idx, dtype=torch.long, device=dev)
+        c_al_t = pair_al_t.index_select(0, c_pair_t)
+        starts_f = torch.tensor(cand_starts, dtype=torch.float32, device=dev)
+        clens_f = torch.tensor(cand_lens, dtype=torch.float32, device=dev)
+        plens_f = torch.tensor(cand_pep_lens, dtype=torch.float32, device=dev)
+        oh_n = starts_f
+        oh_c = (plens_f - starts_f - clens_f).clamp_min(0.0)
+        w_c = (clens_f - 1.0).clamp_min(1.0)
+
+        # Extract M=9 ordered core tokens (exact identity when core_len==9; smooth grid otherwise)
+        slot_u = torch.linspace(0.0, 1.0, m_slots, device=dev, dtype=torch.float32)  # (M,)
+        pos_l = torch.arange(max_p, device=dev, dtype=torch.float32).unsqueeze(0)  # (1, L)
+        c_t0 = starts_f.unsqueeze(1)  # (C, 1)
+        c_t1 = (starts_f + clens_f - 1.0).unsqueeze(1)  # (C, 1)
+        centers = c_t0 + slot_u.unsqueeze(0) * (c_t1 - c_t0)  # (C, M)
+        in_core = (pos_l >= c_t0 - 1e-4) & (pos_l <= c_t1 + 1e-4)  # (C, L)
+        sigma = torch.where(
+            (clens_f - float(m_slots)).abs() < 0.1,
+            torch.full_like(clens_f, 0.25),
+            (w_c / float(max(m_slots - 1, 1))).clamp(0.45, 1.25),
+        ).view(n_c, 1, 1)
+        dist2 = (pos_l.unsqueeze(1) - centers.unsqueeze(-1)).pow(2)  # (C, M, L)
+        core_logits = (-0.5 * dist2 / sigma.pow(2)).masked_fill(~in_core.unsqueeze(1), -1e4)
+        core_w = F.softmax(core_logits, dim=-1).to(dtype=dt)  # (C, M, L)
+
+        p_cand = p_bank.index_select(0, c_pair_t)  # (C, L, d)
+        core_h = torch.bmm(core_w, p_cand) + self.core_slot_emb.weight.to(dtype=dt).unsqueeze(0)
+
+        # Exact-zero PFR features when oh_n == 0 or oh_c == 0
+        n_mask = (pos_l < c_t0) & (pos_l < plens_f.unsqueeze(1))
+        n_cnt = n_mask.to(dtype=torch.float32).sum(dim=1, keepdim=True).clamp_min(1.0)
+        n_mean = torch.einsum(
+            "cl,cld->cd", (n_mask.to(dtype=torch.float32) / n_cnt).to(dtype=dt), p_cand
+        )
+        n_adj_idx = (starts_f.long() - 1).clamp_min(0)
+        n_adj = p_cand[torch.arange(n_c, device=dev), n_adj_idx]
+        n_gate = (oh_n > 0.5).to(dtype=dt).unsqueeze(-1)
+        z_n_pfr = (
+            self.n_pfr_proj(torch.cat([n_adj, n_mean], dim=-1))
+            + self.n_pfr_len_proj(torch.log1p(oh_n).to(dtype=dt).unsqueeze(-1))
+        ) * (n_gate * (1.0 + torch.tanh(g_n_rim_u.index_select(0, c_al_t))))
+
+        c_mask = (pos_l > c_t1) & (pos_l < plens_f.unsqueeze(1))
+        c_cnt = c_mask.to(dtype=torch.float32).sum(dim=1, keepdim=True).clamp_min(1.0)
+        c_mean = torch.einsum(
+            "cl,cld->cd", (c_mask.to(dtype=torch.float32) / c_cnt).to(dtype=dt), p_cand
+        )
+        c_adj_idx = (starts_f.long() + clens_f.long()).clamp_max(max_p - 1)
+        c_adj = p_cand[torch.arange(n_c, device=dev), c_adj_idx]
+        c_gate = (oh_c > 0.5).to(dtype=dt).unsqueeze(-1)
+        z_c_pfr = (
+            self.c_pfr_proj(torch.cat([c_adj, c_mean], dim=-1))
+            + self.c_pfr_len_proj(torch.log1p(oh_c).to(dtype=dt).unsqueeze(-1))
+        ) * (c_gate * (1.0 + torch.tanh(g_c_rim_u.index_select(0, c_al_t))))
+
+        # Groove-conditioned geometric free-energy prior (zero class label!)
+        kn = g_u["kappa_n"].index_select(0, c_al_t)
+        kc = g_u["kappa_c"].index_select(0, c_al_t)
+        w0 = g_u["w0"].index_select(0, c_al_t)
+        g_short = g_u["gamma_short"].index_select(0, c_al_t)
+        g_long = g_u["gamma_long"].index_select(0, c_al_t)
+        dw_c = w_c - w0
+        e_geom = (
+            -kn * oh_n - kc * oh_c - g_short * F.relu(-dw_c).pow(2) - g_long * F.relu(dw_c).pow(2)
+        )
+
+        # Chunked core-to-groove interaction for memory efficiency across large batches
+        core_out = torch.empty((n_c, m_slots, d), device=dev, dtype=dt)
+        pocket_out = (
+            torch.empty((n_c, d), device=dev, dtype=dt) if self.mode == "softpocket" else None
+        )
+        c_chunk = 512
+        q_zero_mask = torch.zeros((1, m_slots), device=dev, dtype=torch.bool)
+        if self.mode == "softpocket":
+            assert (
+                self.core_norm is not None
+                and self.grid_norm is not None
+                and self.to_u is not None
+                and self.to_v is not None
+                and self.core_groove_gate is not None
+                and self.pocket_slot_proj is not None
+                and self.pocket_energy_proj is not None
+            )
+            g_grid_n = self.grid_norm(g_grid)
+            v_all = self.to_v(g_grid_n).view(g_grid.size(0), self.n_grid, self.n_ch, self.r_dim)
+            cg_w = F.softmax(self.core_groove_gate.float(), dim=-1).to(dtype=dt)  # (M, 64)
+            inv_sr = 1.0 / math.sqrt(float(self.r_dim))
+            grid_zero_mask = torch.zeros((1, self.n_grid), device=dev, dtype=torch.bool)
+
+        for s0 in range(0, n_c, c_chunk):
+            s1 = min(n_c, s0 + c_chunk)
+            bs_c = s1 - s0
+            hc = core_h[s0:s1]
+            al_c = c_al_t[s0:s1]
+            qm_c = q_zero_mask.expand(bs_c, -1)
+            if self.mode == "xattn":
+                gb_c = g_bank.index_select(0, al_c)
+                gm_c = g_pad_mask.index_select(0, al_c)
+                for blk in self.xattn_blocks:
+                    hc = blk(hc, gb_c, qm_c, gm_c)
+                core_out[s0:s1] = hc
+            else:
+                assert (
+                    self.core_norm is not None
+                    and self.to_u is not None
+                    and self.pocket_slot_proj is not None
+                    and self.pocket_energy_proj is not None
+                    and pocket_out is not None
+                )
+                u_c = self.to_u(self.core_norm(hc)).view(bs_c, m_slots, self.n_ch, self.r_dim)
+                v_c = v_all.index_select(0, al_c)
+                # Direct unblurred (bs_c, M=9, K=64, H=4) core-by-groove-slot bilinear energies!
+                e_mat = torch.einsum("cmhr,ckhr->cmkh", u_c, v_c) * inv_sr
+                e_slot_summary = torch.einsum("cmkh,mk->cmh", e_mat, cg_w).reshape(bs_c, -1)
+                pocket_out[s0:s1] = self.pocket_energy_proj(e_slot_summary)
+                hc = hc + self.pocket_slot_proj(e_mat.reshape(bs_c, m_slots, -1))
+                gg_c = g_grid.index_select(0, al_c)
+                km_c = grid_zero_mask.expand(bs_c, -1)
+                for blk in self.xattn_blocks:
+                    hc = blk(hc, gg_c, qm_c, km_c)
+                core_out[s0:s1] = hc
+
+        z_core = self.core_ordered_proj(
+            self.core_slot_bottleneck(core_out).reshape(n_c, m_slots * self.d_slot)
+        )
+        geom_feats = (
+            torch.stack(
+                [
+                    torch.log1p(w_c),
+                    (w_c - w0) * 0.25,
+                    torch.log1p(oh_n),
+                    torch.log1p(oh_c),
+                    e_geom * 0.2,
+                ],
+                dim=-1,
+            ).to(dtype=dt)
+            * 0.1
+        )
+        fuse_parts = (
+            [z_core, pocket_out, z_n_pfr, z_c_pfr, geom_feats]
+            if pocket_out is not None
+            else [z_core, z_n_pfr, z_c_pfr, geom_feats]
+        )
+        z_cand = self.cand_fuse(torch.cat(fuse_parts, dim=-1))
+        e_cand = self.cand_energy_head(z_cand).squeeze(-1).float() - 0.25 * e_geom
+        beta_c = beta_p.float().index_select(0, c_pair_t)
+        _, reg_w = _segment_logsumexp_and_softmax(-beta_c * e_cand, c_pair_t, n_pairs)
+
+        z_bind = torch.zeros((n_pairs, d), device=dev, dtype=dt).index_add_(
+            0, c_pair_t, (reg_w.to(dtype=dt).unsqueeze(-1) * z_cand).to(dtype=dt)
+        )
+        # Project candidate register weights back onto peptide positions -> contiguous pos_w
+        span_box = in_core.to(dtype=torch.float32) / clens_f.unsqueeze(1).clamp_min(1.0)
+        pos_w = (
+            torch.zeros((n_pairs, max_p), device=dev, dtype=torch.float32)
+            .index_add_(0, c_pair_t, reg_w.unsqueeze(-1) * span_box)
+            .to(dtype=dt)
+        )
+
+        eff_t0 = torch.zeros((n_pairs,), device=dev, dtype=torch.float32).index_add_(
+            0, c_pair_t, reg_w * starts_f
+        )
+        eff_t1 = torch.zeros((n_pairs,), device=dev, dtype=torch.float32).index_add_(
+            0, c_pair_t, reg_w * (starts_f + clens_f - 1.0)
+        )
+        n_pfr_mass = torch.zeros((n_pairs,), device=dev, dtype=torch.float32).index_add_(
+            0, c_pair_t, reg_w * oh_n
+        )
+        c_pfr_mass = torch.zeros((n_pairs,), device=dev, dtype=torch.float32).index_add_(
+            0, c_pair_t, reg_w * oh_c
+        )
+        bulge_excess = torch.zeros((n_pairs,), device=dev, dtype=torch.float32).index_add_(
+            0, c_pair_t, reg_w * F.relu(w_c - w0)
+        )
+        return {
+            "z_bind": z_bind,
+            "pos_w": pos_w,
+            "geom": {
+                "kappa_n_u": g_u["kappa_n"],
+                "kappa_c_u": g_u["kappa_c"],
+                "w0_u": g_u["w0"],
+                "gamma_short_u": g_u["gamma_short"],
+                "gamma_long_u": g_u["gamma_long"],
+                "bulge_center_u": g_u["bulge_center"],
+                "bulge_flex_u": g_u["bulge_flex"],
+                "eff_t0": eff_t0,
+                "eff_t1": eff_t1,
+                "n_pfr_mass": n_pfr_mass,
+                "c_pfr_mass": c_pfr_mass,
+                "bulge_excess": bulge_excess,
+                "z_n_pfr_norm": torch.zeros((n_pairs,), device=dev, dtype=torch.float32).index_add_(
+                    0, c_pair_t, reg_w * z_n_pfr.float().norm(dim=-1)
+                ),
+                "z_c_pfr_norm": torch.zeros((n_pairs,), device=dev, dtype=torch.float32).index_add_(
+                    0, c_pair_t, reg_w * z_c_pfr.float().norm(dim=-1)
+                ),
+            },
+        }
+
+
 class _LocalizedTCRAttention(nn.Module):
     """CDR-preserving localized TCRa/b encoder conditioned on pMHC latent ``z_bind``.
 
@@ -1069,7 +1464,58 @@ for _idx, _ch in enumerate(AA):
     _FLANK_AA_LUT[ord(_ch)] = _idx
 
 _LOC_TO_IDX = {loc: idx for idx, loc in enumerate(SOURCE_LOCALIZATIONS)}
-_CELL_TO_IDX = {ct: idx for idx, ct in enumerate(DEFAULT_CELL_TYPES)}
+# Full canonical cell-type vocabulary aligned with data/corpus_builder.py (all 14 corpus
+# types + legacy V6 names) with case-insensitive alias normalization so zero corpus rows drop!
+_CANONICAL_CELL_TYPES: tuple[str, ...] = (
+    *DEFAULT_CELL_TYPES,
+    "ebv_lcl",
+    "macrophage_monocyte",
+    "t_cell_lineage",
+    "melanoma",
+    "glioma_neural_tumor",
+    "sarcoma_stromal_tumor",
+    "hematologic_tumor",
+    "carcinoma",
+    "tumor_unspecified",
+    "healthy_tissue",
+)
+_CELL_TO_IDX: dict[str, int] = {ct: idx for idx, ct in enumerate(_CANONICAL_CELL_TYPES)}
+_CELL_TYPE_NORM_ALIASES: dict[str, str] = {
+    "b_lcl": "ebv_lcl",
+    "lcl": "ebv_lcl",
+    "dendritic_cell": "modc",
+    "dc": "modc",
+    "pbmc": "pbmc_leukocyte",
+    "t2": "t2_tap_deficient",
+}
+
+
+def _normalize_cell_type(ct: str | None) -> str | None:
+    if not ct:
+        return None
+    norm = str(ct).strip().lower()
+    if norm in _CELL_TO_IDX:
+        return norm
+    return _CELL_TYPE_NORM_ALIASES.get(norm)
+
+
+def _extract_precursor_charge(row: Observation) -> int | None:
+    """Extract physical gas-phase precursor charge ``z in 1..6`` from provenance or acquisition."""
+    prov = row.provenance or {}
+    raw = prov.get("precursor_charge")
+    if raw is None and row.context.acquisition:
+        raw = row.context.acquisition.get("precursor_charge")
+    if raw is None:
+        return None
+    try:
+        fv = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(fv):
+        return None
+    iv = int(round(fv))
+    return iv if 1 <= iv <= 6 else None
+
 
 _CANONICAL_OUTPUT_TYPES: tuple[str, ...] = (
     "dissociation_constant",  # Shared base physical quantity for ic50/kd/ec50/kd_via_*
@@ -1111,6 +1557,7 @@ _CANONICAL_PRIOR_BIAS: dict[str, float] = {
     "half_life": 1.50,  # log10(32 min)
     "koff": -3.50,  # log10(1/s)
     "kon": 5.00,  # log10(1/(M*s))
+    "ms_ion_mobility": 1.00,  # physical TIMS 1/K0 (V*s/cm^2)
 }
 # Endpoints that measure the same underlying physical dissociation constant (log10 nM)
 # share ``dissociation_constant`` base embedding + a zero-init endpoint residual delta!
@@ -1136,8 +1583,9 @@ def resolve_binding_output_head(endpoint: str, assay_method: Any = None) -> str:
         return "qualitative_binding"
     det = str(getattr(assay_method, "detector", "") or "").strip().lower()
     prep = str(getattr(assay_method, "preparation", "") or "").strip().lower()
+    mech = str(getattr(assay_method, "mechanism", "") or "").strip().lower()
     rev = str(getattr(assay_method, "review_status", "") or "").strip().lower()
-    if ep in ("ic50", "kd_via_ic50"):
+    if ep in ("ic50", "kd_via_ic50") or (ep == "kd" and mech == "competitive"):
         if prep == "cellular":
             return "ic50_cellular"
         if det == "fluorescence" and rev != "protocol_citation_conflict":
@@ -1197,7 +1645,10 @@ class PrestoV8Config:
     use_core_groove_contact: bool = False
     use_dense_shift_scan: bool = False
     groove_conditioned_contact: bool = False
-    max_scan_shifts: int = 16
+    max_scan_shifts: int = 24
+    use_dual_processing: bool = False
+    groove_topology_dropout_p: float = 0.0
+    charge_dropout_p: float = 0.25
     pres_wt_delta_bound: float = 0.0
     binding_mod_bound: float = 0.5
     species_vocab: tuple[str, ...] = (
@@ -1370,9 +1821,10 @@ class ContinuousAssayModulator(nn.Module):
         self.w_lin = nn.Linear(self.N_AXES, self.d_model, bias=False)
         self.w_hid = nn.Linear(self.N_AXES, hidden, bias=False)
         self.w_out = nn.Linear(hidden, self.d_model, bias=False)
-        nn.init.normal_(self.w_lin.weight, std=0.02)
+        # Zero-init outputs so 0-row physical axes (time/salt/conc) NEVER inject random OOD noise!
+        nn.init.zeros_(self.w_lin.weight)
         nn.init.normal_(self.w_hid.weight, std=0.2)
-        nn.init.normal_(self.w_out.weight, std=0.02)
+        nn.init.zeros_(self.w_out.weight)
 
     @staticmethod
     def extract_normalized_vector(ctx: Any) -> tuple[float, float, float, float, float]:
@@ -1563,6 +2015,14 @@ class OutputTypeEmbedder(nn.Module):
         )
         # Continuous physical assay modulators (pH, temp, time, salt, conc -> exact 0 at canonical!)
         self.continuous_mod = ContinuousAssayModulator(self.d_model)
+        # Continuous physical precursor-charge modulator for Q4 MS (exact 0 when charge omitted!)
+        chg_out = nn.Linear(32, self.d_model, bias=False)
+        nn.init.zeros_(chg_out.weight)
+        self.charge_mod = nn.Sequential(
+            nn.Linear(4, 32, bias=False),
+            nn.SiLU(),
+            chg_out,
+        )
         # Physical delivery toggle (endogenous vs exogenous/preformed)
         self.exogenous_emb = nn.Parameter(torch.zeros(self.d_model))
 
@@ -1659,6 +2119,20 @@ class OutputTypeEmbedder(nn.Module):
         dtype: torch.dtype,
     ) -> torch.Tensor:
         return self.continuous_mod.forward_context(ctx, device=device, dtype=dtype)
+
+    def embed_precursor_charge(
+        self,
+        charge: int | None,
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Continuous physical charge encoding ``[z/3, 1/z, log(z), 1]`` (exact 0 when unknown)."""
+        if charge is None or charge < 1:
+            return torch.zeros((self.d_model,), device=device, dtype=dtype)
+        z = float(charge)
+        vec = torch.tensor([z / 3.0, 1.0 / z, math.log(z), 1.0], device=device, dtype=dtype)
+        return self.charge_mod(vec).to(dtype=dtype)
 
 
 class HeteroscedasticAssayReadout(nn.Module):
@@ -1788,7 +2262,7 @@ class PhysiologicalContextEncoder(nn.Module):
         self.prot_proj = nn.Linear(self.d_model, self.d_ctx, bias=False)
         self.state_mod = nn.Linear(4, self.d_ctx, bias=False)
         self.state_gate = nn.Linear(4, self.d_ctx, bias=False)
-        self.cell_emb = nn.Embedding(len(DEFAULT_CELL_TYPES) + 1, self.d_ctx, padding_idx=0)
+        self.cell_emb = nn.Embedding(len(_CANONICAL_CELL_TYPES) + 1, self.d_ctx, padding_idx=0)
         nn.init.zeros_(self.cell_emb.weight)
         self.loc_emb = nn.Embedding(len(SOURCE_LOCALIZATIONS) + 1, self.d_ctx, padding_idx=0)
         nn.init.zeros_(self.loc_emb.weight)
@@ -1861,8 +2335,8 @@ class PhysiologicalContextEncoder(nn.Module):
 
         for i, row in enumerate(rows):
             ctx = row.context
-            # Cell type
-            ct = ctx.cell_type_override or ctx.cell_type
+            # Cell type (case-insensitive normalization over all 14 canonical corpus cell types!)
+            ct = _normalize_cell_type(ctx.cell_type_override or ctx.cell_type)
             if ct and ct in _CELL_TO_IDX:
                 cell_ids[i] = _CELL_TO_IDX[ct] + 1
             if ctx.source_localization in _LOC_TO_IDX:
@@ -1873,22 +2347,30 @@ class PhysiologicalContextEncoder(nn.Module):
                     math.log1p(max(0.0, v)) if ctx.source_expression_unit == "tpm" else v
                 )
 
-            # 1. Genetic / APM components (+ continuous activity)
+            # 1. Genetic / APM components (+ continuous activity, zero double-log1p & exact-0 WT!)
             merged_c = (
                 {**ctx.components, **ctx.component_overrides}
                 if ctx.component_overrides
                 else ctx.components
             )
             for name, comp in merged_c.items():
-                st = comp.state
+                st = str(comp.state or "").strip().lower()
                 mag = 0.0
                 if st == "lost":
                     mag = -1.0
                 elif st == "reduced":
                     mag = -0.5
+                elif st in ("elevated", "overexpressed", "increased", "high"):
+                    mag = 1.0
                 act_v = 0.0
-                if comp.activity is not None and math.isfinite(float(comp.activity)):
-                    act_v = math.log1p(max(0.0, float(comp.activity)))
+                if (
+                    st != "intact"
+                    and comp.activity is not None
+                    and math.isfinite(float(comp.activity))
+                ):
+                    u_norm = str(comp.unit or "").strip().lower()
+                    raw_a = float(comp.activity)
+                    act_v = raw_a if u_norm == "log1p_tpm" else math.log1p(max(0.0, raw_a))
                 if mag == 0.0 and act_v == 0.0:
                     continue
                 pvec = self._pool_protein_chunks(resolve_gene_sequences(name), enc_pooled)
@@ -2007,6 +2489,7 @@ class PrestoV8(nn.Module):
         self.q0_g2_norm: nn.LayerNorm | None = None
         self.q0_pep_local_conv: nn.Conv1d | None = None
         self.q0_geom_attn: _GrooveParameterizedCoreAttention | None = None
+        self.q0_sliding_head: _SlidingRegisterBindingHead | None = None
         self.groove_term_gate_mlp: nn.Sequential | None = None
         self.q0_raw_aa_proj: nn.Linear | None = None
         self.q0_joint_blocks: nn.ModuleList | None = None
@@ -2121,6 +2604,30 @@ class PrestoV8(nn.Module):
                 self.groove_term_gate_mlp = nn.Sequential(
                     nn.LayerNorm(2 * d), nn.Linear(2 * d, 64), nn.GELU(), nn.Linear(64, 1)
                 )
+        elif self.q0_arch in ("sliding_xattn", "sliding_softpocket"):
+            self._n_grid_per_chain = 32
+            self._n_grid_total = 2 * self._n_grid_per_chain
+            if self.config.use_groove_cross_chain_sa:
+                self.groove_cross_sa = nn.MultiheadAttention(
+                    d, self.config.n_heads, dropout=self.config.dropout, batch_first=True
+                )
+                self.groove_cross_norm = nn.LayerNorm(d)
+            self.q0_raw_aa_proj = nn.Linear(d, d, bias=False)
+            self.q0_grid_slot_emb = nn.Embedding(self._n_grid_total, d)
+            nn.init.normal_(self.q0_grid_slot_emb.weight, std=0.2)
+            self.q0_g1_norm = nn.LayerNorm(d)
+            self.q0_g2_norm = nn.LayerNorm(d)
+            self.q0_sliding_head = _SlidingRegisterBindingHead(
+                d,
+                mode="xattn" if self.q0_arch == "sliding_xattn" else "softpocket",
+                n_heads=self.config.n_heads,
+                d_ff=self.config.d_ff,
+                n_grid=self._n_grid_total,
+                n_core_slots=9,
+                n_ch=4,
+                n_layers=int(self.config.n_q0_layers),
+                dropout=self.config.dropout,
+            )
         elif self.q0_arch == "joint_transformer":
             self.q0_cls_token = nn.Parameter(torch.randn(1, 1, d) * 0.1)
             self.q0_joint_blocks = nn.ModuleList(
@@ -2201,7 +2708,7 @@ class PrestoV8(nn.Module):
         self.groove_beta_mlp = nn.Sequential(
             nn.LayerNorm(2 * d), nn.Linear(2 * d, 64), nn.GELU(), beta_out
         )
-        if self.q0_arch == "poly_grid_geom_attn":
+        if self.q0_arch in ("poly_grid_geom_attn", "sliding_xattn", "sliding_softpocket"):
             self.pos_energy_head: nn.Linear | None = None
             self.allele_pool_q: nn.Sequential | None = None
             self.bind_fuse: nn.Sequential | None = None
@@ -2240,6 +2747,32 @@ class PrestoV8(nn.Module):
             nn.Linear(d, d),
         )
         self.junc_attn_q = nn.Linear(d, 1)
+        if self.config.use_dual_processing:
+            # V6 v4 dual-path processing (z_cyto + z_endo blended via groove+context soft gate)
+            self.proc_proj_endo: nn.Sequential | None = nn.Sequential(
+                nn.LayerNorm(64 * 4 + 2),
+                nn.Linear(64 * 4 + 2, d),
+                nn.GELU(),
+                nn.Linear(d, d),
+            )
+            self.junc_attn_q_endo: nn.Linear | None = nn.Linear(d, 1)
+            self.proc_endo_ctx_mod: ZeroAtWTContextModulator | None = ZeroAtWTContextModulator(
+                d, self.config.d_ctx
+            )
+            gate_out = nn.Linear(64, 1)
+            nn.init.zeros_(gate_out.weight)
+            nn.init.zeros_(gate_out.bias)
+            self.dual_proc_gate: nn.Sequential | None = nn.Sequential(
+                nn.LayerNorm(d + self.config.d_ctx),
+                nn.Linear(d + self.config.d_ctx, 64),
+                nn.GELU(),
+                gate_out,
+            )
+        else:
+            self.proc_proj_endo = None
+            self.junc_attn_q_endo = None
+            self.proc_endo_ctx_mod = None
+            self.dual_proc_gate = None
         self.ctx_encoder = PhysiologicalContextEncoder(d, self.config.d_ctx)
         self.proc_ctx_mod = ZeroAtWTContextModulator(d, self.config.d_ctx)
         self.proc_enzyme_node = InteractionNode((d, d), d, mode=imode, dropout=self.config.dropout)
@@ -2262,7 +2795,7 @@ class PrestoV8(nn.Module):
                 n_heads=self.config.n_heads,
                 d_ff=max(2 * d, self.config.d_ff // 2),
                 dropout=self.config.dropout,
-                max_len=min(64, self.config.max_length),
+                max_len=self.config.max_length,
                 vocab_size=21,
             )
         else:
@@ -2303,20 +2836,33 @@ class PrestoV8(nn.Module):
         self.readout = HeteroscedasticAssayReadout(
             d, dropout=self.config.dropout, mode=self.config.readout_mode
         )
-        # Optional V8.6 distinct z_bind-coupled physical binding & stability assay heads
+        # Optional V8.6 distinct z_bind-coupled physical binding & stability assay heads:
+        # Factored into allele-level shift (z_mhc, full Cheng-Prusoff bound) + small regularized
+        # peptide-level residual (<=0.5 log10) so competitive offsets cannot scramble peptide ranks!
         if self.config.distinct_binding_assay_heads:
-            aff_heads: dict[str, nn.Module] = {}
+            aff_mhc_heads: dict[str, nn.Module] = {}
+            aff_pep_heads: dict[str, nn.Module] = {}
             for hk in AFFINITY_ASSAY_OFFSET_BOUNDS:
-                out_lin = nn.Linear(64, 2)
-                nn.init.zeros_(out_lin.weight)
-                nn.init.zeros_(out_lin.bias)
-                aff_heads[hk] = nn.Sequential(
-                    nn.LayerNorm(2 * d),
-                    nn.Linear(2 * d, 64),
+                m_out = nn.Linear(64, 2)
+                nn.init.zeros_(m_out.weight)
+                nn.init.zeros_(m_out.bias)
+                aff_mhc_heads[hk] = nn.Sequential(
+                    nn.LayerNorm(d),
+                    nn.Linear(d, 64),
                     nn.GELU(),
-                    out_lin,
+                    m_out,
                 )
-            self.aff_assay_offset: nn.ModuleDict | None = nn.ModuleDict(aff_heads)
+                p_out = nn.Linear(32, 1)
+                nn.init.zeros_(p_out.weight)
+                nn.init.zeros_(p_out.bias)
+                aff_pep_heads[hk] = nn.Sequential(
+                    nn.LayerNorm(d),
+                    nn.Linear(d, 32),
+                    nn.GELU(),
+                    p_out,
+                )
+            self.aff_assay_offset: nn.ModuleDict | None = nn.ModuleDict(aff_mhc_heads)
+            self.aff_assay_pep_offset: nn.ModuleDict | None = nn.ModuleDict(aff_pep_heads)
             self.stab_head_emb: nn.ParameterDict | None = nn.ParameterDict(
                 {hk: nn.Parameter(torch.zeros(d)) for hk in STABILITY_HALF_LIFE_HEADS}
             )
@@ -2325,6 +2871,7 @@ class PrestoV8(nn.Module):
             )
         else:
             self.aff_assay_offset = None
+            self.aff_assay_pep_offset = None
             self.stab_head_emb = None
             self.stab_head_bias = None
 
@@ -2494,6 +3041,17 @@ class PrestoV8(nn.Module):
         z_proc = torch.zeros((n, self.config.d_model), device=device, dtype=dtype).index_add_(
             0, j_row_t, (j_w.unsqueeze(-1) * z_junc).to(dtype=dtype)
         )
+        if self.proc_proj_endo is not None and self.junc_attn_q_endo is not None:
+            z_junc_e = self.proc_proj_endo(feats)
+            _, j_we = _segment_logsumexp_and_softmax(
+                self.junc_attn_q_endo(z_junc_e).squeeze(-1), j_row_t, n
+            )
+            z_proc_endo = torch.zeros(
+                (n, self.config.d_model), device=device, dtype=dtype
+            ).index_add_(0, j_row_t, (j_we.unsqueeze(-1) * z_junc_e).to(dtype=dtype))
+            self._last_z_proc_endo: torch.Tensor | None = z_proc_endo
+        else:
+            self._last_z_proc_endo = None
         # Keep z_proc intrinsic to (peptide, flanks, enzyme); exogenous delivery gating
         # applies cleanly downstream in Stage 3 (c_endog=0) without creating OOD zeros in Q1!
         return z_proc
@@ -2529,13 +3087,17 @@ class PrestoV8(nn.Module):
 
         c0 = self.groove_chain_emb.weight[0].to(dtype=dt)
         c1 = self.groove_chain_emb.weight[1].to(dtype=dt)
+        top_drop_p = float(self.config.groove_topology_dropout_p) if self.training else 0.0
         g_tok_list: list[torch.Tensor] = []
         g_pos_list: list[torch.Tensor] = []
         for g1, g2, same_chain in unique_alleles:
             s1, s2 = enc_states[g1], enc_states[g2]
             l1, l2 = s1.size(0), s2.size(0)
             tok = torch.cat([s1 + c0, s2 + c1], dim=0)
-            if self.groove_topology_emb is not None and same_chain is not None:
+            use_sc = same_chain is not None and (
+                top_drop_p <= 0.0 or float(torch.rand((), device="cpu").item()) >= top_drop_p
+            )
+            if self.groove_topology_emb is not None and use_sc:
                 top_idx = 1 if same_chain else 0
                 tok = tok + self.groove_topology_emb.weight[top_idx].to(dtype=dt)
             g_tok_list.append(tok)
@@ -2699,9 +3261,13 @@ class PrestoV8(nn.Module):
                     g2_r = self.q0_g2_norm(g2_r)
                 g_tok = torch.cat([g1_r, g2_r], dim=0)
                 if self.groove_topology_emb is not None and same_chain is not None:
-                    g_tok = g_tok + self.groove_topology_emb.weight[1 if same_chain else 0].to(
-                        dtype=dt
-                    )
+                    if (
+                        top_drop_p <= 0.0
+                        or float(torch.rand((), device="cpu").item()) >= top_drop_p
+                    ):
+                        g_tok = g_tok + self.groove_topology_emb.weight[1 if same_chain else 0].to(
+                            dtype=dt
+                        )
                 grid_list.append(g_tok + slot_e)
             g_grid = torch.stack(grid_list, dim=0)  # (n_al, 64, d)
             if self.groove_cross_sa is not None and self.groove_cross_norm is not None:
@@ -2752,6 +3318,83 @@ class PrestoV8(nn.Module):
                         ).mean(dim=0)
                         hc = (hc + self.pep_conv_out(conv_h.transpose(1, 2))) * pv_c
                 h_pair[s0:s1] = hc.to(dtype=dt)
+
+        elif self.q0_arch in ("sliding_xattn", "sliding_softpocket"):
+            assert (
+                self.q0_sliding_head is not None
+                and self.q0_raw_aa_proj is not None
+                and self.q0_grid_slot_emb is not None
+            )
+            n_g = self._n_grid_per_chain
+            slot_e = self.q0_grid_slot_emb.weight.to(device=dev, dtype=dt)
+            grid_list_s: list[torch.Tensor] = []
+            for g1, g2, same_chain in unique_alleles:
+                b1 = np.frombuffer(g1.encode("ascii"), dtype=np.uint8)
+                b2 = np.frombuffer(g2.encode("ascii"), dtype=np.uint8)
+                r1 = self.encoder.embedding(torch.from_numpy(_AA_ASCII_LUT[b1]).to(device=dev)).to(
+                    dtype=dt
+                )
+                r2 = self.encoder.embedding(torch.from_numpy(_AA_ASCII_LUT[b2]).to(device=dev)).to(
+                    dtype=dt
+                )
+                h1 = enc_states[g1] + self.q0_raw_aa_proj(r1) + c0
+                h2 = enc_states[g2] + self.q0_raw_aa_proj(r2) + c1
+                g1_r = _resample_chain_to_grid(h1, n_g)
+                g2_r = _resample_chain_to_grid(h2, n_g)
+                if self.q0_g1_norm is not None and self.q0_g2_norm is not None:
+                    g1_r = self.q0_g1_norm(g1_r)
+                    g2_r = self.q0_g2_norm(g2_r)
+                g_tok = torch.cat([g1_r, g2_r], dim=0)
+                if self.groove_topology_emb is not None and same_chain is not None:
+                    if (
+                        top_drop_p <= 0.0
+                        or float(torch.rand((), device="cpu").item()) >= top_drop_p
+                    ):
+                        g_tok = g_tok + self.groove_topology_emb.weight[1 if same_chain else 0].to(
+                            dtype=dt
+                        )
+                grid_list_s.append(g_tok + slot_e)
+            g_grid_s = torch.stack(grid_list_s, dim=0)
+            if self.groove_cross_sa is not None and self.groove_cross_norm is not None:
+                if self.q0_arch == "sliding_xattn":
+                    g_valid = (~g_pad_mask).to(dtype=dt).unsqueeze(-1)
+                    g_bank = (g_bank + 0.5 * _fourier_pos_embed(g_pos, d)) * g_valid
+                    gn = self.groove_cross_norm(g_bank)
+                    g_sa, _ = self.groove_cross_sa(
+                        gn, gn, gn, key_padding_mask=g_pad_mask, need_weights=False
+                    )
+                    g_bank = (g_bank + g_sa) * g_valid
+                else:
+                    gn = self.groove_cross_norm(g_grid_s)
+                    g_sa, _ = self.groove_cross_sa(gn, gn, gn, need_weights=False)
+                    g_grid_s = g_grid_s + g_sa
+
+            p_raw_ids = np.zeros((n_pairs, max_p), dtype=np.int64)
+            for p_i, pair in enumerate(unique_pairs):
+                bp = np.frombuffer(pair[0].encode("ascii"), dtype=np.uint8)
+                p_raw_ids[p_i, : bp.size] = _AA_ASCII_LUT[bp]
+            p_raw_e = self.encoder.embedding(torch.from_numpy(p_raw_ids).to(device=dev)).to(
+                dtype=dt
+            )
+            c_pep = self.groove_chain_emb.weight[2].to(dtype=dt)
+            p_bank_s = (p_bank + self.q0_raw_aa_proj(p_raw_e) + c_pep) * p_valid
+            beta_p = beta_u.index_select(0, pair_al_t)
+            sl_out = self.q0_sliding_head(
+                [pair[0] for pair in unique_pairs],
+                p_bank_s,
+                g_ctx_u,
+                g_grid_s,
+                g_bank,
+                g_pad_mask,
+                pair_al_t,
+                beta_p,
+            )
+            return {
+                "z_bind": sl_out["z_bind"],
+                "beta": beta_p,
+                "pos_w": sl_out["pos_w"],
+                "geom": sl_out["geom"],
+            }
 
         elif self.q0_arch == "joint_transformer":
             assert (
@@ -3073,8 +3716,14 @@ class PrestoV8(nn.Module):
 
         # Stage 2: Processing z_proc (multi-junction MIL) + physiological z_ctx (0 at WT)
         z_proc = self._encode_processing_junctions(rows, device=dev, dtype=dt)
+        z_proc_endo = self._last_z_proc_endo
         z_ctx = self.ctx_encoder.forward_batch(rows, enc_pooled, device=dev, dtype=dt)
         z_proc_ctx = self.proc_ctx_mod(z_proc, z_ctx)
+        z_proc_endo_ctx = (
+            self.proc_endo_ctx_mod(z_proc_endo, z_ctx)
+            if (z_proc_endo is not None and self.proc_endo_ctx_mod is not None)
+            else None
+        )
 
         # Enzyme-conditioned processing readout (uses real catalytic enzyme protein sequences!)
         enz_vecs: list[torch.Tensor] = []
@@ -3147,15 +3796,32 @@ class PrestoV8(nn.Module):
             ],
             dim=0,
         )
-        e_ms_mod = torch.stack(
-            [
-                self.output_types.embed_ms_assay(r.context.ms_assay, device=dev, dtype=dt)
-                + self.output_types.embed_continuous(r.context, device=dev, dtype=dt)
-                for r in rows
-            ],
-            dim=0,
+        chg_drop_p = float(self.config.charge_dropout_p) if self.training else 0.0
+        e_ms_mod_list: list[torch.Tensor] = []
+        e_ms_charge_list: list[torch.Tensor] = []
+        for r in rows:
+            em = self.output_types.embed_ms_assay(r.context.ms_assay, device=dev, dtype=dt)
+            is_ms_ep = r.endpoint.startswith(
+                ("ms_", "elution_", "bulk_", "digest_", "untyped_mhc_ms")
+            )
+            if is_ms_ep:
+                em = em + self.output_types.embed_continuous(r.context, device=dev, dtype=dt)
+            z_chg = _extract_precursor_charge(r)
+            if (
+                z_chg is not None
+                and chg_drop_p > 0.0
+                and r.endpoint == "ms_quantity:ion_mobility"
+                and float(torch.rand((), device="cpu").item()) < chg_drop_p
+            ):
+                z_chg = None
+            ec = self.output_types.embed_precursor_charge(z_chg, device=dev, dtype=dt)
+            e_ms_mod_list.append(em)
+            e_ms_charge_list.append(ec)
+        e_ms_mod = torch.stack(e_ms_mod_list, dim=0)
+        e_ms_charge = torch.stack(e_ms_charge_list, dim=0)
+        ms_det_mu, ms_det_logvar = self.readout(
+            z_ms, e_ms_base_rows, e_ms_mod + e_ms_charge, mod_bound=1.5
         )
-        ms_det_mu, ms_det_logvar = self.readout(z_ms, e_ms_base_rows, e_ms_mod, mod_bound=1.5)
 
         # Deduplicate (pep, g1, g2, same_chain) and 4D MHC candidates across all rows
         pair_to_idx: dict[tuple[str, str, str, bool | None], int] = {}
@@ -3256,14 +3922,6 @@ class PrestoV8(nn.Module):
             c_zproc = z_proc_ctx.index_select(0, cand_row_t)
             c_zmhc = z_mhc_u.index_select(0, cand_m4_t)
             c_zctx = z_ctx.index_select(0, cand_row_t)
-            z_pres_base = self.pres_interact(c_zbind, c_zproc, c_zmhc)
-            z_pres_c = self.pres_ctx_mod(z_pres_base, c_zctx)
-
-            # Biophysical joint probability gating: non-binders cannot hijack top-0.1% tail!
-            c_kd = kd_u_mu.index_select(0, cand_pair_t)
-            kd_slope = F.softplus(self.pres_kd_slope_raw).to(dtype=dt)
-            kd_center = self.pres_kd_center.to(dtype=dt)
-            proc_scale = F.softplus(self.pres_proc_scale_raw).to(dtype=dt)
             c_endog = torch.tensor(
                 [
                     0.0 if rows[ri].context.delivery in ("peptide", "preformed_pmhc") else 1.0
@@ -3272,6 +3930,22 @@ class PrestoV8(nn.Module):
                 device=dev,
                 dtype=dt,
             )
+            if z_proc_endo_ctx is not None and self.dual_proc_gate is not None:
+                c_zproc_e = z_proc_endo_ctx.index_select(0, cand_row_t)
+                g_endo = torch.sigmoid(self.dual_proc_gate(torch.cat([c_zmhc, c_zctx], dim=-1))).to(
+                    dtype=dt
+                )
+                c_zproc = (1.0 - g_endo) * c_zproc + g_endo * c_zproc_e
+            # Gate endogenous processing features cleanly to 0 on exogenous peptide/pMHC delivery!
+            c_zproc_eff = c_endog.unsqueeze(-1) * c_zproc
+            z_pres_base = self.pres_interact(c_zbind, c_zproc_eff, c_zmhc)
+            z_pres_c = self.pres_ctx_mod(z_pres_base, c_zctx)
+
+            # Biophysical joint probability gating: non-binders cannot hijack top-0.1% tail!
+            c_kd = kd_u_mu.index_select(0, cand_pair_t)
+            kd_slope = F.softplus(self.pres_kd_slope_raw).to(dtype=dt)
+            kd_center = self.pres_kd_center.to(dtype=dt)
+            proc_scale = F.softplus(self.pres_proc_scale_raw).to(dtype=dt)
             c_q1 = q1_canon_mu.index_select(0, cand_row_t)
             # Unsaturated Boltzmann binding log-odds: full live elution gradient (-kd_slope)
             # across strong binders (1..500 nM) AND steep rejection of non-binders (>5,000 nM)!
@@ -3379,7 +4053,9 @@ class PrestoV8(nn.Module):
                     f"elution_quantity_{paradigm}" if paradigm != "unknown" else "elution_quantity"
                 )
             e_c = self.output_types.embed_canonical(ep_c, device=dev, dtype=dt)
-            return self.readout(z_ms[row_idx], e_c, e_ms_mod[row_idx], mod_bound=1.5)
+            b_c = self.output_types.prior_bias(ep_c, device=dev, dtype=dt)
+            mod_c = e_ms_mod[row_idx] + e_ms_charge[row_idx]
+            return self.readout(z_ms[row_idx], e_c, mod_c, mod_bound=1.5, prior_bias=b_c)
 
         for r_i, row in enumerate(rows):
             ep = row.endpoint
@@ -3612,6 +4288,7 @@ class PrestoV8(nn.Module):
             "ms_det_log_var": ms_det_logvar,
             "z_ms": z_ms,
             "e_ms_mod": e_ms_mod,
+            "e_ms_charge": e_ms_charge,
             "q4": {"ms_observation": row_obs_mu, "ms_detectability": ms_det_mu},
             "q5_cands": q5_cands,
             "dock_unique": dock_unique,
@@ -3664,11 +4341,14 @@ class PrestoV8(nn.Module):
             b_t = self.output_types.prior_bias("dissociation_constant", device=dev, dtype=dt)
             mu_v, lv_v = self.readout(z_b, e_t, e_cont, mod_bound=0.5, prior_bias=b_t)
             if self.aff_assay_offset is not None and head in self.aff_assay_offset:
-                off_mod = self.aff_assay_offset[head]
-                off_raw = off_mod(torch.cat([z_b, z_m], dim=-1))
+                off_m = self.aff_assay_offset[head](z_m)
                 bound = float(AFFINITY_ASSAY_OFFSET_BOUNDS[head])
-                mu_v = mu_v + bound * torch.tanh(off_raw[..., 0])
-                lv_v = 2.0 * torch.tanh((lv_v + off_raw[..., 1]) / 2.0)
+                mu_shift = bound * torch.tanh(off_m[..., 0])
+                if self.aff_assay_pep_offset is not None and head in self.aff_assay_pep_offset:
+                    off_p = self.aff_assay_pep_offset[head](z_b).squeeze(-1)
+                    mu_shift = mu_shift + 0.5 * torch.tanh(off_p)
+                mu_v = mu_v + mu_shift
+                lv_v = 2.0 * torch.tanh((lv_v + off_m[..., 1]) / 2.0)
             return mu_v, lv_v
 
         if self.config.distinct_binding_assay_heads and ep == "half_life":
@@ -3702,6 +4382,20 @@ class PrestoV8(nn.Module):
             ko_delta, ko_lv = self.readout(z_b, e_ko, e_cont, mod_bound=0.5)
             return (_LN2_OVER_60_LOG10 - hl_mu) + 1.5 * torch.tanh(ko_delta / 1.5), 0.5 * (
                 hl_lv + ko_lv
+            )
+
+        if self.config.distinct_binding_assay_heads and ep == "kon":
+            # Anchor sparse kon (34 rows) to thermodynamic koff / Kd (1/(M*s) = s^-1 / (nM * 1e-9))
+            ko_mu, ko_lv = self._predict_binding_or_stability(
+                "koff", z_b, z_m, assay_method=assay_method, context=context
+            )
+            kd_mu, kd_lv = self._predict_binding_or_stability(
+                "kd", z_b, z_m, assay_method=assay_method, context=context
+            )
+            e_kn = self.output_types.embed_canonical("kon", device=dev, dtype=dt)
+            kn_delta, kn_lv = self.readout(z_b, e_kn, e_cont, mod_bound=0.5)
+            return (ko_mu - kd_mu + 9.0) + 1.5 * torch.tanh(kn_delta / 1.5), (
+                (ko_lv + kd_lv + kn_lv) / 3.0
             )
 
         e_t = self.output_types.embed_canonical(ep, device=dev, dtype=dt)
@@ -3804,6 +4498,7 @@ class PrestoV8(nn.Module):
         dock_unique: Mapping[str, torch.Tensor] = b["dock_unique"]
         z_ms_all: torch.Tensor = b["z_ms"]
         e_ms_mod_all: torch.Tensor = b["e_ms_mod"]
+        e_ms_charge_all: torch.Tensor = b["e_ms_charge"]
         n_rows = len(rows)
 
         def _ms_head_batch(ep_name: str) -> tuple[torch.Tensor, torch.Tensor]:
@@ -3812,7 +4507,10 @@ class PrestoV8(nn.Module):
                 .unsqueeze(0)
                 .expand(n_rows, -1)
             )
-            return self.readout(z_ms_all, eb, e_ms_mod_all, mod_bound=1.5)
+            bb = self.output_types.prior_bias(ep_name, device=dev, dtype=dt)
+            return self.readout(
+                z_ms_all, eb, e_ms_mod_all + e_ms_charge_all, mod_bound=1.5, prior_bias=bb
+            )
 
         ms_det_dda = _ms_head_batch("ms_detectability_dda")
         ms_det_dia = _ms_head_batch("ms_detectability_dia")
@@ -3955,9 +4653,19 @@ class PrestoV8(nn.Module):
             e_tc_mod = self.output_types.embed_tcell_protocol(row.context, device=dev, dtype=dt) + (
                 e_cont
             )
+            is_exog_deliv = row.context.delivery in ("peptide", "preformed_pmhc")
+            e_tc_func_mod = (
+                e_tc_mod + self.output_types.exogenous_emb.to(device=dev, dtype=dt)
+                if is_exog_deliv
+                else e_tc_mod
+            )
             z_rc_innate_q0 = self.recog_interact(z_b_q0, z_m_q0, z_cr, z_pop_tcr)
             z_rc_innate_sf = self.recog_interact(z_b_sf, z_m_sf, z_cr, z_pop_tcr)
-            z_eff_innate = self.effector_interact(z_rc_innate_sf, z_pres_c[bc_sf])
+            z_eff_innate = (
+                z_rc_innate_q0
+                if is_exog_deliv
+                else self.effector_interact(z_rc_innate_sf, z_pres_c[bc_sf])
+            )
             innate_d: dict[str, tuple[torch.Tensor, torch.Tensor]] = {
                 "pmhc_multimer": self.readout(
                     z_rc_innate_q0,
@@ -3974,7 +4682,7 @@ class PrestoV8(nn.Module):
                 innate_d[fam_k] = self.readout(
                     z_eff_innate,
                     self.output_types.embed_canonical(fam_k, device=dev, dtype=dt),
-                    e_tc_mod,
+                    e_tc_func_mod,
                     mod_bound=1.5,
                 )
 
@@ -3990,8 +4698,12 @@ class PrestoV8(nn.Module):
                     ).squeeze(0)
                 )
                 z_rc_tcr_q0 = self.recog_interact(z_b_q0, z_m_q0, z_cr, z_tcr_q0)
-                z_eff_tcr = self.effector_interact(
-                    self.recog_interact(z_b_sf, z_m_sf, z_cr, z_tcr_sf), z_pres_c[bc_sf]
+                z_eff_tcr = (
+                    z_rc_tcr_q0
+                    if is_exog_deliv
+                    else self.effector_interact(
+                        self.recog_interact(z_b_sf, z_m_sf, z_cr, z_tcr_sf), z_pres_c[bc_sf]
+                    )
                 )
             else:
                 z_rc_tcr_q0 = z_rc_innate_q0
@@ -4005,7 +4717,7 @@ class PrestoV8(nn.Module):
             tcr_resp_pair = self.readout(
                 z_eff_tcr,
                 self.output_types.embed_canonical("tcr_response", device=dev, dtype=dt),
-                e_tc_mod,
+                e_tc_func_mod,
                 mod_bound=1.5,
             )
             panel["receptors"] = {
@@ -4294,14 +5006,29 @@ def initialize_v8_structural_priors(
         if model.q0_geom_attn is not None and model.q0_geom_attn.core_groove_gate is not None:
             h_bias = torch.from_numpy(0.75 * (h_slot - 0.5)).to(device=dev, dtype=torch.float32)
             model.q0_geom_attn.core_groove_gate.data.add_(h_bias.unsqueeze(0).to(dtype=dt))
+        if model.q0_sliding_head is not None:
+            sl = model.q0_sliding_head
+            if sl.pocket_slot_proj is not None:
+                w_sp = sl.pocket_slot_proj.weight.data.float()
+                orig_norm = w_sp.norm().clamp_min(1e-6)
+                w_view = w_sp.view(w_sp.size(0), sl.n_grid, sl.n_ch)
+                w_scaled = w_view * scales.view(1, sl.n_grid, 1)
+                w_scaled = w_scaled * (orig_norm / w_scaled.norm().clamp_min(1e-6))
+                sl.pocket_slot_proj.weight.data.copy_(w_scaled.reshape_as(w_sp).to(dtype=dt))
+            if sl.core_groove_gate is not None:
+                h_bias = torch.from_numpy(0.75 * (h_slot - 0.5)).to(device=dev, dtype=torch.float32)
+                sl.core_groove_gate.data.add_(h_bias.unsqueeze(0).to(dtype=dt))
         receipt["entropy_applied"] = True
         receipt["entropy_top_slots_g1"] = [int(i) for i in np.argsort(-h_slot[:n_g_per_chain])[:5]]
         receipt["entropy_top_slots_g2"] = [
             int(n_g_per_chain + i) for i in np.argsort(-h_slot[n_g_per_chain:])[:5]
         ]
 
-    # 3. Sequence-only ridge warm-init for groove_geom_mlp (zero class labels at inference!)
-    if enable_geom_ridge and model.q0_geom_attn is not None and len(mhc_catalog) >= 4:
+    # 3. Sequence-only ridge warm-init for groove_geom_mlp (works for BOTH geom_attn & sliding!)
+    geom_holder: _GrooveParameterizedCoreAttention | _SlidingRegisterBindingHead | None = (
+        model.q0_geom_attn if model.q0_geom_attn is not None else model.q0_sliding_head
+    )
+    if enable_geom_ridge and geom_holder is not None and len(mhc_catalog) >= 4:
         was_training = model.training
         model.eval()
         seen_r: dict[tuple[str, str], bool] = {}
@@ -4373,7 +5100,7 @@ def initialize_v8_structural_priors(
                 g_sa, _ = model.groove_cross_sa(gn, gn, gn, need_weights=False)
                 g_grid = g_grid + g_sa
 
-            ga = model.q0_geom_attn
+            ga = geom_holder
             g_loc = ga.groove_grid_geom_proj(g_grid).reshape(g_grid.size(0), -1)
             x_in = torch.cat([g_ctx_u, g_loc], dim=-1)
             # Extract penultimate 64-dim hidden representation before final Linear(64, 7)

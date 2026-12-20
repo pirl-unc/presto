@@ -733,7 +733,10 @@ def evaluate_v6_suites(
                     ep[m_obj.groove1].unsqueeze(0), ep[m_obj.groove2].unsqueeze(0)
                 )
                 gg_audit[al] = {k: round(float(v.item()), 4) for k, v in gp.items()}
-    elif getattr(model, "q0_geom_attn", None) is not None and hasattr(model, "forward_batch"):
+    elif (
+        getattr(model, "q0_geom_attn", None) is not None
+        or getattr(model, "q0_sliding_head", None) is not None
+    ) and hasattr(model, "forward_batch"):
         probe_obs: list[Observation] = []
         probe_als: list[tuple[str, str]] = []
         for cls_k, al_list, pep in (
@@ -1308,6 +1311,9 @@ def run_presto_v6(
     use_core_groove_contact: bool = False,
     use_dense_shift_scan: bool = False,
     groove_conditioned_contact: bool = False,
+    max_scan_shifts: int = 24,
+    use_dual_processing: bool = False,
+    groove_topology_dropout_p: float = 0.0,
     pres_wt_delta_bound: float = 0.0,
     pres_residual_l2_weight: float = 0.0,
     enzyme_contrast_weight: float = 0.0,
@@ -1473,6 +1479,10 @@ def run_presto_v6(
         extra_id_cfg["dense_shift_scan"] = True
     if bool(groove_conditioned_contact):
         extra_id_cfg["groove_cond_contact"] = True
+    if bool(use_dual_processing):
+        extra_id_cfg["dual_proc"] = True
+    if float(groove_topology_dropout_p) > 0.0:
+        extra_id_cfg["topo_drop_p"] = float(groove_topology_dropout_p)
     if float(pres_wt_delta_bound) > 0.0:
         extra_id_cfg["pres_wt_bound"] = float(pres_wt_delta_bound)
     if float(pres_residual_l2_weight) > 0.0:
@@ -2046,7 +2056,9 @@ def run_presto_v6(
                 f"{eff_wave11_vol_dir}/wave11_ms_physics_observations.parquet", None
             )
             wp_tr, w11_phys_val = _split_obs_parquet(
-                "w11_phys", max_tr=30_000 if very_tight_ram else 60_000, max_val=8_000
+                "w11_phys",
+                max_tr=30_000 if very_tight_ram else (60_000 if tight_ram else 120_000),
+                max_val=8_000 if very_tight_ram else 48_000,
             )
             wp_by_run = _group_buckets(
                 wp_tr,
@@ -2269,6 +2281,9 @@ def run_presto_v6(
             use_core_groove_contact=bool(use_core_groove_contact),
             use_dense_shift_scan=bool(use_dense_shift_scan),
             groove_conditioned_contact=bool(groove_conditioned_contact),
+            max_scan_shifts=int(max_scan_shifts),
+            use_dual_processing=bool(use_dual_processing),
+            groove_topology_dropout_p=float(groove_topology_dropout_p),
             pres_wt_delta_bound=float(pres_wt_delta_bound),
         )
         model = PrestoV8(model_cfg).to(device)
@@ -3177,19 +3192,26 @@ def run_presto_v6(
                                 w11_probes["paired_dia_vs_dda_val_spearman"] = round(
                                     float(sp_dd), 4
                                 )
+                        from dataclasses import replace as _dc_replace
+
                         for ep_p, tag_p in (
                             ("ms_quantity:retention_time", "rt_val_within_run_spearman"),
                             ("ms_quantity:ion_mobility", "im_val_within_run_spearman"),
                         ):
                             by_r: dict[str, list[Observation]] = {}
+                            by_r_unseen: dict[str, list[Observation]] = {}
                             for xr in w11_phys_val:
                                 if xr.endpoint == ep_p:
-                                    rg_k = str(
-                                        (xr.provenance or {}).get("run_group_id") or xr.source
-                                    )
+                                    prov_x = xr.provenance or {}
+                                    rg_k = str(prov_x.get("run_group_id") or xr.source)
                                     by_r.setdefault(rg_k, []).append(xr)
+                                    if prov_x.get("unseen_study_val"):
+                                        by_r_unseen.setdefault(rg_k, []).append(xr)
                             run_sps: list[float] = []
-                            for r_rows in list(by_r.values())[:16]:
+                            im_sq_errs: list[float] = []
+                            im_nc_sps: list[float] = []
+                            im_nc_sq_errs: list[float] = []
+                            for r_rows in list(by_r.values())[:24]:
                                 if len(r_rows) < 10:
                                     continue
                                 r_sub = r_rows[:256]
@@ -3199,8 +3221,70 @@ def run_presto_v6(
                                 sp_r = _safe_spearman(yv, pv)
                                 if sp_r is not None:
                                     run_sps.append(float(sp_r))
+                                if ep_p == "ms_quantity:ion_mobility":
+                                    im_sq_errs.extend(((pv - yv) ** 2).tolist())
+                                    # Also measure missing-charge generalization on identical rows!
+                                    r_nc = [
+                                        _dc_replace(
+                                            x,
+                                            provenance={
+                                                k: v
+                                                for k, v in (x.provenance or {}).items()
+                                                if k != "precursor_charge"
+                                            },
+                                        )
+                                        for x in r_sub
+                                    ]
+                                    pv_nc = (
+                                        model.forward_batch(r_nc, compute_receptors=False)[
+                                            "primary_mu"
+                                        ]
+                                        .detach()
+                                        .float()
+                                        .cpu()
+                                        .numpy()
+                                    )
+                                    sp_nc = _safe_spearman(yv, pv_nc)
+                                    if sp_nc is not None:
+                                        im_nc_sps.append(float(sp_nc))
+                                    im_nc_sq_errs.extend(((pv_nc - yv) ** 2).tolist())
                             if run_sps:
                                 w11_probes[tag_p] = round(float(np.mean(run_sps)), 4)
+                            if im_sq_errs:
+                                w11_probes["im_val_rmse_inv_k0"] = round(
+                                    float(np.sqrt(np.mean(im_sq_errs))), 4
+                                )
+                            if im_nc_sps:
+                                w11_probes["im_val_no_charge_spearman"] = round(
+                                    float(np.mean(im_nc_sps)), 4
+                                )
+                            if im_nc_sq_errs:
+                                w11_probes["im_val_no_charge_rmse_inv_k0"] = round(
+                                    float(np.sqrt(np.mean(im_nc_sq_errs))), 4
+                                )
+                            if ep_p == "ms_quantity:retention_time" and by_r_unseen:
+                                uns_sps: list[float] = []
+                                for r_rows in list(by_r_unseen.values())[:24]:
+                                    if len(r_rows) < 10:
+                                        continue
+                                    r_sub = r_rows[:256]
+                                    pv = (
+                                        model.forward_batch(r_sub, compute_receptors=False)[
+                                            "primary_mu"
+                                        ]
+                                        .detach()
+                                        .float()
+                                        .cpu()
+                                        .numpy()
+                                    )
+                                    yv = np.asarray([float(x.value or 0.0) for x in r_sub])
+                                    sp_u = _safe_spearman(yv, pv)
+                                    if sp_u is not None:
+                                        uns_sps.append(float(sp_u))
+                                if uns_sps:
+                                    w11_probes["rt_unseen_study_val_spearman"] = round(
+                                        float(np.mean(uns_sps)), 4
+                                    )
                     v_rec["wave11_probes"] = w11_probes
                     print(f"[v6] step={step} Wave11 probes: {w11_probes}", flush=True)
             v_rec["stage_name"] = stg["stage_name"]
@@ -3326,6 +3410,9 @@ def main(
     use_core_groove_contact: bool = False,
     use_dense_shift_scan: bool = False,
     groove_conditioned_contact: bool = False,
+    max_scan_shifts: int = 24,
+    use_dual_processing: bool = False,
+    groove_topology_dropout_p: float = 0.0,
     pres_wt_delta_bound: float = 0.0,
     pres_residual_l2_weight: float = 0.0,
     enzyme_contrast_weight: float = 0.0,
@@ -3391,6 +3478,9 @@ def main(
         use_core_groove_contact=use_core_groove_contact,
         use_dense_shift_scan=use_dense_shift_scan,
         groove_conditioned_contact=groove_conditioned_contact,
+        max_scan_shifts=max_scan_shifts,
+        use_dual_processing=use_dual_processing,
+        groove_topology_dropout_p=groove_topology_dropout_p,
         pres_wt_delta_bound=pres_wt_delta_bound,
         pres_residual_l2_weight=pres_residual_l2_weight,
         enzyme_contrast_weight=enzyme_contrast_weight,

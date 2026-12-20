@@ -239,6 +239,8 @@ class _V8BatchPlan:
     qabund_lod_groups: int
     msdet_w: float
     msdet_corr_groups: int
+    ms_im_w: float
+    ms_rt_groups: int
     nk_rank_groups: int
     nk_xrec_groups: int
     nk_corr_groups: int
@@ -308,7 +310,7 @@ def _build_v8_plan(
     *,
     famo_balancer: FAMOBalancer | None = None,
 ) -> _V8BatchPlan:
-    aff_reg_w = qual_w = stab_w = proc_w = elut_w = qabund_cal_w = msdet_w = tc_w = 0.0
+    aff_reg_w = qual_w = stab_w = proc_w = elut_w = qabund_cal_w = msdet_w = ms_im_w = tc_w = 0.0
     dock_n = 0
     core_align_n = 0
     total_cands = sum(len(r.mhc) for r in rows if r.mhc)
@@ -336,6 +338,8 @@ def _build_v8_plan(
 
     ms_y: list[float] = []
     ms_g: list[tuple[Any, ...] | None] = []
+    ms_rt_y: list[float] = []
+    ms_rt_g: list[tuple[Any, ...] | None] = []
 
     nk_y: list[float] = []
     nk_g: list[tuple[Any, ...] | None] = []
@@ -414,8 +418,14 @@ def _build_v8_plan(
                 ms_g.append((row.source,))
         elif ep.startswith("ms_quantity:") and row.value is not None:
             # Strictly MHC-free continuous MS physics (retention_time, ion_mobility, synthetic MS1)
+            gk_ms = (row.source, str(prov.get("run_group_id") or row.source), ep)
             ms_y.append(float(row.value))
-            ms_g.append((row.source, str(prov.get("run_group_id") or row.source), ep))
+            ms_g.append(gk_ms)
+            if ep == "ms_quantity:ion_mobility":
+                ms_im_w += w
+            elif ep == "ms_quantity:retention_time":
+                ms_rt_y.append(float(row.value))
+                ms_rt_g.append(gk_ms)
         elif ep in ("tcell_response", "tcr_binding", "tcr_response"):
             tc_w += w
             if row.mhc:
@@ -446,6 +456,7 @@ def _build_v8_plan(
     qa_lg = _count_lod_groups(qa_q, qa_lod_g)
     ms_cg = _count_corr_groups(ms_y, ms_g)
     ms_rg = _count_eligible_pair_groups(ms_y, ms_g)
+    ms_rt_cg = _count_corr_groups(ms_rt_y, ms_rt_g)
     nk_rg = _count_eligible_pair_groups(nk_y, nk_g)
     nk_xg = _count_eligible_pair_groups(nk_y, nk_xrec_g)
     nk_cg = _count_corr_groups(nk_y, nk_g)
@@ -463,7 +474,7 @@ def _build_v8_plan(
         active.append("elution")
     if qabund_cal_w > 0.0 or (qa_rg + qa_cg + qa_lg) > 0:
         active.append("quant_abundance")
-    if msdet_w > 0.0 or (ms_cg + ms_rg) > 0:
+    if msdet_w > 0.0 or ms_im_w > 0.0 or (ms_cg + ms_rg) > 0:
         active.append("ms_detect")
     if (nk_rg + nk_xg + nk_cg) > 0:
         active.append("nk_receptor")
@@ -492,6 +503,8 @@ def _build_v8_plan(
         qabund_lod_groups=qa_lg,
         msdet_w=msdet_w,
         msdet_corr_groups=ms_cg,
+        ms_im_w=ms_im_w,
+        ms_rt_groups=ms_rt_cg,
         nk_rank_groups=nk_rg,
         nk_xrec_groups=nk_xg,
         nk_corr_groups=nk_cg,
@@ -677,6 +690,11 @@ def _compute_v8_chunk(
     msc_i: list[int] = []
     msc_y: list[float] = []
     msc_g: list[tuple[Any, ...] | None] = []
+    ms_im_i: list[int] = []
+    ms_im_y: list[float] = []
+    ms_im_w: list[float] = []
+    ms_rt_i: list[int] = []
+    ms_rt_g: list[tuple[Any, ...] | None] = []
 
     nk_i: list[int] = []
     nk_y: list[float] = []
@@ -795,9 +813,17 @@ def _compute_v8_chunk(
                 msc_y.append(float(prov["ms1_intensity_z"]))
                 msc_g.append((row.source,))
         elif ep.startswith("ms_quantity:") and row.value is not None:
+            gk_ms = (row.source, str(prov.get("run_group_id") or row.source), ep)
             msc_i.append(idx)
             msc_y.append(float(row.value))
-            msc_g.append((row.source, str(prov.get("run_group_id") or row.source), ep))
+            msc_g.append(gk_ms)
+            if ep == "ms_quantity:ion_mobility":
+                ms_im_i.append(idx)
+                ms_im_y.append(float(row.value))
+                ms_im_w.append(w)
+            elif ep == "ms_quantity:retention_time":
+                ms_rt_i.append(idx)
+                ms_rt_g.append(gk_ms)
         elif ep in ("tcell_response", "tcr_binding", "tcr_response"):
             tc_i.append(idx)
             tc_y.append(observation_target(row))
@@ -1015,6 +1041,31 @@ def _compute_v8_chunk(
         cs, cc = _within_study_pearson_terms(p_c, y_c, msc_g)
         if cs is not None and cc > 0:
             ms_parts.append(0.5 * (cs / float(plan.msdet_corr_groups)))
+    if ms_im_i and plan.ms_im_w > 0.0:
+        # Direct physical 1/K0 supervision (generalizes to unseen runs with recorded OR missing z!)
+        p_im = mu[torch.tensor(ms_im_i, dtype=torch.long, device=dev)].float()
+        y_im = torch.tensor(ms_im_y, device=dev, dtype=torch.float32)
+        w_im = torch.tensor(ms_im_w, device=dev, dtype=torch.float32)
+        im_reg = 10.0 * F.smooth_l1_loss(p_im, y_im, reduction="none", beta=0.05)
+        ms_parts.append(_weighted_sum_over(im_reg, w_im, plan.ms_im_w).to(dtype=dt))
+    if ms_rt_i and plan.ms_rt_groups > 0:
+        # Gentle unit-variance standardized-iRT anchor so RT has a universal run-invariant scale!
+        by_rt_grp: dict[tuple[Any, ...], list[int]] = {}
+        for pos_k, gk in enumerate(ms_rt_g):
+            if gk is not None:
+                by_rt_grp.setdefault(gk, []).append(ms_rt_i[pos_k])
+        rt_anc_terms: list[torch.Tensor] = []
+        for idxs in by_rt_grp.values():
+            if len(idxs) < 3:
+                continue
+            pr = mu[torch.tensor(idxs, dtype=torch.long, device=dev)].float()
+            pr_mean = pr.mean()
+            pr_std = torch.sqrt(pr.var(unbiased=False).clamp_min(1e-6))
+            rt_anc_terms.append(pr_mean.pow(2) + (pr_std - 1.0).pow(2))
+        if rt_anc_terms:
+            ms_parts.append(
+                (0.05 * torch.stack(rt_anc_terms).sum() / float(plan.ms_rt_groups)).to(dtype=dt)
+            )
     if ms_parts:
         m_loss = torch.stack(ms_parts).sum()
         fam_contribs["ms_detect"] = m_loss
@@ -1720,8 +1771,22 @@ def compute_v8_mhc_pretrain_loss(
         parts.append(l_cls)
         met["loss_stage1b_mhc_class"] = float(l_cls.detach().item())
 
-    # 2. Output-only MHC species
+    # 2. Output-only MHC species (accept both Latin binomials and canonical common names!)
     sp_vocab = {s.lower(): idx for idx, s in enumerate(model.config.species_vocab)}
+    _sp_common_aliases = {
+        "human": "homo sapiens",
+        "mouse": "mus musculus",
+        "macaque": "macaca mulatta",
+        "rhesus": "macaca mulatta",
+        "cattle": "bos taurus",
+        "bovine": "bos taurus",
+        "cow": "bos taurus",
+        "pig": "sus scrofa",
+        "swine": "sus scrofa",
+        "chicken": "gallus gallus",
+        "dog": "canis lupus familiaris",
+        "canine": "canis lupus familiaris",
+    }
     other_idx = sp_vocab.get("other", len(model.config.species_vocab) - 1)
     sp_idx: list[int] = []
     sp_y: list[int] = []
@@ -1733,7 +1798,9 @@ def compute_v8_mhc_pretrain_loss(
         )
         if sp:
             sp_idx.append(i)
-            sp_y.append(sp_vocab.get(str(sp).strip().lower(), other_idx))
+            sp_key = str(sp).strip().lower()
+            sp_canon = _sp_common_aliases.get(sp_key, sp_key)
+            sp_y.append(sp_vocab.get(sp_canon, other_idx))
     if sp_idx and "mhc_species" in model.identity_heads:
         ii = torch.tensor(sp_idx, dtype=torch.long, device=dev)
         y_s = torch.tensor(sp_y, dtype=torch.long, device=dev)
@@ -2351,6 +2418,7 @@ def build_v8_param_groups(
         "flank_",
         "proc_",
         "junc_",
+        "dual_proc_gate.",
     ) + (() if bool(model.config.dedicated_ms_encoder) else ms_ded_prefixes)
     scalar_keys = (
         "pres_kd_slope_raw",
