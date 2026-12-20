@@ -2072,7 +2072,21 @@ def load_checkpoint(
         model = ModularPresto(ModularConfig.from_dict(cfg_data)).to(device)
     else:
         raise ValueError("incompatible checkpoint format")
-    model.load_state_dict(payload["state_dict"], strict=True)
+    sd_to_load = dict(payload["state_dict"])
+    model_sd = model.state_dict()
+    legacy_ms_only = (
+        payload.get("format") == MODEL_VERSION
+        and set(sd_to_load) != set(model_sd)
+        and all(k.startswith("ms_assay.") for k in (set(sd_to_load) ^ set(model_sd)))
+    )
+    if legacy_ms_only:
+        for k in list(sd_to_load):
+            if k not in model_sd:
+                del sd_to_load[k]
+        for k, v in model_sd.items():
+            if k not in sd_to_load:
+                sd_to_load[k] = v.detach().clone()
+    model.load_state_dict(sd_to_load, strict=True)
     if set(payload["support"]) != set(model.support):
         raise ValueError("checkpoint support/module mismatch")
     allowed = {"random/untrained", "indirectly_trained", "directly_supervised", "pretrained_frozen"}
@@ -2081,6 +2095,8 @@ def load_checkpoint(
             raise ValueError(f"invalid checkpoint support: {name}")
     model.support = payload["support"]
     trained = set(payload["trained_parameters"])
+    if legacy_ms_only:
+        trained = {k for k in trained if k in model_sd or not k.startswith("ms_assay.")}
     if trained - dict(model.named_parameters()).keys():
         raise ValueError("checkpoint training coverage refers to absent parameters")
     model.trained_parameters = trained

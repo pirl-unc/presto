@@ -233,6 +233,11 @@ def main() -> None:
     p.add_argument("--log-dir", default=str(Path.home() / "presto_v9_run" / "logs"))
     p.add_argument("--v4-steps", type=int, default=3500)
     p.add_argument("--v9-steps", type=int, default=3000)
+    p.add_argument(
+        "--arms",
+        default="A1_v4_adapted_v13,A2_v9_dense_scan_dualproc,A3_v9_sliding_xattn_dualproc,A4_v9_sliding_softpocket_dualproc",
+        help="Comma-separated arms to run in parallel across GPUs 0..K-1",
+    )
     p.add_argument("--worker", default="", help="Internal single-arm worker mode")
     p.add_argument("--poweroff-when-done", action="store_true")
     args = p.parse_args()
@@ -248,12 +253,8 @@ def main() -> None:
         return
 
     stage_shared_volume(stage_root)
-    arms = [
-        ("0", "A1_v4_adapted_v13"),
-        ("1", "A2_v9_dense_scan_dualproc"),
-        ("2", "A3_v9_sliding_xattn_dualproc"),
-        ("3", "A4_v9_sliding_softpocket_dualproc"),
-    ]
+    arm_list = [a.strip() for a in args.arms.split(",") if a.strip()]
+    arms = [(str(idx), arm) for idx, arm in enumerate(arm_list)]
     procs = []
     fhs = []
     for gpu_id, arm in arms:

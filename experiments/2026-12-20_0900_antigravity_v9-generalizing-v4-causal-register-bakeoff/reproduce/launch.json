@@ -5,17 +5,21 @@
   "branch": "feat/v9-generalizing-v13",
   "git_commit": "c75ee3a4",
   "requested_backend": "gcp",
-  "requested_gpu": "4x NVIDIA A100-SXM4-40GB (a2-highgpu-4g)",
-  "gcp_instance": {
+  "requested_gpu": "4x independent a2-highgpu-1g (NVIDIA A100-SXM4-40GB, 85 GB RAM each)",
+  "gcp_instances": {
     "project": "lccc-rubinsteyn-vincent-labs",
-    "zone": "us-central1-f",
-    "name": "presto-v9-bakeoff-gpu4",
-    "machine_type": "a2-highgpu-4g",
-    "gpu": "4x NVIDIA A100-SXM4-40GB",
-    "ram_gb": 340,
+    "machine_type": "a2-highgpu-1g",
+    "gpu": "NVIDIA A100-SXM4-40GB",
+    "ram_gb": 85,
     "image_family": "pytorch-2-9-cu129-ubuntu-2204-nvidia-580",
-    "max_run_duration_s": 18000,
-    "instance_termination_action": "DELETE"
+    "max_run_duration_s": 21600,
+    "instance_termination_action": "DELETE",
+    "arms": {
+      "A1_v4_adapted_v13": {"name": "presto-v9-a1", "zone": "us-central1-b"},
+      "A2_v9_dense_scan_dualproc": {"name": "presto-v9-a2", "zone": "us-central1-f"},
+      "A3_v9_sliding_xattn_dualproc": {"name": "presto-v9-a3", "zone": "us-central1-b"},
+      "A4_v9_sliding_softpocket_dualproc": {"name": "presto-v9-a4", "zone": "us-central1-f"}
+    }
   },
   "env_overrides": {
     "PRESTO_BACKEND": "gcp",

@@ -258,15 +258,17 @@ def train_and_eval_arm(
         populate_manifest_vocab_from_index,
     )
     from presto.training.isolated_assay_eval import (
-        clean_hl74_correlation,
         compute_isolated_half_life_metrics,
         compute_isolated_tcell_metrics,
-        tcell_family_macro_auc,
     )
     from presto.training.modular import load_checkpoint
     from presto.training.modular_run import fit_index
     from presto.training.modular_sampling import index_stratum
-    from presto.training.sota_scoreboard import compute_sota_scoreboard
+    from presto.training.sota_scoreboard import (
+        clean_hl74_correlation,
+        compute_sota_scoreboard,
+        tcell_family_macro_auc,
+    )
 
     if arm_name not in ARM_PRESETS:
         raise ValueError(f"Unknown arm_name={arm_name!r}; expected one of {sorted(ARM_PRESETS)}")
