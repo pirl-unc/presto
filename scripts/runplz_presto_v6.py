@@ -25,9 +25,12 @@ from pathlib import Path
 import random
 import sys
 import time
-from typing import Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 from runplz import App, ColabConfig, Image, ModalConfig
+
+if TYPE_CHECKING:
+    from presto.data.modular import MHCInput
 
 EXP_NAME = "2026-12-12_presto-v6-unified-causal-dag"
 CORPUS_MODE = "hitlist281_plus_bulk4enz_plus_quantapc2109_plus_wave9b_q1"
@@ -397,6 +400,43 @@ def validate_part_b_suite(
     return counts
 
 
+def _catalog_mhc(allele_cat: Mapping[str, Any], cls_k: str, al: str) -> MHCInput:
+    from presto.data.ectodomain import ensure_4domain_mhc
+    from presto.data.modular import MHCInput
+
+    info = allele_cat[cls_k][al]
+    return ensure_4domain_mhc(
+        MHCInput(
+            groove1=info["groove1"],
+            groove2=info["groove2"],
+            stalk1=info.get("stalk1"),
+            stalk2=info.get("stalk2"),
+            grooves_on_same_chain=info.get("grooves_on_same_chain"),
+            mhc_class=cls_k,
+            provenance={"allele": al},
+        )
+    )
+
+
+def resolve_part_b_inputs(
+    ppv_suite: Mapping[str, Any], allele_cat: Mapping[str, Any]
+) -> tuple[dict[str, dict[str, MHCInput]], str]:
+    """Fingerprint actual scoring inputs, including domains absent from the raw catalog."""
+    resolved: dict[str, dict[str, MHCInput]] = {}
+    for cls_k in ("I", "II"):
+        resolved[cls_k] = {}
+        for al in ppv_suite[f"class_{cls_k}_alleles"]:
+            m = _catalog_mhc(allele_cat, cls_k, al)
+            if not (m.groove1 and m.groove2 and m.stalk1 and m.stalk2):
+                raise ValueError(
+                    f"Incomplete Part B domains for {al}. Check mhcseqs or supply "
+                    "a complete four-domain allele catalog."
+                )
+            resolved[cls_k][al] = m
+    payload = json.dumps(resolved, default=asdict, sort_keys=True, separators=(",", ":"))
+    return resolved, hashlib.sha256(payload.encode()).hexdigest()
+
+
 def evaluate_v6_suites(
     model: Any,
     *,
@@ -419,13 +459,13 @@ def evaluate_v6_suites(
     from sklearn.metrics import roc_auc_score
     import torch
 
-    from presto.data.ectodomain import ensure_4domain_mhc
-    from presto.data.modular import Context, MHCInput, Observation, observation_target
+    from presto.data.modular import Context, Observation, observation_target
     from presto.training.isolated_assay_eval import (
         compute_isolated_affinity_metrics,
         compute_isolated_half_life_metrics,
         compute_isolated_tcell_metrics,
     )
+    from presto.training.sota_scoreboard import clean_hl74_correlation, tcell_family_macro_auc
     from presto.training.v6_release_gates import (
         evaluate_cross_species_suite,
         evaluate_q1_direct_cleavage,
@@ -435,19 +475,15 @@ def evaluate_v6_suites(
     )
 
     validate_part_b_suite(ppv_suite, allele_cat, include_999=include_999)
+    resolved, digest = resolve_part_b_inputs(ppv_suite, allele_cat)
+    for previous in [corpus_manifest or {}, *val_history]:
+        if previous.get("ppv_mhc_sha256", digest) != digest:
+            raise ValueError("Part B resolved MHC inputs changed within this run")
     model.eval()
     t_ev = time.monotonic()
 
     def _mhc_from_cat(cls_k: str, al: str) -> MHCInput:
-        info = allele_cat[cls_k][al]
-        return ensure_4domain_mhc(
-            MHCInput(
-                groove1=info["groove1"],
-                groove2=info["groove2"],
-                mhc_class=cls_k,
-                provenance={"allele": al},
-            )
-        )
+        return resolved[cls_k].get(al) or _catalog_mhc(allele_cat, cls_k, al)
 
     @torch.no_grad()
     def _score_batches(obs_list: Sequence[Observation]) -> dict[str, np.ndarray]:
@@ -554,22 +590,8 @@ def evaluate_v6_suites(
         if len(hl_ex) >= 2
         else 0.0
     )
-    clean_hl_entries = [
-        v for k, v in iso_hl.items() if k.startswith("I__") and k.endswith("__clean")
-    ]
-    if clean_hl_entries:
-        tot_c = sum(int(v["n"]) for v in clean_hl_entries)
-        hl_clean_rho = round(
-            sum(int(v["n"]) * float(v["spearman"] or 0.0) for v in clean_hl_entries)
-            / max(1, tot_c),
-            4,
-        )
-        hl_clean_pr: float | None = round(
-            sum(int(v["n"]) * float(v["pearson"] or 0.0) for v in clean_hl_entries) / max(1, tot_c),
-            4,
-        )
-    else:
-        hl_clean_rho, hl_clean_pr = round(hl_sp, 4), None
+    hl_clean_rho = clean_hl74_correlation(iso_hl, "spearman")
+    hl_clean_pr = clean_hl74_correlation(iso_hl, "pearson")
 
     # 3. Part B Proteome Decoy PPV (1:99 and optional 1:999) for Class I & II (Pres, Phys & MS_Obs)
     ppv_res: dict[str, float] = {}
@@ -582,7 +604,7 @@ def evaluate_v6_suites(
         dec_pool_k = [
             r for r in ppv_suite["decoy_pools"][cls_k] if len(str(r.get("peptide", ""))) >= 5
         ]
-        mhc_by_al = {al: _mhc_from_cat(cls_k, al) for al in alleles_k}
+        mhc_by_al = resolved[cls_k]
         valid_pos = [
             r
             for r in pos_list_k
@@ -679,8 +701,8 @@ def evaluate_v6_suites(
     cd4_idx = [i for i, r in enumerate(tc_valid) if r.mhc[0].mhc_class == "II"]
     cd8_y = [int(tc_valid[i].value or 0) for i in cd8_idx]
     cd4_y = [int(tc_valid[i].value or 0) for i in cd4_idx]
-    cd8_auc = float(roc_auc_score(cd8_y, tc_track_sc[cd8_idx])) if len(set(cd8_y)) >= 2 else 0.0
-    cd4_auc = float(roc_auc_score(cd4_y, tc_track_sc[cd4_idx])) if len(set(cd4_y)) >= 2 else 0.0
+    cd8_auc = float(roc_auc_score(cd8_y, tc_track_sc[cd8_idx])) if len(set(cd8_y)) >= 2 else None
+    cd4_auc = float(roc_auc_score(cd4_y, tc_track_sc[cd4_idx])) if len(set(cd4_y)) >= 2 else None
 
     def _tc_fam(key: str) -> float | None:
         ent = iso_tc.get(key)
@@ -688,27 +710,8 @@ def evaluate_v6_suites(
             return None
         return round(float(ent["track_auroc"]), 4)
 
-    cd8_fam_aucs = [
-        v
-        for k in (
-            "I__pmhc_multimer",
-            "I__soluble_factor_release",
-            "I__activation_or_proliferation",
-            "I__cytotoxicity",
-        )
-        if (v := _tc_fam(k)) is not None
-    ]
-    cd4_fam_aucs = [
-        v
-        for k in (
-            "II__pmhc_multimer",
-            "II__soluble_factor_release",
-            "II__activation_or_proliferation",
-        )
-        if (v := _tc_fam(k)) is not None
-    ]
-    cd8_macro_auc = round(float(np.mean(cd8_fam_aucs)), 4) if cd8_fam_aucs else round(cd8_auc, 4)
-    cd4_macro_auc = round(float(np.mean(cd4_fam_aucs)), 4) if cd4_fam_aucs else round(cd4_auc, 4)
+    cd8_macro_auc = tcell_family_macro_auc(iso_tc, "I")
+    cd4_macro_auc = tcell_family_macro_auc(iso_tc, "II")
 
     # 5. GrooveGeometry audit (V6 GrooveGeometryModule OR V8 poly_grid_geom_attn)
     gg_audit: dict[str, dict[str, float]] = {}
@@ -785,17 +788,288 @@ def evaluate_v6_suites(
         else {}
     )
     mech_audit: dict[str, Any] = {}
-    if hasattr(model, "forward_batch"):
+    paired_tcr_probe: dict[str, Any] = {}
+    q1_enzyme_probe: dict[str, Any] = {}
+    general_io_probe: dict[str, Any] = {}
+    if hasattr(model, "forward_batch") and hasattr(model, "training"):
         c1_al = next(iter(ppv_suite["class_I_alleles"]), None)
         c2_al = next(iter(ppv_suite["class_II_alleles"]), None)
         if c1_al and c2_al:
+            m_c1 = _mhc_from_cat("I", c1_al)
+            m_c2 = _mhc_from_cat("II", c2_al)
             mech_audit = run_v6_mechanistic_audit(
                 model,
-                mhc_cls1=_mhc_from_cat("I", c1_al),
-                mhc_cls2=_mhc_from_cat("II", c2_al),
+                mhc_cls1=m_c1,
+                mhc_cls2=m_c2,
                 aff_val=aff_valid,
                 chunk_size=chunk_size,
             )
+            # 7. General I/O Health, Q1 Protease Specificity, & Paired-TCR CDR3 Probes (V8.7)
+            if hasattr(model, "predict_panel"):
+                from presto.data.modular import Context, ContextAssertion
+
+                with torch.no_grad():
+                    # 7a. Q1 Protease Specificity (trypsin K/R vs L, chymo F/L vs K/R)
+                    enz_probe_rows = [
+                        Observation(
+                            observation_id=f"ez_{idx}",
+                            source="val_probe",
+                            endpoint="digest_observation",
+                            peptide=pep,
+                            context=Context(source_n="AAAA", source_c="AAAA", enzyme=ez),
+                            value=0.0,
+                        )
+                        for idx, (pep, ez) in enumerate(
+                            [
+                                ("GILGFVFTK", "trypsin"),
+                                ("GILGFVFTR", "trypsin"),
+                                ("GILGFVFTL", "trypsin"),
+                                ("GILGFVFTL", "chymotrypsin"),
+                                ("GILGFVFTF", "chymotrypsin"),
+                                ("GILGFVFTK", "chymotrypsin"),
+                                ("GILGFVFTK", "lysc"),
+                                ("GILGFVFTR", "lysc"),
+                                ("GILGFVFTE", "gluc"),
+                                ("GILGFVFTK", "gluc"),
+                            ]
+                        )
+                    ]
+                    ep_out = model.predict_panel(enz_probe_rows)
+                    ec = [float(p["processing"]["cleavage"][0].item()) for p in ep_out]
+                    q1_enzyme_probe = {
+                        "trypsin_KR_minus_L": round(0.5 * (ec[0] + ec[1]) - ec[2], 4),
+                        "chymo_FL_minus_K": round(0.5 * (ec[3] + ec[4]) - ec[5], 4),
+                        "lysc_K_minus_R": round(ec[6] - ec[7], 4),
+                        "gluc_E_minus_K": round(ec[8] - ec[9], 4),
+                    }
+
+                    # 7b. General I/O sanity (C2 delta_load, tx:HLA-DM, exog, same_chain)
+                    m_c1_sc_f = replace(m_c1, grooves_on_same_chain=False)
+                    io_rows = [
+                        Observation(
+                            observation_id="io_c1_wt",
+                            source="val_probe",
+                            endpoint="elution_observation",
+                            peptide="GILGFVFTL",
+                            mhc=(m_c1,),
+                            context=Context(coreceptor="CD8"),
+                            value=0.0,
+                        ),
+                        Observation(
+                            observation_id="io_c1_exog",
+                            source="val_probe",
+                            endpoint="elution_observation",
+                            peptide="GILGFVFTL",
+                            mhc=(m_c1,),
+                            context=Context(coreceptor="CD8", delivery="peptide"),
+                            value=0.0,
+                        ),
+                        Observation(
+                            observation_id="io_c1_scF",
+                            source="val_probe",
+                            endpoint="elution_observation",
+                            peptide="GILGFVFTL",
+                            mhc=(m_c1_sc_f,),
+                            context=Context(coreceptor="CD8"),
+                            value=0.0,
+                        ),
+                        Observation(
+                            observation_id="io_c2_ha",
+                            source="val_probe",
+                            endpoint="elution_observation",
+                            peptide="PKYVKQNTLKLAT",
+                            mhc=(m_c2,),
+                            context=Context(coreceptor="CD4"),
+                            value=0.0,
+                        ),
+                        Observation(
+                            observation_id="io_c2_polyD",
+                            source="val_probe",
+                            endpoint="elution_observation",
+                            peptide="DDDDDDDDDDDDD",
+                            mhc=(m_c2,),
+                            context=Context(coreceptor="CD4"),
+                            value=0.0,
+                        ),
+                        Observation(
+                            observation_id="io_c2_txdm",
+                            source="val_probe",
+                            endpoint="elution_observation",
+                            peptide="PKYVKQNTLKLAT",
+                            mhc=(m_c2,),
+                            context=Context(
+                                coreceptor="CD4",
+                                interventions={"transfection:HLA-DM": ContextAssertion("present")},
+                            ),
+                            value=0.0,
+                        ),
+                    ]
+                    io_out = model.predict_panel(io_rows)
+                    general_io_probe = {
+                        "c2_ha_minus_polyD_pres": round(
+                            float(io_out[3]["presentation"]["surface_presentation"][0].item())
+                            - float(io_out[4]["presentation"]["surface_presentation"][0].item()),
+                            4,
+                        ),
+                        "c2_ha_minus_polyD_phys": round(
+                            float(
+                                io_out[3]["presentation"]["surface_presentation_physics"][0].item()
+                            )
+                            - float(
+                                io_out[4]["presentation"]["surface_presentation_physics"][0].item()
+                            ),
+                            4,
+                        ),
+                        "tx_hladm_dpres": round(
+                            float(io_out[5]["presentation"]["surface_presentation"][0].item())
+                            - float(io_out[3]["presentation"]["surface_presentation"][0].item()),
+                            4,
+                        ),
+                        "exog_pep_dpres": round(
+                            float(io_out[1]["presentation"]["surface_presentation"][0].item())
+                            - float(io_out[0]["presentation"]["surface_presentation"][0].item()),
+                            4,
+                        ),
+                        "same_chain_delta_kd": round(
+                            abs(
+                                float(io_out[2]["binding"]["canonical_kd"][0].item())
+                                - float(io_out[0]["binding"]["canonical_kd"][0].item())
+                            ),
+                            4,
+                        ),
+                    }
+
+                    # 7c. Paired-TCR CDR3 sensitivity + held-out TCR shuffle AUROC
+                    _ta1 = (
+                        "AQSVTQLDSHVSVSEGTPVLLRCNYSSSYSPSLFWYVQHPNKGLQLLLKYTSAATLVKGINGF"
+                        "EAEFKKSETSFHLTKPSAHMSDAAEYFCAVSGAGSYQLTFGKGTKLSVIP"
+                    )
+                    _tb1 = (
+                        "GVTQTPKFQVLKTGQSMTLQCAQDMNHEYMSWYRQDPGMGLRLIHYSVGAGITDQGEVPNGYN"
+                        "VSRSTTEDFPLRLLSAAPSQTSVYFCASSIRSSYEQYFGPGTRLTVT"
+                    )
+                    _tb1_mut = _tb1.replace("CASSIRSSYEQYF", "CASSGGGGGGGGF")
+                    _ta2 = (
+                        "KQEVTQIPAALSVPEGENLVLNCSFTDSAIYNLQWFRQDPGKGLTSLLLIQSSQREQTSGRLN"
+                        "ASLDKSSGRSTLYIAASQPGDSATYLCAVRPTSGGSYIPTFGRGTSLIVHP"
+                    )
+                    _tb2 = (
+                        "NAGVTQTPKFQVLKTGQSMTLQCAQDMNHNSMYWYRQDPGMGLRLIYYSASEGTTDKGEVPNG"
+                        "YNVSRLNKREFSLRLESAAPSQTSVYFCASSEVGLAGGYNEQFFGPGTRLTVL"
+                    )
+                    tcr_p_rows = [
+                        Observation(
+                            observation_id="tp_wt",
+                            source="val_probe",
+                            endpoint="tcr_binding",
+                            peptide="GILGFVFTL",
+                            mhc=(m_c1,),
+                            context=Context(coreceptor="CD8"),
+                            tcr_a=_ta1,
+                            tcr_b=_tb1,
+                            value=0.0,
+                        ),
+                        Observation(
+                            observation_id="tp_mutcdr3",
+                            source="val_probe",
+                            endpoint="tcr_binding",
+                            peptide="GILGFVFTL",
+                            mhc=(m_c1,),
+                            context=Context(coreceptor="CD8"),
+                            tcr_a=_ta1,
+                            tcr_b=_tb1_mut,
+                            value=0.0,
+                        ),
+                        Observation(
+                            observation_id="tp_unrel",
+                            source="val_probe",
+                            endpoint="tcr_binding",
+                            peptide="GILGFVFTL",
+                            mhc=(m_c1,),
+                            context=Context(coreceptor="CD8"),
+                            tcr_a=_ta2,
+                            tcr_b=_tb2,
+                            value=0.0,
+                        ),
+                    ]
+                    tp_out = model.predict_panel(tcr_p_rows)
+                    paired_tcr_probe = {
+                        "cdr3_mut_delta_bind": round(
+                            abs(
+                                float(tp_out[0]["receptors"]["pmhc_tcr_binding"][0].item())
+                                - float(tp_out[1]["receptors"]["pmhc_tcr_binding"][0].item())
+                            ),
+                            4,
+                        ),
+                        "unrel_tcr_delta_bind": round(
+                            abs(
+                                float(tp_out[0]["receptors"]["pmhc_tcr_binding"][0].item())
+                                - float(tp_out[2]["receptors"]["pmhc_tcr_binding"][0].item())
+                            ),
+                            4,
+                        ),
+                        "cdr3_mut_delta_resp": round(
+                            abs(
+                                float(tp_out[0]["receptors"]["pmhc_tcr_response"][0].item())
+                                - float(tp_out[1]["receptors"]["pmhc_tcr_response"][0].item())
+                            ),
+                            4,
+                        ),
+                    }
+                    # Held-out paired-TCR shuffle AUROC on real paired VAL positives (if >= 4 exist)
+                    val_paired_pos = [
+                        r
+                        for r in tc_val
+                        if r.mhc
+                        and (r.tcr_a or r.tcr_b)
+                        and r.value is not None
+                        and float(r.value) > 0.5
+                    ]
+                    uniq_p_tcr: list[Observation] = []
+                    seen_pt: set[tuple[str, str, str]] = set()
+                    for r in val_paired_pos:
+                        pk = (r.peptide, r.tcr_a or "", r.tcr_b or "")
+                        if pk not in seen_pt:
+                            seen_pt.add(pk)
+                            uniq_p_tcr.append(r)
+                        if len(uniq_p_tcr) >= 64:
+                            break
+                    if len(uniq_p_tcr) >= 4:
+                        eval_tcr_rows: list[Observation] = []
+                        eval_tcr_y: list[float] = []
+                        n_pt = len(uniq_p_tcr)
+                        for idx_p, r_p in enumerate(uniq_p_tcr):
+                            eval_tcr_rows.append(replace(r_p, endpoint="tcr_binding"))
+                            eval_tcr_y.append(1.0)
+                            # Deterministic cyclic mismatched TCR (different peptide!)
+                            r_neg = uniq_p_tcr[(idx_p + 1) % n_pt]
+                            for off in range(1, n_pt):
+                                cand_n = uniq_p_tcr[(idx_p + off) % n_pt]
+                                if cand_n.peptide != r_p.peptide and (
+                                    cand_n.tcr_a != r_p.tcr_a or cand_n.tcr_b != r_p.tcr_b
+                                ):
+                                    r_neg = cand_n
+                                    break
+                            eval_tcr_rows.append(
+                                replace(
+                                    r_p,
+                                    observation_id=f"{r_p.observation_id}:shuf",
+                                    endpoint="tcr_binding",
+                                    tcr_a=r_neg.tcr_a,
+                                    tcr_b=r_neg.tcr_b,
+                                )
+                            )
+                            eval_tcr_y.append(0.0)
+                        tcr_scores: list[float] = []
+                        for s0 in range(0, len(eval_tcr_rows), chunk_size):
+                            bo = model.forward_batch(
+                                eval_tcr_rows[s0 : s0 + chunk_size], compute_receptors=False
+                            )
+                            tcr_scores.extend(bo["primary_mu"].detach().float().cpu().tolist())
+                        paired_tcr_probe["val_paired_n"] = n_pt
+                        paired_tcr_probe["val_tcr_shuffle_auroc"] = round(
+                            float(roc_auc_score(eval_tcr_y, tcr_scores)), 4
+                        )
 
     rec = {
         "step": step_num,
@@ -809,13 +1083,13 @@ def evaluate_v6_suites(
         "hl_rho": round(hl_sp, 4),
         "hl_clean74_rho": hl_clean_rho,
         "hl_clean74_pr": hl_clean_pr,
-        "cd8_auc": round(cd8_auc, 4),
+        "cd8_auc": round(cd8_auc, 4) if cd8_auc is not None else None,
         "cd8_macro_auc": cd8_macro_auc,
         "cd8_multimer_auc": _tc_fam("I__pmhc_multimer"),
         "cd8_soluble_auc": _tc_fam("I__soluble_factor_release"),
         "cd8_act_auc": _tc_fam("I__activation_or_proliferation"),
         "cd8_cyto_auc": _tc_fam("I__cytotoxicity"),
-        "cd4_auc": round(cd4_auc, 4),
+        "cd4_auc": round(cd4_auc, 4) if cd4_auc is not None else None,
         "cd4_macro_auc": cd4_macro_auc,
         "cd4_multimer_auc": _tc_fam("II__pmhc_multimer"),
         "cd4_soluble_auc": _tc_fam("II__soluble_factor_release"),
@@ -823,6 +1097,7 @@ def evaluate_v6_suites(
         **{k: round(v, 4) for k, v in ppv_res.items()},
         **ppv_per_allele,
         "ppv_eval_counts": ppv_counts,
+        "ppv_mhc_sha256": digest,
         "isolated_binding": iso_bind,
         "isolated_half_life": iso_hl,
         "isolated_tcell": iso_tc,
@@ -830,6 +1105,9 @@ def evaluate_v6_suites(
         "cross_species_val": xsp_val,
         "groove_geometry": gg_audit,
         "mechanistic_audit": mech_audit,
+        "paired_tcr_probe": paired_tcr_probe,
+        "q1_enzyme_probe": q1_enzyme_probe,
+        "general_io_probe": general_io_probe,
     }
     rec["release_gates"] = summarize_release_gates(
         rec, val_history=val_history, corpus_manifest=corpus_manifest
@@ -841,11 +1119,25 @@ def evaluate_v6_suites(
         f"II={rec['ppv_1to99_II_pres']:.4f} "
         f"(Phys={rec['ppv_1to99_II_physics']:.4f} MS={rec['ppv_1to99_II_ms']:.4f}) | "
         f"IC50 I={rec['ic50_i']:.4f} II={rec['ic50_ii']:.4f} | "
-        f"HL74={rec['hl_clean74_rho']:.4f} | "
-        f"CD8={rec['cd8_macro_auc']:.4f} (pool={rec['cd8_auc']:.4f} MM={rec['cd8_multimer_auc']}) "
-        f"CD4={rec['cd4_macro_auc']:.4f} (MM={rec['cd4_multimer_auc']})",
+        f"HL74={rec['hl_clean74_rho']} | "
+        f"CD8={rec['cd8_macro_auc']} (pool={rec['cd8_auc']} MM={rec['cd8_multimer_auc']}) "
+        f"CD4={rec['cd4_macro_auc']} (pool={rec['cd4_auc']} MM={rec['cd4_multimer_auc']})",
         flush=True,
     )
+    if general_io_probe or q1_enzyme_probe or paired_tcr_probe:
+        print(
+            f"[v6-io]  step={step_num:4d} | "
+            f"C2_HA-polyD(pres={general_io_probe.get('c2_ha_minus_polyD_pres')}, "
+            f"phys={general_io_probe.get('c2_ha_minus_polyD_phys')}) "
+            f"txDM={general_io_probe.get('tx_hladm_dpres')} "
+            f"exog={general_io_probe.get('exog_pep_dpres')} "
+            f"sameChain={general_io_probe.get('same_chain_delta_kd')} | "
+            f"Tryp={q1_enzyme_probe.get('trypsin_KR_minus_L')} "
+            f"Chym={q1_enzyme_probe.get('chymo_FL_minus_K')} | "
+            f"TCR_CDR3={paired_tcr_probe.get('cdr3_mut_delta_bind')} "
+            f"TCR_shufAUC={paired_tcr_probe.get('val_tcr_shuffle_auroc')}",
+            flush=True,
+        )
     return rec
 
 
@@ -1014,6 +1306,15 @@ def run_presto_v6(
     stage_anchor_weight: float = 0.0,
     distinct_binding_assay_heads: bool = False,
     use_core_groove_contact: bool = False,
+    use_dense_shift_scan: bool = False,
+    groove_conditioned_contact: bool = False,
+    pres_wt_delta_bound: float = 0.0,
+    pres_residual_l2_weight: float = 0.0,
+    enzyme_contrast_weight: float = 0.0,
+    k_hard_cls2_max: int = -1,
+    class2_parent_length_fraction: float = 0.0,
+    monoallelic_cls2_warmup_frac: float = 0.0,
+    tcr_paired_batch_size: int = 16,
     init_structural_priors: bool = False,
     unified_corpus_dir: str = "",
     corpus_vol_dir: str = "",
@@ -1028,6 +1329,7 @@ def run_presto_v6(
 
     from presto.data.curate_tcell_context import curate_tcell_observation
     from presto.data.ectodomain import ensure_4domain_mhc
+    from presto.data.tcell_context_mapping import enrich_tcell_observation_context
     from presto.data.modular import MHCInput, Observation
     from presto.data.modular_sources import (
         PARQUET_MHC_CATALOG_KEY,
@@ -1167,6 +1469,22 @@ def run_presto_v6(
         extra_id_cfg["distinct_bind_heads"] = True
     if bool(use_core_groove_contact):
         extra_id_cfg["core_groove_contact"] = True
+    if bool(use_dense_shift_scan):
+        extra_id_cfg["dense_shift_scan"] = True
+    if bool(groove_conditioned_contact):
+        extra_id_cfg["groove_cond_contact"] = True
+    if float(pres_wt_delta_bound) > 0.0:
+        extra_id_cfg["pres_wt_bound"] = float(pres_wt_delta_bound)
+    if float(pres_residual_l2_weight) > 0.0:
+        extra_id_cfg["pres_res_l2"] = float(pres_residual_l2_weight)
+    if float(enzyme_contrast_weight) > 0.0:
+        extra_id_cfg["enz_contrast_w"] = float(enzyme_contrast_weight)
+    if int(k_hard_cls2_max) >= 0:
+        extra_id_cfg["k_hard_cls2_max"] = int(k_hard_cls2_max)
+    if float(class2_parent_length_fraction) > 0.0:
+        extra_id_cfg["cls2_plf"] = float(class2_parent_length_fraction)
+    if float(monoallelic_cls2_warmup_frac) > 0.0:
+        extra_id_cfg["mono_cls2_wf"] = float(monoallelic_cls2_warmup_frac)
     if bool(init_structural_priors):
         extra_id_cfg["init_struct_priors"] = True
     shard_dirs = resolve_training_shard_dirs(
@@ -1327,7 +1645,8 @@ def run_presto_v6(
     with gzip.open(paths["ppv_suite"], "rt", encoding="utf-8") as fh:
         ppv_suite = json.load(fh)
     part_b_check = validate_part_b_suite(ppv_suite, allele_cat, include_999=True)
-    print(f"[v6] Verified Part B suite: {part_b_check}", flush=True)
+    _, ppv_mhc_sha256 = resolve_part_b_inputs(ppv_suite, allele_cat)
+    print(f"[v6] Verified Part B suite: {part_b_check} MHC sha256={ppv_mhc_sha256}", flush=True)
 
     # Load stratified training pools with explicit loaded/skipped/stalk-coverage telemetry (#213)
     # Enrich unique MHC entries ONCE per shard with 4-domain stalks + species metadata.
@@ -1406,7 +1725,11 @@ def run_presto_v6(
                     continue
                 if mhc_cat is None and obs.mhc:
                     obs = replace(obs, mhc=tuple(_enrich_mhc_4d(m) for m in obs.mhc))
-                final_obs = curate_tcell_observation(obs) if curate_tc else obs
+                final_obs = (
+                    enrich_tcell_observation_context(curate_tcell_observation(obs))
+                    if curate_tc
+                    else obs
+                )
                 rows.append(final_obs)
                 ep_counts[final_obs.endpoint] += 1
                 if final_obs.mhc:
@@ -1538,6 +1861,24 @@ def run_presto_v6(
                 out.append(b[rng.randrange(len(b))])
         return out[:n_req]
 
+    def _sample_sqrt_stratified(buckets: list[list[Observation]], n_req: int) -> list[Observation]:
+        """Temperature-smoothed (sqrt-count) sampling (prevents 1-row bucket takeover)."""
+        if not buckets or n_req <= 0:
+            return []
+        weights = [math.sqrt(float(len(b))) for b in buckets]
+        chosen_bi = rng.choices(range(len(buckets)), weights=weights, k=n_req)
+        counts: dict[int, int] = {}
+        for bi in chosen_bi:
+            counts[bi] = counts.get(bi, 0) + 1
+        out: list[Observation] = []
+        for bi, k in counts.items():
+            b = buckets[bi]
+            if k <= len(b):
+                out.extend(rng.sample(b, k))
+            else:
+                out.extend(rng.choices(b, k=k))
+        return out
+
     stab_buckets = _group_buckets(
         stab_rows,
         lambda r: (
@@ -1593,6 +1934,15 @@ def run_presto_v6(
     w10_qabund_buckets: list[list[Observation]] = []
     w10_qabund_val: list[Observation] = []
 
+    def _hydrate_nk_coreceptor(obs: Observation) -> Observation:
+        if obs.endpoint.startswith("pmhc_quantity:nk_") and (
+            not obs.context.coreceptor or obs.context.coreceptor == "unknown"
+        ):
+            rec_alias = obs.endpoint.split("pmhc_quantity:nk_", 1)[1].strip()
+            if rec_alias:
+                return replace(obs, context=replace(obs.context, coreceptor=rec_alias))
+        return obs
+
     def _split_obs_parquet(
         key: str, max_tr: int | None = None, max_val: int | None = None
     ) -> tuple[list[Observation], list[Observation]]:
@@ -1614,38 +1964,25 @@ def run_presto_v6(
                 obs = Observation.from_dict(_inflate_parquet_row(_loads_json(raw_j), mhc_w))
                 if len(obs.peptide) < 5:
                     continue
+                if obs.mhc:
+                    obs = replace(obs, mhc=tuple(_enrich_mhc_4d(m) for m in obs.mhc))
+                obs = _hydrate_nk_coreceptor(obs)
                 if obs.split == "train":
                     seen_tr += 1
                     if max_tr is None or len(tr_r) < max_tr:
-                        tr_r.append(
-                            replace(obs, mhc=tuple(_enrich_mhc_4d(m) for m in obs.mhc))
-                            if obs.mhc
-                            else obs
-                        )
+                        tr_r.append(obs)
                     else:
                         j_r = rng.randrange(seen_tr)
                         if j_r < max_tr:
-                            tr_r[j_r] = (
-                                replace(obs, mhc=tuple(_enrich_mhc_4d(m) for m in obs.mhc))
-                                if obs.mhc
-                                else obs
-                            )
+                            tr_r[j_r] = obs
                 elif obs.split == "validation":
                     seen_va += 1
                     if max_val is None or len(va_r) < max_val:
-                        va_r.append(
-                            replace(obs, mhc=tuple(_enrich_mhc_4d(m) for m in obs.mhc))
-                            if obs.mhc
-                            else obs
-                        )
+                        va_r.append(obs)
                     else:
                         j_v = rng.randrange(seen_va)
                         if j_v < max_val:
-                            va_r[j_v] = (
-                                replace(obs, mhc=tuple(_enrich_mhc_4d(m) for m in obs.mhc))
-                                if obs.mhc
-                                else obs
-                            )
+                            va_r[j_v] = obs
         gc.collect()
         import pyarrow as pa
 
@@ -1749,6 +2086,10 @@ def run_presto_v6(
 
     elut_ii_short = [r for r in elut_ii if 11 <= len(r.peptide) <= 14]
     elut_ii_long = [r for r in elut_ii if len(r.peptide) >= 15]
+    elut_ii_mono = [r for r in elut_ii if len(r.mhc) == 1]
+    elut_ii_mono_short = [r for r in elut_ii_mono if 11 <= len(r.peptide) <= 14]
+    elut_ii_mono_long = [r for r in elut_ii_mono if len(r.peptide) >= 15]
+    bulk_buckets = _group_buckets(bulk_rows, lambda r: str(r.context.enzyme or "none").lower())
     crystal_rows: list[Observation] = []
     if use_crystal_registers:
         crys_rel = (
@@ -1805,6 +2146,7 @@ def run_presto_v6(
 
     corpus_manifest = {
         "run_id": run_id,
+        "ppv_mhc_sha256": ppv_mhc_sha256,
         "corpus_mode": CORPUS_MODE,
         "exact_microbatch_parity": True,
         "stability_quarantine_enabled": True,
@@ -1846,10 +2188,12 @@ def run_presto_v6(
         k_same_protein=2,
         unified_lengths=tuple(range(5, 41)),
         unified_parent_length_fraction=float(parent_length_fraction),
+        class2_parent_length_fraction=float(class2_parent_length_fraction),
         hard_pool_size=int(hard_pool_size),
         k_hard=0,
         k_uniform_final=4 if protected_core_famo else 6,
         k_hard_final=int(k_hard_final),
+        k_hard_cls2_max=(int(k_hard_cls2_max) if int(k_hard_cls2_max) >= 0 else None),
         curriculum_start_frac=0.20,
         hard_negative_weight=0.80 if protected_core_famo else 0.75,
         decoy_loss_weight=0.85,
@@ -1902,7 +2246,10 @@ def run_presto_v6(
 
     aff_val = read_observations_parquet(paths["aff_val"])
     hl_val = read_observations_parquet(paths["hl_val"])
-    tc_val = [curate_tcell_observation(r) for r in read_observations_parquet(paths["tc_val"])]
+    tc_val = [
+        enrich_tcell_observation_context(curate_tcell_observation(r))
+        for r in read_observations_parquet(paths["tc_val"])
+    ]
 
     model: Any
     model_cfg: PrestoV6Config | PrestoV8Config
@@ -1920,6 +2267,9 @@ def run_presto_v6(
             detach_q5_upstream=bool(detach_q5_upstream),
             distinct_binding_assay_heads=bool(distinct_binding_assay_heads),
             use_core_groove_contact=bool(use_core_groove_contact),
+            use_dense_shift_scan=bool(use_dense_shift_scan),
+            groove_conditioned_contact=bool(groove_conditioned_contact),
+            pres_wt_delta_bound=float(pres_wt_delta_bound),
         )
         model = PrestoV8(model_cfg).to(device)
         opt = torch.optim.AdamW(
@@ -2320,7 +2670,7 @@ def run_presto_v6(
                 + rng.sample(aff_qual_i, min(n_al1, len(aff_qual_i)))
                 + rng.sample(aff_quant_ii, min(n_aq2, len(aff_quant_ii)))
                 + rng.sample(aff_qual_ii, min(n_al2, len(aff_qual_ii)))
-                + _sample_stratified(stab_buckets, n_st2)
+                + _sample_sqrt_stratified(stab_buckets, n_st2)
                 + (_sample_stratified(q1_buckets, n_pr2) if n_pr2 > 0 else [])
                 + rng.sample(bulk_rows, min(n_bk2, len(bulk_rows)))
             )
@@ -2392,21 +2742,72 @@ def run_presto_v6(
                 - n_tc_ii
                 - n_proc,
             )
-            elut_ii_batch = (
-                sample_class2_curriculum(
-                    elut_ii_short,
-                    elut_ii_long,
-                    min(n_elut_ii, len(elut_ii)),
-                    rng,
-                    step=elut_step,
-                    warmup_steps=max(1, int(0.40 * elut_total)),
-                    start_short_frac=0.65,
-                )
-                if (use_class2_short_curriculum and elut_ii_short and elut_ii_long)
-                else rng.sample(elut_ii, min(n_elut_ii, len(elut_ii)))
+            n_e2_req = min(n_elut_ii, len(elut_ii))
+            use_mono_e2 = (
+                float(monoallelic_cls2_warmup_frac) > 0.0
+                and len(elut_ii_mono) >= max(32, n_e2_req)
+                and elut_step < int(float(monoallelic_cls2_warmup_frac) * elut_total)
             )
+            if use_mono_e2:
+                prog_m = float(elut_step) / float(
+                    max(1, int(float(monoallelic_cls2_warmup_frac) * elut_total))
+                )
+                mono_frac = 0.80 - 0.30 * prog_m  # 80% -> 50% mono-allelic over warmup
+                n_mono = min(len(elut_ii_mono), max(1, int(round(n_e2_req * mono_frac))))
+                n_rest = max(0, n_e2_req - n_mono)
+                e2_mono_part = (
+                    sample_class2_curriculum(
+                        elut_ii_mono_short,
+                        elut_ii_mono_long,
+                        n_mono,
+                        rng,
+                        step=elut_step,
+                        warmup_steps=max(1, int(0.40 * elut_total)),
+                        start_short_frac=0.65,
+                    )
+                    if (use_class2_short_curriculum and elut_ii_mono_short and elut_ii_mono_long)
+                    else rng.sample(elut_ii_mono, n_mono)
+                )
+                e2_rest_part = (
+                    sample_class2_curriculum(
+                        elut_ii_short,
+                        elut_ii_long,
+                        n_rest,
+                        rng,
+                        step=elut_step,
+                        warmup_steps=max(1, int(0.40 * elut_total)),
+                        start_short_frac=0.65,
+                    )
+                    if (
+                        n_rest > 0
+                        and use_class2_short_curriculum
+                        and elut_ii_short
+                        and elut_ii_long
+                    )
+                    else (rng.sample(elut_ii, n_rest) if n_rest > 0 else [])
+                )
+                elut_ii_batch = e2_mono_part + e2_rest_part
+            else:
+                elut_ii_batch = (
+                    sample_class2_curriculum(
+                        elut_ii_short,
+                        elut_ii_long,
+                        n_e2_req,
+                        rng,
+                        step=elut_step,
+                        warmup_steps=max(1, int(0.40 * elut_total)),
+                        start_short_frac=0.65,
+                    )
+                    if (use_class2_short_curriculum and elut_ii_short and elut_ii_long)
+                    else rng.sample(elut_ii, n_e2_req)
+                )
             tc_i_src = tc_i_buckets if stg["enable_tcr"] else tc_i_pop_buckets
             tc_ii_src = tc_ii_buckets if stg["enable_tcr"] else tc_ii_pop_buckets
+            bulk_batch = (
+                _sample_stratified(bulk_buckets, max(16, n_bulk))
+                if (float(enzyme_contrast_weight) > 0.0 and bulk_buckets)
+                else rng.sample(bulk_rows, min(n_bulk, len(bulk_rows)))
+            )
             raw_batch = (
                 rng.sample(elut_i, min(n_elut_i, len(elut_i)))
                 + elut_ii_batch
@@ -2414,14 +2815,15 @@ def run_presto_v6(
                 + rng.sample(aff_qual_i, min(n_aff_li, len(aff_qual_i)))
                 + rng.sample(aff_quant_ii, min(n_aff_qii, len(aff_quant_ii)))
                 + rng.sample(aff_qual_ii, min(n_aff_lii, len(aff_qual_ii)))
-                + _sample_stratified(stab_buckets, n_stab)
+                + _sample_sqrt_stratified(stab_buckets, n_stab)
                 + (_sample_stratified(tc_i_src, n_tc_i) if n_tc_i > 0 else [])
                 + (_sample_stratified(tc_ii_src, n_tc_ii) if n_tc_ii > 0 else [])
                 + (_sample_stratified(q1_buckets, n_proc) if n_proc > 0 else [])
-                + rng.sample(bulk_rows, min(n_bulk, len(bulk_rows)))
+                + bulk_batch
             )
             if stg["enable_tcr"] and tc_paired_rows:
-                raw_batch.extend(rng.sample(tc_paired_rows, min(16, len(tc_paired_rows))))
+                n_tp = max(1, int(tcr_paired_batch_size))
+                raw_batch.extend(rng.sample(tc_paired_rows, min(n_tp, len(tc_paired_rows))))
             if use_wave10_shards:
                 if w10_yeast_buckets:
                     n_yeast = 48 if protected_core_famo else (80 if is_v8 else 48)
@@ -2511,6 +2913,8 @@ def run_presto_v6(
                         docking_loss_weight=0.25,
                         tcell_rank_weight=0.15,
                         core_align_weight=float(core_align_weight),
+                        pres_residual_l2_weight=float(pres_residual_l2_weight),
+                        enzyme_contrast_weight=float(enzyme_contrast_weight),
                         apc_contrast_rows=apc_batch,
                         apc_contrast_weight=0.30,
                         allele_swap_groups=as_groups,
@@ -2920,6 +3324,15 @@ def main(
     stage_anchor_weight: float = 0.0,
     distinct_binding_assay_heads: bool = False,
     use_core_groove_contact: bool = False,
+    use_dense_shift_scan: bool = False,
+    groove_conditioned_contact: bool = False,
+    pres_wt_delta_bound: float = 0.0,
+    pres_residual_l2_weight: float = 0.0,
+    enzyme_contrast_weight: float = 0.0,
+    k_hard_cls2_max: int = -1,
+    class2_parent_length_fraction: float = 0.0,
+    monoallelic_cls2_warmup_frac: float = 0.0,
+    tcr_paired_batch_size: int = 16,
     init_structural_priors: bool = False,
     unified_corpus_dir: str = "",
     corpus_vol_dir: str = "",
@@ -2976,6 +3389,15 @@ def main(
         stage_anchor_weight=stage_anchor_weight,
         distinct_binding_assay_heads=distinct_binding_assay_heads,
         use_core_groove_contact=use_core_groove_contact,
+        use_dense_shift_scan=use_dense_shift_scan,
+        groove_conditioned_contact=groove_conditioned_contact,
+        pres_wt_delta_bound=pres_wt_delta_bound,
+        pres_residual_l2_weight=pres_residual_l2_weight,
+        enzyme_contrast_weight=enzyme_contrast_weight,
+        k_hard_cls2_max=k_hard_cls2_max,
+        class2_parent_length_fraction=class2_parent_length_fraction,
+        monoallelic_cls2_warmup_frac=monoallelic_cls2_warmup_frac,
+        tcr_paired_batch_size=tcr_paired_batch_size,
         init_structural_priors=init_structural_priors,
         unified_corpus_dir=unified_corpus_dir,
         corpus_vol_dir=corpus_vol_dir,

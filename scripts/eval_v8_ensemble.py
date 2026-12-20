@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Evaluate a 1-to-5 seed ``PrestoV8`` ensemble across all canonical validation suites.
 
-Loads every checkpoint with ``strict=True`` (Codex #214) and reports every metric in
-``% of Best External Specialist SoTA`` plus all 4 Codex Release Gates and Groove Geometry.
+Loads checkpoints with ``strict=True`` (Codex #214) and reports raw scores, selected reference
+percentages where available, all four Codex release gates and groove geometry.
 Canonical TEST remains strictly sealed (``test_accessed = False``).
 """
 
@@ -81,12 +81,14 @@ def main() -> None:
     res["sota_scoreboard"] = compute_sota_scoreboard(res)
     res["biological_causality"] = compute_biological_causality_scorecard(res)
     res["sota_pct"] = res["sota_scoreboard"]["metrics"]
-    print(f"\n=== Presto V8 Ensemble ({len(models)} strict members) — % of Best External SoTA ===")
+    print(f"\n=== Presto V8 Ensemble ({len(models)} strict members) — selected references ===")
     for k, info in res["sota_pct"].items():
         if info.get("pct_of_sota") is not None:
             print(
                 f"  {k:22s}: {info['raw']:.4f} ({info['pct_of_sota']:5.1f}% of {info['ref_tool']})"
             )
+        else:
+            print(f"  {k:22s}: {info['raw']:.4f} (raw AUROC, no matched reference)")
     print(format_sota_summary_line(res["sota_scoreboard"], None, res["biological_causality"]))
     if args.out_json is not None:
         args.out_json.parent.mkdir(parents=True, exist_ok=True)

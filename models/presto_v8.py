@@ -42,6 +42,7 @@ from torch.nn import functional as F
 
 from ..data.assay_measurement import AXES as ASSAY_AXES
 from ..data.biology_sequences import (
+    parse_intervention_name_and_sign,
     resolve_cytokine_sequences,
     resolve_enzyme_sequences,
     resolve_gene_sequences,
@@ -447,6 +448,9 @@ class _GrooveParameterizedCoreAttention(nn.Module):
         n_candidates: int = 4,
         n_pfr_slots: int = 3,
         use_core_groove_contact: bool = False,
+        use_dense_shift_scan: bool = False,
+        groove_conditioned_contact: bool = False,
+        max_scan_shifts: int = 16,
         dropout: float = 0.1,
     ) -> None:
         super().__init__()
@@ -456,6 +460,9 @@ class _GrooveParameterizedCoreAttention(nn.Module):
         self.n_candidates = int(n_candidates)
         self.n_pfr_slots = int(n_pfr_slots)
         self.use_core_groove_contact = bool(use_core_groove_contact)
+        self.use_dense_shift_scan = bool(use_dense_shift_scan)
+        self.groove_conditioned_contact = bool(groove_conditioned_contact)
+        self.max_scan_shifts = max(4, int(max_scan_shifts))
         self.d_slot = max(24, self.d_model // 4)
         self.d_grid_geom = 8
 
@@ -498,28 +505,46 @@ class _GrooveParameterizedCoreAttention(nn.Module):
                 self.d_model, self.d_slot, bias=False
             )
             nn.init.normal_(self.core_groove_proj.weight, std=0.05)
+            if self.groove_conditioned_contact:
+                self.core_groove_gate_cond: nn.Linear | None = nn.Linear(
+                    2 * self.d_model, self.n_core_slots * self.n_grid
+                )
+                nn.init.zeros_(self.core_groove_gate_cond.weight)
+                nn.init.zeros_(self.core_groove_gate_cond.bias)
+            else:
+                self.core_groove_gate_cond = None
         else:
             self.core_groove_gate = None
             self.core_groove_proj = None
+            self.core_groove_gate_cond = None
 
-        # 2. Shift-equivariant global candidate window proposal (sequential soft-NMS)
-        self.center_score = nn.Linear(self.d_model, 1)
-        self.cand_center_mod = nn.Linear(self.d_model, self.n_candidates)
-        nn.init.normal_(self.cand_center_mod.weight, std=0.05)
-        nn.init.zeros_(self.cand_center_mod.bias)
-        self.cand_emb = nn.Embedding(self.n_candidates, 32)
-        nn.init.normal_(self.cand_emb.weight, std=0.2)
+        # 2. Candidate core window proposal:
+        #    - use_dense_shift_scan=True: evaluates ALL 1-residue contiguous starts in parallel
+        #      (exact Boltzmann partition function, zero center-averaging dead zone for Class II!)
+        #    - use_dense_shift_scan=False: legacy K=4 sequential soft-NMS center proposal
+        if not self.use_dense_shift_scan:
+            self.center_score: nn.Linear | None = nn.Linear(self.d_model, 1)
+            self.cand_center_mod: nn.Linear | None = nn.Linear(self.d_model, self.n_candidates)
+            nn.init.normal_(self.cand_center_mod.weight, std=0.05)
+            nn.init.zeros_(self.cand_center_mod.bias)
+            self.cand_emb: nn.Embedding | None = nn.Embedding(self.n_candidates, 32)
+            nn.init.normal_(self.cand_emb.weight, std=0.2)
 
-        # Per-candidate smooth geometry adjustment (dw, dpin_n, dpin_c)
-        win_out = nn.Linear(64, 3)
-        nn.init.zeros_(win_out.weight)
-        nn.init.zeros_(win_out.bias)
-        self.cand_win_mlp = nn.Sequential(
-            nn.LayerNorm(self.d_model + 2 * self.d_model + 32 + 6),
-            nn.Linear(self.d_model + 2 * self.d_model + 32 + 6, 64),
-            nn.GELU(),
-            win_out,
-        )
+            # Per-candidate smooth geometry adjustment (dw, dpin_n, dpin_c)
+            win_out = nn.Linear(64, 3)
+            nn.init.zeros_(win_out.weight)
+            nn.init.zeros_(win_out.bias)
+            self.cand_win_mlp: nn.Sequential | None = nn.Sequential(
+                nn.LayerNorm(self.d_model + 2 * self.d_model + 32 + 6),
+                nn.Linear(self.d_model + 2 * self.d_model + 32 + 6, 64),
+                nn.GELU(),
+                win_out,
+            )
+        else:
+            self.center_score = None
+            self.cand_center_mod = None
+            self.cand_emb = None
+            self.cand_win_mlp = None
 
         # 3. Ordered core, bulge-apex, and exact-zero-at-pinned N/C-PFR readouts
         self.core_slot_bottleneck = nn.Linear(self.d_model, self.d_slot)
@@ -565,7 +590,11 @@ class _GrooveParameterizedCoreAttention(nn.Module):
         kappa_c_raw = raw[:, 1]
         kappa_n = F.softplus(kappa_n_raw)
         kappa_c = F.softplus(kappa_c_raw)
-        w0 = 5.0 + 6.0 * torch.sigmoid(raw[:, 2])  # centered at 8.0 (9 residues), range (5, 11)
+        w0 = (
+            6.0 + 4.0 * torch.sigmoid(raw[:, 2])
+            if self.use_dense_shift_scan
+            else 5.0 + 6.0 * torch.sigmoid(raw[:, 2])
+        )  # centered at 8.0 (9 residues)
         gamma_short = F.softplus(raw[:, 3])
         gamma_long = F.softplus(raw[:, 4])
         bulge_center = 0.25 + 0.50 * torch.sigmoid(raw[:, 5])
@@ -609,9 +638,21 @@ class _GrooveParameterizedCoreAttention(nn.Module):
             .view(bs, 1, m_slots, self.d_slot)
         )
         if self.core_groove_gate is not None and self.core_groove_proj is not None:
-            cg_w = F.softmax(self.core_groove_gate.float(), dim=-1).to(dtype=dt)  # (M, 64)
-            g_slot = self.core_groove_proj(torch.einsum("mk,akd->amd", cg_w, g_grid))
-            slot_mod = slot_mod + 0.5 * torch.tanh(g_slot.index_select(0, pair_al_t).unsqueeze(1))
+            if self.core_groove_gate_cond is not None:
+                cg_logits = self.core_groove_gate.float().unsqueeze(0) + (
+                    self.core_groove_gate_cond(g_ctx_u)
+                    .float()
+                    .view(g_grid.size(0), m_slots, self.n_grid)
+                )
+                cg_w = F.softmax(cg_logits, dim=-1).to(dtype=dt)  # (U_al, M, 64)
+                g_slot = self.core_groove_proj(torch.einsum("amk,akd->amd", cg_w, g_grid))
+                slot_mod = slot_mod + torch.tanh(g_slot.index_select(0, pair_al_t).unsqueeze(1))
+            else:
+                cg_w = F.softmax(self.core_groove_gate.float(), dim=-1).to(dtype=dt)  # (M, 64)
+                g_slot = self.core_groove_proj(torch.einsum("mk,akd->amd", cg_w, g_grid))
+                slot_mod = slot_mod + 0.5 * torch.tanh(
+                    g_slot.index_select(0, pair_al_t).unsqueeze(1)
+                )
         al_emb = g_ctx_u.index_select(0, pair_al_t)  # (B, 2*d)
 
         kn_raw = g_u["kappa_n_raw"].index_select(0, pair_al_t)  # (B,)
@@ -624,50 +665,81 @@ class _GrooveParameterizedCoreAttention(nn.Module):
         b_ctr = g_u["bulge_center"].index_select(0, pair_al_t)
         b_flx = g_u["bulge_flex"].index_select(0, pair_al_t)
 
-        # Global shift-equivariant sequential soft-NMS proposal of K distinct core centers
         idx_f = torch.arange(max_p, device=dev, dtype=torch.float32).unsqueeze(0)  # (1, L)
         valid_f = (~p_pad_mask).to(dtype=torch.float32)  # (B, L)
         lp_f = lp_t.to(dtype=torch.float32)
         l_span = (lp_f - 1.0).clamp_min(0.0)  # (B,) max valid residue index
-
-        base_c = self.center_score(h_pair).squeeze(-1).float()  # (B, L)
-        cand_c = self.cand_center_mod(h_pair).transpose(1, 2).float()  # (B, K, L)
-        repulsion = torch.zeros((bs, max_p), device=dev, dtype=torch.float32)
-        mu_list: list[torch.Tensor] = []
-        h_ctr_list: list[torch.Tensor] = []
-        for k in range(k_cands):
-            logits_k = (base_c + cand_c[:, k] - 3.0 * repulsion).masked_fill(p_pad_mask, -1e4)
-            alpha_k = F.softmax(logits_k, dim=-1)  # (B, L)
-            mu_k = (alpha_k * idx_f).sum(dim=-1)  # (B,)
-            h_ctr_k = torch.einsum("bl,bld->bd", alpha_k.to(dtype=dt), h_pair)
-            mu_list.append(mu_k)
-            h_ctr_list.append(h_ctr_k)
-            repulsion = repulsion + torch.exp(-0.5 * ((idx_f - mu_k.unsqueeze(1)) / 2.5).pow(2))
-
-        mu = torch.stack(mu_list, dim=1)  # (B, K)
-        h_ctr = torch.stack(h_ctr_list, dim=1)  # (B, K, d)
-
-        # Groove-driven window endpoints (t0, t1) with per-candidate smooth refinement
-        ce = self.cand_emb.weight.to(device=dev, dtype=dt).unsqueeze(0).expand(bs, -1, -1)
-        g_scalars = (
-            torch.stack([torch.log1p(lp_f), w0 / 10.0, kn, kc, g_short, g_long], dim=-1)
-            .to(dtype=dt)
-            .unsqueeze(1)
-            .expand(-1, k_cands, -1)
-        )
-        win_in = torch.cat(
-            [h_ctr, al_emb.unsqueeze(1).expand(-1, k_cands, -1), ce, g_scalars], dim=-1
-        )
-        win_adj = self.cand_win_mlp(win_in).float()  # (B, K, 3)
-        dw = 2.0 * torch.tanh(win_adj[..., 0])
-        pin_n = torch.sigmoid(kn_raw.unsqueeze(1) + win_adj[..., 1])
-        pin_c = torch.sigmoid(kc_raw.unsqueeze(1) + win_adj[..., 2])
-
         l_span_k = l_span.unsqueeze(1)  # (B, 1)
-        w_base = (w0.unsqueeze(1) + dw).clamp(min=2.0).minimum(l_span_k)  # (B, K)
-        half_w = 0.5 * w_base
-        t0_base = (mu - half_w).clamp(min=0.0).minimum((l_span_k - w_base).clamp_min(0.0))
-        t1_base = t0_base + w_base
+
+        shift_valid: torch.Tensor | None = None
+        if self.use_dense_shift_scan:
+            # Dense 1-residue contiguous window scan over ALL valid start frames:
+            # Closed Class I grooves pin [0, L-1] identically; open Class II grooves score
+            # every single integer register in parallel with exact Boltzmann logsumexp!
+            k_cands = min(self.max_scan_shifts, max(1, max_p - 5))
+            w_base_1d = w0.clamp(min=2.0).minimum(l_span)  # (B,)
+            room = (l_span - w_base_1d).clamp_min(0.0)  # (B,)
+            s_idx = torch.arange(k_cands, device=dev, dtype=torch.float32).unsqueeze(0)  # (1, S)
+            if k_cands > 1:
+                stride = torch.where(
+                    room > float(k_cands - 1),
+                    room / float(k_cands - 1),
+                    torch.ones_like(room),
+                )
+            else:
+                stride = torch.ones_like(room)
+            raw_t0 = s_idx * stride.unsqueeze(1)  # (B, S)
+            t0_base = raw_t0.minimum(room.unsqueeze(1))
+            w_base = w_base_1d.unsqueeze(1).expand(-1, k_cands)
+            t1_base = t0_base + w_base
+            shift_valid = (s_idx < 0.5) | (raw_t0 <= room.unsqueeze(1) + 1e-4)  # (B, S)
+            pin_n = torch.sigmoid(kn_raw).unsqueeze(1).expand(-1, k_cands)
+            pin_c = torch.sigmoid(kc_raw).unsqueeze(1).expand(-1, k_cands)
+        else:
+            # Legacy K=4 sequential soft-NMS proposal
+            assert (
+                self.center_score is not None
+                and self.cand_center_mod is not None
+                and self.cand_emb is not None
+                and self.cand_win_mlp is not None
+            )
+            base_c = self.center_score(h_pair).squeeze(-1).float()  # (B, L)
+            cand_c = self.cand_center_mod(h_pair).transpose(1, 2).float()  # (B, K, L)
+            repulsion = torch.zeros((bs, max_p), device=dev, dtype=torch.float32)
+            mu_list: list[torch.Tensor] = []
+            h_ctr_list: list[torch.Tensor] = []
+            for k in range(k_cands):
+                logits_k = (base_c + cand_c[:, k] - 3.0 * repulsion).masked_fill(p_pad_mask, -1e4)
+                alpha_k = F.softmax(logits_k, dim=-1)  # (B, L)
+                mu_k = (alpha_k * idx_f).sum(dim=-1)  # (B,)
+                h_ctr_k = torch.einsum("bl,bld->bd", alpha_k.to(dtype=dt), h_pair)
+                mu_list.append(mu_k)
+                h_ctr_list.append(h_ctr_k)
+                repulsion = repulsion + torch.exp(-0.5 * ((idx_f - mu_k.unsqueeze(1)) / 2.5).pow(2))
+
+            mu = torch.stack(mu_list, dim=1)  # (B, K)
+            h_ctr = torch.stack(h_ctr_list, dim=1)  # (B, K, d)
+
+            # Groove-driven window endpoints (t0, t1) with per-candidate smooth refinement
+            ce = self.cand_emb.weight.to(device=dev, dtype=dt).unsqueeze(0).expand(bs, -1, -1)
+            g_scalars = (
+                torch.stack([torch.log1p(lp_f), w0 / 10.0, kn, kc, g_short, g_long], dim=-1)
+                .to(dtype=dt)
+                .unsqueeze(1)
+                .expand(-1, k_cands, -1)
+            )
+            win_in = torch.cat(
+                [h_ctr, al_emb.unsqueeze(1).expand(-1, k_cands, -1), ce, g_scalars], dim=-1
+            )
+            win_adj = self.cand_win_mlp(win_in).float()  # (B, K, 3)
+            dw = 2.0 * torch.tanh(win_adj[..., 0])
+            pin_n = torch.sigmoid(kn_raw.unsqueeze(1) + win_adj[..., 1])
+            pin_c = torch.sigmoid(kc_raw.unsqueeze(1) + win_adj[..., 2])
+
+            w_base = (w0.unsqueeze(1) + dw).clamp(min=2.0).minimum(l_span_k)  # (B, K)
+            half_w = 0.5 * w_base
+            t0_base = (mu - half_w).clamp(min=0.0).minimum((l_span_k - w_base).clamp_min(0.0))
+            t1_base = t0_base + w_base
 
         # Closed N/C grooves pin t0 -> 0 and/or t1 -> L-1; open grooves leave (t0_base, t1_base)!
         t0 = t0_base * (1.0 - pin_n)
@@ -796,6 +868,8 @@ class _GrooveParameterizedCoreAttention(nn.Module):
         )
         z_k = self.cand_fuse(torch.cat([z_core, z_bulge, z_n_pfr, z_c_pfr, geom_feats], dim=-1))
         e_k = self.cand_energy_head(z_k).squeeze(-1).float() - 0.25 * e_geom  # (B, K)
+        if shift_valid is not None:
+            e_k = e_k.masked_fill(~shift_valid, 1e4)
         cand_probs = F.softmax(-beta_p.float().unsqueeze(1) * e_k, dim=1)  # (B, K)
         z_bind = torch.einsum("bk,bkd->bd", cand_probs.to(dtype=dt), z_k)
         pos_w = torch.einsum("bk,bkl->bl", cand_probs, span_box).to(dtype=dt)
@@ -1121,6 +1195,10 @@ class PrestoV8Config:
     detach_q5_upstream: bool = False
     distinct_binding_assay_heads: bool = False
     use_core_groove_contact: bool = False
+    use_dense_shift_scan: bool = False
+    groove_conditioned_contact: bool = False
+    max_scan_shifts: int = 16
+    pres_wt_delta_bound: float = 0.0
     binding_mod_bound: float = 0.5
     species_vocab: tuple[str, ...] = (
         "Homo sapiens",
@@ -1389,9 +1467,44 @@ class ContinuousAssayModulator(nn.Module):
 
 
 _TCELL_PROTOCOL_VOCAB: dict[str, tuple[str, ...]] = {
-    "culture_protocol": ("ex_vivo", "short_term_expanded", "long_term_expanded", "in_vitro"),
-    "in_vivo_exposure": ("naive", "infected", "vaccinated", "tumor", "autoimmune"),
-    "apc_context": ("autologous_pbmc", "dendritic_cell", "b_lcl", "artificial_apc", "tumor_cell"),
+    "culture_protocol": (
+        "direct_ex_vivo",
+        "in_vitro_restimulated",
+        "in_vitro_primed",
+        "clone_or_hybridoma",
+    ),
+    "in_vivo_exposure": (
+        "healthy_naive",
+        "infection",
+        "vaccination",
+        "cancer",
+        "autoimmunity",
+        "allergy_or_transplant",
+    ),
+    "apc_context": (
+        "none_multimer",
+        "t2_tap_deficient",
+        "modc",
+        "pbmc",
+        "b_lcl",
+        "monoallelic_line",
+        "tumor_target",
+    ),
+}
+_TCELL_PROTOCOL_ALIASES: dict[tuple[str, str], str] = {
+    ("culture_protocol", "ex_vivo"): "direct_ex_vivo",
+    ("culture_protocol", "short_term_expanded"): "in_vitro_restimulated",
+    ("culture_protocol", "long_term_expanded"): "in_vitro_restimulated",
+    ("culture_protocol", "in_vitro"): "in_vitro_primed",
+    ("in_vivo_exposure", "naive"): "healthy_naive",
+    ("in_vivo_exposure", "infected"): "infection",
+    ("in_vivo_exposure", "vaccinated"): "vaccination",
+    ("in_vivo_exposure", "tumor"): "cancer",
+    ("in_vivo_exposure", "autoimmune"): "autoimmunity",
+    ("apc_context", "autologous_pbmc"): "pbmc",
+    ("apc_context", "dendritic_cell"): "modc",
+    ("apc_context", "artificial_apc"): "monoallelic_line",
+    ("apc_context", "tumor_cell"): "tumor_target",
 }
 
 
@@ -1531,7 +1644,9 @@ class OutputTypeEmbedder(nn.Module):
         for axis in _TCELL_PROTOCOL_VOCAB:
             val = getattr(ctx, axis, None)
             if val:
-                k = f"{axis}__{str(val).strip().lower()}"
+                v_norm = str(val).strip().lower()
+                v_canon = _TCELL_PROTOCOL_ALIASES.get((axis, v_norm), v_norm)
+                k = f"{axis}__{v_canon}"
                 if k in self.tcell_proto_emb:
                     out = out + self.tcell_proto_emb[k].to(device=device, dtype=dtype)
         return out
@@ -1816,11 +1931,12 @@ class PhysiologicalContextEncoder(nn.Module):
             for name, ass in merged_in.items():
                 if ass.state != "present":
                     continue
-                pvec = self._pool_protein_chunks(resolve_intervention_sequences(name), enc_pooled)
+                seqs, sign = parse_intervention_name_and_sign(name)
+                pvec = self._pool_protein_chunks(seqs, enc_pooled)
                 if pvec is not None:
                     pert_rows.append(i)
                     pert_prot_vecs.append(pvec)
-                    pert_state_feats.append((-1.0, 0.0, 0.0, -1.0))
+                    pert_state_feats.append((sign, 0.0, 0.0, sign))
 
         if pert_rows:
             pv_t = torch.stack(pert_prot_vecs, dim=0).to(device=device, dtype=dtype)
@@ -1995,6 +2111,9 @@ class PrestoV8(nn.Module):
                     n_core_slots=int(self.config.n_core_slots),
                     n_candidates=int(self.config.n_core_candidates),
                     use_core_groove_contact=bool(self.config.use_core_groove_contact),
+                    use_dense_shift_scan=bool(self.config.use_dense_shift_scan),
+                    groove_conditioned_contact=bool(self.config.groove_conditioned_contact),
+                    max_scan_shifts=int(self.config.max_scan_shifts),
                     dropout=self.config.dropout,
                 )
             else:
@@ -2289,12 +2408,9 @@ class PrestoV8(nn.Module):
         w = int(self.config.flank_window)
         junc_rows: list[int] = []
         junc_tuples: list[tuple[str, str, str, bool, bool]] = []
-        exog_mask = np.zeros((n,), dtype=np.bool_)
 
         for i, row in enumerate(rows):
             ctx = row.context
-            if ctx.delivery in ("peptide", "preformed_pmhc"):
-                exog_mask[i] = True
             if ctx.candidate_junctions:
                 for j in ctx.candidate_junctions:
                     junc_rows.append(i)
@@ -2378,8 +2494,9 @@ class PrestoV8(nn.Module):
         z_proc = torch.zeros((n, self.config.d_model), device=device, dtype=dtype).index_add_(
             0, j_row_t, (j_w.unsqueeze(-1) * z_junc).to(dtype=dtype)
         )
-        keep = (~torch.from_numpy(exog_mask).to(device=device)).to(dtype=dtype).unsqueeze(-1)
-        return keep * z_proc
+        # Keep z_proc intrinsic to (peptide, flanks, enzyme); exogenous delivery gating
+        # applies cleanly downstream in Stage 3 (c_endog=0) without creating OOD zeros in Q1!
+        return z_proc
 
     def _encode_binding_pairs(
         self,
@@ -3078,6 +3195,7 @@ class PrestoV8(nn.Module):
         row_pres_mu = torch.zeros((n,), device=dev, dtype=dt)
         row_pres_phys_mu = torch.zeros((n,), device=dev, dtype=dt)
         row_pres_logvar = torch.zeros((n,), device=dev, dtype=dt)
+        c_delta_wt_out: torch.Tensor | None = None
         row_obs_mu = ms_det_mu.to(dtype=dt).clone()
         row_obs_logvar = ms_det_logvar.to(dtype=dt).clone()
         row_best_q0 = [-1] * n
@@ -3162,9 +3280,21 @@ class PrestoV8(nn.Module):
             )
 
             e_pres = self.output_types.embed_canonical("surface_presentation", device=dev, dtype=dt)
-            c_delta_load, c_pres_lv = self.readout(
-                z_pres_c, e_pres.unsqueeze(0).expand(n_cands, -1)
+            e_pres_exp = e_pres.unsqueeze(0).expand(n_cands, -1)
+            c_delta_wt_raw, _ = self.readout(z_pres_base, e_pres_exp)
+            c_delta_all_raw, c_pres_lv = self.readout(z_pres_c, e_pres_exp)
+            wt_bound = float(self.config.pres_wt_delta_bound)
+            c_delta_wt = (
+                wt_bound * torch.tanh(c_delta_wt_raw / wt_bound)
+                if wt_bound > 0.0
+                else c_delta_wt_raw
             )
+            # Exogenous delivery bypasses endogenous APC loading residual (exact 0 flank leak)
+            c_delta_wt = c_endog * c_delta_wt
+            # Perturbation delta is EXACT 0.0 at WT (z_pres_c == z_pres_base), full KO range
+            c_delta_ctx = c_delta_all_raw - c_delta_wt_raw
+            c_delta_load = c_delta_wt + c_delta_ctx
+            c_delta_wt_out = c_delta_wt
             c_pres_mu = c_pres_phys + c_delta_load
 
             # Stage 4b: Exact additive MS log-odds factorization (100% elution grads -> pres!)
@@ -3474,6 +3604,7 @@ class PrestoV8(nn.Module):
             "row_pres_mu": row_pres_mu,
             "row_log_n_surface": row_pres_mu,
             "row_log_n_surface_physics": row_pres_phys_mu,
+            "c_delta_wt": c_delta_wt_out,
             "row_pres_log_var": row_pres_logvar,
             "row_obs_mu": row_obs_mu,
             "row_obs_log_var": row_obs_logvar,
@@ -3552,6 +3683,26 @@ class PrestoV8(nn.Module):
                 e_t = e_t + self.stab_head_emb[s_head].to(device=dev, dtype=dt)
                 b_t = b_t + self.stab_head_bias[s_head].to(device=dev, dtype=dt)
             return self.readout(z_b, e_t, e_cont, mod_bound=0.5, prior_bias=b_t)
+
+        if self.config.distinct_binding_assay_heads and ep == "tm":
+            # Anchor sparse Tm (0 direct rows in v12) to calibrated Td50 (°C) + bounded residual
+            td_mu, td_lv = self._predict_binding_or_stability(
+                "td50", z_b, z_m, assay_method=assay_method, context=context
+            )
+            e_tm = self.output_types.embed_canonical("tm", device=dev, dtype=dt)
+            tm_delta, tm_lv = self.readout(z_b, e_tm, e_cont, mod_bound=0.5)
+            return td_mu + 10.0 * torch.tanh(tm_delta / 10.0), 0.5 * (td_lv + tm_lv)
+
+        if self.config.distinct_binding_assay_heads and ep == "koff":
+            # Anchor sparse koff (45 rows) to ln(2)/(60 * half_life) + bounded residual
+            hl_mu, hl_lv = self._predict_binding_or_stability(
+                "half_life", z_b, z_m, assay_method=assay_method, context=context
+            )
+            e_ko = self.output_types.embed_canonical("koff", device=dev, dtype=dt)
+            ko_delta, ko_lv = self.readout(z_b, e_ko, e_cont, mod_bound=0.5)
+            return (_LN2_OVER_60_LOG10 - hl_mu) + 1.5 * torch.tanh(ko_delta / 1.5), 0.5 * (
+                hl_lv + ko_lv
+            )
 
         e_t = self.output_types.embed_canonical(ep, device=dev, dtype=dt)
         b_t = self.output_types.prior_bias(ep, device=dev, dtype=dt)
@@ -3973,15 +4124,18 @@ _PHYSCHEM_AA20: tuple[tuple[float, ...], ...] = (
 def _compute_groove_slot_entropy(
     mhc_catalog: Sequence[Any], n_grid_per_chain: int = 32
 ) -> np.ndarray:
-    """Compute exact normalized Shannon entropy ``H(k) in [0, 1]`` over 64 groove grid slots."""
+    """Compute class-balanced normalized Shannon entropy ``H(k) in [0, 1]`` over 64 groove slots.
+
+    Computes normalized per-chain entropy separately for single-chain (Class I) vs two-chain
+    (Class II) grooves when both are present, then averages 50/50 so Class II beta-chain
+    polymorphism (DRB1/DQB1/DPB1) is never swamped by Class I allele counts.
+    """
     n_g = int(n_grid_per_chain)
-    counts = np.zeros((2 * n_g, 20), dtype=np.float64)
-    seen: set[tuple[str, str]] = set()
     t_grid = np.linspace(0.0, 1.0, n_g, dtype=np.float64)
     sigma = 0.75 / float(max(n_g - 1, 1))
     inv_2s2 = -0.5 / (sigma * sigma)
 
-    def _accum_chain(seq: str, slot_offset: int) -> None:
+    def _accum_chain(counts_arr: np.ndarray, seq: str, slot_offset: int) -> None:
         if not seq:
             return
         raw = np.frombuffer(seq.encode("ascii", errors="ignore"), dtype=np.uint8)
@@ -4002,32 +4156,52 @@ def _compute_groove_slot_entropy(
             return
         one_hot = np.zeros((length, 20), dtype=np.float64)
         one_hot[np.arange(length)[valid], ids[valid]] = 1.0
-        counts[slot_offset : slot_offset + n_g] += w @ one_hot
+        counts_arr[slot_offset : slot_offset + n_g] += w @ one_hot
 
+    def _norm_ent(counts_arr: np.ndarray) -> np.ndarray:
+        probs = counts_arr / np.maximum(counts_arr.sum(axis=1, keepdims=True), 1e-12)
+        ent = -(probs * np.log(np.maximum(probs, 1e-12))).sum(axis=1)
+        out_arr = np.zeros_like(ent, dtype=np.float32)
+        for s0, s1 in ((0, n_g), (n_g, 2 * n_g)):
+            seg = ent[s0:s1]
+            lo, hi = float(seg.min()), float(seg.max())
+            if hi - lo > 1e-6:
+                out_arr[s0:s1] = ((seg - lo) / (hi - lo)).astype(np.float32)
+            else:
+                out_arr[s0:s1] = 0.5
+        return out_arr
+
+    counts_all = np.zeros((2 * n_g, 20), dtype=np.float64)
+    counts_c1 = np.zeros((2 * n_g, 20), dtype=np.float64)
+    counts_c2 = np.zeros((2 * n_g, 20), dtype=np.float64)
+    n_c1 = n_c2 = 0
+    seen: set[tuple[str, str]] = set()
     for m in mhc_catalog:
         g1 = str(getattr(m, "groove1", "") or "")
         g2 = str(getattr(m, "groove2", "") or "")
         if not g1 or not g2 or (g1, g2) in seen:
             continue
         seen.add((g1, g2))
-        _accum_chain(g1, 0)
-        _accum_chain(g2, n_g)
+        _accum_chain(counts_all, g1, 0)
+        _accum_chain(counts_all, g2, n_g)
+        sc = getattr(m, "grooves_on_same_chain", None)
+        if sc is None:
+            mc = str(getattr(m, "mhc_class", "") or "").strip().upper()
+            sc = True if mc == "I" else (False if mc == "II" else None)
+        if sc is True:
+            _accum_chain(counts_c1, g1, 0)
+            _accum_chain(counts_c1, g2, n_g)
+            n_c1 += 1
+        elif sc is False:
+            _accum_chain(counts_c2, g1, 0)
+            _accum_chain(counts_c2, g2, n_g)
+            n_c2 += 1
 
     if len(seen) < 2:
         return np.full((2 * n_g,), 0.5, dtype=np.float32)
-
-    probs = counts / np.maximum(counts.sum(axis=1, keepdims=True), 1e-12)
-    ent = -(probs * np.log(np.maximum(probs, 1e-12))).sum(axis=1)
-    # Normalize each chain independently so invariant HLA-DRA does not hide DRB1 polymorphism
-    out = np.zeros_like(ent, dtype=np.float32)
-    for s0, s1 in ((0, n_g), (n_g, 2 * n_g)):
-        seg = ent[s0:s1]
-        lo, hi = float(seg.min()), float(seg.max())
-        if hi - lo > 1e-6:
-            out[s0:s1] = ((seg - lo) / (hi - lo)).astype(np.float32)
-        else:
-            out[s0:s1] = 0.5
-    return out
+    if n_c1 >= 2 and n_c2 >= 2:
+        return (0.5 * (_norm_ent(counts_c1) + _norm_ent(counts_c2))).astype(np.float32)
+    return _norm_ent(counts_all)
 
 
 @torch.no_grad()

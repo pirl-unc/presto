@@ -306,6 +306,7 @@ class OnTheFlyElutionDecoySampler:
         k_hard: int = 0,
         k_uniform_final: int | None = None,
         k_hard_final: int | None = None,
+        k_hard_cls2_max: int | None = None,
         curriculum_start_frac: float = 0.40,
         hard_negative_weight: float = 1.0,
         decoy_loss_weight: float = 1.0,
@@ -358,6 +359,7 @@ class OnTheFlyElutionDecoySampler:
         self.k_hard = int(k_hard)
         self.k_uniform_final = int(k_uniform_final) if k_uniform_final is not None else None
         self.k_hard_final = int(k_hard_final) if k_hard_final is not None else None
+        self.k_hard_cls2_max = int(k_hard_cls2_max) if k_hard_cls2_max is not None else None
         self.curriculum_start_frac = float(curriculum_start_frac)
         self.hard_negative_weight = float(hard_negative_weight)
         self.decoy_loss_weight = float(decoy_loss_weight)
@@ -670,8 +672,13 @@ class OnTheFlyElutionDecoySampler:
                     else "uniform_length_proteome"
                 )
                 if self.unified_lengths is not None:
-                    if self.unified_parent_length_fraction > 0.0 and p_len > 0:
-                        if rng.random() < self.unified_parent_length_fraction:
+                    eff_pf = (
+                        self.class2_parent_length_fraction
+                        if (mhc_class == "II" and self.class2_parent_length_fraction > 0.0)
+                        else self.unified_parent_length_fraction
+                    )
+                    if eff_pf > 0.0 and p_len > 0:
+                        if rng.random() < eff_pf:
                             sample_lengths = (p_len,)
                             decoy_method = "parent_length_proteome"
                 elif mhc_class == "I" and (
@@ -748,11 +755,12 @@ class OnTheFlyElutionDecoySampler:
             for _ in range(self.hard_pool_size):
                 sample_lengths = lengths
                 if self.unified_lengths is not None:
-                    if (
-                        self.unified_parent_length_fraction > 0.0
-                        and p_len > 0
-                        and rng.random() < self.unified_parent_length_fraction
-                    ):
+                    eff_pf = (
+                        self.class2_parent_length_fraction
+                        if (mhc_class == "II" and self.class2_parent_length_fraction > 0.0)
+                        else self.unified_parent_length_fraction
+                    )
+                    if eff_pf > 0.0 and p_len > 0 and rng.random() < eff_pf:
                         sample_lengths = (p_len,)
                 elif mhc_class == "I" and (
                     self.class1_long_fraction > 0.0 or self.class1_parent_length_fraction > 0.0
@@ -808,6 +816,7 @@ class OnTheFlyElutionDecoySampler:
         amp_float16: bool = False,
         chunk_size: int = 512,
         k_hard_override: int | None = None,
+        k_hard_cls2_max: int | None = None,
     ) -> tuple[list[Observation], dict[str, float]]:
         """Score candidate pools under ``torch.no_grad()`` and pick top-``k_hard`` per positive."""
         import contextlib
@@ -874,10 +883,16 @@ class OnTheFlyElutionDecoySampler:
         selected: list[Observation] = []
         sel_scores: list[float] = []
         all_scores_sum = sum(scores)
+        cls2_cap = self.k_hard_cls2_max if k_hard_cls2_max is None else max(0, int(k_hard_cls2_max))
         for mhc_class, st, en in spans:
             idxs = list(range(st, en))
             idxs.sort(key=lambda idx: scores[idx], reverse=True)
-            chosen = idxs[:eff_k_hard]
+            k_take = (
+                min(eff_k_hard, cls2_cap)
+                if (mhc_class == "II" and cls2_cap is not None)
+                else eff_k_hard
+            )
+            chosen = idxs[:k_take]
             for idx in chosen:
                 selected.append(flat_cands[idx])
                 sel_scores.append(scores[idx])

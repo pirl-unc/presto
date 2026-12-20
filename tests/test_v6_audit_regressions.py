@@ -108,6 +108,28 @@ def _mhc2(with_stalks: bool = True, species: str = "Homo sapiens") -> MHCInput:
 # ---------------------------------------------------------------------------
 # Issue #203: Canonical Part B PPV reader + loud validation on malformed suite
 # ---------------------------------------------------------------------------
+def test_part_b_fingerprints_resolved_inputs_and_rejects_missing_domains(monkeypatch) -> None:
+    from presto.data import ectodomain
+
+    # Simulate an unavailable lookup, including the partial Class I fallback.
+    monkeypatch.setattr(ectodomain, "ensure_4domain_mhc", lambda m: m)
+    suite = {"class_I_alleles": ["a", "b"], "class_II_alleles": ["c"]}
+    complete = dict(groove1=_G1_I, groove2=_G2_I, stalk1=_S1_I, stalk2=_S2_I)
+    cat = {
+        "I": {"a": complete.copy(), "b": complete.copy()},
+        "II": {"c": dict(groove1=_G1_II, groove2=_G2_II, stalk1=_S1_II, stalk2=_S2_II)},
+    }
+    resolved, digest = runner_v6.resolve_part_b_inputs(suite, cat)
+    assert resolved["I"]["a"].stalk1 == _S1_I
+    suite["class_I_alleles"].reverse()
+    assert runner_v6.resolve_part_b_inputs(suite, cat)[1] == digest
+    cat["I"]["a"]["stalk1"] = _S1_I[:-1]
+    assert runner_v6.resolve_part_b_inputs(suite, cat)[1] != digest
+    del cat["I"]["a"]["stalk1"]
+    with pytest.raises(ValueError, match="Incomplete Part B domains for a"):
+        runner_v6.resolve_part_b_inputs(suite, cat)
+
+
 def test_issue_203_part_b_ppv_perfect_ranker_and_malformed_rejection() -> None:
     allele_cat = {
         "I": {"HLA-A*02:01": {"groove1": _G1_I, "groove2": _G2_I}},
@@ -180,7 +202,20 @@ def test_issue_203_part_b_ppv_perfect_ranker_and_malformed_rejection() -> None:
         allele_cat=allele_cat,
         step_num=10,
         include_999=True,
+        val_history=[{"step": 1}],
     )
+    assert res["ppv_mhc_sha256"] == runner_v6.resolve_part_b_inputs(suite, allele_cat)[1]
+    with pytest.raises(ValueError, match="resolved MHC inputs changed"):
+        runner_v6.evaluate_v6_suites(
+            _PerfectRankerStub(),
+            aff_val=[],
+            hl_val=[],
+            tc_val=[],
+            ppv_suite=suite,
+            allele_cat=allele_cat,
+            step_num=20,
+            val_history=[{"ppv_mhc_sha256": "different"}],
+        )
     for key in (
         "ppv_1to99_I_pres",
         "ppv_1to99_I_ms",

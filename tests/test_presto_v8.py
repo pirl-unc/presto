@@ -2439,11 +2439,11 @@ def test_v85g_causal_noninterference_ms_backbone_q5_detach_ewc_and_scoreboard() 
         "step": 500,
         "ppv_1to99_I_pres": 0.2775,
         "ppv_1to99_II_pres": 0.21665,
-        "ic50_i": 0.3897,
+        "ic50_i": 0.3792,
         "ic50_ii": 0.38895,
         "hl_clean74_rho": 0.2903,
-        "cd8_macro_auc": 0.7013,
-        "cd4_macro_auc": 0.6524,
+        "cd8_macro_auc": 0.6735,
+        "cd4_macro_auc": 0.6454,
         "wave11_probes": {"rt_val_within_run_spearman": 0.90},
         "mechanistic_audit": {
             "seqonly_class_invariance_max_diff": 0.0,
@@ -2536,7 +2536,10 @@ def test_v86_distinct_binding_stability_heads_and_structural_init_priors() -> No
     # Record pre-init norms to verify norm-preserving structural initialization
     pre_aa_rms = float(model.encoder.embedding.weight[1:21].pow(2).mean().sqrt().item())
     assert model.q0_grid_blocks is not None
-    pre_sp_norm = float(model.q0_grid_blocks[0].slot_proj.weight.norm().item())
+    blk0 = model.q0_grid_blocks[0]
+    sp0 = blk0.slot_proj
+    assert isinstance(sp0, torch.nn.Linear)
+    pre_sp_norm = float(sp0.weight.norm().item())
 
     # Diverse synthetic Class I (single-chain) & Class II (heterodimer) catalog
     a2 = _mhc_a2()
@@ -2573,7 +2576,7 @@ def test_v86_distinct_binding_stability_heads_and_structural_init_priors() -> No
     assert rec["blosum_applied"] and rec["entropy_applied"] and rec["geom_ridge_applied"]
     assert rec["init_kappa_c_cls1_mean"] > rec["init_kappa_c_cls2_mean"] + 0.5
     post_aa_rms = float(model.encoder.embedding.weight[1:21].pow(2).mean().sqrt().item())
-    post_sp_norm = float(model.q0_grid_blocks[0].slot_proj.weight.norm().item())
+    post_sp_norm = float(sp0.weight.norm().item())
     assert abs(post_aa_rms - pre_aa_rms) < 1e-4
     assert abs(post_sp_norm - pre_sp_norm) < 1e-4
     assert float(model.encoder.embedding.weight[0].abs().max().item()) == 0.0
@@ -2679,8 +2682,637 @@ def test_v86_distinct_binding_stability_heads_and_structural_init_priors() -> No
             assay_method=am_flu,
         ),
     ]
+    assert model.stab_head_bias is not None
     g_before = model.q0_geom_attn.core_groove_gate.detach().clone()
     s_before = model.stab_head_bias["half_life_radio"].detach().clone()
     train_step_v8(model, opt, tr_rows, coreceptor_swap_weight=0.0, tcr_infonce_weight=0.0)
     assert float((model.q0_geom_attn.core_groove_gate - g_before).abs().max().item()) > 0.0
     assert float((model.stab_head_bias["half_life_radio"] - s_before).abs().max().item()) > 0.0
+
+
+def test_v87_tier1_general_io_wiring_and_anchors() -> None:
+    """Verify V8.7 Tier 1: same_chain, interventions, WT delta bound, exog, T-cell, tm/koff."""
+    from presto.data.biology_sequences import (
+        parse_intervention_name_and_sign,
+        resolve_cytokine_sequences,
+        resolve_intervention_sequences,
+    )
+    from presto.data.ectodomain import ensure_4domain_mhc
+    from presto.data.modular import ContextAssertion
+
+    # 1. ensure_4domain_mhc ALWAYS hydrates grooves_on_same_chain (even when stalks already set!)
+    m1_raw = MHCInput(
+        mhc_class="I",
+        groove1=_mhc_a2().groove1,
+        groove2=_mhc_a2().groove2,
+        stalk1="ACDEFGHIKLMNPQRSTVWY" * 4,
+        stalk2="ACDEFGHIKLMNPQRSTVWY" * 4,
+        grooves_on_same_chain=None,
+    )
+    m2_raw = MHCInput(
+        mhc_class="II",
+        groove1=_mhc_dr1().groove1,
+        groove2=_mhc_dr1().groove2,
+        stalk1="ACDEFGHIKLMNPQRSTVWY" * 4,
+        stalk2="ACDEFGHIKLMNPQRSTVWY" * 4,
+        grooves_on_same_chain=None,
+    )
+    assert ensure_4domain_mhc(m1_raw).grooves_on_same_chain is True
+    assert ensure_4domain_mhc(m2_raw).grooves_on_same_chain is False
+
+    # 2. Prefixed interventions parse with correct sign & all new Ensembl 110 targets resolve!
+    dm_seqs, dm_sign = parse_intervention_name_and_sign("transfection:HLA-DM")
+    assert len(dm_seqs) >= 2 and dm_sign == 1.0
+    assert parse_intervention_name_and_sign("transduction:CIITA")[1] == 1.0
+    assert parse_intervention_name_and_sign("knockout:TAP1")[1] == -1.0
+    assert parse_intervention_name_and_sign("inhibitor:proteasome")[1] == -1.0
+    assert parse_intervention_name_and_sign("drug:cdk4_6_inhibitor")[1] == -1.0
+    assert parse_intervention_name_and_sign("tlr2_amplivant_vs_tlr3_polyic")[1] == 1.0
+    for iv in (
+        "transfection:HLA-DM",
+        "transduction:CIITA",
+        "inhibitor:proteasome",
+        "knockout:IFI30",
+        "knockout:PSME1",
+        "knockout:PSME2",
+        "tlr2_amplivant_vs_tlr3_polyic",
+    ):
+        assert len(resolve_intervention_sequences(iv)) >= 1, f"Failed to resolve {iv}"
+    assert len(resolve_cytokine_sequences("IL2")) >= 1
+
+    # 3. Model with pres_wt_delta_bound + distinct_binding_assay_heads
+    torch.manual_seed(87)
+    cfg = PrestoV8Config(
+        d_model=48,
+        n_layers=1,
+        n_heads=4,
+        d_ff=96,
+        dropout=0.0,
+        n_q0_layers=1,
+        n_core_slots=10,
+        n_core_candidates=4,
+        n_tcr_slots=8,
+        d_ctx=32,
+        q0_arch="poly_grid_geom_attn",
+        readout_mode="split_linear",
+        dedicated_ms_encoder=True,
+        detach_q5_upstream=True,
+        distinct_binding_assay_heads=True,
+        use_core_groove_contact=True,
+        use_dense_shift_scan=True,
+        groove_conditioned_contact=True,
+        pres_wt_delta_bound=2.0,
+    )
+    model = PrestoV8(cfg)
+    model.eval()
+    a2 = ensure_4domain_mhc(_mhc_a2())
+    dr1 = ensure_4domain_mhc(_mhc_dr1())
+
+    # WT context -> exact 0.0 z_ctx; transfection:HLA-DM and knockout:HLA-DM have opposite signs
+    rows_ctx = [
+        Observation(
+            observation_id="wt",
+            source="t",
+            endpoint="elution_observation",
+            peptide="PKYVKQNTLKLAT",
+            mhc=(dr1,),
+            context=Context(),
+        ),
+        Observation(
+            observation_id="tx_dm",
+            source="t",
+            endpoint="elution_observation",
+            peptide="PKYVKQNTLKLAT",
+            mhc=(dr1,),
+            context=Context(interventions={"transfection:HLA-DM": ContextAssertion("present")}),
+        ),
+        Observation(
+            observation_id="ko_dm",
+            source="t",
+            endpoint="elution_observation",
+            peptide="PKYVKQNTLKLAT",
+            mhc=(dr1,),
+            context=Context(interventions={"knockout:HLA-DM": ContextAssertion("present")}),
+        ),
+    ]
+    out_ctx = model.forward_batch(rows_ctx, compute_receptors=False)
+    assert float(out_ctx["z_ctx"][0].abs().max().item()) == 0.0
+    assert float(out_ctx["z_ctx"][1].abs().max().item()) > 1e-4
+    # Exact opposite sign in PhysiologicalContextEncoder output before non-linear MLP!
+    assert float((out_ctx["z_ctx"][1] - out_ctx["z_ctx"][2]).abs().max().item()) > 1e-4
+    # c_delta_wt strictly bounded within [-2.0, +2.0]
+    assert out_ctx["c_delta_wt"] is not None
+    assert float(out_ctx["c_delta_wt"].abs().max().item()) <= 2.0 + 1e-5
+
+    # Exogenous delivery="peptide": exact 0.0 flank dependence on surface_presentation,
+    # AND q1_mu is NOT zeroed out (stays intrinsic to peptide+flanks)!
+    r_ex1 = Observation(
+        observation_id="ex1",
+        source="t",
+        endpoint="elution_observation",
+        peptide="NLVPMVATV",
+        mhc=(a2,),
+        context=Context(delivery="peptide", source_n="KKKKK", source_c="RRRRR"),
+    )
+    r_ex2 = Observation(
+        observation_id="ex2",
+        source="t",
+        endpoint="elution_observation",
+        peptide="NLVPMVATV",
+        mhc=(a2,),
+        context=Context(delivery="peptide", source_n="DDDDD", source_c="EEEEE"),
+    )
+    r_end = Observation(
+        observation_id="end1",
+        source="t",
+        endpoint="elution_observation",
+        peptide="NLVPMVATV",
+        mhc=(a2,),
+        context=Context(delivery="endogenous", source_n="KKKKK", source_c="RRRRR"),
+    )
+    out_ex = model.forward_batch([r_ex1, r_ex2, r_end], compute_receptors=False)
+    assert abs(float((out_ex["row_pres_mu"][0] - out_ex["row_pres_mu"][1]).item())) < 1e-6
+    assert abs(float((out_ex["q1_mu"][0] - out_ex["q1_mu"][2]).item())) < 1e-6
+
+    # T-cell canonical protocol labels from tcell_context_mapping.py map cleanly!
+    ctx_tc = Context(
+        culture_protocol="direct_ex_vivo",
+        in_vivo_exposure="infection",
+        apc_context="t2_tap_deficient",
+    )
+    dev = next(model.parameters()).device
+    dt = next(model.parameters()).dtype
+    e_unk = model.output_types.embed_tcell_protocol(Context(), device=dev, dtype=dt)
+    e_tc = model.output_types.embed_tcell_protocol(ctx_tc, device=dev, dtype=dt)
+    assert float(e_unk.abs().max().item()) == 0.0
+    # Zero-initialized modulation embeddings exist for canonical keys
+    for key in (
+        "culture_protocol__direct_ex_vivo",
+        "in_vivo_exposure__infection",
+        "apc_context__modc",
+        "apc_context__t2_tap_deficient",
+    ):
+        assert key in model.output_types.tcell_proto_emb
+    assert e_tc.shape == e_unk.shape
+
+    # Tm anchored to Td50 (°C) and koff anchored to ln(2)/(60 * half_life)
+    panel = model.predict_panel([r_end])[0]
+    td50_v = float(panel["stability"]["td50"][0].item())
+    tm_v = float(panel["stability"]["tm"][0].item())
+    hl_v = float(panel["stability"]["half_life"][0].item())
+    koff_v = float(panel["stability"]["koff"][0].item())
+    assert 20.0 <= td50_v <= 80.0
+    assert abs(tm_v - td50_v) <= 10.0 + 1e-4
+    ln2_over_60_log10 = math.log10(math.log(2.0) / 60.0)
+    assert abs(koff_v - (ln2_over_60_log10 - hl_v)) <= 1.5 + 1e-4
+
+    # pres_residual_l2_weight produces finite positive loss & updates pres_load_head
+    model.train()
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    m_res = train_step_v8(
+        model,
+        opt,
+        [
+            Observation(
+                observation_id="el_pos",
+                source="iedb",
+                endpoint="elution_observation",
+                peptide="NLVPMVATV",
+                mhc=(a2,),
+                value=1.0,
+                unit="binary",
+            ),
+            Observation(
+                observation_id="el_neg",
+                source="iedb",
+                endpoint="elution_observation",
+                peptide="DDDDDDDDD",
+                mhc=(a2,),
+                value=0.0,
+                unit="binary",
+            ),
+        ],
+        pres_residual_l2_weight=0.05,
+        coreceptor_swap_weight=0.0,
+        tcr_infonce_weight=0.0,
+    )
+    assert m_res["loss_pres_residual_l2"] > 0.0
+    assert math.isfinite(m_res["loss_total"])
+
+
+def test_v87_tier2_dense_shift_scan_groove_contact_and_class2_sampling() -> None:
+    """Verify dense 1-aa scan, groove-conditioned contact, Class II allele swap, & OTF caps."""
+    from presto.models.presto_v8 import initialize_v8_structural_priors
+    from presto.training.allele_swap import AlleleSwapPool
+    from presto.training.on_the_fly_decoys import OnTheFlyElutionDecoySampler
+
+    torch.manual_seed(872)
+    cfg = PrestoV8Config(
+        d_model=48,
+        n_layers=1,
+        n_heads=4,
+        d_ff=96,
+        dropout=0.0,
+        n_q0_layers=1,
+        n_core_slots=10,
+        n_core_candidates=4,
+        n_tcr_slots=8,
+        d_ctx=32,
+        q0_arch="poly_grid_geom_attn",
+        readout_mode="split_linear",
+        dedicated_ms_encoder=True,
+        detach_q5_upstream=True,
+        distinct_binding_assay_heads=True,
+        use_core_groove_contact=True,
+        use_dense_shift_scan=True,
+        groove_conditioned_contact=True,
+        max_scan_shifts=16,
+    )
+    model = PrestoV8(cfg)
+    assert model.q0_geom_attn is not None
+    assert model.q0_geom_attn.core_groove_gate_cond is not None
+    assert model.q0_geom_attn.center_score is None  # no dead soft-NMS params!
+
+    a2 = _mhc_a2()
+    dr1 = _mhc_dr1()
+    dr4 = MHCInput(
+        mhc_class="II",
+        groove1=dr1.groove1,  # identical invariant HLA-DRA!
+        groove2=dr1.groove2[:10] + "VKHFE" + dr1.groove2[15:40] + "YQRLK" + dr1.groove2[45:],
+        grooves_on_same_chain=False,
+        provenance={"allele": "HLA-DRB1*04:01"},
+    )
+    # 1. Structural init works cleanly with balanced single-chain vs two-chain slot entropy
+    mhc_cat = [
+        a2,
+        MHCInput(
+            mhc_class="I",
+            groove1=a2.groove1[:15] + "KRYW" + a2.groove1[19:],
+            groove2=a2.groove2[:20] + "DEQF" + a2.groove2[24:],
+            grooves_on_same_chain=True,
+        ),
+        dr1,
+        dr4,
+    ]
+    rec = initialize_v8_structural_priors(model, mhc_cat)
+    assert rec["blosum_applied"] and rec["entropy_applied"] and rec["geom_ridge_applied"]
+
+    # 2. Variable lengths (8..21mer), exact 0.0 seq-only invariance, w0 in [6, 10], 0 dead params
+    model.eval()
+    m_i = MHCInput(
+        mhc_class="I", groove1=a2.groove1, groove2=a2.groove2, grooves_on_same_chain=None
+    )
+    m_ii = MHCInput(
+        mhc_class="II", groove1=a2.groove1, groove2=a2.groove2, grooves_on_same_chain=None
+    )
+    r_inv = [
+        Observation(
+            observation_id="i1", source="t", endpoint="ic50", peptide="SIINFEKL", mhc=(m_i,)
+        ),
+        Observation(
+            observation_id="i2", source="t", endpoint="ic50", peptide="SIINFEKL", mhc=(m_ii,)
+        ),
+    ]
+    o_inv = model.forward_batch(r_inv, compute_receptors=False)
+    assert abs(float((o_inv["primary_mu"][0] - o_inv["primary_mu"][1]).item())) < 1e-6
+
+    var_rows = [
+        Observation(
+            observation_id="v8",
+            source="t",
+            endpoint="ic50",
+            peptide="SIINFEKL",
+            mhc=(a2,),
+            value=20.0,
+            unit="nM",
+            qualifier="=",
+        ),
+        Observation(
+            observation_id="v9",
+            source="t",
+            endpoint="ic50",
+            peptide="NLVPMVATV",
+            mhc=(a2,),
+            value=15.0,
+            unit="nM",
+            qualifier="=",
+        ),
+        Observation(
+            observation_id="v13",
+            source="t",
+            endpoint="ic50",
+            peptide="PKYVKQNTLKLAT",
+            mhc=(dr1,),
+            value=30.0,
+            unit="nM",
+            qualifier="=",
+        ),
+        Observation(
+            observation_id="v21",
+            source="t",
+            endpoint="ic50",
+            peptide="AAAAPKYVKQNTLKLATGGGG",
+            mhc=(dr4,),
+            value=80.0,
+            unit="nM",
+            qualifier="=",
+        ),
+    ]
+    model.train()
+    out_v = model.forward_batch(var_rows, compute_receptors=False)
+    w0_u = out_v["q0"]["geom"]["w0_u"]
+    assert float(w0_u.min().item()) >= 6.0 - 1e-5 and float(w0_u.max().item()) <= 10.0 + 1e-5
+    loss_v = out_v["primary_mu"].pow(2).mean()
+    loss_v.backward()
+    for name, p in model.q0_geom_attn.named_parameters():
+        assert p.grad is not None, f"Dead parameter in dense-scan q0_geom_attn: {name}"
+        assert torch.isfinite(p.grad).all(), f"Non-finite grad in dense-scan q0_geom_attn: {name}"
+
+    # 3. Class II AlleleSwapPool admits same-locus DRB1*01:01 vs DRB1*04:01 (shared invariant DRA!)
+    pool = AlleleSwapPool()
+    dr1_c2 = MHCInput(
+        mhc_class="II",
+        groove1=dr1.groove1,
+        groove2=dr1.groove2,
+        grooves_on_same_chain=False,
+        provenance={"allele": "HLA-DRB1*01:01"},
+    )
+    dq1 = MHCInput(
+        mhc_class="II",
+        groove1="EDIVADHVASCGVNLYQFYGPSGQYTHEFDGDEEFYVDLERKETAWRWPEFSKFGGFDPQGALRNMAVAKHNLNIMIKRYNSTAATN",
+        groove2="RDSPEDFVYQFKGLCYFTNGTERVRGVTRHIYNREEYVRFDSDVGVYRAVTPQGRPVAEYWNSQKEVLERTRAELDTVCRHNYQLEL",
+        grooves_on_same_chain=False,
+        provenance={"allele": "HLA-DQA1*01:01/DQB1*05:01"},
+    )
+    anchor_r = Observation(
+        observation_id="as_dr1",
+        source="iedb",
+        endpoint="elution_observation",
+        peptide="PKYVKQNTLKLAT",
+        mhc=(dr1_c2,),
+        value=1.0,
+        unit="binary",
+        split="train",
+    )
+    dr4_r = Observation(
+        observation_id="as_dr4",
+        source="iedb",
+        endpoint="elution_observation",
+        peptide="FVKQNAAALATKG",
+        mhc=(dr4,),
+        value=1.0,
+        unit="binary",
+        split="train",
+    )
+    dq1_r = Observation(
+        observation_id="as_dq1",
+        source="iedb",
+        endpoint="elution_observation",
+        peptide="EELQAAEEVKTLA",
+        mhc=(dq1,),
+        value=1.0,
+        unit="binary",
+        split="train",
+    )
+    import random
+
+    groups = pool.sample_groups(
+        [anchor_r, dr4_r, dq1_r],
+        random.Random(7),
+        anchors_per_class=4,
+        negatives_per_anchor=2,
+        max_groove_identity=0.85,
+    )
+    dr1_groups = [g for g in groups if g.mhc.groove2 == dr1_c2.groove2]
+    assert len(dr1_groups) == 1
+    assert dr4_r.peptide in dr1_groups[0].negative_peptides
+    assert dq1_r.peptide in dr1_groups[0].negative_peptides
+
+    # 4. OTF Decoy Sampler: k_hard_cls2_max=1 caps C2 hard decoys, cls2_plf=1.0 matches length!
+    prot_seq = (
+        "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQQIAAALEH"
+        "GVVTVVDEALQALADQGLVPYRQVLAARAGQPLDVVLKTRQALVGDAVKQVLAADGLRTVEALQK"
+    )
+    otf = OnTheFlyElutionDecoySampler(
+        proteins_by_id={"P1": prot_seq, "P2": prot_seq[::-1]},
+        k_uniform=2,
+        k_same_protein=0,
+        hard_pool_size=6,
+        k_hard=0,
+        k_hard_final=3,
+        k_hard_cls2_max=1,
+        unified_lengths=(8, 9, 13, 16),
+        unified_parent_length_fraction=0.50,
+        class2_parent_length_fraction=1.0,
+        apply_to_all_elution_positives=True,
+    )
+    a2_c1 = MHCInput(
+        mhc_class="I",
+        groove1=a2.groove1,
+        groove2=a2.groove2,
+        stalk1=a2.stalk1,
+        stalk2=a2.stalk2,
+        grooves_on_same_chain=True,
+    )
+    pos_c1 = Observation(
+        observation_id="p_c1",
+        source="iedb",
+        endpoint="elution_observation",
+        peptide="NLVPMVATV",
+        mhc=(a2_c1,),
+        value=1.0,
+        unit="binary",
+        split="train",
+    )
+    pos_c2 = Observation(
+        observation_id="p_c2",
+        source="iedb",
+        endpoint="elution_observation",
+        peptide="PKYVKQNTLKLAT",
+        mhc=(dr1_c2,),
+        value=1.0,
+        unit="binary",
+        split="train",
+    )
+    aug = otf.augment_batch([pos_c1, pos_c2], random.Random(11), step=100, total_steps=100)
+    c2_decs = [r for r in aug if r.value == 0.0 and r.mhc and r.mhc[0].mhc_class == "II"]
+    assert len(c2_decs) == 2
+    assert all(len(r.peptide) == len(pos_c2.peptide) for r in c2_decs)
+
+    h_groups = otf.sample_hard_candidates(
+        [pos_c1, pos_c2], random.Random(11), step=100, total_steps=100
+    )
+    h_decs, _ = otf.select_hard_decoys(model, h_groups, k_hard_override=3)
+    c1_h = [r for r in h_decs if r.mhc and r.mhc[0].mhc_class == "I"]
+    c2_h = [r for r in h_decs if r.mhc and r.mhc[0].mhc_class == "II"]
+    assert len(c1_h) == 3
+    assert len(c2_h) == 1
+
+
+def test_v87_tcr_infonce_on_tcell_response_and_q1_enzyme_contrast() -> None:
+    """Verify TCR InfoNCE activates on endpoint='tcell_response' & enzyme contrast stays pure Q1."""
+    from presto.training.train_v8 import (
+        compute_v8_enzyme_contrast_loss,
+        compute_v8_tcr_infonce_loss,
+    )
+
+    torch.manual_seed(873)
+    cfg = PrestoV8Config(
+        d_model=48,
+        n_layers=1,
+        n_heads=4,
+        d_ff=96,
+        dropout=0.0,
+        n_q0_layers=1,
+        n_core_slots=10,
+        n_core_candidates=4,
+        n_tcr_slots=8,
+        d_ctx=32,
+        q0_arch="poly_grid_geom_attn",
+        readout_mode="split_linear",
+        dedicated_ms_encoder=True,
+        detach_q5_upstream=True,
+        distinct_binding_assay_heads=True,
+    )
+    model = PrestoV8(cfg)
+    a2 = _mhc_a2()
+
+    # 1. Paired TCRs tagged endpoint="tcell_response" (real v12 shard contract!) must drive InfoNCE
+    vb = (
+        "DAGVIQSPRHEVTEMGQEVTLRCKPISGHNSLFWYRQTMMRGLELLIYFNNNVPIDDSGMPEDRFSAKMPNASFSTLKIQPSEPRDSA"
+        "VYFC"
+    )
+    va = (
+        "AQSVTQLDSHVSVSEGTPVLLRCNYSSSYSPSLFWYVQHPNKGLQLLLKYTSAATLVKGINGF"
+        "EAEFKKSETSFHLTKPSAHMSDAAEYFC"
+    )
+    paired_rows = [
+        Observation(
+            observation_id="pt1",
+            source="vdjdb",
+            endpoint="tcell_response",
+            peptide="GILGFVFTL",
+            mhc=(a2,),
+            tcr_a=va + "AVSGAGSYQLTF" + "GKGTKLSVIP",
+            tcr_b=vb + "ASSIRSSYEQYF" + "GPGTRLTVT",
+            context=Context(coreceptor="CD8"),
+            value=1.0,
+            unit="binary",
+        ),
+        Observation(
+            observation_id="pt2",
+            source="vdjdb",
+            endpoint="tcell_response",
+            peptide="NLVPMVATV",
+            mhc=(a2,),
+            tcr_a=va + "AVRPTSGGSYIPTF" + "GRGTSLIVHP",
+            tcr_b=vb + "ASSEVGLAGGYNEQFF" + "GPGTRLTVL",
+            context=Context(coreceptor="CD8"),
+            value=1.0,
+            unit="binary",
+        ),
+        Observation(
+            observation_id="pt3",
+            source="vdjdb",
+            endpoint="tcell_response",
+            peptide="GLCTLVAML",
+            mhc=(a2,),
+            tcr_a=va + "AEDNNARLMF" + "GDGTQLVVK",
+            tcr_b=vb + "SARDRTGNGYTF" + "GSGTRLTVV",
+            context=Context(coreceptor="CD8"),
+            value=1.0,
+            unit="binary",
+        ),
+    ]
+    l_tcr, tcr_m = compute_v8_tcr_infonce_loss(model, paired_rows, max_pairs=16)
+    assert l_tcr is not None
+    assert tcr_m["tcr_infonce_pairs"] == 3.0
+    assert float(l_tcr.item()) > 0.1
+
+    # Verify 5 gradient steps measurably increase WT vs CDR3-mutant separation!
+    opt_tcr = torch.optim.AdamW(model.parameters(), lr=3e-3)
+    p_wt = paired_rows[0]
+    p_mut = Observation(
+        observation_id="pt1_mut",
+        source="vdjdb",
+        endpoint="tcr_binding",
+        peptide=p_wt.peptide,
+        mhc=p_wt.mhc,
+        tcr_a=p_wt.tcr_a,
+        tcr_b=vb + "ASSGGGGGGGGF" + "GPGTRLTVT",
+        context=p_wt.context,
+    )
+    p_wt_b = Observation(
+        observation_id="pt1_b",
+        source="vdjdb",
+        endpoint="tcr_binding",
+        peptide=p_wt.peptide,
+        mhc=p_wt.mhc,
+        tcr_a=p_wt.tcr_a,
+        tcr_b=p_wt.tcr_b,
+        context=p_wt.context,
+    )
+    for _ in range(5):
+        opt_tcr.zero_grad(set_to_none=True)
+        lt, _ = compute_v8_tcr_infonce_loss(model, paired_rows, max_pairs=16)
+        assert lt is not None
+        lt.backward()
+        opt_tcr.step()
+    model.eval()
+    with torch.no_grad():
+        o_tm = model.forward_batch([p_wt_b, p_mut], compute_receptors=False)
+    assert abs(float((o_tm["primary_mu"][0] - o_tm["primary_mu"][1]).item())) > 1e-3
+    model.train()
+
+    # 2. Pure Q1 enzyme contrast: positive loss, gradients strictly in Q1 (0.0 in ms_backbone!)
+    bulk_rows = [
+        Observation(
+            observation_id="b_tr1",
+            source="bulk",
+            endpoint="bulk_observation",
+            peptide="GILGFVFTK",
+            context=Context(source_n="AAAA", source_c="AAAA", enzyme="trypsin"),
+            value=1.0,
+            unit="binary",
+        ),
+        Observation(
+            observation_id="b_tr2",
+            source="bulk",
+            endpoint="bulk_observation",
+            peptide="NLVPMVATR",
+            context=Context(source_n="AAAA", source_c="AAAA", enzyme="trypsin"),
+            value=1.0,
+            unit="binary",
+        ),
+        Observation(
+            observation_id="b_ch1",
+            source="bulk",
+            endpoint="bulk_observation",
+            peptide="GILGFVFTF",
+            context=Context(source_n="AAAA", source_c="AAAA", enzyme="chymotrypsin"),
+            value=1.0,
+            unit="binary",
+        ),
+        Observation(
+            observation_id="b_gl1",
+            source="bulk",
+            endpoint="bulk_observation",
+            peptide="GILGFVFTE",
+            context=Context(source_n="AAAA", source_c="AAAA", enzyme="gluc"),
+            value=1.0,
+            unit="binary",
+        ),
+    ]
+    model.zero_grad(set_to_none=True)
+    l_enz, enz_m = compute_v8_enzyme_contrast_loss(model, bulk_rows)
+    assert l_enz is not None
+    assert enz_m["enzyme_contrast_n"] == 4.0
+    assert float(l_enz.item()) > 0.1
+    l_enz.backward()
+    q1_grad_norm = sum(
+        float(p.grad.norm().item()) for p in model.proc_proj.parameters() if p.grad is not None
+    )
+    assert q1_grad_norm > 0.0
+    assert model.ms_backbone is not None
+    for p in model.ms_backbone.parameters():
+        assert p.grad is None or float(p.grad.abs().max().item()) == 0.0

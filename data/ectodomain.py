@@ -475,6 +475,7 @@ def resolve_mhc(
                 mhc_class="II",
                 species1=sp1,
                 species2=sp2,
+                grooves_on_same_chain=False,
                 stalk1=s1,
                 stalk2=s2,
                 provenance={"resolved_allele": raw},
@@ -503,6 +504,7 @@ def resolve_mhc(
             mhc_class="II",
             species1=getattr(rec_a, "species", None) or sp,
             species2=sp,
+            grooves_on_same_chain=False,
             stalk1=s1,
             stalk2=s2,
             provenance={"resolved_allele": raw},
@@ -524,6 +526,7 @@ def resolve_mhc(
         mhc_class=mc if mc in ("I", "II") else None,
         species1=sp,
         species2=sp,
+        grooves_on_same_chain=(mc == "I") if mc in ("I", "II") else None,
         stalk1=s1,
         stalk2=s2,
         provenance={"resolved_allele": raw},
@@ -533,9 +536,28 @@ def resolve_mhc(
 
 
 def ensure_4domain_mhc(mhc: MHCInput, *, default_species: str | None = None) -> MHCInput:
-    """Return ``mhc`` unchanged if both stalks are set, else fill from provenance/defaults."""
+    """Hydrate missing membrane-proximal stalks and physical ``grooves_on_same_chain``."""
+    mc_hint = (mhc.class_override or mhc.mhc_class or "").upper()
+    inferred_sc = (
+        mhc.grooves_on_same_chain
+        if mhc.grooves_on_same_chain is not None
+        else ((mc_hint == "I") if mc_hint in ("I", "II") else None)
+    )
     if mhc.stalk1 and mhc.stalk2:
-        return mhc
+        if mhc.grooves_on_same_chain is not None or inferred_sc is None:
+            return mhc
+        return MHCInput(
+            groove1=mhc.groove1,
+            groove2=mhc.groove2,
+            mhc_class=mhc.mhc_class,
+            class_override=mhc.class_override,
+            species1=mhc.species1,
+            species2=mhc.species2,
+            provenance=mhc.provenance,
+            grooves_on_same_chain=inferred_sc,
+            stalk1=mhc.stalk1,
+            stalk2=mhc.stalk2,
+        )
     prov_allele = (
         mhc.provenance.get("allele")
         or mhc.provenance.get("resolved_allele")
@@ -544,6 +566,15 @@ def ensure_4domain_mhc(mhc: MHCInput, *, default_species: str | None = None) -> 
     if prov_allele:
         try:
             resolved = resolve_mhc(str(prov_allele), species=mhc.species1 or default_species)
+            sc_out = (
+                mhc.grooves_on_same_chain
+                if mhc.grooves_on_same_chain is not None
+                else (
+                    resolved.grooves_on_same_chain
+                    if resolved.grooves_on_same_chain is not None
+                    else inferred_sc
+                )
+            )
             return MHCInput(
                 groove1=mhc.groove1,
                 groove2=mhc.groove2,
@@ -552,13 +583,13 @@ def ensure_4domain_mhc(mhc: MHCInput, *, default_species: str | None = None) -> 
                 species1=mhc.species1 or resolved.species1,
                 species2=mhc.species2 or resolved.species2,
                 provenance=mhc.provenance,
-                grooves_on_same_chain=mhc.grooves_on_same_chain,
+                grooves_on_same_chain=sc_out,
                 stalk1=mhc.stalk1 or resolved.stalk1,
                 stalk2=mhc.stalk2 or resolved.stalk2,
             )
         except Exception:
             pass
-    mc = (mhc.class_override or mhc.mhc_class or "I").upper()
+    mc = mc_hint if mc_hint in ("I", "II") else "I"
     s1 = mhc.stalk1 or _locus_ig_fallback("HLA-A" if mc == "I" else "HLA-DRA", mc)
     s2 = mhc.stalk2 or (
         resolve_b2m_sequence(mhc.species1 or default_species)
@@ -573,7 +604,9 @@ def ensure_4domain_mhc(mhc: MHCInput, *, default_species: str | None = None) -> 
         species1=mhc.species1,
         species2=mhc.species2,
         provenance=mhc.provenance,
-        grooves_on_same_chain=mhc.grooves_on_same_chain,
+        grooves_on_same_chain=(
+            mhc.grooves_on_same_chain if mhc.grooves_on_same_chain is not None else (mc == "I")
+        ),
         stalk1=s1,
         stalk2=s2,
     )

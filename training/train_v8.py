@@ -246,6 +246,7 @@ class _V8BatchPlan:
     tc_rank_groups: int
     dock_n: int
     core_align_n: int
+    total_cands: int
     active_core_fams: tuple[str, ...]
     fixed_famo_weights: dict[str, float] | None
 
@@ -310,6 +311,7 @@ def _build_v8_plan(
     aff_reg_w = qual_w = stab_w = proc_w = elut_w = qabund_cal_w = msdet_w = tc_w = 0.0
     dock_n = 0
     core_align_n = 0
+    total_cands = sum(len(r.mhc) for r in rows if r.mhc)
 
     aff_y: list[float] = []
     aff_g: list[tuple[Any, ...] | None] = []
@@ -497,6 +499,7 @@ def _build_v8_plan(
         tc_rank_groups=_count_eligible_pair_groups(tc_y, tc_g, min_diff=0.5),
         dock_n=dock_n,
         core_align_n=core_align_n,
+        total_cands=total_cands,
         active_core_fams=tuple(active),
         fixed_famo_weights=fixed_w,
     )
@@ -609,6 +612,7 @@ def _compute_v8_chunk(
     docking_loss_weight: float = 0.25,
     tcell_rank_weight: float = 0.15,
     core_align_weight: float = 0.0,
+    pres_residual_l2_weight: float = 0.0,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     b = model.forward_batch(rows, receptors=receptors, compute_receptors=True)
     mu: torch.Tensor = b["primary_mu"]
@@ -1137,6 +1141,13 @@ def _compute_v8_chunk(
                 total = total + float(core_align_weight) * ca_loss
                 metrics["loss_core_align"] = float(ca_loss.detach().item())
 
+    # 12. Exact-microbatch-parity L2 anchor on WT presentation residual (never penalizes KOs!)
+    c_delta_wt: torch.Tensor | None = b.get("c_delta_wt")
+    if pres_residual_l2_weight > 0.0 and plan.total_cands > 0 and c_delta_wt is not None:
+        pr_l2 = (c_delta_wt.float().pow(2).sum() / float(plan.total_cands)).to(dtype=dt)
+        total = total + float(pres_residual_l2_weight) * pr_l2
+        metrics["loss_pres_residual_l2"] = float(pr_l2.detach().item())
+
     if not total.requires_grad:
         total = total.requires_grad_(True)
     metrics["loss_total"] = float(total.detach().item())
@@ -1406,18 +1417,19 @@ def compute_v8_tcr_infonce_loss(
     rows: Sequence[Observation],
     *,
     temperature: float = 0.25,
-    max_pairs: int = 24,
+    max_pairs: int = 32,
 ) -> tuple[torch.Tensor | None, dict[str, float]]:
     """Frequency-balanced symmetric CLIP/InfoNCE contrast over real paired ``(pMHC, TCR)`` rows.
 
     NEVER fabricates fake TCR negatives for rows without a TCR! Uses only real positive paired
-    ``(pMHC_i, TCR_i)`` observations in the batch so every TCR and every pMHC appears symmetrically
-    as positive and negative (preventing VDJdb frequency-shortcutting).
+    ``(pMHC_i, TCR_i)`` observations in the batch (across ``tcell_response``, ``tcr_binding``,
+    and ``tcr_response``) so every TCR and every pMHC appears symmetrically as positive and
+    negative (preventing VDJdb frequency-shortcutting).
     """
     selected: list[Observation] = []
     seen_exact: set[tuple[str, str, str, str, str]] = set()
     for row in rows:
-        if row.endpoint not in ("tcr_binding", "tcr_response"):
+        if row.endpoint not in ("tcell_response", "tcr_binding", "tcr_response"):
             continue
         if not row.mhc or not (row.tcr_a or row.tcr_b):
             continue
@@ -1528,8 +1540,9 @@ def compute_v8_tcr_infonce_loss(
     zt_e = z_tcr_mat.reshape(m_n * m_n, d)
     z_rc = model.recog_interact(zb_e, zm_e, zcr_e, zt_e)
     e_tb = model.output_types.embed_canonical("tcr_binding", device=dev, dtype=dt)
-    logits_flat, _ = model.readout(z_rc, e_tb.unsqueeze(0).expand(m_n * m_n, -1))
-    s_mat = logits_flat.view(m_n, m_n).float()
+    e_tr = model.output_types.embed_canonical("tcr_response", device=dev, dtype=dt)
+    logits_tb, _ = model.readout(z_rc, e_tb.unsqueeze(0).expand(m_n * m_n, -1))
+    logits_tr, _ = model.readout(z_rc, e_tr.unsqueeze(0).expand(m_n * m_n, -1))
 
     # Mask false negatives off-diagonal where pMHC_i == pMHC_j or TCR_i == TCR_j
     fn_mask = torch.zeros((m_n, m_n), dtype=torch.bool, device=dev)
@@ -1539,21 +1552,108 @@ def compute_v8_tcr_infonce_loss(
                 fn_mask[i, j] = True
 
     tau = max(float(temperature), 0.05)
-    s_masked = s_mat.masked_fill(fn_mask, -1e4) / tau
     targets = torch.arange(m_n, device=dev)
     valid_rows = (~fn_mask).sum(dim=1) >= 2
     valid_cols = (~fn_mask).sum(dim=0) >= 2
     parts: list[torch.Tensor] = []
-    if bool(valid_rows.any().item()):
-        parts.append(F.cross_entropy(s_masked[valid_rows], targets[valid_rows]))
-    if bool(valid_cols.any().item()):
-        parts.append(F.cross_entropy(s_masked.T[valid_cols], targets[valid_cols]))
+    for logits_flat in (logits_tb, logits_tr):
+        s_mat = logits_flat.view(m_n, m_n).float()
+        s_masked = s_mat.masked_fill(fn_mask, -1e4) / tau
+        if bool(valid_rows.any().item()):
+            parts.append(F.cross_entropy(s_masked[valid_rows], targets[valid_rows]))
+        if bool(valid_cols.any().item()):
+            parts.append(F.cross_entropy(s_masked.T[valid_cols], targets[valid_cols]))
     if not parts:
         return None, {}
     loss = torch.stack(parts).mean().to(dtype=dt)
     return loss, {
         "loss_tcr_infonce": float(loss.detach().item()),
         "tcr_infonce_pairs": float(m_n),
+    }
+
+
+def compute_v8_enzyme_contrast_loss(
+    model: PrestoV8,
+    rows: Sequence[Observation],
+    *,
+    temperature: float = 0.50,
+    max_rows: int = 32,
+) -> tuple[torch.Tensor | None, dict[str, float]]:
+    """Pure-Q1 protease specificity contrast across distinct enzymes (ZERO Q4 MS bias!).
+
+    Takes positive enzyme-labeled rows (``bulk_observation``, ``digest_observation``,
+    ``proteasome_observation``) across >=2 distinct enzymes in the batch (e.g. trypsin,
+    chymotrypsin, Lys-C, Glu-C, c20S, CatS, CatL) and contrasts each peptide+flanks scored
+    under its true enzyme against the other enzymes in Q1 cleavage space only. Because the
+    peptide sequence is identical across enzyme candidates, MS detectability cancels identically.
+    """
+    from ..data.biology_sequences import resolve_enzyme_sequences
+
+    by_enz: dict[str, list[Observation]] = {}
+    for row in rows:
+        if row.endpoint not in (
+            "bulk_observation",
+            "digest_observation",
+            "proteasome_observation",
+        ):
+            continue
+        if row.value is None or float(row.value) < 0.5:
+            continue
+        enz = str(row.context.enzyme or "").strip().lower()
+        if not enz or enz == "none":
+            continue
+        if not resolve_enzyme_sequences(enz):
+            continue
+        by_enz.setdefault(enz, []).append(row)
+
+    if len(by_enz) < 2:
+        return None, {}
+
+    enz_names = sorted(by_enz.keys())
+    per_e = max(1, int(max_rows) // len(enz_names))
+    selected: list[Observation] = []
+    targets_l: list[int] = []
+    for e_idx, enz in enumerate(enz_names):
+        for r in by_enz[enz][:per_e]:
+            selected.append(r)
+            targets_l.append(e_idx)
+    if len(selected) < 2:
+        return None, {}
+
+    dev = next(model.parameters()).device
+    dt = next(model.parameters()).dtype
+    z_proc = model._encode_processing_junctions(selected, device=dev, dtype=dt)  # (N, d)
+    enz_seq_bag: list[str] = []
+    enz_chunks: dict[str, tuple[str, ...]] = {}
+    for enz in enz_names:
+        ch = resolve_enzyme_sequences(enz)
+        enz_chunks[enz] = ch
+        enz_seq_bag.extend(ch)
+    enc_pooled, _ = model._encode_all(enz_seq_bag)
+    enz_vecs_list: list[torch.Tensor] = []
+    for enz in enz_names:
+        ev = model.ctx_encoder._pool_protein_chunks(enz_chunks[enz], enc_pooled)
+        enz_vecs_list.append(
+            ev.to(device=dev, dtype=dt)
+            if ev is not None
+            else model.default_enzyme_vec.to(device=dev, dtype=dt)
+        )
+    enz_mat = torch.stack(enz_vecs_list, dim=0)  # (E, d)
+    n_sel, d = z_proc.shape
+    n_enz = enz_mat.size(0)
+    zp_e = z_proc.unsqueeze(1).expand(n_sel, n_enz, d).reshape(n_sel * n_enz, d)
+    ez_e = enz_mat.unsqueeze(0).expand(n_sel, n_enz, d).reshape(n_sel * n_enz, d)
+    z_pe = model.proc_enzyme_node(zp_e, ez_e)
+    e_clv = model.output_types.embed_canonical("processing_cleavage", device=dev, dtype=dt)
+    logits_flat, _ = model.readout(z_pe, e_clv.unsqueeze(0).expand(n_sel * n_enz, -1))
+    s_mat = logits_flat.view(n_sel, n_enz).float() / max(float(temperature), 0.05)
+    tgt = torch.tensor(targets_l, dtype=torch.long, device=dev)
+    loss = F.cross_entropy(s_mat, tgt).to(dtype=dt)
+    acc = float((s_mat.argmax(dim=-1) == tgt).float().mean().item())
+    return loss, {
+        "loss_enzyme_contrast": float(loss.detach().item()),
+        "enzyme_contrast_acc": acc,
+        "enzyme_contrast_n": float(n_sel),
     }
 
 
@@ -2019,6 +2119,8 @@ def train_step_v8(
     docking_loss_weight: float = 0.25,
     tcell_rank_weight: float = 0.15,
     core_align_weight: float = 0.0,
+    pres_residual_l2_weight: float = 0.0,
+    enzyme_contrast_weight: float = 0.0,
     nested_sister_pairs: Sequence[tuple[Observation, Observation]] = (),
     nested_consistency_weight: float = 0.0,
     apc_contrast_rows: Sequence[Observation] = (),
@@ -2078,6 +2180,7 @@ def train_step_v8(
                 docking_loss_weight=docking_loss_weight,
                 tcell_rank_weight=tcell_rank_weight,
                 core_align_weight=core_align_weight,
+                pres_residual_l2_weight=pres_residual_l2_weight,
             )
         _backward(lc)
         for k, v in mc.items():
@@ -2142,6 +2245,16 @@ def train_step_v8(
             agg.update(tim)
             agg["loss_total"] = agg.get("loss_total", 0.0) + float(tcr_infonce_weight) * float(
                 til.detach().item()
+            )
+
+    if rows and enzyme_contrast_weight > 0.0:
+        with amp_ctx:
+            ezl, ezm = compute_v8_enzyme_contrast_loss(model, rows)
+        if ezl is not None:
+            _backward(float(enzyme_contrast_weight) * ezl)
+            agg.update(ezm)
+            agg["loss_total"] = agg.get("loss_total", 0.0) + float(enzyme_contrast_weight) * float(
+                ezl.detach().item()
             )
 
     if mhc_pretrain_inputs and mhc_pretrain_weight > 0.0:
@@ -2370,6 +2483,7 @@ __all__ = [
     "compute_v8_apc_contrast_loss",
     "compute_v8_coreceptor_swap_loss",
     "compute_v8_dia_dda_contrast_loss",
+    "compute_v8_enzyme_contrast_loss",
     "compute_v8_mhc_pretrain_loss",
     "compute_v8_nested_consistency_loss",
     "compute_v8_tcr_infonce_loss",

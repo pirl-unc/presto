@@ -20,6 +20,7 @@ if [[ "${BACKEND}" == "modal" ]]; then
 fi
 
 POOL_CAP="${PRESTO_POOL_CAP:-full_corpus}"
+EVAL_EVERY="${PRESTO_EVAL_EVERY:-250}"
 BATCH_SIZE="${PRESTO_BATCH_SIZE:-512}"
 LR="${PRESTO_LR:-4.5e-4}"
 if [[ "${GPU}" == "L4" ]]; then
@@ -42,7 +43,7 @@ fi
   --batch-size "${BATCH_SIZE}" \
   --lr "${LR}" \
   --warmup-steps 200 \
-  --eval-every-steps 500 \
+  --eval-every-steps "${EVAL_EVERY}" \
   --seed "${SEED}" \
   --unified-corpus-dir 2026-12-17_presto-v12-unified \
   --use-wave10-shards \
