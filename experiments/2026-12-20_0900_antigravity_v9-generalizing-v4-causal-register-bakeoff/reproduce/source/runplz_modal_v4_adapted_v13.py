@@ -31,10 +31,10 @@ import shutil
 import time
 from typing import Any
 
-from runplz import App, Image, ModalConfig
+from runplz import App, ColabConfig, Image, ModalConfig
 
 EXP_NAME = "2026-12-20_0900_antigravity_v9-generalizing-v4-causal-register-bakeoff"
-VOLUME_NAME = "presto-checkpoints"
+VOLUME_NAME = os.environ.get("PRESTO_MODAL_VOLUME", "presto-checkpoints")
 CORPUS_VOL_DIR = "2026-12-20_presto-v13-unified"
 VAL_EXTRAS_VOL_DIR = "2026-12-06_full-hitlist281-maxdata-parquet"
 V49_EXP_DIR = "2026-12-06_1435_antigravity_presto-v49-maxdata-bio-priors-topology"
@@ -43,7 +43,19 @@ ORIG_PARENT_REL = (
     "2026-11-17_1155_codex_shared-presentation-expansion/fits/expanded-state-sqrt-s42-n6000"
 )
 PROC_EXP = "2026-11-17_2330_codex_affinity-conditioned-processing"
-REQUESTED_GPU = os.environ.get("PRESTO_MODAL_GPU", "H100!")
+REQUESTED_GPU = (
+    os.environ.get("PRESTO_GPU")
+    or os.environ.get("PRESTO_MODAL_GPU")
+    or os.environ.get("PRESTO_COLAB_GPU")
+    or "A100"
+)
+_GPU_UPPER = REQUESTED_GPU.upper()
+_MIN_VRAM_GB = (
+    75
+    if ("H100" in _GPU_UPPER or "H200" in _GPU_UPPER or "A100-80" in _GPU_UPPER)
+    else (38 if "A100" in _GPU_UPPER else (14 if "T4" in _GPU_UPPER else 20))
+)
+_COLAB_HIGH_MEM = "A100" not in _GPU_UPPER and "H100" not in _GPU_UPPER
 
 ARM_PRESETS: dict[str, dict[str, Any]] = {
     "A1_v4_adapted_v13": {
@@ -123,6 +135,49 @@ image = (
 )
 
 
+def _resolve_local_modal_env() -> dict[str, str]:
+    tid = os.environ.get("MODAL_TOKEN_ID", "").strip()
+    tsec = os.environ.get("MODAL_TOKEN_SECRET", "").strip()
+    if tid and tsec:
+        return {"MODAL_TOKEN_ID": tid, "MODAL_TOKEN_SECRET": tsec}
+    cfg = Path.home() / ".modal.toml"
+    if not cfg.exists():
+        return {}
+    try:
+        import tomllib
+
+        data = tomllib.loads(cfg.read_text(encoding="utf-8"))
+        for prof in data.values():
+            if isinstance(prof, dict) and prof.get("token_id") and prof.get("token_secret"):
+                if prof.get("active"):
+                    return {
+                        "MODAL_TOKEN_ID": str(prof["token_id"]),
+                        "MODAL_TOKEN_SECRET": str(prof["token_secret"]),
+                    }
+        for prof in data.values():
+            if isinstance(prof, dict) and prof.get("token_id") and prof.get("token_secret"):
+                return {
+                    "MODAL_TOKEN_ID": str(prof["token_id"]),
+                    "MODAL_TOKEN_SECRET": str(prof["token_secret"]),
+                }
+    except Exception:
+        return {}
+    return {}
+
+
+_BASE_ENV = {
+    "OMP_NUM_THREADS": "4",
+    "MKL_NUM_THREADS": "4",
+    "PYTHONDONTWRITEBYTECODE": "1",
+    "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+    "PRESTO_MODAL_VOLUME": VOLUME_NAME,
+    "PRESTO_GPU": REQUESTED_GPU,
+    "PRESTO_MODAL_GPU": REQUESTED_GPU,
+    "PRESTO_COLAB_GPU": REQUESTED_GPU,
+    **_resolve_local_modal_env(),
+}
+
+
 def _make_modal_config() -> ModalConfig:
     try:
         return ModalConfig(detach=True, exclude=_REPO_EXCLUDES)
@@ -130,23 +185,31 @@ def _make_modal_config() -> ModalConfig:
         return ModalConfig(detach=True)
 
 
-app = App("presto-v9-bakeoff-a1-v4-adapted-v13", modal_config=_make_modal_config())
+app = App(
+    "presto-v9-bakeoff-a1-v4-adapted-v13",
+    modal_config=_make_modal_config(),
+    colab_config=ColabConfig(
+        auth="oauth2",
+        high_mem=_COLAB_HIGH_MEM,
+        fallback_to_standard_mem=True,
+        on_finish="stop",
+        max_runtime_seconds=36000,
+        exclude=_REPO_EXCLUDES,
+    ),
+)
 
 
 @app.function(
     image=image,
     gpu=REQUESTED_GPU,
+    min_gpu_vram_gb=_MIN_VRAM_GB,
     min_cpu=8,
     min_memory=64,
     timeout=36000,
-    env={
-        "OMP_NUM_THREADS": "4",
-        "MKL_NUM_THREADS": "4",
-        "PYTHONDONTWRITEBYTECODE": "1",
-        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
-        "PRESTO_MODAL_VOLUME": VOLUME_NAME,
-    },
-    volumes={"/volume": VOLUME_NAME, "/out": "presto-runplz-out"},
+    env=_BASE_ENV,
+    volumes={"/volume": VOLUME_NAME, "/out": "presto-runplz-out"}
+    if os.environ.get("PRESTO_MOUNT_VOLUME") == "1"
+    else {},
 )
 def train_and_eval_arm(
     arm_name: str = "A1_v4_adapted_v13",
@@ -292,9 +355,10 @@ def train_and_eval_arm(
     for fname, _, _, _ in CANONICAL_CORPUS_SHARDS:
         if not include_untyped and "untyped" in fname:
             continue
-        src_vol = Path("/volume") / CORPUS_VOL_DIR / fname
-        if src_vol.is_file():
+        try:
             _fetch(f"{CORPUS_VOL_DIR}/{fname}")
+        except Exception:
+            pass
 
     corpus_local_dir = stage / CORPUS_VOL_DIR
     sources, target_otf_sources = discover_corpus_sources(
@@ -962,28 +1026,46 @@ def train_and_eval_arm(
             eval_model.train(was_training)
         return metrics, arrays
 
-    # 3. Durable Modal Volume sync + periodic mid-training validation trajectory
-    vol_fit_dir = Path("/volume") / EXP_NAME / "fits" / arm_name
-    vol_fit_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(manifest_path, vol_fit_dir / "manifest.json")
-    vol.commit()
+    # 3. Durable Modal Volume sync (works on both mounted Modal /volume AND Colab batch_upload!)
+    vol_prefix = f"{EXP_NAME}/fits/{arm_name}"
+    mounted_vol = Path("/volume") if Path("/volume").is_dir() else None
+
+    def _sync_files(files: list[Path]) -> None:
+        valid = [p for p in files if p.is_file() and p.stat().st_size > 0]
+        if not valid:
+            return
+        if mounted_vol is not None:
+            dst_dir = mounted_vol / vol_prefix
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            for p in valid:
+                shutil.copy2(p, dst_dir / p.name)
+            vol.commit()
+            return
+        try:
+            with vol.batch_upload(force=True) as batch:
+                for p in valid:
+                    batch.put_file(str(p), f"{vol_prefix}/{p.name}")
+        except Exception as exc:
+            print(f"[v9-a1] Warning: volume sync failed ({exc}); local outputs intact.", flush=True)
+
+    _sync_files([manifest_path])
 
     val_traj_path = raw_out / "val_trajectory.jsonl"
     evaluated_steps: set[int] = set()
 
     def _on_checkpoint(fit_dir: Path, step_num: int, live_model: Any, live_scales: Any) -> None:
-        copied = []
+        to_sync: list[Path] = []
         for fn in ("resume.pt", "last.pt", "selected.pt", "history.json", "telemetry.jsonl"):
             src = fit_dir / fn
             if src.is_file() and src.stat().st_size > 0:
-                shutil.copy2(src, vol_fit_dir / fn)
+                to_sync.append(src)
                 if fn in ("telemetry.jsonl", "history.json"):
                     shutil.copy2(src, out_dir / fn)
-                copied.append(fn)
-        if copied:
-            vol.commit()
+        if to_sync:
+            _sync_files(to_sync)
             print(
-                f"[v9-a1-ckpt:{arm_name}] Committed {copied} at step={step_num} -> {vol_fit_dir}",
+                f"[v9-a1-ckpt:{arm_name}] Synced {[p.name for p in to_sync]} "
+                f"at step={step_num} -> {vol_prefix}",
                 flush=True,
             )
         if (
@@ -1011,9 +1093,8 @@ def train_and_eval_arm(
             }
             with val_traj_path.open("a", encoding="utf-8") as vf:
                 vf.write(json.dumps(snap, sort_keys=True) + "\n")
-            shutil.copy2(val_traj_path, vol_fit_dir / "val_trajectory.jsonl")
             shutil.copy2(val_traj_path, out_dir / "val_trajectory.jsonl")
-            vol.commit()
+            _sync_files([val_traj_path])
             p1 = val_m["part_b_ppv"]["clsI_1to99"]
             p2 = val_m["part_b_ppv"]["clsII_1to99"]
             af = val_m["affinity"]
@@ -1048,13 +1129,13 @@ def train_and_eval_arm(
     )
 
     ckpt_src = raw_out / "last.pt"
-    shutil.copy2(ckpt_src, vol_fit_dir / "last.pt")
+    end_sync: list[Path] = [ckpt_src, manifest_path]
     for fn in ("summary.json", "history.json", "coverage.json", "telemetry.jsonl"):
         if (raw_out / fn).is_file():
-            shutil.copy2(raw_out / fn, vol_fit_dir / fn)
             shutil.copy2(raw_out / fn, out_dir / fn)
+            end_sync.append(raw_out / fn)
     shutil.copy2(manifest_path, out_dir / "manifest.json")
-    vol.commit()
+    _sync_files(end_sync)
 
     # 4. Final full held-out validation + 1:99 & 1:999 PPV + Clean HL74 + T-cell + bio-priors + .npz
     t_eval = time.monotonic()
@@ -1072,12 +1153,10 @@ def train_and_eval_arm(
     }
     with val_traj_path.open("a", encoding="utf-8") as vf:
         vf.write(json.dumps(final_snap, sort_keys=True) + "\n")
-    shutil.copy2(val_traj_path, vol_fit_dir / "val_trajectory.jsonl")
     shutil.copy2(val_traj_path, out_dir / "val_trajectory.jsonl")
 
     npz_path = out_dir / f"{arm_name}_scores.npz"
     np.savez_compressed(npz_path, **arrays)
-    shutil.copy2(npz_path, vol_fit_dir / f"{arm_name}_scores.npz")
 
     result = {
         "exp_name": EXP_NAME,
@@ -1108,8 +1187,7 @@ def train_and_eval_arm(
     }
     res_path = out_dir / f"{arm_name}_results.json"
     res_path.write_text(json.dumps(result, indent=2, sort_keys=True), encoding="utf-8")
-    shutil.copy2(res_path, vol_fit_dir / f"{arm_name}_results.json")
-    vol.commit()
+    _sync_files([val_traj_path, npz_path, res_path])
 
     ppv = metrics["part_b_ppv"]
     af = metrics["affinity"]

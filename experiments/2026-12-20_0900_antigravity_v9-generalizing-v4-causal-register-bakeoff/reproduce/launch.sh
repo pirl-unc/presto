@@ -1,34 +1,54 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Canonical Modal H100! 4-arm full-model bakeoff on Hitlist v13 (2026-12-20_presto-v13-unified)
+# Backend-agnostic 4-arm full-model bakeoff on Hitlist v13 (2026-12-20_presto-v13-unified)
+# Supports Google Colab (A100/L4) AND Modal (H100!).
 # Usage:
-#   ./launch.sh all
-#   ./launch.sh A1_v4_adapted_v13
-#   ./launch.sh A2_v9_dense_scan_dualproc
-#   ./launch.sh A3_v9_sliding_xattn_dualproc
-#   ./launch.sh A4_v9_sliding_softpocket_dualproc
+#   PRESTO_BACKEND=colab PRESTO_GPU=A100 ./launch.sh A4_v9_sliding_softpocket_dualproc
+#   PRESTO_BACKEND=colab PRESTO_GPU=A100 ./launch.sh A1_v4_adapted_v13
+#   PRESTO_BACKEND=modal PRESTO_GPU=H100! ./launch.sh all
 
 ARM="${1:-all}"
 SEED="${PRESTO_SEED:-42}"
 V4_STEPS="${PRESTO_V4_STEPS:-3500}"
 V9_STEPS="${PRESTO_V9_STEPS:-3000}"
-GPU="${PRESTO_MODAL_GPU:-H100!}"
+BACKEND="${PRESTO_BACKEND:-colab}"
+GPU="${PRESTO_GPU:-A100}"
 SIZE="${PRESTO_SIZE:-M_5.3M}"
 
 export PRESTO_GPU="${GPU}"
+export PRESTO_COLAB_GPU="${GPU}"
 export PRESTO_MODAL_GPU="${GPU}"
-export PRESTO_MOUNT_VOLUME="1"
-export MODAL_IMAGE_BUILDER_VERSION="2025.06"
+export PRESTO_COLAB_HIGH_MEM="1"
+
+BACKEND_FLAGS=()
+if [[ "${BACKEND}" == "modal" ]]; then
+  export PRESTO_MOUNT_VOLUME="1"
+  export MODAL_IMAGE_BUILDER_VERSION="2025.06"
+  BACKEND_FLAGS+=(--detach)
+fi
+
+POOL_CAP="${PRESTO_POOL_CAP:-full_corpus}"
+EVAL_EVERY="${PRESTO_EVAL_EVERY:-250}"
+V9_BATCH_SIZE="${PRESTO_BATCH_SIZE:-512}"
+V9_LR="${PRESTO_LR:-4.5e-4}"
+if [[ "${GPU}" == "L4" ]]; then
+  V9_BATCH_SIZE="${PRESTO_BATCH_SIZE:-256}"
+  V9_LR="${PRESTO_LR:-3.5e-4}"
+elif [[ "${GPU}" == "T4" ]]; then
+  POOL_CAP="${PRESTO_POOL_CAP:-uniform_450k}"
+  V9_BATCH_SIZE="${PRESTO_BATCH_SIZE:-256}"
+  V9_LR="${PRESTO_LR:-3.0e-4}"
+fi
 
 EXP_DIR="experiments/2026-12-20_0900_antigravity_v9-generalizing-v4-causal-register-bakeoff"
 RUNPLZ="/Users/iskander/code/shared-virtual-env/bin/runplz"
 
 launch_a1() {
-  echo "[launch] A1_v4_adapted_v13 (V4.9 B2 warm-start, zero thymic sidecar, Hitlist v13, ${GPU})"
-  "${RUNPLZ}" modal --detach \
+  echo "[launch] A1_v4_adapted_v13 (V4.9 B2 warm-start, zero thymic sidecar, Hitlist v13, ${BACKEND}/${GPU})"
+  "${RUNPLZ}" "${BACKEND}" ${BACKEND_FLAGS[@]+"${BACKEND_FLAGS[@]}"} \
     "${EXP_DIR}/code/runplz_modal_v4_adapted_v13.py" \
-    --outputs-dir "modal_runs/2026-12-20_v9_bakeoff_A1_v4_adapted_v13_s${SEED}" \
+    --outputs-dir "modal_runs/2026-12-20_v9_bakeoff_A1_v4_adapted_v13_s${SEED}_${BACKEND}_${GPU}" \
     --arm-name A1_v4_adapted_v13 \
     --steps "${V4_STEPS}" \
     --batch-size 192 \
@@ -41,19 +61,19 @@ launch_v9_common() {
   local run_name="$1"
   local arch_variant="$2"
   shift 2
-  echo "[launch] ${run_name} (${arch_variant}, Hitlist v13, ${GPU}, ${SIZE})"
-  "${RUNPLZ}" modal --detach \
+  echo "[launch] ${run_name} (${arch_variant}, Hitlist v13, ${BACKEND}/${GPU}, ${SIZE}, bs=${V9_BATCH_SIZE})"
+  "${RUNPLZ}" "${BACKEND}" ${BACKEND_FLAGS[@]+"${BACKEND_FLAGS[@]}"} \
     scripts/runplz_presto_v6.py \
-    --outputs-dir "modal_runs/2026-12-20_v9_bakeoff_${run_name}_s${SEED}" \
+    --outputs-dir "modal_runs/2026-12-20_v9_bakeoff_${run_name}_s${SEED}_${BACKEND}_${GPU}" \
     --run-name "${run_name}_s${SEED}" \
     --arch-variant "${arch_variant}" \
     --size-preset "${SIZE}" \
     --steps "${V9_STEPS}" \
-    --pool-cap-mode full_corpus \
-    --batch-size 512 \
-    --lr 4.5e-4 \
+    --pool-cap-mode "${POOL_CAP}" \
+    --batch-size "${V9_BATCH_SIZE}" \
+    --lr "${V9_LR}" \
     --warmup-steps 200 \
-    --eval-every-steps 250 \
+    --eval-every-steps "${EVAL_EVERY}" \
     --seed "${SEED}" \
     --unified-corpus-dir 2026-12-20_presto-v13-unified \
     --use-wave10-shards \
