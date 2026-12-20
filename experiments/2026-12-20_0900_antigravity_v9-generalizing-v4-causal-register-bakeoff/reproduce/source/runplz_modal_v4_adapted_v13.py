@@ -202,7 +202,6 @@ app = App(
 @app.function(
     image=image,
     gpu=REQUESTED_GPU,
-    min_gpu_vram_gb=_MIN_VRAM_GB,
     min_cpu=8,
     min_memory=64,
     timeout=36000,
@@ -210,6 +209,7 @@ app = App(
     volumes={"/volume": VOLUME_NAME, "/out": "presto-runplz-out"}
     if os.environ.get("PRESTO_MOUNT_VOLUME") == "1"
     else {},
+    preconditions={"gpu_count": 1, "gpu_memory_gb": _MIN_VRAM_GB, "disk_free_gb": 25},
 )
 def train_and_eval_arm(
     arm_name: str = "A1_v4_adapted_v13",
