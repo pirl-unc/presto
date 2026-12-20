@@ -1244,8 +1244,9 @@ class _SlidingRegisterBindingHead(nn.Module):
         beta_c = beta_p.float().index_select(0, c_pair_t)
         _, reg_w = _segment_logsumexp_and_softmax(-beta_c * e_cand, c_pair_t, n_pairs)
 
-        z_bind = torch.zeros((n_pairs, d), device=dev, dtype=dt).index_add_(
-            0, c_pair_t, (reg_w.to(dtype=dt).unsqueeze(-1) * z_cand).to(dtype=dt)
+        z_bind_dt = z_cand.dtype
+        z_bind = torch.zeros((n_pairs, d), device=dev, dtype=z_bind_dt).index_add_(
+            0, c_pair_t, (reg_w.to(dtype=z_bind_dt).unsqueeze(-1) * z_cand).to(dtype=z_bind_dt)
         )
         # Project candidate register weights back onto peptide positions -> contiguous pos_w
         span_box = in_core.to(dtype=torch.float32) / clens_f.unsqueeze(1).clamp_min(1.0)
@@ -1420,10 +1421,15 @@ class _LocalizedTCRAttention(nn.Module):
         v = self.to_v(kv).view(m, 2 * self.n_slots, h, dh)
         scores = torch.einsum("mhd,mshd->mhs", q.float(), k.float()) * (1.0 / math.sqrt(float(dh)))
         scores = scores.masked_fill(pad_mask.unsqueeze(1), -1e4)
-        attn = F.softmax(scores, dim=-1).to(dtype=dt)
+        attn = F.softmax(scores, dim=-1).to(dtype=v.dtype)
         ctx = self.attn_out(torch.einsum("mhs,mshd->mhd", attn, v).reshape(m, d))
-        z_sub = self.fuse(torch.cat([ctx, pa, pb, flg], dim=-1))
-        out[idx_t] = z_sub
+        z_sub = self.fuse(
+            torch.cat(
+                [ctx, pa.to(dtype=ctx.dtype), pb.to(dtype=ctx.dtype), flg.to(dtype=ctx.dtype)],
+                dim=-1,
+            )
+        )
+        out[idx_t] = z_sub.to(dtype=out.dtype)
         return out
 
     def encode_pairwise(
