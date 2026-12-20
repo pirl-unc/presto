@@ -1,5 +1,37 @@
 # Lessons
 
+## 2026-12-19
+
+- The user clarified that Hitlist training data are curated from public sources. Check the actual fitted source IDs against Hitlist's study and asset registry before describing their origin. Keep the status of the source studies separate from the destination, files, and fields proposed for transfer. A local checkout alone tells us nothing about publication status.
+
+## 2026-12-18
+
+### Repository scope
+
+- This session owns Presto. Check issue numbers against `pirl-unc/presto` before acting. If quoted text belongs to another project, flag the mismatch and stay in Presto unless the user explicitly switches the assignment. Keep branch changes, installs and publishing scoped to the assigned repository.
+
+### Lessons from the experiment archive
+
+[Full retrospective with dated evidence](../experiments/lessons.md) · [Open issues on December 18](presto-open-issues-2026-12-18.md)
+
+- **Keep the reference version with every percentage.** The [December 18 table](../experiments/2026-12-18_0710_codex_presto-recovery-controls/README.md) supersedes the December 12 denominators below for current comparisons. Use NetMHCpan 4.2 BA for Class I binding and NetMHCstabpan for stability. CD4 has no matched comparator in the archive. A change in reference alone can move a reported result above or below 100%.
+- **Name the comparison before naming a winner.** EXP-21's March result depended on assay information at prediction time. In November a pooled improvement coincided with a worse equal-study estimate. Record the information available at inference, split unit, aggregation and baseline for each claim.
+- **Preserve the measurement.** Endpoint, direct or approximate provenance, units, inequality and method travel with the value. For #205, verify equivalent units in each report as well as in the loss. With a positive cutoff of ≤500, a lower bound of ≥500 is ambiguous. A lower bound of >500 is decisive.
+- **Check support per result.** October's two 7,200/900/900 splits had zero versus 71 direct Kd validation observations. A populated output, an available field and a measured result are three different claims. Show the counts behind each score, including unknowns and fallbacks.
+- **Keep inference distinct from observation.** Preserve the distinction between surface display, MS identification and signal intensity, and between recognition and measured response. Sampled backgrounds have unknown experimental status. An auxiliary prediction, surrogate or alias does not become an independent measurement.
+- **Separate score movement from model changes.** Tie handling alone changed 738 of 1,123 comparable average precision values in September. December's input-resolution check reproduced historical scores with unchanged weights. Check the evaluator, resolved inputs, cohort and code revision before attributing changes to model design.
+- **State the limits of the evidence.** Record single checkpoints, ensemble averages and externally assisted analyses separately. Show task-level metrics and paired uncertainty. Keep failed, incomplete and development-only runs visible. A successful software check cannot establish biological accuracy.
+
+### Model and interface scope
+
+- [The next standalone Presto proposal](../experiments/agents/codex/plans/2026-12-18_presto-v9.md) distinguishes a single model's results from historical per-task maxima. Check the provenance of each row. The archived `B124` entry averages three checkpoints even though it appears in the checkpoint section.
+
+- When the user asks for a new Presto model, the deliverable is a standalone trainable model with its own parameters. The user ruled out combining cached predictions. Describe interface work and archive comparisons separately, and state any limits on model work before starting a substitute task.
+
+- Keep the reported endpoint, experimental method and model readout distinct in documentation. An endpoint label such as `kd` does not establish a direct measurement. Check the assay descriptors and fallback rules before assigning a protocol.
+
+- **Start a hybrid design review with the prediction targets and their input dependencies.** Separate biological context, protocol settings, output selection and supervision for each result. Archive parity checks the adapter. It cannot validate the design of a trainable model.
+
 ## 2026-12-16
 
 - **Never pretrain the shared `SequenceEncoder` on coarse `mhc_class`/`mhc_species` classification before `Q0` binding/stability:** Controlled Exp 1 (`bench_v85d_progressive_curriculum.py`) proved that even at matched Q0 steps (`60` Q0 steps), `20` steps of coarse `mhc_class`+`mhc_species` pretraining collapsed intra-class Class II polymorphism (`IC50 II`: `0.1199 -> 0.0284`, `HL74`: `0.3067 -> 0.1365`) because coarse class/species heads incentivize clustering all human DR/DQ/DP alleles onto the same vector. Keep `stage1b_mhc_weight = 0.0` by default; any standalone MHC pretraining must be polymorphism-preserving (residue-level MLM).
@@ -667,3 +699,8 @@
 - **Check `torch.cuda.is_bf16_supported(including_emulation=False)` on Turing/Volta GPUs:** PyTorch 2.5's default `is_bf16_supported()` returns `True` on Tesla T4 via software emulation (~44 s/step fp32 speed) instead of routing to native `fp16 + GradScaler` Tensor Cores (65 vs 8 TFLOPS).
 - **Avoid coarse `mhc_class` + `mhc_species` pretraining on the shared `SequenceEncoder` before `Q0`:** Controlled Exp 1 micro-ablations proved coarse class/species pretraining collapses intra-class Class II pocket polymorphism (`IC50 II`: `0.1199 -> 0.0284`, `HL74`: `0.3067 -> 0.1365`); keep `stage1b_mhc_weight=0.0`.
 - **Keep categorical MS covariates orthogonal and low-rank (`d_ms=32 -> d_model`, zero-init with AdamW WD) and backfill missing `quantitative_ms` fields from `v12/samples.parquet` by `pmid`:** Full `d_model`-dim embeddings on 1-study vendor/antibody strings memorize study IDs, while `quantitative_ms.parquet` currently drops `fragmentation`, `alkylation_state`, and `Percolator`/`MSBooster` rescoring that are already curated in `v12/samples.parquet` (filed upstream in `pirl-unc/hitlist#1272`).
+
+## 2026-12-18 — Match the benchmark to the prediction task
+
+- Select the requested reference tool and output before looking at validation performance. Verify both the measured value and its units or rank direction against the cache. Label a higher-scoring alternative separately.
+- For the current panel, use NetMHCpan 4.2 BA for Class I IC50 and NetMHCstabpan 1.0 for stability. Eluted-ligand predictions are presentation scores. Keep their correlations with stability and CD4 responses as explicitly identified proxy checks. If there is no dedicated CD4 comparator, retain raw CD4 AUROC and decline to normalize it or fill a seven-output average.

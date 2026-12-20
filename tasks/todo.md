@@ -1,3 +1,280 @@
+# 2026-12-19 V9 and V4 observation I/O
+
+Follow the [compatibility specification](../experiments/agents/codex/plans/2026-12-19_v9-observation-io.md).
+
+- [x] Read the V4.9 inventory, modular row definitions, measured protocol records and standalone API.
+- [x] Accept existing observations and concise requests through one ordered prediction method. Keep one scoring implementation.
+- [x] Test all 12 B2 names, row-level diagnostics, label independence, portable use and exact validation replay.
+- [x] Refresh the V9 plan and examples. Record checks, limitations and the next decision.
+
+### Review
+
+[Observation replay](../experiments/2026-12-19_1914_codex_v9-observation-io/README.md) matched 10,640/10,640 V9 values, units and statuses. All 12 V4.9 B2 request names are recognized and explicitly unavailable. The interface shares one scoring path. No V4 weights or predictions were imported. The [updated plan](../experiments/agents/codex/plans/2026-12-18_presto-v9.md) retains independent mobility confirmation as the next model decision.
+
+All 43 focused tests, three package and standalone examples, scoped Ruff and ty checks passed. The full suite returned 1,068 passes and the same seven failures. Repository lint matched the 833 baseline findings. TEST and release defaults were unchanged.
+
+# 2026-12-19 Simplify V9
+
+Follow the [shared instrument study](../experiments/agents/codex/plans/2026-12-19_v9-simplicity.md). Preserve the three instrument methods, prior evidence, test seal and release defaults.
+
+- [x] Test a single shared network on the exact previous public instrument training records with one epoch choice.
+- [x] Compare the locked predictions with the calibrated network on the same rows, including missing-charge behavior, physical error, parameter counts and artifact bytes.
+- [x] Simplify the instrument interface and verify parity with the previous standalone implementation. Keep unsupported questions unavailable.
+- [x] Consolidate the current plan, usage and next decision. Preserve the historical proposal. Run focused and repository checks and close the study in the registry.
+
+### Review
+
+The [current V9 plan](../experiments/agents/codex/plans/2026-12-18_presto-v9.md) keeps the calibrated checkpoint and one `measure()` call. [Colab comparison](../experiments/2026-12-19_1747_codex_v9-shared-instruments/README.md) reduced parameters by 39.1% but increased recorded-charge mobility RMSE by 10.15%. That exceeded the 5% tolerance. Confirm mobility on an independent source next. No release or test-set changes.
+
+All 10,640 expanded answers matched, including 637 unavailable. Both documentation examples passed in package and isolated modes. All 27 focused tests and scoped Ruff and ty checks passed. Full suite had 1,052 passes and the same seven failures as before. The 833 repository lint findings matched the recorded baseline exactly. [Verification](../experiments/2026-12-19_1747_codex_v9-shared-instruments/results/checks.json)
+
+# 2026-12-19 V9 instrument challenge and follow-up plan
+
+Follow the [instrument challenge specification](../experiments/agents/codex/plans/2026-12-19_v9-instrument-challenge.md). Target all three supported instrument results. Keep prior results and test partitions frozen.
+
+- [x] Audit eligible expanded instrument observations and exclusions. Pin the comparison and training inputs.
+- [x] Fit the candidate and freeze the three-output checkpoint. Verify the standalone inference path.
+- [x] Evaluate the original matched validation IDs, compare each named baseline and report paired uncertainty and limitations.
+- [x] Run focused and repository checks, record artifacts in the experiment registry and leave a prioritized continuation plan.
+
+### Review
+
+The [instrument study](../experiments/2026-12-19_1331_codex_v9-instrument-challenge/README.md) leads all three named validation comparisons. The primary Colab model increased retention error in minutes. The separately saved exploratory calibration improved it to 6.41 minutes while preserving ranks. The [follow-up plan](../experiments/agents/codex/plans/2026-12-19_v9-follow-up.md) prioritizes independent confirmation. All 24 focused tests, five examples and standalone checks passed. The full run passed 1,049 tests and reproduced the same seven failures and 833 lint findings. Both checkpoints remain opt-in. Colab termination was confirmed on retry.
+
+# 2026-12-19 V9 without CD4/CD8 response
+
+Follow the [MS1 experiment plan](../experiments/agents/codex/plans/2026-12-19_v9-ms1-recovery.md). Preserve the two corrected Colab outputs. Exclude both response tasks. Limit new training to the remaining independent instrument question.
+
+- [x] Review source curation, assay meaning, upstream splits and the distinction between unseen and measured absence.
+- [x] Implement a versioned, pool-specific recovery proxy with backwards-compatible checkpoint loading and focused tests. The 22 focused checks passed.
+- [x] Verify all public source files and eligible rows, isolate cross-output overlaps, then solve the aggregated training system on Colab.
+- [x] Check against independent local calculations, verify predictions on all previous validation IDs, evaluate the new held-out proxy, run lint and tests and close the experiment.
+
+### Review
+
+The [three-output checkpoint and report](../experiments/2026-12-19_1317_codex_v9-ms1-recovery/README.md) preserve both previous outputs, add one protocol-specific recovery proxy and omit immune training. The Colab retry completed and both sessions stopped. Validation AUROC was 0.8185 and Brier loss was 0.12135 on 4,575 rows. Independent recomputation, isolated loading, four documentation examples, source parity and focused static checks passed. The full suite had 1,047 passes and the same seven failures. Lint repeated the same 833 findings. No change to release defaults.
+
+# 2026-12-19 V9 percentages across the result catalog
+
+Use the [comparison protocol](../experiments/agents/codex/plans/2026-12-19_v9-ms-reference.md) and the corrected Colab measurement checkpoint. Keep existing checkpoints, the six-task scoreboard and TEST unchanged.
+
+- [x] Check for matched external references and actual fitted outputs. Neither instrument output has a denominator in the six-task scoreboard.
+- [x] Set up the public instrument comparator locally in an isolated environment and verify inputs. All hashes and 4,840 replayed values and statuses match.
+- [x] Check the low mobility reference score with recorded charge as a separate diagnostic, without using the target to disambiguate records.
+- [x] Compare covered validation measurements on identical rows, save metrics and a catalog-wide table, and verify the reported ratios.
+- [x] Record the results, missing comparisons and interpretation limits in the registry.
+
+### Review
+
+[Results and reproducible comparison](../experiments/2026-12-19_1251_codex_v9-ms-reference/README.md). V9 reached 99.5% of AlphaPeptDeep's retention rank score. Mobility reached 438.5% when the reference predicted charge and 68.4% when given recorded charge. The first mobility ratio is unstable. Neither is a global SoTA denominator. Only two of 23 entries had fitted predictions. Repeated predictions and tables were identical and SciPy verified the ratios and intervals. The two scripts pass focused checks. Full checks repeated the same 833 lint findings and seven test failures, with 1,039 tests passing. TEST and the existing scoreboard were left unchanged.
+
+# 2026-12-19 Presto V9 implementation
+
+### Hitlist provenance follow-up
+
+- [x] Trace the two instrument outputs to their exact Hitlist study entries, count eligible training records and retain the accession and registry evidence.
+- [x] Check the scope of the proposed external job against these findings. Keep the checkout, individual measurements, validation data, sequence fields, run identifiers and calibration tables local. Record any remaining restriction.
+- [x] If permitted, fit the measurement coefficients on an auto-stopped Colab CPU, verify against the locked local artifact, and update the family report, experiment registry and checks. Keep all historical scores and the sealed test split unchanged.
+
+Use the [proposal](../experiments/agents/codex/plans/2026-12-18_presto-v9.md) and [implementation protocol](../experiments/agents/codex/plans/2026-12-19_presto-v9-measurements.md). Keep previous work intact and separate historical evidence from new predictions. The standalone training scope is the two instrument measurements. No immune recognition model or test split access.
+
+- [x] Review plan, lessons, experiment requirements, issue reports and available validation and measurement sources.
+- [x] Reproduce B2 from its original arrays with an eligibility ledger, missingness, censoring and evidence report. All nine raw metrics match within 1e-6. Alignment remains historical.
+- [x] Implement the public catalog and request / answer API. Test partial, conflicting, individual and batched requests.
+- [x] Audit Wave 11 and freeze the training and evaluation bundle before fitting. Colab was blocked before launch. Use the registered local CPU fallback with unchanged objective and scope.
+- [x] Fit the instrument model on Google Colab using only verified training observations from public Hitlist sources. The CPU runtime terminated.
+- [x] Verify the artifact in isolation, validate against the run mean, run project checks and document the decision and limitations.
+
+### Review
+
+The [V9 preview](../docs/presto_v9.md) includes the public API, B2 row accounting and the [Colab measurement checkpoint](../experiments/2026-12-19_1053_codex_presto-v9/results/colab/remote/presto-v9-ms.json). Automatic review initially treated the source data as private. The user's correction prompted a check of 224 public asset hashes and all 21,777 Wave 11 records. Restricting the follow-up to both Hitlist and Wave 11 training rows removed 2,140 fitted retention observations from an upstream validation study. The original local condition is preserved. No immune model was trained and TEST remained sealed.
+
+The [report](../experiments/2026-12-19_1053_codex_presto-v9/README.md) records 2,975 / 3,616 retention and 1,221 / 1,224 mobility readings scored. The Colab and corrected local fits agreed on status for all 4,840 records with maximum absolute error below 2.42e-13. The Colab CPU session terminated. All three API examples, isolation, focused checks and the 26 original focused tests passed. The post-Colab suite had 1,039 passes and the same seven known failures. The full lint log matched the baseline's 833 findings. See [verification](../experiments/2026-12-19_1053_codex_presto-v9/results/colab/verification.json).
+
+# 2026-12-18 Plan for the next standalone Presto
+
+Write a Presto-only design and evaluation plan. Use the corrected December comparison, the archive retrospective, the V4 input inventory and the V8 interface audit. Set a single-checkpoint baseline and distinguish it from the two ensemble comparisons. Describe the public questions, inputs and measurement settings, the limits of the evidence and the decisions required before a release. Keep predictions, predictors, registry entries and the sealed test set unchanged.
+
+- [x] Check repository ownership, previous decisions and the relevant archived artifacts.
+- [x] Write the plan and link it from the Codex experiment backlog and shared lessons.
+- [x] Cross-check numeric claims and links and record the scope of verification.
+
+### Review
+
+Saved the [Presto V9 proposal](../experiments/agents/codex/plans/2026-12-18_presto-v9.md) for review. Cross-checked 33 eligible archive rows, six task comparisons, the arithmetic mean of task maxima and the Class I paired interval. Verified the local links and matched the issue references to the saved GitHub snapshot. This was a documentation change. No predictor, archived result or test split changed.
+
+# 2026-12-18 Lessons across the experiment archive
+
+Save a cross-version retrospective in the repository and link it from the shared lessons file. Use the canonical experiment log and dated reports as evidence. Preserve the original reports and distinguish observations, corrections, uncertain explanations and open questions. Check Presto #205 directly and record its relevance separately from experimental evidence. No new experiments or changes to predictors.
+
+- [x] Check #205 and its status. Cross-check the log against all dated experiment reports.
+- [x] Follow up on #205. The existing constant-stub loss test passes, but isolated reports still use raw values. Reproduce with fixed numbers, verify that reporting agrees across equivalent units, and keep inclusive bounds separate from exact results.
+- [x] Extract recurring lessons about measurement, evaluation, attribution, reproducibility and evidence quality. Include concrete supporting cases from early and recent work.
+- [x] Verify citations, dates, numerical examples and relative links. Record coverage and any gaps.
+- [x] List open Presto issues and identify related commits for the two V6 audits and recent data issues.
+
+### Reporting correction scope
+
+Use the existing canonical observation transform for the isolated concentration and half-life reports and the corresponding IC50 reporting check. Only quantitative concentration endpoints belong in the concentration summaries. At a less-than-or-equal cutoff an inclusive lower bound at the cutoff is ambiguous, while a strict lower bound is decisive. Test both directions, mixed units, exact subset membership and invalid units using fixed numerical arrays. Check the existing #205 test, reporting tests and repository checks. Do not change training, model code, archived results or issue state.
+
+### Review
+
+- Saved the [retrospective](../experiments/lessons.md) and linked it from the [shared lessons](lessons.md) and the experiments index. Checked all 202 dated READMEs against the canonical log, with 200 literal directory matches. Verified the table against the archived CSV and JSON, including 24 reported values and six reference scores. The review used existing evidence without rerunning old experiments.
+- The [GitHub snapshot](presto-open-issues-2026-12-18.md) includes 55 open issues, 54 besides #205. Verified the listed commit ancestry. No issues were edited.
+- For #205, four fixed-value regressions failed before the reporting correction. All nine focused tests then passed, including five new tests, the existing V6 regression and related report checks. Focused Ruff, formatting and type checks passed. This changes isolated reports only. Historical scores were left intact and their potential exposure remains unquantified.
+- Serial `./test.sh -q` had 1,025 passes and the same seven [failure names as the clean baseline](../experiments/2026-12-18_0710_codex_presto-recovery-controls/results/verification.json). The 833 errors from `./lint.sh` matched the [baseline log](../experiments/2026-12-18_0710_codex_presto-recovery-controls/launch_logs/reference-lint.log) byte for byte. Local logs are under `/private/tmp/presto-archive-review-Zz55W8`.
+
+# 2026-12-18 Hybrid panel v2
+
+Build an opt-in, versioned result interface around the existing public predictors. Keep the original adapter, model parameters, package version and benchmark sources unchanged. This is an interface release. There is no new fitting, prediction experiment or change to the biological models.
+
+### Design and checks
+
+- [x] Inspect the existing observation schema, output names, public prediction APIs and version conventions.
+- [x] Implement a typed output catalog for molecular, processing, presentation, MS, population and individual results. Expose the applicable sample inputs, assay family and result kind independently of the native score. Reject unclassified names. Keep auxiliary identities outside the panel.
+- [x] Add a v2 report for existing panels and a drop-in wrapper for public calls. Preserve native values, uncertainty, source and status. Include only the relevant measurement fields in each description. Keep reported endpoints, native method selection, and unknown or conflicting methods distinct. Do not infer a selected candidate from an unlabelled multi-candidate result.
+- [x] Keep inferred surface display, detection, and intensity separate. Mark the existing quantity alias even after serialization. Prevent partial or missing receptor data, fallback tracks, mislabelled transport and diagnostic values from silently passing strict retrieval. Expect a stable JSON metadata view with no raw sequences, labels or score tensors.
+- [x] Test with typed request fixtures, fake public calls and a small existing native MS-only panel. Verify that filtering the returned readings leaves the original outputs unchanged. Check the input catalog, missing values, protocol scope, aliases, uncertain methods, source attribution and alignment errors.
+- [x] Document usage and limitations. Run focused static checks, repository lint and the serial test suite. Compare existing failures with the local base logs.
+
+### Review
+
+The [v2 interface](../inference/hybrid_v2.py) adds typed per-result descriptions, strict retrieval, selection and JSON metadata. Both [guide examples](../docs/hybrid_panel.md#hybrid-panel-v2) ran successfully with a stub backend. The original adapter still matches its archived source hash. No model parameters or training logic changed.
+
+All 24 panel tests passed on the final files, including 17 [v2 tests](../tests/test_hybrid_v2.py). Targeted Ruff, formatting and ty checks passed. The serial repository run collected before the final two tests had 1,018 passes and seven failures. The failure names match the [clean-commit list](../experiments/2026-12-18_0710_codex_presto-recovery-controls/results/verification.json). The final lint log matched the previous 833 findings byte for byte. Local verification logs are in `/private/tmp/presto-hybrid-v2-0ZOTxo/`.
+
+# 2026-12-18 Presentation and observation inputs
+
+Explain the three presentation-related scores and document inputs by sample type. Separate the dependencies of a fully specified result from the arguments accepted by the current software. Check the optional identity outputs, receptor fallbacks and assay settings. Documentation only.
+
+- [x] Inspect the panel, the identity outputs and the validated observation schema.
+- [x] Cross-reference each input group with the available readings and measurement context.
+- [x] Verify the table and source links and record the limits of the review.
+
+### Review
+
+The [input matrix](../docs/hybrid_panel.md#inputs-by-sample-type) covers the simultaneous V8 panel and distinguishes optional identity outputs, docking, population fallback and single-endpoint exceptions. Checked the named outputs and fallback conditions in source, all table widths and 35 local links. All seven adapter tests passed. No changes to the predictors or new performance claims.
+
+# 2026-12-18 Affinity measurement definitions
+
+Clarify how the proposed panel names binding results and records their method. Use the existing B2 and V8.6 code and assay definitions to distinguish recorded information from model defaults. Limit changes to documentation.
+
+- [x] Compare the assay schema, registered B2 tracks and V8.6 selection rules with measurement definitions.
+- [x] Distinguish concentration endpoints, source approximations, qualitative outcomes and protocol fields in the output table.
+- [x] Verify track examples, field names, links and the current adapter tests.
+
+### Review
+
+The [affinity definitions](../docs/hybrid_panel.md#which-affinity-measurement) separate endpoint, method and actual readout. Checked all 14 B2 assay descriptors against the V8 selector. Five different Kd tracks, purified EC50 and Kd via EC50 select the same readout. The source label alone cannot establish how the value was obtained. Verified 27 local links and table structure. All seven adapter tests passed. This is a documentation change only.
+
+# 2026-12-18 Hybrid output and input contract
+
+Describe the proposed interface from the perspective of each output. Separate the meaning of the target from its measurement method, list the relevant inputs and say which values are optional, diagnostic, derived or missing. Use the current code to check names and exceptions. Keep the proposal separate from current behavior and from any claim about training performance. This is a design review without model or benchmark changes.
+
+- [x] Check the modular and V8 panel outputs, input consumers and exceptions.
+- [x] Document the proposed outputs, input roles, measurement settings and availability.
+- [x] Verify the mapping against the current interfaces and identify untested assumptions.
+
+### Review
+
+The [proposed output contract](../docs/hybrid_panel.md#proposed-output-contract) maps 12 groups to sample fields and measurement settings. The review identified different delivery handling between primary and panel responses, an aliased presentation result, a row-dependent processing label and missing per-output candidate identities. All 15 document links and seven adapter tests passed. This was a documentation and source review. No model parameters changed and training performance remains untested.
+
+# 2026-12-18 Hybrid prediction panel
+
+Deliver the first hybrid described in the discussion. Use the existing modular predictions behind a typed panel shared with V8. Document and exercise the split between sequences, categorical context, measurement selectors, measurement modifiers, labels and metadata. The [plan](../experiments/agents/codex/plans/2026-12-18_hybrid-panel-parity.md) defines the benchmark and its limits.
+
+- [x] Inspect V4.9 B2 manifests, archived evaluation, V8 input paths and modular inference outputs.
+- [x] Implement and test a typed interface with explicit routes, units, availability, provenance and unmodified score values.
+- [x] Verify exact parity, task coverage, alternate-column controls and input separation on frozen validation archives. Keep TEST sealed.
+- [x] Distinguish all 7,437 scored response rows from the subset in the family macros, and check fallback counts for each.
+- [x] Run repository checks, document the API and limitations, archive results and update the registry.
+
+### Review
+
+The [adapter and routing guide](../docs/hybrid_panel.md) cover 68 fields. The [validation replay](../experiments/2026-12-18_1237_codex_hybrid-panel-parity/README.md) preserved all 897,883 compared entries and caught both deliberate column swaps. Of 7,437 B2 response rows, 7,359 enter the family macros. The corresponding fallback counts are 79 and 30. This verifies reporting compatibility only. No training or TEST access took place.
+
+All seven new tests and the focused static checks passed. The [verification record](../experiments/2026-12-18_1237_codex_hybrid-panel-parity/results/verification.json) lists the seven baseline failures, four additional parallel failures that passed serially, and unchanged repository lint findings.
+
+# 2026-12-18 Presto validation results summary
+
+Use the corrected December 18 validation tables. This is a report on existing results only. No new inference, model selection or TEST access.
+
+- [x] Reconcile selected references, available alternate predictors, scored row counts and the two archived MHCflurry presentation versions. Keep proxy outputs separate.
+- [x] Prepare two pages of results plus a V4 architecture page and a compact summary in the experiment directory. Use fixed V4 and V5 averages, the strongest single checkpoint on the six-reference mean, and historical V8.6 L4. Report raw values, percentages against the selected references and matched alternatives, and separate secondary 1:999 PPV.
+- [x] Document which historical V4 models contributed scores. Trace one concrete model (V4.9 B2) from the archived input schema and manifest through the observation-specific outputs, compare the other members and verify which fields were scored.
+- [x] Check calculations against the source rows. Inspect all rendered pages, extracted text and final links.
+
+### Review of the validation summary
+
+Verified all 67 populated ratios in the [predictor table](../experiments/2026-12-18_0710_codex_presto-recovery-controls/results/presto_predictor_comparison.csv), all five six-task means and the 93.4% V4 comparison using the highest matched external scores. Inspected the three [PDF pages](../output/pdf/presto-validation-summary.pdf), checked extracted values and local links. Matched the [V4 description](../experiments/2026-12-18_0710_codex_presto-recovery-controls/v4-architecture.md) to all eight prediction archives, the 12 B2 endpoints and its T-cell training support. The 7,437 validation rows split into 7,358 with direct track support and 79 fallback rows. Reporting only, with no changes to model code or predictions.
+
+# 2026-12-18 Correct reference selection on the live scoreboard
+
+- [x] Verify the output types against tool documentation, cache producer and canonical validation tables.
+- [x] Use NetMHCpan 4.2 BA for Class I IC50 and NetMHCstabpan 1.0 for HL74. Retain MHCflurry as a named alternate. Show CD4 AUROC without a dedicated reference and keep EL comparisons separate.
+- [x] Display a distinct complete six-reference mean, leave the seven-output mean unavailable and test missing rows and both rendering paths.
+- [x] Add a corrected table for the frozen Presto-only scores, retain the historical calculation as such, annotate the registry and run focused and repository checks.
+
+### Review of the reference correction
+
+Verified NetMHCpan 4.2 BA (0.7584) and NetMHCstabpan 1.0 (0.2903) on the cached validation rows. CD4 stays raw and the six-reference summary is labeled separately. [Revised table](../experiments/2026-12-18_0710_codex_presto-recovery-controls/results/selected_references.csv) covers 55 rows. CLI rendering and four focused tests passed. The full suite passed 996 tests with the same seven baseline failures. All 833 repository lint findings were identical to the prior log. Focused Ruff, formatting and production type checks passed.
+
+# 2026-12-18 Presto historical wins and small migration checks
+
+### Resumed work on matched validation results
+
+- [x] Recover the original scorer output and verify both benchmark file hashes.
+- [x] Check the frozen model state, scorer and run metadata against the original trajectory. Require all six scores to match for a reproduction claim. Separate discrepant runs.
+- [x] Evaluate fixed, equally weighted combinations of cached Presto validation predictions. Compare against full-coverage specialists with paired intervals, the seven headline metrics and two separately reported long-tail panels.
+- [x] Verify with independent artifact checks, focused tests, lint and full suite. Complete the experiment README, plots, manifest and canonical log.
+
+The [experiment plan](../experiments/agents/codex/plans/2026-12-18_presto-recovery-controls.md) freezes the comparisons before running them. Preserve existing V8.7 work and the sequence, processing, receptor and terminal assay interfaces. No push or full run.
+
+- [x] Read the registry, prior decisions and validation code. Identify candidate historical controls and changing references.
+- [x] Recompute historical wins on consistent metrics, separating outputs, training budgets, checkpoint selection and ensembles.
+- [x] Correct the live scoreboard's mismatched comparisons. Report pooled and macro T-cell metrics separately, compare weighted within-detector HL74 to the best matched reference, keep optional 1:999 results outside the seven-output average, and test missing input behavior.
+- [x] Run generated sampling and readout controls on Colab after automatic approval blocked transferring the checkpoint and data.
+- [x] Check the original validation metrics locally and measure uncertainty on paired frozen predictions.
+- [x] Verify code, archive results, explain limits and give a migration decision.
+
+### Review of the recovery checks
+
+[Report and plots](../experiments/2026-12-18_0710_codex_presto-recovery-controls/README.md). A missing optional resolver reproduces all 24 published L4 scores. Its remote cause was not recorded. Live validation now checks all four domains and fingerprints the resolved input. The strongest new Presto-only combination reached 89.38% on the seven headline metrics. Including the specialist itself reached 95.85%. Only Class I IC50 cleared the headline reference, with inconclusive single-study results. No promotion or TEST access. All 63 combination comparisons regenerated. Focused tests passed 90/90. The full suite had 995 passes and the seven known failures on the unchanged commit. Lint matched the prior 833 findings. Changed production files pass focused lint, formatting and Python 3.12 type checks.
+
+# 2026-12-17 Presto V8.6 General I/O Audit & V8.7 Class II + Wiring Fix Spec
+
+Full audit & spec: [docs/v86_general_io_audit.md](docs/v86_general_io_audit.md)
+
+- [x] **Level-2 Corpus Coverage Audit** (`artifacts/2026-12-17_presto-v12-unified/`, `8.39M` rows across 17 shards): Audited every sequence input, biological modulator, terminal assay modulator, and output endpoint. Caught `grooves_on_same_chain = None` on `100%` of MHC rows, `848k` prefixed `ctx.interventions` silently dropped (`transfection:HLA-DM`, `transduction:CIITA`, `inhibitor:proteasome`), `0%` T-cell protocol / TPM / `tm`, sparse `pH/T/koff/kon`, and `43k` NK rows with `coreceptor="unknown"`.
+- [x] **Level-4 Live Checkpoint Counterfactual Audit** (`V86_unified_v12_s42` Step 1,000 EMA): Verified exact `0.0` causal wall isolation across Q0/Q1/Q3/Q4/Q5, strong Class I binding (`IC50 I = 75.1%`) & `CD8↔CD4` separation (`-9.76` / `-7.39`), strong 10-axis MS (`RT=0.934`, `IM=0.702`), AND caught: (a) `delta_load` inverting Class II `c_pres_phys` (`DR01_ha` `-4.43` < `DR01_rnd` `-3.27`!), (b) `pmhc_tcr_*` blind to CDR3 mutation (`Δ=0.002`), (c) `predict_panel()` missing `coreceptor_docking`, (d) `delivery="peptide"` `-4.37` bias, (e) `trypsin_K < trypsin_L` inverted Q1 specificity.
+- [x] **Tier 1 Silent Bugfixes**: Hydrated `grooves_on_same_chain` unconditionally in `ensure_4domain_mhc` & `resolve_mhc`; added `parse_intervention_name_and_sign()` + 6 Ensembl 110 proteins (`IFI30`, `IL2`, `PSME1`, `PSME2`, `TLR2`, `TLR3`) in `data/biology_sequences.{py,json}`; split `c_delta_load = c_delta_wt + c_delta_ctx` with `pres_wt_delta_bound` + `pres_residual_l2_weight` (WT-only, never penalizing KOs) and removed OOD `delivery="peptide"` wipe in `_encode_processing_junctions`; fixed `compute_v8_tcr_infonce_loss` to include `endpoint="tcell_response"` + raised `--tcr-paired-batch-size 48`; wired `enrich_tcell_observation_context()`, aligned `_TCELL_PROTOCOL_VOCAB`, hydrated explicit `coreceptor` on `pmhc_quantity:nk_*`, and anchored `tm -> td50 (°C)` & `koff -> ln(2)/(60*half_life)`.
+- [x] **Tier 2 Class II Q0, Stability & Training Fixes**: Added dense 1-aa contiguous shift scan (`use_dense_shift_scan`, `w0 ∈ [6, 10]`), groove-conditioned localized pocket routing (`groove_conditioned_contact`), balanced 50/50 Class I/II slot entropy, same-locus Class II `AlleleSwapPool` (`min(id1, id2) < 0.94`), `k_hard_cls2_max`, `class2_parent_length_fraction=1.0`, `monoallelic_cls2_warmup_frac`, pure-Q1 `compute_v8_enzyme_contrast_loss`, temperature-smoothed `sqrt(n)` stability sampling (`_sample_sqrt_stratified` fixing the 2-row Class II radio bucket takeover caught in `V8.6` closeout), and live `paired_tcr_probe` / `q1_enzyme_probe` / `general_io_probe` in validation.
+- [x] **Tier 3 Upstream Hitlist Issues & Verification**: Filed `pirl-unc/hitlist#1615` (physical covariates + `Tm`/`koff`/`kon`), `#1616` (NK/KIR `coreceptor` + T-cell protocol covariates), and `#1617` (subcellular localization + TPM linkage). Closed out completed `V8.6` Step-1,500 baseline (`78.2%` IC50 I, `10/10` Causality) in `experiments/experiment_log.md` and froze reproducible `V8.7` launch bundle (`experiments/2026-12-17_2230_antigravity_presto-v87-class2-dense-scan-and-io-fixes/`).
+
+### Review (V8.7 Verification)
+- **Tests:** `80 passed in 24.49s` across `tests/test_presto_v8.py` (44/44 incl. 3 new V8.7 Tier 1/2/InfoNCE/enzyme-contrast suites), `tests/test_corpus_builder_v12.py`, and all `tests/test_v6_*.py`.
+- **Lint & Typecheck:** `ruff check`, `ruff format --check`, and `ty check --error-on-warning` all pass with `0` diagnostics across all 8 modified Python files (`data/biology_sequences.py`, `data/ectodomain.py`, `models/presto_v8.py`, `training/allele_swap.py`, `training/on_the_fly_decoys.py`, `training/train_v8.py`, `scripts/runplz_presto_v6.py`, `tests/test_presto_v8.py`).
+- **Bugs Caught During Verification & Closeout:** (1) `ep == "tm"` anchor initially missed `td50`'s `* 25 + 50` °C scaling (fixed by delegating to `_predict_binding_or_stability("td50", ...)`), (2) `_auroc` undefined in new `paired_tcr_probe` (fixed to `roc_auc_score`), (3) `compute_v8_enzyme_contrast_loss` called `_encode_processing` instead of `_encode_processing_junctions` (fixed), (4) `V8.6` Step-1,500 closeout revealed uniform `_sample_stratified(stab_buckets, 20)` over-sampling a 2-row Class II radio bucket 1,500× while starving 23,960 Class I radio rows to ~2/step (fixed via `_sample_sqrt_stratified`).
+
+# 2026-12-12 Presto v6 follow-up audit
+
+Review the published v6 head, with separate evidence for completed v3, v4 and in-progress v4b runs. Audit the prior issue resolutions, what the four release checks actually test, checkpoint compatibility and reported comparisons. Preserve concurrent changes. Use only aggregate run artifacts and isolated software tests, with no training, new evaluations on data or TEST access.
+
+- [x] Pin the PR revision and reconcile the issue history, plans, registry and latest logs.
+- [x] Trace the changes from source to plotted evidence. Check claims against measurables, test coverage and counterexamples.
+- [x] Run focused regression checks and lint, verify the findings and record high-priority gaps on the PR without duplicating existing reports.
+
+## Review
+
+Reviewed [PR #202 at 78156a87](https://github.com/pirl-unc/presto/pull/202#issuecomment-7661543589). Verified the posted review and the four new issues on GitHub. Retain v5.2 as a reference. The v6 architecture now supports distinct functional rankings and route inputs. The current release report cannot establish parity, generalization or the proposed causal interpretations.
+
+- [#214](https://github.com/pirl-unc/presto/issues/214) covers incompatible offline checkpoint loads and mixed figures. At v3 step 6,000 the offline report had 47 missing and 3 unexpected keys. Original Class I 1:999 Pres and MS_Obs were 0.2302 and 0.2407.
+- [#215](https://github.com/pirl-unc/presto/issues/215) covers missing evidence reported as a pass. Using the original v3 history changes both Gate 2 booleans to false. HL74 declined 0.0350 from peak and the Class II 1:99 MS_Obs versus Pres gap was 0.0584.
+- [#216](https://github.com/pirl-unc/presto/issues/216) covers overstated holdouts. Aggregate catalog checks found shared MHC groove pairs in 718 rows of the reconstructed local seed-42 Class I elution pool and 110 T-cell training rows. This does not establish validation peptide reuse.
+- [#217](https://github.com/pirl-unc/presto/issues/217) covers inconsistent host selection in v4b. Valid synthetic rows with differing immune and MHC species exposed divergent routing. Prevalence in the runs is unknown.
+- Read the saved v4 and v4b M validation trajectories from the existing volume. At step 1,000 v4b improved Class I 1:99 Pres (0.3690 to 0.3970), while Class II Pres fell (0.2083 to 0.1583), Class II IC50 Spearman fell (0.4066 to 0.3082) and clean HL74 fell (0.2162 to 0.2054). The L run had no saved validation at review time. Its CLI used a different LR and GPU.
+- On an isolated source snapshot, `./test.sh` passed 42 focused tests. Synthetic checks additionally exposed the #203 tie and post-filter ratio edge cases. Ruff passed, while `./lint.sh` stopped at 604 ty diagnostics. No model changes, remote runs or sealed TEST access.
+
 # 2026-12-12 PrestoV6 v4 — Codex-Aligned Mechanistic & Predictive Upgrade
 
 Spec: [2026-12-12_presto-v6-v4-codex-mechanistic-upgrade.md](experiments/agents/claude/plans/2026-12-12_presto-v6-v4-codex-mechanistic-upgrade.md)

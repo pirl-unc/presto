@@ -12,6 +12,7 @@ Use it for:
 Do not rely on thread context, detached Modal app names, or scattered `modal_runs/` directories as the primary record.
 
 Start here:
+- [Lessons from the experiment archive](./lessons.md) for the evidence behind cross-version comparisons and their limits
 - [EXPERIMENT_WORKFLOW.md](./EXPERIMENT_WORKFLOW.md) for the experiment lifecycle
 - [AGENT_COORDINATION.md](./AGENT_COORDINATION.md) for Codex/Claude planning, handoff, and canonical-record rules
 - [model_to_beat.md](./model_to_beat.md) for the current stable baselines by dataset/metric
