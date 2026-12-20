@@ -228,9 +228,9 @@ def run_worker(arm: str, stage_root: Path, out_root: Path, v4_steps: int, v9_ste
 
 def main() -> None:
     p = argparse.ArgumentParser()
-    p.add_argument("--stage-dir", default="/tmp/presto-v9-shared-stage")
-    p.add_argument("--out-dir", default="/tmp/presto-v9-out")
-    p.add_argument("--log-dir", default="/tmp/presto-v9-logs")
+    p.add_argument("--stage-dir", default=str(Path.home() / "presto_v9_run" / "stage"))
+    p.add_argument("--out-dir", default=str(Path.home() / "presto_v9_run" / "out"))
+    p.add_argument("--log-dir", default=str(Path.home() / "presto_v9_run" / "logs"))
     p.add_argument("--v4-steps", type=int, default=3500)
     p.add_argument("--v9-steps", type=int, default=3000)
     p.add_argument("--worker", default="", help="Internal single-arm worker mode")
@@ -290,7 +290,8 @@ def main() -> None:
     for fh in fhs:
         fh.close()
     print(f"[gcp-orchestrator] ALL DONE: {rcs}", flush=True)
-    if args.poweroff_when_done:
+    if args.poweroff_when_done and all(rc == 0 for rc in rcs.values()):
+        time.sleep(15)
         subprocess.run(["sudo", "poweroff"], check=False)
 
 
