@@ -4,8 +4,8 @@
 - **Date:** 2026-12-20
 - **Agent / Model:** Antigravity
 - **Git Branch:** `feat/v9-generalizing-v13` (`c75ee3a4`)
-- **Status:** Running on Google Colab `T4 --high-mem` (15 GB VRAM / 51 GB RAM, native FP16 Tensor Cores)
-- **Hardware / Backend Contract:** Attempted Modal `PRESTO_MODAL_GPU=H100!` first (blocked by Modal workspace spend limit `Workspace ac-jIp1WeMGmxkiXzdiWB5ltd has exceeded its spend limit`), then Colab `A100` & `L4` (HTTP 503 capacity unavailable at launch time). Launched cleanly on Google Colab `T4 --high-mem` (`PRESTO_BACKEND=colab PRESTO_GPU=T4`, 1 concurrent high-mem GPU runtime, 2,693.5 compute units available), staging `2026-12-20_presto-v13-unified` from Modal Volume `presto-checkpoints` and syncing durable checkpoints/logs back to `presto-checkpoints`. Per `AGENTS.md` Rule 10, Colab `T4 --high-mem` is recorded as a distinct hardware contract from Modal `H100!`.
+- **Status:** Running all 4 full-model arms in parallel on Google Cloud Platform (`presto-v9-bakeoff-gpu4`, `a2-highgpu-4g`, `4× NVIDIA A100-SXM4-40GB`, 48 vCPU, 340 GB RAM, `us-central1-f`, project `lccc-rubinsteyn-vincent-labs`, auto-delete safety cap 5h)
+- **Hardware / Backend Contract:** All training executes strictly on **GCP** (`a2-highgpu-4g`, 4× `NVIDIA A100-SXM4-40GB`, PyTorch `2.9.1+cu129`, 340 GB RAM, 200 GB SSD, private VPC `lccc-rubinsteyn-vincent-labs` + IAP SSH + Cloud NAT). Modal Volume `presto-checkpoints` is used exclusively as passive object storage to pull `2026-12-20_presto-v13-unified` once onto local SSD and sync checkpoints/metrics (zero Modal GPU compute). Per `AGENTS.md` Rule 10, GCP `A100-SXM4-40GB` is recorded explicitly as its own hardware contract distinct from Modal `H100!`.
 - **Canonical TEST status:** Strictly sealed (`test_accessed = False` across every shard and evaluation panel; 2,547,438 Hitlist `split_partition == "test"` rows explicitly dropped from Wave 11 quantitative MS).
 
 ---
@@ -59,9 +59,12 @@
 
 ---
 
-## 4. Run Tracking & Results (In Progress)
+## 4. Run Tracking & Results (Running on GCP 4× A100-SXM4-40GB)
 
-- Launch commands:
-  - Colab A100: `PRESTO_BACKEND=colab PRESTO_GPU=A100 bash experiments/2026-12-20_0900_antigravity_v9-generalizing-v4-causal-register-bakeoff/reproduce/launch.sh <ARM>`
-  - Modal H100! (once spend limit raised): `PRESTO_BACKEND=modal PRESTO_GPU=H100! bash experiments/2026-12-20_0900_antigravity_v9-generalizing-v4-causal-register-bakeoff/reproduce/launch.sh all`
+- **GCP VM:** `presto-v9-bakeoff-gpu4` (`project=lccc-rubinsteyn-vincent-labs`, `zone=us-central1-f`, `machine_type=a2-highgpu-4g`, `4× NVIDIA A100-SXM4-40GB`, `340 GB RAM`, `--max-run-duration=18000s`, `--instance-termination-action=DELETE`)
+- **Orchestrator:** `code/run_gcp_4gpu_bakeoff.py`
+  - GPU 0: `A1_v4_adapted_v13` (`3,500 × 192`, `lr=1.0e-4`, warm-started from `V4.9 B2`, zero thymic sidecar)
+  - GPU 1: `A2_v9_dense_scan_dualproc` (`3,000 × 512`, `lr=4.5e-4`, `M_5.3M`, dense 1-aa scan + dual processing)
+  - GPU 2: `A3_v9_sliding_xattn_dualproc` (`3,000 × 512`, `lr=4.5e-4`, `M_5.3M`, explicit sliding cores + 2-layer cross-attn + dual processing)
+  - GPU 3: `A4_v9_sliding_softpocket_dualproc` (`3,000 × 512`, `lr=4.5e-4`, `M_5.3M`, explicit sliding cores + 9×64 soft-pocket bilinear + dual processing)
 - Observed GPU/VRAM, held-out validation scoreboards (Dec 18 selected references), unseen-study Sarkizova RT Spearman, charge-aware IM RMSE (`1/K0`), and per-example validation prediction dumps will be populated upon run completion.

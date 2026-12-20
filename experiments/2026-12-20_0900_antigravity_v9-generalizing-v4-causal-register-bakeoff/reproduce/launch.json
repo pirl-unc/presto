@@ -4,15 +4,24 @@
   "agent": "antigravity",
   "branch": "feat/v9-generalizing-v13",
   "git_commit": "c75ee3a4",
-  "requested_backend": "colab",
-  "requested_gpu": "T4",
-  "colab_session_A4": "runplz-presto-v6-unified-causal-dag-run-presto-v6-985399",
-  "modal_fallback_note": "Modal workspace ac-jIp1WeMGmxkiXzdiWB5ltd exceeded spend limit; Colab A100 and L4 returned HTTP 503 capacity unavailable. Running controlled sequential full-model arms on Google Colab T4 --high-mem (15GB VRAM / 51GB RAM, native FP16) with Modal Volume presto-checkpoints sync.",
+  "requested_backend": "gcp",
+  "requested_gpu": "4x NVIDIA A100-SXM4-40GB (a2-highgpu-4g)",
+  "gcp_instance": {
+    "project": "lccc-rubinsteyn-vincent-labs",
+    "zone": "us-central1-f",
+    "name": "presto-v9-bakeoff-gpu4",
+    "machine_type": "a2-highgpu-4g",
+    "gpu": "4x NVIDIA A100-SXM4-40GB",
+    "ram_gb": 340,
+    "image_family": "pytorch-2-9-cu129-ubuntu-2204-nvidia-580",
+    "max_run_duration_s": 18000,
+    "instance_termination_action": "DELETE"
+  },
   "env_overrides": {
-    "PRESTO_BACKEND": "colab",
-    "PRESTO_GPU": "T4",
-    "PRESTO_V9_STEPS": "1500",
-    "PRESTO_COLAB_HIGH_MEM": "1"
+    "PRESTO_BACKEND": "gcp",
+    "PRESTO_GPU": "A100",
+    "PRESTO_V4_STEPS": "3500",
+    "PRESTO_V9_STEPS": "3000"
   },
   "corpus": {
     "name": "2026-12-20_presto-v13-unified",
