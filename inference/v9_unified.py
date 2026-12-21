@@ -1,0 +1,687 @@
+"""Unified Presto V9 Sample / Question / Measurement / Answer inference interface.
+
+Wraps any standalone trained Presto V9 / V8 checkpoint directly in the streamlined, causal
+``Sample`` vs ``Measurement`` contract with zero sidecars and zero required ``run_id`` lookup
+tables:
+
+  - **Generalizing instrument physics:** ``retention_time`` predicts standardized iRT and
+    ``ion_mobility`` predicts physical ``1/K0`` (supporting both recorded and missing
+    ``precursor_charge``) on arbitrary unseen labs/runs. Optional few-shot affine per-run
+    calibration (``calibrate_run_rt`` / ``calibrate_run_im``) can be layered on top without
+    ever causing unseen runs to abstain.
+  - **Honest endpoint gating:** ``tm`` explicitly returns ``status="unavailable"`` until real
+    melting-temperature training data exists; ``tcr_binding`` and ``individual_response``
+    explicitly require paired ``tcr_a`` + ``tcr_b`` sequences and never silently fall back to
+    population T-cell estimates.
+  - **Strict causal boundary:** ``Sample`` carries biological inputs (peptide, MHC, flanks,
+    coreceptor, TCR, cell_state); ``Measurement`` carries terminal readout protocol descriptors
+    (binding preparation/mechanism/detector, MS acquisition/analyzer/charge, T-cell family/method).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import hashlib
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+import torch
+
+from ..data.assay_measurement import AssayMethod
+from ..data.modular import (
+    Context,
+    ContextAssertion,
+    Exposure,
+    MHCInput,
+    Observation,
+    QuantitativeDomain,
+    TCellTrack,
+)
+from ..models.presto_v8 import PrestoV8, PrestoV8Config
+
+V9_OUTPUT_UNITS: dict[str, str] = {
+    "ic50": "log10_nM",
+    "kd": "log10_nM",
+    "kd_via_ic50": "log10_nM",
+    "kd_via_ec50": "log10_nM",
+    "ec50": "log10_nM",
+    "qualitative_binding": "logit",
+    "half_life": "log10_min",
+    "td50": "C",
+    "koff": "log10_1_per_s",
+    "kon": "log10_1_per_Ms",
+    "tm": "C",
+    "processing_cleavage": "logit",
+    "processing_transport": "logit",
+    "surface_presentation": "logit",
+    "apc_ms_observation": "logit",
+    "elution_intensity": "log10_intensity",
+    "retention_time": "irt",
+    "ion_mobility": "inv_k0",
+    "detectability": "logit",
+    "multimer": "logit",
+    "tcell_response": "logit",
+    "tcr_binding": "logit",
+    "individual_response": "logit",
+}
+
+_UNAVAILABLE_ENDPOINTS: dict[str, str] = {
+    "tm": "no_verified_training_data",
+}
+
+_REQUIRES_MHC: frozenset[str] = frozenset(
+    (
+        "ic50",
+        "kd",
+        "kd_via_ic50",
+        "kd_via_ec50",
+        "ec50",
+        "qualitative_binding",
+        "half_life",
+        "td50",
+        "koff",
+        "kon",
+        "surface_presentation",
+        "apc_ms_observation",
+        "elution_intensity",
+        "multimer",
+        "tcell_response",
+        "tcr_binding",
+        "individual_response",
+    )
+)
+
+_REQUIRES_PAIRED_TCR: frozenset[str] = frozenset(("tcr_binding", "individual_response"))
+
+
+@dataclass(frozen=True)
+class CellState:
+    """Biological APC / cellular state (exact zero modulation at wild-type defaults)."""
+
+    cell_type: str | None = None
+    delivery: str = "unknown"
+    interventions: Mapping[str, str] = field(default_factory=dict)
+    cytokines: Mapping[str, float | str] = field(default_factory=dict)
+    enzyme: str | None = None
+
+
+@dataclass(frozen=True)
+class Sample:
+    """Pure biological sample inputs (strictly separated from terminal measurement protocol)."""
+
+    observation_id: str
+    peptide: str
+    mhc: tuple[MHCInput, ...] = ()
+    source_n: str | None = None
+    source_c: str | None = None
+    n_terminus: bool | None = None
+    c_terminus: bool | None = None
+    coreceptor: str = "unknown"
+    tcr_a: str = ""
+    tcr_b: str = ""
+    cell_state: CellState = field(default_factory=CellState)
+
+
+@dataclass(frozen=True)
+class Measurement:
+    """Terminal assay / instrument protocol descriptors (zero leak into biological latents)."""
+
+    preparation: str = "unknown"
+    mechanism: str = "unknown"
+    detector: str = "unknown"
+    acquisition_scheme: str | None = None
+    analyzer_family: str | None = None
+    ion_mobility: str | None = None
+    fragmentation_mode: str | None = None
+    search_mode: str | None = None
+    precursor_charge: int | None = None
+    run_id: str | None = None
+    tcell_family: str = "soluble_factor_release"
+    tcell_response: str = "ifng"
+    tcell_method: str = "elispot"
+
+
+@dataclass(frozen=True)
+class Question:
+    """Single requested V9 output endpoint paired with its terminal measurement protocol."""
+
+    endpoint: str
+    measurement: Measurement = field(default_factory=Measurement)
+
+
+@dataclass(frozen=True)
+class Answer:
+    """Structured V9 prediction with explicit unit, status, uncertainty, and provenance."""
+
+    observation_id: str
+    endpoint: str
+    value: float | None
+    unit: str
+    status: str
+    uncertainty_log_var: float | None = None
+    used: tuple[str, ...] = ()
+    missing: tuple[str, ...] = ()
+    issues: tuple[str, ...] = ()
+    checkpoint: str = ""
+
+    def short(self) -> dict[str, Any]:
+        return {
+            "observation_id": self.observation_id,
+            "endpoint": self.endpoint,
+            "value": self.value,
+            "unit": self.unit,
+            "status": self.status,
+            "checkpoint": self.checkpoint,
+        }
+
+
+def _build_context(sample: Sample, meas: Measurement) -> Context:
+    cs = sample.cell_state
+    ms_assay: dict[str, str] = {}
+    for k in (
+        "acquisition_scheme",
+        "analyzer_family",
+        "ion_mobility",
+        "fragmentation_mode",
+        "search_mode",
+    ):
+        val = getattr(meas, k)
+        if val:
+            ms_assay[k] = str(val)
+    interventions = {
+        str(k): ContextAssertion(state=str(v)) for k, v in (cs.interventions or {}).items()
+    }
+    cytokines: dict[str, Exposure] = {}
+    for k, v in (cs.cytokines or {}).items():
+        if isinstance(v, str):
+            cytokines[str(k)] = Exposure(state=v)
+        else:
+            fv = float(v)
+            if fv > 0.0:
+                cytokines[str(k)] = Exposure(state="present", dose=fv, unit="ng/mL")
+            else:
+                cytokines[str(k)] = Exposure(state="absent")
+    return Context(
+        source_n=sample.source_n,
+        source_c=sample.source_c,
+        n_terminus=sample.n_terminus,
+        c_terminus=sample.c_terminus,
+        enzyme=cs.enzyme,
+        delivery=cs.delivery,
+        coreceptor=sample.coreceptor,
+        cell_type=cs.cell_type,
+        interventions=interventions,
+        cytokines=cytokines,
+        ms_assay=ms_assay,
+    )
+
+
+def _sample_question_to_observation(sample: Sample, q: Question) -> tuple[Observation, str]:
+    """Translate ``(Sample, Question)`` into an internal V8/V9 ``Observation`` + readout target."""
+    ep = q.endpoint
+    meas = q.measurement
+    ctx = _build_context(sample, meas)
+    prov: dict[str, Any] = {}
+    if meas.run_id:
+        prov["run_group_id"] = str(meas.run_id)
+    if meas.precursor_charge is not None:
+        prov["precursor_charge"] = int(meas.precursor_charge)
+
+    am: AssayMethod | None = None
+    if any(x != "unknown" for x in (meas.preparation, meas.mechanism, meas.detector)):
+        am = AssayMethod(
+            preparation=meas.preparation,
+            mechanism=meas.mechanism,
+            detector=meas.detector,
+        )
+
+    if ep in (
+        "ic50",
+        "kd",
+        "kd_via_ic50",
+        "kd_via_ec50",
+        "ec50",
+        "qualitative_binding",
+        "half_life",
+        "td50",
+        "koff",
+        "kon",
+    ):
+        return (
+            Observation(
+                observation_id=sample.observation_id,
+                source="v9_query",
+                split="predict",
+                endpoint=ep,
+                peptide=sample.peptide,
+                mhc=sample.mhc,
+                assay_method=am,
+                context=ctx,
+                provenance=prov,
+            ),
+            "primary_mu",
+        )
+    if ep == "processing_cleavage":
+        return (
+            Observation(
+                observation_id=sample.observation_id,
+                source="v9_query",
+                split="predict",
+                endpoint="digest_observation",
+                peptide=sample.peptide,
+                mhc=(),
+                context=ctx,
+                provenance=prov,
+            ),
+            "q1_mu",
+        )
+    if ep == "processing_transport":
+        prov["processing_mechanism"] = "tap_transport"
+        return (
+            Observation(
+                observation_id=sample.observation_id,
+                source="v9_query",
+                split="predict",
+                endpoint="digest_observation",
+                peptide=sample.peptide,
+                mhc=(),
+                context=ctx,
+                provenance=prov,
+            ),
+            "q1_mu",
+        )
+    if ep == "surface_presentation":
+        return (
+            Observation(
+                observation_id=sample.observation_id,
+                source="v9_query",
+                split="predict",
+                endpoint="elution_observation",
+                peptide=sample.peptide,
+                mhc=sample.mhc,
+                context=ctx,
+                provenance=prov,
+            ),
+            "row_log_n_surface",
+        )
+    if ep == "apc_ms_observation":
+        return (
+            Observation(
+                observation_id=sample.observation_id,
+                source="v9_query",
+                split="predict",
+                endpoint="elution_observation",
+                peptide=sample.peptide,
+                mhc=sample.mhc,
+                context=ctx,
+                provenance=prov,
+            ),
+            "primary_mu",
+        )
+    if ep == "elution_intensity":
+        qd = QuantitativeDomain(
+            quantity="dia_peak_area",
+            unit="log10_intensity",
+            transform="identity",
+            normalization="within_run_zscore",
+            reference="run_median",
+        )
+        return (
+            Observation(
+                observation_id=sample.observation_id,
+                source="v9_query",
+                split="predict",
+                endpoint="elution_quantity:dia_peak_area",
+                peptide=sample.peptide,
+                mhc=sample.mhc,
+                quantity_contract=qd,
+                context=ctx,
+                provenance=prov,
+            ),
+            "primary_mu",
+        )
+    if ep == "retention_time":
+        qd = QuantitativeDomain(
+            quantity="retention_time",
+            unit="irt",
+            transform="identity",
+            normalization="within_run_zscore",
+            reference="run_median",
+        )
+        return (
+            Observation(
+                observation_id=sample.observation_id,
+                source="v9_query",
+                split="predict",
+                endpoint="ms_quantity:retention_time",
+                peptide=sample.peptide,
+                mhc=(),
+                quantity_contract=qd,
+                context=ctx,
+                provenance=prov,
+            ),
+            "primary_mu",
+        )
+    if ep == "ion_mobility":
+        qd = QuantitativeDomain(
+            quantity="ion_mobility",
+            unit="inv_k0",
+            transform="identity",
+            normalization="physical",
+            reference="ccs_calibration",
+        )
+        return (
+            Observation(
+                observation_id=sample.observation_id,
+                source="v9_query",
+                split="predict",
+                endpoint="ms_quantity:ion_mobility",
+                peptide=sample.peptide,
+                mhc=(),
+                quantity_contract=qd,
+                context=ctx,
+                provenance=prov,
+            ),
+            "primary_mu",
+        )
+    if ep == "detectability":
+        return (
+            Observation(
+                observation_id=sample.observation_id,
+                source="v9_query",
+                split="predict",
+                endpoint="ms_response",
+                peptide=sample.peptide,
+                mhc=(),
+                context=ctx,
+                provenance=prov,
+            ),
+            "primary_mu",
+        )
+    if ep == "multimer":
+        return (
+            Observation(
+                observation_id=sample.observation_id,
+                source="v9_query",
+                split="predict",
+                endpoint="tcell_response",
+                peptide=sample.peptide,
+                mhc=sample.mhc,
+                tcell_track=TCellTrack(
+                    family="pmhc_multimer", response="binding", method="multimer"
+                ),
+                context=ctx,
+                provenance=prov,
+            ),
+            "primary_mu",
+        )
+    if ep == "tcell_response":
+        return (
+            Observation(
+                observation_id=sample.observation_id,
+                source="v9_query",
+                split="predict",
+                endpoint="tcell_response",
+                peptide=sample.peptide,
+                mhc=sample.mhc,
+                tcell_track=TCellTrack(
+                    family=meas.tcell_family,
+                    response=meas.tcell_response,
+                    method=meas.tcell_method,
+                ),
+                context=ctx,
+                provenance=prov,
+            ),
+            "primary_mu",
+        )
+    if ep == "tcr_binding":
+        return (
+            Observation(
+                observation_id=sample.observation_id,
+                source="v9_query",
+                split="predict",
+                endpoint="tcr_binding",
+                peptide=sample.peptide,
+                mhc=sample.mhc,
+                tcr_a=sample.tcr_a,
+                tcr_b=sample.tcr_b,
+                context=ctx,
+                provenance=prov,
+            ),
+            "primary_mu",
+        )
+    if ep == "individual_response":
+        return (
+            Observation(
+                observation_id=sample.observation_id,
+                source="v9_query",
+                split="predict",
+                endpoint="tcr_response",
+                peptide=sample.peptide,
+                mhc=sample.mhc,
+                tcr_a=sample.tcr_a,
+                tcr_b=sample.tcr_b,
+                context=ctx,
+                provenance=prov,
+            ),
+            "primary_mu",
+        )
+    raise ValueError(f"Unsupported V9 endpoint: {ep!r}")
+
+
+class PrestoV9Unified:
+    """Unified standalone Presto V9 predictor wrapping a single trained PrestoV8/V9 checkpoint."""
+
+    def __init__(
+        self,
+        model: PrestoV8,
+        *,
+        checkpoint_id: str = "in_memory",
+    ) -> None:
+        self.model = model.eval()
+        self.checkpoint_id = str(checkpoint_id)
+        # Optional few-shot affine calibration (slope, intercept, unit) per run_id
+        self._rt_calibrations: dict[str, tuple[float, float, str]] = {}
+        self._im_calibrations: dict[str, tuple[float, float]] = {}
+
+    @classmethod
+    def from_checkpoint(
+        cls,
+        path: str | Path,
+        *,
+        device: str | torch.device = "cpu",
+        use_ema: bool = True,
+    ) -> PrestoV9Unified:
+        """Load a standalone Presto V9 / V8 ``.pt`` checkpoint."""
+        p = Path(path)
+        digest = hashlib.sha256(p.read_bytes()).hexdigest()[:12]
+        ckpt = torch.load(p, map_location=device, weights_only=False)
+        cfg_dict = ckpt.get("model_config") or {}
+        valid_fields = set(PrestoV8Config.__dataclass_fields__.keys())
+        cfg = PrestoV8Config(**{k: v for k, v in cfg_dict.items() if k in valid_fields})
+        model = PrestoV8(cfg).to(device)
+        sd = (
+            ckpt.get("ema_state_dict")
+            if (use_ema and ckpt.get("ema_state_dict"))
+            else ckpt["model_state_dict"]
+        )
+        model.load_state_dict(sd, strict=True)
+        run_tag = str(ckpt.get("run_id") or p.stem)
+        return cls(model, checkpoint_id=f"{run_tag}@{digest}")
+
+    def calibrate_run_rt(
+        self,
+        run_id: str,
+        peptides: Sequence[str],
+        observed_rt: Sequence[float],
+        *,
+        unit: str = "min",
+    ) -> tuple[float, float]:
+        """Optional few-shot affine calibration mapping standardized iRT -> run-specific RT."""
+        if len(peptides) < 2 or len(peptides) != len(observed_rt):
+            raise ValueError("Need >= 2 paired (peptide, observed_rt) anchors for RT calibration")
+        samples = [Sample(f"cal_{i}", peptide=p) for i, p in enumerate(peptides)]
+        qs = [Question("retention_time")] * len(samples)
+        ans = self.batch(list(zip(samples, qs, strict=True)))
+        x = np.asarray([float(a.value or 0.0) for a in ans], dtype=np.float64)
+        y = np.asarray([float(v) for v in observed_rt], dtype=np.float64)
+        slope, intercept = np.polyfit(x, y, 1)
+        self._rt_calibrations[str(run_id)] = (float(slope), float(intercept), str(unit))
+        return float(slope), float(intercept)
+
+    def calibrate_run_im(
+        self,
+        run_id: str,
+        peptides: Sequence[str],
+        observed_inv_k0: Sequence[float],
+        *,
+        charges: Sequence[int | None] | None = None,
+    ) -> tuple[float, float]:
+        """Optional few-shot affine calibration refining physical ``1/K0`` on a target run."""
+        if len(peptides) < 2 or len(peptides) != len(observed_inv_k0):
+            raise ValueError("Need >= 2 paired (peptide, observed_inv_k0) anchors")
+        chgs = list(charges) if charges is not None else [None] * len(peptides)
+        pairs = [
+            (
+                Sample(f"cal_{i}", peptide=p),
+                Question("ion_mobility", Measurement(precursor_charge=z)),
+            )
+            for i, (p, z) in enumerate(zip(peptides, chgs, strict=True))
+        ]
+        ans = self.batch(pairs)
+        x = np.asarray([float(a.value or 0.0) for a in ans], dtype=np.float64)
+        y = np.asarray([float(v) for v in observed_inv_k0], dtype=np.float64)
+        slope, intercept = np.polyfit(x, y, 1)
+        self._im_calibrations[str(run_id)] = (float(slope), float(intercept))
+        return float(slope), float(intercept)
+
+    @torch.no_grad()
+    def batch(self, requests: Sequence[tuple[Sample, Question]]) -> list[Answer]:
+        """Score an ordered batch of ``(Sample, Question)`` pairs in one vectorized pass."""
+        out: list[Answer | None] = [None] * len(requests)
+        active_pos: list[int] = []
+        active_obs: list[Observation] = []
+        active_key: list[str] = []
+
+        for idx, (sample, q) in enumerate(requests):
+            ep = q.endpoint
+            if ep not in V9_OUTPUT_UNITS:
+                raise ValueError(f"Unknown V9 endpoint: {ep!r}")
+            unit = V9_OUTPUT_UNITS[ep]
+            if ep in _UNAVAILABLE_ENDPOINTS:
+                out[idx] = Answer(
+                    observation_id=sample.observation_id,
+                    endpoint=ep,
+                    value=None,
+                    unit=unit,
+                    status="unavailable",
+                    issues=(_UNAVAILABLE_ENDPOINTS[ep],),
+                    checkpoint=self.checkpoint_id,
+                )
+                continue
+            missing: list[str] = []
+            if not sample.peptide:
+                missing.append("peptide")
+            if ep in _REQUIRES_MHC and not sample.mhc:
+                missing.append("mhc")
+            if ep in _REQUIRES_PAIRED_TCR and not (sample.tcr_a and sample.tcr_b):
+                missing.append("tcr_a_and_tcr_b")
+            if missing:
+                out[idx] = Answer(
+                    observation_id=sample.observation_id,
+                    endpoint=ep,
+                    value=None,
+                    unit=unit,
+                    status="missing_context",
+                    missing=tuple(missing),
+                    checkpoint=self.checkpoint_id,
+                )
+                continue
+            obs, key = _sample_question_to_observation(sample, q)
+            active_pos.append(idx)
+            active_obs.append(obs)
+            active_key.append(key)
+
+        if active_obs:
+            fb = self.model.forward_batch(active_obs, compute_receptors=True)
+            vals_by_key = {
+                k: fb[k].detach().float().cpu().tolist()
+                for k in ("primary_mu", "primary_log_var", "q1_mu", "row_log_n_surface")
+                if k in fb
+            }
+            for j, pos in enumerate(active_pos):
+                sample, q = requests[pos]
+                ep = q.endpoint
+                meas = q.measurement
+                raw_v = float(vals_by_key[active_key[j]][j])
+                lv = (
+                    float(vals_by_key["primary_log_var"][j])
+                    if active_key[j] == "primary_mu" and "primary_log_var" in vals_by_key
+                    else None
+                )
+                unit = V9_OUTPUT_UNITS[ep]
+                status = "ok"
+                used = ["peptide"]
+                if sample.mhc and ep in _REQUIRES_MHC:
+                    used.append("mhc")
+                if ep in _REQUIRES_PAIRED_TCR:
+                    used.extend(("tcr_a", "tcr_b"))
+                if ep == "ion_mobility" and meas.precursor_charge is not None:
+                    used.append("precursor_charge")
+                if ep == "retention_time" and meas.run_id and meas.run_id in self._rt_calibrations:
+                    sl, ic, cal_u = self._rt_calibrations[meas.run_id]
+                    raw_v = sl * raw_v + ic
+                    unit = cal_u
+                    status = "calibrated"
+                    used.append("run_calibration")
+                elif ep == "ion_mobility" and meas.run_id and meas.run_id in self._im_calibrations:
+                    sl, ic = self._im_calibrations[meas.run_id]
+                    raw_v = sl * raw_v + ic
+                    status = "calibrated"
+                    used.append("run_calibration")
+                out[pos] = Answer(
+                    observation_id=sample.observation_id,
+                    endpoint=ep,
+                    value=raw_v,
+                    unit=unit,
+                    status=status,
+                    uncertainty_log_var=lv,
+                    used=tuple(used),
+                    checkpoint=self.checkpoint_id,
+                )
+
+        return [a for a in out if a is not None]
+
+    def answer(self, sample: Sample, question: Question) -> Answer:
+        return self.batch([(sample, question)])[0]
+
+    def panel(self, sample: Sample, questions: Sequence[Question]) -> dict[str, Answer]:
+        ans = self.batch([(sample, q) for q in questions])
+        return {q.endpoint: a for q, a in zip(questions, ans, strict=True)}
+
+    def measure(
+        self,
+        sample: Sample,
+        *,
+        precursor_charge: int | None = None,
+        run_id: str | None = None,
+        include_detectability: bool = True,
+    ) -> dict[str, Answer]:
+        """Return generalizing instrument readings (RT + IM + optional detectability)."""
+        meas = Measurement(precursor_charge=precursor_charge, run_id=run_id)
+        qs = [Question("retention_time", meas), Question("ion_mobility", meas)]
+        if include_detectability:
+            qs.append(Question("detectability", meas))
+        return self.panel(sample, qs)
+
+
+__all__ = [
+    "Answer",
+    "CellState",
+    "Measurement",
+    "PrestoV9Unified",
+    "Question",
+    "Sample",
+    "V9_OUTPUT_UNITS",
+]

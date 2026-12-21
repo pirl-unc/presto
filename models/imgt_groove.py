@@ -55,7 +55,27 @@ VALID_POCKET_SLOT_SCHEMES = (
     POCKET_SLOT_SCHEME_GROOVE91,
     POCKET_SLOT_SCHEME_LEGACY58,
 )
-VALID_V8_IMGT_GRID_MODES = ("imgt_binding97", "imgt_full193", "imgt_pocket46")
+VALID_V8_IMGT_GRID_MODES = (
+    "imgt_pocket46",
+    "imgt_core61",
+    "imgt_groove85",
+    "imgt_surface98",
+    "imgt_full197",
+    "imgt_binding97",
+    "imgt_full193",
+)
+
+# Exact frozen 193-slot mhcseqs==2.58.1 pan-class groove slots (backward compat under 2.61+).
+_LEGACY_193_DROP_FROM_197: frozenset[tuple[str, str]] = frozenset(
+    (
+        ("HALF1", "7B"),
+        ("HALF1", "7C"),
+        ("HALF1", "54B"),
+        ("HALF1", "54C"),
+        ("HALF2", "13A"),
+        ("HALF2", "61C"),
+    )
+)
 
 # Exact frozen 202-slot legacy pan-class IMGT coordinate table (mhcseqs <= 2.57.0).
 # Preserved explicitly so existing 202-slot Presto V4 checkpoints (A1/B1/B2/B3/B4) remain
@@ -469,11 +489,14 @@ def _mhcseqs_pocket_specs() -> tuple[
 
 def _mhcseqs_binding_groove_97_specs() -> tuple[tuple[str, str], ...]:
     try:
-        from mhcseqs.imgt import IMGT_PAN_CLASS_BINDING_GROOVE_SLOTS
+        import mhcseqs.imgt as _mi
 
-        return tuple(IMGT_PAN_CLASS_BINDING_GROOVE_SLOTS)
+        raw = getattr(_mi, "IMGT_PAN_CLASS_BINDING_GROOVE_SLOTS", None)
+        if raw is not None:
+            return tuple(raw)
     except Exception:  # noqa: BLE001
-        return _FALLBACK_BINDING_GROOVE_97_SLOTS
+        pass
+    return _FALLBACK_BINDING_GROOVE_97_SLOTS
 
 
 def pocket_slot_specs(scheme: str = POCKET_SLOT_SCHEME_UNION46) -> tuple[tuple[str, str], ...]:
@@ -739,8 +762,16 @@ def imgt_pan_class_aa_ids_seqonly(groove1: str, groove2: str) -> tuple[int, ...]
 
 
 # ---------------------------------------------------------------------------
-# Native mhcseqs >= 2.58.0 Pan-Class 193-slot / 97-slot / 46-slot Groove API
+# Native mhcseqs >= 2.58.0 / 2.61.0 Pan-Class Groove Tier API
 # ---------------------------------------------------------------------------
+
+_V8_MODE_TO_PSEUDOSEQ_TIER: dict[str, str] = {
+    "imgt_pocket46": "pocket",
+    "imgt_core61": "groove_core",
+    "imgt_groove85": "binding_groove",
+    "imgt_surface98": "groove_surface",
+    "imgt_full197": "groove",
+}
 
 
 @lru_cache(maxsize=1)
@@ -750,41 +781,82 @@ def _mhcseqs_pan193_tables() -> tuple[
     tuple[Any, ...],
     Callable[..., Any],
 ]:
-    from mhcseqs.imgt import (
-        IMGT_PAN_CLASS_GROOVE_SLOTS,
-        align_groove_to_imgt,
-        pan_class_groove_slot_specs,
-    )
+    from mhcseqs.imgt import IMGT_PAN_CLASS_GROOVE_SLOTS, align_groove_to_imgt
 
     slots = tuple(IMGT_PAN_CLASS_GROOVE_SLOTS)
     lookup = {slot: idx for idx, slot in enumerate(slots)}
-    specs = tuple(pan_class_groove_slot_specs())
+    specs: tuple[Any, ...]
+    try:
+        from mhcseqs.pseudosequences import get_pseudoseq
+
+        specs = tuple(get_pseudoseq("groove").positions)
+    except Exception:  # noqa: BLE001
+        import mhcseqs.imgt as _mi
+
+        spec_fn = getattr(_mi, "pan_class_groove_slot_specs", None)
+        specs = tuple(spec_fn()) if callable(spec_fn) else tuple(None for _ in slots)
     return slots, lookup, specs, align_groove_to_imgt
 
 
-@lru_cache(maxsize=8)
+def _legacy_193_slots(all_slots: tuple[tuple[str, str], ...]) -> tuple[tuple[str, str], ...]:
+    if len(all_slots) == 193:
+        return all_slots
+    out: list[tuple[str, str]] = []
+    for slot in all_slots:
+        if slot in _LEGACY_193_DROP_FROM_197:
+            continue
+        out.append(slot)
+        if slot == ("HALF1", "51C"):
+            out.append(("HALF1", "51D"))
+            out.append(("HALF1", "51E"))
+    return tuple(out)
+
+
+@lru_cache(maxsize=16)
 def pan193_grid_specs(
     mode: str,
 ) -> tuple[tuple[tuple[str, str], ...], tuple[int, ...], tuple[Any, ...]]:
-    """Return ``(slots, pan193_indices, metadata_specs)`` for a native mhcseqs 2.58 grid mode."""
+    """Return ``(slots, pan_indices, metadata_specs)`` for any native mhcseqs 2.58/2.61 mode.
+
+    Native ``mhcseqs >= 2.61.0`` modes: ``imgt_pocket46`` (46), ``imgt_core61`` (61),
+    ``imgt_groove85`` (85), ``imgt_surface98`` (98), ``imgt_full197`` (197).
+    Backward-compatible ``mhcseqs 2.58.1`` modes: ``imgt_binding97`` (97), ``imgt_full193`` (193)
+    (retired clade-only columns like ``HALF1:51D/51E`` map to ``pan_index = -1`` -> ``_GAP_ID``).
+    """
     if mode not in VALID_V8_IMGT_GRID_MODES:
         raise ValueError(
             f"Unsupported IMGT grid mode {mode!r}; expected one of {VALID_V8_IMGT_GRID_MODES}"
         )
     all_slots, lookup, all_specs, _ = _mhcseqs_pan193_tables()
+    tier = _V8_MODE_TO_PSEUDOSEQ_TIER.get(mode)
+    if tier is not None:
+        try:
+            from mhcseqs.pseudosequences import get_pseudoseq
+
+            pseq = get_pseudoseq(tier)
+            sel = tuple((pos.domain, pos.imgt_pos) for pos in pseq.positions)
+            idxs = tuple(int(pos.pan_index) for pos in pseq.positions)
+            sel_specs = tuple(pseq.positions)
+            return sel, idxs, sel_specs
+        except Exception:  # noqa: BLE001
+            if mode == "imgt_pocket46":
+                from mhcseqs.imgt import IMGT_PAN_CLASS_POCKET_SLOTS
+
+                sel = tuple(IMGT_PAN_CLASS_POCKET_SLOTS)
+                idxs = tuple(lookup[s] for s in sel)
+                return sel, idxs, tuple(all_specs[i] for i in idxs)
+            if mode == "imgt_full197":
+                idxs = tuple(range(len(all_slots)))
+                return all_slots, idxs, all_specs
+            raise
+
+    # Backward-compatible mhcseqs==2.58.1 modes (97-slot binding groove / 193-slot full groove)
     if mode == "imgt_full193":
-        idxs = tuple(range(len(all_slots)))
-        return all_slots, idxs, all_specs
-    if mode == "imgt_binding97":
-        from mhcseqs.imgt import IMGT_PAN_CLASS_BINDING_GROOVE_SLOTS
-
-        sel = tuple(IMGT_PAN_CLASS_BINDING_GROOVE_SLOTS)
+        sel = _legacy_193_slots(all_slots)
     else:
-        from mhcseqs.imgt import IMGT_PAN_CLASS_POCKET_SLOTS
-
-        sel = tuple(IMGT_PAN_CLASS_POCKET_SLOTS)
-    idxs = tuple(lookup[s] for s in sel)
-    sel_specs = tuple(all_specs[i] for i in idxs)
+        sel = _FALLBACK_BINDING_GROOVE_97_SLOTS
+    idxs = tuple(lookup.get(s, -1) for s in sel)
+    sel_specs = tuple(all_specs[i] if i >= 0 else None for i in idxs)
     return sel, idxs, sel_specs
 
 
@@ -888,9 +960,19 @@ def init_imgt_core_groove_contact_logits(
                 -0.5 * ((x - c2_helix) / sigma[:, 0]).pow(2),
             )
         val = gain[:, 0] * s_col
-        tags = set(getattr(meta, "functional_tags", ()) or ())
+        tags = set(getattr(meta, "tags", ()) or ()) | set(
+            getattr(meta, "functional_tags", ()) or ()
+        )
+        in_c1 = bool(
+            getattr(meta, "in_netmhcpan_34", False)
+            or getattr(meta, "in_mhcflurry_39", False)
+            or "netmhcpan" in tags
+            or "mhcflurry_39" in tags
+            or "mhcflurry_37_groove" in tags
+        )
+        in_c2 = bool(getattr(meta, "in_netmhciipan_34", False) or "netmhciipan" in tags)
         if anchor_mode == "closed":
-            if getattr(meta, "in_netmhcpan_34", False) or getattr(meta, "in_mhcflurry_39", False):
+            if in_c1:
                 val = val + 0.75
             if "class_i_a_cap" in tags and m == 9:
                 val[0] = val[0] + 0.85
@@ -898,7 +980,7 @@ def init_imgt_core_groove_contact_logits(
             if "class_i_f_cap" in tags and m == 9:
                 val[8] = val[8] + 0.85
         else:
-            if getattr(meta, "in_netmhciipan_34", False):
+            if in_c2:
                 val = val + 0.75
             if "p1_rim_network" in tags and m == 9:
                 val[0] = val[0] + 0.85

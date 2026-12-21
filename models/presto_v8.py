@@ -114,6 +114,10 @@ def _align_groove_mode_arrays(
     h2_cols: list[int] = []
     h2_qidx: list[int] = []
     for col_i, src_i in enumerate(sel_idxs):
+        if src_i < 0:
+            aa_arr[col_i] = 20  # structural gap '-' for legacy retired columns
+            ins_arr[col_i] = 0.0
+            continue
         aa_arr[col_i] = aa193[src_i]
         ins_arr[col_i] = math.log1p(float(ins193[src_i]))
         qh = qh193[src_i]
@@ -487,6 +491,84 @@ def _init_mhc_core_groove_contact_logits(
     return gain * torch.cat([s1, s2], dim=-1)
 
 
+class _DirectPocketBilinearModule(nn.Module):
+    """Unblurred direct ``M x G`` raw-AA peptide-core x IMGT-groove bilinear contact head.
+
+    Bypasses Transformer self-attention dilution over conserved MHC scaffolding so single-residue
+    pocket polymorphisms (e.g. Class II β57/β82/β86, Class I B/F pockets) directly score every
+    candidate register and inject unblurred pocket energy into ``z_cand`` with zero class labels.
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        *,
+        n_core_slots: int,
+        n_grid: int,
+        rank: int = 16,
+    ) -> None:
+        super().__init__()
+        self.d_model = int(d_model)
+        self.n_core_slots = int(n_core_slots)
+        self.n_grid = int(n_grid)
+        self.rank = int(rank)
+        self.pep_emb = nn.Embedding(24, self.rank, padding_idx=0)
+        self.mhc_emb = nn.Embedding(IMGT_AA_VOCAB_SIZE, self.rank)
+        nn.init.normal_(self.pep_emb.weight, std=0.25)
+        with torch.no_grad():
+            self.pep_emb.weight[0].zero_()
+        nn.init.normal_(self.mhc_emb.weight, std=0.25)
+        self.slot_w = nn.Parameter(
+            torch.randn(self.n_core_slots, self.n_grid, self.rank)
+            * (1.0 / math.sqrt(float(self.rank)))
+        )
+        flat_dim = self.n_core_slots * self.n_grid
+        out_lin = nn.Linear(flat_dim, self.d_model)
+        nn.init.normal_(out_lin.weight, std=0.02)
+        nn.init.zeros_(out_lin.bias)
+        self.out_proj = nn.Sequential(nn.LayerNorm(flat_dim), out_lin)
+        self.energy_head = nn.Linear(self.n_core_slots, 1)
+        nn.init.normal_(self.energy_head.weight, std=0.02)
+        nn.init.zeros_(self.energy_head.bias)
+
+    def forward(
+        self,
+        core_w: torch.Tensor,
+        p_raw_ids: torch.Tensor,
+        g_aa_ids: torch.Tensor,
+        pair_idx: torch.Tensor,
+        al_idx: torch.Tensor,
+        *,
+        cg_w_al: torch.Tensor | None = None,
+        cg_w_shared: torch.Tensor | None = None,
+        chunk_size: int = 512,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return ``(z_direct: (C, d), e_direct: (C,) float32)``."""
+        n_c = core_w.size(0)
+        dev, dt = core_w.device, core_w.dtype
+        inv_sr = 1.0 / math.sqrt(float(self.rank))
+        p_emb = self.pep_emb(p_raw_ids).to(dtype=dt)  # (N_pairs, L, R)
+        m_emb = self.mhc_emb(g_aa_ids).to(dtype=dt)  # (U_al, G, R)
+        m_slot = m_emb.unsqueeze(1) * self.slot_w.to(dtype=dt).unsqueeze(0)  # (U_al, M, G, R)
+        z_out = torch.empty((n_c, self.d_model), device=dev, dtype=dt)
+        e_out = torch.empty((n_c,), device=dev, dtype=torch.float32)
+        for s0 in range(0, n_c, max(1, int(chunk_size))):
+            s1 = min(n_c, s0 + max(1, int(chunk_size)))
+            p_c = p_emb.index_select(0, pair_idx[s0:s1])
+            p_core = torch.bmm(core_w[s0:s1], p_c)  # (bs_c, M, R)
+            m_c = m_slot.index_select(0, al_idx[s0:s1])  # (bs_c, M, G, R)
+            e_cmg = torch.einsum("cmr,cmgr->cmg", p_core, m_c) * inv_sr  # (bs_c, M, G)
+            z_out[s0:s1] = self.out_proj(e_cmg.reshape(s1 - s0, -1)).to(dtype=dt)
+            if cg_w_al is not None:
+                e_m = (e_cmg * cg_w_al.index_select(0, al_idx[s0:s1])).sum(dim=-1)
+            elif cg_w_shared is not None:
+                e_m = (e_cmg * cg_w_shared.unsqueeze(0)).sum(dim=-1)
+            else:
+                e_m = e_cmg.mean(dim=-1)
+            e_out[s0:s1] = self.energy_head(e_m).squeeze(-1).float()
+        return z_out, e_out
+
+
 class _GrooveParameterizedCoreAttention(nn.Module):
     """Symmetric, MHC-groove-parameterized contiguous core + bulge + PFR attention.
 
@@ -518,6 +600,7 @@ class _GrooveParameterizedCoreAttention(nn.Module):
         groove_conditioned_contact: bool = False,
         max_scan_shifts: int = 16,
         groove_grid_mode: str = "resample",
+        direct_pocket_bilinear: bool = False,
         dropout: float = 0.1,
     ) -> None:
         super().__init__()
@@ -531,6 +614,14 @@ class _GrooveParameterizedCoreAttention(nn.Module):
         self.groove_conditioned_contact = bool(groove_conditioned_contact)
         self.max_scan_shifts = max(4, int(max_scan_shifts))
         self.groove_grid_mode = str(groove_grid_mode)
+        self.direct_pocket_bilinear = bool(direct_pocket_bilinear)
+        self.direct_bilinear: _DirectPocketBilinearModule | None = (
+            _DirectPocketBilinearModule(
+                self.d_model, n_core_slots=self.n_core_slots, n_grid=self.n_grid, rank=16
+            )
+            if self.direct_pocket_bilinear
+            else None
+        )
         self.d_slot = max(24, self.d_model // 4)
         self.d_grid_geom = 8
 
@@ -693,6 +784,9 @@ class _GrooveParameterizedCoreAttention(nn.Module):
         p_pad_mask: torch.Tensor,
         lp_t: torch.Tensor,
         beta_p: torch.Tensor,
+        *,
+        p_raw_ids: torch.Tensor | None = None,
+        g_aa_ids: torch.Tensor | None = None,
     ) -> dict[str, Any]:
         bs, max_p, d = h_pair.shape
         dev, dt = h_pair.device, h_pair.dtype
@@ -710,6 +804,8 @@ class _GrooveParameterizedCoreAttention(nn.Module):
             .index_select(0, pair_al_t)
             .view(bs, 1, m_slots, self.d_slot)
         )
+        cg_w_al_ref: torch.Tensor | None = None
+        cg_w_shared_ref: torch.Tensor | None = None
         if self.core_groove_gate is not None and self.core_groove_proj is not None:
             if self.core_groove_gate_cond is not None:
                 cg_logits = self.core_groove_gate.float().unsqueeze(0) + (
@@ -718,10 +814,12 @@ class _GrooveParameterizedCoreAttention(nn.Module):
                     .view(g_grid.size(0), m_slots, self.n_grid)
                 )
                 cg_w = F.softmax(cg_logits, dim=-1).to(dtype=dt)  # (U_al, M, 64)
+                cg_w_al_ref = cg_w
                 g_slot = self.core_groove_proj(torch.einsum("amk,akd->amd", cg_w, g_grid))
                 slot_mod = slot_mod + torch.tanh(g_slot.index_select(0, pair_al_t).unsqueeze(1))
             else:
                 cg_w = F.softmax(self.core_groove_gate.float(), dim=-1).to(dtype=dt)  # (M, 64)
+                cg_w_shared_ref = cg_w
                 g_slot = self.core_groove_proj(torch.einsum("mk,akd->amd", cg_w, g_grid))
                 slot_mod = slot_mod + 0.5 * torch.tanh(
                     g_slot.index_select(0, pair_al_t).unsqueeze(1)
@@ -941,6 +1039,22 @@ class _GrooveParameterizedCoreAttention(nn.Module):
         )
         z_k = self.cand_fuse(torch.cat([z_core, z_bulge, z_n_pfr, z_c_pfr, geom_feats], dim=-1))
         e_k = self.cand_energy_head(z_k).squeeze(-1).float() - 0.25 * e_geom  # (B, K)
+        if self.direct_bilinear is not None and p_raw_ids is not None and g_aa_ids is not None:
+            k_cur = core_w.size(1)
+            cw_flat = core_w.reshape(bs * k_cur, m_slots, max_p)
+            p_idx_f = torch.arange(bs, device=dev, dtype=torch.long).repeat_interleave(k_cur)
+            al_idx_f = pair_al_t.repeat_interleave(k_cur)
+            z_dir_f, e_dir_f = self.direct_bilinear(
+                cw_flat,
+                p_raw_ids,
+                g_aa_ids,
+                p_idx_f,
+                al_idx_f,
+                cg_w_al=cg_w_al_ref,
+                cg_w_shared=cg_w_shared_ref,
+            )
+            z_k = z_k + z_dir_f.view(bs, k_cur, d).to(dtype=z_k.dtype)
+            e_k = e_k - e_dir_f.view(bs, k_cur)
         if shift_valid is not None:
             e_k = e_k.masked_fill(~shift_valid, 1e4)
         cand_probs = F.softmax(-beta_p.float().unsqueeze(1) * e_k, dim=1)  # (B, K)
@@ -1010,6 +1124,7 @@ class _SlidingRegisterBindingHead(nn.Module):
         anchor_pinned_bulge: bool = False,
         unified_register_priors: bool = False,
         groove_grid_mode: str = "resample",
+        direct_pocket_bilinear: bool = False,
     ) -> None:
         super().__init__()
         if mode not in ("xattn", "softpocket"):
@@ -1022,6 +1137,14 @@ class _SlidingRegisterBindingHead(nn.Module):
         self.anchor_pinned_bulge = bool(anchor_pinned_bulge)
         self.unified_register_priors = bool(unified_register_priors)
         self.groove_grid_mode = str(groove_grid_mode)
+        self.direct_pocket_bilinear = bool(direct_pocket_bilinear)
+        self.direct_bilinear: _DirectPocketBilinearModule | None = (
+            _DirectPocketBilinearModule(
+                self.d_model, n_core_slots=self.n_core_slots, n_grid=self.n_grid, rank=16
+            )
+            if self.direct_pocket_bilinear
+            else None
+        )
         self.d_slot = max(24, self.d_model // 4)
         self.d_grid_geom = 8
 
@@ -1211,6 +1334,9 @@ class _SlidingRegisterBindingHead(nn.Module):
         g_pad_mask: torch.Tensor,
         pair_al_t: torch.Tensor,
         beta_p: torch.Tensor,
+        *,
+        p_raw_ids: torch.Tensor | None = None,
+        g_aa_ids: torch.Tensor | None = None,
     ) -> dict[str, Any]:
         n_pairs, max_p, d = p_bank.shape
         dev, dt = p_bank.device, p_bank.dtype
@@ -1277,13 +1403,16 @@ class _SlidingRegisterBindingHead(nn.Module):
         if self.anchor_pinned_bulge and m_slots == 9:
             # Pin N-term P1-P4 [0..3] and C-term P7-P9 [L-3..L-1] at sigma=0.25 (zero blur)
             # while focusing the central bulge strictly on slots P5-P6 (L>=10) or P5 (L==8).
-            is_bulge = clens_f >= 9.5  # (C,)
-            is_8mer = (clens_f - 8.0).abs() < 0.1  # (C,)
-            if bool(is_bulge.any().item()) or bool(is_8mer.any().item()):
+            # Check in Python from cand_lens to avoid 3 GPU->CPU .item() sync stalls!
+            has_bulge = any(cl >= 10 for cl in cand_lens)
+            has_8mer = any(cl == 8 for cl in cand_lens)
+            if has_bulge or has_8mer:
+                is_bulge = clens_f >= 9.5  # (C,)
+                is_8mer = (clens_f - 8.0).abs() < 0.1  # (C,)
                 centers = centers.clone()
                 sigma = sigma.clone()
                 slot_in_core = slot_in_core.clone()
-                if bool(is_bulge.any().item()):
+                if has_bulge:
                     b_s = starts_f[is_bulge]  # (Cb,)
                     b_l = clens_f[is_bulge]
                     mid_lo = b_s + 4.0
@@ -1326,7 +1455,7 @@ class _SlidingRegisterBindingHead(nn.Module):
                     )  # (Cb, L)
                     slot_in_core[is_bulge, 4, :] = mid_mask
                     slot_in_core[is_bulge, 5, :] = mid_mask
-                if bool(is_8mer.any().item()):
+                if has_8mer:
                     e_s = starts_f[is_8mer]
                     e_offsets = torch.tensor(
                         [0.0, 1.0, 2.0, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0],
@@ -1505,6 +1634,18 @@ class _SlidingRegisterBindingHead(nn.Module):
         )
         z_cand = self.cand_fuse(torch.cat(fuse_parts, dim=-1))
         e_cand = self.cand_energy_head(z_cand).squeeze(-1).float() - 0.25 * e_geom
+        if self.direct_bilinear is not None and p_raw_ids is not None and g_aa_ids is not None:
+            z_dir, e_dir = self.direct_bilinear(
+                core_w,
+                p_raw_ids,
+                g_aa_ids,
+                c_pair_t,
+                c_al_t,
+                cg_w_al=cg_w_al if self.mode == "softpocket" else None,
+                cg_w_shared=cg_w if self.mode == "softpocket" else None,
+            )
+            z_cand = z_cand + z_dir.to(dtype=z_cand.dtype)
+            e_cand = e_cand - e_dir
         beta_c = beta_p.float().index_select(0, c_pair_t)
         _, reg_w = _segment_logsumexp_and_softmax(-beta_c * e_cand, c_pair_t, n_pairs)
 
@@ -1923,6 +2064,7 @@ class PrestoV8Config:
     unified_register_priors: bool = False
     groove_grid_per_chain: int = 32
     groove_grid_mode: str = "resample"
+    direct_pocket_bilinear: bool = False
     physical_mz_im: bool = False
     groove_topology_dropout_p: float = 0.0
     charge_dropout_p: float = 0.25
@@ -3183,6 +3325,7 @@ class PrestoV8(nn.Module):
                     groove_conditioned_contact=bool(self.config.groove_conditioned_contact),
                     max_scan_shifts=int(self.config.max_scan_shifts),
                     groove_grid_mode=self.groove_grid_mode,
+                    direct_pocket_bilinear=bool(self.config.direct_pocket_bilinear),
                     dropout=self.config.dropout,
                 )
             else:
@@ -3230,6 +3373,7 @@ class PrestoV8(nn.Module):
                 anchor_pinned_bulge=bool(self.config.anchor_pinned_bulge),
                 unified_register_priors=bool(self.config.unified_register_priors),
                 groove_grid_mode=self.groove_grid_mode,
+                direct_pocket_bilinear=bool(self.config.direct_pocket_bilinear),
             )
         elif self.q0_arch == "joint_transformer":
             self.q0_cls_token = nn.Parameter(torch.randn(1, 1, d) * 0.1)
@@ -3676,6 +3820,20 @@ class PrestoV8(nn.Module):
         # applies cleanly downstream in Stage 3 (c_endog=0) without creating OOD zeros in Q1!
         return z_proc
 
+    def _imgt_aa_ids_tensor(
+        self,
+        unique_alleles: Sequence[tuple[str, str, bool | None]],
+        *,
+        device: torch.device,
+    ) -> torch.Tensor | None:
+        if self.groove_grid_mode not in VALID_V8_IMGT_GRID_MODES:
+            return None
+        n_al = len(unique_alleles)
+        aa_arr = np.empty((n_al, self._n_grid_total), dtype=np.int64)
+        for al_i, (g1, g2, _sc) in enumerate(unique_alleles):
+            aa_arr[al_i] = _align_groove_mode_arrays(g1, g2, self.groove_grid_mode)[0]
+        return torch.from_numpy(aa_arr).to(device=device)
+
     def _build_groove_grid(
         self,
         unique_alleles: Sequence[tuple[str, str, bool | None]],
@@ -3869,6 +4027,7 @@ class PrestoV8(nn.Module):
         beta_u = 0.5 + F.softplus(self.groove_beta_mlp(g_ctx_u)).squeeze(-1)
 
         g_grid_ref: torch.Tensor | None = None
+        p_raw_ids_t: torch.Tensor | None = None
         if self.q0_arch == "direct_xattn":
             assert self.q0_xattn_blocks is not None
             g_valid = (~g_pad_mask).to(dtype=dt).unsqueeze(-1)
@@ -3989,9 +4148,8 @@ class PrestoV8(nn.Module):
             for p_i, pair in enumerate(unique_pairs):
                 bp = np.frombuffer(pair[0].encode("ascii"), dtype=np.uint8)
                 p_raw_ids[p_i, : bp.size] = _AA_ASCII_LUT[bp]
-            p_raw_e = self.encoder.embedding(torch.from_numpy(p_raw_ids).to(device=dev)).to(
-                dtype=dt
-            )
+            p_raw_ids_t = torch.from_numpy(p_raw_ids).to(device=dev)
+            p_raw_e = self.encoder.embedding(p_raw_ids_t).to(dtype=dt)
             c_pep = self.groove_chain_emb.weight[2].to(dtype=dt)
             if is_equiv and self.q0_pep_local_conv is not None:
                 # Strictly translation-equivariant peptide states (no absolute i/f_n/f_c!)
@@ -4062,12 +4220,16 @@ class PrestoV8(nn.Module):
             for p_i, pair in enumerate(unique_pairs):
                 bp = np.frombuffer(pair[0].encode("ascii"), dtype=np.uint8)
                 p_raw_ids[p_i, : bp.size] = _AA_ASCII_LUT[bp]
-            p_raw_e = self.encoder.embedding(torch.from_numpy(p_raw_ids).to(device=dev)).to(
-                dtype=dt
-            )
+            p_raw_ids_s_t = torch.from_numpy(p_raw_ids).to(device=dev)
+            p_raw_e = self.encoder.embedding(p_raw_ids_s_t).to(dtype=dt)
             c_pep = self.groove_chain_emb.weight[2].to(dtype=dt)
             p_bank_s = (p_bank + self.q0_raw_aa_proj(p_raw_e) + c_pep) * p_valid
             beta_p = beta_u.index_select(0, pair_al_t)
+            g_aa_ids_s = (
+                self._imgt_aa_ids_tensor(unique_alleles, device=dev)
+                if self.config.direct_pocket_bilinear
+                else None
+            )
             sl_out = self.q0_sliding_head(
                 [pair[0] for pair in unique_pairs],
                 p_bank_s,
@@ -4077,6 +4239,8 @@ class PrestoV8(nn.Module):
                 g_pad_mask,
                 pair_al_t,
                 beta_p,
+                p_raw_ids=p_raw_ids_s_t if g_aa_ids_s is not None else None,
+                g_aa_ids=g_aa_ids_s,
             )
             return {
                 "z_bind": sl_out["z_bind"],
@@ -4193,8 +4357,21 @@ class PrestoV8(nn.Module):
         beta_p = beta_u.index_select(0, pair_al_t)
         if self.q0_arch == "poly_grid_geom_attn" and self.q0_geom_attn is not None:
             assert g_grid_ref is not None
+            g_aa_ids_g = (
+                self._imgt_aa_ids_tensor(unique_alleles, device=dev)
+                if self.config.direct_pocket_bilinear
+                else None
+            )
             ga_out = self.q0_geom_attn(
-                h_pair, g_ctx_u, g_grid_ref, pair_al_t, p_pad_mask, lp_t, beta_p
+                h_pair,
+                g_ctx_u,
+                g_grid_ref,
+                pair_al_t,
+                p_pad_mask,
+                lp_t,
+                beta_p,
+                p_raw_ids=p_raw_ids_t if g_aa_ids_g is not None else None,
+                g_aa_ids=g_aa_ids_g,
             )
             return {
                 "z_bind": ga_out["z_bind"],
@@ -6085,7 +6262,7 @@ def _compute_imgt_slot_entropy_split(
             continue
         seen.add((g1, g2))
         aa193, _, _, _ = align_groove_pan193_seqonly(g1, g2)
-        col_ids = np.asarray([aa193[i] for i in sel_idxs], dtype=np.int64)
+        col_ids = np.asarray([aa193[i] if i >= 0 else 20 for i in sel_idxs], dtype=np.int64)
         valid = (col_ids >= 0) & (col_ids <= 20)
         cols = np.arange(n_grid)[valid]
         vals = col_ids[valid]

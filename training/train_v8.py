@@ -852,7 +852,7 @@ def _compute_v8_chunk(
                 dock_y8.append(1.0 if row.context.coreceptor == "CD8" else 0.0)
 
     fam_contribs: dict[str, torch.Tensor] = {}
-    metrics: dict[str, float] = {}
+    metric_tensors: dict[str, torch.Tensor] = {}
 
     # 1. Calibrated Affinity (preserves physical nM units via Heteroscedastic Tobit NLL!)
     aff_parts: list[torch.Tensor] = []
@@ -892,7 +892,7 @@ def _compute_v8_chunk(
         )
     if aff_parts:
         fam_contribs["affinity"] = torch.stack(aff_parts).sum()
-        metrics["loss_affinity"] = float(fam_contribs["affinity"].detach().item())
+        metric_tensors["loss_affinity"] = fam_contribs["affinity"]
 
     # 2. Uncalibrated Yeast Display (0 study params: within-study Pearson + rank + implied LoD)
     y_parts: list[torch.Tensor] = []
@@ -918,7 +918,7 @@ def _compute_v8_chunk(
             y_parts.append(ls / float(plan.yeast_lod_groups))
     if y_parts:
         fam_contribs["yeast_continuous"] = torch.stack(y_parts).sum()
-        metrics["loss_yeast_continuous"] = float(fam_contribs["yeast_continuous"].detach().item())
+        metric_tensors["loss_yeast_continuous"] = fam_contribs["yeast_continuous"]
 
     # 3. Calibrated Kinetic & Thermal Stability (Heteroscedastic Tobit NLL + quarantined rank-only)
     st_parts: list[torch.Tensor] = []
@@ -943,7 +943,7 @@ def _compute_v8_chunk(
             st_parts.append(float(quant_pairwise_weight) * (rs / float(plan.stab_pair_groups)))
     if st_parts:
         fam_contribs["stability"] = torch.stack(st_parts).sum()
-        metrics["loss_stability"] = float(fam_contribs["stability"].detach().item())
+        metric_tensors["loss_stability"] = fam_contribs["stability"]
 
     # 4. Direct Processing (BCE + scale-invariant within-study yield correlation)
     if pr_i and plan.proc_w > 0.0:
@@ -962,7 +962,7 @@ def _compute_v8_chunk(
             if cs is not None and cc > 0:
                 p_loss = p_loss + 0.5 * (cs / float(plan.proc_yield_groups))
         fam_contribs["processing"] = p_loss
-        metrics["loss_processing"] = float(p_loss.detach().item())
+        metric_tensors["loss_processing"] = p_loss
 
     # 5. Elution (focal BCE + in-bag listwise InfoNCE)
     if el_i and plan.elut_w > 0.0:
@@ -982,7 +982,7 @@ def _compute_v8_chunk(
                     ns / float(plan.elut_infonce_bags)
                 )
         fam_contribs["elution"] = e_loss
-        metrics["loss_elution"] = float(e_loss.detach().item())
+        metric_tensors["loss_elution"] = e_loss
 
     # 6. Quantitative Surface Abundance (calibrated copies/cell -> Tobit; peak_area -> scale-free)
     qa_parts: list[torch.Tensor] = []
@@ -1022,7 +1022,7 @@ def _compute_v8_chunk(
             qa_parts.append(0.5 * (ls / float(plan.qabund_lod_groups)))
     if qa_parts:
         fam_contribs["quant_abundance"] = torch.stack(qa_parts).sum()
-        metrics["loss_quant_abundance"] = float(fam_contribs["quant_abundance"].detach().item())
+        metric_tensors["loss_quant_abundance"] = fam_contribs["quant_abundance"]
 
     # 7. Isolated MHC-Free MS Detectability & Physical MS Properties (MS1, LC-RT, 1/K0 IM)
     ms_parts: list[torch.Tensor] = []
@@ -1072,7 +1072,7 @@ def _compute_v8_chunk(
     if ms_parts:
         m_loss = torch.stack(ms_parts).sum()
         fam_contribs["ms_detect"] = m_loss
-        metrics["loss_ms_detect"] = float(m_loss.detach().item())
+        metric_tensors["loss_ms_detect"] = m_loss
 
     # 8. NK Receptor Recognition (scale-free within-receptor + cross-receptor NKG2A vs NKG2C rank!)
     nk_parts: list[torch.Tensor] = []
@@ -1093,7 +1093,7 @@ def _compute_v8_chunk(
                 nk_parts.append(0.5 * (xs / float(plan.nk_xrec_groups)))
     if nk_parts:
         fam_contribs["nk_receptor"] = torch.stack(nk_parts).sum()
-        metrics["loss_nk_receptor"] = float(fam_contribs["nk_receptor"].detach().item())
+        metric_tensors["loss_nk_receptor"] = fam_contribs["nk_receptor"]
 
     # 9. T-cell & Paired TCR Responses
     if tc_i and plan.tc_w > 0.0:
@@ -1108,7 +1108,7 @@ def _compute_v8_chunk(
             if rs is not None and rc > 0:
                 t_loss = t_loss + float(tcell_rank_weight) * (rs / float(plan.tc_rank_groups))
         fam_contribs["tcell"] = t_loss
-        metrics["loss_tcell"] = float(t_loss.detach().item())
+        metric_tensors["loss_tcell"] = t_loss
 
     # 10. Coreceptor Docking
     dock_contrib: torch.Tensor | None = None
@@ -1124,7 +1124,7 @@ def _compute_v8_chunk(
             )
             / float(plan.dock_n)
         )
-        metrics["loss_docking"] = float(dock_contrib.detach().item())
+        metric_tensors["loss_docking"] = dock_contrib
 
     # Combine with exact full-batch unified FAMO weights
     total = torch.zeros((), device=dev, dtype=dt)
@@ -1193,18 +1193,26 @@ def _compute_v8_chunk(
             if ca_terms:
                 ca_loss = torch.stack(ca_terms).sum() / float(plan.core_align_n)
                 total = total + float(core_align_weight) * ca_loss
-                metrics["loss_core_align"] = float(ca_loss.detach().item())
+                metric_tensors["loss_core_align"] = ca_loss
 
     # 12. Exact-microbatch-parity L2 anchor on WT presentation residual (never penalizes KOs!)
     c_delta_wt: torch.Tensor | None = b.get("c_delta_wt")
     if pres_residual_l2_weight > 0.0 and plan.total_cands > 0 and c_delta_wt is not None:
         pr_l2 = (c_delta_wt.float().pow(2).sum() / float(plan.total_cands)).to(dtype=dt)
         total = total + float(pres_residual_l2_weight) * pr_l2
-        metrics["loss_pres_residual_l2"] = float(pr_l2.detach().item())
+        metric_tensors["loss_pres_residual_l2"] = pr_l2
 
     if not total.requires_grad:
         total = total.requires_grad_(True)
-    metrics["loss_total"] = float(total.detach().item())
+    metric_tensors["loss_total"] = total
+    # Single bulk GPU->CPU transfer instead of ~15 sequential .item() sync stalls per micro-batch!
+    m_keys = list(metric_tensors.keys())
+    m_vals = (
+        torch.stack([metric_tensors[k].detach().float() for k in m_keys]).cpu().tolist()
+        if m_keys
+        else []
+    )
+    metrics: dict[str, float] = {k: float(v) for k, v in zip(m_keys, m_vals, strict=True)}
     return total, metrics
 
 
@@ -1327,14 +1335,25 @@ def v8_stage_grad_norms(model: PrestoV8) -> dict[str, float]:
         "readout": ("output_types.", "readout."),
     }
     sums = {k: 0.0 for k in stage_prefixes}
+    grad_tensors: list[torch.Tensor] = []
+    grad_stages: list[str] = []
     for name, p in model.named_parameters():
         if p.grad is None:
             continue
-        val = float(p.grad.detach().float().pow(2).sum().item())
+        matched: str | None = None
         for st, prefs in stage_prefixes.items():
             if name.startswith(prefs):
-                sums[st] += val
+                matched = st
                 break
+        if matched is not None:
+            grad_tensors.append(p.grad.detach())
+            grad_stages.append(matched)
+    if grad_tensors:
+        # Single fused CUDA _foreach_norm + 1 bulk D2H transfer (0 per-param .item() stalls!)
+        norms = torch._foreach_norm(grad_tensors, ord=2)
+        sq_vals = torch.stack([n.float().pow(2) for n in norms]).cpu().tolist()
+        for st, sq in zip(grad_stages, sq_vals, strict=True):
+            sums[st] += float(sq)
     return {f"grad_{k}": round(math.sqrt(v), 4) for k, v in sums.items()}
 
 
@@ -2190,6 +2209,7 @@ def train_step_v8(
     tcell_rank_weight: float = 0.15,
     core_align_weight: float = 0.0,
     pres_residual_l2_weight: float = 0.0,
+    tcell_mod_l2_weight: float = 0.0,
     enzyme_contrast_weight: float = 0.0,
     nested_sister_pairs: Sequence[tuple[Observation, Observation]] = (),
     nested_consistency_weight: float = 0.0,
@@ -2360,6 +2380,21 @@ def train_step_v8(
             agg["loss_total"] = agg.get("loss_total", 0.0) + float(stage_anchor_weight) * float(
                 anc_l.detach().item()
             )
+
+    if float(tcell_mod_l2_weight) > 0.0:
+        # Gentle L2 regularization on T-cell assay-protocol & exogenous modulators (prevents
+        # assay-method shortcutting and boosts generalization across CD8+/CD4+ tracks).
+        ot = model.output_types
+        tc_reg_params: list[torch.Tensor] = [ot.exogenous_emb]
+        tc_mod = getattr(ot, "tcell_mod", None)
+        if isinstance(tc_mod, torch.nn.Module):
+            tc_reg_params.extend(p for p in tc_mod.parameters() if p.requires_grad)
+        with amp_ctx:
+            tc_l2 = torch.stack([p.float().pow(2).mean() for p in tc_reg_params]).mean()
+        _backward(float(tcell_mod_l2_weight) * tc_l2)
+        tc_l2_v = float(tc_l2.detach().item())
+        agg["loss_tcell_mod_l2"] = tc_l2_v
+        agg["loss_total"] = agg.get("loss_total", 0.0) + float(tcell_mod_l2_weight) * tc_l2_v
 
     if famo_balancer is not None:
         fl = {fam: agg[f"loss_{fam}"] for fam in famo_balancer.families if f"loss_{fam}" in agg}

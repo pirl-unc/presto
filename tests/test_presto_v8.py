@@ -3969,8 +3969,8 @@ def test_v9_mhcseqs258_groove_repr_modes() -> None:
     assert ("HALF2", "33") in g91_specs and ("HALF2", "34") in g91_specs  # β37/β38 P9 floor
 
     # 2. Verify structural '-' gap distinction at HALF1:57-60 (PEYW on Class I vs ---- on Class II)
-    slots_full, _, _ = pan193_grid_specs("imgt_full193")
-    idx57 = [slots_full.index(("HALF1", p)) for p in ("57", "58", "59", "60")]
+    slots_full, idxs_full, _ = pan193_grid_specs("imgt_full193")
+    idx57 = [idxs_full[slots_full.index(("HALF1", p))] for p in ("57", "58", "59", "60")]
     aa_a2, qh_a2, _, _ = align_groove_pan193_seqonly(a2.groove1, a2.groove2)
     aa_dr1, qh_dr1, _, _ = align_groove_pan193_seqonly(dr1.groove1, dr1.groove2)
     assert all(qh_a2[i] == 1 and aa_a2[i] < 20 for i in idx57)

@@ -1,3 +1,16 @@
+# 2026-12-21 Presto V9 Unified Synthesis & 4-Arm Controlled Variant Sweep (`mhcseqs==2.61.0`)
+
+Spec: [2026-12-21_v9-unified-synthesis-design.md](../experiments/agents/claude/plans/2026-12-21_v9-unified-synthesis-design.md)
+
+- [x] **Step 1 — Synthesize Waves 1–3 & Write V9 Spec:** Verified `A9` live `cbbfbc23`+`99194e9e` A100 telemetry (`85.0s` startup = `16.8×` faster, `6.1 GB` RSS = `11.8×` lower, `7.17 s/step` with `wait=0ms` and `100%` SM bursts on `11.7M`/`193` slots), harvested `B1` (`97.7%` M6, `100.0%` `1:99 II`) & `B2` (`100.5%` `1:999 I`, `100.0%` `1:999 II`), verified `A8`/`A10` `+8.2` to `+13.5 pp` IMGT alignment wins over `A7`, and wrote `experiments/agents/claude/plans/2026-12-21_v9-unified-synthesis-design.md`.
+- [x] **Step 2 — Add `mhcseqs 2.61.0` 5-Tier Pan-Class Groove Support (`models/imgt_groove.py`):** Support all 5 `mhcseqs 2.61.0` tiers (`imgt_pocket46`, `imgt_core61`, `imgt_groove85`, `imgt_surface98`, `imgt_full197`) with tag-informed contact priors while keeping frozen backward-compatible `2.58.1` (`imgt_binding97`, `imgt_full193`) and legacy `202`-slot V4 tables.
+- [x] **Step 3 — Eliminate Remaining `train_v8.py` CUDA Sync Stalls:** Vectorize `stage_grad_norms` (`_foreach_norm` + 1 bulk `.cpu()`) and batch `_compute_v8_chunk` scalar metrics into 1 bulk D2H transfer (removing ~250 `.item()` CUDA syncs/step).
+- [x] **Step 4 — Implement Open-Decision V9 Upgrades & `PrestoV9Unified` API:** Add `direct_pocket_bilinear` (`9 × G` unblurred AA×IMGT-slot contact energy) in `models/presto_v8.py`, `tcell_mod_l2_weight` + `boost_cls2_ba` in `training/train_v8.py` / `scripts/runplz_presto_v6.py`, and honest 23-endpoint `Sample/Question/Measurement/Answer` wrapper in `inference/v9_unified.py`.
+- [x] **Step 5 — Tests, Parity, Lint & Type Check:** Verified `104/104` pytest passing across `test_v9_synthesis_and_mhcseqs261.py`, `test_arrow_pool_and_v8_vectorization.py`, `test_presto_v8.py`, `test_groove.py`, `test_imgt_pocket_slots_165.py`, and `test_v51_wave8a_unified_groove_geometry.py`; `ruff format --check` & `ruff check` clean on all 7 files; `ty check --error-on-warning` clean across `models/presto_v8.py`, `training/train_v8.py`, and `inference/v9_unified.py` (caught and fixed `Exposure` cytokine conversion & `mhcseqs 2.61` dynamic fallback).
+- [ ] **Step 6 — Register & Launch 4-Arm Controlled V9 Sweep on GCP Spot A100s:** Launch `V9_A_surface98_L18M` (`18.87M`), `V9_B_core61_L18M` (`18.79M`), `V9_C_surface98_L18M_direct_bilinear` (`19.17M`), and `V9_D_surface98_L18M_dense_scan` (`23.78M`) on GCP Spot A100-40GB VMs (`mhcseqs==2.61.0`, `3,500 × 512`, `lr=3.5e-4`, high-occupancy engine, `test_accessed=False`) and confirm live SM% / `s/step` / `wait=0ms`.
+
+---
+
 # 2026-12-21 MHCflurry-Inspired Vectorized Materialization & High-Occupancy `PrestoV8` Engine
 
 - [x] **Step 1 — Profile & Audit Bottlenecks:** Verified live `nvidia-smi dmon` + host CPU/RAM (`72/83 GB` RAM, `24 min` startup, `27–45%` SM util, `100%` single-core CPU) and traced root causes to eager 6M Python `Observation` inflation in `runplz_presto_v6.py`, per-row `for r_i` readout / `bs=1` TCR loops + `1,000+` `.item()` GPU syncs + 30-bucket `_encode_all` in `models/presto_v8.py`, and synchronous CPU batch/decoy prep.

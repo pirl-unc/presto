@@ -1317,11 +1317,15 @@ def run_presto_v6(
     unified_register_priors: bool = False,
     groove_grid_per_chain: int = 32,
     groove_grid_mode: str = "resample",
+    direct_pocket_bilinear: bool = False,
     physical_mz_im: bool = False,
     balanced_wave11_phys: bool = False,
     groove_topology_dropout_p: float = 0.0,
     pres_wt_delta_bound: float = 0.0,
     pres_residual_l2_weight: float = 0.0,
+    tcell_mod_l2_weight: float = 0.0,
+    boost_cls2_ba: bool = False,
+    quant_pairwise_weight: float = 0.35,
     enzyme_contrast_weight: float = 0.0,
     k_hard_cls2_max: int = -1,
     class2_parent_length_fraction: float = 0.0,
@@ -2263,6 +2267,7 @@ def run_presto_v6(
             unified_register_priors=bool(unified_register_priors),
             groove_grid_per_chain=int(groove_grid_per_chain),
             groove_grid_mode=str(groove_grid_mode),
+            direct_pocket_bilinear=bool(direct_pocket_bilinear),
             physical_mz_im=bool(physical_mz_im),
             groove_topology_dropout_p=float(groove_topology_dropout_p),
             pres_wt_delta_bound=float(pres_wt_delta_bound),
@@ -2642,11 +2647,12 @@ def run_presto_v6(
             # Joint mode OR Progressive Stages 3 / 4 / 5
             if protected_core_famo:
                 # Core-heavy batch mix: 50% MS elution + 32% affinity + 8% clean stab + 10% TC/proc
-                n_elut_i = max(1, int(round(batch_size * 0.25)))
-                n_elut_ii = max(1, int(round(batch_size * 0.25)))
+                # (with optional boost_cls2_ba shifting extra budget to exact Class II BA!)
+                n_elut_i = max(1, int(round(batch_size * (0.23 if boost_cls2_ba else 0.25))))
+                n_elut_ii = max(1, int(round(batch_size * (0.23 if boost_cls2_ba else 0.25))))
                 n_aff_qi = max(1, int(round(batch_size * 0.14)))
                 n_aff_li = max(1, int(round(batch_size * 0.02)))
-                n_aff_qii = max(1, int(round(batch_size * 0.16)))
+                n_aff_qii = max(1, int(round(batch_size * (0.20 if boost_cls2_ba else 0.16))))
                 n_aff_lii = max(1, int(round(batch_size * 0.02)))
                 n_stab = max(1, int(round(batch_size * 0.08)))
                 n_tc_i = max(1, int(round(batch_size * 0.04))) if stg["enable_tcell"] else 0
@@ -2917,11 +2923,12 @@ def run_presto_v6(
                         batch,
                         neg_focal_gamma=focal_g,
                         elution_listwise_weight=0.25,
-                        quant_pairwise_weight=0.35,
+                        quant_pairwise_weight=float(quant_pairwise_weight),
                         docking_loss_weight=0.25,
                         tcell_rank_weight=0.15,
                         core_align_weight=float(core_align_weight),
                         pres_residual_l2_weight=float(pres_residual_l2_weight),
+                        tcell_mod_l2_weight=float(tcell_mod_l2_weight),
                         enzyme_contrast_weight=float(enzyme_contrast_weight),
                         apc_contrast_rows=apc_batch,
                         apc_contrast_weight=0.30,
@@ -3417,11 +3424,15 @@ def main(
     unified_register_priors: bool = False,
     groove_grid_per_chain: int = 32,
     groove_grid_mode: str = "resample",
+    direct_pocket_bilinear: bool = False,
     physical_mz_im: bool = False,
     balanced_wave11_phys: bool = False,
     groove_topology_dropout_p: float = 0.0,
     pres_wt_delta_bound: float = 0.0,
     pres_residual_l2_weight: float = 0.0,
+    tcell_mod_l2_weight: float = 0.0,
+    boost_cls2_ba: bool = False,
+    quant_pairwise_weight: float = 0.35,
     enzyme_contrast_weight: float = 0.0,
     k_hard_cls2_max: int = -1,
     class2_parent_length_fraction: float = 0.0,
@@ -3491,11 +3502,15 @@ def main(
         unified_register_priors=unified_register_priors,
         groove_grid_per_chain=groove_grid_per_chain,
         groove_grid_mode=groove_grid_mode,
+        direct_pocket_bilinear=direct_pocket_bilinear,
         physical_mz_im=physical_mz_im,
         balanced_wave11_phys=balanced_wave11_phys,
         groove_topology_dropout_p=groove_topology_dropout_p,
         pres_wt_delta_bound=pres_wt_delta_bound,
         pres_residual_l2_weight=pres_residual_l2_weight,
+        tcell_mod_l2_weight=tcell_mod_l2_weight,
+        boost_cls2_ba=boost_cls2_ba,
+        quant_pairwise_weight=quant_pairwise_weight,
         enzyme_contrast_weight=enzyme_contrast_weight,
         k_hard_cls2_max=k_hard_cls2_max,
         class2_parent_length_fraction=class2_parent_length_fraction,
