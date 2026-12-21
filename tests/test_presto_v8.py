@@ -3628,3 +3628,157 @@ def test_v9_dual_processing_and_sliding_register_priors() -> None:
         model.eval()
         panel = model.predict_panel(tr_rows[:2])
         assert len(panel) == 2 and panel[1]["groove_geometry"] is not None
+
+
+def test_v9_anchor_pinned_bulge_and_physical_mz_im_invariants() -> None:
+    """Anchor-pinned bulge + physical Mason-Schamp IM preserve invariance, physics, and BF16."""
+    from presto.training.train_v8 import build_v8_param_groups
+
+    torch.manual_seed(123)
+    a2 = _mhc_a2()
+    dr1 = _mhc_dr1()
+    cfg = PrestoV8Config(
+        d_model=32,
+        n_layers=1,
+        n_heads=4,
+        d_ff=64,
+        q0_arch="sliding_softpocket",
+        use_dual_processing=True,
+        anchor_pinned_bulge=True,
+        physical_mz_im=True,
+        dedicated_ms_encoder=True,
+        detach_q5_upstream=True,
+        distinct_binding_assay_heads=True,
+        pres_wt_delta_bound=2.0,
+    )
+    model = PrestoV8(cfg)
+    model.eval()
+
+    # 1. Exact 0.0 sequence-only class invariance on 8-mer, 10-mer (bulge), and 15-mer!
+    m_i = MHCInput(groove1=a2.groove1, groove2=a2.groove2, mhc_class="I")
+    m_ii = MHCInput(groove1=a2.groove1, groove2=a2.groove2, mhc_class="II")
+    for pep in ("SIINFEKL", "ELAGIGILTV", "PKYVKQNTLKLAT"):
+        r_i = Observation(observation_id="ci", source="s", endpoint="ic50", peptide=pep, mhc=(m_i,))
+        r_ii = Observation(
+            observation_id="cii", source="s", endpoint="ic50", peptide=pep, mhc=(m_ii,)
+        )
+        out_inv = model.forward_batch([r_i, r_ii], compute_receptors=False)
+        assert abs(float((out_inv["primary_mu"][0] - out_inv["primary_mu"][1]).item())) == 0.0
+
+    # 2. Physical Mason-Schamp IM initialization: z=1 > z=2 > z=3 and heavier > lighter at z=2!
+    r_z1 = Observation(
+        observation_id="im1",
+        source="gomez",
+        endpoint="ms_quantity:ion_mobility",
+        peptide="ELAGIGILTV",
+        mhc=(),
+        provenance={"precursor_charge": 1},
+    )
+    r_z2 = Observation(
+        observation_id="im2",
+        source="gomez",
+        endpoint="ms_quantity:ion_mobility",
+        peptide="ELAGIGILTV",
+        mhc=(),
+        provenance={"precursor_charge": 2},
+    )
+    r_z3 = Observation(
+        observation_id="im3",
+        source="gomez",
+        endpoint="ms_quantity:ion_mobility",
+        peptide="ELAGIGILTV",
+        mhc=(),
+        provenance={"precursor_charge": 3},
+    )
+    r_none = Observation(
+        observation_id="im_none",
+        source="gomez",
+        endpoint="ms_quantity:ion_mobility",
+        peptide="ELAGIGILTV",
+        mhc=(),
+    )
+    r_heavy = Observation(
+        observation_id="im_heavy",
+        source="gomez",
+        endpoint="ms_quantity:ion_mobility",
+        peptide="ELAGIGILTVWWWW",
+        mhc=(),
+        provenance={"precursor_charge": 2},
+    )
+    im_rows = [r_z1, r_z2, r_z3, r_none, r_heavy]
+    im_out = model.forward_batch(im_rows, compute_receptors=False)
+    mu_im = im_out["primary_mu"]
+    assert float(mu_im[0].item()) > float(mu_im[1].item()) > float(mu_im[2].item())
+    assert float(mu_im[4].item()) > float(mu_im[1].item())
+    assert math.isfinite(float(mu_im[3].item()))
+
+    # 3. predict_panel matches forward_batch on ms_ion_mobility for charged AND missing-charge rows!
+    panels = model.predict_panel(im_rows)
+    for i, pnl in enumerate(panels):
+        assert abs(float(pnl["ms"]["ion_mobility"][0]) - float(mu_im[i].item())) < 1e-5
+
+    # 4. Full train_step_v8 under BF16 autocast exercises 8/10/15-mer bulge + IM + gradients!
+    model.train()
+    opt = torch.optim.AdamW(build_v8_param_groups(model, lr=1e-3))
+    tr_rows = [
+        Observation(
+            observation_id="t8",
+            source="iedb",
+            endpoint="ic50",
+            peptide="SIINFEKL",
+            mhc=(a2,),
+            value=20.0,
+            unit="nM",
+            qualifier="=",
+        ),
+        Observation(
+            observation_id="t10",
+            source="iedb",
+            endpoint="ic50",
+            peptide="ELAGIGILTV",
+            mhc=(a2,),
+            value=30.0,
+            unit="nM",
+            qualifier="=",
+        ),
+        Observation(
+            observation_id="t15",
+            source="iedb",
+            endpoint="elution_observation",
+            peptide="AAPKYVKQNTLKLAT",
+            mhc=(dr1,),
+            value=1.0,
+            unit="binary",
+        ),
+        Observation(
+            observation_id="tim1",
+            source="gomez",
+            endpoint="ms_quantity:ion_mobility",
+            peptide="ELAGIGILTV",
+            mhc=(),
+            value=0.88,
+            unit="inv_k0",
+            provenance={"precursor_charge": 2, "run_group_id": "r1"},
+        ),
+        Observation(
+            observation_id="tim2",
+            source="gomez",
+            endpoint="ms_quantity:ion_mobility",
+            peptide="SIINFEKL",
+            mhc=(),
+            value=1.12,
+            unit="inv_k0",
+            provenance={"precursor_charge": 1, "run_group_id": "r1"},
+        ),
+    ]
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        res = train_step_v8(
+            model,
+            opt,
+            tr_rows,
+            coreceptor_swap_weight=0.0,
+            tcr_infonce_weight=0.0,
+        )
+    assert math.isfinite(res["loss_total"])
+    assert model.im_phys_head is not None
+    assert model.im_phys_head.phys_lin.weight.grad is not None

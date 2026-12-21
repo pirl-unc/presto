@@ -1046,7 +1046,10 @@ def _compute_v8_chunk(
         p_im = mu[torch.tensor(ms_im_i, dtype=torch.long, device=dev)].float()
         y_im = torch.tensor(ms_im_y, device=dev, dtype=torch.float32)
         w_im = torch.tensor(ms_im_w, device=dev, dtype=torch.float32)
-        im_reg = 10.0 * F.smooth_l1_loss(p_im, y_im, reduction="none", beta=0.05)
+        phys_im = bool(getattr(model.config, "physical_mz_im", False))
+        im_reg = (15.0 if phys_im else 10.0) * F.smooth_l1_loss(
+            p_im, y_im, reduction="none", beta=0.02 if phys_im else 0.05
+        )
         ms_parts.append(_weighted_sum_over(im_reg, w_im, plan.ms_im_w).to(dtype=dt))
     if ms_rt_i and plan.ms_rt_groups > 0:
         # Gentle unit-variance standardized-iRT anchor so RT has a universal run-invariant scale!

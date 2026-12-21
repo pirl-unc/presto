@@ -74,6 +74,46 @@ ARM_PRESETS: dict[str, dict[str, Any]] = {
         "tcell_thymic_tolerance": False,
         "allow_runtime_provenance_enrichment": False,
     },
+    "B1_a1plus_trackreg_cls2_khard": {
+        "seed": 42,
+        "exp_name": "2026-12-20_1905_antigravity_v9-anchor-bulge-physim-and-a1plus",
+        "parent_ckpt": f"{EXP_NAME}/fits/A1_v4_adapted_v13/last.pt",
+        "k_uniform": 8,
+        "k_same_protein": 2,
+        "hard_pool_size": 64,
+        "k_hard": 2,
+        "hard_negative_weight": 0.50,
+        "class2_core_fraction": 0.50,
+        "groove_topology_embedding": True,
+        "assay_head_mode": "nonlinear",
+        "untyped_mhc_budget": 0.0,
+        "bio_prior_anchor_weight": 0.12,
+        "tcell_thymic_tolerance": False,
+        "allow_runtime_provenance_enrichment": False,
+        "tcell_track_bias_l2_weight": 0.50,
+        "cls2_binding_weight_mult": 2.5,
+        "allele_swap_weight": 0.0,
+    },
+    "B2_a1plus_trackreg_cls2_khard_alleleswap": {
+        "seed": 42,
+        "exp_name": "2026-12-20_1905_antigravity_v9-anchor-bulge-physim-and-a1plus",
+        "parent_ckpt": f"{EXP_NAME}/fits/A1_v4_adapted_v13/last.pt",
+        "k_uniform": 8,
+        "k_same_protein": 2,
+        "hard_pool_size": 64,
+        "k_hard": 2,
+        "hard_negative_weight": 0.50,
+        "class2_core_fraction": 0.50,
+        "groove_topology_embedding": True,
+        "assay_head_mode": "nonlinear",
+        "untyped_mhc_budget": 0.0,
+        "bio_prior_anchor_weight": 0.12,
+        "tcell_thymic_tolerance": False,
+        "allow_runtime_provenance_enrichment": False,
+        "tcell_track_bias_l2_weight": 0.50,
+        "cls2_binding_weight_mult": 2.5,
+        "allele_swap_weight": 0.12,
+    },
 }
 
 _REPO_EXCLUDES = (
@@ -218,6 +258,7 @@ def train_and_eval_arm(
     lr: float = 1.0e-4,
     warmup_steps: int = 200,
     eval_every_steps: int = 500,
+    resume_from_volume: bool = False,
 ) -> dict[str, Any]:
     from dataclasses import asdict
     import modal
@@ -288,12 +329,15 @@ def train_and_eval_arm(
     include_untyped = untyped_budget > 0.0
     use_thymic = bool(preset["tcell_thymic_tolerance"])
     allow_prov_enrich = bool(preset["allow_runtime_provenance_enrichment"])
+    eff_exp_name = str(preset.get("exp_name") or EXP_NAME)
 
     focal_gamma = 1.50
     proc_max_scale = 0.65
     ms_max_scale = 1.50
     ms_l2_weight = 0.05
-    tcell_tb_l2 = 0.02
+    tcell_tb_l2 = float(preset.get("tcell_track_bias_l2_weight", 0.02))
+    cls2_ba_mult = float(preset.get("cls2_binding_weight_mult", 1.0))
+    allele_swap_w = float(preset.get("allele_swap_weight", 0.0))
     stab_grad_scale = 0.10
 
     n_steps = int(steps)
@@ -320,7 +364,7 @@ def train_and_eval_arm(
     work_fit = Path("/tmp/presto-v9-a1-fit") / arm_name
     raw_out = work_fit / "raw"
     raw_out.mkdir(parents=True, exist_ok=True)
-    out_dir = Path(os.environ.get("RUNPLZ_OUT", "/tmp/presto-out")) / EXP_NAME / arm_name
+    out_dir = Path(os.environ.get("RUNPLZ_OUT", "/tmp/presto-out")) / eff_exp_name / arm_name
     out_dir.mkdir(parents=True, exist_ok=True)
 
     def _fetch(rel: str) -> Path:
@@ -473,6 +517,14 @@ def train_and_eval_arm(
         training_cfg["on_the_fly_elution_decoys"]["k_hard"] = k_hard
         training_cfg["on_the_fly_elution_decoys"]["hard_negative_weight"] = hard_neg_weight
         training_cfg["on_the_fly_elution_decoys"]["hard_score_chunk_size"] = 512
+    if allele_swap_w > 0.0:
+        training_cfg["allele_swap_training"] = {
+            "weight": float(allele_swap_w),
+            "anchors_per_class": 12,
+            "negatives_per_anchor": 16,
+            "temperature": 0.5,
+            "max_buffer": 512,
+        }
 
     manifest_path = work_fit / "manifest.json"
     manifest: dict[str, Any] = {
@@ -525,6 +577,19 @@ def train_and_eval_arm(
     stratum_weights = compute_joint_class_stratum_weights(
         obs_strata, classes=("I", "II"), untyped_mhc_budget=untyped_budget
     )
+    if cls2_ba_mult != 1.0:
+        boosted = []
+        for entry in stratum_weights:
+            e_copy = dict(entry)
+            m_d = e_copy.get("match") or {}
+            if m_d.get("mhc_class") == "II" and m_d.get("endpoint") in ("ic50", "kd", "ec50"):
+                e_copy["weight"] = float(e_copy["weight"]) * cls2_ba_mult
+            boosted.append(e_copy)
+        tot_w = sum(float(e["weight"]) for e in boosted)
+        if tot_w > 0:
+            for e in boosted:
+                e["weight"] = round(float(e["weight"]) / tot_w, 8)
+        stratum_weights = boosted
     manifest["training"]["stratum_weights"] = stratum_weights
     index.manifest["training"]["stratum_weights"] = stratum_weights
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -1029,7 +1094,7 @@ def train_and_eval_arm(
         return metrics, arrays
 
     # 3. Durable Modal Volume sync (works on both mounted Modal /volume AND Colab batch_upload!)
-    vol_prefix = f"{EXP_NAME}/fits/{arm_name}"
+    vol_prefix = f"{eff_exp_name}/fits/{arm_name}"
     mounted_vol = Path("/volume") if Path("/volume").is_dir() else None
 
     def _sync_files(files: list[Path]) -> None:
@@ -1054,10 +1119,46 @@ def train_and_eval_arm(
 
     val_traj_path = raw_out / "val_trajectory.jsonl"
     evaluated_steps: set[int] = set()
+    if resume_from_volume:
+        for fn in (
+            "resume.pt",
+            "initial.pt",
+            "admission.json",
+            "resolved-config.json",
+            "host-history.jsonl",
+            "telemetry.jsonl",
+            "val_trajectory.jsonl",
+        ):
+            dst_r = raw_out / fn
+            try:
+                tmp_r = dst_r.with_suffix(dst_r.suffix + ".part")
+                with tmp_r.open("wb") as fh:
+                    for chunk in vol.read_file(f"{vol_prefix}/{fn}"):
+                        fh.write(chunk)
+                tmp_r.replace(dst_r)
+                print(
+                    f"[v9-a1-resume:{arm_name}] Restored {fn} ({dst_r.stat().st_size:,} B)",
+                    flush=True,
+                )
+            except Exception as exc:
+                if fn in ("resume.pt", "initial.pt", "admission.json", "resolved-config.json"):
+                    raise RuntimeError(f"Missing required resume artifact {vol_prefix}/{fn}") from exc
+                print(f"[v9-a1-resume:{arm_name}] Optional artifact {fn} not found ({exc})", flush=True)
+        if val_traj_path.is_file():
+            for line in val_traj_path.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    evaluated_steps.add(int(json.loads(line)["step"]))
+            print(
+                f"[v9-a1-resume:{arm_name}] Restored evaluated_steps={sorted(evaluated_steps)}",
+                flush=True,
+            )
 
     def _on_checkpoint(fit_dir: Path, step_num: int, live_model: Any, live_scales: Any) -> None:
         to_sync: list[Path] = []
-        for fn in ("resume.pt", "last.pt", "selected.pt", "history.json", "telemetry.jsonl"):
+        sync_names = ["resume.pt", "last.pt", "selected.pt", "history.json", "telemetry.jsonl"]
+        if step_num == 0:
+            sync_names.extend(["initial.pt", "admission.json", "resolved-config.json", "host-history.jsonl"])
+        for fn in sync_names:
             src = fit_dir / fn
             if src.is_file() and src.stat().st_size > 0:
                 to_sync.append(src)
@@ -1110,14 +1211,16 @@ def train_and_eval_arm(
                 f"II={af.get('ic50_clsII', {}).get('spearman', 0.0):.4f} "
                 f"HL74={hl_m.get('hl_clean74_rho')} | "
                 f"CD8_mac={tc_m.get('cd8_macro_auc')} CD4_mac={tc_m.get('cd4_macro_auc')} | "
-                f"Matched6={sb.get('mean_matched_6_pct')}%",
+                f"Matched6={sb.get('matched_6metric_avg_pct')}%",
                 flush=True,
             )
 
     t_fit = time.monotonic()
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
-    summary = fit_index(index, raw_out, device=device, on_checkpoint=_on_checkpoint)
+    summary = fit_index(
+        index, raw_out, device=device, resume=bool(resume_from_volume), on_checkpoint=_on_checkpoint
+    )
     fit_seconds = time.monotonic() - t_fit
     peak_vram_gb = (
         round(torch.cuda.max_memory_allocated() / (1024**3), 2)
@@ -1161,7 +1264,7 @@ def train_and_eval_arm(
     np.savez_compressed(npz_path, **arrays)
 
     result = {
-        "exp_name": EXP_NAME,
+        "exp_name": eff_exp_name,
         "arm_name": arm_name,
         "preset": preset,
         "parent_checkpoint": parent_ckpt_rel,
@@ -1197,7 +1300,7 @@ def train_and_eval_arm(
     tc = metrics.get("tcell", {})
     sb = metrics.get("sota_scoreboard", {})
     print(
-        f"[v9-a1] {arm_name} DONE | Matched6={sb.get('mean_matched_6_pct')}% | "
+        f"[v9-a1] {arm_name} DONE | Matched6={sb.get('matched_6metric_avg_pct')}% | "
         f"1:99 I={ppv['clsI_1to99']['mean_pres']:.4f} 1:999 I={ppv['clsI_1to999']['mean_pres']:.4f} | "
         f"1:99 II={ppv['clsII_1to99']['mean_pres']:.4f} 1:999 II={ppv['clsII_1to999']['mean_pres']:.4f} | "
         f"IC50 I={af.get('ic50_clsI', {}).get('spearman', 0.0):.4f} "

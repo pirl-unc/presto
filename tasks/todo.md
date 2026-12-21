@@ -1,3 +1,16 @@
+# 2026-12-20 Follow-Up: V9 Anchor-Pinned Bulge + Physical `m/z` IM (`A5`, `A6`) & `A1+` (`B1`, `B2`)
+
+Spec: [2026-12-20_v9-anchor-bulge-physim-and-a1plus.md](../experiments/agents/claude/plans/2026-12-20_v9-anchor-bulge-physim-and-a1plus.md)
+
+- [x] **Step 1 — Root-Cause Forensics & Spec:** Audited Wave-1/2 trajectories (`A1` `97.4%` @2500 / `96.6%` @3000; `A4` `77.7%` vs `A2` `75.0%` at Step 1,000; `A2` `79.5%` / `95.0%` 1:99 I at Step 1,250) and identified (a) Gaussian blur of non-9-mer Class I anchors in `_SlidingRegisterBindingHead`, (b) starved `~0.3%` IM sampling + missing Mason–Schamp `m/z`/charge-FiLM scaling in Q4 IM, and (c) `-4.2 pp` T-cell track-bias bleed + `k_hard=0` / Class II BA under-weighting in `A1`. Registered `experiments/2026-12-20_1905_antigravity_v9-anchor-bulge-physim-and-a1plus/`.
+- [x] **Step 2 — Implement Upgrades:** Added backward-compatible `anchor_pinned_bulge` and `physical_mz_im` in `models/presto_v8.py` (with `predict_panel` parity), `balanced_wave11_phys` in `scripts/runplz_presto_v6.py`, sharper `1/K0` Smooth-L1 in `training/train_v8.py`, and `B1`/`B2` presets in `runplz_modal_v4_adapted_v13.py` + `run_gcp_followup.py`.
+- [x] **Step 3 — Tests & Lint:** Added `test_v9_anchor_pinned_bulge_and_physical_mz_im_invariants` in `tests/test_presto_v8.py`; focused `pytest`, `ruff check`, `ruff format --check`, and `ty check --error-on-warning` all passed cleanly (`A5 = 11.42M`, `A6 = 18.74M` params).
+- [ ] **Step 4 — Launch Track-2 (`A5`, `A6`) on GCP A100:** Provision `presto-v9-a5` and `presto-v9-a6` (`a2-highgpu-1g`, A100-40GB, `us-central1`) and verify active GPU training.
+- [ ] **Step 5 — Harvest `A1` Step 3,500 & Launch Track-1 (`B1`, `B2`):** Harvest `A1` final `last.pt` + `1:999` + `.npz` validation dump (`~01:35Z`) and launch `B1` and `B2` on GCP A100 (`presto-v9-b1`, `presto-v9-b2`).
+- [ ] **Step 6 — Full Evaluation & Closeout:** Close out both `2026-12-20_0900` and `2026-12-20_1905` experiments with `% SoTA` tables, per-example validation prediction dumps, plots, `experiment_log.md` entries, and confirm zero stray GCP VMs.
+
+---
+
 # 2026-12-20 V9 Generalizing Full-Model Bakeoff (Hitlist v13 — Adapted V4 vs Causal DAG & Register Priors)
 
 Spec: [2026-12-20_v9-generalizing-v4-causal-register-bakeoff.md](../experiments/agents/claude/plans/2026-12-20_v9-generalizing-v4-causal-register-bakeoff.md)

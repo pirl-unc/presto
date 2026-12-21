@@ -1313,6 +1313,9 @@ def run_presto_v6(
     groove_conditioned_contact: bool = False,
     max_scan_shifts: int = 24,
     use_dual_processing: bool = False,
+    anchor_pinned_bulge: bool = False,
+    physical_mz_im: bool = False,
+    balanced_wave11_phys: bool = False,
     groove_topology_dropout_p: float = 0.0,
     pres_wt_delta_bound: float = 0.0,
     pres_residual_l2_weight: float = 0.0,
@@ -1481,6 +1484,12 @@ def run_presto_v6(
         extra_id_cfg["groove_cond_contact"] = True
     if bool(use_dual_processing):
         extra_id_cfg["dual_proc"] = True
+    if bool(anchor_pinned_bulge):
+        extra_id_cfg["anchor_bulge"] = True
+    if bool(physical_mz_im):
+        extra_id_cfg["phys_mz_im"] = True
+    if bool(balanced_wave11_phys):
+        extra_id_cfg["bal_w11_phys"] = True
     if float(groove_topology_dropout_p) > 0.0:
         extra_id_cfg["topo_drop_p"] = float(groove_topology_dropout_p)
     if float(pres_wt_delta_bound) > 0.0:
@@ -2034,6 +2043,8 @@ def run_presto_v6(
     w11_run_buckets: list[list[Observation]] = []
     w11_val_obs: list[Observation] = []
     w11_phys_buckets: list[list[Observation]] = []
+    w11_rt_buckets: list[list[Observation]] = []
+    w11_im_buckets: list[list[Observation]] = []
     w11_phys_val: list[Observation] = []
     w11_diadda_train: list[tuple[str, float]] = []
     w11_diadda_val: list[tuple[str, float]] = []
@@ -2069,6 +2080,12 @@ def run_presto_v6(
                 ),
             )
             w11_phys_buckets = [b for b in wp_by_run if len(b) >= 4]
+            w11_rt_buckets = [
+                b for b in w11_phys_buckets if b[0].endpoint == "ms_quantity:retention_time"
+            ]
+            w11_im_buckets = [
+                b for b in w11_phys_buckets if b[0].endpoint == "ms_quantity:ion_mobility"
+            ]
         except Exception as exc:  # noqa: BLE001
             print(f"[v6] Note: Wave 11 MS physics shard optional/unavailable ({exc})", flush=True)
         dd_tbl = pq.read_table(paths["w11_diadda"], columns=["peptide", "delta_centered", "split"])
@@ -2283,6 +2300,8 @@ def run_presto_v6(
             groove_conditioned_contact=bool(groove_conditioned_contact),
             max_scan_shifts=int(max_scan_shifts),
             use_dual_processing=bool(use_dual_processing),
+            anchor_pinned_bulge=bool(anchor_pinned_bulge),
+            physical_mz_im=bool(physical_mz_im),
             groove_topology_dropout_p=float(groove_topology_dropout_p),
             pres_wt_delta_bound=float(pres_wt_delta_bound),
         )
@@ -2857,8 +2876,15 @@ def run_presto_v6(
             if use_wave11_shards and stg["enable_wave11_intensity"] and w11_run_buckets:
                 raw_batch.extend(_sample_wave11_runs(n_runs=2, max_per_run=16))
             if use_wave11_shards and w11_phys_buckets:
-                for pb in rng.sample(w11_phys_buckets, min(2, len(w11_phys_buckets))):
-                    raw_batch.extend(rng.sample(pb, min(12, len(pb))))
+                if balanced_wave11_phys:
+                    # Guaranteed 32 RT + 32 IM rows every step (prevents IM gradient starvation!)
+                    for pb in rng.sample(w11_rt_buckets, min(2, len(w11_rt_buckets))):
+                        raw_batch.extend(rng.sample(pb, min(16, len(pb))))
+                    for pb in rng.sample(w11_im_buckets, min(2, len(w11_im_buckets))):
+                        raw_batch.extend(rng.sample(pb, min(16, len(pb))))
+                else:
+                    for pb in rng.sample(w11_phys_buckets, min(2, len(w11_phys_buckets))):
+                        raw_batch.extend(rng.sample(pb, min(12, len(pb))))
             if crystal_rows:
                 raw_batch.extend(rng.sample(crystal_rows, min(16, len(crystal_rows))))
             # Smart cross-allele MS binding InfoNCE groups (pure Q0 pocket specificity)
@@ -3412,6 +3438,9 @@ def main(
     groove_conditioned_contact: bool = False,
     max_scan_shifts: int = 24,
     use_dual_processing: bool = False,
+    anchor_pinned_bulge: bool = False,
+    physical_mz_im: bool = False,
+    balanced_wave11_phys: bool = False,
     groove_topology_dropout_p: float = 0.0,
     pres_wt_delta_bound: float = 0.0,
     pres_residual_l2_weight: float = 0.0,
@@ -3480,6 +3509,9 @@ def main(
         groove_conditioned_contact=groove_conditioned_contact,
         max_scan_shifts=max_scan_shifts,
         use_dual_processing=use_dual_processing,
+        anchor_pinned_bulge=anchor_pinned_bulge,
+        physical_mz_im=physical_mz_im,
+        balanced_wave11_phys=balanced_wave11_phys,
         groove_topology_dropout_p=groove_topology_dropout_p,
         pres_wt_delta_bound=pres_wt_delta_bound,
         pres_residual_l2_weight=pres_residual_l2_weight,

@@ -103,7 +103,15 @@ def stage_shared_volume(stage_root: Path) -> None:
     )
 
 
-def run_worker(arm: str, stage_root: Path, out_root: Path, v4_steps: int, v9_steps: int) -> None:
+def run_worker(
+    arm: str,
+    stage_root: Path,
+    out_root: Path,
+    v4_steps: int,
+    v9_steps: int,
+    *,
+    resume_from_volume: bool = False,
+) -> None:
     import torch
 
     gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"
@@ -144,6 +152,7 @@ def run_worker(arm: str, stage_root: Path, out_root: Path, v4_steps: int, v9_ste
             lr=1.0e-4,
             warmup_steps=200,
             eval_every_steps=500,
+            resume_from_volume=bool(resume_from_volume),
         )
         print(f"[gcp-worker:{arm}] FINISHED: {json.dumps(res.get('metrics', {}).get('sota_scoreboard', {}))}", flush=True)
         return
@@ -222,6 +231,14 @@ def run_worker(arm: str, stage_root: Path, out_root: Path, v4_steps: int, v9_ste
     else:
         raise ValueError(f"Unknown arm: {arm}")
 
+    resume_vol_map = {
+        "A2_v9_dense_scan_dualproc": "2026-12-12_presto-v6-unified-causal-dag/A2_v9_dense_scan_dualproc_s42__M_5.3M__s42__3cd68fbd/last.pt",
+        "A3_v9_sliding_xattn_dualproc": "2026-12-12_presto-v6-unified-causal-dag/A3_v9_sliding_xattn_dualproc_s42__M_5.3M__s42__4f4d933d/last.pt",
+        "A4_v9_sliding_softpocket_dualproc": "2026-12-12_presto-v6-unified-causal-dag/A4_v9_sliding_softpocket_dualproc_s42__M_5.3M__s42__e71344a1/last.pt",
+    }
+    if resume_from_volume and arm in resume_vol_map:
+        extra["resume_from"] = resume_vol_map[arm]
+
     res = run_presto_v6.fn(**common, **extra)
     print(f"[gcp-worker:{arm}] FINISHED run_id={res.get('run_id')}", flush=True)
 
@@ -239,6 +256,7 @@ def main() -> None:
         help="Comma-separated arms to run in parallel across GPUs 0..K-1",
     )
     p.add_argument("--worker", default="", help="Internal single-arm worker mode")
+    p.add_argument("--resume-from-volume", action="store_true")
     p.add_argument("--poweroff-when-done", action="store_true")
     args = p.parse_args()
 
@@ -249,7 +267,14 @@ def main() -> None:
     log_dir.mkdir(parents=True, exist_ok=True)
 
     if args.worker:
-        run_worker(args.worker, stage_root, out_root, args.v4_steps, args.v9_steps)
+        run_worker(
+            args.worker,
+            stage_root,
+            out_root,
+            args.v4_steps,
+            args.v9_steps,
+            resume_from_volume=bool(args.resume_from_volume),
+        )
         return
 
     stage_shared_volume(stage_root)
@@ -280,6 +305,7 @@ def main() -> None:
             str(args.v9_steps),
             "--worker",
             arm,
+            *(["--resume-from-volume"] if args.resume_from_volume else []),
         ]
         print(f"[gcp-orchestrator] Launching {arm} on GPU {gpu_id} -> {log_dir / (arm + '.log')}", flush=True)
         procs.append((arm, subprocess.Popen(cmd, env=env, stdout=log_f, stderr=subprocess.STDOUT)))

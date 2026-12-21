@@ -935,6 +935,7 @@ class _SlidingRegisterBindingHead(nn.Module):
         n_ch: int = 4,
         n_layers: int = 2,
         dropout: float = 0.1,
+        anchor_pinned_bulge: bool = False,
     ) -> None:
         super().__init__()
         if mode not in ("xattn", "softpocket"):
@@ -944,6 +945,7 @@ class _SlidingRegisterBindingHead(nn.Module):
         self.n_grid = int(n_grid)
         self.n_core_slots = int(n_core_slots)
         self.n_ch = int(n_ch)
+        self.anchor_pinned_bulge = bool(anchor_pinned_bulge)
         self.d_slot = max(24, self.d_model // 4)
         self.d_grid_geom = 8
 
@@ -1105,20 +1107,93 @@ class _SlidingRegisterBindingHead(nn.Module):
         oh_c = (plens_f - starts_f - clens_f).clamp_min(0.0)
         w_c = (clens_f - 1.0).clamp_min(1.0)
 
-        # Extract M=9 ordered core tokens (exact identity when core_len==9; smooth grid otherwise)
+        # Extract M=9 ordered core tokens (exact identity when core_len==9; smooth grid or
+        # crystallographically anchor-pinned bulge mapping otherwise — zero mhc_class branch!)
         slot_u = torch.linspace(0.0, 1.0, m_slots, device=dev, dtype=torch.float32)  # (M,)
         pos_l = torch.arange(max_p, device=dev, dtype=torch.float32).unsqueeze(0)  # (1, L)
         c_t0 = starts_f.unsqueeze(1)  # (C, 1)
         c_t1 = (starts_f + clens_f - 1.0).unsqueeze(1)  # (C, 1)
         centers = c_t0 + slot_u.unsqueeze(0) * (c_t1 - c_t0)  # (C, M)
         in_core = (pos_l >= c_t0 - 1e-4) & (pos_l <= c_t1 + 1e-4)  # (C, L)
-        sigma = torch.where(
-            (clens_f - float(m_slots)).abs() < 0.1,
-            torch.full_like(clens_f, 0.25),
-            (w_c / float(max(m_slots - 1, 1))).clamp(0.45, 1.25),
-        ).view(n_c, 1, 1)
+        slot_in_core = in_core.unsqueeze(1).expand(n_c, m_slots, max_p)  # (C, M, L)
+        sigma = (
+            torch.where(
+                (clens_f - float(m_slots)).abs() < 0.1,
+                torch.full_like(clens_f, 0.25),
+                (w_c / float(max(m_slots - 1, 1))).clamp(0.45, 1.25),
+            )
+            .view(n_c, 1, 1)
+            .expand(n_c, m_slots, 1)
+        )
+        if self.anchor_pinned_bulge and m_slots == 9:
+            # Pin N-term P1-P4 [0..3] and C-term P7-P9 [L-3..L-1] at sigma=0.25 (zero blur)
+            # while focusing the central bulge strictly on slots P5-P6 (L>=10) or P5 (L==8).
+            is_bulge = clens_f >= 9.5  # (C,)
+            is_8mer = (clens_f - 8.0).abs() < 0.1  # (C,)
+            if bool(is_bulge.any().item()) or bool(is_8mer.any().item()):
+                centers = centers.clone()
+                sigma = sigma.clone()
+                slot_in_core = slot_in_core.clone()
+                if bool(is_bulge.any().item()):
+                    b_s = starts_f[is_bulge]  # (Cb,)
+                    b_l = clens_f[is_bulge]
+                    mid_lo = b_s + 4.0
+                    mid_hi = b_s + b_l - 4.0
+                    mid_span = (mid_hi - mid_lo).clamp_min(1.0)
+                    b_centers = torch.stack(
+                        [
+                            b_s + 0.0,
+                            b_s + 1.0,
+                            b_s + 2.0,
+                            b_s + 3.0,
+                            mid_lo + 0.25 * mid_span,
+                            mid_lo + 0.75 * mid_span,
+                            b_s + b_l - 3.0,
+                            b_s + b_l - 2.0,
+                            b_s + b_l - 1.0,
+                        ],
+                        dim=1,
+                    )
+                    mid_sig = (0.35 * mid_span).clamp(0.45, 1.15)
+                    pin_sig = torch.full_like(mid_sig, 0.25)
+                    b_sigma = torch.stack(
+                        [
+                            pin_sig,
+                            pin_sig,
+                            pin_sig,
+                            pin_sig,
+                            mid_sig,
+                            mid_sig,
+                            pin_sig,
+                            pin_sig,
+                            pin_sig,
+                        ],
+                        dim=1,
+                    ).unsqueeze(-1)
+                    centers[is_bulge] = b_centers
+                    sigma[is_bulge] = b_sigma
+                    mid_mask = (pos_l >= mid_lo.unsqueeze(1) - 1e-4) & (
+                        pos_l <= mid_hi.unsqueeze(1) + 1e-4
+                    )  # (Cb, L)
+                    slot_in_core[is_bulge, 4, :] = mid_mask
+                    slot_in_core[is_bulge, 5, :] = mid_mask
+                if bool(is_8mer.any().item()):
+                    e_s = starts_f[is_8mer]
+                    e_offsets = torch.tensor(
+                        [0.0, 1.0, 2.0, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0],
+                        device=dev,
+                        dtype=torch.float32,
+                    ).unsqueeze(0)
+                    e_sigs = torch.tensor(
+                        [0.25, 0.25, 0.25, 0.25, 0.55, 0.25, 0.25, 0.25, 0.25],
+                        device=dev,
+                        dtype=torch.float32,
+                    ).view(1, 9, 1)
+                    centers[is_8mer] = e_s.unsqueeze(1) + e_offsets
+                    sigma[is_8mer] = e_sigs.expand(e_s.size(0), -1, -1)
+
         dist2 = (pos_l.unsqueeze(1) - centers.unsqueeze(-1)).pow(2)  # (C, M, L)
-        core_logits = (-0.5 * dist2 / sigma.pow(2)).masked_fill(~in_core.unsqueeze(1), -1e4)
+        core_logits = (-0.5 * dist2 / sigma.pow(2)).masked_fill(~slot_in_core, -1e4)
         core_w = F.softmax(core_logits, dim=-1).to(dtype=dt)  # (C, M, L)
 
         p_cand = p_bank.index_select(0, c_pair_t)  # (C, L, d)
@@ -1653,6 +1728,8 @@ class PrestoV8Config:
     groove_conditioned_contact: bool = False
     max_scan_shifts: int = 24
     use_dual_processing: bool = False
+    anchor_pinned_bulge: bool = False
+    physical_mz_im: bool = False
     groove_topology_dropout_p: float = 0.0
     charge_dropout_p: float = 0.25
     pres_wt_delta_bound: float = 0.0
@@ -1964,6 +2041,127 @@ _TCELL_PROTOCOL_ALIASES: dict[tuple[str, str], str] = {
     ("apc_context", "artificial_apc"): "monoallelic_line",
     ("apc_context", "tumor_cell"): "tumor_target",
 }
+
+
+_AA_MONO_MASS: dict[str, float] = {
+    "G": 57.021464,
+    "A": 71.037114,
+    "S": 87.032028,
+    "P": 97.052764,
+    "V": 99.068414,
+    "T": 101.047679,
+    "C": 103.009185,
+    "I": 113.084064,
+    "L": 113.084064,
+    "N": 114.042927,
+    "D": 115.026943,
+    "Q": 128.058578,
+    "K": 128.094963,
+    "E": 129.042593,
+    "M": 131.040485,
+    "H": 137.058912,
+    "F": 147.068414,
+    "R": 156.101111,
+    "Y": 163.063329,
+    "W": 186.079313,
+}
+
+
+def _peptide_im_physics_features(peptide: str, charge: int | None) -> tuple[float, ...]:
+    """Analytical monoisotopic mass + Mason-Schamp ``M^(2/3)/z`` features (zero run_id!)."""
+    seq = peptide.upper()
+    mass = 18.010565 + sum(_AA_MONO_MASS.get(aa, 111.1) for aa in seq)
+    m_kda = mass / 1000.0
+    m23 = m_kda ** (2.0 / 3.0)
+    n_cys = float(seq.count("C")) / 4.0
+    n_pro = float(seq.count("P")) / 4.0
+    n_bas = float(seq.count("K") + seq.count("R") + seq.count("H")) / 4.0
+    l_sc = float(len(seq)) / 15.0
+    if charge is not None and charge >= 1:
+        z = float(charge)
+        mz_kda = (mass + z * 1.007276) / (1000.0 * z)
+        return (
+            m_kda,
+            math.log(max(m_kda, 0.1)),
+            m23,
+            l_sc,
+            n_cys,
+            n_pro,
+            n_bas,
+            1.0,
+            z / 3.0,
+            1.0 / z,
+            m23 / z,
+            mz_kda,
+        )
+    return (
+        m_kda,
+        math.log(max(m_kda, 0.1)),
+        m23,
+        l_sc,
+        n_cys,
+        n_pro,
+        n_bas,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+    )
+
+
+class _PhysicalIonMobilityHead(nn.Module):
+    """Zero-run-ID physical ``1/K0`` ion-mobility head: Mason-Schamp baseline + charge-FiLM MLP."""
+
+    N_FEATS = 12
+
+    def __init__(self, d_model: int, *, dropout: float = 0.1) -> None:
+        super().__init__()
+        self.d_model = int(d_model)
+        self.z_norm = nn.LayerNorm(self.d_model)
+        self.phys_lin = nn.Linear(self.N_FEATS, 1)
+        with torch.no_grad():
+            nn.init.zeros_(self.phys_lin.weight)
+            # Initialize near Mason-Schamp curve: 1/K0 ≈ 0.50 + 0.65 * (M_kDa^(2/3) / z)
+            self.phys_lin.weight[0, 10] = 0.65
+            self.phys_lin.weight[0, 2] = 0.25
+            self.phys_lin.bias.fill_(0.50)
+        self.film_gamma = nn.Linear(self.N_FEATS, self.d_model)
+        self.film_beta = nn.Linear(self.N_FEATS, self.d_model)
+        nn.init.zeros_(self.film_gamma.weight)
+        nn.init.zeros_(self.film_gamma.bias)
+        nn.init.zeros_(self.film_beta.weight)
+        nn.init.zeros_(self.film_beta.bias)
+        self.h_norm = nn.LayerNorm(self.d_model)
+        out_lin = nn.Linear(self.d_model, 1)
+        nn.init.zeros_(out_lin.weight)
+        nn.init.zeros_(out_lin.bias)
+        self.delta_mlp = nn.Sequential(
+            nn.Linear(self.d_model + self.N_FEATS, self.d_model),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            out_lin,
+        )
+        self.mod_lin = nn.Linear(self.d_model, 1, bias=False)
+        nn.init.zeros_(self.mod_lin.weight)
+        self.lv_lin = nn.Linear(self.d_model, 1)
+        nn.init.zeros_(self.lv_lin.weight)
+        nn.init.zeros_(self.lv_lin.bias)
+
+    def forward(
+        self,
+        z_ms: torch.Tensor,
+        phi: torch.Tensor,
+        e_ms_mod: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        zn = self.z_norm(z_ms)
+        h = self.h_norm(zn * (1.0 + torch.tanh(self.film_gamma(phi))) + self.film_beta(phi))
+        base = self.phys_lin(phi).squeeze(-1)
+        delta_seq = self.delta_mlp(torch.cat([h, phi], dim=-1)).squeeze(-1)
+        delta_mod = 0.25 * torch.tanh(self.mod_lin(e_ms_mod).squeeze(-1))
+        mu = base + delta_seq + delta_mod
+        lv = 2.0 * torch.tanh(self.lv_lin(h).squeeze(-1) / 2.0)
+        return mu, lv
 
 
 class OutputTypeEmbedder(nn.Module):
@@ -2633,6 +2831,7 @@ class PrestoV8(nn.Module):
                 n_ch=4,
                 n_layers=int(self.config.n_q0_layers),
                 dropout=self.config.dropout,
+                anchor_pinned_bulge=bool(self.config.anchor_pinned_bulge),
             )
         elif self.q0_arch == "joint_transformer":
             self.q0_cls_token = nn.Parameter(torch.randn(1, 1, d) * 0.1)
@@ -2816,6 +3015,12 @@ class PrestoV8(nn.Module):
         self.ms_int_pres_slope_raw = nn.ParameterDict(
             {k: nn.Parameter(torch.tensor(0.5413)) for k in ("dda", "dia", "targeted", "unknown")}
         )
+        if self.config.physical_mz_im:
+            self.im_phys_head: _PhysicalIonMobilityHead | None = _PhysicalIonMobilityHead(
+                d, dropout=self.config.dropout
+            )
+        else:
+            self.im_phys_head = None
 
         # Stage 5: 4-Way Recognition Node (pMHC z_bind, 4D z_mhc, z_coreceptor, localized TCR)
         self.missing_rec1 = nn.Parameter(torch.zeros(d))
@@ -3805,6 +4010,7 @@ class PrestoV8(nn.Module):
         chg_drop_p = float(self.config.charge_dropout_p) if self.training else 0.0
         e_ms_mod_list: list[torch.Tensor] = []
         e_ms_charge_list: list[torch.Tensor] = []
+        row_eff_charges: list[int | None] = []
         for r in rows:
             em = self.output_types.embed_ms_assay(r.context.ms_assay, device=dev, dtype=dt)
             is_ms_ep = r.endpoint.startswith(
@@ -3820,6 +4026,7 @@ class PrestoV8(nn.Module):
                 and float(torch.rand((), device="cpu").item()) < chg_drop_p
             ):
                 z_chg = None
+            row_eff_charges.append(z_chg)
             ec = self.output_types.embed_precursor_charge(z_chg, device=dev, dtype=dt)
             e_ms_mod_list.append(em)
             e_ms_charge_list.append(ec)
@@ -4053,6 +4260,15 @@ class PrestoV8(nn.Module):
             if dom.startswith(("retention_time", "rt")):
                 ep_c = "ms_retention_time"
             elif dom.startswith(("ion_mobility", "im", "inv_k0")):
+                if self.im_phys_head is not None:
+                    phi_im = torch.tensor(
+                        _peptide_im_physics_features(
+                            rows[row_idx].peptide, row_eff_charges[row_idx]
+                        ),
+                        device=dev,
+                        dtype=dt,
+                    )
+                    return self.im_phys_head(z_ms[row_idx], phi_im, e_ms_mod[row_idx])
                 ep_c = "ms_ion_mobility"
             else:
                 ep_c = (
@@ -4525,7 +4741,18 @@ class PrestoV8(nn.Module):
         ms_int_dia = _ms_head_batch("elution_quantity_dia")
         ms_int_targ = _ms_head_batch("elution_quantity_targeted")
         ms_rt = _ms_head_batch("ms_retention_time")
-        ms_im = _ms_head_batch("ms_ion_mobility")
+        if self.im_phys_head is not None:
+            phi_im_all = torch.tensor(
+                [
+                    _peptide_im_physics_features(r.peptide, _extract_precursor_charge(r))
+                    for r in rows
+                ],
+                device=dev,
+                dtype=dt,
+            )
+            ms_im = self.im_phys_head(z_ms_all, phi_im_all, e_ms_mod_all)
+        else:
+            ms_im = _ms_head_batch("ms_ion_mobility")
         alpha_dda = F.softplus(self.ms_int_pres_slope_raw["dda"]).to(device=dev, dtype=dt)
         alpha_dia = F.softplus(self.ms_int_pres_slope_raw["dia"]).to(device=dev, dtype=dt)
         alpha_targ = F.softplus(self.ms_int_pres_slope_raw["targeted"]).to(device=dev, dtype=dt)
