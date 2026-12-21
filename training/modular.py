@@ -41,6 +41,7 @@ from .modular_controls import (
 from .processing_pairs import pair_loss, validate_pair
 from ..models.imgt_groove import (
     NUM_LEGACY_POCKET_SLOTS,
+    POCKET_SLOT_SCHEME_GROOVE91,
     POCKET_SLOT_SCHEME_LEGACY58,
     POCKET_SLOT_SCHEME_UNION46,
     POCKET_SLOT_SCHEME_UNION58,
@@ -2240,9 +2241,11 @@ def initialize_from_checkpoint(
     pocket_scheme_upgraded = has_any_pocket_module and (
         (old_pss == POCKET_SLOT_SCHEME_LEGACY58 and new_pss == POCKET_SLOT_SCHEME_UNION46)
         or (old_pss == POCKET_SLOT_SCHEME_UNION46 and new_pss == POCKET_SLOT_SCHEME_UNION58)
+        or (old_pss == POCKET_SLOT_SCHEME_UNION46 and new_pss == POCKET_SLOT_SCHEME_GROOVE91)
     )
-    pocket_scheme_superset = (
-        old_pss == POCKET_SLOT_SCHEME_UNION46 and new_pss == POCKET_SLOT_SCHEME_UNION58
+    pocket_scheme_superset = old_pss == POCKET_SLOT_SCHEME_UNION46 and new_pss in (
+        POCKET_SLOT_SCHEME_UNION58,
+        POCKET_SLOT_SCHEME_GROOVE91,
     )
     old_ema = bool(old.get("elution_mhc_abundance", False))
     new_ema = bool(new.get("elution_mhc_abundance", False))

@@ -1316,6 +1316,7 @@ def run_presto_v6(
     anchor_pinned_bulge: bool = False,
     unified_register_priors: bool = False,
     groove_grid_per_chain: int = 32,
+    groove_grid_mode: str = "resample",
     physical_mz_im: bool = False,
     balanced_wave11_phys: bool = False,
     groove_topology_dropout_p: float = 0.0,
@@ -1492,6 +1493,8 @@ def run_presto_v6(
         extra_id_cfg["unified_reg_priors"] = True
     if int(groove_grid_per_chain) != 32:
         extra_id_cfg["grid_per_chain"] = int(groove_grid_per_chain)
+    if str(groove_grid_mode) != "resample":
+        extra_id_cfg["grid_mode"] = str(groove_grid_mode)
     if bool(physical_mz_im):
         extra_id_cfg["phys_mz_im"] = True
     if bool(balanced_wave11_phys):
@@ -2309,6 +2312,7 @@ def run_presto_v6(
             anchor_pinned_bulge=bool(anchor_pinned_bulge),
             unified_register_priors=bool(unified_register_priors),
             groove_grid_per_chain=int(groove_grid_per_chain),
+            groove_grid_mode=str(groove_grid_mode),
             physical_mz_im=bool(physical_mz_im),
             groove_topology_dropout_p=float(groove_topology_dropout_p),
             pres_wt_delta_bound=float(pres_wt_delta_bound),
@@ -3449,6 +3453,7 @@ def main(
     anchor_pinned_bulge: bool = False,
     unified_register_priors: bool = False,
     groove_grid_per_chain: int = 32,
+    groove_grid_mode: str = "resample",
     physical_mz_im: bool = False,
     balanced_wave11_phys: bool = False,
     groove_topology_dropout_p: float = 0.0,
@@ -3522,6 +3527,7 @@ def main(
         anchor_pinned_bulge=anchor_pinned_bulge,
         unified_register_priors=unified_register_priors,
         groove_grid_per_chain=groove_grid_per_chain,
+        groove_grid_mode=groove_grid_mode,
         physical_mz_im=physical_mz_im,
         balanced_wave11_phys=balanced_wave11_phys,
         groove_topology_dropout_p=groove_topology_dropout_p,

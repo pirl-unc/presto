@@ -1,5 +1,9 @@
 # Lessons
 
+## 2026-12-20
+
+- **Never conflate IMGT G-DOMAIN slot numbers (`HALF2:57`, `HALF2:82`) with mature Class II `DRB1` residue numbers (`β57`, `β82`):** `mhcseqs` aligns `G-BETA` starting at `DRB1` mature position `5 = IMGT 1` and skips gaps `40–41`, so mature `DRB1 β57` = `IMGT HALF2:55` (already in `NetMHCIIpan-34` and `mhcseqs_union46`) and mature `DRB1 β82` = `IMGT HALF2:77` (already in `mhcseqs_union46`), while `IMGT HALF2:33/34/56/57/82` are actually mature `DRB1 β37/β38/β58/β59/β87`. Always verify mature-to-IMGT mapping directly against `mhcseqs.imgt._domain_reference_spec(...)` before making residue-level structural claims.
+
 ## 2026-12-19
 
 - The user clarified that Hitlist training data are curated from public sources. Check the actual fitted source IDs against Hitlist's study and asset registry before describing their origin. Keep the status of the source studies separate from the destination, files, and fields proposed for transfer. A local checkout alone tells us nothing about publication status.

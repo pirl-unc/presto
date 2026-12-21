@@ -3916,3 +3916,235 @@ def test_v9_unified_prior_96grid_invariants() -> None:
     assert model.q0_sliding_head.allele_gate_u.weight.grad is not None
     assert model.q0_sliding_head.pfr_open_delta is not None
     assert model.q0_sliding_head.pfr_open_delta.weight.grad is not None
+
+
+def test_v9_mhcseqs258_groove_repr_modes() -> None:
+    """Verify native mhcseqs 2.58 IMGT groove modes (46/97/193) + legacy 202 groove91 compat."""
+    from presto.models.imgt_groove import (
+        IMGT_PAN_CLASS_NUM_SLOTS,
+        POCKET_SLOT_SCHEME_GROOVE91,
+        POCKET_SLOT_SCHEME_UNION46,
+        POCKET_SLOT_SCHEME_UNION58,
+        align_groove_pan193_seqonly,
+        imgt_pan_class_aa_ids,
+        pan193_grid_specs,
+        pocket_slot_overlap_mapping,
+        pocket_slot_specs,
+    )
+    from presto.models.presto_v8 import initialize_v8_structural_priors
+    from presto.training.train_v8 import build_v8_param_groups, train_step_v8
+
+    a2 = _mhc_a2()
+    b7 = MHCInput(
+        groove1="GSHSMRYFYTSVSRPGRGEPRFISVGYVDDTQFVRFDSDAASPREEPRAPWIEQEGPEYWDRNTQIYKAQAQTDRESLRNLRGYYNQSEA",
+        groove2="GSHTLQSMYGCDVGPDGRLLRGHDQYAYDGKDYIALNEDLRSWTAADTAAQITQRKWEAAREAEQRRAYLEGECVEWLRRYLENGKDKLER",
+        mhc_class="I",
+        grooves_on_same_chain=True,
+    )
+    dr1 = _mhc_dr1()
+    dq2 = MHCInput(
+        groove1="EDIVADHVASYGVNLYQSYGPSGQYSHEFDGDEEFYVDLERKETVWQLPLFRRFRRFDPQFALTNIAVLKHNLNIVIKRSNSTAAT",
+        groove2="RDSPEDFVYQFKGMCYFTNGTERVRLVTRYIYNREEYARFDSDVGVYRAVTPLGPPAAEYWNSQKEVLERTRAELDTVCRHNYQLELRTTLQR",
+        mhc_class="II",
+        grooves_on_same_chain=False,
+    )
+
+    # 1. Verify legacy 202-slot V4 compatibility + mhcseqs_groove91 zero-shift overlap mapping
+    pan202_a2 = imgt_pan_class_aa_ids(a2.groove1, a2.groove2, mhc_class="I")
+    pan202_dr1 = imgt_pan_class_aa_ids(dr1.groove1, dr1.groove2, mhc_class="II")
+    assert len(pan202_a2) == IMGT_PAN_CLASS_NUM_SLOTS == 202
+    assert len(pan202_dr1) == IMGT_PAN_CLASS_NUM_SLOTS == 202
+    g91_specs = pocket_slot_specs(POCKET_SLOT_SCHEME_GROOVE91)
+    assert len(g91_specs) == 91
+    assert (
+        len(pocket_slot_overlap_mapping(POCKET_SLOT_SCHEME_UNION46, POCKET_SLOT_SCHEME_GROOVE91))
+        == 46
+    )
+    # union58 includes HALF2:4 (DRB1 β8 outside binding_groove_97), so 57/58 overlap
+    assert (
+        len(pocket_slot_overlap_mapping(POCKET_SLOT_SCHEME_UNION58, POCKET_SLOT_SCHEME_GROOVE91))
+        >= 57
+    )
+    assert ("HALF2", "58") in g91_specs  # mature DRB1 β60 (S on Val57 vs Y on Asp57!)
+    assert ("HALF2", "33") in g91_specs and ("HALF2", "34") in g91_specs  # β37/β38 P9 floor
+
+    # 2. Verify structural '-' gap distinction at HALF1:57-60 (PEYW on Class I vs ---- on Class II)
+    slots_full, _, _ = pan193_grid_specs("imgt_full193")
+    idx57 = [slots_full.index(("HALF1", p)) for p in ("57", "58", "59", "60")]
+    aa_a2, qh_a2, _, _ = align_groove_pan193_seqonly(a2.groove1, a2.groove2)
+    aa_dr1, qh_dr1, _, _ = align_groove_pan193_seqonly(dr1.groove1, dr1.groove2)
+    assert all(qh_a2[i] == 1 and aa_a2[i] < 20 for i in idx57)
+    assert all(qh_dr1[i] == 0 and aa_dr1[i] == 20 for i in idx57)  # structural gap '-' = 20
+
+    # 3. Verify all 3 native mhcseqs 2.58 grid modes end-to-end (priors, invariance, BF16 grads)
+    for mode, expected_grid in (
+        ("imgt_binding97", 97),
+        ("imgt_full193", 193),
+        ("imgt_pocket46", 46),
+    ):
+        torch.manual_seed(258)
+        cfg = PrestoV8Config(
+            d_model=48,
+            n_layers=1,
+            n_heads=4,
+            d_ff=96,
+            dropout=0.0,
+            n_q0_layers=1,
+            n_core_slots=9,
+            n_core_candidates=4,
+            n_tcr_slots=8,
+            d_ctx=32,
+            q0_arch="sliding_softpocket",
+            readout_mode="split_linear",
+            use_dual_processing=True,
+            anchor_pinned_bulge=True,
+            unified_register_priors=True,
+            groove_grid_mode=mode,
+            physical_mz_im=True,
+            dedicated_ms_encoder=True,
+        )
+        model = PrestoV8(cfg)
+        assert model._n_grid_total == expected_grid
+        assert model.q0_sliding_head is not None
+        assert model.q0_sliding_head.n_grid == expected_grid
+        assert model.q0_imgt_aa_emb is not None and model.q0_imgt_ins_proj is not None
+
+        rec = initialize_v8_structural_priors(model, [a2, b7, dr1, dq2])
+        assert rec["blosum_applied"] and rec["entropy_applied"] and rec["geom_ridge_applied"]
+        assert rec["n_grid_total"] == expected_grid
+        assert rec["groove_grid_mode"] == mode
+        assert rec["init_kappa_c_cls1_mean"] > 2.2
+        assert rec["init_kappa_c_cls2_mean"] < 0.35
+        assert rec["init_open_cls1_mean"] < 0.30
+        assert rec["init_open_cls2_mean"] > 0.70
+        # Gap '-' (20) vs missing 'X' (21) embeddings remain strictly distinct non-zero vectors
+        w_imgt = model.q0_imgt_aa_emb.weight.detach()
+        assert float((w_imgt[20] - w_imgt[21]).norm().item()) > 0.1
+
+        # Exact 0.0 seq-only class invariance when flipping mhc_class (grooves_on_same_chain=None)
+        model.eval()
+        m_none = MHCInput(groove1=dr1.groove1, groove2=dr1.groove2, mhc_class=None)
+        m_flip = MHCInput(groove1=dr1.groove1, groove2=dr1.groove2, mhc_class="I")
+        r_a = Observation(
+            observation_id="m_inv1",
+            source="iedb",
+            endpoint="ic50",
+            peptide="AAPKYVKQNTLKLAT",
+            mhc=(m_none,),
+        )
+        r_b = Observation(
+            observation_id="m_inv2",
+            source="iedb",
+            endpoint="ic50",
+            peptide="AAPKYVKQNTLKLAT",
+            mhc=(m_flip,),
+        )
+        out_inv = model.forward_batch([r_a, r_b], compute_receptors=False)
+        assert abs(float((out_inv["primary_mu"][0] - out_inv["primary_mu"][1]).item())) == 0.0
+
+        # BF16 training step verifies finite loss and non-None grads on all IMGT groove params
+        model.train()
+        opt = torch.optim.AdamW(build_v8_param_groups(model, lr=1e-3))
+        tr_rows = [
+            Observation(
+                observation_id="m1",
+                source="iedb",
+                endpoint="ic50",
+                peptide="ELAGIGILTV",
+                mhc=(a2,),
+                value=25.0,
+                unit="nM",
+                qualifier="=",
+            ),
+            Observation(
+                observation_id="m2",
+                source="iedb",
+                endpoint="ic50",
+                peptide="AAPKYVKQNTLKLAT",
+                mhc=(dr1,),
+                value=40.0,
+                unit="nM",
+                qualifier="=",
+            ),
+            Observation(
+                observation_id="m3",
+                source="iedb",
+                endpoint="elution_observation",
+                peptide="KPKYVKQNTLKLATG",
+                mhc=(dq2,),
+                value=1.0,
+                unit="binary",
+            ),
+        ]
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            res = train_step_v8(
+                model, opt, tr_rows, coreceptor_swap_weight=0.0, tcr_infonce_weight=0.0
+            )
+        assert math.isfinite(res["loss_total"])
+        assert model.q0_imgt_aa_emb.weight.grad is not None
+        assert model.q0_imgt_ins_proj.weight.grad is not None
+        assert model.q0_sliding_head.core_groove_gate_open is not None
+        assert model.q0_sliding_head.core_groove_gate_open.grad is not None
+        assert model.q0_sliding_head.allele_gate_u is not None
+        assert model.q0_sliding_head.allele_gate_u.weight.grad is not None
+
+
+def test_v9_mhcseqs_groove91_warmstart_migration_from_union46(tmp_path) -> None:
+    """Verify union46 -> mhcseqs_groove91 warm-start preserves exact 0.0 step-0 output shift."""
+    from presto.data.modular import TargetScale
+    from presto.models.modular import ModularConfig, ModularPresto
+    from presto.training.modular import initialize_from_checkpoint, save_checkpoint
+
+    torch.manual_seed(91)
+    a2_raw = _mhc_a2()
+    dr1_raw = _mhc_dr1()
+    a2 = MHCInput(groove1=a2_raw.groove1, groove2=a2_raw.groove2, mhc_class="I")
+    dr1 = MHCInput(groove1=dr1_raw.groove1, groove2=dr1_raw.groove2, mhc_class="II")
+    base_kw: dict[str, object] = dict(
+        d_model=32,
+        n_layers=1,
+        n_heads=4,
+        d_ff=64,
+        dropout=0.0,
+        mhc_classes=("I", "II"),
+        endpoints=("ic50", "elution_observation"),
+        imgt_groove_embedding=True,
+        imgt_pocket_cross=True,
+        direct_pocket_bilinear=True,
+        elution_pocket_bilinear=True,
+        imgt_pocket_allele_encoder=True,
+        elution_staging="affinity_downstream",
+        elution_affinity_endpoint="ic50",
+        elution_pmhc_residual=True,
+        elution_mhc_abundance=True,
+    )
+    old_model = ModularPresto(ModularConfig(**base_kw, imgt_pocket_slot_scheme="mhcseqs_union46"))
+    new_model = ModularPresto(ModularConfig(**base_kw, imgt_pocket_slot_scheme="mhcseqs_groove91"))
+    ckpt_p = tmp_path / "union46.pt"
+    save_checkpoint(
+        ckpt_p, old_model, scales={"ic50": TargetScale(mean=2.5, scale=1.4, exact_count=10)}
+    )
+
+    with pytest.raises(ValueError, match="allow_interaction_expansion"):
+        initialize_from_checkpoint(new_model, ckpt_p, allow_interaction_expansion=False)
+    initialize_from_checkpoint(new_model, ckpt_p, allow_interaction_expansion=True)
+
+    old_model.eval()
+    new_model.eval()
+    rows = [
+        Observation(
+            observation_id="g91_1", source="iedb", endpoint="ic50", peptide="ELAGIGILTV", mhc=(a2,)
+        ),
+        Observation(
+            observation_id="g91_2",
+            source="iedb",
+            endpoint="elution_observation",
+            peptide="AAPKYVKQNTLKLAT",
+            mhc=(dr1,),
+        ),
+    ]
+    with torch.no_grad():
+        p_old = old_model(rows)
+        p_new = new_model(rows)
+    for po, pn in zip(p_old, p_new, strict=True):
+        assert abs(float(po.value.item()) - float(pn.value.item())) < 1e-5

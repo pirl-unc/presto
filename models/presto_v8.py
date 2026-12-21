@@ -32,6 +32,7 @@ Restores all 7 legacy ``models/presto.py`` generalities inside a strictly causal
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import lru_cache
 import math
 from typing import Any, Mapping, Sequence
 
@@ -52,6 +53,13 @@ from ..data.ectodomain import STANDARD_RECEPTOR_BUNDLE, ReceptorInput, resolve_r
 from ..data.modular import AA, SOURCE_LOCALIZATIONS, Observation
 from .encoders import SequenceEncoder
 from .groove_geometry import unified_candidates_v2_cached
+from .imgt_groove import (
+    IMGT_AA_VOCAB_SIZE,
+    VALID_V8_IMGT_GRID_MODES,
+    align_groove_pan193_seqonly,
+    init_imgt_core_groove_contact_logits,
+    pan193_grid_specs,
+)
 from .ms_assay import (
     MS_ASSAY_AXES,
     MS_ASSAY_VOCAB,
@@ -88,6 +96,42 @@ VALID_READOUT_MODES: tuple[str, ...] = (
     "shared_film",
     "split_linear",
 )
+VALID_GROOVE_GRID_MODES: tuple[str, ...] = ("resample", *VALID_V8_IMGT_GRID_MODES)
+
+
+@lru_cache(maxsize=16384)
+def _align_groove_mode_arrays(
+    groove1: str, groove2: str, mode: str
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return cached numpy arrays ``(aa_ids, h1_cols, h1_qidx, h2_cols, h2_qidx, log1p_ins)``."""
+    _, sel_idxs, _ = pan193_grid_specs(mode)
+    aa193, qh193, qi193, ins193 = align_groove_pan193_seqonly(groove1, groove2)
+    n_g = len(sel_idxs)
+    aa_arr = np.empty((n_g,), dtype=np.int64)
+    ins_arr = np.empty((n_g,), dtype=np.float32)
+    h1_cols: list[int] = []
+    h1_qidx: list[int] = []
+    h2_cols: list[int] = []
+    h2_qidx: list[int] = []
+    for col_i, src_i in enumerate(sel_idxs):
+        aa_arr[col_i] = aa193[src_i]
+        ins_arr[col_i] = math.log1p(float(ins193[src_i]))
+        qh = qh193[src_i]
+        qi = qi193[src_i]
+        if qh == 1 and qi >= 0:
+            h1_cols.append(col_i)
+            h1_qidx.append(qi)
+        elif qh == 2 and qi >= 0:
+            h2_cols.append(col_i)
+            h2_qidx.append(qi)
+    return (
+        aa_arr,
+        np.asarray(h1_cols, dtype=np.int64),
+        np.asarray(h1_qidx, dtype=np.int64),
+        np.asarray(h2_cols, dtype=np.int64),
+        np.asarray(h2_qidx, dtype=np.int64),
+        ins_arr,
+    )
 
 
 def _fourier_pos_embed(
@@ -473,6 +517,7 @@ class _GrooveParameterizedCoreAttention(nn.Module):
         use_dense_shift_scan: bool = False,
         groove_conditioned_contact: bool = False,
         max_scan_shifts: int = 16,
+        groove_grid_mode: str = "resample",
         dropout: float = 0.1,
     ) -> None:
         super().__init__()
@@ -485,6 +530,7 @@ class _GrooveParameterizedCoreAttention(nn.Module):
         self.use_dense_shift_scan = bool(use_dense_shift_scan)
         self.groove_conditioned_contact = bool(groove_conditioned_contact)
         self.max_scan_shifts = max(4, int(max_scan_shifts))
+        self.groove_grid_mode = str(groove_grid_mode)
         self.d_slot = max(24, self.d_model // 4)
         self.d_grid_geom = 8
 
@@ -520,9 +566,14 @@ class _GrooveParameterizedCoreAttention(nn.Module):
             nn.Linear(2 * self.d_model, self.n_core_slots * self.d_slot),
         )
         if self.use_core_groove_contact:
-            self.core_groove_gate: nn.Parameter | None = nn.Parameter(
-                _init_mhc_core_groove_contact_logits(self.n_core_slots, self.n_grid)
+            gate_init = (
+                init_imgt_core_groove_contact_logits(
+                    self.n_core_slots, self.groove_grid_mode, anchor_mode="closed"
+                )
+                if self.groove_grid_mode in VALID_V8_IMGT_GRID_MODES
+                else _init_mhc_core_groove_contact_logits(self.n_core_slots, self.n_grid)
             )
+            self.core_groove_gate: nn.Parameter | None = nn.Parameter(gate_init)
             self.core_groove_proj: nn.Linear | None = nn.Linear(
                 self.d_model, self.d_slot, bias=False
             )
@@ -958,6 +1009,7 @@ class _SlidingRegisterBindingHead(nn.Module):
         dropout: float = 0.1,
         anchor_pinned_bulge: bool = False,
         unified_register_priors: bool = False,
+        groove_grid_mode: str = "resample",
     ) -> None:
         super().__init__()
         if mode not in ("xattn", "softpocket"):
@@ -969,6 +1021,7 @@ class _SlidingRegisterBindingHead(nn.Module):
         self.n_ch = int(n_ch)
         self.anchor_pinned_bulge = bool(anchor_pinned_bulge)
         self.unified_register_priors = bool(unified_register_priors)
+        self.groove_grid_mode = str(groove_grid_mode)
         self.d_slot = max(24, self.d_model // 4)
         self.d_grid_geom = 8
 
@@ -1018,19 +1071,33 @@ class _SlidingRegisterBindingHead(nn.Module):
             self.grid_norm = nn.LayerNorm(self.d_model)
             self.to_u = nn.Linear(self.d_model, self.n_ch * r_dim, bias=False)
             self.to_v = nn.Linear(self.d_model, self.n_ch * r_dim, bias=False)
-            self.core_groove_gate = nn.Parameter(
-                _init_mhc_core_groove_contact_logits(
-                    self.n_core_slots,
-                    self.n_grid,
-                    anchor_mode="closed" if self.unified_register_priors else "default",
-                )
-            )
-            if self.unified_register_priors:
-                self.core_groove_gate_open = nn.Parameter(
-                    _init_mhc_core_groove_contact_logits(
-                        self.n_core_slots, self.n_grid, anchor_mode="open"
+            if self.groove_grid_mode in VALID_V8_IMGT_GRID_MODES:
+                self.core_groove_gate = nn.Parameter(
+                    init_imgt_core_groove_contact_logits(
+                        self.n_core_slots, self.groove_grid_mode, anchor_mode="closed"
                     )
                 )
+            else:
+                self.core_groove_gate = nn.Parameter(
+                    _init_mhc_core_groove_contact_logits(
+                        self.n_core_slots,
+                        self.n_grid,
+                        anchor_mode="closed" if self.unified_register_priors else "default",
+                    )
+                )
+            if self.unified_register_priors:
+                if self.groove_grid_mode in VALID_V8_IMGT_GRID_MODES:
+                    self.core_groove_gate_open = nn.Parameter(
+                        init_imgt_core_groove_contact_logits(
+                            self.n_core_slots, self.groove_grid_mode, anchor_mode="open"
+                        )
+                    )
+                else:
+                    self.core_groove_gate_open = nn.Parameter(
+                        _init_mhc_core_groove_contact_logits(
+                            self.n_core_slots, self.n_grid, anchor_mode="open"
+                        )
+                    )
                 self.allele_gate_rank = 8
                 self.allele_gate_u = nn.Linear(
                     2 * self.d_model, self.n_core_slots * self.allele_gate_rank
@@ -1855,6 +1922,7 @@ class PrestoV8Config:
     anchor_pinned_bulge: bool = False
     unified_register_priors: bool = False
     groove_grid_per_chain: int = 32
+    groove_grid_mode: str = "resample"
     physical_mz_im: bool = False
     groove_topology_dropout_p: float = 0.0
     charge_dropout_p: float = 0.25
@@ -1882,6 +1950,11 @@ class PrestoV8Config:
         if self.readout_mode not in VALID_READOUT_MODES:
             raise ValueError(
                 f"Unknown readout_mode={self.readout_mode!r}; expected one of {VALID_READOUT_MODES}"
+            )
+        if self.groove_grid_mode not in VALID_GROOVE_GRID_MODES:
+            raise ValueError(
+                f"Unknown groove_grid_mode={self.groove_grid_mode!r}; "
+                f"expected one of {VALID_GROOVE_GRID_MODES}"
             )
 
 
@@ -2792,6 +2865,11 @@ class PrestoV8(nn.Module):
 
         # Stage 1: MHC Ectodomain & Q0 Binding Architecture
         self.q0_arch = str(self.config.q0_arch)
+        self.groove_grid_mode = str(self.config.groove_grid_mode)
+        self._imgt_grid_indices: tuple[int, ...] | None = None
+        self._imgt_grid_half1_count: int = 0
+        self.q0_imgt_aa_emb: nn.Embedding | None = None
+        self.q0_imgt_ins_proj: nn.Linear | None = None
         self.groove_chain_emb = nn.Embedding(3, d)  # 0=groove1, 1=groove2, 2=peptide
         nn.init.normal_(self.groove_chain_emb.weight, std=0.2)
         if self.config.use_topology_embedding:
@@ -2878,8 +2956,23 @@ class PrestoV8(nn.Module):
             nn.init.normal_(self.pep_conv_out.weight, std=0.05)
             nn.init.zeros_(self.pep_conv_out.bias)
         elif self.q0_arch in ("poly_grid", "poly_grid_equiv", "poly_grid_geom_attn"):
-            self._n_grid_per_chain = max(16, int(self.config.groove_grid_per_chain))
-            self._n_grid_total = 2 * self._n_grid_per_chain
+            is_imgt_grid = self.groove_grid_mode in VALID_V8_IMGT_GRID_MODES
+            if is_imgt_grid:
+                sel_slots, sel_idxs, _ = pan193_grid_specs(self.groove_grid_mode)
+                h1_n = sum(1 for h, _ in sel_slots if h == "HALF1")
+                assert all(h == "HALF1" for h, _ in sel_slots[:h1_n])
+                assert all(h == "HALF2" for h, _ in sel_slots[h1_n:])
+                self._imgt_grid_indices = sel_idxs
+                self._imgt_grid_half1_count = h1_n
+                self._n_grid_per_chain = max(1, h1_n)
+                self._n_grid_total = len(sel_slots)
+                self.q0_imgt_aa_emb = nn.Embedding(IMGT_AA_VOCAB_SIZE, d)
+                nn.init.normal_(self.q0_imgt_aa_emb.weight, std=1.0 / math.sqrt(float(d)))
+                self.q0_imgt_ins_proj = nn.Linear(1, d, bias=False)
+                nn.init.zeros_(self.q0_imgt_ins_proj.weight)
+            else:
+                self._n_grid_per_chain = max(16, int(self.config.groove_grid_per_chain))
+                self._n_grid_total = 2 * self._n_grid_per_chain
             is_equiv = self.q0_arch in ("poly_grid_equiv", "poly_grid_geom_attn")
             if self.config.use_groove_cross_chain_sa:
                 self.groove_cross_sa = nn.MultiheadAttention(
@@ -2889,9 +2982,10 @@ class PrestoV8(nn.Module):
             self.q0_raw_aa_proj = nn.Linear(d, d, bias=False)
             self.q0_grid_slot_emb = nn.Embedding(self._n_grid_total, d)
             nn.init.normal_(self.q0_grid_slot_emb.weight, std=0.2)
-            if is_equiv:
+            if is_equiv or is_imgt_grid:
                 self.q0_g1_norm = nn.LayerNorm(d)
                 self.q0_g2_norm = nn.LayerNorm(d)
+            if is_equiv:
                 self.q0_pep_local_conv = nn.Conv1d(d, d, kernel_size=3, padding=1, groups=d)
             self.q0_grid_blocks = nn.ModuleList(
                 [
@@ -2927,6 +3021,7 @@ class PrestoV8(nn.Module):
                     use_dense_shift_scan=bool(self.config.use_dense_shift_scan),
                     groove_conditioned_contact=bool(self.config.groove_conditioned_contact),
                     max_scan_shifts=int(self.config.max_scan_shifts),
+                    groove_grid_mode=self.groove_grid_mode,
                     dropout=self.config.dropout,
                 )
             else:
@@ -2935,8 +3030,22 @@ class PrestoV8(nn.Module):
                     nn.LayerNorm(2 * d), nn.Linear(2 * d, 64), nn.GELU(), nn.Linear(64, 1)
                 )
         elif self.q0_arch in ("sliding_xattn", "sliding_softpocket"):
-            self._n_grid_per_chain = max(16, int(self.config.groove_grid_per_chain))
-            self._n_grid_total = 2 * self._n_grid_per_chain
+            if self.groove_grid_mode in VALID_V8_IMGT_GRID_MODES:
+                sel_slots, sel_idxs, _ = pan193_grid_specs(self.groove_grid_mode)
+                h1_n = sum(1 for h, _ in sel_slots if h == "HALF1")
+                assert all(h == "HALF1" for h, _ in sel_slots[:h1_n])
+                assert all(h == "HALF2" for h, _ in sel_slots[h1_n:])
+                self._imgt_grid_indices = sel_idxs
+                self._imgt_grid_half1_count = h1_n
+                self._n_grid_per_chain = max(1, h1_n)
+                self._n_grid_total = len(sel_slots)
+                self.q0_imgt_aa_emb = nn.Embedding(IMGT_AA_VOCAB_SIZE, d)
+                nn.init.normal_(self.q0_imgt_aa_emb.weight, std=1.0 / math.sqrt(float(d)))
+                self.q0_imgt_ins_proj = nn.Linear(1, d, bias=False)
+                nn.init.zeros_(self.q0_imgt_ins_proj.weight)
+            else:
+                self._n_grid_per_chain = max(16, int(self.config.groove_grid_per_chain))
+                self._n_grid_total = 2 * self._n_grid_per_chain
             if self.config.use_groove_cross_chain_sa:
                 self.groove_cross_sa = nn.MultiheadAttention(
                     d, self.config.n_heads, dropout=self.config.dropout, batch_first=True
@@ -2959,6 +3068,7 @@ class PrestoV8(nn.Module):
                 dropout=self.config.dropout,
                 anchor_pinned_bulge=bool(self.config.anchor_pinned_bulge),
                 unified_register_priors=bool(self.config.unified_register_priors),
+                groove_grid_mode=self.groove_grid_mode,
             )
         elif self.q0_arch == "joint_transformer":
             self.q0_cls_token = nn.Parameter(torch.randn(1, 1, d) * 0.1)
@@ -3394,6 +3504,116 @@ class PrestoV8(nn.Module):
         # applies cleanly downstream in Stage 3 (c_endog=0) without creating OOD zeros in Q1!
         return z_proc
 
+    def _build_groove_grid(
+        self,
+        unique_alleles: Sequence[tuple[str, str, bool | None]],
+        enc_states: Mapping[str, torch.Tensor],
+        c0: torch.Tensor,
+        c1: torch.Tensor,
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+        top_drop_p: float = 0.0,
+        apply_g_norm: bool = True,
+    ) -> torch.Tensor:
+        """Build ``(n_al, n_grid, d)`` groove grid (continuous resample or mhcseqs 2.58 IMGT)."""
+        assert self.q0_raw_aa_proj is not None and self.q0_grid_slot_emb is not None
+        slot_e = self.q0_grid_slot_emb.weight.to(device=device, dtype=dtype)
+
+        if self.groove_grid_mode in VALID_V8_IMGT_GRID_MODES:
+            assert self.q0_imgt_aa_emb is not None and self.q0_imgt_ins_proj is not None
+            n_al = len(unique_alleles)
+            n_grid = self._n_grid_total
+            h1_n = self._imgt_grid_half1_count
+            d = self.config.d_model
+            aa_arr = np.empty((n_al, n_grid), dtype=np.int64)
+            ins_arr = np.empty((n_al, n_grid), dtype=np.float32)
+            ctx_list: list[torch.Tensor] = []
+            for al_i, (g1, g2, _sc) in enumerate(unique_alleles):
+                aa_i, h1_c, h1_q, h2_c, h2_q, ins_i = _align_groove_mode_arrays(
+                    g1, g2, self.groove_grid_mode
+                )
+                aa_arr[al_i] = aa_i
+                ins_arr[al_i] = ins_i
+                g_ctx = torch.zeros((n_grid, d), device=device, dtype=dtype)
+                if h1_c.size > 0:
+                    g_ctx = g_ctx.index_copy(
+                        0,
+                        torch.from_numpy(h1_c).to(device=device),
+                        (
+                            enc_states[g1].index_select(0, torch.from_numpy(h1_q).to(device=device))
+                            + c0
+                        ).to(dtype=dtype),
+                    )
+                if h2_c.size > 0:
+                    g_ctx = g_ctx.index_copy(
+                        0,
+                        torch.from_numpy(h2_c).to(device=device),
+                        (
+                            enc_states[g2].index_select(0, torch.from_numpy(h2_q).to(device=device))
+                            + c1
+                        ).to(dtype=dtype),
+                    )
+                ctx_list.append(g_ctx)
+            ctx_grid = torch.stack(ctx_list, dim=0)
+            aa_t = torch.from_numpy(aa_arr).to(device=device)
+            ins_t = torch.from_numpy(ins_arr).to(device=device, dtype=dtype).unsqueeze(-1)
+            g_grid = (
+                ctx_grid
+                + self.q0_raw_aa_proj(self.q0_imgt_aa_emb(aa_t).to(dtype=dtype))
+                + self.q0_imgt_ins_proj(ins_t)
+            )
+            if apply_g_norm and self.q0_g1_norm is not None and self.q0_g2_norm is not None:
+                g_grid = torch.cat(
+                    [self.q0_g1_norm(g_grid[:, :h1_n]), self.q0_g2_norm(g_grid[:, h1_n:])],
+                    dim=1,
+                )
+            if self.groove_topology_emb is not None:
+                top_w = self.groove_topology_emb.weight.to(device=device, dtype=dtype)
+                top_vecs: list[torch.Tensor] = []
+                any_top = False
+                zero_d = torch.zeros((d,), device=device, dtype=dtype)
+                for _g1, _g2, same_chain in unique_alleles:
+                    if same_chain is not None and (
+                        top_drop_p <= 0.0
+                        or float(torch.rand((), device="cpu").item()) >= top_drop_p
+                    ):
+                        top_vecs.append(top_w[1 if same_chain else 0])
+                        any_top = True
+                    else:
+                        top_vecs.append(zero_d)
+                if any_top:
+                    g_grid = g_grid + torch.stack(top_vecs, dim=0).unsqueeze(1)
+            return g_grid + slot_e.unsqueeze(0)
+
+        n_g = self._n_grid_per_chain
+        grid_list: list[torch.Tensor] = []
+        for g1, g2, same_chain in unique_alleles:
+            b1 = np.frombuffer(g1.encode("ascii"), dtype=np.uint8)
+            b2 = np.frombuffer(g2.encode("ascii"), dtype=np.uint8)
+            r1 = self.encoder.embedding(torch.from_numpy(_AA_ASCII_LUT[b1]).to(device=device)).to(
+                dtype=dtype
+            )
+            r2 = self.encoder.embedding(torch.from_numpy(_AA_ASCII_LUT[b2]).to(device=device)).to(
+                dtype=dtype
+            )
+            h1 = enc_states[g1] + self.q0_raw_aa_proj(r1) + c0
+            h2 = enc_states[g2] + self.q0_raw_aa_proj(r2) + c1
+            g1_r = _resample_chain_to_grid(h1, n_g)
+            g2_r = _resample_chain_to_grid(h2, n_g)
+            if apply_g_norm and self.q0_g1_norm is not None and self.q0_g2_norm is not None:
+                # Separate chain norm prevents invariant HLA-DRA from diluting polymorphic DRB1!
+                g1_r = self.q0_g1_norm(g1_r)
+                g2_r = self.q0_g2_norm(g2_r)
+            g_tok = torch.cat([g1_r, g2_r], dim=0)
+            if self.groove_topology_emb is not None and same_chain is not None:
+                if top_drop_p <= 0.0 or float(torch.rand((), device="cpu").item()) >= top_drop_p:
+                    g_tok = g_tok + self.groove_topology_emb.weight[1 if same_chain else 0].to(
+                        dtype=dtype
+                    )
+            grid_list.append(g_tok + slot_e)
+        return torch.stack(grid_list, dim=0)
+
     def _encode_binding_pairs(
         self,
         unique_pairs: Sequence[tuple[str, str, str, bool | None]],
@@ -3577,37 +3797,16 @@ class PrestoV8(nn.Module):
                 and self.q0_grid_slot_emb is not None
             )
             is_equiv = self.q0_arch in ("poly_grid_equiv", "poly_grid_geom_attn")
-            n_g = self._n_grid_per_chain
-            slot_e = self.q0_grid_slot_emb.weight.to(device=dev, dtype=dt)
-            grid_list: list[torch.Tensor] = []
-            for g1, g2, same_chain in unique_alleles:
-                b1 = np.frombuffer(g1.encode("ascii"), dtype=np.uint8)
-                b2 = np.frombuffer(g2.encode("ascii"), dtype=np.uint8)
-                r1 = self.encoder.embedding(torch.from_numpy(_AA_ASCII_LUT[b1]).to(device=dev)).to(
-                    dtype=dt
-                )
-                r2 = self.encoder.embedding(torch.from_numpy(_AA_ASCII_LUT[b2]).to(device=dev)).to(
-                    dtype=dt
-                )
-                h1 = enc_states[g1] + self.q0_raw_aa_proj(r1) + c0
-                h2 = enc_states[g2] + self.q0_raw_aa_proj(r2) + c1
-                g1_r = _resample_chain_to_grid(h1, n_g)
-                g2_r = _resample_chain_to_grid(h2, n_g)
-                if is_equiv and self.q0_g1_norm is not None and self.q0_g2_norm is not None:
-                    # Separate chain norm prevents invariant HLA-DRA from diluting polymorphic DRB1!
-                    g1_r = self.q0_g1_norm(g1_r)
-                    g2_r = self.q0_g2_norm(g2_r)
-                g_tok = torch.cat([g1_r, g2_r], dim=0)
-                if self.groove_topology_emb is not None and same_chain is not None:
-                    if (
-                        top_drop_p <= 0.0
-                        or float(torch.rand((), device="cpu").item()) >= top_drop_p
-                    ):
-                        g_tok = g_tok + self.groove_topology_emb.weight[1 if same_chain else 0].to(
-                            dtype=dt
-                        )
-                grid_list.append(g_tok + slot_e)
-            g_grid = torch.stack(grid_list, dim=0)  # (n_al, 64, d)
+            g_grid = self._build_groove_grid(
+                unique_alleles,
+                enc_states,
+                c0,
+                c1,
+                device=dev,
+                dtype=dt,
+                top_drop_p=top_drop_p,
+                apply_g_norm=(is_equiv or self.groove_grid_mode in VALID_V8_IMGT_GRID_MODES),
+            )
             if self.groove_cross_sa is not None and self.groove_cross_norm is not None:
                 gn = self.groove_cross_norm(g_grid)
                 g_sa, _ = self.groove_cross_sa(gn, gn, gn, need_weights=False)
@@ -3663,36 +3862,16 @@ class PrestoV8(nn.Module):
                 and self.q0_raw_aa_proj is not None
                 and self.q0_grid_slot_emb is not None
             )
-            n_g = self._n_grid_per_chain
-            slot_e = self.q0_grid_slot_emb.weight.to(device=dev, dtype=dt)
-            grid_list_s: list[torch.Tensor] = []
-            for g1, g2, same_chain in unique_alleles:
-                b1 = np.frombuffer(g1.encode("ascii"), dtype=np.uint8)
-                b2 = np.frombuffer(g2.encode("ascii"), dtype=np.uint8)
-                r1 = self.encoder.embedding(torch.from_numpy(_AA_ASCII_LUT[b1]).to(device=dev)).to(
-                    dtype=dt
-                )
-                r2 = self.encoder.embedding(torch.from_numpy(_AA_ASCII_LUT[b2]).to(device=dev)).to(
-                    dtype=dt
-                )
-                h1 = enc_states[g1] + self.q0_raw_aa_proj(r1) + c0
-                h2 = enc_states[g2] + self.q0_raw_aa_proj(r2) + c1
-                g1_r = _resample_chain_to_grid(h1, n_g)
-                g2_r = _resample_chain_to_grid(h2, n_g)
-                if self.q0_g1_norm is not None and self.q0_g2_norm is not None:
-                    g1_r = self.q0_g1_norm(g1_r)
-                    g2_r = self.q0_g2_norm(g2_r)
-                g_tok = torch.cat([g1_r, g2_r], dim=0)
-                if self.groove_topology_emb is not None and same_chain is not None:
-                    if (
-                        top_drop_p <= 0.0
-                        or float(torch.rand((), device="cpu").item()) >= top_drop_p
-                    ):
-                        g_tok = g_tok + self.groove_topology_emb.weight[1 if same_chain else 0].to(
-                            dtype=dt
-                        )
-                grid_list_s.append(g_tok + slot_e)
-            g_grid_s = torch.stack(grid_list_s, dim=0)
+            g_grid_s = self._build_groove_grid(
+                unique_alleles,
+                enc_states,
+                c0,
+                c1,
+                device=dev,
+                dtype=dt,
+                top_drop_p=top_drop_p,
+                apply_g_norm=True,
+            )
             if self.groove_cross_sa is not None and self.groove_cross_norm is not None:
                 if self.q0_arch == "sliding_xattn":
                     g_valid = (~g_pad_mask).to(dtype=dt).unsqueeze(-1)
@@ -5281,6 +5460,68 @@ def _compute_groove_slot_entropy(
     return _compute_groove_slot_entropy_split(mhc_catalog, n_grid_per_chain=n_grid_per_chain)[0]
 
 
+def _compute_imgt_slot_entropy_split(
+    mhc_catalog: Sequence[Any], mode: str
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return class-stratified column Shannon entropy ``(h_comb, h_c1, h_c2)`` on IMGT grid."""
+    sel_slots, sel_idxs, _ = pan193_grid_specs(mode)
+    n_grid = len(sel_slots)
+    h1_n = sum(1 for h, _ in sel_slots if h == "HALF1")
+
+    def _norm_ent(counts_arr: np.ndarray) -> np.ndarray:
+        probs = counts_arr / np.maximum(counts_arr.sum(axis=1, keepdims=True), 1e-12)
+        ent = -(probs * np.log(np.maximum(probs, 1e-12))).sum(axis=1)
+        out_arr = np.zeros_like(ent, dtype=np.float32)
+        for s0, s1 in ((0, h1_n), (h1_n, n_grid)):
+            if s1 <= s0:
+                continue
+            seg = ent[s0:s1]
+            lo, hi = float(seg.min()), float(seg.max())
+            if hi - lo > 1e-6:
+                out_arr[s0:s1] = ((seg - lo) / (hi - lo)).astype(np.float32)
+            else:
+                out_arr[s0:s1] = 0.5
+        return out_arr
+
+    # 21 states: 0..19 canonical AAs + 20 structural gap '-' (ignore 21='X' missing)
+    counts_all = np.zeros((n_grid, 21), dtype=np.float64)
+    counts_c1 = np.zeros((n_grid, 21), dtype=np.float64)
+    counts_c2 = np.zeros((n_grid, 21), dtype=np.float64)
+    n_c1 = n_c2 = 0
+    seen: set[tuple[str, str]] = set()
+    for m in mhc_catalog:
+        g1 = str(getattr(m, "groove1", "") or "")
+        g2 = str(getattr(m, "groove2", "") or "")
+        if not g1 or not g2 or (g1, g2) in seen:
+            continue
+        seen.add((g1, g2))
+        aa193, _, _, _ = align_groove_pan193_seqonly(g1, g2)
+        col_ids = np.asarray([aa193[i] for i in sel_idxs], dtype=np.int64)
+        valid = (col_ids >= 0) & (col_ids <= 20)
+        cols = np.arange(n_grid)[valid]
+        vals = col_ids[valid]
+        counts_all[cols, vals] += 1.0
+        sc = getattr(m, "grooves_on_same_chain", None)
+        if sc is None:
+            mc = str(getattr(m, "mhc_class", "") or "").strip().upper()
+            sc = True if mc == "I" else (False if mc == "II" else None)
+        if sc is True:
+            counts_c1[cols, vals] += 1.0
+            n_c1 += 1
+        elif sc is False:
+            counts_c2[cols, vals] += 1.0
+            n_c2 += 1
+
+    if len(seen) < 2:
+        flat = np.full((n_grid,), 0.5, dtype=np.float32)
+        return flat, flat.copy(), flat.copy()
+    h_all = _norm_ent(counts_all)
+    h_c1 = _norm_ent(counts_c1) if n_c1 >= 2 else h_all
+    h_c2 = _norm_ent(counts_c2) if n_c2 >= 2 else h_all
+    h_comb = (0.5 * (h_c1 + h_c2)).astype(np.float32) if (n_c1 >= 2 and n_c2 >= 2) else h_all
+    return h_comb, h_c1, h_c2
+
+
 @torch.no_grad()
 def initialize_v8_structural_priors(
     model: PrestoV8,
@@ -5351,15 +5592,50 @@ def initialize_v8_structural_priors(
         _init_aa_emb(model.encoder.embedding)
         if model.ms_backbone is not None:
             _init_aa_emb(model.ms_backbone.embedding)
+        if model.q0_imgt_aa_emb is not None:
+            w_imgt = model.q0_imgt_aa_emb.weight.data
+            if w_imgt.size(0) >= 20:
+                d_e = w_imgt.size(1)
+                orig_rms = float(w_imgt[:20].float().pow(2).mean().sqrt().item())
+                target_rms = orig_rms if orig_rms > 1e-4 else (1.0 / math.sqrt(float(d_e)))
+                gen = torch.Generator(device="cpu").manual_seed(20261221)
+                proj_q, _ = torch.linalg.qr(torch.randn((d_e, 20), generator=gen))
+                proj_q = proj_q.to(device=dev, dtype=torch.float32)
+                structured = spec_t @ proj_q.T
+                structured = structured / structured.pow(2).mean().sqrt().clamp_min(1e-6)
+                rand_res = w_imgt[:20].float()
+                rand_res = rand_res / rand_res.pow(2).mean().sqrt().clamp_min(1e-6)
+                blended = 0.78 * structured + 0.22 * rand_res
+                blended = blended * (target_rms / blended.pow(2).mean().sqrt().clamp_min(1e-6))
+                w_imgt[:20].copy_(blended.to(dtype=w_imgt.dtype))
+                # Keep structural gap '-' (20) and missing 'X' (21) strictly distinct non-zero!
+                for sp_idx in (20, 21):
+                    if sp_idx < w_imgt.size(0):
+                        v_sp = w_imgt[sp_idx].float()
+                        v_rms = float(v_sp.pow(2).mean().sqrt().item())
+                        if v_rms > 1e-6:
+                            w_imgt[sp_idx].copy_(
+                                (v_sp * (target_rms / v_rms)).to(dtype=w_imgt.dtype)
+                            )
         receipt["blosum_applied"] = True
 
     # 2. MHC groove slot polymorphism Shannon-entropy prior on _PolyGridBlock + core_groove_gate
+    grid_mode = str(getattr(model, "groove_grid_mode", "resample"))
     n_g_per_chain = int(getattr(model, "_n_grid_per_chain", 32))
+    n_grid_total = int(getattr(model, "_n_grid_total", 2 * n_g_per_chain))
+    h1_split = (
+        int(getattr(model, "_imgt_grid_half1_count", n_g_per_chain))
+        if grid_mode in VALID_V8_IMGT_GRID_MODES
+        else n_g_per_chain
+    )
     h_slot: np.ndarray | None = None
     if enable_entropy and len(mhc_catalog) >= 4:
-        h_slot, h_c1, h_c2 = _compute_groove_slot_entropy_split(
-            mhc_catalog, n_grid_per_chain=n_g_per_chain
-        )
+        if grid_mode in VALID_V8_IMGT_GRID_MODES:
+            h_slot, h_c1, h_c2 = _compute_imgt_slot_entropy_split(mhc_catalog, grid_mode)
+        else:
+            h_slot, h_c1, h_c2 = _compute_groove_slot_entropy_split(
+                mhc_catalog, n_grid_per_chain=n_g_per_chain
+            )
         scales = torch.from_numpy(0.35 + 1.30 * h_slot).to(device=dev, dtype=torch.float32)
         if model.q0_grid_blocks is not None:
             for blk in model.q0_grid_blocks:
@@ -5391,10 +5667,11 @@ def initialize_v8_structural_priors(
                 h_bias = torch.from_numpy(0.75 * (h_slot - 0.5)).to(device=dev, dtype=torch.float32)
                 sl.core_groove_gate.data.add_(h_bias.unsqueeze(0).to(dtype=dt))
         receipt["entropy_applied"] = True
-        receipt["n_grid_total"] = int(2 * n_g_per_chain)
-        receipt["entropy_top_slots_g1"] = [int(i) for i in np.argsort(-h_slot[:n_g_per_chain])[:5]]
+        receipt["groove_grid_mode"] = grid_mode
+        receipt["n_grid_total"] = int(n_grid_total)
+        receipt["entropy_top_slots_g1"] = [int(i) for i in np.argsort(-h_slot[:h1_split])[:5]]
         receipt["entropy_top_slots_g2"] = [
-            int(n_g_per_chain + i) for i in np.argsort(-h_slot[n_g_per_chain:])[:5]
+            int(h1_split + i) for i in np.argsort(-h_slot[h1_split:])[:5]
         ]
 
     # 3. Sequence-only ridge warm-init for groove_geom_mlp (works for BOTH geom_attn & sliding!)
@@ -5450,38 +5727,18 @@ def initialize_v8_structural_priors(
             enc_p, enc_s = model._encode_all(seqs)
             c0 = model.groove_chain_emb.weight[0].to(dtype=dt)
             c1 = model.groove_chain_emb.weight[1].to(dtype=dt)
-            slot_e = (
-                model.q0_grid_slot_emb.weight.to(device=dev, dtype=dt)
-                if model.q0_grid_slot_emb is not None
-                else None
+            # Strictly same_chain=None so ridge learns purely from groove sequences!
+            g_ctx_u = torch.stack([torch.cat([enc_p[g1], enc_p[g2]], dim=-1) for g1, g2 in sampled])
+            g_grid = model._build_groove_grid(
+                [(g1, g2, None) for g1, g2 in sampled],
+                enc_s,
+                c0,
+                c1,
+                device=dev,
+                dtype=dt,
+                top_drop_p=0.0,
+                apply_g_norm=True,
             )
-            g_ctx_l: list[torch.Tensor] = []
-            g_grid_l: list[torch.Tensor] = []
-            for g1, g2 in sampled:
-                # Strictly same_chain=None so ridge learns purely from groove sequences!
-                g_ctx_l.append(torch.cat([enc_p[g1], enc_p[g2]], dim=-1))
-                b1 = np.frombuffer(g1.encode("ascii"), dtype=np.uint8)
-                b2 = np.frombuffer(g2.encode("ascii"), dtype=np.uint8)
-                r1 = model.encoder.embedding(torch.from_numpy(_AA_ASCII_LUT[b1]).to(device=dev)).to(
-                    dtype=dt
-                )
-                r2 = model.encoder.embedding(torch.from_numpy(_AA_ASCII_LUT[b2]).to(device=dev)).to(
-                    dtype=dt
-                )
-                assert model.q0_raw_aa_proj is not None
-                h1 = enc_s[g1] + model.q0_raw_aa_proj(r1) + c0
-                h2 = enc_s[g2] + model.q0_raw_aa_proj(r2) + c1
-                g1_r = _resample_chain_to_grid(h1, n_g_per_chain)
-                g2_r = _resample_chain_to_grid(h2, n_g_per_chain)
-                if model.q0_g1_norm is not None and model.q0_g2_norm is not None:
-                    g1_r = model.q0_g1_norm(g1_r)
-                    g2_r = model.q0_g2_norm(g2_r)
-                g_tok = torch.cat([g1_r, g2_r], dim=0)
-                if slot_e is not None:
-                    g_tok = g_tok + slot_e
-                g_grid_l.append(g_tok)
-            g_ctx_u = torch.stack(g_ctx_l, dim=0)
-            g_grid = torch.stack(g_grid_l, dim=0)
             if model.groove_cross_sa is not None and model.groove_cross_norm is not None:
                 gn = model.groove_cross_norm(g_grid)
                 g_sa, _ = model.groove_cross_sa(gn, gn, gn, need_weights=False)
