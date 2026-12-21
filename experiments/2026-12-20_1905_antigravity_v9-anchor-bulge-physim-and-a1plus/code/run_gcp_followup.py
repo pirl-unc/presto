@@ -120,7 +120,11 @@ def run_worker(arm: str, stage_root: Path, out_root: Path) -> None:
     os.environ["PRESTO_GPU"] = "A100"
     os.environ["PRESTO_MODAL_GPU"] = "A100"
 
-    if arm in ("B1_a1plus_trackreg_cls2_khard", "B2_a1plus_trackreg_cls2_khard_alleleswap"):
+    if arm in (
+        "B1_a1plus_trackreg_cls2_khard",
+        "B2_a1plus_trackreg_cls2_khard_alleleswap",
+        "B3_a1plus_union58_allelediff",
+    ):
         a1_stage = Path("/tmp/presto-v9-a1-stage")
         if not a1_stage.exists():
             a1_stage.symlink_to(stage_root)
@@ -219,6 +223,16 @@ def run_worker(arm: str, stage_root: Path, out_root: Path) -> None:
             d_ff=1280,
             steps=3500,
             lr=3.5e-4,
+        )
+    elif arm == "A7_v9_unified_prior_96grid":
+        extra = dict(
+            run_name="A7_v9_unified_prior_96grid_s42",
+            arch_variant="v8_sliding_softpocket__add_proj",
+            size_preset="M_5.3M",
+            unified_register_priors=True,
+            groove_grid_per_chain=48,
+            steps=3000,
+            lr=4.5e-4,
         )
     else:
         raise ValueError(f"Unknown follow-up arm: {arm}")

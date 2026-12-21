@@ -3782,3 +3782,137 @@ def test_v9_anchor_pinned_bulge_and_physical_mz_im_invariants() -> None:
     assert math.isfinite(res["loss_total"])
     assert model.im_phys_head is not None
     assert model.im_phys_head.phys_lin.weight.grad is not None
+
+
+def test_v9_unified_prior_96grid_invariants() -> None:
+    """Verify A7 unified_register_priors + 96-slot groove grid invariants & Step-0 priors."""
+    from presto.models.presto_v8 import initialize_v8_structural_priors
+    from presto.training.train_v8 import build_v8_param_groups, train_step_v8
+
+    torch.manual_seed(137)
+    cfg = PrestoV8Config(
+        d_model=48,
+        n_layers=1,
+        n_heads=4,
+        d_ff=96,
+        dropout=0.0,
+        n_q0_layers=1,
+        n_core_slots=9,
+        n_core_candidates=4,
+        n_tcr_slots=8,
+        d_ctx=32,
+        q0_arch="sliding_softpocket",
+        readout_mode="split_linear",
+        use_dual_processing=True,
+        anchor_pinned_bulge=True,
+        unified_register_priors=True,
+        groove_grid_per_chain=48,
+        physical_mz_im=True,
+        dedicated_ms_encoder=True,
+    )
+    model = PrestoV8(cfg)
+    assert model._n_grid_per_chain == 48
+    assert model._n_grid_total == 96
+    assert model.q0_sliding_head is not None
+    assert model.q0_sliding_head.n_grid == 96
+    assert model.q0_sliding_head.core_groove_gate_open is not None
+
+    a2 = _mhc_a2()
+    b7 = MHCInput(
+        groove1="GSHSMRYFYTSVSRPGRGEPRFISVGYVDDTQFVRFDSDAASPREEPRAPWIEQEGPEYWDRNTQIYKAQAQTDRESLRNLRGYYNQSEA",
+        groove2="GSHTLQSMYGCDVGPDGRLLRGHDQYAYDGKDYIALNEDLRSWTAADTAAQITQRKWEAAREAEQRRAYLEGECVEWLRRYLENGKDKLER",
+        mhc_class="I",
+        grooves_on_same_chain=True,
+    )
+    dr1 = _mhc_dr1()
+    dq2 = MHCInput(
+        groove1="EDIVADHVASYGVNLYQSYGPSGQYSHEFDGDEEFYVDLERKETVWQLPLFRRFRRFDPQFALTNIAVLKHNLNIVIKRSNSTAAT",
+        groove2="RDSPEDFVYQFKGMCYFTNGTERVRLVTRYIYNREEYARFDSDVGVYRAVTPLGPPAAEYWNSQKEVLERTRAELDTVCRHNYQLELRTTLQR",
+        mhc_class="II",
+        grooves_on_same_chain=False,
+    )
+    receipt = initialize_v8_structural_priors(model, [a2, b7, dr1, dq2])
+    assert receipt["geom_ridge_applied"] is True
+    assert receipt["geom_ridge_strong_5param"] is True
+    assert receipt["n_grid_total"] == 96
+    # Strong Step-0 separation between closed Class I and open Class II priors!
+    assert receipt["init_kappa_c_cls1_mean"] > 2.2
+    assert receipt["init_kappa_c_cls2_mean"] < 0.35
+    assert receipt["init_gamma_long_cls1_mean"] < 0.8
+    assert receipt["init_gamma_long_cls2_mean"] > 1.7
+    assert receipt["init_open_cls1_mean"] < 0.30
+    assert receipt["init_open_cls2_mean"] > 0.70
+
+    # Strict zero sequence-only invariance (flipping mhc_class / grooves_on_same_chain = 0.0 diff)
+    model.eval()
+    a2_flipped = MHCInput(
+        groove1=a2.groove1,
+        groove2=a2.groove2,
+        mhc_class="II",
+        grooves_on_same_chain=None,
+    )
+    a2_none = MHCInput(
+        groove1=a2.groove1,
+        groove2=a2.groove2,
+        mhc_class=None,
+        grooves_on_same_chain=None,
+    )
+    r1 = Observation(
+        observation_id="inv1",
+        source="iedb",
+        endpoint="ic50",
+        peptide="ELAGIGILTV",
+        mhc=(a2_none,),
+    )
+    r2 = Observation(
+        observation_id="inv2",
+        source="iedb",
+        endpoint="ic50",
+        peptide="ELAGIGILTV",
+        mhc=(a2_flipped,),
+    )
+    out_inv = model.forward_batch([r1, r2], compute_receptors=False)
+    assert abs(float((out_inv["primary_mu"][0] - out_inv["primary_mu"][1]).item())) < 1e-6
+
+    # BF16 training step exercises 96-grid, openness-coupled PFRs, dual gates, and allele deltas
+    model.train()
+    opt = torch.optim.AdamW(build_v8_param_groups(model, lr=1e-3))
+    tr_rows = [
+        Observation(
+            observation_id="u1",
+            source="iedb",
+            endpoint="ic50",
+            peptide="ELAGIGILTV",
+            mhc=(a2,),
+            value=25.0,
+            unit="nM",
+            qualifier="=",
+        ),
+        Observation(
+            observation_id="u2",
+            source="iedb",
+            endpoint="ic50",
+            peptide="AAPKYVKQNTLKLAT",
+            mhc=(dr1,),
+            value=40.0,
+            unit="nM",
+            qualifier="=",
+        ),
+        Observation(
+            observation_id="u3",
+            source="iedb",
+            endpoint="elution_observation",
+            peptide="KPKYVKQNTLKLATG",
+            mhc=(dq2,),
+            value=1.0,
+            unit="binary",
+        ),
+    ]
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        res = train_step_v8(model, opt, tr_rows, coreceptor_swap_weight=0.0, tcr_infonce_weight=0.0)
+    assert math.isfinite(res["loss_total"])
+    assert model.q0_sliding_head.core_groove_gate_open.grad is not None
+    assert model.q0_sliding_head.allele_gate_u is not None
+    assert model.q0_sliding_head.allele_gate_u.weight.grad is not None
+    assert model.q0_sliding_head.pfr_open_delta is not None
+    assert model.q0_sliding_head.pfr_open_delta.weight.grad is not None

@@ -388,7 +388,9 @@ def _resample_chain_to_grid(seq_states: torch.Tensor, n_slots: int) -> torch.Ten
     return w @ seq_states
 
 
-def _init_mhc_core_groove_contact_logits(n_core_slots: int, n_grid: int) -> torch.Tensor:
+def _init_mhc_core_groove_contact_logits(
+    n_core_slots: int, n_grid: int, *, anchor_mode: str = "default"
+) -> torch.Tensor:
     """Smooth antiparallel MHC alpha1 / (alpha2 or beta1) structural contact prior (ZERO IMGT).
 
     Maps ordered peptide core positions ``u in [0, 1]`` (N-term P1/P2 -> mid -> C-term P9)
@@ -399,6 +401,9 @@ def _init_mhc_core_groove_contact_logits(n_core_slots: int, n_grid: int) -> torc
       - Central peptide (P4-P6): central groove1 & central groove2.
       - C-term peptide (P8/P9, F pocket): C-half of groove1 (C-alpha1 helix) & N-half of
         groove2 (beta-strand 1 + N-alpha2/beta1).
+    ``anchor_mode`` optionally sharpens crystallographic anchor pockets:
+      - ``"closed"``: tighter B-pocket (P2) and F-pocket (P9/PΩ) contact geometry.
+      - ``"open"``: tighter P1/P4/P6/P7/P9 pockets including β82/β86 (P1) and β57 (P9).
     Learnable ``nn.Parameter`` logits so gradients freely adapt to 8-mers, bulges, & non-humans.
     """
     m = max(1, int(n_core_slots))
@@ -407,21 +412,35 @@ def _init_mhc_core_groove_contact_logits(n_core_slots: int, n_grid: int) -> torc
     u = torch.linspace(0.0, 1.0, m, dtype=torch.float32).unsqueeze(1)  # (M, 1)
     x1 = torch.linspace(0.0, 1.0, half, dtype=torch.float32).unsqueeze(0)  # (1, G/2)
     x2 = torch.linspace(0.0, 1.0, g - half, dtype=torch.float32).unsqueeze(0)
+    sigma = torch.full((m, 1), 0.14, dtype=torch.float32)
+    gain = torch.full((m, 1), 1.2, dtype=torch.float32)
+    if anchor_mode == "closed" and m == 9:
+        for idx in (1, 8):  # P2 (B-pocket) & P9/PΩ (F-pocket)
+            sigma[idx, 0] = 0.095
+            gain[idx, 0] = 1.55
+    elif anchor_mode == "open" and m == 9:
+        for idx in (0, 3, 5, 6, 8):  # P1, P4, P6, P7, P9 Class II anchor pockets
+            sigma[idx, 0] = 0.095
+            gain[idx, 0] = 1.50
     # Chain 1 (alpha1): beta-floor (0.05..0.45) + parallel alpha1 helix (0.55..0.95)
     c1_beta = 0.08 + 0.36 * u
     c1_helix = 0.56 + 0.36 * u
     s1 = torch.logaddexp(
-        -0.5 * ((x1 - c1_beta) / 0.14).pow(2),
-        -0.5 * ((x1 - c1_helix) / 0.14).pow(2),
+        -0.5 * ((x1 - c1_beta) / sigma).pow(2),
+        -0.5 * ((x1 - c1_helix) / sigma).pow(2),
     )
     # Chain 2 (alpha2/beta1): antiparallel beta-floor (0.45..0.05) + helix (0.95..0.55)
     c2_beta = 0.44 - 0.36 * u
     c2_helix = 0.92 - 0.36 * u
     s2 = torch.logaddexp(
-        -0.5 * ((x2 - c2_beta) / 0.14).pow(2),
-        -0.5 * ((x2 - c2_helix) / 0.14).pow(2),
+        -0.5 * ((x2 - c2_beta) / sigma).pow(2),
+        -0.5 * ((x2 - c2_helix) / sigma).pow(2),
     )
-    return 1.2 * torch.cat([s1, s2], dim=-1)
+    if anchor_mode == "open" and m == 9:
+        # Sharpen anatomical Class II beta-chain pocket landmarks (β82/β86 at P1, β57 at P9)
+        s2[0] = torch.logaddexp(s2[0], -0.5 * ((x2[0] - 0.88) / 0.06).pow(2) + 0.35)
+        s2[8] = torch.logaddexp(s2[8], -0.5 * ((x2[0] - 0.61) / 0.06).pow(2) + 0.35)
+    return gain * torch.cat([s1, s2], dim=-1)
 
 
 class _GrooveParameterizedCoreAttention(nn.Module):
@@ -885,6 +904,8 @@ class _GrooveParameterizedCoreAttention(nn.Module):
             "geom": {
                 "kappa_n_u": g_u["kappa_n"],
                 "kappa_c_u": g_u["kappa_c"],
+                "open_n_u": torch.sigmoid(1.5 - g_u["kappa_n"]),
+                "open_c_u": torch.sigmoid(1.5 - g_u["kappa_c"]),
                 "w0_u": g_u["w0"],
                 "gamma_short_u": g_u["gamma_short"],
                 "gamma_long_u": g_u["gamma_long"],
@@ -936,6 +957,7 @@ class _SlidingRegisterBindingHead(nn.Module):
         n_layers: int = 2,
         dropout: float = 0.1,
         anchor_pinned_bulge: bool = False,
+        unified_register_priors: bool = False,
     ) -> None:
         super().__init__()
         if mode not in ("xattn", "softpocket"):
@@ -946,6 +968,7 @@ class _SlidingRegisterBindingHead(nn.Module):
         self.n_core_slots = int(n_core_slots)
         self.n_ch = int(n_ch)
         self.anchor_pinned_bulge = bool(anchor_pinned_bulge)
+        self.unified_register_priors = bool(unified_register_priors)
         self.d_slot = max(24, self.d_model // 4)
         self.d_grid_geom = 8
 
@@ -980,6 +1003,12 @@ class _SlidingRegisterBindingHead(nn.Module):
             self.to_u: nn.Linear | None = None
             self.to_v: nn.Linear | None = None
             self.core_groove_gate: nn.Parameter | None = None
+            self.core_groove_gate_open: nn.Parameter | None = None
+            self.allele_gate_rank = 0
+            self.allele_gate_u: nn.Linear | None = None
+            self.allele_gate_v: nn.Parameter | None = None
+            self.slot_log_salience_closed: nn.Parameter | None = None
+            self.slot_log_salience_open: nn.Parameter | None = None
             self.pocket_slot_proj: nn.Linear | None = None
             self.pocket_energy_proj: nn.Sequential | None = None
         else:
@@ -990,8 +1019,46 @@ class _SlidingRegisterBindingHead(nn.Module):
             self.to_u = nn.Linear(self.d_model, self.n_ch * r_dim, bias=False)
             self.to_v = nn.Linear(self.d_model, self.n_ch * r_dim, bias=False)
             self.core_groove_gate = nn.Parameter(
-                _init_mhc_core_groove_contact_logits(self.n_core_slots, self.n_grid)
+                _init_mhc_core_groove_contact_logits(
+                    self.n_core_slots,
+                    self.n_grid,
+                    anchor_mode="closed" if self.unified_register_priors else "default",
+                )
             )
+            if self.unified_register_priors:
+                self.core_groove_gate_open = nn.Parameter(
+                    _init_mhc_core_groove_contact_logits(
+                        self.n_core_slots, self.n_grid, anchor_mode="open"
+                    )
+                )
+                self.allele_gate_rank = 8
+                self.allele_gate_u = nn.Linear(
+                    2 * self.d_model, self.n_core_slots * self.allele_gate_rank
+                )
+                nn.init.zeros_(self.allele_gate_u.weight)
+                nn.init.zeros_(self.allele_gate_u.bias)
+                self.allele_gate_v = nn.Parameter(
+                    torch.randn(self.n_grid, self.allele_gate_rank) * 0.1
+                )
+                if self.n_core_slots == 9:
+                    sal_c = torch.tensor(
+                        [1.0, 1.5, 1.0, 0.8, 0.8, 0.8, 0.9, 0.9, 1.6], dtype=torch.float32
+                    )
+                    sal_o = torch.tensor(
+                        [1.5, 0.8, 0.8, 1.5, 0.8, 1.4, 1.3, 0.8, 1.5], dtype=torch.float32
+                    )
+                else:
+                    sal_c = torch.ones((self.n_core_slots,), dtype=torch.float32)
+                    sal_o = torch.ones((self.n_core_slots,), dtype=torch.float32)
+                self.slot_log_salience_closed = nn.Parameter(torch.log(sal_c))
+                self.slot_log_salience_open = nn.Parameter(torch.log(sal_o))
+            else:
+                self.core_groove_gate_open = None
+                self.allele_gate_rank = 0
+                self.allele_gate_u = None
+                self.allele_gate_v = None
+                self.slot_log_salience_closed = None
+                self.slot_log_salience_open = None
             self.pocket_slot_proj = nn.Linear(self.n_grid * self.n_ch, self.d_model)
             self.pocket_energy_proj = nn.Sequential(
                 nn.LayerNorm(self.n_core_slots * self.n_ch),
@@ -1017,6 +1084,12 @@ class _SlidingRegisterBindingHead(nn.Module):
         self.groove_c_rim = nn.Sequential(
             nn.LayerNorm(2 * self.d_model), nn.Linear(2 * self.d_model, self.d_model)
         )
+        if self.unified_register_priors:
+            self.pfr_open_delta: nn.Linear | None = nn.Linear(2 * self.d_model, 2)
+            nn.init.zeros_(self.pfr_open_delta.weight)
+            nn.init.zeros_(self.pfr_open_delta.bias)
+        else:
+            self.pfr_open_delta = None
         self.n_pfr_proj = nn.Linear(2 * self.d_model, self.d_model, bias=False)
         self.c_pfr_proj = nn.Linear(2 * self.d_model, self.d_model, bias=False)
         self.n_pfr_len_proj = nn.Linear(1, self.d_model, bias=False)
@@ -1079,6 +1152,15 @@ class _SlidingRegisterBindingHead(nn.Module):
         g_u = self.groove_geometry(g_ctx_u, g_grid)
         g_n_rim_u = self.groove_n_rim(g_ctx_u)
         g_c_rim_u = self.groove_c_rim(g_ctx_u)
+        open_n_u = torch.sigmoid(1.5 - g_u["kappa_n"])
+        open_c_u = torch.sigmoid(1.5 - g_u["kappa_c"])
+        open_avg_u = 0.5 * (open_n_u + open_c_u)
+        pfr_n_scale_u: torch.Tensor | None = None
+        pfr_c_scale_u: torch.Tensor | None = None
+        if self.unified_register_priors and self.pfr_open_delta is not None:
+            pfr_d = 0.35 * torch.tanh(self.pfr_open_delta(g_ctx_u).float())
+            pfr_n_scale_u = (open_n_u + pfr_d[:, 0]).clamp(0.0, 1.5).to(dtype=dt)
+            pfr_c_scale_u = (open_c_u + pfr_d[:, 1]).clamp(0.0, 1.5).to(dtype=dt)
 
         # Enumerate contiguous core windows per unique pair (zero mhc_class branch!)
         cand_pair_idx: list[int] = []
@@ -1208,6 +1290,8 @@ class _SlidingRegisterBindingHead(nn.Module):
         n_adj_idx = (starts_f.long() - 1).clamp_min(0)
         n_adj = p_cand[torch.arange(n_c, device=dev), n_adj_idx]
         n_gate = (oh_n > 0.5).to(dtype=dt).unsqueeze(-1)
+        if pfr_n_scale_u is not None:
+            n_gate = n_gate * pfr_n_scale_u.index_select(0, c_al_t).unsqueeze(-1)
         z_n_pfr = (
             self.n_pfr_proj(torch.cat([n_adj, n_mean], dim=-1))
             + self.n_pfr_len_proj(torch.log1p(oh_n).to(dtype=dt).unsqueeze(-1))
@@ -1221,6 +1305,8 @@ class _SlidingRegisterBindingHead(nn.Module):
         c_adj_idx = (starts_f.long() + clens_f.long()).clamp_max(max_p - 1)
         c_adj = p_cand[torch.arange(n_c, device=dev), c_adj_idx]
         c_gate = (oh_c > 0.5).to(dtype=dt).unsqueeze(-1)
+        if pfr_c_scale_u is not None:
+            c_gate = c_gate * pfr_c_scale_u.index_select(0, c_al_t).unsqueeze(-1)
         z_c_pfr = (
             self.c_pfr_proj(torch.cat([c_adj, c_mean], dim=-1))
             + self.c_pfr_len_proj(torch.log1p(oh_c).to(dtype=dt).unsqueeze(-1))
@@ -1256,7 +1342,35 @@ class _SlidingRegisterBindingHead(nn.Module):
             )
             g_grid_n = self.grid_norm(g_grid)
             v_all = self.to_v(g_grid_n).view(g_grid.size(0), self.n_grid, self.n_ch, self.r_dim)
-            cg_w = F.softmax(self.core_groove_gate.float(), dim=-1).to(dtype=dt)  # (M, 64)
+            cg_w_al: torch.Tensor | None = None
+            sal_al: torch.Tensor | None = None
+            if (
+                self.unified_register_priors
+                and self.core_groove_gate_open is not None
+                and self.allele_gate_u is not None
+                and self.allele_gate_v is not None
+                and self.slot_log_salience_closed is not None
+                and self.slot_log_salience_open is not None
+            ):
+                n_al = g_ctx_u.size(0)
+                oa3 = open_avg_u.view(n_al, 1, 1)
+                delta_u = (
+                    self.allele_gate_u(g_ctx_u).float().view(n_al, m_slots, self.allele_gate_rank)
+                )
+                delta_gate = torch.einsum("amr,kr->amk", delta_u, self.allele_gate_v.float())
+                gate_al = (
+                    (1.0 - oa3) * self.core_groove_gate.float().unsqueeze(0)
+                    + oa3 * self.core_groove_gate_open.float().unsqueeze(0)
+                    + delta_gate
+                )
+                cg_w_al = F.softmax(gate_al, dim=-1).to(dtype=dt)
+                oa2 = open_avg_u.view(n_al, 1)
+                sal_c = torch.exp(self.slot_log_salience_closed.float().clamp(-2.0, 2.0))
+                sal_o = torch.exp(self.slot_log_salience_open.float().clamp(-2.0, 2.0))
+                sal_al = ((1.0 - oa2) * sal_c.unsqueeze(0) + oa2 * sal_o.unsqueeze(0)).to(dtype=dt)
+                cg_w = None
+            else:
+                cg_w = F.softmax(self.core_groove_gate.float(), dim=-1).to(dtype=dt)  # (M, K)
             inv_sr = 1.0 / math.sqrt(float(self.r_dim))
             grid_zero_mask = torch.zeros((1, self.n_grid), device=dev, dtype=torch.bool)
 
@@ -1282,9 +1396,17 @@ class _SlidingRegisterBindingHead(nn.Module):
                 )
                 u_c = self.to_u(self.core_norm(hc)).view(bs_c, m_slots, self.n_ch, self.r_dim)
                 v_c = v_all.index_select(0, al_c)
-                # Direct unblurred (bs_c, M=9, K=64, H=4) core-by-groove-slot bilinear energies!
+                # Direct unblurred (bs_c, M=9, K=n_grid, H=4) core-by-groove-slot bilinear energies!
                 e_mat = torch.einsum("cmhr,ckhr->cmkh", u_c, v_c) * inv_sr
-                e_slot_summary = torch.einsum("cmkh,mk->cmh", e_mat, cg_w).reshape(bs_c, -1)
+                if cg_w_al is not None and sal_al is not None:
+                    cg_c = cg_w_al.index_select(0, al_c)
+                    sal_c = sal_al.index_select(0, al_c).unsqueeze(-1)
+                    e_slot_summary = (torch.einsum("cmkh,cmk->cmh", e_mat, cg_c) * sal_c).reshape(
+                        bs_c, -1
+                    )
+                else:
+                    assert cg_w is not None
+                    e_slot_summary = torch.einsum("cmkh,mk->cmh", e_mat, cg_w).reshape(bs_c, -1)
                 pocket_out[s0:s1] = self.pocket_energy_proj(e_slot_summary)
                 hc = hc + self.pocket_slot_proj(e_mat.reshape(bs_c, m_slots, -1))
                 gg_c = g_grid.index_select(0, al_c)
@@ -1352,6 +1474,8 @@ class _SlidingRegisterBindingHead(nn.Module):
             "geom": {
                 "kappa_n_u": g_u["kappa_n"],
                 "kappa_c_u": g_u["kappa_c"],
+                "open_n_u": open_n_u,
+                "open_c_u": open_c_u,
                 "w0_u": g_u["w0"],
                 "gamma_short_u": g_u["gamma_short"],
                 "gamma_long_u": g_u["gamma_long"],
@@ -1729,6 +1853,8 @@ class PrestoV8Config:
     max_scan_shifts: int = 24
     use_dual_processing: bool = False
     anchor_pinned_bulge: bool = False
+    unified_register_priors: bool = False
+    groove_grid_per_chain: int = 32
     physical_mz_im: bool = False
     groove_topology_dropout_p: float = 0.0
     charge_dropout_p: float = 0.25
@@ -2752,7 +2878,7 @@ class PrestoV8(nn.Module):
             nn.init.normal_(self.pep_conv_out.weight, std=0.05)
             nn.init.zeros_(self.pep_conv_out.bias)
         elif self.q0_arch in ("poly_grid", "poly_grid_equiv", "poly_grid_geom_attn"):
-            self._n_grid_per_chain = 32
+            self._n_grid_per_chain = max(16, int(self.config.groove_grid_per_chain))
             self._n_grid_total = 2 * self._n_grid_per_chain
             is_equiv = self.q0_arch in ("poly_grid_equiv", "poly_grid_geom_attn")
             if self.config.use_groove_cross_chain_sa:
@@ -2809,7 +2935,7 @@ class PrestoV8(nn.Module):
                     nn.LayerNorm(2 * d), nn.Linear(2 * d, 64), nn.GELU(), nn.Linear(64, 1)
                 )
         elif self.q0_arch in ("sliding_xattn", "sliding_softpocket"):
-            self._n_grid_per_chain = 32
+            self._n_grid_per_chain = max(16, int(self.config.groove_grid_per_chain))
             self._n_grid_total = 2 * self._n_grid_per_chain
             if self.config.use_groove_cross_chain_sa:
                 self.groove_cross_sa = nn.MultiheadAttention(
@@ -2832,6 +2958,7 @@ class PrestoV8(nn.Module):
                 n_layers=int(self.config.n_q0_layers),
                 dropout=self.config.dropout,
                 anchor_pinned_bulge=bool(self.config.anchor_pinned_bulge),
+                unified_register_priors=bool(self.config.unified_register_priors),
             )
         elif self.q0_arch == "joint_transformer":
             self.q0_cls_token = nn.Parameter(torch.randn(1, 1, d) * 0.1)
@@ -5066,15 +5193,10 @@ _PHYSCHEM_AA20: tuple[tuple[float, ...], ...] = (
 )
 
 
-def _compute_groove_slot_entropy(
+def _compute_groove_slot_entropy_split(
     mhc_catalog: Sequence[Any], n_grid_per_chain: int = 32
-) -> np.ndarray:
-    """Compute class-balanced normalized Shannon entropy ``H(k) in [0, 1]`` over 64 groove slots.
-
-    Computes normalized per-chain entropy separately for single-chain (Class I) vs two-chain
-    (Class II) grooves when both are present, then averages 50/50 so Class II beta-chain
-    polymorphism (DRB1/DQB1/DPB1) is never swamped by Class I allele counts.
-    """
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return ``(h_combined, h_cls1, h_cls2)`` normalized Shannon entropy over groove slots."""
     n_g = int(n_grid_per_chain)
     t_grid = np.linspace(0.0, 1.0, n_g, dtype=np.float64)
     sigma = 0.75 / float(max(n_g - 1, 1))
@@ -5143,10 +5265,20 @@ def _compute_groove_slot_entropy(
             n_c2 += 1
 
     if len(seen) < 2:
-        return np.full((2 * n_g,), 0.5, dtype=np.float32)
-    if n_c1 >= 2 and n_c2 >= 2:
-        return (0.5 * (_norm_ent(counts_c1) + _norm_ent(counts_c2))).astype(np.float32)
-    return _norm_ent(counts_all)
+        flat = np.full((2 * n_g,), 0.5, dtype=np.float32)
+        return flat, flat.copy(), flat.copy()
+    h_all = _norm_ent(counts_all)
+    h_c1 = _norm_ent(counts_c1) if n_c1 >= 2 else h_all
+    h_c2 = _norm_ent(counts_c2) if n_c2 >= 2 else h_all
+    h_comb = (0.5 * (h_c1 + h_c2)).astype(np.float32) if (n_c1 >= 2 and n_c2 >= 2) else h_all
+    return h_comb, h_c1, h_c2
+
+
+def _compute_groove_slot_entropy(
+    mhc_catalog: Sequence[Any], n_grid_per_chain: int = 32
+) -> np.ndarray:
+    """Compute class-balanced normalized Shannon entropy ``H(k) in [0, 1]`` over groove slots."""
+    return _compute_groove_slot_entropy_split(mhc_catalog, n_grid_per_chain=n_grid_per_chain)[0]
 
 
 @torch.no_grad()
@@ -5225,7 +5357,9 @@ def initialize_v8_structural_priors(
     n_g_per_chain = int(getattr(model, "_n_grid_per_chain", 32))
     h_slot: np.ndarray | None = None
     if enable_entropy and len(mhc_catalog) >= 4:
-        h_slot = _compute_groove_slot_entropy(mhc_catalog, n_grid_per_chain=n_g_per_chain)
+        h_slot, h_c1, h_c2 = _compute_groove_slot_entropy_split(
+            mhc_catalog, n_grid_per_chain=n_g_per_chain
+        )
         scales = torch.from_numpy(0.35 + 1.30 * h_slot).to(device=dev, dtype=torch.float32)
         if model.q0_grid_blocks is not None:
             for blk in model.q0_grid_blocks:
@@ -5248,10 +5382,16 @@ def initialize_v8_structural_priors(
                 w_scaled = w_view * scales.view(1, sl.n_grid, 1)
                 w_scaled = w_scaled * (orig_norm / w_scaled.norm().clamp_min(1e-6))
                 sl.pocket_slot_proj.weight.data.copy_(w_scaled.reshape_as(w_sp).to(dtype=dt))
-            if sl.core_groove_gate is not None:
+            if sl.core_groove_gate is not None and sl.core_groove_gate_open is not None:
+                h_b1 = torch.from_numpy(0.85 * (h_c1 - 0.5)).to(device=dev, dtype=torch.float32)
+                h_b2 = torch.from_numpy(0.85 * (h_c2 - 0.5)).to(device=dev, dtype=torch.float32)
+                sl.core_groove_gate.data.add_(h_b1.unsqueeze(0).to(dtype=dt))
+                sl.core_groove_gate_open.data.add_(h_b2.unsqueeze(0).to(dtype=dt))
+            elif sl.core_groove_gate is not None:
                 h_bias = torch.from_numpy(0.75 * (h_slot - 0.5)).to(device=dev, dtype=torch.float32)
                 sl.core_groove_gate.data.add_(h_bias.unsqueeze(0).to(dtype=dt))
         receipt["entropy_applied"] = True
+        receipt["n_grid_total"] = int(2 * n_g_per_chain)
         receipt["entropy_top_slots_g1"] = [int(i) for i in np.argsort(-h_slot[:n_g_per_chain])[:5]]
         receipt["entropy_top_slots_g2"] = [
             int(n_g_per_chain + i) for i in np.argsort(-h_slot[n_g_per_chain:])[:5]
@@ -5287,11 +5427,25 @@ def initialize_v8_structural_priors(
         n_each = min(len(cls1_pairs), len(cls2_pairs), max_ridge_alleles // 2)
         if n_each >= 2:
             sampled = cls1_pairs[:n_each] + cls2_pairs[:n_each]
-            targets = torch.tensor(
-                [[1.1, 1.1, 0.0]] * n_each + [[-1.6, -1.6, 0.0]] * n_each,
-                device=dev,
-                dtype=torch.float32,
-            )  # [kappa_n_raw, kappa_c_raw, w0_raw]
+            strong_priors = bool(getattr(model.config, "unified_register_priors", False))
+            if strong_priors:
+                # Strong 5-param structural ridge prior: [kappa_n, kappa_c, w0, g_short, g_long]
+                # Closed Class I: kappa~3.53, w0=8.0, g_short~0.58 (8-mers), g_long~0.36 (bulge!)
+                # Open Class II: kappa~0.05 (open ends!), w0=8.0, g_short~2.49, g_long~2.49 (slide!)
+                targets = torch.tensor(
+                    [[3.5, 3.5, 0.0, -0.25, -0.85]] * n_each
+                    + [[-3.0, -3.0, 0.0, 2.4, 2.4]] * n_each,
+                    device=dev,
+                    dtype=torch.float32,
+                )
+                n_t = 5
+            else:
+                targets = torch.tensor(
+                    [[1.1, 1.1, 0.0]] * n_each + [[-1.6, -1.6, 0.0]] * n_each,
+                    device=dev,
+                    dtype=torch.float32,
+                )  # [kappa_n_raw, kappa_c_raw, w0_raw]
+                n_t = 3
             seqs = [s for p in sampled for s in p]
             enc_p, enc_s = model._encode_all(seqs)
             c0 = model.groove_chain_emb.weight[0].to(dtype=dt)
@@ -5346,13 +5500,14 @@ def initialize_v8_structural_priors(
             reg_lam = max(1.0, 0.05 * float(x_aug.size(0)))
             reg = reg_lam * torch.eye(x_aug.size(1), device=dev, dtype=torch.float32)
             reg[-1, -1] = 1e-3  # do not shrink intercept
-            coef = torch.linalg.solve(x_aug.T @ x_aug + reg, x_aug.T @ targets)  # (65, 3)
+            coef = torch.linalg.solve(x_aug.T @ x_aug + reg, x_aug.T @ targets)  # (65, n_t)
             out_lin = ga.groove_geom_mlp[-1]
             if isinstance(out_lin, nn.Linear):
-                out_lin.weight.data[:3].copy_(coef[:-1].T.to(dtype=dt))
-                out_lin.bias.data[:3].copy_(coef[-1].to(dtype=dt))
+                out_lin.weight.data[:n_t].copy_(coef[:-1].T.to(dtype=dt))
+                out_lin.bias.data[:n_t].copy_(coef[-1].to(dtype=dt))
                 g_check = ga.groove_geometry(g_ctx_u, g_grid)
                 receipt["geom_ridge_applied"] = True
+                receipt["geom_ridge_strong_5param"] = bool(strong_priors)
                 receipt["geom_ridge_n_per_class"] = int(n_each)
                 receipt["init_kappa_c_cls1_mean"] = round(
                     float(g_check["kappa_c"][:n_each].mean().item()), 3
@@ -5361,6 +5516,22 @@ def initialize_v8_structural_priors(
                     float(g_check["kappa_c"][n_each:].mean().item()), 3
                 )
                 receipt["init_w0_mean"] = round(float(g_check["w0"].mean().item()), 3)
+                if strong_priors:
+                    receipt["init_gamma_short_cls1_mean"] = round(
+                        float(g_check["gamma_short"][:n_each].mean().item()), 3
+                    )
+                    receipt["init_gamma_short_cls2_mean"] = round(
+                        float(g_check["gamma_short"][n_each:].mean().item()), 3
+                    )
+                    receipt["init_gamma_long_cls1_mean"] = round(
+                        float(g_check["gamma_long"][:n_each].mean().item()), 3
+                    )
+                    receipt["init_gamma_long_cls2_mean"] = round(
+                        float(g_check["gamma_long"][n_each:].mean().item()), 3
+                    )
+                    open_c = torch.sigmoid(1.5 - g_check["kappa_c"])
+                    receipt["init_open_cls1_mean"] = round(float(open_c[:n_each].mean().item()), 3)
+                    receipt["init_open_cls2_mean"] = round(float(open_c[n_each:].mean().item()), 3)
         if was_training:
             model.train()
 

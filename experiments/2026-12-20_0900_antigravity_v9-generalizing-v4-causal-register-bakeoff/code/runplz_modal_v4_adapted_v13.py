@@ -126,6 +126,33 @@ ARM_PRESETS: dict[str, dict[str, Any]] = {
         "allele_swap_weight": 0.12,
         "allele_diff_weight": 0.25,
     },
+    "B3_a1plus_union58_allelediff": {
+        "seed": 42,
+        "exp_name": "2026-12-20_1905_antigravity_v9-anchor-bulge-physim-and-a1plus",
+        "parent_ckpt": f"{EXP_NAME}/fits/A1_v4_adapted_v13/last.pt",
+        "imgt_pocket_slot_scheme": "mhcseqs_union58",
+        "k_uniform": 8,
+        "k_same_protein": 2,
+        "hard_pool_size": 64,
+        "k_hard": 2,
+        "hard_negative_weight": 0.50,
+        "class2_core_fraction": 0.50,
+        "groove_topology_embedding": True,
+        "assay_head_mode": "nonlinear",
+        "untyped_mhc_budget": 0.0,
+        "bio_prior_anchor_weight": 0.12,
+        "tcell_thymic_tolerance": False,
+        "allow_runtime_provenance_enrichment": False,
+        "tcell_track_bias_l2_weight": 0.50,
+        "elution_listwise_weight": 0.25,
+        "quant_pairwise_rank_weight": 0.30,
+        "tcell_ranking_weight": 0.25,
+        "ema_decay": 0.995,
+        "cls2_binding_weight_mult": 2.0,
+        "tcell_weight_mult": 3.0,
+        "allele_swap_weight": 0.12,
+        "allele_diff_weight": 0.25,
+    },
 }
 
 _REPO_EXCLUDES = (
@@ -342,6 +369,7 @@ def train_and_eval_arm(
     use_thymic = bool(preset["tcell_thymic_tolerance"])
     allow_prov_enrich = bool(preset["allow_runtime_provenance_enrichment"])
     eff_exp_name = str(preset.get("exp_name") or EXP_NAME)
+    pocket_scheme_override = preset.get("imgt_pocket_slot_scheme")
 
     focal_gamma = 1.50
     proc_max_scale = 0.65
@@ -410,6 +438,10 @@ def train_and_eval_arm(
     )
     parent_cfg_dict = asdict(parent_model_cpu.config)
     parent_had_thymic = bool(parent_cfg_dict.get("tcell_thymic_tolerance", False))
+    parent_pocket_scheme = str(
+        parent_cfg_dict.get("imgt_pocket_slot_scheme", "mhcseqs_union46")
+    )
+    pocket_scheme = str(pocket_scheme_override or parent_pocket_scheme)
     del parent_model_cpu
 
     receipt_p = _fetch(f"{CORPUS_VOL_DIR}/unified_corpus_receipt.json")
@@ -496,6 +528,7 @@ def train_and_eval_arm(
         monotonic_discrete_apm_gate=True,
         groove_topology_embedding=use_topo,
         assay_head_mode=assay_head_mode,
+        imgt_pocket_slot_scheme=pocket_scheme,
     )
     training_cfg = default_training_config(
         steps=n_steps,
@@ -572,7 +605,9 @@ def train_and_eval_arm(
         "pretrained": {
             "path": "v49_parent.pt",
             "sha256": parent_sha,
-            "allow_interaction_expansion": bool(parent_had_thymic != use_thymic),
+            "allow_interaction_expansion": bool(
+                (parent_had_thymic != use_thymic) or (pocket_scheme != parent_pocket_scheme)
+            ),
             "allow_apc_vocab_expansion": False,
             "allow_task_removal": False,
         },
