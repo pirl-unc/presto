@@ -91,8 +91,14 @@ ARM_PRESETS: dict[str, dict[str, Any]] = {
         "tcell_thymic_tolerance": False,
         "allow_runtime_provenance_enrichment": False,
         "tcell_track_bias_l2_weight": 0.50,
-        "cls2_binding_weight_mult": 2.5,
+        "elution_listwise_weight": 0.25,
+        "quant_pairwise_rank_weight": 0.30,
+        "tcell_ranking_weight": 0.25,
+        "ema_decay": 0.995,
+        "cls2_binding_weight_mult": 2.0,
+        "tcell_weight_mult": 3.0,
         "allele_swap_weight": 0.0,
+        "allele_diff_weight": 0.0,
     },
     "B2_a1plus_trackreg_cls2_khard_alleleswap": {
         "seed": 42,
@@ -111,8 +117,14 @@ ARM_PRESETS: dict[str, dict[str, Any]] = {
         "tcell_thymic_tolerance": False,
         "allow_runtime_provenance_enrichment": False,
         "tcell_track_bias_l2_weight": 0.50,
-        "cls2_binding_weight_mult": 2.5,
+        "elution_listwise_weight": 0.25,
+        "quant_pairwise_rank_weight": 0.30,
+        "tcell_ranking_weight": 0.25,
+        "ema_decay": 0.995,
+        "cls2_binding_weight_mult": 2.0,
+        "tcell_weight_mult": 3.0,
         "allele_swap_weight": 0.12,
+        "allele_diff_weight": 0.25,
     },
 }
 
@@ -336,8 +348,14 @@ def train_and_eval_arm(
     ms_max_scale = 1.50
     ms_l2_weight = 0.05
     tcell_tb_l2 = float(preset.get("tcell_track_bias_l2_weight", 0.02))
+    elut_listwise_w = float(preset.get("elution_listwise_weight", 0.0))
+    quant_rank_w = float(preset.get("quant_pairwise_rank_weight", 0.0))
+    tcell_rank_w = float(preset.get("tcell_ranking_weight", 0.0))
+    ema_decay_v = preset.get("ema_decay")
     cls2_ba_mult = float(preset.get("cls2_binding_weight_mult", 1.0))
+    tcell_w_mult = float(preset.get("tcell_weight_mult", 1.0))
     allele_swap_w = float(preset.get("allele_swap_weight", 0.0))
+    allele_diff_w = float(preset.get("allele_diff_weight", 0.0))
     stab_grad_scale = 0.10
 
     n_steps = int(steps)
@@ -525,6 +543,25 @@ def train_and_eval_arm(
             "temperature": 0.5,
             "max_buffer": 512,
         }
+    if allele_diff_w > 0.0:
+        training_cfg["allele_diff_training"] = {
+            "weight": float(allele_diff_w),
+            "pairs_per_class": 24,
+            "hard_close_fraction": 0.60,
+            "beta": 0.5,
+            "min_diff_log10": 0.15,
+            "close_identity_threshold": 0.78,
+            "max_pairs_per_group": 12,
+        }
+    if elut_listwise_w > 0.0:
+        training_cfg["elution_listwise_weight"] = float(elut_listwise_w)
+        training_cfg["elution_listwise_target"] = "presentation"
+    if quant_rank_w > 0.0:
+        training_cfg["quant_pairwise_rank_weight"] = float(quant_rank_w)
+    if tcell_rank_w > 0.0:
+        training_cfg["tcell_ranking_weight"] = float(tcell_rank_w)
+    if ema_decay_v is not None:
+        training_cfg["ema_decay"] = float(ema_decay_v)
 
     manifest_path = work_fit / "manifest.json"
     manifest: dict[str, Any] = {
@@ -577,13 +614,23 @@ def train_and_eval_arm(
     stratum_weights = compute_joint_class_stratum_weights(
         obs_strata, classes=("I", "II"), untyped_mhc_budget=untyped_budget
     )
-    if cls2_ba_mult != 1.0:
+    if cls2_ba_mult != 1.0 or tcell_w_mult != 1.0:
         boosted = []
         for entry in stratum_weights:
             e_copy = dict(entry)
-            m_d = e_copy.get("match") or {}
-            if m_d.get("mhc_class") == "II" and m_d.get("endpoint") in ("ic50", "kd", "ec50"):
+            vals = e_copy.get("values") or []
+            ep_k = vals[0] if len(vals) >= 1 else ""
+            cls_k = vals[1] if len(vals) >= 2 else ""
+            if cls2_ba_mult != 1.0 and cls_k == "II" and ep_k in (
+                "ic50",
+                "kd",
+                "ec50",
+                "kd_via_ic50",
+                "kd_via_ec50",
+            ):
                 e_copy["weight"] = float(e_copy["weight"]) * cls2_ba_mult
+            if tcell_w_mult != 1.0 and ep_k == "tcell_response":
+                e_copy["weight"] = float(e_copy["weight"]) * tcell_w_mult
             boosted.append(e_copy)
         tot_w = sum(float(e["weight"]) for e in boosted)
         if tot_w > 0:

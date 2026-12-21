@@ -34,29 +34,41 @@
     },
     "B1_a1plus_trackreg_cls2_khard": {
       "parent_ckpt": "2026-12-20_0900_antigravity_v9-generalizing-v4-causal-register-bakeoff/fits/A1_v4_adapted_v13/last.pt",
-      "steps": 2000,
+      "steps": 2500,
       "batch_size": 192,
       "lr": 5e-05,
       "tcell_track_bias_l2_weight": 0.5,
-      "cls2_binding_weight_mult": 2.5,
+      "elution_listwise_weight": 0.25,
+      "quant_pairwise_rank_weight": 0.3,
+      "tcell_ranking_weight": 0.25,
+      "ema_decay": 0.995,
+      "cls2_binding_weight_mult": 2.0,
+      "tcell_weight_mult": 3.0,
       "k_uniform": 8,
       "k_same_protein": 2,
       "k_hard": 2,
       "hard_pool_size": 64,
-      "allele_swap_weight": 0.0
+      "allele_swap_weight": 0.0,
+      "allele_diff_weight": 0.0
     },
     "B2_a1plus_trackreg_cls2_khard_alleleswap": {
       "parent_ckpt": "2026-12-20_0900_antigravity_v9-generalizing-v4-causal-register-bakeoff/fits/A1_v4_adapted_v13/last.pt",
-      "steps": 2000,
+      "steps": 2500,
       "batch_size": 192,
       "lr": 5e-05,
       "tcell_track_bias_l2_weight": 0.5,
-      "cls2_binding_weight_mult": 2.5,
+      "elution_listwise_weight": 0.25,
+      "quant_pairwise_rank_weight": 0.3,
+      "tcell_ranking_weight": 0.25,
+      "ema_decay": 0.995,
+      "cls2_binding_weight_mult": 2.0,
+      "tcell_weight_mult": 3.0,
       "k_uniform": 8,
       "k_same_protein": 2,
       "k_hard": 2,
       "hard_pool_size": 64,
-      "allele_swap_weight": 0.12
+      "allele_swap_weight": 0.12,
+      "allele_diff_weight": 0.25
     }
   }
 }

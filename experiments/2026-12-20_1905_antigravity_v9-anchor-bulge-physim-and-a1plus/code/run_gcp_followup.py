@@ -135,7 +135,7 @@ def run_worker(arm: str, stage_root: Path, out_root: Path) -> None:
         spec.loader.exec_module(mod)
         res = mod.train_and_eval_arm.fn(
             arm_name=arm,
-            steps=2000,
+            steps=2500,
             batch_size=192,
             lr=5.0e-5,
             warmup_steps=150,
