@@ -816,3 +816,35 @@ def test_v8_vectorized_train_step_gradients_all_heads() -> None:
     grad_params = [p for p in model.parameters() if p.grad is not None]
     assert len(grad_params) > 20
     assert all(torch.isfinite(p.grad).all() for p in grad_params)
+
+
+@pytest.mark.parametrize("q0_arch", ["sliding_softpocket", "poly_grid_geom_attn"])
+def test_v8_vectorized_bf16_autocast_forward_and_backward(q0_arch: str) -> None:
+    """Vectorized forward_batch + backward must run cleanly under BF16 autocast."""
+    torch.manual_seed(41)
+    cfg = PrestoV8Config(
+        d_model=64,
+        n_layers=2,
+        n_heads=4,
+        d_ff=128,
+        dropout=0.1,
+        q0_arch=q0_arch,
+        dedicated_ms_encoder=True,
+        detach_q5_upstream=True,
+        distinct_binding_assay_heads=True,
+        use_dense_shift_scan=(q0_arch == "poly_grid_geom_attn"),
+        groove_conditioned_contact=True,
+        use_dual_processing=True,
+        anchor_pinned_bulge=True,
+        unified_register_priors=True,
+        groove_grid_mode="imgt_full193",
+        physical_mz_im=True,
+    )
+    model = PrestoV8(cfg)
+    rows = _build_all_endpoint_rows()
+    with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+        out = model.forward_batch(rows, compute_receptors=True)
+        loss = out["primary_mu"].float().pow(2).mean()
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert any(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())

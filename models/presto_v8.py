@@ -4524,7 +4524,9 @@ class PrestoV8(nn.Module):
         if ms_cont_idx:
             ms_c_sub = self.output_types.embed_continuous_batch(ms_cont_ctxs, device=dev, dtype=dt)
             e_ms_mod = e_ms_mod.index_add(
-                0, torch.tensor(ms_cont_idx, dtype=torch.long, device=dev), ms_c_sub
+                0,
+                torch.tensor(ms_cont_idx, dtype=torch.long, device=dev),
+                ms_c_sub.to(dtype=e_ms_mod.dtype),
             )
         e_ms_charge = self.output_types.embed_precursor_charges_batch(
             row_eff_charges, device=dev, dtype=dt
