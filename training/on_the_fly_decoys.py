@@ -893,11 +893,12 @@ class OnTheFlyElutionDecoySampler:
                 else eff_k_hard
             )
             chosen = idxs[:k_take]
-            for idx in chosen:
-                selected.append(flat_cands[idx])
-                sel_scores.append(scores[idx])
-                self.counts["hard_mined_proteome"] += 1
-                self.counts[f"class_{mhc_class}"] += 1
+            with self._counts_lock:
+                for idx in chosen:
+                    selected.append(flat_cands[idx])
+                    sel_scores.append(scores[idx])
+                    self.counts["hard_mined_proteome"] += 1
+                    self.counts[f"class_{mhc_class}"] += 1
         stats = {
             "hnm_pool_mean": all_scores_sum / max(1, len(scores)),
             "hnm_selected_mean": sum(sel_scores) / max(1, len(sel_scores)),

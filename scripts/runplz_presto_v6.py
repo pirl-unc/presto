@@ -1333,22 +1333,22 @@ def run_presto_v6(
     wave11_vol_dir: str = "",
 ) -> dict[str, Any]:
     import gc
-    from collections import Counter
 
     import numpy as np
     import pyarrow.parquet as pq
     import torch
 
+    from presto.data.arrow_pool import (
+        ArrowObservationPool,
+        ArrowPoolView,
+        ConcatPoolView,
+        StepPrefetcher,
+    )
     from presto.data.curate_tcell_context import curate_tcell_observation
     from presto.data.ectodomain import ensure_4domain_mhc
     from presto.data.tcell_context_mapping import enrich_tcell_observation_context
-    from presto.data.modular import MHCInput, Observation
-    from presto.data.modular_sources import (
-        PARQUET_MHC_CATALOG_KEY,
-        _inflate_parquet_row,
-        _loads_json,
-        read_observations_parquet,
-    )
+    from presto.data.modular import Observation
+    from presto.data.modular_sources import read_observations_parquet
     from presto.models.presto_v6 import PrestoV6, PrestoV6Config
     from presto.models.presto_v8 import (
         PrestoV8,
@@ -1393,6 +1393,8 @@ def run_presto_v6(
         raise ValueError("Pass at most one of resume_from (full continuation) or warm_start_from")
 
     torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.set_float32_matmul_precision("high")
     np.random.seed(seed)
     rng = random.Random(seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -1696,104 +1698,38 @@ def run_presto_v6(
             _mhc_4d_cache[ckey] = hit
         return hit
 
+    def _curate_tc_fn(obs: Observation) -> Observation:
+        return enrich_tcell_observation_context(curate_tcell_observation(obs))
+
     def _load_pool(
         pool_key: str, path: Path, max_rows: int | None = None, curate_tc: bool = False
-    ) -> list[Observation]:
-        import pyarrow as pa
-
-        pf = pq.ParquetFile(path)
-        schema_meta = {**(pf.metadata.metadata or {}), **(pf.schema_arrow.metadata or {})}
-        mhc_cat = (
-            _loads_json(schema_meta[PARQUET_MHC_CATALOG_KEY])["mhc"]
-            if PARQUET_MHC_CATALOG_KEY in schema_meta
-            else None
+    ) -> ArrowObservationPool:
+        pool = ArrowObservationPool.from_parquet(
+            path,
+            split="train",
+            min_peptide_len=5,
+            max_rows=max_rows,
+            rng=rng,
+            enrich_mhc_fn=_enrich_mhc_4d,
+            postprocess=_curate_tc_fn if curate_tc else None,
         )
-        if mhc_cat is not None:
-            mhc_cat = [asdict(_enrich_mhc_4d(MHCInput(**entry))) for entry in mhc_cat]
-        n_tot = int(pf.metadata.num_rows)
-        subsampled = max_rows is not None and n_tot > max_rows
-        target_idxs = sorted(rng.sample(range(n_tot), max_rows)) if subsampled else None
-        n_sampled = len(target_idxs) if target_idxs is not None else n_tot
-        rows: list[Observation] = []
-        skipped_split = 0
-        skipped_short = 0
-        ep_counts: Counter[str] = Counter()
-        mhc_rows = 0
-        stalk_rows = 0
-        # Stream one row-group at a time so 12.7 GB Standard-RAM hosts never spike Arrow RSS!
-        ptr = 0
-        rg_start = 0
-        for rg_i in range(pf.num_row_groups):
-            rg_n = int(pf.metadata.row_group(rg_i).num_rows)
-            rg_end = rg_start + rg_n
-            if target_idxs is not None:
-                local_offs: list[int] = []
-                while ptr < n_sampled and target_idxs[ptr] < rg_end:
-                    local_offs.append(target_idxs[ptr] - rg_start)
-                    ptr += 1
-                if not local_offs:
-                    rg_start = rg_end
-                    continue
-                rg_tbl = pf.read_row_group(rg_i, columns=["row_json"])
-                raw_col = rg_tbl.column("row_json")
-                raw_strings = [raw_col[off].as_py() for off in local_offs]
-                del rg_tbl, raw_col
-            else:
-                rg_tbl = pf.read_row_group(rg_i, columns=["row_json"])
-                raw_strings = rg_tbl.column("row_json").to_pylist()
-                del rg_tbl
-            for raw_s in raw_strings:
-                d = _inflate_parquet_row(_loads_json(raw_s), mhc_cat)
-                obs = Observation.from_dict(d)
-                if obs.split != "train":
-                    skipped_split += 1
-                    continue
-                if len(obs.peptide) < 5:
-                    skipped_short += 1
-                    continue
-                if mhc_cat is None and obs.mhc:
-                    obs = replace(obs, mhc=tuple(_enrich_mhc_4d(m) for m in obs.mhc))
-                final_obs = (
-                    enrich_tcell_observation_context(curate_tcell_observation(obs))
-                    if curate_tc
-                    else obs
-                )
-                rows.append(final_obs)
-                ep_counts[final_obs.endpoint] += 1
-                if final_obs.mhc:
-                    mhc_rows += 1
-                    if any(m.stalk1 is not None or m.stalk2 is not None for m in final_obs.mhc):
-                        stalk_rows += 1
-            del raw_strings
-            rg_start = rg_end
-        gc.collect()
-        pa.default_memory_pool().release_unused()
-        pool_stats[pool_key] = {
-            "total_in_shard": n_tot,
-            "sampled": n_sampled,
-            "loaded_train": len(rows),
-            "skipped_non_train": skipped_split,
-            "skipped_len_lt5": skipped_short,
-            "endpoints": dict(ep_counts),
-            "mhc_rows": mhc_rows,
-            "rows_with_4domain_stalks": stalk_rows,
-        }
-        return rows
+        pool_stats[pool_key] = dict(pool.stats)
+        return pool
 
     t_load = time.monotonic()
-    # RAM-aware pool caps: use full 2.0M elution + all 302k APC contrasts on >=75 GB hosts
-    # (Colab A100 83.5GB / Modal H100) while staying OOM-safe on 53 GB Colab L4 hosts.
     try:
         sys_ram_gb = (os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) / (1024**3)
     except Exception:  # noqa: BLE001
         sys_ram_gb = 32.0
+    # ArrowObservationPool holds the full Hitlist v13 corpus in ~3-5 GB RAM (~20x smaller than
+    # eager Python Observation inflation!), so >=16 GB hosts run uncapped full pools cleanly.
     high_ram = (
-        (sys_ram_gb >= 75.0)
+        (sys_ram_gb >= 16.0)
         if pool_cap_mode == "auto"
-        else (pool_cap_mode in ("full", "full_corpus") and sys_ram_gb >= 70.0)
+        else (pool_cap_mode in ("full", "full_corpus") or sys_ram_gb >= 16.0)
     )
-    tight_ram = sys_ram_gb < 60.0
-    very_tight_ram = sys_ram_gb < 20.0
+    tight_ram = sys_ram_gb < 16.0
+    very_tight_ram = sys_ram_gb < 10.0
     elut_i = _load_pool(
         "elut_i",
         paths["elut1"],
@@ -1837,27 +1773,26 @@ def run_presto_v6(
         else (35_000 if very_tight_ram else (100_000 if tight_ram else 200_000)),
     )
     mech_proc_rows = _load_pool("mech_proc", paths["mech_proc"])
-    apc_contrast_pool = quant_apc_rows + mech_proc_rows
-    q1_all = read_observations_parquet(paths["q1_cleave"])
-    q1_proc_train = [r for r in q1_all if r.split == "train" and len(r.peptide) >= 5]
-    q1_proc_val = [r for r in q1_all if r.split == "validation" and len(r.peptide) >= 5]
-    del q1_all
+    apc_contrast_pool = ConcatPoolView([quant_apc_rows, mech_proc_rows])
+    q1_proc_train, q1_proc_val = ArrowObservationPool.from_parquet_train_val(
+        paths["q1_cleave"], min_peptide_len=5
+    )
     gc.collect()
     xsp_val_rows = read_observations_parquet(paths["xsp_val"])
 
-    stab_all = [
-        r for r in (bind_i + bind_ii) if r.endpoint in ("half_life", "koff", "kon", "tm", "td50")
-    ]
+    _aff_q_eps = frozenset(("ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50"))
+    _stab_eps = frozenset(("half_life", "koff", "kon", "tm", "td50"))
+    b1_eps = bind_i.column_pylist("endpoint")
+    b2_eps = bind_ii.column_pylist("endpoint")
+    aff_quant_i = bind_i.view([i for i, ep in enumerate(b1_eps) if ep in _aff_q_eps])
+    aff_qual_i = bind_i.view([i for i, ep in enumerate(b1_eps) if ep == "qualitative_binding"])
+    aff_quant_ii = bind_ii.view([i for i, ep in enumerate(b2_eps) if ep in _aff_q_eps])
+    aff_qual_ii = bind_ii.view([i for i, ep in enumerate(b2_eps) if ep == "qualitative_binding"])
+    stab_all = list(bind_i.view([i for i, ep in enumerate(b1_eps) if ep in _stab_eps])) + list(
+        bind_ii.view([i for i, ep in enumerate(b2_eps) if ep in _stab_eps])
+    )
     stab_rows = [r for r in stab_all if not is_unit_suspect_stability_row(r)]
     n_stab_quarantined = len(stab_all) - len(stab_rows)
-    aff_quant_i = [
-        r for r in bind_i if r.endpoint in ("ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50")
-    ]
-    aff_qual_i = [r for r in bind_i if r.endpoint == "qualitative_binding"]
-    aff_quant_ii = [
-        r for r in bind_ii if r.endpoint in ("ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50")
-    ]
-    aff_qual_ii = [r for r in bind_ii if r.endpoint == "qualitative_binding"]
 
     # Stratify every output sub-family so EVERY minibatch supervises all heads cleanly
     def _group_buckets(rows_in: list[Observation], key_fn: Any) -> list[list[Observation]]:
@@ -1866,18 +1801,20 @@ def run_presto_v6(
             by_k.setdefault(key_fn(r), []).append(r)
         return [v for v in by_k.values() if v]
 
-    def _sample_stratified(buckets: list[list[Observation]], n_req: int) -> list[Observation]:
+    def _sample_stratified(
+        buckets: Sequence[Sequence[Observation]], n_req: int, sample_rng: random.Random = rng
+    ) -> list[Observation]:
         if not buckets or n_req <= 0:
             return []
         out: list[Observation] = []
         order = list(range(len(buckets)))
-        rng.shuffle(order)
+        sample_rng.shuffle(order)
         base = max(1, n_req // len(buckets))
         for bi in order:
             b = buckets[bi]
             take = min(base, len(b), n_req - len(out))
             if take > 0:
-                out.extend(rng.sample(b, take))
+                out.extend(sample_rng.sample(b, take))
             if len(out) >= n_req:
                 break
         if len(out) < n_req:
@@ -1886,15 +1823,17 @@ def run_presto_v6(
                 need = n_req - len(out)
                 if need <= 0:
                     break
-                out.append(b[rng.randrange(len(b))])
+                out.append(b[sample_rng.randrange(len(b))])
         return out[:n_req]
 
-    def _sample_sqrt_stratified(buckets: list[list[Observation]], n_req: int) -> list[Observation]:
+    def _sample_sqrt_stratified(
+        buckets: Sequence[Sequence[Observation]], n_req: int, sample_rng: random.Random = rng
+    ) -> list[Observation]:
         """Temperature-smoothed (sqrt-count) sampling (prevents 1-row bucket takeover)."""
         if not buckets or n_req <= 0:
             return []
         weights = [math.sqrt(float(len(b))) for b in buckets]
-        chosen_bi = rng.choices(range(len(buckets)), weights=weights, k=n_req)
+        chosen_bi = sample_rng.choices(range(len(buckets)), weights=weights, k=n_req)
         counts: dict[int, int] = {}
         for bi in chosen_bi:
             counts[bi] = counts.get(bi, 0) + 1
@@ -1902,64 +1841,78 @@ def run_presto_v6(
         for bi, k in counts.items():
             b = buckets[bi]
             if k <= len(b):
-                out.extend(rng.sample(b, k))
+                out.extend(sample_rng.sample(b, k))
             else:
-                out.extend(rng.choices(b, k=k))
+                out.extend(sample_rng.choices(b, k=k))
         return out
 
-    stab_buckets = _group_buckets(
-        stab_rows,
-        lambda r: (
-            (r.mhc[0].class_override or r.mhc[0].mhc_class) if r.mhc else "U",
-            r.endpoint,
-            r.assay_method.detector if r.assay_method else "unknown",
-        ),
-    )
-    tc_i_buckets = _group_buckets(
-        tcell_i,
-        lambda r: r.tcell_track.family if r.tcell_track is not None else "soluble_factor_release",
-    )
-    tc_ii_buckets = _group_buckets(
-        tcell_ii,
-        lambda r: r.tcell_track.family if r.tcell_track is not None else "soluble_factor_release",
-    )
-    q1_buckets = _group_buckets(
-        q1_proc_train,
-        lambda r: (r.source, str(r.context.enzyme or "none").lower()),
-    )
-    if apc_stratify_by_target:
-        apc_buckets = _group_buckets(
-            apc_contrast_pool,
+    stab_buckets: list[Sequence[Observation]] = list(
+        _group_buckets(
+            stab_rows,
             lambda r: (
-                str(
-                    ((r.provenance or {}).get(QUANT_CONTRAST_KEY) or {}).get("dataset_id")
-                    or r.source
-                ),
-                str(
-                    ((r.provenance or {}).get(QUANT_CONTRAST_KEY) or {}).get("perturbation_target")
-                    or ((r.provenance or {}).get(QUANT_CONTRAST_KEY) or {}).get("condition_id")
-                    or "default"
-                ),
+                (r.mhc[0].class_override or r.mhc[0].mhc_class) if r.mhc else "U",
+                r.endpoint,
+                r.assay_method.detector if r.assay_method else "unknown",
             ),
         )
-    else:
-        apc_buckets = _group_buckets(
-            apc_contrast_pool,
-            lambda r: str(
-                ((r.provenance or {}).get(QUANT_CONTRAST_KEY) or {}).get("dataset_id") or r.source
-            ),
-        )
+    )
 
-    # Optional Wave 10 holistic multi-modality pools (continuous yeast, ProteomeTools MS1,
-    # HLA-E x NKG2A/C receptors, quantitative surface abundance)
-    w10_yeast_buckets: list[list[Observation]] = []
+    def _tcell_fam_key(_i: int, d: dict[str, Any]) -> str:
+        tt = d.get("tcell_track")
+        if isinstance(tt, dict) and tt.get("family"):
+            return str(tt["family"])
+        return "soluble_factor_release"
+
+    def _tcell_pop_fam_key(_i: int, d: dict[str, Any]) -> str | None:
+        if d.get("tcr_a") or d.get("tcr_b"):
+            return None
+        return _tcell_fam_key(_i, d)
+
+    def _tcell_paired_key(_i: int, d: dict[str, Any]) -> int | None:
+        return 1 if (d.get("tcr_a") or d.get("tcr_b")) else None
+
+    tc_i_buckets: list[Sequence[Observation]] = list(tcell_i.group_views_by_key(_tcell_fam_key))
+    tc_ii_buckets: list[Sequence[Observation]] = list(tcell_ii.group_views_by_key(_tcell_fam_key))
+    tc_i_pop_buckets: list[Sequence[Observation]] = (
+        list(tcell_i.group_views_by_key(_tcell_pop_fam_key)) or tc_i_buckets
+    )
+    tc_ii_pop_buckets: list[Sequence[Observation]] = (
+        list(tcell_ii.group_views_by_key(_tcell_pop_fam_key)) or tc_ii_buckets
+    )
+    tc_paired_rows = ConcatPoolView(
+        list(tcell_i.group_views_by_key(_tcell_paired_key))
+        + list(tcell_ii.group_views_by_key(_tcell_paired_key))
+    )
+    q1_buckets: list[Sequence[Observation]] = list(
+        q1_proc_train.group_views_by_key(
+            lambda _i, d: (
+                str(d.get("source") or ""),
+                str((d.get("context") or {}).get("enzyme") or "none").lower(),
+            )
+        )
+    )
+
+    def _apc_bucket_key(_i: int, d: dict[str, Any]) -> Any:
+        c = (d.get("provenance") or {}).get(QUANT_CONTRAST_KEY) or {}
+        ds = str(c.get("dataset_id") or d.get("source") or "")
+        if apc_stratify_by_target:
+            tgt = str(c.get("perturbation_target") or c.get("condition_id") or "default")
+            return (ds, tgt)
+        return ds
+
+    apc_buckets: Sequence[Sequence[Observation]] = list(
+        quant_apc_rows.group_views_by_key(_apc_bucket_key)
+    ) + list(mech_proc_rows.group_views_by_key(_apc_bucket_key))
+
+    # Optional Wave 10 holistic multi-modality pools (lazy Arrow pools -> ~0.3 GB RAM!)
+    w10_yeast_buckets: list[Sequence[Observation]] = []
     w10_yeast_val: list[Observation] = []
-    w10_ms1_pos: list[Observation] = []
-    w10_ms1_neg: list[Observation] = []
+    w10_ms1_pos: Sequence[Observation] = ()
+    w10_ms1_neg: Sequence[Observation] = ()
     w10_ms1_val: list[Observation] = []
-    w10_nk_buckets: list[list[Observation]] = []
+    w10_nk_buckets: list[Sequence[Observation]] = []
     w10_nk_val: list[Observation] = []
-    w10_qabund_buckets: list[list[Observation]] = []
+    w10_qabund_buckets: list[Sequence[Observation]] = []
     w10_qabund_val: list[Observation] = []
 
     def _hydrate_nk_coreceptor(obs: Observation) -> Observation:
@@ -1973,49 +1926,16 @@ def run_presto_v6(
 
     def _split_obs_parquet(
         key: str, max_tr: int | None = None, max_val: int | None = None
-    ) -> tuple[list[Observation], list[Observation]]:
-        # Stream row-groups & discard raw list immediately so large shards never peak RAM!
-        pf_w = pq.ParquetFile(paths[key])
-        meta_w = {**(pf_w.metadata.metadata or {}), **(pf_w.schema_arrow.metadata or {})}
-        mhc_w = (
-            json.loads(meta_w[PARQUET_MHC_CATALOG_KEY])["mhc"]
-            if PARQUET_MHC_CATALOG_KEY in meta_w
-            else None
+    ) -> tuple[ArrowObservationPool, list[Observation]]:
+        return ArrowObservationPool.from_parquet_train_val(
+            paths[key],
+            min_peptide_len=5,
+            max_train=max_tr,
+            max_val=max_val,
+            rng=rng,
+            enrich_mhc_fn=_enrich_mhc_4d,
+            postprocess=_hydrate_nk_coreceptor,
         )
-        tr_r: list[Observation] = []
-        va_r: list[Observation] = []
-        seen_tr = 0
-        seen_va = 0
-        for rg_i in range(pf_w.num_row_groups):
-            tbl = pf_w.read_row_group(rg_i, columns=["row_json"])
-            for raw_j in tbl.column("row_json").to_pylist():
-                obs = Observation.from_dict(_inflate_parquet_row(_loads_json(raw_j), mhc_w))
-                if len(obs.peptide) < 5:
-                    continue
-                if obs.mhc:
-                    obs = replace(obs, mhc=tuple(_enrich_mhc_4d(m) for m in obs.mhc))
-                obs = _hydrate_nk_coreceptor(obs)
-                if obs.split == "train":
-                    seen_tr += 1
-                    if max_tr is None or len(tr_r) < max_tr:
-                        tr_r.append(obs)
-                    else:
-                        j_r = rng.randrange(seen_tr)
-                        if j_r < max_tr:
-                            tr_r[j_r] = obs
-                elif obs.split == "validation":
-                    seen_va += 1
-                    if max_val is None or len(va_r) < max_val:
-                        va_r.append(obs)
-                    else:
-                        j_v = rng.randrange(seen_va)
-                        if j_v < max_val:
-                            va_r[j_v] = obs
-        gc.collect()
-        import pyarrow as pa
-
-        pa.default_memory_pool().release_unused()
-        return tr_r, va_r
 
     if use_wave10_shards:
         w10_y_cap = (
@@ -2025,21 +1945,26 @@ def run_presto_v6(
         )
         w10_yv_cap = 6_000 if very_tight_ram else (12_000 if tight_ram else None)
         y_tr, w10_yeast_val = _split_obs_parquet("w10_yeast", max_tr=w10_y_cap, max_val=w10_yv_cap)
-        w10_yeast_buckets = _group_buckets(
-            y_tr,
-            lambda r: (
-                r.source,
-                r.mhc[0].groove1[:16] if r.mhc else "",
-                r.qualifier,
-            ),
+        w10_yeast_buckets = list(
+            y_tr.group_views_by_key(
+                lambda _i, d: (
+                    str(d.get("source") or ""),
+                    str((d.get("mhc_ids") or [None])[0])
+                    if "mhc_ids" in d
+                    else (str((d.get("mhc") or [{}])[0].get("groove1", ""))[:16]),
+                    str(d.get("qualifier") or ""),
+                )
+            )
         )
         m_tr, w10_ms1_val = _split_obs_parquet("w10_ms1")
-        w10_ms1_pos = [r for r in m_tr if r.value is not None and float(r.value) >= 0.5]
-        w10_ms1_neg = [r for r in m_tr if r.value is not None and float(r.value) < 0.5]
+        m_vals = m_tr.column_numpy("value", dtype=np.float64)
+        m_fin = np.isfinite(m_vals)
+        w10_ms1_pos = m_tr.filter_view(m_fin & (m_vals >= 0.5))
+        w10_ms1_neg = m_tr.filter_view(m_fin & (m_vals < 0.5))
         nk_tr, w10_nk_val = _split_obs_parquet("w10_nk")
-        w10_nk_buckets = _group_buckets(nk_tr, lambda r: (r.source, r.endpoint))
+        w10_nk_buckets = list(nk_tr.group_views_by_columns(("source", "endpoint")))
         qa_tr, w10_qabund_val = _split_obs_parquet("w10_qabund")
-        w10_qabund_buckets = _group_buckets(qa_tr, lambda r: (r.source, r.endpoint))
+        w10_qabund_buckets = list(qa_tr.group_views_by_columns(("source", "endpoint")))
         print(
             f"[v6] Wave 10 holistic pools loaded: "
             f"yeast={len(y_tr):,}/{len(w10_yeast_val):,} ({len(w10_yeast_buckets)} strata) "
@@ -2049,11 +1974,12 @@ def run_presto_v6(
             flush=True,
         )
 
-    w11_run_buckets: list[list[Observation]] = []
+    # Pre-split each Wave 11 run bucket into (full_view, obs_view, lod_view) -> 0 full-bucket scans!
+    w11_run_buckets: list[tuple[ArrowPoolView, ArrowPoolView, ArrowPoolView]] = []
     w11_val_obs: list[Observation] = []
-    w11_phys_buckets: list[list[Observation]] = []
-    w11_rt_buckets: list[list[Observation]] = []
-    w11_im_buckets: list[list[Observation]] = []
+    w11_phys_buckets: list[ArrowPoolView] = []
+    w11_rt_buckets: list[ArrowPoolView] = []
+    w11_im_buckets: list[ArrowPoolView] = []
     w11_phys_val: list[Observation] = []
     w11_diadda_train: list[tuple[str, float]] = []
     w11_diadda_val: list[tuple[str, float]] = []
@@ -2065,12 +1991,18 @@ def run_presto_v6(
         )
         w11_va_cap = 6_000 if very_tight_ram else (12_000 if tight_ram else 24_000)
         w11_tr, w11_val_obs = _split_obs_parquet("w11_obs", max_tr=w11_tr_cap, max_val=w11_va_cap)
-        # Keep whole run_groups with >=4 peptides so within-run Pearson/rank/LoD stays intact!
-        w11_by_run = _group_buckets(
-            w11_tr,
-            lambda r: (r.source, str((r.provenance or {}).get("run_group_id") or r.source)),
-        )
-        w11_run_buckets = [b for b in w11_by_run if len(b) >= 4]
+        w11_quals = w11_tr.column_pylist("qualifier")
+        for rb in w11_tr.group_views_by_key(
+            lambda _i, d: (
+                str(d.get("source") or ""),
+                str((d.get("provenance") or {}).get("run_group_id") or d.get("source") or ""),
+            ),
+            min_bucket_size=4,
+        ):
+            r_idxs = rb._raw_indices
+            obs_i = np.asarray([i for i in r_idxs.tolist() if w11_quals[i] == "="], dtype=np.int32)
+            lod_i = np.asarray([i for i in r_idxs.tolist() if w11_quals[i] != "="], dtype=np.int32)
+            w11_run_buckets.append((rb, ArrowPoolView(w11_tr, obs_i), ArrowPoolView(w11_tr, lod_i)))
         try:
             paths["w11_phys"] = _fetch(
                 f"{eff_wave11_vol_dir}/wave11_ms_physics_observations.parquet", None
@@ -2080,20 +2012,23 @@ def run_presto_v6(
                 max_tr=30_000 if very_tight_ram else (60_000 if tight_ram else 120_000),
                 max_val=8_000 if very_tight_ram else 48_000,
             )
-            wp_by_run = _group_buckets(
-                wp_tr,
-                lambda r: (
-                    r.source,
-                    str((r.provenance or {}).get("run_group_id") or r.source),
-                    r.endpoint,
+            w11_phys_buckets = wp_tr.group_views_by_key(
+                lambda _i, d: (
+                    str(d.get("source") or ""),
+                    str((d.get("provenance") or {}).get("run_group_id") or d.get("source") or ""),
+                    str(d.get("endpoint") or ""),
                 ),
+                min_bucket_size=4,
             )
-            w11_phys_buckets = [b for b in wp_by_run if len(b) >= 4]
             w11_rt_buckets = [
-                b for b in w11_phys_buckets if b[0].endpoint == "ms_quantity:retention_time"
+                b
+                for b in w11_phys_buckets
+                if b.first_column_value("endpoint") == "ms_quantity:retention_time"
             ]
             w11_im_buckets = [
-                b for b in w11_phys_buckets if b[0].endpoint == "ms_quantity:ion_mobility"
+                b
+                for b in w11_phys_buckets
+                if b.first_column_value("endpoint") == "ms_quantity:ion_mobility"
             ]
         except Exception as exc:  # noqa: BLE001
             print(f"[v6] Note: Wave 11 MS physics shard optional/unavailable ({exc})", flush=True)
@@ -2122,12 +2057,18 @@ def run_presto_v6(
             flush=True,
         )
 
-    elut_ii_short = [r for r in elut_ii if 11 <= len(r.peptide) <= 14]
-    elut_ii_long = [r for r in elut_ii if len(r.peptide) >= 15]
-    elut_ii_mono = [r for r in elut_ii if len(r.mhc) == 1]
-    elut_ii_mono_short = [r for r in elut_ii_mono if 11 <= len(r.peptide) <= 14]
-    elut_ii_mono_long = [r for r in elut_ii_mono if len(r.peptide) >= 15]
-    bulk_buckets = _group_buckets(bulk_rows, lambda r: str(r.context.enzyme or "none").lower())
+    e2_lens = elut_ii.column_numpy("peptide_len")
+    e2_nals = elut_ii.column_numpy("n_alleles")
+    elut_ii_short = elut_ii.filter_view((e2_lens >= 11) & (e2_lens <= 14))
+    elut_ii_long = elut_ii.filter_view(e2_lens >= 15)
+    elut_ii_mono = elut_ii.filter_view(e2_nals == 1)
+    elut_ii_mono_short = elut_ii.filter_view((e2_nals == 1) & (e2_lens >= 11) & (e2_lens <= 14))
+    elut_ii_mono_long = elut_ii.filter_view((e2_nals == 1) & (e2_lens >= 15))
+    bulk_buckets: list[Sequence[Observation]] = list(
+        bulk_rows.group_views_by_key(
+            lambda _i, d: str((d.get("context") or {}).get("enzyme") or "none").lower()
+        )
+    )
     crystal_rows: list[Observation] = []
     if use_crystal_registers:
         crys_rel = (
@@ -2241,9 +2182,18 @@ def run_presto_v6(
     )
 
     # Smart biologically grounded negatives (cosine-decayed ratios, zero train-pos conflict):
-    # 1. Causal cross-endpoint biophysical negatives (IC50>=20k nM or HL<=5min -> elut=0, tc=0)
+    # 1. Causal cross-endpoint biophysical negatives (extracted directly from Arrow, 0 Obj bloat!)
+    _elut_pos_pairs = elut_i.extract_positive_pair_keys(
+        frozenset(("elution_observation",))
+    ) | elut_ii.extract_positive_pair_keys(frozenset(("elution_observation",)))
+    _tc_pos_pairs = tcell_i.extract_positive_pair_keys(
+        frozenset(("tcell_response", "tcr_response", "tcr_binding"))
+    ) | tcell_ii.extract_positive_pair_keys(
+        frozenset(("tcell_response", "tcr_response", "tcr_binding"))
+    )
     causal_neg_gen = CausalCrossEndpointNegativeGenerator(
-        train_rows=elut_i + elut_ii + tcell_i + tcell_ii,
+        positive_elution_pairs=_elut_pos_pairs,
+        positive_tcell_pairs=_tc_pos_pairs,
         config=CausalNegativeConfig(
             enable_quant_nonbinder=True,
             quant_min_nm=20000.0,
@@ -2325,7 +2275,8 @@ def run_presto_v6(
                 weight_decay=1e-2,
                 q0_lr_mult=1.5,
                 scalar_lr_mult=4.0,
-            )
+            ),
+            fused=torch.cuda.is_available(),
         )
     else:
         model_cfg = PrestoV6Config(
@@ -2517,19 +2468,17 @@ def run_presto_v6(
         f"wave11={bool(use_wave11_shards)} stage1b_mhc_w={float(stage1b_mhc_weight):.3f}",
         flush=True,
     )
-    # Build unique 4-domain MHC catalog for pre-training structural priors or optional Stage 1B
+    # Build unique 4-domain MHC catalog in O(1) directly from Arrow shard metadata!
     mhc_catalog: list[MHCInput] = []
     if (progressive_curriculum and float(stage1b_mhc_weight) > 0.0) or (
         is_v8 and bool(init_structural_priors) and start_step == 0
     ):
         seen_m_cat: dict[tuple[str, str], MHCInput] = {}
-        for pool_src in (aff_quant_i, aff_quant_ii, elut_i[:20_000], elut_ii[:20_000]):
-            for r_m in pool_src:
-                if r_m.mhc:
-                    m0 = r_m.mhc[0]
-                    k0 = (m0.groove1, m0.groove2)
-                    if k0 not in seen_m_cat:
-                        seen_m_cat[k0] = m0
+        for pool_src in (bind_i, bind_ii, elut_i, elut_ii):
+            for m0 in pool_src.unique_mhc_catalog():
+                k0 = (m0.groove1, m0.groove2)
+                if k0 not in seen_m_cat:
+                    seen_m_cat[k0] = m0
         mhc_catalog = list(seen_m_cat.values())
     if (
         is_v8
@@ -2546,46 +2495,23 @@ def run_presto_v6(
             flush=True,
         )
 
-    # Separate population T-cell rows vs paired-TCR rows for Stage 4 vs Stage 5
-    tc_i_pop_buckets = (
-        _group_buckets(
-            [r for r in tcell_i if not r.tcr_a and not r.tcr_b],
-            lambda r: (
-                r.tcell_track.family if r.tcell_track is not None else "soluble_factor_release"
-            ),
-        )
-        or tc_i_buckets
-    )
-    tc_ii_pop_buckets = (
-        _group_buckets(
-            [r for r in tcell_ii if not r.tcr_a and not r.tcr_b],
-            lambda r: (
-                r.tcell_track.family if r.tcell_track is not None else "soluble_factor_release"
-            ),
-        )
-        or tc_ii_buckets
-    )
-    tc_paired_rows = [r for r in (tcell_i + tcell_ii) if r.tcr_a or r.tcr_b]
-
-    def _sample_wave11_runs(n_runs: int = 2, max_per_run: int = 16) -> list[Observation]:
+    def _sample_wave11_runs(
+        n_runs: int = 2, max_per_run: int = 16, sample_rng: random.Random = rng
+    ) -> list[Observation]:
         if not w11_run_buckets:
             return []
-        chosen = rng.sample(w11_run_buckets, min(n_runs, len(w11_run_buckets)))
+        chosen = sample_rng.sample(w11_run_buckets, min(n_runs, len(w11_run_buckets)))
         out_r: list[Observation] = []
-        for rb in chosen:
+        for rb, obs_r, lod_r in chosen:
             if len(rb) <= max_per_run:
                 out_r.extend(rb)
+            elif len(obs_r) > 0 and len(lod_r) > 0:
+                n_lod = min(len(lod_r), max(2, max_per_run // 4))
+                n_obs = min(len(obs_r), max_per_run - n_lod)
+                out_r.extend(sample_rng.sample(obs_r, n_obs))
+                out_r.extend(sample_rng.sample(lod_r, n_lod))
             else:
-                # Preserve both observed and below-LoD rows inside the same run
-                obs_r = [x for x in rb if x.qualifier == "="]
-                lod_r = [x for x in rb if x.qualifier != "="]
-                if obs_r and lod_r:
-                    n_lod = min(len(lod_r), max(2, max_per_run // 4))
-                    n_obs = min(len(obs_r), max_per_run - n_lod)
-                    out_r.extend(rng.sample(obs_r, n_obs))
-                    out_r.extend(rng.sample(lod_r, n_lod))
-                else:
-                    out_r.extend(rng.sample(rb, max_per_run))
+                out_r.extend(sample_rng.sample(rb, max_per_run))
         return out_r
 
     width_scale = (256.0 / float(max(128, model_cfg.d_model))) ** 1.5
@@ -2624,7 +2550,9 @@ def run_presto_v6(
         parsed_stage_fracs_list[3],
         parsed_stage_fracs_list[4],
     )
-    for step in range(start_step + 1, steps + 1):
+
+    def _build_cpu_step(step: int) -> dict[str, Any]:
+        """Pure-CPU step assembly executed on the background prefetch worker."""
         stg = (
             resolve_v8_progressive_stage(
                 step,
@@ -2648,41 +2576,10 @@ def run_presto_v6(
                 "elution_stage_start": 1,
             }
         )
-        if stg["stage_id"] != last_stage_id and progressive_curriculum:
-            prev_stg_id = last_stage_id
-            last_stage_id = int(stg["stage_id"])
-            if stage_anchor is not None and prev_stg_id == 2 and last_stage_id == 3 and is_v8:
-                n_anc = stage_anchor.snapshot(model)
-                print(
-                    f"[v6] Snapshotted Stage-2 Q0 anchor ({n_anc} tensors, w={stage_anchor_weight})",  # noqa: E501
-                    flush=True,
-                )
-            print(
-                f"[v6] >>> Progressive Stage {stg['stage_id']}: {stg['stage_name']} "
-                f"(step={step}/{steps}, q14_lr_scale={stg['q14_lr_scale']}, "
-                f"ms_lr_scale={stg.get('ms_dedicated_lr_scale', stg['q14_lr_scale'])}, "
-                f"q0={stg['enable_q0']}, elut={stg['enable_elution']}, "
-                f"tc={stg['enable_tcell']}, tcr={stg['enable_tcr']})",
-                flush=True,
-            )
-
-        if step <= warmup_steps:
-            cur_lr = lr * float(step) / float(max(1, warmup_steps))
-        else:
-            prog = float(step - warmup_steps) / float(max(1, steps - warmup_steps))
-            cur_lr = lr * (0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog)))
-        for pg in opt.param_groups:
-            gtag = pg.get("group_tag")
-            if gtag == "q14_anchor":
-                tag_scale = float(stg["q14_lr_scale"])
-            elif gtag == "ms_dedicated":
-                tag_scale = float(stg.get("ms_dedicated_lr_scale", stg["q14_lr_scale"]))
-            else:
-                tag_scale = 1.0
-            pg["lr"] = cur_lr * float(pg.get("lr_mult", 1.0)) * tag_scale
-
         elut_step = max(1, step - int(stg["elution_stage_start"]) + 1)
         elut_total = max(1, steps - int(stg["elution_stage_start"]) + 1)
+        hard_groups: list[tuple[str, list[Observation]]] = []
+        eff_k_hard = 0
 
         if progressive_curriculum and not stg["enable_q0"]:
             # Stage 1 (MHC-free identifiability pre-anchor: Q1 cleavage/TAP + Q4 MS1 + bulk)
@@ -2700,7 +2597,7 @@ def run_presto_v6(
                     raw_batch.extend(rng.sample(pb, min(16, len(pb))))
             as_groups = []
             batch = list(raw_batch)
-            apc_batch = []
+            apc_batch: list[Observation] = []
             focal_g = 0.0
         elif progressive_curriculum and not stg["enable_elution"]:
             # Stage 2 (Q0 Binding & Stability warmup + gentle Stage 1 replay, zero elution/TC!)
@@ -2919,17 +2816,6 @@ def run_presto_v6(
                 hard_groups = otf.sample_hard_candidates(
                     raw_batch, rng, step=elut_step, total_steps=elut_total
                 )
-                if hard_groups:
-                    hard_decoys, _ = otf.select_hard_decoys(
-                        model,
-                        hard_groups,
-                        amp_bfloat16=can_bf16,
-                        amp_float16=use_fp16_cuda,
-                        chunk_size=micro_cap,
-                        k_hard_override=eff_k_hard,
-                    )
-                    batch.extend(hard_decoys)
-
             apc_batch = (
                 _sample_stratified(apc_buckets, max(1, int(apc_batch_size))) if apc_buckets else []
             )
@@ -2945,10 +2831,79 @@ def run_presto_v6(
             if (use_wave11_shards and w11_diadda_train and float(stg["dia_dda_weight"]) > 0.0)
             else []
         )
+        return {
+            "stg": stg,
+            "batch": batch,
+            "as_groups": as_groups,
+            "hard_groups": hard_groups,
+            "eff_k_hard": int(eff_k_hard),
+            "apc_batch": apc_batch,
+            "focal_g": float(focal_g),
+            "mhc_pre_batch": mhc_pre_batch,
+            "dia_dda_batch": dia_dda_batch,
+            "rng_state": rng.getstate(),
+        }
+
+    def _run_gpu_step(step: int, payload: dict[str, Any], wait_ms: float) -> None:
+        nonlocal last_stage_id, micro_cap
+        stg = payload["stg"]
+        batch = payload["batch"]
+        as_groups = payload["as_groups"]
+        hard_groups = payload["hard_groups"]
+        eff_k_hard = int(payload["eff_k_hard"])
+        apc_batch = payload["apc_batch"]
+        focal_g = float(payload["focal_g"])
+        mhc_pre_batch = payload["mhc_pre_batch"]
+        dia_dda_batch = payload["dia_dda_batch"]
+        step_rng_state = payload["rng_state"]
+
+        if stg["stage_id"] != last_stage_id and progressive_curriculum:
+            prev_stg_id = last_stage_id
+            last_stage_id = int(stg["stage_id"])
+            if stage_anchor is not None and prev_stg_id == 2 and last_stage_id == 3 and is_v8:
+                n_anc = stage_anchor.snapshot(model)
+                print(
+                    f"[v6] Snapshotted Stage-2 Q0 anchor ({n_anc} tensors, w={stage_anchor_weight})",  # noqa: E501
+                    flush=True,
+                )
+            print(
+                f"[v6] >>> Progressive Stage {stg['stage_id']}: {stg['stage_name']} "
+                f"(step={step}/{steps}, q14_lr_scale={stg['q14_lr_scale']}, "
+                f"ms_lr_scale={stg.get('ms_dedicated_lr_scale', stg['q14_lr_scale'])}, "
+                f"q0={stg['enable_q0']}, elut={stg['enable_elution']}, "
+                f"tc={stg['enable_tcell']}, tcr={stg['enable_tcr']})",
+                flush=True,
+            )
+
+        if step <= warmup_steps:
+            cur_lr = lr * float(step) / float(max(1, warmup_steps))
+        else:
+            prog = float(step - warmup_steps) / float(max(1, steps - warmup_steps))
+            cur_lr = lr * (0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog)))
+        for pg in opt.param_groups:
+            gtag = pg.get("group_tag")
+            if gtag == "q14_anchor":
+                tag_scale = float(stg["q14_lr_scale"])
+            elif gtag == "ms_dedicated":
+                tag_scale = float(stg.get("ms_dedicated_lr_scale", stg["q14_lr_scale"]))
+            else:
+                tag_scale = 1.0
+            pg["lr"] = cur_lr * float(pg.get("lr_mult", 1.0)) * tag_scale
+
         eff_cswap_w = float(coreceptor_swap_weight) if stg["enable_tcell"] else 0.0
         eff_tcr_w = float(tcr_infonce_weight) if stg["enable_tcr"] else 0.0
 
         t_s = time.monotonic()
+        if eff_k_hard > 0 and hard_groups:
+            hard_decoys, _ = otf.select_hard_decoys(
+                model,
+                hard_groups,
+                amp_bfloat16=can_bf16,
+                amp_float16=use_fp16_cuda,
+                chunk_size=micro_cap,
+                k_hard_override=eff_k_hard,
+            )
+            batch.extend(hard_decoys)
         if torch.cuda.is_available():
             torch.cuda.reset_peak_memory_stats()
         metrics: dict[str, float] = {}
@@ -3055,6 +3010,7 @@ def run_presto_v6(
                 "stage": stg["stage_name"],
                 "lr": round(cur_lr, 7),
                 "s_per_step": round(dt_s, 2),
+                "prefetch_wait_ms": round(wait_ms, 1),
                 "batch_rows": len(batch),
                 "micro_cap": int(micro_cap),
                 "vram_gb": round(vram_pk, 2),
@@ -3076,7 +3032,8 @@ def run_presto_v6(
                     f"asII={metrics.get('loss_allele_swap_II', 0.0):.3f} "
                     f"fw(e/a/s/t)={fw.get('elution', 0):.2f}/{fw.get('affinity', 0):.2f}/"
                     f"{fw.get('stability', 0):.2f}/{fw.get('tcell', 0):.2f} "
-                    f"s/step={dt_s:.2f} rows={len(batch)} vram={vram_pk:.1f}GB",
+                    f"s/step={dt_s:.2f} wait={wait_ms:.0f}ms "
+                    f"rows={len(batch)} vram={vram_pk:.1f}GB",
                     flush=True,
                 )
 
@@ -3351,6 +3308,8 @@ def run_presto_v6(
             with val_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(v_rec) + "\n")
             ckpt_p = out_dir / "last.pt"
+            ckpt_rng = random.Random()
+            ckpt_rng.setstate(step_rng_state)
             save_v6_checkpoint(
                 ckpt_p,
                 step=step,
@@ -3361,11 +3320,15 @@ def run_presto_v6(
                 model=model,
                 optimizer=opt,
                 famo=famo,
-                rng=rng,
+                rng=ckpt_rng,
                 val_history=val_hist,
                 ema=ema,
             )
             _sync([telem_path, val_path, ckpt_p])
+
+    with StepPrefetcher(range(start_step + 1, steps + 1), _build_cpu_step, maxsize=2) as prefetcher:
+        for step, payload, wait_ms in prefetcher:
+            _run_gpu_step(step, payload, wait_ms)
 
     summary = {
         "run_id": run_id,

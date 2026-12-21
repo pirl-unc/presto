@@ -80,11 +80,17 @@ class CausalCrossEndpointNegativeGenerator:
         config: CausalNegativeConfig | None = None,
         excluded_il_keys: set[str] | frozenset[str] | None = None,
         default_tcell_track: TCellTrack | None = None,
+        positive_elution_pairs: Iterable[tuple[str, str, str, str]] | None = None,
+        positive_tcell_pairs: Iterable[tuple[str, str, str, str]] | None = None,
     ) -> None:
         self.config = config or CausalNegativeConfig()
         self.default_tcell_track = default_tcell_track
-        self.positive_elution_pairs: set[tuple[str, str, str, str]] = set()
-        self.positive_tcell_pairs: set[tuple[str, str, str, str]] = set()
+        self.positive_elution_pairs: set[tuple[str, str, str, str]] = (
+            set(positive_elution_pairs) if positive_elution_pairs is not None else set()
+        )
+        self.positive_tcell_pairs: set[tuple[str, str, str, str]] = (
+            set(positive_tcell_pairs) if positive_tcell_pairs is not None else set()
+        )
         self.excluded_il_keys: frozenset[str] = (
             frozenset(excluded_il_keys) if excluded_il_keys is not None else frozenset()
         )
