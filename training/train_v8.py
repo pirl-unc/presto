@@ -2210,6 +2210,7 @@ def train_step_v8(
     core_align_weight: float = 0.0,
     pres_residual_l2_weight: float = 0.0,
     tcell_mod_l2_weight: float = 0.0,
+    aff_offset_l2_weight: float = 0.0,
     enzyme_contrast_weight: float = 0.0,
     nested_sister_pairs: Sequence[tuple[Observation, Observation]] = (),
     nested_consistency_weight: float = 0.0,
@@ -2396,6 +2397,22 @@ def train_step_v8(
         tc_l2_v = float(tc_l2.detach().item())
         agg["loss_tcell_mod_l2"] = tc_l2_v
         agg["loss_total"] = agg.get("loss_total", 0.0) + float(tcell_mod_l2_weight) * tc_l2_v
+
+    if float(aff_offset_l2_weight) > 0.0:
+        # Gentle L2 regularization on binding assay-offset MLPs (prevents sparse fluorescence or
+        # cellular assay heads from saturating to +/-2.0 log10 bounds and leaking across grooves).
+        aff_reg_params: list[torch.Tensor] = []
+        for attr_name in ("aff_assay_offset", "aff_assay_offset_open", "aff_assay_pep_offset"):
+            mod_a = getattr(model, attr_name, None)
+            if isinstance(mod_a, torch.nn.Module):
+                aff_reg_params.extend(p for p in mod_a.parameters() if p.requires_grad)
+        if aff_reg_params:
+            with amp_ctx:
+                aff_l2 = torch.stack([p.float().pow(2).mean() for p in aff_reg_params]).mean()
+            _backward(float(aff_offset_l2_weight) * aff_l2)
+            aff_l2_v = float(aff_l2.detach().item())
+            agg["loss_aff_offset_l2"] = aff_l2_v
+            agg["loss_total"] = agg.get("loss_total", 0.0) + float(aff_offset_l2_weight) * aff_l2_v
 
     if famo_balancer is not None:
         fl = {fam: agg[f"loss_{fam}"] for fam in famo_balancer.families if f"loss_{fam}" in agg}

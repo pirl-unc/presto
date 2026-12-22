@@ -2091,6 +2091,10 @@ class PrestoV8Config:
     groove_topology_dropout_p: float = 0.0
     charge_dropout_p: float = 0.25
     pres_wt_delta_bound: float = 0.0
+    topology_split_presentation: bool = False
+    pres_wt_delta_bound_open: float = 0.0
+    topology_gated_aff_offset: bool = False
+    aff_fluor_open_bound: float = 0.5
     binding_mod_bound: float = 0.5
     species_vocab: tuple[str, ...] = (
         "Homo sapiens",
@@ -3575,6 +3579,16 @@ class PrestoV8(nn.Module):
         self.pres_kd_slope_raw = nn.Parameter(torch.tensor(1.313))  # softplus -> ~1.5
         self.pres_kd_center = nn.Parameter(torch.tensor(2.70))  # ~500 nM
         self.pres_proc_scale_raw = nn.Parameter(torch.tensor(-0.55))  # softplus -> ~0.45
+        if self.config.topology_split_presentation:
+            # Separate open-groove (Class II) biophysical presentation scalars driven purely by
+            # sequence-derived groove opening probability (zero class labels!).
+            self.pres_kd_slope_open_raw: nn.Parameter | None = nn.Parameter(torch.tensor(1.313))
+            self.pres_kd_center_open: nn.Parameter | None = nn.Parameter(torch.tensor(2.70))
+            self.pres_proc_scale_open_raw: nn.Parameter | None = nn.Parameter(torch.tensor(-0.55))
+        else:
+            self.pres_kd_slope_open_raw = None
+            self.pres_kd_center_open = None
+            self.pres_proc_scale_open_raw = None
         self.pres_interact = InteractionNode((d, d, d), d, mode=imode, dropout=self.config.dropout)
         self.pres_ctx_mod = ZeroAtWTContextModulator(d, self.config.d_ctx)
 
@@ -3660,6 +3674,21 @@ class PrestoV8(nn.Module):
                     p_out,
                 )
             self.aff_assay_offset: nn.ModuleDict | None = nn.ModuleDict(aff_mhc_heads)
+            if self.config.topology_gated_aff_offset:
+                aff_mhc_open_heads: dict[str, nn.Module] = {}
+                for hk in AFFINITY_ASSAY_OFFSET_BOUNDS:
+                    mo_out = nn.Linear(64, 2)
+                    nn.init.zeros_(mo_out.weight)
+                    nn.init.zeros_(mo_out.bias)
+                    aff_mhc_open_heads[hk] = nn.Sequential(
+                        nn.LayerNorm(d),
+                        nn.Linear(d, 64),
+                        nn.GELU(),
+                        mo_out,
+                    )
+                self.aff_assay_offset_open: nn.ModuleDict | None = nn.ModuleDict(aff_mhc_open_heads)
+            else:
+                self.aff_assay_offset_open = None
             self.aff_assay_pep_offset: nn.ModuleDict | None = nn.ModuleDict(aff_pep_heads)
             self.stab_head_emb: nn.ParameterDict | None = nn.ParameterDict(
                 {hk: nn.Parameter(torch.zeros(d)) for hk in STABILITY_HALF_LIFE_HEADS}
@@ -3669,6 +3698,7 @@ class PrestoV8(nn.Module):
             )
         else:
             self.aff_assay_offset = None
+            self.aff_assay_offset_open = None
             self.aff_assay_pep_offset = None
             self.stab_head_emb = None
             self.stab_head_bias = None
@@ -4291,12 +4321,20 @@ class PrestoV8(nn.Module):
                 p_raw_ids=p_raw_ids_s_t if g_aa_ids_s is not None else None,
                 g_aa_ids=g_aa_ids_s,
             )
-            return {
+            sl_geom = sl_out["geom"]
+            out_sl: dict[str, Any] = {
                 "z_bind": sl_out["z_bind"],
                 "beta": beta_p,
                 "pos_w": sl_out["pos_w"],
-                "geom": sl_out["geom"],
+                "geom": sl_geom,
             }
+            if "open_n_u" in sl_geom and "open_c_u" in sl_geom:
+                out_sl["pair_open_prob"] = (
+                    (0.5 * (sl_geom["open_n_u"] + sl_geom["open_c_u"]))
+                    .index_select(0, pair_al_t)
+                    .to(dtype=dt)
+                )
+            return out_sl
 
         elif self.q0_arch == "joint_transformer":
             assert (
@@ -4422,12 +4460,20 @@ class PrestoV8(nn.Module):
                 p_raw_ids=p_raw_ids_t if g_aa_ids_g is not None else None,
                 g_aa_ids=g_aa_ids_g,
             )
-            return {
+            ga_geom = ga_out["geom"]
+            out_ga: dict[str, Any] = {
                 "z_bind": ga_out["z_bind"],
                 "beta": beta_p,
                 "pos_w": ga_out["pos_w"],
-                "geom": ga_out["geom"],
+                "geom": ga_geom,
             }
+            if "open_n_u" in ga_geom and "open_c_u" in ga_geom:
+                out_ga["pair_open_prob"] = (
+                    (0.5 * (ga_geom["open_n_u"] + ga_geom["open_c_u"]))
+                    .index_select(0, pair_al_t)
+                    .to(dtype=dt)
+                )
+            return out_ga
 
         assert (
             self.pos_energy_head is not None
@@ -4905,9 +4951,32 @@ class PrestoV8(nn.Module):
 
             # Biophysical joint probability gating: non-binders cannot hijack top-0.1% tail!
             c_kd = kd_u_mu.index_select(0, cand_pair_t)
-            kd_slope = F.softplus(self.pres_kd_slope_raw).to(dtype=dt)
-            kd_center = self.pres_kd_center.to(dtype=dt)
-            proc_scale = F.softplus(self.pres_proc_scale_raw).to(dtype=dt)
+            pair_op = q0_out.get("pair_open_prob")
+            c_open = (
+                pair_op.detach().index_select(0, cand_pair_t).to(dtype=dt)
+                if isinstance(pair_op, torch.Tensor)
+                else None
+            )
+            if (
+                self.config.topology_split_presentation
+                and c_open is not None
+                and self.pres_kd_slope_open_raw is not None
+                and self.pres_kd_center_open is not None
+                and self.pres_proc_scale_open_raw is not None
+            ):
+                kd_slope = (1.0 - c_open) * F.softplus(self.pres_kd_slope_raw).to(
+                    dtype=dt
+                ) + c_open * F.softplus(self.pres_kd_slope_open_raw).to(dtype=dt)
+                kd_center = (1.0 - c_open) * self.pres_kd_center.to(
+                    dtype=dt
+                ) + c_open * self.pres_kd_center_open.to(dtype=dt)
+                proc_scale = (1.0 - c_open) * F.softplus(self.pres_proc_scale_raw).to(
+                    dtype=dt
+                ) + c_open * F.softplus(self.pres_proc_scale_open_raw).to(dtype=dt)
+            else:
+                kd_slope = F.softplus(self.pres_kd_slope_raw).to(dtype=dt)
+                kd_center = self.pres_kd_center.to(dtype=dt)
+                proc_scale = F.softplus(self.pres_proc_scale_raw).to(dtype=dt)
             c_q1 = q1_canon_mu.index_select(0, cand_row_t)
             # Unsaturated Boltzmann binding log-odds: full live elution gradient (-kd_slope)
             # across strong binders (1..500 nM) AND steep rejection of non-binders (>5,000 nM)!
@@ -4920,11 +4989,15 @@ class PrestoV8(nn.Module):
             c_delta_wt_raw, _ = self.readout(z_pres_base, e_pres_exp)
             c_delta_all_raw, c_pres_lv = self.readout(z_pres_c, e_pres_exp)
             wt_bound = float(self.config.pres_wt_delta_bound)
-            c_delta_wt = (
-                wt_bound * torch.tanh(c_delta_wt_raw / wt_bound)
-                if wt_bound > 0.0
-                else c_delta_wt_raw
-            )
+            wt_bound_open = float(self.config.pres_wt_delta_bound_open)
+            if wt_bound_open > 0.0 and c_open is not None:
+                wb_closed = wt_bound if wt_bound > 0.0 else 2.0
+                wb_eff = ((1.0 - c_open) * wb_closed + c_open * wt_bound_open).clamp_min(1e-3)
+                c_delta_wt = wb_eff * torch.tanh(c_delta_wt_raw / wb_eff)
+            elif wt_bound > 0.0:
+                c_delta_wt = wt_bound * torch.tanh(c_delta_wt_raw / wt_bound)
+            else:
+                c_delta_wt = c_delta_wt_raw
             # Exogenous delivery bypasses endogenous APC loading residual (exact 0 flank leak)
             c_delta_wt = c_endog * c_delta_wt
             # Perturbation delta is EXACT 0.0 at WT (z_pres_c == z_pres_base), full KO range
@@ -5220,12 +5293,19 @@ class PrestoV8(nn.Module):
                 dtype=torch.long,
                 device=dev,
             )
+            pair_op_bs = q0_out.get("pair_open_prob")
+            op_bs = (
+                pair_op_bs.detach().index_select(0, pi_t)
+                if isinstance(pair_op_bs, torch.Tensor)
+                else None
+            )
             bs_mu, bs_lv = self._predict_binding_or_stability_batch(
                 [rows[r_i].endpoint for r_i in g_bind_stab],
                 q0_out["z_bind"].index_select(0, pi_t),
                 z_mhc_u.index_select(0, mi_t),
                 assay_methods=[rows[r_i].assay_method for r_i in g_bind_stab],
                 contexts=[rows[r_i].context for r_i in g_bind_stab],
+                open_prob=op_bs,
             )
             idx_chunks.append(g_bind_stab)
             mu_chunks.append(bs_mu)
@@ -5485,6 +5565,7 @@ class PrestoV8(nn.Module):
         assay_method: Any = None,
         context: Any = None,
         override_head: str | None = None,
+        open_prob: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Predict calibrated ``(mu, log_var)`` for any equilibrium binding or stability assay.
 
@@ -5511,13 +5592,34 @@ class PrestoV8(nn.Module):
             mu_v, lv_v = self.readout(z_b, e_t, e_cont, mod_bound=0.5, prior_bias=b_t)
             if self.aff_assay_offset is not None and head in self.aff_assay_offset:
                 off_m = self.aff_assay_offset[head](z_m)
-                bound = float(AFFINITY_ASSAY_OFFSET_BOUNDS[head])
-                mu_shift = bound * torch.tanh(off_m[..., 0])
+                bound_c = float(AFFINITY_ASSAY_OFFSET_BOUNDS[head])
+                if (
+                    self.config.topology_gated_aff_offset
+                    and self.aff_assay_offset_open is not None
+                    and head in self.aff_assay_offset_open
+                    and open_prob is not None
+                ):
+                    off_o = self.aff_assay_offset_open[head](z_m)
+                    bound_o = (
+                        float(self.config.aff_fluor_open_bound)
+                        if head == "ic50_fluor_purified"
+                        else bound_c
+                    )
+                    op = open_prob.to(device=dev, dtype=dt)
+                    mu_shift = (1.0 - op) * (bound_c * torch.tanh(off_m[..., 0])) + op * (
+                        bound_o * torch.tanh(off_o[..., 0])
+                    )
+                    lv_off = (1.0 - op) * off_m[..., 1] + op * off_o[..., 1]
+                    pep_b = (1.0 - op) * 0.5 + op * (0.25 if head == "ic50_fluor_purified" else 0.5)
+                else:
+                    mu_shift = bound_c * torch.tanh(off_m[..., 0])
+                    lv_off = off_m[..., 1]
+                    pep_b = 0.5
                 if self.aff_assay_pep_offset is not None and head in self.aff_assay_pep_offset:
                     off_p = self.aff_assay_pep_offset[head](z_b).squeeze(-1)
-                    mu_shift = mu_shift + 0.5 * torch.tanh(off_p)
+                    mu_shift = mu_shift + pep_b * torch.tanh(off_p)
                 mu_v = mu_v + mu_shift
-                lv_v = 2.0 * torch.tanh((lv_v + off_m[..., 1]) / 2.0)
+                lv_v = 2.0 * torch.tanh((lv_v + lv_off) / 2.0)
             return mu_v, lv_v
 
         if self.config.distinct_binding_assay_heads and ep == "half_life":
@@ -5587,6 +5689,7 @@ class PrestoV8(nn.Module):
         *,
         assay_methods: Sequence[Any],
         contexts: Sequence[Any],
+        open_prob: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Vectorized batch equivalent of ``_predict_binding_or_stability`` (exact parity)."""
         k_n = len(endpoints)
@@ -5690,14 +5793,38 @@ class PrestoV8(nn.Module):
                 pos += m_cnt
                 if self.aff_assay_offset is not None and hd in self.aff_assay_offset:
                     gi = torch.tensor(grp, dtype=torch.long, device=dev)
-                    off_m = self.aff_assay_offset[hd](z_m.index_select(0, gi))
-                    bound = float(AFFINITY_ASSAY_OFFSET_BOUNDS[hd])
-                    mu_shift = bound * torch.tanh(off_m[..., 0])
+                    zm_g = z_m.index_select(0, gi)
+                    off_m = self.aff_assay_offset[hd](zm_g)
+                    bound_c = float(AFFINITY_ASSAY_OFFSET_BOUNDS[hd])
+                    if (
+                        self.config.topology_gated_aff_offset
+                        and self.aff_assay_offset_open is not None
+                        and hd in self.aff_assay_offset_open
+                        and open_prob is not None
+                    ):
+                        off_o = self.aff_assay_offset_open[hd](zm_g)
+                        bound_o = (
+                            float(self.config.aff_fluor_open_bound)
+                            if hd == "ic50_fluor_purified"
+                            else bound_c
+                        )
+                        op_g = open_prob.index_select(0, gi).to(device=dev, dtype=dt)
+                        mu_shift = (1.0 - op_g) * (bound_c * torch.tanh(off_m[..., 0])) + op_g * (
+                            bound_o * torch.tanh(off_o[..., 0])
+                        )
+                        lv_off = (1.0 - op_g) * off_m[..., 1] + op_g * off_o[..., 1]
+                        pep_b: float | torch.Tensor = (1.0 - op_g) * 0.5 + op_g * (
+                            0.25 if hd == "ic50_fluor_purified" else 0.5
+                        )
+                    else:
+                        mu_shift = bound_c * torch.tanh(off_m[..., 0])
+                        lv_off = off_m[..., 1]
+                        pep_b = 0.5
                     if self.aff_assay_pep_offset is not None and hd in self.aff_assay_pep_offset:
                         off_p = self.aff_assay_pep_offset[hd](z_b.index_select(0, gi)).squeeze(-1)
-                        mu_shift = mu_shift + 0.5 * torch.tanh(off_p)
+                        mu_shift = mu_shift + pep_b * torch.tanh(off_p)
                     sub_mu = sub_mu + mu_shift
-                    sub_lv = 2.0 * torch.tanh((sub_lv + off_m[..., 1]) / 2.0)
+                    sub_lv = 2.0 * torch.tanh((sub_lv + lv_off) / 2.0)
                 idx_parts.append(grp)
                 mu_parts.append(sub_mu)
                 lv_parts.append(sub_lv)
@@ -5966,6 +6093,8 @@ class PrestoV8(nn.Module):
             e_cont = self.output_types.embed_continuous(row.context, device=dev, dtype=dt)
 
             # Binding panel (canonical + assay-modulated endpoints + V8.6 physical assay heads)
+            pair_op_p = q0.get("pair_open_prob")
+            op_q0 = pair_op_p[pi_q0].detach() if isinstance(pair_op_p, torch.Tensor) else None
             binding_d: dict[str, tuple[torch.Tensor, torch.Tensor]] = {
                 "canonical_kd": (q0["log10_kd"][pi_q0], q0["log10_kd_logvar"][pi_q0]),
             }
@@ -5976,6 +6105,7 @@ class PrestoV8(nn.Module):
                     z_m_q0,
                     assay_method=row.assay_method,
                     context=row.context,
+                    open_prob=op_q0,
                 )
             if self.config.distinct_binding_assay_heads:
                 for head_b in (
@@ -5992,6 +6122,7 @@ class PrestoV8(nn.Module):
                         assay_method=row.assay_method,
                         context=row.context,
                         override_head=head_b,
+                        open_prob=op_q0,
                     )
             panel["binding"] = binding_d
 

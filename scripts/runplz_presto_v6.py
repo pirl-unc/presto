@@ -225,7 +225,7 @@ image = (
         "orjson",
         "pyarrow",
         "mhcgnomes>=3.103.4",
-        "mhcseqs>=2.49.0",
+        "mhcseqs>=2.63.0",
         "scipy",
         "scikit-learn",
         "psutil",
@@ -1358,6 +1358,11 @@ def run_presto_v6(
     balanced_wave11_phys: bool = False,
     groove_topology_dropout_p: float = 0.0,
     pres_wt_delta_bound: float = 0.0,
+    topology_split_presentation: bool = False,
+    pres_wt_delta_bound_open: float = 0.0,
+    topology_gated_aff_offset: bool = False,
+    aff_fluor_open_bound: float = 0.5,
+    aff_offset_l2_weight: float = 0.0,
     pres_residual_l2_weight: float = 0.0,
     tcell_mod_l2_weight: float = 0.0,
     boost_cls2_ba: bool = False,
@@ -1545,6 +1550,16 @@ def run_presto_v6(
         extra_id_cfg["topo_drop_p"] = float(groove_topology_dropout_p)
     if float(pres_wt_delta_bound) > 0.0:
         extra_id_cfg["pres_wt_bound"] = float(pres_wt_delta_bound)
+    if bool(topology_split_presentation):
+        extra_id_cfg["topo_split_pres"] = True
+    if float(pres_wt_delta_bound_open) > 0.0:
+        extra_id_cfg["pres_wt_bound_open"] = float(pres_wt_delta_bound_open)
+    if bool(topology_gated_aff_offset):
+        extra_id_cfg["topo_gated_aff_off"] = True
+        if abs(float(aff_fluor_open_bound) - 0.5) > 1e-6:
+            extra_id_cfg["aff_fl_open_b"] = float(aff_fluor_open_bound)
+    if float(aff_offset_l2_weight) > 0.0:
+        extra_id_cfg["aff_off_l2"] = float(aff_offset_l2_weight)
     if float(pres_residual_l2_weight) > 0.0:
         extra_id_cfg["pres_res_l2"] = float(pres_residual_l2_weight)
     if float(enzyme_contrast_weight) > 0.0:
@@ -2307,6 +2322,10 @@ def run_presto_v6(
             physical_mz_im=bool(physical_mz_im),
             groove_topology_dropout_p=float(groove_topology_dropout_p),
             pres_wt_delta_bound=float(pres_wt_delta_bound),
+            topology_split_presentation=bool(topology_split_presentation),
+            pres_wt_delta_bound_open=float(pres_wt_delta_bound_open),
+            topology_gated_aff_offset=bool(topology_gated_aff_offset),
+            aff_fluor_open_bound=float(aff_fluor_open_bound),
         )
         model = PrestoV8(model_cfg).to(device)
         opt = torch.optim.AdamW(
@@ -2991,6 +3010,7 @@ def run_presto_v6(
                         core_align_weight=float(core_align_weight),
                         pres_residual_l2_weight=float(pres_residual_l2_weight),
                         tcell_mod_l2_weight=float(tcell_mod_l2_weight),
+                        aff_offset_l2_weight=float(aff_offset_l2_weight),
                         enzyme_contrast_weight=float(enzyme_contrast_weight),
                         apc_contrast_rows=apc_batch,
                         apc_contrast_weight=0.30,
@@ -3493,6 +3513,11 @@ def main(
     balanced_wave11_phys: bool = False,
     groove_topology_dropout_p: float = 0.0,
     pres_wt_delta_bound: float = 0.0,
+    topology_split_presentation: bool = False,
+    pres_wt_delta_bound_open: float = 0.0,
+    topology_gated_aff_offset: bool = False,
+    aff_fluor_open_bound: float = 0.5,
+    aff_offset_l2_weight: float = 0.0,
     pres_residual_l2_weight: float = 0.0,
     tcell_mod_l2_weight: float = 0.0,
     boost_cls2_ba: bool = False,
@@ -3572,6 +3597,11 @@ def main(
         balanced_wave11_phys=balanced_wave11_phys,
         groove_topology_dropout_p=groove_topology_dropout_p,
         pres_wt_delta_bound=pres_wt_delta_bound,
+        topology_split_presentation=topology_split_presentation,
+        pres_wt_delta_bound_open=pres_wt_delta_bound_open,
+        topology_gated_aff_offset=topology_gated_aff_offset,
+        aff_fluor_open_bound=aff_fluor_open_bound,
+        aff_offset_l2_weight=aff_offset_l2_weight,
         pres_residual_l2_weight=pres_residual_l2_weight,
         tcell_mod_l2_weight=tcell_mod_l2_weight,
         boost_cls2_ba=boost_cls2_ba,
