@@ -1,5 +1,11 @@
 # Lessons
 
+## 2026-12-22
+
+- **Never bundle multiple untested changes into one ablation arm (`V9_C` lesson):** Combining `direct_pocket_bilinear=True` + `boost_cls2_ba=True` + `quant_pairwise_weight=0.45` in one arm masked attribution (`direct_pocket_bilinear` drove `+10.3 pp` `IC50 II` while `boost_cls2_ba` stole elution rows and dragged `HL74`/`1:99 II`). Strictly vary 1 factor per arm against a frozen anchor, screen cheaply at Tier 1 (`M` scale, `1,250–1,500` steps), and reserve Tier 2 (`L18M+`, `5,000` steps) for proven single-factor winners.
+- **Always wire `--auto-resume` on GCP Spot sweeps & profile post-curriculum bottlenecks:** 3 of 4 Spot A100 VMs (`V9_A`, `V9_B`, `V9_D`) were preempted mid-run without automatic restart, fragmenting the comparison; and Step 800+ `select_hard_decoys` doubled step time (`8.5s → 20s/step`) by running 16,384 decoys through the full Q4 MS Transformer + primary readouts in tiny chunks until fixed with `surface_only=True` + `torch.inference_mode()` (`93c0387e`).
+- **Serialize exact aligned groove slot tuples (`groove_grid_slots`) into checkpoints:** Never rely solely on mutable upstream `mhcseqs` tier names (`groove_core`/`groove_surface`) at load time — `mhcseqs` expanded tiers cleanly from `2.58` (46/97/193) → `2.61` (46/61/85/98/197) → `2.62/2.63` (46/72/87/100/201). Freezing `groove_grid_slots` inside `PrestoV8Config` preserves permanent shape compatibility while inheriting improved Gotoh alignments.
+
 ## 2026-12-20
 
 - **Never conflate IMGT G-DOMAIN slot numbers (`HALF2:57`, `HALF2:82`) with mature Class II `DRB1` residue numbers (`β57`, `β82`):** `mhcseqs` aligns `G-BETA` starting at `DRB1` mature position `5 = IMGT 1` and skips gaps `40–41`, so mature `DRB1 β57` = `IMGT HALF2:55` (already in `NetMHCIIpan-34` and `mhcseqs_union46`) and mature `DRB1 β82` = `IMGT HALF2:77` (already in `mhcseqs_union46`), while `IMGT HALF2:33/34/56/57/82` are actually mature `DRB1 β37/β38/β58/β59/β87`. Always verify mature-to-IMGT mapping directly against `mhcseqs.imgt._domain_reference_spec(...)` before making residue-level structural claims.

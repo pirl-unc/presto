@@ -41,6 +41,20 @@
 5. **Document Results**: Add review section to `tasks/todo.md`
 6. **Capture Lessons**: Update `tasks/lessons.md` after corrections
 
+## Experimental Design & Scientific Rigor
+
+Follow frontier ML research discipline for every model/training campaign (full guide in `experiments/EXPERIMENT_WORKFLOW.md`):
+
+1. **Forensics First**: Before launching a GPU sweep, run CPU per-allele / per-length / per-assay error forensics on the current best checkpoint so every new arm targets a verified failure mode.
+2. **Strict Single-Factor Ablations**: Freeze an anchor arm and vary **exactly one factor per arm**; never bundle multiple untested flags into one run (positive and negative effects cancel and obscure attribution). Synthesize only proven single-factor winners.
+3. **Two-Tier Compute Budgeting**:
+   - **Tier 1 (Fast Screen):** Screen single-factor ideas at compact scale (`M` ~`8–11M`, `1,000–1,500` steps, `~$5–$8/arm`) and kill clear losers early.
+   - **Tier 2 (Hero Scale):** Reserve full scale (`L18M+`, `5,000+` steps, `~$30–$40/run`) strictly for proven winners.
+4. **Anti-Noise Statistical Rigor**: Never select winners from a single noisy checkpoint on small strata. Report last-3-eval rolling median/EMA, save per-example validation prediction dumps (`.npz`/`.parquet`) for paired bootstrap 95% CIs, confirm final hero candidates across `2–3` seeds, and report `% SoTA` alongside pinned dated references.
+5. **Spot Auto-Resume & Zero Stray VMs**: Any Spot GPU sweep must sync checkpoints every eval interval, support idempotent `--auto-resume` from persistent storage, and enforce `--instance-termination-action=DELETE` + max-run-duration caps.
+6. **Automated Ledgers & Reports**: Generate campaign CSV/Parquet ledgers, matched-step/matched-dollar learning curves, and PDF/Markdown summaries directly from `val_trajectory.jsonl` / prediction dumps rather than manual chat transcription.
+7. **Generalization Hygiene**: Keep canonical `TEST` strictly sealed (`test_accessed = False`) during model search; hold out unseen studies/labs/species; forbid `run_id` tables, runtime provenance enrichment, and inference sidecars in standalone generalizing models.
+
 ## Experiment Registry
 
 When running any experiment, benchmark, sweep, ablation, training comparison, or runtime study:
