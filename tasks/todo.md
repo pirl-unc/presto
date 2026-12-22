@@ -1,3 +1,19 @@
+# 2026-12-22 Frontier Research Discipline, V9 vs B1 Error Forensics, Automated PDF Report & Spot `--auto-resume`
+
+- [x] **Step 1 — Encode 3-Tier Compute Budgeting (`Fast` → `Detailed` → `Hero`):** Updated `AGENTS.md` and `experiments/EXPERIMENT_WORKFLOW.md` with strict single-factor ablations, 3-tier budgets (`Fast` `$5–$8`, `Detailed` `$14–$22`, `Hero` `$30–$65`), forensics-first workflow, anti-noise bootstrap/rolling-3 statistics, and mandatory Spot `--auto-resume`.
+- [x] **Step 2 — Dump Per-Example `.npz` Predictions & Deep CPU Error Forensics (`scripts/run_v9_error_forensics.py`):** Dumped canonical `val_predictions.npz` archives for `V9_C` (Step 2,750), `A6` (Step 2,500), and `A8` (Step 1,750) under `mhcseqs==2.63.0` (`strict=True`), ran 4,000-resample paired bootstraps + 15-allele Class II IC50 + 8-allele Class II `1:99` Q0/Q1/`c_delta_wt` decomposition + T-cell per-family analysis → `experiments/reports/v9_forensics_2026-12-22.json`.
+- [x] **Step 3 — Automated 16-Arm Campaign Ledger & Visually Verified 4-Page PDF Report (`scripts/build_v9_campaign_report.py`):** Auto-parsed all 16 Wave 1–4 arms from `val_trajectory.jsonl` + `telemetry.jsonl` → `experiments/reports/v9_campaign_ledger.csv`, 4 vector PDF figures, and compiled `experiments/reports/presto_v9_campaign_report_2026-12-22.pdf` (all 4 pages visually inspected via `pdftoppm`).
+- [x] **Step 4 — Idempotent Spot `--auto-resume` + Silent `tcell_proto_emb` L2 Fix:** Added `resolve_auto_resume_checkpoint` and `auto_resume: bool = False` to `scripts/runplz_presto_v6.py`, fixed `tcell_mod` → `tcell_proto_emb` in `training/train_v8.py` (which caused `loss_tcell_mod_l2 = 0.0` and collapsed `CD8+ Multimer` to `0.5039`), and verified with `tests/test_spot_auto_resume_and_tcell_l2.py`.
+- [x] **Step 5 — Verification & Closeout:** `ruff format --check`, `ruff check`, `ty check --extra-search-path .. --error-on-warning`, and `pytest` (`70 passed`) all clean; updated `experiments/experiment_log.md` and removed temporary `/tmp/presto_forensics_ckpts`.
+
+### Review (Four Pinpointed Smoking Guns)
+1. **Fluorescence IC50 `+1.96 log10(nM)` offset saturation (`aff_assay_offset["ic50_fluor_purified"]`):** Crushed `HLA-DRB1*04:01` (`0.525 → 0.340`) and cost `2.1–2.9 pp` Class II IC50 SoTA (`V9_C` pure `q0_kd = 72.5%` vs `70.4%`, `A6` `71.3%` vs `68.4%`). Meanwhile `V9_C` already beats `B1` on both Val57 alleles (`DRB1*09:01` `+0.081`, `DRB3*01:01` `+0.088`).
+2. **Inverted Class II WT `c_delta_wt` residual (`Δ = -0.346` on `HLA-DQ2.2`, `-0.443` on `HLA-DPB1*11:01`, `-0.084` on `DRB3*02:02`):** Shared Class I/II `pres_kd_slope` (`0.942`) forced `c_delta_wt` to damp Class II positives, dropping `V9_C` `-5.8 pp` (`Phys 0.317 → Pres 0.292`, crashing `HLA-DQ2.2` `0.200 → 0.000`) while `B1`'s processing/loading boosted `+15.4 pp` (`0.367 → 0.433`).
+3. **Silent `tcell_mod_l2` attribute typo (`tcell_mod` vs `tcell_proto_emb`):** Left `tcell_proto_emb` unregularized (`in_vivo_exposure` norm `0.703`, `apc_context__none_multimer` `0.388`), collapsing `CD8+ Multimer` to `0.5039` vs `B1`'s `0.5998`. Now fixed & tested.
+4. **Bundling tax (`boost_cls2_ba=True` + `allele_swap=0.12`):** Shrank elution/stability batch capacity, pulling `HL74` (`117.7% → 98.5%`) and `IC50 I` (`104.9% → 101.9%`).
+
+---
+
 # 2026-12-21 Presto V9 Unified Synthesis & 4-Arm Controlled Variant Sweep (`mhcseqs==2.61.0`)
 
 Spec: [2026-12-21_v9-unified-synthesis-design.md](../experiments/agents/claude/plans/2026-12-21_v9-unified-synthesis-design.md)
@@ -7,7 +23,13 @@ Spec: [2026-12-21_v9-unified-synthesis-design.md](../experiments/agents/claude/p
 - [x] **Step 3 — Eliminate Remaining `train_v8.py` CUDA Sync Stalls:** Vectorize `stage_grad_norms` (`_foreach_norm` + 1 bulk `.cpu()`) and batch `_compute_v8_chunk` scalar metrics into 1 bulk D2H transfer (removing ~250 `.item()` CUDA syncs/step).
 - [x] **Step 4 — Implement Open-Decision V9 Upgrades & `PrestoV9Unified` API:** Add `direct_pocket_bilinear` (`9 × G` unblurred AA×IMGT-slot contact energy) in `models/presto_v8.py`, `tcell_mod_l2_weight` + `boost_cls2_ba` in `training/train_v8.py` / `scripts/runplz_presto_v6.py`, and honest 23-endpoint `Sample/Question/Measurement/Answer` wrapper in `inference/v9_unified.py`.
 - [x] **Step 5 — Tests, Parity, Lint & Type Check:** Verified `104/104` pytest passing across `test_v9_synthesis_and_mhcseqs261.py`, `test_arrow_pool_and_v8_vectorization.py`, `test_presto_v8.py`, `test_groove.py`, `test_imgt_pocket_slots_165.py`, and `test_v51_wave8a_unified_groove_geometry.py`; `ruff format --check` & `ruff check` clean on all 7 files; `ty check --error-on-warning` clean across `models/presto_v8.py`, `training/train_v8.py`, and `inference/v9_unified.py` (caught and fixed `Exposure` cytokine conversion & `mhcseqs 2.61` dynamic fallback).
-- [ ] **Step 6 — Register & Launch 4-Arm Controlled V9 Sweep on GCP Spot A100s:** Launch `V9_A_surface98_L18M` (`18.87M`), `V9_B_core61_L18M` (`18.79M`), `V9_C_surface98_L18M_direct_bilinear` (`19.17M`), and `V9_D_surface98_L18M_dense_scan` (`23.78M`) on GCP Spot A100-40GB VMs (`mhcseqs==2.61.0`, `3,500 × 512`, `lr=3.5e-4`, high-occupancy engine, `test_accessed=False`) and confirm live SM% / `s/step` / `wait=0ms`.
+- [x] **Step 6 — Register & Launch 4-Arm Controlled V9 Sweep on GCP Spot A100s:** Registered `experiments/2026-12-21_1815_antigravity_v9-unified-synthesis-bakeoff/` (`f3221998`), launched `V9_A_surface98_L18M` (`18.87M`, `presto-v9-synth-a`), `V9_B_core61_L18M` (`18.79M`, `presto-v9-synth-b`), `V9_C_surface98_L18M_direct_bilinear` (`19.17M`, `presto-v9-synth-c`), and `V9_D_surface98_L18M_dense_scan` (`23.78M`, `presto-v9-synth-d`) on GCP Spot A100-40GB VMs (`mhcseqs==2.61.0`, `3,500 × 512`, `lr=3.5e-4`, high-occupancy engine, `test_accessed=False`), and verified live training across all 4 VMs.
+
+### Review (V9 Unified Synthesis Launch Telemetry)
+- **Live A100 Telemetry Across All 4 VMs:**
+  - Startup (`Loaded pools`, full Hitlist v13): **`85.9s – 90.8s`** (vs `1,430s` before — **`16.6×` faster**).
+  - Host RAM: **`7.3 – 7.6 GiB` used / `74–75 GiB` free** out of `83 GiB` (vs `66–72 GiB` used before — **`~10×` lower**).
+  - Step time & occupancy: `V9_D` (`23.78M`, dense scan + direct bilinear) hit **`4.99 s/step`**, **`wait=0ms`**, `micro_cap=1856`, `30.0 GB VRAM`; `V9_C` (`19.17M`) hitting **`100%` SM / `100%` mem** bursts; `V9_A` hitting **`96%` SM** bursts. All 4 arms verified `mhcseqs==2.61.0`, `orjson==3.13.0`, `blosum+entropy+geom_ridge` structural priors applied cleanly with zero sidecars.
 
 ---
 

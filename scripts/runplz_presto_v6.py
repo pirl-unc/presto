@@ -1230,6 +1230,41 @@ def restore_v6_checkpoint(
     return int(ckpt.get("step", 0)), list(ckpt.get("val_history") or []), ckpt.get("run_id")
 
 
+def resolve_auto_resume_checkpoint(
+    *,
+    out_dir: Path,
+    vol_out_prefix: str,
+    fetch_fn: Any | None = None,
+    resume_from: str = "",
+    auto_resume: bool = False,
+) -> tuple[str, Path | None, bool]:
+    """Resolve an idempotent Spot auto-resume checkpoint without discarding prior progress.
+
+    Returns ``(effective_resume_from, local_ckpt_path, did_auto_resume)``:
+      1. Explicit ``resume_from`` always takes precedence (``did_auto_resume=False``).
+      2. If ``auto_resume`` is False, returns ``("", None, False)``.
+      3. Checks local ``out_dir / "last.pt"`` first (same-disk restart).
+      4. Otherwise attempts ``fetch_fn(f"{vol_out_prefix}/last.pt")`` (Modal Volume recovery
+         after Spot preemption onto a fresh VM); falls back cleanly to a fresh start if absent.
+    """
+    if resume_from:
+        return resume_from, None, False
+    if not auto_resume:
+        return "", None, False
+    local_last = out_dir / "last.pt"
+    if local_last.is_file() and local_last.stat().st_size > 0:
+        return str(local_last), local_last, True
+    if fetch_fn is not None and vol_out_prefix:
+        remote_rel = f"{vol_out_prefix}/last.pt"
+        try:
+            pulled = fetch_fn(remote_rel)
+            if isinstance(pulled, Path) and pulled.is_file() and pulled.stat().st_size > 0:
+                return str(pulled), pulled, True
+        except Exception:
+            pass
+    return "", None, False
+
+
 def _detect_backend() -> str:
     if Path("/volume").is_dir() and os.environ.get("MODAL_TASK_ID"):
         return "modal"
@@ -1276,6 +1311,7 @@ def run_presto_v6(
     local_data_dir: str = "",
     sync_volume: bool = True,
     resume_from: str = "",
+    auto_resume: bool = False,
     warm_start_from: str = "",
     use_thymic_tolerance: bool = False,
     arch_variant: str = "v5_biophys_fixed",
@@ -2419,17 +2455,43 @@ def run_presto_v6(
 
     start_step = 0
     val_hist: list[dict[str, Any]] = []
-    if resume_from:
+    eff_resume_from, _, did_auto_resume = resolve_auto_resume_checkpoint(
+        out_dir=out_dir,
+        vol_out_prefix=vol_out_prefix,
+        fetch_fn=lambda rel: _fetch(rel, force_refresh=True),
+        resume_from=resume_from,
+        auto_resume=bool(auto_resume),
+    )
+    if did_auto_resume:
+        telem_local = out_dir / "telemetry.jsonl"
+        if not telem_local.is_file():
+            try:
+                pulled_telem = _fetch(f"{vol_out_prefix}/telemetry.jsonl", force_refresh=True)
+                if pulled_telem.is_file() and pulled_telem.stat().st_size > 0:
+                    telem_local.write_bytes(pulled_telem.read_bytes())
+            except Exception:
+                pass
+        print(
+            f"[v6] auto_resume: found existing checkpoint {eff_resume_from} for run_id={run_id}",
+            flush=True,
+        )
+    elif bool(auto_resume) and not resume_from:
+        print(
+            f"[v6] auto_resume: no checkpoint at {vol_out_prefix}/last.pt; starting fresh.",
+            flush=True,
+        )
+
+    if eff_resume_from:
         ckpt_file = (
-            Path(resume_from)
-            if Path(resume_from).is_file()
-            else _fetch(resume_from, force_refresh=True)
+            Path(eff_resume_from)
+            if Path(eff_resume_from).is_file()
+            else _fetch(eff_resume_from, force_refresh=True)
         )
         start_step, val_hist, prev_rid = restore_v6_checkpoint(
             ckpt_file, model=model, optimizer=opt, famo=famo, rng=rng, device=device, ema=ema
         )
         print(
-            f"[v6] Full continuation resume from {resume_from} (prev_run_id={prev_rid}) "
+            f"[v6] Full continuation resume from {eff_resume_from} (prev_run_id={prev_rid}) "
             f"at step={start_step} (restored {len(val_hist)} val checkpoints)",
             flush=True,
         )
@@ -2489,7 +2551,7 @@ def run_presto_v6(
         is_v8
         and bool(init_structural_priors)
         and start_step == 0
-        and not resume_from
+        and not eff_resume_from
         and not warm_start_from
     ):
         init_rec = initialize_v8_structural_priors(model, mhc_catalog)
@@ -3354,6 +3416,7 @@ def run_presto_v6(
         "lr": lr,
         "seed": seed,
         "micro_cap": micro_cap,
+        "auto_resumed_from_step": start_step if did_auto_resume else 0,
         "elapsed_sec": round(time.monotonic() - t_train, 1),
         "final_val": val_hist[-1] if val_hist else None,
         "val_history": val_hist,
@@ -3383,6 +3446,7 @@ def main(
     local_data_dir: str = "",
     sync_volume: bool = True,
     resume_from: str = "",
+    auto_resume: bool = False,
     warm_start_from: str = "",
     use_thymic_tolerance: bool = False,
     arch_variant: str = "v5_biophys_fixed",
@@ -3461,6 +3525,7 @@ def main(
         local_data_dir=local_data_dir,
         sync_volume=sync_volume,
         resume_from=resume_from,
+        auto_resume=auto_resume,
         warm_start_from=warm_start_from,
         use_thymic_tolerance=use_thymic_tolerance,
         arch_variant=arch_variant,

@@ -47,9 +47,10 @@ Follow frontier ML research discipline for every model/training campaign (full g
 
 1. **Forensics First**: Before launching a GPU sweep, run CPU per-allele / per-length / per-assay error forensics on the current best checkpoint so every new arm targets a verified failure mode.
 2. **Strict Single-Factor Ablations**: Freeze an anchor arm and vary **exactly one factor per arm**; never bundle multiple untested flags into one run (positive and negative effects cancel and obscure attribution). Synthesize only proven single-factor winners.
-3. **Two-Tier Compute Budgeting**:
-   - **Tier 1 (Fast Screen):** Screen single-factor ideas at compact scale (`M` ~`8–11M`, `1,000–1,500` steps, `~$5–$8/arm`) and kill clear losers early.
-   - **Tier 2 (Hero Scale):** Reserve full scale (`L18M+`, `5,000+` steps, `~$30–$40/run`) strictly for proven winners.
+3. **Three-Tier Compute Budgeting (`Fast` → `Detailed` → `Hero`)**:
+   - **Tier 1 — Fast Screen:** Screen single-factor ideas at compact scale (`M` ~`8–11M`, `1,000–1,500` steps, `~2–3h`, `~$5–$8/arm`) and kill clear losers early.
+   - **Tier 2 — Detailed Validation:** Validate Tier-1 winners, late-stage convergence crossovers (e.g. post-1,500 interference/annealing), and synthesis interactions at mid-scale (`M`/`L18M`, `2,500–3,500` steps, `~6–9h`, `~$14–$22/arm`) with full `1:999` + per-example `.npz` dumps and paired bootstrap 95% CIs.
+   - **Tier 3 — Hero Candidate:** Reserve full-scale release-candidate training (`L18M–30M+`, `5,000–10,000` steps, `~$30–$65/run`, `2–3` seeds) strictly for proven Tier-2 winners.
 4. **Anti-Noise Statistical Rigor**: Never select winners from a single noisy checkpoint on small strata. Report last-3-eval rolling median/EMA, save per-example validation prediction dumps (`.npz`/`.parquet`) for paired bootstrap 95% CIs, confirm final hero candidates across `2–3` seeds, and report `% SoTA` alongside pinned dated references.
 5. **Spot Auto-Resume & Zero Stray VMs**: Any Spot GPU sweep must sync checkpoints every eval interval, support idempotent `--auto-resume` from persistent storage, and enforce `--instance-termination-action=DELETE` + max-run-duration caps.
 6. **Automated Ledgers & Reports**: Generate campaign CSV/Parquet ledgers, matched-step/matched-dollar learning curves, and PDF/Markdown summaries directly from `val_trajectory.jsonl` / prediction dumps rather than manual chat transcription.

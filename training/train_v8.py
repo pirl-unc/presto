@@ -2386,9 +2386,10 @@ def train_step_v8(
         # assay-method shortcutting and boosts generalization across CD8+/CD4+ tracks).
         ot = model.output_types
         tc_reg_params: list[torch.Tensor] = [ot.exogenous_emb]
-        tc_mod = getattr(ot, "tcell_mod", None)
-        if isinstance(tc_mod, torch.nn.Module):
-            tc_reg_params.extend(p for p in tc_mod.parameters() if p.requires_grad)
+        for attr_name in ("tcell_proto_emb", "tcell_mod"):
+            tc_mod = getattr(ot, attr_name, None)
+            if isinstance(tc_mod, torch.nn.Module):
+                tc_reg_params.extend(p for p in tc_mod.parameters() if p.requires_grad)
         with amp_ctx:
             tc_l2 = torch.stack([p.float().pow(2).mean() for p in tc_reg_params]).mean()
         _backward(float(tcell_mod_l2_weight) * tc_l2)

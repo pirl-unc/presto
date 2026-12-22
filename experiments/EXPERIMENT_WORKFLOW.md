@@ -158,9 +158,10 @@ Every experimental cycle must follow a disciplined hypothesis-driven loop rather
 - Never bundle multiple untested changes (e.g., a new head + a batch-quota shift + a loss-weight change) into one arm: positive and negative effects mask each other and waste compute.
 - Combine multiple changes into a **synthesis arm** only *after* each constituent factor has demonstrated a clean single-factor win (or explicitly run a factorial / leave-one-out check).
 
-### 3. Two-Tier Compute Budgeting (`Screen` → `Hero`)
-- **Tier 1 — Fast Proxy Screen:** Use compact capacity (`M` scale, `~8–11M` params) and short matched budgets (`1,000–1,500` steps, `~2–3h`, `~$5–$8/arm` on Spot A100) to screen single-factor hypotheses head-to-head on identical data/seed. Aggressively kill clear losers at Step `1,000` (record why in the experiment README and delete the VM).
-- **Tier 2 — Hero Scaling Runs:** Reserve full-scale compute (`L18M+`, `5,000+` steps, `~$30–$40/run`) strictly for the single proven synthesis (or at most one final head-to-head architectural choice between two Tier-1 winners). Never burn hero-scale compute screening untested flags.
+### 3. Three-Tier Compute Budgeting (`Fast` → `Detailed` → `Hero`)
+- **Tier 1 — Fast Screen:** Use compact capacity (`M` scale, `~8–11M` params) and short matched budgets (`1,000–1,500` steps, `~2–3h`, `~$5–$8/arm` on Spot A100) to screen single-factor hypotheses head-to-head on identical data/seed. Aggressively kill clear losers at Step `1,000` (record why in the experiment README and delete the VM).
+- **Tier 2 — Detailed Validation:** Promote Tier-1 winners to mid-budget confirmation (`M` or `L18M`, `2,500–3,500` steps, `~6–9h`, `~$14–$22/arm`) to catch late-stage crossovers (e.g. larger groove representations overtaking compact ones after Step 1,000, or late-stage T-cell/stability interference), evaluate full `1:999` PPV, dump per-example validation predictions (`.npz`), and verify pairwise deltas via paired bootstrap 95% CIs.
+- **Tier 3 — Hero Candidate:** Reserve full-model release-candidate compute (`L18M–30M+`, `5,000–10,000` steps, `~$30–$65/run`, `2–3` seeds) strictly for the proven Tier-2 winner (or at most one final head-to-head architectural choice). Never burn Hero compute screening unvalidated flags.
 
 ### 4. Statistical Rigor & Anti-Noise Selection
 - Never declare a winner from a single noisy checkpoint snapshot on small validation strata (e.g., Class II `1:99` has `120` positives, where 1 peptide = `0.83%` and single checkpoints swing `±3–5 pp`).
