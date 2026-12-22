@@ -1373,6 +1373,17 @@ def run_presto_v6(
     monoallelic_cls2_warmup_frac: float = 0.0,
     tcr_paired_batch_size: int = 16,
     init_structural_priors: bool = False,
+    stratified_primary_sampling: bool = False,
+    primary_stratify_power: float = 0.5,
+    elut_i_mono_frac: float = 0.35,
+    optimizer_type: str = "adamw",
+    adam_beta2: float = 0.999,
+    bilinear_lr_mult: float | None = None,
+    bilinear_weight_decay: float = 0.0,
+    muon_momentum: float = 0.95,
+    muon_lr_mult: float = 1.0,
+    lr_schedule: str = "cosine",
+    wsd_decay_frac: float = 0.25,
     unified_corpus_dir: str = "",
     corpus_vol_dir: str = "",
     wave11_vol_dir: str = "",
@@ -1387,7 +1398,12 @@ def run_presto_v6(
         ArrowObservationPool,
         ArrowPoolView,
         ConcatPoolView,
+        SqrtStratifiedSampler,
         StepPrefetcher,
+        build_binding_diversity_samplers,
+        build_elut_i_diversity_samplers,
+        build_elut_ii_diversity_samplers,
+        sample_class2_curriculum_stratified,
     )
     from presto.data.curate_tcell_context import curate_tcell_observation
     from presto.data.ectodomain import ensure_4domain_mhc
@@ -1428,8 +1444,10 @@ def run_presto_v6(
         format_sota_summary_line,
     )
     from presto.training.train_v8 import (
+        CompositeMuonAdamW,
         StageAnchorRegularizer,
-        build_v8_param_groups,
+        build_v8_optimizer,
+        compute_v8_lr,
         resolve_v8_progressive_stage,
         train_step_v8,
     )
@@ -1572,6 +1590,28 @@ def run_presto_v6(
         extra_id_cfg["mono_cls2_wf"] = float(monoallelic_cls2_warmup_frac)
     if bool(init_structural_priors):
         extra_id_cfg["init_struct_priors"] = True
+    if bool(stratified_primary_sampling):
+        extra_id_cfg["strat_primary"] = True
+        if abs(float(primary_stratify_power) - 0.5) > 1e-6:
+            extra_id_cfg["strat_pow"] = float(primary_stratify_power)
+        if abs(float(elut_i_mono_frac) - 0.35) > 1e-6:
+            extra_id_cfg["e1_mono_f"] = float(elut_i_mono_frac)
+    if str(optimizer_type or "adamw").strip().lower() != "adamw":
+        extra_id_cfg["opt_type"] = str(optimizer_type).strip().lower()
+    if abs(float(adam_beta2) - 0.999) > 1e-6:
+        extra_id_cfg["beta2"] = float(adam_beta2)
+    if bilinear_lr_mult is not None:
+        extra_id_cfg["bilin_lr_m"] = float(bilinear_lr_mult)
+        if float(bilinear_weight_decay) > 0.0:
+            extra_id_cfg["bilin_wd"] = float(bilinear_weight_decay)
+    if abs(float(muon_momentum) - 0.95) > 1e-6:
+        extra_id_cfg["muon_mom"] = float(muon_momentum)
+    if abs(float(muon_lr_mult) - 1.0) > 1e-6:
+        extra_id_cfg["muon_lr_m"] = float(muon_lr_mult)
+    if str(lr_schedule or "cosine").strip().lower() != "cosine":
+        extra_id_cfg["lr_sched"] = str(lr_schedule).strip().lower()
+        if abs(float(wsd_decay_frac) - 0.25) > 1e-6:
+            extra_id_cfg["wsd_dec_f"] = float(wsd_decay_frac)
     shard_dirs = resolve_training_shard_dirs(
         unified_corpus_dir=unified_corpus_dir,
         corpus_vol_dir=corpus_vol_dir,
@@ -2166,6 +2206,34 @@ def run_presto_v6(
         flush=True,
     )
 
+    aff_qi_div: SqrtStratifiedSampler | None = None
+    aff_li_div: SqrtStratifiedSampler | None = None
+    aff_qii_div: SqrtStratifiedSampler | None = None
+    aff_lii_div: SqrtStratifiedSampler | None = None
+    elut_i_mono_div: SqrtStratifiedSampler | None = None
+    elut_i_multi_div: SqrtStratifiedSampler | None = None
+    elut_ii_div: dict[str, SqrtStratifiedSampler] | None = None
+    if bool(stratified_primary_sampling):
+        t_div = time.monotonic()
+        p_pow = float(primary_stratify_power)
+        aff_qi_div, aff_li_div = build_binding_diversity_samplers(
+            bind_i, quant_endpoints=_aff_q_eps, power=p_pow
+        )
+        aff_qii_div, aff_lii_div = build_binding_diversity_samplers(
+            bind_ii, quant_endpoints=_aff_q_eps, power=p_pow
+        )
+        elut_i_mono_div, elut_i_multi_div = build_elut_i_diversity_samplers(elut_i, power=p_pow)
+        elut_ii_div = build_elut_ii_diversity_samplers(elut_ii, power=p_pow)
+        print(
+            f"[v6] Built zero-RAM primary diversity samplers in {time.monotonic() - t_div:.1f}s "
+            f"(power={p_pow:.2f}, e1_mono={float(elut_i_mono_frac):.2f}): "
+            f"affQ_I={aff_qi_div.num_buckets}b affQual_I={aff_li_div.num_buckets}b "
+            f"affQ_II={aff_qii_div.num_buckets}b affQual_II={aff_lii_div.num_buckets}b "
+            f"elut_I={elut_i_mono_div.num_buckets}m/{elut_i_multi_div.num_buckets}p "
+            f"elut_II={elut_ii_div['mono_any'].num_buckets}m/{elut_ii_div['all_any'].num_buckets}all",
+            flush=True,
+        )
+
     xsp_cohort_meta: dict[str, dict[str, Any]] = {}
     for xr in xsp_val_rows:
         xp = xr.provenance or {}
@@ -2328,16 +2396,29 @@ def run_presto_v6(
             aff_fluor_open_bound=float(aff_fluor_open_bound),
         )
         model = PrestoV8(model_cfg).to(device)
-        opt = torch.optim.AdamW(
-            build_v8_param_groups(
-                model,
-                lr=lr,
-                weight_decay=1e-2,
-                q0_lr_mult=1.5,
-                scalar_lr_mult=4.0,
-            ),
-            fused=torch.cuda.is_available(),
+        opt = build_v8_optimizer(
+            model,
+            optimizer_type=str(optimizer_type),
+            lr=lr,
+            weight_decay=1e-2,
+            q0_lr_mult=1.5,
+            scalar_lr_mult=4.0,
+            adam_beta2=float(adam_beta2),
+            bilinear_lr_mult=bilinear_lr_mult,
+            bilinear_weight_decay=float(bilinear_weight_decay),
+            muon_momentum=float(muon_momentum),
+            muon_lr_mult=float(muon_lr_mult),
+            fused_adamw=torch.cuda.is_available(),
         )
+        if isinstance(opt, CompositeMuonAdamW):
+            s_opt = opt.summary()
+            print(
+                f"[v6] Optimizer=CompositeMuonAdamW (lr_sched={lr_schedule}, "
+                f"beta2={float(adam_beta2)}, muon_mom={float(muon_momentum)}, "
+                f"muon={s_opt['muon_tensors']}t/{s_opt['muon_params']:,}p, "
+                f"adamw={s_opt['adamw_tensors']}t/{s_opt['adamw_params']:,}p)",
+                flush=True,
+            )
     else:
         model_cfg = PrestoV6Config(
             d_model=arch_dims["d_model"],
@@ -2695,10 +2776,26 @@ def run_presto_v6(
             n_pr2 = max(1, int(round(batch_size * 0.06))) if q1_proc_train else 0
             n_bk2 = max(1, batch_size - n_aq1 - n_al1 - n_aq2 - n_al2 - n_st2 - n_pr2)
             raw_batch = (
-                rng.sample(aff_quant_i, min(n_aq1, len(aff_quant_i)))
-                + rng.sample(aff_qual_i, min(n_al1, len(aff_qual_i)))
-                + rng.sample(aff_quant_ii, min(n_aq2, len(aff_quant_ii)))
-                + rng.sample(aff_qual_ii, min(n_al2, len(aff_qual_ii)))
+                (
+                    aff_qi_div.sample(rng, min(n_aq1, len(aff_qi_div)))
+                    if aff_qi_div is not None and len(aff_qi_div) > 0
+                    else rng.sample(aff_quant_i, min(n_aq1, len(aff_quant_i)))
+                )
+                + (
+                    aff_li_div.sample(rng, min(n_al1, len(aff_li_div)))
+                    if aff_li_div is not None and len(aff_li_div) > 0
+                    else rng.sample(aff_qual_i, min(n_al1, len(aff_qual_i)))
+                )
+                + (
+                    aff_qii_div.sample(rng, min(n_aq2, len(aff_qii_div)))
+                    if aff_qii_div is not None and len(aff_qii_div) > 0
+                    else rng.sample(aff_quant_ii, min(n_aq2, len(aff_quant_ii)))
+                )
+                + (
+                    aff_lii_div.sample(rng, min(n_al2, len(aff_lii_div)))
+                    if aff_lii_div is not None and len(aff_lii_div) > 0
+                    else rng.sample(aff_qual_ii, min(n_al2, len(aff_qual_ii)))
+                )
                 + _sample_sqrt_stratified(stab_buckets, n_st2)
                 + (_sample_stratified(q1_buckets, n_pr2) if n_pr2 > 0 else [])
                 + rng.sample(bulk_rows, min(n_bk2, len(bulk_rows)))
@@ -2778,7 +2875,69 @@ def run_presto_v6(
                 and len(elut_ii_mono) >= max(32, n_e2_req)
                 and elut_step < int(float(monoallelic_cls2_warmup_frac) * elut_total)
             )
-            if use_mono_e2:
+            if elut_ii_div is not None:
+                if use_mono_e2:
+                    prog_m = float(elut_step) / float(
+                        max(1, int(float(monoallelic_cls2_warmup_frac) * elut_total))
+                    )
+                    mono_frac = 0.80 - 0.30 * prog_m  # 80% -> 50% mono-allelic over warmup
+                    n_mono = min(len(elut_ii_mono), max(1, int(round(n_e2_req * mono_frac))))
+                    n_rest = max(0, n_e2_req - n_mono)
+                    e2_mono_part = (
+                        sample_class2_curriculum_stratified(
+                            elut_ii_div["mono_short"],
+                            elut_ii_div["mono_long"],
+                            n_mono,
+                            rng,
+                            step=elut_step,
+                            warmup_steps=max(1, int(0.40 * elut_total)),
+                            start_short_frac=0.65,
+                        )
+                        if (
+                            use_class2_short_curriculum
+                            and len(elut_ii_div["mono_short"]) > 0
+                            and len(elut_ii_div["mono_long"]) > 0
+                        )
+                        else elut_ii_div["mono_any"].sample(rng, n_mono)
+                    )
+                    e2_rest_part = (
+                        sample_class2_curriculum_stratified(
+                            elut_ii_div["all_short"],
+                            elut_ii_div["all_long"],
+                            n_rest,
+                            rng,
+                            step=elut_step,
+                            warmup_steps=max(1, int(0.40 * elut_total)),
+                            start_short_frac=0.65,
+                        )
+                        if (
+                            n_rest > 0
+                            and use_class2_short_curriculum
+                            and len(elut_ii_div["all_short"]) > 0
+                            and len(elut_ii_div["all_long"]) > 0
+                        )
+                        else (elut_ii_div["all_any"].sample(rng, n_rest) if n_rest > 0 else [])
+                    )
+                    elut_ii_batch = e2_mono_part + e2_rest_part
+                else:
+                    elut_ii_batch = (
+                        sample_class2_curriculum_stratified(
+                            elut_ii_div["all_short"],
+                            elut_ii_div["all_long"],
+                            n_e2_req,
+                            rng,
+                            step=elut_step,
+                            warmup_steps=max(1, int(0.40 * elut_total)),
+                            start_short_frac=0.65,
+                        )
+                        if (
+                            use_class2_short_curriculum
+                            and len(elut_ii_div["all_short"]) > 0
+                            and len(elut_ii_div["all_long"]) > 0
+                        )
+                        else elut_ii_div["all_any"].sample(rng, n_e2_req)
+                    )
+            elif use_mono_e2:
                 prog_m = float(elut_step) / float(
                     max(1, int(float(monoallelic_cls2_warmup_frac) * elut_total))
                 )
@@ -2838,13 +2997,43 @@ def run_presto_v6(
                 if (float(enzyme_contrast_weight) > 0.0 and bulk_buckets)
                 else rng.sample(bulk_rows, min(n_bulk, len(bulk_rows)))
             )
+            if elut_i_mono_div is not None and elut_i_multi_div is not None:
+                n_e1_req = min(n_elut_i, len(elut_i))
+                if len(elut_i_mono_div) > 0 and len(elut_i_multi_div) > 0:
+                    n_e1_m = max(1, min(n_e1_req, int(round(n_e1_req * float(elut_i_mono_frac)))))
+                    n_e1_p = max(0, n_e1_req - n_e1_m)
+                    elut_i_batch = elut_i_mono_div.sample(rng, n_e1_m) + elut_i_multi_div.sample(
+                        rng, n_e1_p
+                    )
+                elif len(elut_i_mono_div) > 0:
+                    elut_i_batch = elut_i_mono_div.sample(rng, n_e1_req)
+                else:
+                    elut_i_batch = elut_i_multi_div.sample(rng, n_e1_req)
+            else:
+                elut_i_batch = rng.sample(elut_i, min(n_elut_i, len(elut_i)))
             raw_batch = (
-                rng.sample(elut_i, min(n_elut_i, len(elut_i)))
+                elut_i_batch
                 + elut_ii_batch
-                + rng.sample(aff_quant_i, min(n_aff_qi, len(aff_quant_i)))
-                + rng.sample(aff_qual_i, min(n_aff_li, len(aff_qual_i)))
-                + rng.sample(aff_quant_ii, min(n_aff_qii, len(aff_quant_ii)))
-                + rng.sample(aff_qual_ii, min(n_aff_lii, len(aff_qual_ii)))
+                + (
+                    aff_qi_div.sample(rng, min(n_aff_qi, len(aff_qi_div)))
+                    if aff_qi_div is not None and len(aff_qi_div) > 0
+                    else rng.sample(aff_quant_i, min(n_aff_qi, len(aff_quant_i)))
+                )
+                + (
+                    aff_li_div.sample(rng, min(n_aff_li, len(aff_li_div)))
+                    if aff_li_div is not None and len(aff_li_div) > 0
+                    else rng.sample(aff_qual_i, min(n_aff_li, len(aff_qual_i)))
+                )
+                + (
+                    aff_qii_div.sample(rng, min(n_aff_qii, len(aff_qii_div)))
+                    if aff_qii_div is not None and len(aff_qii_div) > 0
+                    else rng.sample(aff_quant_ii, min(n_aff_qii, len(aff_quant_ii)))
+                )
+                + (
+                    aff_lii_div.sample(rng, min(n_aff_lii, len(aff_lii_div)))
+                    if aff_lii_div is not None and len(aff_lii_div) > 0
+                    else rng.sample(aff_qual_ii, min(n_aff_lii, len(aff_qual_ii)))
+                )
                 + _sample_sqrt_stratified(stab_buckets, n_stab)
                 + (_sample_stratified(tc_i_src, n_tc_i) if n_tc_i > 0 else [])
                 + (_sample_stratified(tc_ii_src, n_tc_ii) if n_tc_ii > 0 else [])
@@ -2962,11 +3151,15 @@ def run_presto_v6(
                 flush=True,
             )
 
-        if step <= warmup_steps:
-            cur_lr = lr * float(step) / float(max(1, warmup_steps))
-        else:
-            prog = float(step - warmup_steps) / float(max(1, steps - warmup_steps))
-            cur_lr = lr * (0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog)))
+        cur_lr = compute_v8_lr(
+            step,
+            total_steps=steps,
+            lr=lr,
+            warmup_steps=warmup_steps,
+            lr_schedule=str(lr_schedule),
+            min_lr_ratio=0.05,
+            wsd_decay_frac=float(wsd_decay_frac),
+        )
         for pg in opt.param_groups:
             gtag = pg.get("group_tag")
             if gtag == "q14_anchor":

@@ -20,6 +20,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import replace
+from itertools import accumulate
 import json
 import math
 from pathlib import Path
@@ -770,3 +771,241 @@ class StepPrefetcher:
                 break
         if self._thread is not None:
             self._thread.join(timeout=5.0)
+
+
+def _row_mhc_bucket_key(d: dict[str, Any]) -> tuple[str, Any]:
+    """Compact deterministic MHC key (exact catalog id or groove prefix) for diversity buckets."""
+    mids = d.get("mhc_ids")
+    if mids:
+        if len(mids) == 1:
+            return ("m", int(mids[0]))
+        return ("p", tuple(sorted(int(x) for x in mids)))
+    mhcs = d.get("mhc") or ()
+    if not mhcs:
+        return ("none", 0)
+    if len(mhcs) == 1:
+        m0 = mhcs[0]
+        return ("m", (str(m0.get("groove1") or "")[:32], str(m0.get("groove2") or "")[:32]))
+    return (
+        "p",
+        tuple(
+            sorted(
+                (str(m.get("groove1") or "")[:16], str(m.get("groove2") or "")[:16]) for m in mhcs
+            )
+        ),
+    )
+
+
+class SqrtStratifiedSampler:
+    """Zero-RAM power-law (default sqrt, ``power=0.5``) stratified sampler over ``ArrowPoolView``s.
+
+    Precomputes cumulative weights once at startup so every step samples ``n_req`` diverse rows in
+    ``O(n_req log B)`` without duplicating any ``Observation`` objects.
+    """
+
+    def __init__(
+        self,
+        buckets: Sequence[Sequence[Observation]],
+        *,
+        power: float = 0.5,
+    ) -> None:
+        self._buckets: tuple[Sequence[Observation], ...] = tuple(b for b in buckets if len(b) > 0)
+        self._power = float(power)
+        self._total_rows = sum(len(b) for b in self._buckets)
+        weights = [float(len(b)) ** self._power for b in self._buckets]
+        self._cum_weights: list[float] = list(accumulate(weights))
+        self._bucket_ids: list[int] = list(range(len(self._buckets)))
+
+    def __len__(self) -> int:
+        return self._total_rows
+
+    @property
+    def num_buckets(self) -> int:
+        return len(self._buckets)
+
+    def sample(self, rng: random.Random, n_req: int) -> list[Observation]:
+        if not self._buckets or n_req <= 0:
+            return []
+        chosen_bi = rng.choices(self._bucket_ids, cum_weights=self._cum_weights, k=int(n_req))
+        counts: dict[int, int] = {}
+        for bi in chosen_bi:
+            counts[bi] = counts.get(bi, 0) + 1
+        out: list[Observation] = []
+        for bi, k in counts.items():
+            b = self._buckets[bi]
+            if k <= len(b):
+                out.extend(rng.sample(b, k))
+            else:
+                out.extend(rng.choices(b, k=k))
+        return out
+
+
+def build_binding_diversity_samplers(
+    bind_pool: ArrowObservationPool,
+    *,
+    quant_endpoints: frozenset[str],
+    power: float = 0.5,
+) -> tuple[SqrtStratifiedSampler, SqrtStratifiedSampler]:
+    """Single-pass zero-RAM diversity samplers for ``aff_quant`` and ``aff_qual``.
+
+    - ``aff_quant`` buckets by ``(mhc_key, endpoint, detector, is_exact)`` so every minibatch
+      balances alleles, non-human species, radioactivity vs fluorescence detectors, and exact vs
+      censored bounds.
+    - ``aff_qual`` buckets by ``(mhc_key, detector, is_pos)``.
+    """
+    eps = bind_pool.column_pylist("endpoint") if "endpoint" in bind_pool._columns else None
+    quals = bind_pool.column_pylist("qualifier") if "qualifier" in bind_pool._columns else None
+    vals = (
+        bind_pool.column_numpy("value", dtype=np.float64) if "value" in bind_pool._columns else None
+    )
+    quant_by_k: dict[Any, list[int]] = {}
+    qual_by_k: dict[Any, list[int]] = {}
+    for raw_i, raw_b in bind_pool._row_store.iter_bytes(bind_pool._indices):
+        ep = str(eps[raw_i]) if eps is not None else None
+        if ep is not None and ep not in quant_endpoints and ep != "qualitative_binding":
+            continue
+        d = _loads_json(raw_b)
+        if ep is None:
+            ep = str(d.get("endpoint") or "")
+        if ep not in quant_endpoints and ep != "qualitative_binding":
+            continue
+        mk = _row_mhc_bucket_key(d)
+        det = str((d.get("assay_method") or {}).get("detector") or "unknown").lower()
+        if ep in quant_endpoints:
+            q_str = str(quals[raw_i]) if quals is not None else str(d.get("qualifier") or "=")
+            is_exact = 1 if q_str == "=" else 0
+            quant_by_k.setdefault((mk, ep, det, is_exact), []).append(raw_i)
+        else:
+            v = float(vals[raw_i]) if vals is not None else float(d.get("value") or 0.0)
+            is_pos = 1 if (math.isfinite(v) and v >= 0.5) else 0
+            qual_by_k.setdefault((mk, det, is_pos), []).append(raw_i)
+    quant_views = [
+        ArrowPoolView(bind_pool, np.asarray(v, dtype=np.int32)) for v in quant_by_k.values()
+    ]
+    qual_views = [
+        ArrowPoolView(bind_pool, np.asarray(v, dtype=np.int32)) for v in qual_by_k.values()
+    ]
+    return (
+        SqrtStratifiedSampler(quant_views, power=power),
+        SqrtStratifiedSampler(qual_views, power=power),
+    )
+
+
+def build_elut_i_diversity_samplers(
+    elut_i_pool: ArrowObservationPool,
+    *,
+    power: float = 0.5,
+) -> tuple[SqrtStratifiedSampler, SqrtStratifiedSampler]:
+    """Single-pass zero-RAM ``(mono, multi)`` diversity samplers for Class I elution.
+
+    Separates monoallelic vs multi-allelic MS so combinatorial human 6-allele cell lines cannot
+    crowd out monoallelic alleles or non-human species, and stratifies each by
+    ``(mhc_key, len_bin)`` across ``<=8 / 9 / 10 / 11+`` peptide lengths.
+    """
+    lens = (
+        elut_i_pool.column_numpy("peptide_len", dtype=np.int32)
+        if "peptide_len" in elut_i_pool._columns
+        else None
+    )
+    mono_by_k: dict[Any, list[int]] = {}
+    multi_by_k: dict[Any, list[int]] = {}
+    for raw_i, raw_b in elut_i_pool._row_store.iter_bytes(elut_i_pool._indices):
+        d = _loads_json(raw_b)
+        mk = _row_mhc_bucket_key(d)
+        plen = int(lens[raw_i]) if lens is not None else len(str(d.get("peptide") or ""))
+        lbin = "8" if plen <= 8 else ("9" if plen == 9 else ("10" if plen == 10 else "11p"))
+        if mk[0] == "m":
+            mono_by_k.setdefault((mk, lbin), []).append(raw_i)
+        else:
+            multi_by_k.setdefault((mk, lbin), []).append(raw_i)
+    mono_views = [
+        ArrowPoolView(elut_i_pool, np.asarray(v, dtype=np.int32)) for v in mono_by_k.values()
+    ]
+    multi_views = [
+        ArrowPoolView(elut_i_pool, np.asarray(v, dtype=np.int32)) for v in multi_by_k.values()
+    ]
+    return (
+        SqrtStratifiedSampler(mono_views, power=power),
+        SqrtStratifiedSampler(multi_views, power=power),
+    )
+
+
+def build_elut_ii_diversity_samplers(
+    elut_ii_pool: ArrowObservationPool,
+    *,
+    power: float = 0.5,
+) -> dict[str, SqrtStratifiedSampler]:
+    """Single-pass zero-RAM diversity samplers for Class II elution preserving length/mono views.
+
+    Returns ``{"mono_short", "mono_long", "mono_any", "all_short", "all_long", "all_any"}`` keyed
+    by ``mhc_key`` so existing monoallelic warmup (80% -> 50%) and short-length (11-14mer vs
+    >=15mer) curricula remain exact while boosting rare DQ/DP/DRB3/4/5 and non-human alleles.
+    """
+    lens = (
+        elut_ii_pool.column_numpy("peptide_len", dtype=np.int32)
+        if "peptide_len" in elut_ii_pool._columns
+        else None
+    )
+    nals = (
+        elut_ii_pool.column_numpy("n_alleles", dtype=np.int32)
+        if "n_alleles" in elut_ii_pool._columns
+        else None
+    )
+    maps: dict[str, dict[Any, list[int]]] = {
+        "mono_short": {},
+        "mono_long": {},
+        "mono_any": {},
+        "all_short": {},
+        "all_long": {},
+        "all_any": {},
+    }
+    for raw_i, raw_b in elut_ii_pool._row_store.iter_bytes(elut_ii_pool._indices):
+        d = _loads_json(raw_b)
+        mk = _row_mhc_bucket_key(d)
+        plen = int(lens[raw_i]) if lens is not None else len(str(d.get("peptide") or ""))
+        is_mono = (int(nals[raw_i]) == 1) if nals is not None else (mk[0] == "m")
+        is_short = 11 <= plen <= 14
+        is_long = plen >= 15
+        maps["all_any"].setdefault(mk, []).append(raw_i)
+        if is_short:
+            maps["all_short"].setdefault(mk, []).append(raw_i)
+        elif is_long:
+            maps["all_long"].setdefault(mk, []).append(raw_i)
+        if is_mono:
+            maps["mono_any"].setdefault(mk, []).append(raw_i)
+            if is_short:
+                maps["mono_short"].setdefault(mk, []).append(raw_i)
+            elif is_long:
+                maps["mono_long"].setdefault(mk, []).append(raw_i)
+    return {
+        name: SqrtStratifiedSampler(
+            [ArrowPoolView(elut_ii_pool, np.asarray(v, dtype=np.int32)) for v in m.values()],
+            power=power,
+        )
+        for name, m in maps.items()
+    }
+
+
+def sample_class2_curriculum_stratified(
+    sampler_short: SqrtStratifiedSampler,
+    sampler_long: SqrtStratifiedSampler,
+    k: int,
+    rng: random.Random,
+    *,
+    step: int,
+    warmup_steps: int,
+    start_short_frac: float = 0.65,
+) -> list[Observation]:
+    """Stratified drop-in equivalent of ``sample_class2_curriculum`` matching length ratios."""
+    if len(sampler_short) == 0:
+        return sampler_long.sample(rng, k)
+    if len(sampler_long) == 0:
+        return sampler_short.sample(rng, k)
+    nat_frac = float(len(sampler_short)) / float(len(sampler_short) + len(sampler_long))
+    prog = min(1.0, float(max(0, step)) / float(max(1, warmup_steps)))
+    eff_frac = float(start_short_frac) * (1.0 - prog) + nat_frac * prog
+    n_short = max(0, min(k, int(round(k * eff_frac))))
+    n_long = k - n_short
+    out = sampler_short.sample(rng, n_short)
+    out.extend(sampler_long.sample(rng, n_long))
+    return out

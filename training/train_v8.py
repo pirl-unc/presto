@@ -31,6 +31,7 @@ atomic microbatch packing + unified 11-family FAMO.
 
 from __future__ import annotations
 
+from collections import OrderedDict, defaultdict
 from dataclasses import dataclass, replace
 import math
 from typing import Any, Sequence
@@ -2435,25 +2436,46 @@ def train_step_v8(
     return agg
 
 
-def build_v8_param_groups(
-    model: PrestoV8,
+def compute_v8_lr(
+    step: int,
     *,
-    lr: float = 3e-4,
-    weight_decay: float = 1e-2,
-    q0_lr_mult: float = 1.5,
-    scalar_lr_mult: float = 4.0,
-) -> list[dict[str, Any]]:
-    """Build clean AdamW parameter groups for PrestoV8 (zero WD on norms/biases/scalars/embs)."""
-    scalar_params: list[torch.nn.Parameter] = []
-    q0_decay: list[torch.nn.Parameter] = []
-    q0_nodecay: list[torch.nn.Parameter] = []
-    q14_decay: list[torch.nn.Parameter] = []
-    q14_nodecay: list[torch.nn.Parameter] = []
-    ms_ded_decay: list[torch.nn.Parameter] = []
-    ms_ded_nodecay: list[torch.nn.Parameter] = []
-    core_decay: list[torch.nn.Parameter] = []
-    core_nodecay: list[torch.nn.Parameter] = []
+    total_steps: int,
+    lr: float,
+    warmup_steps: int,
+    lr_schedule: str = "cosine",
+    min_lr_ratio: float = 0.05,
+    wsd_decay_frac: float = 0.25,
+) -> float:
+    """Compute scalar learning rate for ``cosine`` or ``wsd`` (Warmup-Stable-Decay) schedules."""
+    step_i = max(1, int(step))
+    tot_i = max(1, int(total_steps))
+    wu_i = max(1, int(warmup_steps))
+    min_r = max(0.0, min(1.0, float(min_lr_ratio)))
+    if step_i <= wu_i:
+        return float(lr) * float(step_i) / float(wu_i)
+    sched = str(lr_schedule or "cosine").strip().lower()
+    if sched == "cosine":
+        prog = min(1.0, max(0.0, float(step_i - wu_i) / float(max(1, tot_i - wu_i))))
+        return float(lr) * (min_r + (1.0 - min_r) * 0.5 * (1.0 + math.cos(math.pi * prog)))
+    if sched == "wsd":
+        decay_f = max(0.01, min(0.80, float(wsd_decay_frac)))
+        decay_steps = max(1, int(round(float(tot_i) * decay_f)))
+        decay_start = max(wu_i, tot_i - decay_steps)
+        if step_i <= decay_start:
+            return float(lr)
+        prog = min(1.0, max(0.0, float(step_i - decay_start) / float(max(1, tot_i - decay_start))))
+        return float(lr) * (min_r + (1.0 - min_r) * 0.5 * (1.0 + math.cos(math.pi * prog)))
+    raise ValueError(f"Unsupported lr_schedule={lr_schedule!r}; expected 'cosine' or 'wsd'")
 
+
+def _classify_v8_param(
+    model: PrestoV8,
+    name: str,
+    p: torch.nn.Parameter,
+    *,
+    decouple_bilinear: bool = False,
+) -> tuple[str, bool]:
+    """Return ``(bucket_tag, no_wd)`` for a trainable ``PrestoV8`` parameter."""
     q0_prefixes = (
         "q0_",
         "groove_",
@@ -2477,132 +2499,335 @@ def build_v8_param_groups(
         "dual_proc_gate.",
     ) + (() if bool(model.config.dedicated_ms_encoder) else ms_ded_prefixes)
     scalar_keys = (
-        "pres_kd_slope_raw",
+        "pres_kd_slope",
         "pres_kd_center",
-        "pres_proc_scale_raw",
+        "pres_proc_scale",
     )
+    if any(k in name for k in scalar_keys):
+        return ("scalar", True)
+    if decouple_bilinear and "direct_bilinear." in name:
+        return ("bilinear", True)
+    is_ms_axis = name.startswith(("output_types.ms_axis_emb.", "output_types.ms_axis_proj."))
+    no_wd = (not is_ms_axis) and (
+        p.ndim < 2
+        or name.endswith(".bias")
+        or "norm" in name.lower()
+        or "emb" in name.lower()
+        or name.startswith("output_types.")
+    )
+    if name.startswith(q0_prefixes):
+        return ("q0", no_wd)
+    if bool(model.config.dedicated_ms_encoder) and name.startswith(ms_ded_prefixes):
+        return ("ms_dedicated", no_wd)
+    if name.startswith(q14_prefixes):
+        return ("q14_anchor", no_wd)
+    return ("core", no_wd)
 
+
+def _is_muon_eligible(name: str, p: torch.nn.Parameter, bucket_tag: str, no_wd: bool) -> bool:
+    """True for 2D hidden linear/attention matrices suited to Newton-Schulz orthogonalization.
+
+    Excludes embeddings, norms, biases, 1D/3D+ tensors, bilinear lookup projections, output-type
+    tables, sparse binding assay-offset calibration MLPs, and narrow terminal heads
+    (``min(shape) < 8``, whose scalar outputs would be distorted by unit-norm orthogonalization).
+    """
+    if no_wd or bucket_tag in ("scalar", "bilinear"):
+        return False
+    if p.ndim != 2 or min(p.shape) < 8:
+        return False
+    low = name.lower()
+    if "emb" in low or "norm" in low or name.endswith(".bias"):
+        return False
+    if name.startswith(("output_types.", "aff_assay_offset", "aff_assay_pep_offset")):
+        return False
+    return True
+
+
+def build_v8_param_groups(
+    model: PrestoV8,
+    *,
+    lr: float = 3e-4,
+    weight_decay: float = 1e-2,
+    q0_lr_mult: float = 1.5,
+    scalar_lr_mult: float = 4.0,
+    bilinear_lr_mult: float | None = None,
+    bilinear_weight_decay: float = 0.0,
+) -> list[dict[str, Any]]:
+    """Build clean AdamW parameter groups for PrestoV8 (zero WD on norms/biases/scalars/embs)."""
+    decouple_bilin = bilinear_lr_mult is not None
+    buckets: dict[tuple[str, bool], list[torch.nn.Parameter]] = defaultdict(list)
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        if any(k in name for k in scalar_keys):
-            scalar_params.append(p)
-            continue
-        is_ms_axis = name.startswith(("output_types.ms_axis_emb.", "output_types.ms_axis_proj."))
-        no_wd = (not is_ms_axis) and (
-            p.ndim < 2
-            or name.endswith(".bias")
-            or "norm" in name.lower()
-            or "emb" in name.lower()
-            or name.startswith("output_types.")
-        )
-        if name.startswith(q0_prefixes):
-            (q0_nodecay if no_wd else q0_decay).append(p)
-        elif bool(model.config.dedicated_ms_encoder) and name.startswith(ms_ded_prefixes):
-            (ms_ded_nodecay if no_wd else ms_ded_decay).append(p)
-        elif name.startswith(q14_prefixes):
-            (q14_nodecay if no_wd else q14_decay).append(p)
-        else:
-            (core_nodecay if no_wd else core_decay).append(p)
+        btag, no_wd = _classify_v8_param(model, name, p, decouple_bilinear=decouple_bilin)
+        buckets[(btag, no_wd)].append(p)
 
+    lr_mult_map = {
+        "scalar": float(scalar_lr_mult),
+        "bilinear": float(bilinear_lr_mult) if bilinear_lr_mult is not None else float(q0_lr_mult),
+        "q0": float(q0_lr_mult),
+        "q14_anchor": 1.0,
+        "ms_dedicated": 1.0,
+        "core": 1.0,
+    }
+    order = (
+        ("scalar", True),
+        ("bilinear", True),
+        ("q0", False),
+        ("q0", True),
+        ("q14_anchor", False),
+        ("q14_anchor", True),
+        ("ms_dedicated", False),
+        ("ms_dedicated", True),
+        ("core", False),
+        ("core", True),
+    )
     groups: list[dict[str, Any]] = []
-    if scalar_params:
-        groups.append(
-            {
-                "params": scalar_params,
-                "lr": lr * scalar_lr_mult,
-                "lr_mult": float(scalar_lr_mult),
-                "group_tag": "scalar",
-                "weight_decay": 0.0,
-            }
+    for btag, no_wd in order:
+        params = buckets.get((btag, no_wd))
+        if not params:
+            continue
+        lm = lr_mult_map[btag]
+        wd = (
+            float(bilinear_weight_decay)
+            if btag == "bilinear"
+            else (0.0 if no_wd else float(weight_decay))
         )
-    if q0_decay:
         groups.append(
             {
-                "params": q0_decay,
-                "lr": lr * q0_lr_mult,
-                "lr_mult": float(q0_lr_mult),
-                "group_tag": "q0",
-                "weight_decay": weight_decay,
-            }
-        )
-    if q0_nodecay:
-        groups.append(
-            {
-                "params": q0_nodecay,
-                "lr": lr * q0_lr_mult,
-                "lr_mult": float(q0_lr_mult),
-                "group_tag": "q0",
-                "weight_decay": 0.0,
-            }
-        )
-    if q14_decay:
-        groups.append(
-            {
-                "params": q14_decay,
-                "lr": lr,
-                "lr_mult": 1.0,
-                "group_tag": "q14_anchor",
-                "weight_decay": weight_decay,
-            }
-        )
-    if q14_nodecay:
-        groups.append(
-            {
-                "params": q14_nodecay,
-                "lr": lr,
-                "lr_mult": 1.0,
-                "group_tag": "q14_anchor",
-                "weight_decay": 0.0,
-            }
-        )
-    if ms_ded_decay:
-        groups.append(
-            {
-                "params": ms_ded_decay,
-                "lr": lr,
-                "lr_mult": 1.0,
-                "group_tag": "ms_dedicated",
-                "weight_decay": weight_decay,
-            }
-        )
-    if ms_ded_nodecay:
-        groups.append(
-            {
-                "params": ms_ded_nodecay,
-                "lr": lr,
-                "lr_mult": 1.0,
-                "group_tag": "ms_dedicated",
-                "weight_decay": 0.0,
-            }
-        )
-    if core_decay:
-        groups.append(
-            {
-                "params": core_decay,
-                "lr": lr,
-                "lr_mult": 1.0,
-                "group_tag": "core",
-                "weight_decay": weight_decay,
-            }
-        )
-    if core_nodecay:
-        groups.append(
-            {
-                "params": core_nodecay,
-                "lr": lr,
-                "lr_mult": 1.0,
-                "group_tag": "core",
-                "weight_decay": 0.0,
+                "params": params,
+                "lr": float(lr) * lm,
+                "lr_mult": lm,
+                "group_tag": btag,
+                "weight_decay": wd,
             }
         )
     return groups
 
 
+def build_v8_muon_adamw_param_groups(
+    model: PrestoV8,
+    *,
+    lr: float = 3e-4,
+    weight_decay: float = 1e-2,
+    q0_lr_mult: float = 1.5,
+    scalar_lr_mult: float = 4.0,
+    bilinear_lr_mult: float = 2.5,
+    bilinear_weight_decay: float = 0.0,
+    muon_lr_mult: float = 1.0,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Partition ``PrestoV8`` trainable parameters into ``(muon_groups, adamw_groups)``."""
+    muon_buckets: dict[str, list[torch.nn.Parameter]] = defaultdict(list)
+    adam_buckets: dict[tuple[str, bool], list[torch.nn.Parameter]] = defaultdict(list)
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        btag, no_wd = _classify_v8_param(model, name, p, decouple_bilinear=True)
+        if _is_muon_eligible(name, p, btag, no_wd):
+            muon_buckets[btag].append(p)
+        else:
+            adam_buckets[(btag, no_wd)].append(p)
+
+    lr_mult_map = {
+        "scalar": float(scalar_lr_mult),
+        "bilinear": float(bilinear_lr_mult),
+        "q0": float(q0_lr_mult),
+        "q14_anchor": 1.0,
+        "ms_dedicated": 1.0,
+        "core": 1.0,
+    }
+    muon_groups: list[dict[str, Any]] = []
+    for btag in ("q0", "q14_anchor", "ms_dedicated", "core"):
+        params = muon_buckets.get(btag)
+        if not params:
+            continue
+        lm = lr_mult_map[btag] * float(muon_lr_mult)
+        muon_groups.append(
+            {
+                "params": params,
+                "lr": float(lr) * lm,
+                "lr_mult": lm,
+                "group_tag": btag,
+                "weight_decay": float(weight_decay),
+            }
+        )
+
+    adamw_groups: list[dict[str, Any]] = []
+    for btag, no_wd in (
+        ("scalar", True),
+        ("bilinear", True),
+        ("q0", False),
+        ("q0", True),
+        ("q14_anchor", False),
+        ("q14_anchor", True),
+        ("ms_dedicated", False),
+        ("ms_dedicated", True),
+        ("core", False),
+        ("core", True),
+    ):
+        params = adam_buckets.get((btag, no_wd))
+        if not params:
+            continue
+        lm = lr_mult_map[btag]
+        wd = (
+            float(bilinear_weight_decay)
+            if btag == "bilinear"
+            else (0.0 if no_wd else float(weight_decay))
+        )
+        adamw_groups.append(
+            {
+                "params": params,
+                "lr": float(lr) * lm,
+                "lr_mult": lm,
+                "group_tag": btag,
+                "weight_decay": wd,
+            }
+        )
+    return muon_groups, adamw_groups
+
+
+class CompositeMuonAdamW(torch.optim.Optimizer):
+    """Unified optimizer combining ``torch.optim.Muon`` (2D hidden matrices) and ``AdamW``.
+
+    Shares the exact underlying ``param_groups`` dict references so LR schedulers,
+    ``torch.amp.GradScaler``, ``zero_grad``, ``step``, and continuation ``state_dict`` /
+    ``load_state_dict`` work identically to a standard single PyTorch optimizer.
+    """
+
+    def __init__(
+        self,
+        muon: torch.optim.Optimizer,
+        adamw: torch.optim.Optimizer,
+    ) -> None:
+        self.muon = muon
+        self.adamw = adamw
+        self.defaults = {}
+        self.state = defaultdict(dict)
+        self.param_groups = [*muon.param_groups, *adamw.param_groups]
+        self._optimizer_step_pre_hooks = OrderedDict()
+        self._optimizer_step_post_hooks = OrderedDict()
+        self._optimizer_state_dict_pre_hooks = OrderedDict()
+        self._optimizer_state_dict_post_hooks = OrderedDict()
+        self._optimizer_load_state_dict_pre_hooks = OrderedDict()
+        self._optimizer_load_state_dict_post_hooks = OrderedDict()
+
+    def zero_grad(self, set_to_none: bool = True) -> None:
+        self.muon.zero_grad(set_to_none=set_to_none)
+        self.adamw.zero_grad(set_to_none=set_to_none)
+
+    @torch.no_grad()
+    def step(self, closure: Any = None) -> Any:
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+        self.muon.step()
+        self.adamw.step()
+        return loss
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "composite_type": "muon_adamw",
+            "muon": self.muon.state_dict(),
+            "adamw": self.adamw.state_dict(),
+        }
+
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        if state_dict.get("composite_type") != "muon_adamw":
+            raise ValueError(
+                f"Expected composite_type='muon_adamw', got {state_dict.get('composite_type')!r}"
+            )
+        self.muon.load_state_dict(state_dict["muon"])
+        self.adamw.load_state_dict(state_dict["adamw"])
+
+    def summary(self) -> dict[str, int]:
+        muon_t = sum(len(g["params"]) for g in self.muon.param_groups)
+        muon_p = sum(p.numel() for g in self.muon.param_groups for p in g["params"])
+        adam_t = sum(len(g["params"]) for g in self.adamw.param_groups)
+        adam_p = sum(p.numel() for g in self.adamw.param_groups for p in g["params"])
+        return {
+            "muon_tensors": int(muon_t),
+            "muon_params": int(muon_p),
+            "adamw_tensors": int(adam_t),
+            "adamw_params": int(adam_p),
+        }
+
+
+def build_v8_optimizer(
+    model: PrestoV8,
+    *,
+    optimizer_type: str = "adamw",
+    lr: float = 3e-4,
+    weight_decay: float = 1e-2,
+    q0_lr_mult: float = 1.5,
+    scalar_lr_mult: float = 4.0,
+    adam_beta2: float = 0.999,
+    bilinear_lr_mult: float | None = None,
+    bilinear_weight_decay: float = 0.0,
+    muon_momentum: float = 0.95,
+    muon_lr_mult: float = 1.0,
+    muon_adjust_lr_fn: str = "match_rms_adamw",
+    fused_adamw: bool | None = None,
+) -> torch.optim.Optimizer:
+    """Build ``PrestoV8`` optimizer (``adamw`` or hybrid ``muon_adamw``)."""
+    opt_kind = str(optimizer_type or "adamw").strip().lower()
+    use_fused = bool(torch.cuda.is_available()) if fused_adamw is None else bool(fused_adamw)
+    betas = (0.9, float(adam_beta2))
+    if opt_kind == "adamw":
+        groups = build_v8_param_groups(
+            model,
+            lr=lr,
+            weight_decay=weight_decay,
+            q0_lr_mult=q0_lr_mult,
+            scalar_lr_mult=scalar_lr_mult,
+            bilinear_lr_mult=bilinear_lr_mult,
+            bilinear_weight_decay=bilinear_weight_decay,
+        )
+        return torch.optim.AdamW(groups, betas=betas, fused=use_fused)
+    if opt_kind == "muon_adamw":
+        muon_cls: Any = getattr(torch.optim, "Muon", None)
+        if muon_cls is None:
+            raise RuntimeError(
+                f"optimizer_type='muon_adamw' requires PyTorch with torch.optim.Muon "
+                f"(found torch=={torch.__version__})"
+            )
+        eff_bilin_lm = 2.5 if bilinear_lr_mult is None else float(bilinear_lr_mult)
+        muon_groups, adamw_groups = build_v8_muon_adamw_param_groups(
+            model,
+            lr=lr,
+            weight_decay=weight_decay,
+            q0_lr_mult=q0_lr_mult,
+            scalar_lr_mult=scalar_lr_mult,
+            bilinear_lr_mult=eff_bilin_lm,
+            bilinear_weight_decay=bilinear_weight_decay,
+            muon_lr_mult=muon_lr_mult,
+        )
+        if not muon_groups:
+            return torch.optim.AdamW(adamw_groups, betas=betas, fused=use_fused)
+        muon_opt = muon_cls(
+            muon_groups,
+            lr=float(lr),
+            weight_decay=float(weight_decay),
+            momentum=float(muon_momentum),
+            nesterov=True,
+            ns_steps=5,
+            adjust_lr_fn=str(muon_adjust_lr_fn),
+        )
+        adamw_opt = torch.optim.AdamW(adamw_groups, betas=betas, fused=use_fused)
+        return CompositeMuonAdamW(muon_opt, adamw_opt)
+    raise ValueError(
+        f"Unsupported optimizer_type={optimizer_type!r}; expected 'adamw' or 'muon_adamw'"
+    )
+
+
 __all__ = [
+    "CompositeMuonAdamW",
     "StageAnchorRegularizer",
     "UNIFIED_FAMO_FAMILIES",
+    "build_v8_muon_adamw_param_groups",
+    "build_v8_optimizer",
     "build_v8_param_groups",
+    "compute_v8_lr",
     "compute_v8_allele_swap_loss",
     "compute_v8_apc_contrast_loss",
     "compute_v8_coreceptor_swap_loss",

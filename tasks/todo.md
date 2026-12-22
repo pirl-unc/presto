@@ -1,3 +1,16 @@
+# 2026-12-22 2×2 Tier-1 Fast Screen: Primary-Pool Minibatch Diversity × Muon+WSD Optimizer (`F4`–`F6` vs `F0`)
+
+Spec: [2026-12-22_v9-diversity-optimizer-2x2.md](../experiments/agents/claude/plans/2026-12-22_v9-diversity-optimizer-2x2.md)
+
+- [x] **Step 1 — Audit v13 Primary-Pool Skew & Write 2×2 Spec:** Audited real Hitlist v13 shard bucket distributions (`binding_cls1/2`, `elution_cls1/2`) and PyTorch 2.9 `torch.optim.Muon(adjust_lr_fn="match_rms_adamw")` API; wrote `experiments/agents/claude/plans/2026-12-22_v9-diversity-optimizer-2x2.md`.
+- [x] **Step 2 — Implement `CompositeMuonAdamW` & Param-Group Upgrades (`training/train_v8.py`):** Added `CompositeMuonAdamW(torch.optim.Optimizer)` combining native `torch.optim.Muon` (`match_rms_adamw`, 2D hidden matrices `min(shape) >= 8`) + fused `AdamW(betas=(0.9, beta2))`, decoupled `direct_bilinear` (`lr_mult=2.5, wd=0.0`), fixed open-groove `scalar_keys`, and lossless `state_dict`/`load_state_dict` compatibility.
+- [x] **Step 3 — Implement Zero-RAM Primary-Pool Diversity Sampling & WSD Schedule (`data/arrow_pool.py`, `scripts/runplz_presto_v6.py`):** Added single-pass zero-RAM `SqrtStratifiedSampler` + builders across all 6 primary pools (`aff_quant_i/ii`, `aff_qual_i/ii`, `elut_i` 35% mono + 65% multi × length bins, `elut_ii` preserving monoallelic warmup + short/long curriculum) and `compute_v8_lr(..., lr_schedule="wsd")` (75% flat + 25% cosine decay).
+- [x] **Step 4 — Unit Tests, Parity, Lint & Type Check:** Added `tests/test_diversity_and_muon_optimizer.py`; verified `37/37` pytest passing (`test_diversity_and_muon_optimizer.py`, `test_v9_forensics_fixes.py`, `test_spot_auto_resume_and_tcell_l2.py`, `test_arrow_pool_and_v8_vectorization.py`, `test_v9_synthesis_and_mhcseqs261.py`), `ruff format --check` clean, `ruff check` clean, and `ty check --error-on-warning` clean.
+- [x] **Step 5 — Register `2026-12-22_1315_antigravity_v9-diversity-optimizer-2x2` & Commit:** Created experiment bundle (`README.md`, `code/run_gcp_v9_div_opt_2x2.py`, `reproduce/launch.{sh,json}`) and committed cleanly.
+- [ ] **Step 6 — Launch `F4`, `F5`, `F6` on GCP Spot A100 VMs & Update Monitor:** Provision `presto-v9-f4..f6` (`a2-highgpu-1g`, `--auto-resume`, `--max-run-duration=7h`, `--instance-termination-action=DELETE`), verify live training (`mhcseqs==2.63.0`, `wait=0ms`), and monitor all 7 arms (`F0`–`F6`) to Step 1,500 harvest.
+
+---
+
 # 2026-12-22 Frontier Research Discipline, V9 vs B1 Error Forensics, Automated PDF Report & Spot `--auto-resume`
 
 - [x] **Step 1 — Encode 3-Tier Compute Budgeting (`Fast` → `Detailed` → `Hero`):** Updated `AGENTS.md` and `experiments/EXPERIMENT_WORKFLOW.md` with strict single-factor ablations, 3-tier budgets (`Fast` `$5–$8`, `Detailed` `$14–$22`, `Hero` `$30–$65`), forensics-first workflow, anti-noise bootstrap/rolling-3 statistics, and mandatory Spot `--auto-resume`.
