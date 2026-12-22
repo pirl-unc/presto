@@ -849,15 +849,33 @@ class OnTheFlyElutionDecoySampler:
             )
         )
         scores: list[float] = []
+        has_fb = hasattr(model, "forward_batch")
+        supports_surface_only = False
+        if has_fb:
+            import inspect
+
+            try:
+                supports_surface_only = (
+                    "surface_only" in inspect.signature(model.forward_batch).parameters
+                )
+            except (TypeError, ValueError):
+                supports_surface_only = False
         try:
             model.eval()
             model._fast_train_diagnostics = True
-            with torch.no_grad(), amp_ctx:
-                step_cs = max(1, int(chunk_size))
+            with torch.inference_mode(), amp_ctx:
+                # Under inference_mode (zero backward activations), larger chunks dramatically
+                # reduce unique-MHC re-encoding and Python dispatch overhead across 16k decoys.
+                step_cs = max(2048, int(chunk_size) * 4) if has_fb else max(1, int(chunk_size))
                 for i in range(0, len(flat_cands), step_cs):
                     chunk = flat_cands[i : i + step_cs]
-                    if hasattr(model, "forward_batch"):
-                        b_out = model.forward_batch(chunk, compute_receptors=False)
+                    if has_fb:
+                        if supports_surface_only:
+                            b_out = model.forward_batch(
+                                chunk, compute_receptors=False, surface_only=True
+                            )
+                        else:
+                            b_out = model.forward_batch(chunk, compute_receptors=False)
                         surf = b_out["row_log_n_surface"].detach().float().cpu().tolist()
                         scores.extend(float(v) for v in surf)
                         continue

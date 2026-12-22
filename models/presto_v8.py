@@ -31,7 +31,7 @@ Restores all 7 legacy ``models/presto.py`` generalities inside a strictly causal
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 import math
 from typing import Any, Mapping, Sequence
@@ -59,6 +59,7 @@ from .imgt_groove import (
     align_groove_pan193_seqonly,
     init_imgt_core_groove_contact_logits,
     pan193_grid_specs,
+    resolve_pan_grid_slots,
 )
 from .ms_assay import (
     MS_ASSAY_AXES,
@@ -100,11 +101,10 @@ VALID_GROOVE_GRID_MODES: tuple[str, ...] = ("resample", *VALID_V8_IMGT_GRID_MODE
 
 
 @lru_cache(maxsize=16384)
-def _align_groove_mode_arrays(
-    groove1: str, groove2: str, mode: str
+def _align_groove_indices_arrays(
+    groove1: str, groove2: str, sel_idxs: tuple[int, ...]
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Return cached numpy arrays ``(aa_ids, h1_cols, h1_qidx, h2_cols, h2_qidx, log1p_ins)``."""
-    _, sel_idxs, _ = pan193_grid_specs(mode)
     aa193, qh193, qi193, ins193 = align_groove_pan193_seqonly(groove1, groove2)
     n_g = len(sel_idxs)
     aa_arr = np.empty((n_g,), dtype=np.int64)
@@ -136,6 +136,14 @@ def _align_groove_mode_arrays(
         np.asarray(h2_qidx, dtype=np.int64),
         ins_arr,
     )
+
+
+def _align_groove_mode_arrays(
+    groove1: str, groove2: str, mode: str
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Mode-keyed wrapper around ``_align_groove_indices_arrays``."""
+    _, sel_idxs, _ = pan193_grid_specs(mode)
+    return _align_groove_indices_arrays(groove1, groove2, sel_idxs)
 
 
 def _fourier_pos_embed(
@@ -600,6 +608,7 @@ class _GrooveParameterizedCoreAttention(nn.Module):
         groove_conditioned_contact: bool = False,
         max_scan_shifts: int = 16,
         groove_grid_mode: str = "resample",
+        groove_grid_slots: tuple[tuple[str, str], ...] | None = None,
         direct_pocket_bilinear: bool = False,
         dropout: float = 0.1,
     ) -> None:
@@ -614,6 +623,7 @@ class _GrooveParameterizedCoreAttention(nn.Module):
         self.groove_conditioned_contact = bool(groove_conditioned_contact)
         self.max_scan_shifts = max(4, int(max_scan_shifts))
         self.groove_grid_mode = str(groove_grid_mode)
+        self.groove_grid_slots = groove_grid_slots
         self.direct_pocket_bilinear = bool(direct_pocket_bilinear)
         self.direct_bilinear: _DirectPocketBilinearModule | None = (
             _DirectPocketBilinearModule(
@@ -659,7 +669,10 @@ class _GrooveParameterizedCoreAttention(nn.Module):
         if self.use_core_groove_contact:
             gate_init = (
                 init_imgt_core_groove_contact_logits(
-                    self.n_core_slots, self.groove_grid_mode, anchor_mode="closed"
+                    self.n_core_slots,
+                    self.groove_grid_mode,
+                    anchor_mode="closed",
+                    grid_slots=self.groove_grid_slots,
                 )
                 if self.groove_grid_mode in VALID_V8_IMGT_GRID_MODES
                 else _init_mhc_core_groove_contact_logits(self.n_core_slots, self.n_grid)
@@ -1124,6 +1137,7 @@ class _SlidingRegisterBindingHead(nn.Module):
         anchor_pinned_bulge: bool = False,
         unified_register_priors: bool = False,
         groove_grid_mode: str = "resample",
+        groove_grid_slots: tuple[tuple[str, str], ...] | None = None,
         direct_pocket_bilinear: bool = False,
     ) -> None:
         super().__init__()
@@ -1137,6 +1151,7 @@ class _SlidingRegisterBindingHead(nn.Module):
         self.anchor_pinned_bulge = bool(anchor_pinned_bulge)
         self.unified_register_priors = bool(unified_register_priors)
         self.groove_grid_mode = str(groove_grid_mode)
+        self.groove_grid_slots = groove_grid_slots
         self.direct_pocket_bilinear = bool(direct_pocket_bilinear)
         self.direct_bilinear: _DirectPocketBilinearModule | None = (
             _DirectPocketBilinearModule(
@@ -1197,7 +1212,10 @@ class _SlidingRegisterBindingHead(nn.Module):
             if self.groove_grid_mode in VALID_V8_IMGT_GRID_MODES:
                 self.core_groove_gate = nn.Parameter(
                     init_imgt_core_groove_contact_logits(
-                        self.n_core_slots, self.groove_grid_mode, anchor_mode="closed"
+                        self.n_core_slots,
+                        self.groove_grid_mode,
+                        anchor_mode="closed",
+                        grid_slots=self.groove_grid_slots,
                     )
                 )
             else:
@@ -1212,7 +1230,10 @@ class _SlidingRegisterBindingHead(nn.Module):
                 if self.groove_grid_mode in VALID_V8_IMGT_GRID_MODES:
                     self.core_groove_gate_open = nn.Parameter(
                         init_imgt_core_groove_contact_logits(
-                            self.n_core_slots, self.groove_grid_mode, anchor_mode="open"
+                            self.n_core_slots,
+                            self.groove_grid_mode,
+                            anchor_mode="open",
+                            grid_slots=self.groove_grid_slots,
                         )
                     )
                 else:
@@ -2064,6 +2085,7 @@ class PrestoV8Config:
     unified_register_priors: bool = False
     groove_grid_per_chain: int = 32
     groove_grid_mode: str = "resample"
+    groove_grid_slots: tuple[tuple[str, str], ...] = ()
     direct_pocket_bilinear: bool = False
     physical_mz_im: bool = False
     groove_topology_dropout_p: float = 0.0
@@ -2097,6 +2119,12 @@ class PrestoV8Config:
             raise ValueError(
                 f"Unknown groove_grid_mode={self.groove_grid_mode!r}; "
                 f"expected one of {VALID_GROOVE_GRID_MODES}"
+            )
+        if self.groove_grid_slots:
+            object.__setattr__(
+                self,
+                "groove_grid_slots",
+                tuple((str(h), str(p)) for h, p in self.groove_grid_slots),
             )
 
 
@@ -3169,6 +3197,7 @@ class PrestoV8(nn.Module):
         # Stage 1: MHC Ectodomain & Q0 Binding Architecture
         self.q0_arch = str(self.config.q0_arch)
         self.groove_grid_mode = str(self.config.groove_grid_mode)
+        self._imgt_grid_slots: tuple[tuple[str, str], ...] | None = None
         self._imgt_grid_indices: tuple[int, ...] | None = None
         self._imgt_grid_half1_count: int = 0
         self.q0_imgt_aa_emb: nn.Embedding | None = None
@@ -3261,10 +3290,17 @@ class PrestoV8(nn.Module):
         elif self.q0_arch in ("poly_grid", "poly_grid_equiv", "poly_grid_geom_attn"):
             is_imgt_grid = self.groove_grid_mode in VALID_V8_IMGT_GRID_MODES
             if is_imgt_grid:
-                sel_slots, sel_idxs, _ = pan193_grid_specs(self.groove_grid_mode)
+                sel_slots, sel_idxs, _ = (
+                    resolve_pan_grid_slots(self.config.groove_grid_slots)
+                    if self.config.groove_grid_slots
+                    else pan193_grid_specs(self.groove_grid_mode)
+                )
+                if not self.config.groove_grid_slots:
+                    self.config = replace(self.config, groove_grid_slots=sel_slots)
                 h1_n = sum(1 for h, _ in sel_slots if h == "HALF1")
                 assert all(h == "HALF1" for h, _ in sel_slots[:h1_n])
                 assert all(h == "HALF2" for h, _ in sel_slots[h1_n:])
+                self._imgt_grid_slots = sel_slots
                 self._imgt_grid_indices = sel_idxs
                 self._imgt_grid_half1_count = h1_n
                 self._n_grid_per_chain = max(1, h1_n)
@@ -3325,6 +3361,7 @@ class PrestoV8(nn.Module):
                     groove_conditioned_contact=bool(self.config.groove_conditioned_contact),
                     max_scan_shifts=int(self.config.max_scan_shifts),
                     groove_grid_mode=self.groove_grid_mode,
+                    groove_grid_slots=self._imgt_grid_slots,
                     direct_pocket_bilinear=bool(self.config.direct_pocket_bilinear),
                     dropout=self.config.dropout,
                 )
@@ -3335,10 +3372,17 @@ class PrestoV8(nn.Module):
                 )
         elif self.q0_arch in ("sliding_xattn", "sliding_softpocket"):
             if self.groove_grid_mode in VALID_V8_IMGT_GRID_MODES:
-                sel_slots, sel_idxs, _ = pan193_grid_specs(self.groove_grid_mode)
+                sel_slots, sel_idxs, _ = (
+                    resolve_pan_grid_slots(self.config.groove_grid_slots)
+                    if self.config.groove_grid_slots
+                    else pan193_grid_specs(self.groove_grid_mode)
+                )
+                if not self.config.groove_grid_slots:
+                    self.config = replace(self.config, groove_grid_slots=sel_slots)
                 h1_n = sum(1 for h, _ in sel_slots if h == "HALF1")
                 assert all(h == "HALF1" for h, _ in sel_slots[:h1_n])
                 assert all(h == "HALF2" for h, _ in sel_slots[h1_n:])
+                self._imgt_grid_slots = sel_slots
                 self._imgt_grid_indices = sel_idxs
                 self._imgt_grid_half1_count = h1_n
                 self._n_grid_per_chain = max(1, h1_n)
@@ -3373,6 +3417,7 @@ class PrestoV8(nn.Module):
                 anchor_pinned_bulge=bool(self.config.anchor_pinned_bulge),
                 unified_register_priors=bool(self.config.unified_register_priors),
                 groove_grid_mode=self.groove_grid_mode,
+                groove_grid_slots=self._imgt_grid_slots,
                 direct_pocket_bilinear=bool(self.config.direct_pocket_bilinear),
             )
         elif self.q0_arch == "joint_transformer":
@@ -3826,12 +3871,12 @@ class PrestoV8(nn.Module):
         *,
         device: torch.device,
     ) -> torch.Tensor | None:
-        if self.groove_grid_mode not in VALID_V8_IMGT_GRID_MODES:
+        if self.groove_grid_mode not in VALID_V8_IMGT_GRID_MODES or self._imgt_grid_indices is None:
             return None
         n_al = len(unique_alleles)
         aa_arr = np.empty((n_al, self._n_grid_total), dtype=np.int64)
         for al_i, (g1, g2, _sc) in enumerate(unique_alleles):
-            aa_arr[al_i] = _align_groove_mode_arrays(g1, g2, self.groove_grid_mode)[0]
+            aa_arr[al_i] = _align_groove_indices_arrays(g1, g2, self._imgt_grid_indices)[0]
         return torch.from_numpy(aa_arr).to(device=device)
 
     def _build_groove_grid(
@@ -3851,7 +3896,11 @@ class PrestoV8(nn.Module):
         slot_e = self.q0_grid_slot_emb.weight.to(device=device, dtype=dtype)
 
         if self.groove_grid_mode in VALID_V8_IMGT_GRID_MODES:
-            assert self.q0_imgt_aa_emb is not None and self.q0_imgt_ins_proj is not None
+            assert (
+                self.q0_imgt_aa_emb is not None
+                and self.q0_imgt_ins_proj is not None
+                and self._imgt_grid_indices is not None
+            )
             n_al = len(unique_alleles)
             n_grid = self._n_grid_total
             h1_n = self._imgt_grid_half1_count
@@ -3860,8 +3909,8 @@ class PrestoV8(nn.Module):
             ins_arr = np.empty((n_al, n_grid), dtype=np.float32)
             ctx_list: list[torch.Tensor] = []
             for al_i, (g1, g2, _sc) in enumerate(unique_alleles):
-                aa_i, h1_c, h1_q, h2_c, h2_q, ins_i = _align_groove_mode_arrays(
-                    g1, g2, self.groove_grid_mode
+                aa_i, h1_c, h1_q, h2_c, h2_q, ins_i = _align_groove_indices_arrays(
+                    g1, g2, self._imgt_grid_indices
                 )
                 aa_arr[al_i] = aa_i
                 ins_arr[al_i] = ins_i
@@ -4488,14 +4537,22 @@ class PrestoV8(nn.Module):
         *,
         receptors: Sequence[str | ReceptorInput] = STANDARD_RECEPTOR_BUNDLE,
         compute_receptors: bool = True,
+        surface_only: bool = False,
     ) -> dict[str, Any]:
-        """Single-pass vectorized causal latent DAG returning dense latents & ``(mu, log_var)``."""
+        """Single-pass vectorized causal latent DAG returning dense latents & ``(mu, log_var)``.
+
+        When ``surface_only=True`` (used by ``select_hard_decoys`` under ``inference_mode``),
+        skips Q4 dedicated MS encoding, Q5 receptors/TCRs, and all primary readouts and
+        returns only ``row_log_n_surface`` / ``row_pres_mu`` (bit-identical to full forward).
+        """
         n = len(rows)
         dev = next(self.parameters()).device
         dt = next(self.parameters()).dtype
         d = self.config.d_model
         if n == 0:
             z0 = torch.zeros((0,), device=dev, dtype=dt)
+            if surface_only:
+                return {"n": 0, "row_log_n_surface": z0, "row_pres_mu": z0}
             return {"n": 0, "primary_mu": z0, "primary_log_var": z0}
 
         # Collect unique sequences across peptides, 4D MHC, TCRa/b, receptors, and APM biology
@@ -4503,15 +4560,16 @@ class PrestoV8(nn.Module):
         dock_rec_names: set[str] = set()
         nk_aliases: set[str] = set()
         cr_aliases: set[str] = set()
-        for row in rows:
-            if row.endpoint.startswith("pmhc_quantity:nk_"):
-                nk_aliases.add(row.endpoint.split("pmhc_quantity:nk_", 1)[1])
-            eff_cr = row.context.coreceptor_override or row.context.coreceptor
-            if eff_cr in ("CD8", "CD4"):
-                cr_aliases.add(eff_cr)
-            elif eff_cr == "both":
-                cr_aliases.update(("CD8", "CD4"))
-        if compute_receptors or nk_aliases or cr_aliases:
+        if not surface_only:
+            for row in rows:
+                if row.endpoint.startswith("pmhc_quantity:nk_"):
+                    nk_aliases.add(row.endpoint.split("pmhc_quantity:nk_", 1)[1])
+                eff_cr = row.context.coreceptor_override or row.context.coreceptor
+                if eff_cr in ("CD8", "CD4"):
+                    cr_aliases.add(eff_cr)
+                elif eff_cr == "both":
+                    cr_aliases.update(("CD8", "CD4"))
+        if (not surface_only) and (compute_receptors or nk_aliases or cr_aliases):
             host_species: list[str | None] = [None]
             seen_sp: set[str | None] = {None}
             for row in rows:
@@ -4551,10 +4609,11 @@ class PrestoV8(nn.Module):
         for row in rows:
             if row.peptide:
                 seq_bag.append(row.peptide)
-            if row.tcr_a:
-                seq_bag.append(row.tcr_a)
-            if row.tcr_b:
-                seq_bag.append(row.tcr_b)
+            if not surface_only:
+                if row.tcr_a:
+                    seq_bag.append(row.tcr_a)
+                if row.tcr_b:
+                    seq_bag.append(row.tcr_b)
             for m in row.mhc:
                 seq_bag.extend((m.groove1, m.groove2))
                 if m.stalk1:
@@ -4572,13 +4631,16 @@ class PrestoV8(nn.Module):
 
         # Encode all resolved immune receptors (CD8/CD4/NK) once for docking & Q5 recognition
         rec_vecs: dict[str, torch.Tensor] = {}
-        for rec in resolved_recs:
-            r1_e = enc_pooled[rec.chain1] if rec.chain1 else None
-            r2_e = enc_pooled[rec.chain2] if rec.chain2 else None
-            rec_vecs[rec.name] = self._encode_receptor_pair(r1_e, r2_e, device=dev, dtype=dt)
-        row_cr_vecs = [
-            self._resolve_row_coreceptor_vec(r, rec_vecs, device=dev, dtype=dt) for r in rows
-        ]
+        if not surface_only:
+            for rec in resolved_recs:
+                r1_e = enc_pooled[rec.chain1] if rec.chain1 else None
+                r2_e = enc_pooled[rec.chain2] if rec.chain2 else None
+                rec_vecs[rec.name] = self._encode_receptor_pair(r1_e, r2_e, device=dev, dtype=dt)
+            row_cr_vecs = [
+                self._resolve_row_coreceptor_vec(r, rec_vecs, device=dev, dtype=dt) for r in rows
+            ]
+        else:
+            row_cr_vecs = []
 
         # Stage 2: Processing z_proc (multi-junction MIL) + physiological z_ctx (0 at WT)
         z_proc = self._encode_processing_junctions(rows, device=dev, dtype=dt)
@@ -4640,7 +4702,7 @@ class PrestoV8(nn.Module):
             0, torch.tensor(row_is_tap, dtype=torch.long, device=dev)
         )
         q1_canon_mu, q1_canon_lv = self.readout(z_proc_enz, e_proc_canon_t)
-        if q1_cont_idx:
+        if (not surface_only) and q1_cont_idx:
             q1_c_sub = self.output_types.embed_continuous_batch(q1_cont_ctxs, device=dev, dtype=dt)
             if bool(q1_c_sub.detach().abs().max().item() > 0.0):
                 q1_mod_all = torch.zeros((n, d), device=dev, dtype=dt).index_copy(
@@ -4654,63 +4716,73 @@ class PrestoV8(nn.Module):
         else:
             q1_mu, q1_logvar = q1_canon_mu, q1_canon_lv
 
-        # Stage 4a: Strictly MHC-free peptide MS detectability latent z_ms (fully batched!)
-        z_ms = self._encode_ms_peptides([r.peptide for r in rows], enc_pooled)
-        row_ms_paradigms = [
-            infer_ms_acquisition_paradigm(r.endpoint, r.context.ms_assay) for r in rows
-        ]
-        _ms_p_names = ("unknown", "dda", "dia", "targeted")
-        _ms_p_to_i = {p: idx for idx, p in enumerate(_ms_p_names)}
-        _ms_base_tbl = torch.stack(
-            [
-                self.output_types.embed_canonical(
-                    f"ms_detectability_{p}" if p != "unknown" else "ms_detectability",
-                    device=dev,
-                    dtype=dt,
-                )
-                for p in _ms_p_names
-            ],
-            dim=0,
-        )
-        e_ms_base_rows = _ms_base_tbl.index_select(
-            0,
-            torch.tensor(
-                [_ms_p_to_i.get(p, 0) for p in row_ms_paradigms], dtype=torch.long, device=dev
-            ),
-        )
-        chg_drop_p = float(self.config.charge_dropout_p) if self.training else 0.0
-        e_ms_mod = self.output_types.embed_ms_assays_batch(
-            [r.context.ms_assay for r in rows], device=dev, dtype=dt
-        )
-        ms_cont_idx: list[int] = []
-        ms_cont_ctxs: list[Any] = []
-        row_eff_charges: list[int | None] = []
-        for r_i, r in enumerate(rows):
-            if r.endpoint.startswith(("ms_", "elution_", "bulk_", "digest_", "untyped_mhc_ms")):
-                ms_cont_idx.append(r_i)
-                ms_cont_ctxs.append(r.context)
-            z_chg = _extract_precursor_charge(r)
-            if (
-                z_chg is not None
-                and chg_drop_p > 0.0
-                and r.endpoint == "ms_quantity:ion_mobility"
-                and float(torch.rand((), device="cpu").item()) < chg_drop_p
-            ):
-                z_chg = None
-            row_eff_charges.append(z_chg)
-        if ms_cont_idx:
-            ms_c_sub = self.output_types.embed_continuous_batch(ms_cont_ctxs, device=dev, dtype=dt)
-            e_ms_mod = e_ms_mod.index_add(
-                0,
-                torch.tensor(ms_cont_idx, dtype=torch.long, device=dev),
-                ms_c_sub.to(dtype=e_ms_mod.dtype),
+        # Stage 4a: Strictly MHC-free peptide MS detectability latent (skipped on surface_only)
+        if surface_only:
+            z_ms = torch.empty((0, d), device=dev, dtype=dt)
+            e_ms_mod = torch.empty((0, d), device=dev, dtype=dt)
+            e_ms_charge = torch.empty((0, d), device=dev, dtype=dt)
+            ms_det_mu = torch.zeros((n,), device=dev, dtype=dt)
+            ms_det_logvar = torch.zeros((n,), device=dev, dtype=dt)
+            row_ms_paradigms: list[str] = []
+        else:
+            z_ms = self._encode_ms_peptides([r.peptide for r in rows], enc_pooled)
+            row_ms_paradigms = [
+                infer_ms_acquisition_paradigm(r.endpoint, r.context.ms_assay) for r in rows
+            ]
+            _ms_p_names = ("unknown", "dda", "dia", "targeted")
+            _ms_p_to_i = {p: idx for idx, p in enumerate(_ms_p_names)}
+            _ms_base_tbl = torch.stack(
+                [
+                    self.output_types.embed_canonical(
+                        f"ms_detectability_{p}" if p != "unknown" else "ms_detectability",
+                        device=dev,
+                        dtype=dt,
+                    )
+                    for p in _ms_p_names
+                ],
+                dim=0,
             )
-        e_ms_charge = self.output_types.embed_precursor_charges_batch(
-            row_eff_charges, device=dev, dtype=dt
-        )
-        ms_det_mu, ms_det_logvar = self.readout(
-            z_ms, e_ms_base_rows, e_ms_mod + e_ms_charge, mod_bound=1.5
-        )
+            e_ms_base_rows = _ms_base_tbl.index_select(
+                0,
+                torch.tensor(
+                    [_ms_p_to_i.get(p, 0) for p in row_ms_paradigms], dtype=torch.long, device=dev
+                ),
+            )
+            chg_drop_p = float(self.config.charge_dropout_p) if self.training else 0.0
+            e_ms_mod = self.output_types.embed_ms_assays_batch(
+                [r.context.ms_assay for r in rows], device=dev, dtype=dt
+            )
+            ms_cont_idx: list[int] = []
+            ms_cont_ctxs: list[Any] = []
+            row_eff_charges: list[int | None] = []
+            for r_i, r in enumerate(rows):
+                if r.endpoint.startswith(("ms_", "elution_", "bulk_", "digest_", "untyped_mhc_ms")):
+                    ms_cont_idx.append(r_i)
+                    ms_cont_ctxs.append(r.context)
+                z_chg = _extract_precursor_charge(r)
+                if (
+                    z_chg is not None
+                    and chg_drop_p > 0.0
+                    and r.endpoint == "ms_quantity:ion_mobility"
+                    and float(torch.rand((), device="cpu").item()) < chg_drop_p
+                ):
+                    z_chg = None
+                row_eff_charges.append(z_chg)
+            if ms_cont_idx:
+                ms_c_sub = self.output_types.embed_continuous_batch(
+                    ms_cont_ctxs, device=dev, dtype=dt
+                )
+                e_ms_mod = e_ms_mod.index_add(
+                    0,
+                    torch.tensor(ms_cont_idx, dtype=torch.long, device=dev),
+                    ms_c_sub.to(dtype=e_ms_mod.dtype),
+                )
+            e_ms_charge = self.output_types.embed_precursor_charges_batch(
+                row_eff_charges, device=dev, dtype=dt
+            )
+            ms_det_mu, ms_det_logvar = self.readout(
+                z_ms, e_ms_base_rows, e_ms_mod + e_ms_charge, mod_bound=1.5
+            )
 
         # Deduplicate (pep, g1, g2, same_chain) and 4D MHC candidates across all rows
         pair_to_idx: dict[tuple[str, str, str, bool | None], int] = {}
@@ -4774,15 +4846,16 @@ class PrestoV8(nn.Module):
             kd_u_mu, kd_u_lv = self.readout(
                 z_bind_u, e_kd.unsqueeze(0).expand(z_bind_u.size(0), -1), prior_bias=b_kd
             )
-            e_hl = self.output_types.embed_canonical("half_life", device=dev, dtype=dt)
-            b_hl = self.output_types.prior_bias("half_life", device=dev, dtype=dt)
-            hl_u_mu, hl_u_lv = self.readout(
-                z_bind_u, e_hl.unsqueeze(0).expand(z_bind_u.size(0), -1), prior_bias=b_hl
-            )
             q0_out["log10_kd"] = kd_u_mu
             q0_out["log10_kd_logvar"] = kd_u_lv
-            q0_out["log10_half_life"] = hl_u_mu
-            q0_out["log10_half_life_logvar"] = hl_u_lv
+            if not surface_only:
+                e_hl = self.output_types.embed_canonical("half_life", device=dev, dtype=dt)
+                b_hl = self.output_types.prior_bias("half_life", device=dev, dtype=dt)
+                hl_u_mu, hl_u_lv = self.readout(
+                    z_bind_u, e_hl.unsqueeze(0).expand(z_bind_u.size(0), -1), prior_bias=b_hl
+                )
+                q0_out["log10_half_life"] = hl_u_mu
+                q0_out["log10_half_life_logvar"] = hl_u_lv
 
             # 4D MHC ectodomain summary z_mhc [U_mhc, d]
             g1_u = torch.stack([enc_pooled[m[0]] for m in unique_mhc4d], dim=0)
@@ -4873,6 +4946,12 @@ class PrestoV8(nn.Module):
             log_bag = torch.log(bag_cnt.clamp_min(1.0))
             lse_p, w_p = _segment_logsumexp_and_softmax(c_pres_mu, cand_row_t, n)
             row_pres_mu = torch.where(bag_cnt > 0.5, (lse_p - log_bag).to(dtype=dt), row_pres_mu)
+            if surface_only:
+                return {
+                    "n": n,
+                    "row_log_n_surface": row_pres_mu,
+                    "row_pres_mu": row_pres_mu,
+                }
             lse_pp, _ = _segment_logsumexp_and_softmax(c_pres_phys, cand_row_t, n)
             row_pres_phys_mu = torch.where(
                 bag_cnt > 0.5, (lse_pp - log_bag).to(dtype=dt), row_pres_phys_mu
@@ -4932,6 +5011,13 @@ class PrestoV8(nn.Module):
                 )
                 d_mu, _ = self.readout(z_d, e_dock.unsqueeze(0).expand(z_mhc_u.size(0), -1))
                 dock_unique[rec.name] = d_mu
+
+        if surface_only:
+            return {
+                "n": n,
+                "row_log_n_surface": row_pres_mu,
+                "row_pres_mu": row_pres_mu,
+            }
 
         # Resolve per-row primary (mu, log_var) via endpoint-grouped vectorized GPU batches!
         tcell_ord_logits: dict[int, torch.Tensor] = {}
@@ -6227,10 +6313,15 @@ def _compute_groove_slot_entropy(
 
 
 def _compute_imgt_slot_entropy_split(
-    mhc_catalog: Sequence[Any], mode: str
+    mhc_catalog: Sequence[Any],
+    mode: str,
+    *,
+    grid_slots: tuple[tuple[str, str], ...] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return class-stratified column Shannon entropy ``(h_comb, h_c1, h_c2)`` on IMGT grid."""
-    sel_slots, sel_idxs, _ = pan193_grid_specs(mode)
+    sel_slots, sel_idxs, _ = (
+        resolve_pan_grid_slots(grid_slots) if grid_slots else pan193_grid_specs(mode)
+    )
     n_grid = len(sel_slots)
     h1_n = sum(1 for h, _ in sel_slots if h == "HALF1")
 
@@ -6397,7 +6488,9 @@ def initialize_v8_structural_priors(
     h_slot: np.ndarray | None = None
     if enable_entropy and len(mhc_catalog) >= 4:
         if grid_mode in VALID_V8_IMGT_GRID_MODES:
-            h_slot, h_c1, h_c2 = _compute_imgt_slot_entropy_split(mhc_catalog, grid_mode)
+            h_slot, h_c1, h_c2 = _compute_imgt_slot_entropy_split(
+                mhc_catalog, grid_mode, grid_slots=getattr(model, "_imgt_grid_slots", None)
+            )
         else:
             h_slot, h_c1, h_c2 = _compute_groove_slot_entropy_split(
                 mhc_catalog, n_grid_per_chain=n_g_per_chain

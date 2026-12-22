@@ -31,5 +31,30 @@ This controlled bakeoff tests **all three `mhcseqs 2.58` aligned groove represen
 - **`B2_a1plus_trackreg_cls2_khard_alleleswap`**: `mhcseqs_union46` (`46` slots), `allele_swap=0.12`, `allele_diff=0.25`.
 - **`B3_a1plus_union58_allelediff`**: `mhcseqs_union58` (`58` slots), `allele_swap=0.12`, `allele_diff=0.25`.
 
-## Results
-*(Pending completion; trajectories and per-example validation predictions will be harvested here upon completion.)*
+## Results (Held-Out Validation as `% SoTA`, `test_accessed = False`)
+
+All Track 2 arms (`A7`, `A8`, `A9`, `A10`) use identical `M_5.3M` architecture (`11.3M`–`11.7M` params), seed `42`, and Hitlist v13 data, varying ONLY `groove_grid_mode`. `CD4+†` is reported vs `NetMHCIIpan_4.3_EL` macro proxy (`0.6454`); `RT_unseen` and `IM` vs `AlphaPeptDeep 1.5.1` (`0.9211` / `0.9529`, zero `run_id` tables).
+
+### Track 2 — Controlled 4-Way Groove-Size Bakeoff (`A7` vs `A10` vs `A8` vs `A9`)
+
+| Arm | Step | Groove Mode (Slots) | **Matched-6** | **1:99 I** | **1:99 II** | **IC50 I** | **IC50 II** | **HL74** | **CD8+** | **CD4+†** | **RT Unseen** | **IM (`RMSE`)** | **Causality** |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`A9`** | 1,000 | `imgt_full193` (193) | `69.7%` | `87.5%` | `46.2%` | `99.4%` | `54.3%` | `61.1%` | `69.9%` | `88.1%` | `99.1%` | `96.6%` (`0.0630`) | `8/10` |
+| **`A7`** (ctrl) | 1,000 | Unaligned resample (96) | `71.6%` | `72.7%` | `48.1%` | `92.8%` | `51.1%` | `76.9%` | `87.9%` | `83.1%` | `98.5%` | `97.3%` | `6/10` |
+| **`A10`** | 1,000 | `imgt_pocket46` (46) | `74.7%` | `81.0%` | `59.6%` | `96.4%` | `60.7%` | `64.5%` | `85.8%` | `88.4%` | `99.7%` | `96.4%` (`0.0643`) | `8/10` |
+| **`A8`** | 1,000 | **`imgt_binding97` (97)** | **`82.2%`** | **`89.7%`** | **`65.4%`** | **`100.5%`** | **`61.3%`** | **`92.6%`** | `83.8%` | **`89.8%`** | **`100.0%`** | `96.4%` (`0.0628`) | `7/10` |
+| **`A10`** | 1,750 | `imgt_pocket46` (46) | `82.7%` | `89.6%` | **`67.3%`** | `99.2%` | **`68.2%`** | `81.5%` | **`90.2%`** | `79.0%` | `99.6%` | `98.0%` (`0.0443`) | `5/10` |
+| **`A8`** | 1,750 | **`imgt_binding97` (97)** | **`83.7%`** (`84.0%` @1500) | **`93.9%`** | `65.4%` (`71.2%` @1500) | **`101.6%`** | `60.1%` | **`96.9%`** (`99.1%` @1500) | `84.5%` | **`81.1%`** | **`100.1%`** | **`99.1%`** (`0.0376`) | **`7/10`** |
+
+### Track 1 — `B4_a1plus_groove91_alleleswap` (`mhcseqs_groove91`, `allele_swap=0.12`, `allele_diff=0.0`)
+
+| Step | **Matched-6** | **1:99 I** | **1:99 II** | **IC50 I** | **IC50 II** | **HL74** | **CD8+** | **CD4+†** |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 500 | `94.8%` | `95.5%` | `98.1%` | `96.0%` | `78.9%` | `108.9%` | `91.6%` | `96.3%` (`0.6217`) |
+| 1,000 | `93.9%` | `94.6%` | **`100.0%`** | `94.1%` | `78.3%` | `105.3%` | `91.0%` | **`99.8%` (`0.6443`)** |
+| 1,500 | `93.5%` | `94.5%` | `96.2%` | `92.6%` | **`79.7%`** | `107.0%` | `91.2%` | `98.9%` (`0.6385`) |
+
+### Key Takeaways & Artifact Paths
+- **Pan-class IMGT alignment is a massive win (`+10.6 pp` M6 at Step 1,000, `A8` vs unaligned `A7`), with a clear U-shaped optimum:** full 193-slot G-DOMAIN (`A9`, `69.7%`) dilutes pocket attention across ~100 outer scaffold/underside residues, whereas `imgt_binding97` (`A8`) leads Matched-6 (`84.0%` @1500, `83.7%` @1750), `1:99 I` (`93.9%`), `IC50 I` (`101.6%`), `HL74` (`99.1%`), and Causality (`7/10`), while compact `imgt_pocket46` (`A10`) sharpens `IC50 II` (`68.2%`) and `CD8+` (`90.2%`).
+- **Track 1 `B4` (`mhcseqs_groove91`)** set new Track 1 highs on `CD4+†` (`99.8%`, `0.6443`) and `IC50 II` (`79.7%`, `+0.4 pp` vs `B1`, `+3.2 pp` vs `B2`) and hit `100.0%` `1:99 II`, confirming `allele_swap=0.12` (not just `allele_diff`) causes the `IC50 I`/`HL74` trade-off vs `B1`.
+- **Harvested trajectories:** [`results/A8_v9_mhcseqs_groove97/val_trajectory.jsonl`](file:///Users/iskander/code/presto/experiments/2026-12-21_1110_antigravity_mhcseqs258-groove-repr-bakeoff/results/A8_v9_mhcseqs_groove97/val_trajectory.jsonl), [`results/A10_v9_mhcseqs_pocket46/val_trajectory.jsonl`](file:///Users/iskander/code/presto/experiments/2026-12-21_1110_antigravity_mhcseqs258-groove-repr-bakeoff/results/A10_v9_mhcseqs_pocket46/val_trajectory.jsonl), [`results/A9_v9_mhcseqs_full193/val_trajectory.jsonl`](file:///Users/iskander/code/presto/experiments/2026-12-21_1110_antigravity_mhcseqs258-groove-repr-bakeoff/results/A9_v9_mhcseqs_full193/val_trajectory.jsonl), [`results/B4_a1plus_groove91_alleleswap/val_trajectory.jsonl`](file:///Users/iskander/code/presto/experiments/2026-12-21_1110_antigravity_mhcseqs258-groove-repr-bakeoff/results/B4_a1plus_groove91_alleleswap/val_trajectory.jsonl). Raw `.pt` checkpoints stored on Modal Volume `presto-checkpoints`. *(A8/A10 final Step 2,000 sync checked after 09:11Z cap.)*

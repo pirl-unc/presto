@@ -57,6 +57,10 @@ VALID_POCKET_SLOT_SCHEMES = (
 )
 VALID_V8_IMGT_GRID_MODES = (
     "imgt_pocket46",
+    "imgt_core72",
+    "imgt_groove87",
+    "imgt_surface100",
+    "imgt_full201",
     "imgt_core61",
     "imgt_groove85",
     "imgt_surface98",
@@ -65,15 +69,47 @@ VALID_V8_IMGT_GRID_MODES = (
     "imgt_full193",
 )
 
-# Exact frozen 193-slot mhcseqs==2.58.1 pan-class groove slots (backward compat under 2.61+).
-_LEGACY_193_DROP_FROM_197: frozenset[tuple[str, str]] = frozenset(
+# Exact frozen slot deltas for backward-compatible loading of 2.58.1 & 2.61.0 checkpoints
+# under mhcseqs >= 2.62.0 / 2.63.0 (whose native tiers are 46 / 72 / 87 / 100 / 201).
+_LEGACY_193_DROP_FROM_201: frozenset[tuple[str, str]] = frozenset(
     (
         ("HALF1", "7B"),
         ("HALF1", "7C"),
         ("HALF1", "54B"),
         ("HALF1", "54C"),
         ("HALF2", "13A"),
+        ("HALF2", "13B"),
+        ("HALF2", "13C"),
         ("HALF2", "61C"),
+    )
+)
+_LEGACY_261_CORE61_DROP: frozenset[tuple[str, str]] = frozenset(
+    (
+        ("HALF1", "7B"),
+        ("HALF1", "7C"),
+        ("HALF1", "51A"),
+        ("HALF1", "51B"),
+        ("HALF1", "51C"),
+        ("HALF1", "51D"),
+        ("HALF1", "51E"),
+        ("HALF1", "54B"),
+        ("HALF1", "54C"),
+        ("HALF2", "61C"),
+        ("HALF2", "65A"),
+    )
+)
+_LEGACY_261_51DE_DROP: frozenset[tuple[str, str]] = frozenset(
+    (
+        ("HALF1", "51D"),
+        ("HALF1", "51E"),
+    )
+)
+_LEGACY_261_FULL197_DROP: frozenset[tuple[str, str]] = frozenset(
+    (
+        ("HALF1", "51D"),
+        ("HALF1", "51E"),
+        ("HALF2", "13B"),
+        ("HALF2", "13C"),
     )
 )
 
@@ -762,15 +798,26 @@ def imgt_pan_class_aa_ids_seqonly(groove1: str, groove2: str) -> tuple[int, ...]
 
 
 # ---------------------------------------------------------------------------
-# Native mhcseqs >= 2.58.0 / 2.61.0 Pan-Class Groove Tier API
+# Native mhcseqs >= 2.58 / 2.61 / 2.62+ Pan-Class Groove Tier API
 # ---------------------------------------------------------------------------
 
 _V8_MODE_TO_PSEUDOSEQ_TIER: dict[str, str] = {
     "imgt_pocket46": "pocket",
+    "imgt_core72": "groove_core",
+    "imgt_groove87": "binding_groove",
+    "imgt_surface100": "groove_surface",
+    "imgt_full201": "groove",
     "imgt_core61": "groove_core",
     "imgt_groove85": "binding_groove",
     "imgt_surface98": "groove_surface",
     "imgt_full197": "groove",
+}
+
+_LEGACY_261_TIER_DROPS: dict[str, frozenset[tuple[str, str]]] = {
+    "imgt_core61": _LEGACY_261_CORE61_DROP,
+    "imgt_groove85": _LEGACY_261_51DE_DROP,
+    "imgt_surface98": _LEGACY_261_51DE_DROP,
+    "imgt_full197": _LEGACY_261_FULL197_DROP,
 }
 
 
@@ -801,27 +848,45 @@ def _mhcseqs_pan193_tables() -> tuple[
 def _legacy_193_slots(all_slots: tuple[tuple[str, str], ...]) -> tuple[tuple[str, str], ...]:
     if len(all_slots) == 193:
         return all_slots
+    has_51d = ("HALF1", "51D") in all_slots
     out: list[tuple[str, str]] = []
     for slot in all_slots:
-        if slot in _LEGACY_193_DROP_FROM_197:
+        if slot in _LEGACY_193_DROP_FROM_201:
             continue
         out.append(slot)
-        if slot == ("HALF1", "51C"):
+        if not has_51d and slot == ("HALF1", "51C"):
             out.append(("HALF1", "51D"))
             out.append(("HALF1", "51E"))
     return tuple(out)
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=32)
+def resolve_pan_grid_slots(
+    slots: tuple[tuple[str, str], ...],
+) -> tuple[tuple[tuple[str, str], ...], tuple[int, ...], tuple[Any, ...]]:
+    """Resolve an explicit frozen ``(half, imgt_pos)`` tuple onto the installed ``mhcseqs`` grid.
+
+    Guarantees permanent checkpoint forward/backward compatibility across any ``mhcseqs`` release:
+    stored checkpoint slot lists project cleanly onto newer Gotoh profiles with zero shape drift.
+    """
+    _, lookup, all_specs, _ = _mhcseqs_pan193_tables()
+    norm_slots = tuple((str(h), str(p)) for h, p in slots)
+    idxs = tuple(lookup.get(s, -1) for s in norm_slots)
+    sel_specs = tuple(all_specs[i] if i >= 0 else None for i in idxs)
+    return norm_slots, idxs, sel_specs
+
+
+@lru_cache(maxsize=24)
 def pan193_grid_specs(
     mode: str,
 ) -> tuple[tuple[tuple[str, str], ...], tuple[int, ...], tuple[Any, ...]]:
-    """Return ``(slots, pan_indices, metadata_specs)`` for any native mhcseqs 2.58/2.61 mode.
+    """Return ``(slots, pan_indices, metadata_specs)`` for any mhcseqs 2.58/2.61/2.62+ grid mode.
 
-    Native ``mhcseqs >= 2.61.0`` modes: ``imgt_pocket46`` (46), ``imgt_core61`` (61),
-    ``imgt_groove85`` (85), ``imgt_surface98`` (98), ``imgt_full197`` (197).
-    Backward-compatible ``mhcseqs 2.58.1`` modes: ``imgt_binding97`` (97), ``imgt_full193`` (193)
-    (retired clade-only columns like ``HALF1:51D/51E`` map to ``pan_index = -1`` -> ``_GAP_ID``).
+    Native ``mhcseqs >= 2.62.0`` modes: ``imgt_pocket46`` (46), ``imgt_core72`` (72),
+    ``imgt_groove87`` (87), ``imgt_surface100`` (100), ``imgt_full201`` (201).
+    Backward-compatible ``mhcseqs 2.61.0`` modes: ``imgt_core61`` (61), ``imgt_groove85`` (85),
+    ``imgt_surface98`` (98), ``imgt_full197`` (197).
+    Backward-compatible ``mhcseqs 2.58.1`` modes: ``imgt_binding97`` (97), ``imgt_full193`` (193).
     """
     if mode not in VALID_V8_IMGT_GRID_MODES:
         raise ValueError(
@@ -830,13 +895,23 @@ def pan193_grid_specs(
     all_slots, lookup, all_specs, _ = _mhcseqs_pan193_tables()
     tier = _V8_MODE_TO_PSEUDOSEQ_TIER.get(mode)
     if tier is not None:
+        drop_set = _LEGACY_261_TIER_DROPS.get(mode)
         try:
             from mhcseqs.pseudosequences import get_pseudoseq
 
             pseq = get_pseudoseq(tier)
-            sel = tuple((pos.domain, pos.imgt_pos) for pos in pseq.positions)
-            idxs = tuple(int(pos.pan_index) for pos in pseq.positions)
-            sel_specs = tuple(pseq.positions)
+            pos_list = (
+                [
+                    pos
+                    for pos in pseq.positions
+                    if (str(pos.domain), str(pos.imgt_pos)) not in drop_set
+                ]
+                if drop_set
+                else list(pseq.positions)
+            )
+            sel = tuple((str(pos.domain), str(pos.imgt_pos)) for pos in pos_list)
+            idxs = tuple(int(pos.pan_index) for pos in pos_list)
+            sel_specs = tuple(pos_list)
             return sel, idxs, sel_specs
         except Exception:  # noqa: BLE001
             if mode == "imgt_pocket46":
@@ -845,9 +920,9 @@ def pan193_grid_specs(
                 sel = tuple(IMGT_PAN_CLASS_POCKET_SLOTS)
                 idxs = tuple(lookup[s] for s in sel)
                 return sel, idxs, tuple(all_specs[i] for i in idxs)
-            if mode == "imgt_full197":
-                idxs = tuple(range(len(all_slots)))
-                return all_slots, idxs, all_specs
+            if mode in ("imgt_full197", "imgt_full201"):
+                sel = tuple(s for s in all_slots if s not in drop_set) if drop_set else all_slots
+                return resolve_pan_grid_slots(sel)
             raise
 
     # Backward-compatible mhcseqs==2.58.1 modes (97-slot binding groove / 193-slot full groove)
@@ -855,9 +930,7 @@ def pan193_grid_specs(
         sel = _legacy_193_slots(all_slots)
     else:
         sel = _FALLBACK_BINDING_GROOVE_97_SLOTS
-    idxs = tuple(lookup.get(s, -1) for s in sel)
-    sel_specs = tuple(all_specs[i] if i >= 0 else None for i in idxs)
-    return sel, idxs, sel_specs
+    return resolve_pan_grid_slots(sel)
 
 
 @lru_cache(maxsize=16384)
@@ -921,10 +994,14 @@ def align_groove_pan193_seqonly(
 
 
 def init_imgt_core_groove_contact_logits(
-    n_core_slots: int, mode: str, *, anchor_mode: str = "closed"
+    n_core_slots: int,
+    mode: str,
+    *,
+    anchor_mode: str = "closed",
+    grid_slots: tuple[tuple[str, str], ...] | None = None,
 ) -> torch.Tensor:
-    """Tag-informed 3D contact prior ``(M, n_grid)`` for native mhcseqs 2.58 groove grids."""
-    slots, _, specs = pan193_grid_specs(mode)
+    """Tag-informed 3D contact prior ``(M, n_grid)`` for native mhcseqs 2.58/2.61/2.62+ grids."""
+    slots, _, specs = resolve_pan_grid_slots(grid_slots) if grid_slots else pan193_grid_specs(mode)
     m = max(1, int(n_core_slots))
     g = len(slots)
     u = torch.linspace(0.0, 1.0, m, dtype=torch.float32).unsqueeze(1)  # (M, 1)

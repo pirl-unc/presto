@@ -37,5 +37,22 @@ Synthesizes all Waves 1–3 empirical findings into a single clean, generalizing
 - **`B1_a1plus_trackreg_cls2_khard`** (`12.18M`, Track 1 warm-start): `97.7%` Matched-6 (`1:99 II=100.0%`, `IC50 I=104.7%`, `HL74=118.9%`).
 - **`B2_a1plus_trackreg_cls2_khard_alleleswap`**: `96.1%` Matched-6 (`1:999 I=100.5%`, `1:999 II=100.0%`).
 
-## Results
-*(Pending completion; trajectories, held-out validation metrics as `% SoTA`, and per-example validation prediction dumps will be harvested here upon completion.)*
+## Results (Held-Out Validation as `% SoTA`, `test_accessed = False`)
+
+All arms trained from scratch on Hitlist v13 (`mhcseqs==2.61.0`, `d_model=320, n_layers=5, d_ff=1280`, `tcell_mod_l2_weight=0.02`, `allele_swap=0.12`, zero sidecars, zero `run_id` tables). `CD4+†` vs `NetMHCIIpan_4.3_EL` macro proxy (`0.6454`); `RT_unseen` / `IM` vs `AlphaPeptDeep 1.5.1` (`0.9211` / `0.9529`).
+
+### Interim Comparison Across All 4 Arms
+
+| Arm | Status (Last Synced Step) | Tier (Slots) | **Matched-6** | **1:99 I** | **1:99 II** | **IC50 I** | **IC50 II** | **HL74** | **CD8+** | **CD4+†** | **RT Unseen** | **IM (`RMSE`)** |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`V9_D_dense_scan`** | Preempted (`250`) | `groove_surface` (98) | `60.2%` | `44.1%` | `9.6%` | `82.4%` | `47.3%` | `95.8%` | `82.3%` | `74.3%` | `99.3%` | `94.1%` (`0.1008`) |
+| **`V9_B_core61_L18M`** | Preempted (`750`) | **`groove_core` (61)** | **`73.5%`** | `82.3%` | **`65.4%`** | `92.6%` | **`58.6%`** | `51.6%` | **`90.2%`** | **`90.5%`** | `97.9%` | `96.5%` (`0.0814`) |
+| **`V9_A_surface98_L18M`** | Preempted (`1,000`) | `groove_surface` (98) | `74.2%` (`63.8%` @750) | `85.2%` | `50.0%` | `92.7%` | `61.5%` | `78.9%` | `77.2%` | `84.4%` | `99.3%` | `96.4%` |
+| **`V9_C_direct_bilinear`** | **Running (`2,750` synced)** | **`groove_surface` (98) + Direct `9×98` Bilinear** | **`85.3%`** (`84.7%` @2500) | **`88.5%`** | **`67.3%`** (`69.2%` @2500) | **`101.9%`** | **`70.4%`** (V9 record!) | **`98.7%`** | `85.2%` | **`96.3%`** (**`100.2%` @2500!**) | **`100.7%`** | **`100.6%`** (`0.0294`) |
+
+### Key Validated Findings So Far
+1. **`tcell_mod_l2=0.02` + `groove_surface` (13 TCR/KIR rim slots) broke the all-time Presto `CD4+†` record & eliminated CD4 collapse:** `V9_C` hit **`CD4+† = 100.2%` (`0.6467` macro / `102.6%` pooled) at Step 2,500** and **`96.3%` macro / `101.7%` pooled at Step 2,750** — beating even Track 1 (`B4` `99.8%`, `B1` `98.2%`) and beating unregularized from-scratch runs (`A6` `86.2%`, `A8` `81.1%`, `A10` `79.0%`) by **`+10 to +21 pp`**.
+2. **`direct_pocket_bilinear` (`V9_C`) broke `70%` `IC50 II` from scratch for the first time ever:** at Step 2,750, `V9_C` hit **`IC50 II = 70.4%` (`0.5476`)** (`+10.3 pp` over `A8`'s `60.1%`, `+2.0 pp` over `A6`'s `68.4%`), alongside **`IC50 I = 101.9%`**, **`HL74 = 98.7%`**, **`RT_unseen = 100.7%`**, and **`IM = 100.6%` (`RMSE = 0.0294` `1/K0`)** — beating AlphaPeptDeep 1.5.1 on BOTH unseen-study RT and physical IM with zero `run_id` tables!
+3. **`groove_core` (`V9_B`, 61 slots) accelerated early learning dramatically (`+9.7 pp` M6, `+28.9 pp` `1:99 II`, `+18.0 pp` `CD8+` over `V9_A` at Step 750)** — pointing straight to combining `mhcseqs 2.62+` `groove_core` (`72` aa, zero vertebrate overflow) or `groove_surface` (`100` aa) + `direct_pocket_bilinear` + `tcell_mod_l2=0.02` + fast `select_hard_decoys` (`~9 s/step` post-Step-800) in the next synthesis round.
+4. **High-occupancy engine telemetry:** `86–91s` pool load (`16.6×` faster), `7.3–7.6 GiB` host RAM (`10×` lower), `19s` validation (`3×` faster), `4.8–8.5 s/step` (`wait=0ms`) pre-`k_hard`, and exposed `select_hard_decoys` (`16,384` candidates scored through full Q4+readout in small chunks) as the exact remaining Step-800+ slowdown (`8.5s -> 17–22s/step`).
+5. **Harvested trajectories:** [`results/V9_A_surface98_L18M/val_trajectory.jsonl`](file:///Users/iskander/code/presto/experiments/2026-12-21_1815_antigravity_v9-unified-synthesis-bakeoff/results/V9_A_surface98_L18M/val_trajectory.jsonl), [`results/V9_B_core61_L18M/val_trajectory.jsonl`](file:///Users/iskander/code/presto/experiments/2026-12-21_1815_antigravity_v9-unified-synthesis-bakeoff/results/V9_B_core61_L18M/val_trajectory.jsonl), [`results/V9_C_surface98_L18M_direct_bilinear/val_trajectory.jsonl`](file:///Users/iskander/code/presto/experiments/2026-12-21_1815_antigravity_v9-unified-synthesis-bakeoff/results/V9_C_surface98_L18M_direct_bilinear/val_trajectory.jsonl), [`results/V9_D_surface98_L18M_dense_scan/val_trajectory.jsonl`](file:///Users/iskander/code/presto/experiments/2026-12-21_1815_antigravity_v9-unified-synthesis-bakeoff/results/V9_D_surface98_L18M_dense_scan/val_trajectory.jsonl). Raw `.pt` checkpoints safely synced on Modal Volume `presto-checkpoints`. *(V9_C still running toward Step 3,000–3,500.)*

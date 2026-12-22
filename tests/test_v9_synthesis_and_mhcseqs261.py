@@ -51,6 +51,10 @@ _mhc_dr1 = _vec_mod._mhc_dr1
     ("mode", "expected_len"),
     [
         ("imgt_pocket46", 46),
+        ("imgt_core72", 72),
+        ("imgt_groove87", 87),
+        ("imgt_surface100", 100),
+        ("imgt_full201", 201),
         ("imgt_core61", 61),
         ("imgt_groove85", 85),
         ("imgt_surface98", 98),
@@ -60,7 +64,7 @@ _mhc_dr1 = _vec_mod._mhc_dr1
     ],
 )
 def test_mhcseqs261_all_tiers_and_backward_compat(mode: str, expected_len: int) -> None:
-    """All 5 native mhcseqs 2.61.0 tiers + 2 frozen 2.58.1 modes must align and init cleanly."""
+    """All native mhcseqs 2.62/2.63 tiers + frozen 2.61/2.58 modes must align and init cleanly."""
     slots, idxs, specs = pan193_grid_specs(mode)
     assert len(slots) == expected_len
     assert len(idxs) == expected_len
@@ -106,12 +110,84 @@ def test_mhcseqs261_all_tiers_and_backward_compat(mode: str, expected_len: int) 
     assert rec["blosum_applied"] is True
     assert rec["entropy_applied"] is True
 
-    # Legacy V4 pocket schemes still resolve cleanly under mhcseqs 2.61.0
+    # Legacy V4 pocket schemes still resolve cleanly under mhcseqs 2.62/2.63+
     assert len(pocket_slot_specs(POCKET_SLOT_SCHEME_UNION46)) == 46
     assert len(pocket_slot_specs(POCKET_SLOT_SCHEME_UNION58)) == 58
     assert len(pocket_slot_specs(POCKET_SLOT_SCHEME_GROOVE91)) == 91
+    from mhcseqs.imgt import IMGT_PAN_CLASS_GROOVE_SLOTS
+
     aa_a2, _, _, ins_a2 = align_groove_pan193_seqonly(a2.groove1, a2.groove2)
-    assert len(aa_a2) == len(ins_a2) == 197
+    assert len(aa_a2) == len(ins_a2) == len(IMGT_PAN_CLASS_GROOVE_SLOTS)
+
+    # Checkpoint slot serialization freezes exact (half, imgt_pos) coordinates permanently
+    assert len(model.config.groove_grid_slots) == expected_len
+    assert tuple(model.config.groove_grid_slots) == slots
+
+
+def test_checkpoint_slot_serialization_and_surface_only_fastpath() -> None:
+    """Stored groove_grid_slots round-trip JSON cleanly & surface_only matches full forward."""
+    from dataclasses import asdict
+    import json
+
+    torch.manual_seed(77)
+    cfg = PrestoV8Config(
+        d_model=64,
+        n_layers=2,
+        n_heads=4,
+        d_ff=128,
+        dropout=0.0,
+        q0_arch="sliding_softpocket",
+        dedicated_ms_encoder=True,
+        detach_q5_upstream=True,
+        distinct_binding_assay_heads=True,
+        use_dual_processing=True,
+        anchor_pinned_bulge=True,
+        unified_register_priors=True,
+        groove_grid_mode="imgt_core72",
+        direct_pocket_bilinear=True,
+        physical_mz_im=True,
+    )
+    model = PrestoV8(cfg).eval()
+    assert len(model.config.groove_grid_slots) == 72
+
+    # Simulate saving/reloading model_config via JSON (list of 2-element lists -> tuple of tuples)
+    raw_json = json.loads(json.dumps(asdict(model.config)))
+    valid_fields = set(PrestoV8Config.__dataclass_fields__.keys())
+    reloaded_cfg = PrestoV8Config(**{k: v for k, v in raw_json.items() if k in valid_fields})
+    assert reloaded_cfg.groove_grid_slots == model.config.groove_grid_slots
+    reloaded = PrestoV8(reloaded_cfg).eval()
+    reloaded.load_state_dict(model.state_dict(), strict=True)
+
+    rows = _build_all_endpoint_rows()
+    with torch.inference_mode():
+        full_out = model.forward_batch(rows, compute_receptors=False)
+        fast_out = reloaded.forward_batch(rows, compute_receptors=False, surface_only=True)
+        diff = (full_out["row_log_n_surface"] - fast_out["row_log_n_surface"]).abs().max().item()
+        assert diff <= 1e-6, f"surface_only mismatch: {diff}"
+
+        # Also verify MHC-less rows do not crash in surface_only mode
+        mhc_less = [r for r in rows if not r.mhc]
+        if mhc_less:
+            out_nomhc = reloaded.forward_batch(mhc_less, compute_receptors=False, surface_only=True)
+            assert out_nomhc["row_log_n_surface"].shape == (len(mhc_less),)
+
+    # Verify select_hard_decoys exercises surface_only cleanly
+    from presto.training.on_the_fly_decoys import OnTheFlyElutionDecoySampler
+
+    otf = OnTheFlyElutionDecoySampler(
+        proteins_by_id={"p1": "MAGILGFVFTLKKNLVPMVATVAA"},
+        hard_pool_size=4,
+        k_hard=2,
+    )
+    elut_rows = [r for r in rows if r.mhc][:6]
+    chosen, stats = otf.select_hard_decoys(
+        reloaded,
+        [("I", elut_rows[:3]), ("II", elut_rows[3:])],
+        chunk_size=2,
+        k_hard_override=2,
+    )
+    assert len(chosen) == 4
+    assert stats["hnm_selected_count"] == 4.0
 
 
 @pytest.mark.parametrize(
