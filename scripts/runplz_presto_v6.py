@@ -3260,7 +3260,12 @@ def run_presto_v6(
                         famo_balancer=famo,
                     )
                 break
-            except torch.OutOfMemoryError:
+            except (torch.OutOfMemoryError, RuntimeError) as _oom_ex:
+                if (
+                    not isinstance(_oom_ex, torch.OutOfMemoryError)
+                    and "out of memory" not in str(_oom_ex).lower()
+                ):
+                    raise
                 opt.zero_grad(set_to_none=True)
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()

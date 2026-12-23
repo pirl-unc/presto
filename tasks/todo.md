@@ -1,3 +1,12 @@
+# 2026-12-22 Coupled Boltzmann Free-Energy `Kd` (`F7` vs `F0`, `F7m` vs `F6`)
+
+- [x] **Step 1 — Implement `coupled_boltzmann_kd` (`models/presto_v8.py`, `training/train_v8.py`, `scripts/runplz_presto_v6.py`):** Computed `boltzmann_fe = -lse_neg / beta` in `_SlidingRegisterBindingHead` and `_GrooveParameterizedCoreAttention`, coupled into `log10_kd` via `_apply_boltzmann_kd` (`±0.75` bounded residual, zero extra params/FLOPs/class labels), wired `canonical_kd_from_q0` across `forward_batch`, `predict_panel`, `AlleleSwap`, and nested consistency.
+- [x] **Step 2 — Verify Parity, Gradients, Lint & Types (`tests/test_boltzmann_kd.py`):** Proved `<1e-5` `forward_batch`/`predict_panel` parity, non-zero first-order gradients on `cand_energy_head.bias` & `direct_bilinear.energy_head.bias` from Class II IC50 & elution (vs exact `0.0` in baseline), zero sequence-only class leakage, and `AlleleSwap` gradient flow (`22/22` pytest passed, `ruff`/`ty --error-on-warning` clean).
+- [x] **Step 3 — Register & Launch Two Strict 1-Factor Ablations (`aa863d21`):** Launched `F7_boltzmann_kd` (`F0` + `coupled_boltzmann_kd=True`) on `presto-v9-f7` and `F7m_boltzmann_diverse_muon` (`F6` + `coupled_boltzmann_kd=True`) on `presto-v9-f7m` (GCP Spot `a2-highgpu-1g`, `us-central1-c`, `mhcseqs==2.63.0`, Hitlist `v13`, `--auto-resume`, `--max-run-duration=7h`, `--instance-termination-action=DELETE`, `--poweroff-when-done`).
+- [ ] **Step 4 — Harvest `F0`–`F6` (Step 1,500) + `F7`/`F7m` & Run Paired-Bootstrap Forensics:** Harvest all Step 1,500 checkpoints, verify 0 stray VMs, run per-example `.npz` forensics + 4,000-resample paired bootstrap CIs, refresh `scripts/plot_f0_f6_vs_v4_curves.py` & campaign PDF report, update `experiments/experiment_log.md`, and promote proven winners to Tier-2 `Detailed` (`L18M`, `3,500` steps).
+
+---
+
 # 2026-12-22 2×2 Tier-1 Fast Screen: Primary-Pool Minibatch Diversity × Muon+WSD Optimizer (`F4`–`F6` vs `F0`)
 
 Spec: [2026-12-22_v9-diversity-optimizer-2x2.md](../experiments/agents/claude/plans/2026-12-22_v9-diversity-optimizer-2x2.md)
@@ -7,7 +16,7 @@ Spec: [2026-12-22_v9-diversity-optimizer-2x2.md](../experiments/agents/claude/pl
 - [x] **Step 3 — Implement Zero-RAM Primary-Pool Diversity Sampling & WSD Schedule (`data/arrow_pool.py`, `scripts/runplz_presto_v6.py`):** Added single-pass zero-RAM `SqrtStratifiedSampler` + builders across all 6 primary pools (`aff_quant_i/ii`, `aff_qual_i/ii`, `elut_i` 35% mono + 65% multi × length bins, `elut_ii` preserving monoallelic warmup + short/long curriculum) and `compute_v8_lr(..., lr_schedule="wsd")` (75% flat + 25% cosine decay).
 - [x] **Step 4 — Unit Tests, Parity, Lint & Type Check:** Added `tests/test_diversity_and_muon_optimizer.py`; verified `37/37` pytest passing (`test_diversity_and_muon_optimizer.py`, `test_v9_forensics_fixes.py`, `test_spot_auto_resume_and_tcell_l2.py`, `test_arrow_pool_and_v8_vectorization.py`, `test_v9_synthesis_and_mhcseqs261.py`), `ruff format --check` clean, `ruff check` clean, and `ty check --error-on-warning` clean.
 - [x] **Step 5 — Register `2026-12-22_1315_antigravity_v9-diversity-optimizer-2x2` & Commit:** Created experiment bundle (`README.md`, `code/run_gcp_v9_div_opt_2x2.py`, `reproduce/launch.{sh,json}`) and committed cleanly.
-- [ ] **Step 6 — Launch `F4`, `F5`, `F6` on GCP Spot A100 VMs & Update Monitor:** Provision `presto-v9-f4..f6` (`a2-highgpu-1g`, `--auto-resume`, `--max-run-duration=7h`, `--instance-termination-action=DELETE`), verify live training (`mhcseqs==2.63.0`, `wait=0ms`), and monitor all 7 arms (`F0`–`F6`) to Step 1,500 harvest.
+- [x] **Step 6 — Launch `F4`, `F5`, `F6` on GCP Spot A100 VMs & Update Monitor:** Provisioned `presto-v9-f4..f6` (`us-east1-b`, `a2-highgpu-1g`, `mhcseqs==2.63.0`, `--auto-resume`, `--max-run-duration=7h`, `--instance-termination-action=DELETE`), verified live Step 25 training (`CompositeMuonAdamW` `11.22M` Muon / `558k` AdamW, `4,844` diversity buckets, `wait=0ms`), and updated the 30-min monitor to track all 7 arms (`F0`–`F6`) to Step 1,500 harvest.
 
 ---
 
