@@ -315,13 +315,22 @@ def test_zero_ram_primary_diversity_samplers_boost_rare_strata(tmp_path: Path) -
     b_path = tmp_path / "bind.parquet"
     _write_synthetic_parquet(b_path, b_rows, mhc_cat)
     b_pool = ArrowObservationPool.from_parquet(b_path, split="train")
-    q_samp, qual_samp = build_binding_diversity_samplers(
+    # Default exogenous_only=True: buckets strictly on (mhc_key, endpoint) / mhc_key
+    q_samp_exo, qual_samp_exo = build_binding_diversity_samplers(
         b_pool, quant_endpoints=frozenset(("ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50"))
+    )
+    assert q_samp_exo.num_buckets == 2  # 2 alleles x ic50
+    assert qual_samp_exo.num_buckets == 1  # 1 allele (preserves 18/20 pos prevalence!)
+    # Legacy exogenous_only=False: splits qual into pos/neg buckets
+    q_samp, qual_samp = build_binding_diversity_samplers(
+        b_pool,
+        quant_endpoints=frozenset(("ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50")),
+        exogenous_only=False,
     )
     assert q_samp.num_buckets == 2
     assert qual_samp.num_buckets == 2
     rng = random.Random(42)
-    drawn = q_samp.sample(rng, 400)
+    drawn = q_samp_exo.sample(rng, 400)
     assert all(isinstance(r, Observation) for r in drawn)
     fluor_frac = sum(
         1 for r in drawn if r.assay_method and r.assay_method.detector == "fluorescence"
@@ -329,9 +338,81 @@ def test_zero_ram_primary_diversity_samplers_boost_rare_strata(tmp_path: Path) -
     # Raw share is 8/208 = 3.8%; sqrt share is sqrt(8)/(sqrt(200)+sqrt(8)) = 16.7%
     assert 0.11 < fluor_frac < 0.24
 
-    # 2) Elution Class I shard: 180 multi 9-mer vs 10 mono 8-mer + 10 mono 11-mer
+    # Conditional exact-vs-censored and pos-vs-neg prevalence preservation under exogenous_only!
+    b_prev_rows: list[dict[str, Any]] = []
+    # Same allele (0): 90 exact '=' radio + 10 censored '>' radio + 5 fluor -> raw exact=0.905
+    for i in range(90):
+        b_prev_rows.append(
+            {
+                "schema": SCHEMA,
+                "split": "train",
+                "endpoint": "ic50",
+                "source": "iedb",
+                "mhc_class": "II",
+                "peptide": f"PKYVKQNTLKLAT{chr(65 + (i % 20))}R",
+                "value": 2.0,
+                "qualifier": "=",
+                "mhc_ids": [2],
+                "assay_method": {"detector": "radioactivity"},
+            }
+        )
+    for i in range(10):
+        b_prev_rows.append(
+            {
+                "schema": SCHEMA,
+                "split": "train",
+                "endpoint": "ic50",
+                "source": "iedb",
+                "mhc_class": "II",
+                "peptide": f"PKYVKQNTLKLA{chr(65 + (i % 20))}TR",
+                "value": 4.7,
+                "qualifier": ">",
+                "mhc_ids": [2],
+                "assay_method": {"detector": "radioactivity"},
+            }
+        )
+    for i in range(5):
+        b_prev_rows.append(
+            {
+                "schema": SCHEMA,
+                "split": "train",
+                "endpoint": "ic50",
+                "source": "iedb",
+                "mhc_class": "II",
+                "peptide": f"PKYVKQNTLK{chr(65 + (i % 20))}LATR",
+                "value": 2.2,
+                "qualifier": "=",
+                "mhc_ids": [2],
+                "assay_method": {"detector": "fluorescence"},
+            }
+        )
+    bp_path = tmp_path / "bind_prev.parquet"
+    _write_synthetic_parquet(bp_path, b_prev_rows, mhc_cat)
+    bp_pool = ArrowObservationPool.from_parquet(bp_path, split="train")
+    q_exo_p, _ = build_binding_diversity_samplers(
+        bp_pool,
+        quant_endpoints=frozenset(("ic50",)),
+        power=0.70,
+        exogenous_only=True,
+    )
+    q_leg_p, _ = build_binding_diversity_samplers(
+        bp_pool,
+        quant_endpoints=frozenset(("ic50",)),
+        power=0.50,
+        exogenous_only=False,
+    )
+    assert q_exo_p.num_buckets == 1 and q_leg_p.num_buckets == 3
+    exo_draw = q_exo_p.sample(random.Random(7), 2000)
+    leg_draw = q_leg_p.sample(random.Random(7), 2000)
+    exo_cens = sum(1 for r in exo_draw if r.qualifier == ">") / len(exo_draw)
+    leg_cens = sum(1 for r in leg_draw if r.qualifier == ">") / len(leg_draw)
+    # True censored rate is 10/105 = 9.5%; exogenous preserves it (~9.5%), legacy inflates >2x!
+    assert abs(exo_cens - (10.0 / 105.0)) < 0.02
+    assert leg_cens > 0.18
+
+    # 2) Elution Class I: 180 multi (160 9-mers + 20 11-mers) vs 10 mono 8-mer + 10 mono 11-mer
     e1_rows: list[dict[str, Any]] = []
-    for i in range(180):
+    for i in range(160):
         e1_rows.append(
             {
                 "schema": SCHEMA,
@@ -340,6 +421,20 @@ def test_zero_ram_primary_diversity_samplers_boost_rare_strata(tmp_path: Path) -
                 "source": "ms",
                 "mhc_class": "I",
                 "peptide": f"GILGFVF{chr(65 + (i % 20))}L",
+                "value": 1.0,
+                "qualifier": "=",
+                "mhc_ids": [0, 1],
+            }
+        )
+    for i in range(20):
+        e1_rows.append(
+            {
+                "schema": SCHEMA,
+                "split": "train",
+                "endpoint": "elution_observation",
+                "source": "ms",
+                "mhc_class": "I",
+                "peptide": f"GILGFVFTLA{chr(65 + (i % 20))}",  # 11-mer on same multi allele bag
                 "value": 1.0,
                 "qualifier": "=",
                 "mhc_ids": [0, 1],
@@ -375,9 +470,22 @@ def test_zero_ram_primary_diversity_samplers_boost_rare_strata(tmp_path: Path) -
     e1_path = tmp_path / "elut1.parquet"
     _write_synthetic_parquet(e1_path, e1_rows, mhc_cat)
     e1_pool = ArrowObservationPool.from_parquet(e1_path, split="train")
-    e1_mono, e1_multi = build_elut_i_diversity_samplers(e1_pool)
-    assert e1_mono.num_buckets == 2 and e1_multi.num_buckets == 1
-    mono_drawn = e1_mono.sample(rng, 100)
+    e1_mono_exo, e1_multi_exo = build_elut_i_diversity_samplers(
+        e1_pool, power=0.70, exogenous_only=True
+    )
+    e1_mono_leg, e1_multi_leg = build_elut_i_diversity_samplers(
+        e1_pool, power=0.50, exogenous_only=False
+    )
+    assert e1_mono_exo.num_buckets == 2 and e1_multi_exo.num_buckets == 1
+    assert e1_mono_leg.num_buckets == 2 and e1_multi_leg.num_buckets == 2
+    # Exogenous preserves true 160/180 = 88.9% 9-mer prevalence; legacy crushes it to ~74%!
+    exo_m_draw = e1_multi_exo.sample(random.Random(9), 1500)
+    leg_m_draw = e1_multi_leg.sample(random.Random(9), 1500)
+    exo_9 = sum(1 for r in exo_m_draw if len(r.peptide) == 9) / len(exo_m_draw)
+    leg_9 = sum(1 for r in leg_m_draw if len(r.peptide) == 9) / len(leg_m_draw)
+    assert abs(exo_9 - (160.0 / 180.0)) < 0.025
+    assert leg_9 < 0.78
+    mono_drawn = e1_mono_exo.sample(rng, 100)
     lens = Counter(len(r.peptide) for r in mono_drawn)
     assert lens[8] > 30 and lens[11] > 30
 

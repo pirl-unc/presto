@@ -845,13 +845,17 @@ def build_binding_diversity_samplers(
     *,
     quant_endpoints: frozenset[str],
     power: float = 0.5,
+    exogenous_only: bool = True,
 ) -> tuple[SqrtStratifiedSampler, SqrtStratifiedSampler]:
     """Single-pass zero-RAM diversity samplers for ``aff_quant`` and ``aff_qual``.
 
-    - ``aff_quant`` buckets by ``(mhc_key, endpoint, detector, is_exact)`` so every minibatch
-      balances alleles, non-human species, radioactivity vs fluorescence detectors, and exact vs
-      censored bounds.
-    - ``aff_qual`` buckets by ``(mhc_key, detector, is_pos)``.
+    - ``exogenous_only=True`` (default, calibration-safe): buckets strictly on exogenous
+      conditioning strata — ``(mhc_key, endpoint)`` for ``aff_quant`` and ``mhc_key`` for
+      ``aff_qual`` — boosting rare alleles and non-human species while preserving each
+      allele's exact empirical exact-vs-censored (``=`` vs ``>``), detector, and
+      positive-binder prevalence.
+    - ``exogenous_only=False`` (legacy ``F4``/``F6`` behavior): buckets by
+      ``(mhc_key, endpoint, detector, is_exact)`` and ``(mhc_key, detector, is_pos)``.
     """
     eps = bind_pool.column_pylist("endpoint") if "endpoint" in bind_pool._columns else None
     quals = bind_pool.column_pylist("qualifier") if "qualifier" in bind_pool._columns else None
@@ -870,15 +874,21 @@ def build_binding_diversity_samplers(
         if ep not in quant_endpoints and ep != "qualitative_binding":
             continue
         mk = _row_mhc_bucket_key(d)
-        det = str((d.get("assay_method") or {}).get("detector") or "unknown").lower()
-        if ep in quant_endpoints:
-            q_str = str(quals[raw_i]) if quals is not None else str(d.get("qualifier") or "=")
-            is_exact = 1 if q_str == "=" else 0
-            quant_by_k.setdefault((mk, ep, det, is_exact), []).append(raw_i)
+        if exogenous_only:
+            if ep in quant_endpoints:
+                quant_by_k.setdefault((mk, ep), []).append(raw_i)
+            else:
+                qual_by_k.setdefault(mk, []).append(raw_i)
         else:
-            v = float(vals[raw_i]) if vals is not None else float(d.get("value") or 0.0)
-            is_pos = 1 if (math.isfinite(v) and v >= 0.5) else 0
-            qual_by_k.setdefault((mk, det, is_pos), []).append(raw_i)
+            det = str((d.get("assay_method") or {}).get("detector") or "unknown").lower()
+            if ep in quant_endpoints:
+                q_str = str(quals[raw_i]) if quals is not None else str(d.get("qualifier") or "=")
+                is_exact = 1 if q_str == "=" else 0
+                quant_by_k.setdefault((mk, ep, det, is_exact), []).append(raw_i)
+            else:
+                v = float(vals[raw_i]) if vals is not None else float(d.get("value") or 0.0)
+                is_pos = 1 if (math.isfinite(v) and v >= 0.5) else 0
+                qual_by_k.setdefault((mk, det, is_pos), []).append(raw_i)
     quant_views = [
         ArrowPoolView(bind_pool, np.asarray(v, dtype=np.int32)) for v in quant_by_k.values()
     ]
@@ -895,16 +905,19 @@ def build_elut_i_diversity_samplers(
     elut_i_pool: ArrowObservationPool,
     *,
     power: float = 0.5,
+    exogenous_only: bool = True,
 ) -> tuple[SqrtStratifiedSampler, SqrtStratifiedSampler]:
     """Single-pass zero-RAM ``(mono, multi)`` diversity samplers for Class I elution.
 
     Separates monoallelic vs multi-allelic MS so combinatorial human 6-allele cell lines cannot
-    crowd out monoallelic alleles or non-human species, and stratifies each by
-    ``(mhc_key, len_bin)`` across ``<=8 / 9 / 10 / 11+`` peptide lengths.
+    crowd out monoallelic alleles or non-human species.
+    - ``exogenous_only=True`` (default, length-safe): buckets strictly by ``mhc_key`` so each
+      allele's true 8/9/10/11+mer ligand length distribution is preserved without distortion.
+    - ``exogenous_only=False`` (legacy ``F4``/``F6`` behavior): buckets by ``(mhc_key, len_bin)``.
     """
     lens = (
         elut_i_pool.column_numpy("peptide_len", dtype=np.int32)
-        if "peptide_len" in elut_i_pool._columns
+        if (not exogenous_only and "peptide_len" in elut_i_pool._columns)
         else None
     )
     mono_by_k: dict[Any, list[int]] = {}
@@ -912,12 +925,16 @@ def build_elut_i_diversity_samplers(
     for raw_i, raw_b in elut_i_pool._row_store.iter_bytes(elut_i_pool._indices):
         d = _loads_json(raw_b)
         mk = _row_mhc_bucket_key(d)
-        plen = int(lens[raw_i]) if lens is not None else len(str(d.get("peptide") or ""))
-        lbin = "8" if plen <= 8 else ("9" if plen == 9 else ("10" if plen == 10 else "11p"))
-        if mk[0] == "m":
-            mono_by_k.setdefault((mk, lbin), []).append(raw_i)
+        if exogenous_only:
+            k: Any = mk
         else:
-            multi_by_k.setdefault((mk, lbin), []).append(raw_i)
+            plen = int(lens[raw_i]) if lens is not None else len(str(d.get("peptide") or ""))
+            lbin = "8" if plen <= 8 else ("9" if plen == 9 else ("10" if plen == 10 else "11p"))
+            k = (mk, lbin)
+        if mk[0] == "m":
+            mono_by_k.setdefault(k, []).append(raw_i)
+        else:
+            multi_by_k.setdefault(k, []).append(raw_i)
     mono_views = [
         ArrowPoolView(elut_i_pool, np.asarray(v, dtype=np.int32)) for v in mono_by_k.values()
     ]

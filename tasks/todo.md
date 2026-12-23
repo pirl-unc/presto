@@ -1,3 +1,15 @@
+# 2026-12-22 Exogenous-Only Diversity Sampling Fix & 3-Arm Screen (`D1`, `D2`, `D3`)
+
+Spec: [2026-12-22_v9-exogenous-diversity-screen.md](../experiments/agents/claude/plans/2026-12-22_v9-exogenous-diversity-screen.md)
+
+- [x] **Step 1 — Audit Hitlist v13 Prevalence Shifts & Write Spec:** Verified exact `aff_quant_ii` (`Δexact=-15.2pp`, `Δfluor=+12.5pp`), `elut_i` (`Δ9mer=-15.6 to -17.9pp`), and `aff_qual_ii` (`4.8×` positive inflation) shifts under legacy bucketing vs `EXO p=0.70` (`Δexact=-1.1pp`, `Δ9mer=+0.1pp`); wrote spec.
+- [x] **Step 2 — Implement `exogenous_only=True` (`data/arrow_pool.py`, `scripts/runplz_presto_v6.py`):** Default diversity samplers to exogenous conditioning keys (`(mhc_key, endpoint)` for `aff_quant`, `mhc_key` for `aff_qual` and `elut_i`), keeping `primary_stratify_mode="legacy"` backward-compatible.
+- [x] **Step 3 — Prevalence-Preservation Unit Tests, Lint & Type Check:** Expand `tests/test_diversity_and_muon_optimizer.py` to assert exact conditional prevalence preservation under `exogenous_only=True` and legacy parity; pass `ruff`, `ty --error-on-warning`, and `pytest` (`22/22`).
+- [ ] **Step 4 — Register `2026-12-22_2325_antigravity_v9-exogenous-diversity-screen` & Launch `D1`–`D3`:** Launch `D1_exo_div_p070`, `D2_exo_div_p050`, and `D3_exo_p070_cleanfluor` on GCP Spot A100s (`us-central1-c`, `--auto-resume`, `--max-run-duration=7h`, `--instance-termination-action=DELETE`, `--poweroff-when-done`) and update cron monitor.
+- [ ] **Step 5 — Harvest, Bootstrap Forensics & Lock Path Forward:** Complete paired-bootstrap evaluation across `F0`–`F7m` + `D1`–`D3`, update `experiment_log.md` + campaign PDF, and lock the winning recipe as our Tier-2 `Detailed` default.
+
+---
+
 # 2026-12-22 Coupled Boltzmann Free-Energy `Kd` (`F7` vs `F0`, `F7m` vs `F6`)
 
 - [x] **Step 1 — Implement `coupled_boltzmann_kd` (`models/presto_v8.py`, `training/train_v8.py`, `scripts/runplz_presto_v6.py`):** Computed `boltzmann_fe = -lse_neg / beta` in `_SlidingRegisterBindingHead` and `_GrooveParameterizedCoreAttention`, coupled into `log10_kd` via `_apply_boltzmann_kd` (`±0.75` bounded residual, zero extra params/FLOPs/class labels), wired `canonical_kd_from_q0` across `forward_batch`, `predict_panel`, `AlleleSwap`, and nested consistency.

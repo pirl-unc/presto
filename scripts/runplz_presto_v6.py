@@ -1376,7 +1376,8 @@ def run_presto_v6(
     tcr_paired_batch_size: int = 16,
     init_structural_priors: bool = False,
     stratified_primary_sampling: bool = False,
-    primary_stratify_power: float = 0.5,
+    primary_stratify_mode: str = "exogenous",
+    primary_stratify_power: float = 0.70,
     elut_i_mono_frac: float = 0.35,
     optimizer_type: str = "adamw",
     adam_beta2: float = 0.999,
@@ -1597,7 +1598,15 @@ def run_presto_v6(
     if bool(init_structural_priors):
         extra_id_cfg["init_struct_priors"] = True
     if bool(stratified_primary_sampling):
+        strat_mode_norm = str(primary_stratify_mode or "exogenous").strip().lower()
+        if strat_mode_norm not in ("exogenous", "legacy"):
+            raise ValueError(
+                "primary_stratify_mode must be 'exogenous' or 'legacy', "
+                f"got {primary_stratify_mode!r}"
+            )
         extra_id_cfg["strat_primary"] = True
+        if strat_mode_norm != "legacy":
+            extra_id_cfg["strat_mode"] = strat_mode_norm
         if abs(float(primary_stratify_power) - 0.5) > 1e-6:
             extra_id_cfg["strat_pow"] = float(primary_stratify_power)
         if abs(float(elut_i_mono_frac) - 0.35) > 1e-6:
@@ -2222,17 +2231,21 @@ def run_presto_v6(
     if bool(stratified_primary_sampling):
         t_div = time.monotonic()
         p_pow = float(primary_stratify_power)
+        strat_mode_norm = str(primary_stratify_mode or "exogenous").strip().lower()
+        exo_only = strat_mode_norm == "exogenous"
         aff_qi_div, aff_li_div = build_binding_diversity_samplers(
-            bind_i, quant_endpoints=_aff_q_eps, power=p_pow
+            bind_i, quant_endpoints=_aff_q_eps, power=p_pow, exogenous_only=exo_only
         )
         aff_qii_div, aff_lii_div = build_binding_diversity_samplers(
-            bind_ii, quant_endpoints=_aff_q_eps, power=p_pow
+            bind_ii, quant_endpoints=_aff_q_eps, power=p_pow, exogenous_only=exo_only
         )
-        elut_i_mono_div, elut_i_multi_div = build_elut_i_diversity_samplers(elut_i, power=p_pow)
+        elut_i_mono_div, elut_i_multi_div = build_elut_i_diversity_samplers(
+            elut_i, power=p_pow, exogenous_only=exo_only
+        )
         elut_ii_div = build_elut_ii_diversity_samplers(elut_ii, power=p_pow)
         print(
             f"[v6] Built zero-RAM primary diversity samplers in {time.monotonic() - t_div:.1f}s "
-            f"(power={p_pow:.2f}, e1_mono={float(elut_i_mono_frac):.2f}): "
+            f"(mode={strat_mode_norm}, power={p_pow:.2f}, e1_mono={float(elut_i_mono_frac):.2f}): "
             f"affQ_I={aff_qi_div.num_buckets}b affQual_I={aff_li_div.num_buckets}b "
             f"affQ_II={aff_qii_div.num_buckets}b affQual_II={aff_lii_div.num_buckets}b "
             f"elut_I={elut_i_mono_div.num_buckets}m/{elut_i_multi_div.num_buckets}p "
