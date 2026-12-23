@@ -1397,7 +1397,7 @@ def run_presto_v6(
     elut_i_mono_frac: float = 0.35,
     optimizer_type: str = "adamw",
     adam_beta2: float = 0.999,
-    bilinear_lr_mult: float | None = None,
+    bilinear_lr_mult: float = -1.0,
     bilinear_weight_decay: float = 0.0,
     muon_momentum: float = 0.95,
     muon_lr_mult: float = 1.0,
@@ -1648,7 +1648,7 @@ def run_presto_v6(
         extra_id_cfg["opt_type"] = str(optimizer_type).strip().lower()
     if abs(float(adam_beta2) - 0.999) > 1e-6:
         extra_id_cfg["beta2"] = float(adam_beta2)
-    if bilinear_lr_mult is not None:
+    if bilinear_lr_mult is not None and float(bilinear_lr_mult) > 0.0:
         extra_id_cfg["bilin_lr_m"] = float(bilinear_lr_mult)
         if float(bilinear_weight_decay) > 0.0:
             extra_id_cfg["bilin_wd"] = float(bilinear_weight_decay)
@@ -2508,7 +2508,11 @@ def run_presto_v6(
             q0_lr_mult=1.5,
             scalar_lr_mult=4.0,
             adam_beta2=float(adam_beta2),
-            bilinear_lr_mult=bilinear_lr_mult,
+            bilinear_lr_mult=(
+                float(bilinear_lr_mult)
+                if (bilinear_lr_mult is not None and float(bilinear_lr_mult) > 0.0)
+                else None
+            ),
             bilinear_weight_decay=float(bilinear_weight_decay),
             muon_momentum=float(muon_momentum),
             muon_lr_mult=float(muon_lr_mult),
@@ -3899,7 +3903,7 @@ def main(
     elut_i_mono_frac: float = 0.35,
     optimizer_type: str = "adamw",
     adam_beta2: float = 0.999,
-    bilinear_lr_mult: float | None = None,
+    bilinear_lr_mult: float = -1.0,
     bilinear_weight_decay: float = 0.0,
     muon_momentum: float = 0.95,
     muon_lr_mult: float = 1.0,
@@ -4013,7 +4017,7 @@ def main(
         elut_i_mono_frac=elut_i_mono_frac,
         optimizer_type=optimizer_type,
         adam_beta2=adam_beta2,
-        bilinear_lr_mult=bilinear_lr_mult,
+        bilinear_lr_mult=bilinear_lr_mult if bilinear_lr_mult > 0.0 else None,
         bilinear_weight_decay=bilinear_weight_decay,
         muon_momentum=muon_momentum,
         muon_lr_mult=muon_lr_mult,
