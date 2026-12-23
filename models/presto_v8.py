@@ -1070,7 +1070,10 @@ class _GrooveParameterizedCoreAttention(nn.Module):
             e_k = e_k - e_dir_f.view(bs, k_cur)
         if shift_valid is not None:
             e_k = e_k.masked_fill(~shift_valid, 1e4)
-        cand_probs = F.softmax(-beta_p.float().unsqueeze(1) * e_k, dim=1)  # (B, K)
+        neg_scaled_k = -beta_p.float().unsqueeze(1) * e_k
+        lse_k = torch.logsumexp(neg_scaled_k, dim=1)  # (B,)
+        boltzmann_fe = (-lse_k / beta_p.float().clamp_min(1e-3)).to(dtype=dt)
+        cand_probs = F.softmax(neg_scaled_k, dim=1)  # (B, K)
         z_bind = torch.einsum("bk,bkd->bd", cand_probs.to(dtype=dt), z_k)
         pos_w = torch.einsum("bk,bkl->bl", cand_probs, span_box).to(dtype=dt)
 
@@ -1079,6 +1082,7 @@ class _GrooveParameterizedCoreAttention(nn.Module):
         return {
             "z_bind": z_bind,
             "pos_w": pos_w,
+            "boltzmann_fe": boltzmann_fe,
             "geom": {
                 "kappa_n_u": g_u["kappa_n"],
                 "kappa_c_u": g_u["kappa_c"],
@@ -1668,7 +1672,8 @@ class _SlidingRegisterBindingHead(nn.Module):
             z_cand = z_cand + z_dir.to(dtype=z_cand.dtype)
             e_cand = e_cand - e_dir
         beta_c = beta_p.float().index_select(0, c_pair_t)
-        _, reg_w = _segment_logsumexp_and_softmax(-beta_c * e_cand, c_pair_t, n_pairs)
+        lse_neg, reg_w = _segment_logsumexp_and_softmax(-beta_c * e_cand, c_pair_t, n_pairs)
+        boltzmann_fe = (-lse_neg / beta_p.float().clamp_min(1e-3)).to(dtype=dt)
 
         z_bind_dt = z_cand.dtype
         z_bind = torch.zeros((n_pairs, d), device=dev, dtype=z_bind_dt).index_add_(
@@ -1700,6 +1705,7 @@ class _SlidingRegisterBindingHead(nn.Module):
         return {
             "z_bind": z_bind,
             "pos_w": pos_w,
+            "boltzmann_fe": boltzmann_fe,
             "geom": {
                 "kappa_n_u": g_u["kappa_n"],
                 "kappa_c_u": g_u["kappa_c"],
@@ -2095,6 +2101,8 @@ class PrestoV8Config:
     pres_wt_delta_bound_open: float = 0.0
     topology_gated_aff_offset: bool = False
     aff_fluor_open_bound: float = 0.5
+    coupled_boltzmann_kd: bool = False
+    boltzmann_kd_residual_bound: float = 0.75
     binding_mod_bound: float = 0.5
     species_vocab: tuple[str, ...] = (
         "Homo sapiens",
@@ -4326,6 +4334,7 @@ class PrestoV8(nn.Module):
                 "z_bind": sl_out["z_bind"],
                 "beta": beta_p,
                 "pos_w": sl_out["pos_w"],
+                "boltzmann_fe": sl_out["boltzmann_fe"],
                 "geom": sl_geom,
             }
             if "open_n_u" in sl_geom and "open_c_u" in sl_geom:
@@ -4465,6 +4474,7 @@ class PrestoV8(nn.Module):
                 "z_bind": ga_out["z_bind"],
                 "beta": beta_p,
                 "pos_w": ga_out["pos_w"],
+                "boltzmann_fe": ga_out["boltzmann_fe"],
                 "geom": ga_geom,
             }
             if "open_n_u" in ga_geom and "open_c_u" in ga_geom:
@@ -4887,11 +4897,7 @@ class PrestoV8(nn.Module):
             # Stage 1: Intrinsic pMHC binding latent z_bind [U_pair, d]
             q0_out = self._encode_binding_pairs(unique_pairs, enc_pooled, enc_states)
             z_bind_u = q0_out["z_bind"]
-            e_kd = self.output_types.embed_canonical("ic50", device=dev, dtype=dt)
-            b_kd = self.output_types.prior_bias("ic50", device=dev, dtype=dt)
-            kd_u_mu, kd_u_lv = self.readout(
-                z_bind_u, e_kd.unsqueeze(0).expand(z_bind_u.size(0), -1), prior_bias=b_kd
-            )
+            kd_u_mu, kd_u_lv = self.canonical_kd_from_q0(q0_out)
             q0_out["log10_kd"] = kd_u_mu
             q0_out["log10_kd_logvar"] = kd_u_lv
             if not surface_only:
@@ -5299,6 +5305,10 @@ class PrestoV8(nn.Module):
                 if isinstance(pair_op_bs, torch.Tensor)
                 else None
             )
+            pair_bfe_bs = q0_out.get("boltzmann_fe")
+            bfe_bs = (
+                pair_bfe_bs.index_select(0, pi_t) if isinstance(pair_bfe_bs, torch.Tensor) else None
+            )
             bs_mu, bs_lv = self._predict_binding_or_stability_batch(
                 [rows[r_i].endpoint for r_i in g_bind_stab],
                 q0_out["z_bind"].index_select(0, pi_t),
@@ -5306,6 +5316,7 @@ class PrestoV8(nn.Module):
                 assay_methods=[rows[r_i].assay_method for r_i in g_bind_stab],
                 contexts=[rows[r_i].context for r_i in g_bind_stab],
                 open_prob=op_bs,
+                boltzmann_fe=bfe_bs,
             )
             idx_chunks.append(g_bind_stab)
             mu_chunks.append(bs_mu)
@@ -5556,6 +5567,36 @@ class PrestoV8(nn.Module):
             "row_cr_vecs": row_cr_vecs,
         }
 
+    def _apply_boltzmann_kd(
+        self,
+        readout_mu: torch.Tensor,
+        prior_bias: torch.Tensor,
+        boltzmann_fe: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Couple per-register Boltzmann free energy into ``log10_kd``."""
+        if not self.config.coupled_boltzmann_kd or boltzmann_fe is None:
+            return readout_mu
+        fe = boltzmann_fe.to(device=readout_mu.device, dtype=readout_mu.dtype)
+        res_b = float(self.config.boltzmann_kd_residual_bound)
+        if res_b > 0.0:
+            return prior_bias + fe + res_b * torch.tanh((readout_mu - prior_bias) / res_b)
+        return readout_mu + fe
+
+    def canonical_kd_from_q0(self, q0_out: Mapping[str, Any]) -> tuple[torch.Tensor, torch.Tensor]:
+        """Single source of truth for canonical ``(log10_kd, log_var)`` from Q0 binding outputs."""
+        z_bind_u: torch.Tensor = q0_out["z_bind"]
+        dev, dt = z_bind_u.device, z_bind_u.dtype
+        e_kd = self.output_types.embed_canonical("ic50", device=dev, dtype=dt)
+        b_kd = self.output_types.prior_bias("ic50", device=dev, dtype=dt)
+        kd_mu, kd_lv = self.readout(
+            z_bind_u, e_kd.unsqueeze(0).expand(z_bind_u.size(0), -1), prior_bias=b_kd
+        )
+        bfe = q0_out.get("boltzmann_fe")
+        kd_mu = self._apply_boltzmann_kd(
+            kd_mu, b_kd, bfe if isinstance(bfe, torch.Tensor) else None
+        )
+        return kd_mu, kd_lv
+
     def _predict_binding_or_stability(
         self,
         ep: str,
@@ -5566,6 +5607,7 @@ class PrestoV8(nn.Module):
         context: Any = None,
         override_head: str | None = None,
         open_prob: torch.Tensor | None = None,
+        boltzmann_fe: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Predict calibrated ``(mu, log_var)`` for any equilibrium binding or stability assay.
 
@@ -5590,6 +5632,7 @@ class PrestoV8(nn.Module):
             e_t = self.output_types.embed_canonical("dissociation_constant", device=dev, dtype=dt)
             b_t = self.output_types.prior_bias("dissociation_constant", device=dev, dtype=dt)
             mu_v, lv_v = self.readout(z_b, e_t, e_cont, mod_bound=0.5, prior_bias=b_t)
+            mu_v = self._apply_boltzmann_kd(mu_v, b_t, boltzmann_fe)
             if self.aff_assay_offset is not None and head in self.aff_assay_offset:
                 off_m = self.aff_assay_offset[head](z_m)
                 bound_c = float(AFFINITY_ASSAY_OFFSET_BOUNDS[head])
@@ -5661,7 +5704,13 @@ class PrestoV8(nn.Module):
                 "koff", z_b, z_m, assay_method=assay_method, context=context
             )
             kd_mu, kd_lv = self._predict_binding_or_stability(
-                "kd", z_b, z_m, assay_method=assay_method, context=context
+                "kd",
+                z_b,
+                z_m,
+                assay_method=assay_method,
+                context=context,
+                open_prob=open_prob,
+                boltzmann_fe=boltzmann_fe,
             )
             e_kn = self.output_types.embed_canonical("kon", device=dev, dtype=dt)
             kn_delta, kn_lv = self.readout(z_b, e_kn, e_cont, mod_bound=0.5)
@@ -5690,6 +5739,7 @@ class PrestoV8(nn.Module):
         assay_methods: Sequence[Any],
         contexts: Sequence[Any],
         open_prob: torch.Tensor | None = None,
+        boltzmann_fe: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Vectorized batch equivalent of ``_predict_binding_or_stability`` (exact parity)."""
         k_n = len(endpoints)
@@ -5784,6 +5834,11 @@ class PrestoV8(nn.Module):
                 e_cont.index_select(0, ii_all),
                 mod_bound=0.5,
                 prior_bias=b_kd,
+            )
+            base_mu = self._apply_boltzmann_kd(
+                base_mu,
+                b_kd,
+                boltzmann_fe.index_select(0, ii_all) if boltzmann_fe is not None else None,
             )
             pos = 0
             for hd, grp in g_aff_by_head.items():
@@ -5903,6 +5958,8 @@ class PrestoV8(nn.Module):
                     z_m[i],
                     assay_method=assay_methods[i],
                     context=contexts[i],
+                    open_prob=open_prob[i] if open_prob is not None else None,
+                    boltzmann_fe=boltzmann_fe[i] if boltzmann_fe is not None else None,
                 )
                 d_mu_l.append(mv)
                 d_lv_l.append(lv_s)
@@ -6095,6 +6152,8 @@ class PrestoV8(nn.Module):
             # Binding panel (canonical + assay-modulated endpoints + V8.6 physical assay heads)
             pair_op_p = q0.get("pair_open_prob")
             op_q0 = pair_op_p[pi_q0].detach() if isinstance(pair_op_p, torch.Tensor) else None
+            pair_bfe_p = q0.get("boltzmann_fe")
+            bfe_q0 = pair_bfe_p[pi_q0] if isinstance(pair_bfe_p, torch.Tensor) else None
             binding_d: dict[str, tuple[torch.Tensor, torch.Tensor]] = {
                 "canonical_kd": (q0["log10_kd"][pi_q0], q0["log10_kd_logvar"][pi_q0]),
             }
@@ -6106,6 +6165,7 @@ class PrestoV8(nn.Module):
                     assay_method=row.assay_method,
                     context=row.context,
                     open_prob=op_q0,
+                    boltzmann_fe=bfe_q0,
                 )
             if self.config.distinct_binding_assay_heads:
                 for head_b in (
@@ -6123,6 +6183,7 @@ class PrestoV8(nn.Module):
                         context=row.context,
                         override_head=head_b,
                         open_prob=op_q0,
+                        boltzmann_fe=bfe_q0,
                     )
             panel["binding"] = binding_d
 
@@ -6135,6 +6196,8 @@ class PrestoV8(nn.Module):
                     z_m_q0,
                     assay_method=row.assay_method,
                     context=row.context,
+                    open_prob=op_q0,
+                    boltzmann_fe=bfe_q0,
                 )
             if self.config.distinct_binding_assay_heads:
                 for s_head in STABILITY_HALF_LIFE_HEADS:

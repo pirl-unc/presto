@@ -1378,10 +1378,7 @@ def compute_v8_allele_swap_loss(
         pair_tuples.append((pep, mhc.groove1, mhc.groove2, mhc.grooves_on_same_chain))
     enc_pooled, enc_states = model._encode_all(all_seqs)
     q0 = model._encode_binding_pairs(pair_tuples, enc_pooled, enc_states)
-    z_bind = q0["z_bind"]
-    e_kd = model.output_types.embed_canonical("ic50", device=z_bind.device, dtype=z_bind.dtype)
-    b_kd = model.output_types.prior_bias("ic50", device=z_bind.device, dtype=z_bind.dtype)
-    kd, _ = model.readout(z_bind, e_kd.unsqueeze(0).expand(z_bind.size(0), -1), prior_bias=b_kd)
+    kd, _ = model.canonical_kd_from_q0(q0)
 
     temp = max(float(temperature), 1e-4)
     by_cls: dict[str, list[torch.Tensor]] = {"I": [], "II": []}
@@ -1435,10 +1432,7 @@ def compute_v8_nested_consistency_loss(
         return None, {}
     enc_pooled, enc_states = model._encode_all(all_seqs)
     q0 = model._encode_binding_pairs(pair_tuples, enc_pooled, enc_states)
-    z_bind = q0["z_bind"]
-    e_kd = model.output_types.embed_canonical("ic50", device=z_bind.device, dtype=z_bind.dtype)
-    b_kd = model.output_types.prior_bias("ic50", device=z_bind.device, dtype=z_bind.dtype)
-    kd, _ = model.readout(z_bind, e_kd.unsqueeze(0).expand(z_bind.size(0), -1), prior_bias=b_kd)
+    kd, _ = model.canonical_kd_from_q0(q0)
     kd_short = kd[0::2].detach()
     kd_long = kd[1::2]
     loss = F.smooth_l1_loss(kd_long, kd_short, beta=0.25)

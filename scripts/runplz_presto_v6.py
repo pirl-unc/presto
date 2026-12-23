@@ -1363,6 +1363,8 @@ def run_presto_v6(
     topology_gated_aff_offset: bool = False,
     aff_fluor_open_bound: float = 0.5,
     aff_offset_l2_weight: float = 0.0,
+    coupled_boltzmann_kd: bool = False,
+    boltzmann_kd_residual_bound: float = 0.75,
     pres_residual_l2_weight: float = 0.0,
     tcell_mod_l2_weight: float = 0.0,
     boost_cls2_ba: bool = False,
@@ -1578,6 +1580,10 @@ def run_presto_v6(
             extra_id_cfg["aff_fl_open_b"] = float(aff_fluor_open_bound)
     if float(aff_offset_l2_weight) > 0.0:
         extra_id_cfg["aff_off_l2"] = float(aff_offset_l2_weight)
+    if bool(coupled_boltzmann_kd):
+        extra_id_cfg["boltzmann_kd"] = True
+        if abs(float(boltzmann_kd_residual_bound) - 0.75) > 1e-6:
+            extra_id_cfg["boltz_res_b"] = float(boltzmann_kd_residual_bound)
     if float(pres_residual_l2_weight) > 0.0:
         extra_id_cfg["pres_res_l2"] = float(pres_residual_l2_weight)
     if float(enzyme_contrast_weight) > 0.0:
@@ -2394,6 +2400,8 @@ def run_presto_v6(
             pres_wt_delta_bound_open=float(pres_wt_delta_bound_open),
             topology_gated_aff_offset=bool(topology_gated_aff_offset),
             aff_fluor_open_bound=float(aff_fluor_open_bound),
+            coupled_boltzmann_kd=bool(coupled_boltzmann_kd),
+            boltzmann_kd_residual_bound=float(boltzmann_kd_residual_bound),
         )
         model = PrestoV8(model_cfg).to(device)
         opt = build_v8_optimizer(
@@ -3711,6 +3719,8 @@ def main(
     topology_gated_aff_offset: bool = False,
     aff_fluor_open_bound: float = 0.5,
     aff_offset_l2_weight: float = 0.0,
+    coupled_boltzmann_kd: bool = False,
+    boltzmann_kd_residual_bound: float = 0.75,
     pres_residual_l2_weight: float = 0.0,
     tcell_mod_l2_weight: float = 0.0,
     boost_cls2_ba: bool = False,
