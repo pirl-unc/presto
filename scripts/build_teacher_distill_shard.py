@@ -140,25 +140,30 @@ def _sample_train_pairs_from_parquet(
         if not pq_path.is_file():
             continue
         pf = pq.ParquetFile(pq_path)
-        raw_cat = (pf.schema_arrow.metadata or {}).get(PARQUET_MHC_CATALOG_KEY)
-        shard_cat = json.loads(raw_cat.decode("utf-8")) if raw_cat else []
-        tbl = pf.read(
+        file_meta = pf.metadata.metadata or {}
+        schema_meta = pf.schema_arrow.metadata or {}
+        raw_cat = file_meta.get(PARQUET_MHC_CATALOG_KEY) or schema_meta.get(PARQUET_MHC_CATALOG_KEY)
+        cat_obj = json.loads(raw_cat.decode("utf-8")) if raw_cat else []
+        shard_cat = cat_obj.get("mhc", []) if isinstance(cat_obj, dict) else cat_obj
+        if not shard_cat:
+            continue
+        tbl = pq.read_table(
+            pq_path,
             columns=["split", "n_alleles", "peptide", "peptide_len", "row_json"],
+            filters=[("split", "==", "train"), ("n_alleles", "==", 1)],
         )
-        splits = tbl.column("split").to_pylist()
-        nals = tbl.column("n_alleles").to_pylist()
         peps = tbl.column("peptide").to_pylist()
         plens = tbl.column("peptide_len").to_pylist()
         rjs = tbl.column("row_json").to_pylist()
-        for sp, na, pep, pl, rj in zip(splits, nals, peps, plens, rjs, strict=True):
-            if sp != "train" or na != 1 or not pep:
+        for pep, pl, rj in zip(peps, plens, rjs, strict=True):
+            if not pep:
                 continue
             lp = int(pl) if pl is not None else len(pep)
             if lp < min_len or lp > max_len or not _clean_pep(pep):
                 continue
             d = orjson.loads(rj)
             mids = d.get("mhc_ids") or []
-            if len(mids) != 1 or not shard_cat:
+            if len(mids) != 1:
                 continue
             md = shard_cat[int(mids[0])]
             if str(md.get("mhc_class") or "").upper() != mhc_class:
@@ -172,7 +177,8 @@ def _sample_train_pairs_from_parquet(
                 mid = len(mhc_catalog)
                 mhc_key_to_id[gk] = mid
                 mhc_catalog.append(md)
-            peps_by_mid[mid].add(str(pep))
+            if len(peps_by_mid[mid]) < max_per_allele * 4:
+                peps_by_mid[mid].add(str(pep))
 
     sampled: dict[int, list[str]] = {}
     for mid, pset in peps_by_mid.items():

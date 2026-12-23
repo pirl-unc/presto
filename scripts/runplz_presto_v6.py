@@ -230,6 +230,7 @@ image = (
         "scikit-learn",
         "psutil",
     )
+    .run_commands("mhcseqs data install catalog")
     .pip_install_local_dir(".", editable=True)
 )
 
