@@ -55,7 +55,17 @@ VALID_POCKET_SLOT_SCHEMES = (
     POCKET_SLOT_SCHEME_GROOVE91,
     POCKET_SLOT_SCHEME_LEGACY58,
 )
+CANONICAL_MHCSEQS_GRID_MODES: tuple[str, ...] = (
+    "pocket",
+    "groove_core",
+    "binding_groove",
+    "groove_surface",
+    "groove",
+)
 VALID_V8_IMGT_GRID_MODES = (
+    # Canonical mhcseqs >= 2.62 tier names (preferred — version-stable nomenclature!)
+    *CANONICAL_MHCSEQS_GRID_MODES,
+    # Backward-compatible legacy count-suffixed aliases & frozen 2.58/2.61 checkpoints
     "imgt_pocket46",
     "imgt_core72",
     "imgt_groove87",
@@ -67,6 +77,24 @@ VALID_V8_IMGT_GRID_MODES = (
     "imgt_full197",
     "imgt_binding97",
     "imgt_full193",
+)
+
+# Verified static fallback of mhcseqs >= 2.62 groove_surface \ binding_groove (exact 13
+# upward/outward TCR CDR1/2 & KIR/Bw4-contacting α1/α2/β1 helix rim slots).
+_FALLBACK_TCR_KIR_RIM_13_SLOTS: tuple[tuple[str, str], ...] = (
+    ("HALF1", "65"),
+    ("HALF1", "71"),
+    ("HALF1", "72"),
+    ("HALF1", "79"),
+    ("HALF1", "82"),
+    ("HALF1", "83"),
+    ("HALF2", "60"),
+    ("HALF2", "61"),
+    ("HALF2", "62"),
+    ("HALF2", "65"),
+    ("HALF2", "68"),
+    ("HALF2", "71"),
+    ("HALF2", "79"),
 )
 
 # Exact frozen slot deltas for backward-compatible loading of 2.58.1 & 2.61.0 checkpoints
@@ -802,6 +830,11 @@ def imgt_pan_class_aa_ids_seqonly(groove1: str, groove2: str) -> tuple[int, ...]
 # ---------------------------------------------------------------------------
 
 _V8_MODE_TO_PSEUDOSEQ_TIER: dict[str, str] = {
+    "pocket": "pocket",
+    "groove_core": "groove_core",
+    "binding_groove": "binding_groove",
+    "groove_surface": "groove_surface",
+    "groove": "groove",
     "imgt_pocket46": "pocket",
     "imgt_core72": "groove_core",
     "imgt_groove87": "binding_groove",
@@ -812,6 +845,51 @@ _V8_MODE_TO_PSEUDOSEQ_TIER: dict[str, str] = {
     "imgt_surface98": "groove_surface",
     "imgt_full197": "groove",
 }
+
+
+def canonicalize_groove_grid_mode(mode: str) -> str:
+    """Map legacy ``imgt_*`` aliases to canonical ``mhcseqs`` tier names where exact."""
+    legacy_exact = {
+        "imgt_pocket46": "pocket",
+        "imgt_core72": "groove_core",
+        "imgt_groove87": "binding_groove",
+        "imgt_surface100": "groove_surface",
+        "imgt_full201": "groove",
+    }
+    return legacy_exact.get(str(mode), str(mode))
+
+
+@lru_cache(maxsize=1)
+def tcr_kir_rim_grid_specs() -> tuple[
+    tuple[tuple[str, str], ...], tuple[int, ...], tuple[Any, ...]
+]:
+    """Return ``(slots, pan_indices, specs)`` for ``groove_surface \\ binding_groove`` (13 slots).
+
+    Represents the upward/outward α1/α2/β1 helix rim physically contacted by TCR CDR1/CDR2
+    and KIR/NK receptors (e.g., Bw4 α79/82/83 and TCR clamp α65/71/72/155/158) so the
+    100-slot ``groove_surface`` partitions cleanly into peptide-facing ``Q0`` vs receptor-facing
+    ``Q5`` causal paths with zero extra user inputs.
+    """
+    try:
+        from mhcseqs.pseudosequences import get_pseudoseq
+
+        bg_set = {
+            (str(pos.domain), str(pos.imgt_pos))
+            for pos in get_pseudoseq("binding_groove").positions
+        }
+        rim_pos = [
+            pos
+            for pos in get_pseudoseq("groove_surface").positions
+            if (str(pos.domain), str(pos.imgt_pos)) not in bg_set
+        ]
+        if rim_pos:
+            sel = tuple((str(pos.domain), str(pos.imgt_pos)) for pos in rim_pos)
+            idxs = tuple(int(pos.pan_index) for pos in rim_pos)
+            return sel, idxs, tuple(rim_pos)
+    except Exception:  # noqa: BLE001
+        pass
+    return resolve_pan_grid_slots(_FALLBACK_TCR_KIR_RIM_13_SLOTS)
+
 
 _LEGACY_261_TIER_DROPS: dict[str, frozenset[tuple[str, str]]] = {
     "imgt_core61": _LEGACY_261_CORE61_DROP,
@@ -882,8 +960,10 @@ def pan193_grid_specs(
 ) -> tuple[tuple[tuple[str, str], ...], tuple[int, ...], tuple[Any, ...]]:
     """Return ``(slots, pan_indices, metadata_specs)`` for any mhcseqs 2.58/2.61/2.62+ grid mode.
 
-    Native ``mhcseqs >= 2.62.0`` modes: ``imgt_pocket46`` (46), ``imgt_core72`` (72),
-    ``imgt_groove87`` (87), ``imgt_surface100`` (100), ``imgt_full201`` (201).
+    Canonical ``mhcseqs >= 2.62.0`` tier names (preferred): ``pocket`` (46), ``groove_core`` (72),
+    ``binding_groove`` (87), ``groove_surface`` (100), ``groove`` (201).
+    Legacy count-suffixed aliases: ``imgt_pocket46``, ``imgt_core72``, ``imgt_groove87``,
+    ``imgt_surface100``, ``imgt_full201``.
     Backward-compatible ``mhcseqs 2.61.0`` modes: ``imgt_core61`` (61), ``imgt_groove85`` (85),
     ``imgt_surface98`` (98), ``imgt_full197`` (197).
     Backward-compatible ``mhcseqs 2.58.1`` modes: ``imgt_binding97`` (97), ``imgt_full193`` (193).
@@ -914,13 +994,13 @@ def pan193_grid_specs(
             sel_specs = tuple(pos_list)
             return sel, idxs, sel_specs
         except Exception:  # noqa: BLE001
-            if mode == "imgt_pocket46":
+            if mode in ("pocket", "imgt_pocket46"):
                 from mhcseqs.imgt import IMGT_PAN_CLASS_POCKET_SLOTS
 
                 sel = tuple(IMGT_PAN_CLASS_POCKET_SLOTS)
                 idxs = tuple(lookup[s] for s in sel)
                 return sel, idxs, tuple(all_specs[i] for i in idxs)
-            if mode in ("imgt_full197", "imgt_full201"):
+            if mode in ("groove", "imgt_full197", "imgt_full201"):
                 sel = tuple(s for s in all_slots if s not in drop_set) if drop_set else all_slots
                 return resolve_pan_grid_slots(sel)
             raise

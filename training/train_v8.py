@@ -1418,6 +1418,7 @@ def v8_stage_grad_norms(model: PrestoV8) -> dict[str, float]:
             "unspecified_coreceptor",
             "no_coreceptor",
             "tcr_attn.",
+            "q5_rim_encoder.",
             "recog_interact.",
             "effector_interact.",
             "tcell_ordinal_head.",
@@ -1754,12 +1755,28 @@ def compute_v8_tcr_infonce_loss(
     )
     zb_in = z_bind.detach() if model.config.detach_q5_upstream else z_bind
     zm_in = z_mhc.detach() if model.config.detach_q5_upstream else z_mhc
+    rim_bank_m: torch.Tensor | None = None
+    rim_pad_m: torch.Tensor | None = None
+    if model.q5_rim_encoder is not None:
+        rim_sum_m, rim_bank_m, rim_pad_m = model.q5_rim_encoder.encode_mhc_rim(
+            [(r.mhc[0].groove1, r.mhc[0].groove2) for r in selected],
+            enc_states,
+            detach_encoder=bool(model.config.detach_q5_upstream),
+            device=dev,
+            dtype=dt,
+        )
+        zm_in = zm_in + rim_sum_m
     z_tcr_mat = model.tcr_attn.encode_pairwise(zb_in, tcr_keys, enc_pooled, enc_states)  # (M, M, d)
 
     zb_e = zb_in.unsqueeze(1).expand(m_n, m_n, d).reshape(m_n * m_n, d)
     zm_e = zm_in.unsqueeze(1).expand(m_n, m_n, d).reshape(m_n * m_n, d)
     zcr_e = z_cr.unsqueeze(1).expand(m_n, m_n, d).reshape(m_n * m_n, d)
     zt_e = z_tcr_mat.reshape(m_n * m_n, d)
+    if model.q5_rim_encoder is not None and rim_bank_m is not None and rim_pad_m is not None:
+        n_rim = rim_bank_m.size(1)
+        rb_e = rim_bank_m.unsqueeze(1).expand(m_n, m_n, n_rim, d).reshape(m_n * m_n, n_rim, d)
+        rp_e = rim_pad_m.unsqueeze(1).expand(m_n, m_n, n_rim).reshape(m_n * m_n, n_rim)
+        zt_e = zt_e + model.q5_rim_encoder.attend_receptor(zt_e, rb_e, rp_e)
     z_rc = model.recog_interact(zb_e, zm_e, zcr_e, zt_e)
     e_tb = model.output_types.embed_canonical("tcr_binding", device=dev, dtype=dt)
     e_tr = model.output_types.embed_canonical("tcr_response", device=dev, dtype=dt)

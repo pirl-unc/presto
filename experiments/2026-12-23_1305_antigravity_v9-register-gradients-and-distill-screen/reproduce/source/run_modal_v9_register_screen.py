@@ -1,4 +1,4 @@
-"""Launch the 5-arm strict single-factor Presto V9 Register & Teacher Screen on Modal H100!."""
+"""Launch strict single-factor Presto V9 Register, Tier & Q5-Rim Screen on Modal H100!."""
 
 from __future__ import annotations
 
@@ -17,8 +17,6 @@ COMMON_ARGS: list[str] = [
     "M_5.3M",
     "--arch-variant",
     "v8_sliding_softpocket__add_proj",
-    "--groove-grid-mode",
-    "imgt_core72",
     "--direct-pocket-bilinear",
     "--anchor-pinned-bulge",
     "--unified-register-priors",
@@ -92,14 +90,22 @@ COMMON_ARGS: list[str] = [
 ]
 
 ARMS: dict[str, tuple[str, list[str]]] = {
-    "R0": ("R0_reg_anchor_s42", []),
+    "R0": ("R0_reg_anchor_s42", ["--groove-grid-mode", "imgt_core72"]),
     "R1": (
         "R1_boltz_unbounded_s42",
-        ["--coupled-boltzmann-kd", "--boltzmann-kd-residual-bound", "0.0"],
+        [
+            "--groove-grid-mode",
+            "imgt_core72",
+            "--coupled-boltzmann-kd",
+            "--boltzmann-kd-residual-bound",
+            "0.0",
+        ],
     ),
     "R2": (
         "R2_nested_reg_kl_s42",
         [
+            "--groove-grid-mode",
+            "imgt_core72",
             "--nested-consistency-weight",
             "0.15",
             "--nested-kd-weight",
@@ -116,6 +122,8 @@ ARMS: dict[str, tuple[str, list[str]]] = {
     "R3": (
         "R3_boltz_binder_ent_s42",
         [
+            "--groove-grid-mode",
+            "imgt_core72",
             "--coupled-boltzmann-kd",
             "--boltzmann-kd-residual-bound",
             "0.0",
@@ -126,6 +134,8 @@ ARMS: dict[str, tuple[str, list[str]]] = {
     "R4": (
         "R4_distill_netmhc_s42",
         [
+            "--groove-grid-mode",
+            "imgt_core72",
             "--coupled-boltzmann-kd",
             "--boltzmann-kd-residual-bound",
             "0.0",
@@ -146,6 +156,64 @@ ARMS: dict[str, tuple[str, list[str]]] = {
             "1.0",
             "--teacher-names-csv",
             "netmhcpan_4_2,netmhciipan_4_3",
+        ],
+    ),
+    "R5": (
+        "R5_synth_R1_R2_s42",
+        [
+            "--groove-grid-mode",
+            "imgt_core72",
+            "--coupled-boltzmann-kd",
+            "--boltzmann-kd-residual-bound",
+            "0.0",
+            "--nested-consistency-weight",
+            "0.15",
+            "--nested-kd-weight",
+            "1.0",
+            "--nested-register-kl-weight",
+            "1.0",
+            "--nested-batch-pairs",
+            "24",
+            "--use-crystal-registers",
+            "--core-align-weight",
+            "0.10",
+        ],
+    ),
+    "R6": (
+        "R6_binding_groove87_s42",
+        [
+            "--groove-grid-mode",
+            "binding_groove",
+            "--nested-consistency-weight",
+            "0.15",
+            "--nested-kd-weight",
+            "1.0",
+            "--nested-register-kl-weight",
+            "1.0",
+            "--nested-batch-pairs",
+            "24",
+            "--use-crystal-registers",
+            "--core-align-weight",
+            "0.10",
+        ],
+    ),
+    "R7": (
+        "R7_bg87_q5rim13_s42",
+        [
+            "--groove-grid-mode",
+            "binding_groove",
+            "--q5-tcr-kir-rim",
+            "--nested-consistency-weight",
+            "0.15",
+            "--nested-kd-weight",
+            "1.0",
+            "--nested-register-kl-weight",
+            "1.0",
+            "--nested-batch-pairs",
+            "24",
+            "--use-crystal-registers",
+            "--core-align-weight",
+            "0.10",
         ],
     ),
 }

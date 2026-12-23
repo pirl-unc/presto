@@ -1354,6 +1354,7 @@ def run_presto_v6(
     unified_register_priors: bool = False,
     groove_grid_per_chain: int = 32,
     groove_grid_mode: str = "resample",
+    q5_tcr_kir_rim: bool = False,
     direct_pocket_bilinear: bool = False,
     physical_mz_im: bool = False,
     balanced_wave11_phys: bool = False,
@@ -1583,6 +1584,8 @@ def run_presto_v6(
         extra_id_cfg["grid_per_chain"] = int(groove_grid_per_chain)
     if str(groove_grid_mode) != "resample":
         extra_id_cfg["grid_mode"] = str(groove_grid_mode)
+    if bool(q5_tcr_kir_rim):
+        extra_id_cfg["q5_rim"] = True
     if bool(physical_mz_im):
         extra_id_cfg["phys_mz_im"] = True
     if bool(balanced_wave11_phys):
@@ -2486,6 +2489,7 @@ def run_presto_v6(
             unified_register_priors=bool(unified_register_priors),
             groove_grid_per_chain=int(groove_grid_per_chain),
             groove_grid_mode=str(groove_grid_mode),
+            q5_tcr_kir_rim=bool(q5_tcr_kir_rim),
             direct_pocket_bilinear=bool(direct_pocket_bilinear),
             physical_mz_im=bool(physical_mz_im),
             groove_topology_dropout_p=float(groove_topology_dropout_p),
@@ -3860,6 +3864,7 @@ def main(
     unified_register_priors: bool = False,
     groove_grid_per_chain: int = 32,
     groove_grid_mode: str = "resample",
+    q5_tcr_kir_rim: bool = False,
     direct_pocket_bilinear: bool = False,
     physical_mz_im: bool = False,
     balanced_wave11_phys: bool = False,
@@ -3974,6 +3979,7 @@ def main(
         unified_register_priors=unified_register_priors,
         groove_grid_per_chain=groove_grid_per_chain,
         groove_grid_mode=groove_grid_mode,
+        q5_tcr_kir_rim=q5_tcr_kir_rim,
         direct_pocket_bilinear=direct_pocket_bilinear,
         physical_mz_im=physical_mz_im,
         balanced_wave11_phys=balanced_wave11_phys,

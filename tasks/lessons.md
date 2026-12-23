@@ -1,5 +1,11 @@
 # Lessons
 
+## 2026-12-23
+
+- **Unsupervised sliding 9-mer register heads suffer a ±1 frame-gauge symmetry ambiguity unless anchored (`R0`–`R3` forensics):** Without frame-pinning, `R0` drifted `92/151` PDB complexes into the `+1` shifted frame (`VAL agree=16.4%`, `±1=90.6%`), `R1` split 75/60 between `0` and `+1`, and unpinned binder-entropy sharpening (`R3`) locked in the wrong `+1` frame (`H/Hmax=0.173`, `VAL agree=12.7%`). Pinning the crystallographic frame with pure wet-lab Hitlist `v13` monoallelic Class II nested-set shifted-register KL (`68,714` sister pairs across `100` alleles) + exact PDB crystal candidate CE (`R2_nested_reg_kl`) locked **`150/151 (99.3%)`** into `0`-shift (`+5rand_N=98.7%`, `+5rand_C=98.0%`, `DRB3/4/5=87.5%`) and immediately jumped `1:99 II` **`+26.9 pp` at Step 500** and **`+11.5 pp` at Step 1,500 (`84.6%` — all-time V9 record)** with zero Class I `IC50` tax (`97.8%`). Always pin the `0`-shift frame BEFORE applying register entropy sharpening.
+- **Pre-bake `mhcseqs data install catalog` in fresh Modal container images:** Fresh `pip install mhcseqs>=2.63.0` containers lack the 63 MB `mhc-full-seqs.csv` database until `mhcseqs data install catalog` runs, causing `resolve_part_b_inputs` to fail on missing `HLA-A*02:01` stalk1. Adding `.run_commands("mhcseqs data install catalog")` caches it permanently in `6.9s`.
+- **Use primitive CLI types (`float = -1.0`, never `float | None`) on Modal `@local_entrypoint` functions**, and read Hitlist `v13` Parquet `presto.mhc_catalog` from `pf.metadata.metadata` (`{"mhc": [...]}`), not `pf.schema_arrow.metadata`.
+
 ## 2026-12-22
 
 - **Never tightly cap `readout(z_bind)` in `coupled_boltzmann_kd` (`boltzmann_kd_residual_bound=0.75` `F7m` lesson):** `F7m_boltzmann_diverse_muon` boosted `1:999 II` `+10.3 pp` (`62.1% -> 72.4%`), `HL74` to an all-time record `128.7%`, and Chicken `BLB` to `0.8215`, but clamping the `readout(z_bind)` residual to `±0.75 log10(nM)` starved Class I quantitative affinity (`pure_q0 = 82.3%`, `prim = 91.2%` vs `F6 99.3%`, with `aff_assay_offset` compensating `+8.9 pp`). Use `boltzmann_kd_residual_bound=0.0` (or `>=2.0`, additive `readout_mu + boltzmann_fe`) to preserve full first-order EM register gradients without capping `readout(z_bind)` dynamic range.

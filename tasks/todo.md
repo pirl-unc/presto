@@ -1,3 +1,12 @@
+# 2026-12-23 Canonical `mhcseqs` Tier Nomenclature, `binding_groove` (87aa) & Partitioned `Q5` 13-Slot TCR/KIR Rim (`R6`, `R7`)
+
+- [x] **Step 1 — Align `mhcseqs` Nomenclature & Implement `Q5RimEncoder` (`models/imgt_groove.py`, `models/presto_v8.py`, `training/train_v8.py`, `scripts/runplz_presto_v6.py`):** Promoted canonical `mhcseqs` tier names (`pocket` 46, `groove_core` 72, `binding_groove` 87, `groove_surface` 100, `groove` 201) with full backward-compatible legacy aliases, added `tcr_kir_rim_grid_specs()` (`groove_surface \ binding_groove`, 13 slots), and implemented zero-init causal `Q5RimEncoder` routing the 13 α1/α2/β1 TCR/KIR rim slots strictly into Stage-5 recognition (`dock_unique`, `NK/KIR`, `T-cell`, `TCR`, `tcr_infonce`, `predict_panel`) with zero Q0 contamination.
+- [x] **Step 2 — Unit Tests, Parity, Gradient Isolation, Lint & Type Check (`tests/test_mhcseqs_tiers_and_q5_rim.py`):** Verified all 5 canonical tiers, exact 87 ∪ 13 = 100 disjoint partition, 0-param opt-out, step-0 exact parity, `<1e-5` `forward_batch` vs `predict_panel` parity, non-zero NK/TCR rim gradients, exact `0.0` upstream Q0/encoder gradient leak when `detach_q5_upstream=True`, and checkpoint round-trip (`32/32` pytest across 5 suites, `ruff check`/`format`, and `ty check --error-on-warning` all clean).
+- [ ] **Step 3 — Commit & Launch Strict 1-Factor `R6_binding_groove` (87aa) + `R7_bg87_q5rim13` (87 + 13 Partitioned `groove_surface`) on Modal `H100!`:** Add `R6`/`R7` to the register screen launcher, launch on Modal `H100!`, confirm live Step-25 telemetry, and check `R4`/`R5` status.
+- [ ] **Step 4 — Harvest `R4`–`R7` & Full Closeout:** Harvest all arms, run `eval_register_accuracy.py` + paired bootstraps, close out experiment `README.md` & `experiment_log.md`, and promote the proven winning recipe to Tier-2 `Detailed`.
+
+---
+
 # 2026-12-23 Visible Binding Registers, Pure Register-Gradient Levers & Calibrated Teacher Assay/Register Heads
 
 Spec: [2026-12-23_v9-register-gradients-output-and-teacher-heads.md](../experiments/agents/claude/plans/2026-12-23_v9-register-gradients-output-and-teacher-heads.md)

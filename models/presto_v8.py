@@ -60,6 +60,7 @@ from .imgt_groove import (
     init_imgt_core_groove_contact_logits,
     pan193_grid_specs,
     resolve_pan_grid_slots,
+    tcr_kir_rim_grid_specs,
 )
 from .ms_assay import (
     MS_ASSAY_AXES,
@@ -1966,6 +1967,144 @@ class _LocalizedTCRAttention(nn.Module):
         return self.fuse(torch.cat([ctx, pa_e, pb_e, flg_e], dim=-1))
 
 
+class Q5RimEncoder(nn.Module):
+    """Dedicated Q5 MHC TCR/KIR helix-rim encoder (exact ``groove_surface \\ binding_groove``).
+
+    Reuses the single cached ``mhcseqs`` pan-class alignment per MHC to route the 13 upward/
+    outward α1/α2/β1 helix-rim slots (Bw4 α79/82/83 + TCR clamp α65/71/72/155/158) strictly into
+    Stage-5 recognition (NK/KIR/CD8/CD4 docking, population T-cell immunogenicity, and paired
+    pMHC:TCR recognition) — keeping Stage-1 Q0 peptide binding free of rim memorization while
+    giving Q5 exact, unblurred residue-level rim identity with zero extra user inputs.
+
+    Both residual outputs (ordered slot-preserving ``rim_summary [U, d]`` and receptor-to-rim
+    cross-attention ``attend_receptor [B, d]``) are zero-initialized so step-0 behavior matches
+    ``q5_tcr_kir_rim=False`` identically while carrying full O(1) step-1 gradients.
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        rim_slots: tuple[tuple[str, str], ...],
+        *,
+        n_heads: int = 8,
+        dropout: float = 0.1,
+    ) -> None:
+        super().__init__()
+        norm_slots, rim_indices, _ = resolve_pan_grid_slots(rim_slots)
+        self.d_model = int(d_model)
+        self.n_heads = int(n_heads) if (self.d_model % int(n_heads) == 0) else 4
+        self.d_head = self.d_model // self.n_heads
+        self.rim_slots: tuple[tuple[str, str], ...] = norm_slots
+        self.rim_indices: tuple[int, ...] = rim_indices
+        self.n_rim: int = len(norm_slots)
+
+        self.rim_aa_emb = nn.Embedding(IMGT_AA_VOCAB_SIZE, self.d_model)
+        nn.init.normal_(self.rim_aa_emb.weight, std=1.0 / math.sqrt(float(self.d_model)))
+        self.rim_aa_proj = nn.Linear(self.d_model, self.d_model, bias=False)
+        self.rim_slot_emb = nn.Embedding(self.n_rim, self.d_model)
+        nn.init.normal_(self.rim_slot_emb.weight, std=0.2)
+        self.rim_norm = nn.LayerNorm(self.d_model)
+
+        # Ordered slot-preserving MHC rim summary (zero-init residual into z_mhc_q5)
+        d_slot = max(16, self.d_model // 8)
+        self.slot_compress = nn.Linear(self.d_model, d_slot, bias=False)
+        self.summary_mlp = nn.Sequential(
+            nn.LayerNorm(self.n_rim * d_slot),
+            nn.Linear(self.n_rim * d_slot, self.d_model),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(self.d_model, self.d_model),
+        )
+        summary_out = self.summary_mlp[-1]
+        assert isinstance(summary_out, nn.Linear)
+        nn.init.zeros_(summary_out.weight)
+        nn.init.zeros_(summary_out.bias)
+
+        # Receptor (NK/KIR/CD8/CD4 or TCR) -> 13-slot MHC rim cross-attention (zero-init residual)
+        self.q_norm = nn.LayerNorm(self.d_model)
+        self.kv_norm = nn.LayerNorm(self.d_model)
+        self.to_q = nn.Linear(self.d_model, self.d_model, bias=False)
+        self.to_k = nn.Linear(self.d_model, self.d_model, bias=False)
+        self.to_v = nn.Linear(self.d_model, self.d_model, bias=False)
+        self.attn_out = nn.Linear(self.d_model, self.d_model)
+        nn.init.zeros_(self.attn_out.weight)
+        nn.init.zeros_(self.attn_out.bias)
+
+    def encode_mhc_rim(
+        self,
+        unique_mhc_grooves: Sequence[tuple[str, str]],
+        enc_states: Mapping[str, torch.Tensor],
+        *,
+        detach_encoder: bool = False,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return ``(rim_summary [U, d], rim_bank [U, R, d], rim_pad [U, R])`` for unique MHCs."""
+        u = len(unique_mhc_grooves)
+        r = self.n_rim
+        d = self.d_model
+        aa_arr = np.empty((u, r), dtype=np.int64)
+        ctx_list: list[torch.Tensor] = []
+        for ui, (g1, g2) in enumerate(unique_mhc_grooves):
+            aa_i, h1_c, h1_q, h2_c, h2_q, _ins = _align_groove_indices_arrays(
+                g1, g2, self.rim_indices
+            )
+            aa_arr[ui] = aa_i
+            r_ctx = torch.zeros((r, d), device=device, dtype=dtype)
+            if h1_c.size > 0 and g1 in enc_states:
+                st1 = enc_states[g1].detach() if detach_encoder else enc_states[g1]
+                r_ctx = r_ctx.index_copy(
+                    0,
+                    torch.from_numpy(h1_c).to(device=device),
+                    st1.index_select(0, torch.from_numpy(h1_q).to(device=device)).to(dtype=dtype),
+                )
+            if h2_c.size > 0 and g2 in enc_states:
+                st2 = enc_states[g2].detach() if detach_encoder else enc_states[g2]
+                r_ctx = r_ctx.index_copy(
+                    0,
+                    torch.from_numpy(h2_c).to(device=device),
+                    st2.index_select(0, torch.from_numpy(h2_q).to(device=device)).to(dtype=dtype),
+                )
+            ctx_list.append(r_ctx)
+        ctx_bank = torch.stack(ctx_list, dim=0)  # (U, R, d)
+        aa_t = torch.from_numpy(aa_arr).to(device=device)  # (U, R)
+        slot_e = self.rim_slot_emb.weight.to(device=device, dtype=dtype).unsqueeze(0)
+        aa_e = self.rim_aa_proj(self.rim_aa_emb(aa_t).to(dtype=dtype))
+        rim_bank = self.rim_norm(ctx_bank + aa_e + slot_e)  # (U, R, d)
+        rim_pad = aa_t == 20  # True where structural gap '-'
+
+        slot_valid = (~rim_pad).to(dtype=dtype).unsqueeze(-1)  # (U, R, 1)
+        flat = (self.slot_compress(rim_bank) * slot_valid).reshape(u, -1)
+        rim_summary = self.summary_mlp(flat).to(dtype=dtype)  # (U, d), exact 0 at step 0
+        return rim_summary, rim_bank, rim_pad
+
+    def attend_receptor(
+        self,
+        q_rec: torch.Tensor,
+        rim_bank: torch.Tensor,
+        rim_pad: torch.Tensor,
+    ) -> torch.Tensor:
+        """Cross-attend receptor ``q_rec [B, d]`` over ``rim_bank [B, R, d]`` -> ``[B, d]``."""
+        b, d = q_rec.shape
+        r = rim_bank.size(1)
+        h = self.n_heads
+        dh = self.d_head
+        dt = q_rec.dtype
+
+        q = self.to_q(self.q_norm(q_rec)).view(b, h, dh)
+        kv = self.kv_norm(rim_bank.to(dtype=dt))
+        k = self.to_k(kv).view(b, r, h, dh)
+        v = self.to_v(kv).view(b, r, h, dh)
+        scores = torch.einsum("bhd,brhd->bhr", q.float(), k.float()) * (1.0 / math.sqrt(float(dh)))
+        all_pad = rim_pad.all(dim=-1)  # (B,) guard against degenerate all-gap inputs
+        safe_pad = torch.where(all_pad.unsqueeze(-1), torch.zeros_like(rim_pad), rim_pad)
+        scores = scores.masked_fill(safe_pad.unsqueeze(1), -1e4)
+        attn = F.softmax(scores, dim=-1).to(dtype=dt)
+        ctx = torch.einsum("bhr,brhd->bhd", attn, v).reshape(b, d)
+        out = self.attn_out(ctx)
+        return out * (~all_pad).to(dtype=dt).unsqueeze(-1)
+
+
 _AA_ASCII_LUT = np.zeros(128, dtype=np.int64)
 for _idx, _ch in enumerate(AA, start=1):
     _AA_ASCII_LUT[ord(_ch)] = _idx
@@ -2163,6 +2302,8 @@ class PrestoV8Config:
     groove_grid_per_chain: int = 32
     groove_grid_mode: str = "resample"
     groove_grid_slots: tuple[tuple[str, str], ...] = ()
+    q5_tcr_kir_rim: bool = False
+    q5_rim_slots: tuple[tuple[str, str], ...] = ()
     direct_pocket_bilinear: bool = False
     physical_mz_im: bool = False
     groove_topology_dropout_p: float = 0.0
@@ -2216,6 +2357,12 @@ class PrestoV8Config:
                 self,
                 "groove_grid_slots",
                 tuple((str(h), str(p)) for h, p in self.groove_grid_slots),
+            )
+        if self.q5_rim_slots:
+            object.__setattr__(
+                self,
+                "q5_rim_slots",
+                tuple((str(h), str(p)) for h, p in self.q5_rim_slots),
             )
 
 
@@ -3955,6 +4102,18 @@ class PrestoV8(nn.Module):
         self.tcr_attn = _LocalizedTCRAttention(
             d, n_heads=self.config.n_heads, n_slots=int(self.config.n_tcr_slots)
         )
+        if self.config.q5_tcr_kir_rim:
+            rim_slots = self.config.q5_rim_slots or tcr_kir_rim_grid_specs()[0]
+            if not self.config.q5_rim_slots:
+                self.config = replace(self.config, q5_rim_slots=rim_slots)
+            self.q5_rim_encoder: Q5RimEncoder | None = Q5RimEncoder(
+                d,
+                rim_slots,
+                n_heads=self.config.n_heads,
+                dropout=self.config.dropout,
+            )
+        else:
+            self.q5_rim_encoder = None
         self.recog_interact = InteractionNode(
             (d, d, d, d), d, mode=imode, dropout=self.config.dropout
         )
@@ -5208,6 +5367,9 @@ class PrestoV8(nn.Module):
 
         q0_out: dict[str, torch.Tensor] | None = None
         z_mhc_u: torch.Tensor | None = None
+        z_mhc_q5_u: torch.Tensor | None = None
+        rim_bank_u: torch.Tensor | None = None
+        rim_pad_u: torch.Tensor | None = None
         z_pres_c: torch.Tensor | None = None
         dock_unique: dict[str, torch.Tensor] = {}
 
@@ -5400,14 +5562,30 @@ class PrestoV8(nn.Module):
                 .expand(z_mhc_u.size(0), -1)
             )
             z_mhc_q5_u = z_mhc_u.detach() if self.config.detach_q5_upstream else z_mhc_u
+            if self.q5_rim_encoder is not None:
+                rim_sum_u, rim_bank_u, rim_pad_u = self.q5_rim_encoder.encode_mhc_rim(
+                    [(m[0], m[1]) for m in unique_mhc4d],
+                    enc_states,
+                    detach_encoder=bool(self.config.detach_q5_upstream),
+                    device=dev,
+                    dtype=dt,
+                )
+                z_mhc_q5_u = z_mhc_q5_u + rim_sum_u
             for rec in resolved_recs:
                 if rec.name not in dock_rec_names:
                     continue
                 rv = rec_vecs[rec.name]
+                rv_u = rv.unsqueeze(0).expand(z_mhc_u.size(0), -1)
+                if (
+                    self.q5_rim_encoder is not None
+                    and rim_bank_u is not None
+                    and rim_pad_u is not None
+                ):
+                    rv_u = rv_u + self.q5_rim_encoder.attend_receptor(rv_u, rim_bank_u, rim_pad_u)
                 z_d = self.recog_interact(
                     z_zero_u,
                     z_mhc_q5_u,
-                    rv.unsqueeze(0).expand(z_mhc_u.size(0), -1),
+                    rv_u,
                     z_pop_tcr_u,
                 )
                 d_mu, _ = self.readout(z_d, e_dock.unsqueeze(0).expand(z_mhc_u.size(0), -1))
@@ -5655,10 +5833,17 @@ class PrestoV8(nn.Module):
                 [cand_mhc4d_ids[row_best_q0[r_i]] for r_i in r_ids], dtype=torch.long, device=dev
             )
             zb_nk = q0_out["z_bind"].index_select(0, pi_t)
-            zm_nk = z_mhc_u.index_select(0, mi_t)
             if self.config.detach_q5_upstream:
                 zb_nk = zb_nk.detach()
-                zm_nk = zm_nk.detach()
+            zm_nk = (
+                z_mhc_q5_u.index_select(0, mi_t)
+                if z_mhc_q5_u is not None
+                else (
+                    z_mhc_u.index_select(0, mi_t).detach()
+                    if self.config.detach_q5_upstream
+                    else z_mhc_u.index_select(0, mi_t)
+                )
+            )
             rv_l: list[torch.Tensor] = []
             for r_i, rec_alias in g_nk:
                 row_sp = resolve_row_immune_species(rows[r_i])
@@ -5671,12 +5856,19 @@ class PrestoV8(nn.Module):
                     rr = resolve_receptor(rec_alias)
                     rv = rec_vecs[rr.name]
                 rv_l.append(rv)
+            rv_nk = torch.stack(rv_l, dim=0)
+            if self.q5_rim_encoder is not None and rim_bank_u is not None and rim_pad_u is not None:
+                rv_nk = rv_nk + self.q5_rim_encoder.attend_receptor(
+                    rv_nk,
+                    rim_bank_u.index_select(0, mi_t),
+                    rim_pad_u.index_select(0, mi_t),
+                )
             z_pop_tcr = (
                 self.tcr_attn.population_repertoire_tcr.to(device=dev, dtype=dt)
                 .unsqueeze(0)
                 .expand(len(r_ids), -1)
             )
-            z_rc = self.recog_interact(zb_nk, zm_nk, torch.stack(rv_l, dim=0), z_pop_tcr)
+            z_rc = self.recog_interact(zb_nk, zm_nk, rv_nk, z_pop_tcr)
             e_t = (
                 self.output_types.embed_canonical("receptor_docking", device=dev, dtype=dt)
                 .unsqueeze(0)
@@ -5712,14 +5904,27 @@ class PrestoV8(nn.Module):
                 [cand_mhc4d_ids[row_best_q0[r_i]] for r_i in r_ids], dtype=torch.long, device=dev
             )
             zb_q5 = q0_out["z_bind"].index_select(0, pi_t)
-            zm_q5 = z_mhc_u.index_select(0, mi_t)
             if self.config.detach_q5_upstream:
                 zb_q5 = zb_q5.detach()
-                zm_q5 = zm_q5.detach()
+            zm_q5 = (
+                z_mhc_q5_u.index_select(0, mi_t)
+                if z_mhc_q5_u is not None
+                else (
+                    z_mhc_u.index_select(0, mi_t).detach()
+                    if self.config.detach_q5_upstream
+                    else z_mhc_u.index_select(0, mi_t)
+                )
+            )
             z_cr_b = torch.stack([row_cr_vecs[r_i] for r_i in r_ids], dim=0)
             z_tcr_b = self.tcr_attn.encode_batch(
                 zb_q5, [(rows[r_i].tcr_a, rows[r_i].tcr_b) for r_i in r_ids], enc_pooled, enc_states
             )
+            if self.q5_rim_encoder is not None and rim_bank_u is not None and rim_pad_u is not None:
+                z_tcr_b = z_tcr_b + self.q5_rim_encoder.attend_receptor(
+                    z_tcr_b,
+                    rim_bank_u.index_select(0, mi_t),
+                    rim_pad_u.index_select(0, mi_t),
+                )
             z_rc_b = self.recog_interact(zb_q5, zm_q5, z_cr_b, z_tcr_b)
             ctxs_b = [rows[r_i].context for r_i in r_ids]
             e_tc_mod = self.output_types.embed_tcell_protocols_batch(
@@ -5761,16 +5966,29 @@ class PrestoV8(nn.Module):
             )
             bc_sf_t = torch.tensor(bc_sf_l, dtype=torch.long, device=dev)
             zb_sf = q0_out["z_bind"].index_select(0, pi_sf_t)
-            zm_sf = z_mhc_u.index_select(0, mi_sf_t)
             zp_sf = z_pres_c.index_select(0, bc_sf_t)
             if self.config.detach_q5_upstream:
                 zb_sf = zb_sf.detach()
-                zm_sf = zm_sf.detach()
                 zp_sf = zp_sf.detach()
+            zm_sf = (
+                z_mhc_q5_u.index_select(0, mi_sf_t)
+                if z_mhc_q5_u is not None
+                else (
+                    z_mhc_u.index_select(0, mi_sf_t).detach()
+                    if self.config.detach_q5_upstream
+                    else z_mhc_u.index_select(0, mi_sf_t)
+                )
+            )
             z_cr_b = torch.stack([row_cr_vecs[r_i] for r_i in r_ids], dim=0)
             z_tcr_b = self.tcr_attn.encode_batch(
                 zb_sf, [(rows[r_i].tcr_a, rows[r_i].tcr_b) for r_i in r_ids], enc_pooled, enc_states
             )
+            if self.q5_rim_encoder is not None and rim_bank_u is not None and rim_pad_u is not None:
+                z_tcr_b = z_tcr_b + self.q5_rim_encoder.attend_receptor(
+                    z_tcr_b,
+                    rim_bank_u.index_select(0, mi_sf_t),
+                    rim_pad_u.index_select(0, mi_sf_t),
+                )
             z_rc_b = self.recog_interact(zb_sf, zm_sf, z_cr_b, z_tcr_b)
             z_eff_b = self.effector_interact(z_rc_b, zp_sf)
             ctxs_b = [rows[r_i].context for r_i in r_ids]
@@ -5817,9 +6035,20 @@ class PrestoV8(nn.Module):
             c_cr = torch.stack(row_cr_vecs, dim=0).index_select(0, cand_row_t)
             c_tcr_pairs = [(rows[ri].tcr_a, rows[ri].tcr_b) for ri in cand_row_ids]
             c_z_tcr = self.tcr_attn.encode_batch(c_zbind_q5, c_tcr_pairs, enc_pooled, enc_states)
+            c_zmhc_q5 = (
+                z_mhc_q5_u.index_select(0, cand_m4_t)
+                if z_mhc_q5_u is not None
+                else z_mhc_u.index_select(0, cand_m4_t)
+            )
+            if self.q5_rim_encoder is not None and rim_bank_u is not None and rim_pad_u is not None:
+                c_z_tcr = c_z_tcr + self.q5_rim_encoder.attend_receptor(
+                    c_z_tcr,
+                    rim_bank_u.index_select(0, cand_m4_t),
+                    rim_pad_u.index_select(0, cand_m4_t),
+                )
             z_rc_c = self.recog_interact(
                 c_zbind_q5,
-                z_mhc_u.index_select(0, cand_m4_t),
+                c_zmhc_q5,
                 c_cr,
                 c_z_tcr,
             )
@@ -5885,6 +6114,9 @@ class PrestoV8(nn.Module):
             "enc_pooled": enc_pooled,
             "enc_states": None if self.training else enc_states,
             "z_mhc_u": z_mhc_u,
+            "z_mhc_q5_u": z_mhc_q5_u,
+            "rim_bank_u": rim_bank_u,
+            "rim_pad_u": rim_pad_u,
             "z_pres_c": z_pres_c,
             "row_cr_vecs": row_cr_vecs,
         }
@@ -6354,6 +6586,9 @@ class PrestoV8(nn.Module):
         dt = next(self.parameters()).dtype
         q0 = b["q0"]
         z_mhc_u: torch.Tensor | None = b.get("z_mhc_u")
+        z_mhc_q5_u: torch.Tensor | None = b.get("z_mhc_q5_u")
+        rim_bank_u: torch.Tensor | None = b.get("rim_bank_u")
+        rim_pad_u: torch.Tensor | None = b.get("rim_pad_u")
         z_pres_c: torch.Tensor | None = b.get("z_pres_c")
         z_proc_ctx: torch.Tensor = b["z_proc_ctx"]
         row_cr_vecs: Sequence[torch.Tensor] = b["row_cr_vecs"]
@@ -6559,6 +6794,8 @@ class PrestoV8(nn.Module):
 
             # Receptors panel: docking + innate immunogenicity (given coreceptor) + pMHC:TCR
             dock_d = {rn: dv[mi_q0] for rn, dv in dock_unique.items()}
+            z_m_q0_q5 = z_mhc_q5_u[mi_q0] if z_mhc_q5_u is not None else z_m_q0
+            z_m_sf_q5 = z_mhc_q5_u[mi_sf] if z_mhc_q5_u is not None else z_m_sf
             e_tc_mod = self.output_types.embed_tcell_protocol(row.context, device=dev, dtype=dt) + (
                 e_cont
             )
@@ -6568,8 +6805,27 @@ class PrestoV8(nn.Module):
                 if is_exog_deliv
                 else e_tc_mod
             )
-            z_rc_innate_q0 = self.recog_interact(z_b_q0, z_m_q0, z_cr, z_pop_tcr)
-            z_rc_innate_sf = self.recog_interact(z_b_sf, z_m_sf, z_cr, z_pop_tcr)
+            if self.q5_rim_encoder is not None and rim_bank_u is not None and rim_pad_u is not None:
+                z_pop_q0 = z_pop_tcr + self.q5_rim_encoder.attend_receptor(
+                    z_pop_tcr.unsqueeze(0),
+                    rim_bank_u[mi_q0 : mi_q0 + 1],
+                    rim_pad_u[mi_q0 : mi_q0 + 1],
+                ).squeeze(0)
+                z_pop_sf = (
+                    z_pop_q0
+                    if mi_sf == mi_q0
+                    else z_pop_tcr
+                    + self.q5_rim_encoder.attend_receptor(
+                        z_pop_tcr.unsqueeze(0),
+                        rim_bank_u[mi_sf : mi_sf + 1],
+                        rim_pad_u[mi_sf : mi_sf + 1],
+                    ).squeeze(0)
+                )
+            else:
+                z_pop_q0 = z_pop_tcr
+                z_pop_sf = z_pop_tcr
+            z_rc_innate_q0 = self.recog_interact(z_b_q0, z_m_q0_q5, z_cr, z_pop_q0)
+            z_rc_innate_sf = self.recog_interact(z_b_sf, z_m_sf_q5, z_cr, z_pop_sf)
             z_eff_innate = (
                 z_rc_innate_q0
                 if is_exog_deliv
@@ -6606,12 +6862,32 @@ class PrestoV8(nn.Module):
                         z_b_sf.unsqueeze(0), [(row.tcr_a, row.tcr_b)], enc_pooled, enc_states
                     ).squeeze(0)
                 )
-                z_rc_tcr_q0 = self.recog_interact(z_b_q0, z_m_q0, z_cr, z_tcr_q0)
+                if (
+                    self.q5_rim_encoder is not None
+                    and rim_bank_u is not None
+                    and rim_pad_u is not None
+                ):
+                    z_tcr_q0 = z_tcr_q0 + self.q5_rim_encoder.attend_receptor(
+                        z_tcr_q0.unsqueeze(0),
+                        rim_bank_u[mi_q0 : mi_q0 + 1],
+                        rim_pad_u[mi_q0 : mi_q0 + 1],
+                    ).squeeze(0)
+                    z_tcr_sf = (
+                        z_tcr_q0
+                        if (pi_sf == pi_q0 and mi_sf == mi_q0)
+                        else z_tcr_sf
+                        + self.q5_rim_encoder.attend_receptor(
+                            z_tcr_sf.unsqueeze(0),
+                            rim_bank_u[mi_sf : mi_sf + 1],
+                            rim_pad_u[mi_sf : mi_sf + 1],
+                        ).squeeze(0)
+                    )
+                z_rc_tcr_q0 = self.recog_interact(z_b_q0, z_m_q0_q5, z_cr, z_tcr_q0)
                 z_eff_tcr = (
                     z_rc_tcr_q0
                     if is_exog_deliv
                     else self.effector_interact(
-                        self.recog_interact(z_b_sf, z_m_sf, z_cr, z_tcr_sf), z_pres_c[bc_sf]
+                        self.recog_interact(z_b_sf, z_m_sf_q5, z_cr, z_tcr_sf), z_pres_c[bc_sf]
                     )
                 )
             else:
@@ -6974,31 +7250,37 @@ def initialize_v8_structural_priors(
         _init_aa_emb(model.encoder.embedding)
         if model.ms_backbone is not None:
             _init_aa_emb(model.ms_backbone.embedding)
+
+        def _init_imgt_aa_emb(emb: nn.Embedding, seed_val: int) -> None:
+            w_imgt = emb.weight.data
+            if w_imgt.size(0) < 20:
+                return
+            d_e = w_imgt.size(1)
+            orig_rms = float(w_imgt[:20].float().pow(2).mean().sqrt().item())
+            target_rms = orig_rms if orig_rms > 1e-4 else (1.0 / math.sqrt(float(d_e)))
+            gen = torch.Generator(device="cpu").manual_seed(seed_val)
+            proj_q, _ = torch.linalg.qr(torch.randn((d_e, 20), generator=gen))
+            proj_q = proj_q.to(device=dev, dtype=torch.float32)
+            structured = spec_t @ proj_q.T
+            structured = structured / structured.pow(2).mean().sqrt().clamp_min(1e-6)
+            rand_res = w_imgt[:20].float()
+            rand_res = rand_res / rand_res.pow(2).mean().sqrt().clamp_min(1e-6)
+            blended = 0.78 * structured + 0.22 * rand_res
+            blended = blended * (target_rms / blended.pow(2).mean().sqrt().clamp_min(1e-6))
+            w_imgt[:20].copy_(blended.to(dtype=w_imgt.dtype))
+            # Keep structural gap '-' (20) and missing 'X' (21) strictly distinct non-zero!
+            for sp_idx in (20, 21):
+                if sp_idx < w_imgt.size(0):
+                    v_sp = w_imgt[sp_idx].float()
+                    v_rms = float(v_sp.pow(2).mean().sqrt().item())
+                    if v_rms > 1e-6:
+                        w_imgt[sp_idx].copy_((v_sp * (target_rms / v_rms)).to(dtype=w_imgt.dtype))
+
         if model.q0_imgt_aa_emb is not None:
-            w_imgt = model.q0_imgt_aa_emb.weight.data
-            if w_imgt.size(0) >= 20:
-                d_e = w_imgt.size(1)
-                orig_rms = float(w_imgt[:20].float().pow(2).mean().sqrt().item())
-                target_rms = orig_rms if orig_rms > 1e-4 else (1.0 / math.sqrt(float(d_e)))
-                gen = torch.Generator(device="cpu").manual_seed(20261221)
-                proj_q, _ = torch.linalg.qr(torch.randn((d_e, 20), generator=gen))
-                proj_q = proj_q.to(device=dev, dtype=torch.float32)
-                structured = spec_t @ proj_q.T
-                structured = structured / structured.pow(2).mean().sqrt().clamp_min(1e-6)
-                rand_res = w_imgt[:20].float()
-                rand_res = rand_res / rand_res.pow(2).mean().sqrt().clamp_min(1e-6)
-                blended = 0.78 * structured + 0.22 * rand_res
-                blended = blended * (target_rms / blended.pow(2).mean().sqrt().clamp_min(1e-6))
-                w_imgt[:20].copy_(blended.to(dtype=w_imgt.dtype))
-                # Keep structural gap '-' (20) and missing 'X' (21) strictly distinct non-zero!
-                for sp_idx in (20, 21):
-                    if sp_idx < w_imgt.size(0):
-                        v_sp = w_imgt[sp_idx].float()
-                        v_rms = float(v_sp.pow(2).mean().sqrt().item())
-                        if v_rms > 1e-6:
-                            w_imgt[sp_idx].copy_(
-                                (v_sp * (target_rms / v_rms)).to(dtype=w_imgt.dtype)
-                            )
+            _init_imgt_aa_emb(model.q0_imgt_aa_emb, 20261221)
+        if model.q5_rim_encoder is not None:
+            _init_imgt_aa_emb(model.q5_rim_encoder.rim_aa_emb, 20261223)
+            receipt["q5_rim_slots"] = int(model.q5_rim_encoder.n_rim)
         receipt["blosum_applied"] = True
 
     # 2. MHC groove slot polymorphism Shannon-entropy prior on _PolyGridBlock + core_groove_gate
