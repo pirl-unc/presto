@@ -3,20 +3,30 @@
   "date": "2026-12-23",
   "agent": "antigravity",
   "git_branch": "feat/v9-generalizing-v13",
-  "git_commit": "03b1eb2c",
+  "git_commit": "e2b20fd3 (R0-R5), 51ff6fd9 (R6-R7)",
   "hardware": {
     "provider": "modal",
     "requested_gpu": "H100!",
+    "observed_gpu": "NVIDIA H100 80GB HBM3 (79.19 GB)",
     "image": "pytorch/pytorch:2.9.1-cuda12.8-cudnn9-runtime"
   },
   "dataset_contract": {
     "unified_corpus_dir": "2026-12-20_presto-v13-unified",
     "hitlist_version": "2.172.0",
     "mhcseqs_version": "2.63.0",
-    "groove_grid_mode": "imgt_core72",
+    "groove_grid_modes": ["groove_core (imgt_core72, R0-R5)", "binding_groove (87aa, R6-R7)", "q5_tcr_kir_rim (13aa, R7)"],
     "test_accessed": false
   },
-  "arms": ["R0_reg_anchor_s42", "R1_boltz_unbounded_s42", "R2_nested_reg_kl_s42", "R3_boltz_binder_ent_s42", "R4_distill_netmhc_s42"],
+  "arms": [
+    "R0_reg_anchor_s42",
+    "R1_boltz_unbounded_s42",
+    "R2_nested_reg_kl_s42",
+    "R3_boltz_binder_ent_s42",
+    "R4_distill_netmhc_s42",
+    "R5_synth_R1_R2_s42",
+    "R6_binding_groove87_s42",
+    "R7_bg87_q5rim13_s42"
+  ],
   "steps": 1500,
   "batch_size": 512,
   "seed": 42

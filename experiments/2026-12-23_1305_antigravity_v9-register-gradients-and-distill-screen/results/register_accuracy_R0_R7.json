@@ -1,0 +1,346 @@
+{
+  "R0_anchor": {
+    "ckpt": "/tmp/presto_r0_r3_ckpts/R0_reg_anchor_s42_last.pt",
+    "pdb": {
+      "orig": {
+        "n": 151.0,
+        "top1_exact": 0.271523178807947,
+        "within_1": 0.9006622516556292,
+        "mean_norm_entropy": 0.7163471721854305,
+        "mean_top1_p": 0.41735538410596024
+      },
+      "+5rand_N": {
+        "n": 151.0,
+        "top1_exact": 0.271523178807947,
+        "within_1": 0.9139072847682119,
+        "mean_norm_entropy": 0.7654470264900665,
+        "mean_top1_p": 0.37762593377483467
+      },
+      "+5rand_C": {
+        "n": 151.0,
+        "top1_exact": 0.052980132450331126,
+        "within_1": 0.4105960264900662,
+        "mean_norm_entropy": 0.8547891390728477,
+        "mean_top1_p": 0.2961977947019867
+      }
+    },
+    "val_vs_netmhciipan": {
+      "n": 244,
+      "agree_exact": 0.16393442622950818,
+      "within_1": 0.9057377049180327,
+      "mean_norm_entropy": 0.7293291803278691,
+      "mean_top1_p": 0.4097031188524588,
+      "by_locus": {
+        "DRB1": {
+          "agree": 0.1323529411764706,
+          "n": 204
+        },
+        "DRB345": {
+          "agree": 0.325,
+          "n": 40
+        }
+      }
+    }
+  },
+  "R1_boltz_unbounded": {
+    "ckpt": "/tmp/presto_r0_r3_ckpts/R1_boltz_unbounded_s42_last.pt",
+    "pdb": {
+      "orig": {
+        "n": 151.0,
+        "top1_exact": 0.4966887417218543,
+        "within_1": 0.9072847682119205,
+        "mean_norm_entropy": 0.6490129735099333,
+        "mean_top1_p": 0.47194059602649024
+      },
+      "+5rand_N": {
+        "n": 151.0,
+        "top1_exact": 0.5562913907284768,
+        "within_1": 0.8344370860927153,
+        "mean_norm_entropy": 0.7064192185430462,
+        "mean_top1_p": 0.4156782384105961
+      },
+      "+5rand_C": {
+        "n": 151.0,
+        "top1_exact": 0.2980132450331126,
+        "within_1": 0.5894039735099338,
+        "mean_norm_entropy": 0.7988289933774845,
+        "mean_top1_p": 0.34196303311258275
+      }
+    },
+    "val_vs_netmhciipan": {
+      "n": 244,
+      "agree_exact": 0.3483606557377049,
+      "within_1": 0.8934426229508197,
+      "mean_norm_entropy": 0.7233214631147542,
+      "mean_top1_p": 0.3853808770491802,
+      "by_locus": {
+        "DRB1": {
+          "agree": 0.3382352941176471,
+          "n": 204
+        },
+        "DRB345": {
+          "agree": 0.4,
+          "n": 40
+        }
+      }
+    }
+  },
+  "R2_nested_reg_kl": {
+    "ckpt": "/tmp/presto_r0_r3_ckpts/R2_nested_reg_kl_s42_last.pt",
+    "pdb": {
+      "orig": {
+        "n": 151.0,
+        "top1_exact": 0.9933774834437086,
+        "within_1": 1.0,
+        "mean_norm_entropy": 0.010177602649006624,
+        "mean_top1_p": 0.9925609139072846
+      },
+      "+5rand_N": {
+        "n": 151.0,
+        "top1_exact": 0.9867549668874173,
+        "within_1": 0.9933774834437086,
+        "mean_norm_entropy": 0.08842353642384106,
+        "mean_top1_p": 0.9427815761589408
+      },
+      "+5rand_C": {
+        "n": 151.0,
+        "top1_exact": 0.9801324503311258,
+        "within_1": 0.9867549668874173,
+        "mean_norm_entropy": 0.05770987417218541,
+        "mean_top1_p": 0.9629875231788079
+      }
+    },
+    "val_vs_netmhciipan": {
+      "n": 244,
+      "agree_exact": 0.8483606557377049,
+      "within_1": 0.9057377049180327,
+      "mean_norm_entropy": 0.43149206557377046,
+      "mean_top1_p": 0.6742123442622958,
+      "by_locus": {
+        "DRB1": {
+          "agree": 0.8431372549019608,
+          "n": 204
+        },
+        "DRB345": {
+          "agree": 0.875,
+          "n": 40
+        }
+      }
+    }
+  },
+  "R3_boltz_binder_ent": {
+    "ckpt": "/tmp/presto_r0_r3_ckpts/R3_boltz_binder_ent_s42_last.pt",
+    "pdb": {
+      "orig": {
+        "n": 151.0,
+        "top1_exact": 0.39072847682119205,
+        "within_1": 0.8940397350993378,
+        "mean_norm_entropy": 0.1861438013245033,
+        "mean_top1_p": 0.8431469271523184
+      },
+      "+5rand_N": {
+        "n": 151.0,
+        "top1_exact": 0.33112582781456956,
+        "within_1": 0.8013245033112583,
+        "mean_norm_entropy": 0.16766460927152324,
+        "mean_top1_p": 0.8654537019867556
+      },
+      "+5rand_C": {
+        "n": 151.0,
+        "top1_exact": 0.15894039735099338,
+        "within_1": 0.5695364238410596,
+        "mean_norm_entropy": 0.2921620529801324,
+        "mean_top1_p": 0.7452222913907286
+      }
+    },
+    "val_vs_netmhciipan": {
+      "n": 244,
+      "agree_exact": 0.12704918032786885,
+      "within_1": 0.8811475409836066,
+      "mean_norm_entropy": 0.1725271803278691,
+      "mean_top1_p": 0.8514328811475402,
+      "by_locus": {
+        "DRB1": {
+          "agree": 0.09803921568627451,
+          "n": 204
+        },
+        "DRB345": {
+          "agree": 0.275,
+          "n": 40
+        }
+      }
+    }
+  },
+  "R4_distill": {
+    "ckpt": "/tmp/presto_r0_r3_ckpts/R4_distill_netmhc_s42_last.pt",
+    "pdb": {
+      "orig": {
+        "n": 151.0,
+        "top1_exact": 0.847682119205298,
+        "within_1": 0.9271523178807947,
+        "mean_norm_entropy": 0.10450149006622521,
+        "mean_top1_p": 0.9122668476821189
+      },
+      "+5rand_N": {
+        "n": 151.0,
+        "top1_exact": 0.7019867549668874,
+        "within_1": 0.8013245033112583,
+        "mean_norm_entropy": 0.17435986092715217,
+        "mean_top1_p": 0.8477425496688743
+      },
+      "+5rand_C": {
+        "n": 151.0,
+        "top1_exact": 0.6622516556291391,
+        "within_1": 0.7350993377483444,
+        "mean_norm_entropy": 0.19759935761589417,
+        "mean_top1_p": 0.8380177549668875
+      }
+    },
+    "val_vs_netmhciipan": {
+      "n": 244,
+      "agree_exact": 0.9467213114754098,
+      "within_1": 0.9877049180327869,
+      "mean_norm_entropy": 0.09197291803278687,
+      "mean_top1_p": 0.9286564631147545,
+      "by_locus": {
+        "DRB1": {
+          "agree": 0.9362745098039216,
+          "n": 204
+        },
+        "DRB345": {
+          "agree": 1.0,
+          "n": 40
+        }
+      }
+    }
+  },
+  "R5_synth_R1R2": {
+    "ckpt": "/tmp/presto_r0_r3_ckpts/R5_synth_R1_R2_s42_last.pt",
+    "pdb": {
+      "orig": {
+        "n": 151.0,
+        "top1_exact": 0.9933774834437086,
+        "within_1": 1.0,
+        "mean_norm_entropy": 0.012661099337748345,
+        "mean_top1_p": 0.9921012649006616
+      },
+      "+5rand_N": {
+        "n": 151.0,
+        "top1_exact": 0.9801324503311258,
+        "within_1": 0.9867549668874173,
+        "mean_norm_entropy": 0.0835849602649006,
+        "mean_top1_p": 0.9464508609271522
+      },
+      "+5rand_C": {
+        "n": 151.0,
+        "top1_exact": 0.9933774834437086,
+        "within_1": 1.0,
+        "mean_norm_entropy": 0.05241323841059604,
+        "mean_top1_p": 0.9711366821192057
+      }
+    },
+    "val_vs_netmhciipan": {
+      "n": 244,
+      "agree_exact": 0.8565573770491803,
+      "within_1": 0.930327868852459,
+      "mean_norm_entropy": 0.42634213524590164,
+      "mean_top1_p": 0.6854169180327869,
+      "by_locus": {
+        "DRB1": {
+          "agree": 0.8529411764705882,
+          "n": 204
+        },
+        "DRB345": {
+          "agree": 0.875,
+          "n": 40
+        }
+      }
+    }
+  },
+  "R6_bg87": {
+    "ckpt": "/tmp/presto_r0_r3_ckpts/R6_binding_groove87_s42_last.pt",
+    "pdb": {
+      "orig": {
+        "n": 151.0,
+        "top1_exact": 0.9933774834437086,
+        "within_1": 1.0,
+        "mean_norm_entropy": 0.009062317880794703,
+        "mean_top1_p": 0.9924912781456956
+      },
+      "+5rand_N": {
+        "n": 151.0,
+        "top1_exact": 0.9668874172185431,
+        "within_1": 0.9735099337748344,
+        "mean_norm_entropy": 0.060115642384105966,
+        "mean_top1_p": 0.9595248211920528
+      },
+      "+5rand_C": {
+        "n": 151.0,
+        "top1_exact": 0.9867549668874173,
+        "within_1": 0.9933774834437086,
+        "mean_norm_entropy": 0.03981470860927153,
+        "mean_top1_p": 0.9746340860927151
+      }
+    },
+    "val_vs_netmhciipan": {
+      "n": 244,
+      "agree_exact": 0.8565573770491803,
+      "within_1": 0.930327868852459,
+      "mean_norm_entropy": 0.411976614754098,
+      "mean_top1_p": 0.6898854262295074,
+      "by_locus": {
+        "DRB1": {
+          "agree": 0.8725490196078431,
+          "n": 204
+        },
+        "DRB345": {
+          "agree": 0.775,
+          "n": 40
+        }
+      }
+    }
+  },
+  "R7_bg87_q5rim13": {
+    "ckpt": "/tmp/presto_r0_r3_ckpts/R7_bg87_q5rim13_s42_last.pt",
+    "pdb": {
+      "orig": {
+        "n": 151.0,
+        "top1_exact": 0.9933774834437086,
+        "within_1": 1.0,
+        "mean_norm_entropy": 0.009549,
+        "mean_top1_p": 0.9924157019867548
+      },
+      "+5rand_N": {
+        "n": 151.0,
+        "top1_exact": 0.9801324503311258,
+        "within_1": 0.9867549668874173,
+        "mean_norm_entropy": 0.07033227814569534,
+        "mean_top1_p": 0.9521384105960268
+      },
+      "+5rand_C": {
+        "n": 151.0,
+        "top1_exact": 0.9933774834437086,
+        "within_1": 1.0,
+        "mean_norm_entropy": 0.04432199337748345,
+        "mean_top1_p": 0.9743470132450333
+      }
+    },
+    "val_vs_netmhciipan": {
+      "n": 244,
+      "agree_exact": 0.8442622950819673,
+      "within_1": 0.9262295081967213,
+      "mean_norm_entropy": 0.40496518032786893,
+      "mean_top1_p": 0.686226036885246,
+      "by_locus": {
+        "DRB1": {
+          "agree": 0.8480392156862745,
+          "n": 204
+        },
+        "DRB345": {
+          "agree": 0.825,
+          "n": 40
+        }
+      }
+    }
+  }
+}
