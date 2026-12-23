@@ -1073,7 +1073,51 @@ class _GrooveParameterizedCoreAttention(nn.Module):
         neg_scaled_k = -beta_p.float().unsqueeze(1) * e_k
         lse_k = torch.logsumexp(neg_scaled_k, dim=1)  # (B,)
         boltzmann_fe = (-lse_k / beta_p.float().clamp_min(1e-3)).to(dtype=dt)
+        cand_log_probs_k = neg_scaled_k - lse_k.unsqueeze(1)  # (B, K)
         cand_probs = F.softmax(neg_scaled_k, dim=1)  # (B, K)
+        if shift_valid is not None:
+            cand_counts_k = shift_valid.float().sum(dim=1)
+            ent_terms_k = torch.where(
+                shift_valid, -(cand_probs * cand_log_probs_k), torch.zeros_like(cand_probs)
+            )
+            flat_mask = shift_valid.reshape(-1)
+        else:
+            cand_counts_k = torch.full((bs,), float(k_cands), device=dev, dtype=torch.float32)
+            ent_terms_k = -(cand_probs * cand_log_probs_k)
+            flat_mask = None
+        reg_entropy = ent_terms_k.sum(dim=1)
+        reg_norm_entropy = torch.where(
+            cand_counts_k > 1.5,
+            reg_entropy / torch.log(cand_counts_k.clamp_min(2.0)),
+            torch.zeros_like(reg_entropy),
+        )
+        pair_ids_k = torch.arange(bs, device=dev, dtype=torch.long).unsqueeze(1).expand(bs, k_cands)
+        starts_k = t0.round().long().clamp_min(0)
+        lens_k = (t1 - t0 + 1.0).round().long().clamp_min(1)
+        if flat_mask is not None:
+            reg_info_ga: dict[str, torch.Tensor] = {
+                "cand_pair_ids": pair_ids_k.reshape(-1)[flat_mask],
+                "cand_starts": starts_k.reshape(-1)[flat_mask],
+                "cand_lens": lens_k.reshape(-1)[flat_mask],
+                "cand_energies": e_k.reshape(-1)[flat_mask],
+                "cand_log_probs": cand_log_probs_k.reshape(-1)[flat_mask],
+                "cand_probs": cand_probs.reshape(-1)[flat_mask],
+                "reg_entropy": reg_entropy,
+                "reg_norm_entropy": reg_norm_entropy,
+                "cand_counts": cand_counts_k,
+            }
+        else:
+            reg_info_ga = {
+                "cand_pair_ids": pair_ids_k.reshape(-1),
+                "cand_starts": starts_k.reshape(-1),
+                "cand_lens": lens_k.reshape(-1),
+                "cand_energies": e_k.reshape(-1),
+                "cand_log_probs": cand_log_probs_k.reshape(-1),
+                "cand_probs": cand_probs.reshape(-1),
+                "reg_entropy": reg_entropy,
+                "reg_norm_entropy": reg_norm_entropy,
+                "cand_counts": cand_counts_k,
+            }
         z_bind = torch.einsum("bk,bkd->bd", cand_probs.to(dtype=dt), z_k)
         pos_w = torch.einsum("bk,bkl->bl", cand_probs, span_box).to(dtype=dt)
 
@@ -1083,6 +1127,7 @@ class _GrooveParameterizedCoreAttention(nn.Module):
             "z_bind": z_bind,
             "pos_w": pos_w,
             "boltzmann_fe": boltzmann_fe,
+            "reg_info": reg_info_ga,
             "geom": {
                 "kappa_n_u": g_u["kappa_n"],
                 "kappa_c_u": g_u["kappa_c"],
@@ -1400,8 +1445,10 @@ class _SlidingRegisterBindingHead(nn.Module):
         n_c = len(cand_pair_idx)
         c_pair_t = torch.tensor(cand_pair_idx, dtype=torch.long, device=dev)
         c_al_t = pair_al_t.index_select(0, c_pair_t)
-        starts_f = torch.tensor(cand_starts, dtype=torch.float32, device=dev)
-        clens_f = torch.tensor(cand_lens, dtype=torch.float32, device=dev)
+        starts_l = torch.tensor(cand_starts, dtype=torch.long, device=dev)
+        lens_l = torch.tensor(cand_lens, dtype=torch.long, device=dev)
+        starts_f = starts_l.float()
+        clens_f = lens_l.float()
         plens_f = torch.tensor(cand_pep_lens, dtype=torch.float32, device=dev)
         oh_n = starts_f
         oh_c = (plens_f - starts_f - clens_f).clamp_min(0.0)
@@ -1672,8 +1719,21 @@ class _SlidingRegisterBindingHead(nn.Module):
             z_cand = z_cand + z_dir.to(dtype=z_cand.dtype)
             e_cand = e_cand - e_dir
         beta_c = beta_p.float().index_select(0, c_pair_t)
-        lse_neg, reg_w = _segment_logsumexp_and_softmax(-beta_c * e_cand, c_pair_t, n_pairs)
+        neg_scaled_c = -beta_c * e_cand
+        lse_neg, reg_w = _segment_logsumexp_and_softmax(neg_scaled_c, c_pair_t, n_pairs)
         boltzmann_fe = (-lse_neg / beta_p.float().clamp_min(1e-3)).to(dtype=dt)
+        cand_log_probs = neg_scaled_c - lse_neg.index_select(0, c_pair_t)
+        reg_entropy = torch.zeros((n_pairs,), device=dev, dtype=torch.float32).index_add_(
+            0, c_pair_t, -(reg_w * cand_log_probs)
+        )
+        cand_counts = torch.zeros((n_pairs,), device=dev, dtype=torch.float32).index_add_(
+            0, c_pair_t, torch.ones_like(reg_w)
+        )
+        reg_norm_entropy = torch.where(
+            cand_counts > 1.5,
+            reg_entropy / torch.log(cand_counts.clamp_min(2.0)),
+            torch.zeros_like(reg_entropy),
+        )
 
         z_bind_dt = z_cand.dtype
         z_bind = torch.zeros((n_pairs, d), device=dev, dtype=z_bind_dt).index_add_(
@@ -1706,6 +1766,17 @@ class _SlidingRegisterBindingHead(nn.Module):
             "z_bind": z_bind,
             "pos_w": pos_w,
             "boltzmann_fe": boltzmann_fe,
+            "reg_info": {
+                "cand_pair_ids": c_pair_t,
+                "cand_starts": starts_l,
+                "cand_lens": lens_l,
+                "cand_energies": e_cand,
+                "cand_log_probs": cand_log_probs,
+                "cand_probs": reg_w,
+                "reg_entropy": reg_entropy,
+                "reg_norm_entropy": reg_norm_entropy,
+                "cand_counts": cand_counts,
+            },
             "geom": {
                 "kappa_n_u": g_u["kappa_n"],
                 "kappa_c_u": g_u["kappa_c"],
@@ -2102,8 +2173,16 @@ class PrestoV8Config:
     topology_gated_aff_offset: bool = False
     aff_fluor_open_bound: float = 0.5
     coupled_boltzmann_kd: bool = False
-    boltzmann_kd_residual_bound: float = 0.75
+    boltzmann_kd_residual_bound: float = 0.0
     binding_mod_bound: float = 0.5
+    enable_teacher_heads: bool = False
+    teacher_names: tuple[str, ...] = (
+        "netmhcpan_4_2",
+        "netmhciipan_4_3",
+        "mhcflurry_2",
+        "pepsickle",
+    )
+    teacher_kd_offset_bound: float = 1.0
     species_vocab: tuple[str, ...] = (
         "Homo sapiens",
         "Mus musculus",
@@ -2152,7 +2231,238 @@ class V8Prediction:
     q3_presentation: dict[str, Any] | None = None
     q4_ms: dict[str, Any] | None = None
     q5_recognition: dict[str, Any] | None = None
+    binding_register: dict[str, Any] | None = None
     diagnostics: dict[str, Any] = field(default_factory=dict)
+
+
+VALID_TEACHER_NAMES: tuple[str, ...] = (
+    "netmhcpan_4_2",
+    "netmhciipan_4_3",
+    "mhcflurry_2",
+    "pepsickle",
+)
+
+
+class TeacherAssayHeads(nn.Module):
+    """Strictly optional calibrated auxiliary readout adapters for external teacher distillation.
+
+    Instantiated on ``PrestoV8`` ONLY when ``enable_teacher_heads=True`` (zero parameters and
+    zero inference overhead for standalone ``Presto-V9-Pure`` checkpoints):
+      - ``Q0`` binding affinity: zero-init bounded per-teacher allele offset added to
+        ``canonical_kd`` (``±kd_offset_bound log10(nM)``).
+      - ``Q0`` binding core/register: directly supervises native ``cand_log_probs`` (0 extra
+        parameters!).
+      - ``Q1`` processing/cleavage: strictly MHC-free ``readout(z_proc_cyto, e_teacher_proc)``.
+      - ``Q4`` eluted presentation: positive-monotonic affine calibration on ``row_obs_mu``
+        (Q4 MS observation, isolating external EL MS-bias from MS-free Q3 surface presentation!).
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        teacher_names: Sequence[str] = VALID_TEACHER_NAMES,
+        *,
+        kd_offset_bound: float = 1.0,
+    ) -> None:
+        super().__init__()
+        self.d_model = int(d_model)
+        self.teacher_names = tuple(dict.fromkeys(str(t) for t in teacher_names))
+        self.kd_offset_bound = float(kd_offset_bound)
+        kd_heads: dict[str, nn.Module] = {}
+        el_scales: dict[str, nn.Parameter] = {}
+        el_biases: dict[str, nn.Parameter] = {}
+        proc_embs: dict[str, nn.Parameter] = {}
+        proc_biases: dict[str, nn.Parameter] = {}
+        for tname in self.teacher_names:
+            out_lin = nn.Linear(32, 1)
+            nn.init.zeros_(out_lin.weight)
+            nn.init.zeros_(out_lin.bias)
+            kd_heads[tname] = nn.Sequential(
+                nn.LayerNorm(self.d_model),
+                nn.Linear(self.d_model, 32),
+                nn.GELU(),
+                out_lin,
+            )
+            # softplus(0.5413) ≈ 1.0 -> identity slope at initialization
+            el_scales[tname] = nn.Parameter(torch.tensor(0.54132485))
+            el_biases[tname] = nn.Parameter(torch.tensor(0.0))
+            proc_embs[tname] = nn.Parameter(torch.zeros(self.d_model))
+            proc_biases[tname] = nn.Parameter(torch.tensor(0.0))
+        self.kd_offset = nn.ModuleDict(kd_heads)
+        self.el_scale_raw = nn.ParameterDict(el_scales)
+        self.el_bias = nn.ParameterDict(el_biases)
+        self.proc_emb = nn.ParameterDict(proc_embs)
+        self.proc_bias = nn.ParameterDict(proc_biases)
+
+    def predict_kd(
+        self, teacher: str, canonical_kd: torch.Tensor, z_mhc: torch.Tensor
+    ) -> torch.Tensor:
+        if teacher not in self.kd_offset:
+            return canonical_kd
+        raw = self.kd_offset[teacher](z_mhc).squeeze(-1).to(dtype=canonical_kd.dtype)
+        if self.kd_offset_bound > 0.0:
+            return canonical_kd + self.kd_offset_bound * torch.tanh(raw)
+        return canonical_kd + raw
+
+    def predict_el_logit(self, teacher: str, row_obs_mu: torch.Tensor) -> torch.Tensor:
+        if teacher not in self.el_scale_raw:
+            return row_obs_mu
+        scale = F.softplus(self.el_scale_raw[teacher]).to(
+            device=row_obs_mu.device, dtype=row_obs_mu.dtype
+        )
+        bias = self.el_bias[teacher].to(device=row_obs_mu.device, dtype=row_obs_mu.dtype)
+        return scale * row_obs_mu + bias
+
+    def predict_proc_logit(
+        self,
+        teacher: str,
+        z_proc: torch.Tensor,
+        readout: HeteroscedasticAssayReadout,
+        base_proc_emb: torch.Tensor,
+    ) -> torch.Tensor:
+        dev, dt = z_proc.device, z_proc.dtype
+        e_t = base_proc_emb.to(device=dev, dtype=dt)
+        if teacher in self.proc_emb:
+            e_t = e_t + self.proc_emb[teacher].to(device=dev, dtype=dt)
+        mu, _ = readout(z_proc, e_t.unsqueeze(0).expand(z_proc.size(0), -1))
+        if teacher in self.proc_bias:
+            mu = mu + self.proc_bias[teacher].to(device=dev, dtype=dt)
+        return mu
+
+
+def _extract_reg_info_cpu(q0_out: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Single bulk GPU->CPU transfer of binding-register posteriors for batched decoding."""
+    if not isinstance(q0_out, Mapping):
+        return None
+    ri = q0_out.get("reg_info")
+    pos_w_t = q0_out.get("pos_w")
+    bfe_t = q0_out.get("boltzmann_fe")
+    pos_w_cpu = (
+        pos_w_t.detach().float().cpu().tolist() if isinstance(pos_w_t, torch.Tensor) else None
+    )
+    bfe_cpu = bfe_t.detach().float().cpu().tolist() if isinstance(bfe_t, torch.Tensor) else None
+    if not isinstance(ri, Mapping):
+        return {"by_pair": None, "pos_w": pos_w_cpu, "boltzmann_fe": bfe_cpu}
+    pair_ids = ri["cand_pair_ids"].detach().cpu().tolist()
+    starts = ri["cand_starts"].detach().cpu().tolist()
+    lens = ri["cand_lens"].detach().cpu().tolist()
+    probs = ri["cand_probs"].detach().float().cpu().tolist()
+    energies = ri["cand_energies"].detach().float().cpu().tolist()
+    ent_cpu = ri["reg_entropy"].detach().float().cpu().tolist()
+    nent_cpu = ri["reg_norm_entropy"].detach().float().cpu().tolist()
+    by_pair: dict[int, list[tuple[int, int, float, float]]] = {}
+    for pi, st, ln, pr, en in zip(pair_ids, starts, lens, probs, energies, strict=True):
+        by_pair.setdefault(int(pi), []).append((int(st), int(ln), float(pr), float(en)))
+    return {
+        "by_pair": by_pair,
+        "reg_entropy": ent_cpu,
+        "reg_norm_entropy": nent_cpu,
+        "pos_w": pos_w_cpu,
+        "boltzmann_fe": bfe_cpu,
+    }
+
+
+def decode_binding_register(
+    peptide: str,
+    q0_out: Mapping[str, Any] | None,
+    pair_idx: int,
+    *,
+    top_k: int = 5,
+    cached_cpu: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Decode a human-readable, JSON-serializable binding register prediction for ``pair_idx``."""
+    if not peptide:
+        return None
+    cpu = cached_cpu if cached_cpu is not None else _extract_reg_info_cpu(q0_out)
+    if cpu is None:
+        return None
+    lp = len(peptide)
+    pos_w_all = cpu.get("pos_w")
+    pos_occ = (
+        [round(float(x), 6) for x in pos_w_all[pair_idx][:lp]]
+        if isinstance(pos_w_all, list) and pair_idx < len(pos_w_all)
+        else []
+    )
+    bfe_all = cpu.get("boltzmann_fe")
+    bfe_val = (
+        float(bfe_all[pair_idx]) if isinstance(bfe_all, list) and pair_idx < len(bfe_all) else None
+    )
+    by_pair = cpu.get("by_pair")
+    if isinstance(by_pair, dict) and pair_idx in by_pair and by_pair[pair_idx]:
+        raw_cands = sorted(by_pair[pair_idx], key=lambda item: item[2], reverse=True)
+        best_s, best_l, best_p, best_e = raw_cands[0]
+        best_s = max(0, min(lp - 1, best_s))
+        best_e_idx = max(best_s + 1, min(lp, best_s + best_l))
+        cands_out = []
+        for s0, ln, pr, en in raw_cands[: max(1, int(top_k))]:
+            cs0 = max(0, min(lp - 1, s0))
+            cs1 = max(cs0 + 1, min(lp, cs0 + ln))
+            cands_out.append(
+                {
+                    "core": peptide[cs0:cs1],
+                    "start": cs0,
+                    "end": cs1,
+                    "len": cs1 - cs0,
+                    "prob": round(float(pr), 6),
+                    "energy": round(float(en), 6),
+                }
+            )
+        ent_all = cpu.get("reg_entropy")
+        nent_all = cpu.get("reg_norm_entropy")
+        return {
+            "core": peptide[best_s:best_e_idx],
+            "core_start": best_s,
+            "core_end": best_e_idx,
+            "core_len": best_e_idx - best_s,
+            "core_prob": round(float(best_p), 6),
+            "core_energy": round(float(best_e), 6),
+            "boltzmann_fe": round(bfe_val, 6) if bfe_val is not None else None,
+            "register_entropy": (
+                round(float(ent_all[pair_idx]), 6)
+                if isinstance(ent_all, list) and pair_idx < len(ent_all)
+                else None
+            ),
+            "register_norm_entropy": (
+                round(float(nent_all[pair_idx]), 6)
+                if isinstance(nent_all, list) and pair_idx < len(nent_all)
+                else None
+            ),
+            "n_flank": peptide[:best_s],
+            "c_flank": peptide[best_e_idx:],
+            "pos_occupancy": pos_occ,
+            "candidates": cands_out,
+        }
+    # Graceful fallback for non-register Q0 architectures (pos_w sliding 9-mer sum)
+    if not pos_occ:
+        return None
+    clen = min(9, lp)
+    best_s = max(range(lp - clen + 1), key=lambda s: sum(pos_occ[s : s + clen]))
+    best_e_idx = best_s + clen
+    mass = sum(pos_occ[best_s:best_e_idx])
+    return {
+        "core": peptide[best_s:best_e_idx],
+        "core_start": best_s,
+        "core_end": best_e_idx,
+        "core_len": clen,
+        "core_prob": round(float(mass), 6),
+        "core_energy": None,
+        "boltzmann_fe": round(bfe_val, 6) if bfe_val is not None else None,
+        "register_entropy": None,
+        "register_norm_entropy": None,
+        "n_flank": peptide[:best_s],
+        "c_flank": peptide[best_e_idx:],
+        "pos_occupancy": pos_occ,
+        "candidates": [
+            {
+                "core": peptide[best_s:best_e_idx],
+                "start": best_s,
+                "end": best_e_idx,
+                "len": clen,
+                "prob": round(float(mass), 6),
+                "energy": None,
+            }
+        ],
+    }
 
 
 class InteractionNode(nn.Module):
@@ -3726,6 +4036,16 @@ class PrestoV8(nn.Module):
         else:
             self.identity_heads = None
 
+        # Strictly opt-in calibrated external-teacher distillation heads (0 params in Pure mode!)
+        if self.config.enable_teacher_heads:
+            self.teacher_heads: TeacherAssayHeads | None = TeacherAssayHeads(
+                d,
+                self.config.teacher_names,
+                kd_offset_bound=float(self.config.teacher_kd_offset_bound),
+            )
+        else:
+            self.teacher_heads = None
+
     @staticmethod
     def _seq_length_bucket(length: int) -> int:
         for b in (16, 32, 96, 128, 256, 512):
@@ -4335,6 +4655,7 @@ class PrestoV8(nn.Module):
                 "beta": beta_p,
                 "pos_w": sl_out["pos_w"],
                 "boltzmann_fe": sl_out["boltzmann_fe"],
+                "reg_info": sl_out["reg_info"],
                 "geom": sl_geom,
             }
             if "open_n_u" in sl_geom and "open_c_u" in sl_geom:
@@ -4475,6 +4796,7 @@ class PrestoV8(nn.Module):
                 "beta": beta_p,
                 "pos_w": ga_out["pos_w"],
                 "boltzmann_fe": ga_out["boltzmann_fe"],
+                "reg_info": ga_out["reg_info"],
                 "geom": ga_geom,
             }
             if "open_n_u" in ga_geom and "open_c_u" in ga_geom:
@@ -6098,6 +6420,7 @@ class PrestoV8(nn.Module):
         alpha_dda = F.softplus(self.ms_int_pres_slope_raw["dda"]).to(device=dev, dtype=dt)
         alpha_dia = F.softplus(self.ms_int_pres_slope_raw["dia"]).to(device=dev, dtype=dt)
         alpha_targ = F.softplus(self.ms_int_pres_slope_raw["targeted"]).to(device=dev, dtype=dt)
+        reg_cpu = _extract_reg_info_cpu(q0)
 
         panels: list[dict[str, Any]] = []
         for i, row in enumerate(rows):
@@ -6131,6 +6454,7 @@ class PrestoV8(nn.Module):
                 },
                 "presentation": None,
                 "receptors": None,
+                "binding_register": None,
                 "groove_geometry": None,
             }
             if bc_q0 < 0 or q0 is None or z_mhc_u is None or z_pres_c is None:
@@ -6312,6 +6636,9 @@ class PrestoV8(nn.Module):
                 "pmhc_tcr_response": tcr_resp_pair,
             }
 
+            panel["binding_register"] = decode_binding_register(
+                row.peptide, q0, pi_q0, cached_cpu=reg_cpu
+            )
             if isinstance(q0.get("geom"), dict):
                 gm = q0["geom"]
                 panel["groove_geometry"] = {
@@ -6338,9 +6665,11 @@ class PrestoV8(nn.Module):
         b = self.forward_batch(rows, receptors=receptors, compute_receptors=compute_receptors)
         out: list[V8Prediction] = []
         q0 = b["q0"]
+        reg_cpu = _extract_reg_info_cpu(q0)
         for i, row in enumerate(rows):
             bc_q0 = b["row_best_q0"][i]
             q0_d = None
+            reg_d = None
             if bc_q0 >= 0 and q0 is not None:
                 pi = b["cand_pair_ids"][bc_q0]
                 q0_d = {
@@ -6349,6 +6678,7 @@ class PrestoV8(nn.Module):
                     "log10_half_life": q0["log10_half_life"][pi],
                     "log10_half_life_logvar": q0["log10_half_life_logvar"][pi],
                 }
+                reg_d = decode_binding_register(row.peptide, q0, pi, cached_cpu=reg_cpu)
             out.append(
                 V8Prediction(
                     observation_id=row.observation_id,
@@ -6364,6 +6694,7 @@ class PrestoV8(nn.Module):
                         "ms_detectability": b["ms_det_mu"][i],
                         "ms_observation": b["row_obs_mu"][i],
                     },
+                    binding_register=reg_d,
                 )
             )
         return out

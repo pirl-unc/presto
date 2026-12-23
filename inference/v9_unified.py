@@ -38,7 +38,12 @@ from ..data.modular import (
     QuantitativeDomain,
     TCellTrack,
 )
-from ..models.presto_v8 import PrestoV8, PrestoV8Config
+from ..models.presto_v8 import (
+    PrestoV8,
+    PrestoV8Config,
+    _extract_reg_info_cpu,
+    decode_binding_register,
+)
 
 V9_OUTPUT_UNITS: dict[str, str] = {
     "ic50": "log10_nM",
@@ -47,6 +52,7 @@ V9_OUTPUT_UNITS: dict[str, str] = {
     "kd_via_ec50": "log10_nM",
     "ec50": "log10_nM",
     "qualitative_binding": "logit",
+    "binding_register": "offset_0based",
     "half_life": "log10_min",
     "td50": "C",
     "koff": "log10_1_per_s",
@@ -78,6 +84,7 @@ _REQUIRES_MHC: frozenset[str] = frozenset(
         "kd_via_ec50",
         "ec50",
         "qualitative_binding",
+        "binding_register",
         "half_life",
         "td50",
         "koff",
@@ -164,9 +171,10 @@ class Answer:
     missing: tuple[str, ...] = ()
     issues: tuple[str, ...] = ()
     checkpoint: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
 
     def short(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "observation_id": self.observation_id,
             "endpoint": self.endpoint,
             "value": self.value,
@@ -174,6 +182,13 @@ class Answer:
             "status": self.status,
             "checkpoint": self.checkpoint,
         }
+        if self.metadata:
+            if "core" in self.metadata:
+                out["core"] = self.metadata["core"]
+                out["core_start"] = self.metadata["core_start"]
+                out["core_end"] = self.metadata["core_end"]
+                out["core_prob"] = self.metadata["core_prob"]
+        return out
 
 
 def _build_context(sample: Sample, meas: Measurement) -> Context:
@@ -261,6 +276,21 @@ def _sample_question_to_observation(sample: Sample, q: Question) -> tuple[Observ
                 provenance=prov,
             ),
             "primary_mu",
+        )
+    if ep == "binding_register":
+        return (
+            Observation(
+                observation_id=sample.observation_id,
+                source="v9_query",
+                split="predict",
+                endpoint="ic50",
+                peptide=sample.peptide,
+                mhc=sample.mhc,
+                assay_method=am,
+                context=ctx,
+                provenance=prov,
+            ),
+            "binding_register",
         )
     if ep == "processing_cleavage":
         return (
@@ -501,12 +531,12 @@ class PrestoV9Unified:
         valid_fields = set(PrestoV8Config.__dataclass_fields__.keys())
         cfg = PrestoV8Config(**{k: v for k, v in cfg_dict.items() if k in valid_fields})
         model = PrestoV8(cfg).to(device)
-        sd = (
-            ckpt.get("ema_state_dict")
-            if (use_ema and ckpt.get("ema_state_dict"))
-            else ckpt["model_state_dict"]
-        )
-        model.load_state_dict(sd, strict=True)
+        model.load_state_dict(ckpt["model_state_dict"], strict=True)
+        ema_sd = ckpt.get("ema_state_dict") if use_ema else None
+        if isinstance(ema_sd, Mapping):
+            shadow = ema_sd.get("shadow") if isinstance(ema_sd.get("shadow"), Mapping) else ema_sd
+            if shadow:
+                model.load_state_dict(shadow, strict=False)
         run_tag = str(ckpt.get("run_id") or p.stem)
         return cls(model, checkpoint_id=f"{run_tag}@{digest}")
 
@@ -610,21 +640,58 @@ class PrestoV9Unified:
                 for k in ("primary_mu", "primary_log_var", "q1_mu", "row_log_n_surface")
                 if k in fb
             }
+            need_reg = any(k == "binding_register" for k in active_key)
+            reg_cpu = _extract_reg_info_cpu(fb.get("q0")) if need_reg else None
             for j, pos in enumerate(active_pos):
                 sample, q = requests[pos]
                 ep = q.endpoint
                 meas = q.measurement
+                unit = V9_OUTPUT_UNITS[ep]
+                status = "ok"
+                used = ["peptide"]
+                if sample.mhc and ep in _REQUIRES_MHC:
+                    used.append("mhc")
+                if active_key[j] == "binding_register":
+                    bc = fb["row_best_q0"][j]
+                    reg_d = (
+                        decode_binding_register(
+                            sample.peptide,
+                            fb.get("q0"),
+                            fb["cand_pair_ids"][bc],
+                            cached_cpu=reg_cpu,
+                        )
+                        if bc >= 0
+                        else None
+                    )
+                    if reg_d is None:
+                        out[pos] = Answer(
+                            observation_id=sample.observation_id,
+                            endpoint=ep,
+                            value=None,
+                            unit=unit,
+                            status="unavailable",
+                            issues=("binding_register_unavailable",),
+                            used=tuple(used),
+                            checkpoint=self.checkpoint_id,
+                        )
+                    else:
+                        out[pos] = Answer(
+                            observation_id=sample.observation_id,
+                            endpoint=ep,
+                            value=float(reg_d["core_start"]),
+                            unit=unit,
+                            status=status,
+                            used=tuple(used),
+                            checkpoint=self.checkpoint_id,
+                            metadata=reg_d,
+                        )
+                    continue
                 raw_v = float(vals_by_key[active_key[j]][j])
                 lv = (
                     float(vals_by_key["primary_log_var"][j])
                     if active_key[j] == "primary_mu" and "primary_log_var" in vals_by_key
                     else None
                 )
-                unit = V9_OUTPUT_UNITS[ep]
-                status = "ok"
-                used = ["peptide"]
-                if sample.mhc and ep in _REQUIRES_MHC:
-                    used.append("mhc")
                 if ep in _REQUIRES_PAIRED_TCR:
                     used.extend(("tcr_a", "tcr_b"))
                 if ep == "ion_mobility" and meas.precursor_charge is not None:
@@ -655,6 +722,10 @@ class PrestoV9Unified:
 
     def answer(self, sample: Sample, question: Question) -> Answer:
         return self.batch([(sample, question)])[0]
+
+    def predict_register(self, sample: Sample) -> Answer:
+        """Return the predicted binding core, offset, flanks, and candidate distribution."""
+        return self.answer(sample, Question("binding_register"))
 
     def panel(self, sample: Sample, questions: Sequence[Question]) -> dict[str, Answer]:
         ans = self.batch([(sample, q) for q in questions])

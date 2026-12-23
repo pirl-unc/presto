@@ -216,7 +216,7 @@ _BASE_ENV = {
 }
 
 image = (
-    Image.from_registry("pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime")
+    Image.from_registry("pytorch/pytorch:2.9.1-cuda12.8-cudnn9-runtime")
     .apt_install("g++")
     .pip_install(
         "runplz",
@@ -1364,7 +1364,23 @@ def run_presto_v6(
     aff_fluor_open_bound: float = 0.5,
     aff_offset_l2_weight: float = 0.0,
     coupled_boltzmann_kd: bool = False,
-    boltzmann_kd_residual_bound: float = 0.75,
+    boltzmann_kd_residual_bound: float = 0.0,
+    nested_consistency_weight: float = 0.0,
+    nested_kd_weight: float = 1.0,
+    nested_register_kl_weight: float = 1.0,
+    nested_batch_pairs: int = 24,
+    binder_reg_entropy_weight: float = 0.0,
+    ms_physics_direct_weight: float = 0.0,
+    enable_teacher_heads: bool = False,
+    teacher_distill_shard: str = "",
+    teacher_distill_weight: float = 0.0,
+    teacher_distill_schedule: str = "cosine_decay",
+    teacher_distill_batch_size: int = 64,
+    teacher_ba_weight: float = 1.0,
+    teacher_el_weight: float = 1.0,
+    teacher_core_weight: float = 1.0,
+    teacher_proc_weight: float = 0.5,
+    teacher_names_csv: str = "netmhcpan_4_2,netmhciipan_4_3,mhcflurry_2,pepsickle",
     pres_residual_l2_weight: float = 0.0,
     tcell_mod_l2_weight: float = 0.0,
     boost_cls2_ba: bool = False,
@@ -1398,6 +1414,7 @@ def run_presto_v6(
     import torch
 
     from presto.data.arrow_pool import (
+        ArrowNestedSetSampler,
         ArrowObservationPool,
         ArrowPoolView,
         ConcatPoolView,
@@ -1406,6 +1423,7 @@ def run_presto_v6(
         build_binding_diversity_samplers,
         build_elut_i_diversity_samplers,
         build_elut_ii_diversity_samplers,
+        build_nested_set_sister_sampler,
         sample_class2_curriculum_stratified,
     )
     from presto.data.curate_tcell_context import curate_tcell_observation
@@ -1433,6 +1451,7 @@ def run_presto_v6(
     from presto.training.modular_controls import EMA
     from presto.training.on_the_fly_decoys import OnTheFlyElutionDecoySampler
     from presto.training.synthetic_negatives import SyntheticNegativeLayerer
+    from presto.training.teacher_distill import TeacherDistillPool, TeacherDistillRecord
     from presto.training.train_v6 import (
         UNIFIED_FAMO_FAMILIES,
         AdaptiveMicrobatchController,
@@ -1585,6 +1604,20 @@ def run_presto_v6(
         extra_id_cfg["boltzmann_kd"] = True
         if abs(float(boltzmann_kd_residual_bound) - 0.75) > 1e-6:
             extra_id_cfg["boltz_res_b"] = float(boltzmann_kd_residual_bound)
+    if float(nested_consistency_weight) > 0.0:
+        extra_id_cfg["nest_w"] = float(nested_consistency_weight)
+        extra_id_cfg["nest_kd_w"] = float(nested_kd_weight)
+        extra_id_cfg["nest_rkl_w"] = float(nested_register_kl_weight)
+    if float(binder_reg_entropy_weight) > 0.0:
+        extra_id_cfg["bind_ent_w"] = float(binder_reg_entropy_weight)
+    if float(ms_physics_direct_weight) > 0.0:
+        extra_id_cfg["ms_phys_w"] = float(ms_physics_direct_weight)
+    if bool(enable_teacher_heads) or float(teacher_distill_weight) > 0.0:
+        extra_id_cfg["teacher_heads"] = True
+        extra_id_cfg["teacher_w"] = float(teacher_distill_weight)
+        extra_id_cfg["teacher_sched"] = str(teacher_distill_schedule)
+        if teacher_distill_shard:
+            extra_id_cfg["teacher_shard"] = Path(str(teacher_distill_shard)).name
     if float(pres_residual_l2_weight) > 0.0:
         extra_id_cfg["pres_res_l2"] = float(pres_residual_l2_weight)
     if float(enzyme_contrast_weight) > 0.0:
@@ -2181,11 +2214,13 @@ def run_presto_v6(
     )
     crystal_rows: list[Observation] = []
     if use_crystal_registers:
+        crys_rel_uni = f"{eff_corpus_vol_dir}/crystal-registers-v41.jsonl.gz"
         crys_rel = (
             "2026-11-30_1500_antigravity_presto-omni-v41-corpus-refresh"
             "/prepared/crystal-registers-v41.jsonl.gz"
         )
         crys_candidates = [
+            mounted_vol / crys_rel_uni,
             mounted_vol / crys_rel,
             Path("artifacts/2026-12-13_wave10-holistic-hitlist/crystal-registers-v41.jsonl.gz"),
         ]
@@ -2193,10 +2228,16 @@ def run_presto_v6(
             crys_candidates.insert(0, local_root / "crystal-registers-v41.jsonl.gz")
         cp_found = next((p for p in crys_candidates if p.is_file()), None)
         if cp_found is None:
-            try:
-                cp_found = _fetch(crys_rel)
-            except Exception as exc:
-                print(f"[v6] Warning: could not fetch crystal registers ({exc})", flush=True)
+            for rel_try in (crys_rel_uni, crys_rel):
+                try:
+                    cp_found = _fetch(rel_try)
+                    if cp_found.is_file():
+                        break
+                except Exception as exc:
+                    print(
+                        f"[v6] Warning: could not fetch crystal registers {rel_try} ({exc})",
+                        flush=True,
+                    )
         if cp_found is not None and cp_found.is_file():
             crystal_rows = [
                 replace(r, mhc=tuple(_enrich_mhc_4d(m) for m in r.mhc)) if r.mhc else r
@@ -2206,6 +2247,45 @@ def run_presto_v6(
                 f"[v6] Loaded {len(crystal_rows)} PDB crystal registers from {cp_found}",
                 flush=True,
             )
+
+    nested_sampler: ArrowNestedSetSampler | None = None
+    if float(nested_consistency_weight) > 0.0:
+        t_ns = time.monotonic()
+        nested_sampler = build_nested_set_sister_sampler(elut_ii, power=0.5)
+        print(
+            f"[v6] Built zero-RAM Class II nested-set sister sampler in "
+            f"{time.monotonic() - t_ns:.1f}s: {len(nested_sampler):,} exact-substring "
+            f"pairs across {nested_sampler.num_alleles} monoallelic alleles",
+            flush=True,
+        )
+
+    teacher_pool: TeacherDistillPool | None = None
+    eff_teacher_names = tuple(
+        t.strip() for t in str(teacher_names_csv or "").split(",") if t.strip()
+    )
+    if float(teacher_distill_weight) > 0.0 and str(teacher_distill_shard or "").strip():
+        t_td = time.monotonic()
+        td_arg = str(teacher_distill_shard).strip()
+        td_path = Path(td_arg)
+        if not td_path.is_file():
+            td_cands = [mounted_vol / td_arg, mounted_vol / f"{eff_corpus_vol_dir}/{td_arg}"]
+            if local_root is not None:
+                td_cands.insert(0, local_root / td_arg)
+            td_found = next((p for p in td_cands if p.is_file()), None)
+            td_path = td_found if td_found is not None else _fetch(td_arg)
+        teacher_pool = TeacherDistillPool.from_parquet(
+            td_path,
+            teachers=eff_teacher_names or None,
+            mhc_enricher=_enrich_mhc_4d,
+            power=0.65,
+        )
+        print(
+            f"[v6] Loaded embargoed train-only teacher distillation pool in "
+            f"{time.monotonic() - t_td:.1f}s from {td_path}: "
+            f"{len(teacher_pool):,} records across {teacher_pool.num_buckets} "
+            f"(teacher, allele) buckets (meta={teacher_pool.metadata.get('license_tiers')})",
+            flush=True,
+        )
     print(
         f"[v6] Loaded pools in {time.monotonic() - t_load:.1f}s (sys_ram={sys_ram_gb:.1f}GB): "
         f"elut_I={len(elut_i):,} elut_II={len(elut_ii):,} "
@@ -2415,6 +2495,9 @@ def run_presto_v6(
             aff_fluor_open_bound=float(aff_fluor_open_bound),
             coupled_boltzmann_kd=bool(coupled_boltzmann_kd),
             boltzmann_kd_residual_bound=float(boltzmann_kd_residual_bound),
+            enable_teacher_heads=bool(enable_teacher_heads or float(teacher_distill_weight) > 0.0),
+            teacher_names=eff_teacher_names
+            or ("netmhcpan_4_2", "netmhciipan_4_3", "mhcflurry_2", "pepsickle"),
         )
         model = PrestoV8(model_cfg).to(device)
         opt = build_v8_optimizer(
@@ -3128,6 +3211,16 @@ def run_presto_v6(
             if (use_wave11_shards and w11_diadda_train and float(stg["dia_dda_weight"]) > 0.0)
             else []
         )
+        nested_batch: list[tuple[Observation, Observation]] = (
+            nested_sampler.sample(rng, int(nested_batch_pairs))
+            if (nested_sampler is not None and len(nested_sampler) > 0 and stg["enable_elution"])
+            else []
+        )
+        teacher_batch: list[TeacherDistillRecord] = (
+            teacher_pool.sample(rng, int(teacher_distill_batch_size))
+            if (teacher_pool is not None and len(teacher_pool) > 0 and stg["enable_q0"])
+            else []
+        )
         return {
             "stg": stg,
             "batch": batch,
@@ -3138,6 +3231,8 @@ def run_presto_v6(
             "focal_g": float(focal_g),
             "mhc_pre_batch": mhc_pre_batch,
             "dia_dda_batch": dia_dda_batch,
+            "nested_batch": nested_batch,
+            "teacher_batch": teacher_batch,
             "rng_state": rng.getstate(),
         }
 
@@ -3152,6 +3247,8 @@ def run_presto_v6(
         focal_g = float(payload["focal_g"])
         mhc_pre_batch = payload["mhc_pre_batch"]
         dia_dda_batch = payload["dia_dda_batch"]
+        nested_batch = payload["nested_batch"]
+        teacher_batch = payload["teacher_batch"]
         step_rng_state = payload["rng_state"]
 
         if stg["stage_id"] != last_stage_id and progressive_curriculum:
@@ -3193,6 +3290,21 @@ def run_presto_v6(
 
         eff_cswap_w = float(coreceptor_swap_weight) if stg["enable_tcell"] else 0.0
         eff_tcr_w = float(tcr_infonce_weight) if stg["enable_tcr"] else 0.0
+        if float(binder_reg_entropy_weight) > 0.0:
+            frac_s = float(step) / float(max(1, steps))
+            ent_ramp = min(1.0, max(0.0, (frac_s - 0.25) / 0.35))
+            eff_bind_ent_w = float(binder_reg_entropy_weight) * ent_ramp
+        else:
+            eff_bind_ent_w = 0.0
+        if float(teacher_distill_weight) > 0.0 and teacher_batch:
+            if str(teacher_distill_schedule) == "cosine_decay":
+                prog_td = min(1.0, float(step) / float(max(1, steps)))
+                td_mult = 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog_td))
+            else:
+                td_mult = 1.0
+            eff_td_w = float(teacher_distill_weight) * td_mult
+        else:
+            eff_td_w = 0.0
 
         t_s = time.monotonic()
         if eff_k_hard > 0 and hard_groups:
@@ -3223,9 +3335,21 @@ def run_presto_v6(
                         tcell_rank_weight=0.15,
                         core_align_weight=float(core_align_weight),
                         pres_residual_l2_weight=float(pres_residual_l2_weight),
+                        binder_reg_entropy_weight=eff_bind_ent_w,
+                        ms_physics_direct_weight=float(ms_physics_direct_weight),
                         tcell_mod_l2_weight=float(tcell_mod_l2_weight),
                         aff_offset_l2_weight=float(aff_offset_l2_weight),
                         enzyme_contrast_weight=float(enzyme_contrast_weight),
+                        nested_sister_pairs=nested_batch,
+                        nested_consistency_weight=float(nested_consistency_weight),
+                        nested_kd_weight=float(nested_kd_weight),
+                        nested_register_kl_weight=float(nested_register_kl_weight),
+                        teacher_distill_records=teacher_batch,
+                        teacher_distill_weight=eff_td_w,
+                        teacher_ba_weight=float(teacher_ba_weight),
+                        teacher_el_weight=float(teacher_el_weight),
+                        teacher_core_weight=float(teacher_core_weight),
+                        teacher_proc_weight=float(teacher_proc_weight),
                         apc_contrast_rows=apc_batch,
                         apc_contrast_weight=0.30,
                         allele_swap_groups=as_groups,
@@ -3742,7 +3866,23 @@ def main(
     aff_fluor_open_bound: float = 0.5,
     aff_offset_l2_weight: float = 0.0,
     coupled_boltzmann_kd: bool = False,
-    boltzmann_kd_residual_bound: float = 0.75,
+    boltzmann_kd_residual_bound: float = 0.0,
+    nested_consistency_weight: float = 0.0,
+    nested_kd_weight: float = 1.0,
+    nested_register_kl_weight: float = 1.0,
+    nested_batch_pairs: int = 24,
+    binder_reg_entropy_weight: float = 0.0,
+    ms_physics_direct_weight: float = 0.0,
+    enable_teacher_heads: bool = False,
+    teacher_distill_shard: str = "",
+    teacher_distill_weight: float = 0.0,
+    teacher_distill_schedule: str = "cosine_decay",
+    teacher_distill_batch_size: int = 64,
+    teacher_ba_weight: float = 1.0,
+    teacher_el_weight: float = 1.0,
+    teacher_core_weight: float = 1.0,
+    teacher_proc_weight: float = 0.5,
+    teacher_names_csv: str = "netmhcpan_4_2,netmhciipan_4_3,mhcflurry_2,pepsickle",
     pres_residual_l2_weight: float = 0.0,
     tcell_mod_l2_weight: float = 0.0,
     boost_cls2_ba: bool = False,
@@ -3753,6 +3893,18 @@ def main(
     monoallelic_cls2_warmup_frac: float = 0.0,
     tcr_paired_batch_size: int = 16,
     init_structural_priors: bool = False,
+    stratified_primary_sampling: bool = False,
+    primary_stratify_mode: str = "exogenous",
+    primary_stratify_power: float = 0.70,
+    elut_i_mono_frac: float = 0.35,
+    optimizer_type: str = "adamw",
+    adam_beta2: float = 0.999,
+    bilinear_lr_mult: float | None = None,
+    bilinear_weight_decay: float = 0.0,
+    muon_momentum: float = 0.95,
+    muon_lr_mult: float = 1.0,
+    lr_schedule: str = "cosine",
+    wsd_decay_frac: float = 0.25,
     unified_corpus_dir: str = "",
     corpus_vol_dir: str = "",
     wave11_vol_dir: str = "",
@@ -3827,6 +3979,24 @@ def main(
         topology_gated_aff_offset=topology_gated_aff_offset,
         aff_fluor_open_bound=aff_fluor_open_bound,
         aff_offset_l2_weight=aff_offset_l2_weight,
+        coupled_boltzmann_kd=coupled_boltzmann_kd,
+        boltzmann_kd_residual_bound=boltzmann_kd_residual_bound,
+        nested_consistency_weight=nested_consistency_weight,
+        nested_kd_weight=nested_kd_weight,
+        nested_register_kl_weight=nested_register_kl_weight,
+        nested_batch_pairs=nested_batch_pairs,
+        binder_reg_entropy_weight=binder_reg_entropy_weight,
+        ms_physics_direct_weight=ms_physics_direct_weight,
+        enable_teacher_heads=enable_teacher_heads,
+        teacher_distill_shard=teacher_distill_shard,
+        teacher_distill_weight=teacher_distill_weight,
+        teacher_distill_schedule=teacher_distill_schedule,
+        teacher_distill_batch_size=teacher_distill_batch_size,
+        teacher_ba_weight=teacher_ba_weight,
+        teacher_el_weight=teacher_el_weight,
+        teacher_core_weight=teacher_core_weight,
+        teacher_proc_weight=teacher_proc_weight,
+        teacher_names_csv=teacher_names_csv,
         pres_residual_l2_weight=pres_residual_l2_weight,
         tcell_mod_l2_weight=tcell_mod_l2_weight,
         boost_cls2_ba=boost_cls2_ba,
@@ -3837,6 +4007,18 @@ def main(
         monoallelic_cls2_warmup_frac=monoallelic_cls2_warmup_frac,
         tcr_paired_batch_size=tcr_paired_batch_size,
         init_structural_priors=init_structural_priors,
+        stratified_primary_sampling=stratified_primary_sampling,
+        primary_stratify_mode=primary_stratify_mode,
+        primary_stratify_power=primary_stratify_power,
+        elut_i_mono_frac=elut_i_mono_frac,
+        optimizer_type=optimizer_type,
+        adam_beta2=adam_beta2,
+        bilinear_lr_mult=bilinear_lr_mult,
+        bilinear_weight_decay=bilinear_weight_decay,
+        muon_momentum=muon_momentum,
+        muon_lr_mult=muon_lr_mult,
+        lr_schedule=lr_schedule,
+        wsd_decay_frac=wsd_decay_frac,
         unified_corpus_dir=unified_corpus_dir,
         corpus_vol_dir=corpus_vol_dir,
         wave11_vol_dir=wave11_vol_dir,

@@ -1026,3 +1026,150 @@ def sample_class2_curriculum_stratified(
     out = sampler_short.sample(rng, n_short)
     out.extend(sampler_long.sample(rng, n_long))
     return out
+
+
+class ArrowNestedSetSampler:
+    """Zero-RAM wet-lab Class II nested-set sister-pair sampler over ``ArrowObservationPool``.
+
+    Mines monoallelic Class II elution rows sharing an exact substring containment relationship
+    (``short_pep in long_pep``, ``len(long_pep) > len(short_pep) >= min_short_len``) on the
+    exact same MHC groove, storing only compact ``int32`` index pairs ``(short_idx, long_idx)``
+    per allele (< 3 MB RAM for ~68k pairs across 100 alleles!) and sampling with ``power``
+    (default ``0.5``) allele stratification so rare DQ/DP/DRB3/4/5 alleles receive rich
+    shift-invariant binding-register & ``log10_kd`` consistency supervision.
+    """
+
+    def __init__(
+        self,
+        pool: ArrowObservationPool,
+        allele_pair_arrays: Sequence[np.ndarray],
+        *,
+        power: float = 0.5,
+    ) -> None:
+        self._pool = pool
+        self._buckets = [np.asarray(a, dtype=np.int32) for a in allele_pair_arrays if len(a) > 0]
+        self._total = sum(int(a.shape[0]) for a in self._buckets)
+        weights = [float(a.shape[0]) ** float(power) for a in self._buckets]
+        self._cum_weights = list(accumulate(weights)) if weights else []
+
+    def __len__(self) -> int:
+        return self._total
+
+    @property
+    def num_alleles(self) -> int:
+        return len(self._buckets)
+
+    def sample(self, rng: random.Random, n: int) -> list[tuple[Observation, Observation]]:
+        if n <= 0 or not self._buckets:
+            return []
+        nb = len(self._buckets)
+        chosen_bi = rng.choices(range(nb), cum_weights=self._cum_weights, k=int(n))
+        pairs: list[tuple[Observation, Observation]] = []
+        for bi in chosen_bi:
+            arr = self._buckets[bi]
+            row_i = rng.randrange(int(arr.shape[0]))
+            s_idx = int(arr[row_i, 0])
+            l_idx = int(arr[row_i, 1])
+            pairs.append((self._pool.materialize_raw(s_idx), self._pool.materialize_raw(l_idx)))
+        return pairs
+
+
+def build_nested_set_sister_sampler(
+    elut_ii_pool: ArrowObservationPool,
+    *,
+    kmer_len: int = 9,
+    min_short_len: int = 10,
+    min_len_diff: int = 1,
+    max_pairs_per_cluster: int = 3,
+    power: float = 0.5,
+) -> ArrowNestedSetSampler:
+    """Single-pass zero-RAM mining of monoallelic Class II exact-substring sister pairs."""
+    nals = (
+        elut_ii_pool.column_numpy("n_alleles", dtype=np.int32)
+        if "n_alleles" in elut_ii_pool._columns
+        else None
+    )
+    peps_col = elut_ii_pool.column_pylist("peptide") if "peptide" in elut_ii_pool._columns else None
+    vals_col = (
+        elut_ii_pool.column_numpy("value", dtype=np.float64)
+        if "value" in elut_ii_pool._columns
+        else None
+    )
+    by_allele: dict[Any, dict[str, int]] = {}
+    for raw_i, raw_b in elut_ii_pool._row_store.iter_bytes(elut_ii_pool._indices):
+        if nals is not None and int(nals[raw_i]) != 1:
+            continue
+        if vals_col is not None and (
+            not math.isfinite(float(vals_col[raw_i])) or float(vals_col[raw_i]) < 0.5
+        ):
+            continue
+        pep = str(peps_col[raw_i] or "") if peps_col is not None else ""
+        if pep and len(pep) < min_short_len:
+            continue
+        d = _loads_json(raw_b)
+        if not pep:
+            pep = str(d.get("peptide") or "")
+        if len(pep) < min_short_len:
+            continue
+        if vals_col is None:
+            v = d.get("value")
+            if v is not None and float(v) < 0.5:
+                continue
+        mk = _row_mhc_bucket_key(d)
+        if mk[0] != "m":
+            continue
+        pmap = by_allele.setdefault(mk, {})
+        if pep not in pmap:
+            pmap[pep] = raw_i
+
+    allele_arrays: list[np.ndarray] = []
+    for pmap in by_allele.values():
+        if len(pmap) < 2:
+            continue
+        peps = list(pmap.keys())
+        kmer_to_peps: dict[str, list[str]] = {}
+        for p in peps:
+            for s0 in range(len(p) - kmer_len + 1):
+                kmer_to_peps.setdefault(p[s0 : s0 + kmer_len], []).append(p)
+        parent: dict[str, str] = {p: p for p in peps}
+
+        def _find(x: str, pdict: dict[str, str] = parent) -> str:
+            while pdict[x] != x:
+                pdict[x] = pdict[pdict[x]]
+                x = pdict[x]
+            return x
+
+        for lst in kmer_to_peps.values():
+            if len(lst) < 2:
+                continue
+            r0 = _find(lst[0])
+            for q in lst[1:]:
+                rq = _find(q)
+                if rq != r0:
+                    parent[rq] = r0
+
+        clusters: dict[str, list[str]] = {}
+        for p in peps:
+            clusters.setdefault(_find(p), []).append(p)
+
+        pairs_al: list[tuple[int, int]] = []
+        for members in clusters.values():
+            if len(members) < 2:
+                continue
+            members.sort(key=len)
+            added = 0
+            # Pair shortest core-localized ligands with longer strict-containment sisters
+            for si in range(len(members) - 1):
+                if added >= max_pairs_per_cluster:
+                    break
+                lo = members[si]
+                # Prefer longest strict-containment sister first for maximal shift span
+                for li in range(len(members) - 1, si, -1):
+                    hi = members[li]
+                    if len(hi) - len(lo) >= min_len_diff and lo in hi:
+                        pairs_al.append((pmap[lo], pmap[hi]))
+                        added += 1
+                        break
+        if pairs_al:
+            allele_arrays.append(np.asarray(pairs_al, dtype=np.int32))
+    return ArrowNestedSetSampler(elut_ii_pool, allele_arrays, power=power)
