@@ -485,7 +485,7 @@ def evaluate_v6_suites(
     def _mhc_from_cat(cls_k: str, al: str) -> MHCInput:
         return resolved[cls_k].get(al) or _catalog_mhc(allele_cat, cls_k, al)
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def _score_batches(obs_list: Sequence[Observation]) -> dict[str, np.ndarray]:
         pres_l, phys_l, ms_l, prim_l, mm_l = [], [], [], [], []
         for i in range(0, len(obs_list), chunk_size):
@@ -3333,6 +3333,9 @@ def run_presto_v6(
                 )
 
         if step % eval_every_steps == 0 or step == steps:
+            opt.zero_grad(set_to_none=True)
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             with ema.swap(model):
                 v_rec = evaluate_v6_suites(
                     model,
@@ -3343,6 +3346,7 @@ def run_presto_v6(
                     allele_cat=allele_cat,
                     step_num=step,
                     include_999=(step % 2000 == 0 or step == steps),
+                    chunk_size=128,
                     q1_proc_val=q1_proc_val,
                     cross_species_val=xsp_val_rows,
                     val_history=val_hist,
