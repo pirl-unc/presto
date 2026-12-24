@@ -1,4 +1,4 @@
-"""Launch 4-arm Wave C (1,500-step Fast Screen) Clean Pure-Track Presto V9 on Modal H100! (#223)."""
+"""Launch 5-arm Wave C (3,000-step Tier-2) Clean Pure-Track Presto V9 + Streamlined C5 on Modal H100! (#223)."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ EXP_DIR = Path(__file__).resolve().parents[2]
 REPO_ROOT = EXP_DIR.parents[1]
 RUNPLZ = "/Users/iskander/code/shared-virtual-env/bin/runplz"
 
-# Frozen 100% Pure Wet-Lab Wave C Contract (#223):
+# Frozen 100% Pure Wet-Lab Wave C Contract (#223, 3,000 steps):
 # - Wave A zero-leakage decoys (mirrored parent missingness + matched flank_dropout_p=0.25)
 # - Wave B occupancy_weighted_pocket_energy (NO retired frozen_steric_free_energy!)
 # - binding_groove (87aa) + disjoint 13-slot TCR/KIR recognition rim
@@ -78,7 +78,7 @@ COMMON_ARGS: list[str] = [
     "--lr-schedule",
     "wsd",
     "--steps",
-    "1500",
+    "3000",
     "--batch-size",
     "512",
     "--warmup-steps",
@@ -155,27 +155,31 @@ STABILIZED_SCHED_ARGS: list[str] = [
 
 ARMS: dict[str, tuple[str, list[str]]] = {
     "C1": (
-        "C1_clean_anchor_1500_s42",
+        "C1_clean_anchor_3k_s42",
         DEFAULT_SCHED_ARGS,
     ),
     "C2": (
-        "C2_ic50ii_open_bilinear_1500_s42",
+        "C2_ic50ii_open_bilinear_3k_s42",
         [*DEFAULT_SCHED_ARGS, *BINDING_SYNTH_ARGS],
     ),
     "C3": (
-        "C3_gentle_lr_tcell_1500_s42",
+        "C3_gentle_lr_tcell_3k_s42",
         [*STABILIZED_SCHED_ARGS, *BINDING_SYNTH_ARGS],
     ),
     "C4": (
-        "C4_enzyme_contrast_1500_s42",
+        "C4_enzyme_contrast_3k_s42",
         [*STABILIZED_SCHED_ARGS, *BINDING_SYNTH_ARGS, "--enzyme-contrast-weight", "0.15"],
+    ),
+    "C5": (
+        "C5_streamlined_surface_3k_s42",
+        [*STABILIZED_SCHED_ARGS, *BINDING_SYNTH_ARGS, "--use-streamlined-groove-surface"],
     ),
 }
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--arms", type=str, default="C1,C2,C3,C4")
+    ap.add_argument("--arms", type=str, default="C1,C2,C3,C4,C5")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 

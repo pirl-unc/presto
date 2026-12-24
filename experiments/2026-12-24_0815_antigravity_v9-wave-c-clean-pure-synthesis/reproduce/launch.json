@@ -17,25 +17,30 @@
     "mhcseqs_version": "2.63.0",
     "test_accessed": false
   },
-  "tier": "tier1_fast_screen_1500",
+  "tier": "tier2_detailed_3000",
   "arms": {
     "C1": {
-      "run_name": "C1_clean_anchor_1500_s42",
+      "run_name": "C1_clean_anchor_3k_s42",
       "modal_app_id": null,
       "volume_dir": null
     },
     "C2": {
-      "run_name": "C2_ic50ii_open_bilinear_1500_s42",
+      "run_name": "C2_ic50ii_open_bilinear_3k_s42",
       "modal_app_id": null,
       "volume_dir": null
     },
     "C3": {
-      "run_name": "C3_gentle_lr_tcell_1500_s42",
+      "run_name": "C3_gentle_lr_tcell_3k_s42",
       "modal_app_id": null,
       "volume_dir": null
     },
     "C4": {
-      "run_name": "C4_enzyme_contrast_1500_s42",
+      "run_name": "C4_enzyme_contrast_3k_s42",
+      "modal_app_id": null,
+      "volume_dir": null
+    },
+    "C5": {
+      "run_name": "C5_streamlined_surface_3k_s42",
       "modal_app_id": null,
       "volume_dir": null
     }

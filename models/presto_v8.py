@@ -2227,6 +2227,169 @@ class _LocalizedTCRAttention(nn.Module):
         return self.fuse(torch.cat([ctx, pa_e, pb_e, flg_e], dim=-1))
 
 
+class GrooveSurfaceTransformer(nn.Module):
+    """Unified contextual 100-slot IMGT ``groove_surface`` MHC encoder (#223 streamlined V9).
+
+    Replaces separate 4-layer raw full-length ``groove1``/``groove2`` encoding + ``groove_cross_sa``
+    + duplicate ``Q5RimEncoder`` residue embeddings with ONE single alignment and ONE 2-layer
+    Pre-LN Transformer over all 100 pan-class ``groove_surface`` slots (``87`` ``binding_groove``
+    + ``13`` ``tcr_kir_rim``). Preserves full cross-chain ``alpha1 <-> alpha2/beta1`` contextual
+    allosteric attention at fixed length ``100`` while partitioning cleanly into:
+      - ``g_bind [U, 87, d]`` (+ separate HALF1/HALF2 norms) -> Stage 1 Binding
+      - ``g_rim [U, 13, d]`` + ``rim_pad [U, 13]`` -> Stage 5 TCR/KIR Recognition
+      - ``z_g1 [U, d]``, ``z_g2 [U, d]`` -> compact chain summaries for groove geometry & loading
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        binding_slots: tuple[tuple[str, str], ...],
+        rim_slots: tuple[tuple[str, str], ...],
+        *,
+        n_layers: int = 2,
+        n_heads: int = 8,
+        d_ff: int = 512,
+        dropout: float = 0.1,
+        use_topology_embedding: bool = True,
+    ) -> None:
+        super().__init__()
+        bind_norm, bind_idxs, _ = resolve_pan_grid_slots(binding_slots)
+        rim_norm, rim_idxs, _ = resolve_pan_grid_slots(rim_slots)
+        self.d_model = int(d_model)
+        self.binding_slots: tuple[tuple[str, str], ...] = bind_norm
+        self.rim_slots: tuple[tuple[str, str], ...] = rim_norm
+        self.surface_slots: tuple[tuple[str, str], ...] = (*bind_norm, *rim_norm)
+        self.surface_indices: tuple[int, ...] = (*bind_idxs, *rim_idxs)
+        self.n_bind: int = len(bind_norm)
+        self.n_rim: int = len(rim_norm)
+        self.n_surface: int = len(self.surface_slots)
+        h1_bind = sum(1 for h, _ in bind_norm if h == "HALF1")
+        assert all(h == "HALF1" for h, _ in bind_norm[:h1_bind])
+        assert all(h == "HALF2" for h, _ in bind_norm[h1_bind:])
+        self.bind_half1_count: int = h1_bind
+
+        chain_ids = torch.tensor(
+            [0 if h == "HALF1" else 1 for h, _ in self.surface_slots], dtype=torch.long
+        )
+        role_ids = torch.tensor([0] * self.n_bind + [1] * self.n_rim, dtype=torch.long)
+        self.register_buffer("slot_chain_ids", chain_ids, persistent=False)
+        self.register_buffer("slot_role_ids", role_ids, persistent=False)
+
+        self.aa_emb = nn.Embedding(IMGT_AA_VOCAB_SIZE, self.d_model)
+        nn.init.normal_(self.aa_emb.weight, std=1.0 / math.sqrt(float(self.d_model)))
+        self.aa_proj = nn.Linear(self.d_model, self.d_model, bias=False)
+        self.slot_emb = nn.Embedding(self.n_surface, self.d_model)
+        nn.init.normal_(self.slot_emb.weight, std=0.2)
+        self.chain_emb = nn.Embedding(2, self.d_model)
+        nn.init.normal_(self.chain_emb.weight, std=0.15)
+        self.role_emb = nn.Embedding(2, self.d_model)
+        nn.init.normal_(self.role_emb.weight, std=0.1)
+        self.ins_proj = nn.Linear(1, self.d_model, bias=False)
+        nn.init.zeros_(self.ins_proj.weight)
+        if use_topology_embedding:
+            self.topo_emb: nn.Embedding | None = nn.Embedding(2, self.d_model)
+            nn.init.normal_(self.topo_emb.weight, std=0.1)
+        else:
+            self.topo_emb = None
+
+        self.in_norm = nn.LayerNorm(self.d_model)
+        self.layers = nn.ModuleList(
+            [
+                nn.TransformerEncoderLayer(
+                    d_model=self.d_model,
+                    nhead=int(n_heads),
+                    dim_feedforward=int(d_ff),
+                    dropout=float(dropout),
+                    activation="gelu",
+                    batch_first=True,
+                    norm_first=True,
+                )
+                for _ in range(max(1, int(n_layers)))
+            ]
+        )
+        self.out_norm = nn.LayerNorm(self.d_model)
+        self.bind_h1_norm = nn.LayerNorm(self.d_model)
+        self.bind_h2_norm = nn.LayerNorm(self.d_model)
+
+    def forward(
+        self,
+        unique_alleles: Sequence[tuple[str, str, bool | None]],
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+        top_drop_p: float = 0.0,
+    ) -> dict[str, torch.Tensor]:
+        """Encode ``unique_alleles`` once into causally partitioned binding & rim states."""
+        n_al = len(unique_alleles)
+        n_s = self.n_surface
+        aa_arr = np.empty((n_al, n_s), dtype=np.int64)
+        ins_arr = np.empty((n_al, n_s), dtype=np.float32)
+        for al_i, (g1, g2, _sc) in enumerate(unique_alleles):
+            aa_i, _h1c, _h1q, _h2c, _h2q, ins_i = _align_groove_indices_arrays(
+                g1, g2, self.surface_indices
+            )
+            aa_arr[al_i] = aa_i
+            ins_arr[al_i] = ins_i
+
+        aa_t = torch.from_numpy(aa_arr).to(device=device)
+        ins_t = torch.from_numpy(ins_arr).to(device=device, dtype=dtype).unsqueeze(-1)
+        chain_buf = self.slot_chain_ids
+        role_buf = self.slot_role_ids
+        assert isinstance(chain_buf, torch.Tensor) and isinstance(role_buf, torch.Tensor)
+        x = (
+            self.aa_proj(self.aa_emb(aa_t).to(dtype=dtype))
+            + self.slot_emb.weight.to(device=device, dtype=dtype).unsqueeze(0)
+            + self.chain_emb(chain_buf.to(device=device)).to(dtype=dtype).unsqueeze(0)
+            + self.role_emb(role_buf.to(device=device)).to(dtype=dtype).unsqueeze(0)
+            + self.ins_proj(ins_t)
+        )
+        if self.topo_emb is not None:
+            top_w = self.topo_emb.weight.to(device=device, dtype=dtype)
+            zero_d = torch.zeros((self.d_model,), device=device, dtype=dtype)
+            top_vecs: list[torch.Tensor] = []
+            any_top = False
+            for _g1, _g2, same_chain in unique_alleles:
+                if same_chain is not None and (
+                    top_drop_p <= 0.0 or float(torch.rand((), device="cpu").item()) >= top_drop_p
+                ):
+                    top_vecs.append(top_w[1 if same_chain else 0])
+                    any_top = True
+                else:
+                    top_vecs.append(zero_d)
+            if any_top:
+                x = x + torch.stack(top_vecs, dim=0).unsqueeze(1)
+
+        h = self.in_norm(x)
+        for layer in self.layers:
+            h = layer(h)
+        h = self.out_norm(h)
+
+        nb = self.n_bind
+        h1_n = self.bind_half1_count
+        g_bind_raw = h[:, :nb]
+        g_bind = torch.cat(
+            [self.bind_h1_norm(g_bind_raw[:, :h1_n]), self.bind_h2_norm(g_bind_raw[:, h1_n:])],
+            dim=1,
+        )
+        g_bind_aa = aa_t[:, :nb]
+        g_rim = h[:, nb:]
+        rim_pad = aa_t[:, nb:] == 20
+
+        # Non-gap masked mean summaries for HALF1 (alpha1) and HALF2 (alpha2 / beta1)
+        m1 = (g_bind_aa[:, :h1_n] != 20).to(dtype=dtype).unsqueeze(-1)
+        m2 = (g_bind_aa[:, h1_n:] != 20).to(dtype=dtype).unsqueeze(-1)
+        z_g1 = (g_bind[:, :h1_n] * m1).sum(dim=1) / m1.sum(dim=1).clamp_min(1.0)
+        z_g2 = (g_bind[:, h1_n:] * m2).sum(dim=1) / m2.sum(dim=1).clamp_min(1.0)
+        return {
+            "g_bind": g_bind,
+            "g_bind_aa_ids": g_bind_aa,
+            "g_rim": g_rim,
+            "rim_pad": rim_pad,
+            "z_g1": z_g1,
+            "z_g2": z_g2,
+        }
+
+
 class Q5RimEncoder(nn.Module):
     """Dedicated Q5 MHC TCR/KIR helix-rim encoder (exact ``groove_surface \\ binding_groove``).
 
@@ -2248,6 +2411,7 @@ class Q5RimEncoder(nn.Module):
         *,
         n_heads: int = 8,
         dropout: float = 0.1,
+        use_surface_states_only: bool = False,
     ) -> None:
         super().__init__()
         norm_slots, rim_indices, _ = resolve_pan_grid_slots(rim_slots)
@@ -2257,12 +2421,18 @@ class Q5RimEncoder(nn.Module):
         self.rim_slots: tuple[tuple[str, str], ...] = norm_slots
         self.rim_indices: tuple[int, ...] = rim_indices
         self.n_rim: int = len(norm_slots)
+        self.use_surface_states_only: bool = bool(use_surface_states_only)
 
-        self.rim_aa_emb = nn.Embedding(IMGT_AA_VOCAB_SIZE, self.d_model)
-        nn.init.normal_(self.rim_aa_emb.weight, std=1.0 / math.sqrt(float(self.d_model)))
-        self.rim_aa_proj = nn.Linear(self.d_model, self.d_model, bias=False)
-        self.rim_slot_emb = nn.Embedding(self.n_rim, self.d_model)
-        nn.init.normal_(self.rim_slot_emb.weight, std=0.2)
+        if self.use_surface_states_only:
+            self.rim_aa_emb: nn.Embedding | None = None
+            self.rim_aa_proj: nn.Linear | None = None
+            self.rim_slot_emb: nn.Embedding | None = None
+        else:
+            self.rim_aa_emb = nn.Embedding(IMGT_AA_VOCAB_SIZE, self.d_model)
+            nn.init.normal_(self.rim_aa_emb.weight, std=1.0 / math.sqrt(float(self.d_model)))
+            self.rim_aa_proj = nn.Linear(self.d_model, self.d_model, bias=False)
+            self.rim_slot_emb = nn.Embedding(self.n_rim, self.d_model)
+            nn.init.normal_(self.rim_slot_emb.weight, std=0.2)
         self.rim_norm = nn.LayerNorm(self.d_model)
 
         # Ordered slot-preserving MHC rim summary (zero-init residual into z_mhc_q5)
@@ -2290,6 +2460,23 @@ class Q5RimEncoder(nn.Module):
         nn.init.zeros_(self.attn_out.weight)
         nn.init.zeros_(self.attn_out.bias)
 
+    def encode_from_surface_tokens(
+        self,
+        rim_states: torch.Tensor,
+        rim_pad: torch.Tensor,
+        *,
+        detach_encoder: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Build ``(rim_summary, rim_bank, rim_pad)`` directly from contextual surface tokens."""
+        st = rim_states.detach() if detach_encoder else rim_states
+        rim_bank = self.rim_norm(st)
+        dt = rim_bank.dtype
+        u = rim_bank.size(0)
+        slot_valid = (~rim_pad).to(dtype=dt).unsqueeze(-1)
+        flat = (self.slot_compress(rim_bank) * slot_valid).reshape(u, -1)
+        rim_summary = self.summary_mlp(flat).to(dtype=dt)
+        return rim_summary, rim_bank, rim_pad
+
     def encode_mhc_rim(
         self,
         unique_mhc_grooves: Sequence[tuple[str, str]],
@@ -2300,6 +2487,11 @@ class Q5RimEncoder(nn.Module):
         dtype: torch.dtype,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return ``(rim_summary [U, d], rim_bank [U, R, d], rim_pad [U, R])`` for unique MHCs."""
+        assert (
+            self.rim_aa_emb is not None
+            and self.rim_aa_proj is not None
+            and self.rim_slot_emb is not None
+        )
         u = len(unique_mhc_grooves)
         r = self.n_rim
         d = self.d_model
@@ -2582,6 +2774,7 @@ class PrestoV8Config:
     openness_gated_direct_bilinear: bool = False
     topology_gated_stab_offset: bool = False
     use_lean_aligned_encoder: bool = False
+    use_streamlined_groove_surface: bool = False
     binding_mod_bound: float = 0.5
     enable_teacher_heads: bool = False
     teacher_names: tuple[str, ...] = (
@@ -2671,6 +2864,15 @@ class PrestoV8Config:
                 "IC50 II, zero-shot avian, and Half-Life (I) regressions.",
                 DeprecationWarning,
                 stacklevel=2,
+            )
+        if self.use_streamlined_groove_surface and (
+            self.q0_arch != "sliding_softpocket"
+            or self.groove_grid_mode not in VALID_V8_IMGT_GRID_MODES
+        ):
+            raise ValueError(
+                "use_streamlined_groove_surface=True requires q0_arch='sliding_softpocket' and "
+                f"an IMGT groove_grid_mode in {VALID_V8_IMGT_GRID_MODES}; "
+                f"got q0_arch={self.q0_arch!r}, groove_grid_mode={self.groove_grid_mode!r}"
             )
         if self.use_lean_aligned_encoder and (
             self.q0_arch != "sliding_softpocket"
@@ -4070,9 +4272,9 @@ class PrestoV8(nn.Module):
         d = int(self.config.d_model)
         imode = str(self.config.interaction_mode)
 
-        if self.config.use_lean_aligned_encoder:
-            # Lean encoder: compact 2-layer Transformer strictly for short peptides & TCR chains,
-            # plus an O(L) ProteinPoolCNN for MHC domain summaries, stalks, receptors & context.
+        if self.config.use_streamlined_groove_surface or self.config.use_lean_aligned_encoder:
+            # Compact 2-layer Transformer strictly for short peptides & TCR chains, plus O(L)
+            # ProteinPoolCNN for long auxiliary proteins (APM genes, cytokines, receptors, stalks).
             self.encoder = SequenceEncoder(
                 d_model=d,
                 n_layers=min(2, self.config.n_layers),
@@ -4097,6 +4299,8 @@ class PrestoV8(nn.Module):
                 vocab_size=21,
             )
             self.aux_protein_encoder = None
+
+        self.groove_surface_encoder: GrooveSurfaceTransformer | None = None
 
         # Stage 1: MHC Ectodomain & Q0 Binding Architecture
         self.q0_arch = str(self.config.q0_arch)
@@ -4294,23 +4498,39 @@ class PrestoV8(nn.Module):
                 self._imgt_grid_half1_count = h1_n
                 self._n_grid_per_chain = max(1, h1_n)
                 self._n_grid_total = len(sel_slots)
-                self.q0_imgt_aa_emb = nn.Embedding(IMGT_AA_VOCAB_SIZE, d)
-                nn.init.normal_(self.q0_imgt_aa_emb.weight, std=1.0 / math.sqrt(float(d)))
-                self.q0_imgt_ins_proj = nn.Linear(1, d, bias=False)
-                nn.init.zeros_(self.q0_imgt_ins_proj.weight)
+                if self.config.use_streamlined_groove_surface:
+                    rim_slots_s = self.config.q5_rim_slots or tcr_kir_rim_grid_specs()[0]
+                    if not self.config.q5_rim_slots:
+                        self.config = replace(self.config, q5_rim_slots=rim_slots_s)
+                    self.groove_surface_encoder = GrooveSurfaceTransformer(
+                        d,
+                        sel_slots,
+                        rim_slots_s,
+                        n_layers=min(2, self.config.n_layers),
+                        n_heads=self.config.n_heads,
+                        d_ff=max(2 * d, self.config.d_ff // 2),
+                        dropout=self.config.dropout,
+                        use_topology_embedding=bool(self.config.use_topology_embedding),
+                    )
+                else:
+                    self.q0_imgt_aa_emb = nn.Embedding(IMGT_AA_VOCAB_SIZE, d)
+                    nn.init.normal_(self.q0_imgt_aa_emb.weight, std=1.0 / math.sqrt(float(d)))
+                    self.q0_imgt_ins_proj = nn.Linear(1, d, bias=False)
+                    nn.init.zeros_(self.q0_imgt_ins_proj.weight)
             else:
                 self._n_grid_per_chain = max(16, int(self.config.groove_grid_per_chain))
                 self._n_grid_total = 2 * self._n_grid_per_chain
-            if self.config.use_groove_cross_chain_sa:
-                self.groove_cross_sa = nn.MultiheadAttention(
-                    d, self.config.n_heads, dropout=self.config.dropout, batch_first=True
-                )
-                self.groove_cross_norm = nn.LayerNorm(d)
+            if self.groove_surface_encoder is None:
+                if self.config.use_groove_cross_chain_sa:
+                    self.groove_cross_sa = nn.MultiheadAttention(
+                        d, self.config.n_heads, dropout=self.config.dropout, batch_first=True
+                    )
+                    self.groove_cross_norm = nn.LayerNorm(d)
+                self.q0_grid_slot_emb = nn.Embedding(self._n_grid_total, d)
+                nn.init.normal_(self.q0_grid_slot_emb.weight, std=0.2)
+                self.q0_g1_norm = nn.LayerNorm(d)
+                self.q0_g2_norm = nn.LayerNorm(d)
             self.q0_raw_aa_proj = nn.Linear(d, d, bias=False)
-            self.q0_grid_slot_emb = nn.Embedding(self._n_grid_total, d)
-            nn.init.normal_(self.q0_grid_slot_emb.weight, std=0.2)
-            self.q0_g1_norm = nn.LayerNorm(d)
-            self.q0_g2_norm = nn.LayerNorm(d)
             self.q0_sliding_head = _SlidingRegisterBindingHead(
                 d,
                 mode="xattn" if self.q0_arch == "sliding_xattn" else "softpocket",
@@ -4545,7 +4765,7 @@ class PrestoV8(nn.Module):
         self.tcr_attn = _LocalizedTCRAttention(
             d, n_heads=self.config.n_heads, n_slots=int(self.config.n_tcr_slots)
         )
-        if self.config.q5_tcr_kir_rim:
+        if self.config.q5_tcr_kir_rim or self.groove_surface_encoder is not None:
             rim_slots = self.config.q5_rim_slots or tcr_kir_rim_grid_specs()[0]
             if not self.config.q5_rim_slots:
                 self.config = replace(self.config, q5_rim_slots=rim_slots)
@@ -4554,6 +4774,7 @@ class PrestoV8(nn.Module):
                 rim_slots,
                 n_heads=self.config.n_heads,
                 dropout=self.config.dropout,
+                use_surface_states_only=self.groove_surface_encoder is not None,
             )
         else:
             self.q5_rim_encoder = None
@@ -5054,13 +5275,19 @@ class PrestoV8(nn.Module):
             pair_allele_idx.append(ai)
 
         n_al = len(unique_alleles)
-        g1_u = torch.stack([enc_pooled[g1] for g1, _, _ in unique_alleles], dim=0)
-        g2_u = torch.stack([enc_pooled[g2] for _, g2, _ in unique_alleles], dim=0)
-        g_ctx_u = torch.cat([g1_u, g2_u], dim=-1)
-
         c0 = self.groove_chain_emb.weight[0].to(dtype=dt)
         c1 = self.groove_chain_emb.weight[1].to(dtype=dt)
         top_drop_p = float(self.config.groove_topology_dropout_p) if self.training else 0.0
+        surf_out: dict[str, torch.Tensor] | None = None
+        if self.groove_surface_encoder is not None:
+            surf_out = self.groove_surface_encoder(
+                unique_alleles, device=dev, dtype=dt, top_drop_p=top_drop_p
+            )
+            g_ctx_u = torch.cat([surf_out["z_g1"], surf_out["z_g2"]], dim=-1)
+        else:
+            g1_u = torch.stack([enc_pooled[g1] for g1, _, _ in unique_alleles], dim=0)
+            g2_u = torch.stack([enc_pooled[g2] for _, g2, _ in unique_alleles], dim=0)
+            g_ctx_u = torch.cat([g1_u, g2_u], dim=-1)
         need_g_bank = self.q0_arch not in (
             "sliding_softpocket",
             "poly_grid",
@@ -5332,34 +5559,42 @@ class PrestoV8(nn.Module):
                 h_pair[s0:s1] = hc.to(dtype=dt)
 
         elif self.q0_arch in ("sliding_xattn", "sliding_softpocket"):
-            assert (
-                self.q0_sliding_head is not None
-                and self.q0_raw_aa_proj is not None
-                and self.q0_grid_slot_emb is not None
-            )
-            g_grid_s = self._build_groove_grid(
-                unique_alleles,
-                enc_states,
-                c0,
-                c1,
-                device=dev,
-                dtype=dt,
-                top_drop_p=top_drop_p,
-                apply_g_norm=True,
-            )
-            if self.groove_cross_sa is not None and self.groove_cross_norm is not None:
-                if self.q0_arch == "sliding_xattn":
-                    g_valid = (~g_pad_mask).to(dtype=dt).unsqueeze(-1)
-                    g_bank = (g_bank + 0.5 * _fourier_pos_embed(g_pos, d)) * g_valid
-                    gn = self.groove_cross_norm(g_bank)
-                    g_sa, _ = self.groove_cross_sa(
-                        gn, gn, gn, key_padding_mask=g_pad_mask, need_weights=False
-                    )
-                    g_bank = (g_bank + g_sa) * g_valid
-                else:
-                    gn = self.groove_cross_norm(g_grid_s)
-                    g_sa, _ = self.groove_cross_sa(gn, gn, gn, need_weights=False)
-                    g_grid_s = g_grid_s + g_sa
+            assert self.q0_sliding_head is not None and self.q0_raw_aa_proj is not None
+            if surf_out is not None:
+                g_grid_s = surf_out["g_bind"]
+                g_aa_ids_s: torch.Tensor | None = (
+                    surf_out["g_bind_aa_ids"] if self.config.direct_pocket_bilinear else None
+                )
+            else:
+                assert self.q0_grid_slot_emb is not None
+                g_grid_s = self._build_groove_grid(
+                    unique_alleles,
+                    enc_states,
+                    c0,
+                    c1,
+                    device=dev,
+                    dtype=dt,
+                    top_drop_p=top_drop_p,
+                    apply_g_norm=True,
+                )
+                if self.groove_cross_sa is not None and self.groove_cross_norm is not None:
+                    if self.q0_arch == "sliding_xattn":
+                        g_valid = (~g_pad_mask).to(dtype=dt).unsqueeze(-1)
+                        g_bank = (g_bank + 0.5 * _fourier_pos_embed(g_pos, d)) * g_valid
+                        gn = self.groove_cross_norm(g_bank)
+                        g_sa, _ = self.groove_cross_sa(
+                            gn, gn, gn, key_padding_mask=g_pad_mask, need_weights=False
+                        )
+                        g_bank = (g_bank + g_sa) * g_valid
+                    else:
+                        gn = self.groove_cross_norm(g_grid_s)
+                        g_sa, _ = self.groove_cross_sa(gn, gn, gn, need_weights=False)
+                        g_grid_s = g_grid_s + g_sa
+                g_aa_ids_s = (
+                    self._imgt_aa_ids_tensor(unique_alleles, device=dev)
+                    if self.config.direct_pocket_bilinear
+                    else None
+                )
 
             p_raw_ids = np.zeros((n_pairs, max_p), dtype=np.int64)
             for p_i, pair in enumerate(unique_pairs):
@@ -5370,11 +5605,6 @@ class PrestoV8(nn.Module):
             c_pep = self.groove_chain_emb.weight[2].to(dtype=dt)
             p_bank_s = (p_bank + self.q0_raw_aa_proj(p_raw_e) + c_pep) * p_valid
             beta_p = beta_u.index_select(0, pair_al_t)
-            g_aa_ids_s = (
-                self._imgt_aa_ids_tensor(unique_alleles, device=dev)
-                if self.config.direct_pocket_bilinear
-                else None
-            )
             sl_out = self.q0_sliding_head(
                 [pair[0] for pair in unique_pairs],
                 p_bank_s,
@@ -5732,7 +5962,8 @@ class PrestoV8(nn.Module):
                 if row.tcr_b:
                     seq_bag.append(row.tcr_b)
             for m in row.mhc:
-                aux_bag.extend((m.groove1, m.groove2))
+                if self.groove_surface_encoder is None:
+                    aux_bag.extend((m.groove1, m.groove2))
                 if m.stalk1:
                     aux_bag.append(m.stalk1)
                 if m.stalk2:
@@ -5973,9 +6204,20 @@ class PrestoV8(nn.Module):
                 q0_out["log10_half_life"] = hl_u_mu
                 q0_out["log10_half_life_logvar"] = hl_u_lv
 
-            # 4D MHC ectodomain summary z_mhc [U_mhc, d]
-            g1_u = torch.stack([enc_pooled[m[0]] for m in unique_mhc4d], dim=0)
-            g2_u = torch.stack([enc_pooled[m[1]] for m in unique_mhc4d], dim=0)
+            # 4D MHC ectodomain summary z_mhc [U_mhc, d] (+ unified groove_surface rim cache)
+            mhc_surf_u: dict[str, torch.Tensor] | None = None
+            if self.groove_surface_encoder is not None:
+                mhc_surf_u = self.groove_surface_encoder(
+                    [(m[0], m[1], None) for m in unique_mhc4d],
+                    device=dev,
+                    dtype=dt,
+                    top_drop_p=0.0,
+                )
+                g1_u = mhc_surf_u["z_g1"]
+                g2_u = mhc_surf_u["z_g2"]
+            else:
+                g1_u = torch.stack([enc_pooled[m[0]] for m in unique_mhc4d], dim=0)
+                g2_u = torch.stack([enc_pooled[m[1]] for m in unique_mhc4d], dim=0)
             z_mhc_u = self.mhc_g_proj(torch.cat([g1_u, g2_u], dim=-1))
             zero_d = torch.zeros((d,), device=dev, dtype=dt)
             if any(m[2] is not None for m in unique_mhc4d):
@@ -6143,13 +6385,22 @@ class PrestoV8(nn.Module):
             )
             z_mhc_q5_u = z_mhc_u.detach() if self.config.detach_q5_upstream else z_mhc_u
             if self.q5_rim_encoder is not None:
-                rim_sum_u, rim_bank_u, rim_pad_u = self.q5_rim_encoder.encode_mhc_rim(
-                    [(m[0], m[1]) for m in unique_mhc4d],
-                    enc_states,
-                    detach_encoder=bool(self.config.detach_q5_upstream),
-                    device=dev,
-                    dtype=dt,
-                )
+                if mhc_surf_u is not None and self.q5_rim_encoder.use_surface_states_only:
+                    rim_sum_u, rim_bank_u, rim_pad_u = (
+                        self.q5_rim_encoder.encode_from_surface_tokens(
+                            mhc_surf_u["g_rim"],
+                            mhc_surf_u["rim_pad"],
+                            detach_encoder=bool(self.config.detach_q5_upstream),
+                        )
+                    )
+                else:
+                    rim_sum_u, rim_bank_u, rim_pad_u = self.q5_rim_encoder.encode_mhc_rim(
+                        [(m[0], m[1]) for m in unique_mhc4d],
+                        enc_states,
+                        detach_encoder=bool(self.config.detach_q5_upstream),
+                        device=dev,
+                        dtype=dt,
+                    )
                 z_mhc_q5_u = z_mhc_q5_u + rim_sum_u
             for rec in resolved_recs:
                 if rec.name not in dock_rec_names:
@@ -7938,10 +8189,14 @@ def initialize_v8_structural_priors(
                     if v_rms > 1e-6:
                         w_imgt[sp_idx].copy_((v_sp * (target_rms / v_rms)).to(dtype=w_imgt.dtype))
 
+        if model.groove_surface_encoder is not None:
+            _init_imgt_aa_emb(model.groove_surface_encoder.aa_emb, 20261224)
+            receipt["groove_surface_slots"] = int(model.groove_surface_encoder.n_surface)
         if model.q0_imgt_aa_emb is not None:
             _init_imgt_aa_emb(model.q0_imgt_aa_emb, 20261221)
         if model.q5_rim_encoder is not None:
-            _init_imgt_aa_emb(model.q5_rim_encoder.rim_aa_emb, 20261223)
+            if model.q5_rim_encoder.rim_aa_emb is not None:
+                _init_imgt_aa_emb(model.q5_rim_encoder.rim_aa_emb, 20261223)
             receipt["q5_rim_slots"] = int(model.q5_rim_encoder.n_rim)
         receipt["blosum_applied"] = True
 
@@ -8051,26 +8306,39 @@ def initialize_v8_structural_priors(
                     dtype=torch.float32,
                 )  # [kappa_n_raw, kappa_c_raw, w0_raw]
                 n_t = 3
-            seqs = [s for p in sampled for s in p]
-            enc_p, enc_s = model._encode_all((), aux_seqs=seqs)
-            c0 = model.groove_chain_emb.weight[0].to(dtype=dt)
-            c1 = model.groove_chain_emb.weight[1].to(dtype=dt)
-            # Strictly same_chain=None so ridge learns purely from groove sequences!
-            g_ctx_u = torch.stack([torch.cat([enc_p[g1], enc_p[g2]], dim=-1) for g1, g2 in sampled])
-            g_grid = model._build_groove_grid(
-                [(g1, g2, None) for g1, g2 in sampled],
-                enc_s,
-                c0,
-                c1,
-                device=dev,
-                dtype=dt,
-                top_drop_p=0.0,
-                apply_g_norm=True,
-            )
-            if model.groove_cross_sa is not None and model.groove_cross_norm is not None:
-                gn = model.groove_cross_norm(g_grid)
-                g_sa, _ = model.groove_cross_sa(gn, gn, gn, need_weights=False)
-                g_grid = g_grid + g_sa
+            if model.groove_surface_encoder is not None:
+                # Strictly same_chain=None so ridge learns purely from aligned groove sequences!
+                sf_r = model.groove_surface_encoder(
+                    [(g1, g2, None) for g1, g2 in sampled],
+                    device=dev,
+                    dtype=dt,
+                    top_drop_p=0.0,
+                )
+                g_ctx_u = torch.cat([sf_r["z_g1"], sf_r["z_g2"]], dim=-1)
+                g_grid = sf_r["g_bind"]
+            else:
+                seqs = [s for p in sampled for s in p]
+                enc_p, enc_s = model._encode_all((), aux_seqs=seqs)
+                c0 = model.groove_chain_emb.weight[0].to(dtype=dt)
+                c1 = model.groove_chain_emb.weight[1].to(dtype=dt)
+                # Strictly same_chain=None so ridge learns purely from groove sequences!
+                g_ctx_u = torch.stack(
+                    [torch.cat([enc_p[g1], enc_p[g2]], dim=-1) for g1, g2 in sampled]
+                )
+                g_grid = model._build_groove_grid(
+                    [(g1, g2, None) for g1, g2 in sampled],
+                    enc_s,
+                    c0,
+                    c1,
+                    device=dev,
+                    dtype=dt,
+                    top_drop_p=0.0,
+                    apply_g_norm=True,
+                )
+                if model.groove_cross_sa is not None and model.groove_cross_norm is not None:
+                    gn = model.groove_cross_norm(g_grid)
+                    g_sa, _ = model.groove_cross_sa(gn, gn, gn, need_weights=False)
+                    g_grid = g_grid + g_sa
 
             ga = geom_holder
             g_loc = ga.groove_grid_geom_proj(g_grid).reshape(g_grid.size(0), -1)

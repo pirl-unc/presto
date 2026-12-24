@@ -1617,7 +1617,8 @@ def compute_v8_allele_swap_loss(
     pair_tuples: list[tuple[str, str, str, bool | None]] = []
     for pep, mhc, _ in flat_pairs:
         pep_seqs.append(pep)
-        aux_seqs.extend((mhc.groove1, mhc.groove2))
+        if model.groove_surface_encoder is None:
+            aux_seqs.extend((mhc.groove1, mhc.groove2))
         pair_tuples.append((pep, mhc.groove1, mhc.groove2, mhc.grooves_on_same_chain))
     enc_pooled, enc_states = model._encode_all(pep_seqs, aux_seqs=aux_seqs)
     q0 = model._encode_binding_pairs(pair_tuples, enc_pooled, enc_states)
@@ -1675,7 +1676,8 @@ def compute_v8_nested_consistency_loss(
         )
         ms, ml = short_obs.mhc[0], long_obs.mhc[0]
         pep_seqs.extend((short_obs.peptide, long_obs.peptide))
-        aux_seqs.extend((ms.groove1, ms.groove2, ml.groove1, ml.groove2))
+        if model.groove_surface_encoder is None:
+            aux_seqs.extend((ms.groove1, ms.groove2, ml.groove1, ml.groove2))
         pair_tuples.append((short_obs.peptide, ms.groove1, ms.groove2, ms.grooves_on_same_chain))
         pair_tuples.append((long_obs.peptide, ml.groove1, ml.groove2, ml.grooves_on_same_chain))
         deltas.append(long_obs.peptide.find(short_obs.peptide))
@@ -1778,7 +1780,8 @@ def compute_v8_quant_allele_diff_loss(
         if not (math.isfinite(ya) and math.isfinite(yb)):
             continue
         pep_seqs.extend((obs_a.peptide, obs_b.peptide))
-        aux_seqs.extend((ma.groove1, ma.groove2, mb.groove1, mb.groove2))
+        if model.groove_surface_encoder is None:
+            aux_seqs.extend((ma.groove1, ma.groove2, mb.groove1, mb.groove2))
         pair_tuples.append((obs_a.peptide, ma.groove1, ma.groove2, ma.grooves_on_same_chain))
         pair_tuples.append((obs_b.peptide, mb.groove1, mb.groove2, mb.grooves_on_same_chain))
         target_diffs.append(float(ya - yb))
@@ -1909,7 +1912,8 @@ def compute_v8_tcr_infonce_loss(
     for row in selected:
         m0 = row.mhc[0]
         seq_bag.append(row.peptide)
-        aux_bag.extend((m0.groove1, m0.groove2))
+        if model.groove_surface_encoder is None:
+            aux_bag.extend((m0.groove1, m0.groove2))
         if m0.stalk1:
             aux_bag.append(m0.stalk1)
         if m0.stalk2:
@@ -1945,8 +1949,19 @@ def compute_v8_tcr_infonce_loss(
     dev, dt = z_bind.device, z_bind.dtype
     m_n, d = z_bind.shape
 
-    g1_u = torch.stack([enc_pooled[r.mhc[0].groove1] for r in selected], dim=0)
-    g2_u = torch.stack([enc_pooled[r.mhc[0].groove2] for r in selected], dim=0)
+    tcr_surf_m: dict[str, torch.Tensor] | None = None
+    if model.groove_surface_encoder is not None:
+        tcr_surf_m = model.groove_surface_encoder(
+            [(r.mhc[0].groove1, r.mhc[0].groove2, None) for r in selected],
+            device=dev,
+            dtype=dt,
+            top_drop_p=0.0,
+        )
+        g1_u = tcr_surf_m["z_g1"]
+        g2_u = tcr_surf_m["z_g2"]
+    else:
+        g1_u = torch.stack([enc_pooled[r.mhc[0].groove1] for r in selected], dim=0)
+        g2_u = torch.stack([enc_pooled[r.mhc[0].groove2] for r in selected], dim=0)
     z_mhc = model.mhc_g_proj(torch.cat([g1_u, g2_u], dim=-1))
     zero_d = torch.zeros((d,), device=dev, dtype=dt)
     if any(r.mhc[0].stalk1 for r in selected):
@@ -1984,13 +1999,20 @@ def compute_v8_tcr_infonce_loss(
     rim_bank_m: torch.Tensor | None = None
     rim_pad_m: torch.Tensor | None = None
     if model.q5_rim_encoder is not None:
-        rim_sum_m, rim_bank_m, rim_pad_m = model.q5_rim_encoder.encode_mhc_rim(
-            [(r.mhc[0].groove1, r.mhc[0].groove2) for r in selected],
-            enc_states,
-            detach_encoder=bool(model.config.detach_q5_upstream),
-            device=dev,
-            dtype=dt,
-        )
+        if tcr_surf_m is not None and model.q5_rim_encoder.use_surface_states_only:
+            rim_sum_m, rim_bank_m, rim_pad_m = model.q5_rim_encoder.encode_from_surface_tokens(
+                tcr_surf_m["g_rim"],
+                tcr_surf_m["rim_pad"],
+                detach_encoder=bool(model.config.detach_q5_upstream),
+            )
+        else:
+            rim_sum_m, rim_bank_m, rim_pad_m = model.q5_rim_encoder.encode_mhc_rim(
+                [(r.mhc[0].groove1, r.mhc[0].groove2) for r in selected],
+                enc_states,
+                detach_encoder=bool(model.config.detach_q5_upstream),
+                device=dev,
+                dtype=dt,
+            )
         zm_in = zm_in + rim_sum_m
     z_tcr_mat = model.tcr_attn.encode_pairwise(zb_in, tcr_keys, enc_pooled, enc_states)  # (M, M, d)
 

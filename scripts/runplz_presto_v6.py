@@ -1427,6 +1427,7 @@ def run_presto_v6(
     openness_gated_direct_bilinear: bool = False,
     topology_gated_stab_offset: bool = False,
     use_lean_aligned_encoder: bool = False,
+    use_streamlined_groove_surface: bool = False,
     nested_consistency_weight: float = 0.0,
     nested_kd_weight: float = 1.0,
     nested_register_kl_weight: float = 1.0,
@@ -1708,6 +1709,8 @@ def run_presto_v6(
         extra_id_cfg["tc_mod_l2"] = float(tcell_mod_l2_weight)
     if bool(use_lean_aligned_encoder):
         extra_id_cfg["lean_enc"] = True
+    if bool(use_streamlined_groove_surface):
+        extra_id_cfg["streamlined_surf"] = True
     if float(nested_consistency_weight) > 0.0:
         extra_id_cfg["nest_w"] = float(nested_consistency_weight)
         extra_id_cfg["nest_kd_w"] = float(nested_kd_weight)
@@ -2638,6 +2641,8 @@ def run_presto_v6(
             openness_gated_direct_bilinear=bool(openness_gated_direct_bilinear),
             topology_gated_stab_offset=bool(topology_gated_stab_offset),
             use_lean_aligned_encoder=bool(use_lean_aligned_encoder),
+            use_streamlined_groove_surface=bool(use_streamlined_groove_surface),
+            enable_identity_heads=not bool(use_streamlined_groove_surface),
             enable_teacher_heads=bool(enable_teacher_heads or float(teacher_distill_weight) > 0.0),
             teacher_names=eff_teacher_names
             or ("netmhcpan_4_2", "netmhciipan_4_3", "mhcflurry_2", "pepsickle"),
@@ -4109,6 +4114,7 @@ def main(
     openness_gated_direct_bilinear: bool = False,
     topology_gated_stab_offset: bool = False,
     use_lean_aligned_encoder: bool = False,
+    use_streamlined_groove_surface: bool = False,
     nested_consistency_weight: float = 0.0,
     nested_kd_weight: float = 1.0,
     nested_register_kl_weight: float = 1.0,
@@ -4241,6 +4247,7 @@ def main(
         openness_gated_direct_bilinear=openness_gated_direct_bilinear,
         topology_gated_stab_offset=topology_gated_stab_offset,
         use_lean_aligned_encoder=use_lean_aligned_encoder,
+        use_streamlined_groove_surface=use_streamlined_groove_surface,
         nested_consistency_weight=nested_consistency_weight,
         nested_kd_weight=nested_kd_weight,
         nested_register_kl_weight=nested_register_kl_weight,
