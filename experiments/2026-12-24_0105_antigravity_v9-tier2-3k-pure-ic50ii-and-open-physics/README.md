@@ -23,4 +23,4 @@
 
 ## Results
 
-*Status: Launching on Modal `H100!`. Step `500..3000` trajectories, last-3 rolling medians, `Half-Life (I & II)`, PDB/VAL register accuracy, cross-species, per-example `.npz`, and 4,000-resample paired bootstrap CIs will be populated on closeout.*
+*Status: All 4 arms LIVE on Modal `H100!` (`NVIDIA H100 80GB HBM3`, `79.19 GB`, commit `1d18f2f9`): `T1` (`ap-w4gd3FDrAXqvREqS1tTlTs`, `3.48 s/step` @150, `25.6 GB` VRAM, `micro_batches=1`, `wait=0.0ms`), `T2` (`ap-LxYg3WvceERGR9YPYUyniJ`, `4.19 s/step` @75, `26.7 GB` VRAM), `T3` (`ap-38t18TNkGTWnmUHDxuQCMc`, `5.11 s/step` @25, `25.2 GB` VRAM, `36` cross-allele diff pairs/step), and `T4` (`ap-3gHJ4tegh4EL72tBTLrMWt`, `12.32M` params, `31,619` Class II / `107,399` Class I cross-allele pairs indexed, Step 1 active). Step `500..3000` trajectories, last-3 rolling medians, `Half-Life (I & II)`, PDB/VAL register accuracy, cross-species, per-example `.npz`, and 4,000-resample paired bootstrap CIs will be populated on closeout.*
