@@ -599,3 +599,38 @@ def test_lean_aligned_encoder_param_savings_and_full_training_loop(tmp_path: Pat
     ans_reg = v9.predict_register(Sample("q2", peptide="AAAPKYVKQNTLKLA", mhc=(dr1,)))
     assert ans_c1.status == "ok" and ans_c1.value is not None and math.isfinite(ans_c1.value)
     assert ans_reg.status == "ok" and ans_reg.metadata["core_len"] == 9
+
+
+def test_shared_kv_cross_attn_exact_parity_and_fused_ema() -> None:
+    from presto.models.presto_v8 import _PreLNCrossAttnBlock
+    from presto.training.modular_controls import EMA
+
+    torch.manual_seed(17)
+    blk = _PreLNCrossAttnBlock(d_model=64, n_heads=4, d_ff=128, dropout=0.0).eval()
+    g_grid = torch.randn(3, 21, 64)
+    al_idx = torch.tensor([0, 2, 0, 1, 2, 0])
+    q = torch.randn(6, 9, 64)
+    q_mask = torch.zeros((6, 9), dtype=torch.bool)
+    kv_mask = torch.zeros((6, 21), dtype=torch.bool)
+
+    with torch.no_grad():
+        ref = blk(q, g_grid.index_select(0, al_idx), q_mask, kv_mask)
+        k_al, v_al = blk.precompute_kv(g_grid)
+        parts: list[torch.Tensor] = []
+        for i in range(6):
+            ai = int(al_idx[i].item())
+            h = blk.forward_xattn_shared_kv(q[i : i + 1], k_al[ai : ai + 1], v_al[ai : ai + 1])
+            parts.append(blk.forward_sattn_ffn(h))
+        fast = torch.cat(parts, dim=0)
+    assert torch.allclose(ref, fast, atol=1e-5, rtol=1e-5)
+
+    # Verify fused _foreach_lerp_ EMA matches manual scalar formula exactly
+    lin = torch.nn.Linear(16, 8)
+    ema = EMA(lin, decay=0.99)
+    w0 = lin.weight.detach().clone()
+    with torch.no_grad():
+        lin.weight.add_(1.5)
+    ema.update(lin)
+    decay = min(0.99, 2.0 / 11.0)
+    expected = w0 * decay + lin.weight.detach() * (1.0 - decay)
+    assert torch.allclose(ema.shadow["weight"], expected, atol=1e-6)

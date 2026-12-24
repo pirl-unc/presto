@@ -1197,28 +1197,37 @@ def _compute_v8_chunk(
             b["q0"].get("reg_info") if isinstance(b["q0"].get("reg_info"), dict) else None
         )
         cand_pair_ids: Sequence[int] = b["cand_pair_ids"]
+        ca_rows: list[tuple[int, int, int, bool]] = []
+        for idx, row in enumerate(rows):
+            span = _extract_core_span(row)
+            if span is None:
+                continue
+            bc = row_best_q0[idx]
+            if bc < 0:
+                continue
+            ca_rows.append((cand_pair_ids[bc], span[0], span[1], span[2]))
         reg_exact_map: dict[tuple[int, int, int], int] = {}
         reg_by_pair: dict[int, list[tuple[int, int, int]]] = {}
         cand_log_probs_all: torch.Tensor | None = None
-        if reg_info_d is not None:
+        if ca_rows and reg_info_d is not None:
             cand_log_probs_all = reg_info_d["cand_log_probs"]
-            rp_l = reg_info_d["cand_pair_ids"].detach().cpu().tolist()
-            rs_l = reg_info_d["cand_starts"].detach().cpu().tolist()
-            rl_l = reg_info_d["cand_lens"].detach().cpu().tolist()
-            for ci, (pi_v, st_v, ln_v) in enumerate(zip(rp_l, rs_l, rl_l, strict=True)):
-                reg_exact_map.setdefault((int(pi_v), int(st_v), int(ln_v)), ci)
-                reg_by_pair.setdefault(int(pi_v), []).append((int(st_v), int(ln_v), ci))
-        if pos_w_all is not None or cand_log_probs_all is not None:
+            # GPU-filter to ONLY the ~16 core_align pairs (avoids copying 100k+ decoy candidates!)
+            target_pis_t = torch.tensor(
+                sorted({pi for pi, _, _, _ in ca_rows}), dtype=torch.long, device=dev
+            )
+            c_pi_t = reg_info_d["cand_pair_ids"]
+            sel_ci_t = torch.nonzero(torch.isin(c_pi_t, target_pis_t), as_tuple=False).squeeze(-1)
+            if sel_ci_t.numel() > 0:
+                ci_l = sel_ci_t.detach().cpu().tolist()
+                rp_l = c_pi_t.index_select(0, sel_ci_t).detach().cpu().tolist()
+                rs_l = reg_info_d["cand_starts"].index_select(0, sel_ci_t).detach().cpu().tolist()
+                rl_l = reg_info_d["cand_lens"].index_select(0, sel_ci_t).detach().cpu().tolist()
+                for ci, pi_v, st_v, ln_v in zip(ci_l, rp_l, rs_l, rl_l, strict=True):
+                    reg_exact_map.setdefault((int(pi_v), int(st_v), int(ln_v)), int(ci))
+                    reg_by_pair.setdefault(int(pi_v), []).append((int(st_v), int(ln_v), int(ci)))
+        if ca_rows and (pos_w_all is not None or cand_log_probs_all is not None):
             ca_terms: list[torch.Tensor] = []
-            for idx, row in enumerate(rows):
-                span = _extract_core_span(row)
-                if span is None:
-                    continue
-                bc = row_best_q0[idx]
-                if bc < 0:
-                    continue
-                pi = cand_pair_ids[bc]
-                s0, s1, is_crys = span
+            for pi, s0, s1, is_crys in ca_rows:
                 clen = s1 - s0
                 term: torch.Tensor | None = None
                 if cand_log_probs_all is not None:

@@ -40,6 +40,7 @@ import numpy as np
 import torch
 from torch import nn
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint as _grad_checkpoint
 
 from ..data.assay_measurement import AXES as ASSAY_AXES
 from ..data.biology_sequences import (
@@ -195,6 +196,15 @@ class _PreLNJointBlock(nn.Module):
         return x
 
 
+@lru_cache(maxsize=128)
+def _unified_spans_for_len(lp: int) -> tuple[tuple[int, int], ...]:
+    """Cached ``((start, core_len), ...)`` spans for peptide length ``lp`` (zero slicing)."""
+    if lp < 5:
+        return ((0, lp),)
+    cands = unified_candidates_v2_cached("A" * lp)
+    return tuple((int(st), len(core)) for st, core, _ in cands)
+
+
 class _PreLNCrossAttnBlock(nn.Module):
     """Standard Pre-LN Cross-Attention + Self-Attention + SwiGLU block (zero sidecars)."""
 
@@ -213,6 +223,63 @@ class _PreLNCrossAttnBlock(nn.Module):
         self.w_down = nn.Linear(d_ff, d_model)
         self.drop3 = nn.Dropout(dropout)
 
+    def precompute_kv(self, kv: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Project unique-allele ``kv [U, K, d]`` once into ``(k_al, v_al)`` ``[U, H, K, dh]``."""
+        u_n, k_len, d = kv.shape
+        n_h = self.xattn.num_heads
+        dh = d // n_h
+        kv_n = self.kv_norm(kv)
+        w_kv = self.xattn.in_proj_weight[d:]
+        b_kv = self.xattn.in_proj_bias[d:] if self.xattn.in_proj_bias is not None else None
+        kv_proj = F.linear(kv_n, w_kv, b_kv)
+        k_al, v_al = kv_proj.chunk(2, dim=-1)
+        k_al = k_al.view(u_n, k_len, n_h, dh).transpose(1, 2).contiguous()
+        v_al = v_al.view(u_n, k_len, n_h, dh).transpose(1, 2).contiguous()
+        return k_al, v_al
+
+    def forward_xattn_shared_kv(
+        self, q: torch.Tensor, k_one: torch.Tensor, v_one: torch.Tensor
+    ) -> torch.Tensor:
+        """Exact zero-copy cross-attention of ``q [B, M, d]`` against shared ``[1, H, K, dh]``."""
+        bs, m_len, d = q.shape
+        n_h = self.xattn.num_heads
+        dh = d // n_h
+        w_q = self.xattn.in_proj_weight[:d]
+        b_q = self.xattn.in_proj_bias[:d] if self.xattn.in_proj_bias is not None else None
+        q_proj = F.linear(self.q_norm(q), w_q, b_q)
+        q_h = q_proj.view(1, bs * m_len, n_h, dh).transpose(1, 2)
+        xa_h = F.scaled_dot_product_attention(
+            q_h,
+            k_one,
+            v_one,
+            dropout_p=self.xattn.dropout if self.training else 0.0,
+        )
+        xa = self.xattn.out_proj(xa_h.transpose(1, 2).reshape(bs, m_len, d))
+        return q + self.drop1(xa)
+
+    def forward_sattn_ffn(self, q: torch.Tensor) -> torch.Tensor:
+        """Unmasked FlashAttention self-attention + SwiGLU FFN on full ``[B, M, d]`` cores."""
+        bs, m_len, d = q.shape
+        n_h = self.sattn.num_heads
+        dh = d // n_h
+        qn = self.sa_norm(q)
+        qkv = F.linear(qn, self.sattn.in_proj_weight, self.sattn.in_proj_bias)
+        q_s, k_s, v_s = qkv.chunk(3, dim=-1)
+        q_s = q_s.view(bs, m_len, n_h, dh).transpose(1, 2)
+        k_s = k_s.view(bs, m_len, n_h, dh).transpose(1, 2)
+        v_s = v_s.view(bs, m_len, n_h, dh).transpose(1, 2)
+        sa_h = F.scaled_dot_product_attention(
+            q_s,
+            k_s,
+            v_s,
+            dropout_p=self.sattn.dropout if self.training else 0.0,
+        )
+        sa = self.sattn.out_proj(sa_h.transpose(1, 2).reshape(bs, m_len, d))
+        q = q + self.drop2(sa)
+        fn = self.ffn_norm(q)
+        q = q + self.drop3(self.w_down(F.silu(self.w_gate(fn)) * self.w_up(fn)))
+        return q
+
     def forward(
         self,
         q: torch.Tensor,
@@ -221,10 +288,11 @@ class _PreLNCrossAttnBlock(nn.Module):
         kv_pad_mask: torch.Tensor,
     ) -> torch.Tensor:
         qv = (~q_pad_mask).to(dtype=q.dtype).unsqueeze(-1)
+        kv_n = self.kv_norm(kv)
         xa, _ = self.xattn(
             self.q_norm(q),
-            self.kv_norm(kv),
-            self.kv_norm(kv),
+            kv_n,
+            kv_n,
             key_padding_mask=kv_pad_mask,
             need_weights=False,
         )
@@ -550,32 +618,69 @@ class _DirectPocketBilinearModule(nn.Module):
         *,
         cg_w_al: torch.Tensor | None = None,
         cg_w_shared: torch.Tensor | None = None,
-        chunk_size: int = 512,
+        chunk_size: int = 2048,
+        al_perm: torch.Tensor | None = None,
+        al_inv_perm: torch.Tensor | None = None,
+        al_counts: Sequence[int] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return ``(z_direct: (C, d), e_direct: (C,) float32)``."""
+        """Return ``(z_direct: (C, d), e_direct: (C,) float32)`` with zero allele-tensor copies."""
         n_c = core_w.size(0)
         dev, dt = core_w.device, core_w.dtype
+        n_al = g_aa_ids.size(0)
         inv_sr = 1.0 / math.sqrt(float(self.rank))
         p_emb = self.pep_emb(p_raw_ids).to(dtype=dt)  # (N_pairs, L, R)
         m_emb = self.mhc_emb(g_aa_ids).to(dtype=dt)  # (U_al, G, R)
-        m_slot = m_emb.unsqueeze(1) * self.slot_w.to(dtype=dt).unsqueeze(0)  # (U_al, M, G, R)
-        z_out = torch.empty((n_c, self.d_model), device=dev, dtype=dt)
-        e_out = torch.empty((n_c,), device=dev, dtype=torch.float32)
-        for s0 in range(0, n_c, max(1, int(chunk_size))):
-            s1 = min(n_c, s0 + max(1, int(chunk_size)))
-            p_c = p_emb.index_select(0, pair_idx[s0:s1])
-            p_core = torch.bmm(core_w[s0:s1], p_c)  # (bs_c, M, R)
-            m_c = m_slot.index_select(0, al_idx[s0:s1])  # (bs_c, M, G, R)
-            e_cmg = torch.einsum("cmr,cmgr->cmg", p_core, m_c) * inv_sr  # (bs_c, M, G)
-            z_out[s0:s1] = self.out_proj(e_cmg.reshape(s1 - s0, -1)).to(dtype=dt)
+        # Pre-transpose per unique allele: (U_al, M, R, G) -> ZERO (C, M, G, R) copies!
+        m_slot_t = (
+            (m_emb.unsqueeze(1) * self.slot_w.to(dtype=dt).unsqueeze(0))
+            .transpose(2, 3)
+            .contiguous()
+        )
+        if al_perm is None or al_inv_perm is None or al_counts is None:
+            al_perm = torch.argsort(al_idx, stable=True)
+            al_inv_perm = torch.empty_like(al_perm)
+            al_inv_perm[al_perm] = torch.arange(n_c, device=dev, dtype=al_perm.dtype)
+            al_counts = (
+                torch.bincount(al_idx.index_select(0, al_perm), minlength=n_al).cpu().tolist()
+            )
+
+        # Precompute p_core in sorted order using large chunks (torch.cat avoids CopySlices!)
+        pair_s = pair_idx.index_select(0, al_perm)
+        cw_s = core_w.index_select(0, al_perm)
+        cs = max(4096, int(chunk_size))
+        if n_c <= cs:
+            p_core_s = torch.bmm(cw_s, p_emb.index_select(0, pair_s))
+        else:
+            p_core_s = torch.cat(
+                [
+                    torch.bmm(cw_s[s0 : s0 + cs], p_emb.index_select(0, pair_s[s0 : s0 + cs]))
+                    for s0 in range(0, n_c, cs)
+                ],
+                dim=0,
+            )
+
+        z_parts: list[torch.Tensor] = []
+        e_parts: list[torch.Tensor] = []
+        pos = 0
+        for al_i, cnt in enumerate(al_counts):
+            if cnt <= 0:
+                continue
+            end = pos + cnt
+            pc_a = p_core_s[pos:end]  # (cnt, M, R)
+            # (M, cnt, R) @ (M, R, G) -> (M, cnt, G) -> (cnt, M, G)
+            e_cmg = torch.bmm(pc_a.transpose(0, 1), m_slot_t[al_i]).transpose(0, 1) * inv_sr
+            z_parts.append(self.out_proj(e_cmg.reshape(cnt, -1)).to(dtype=dt))
             if cg_w_al is not None:
-                e_m = (e_cmg * cg_w_al.index_select(0, al_idx[s0:s1])).sum(dim=-1)
+                e_m = (e_cmg * cg_w_al[al_i].unsqueeze(0)).sum(dim=-1)
             elif cg_w_shared is not None:
                 e_m = (e_cmg * cg_w_shared.unsqueeze(0)).sum(dim=-1)
             else:
                 e_m = e_cmg.mean(dim=-1)
-            e_out[s0:s1] = self.energy_head(e_m).squeeze(-1).float()
-        return z_out, e_out
+            e_parts.append(self.energy_head(e_m).squeeze(-1).float())
+            pos = end
+        z_sorted = torch.cat(z_parts, dim=0)
+        e_sorted = torch.cat(e_parts, dim=0)
+        return z_sorted.index_select(0, al_inv_perm), e_sorted.index_select(0, al_inv_perm)
 
 
 class _GrooveParameterizedCoreAttention(nn.Module):
@@ -1433,21 +1538,17 @@ class _SlidingRegisterBindingHead(nn.Module):
             pfr_n_scale_u = (open_n_u + pfr_d[:, 0]).clamp(0.0, 1.5).to(dtype=dt)
             pfr_c_scale_u = (open_c_u + pfr_d[:, 1]).clamp(0.0, 1.5).to(dtype=dt)
 
-        # Enumerate contiguous core windows per unique pair (zero mhc_class branch!)
+        # Enumerate contiguous core windows per unique pair (zero mhc_class branch, length-cached!)
         cand_pair_idx: list[int] = []
         cand_starts: list[int] = []
         cand_lens: list[int] = []
         cand_pep_lens: list[int] = []
         for p_i, pep in enumerate(peptides):
             lp = len(pep)
-            if lp >= 5:
-                cands = unified_candidates_v2_cached(pep)
-            else:
-                cands = ((0, pep, (0.0, 0.0, 0.0, 0.0)),)
-            for start, core_seq, _pfr in cands:
+            for start, clen in _unified_spans_for_len(lp):
                 cand_pair_idx.append(p_i)
-                cand_starts.append(int(start))
-                cand_lens.append(len(core_seq))
+                cand_starts.append(start)
+                cand_lens.append(clen)
                 cand_pep_lens.append(lp)
 
         n_c = len(cand_pair_idx)
@@ -1599,14 +1700,29 @@ class _SlidingRegisterBindingHead(nn.Module):
             -kn * oh_n - kc * oh_c - g_short * F.relu(-dw_c).pow(2) - g_long * F.relu(dw_c).pow(2)
         )
 
-        # Chunked core-to-groove interaction for memory efficiency across large batches
-        core_out = torch.empty((n_c, m_slots, d), device=dev, dtype=dt)
-        pocket_out = (
-            torch.empty((n_c, d), device=dev, dtype=dt) if self.mode == "softpocket" else None
-        )
-        c_chunk = 512
-        q_zero_mask = torch.zeros((1, m_slots), device=dev, dtype=torch.bool)
-        if self.mode == "softpocket":
+        # Allele-grouped zero-copy core-to-groove interaction (zero O(n_c * n_grid) copies)
+        core_out: torch.Tensor
+        pocket_out: torch.Tensor | None = None
+        al_perm: torch.Tensor | None = None
+        al_inv_perm: torch.Tensor | None = None
+        al_counts: list[int] | None = None
+        if self.mode == "xattn":
+            c_chunk = 2048 if not self.training else 512
+            q_zero_mask = torch.zeros((1, m_slots), device=dev, dtype=torch.bool)
+            core_x_parts: list[torch.Tensor] = []
+            for s0 in range(0, n_c, c_chunk):
+                s1 = min(n_c, s0 + c_chunk)
+                bs_c = s1 - s0
+                hc = core_h[s0:s1]
+                al_c = c_al_t[s0:s1]
+                qm_c = q_zero_mask.expand(bs_c, -1)
+                gb_c = g_bank.index_select(0, al_c)
+                gm_c = g_pad_mask.index_select(0, al_c)
+                for blk in self.xattn_blocks:
+                    hc = blk(hc, gb_c, qm_c, gm_c)
+                core_x_parts.append(hc)
+            core_out = torch.cat(core_x_parts, dim=0)
+        else:
             assert (
                 self.core_norm is not None
                 and self.grid_norm is not None
@@ -1616,8 +1732,11 @@ class _SlidingRegisterBindingHead(nn.Module):
                 and self.pocket_slot_proj is not None
                 and self.pocket_energy_proj is not None
             )
+            n_al = g_ctx_u.size(0)
             g_grid_n = self.grid_norm(g_grid)
-            v_all = self.to_v(g_grid_n).view(g_grid.size(0), self.n_grid, self.n_ch, self.r_dim)
+            v_all = self.to_v(g_grid_n).view(n_al, self.n_grid, self.n_ch, self.r_dim)
+            # Pre-transpose per unique allele: (n_al, n_ch, r_dim, n_grid) -> zero (C, K, H, r) copy
+            v_al_t = v_all.permute(0, 2, 3, 1).contiguous()
             cg_w_al: torch.Tensor | None = None
             sal_al: torch.Tensor | None = None
             if (
@@ -1628,7 +1747,6 @@ class _SlidingRegisterBindingHead(nn.Module):
                 and self.slot_log_salience_closed is not None
                 and self.slot_log_salience_open is not None
             ):
-                n_al = g_ctx_u.size(0)
                 oa3 = open_avg_u.view(n_al, 1, 1)
                 delta_u = (
                     self.allele_gate_u(g_ctx_u).float().view(n_al, m_slots, self.allele_gate_rank)
@@ -1648,48 +1766,85 @@ class _SlidingRegisterBindingHead(nn.Module):
             else:
                 cg_w = F.softmax(self.core_groove_gate.float(), dim=-1).to(dtype=dt)  # (M, K)
             inv_sr = 1.0 / math.sqrt(float(self.r_dim))
-            grid_zero_mask = torch.zeros((1, self.n_grid), device=dev, dtype=torch.bool)
 
-        for s0 in range(0, n_c, c_chunk):
-            s1 = min(n_c, s0 + c_chunk)
-            bs_c = s1 - s0
-            hc = core_h[s0:s1]
-            al_c = c_al_t[s0:s1]
-            qm_c = q_zero_mask.expand(bs_c, -1)
-            if self.mode == "xattn":
-                gb_c = g_bank.index_select(0, al_c)
-                gm_c = g_pad_mask.index_select(0, al_c)
-                for blk in self.xattn_blocks:
-                    hc = blk(hc, gb_c, qm_c, gm_c)
-                core_out[s0:s1] = hc
-            else:
-                assert (
-                    self.core_norm is not None
-                    and self.to_u is not None
-                    and self.pocket_slot_proj is not None
-                    and self.pocket_energy_proj is not None
-                    and pocket_out is not None
+            # Group candidates by allele ONCE (shared with direct_bilinear below!)
+            al_perm = torch.argsort(c_al_t, stable=True)
+            al_inv_perm = torch.empty_like(al_perm)
+            al_inv_perm[al_perm] = torch.arange(n_c, device=dev, dtype=al_perm.dtype)
+            al_counts = (
+                torch.bincount(c_al_t.index_select(0, al_perm), minlength=n_al).cpu().tolist()
+            )
+            hc_sorted = core_h.index_select(0, al_perm)
+
+            # 1. Exact allele-grouped soft-pocket bilinear GEMMs (torch.cat -> zero CopySlices!)
+            pocket_parts: list[torch.Tensor] = []
+            hc_p_parts: list[torch.Tensor] = []
+            pos = 0
+            for al_i, cnt in enumerate(al_counts):
+                if cnt <= 0:
+                    continue
+                end = pos + cnt
+                hc_a = hc_sorted[pos:end]
+                u_a = self.to_u(self.core_norm(hc_a)).view(cnt * m_slots, self.n_ch, self.r_dim)
+                # (n_ch, cnt*M, r_dim) @ (n_ch, r_dim, K) -> (cnt, M, K, n_ch)
+                e_mat_a = (
+                    (torch.bmm(u_a.transpose(0, 1), v_al_t[al_i]) * inv_sr)
+                    .permute(1, 2, 0)
+                    .reshape(cnt, m_slots, self.n_grid, self.n_ch)
                 )
-                u_c = self.to_u(self.core_norm(hc)).view(bs_c, m_slots, self.n_ch, self.r_dim)
-                v_c = v_all.index_select(0, al_c)
-                # Direct unblurred (bs_c, M=9, K=n_grid, H=4) core-by-groove-slot bilinear energies!
-                e_mat = torch.einsum("cmhr,ckhr->cmkh", u_c, v_c) * inv_sr
                 if cg_w_al is not None and sal_al is not None:
-                    cg_c = cg_w_al.index_select(0, al_c)
-                    sal_c = sal_al.index_select(0, al_c).unsqueeze(-1)
-                    e_slot_summary = (torch.einsum("cmkh,cmk->cmh", e_mat, cg_c) * sal_c).reshape(
-                        bs_c, -1
-                    )
+                    e_slot_summary_a = (
+                        torch.einsum("cmkh,mk->cmh", e_mat_a, cg_w_al[al_i])
+                        * sal_al[al_i].view(1, m_slots, 1)
+                    ).reshape(cnt, -1)
                 else:
                     assert cg_w is not None
-                    e_slot_summary = torch.einsum("cmkh,mk->cmh", e_mat, cg_w).reshape(bs_c, -1)
-                pocket_out[s0:s1] = self.pocket_energy_proj(e_slot_summary)
-                hc = hc + self.pocket_slot_proj(e_mat.reshape(bs_c, m_slots, -1))
-                gg_c = g_grid.index_select(0, al_c)
-                km_c = grid_zero_mask.expand(bs_c, -1)
-                for blk in self.xattn_blocks:
-                    hc = blk(hc, gg_c, qm_c, km_c)
-                core_out[s0:s1] = hc
+                    e_slot_summary_a = torch.einsum("cmkh,mk->cmh", e_mat_a, cg_w).reshape(cnt, -1)
+                pocket_parts.append(self.pocket_energy_proj(e_slot_summary_a))
+                hc_p_parts.append(hc_a + self.pocket_slot_proj(e_mat_a.reshape(cnt, m_slots, -1)))
+                pos = end
+            pocket_sorted = torch.cat(pocket_parts, dim=0)
+            hc_cur = torch.cat(hc_p_parts, dim=0)
+
+            # 2. Precompute K/V on unique alleles ONCE + FlashAttention SDPA + chunked sattn/FFN
+            use_ckpt = bool(self.training and n_c > 32768)
+            ffn_chunk = 8192 if not self.training else 4096
+            for blk in self.xattn_blocks:
+                assert isinstance(blk, _PreLNCrossAttnBlock)
+                k_al, v_al = blk.precompute_kv(g_grid)  # (n_al, H, K, dh) — ~4 MB total!
+                hc_xa_parts: list[torch.Tensor] = []
+                pos = 0
+                for al_i, cnt in enumerate(al_counts):
+                    if cnt <= 0:
+                        continue
+                    end = pos + cnt
+                    hc_xa_parts.append(
+                        blk.forward_xattn_shared_kv(
+                            hc_cur[pos:end],
+                            k_al[al_i : al_i + 1],
+                            v_al[al_i : al_i + 1],
+                        )
+                    )
+                    pos = end
+                hc_xa = torch.cat(hc_xa_parts, dim=0)
+                if n_c <= ffn_chunk and not use_ckpt:
+                    hc_cur = blk.forward_sattn_ffn(hc_xa)
+                else:
+                    hc_next_parts: list[torch.Tensor] = []
+                    for s0 in range(0, n_c, ffn_chunk):
+                        s1 = min(n_c, s0 + ffn_chunk)
+                        if use_ckpt:
+                            hc_next_parts.append(
+                                _grad_checkpoint(
+                                    blk.forward_sattn_ffn, hc_xa[s0:s1], use_reentrant=False
+                                )
+                            )
+                        else:
+                            hc_next_parts.append(blk.forward_sattn_ffn(hc_xa[s0:s1]))
+                    hc_cur = torch.cat(hc_next_parts, dim=0)
+
+            core_out = hc_cur.index_select(0, al_inv_perm)
+            pocket_out = pocket_sorted.index_select(0, al_inv_perm)
 
         z_core = self.core_ordered_proj(
             self.core_slot_bottleneck(core_out).reshape(n_c, m_slots * self.d_slot)
@@ -1725,6 +1880,9 @@ class _SlidingRegisterBindingHead(nn.Module):
                 c_al_t,
                 cg_w_al=cg_w_al if self.mode == "softpocket" else None,
                 cg_w_shared=cg_w if self.mode == "softpocket" else None,
+                al_perm=al_perm,
+                al_inv_perm=al_inv_perm,
+                al_counts=al_counts,
             )
             z_cand = z_cand + z_dir.to(dtype=z_cand.dtype)
             e_pocket_c = e_pocket_c - e_dir
@@ -3774,6 +3932,9 @@ class PrestoV8(nn.Module):
         self.q0_arch = str(self.config.q0_arch)
         self.groove_grid_mode = str(self.config.groove_grid_mode)
         self._imgt_grid_slots: tuple[tuple[str, str], ...] | None = None
+        self._last_enc_state_id: int | None = None
+        self._last_enc_state_bkts: list[torch.Tensor] = []
+        self._last_enc_state_loc: dict[str, tuple[int, int]] = {}
         self._imgt_grid_indices: tuple[int, ...] | None = None
         self._imgt_grid_half1_count: int = 0
         self.q0_imgt_aa_emb: nn.Embedding | None = None
@@ -4329,11 +4490,16 @@ class PrestoV8(nn.Module):
         dev = next(self.parameters()).device
         pooled_map: dict[str, torch.Tensor] = {}
         states_map: dict[str, torch.Tensor] = {}
+        state_bkts: list[torch.Tensor] = []
+        state_loc: dict[str, tuple[int, int]] = {}
 
         if self.aux_protein_encoder is None:
             all_in = (*seqs, *(aux_seqs or ())) if aux_seqs else seqs
             uniq = list(dict.fromkeys(s for s in all_in if s))
             if not uniq:
+                self._last_enc_state_id = id(states_map)
+                self._last_enc_state_bkts = state_bkts
+                self._last_enc_state_loc = state_loc
                 return pooled_map, states_map
             by_bkt: dict[int, list[str]] = {}
             for s in uniq:
@@ -4346,10 +4512,16 @@ class PrestoV8(nn.Module):
                     arr[i, : raw.size] = _AA_ASCII_LUT[raw]
                 tokens = torch.from_numpy(arr).to(device=dev, non_blocking=True)
                 pooled, states = self.encoder(tokens)
+                bkt_i = len(state_bkts)
+                state_bkts.append(states)
                 for i, s in enumerate(bucket):
                     pooled_map[s] = pooled[i]
                     ls = len(s)
                     states_map[s] = states[i] if ls == max_l else states[i, :ls]
+                    state_loc[s] = (bkt_i, i)
+            self._last_enc_state_id = id(states_map)
+            self._last_enc_state_bkts = state_bkts
+            self._last_enc_state_loc = state_loc
             return pooled_map, states_map
 
         # Lean aligned encoder: compact 2-layer Transformer for peptides/TCRs, O(L) CNN for aux!
@@ -4366,10 +4538,16 @@ class PrestoV8(nn.Module):
                     arr[i, : raw.size] = _AA_ASCII_LUT[raw]
                 tokens = torch.from_numpy(arr).to(device=dev, non_blocking=True)
                 pooled, states = self.encoder(tokens)
+                bkt_i = len(state_bkts)
+                state_bkts.append(states)
                 for i, s in enumerate(bucket):
                     pooled_map[s] = pooled[i]
                     ls = len(s)
                     states_map[s] = states[i] if ls == max_l else states[i, :ls]
+                    state_loc[s] = (bkt_i, i)
+        self._last_enc_state_id = id(states_map)
+        self._last_enc_state_bkts = state_bkts
+        self._last_enc_state_loc = state_loc
 
         uniq_aux = list(dict.fromkeys(s for s in (aux_seqs or ()) if s and s not in pooled_map))
         if uniq_aux:
@@ -4737,16 +4915,66 @@ class PrestoV8(nn.Module):
             g_pos = torch.empty((n_al, 0, 3), device=dev, dtype=dt)
             g_pad_mask = torch.ones((n_al, 0), device=dev, dtype=torch.bool)
 
-        # Build per-pair peptide tokens & non-zero Step-0 sinusoidal positional features
+        # Build per-pair peptide tokens with ZERO CopySlices & ZERO per-pair SelectBackward0!
         pep_lens = [len(p[0]) for p in unique_pairs]
         max_p = max(pep_lens)
-        p_bank = torch.zeros((n_pairs, max_p, d), device=dev, dtype=dt)
-        for p_i, pair in enumerate(unique_pairs):
-            ps = enc_states[pair[0]]
-            p_bank[p_i, : ps.size(0)] = ps
+        pep_to_u: dict[str, int] = {}
+        u_peps: list[str] = []
+        pair_pep_idx: list[int] = []
+        for pair in unique_pairs:
+            p_str = pair[0]
+            ui = pep_to_u.get(p_str)
+            if ui is None:
+                ui = len(u_peps)
+                pep_to_u[p_str] = ui
+                u_peps.append(p_str)
+            pair_pep_idx.append(ui)
+        pair_pep_t = torch.tensor(pair_pep_idx, dtype=torch.long, device=dev)
+        use_bkt_gather = (
+            getattr(self, "_last_enc_state_id", None) == id(enc_states)
+            and bool(getattr(self, "_last_enc_state_bkts", None))
+            and all(p in self._last_enc_state_loc for p in u_peps)
+        )
+        if use_bkt_gather:
+            by_bkt_u: dict[int, list[tuple[int, int]]] = {}
+            for ui, p_str in enumerate(u_peps):
+                bkt_i, row_i = self._last_enc_state_loc[p_str]
+                by_bkt_u.setdefault(bkt_i, []).append((ui, row_i))
+            bkt_chunks: list[torch.Tensor] = []
+            bkt_u_order: list[int] = []
+            for bkt_i, items in by_bkt_u.items():
+                row_idx_t = torch.tensor([ri for _, ri in items], dtype=torch.long, device=dev)
+                bkt_st = self._last_enc_state_bkts[bkt_i].index_select(0, row_idx_t)
+                bl = bkt_st.size(1)
+                if bl > max_p:
+                    bkt_st = bkt_st[:, :max_p, :]
+                elif bl < max_p:
+                    bkt_st = F.pad(bkt_st, (0, 0, 0, max_p - bl))
+                bkt_chunks.append(bkt_st.to(dtype=dt))
+                bkt_u_order.extend(ui for ui, _ in items)
+            u_cat = bkt_chunks[0] if len(bkt_chunks) == 1 else torch.cat(bkt_chunks, dim=0)
+            u_inv = [0] * len(u_peps)
+            for pos_u, ui in enumerate(bkt_u_order):
+                u_inv[ui] = pos_u
+            pair_cat_t = torch.tensor(
+                [u_inv[ui] for ui in pair_pep_idx], dtype=torch.long, device=dev
+            )
+            p_bank = u_cat.index_select(0, pair_cat_t)
+        else:
+            u_padded = [
+                (
+                    enc_states[p_str]
+                    if enc_states[p_str].size(0) == max_p
+                    else F.pad(enc_states[p_str], (0, 0, 0, max_p - enc_states[p_str].size(0)))
+                ).to(dtype=dt)
+                for p_str in u_peps
+            ]
+            p_bank = torch.stack(u_padded, dim=0).index_select(0, pair_pep_t)
         lp_t = torch.tensor(pep_lens, dtype=torch.long, device=dev)
         pos_grid = torch.arange(max_p, dtype=torch.long, device=dev).unsqueeze(0)
         p_pad_mask = pos_grid >= lp_t.unsqueeze(1)
+        p_valid = (~p_pad_mask).to(dtype=dt).unsqueeze(-1)
+        p_bank = p_bank * p_valid
         denom = (lp_t - 1).clamp_min(1).to(dtype=dt).unsqueeze(1)
         pos_f = pos_grid.to(dtype=dt)
         f_n = (pos_f / denom).clamp(0.0, 1.0)
@@ -4754,7 +4982,6 @@ class PrestoV8(nn.Module):
         f_l = (torch.log(lp_t.to(dtype=dt).clamp_min(1.0)) / 4.0).unsqueeze(1).expand(-1, max_p)
         f_idx = (pos_f / 20.0).expand(n_pairs, -1)
         p_coords = torch.stack([f_n, f_c, f_l, f_idx], dim=-1)
-        p_valid = (~p_pad_mask).to(dtype=dt).unsqueeze(-1)
         pair_al_t = torch.tensor(pair_allele_idx, dtype=torch.long, device=dev)
         beta_u = 0.5 + F.softplus(self.groove_beta_mlp(g_ctx_u)).squeeze(-1)
 
