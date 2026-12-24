@@ -87,6 +87,53 @@ _PRESENTATION_PROXIES = {
     "cd4_auc": ("NetMHCIIpan_4.3_EL", 0.6524),
 }
 
+#: Complete pinned external SoTA references across all 15 primary, cross-species, and MS-physics
+#: held-out validation benchmarks (canonical TEST strictly sealed, test_accessed = False).
+#: Cross-species & Half-Life II references directly re-verified on exact held-out splits in
+#: experiments/reports/verified_external_sota_xsp_hlii_2026-12-24.json.
+EXTENDED_EXTERNAL_SOTA: dict[str, dict[str, Any]] = {
+    **{
+        k: {"label": v["label"], "tool": v["tool"], "score": v["score"]}
+        for k, v in CANONICAL_EXTERNAL_SOTA.items()
+        if k != "cd8_auc"
+    },
+    "half_life_class_ii": {
+        "label": "MHC-II Half-Life (n=28)",
+        "tool": "NetMHCIIpan_4.3_BA",
+        "score": 0.5413,
+    },
+    "cd4_macro_auc": {
+        "label": "CD4+ T-cell (Macro)",
+        "tool": "NetMHCIIpan_4.3_EL",
+        "score": 0.6454,
+    },
+    "cattle_clsI_zero_flank": {
+        "label": "Cattle MHC-I (BoLA-6*013:01 zf)",
+        "tool": "NetMHCpan_4.2_EL",
+        "score": 0.9455,
+    },
+    "chicken_clsII_zero_flank": {
+        "label": "Zero-Shot Chicken MHC-II (BLB*02:01 zf)",
+        "tool": "NetMHCIIpan_4.3_BA",
+        "score": 0.6029,
+    },
+    "pig_clsI_zero_flank": {
+        "label": "Pig 15-Allele MHC-I (SLA zf)",
+        "tool": "NetMHCpan_4.2_EL",
+        "score": 0.8922,
+    },
+    "rt_unseen_study": {
+        "label": "Retention Time (unseen study)",
+        "tool": "AlphaPeptDeep_1.5.1",
+        "score": 0.9211,
+    },
+    "im_within_run": {
+        "label": "Ion Mobility (within-run)",
+        "tool": "AlphaPeptDeep_1.5.1",
+        "score": 0.9529,
+    },
+}
+
 MATCHED_6_KEYS = (
     "ppv_1to99_I_pres",
     "ppv_1to99_II_pres",
@@ -234,8 +281,68 @@ def compute_sota_scoreboard(val_rec: Mapping[str, Any]) -> dict[str, Any]:
         c2_fl = iso_hl.get("II__fluorescence__clean")
         if isinstance(c2_fl, Mapping):
             hl_ii_rho = _finite(c2_fl.get("spearman"))
+    w11_raw = val_rec.get("wave11_probes")
+    w11: Mapping[str, Any] = w11_raw if isinstance(w11_raw, Mapping) else {}
+    ext_raw: dict[str, float | None] = {
+        **{k: _finite(val_rec.get(k)) for k in CANONICAL_EXTERNAL_SOTA if k != "cd8_auc"},
+        "half_life_class_ii": hl_ii_rho,
+        "cd4_macro_auc": _finite(val_rec.get("cd4_macro_auc")),
+        "cattle_clsI_zero_flank": (
+            _finite(
+                xsp["cattle_clsI_BoLA_6_013_01"].get(
+                    "auroc_pres_zero_flank", xsp["cattle_clsI_BoLA_6_013_01"].get("auroc_pres")
+                )
+            )
+            if isinstance(xsp, Mapping)
+            and isinstance(xsp.get("cattle_clsI_BoLA_6_013_01"), Mapping)
+            else None
+        ),
+        "chicken_clsII_zero_flank": (
+            _finite(
+                xsp["chicken_clsII_BLB_02_01"].get(
+                    "auroc_pres_zero_flank", xsp["chicken_clsII_BLB_02_01"].get("auroc_pres")
+                )
+            )
+            if isinstance(xsp, Mapping) and isinstance(xsp.get("chicken_clsII_BLB_02_01"), Mapping)
+            else None
+        ),
+        "pig_clsI_zero_flank": (
+            _finite(
+                xsp["pig_clsI_SLA_1_04_01_bag15"].get(
+                    "auroc_pres_zero_flank", xsp["pig_clsI_SLA_1_04_01_bag15"].get("auroc_pres")
+                )
+            )
+            if isinstance(xsp, Mapping)
+            and isinstance(xsp.get("pig_clsI_SLA_1_04_01_bag15"), Mapping)
+            else None
+        ),
+        "rt_unseen_study": _finite(w11.get("rt_unseen_study_val_spearman")),
+        "im_within_run": _finite(w11.get("im_val_within_run_spearman")),
+    }
+    extended_pct_sota: dict[str, dict[str, Any]] = {}
+    xsp_pcts: list[float] = []
+    for ek, espec in EXTENDED_EXTERNAL_SOTA.items():
+        rv = ext_raw.get(ek)
+        if rv is None:
+            continue
+        eref = float(espec["score"])
+        epct = round(100.0 * rv / eref, 1) if eref > 0 else None
+        extended_pct_sota[ek] = {
+            "label": str(espec["label"]),
+            "ref_tool": str(espec["tool"]),
+            "ref_score": eref,
+            "raw": round(rv, 4),
+            "pct_of_sota": epct,
+        }
+        if epct is not None and ek in (
+            "cattle_clsI_zero_flank",
+            "chicken_clsII_zero_flank",
+            "pig_clsI_zero_flank",
+        ):
+            xsp_pcts.append(epct)
     return {
         "metrics": metrics,
+        "extended_pct_sota": extended_pct_sota,
         "mhc_i_avg_pct": _mean(grp_pcts["mhc_i"]),
         "mhc_ii_avg_pct": _mean(grp_pcts["mhc_ii"]),
         "tcell_avg_pct": _mean(grp_pcts["tcell"]),
@@ -245,7 +352,13 @@ def compute_sota_scoreboard(val_rec: Mapping[str, Any]) -> dict[str, Any]:
         "overall_7metric_avg_pct": _complete_mean(HEADLINE_7_KEYS),
         "half_life_class_i_pct_sota": percentages.get("hl_clean74_rho"),
         "half_life_class_ii_rho": hl_ii_rho,
+        "half_life_class_ii_pct_sota": (
+            extended_pct_sota["half_life_class_ii"]["pct_of_sota"]
+            if "half_life_class_ii" in extended_pct_sota
+            else None
+        ),
         "cross_species_zero_flank_mean_auroc": xsp_zf_mean,
+        "cross_species_zero_flank_mean_pct_sota": _mean(xsp_pcts),
     }
 
 
@@ -476,6 +589,7 @@ def format_sota_summary_line(
 
 __all__ = [
     "CANONICAL_EXTERNAL_SOTA",
+    "EXTENDED_EXTERNAL_SOTA",
     "HEADLINE_7_KEYS",
     "MATCHED_6_KEYS",
     "INTERFERENCE_TRACKED_KEYS",

@@ -1571,6 +1571,9 @@ def v8_stage_grad_norms(model: PrestoV8) -> dict[str, float]:
             "tcr_attn.",
             "q5_rim_encoder.",
             "recog_interact.",
+            "recog_pep_",
+            "recog_kd_",
+            "recog_proc_",
             "effector_interact.",
             "tcell_ordinal_head.",
         ),
@@ -1995,6 +1998,13 @@ def compute_v8_tcr_infonce_loss(
         dim=0,
     )
     zb_in = z_bind.detach() if model.config.detach_q5_upstream else z_bind
+    if model.config.recog_peptide_tcr_surface and isinstance(q0.get("pos_w"), torch.Tensor):
+        zb_in = zb_in + model._encode_recog_peptide_tcr_surface(
+            [r.peptide for r in selected],
+            q0["pos_w"],
+            device=dev,
+            dtype=dt,
+        )
     zm_in = z_mhc.detach() if model.config.detach_q5_upstream else z_mhc
     rim_bank_m: torch.Tensor | None = None
     rim_pad_m: torch.Tensor | None = None
@@ -2977,6 +2987,11 @@ def _classify_v8_param(
         "pres_kd_slope",
         "pres_kd_center",
         "pres_proc_scale",
+        "hl_kd_slope",
+        "hl_kd_center",
+        "recog_kd_slope",
+        "recog_kd_center",
+        "recog_proc_lift_scale",
     )
     if any(k in name for k in scalar_keys):
         return ("scalar", True)
@@ -2990,6 +3005,10 @@ def _classify_v8_param(
         or "emb" in name.lower()
         or name.startswith("output_types.")
     )
+    # Shared 100-slot GrooveSurfaceTransformer is the backbone MHC encoder -> 1.0x core LR
+    # (never 1.5x q0 LR, which caused Class I groove-closure kappa_n collapse in C5!).
+    if name.startswith("groove_surface_encoder."):
+        return ("core", no_wd)
     if name.startswith(q0_prefixes):
         return ("q0", no_wd)
     if bool(model.config.dedicated_ms_encoder) and name.startswith(ms_ded_prefixes):

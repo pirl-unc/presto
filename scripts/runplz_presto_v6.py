@@ -1428,6 +1428,10 @@ def run_presto_v6(
     topology_gated_stab_offset: bool = False,
     use_lean_aligned_encoder: bool = False,
     use_streamlined_groove_surface: bool = False,
+    thermodynamic_half_life_anchor: bool = False,
+    half_life_kinetic_residual_bound: float = 1.5,
+    recog_supply_anchor: bool = False,
+    recog_peptide_tcr_surface: bool = False,
     nested_consistency_weight: float = 0.0,
     nested_kd_weight: float = 1.0,
     nested_register_kl_weight: float = 1.0,
@@ -1711,6 +1715,14 @@ def run_presto_v6(
         extra_id_cfg["lean_enc"] = True
     if bool(use_streamlined_groove_surface):
         extra_id_cfg["streamlined_surf"] = True
+    if bool(thermodynamic_half_life_anchor):
+        extra_id_cfg["thermo_hl"] = True
+        if abs(float(half_life_kinetic_residual_bound) - 1.5) > 1e-6:
+            extra_id_cfg["hl_kin_b"] = float(half_life_kinetic_residual_bound)
+    if bool(recog_supply_anchor):
+        extra_id_cfg["recog_sup"] = True
+    if bool(recog_peptide_tcr_surface):
+        extra_id_cfg["recog_pep"] = True
     if float(nested_consistency_weight) > 0.0:
         extra_id_cfg["nest_w"] = float(nested_consistency_weight)
         extra_id_cfg["nest_kd_w"] = float(nested_kd_weight)
@@ -2642,6 +2654,10 @@ def run_presto_v6(
             topology_gated_stab_offset=bool(topology_gated_stab_offset),
             use_lean_aligned_encoder=bool(use_lean_aligned_encoder),
             use_streamlined_groove_surface=bool(use_streamlined_groove_surface),
+            thermodynamic_half_life_anchor=bool(thermodynamic_half_life_anchor),
+            half_life_kinetic_residual_bound=float(half_life_kinetic_residual_bound),
+            recog_supply_anchor=bool(recog_supply_anchor),
+            recog_peptide_tcr_surface=bool(recog_peptide_tcr_surface),
             enable_identity_heads=not bool(use_streamlined_groove_surface),
             enable_teacher_heads=bool(enable_teacher_heads or float(teacher_distill_weight) > 0.0),
             teacher_names=eff_teacher_names
@@ -4115,6 +4131,10 @@ def main(
     topology_gated_stab_offset: bool = False,
     use_lean_aligned_encoder: bool = False,
     use_streamlined_groove_surface: bool = False,
+    thermodynamic_half_life_anchor: bool = False,
+    half_life_kinetic_residual_bound: float = 1.5,
+    recog_supply_anchor: bool = False,
+    recog_peptide_tcr_surface: bool = False,
     nested_consistency_weight: float = 0.0,
     nested_kd_weight: float = 1.0,
     nested_register_kl_weight: float = 1.0,
@@ -4248,6 +4268,10 @@ def main(
         topology_gated_stab_offset=topology_gated_stab_offset,
         use_lean_aligned_encoder=use_lean_aligned_encoder,
         use_streamlined_groove_surface=use_streamlined_groove_surface,
+        thermodynamic_half_life_anchor=thermodynamic_half_life_anchor,
+        half_life_kinetic_residual_bound=half_life_kinetic_residual_bound,
+        recog_supply_anchor=recog_supply_anchor,
+        recog_peptide_tcr_surface=recog_peptide_tcr_surface,
         nested_consistency_weight=nested_consistency_weight,
         nested_kd_weight=nested_kd_weight,
         nested_register_kl_weight=nested_register_kl_weight,
