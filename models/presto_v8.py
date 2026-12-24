@@ -583,12 +583,14 @@ class _DirectPocketBilinearModule(nn.Module):
         n_core_slots: int,
         n_grid: int,
         rank: int = 16,
+        openness_gated: bool = False,
     ) -> None:
         super().__init__()
         self.d_model = int(d_model)
         self.n_core_slots = int(n_core_slots)
         self.n_grid = int(n_grid)
         self.rank = int(rank)
+        self.openness_gated = bool(openness_gated)
         self.pep_emb = nn.Embedding(24, self.rank, padding_idx=0)
         self.mhc_emb = nn.Embedding(IMGT_AA_VOCAB_SIZE, self.rank)
         nn.init.normal_(self.pep_emb.weight, std=0.25)
@@ -607,6 +609,13 @@ class _DirectPocketBilinearModule(nn.Module):
         self.energy_head = nn.Linear(self.n_core_slots, 1)
         nn.init.normal_(self.energy_head.weight, std=0.02)
         nn.init.zeros_(self.energy_head.bias)
+        if self.openness_gated:
+            self.energy_head_open: nn.Linear | None = nn.Linear(self.n_core_slots, 1)
+            with torch.no_grad():
+                self.energy_head_open.weight.copy_(self.energy_head.weight)
+                self.energy_head_open.bias.copy_(self.energy_head.bias)
+        else:
+            self.energy_head_open = None
 
     def forward(
         self,
@@ -618,6 +627,7 @@ class _DirectPocketBilinearModule(nn.Module):
         *,
         cg_w_al: torch.Tensor | None = None,
         cg_w_shared: torch.Tensor | None = None,
+        open_avg_u: torch.Tensor | None = None,
         chunk_size: int = 2048,
         al_perm: torch.Tensor | None = None,
         al_inv_perm: torch.Tensor | None = None,
@@ -676,7 +686,13 @@ class _DirectPocketBilinearModule(nn.Module):
                 e_m = (e_cmg * cg_w_shared.unsqueeze(0)).sum(dim=-1)
             else:
                 e_m = e_cmg.mean(dim=-1)
-            e_parts.append(self.energy_head(e_m).squeeze(-1).float())
+            if self.energy_head_open is not None and open_avg_u is not None:
+                oa = open_avg_u[al_i].float()
+                e_c = self.energy_head(e_m).squeeze(-1).float()
+                e_o = self.energy_head_open(e_m).squeeze(-1).float()
+                e_parts.append((1.0 - oa) * e_c + oa * e_o)
+            else:
+                e_parts.append(self.energy_head(e_m).squeeze(-1).float())
             pos = end
         z_sorted = torch.cat(z_parts, dim=0)
         e_sorted = torch.cat(e_parts, dim=0)
@@ -1295,6 +1311,9 @@ class _SlidingRegisterBindingHead(nn.Module):
         groove_grid_slots: tuple[tuple[str, str], ...] | None = None,
         direct_pocket_bilinear: bool = False,
         boltzmann_em_energy: bool = False,
+        boltzmann_detached_geom: bool = False,
+        direct_bilinear_rank: int = 16,
+        openness_gated_direct_bilinear: bool = False,
     ) -> None:
         super().__init__()
         if mode not in ("xattn", "softpocket"):
@@ -1310,9 +1329,15 @@ class _SlidingRegisterBindingHead(nn.Module):
         self.groove_grid_slots = groove_grid_slots
         self.direct_pocket_bilinear = bool(direct_pocket_bilinear)
         self.boltzmann_em_energy = bool(boltzmann_em_energy)
+        self.boltzmann_detached_geom = bool(boltzmann_detached_geom)
+        self.openness_gated_direct_bilinear = bool(openness_gated_direct_bilinear)
         self.direct_bilinear: _DirectPocketBilinearModule | None = (
             _DirectPocketBilinearModule(
-                self.d_model, n_core_slots=self.n_core_slots, n_grid=self.n_grid, rank=16
+                self.d_model,
+                n_core_slots=self.n_core_slots,
+                n_grid=self.n_grid,
+                rank=int(direct_bilinear_rank),
+                openness_gated=self.openness_gated_direct_bilinear,
             )
             if self.direct_pocket_bilinear
             else None
@@ -1474,6 +1499,12 @@ class _SlidingRegisterBindingHead(nn.Module):
             nn.Linear(self.d_model, self.d_model),
         )
         self.cand_energy_head = nn.Linear(self.d_model, 1)
+        if self.openness_gated_direct_bilinear:
+            # Zero-at-overhang-0 direct PFR & flank-length energy residual for open grooves
+            self.pfr_energy_head: nn.Linear | None = nn.Linear(2 * self.d_model + 2, 1, bias=False)
+            nn.init.zeros_(self.pfr_energy_head.weight)
+        else:
+            self.pfr_energy_head = None
 
     def groove_geometry(
         self, g_ctx_u: torch.Tensor, g_grid: torch.Tensor
@@ -1523,7 +1554,7 @@ class _SlidingRegisterBindingHead(nn.Module):
         g_u = self.groove_geometry(g_ctx_u, g_grid)
         g_n_rim_u = self.groove_n_rim(g_ctx_u)
         g_c_rim_u = self.groove_c_rim(g_ctx_u)
-        if self.boltzmann_em_energy:
+        if self.boltzmann_em_energy or self.boltzmann_detached_geom:
             # Uncapped openness: ~0.03 for closed Class I (+3.5) vs ~0.95 for open Class II (-3.0)
             open_n_u = torch.sigmoid(-g_u["kappa_n_raw"])
             open_c_u = torch.sigmoid(-g_u["kappa_c_raw"])
@@ -1849,8 +1880,9 @@ class _SlidingRegisterBindingHead(nn.Module):
         z_core = self.core_ordered_proj(
             self.core_slot_bottleneck(core_out).reshape(n_c, m_slots * self.d_slot)
         )
-        geom_w0 = w0.detach() if self.boltzmann_em_energy else w0
-        geom_e = e_geom.detach() if self.boltzmann_em_energy else e_geom
+        detach_g = bool(self.boltzmann_em_energy or self.boltzmann_detached_geom)
+        geom_w0 = w0.detach() if detach_g else w0
+        geom_e = e_geom.detach() if detach_g else e_geom
         geom_feats = (
             torch.stack(
                 [
@@ -1880,17 +1912,39 @@ class _SlidingRegisterBindingHead(nn.Module):
                 c_al_t,
                 cg_w_al=cg_w_al if self.mode == "softpocket" else None,
                 cg_w_shared=cg_w if self.mode == "softpocket" else None,
+                open_avg_u=open_avg_u.detach() if self.openness_gated_direct_bilinear else None,
                 al_perm=al_perm,
                 al_inv_perm=al_inv_perm,
                 al_counts=al_counts,
             )
             z_cand = z_cand + z_dir.to(dtype=z_cand.dtype)
             e_pocket_c = e_pocket_c - e_dir
+        if self.pfr_energy_head is not None:
+            has_oh = ((oh_n + oh_c) > 0.0).float() * open_avg_u.detach().index_select(0, c_al_t)
+            pfr_in = torch.cat(
+                [
+                    z_n_pfr,
+                    z_c_pfr,
+                    torch.log1p(oh_n).to(dtype=dt).unsqueeze(-1),
+                    torch.log1p(oh_c).to(dtype=dt).unsqueeze(-1),
+                ],
+                dim=-1,
+            )
+            e_pfr = self.pfr_energy_head(pfr_in).squeeze(-1).float()
+            e_pocket_c = e_pocket_c + has_oh * e_pfr
         e_cand = e_pocket_c - 0.25 * e_geom
         beta_c = beta_p.float().index_select(0, c_pair_t)
         neg_scaled_c = -beta_c * e_cand
         lse_neg, reg_w = _segment_logsumexp_and_softmax(neg_scaled_c, c_pair_t, n_pairs)
-        if self.boltzmann_em_energy:
+        if self.boltzmann_detached_geom:
+            # Exact thermodynamic free energy with detached geometry & inverse temperature:
+            # preserves true min_r thermodynamic free energy + Class I bulge steric cost AND
+            # exact 0.0 gradient leak into kappa/gamma/beta_p!
+            e_cand_fe = e_pocket_c - 0.25 * e_geom.detach()
+            beta_det_c = beta_c.detach().clamp_min(1e-3)
+            lse_fe, _ = _segment_logsumexp_and_softmax(-beta_det_c * e_cand_fe, c_pair_t, n_pairs)
+            boltzmann_fe = (-lse_fe / beta_p.float().detach().clamp_min(1e-3)).to(dtype=dt)
+        elif self.boltzmann_em_energy:
             # Exact EM expected pocket energy: identical first-order EM weight w_r on pocket
             # chemistry (cand_energy_head & direct_bilinear), zero gradient leak into overhang
             # steric penalties or beta_p, and zero -(1/beta)*H(w) multi-register decoy bias!
@@ -2494,6 +2548,10 @@ class PrestoV8Config:
     coupled_boltzmann_kd: bool = False
     boltzmann_kd_residual_bound: float = 0.0
     boltzmann_em_energy: bool = False
+    boltzmann_detached_geom: bool = False
+    direct_bilinear_rank: int = 16
+    openness_gated_direct_bilinear: bool = False
+    topology_gated_stab_offset: bool = False
     use_lean_aligned_encoder: bool = False
     binding_mod_bound: float = 0.5
     enable_teacher_heads: bool = False
@@ -4157,6 +4215,9 @@ class PrestoV8(nn.Module):
                 groove_grid_slots=self._imgt_grid_slots,
                 direct_pocket_bilinear=bool(self.config.direct_pocket_bilinear),
                 boltzmann_em_energy=bool(self.config.boltzmann_em_energy),
+                boltzmann_detached_geom=bool(self.config.boltzmann_detached_geom),
+                direct_bilinear_rank=int(self.config.direct_bilinear_rank),
+                openness_gated_direct_bilinear=bool(self.config.openness_gated_direct_bilinear),
             )
         elif self.q0_arch == "joint_transformer":
             self.q0_cls_token = nn.Parameter(torch.randn(1, 1, d) * 0.1)
@@ -4442,12 +4503,24 @@ class PrestoV8(nn.Module):
             self.stab_head_bias: nn.ParameterDict | None = nn.ParameterDict(
                 {hk: nn.Parameter(torch.zeros(())) for hk in STABILITY_HALF_LIFE_HEADS}
             )
+            if self.config.topology_gated_stab_offset:
+                self.stab_head_emb_open: nn.ParameterDict | None = nn.ParameterDict(
+                    {hk: nn.Parameter(torch.zeros(d)) for hk in STABILITY_HALF_LIFE_HEADS}
+                )
+                self.stab_head_bias_open: nn.ParameterDict | None = nn.ParameterDict(
+                    {hk: nn.Parameter(torch.zeros(())) for hk in STABILITY_HALF_LIFE_HEADS}
+                )
+            else:
+                self.stab_head_emb_open = None
+                self.stab_head_bias_open = None
         else:
             self.aff_assay_offset = None
             self.aff_assay_offset_open = None
             self.aff_assay_pep_offset = None
             self.stab_head_emb = None
             self.stab_head_bias = None
+            self.stab_head_emb_open = None
+            self.stab_head_bias_open = None
 
         # Optional output-only auxiliary identity heads (restored from legacy Presto!)
         if self.config.enable_identity_heads:
@@ -6654,6 +6727,16 @@ class PrestoV8(nn.Module):
             ):
                 e_t = e_t + self.stab_head_emb[s_head].to(device=dev, dtype=dt)
                 b_t = b_t + self.stab_head_bias[s_head].to(device=dev, dtype=dt)
+                if (
+                    self.config.topology_gated_stab_offset
+                    and self.stab_head_emb_open is not None
+                    and self.stab_head_bias_open is not None
+                    and s_head in self.stab_head_emb_open
+                    and open_prob is not None
+                ):
+                    op_s = open_prob.to(device=dev, dtype=dt)
+                    e_t = e_t + op_s * self.stab_head_emb_open[s_head].to(device=dev, dtype=dt)
+                    b_t = b_t + op_s * self.stab_head_bias_open[s_head].to(device=dev, dtype=dt)
             return self.readout(z_b, e_t, e_cont, mod_bound=0.5, prior_bias=b_t)
 
         if self.config.distinct_binding_assay_heads and ep == "tm":
@@ -6668,7 +6751,12 @@ class PrestoV8(nn.Module):
         if self.config.distinct_binding_assay_heads and ep == "koff":
             # Anchor sparse koff (45 rows) to ln(2)/(60 * half_life) + bounded residual
             hl_mu, hl_lv = self._predict_binding_or_stability(
-                "half_life", z_b, z_m, assay_method=assay_method, context=context
+                "half_life",
+                z_b,
+                z_m,
+                assay_method=assay_method,
+                context=context,
+                open_prob=open_prob,
             )
             e_ko = self.output_types.embed_canonical("koff", device=dev, dtype=dt)
             ko_delta, ko_lv = self.readout(z_b, e_ko, e_cont, mod_bound=0.5)
@@ -6890,6 +6978,39 @@ class PrestoV8(nn.Module):
                     ],
                     dim=0,
                 )
+                if (
+                    self.config.topology_gated_stab_offset
+                    and self.stab_head_emb_open is not None
+                    and self.stab_head_bias_open is not None
+                    and open_prob is not None
+                ):
+                    op_hl = open_prob.index_select(0, ii).to(device=dev, dtype=dt)
+                    z_e0 = torch.zeros_like(e_hl0)
+                    z_b0 = torch.zeros_like(b_hl0)
+                    e_open_d = torch.stack(
+                        [
+                            (
+                                self.stab_head_emb_open[sh].to(device=dev, dtype=dt)
+                                if sh in self.stab_head_emb_open
+                                else z_e0
+                            )
+                            for _, sh in g_hl
+                        ],
+                        dim=0,
+                    )
+                    b_open_d = torch.stack(
+                        [
+                            (
+                                self.stab_head_bias_open[sh].to(device=dev, dtype=dt)
+                                if sh in self.stab_head_bias_open
+                                else z_b0
+                            )
+                            for _, sh in g_hl
+                        ],
+                        dim=0,
+                    )
+                    e_hl = e_hl + op_hl.unsqueeze(-1) * e_open_d
+                    b_hl = b_hl + op_hl * b_open_d
             else:
                 e_hl = e_hl0.unsqueeze(0).expand(len(r_ids), -1)
                 b_hl = b_hl0
@@ -7191,6 +7312,7 @@ class PrestoV8(nn.Module):
                         assay_method=row.assay_method,
                         context=row.context,
                         override_head=s_head,
+                        open_prob=op_q0,
                     )
             panel["stability"] = stab_d
 

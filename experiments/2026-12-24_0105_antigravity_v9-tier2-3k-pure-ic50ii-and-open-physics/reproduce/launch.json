@@ -1,0 +1,45 @@
+{
+  "experiment_id": "2026-12-24_0105_antigravity_v9-tier2-3k-pure-ic50ii-and-open-physics",
+  "date": "2026-12-24",
+  "agent": "antigravity",
+  "tier": "Tier-2 Detailed Validation (3,000 steps)",
+  "git_branch": "feat/v9-generalizing-v13",
+  "hardware": {
+    "provider": "modal",
+    "requested_gpu": "H100!",
+    "image": "pytorch/pytorch:2.9.1-cuda12.8-cudnn9-runtime"
+  },
+  "dataset_contract": {
+    "unified_corpus_dir": "2026-12-20_presto-v13-unified",
+    "hitlist_version": "2.172.0",
+    "mhcseqs_version": "2.63.0",
+    "track": "100% pure wet-lab (zero external teachers, zero sidecars, zero run_id tables)",
+    "test_accessed": false
+  },
+  "steps": 3000,
+  "eval_every_steps": 500,
+  "batch_size": 512,
+  "seed": 42,
+  "arms": {
+    "T1": {
+      "run_name": "T1_pure_core72_detgeom_3k_s42",
+      "groove_grid_mode": "groove_core (72aa)",
+      "delta": "Top-2 baseline #1: detached-geom Boltzmann + open-only pinned binder entropy"
+    },
+    "T2": {
+      "run_name": "T2_pure_bg87_rim13_detgeom_3k_s42",
+      "groove_grid_mode": "binding_groove (87aa) + 13-slot recognition rim",
+      "delta": "Top-2 baseline #2: exact 1-factor binding_groove 87 + 13 rim vs T1"
+    },
+    "T3": {
+      "run_name": "T3_ic50ii_gradflow_allelediff_3k_s42",
+      "groove_grid_mode": "binding_groove (87aa) + 13-slot recognition rim",
+      "delta": "Novel direction 1 vs T2: split affinity_I/II FAMO + beta_nll=0.85 + ArrowQuantAlleleDiff (24 II + 12 I, w=0.25) + exogenous Class II allele-block sampling (block=4, p=0.70)"
+    },
+    "T4": {
+      "run_name": "T4_full_synth_open_physics_3k_s42",
+      "groove_grid_mode": "binding_groove (87aa) + 13-slot recognition rim",
+      "delta": "Novel direction 2 vs T3: openness-gated direct_pocket_bilinear (rank=32 + zero-at-overhang-0 PFR energy) + topology_split_presentation + topology_gated_stab_offset"
+    }
+  }
+}

@@ -839,6 +839,39 @@ class SqrtStratifiedSampler:
                 out.extend(rng.choices(b, k=k))
         return out
 
+    def sample_blocks(
+        self, rng: random.Random, n_req: int, *, block_size: int = 4
+    ) -> list[Observation]:
+        """Draw ``n_req`` rows in exogenous allele blocks (guarantees dense within-allele pairs).
+
+        Draws ``ceil(n_req / block_size)`` buckets using the exact power-law exogenous weights and
+        samples up to ``block_size`` random rows from each bucket, preserving each bucket's exact
+        empirical target/censoring distribution while ensuring within-allele ranking fires cleanly.
+        """
+        if not self._buckets or n_req <= 0:
+            return []
+        bsz = max(1, int(block_size))
+        if bsz <= 1:
+            return self.sample(rng, n_req)
+        n_blocks = max(1, (int(n_req) + bsz - 1) // bsz)
+        chosen_bi = rng.choices(self._bucket_ids, cum_weights=self._cum_weights, k=n_blocks)
+        counts: dict[int, int] = {}
+        rem = int(n_req)
+        for bi in chosen_bi:
+            take = min(bsz, rem)
+            if take <= 0:
+                break
+            counts[bi] = counts.get(bi, 0) + take
+            rem -= take
+        out: list[Observation] = []
+        for bi, k in counts.items():
+            b = self._buckets[bi]
+            if k <= len(b):
+                out.extend(rng.sample(b, k))
+            else:
+                out.extend(rng.choices(b, k=k))
+        return out
+
 
 def build_binding_diversity_samplers(
     bind_pool: ArrowObservationPool,
@@ -1173,3 +1206,196 @@ def build_nested_set_sister_sampler(
         if pairs_al:
             allele_arrays.append(np.asarray(pairs_al, dtype=np.int32))
     return ArrowNestedSetSampler(elut_ii_pool, allele_arrays, power=power)
+
+
+class ArrowQuantAlleleDiffSampler:
+    """Zero-RAM sampler of exact same-peptide cross-allele quantitative binding pairs.
+
+    Stores only compact ``int32`` index pairs ``(idx_a, idx_b)`` split into close same-locus
+    alleles (high groove identity, e.g. DRB1*04:01 vs *04:05 differing at beta57/71/86) and
+    general allele pairs, materializing ``(obs_a, obs_b)`` lazily via ``ArrowObservationPool``.
+    """
+
+    def __init__(
+        self,
+        pool: ArrowObservationPool,
+        hard_close_pairs: np.ndarray,
+        general_pairs: np.ndarray,
+    ) -> None:
+        self._pool = pool
+        self._hard = np.asarray(hard_close_pairs, dtype=np.int32).reshape(-1, 2)
+        self._general = np.asarray(general_pairs, dtype=np.int32).reshape(-1, 2)
+
+    def __len__(self) -> int:
+        return int(self._hard.shape[0] + self._general.shape[0])
+
+    @property
+    def counts(self) -> dict[str, int]:
+        return {
+            "hard_close": int(self._hard.shape[0]),
+            "general": int(self._general.shape[0]),
+            "total": len(self),
+        }
+
+    def sample(
+        self,
+        rng: random.Random,
+        n: int,
+        *,
+        hard_close_fraction: float = 0.65,
+    ) -> list[tuple[Observation, Observation]]:
+        if n <= 0 or len(self) == 0:
+            return []
+        nh = int(self._hard.shape[0])
+        ng = int(self._general.shape[0])
+        if nh == 0:
+            n_hard, n_gen = 0, int(n)
+        elif ng == 0:
+            n_hard, n_gen = int(n), 0
+        else:
+            n_hard = int(round(int(n) * float(hard_close_fraction)))
+            n_hard = max(0, min(int(n), n_hard))
+            n_gen = int(n) - n_hard
+        out: list[tuple[Observation, Observation]] = []
+        for arr, k in ((self._hard, n_hard), (self._general, n_gen)):
+            m = int(arr.shape[0])
+            if m == 0 or k <= 0:
+                continue
+            idxs = rng.sample(range(m), k) if k <= m else [rng.randrange(m) for _ in range(k)]
+            for ri in idxs:
+                out.append(
+                    (
+                        self._pool.materialize_raw(int(arr[ri, 0])),
+                        self._pool.materialize_raw(int(arr[ri, 1])),
+                    )
+                )
+        return out
+
+
+def _groove_seq_identity(g1_a: str, g2_a: str, g1_b: str, g2_b: str) -> float:
+    sa = f"{g1_a}|{g2_a}"
+    sb = f"{g1_b}|{g2_b}"
+    n = max(len(sa), len(sb), 1)
+    return sum(1 for a, b in zip(sa, sb, strict=False) if a == b) / float(n)
+
+
+def build_quant_allele_diff_sampler(
+    bind_pool: ArrowObservationPool,
+    *,
+    quant_endpoints: frozenset[str] = frozenset(
+        {"ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50"}
+    ),
+    min_diff_log10: float = 0.15,
+    close_identity_threshold: float = 0.78,
+    max_pairs_per_group: int = 12,
+) -> ArrowQuantAlleleDiffSampler:
+    """Single-pass zero-RAM index of exact same-peptide, same-head cross-allele binding pairs."""
+    eps = bind_pool.column_pylist("endpoint") if "endpoint" in bind_pool._columns else None
+    quals = bind_pool.column_pylist("qualifier") if "qualifier" in bind_pool._columns else None
+    vals = (
+        bind_pool.column_numpy("value", dtype=np.float64) if "value" in bind_pool._columns else None
+    )
+    nals = (
+        bind_pool.column_numpy("n_alleles", dtype=np.int32)
+        if "n_alleles" in bind_pool._columns
+        else None
+    )
+    peps = bind_pool.column_pylist("peptide") if "peptide" in bind_pool._columns else None
+
+    # Group by (peptide, endpoint, prep, mech, det) so assay offsets cancel identically to 0!
+    grouped: dict[
+        tuple[str, str, str, str, str],
+        dict[tuple[str, str], list[tuple[float, int]]],
+    ] = {}
+    cat = bind_pool._mhc_objs
+    for raw_i, raw_b in bind_pool._row_store.iter_bytes(bind_pool._indices):
+        if nals is not None and int(nals[raw_i]) != 1:
+            continue
+        if quals is not None and str(quals[raw_i]) != "=":
+            continue
+        ep = str(eps[raw_i]) if eps is not None else ""
+        if ep and ep not in quant_endpoints:
+            continue
+        if vals is not None:
+            v = float(vals[raw_i])
+            if not math.isfinite(v) or v <= 0.0:
+                continue
+        else:
+            v = float("nan")
+        d = _loads_json(raw_b)
+        if not ep:
+            ep = str(d.get("endpoint") or "")
+        if ep not in quant_endpoints:
+            continue
+        if quals is None and str(d.get("qualifier") or "=") != "=":
+            continue
+        if not math.isfinite(v):
+            raw_v = d.get("value")
+            if raw_v is None:
+                continue
+            v = float(raw_v)
+            if not math.isfinite(v) or v <= 0.0:
+                continue
+        pep = str(peps[raw_i] or "") if peps is not None else str(d.get("peptide") or "")
+        if len(pep) < 5:
+            continue
+        mids = d.get("mhc_ids")
+        if mids is not None and cat is not None:
+            if len(mids) != 1:
+                continue
+            m0 = cat[int(mids[0])]
+            g1, g2 = m0.groove1, m0.groove2
+        else:
+            mhcs = d.get("mhc") or ()
+            if len(mhcs) != 1:
+                continue
+            g1 = str(mhcs[0].get("groove1") or "")
+            g2 = str(mhcs[0].get("groove2") or "")
+        if not g1 or not g2:
+            continue
+        am = d.get("assay_method") or {}
+        prep = str(am.get("preparation") or "unknown").lower()
+        mech = str(am.get("mechanism") or "unknown").lower()
+        det = str(am.get("detector") or "unknown").lower()
+        log_v = math.log10(max(v, 1e-3))
+        grouped.setdefault((pep, ep, prep, mech, det), {}).setdefault((g1, g2), []).append(
+            (log_v, int(raw_i))
+        )
+
+    hard_list: list[tuple[int, int]] = []
+    gen_list: list[tuple[int, int]] = []
+    for by_allele in grouped.values():
+        if len(by_allele) < 2:
+            continue
+        # Pick median representative row per allele (deterministic, outlier-robust)
+        reps: list[tuple[tuple[str, str], float, int]] = []
+        for gkey, items in by_allele.items():
+            items.sort(key=lambda x: x[0])
+            med_v, med_idx = items[len(items) // 2]
+            reps.append((gkey, med_v, med_idx))
+        cands: list[tuple[float, float, int, int]] = []
+        n_r = len(reps)
+        for i in range(n_r):
+            (g1a, g2a), va, ia = reps[i]
+            for j in range(i + 1, n_r):
+                (g1b, g2b), vb, ib = reps[j]
+                dv = abs(va - vb)
+                if dv < float(min_diff_log10):
+                    continue
+                ident = _groove_seq_identity(g1a, g2a, g1b, g2b)
+                cands.append((ident, dv, ia, ib))
+        if not cands:
+            continue
+        # Prioritize closest homologous alleles with largest contrast signal
+        cands.sort(key=lambda t: (t[0] >= close_identity_threshold, t[0], t[1]), reverse=True)
+        for ident, _dv, ia, ib in cands[: int(max_pairs_per_group)]:
+            if ident >= float(close_identity_threshold):
+                hard_list.append((ia, ib))
+            else:
+                gen_list.append((ia, ib))
+
+    hard_arr = (
+        np.asarray(hard_list, dtype=np.int32) if hard_list else np.zeros((0, 2), dtype=np.int32)
+    )
+    gen_arr = np.asarray(gen_list, dtype=np.int32) if gen_list else np.zeros((0, 2), dtype=np.int32)
+    return ArrowQuantAlleleDiffSampler(bind_pool, hard_arr, gen_arr)

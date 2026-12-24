@@ -1368,6 +1368,10 @@ def run_presto_v6(
     coupled_boltzmann_kd: bool = False,
     boltzmann_kd_residual_bound: float = 0.0,
     boltzmann_em_energy: bool = False,
+    boltzmann_detached_geom: bool = False,
+    direct_bilinear_rank: int = 16,
+    openness_gated_direct_bilinear: bool = False,
+    topology_gated_stab_offset: bool = False,
     use_lean_aligned_encoder: bool = False,
     nested_consistency_weight: float = 0.0,
     nested_kd_weight: float = 1.0,
@@ -1375,6 +1379,14 @@ def run_presto_v6(
     nested_batch_pairs: int = 24,
     binder_reg_entropy_weight: float = 0.0,
     binder_reg_entropy_start_frac: float = 0.25,
+    binder_reg_entropy_open_only: bool = False,
+    split_affinity_by_class: bool = False,
+    tobit_beta_nll: float = 0.5,
+    quant_allele_diff_weight: float = 0.0,
+    quant_allele_diff_pairs_i: int = 12,
+    quant_allele_diff_pairs_ii: int = 24,
+    quant_allele_diff_hard_frac: float = 0.65,
+    aff_qii_block_size: int = 0,
     ms_physics_direct_weight: float = 0.0,
     enable_teacher_heads: bool = False,
     teacher_distill_shard: str = "",
@@ -1422,6 +1434,7 @@ def run_presto_v6(
         ArrowNestedSetSampler,
         ArrowObservationPool,
         ArrowPoolView,
+        ArrowQuantAlleleDiffSampler,
         ConcatPoolView,
         SqrtStratifiedSampler,
         StepPrefetcher,
@@ -1429,6 +1442,7 @@ def run_presto_v6(
         build_elut_i_diversity_samplers,
         build_elut_ii_diversity_samplers,
         build_nested_set_sister_sampler,
+        build_quant_allele_diff_sampler,
         sample_class2_curriculum_stratified,
     )
     from presto.data.curate_tcell_context import curate_tcell_observation
@@ -1471,6 +1485,7 @@ def run_presto_v6(
         format_sota_summary_line,
     )
     from presto.training.train_v8 import (
+        UNIFIED_FAMO_FAMILIES_SPLIT_AFFINITY,
         CompositeMuonAdamW,
         StageAnchorRegularizer,
         build_v8_optimizer,
@@ -2272,6 +2287,21 @@ def run_presto_v6(
             flush=True,
         )
 
+    qad_sampler_i: ArrowQuantAlleleDiffSampler | None = None
+    qad_sampler_ii: ArrowQuantAlleleDiffSampler | None = None
+    if float(quant_allele_diff_weight) > 0.0:
+        t_qad = time.monotonic()
+        if int(quant_allele_diff_pairs_i) > 0:
+            qad_sampler_i = build_quant_allele_diff_sampler(bind_i, quant_endpoints=_aff_q_eps)
+        if int(quant_allele_diff_pairs_ii) > 0:
+            qad_sampler_ii = build_quant_allele_diff_sampler(bind_ii, quant_endpoints=_aff_q_eps)
+        print(
+            f"[v6] Built zero-RAM quant AlleleDiff samplers in {time.monotonic() - t_qad:.1f}s: "
+            f"ClsI={qad_sampler_i.counts if qad_sampler_i is not None else 'off'} "
+            f"ClsII={qad_sampler_ii.counts if qad_sampler_ii is not None else 'off'}",
+            flush=True,
+        )
+
     teacher_pool: TeacherDistillPool | None = None
     eff_teacher_names = tuple(
         t.strip() for t in str(teacher_names_csv or "").split(",") if t.strip()
@@ -2343,6 +2373,18 @@ def run_presto_v6(
             f"affQ_II={aff_qii_div.num_buckets}b affQual_II={aff_lii_div.num_buckets}b "
             f"elut_I={elut_i_mono_div.num_buckets}m/{elut_i_multi_div.num_buckets}p "
             f"elut_II={elut_ii_div['mono_any'].num_buckets}m/{elut_ii_div['all_any'].num_buckets}all",
+            flush=True,
+        )
+    elif int(aff_qii_block_size) > 1:
+        t_div = time.monotonic()
+        p_pow = float(primary_stratify_power)
+        aff_qii_div, _ = build_binding_diversity_samplers(
+            bind_ii, quant_endpoints=_aff_q_eps, power=p_pow, exogenous_only=True
+        )
+        print(
+            f"[v6] Built exogenous Class II IC50 allele-block sampler in "
+            f"{time.monotonic() - t_div:.1f}s (power={p_pow:.2f}, "
+            f"block_size={int(aff_qii_block_size)}, buckets={aff_qii_div.num_buckets})",
             flush=True,
         )
 
@@ -2510,6 +2552,10 @@ def run_presto_v6(
             coupled_boltzmann_kd=bool(coupled_boltzmann_kd),
             boltzmann_kd_residual_bound=float(boltzmann_kd_residual_bound),
             boltzmann_em_energy=bool(boltzmann_em_energy),
+            boltzmann_detached_geom=bool(boltzmann_detached_geom),
+            direct_bilinear_rank=int(direct_bilinear_rank),
+            openness_gated_direct_bilinear=bool(openness_gated_direct_bilinear),
+            topology_gated_stab_offset=bool(topology_gated_stab_offset),
             use_lean_aligned_encoder=bool(use_lean_aligned_encoder),
             enable_teacher_heads=bool(enable_teacher_heads or float(teacher_distill_weight) > 0.0),
             teacher_names=eff_teacher_names
@@ -2581,47 +2627,93 @@ def run_presto_v6(
         # 2-Tier Protected-Core FAMO:
         #   Tier 1 (Primary benchmark pillars): >=82% protected budget (elut/aff/stab/tc/proc)
         #   Tier 2 (Auxiliary Wave 10 mechanistic pins): <=18% capped (never starves Q0/Q3!)
-        famo_priors = {
-            "elution": 0.36,
-            "affinity": 0.26,
-            "stability": 0.11,
-            "tcell": 0.09,
-            "processing": 0.05,
-            "yeast_continuous": 0.04,
-            "apc_contrast": 0.03,
-            "ms_detect": 0.025,
-            "quant_abundance": 0.015,
-            "nk_receptor": 0.010,
-            "docking": 0.010,
-        }
-        famo_mins = {
-            "elution": 0.34,
-            "affinity": 0.24,
-            "stability": 0.10,
-            "tcell": 0.08,
-            "processing": 0.04,
-            "yeast_continuous": 0.010,
-            "apc_contrast": 0.010,
-            "ms_detect": 0.008,
-            "quant_abundance": 0.005,
-            "nk_receptor": 0.005,
-            "docking": 0.005,
-        }
-        famo_maxs = {
-            "elution": 0.46,
-            "affinity": 0.34,
-            "stability": 0.16,
-            "tcell": 0.14,
-            "processing": 0.08,
-            "yeast_continuous": 0.045,
-            "apc_contrast": 0.035,
-            "ms_detect": 0.025,
-            "quant_abundance": 0.015,
-            "nk_receptor": 0.015,
-            "docking": 0.015,
-        }
+        if bool(split_affinity_by_class) and is_v8:
+            famo_fams: tuple[str, ...] = UNIFIED_FAMO_FAMILIES_SPLIT_AFFINITY
+            famo_priors = {
+                "elution": 0.36,
+                "affinity_i": 0.11,
+                "affinity_ii": 0.15,
+                "stability": 0.11,
+                "tcell": 0.09,
+                "processing": 0.05,
+                "yeast_continuous": 0.04,
+                "apc_contrast": 0.03,
+                "ms_detect": 0.025,
+                "quant_abundance": 0.015,
+                "nk_receptor": 0.010,
+                "docking": 0.010,
+            }
+            famo_mins = {
+                "elution": 0.34,
+                "affinity_i": 0.09,
+                "affinity_ii": 0.13,
+                "stability": 0.10,
+                "tcell": 0.08,
+                "processing": 0.04,
+                "yeast_continuous": 0.010,
+                "apc_contrast": 0.010,
+                "ms_detect": 0.008,
+                "quant_abundance": 0.005,
+                "nk_receptor": 0.005,
+                "docking": 0.005,
+            }
+            famo_maxs = {
+                "elution": 0.46,
+                "affinity_i": 0.17,
+                "affinity_ii": 0.21,
+                "stability": 0.16,
+                "tcell": 0.14,
+                "processing": 0.08,
+                "yeast_continuous": 0.045,
+                "apc_contrast": 0.035,
+                "ms_detect": 0.025,
+                "quant_abundance": 0.015,
+                "nk_receptor": 0.015,
+                "docking": 0.015,
+            }
+        else:
+            famo_fams = UNIFIED_FAMO_FAMILIES
+            famo_priors = {
+                "elution": 0.36,
+                "affinity": 0.26,
+                "stability": 0.11,
+                "tcell": 0.09,
+                "processing": 0.05,
+                "yeast_continuous": 0.04,
+                "apc_contrast": 0.03,
+                "ms_detect": 0.025,
+                "quant_abundance": 0.015,
+                "nk_receptor": 0.010,
+                "docking": 0.010,
+            }
+            famo_mins = {
+                "elution": 0.34,
+                "affinity": 0.24,
+                "stability": 0.10,
+                "tcell": 0.08,
+                "processing": 0.04,
+                "yeast_continuous": 0.010,
+                "apc_contrast": 0.010,
+                "ms_detect": 0.008,
+                "quant_abundance": 0.005,
+                "nk_receptor": 0.005,
+                "docking": 0.005,
+            }
+            famo_maxs = {
+                "elution": 0.46,
+                "affinity": 0.34,
+                "stability": 0.16,
+                "tcell": 0.14,
+                "processing": 0.08,
+                "yeast_continuous": 0.045,
+                "apc_contrast": 0.035,
+                "ms_detect": 0.025,
+                "quant_abundance": 0.015,
+                "nk_receptor": 0.015,
+                "docking": 0.015,
+            }
         famo = FAMOBalancer(
-            families=UNIFIED_FAMO_FAMILIES,
+            families=famo_fams,
             prior_weights=famo_priors,
             lr=0.06,
             gamma=0.01,
@@ -3149,7 +3241,15 @@ def run_presto_v6(
                     else rng.sample(aff_qual_i, min(n_aff_li, len(aff_qual_i)))
                 )
                 + (
-                    aff_qii_div.sample(rng, min(n_aff_qii, len(aff_qii_div)))
+                    (
+                        aff_qii_div.sample_blocks(
+                            rng,
+                            min(n_aff_qii, len(aff_qii_div)),
+                            block_size=int(aff_qii_block_size),
+                        )
+                        if int(aff_qii_block_size) > 1
+                        else aff_qii_div.sample(rng, min(n_aff_qii, len(aff_qii_div)))
+                    )
                     if aff_qii_div is not None and len(aff_qii_div) > 0
                     else rng.sample(aff_quant_ii, min(n_aff_qii, len(aff_quant_ii)))
                 )
@@ -3236,6 +3336,24 @@ def run_presto_v6(
             if (nested_sampler is not None and len(nested_sampler) > 0 and stg["enable_elution"])
             else []
         )
+        qad_batch: list[tuple[Observation, Observation]] = []
+        if stg["enable_q0"] and float(quant_allele_diff_weight) > 0.0:
+            if qad_sampler_i is not None and len(qad_sampler_i) > 0:
+                qad_batch.extend(
+                    qad_sampler_i.sample(
+                        rng,
+                        int(quant_allele_diff_pairs_i),
+                        hard_close_fraction=float(quant_allele_diff_hard_frac),
+                    )
+                )
+            if qad_sampler_ii is not None and len(qad_sampler_ii) > 0:
+                qad_batch.extend(
+                    qad_sampler_ii.sample(
+                        rng,
+                        int(quant_allele_diff_pairs_ii),
+                        hard_close_fraction=float(quant_allele_diff_hard_frac),
+                    )
+                )
         teacher_batch: list[TeacherDistillRecord] = (
             teacher_pool.sample(rng, int(teacher_distill_batch_size))
             if (teacher_pool is not None and len(teacher_pool) > 0 and stg["enable_q0"])
@@ -3252,6 +3370,7 @@ def run_presto_v6(
             "mhc_pre_batch": mhc_pre_batch,
             "dia_dda_batch": dia_dda_batch,
             "nested_batch": nested_batch,
+            "qad_batch": qad_batch,
             "teacher_batch": teacher_batch,
             "rng_state": rng.getstate(),
         }
@@ -3268,6 +3387,7 @@ def run_presto_v6(
         mhc_pre_batch = payload["mhc_pre_batch"]
         dia_dda_batch = payload["dia_dda_batch"]
         nested_batch = payload["nested_batch"]
+        qad_batch = payload["qad_batch"]
         teacher_batch = payload["teacher_batch"]
         step_rng_state = payload["rng_state"]
 
@@ -3357,6 +3477,9 @@ def run_presto_v6(
                         core_align_weight=float(core_align_weight),
                         pres_residual_l2_weight=float(pres_residual_l2_weight),
                         binder_reg_entropy_weight=eff_bind_ent_w,
+                        binder_reg_entropy_open_only=bool(binder_reg_entropy_open_only),
+                        split_affinity_by_class=bool(split_affinity_by_class),
+                        tobit_beta_nll=float(tobit_beta_nll),
                         ms_physics_direct_weight=float(ms_physics_direct_weight),
                         tcell_mod_l2_weight=float(tcell_mod_l2_weight),
                         aff_offset_l2_weight=float(aff_offset_l2_weight),
@@ -3365,6 +3488,8 @@ def run_presto_v6(
                         nested_consistency_weight=float(nested_consistency_weight),
                         nested_kd_weight=float(nested_kd_weight),
                         nested_register_kl_weight=float(nested_register_kl_weight),
+                        quant_allele_diff_pairs=qad_batch,
+                        quant_allele_diff_weight=float(quant_allele_diff_weight),
                         teacher_distill_records=teacher_batch,
                         teacher_distill_weight=eff_td_w,
                         teacher_ba_weight=float(teacher_ba_weight),
@@ -3473,6 +3598,11 @@ def run_presto_v6(
                 fh.write(json.dumps(t_rec) + "\n")
             if step in (1, 10, 25) or step % 100 == 0 or step == steps:
                 fw = famo.weights()
+                fw_aff = (
+                    fw.get("affinity_i", 0.0) + fw.get("affinity_ii", 0.0)
+                    if "affinity_ii" in fw
+                    else fw.get("affinity", 0.0)
+                )
                 print(
                     f"[v6] step={step:4d}/{steps} [{stg['stage_name']}] "
                     f"loss={metrics['loss_total']:.4f} "
@@ -3483,7 +3613,7 @@ def run_presto_v6(
                     f"dd={metrics.get('loss_dia_dda_contrast', 0.0):.3f} "
                     f"asI={metrics.get('loss_allele_swap_I', 0.0):.3f} "
                     f"asII={metrics.get('loss_allele_swap_II', 0.0):.3f} "
-                    f"fw(e/a/s/t)={fw.get('elution', 0):.2f}/{fw.get('affinity', 0):.2f}/"
+                    f"fw(e/a/s/t)={fw.get('elution', 0):.2f}/{fw_aff:.2f}/"
                     f"{fw.get('stability', 0):.2f}/{fw.get('tcell', 0):.2f} "
                     f"s/step={dt_s:.2f} wait={wait_ms:.0f}ms "
                     f"rows={len(batch)} vram={vram_pk:.1f}GB",
@@ -3890,6 +4020,10 @@ def main(
     coupled_boltzmann_kd: bool = False,
     boltzmann_kd_residual_bound: float = 0.0,
     boltzmann_em_energy: bool = False,
+    boltzmann_detached_geom: bool = False,
+    direct_bilinear_rank: int = 16,
+    openness_gated_direct_bilinear: bool = False,
+    topology_gated_stab_offset: bool = False,
     use_lean_aligned_encoder: bool = False,
     nested_consistency_weight: float = 0.0,
     nested_kd_weight: float = 1.0,
@@ -3897,6 +4031,14 @@ def main(
     nested_batch_pairs: int = 24,
     binder_reg_entropy_weight: float = 0.0,
     binder_reg_entropy_start_frac: float = 0.25,
+    binder_reg_entropy_open_only: bool = False,
+    split_affinity_by_class: bool = False,
+    tobit_beta_nll: float = 0.5,
+    quant_allele_diff_weight: float = 0.0,
+    quant_allele_diff_pairs_i: int = 12,
+    quant_allele_diff_pairs_ii: int = 24,
+    quant_allele_diff_hard_frac: float = 0.65,
+    aff_qii_block_size: int = 0,
     ms_physics_direct_weight: float = 0.0,
     enable_teacher_heads: bool = False,
     teacher_distill_shard: str = "",
@@ -4008,6 +4150,10 @@ def main(
         coupled_boltzmann_kd=coupled_boltzmann_kd,
         boltzmann_kd_residual_bound=boltzmann_kd_residual_bound,
         boltzmann_em_energy=boltzmann_em_energy,
+        boltzmann_detached_geom=boltzmann_detached_geom,
+        direct_bilinear_rank=direct_bilinear_rank,
+        openness_gated_direct_bilinear=openness_gated_direct_bilinear,
+        topology_gated_stab_offset=topology_gated_stab_offset,
         use_lean_aligned_encoder=use_lean_aligned_encoder,
         nested_consistency_weight=nested_consistency_weight,
         nested_kd_weight=nested_kd_weight,
@@ -4015,6 +4161,14 @@ def main(
         nested_batch_pairs=nested_batch_pairs,
         binder_reg_entropy_weight=binder_reg_entropy_weight,
         binder_reg_entropy_start_frac=binder_reg_entropy_start_frac,
+        binder_reg_entropy_open_only=binder_reg_entropy_open_only,
+        split_affinity_by_class=split_affinity_by_class,
+        tobit_beta_nll=tobit_beta_nll,
+        quant_allele_diff_weight=quant_allele_diff_weight,
+        quant_allele_diff_pairs_i=quant_allele_diff_pairs_i,
+        quant_allele_diff_pairs_ii=quant_allele_diff_pairs_ii,
+        quant_allele_diff_hard_frac=quant_allele_diff_hard_frac,
+        aff_qii_block_size=aff_qii_block_size,
         ms_physics_direct_weight=ms_physics_direct_weight,
         enable_teacher_heads=enable_teacher_heads,
         teacher_distill_shard=teacher_distill_shard,
