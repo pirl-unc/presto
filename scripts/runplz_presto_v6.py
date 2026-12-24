@@ -1367,11 +1367,14 @@ def run_presto_v6(
     aff_offset_l2_weight: float = 0.0,
     coupled_boltzmann_kd: bool = False,
     boltzmann_kd_residual_bound: float = 0.0,
+    boltzmann_em_energy: bool = False,
+    use_lean_aligned_encoder: bool = False,
     nested_consistency_weight: float = 0.0,
     nested_kd_weight: float = 1.0,
     nested_register_kl_weight: float = 1.0,
     nested_batch_pairs: int = 24,
     binder_reg_entropy_weight: float = 0.0,
+    binder_reg_entropy_start_frac: float = 0.25,
     ms_physics_direct_weight: float = 0.0,
     enable_teacher_heads: bool = False,
     teacher_distill_shard: str = "",
@@ -1608,12 +1611,18 @@ def run_presto_v6(
         extra_id_cfg["boltzmann_kd"] = True
         if abs(float(boltzmann_kd_residual_bound) - 0.75) > 1e-6:
             extra_id_cfg["boltz_res_b"] = float(boltzmann_kd_residual_bound)
+    if bool(boltzmann_em_energy):
+        extra_id_cfg["boltz_em"] = True
+    if bool(use_lean_aligned_encoder):
+        extra_id_cfg["lean_enc"] = True
     if float(nested_consistency_weight) > 0.0:
         extra_id_cfg["nest_w"] = float(nested_consistency_weight)
         extra_id_cfg["nest_kd_w"] = float(nested_kd_weight)
         extra_id_cfg["nest_rkl_w"] = float(nested_register_kl_weight)
     if float(binder_reg_entropy_weight) > 0.0:
         extra_id_cfg["bind_ent_w"] = float(binder_reg_entropy_weight)
+        if abs(float(binder_reg_entropy_start_frac) - 0.25) > 1e-6:
+            extra_id_cfg["bind_ent_sf"] = float(binder_reg_entropy_start_frac)
     if float(ms_physics_direct_weight) > 0.0:
         extra_id_cfg["ms_phys_w"] = float(ms_physics_direct_weight)
     if bool(enable_teacher_heads) or float(teacher_distill_weight) > 0.0:
@@ -2500,6 +2509,8 @@ def run_presto_v6(
             aff_fluor_open_bound=float(aff_fluor_open_bound),
             coupled_boltzmann_kd=bool(coupled_boltzmann_kd),
             boltzmann_kd_residual_bound=float(boltzmann_kd_residual_bound),
+            boltzmann_em_energy=bool(boltzmann_em_energy),
+            use_lean_aligned_encoder=bool(use_lean_aligned_encoder),
             enable_teacher_heads=bool(enable_teacher_heads or float(teacher_distill_weight) > 0.0),
             teacher_names=eff_teacher_names
             or ("netmhcpan_4_2", "netmhciipan_4_3", "mhcflurry_2", "pepsickle"),
@@ -3301,7 +3312,8 @@ def run_presto_v6(
         eff_tcr_w = float(tcr_infonce_weight) if stg["enable_tcr"] else 0.0
         if float(binder_reg_entropy_weight) > 0.0:
             frac_s = float(step) / float(max(1, steps))
-            ent_ramp = min(1.0, max(0.0, (frac_s - 0.25) / 0.35))
+            ent_sf = max(0.0, min(0.95, float(binder_reg_entropy_start_frac)))
+            ent_ramp = min(1.0, max(0.0, (frac_s - ent_sf) / 0.35))
             eff_bind_ent_w = float(binder_reg_entropy_weight) * ent_ramp
         else:
             eff_bind_ent_w = 0.0
@@ -3877,11 +3889,14 @@ def main(
     aff_offset_l2_weight: float = 0.0,
     coupled_boltzmann_kd: bool = False,
     boltzmann_kd_residual_bound: float = 0.0,
+    boltzmann_em_energy: bool = False,
+    use_lean_aligned_encoder: bool = False,
     nested_consistency_weight: float = 0.0,
     nested_kd_weight: float = 1.0,
     nested_register_kl_weight: float = 1.0,
     nested_batch_pairs: int = 24,
     binder_reg_entropy_weight: float = 0.0,
+    binder_reg_entropy_start_frac: float = 0.25,
     ms_physics_direct_weight: float = 0.0,
     enable_teacher_heads: bool = False,
     teacher_distill_shard: str = "",
@@ -3992,11 +4007,14 @@ def main(
         aff_offset_l2_weight=aff_offset_l2_weight,
         coupled_boltzmann_kd=coupled_boltzmann_kd,
         boltzmann_kd_residual_bound=boltzmann_kd_residual_bound,
+        boltzmann_em_energy=boltzmann_em_energy,
+        use_lean_aligned_encoder=use_lean_aligned_encoder,
         nested_consistency_weight=nested_consistency_weight,
         nested_kd_weight=nested_kd_weight,
         nested_register_kl_weight=nested_register_kl_weight,
         nested_batch_pairs=nested_batch_pairs,
         binder_reg_entropy_weight=binder_reg_entropy_weight,
+        binder_reg_entropy_start_frac=binder_reg_entropy_start_frac,
         ms_physics_direct_weight=ms_physics_direct_weight,
         enable_teacher_heads=enable_teacher_heads,
         teacher_distill_shard=teacher_distill_shard,

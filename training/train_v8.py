@@ -1391,7 +1391,7 @@ def compute_v8_apc_contrast_loss(
 def v8_stage_grad_norms(model: PrestoV8) -> dict[str, float]:
     """Per-stage L2 gradient norms across all causal stages (for InteractionNode benchmarks)."""
     stage_prefixes = {
-        "encoder": ("encoder.",),
+        "encoder": ("encoder.", "aux_protein_encoder."),
         "binding": (
             "groove_",
             "pocket_extractor.",
@@ -1461,12 +1461,14 @@ def compute_v8_allele_swap_loss(
     flat_pairs, spans = flatten_allele_swap_pairs(groups)
     if not flat_pairs:
         return None, {}
-    all_seqs: list[str] = []
+    pep_seqs: list[str] = []
+    aux_seqs: list[str] = []
     pair_tuples: list[tuple[str, str, str, bool | None]] = []
     for pep, mhc, _ in flat_pairs:
-        all_seqs.extend((pep, mhc.groove1, mhc.groove2))
+        pep_seqs.append(pep)
+        aux_seqs.extend((mhc.groove1, mhc.groove2))
         pair_tuples.append((pep, mhc.groove1, mhc.groove2, mhc.grooves_on_same_chain))
-    enc_pooled, enc_states = model._encode_all(all_seqs)
+    enc_pooled, enc_states = model._encode_all(pep_seqs, aux_seqs=aux_seqs)
     q0 = model._encode_binding_pairs(pair_tuples, enc_pooled, enc_states)
     kd, _ = model.canonical_kd_from_q0(q0)
 
@@ -1510,7 +1512,8 @@ def compute_v8_nested_consistency_loss(
     """
     if not sister_pairs:
         return None, {}
-    all_seqs: list[str] = []
+    pep_seqs: list[str] = []
+    aux_seqs: list[str] = []
     pair_tuples: list[tuple[str, str, str, bool | None]] = []
     deltas: list[int] = []
     for obs_a, obs_b in sister_pairs:
@@ -1520,14 +1523,14 @@ def compute_v8_nested_consistency_loss(
             (obs_a, obs_b) if len(obs_a.peptide) <= len(obs_b.peptide) else (obs_b, obs_a)
         )
         ms, ml = short_obs.mhc[0], long_obs.mhc[0]
-        all_seqs.extend((short_obs.peptide, ms.groove1, ms.groove2))
-        all_seqs.extend((long_obs.peptide, ml.groove1, ml.groove2))
+        pep_seqs.extend((short_obs.peptide, long_obs.peptide))
+        aux_seqs.extend((ms.groove1, ms.groove2, ml.groove1, ml.groove2))
         pair_tuples.append((short_obs.peptide, ms.groove1, ms.groove2, ms.grooves_on_same_chain))
         pair_tuples.append((long_obs.peptide, ml.groove1, ml.groove2, ml.grooves_on_same_chain))
         deltas.append(long_obs.peptide.find(short_obs.peptide))
     if not pair_tuples:
         return None, {}
-    enc_pooled, enc_states = model._encode_all(all_seqs)
+    enc_pooled, enc_states = model._encode_all(pep_seqs, aux_seqs=aux_seqs)
     q0 = model._encode_binding_pairs(pair_tuples, enc_pooled, enc_states)
     kd, _ = model.canonical_kd_from_q0(q0)
     dev, dt = kd.device, kd.dtype
@@ -1678,16 +1681,18 @@ def compute_v8_tcr_infonce_loss(
     if len(set(pmhc_keys)) < 2 or len(set(tcr_keys)) < 2:
         return None, {}
 
-    # Collect all sequences (peptides, 4D MHC, TCRa/b, and any row coreceptors)
+    # Collect all sequences (peptides & TCRs via main encoder; MHC/stalks/receptors via aux)
     seq_bag: list[str] = []
+    aux_bag: list[str] = []
     resolved_recs: dict[str, ReceptorInput] = {}
     for row in selected:
         m0 = row.mhc[0]
-        seq_bag.extend((row.peptide, m0.groove1, m0.groove2))
+        seq_bag.append(row.peptide)
+        aux_bag.extend((m0.groove1, m0.groove2))
         if m0.stalk1:
-            seq_bag.append(m0.stalk1)
+            aux_bag.append(m0.stalk1)
         if m0.stalk2:
-            seq_bag.append(m0.stalk2)
+            aux_bag.append(m0.stalk2)
         if row.tcr_a:
             seq_bag.append(row.tcr_a)
         if row.tcr_b:
@@ -1705,11 +1710,11 @@ def compute_v8_tcr_infonce_loss(
             if rr.name not in resolved_recs:
                 resolved_recs[rr.name] = rr
                 if rr.chain1:
-                    seq_bag.append(rr.chain1)
+                    aux_bag.append(rr.chain1)
                 if rr.chain2:
-                    seq_bag.append(rr.chain2)
+                    aux_bag.append(rr.chain2)
 
-    enc_pooled, enc_states = model._encode_all(seq_bag)
+    enc_pooled, enc_states = model._encode_all(seq_bag, aux_seqs=aux_bag)
     pair_tuples = [
         (r.peptide, r.mhc[0].groove1, r.mhc[0].groove2, r.mhc[0].grooves_on_same_chain)
         for r in selected
@@ -1868,7 +1873,7 @@ def compute_v8_enzyme_contrast_loss(
         ch = resolve_enzyme_sequences(enz)
         enz_chunks[enz] = ch
         enz_seq_bag.extend(ch)
-    enc_pooled, _ = model._encode_all(enz_seq_bag)
+    enc_pooled, _ = model._encode_all((), aux_seqs=enz_seq_bag)
     enz_vecs_list: list[torch.Tensor] = []
     for enz in enz_names:
         ev = model.ctx_encoder._pool_protein_chunks(enz_chunks[enz], enc_pooled)
@@ -1931,7 +1936,7 @@ def compute_v8_mhc_pretrain_loss(
             seqs.append(m.stalk1)
         if m.stalk2:
             seqs.append(m.stalk2)
-    enc_pooled, _ = model._encode_all(seqs)
+    enc_pooled, _ = model._encode_all((), aux_seqs=seqs)
 
     g1 = torch.stack([enc_pooled[m.groove1] for m in mhc_inputs], dim=0)
     g2 = torch.stack([enc_pooled[m.groove2] for m in mhc_inputs], dim=0)

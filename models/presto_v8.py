@@ -1189,6 +1189,7 @@ class _SlidingRegisterBindingHead(nn.Module):
         groove_grid_mode: str = "resample",
         groove_grid_slots: tuple[tuple[str, str], ...] | None = None,
         direct_pocket_bilinear: bool = False,
+        boltzmann_em_energy: bool = False,
     ) -> None:
         super().__init__()
         if mode not in ("xattn", "softpocket"):
@@ -1203,6 +1204,7 @@ class _SlidingRegisterBindingHead(nn.Module):
         self.groove_grid_mode = str(groove_grid_mode)
         self.groove_grid_slots = groove_grid_slots
         self.direct_pocket_bilinear = bool(direct_pocket_bilinear)
+        self.boltzmann_em_energy = bool(boltzmann_em_energy)
         self.direct_bilinear: _DirectPocketBilinearModule | None = (
             _DirectPocketBilinearModule(
                 self.d_model, n_core_slots=self.n_core_slots, n_grid=self.n_grid, rank=16
@@ -1416,8 +1418,13 @@ class _SlidingRegisterBindingHead(nn.Module):
         g_u = self.groove_geometry(g_ctx_u, g_grid)
         g_n_rim_u = self.groove_n_rim(g_ctx_u)
         g_c_rim_u = self.groove_c_rim(g_ctx_u)
-        open_n_u = torch.sigmoid(1.5 - g_u["kappa_n"])
-        open_c_u = torch.sigmoid(1.5 - g_u["kappa_c"])
+        if self.boltzmann_em_energy:
+            # Uncapped openness: ~0.03 for closed Class I (+3.5) vs ~0.95 for open Class II (-3.0)
+            open_n_u = torch.sigmoid(-g_u["kappa_n_raw"])
+            open_c_u = torch.sigmoid(-g_u["kappa_c_raw"])
+        else:
+            open_n_u = torch.sigmoid(1.5 - g_u["kappa_n"])
+            open_c_u = torch.sigmoid(1.5 - g_u["kappa_c"])
         open_avg_u = 0.5 * (open_n_u + open_c_u)
         pfr_n_scale_u: torch.Tensor | None = None
         pfr_c_scale_u: torch.Tensor | None = None
@@ -1687,14 +1694,16 @@ class _SlidingRegisterBindingHead(nn.Module):
         z_core = self.core_ordered_proj(
             self.core_slot_bottleneck(core_out).reshape(n_c, m_slots * self.d_slot)
         )
+        geom_w0 = w0.detach() if self.boltzmann_em_energy else w0
+        geom_e = e_geom.detach() if self.boltzmann_em_energy else e_geom
         geom_feats = (
             torch.stack(
                 [
                     torch.log1p(w_c),
-                    (w_c - w0) * 0.25,
+                    (w_c - geom_w0) * 0.25,
                     torch.log1p(oh_n),
                     torch.log1p(oh_c),
-                    e_geom * 0.2,
+                    geom_e * 0.2,
                 ],
                 dim=-1,
             ).to(dtype=dt)
@@ -1706,7 +1715,7 @@ class _SlidingRegisterBindingHead(nn.Module):
             else [z_core, z_n_pfr, z_c_pfr, geom_feats]
         )
         z_cand = self.cand_fuse(torch.cat(fuse_parts, dim=-1))
-        e_cand = self.cand_energy_head(z_cand).squeeze(-1).float() - 0.25 * e_geom
+        e_pocket_c = self.cand_energy_head(z_cand).squeeze(-1).float()
         if self.direct_bilinear is not None and p_raw_ids is not None and g_aa_ids is not None:
             z_dir, e_dir = self.direct_bilinear(
                 core_w,
@@ -1718,11 +1727,22 @@ class _SlidingRegisterBindingHead(nn.Module):
                 cg_w_shared=cg_w if self.mode == "softpocket" else None,
             )
             z_cand = z_cand + z_dir.to(dtype=z_cand.dtype)
-            e_cand = e_cand - e_dir
+            e_pocket_c = e_pocket_c - e_dir
+        e_cand = e_pocket_c - 0.25 * e_geom
         beta_c = beta_p.float().index_select(0, c_pair_t)
         neg_scaled_c = -beta_c * e_cand
         lse_neg, reg_w = _segment_logsumexp_and_softmax(neg_scaled_c, c_pair_t, n_pairs)
-        boltzmann_fe = (-lse_neg / beta_p.float().clamp_min(1e-3)).to(dtype=dt)
+        if self.boltzmann_em_energy:
+            # Exact EM expected pocket energy: identical first-order EM weight w_r on pocket
+            # chemistry (cand_energy_head & direct_bilinear), zero gradient leak into overhang
+            # steric penalties or beta_p, and zero -(1/beta)*H(w) multi-register decoy bias!
+            boltzmann_fe = (
+                torch.zeros((n_pairs,), device=dev, dtype=torch.float32)
+                .index_add_(0, c_pair_t, reg_w.detach() * e_pocket_c)
+                .to(dtype=dt)
+            )
+        else:
+            boltzmann_fe = (-lse_neg / beta_p.float().clamp_min(1e-3)).to(dtype=dt)
         cand_log_probs = neg_scaled_c - lse_neg.index_select(0, c_pair_t)
         reg_entropy = torch.zeros((n_pairs,), device=dev, dtype=torch.float32).index_add_(
             0, c_pair_t, -(reg_w * cand_log_probs)
@@ -2315,6 +2335,8 @@ class PrestoV8Config:
     aff_fluor_open_bound: float = 0.5
     coupled_boltzmann_kd: bool = False
     boltzmann_kd_residual_bound: float = 0.0
+    boltzmann_em_energy: bool = False
+    use_lean_aligned_encoder: bool = False
     binding_mod_bound: float = 0.5
     enable_teacher_heads: bool = False
     teacher_names: tuple[str, ...] = (
@@ -2363,6 +2385,15 @@ class PrestoV8Config:
                 self,
                 "q5_rim_slots",
                 tuple((str(h), str(p)) for h, p in self.q5_rim_slots),
+            )
+        if self.use_lean_aligned_encoder and (
+            self.q0_arch != "sliding_softpocket"
+            or self.groove_grid_mode not in VALID_V8_IMGT_GRID_MODES
+        ):
+            raise ValueError(
+                "use_lean_aligned_encoder=True requires q0_arch='sliding_softpocket' and "
+                f"an IMGT groove_grid_mode in {VALID_V8_IMGT_GRID_MODES}; "
+                f"got q0_arch={self.q0_arch!r}, groove_grid_mode={self.groove_grid_mode!r}"
             )
 
 
@@ -3668,6 +3699,40 @@ class PhysiologicalContextEncoder(nn.Module):
         return h_ctx + torch.asinh(self.ctx_refine(h_ctx))
 
 
+class ProteinPoolCNN(nn.Module):
+    """Lightweight O(L) multi-scale 1D-CNN protein summary encoder (~135k params at d=256).
+
+    Encodes variable-length auxiliary proteins (MHC domain summaries, stalks, CD8/CD4/NK chains,
+    proteases, APM perturbation targets, and cytokines) in linear time without O(L^2) attention.
+    """
+
+    def __init__(self, d_model: int, *, dropout: float = 0.1, vocab_size: int = 21) -> None:
+        super().__init__()
+        self.d_model = int(d_model)
+        self.embedding = nn.Embedding(int(vocab_size), 64, padding_idx=0)
+        self.conv1 = nn.Conv1d(64, 96, kernel_size=5, padding=2)
+        self.conv2 = nn.Conv1d(96, 128, kernel_size=3, padding=1)
+        self.out_proj = nn.Sequential(
+            nn.LayerNorm(256),
+            nn.Linear(256, self.d_model),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.LayerNorm(self.d_model),
+        )
+
+    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+        mask = tokens != 0  # (B, L)
+        x = self.embedding(tokens).transpose(1, 2)  # (B, 64, L)
+        h = F.gelu(self.conv1(x))
+        h = F.gelu(self.conv2(h))  # (B, 128, L)
+        m_f = mask.unsqueeze(1).to(dtype=h.dtype)
+        h_m = h * m_f
+        mean_p = h_m.sum(dim=2) / m_f.sum(dim=2).clamp_min(1.0)
+        max_p = h.masked_fill(~mask.unsqueeze(1), -1e4).max(dim=2).values
+        max_p = max_p * mask.any(dim=1, keepdim=True).to(dtype=h.dtype)
+        return self.out_proj(torch.cat([mean_p, max_p], dim=-1))
+
+
 class PrestoV8(nn.Module):
     """Unified, zero-sidecar, sequence-grounded causal latent DAG (Presto V8)."""
 
@@ -3677,16 +3742,33 @@ class PrestoV8(nn.Module):
         d = int(self.config.d_model)
         imode = str(self.config.interaction_mode)
 
-        # Shared SequenceEncoder across macromolecules (peptides, MHC, TCR, NK, APM genes)
-        self.encoder = SequenceEncoder(
-            d_model=d,
-            n_layers=self.config.n_layers,
-            n_heads=self.config.n_heads,
-            d_ff=self.config.d_ff,
-            dropout=self.config.dropout,
-            max_len=self.config.max_length,
-            vocab_size=21,
-        )
+        if self.config.use_lean_aligned_encoder:
+            # Lean encoder: compact 2-layer Transformer strictly for short peptides & TCR chains,
+            # plus an O(L) ProteinPoolCNN for MHC domain summaries, stalks, receptors & context.
+            self.encoder = SequenceEncoder(
+                d_model=d,
+                n_layers=min(2, self.config.n_layers),
+                n_heads=self.config.n_heads,
+                d_ff=max(2 * d, self.config.d_ff // 2),
+                dropout=self.config.dropout,
+                max_len=self.config.max_length,
+                vocab_size=21,
+            )
+            self.aux_protein_encoder: ProteinPoolCNN | None = ProteinPoolCNN(
+                d_model=d, dropout=self.config.dropout, vocab_size=21
+            )
+        else:
+            # Shared SequenceEncoder across macromolecules (peptides, MHC, TCR, NK, APM genes)
+            self.encoder = SequenceEncoder(
+                d_model=d,
+                n_layers=self.config.n_layers,
+                n_heads=self.config.n_heads,
+                d_ff=self.config.d_ff,
+                dropout=self.config.dropout,
+                max_len=self.config.max_length,
+                vocab_size=21,
+            )
+            self.aux_protein_encoder = None
 
         # Stage 1: MHC Ectodomain & Q0 Binding Architecture
         self.q0_arch = str(self.config.q0_arch)
@@ -3913,6 +3995,7 @@ class PrestoV8(nn.Module):
                 groove_grid_mode=self.groove_grid_mode,
                 groove_grid_slots=self._imgt_grid_slots,
                 direct_pocket_bilinear=bool(self.config.direct_pocket_bilinear),
+                boltzmann_em_energy=bool(self.config.boltzmann_em_energy),
             )
         elif self.q0_arch == "joint_transformer":
             self.q0_cls_token = nn.Parameter(torch.randn(1, 1, d) * 0.1)
@@ -4238,30 +4321,71 @@ class PrestoV8(nn.Module):
         return length
 
     def _encode_all(
-        self, seqs: Sequence[str]
+        self,
+        seqs: Sequence[str],
+        *,
+        aux_seqs: Sequence[str] | None = None,
     ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
-        uniq = list(dict.fromkeys(s for s in seqs if s))
-        if not uniq:
-            return {}, {}
         dev = next(self.parameters()).device
-        # Padded fixed-bucket grouping cuts ~30 tiny per-length Transformer launches down to ~3-4!
-        by_bkt: dict[int, list[str]] = {}
-        for s in uniq:
-            by_bkt.setdefault(self._seq_length_bucket(len(s)), []).append(s)
         pooled_map: dict[str, torch.Tensor] = {}
         states_map: dict[str, torch.Tensor] = {}
-        for bucket in by_bkt.values():
-            max_l = max(len(s) for s in bucket)
-            arr = np.zeros((len(bucket), max_l), dtype=np.int64)
-            for i, s in enumerate(bucket):
-                raw = np.frombuffer(s.encode("ascii"), dtype=np.uint8)
-                arr[i, : raw.size] = _AA_ASCII_LUT[raw]
-            tokens = torch.from_numpy(arr).to(device=dev, non_blocking=True)
-            pooled, states = self.encoder(tokens)
-            for i, s in enumerate(bucket):
-                pooled_map[s] = pooled[i]
-                ls = len(s)
-                states_map[s] = states[i] if ls == max_l else states[i, :ls]
+
+        if self.aux_protein_encoder is None:
+            all_in = (*seqs, *(aux_seqs or ())) if aux_seqs else seqs
+            uniq = list(dict.fromkeys(s for s in all_in if s))
+            if not uniq:
+                return pooled_map, states_map
+            by_bkt: dict[int, list[str]] = {}
+            for s in uniq:
+                by_bkt.setdefault(self._seq_length_bucket(len(s)), []).append(s)
+            for bucket in by_bkt.values():
+                max_l = max(len(s) for s in bucket)
+                arr = np.zeros((len(bucket), max_l), dtype=np.int64)
+                for i, s in enumerate(bucket):
+                    raw = np.frombuffer(s.encode("ascii"), dtype=np.uint8)
+                    arr[i, : raw.size] = _AA_ASCII_LUT[raw]
+                tokens = torch.from_numpy(arr).to(device=dev, non_blocking=True)
+                pooled, states = self.encoder(tokens)
+                for i, s in enumerate(bucket):
+                    pooled_map[s] = pooled[i]
+                    ls = len(s)
+                    states_map[s] = states[i] if ls == max_l else states[i, :ls]
+            return pooled_map, states_map
+
+        # Lean aligned encoder: compact 2-layer Transformer for peptides/TCRs, O(L) CNN for aux!
+        uniq_main = list(dict.fromkeys(s for s in seqs if s))
+        if uniq_main:
+            by_bkt_m: dict[int, list[str]] = {}
+            for s in uniq_main:
+                by_bkt_m.setdefault(self._seq_length_bucket(len(s)), []).append(s)
+            for bucket in by_bkt_m.values():
+                max_l = max(len(s) for s in bucket)
+                arr = np.zeros((len(bucket), max_l), dtype=np.int64)
+                for i, s in enumerate(bucket):
+                    raw = np.frombuffer(s.encode("ascii"), dtype=np.uint8)
+                    arr[i, : raw.size] = _AA_ASCII_LUT[raw]
+                tokens = torch.from_numpy(arr).to(device=dev, non_blocking=True)
+                pooled, states = self.encoder(tokens)
+                for i, s in enumerate(bucket):
+                    pooled_map[s] = pooled[i]
+                    ls = len(s)
+                    states_map[s] = states[i] if ls == max_l else states[i, :ls]
+
+        uniq_aux = list(dict.fromkeys(s for s in (aux_seqs or ()) if s and s not in pooled_map))
+        if uniq_aux:
+            by_bkt_a: dict[int, list[str]] = {}
+            for s in uniq_aux:
+                by_bkt_a.setdefault(self._seq_length_bucket(len(s)), []).append(s)
+            for bucket in by_bkt_a.values():
+                max_l = max(len(s) for s in bucket)
+                arr = np.zeros((len(bucket), max_l), dtype=np.int64)
+                for i, s in enumerate(bucket):
+                    raw = np.frombuffer(s.encode("ascii"), dtype=np.uint8)
+                    arr[i, : raw.size] = _AA_ASCII_LUT[raw]
+                tokens = torch.from_numpy(arr).to(device=dev, non_blocking=True)
+                pooled_a = self.aux_protein_encoder(tokens)
+                for i, s in enumerate(bucket):
+                    pooled_map[s] = pooled_a[i]
         return pooled_map, states_map
 
     def _encode_ms_peptides(
@@ -4458,22 +4582,28 @@ class PrestoV8(nn.Module):
                 ins_arr[al_i] = ins_i
                 g_ctx = torch.zeros((n_grid, d), device=device, dtype=dtype)
                 if h1_c.size > 0:
+                    h1_v = (
+                        enc_states[g1].index_select(0, torch.from_numpy(h1_q).to(device=device))
+                        + c0
+                        if g1 in enc_states
+                        else c0.unsqueeze(0).expand(int(h1_c.size), -1)
+                    )
                     g_ctx = g_ctx.index_copy(
                         0,
                         torch.from_numpy(h1_c).to(device=device),
-                        (
-                            enc_states[g1].index_select(0, torch.from_numpy(h1_q).to(device=device))
-                            + c0
-                        ).to(dtype=dtype),
+                        h1_v.to(dtype=dtype),
                     )
                 if h2_c.size > 0:
+                    h2_v = (
+                        enc_states[g2].index_select(0, torch.from_numpy(h2_q).to(device=device))
+                        + c1
+                        if g2 in enc_states
+                        else c1.unsqueeze(0).expand(int(h2_c.size), -1)
+                    )
                     g_ctx = g_ctx.index_copy(
                         0,
                         torch.from_numpy(h2_c).to(device=device),
-                        (
-                            enc_states[g2].index_select(0, torch.from_numpy(h2_q).to(device=device))
-                            + c1
-                        ).to(dtype=dtype),
+                        h2_v.to(dtype=dtype),
                     )
                 ctx_list.append(g_ctx)
             ctx_grid = torch.stack(ctx_list, dim=0)
@@ -4567,34 +4697,45 @@ class PrestoV8(nn.Module):
         c0 = self.groove_chain_emb.weight[0].to(dtype=dt)
         c1 = self.groove_chain_emb.weight[1].to(dtype=dt)
         top_drop_p = float(self.config.groove_topology_dropout_p) if self.training else 0.0
-        g_tok_list: list[torch.Tensor] = []
-        g_pos_list: list[torch.Tensor] = []
-        for g1, g2, same_chain in unique_alleles:
-            s1, s2 = enc_states[g1], enc_states[g2]
-            l1, l2 = s1.size(0), s2.size(0)
-            tok = torch.cat([s1 + c0, s2 + c1], dim=0)
-            use_sc = same_chain is not None and (
-                top_drop_p <= 0.0 or float(torch.rand((), device="cpu").item()) >= top_drop_p
-            )
-            if self.groove_topology_emb is not None and use_sc:
-                top_idx = 1 if same_chain else 0
-                tok = tok + self.groove_topology_emb.weight[top_idx].to(dtype=dt)
-            g_tok_list.append(tok)
-            p1 = torch.linspace(0.0, 1.0, l1, device=dev, dtype=dt)
-            p2 = torch.linspace(0.0, 1.0, l2, device=dev, dtype=dt)
-            f1 = torch.stack([p1, 1.0 - p1, torch.full_like(p1, math.log1p(l1) / 5.0)], dim=-1)
-            f2 = torch.stack([p2, 1.0 - p2, torch.full_like(p2, math.log1p(l2) / 5.0)], dim=-1)
-            g_pos_list.append(torch.cat([f1, f2], dim=0))
+        need_g_bank = self.q0_arch not in (
+            "sliding_softpocket",
+            "poly_grid",
+            "poly_grid_equiv",
+            "poly_grid_geom_attn",
+        )
+        if need_g_bank:
+            g_tok_list: list[torch.Tensor] = []
+            g_pos_list: list[torch.Tensor] = []
+            for g1, g2, same_chain in unique_alleles:
+                s1, s2 = enc_states[g1], enc_states[g2]
+                l1, l2 = s1.size(0), s2.size(0)
+                tok = torch.cat([s1 + c0, s2 + c1], dim=0)
+                use_sc = same_chain is not None and (
+                    top_drop_p <= 0.0 or float(torch.rand((), device="cpu").item()) >= top_drop_p
+                )
+                if self.groove_topology_emb is not None and use_sc:
+                    top_idx = 1 if same_chain else 0
+                    tok = tok + self.groove_topology_emb.weight[top_idx].to(dtype=dt)
+                g_tok_list.append(tok)
+                p1 = torch.linspace(0.0, 1.0, l1, device=dev, dtype=dt)
+                p2 = torch.linspace(0.0, 1.0, l2, device=dev, dtype=dt)
+                f1 = torch.stack([p1, 1.0 - p1, torch.full_like(p1, math.log1p(l1) / 5.0)], dim=-1)
+                f2 = torch.stack([p2, 1.0 - p2, torch.full_like(p2, math.log1p(l2) / 5.0)], dim=-1)
+                g_pos_list.append(torch.cat([f1, f2], dim=0))
 
-        max_g = max(t.size(0) for t in g_tok_list)
-        g_bank = torch.zeros((n_al, max_g, d), device=dev, dtype=dt)
-        g_pos = torch.zeros((n_al, max_g, 3), device=dev, dtype=dt)
-        g_pad_mask = torch.ones((n_al, max_g), device=dev, dtype=torch.bool)
-        for i, (gt, gp) in enumerate(zip(g_tok_list, g_pos_list, strict=True)):
-            lg = gt.size(0)
-            g_bank[i, :lg] = gt
-            g_pos[i, :lg] = gp
-            g_pad_mask[i, :lg] = False
+            max_g = max(t.size(0) for t in g_tok_list)
+            g_bank = torch.zeros((n_al, max_g, d), device=dev, dtype=dt)
+            g_pos = torch.zeros((n_al, max_g, 3), device=dev, dtype=dt)
+            g_pad_mask = torch.ones((n_al, max_g), device=dev, dtype=torch.bool)
+            for i, (gt, gp) in enumerate(zip(g_tok_list, g_pos_list, strict=True)):
+                lg = gt.size(0)
+                g_bank[i, :lg] = gt
+                g_pos[i, :lg] = gp
+                g_pad_mask[i, :lg] = False
+        else:
+            g_bank = torch.empty((n_al, 0, d), device=dev, dtype=dt)
+            g_pos = torch.empty((n_al, 0, 3), device=dev, dtype=dt)
+            g_pad_mask = torch.ones((n_al, 0), device=dev, dtype=torch.bool)
 
         # Build per-pair peptide tokens & non-zero Step-0 sinusoidal positional features
         pep_lens = [len(p[0]) for p in unique_pairs]
@@ -5168,6 +5309,7 @@ class PrestoV8(nn.Module):
                             resolved_recs.append(rr)
 
         seq_bag: list[str] = []
+        aux_bag: list[str] = []
         for row in rows:
             if row.peptide:
                 seq_bag.append(row.peptide)
@@ -5177,19 +5319,19 @@ class PrestoV8(nn.Module):
                 if row.tcr_b:
                     seq_bag.append(row.tcr_b)
             for m in row.mhc:
-                seq_bag.extend((m.groove1, m.groove2))
+                aux_bag.extend((m.groove1, m.groove2))
                 if m.stalk1:
-                    seq_bag.append(m.stalk1)
+                    aux_bag.append(m.stalk1)
                 if m.stalk2:
-                    seq_bag.append(m.stalk2)
+                    aux_bag.append(m.stalk2)
         for rec in resolved_recs:
             if rec.chain1:
-                seq_bag.append(rec.chain1)
+                aux_bag.append(rec.chain1)
             if rec.chain2:
-                seq_bag.append(rec.chain2)
-        seq_bag.extend(self.ctx_encoder.collect_context_sequences(rows))
+                aux_bag.append(rec.chain2)
+        aux_bag.extend(self.ctx_encoder.collect_context_sequences(rows))
 
-        enc_pooled, enc_states = self._encode_all(seq_bag)
+        enc_pooled, enc_states = self._encode_all(seq_bag, aux_seqs=aux_bag)
 
         # Encode all resolved immune receptors (CD8/CD4/NK) once for docking & Q5 recognition
         rec_vecs: dict[str, torch.Tensor] = {}
@@ -6171,6 +6313,11 @@ class PrestoV8(nn.Module):
         """Plain-English alias for the dedicated MHC-free mass-spec sequence encoder."""
         return self.ms_backbone
 
+    @property
+    def protein_encoder(self) -> ProteinPoolCNN | None:
+        """Plain-English alias for the lightweight auxiliary protein summary encoder."""
+        return self.aux_protein_encoder
+
     def _apply_boltzmann_kd(
         self,
         readout_mu: torch.Tensor,
@@ -6652,7 +6799,7 @@ class PrestoV8(nn.Module):
         tap_chunks = resolve_enzyme_sequences("tap")
         tap_missing = [c for c in tap_chunks if c not in enc_pooled]
         if tap_missing:
-            tap_pool, _ = self._encode_all(tap_missing)
+            tap_pool, _ = self._encode_all((), aux_seqs=tap_missing)
             tap_lookup: dict[str, torch.Tensor] = {**enc_pooled, **tap_pool}
         else:
             tap_lookup = dict(enc_pooled)
@@ -6827,6 +6974,7 @@ class PrestoV8(nn.Module):
                 "surface_presentation": (p_mu_i, p_lv_i),
                 "surface_presentation_physics": (b["row_log_n_surface_physics"][i], p_lv_i),
                 "apc_ms_observation": (b["row_obs_mu"][i], b["row_obs_log_var"][i]),
+                "ms_elution": (b["row_obs_mu"][i], b["row_obs_log_var"][i]),
                 "cellular_quantity": (p_mu_i, p_lv_i),
                 "elution_intensity_dda": (
                     alpha_dda * p_mu_i + ms_int_dda[0][i],
@@ -7298,6 +7446,8 @@ def initialize_v8_structural_priors(
             w[0].zero_()
 
         _init_aa_emb(model.encoder.embedding)
+        if model.aux_protein_encoder is not None:
+            _init_aa_emb(model.aux_protein_encoder.embedding)
         if model.ms_backbone is not None:
             _init_aa_emb(model.ms_backbone.embedding)
 
@@ -7440,7 +7590,7 @@ def initialize_v8_structural_priors(
                 )  # [kappa_n_raw, kappa_c_raw, w0_raw]
                 n_t = 3
             seqs = [s for p in sampled for s in p]
-            enc_p, enc_s = model._encode_all(seqs)
+            enc_p, enc_s = model._encode_all((), aux_seqs=seqs)
             c0 = model.groove_chain_emb.weight[0].to(dtype=dt)
             c1 = model.groove_chain_emb.weight[1].to(dtype=dt)
             # Strictly same_chain=None so ridge learns purely from groove sequences!
