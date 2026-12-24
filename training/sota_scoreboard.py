@@ -219,6 +219,21 @@ def compute_sota_scoreboard(val_rec: Mapping[str, Any]) -> dict[str, Any]:
         return round(min(percentages[key] for key in keys), 1)
 
     mean_6 = _complete_mean(MATCHED_6_KEYS)
+    xsp = val_rec.get("cross_species_val")
+    xsp_zf_vals: list[float] = []
+    if isinstance(xsp, Mapping):
+        for cohort in xsp.values():
+            if isinstance(cohort, Mapping):
+                zv = _finite(cohort.get("auroc_pres_zero_flank", cohort.get("auroc_pres")))
+                if zv is not None:
+                    xsp_zf_vals.append(zv)
+    xsp_zf_mean = round(sum(xsp_zf_vals) / len(xsp_zf_vals), 4) if xsp_zf_vals else None
+    hl_ii_rho = _finite(val_rec.get("half_life_class_ii"))
+    if hl_ii_rho is None and isinstance(val_rec.get("isolated_half_life"), Mapping):
+        iso_hl = val_rec["isolated_half_life"]
+        c2_fl = iso_hl.get("II__fluorescence__clean")
+        if isinstance(c2_fl, Mapping):
+            hl_ii_rho = _finite(c2_fl.get("spearman"))
     return {
         "metrics": metrics,
         "mhc_i_avg_pct": _mean(grp_pcts["mhc_i"]),
@@ -228,6 +243,9 @@ def compute_sota_scoreboard(val_rec: Mapping[str, Any]) -> dict[str, Any]:
         "mean_6_pct_sota": mean_6,
         "min_6_pct_sota": _complete_min(MATCHED_6_KEYS),
         "overall_7metric_avg_pct": _complete_mean(HEADLINE_7_KEYS),
+        "half_life_class_i_pct_sota": percentages.get("hl_clean74_rho"),
+        "half_life_class_ii_rho": hl_ii_rho,
+        "cross_species_zero_flank_mean_auroc": xsp_zf_mean,
     }
 
 
@@ -386,6 +404,17 @@ def compute_biological_causality_scorecard(val_rec: Mapping[str, Any]) -> dict[s
             "rho < 0.95 & max_diff > 0.01",
         )
 
+    flk = mech.get("flank_missingness_shortcut")
+    if isinstance(flk, Mapping):
+        flk_max = _finite(flk.get("max_abs_shift"))
+        if flk_max is not None:
+            _add(
+                "flank_missingness_no_shortcut",
+                flk_max < 0.25,
+                flk_max,
+                "max_abs_shift < 0.25",
+            )
+
     n_tot = len(checks)
     n_pass = sum(1 for c in checks.values() if c["pass"])
     return {
@@ -417,7 +446,7 @@ def format_sota_summary_line(
         _fmt("ppv_1to99_II_pres", "1:99_II"),
         _fmt("ic50_i", "IC50_I"),
         _fmt("ic50_ii", "IC50_II"),
-        _fmt("hl_clean74_rho", "HL74"),
+        _fmt("hl_clean74_rho", "HalfLife_I"),
         _fmt("cd8_macro_auc", "CD8"),
         _fmt("cd4_macro_auc", "CD4"),
     ]

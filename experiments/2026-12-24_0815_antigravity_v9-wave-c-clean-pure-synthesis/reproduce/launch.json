@@ -1,0 +1,43 @@
+{
+  "experiment_id": "2026-12-24_0815_antigravity_v9-wave-c-clean-pure-synthesis",
+  "tracking_issue": "https://github.com/pirl-unc/presto/issues/223",
+  "agent": "antigravity",
+  "hardware": {
+    "provider": "modal",
+    "requested_gpu": "H100!",
+    "env": {
+      "MODAL_IMAGE_BUILDER_VERSION": "2025.06",
+      "PRESTO_MODAL_GPU": "H100!",
+      "PRESTO_GPU": "H100!"
+    }
+  },
+  "dataset": {
+    "unified_corpus_dir": "2026-12-20_presto-v13-unified",
+    "hitlist_version": "2.172.0",
+    "mhcseqs_version": "2.63.0",
+    "test_accessed": false
+  },
+  "tier": "tier1_fast_screen_1500",
+  "arms": {
+    "C1": {
+      "run_name": "C1_clean_anchor_1500_s42",
+      "modal_app_id": null,
+      "volume_dir": null
+    },
+    "C2": {
+      "run_name": "C2_ic50ii_open_bilinear_1500_s42",
+      "modal_app_id": null,
+      "volume_dir": null
+    },
+    "C3": {
+      "run_name": "C3_gentle_lr_tcell_1500_s42",
+      "modal_app_id": null,
+      "volume_dir": null
+    },
+    "C4": {
+      "run_name": "C4_enzyme_contrast_1500_s42",
+      "modal_app_id": null,
+      "volume_dir": null
+    }
+  }
+}

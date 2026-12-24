@@ -313,6 +313,8 @@ class OnTheFlyElutionDecoySampler:
         decoy_weight_schedule: str = "constant",
         decoy_min_weight: float = 0.25,
         flank_len: int = 15,
+        mirror_parent_flank_missingness: bool = True,
+        matched_flank_dropout_p: float = 0.0,
         apply_to_all_elution_positives: bool = False,
         target_sources: Sequence[str] = (),
     ) -> None:
@@ -387,6 +389,11 @@ class OnTheFlyElutionDecoySampler:
             raise ValueError("unified_lengths must be non-empty when provided")
         self.unified_parent_length_fraction = u_parent_f
         self.flank_len = int(flank_len)
+        self.mirror_parent_flank_missingness = bool(mirror_parent_flank_missingness)
+        m_fd = float(matched_flank_dropout_p)
+        if not (0.0 <= m_fd <= 1.0):
+            raise ValueError("matched_flank_dropout_p must be in [0, 1]")
+        self.matched_flank_dropout_p = m_fd
         self.apply_to_all_elution_positives = bool(apply_to_all_elution_positives)
         self.target_sources = frozenset(str(s) for s in target_sources)
 
@@ -509,6 +516,59 @@ class OnTheFlyElutionDecoySampler:
             return pk
         return self.default_proteome
 
+    @staticmethod
+    def _parent_flank_missing(p_ctx: Any) -> tuple[bool, bool]:
+        """Return ``(n_missing, c_missing)`` distinguishing unmapped flanks from genuine termini.
+
+        Genuine annotated protein termini (``n_terminus=True`` with ``source_n=""``) are NOT
+        missing and are preserved per #179; unmapped flanks (``source_n`` empty/None AND
+        ``n_terminus`` falsy) are flagged so decoys mirror the exact missingness pattern.
+        """
+        cands = getattr(p_ctx, "candidate_junctions", ()) or ()
+        if cands:
+            has_n = any(bool(j.source_n) or bool(j.n_terminus) for j in cands)
+            has_c = any(bool(j.source_c) or bool(j.c_terminus) for j in cands)
+            return (not has_n), (not has_c)
+        n_miss = (not p_ctx.source_n) and (not bool(p_ctx.n_terminus))
+        c_miss = (not p_ctx.source_c) and (not bool(p_ctx.c_terminus))
+        return n_miss, c_miss
+
+    @staticmethod
+    def _clone_with_dropped_flanks(row: Observation, *, drop_n: bool, drop_c: bool) -> Observation:
+        """Shallow-clone ``row`` dropping N and/or C flanks without mutating the corpus row."""
+        if not (drop_n or drop_c):
+            return row
+        p_ctx = row.context
+        ctx = object.__new__(type(p_ctx))
+        ctx_d = p_ctx.__dict__.copy()
+        if drop_n:
+            ctx_d["source_n"] = None
+            ctx_d["n_terminus"] = False
+        if drop_c:
+            ctx_d["source_c"] = None
+            ctx_d["c_terminus"] = False
+        if p_ctx.candidate_junctions:
+            new_juncs = []
+            for j in p_ctx.candidate_junctions:
+                jc = object.__new__(type(j))
+                jd = j.__dict__.copy()
+                if drop_n:
+                    jd["source_n"] = None
+                    jd["n_terminus"] = False
+                if drop_c:
+                    jd["source_c"] = None
+                    jd["c_terminus"] = False
+                jc.__dict__.update(jd)
+                new_juncs.append(jc)
+            ctx_d["candidate_junctions"] = tuple(new_juncs)
+        ctx.__dict__.update(ctx_d)
+
+        obs = object.__new__(type(row))
+        obs_d = row.__dict__.copy()
+        obs_d["context"] = ctx
+        obs.__dict__.update(obs_d)
+        return obs
+
     def _make_decoy_obs(
         self,
         parent: Observation,
@@ -529,10 +589,27 @@ class OnTheFlyElutionDecoySampler:
         p_ctx = parent.context
         ctx = object.__new__(type(p_ctx))
         ctx_d = p_ctx.__dict__.copy()
-        ctx_d["source_n"] = source_n
-        ctx_d["source_c"] = source_c
-        ctx_d["n_terminus"] = n_terminus
-        ctx_d["c_terminus"] = c_terminus
+        # Never bleed multi-mapping parent candidate_junctions onto a proteome decoy!
+        ctx_d["candidate_junctions"] = ()
+        if self.mirror_parent_flank_missingness:
+            parent_n_missing, parent_c_missing = self._parent_flank_missing(p_ctx)
+            if parent_n_missing:
+                ctx_d["source_n"] = None
+                ctx_d["n_terminus"] = False
+            else:
+                ctx_d["source_n"] = source_n
+                ctx_d["n_terminus"] = n_terminus
+            if parent_c_missing:
+                ctx_d["source_c"] = None
+                ctx_d["c_terminus"] = False
+            else:
+                ctx_d["source_c"] = source_c
+                ctx_d["c_terminus"] = c_terminus
+        else:
+            ctx_d["source_n"] = source_n
+            ctx_d["source_c"] = source_c
+            ctx_d["n_terminus"] = n_terminus
+            ctx_d["c_terminus"] = c_terminus
         ctx.__dict__.update(ctx_d)
 
         prov = parent.provenance.copy()
@@ -616,9 +693,20 @@ class OnTheFlyElutionDecoySampler:
         out: list[Observation] = list(rows)
         decoy_w = self.effective_decoy_weight(step=step, total_steps=total_steps)
         eff_k_uniform, _ = self.effective_counts(step=step, total_steps=total_steps)
-        for row in rows:
-            if not self._row_needs_decoys(row):
+        drop_p = self.matched_flank_dropout_p
+        for row_idx, raw_row in enumerate(rows):
+            if not self._row_needs_decoys(raw_row):
                 continue
+            row = raw_row
+            if drop_p > 0.0 and rng.random() < drop_p:
+                # 70% drop both flanks, 15% N-only, 15% C-only — identically on parent & decoys!
+                u_side = rng.random()
+                drop_n = u_side < 0.85
+                drop_c = u_side < 0.70 or u_side >= 0.85
+                row = self._clone_with_dropped_flanks(raw_row, drop_n=drop_n, drop_c=drop_c)
+                out[row_idx] = row
+                with self._counts_lock:
+                    self.counts["matched_flank_dropout"] += 1
             mhc_class = self._row_mhc_class(row)
             lengths = (
                 self.unified_lengths

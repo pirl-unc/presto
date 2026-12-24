@@ -624,11 +624,25 @@ def evaluate_v6_suites(
             for j, r in enumerate(valid_pos)
         ]
         pos_sc = _score_batches(pos_obs)
+        pos_obs_zf = [
+            Observation(
+                observation_id=f"p_zf:{cls_k}:{j}",
+                source="val",
+                endpoint="elution_observation",
+                peptide=r["peptide"],
+                mhc=(mhc_by_al[r["allele"]],),
+                context=Context(),
+                split="validation",
+            )
+            for j, r in enumerate(valid_pos)
+        ]
+        pos_sc_zf = _score_batches(pos_obs_zf)
         pos_by_a = {
             al: [j for j, r in enumerate(valid_pos) if r["allele"] == al] for al in alleles_k
         }
         for mult, ratio_key in ratios:
             pres_ppvs, phys_ppvs, ms_ppvs = [], [], []
+            pres_ppvs_zf, phys_ppvs_zf = [], []
             per_al_pres: dict[str, float] = {}
             tot_pos_scored = 0
             tot_dec_scored = 0
@@ -675,11 +689,34 @@ def evaluate_v6_suites(
                     arr_out.append(val_ppv)
                     if mode_k == "pres" and ratio_key == "1to99":
                         per_al_pres[al_name] = round(val_ppv, 4)
+                if ratio_key == "1to99":
+                    dec_obs_zf = [
+                        Observation(
+                            observation_id=f"d_zf:{ratio_key}:{al_name}:{j}",
+                            source="val",
+                            endpoint="elution_observation",
+                            peptide=dec_pool_k[j]["peptide"],
+                            mhc=(m_obj,),
+                            context=Context(),
+                            split="validation",
+                        )
+                        for j in range(n_dec)
+                    ]
+                    dec_sc_zf = _score_batches(dec_obs_zf)
+                    for mode_k, arr_zf in (("pres", pres_ppvs_zf), ("phys", phys_ppvs_zf)):
+                        sc_zf = np.concatenate([pos_sc_zf[mode_k][p_idxs], dec_sc_zf[mode_k]])
+                        val_ppv_zf, _ = expected_top_k_ppv(sc_zf, labels, n_pos)
+                        arr_zf.append(val_ppv_zf)
             if not pres_ppvs:
                 raise ValueError(f"Zero alleles scored for Part B {ratio_key} class {cls_k}")
             ppv_res[f"ppv_{ratio_key}_{cls_k}_pres"] = float(np.mean(pres_ppvs))
             ppv_res[f"ppv_{ratio_key}_{cls_k}_physics"] = float(np.mean(phys_ppvs))
             ppv_res[f"ppv_{ratio_key}_{cls_k}_ms"] = float(np.mean(ms_ppvs))
+            if ratio_key == "1to99" and pres_ppvs_zf:
+                ppv_res[f"ppv_{ratio_key}_{cls_k}_pres_zero_flank"] = float(np.mean(pres_ppvs_zf))
+                ppv_res[f"ppv_{ratio_key}_{cls_k}_physics_zero_flank"] = float(
+                    np.mean(phys_ppvs_zf)
+                )
             if ratio_key == "1to99":
                 ppv_per_allele[f"ppv_1to99_{cls_k}_per_allele"] = per_al_pres
             ppv_counts[f"{ratio_key}_{cls_k}"] = {
@@ -1075,6 +1112,15 @@ def evaluate_v6_suites(
                             float(roc_auc_score(eval_tcr_y, tcr_scores)), 4
                         )
 
+    _hl_ii_entry = iso_hl.get("II__fluorescence__clean") or {}
+    _hl_ii_rho = _hl_ii_entry.get("spearman") if isinstance(_hl_ii_entry, dict) else None
+    _xsp_zf_aucs = [
+        float(v["auroc_pres_zero_flank"])
+        for v in xsp_val.values()
+        if isinstance(v, dict) and v.get("auroc_pres_zero_flank") is not None
+    ]
+    _xsp_zf_mean = round(float(np.mean(_xsp_zf_aucs)), 4) if _xsp_zf_aucs else None
+
     rec = {
         "step": step_num,
         "eval_sec": round(time.monotonic() - t_ev, 1),
@@ -1086,7 +1132,10 @@ def evaluate_v6_suites(
         "ic50_ii_fluor": ic50_ii_fluor,
         "hl_rho": round(hl_sp, 4),
         "hl_clean74_rho": hl_clean_rho,
+        "half_life_class_i": hl_clean_rho,
+        "half_life_class_ii": _hl_ii_rho,
         "hl_clean74_pr": hl_clean_pr,
+        "cross_species_zero_flank_mean_auroc": _xsp_zf_mean,
         "cd8_auc": round(cd8_auc, 4) if cd8_auc is not None else None,
         "cd8_macro_auc": cd8_macro_auc,
         "cd8_multimer_auc": _tc_fam("I__pmhc_multimer"),
@@ -1116,16 +1165,19 @@ def evaluate_v6_suites(
     rec["release_gates"] = summarize_release_gates(
         rec, val_history=val_history, corpus_manifest=corpus_manifest
     )
+    flk_c = (mech_audit or {}).get("flank_missingness_shortcut") or {}
     print(
         f"[v6-val] step={step_num:4d} ({rec['eval_sec']}s) | "
         f"1:99 I={rec['ppv_1to99_I_pres']:.4f} "
-        f"(Phys={rec['ppv_1to99_I_physics']:.4f} MS={rec['ppv_1to99_I_ms']:.4f}) | "
+        f"(zf={rec.get('ppv_1to99_I_pres_zero_flank')} Phys={rec['ppv_1to99_I_physics']:.4f}) | "
         f"II={rec['ppv_1to99_II_pres']:.4f} "
-        f"(Phys={rec['ppv_1to99_II_physics']:.4f} MS={rec['ppv_1to99_II_ms']:.4f}) | "
+        f"(zf={rec.get('ppv_1to99_II_pres_zero_flank')} Phys={rec['ppv_1to99_II_physics']:.4f}) | "
         f"IC50 I={rec['ic50_i']:.4f} II={rec['ic50_ii']:.4f} | "
-        f"HL74={rec['hl_clean74_rho']} | "
-        f"CD8={rec['cd8_macro_auc']} (pool={rec['cd8_auc']} MM={rec['cd8_multimer_auc']}) "
-        f"CD4={rec['cd4_macro_auc']} (pool={rec['cd4_auc']} MM={rec['cd4_multimer_auc']})",
+        f"HalfLife I={rec['half_life_class_i']} II={rec['half_life_class_ii']} | "
+        f"CD8={rec['cd8_macro_auc']} (MM={rec['cd8_multimer_auc']}) "
+        f"CD4={rec['cd4_macro_auc']} | "
+        f"XSp_zf={rec['cross_species_zero_flank_mean_auroc']} "
+        f"flank_shift={flk_c.get('max_abs_shift')}",
         flush=True,
     )
     if general_io_probe or q1_enzyme_probe or paired_tcr_probe:
@@ -1365,10 +1417,12 @@ def run_presto_v6(
     topology_gated_aff_offset: bool = False,
     aff_fluor_open_bound: float = 0.5,
     aff_offset_l2_weight: float = 0.0,
+    register_free_energy_mode: str = "",
     coupled_boltzmann_kd: bool = False,
     boltzmann_kd_residual_bound: float = 0.0,
     boltzmann_em_energy: bool = False,
     boltzmann_detached_geom: bool = False,
+    flank_dropout_p: float = 0.0,
     direct_bilinear_rank: int = 16,
     openness_gated_direct_bilinear: bool = False,
     topology_gated_stab_offset: bool = False,
@@ -1622,12 +1676,36 @@ def run_presto_v6(
             extra_id_cfg["aff_fl_open_b"] = float(aff_fluor_open_bound)
     if float(aff_offset_l2_weight) > 0.0:
         extra_id_cfg["aff_off_l2"] = float(aff_offset_l2_weight)
+    if str(register_free_energy_mode or "").strip():
+        extra_id_cfg["reg_fe_mode"] = str(register_free_energy_mode).strip()
     if bool(coupled_boltzmann_kd):
         extra_id_cfg["boltzmann_kd"] = True
         if abs(float(boltzmann_kd_residual_bound) - 0.75) > 1e-6:
             extra_id_cfg["boltz_res_b"] = float(boltzmann_kd_residual_bound)
     if bool(boltzmann_em_energy):
         extra_id_cfg["boltz_em"] = True
+    if bool(boltzmann_detached_geom):
+        extra_id_cfg["boltz_det_g"] = True
+    if float(flank_dropout_p) > 0.0:
+        extra_id_cfg["flank_drop_p"] = float(flank_dropout_p)
+    if int(direct_bilinear_rank) != 16:
+        extra_id_cfg["dir_bilin_rank"] = int(direct_bilinear_rank)
+    if bool(openness_gated_direct_bilinear):
+        extra_id_cfg["open_dir_bilin"] = True
+    if bool(topology_gated_stab_offset):
+        extra_id_cfg["topo_gated_stab"] = True
+    if bool(binder_reg_entropy_open_only):
+        extra_id_cfg["bind_ent_open_only"] = True
+    if bool(split_affinity_by_class):
+        extra_id_cfg["split_aff_cls"] = True
+    if abs(float(tobit_beta_nll) - 0.5) > 1e-6:
+        extra_id_cfg["tobit_beta"] = float(tobit_beta_nll)
+    if float(quant_allele_diff_weight) > 0.0:
+        extra_id_cfg["qad_w"] = float(quant_allele_diff_weight)
+    if int(aff_qii_block_size) > 0:
+        extra_id_cfg["aff_qii_blk"] = int(aff_qii_block_size)
+    if float(tcell_mod_l2_weight) > 0.0:
+        extra_id_cfg["tc_mod_l2"] = float(tcell_mod_l2_weight)
     if bool(use_lean_aligned_encoder):
         extra_id_cfg["lean_enc"] = True
     if float(nested_consistency_weight) > 0.0:
@@ -2455,6 +2533,8 @@ def run_presto_v6(
         decoy_loss_weight=0.85,
         decoy_weight_schedule="cosine_decay",
         decoy_min_weight=0.50,
+        mirror_parent_flank_missingness=True,
+        matched_flank_dropout_p=float(flank_dropout_p),
         apply_to_all_elution_positives=True,
     )
 
@@ -2549,6 +2629,7 @@ def run_presto_v6(
             pres_wt_delta_bound_open=float(pres_wt_delta_bound_open),
             topology_gated_aff_offset=bool(topology_gated_aff_offset),
             aff_fluor_open_bound=float(aff_fluor_open_bound),
+            register_free_energy_mode=str(register_free_energy_mode),
             coupled_boltzmann_kd=bool(coupled_boltzmann_kd),
             boltzmann_kd_residual_bound=float(boltzmann_kd_residual_bound),
             boltzmann_em_energy=bool(boltzmann_em_energy),
@@ -3309,12 +3390,13 @@ def run_presto_v6(
             )
             synth_only = [r for r in synth_aug[len(raw_batch) :] if len(r.peptide) >= 5]
             batch = otf.augment_batch(raw_batch, rng, step=elut_step, total_steps=elut_total)
+            matched_parents = batch[: len(raw_batch)]
             batch, _ = causal_neg_gen.augment_batch(batch, step=elut_step, total_steps=elut_total)
             batch.extend(synth_only)
             _, eff_k_hard = otf.effective_counts(step=elut_step, total_steps=elut_total)
             if eff_k_hard > 0:
                 hard_groups = otf.sample_hard_candidates(
-                    raw_batch, rng, step=elut_step, total_steps=elut_total
+                    matched_parents, rng, step=elut_step, total_steps=elut_total
                 )
             apc_batch = (
                 _sample_stratified(apc_buckets, max(1, int(apc_batch_size))) if apc_buckets else []
@@ -4017,10 +4099,12 @@ def main(
     topology_gated_aff_offset: bool = False,
     aff_fluor_open_bound: float = 0.5,
     aff_offset_l2_weight: float = 0.0,
+    register_free_energy_mode: str = "",
     coupled_boltzmann_kd: bool = False,
     boltzmann_kd_residual_bound: float = 0.0,
     boltzmann_em_energy: bool = False,
     boltzmann_detached_geom: bool = False,
+    flank_dropout_p: float = 0.0,
     direct_bilinear_rank: int = 16,
     openness_gated_direct_bilinear: bool = False,
     topology_gated_stab_offset: bool = False,
@@ -4147,10 +4231,12 @@ def main(
         topology_gated_aff_offset=topology_gated_aff_offset,
         aff_fluor_open_bound=aff_fluor_open_bound,
         aff_offset_l2_weight=aff_offset_l2_weight,
+        register_free_energy_mode=register_free_energy_mode,
         coupled_boltzmann_kd=coupled_boltzmann_kd,
         boltzmann_kd_residual_bound=boltzmann_kd_residual_bound,
         boltzmann_em_energy=boltzmann_em_energy,
         boltzmann_detached_geom=boltzmann_detached_geom,
+        flank_dropout_p=flank_dropout_p,
         direct_bilinear_rank=direct_bilinear_rank,
         openness_gated_direct_bilinear=openness_gated_direct_bilinear,
         topology_gated_stab_offset=topology_gated_stab_offset,

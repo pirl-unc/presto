@@ -319,6 +319,73 @@ def run_v6_mechanistic_audit(
             ),
         }
 
+        # 6. Flank-missingness shortcut canary (Gate 4 / #223): stripping flanks from identical
+        #    peptides must NOT give a systematic positive shortcut boost to presentation/physics.
+        flank_c1_items = (
+            ("NLVPMVATV", "ALVSKGQEFRTL", "GQNLKYQEFFWD"),
+            ("GILGFVFTL", "DPLVVAASIIGL", "TVPSERGLQRRR"),
+            ("YLQPRTFLL", "GAAAYYVGYLQP", "KYNENGTITDAV"),
+            ("SLLQHLIGL", "EEAVAAKSSKAA", "VAAKSSKAAEEA"),
+            ("ELAGIGILTV", "GHSYTTAEELAG", "ILGVLGGVLLVG"),
+        )
+        flank_c2_items = (
+            ("PKYVKQNTLKLAT", "STGNLIAPRGYF", "GMRNVPEKQTRG"),
+            ("KPLLIIAEDVEGEY", "DPLVVAASIIGL", "TVPSERGLQRRR"),
+            ("GELIGILNAAKVPAD", "ALVSKGQEFRTL", "GQNLKYQEFFWD"),
+            ("AAYSDQATPLLLSPR", "EEAVAAKSSKAA", "VAAKSSKAAEEA"),
+            ("LPVVLENARILKNCV", "GHSYTTAEELAG", "ILGVLGGVLLVG"),
+        )
+        flank_obs: list[Observation] = []
+        for tag, m_obj, items in (
+            ("I", mhc_cls1, flank_c1_items),
+            ("II", mhc_cls2, flank_c2_items),
+        ):
+            for idx_f, (pep, sn, sc) in enumerate(items):
+                flank_obs.append(
+                    Observation(
+                        observation_id=f"flank_with:{tag}:{idx_f}",
+                        endpoint="elution_observation",
+                        source="audit",
+                        peptide=pep,
+                        mhc=(m_obj,),
+                        context=Context(delivery="endogenous", source_n=sn, source_c=sc),
+                        split="validation",
+                    )
+                )
+            for idx_f, (pep, _sn, _sc) in enumerate(items):
+                flank_obs.append(
+                    Observation(
+                        observation_id=f"flank_none:{tag}:{idx_f}",
+                        endpoint="elution_observation",
+                        source="audit",
+                        peptide=pep,
+                        mhc=(m_obj,),
+                        context=Context(delivery="endogenous"),
+                        split="validation",
+                    )
+                )
+        b_flk = model.forward_batch(flank_obs, compute_receptors=False)
+        flk_pres = b_flk["row_log_n_surface"].float().cpu().numpy()
+        flk_phys = (
+            b_flk.get("row_log_n_surface_physics", b_flk["row_log_n_surface"]).float().cpu().numpy()
+        )
+        n1 = len(flank_c1_items)
+        n2 = len(flank_c2_items)
+        c1_pres_d = float(np.mean(flk_pres[n1 : 2 * n1] - flk_pres[:n1]))
+        c1_phys_d = float(np.mean(flk_phys[n1 : 2 * n1] - flk_phys[:n1]))
+        o2 = 2 * n1
+        c2_pres_d = float(np.mean(flk_pres[o2 + n2 : o2 + 2 * n2] - flk_pres[o2 : o2 + n2]))
+        c2_phys_d = float(np.mean(flk_phys[o2 + n2 : o2 + 2 * n2] - flk_phys[o2 : o2 + n2]))
+        flank_max_abs = max(abs(c1_pres_d), abs(c1_phys_d), abs(c2_pres_d), abs(c2_phys_d))
+        flank_canary = {
+            "cls1_pres_no_minus_with": round(c1_pres_d, 4),
+            "cls1_phys_no_minus_with": round(c1_phys_d, 4),
+            "cls2_pres_no_minus_with": round(c2_pres_d, 4),
+            "cls2_phys_no_minus_with": round(c2_phys_d, 4),
+            "max_abs_shift": round(flank_max_abs, 4),
+            "pass": bool(flank_max_abs < 0.25),
+        }
+
         return {
             "seqonly_class_invariance_max_diff": round(max_inv_diff, 8),
             "seqonly_class_invariance_by_stage": inv_by_stage,
@@ -329,6 +396,7 @@ def run_v6_mechanistic_audit(
             "q4_ms_detect_ic50_500nm_auroc": ic50_indep_auroc,
             "ko_counterfactual_probes": ko_probes,
             "tcell_functional_separation": tcell_rank_corrs,
+            "flank_missingness_shortcut": flank_canary,
         }
     finally:
         model.train(was_training)
@@ -388,33 +456,72 @@ def evaluate_q1_direct_cleavage(
     return out
 
 
+def _strip_observation_flanks(row: Observation) -> Observation:
+    """Return a shallow clone of ``row`` with all N/C flanks & terminal flags cleared."""
+    ctx = row.context
+    if (
+        ctx.source_n is None
+        and ctx.source_c is None
+        and not ctx.n_terminus
+        and not ctx.c_terminus
+        and not ctx.candidate_junctions
+    ):
+        return row
+    new_ctx = replace(
+        ctx,
+        source_n=None,
+        source_c=None,
+        n_terminus=False,
+        c_terminus=False,
+        candidate_junctions=(),
+    )
+    return replace(row, context=new_ctx)
+
+
 @torch.no_grad()
 def evaluate_cross_species_suite(
     model: Any,
     rows: Sequence[Observation],
     *,
     chunk_size: int = 256,
+    flank_asymmetry_threshold: float = 0.02,
 ) -> dict[str, dict[str, Any]]:
-    """Evaluate held-out unseen-peptide non-human vertebrate cohorts (Gate 3 out-of-species)."""
+    """Evaluate held-out unseen-peptide non-human vertebrate cohorts (Gate 3 out-of-species).
+
+    Guards against flank-missingness shortcutting (#223): evaluates BOTH raw flanks and a
+    matched zero-flank pass (stripping flanks identically on positives and decoys). Whenever a
+    cohort has asymmetric positive vs. decoy flank coverage (``flank_rate_gap > 0.02``),
+    canonical headline metrics (``auroc_pres``, ``ppv_pres``, ``auroc_physics``, ``auroc_ms``)
+    automatically report the matched zero-flank scores while logging ``*_raw_flank`` and
+    ``flank_shortcut_delta_pres`` transparently for auditability.
+    """
     valid = [r for r in rows if r.value is not None and r.mhc and len(r.peptide) >= 5]
     if not valid:
         return {}
+    valid_zf = [_strip_observation_flanks(r) for r in valid]
     was_training = model.training
     model.eval()
     try:
-        pres_l, phys_l, ms_l = [], [], []
-        for i in range(0, len(valid), chunk_size):
-            sub = valid[i : i + chunk_size]
-            b = model.forward_batch(sub, compute_receptors=False)
-            surf = b["row_log_n_surface"].float().cpu().numpy()
-            phys = b.get("row_log_n_surface_physics", b["row_log_n_surface"]).float().cpu().numpy()
-            ms = b["q4"]["ms_observation"].float().cpu().numpy()
-            pres_l.append(surf)
-            phys_l.append(phys)
-            ms_l.append(ms)
-        s_pres = np.concatenate(pres_l)
-        s_phys = np.concatenate(phys_l)
-        s_ms = np.concatenate(ms_l)
+
+        def _score_rows(
+            batch_rows: Sequence[Observation],
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            pres_l, phys_l, ms_l = [], [], []
+            for i in range(0, len(batch_rows), chunk_size):
+                sub = batch_rows[i : i + chunk_size]
+                b = model.forward_batch(sub, compute_receptors=False)
+                surf = b["row_log_n_surface"].float().cpu().numpy()
+                phys = (
+                    b.get("row_log_n_surface_physics", b["row_log_n_surface"]).float().cpu().numpy()
+                )
+                ms = b["q4"]["ms_observation"].float().cpu().numpy()
+                pres_l.append(surf)
+                phys_l.append(phys)
+                ms_l.append(ms)
+            return np.concatenate(pres_l), np.concatenate(phys_l), np.concatenate(ms_l)
+
+        s_pres_raw, s_phys_raw, s_ms_raw = _score_rows(valid)
+        s_pres_zf, s_phys_zf, s_ms_zf = _score_rows(valid_zf)
     finally:
         model.train(was_training)
 
@@ -432,9 +539,40 @@ def evaluate_cross_species_suite(
         if n_pos <= 0 or n_pos == len(y):
             continue
 
+        pos_rows = [valid[i] for i in idxs if int(round(float(valid[i].value or 0.0))) == 1]
+        neg_rows = [valid[i] for i in idxs if int(round(float(valid[i].value or 0.0))) == 0]
+        pos_n_rate = float(np.mean([1.0 if r.context.source_n else 0.0 for r in pos_rows]))
+        pos_c_rate = float(np.mean([1.0 if r.context.source_c else 0.0 for r in pos_rows]))
+        neg_n_rate = float(np.mean([1.0 if r.context.source_n else 0.0 for r in neg_rows]))
+        neg_c_rate = float(np.mean([1.0 if r.context.source_c else 0.0 for r in neg_rows]))
+        flank_gap = max(abs(pos_n_rate - neg_n_rate), abs(pos_c_rate - neg_c_rate))
+        use_zf_headline = flank_gap > float(flank_asymmetry_threshold)
+
         def _ppv(sc: np.ndarray, labels: np.ndarray = y, k: int = n_pos) -> float:
             val, _ = expected_top_k_ppv(sc, labels, k)
             return round(val, 4)
+
+        raw_auc_pres = _safe_auroc(y, s_pres_raw[ii])
+        raw_auc_phys = _safe_auroc(y, s_phys_raw[ii])
+        raw_auc_ms = _safe_auroc(y, s_ms_raw[ii])
+        raw_ap_pres = _safe_auprc(y, s_pres_raw[ii])
+        raw_ppv_pres = _ppv(s_pres_raw[ii])
+        raw_ppv_phys = _ppv(s_phys_raw[ii])
+        raw_ppv_ms = _ppv(s_ms_raw[ii])
+
+        zf_auc_pres = _safe_auroc(y, s_pres_zf[ii])
+        zf_auc_phys = _safe_auroc(y, s_phys_zf[ii])
+        zf_auc_ms = _safe_auroc(y, s_ms_zf[ii])
+        zf_ap_pres = _safe_auprc(y, s_pres_zf[ii])
+        zf_ppv_pres = _ppv(s_pres_zf[ii])
+        zf_ppv_phys = _ppv(s_phys_zf[ii])
+        zf_ppv_ms = _ppv(s_ms_zf[ii])
+
+        shortcut_delta = (
+            round(float(raw_auc_pres) - float(zf_auc_pres), 4)
+            if (raw_auc_pres is not None and zf_auc_pres is not None)
+            else None
+        )
 
         first_prov = valid[idxs[0]].provenance or {}
         sp = str(first_prov.get("species") or "unknown")
@@ -445,13 +583,31 @@ def evaluate_cross_species_suite(
             "train_mhc_groove_overlap_rows": first_prov.get("train_mhc_groove_overlap_rows"),
             "n": int(len(y)),
             "n_pos": n_pos,
-            "auroc_pres": _safe_auroc(y, s_pres[ii]),
-            "auroc_physics": _safe_auroc(y, s_phys[ii]),
-            "auroc_ms": _safe_auroc(y, s_ms[ii]),
-            "auprc_pres": _safe_auprc(y, s_pres[ii]),
-            "ppv_pres": _ppv(s_pres[ii]),
-            "ppv_physics": _ppv(s_phys[ii]),
-            "ppv_ms": _ppv(s_ms[ii]),
+            "flank_eval_mode": "matched_zero_flank" if use_zf_headline else "raw_matched",
+            "pos_n_flank_rate": round(pos_n_rate, 4),
+            "pos_c_flank_rate": round(pos_c_rate, 4),
+            "neg_n_flank_rate": round(neg_n_rate, 4),
+            "neg_c_flank_rate": round(neg_c_rate, 4),
+            "flank_rate_gap": round(flank_gap, 4),
+            "auroc_pres": zf_auc_pres if use_zf_headline else raw_auc_pres,
+            "auroc_physics": zf_auc_phys if use_zf_headline else raw_auc_phys,
+            "auroc_ms": zf_auc_ms if use_zf_headline else raw_auc_ms,
+            "auprc_pres": zf_ap_pres if use_zf_headline else raw_ap_pres,
+            "ppv_pres": zf_ppv_pres if use_zf_headline else raw_ppv_pres,
+            "ppv_physics": zf_ppv_phys if use_zf_headline else raw_ppv_phys,
+            "ppv_ms": zf_ppv_ms if use_zf_headline else raw_ppv_ms,
+            "auroc_pres_zero_flank": zf_auc_pres,
+            "auroc_physics_zero_flank": zf_auc_phys,
+            "auroc_ms_zero_flank": zf_auc_ms,
+            "auprc_pres_zero_flank": zf_ap_pres,
+            "ppv_pres_zero_flank": zf_ppv_pres,
+            "ppv_physics_zero_flank": zf_ppv_phys,
+            "ppv_ms_zero_flank": zf_ppv_ms,
+            "auroc_pres_raw_flank": raw_auc_pres,
+            "auroc_physics_raw_flank": raw_auc_phys,
+            "auroc_ms_raw_flank": raw_auc_ms,
+            "ppv_pres_raw_flank": raw_ppv_pres,
+            "flank_shortcut_delta_pres": shortcut_delta,
         }
     return out
 

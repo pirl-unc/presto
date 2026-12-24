@@ -35,6 +35,7 @@ from dataclasses import dataclass, field, replace
 from functools import lru_cache
 import math
 from typing import Any, Mapping, Sequence
+import warnings
 
 import numpy as np
 import torch
@@ -100,6 +101,12 @@ VALID_READOUT_MODES: tuple[str, ...] = (
     "split_linear",
 )
 VALID_GROOVE_GRID_MODES: tuple[str, ...] = ("resample", *VALID_V8_IMGT_GRID_MODES)
+VALID_REGISTER_FREE_ENERGY_MODES: tuple[str, ...] = (
+    "none",
+    "occupancy_weighted_pocket_energy",
+    "full_register_free_energy",
+    "frozen_steric_free_energy",
+)
 
 
 @lru_cache(maxsize=16384)
@@ -1310,6 +1317,7 @@ class _SlidingRegisterBindingHead(nn.Module):
         groove_grid_mode: str = "resample",
         groove_grid_slots: tuple[tuple[str, str], ...] | None = None,
         direct_pocket_bilinear: bool = False,
+        register_free_energy_mode: str = "",
         boltzmann_em_energy: bool = False,
         boltzmann_detached_geom: bool = False,
         direct_bilinear_rank: int = 16,
@@ -1328,8 +1336,28 @@ class _SlidingRegisterBindingHead(nn.Module):
         self.groove_grid_mode = str(groove_grid_mode)
         self.groove_grid_slots = groove_grid_slots
         self.direct_pocket_bilinear = bool(direct_pocket_bilinear)
-        self.boltzmann_em_energy = bool(boltzmann_em_energy)
-        self.boltzmann_detached_geom = bool(boltzmann_detached_geom)
+        if register_free_energy_mode:
+            if register_free_energy_mode not in VALID_REGISTER_FREE_ENERGY_MODES:
+                raise ValueError(
+                    f"Unknown register_free_energy_mode={register_free_energy_mode!r}; "
+                    f"expected one of {VALID_REGISTER_FREE_ENERGY_MODES}"
+                )
+            self.register_free_energy_mode = str(register_free_energy_mode)
+            self.boltzmann_em_energy = (
+                self.register_free_energy_mode == "occupancy_weighted_pocket_energy"
+            )
+            self.boltzmann_detached_geom = (
+                self.register_free_energy_mode == "frozen_steric_free_energy"
+            )
+        else:
+            self.boltzmann_em_energy = bool(boltzmann_em_energy)
+            self.boltzmann_detached_geom = bool(boltzmann_detached_geom)
+            if self.boltzmann_detached_geom:
+                self.register_free_energy_mode = "frozen_steric_free_energy"
+            elif self.boltzmann_em_energy:
+                self.register_free_energy_mode = "occupancy_weighted_pocket_energy"
+            else:
+                self.register_free_energy_mode = "full_register_free_energy"
         self.openness_gated_direct_bilinear = bool(openness_gated_direct_bilinear)
         self.direct_bilinear: _DirectPocketBilinearModule | None = (
             _DirectPocketBilinearModule(
@@ -2545,6 +2573,7 @@ class PrestoV8Config:
     pres_wt_delta_bound_open: float = 0.0
     topology_gated_aff_offset: bool = False
     aff_fluor_open_bound: float = 0.5
+    register_free_energy_mode: str = ""
     coupled_boltzmann_kd: bool = False
     boltzmann_kd_residual_bound: float = 0.0
     boltzmann_em_energy: bool = False
@@ -2602,6 +2631,47 @@ class PrestoV8Config:
                 "q5_rim_slots",
                 tuple((str(h), str(p)) for h, p in self.q5_rim_slots),
             )
+        # Reconcile plain-English register_free_energy_mode with legacy boolean flags (#223)
+        rfe_mode = str(self.register_free_energy_mode or "").strip()
+        if rfe_mode:
+            if rfe_mode not in VALID_REGISTER_FREE_ENERGY_MODES:
+                raise ValueError(
+                    f"Unknown register_free_energy_mode={rfe_mode!r}; "
+                    f"expected one of {VALID_REGISTER_FREE_ENERGY_MODES}"
+                )
+            object.__setattr__(self, "register_free_energy_mode", rfe_mode)
+            object.__setattr__(self, "coupled_boltzmann_kd", rfe_mode != "none")
+            object.__setattr__(
+                self, "boltzmann_em_energy", rfe_mode == "occupancy_weighted_pocket_energy"
+            )
+            object.__setattr__(
+                self, "boltzmann_detached_geom", rfe_mode == "frozen_steric_free_energy"
+            )
+        else:
+            if self.boltzmann_detached_geom:
+                derived_rfe = "frozen_steric_free_energy"
+            elif self.boltzmann_em_energy:
+                derived_rfe = "occupancy_weighted_pocket_energy"
+            elif self.coupled_boltzmann_kd:
+                derived_rfe = "full_register_free_energy"
+            else:
+                derived_rfe = "none"
+            object.__setattr__(self, "register_free_energy_mode", derived_rfe)
+        if self.register_free_energy_mode == "frozen_steric_free_energy":
+            warnings.warn(
+                "register_free_energy_mode='frozen_steric_free_energy' "
+                "(boltzmann_detached_geom=True) is retired due to steric-wall runaway (#223); "
+                "use register_free_energy_mode='occupancy_weighted_pocket_energy' instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        if self.use_lean_aligned_encoder:
+            warnings.warn(
+                "use_lean_aligned_encoder=True is retired per P4 forensics (#223) due to "
+                "IC50 II, zero-shot avian, and Half-Life (I) regressions.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         if self.use_lean_aligned_encoder and (
             self.q0_arch != "sliding_softpocket"
             or self.groove_grid_mode not in VALID_V8_IMGT_GRID_MODES
@@ -2611,6 +2681,48 @@ class PrestoV8Config:
                 f"an IMGT groove_grid_mode in {VALID_V8_IMGT_GRID_MODES}; "
                 f"got q0_arch={self.q0_arch!r}, groove_grid_mode={self.groove_grid_mode!r}"
             )
+
+    @property
+    def binding_groove_tier(self) -> str:
+        """Plain-English alias for ``groove_grid_mode``."""
+        return self.groove_grid_mode
+
+    @property
+    def enable_tcr_kir_rim(self) -> bool:
+        """Plain-English alias for ``q5_tcr_kir_rim``."""
+        return self.q5_tcr_kir_rim
+
+    @property
+    def detach_recognition_upstream(self) -> bool:
+        """Plain-English alias for ``detach_q5_upstream``."""
+        return self.detach_q5_upstream
+
+    @property
+    def wildtype_loading_residual_bound(self) -> float:
+        """Plain-English alias for ``pres_wt_delta_bound``."""
+        return self.pres_wt_delta_bound
+
+    @classmethod
+    def from_plain_english(cls, **kwargs: Any) -> PrestoV8Config:
+        """Construct ``PrestoV8Config`` accepting plain-English biological parameter aliases."""
+        alias_map = {
+            "binding_arch": "q0_arch",
+            "binding_groove_tier": "groove_grid_mode",
+            "enable_tcr_kir_rim": "q5_tcr_kir_rim",
+            "tcr_kir_rim_slots": "q5_rim_slots",
+            "detach_recognition_upstream": "detach_q5_upstream",
+            "wildtype_loading_residual_bound": "pres_wt_delta_bound",
+        }
+        resolved: dict[str, Any] = {}
+        for k, v in kwargs.items():
+            target_k = alias_map.get(k, k)
+            if target_k in resolved and resolved[target_k] != v:
+                raise ValueError(
+                    f"Conflicting plain-English alias {k!r}={v!r} and "
+                    f"{target_k!r}={resolved[target_k]!r}"
+                )
+            resolved[target_k] = v
+        return cls(**resolved)
 
 
 @dataclass
@@ -4214,6 +4326,7 @@ class PrestoV8(nn.Module):
                 groove_grid_mode=self.groove_grid_mode,
                 groove_grid_slots=self._imgt_grid_slots,
                 direct_pocket_bilinear=bool(self.config.direct_pocket_bilinear),
+                register_free_energy_mode=str(self.config.register_free_energy_mode),
                 boltzmann_em_energy=bool(self.config.boltzmann_em_energy),
                 boltzmann_detached_geom=bool(self.config.boltzmann_detached_geom),
                 direct_bilinear_rank=int(self.config.direct_bilinear_rank),
