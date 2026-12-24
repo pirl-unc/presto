@@ -61,7 +61,7 @@ CANONICAL_EXTERNAL_SOTA: dict[str, dict[str, Any]] = {
         "score": 0.7779,
     },
     "hl_clean74_rho": {
-        "label": "MHC-I Clean HL74 (within detector)",
+        "label": "MHC-I Half-Life (within detector)",
         "group": "mhc_i",
         "tool": "NetMHCstabpan_1.0",
         "score": 0.2903,
@@ -213,12 +213,20 @@ def compute_sota_scoreboard(val_rec: Mapping[str, Any]) -> dict[str, Any]:
             return None
         return _mean([percentages[key] for key in keys])
 
+    def _complete_min(keys: Sequence[str]) -> float | None:
+        if not all(key in percentages for key in keys):
+            return None
+        return round(min(percentages[key] for key in keys), 1)
+
+    mean_6 = _complete_mean(MATCHED_6_KEYS)
     return {
         "metrics": metrics,
         "mhc_i_avg_pct": _mean(grp_pcts["mhc_i"]),
         "mhc_ii_avg_pct": _mean(grp_pcts["mhc_ii"]),
         "tcell_avg_pct": _mean(grp_pcts["tcell"]),
-        "matched_6metric_avg_pct": _complete_mean(MATCHED_6_KEYS),
+        "matched_6metric_avg_pct": mean_6,
+        "mean_6_pct_sota": mean_6,
+        "min_6_pct_sota": _complete_min(MATCHED_6_KEYS),
         "overall_7metric_avg_pct": _complete_mean(HEADLINE_7_KEYS),
     }
 

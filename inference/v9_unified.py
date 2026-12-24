@@ -72,6 +72,19 @@ V9_OUTPUT_UNITS: dict[str, str] = {
     "individual_response": "logit",
 }
 
+V9_ENDPOINT_ALIASES: dict[str, str] = {
+    "cleavage": "processing_cleavage",
+    "transport": "processing_transport",
+    "ms_elution": "apc_ms_observation",
+    "tcr_response": "individual_response",
+}
+
+
+def resolve_v9_endpoint(endpoint: str) -> str:
+    """Resolve plain-English V9 endpoint aliases to canonical catalog names."""
+    return V9_ENDPOINT_ALIASES.get(str(endpoint), str(endpoint))
+
+
 _UNAVAILABLE_ENDPOINTS: dict[str, str] = {
     "tm": "no_verified_training_data",
 }
@@ -128,6 +141,39 @@ class Sample:
     tcr_a: str = ""
     tcr_b: str = ""
     cell_state: CellState = field(default_factory=CellState)
+    n_flank: str | None = field(default=None, kw_only=True)
+    c_flank: str | None = field(default=None, kw_only=True)
+    tcr_alpha: str = field(default="", kw_only=True)
+    tcr_beta: str = field(default="", kw_only=True)
+
+    def __post_init__(self) -> None:
+        if self.n_flank is not None and self.source_n is not None and self.n_flank != self.source_n:
+            raise ValueError(f"Conflicting n_flank={self.n_flank!r} vs source_n={self.source_n!r}")
+        if self.n_flank is not None and self.source_n is None:
+            object.__setattr__(self, "source_n", self.n_flank)
+        elif self.source_n is not None and self.n_flank is None:
+            object.__setattr__(self, "n_flank", self.source_n)
+
+        if self.c_flank is not None and self.source_c is not None and self.c_flank != self.source_c:
+            raise ValueError(f"Conflicting c_flank={self.c_flank!r} vs source_c={self.source_c!r}")
+        if self.c_flank is not None and self.source_c is None:
+            object.__setattr__(self, "source_c", self.c_flank)
+        elif self.source_c is not None and self.c_flank is None:
+            object.__setattr__(self, "c_flank", self.source_c)
+
+        if self.tcr_alpha and self.tcr_a and self.tcr_alpha != self.tcr_a:
+            raise ValueError(f"Conflicting tcr_alpha={self.tcr_alpha!r} vs tcr_a={self.tcr_a!r}")
+        if self.tcr_alpha and not self.tcr_a:
+            object.__setattr__(self, "tcr_a", self.tcr_alpha)
+        elif self.tcr_a and not self.tcr_alpha:
+            object.__setattr__(self, "tcr_alpha", self.tcr_a)
+
+        if self.tcr_beta and self.tcr_b and self.tcr_beta != self.tcr_b:
+            raise ValueError(f"Conflicting tcr_beta={self.tcr_beta!r} vs tcr_b={self.tcr_b!r}")
+        if self.tcr_beta and not self.tcr_b:
+            object.__setattr__(self, "tcr_b", self.tcr_beta)
+        elif self.tcr_b and not self.tcr_beta:
+            object.__setattr__(self, "tcr_beta", self.tcr_b)
 
 
 @dataclass(frozen=True)
@@ -172,6 +218,11 @@ class Answer:
     issues: tuple[str, ...] = ()
     checkpoint: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def log_variance(self) -> float | None:
+        """Plain-English alias for ``uncertainty_log_var``."""
+        return self.uncertainty_log_var
 
     def short(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -234,7 +285,7 @@ def _build_context(sample: Sample, meas: Measurement) -> Context:
 
 def _sample_question_to_observation(sample: Sample, q: Question) -> tuple[Observation, str]:
     """Translate ``(Sample, Question)`` into an internal V8/V9 ``Observation`` + readout target."""
-    ep = q.endpoint
+    ep = resolve_v9_endpoint(q.endpoint)
     meas = q.measurement
     ctx = _build_context(sample, meas)
     prov: dict[str, Any] = {}
@@ -595,14 +646,15 @@ class PrestoV9Unified:
         active_key: list[str] = []
 
         for idx, (sample, q) in enumerate(requests):
-            ep = q.endpoint
+            req_ep = q.endpoint
+            ep = resolve_v9_endpoint(req_ep)
             if ep not in V9_OUTPUT_UNITS:
-                raise ValueError(f"Unknown V9 endpoint: {ep!r}")
+                raise ValueError(f"Unknown V9 endpoint: {req_ep!r}")
             unit = V9_OUTPUT_UNITS[ep]
             if ep in _UNAVAILABLE_ENDPOINTS:
                 out[idx] = Answer(
                     observation_id=sample.observation_id,
-                    endpoint=ep,
+                    endpoint=req_ep,
                     value=None,
                     unit=unit,
                     status="unavailable",
@@ -620,7 +672,7 @@ class PrestoV9Unified:
             if missing:
                 out[idx] = Answer(
                     observation_id=sample.observation_id,
-                    endpoint=ep,
+                    endpoint=req_ep,
                     value=None,
                     unit=unit,
                     status="missing_context",
@@ -644,7 +696,8 @@ class PrestoV9Unified:
             reg_cpu = _extract_reg_info_cpu(fb.get("q0")) if need_reg else None
             for j, pos in enumerate(active_pos):
                 sample, q = requests[pos]
-                ep = q.endpoint
+                req_ep = q.endpoint
+                ep = resolve_v9_endpoint(req_ep)
                 meas = q.measurement
                 unit = V9_OUTPUT_UNITS[ep]
                 status = "ok"
@@ -666,7 +719,7 @@ class PrestoV9Unified:
                     if reg_d is None:
                         out[pos] = Answer(
                             observation_id=sample.observation_id,
-                            endpoint=ep,
+                            endpoint=req_ep,
                             value=None,
                             unit=unit,
                             status="unavailable",
@@ -677,7 +730,7 @@ class PrestoV9Unified:
                     else:
                         out[pos] = Answer(
                             observation_id=sample.observation_id,
-                            endpoint=ep,
+                            endpoint=req_ep,
                             value=float(reg_d["core_start"]),
                             unit=unit,
                             status=status,
@@ -709,7 +762,7 @@ class PrestoV9Unified:
                     used.append("run_calibration")
                 out[pos] = Answer(
                     observation_id=sample.observation_id,
-                    endpoint=ep,
+                    endpoint=req_ep,
                     value=raw_v,
                     unit=unit,
                     status=status,
@@ -754,5 +807,7 @@ __all__ = [
     "PrestoV9Unified",
     "Question",
     "Sample",
+    "V9_ENDPOINT_ALIASES",
     "V9_OUTPUT_UNITS",
+    "resolve_v9_endpoint",
 ]

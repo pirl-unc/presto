@@ -2381,6 +2381,31 @@ class V8Prediction:
     binding_register: dict[str, Any] | None = None
     diagnostics: dict[str, Any] = field(default_factory=dict)
 
+    @property
+    def binding(self) -> dict[str, Any] | None:
+        """Plain-English alias for ``q0_biophysics``."""
+        return self.q0_biophysics
+
+    @property
+    def processing(self) -> dict[str, Any] | None:
+        """Plain-English alias for ``q1_processing``."""
+        return self.q1_processing
+
+    @property
+    def presentation(self) -> dict[str, Any] | None:
+        """Plain-English alias for ``q3_presentation``."""
+        return self.q3_presentation
+
+    @property
+    def mass_spec(self) -> dict[str, Any] | None:
+        """Plain-English alias for ``q4_ms``."""
+        return self.q4_ms
+
+    @property
+    def recognition(self) -> dict[str, Any] | None:
+        """Plain-English alias for ``q5_recognition``."""
+        return self.q5_recognition
+
 
 VALID_TEACHER_NAMES: tuple[str, ...] = (
     "netmhcpan_4_2",
@@ -6119,7 +6144,32 @@ class PrestoV8(nn.Module):
             "rim_pad_u": rim_pad_u,
             "z_pres_c": z_pres_c,
             "row_cr_vecs": row_cr_vecs,
+            # Plain-English stage/latent aliases (zero copy; same tensors as legacy keys)
+            "binding": q0_out,
+            "processing_score": q1_mu,
+            "presentation_score": row_pres_mu,
+            "wildtype_loading_residual": c_delta_wt_out,
+            "ms_elution_score": row_obs_mu,
+            "mhc_latent": z_mhc_u,
+            "mhc_recognition_latent": z_mhc_q5_u,
+            "processing_latent": z_proc_ctx,
+            "ms_latent": z_ms,
         }
+
+    @property
+    def binding_head(self) -> nn.Module | None:
+        """Plain-English alias for the active peptide-MHC binding register head."""
+        return getattr(self, "q0_sliding_head", None)
+
+    @property
+    def tcr_kir_rim_encoder(self) -> Q5RimEncoder | None:
+        """Plain-English alias for the 13-slot MHC TCR/KIR helix-rim encoder."""
+        return self.q5_rim_encoder
+
+    @property
+    def ms_encoder(self) -> SequenceEncoder | None:
+        """Plain-English alias for the dedicated MHC-free mass-spec sequence encoder."""
+        return self.ms_backbone
 
     def _apply_boltzmann_kd(
         self,

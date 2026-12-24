@@ -955,7 +955,7 @@ def resolve_pan_grid_slots(
 
 
 @lru_cache(maxsize=24)
-def pan193_grid_specs(
+def mhc_groove_grid_specs(
     mode: str,
 ) -> tuple[tuple[tuple[str, str], ...], tuple[int, ...], tuple[Any, ...]]:
     """Return ``(slots, pan_indices, metadata_specs)`` for any mhcseqs 2.58/2.61/2.62+ grid mode.
@@ -1013,13 +1013,16 @@ def pan193_grid_specs(
     return resolve_pan_grid_slots(sel)
 
 
+pan193_grid_specs = mhc_groove_grid_specs
+
+
 @lru_cache(maxsize=16384)
-def align_groove_pan193_seqonly(
+def align_mhc_groove_seqonly(
     groove1: str, groove2: str
 ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
-    """Pure sequence-only alignment onto mhcseqs 2.58's 193-slot pan-class groove (auto class).
+    """Pure sequence-only alignment onto the canonical pan-class MHC groove frame (auto class).
 
-    Returns ``(aa_ids[193], q_half[193], q_idx[193], ins_counts[193])`` where:
+    Returns ``(aa_ids, q_half, q_idx, ins_counts)`` where:
       - ``aa_ids``: ``0..19`` canonical AAs, ``20`` structural gap ``'-'``, ``21`` missing ``'X'``
       - ``q_half``: ``0`` (gap/missing), ``1`` (residue from ``groove1``), ``2`` (from ``groove2``)
       - ``q_idx``: 0-based index into ``groove1`` or ``groove2`` (``-1`` when gap/missing)
@@ -1073,6 +1076,9 @@ def align_groove_pan193_seqonly(
     return tuple(aa_list), tuple(qh_list), tuple(qi_list), (0,) * n_tot
 
 
+align_groove_pan193_seqonly = align_mhc_groove_seqonly
+
+
 def init_imgt_core_groove_contact_logits(
     n_core_slots: int,
     mode: str,
@@ -1081,7 +1087,9 @@ def init_imgt_core_groove_contact_logits(
     grid_slots: tuple[tuple[str, str], ...] | None = None,
 ) -> torch.Tensor:
     """Tag-informed 3D contact prior ``(M, n_grid)`` for native mhcseqs 2.58/2.61/2.62+ grids."""
-    slots, _, specs = resolve_pan_grid_slots(grid_slots) if grid_slots else pan193_grid_specs(mode)
+    slots, _, specs = (
+        resolve_pan_grid_slots(grid_slots) if grid_slots else mhc_groove_grid_specs(mode)
+    )
     m = max(1, int(n_core_slots))
     g = len(slots)
     u = torch.linspace(0.0, 1.0, m, dtype=torch.float32).unsqueeze(1)  # (M, 1)
