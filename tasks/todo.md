@@ -1,3 +1,14 @@
+# 2026-12-23 Plain-English V9 Naming Hygiene & Pure-Track Register/Lean-Encoder Screen (`P1`–`P4`)
+
+Spec: [2026-12-23_v9-clean-naming-and-pure-register-screen.md](../experiments/agents/claude/plans/2026-12-23_v9-clean-naming-and-pure-register-screen.md)
+
+- [x] **Step 1 — Plain-English Naming Hygiene (`models/imgt_groove.py`, `inference/v9_unified.py`, `training/sota_scoreboard.py`, `models/presto_v8.py`):** Committed `2e7d5912` (zero math change, 100% backward compatible): `mhc_groove_grid_specs`/`align_mhc_groove_seqonly`, `Sample` (`n_flank`/`c_flank`/`tcr_alpha`/`tcr_beta`), `Answer.log_variance`, `V9_ENDPOINT_ALIASES` (`cleavage`/`transport`/`ms_elution`/`tcr_response`), `Half-Life (I)` + `mean_6_pct_sota`/`min_6_pct_sota`, and readable `PrestoV8`/`V8Prediction` stage & output aliases.
+- [x] **Step 2 — Implement Pure-Track Upgrades (`models/presto_v8.py`, `training/train_v8.py`, `scripts/runplz_presto_v6.py`):** Committed `ded5a595`: `boltzmann_em_energy` (exact EM expected pocket energy `Σ sg(w_r) * e_pocket_r` + uncapped `open_n = sigmoid(-kappa_n_raw)` fixing both Class I `open_p`/`beta_p` hijack & Class II `-(1/β)H(w)` bias), `binder_reg_entropy_start_frac`, and `use_lean_aligned_encoder` (compact 2-layer peptide/TCR Transformer + $O(L)$ `ProteinPoolCNN`, `-1,968,864` params at `M_5.3M`).
+- [x] **Step 3 — Unit Tests, Parity, Lint, Type Check & Clean Commits (`tests/test_v9_clean_naming_and_pure_fixes.py`):** Verified naming parity, uncapped openness (`<0.08` Class I vs `>0.90` Class II), exact `0.0` `beta_p` gradient leak & exact `0.0` flat-decoy entropy shift, EM pocket gradients, `-1.97M` lean-encoder savings, all 5 aux losses + `CompositeMuonAdamW` + `<1e-5` `forward_batch`/`predict_panel` parity & checkpoint round-trip (`36/36` pytest, `ruff check`/`format --check`, `ty check --error-on-warning` clean).
+- [ ] **Step 4 — Launch Strict 1-Factor Pure Screen (`P1`–`P4`) on Modal `H100!`:** Register `2026-12-23_2000_antigravity_v9-pure-em-register-and-lean-encoder`, launch `P1`–`P4` detached on `H100!`, verify live Step-25 telemetry, and set automated harvest monitor.
+
+---
+
 # 2026-12-23 Canonical `mhcseqs` Tier Nomenclature, `binding_groove` (87aa) & Partitioned `Q5` 13-Slot TCR/KIR Rim (`R6`, `R7`)
 
 - [x] **Step 1 — Align `mhcseqs` Nomenclature & Implement `Q5RimEncoder` (`models/imgt_groove.py`, `models/presto_v8.py`, `training/train_v8.py`, `scripts/runplz_presto_v6.py`):** Promoted canonical `mhcseqs` tier names (`pocket` 46, `groove_core` 72, `binding_groove` 87, `groove_surface` 100, `groove` 201) with full backward-compatible legacy aliases, added `tcr_kir_rim_grid_specs()` (`groove_surface \ binding_groove`, 13 slots), and implemented zero-init causal `Q5RimEncoder` routing the 13 α1/α2/β1 TCR/KIR rim slots strictly into Stage-5 recognition (`dock_unique`, `NK/KIR`, `T-cell`, `TCR`, `tcr_infonce`, `predict_panel`) with zero Q0 contamination.
