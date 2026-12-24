@@ -2,9 +2,11 @@
   "experiment_id": "2026-12-24_0815_antigravity_v9-wave-c-clean-pure-synthesis",
   "tracking_issue": "https://github.com/pirl-unc/presto/issues/223",
   "agent": "antigravity",
+  "git_commit": "ccdb073e",
   "hardware": {
     "provider": "modal",
     "requested_gpu": "H100!",
+    "observed_gpu": "NVIDIA H100 80GB HBM3 (79.19 GB)",
     "env": {
       "MODAL_IMAGE_BUILDER_VERSION": "2025.06",
       "PRESTO_MODAL_GPU": "H100!",
@@ -21,28 +23,33 @@
   "arms": {
     "C1": {
       "run_name": "C1_clean_anchor_3k_s42",
-      "modal_app_id": null,
-      "volume_dir": null
+      "modal_app_id": "ap-7EdqqpfAHOAFrgoQ2EZRcD",
+      "call_id": "fc-01MAM5NHFC8Z4GKPZ2PHF2K5R7",
+      "volume_dir": "/runplz/8910afe669f148fb952b55f03bce5457/C1_clean_anchor_3k_s42__M_5.3M__s42__b0ae78b0"
     },
     "C2": {
       "run_name": "C2_ic50ii_open_bilinear_3k_s42",
-      "modal_app_id": null,
-      "volume_dir": null
+      "modal_app_id": "ap-djK05TJzvH3Y3ldaaYIzE0",
+      "call_id": "fc-01MAM5VN3P48S1YSPGD0PNDXR0",
+      "volume_dir": "/runplz/6fcbd7a831604959b66786e0607edb97/C2_ic50ii_open_bilinear_3k_s42__M_5.3M__s42__21db4dce"
     },
     "C3": {
       "run_name": "C3_gentle_lr_tcell_3k_s42",
-      "modal_app_id": null,
-      "volume_dir": null
+      "modal_app_id": "ap-7uOCmZUpda6s5J7rm2K6N8",
+      "call_id": "fc-01MAM61GTCHFK9G6Y0E64M93HM",
+      "volume_dir": "/runplz/64263c6f6e7a42f5a1e04695732c1613/C3_gentle_lr_tcell_3k_s42__M_5.3M__s42__b62ae14b"
     },
     "C4": {
       "run_name": "C4_enzyme_contrast_3k_s42",
-      "modal_app_id": null,
-      "volume_dir": null
+      "modal_app_id": "ap-L3WUbtT1bcI0Q16qXMHEbC",
+      "call_id": "fc-01MAM67CGHPEVPDKFCD8R9FQWQ",
+      "volume_dir": "/runplz/a35a71041d2c4a74bcb7820b687947cc/C4_enzyme_contrast_3k_s42__M_5.3M__s42__47d4c192"
     },
     "C5": {
       "run_name": "C5_streamlined_surface_3k_s42",
-      "modal_app_id": null,
-      "volume_dir": null
+      "modal_app_id": "ap-zVDTufs2G38OHGDw1NmmSY",
+      "call_id": "fc-01MAM6DV6K5CVPBVQ2HX3E8R32",
+      "volume_dir": "/runplz/f119238b650441a88e7bcf5d0a67012b/C5_streamlined_surface_3k_s42__M_5.3M__s42__a78521e6"
     }
   }
 }
