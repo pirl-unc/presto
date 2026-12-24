@@ -1,5 +1,11 @@
 # Lessons
 
+## 2026-12-24
+
+- **Never remove contextual MHC groove encoding (`use_lean_aligned_encoder=True`, `P4` vs `P3`):** Replacing the 4-layer contextual MHC groove encoder with `ProteinPoolCNN`-only summaries (`isolated single-residue IMGT AA embeddings`) significantly hurt `IC50 II` (`Δρ = -0.0306 [-0.0554, -0.0067]`, `p = 0.016`), crashed zero-shot avian Chicken Class II (`0.927 → 0.844`, `-8.3 pp`), dropped `CD8+ Multimer` `-11.9 pp` (`0.611 → 0.492`), and dropped `Half-Life (I)` `-10.6 pp`. Retain full contextual MHC groove encoding for zero-shot vertebrate generalization and conformational stability.
+- **Gate binder register-entropy sharpening strictly to open grooves (`open_prob >= 0.5`, `P2` vs `P1`):** Applying pinned binder entropy to both classes jumped Class II `1:99` `+9.6 pp` (`75.0% → 84.6%`) and `VAL reg` to `87.7%`, but significantly taxed Class I `IC50` (`Δρ = -0.0465 [-0.0780, -0.0179]`, `p < 0.0005`) by penalizing 10–14-mer Class I bulge registers.
+- **Keep `e_geom.detach()` inside `-(1/sg(β)) logsumexp(-sg(β) * (e_pocket - 0.25 * sg(e_geom)))` (`P1`–`P4` vs `R5`):** Completely omitting `e_geom` in `boltzmann_em_energy` cured `open_p` (`0.0000` Class I vs `1.0000` Class II) but let Class I bulge stiffness (`gamma_long`) decay to `0.000`; detached-geometry `logsumexp` preserves exact `0.0` `kappa`/`beta` gradient leak alongside true thermodynamic minimum + Class I bulge steric energy.
+
 ## 2026-12-23
 
 - **Never write `for i in range(N): out[i] = x_i` on `requires_grad` tensors, and never replicate MHC groove `K`/`V` across sliding peptide candidates (`H100!` `torch.profiler` lesson):** Writing `p_bank[p_i, :L] = enc_states[pep]` across `9,247` polyallelic pairs + chunked slice assignments created **`9,841` chained `CopySlices` autograd nodes (`2.614 s` CUDA `Memcpy DtoD`, `76.5%` of GPU time!)**, while copying `g_grid` `(n_c=95,300, 87, 256)` into `xattn` caused **79.2 GB OOM** on H100! Replacing slice assignments with `torch.cat` / bucket-grouped `index_select` and grouping candidates by unique allele for shared-KV `F.scaled_dot_product_attention` + `bmm` cut `CopySlices` to `0`, dropped peak VRAM `>79.2 GB → 42.0 GB`, and sped up polyallelic forward+backward **`4.5×–5×` (`551 ms` fwd + `724 ms` bwd)**.

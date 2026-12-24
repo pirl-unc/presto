@@ -1,3 +1,14 @@
+# 2026-12-24 Tier-2 `Detailed` (`4 × 3,000` Steps, Modal `H100!`): Pure Synthesis, Class II IC50 Gradient-Flow & Open-Groove Physics (`T1`–`T4`)
+
+Spec: [2026-12-24_v9-tier2-3k-pure-ic50ii-and-open-physics.md](../experiments/agents/claude/plans/2026-12-24_v9-tier2-3k-pure-ic50ii-and-open-physics.md)
+
+- [x] **Step 1 — Close Out `P1`–`P4` Fast Screen:** Harvested all 4 Modal `H100!` arms (zero stray apps, cron cancelled), ran PDB + unseen VAL register accuracy, dumped `0.51 MB` per-example `val_predictions.npz` archives, ran 4,000-resample paired bootstraps (`P3 - P1` `IC50 II p=0.0045`, `P3 - R7` `p=0.0005`, `P4 - P3` `p=0.016`, `P2 - P1` `IC50 I p<0.0005`), updated `README.md`, `experiments/experiment_log.md`, and `tasks/lessons.md`.
+- [ ] **Step 2 — Implement Tier-2 Upgrades (`models/presto_v8.py`, `data/arrow_pool.py`, `training/train_v8.py`, `scripts/runplz_presto_v6.py`):** Add `boltzmann_detached_geom`, open-groove-only `binder_reg_entropy_open_only`, `split_affinity_by_class` + `tobit_beta_nll`, zero-RAM `ArrowQuantAlleleDiffSampler` + `SqrtStratifiedSampler.sample_blocks`, openness-gated `direct_pocket_bilinear` (`rank=32` + direct PFR energy), and openness-gated `half_life_fluor`.
+- [ ] **Step 3 — Unit Tests, Parity, Lint & Type Check:** Add comprehensive unit tests, verify `pytest`, `ruff check`, `ruff format --check`, and `ty check --error-on-warning` clean, commit cleanly.
+- [ ] **Step 4 — Register & Launch `4 × 3,000`-Step Tier-2 Ladder (`T1`–`T4`) on Modal `H100!`:** Launch all 4 arms on our `4.5×–5×` faster engine (`192d541f`), verify live Step-25 `s/step` & VRAM, and set harvest monitor.
+
+---
+
 # 2026-12-23 Plain-English V9 Naming Hygiene & Pure-Track Register/Lean-Encoder Screen (`P1`–`P4`)
 
 Spec: [2026-12-23_v9-clean-naming-and-pure-register-screen.md](../experiments/agents/claude/plans/2026-12-23_v9-clean-naming-and-pure-register-screen.md)
@@ -5,7 +16,7 @@ Spec: [2026-12-23_v9-clean-naming-and-pure-register-screen.md](../experiments/ag
 - [x] **Step 1 — Plain-English Naming Hygiene (`models/imgt_groove.py`, `inference/v9_unified.py`, `training/sota_scoreboard.py`, `models/presto_v8.py`):** Committed `2e7d5912` (zero math change, 100% backward compatible): `mhc_groove_grid_specs`/`align_mhc_groove_seqonly`, `Sample` (`n_flank`/`c_flank`/`tcr_alpha`/`tcr_beta`), `Answer.log_variance`, `V9_ENDPOINT_ALIASES` (`cleavage`/`transport`/`ms_elution`/`tcr_response`), `Half-Life (I)` + `mean_6_pct_sota`/`min_6_pct_sota`, and readable `PrestoV8`/`V8Prediction` stage & output aliases.
 - [x] **Step 2 — Implement Pure-Track Upgrades (`models/presto_v8.py`, `training/train_v8.py`, `scripts/runplz_presto_v6.py`):** Committed `ded5a595`: `boltzmann_em_energy` (exact EM expected pocket energy `Σ sg(w_r) * e_pocket_r` + uncapped `open_n = sigmoid(-kappa_n_raw)` fixing both Class I `open_p`/`beta_p` hijack & Class II `-(1/β)H(w)` bias), `binder_reg_entropy_start_frac`, and `use_lean_aligned_encoder` (compact 2-layer peptide/TCR Transformer + $O(L)$ `ProteinPoolCNN`, `-1,968,864` params at `M_5.3M`).
 - [x] **Step 3 — Unit Tests, Parity, Lint, Type Check & Clean Commits (`tests/test_v9_clean_naming_and_pure_fixes.py`):** Verified naming parity, uncapped openness (`<0.08` Class I vs `>0.90` Class II), exact `0.0` `beta_p` gradient leak & exact `0.0` flat-decoy entropy shift, EM pocket gradients, `-1.97M` lean-encoder savings, all 5 aux losses + `CompositeMuonAdamW` + `<1e-5` `forward_batch`/`predict_panel` parity & checkpoint round-trip (`36/36` pytest, `ruff check`/`format --check`, `ty check --error-on-warning` clean).
-- [x] **Step 4 — Launch Strict 1-Factor Pure Screen (`P1`–`P4`) on Modal `H100!`:** Registered `2026-12-23_2000_antigravity_v9-pure-em-register-and-lean-encoder`, launched `P1` (`ap-GudqYO6lusEyNLPh0hlh5h`), `P2` (`ap-8aLiQS19naroFT5oaounZn`), `P3` (`ap-NonApplZAbP0E9ych6LPQy`), and `P4` (`ap-CsArjHHYqv9YY5CYTdV8Cx`) detached on `NVIDIA H100 80GB HBM3 (79.19 GB)`, verified live Step-25 telemetry, and scheduled automated hourly harvest monitor.
+- [x] **Step 4 — Launch & Close Out Strict 1-Factor Pure Screen (`P1`–`P4`) on Modal `H100!`:** All 4 arms completed Step `1,500`, harvested + per-example `.npz` + 4,000-resample paired bootstraps + PDB/VAL register accuracy closed out into `experiments/2026-12-23_2000_antigravity_v9-pure-em-register-and-lean-encoder/README.md` and `experiments/experiment_log.md`.
 
 ---
 
