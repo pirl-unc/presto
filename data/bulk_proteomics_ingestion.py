@@ -205,15 +205,18 @@ def build_bulk_proteomics_4enzyme_shard(
         if pid and seq
     }
 
-    pm = pq.read_table(bdir / "peptide_mappings.parquet", columns=["protein_id", "gene_name"])
+    pm_df = (
+        pq.read_table(bdir / "peptide_mappings.parquet", columns=["protein_id", "gene_name"])
+        .to_pandas()
+        .dropna()
+        .drop_duplicates()
+    )
     gene_to_pids: dict[str, list[str]] = defaultdict(list)
-    seen_gp: set[tuple[str, str]] = set()
-    for g, pid in zip(pm["gene_name"].to_pylist(), pm["protein_id"].to_pylist(), strict=True):
-        if g and pid and str(pid) in pid_to_seq:
-            key = (str(g), str(pid))
-            if key not in seen_gp:
-                seen_gp.add(key)
-                gene_to_pids[str(g)].append(str(pid))
+    for g, pid in zip(pm_df["gene_name"].tolist(), pm_df["protein_id"].tolist(), strict=True):
+        pid_s = str(pid)
+        if g and pid_s in pid_to_seq:
+            gene_to_pids[str(g)].append(pid_s)
+    del pm_df
 
     # 2. Read peptide-level bulk_proteomics.parquet
     bp = pq.read_table(
@@ -312,19 +315,25 @@ def build_bulk_proteomics_4enzyme_shard(
             seq = pid_to_seq[matched_pid]
             nf, cf, is_n, is_c = _flanks(seq, matched_pos, matched_pos + len(pep))
 
-            # Build same-protein undetected in-silico digest negatives
+            # Build & filter same-protein undetected digest negatives ONCE per protein (O(1) pop!)
             if matched_pid not in digest_cache:
-                digest_cache[matched_pid] = in_silico_digest(
-                    seq, enz, min_len=min_len, max_len=max_len, max_missed=1
-                )
-            neg_pool = [
-                (st, en, np_seq)
-                for st, en, np_seq in digest_cache[matched_pid]
-                if il_key(np_seq) not in det_il
-                and not is_protected_fn(np_seq)
-                and np_seq not in used_neg_peps
-            ]
-            if len(neg_pool) < int(neg_per_pos):
+                raw_dig = in_silico_digest(seq, enz, min_len=min_len, max_len=max_len, max_missed=1)
+                filt_negs = [
+                    (st, en, np_seq)
+                    for st, en, np_seq in raw_dig
+                    if il_key(np_seq) not in det_il and not is_protected_fn(np_seq)
+                ]
+                rng.shuffle(filt_negs)
+                digest_cache[matched_pid] = filt_negs
+            neg_stack = digest_cache[matched_pid]
+            chosen_negs: list[tuple[int, int, str]] = []
+            seen_local: set[str] = set()
+            while neg_stack and len(chosen_negs) < int(neg_per_pos):
+                cand = neg_stack.pop()
+                if cand[2] not in used_neg_peps and cand[2] not in seen_local:
+                    seen_local.add(cand[2])
+                    chosen_negs.append(cand)
+            if len(chosen_negs) < int(neg_per_pos):
                 continue
 
             # Emit positive + matched same-protein negative(s)
@@ -366,7 +375,6 @@ def build_bulk_proteomics_4enzyme_shard(
                     },
                 )
             )
-            chosen_negs = rng.sample(neg_pool, int(neg_per_pos))
             for st_n, en_n, np_seq in chosen_negs:
                 used_neg_peps.add(np_seq)
                 n_neg += 1

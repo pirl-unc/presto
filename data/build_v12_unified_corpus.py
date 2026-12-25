@@ -253,6 +253,7 @@ def build_unified_v12_corpus(
     split_v2_dir: Path,
     repo_root: Path,
     reuse_ms_from: Path | None = None,
+    reuse_binding_from: Path | None = None,
     reuse_tcell_from: Path | None = None,
     reuse_wave11_from: Path | None = None,
     enrich_v14_binding: bool = False,
@@ -338,15 +339,47 @@ def build_unified_v12_corpus(
         del sample_cache, line_apm_expr
         gc.collect()
 
-    # 3. Binding & stability shards (Kim 2014 + Mamu aliases + verified mutant MHCs + v12/v14 QC)
-    bd_res = _build_binding_and_other_shards(
-        bundle_dir=bundle_dir,
-        out_dir=out_dir,
-        protected=protected,
-        resolver=resolver,
-        v12_corpus_dir=v12_corpus_dir,
-        enrich_v14_binding=enrich_v14_binding,
-    )
+    # 3. Binding & stability shards (or verified hardlink reuse from identical bundle/embargo)
+    if (
+        reuse_binding_from is not None
+        and (reuse_binding_from / "binding_and_stability_cls1.parquet").is_file()
+        and (reuse_binding_from / "binding_and_stability_cls2.parquet").is_file()
+    ):
+        print(
+            f"[v12-unified] Reusing verified binding/stability shards from {reuse_binding_from}",
+            flush=True,
+        )
+        bd_shards: dict[str, Any] = {}
+        for fn in ("binding_and_stability_cls1.parquet", "binding_and_stability_cls2.parquet"):
+            sp = reuse_binding_from / fn
+            dp = out_dir / fn
+            if extra_idx is not None:
+                cls_b = "II" if "cls2" in fn else "I"
+                _stream_filter_parquet_by_protected(sp, dp, extra_idx=extra_idx, mhc_class=cls_b)
+            else:
+                _link_or_copy(sp, dp)
+            pf = pq.ParquetFile(dp)
+            bd_shards[fn.removesuffix(".parquet")] = {
+                "path": str(dp.resolve()),
+                "rows": int(pf.metadata.num_rows),
+                "sha256": file_sha256(dp),
+            }
+        ca_src = reuse_binding_from / "censoring_audit.json"
+        if ca_src.is_file():
+            _link_or_copy(ca_src, out_dir / "censoring_audit.json")
+        bd_res: dict[str, Any] = {
+            "status": f"reused_from:{reuse_binding_from}",
+            "shards": bd_shards,
+        }
+    else:
+        bd_res = _build_binding_and_other_shards(
+            bundle_dir=bundle_dir,
+            out_dir=out_dir,
+            protected=protected,
+            resolver=resolver,
+            v12_corpus_dir=v12_corpus_dir,
+            enrich_v14_binding=enrich_v14_binding,
+        )
 
     # 4. T-cell & TCR shards (with mapped flanks; filter extra embargo if reusing)
     if (
@@ -663,6 +696,7 @@ def main(argv: list[str] | None = None) -> None:
         default=Path("artifacts/2026-12-03_clean-disjoint-split-v2"),
     )
     ap.add_argument("--reuse-ms-from", type=Path, default=None)
+    ap.add_argument("--reuse-binding-from", type=Path, default=None)
     ap.add_argument("--reuse-tcell-from", type=Path, default=None)
     ap.add_argument("--reuse-wave11-from", type=Path, default=None)
     ap.add_argument(
@@ -711,6 +745,7 @@ def main(argv: list[str] | None = None) -> None:
         split_v2_dir=args.split_v2_dir,
         repo_root=repo_root,
         reuse_ms_from=args.reuse_ms_from,
+        reuse_binding_from=args.reuse_binding_from,
         reuse_tcell_from=args.reuse_tcell_from,
         reuse_wave11_from=args.reuse_wave11_from,
         enrich_v14_binding=bool(args.enrich_v14_binding),
