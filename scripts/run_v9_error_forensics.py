@@ -67,12 +67,14 @@ def load_v8_checkpoint(ckpt_path: Path, *, use_ema: bool = True) -> tuple[Presto
     model.load_state_dict(ckpt["model_state_dict"], strict=True)
     used_ema = False
     if use_ema and ckpt.get("ema_state_dict") is not None:
-        shadow = ckpt["ema_state_dict"].get("shadow") or {}
+        ema_sd = ckpt["ema_state_dict"]
+        shadow = (
+            ema_sd.get("shadow")
+            if isinstance(ema_sd, dict) and isinstance(ema_sd.get("shadow"), dict)
+            else (ema_sd if isinstance(ema_sd, dict) else {})
+        )
         if shadow:
-            with torch.no_grad():
-                for name, param in model.named_parameters():
-                    if name in shadow:
-                        param.copy_(shadow[name].to(device=param.device, dtype=param.dtype))
+            model.load_state_dict(shadow, strict=False)
             used_ema = True
     meta = {
         "step": int(ckpt.get("step", -1)),
