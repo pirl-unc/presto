@@ -16,16 +16,18 @@ the calibrated affinity head without shifting absolute `log10(nM)` intercepts.
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 import random
 import threading
-from typing import Any, Sequence
+from typing import Any
 
 import torch
 from torch.nn import functional as F
 
 from ..data.modular import MHCInput, Observation
+from ..data.ms_equivalence import il_key
 
 _AA20 = frozenset("ACDEFGHIKLMNPQRSTVWY")
 
@@ -70,17 +72,56 @@ class AlleleSwapGroup:
 
 
 class AlleleSwapPool:
-    """Bounded per-class ring buffer of monoallelic MS elution training positives."""
+    """Allele-balanced per-class reservoir of monoallelic MS elution training positives (#229).
 
-    def __init__(self, max_buffer_per_class: int = 512):
+    Prevents two failure modes of a naive flat ring buffer:
+      1. **Full-corpus false-negative exclusion:** Checks candidate swap negatives against
+         the full-corpus ``positive_elution_pairs`` index ``(il_key(pep), cls, g1, g2)``
+         (not merely the recent buffer window), eliminating false-negative contrasts on
+         promiscuous Class II ligands.
+      2. **Per-allele balanced reservoir:** Caps each allele at ``max_per_allele`` and
+         evicts from the most over-represented allele when hitting ``max_buffer_per_class``,
+         so high-volume human mega-alleles cannot flush rare DP/DQ/non-human alleles.
+    """
+
+    def __init__(
+        self,
+        max_buffer_per_class: int = 512,
+        *,
+        max_per_allele: int = 32,
+        positive_elution_pairs: Iterable[tuple[str, str, str, str]] | None = None,
+    ):
         if max_buffer_per_class < 8:
             raise ValueError("max_buffer_per_class must be >= 8")
         self.max_buffer_per_class = int(max_buffer_per_class)
-        self._buffers: dict[str, deque[tuple[str, MHCInput, tuple[str, str, str]]]] = {
-            "I": deque(maxlen=self.max_buffer_per_class),
-            "II": deque(maxlen=self.max_buffer_per_class),
-        }
+        self.max_per_allele = max(2, int(max_per_allele))
+        self._positive_elution_pairs: frozenset[tuple[str, str, str, str]] = (
+            frozenset(positive_elution_pairs) if positive_elution_pairs is not None else frozenset()
+        )
+        self._by_allele: dict[
+            str, dict[tuple[str, str, str], deque[tuple[str, MHCInput, tuple[str, str, str]]]]
+        ] = {"I": {}, "II": {}}
+        self._counts: dict[str, int] = {"I": 0, "II": 0}
         self._lock = threading.Lock()
+
+    def _evict_one(self, mhc_class: str) -> None:
+        alleles = self._by_allele[mhc_class]
+        if not alleles:
+            return
+        # Evict oldest item from the largest allele bucket so rare alleles stay retained!
+        biggest_key = max(alleles, key=lambda k: len(alleles[k]))
+        dq = alleles[biggest_key]
+        if dq:
+            dq.popleft()
+            self._counts[mhc_class] = max(0, self._counts[mhc_class] - 1)
+            if not dq:
+                del alleles[biggest_key]
+
+    def _snapshot(self, mhc_class: str) -> list[tuple[str, MHCInput, tuple[str, str, str]]]:
+        out: list[tuple[str, MHCInput, tuple[str, str, str]]] = []
+        for dq in self._by_allele[mhc_class].values():
+            out.extend(dq)
+        return out
 
     def observe_batch(
         self, rows: Sequence[Observation]
@@ -105,7 +146,17 @@ class AlleleSwapPool:
                 continue
             gkey = _groove_key(mhc, mhc_class)
             entry = (pep, mhc, gkey)
-            self._buffers[mhc_class].append(entry)
+            alleles = self._by_allele[mhc_class]
+            dq = alleles.get(gkey)
+            if dq is None:
+                dq = deque(maxlen=self.max_per_allele)
+                alleles[gkey] = dq
+            was_full = len(dq) >= self.max_per_allele
+            dq.append(entry)
+            if not was_full:
+                self._counts[mhc_class] += 1
+                while self._counts[mhc_class] > self.max_buffer_per_class:
+                    self._evict_one(mhc_class)
             batch_anchors.append((mhc_class, pep, mhc, gkey))
         return batch_anchors
 
@@ -123,7 +174,7 @@ class AlleleSwapPool:
         """Update buffer from batch rows and draw length- & dissimilarity-matched contrasts."""
         with self._lock:
             batch_anchors = self.observe_batch(rows)
-            bufs_snap = {"I": list(self._buffers["I"]), "II": list(self._buffers["II"])}
+            bufs_snap = {"I": self._snapshot("I"), "II": self._snapshot("II")}
         by_cls_anchors: dict[str, list[tuple[str, MHCInput, tuple[str, str, str]]]] = {
             "I": [],
             "II": [],
@@ -173,6 +224,12 @@ class AlleleSwapPool:
                 tier_any: set[str] = set()
                 for b_pep, _, b_gkey in buf:
                     if b_gkey == gkey_i or b_pep == pep_i or b_pep in forbidden:
+                        continue
+                    if (
+                        self._positive_elution_pairs
+                        and (il_key(b_pep), gkey_i[0], gkey_i[1], gkey_i[2])
+                        in self._positive_elution_pairs
+                    ):
                         continue
                     dl = abs(len(b_pep) - lp_i)
                     if mhc_class == "II":

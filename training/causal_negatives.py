@@ -25,6 +25,7 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass
 import math
+import random
 import threading
 from typing import Iterable, Sequence
 
@@ -122,12 +123,24 @@ class CausalCrossEndpointNegativeGenerator:
         supported_endpoints: set[str] | frozenset[str] | None = None,
         step: int | None = None,
         total_steps: int | None = None,
+        rng: random.Random | None = None,
+        max_emitted_override: int | None = None,
     ) -> tuple[list[Observation], Counter[str]]:
-        """Append causally justified virtual negative observations for eligible batch rows."""
+        """Append causally justified virtual negative observations balanced across strata.
+
+        Partitions eligible rows into ``{class1_quant, class2_quant, unstable_hl, qual}``
+        and interleaves round-robin so Class I non-binders appearing early in ``real_rows``
+        never exhaust ``max_emitted_per_step`` before Class II or unstable half-life rows.
+        """
         cfg = self.config
         emitted: list[Observation] = []
         step_counts: Counter[str] = Counter()
         sched_scale = self.weight_scale(step=step, total_steps=total_steps)
+        eff_cap = (
+            int(max_emitted_override)
+            if max_emitted_override is not None
+            else int(cfg.max_emitted_per_step)
+        )
         if sched_scale <= 0.0:
             return list(real_rows), step_counts
 
@@ -137,14 +150,20 @@ class CausalCrossEndpointNegativeGenerator:
         allow_tc = cfg.emit_tcell and (
             supported_endpoints is None or "tcell_response" in supported_endpoints
         )
-        if not (allow_elut or allow_tc) or cfg.max_emitted_per_step <= 0:
+        if not (allow_elut or allow_tc) or eff_cap <= 0:
             return list(real_rows), step_counts
 
-        seen_batch: set[tuple[str, tuple[str, str, str, str]]] = set()
+        # Collect eligible candidates into balanced strata first so ordering in real_rows
+        # never starves Class II non-binders or unstable half-life rows (#229).
+        strata: dict[str, list[tuple[Observation, MHCInput, str, str, float, float]]] = {
+            "class1_quant": [],
+            "class2_quant": [],
+            "unstable_hl": [],
+            "class1_qual": [],
+            "class2_qual": [],
+        }
 
         for row in real_rows:
-            if len(emitted) >= cfg.max_emitted_per_step:
-                break
             if row.split != "train" or row.value is None or len(row.mhc) != 1:
                 continue
             if (row.provenance or {}).get("synthetic"):
@@ -158,6 +177,7 @@ class CausalCrossEndpointNegativeGenerator:
             qual = str(row.qualifier or "=")
 
             rule_tag: str | None = None
+            stratum_k: str | None = None
             w_elut = 0.0
             w_tc = 0.0
 
@@ -168,6 +188,7 @@ class CausalCrossEndpointNegativeGenerator:
                 and val >= cfg.quant_min_nm
             ):
                 rule_tag = "c1a_quant_nonbinder"
+                stratum_k = "class1_quant" if cls_k == "I" else "class2_quant"
                 w_elut = cfg.quant_elution_weight
                 w_tc = cfg.quant_tcell_weight
             elif (
@@ -177,6 +198,7 @@ class CausalCrossEndpointNegativeGenerator:
                 and val < 0.5
             ):
                 rule_tag = "c1b_qual_nonbinder"
+                stratum_k = "class1_qual" if cls_k == "I" else "class2_qual"
                 is_ht_c2 = cls_k == "II" and (
                     "ht_multiplex" in str(row.source or "").lower()
                     or "ht_multiplex" in str((row.provenance or {}).get("sub_cohort", "")).lower()
@@ -191,11 +213,36 @@ class CausalCrossEndpointNegativeGenerator:
                 and 0.0 < val <= cfg.unstable_max_min
             ):
                 rule_tag = "c2_unstable_hl"
+                stratum_k = "unstable_hl"
                 w_elut = cfg.unstable_elution_weight
                 w_tc = cfg.unstable_tcell_weight
 
-            if rule_tag is None:
+            if rule_tag is None or stratum_k is None:
                 continue
+            strata[stratum_k].append((row, mhc, cls_k, rule_tag, w_elut, w_tc))
+
+        active_lists = [lst for lst in strata.values() if lst]
+        if not active_lists:
+            return list(real_rows), step_counts
+
+        if rng is not None:
+            for lst in active_lists:
+                rng.shuffle(lst)
+            rng.shuffle(active_lists)
+
+        # Round-robin interleave across populated strata so every stratum gets fair coverage.
+        interleaved: list[tuple[Observation, MHCInput, str, str, float, float]] = []
+        max_len = max(len(lst) for lst in active_lists)
+        for pos in range(max_len):
+            for lst in active_lists:
+                if pos < len(lst):
+                    interleaved.append(lst[pos])
+
+        seen_batch: set[tuple[str, tuple[str, str, str, str]]] = set()
+
+        for row, mhc, row_cls, rule_tag, w_elut, w_tc in interleaved:
+            if len(emitted) >= eff_cap:
+                break
 
             pkey = _pair_key(row.peptide, mhc)
             pep_il = pkey[0]
@@ -203,7 +250,7 @@ class CausalCrossEndpointNegativeGenerator:
             if (
                 allow_elut
                 and w_elut > 0.0
-                and len(emitted) < cfg.max_emitted_per_step
+                and len(emitted) < eff_cap
                 and pep_il not in self.excluded_il_keys
                 and pkey not in self.positive_elution_pairs
                 and ("elution_observation", pkey) not in seen_batch
@@ -234,7 +281,7 @@ class CausalCrossEndpointNegativeGenerator:
             if (
                 allow_tc
                 and w_tc > 0.0
-                and len(emitted) < cfg.max_emitted_per_step
+                and len(emitted) < eff_cap
                 and pkey not in self.positive_tcell_pairs
                 and ("tcell_response", pkey) not in seen_batch
             ):
@@ -250,7 +297,7 @@ class CausalCrossEndpointNegativeGenerator:
                         unit="binary",
                         qualifier="=",
                         split="train",
-                        context=Context(coreceptor="CD8" if cls_k == "I" else "CD4"),
+                        context=Context(coreceptor="CD8" if row_cls == "I" else "CD4"),
                         tcell_track=self.default_tcell_track,
                         provenance={
                             "synthetic": True,
