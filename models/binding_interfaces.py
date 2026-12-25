@@ -808,48 +808,45 @@ def _build_reg_info_from_p1_probs(
     *,
     core_len_default: int = 9,
 ) -> dict[str, Any]:
-    """Emit ``reg_info`` compatible with PDB ``core_align``, nested-set KL, and register entropy."""
+    """Emit ``reg_info`` compatible with PDB ``core_align``, nested-set KL, and register entropy.
+
+    100% vectorized GPU tensor ops (zero per-pair Python loops, zero serial CUDA kernel launches).
+    """
     dev = p1_probs.device
-    cand_pair_ids: list[int] = []
-    cand_starts: list[int] = []
-    cand_lens: list[int] = []
-    cand_probs_l: list[torch.Tensor] = []
-    cand_log_probs_l: list[torch.Tensor] = []
-    ent_l: list[torch.Tensor] = []
-    norm_ent_l: list[torch.Tensor] = []
-    cnt_l: list[float] = []
+    max_l = int(p1_probs.size(1))
+    pep_lens_t = torch.tensor(pep_lens, dtype=torch.long, device=dev)
+    clen = pep_lens_t.clamp(max=int(core_len_default))
+    n_starts = (pep_lens_t - clen + 1).clamp(min=1, max=max(1, max_l))
+    pos = torch.arange(max_l, dtype=torch.long, device=dev).unsqueeze(0)
+    valid = pos < n_starts.unsqueeze(1)  # (P, max_L)
+    valid_f = valid.to(dtype=torch.float32)
 
-    for pi, lp in enumerate(pep_lens):
-        clen = min(core_len_default, lp)
-        n_starts = max(1, lp - clen + 1)
-        probs_raw = p1_probs[pi, :n_starts].float().clamp_min(1e-8)
-        probs = probs_raw / probs_raw.sum().clamp_min(1e-8)
-        log_probs = probs.clamp_min(1e-8).log()
-        for st in range(n_starts):
-            cand_pair_ids.append(pi)
-            cand_starts.append(st)
-            cand_lens.append(clen)
-        cand_probs_l.append(probs)
-        cand_log_probs_l.append(log_probs)
-        ent = -(probs * log_probs).sum()
-        ent_l.append(ent)
-        norm_ent_l.append(
-            ent / math.log(float(n_starts)) if n_starts > 1 else torch.zeros_like(ent)
-        )
-        cnt_l.append(float(n_starts))
+    probs_raw = p1_probs.float().clamp_min(1e-8) * valid_f
+    probs_2d = probs_raw / probs_raw.sum(dim=1, keepdim=True).clamp_min(1e-8)
+    log_p_2d = probs_2d.clamp_min(1e-8).log() * valid_f
 
-    cand_probs = torch.cat(cand_probs_l, dim=0)
-    cand_log_probs = torch.cat(cand_log_probs_l, dim=0)
+    reg_entropy = -(probs_2d * log_p_2d).sum(dim=1)
+    denom_h = torch.log(n_starts.to(dtype=torch.float32).clamp_min(2.0))
+    reg_norm_entropy = torch.where(
+        n_starts > 1, reg_entropy / denom_h, torch.zeros_like(reg_entropy)
+    )
+
+    nz = valid.nonzero(as_tuple=False)  # (N_cand, 2): [pair_idx, start_pos]
+    cand_pair_ids = nz[:, 0]
+    cand_starts = nz[:, 1]
+    cand_lens = clen.index_select(0, cand_pair_ids)
+    cand_probs = probs_2d[valid]
+    cand_log_probs = log_p_2d[valid]
     return {
-        "cand_pair_ids": torch.tensor(cand_pair_ids, dtype=torch.long, device=dev),
-        "cand_starts": torch.tensor(cand_starts, dtype=torch.long, device=dev),
-        "cand_lens": torch.tensor(cand_lens, dtype=torch.long, device=dev),
+        "cand_pair_ids": cand_pair_ids,
+        "cand_starts": cand_starts,
+        "cand_lens": cand_lens,
         "cand_energies": -cand_log_probs,
         "cand_log_probs": cand_log_probs,
         "cand_probs": cand_probs,
-        "reg_entropy": torch.stack(ent_l, dim=0),
-        "reg_norm_entropy": torch.stack(norm_ent_l, dim=0),
-        "cand_counts": torch.tensor(cnt_l, dtype=torch.float32, device=dev),
+        "reg_entropy": reg_entropy,
+        "reg_norm_entropy": reg_norm_entropy,
+        "cand_counts": n_starts.to(dtype=torch.float32),
     }
 
 

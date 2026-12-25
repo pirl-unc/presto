@@ -2160,16 +2160,20 @@ def run_presto_v6(
                 flush=True,
             )
     if bool(strict_shard_accounting):
-        acct_dir = (
-            local_root
-            if (local_root is not None and local_root.is_dir())
-            else (
-                mounted_vol / eff_corpus_vol_dir
-                if (mounted_vol / eff_corpus_vol_dir).is_dir()
-                else None
-            )
+        acct_candidates = [
+            local_root / eff_corpus_vol_dir if local_root is not None else None,
+            local_root,
+            mounted_vol / eff_corpus_vol_dir,
+        ]
+        acct_dir = next(
+            (
+                c
+                for c in acct_candidates
+                if c is not None and c.is_dir() and any(c.glob("*.parquet"))
+            ),
+            None,
         )
-        if acct_dir is not None and any(acct_dir.glob("*.parquet")):
+        if acct_dir is not None:
             shard_acct = validate_corpus_directory_accounting(acct_dir)
             print(
                 f"[v6] Verified 100% corpus shard accounting ({len(shard_acct)} parquet files in "
@@ -3546,7 +3550,7 @@ def run_presto_v6(
 
     width_scale = (256.0 / float(max(128, model_cfg.d_model))) ** 1.5
     if vram_gb >= 70.0:
-        base_cap = 3072
+        base_cap = 6144
     elif vram_gb >= 35.0:
         base_cap = 768
     elif vram_gb >= 20.0:
@@ -3686,6 +3690,7 @@ def run_presto_v6(
             focal_g = 0.0
         else:
             # Joint mode OR Progressive Stages 3 / 4 / 5
+            n_bulk_recipe = 1
             if bool(use_multipass_recipe):
                 rc = batch_recipe.compute_step_counts(
                     int(batch_size), available_streams=_pool_sizes_for_proj, total_steps=int(steps)
@@ -3701,6 +3706,7 @@ def run_presto_v6(
                 n_tc_i = rc["class1_tcell_response"] if stg["enable_tcell"] else 0
                 n_tc_ii = rc["class2_tcell_response"] if stg["enable_tcell"] else 0
                 n_proc = rc["antigen_processing_cleavage"] if q1_proc_train else 0
+                n_bulk_recipe = rc["bulk_proteomics_digests"]
             elif protected_core_famo:
                 # Legacy core-heavy batch mix
                 n_elut_i = max(1, int(round(batch_size * (0.23 if boost_cls2_ba else 0.25))))
@@ -3738,21 +3744,43 @@ def run_presto_v6(
                 n_elut_i += extra_s3 // 3
                 n_elut_ii += extra_s3 // 3
                 n_aff_qii += extra_s3 - 2 * (extra_s3 // 3)
-            n_bulk = max(
-                1,
-                batch_size
-                - n_elut_i
-                - n_elut_ii
-                - n_elut_untyped
-                - n_aff_qi
-                - n_aff_li
-                - n_aff_qii
-                - n_aff_lii
-                - n_stab
-                - n_tc_i
-                - n_tc_ii
-                - n_proc,
-            )
+            if bool(use_multipass_recipe):
+                n_bulk = max(1, int(n_bulk_recipe))
+                used_prim = (
+                    n_elut_i
+                    + n_elut_ii
+                    + n_elut_untyped
+                    + n_aff_qi
+                    + n_aff_li
+                    + n_aff_qii
+                    + n_aff_lii
+                    + n_stab
+                    + n_tc_i
+                    + n_tc_ii
+                    + n_proc
+                    + n_bulk
+                )
+                surplus = max(0, int(batch_size) - used_prim)
+                if surplus > 0:
+                    # Reinvest budget saved from epoch-capped small pools into huge MS elution pools
+                    n_elut_i += surplus // 2
+                    n_elut_ii += surplus - (surplus // 2)
+            else:
+                n_bulk = max(
+                    1,
+                    batch_size
+                    - n_elut_i
+                    - n_elut_ii
+                    - n_elut_untyped
+                    - n_aff_qi
+                    - n_aff_li
+                    - n_aff_qii
+                    - n_aff_lii
+                    - n_stab
+                    - n_tc_i
+                    - n_tc_ii
+                    - n_proc,
+                )
             n_e2_req = min(n_elut_ii, len(elut_ii))
             use_mono_e2 = (
                 float(monoallelic_cls2_warmup_frac) > 0.0
@@ -3932,9 +3960,13 @@ def run_presto_v6(
                         aff_qii_div.sample_blocks(
                             rng,
                             min(n_aff_qii, len(aff_qii_div)),
-                            block_size=int(aff_qii_block_size),
+                            block_size=(
+                                int(aff_qii_block_size)
+                                if int(aff_qii_block_size) > 0
+                                else (4 if bool(use_multipass_recipe) else 1)
+                            ),
                         )
-                        if int(aff_qii_block_size) > 1
+                        if (int(aff_qii_block_size) > 1 or bool(use_multipass_recipe))
                         else aff_qii_div.sample(rng, min(n_aff_qii, len(aff_qii_div)))
                     )
                     if aff_qii_div is not None and len(aff_qii_div) > 0
@@ -4638,6 +4670,13 @@ def run_presto_v6(
         "cyclic_deck_coverage": cyclic_decks.summary() if cyclic_decks is not None else None,
         "stream_coverage_telemetry": summarize_stream_telemetry(
             {
+                "class1_elution_ms_mono": elut_i_mono_div,
+                "class1_elution_ms_multi": elut_i_multi_div,
+                "class2_elution_ms": elut_ii_div["all_any"] if elut_ii_div is not None else None,
+                "class1_quantitative_affinity": aff_qi_div,
+                "class1_qualitative_binding": aff_li_div,
+                "class2_quantitative_affinity": aff_qii_div,
+                "class2_qualitative_binding": aff_lii_div,
                 "untyped_elution_ms": untyped_elut_pool,
                 "peptide_mhc_stability": stab_pool,
                 "class1_tcell_response": tc_i_pool,

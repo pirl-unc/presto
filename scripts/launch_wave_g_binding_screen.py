@@ -15,8 +15,12 @@ Includes Wave F forensic fixes: `thermodynamic_half_life_anchor=True` (`bound=0.
 from __future__ import annotations
 
 import argparse
+import os
+from pathlib import Path
 import subprocess
 import sys
+
+RUNPLZ = "/Users/iskander/code/shared-virtual-env/bin/runplz"
 
 COMMON_WAVE_G_ARGS: list[str] = [
     "--size-preset",
@@ -28,7 +32,7 @@ COMMON_WAVE_G_ARGS: list[str] = [
     "--warmup-steps",
     "100",
     "--lr",
-    "3.5e-4",
+    "4.0e-4",
     "--eval-every-steps",
     "500",
     "--seed",
@@ -191,18 +195,38 @@ WAVE_G_ARMS: dict[str, tuple[str, list[str]]] = {
 }
 
 
-def build_arm_command(arm_key: str) -> list[str]:
+def build_arm_command(
+    arm_key: str,
+    *,
+    exp_dir: Path | None = None,
+) -> list[str]:
     run_name, arm_args = WAVE_G_ARMS[arm_key]
-    return [
+    cmd = [
+        RUNPLZ,
         "modal",
-        "run",
-        "--detach",
         "scripts/runplz_presto_v6.py",
-        "--run-name",
-        run_name,
-        *COMMON_WAVE_G_ARGS,
-        *arm_args,
+        "--detach",
+        "--gpu",
+        "H100!",
     ]
+    if exp_dir is not None:
+        cmd.extend(
+            [
+                "--outputs-dir",
+                str(exp_dir / "results" / run_name),
+                "--log-file",
+                str(exp_dir / "logs" / f"{arm_key}_{run_name}.log"),
+            ]
+        )
+    cmd.extend(
+        [
+            "--run-name",
+            run_name,
+            *COMMON_WAVE_G_ARGS,
+            *arm_args,
+        ]
+    )
+    return cmd
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -214,16 +238,30 @@ def main(argv: list[str] | None = None) -> None:
         default=sorted(WAVE_G_ARMS.keys()),
     )
     ap.add_argument(
+        "--exp-dir",
+        type=Path,
+        default=None,
+        help="Optional registered experiments/ directory for logs/ and results/.",
+    )
+    ap.add_argument(
         "--execute",
         action="store_true",
         help="Actually launch on Modal (default is dry-run printing exact commands).",
     )
     args = ap.parse_args(argv)
+    if args.exp_dir is not None:
+        (args.exp_dir / "logs").mkdir(parents=True, exist_ok=True)
+    env = dict(
+        os.environ,
+        MODAL_IMAGE_BUILDER_VERSION="2025.06",
+        PRESTO_MODAL_GPU="H100!",
+        PRESTO_GPU="H100!",
+    )
     for arm in args.arms:
-        cmd = build_arm_command(arm)
+        cmd = build_arm_command(arm, exp_dir=args.exp_dir)
         print(f"[{arm}] {' '.join(cmd)}")
         if args.execute:
-            subprocess.run(cmd, check=True)
+            subprocess.run(cmd, env=env, check=True)
 
 
 if __name__ == "__main__":

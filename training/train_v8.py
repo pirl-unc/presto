@@ -1706,6 +1706,7 @@ def v8_stage_grad_norms(model: PrestoV8) -> dict[str, float]:
             "pos_energy_",
             "allele_pool_",
             "bind_fuse.",
+            "hl_kd_",
         ),
         "processing": ("flank_", "proc_", "junc_", "ctx_encoder.", "default_enzyme_"),
         "presentation": (

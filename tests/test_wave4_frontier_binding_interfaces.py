@@ -15,6 +15,7 @@ from presto.models.binding_interfaces import (
     PairformerMonotoneDPBindingHead,
     PairformerSinkhornBindingHead,
     _build_monotone_transition_matrices,
+    _build_reg_info_from_p1_probs,
     compute_pdb_contact_map_loss,
     log_sinkhorn_alignment,
     monotone_alignment_forward_backward,
@@ -432,10 +433,14 @@ def test_openness_gated_pres_ctx_isolates_class1_b2m_ko_from_class2() -> None:
 
 
 def test_wave_g_dry_run_launcher_builds_all_five_arms() -> None:
+    import ast
+    import textwrap
+
     from presto.scripts.runplz_presto_v6 import main as runplz_main
 
     raw_main = getattr(runplz_main, "raw_f", runplz_main)
     valid_params = set(inspect.signature(raw_main).parameters.keys())
+    runplz_flags = {"--detach", "--gpu", "--outputs-dir", "--log-file"}
     assert set(WAVE_G_ARMS.keys()) == {"G0", "G1", "G2", "G3", "G4"}
     for arm in ("G0", "G1", "G2", "G3", "G4"):
         cmd = build_arm_command(arm)
@@ -443,11 +448,24 @@ def test_wave_g_dry_run_launcher_builds_all_five_arms() -> None:
         assert "--openness-gated-pres-ctx" in cmd
         assert "--thermodynamic-half-life-anchor" in cmd
         assert "--stratified-primary-sampling" in cmd
-        # Every CLI flag emitted by build_arm_command must match a real runplz_presto_v6.main param!
+        # Every Presto CLI flag emitted by build_arm_command must match a runplz_presto_v6 param.
         for tok in cmd:
-            if tok.startswith("--") and tok != "--detach":
+            if tok.startswith("--") and tok not in runplz_flags:
                 pname = tok[2:].replace("-", "_")
                 assert pname in valid_params, f"Unknown Wave G CLI flag {tok!r} in arm {arm}"
+
+    # AST guard: _build_reg_info_from_p1_probs must stay 100% vectorized (zero Python loops!)
+    tree = ast.parse(textwrap.dedent(inspect.getsource(_build_reg_info_from_p1_probs)))
+    for node in ast.walk(tree):
+        assert not isinstance(node, ast.For), "Found forbidden Python for-loop in reg_info builder"
+    # Verify exact vectorized math on mixed peptide lengths (8, 9, 15, 22)
+    p1 = torch.rand(4, 22)
+    ri = _build_reg_info_from_p1_probs(p1, [8, 9, 15, 22])
+    assert ri["cand_counts"].tolist() == [1.0, 1.0, 7.0, 14.0]
+    assert int(ri["cand_probs"].numel()) == 1 + 1 + 7 + 14
+    assert float(ri["reg_norm_entropy"][0].item()) == 0.0
+    assert float(ri["reg_norm_entropy"][1].item()) == 0.0
+    assert 0.0 < float(ri["reg_norm_entropy"][2].item()) <= 1.0001
 
 
 def test_wave4_bf16_zero_dead_params_and_pairformer_bucket_chunk_parity() -> None:

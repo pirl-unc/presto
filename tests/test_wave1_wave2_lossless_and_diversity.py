@@ -349,6 +349,10 @@ def test_wave1_class2_complete_partition_and_cyclic_pair_samplers(tmp_path: Path
     # Complete partition: short (<=14) + long (>=15) MUST equal all (including 9-mer & 10-mer!)
     assert len(divs["all_short"]) + len(divs["all_long"]) == len(divs["all_any"]) == 5
     assert len(divs["mono_short"]) + len(divs["mono_long"]) == len(divs["mono_any"]) == 5
+    _ = divs["all_any"].sample(random.Random(3), 5)
+    div_tel = divs["all_any"].coverage_telemetry()
+    assert div_tel["unique_coverage_pct"] == 100.0
+    assert div_tel["total_draws"] == 5
 
     # Cyclic ArrowNestedSetSampler visits 100% of pairs before repeat
     ns = build_nested_set_sister_sampler(e2_pool, cyclic=True, seed=5)

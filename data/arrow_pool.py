@@ -941,6 +941,7 @@ class SqrtStratifiedSampler:
             CyclicDeckRegistry(seed=seed) if self._cyclic else None
         )
         self._total_rows = sum(len(b) for b in self._buckets)
+        self._bucket_draws: list[int] = [0] * len(self._buckets)
         weights = [float(len(b)) ** self._power for b in self._buckets]
         self._cum_weights: list[float] = list(accumulate(weights))
         self._bucket_ids: list[int] = list(range(len(self._buckets)))
@@ -983,6 +984,8 @@ class SqrtStratifiedSampler:
         return rng.choices(b, k=k)
 
     def _materialize_counts(self, counts: dict[int, int], rng: random.Random) -> list[Observation]:
+        for bi, k in counts.items():
+            self._bucket_draws[bi] += int(k)
         if self._shared_arrow_pool is not None:
             raw_chunks: list[np.ndarray] = []
             for bi, k in counts.items():
@@ -1032,6 +1035,36 @@ class SqrtStratifiedSampler:
             counts[bi] = counts.get(bi, 0) + take
             rem -= take
         return self._materialize_counts(counts, rng)
+
+    def coverage_telemetry(self) -> dict[str, float | int]:
+        """Return exact per-bucket epoch and unique coverage telemetry."""
+        total_draws = int(sum(self._bucket_draws))
+        if self._total_rows <= 0 or not self._buckets:
+            return {
+                "total_rows": 0,
+                "num_strata": 0,
+                "total_draws": 0,
+                "overall_epochs": 0.0,
+                "unique_coverage_pct": 0.0,
+                "min_stratum_epochs": 0.0,
+                "median_stratum_epochs": 0.0,
+                "max_stratum_epochs": 0.0,
+            }
+        sizes = [len(b) for b in self._buckets]
+        epochs = sorted(float(d) / float(n) for d, n in zip(self._bucket_draws, sizes) if n > 0)
+        unique_seen = sum(min(d, n) for d, n in zip(self._bucket_draws, sizes))
+        mid = len(epochs) // 2
+        med_ep = epochs[mid] if len(epochs) % 2 == 1 else 0.5 * (epochs[mid - 1] + epochs[mid])
+        return {
+            "total_rows": int(self._total_rows),
+            "num_strata": int(len(self._buckets)),
+            "total_draws": total_draws,
+            "overall_epochs": round(float(total_draws) / float(self._total_rows), 4),
+            "unique_coverage_pct": round(100.0 * float(unique_seen) / float(self._total_rows), 2),
+            "min_stratum_epochs": round(epochs[0], 4),
+            "median_stratum_epochs": round(med_ep, 4),
+            "max_stratum_epochs": round(epochs[-1], 4),
+        }
 
 
 def build_binding_diversity_samplers(
