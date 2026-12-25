@@ -239,6 +239,23 @@ def _row_precision_weight(row: Observation) -> float:
     return base
 
 
+def _yeast_arm_group_key(row: Observation) -> tuple[Any, ...]:
+    """Scope continuous yeast/RPLD ranking strictly within ``(source, arm_id, mhc_bag)``.
+
+    Prevents z-scores normalized per arm (e.g. Rappazzo ``-HLA-DM`` vs ``+HLA-DM``, or
+    Huisman monomer vs tetramer) from colliding inside the same pairwise/correlation group.
+    """
+    arm = str((row.provenance or {}).get("arm_id") or "")
+    return (row.source, arm, _mhc_bag_identity(row))
+
+
+def _yeast_xal_group_key(row: Observation) -> tuple[Any, ...]:
+    """Scope cross-allele yeast ranking by protocol cohort (keeping ±HLA-DM separated)."""
+    dm_pw = row.context.processing_pathways.get("class2_dm_editing")
+    dm_st = dm_pw.state if dm_pw is not None else ""
+    return (row.source, dm_st, row.peptide)
+
+
 def _quant_abund_group_key(row: Observation) -> tuple[Any, ...]:
     """Group uncalibrated MS intensities strictly by ``run_group_id`` when present."""
     prov = row.provenance or {}
@@ -464,12 +481,13 @@ def _build_v8_plan(
             nk_xrec_g.append((row.source, row.peptide, _mhc_bag_identity(row)))
         elif ep.startswith("pmhc_quantity:"):
             qc = _qualifier_code(row.qualifier)
+            yg_k = _yeast_arm_group_key(row)
             yeast_q.append(qc)
-            yeast_lod_g.append((row.source, _mhc_bag_identity(row)))
+            yeast_lod_g.append(yg_k)
             if qc == 0:
                 yeast_y.append(float(row.value))
-                yeast_g.append((row.source, _mhc_bag_identity(row)))
-                yeast_xal_g.append((row.source, row.peptide))
+                yeast_g.append(yg_k)
+                yeast_xal_g.append(_yeast_xal_group_key(row))
         elif ep in _STABILITY_EPS:
             y_t = observation_target(row)
             y_sc = y_t * _STABILITY_CELSIUS_SCALE if ep in _STABILITY_CELSIUS_EPS else y_t
@@ -686,10 +704,9 @@ def _pack_v8_atomic_microbatches(
             keys.append(("nk_r", r.source, rk, bm))
             keys.append(("nk_x", r.source, r.peptide, bm))
         elif ep.startswith("pmhc_quantity:") and r.value is not None:
-            bm = _mhc_bag_identity(r)
-            keys.append(("y_s", r.source, bm))
+            keys.append(("y_s", _yeast_arm_group_key(r)))
             if r.qualifier == "=":
-                keys.append(("y_x", r.source, r.peptide))
+                keys.append(("y_x", _yeast_xal_group_key(r)))
         elif ep.startswith(("elution_quantity:", "cellular_quantity:")) and r.value is not None:
             keys.append(("qa_s", _quant_abund_group_key(r)))
         elif ep in _STABILITY_EPS and r.qualifier == "=" and r.value is not None:
@@ -888,14 +905,15 @@ def _compute_v8_chunk(
             nk_xg.append((row.source, row.peptide, _mhc_bag_identity(row)))
         elif ep.startswith("pmhc_quantity:"):
             qc = _qualifier_code(row.qualifier)
+            yg_k = _yeast_arm_group_key(row)
             y_all_i.append(idx)
             y_all_q.append(qc)
-            y_lod_g.append((row.source, _mhc_bag_identity(row)))
+            y_lod_g.append(yg_k)
             if qc == 0:
                 y_ex_i.append(idx)
                 y_ex_y.append(float(row.value))
-                y_ex_g.append((row.source, _mhc_bag_identity(row)))
-                y_ex_xg.append((row.source, row.peptide))
+                y_ex_g.append(yg_k)
+                y_ex_xg.append(_yeast_xal_group_key(row))
         elif ep in _STABILITY_EPS:
             y_t = observation_target(row)
             sc = _STABILITY_CELSIUS_SCALE if ep in _STABILITY_CELSIUS_EPS else 1.0

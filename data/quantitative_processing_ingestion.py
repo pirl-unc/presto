@@ -1417,11 +1417,16 @@ def build_hitlist_quant_ms_generic_contrasts(
 
                 accs = extract_uniprot_accessions(prot_map.get(pep))
                 src_n, src_c, n_term, c_term = lookup_flanks(pep, accs, prot_idx)
+                sp_qms = mhc_tuple[0].species1 if mhc_tuple and mhc_tuple[0].species1 else None
+                sp_map_qms = {"apc": sp_qms, "mhc1": sp_qms, "mhc2": sp_qms} if sp_qms else {}
                 ctx = Context(
+                    species=sp_map_qms,
                     source_n=src_n,
                     source_c=src_c,
                     n_terminus=n_term,
                     c_terminus=c_term,
+                    cell_type=cell_line or None,
+                    delivery="endogenous",
                     interventions=dict(interventions),
                     cytokines=dict(cytokines),
                     components=dict(components),

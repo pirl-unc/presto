@@ -11,16 +11,22 @@ import torch
 from presto.data.build_wave9_q1_and_species import _map_cleavage_enzyme
 from presto.data.build_wave10_holistic_hitlist import (
     build_wave10_q1_processing_full,
+    build_wave10_q3_quant_abundance,
+    build_wave10_q4_ms1_detect,
+    build_wave10_q5_nk_receptors,
     build_wave10_yeast_continuous,
 )
 from presto.data.ectodomain import resolve_mhc
 from presto.data.modular import Context, Observation
 from presto.data.modular_sources import read_observations_parquet
 from presto.data.quantitative_processing_ingestion import resolve_mhc_tuple
+from presto.models.ms_assay import validate_ms_assay_context
 from presto.models.presto_v8 import PrestoV8, PrestoV8Config
 from presto.training.train_v8 import (
     _build_v8_plan,
     _compute_v8_chunk,
+    _yeast_arm_group_key,
+    _yeast_xal_group_key,
     compute_v8_enzyme_contrast_loss,
 )
 from presto.training.v6_release_gates import evaluate_q1_direct_cleavage
@@ -195,12 +201,16 @@ def test_wave10_q1_builder_keeps_peters_tap_ic50_and_context_metadata(tmp_path: 
     assert r_ic50.context.delivery == "peptide"
     assert r_ic50.context.species["apc"] == "Homo sapiens"
     assert r_ic50.context.components["TAP1"].state == "intact"
-    assert r_ic50.context.components["ERAP1"].state == "lost"
+    # Cell-free absent machinery MUST stay in processing_pathways, NEVER as Component(state="lost")
+    # so purified assays keep exact z_ctx == 0.0 and never contaminate cellular CRISPR KO vectors.
+    assert "ERAP1" not in r_ic50.context.components
     assert r_ic50.context.processing_pathways["tap_transport"].state == "present"
+    assert r_ic50.context.processing_pathways["erap_trimming"].state == "absent"
     assert r_ic50.context.processing_pathways["cytosolic_proteasome"].state == "absent"
     assert r_ic50.context.preparation["temperature_c"] == pytest.approx(25.0)
     assert r_ic50.assay_method is not None
     assert r_ic50.assay_method.preparation == "lysate"
+    assert r_ic50.assay_method.mechanism == "competitive"
     assert r_ic50.assay_method.detector == "radioactivity"
 
     r_bin = by_ep["tap_transport"]
@@ -214,12 +224,27 @@ def test_wave10_q1_builder_keeps_peters_tap_ic50_and_context_metadata(tmp_path: 
     assert r_c20.context.species["apc"] == "Homo sapiens"
     assert r_c20.context.species["antigen"] == "Escherichia coli"
     assert r_c20.context.components["PSMB5"].state == "intact"
-    assert r_c20.context.components["TAP1"].state == "lost"
+    assert "TAP1" not in r_c20.context.components
+    assert r_c20.context.processing_pathways["tap_transport"].state == "absent"
+    assert r_c20.assay_method is not None
+    assert r_c20.assay_method.preparation == "purified"
+    assert r_c20.assay_method.mechanism == "direct"
 
     r_erap = next(r for r in rows if r.source == "maben_2021_erap1_kinetics")
     assert r_erap.context.enzyme == "erap1"
     assert r_erap.context.source_n == "L"
     assert r_erap.provenance["cut_boundary"] == "n_term"
+
+    # End-to-end causal check: ALL cell-free processing rows produce exact z_ctx == 0.0!
+    model = PrestoV8(_tiny_v8_cfg())
+    model.eval()
+    with torch.no_grad():
+        aux_seqs = model.ctx_encoder.collect_context_sequences(rows)
+        enc_pooled, _ = model._encode_all([], aux_seqs=aux_seqs)
+        z_ctx = model.ctx_encoder.forward_batch(
+            rows, enc_pooled, device=torch.device("cpu"), dtype=torch.float32
+        )
+    assert torch.allclose(z_ctx, torch.zeros_like(z_ctx), atol=1e-7)
 
 
 def test_wave10_yeast_recovers_allotype_and_dm_arms_while_guarding_deletions(
@@ -241,16 +266,20 @@ def test_wave10_yeast_recovers_allotype_and_dm_arms_while_guarding_deletions(
                 "value_status": "observed",
                 "display_enrichment_score": 2.4,
             },
-            # ±HLA-DM absent_vs_present -> MUST be recovered with HLA-DM context!
+            # ±HLA-DM absent_vs_present -> recovered with HLA-DM context & cellular yeast prep
             {
                 "dataset_id": "rappazzo_2020_scmhc2_yeast",
                 "eligibility_status": "admitted",
                 "arm_id": "dr401_9mer_minus_dm",
                 "perturbation_mode": "absent_vs_present",
+                "perturbation_target": "HLA-DM",
                 "mhc_allele_set": "HLA-DRB1*04:01",
                 "mhc_species": "Homo sapiens",
                 "active_machinery": "HLA-DRA*01:01;HLA-DRB1*04:01",
                 "absent_machinery": "HLA-DM",
+                "extraction_method": "purified_in_vitro",
+                "prep_protocol": "yeast_display_scmhc2_3c_cleavage_hla_dm_exchange",
+                "assay_method": "yeast_display_scmhc2_3c_cleavage_selection",
                 "peptide": "PKYVKQNTLKLAT",
                 "value_status": "observed",
                 "display_enrichment_score": 1.1,
@@ -260,13 +289,36 @@ def test_wave10_yeast_recovers_allotype_and_dm_arms_while_guarding_deletions(
                 "eligibility_status": "admitted",
                 "arm_id": "dr401_9mer_plus_dm",
                 "perturbation_mode": "absent_vs_present",
+                "perturbation_target": "HLA-DM",
                 "mhc_allele_set": "HLA-DRB1*04:01",
                 "mhc_species": "Homo sapiens",
                 "active_machinery": "HLA-DM;HLA-DRA*01:01;HLA-DRB1*04:01",
                 "absent_machinery": "",
+                "extraction_method": "purified_in_vitro",
+                "prep_protocol": "yeast_display_scmhc2_3c_cleavage_hla_dm_exchange",
+                "assay_method": "yeast_display_scmhc2_3c_cleavage_selection",
                 "peptide": "PKYVKQNTLKLAT",
                 "value_status": "observed",
                 "display_enrichment_score": 2.9,
+            },
+            # Soluble FP IC50 validation (perturbation_mode="none") -> purified + z_ctx == 0.0
+            {
+                "dataset_id": "rappazzo_2020_scmhc2_yeast",
+                "eligibility_status": "admitted",
+                "arm_id": "dr401_soluble_ic50_fig3b",
+                "perturbation_mode": "none",
+                "perturbation_target": "",
+                "endpoint": "mhc_binding_ic50",
+                "mhc_allele_set": "HLA-DRB1*04:01",
+                "mhc_species": "Homo sapiens",
+                "active_machinery": "HLA-DRA*01:01;HLA-DRB1*04:01",
+                "absent_machinery": "HLA-DM",
+                "extraction_method": "purified_in_vitro",
+                "prep_protocol": "soluble_mhc2_fp_competition",
+                "assay_method": "fluorescence_polarization_competition_ic50",
+                "peptide": "PKYVKQNTLKLAT",
+                "value_status": "observed",
+                "quant_value": 125.0,
             },
             # Unresolved MHC groove deletion -> MUST still be skipped (#221)
             {
@@ -298,17 +350,222 @@ def test_wave10_yeast_recovers_allotype_and_dm_arms_while_guarding_deletions(
     assert "sct_a0201_twist_ladder" in arms
     assert "dr401_9mer_minus_dm" in arms
     assert "dr401_9mer_plus_dm" in arms
+    assert "dr401_soluble_ic50_fig3b" in arms
     assert "mylu_b67_01_dmqqpw" not in arms
-    assert arms["dr401_9mer_minus_dm"].context.components["HLA-DM"].state == "lost"
-    assert (
-        arms["dr401_9mer_minus_dm"].context.processing_pathways["class2_dm_editing"].state
-        == "absent"
+
+    r_minus = arms["dr401_9mer_minus_dm"]
+    r_plus = arms["dr401_9mer_plus_dm"]
+    r_sol = arms["dr401_soluble_ic50_fig3b"]
+    assert r_minus.context.components["HLA-DM"].state == "lost"
+    assert r_minus.context.processing_pathways["class2_dm_editing"].state == "absent"
+    assert r_minus.assay_method is not None and r_minus.assay_method.preparation == "cellular"
+    assert r_plus.context.components["HLA-DM"].state == "intact"
+    assert r_plus.context.processing_pathways["class2_dm_editing"].state == "present"
+    assert "HLA-DM" not in r_sol.context.components
+    assert r_sol.context.processing_pathways["class2_dm_editing"].state == "absent"
+    assert r_sol.assay_method is not None
+    assert r_sol.assay_method.preparation == "purified"
+    assert r_sol.assay_method.mechanism == "competitive"
+
+    # Cross-arm z-score isolation: -HLA-DM and +HLA-DM NEVER collide in the same ranking group!
+    assert _yeast_arm_group_key(r_minus) != _yeast_arm_group_key(r_plus)
+    assert _yeast_xal_group_key(r_minus) != _yeast_xal_group_key(r_plus)
+
+    # Causal z_ctx check: -HLA-DM perturbation has non-zero z_ctx, while +HLA-DM & soluble are 0.0
+    model = PrestoV8(_tiny_v8_cfg())
+    model.eval()
+    check_rows = [r_minus, r_plus, r_sol]
+    with torch.no_grad():
+        aux_seqs = model.ctx_encoder.collect_context_sequences(check_rows)
+        enc_pooled, _ = model._encode_all([], aux_seqs=aux_seqs)
+        z_ctx = model.ctx_encoder.forward_batch(
+            check_rows, enc_pooled, device=torch.device("cpu"), dtype=torch.float32
+        )
+    assert float(z_ctx[0].abs().sum().item()) > 1e-6
+    assert torch.allclose(z_ctx[1:], torch.zeros_like(z_ctx[1:]), atol=1e-7)
+
+
+def test_wave10_q3_q4_q5_metadata_and_z_ctx_purity(tmp_path: Path) -> None:
+    pa_q4 = pd.DataFrame(
+        [
+            {
+                "dataset_id": "proteometools_ms1",
+                "eligibility_status": "admitted",
+                "peptide": "GILGFVFTL",
+                "quant_value": 1.2e8,
+            },
+            {
+                "dataset_id": "proteometools_ms1",
+                "eligibility_status": "planned_unobserved_synthesis_or_ms",
+                "peptide": "WWWWWWWWW",
+                "quant_value": None,
+            },
+        ]
     )
-    assert arms["dr401_9mer_plus_dm"].context.components["HLA-DM"].state == "intact"
-    assert (
-        arms["dr401_9mer_plus_dm"].context.processing_pathways["class2_dm_editing"].state
-        == "present"
+    q4_pq = tmp_path / "q4.parquet"
+    build_wave10_q4_ms1_detect(q4_pq, pa_q4, is_protected=lambda _p: False, prot_meta={})
+    q4_rows = read_observations_parquet(q4_pq)
+    assert len(q4_rows) == 2
+    for r in q4_rows:
+        assert r.context.delivery == "peptide"
+        assert r.context.species["antigen"] == "synthetic_library"
+        assert r.context.processing_pathways["cytosolic_proteasome"].state == "absent"
+        assert r.assay_method is not None and r.assay_method.preparation == "purified"
+        validate_ms_assay_context(r.context.ms_assay)
+
+    pa_q5 = pd.DataFrame(
+        [
+            {
+                "dataset_id": "huisman_2023_hlae_nkg2x",
+                "eligibility_status": "admitted",
+                "peptide": "VMAPRTLVL",
+                "mhc_allele_set": "HLA-E*01:03",
+                "effector_receptor_family": "nkg2a_cd94",
+                "quant_value": 5000.0,
+                "organism_name": "Homo sapiens",
+                "mhc_species": "Homo sapiens",
+                "b2m_species": "Homo sapiens",
+                "effector_species": "Homo sapiens",
+                "source_organism": "synthetic",
+                "active_machinery": "B2M;HLA-E;KLRC1;KLRD1",
+                "absent_machinery": "ERAP1;TAP1;TAP2;proteasome",
+                "extraction_method": "synthetic_pool",
+                "prep_protocol": "yeast_display_single_chain_trimer",
+                "assay_method": "yeast_display_nkg2x_tetramer_selection_ngs",
+            },
+            {
+                "dataset_id": "lin_2023_hlae_sp_nkg2",
+                "eligibility_status": "admitted",
+                "peptide": "VMAPRTLIL",
+                "mhc_allele_set": "HLA-E*01:03",
+                "effector_receptor_family": "nkg2c_cd94",
+                "quant_value": 42.0,
+                "organism_name": "Homo sapiens",
+                "mhc_species": "Homo sapiens",
+                "effector_species": "Homo sapiens",
+                "source_organism": "Homo sapiens",
+                "active_machinery": "B2M;HLA-E;KLRC2;KLRD1;SPP",
+                "absent_machinery": "",
+                "extraction_method": "whole_cell_lysate",
+                "prep_protocol": "endogenous_signal_peptide_transfection",
+                "assay_method": "jurkat_cd94_nkg2x_cd69_flow_cytometry",
+            },
+        ]
     )
+    q5_pq = tmp_path / "q5.parquet"
+    build_wave10_q5_nk_receptors(
+        q5_pq, pa_q5, is_protected=lambda _p: False, prot_meta={}, mhc_cache={}
+    )
+    q5_rows = read_observations_parquet(q5_pq)
+    by_src = {r.source: r for r in q5_rows}
+    assert by_src["huisman_2023_hlae_nkg2x"].context.delivery == "preformed_pmhc"
+    assert by_src["huisman_2023_hlae_nkg2x"].context.coreceptor == "neither"
+    assert by_src["huisman_2023_hlae_nkg2x"].context.species["immune"] == "Homo sapiens"
+    assert "TAP1" not in by_src["huisman_2023_hlae_nkg2x"].context.components
+    assert by_src["lin_2023_hlae_sp_nkg2"].context.delivery == "endogenous"
+
+    qm_q3 = pd.DataFrame(
+        [
+            {
+                "dataset_id": "pollock_2021_tomahaq",
+                "eligibility_status": "admitted",
+                "peptide": pep_p,
+                "mhc_allele_set": "H2-Kb",
+                "quantitative_value": 15000.0 + idx * 1000.0,
+                "organism_name": "Mus musculus",
+                "source_organism": "Mus musculus",
+                "mhc_species": "Mus musculus",
+                "cell_line_name": "MC38",
+                "quantification_method": "TOMAHAQ",
+                "instrument": "Orbitrap Fusion Lumos",
+                "acquisition_mode": "TOMAHAQ",
+                "fragmentation": "HCD",
+                "prep_protocol": "acid_elution_ip",
+            }
+            for idx, pep_p in enumerate(("SIINFEKL", "KSPWFTTL", "RGYVYQGL"))
+        ]
+        + [
+            {
+                "dataset_id": "wu_2019_lc_mrm",
+                "eligibility_status": "admitted",
+                "peptide": "ASNENMETM",
+                "mhc_allele_set": "H2-Db",
+                "quantitative_value": 420.0,
+                "organism_name": "Mus musculus",
+                "source_organism": "Influenza A virus",
+                "mhc_species": "Mus musculus",
+                "quantification_method": "LC_MRM",
+                "instrument": "QTRAP 5500",
+                "acquisition_mode": "MRM",
+                "fragmentation": "CID",
+                "prep_protocol": "acid_elution_ip",
+            },
+        ]
+    )
+    pa_q3 = pd.DataFrame(
+        [
+            {
+                "dataset_id": "morales_2025_hlag_hcmv",
+                "eligibility_status": "admitted",
+                "peptide": "RIIPRHLQL",
+                "mhc_allele_set": "HLA-G*01:01",
+                "organism_name": "Mus musculus",
+                "mhc_species": "Homo sapiens",
+                "source_organism": "Human cytomegalovirus",
+                "extraction_method": "synthetic_pool",
+                "prep_protocol": "rma_s_peptide_pulsing",
+                "assay_method": "rma_s_surface_stabilization_flow_cytometry",
+            },
+            {
+                "dataset_id": "morales_2025_hlag_hcmv",
+                "eligibility_status": "admitted",
+                "peptide": "RIIPRHLQL",
+                "mhc_allele_set": "HLA-G*01:01",
+                "organism_name": "Homo sapiens",
+                "mhc_species": "Homo sapiens",
+                "source_organism": "Human cytomegalovirus",
+                "extraction_method": "whole_cell_ip",
+                "prep_protocol": "hla_g_ip_elution",
+                "assay_method": "hla_g_immunopeptidomics_lc_msms",
+            },
+        ]
+    )
+    q3_pq = tmp_path / "q3.parquet"
+    build_wave10_q3_quant_abundance(
+        q3_pq, qm_q3, pa_q3, is_protected=lambda _p: False, prot_meta={}, mhc_cache={}
+    )
+    q3_rows = read_observations_parquet(q3_pq)
+    r_pol = next(r for r in q3_rows if r.source == "pollock_2021_tomahaq")
+    assert r_pol.context.species["apc"] == "Mus musculus"
+    assert r_pol.context.cell_type == "MC38"
+    assert r_pol.context.ms_assay["acquisition_scheme"] == "targeted_ms3"
+    assert r_pol.context.ms_assay["labeling_chemistry"] == "tmt_itraq"
+    validate_ms_assay_context(r_pol.context.ms_assay)
+
+    r_wu = next(r for r in q3_rows if r.source == "wu_2019_lc_mrm")
+    assert r_wu.context.species["antigen"] == "Influenza A virus"
+    assert r_wu.context.ms_assay["acquisition_scheme"] == "targeted_ms2"
+    assert r_wu.context.ms_assay["analyzer_family"] == "triple_quad"
+    validate_ms_assay_context(r_wu.context.ms_assay)
+
+    mor_delivs = {r.context.delivery: r for r in q3_rows if r.source == "morales_2025_hlag_hcmv"}
+    assert set(mor_delivs) == {"peptide", "endogenous"}
+    assert mor_delivs["endogenous"].context.ms_assay["acquisition_scheme"] == "dda"
+    assert mor_delivs["peptide"].context.ms_assay == {}
+    assert mor_delivs["peptide"].assay_method is not None
+    assert mor_delivs["peptide"].assay_method.mechanism == "stabilization"
+
+    # Cell-free Q4 & Q5 rows produce exact z_ctx == 0.0!
+    model = PrestoV8(_tiny_v8_cfg())
+    model.eval()
+    cf_rows = q4_rows + q5_rows
+    with torch.no_grad():
+        aux_seqs = model.ctx_encoder.collect_context_sequences(cf_rows)
+        enc_pooled, _ = model._encode_all([], aux_seqs=aux_seqs)
+        z_cf = model.ctx_encoder.forward_batch(
+            cf_rows, enc_pooled, device=torch.device("cpu"), dtype=torch.float32
+        )
+    assert torch.allclose(z_cf, torch.zeros_like(z_cf), atol=1e-7)
 
 
 def test_processing_panel_outputs_mhc_ms_invariance_and_boundary_gradients() -> None:
