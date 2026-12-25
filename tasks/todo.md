@@ -1,3 +1,17 @@
+# 2026-12-25 `v14` Unified Corpus (Hitlist `2.205` + Builder Recoveries + Expanded Stability Val) & Wave E (`D2`/`D3`/`D5` Trait Decomposition & Synthesis)
+
+Spec: [2026-12-25_v14-corpus-and-wave-e-d2-d3-d5.md](../experiments/agents/claude/plans/2026-12-25_v14-corpus-and-wave-e-d2-d3-d5.md)
+
+- [x] **Step 1 — Upfront Spec:** Audited `hitlist 2.204+2.205` (`#1708` `+71k` NetMHCIIpan-4.3 BA, `#1718` `PMID 22394599` inverted-sign `t1/2_on` affecting `83.1%` of `v13` Class II stability train & `11/28` VAL, `#1709` Jappe 2020 `Tm`/`t1/2` + `±HLA-DM` pairs, `#1243` unit-QC), mapped exact flag deltas across `D2`/`D3`/`D5`, and wrote 6-arm factorial Wave E spec.
+- [ ] **Step 2 — `v14` Corpus Builder & Stability Quarantine (`data/corpus_builder.py`, `data/build_v12_unified_corpus.py`, `training/train_v6.py`):** Wire in-memory `hitlist>=2.205` enrichment, hard-skip `non_pmhc_stability_target_excluded` (`#1718`/`#1223`), propagate `±HLA-DM`/`pH`/`T`/`unit_review_status` (`#1242`/`#1243`), support `--extra-embargo-peptides` for zero-leakage expanded stability VAL, and extend `is_unit_suspect_stability_row` to `#1243` `half_life`/`koff`.
+- [ ] **Step 3 — Bounded TCR Core & Clean Stability Telemetry (`models/presto_v8.py`, `training/train_v8.py`, `scripts/runplz_presto_v6.py`):** Add `--recog-pep-surface-bound` (`0.5 * tanh` + `tcell_mod_l2` penalty on `recog_pep_proj`/`recog_pep_aa_emb`) + `half_life_class_ii_clean17` & optional `expanded_stability_val.parquet` eval in `evaluate_v6_suites`.
+- [ ] **Step 4 — Unit Tests, Lint, Type Check & Clean Commit (`tests/test_v14_corpus_and_recog_bound.py`):** Verify all `v14` ingestion/exclusion/embargo & bounded TCR surface invariants, `ruff`, `ty --error-on-warning`, and `pytest`.
+- [ ] **Step 5 — Carve Expanded Stability Val Panel, Compile `2026-12-25_presto-v14-unified` & Upload to Modal:** Build protein/peptide-disjoint `expanded_stability_val.parquet` (`~1,200` Class I `half_life` + `~400` Jappe 2020 `Tm`), compile `2026-12-25_presto-v14-unified` (`test_accessed=False`, `0` `PMID 22394599`, `0` expanded-val leaks), verify SHA-256 receipt, and upload to `presto-checkpoints`.
+- [ ] **Step 6 — Register & Launch 6-Arm Wave E (`E1`–`E6`, `3,000` steps on Modal `H100!`):** Register `experiments/2026-12-25_XXXX_antigravity_v9-wave-e-v14-d2-d3-d5/` and launch all 6 arms with `--auto-resume`.
+- [ ] **Step 7 — Verify Live H100 Startup & Schedule Monitor Cron:** Confirm all 6 arms running past Step 1 with full `v14` pools and clean throughput, and set hourly monitoring cron.
+
+---
+
 # 2026-12-24 Builder Recovery, Structured Species/APC/Assay Context Tagging & Upgraded Processing Outputs
 
 Spec: [2026-12-24_builder-recovery-and-processing-outputs.md](../experiments/agents/claude/plans/2026-12-24_builder-recovery-and-processing-outputs.md)

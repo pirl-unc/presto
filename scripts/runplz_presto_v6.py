@@ -451,6 +451,7 @@ def evaluate_v6_suites(
     chunk_size: int = 256,
     q1_proc_val: Sequence[Any] = (),
     cross_species_val: Sequence[Any] = (),
+    expanded_stability_val: Sequence[Any] = (),
     val_history: Sequence[Mapping[str, Any]] = (),
     corpus_manifest: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -593,6 +594,60 @@ def evaluate_v6_suites(
     )
     hl_clean_rho = clean_hl74_correlation(iso_hl, "spearman")
     hl_clean_pr = clean_hl74_correlation(iso_hl, "pearson")
+    # Clean Class II dissociation half-life (excludes PMID 22394599 ProImmune REVEAL t1/2_on #1718)
+    _hl_c2_clean_idx = [
+        i
+        for i, r in enumerate(hl_ex)
+        if (r.mhc[0].class_override or r.mhc[0].mhc_class) == "II"
+        and str((r.provenance or {}).get("study_id") or "") != "22394599"
+        and str((r.provenance or {}).get("pmid") or "") != "22394599"
+    ]
+    hl_c2_clean17_rho = (
+        round(
+            float(
+                spearmanr(
+                    [observation_target(hl_ex[i]) for i in _hl_c2_clean_idx],
+                    [float(s_hl[i]) for i in _hl_c2_clean_idx],
+                ).statistic
+            ),
+            4,
+        )
+        if len(_hl_c2_clean_idx) >= 3
+        else None
+    )
+
+    # Optional expanded peptide-disjoint stability validation panel (v14+: Class I t1/2 & Jappe Tm)
+    exp_stab_summary: dict[str, Any] = {}
+    if expanded_stability_val:
+        exp_ex = [
+            r
+            for r in expanded_stability_val
+            if r.qualifier == "=" and r.value is not None and r.mhc and len(r.peptide) >= 5
+        ]
+        if exp_ex:
+            s_exp = _score_batches(exp_ex)["prim"]
+            y_exp = np.array([observation_target(r) for r in exp_ex], dtype=np.float64)
+            by_ep: dict[str, list[int]] = {}
+            by_tm_al: dict[str, list[int]] = {}
+            for i, r in enumerate(exp_ex):
+                cls_e = r.mhc[0].class_override or r.mhc[0].mhc_class
+                by_ep.setdefault(f"{cls_e}__{r.endpoint}", []).append(i)
+                if r.endpoint == "td50":
+                    al_e = str((r.mhc[0].provenance or {}).get("reported_restriction") or "unknown")
+                    by_tm_al.setdefault(al_e, []).append(i)
+            for k_ep, idxs in sorted(by_ep.items()):
+                if len(idxs) >= 5:
+                    rho_e = float(spearmanr(y_exp[idxs], s_exp[idxs]).statistic)
+                    if math.isfinite(rho_e):
+                        exp_stab_summary[k_ep] = {"n": len(idxs), "spearman": round(rho_e, 4)}
+            tm_per_al: dict[str, dict[str, Any]] = {}
+            for al_e, idxs in sorted(by_tm_al.items()):
+                if len(idxs) >= 5:
+                    rho_a = float(spearmanr(y_exp[idxs], s_exp[idxs]).statistic)
+                    if math.isfinite(rho_a):
+                        tm_per_al[al_e] = {"n": len(idxs), "spearman": round(rho_a, 4)}
+            if tm_per_al:
+                exp_stab_summary["td50_by_allele"] = tm_per_al
 
     # 3. Part B Proteome Decoy PPV (1:99 and optional 1:999) for Class I & II (Pres, Phys & MS_Obs)
     ppv_res: dict[str, float] = {}
@@ -1134,6 +1189,8 @@ def evaluate_v6_suites(
         "hl_clean74_rho": hl_clean_rho,
         "half_life_class_i": hl_clean_rho,
         "half_life_class_ii": _hl_ii_rho,
+        "half_life_class_ii_clean17": hl_c2_clean17_rho,
+        "expanded_stability_val": exp_stab_summary,
         "hl_clean74_pr": hl_clean_pr,
         "cross_species_zero_flank_mean_auroc": _xsp_zf_mean,
         "cd8_auc": round(cd8_auc, 4) if cd8_auc is not None else None,
@@ -1173,7 +1230,8 @@ def evaluate_v6_suites(
         f"II={rec['ppv_1to99_II_pres']:.4f} "
         f"(zf={rec.get('ppv_1to99_II_pres_zero_flank')} Phys={rec['ppv_1to99_II_physics']:.4f}) | "
         f"IC50 I={rec['ic50_i']:.4f} II={rec['ic50_ii']:.4f} | "
-        f"HalfLife I={rec['half_life_class_i']} II={rec['half_life_class_ii']} | "
+        f"HalfLife I={rec['half_life_class_i']} II={rec['half_life_class_ii']} "
+        f"(c17={rec.get('half_life_class_ii_clean17')}) | "
         f"CD8={rec['cd8_macro_auc']} (MM={rec['cd8_multimer_auc']}) "
         f"CD4={rec['cd4_macro_auc']} | "
         f"XSp_zf={rec['cross_species_zero_flank_mean_auroc']} "
@@ -1432,6 +1490,7 @@ def run_presto_v6(
     half_life_kinetic_residual_bound: float = 1.5,
     recog_supply_anchor: bool = False,
     recog_peptide_tcr_surface: bool = False,
+    recog_pep_surface_bound: float = 0.0,
     nested_consistency_weight: float = 0.0,
     nested_kd_weight: float = 1.0,
     nested_register_kl_weight: float = 1.0,
@@ -1723,6 +1782,8 @@ def run_presto_v6(
         extra_id_cfg["recog_sup"] = True
     if bool(recog_peptide_tcr_surface):
         extra_id_cfg["recog_pep"] = True
+        if float(recog_pep_surface_bound) > 0.0:
+            extra_id_cfg["recog_pep_b"] = float(recog_pep_surface_bound)
     if float(nested_consistency_weight) > 0.0:
         extra_id_cfg["nest_w"] = float(nested_consistency_weight)
         extra_id_cfg["nest_kd_w"] = float(nested_kd_weight)
@@ -1932,6 +1993,16 @@ def run_presto_v6(
         paths["xsp_val"] = _fetch(f"{WAVE9B_VOL_DIR}/wave9b_cross_species_val_v2.parquet", None)
     except Exception:  # noqa: BLE001
         paths["xsp_val"] = _fetch(f"{WAVE9B_VOL_DIR}/wave9b_cross_species_val_v1.parquet", None)
+    exp_stab_val_rows: list[Observation] = []
+    try:
+        p_exp_stab = _fetch(f"{eff_corpus_vol_dir}/expanded_stability_val.parquet", None)
+        exp_stab_val_rows = read_observations_parquet(p_exp_stab)
+        print(
+            f"[v6] Loaded expanded stability validation panel: {len(exp_stab_val_rows):,} rows",
+            flush=True,
+        )
+    except Exception:  # noqa: BLE001
+        exp_stab_val_rows = []
     print(f"[v6] Staged all shards & val suites in {time.monotonic() - t0:.1f}s", flush=True)
 
     # Validate Part B schema upfront before wasting GPU time (#203)
@@ -2658,6 +2729,7 @@ def run_presto_v6(
             half_life_kinetic_residual_bound=float(half_life_kinetic_residual_bound),
             recog_supply_anchor=bool(recog_supply_anchor),
             recog_peptide_tcr_surface=bool(recog_peptide_tcr_surface),
+            recog_pep_surface_bound=float(recog_pep_surface_bound),
             enable_identity_heads=not bool(use_streamlined_groove_surface),
             enable_teacher_heads=bool(enable_teacher_heads or float(teacher_distill_weight) > 0.0),
             teacher_names=eff_teacher_names
@@ -3740,6 +3812,7 @@ def run_presto_v6(
                     chunk_size=128,
                     q1_proc_val=q1_proc_val,
                     cross_species_val=xsp_val_rows,
+                    expanded_stability_val=exp_stab_val_rows,
                     val_history=val_hist,
                     corpus_manifest=corpus_manifest,
                 )
@@ -4135,6 +4208,7 @@ def main(
     half_life_kinetic_residual_bound: float = 1.5,
     recog_supply_anchor: bool = False,
     recog_peptide_tcr_surface: bool = False,
+    recog_pep_surface_bound: float = 0.0,
     nested_consistency_weight: float = 0.0,
     nested_kd_weight: float = 1.0,
     nested_register_kl_weight: float = 1.0,
@@ -4272,6 +4346,7 @@ def main(
         half_life_kinetic_residual_bound=half_life_kinetic_residual_bound,
         recog_supply_anchor=recog_supply_anchor,
         recog_peptide_tcr_surface=recog_peptide_tcr_surface,
+        recog_pep_surface_bound=recog_pep_surface_bound,
         nested_consistency_weight=nested_consistency_weight,
         nested_kd_weight=nested_kd_weight,
         nested_register_kl_weight=nested_register_kl_weight,

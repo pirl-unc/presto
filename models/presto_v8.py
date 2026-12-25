@@ -2785,6 +2785,7 @@ class PrestoV8Config:
     half_life_kinetic_residual_bound: float = 1.5
     recog_supply_anchor: bool = False
     recog_peptide_tcr_surface: bool = False
+    recog_pep_surface_bound: float = 0.0
     binding_mod_bound: float = 0.5
     enable_teacher_heads: bool = False
     teacher_names: tuple[str, ...] = (
@@ -7355,7 +7356,11 @@ class PrestoV8(nn.Module):
         bulge_w = bulge_w / bulge_w.sum(dim=1, keepdim=True).clamp_min(1e-6)
         core_pool = torch.einsum("pl,pld->pd", w.to(dtype=dtype), aa_e)
         bulge_pool = torch.einsum("pl,pld->pd", bulge_w.to(dtype=dtype), aa_e)
-        return self.recog_pep_proj(torch.cat([core_pool, bulge_pool], dim=-1))
+        out = self.recog_pep_proj(torch.cat([core_pool, bulge_pool], dim=-1))
+        bound = float(self.config.recog_pep_surface_bound)
+        if bound > 0.0:
+            out = bound * torch.tanh(out / bound)
+        return out
 
     def _compute_recog_supply_anchor(
         self,

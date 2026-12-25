@@ -60,17 +60,20 @@ _MS_DETECT_EPS = frozenset({"bulk_observation", "ms_response"})
 
 
 def is_unit_suspect_stability_row(row: Observation) -> bool:
-    """Detect unit-suspect half-life studies (IEDB 1014192/1014194, ~60x hours-as-minutes).
+    """Detect unit-suspect stability studies (#1142 IEDB 1014192/1014194 & #1243 reviews).
 
-    Checks both explicit study/reference provenance strings AND the verified zero-overlap
-    IEDB ``assay_iri`` ID range ``[1621688, 1630645]`` (for legacy shards where missing PMIDs
-    collapsed ``study_id`` to ``bd:stability_half_life``).
+    Checks explicit ``unit_qc_flag`` / ``unit_review_status`` (``unit_suspect_*``), study /
+    reference provenance strings, AND the verified zero-overlap IEDB ``assay_iri`` ID range
+    ``[1621688, 1630645]`` (for legacy shards where missing PMIDs collapsed ``study_id``).
     """
-    if row.endpoint != "half_life":
+    if row.endpoint not in ("half_life", "koff"):
         return False
     prov = row.provenance or {}
-    if str(prov.get("unit_qc_flag") or "") == "unit_suspect_hours_as_minutes":
-        return True
+    for flag_k in ("unit_review_status", "unit_qc_flag"):
+        if str(prov.get(flag_k) or "").startswith("unit_suspect_"):
+            return True
+    if row.endpoint != "half_life":
+        return False
     raw_obj = prov.get("raw_record")
     raw: dict[str, Any] = raw_obj if isinstance(raw_obj, dict) else {}
     for k in ("study_id", "study", "reference_id", "reference_iri"):

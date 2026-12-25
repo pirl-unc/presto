@@ -3005,6 +3005,11 @@ def train_step_v8(
             tc_mod = getattr(ot, attr_name, None)
             if isinstance(tc_mod, torch.nn.Module):
                 tc_reg_params.extend(p for p in tc_mod.parameters() if p.requires_grad)
+        if float(getattr(model.config, "recog_pep_surface_bound", 0.0)) > 0.0:
+            for attr_name in ("recog_pep_proj", "recog_pep_aa_emb"):
+                rp_mod = getattr(model, attr_name, None)
+                if isinstance(rp_mod, torch.nn.Module):
+                    tc_reg_params.extend(p for p in rp_mod.parameters() if p.requires_grad)
         with amp_ctx:
             tc_l2 = torch.stack([p.float().pow(2).mean() for p in tc_reg_params]).mean()
         _backward(float(tcell_mod_l2_weight) * tc_l2)
