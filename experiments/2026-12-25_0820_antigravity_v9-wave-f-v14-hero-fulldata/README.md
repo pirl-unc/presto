@@ -26,4 +26,4 @@
 | **`F4`** | `F4_v14_hero_L15M_fulldata_6k_bs1024_s42` | **`L_15M` (`~30.5M`)** | **`6,000 × 1024`** (`2×` aux) | **`uncapped` + cyclic deck** | `3.5e-4` | Strict 1-factor capacity scaling (`2.5×` params) on full Hitlist `v14` data (`F4 vs F3`) |
 
 ## Status
-- Launching `F1`–`F4` on Modal `H100!`.
+- **LIVE on Modal `H100!`** (`f4ec1ff2`, `NVIDIA H100 80GB HBM3`, `4` active apps: `F1` `ap-LbmwaeBpqdtYy6hpF1hoKh`, `F2` `ap-6ZPNJpTd4W1MaQQocpAc8P`, `F3` `ap-GRwIMMjXklj7WdYkH6cA9M`, `F4` `ap-naW2bf9jh496wUJxyTfTvo`). `F1`/`F2` (`3k × 512`) finish in `~3.5–4 h`; `F3`/`F4` (`6k × 1024`) finish in `~13–20 h`.
