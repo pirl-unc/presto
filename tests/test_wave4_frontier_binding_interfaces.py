@@ -865,3 +865,101 @@ def test_wave4_dual_processing_b2m_ko_isolation_and_openness_hl_anchor() -> None
     assert d_i_tr < -0.5 and abs(d_ii_tr) < 0.35 * abs(d_i_tr), (
         f"After live AdamW Class I B2M KO training: d_i={d_i_tr:+.3f}, d_ii={d_ii_tr:+.3f}"
     )
+
+
+def test_sliding_bidirectional_per_chunk_grid_matches_precompute_exactly() -> None:
+    """Chunked unique-grid path for G2 (sliding_bidirectional) matches precompute to FP32 1e-5."""
+    torch.manual_seed(17)
+    cfg = PrestoV8Config(
+        d_model=64,
+        n_layers=1,
+        n_heads=4,
+        d_ff=128,
+        dropout=0.0,
+        q0_arch="sliding_bidirectional",
+        bidirectional_rounds=2,
+        groove_grid_mode="binding_groove",
+        unified_register_priors=True,
+        direct_pocket_bilinear=True,
+        direct_bilinear_rank=8,
+        register_free_energy_mode="occupancy_weighted_pocket_energy",
+    )
+    model = PrestoV8(cfg)
+    head = model.q0_sliding_head
+    assert head is not None and head.pfr_rim_attn is not None
+
+    m1a = _mhc("I", "HLA-A*02:01")
+    m1b = _mhc("I", "HLA-B*07:02")
+    m2a = _mhc("II", "HLA-DRB1*01:01")
+    obs = [
+        Observation(
+            observation_id=f"c1_{i}",
+            endpoint="elution_observation",
+            source="s1",
+            peptide=pep,
+            mhc=(m1a, m1b),
+            value=1.0,
+            unit="binary",
+            qualifier="=",
+            split="train",
+            context=Context(),
+        )
+        for i, pep in enumerate(["NLVPMVATV", "GILGFVFTL", "FLPSDFFPSV"])
+    ] + [
+        Observation(
+            observation_id=f"c2_{i}",
+            endpoint="elution_observation",
+            source="s1",
+            peptide=pep,
+            mhc=(m2a,),
+            value=1.0,
+            unit="binary",
+            qualifier="=",
+            split="train",
+            context=Context(),
+        )
+        for i, pep in enumerate(["PKYVKQNTLKLAT", "AAKXVAAWTLKAAA"])
+    ]
+
+    # 1. Exact eval/inference_mode forward parity (select_hard_decoys path!)
+    model.eval()
+    head._per_chunk_grid_threshold = 99999
+    head.pfr_rim_attn._precompute_grid_threshold = 99999
+    with torch.inference_mode():
+        fb_ref = model.forward_batch(obs, compute_receptors=False, surface_only=True)
+
+    head._per_chunk_grid_threshold = 2
+    head.pfr_rim_attn._precompute_grid_threshold = 2
+    with torch.inference_mode():
+        fb_chk = model.forward_batch(obs, compute_receptors=False, surface_only=True)
+
+    assert torch.allclose(
+        fb_ref["row_log_n_surface"], fb_chk["row_log_n_surface"], atol=1e-5, rtol=1e-5
+    )
+
+    # 2. Exact train forward + backward gradient parity (dropout=0)
+    model.train()
+    head._per_chunk_grid_threshold = 99999
+    head.pfr_rim_attn._precompute_grid_threshold = 99999
+    model.zero_grad(set_to_none=True)
+    out_ref = model.forward_batch(obs, compute_receptors=False)
+    loss_ref = out_ref["row_pres_mu"].pow(2).mean() + out_ref["q0"]["boltzmann_fe"].pow(2).mean()
+    loss_ref.backward()
+    grads_ref = {
+        n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None
+    }
+
+    head._per_chunk_grid_threshold = 2
+    head.pfr_rim_attn._precompute_grid_threshold = 2
+    model.zero_grad(set_to_none=True)
+    out_chk = model.forward_batch(obs, compute_receptors=False)
+    loss_chk = out_chk["row_pres_mu"].pow(2).mean() + out_chk["q0"]["boltzmann_fe"].pow(2).mean()
+    loss_chk.backward()
+    grads_chk = {
+        n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None
+    }
+
+    assert torch.allclose(out_ref["row_pres_mu"], out_chk["row_pres_mu"], atol=1e-5, rtol=1e-5)
+    assert set(grads_ref.keys()) == set(grads_chk.keys())
+    for n, g_ref in grads_ref.items():
+        assert torch.allclose(g_ref, grads_chk[n], atol=1e-4, rtol=1e-4), f"Grad mismatch on {n}"

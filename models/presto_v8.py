@@ -1665,6 +1665,7 @@ class _SlidingRegisterBindingHead(nn.Module):
             nn.init.zeros_(self.pfr_energy_head.weight)
         else:
             self.pfr_energy_head = None
+        self._per_chunk_grid_threshold = 512
 
     def groove_geometry(
         self, g_ctx_u: torch.Tensor, g_grid: torch.Tensor
@@ -2032,10 +2033,13 @@ class _SlidingRegisterBindingHead(nn.Module):
             n_al = g_ctx_u.size(0)
             n_grid_src = g_grid_eff.size(0)
             c_grid_t = c_pair_t if grid_is_per_pair else c_al_t
-            g_grid_n = self.grid_norm(g_grid_eff)
-            v_all = self.to_v(g_grid_n).view(n_grid_src, self.n_grid, self.n_ch, self.r_dim)
-            # Pre-transpose per source: (n_grid_src, n_ch, r_dim, n_grid)
-            v_al_t = v_all.permute(0, 2, 3, 1).contiguous()
+            per_chunk_grid = bool(n_grid_src > self._per_chunk_grid_threshold)
+            v_al_t: torch.Tensor | None = None
+            if not per_chunk_grid:
+                g_grid_n = self.grid_norm(g_grid_eff)
+                v_all = self.to_v(g_grid_n).view(n_grid_src, self.n_grid, self.n_ch, self.r_dim)
+                # Pre-transpose per source: (n_grid_src, n_ch, r_dim, n_grid)
+                v_al_t = v_all.permute(0, 2, 3, 1).contiguous()
             cg_w_al: torch.Tensor | None = None
             sal_al: torch.Tensor | None = None
             if (
@@ -2065,11 +2069,17 @@ class _SlidingRegisterBindingHead(nn.Module):
             else:
                 cg_w = F.softmax(self.core_groove_gate.float(), dim=-1).to(dtype=dt)  # (M, K)
             inv_sr = 1.0 / math.sqrt(float(self.r_dim))
-            use_chunk_ckpt = bool(self.training and n_c > 4096 and torch.is_grad_enabled())
             p_chunk = 1024 if self.training else 2048
+            use_chunk_ckpt = bool(
+                self.training
+                and torch.is_grad_enabled()
+                and (n_c > 4096 or (per_chunk_grid and n_c > p_chunk))
+            )
 
             # 1. Fully vectorized chunked soft-pocket bilinear GEMMs (zero Python allele loops,
-            #    zero .bincount().cpu().tolist() CUDA sync stalls, torch.compile-friendly! #224)
+            #    zero .bincount().cpu().tolist() CUDA sync stalls, torch.compile-friendly! #224).
+            #    When per_chunk_grid=True (G2 per-pair g_grid_eff with 5k-50k pairs), project
+            #    v_sub per chunk on ONLY the unique groove sources in [s0:s1] (~128 pairs vs 50k).
             def _softpocket_chunk(
                 hc_ch: torch.Tensor,
                 grid_ch: torch.Tensor,
@@ -2097,7 +2107,26 @@ class _SlidingRegisterBindingHead(nn.Module):
                 hc_p_ch = hc_ch + self.pocket_slot_proj(e_mat_ch.reshape(cnt, m_slots, -1))
                 return p_out_ch, hc_p_ch
 
-            if n_c <= p_chunk and not use_chunk_ckpt:
+            def _softpocket_chunk_from_grid(
+                hc_ch: torch.Tensor,
+                g_sub: torch.Tensor,
+                inv_g: torch.Tensor,
+                al_ch: torch.Tensor,
+                cg_w_al_in: torch.Tensor | None,
+                sal_al_in: torch.Tensor | None,
+                cg_w_in: torch.Tensor | None,
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                assert self.grid_norm is not None and self.to_v is not None
+                v_sub = (
+                    self.to_v(self.grid_norm(g_sub))
+                    .view(g_sub.size(0), self.n_grid, self.n_ch, self.r_dim)
+                    .permute(0, 2, 3, 1)
+                    .contiguous()
+                )
+                return _softpocket_chunk(hc_ch, inv_g, al_ch, v_sub, cg_w_al_in, sal_al_in, cg_w_in)
+
+            if not per_chunk_grid and n_c <= p_chunk and not use_chunk_ckpt:
+                assert v_al_t is not None
                 pocket_out, hc_cur = _softpocket_chunk(
                     core_h, c_grid_t, c_al_t, v_al_t, cg_w_al, sal_al, cg_w
                 )
@@ -2106,63 +2135,122 @@ class _SlidingRegisterBindingHead(nn.Module):
                 hc_p_parts: list[torch.Tensor] = []
                 for s0 in range(0, n_c, p_chunk):
                     s1 = min(n_c, s0 + p_chunk)
-                    if use_chunk_ckpt:
-                        p_ch, h_ch = _grad_checkpoint(
-                            _softpocket_chunk,
-                            core_h[s0:s1],
-                            c_grid_t[s0:s1],
-                            c_al_t[s0:s1],
-                            v_al_t,
-                            cg_w_al,
-                            sal_al,
-                            cg_w,
-                            use_reentrant=False,
-                        )
+                    if per_chunk_grid:
+                        uniq_g, inv_g = torch.unique(c_grid_t[s0:s1], return_inverse=True)
+                        g_sub = g_grid_eff.index_select(0, uniq_g)
+                        if use_chunk_ckpt:
+                            p_ch, h_ch = _grad_checkpoint(
+                                _softpocket_chunk_from_grid,
+                                core_h[s0:s1],
+                                g_sub,
+                                inv_g,
+                                c_al_t[s0:s1],
+                                cg_w_al,
+                                sal_al,
+                                cg_w,
+                                use_reentrant=False,
+                            )
+                        else:
+                            p_ch, h_ch = _softpocket_chunk_from_grid(
+                                core_h[s0:s1],
+                                g_sub,
+                                inv_g,
+                                c_al_t[s0:s1],
+                                cg_w_al,
+                                sal_al,
+                                cg_w,
+                            )
                     else:
-                        p_ch, h_ch = _softpocket_chunk(
-                            core_h[s0:s1],
-                            c_grid_t[s0:s1],
-                            c_al_t[s0:s1],
-                            v_al_t,
-                            cg_w_al,
-                            sal_al,
-                            cg_w,
-                        )
+                        assert v_al_t is not None
+                        if use_chunk_ckpt:
+                            p_ch, h_ch = _grad_checkpoint(
+                                _softpocket_chunk,
+                                core_h[s0:s1],
+                                c_grid_t[s0:s1],
+                                c_al_t[s0:s1],
+                                v_al_t,
+                                cg_w_al,
+                                sal_al,
+                                cg_w,
+                                use_reentrant=False,
+                            )
+                        else:
+                            p_ch, h_ch = _softpocket_chunk(
+                                core_h[s0:s1],
+                                c_grid_t[s0:s1],
+                                c_al_t[s0:s1],
+                                v_al_t,
+                                cg_w_al,
+                                sal_al,
+                                cg_w,
+                            )
                     pocket_parts.append(p_ch)
                     hc_p_parts.append(h_ch)
                 pocket_out = torch.cat(pocket_parts, dim=0)
                 hc_cur = torch.cat(hc_p_parts, dim=0)
 
-            # 2. Precompute K/V ONCE + fully batched SDPA + chunked sattn/FFN
+            # 2. Precompute K/V ONCE for per-allele grids (<=512) OR per-chunk on unique groove
+            #    sources when g_grid_eff is per-pair (>512, G2 sliding_bidirectional) so large
+            #    polyallelic hard-mining batches never allocate multi-GB (N_pairs, 87, 512) K/V.
             xa_chunk = 1024 if self.training else 2048
             use_ffn_ckpt = bool(self.training and n_c > 32768 and torch.is_grad_enabled())
             ffn_chunk = 8192 if not self.training else 4096
             for blk in self.xattn_blocks:
                 assert isinstance(blk, _PreLNCrossAttnBlock)
-                k_al, v_al = blk.precompute_kv(g_grid_eff)
-                if n_c <= xa_chunk and not use_chunk_ckpt:
-                    hc_xa = blk.forward_xattn_batched_kv(hc_cur, k_al, v_al, c_grid_t)
+                if not per_chunk_grid:
+                    k_al, v_al = blk.precompute_kv(g_grid_eff)
+                    if n_c <= xa_chunk and not use_chunk_ckpt:
+                        hc_xa = blk.forward_xattn_batched_kv(hc_cur, k_al, v_al, c_grid_t)
+                    else:
+                        hc_xa_parts: list[torch.Tensor] = []
+                        for s0 in range(0, n_c, xa_chunk):
+                            s1 = min(n_c, s0 + xa_chunk)
+                            if use_chunk_ckpt:
+                                hc_xa_parts.append(
+                                    _grad_checkpoint(
+                                        blk.forward_xattn_batched_kv,
+                                        hc_cur[s0:s1],
+                                        k_al,
+                                        v_al,
+                                        c_grid_t[s0:s1],
+                                        use_reentrant=False,
+                                    )
+                                )
+                            else:
+                                hc_xa_parts.append(
+                                    blk.forward_xattn_batched_kv(
+                                        hc_cur[s0:s1], k_al, v_al, c_grid_t[s0:s1]
+                                    )
+                                )
+                        hc_xa = torch.cat(hc_xa_parts, dim=0)
                 else:
-                    hc_xa_parts: list[torch.Tensor] = []
+
+                    def _xattn_chunk_from_grid(
+                        hc_ch: torch.Tensor,
+                        g_sub: torch.Tensor,
+                        inv_g: torch.Tensor,
+                        _blk: _PreLNCrossAttnBlock = blk,
+                    ) -> torch.Tensor:
+                        k_sub, v_sub = _blk.precompute_kv(g_sub)
+                        return _blk.forward_xattn_batched_kv(hc_ch, k_sub, v_sub, inv_g)
+
+                    hc_xa_parts = []
                     for s0 in range(0, n_c, xa_chunk):
                         s1 = min(n_c, s0 + xa_chunk)
+                        uniq_g, inv_g = torch.unique(c_grid_t[s0:s1], return_inverse=True)
+                        g_sub = g_grid_eff.index_select(0, uniq_g)
                         if use_chunk_ckpt:
                             hc_xa_parts.append(
                                 _grad_checkpoint(
-                                    blk.forward_xattn_batched_kv,
+                                    _xattn_chunk_from_grid,
                                     hc_cur[s0:s1],
-                                    k_al,
-                                    v_al,
-                                    c_grid_t[s0:s1],
+                                    g_sub,
+                                    inv_g,
                                     use_reentrant=False,
                                 )
                             )
                         else:
-                            hc_xa_parts.append(
-                                blk.forward_xattn_batched_kv(
-                                    hc_cur[s0:s1], k_al, v_al, c_grid_t[s0:s1]
-                                )
-                            )
+                            hc_xa_parts.append(_xattn_chunk_from_grid(hc_cur[s0:s1], g_sub, inv_g))
                     hc_xa = torch.cat(hc_xa_parts, dim=0)
                 if n_c <= ffn_chunk and not use_ffn_ckpt:
                     hc_cur = blk.forward_sattn_ffn(hc_xa)

@@ -282,6 +282,30 @@ class PFRGrooveRimAttention(nn.Module):
         self.n_fuse = nn.Linear(d_model, d_model)
         self.c_fuse = nn.Linear(d_model, d_model)
         self.drop = nn.Dropout(dropout)
+        self._precompute_grid_threshold = 512
+
+    def _attend_chunk_on_grid(
+        self,
+        pb_ch: torch.Tensor,
+        g_sub: torch.Tensor,
+        inv_al: torch.Tensor,
+    ) -> torch.Tensor:
+        bs_c, max_p, d = pb_ch.shape
+        n_sub, k_len, _ = g_sub.shape
+        kv_sub = self.kv_proj(self.kv_norm(g_sub))
+        k_sub, v_sub = kv_sub.chunk(2, dim=-1)
+        k_sub = k_sub.view(n_sub, k_len, self.n_heads, self.dh).transpose(1, 2).contiguous()
+        v_sub = v_sub.view(n_sub, k_len, self.n_heads, self.dh).transpose(1, 2).contiguous()
+        q_ch = (
+            self.q_proj(self.q_norm(pb_ch)).view(bs_c, max_p, self.n_heads, self.dh).transpose(1, 2)
+        )
+        xa_ch = F.scaled_dot_product_attention(
+            q_ch,
+            k_sub.index_select(0, inv_al),
+            v_sub.index_select(0, inv_al),
+            dropout_p=self.drop.p if self.training else 0.0,
+        )
+        return pb_ch + self.drop(self.out_proj(xa_ch.transpose(1, 2).reshape(bs_c, max_p, d)))
 
     def forward(
         self,
@@ -301,39 +325,65 @@ class PFRGrooveRimAttention(nn.Module):
         n_al, k_len, _ = g_grid.shape
         dev, dt = p_bank.device, p_bank.dtype
 
-        # Precompute residue-level peptide->groove attended context ONCE per unique (pep, MHC) pair
-        # in chunks so large polyallelic H100 batches never materialize (P, H, K, dh) all at once!
-        kv_al = self.kv_proj(self.kv_norm(g_grid))
-        k_al, v_al = kv_al.chunk(2, dim=-1)
-        k_al = k_al.view(n_al, k_len, self.n_heads, self.dh).transpose(1, 2).contiguous()
-        v_al = v_al.view(n_al, k_len, self.n_heads, self.dh).transpose(1, 2).contiguous()
+        # When g_grid is per-allele (n_al <= threshold, e.g. G1), precompute K/V once; when
+        # per-pair (G2 sliding_bidirectional, n_al can be 5k-50k), project K/V per chunk on ONLY
+        # the unique groove sources referenced by that chunk to prevent multi-GB VRAM blowups.
+        p_chunk = 512 if (self.training and n_al > self._precompute_grid_threshold) else 1024
+        if n_al <= self._precompute_grid_threshold:
+            kv_al = self.kv_proj(self.kv_norm(g_grid))
+            k_al, v_al = kv_al.chunk(2, dim=-1)
+            k_al = k_al.view(n_al, k_len, self.n_heads, self.dh).transpose(1, 2).contiguous()
+            v_al = v_al.view(n_al, k_len, self.n_heads, self.dh).transpose(1, 2).contiguous()
 
-        q_p_all = (
-            self.q_proj(self.q_norm(p_bank)).view(n_p, max_p, self.n_heads, self.dh).transpose(1, 2)
-        )
-        p_chunk = 1024
-        if n_p <= p_chunk:
-            k_p = k_al.index_select(0, pair_al_t)
-            v_p = v_al.index_select(0, pair_al_t)
-            xa_p = F.scaled_dot_product_attention(
-                q_p_all, k_p, v_p, dropout_p=self.drop.p if self.training else 0.0
+            q_p_all = (
+                self.q_proj(self.q_norm(p_bank))
+                .view(n_p, max_p, self.n_heads, self.dh)
+                .transpose(1, 2)
             )
-            p_rim = p_bank + self.drop(self.out_proj(xa_p.transpose(1, 2).reshape(n_p, max_p, d)))
+            if n_p <= p_chunk:
+                k_p = k_al.index_select(0, pair_al_t)
+                v_p = v_al.index_select(0, pair_al_t)
+                xa_p = F.scaled_dot_product_attention(
+                    q_p_all, k_p, v_p, dropout_p=self.drop.p if self.training else 0.0
+                )
+                p_rim = p_bank + self.drop(
+                    self.out_proj(xa_p.transpose(1, 2).reshape(n_p, max_p, d))
+                )
+            else:
+                p_rim_parts: list[torch.Tensor] = []
+                for p0 in range(0, n_p, p_chunk):
+                    p1 = min(n_p, p0 + p_chunk)
+                    al_ch = pair_al_t[p0:p1]
+                    xa_ch = F.scaled_dot_product_attention(
+                        q_p_all[p0:p1],
+                        k_al.index_select(0, al_ch),
+                        v_al.index_select(0, al_ch),
+                        dropout_p=self.drop.p if self.training else 0.0,
+                    )
+                    p_rim_parts.append(
+                        p_bank[p0:p1]
+                        + self.drop(self.out_proj(xa_ch.transpose(1, 2).reshape(p1 - p0, max_p, d)))
+                    )
+                p_rim = torch.cat(p_rim_parts, dim=0)
         else:
-            p_rim_parts: list[torch.Tensor] = []
+            use_pfr_ckpt = bool(self.training and torch.is_grad_enabled() and n_p > p_chunk)
+            p_rim_parts = []
             for p0 in range(0, n_p, p_chunk):
                 p1 = min(n_p, p0 + p_chunk)
-                al_ch = pair_al_t[p0:p1]
-                xa_ch = F.scaled_dot_product_attention(
-                    q_p_all[p0:p1],
-                    k_al.index_select(0, al_ch),
-                    v_al.index_select(0, al_ch),
-                    dropout_p=self.drop.p if self.training else 0.0,
-                )
-                p_rim_parts.append(
-                    p_bank[p0:p1]
-                    + self.drop(self.out_proj(xa_ch.transpose(1, 2).reshape(p1 - p0, max_p, d)))
-                )
+                uniq_al, inv_al = torch.unique(pair_al_t[p0:p1], return_inverse=True)
+                g_sub = g_grid.index_select(0, uniq_al)
+                if use_pfr_ckpt:
+                    p_rim_parts.append(
+                        _grad_checkpoint(
+                            self._attend_chunk_on_grid,
+                            p_bank[p0:p1],
+                            g_sub,
+                            inv_al,
+                            use_reentrant=False,
+                        )
+                    )
+                else:
+                    p_rim_parts.append(self._attend_chunk_on_grid(p_bank[p0:p1], g_sub, inv_al))
             p_rim = torch.cat(p_rim_parts, dim=0)
 
         # Pool attended flanking residues per candidate weighted by proximity to core boundary
