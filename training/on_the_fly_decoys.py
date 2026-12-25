@@ -16,7 +16,7 @@ and `#1037` `ms_assay` protocol metadata.
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, OrderedDict, deque
 import gzip
 import itertools
 import math
@@ -419,6 +419,12 @@ class OnTheFlyElutionDecoySampler:
         self.counts: Counter[str] = Counter()
         self._counts_lock = threading.Lock()
         self._decoy_seq_iter = itertools.count(1)
+        self._hard_cache: OrderedDict[
+            tuple[str, tuple[tuple[str, str], ...]],
+            deque[tuple[str, str, str, bool, bool, str]],
+        ] = OrderedDict()
+        self._hard_cache_max_bags = 2048
+        self._hard_cache_per_bag = 64
 
     def _is_forbidden(self, peptide: str) -> bool:
         if _il_key(peptide) in self.excluded_il_keys:
@@ -1034,9 +1040,155 @@ class OnTheFlyElutionDecoySampler:
                     sel_scores.append(scores[idx])
                     self.counts["hard_mined_proteome"] += 1
                     self.counts[f"class_{mhc_class}"] += 1
+        self.record_hard_decoys(selected)
         stats = {
             "hnm_pool_mean": all_scores_sum / max(1, len(scores)),
             "hnm_selected_mean": sum(sel_scores) / max(1, len(sel_scores)),
             "hnm_selected_count": float(len(selected)),
         }
         return selected, stats
+
+    @staticmethod
+    def _hard_cache_bag_key(row: Observation) -> tuple[str, tuple[tuple[str, str], ...]]:
+        mhc_cls = row.mhc[0].mhc_class if row.mhc else "I"
+        grooves = tuple(sorted((m.groove1, m.groove2) for m in row.mhc))
+        return (str(mhc_cls), grooves)
+
+    def record_hard_decoys(self, decoys: Sequence[Observation]) -> None:
+        """Store freshly mined hard-negative peptides in a bounded per-MHC-bag rolling cache."""
+        if not decoys:
+            return
+        with self._counts_lock:
+            for d_obs in decoys:
+                if not d_obs.mhc or not d_obs.peptide:
+                    continue
+                bkey = self._hard_cache_bag_key(d_obs)
+                q = self._hard_cache.get(bkey)
+                if q is None:
+                    q = deque(maxlen=self._hard_cache_per_bag)
+                    self._hard_cache[bkey] = q
+                else:
+                    self._hard_cache.move_to_end(bkey)
+                prov = d_obs.provenance or {}
+                q.append(
+                    (
+                        d_obs.peptide,
+                        str(d_obs.context.source_n or ""),
+                        str(d_obs.context.source_c or ""),
+                        bool(d_obs.context.n_terminus),
+                        bool(d_obs.context.c_terminus),
+                        str(prov.get("source_protein_id") or ""),
+                    )
+                )
+            while len(self._hard_cache) > self._hard_cache_max_bags:
+                self._hard_cache.popitem(last=False)
+
+    def sample_cached_hard_decoys(
+        self,
+        rows: Sequence[Observation],
+        rng: random.Random,
+        *,
+        k_hard_override: int | None = None,
+        k_hard_cls2_max: int | None = None,
+        step: int | None = None,
+        total_steps: int | None = None,
+    ) -> tuple[list[Observation], dict[str, float]]:
+        """Draw cadenced hard decoys from the rolling MHC-bag cache with uniform fallback.
+
+        Preserves exact negative count per positive (zero calibration drift) while avoiding
+        redundant GPU hard-mining passes on intermediate steps when ``hard_decoy_every_k_steps>1``.
+        """
+        if k_hard_override is None:
+            _, eff_k_hard = self.effective_counts(step=step, total_steps=total_steps)
+        else:
+            eff_k_hard = int(k_hard_override)
+        if eff_k_hard <= 0:
+            return [], {"hnm_cached_count": 0.0, "hnm_fallback_count": 0.0}
+
+        cls2_cap = self.k_hard_cls2_max if k_hard_cls2_max is None else max(0, int(k_hard_cls2_max))
+        selected: list[Observation] = []
+        n_cached = 0
+        n_fallback = 0
+        for row in rows:
+            if row.endpoint != "elution_observation" or not self._row_needs_decoys(row):
+                continue
+            mhc_class = self._row_mhc_class(row)
+            k_take = (
+                min(eff_k_hard, cls2_cap)
+                if (mhc_class == "II" and cls2_cap is not None)
+                else eff_k_hard
+            )
+            if k_take <= 0:
+                continue
+            bkey = self._hard_cache_bag_key(row)
+            with self._counts_lock:
+                pool_items = list(self._hard_cache.get(bkey, ()))
+            seen_il: set[str] = {_il_key(row.peptide)}
+            taken = 0
+            if pool_items:
+                rng.shuffle(pool_items)
+                for pep, sn, sc, nt, ct, pid in pool_items:
+                    if taken >= k_take:
+                        break
+                    ik = _il_key(pep)
+                    if ik in seen_il:
+                        continue
+                    seen_il.add(ik)
+                    selected.append(
+                        self._make_decoy_obs(
+                            row,
+                            peptide=pep,
+                            source_n=sn,
+                            source_c=sc,
+                            n_terminus=nt,
+                            c_terminus=ct,
+                            protein_id=pid,
+                            method="hard_cached_proteome",
+                            mhc_class=mhc_class,
+                            loss_weight=self.hard_negative_weight,
+                            count_metric=True,
+                        )
+                    )
+                    taken += 1
+                    n_cached += 1
+            if taken < k_take:
+                lengths = (
+                    self.unified_lengths
+                    if self.unified_lengths is not None
+                    else (self.class1_lengths if mhc_class == "I" else self.class2_lengths)
+                )
+                prot_key = self._resolve_proteome_key(row)
+                for _ in range((k_take - taken) * 3):
+                    if taken >= k_take:
+                        break
+                    got_u = self._sample_uniform_proteome(
+                        prot_key, lengths, rng, avoid_peptide=row.peptide
+                    )
+                    if got_u is None:
+                        continue
+                    pid, pep, sn, sc, nt, ct = got_u
+                    ik = _il_key(pep)
+                    if ik in seen_il:
+                        continue
+                    seen_il.add(ik)
+                    selected.append(
+                        self._make_decoy_obs(
+                            row,
+                            peptide=pep,
+                            source_n=sn,
+                            source_c=sc,
+                            n_terminus=nt,
+                            c_terminus=ct,
+                            protein_id=pid,
+                            method="hard_cache_fallback_uniform",
+                            mhc_class=mhc_class,
+                            loss_weight=self.hard_negative_weight,
+                            count_metric=True,
+                        )
+                    )
+                    taken += 1
+                    n_fallback += 1
+        return selected, {
+            "hnm_cached_count": float(n_cached),
+            "hnm_fallback_count": float(n_fallback),
+        }

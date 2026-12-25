@@ -1653,6 +1653,7 @@ def run_presto_v6(
     strict_shard_accounting: bool = True,
     k_uniform_decoys: int = 4,
     k_uniform_final_decoys: int = 4,
+    hard_decoy_every_k_steps: int = 1,
     use_multipass_recipe: bool = True,
     use_torch_compile: bool = False,
     torch_compile_mode: str = "default",
@@ -1976,6 +1977,8 @@ def run_presto_v6(
         extra_id_cfg["untyped_ms"] = True
     if int(k_uniform_decoys) != 8:
         extra_id_cfg["k_unif"] = int(k_uniform_decoys)
+    if int(hard_decoy_every_k_steps) > 1:
+        extra_id_cfg["hnm_every"] = int(hard_decoy_every_k_steps)
     if bool(use_multipass_recipe):
         extra_id_cfg["mp_recipe"] = True
     if bool(openness_gated_pres_ctx):
@@ -3613,6 +3616,7 @@ def run_presto_v6(
         elut_step = max(1, step - int(stg["elution_stage_start"]) + 1)
         elut_total = max(1, steps - int(stg["elution_stage_start"]) + 1)
         hard_groups: list[tuple[str, list[Observation]]] = []
+        hard_cache_parents: list[Observation] = []
         eff_k_hard = 0
 
         if progressive_curriculum and not stg["enable_q0"]:
@@ -4035,10 +4039,15 @@ def run_presto_v6(
             )
             batch.extend(synth_only)
             _, eff_k_hard = otf.effective_counts(step=elut_step, total_steps=elut_total)
+            hnm_every = max(1, int(hard_decoy_every_k_steps))
+            do_mine_hard = (hnm_every <= 1) or (((step - 1) % hnm_every) == 0)
             if eff_k_hard > 0:
-                hard_groups = otf.sample_hard_candidates(
-                    matched_parents, rng, step=elut_step, total_steps=elut_total
-                )
+                if do_mine_hard:
+                    hard_groups = otf.sample_hard_candidates(
+                        matched_parents, rng, step=elut_step, total_steps=elut_total
+                    )
+                else:
+                    hard_cache_parents = list(matched_parents)
             n_apc_eff = max(1, int(round(int(apc_batch_size) * aux_scale)))
             apc_batch = apc_pool.sample(rng, n_apc_eff) if len(apc_pool) > 0 else []
             focal_g = 0.0 if elut_step < int(0.30 * elut_total) else 1.5
@@ -4092,6 +4101,7 @@ def run_presto_v6(
             "batch": batch,
             "as_groups": as_groups,
             "hard_groups": hard_groups,
+            "hard_cache_parents": hard_cache_parents,
             "eff_k_hard": int(eff_k_hard),
             "apc_batch": apc_batch,
             "focal_g": float(focal_g),
@@ -4109,6 +4119,7 @@ def run_presto_v6(
         batch = payload["batch"]
         as_groups = payload["as_groups"]
         hard_groups = payload["hard_groups"]
+        hard_cache_parents = payload.get("hard_cache_parents") or []
         eff_k_hard = int(payload["eff_k_hard"])
         apc_batch = payload["apc_batch"]
         focal_g = float(payload["focal_g"])
@@ -4186,6 +4197,13 @@ def run_presto_v6(
                 k_hard_override=eff_k_hard,
             )
             batch.extend(hard_decoys)
+        elif eff_k_hard > 0 and hard_cache_parents:
+            cached_decoys, _ = otf.sample_cached_hard_decoys(
+                hard_cache_parents,
+                random.Random(int(seed) * 1_000_003 + int(step)),
+                k_hard_override=eff_k_hard,
+            )
+            batch.extend(cached_decoys)
         if torch.cuda.is_available():
             torch.cuda.reset_peak_memory_stats()
         metrics: dict[str, float] = {}
@@ -4840,6 +4858,7 @@ def main(
     strict_shard_accounting: bool = True,
     k_uniform_decoys: int = 4,
     k_uniform_final_decoys: int = 4,
+    hard_decoy_every_k_steps: int = 1,
     use_multipass_recipe: bool = True,
     use_torch_compile: bool = False,
     torch_compile_mode: str = "default",
@@ -4992,6 +5011,7 @@ def main(
         strict_shard_accounting=strict_shard_accounting,
         k_uniform_decoys=k_uniform_decoys,
         k_uniform_final_decoys=k_uniform_final_decoys,
+        hard_decoy_every_k_steps=hard_decoy_every_k_steps,
         use_multipass_recipe=use_multipass_recipe,
         use_torch_compile=use_torch_compile,
         torch_compile_mode=torch_compile_mode,

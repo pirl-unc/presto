@@ -963,3 +963,50 @@ def test_sliding_bidirectional_per_chunk_grid_matches_precompute_exactly() -> No
     assert set(grads_ref.keys()) == set(grads_chk.keys())
     for n, g_ref in grads_ref.items():
         assert torch.allclose(g_ref, grads_chk[n], atol=1e-4, rtol=1e-4), f"Grad mismatch on {n}"
+
+
+@pytest.mark.parametrize(
+    "q0_arch",
+    [
+        "sliding_softpocket",
+        "sliding_softpocket_fixed",
+        "sliding_bidirectional",
+        "pairformer_monotone_dp",
+        "pairformer_sinkhorn",
+    ],
+)
+def test_compile_v8_submodules_covers_binding_heads_and_clean_state_dict(q0_arch: str) -> None:
+    """compile_v8_submodules wraps hot binding blocks across G0-G4 with strict checkpoint parity."""
+    from presto.models.presto_v8 import clean_v8_state_dict, compile_v8_submodules
+
+    cfg = PrestoV8Config(
+        d_model=64,
+        n_layers=1,
+        n_heads=4,
+        d_ff=128,
+        q0_arch=q0_arch,
+        bidirectional_rounds=2,
+        pairformer_d_pair=16,
+        pairformer_n_layers=2,
+        groove_grid_mode="binding_groove",
+        unified_register_priors=True,
+        direct_pocket_bilinear=True,
+        direct_bilinear_rank=8,
+        register_free_energy_mode="occupancy_weighted_pocket_energy",
+    )
+    model = PrestoV8(cfg)
+    compiled = compile_v8_submodules(model, mode="default", dynamic=True)
+    assert "encoder" in compiled
+    assert "readout" in compiled
+    if q0_arch.startswith("sliding_"):
+        assert "q0_sliding_head.cand_fuse" in compiled
+        assert "q0_sliding_head.direct_bilinear" in compiled
+    if q0_arch == "sliding_bidirectional":
+        assert any("bidir_blocks" in name for name in compiled)
+    if q0_arch.startswith("pairformer_"):
+        assert any("q0_pairformer_head.layers" in name for name in compiled)
+
+    cleaned = clean_v8_state_dict(model.state_dict())
+    assert not any("_orig_mod." in k for k in cleaned)
+    fresh = PrestoV8(cfg)
+    fresh.load_state_dict(cleaned, strict=True)

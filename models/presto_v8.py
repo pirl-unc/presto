@@ -9585,10 +9585,28 @@ def compile_v8_submodules(
         if isinstance(sub, nn.Module):
             setattr(model, attr, compile_fn(sub, mode=mode, dynamic=dynamic))
             compiled.append(attr)
-    # Also compile pure-tensor PairformerLayer blocks (zero Python strings, full Inductor fusion)
+    # Also compile pure-tensor PairformerLayer & sliding-register hot blocks (zero Python strings!)
     pf_head = getattr(model, "q0_pairformer_head", None)
     if pf_head is not None and isinstance(getattr(pf_head, "layers", None), nn.ModuleList):
         for li in range(len(pf_head.layers)):
             pf_head.layers[li] = compile_fn(pf_head.layers[li], mode=mode, dynamic=dynamic)
         compiled.append(f"q0_pairformer_head.layers[0..{len(pf_head.layers) - 1}]")
+    sl_head = getattr(model, "q0_sliding_head", None)
+    if sl_head is not None:
+        bidir = getattr(sl_head, "bidir_blocks", None)
+        if isinstance(bidir, nn.ModuleList) and len(bidir) > 0:
+            for bi in range(len(bidir)):
+                bidir[bi] = compile_fn(bidir[bi], mode=mode, dynamic=dynamic)
+            compiled.append(f"q0_sliding_head.bidir_blocks[0..{len(bidir) - 1}]")
+        for sub_attr in (
+            "pep_rope_sa",
+            "cand_fuse",
+            "pocket_energy_proj",
+            "core_ordered_proj",
+            "direct_bilinear",
+        ):
+            sub_m = getattr(sl_head, sub_attr, None)
+            if isinstance(sub_m, nn.Module):
+                setattr(sl_head, sub_attr, compile_fn(sub_m, mode=mode, dynamic=dynamic))
+                compiled.append(f"q0_sliding_head.{sub_attr}")
     return compiled

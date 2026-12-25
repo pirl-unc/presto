@@ -335,3 +335,55 @@ def test_select_hard_decoys_oom_halves_chunk_and_recovers(tmp_path: Path) -> Non
     assert [o.peptide for o in sel_oom] == [o.peptide for o in sel_ref]
     assert any(cs > 32 for cs in model_oom.seen_chunk_sizes)
     assert model_oom.seen_chunk_sizes[-1] <= 32
+
+
+def test_cadenced_hard_decoy_cache_and_uniform_fallback(tmp_path: Path) -> None:
+    """Rolling hard-decoy cache serves exact k_hard counts on cached bags and falls back cleanly."""
+    import torch
+
+    prot_pq = _make_proteome_parquet(tmp_path / "prot_cache.parquet")
+    pos_c1 = [_make_pos_obs(f"c1_{i}", "GILGFVFTL", "I") for i in range(3)]
+    pos_c2 = [_make_pos_obs("c2_0", "PKYVKQNTLKLAT", "II")]
+
+    class _ScoreModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.p = torch.nn.Parameter(torch.zeros(1))
+
+        def forward_batch(
+            self,
+            chunk: list[Observation],
+            *,
+            compute_receptors: bool = False,
+            surface_only: bool = True,
+        ) -> dict[str, torch.Tensor]:
+            del compute_receptors, surface_only
+            return {
+                "row_log_n_surface": torch.tensor(
+                    [float(sum(ord(ch) for ch in o.peptide)) for o in chunk], dtype=torch.float32
+                )
+            }
+
+    sampler = OnTheFlyElutionDecoySampler(
+        proteome_parquet=prot_pq,
+        k_uniform=0,
+        k_same_protein=0,
+        k_hard=2,
+        hard_pool_size=12,
+    )
+    # Step 1 (mining step): mine only Class I positives -> populates Class I bag cache
+    cand_groups = sampler.sample_hard_candidates(pos_c1, random.Random(7))
+    mined, _ = sampler.select_hard_decoys(_ScoreModel(), cand_groups, chunk_size=64)
+    assert len(mined) == 6
+    mined_peps = {o.peptide for o in mined}
+
+    # Step 2 (non-mining cached step): pass BOTH Class I (cache hit) and Class II (cache miss)
+    cached, stats = sampler.sample_cached_hard_decoys(
+        [*pos_c1, *pos_c2], random.Random(9), k_hard_override=2
+    )
+    assert len(cached) == 8  # 3*2 Class I + 1*2 Class II = exact count invariance!
+    assert stats["hnm_cached_count"] == 6.0
+    assert stats["hnm_fallback_count"] == 2.0
+    c1_drawn = [o for o in cached if o.mhc[0].mhc_class == "I"]
+    assert all(o.peptide in mined_peps for o in c1_drawn)
+    assert all(o.value == 0.0 and o.peptide != "GILGFVFTL" for o in cached)
