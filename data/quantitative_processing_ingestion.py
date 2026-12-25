@@ -36,7 +36,7 @@ import json
 import math
 from pathlib import Path
 import re
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -540,6 +540,9 @@ def build_shapiro_2025_hap1_contrasts(
     )
     wt_df = agg[agg["condition_id"] == "hap1_wildtype"].set_index("pep_clean")
 
+    wt_med_d = wt_df["med_val"].to_dict()
+    wt_rep_d = wt_df["n_reps"].to_dict()
+
     observations: list[Observation] = []
     per_cond_stats: dict[str, dict[str, Any]] = {}
 
@@ -547,13 +550,15 @@ def build_shapiro_2025_hap1_contrasts(
         ko_df = agg[agg["condition_id"] == cond_id].set_index("pep_clean")
         if ko_df.empty:
             continue
+        ko_med_d = ko_df["med_val"].to_dict()
+        ko_rep_d = ko_df["n_reps"].to_dict()
         c_stat: Counter[str] = Counter()
         lfc_by_len: dict[int, list[float]] = {}
-        all_peps = sorted(set(wt_df.index) | set(ko_df.index))
+        all_peps = sorted(str(p) for p in (wt_med_d.keys() | ko_med_d.keys()))
 
         for pep in all_peps:
-            in_wt = pep in wt_df.index
-            in_ko = pep in ko_df.index
+            in_wt = pep in wt_med_d
+            in_ko = pep in ko_med_d
             accs = pep_accs.get(pep, [])
 
             # Bulk proteomics adjustment (median across mapped accessions if multiple)
@@ -561,8 +566,8 @@ def build_shapiro_2025_hap1_contrasts(
             bulk_lfc: float | None = float(np.median(b_vals)) if b_vals else None
 
             if in_wt and in_ko:
-                w_v = float(cast(Any, wt_df.at[pep, "med_val"]))
-                k_v = float(cast(Any, ko_df.at[pep, "med_val"]))
+                w_v = float(wt_med_d[pep])
+                k_v = float(ko_med_d[pep])
                 if not (w_v > 0 and k_v > 0):
                     continue
                 raw_lfc = math.log2(k_v / w_v)
@@ -578,7 +583,7 @@ def build_shapiro_2025_hap1_contrasts(
                 if bulk_lfc is not None:
                     c_stat["bulk_adjusted"] += 1
             elif in_ko and not in_wt:
-                if int(cast(Any, ko_df.at[pep, "n_reps"])) < min_censor_reps:
+                if int(ko_rep_d[pep]) < min_censor_reps:
                     c_stat["dropped_low_rep_gain"] += 1
                     continue
                 # Never emit positive B2M-KO gains (non-specific IP background!)
@@ -596,7 +601,7 @@ def build_shapiro_2025_hap1_contrasts(
                 c_stat["right_censored_gain"] += 1
             else:
                 # in_wt and not in_ko
-                if int(cast(Any, wt_df.at[pep, "n_reps"])) < min_censor_reps:
+                if int(wt_rep_d[pep]) < min_censor_reps:
                     c_stat["dropped_low_rep_loss"] += 1
                     continue
                 if bulk_lfc is not None and bulk_lfc < -2.0:
@@ -904,9 +909,9 @@ def build_stopfer_2020_hipmhc_contrasts(
             0
         ) or ctrl_id not in agg.index.get_level_values(0):
             continue
-        trt_s = agg.loc[cond_id]
-        ctrl_s = agg.loc[ctrl_id]
-        common = sorted(trt_s.index.intersection(ctrl_s.index))
+        trt_d = agg.loc[cond_id].to_dict()
+        ctrl_d = agg.loc[ctrl_id].to_dict()
+        common = sorted(trt_d.keys() & ctrl_d.keys())
         mhc_tuple = mhc_by_line.get(line_name, ())
         if not mhc_tuple:
             continue
@@ -919,7 +924,7 @@ def build_stopfer_2020_hipmhc_contrasts(
             if il_norm(pep) in excl or (is_protected is not None and is_protected(pep)):
                 stats["dropped_val_test_leak"] += 1
                 continue
-            tv, cv = float(trt_s[pep]), float(ctrl_s[pep])
+            tv, cv = float(trt_d[pep]), float(ctrl_d[pep])
             if not (tv > 0 and cv > 0):
                 continue
             lfc = math.log2(tv / cv)
@@ -1302,24 +1307,24 @@ def build_hitlist_quant_ms_generic_contrasts(
         ds_obs_start = len(observations)
         per_cond: dict[str, dict[str, int]] = {}
 
-        for cm in cast(list[dict[str, Any]], cond_meta.to_dict(orient="records")):
-            cond_id = str(cm["condition_id"])
-            ctrl_id = str(cm["control_condition_id"])
-            pool_name = str(cm["measured_pool"] or "")
-            mhc_cls = str(cm["mhc_class"])
-            cell_line = str(cm["cell_line_name"] or "").strip()
-            pmid = str(cm["pmid"] or "").strip()
+        for cm in cond_meta.itertuples(index=False):
+            cond_id = str(cm.condition_id)
+            ctrl_id = str(cm.control_condition_id)
+            pool_name = str(cm.measured_pool or "")
+            mhc_cls = str(cm.mhc_class)
+            cell_line = str(cm.cell_line_name or "").strip()
+            pmid = str(cm.pmid or "").strip()
 
             mapped = _map_perturbation_to_context(
-                str(cm["perturbation_target"] or ""),
-                str(cm["perturbation_mode"] or ""),
+                str(cm.perturbation_target or ""),
+                str(cm.perturbation_mode or ""),
                 cond_id,
             )
             if mapped is None:
                 continue
             interventions, cytokines, components, ctrl_i, ctrl_c, ctrl_comp = mapped
 
-            alleles = _split_semicolon_tokens(cm["mhc_allele_set"])
+            alleles = _split_semicolon_tokens(cm.mhc_allele_set)
             if not alleles and cell_line in _CELL_LINE_ALLELE_FALLBACKS:
                 alleles = list(_CELL_LINE_ALLELE_FALLBACKS[cell_line])
             mhc_tuple = resolve_mhc_tuple(alleles, resolver, mhc_class=mhc_cls)
@@ -1358,10 +1363,10 @@ def build_hitlist_quant_ms_generic_contrasts(
                 & (ctrl_df["quantitative_value"] > 0)
             ]
 
-            trt_med = trt_obs.groupby("pep_clean")["quantitative_value"].median()
-            trt_cnt = trt_obs.groupby("pep_clean")["quantitative_value"].size()
-            ctrl_med = ctrl_obs.groupby("pep_clean")["quantitative_value"].median()
-            ctrl_cnt = ctrl_obs.groupby("pep_clean")["quantitative_value"].size()
+            trt_med = trt_obs.groupby("pep_clean")["quantitative_value"].median().to_dict()
+            trt_cnt = trt_obs.groupby("pep_clean")["quantitative_value"].size().to_dict()
+            ctrl_med = ctrl_obs.groupby("pep_clean")["quantitative_value"].median().to_dict()
+            ctrl_cnt = ctrl_obs.groupby("pep_clean")["quantitative_value"].size().to_dict()
 
             trt_unobs = set(
                 trt_df[trt_df["value_status"].isin(["zero_reported", "missing"])]["pep_clean"]
@@ -1370,7 +1375,7 @@ def build_hitlist_quant_ms_generic_contrasts(
                 ctrl_df[ctrl_df["value_status"].isin(["zero_reported", "missing"])]["pep_clean"]
             )
 
-            all_peps = sorted(set(trt_med.index) | set(ctrl_med.index))
+            all_peps = sorted(str(p) for p in (trt_med.keys() | ctrl_med.keys()))
             plex_id = f"{ds}:{cond_id}:{pool_name}" if pool_name else f"{ds}:{cond_id}"
             n_exact = n_gain = n_loss = 0
 
@@ -1384,8 +1389,8 @@ def build_hitlist_quant_ms_generic_contrasts(
                     stats["dropped_val_test_leak"] += 1
                     continue
 
-                in_trt = pep in trt_med.index
-                in_ctrl = pep in ctrl_med.index
+                in_trt = pep in trt_med
+                in_ctrl = pep in ctrl_med
                 if in_trt and in_ctrl:
                     tv, cv = float(trt_med[pep]), float(ctrl_med[pep])
                     lfc = math.log2(tv / cv)
@@ -1454,8 +1459,8 @@ def build_hitlist_quant_ms_generic_contrasts(
                             "mhc_class": mhc_cls,
                             "condition_id": cond_id,
                             "control_condition_id": ctrl_id,
-                            "perturbation_target": str(cm["perturbation_target"] or ""),
-                            "perturbation_mode": str(cm["perturbation_mode"] or ""),
+                            "perturbation_target": str(cm.perturbation_target or ""),
+                            "perturbation_mode": str(cm.perturbation_mode or ""),
                         },
                     )
                 )
@@ -1550,13 +1555,13 @@ def build_mapp_proteasome_contrasts(
         )
         ds_start = len(observations)
         per_cond: dict[str, dict[str, int]] = {}
-        for cm in cast(list[dict[str, Any]], cond_meta.to_dict(orient="records")):
-            cond_id = str(cm["condition_id"])
-            ctrl_id = str(cm["control_condition_id"])
-            pmid = str(cm["pmid"] or "").strip()
+        for cm in cond_meta.itertuples(index=False):
+            cond_id = str(cm.condition_id)
+            ctrl_id = str(cm.control_condition_id)
+            pmid = str(cm.pmid or "").strip()
             mapped = _map_perturbation_to_context(
-                str(cm["perturbation_target"] or ""),
-                str(cm["perturbation_mode"] or ""),
+                str(cm.perturbation_target or ""),
+                str(cm.perturbation_mode or ""),
                 cond_id,
             )
             if mapped is None:
@@ -1589,10 +1594,10 @@ def build_mapp_proteasome_contrasts(
                 & (ctrl_df["quantitative_value"].notna())
                 & (ctrl_df["quantitative_value"] > 0)
             ]
-            trt_med = trt_obs.groupby("pep_clean")["quantitative_value"].median()
-            trt_cnt = trt_obs.groupby("pep_clean")["quantitative_value"].size()
-            ctrl_med = ctrl_obs.groupby("pep_clean")["quantitative_value"].median()
-            ctrl_cnt = ctrl_obs.groupby("pep_clean")["quantitative_value"].size()
+            trt_med = trt_obs.groupby("pep_clean")["quantitative_value"].median().to_dict()
+            trt_cnt = trt_obs.groupby("pep_clean")["quantitative_value"].size().to_dict()
+            ctrl_med = ctrl_obs.groupby("pep_clean")["quantitative_value"].median().to_dict()
+            ctrl_cnt = ctrl_obs.groupby("pep_clean")["quantitative_value"].size().to_dict()
             trt_unobs = set(
                 trt_df[trt_df["value_status"].isin(["zero_reported", "missing"])]["pep_clean"]
             )
@@ -1603,7 +1608,7 @@ def build_mapp_proteasome_contrasts(
             # Wolf-Levy 2018 main table stores log10 median intensity; convert differences cleanly
             is_log10 = ds == "wolf_levy_2018_mapp"
             n_exact = n_gain = n_loss = 0
-            for pep in sorted(set(trt_med.index) | set(ctrl_med.index)):
+            for pep in sorted(str(p) for p in (trt_med.keys() | ctrl_med.keys())):
                 if not is_valid_peptide(pep, mhc_class="I", min_len=8, max_len=25):
                     stats["dropped_invalid_pep"] += 1
                     continue
@@ -1612,8 +1617,8 @@ def build_mapp_proteasome_contrasts(
                 ):
                     stats["dropped_val_test_leak"] += 1
                     continue
-                in_trt = pep in trt_med.index
-                in_ctrl = pep in ctrl_med.index
+                in_trt = pep in trt_med
+                in_ctrl = pep in ctrl_med
                 if in_trt and in_ctrl:
                     tv, cv = float(trt_med[pep]), float(ctrl_med[pep])
                     lfc = (tv - cv) * math.log2(10.0) if is_log10 else math.log2(tv / cv)
@@ -1679,8 +1684,8 @@ def build_mapp_proteasome_contrasts(
                             "dataset_id": ds,
                             "condition_id": cond_id,
                             "control_condition_id": ctrl_id,
-                            "perturbation_target": str(cm["perturbation_target"] or ""),
-                            "perturbation_mode": str(cm["perturbation_mode"] or ""),
+                            "perturbation_target": str(cm.perturbation_target or ""),
+                            "perturbation_mode": str(cm.perturbation_mode or ""),
                         },
                     )
                 )
@@ -1778,9 +1783,16 @@ def build_mechanistic_processing_v1(
                 continue
             wt_g = ga[ga["perturbation_mode"].fillna("none") == "none"]
             lof_g = ga[ga["perturbation_mode"].fillna("") == "loss_of_function"]
-            wt_med = wt_g[wt_g["quant_value"] > 0].groupby("pep_clean")["quant_value"].median()
-            lof_med = lof_g[lof_g["quant_value"] > 0].groupby("pep_clean")["quant_value"].median()
-            for pep in sorted(wt_med.index.intersection(lof_med.index)):
+            wt_med = (
+                wt_g[wt_g["quant_value"] > 0].groupby("pep_clean")["quant_value"].median().to_dict()
+            )
+            lof_med = (
+                lof_g[lof_g["quant_value"] > 0]
+                .groupby("pep_clean")["quant_value"]
+                .median()
+                .to_dict()
+            )
+            for pep in sorted(str(p) for p in (wt_med.keys() & lof_med.keys())):
                 if not is_valid_peptide(pep, mhc_class="I", min_len=8, max_len=25):
                     stats_m["dropped_invalid_pep"] += 1
                     continue
@@ -1833,19 +1845,19 @@ def build_mechanistic_processing_v1(
         teipp["pep_clean"] = teipp["peptide"].astype(str).str.strip().str.upper()
         stats_t: Counter[str] = Counter()
         t_start = len(observations)
-        for row in cast(list[dict[str, Any]], teipp.to_dict(orient="records")):
-            pep = str(row["pep_clean"])
+        for row in teipp.itertuples(index=False):
+            pep = str(row.pep_clean)
             if not is_valid_peptide(pep, mhc_class="I", min_len=8, max_len=25):
                 stats_t["dropped_invalid_pep"] += 1
                 continue
             if il_norm(pep) in excl or (is_protected is not None and is_protected(pep, "I")):
                 stats_t["dropped_val_test_leak"] += 1
                 continue
-            alleles = _split_semicolon_tokens(row["mhc_allele_set"])
+            alleles = _split_semicolon_tokens(row.mhc_allele_set)
             mhc_tuple = resolve_mhc_tuple(alleles, resolver, mhc_class="I")
             if not mhc_tuple:
                 continue
-            accs = extract_uniprot_accessions(row.get("substrate_uniprot"))
+            accs = extract_uniprot_accessions(getattr(row, "substrate_uniprot", None))
             src_n, src_c, n_term, c_term = lookup_flanks(pep, accs, prot_idx)
             ctx = Context(
                 source_n=src_n,
@@ -1855,7 +1867,7 @@ def build_mechanistic_processing_v1(
                 interventions={"knockout:TAP1": ContextAssertion("present")},
                 source_localization="er_lumen_signal",
             )
-            obs_id = _stable_obs_id("marijt2018_teipp", str(row["mhc_allele_set"]), pep)
+            obs_id = _stable_obs_id("marijt2018_teipp", str(row.mhc_allele_set), pep)
             observations.append(
                 _make_quant_observation(
                     obs_id=obs_id,

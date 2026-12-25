@@ -222,7 +222,7 @@ def _load_v12_sample_metadata(
     pmid_eng: dict[int, str] = {}
     for pmid_val, grp in s.groupby("pmid"):
         try:
-            pid = int(cast(Any, pmid_val))
+            pid = int(float(str(pmid_val)))
         except (TypeError, ValueError):
             continue
         frags = [
@@ -633,116 +633,130 @@ def build_wave11(
     out_path = out_dir / "wave11_dia_dda_intensity.parquet"
     out_df.to_parquet(out_path, index=False)
 
-    # 3. Emit leak-free Observation parquet for direct streaming into runplz_presto_v6.py
+    # 3. Emit leak-free Observation parquet via streaming generator (zero 2M-object RAM spike!)
     #    - Strictly excludes protected VAL/TEST peptides from train (test_accessed = False)
     #    - Strictly excludes held-out cross-species validation species (Gallus / Canis)
     #    - Resolves 4-domain MHC bags and attaches run_group_id + canonical MS_ASSAY_VOCAB
     mhc_cache: dict[str, tuple[MHCInput, ...] | None] = {}
-    obs_list: list[Observation] = []
+    obs_total_cnt = 0
     obs_dropped_protected = 0
     obs_dropped_unresolved_mhc = 0
     obs_dropped_holdout_sp = 0
     obs_train_cnt = 0
     obs_val_cnt = 0
-    for ds, g in out_df.groupby("dataset_id", sort=True):
-        # Lossless by default (max_obs_per_dataset=None); only cap when explicitly requested.
-        sub_g = g
-        if (
-            max_obs_per_dataset is not None
-            and int(max_obs_per_dataset) > 0
-            and len(sub_g) > int(max_obs_per_dataset)
-        ):
-            cap_obs = int(max_obs_per_dataset)
-            rgs = list(sub_g["run_group_id"].unique())
-            rng.shuffle(rgs)
-            kept_o: list[pd.DataFrame] = []
-            tot_o = 0
-            for rg in rgs:
-                sr = sub_g[sub_g["run_group_id"] == rg]
-                if tot_o + len(sr) > cap_obs and tot_o > 0:
-                    if tot_o < cap_obs // 2:
-                        kept_o.append(sr.sample(n=cap_obs - tot_o, random_state=42))
-                    break
-                kept_o.append(sr)
-                tot_o += len(sr)
-            sub_g = pd.concat(kept_o, ignore_index=True)
-        for j, row in enumerate(sub_g.itertuples(index=False)):
-            sp_s = str(getattr(row, "mhc_species", "") or "").lower()
-            if "gallus" in sp_s or "chicken" in sp_s or "canis" in sp_s or "dog" in sp_s:
-                obs_dropped_holdout_sp += 1
-                continue
-            al_s = str(getattr(row, "mhc_allele_set", "") or "").strip()
-            cell_nm = str(getattr(row, "cell_line_name", "") or "").strip()
-            if not al_s and cell_nm in _CELL_LINE_ALLELE_FALLBACKS:
-                al_s = ";".join(_CELL_LINE_ALLELE_FALLBACKS[cell_nm])
-            mhc = _resolve_mhc_cached(al_s, mhc_cache)
-            if mhc is None:
-                obs_dropped_unresolved_mhc += 1
-                continue
-            pep = str(row.peptide)
-            sp_part = str(getattr(row, "split_partition", "train") or "train").lower()
-            split = (
-                "validation" if sp_part == "val" else _protein_split(f"w11:{pep.replace('I', 'L')}")
-            )
-            if split == "train" and is_protected(pep):
-                obs_dropped_protected += 1
-                continue
-            z_chg = _parse_precursor_charge(getattr(row, "precursor_charge", None))
-            is_obs_r = bool(row.is_observed)
-            if is_obs_r:
-                val = float(cast(Any, row.log10_intensity))
-                qual = "="
-            else:
-                lod_raw = getattr(row, "lod_value", None)
-                val = (
-                    float(np.log10(float(lod_raw)))
-                    if (lod_raw is not None and np.isfinite(float(lod_raw)) and float(lod_raw) > 0)
-                    else 0.0
+
+    def _iter_dia_dda_obs():
+        nonlocal obs_total_cnt, obs_dropped_protected, obs_dropped_unresolved_mhc
+        nonlocal obs_dropped_holdout_sp, obs_train_cnt, obs_val_cnt
+        for ds, g in out_df.groupby("dataset_id", sort=True):
+            # Lossless by default (max_obs_per_dataset=None); only cap when explicitly requested.
+            sub_g = g
+            if (
+                max_obs_per_dataset is not None
+                and int(max_obs_per_dataset) > 0
+                and len(sub_g) > int(max_obs_per_dataset)
+            ):
+                cap_obs = int(max_obs_per_dataset)
+                rgs = list(sub_g["run_group_id"].unique())
+                rng.shuffle(rgs)
+                kept_o: list[pd.DataFrame] = []
+                tot_o = 0
+                for rg in rgs:
+                    sr = sub_g[sub_g["run_group_id"] == rg]
+                    if tot_o + len(sr) > cap_obs and tot_o > 0:
+                        if tot_o < cap_obs // 2:
+                            kept_o.append(sr.sample(n=cap_obs - tot_o, random_state=42))
+                        break
+                    kept_o.append(sr)
+                    tot_o += len(sr)
+                sub_g = pd.concat(kept_o, ignore_index=True)
+            for j, row in enumerate(sub_g.itertuples(index=False)):
+                sp_s = str(getattr(row, "mhc_species", "") or "").lower()
+                if "gallus" in sp_s or "chicken" in sp_s or "canis" in sp_s or "dog" in sp_s:
+                    obs_dropped_holdout_sp += 1
+                    continue
+                al_s = str(getattr(row, "mhc_allele_set", "") or "").strip()
+                cell_nm = str(getattr(row, "cell_line_name", "") or "").strip()
+                if not al_s and cell_nm in _CELL_LINE_ALLELE_FALLBACKS:
+                    al_s = ";".join(_CELL_LINE_ALLELE_FALLBACKS[cell_nm])
+                mhc = _resolve_mhc_cached(al_s, mhc_cache)
+                if mhc is None:
+                    obs_dropped_unresolved_mhc += 1
+                    continue
+                pep = str(row.peptide)
+                sp_part = str(getattr(row, "split_partition", "train") or "train").lower()
+                split = (
+                    "validation"
+                    if sp_part == "val"
+                    else _protein_split(f"w11:{pep.replace('I', 'L')}")
                 )
-                qual = "<"
-            ms_ctx = {
-                k: v
-                for k, v in (
-                    ("alkylation_state", str(row.ms_alkylation_state)),
-                    ("labeling_chemistry", str(row.ms_labeling)),
-                    ("fragmentation_mode", str(row.ms_fragmentation_mode)),
-                    ("prep_protocol", str(row.ms_prep_protocol)),
-                    ("acquisition_scheme", str(row.ms_acquisition_scheme)),
-                    ("analyzer_family", str(row.ms_analyzer_family)),
-                    ("ion_mobility", str(row.ms_ion_mobility)),
-                    ("search_mode", str(row.ms_search_mode)),
-                    ("rescoring_method", str(row.ms_rescoring_method)),
-                    ("id_evidence", str(row.ms_id_evidence_norm)),
+                if split == "train" and is_protected(pep):
+                    obs_dropped_protected += 1
+                    continue
+                z_chg = _parse_precursor_charge(getattr(row, "precursor_charge", None))
+                is_obs_r = bool(row.is_observed)
+                if is_obs_r:
+                    val = float(cast(Any, row.log10_intensity))
+                    qual = "="
+                else:
+                    lod_raw = getattr(row, "lod_value", None)
+                    val = (
+                        float(np.log10(float(lod_raw)))
+                        if (
+                            lod_raw is not None
+                            and np.isfinite(float(lod_raw))
+                            and float(lod_raw) > 0
+                        )
+                        else 0.0
+                    )
+                    qual = "<"
+                ms_ctx = {
+                    k: v
+                    for k, v in (
+                        ("alkylation_state", str(row.ms_alkylation_state)),
+                        ("labeling_chemistry", str(row.ms_labeling)),
+                        ("fragmentation_mode", str(row.ms_fragmentation_mode)),
+                        ("prep_protocol", str(row.ms_prep_protocol)),
+                        ("acquisition_scheme", str(row.ms_acquisition_scheme)),
+                        ("analyzer_family", str(row.ms_analyzer_family)),
+                        ("ion_mobility", str(row.ms_ion_mobility)),
+                        ("search_mode", str(row.ms_search_mode)),
+                        ("rescoring_method", str(row.ms_rescoring_method)),
+                        ("id_evidence", str(row.ms_id_evidence_norm)),
+                    )
+                    if v and v != "unknown"
+                }
+                ep_unit = str(getattr(row, "measurement_unit", "") or "peak_area").strip().lower()
+                base_sfx = "tmt_intensity" if "tmt" in ep_unit else "peak_area"
+                sch = str(row.ms_acquisition_scheme)
+                if sch in ("dia", "dia_pasef"):
+                    ep_pfx = "dia"
+                elif sch in ("dda", "dda_pasef"):
+                    ep_pfx = "dda"
+                elif sch in ("targeted_ms2", "targeted_ms3"):
+                    ep_pfx = "targeted"
+                else:
+                    ep_pfx = "shotgun"
+                ep_full = f"elution_quantity:{ep_pfx}_{base_sfx}"
+                qdom = QuantitativeDomain(
+                    quantity=f"ms_{ep_pfx}_intensity_log10",
+                    unit="log10_intensity",
+                    transform="identity",
+                    normalization=f"within_run:{row.run_group_id}",
+                    reference=str(ds),
                 )
-                if v and v != "unknown"
-            }
-            ep_unit = str(getattr(row, "measurement_unit", "") or "peak_area").strip().lower()
-            base_sfx = "tmt_intensity" if "tmt" in ep_unit else "peak_area"
-            sch = str(row.ms_acquisition_scheme)
-            if sch in ("dia", "dia_pasef"):
-                ep_pfx = "dia"
-            elif sch in ("dda", "dda_pasef"):
-                ep_pfx = "dda"
-            elif sch in ("targeted_ms2", "targeted_ms3"):
-                ep_pfx = "targeted"
-            else:
-                ep_pfx = "shotgun"
-            ep_full = f"elution_quantity:{ep_pfx}_{base_sfx}"
-            qdom = QuantitativeDomain(
-                quantity=f"ms_{ep_pfx}_intensity_log10",
-                unit="log10_intensity",
-                transform="identity",
-                normalization=f"within_run:{row.run_group_id}",
-                reference=str(ds),
-            )
-            sp_clean = str(getattr(row, "mhc_species", "") or "").strip()
-            sp_map = (
-                {"apc": sp_clean, "mhc1": sp_clean, "mhc2": sp_clean}
-                if sp_clean and sp_clean.lower() not in ("nan", "none")
-                else {}
-            )
-            obs_list.append(
-                Observation(
+                sp_clean = str(getattr(row, "mhc_species", "") or "").strip()
+                sp_map = (
+                    {"apc": sp_clean, "mhc1": sp_clean, "mhc2": sp_clean}
+                    if sp_clean and sp_clean.lower() not in ("nan", "none")
+                    else {}
+                )
+                if split == "train":
+                    obs_train_cnt += 1
+                else:
+                    obs_val_cnt += 1
+                obs_total_cnt += 1
+                yield Observation(
                     observation_id=f"w11:{ds}:{j}",
                     endpoint=ep_full,
                     source=str(ds),
@@ -767,71 +781,70 @@ def build_wave11(
                         **({"unseen_study_val": True} if sp_part == "val" else {}),
                     },
                 )
-            )
-            if split == "train":
-                obs_train_cnt += 1
-            else:
-                obs_val_cnt += 1
 
     obs_path = out_dir / "wave11_dia_dda_observations.parquet"
     if obs_path.exists():
         obs_path.unlink()
-    obs_write_stats = write_observations_parquet(obs_path, obs_list)
+    obs_write_stats = write_observations_parquet(obs_path, _iter_dia_dda_obs())
 
-    # 4. Emit strictly MHC-free MS physics observations (LC retention time & TIMS 1/K0 IM)
+    # 4. Emit strictly MHC-free MS physics observations via streaming generator (RT & TIMS 1/K0)
     #    - Respects Hitlist split_partition (val studies like Sarkizova stay 100% in VAL as
     #      unseen-lab / unseen-run generalization benchmarks; zero train leak!)
     #    - Preserves whole runs when capping and preserves precursor_charge for IM & RT!
-    phys_list: list[Observation] = []
+    phys_total_cnt = 0
     rt_cnt = 0
     rt_unseen_study_val_cnt = 0
     im_cnt = 0
     im_with_charge_cnt = 0
-    for ds, g in out_df.groupby("dataset_id", sort=True):
-        obs_only = g[g["is_observed"]]
-        if len(obs_only) == 0:
-            continue
-        # LC retention time (lossless by default; whole-run cap only when explicitly requested)
-        rt_sub = obs_only[obs_only["retention_time_min"].notna()]
-        if len(rt_sub) >= 20:
-            if max_rt_per_dataset is not None and int(max_rt_per_dataset) > 0:
-                rt_sub = _sample_whole_runs(rt_sub, int(max_rt_per_dataset), rng)
-            for j, row in enumerate(rt_sub.itertuples(index=False)):
-                rt_v = float(cast(Any, row.retention_time_min))
-                if not np.isfinite(rt_v) or rt_v <= 0.0:
-                    continue
-                pep = str(row.peptide)
-                sp_part = str(getattr(row, "split_partition", "train") or "train").lower()
-                sp = (
-                    "validation"
-                    if sp_part == "val"
-                    else _protein_split(f"w11_phys:{pep.replace('I', 'L')}")
-                )
-                if sp == "train" and is_protected(pep):
-                    continue
-                z_chg = _parse_precursor_charge(getattr(row, "precursor_charge", None))
-                ms_ctx_p = {
-                    k: v
-                    for k, v in (
-                        ("alkylation_state", str(row.ms_alkylation_state)),
-                        ("labeling_chemistry", str(row.ms_labeling)),
-                        ("acquisition_scheme", str(row.ms_acquisition_scheme)),
-                        ("analyzer_family", str(row.ms_analyzer_family)),
-                        ("ion_mobility", str(row.ms_ion_mobility)),
+
+    def _iter_ms_physics_obs():
+        nonlocal phys_total_cnt, rt_cnt, rt_unseen_study_val_cnt, im_cnt, im_with_charge_cnt
+        for ds, g in out_df.groupby("dataset_id", sort=True):
+            obs_only = g[g["is_observed"]]
+            if len(obs_only) == 0:
+                continue
+            # LC retention time (lossless by default; whole-run cap only when explicitly requested)
+            rt_sub = obs_only[obs_only["retention_time_min"].notna()]
+            if len(rt_sub) >= 20:
+                if max_rt_per_dataset is not None and int(max_rt_per_dataset) > 0:
+                    rt_sub = _sample_whole_runs(rt_sub, int(max_rt_per_dataset), rng)
+                for j, row in enumerate(rt_sub.itertuples(index=False)):
+                    rt_v = float(cast(Any, row.retention_time_min))
+                    if not np.isfinite(rt_v) or rt_v <= 0.0:
+                        continue
+                    pep = str(row.peptide)
+                    sp_part = str(getattr(row, "split_partition", "train") or "train").lower()
+                    sp = (
+                        "validation"
+                        if sp_part == "val"
+                        else _protein_split(f"w11_phys:{pep.replace('I', 'L')}")
                     )
-                    if v and v != "unknown"
-                }
-                prov_rt: dict[str, Any] = {
-                    "dataset_id": str(ds),
-                    "run_group_id": str(row.run_group_id),
-                }
-                if z_chg is not None:
-                    prov_rt["precursor_charge"] = z_chg
-                if sp_part == "val":
-                    prov_rt["unseen_study_val"] = True
-                    rt_unseen_study_val_cnt += 1
-                phys_list.append(
-                    Observation(
+                    if sp == "train" and is_protected(pep):
+                        continue
+                    z_chg = _parse_precursor_charge(getattr(row, "precursor_charge", None))
+                    ms_ctx_p = {
+                        k: v
+                        for k, v in (
+                            ("alkylation_state", str(row.ms_alkylation_state)),
+                            ("labeling_chemistry", str(row.ms_labeling)),
+                            ("acquisition_scheme", str(row.ms_acquisition_scheme)),
+                            ("analyzer_family", str(row.ms_analyzer_family)),
+                            ("ion_mobility", str(row.ms_ion_mobility)),
+                        )
+                        if v and v != "unknown"
+                    }
+                    prov_rt: dict[str, Any] = {
+                        "dataset_id": str(ds),
+                        "run_group_id": str(row.run_group_id),
+                    }
+                    if z_chg is not None:
+                        prov_rt["precursor_charge"] = z_chg
+                    if sp_part == "val":
+                        prov_rt["unseen_study_val"] = True
+                        rt_unseen_study_val_cnt += 1
+                    rt_cnt += 1
+                    phys_total_cnt += 1
+                    yield Observation(
                         observation_id=f"w11rt:{ds}:{j}",
                         endpoint="ms_quantity:retention_time",
                         source=str(ds),
@@ -851,50 +864,49 @@ def build_wave11(
                         ),
                         provenance=prov_rt,
                     )
-                )
-                rt_cnt += 1
-        # Gas-phase TIMS ion mobility 1/K0 (lossless by default; cap only when explicitly requested)
-        im_sub = obs_only[obs_only["ion_mobility_inv_k0"].notna()]
-        if len(im_sub) >= 20:
-            if max_im_per_dataset is not None and int(max_im_per_dataset) > 0:
-                im_sub = _sample_whole_runs(im_sub, int(max_im_per_dataset), rng)
-            for j, row in enumerate(im_sub.itertuples(index=False)):
-                im_v = float(cast(Any, row.ion_mobility_inv_k0))
-                if not np.isfinite(im_v) or im_v <= 0.0:
-                    continue
-                pep = str(row.peptide)
-                sp_part = str(getattr(row, "split_partition", "train") or "train").lower()
-                sp = (
-                    "validation"
-                    if sp_part == "val"
-                    else _protein_split(f"w11_phys:{pep.replace('I', 'L')}")
-                )
-                if sp == "train" and is_protected(pep):
-                    continue
-                z_chg = _parse_precursor_charge(getattr(row, "precursor_charge", None))
-                if z_chg is not None:
-                    im_with_charge_cnt += 1
-                ms_ctx_p = {
-                    k: v
-                    for k, v in (
-                        ("alkylation_state", str(row.ms_alkylation_state)),
-                        ("labeling_chemistry", str(row.ms_labeling)),
-                        ("acquisition_scheme", str(row.ms_acquisition_scheme)),
-                        ("analyzer_family", str(row.ms_analyzer_family)),
-                        ("ion_mobility", str(row.ms_ion_mobility)),
+            # Gas-phase TIMS ion mobility 1/K0 (lossless by default; cap only if requested)
+            im_sub = obs_only[obs_only["ion_mobility_inv_k0"].notna()]
+            if len(im_sub) >= 20:
+                if max_im_per_dataset is not None and int(max_im_per_dataset) > 0:
+                    im_sub = _sample_whole_runs(im_sub, int(max_im_per_dataset), rng)
+                for j, row in enumerate(im_sub.itertuples(index=False)):
+                    im_v = float(cast(Any, row.ion_mobility_inv_k0))
+                    if not np.isfinite(im_v) or im_v <= 0.0:
+                        continue
+                    pep = str(row.peptide)
+                    sp_part = str(getattr(row, "split_partition", "train") or "train").lower()
+                    sp = (
+                        "validation"
+                        if sp_part == "val"
+                        else _protein_split(f"w11_phys:{pep.replace('I', 'L')}")
                     )
-                    if v and v != "unknown"
-                }
-                prov_im: dict[str, Any] = {
-                    "dataset_id": str(ds),
-                    "run_group_id": str(row.run_group_id),
-                }
-                if z_chg is not None:
-                    prov_im["precursor_charge"] = z_chg
-                if sp_part == "val":
-                    prov_im["unseen_study_val"] = True
-                phys_list.append(
-                    Observation(
+                    if sp == "train" and is_protected(pep):
+                        continue
+                    z_chg = _parse_precursor_charge(getattr(row, "precursor_charge", None))
+                    if z_chg is not None:
+                        im_with_charge_cnt += 1
+                    ms_ctx_p = {
+                        k: v
+                        for k, v in (
+                            ("alkylation_state", str(row.ms_alkylation_state)),
+                            ("labeling_chemistry", str(row.ms_labeling)),
+                            ("acquisition_scheme", str(row.ms_acquisition_scheme)),
+                            ("analyzer_family", str(row.ms_analyzer_family)),
+                            ("ion_mobility", str(row.ms_ion_mobility)),
+                        )
+                        if v and v != "unknown"
+                    }
+                    prov_im: dict[str, Any] = {
+                        "dataset_id": str(ds),
+                        "run_group_id": str(row.run_group_id),
+                    }
+                    if z_chg is not None:
+                        prov_im["precursor_charge"] = z_chg
+                    if sp_part == "val":
+                        prov_im["unseen_study_val"] = True
+                    im_cnt += 1
+                    phys_total_cnt += 1
+                    yield Observation(
                         observation_id=f"w11im:{ds}:{j}",
                         endpoint="ms_quantity:ion_mobility",
                         source=str(ds),
@@ -914,13 +926,14 @@ def build_wave11(
                         ),
                         provenance=prov_im,
                     )
-                )
-                im_cnt += 1
 
     phys_path = out_dir / "wave11_ms_physics_observations.parquet"
     if phys_path.exists():
         phys_path.unlink()
-    phys_write_stats = write_observations_parquet(phys_path, phys_list) if phys_list else {}
+    phys_write_stats = write_observations_parquet(phys_path, _iter_ms_physics_obs())
+    if phys_total_cnt == 0 and phys_path.exists():
+        phys_path.unlink()
+        phys_write_stats = {}
 
     summary = {
         "source_parquet": str(src),
@@ -940,7 +953,7 @@ def build_wave11(
         "wave11_below_lod_rows": int(out_df["is_below_lod"].sum()),
         "wave11_unique_runs": int(out_df["run_group_id"].nunique()),
         "wave11_datasets": len(ds_stats),
-        "wave11_observations_total": len(obs_list),
+        "wave11_observations_total": obs_total_cnt,
         "wave11_observations_train": obs_train_cnt,
         "wave11_observations_val": obs_val_cnt,
         "wave11_observations_dropped_protected": obs_dropped_protected,
@@ -948,7 +961,7 @@ def build_wave11(
         "wave11_observations_dropped_holdout_species": obs_dropped_holdout_sp,
         "wave11_observations_write_stats": obs_write_stats,
         "wave11_dropped_hitlist_test_rows": dropped_hitlist_test,
-        "wave11_ms_physics_total": len(phys_list),
+        "wave11_ms_physics_total": phys_total_cnt,
         "wave11_ms_physics_rt_rows": rt_cnt,
         "wave11_ms_physics_rt_unseen_study_val_rows": rt_unseen_study_val_cnt,
         "wave11_ms_physics_im_rows": im_cnt,

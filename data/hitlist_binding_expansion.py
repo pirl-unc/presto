@@ -72,6 +72,8 @@ class ProtectedIdentityIndex:
         self.exact: set[str] = set()
         self.eightmers: set[str] = set()
         self._halves: dict[tuple[int, int, str], set[str]] = defaultdict(set)
+        self._reason_cache: dict[str, str | None] = {}
+        self._reason_cache_max = 500_000
         for raw in peptides:
             s = raw.strip().upper()
             if not s or not (set(s) <= AA_SET):
@@ -88,19 +90,31 @@ class ProtectedIdentityIndex:
     def reason(self, peptide: str) -> str | None:
         """Return embargo collision reason ('exact', 'shared8mer', 'hamming1') or None."""
         s = peptide.strip().upper()
+        if s in self._reason_cache:
+            return self._reason_cache[s]
+        res: str | None = None
         if s in self.exact:
-            return "exact"
-        n = len(s)
-        if n >= 8:
-            for i in range(n - 7):
-                if s[i : i + 8] in self.eightmers:
-                    return "shared8mer"
-        midpoint = n // 2
-        for side, part in ((0, s[:midpoint]), (1, s[midpoint:])):
-            for other in self._halves.get((n, side, part), ()):
-                if sum(a != b for a, b in zip(s, other, strict=True)) <= 1:
-                    return "hamming1"
-        return None
+            res = "exact"
+        else:
+            n = len(s)
+            if n >= 8:
+                for i in range(n - 7):
+                    if s[i : i + 8] in self.eightmers:
+                        res = "shared8mer"
+                        break
+            if res is None:
+                midpoint = n // 2
+                for side, part in ((0, s[:midpoint]), (1, s[midpoint:])):
+                    for other in self._halves.get((n, side, part), ()):
+                        if sum(a != b for a, b in zip(s, other, strict=True)) <= 1:
+                            res = "hamming1"
+                            break
+                    if res is not None:
+                        break
+        if len(self._reason_cache) >= self._reason_cache_max:
+            self._reason_cache.clear()
+        self._reason_cache[s] = res
+        return res
 
     def is_protected(self, peptide: str) -> bool:
         return self.reason(peptide) is not None

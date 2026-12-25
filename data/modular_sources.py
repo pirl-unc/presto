@@ -220,6 +220,9 @@ def write_observations_parquet(
     counts = Counter()
     mhc_catalog: list[dict[str, Any]] = []
     mhc_to_id: dict[str, int] = {}
+    mhc_obj_to_id: dict[int, int] = {}
+    mhc_obj_refs: list[MHCInput] = []
+    validated_mhc_ids: set[int] = set()
     has_identity = False
     all_have_lineage = True
 
@@ -275,9 +278,19 @@ def write_observations_parquet(
 
     def _encode_row(obs: Observation) -> tuple[str, str, str, str, str, str]:
         nonlocal has_identity, all_have_lineage
-        obs.validate()
-        if obs.endpoint == "identity":
+        is_ident = obs.endpoint == "identity"
+        if is_ident:
             has_identity = True
+            obs.validate()
+        else:
+            for cand in obs.mhc:
+                cid = id(cand)
+                if cid not in validated_mhc_ids:
+                    cand.validate(512, allow_partial=False)
+                    if len(validated_mhc_ids) < 50_000:
+                        validated_mhc_ids.add(cid)
+                        mhc_obj_refs.append(cand)
+            obs.validate(_skip_mhc_validate=True)
         try:
             mkey = measurement_key(obs)
         except ValueError:
@@ -287,20 +300,27 @@ def write_observations_parquet(
             mhash = ""
         else:
             mhash = _measurement_hash(mkey)
-        d = obs.to_dict()
-        if compact_mhc_catalog and d.get("mhc"):
-            mhc_ids = []
-            for m_dict in d["mhc"]:
-                m_key = _dumps_json_compact(m_dict)
-                mid = mhc_to_id.get(m_key)
+        if compact_mhc_catalog and obs.mhc:
+            mhc_ids: list[int] = []
+            for cand in obs.mhc:
+                cid = id(cand)
+                mid = mhc_obj_to_id.get(cid)
                 if mid is None:
-                    mid = len(mhc_catalog)
-                    mhc_to_id[m_key] = mid
-                    mhc_catalog.append(m_dict)
+                    m_dict = cand.to_dict()
+                    m_key = _dumps_json_compact(m_dict)
+                    mid = mhc_to_id.get(m_key)
+                    if mid is None:
+                        mid = len(mhc_catalog)
+                        mhc_to_id[m_key] = mid
+                        mhc_catalog.append(m_dict)
+                    if len(mhc_obj_to_id) < 50_000:
+                        mhc_obj_to_id[cid] = mid
+                        mhc_obj_refs.append(cand)
                 mhc_ids.append(mid)
-            d = dict(d)
-            d.pop("mhc", None)
+            d = obs.to_dict(include_mhc=False)
             d["mhc_ids"] = mhc_ids
+        else:
+            d = obs.to_dict(include_mhc=True)
         study = obs.provenance.get("study_id") or (obs.provenance.get("raw_record") or {}).get(
             "pmid"
         )

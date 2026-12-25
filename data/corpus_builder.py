@@ -302,10 +302,12 @@ _SPECIES_MAP: dict[str, str] = {
 
 
 def _s(v: Any) -> str:
+    if type(v) is str:
+        return v.strip()
     if v is None:
         return ""
-    if isinstance(v, float) and math.isnan(v):
-        return ""
+    if isinstance(v, float):
+        return "" if math.isnan(v) else str(v).strip()
     try:
         if pd.isna(v):
             return ""
@@ -872,7 +874,7 @@ def _build_primary_flanks_index(
     pf_path = bundle_dir / "primary_flanks.parquet"
     if not pf_path.is_file():
         return {}
-    pf = pd.read_parquet(
+    pf = pq.read_table(
         pf_path,
         columns=[
             "peptide",
@@ -887,26 +889,39 @@ def _build_primary_flanks_index(
     )
     # Prefer canonical transcript and Homo sapiens when building fallback entry
     idx: dict[tuple[str, str], tuple[str, str, bool, bool, str, str]] = {}
-    for row in pf.itertuples(index=False):
-        pep = _s(row.peptide).upper()
+    aa_issup = AA_SET.issuperset
+    for pep_r, org_r, nf_r, cf_r, pid_r, gn_r, pos, canon_r in zip(
+        pf["peptide"].to_pylist(),
+        pf["proteome_id"].to_pylist(),
+        pf["n_flank"].to_pylist(),
+        pf["c_flank"].to_pylist(),
+        pf["protein_id"].to_pylist(),
+        pf["gene_name"].to_pylist(),
+        pf["position"].to_pylist(),
+        pf["is_canonical_transcript"].to_pylist(),
+        strict=True,
+    ):
+        pep = pep_r.strip().upper() if type(pep_r) is str else _s(pep_r).upper()
         if not pep:
             continue
-        prot_org = _s(row.proteome_id)
-        nf = _s(row.n_flank).upper()
-        cf = _s(row.c_flank).upper()
-        if nf and not AA_SET.issuperset(nf):
+        prot_org = org_r.strip() if type(org_r) is str else _s(org_r)
+        nf = nf_r.strip().upper() if type(nf_r) is str else _s(nf_r).upper()
+        cf = cf_r.strip().upper() if type(cf_r) is str else _s(cf_r).upper()
+        if nf and not aa_issup(nf):
             nf = ""
-        if cf and not AA_SET.issuperset(cf):
+        if cf and not aa_issup(cf):
             cf = ""
-        pos = row.position
-        n_term = (pos == 0) if (pos is not None and not pd.isna(pos)) else (nf == "")
+        n_term = (pos == 0) if (pos is not None and pos == pos) else (nf == "")
         c_term = cf == ""
-        val = (nf[-15:], cf[:15], bool(n_term), bool(c_term), _s(row.protein_id), _s(row.gene_name))
+        is_canon = bool(canon_r)
+        pid_s = pid_r.strip() if type(pid_r) is str else _s(pid_r)
+        gn_s = gn_r.strip() if type(gn_r) is str else _s(gn_r)
+        val = (nf[-15:], cf[:15], bool(n_term), bool(c_term), pid_s, gn_s)
         k_exact = (pep, prot_org)
-        if k_exact not in idx or bool(row.is_canonical_transcript):
+        if k_exact not in idx or is_canon:
             idx[k_exact] = val
         k_any = (pep, "")
-        if k_any not in idx or (prot_org == "Homo sapiens" and bool(row.is_canonical_transcript)):
+        if k_any not in idx or (prot_org == "Homo sapiens" and is_canon):
             idx[k_any] = val
     return idx
 
@@ -1816,7 +1831,13 @@ def _build_binding_and_other_shards(
         resp_pre = _s(rec.get("response_measured"))
         pmid_pre_v = rec.get("pmid")
         pmid_pre = (
-            str(int(pmid_pre_v)) if (pmid_pre_v is not None and not pd.isna(pmid_pre_v)) else ""
+            str(int(pmid_pre_v))
+            if (
+                isinstance(pmid_pre_v, (int, float))
+                and not isinstance(pmid_pre_v, bool)
+                and pmid_pre_v == pmid_pre_v
+            )
+            else (_s(pmid_pre_v) if pmid_pre_v is not None else "")
         )
         if (
             tgt_status == "non_pmhc_stability_target_excluded"
@@ -1840,8 +1861,7 @@ def _build_binding_and_other_shards(
         if cls == "II" and not (9 <= len(pep) <= 40):
             counts["drop_length"] += 1
             continue
-        pmid_v = rec.get("pmid")
-        pmid = str(int(pmid_v)) if (pmid_v is not None and not pd.isna(pmid_v)) else ""
+        pmid = pmid_pre
         if blocked(pep, cls, pmid):
             counts["drop_embargo"] += 1
             continue

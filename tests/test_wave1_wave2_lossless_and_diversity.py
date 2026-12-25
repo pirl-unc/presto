@@ -765,3 +765,152 @@ def test_source_expression_enrichment_decoy_hygiene_and_v8_gradient(tmp_path: Pa
         if "ctx_encoder" in n and p.grad is not None
     )
     assert expr_grad > 0.0
+
+
+def test_columnar_arrow_store_fast_to_dict_parity_and_embargo_cache(tmp_path: Path) -> None:
+    """Verify byte-for-byte fast Observation.to_dict parity, native Arrow store, and embargo."""
+    from dataclasses import asdict
+    import json
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from presto.data.arrow_pool import (
+        _ColumnarArrowRowStore,
+        build_elut_i_diversity_samplers,
+    )
+    from presto.data.assay_measurement import AssayMethod
+    from presto.data.corpus_loader import load_hitlist_unified_export
+    from presto.data.hitlist_binding_expansion import ProtectedIdentityIndex
+    from presto.data.modular import (
+        Component,
+        ContextAssertion,
+        Exposure,
+        OrdinalValue,
+        QuantitativeDomain,
+        SourceJunction,
+    )
+    from presto.data.modular_sources import read_observations_parquet
+
+    # 1. Byte-for-byte parity between fast Observation.to_dict() and legacy dataclasses.asdict()
+    m1 = _mhc("I", "HLA-A*02:01")
+    rich_obs = Observation(
+        observation_id="rich_1",
+        source="test_src",
+        endpoint="elution_quantity:dia_peak_area",
+        peptide="GILGFVFTL",
+        mhc=(m1,),
+        value=5.2,
+        unit="log10_intensity",
+        qualifier="=",
+        split="train",
+        group_id="grp_1",
+        context=Context(
+            species={"apc": "human"},
+            components={"ERAP1": Component("lost", activity=0.0, unit="tpm", evidence={"k": "v"})},
+            source_n="AAA",
+            source_c="GGG",
+            n_terminus=False,
+            c_terminus=True,
+            candidate_junctions=(SourceJunction(source_n="AAA", source_c="GGG", weight=1.0),),
+            delivery="endogenous",
+            cytokines={"IFNG": Exposure("present", dose=10.0, unit="ng/ml", duration_hours=24.0)},
+            interventions={"knockout:ERAP1": ContextAssertion("present")},
+            ordinal_values={"signal": OrdinalValue("high", "3pt")},
+            ms_assay={"acquisition_scheme": "dia", "labeling_chemistry": "label_free"},
+            source_expression=42.5,
+            source_expression_unit="tpm",
+        ),
+        quantity_contract=QuantitativeDomain(
+            quantity="ms_dia_intensity_log10",
+            unit="log10_intensity",
+            transform="identity",
+            normalization="within_run:r1",
+            reference="ds1",
+        ),
+        assay_method=AssayMethod("purified", "competitive", "fluorescence", "database_curated"),
+        provenance={
+            "study_id": "s1",
+            "measurement_lineage": {"namespace": "t", "measurement_id": "1"},
+        },
+    )
+    legacy = asdict(rich_obs)
+    if rich_obs.tcell_track is None:
+        del legacy["tcell_track"]
+    if rich_obs.tcell_intensity is None:
+        del legacy["tcell_intensity"]
+    for cand in legacy["mhc"]:
+        if cand.get("grooves_on_same_chain") is None:
+            cand.pop("grooves_on_same_chain", None)
+    for k in ("source_localization", "in_vivo_exposure", "culture_protocol", "apc_context"):
+        legacy["context"].pop(k, None)
+    assert json.dumps(rich_obs.to_dict(), sort_keys=True) == json.dumps(legacy, sort_keys=True)
+
+    # Round-trip through fast compact-catalog write_observations_parquet
+    pq_out = tmp_path / "rich_rt.parquet"
+    write_observations_parquet(pq_out, [rich_obs, rich_obs])
+    rt = read_observations_parquet(pq_out)
+    assert len(rt) == 2
+    assert rt[0].to_dict() == rich_obs.to_dict()
+
+    # 2. Native columnar Arrow Hitlist 4-table loader (zero row_json + vectorized embargo!)
+    exp_dir = tmp_path / "hitlist_4t"
+    exp_dir.mkdir()
+    pq.write_table(
+        pa.table(
+            {
+                "mhc_id": pa.array([10, 20], type=pa.int32()),
+                "canonical_allele": ["HLA-A*02:01", "HLA-B*07:02"],
+                "mhc_class": ["I", "I"],
+                "species": ["human", "human"],
+                "groove1": [m1.groove1, m1.groove1],
+                "groove2": [m1.groove2, m1.groove2],
+                "stalk1": ["", ""],
+                "stalk2": ["", ""],
+            }
+        ),
+        exp_dir / "mhc_catalog.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "observation_id": ["o1", "o2", "o3"],
+                "modality": ["class1_elution_ms", "class1_elution_ms", "class1_elution_ms"],
+                "endpoint": ["elution_observation"] * 3,
+                "peptide": ["GILGFVFTL", "NLVPMVATV", "SIINFEKL"],
+                "mhc_ids": pa.array([[10], [20], [10]], type=pa.list_(pa.int32())),
+                "mhc_class": ["I", "I", "I"],
+                "value": pa.array([1.0, 1.0, 1.0], type=pa.float64()),
+                "qualifier": ["=", "=", "="],
+                "unit": ["binary", "binary", "binary"],
+                "split": ["train", "train", "train"],
+                "study_id": ["st1", "st1", "st2"],
+                "source_n": ["AAA", "GGG", "CCC"],
+                "source_c": ["TTT", "SSS", "DDD"],
+                "n_terminus": [False, True, False],
+                "c_terminus": [False, False, True],
+            }
+        ),
+        exp_dir / "observations.parquet",
+    )
+    (exp_dir / "manifest.json").write_text(
+        json.dumps({"observations_total_rows": 3, "version": "test"}), encoding="utf-8"
+    )
+    prot = ProtectedIdentityIndex({"SIINFEKL"})
+    assert prot.reason("SIINFEKL") == "exact"
+    assert prot.reason("SIINFEKL") == "exact"  # cached hit
+    assert prot.reason("SIINFEKM") == "hamming1"
+    assert prot.reason("GILGFVFTL") is None
+
+    loaded = load_hitlist_unified_export(exp_dir, split="train", protected=prot)
+    assert loaded.total_loaded_rows == 2
+    pool = loaded.streams["class1_elution_ms"]
+    assert pool.stats["storage_format"] == "native_columnar_arrow"
+    assert isinstance(pool._row_store, _ColumnarArrowRowStore)
+    rows = pool.materialize_indices([0, 1])
+    assert [r.peptide for r in rows] == ["GILGFVFTL", "NLVPMVATV"]
+    assert rows[0].context.source_n == "AAA" and rows[1].context.n_terminus is True
+    pos_keys = pool.extract_positive_pair_keys(frozenset(("elution_observation",)))
+    assert len(pos_keys) == 2
+    mono_s, _ = build_elut_i_diversity_samplers(pool, power=0.70, cyclic=True, seed=1)
+    assert len(mono_s.sample(random.Random(1), 2)) == 2
