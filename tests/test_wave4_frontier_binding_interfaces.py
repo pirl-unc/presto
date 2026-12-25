@@ -1000,7 +1000,7 @@ def test_compile_v8_submodules_covers_binding_heads_and_clean_state_dict(q0_arch
     assert "readout" in compiled
     if q0_arch.startswith("sliding_"):
         assert "q0_sliding_head.cand_fuse" in compiled
-        assert "q0_sliding_head.direct_bilinear" in compiled
+        assert "q0_sliding_head.direct_bilinear.out_proj" in compiled
     if q0_arch == "sliding_bidirectional":
         assert any("bidir_blocks" in name for name in compiled)
     if q0_arch.startswith("pairformer_"):

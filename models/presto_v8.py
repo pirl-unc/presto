@@ -9680,10 +9680,16 @@ def compile_v8_submodules(
             "cand_fuse",
             "pocket_energy_proj",
             "core_ordered_proj",
-            "direct_bilinear",
         ):
             sub_m = getattr(sl_head, sub_attr, None)
             if isinstance(sub_m, nn.Module):
                 setattr(sl_head, sub_attr, compile_fn(sub_m, mode=mode, dynamic=dynamic))
                 compiled.append(f"q0_sliding_head.{sub_attr}")
+        # Compile direct_bilinear.out_proj (pure MLP) rather than direct_bilinear.forward()
+        # because direct_bilinear uses torch.utils.checkpoint over a closure referencing self.*
+        # which triggers Dynamo lift_tracked_freevar_to_input on PyTorch 2.9 CUDA.
+        db = getattr(sl_head, "direct_bilinear", None)
+        if db is not None and isinstance(getattr(db, "out_proj", None), nn.Module):
+            db.out_proj = compile_fn(db.out_proj, mode=mode, dynamic=dynamic)
+            compiled.append("q0_sliding_head.direct_bilinear.out_proj")
     return compiled
