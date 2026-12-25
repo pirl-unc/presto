@@ -317,6 +317,8 @@ class OnTheFlyElutionDecoySampler:
         flank_len: int = 15,
         mirror_parent_flank_missingness: bool = True,
         matched_flank_dropout_p: float = 0.0,
+        source_expression_index: Any | None = None,
+        matched_expression_dropout_p: float = 0.50,
         apply_to_all_elution_positives: bool = False,
         target_sources: Sequence[str] = (),
     ) -> None:
@@ -396,6 +398,11 @@ class OnTheFlyElutionDecoySampler:
         if not (0.0 <= m_fd <= 1.0):
             raise ValueError("matched_flank_dropout_p must be in [0, 1]")
         self.matched_flank_dropout_p = m_fd
+        m_ed = float(matched_expression_dropout_p)
+        if not (0.0 <= m_ed <= 1.0):
+            raise ValueError("matched_expression_dropout_p must be in [0, 1]")
+        self.source_expression_index = source_expression_index
+        self.matched_expression_dropout_p = m_ed
         self.apply_to_all_elution_positives = bool(apply_to_all_elution_positives)
         self.target_sources = frozenset(str(s) for s in target_sources)
 
@@ -577,6 +584,24 @@ class OnTheFlyElutionDecoySampler:
         obs.__dict__.update(obs_d)
         return obs
 
+    @staticmethod
+    def _clone_with_dropped_expression(row: Observation) -> Observation:
+        """Shallow-clone ``row`` dropping ``source_expression`` without mutating corpus rows."""
+        p_ctx = row.context
+        if p_ctx.source_expression is None:
+            return row
+        ctx = object.__new__(type(p_ctx))
+        ctx_d = p_ctx.__dict__.copy()
+        ctx_d["source_expression"] = None
+        ctx_d["source_expression_unit"] = None
+        ctx.__dict__.update(ctx_d)
+
+        obs = object.__new__(type(row))
+        obs_d = row.__dict__.copy()
+        obs_d["context"] = ctx
+        obs.__dict__.update(obs_d)
+        return obs
+
     def _make_decoy_obs(
         self,
         parent: Observation,
@@ -591,6 +616,7 @@ class OnTheFlyElutionDecoySampler:
         mhc_class: str,
         loss_weight: float | None = None,
         count_metric: bool = True,
+        rng: random.Random | None = None,
     ) -> Observation:
         seq_id = next(self._decoy_seq_iter)
         # Direct shallow clone avoids dataclasses.replace() reflection (~18x faster in tight loops)
@@ -599,6 +625,24 @@ class OnTheFlyElutionDecoySampler:
         ctx_d = p_ctx.__dict__.copy()
         # Never bleed multi-mapping parent candidate_junctions onto a proteome decoy!
         ctx_d["candidate_junctions"] = ()
+        # Leak-free decoy source_expression lookup (same-protein decoys keep parent TPM)
+        if (
+            self.source_expression_index is not None
+            and p_ctx.source_expression is not None
+            and method != "whole_protein_disjoint"
+        ):
+            lk = parent.provenance.get("line_key") or parent.provenance.get("cell_line_name")
+            dec_tpm = self.source_expression_index.lookup_decoy_tpm(
+                str(lk) if lk else None,
+                protein_id=protein_id,
+                rng=rng,
+            )
+            if dec_tpm is not None:
+                ctx_d["source_expression"] = round(float(dec_tpm), 4)
+                ctx_d["source_expression_unit"] = "tpm"
+            else:
+                ctx_d["source_expression"] = None
+                ctx_d["source_expression_unit"] = None
         if self.mirror_parent_flank_missingness:
             parent_n_missing, parent_c_missing = self._parent_flank_missing(p_ctx)
             if parent_n_missing:
@@ -715,6 +759,16 @@ class OnTheFlyElutionDecoySampler:
                 out[row_idx] = row
                 with self._counts_lock:
                     self.counts["matched_flank_dropout"] += 1
+            if (
+                self.source_expression_index is not None
+                and row.context.source_expression is not None
+                and self.matched_expression_dropout_p > 0.0
+                and rng.random() < self.matched_expression_dropout_p
+            ):
+                row = self._clone_with_dropped_expression(row)
+                out[row_idx] = row
+                with self._counts_lock:
+                    self.counts["matched_expression_dropout"] += 1
             mhc_class = self._row_mhc_class(row)
             lengths = (
                 self.unified_lengths
@@ -814,6 +868,7 @@ class OnTheFlyElutionDecoySampler:
                             method=decoy_method,
                             mhc_class=mhc_class,
                             loss_weight=decoy_w,
+                            rng=rng,
                         )
                     )
         return out
@@ -897,6 +952,7 @@ class OnTheFlyElutionDecoySampler:
                         mhc_class=mhc_class,
                         loss_weight=self.hard_negative_weight,
                         count_metric=False,
+                        rng=rng,
                     )
                 )
             if cands:
@@ -1147,6 +1203,7 @@ class OnTheFlyElutionDecoySampler:
                             mhc_class=mhc_class,
                             loss_weight=self.hard_negative_weight,
                             count_metric=True,
+                            rng=rng,
                         )
                     )
                     taken += 1
@@ -1184,6 +1241,7 @@ class OnTheFlyElutionDecoySampler:
                             mhc_class=mhc_class,
                             loss_weight=self.hard_negative_weight,
                             count_metric=True,
+                            rng=rng,
                         )
                     )
                     taken += 1
@@ -1468,8 +1526,8 @@ class OnTheFlyElutionDecoySampler:
             Counter()
         )
         for gk, g_rows in group_rows.items():
-            bank = group_banks.get(gk)
-            if not bank:
+            g_bank = group_banks.get(gk)
+            if not g_bank:
                 continue
             mhc_class = gk[0]
             k_take = (
@@ -1487,7 +1545,7 @@ class OnTheFlyElutionDecoySampler:
                     n_al = len(al_keys)
                     log_n_al = math.log(float(max(1, n_al)))
                     scored_b: list[tuple[float, int]] = []
-                    for bi in range(len(bank)):
+                    for bi in range(len(g_bank)):
                         vals = [
                             score_lut[(gk, bi, ak)] for ak in al_keys if (gk, bi, ak) in score_lut
                         ]
@@ -1515,7 +1573,7 @@ class OnTheFlyElutionDecoySampler:
                     slot = (start_cur + offset) % hard_window if offset < hard_window else offset
                     bag_s, bi = ranked[slot]
                     offset += 1
-                    pid, pep, sn, sc, nt, ct = bank[bi]
+                    pid, pep, sn, sc, nt, ct = g_bank[bi]
                     if _il_key(pep) == row_il:
                         continue
                     selected.append(
@@ -1531,6 +1589,7 @@ class OnTheFlyElutionDecoySampler:
                             mhc_class=mhc_class,
                             loss_weight=self.hard_negative_weight,
                             count_metric=True,
+                            rng=rng,
                         )
                     )
                     sel_scores.append(bag_s)

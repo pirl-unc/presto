@@ -256,6 +256,7 @@ def build_unified_v12_corpus(
     reuse_tcell_from: Path | None = None,
     reuse_wave11_from: Path | None = None,
     enrich_v14_binding: bool = False,
+    attach_source_expression: bool = False,
     extra_embargo_path: Path | None = None,
     seed: int = 42,
 ) -> dict[str, Any]:
@@ -549,6 +550,29 @@ def build_unified_v12_corpus(
                 flush=True,
             )
 
+    # 8c. Opt-in cell-line source-protein RNA expression enrichment (#236, default OFF)
+    expr_enrichment_stats: dict[str, Any] = {"enabled": bool(attach_source_expression)}
+    if attach_source_expression:
+        from .source_expression_enrichment import SourceExpressionIndex
+
+        expr_idx = SourceExpressionIndex.from_hitlist_bundle(bundle_dir)
+        expr_enrichment_stats["num_lines"] = expr_idx.num_lines
+        per_shard_expr: dict[str, dict[str, int]] = {}
+        for fn in (
+            "elution_ms_positives_cls1.parquet",
+            "elution_ms_positives_cls2.parquet",
+            "elution_ms_untyped_mhc.parquet",
+        ):
+            fp = out_dir / fn
+            if fp.is_file():
+                per_shard_expr[fn] = expr_idx.enrich_parquet_in_place(fp)
+        expr_enrichment_stats["shards"] = per_shard_expr
+        print(
+            f"[v12-unified] Source-expression enrichment ({expr_idx.num_lines} lines): "
+            f"{per_shard_expr}",
+            flush=True,
+        )
+
     # 9. Verify every required unified file exists and compute unified SHA-256 manifest
     manifest: dict[str, dict[str, Any]] = {}
     for fn in UNIFIED_REQUIRED_FILES:
@@ -583,6 +607,7 @@ def build_unified_v12_corpus(
             for k, v in w10_res.items()
         },
         "wave11_dia_dda": {k: v for k, v in w11_res.items() if k != "datasets"},
+        "source_expression_enrichment": expr_enrichment_stats,
         "total_elapsed_s": round(time.monotonic() - t_all, 1),
     }
     receipt_path = out_dir / "unified_corpus_receipt.json"
@@ -643,6 +668,11 @@ def main(argv: list[str] | None = None) -> None:
         help="Apply Hitlist >=2.205 in-memory binding/stability enrichments.",
     )
     ap.add_argument(
+        "--attach-source-expression",
+        action="store_true",
+        help="Opt-in: attach Hitlist line_expression.parquet TPMs to MS context.source_expression.",
+    )
+    ap.add_argument(
         "--extra-embargo-panel",
         type=Path,
         default=None,
@@ -680,6 +710,7 @@ def main(argv: list[str] | None = None) -> None:
         reuse_tcell_from=args.reuse_tcell_from,
         reuse_wave11_from=args.reuse_wave11_from,
         enrich_v14_binding=bool(args.enrich_v14_binding),
+        attach_source_expression=bool(args.attach_source_expression),
         extra_embargo_path=args.extra_embargo_panel,
         seed=args.seed,
     )

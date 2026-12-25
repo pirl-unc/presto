@@ -635,3 +635,128 @@ def test_apc_ms_assay_backfill_and_uncapped_bulk_default(tmp_path: Path) -> None
     assert obs_list[0].context.ms_assay["acquisition_scheme"] == "dia"
     assert obs_list[0].context.ms_assay["labeling_chemistry"] == "label_free"
     assert obs_list[1].context.ms_assay["labeling_chemistry"] == "tmt_itraq"
+
+
+def test_source_expression_enrichment_decoy_hygiene_and_v8_gradient(tmp_path: Path) -> None:
+    """Verify SourceExpressionIndex, matched-dropout OTF decoy hygiene, and PrestoV8 grad."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import torch
+
+    from presto.data.modular_sources import read_observations_parquet
+    from presto.data.source_expression_enrichment import SourceExpressionIndex
+    from presto.models.presto_v8 import PrestoV8, PrestoV8Config
+    from presto.training.on_the_fly_decoys import OnTheFlyElutionDecoySampler
+
+    # 1. Build synthetic line_expression.parquet + primary_flanks.parquet in a mock bundle
+    bdir = tmp_path / "bundle"
+    bdir.mkdir()
+    pq.write_table(
+        pa.table(
+            {
+                "line_key": ["GM12878", "GM12878", "K562"],
+                "parent_line_key": ["GM12878", "GM12878", "K562"],
+                "gene_name": ["ACTB", "DPM1", "ACTB"],
+                "gene_id": ["ENSG1", "ENSG2", "ENSG1"],
+                "tpm": [250.0, 12.5, 400.0],
+            }
+        ),
+        bdir / "line_expression.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "protein_id": ["ENSP_ACTB", "ENSP_DPM1", "ENSP_SILENT"],
+                "gene_name": ["ACTB", "DPM1", "SILENT_GENE"],
+                "gene_id": ["ENSG1", "ENSG2", "ENSG9"],
+            }
+        ),
+        bdir / "primary_flanks.parquet",
+    )
+
+    idx = SourceExpressionIndex.from_hitlist_bundle(bdir)
+    assert idx.num_lines == 2
+    assert idx.lookup_tpm("GM12878", gene_name="ACTB") == 250.0
+    assert idx.lookup_tpm("GM12878", protein_id="ENSP_DPM1") == 12.5
+    # Mapped silent gene in known cell line -> genuine 0.0 TPM
+    assert idx.lookup_decoy_tpm("GM12878", protein_id="ENSP_SILENT", rng=random.Random(1)) == 0.0
+    # Unmapped isoform in known cell line -> unbiased draw from line's empirical TPMs (never fake 0)
+    bg_tpm = idx.lookup_decoy_tpm("GM12878", protein_id="ENSP_UNMAPPED", rng=random.Random(1))
+    assert bg_tpm in (250.0, 12.5)
+
+    # 2. Enrich observations + parquet in-place
+    m1 = _mhc("I", "HLA-A*02:01")
+    pos = _obs(
+        "pos_expr",
+        "GILGFVFTL",
+        ep="elution_observation",
+        mhc=(m1,),
+        val=1.0,
+        prov={"line_key": "GM12878", "gene_name": "ACTB", "source_protein": "ENSP_ACTB"},
+    )
+    enriched, estats = idx.enrich_observations([pos])
+    assert estats["enriched"] == 1
+    assert enriched[0].context.source_expression == 250.0
+    assert enriched[0].context.source_expression_unit == "tpm"
+
+    shard_pq = tmp_path / "ms_expr.parquet"
+    write_observations_parquet(shard_pq, [pos])
+    pq_stats = idx.enrich_parquet_in_place(shard_pq)
+    assert pq_stats["enriched"] == 1
+    reloaded = read_observations_parquet(shard_pq)
+    assert reloaded[0].context.source_expression == 250.0
+
+    # 3. OTF decoys: same-protein keeps parent TPM, proteome decoy gets decoy-protein TPM,
+    #    and matched_expression_dropout_p=1.0 drops BOTH parent & decoys jointly to None!
+    prots = {
+        "ENSP_ACTB": "MAAAGILGFVFTLGGGYYYAAAKKKLLLPPPSSS",
+        "ENSP_DPM1": "MTTTQWEASDCVNMKLHGFRTYIPQWEASDFGHL",
+    }
+    sampler_keep = OnTheFlyElutionDecoySampler(
+        proteins_by_id=prots,
+        k_uniform=2,
+        k_same_protein=1,
+        apply_to_all_elution_positives=True,
+        source_expression_index=idx,
+        matched_expression_dropout_p=0.0,
+    )
+    aug_keep = sampler_keep.augment_batch(enriched, random.Random(7))
+    same_decs = [
+        r for r in aug_keep[1:] if r.provenance.get("background_method") == "whole_protein_disjoint"
+    ]
+    unif_decs = [
+        r for r in aug_keep[1:] if r.provenance.get("background_method") != "whole_protein_disjoint"
+    ]
+    assert len(same_decs) == 1 and same_decs[0].context.source_expression == 250.0
+    assert len(unif_decs) == 2
+    for ud in unif_decs:
+        assert ud.context.source_expression in (250.0, 12.5)
+        if ud.provenance["source_protein"] == "ENSP_DPM1":
+            assert ud.context.source_expression == 12.5
+
+    sampler_drop = OnTheFlyElutionDecoySampler(
+        proteins_by_id=prots,
+        k_uniform=2,
+        k_same_protein=1,
+        apply_to_all_elution_positives=True,
+        source_expression_index=idx,
+        matched_expression_dropout_p=1.0,
+    )
+    aug_drop = sampler_drop.augment_batch(enriched, random.Random(7))
+    assert all(r.context.source_expression is None for r in aug_drop)
+    assert sampler_drop.counts["matched_expression_dropout"] == 1
+
+    # 4. PrestoV8 ctx_encoder uses source_expression cleanly (zero shift at None, non-zero grad)
+    torch.manual_seed(0)
+    model = PrestoV8(PrestoV8Config(d_model=64, n_layers=1, n_heads=4, d_ff=128))
+    out_none = model.forward_batch([pos], compute_receptors=False)
+    out_high = model.forward_batch(enriched, compute_receptors=False)
+    diff = float((out_high["row_log_n_surface"] - out_none["row_log_n_surface"]).abs().max().item())
+    assert diff > 0.0
+    out_high["row_log_n_surface"].sum().backward()
+    expr_grad = sum(
+        float(p.grad.abs().sum().item())
+        for n, p in model.named_parameters()
+        if "ctx_encoder" in n and p.grad is not None
+    )
+    assert expr_grad > 0.0
