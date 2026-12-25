@@ -1614,24 +1614,41 @@ class _SlidingRegisterBindingHead(nn.Module):
             nn.GELU(),
             nn.Linear(self.d_model, self.d_model),
         )
-        self.groove_n_rim = nn.Sequential(
-            nn.LayerNorm(2 * self.d_model), nn.Linear(2 * self.d_model, self.d_model)
-        )
-        self.groove_c_rim = nn.Sequential(
-            nn.LayerNorm(2 * self.d_model), nn.Linear(2 * self.d_model, self.d_model)
-        )
         if self.unified_register_priors:
             self.pfr_open_delta: nn.Linear | None = nn.Linear(2 * self.d_model, 2)
             nn.init.zeros_(self.pfr_open_delta.weight)
             nn.init.zeros_(self.pfr_open_delta.bias)
         else:
             self.pfr_open_delta = None
-        self.n_pfr_proj = nn.Linear(2 * self.d_model, self.d_model, bias=False)
-        self.c_pfr_proj = nn.Linear(2 * self.d_model, self.d_model, bias=False)
-        self.n_pfr_len_proj = nn.Linear(1, self.d_model, bias=False)
-        self.c_pfr_len_proj = nn.Linear(1, self.d_model, bias=False)
-        for mod in (self.n_pfr_proj, self.c_pfr_proj, self.n_pfr_len_proj, self.c_pfr_len_proj):
-            nn.init.normal_(mod.weight, std=0.02)
+        if not self.use_frontier_rep_fixes:
+            self.groove_n_rim: nn.Sequential | None = nn.Sequential(
+                nn.LayerNorm(2 * self.d_model), nn.Linear(2 * self.d_model, self.d_model)
+            )
+            self.groove_c_rim: nn.Sequential | None = nn.Sequential(
+                nn.LayerNorm(2 * self.d_model), nn.Linear(2 * self.d_model, self.d_model)
+            )
+            self.n_pfr_proj: nn.Linear | None = nn.Linear(
+                2 * self.d_model, self.d_model, bias=False
+            )
+            self.c_pfr_proj: nn.Linear | None = nn.Linear(
+                2 * self.d_model, self.d_model, bias=False
+            )
+            self.n_pfr_len_proj: nn.Linear | None = nn.Linear(1, self.d_model, bias=False)
+            self.c_pfr_len_proj: nn.Linear | None = nn.Linear(1, self.d_model, bias=False)
+            for mod in (
+                self.n_pfr_proj,
+                self.c_pfr_proj,
+                self.n_pfr_len_proj,
+                self.c_pfr_len_proj,
+            ):
+                nn.init.normal_(mod.weight, std=0.02)
+        else:
+            self.groove_n_rim = None
+            self.groove_c_rim = None
+            self.n_pfr_proj = None
+            self.c_pfr_proj = None
+            self.n_pfr_len_proj = None
+            self.c_pfr_len_proj = None
 
         fuse_in = (4 if self.mode == "softpocket" else 3) * self.d_model + 5
         self.cand_fuse = nn.Sequential(
@@ -1655,13 +1672,15 @@ class _SlidingRegisterBindingHead(nn.Module):
         """Compute interpretable groove geometry parameters per unique allele ``(n_al,)``."""
         g_loc = self.groove_grid_geom_proj(g_grid).reshape(g_grid.size(0), -1)
         raw = self.groove_geom_mlp(torch.cat([g_ctx_u, g_loc], dim=-1)).float()
-        kappa_n_raw = raw[:, 0]
-        kappa_c_raw = raw[:, 1]
+        # Smooth physical bounds prevent early Adam spikes / kappa -> 400 saturation
+        # while staying near-identity across the entire physical range ([-3.5, +3.5]).
+        kappa_n_raw = 8.0 * torch.tanh(raw[:, 0] / 8.0)
+        kappa_c_raw = 8.0 * torch.tanh(raw[:, 1] / 8.0)
         kappa_n = F.softplus(kappa_n_raw)
         kappa_c = F.softplus(kappa_c_raw)
         w0 = 6.0 + 4.0 * torch.sigmoid(raw[:, 2])  # centered at 8.0 (9 residues)
-        gamma_short = F.softplus(raw[:, 3])
-        gamma_long = F.softplus(raw[:, 4])
+        gamma_short = F.softplus(6.0 * torch.tanh(raw[:, 3] / 6.0))
+        gamma_long = F.softplus(6.0 * torch.tanh(raw[:, 4] / 6.0))
         bulge_center = 0.25 + 0.50 * torch.sigmoid(raw[:, 5])
         bulge_flex = torch.sigmoid(raw[:, 6])
         return {
@@ -1695,8 +1714,8 @@ class _SlidingRegisterBindingHead(nn.Module):
         m_slots = self.n_core_slots
 
         g_u = self.groove_geometry(g_ctx_u, g_grid)
-        g_n_rim_u = self.groove_n_rim(g_ctx_u)
-        g_c_rim_u = self.groove_c_rim(g_ctx_u)
+        g_n_rim_u = self.groove_n_rim(g_ctx_u) if self.groove_n_rim is not None else None
+        g_c_rim_u = self.groove_c_rim(g_ctx_u) if self.groove_c_rim is not None else None
         if self.boltzmann_em_energy or self.boltzmann_detached_geom:
             # Uncapped openness: ~0.03 for closed Class I (+3.5) vs ~0.95 for open Class II (-3.0)
             open_n_u = torch.sigmoid(-g_u["kappa_n_raw"])
@@ -1747,10 +1766,33 @@ class _SlidingRegisterBindingHead(nn.Module):
             )
             g_grid_c = g_grid + self.groove_coord_proj(g_coords).unsqueeze(0)
             if self.bidir_blocks is not None and len(self.bidir_blocks) > 0:
-                h_m = g_grid_c.index_select(0, pair_al_t)
-                h_m = self.mhc_global_adaln(h_m, cond_g)
-                for bblk in self.bidir_blocks:
-                    p_bank, h_m = bblk(p_bank, h_m, p_pad_m)
+                b_chunk = 512 if self.training else 1024
+                use_b_ckpt = bool(self.training and torch.is_grad_enabled() and n_pairs > b_chunk)
+                if n_pairs <= b_chunk:
+                    h_m = self.mhc_global_adaln(g_grid_c.index_select(0, pair_al_t), cond_g)
+                    for bblk in self.bidir_blocks:
+                        p_bank, h_m = bblk(p_bank, h_m, p_pad_m)
+                else:
+                    pb_parts: list[torch.Tensor] = []
+                    hm_parts: list[torch.Tensor] = []
+                    for p0 in range(0, n_pairs, b_chunk):
+                        p1 = min(n_pairs, p0 + b_chunk)
+                        pb_c = p_bank[p0:p1]
+                        hm_c = self.mhc_global_adaln(
+                            g_grid_c.index_select(0, pair_al_t[p0:p1]), cond_g[p0:p1]
+                        )
+                        pm_c = p_pad_m[p0:p1]
+                        for bblk in self.bidir_blocks:
+                            if use_b_ckpt:
+                                pb_c, hm_c = _grad_checkpoint(
+                                    bblk, pb_c, hm_c, pm_c, use_reentrant=False
+                                )
+                            else:
+                                pb_c, hm_c = bblk(pb_c, hm_c, pm_c)
+                        pb_parts.append(pb_c)
+                        hm_parts.append(hm_c)
+                    p_bank = torch.cat(pb_parts, dim=0)
+                    h_m = torch.cat(hm_parts, dim=0)
                 g_grid_eff = h_m
                 grid_is_per_pair = True
             else:
@@ -1908,6 +1950,14 @@ class _SlidingRegisterBindingHead(nn.Module):
                 pfr_c_sc,
             )
         else:
+            assert (
+                self.n_pfr_proj is not None
+                and self.c_pfr_proj is not None
+                and self.n_pfr_len_proj is not None
+                and self.c_pfr_len_proj is not None
+                and g_n_rim_u is not None
+                and g_c_rim_u is not None
+            )
             n_cnt = n_mask.to(dtype=torch.float32).sum(dim=1, keepdim=True).clamp_min(1.0)
             n_mean = torch.einsum(
                 "cl,cld->cd", (n_mask.to(dtype=torch.float32) / n_cnt).to(dtype=dt), p_cand
@@ -3109,11 +3159,18 @@ class PrestoV8Config:
                 stacklevel=2,
             )
         if self.use_streamlined_groove_surface and (
-            self.q0_arch != "sliding_softpocket"
+            self.q0_arch
+            not in (
+                "sliding_softpocket",
+                "sliding_softpocket_fixed",
+                "sliding_bidirectional",
+                "pairformer_monotone_dp",
+                "pairformer_sinkhorn",
+            )
             or self.groove_grid_mode not in VALID_V8_IMGT_GRID_MODES
         ):
             raise ValueError(
-                "use_streamlined_groove_surface=True requires q0_arch='sliding_softpocket' and "
+                "use_streamlined_groove_surface=True requires a sliding/pairformer q0_arch and "
                 f"an IMGT groove_grid_mode in {VALID_V8_IMGT_GRID_MODES}; "
                 f"got q0_arch={self.q0_arch!r}, groove_grid_mode={self.groove_grid_mode!r}"
             )
@@ -3546,6 +3603,17 @@ class InteractionNode(nn.Module):
 
         h = self.mid_norm(h)
         return self.out_norm(h + self.ffn(h))
+
+
+def _hard_deadzone_open_gate(c_open: torch.Tensor) -> torch.Tensor:
+    """Smooth ramp ``[0.15, 0.85] -> [0.0, 1.0]`` with exact 0/1 deadzones.
+
+    Prevents scale-invariant Adam/AdamW from turning tiny ``~0.001`` softmax-tail
+    gradients on closed Class I grooves into full ``±lr`` updates on open-groove Class II
+    context, endosomal-processing, and stability modules (and vice versa), while remaining
+    100% sequence-derived and smooth across the intermediate transition zone.
+    """
+    return torch.clamp((c_open - 0.15) * (1.0 / 0.70), 0.0, 1.0)
 
 
 class ZeroAtWTContextModulator(nn.Module):
@@ -5180,9 +5248,13 @@ class PrestoV8(nn.Module):
         if self.config.thermodynamic_half_life_anchor:
             self.hl_kd_slope_raw: nn.Parameter | None = nn.Parameter(torch.tensor(0.0))
             self.hl_kd_center: nn.Parameter | None = nn.Parameter(torch.tensor(2.5))
+            self.hl_kd_center_open: nn.Parameter | None = (
+                nn.Parameter(torch.tensor(3.5)) if self.config.openness_gated_pres_ctx else None
+            )
         else:
             self.hl_kd_slope_raw = None
             self.hl_kd_center = None
+            self.hl_kd_center_open = None
 
         # Optional Wave D unified biophysical recognition supply anchor (eliminates exogenous vs
         # endogenous latent-space cliff while anchoring T-cell response to detached Kd / Pres)
@@ -6594,8 +6666,15 @@ class PrestoV8(nn.Module):
         q1_n_mu, q1_n_logvar = self.readout(z_proc_n_enz, e_cn_t)
         q1_c_mu, q1_c_logvar = self.readout(z_proc_c_enz, e_cc_t)
         if (not surface_only) and q1_cont_idx:
-            q1_c_sub = self.output_types.embed_continuous_batch(q1_cont_ctxs, device=dev, dtype=dt)
-            if bool(q1_c_sub.detach().abs().max().item() > 0.0):
+            # Check physical continuous covariates on CPU before GPU readout (zero .item() sync!)
+            has_q1_cont = any(
+                any(abs(v) > 0.0 for v in ContinuousAssayModulator.extract_normalized_vector(c))
+                for c in q1_cont_ctxs
+            )
+            if has_q1_cont:
+                q1_c_sub = self.output_types.embed_continuous_batch(
+                    q1_cont_ctxs, device=dev, dtype=dt
+                )
                 q1_mod_all = torch.zeros((n, d), device=dev, dtype=dt).index_copy(
                     0, torch.tensor(q1_cont_idx, dtype=torch.long, device=dev), q1_c_sub
                 )
@@ -6764,7 +6843,11 @@ class PrestoV8(nn.Module):
                     z_bind_u, e_hl.unsqueeze(0).expand(z_bind_u.size(0), -1), prior_bias=b_hl
                 )
                 hl_u_mu = self._apply_thermodynamic_half_life(
-                    hl_u_mu, z_bind_u, b_hl, kd_canon_mu=kd_u_mu
+                    hl_u_mu,
+                    z_bind_u,
+                    b_hl,
+                    kd_canon_mu=kd_u_mu,
+                    open_prob=q0_out.get("pair_open_prob"),
                 )
                 q0_out["log10_half_life"] = hl_u_mu
                 q0_out["log10_half_life_logvar"] = hl_u_lv
@@ -6807,6 +6890,13 @@ class PrestoV8(nn.Module):
             c_zproc = z_proc_ctx.index_select(0, cand_row_t)
             c_zmhc = z_mhc_u.index_select(0, cand_m4_t)
             c_zctx = z_ctx.index_select(0, cand_row_t)
+            c_kd = kd_u_mu.index_select(0, cand_pair_t)
+            pair_op = q0_out.get("pair_open_prob")
+            c_open = (
+                pair_op.detach().index_select(0, cand_pair_t).to(dtype=dt)
+                if isinstance(pair_op, torch.Tensor)
+                else None
+            )
             c_endog = torch.tensor(
                 [
                     0.0 if rows[ri].context.delivery in ("peptide", "preformed_pmhc") else 1.0
@@ -6815,26 +6905,32 @@ class PrestoV8(nn.Module):
                 device=dev,
                 dtype=dt,
             )
+            c_open_gate = (
+                _hard_deadzone_open_gate(c_open)
+                if (self.config.openness_gated_pres_ctx and c_open is not None)
+                else c_open
+            )
             if z_proc_endo_ctx is not None and self.dual_proc_gate is not None:
                 c_zproc_e = z_proc_endo_ctx.index_select(0, cand_row_t)
-                g_endo = torch.sigmoid(self.dual_proc_gate(torch.cat([c_zmhc, c_zctx], dim=-1))).to(
-                    dtype=dt
-                )
+                g_endo_raw = self.dual_proc_gate(torch.cat([c_zmhc, c_zctx], dim=-1))
+                if self.config.openness_gated_pres_ctx and c_open_gate is not None:
+                    # Exact 0.0 on closed grooves (<=0.15) and exact 1.0 on open grooves (>=0.85)
+                    # so scale-invariant Adam cannot leak cytosolic B2M/TAP KOs into endosomal
+                    # modules via 0.001 sigmoid tails; smooth learned blend in (0.15, 0.85).
+                    op_g = c_open_gate.unsqueeze(-1)
+                    in_mid = ((op_g > 0.0) & (op_g < 1.0)).to(dtype=dt)
+                    g_endo_mid = torch.sigmoid(g_endo_raw.float()).to(dtype=dt)
+                    g_endo = (1.0 - in_mid) * op_g + in_mid * (0.5 * op_g + 0.5 * g_endo_mid)
+                else:
+                    g_endo = torch.sigmoid(g_endo_raw).to(dtype=dt)
                 c_zproc = (1.0 - g_endo) * c_zproc + g_endo * c_zproc_e
             # Gate endogenous processing features cleanly to 0 on exogenous peptide/pMHC delivery!
             c_zproc_eff = c_endog.unsqueeze(-1) * c_zproc
             z_pres_base = self.pres_interact(c_zbind, c_zproc_eff, c_zmhc)
-            c_kd = kd_u_mu.index_select(0, cand_pair_t)
-            pair_op = q0_out.get("pair_open_prob")
-            c_open = (
-                pair_op.detach().index_select(0, cand_pair_t).to(dtype=dt)
-                if isinstance(pair_op, torch.Tensor)
-                else None
-            )
             z_pres_closed = self.pres_ctx_mod(z_pres_base, c_zctx)
-            if self.pres_ctx_mod_open is not None and c_open is not None:
+            if self.pres_ctx_mod_open is not None and c_open_gate is not None:
                 z_pres_open = self.pres_ctx_mod_open(z_pres_base, c_zctx)
-                op_w = c_open.unsqueeze(-1)
+                op_w = c_open_gate.unsqueeze(-1)
                 z_pres_c = (1.0 - op_w) * z_pres_closed + op_w * z_pres_open
             else:
                 z_pres_c = z_pres_closed
@@ -6860,7 +6956,21 @@ class PrestoV8(nn.Module):
                 kd_slope = F.softplus(self.pres_kd_slope_raw).to(dtype=dt)
                 kd_center = self.pres_kd_center.to(dtype=dt)
                 proc_scale = F.softplus(self.pres_proc_scale_raw).to(dtype=dt)
-            c_q1 = q1_canon_mu.index_select(0, cand_row_t)
+            c_q1_cyto = q1_canon_mu.index_select(0, cand_row_t)
+            if (
+                self.config.openness_gated_pres_ctx
+                and z_proc_endo_ctx is not None
+                and c_open_gate is not None
+            ):
+                # Seal B2M/TAP cytosolic KO bleed onto open-groove Class II inside c_pres_phys!
+                z_pe_all = self.proc_enzyme_node(z_proc_endo_ctx, z_enzyme)
+                q1_endo_canon_mu, _ = self.readout(
+                    z_pe_all, e_proc_canon_t, prior_bias=b_proc_canon_t
+                )
+                c_q1_endo = q1_endo_canon_mu.index_select(0, cand_row_t)
+                c_q1 = (1.0 - c_open_gate) * c_q1_cyto + c_open_gate * c_q1_endo
+            else:
+                c_q1 = c_q1_cyto
             # Unsaturated Boltzmann binding log-odds: full live elution gradient (-kd_slope)
             # across strong binders (1..500 nM) AND steep rejection of non-binders (>5,000 nM)!
             c_pres_phys = -kd_slope * (c_kd - kd_center) + (
@@ -7118,10 +7228,34 @@ class PrestoV8(nn.Module):
         if g_bulk:
             ii = torch.tensor(g_bulk, dtype=torch.long, device=dev)
             idx_chunks.append(g_bulk)
-            mu_chunks.append(q1_mu.index_select(0, ii) + ms_det_mu.index_select(0, ii))
-            lv_chunks.append(
-                0.5 * (q1_logvar.index_select(0, ii) + ms_det_logvar.index_select(0, ii))
-            )
+            # Route untyped Class II MS through endolysosomal processing (z_proc_endo_ctx) when
+            # dual processing is active, keeping Class I untyped MS on cytosolic processing!
+            if z_proc_endo_ctx is not None:
+                is_untyped_c2 = [
+                    rows[r_i].endpoint == "untyped_mhc_ms_observation"
+                    and str((rows[r_i].provenance or {}).get("processing_mhc_class") or "").upper()
+                    == "II"
+                    for r_i in g_bulk
+                ]
+            else:
+                is_untyped_c2 = []
+            if z_proc_endo_ctx is not None and any(is_untyped_c2):
+                z_pe_sub = self.proc_enzyme_node(
+                    z_proc_endo_ctx.index_select(0, ii), z_enzyme.index_select(0, ii)
+                )
+                q1_e_mu, q1_e_lv = self.readout(
+                    z_pe_sub,
+                    e_proc_cleave.unsqueeze(0).expand(len(g_bulk), -1),
+                    prior_bias=b_proc_cleave.unsqueeze(0).expand(len(g_bulk)),
+                )
+                c2_m = torch.tensor(is_untyped_c2, dtype=torch.bool, device=dev)
+                q1_b_mu = torch.where(c2_m, q1_e_mu, q1_mu.index_select(0, ii))
+                q1_b_lv = torch.where(c2_m, q1_e_lv, q1_logvar.index_select(0, ii))
+            else:
+                q1_b_mu = q1_mu.index_select(0, ii)
+                q1_b_lv = q1_logvar.index_select(0, ii)
+            mu_chunks.append(q1_b_mu + ms_det_mu.index_select(0, ii))
+            lv_chunks.append(0.5 * (q1_b_lv + ms_det_logvar.index_select(0, ii)))
 
         # Group 2: batched MHC-free MS physics / intensity
         if g_ms_im_phys:
@@ -7347,10 +7481,10 @@ class PrestoV8(nn.Module):
             e_tc_mod = self.output_types.embed_tcell_protocols_batch(
                 ctxs_b, device=dev, dtype=dt
             ) + self.output_types.embed_continuous_batch(ctxs_b, device=dev, dtype=dt)
-            exog_mask = torch.tensor(
-                [1.0 if add_e else 0.0 for _, _, add_e in g_tc_exog], device=dev, dtype=dt
-            ).unsqueeze(-1)
-            if bool(exog_mask.sum().item() > 0.0):
+            if any(add_e for _, _, add_e in g_tc_exog):
+                exog_mask = torch.tensor(
+                    [1.0 if add_e else 0.0 for _, _, add_e in g_tc_exog], device=dev, dtype=dt
+                ).unsqueeze(-1)
                 e_tc_mod = e_tc_mod + exog_mask * self.output_types.exogenous_emb.to(
                     device=dev, dtype=dt
                 ).unsqueeze(0)
@@ -7652,6 +7786,7 @@ class PrestoV8(nn.Module):
         *,
         boltzmann_fe: torch.Tensor | None = None,
         kd_canon_mu: torch.Tensor | None = None,
+        open_prob: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Anchor ``log10(half_life)`` thermodynamically to ``-log10(Kd)`` plus a kinetic residual.
 
@@ -7685,6 +7820,9 @@ class PrestoV8(nn.Module):
             delta_kin = hl_mu
         slope = F.softplus(self.hl_kd_slope_raw).to(device=dev, dtype=dt)
         center = self.hl_kd_center.to(device=dev, dtype=dt)
+        if self.hl_kd_center_open is not None and open_prob is not None:
+            op_w = _hard_deadzone_open_gate(open_prob.detach().to(device=dev, dtype=dt))
+            center = (1.0 - op_w) * center + op_w * self.hl_kd_center_open.to(device=dev, dtype=dt)
         return -slope * (kd_c - center) + delta_kin
 
     def _encode_recog_peptide_tcr_surface(
@@ -7850,7 +7988,12 @@ class PrestoV8(nn.Module):
                     b_t = b_t + op_s * self.stab_head_bias_open[s_head].to(device=dev, dtype=dt)
             h_mu, h_lv = self.readout(z_b, e_t, e_cont, mod_bound=0.5, prior_bias=b_t)
             h_mu = self._apply_thermodynamic_half_life(
-                h_mu, z_b, b_t, boltzmann_fe=boltzmann_fe, kd_canon_mu=kd_canon_mu
+                h_mu,
+                z_b,
+                b_t,
+                boltzmann_fe=boltzmann_fe,
+                kd_canon_mu=kd_canon_mu,
+                open_prob=open_prob,
             )
             return h_mu, h_lv
 
@@ -7916,6 +8059,15 @@ class PrestoV8(nn.Module):
             + e_cont
         )
         mu_v, lv_v = self.readout(z_b, e_t, e_mod, mod_bound=mod_b, prior_bias=b_t)
+        if ep == "half_life" and self.config.thermodynamic_half_life_anchor:
+            mu_v = self._apply_thermodynamic_half_life(
+                mu_v,
+                z_b,
+                b_t,
+                boltzmann_fe=boltzmann_fe,
+                kd_canon_mu=kd_canon_mu,
+                open_prob=open_prob,
+            )
         if ep in ("tm", "td50"):
             mu_v = mu_v * 25.0 + 50.0
         return mu_v, lv_v
@@ -7961,10 +8113,25 @@ class PrestoV8(nn.Module):
             mu_v, lv_v = self.readout(
                 z_b, e_t, e_ep_d + e_am + e_cont, mod_bound=mod_b, prior_bias=b_t
             )
-            is_c = torch.tensor(
-                [ep in ("tm", "td50") for ep in endpoints], dtype=torch.bool, device=dev
-            )
-            if bool(is_c.any().item()):
+            if self.config.thermodynamic_half_life_anchor and any(
+                ep == "half_life" for ep in endpoints
+            ):
+                is_hl = torch.tensor(
+                    [ep == "half_life" for ep in endpoints], dtype=torch.bool, device=dev
+                )
+                hl_anchored = self._apply_thermodynamic_half_life(
+                    mu_v,
+                    z_b,
+                    b_t,
+                    boltzmann_fe=boltzmann_fe,
+                    kd_canon_mu=kd_canon_mu,
+                    open_prob=open_prob,
+                )
+                mu_v = torch.where(is_hl, hl_anchored, mu_v)
+            if any(ep in ("tm", "td50") for ep in endpoints):
+                is_c = torch.tensor(
+                    [ep in ("tm", "td50") for ep in endpoints], dtype=torch.bool, device=dev
+                )
                 mu_v = torch.where(is_c, mu_v * 25.0 + 50.0, mu_v)
             return mu_v, lv_v
 
@@ -8152,6 +8319,7 @@ class PrestoV8(nn.Module):
                 b_hl,
                 boltzmann_fe=boltzmann_fe.index_select(0, ii) if boltzmann_fe is not None else None,
                 kd_canon_mu=kd_canon_mu.index_select(0, ii) if kd_canon_mu is not None else None,
+                open_prob=open_prob.index_select(0, ii) if open_prob is not None else None,
             )
             idx_parts.append(r_ids)
             mu_parts.append(h_mu)
@@ -9220,6 +9388,30 @@ def initialize_v8_structural_priors(
             ga = geom_holder
             g_loc = ga.groove_grid_geom_proj(g_grid).reshape(g_grid.size(0), -1)
             x_in = torch.cat([g_ctx_u, g_loc], dim=-1)
+            # Align 2 hidden units of groove_geom_mlp[1] with the sequence-only closed-vs-open
+            # contrast direction (norm-matched!) so the downstream ridge solve needs only gentle
+            # output weights (norm ~1.5 instead of ~11+) and stays stable under early Adam steps.
+            if (
+                len(ga.groove_geom_mlp) >= 4
+                and isinstance(ga.groove_geom_mlp[0], nn.LayerNorm)
+                and isinstance(ga.groove_geom_mlp[1], nn.Linear)
+                and ga.groove_geom_mlp[1].out_features >= 2
+            ):
+                x_ln = ga.groove_geom_mlp[0](x_in).float()
+                diff_x = x_ln[:n_each].mean(dim=0) - x_ln[n_each:].mean(dim=0)
+                d_norm = float(diff_x.norm().item())
+                if d_norm > 1e-4:
+                    u_x = diff_x / d_norm
+                    in_lin = ga.groove_geom_mlp[1]
+                    row_rms = float(in_lin.weight.data.float().norm(dim=1).mean().item())
+                    scale_r = max(row_rms, 0.5)
+                    mid_x = 0.5 * (x_ln[:n_each].mean(dim=0) + x_ln[n_each:].mean(dim=0))
+                    mid_proj = float((mid_x @ u_x).item())
+                    in_lin.weight.data[0].copy_((scale_r * u_x).to(dtype=dt))
+                    in_lin.weight.data[1].copy_((-scale_r * u_x).to(dtype=dt))
+                    if in_lin.bias is not None:
+                        in_lin.bias.data[0] = float(-scale_r * mid_proj)
+                        in_lin.bias.data[1] = float(scale_r * mid_proj)
             # Extract penultimate 64-dim hidden representation before final Linear(64, 7)
             hid = x_in
             for layer in list(ga.groove_geom_mlp)[:-1]:
@@ -9284,17 +9476,17 @@ def compile_v8_submodules(
 ) -> list[str]:
     """Selectively ``torch.compile`` compute-heavy pure-tensor submodules of ``PrestoV8`` (#231).
 
-    Compiles tensor-only hot blocks (sequence encoder, groove surface encoder, readout,
-    and presentation/recognition interaction nodes) while leaving string-collation wrappers
-    eager so Dynamo sees zero graph breaks and checkpoints stay 100% key-compatible via
-    ``clean_v8_state_dict``.
+    Compiles tensor-only hot blocks (sequence encoder, MS backbone, readout,
+    presentation/recognition interaction nodes, and Pairformer layers) while leaving
+    string-collation wrappers (including ``groove_surface_encoder``) eager so Dynamo sees
+    zero graph breaks and checkpoints stay 100% key-compatible via ``clean_v8_state_dict``.
     """
     compile_fn = getattr(torch, "compile", None)
     if not callable(compile_fn):
         return []
     targets = (
         "encoder",
-        "groove_surface_encoder",
+        "ms_backbone",
         "readout",
         "pres_interact",
         "recog_interact",
@@ -9305,4 +9497,10 @@ def compile_v8_submodules(
         if isinstance(sub, nn.Module):
             setattr(model, attr, compile_fn(sub, mode=mode, dynamic=dynamic))
             compiled.append(attr)
+    # Also compile pure-tensor PairformerLayer blocks (zero Python strings, full Inductor fusion)
+    pf_head = getattr(model, "q0_pairformer_head", None)
+    if pf_head is not None and isinstance(getattr(pf_head, "layers", None), nn.ModuleList):
+        for li in range(len(pf_head.layers)):
+            pf_head.layers[li] = compile_fn(pf_head.layers[li], mode=mode, dynamic=dynamic)
+        compiled.append(f"q0_pairformer_head.layers[0..{len(pf_head.layers) - 1}]")
     return compiled

@@ -188,15 +188,16 @@ def _within_study_pearson_terms(
         p = preds.index_select(0, ii).float()
         y = targets.index_select(0, ii).float()
         y_c = y - y.mean()
-        if float(y_c.pow(2).sum().item()) < 1e-6:
-            continue
+        var_y = y_c.pow(2).sum()
+        # Branchless GPU variance guard (zero per-group .item() CUDA sync stalls!)
+        is_valid = (var_y >= 1e-6).to(dtype=torch.float32)
         p_c = p - p.mean()
-        denom = torch.sqrt(p_c.pow(2).sum().clamp_min(1e-6) * y_c.pow(2).sum().clamp_min(1e-6))
+        denom = torch.sqrt(p_c.pow(2).sum().clamp_min(1e-6) * var_y.clamp_min(1e-6))
         corr = (p_c * y_c).sum() / denom
-        terms.append((1.0 - corr).to(dtype=preds.dtype))
+        terms.append((1.0 - corr) * is_valid)
     if not terms:
         return None, 0
-    return torch.stack(terms).sum(), len(terms)
+    return torch.stack(terms).sum().to(dtype=preds.dtype), len(terms)
 
 
 def _implied_lod_margin_terms(
@@ -2216,24 +2217,27 @@ def compute_v8_tcr_infonce_loss(
     logits_tr, _ = model.readout(z_rc, e_tr.unsqueeze(0).expand(m_n * m_n, -1))
 
     # Mask false negatives off-diagonal where pMHC_i == pMHC_j or TCR_i == TCR_j
-    fn_mask = torch.zeros((m_n, m_n), dtype=torch.bool, device=dev)
+    fn_rows = [[False] * m_n for _ in range(m_n)]
     for i in range(m_n):
         for j in range(m_n):
             if i != j and (pmhc_keys[i] == pmhc_keys[j] or tcr_keys[i] == tcr_keys[j]):
-                fn_mask[i, j] = True
-
+                fn_rows[i][j] = True
+    valid_row_ids = [i for i in range(m_n) if sum(1 for j in range(m_n) if not fn_rows[i][j]) >= 2]
+    valid_col_ids = [j for j in range(m_n) if sum(1 for i in range(m_n) if not fn_rows[i][j]) >= 2]
+    if not valid_row_ids and not valid_col_ids:
+        return None, {}
+    fn_mask = torch.tensor(fn_rows, dtype=torch.bool, device=dev)
     tau = max(float(temperature), 0.05)
-    targets = torch.arange(m_n, device=dev)
-    valid_rows = (~fn_mask).sum(dim=1) >= 2
-    valid_cols = (~fn_mask).sum(dim=0) >= 2
+    vr_t = torch.tensor(valid_row_ids, dtype=torch.long, device=dev) if valid_row_ids else None
+    vc_t = torch.tensor(valid_col_ids, dtype=torch.long, device=dev) if valid_col_ids else None
     parts: list[torch.Tensor] = []
     for logits_flat in (logits_tb, logits_tr):
         s_mat = logits_flat.view(m_n, m_n).float()
         s_masked = s_mat.masked_fill(fn_mask, -1e4) / tau
-        if bool(valid_rows.any().item()):
-            parts.append(F.cross_entropy(s_masked[valid_rows], targets[valid_rows]))
-        if bool(valid_cols.any().item()):
-            parts.append(F.cross_entropy(s_masked.T[valid_cols], targets[valid_cols]))
+        if vr_t is not None:
+            parts.append(F.cross_entropy(s_masked.index_select(0, vr_t), vr_t))
+        if vc_t is not None:
+            parts.append(F.cross_entropy(s_masked.T.index_select(0, vc_t), vc_t))
     if not parts:
         return None, {}
     loss = torch.stack(parts).mean().to(dtype=dt)

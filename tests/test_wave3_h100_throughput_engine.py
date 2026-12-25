@@ -18,13 +18,17 @@ from presto.models.presto_v8 import (
     _PreLNCrossAttnBlock,
     _SlidingRegisterBindingHead,
     clean_v8_state_dict,
+    compile_v8_submodules,
 )
 from presto.scripts.runplz_presto_v6 import restore_v6_checkpoint, save_v6_checkpoint
 from presto.training.allele_swap import AlleleSwapGroup
+from presto.training.modular_controls import EMA
 from presto.training.train_v6 import AdaptiveMicrobatchController
 from presto.training.train_v8 import (
+    _within_study_pearson_terms,
     build_v8_optimizer,
     compute_v8_apc_contrast_loss,
+    compute_v8_tcr_infonce_loss,
     train_step_v8,
 )
 
@@ -64,6 +68,13 @@ def test_wave3_zero_allele_python_loops_and_batched_sdpa_parity() -> None:
                 src_seg = ast.unparse(node.iter)
                 if "al_counts" in src_seg:
                     raise AssertionError(f"Found forbidden al_counts loop in {fn.__qualname__}")
+
+    # AST guard: zero .item() CUDA sync stalls inside hot GPU loss helpers
+    for fn in (_within_study_pearson_terms, compute_v8_tcr_infonce_loss):
+        tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr == "item":
+                raise AssertionError(f"Found forbidden .item() sync in {fn.__qualname__}")
 
     # Exact FP32 1-ULP parity between forward_xattn_batched_kv and forward_xattn_shared_kv
     torch.manual_seed(0)
@@ -300,3 +311,73 @@ def test_wave3_clean_state_dict_checkpoint_parity_and_aimd_defaults(tmp_path: Pa
     assert step == 10 and rid == "r1"
     for k, v in m1.state_dict().items():
         assert torch.equal(v, m2.state_dict()[k])
+
+
+def test_wave3_ema_compile_checkpoint_resume_roundtrip(tmp_path: Path) -> None:
+    """Verify EMA + torch.compile (_orig_mod.) + checkpoint resume work with zero KeyError."""
+    cfg = PrestoV8Config(
+        d_model=64,
+        n_layers=1,
+        n_heads=4,
+        d_ff=128,
+        q0_arch="pairformer_monotone_dp",
+        pairformer_n_layers=2,
+        pairformer_d_pair=16,
+    )
+    m1 = PrestoV8(cfg)
+    compiled_names = compile_v8_submodules(m1, mode="default", dynamic=True)
+    assert "encoder" in compiled_names
+    assert "groove_surface_encoder" not in compiled_names  # string-taking module stays eager
+    assert any(c.startswith("q0_pairformer_head.layers") for c in compiled_names)
+
+    ema1 = EMA(m1, decay=0.95)
+    assert all("_orig_mod" not in k for k in ema1.names)
+    with torch.no_grad():
+        for p in m1.parameters():
+            p.add_(0.05)
+    ema1.update(m1)
+    assert ema1.updates == 1
+    # swap() -> restore swap() works seamlessly on compiled model
+    ema1.swap(m1)
+    ema1.swap(m1)
+
+    opt = build_v8_optimizer(m1, lr=1e-3)
+    ckpt = tmp_path / "compiled_ema_ckpt.pt"
+    save_v6_checkpoint(
+        ckpt,
+        step=25,
+        run_id="r_comp",
+        run_name="rn_comp",
+        size_preset="S",
+        model_config={"d_model": 64},
+        model=m1,
+        optimizer=opt,
+        famo=None,
+        rng=random.Random(42),
+        val_history=[],
+        ema=ema1,
+    )
+
+    # Restore into a fresh compiled model + fresh EMA (mirrors --compile-hot-modules --auto-resume)
+    m2 = PrestoV8(cfg)
+    ema2 = EMA(m2, decay=0.95)
+    step, _, rid = restore_v6_checkpoint(
+        ckpt,
+        model=m2,
+        optimizer=None,
+        famo=None,
+        rng=None,
+        device=torch.device("cpu"),
+        ema=ema2,
+    )
+    compile_v8_submodules(m2, mode="default", dynamic=True)
+    assert step == 25 and rid == "r_comp"
+    assert ema2.updates == 1
+    ema2.update(m2)
+    ema2.swap(m2)
+    ema2.swap(m2)
+    sd1 = clean_v8_state_dict(m1.state_dict())
+    sd2 = clean_v8_state_dict(m2.state_dict())
+    assert set(sd1.keys()) == set(sd2.keys())
+    for k in sd1:
+        assert torch.allclose(sd1[k], sd2[k], atol=1e-6)

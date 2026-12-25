@@ -1363,7 +1363,7 @@ def restore_v6_checkpoint(
     clean_sd = clean_v8_state_dict(ckpt["model_state_dict"])
     # Map clean keys onto compiled model keys if torch.compile wrapped submodules
     cur_keys = list(model.state_dict().keys())
-    if any("._orig_mod." in k for k in cur_keys):
+    if any("._orig_mod." in k or k.startswith("_orig_mod.") for k in cur_keys):
         remapped = {
             k: clean_sd[k.replace("._orig_mod.", ".").removeprefix("_orig_mod.")]
             for k in cur_keys
@@ -1376,9 +1376,10 @@ def restore_v6_checkpoint(
         return 0, [], ckpt.get("run_id")
     if ema is not None and ckpt.get("ema_state_dict") is not None:
         saved_ema = ckpt["ema_state_dict"]
-        if list(saved_ema.get("shadow", {})) == list(ema.names):
+        saved_shadow = clean_v8_state_dict(saved_ema.get("shadow") or {})
+        if list(saved_shadow) == list(ema.names):
             ema.updates = int(saved_ema.get("updates", 0))
-            ema.shadow = {n: saved_ema["shadow"][n].to(device) for n in ema.names}
+            ema.shadow = {n: saved_shadow[n].to(device) for n in ema.names}
     if optimizer is not None and ckpt.get("optimizer_state_dict") is not None:
         optimizer.load_state_dict(ckpt["optimizer_state_dict"])
     if famo is not None and ckpt.get("famo_state_dict") is not None:
@@ -2432,10 +2433,12 @@ def run_presto_v6(
     def _apc_bucket_key(_i: int, d: dict[str, Any]) -> Any:
         c = (d.get("provenance") or {}).get(QUANT_CONTRAST_KEY) or {}
         ds = str(c.get("dataset_id") or d.get("source") or "")
+        mhcs = d.get("mhc") or ()
+        m_cls = str(mhcs[0].get("mhc_class") or "I").upper() if mhcs else "U"
         if apc_stratify_by_target:
             tgt = str(c.get("perturbation_target") or c.get("condition_id") or "default")
-            return (ds, tgt)
-        return ds
+            return (m_cls, ds, tgt)
+        return (m_cls, ds)
 
     apc_buckets: Sequence[Sequence[Observation]] = list(
         quant_apc_rows.group_views_by_key(_apc_bucket_key)
@@ -2624,7 +2627,9 @@ def run_presto_v6(
     _cyc = bool(cyclic_epoch_sampling)
     untyped_elut_pool: StratifiedCyclicPool[Observation] | None = (
         StratifiedCyclicPool(
-            elut_untyped.group_views_by_key(
+            elut_untyped.group_views_by_columns(["study_id"])
+            if "study_id" in elut_untyped._columns
+            else elut_untyped.group_views_by_key(
                 lambda _i, d: str(
                     (d.get("provenance") or {}).get("study_id") or d.get("source") or "unknown"
                 )
@@ -2640,35 +2645,35 @@ def run_presto_v6(
     stab_pool = StratifiedCyclicPool(
         stab_buckets,
         stream_name="peptide_mhc_stability",
-        stratum_temperature=0.50,
+        stratum_temperature=0.75,
         cyclic_without_replacement=_cyc,
         seed=int(seed) + 502,
     )
     tc_i_pool = StratifiedCyclicPool(
         tc_i_buckets,
         stream_name="class1_tcell_response",
-        stratum_temperature=0.50,
+        stratum_temperature=0.70,
         cyclic_without_replacement=_cyc,
         seed=int(seed) + 503,
     )
     tc_ii_pool = StratifiedCyclicPool(
         tc_ii_buckets,
         stream_name="class2_tcell_response",
-        stratum_temperature=0.50,
+        stratum_temperature=0.70,
         cyclic_without_replacement=_cyc,
         seed=int(seed) + 504,
     )
     tc_i_pop_pool = StratifiedCyclicPool(
         tc_i_pop_buckets,
         stream_name="class1_tcell_response",
-        stratum_temperature=0.50,
+        stratum_temperature=0.70,
         cyclic_without_replacement=_cyc,
         seed=int(seed) + 505,
     )
     tc_ii_pop_pool = StratifiedCyclicPool(
         tc_ii_pop_buckets,
         stream_name="class2_tcell_response",
-        stratum_temperature=0.50,
+        stratum_temperature=0.70,
         cyclic_without_replacement=_cyc,
         seed=int(seed) + 506,
     )
@@ -3466,12 +3471,6 @@ def run_presto_v6(
             flush=True,
         )
 
-    if is_v8 and bool(use_torch_compile) and torch.cuda.is_available():
-        compiled_mods = compile_v8_submodules(model, mode=str(torch_compile_mode or "default"))
-        print(
-            f"[v6] torch.compile enabled (mode={torch_compile_mode}): compiled {compiled_mods}",
-            flush=True,
-        )
     arch_lbl = (
         f"PrestoV8({v8_q0_arch}/{v8_imode}/split_linear)" if is_v8 else f"PrestoV6({arch_variant})"
     )
@@ -3515,6 +3514,14 @@ def run_presto_v6(
         print(
             f"[v6] Applied zero-sidecar pre-training structural priors ({len(mhc_catalog)} MHC): "
             f"{init_rec}",
+            flush=True,
+        )
+    # Compile pure-tensor hot submodules AFTER structural prior init & checkpoint restore (#231).
+    # EMA uses canonical uncompiled keys, so both fresh and --auto-resume runs stay 100% synced.
+    if is_v8 and bool(use_torch_compile) and torch.cuda.is_available():
+        compiled_mods = compile_v8_submodules(model, mode=str(torch_compile_mode or "default"))
+        print(
+            f"[v6] torch.compile enabled (mode={torch_compile_mode}): compiled {compiled_mods}",
             flush=True,
         )
 
@@ -3681,7 +3688,7 @@ def run_presto_v6(
             # Joint mode OR Progressive Stages 3 / 4 / 5
             if bool(use_multipass_recipe):
                 rc = batch_recipe.compute_step_counts(
-                    int(batch_size), available_streams=_pool_sizes_for_proj
+                    int(batch_size), available_streams=_pool_sizes_for_proj, total_steps=int(steps)
                 )
                 n_elut_i = rc["class1_elution_ms"]
                 n_elut_ii = rc["class2_elution_ms"]

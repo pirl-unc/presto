@@ -292,12 +292,14 @@ def test_wave1_batch_recipe_exogenous_guard_and_stratified_cyclic_pool(tmp_path:
     drawn = decks.draw(pool, 50, name="full_pass")
     assert len({r.observation_id for r in drawn}) == 50
 
-    # BatchRecipe Step-0 epoch projection flags both under_1_epoch and high_repeat_warning
+    # BatchRecipe Step-0 epoch projection caps small stability/T-cell streams cleanly AND
+    # still flags uncapped over-epoched streams with high_repeat_warning!
     recipe = BatchRecipe.default_multipass_recipe()
     proj = recipe.project_epoch_coverage(
         {
             "class1_elution_ms": 3_800_000,
             "class2_tcell_response": 1_000,
+            "class2_qualitative_binding": 500,
             "untyped_elution_ms": 605_982,
         },
         batch_size=1024,
@@ -305,13 +307,28 @@ def test_wave1_batch_recipe_exogenous_guard_and_stratified_cyclic_pool(tmp_path:
     )
     by_s = {r["stream_name"]: r for r in proj}
     assert by_s["class1_elution_ms"]["status"] == "under_1_epoch"
-    assert by_s["class2_tcell_response"]["status"] == "high_repeat_warning"
+    assert float(by_s["class2_tcell_response"]["projected_epochs"]) <= 15.0
+    assert by_s["class2_tcell_response"]["status"] == "ok"
+    assert by_s["class2_qualitative_binding"]["status"] == "high_repeat_warning"
     table_txt = recipe.format_projected_epoch_table(
-        {"class1_elution_ms": 3_800_000, "class2_tcell_response": 1_000},
+        {
+            "class1_elution_ms": 3_800_000,
+            "class2_tcell_response": 1_000,
+            "class2_qualitative_binding": 500,
+        },
         batch_size=1024,
         total_steps=6000,
     )
     assert "class1_elution_ms" in table_txt and "high_repeat_warning" in table_txt
+
+    # Verify max_target_epochs caps peptide_mhc_stability at bs=2048 without ever zeroing tiny pools
+    step_counts = recipe.compute_step_counts(
+        2048,
+        available_streams={"peptide_mhc_stability": 19_419, "class2_tcell_response": 50},
+        total_steps=6000,
+    )
+    assert step_counts["peptide_mhc_stability"] == 64  # floor(19419 * 20 / 6000)
+    assert step_counts["class2_tcell_response"] == 1  # tiny non-empty stream never drops to 0
 
 
 def test_wave1_class2_complete_partition_and_cyclic_pair_samplers(tmp_path: Path) -> None:
@@ -484,3 +501,79 @@ def test_untyped_mhc_ms_observation_routes_through_processing_and_ms_detect() ->
     )
     assert proc_grad > 0.0
     assert ms_grad > 0.0
+
+
+def test_wave1_audit_fast_study_grouping_shared_zstd_and_untyped_endo_routing(
+    tmp_path: Path,
+) -> None:
+    """Verify fast native study_id grouping, batch-wide ZSTD sharing, and Class II untyped MS."""
+    rows = [
+        _obs(
+            f"u_{i}",
+            f"PKYVKQNTLK{_AA20[i % 20]}AT",
+            ep="untyped_mhc_ms_observation",
+            mhc=(),
+            val=1.0,
+            prov={"study_id": f"study_{i % 3}", "processing_mhc_class": "II"},
+        )
+        for i in range(18)
+    ]
+    pq_path = tmp_path / "untyped.parquet"
+    write_observations_parquet(pq_path, rows)
+    # Add explicit top-level study_id summary column (matching Hitlist v14 schema)
+    tbl = pq.read_table(pq_path)
+    if "study_id" not in tbl.column_names:
+        tbl = tbl.append_column("study_id", pa.array([f"study_{i % 3}" for i in range(18)]))
+        pq.write_table(tbl, pq_path)
+
+    pool = ArrowObservationPool.from_parquet(pq_path, split="train")
+    assert "study_id" in pool._columns
+    views = pool.group_views_by_columns(["study_id"])
+    assert len(views) == 3
+    scp = StratifiedCyclicPool(
+        views,
+        stream_name="untyped_elution_ms",
+        stratum_temperature=0.70,
+        cyclic_without_replacement=True,
+        seed=5,
+    )
+    assert scp._shared_arrow_pool is pool
+    rng = random.Random(5)
+    seen = {r.observation_id for _ in range(12) for r in scp.sample(rng, 4)}
+    assert len(seen) == 18
+
+    # Class II untyped MS routes gradients into endosomal processing (proc_proj_endo)
+    cfg = PrestoV8Config(
+        d_model=64,
+        n_layers=1,
+        n_heads=4,
+        d_ff=128,
+        use_dual_processing=True,
+    )
+    model = PrestoV8(cfg)
+    c2_untyped = [
+        _obs(
+            "u_c2_1",
+            "APKYVKQNTLKLATG",
+            ep="untyped_mhc_ms_observation",
+            mhc=(),
+            val=1.0,
+            prov={"processing_mhc_class": "II"},
+        ),
+        _obs(
+            "u_c2_2",
+            "GELIGILNAAKVPAD",
+            ep="untyped_mhc_ms_observation",
+            mhc=(),
+            val=0.0,
+            prov={"processing_mhc_class": "II"},
+        ),
+    ]
+    out = model.forward_batch(c2_untyped, compute_receptors=False)
+    out["primary_mu"].pow(2).mean().backward()
+    endo_grad = sum(
+        float(p.grad.abs().sum().item())
+        for n, p in model.named_parameters()
+        if "proc_proj_endo" in n and p.grad is not None
+    )
+    assert endo_grad > 0.0, "Class II untyped MS must flow gradients into endosomal processing!"

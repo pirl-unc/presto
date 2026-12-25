@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from itertools import accumulate
+import math
 import random
 from typing import Any, Generic, TypeVar
 
@@ -77,6 +78,7 @@ class BatchStreamConfig:
     batch_fraction: float = 0.0
     cyclic_without_replacement: bool = True
     min_rows_per_step: int = 0
+    max_target_epochs: float | None = None
     allow_legacy_endogenous_stratification: bool = False
 
     def __post_init__(self) -> None:
@@ -97,6 +99,10 @@ class BatchStreamConfig:
             raise ValueError(f"batch_fraction must be >= 0.0, got {self.batch_fraction!r}")
         if int(self.min_rows_per_step) < 0:
             raise ValueError(f"min_rows_per_step must be >= 0, got {self.min_rows_per_step!r}")
+        if self.max_target_epochs is not None and float(self.max_target_epochs) <= 0.0:
+            raise ValueError(
+                f"max_target_epochs must be > 0.0 when set, got {self.max_target_epochs!r}"
+            )
         if self.stratify_by is not None and not self.allow_legacy_endogenous_stratification:
             keys = (
                 (self.stratify_by,)
@@ -162,6 +168,23 @@ class StratifiedCyclicPool(Generic[_T]):
         self._perms: list[np.ndarray | None] = [None] * len(self._strata)
         self._cursors: list[int] = [0] * len(self._strata)
         self._stratum_draws: list[int] = [0] * len(self._strata)
+        first_pool = getattr(self._strata[0], "_pool", None) if self._strata else None
+        raw_arrays = [getattr(s, "_raw_indices", None) for s in self._strata]
+        if (
+            first_pool is not None
+            and hasattr(first_pool, "materialize_many_sorted")
+            and all(
+                getattr(s, "_pool", None) is first_pool and isinstance(r, np.ndarray)
+                for s, r in zip(self._strata, raw_arrays, strict=True)
+            )
+        ):
+            self._shared_arrow_pool: Any | None = first_pool
+            self._shared_arrow_raw: tuple[np.ndarray, ...] = tuple(
+                r for r in raw_arrays if isinstance(r, np.ndarray)
+            )
+        else:
+            self._shared_arrow_pool = None
+            self._shared_arrow_raw = ()
 
     @classmethod
     def from_flat(
@@ -256,6 +279,17 @@ class StratifiedCyclicPool(Generic[_T]):
                     break
                 counts[si] = counts.get(si, 0) + take
                 rem -= take
+
+        if self._shared_arrow_pool is not None:
+            raw_chunks: list[np.ndarray] = []
+            for si, k in counts.items():
+                idxs = self._draw_indices_from_stratum(si, k, rng)
+                if idxs.size > 0:
+                    raw_chunks.append(self._shared_arrow_raw[si][idxs])
+            if not raw_chunks:
+                return []
+            all_raw = raw_chunks[0] if len(raw_chunks) == 1 else np.concatenate(raw_chunks, axis=0)
+            return list(self._shared_arrow_pool.materialize_many_sorted(all_raw))
 
         out: list[_T] = []
         for si, k in counts.items():
@@ -463,23 +497,26 @@ class BatchRecipe:
             BatchStreamConfig(
                 stream_name="peptide_mhc_stability",
                 stratify_by=("mhc_class", "endpoint", "detector"),
-                stratum_temperature=0.50,
+                stratum_temperature=0.75,
                 examples_per_stratum_block=1,
                 batch_fraction=stab_f,
+                max_target_epochs=20.0,
             ),
             BatchStreamConfig(
                 stream_name="class1_tcell_response",
                 stratify_by="tcell_assay_family",
-                stratum_temperature=0.50,
+                stratum_temperature=0.70,
                 examples_per_stratum_block=1,
                 batch_fraction=tc1_f,
+                max_target_epochs=15.0,
             ),
             BatchStreamConfig(
                 stream_name="class2_tcell_response",
                 stratify_by="tcell_assay_family",
-                stratum_temperature=0.50,
+                stratum_temperature=0.70,
                 examples_per_stratum_block=1,
                 batch_fraction=tc2_f,
+                max_target_epochs=15.0,
             ),
             BatchStreamConfig(
                 stream_name="paired_tcr_recognition",
@@ -504,7 +541,7 @@ class BatchRecipe:
             ),
             BatchStreamConfig(
                 stream_name="apc_perturbation_contrasts",
-                stratify_by=("dataset_id", "perturbation_target"),
+                stratify_by=("mhc_class", "dataset_id", "perturbation_target"),
                 stratum_temperature=0.50,
                 examples_per_stratum_block=1,
                 batch_fraction=0.06,
@@ -600,9 +637,11 @@ class BatchRecipe:
         batch_size: int,
         *,
         available_streams: Mapping[str, int] | None = None,
+        total_steps: int | None = None,
     ) -> dict[str, int]:
         """Compute exact per-step draw counts scaled cleanly with ``batch_size``."""
         bs = max(1, int(batch_size))
+        steps_i = int(total_steps) if (total_steps is not None and int(total_steps) > 0) else None
         out: dict[str, int] = {}
         for cfg in self.streams:
             avail = (
@@ -622,6 +661,10 @@ class BatchRecipe:
                 n_draw = 1
             if avail is not None:
                 n_draw = min(n_draw, avail)
+                if steps_i is not None and cfg.max_target_epochs is not None:
+                    cap_float = float(avail) * float(cfg.max_target_epochs) / float(steps_i)
+                    max_per_step = max(1, int(math.floor(cap_float)))
+                    n_draw = min(n_draw, max_per_step)
             out[cfg.stream_name] = n_draw
         return out
 
@@ -634,7 +677,9 @@ class BatchRecipe:
         over_epoch_warn_threshold: float = 30.0,
     ) -> list[dict[str, Any]]:
         """Project exact per-stream epochs across ``total_steps`` at Step 0 (#226)."""
-        counts = self.compute_step_counts(batch_size, available_streams=pool_sizes)
+        counts = self.compute_step_counts(
+            batch_size, available_streams=pool_sizes, total_steps=total_steps
+        )
         rows: list[dict[str, Any]] = []
         steps_i = max(1, int(total_steps))
         for cfg in self.streams:

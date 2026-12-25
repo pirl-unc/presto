@@ -4,12 +4,16 @@ and Wave F Stage-3 openness-gated context modulation.
 
 from __future__ import annotations
 
+import inspect
+
 import pytest
 import torch
 
 from presto.data.modular import Component, Context, MHCInput, Observation
 from presto.models.binding_interfaces import (
     BINDING_ROLE_NAMES,
+    PairformerMonotoneDPBindingHead,
+    PairformerSinkhornBindingHead,
     _build_monotone_transition_matrices,
     compute_pdb_contact_map_loss,
     log_sinkhorn_alignment,
@@ -428,6 +432,10 @@ def test_openness_gated_pres_ctx_isolates_class1_b2m_ko_from_class2() -> None:
 
 
 def test_wave_g_dry_run_launcher_builds_all_five_arms() -> None:
+    from presto.scripts.runplz_presto_v6 import main as runplz_main
+
+    raw_main = getattr(runplz_main, "raw_f", runplz_main)
+    valid_params = set(inspect.signature(raw_main).parameters.keys())
     assert set(WAVE_G_ARMS.keys()) == {"G0", "G1", "G2", "G3", "G4"}
     for arm in ("G0", "G1", "G2", "G3", "G4"):
         cmd = build_arm_command(arm)
@@ -435,3 +443,407 @@ def test_wave_g_dry_run_launcher_builds_all_five_arms() -> None:
         assert "--openness-gated-pres-ctx" in cmd
         assert "--thermodynamic-half-life-anchor" in cmd
         assert "--stratified-primary-sampling" in cmd
+        # Every CLI flag emitted by build_arm_command must match a real runplz_presto_v6.main param!
+        for tok in cmd:
+            if tok.startswith("--") and tok != "--detach":
+                pname = tok[2:].replace("-", "_")
+                assert pname in valid_params, f"Unknown Wave G CLI flag {tok!r} in arm {arm}"
+
+
+def test_wave4_bf16_zero_dead_params_and_pairformer_bucket_chunk_parity() -> None:
+    """Audit guarantees: BF16 finite grads, zero dead params on G3/G4, zero legacy PFR dead
+    modules on G1/G2, exact length-bucketed/chunked parity, and length-invariant G3 boltzmann_fe.
+    """
+    m1 = _mhc("I", "HLA-A*02:01")
+    m2 = _mhc("II", "HLA-DRB1*01:01")
+
+    # 1. G1/G2 omit legacy dead PFR submodules when frontier representation fixes are enabled
+    for arch in ("sliding_softpocket_fixed", "sliding_bidirectional"):
+        m_sl = PrestoV8(
+            PrestoV8Config(
+                d_model=64,
+                n_layers=1,
+                n_heads=4,
+                d_ff=128,
+                q0_arch=arch,
+                groove_grid_mode="binding_groove",
+            )
+        )
+        assert m_sl.q0_sliding_head is not None
+        for legacy_attr in (
+            "groove_n_rim",
+            "groove_c_rim",
+            "n_pfr_proj",
+            "c_pfr_proj",
+            "n_pfr_len_proj",
+            "c_pfr_len_proj",
+        ):
+            assert getattr(m_sl.q0_sliding_head, legacy_attr) is None
+
+    # 2. G3 & G4: BF16 autocast finite grads + ZERO dead parameters inside q0_pairformer_head
+    obs_mix = [
+        Observation(
+            observation_id="m_8",
+            endpoint="ic50",
+            source="s1",
+            peptide="GILGFVFT",
+            mhc=(m1,),
+            value=20.0,
+            unit="nM",
+            qualifier="=",
+            split="train",
+            context=Context(),
+        ),
+        Observation(
+            observation_id="m_9",
+            endpoint="elution_observation",
+            source="s1",
+            peptide="NLVPMVATV",
+            mhc=(m1,),
+            value=1.0,
+            unit="binary",
+            qualifier="=",
+            split="train",
+            context=Context(),
+        ),
+        Observation(
+            observation_id="m_15",
+            endpoint="ic50",
+            source="s1",
+            peptide="APKYVKQNTLKLATG",
+            mhc=(m2,),
+            value=100.0,
+            unit="nM",
+            qualifier="=",
+            split="train",
+            context=Context(),
+        ),
+        Observation(
+            observation_id="m_22",
+            endpoint="elution_observation",
+            source="s1",
+            peptide="AAAPKYVKQNTLKLATGAAAAA",
+            mhc=(m2,),
+            value=1.0,
+            unit="binary",
+            qualifier="=",
+            split="train",
+            context=Context(),
+        ),
+    ]
+    for arch in ("pairformer_monotone_dp", "pairformer_sinkhorn"):
+        torch.manual_seed(17)
+        model = PrestoV8(
+            PrestoV8Config(
+                d_model=64,
+                n_layers=1,
+                n_heads=4,
+                d_ff=128,
+                q0_arch=arch,
+                groove_grid_mode="binding_groove",
+                register_free_energy_mode="occupancy_weighted_pocket_energy",
+                pairformer_d_pair=16,
+                pairformer_n_layers=2,
+                sinkhorn_iters=4,
+            )
+        )
+        model.train()
+        with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+            out = model.forward_batch(obs_mix, compute_receptors=False)
+            loss = out["primary_mu"].float().pow(2).mean()
+        loss.backward()
+        assert model.q0_pairformer_head is not None
+        dead = [
+            n
+            for n, p in model.q0_pairformer_head.named_parameters()
+            if p.requires_grad and (p.grad is None or float(p.grad.abs().sum().item()) == 0.0)
+        ]
+        nonfinite = [
+            n
+            for n, p in model.named_parameters()
+            if p.grad is not None and not torch.isfinite(p.grad).all()
+        ]
+        assert dead == [], f"{arch} had dead params in q0_pairformer_head: {dead}"
+        assert nonfinite == [], f"{arch} had non-finite BF16 grads: {nonfinite}"
+
+        # G3 length invariance: boltzmann_fe should NOT drift linearly with L/9 on 9-mer vs 22-mer
+        if arch == "pairformer_monotone_dp":
+            bfe = out["q0"]["boltzmann_fe"].detach().float()
+            assert abs(float(bfe[3].item()) - float(bfe[1].item())) < 1.5
+
+    # 3. Exact FP32 parity between unchunked single-call vs length-bucketed + chunked (chunk=2)
+    torch.manual_seed(29)
+    peps_mix = [
+        "GILGFVFT",
+        "AAAPKYVKQNTLKLATGAAAAA",
+        "PKYVKQNTLKLA",
+        "NLVPMVATV",
+        "AAPKYVKQNTLKLATGAA",
+        "APKYVKQNTLKLATG",
+    ]
+    n_p, max_l, k_g, d_m = len(peps_mix), max(len(p) for p in peps_mix), 20, 64
+    p_tok = torch.randn(n_p, max_l, d_m)
+    p_raw = torch.randint(1, 21, (n_p, max_l))
+    g_ctx = torch.randn(2, 2 * d_m)
+    g_grid = torch.randn(2, k_g, d_m)
+    g_raw = torch.randint(1, 21, (2, k_g))
+    a_idx = torch.tensor([0, 1, 1, 0, 1, 1], dtype=torch.long)
+    beta_p = torch.ones(n_p)
+
+    heads: tuple[PairformerMonotoneDPBindingHead | PairformerSinkhornBindingHead, ...] = (
+        PairformerMonotoneDPBindingHead(d_model=d_m, n_grid=k_g, d_pair=16, n_layers=2, n_heads=4),
+        PairformerSinkhornBindingHead(
+            d_model=d_m, n_grid=k_g, d_pair=16, n_layers=2, n_heads=4, sinkhorn_iters=4
+        ),
+    )
+    for head in heads:
+        head.eval()
+        with torch.no_grad():
+            o_chunk = head(
+                peps_mix,
+                p_tok,
+                g_ctx,
+                g_grid,
+                a_idx,
+                beta_p,
+                p_raw_ids=p_raw,
+                g_aa_ids=g_raw,
+                pair_chunk_override=2,
+            )
+            o_full = head(
+                peps_mix,
+                p_tok,
+                g_ctx,
+                g_grid,
+                a_idx,
+                beta_p,
+                p_raw_ids=p_raw,
+                g_aa_ids=g_raw,
+                pair_chunk_override=0,
+            )
+        for key in ("z_bind", "boltzmann_fe", "pos_w", "tcr_surface_w"):
+            assert torch.allclose(o_chunk[key], o_full[key], atol=1e-4, rtol=1e-4), (
+                f"Chunk/bucket mismatch on {type(head).__name__}.{key}"
+            )
+        assert torch.allclose(
+            o_chunk["reg_info"]["role_marginals"],
+            o_full["reg_info"]["role_marginals"],
+            atol=1e-4,
+            rtol=1e-4,
+        )
+
+
+def test_wave4_dual_processing_b2m_ko_isolation_and_openness_hl_anchor() -> None:
+    """Verify full Pass-B fixes:
+    1. With use_dual_processing=True + openness_gated_pres_ctx=True and NON-ZERO proc_ctx_mod
+       AND pres_ctx_mod, Class I B2M KO still leaves Class II presentation strongly isolated.
+    2. With thermodynamic_half_life_anchor=True + openness_gated_pres_ctx=True, hl_kd_center_open
+       receives Class II half-life gradients and matches predict_panel to <1e-4.
+    """
+    torch.manual_seed(11)
+    cfg = PrestoV8Config(
+        d_model=64,
+        n_layers=1,
+        n_heads=4,
+        d_ff=128,
+        q0_arch="sliding_softpocket_fixed",
+        groove_grid_mode="binding_groove",
+        use_dual_processing=True,
+        openness_gated_pres_ctx=True,
+        thermodynamic_half_life_anchor=True,
+        half_life_kinetic_residual_bound=0.45,
+        unified_register_priors=True,
+        register_free_energy_mode="occupancy_weighted_pocket_energy",
+    )
+    model = PrestoV8(cfg)
+    m1 = _mhc("I", "HLA-A*02:01")
+    m2 = _mhc("II", "HLA-DRB1*01:01")
+    initialize_v8_structural_priors(
+        model, [m1, _mhc("I", "HLA-B*07:02"), m2, _mhc("II", "HLA-DRB1*04:01")]
+    )
+    assert model.hl_kd_center_open is not None
+    assert model.pres_ctx_mod_open is not None
+
+    # Drive BOTH cytosolic proc_ctx_mod AND closed pres_ctx_mod strongly (real Stage-3 regime!)
+    with torch.no_grad():
+        for p in model.pres_ctx_mod.parameters():
+            torch.nn.init.normal_(p, std=0.8)
+        for p in model.proc_ctx_mod.parameters():
+            torch.nn.init.normal_(p, std=0.8)
+        for p in model.pres_ctx_mod_open.parameters():
+            p.zero_()
+        assert isinstance(model.proc_endo_ctx_mod, torch.nn.Module)
+        for p in model.proc_endo_ctx_mod.parameters():
+            p.zero_()
+
+    model.eval()
+    obs = [
+        Observation(
+            observation_id="w1",
+            endpoint="elution_observation",
+            source="s1",
+            peptide="NLVPMVATV",
+            mhc=(m1,),
+            context=Context(delivery="endogenous"),
+        ),
+        Observation(
+            observation_id="k1",
+            endpoint="elution_observation",
+            source="s1",
+            peptide="NLVPMVATV",
+            mhc=(m1,),
+            context=Context(delivery="endogenous", components={"B2M": Component("lost")}),
+        ),
+        Observation(
+            observation_id="w2",
+            endpoint="elution_observation",
+            source="s1",
+            peptide="PKYVKQNTLKLAT",
+            mhc=(m2,),
+            context=Context(delivery="endogenous"),
+        ),
+        Observation(
+            observation_id="k2",
+            endpoint="elution_observation",
+            source="s1",
+            peptide="PKYVKQNTLKLAT",
+            mhc=(m2,),
+            context=Context(delivery="endogenous", components={"B2M": Component("lost")}),
+        ),
+    ]
+    with torch.no_grad():
+        fb = model.forward_batch(obs, compute_receptors=False)
+    s = fb["row_pres_mu"]
+    delta_i = abs(float((s[1] - s[0]).item()))
+    delta_ii = abs(float((s[3] - s[2]).item()))
+    assert delta_i > 3.5 * delta_ii, (
+        f"Dual-processing Class I KO shift ({delta_i:.3f}) must dominate "
+        f"Class II bleed ({delta_ii:.3f})"
+    )
+
+    # Half-life openness-gated center parity & live gradient
+    hl_obs = [
+        Observation(
+            observation_id="hl1",
+            endpoint="half_life",
+            source="s1",
+            peptide="NLVPMVATV",
+            mhc=(m1,),
+            value=120.0,
+            unit="min",
+            qualifier="=",
+            split="train",
+            context=Context(),
+        ),
+        Observation(
+            observation_id="hl2",
+            endpoint="half_life",
+            source="s1",
+            peptide="PKYVKQNTLKLAT",
+            mhc=(m2,),
+            value=360.0,
+            unit="min",
+            qualifier="=",
+            split="train",
+            context=Context(),
+        ),
+    ]
+    model.eval()
+    with torch.no_grad():
+        fb_hl = model.forward_batch(hl_obs, compute_receptors=False)
+        pnl_hl = model.predict_panel(hl_obs)
+        hl0_pred = float(pnl_hl[0]["stability"]["half_life"][0])
+        hl1_pred = float(pnl_hl[1]["stability"]["half_life"][0])
+        assert abs(float(fb_hl["primary_mu"][0].item()) - hl0_pred) < 1e-4
+        assert abs(float(fb_hl["primary_mu"][1].item()) - hl1_pred) < 1e-4
+
+    model.train()
+    model.zero_grad(set_to_none=True)
+    fb_hl_tr = model.forward_batch(hl_obs, compute_receptors=False)
+    fb_hl_tr["primary_mu"].pow(2).mean().backward()
+    assert model.hl_kd_center_open.grad is not None
+    assert float(model.hl_kd_center_open.grad.abs().item()) > 0.0
+
+    # Live Adam training guard: training strictly on Class I B2M KO rows MUST keep
+    # open(I) <= 0.15, open(II) >= 0.85, zero gradient into pres_ctx_mod_open on Class I,
+    # and prevent scale-invariant Adam from bleeding B2M KO onto Class II!
+    torch.manual_seed(19)
+    model_tr = PrestoV8(cfg)
+    initialize_v8_structural_priors(
+        model_tr,
+        [m1, _mhc("I", "HLA-B*07:02"), m2, _mhc("II", "HLA-DRB1*04:01")],
+    )
+    assert model_tr.pres_ctx_mod_open is not None
+    opt = build_v8_optimizer(model_tr, lr=1e-3, optimizer_type="adamw")
+    c1_wt = Observation(
+        observation_id="tr_w1",
+        endpoint="elution_observation",
+        source="s1",
+        peptide="NLVPMVATV",
+        mhc=(m1,),
+        value=1.0,
+        unit="binary",
+        qualifier="=",
+        split="train",
+        context=Context(delivery="endogenous"),
+    )
+    c1_ko = Observation(
+        observation_id="tr_k1",
+        endpoint="elution_observation",
+        source="s1",
+        peptide="NLVPMVATV",
+        mhc=(m1,),
+        value=0.0,
+        unit="binary",
+        qualifier="=",
+        split="train",
+        context=Context(delivery="endogenous", components={"B2M": Component("lost")}),
+    )
+    c2_wt = Observation(
+        observation_id="tr_w2",
+        endpoint="elution_observation",
+        source="s1",
+        peptide="PKYVKQNTLKLAT",
+        mhc=(m2,),
+        value=1.0,
+        unit="binary",
+        qualifier="=",
+        split="train",
+        context=Context(delivery="endogenous"),
+    )
+    # 1. Exact 0.0 gradient into pres_ctx_mod_open on closed Class I rows (deadzone gate!)
+    model_tr.train()
+    model_tr.zero_grad(set_to_none=True)
+    fb_c1 = model_tr.forward_batch([c1_wt, c1_ko], compute_receptors=False)
+    fb_c1["row_pres_mu"].pow(2).mean().backward()
+    open_mod_grad = sum(
+        float(p.grad.abs().sum().item())
+        for p in model_tr.pres_ctx_mod_open.parameters()
+        if p.grad is not None
+    )
+    assert open_mod_grad == 0.0, (
+        f"Closed Class I B2M KO leaked non-zero grad ({open_mod_grad}) into pres_ctx_mod_open!"
+    )
+
+    # 2. Five live AdamW steps on Class I B2M KO preserve open(I/II) separation & spare Class II
+    for _ in range(5):
+        train_step_v8(
+            model_tr,
+            opt,
+            [c1_wt, c1_ko, c2_wt],
+            coreceptor_swap_weight=0.0,
+            tcr_infonce_weight=0.0,
+            enzyme_contrast_weight=0.0,
+        )
+    model_tr.eval()
+    with torch.no_grad():
+        fb_after = model_tr.forward_batch(obs, compute_receptors=False)
+    op_after = fb_after["q0"]["pair_open_prob"]
+    assert float(op_after[0].item()) < 0.20
+    assert float(op_after[1].item()) > 0.80
+    s_after = fb_after["row_pres_mu"]
+    d_i_tr = float((s_after[1] - s_after[0]).item())
+    d_ii_tr = float((s_after[3] - s_after[2]).item())
+    assert d_i_tr < -0.5 and abs(d_ii_tr) < 0.35 * abs(d_i_tr), (
+        f"After live AdamW Class I B2M KO training: d_i={d_i_tr:+.3f}, d_ii={d_ii_tr:+.3f}"
+    )

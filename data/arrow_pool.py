@@ -65,6 +65,7 @@ _SUMMARY_COLS: tuple[str, ...] = (
     "split",
     "endpoint",
     "source",
+    "study_id",
     "mhc_class",
     "peptide",
     "peptide_len",
@@ -840,17 +841,18 @@ class CyclicDeckRegistry:
         self._np_rng = np.random.default_rng(int(seed))
         self._decks: dict[int, tuple[Sequence[Any], np.ndarray, int, int, str]] = {}
 
-    def draw(
+    def draw_indices(
         self,
-        seq: Sequence[_T],
+        seq: Sequence[Any],
         k: int,
         *,
         name: str = "",
-    ) -> list[_T]:
+    ) -> np.ndarray:
+        """Draw ``k`` cyclic without-replacement local indices from ``seq``."""
         n = len(seq)
         k_req = int(k)
         if n == 0 or k_req <= 0:
-            return []
+            return np.zeros((0,), dtype=np.int32)
         key = id(seq)
         entry = self._decks.get(key)
         if entry is None or entry[0] is not seq or len(entry[1]) != n:
@@ -864,8 +866,7 @@ class CyclicDeckRegistry:
             if name and tag.startswith("pool_"):
                 tag = name
 
-        out: list[_T] = []
-        mat_fn = getattr(seq, "materialize_indices", None)
+        chunks: list[np.ndarray] = []
         rem = k_req
         while rem > 0:
             avail = n - pos
@@ -874,17 +875,27 @@ class CyclicDeckRegistry:
                 pos = 0
                 avail = n
             take = min(rem, avail)
-            idxs = perm[pos : pos + take]
-            if callable(mat_fn):
-                out.extend(mat_fn(idxs))
-            else:
-                for idx in idxs:
-                    out.append(seq[int(idx)])
+            chunks.append(perm[pos : pos + take].copy())
             pos += take
             rem -= take
             total_draws += take
         self._decks[key] = (seq, perm, pos, total_draws, tag)
-        return out
+        return chunks[0] if len(chunks) == 1 else np.concatenate(chunks, axis=0)
+
+    def draw(
+        self,
+        seq: Sequence[_T],
+        k: int,
+        *,
+        name: str = "",
+    ) -> list[_T]:
+        idxs = self.draw_indices(seq, k, name=name)
+        if idxs.size == 0:
+            return []
+        mat_fn = getattr(seq, "materialize_indices", None)
+        if callable(mat_fn):
+            return list(mat_fn(idxs))
+        return [seq[int(idx)] for idx in idxs.tolist()]
 
     def summary(self) -> dict[str, dict[str, float | int]]:
         """Return per-pool draw counts, completed epochs, and exact unique coverage %."""
@@ -933,6 +944,17 @@ class SqrtStratifiedSampler:
         weights = [float(len(b)) ** self._power for b in self._buckets]
         self._cum_weights: list[float] = list(accumulate(weights))
         self._bucket_ids: list[int] = list(range(len(self._buckets)))
+        first_pool = getattr(self._buckets[0], "_pool", None) if self._buckets else None
+        if first_pool is not None and all(
+            isinstance(b, ArrowPoolView) and b._pool is first_pool for b in self._buckets
+        ):
+            self._shared_arrow_pool: ArrowObservationPool | None = first_pool
+            self._shared_arrow_raw: tuple[np.ndarray, ...] = tuple(
+                b._raw_indices for b in self._buckets if isinstance(b, ArrowPoolView)
+            )
+        else:
+            self._shared_arrow_pool = None
+            self._shared_arrow_raw = ()
 
     def __len__(self) -> int:
         return self._total_rows
@@ -940,6 +962,17 @@ class SqrtStratifiedSampler:
     @property
     def num_buckets(self) -> int:
         return len(self._buckets)
+
+    def _draw_indices_from_bucket(self, bi: int, k: int, rng: random.Random) -> np.ndarray:
+        b = self._buckets[bi]
+        n = len(b)
+        if n <= 0 or k <= 0:
+            return np.zeros((0,), dtype=np.int32)
+        if self._decks is not None:
+            return self._decks.draw_indices(b, k, name=f"b_{bi}")
+        if k <= n:
+            return np.asarray(rng.sample(range(n), k), dtype=np.int32)
+        return np.asarray([rng.randrange(n) for _ in range(k)], dtype=np.int32)
 
     def _draw_from_bucket(self, bi: int, k: int, rng: random.Random) -> list[Observation]:
         b = self._buckets[bi]
@@ -949,6 +982,22 @@ class SqrtStratifiedSampler:
             return rng.sample(b, k)
         return rng.choices(b, k=k)
 
+    def _materialize_counts(self, counts: dict[int, int], rng: random.Random) -> list[Observation]:
+        if self._shared_arrow_pool is not None:
+            raw_chunks: list[np.ndarray] = []
+            for bi, k in counts.items():
+                idxs = self._draw_indices_from_bucket(bi, k, rng)
+                if idxs.size > 0:
+                    raw_chunks.append(self._shared_arrow_raw[bi][idxs])
+            if not raw_chunks:
+                return []
+            all_raw = raw_chunks[0] if len(raw_chunks) == 1 else np.concatenate(raw_chunks, axis=0)
+            return self._shared_arrow_pool.materialize_many_sorted(all_raw)
+        out: list[Observation] = []
+        for bi, k in counts.items():
+            out.extend(self._draw_from_bucket(bi, k, rng))
+        return out
+
     def sample(self, rng: random.Random, n_req: int) -> list[Observation]:
         if not self._buckets or n_req <= 0:
             return []
@@ -956,10 +1005,7 @@ class SqrtStratifiedSampler:
         counts: dict[int, int] = {}
         for bi in chosen_bi:
             counts[bi] = counts.get(bi, 0) + 1
-        out: list[Observation] = []
-        for bi, k in counts.items():
-            out.extend(self._draw_from_bucket(bi, k, rng))
-        return out
+        return self._materialize_counts(counts, rng)
 
     def sample_blocks(
         self, rng: random.Random, n_req: int, *, block_size: int = 4
@@ -985,10 +1031,7 @@ class SqrtStratifiedSampler:
                 break
             counts[bi] = counts.get(bi, 0) + take
             rem -= take
-        out: list[Observation] = []
-        for bi, k in counts.items():
-            out.extend(self._draw_from_bucket(bi, k, rng))
-        return out
+        return self._materialize_counts(counts, rng)
 
 
 def build_binding_diversity_samplers(
