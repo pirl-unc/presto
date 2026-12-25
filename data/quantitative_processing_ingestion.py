@@ -1927,6 +1927,150 @@ def build_mechanistic_processing_v1(
     return full_receipt
 
 
+def _enrich_apc_observations_ms_assay(
+    observations: list[Observation],
+    quant_ms_parquet: str | Path,
+) -> dict[str, Any]:
+    """Backfill canonical 10-axis MS instrument metadata onto APC contrast observations.
+
+    Reads lightweight MS protocol columns from Hitlist ``quantitative_ms.parquet``, maps each
+    ``dataset_id`` to its dominant canonical ``MSAssay`` via ``canonicalize_ms_assay_context``,
+    and attaches it to any APC observation whose ``context.ms_assay`` is empty/all-unknown.
+    """
+    q_path = Path(quant_ms_parquet)
+    if not observations or not q_path.is_file():
+        return {"enriched": 0, "total": len(observations), "datasets_covered": 0}
+
+    from collections import defaultdict
+
+    import pyarrow.parquet as pq
+
+    from ..models.ms_assay import canonicalize_ms_assay_context
+
+    schema_names = set(pq.read_schema(q_path).names)
+    if "dataset_id" not in schema_names:
+        return {"enriched": 0, "total": len(observations), "datasets_covered": 0}
+
+    candidate_cols = [
+        "dataset_id",
+        "acquisition_mode",
+        "instrument",
+        "fragmentation",
+        "prep_protocol",
+        "quantification_method",
+        "ion_mobility_mode",
+        "search_engine",
+        "ms_id_evidence",
+        "ms_alkylation_state",
+        "ms_labeling",
+        "ms_fragmentation_mode",
+        "ms_prep_protocol",
+        "ms_acquisition_scheme",
+        "ms_analyzer_family",
+        "ms_ion_mobility",
+        "ms_search_mode",
+        "ms_rescoring_method",
+        "ms_id_evidence_norm",
+    ]
+    read_cols = [c for c in candidate_cols if c in schema_names]
+    if len(read_cols) <= 1:
+        return {"enriched": 0, "total": len(observations), "datasets_covered": 0}
+
+    tbl = pq.read_table(q_path, columns=read_cols)
+    col_data = {c: tbl[c].to_pylist() for c in read_cols}
+    n_q = len(col_data["dataset_id"])
+
+    # Aggregate non-empty values per (dataset_id, raw_col) by sampling up to 200k evenly spaced rows
+    step = max(1, n_q // 200_000)
+    per_ds_counts: dict[str, dict[str, Counter[str]]] = defaultdict(lambda: defaultdict(Counter))
+    for i in range(0, n_q, step):
+        ds = col_data["dataset_id"][i]
+        if not ds:
+            continue
+        ds_s = str(ds).strip()
+        for c in read_cols[1:]:
+            val = col_data[c][i]
+            if val is None:
+                continue
+            vs = str(val).strip()
+            if vs and vs.lower() not in ("nan", "none", "null", "unknown"):
+                per_ds_counts[ds_s][c][vs] += 1
+
+    ds_ms_assay: dict[str, dict[str, str]] = {}
+    for ds_s, col_cnts in per_ds_counts.items():
+        dom = {c: cnt.most_common(1)[0][0] for c, cnt in col_cnts.items() if cnt}
+        raw_map: dict[str, str] = {}
+        # Prefer explicit Hitlist v13 canonical ms_* columns when present
+        direct_pairs = (
+            ("ms_alkylation_state", "alkylation_state"),
+            ("ms_labeling", "labeling_chemistry"),
+            ("ms_fragmentation_mode", "fragmentation_mode"),
+            ("ms_prep_protocol", "prep_protocol"),
+            ("ms_acquisition_scheme", "acquisition_scheme"),
+            ("ms_analyzer_family", "analyzer_family"),
+            ("ms_ion_mobility", "ion_mobility"),
+            ("ms_search_mode", "search_mode"),
+            ("ms_rescoring_method", "rescoring_method"),
+            ("ms_id_evidence_norm", "id_evidence"),
+        )
+        for src_c, dst_k in direct_pairs:
+            if src_c in dom:
+                raw_map[dst_k] = dom[src_c]
+        # Fallback heuristics from legacy descriptive columns
+        if "acquisition_scheme" not in raw_map and "acquisition_mode" in dom:
+            raw_map["acquisition_mode"] = dom["acquisition_mode"]
+        if "analyzer_family" not in raw_map and "instrument" in dom:
+            raw_map["instrument_family"] = dom["instrument"]
+        if "fragmentation_mode" not in raw_map and "fragmentation" in dom:
+            raw_map["fragmentation_mode"] = dom["fragmentation"]
+        if "prep_protocol" not in raw_map and "prep_protocol" in dom:
+            raw_map["prep_protocol"] = dom["prep_protocol"]
+        if "labeling_chemistry" not in raw_map and "quantification_method" in dom:
+            qm = dom["quantification_method"].lower()
+            if "tmt" in qm or "itraq" in qm or "tomahaq" in qm:
+                raw_map["labeling_chemistry"] = "tmt_itraq"
+            elif "silac" in qm or "dimethyl" in qm:
+                raw_map["labeling_chemistry"] = "dimethyl_silac"
+            else:
+                raw_map["labeling_chemistry"] = "label_free"
+        if "ion_mobility" not in raw_map and "ion_mobility_mode" in dom:
+            raw_map["ion_mobility"] = dom["ion_mobility_mode"]
+        if "search_mode" not in raw_map and "search_engine" in dom:
+            raw_map["search_engine"] = dom["search_engine"]
+        canon = {
+            k: v for k, v in canonicalize_ms_assay_context(raw_map).items() if v and v != "unknown"
+        }
+        if canon:
+            ds_ms_assay[ds_s] = canon
+
+    from dataclasses import replace as _dc_replace
+
+    enriched = 0
+    covered_ds: set[str] = set()
+    for idx, obs in enumerate(observations):
+        if obs.context.ms_assay:
+            continue
+        prov = obs.provenance or {}
+        ds_id = str(prov.get("dataset_id") or "").strip()
+        if not ds_id:
+            apc_meta = prov.get("apc_quantitative_contrast")
+            if isinstance(apc_meta, dict):
+                ds_id = str(apc_meta.get("dataset_id") or "").strip()
+        canon_ms = ds_ms_assay.get(ds_id)
+        if canon_ms:
+            observations[idx] = _dc_replace(
+                obs, context=_dc_replace(obs.context, ms_assay=dict(canon_ms))
+            )
+            enriched += 1
+            covered_ds.add(ds_id)
+    return {
+        "enriched": int(enriched),
+        "total": int(len(observations)),
+        "datasets_covered": int(len(covered_ds)),
+        "dataset_axes": {ds: sorted(ax.keys()) for ds, ax in sorted(ds_ms_assay.items())},
+    }
+
+
 def build_all_quantitative_apc_contrasts_v2(
     *,
     out_parquet: str | Path,
@@ -2042,6 +2186,10 @@ def build_all_quantitative_apc_contrasts_v2(
         )
         all_obs, flank_stats = _fr.enrich_observations(all_obs)
 
+    # Backfill canonical 10-axis MS instrument metadata from quantitative_ms.parquet onto
+    # APC contrast rows (fixes 0/500 sparse ms_assay audit gap while keeping exact 0 at unknown).
+    ms_assay_stats = _enrich_apc_observations_ms_assay(all_obs, quant_ms_parquet)
+
     out_path = Path(out_parquet)
     write_stats = write_observations_parquet(
         out_path,
@@ -2060,6 +2208,7 @@ def build_all_quantitative_apc_contrasts_v2(
         "protected_index": prot_meta,
         "proteome_proteins_loaded": len(prot),
         "flank_enrichment": flank_stats,
+        "ms_assay_enrichment": ms_assay_stats,
         "test_accessed": False,
         "parquet_write_stats": write_stats,
         "datasets": receipts,

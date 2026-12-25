@@ -1655,6 +1655,7 @@ def run_presto_v6(
     k_uniform_final_decoys: int = 4,
     hard_decoy_every_k_steps: int = 1,
     hard_decoy_shared_bank_size: int = 0,
+    hard_decoy_prefilter_topk: int = 0,
     use_multipass_recipe: bool = True,
     use_torch_compile: bool = False,
     torch_compile_mode: str = "default",
@@ -1982,6 +1983,8 @@ def run_presto_v6(
         extra_id_cfg["hnm_every"] = int(hard_decoy_every_k_steps)
     if int(hard_decoy_shared_bank_size) > 0:
         extra_id_cfg["hnm_bank"] = int(hard_decoy_shared_bank_size)
+    if int(hard_decoy_prefilter_topk) > 0:
+        extra_id_cfg["hnm_pfk"] = int(hard_decoy_prefilter_topk)
     if bool(use_multipass_recipe):
         extra_id_cfg["mp_recipe"] = True
     if bool(openness_gated_pres_ctx):
@@ -4202,6 +4205,7 @@ def run_presto_v6(
                 hard_mine_parents,
                 random.Random(int(seed) * 1_000_033 + int(step)),
                 shared_bank_size=int(hard_decoy_shared_bank_size),
+                prefilter_topk=int(hard_decoy_prefilter_topk),
                 amp_bfloat16=can_bf16,
                 amp_float16=use_fp16_cuda,
                 chunk_size=micro_cap,
@@ -4881,6 +4885,7 @@ def main(
     k_uniform_final_decoys: int = 4,
     hard_decoy_every_k_steps: int = 1,
     hard_decoy_shared_bank_size: int = 0,
+    hard_decoy_prefilter_topk: int = 0,
     use_multipass_recipe: bool = True,
     use_torch_compile: bool = False,
     torch_compile_mode: str = "default",
@@ -5035,6 +5040,7 @@ def main(
         k_uniform_final_decoys=k_uniform_final_decoys,
         hard_decoy_every_k_steps=hard_decoy_every_k_steps,
         hard_decoy_shared_bank_size=hard_decoy_shared_bank_size,
+        hard_decoy_prefilter_topk=hard_decoy_prefilter_topk,
         use_multipass_recipe=use_multipass_recipe,
         use_torch_compile=use_torch_compile,
         torch_compile_mode=torch_compile_mode,

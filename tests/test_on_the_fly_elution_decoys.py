@@ -497,3 +497,34 @@ def test_shared_bank_hard_mining_exact_logmeanexp_and_cache_handoff(tmp_path: Pa
     assert len(cached) == 32
     assert cstats["hnm_cached_count"] == 32.0
     assert cstats["hnm_fallback_count"] == 0.0
+
+    # Verify opt-in Stage-1 fast bilinear pre-filter cuts full-model probes on G0 & G3
+    for q0_arch in ("sliding_softpocket", "pairformer_monotone_dp"):
+        pf_cfg = PrestoV8Config(
+            d_model=32,
+            n_layers=1,
+            n_heads=2,
+            d_ff=64,
+            dropout=0.0,
+            q0_arch=q0_arch,
+            pairformer_d_pair=8,
+            pairformer_n_layers=1,
+            groove_grid_mode="binding_groove",
+            unified_register_priors=True,
+            direct_pocket_bilinear=True,
+            direct_bilinear_rank=8,
+        )
+        pf_model = PrestoV8(pf_cfg)
+        pf_model.eval()
+        sel_pf, stats_pf = sampler.select_hard_decoys_shared_bank(
+            pf_model,
+            all_pos,
+            random.Random(41),
+            shared_bank_size=32,
+            prefilter_topk=6,
+            chunk_size=64,
+            k_hard_override=2,
+        )
+        assert len(sel_pf) == 32
+        # 3 unique alleles * top-6 survivors = exactly 18 full-model probes (vs 3*32=96)!
+        assert stats_pf["hnm_probe_pairs"] == 18.0

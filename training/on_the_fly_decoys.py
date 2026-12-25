@@ -1200,6 +1200,7 @@ class OnTheFlyElutionDecoySampler:
         rng: random.Random,
         *,
         shared_bank_size: int = 32,
+        prefilter_topk: int = 0,
         amp_bfloat16: bool = False,
         amp_float16: bool = False,
         chunk_size: int = 512,
@@ -1334,8 +1335,26 @@ class OnTheFlyElutionDecoySampler:
             if not bank:
                 continue
             group_banks[gk] = bank
-            for ak, m_obj in group_alleles[gk].items():
-                for bi, (_pid, pep, sn, sc, nt, ct) in enumerate(bank):
+            al_items = list(group_alleles[gk].items())
+            selected_bi_per_al: list[list[int]] | None = None
+            pf_k = int(prefilter_topk)
+            if pf_k > 0 and len(bank) > pf_k and hasattr(model, "score_fast_bilinear_proxy"):
+                proxy_mat = model.score_fast_bilinear_proxy(
+                    [b[1] for b in bank], [m_obj for _, m_obj in al_items]
+                )
+                if proxy_mat is not None and proxy_mat.shape == (len(bank), len(al_items)):
+                    # Keep top-pf_k bank peptides per allele (in <2 ms) before full-model scoring!
+                    top_idx = torch.topk(proxy_mat, k=pf_k, dim=0).indices.cpu().tolist()
+                    selected_bi_per_al = [
+                        [int(top_idx[r_i][al_i]) for r_i in range(pf_k)]
+                        for al_i in range(len(al_items))
+                    ]
+            for al_i, (ak, m_obj) in enumerate(al_items):
+                bi_iter = (
+                    selected_bi_per_al[al_i] if selected_bi_per_al is not None else range(len(bank))
+                )
+                for bi in bi_iter:
+                    _pid, pep, sn, sc, nt, ct = bank[bi]
                     probe_rows.append(
                         Observation(
                             observation_id=f"hnm_sb:{mhc_class}:{bi}:{len(probe_rows)}",
@@ -1469,10 +1488,15 @@ class OnTheFlyElutionDecoySampler:
                     log_n_al = math.log(float(max(1, n_al)))
                     scored_b: list[tuple[float, int]] = []
                     for bi in range(len(bank)):
-                        vals = [score_lut[(gk, bi, ak)] for ak in al_keys]
+                        vals = [
+                            score_lut[(gk, bi, ak)] for ak in al_keys if (gk, bi, ak) in score_lut
+                        ]
+                        if not vals:
+                            continue
                         if n_al == 1:
                             bag_s = vals[0]
                         else:
+                            # Pruned non-top alleles contribute negligible exp(-1e4)=0 to logmeanexp
                             mv = max(vals)
                             bag_s = mv + math.log(sum(math.exp(v - mv) for v in vals)) - log_n_al
                         scored_b.append((bag_s, bi))

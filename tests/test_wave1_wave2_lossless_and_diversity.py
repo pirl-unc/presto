@@ -581,3 +581,57 @@ def test_wave1_audit_fast_study_grouping_shared_zstd_and_untyped_endo_routing(
         if "proc_proj_endo" in n and p.grad is not None
     )
     assert endo_grad > 0.0, "Class II untyped MS must flow gradients into endosomal processing!"
+
+
+def test_apc_ms_assay_backfill_and_uncapped_bulk_default(tmp_path: Path) -> None:
+    """Verify APC ms_assay 10-axis backfill and uncapped bulk proteomics default."""
+    import inspect
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from presto.data.bulk_proteomics_ingestion import build_bulk_proteomics_4enzyme_shard
+    from presto.data.quantitative_processing_ingestion import _enrich_apc_observations_ms_assay
+
+    # 1. Bulk 4-enzyme builder defaults to uncapped (max_pos_per_enzyme == 0)
+    sig = inspect.signature(build_bulk_proteomics_4enzyme_shard)
+    assert sig.parameters["max_pos_per_enzyme"].default == 0
+
+    # 2. _enrich_apc_observations_ms_assay populates canonical 10-axis ms_assay from quant_ms
+    qms_pq = tmp_path / "quant_ms.parquet"
+    tbl = pa.table(
+        {
+            "dataset_id": ["shapiro_2025_hap1", "shapiro_2025_hap1", "stopfer_2020_hipmhc_tmt"],
+            "ms_acquisition_scheme": ["dia", "dia", "dda"],
+            "ms_analyzer_family": ["orbitrap_high_res", "orbitrap_high_res", "orbitrap_high_res"],
+            "ms_labeling": ["label_free", "label_free", "tmt_itraq"],
+            "ms_fragmentation_mode": ["hcd", "hcd", "hcd"],
+            "ms_alkylation_state": ["unalkylated", "unalkylated", "unalkylated"],
+        }
+    )
+    pq.write_table(tbl, qms_pq)
+
+    m1 = _mhc("I", "HLA-A*02:01")
+    obs_list = [
+        _obs(
+            "a1",
+            "GILGFVFTL",
+            ep="elution_observation",
+            mhc=(m1,),
+            prov={"dataset_id": "shapiro_2025_hap1"},
+        ),
+        _obs(
+            "a2",
+            "NLVPMVATV",
+            ep="elution_observation",
+            mhc=(m1,),
+            prov={"dataset_id": "stopfer_2020_hipmhc_tmt"},
+        ),
+    ]
+    assert not obs_list[0].context.ms_assay
+    stats = _enrich_apc_observations_ms_assay(obs_list, qms_pq)
+    assert stats["enriched"] == 2
+    assert stats["datasets_covered"] == 2
+    assert obs_list[0].context.ms_assay["acquisition_scheme"] == "dia"
+    assert obs_list[0].context.ms_assay["labeling_chemistry"] == "label_free"
+    assert obs_list[1].context.ms_assay["labeling_chemistry"] == "tmt_itraq"

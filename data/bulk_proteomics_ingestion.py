@@ -130,7 +130,7 @@ def build_bulk_proteomics_4enzyme_shard(
     embargo_dir: str | Path | None = None,
     panels_dir: str | Path | None = None,
     split_v2_dir: str | Path | None = None,
-    max_pos_per_enzyme: int = 20000,
+    max_pos_per_enzyme: int = 0,
     neg_per_pos: int = 1,
     min_len: int = 7,
     max_len: int = 30,
@@ -291,7 +291,7 @@ def build_bulk_proteomics_4enzyme_shard(
         det_il = detected_il_by_enz[enz]
 
         for gene, pep, src_label in cands:
-            if n_pos >= int(max_pos_per_enzyme):
+            if int(max_pos_per_enzyme) > 0 and n_pos >= int(max_pos_per_enzyme):
                 break
             pids = gene_to_pids.get(gene)
             if not pids:
@@ -432,6 +432,9 @@ def build_bulk_proteomics_4enzyme_shard(
         "test_accessed": False,
         "seed": int(seed),
         "max_pos_per_enzyme": int(max_pos_per_enzyme),
+        "cap_mode": (
+            "uncapped" if int(max_pos_per_enzyme) <= 0 else f"capped:{int(max_pos_per_enzyme)}"
+        ),
         "neg_per_pos": int(neg_per_pos),
     }
     receipt_p = out_p.with_suffix(".receipt.json")
@@ -446,7 +449,12 @@ def main() -> None:
     parser.add_argument("--embargo-dir", default=None)
     parser.add_argument("--panels-dir", default=None)
     parser.add_argument("--split-v2-dir", default=None)
-    parser.add_argument("--max-pos-per-enzyme", type=int, default=20000)
+    parser.add_argument(
+        "--max-pos-per-enzyme",
+        type=int,
+        default=0,
+        help="Optional per-enzyme positive cap (0 = uncapped, lossless default).",
+    )
     parser.add_argument("--neg-per-pos", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
