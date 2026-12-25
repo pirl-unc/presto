@@ -683,6 +683,11 @@ def test_source_expression_enrichment_decoy_hygiene_and_v8_gradient(tmp_path: Pa
     # Unmapped isoform in known cell line -> unbiased draw from line's empirical TPMs (never fake 0)
     bg_tpm = idx.lookup_decoy_tpm("GM12878", protein_id="ENSP_UNMAPPED", rng=random.Random(1))
     assert bg_tpm in (250.0, 12.5)
+    # Compact gzip round-trip preserves lines & protein_to_gene mapping
+    compact_p = idx.save_compact(tmp_path / "source_expression_index.json.gz")
+    idx_rt = SourceExpressionIndex.load_compact(compact_p)
+    assert idx_rt.num_lines == 2
+    assert idx_rt.lookup_tpm("GM12878", protein_id="ENSP_DPM1") == 12.5
 
     # 2. Enrich observations + parquet in-place
     m1 = _mhc("I", "HLA-A*02:01")

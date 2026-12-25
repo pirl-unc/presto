@@ -1656,6 +1656,8 @@ def run_presto_v6(
     hard_decoy_every_k_steps: int = 1,
     hard_decoy_shared_bank_size: int = 0,
     hard_decoy_prefilter_topk: int = 0,
+    use_source_expression: bool = False,
+    source_expression_matched_dropout: float = 0.50,
     use_multipass_recipe: bool = True,
     use_torch_compile: bool = False,
     torch_compile_mode: str = "default",
@@ -1985,6 +1987,9 @@ def run_presto_v6(
         extra_id_cfg["hnm_bank"] = int(hard_decoy_shared_bank_size)
     if int(hard_decoy_prefilter_topk) > 0:
         extra_id_cfg["hnm_pfk"] = int(hard_decoy_prefilter_topk)
+    if bool(use_source_expression):
+        extra_id_cfg["src_expr"] = 1
+        extra_id_cfg["src_expr_drop"] = round(float(source_expression_matched_dropout), 2)
     if bool(use_multipass_recipe):
         extra_id_cfg["mp_recipe"] = True
     if bool(openness_gated_pres_ctx):
@@ -2203,6 +2208,26 @@ def run_presto_v6(
         )
     except Exception:  # noqa: BLE001
         exp_stab_val_rows = []
+    source_expr_idx = None
+    if bool(use_source_expression):
+        try:
+            from presto.data.source_expression_enrichment import SourceExpressionIndex
+
+            p_expr = _fetch(f"{eff_corpus_vol_dir}/source_expression_index.json.gz", None)
+            source_expr_idx = SourceExpressionIndex.load_compact(p_expr)
+            print(
+                f"[v6] Loaded compact source_expression_index: "
+                f"{source_expr_idx.num_lines} cell lines "
+                f"(matched_dropout={float(source_expression_matched_dropout):.2f})",
+                flush=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(
+                f"[v6] WARNING: --use-source-expression enabled but index unavailable ({exc}); "
+                "proceeding without decoy expression lookup.",
+                flush=True,
+            )
+            source_expr_idx = None
     print(f"[v6] Staged all shards & val suites in {time.monotonic() - t0:.1f}s", flush=True)
 
     # Validate Part B schema upfront before wasting GPU time (#203)
@@ -3084,6 +3109,8 @@ def run_presto_v6(
         decoy_min_weight=0.50,
         mirror_parent_flank_missingness=True,
         matched_flank_dropout_p=float(flank_dropout_p),
+        source_expression_index=source_expr_idx,
+        matched_expression_dropout_p=float(source_expression_matched_dropout),
         apply_to_all_elution_positives=True,
     )
 
@@ -4886,6 +4913,8 @@ def main(
     hard_decoy_every_k_steps: int = 1,
     hard_decoy_shared_bank_size: int = 0,
     hard_decoy_prefilter_topk: int = 0,
+    use_source_expression: bool = False,
+    source_expression_matched_dropout: float = 0.50,
     use_multipass_recipe: bool = True,
     use_torch_compile: bool = False,
     torch_compile_mode: str = "default",
@@ -5041,6 +5070,8 @@ def main(
         hard_decoy_every_k_steps=hard_decoy_every_k_steps,
         hard_decoy_shared_bank_size=hard_decoy_shared_bank_size,
         hard_decoy_prefilter_topk=hard_decoy_prefilter_topk,
+        use_source_expression=use_source_expression,
+        source_expression_matched_dropout=source_expression_matched_dropout,
         use_multipass_recipe=use_multipass_recipe,
         use_torch_compile=use_torch_compile,
         torch_compile_mode=torch_compile_mode,

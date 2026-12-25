@@ -566,6 +566,9 @@ def build_unified_v12_corpus(
             fp = out_dir / fn
             if fp.is_file():
                 per_shard_expr[fn] = expr_idx.enrich_parquet_in_place(fp)
+        idx_out = expr_idx.save_compact(out_dir / "source_expression_index.json.gz")
+        expr_enrichment_stats["index_path"] = str(idx_out.resolve())
+        expr_enrichment_stats["index_bytes"] = int(idx_out.stat().st_size)
         expr_enrichment_stats["shards"] = per_shard_expr
         print(
             f"[v12-unified] Source-expression enrichment ({expr_idx.num_lines} lines): "

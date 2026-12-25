@@ -357,5 +357,45 @@ class SourceExpressionIndex:
             tmp.unlink()
         return {"total": total, "already_set": already, "enriched": enriched}
 
+    def save_compact(
+        self,
+        out_path: str | Path,
+        *,
+        allowed_line_keys: Sequence[str] | set[str] | None = None,
+    ) -> Path:
+        """Persist a compact gzip-JSON index (optionally filtered to observed cell lines)."""
+        import gzip
+        import json
+
+        allow_u = (
+            {str(k).strip().upper() for k in allowed_line_keys if str(k).strip()}
+            if allowed_line_keys is not None
+            else None
+        )
+        by_line = (
+            {lk: gmap for lk, gmap in self._by_line.items() if lk in allow_u}
+            if allow_u is not None
+            else self._by_line
+        )
+        dst = Path(out_path)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"by_line": by_line, "pid_to_gene": self._pid_to_gene}
+        with gzip.open(dst, "wt", encoding="utf-8") as fh:
+            json.dump(payload, fh, separators=(",", ":"))
+        return dst
+
+    @classmethod
+    def load_compact(cls, path: str | Path) -> SourceExpressionIndex:
+        """Load a compact gzip-JSON index saved by ``save_compact``."""
+        import gzip
+        import json
+
+        with gzip.open(Path(path), "rt", encoding="utf-8") as fh:
+            payload = json.load(fh)
+        return cls(
+            payload.get("by_line") or {},
+            protein_to_gene=payload.get("pid_to_gene") or {},
+        )
+
 
 __all__ = ["SourceExpressionIndex"]
