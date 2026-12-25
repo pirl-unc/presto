@@ -1,0 +1,110 @@
+{
+  "experiment_id": "2026-12-25_1415_antigravity_v9-wave-g-binding-interfaces",
+  "tracking_issues": [
+    "https://github.com/pirl-unc/presto/issues/235",
+    "https://github.com/pirl-unc/presto/issues/232",
+    "https://github.com/pirl-unc/presto/issues/233",
+    "https://github.com/pirl-unc/presto/issues/234"
+  ],
+  "agent": "antigravity",
+  "git_commit": "10595787",
+  "hardware": {
+    "provider": "modal",
+    "requested_gpu": "H100!",
+    "observed_gpu": "NVIDIA H100 80GB HBM3 (79.19 GB)",
+    "timeout_sec": 86400,
+    "min_memory_gb": 24,
+    "env": {
+      "MODAL_IMAGE_BUILDER_VERSION": "2025.06",
+      "PRESTO_MODAL_GPU": "H100!",
+      "PRESTO_GPU": "H100!"
+    }
+  },
+  "dataset": {
+    "unified_corpus_dir": "2026-12-25_presto-v14-unified",
+    "hitlist_version": "2.205.0",
+    "mhcseqs_version": "2.63.0",
+    "expanded_stability_val_rows": 1614,
+    "untyped_elution_ms_rows": 605982,
+    "test_accessed": false
+  },
+  "tier": "tier1_fast_screen",
+  "common_config": {
+    "size_preset": "M_5.3M",
+    "steps": 1500,
+    "batch_size": 1024,
+    "lr": 0.0004,
+    "warmup_steps": 100,
+    "eval_every_steps": 500,
+    "seed": 42,
+    "pool_cap_mode": "uncapped",
+    "cyclic_epoch_sampling": true,
+    "stratified_primary_sampling": true,
+    "primary_stratify_mode": "exogenous",
+    "primary_stratify_power": 0.7,
+    "use_untyped_elution_ms": true,
+    "use_multipass_recipe": true,
+    "k_uniform_decoys": 4,
+    "openness_gated_pres_ctx": true,
+    "thermodynamic_half_life_anchor": true,
+    "half_life_kinetic_residual_bound": 0.45,
+    "optimizer_type": "muon_adamw"
+  },
+  "arms": {
+    "G0": {
+      "run_name": "G0_anchor_sliding_softpocket_1500_bs1024_s42",
+      "q0_arch": "sliding_softpocket",
+      "full_run_id": "",
+      "modal_app_id": "ap-DKpIKiKAL90AGxRZcfiqHQ",
+      "call_id": "fc-01MAQANQAZ0XQ9408JEHJF9MQ9",
+      "remote_path": "/runplz/9e587ee84c984d5181693f5b3efd7915",
+      "volume_dir": "",
+      "state": "ephemeral (detached)",
+      "tasks": "1"
+    },
+    "G1": {
+      "run_name": "G1_fixed_sliding_rep_pfr_1500_bs1024_s42",
+      "q0_arch": "sliding_softpocket_fixed",
+      "full_run_id": "",
+      "modal_app_id": "ap-5j3RXIOsBB7bXBqL8O4lbM",
+      "call_id": "fc-01MAQAWRRA0ZN8ACB263PZWWWC",
+      "remote_path": "/runplz/65a4bf3d045a4a00bbe3f736d83ab6ed",
+      "volume_dir": "",
+      "state": "ephemeral (detached)",
+      "tasks": "1"
+    },
+    "G2": {
+      "run_name": "G2_designB_sliding_bidirectional_1500_bs1024_s42",
+      "q0_arch": "sliding_bidirectional",
+      "full_run_id": "",
+      "modal_app_id": "ap-EwvE7I01xeVcrQDMJacjJZ",
+      "call_id": "fc-01MAQB2SXGAQ2HS63YZN3R8RFS",
+      "remote_path": "/runplz/74d06ade644a477283453bda2d1b14a0",
+      "volume_dir": "",
+      "state": "ephemeral (detached)",
+      "tasks": "1"
+    },
+    "G3": {
+      "run_name": "G3_designA_pairformer_monotone_dp_1500_bs1024_s42",
+      "q0_arch": "pairformer_monotone_dp",
+      "full_run_id": "",
+      "modal_app_id": "ap-0QylTdXCDkoewIdYMBiqWY",
+      "call_id": "fc-01MAQB8TKCXPX6NSYN7M98K0HB",
+      "remote_path": "/runplz/21aa4e1d80d541218532b0fb9827c9ed",
+      "volume_dir": "",
+      "state": "ephemeral (detached)",
+      "tasks": "1"
+    },
+    "G4": {
+      "run_name": "G4_designC_pairformer_sinkhorn_1500_bs1024_s42",
+      "q0_arch": "pairformer_sinkhorn",
+      "full_run_id": "",
+      "modal_app_id": "ap-uIitZ7ThNHETjDPzwgjKNJ",
+      "call_id": "fc-01MAQBG1D3K5HJYM77W0VKRTF8",
+      "remote_path": "/runplz/8d708a700e2e4fa48904854fde01558e",
+      "volume_dir": "",
+      "state": "ephemeral (detached)",
+      "tasks": "1"
+    }
+  }
+}
