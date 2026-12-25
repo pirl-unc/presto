@@ -127,17 +127,70 @@ def _link_or_copy(src: Path, dst: Path) -> None:
         shutil.copy2(src, dst)
 
 
+def _stream_filter_parquet_by_protected(
+    src_path: Path,
+    dst_path: Path,
+    *,
+    extra_idx: Any,
+    mhc_class: str,
+) -> tuple[int, int]:
+    """Stream-filter a Parquet file row-group by row-group with tiny peak RAM."""
+    from functools import lru_cache
+
+    is_blocked = lru_cache(250_000)(lambda p: bool(extra_idx.is_protected(p, mhc_class)))
+    pf = pq.ParquetFile(src_path)
+    if "peptide" not in pf.schema_arrow.names:
+        if src_path.resolve() != dst_path.resolve():
+            _link_or_copy(src_path, dst_path)
+        return int(pf.metadata.num_rows), 0
+
+    tmp_dst = dst_path.with_suffix(dst_path.suffix + ".tmp")
+    kept_total = 0
+    dropped_total = 0
+    writer: pq.ParquetWriter | None = None
+    try:
+        for rg_i in range(pf.num_row_groups):
+            tbl = pf.read_row_group(rg_i)
+            peps = tbl.column("peptide").to_pylist()
+            keep_idx = [i for i, p in enumerate(peps) if not (isinstance(p, str) and is_blocked(p))]
+            dropped_total += len(peps) - len(keep_idx)
+            kept_total += len(keep_idx)
+            if len(keep_idx) == len(peps):
+                out_tbl = tbl
+            elif keep_idx:
+                out_tbl = tbl.take(pa.array(keep_idx, type=pa.int64()))
+            else:
+                continue
+            if writer is None:
+                writer = pq.ParquetWriter(tmp_dst, out_tbl.schema, compression="zstd")
+            writer.write_table(out_tbl)
+    finally:
+        if writer is not None:
+            writer.close()
+
+    if dropped_total == 0:
+        if tmp_dst.exists():
+            tmp_dst.unlink()
+        if src_path.resolve() != dst_path.resolve():
+            _link_or_copy(src_path, dst_path)
+    else:
+        tmp_dst.replace(dst_path)
+    return kept_total, dropped_total
+
+
 def _reuse_verified_ms_shards(
     src_dir: Path,
     out_dir: Path,
     *,
-    protected: Any | None = None,
+    extra_idx: Any | None = None,
     extra_embargo_peptides: tuple[set[str], set[str]] | None = None,
 ) -> dict[str, Any]:
-    """Reuse already-compiled MS elution shards, filtering out any extra embargoed peptides."""
+    """Reuse already-compiled MS elution shards, stream-filtering any extra embargoed peptides."""
     shards: dict[str, Any] = {}
     has_extra = bool(
-        extra_embargo_peptides and (extra_embargo_peptides[0] or extra_embargo_peptides[1])
+        extra_idx is not None
+        and extra_embargo_peptides
+        and (extra_embargo_peptides[0] or extra_embargo_peptides[1])
     )
     dropped_extra: dict[str, int] = {}
     for fn in _MS_REUSE_FILES:
@@ -145,28 +198,17 @@ def _reuse_verified_ms_shards(
         if not sp.is_file():
             raise FileNotFoundError(f"--reuse-ms-from missing required file: {sp}")
         dp = out_dir / fn
-        if fn.endswith(".parquet") and has_extra and protected is not None:
+        if fn.endswith(".parquet") and has_extra:
             cls = "II" if "cls2" in fn else ("I" if "cls1" in fn else "")
-            tbl = pq.read_table(sp)
-            peps = tbl.column("peptide").to_pylist()
-            keep_idx = [
-                i
-                for i, p in enumerate(peps)
-                if not (isinstance(p, str) and protected.is_protected(p, cls))
-            ]
-            dropped_extra[fn] = len(peps) - len(keep_idx)
-            if len(keep_idx) == len(peps):
-                _link_or_copy(sp, dp)
-            else:
-                pq.write_table(
-                    tbl.take(pa.array(keep_idx, type=pa.int64())), dp, compression="zstd"
-                )
-            pf = pq.ParquetFile(dp)
+            kept_n, drop_n = _stream_filter_parquet_by_protected(
+                sp, dp, extra_idx=extra_idx, mhc_class=cls
+            )
+            dropped_extra[fn] = drop_n
             shards[fn.removesuffix(".parquet")] = {
                 "path": str(dp.resolve()),
-                "rows": int(pf.metadata.num_rows),
+                "rows": kept_n,
                 "sha256": file_sha256(dp),
-                "dropped_extra_embargo": dropped_extra[fn],
+                "dropped_extra_embargo": drop_n,
             }
         elif fn == "excluded_ms_and_protected_il_keys.txt.gz" and has_extra:
             assert extra_embargo_peptides is not None
@@ -231,11 +273,16 @@ def build_unified_v12_corpus(
         flush=True,
     )
 
-    from .corpus_builder import _load_extra_embargo_peptides
+    from .corpus_builder import ClassSeparatedProtectedIndex, _load_extra_embargo_peptides
 
     extra_peps: tuple[set[str], set[str]] | None = (
         _load_extra_embargo_peptides(extra_embargo_path)
         if (extra_embargo_path is not None and extra_embargo_path.is_file())
+        else None
+    )
+    extra_idx = (
+        ClassSeparatedProtectedIndex(cls1_peptides=extra_peps[0], cls2_peptides=extra_peps[1])
+        if (extra_peps and (extra_peps[0] or extra_peps[1]))
         else None
     )
     (protected, prot_meta), panels = _load_protected(
@@ -271,7 +318,7 @@ def build_unified_v12_corpus(
         ms_res = _reuse_verified_ms_shards(
             reuse_ms_from,
             out_dir,
-            protected=protected,
+            extra_idx=extra_idx,
             extra_embargo_peptides=extra_peps,
         )
     else:
@@ -309,25 +356,12 @@ def build_unified_v12_corpus(
             f"[v12-unified] Reusing verified T-cell/TCR shards from {reuse_tcell_from}", flush=True
         )
         tc_shards: dict[str, Any] = {}
-        has_extra_tc = bool(extra_peps and (extra_peps[0] or extra_peps[1]))
         for fn in ("tcell_and_tcr_cls1.parquet", "tcell_and_tcr_cls2.parquet"):
             sp = reuse_tcell_from / fn
             dp = out_dir / fn
-            if has_extra_tc:
+            if extra_idx is not None:
                 cls_tc = "II" if "cls2" in fn else "I"
-                tbl = pq.read_table(sp)
-                peps = tbl.column("peptide").to_pylist()
-                keep_idx = [
-                    i
-                    for i, p in enumerate(peps)
-                    if not (isinstance(p, str) and protected.is_protected(p, cls_tc))
-                ]
-                if len(keep_idx) == len(peps):
-                    _link_or_copy(sp, dp)
-                else:
-                    pq.write_table(
-                        tbl.take(pa.array(keep_idx, type=pa.int64())), dp, compression="zstd"
-                    )
+                _stream_filter_parquet_by_protected(sp, dp, extra_idx=extra_idx, mhc_class=cls_tc)
             else:
                 _link_or_copy(sp, dp)
             pf = pq.ParquetFile(dp)
@@ -486,29 +520,27 @@ def build_unified_v12_corpus(
             src_parquet=qms_v12_pq,
         )
 
-    # 8b. Universal zero-leakage guard when an extra held-out panel is supplied
+    # 8b. Universal zero-leakage streaming guard when an extra held-out panel is supplied
     extra_filter_drops: dict[str, int] = {}
-    if extra_peps and (extra_peps[0] or extra_peps[1]):
+    if extra_idx is not None:
+        skip_already = set(_MS_REUSE_FILES) | {
+            "host_protein_sequences.parquet",
+            "binding_and_stability_cls1.parquet",
+            "binding_and_stability_cls2.parquet",
+            "tcell_and_tcr_cls1.parquet",
+            "tcell_and_tcr_cls2.parquet",
+        }
         for fn in UNIFIED_REQUIRED_FILES:
-            if not fn.endswith(".parquet") or fn == "host_protein_sequences.parquet":
+            if not fn.endswith(".parquet") or fn in skip_already:
                 continue
             fp = out_dir / fn
             if not fp.is_file():
                 continue
-            sch = pq.read_schema(fp)
-            if "peptide" not in sch.names:
-                continue
             cls_f = "II" if "cls2" in fn else ("I" if "cls1" in fn else "")
-            tbl = pq.read_table(fp)
-            peps_col = tbl.column("peptide").to_pylist()
-            keep_i = [
-                i
-                for i, p in enumerate(peps_col)
-                if not (isinstance(p, str) and protected.is_protected(p, cls_f))
-            ]
-            n_drop = len(peps_col) - len(keep_i)
+            _, n_drop = _stream_filter_parquet_by_protected(
+                fp, fp, extra_idx=extra_idx, mhc_class=cls_f
+            )
             if n_drop > 0:
-                pq.write_table(tbl.take(pa.array(keep_i, type=pa.int64())), fp, compression="zstd")
                 extra_filter_drops[fn] = n_drop
         if extra_filter_drops:
             print(
