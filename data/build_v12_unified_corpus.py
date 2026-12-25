@@ -681,13 +681,14 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args(argv)
 
-    import importlib
+    bundle_dir = args.bundle_dir
+    if bundle_dir is None:
+        import importlib
 
-    hitlist = importlib.import_module("hitlist")
-
-    bundle_fn = getattr(hitlist, "bundle_path", None) or getattr(hitlist, "latest_bundle", None)
-    assert callable(bundle_fn), "hitlist must provide bundle_path() or latest_bundle()"
-    bundle_dir = args.bundle_dir or Path(str(bundle_fn()))
+        hitlist = importlib.import_module("hitlist")
+        bundle_fn = getattr(hitlist, "bundle_path", None) or getattr(hitlist, "latest_bundle", None)
+        assert callable(bundle_fn), "hitlist must provide bundle_path() or latest_bundle()"
+        bundle_dir = Path(str(bundle_fn()))
     v12_corpus_dir = args.v12_corpus_dir
     if v12_corpus_dir is None:
         for cand_ver in ("v13", "v12"):
