@@ -1602,6 +1602,11 @@ def enrich_binding_dataframe_v14(
         else set()
     )
 
+    # 0. Paired +1.0 uM HLA-DM comparator arms (#1242) before external concats preserve dtypes
+    n_before_dm = len(out)
+    out = binding_sources.expand_stability_comparator_arms(out)
+    stats["expanded_hladm_arms"] = int(len(out) - n_before_dm)
+
     # 1. NetMHCIIpan-4.3 Class II BA (#1708)
     n43_tar = cache / "netmhciipan-4.3-NetMHCIIpan_train.tar.gz"
     if "netmhciipan43_ba" not in existing_sources and n43_tar.is_file():
@@ -1649,11 +1654,6 @@ def enrich_binding_dataframe_v14(
         stats["pmc_open_stability_rows"] = int(len(pmc_new))
     else:
         stats["pmc_open_stability_rows"] = 0
-
-    # 4. Paired +1.0 uM HLA-DM comparator arms (#1242)
-    n_before_dm = len(out)
-    out = binding_sources.expand_stability_comparator_arms(out)
-    stats["expanded_hladm_arms"] = int(len(out) - n_before_dm)
 
     # 5 & 6. Non-destructive target & unit QC reviews (#1718, #1223, #1142, #1243)
     out = binding_assay_context.refresh_binding_targets(out)
