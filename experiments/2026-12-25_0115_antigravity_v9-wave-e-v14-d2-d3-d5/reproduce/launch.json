@@ -1,0 +1,68 @@
+{
+  "experiment_id": "2026-12-25_0115_antigravity_v9-wave-e-v14-d2-d3-d5",
+  "tracking_issue": "https://github.com/pirl-unc/presto/issues/223",
+  "agent": "antigravity",
+  "git_commit": "f84173c6",
+  "hardware": {
+    "provider": "modal",
+    "requested_gpu": "H100!",
+    "observed_gpu": "NVIDIA H100 80GB HBM3 (79.19 GB)",
+    "env": {
+      "MODAL_IMAGE_BUILDER_VERSION": "2025.06",
+      "PRESTO_MODAL_GPU": "H100!",
+      "PRESTO_GPU": "H100!"
+    }
+  },
+  "dataset": {
+    "unified_corpus_dir": "2026-12-25_presto-v14-unified",
+    "hitlist_version": "2.205.0",
+    "mhcseqs_version": "2.63.0",
+    "expanded_stability_val_rows": 1614,
+    "test_accessed": false
+  },
+  "tier": "tier2_detailed_3000",
+  "arms": {
+    "E1": {
+      "run_name": "E1_v14_d2_anchor_3k_s42",
+      "modal_app_id": "ap-B9gp6lxtDNOuLl1OvcRCDc",
+      "call_id": "fc-01MANZ9EBH85RXRTKFQCMDDACX",
+      "remote_path": "/runplz/f721ddca94474a898b57700bafe7f6cb",
+      "volume_dir": "/runplz/f721ddca94474a898b57700bafe7f6cb/E1_v14_d2_anchor_3k_s42__M_5.3M__s42__af8275b3"
+    },
+    "E2": {
+      "run_name": "E2_v14_d3_binding_3k_s42",
+      "modal_app_id": "ap-xDZG6wTgD9b5Jkb2V3Cfuv",
+      "call_id": "fc-01MANZJSVQ37MBD2SS3K31EVEX",
+      "remote_path": "/runplz/28fd24f19c3c4ea7abcc52b3fc48ee7c",
+      "volume_dir": "/runplz/28fd24f19c3c4ea7abcc52b3fc48ee7c/E2_v14_d3_binding_3k_s42__M_5.3M__s42__84435cfa"
+    },
+    "E3": {
+      "run_name": "E3_v14_d2_supply_only_3k_s42",
+      "modal_app_id": "ap-EHXV7ETw2MRbCxvA9s1ix9",
+      "call_id": "fc-01MANZS4VRKMV46519W3SMZVQP",
+      "remote_path": "/runplz/5516aaeeb2494d469ee24b9e17f83e75",
+      "volume_dir": "/runplz/5516aaeeb2494d469ee24b9e17f83e75/E3_v14_d2_supply_only_3k_s42__M_5.3M__s42__4c50a502"
+    },
+    "E4": {
+      "run_name": "E4_v14_d2_d5_fixed_synth_3k_s42",
+      "modal_app_id": "ap-SgwIVQpfG1BkrgLUltzau0",
+      "call_id": "fc-01MANZZ2WCKA56S1RJXX3X6063",
+      "remote_path": "/runplz/afea5fcd42594800ace720da2a46e77a",
+      "volume_dir": "/runplz/afea5fcd42594800ace720da2a46e77a/E4_v14_d2_d5_fixed_synth_3k_s42__M_5.3M__s42__c444e56f"
+    },
+    "E5": {
+      "run_name": "E5_v14_d5_split_famo_3k_s42",
+      "modal_app_id": "ap-c0tiJEsSl3kNRce6T3BBLo",
+      "call_id": "fc-01MAP05GQCS2QPPSC9FV0J67PH",
+      "remote_path": "/runplz/556cfbe4934342d8bd7bc0a5f71dbdad",
+      "volume_dir": "/runplz/556cfbe4934342d8bd7bc0a5f71dbdad/E5_v14_d5_split_famo_3k_s42__M_5.3M__s42__546728a4"
+    },
+    "E6": {
+      "run_name": "E6_v14_d3_d5_synth_3k_s42",
+      "modal_app_id": "ap-G3uDVZ0iYZIXUvlLMHlVgG",
+      "call_id": "fc-01MAP0BDPBP4VYR54JF4V7KKD0",
+      "remote_path": "/runplz/9d6944dca8d247e0ad7488c63d1fa7f1",
+      "volume_dir": "/runplz/9d6944dca8d247e0ad7488c63d1fa7f1/E6_v14_d3_d5_synth_3k_s42__M_5.3M__s42__fd40303f"
+    }
+  }
+}
