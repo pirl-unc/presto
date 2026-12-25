@@ -59,6 +59,7 @@ from .train_v6 import (
     _STABILITY_CELSIUS_EPS,
     _STABILITY_CELSIUS_SCALE,
     _STABILITY_EPS,
+    _TAP_QUANT_EPS,
     UNIFIED_FAMO_FAMILIES,
     _count_eligible_infonce_bags,
     _count_eligible_pair_groups,
@@ -291,6 +292,10 @@ class _V8BatchPlan:
     aff_pair_groups_ii: int = 0
     aff_xal_groups_i: int = 0
     aff_xal_groups_ii: int = 0
+    tap_reg_w: float = 0.0
+    tap_pair_groups: int = 0
+    proc_bn_w: float = 0.0
+    proc_bc_w: float = 0.0
 
 
 def _is_multi_register_strong_binder(row: Observation) -> bool:
@@ -365,7 +370,10 @@ def _build_v8_plan(
     famo_balancer: FAMOBalancer | None = None,
     split_affinity_by_class: bool = False,
 ) -> _V8BatchPlan:
-    aff_reg_w = qual_w = stab_w = proc_w = elut_w = qabund_cal_w = msdet_w = ms_im_w = tc_w = 0.0
+    aff_reg_w = qual_w = stab_w = proc_w = tap_reg_w = proc_bn_w = proc_bc_w = 0.0
+    elut_w = qabund_cal_w = msdet_w = ms_im_w = tc_w = 0.0
+    tap_y: list[float] = []
+    tap_g: list[tuple[Any, ...] | None] = []
     aff_reg_w_i = aff_reg_w_ii = qual_w_i = qual_w_ii = 0.0
     dock_n = 0
     core_align_n = 0
@@ -479,6 +487,17 @@ def _build_v8_plan(
             if prov.get("yield_z") is not None:
                 py_y.append(float(prov["yield_z"]))
                 py_g.append((row.source, str(row.context.enzyme or "none")))
+            if ep == "digest_observation":
+                cb = str(prov.get("cut_boundary") or "").lower()
+                if cb in ("both", "n_term") and not bool(row.context.n_terminus):
+                    proc_bn_w += w
+                if cb in ("both", "c_term") and not bool(row.context.c_terminus):
+                    proc_bc_w += w
+        elif ep in _TAP_QUANT_EPS:
+            tap_reg_w += w
+            if _qualifier_code(row.qualifier) == 0:
+                tap_y.append(observation_target(row))
+                tap_g.append((row.source, "tap_ic50"))
         elif ep in _ELUTION_EPS:
             elut_w += w
         elif ep.startswith("cellular_quantity:"):
@@ -535,6 +554,7 @@ def _build_v8_plan(
     yeast_cg = _count_corr_groups(yeast_y, yeast_g)
     yeast_lg = _count_lod_groups(yeast_q, yeast_lod_g)
     stab_pg = _count_eligible_pair_groups(stab_y, stab_g)
+    tap_pg = _count_eligible_pair_groups(tap_y, tap_g)
     qa_rg = _count_eligible_pair_groups(qa_y, qa_g)
     qa_cg = _count_corr_groups(qa_y, qa_g)
     qa_lg = _count_lod_groups(qa_q, qa_lod_g)
@@ -557,7 +577,7 @@ def _build_v8_plan(
         active.append("yeast_continuous")
     if stab_w > 0.0 or stab_pg > 0:
         active.append("stability")
-    if proc_w > 0.0:
+    if proc_w > 0.0 or tap_reg_w > 0.0 or tap_pg > 0:
         active.append("processing")
     if elut_w > 0.0:
         active.append("elution")
@@ -614,6 +634,10 @@ def _build_v8_plan(
         aff_pair_groups_ii=_count_eligible_pair_groups(aff_y_ii, aff_g_ii),
         aff_xal_groups_i=_count_eligible_pair_groups(aff_y_i, aff_xal_g_i),
         aff_xal_groups_ii=_count_eligible_pair_groups(aff_y_ii, aff_xal_g_ii),
+        tap_reg_w=tap_reg_w,
+        tap_pair_groups=tap_pg,
+        proc_bn_w=proc_bn_w,
+        proc_bc_w=proc_bc_w,
     )
 
 
@@ -674,6 +698,8 @@ def _pack_v8_atomic_microbatches(
             keys.append(("st_r", cohort, _mhc_bag_identity(r), s_head))
         elif ep in _PROCESSING_EPS and (r.provenance or {}).get("yield_z") is not None:
             keys.append(("py_s", r.source, str(r.context.enzyme or "none")))
+        elif ep in _TAP_QUANT_EPS and r.qualifier == "=" and r.value is not None:
+            keys.append(("tap_r", r.source, "tap_ic50"))
         elif ep in _MS_DETECT_EPS and (r.provenance or {}).get("ms1_intensity_z") is not None:
             keys.append(("ms_s", r.source))
         elif ep.startswith("ms_quantity:") and r.value is not None:
@@ -771,6 +797,17 @@ def _compute_v8_chunk(
     py_i: list[int] = []
     py_y: list[float] = []
     py_g: list[tuple[Any, ...] | None] = []
+    pbn_i: list[int] = []
+    pbn_y: list[float] = []
+    pbn_w: list[float] = []
+    pbc_i: list[int] = []
+    pbc_y: list[float] = []
+    pbc_w: list[float] = []
+    tap_i: list[int] = []
+    tap_y_l: list[float] = []
+    tap_q_l: list[int] = []
+    tap_w_l: list[float] = []
+    tap_rg: list[tuple[Any, ...] | None] = []
 
     el_i: list[int] = []
     el_y: list[float] = []
@@ -878,13 +915,32 @@ def _compute_v8_chunk(
                 st_rk_s.append(sc)
                 st_rk_g.append((cohort, _mhc_bag_identity(row), s_head))
         elif ep in _PROCESSING_EPS:
+            yt_p = observation_target(row)
             pr_i.append(idx)
-            pr_y.append(observation_target(row))
+            pr_y.append(yt_p)
             pr_w.append(w)
             if prov.get("yield_z") is not None:
                 py_i.append(idx)
                 py_y.append(float(prov["yield_z"]))
                 py_g.append((row.source, str(row.context.enzyme or "none")))
+            if ep == "digest_observation":
+                cb = str(prov.get("cut_boundary") or "").lower()
+                if cb in ("both", "n_term") and not bool(row.context.n_terminus):
+                    pbn_i.append(idx)
+                    pbn_y.append(yt_p)
+                    pbn_w.append(w)
+                if cb in ("both", "c_term") and not bool(row.context.c_terminus):
+                    pbc_i.append(idx)
+                    pbc_y.append(yt_p)
+                    pbc_w.append(w)
+        elif ep in _TAP_QUANT_EPS:
+            yt_t = observation_target(row)
+            qc_t = _qualifier_code(row.qualifier)
+            tap_i.append(idx)
+            tap_y_l.append(yt_t)
+            tap_q_l.append(qc_t)
+            tap_w_l.append(w)
+            tap_rg.append((row.source, "tap_ic50") if qc_t == 0 else None)
         elif ep in _ELUTION_EPS:
             el_i.append(idx)
             el_y.append(observation_target(row))
@@ -1105,13 +1161,16 @@ def _compute_v8_chunk(
         fam_contribs["stability"] = torch.stack(st_parts).sum()
         metric_tensors["loss_stability"] = fam_contribs["stability"]
 
-    # 4. Direct Processing (BCE + scale-invariant within-study yield correlation)
+    # 4. Direct Processing (BCE + N/C boundary supervision + yield correlation + TAP IC50 Tobit)
+    proc_parts: list[torch.Tensor] = []
     if pr_i and plan.proc_w > 0.0:
         p = mu[torch.tensor(pr_i, dtype=torch.long, device=dev)]
         y = torch.tensor(pr_y, device=dev, dtype=dt)
         w_t = torch.tensor(pr_w, device=dev, dtype=dt)
-        p_loss = _weighted_sum_over(
-            F.binary_cross_entropy_with_logits(p, y, reduction="none"), w_t, plan.proc_w
+        proc_parts.append(
+            _weighted_sum_over(
+                F.binary_cross_entropy_with_logits(p, y, reduction="none"), w_t, plan.proc_w
+            )
         )
         if py_i and plan.proc_yield_groups > 0:
             cs, cc = _within_study_pearson_terms(
@@ -1120,7 +1179,58 @@ def _compute_v8_chunk(
                 py_g,
             )
             if cs is not None and cc > 0:
-                p_loss = p_loss + 0.5 * (cs / float(plan.proc_yield_groups))
+                proc_parts.append(0.5 * (cs / float(plan.proc_yield_groups)))
+    if pbn_i and plan.proc_bn_w > 0.0 and "q1_n_mu" in b:
+        q1_n_all: torch.Tensor = b["q1_n_mu"]
+        pn = q1_n_all[torch.tensor(pbn_i, dtype=torch.long, device=dev)]
+        yn = torch.tensor(pbn_y, device=dev, dtype=dt)
+        wn = torch.tensor(pbn_w, device=dev, dtype=dt)
+        proc_parts.append(
+            0.35
+            * _weighted_sum_over(
+                F.binary_cross_entropy_with_logits(pn, yn, reduction="none"), wn, plan.proc_bn_w
+            )
+        )
+    if pbc_i and plan.proc_bc_w > 0.0 and "q1_c_mu" in b:
+        q1_c_all: torch.Tensor = b["q1_c_mu"]
+        pc = q1_c_all[torch.tensor(pbc_i, dtype=torch.long, device=dev)]
+        yc = torch.tensor(pbc_y, device=dev, dtype=dt)
+        wc = torch.tensor(pbc_w, device=dev, dtype=dt)
+        proc_parts.append(
+            0.35
+            * _weighted_sum_over(
+                F.binary_cross_entropy_with_logits(pc, yc, reduction="none"), wc, plan.proc_bc_w
+            )
+        )
+    if tap_i and plan.tap_reg_w > 0.0:
+        ii_t = torch.tensor(tap_i, dtype=torch.long, device=dev)
+        p_t = mu.index_select(0, ii_t)
+        lv_t = lv.index_select(0, ii_t)
+        y_tt = torch.tensor(tap_y_l, device=dev, dtype=dt)
+        q_tt = torch.tensor(tap_q_l, device=dev, dtype=torch.long)
+        w_tt = torch.tensor(tap_w_l, device=dev, dtype=dt)
+        proc_parts.append(
+            _weighted_sum_over(
+                heteroscedastic_tobit_loss(p_t, lv_t, y_tt, q_tt, beta_nll=tobit_beta_nll),
+                w_tt,
+                plan.tap_reg_w,
+            )
+        )
+        if plan.tap_pair_groups > 0:
+            ex_t = [k for k, g in enumerate(tap_rg) if g is not None]
+            if len(ex_t) >= 2:
+                ek = torch.tensor(ex_t, dtype=torch.long, device=dev)
+                rs_t, rc_t = _pairwise_rank_terms(
+                    p_t.index_select(0, ek),
+                    y_tt.index_select(0, ek),
+                    [tap_rg[k] for k in ex_t],
+                )
+                if rs_t is not None and rc_t > 0:
+                    proc_parts.append(
+                        float(quant_pairwise_weight) * (rs_t / float(plan.tap_pair_groups))
+                    )
+    if proc_parts:
+        p_loss = torch.stack(proc_parts).sum()
         fam_contribs["processing"] = p_loss
         metric_tensors["loss_processing"] = p_loss
 
@@ -2097,7 +2207,7 @@ def compute_v8_enzyme_contrast_loss(
         if row.value is None or float(row.value) < 0.5:
             continue
         enz = str(row.context.enzyme or "").strip().lower()
-        if not enz or enz == "none":
+        if not enz or enz in ("none", "tap"):
             continue
         if not resolve_enzyme_sequences(enz):
             continue
@@ -2992,6 +3102,8 @@ def _classify_v8_param(
         "recog_kd_slope",
         "recog_kd_center",
         "recog_proc_lift_scale",
+        "endog_proc_weights_raw",
+        "endog_proc_res_scale",
     )
     if any(k in name for k in scalar_keys):
         return ("scalar", True)

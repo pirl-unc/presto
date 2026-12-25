@@ -1773,7 +1773,23 @@ def test_v85d_predict_panel_single_and_ensemble() -> None:
         "qualitative_binding",
     }
     assert set(p0["stability"].keys()) == {"half_life", "koff", "kon", "tm", "td50"}
-    assert set(p0["processing"].keys()) == {"cleavage", "transport"}
+    assert set(p0["processing"].keys()) == {
+        "cleavage",
+        "cleavage_n_term",
+        "cleavage_c_term",
+        "proteasome_20s",
+        "proteasome_20s_n_term",
+        "proteasome_20s_c_term",
+        "immunoproteasome_20s",
+        "immunoproteasome_20s_n_term",
+        "immunoproteasome_20s_c_term",
+        "erap1_trimming",
+        "erap2_trimming",
+        "transport",
+        "tap_transport",
+        "tap_ic50",
+        "endogenous_processing_score",
+    }
     assert set(p0["ms"].keys()) == {
         "peptide_detectability",
         "detectability_dda",
@@ -1790,6 +1806,7 @@ def test_v85d_predict_panel_single_and_ensemble() -> None:
         "surface_presentation",
         "surface_presentation_physics",
         "apc_ms_observation",
+        "ms_elution",
         "cellular_quantity",
         "elution_intensity_dda",
         "elution_intensity_dia",

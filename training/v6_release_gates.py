@@ -421,7 +421,7 @@ def evaluate_q1_direct_cleavage(
     *,
     chunk_size: int = 256,
 ) -> dict[str, dict[str, Any]]:
-    """Evaluate strictly out-of-protein Q1 direct-cleavage & TAP transport validation rows."""
+    """Evaluate strictly out-of-protein direct-cleavage, TAP transport & TAP IC50 val rows."""
     valid = [r for r in rows if r.value is not None and len(r.peptide) >= 5]
     if not valid:
         return {}
@@ -437,14 +437,21 @@ def evaluate_q1_direct_cleavage(
     finally:
         model.train(was_training)
 
-    by_group: dict[str, list[tuple[int, float]]] = {}
+    by_bin: dict[str, list[tuple[int, float]]] = {}
+    by_quant: dict[str, list[tuple[float, float]]] = {}
     for row, sc in zip(valid, scores, strict=True):
         enz = str(row.context.enzyme or "none").lower()
         key = f"{row.source}__{enz}"
-        by_group.setdefault(key, []).append((int(round(float(row.value or 0.0))), float(sc)))
+        if row.endpoint == "tap_ic50":
+            if row.qualifier == "=" and float(row.value or 0.0) > 0.0:
+                by_quant.setdefault(f"{key}__tap_ic50", []).append(
+                    (float(np.log10(float(row.value or 1.0))), float(sc))
+                )
+        else:
+            by_bin.setdefault(key, []).append((int(round(float(row.value or 0.0))), float(sc)))
 
     out: dict[str, dict[str, Any]] = {}
-    for key, pts in sorted(by_group.items()):
+    for key, pts in sorted(by_bin.items()):
         y = np.array([p[0] for p in pts], dtype=int)
         s = np.array([p[1] for p in pts], dtype=np.float64)
         out[key] = {
@@ -452,6 +459,22 @@ def evaluate_q1_direct_cleavage(
             "n_pos": int(y.sum()),
             "auroc": _safe_auroc(y, s),
             "auprc": _safe_auprc(y, s),
+        }
+    for key, pts_q in sorted(by_quant.items()):
+        y_q = np.array([p[0] for p in pts_q], dtype=np.float64)
+        s_q = np.array([p[1] for p in pts_q], dtype=np.float64)
+        rmse = float(np.sqrt(np.mean((s_q - y_q) ** 2))) if len(y_q) > 0 else float("nan")
+        sp = _safe_spearman(y_q, s_q)
+        pe = (
+            float(np.corrcoef(y_q, s_q)[0, 1])
+            if len(y_q) >= 3 and np.std(y_q) > 0 and np.std(s_q) > 0
+            else float("nan")
+        )
+        out[key] = {
+            "n": int(len(y_q)),
+            "spearman": sp,
+            "pearson": pe,
+            "rmse_log10": rmse,
         }
     return out
 

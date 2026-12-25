@@ -61,8 +61,22 @@ def _clean_aa(seq: Any, *, min_len: int = 5, max_len: int = 40) -> str | None:
 def _map_cleavage_enzyme(dataset_id: str, isoform: str) -> str:
     iso = (isoform or "").strip().lower()
     if dataset_id == "merops_2022_endolysosomal_proteases":
-        if "ctss" in iso:
+        if "ctss" in iso or "cathepsin_s" in iso:
             return "cathepsin_s"
+        if "ctsb" in iso or "cathepsin_b" in iso:
+            return "cathepsin_b"
+        if "ctsd" in iso or "cathepsin_d" in iso:
+            return "cathepsin_d"
+        if "ctse" in iso or "cathepsin_e" in iso:
+            return "cathepsin_e"
+        if "ctsg" in iso or "cathepsin_g" in iso:
+            return "cathepsin_g"
+        if "ctsk" in iso or "cathepsin_k" in iso:
+            return "cathepsin_k"
+        if "ctsv" in iso or "cathepsin_v" in iso:
+            return "cathepsin_v"
+        if "lgmn" in iso or "legumain" in iso:
+            return "legumain"
         return "cathepsin_l"
     if "i20s" in iso or "i26s" in iso or "immuno" in iso or "spleen" in iso:
         return "immunoproteasome_20s"

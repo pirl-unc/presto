@@ -150,6 +150,8 @@ ENDPOINTS = {
     ),
     "ms_response": Endpoint("detector", "binary", binary=True, parts=("ms_response",)),
     "digest_observation": Endpoint("digest", "binary", binary=True, parts=("digest",)),
+    "tap_transport": Endpoint("tap", "binary", binary=True, parts=("processing",)),
+    "tap_ic50": Endpoint("tap", "nM", True, parts=("processing",), register_direction=-1),
     "proteasome_observation": Endpoint(
         "proteasome", "binary", binary=True, parts=("processing", "ms_response")
     ),

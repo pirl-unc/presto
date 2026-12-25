@@ -15,6 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import lru_cache
 import re
+from typing import Any
 
 from .modular import MHCInput, sequence
 
@@ -429,6 +430,44 @@ def _locus_ig_fallback(gene: str, mhc_class: str) -> str | None:
         return None
 
 
+_ONE_FIELD_ALLELE_RE = re.compile(r"^[A-Za-z0-9-]+[*]\d{1,3}$")
+_H2_AB_PAIR_RE = re.compile(r"^H-?2-?AA\*([a-z0-9]+)/H?-?2?-?AB\*([a-z0-9]+)$", re.IGNORECASE)
+_H2_EB_PAIR_RE = re.compile(r"^H-?2-?EA\*([a-z0-9]+)/H?-?2?-?EB\*([a-z0-9]+)$", re.IGNORECASE)
+
+
+def _lookup_mhcseqs_canonical(raw: str) -> tuple[Any, str, str | None]:
+    """Lookup an MHC allele in ``mhcseqs`` with auditable canonical fallback.
+
+    Returns ``(record, resolved_name, resolution_note)``.
+    """
+    import mhcseqs
+
+    s = str(raw).strip()
+    try:
+        return mhcseqs.lookup(s), s, None
+    except Exception as first_err:
+        # 1. Monomorphic HLA-E / HLA-G gene shorthand
+        up = s.upper()
+        if up == "HLA-E":
+            return mhcseqs.lookup("HLA-E*01:01"), "HLA-E*01:01", "monomorphic_gene_fallback"
+        if up == "HLA-G":
+            return mhcseqs.lookup("HLA-G*01:01"), "HLA-G*01:01", "monomorphic_gene_fallback"
+        # 2. Mouse H2 Class II heterodimer shorthand (e.g. H2-AA*b/AB*b -> H2-IAb)
+        m_ab = _H2_AB_PAIR_RE.match(s)
+        if m_ab and m_ab.group(1).lower() == m_ab.group(2).lower():
+            cand = f"H2-IA{m_ab.group(1).lower()}"
+            return mhcseqs.lookup(cand), cand, "h2_heterodimer_shorthand"
+        m_eb = _H2_EB_PAIR_RE.match(s)
+        if m_eb and m_eb.group(1).lower() == m_eb.group(2).lower():
+            cand = f"H2-IE{m_eb.group(1).lower()}"
+            return mhcseqs.lookup(cand), cand, "h2_heterodimer_shorthand"
+        # 3. Clean 1-field allele group (e.g. SLA-1*07 -> SLA-1*07:01, HLA-A*01 -> HLA-A*01:01)
+        if _ONE_FIELD_ALLELE_RE.match(s):
+            cand = f"{s}:01"
+            return mhcseqs.lookup(cand), cand, "one_field_canonical_01_fallback"
+        raise first_err
+
+
 def resolve_mhc(
     allele: str,
     *,
@@ -438,14 +477,80 @@ def resolve_mhc(
     """Resolve an MHC allele string (single or α/β pair) into a 4-domain ``MHCInput``.
 
     Supports:
-      - Class I: ``"HLA-A*02:01"``, ``"H2-Kb"``, ``"HLA-E*01:01"``, or groove point mutants
-        (e.g. ``"HLA-B*08:01 E76C"``) -> ``(α1, α2, α3, β2m)``.
-      - Class II paired: ``"HLA-DQA1*05:01/HLA-DQB1*02:01"`` -> ``(α1, β1, α2, β2)``.
+      - Class I: ``"HLA-A*02:01"``, ``"H2-Kb"``, ``"HLA-E*01:01"``, ``"SLA-1*07"``, or groove
+        point mutants (e.g. ``"HLA-B*08:01 E76C"``) -> ``(α1, α2, α3, β2m)``.
+      - Class II paired: ``"HLA-DQA1*05:01/HLA-DQB1*02:01"``, ``"H2-AA*b/AB*b"``
+        -> ``(α1, β1, α2, β2)``.
       - Class II DRβ shorthand: ``"HLA-DRB1*01:01"`` -> auto-pairs with ``"HLA-DRA*01:01"``.
     """
     import mhcseqs
 
     raw = str(allele).strip()
+    m_ab = _H2_AB_PAIR_RE.match(raw)
+    m_eb = _H2_EB_PAIR_RE.match(raw)
+    if m_ab and m_ab.group(1).lower() == m_ab.group(2).lower():
+        raw_h = m_ab.group(1).lower()
+        rec_a, _, _ = _lookup_mhcseqs_canonical(f"H2-Aa*{raw_h}")
+        rec_b, _, _ = _lookup_mhcseqs_canonical(f"H2-Ab1*{raw_h}")
+        g1 = _clean_aa(getattr(rec_a, "groove1", None) or getattr(rec_a, "groove2", None))
+        g2 = _clean_aa(getattr(rec_b, "groove2", None) or getattr(rec_b, "groove1", None))
+        s1 = _clean_aa(getattr(rec_a, "ig_domain", None))
+        s2 = _clean_aa(getattr(rec_b, "ig_domain", None))
+        if require_4domain:
+            s1 = s1 or _locus_ig_fallback("HLA-DRA", "II")
+            s2 = s2 or _locus_ig_fallback("HLA-DRB1", "II")
+        if g1 and g2:
+            sp1 = species or getattr(rec_a, "species", None) or "Mus musculus"
+            sp2 = species or getattr(rec_b, "species", None) or "Mus musculus"
+            out = MHCInput(
+                groove1=g1,
+                groove2=g2,
+                mhc_class="II",
+                species1=sp1,
+                species2=sp2,
+                grooves_on_same_chain=False,
+                stalk1=s1,
+                stalk2=s2,
+                provenance={
+                    "resolved_allele": f"H2-IA{raw_h}",
+                    "reported_allele": raw,
+                    "resolution_note": "h2_heterodimer_shorthand",
+                },
+            )
+            out.validate()
+            return out
+    if m_eb and m_eb.group(1).lower() == m_eb.group(2).lower():
+        raw_h = m_eb.group(1).lower()
+        rec_a, _, _ = _lookup_mhcseqs_canonical(f"H2-Ea*{raw_h}")
+        rec_b, _, _ = _lookup_mhcseqs_canonical(f"H2-Eb1*{raw_h}")
+        g1 = _clean_aa(getattr(rec_a, "groove1", None) or getattr(rec_a, "groove2", None))
+        g2 = _clean_aa(getattr(rec_b, "groove2", None) or getattr(rec_b, "groove1", None))
+        s1 = _clean_aa(getattr(rec_a, "ig_domain", None))
+        s2 = _clean_aa(getattr(rec_b, "ig_domain", None))
+        if require_4domain:
+            s1 = s1 or _locus_ig_fallback("HLA-DRA", "II")
+            s2 = s2 or _locus_ig_fallback("HLA-DRB1", "II")
+        if g1 and g2:
+            sp1 = species or getattr(rec_a, "species", None) or "Mus musculus"
+            sp2 = species or getattr(rec_b, "species", None) or "Mus musculus"
+            out = MHCInput(
+                groove1=g1,
+                groove2=g2,
+                mhc_class="II",
+                species1=sp1,
+                species2=sp2,
+                grooves_on_same_chain=False,
+                stalk1=s1,
+                stalk2=s2,
+                provenance={
+                    "resolved_allele": f"H2-IE{raw_h}",
+                    "reported_allele": raw,
+                    "resolution_note": "h2_heterodimer_shorthand",
+                },
+            )
+            out.validate()
+            return out
+
     if (
         "/" in raw
         or "-" in raw
@@ -454,8 +559,8 @@ def resolve_mhc(
         sep = "/" if "/" in raw else "-"
         parts = [p.strip() for p in raw.split(sep, 1)]
         if len(parts) == 2 and parts[0] and parts[1]:
-            rec_a = mhcseqs.lookup(parts[0])
-            rec_b = mhcseqs.lookup(parts[1])
+            rec_a, res_a, note_a = _lookup_mhcseqs_canonical(parts[0])
+            rec_b, res_b, note_b = _lookup_mhcseqs_canonical(parts[1])
             g1 = _clean_aa(getattr(rec_a, "groove1", None) or getattr(rec_a, "groove2", None))
             g2 = _clean_aa(getattr(rec_b, "groove2", None) or getattr(rec_b, "groove1", None))
             s1 = _clean_aa(getattr(rec_a, "ig_domain", None))
@@ -469,6 +574,10 @@ def resolve_mhc(
                 )
             sp1 = species or getattr(rec_a, "species", None)
             sp2 = species or getattr(rec_b, "species", None)
+            prov: dict[str, Any] = {"resolved_allele": f"{res_a}/{res_b}"}
+            if note_a or note_b:
+                prov["reported_allele"] = raw
+                prov["resolution_note"] = note_a or note_b
             out = MHCInput(
                 groove1=g1,
                 groove2=g2,
@@ -478,12 +587,12 @@ def resolve_mhc(
                 grooves_on_same_chain=False,
                 stalk1=s1,
                 stalk2=s2,
-                provenance={"resolved_allele": raw},
+                provenance=prov,
             )
             out.validate()
             return out
 
-    rec = mhcseqs.lookup(raw)
+    rec, resolved_raw, res_note = _lookup_mhcseqs_canonical(raw)
     mc = str(getattr(rec, "mhc_class", "") or "").upper()
     sp = species or getattr(rec, "species", None)
     if mc == "II" and not getattr(rec, "groove1", None) and getattr(rec, "groove2", None):
@@ -498,6 +607,10 @@ def resolve_mhc(
             s2 = s2 or _locus_ig_fallback(str(getattr(rec, "gene", "HLA-DRB1")), "II")
         if not g1 or not g2:
             raise ValueError(f"Could not resolve Class II α/β grooves for {allele!r}")
+        prov_ii: dict[str, Any] = {"resolved_allele": resolved_raw}
+        if res_note:
+            prov_ii["reported_allele"] = raw
+            prov_ii["resolution_note"] = res_note
         out = MHCInput(
             groove1=g1,
             groove2=g2,
@@ -507,7 +620,7 @@ def resolve_mhc(
             grooves_on_same_chain=False,
             stalk1=s1,
             stalk2=s2,
-            provenance={"resolved_allele": raw},
+            provenance=prov_ii,
         )
         out.validate()
         return out
@@ -520,6 +633,10 @@ def resolve_mhc(
     if require_4domain:
         s1 = s1 or _locus_ig_fallback(str(getattr(rec, "gene", "HLA-A")), mc or "I")
     s2 = resolve_b2m_sequence(sp) if (mc == "I" or not mc) else None
+    prov_i: dict[str, Any] = {"resolved_allele": resolved_raw}
+    if res_note:
+        prov_i["reported_allele"] = raw
+        prov_i["resolution_note"] = res_note
     out = MHCInput(
         groove1=g1,
         groove2=g2,
@@ -529,7 +646,7 @@ def resolve_mhc(
         grooves_on_same_chain=(mc == "I") if mc in ("I", "II") else None,
         stalk1=s1,
         stalk2=s2,
-        provenance={"resolved_allele": raw},
+        provenance=prov_i,
     )
     out.validate()
     return out

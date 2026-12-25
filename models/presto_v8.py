@@ -2650,6 +2650,11 @@ _CANONICAL_OUTPUT_TYPES: tuple[str, ...] = (
     "soluble_factor_release",
     "activation_or_proliferation",
     "cytotoxicity",
+    # Appended at the end so indices 0..29 remain bit-for-bit compatible with legacy checkpoints!
+    "processing_cleavage_n",
+    "processing_cleavage_c",
+    "tap_ic50",
+    "endogenous_processing_score",
 )
 _OUT_TYPE_TO_IDX = {k: i for i, k in enumerate(_CANONICAL_OUTPUT_TYPES)}
 # Physical scale centers at Step 0 so log10(IC50) starts at 500 nM (2.70) instead of 1 nM (0.0),
@@ -2660,6 +2665,7 @@ _CANONICAL_PRIOR_BIAS: dict[str, float] = {
     "koff": -3.50,  # log10(1/s)
     "kon": 5.00,  # log10(1/(M*s))
     "ms_ion_mobility": 1.00,  # physical TIMS 1/K0 (V*s/cm^2)
+    "tap_ic50": 3.00,  # log10(1,000 nM) Peters 2003 TAP affinity center
 }
 # Endpoints that measure the same underlying physical dissociation constant (log10 nM)
 # share ``dissociation_constant`` base embedding + a zero-init endpoint residual delta!
@@ -3683,6 +3689,48 @@ class OutputTypeEmbedder(nn.Module):
         # Physical delivery toggle (endogenous vs exogenous/preformed)
         self.exogenous_emb = nn.Parameter(torch.zeros(self.d_model))
 
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        local_metadata: dict[str, Any],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        # Backward-compatible upgrade for checkpoints trained with fewer canonical output types
+        # (e.g. Wave A-D checkpoints with 30 output types -> 34 with boundary/TAP/endog heads).
+        k_emb = f"{prefix}type_emb.weight"
+        if k_emb in state_dict:
+            old_w = state_dict[k_emb]
+            cur_n = self.type_emb.weight.size(0)
+            if old_w.ndim == 2 and old_w.size(0) < cur_n and old_w.size(1) == self.d_model:
+                padded = (
+                    self.type_emb.weight.detach().to(device=old_w.device, dtype=old_w.dtype).clone()
+                )
+                padded[: old_w.size(0)] = old_w
+                state_dict[k_emb] = padded
+        k_bias = f"{prefix}type_prior_bias"
+        if k_bias in state_dict:
+            old_b = state_dict[k_bias]
+            cur_n = self.type_prior_bias.size(0)
+            if old_b.ndim == 1 and old_b.size(0) < cur_n:
+                padded_b = (
+                    self.type_prior_bias.detach().to(device=old_b.device, dtype=old_b.dtype).clone()
+                )
+                padded_b[: old_b.size(0)] = old_b
+                state_dict[k_bias] = padded_b
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
+
     def embed_canonical(
         self, output_type: str, *, device: torch.device, dtype: torch.dtype
     ) -> torch.Tensor:
@@ -4096,6 +4144,10 @@ class PhysiologicalContextEncoder(nn.Module):
                 seqs.extend(resolve_intervention_sequences(name))
             if ctx.enzyme and str(ctx.enzyme).lower() != "none":
                 seqs.extend(resolve_enzyme_sequences(str(ctx.enzyme)))
+            elif row.endpoint in ("tap_transport", "tap_ic50") or (
+                row.endpoint == "proteasome_observation" and not row.mhc
+            ):
+                seqs.extend(resolve_enzyme_sequences("tap"))
         return seqs
 
     def _pool_protein_chunks(
@@ -4674,6 +4726,24 @@ class PrestoV8(nn.Module):
             nn.GELU(),
             nn.Linear(d, d),
         )
+        # Explicit N-terminal & C-terminal cleavage boundary projections (Pepsickle/ERAMer parity):
+        # strictly parallel to proc_proj so legacy z_proc / q1_mu remain bit-for-bit invariant!
+        self.proc_n_boundary_proj = nn.Sequential(
+            nn.LayerNorm(64 * 2 + 2),
+            nn.Linear(64 * 2 + 2, d),
+            nn.GELU(),
+            nn.Linear(d, d),
+        )
+        self.proc_c_boundary_proj = nn.Sequential(
+            nn.LayerNorm(64 * 2 + 2),
+            nn.Linear(64 * 2 + 2, d),
+            nn.GELU(),
+            nn.Linear(d, d),
+        )
+        # Learnable positive weights combining [c20S_c_term, tap_transport, erap1_trimming]
+        # + MHC-free residual into the composite endogenous_processing_score (MHCflurry AP analog)
+        self.endog_proc_weights_raw = nn.Parameter(torch.zeros(3))
+        self.endog_proc_res_scale = nn.Parameter(torch.tensor(0.5))
         self.junc_attn_q = nn.Linear(d, 1)
         if self.config.use_dual_processing:
             # V6 v4 dual-path processing (z_cyto + z_endo blended via groove+context soft gate)
@@ -5049,6 +5119,41 @@ class PrestoV8(nn.Module):
         pep_t = torch.stack([enc_pooled[p] for p in peptides], dim=0)
         return self.ms_seq_encoder(pep_t)
 
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        local_metadata: dict[str, Any],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        # Backward-compatible upgrade for Wave A-D checkpoints trained prior to split
+        # N-/C-term boundary cleavage & composite endogenous_processing_score modules.
+        # Only fills missing keys when NONE of the new module keys exist in the checkpoint.
+        new_prefixes = (
+            f"{prefix}proc_n_boundary_proj.",
+            f"{prefix}proc_c_boundary_proj.",
+            f"{prefix}endog_proc_weights_raw",
+            f"{prefix}endog_proc_res_scale",
+        )
+        if not any(k.startswith(new_prefixes) for k in state_dict):
+            cur_sd = self.state_dict()
+            for local_k, tensor in cur_sd.items():
+                full_k = f"{prefix}{local_k}"
+                if full_k.startswith(new_prefixes) and full_k not in state_dict:
+                    state_dict[full_k] = tensor.detach().clone()
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
+
     def _encode_processing_junctions(
         self,
         rows: Sequence[Observation],
@@ -5141,12 +5246,29 @@ class PrestoV8(nn.Module):
         )
         z_junc = self.proc_proj(feats)  # (M, d)
 
+        # Explicit N-terminal & C-terminal boundary features (junction conv + pep composition + len)
+        nt_t = torch.from_numpy(nt_np).to(device=device, dtype=dtype)
+        ct_t = torch.from_numpy(ct_np).to(device=device, dtype=dtype)
+        pep_len_norm = ((p_lens_t.to(dtype=dtype) - 9.0) / 5.0).unsqueeze(-1)
+        z_junc_n = self.proc_n_boundary_proj(
+            torch.cat([conv[:, w], pep_mean, nt_t, pep_len_norm], dim=-1)
+        )
+        z_junc_c = self.proc_c_boundary_proj(
+            torch.cat([conv[j_idx, c_pos], pep_mean, ct_t, pep_len_norm], dim=-1)
+        )
+
         # Attention-pool candidate junctions back to per-row z_proc [N, d]
         j_row_t = torch.tensor(junc_rows, dtype=torch.long, device=device)
         _, j_w = _segment_logsumexp_and_softmax(self.junc_attn_q(z_junc).squeeze(-1), j_row_t, n)
         z_proc = torch.zeros((n, self.config.d_model), device=device, dtype=dtype).index_add_(
             0, j_row_t, (j_w.unsqueeze(-1) * z_junc).to(dtype=dtype)
         )
+        self._last_z_proc_n: torch.Tensor = torch.zeros(
+            (n, self.config.d_model), device=device, dtype=dtype
+        ).index_add_(0, j_row_t, (j_w.unsqueeze(-1) * z_junc_n).to(dtype=dtype))
+        self._last_z_proc_c: torch.Tensor = torch.zeros(
+            (n, self.config.d_model), device=device, dtype=dtype
+        ).index_add_(0, j_row_t, (j_w.unsqueeze(-1) * z_junc_c).to(dtype=dtype))
         if self.proc_proj_endo is not None and self.junc_attn_q_endo is not None:
             z_junc_e = self.proc_proj_endo(feats)
             _, j_we = _segment_logsumexp_and_softmax(
@@ -6038,9 +6160,13 @@ class PrestoV8(nn.Module):
 
         # Stage 2: Processing z_proc (multi-junction MIL) + physiological z_ctx (0 at WT)
         z_proc = self._encode_processing_junctions(rows, device=dev, dtype=dt)
+        z_proc_n = self._last_z_proc_n
+        z_proc_c = self._last_z_proc_c
         z_proc_endo = self._last_z_proc_endo
         z_ctx = self.ctx_encoder.forward_batch(rows, enc_pooled, device=dev, dtype=dt)
         z_proc_ctx = self.proc_ctx_mod(z_proc, z_ctx)
+        z_proc_n_ctx = self.proc_ctx_mod(z_proc_n, z_ctx)
+        z_proc_c_ctx = self.proc_ctx_mod(z_proc_c, z_ctx)
         z_proc_endo_ctx = (
             self.proc_endo_ctx_mod(z_proc_endo, z_ctx)
             if (z_proc_endo is not None and self.proc_endo_ctx_mod is not None)
@@ -6054,19 +6180,32 @@ class PrestoV8(nn.Module):
         e_proc_trans = self.output_types.embed_canonical(
             "processing_transport", device=dev, dtype=dt
         )
+        e_tap_ic50 = self.output_types.embed_canonical("tap_ic50", device=dev, dtype=dt)
+        b_proc_cleave = self.output_types.prior_bias("processing_cleavage", device=dev, dtype=dt)
+        b_proc_trans = self.output_types.prior_bias("processing_transport", device=dev, dtype=dt)
+        b_tap_ic50 = self.output_types.prior_bias("tap_ic50", device=dev, dtype=dt)
+        e_proc_cleave_n = self.output_types.embed_canonical(
+            "processing_cleavage_n", device=dev, dtype=dt
+        )
+        e_proc_cleave_c = self.output_types.embed_canonical(
+            "processing_cleavage_c", device=dev, dtype=dt
+        )
         def_enz = self.default_enzyme_vec.to(device=dev, dtype=dt)
         enz_cache: dict[str, int] = {}
         uniq_enz_vecs: list[torch.Tensor] = []
         row_enz_ids: list[int] = []
-        row_is_tap: list[int] = []
+        row_proc_head_ids: list[int] = []
         q1_cont_idx: list[int] = []
         q1_cont_ctxs: list[Any] = []
         for r_i, row in enumerate(rows):
             enz_s = str(row.context.enzyme or "none").lower()
-            is_tap = enz_s == "tap" or (
-                enz_s == "none" and row.endpoint == "proteasome_observation" and not row.mhc
+            is_tap_ic50 = row.endpoint == "tap_ic50"
+            is_tap_bin = (
+                row.endpoint == "tap_transport"
+                or (enz_s == "tap" and not is_tap_ic50)
+                or (enz_s == "none" and row.endpoint == "proteasome_observation" and not row.mhc)
             )
-            eff_enz = "tap" if is_tap else enz_s
+            eff_enz = "tap" if (is_tap_ic50 or is_tap_bin) else enz_s
             ei = enz_cache.get(eff_enz)
             if ei is None:
                 ei = len(uniq_enz_vecs)
@@ -6076,12 +6215,14 @@ class PrestoV8(nn.Module):
                 )
                 uniq_enz_vecs.append(ev.to(device=dev, dtype=dt) if ev is not None else def_enz)
             row_enz_ids.append(ei)
-            row_is_tap.append(1 if is_tap else 0)
+            row_proc_head_ids.append(2 if is_tap_ic50 else (1 if is_tap_bin else 0))
             # Only apply continuous assay modulators to direct Q1 digest/processing measurements,
             # never leaking T-cell or binding assay covariates into the causal Q1 -> Q3 edge!
             if row.endpoint in (
                 "digest_observation",
                 "proteasome_observation",
+                "tap_transport",
+                "tap_ic50",
                 "bulk_observation",
                 "elution_processing_observation",
             ) or row.endpoint.startswith("digest_quantity:"):
@@ -6091,11 +6232,20 @@ class PrestoV8(nn.Module):
             0, torch.tensor(row_enz_ids, dtype=torch.long, device=dev)
         )
         z_proc_enz = self.proc_enzyme_node(z_proc_ctx, z_enzyme)
-        proc_pair_tbl = torch.stack([e_proc_cleave, e_proc_trans], dim=0)
-        e_proc_canon_t = proc_pair_tbl.index_select(
-            0, torch.tensor(row_is_tap, dtype=torch.long, device=dev)
+        z_proc_n_enz = self.proc_enzyme_node(z_proc_n_ctx, z_enzyme)
+        z_proc_c_enz = self.proc_enzyme_node(z_proc_c_ctx, z_enzyme)
+        proc_head_idx = torch.tensor(row_proc_head_ids, dtype=torch.long, device=dev)
+        proc_head_tbl = torch.stack([e_proc_cleave, e_proc_trans, e_tap_ic50], dim=0)
+        proc_bias_tbl = torch.stack([b_proc_cleave, b_proc_trans, b_tap_ic50], dim=0)
+        e_proc_canon_t = proc_head_tbl.index_select(0, proc_head_idx)
+        b_proc_canon_t = proc_bias_tbl.index_select(0, proc_head_idx)
+        q1_canon_mu, q1_canon_lv = self.readout(
+            z_proc_enz, e_proc_canon_t, prior_bias=b_proc_canon_t
         )
-        q1_canon_mu, q1_canon_lv = self.readout(z_proc_enz, e_proc_canon_t)
+        e_cn_t = e_proc_cleave_n.unsqueeze(0).expand(n, -1)
+        e_cc_t = e_proc_cleave_c.unsqueeze(0).expand(n, -1)
+        q1_n_mu, q1_n_logvar = self.readout(z_proc_n_enz, e_cn_t)
+        q1_c_mu, q1_c_logvar = self.readout(z_proc_c_enz, e_cc_t)
         if (not surface_only) and q1_cont_idx:
             q1_c_sub = self.output_types.embed_continuous_batch(q1_cont_ctxs, device=dev, dtype=dt)
             if bool(q1_c_sub.detach().abs().max().item() > 0.0):
@@ -6103,7 +6253,11 @@ class PrestoV8(nn.Module):
                     0, torch.tensor(q1_cont_idx, dtype=torch.long, device=dev), q1_c_sub
                 )
                 q1_mu, q1_logvar = self.readout(
-                    z_proc_enz, e_proc_canon_t, q1_mod_all, mod_bound=1.0
+                    z_proc_enz,
+                    e_proc_canon_t,
+                    q1_mod_all,
+                    mod_bound=1.0,
+                    prior_bias=b_proc_canon_t,
                 )
             else:
                 q1_mu, q1_logvar = q1_canon_mu, q1_canon_lv
@@ -6533,9 +6687,12 @@ class PrestoV8(nn.Module):
                     g_ms_qty_ro.append((r_i, ep_c))
                 continue
             if bc_q0 < 0:
-                if ep in ("digest_observation", "proteasome_observation") or ep.startswith(
-                    "digest_quantity:"
-                ):
+                if ep in (
+                    "digest_observation",
+                    "proteasome_observation",
+                    "tap_transport",
+                    "tap_ic50",
+                ) or ep.startswith("digest_quantity:"):
                     g_q1.append(r_i)
                 elif ep in ("bulk_observation", "elution_processing_observation"):
                     g_bulk.append(r_i)
@@ -7021,7 +7178,13 @@ class PrestoV8(nn.Module):
             "q0_pairs": q0_out,
             "q1_mu": q1_mu,
             "q1_log_var": q1_logvar,
+            "q1_n_mu": q1_n_mu,
+            "q1_n_log_var": q1_n_logvar,
+            "q1_c_mu": q1_c_mu,
+            "q1_c_log_var": q1_c_logvar,
             "z_proc_ctx": z_proc_ctx,
+            "z_proc_n_ctx": z_proc_n_ctx,
+            "z_proc_c_ctx": z_proc_c_ctx,
             "z_ctx": z_ctx,
             "row_pres_mu": row_pres_mu,
             "row_log_n_surface": row_pres_mu,
@@ -7058,6 +7221,8 @@ class PrestoV8(nn.Module):
             # Plain-English stage/latent aliases (zero copy; same tensors as legacy keys)
             "binding": q0_out,
             "processing_score": q1_mu,
+            "processing_cleavage_n_score": q1_n_mu,
+            "processing_cleavage_c_score": q1_c_mu,
             "presentation_score": row_pres_mu,
             "wildtype_loading_residual": c_delta_wt_out,
             "ms_elution_score": row_obs_mu,
@@ -7738,6 +7903,8 @@ class PrestoV8(nn.Module):
         rim_pad_u: torch.Tensor | None = b.get("rim_pad_u")
         z_pres_c: torch.Tensor | None = b.get("z_pres_c")
         z_proc_ctx: torch.Tensor = b["z_proc_ctx"]
+        z_proc_n_ctx: torch.Tensor = b["z_proc_n_ctx"]
+        z_proc_c_ctx: torch.Tensor = b["z_proc_c_ctx"]
         row_cr_vecs: Sequence[torch.Tensor] = b["row_cr_vecs"]
         enc_pooled: Mapping[str, torch.Tensor] = b["enc_pooled"]
         enc_states: Mapping[str, torch.Tensor] | None = b.get("enc_states")
@@ -7745,22 +7912,72 @@ class PrestoV8(nn.Module):
             tcr_seqs = [s for r in rows for s in (r.tcr_a, r.tcr_b) if s]
             _, enc_states = self._encode_all(tcr_seqs)
 
-        # TAP transport readout over z_proc_ctx (MHC-free, sequence-grounded TAP1/TAP2)
-        tap_chunks = resolve_enzyme_sequences("tap")
-        tap_missing = [c for c in tap_chunks if c not in enc_pooled]
-        if tap_missing:
-            tap_pool, _ = self._encode_all((), aux_seqs=tap_missing)
-            tap_lookup: dict[str, torch.Tensor] = {**enc_pooled, **tap_pool}
+        # Canonical MHC-free processing enzyme readouts (Pepsickle/ERAMer/DeepTAP/MHCflurry AP):
+        # batch-encode any missing canonical enzyme sequences ONCE per predict_panel() call!
+        panel_enzymes = ("proteasome_20s", "immunoproteasome_20s", "erap1", "erap2", "tap")
+        enz_chunks_map = {en: resolve_enzyme_sequences(en) for en in panel_enzymes}
+        enz_missing = list(
+            dict.fromkeys(
+                c for ch in enz_chunks_map.values() for c in ch if c and c not in enc_pooled
+            )
+        )
+        if enz_missing:
+            enz_pool, _ = self._encode_all((), aux_seqs=enz_missing)
+            enz_lookup: dict[str, torch.Tensor] = {**enc_pooled, **enz_pool}
         else:
-            tap_lookup = dict(enc_pooled)
-        tap_vec = self.ctx_encoder._pool_protein_chunks(tap_chunks, tap_lookup)
-        if tap_vec is None:
-            tap_vec = self.default_enzyme_vec.to(device=dev, dtype=dt)
-        else:
-            tap_vec = tap_vec.to(device=dev, dtype=dt)
-        z_tap = self.proc_enzyme_node(z_proc_ctx, tap_vec.unsqueeze(0).expand(len(rows), -1))
+            enz_lookup = dict(enc_pooled)
+        def_e = self.default_enzyme_vec.to(device=dev, dtype=dt)
+        enz_vecs: dict[str, torch.Tensor] = {}
+        for en, ch in enz_chunks_map.items():
+            ev = self.ctx_encoder._pool_protein_chunks(ch, enz_lookup)
+            enz_vecs[en] = (
+                (ev.to(device=dev, dtype=dt) if ev is not None else def_e)
+                .unsqueeze(0)
+                .expand(len(rows), -1)
+            )
+
+        e_clv_p = self.output_types.embed_canonical("processing_cleavage", device=dev, dtype=dt)
+        e_clv_n_p = self.output_types.embed_canonical("processing_cleavage_n", device=dev, dtype=dt)
+        e_clv_c_p = self.output_types.embed_canonical("processing_cleavage_c", device=dev, dtype=dt)
         e_trans = self.output_types.embed_canonical("processing_transport", device=dev, dtype=dt)
-        trans_mu, trans_lv = self.readout(z_tap, e_trans.unsqueeze(0).expand(len(rows), -1))
+        e_tap_ic50_p = self.output_types.embed_canonical("tap_ic50", device=dev, dtype=dt)
+        b_tap_ic50_p = self.output_types.prior_bias("tap_ic50", device=dev, dtype=dt)
+        e_endog_p = self.output_types.embed_canonical(
+            "endogenous_processing_score", device=dev, dtype=dt
+        )
+        n_rows_p = len(rows)
+
+        def _proc_ro(
+            z_p: torch.Tensor,
+            enz_k: str,
+            e_out: torch.Tensor,
+            pb: torch.Tensor | float = 0.0,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            z_pe = self.proc_enzyme_node(z_p, enz_vecs[enz_k])
+            return self.readout(z_pe, e_out.unsqueeze(0).expand(n_rows_p, -1), prior_bias=pb)
+
+        c20s_exc = _proc_ro(z_proc_ctx, "proteasome_20s", e_clv_p)
+        c20s_n = _proc_ro(z_proc_n_ctx, "proteasome_20s", e_clv_n_p)
+        c20s_c = _proc_ro(z_proc_c_ctx, "proteasome_20s", e_clv_c_p)
+        i20s_exc = _proc_ro(z_proc_ctx, "immunoproteasome_20s", e_clv_p)
+        i20s_n = _proc_ro(z_proc_n_ctx, "immunoproteasome_20s", e_clv_n_p)
+        i20s_c = _proc_ro(z_proc_c_ctx, "immunoproteasome_20s", e_clv_c_p)
+        erap1_trim = _proc_ro(z_proc_n_ctx, "erap1", e_clv_n_p)
+        erap2_trim = _proc_ro(z_proc_n_ctx, "erap2", e_clv_n_p)
+        trans_mu, trans_lv = _proc_ro(z_proc_ctx, "tap", e_trans)
+        tap_ic50_mu, tap_ic50_lv = _proc_ro(z_proc_ctx, "tap", e_tap_ic50_p, b_tap_ic50_p)
+        endog_res_mu, endog_res_lv = self.readout(
+            z_proc_ctx, e_endog_p.unsqueeze(0).expand(n_rows_p, -1)
+        )
+        ep_w = F.softplus(self.endog_proc_weights_raw).to(device=dev, dtype=dt)
+        ep_w = ep_w / ep_w.sum().clamp_min(1e-6)
+        endog_proc_mu = (
+            ep_w[0] * c20s_c[0]
+            + ep_w[1] * trans_mu
+            + ep_w[2] * erap1_trim[0]
+            + self.endog_proc_res_scale.to(device=dev, dtype=dt) * endog_res_mu
+        )
+        endog_proc_lv = (c20s_c[1] + trans_lv + erap1_trim[1] + endog_res_lv) * 0.25
 
         z_pop_tcr = self.tcr_attn.population_repertoire_tcr.to(device=dev, dtype=dt)
         dock_unique: Mapping[str, torch.Tensor] = b["dock_unique"]
@@ -7820,7 +8037,20 @@ class PrestoV8(nn.Module):
                 "stability": None,
                 "processing": {
                     "cleavage": cleave_pair,
+                    "cleavage_n_term": (b["q1_n_mu"][i], b["q1_n_log_var"][i]),
+                    "cleavage_c_term": (b["q1_c_mu"][i], b["q1_c_log_var"][i]),
+                    "proteasome_20s": (c20s_exc[0][i], c20s_exc[1][i]),
+                    "proteasome_20s_n_term": (c20s_n[0][i], c20s_n[1][i]),
+                    "proteasome_20s_c_term": (c20s_c[0][i], c20s_c[1][i]),
+                    "immunoproteasome_20s": (i20s_exc[0][i], i20s_exc[1][i]),
+                    "immunoproteasome_20s_n_term": (i20s_n[0][i], i20s_n[1][i]),
+                    "immunoproteasome_20s_c_term": (i20s_c[0][i], i20s_c[1][i]),
+                    "erap1_trimming": (erap1_trim[0][i], erap1_trim[1][i]),
+                    "erap2_trimming": (erap2_trim[0][i], erap2_trim[1][i]),
                     "transport": (trans_mu[i], trans_lv[i]),
+                    "tap_transport": (trans_mu[i], trans_lv[i]),
+                    "tap_ic50": (tap_ic50_mu[i], tap_ic50_lv[i]),
+                    "endogenous_processing_score": (endog_proc_mu[i], endog_proc_lv[i]),
                 },
                 "ms": {
                     "peptide_detectability": ms_pair,

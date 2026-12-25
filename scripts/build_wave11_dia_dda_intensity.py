@@ -43,6 +43,9 @@ from presto.data.build_wave10_holistic_hitlist import _resolve_mhc_cached  # noq
 from presto.data.modular import Context, MHCInput, Observation  # noqa: E402
 from presto.data.modular_quantitative import QuantitativeDomain  # noqa: E402
 from presto.data.modular_sources import write_observations_parquet  # noqa: E402
+from presto.data.quantitative_processing_ingestion import (  # noqa: E402
+    _CELL_LINE_ALLELE_FALLBACKS,
+)
 from presto.models.ms_assay import validate_ms_assay_context  # noqa: E402
 
 _AA20 = frozenset("ACDEFGHIKLMNPQRSTVWY")
@@ -656,6 +659,9 @@ def build_wave11(
                 obs_dropped_holdout_sp += 1
                 continue
             al_s = str(getattr(row, "mhc_allele_set", "") or "").strip()
+            cell_nm = str(getattr(row, "cell_line_name", "") or "").strip()
+            if not al_s and cell_nm in _CELL_LINE_ALLELE_FALLBACKS:
+                al_s = ";".join(_CELL_LINE_ALLELE_FALLBACKS[cell_nm])
             mhc = _resolve_mhc_cached(al_s, mhc_cache)
             if mhc is None:
                 obs_dropped_unresolved_mhc += 1
@@ -716,6 +722,12 @@ def build_wave11(
                 normalization=f"within_run:{row.run_group_id}",
                 reference=str(ds),
             )
+            sp_clean = str(getattr(row, "mhc_species", "") or "").strip()
+            sp_map = (
+                {"apc": sp_clean, "mhc1": sp_clean, "mhc2": sp_clean}
+                if sp_clean and sp_clean.lower() not in ("nan", "none")
+                else {}
+            )
             obs_list.append(
                 Observation(
                     observation_id=f"w11:{ds}:{j}",
@@ -724,8 +736,9 @@ def build_wave11(
                     peptide=pep,
                     mhc=mhc,
                     context=Context(
+                        species=sp_map,
                         delivery="endogenous",
-                        cell_type=str(getattr(row, "cell_line_name", "") or "") or None,
+                        cell_type=cell_nm or None,
                         ms_assay=ms_ctx,
                     ),
                     split=split,

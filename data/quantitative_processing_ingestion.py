@@ -224,10 +224,18 @@ def lookup_flanks(
     return sn_fb, sc_fb, n_term_fb, c_term_fb
 
 
+_ONE_FIELD_GROOVE_RE = re.compile(r"^[A-Za-z0-9-]+[*]\d{1,3}$")
+
+
 def _canonicalize_allele_for_groove(allele: str) -> str:
     al = str(allele).strip()
-    if al.upper() == "HLA-E":
+    up = al.upper()
+    if up == "HLA-E":
         return "HLA-E*01:01"
+    if up == "HLA-G":
+        return "HLA-G*01:01"
+    if _ONE_FIELD_GROOVE_RE.match(al):
+        return f"{al}:01"
     return al
 
 
@@ -237,6 +245,20 @@ def _infer_species(allele: str, default: str = "human") -> str:
         return "mouse"
     if u.startswith("HLA-"):
         return "human"
+    if u.startswith("SLA-"):
+        return "Sus scrofa"
+    if u.startswith("BOLA-"):
+        return "Bos taurus"
+    if u.startswith("DLA-"):
+        return "Canis lupus familiaris"
+    if u.startswith(("GAGA-", "BF2", "BLB")):
+        return "Gallus gallus"
+    if u.startswith("MAMU-"):
+        return "Macaca mulatta"
+    if u.startswith(("PTAL-", "MYOTIS", "MYLU-")):
+        return "bat"
+    if u.startswith(("RANO-", "RT1-")):
+        return "Rattus norvegicus"
     return default
 
 
@@ -248,6 +270,8 @@ def resolve_mhc_tuple(
     species: str | None = None,
 ) -> tuple[MHCInput, ...]:
     """Resolve sorted MHC Class I/II allele strings into canonical IMGT MHCInput objects."""
+    from .ectodomain import resolve_mhc as _resolve_mhc_fallback
+
     out: list[MHCInput] = []
     seen_grooves: set[tuple[str, str, str]] = set()
     for raw_al in sorted(set(alleles)):
@@ -262,6 +286,9 @@ def resolve_mhc_tuple(
                 continue
             seen_grooves.add(sig)
             sp = species if species is not None else _infer_species(al)
+            prov: dict[str, Any] = {"reported_restriction": al}
+            if al != str(raw_al).strip():
+                prov["raw_reported_restriction"] = str(raw_al).strip()
             out.append(
                 MHCInput(
                     groove1=g1,
@@ -269,9 +296,20 @@ def resolve_mhc_tuple(
                     mhc_class=mhc_class,
                     species1=sp,
                     species2=sp,
-                    provenance={"reported_restriction": al},
+                    provenance=prov,
                 )
             )
+            continue
+        try:
+            fb = _resolve_mhc_fallback(str(raw_al).strip(), species=species)
+        except Exception:
+            continue
+        fb_cls = fb.mhc_class or mhc_class
+        sig = (fb_cls, fb.groove1, fb.groove2)
+        if sig in seen_grooves:
+            continue
+        seen_grooves.add(sig)
+        out.append(fb)
     return tuple(out)
 
 

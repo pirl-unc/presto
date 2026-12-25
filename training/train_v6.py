@@ -47,8 +47,14 @@ _SUSPECT_STABILITY_STUDY_SUBSTRS = ("1014192", "1014194")
 _SUSPECT_STABILITY_ASSAY_ID_MIN = 1621688
 _SUSPECT_STABILITY_ASSAY_ID_MAX = 1630645
 _PROCESSING_EPS = frozenset(
-    {"digest_observation", "proteasome_observation", "elution_processing_observation"}
+    {
+        "digest_observation",
+        "proteasome_observation",
+        "elution_processing_observation",
+        "tap_transport",
+    }
 )
+_TAP_QUANT_EPS = frozenset({"tap_ic50"})
 _ELUTION_EPS = frozenset({"elution_observation", "untyped_mhc_ms_observation"})
 _MS_DETECT_EPS = frozenset({"bulk_observation", "ms_response"})
 
