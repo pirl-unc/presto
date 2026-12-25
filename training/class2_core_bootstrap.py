@@ -17,7 +17,7 @@ import gzip
 import json
 from pathlib import Path
 import random
-from typing import Sequence
+from typing import Callable, Sequence
 
 from ..data.ectodomain import ensure_4domain_mhc
 from ..data.modular import Observation
@@ -194,19 +194,28 @@ def sample_class2_curriculum(
     step: int,
     warmup_steps: int,
     start_short_frac: float = 0.65,
+    draw_fn: Callable[[Sequence[Observation], int], list[Observation]] | None = None,
 ) -> list[Observation]:
     """Sample Class II ligands with a short-length (11–14mer) warm-up curriculum."""
+
+    def _draw(seq: Sequence[Observation], n_req: int) -> list[Observation]:
+        if not seq or n_req <= 0:
+            return []
+        if draw_fn is not None:
+            return draw_fn(seq, n_req)
+        return [seq[rng.randrange(len(seq))] for _ in range(n_req)]
+
     if not pool_short:
-        return [pool_long[rng.randrange(len(pool_long))] for _ in range(k)] if pool_long else []
+        return _draw(pool_long, k)
     if not pool_long:
-        return [pool_short[rng.randrange(len(pool_short))] for _ in range(k)]
+        return _draw(pool_short, k)
     nat_frac = float(len(pool_short)) / float(len(pool_short) + len(pool_long))
     prog = min(1.0, float(max(0, step)) / float(max(1, warmup_steps)))
     eff_frac = float(start_short_frac) * (1.0 - prog) + nat_frac * prog
     n_short = max(0, min(k, int(round(k * eff_frac))))
     n_long = k - n_short
-    out = [pool_short[rng.randrange(len(pool_short))] for _ in range(n_short)]
-    out.extend(pool_long[rng.randrange(len(pool_long))] for _ in range(n_long))
+    out = _draw(pool_short, n_short)
+    out.extend(_draw(pool_long, n_long))
     return out
 
 

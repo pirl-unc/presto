@@ -1394,12 +1394,66 @@ _USE_MODAL_VOLUME_MOUNT = os.environ.get("PRESTO_MOUNT_VOLUME", "").strip().lowe
 _VOLUMES = {"/out": VOLUME_NAME} if _USE_MODAL_VOLUME_MOUNT else None
 
 
+def resolve_pool_cap_limits(pool_cap_mode: str, sys_ram_gb: float) -> dict[str, int | None]:
+    """Resolve per-pool ``max_rows`` limits from ``pool_cap_mode`` and host RAM.
+
+    ``"uncapped"`` / ``"full_uncapped"`` loads 100% of every shard (zero dropped rows;
+    ~1.1 GB Zstd Arrow RAM for full Hitlist v14). Legacy modes remain unchanged.
+    """
+    mode = str(pool_cap_mode or "auto").strip().lower()
+    if mode in ("uncapped", "full_uncapped"):
+        return {
+            "elut_i": None,
+            "elut_ii": None,
+            "bind_ii": None,
+            "tcell_i": None,
+            "tcell_ii": None,
+            "bulk": None,
+            "quant_apc": None,
+        }
+    high_ram = (
+        (sys_ram_gb >= 16.0)
+        if mode == "auto"
+        else (mode in ("full", "full_corpus") or sys_ram_gb >= 16.0)
+    )
+    tight_ram = sys_ram_gb < 16.0
+    very_tight_ram = sys_ram_gb < 10.0
+    return {
+        "elut_i": (
+            1_200_000
+            if high_ram
+            else (75_000 if very_tight_ram else (220_000 if tight_ram else 450_000))
+        ),
+        "elut_ii": (
+            800_000
+            if high_ram
+            else (75_000 if very_tight_ram else (220_000 if tight_ram else 350_000))
+        ),
+        "bind_ii": 90_000 if very_tight_ram else (250_000 if tight_ram else None),
+        "tcell_i": 60_000 if very_tight_ram else None,
+        "tcell_ii": 40_000 if very_tight_ram else None,
+        "bulk": 25_000 if very_tight_ram else (60_000 if tight_ram else 120_000),
+        "quant_apc": (
+            None
+            if high_ram
+            else (35_000 if very_tight_ram else (100_000 if tight_ram else 200_000))
+        ),
+    }
+
+
+def compute_aux_batch_scale(batch_size: int, scale_aux_with_batch_size: bool) -> float:
+    """Scale auxiliary pool draws proportionally to ``batch_size / 512`` when enabled."""
+    if not scale_aux_with_batch_size:
+        return 1.0
+    return max(1.0, float(batch_size) / 512.0)
+
+
 @app.function(
     image=image,
     gpu=REQUESTED_GPU,
     min_cpu=8,
-    min_memory=12,
-    timeout=36000,
+    min_memory=24,
+    timeout=86400,
     env=_BASE_ENV,
     volumes=_VOLUMES,
     preconditions={"gpu_count": 1, "gpu_memory_gb": _MIN_VRAM_GB, "disk_free_gb": 25},
@@ -1530,6 +1584,8 @@ def run_presto_v6(
     primary_stratify_mode: str = "exogenous",
     primary_stratify_power: float = 0.70,
     elut_i_mono_frac: float = 0.35,
+    cyclic_epoch_sampling: bool = False,
+    scale_aux_with_batch_size: bool = False,
     optimizer_type: str = "adamw",
     adam_beta2: float = 0.999,
     bilinear_lr_mult: float = -1.0,
@@ -1554,6 +1610,7 @@ def run_presto_v6(
         ArrowPoolView,
         ArrowQuantAlleleDiffSampler,
         ConcatPoolView,
+        CyclicDeckRegistry,
         SqrtStratifiedSampler,
         StepPrefetcher,
         build_binding_diversity_samplers,
@@ -1826,6 +1883,10 @@ def run_presto_v6(
             extra_id_cfg["strat_pow"] = float(primary_stratify_power)
         if abs(float(elut_i_mono_frac) - 0.35) > 1e-6:
             extra_id_cfg["e1_mono_f"] = float(elut_i_mono_frac)
+    if bool(cyclic_epoch_sampling):
+        extra_id_cfg["cyclic_epoch"] = True
+    if bool(scale_aux_with_batch_size):
+        extra_id_cfg["scale_aux_bs"] = True
     if str(optimizer_type or "adamw").strip().lower() != "adamw":
         extra_id_cfg["opt_type"] = str(optimizer_type).strip().lower()
     if abs(float(adam_beta2) - 0.999) > 1e-6:
@@ -2056,57 +2117,30 @@ def run_presto_v6(
         sys_ram_gb = (os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) / (1024**3)
     except Exception:  # noqa: BLE001
         sys_ram_gb = 32.0
-    # ArrowObservationPool holds the full Hitlist v13 corpus in ~3-5 GB RAM (~20x smaller than
-    # eager Python Observation inflation!), so >=16 GB hosts run uncapped full pools cleanly.
+    # ArrowObservationPool holds the full Hitlist v14 corpus in ~1.1 GB Zstd RAM (~20x smaller
+    # than eager Python Observation inflation). ``pool_cap_mode="uncapped"`` loads 100% of every
+    # shard with zero dropped rows.
+    is_uncapped = str(pool_cap_mode or "auto").strip().lower() in ("uncapped", "full_uncapped")
     high_ram = (
-        (sys_ram_gb >= 16.0)
-        if pool_cap_mode == "auto"
-        else (pool_cap_mode in ("full", "full_corpus") or sys_ram_gb >= 16.0)
+        True
+        if is_uncapped
+        else (
+            (sys_ram_gb >= 16.0)
+            if pool_cap_mode == "auto"
+            else (pool_cap_mode in ("full", "full_corpus") or sys_ram_gb >= 16.0)
+        )
     )
-    tight_ram = sys_ram_gb < 16.0
-    very_tight_ram = sys_ram_gb < 10.0
-    elut_i = _load_pool(
-        "elut_i",
-        paths["elut1"],
-        max_rows=(
-            1_200_000
-            if high_ram
-            else (75_000 if very_tight_ram else (220_000 if tight_ram else 450_000))
-        ),
-    )
-    elut_ii = _load_pool(
-        "elut_ii",
-        paths["elut2"],
-        max_rows=(
-            800_000
-            if high_ram
-            else (75_000 if very_tight_ram else (220_000 if tight_ram else 350_000))
-        ),
-    )
+    tight_ram = False if is_uncapped else (sys_ram_gb < 16.0)
+    very_tight_ram = False if is_uncapped else (sys_ram_gb < 10.0)
+    cap_limits = resolve_pool_cap_limits(pool_cap_mode, sys_ram_gb)
+    elut_i = _load_pool("elut_i", paths["elut1"], max_rows=cap_limits["elut_i"])
+    elut_ii = _load_pool("elut_ii", paths["elut2"], max_rows=cap_limits["elut_ii"])
     bind_i = _load_pool("bind_i", paths["bind1"])
-    bind_ii = _load_pool(
-        "bind_ii",
-        paths["bind2"],
-        max_rows=90_000 if very_tight_ram else (250_000 if tight_ram else None),
-    )
-    tcell_i = _load_pool(
-        "tcell_i", paths["tc1"], max_rows=60_000 if very_tight_ram else None, curate_tc=True
-    )
-    tcell_ii = _load_pool(
-        "tcell_ii", paths["tc2"], max_rows=40_000 if very_tight_ram else None, curate_tc=True
-    )
-    bulk_rows = _load_pool(
-        "bulk",
-        paths["bulk"],
-        max_rows=25_000 if very_tight_ram else (60_000 if tight_ram else 120_000),
-    )
-    quant_apc_rows = _load_pool(
-        "quant_apc",
-        paths["quant_apc"],
-        max_rows=None
-        if high_ram
-        else (35_000 if very_tight_ram else (100_000 if tight_ram else 200_000)),
-    )
+    bind_ii = _load_pool("bind_ii", paths["bind2"], max_rows=cap_limits["bind_ii"])
+    tcell_i = _load_pool("tcell_i", paths["tc1"], max_rows=cap_limits["tcell_i"], curate_tc=True)
+    tcell_ii = _load_pool("tcell_ii", paths["tc2"], max_rows=cap_limits["tcell_ii"], curate_tc=True)
+    bulk_rows = _load_pool("bulk", paths["bulk"], max_rows=cap_limits["bulk"])
+    quant_apc_rows = _load_pool("quant_apc", paths["quant_apc"], max_rows=cap_limits["quant_apc"])
     mech_proc_rows = _load_pool("mech_proc", paths["mech_proc"])
     apc_contrast_pool = ConcatPoolView([quant_apc_rows, mech_proc_rows])
     q1_proc_train, q1_proc_val = ArrowObservationPool.from_parquet_train_val(
@@ -2136,8 +2170,30 @@ def run_presto_v6(
             by_k.setdefault(key_fn(r), []).append(r)
         return [v for v in by_k.values() if v]
 
+    cyclic_decks: CyclicDeckRegistry | None = (
+        CyclicDeckRegistry(seed=int(seed) + 7919) if bool(cyclic_epoch_sampling) else None
+    )
+    aux_scale = compute_aux_batch_scale(int(batch_size), bool(scale_aux_with_batch_size))
+
+    def _draw_seq(
+        seq: Sequence[Any],
+        n_req: int,
+        sample_rng: random.Random = rng,
+        *,
+        name: str = "",
+    ) -> list[Any]:
+        if not seq or n_req <= 0:
+            return []
+        if cyclic_decks is not None:
+            return cyclic_decks.draw(seq, n_req, name=name)
+        return sample_rng.sample(seq, min(n_req, len(seq)))
+
     def _sample_stratified(
-        buckets: Sequence[Sequence[Observation]], n_req: int, sample_rng: random.Random = rng
+        buckets: Sequence[Sequence[Observation]],
+        n_req: int,
+        sample_rng: random.Random = rng,
+        *,
+        name: str = "",
     ) -> list[Observation]:
         if not buckets or n_req <= 0:
             return []
@@ -2149,7 +2205,8 @@ def run_presto_v6(
             b = buckets[bi]
             take = min(base, len(b), n_req - len(out))
             if take > 0:
-                out.extend(sample_rng.sample(b, take))
+                b_tag = f"{name}[{bi}]" if name else ""
+                out.extend(_draw_seq(b, take, sample_rng, name=b_tag))
             if len(out) >= n_req:
                 break
         if len(out) < n_req:
@@ -2158,11 +2215,19 @@ def run_presto_v6(
                 need = n_req - len(out)
                 if need <= 0:
                     break
-                out.append(b[sample_rng.randrange(len(b))])
+                if cyclic_decks is not None:
+                    b_tag = f"{name}[{bi}]" if name else ""
+                    out.extend(cyclic_decks.draw(b, 1, name=b_tag))
+                else:
+                    out.append(b[sample_rng.randrange(len(b))])
         return out[:n_req]
 
     def _sample_sqrt_stratified(
-        buckets: Sequence[Sequence[Observation]], n_req: int, sample_rng: random.Random = rng
+        buckets: Sequence[Sequence[Observation]],
+        n_req: int,
+        sample_rng: random.Random = rng,
+        *,
+        name: str = "",
     ) -> list[Observation]:
         """Temperature-smoothed (sqrt-count) sampling (prevents 1-row bucket takeover)."""
         if not buckets or n_req <= 0:
@@ -2175,7 +2240,10 @@ def run_presto_v6(
         out: list[Observation] = []
         for bi, k in counts.items():
             b = buckets[bi]
-            if k <= len(b):
+            if cyclic_decks is not None:
+                b_tag = f"{name}[{bi}]" if name else ""
+                out.extend(cyclic_decks.draw(b, k, name=b_tag))
+            elif k <= len(b):
                 out.extend(sample_rng.sample(b, k))
             else:
                 out.extend(sample_rng.choices(b, k=k))
@@ -2344,7 +2412,11 @@ def run_presto_v6(
             )
             wp_tr, w11_phys_val = _split_obs_parquet(
                 "w11_phys",
-                max_tr=30_000 if very_tight_ram else (60_000 if tight_ram else 120_000),
+                max_tr=(
+                    None
+                    if is_uncapped
+                    else (30_000 if very_tight_ram else (60_000 if tight_ram else 120_000))
+                ),
                 max_val=8_000 if very_tight_ram else 48_000,
             )
             w11_phys_buckets = wp_tr.group_views_by_key(
@@ -2521,15 +2593,31 @@ def run_presto_v6(
         strat_mode_norm = str(primary_stratify_mode or "exogenous").strip().lower()
         exo_only = strat_mode_norm == "exogenous"
         aff_qi_div, aff_li_div = build_binding_diversity_samplers(
-            bind_i, quant_endpoints=_aff_q_eps, power=p_pow, exogenous_only=exo_only
+            bind_i,
+            quant_endpoints=_aff_q_eps,
+            power=p_pow,
+            exogenous_only=exo_only,
+            cyclic=bool(cyclic_epoch_sampling),
+            seed=int(seed) + 101,
         )
         aff_qii_div, aff_lii_div = build_binding_diversity_samplers(
-            bind_ii, quant_endpoints=_aff_q_eps, power=p_pow, exogenous_only=exo_only
+            bind_ii,
+            quant_endpoints=_aff_q_eps,
+            power=p_pow,
+            exogenous_only=exo_only,
+            cyclic=bool(cyclic_epoch_sampling),
+            seed=int(seed) + 202,
         )
         elut_i_mono_div, elut_i_multi_div = build_elut_i_diversity_samplers(
-            elut_i, power=p_pow, exogenous_only=exo_only
+            elut_i,
+            power=p_pow,
+            exogenous_only=exo_only,
+            cyclic=bool(cyclic_epoch_sampling),
+            seed=int(seed) + 303,
         )
-        elut_ii_div = build_elut_ii_diversity_samplers(elut_ii, power=p_pow)
+        elut_ii_div = build_elut_ii_diversity_samplers(
+            elut_ii, power=p_pow, cyclic=bool(cyclic_epoch_sampling), seed=int(seed) + 404
+        )
         print(
             f"[v6] Built zero-RAM primary diversity samplers in {time.monotonic() - t_div:.1f}s "
             f"(mode={strat_mode_norm}, power={p_pow:.2f}, e1_mono={float(elut_i_mono_frac):.2f}): "
@@ -2543,7 +2631,12 @@ def run_presto_v6(
         t_div = time.monotonic()
         p_pow = float(primary_stratify_power)
         aff_qii_div, _ = build_binding_diversity_samplers(
-            bind_ii, quant_endpoints=_aff_q_eps, power=p_pow, exogenous_only=True
+            bind_ii,
+            quant_endpoints=_aff_q_eps,
+            power=p_pow,
+            exogenous_only=True,
+            cyclic=bool(cyclic_epoch_sampling),
+            seed=int(seed) + 202,
         )
         print(
             f"[v6] Built exogenous Class II IC50 allele-block sampler in "
@@ -3334,6 +3427,11 @@ def run_presto_v6(
                 mono_frac = 0.80 - 0.30 * prog_m  # 80% -> 50% mono-allelic over warmup
                 n_mono = min(len(elut_ii_mono), max(1, int(round(n_e2_req * mono_frac))))
                 n_rest = max(0, n_e2_req - n_mono)
+                _e2_draw_fn = (
+                    (lambda s, k: cyclic_decks.draw(s, k, name="elut_ii_curric"))
+                    if cyclic_decks is not None
+                    else None
+                )
                 e2_mono_part = (
                     sample_class2_curriculum(
                         elut_ii_mono_short,
@@ -3343,9 +3441,10 @@ def run_presto_v6(
                         step=elut_step,
                         warmup_steps=max(1, int(0.40 * elut_total)),
                         start_short_frac=0.65,
+                        draw_fn=_e2_draw_fn,
                     )
                     if (use_class2_short_curriculum and elut_ii_mono_short and elut_ii_mono_long)
-                    else rng.sample(elut_ii_mono, n_mono)
+                    else _draw_seq(elut_ii_mono, n_mono, rng, name="elut_ii_mono")
                 )
                 e2_rest_part = (
                     sample_class2_curriculum(
@@ -3356,6 +3455,7 @@ def run_presto_v6(
                         step=elut_step,
                         warmup_steps=max(1, int(0.40 * elut_total)),
                         start_short_frac=0.65,
+                        draw_fn=_e2_draw_fn,
                     )
                     if (
                         n_rest > 0
@@ -3363,10 +3463,15 @@ def run_presto_v6(
                         and elut_ii_short
                         and elut_ii_long
                     )
-                    else (rng.sample(elut_ii, n_rest) if n_rest > 0 else [])
+                    else (_draw_seq(elut_ii, n_rest, rng, name="elut_ii") if n_rest > 0 else [])
                 )
                 elut_ii_batch = e2_mono_part + e2_rest_part
             else:
+                _e2_draw_fn = (
+                    (lambda s, k: cyclic_decks.draw(s, k, name="elut_ii_curric"))
+                    if cyclic_decks is not None
+                    else None
+                )
                 elut_ii_batch = (
                     sample_class2_curriculum(
                         elut_ii_short,
@@ -3376,16 +3481,17 @@ def run_presto_v6(
                         step=elut_step,
                         warmup_steps=max(1, int(0.40 * elut_total)),
                         start_short_frac=0.65,
+                        draw_fn=_e2_draw_fn,
                     )
                     if (use_class2_short_curriculum and elut_ii_short and elut_ii_long)
-                    else rng.sample(elut_ii, n_e2_req)
+                    else _draw_seq(elut_ii, n_e2_req, rng, name="elut_ii")
                 )
             tc_i_src = tc_i_buckets if stg["enable_tcr"] else tc_i_pop_buckets
             tc_ii_src = tc_ii_buckets if stg["enable_tcr"] else tc_ii_pop_buckets
             bulk_batch = (
-                _sample_stratified(bulk_buckets, max(16, n_bulk))
+                _sample_stratified(bulk_buckets, max(16, n_bulk), name="bulk")
                 if (float(enzyme_contrast_weight) > 0.0 and bulk_buckets)
-                else rng.sample(bulk_rows, min(n_bulk, len(bulk_rows)))
+                else _draw_seq(bulk_rows, n_bulk, rng, name="bulk")
             )
             if elut_i_mono_div is not None and elut_i_multi_div is not None:
                 n_e1_req = min(n_elut_i, len(elut_i))
@@ -3400,19 +3506,19 @@ def run_presto_v6(
                 else:
                     elut_i_batch = elut_i_multi_div.sample(rng, n_e1_req)
             else:
-                elut_i_batch = rng.sample(elut_i, min(n_elut_i, len(elut_i)))
+                elut_i_batch = _draw_seq(elut_i, n_elut_i, rng, name="elut_i")
             raw_batch = (
                 elut_i_batch
                 + elut_ii_batch
                 + (
                     aff_qi_div.sample(rng, min(n_aff_qi, len(aff_qi_div)))
                     if aff_qi_div is not None and len(aff_qi_div) > 0
-                    else rng.sample(aff_quant_i, min(n_aff_qi, len(aff_quant_i)))
+                    else _draw_seq(aff_quant_i, n_aff_qi, rng, name="aff_quant_i")
                 )
                 + (
                     aff_li_div.sample(rng, min(n_aff_li, len(aff_li_div)))
                     if aff_li_div is not None and len(aff_li_div) > 0
-                    else rng.sample(aff_qual_i, min(n_aff_li, len(aff_qual_i)))
+                    else _draw_seq(aff_qual_i, n_aff_li, rng, name="aff_qual_i")
                 )
                 + (
                     (
@@ -3425,53 +3531,57 @@ def run_presto_v6(
                         else aff_qii_div.sample(rng, min(n_aff_qii, len(aff_qii_div)))
                     )
                     if aff_qii_div is not None and len(aff_qii_div) > 0
-                    else rng.sample(aff_quant_ii, min(n_aff_qii, len(aff_quant_ii)))
+                    else _draw_seq(aff_quant_ii, n_aff_qii, rng, name="aff_quant_ii")
                 )
                 + (
                     aff_lii_div.sample(rng, min(n_aff_lii, len(aff_lii_div)))
                     if aff_lii_div is not None and len(aff_lii_div) > 0
-                    else rng.sample(aff_qual_ii, min(n_aff_lii, len(aff_qual_ii)))
+                    else _draw_seq(aff_qual_ii, n_aff_lii, rng, name="aff_qual_ii")
                 )
-                + _sample_sqrt_stratified(stab_buckets, n_stab)
-                + (_sample_stratified(tc_i_src, n_tc_i) if n_tc_i > 0 else [])
-                + (_sample_stratified(tc_ii_src, n_tc_ii) if n_tc_ii > 0 else [])
-                + (_sample_stratified(q1_buckets, n_proc) if n_proc > 0 else [])
+                + _sample_sqrt_stratified(stab_buckets, n_stab, name="stab")
+                + (_sample_stratified(tc_i_src, n_tc_i, name="tcell_i") if n_tc_i > 0 else [])
+                + (_sample_stratified(tc_ii_src, n_tc_ii, name="tcell_ii") if n_tc_ii > 0 else [])
+                + (_sample_stratified(q1_buckets, n_proc, name="q1_proc") if n_proc > 0 else [])
                 + bulk_batch
             )
             if stg["enable_tcr"] and tc_paired_rows:
-                n_tp = max(1, int(tcr_paired_batch_size))
-                raw_batch.extend(rng.sample(tc_paired_rows, min(n_tp, len(tc_paired_rows))))
+                n_tp = max(1, int(round(int(tcr_paired_batch_size) * aux_scale)))
+                raw_batch.extend(_draw_seq(tc_paired_rows, n_tp, rng, name="tcr_paired"))
             if use_wave10_shards:
                 if w10_yeast_buckets:
-                    n_yeast = 48 if protected_core_famo else (80 if is_v8 else 48)
-                    raw_batch.extend(_sample_stratified(w10_yeast_buckets, n_yeast))
+                    n_yeast_base = 48 if protected_core_famo else (80 if is_v8 else 48)
+                    n_yeast = max(1, int(round(n_yeast_base * aux_scale)))
+                    raw_batch.extend(_sample_stratified(w10_yeast_buckets, n_yeast, name="yeast"))
                 if w10_ms1_pos and w10_ms1_neg:
-                    raw_batch.extend(rng.sample(w10_ms1_pos, min(16, len(w10_ms1_pos))))
-                    raw_batch.extend(rng.sample(w10_ms1_neg, min(16, len(w10_ms1_neg))))
+                    n_ms1 = max(1, int(round(16 * aux_scale)))
+                    raw_batch.extend(_draw_seq(w10_ms1_pos, n_ms1, rng, name="w10_ms1_pos"))
+                    raw_batch.extend(_draw_seq(w10_ms1_neg, n_ms1, rng, name="w10_ms1_neg"))
                 if w10_nk_buckets and stg["enable_tcell"]:
-                    raw_batch.extend(
-                        _sample_stratified(w10_nk_buckets, 24 if protected_core_famo else 32)
-                    )
+                    n_nk = max(1, int(round((24 if protected_core_famo else 32) * aux_scale)))
+                    raw_batch.extend(_sample_stratified(w10_nk_buckets, n_nk, name="w10_nk"))
                 if w10_qabund_buckets:
+                    n_qa = max(1, int(round((16 if protected_core_famo else 24) * aux_scale)))
                     raw_batch.extend(
-                        _sample_stratified(w10_qabund_buckets, 16 if protected_core_famo else 24)
+                        _sample_stratified(w10_qabund_buckets, n_qa, name="w10_qabund")
                     )
             if use_wave11_shards and stg["enable_wave11_intensity"] and w11_run_buckets:
-                raw_batch.extend(_sample_wave11_runs(n_runs=2, max_per_run=16))
+                n_w11_runs = max(2, int(round(2 * aux_scale)))
+                raw_batch.extend(_sample_wave11_runs(n_runs=n_w11_runs, max_per_run=16))
             if use_wave11_shards and w11_phys_buckets:
                 if balanced_wave11_phys:
-                    # Guaranteed 32 RT + 32 IM rows every step (prevents IM gradient starvation!)
-                    for pb in rng.sample(w11_rt_buckets, min(2, len(w11_rt_buckets))):
-                        raw_batch.extend(rng.sample(pb, min(16, len(pb))))
-                    for pb in rng.sample(w11_im_buckets, min(2, len(w11_im_buckets))):
-                        raw_batch.extend(rng.sample(pb, min(16, len(pb))))
+                    # Guaranteed 32*aux_scale RT + 32*aux_scale IM rows every step
+                    n_phys_b = max(2, int(round(2 * aux_scale)))
+                    for pb in rng.sample(w11_rt_buckets, min(n_phys_b, len(w11_rt_buckets))):
+                        raw_batch.extend(_draw_seq(pb, 16, rng, name="w11_rt"))
+                    for pb in rng.sample(w11_im_buckets, min(n_phys_b, len(w11_im_buckets))):
+                        raw_batch.extend(_draw_seq(pb, 16, rng, name="w11_im"))
                 else:
                     for pb in rng.sample(w11_phys_buckets, min(2, len(w11_phys_buckets))):
-                        raw_batch.extend(rng.sample(pb, min(12, len(pb))))
+                        raw_batch.extend(_draw_seq(pb, 12, rng, name="w11_phys"))
             if crystal_rows:
-                raw_batch.extend(rng.sample(crystal_rows, min(16, len(crystal_rows))))
+                raw_batch.extend(_draw_seq(crystal_rows, 16, rng, name="crystal_reg"))
             # Smart cross-allele MS binding InfoNCE groups (pure Q0 pocket specificity)
-            as_anchors = 24 if batch_size >= 512 else 16
+            as_anchors = max(16, int(round(24 * aux_scale))) if batch_size >= 512 else 16
             as_negs = 20 if batch_size >= 512 else 16
             as_groups = allele_swap_pool.sample_groups(
                 raw_batch, rng, anchors_per_class=as_anchors, negatives_per_anchor=as_negs
@@ -3491,8 +3601,9 @@ def run_presto_v6(
                 hard_groups = otf.sample_hard_candidates(
                     matched_parents, rng, step=elut_step, total_steps=elut_total
                 )
+            n_apc_eff = max(1, int(round(int(apc_batch_size) * aux_scale)))
             apc_batch = (
-                _sample_stratified(apc_buckets, max(1, int(apc_batch_size))) if apc_buckets else []
+                _sample_stratified(apc_buckets, n_apc_eff, name="quant_apc") if apc_buckets else []
             )
             focal_g = 0.0 if elut_step < int(0.30 * elut_total) else 1.5
 
@@ -3501,13 +3612,15 @@ def run_presto_v6(
             if (mhc_catalog and float(stg["mhc_pretrain_weight"]) > 0.0)
             else []
         )
+        n_diadda_eff = max(1, int(round(64 * aux_scale)))
         dia_dda_batch = (
-            rng.sample(w11_diadda_train, min(64, len(w11_diadda_train)))
+            _draw_seq(w11_diadda_train, n_diadda_eff, rng, name="w11_diadda")
             if (use_wave11_shards and w11_diadda_train and float(stg["dia_dda_weight"]) > 0.0)
             else []
         )
+        n_nested_eff = max(1, int(round(int(nested_batch_pairs) * aux_scale)))
         nested_batch: list[tuple[Observation, Observation]] = (
-            nested_sampler.sample(rng, int(nested_batch_pairs))
+            nested_sampler.sample(rng, n_nested_eff)
             if (nested_sampler is not None and len(nested_sampler) > 0 and stg["enable_elution"])
             else []
         )
@@ -3517,7 +3630,7 @@ def run_presto_v6(
                 qad_batch.extend(
                     qad_sampler_i.sample(
                         rng,
-                        int(quant_allele_diff_pairs_i),
+                        max(1, int(round(int(quant_allele_diff_pairs_i) * aux_scale))),
                         hard_close_fraction=float(quant_allele_diff_hard_frac),
                     )
                 )
@@ -3525,7 +3638,7 @@ def run_presto_v6(
                 qad_batch.extend(
                     qad_sampler_ii.sample(
                         rng,
-                        int(quant_allele_diff_pairs_ii),
+                        max(1, int(round(int(quant_allele_diff_pairs_ii) * aux_scale))),
                         hard_close_fraction=float(quant_allele_diff_hard_frac),
                     )
                 )
@@ -4111,6 +4224,10 @@ def run_presto_v6(
         "seed": seed,
         "micro_cap": micro_cap,
         "auto_resumed_from_step": start_step if did_auto_resume else 0,
+        "cyclic_epoch_sampling": bool(cyclic_epoch_sampling),
+        "scale_aux_with_batch_size": bool(scale_aux_with_batch_size),
+        "aux_batch_scale": round(aux_scale, 3),
+        "cyclic_deck_coverage": cyclic_decks.summary() if cyclic_decks is not None else None,
         "elapsed_sec": round(time.monotonic() - t_train, 1),
         "final_val": val_hist[-1] if val_hist else None,
         "val_history": val_hist,
@@ -4248,6 +4365,8 @@ def main(
     primary_stratify_mode: str = "exogenous",
     primary_stratify_power: float = 0.70,
     elut_i_mono_frac: float = 0.35,
+    cyclic_epoch_sampling: bool = False,
+    scale_aux_with_batch_size: bool = False,
     optimizer_type: str = "adamw",
     adam_beta2: float = 0.999,
     bilinear_lr_mult: float = -1.0,
@@ -4386,6 +4505,8 @@ def main(
         primary_stratify_mode=primary_stratify_mode,
         primary_stratify_power=primary_stratify_power,
         elut_i_mono_frac=elut_i_mono_frac,
+        cyclic_epoch_sampling=cyclic_epoch_sampling,
+        scale_aux_with_batch_size=scale_aux_with_batch_size,
         optimizer_type=optimizer_type,
         adam_beta2=adam_beta2,
         bilinear_lr_mult=bilinear_lr_mult if bilinear_lr_mult > 0.0 else None,

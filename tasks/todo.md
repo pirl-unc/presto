@@ -1,3 +1,14 @@
+# 2026-12-25 Wave F: `v14` 4-Winner Hero Synthesis, Uncapped Cyclic Full-Data Engine & `L_15M` Scaling (`F1`–`F4`)
+
+Spec: [2026-12-25_wave-f-v14-hero-full-data-and-scale.md](../experiments/agents/claude/plans/2026-12-25_wave-f-v14-hero-full-data-and-scale.md)
+
+- [x] **Step 1 — Data-Coverage Audit & Upfront Spec:** Audited exact row & unique-peptide counts across all `10.64M` Hitlist `v14` rows (`hitlist 2.205.0`), quantifying `3.07M` dropped rows under legacy `v8_max_1200k` caps and exact per-pool epoch coverage at `4k × 512` vs `6k × 1024` cyclic; wrote Wave F spec.
+- [x] **Step 2 — Full-Data Engine Upgrades (`data/arrow_pool.py`, `training/class2_core_bootstrap.py`, `scripts/runplz_presto_v6.py`):** Added `CyclicDeckRegistry` + `SqrtStratifiedSampler(..., cyclic=True)`, `--pool-cap-mode uncapped`, `--cyclic-epoch-sampling`, `--scale-aux-with-batch-size`, and raised Modal `timeout=86400` / `min_memory=24`.
+- [x] **Step 3 — Unit Tests, Lint & Type Check (`tests/test_wave_f_uncapped_cyclic_sampling.py`):** Verified `100%` unique coverage before repeat, wrap-around reshuffle, cyclic `SqrtStratifiedSampler`, `sample_class2_curriculum`, `resolve_pool_cap_limits("uncapped")`, and `compute_aux_batch_scale` (`13/13` pytest, `ruff`, `ty --error-on-warning` clean).
+- [ ] **Step 4 — Commit, Register & Launch `F1`–`F4` on Modal `H100!`:** Commit cleanly, launch `F1`–`F4` detached, verify live `uncapped` row counts + `cyclic` decks + `bs=1024` + `L_15M` params + `wait=0ms`, freeze `reproduce/launch.json`, and schedule monitor cron.
+
+---
+
 # 2026-12-25 `v14` Unified Corpus (Hitlist `2.205` + Builder Recoveries + Expanded Stability Val) & Wave E (`D2`/`D3`/`D5` Trait Decomposition & Synthesis)
 
 Spec: [2026-12-25_v14-corpus-and-wave-e-d2-d3-d5.md](../experiments/agents/claude/plans/2026-12-25_v14-corpus-and-wave-e-d2-d3-d5.md)

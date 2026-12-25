@@ -28,7 +28,7 @@ import queue
 import random
 import threading
 import time
-from typing import Any, overload
+from typing import Any, TypeVar, overload
 
 import numpy as np
 
@@ -796,11 +796,90 @@ def _row_mhc_bucket_key(d: dict[str, Any]) -> tuple[str, Any]:
     )
 
 
+_T = TypeVar("_T")
+
+
+class CyclicDeckRegistry:
+    """Zero-bloat per-pool cyclic without-replacement epoch-deck sampler.
+
+    Maintains one shuffled ``np.int32`` index permutation + cursor per registered sequence
+    (``~4 bytes/row``), guaranteeing **100.0% unique row coverage before any repeat** while
+    reshuffling cleanly at every epoch wrap and tracking exact per-pool pass/coverage stats.
+    """
+
+    def __init__(self, *, seed: int = 42) -> None:
+        self._np_rng = np.random.default_rng(int(seed))
+        self._decks: dict[int, tuple[Sequence[Any], np.ndarray, int, int, str]] = {}
+
+    def draw(
+        self,
+        seq: Sequence[_T],
+        k: int,
+        *,
+        name: str = "",
+    ) -> list[_T]:
+        n = len(seq)
+        k_req = int(k)
+        if n == 0 or k_req <= 0:
+            return []
+        key = id(seq)
+        entry = self._decks.get(key)
+        if entry is None or entry[0] is not seq or len(entry[1]) != n:
+            perm = np.arange(n, dtype=np.int32)
+            self._np_rng.shuffle(perm)
+            pos = 0
+            total_draws = 0
+            tag = name or f"pool_{len(self._decks)}"
+        else:
+            _, perm, pos, total_draws, tag = entry
+            if name and tag.startswith("pool_"):
+                tag = name
+
+        out: list[_T] = []
+        rem = k_req
+        while rem > 0:
+            avail = n - pos
+            if avail <= 0:
+                self._np_rng.shuffle(perm)
+                pos = 0
+                avail = n
+            take = min(rem, avail)
+            idxs = perm[pos : pos + take]
+            for idx in idxs:
+                out.append(seq[int(idx)])
+            pos += take
+            rem -= take
+            total_draws += take
+        self._decks[key] = (seq, perm, pos, total_draws, tag)
+        return out
+
+    def summary(self) -> dict[str, dict[str, float | int]]:
+        """Return per-pool draw counts, completed epochs, and exact unique coverage %."""
+        out: dict[str, dict[str, float | int]] = {}
+        seen_tags: dict[str, int] = {}
+        for _, (seq, _, _, draws, tag) in self._decks.items():
+            n = len(seq)
+            if n <= 0:
+                continue
+            cnt = seen_tags.get(tag, 0)
+            seen_tags[tag] = cnt + 1
+            out_key = tag if cnt == 0 else f"{tag}#{cnt}"
+            out[out_key] = {
+                "pool_rows": n,
+                "total_draws": draws,
+                "epochs": round(float(draws) / float(n), 3),
+                "unique_coverage_pct": round(min(100.0, 100.0 * float(draws) / float(n)), 2),
+            }
+        return out
+
+
 class SqrtStratifiedSampler:
     """Zero-RAM power-law (default sqrt, ``power=0.5``) stratified sampler over ``ArrowPoolView``s.
 
     Precomputes cumulative weights once at startup so every step samples ``n_req`` diverse rows in
-    ``O(n_req log B)`` without duplicating any ``Observation`` objects.
+    ``O(n_req log B)`` without duplicating any ``Observation`` objects. When ``cyclic=True``,
+    within-bucket draws use a per-bucket shuffled without-replacement epoch deck (100% unique
+    coverage per bucket pass) while preserving exact power-law bucket selection probabilities.
     """
 
     def __init__(
@@ -808,9 +887,15 @@ class SqrtStratifiedSampler:
         buckets: Sequence[Sequence[Observation]],
         *,
         power: float = 0.5,
+        cyclic: bool = False,
+        seed: int = 42,
     ) -> None:
         self._buckets: tuple[Sequence[Observation], ...] = tuple(b for b in buckets if len(b) > 0)
         self._power = float(power)
+        self._cyclic = bool(cyclic)
+        self._decks: CyclicDeckRegistry | None = (
+            CyclicDeckRegistry(seed=seed) if self._cyclic else None
+        )
         self._total_rows = sum(len(b) for b in self._buckets)
         weights = [float(len(b)) ** self._power for b in self._buckets]
         self._cum_weights: list[float] = list(accumulate(weights))
@@ -823,6 +908,14 @@ class SqrtStratifiedSampler:
     def num_buckets(self) -> int:
         return len(self._buckets)
 
+    def _draw_from_bucket(self, bi: int, k: int, rng: random.Random) -> list[Observation]:
+        b = self._buckets[bi]
+        if self._decks is not None:
+            return self._decks.draw(b, k, name=f"b_{bi}")
+        if k <= len(b):
+            return rng.sample(b, k)
+        return rng.choices(b, k=k)
+
     def sample(self, rng: random.Random, n_req: int) -> list[Observation]:
         if not self._buckets or n_req <= 0:
             return []
@@ -832,11 +925,7 @@ class SqrtStratifiedSampler:
             counts[bi] = counts.get(bi, 0) + 1
         out: list[Observation] = []
         for bi, k in counts.items():
-            b = self._buckets[bi]
-            if k <= len(b):
-                out.extend(rng.sample(b, k))
-            else:
-                out.extend(rng.choices(b, k=k))
+            out.extend(self._draw_from_bucket(bi, k, rng))
         return out
 
     def sample_blocks(
@@ -865,11 +954,7 @@ class SqrtStratifiedSampler:
             rem -= take
         out: list[Observation] = []
         for bi, k in counts.items():
-            b = self._buckets[bi]
-            if k <= len(b):
-                out.extend(rng.sample(b, k))
-            else:
-                out.extend(rng.choices(b, k=k))
+            out.extend(self._draw_from_bucket(bi, k, rng))
         return out
 
 
@@ -879,6 +964,8 @@ def build_binding_diversity_samplers(
     quant_endpoints: frozenset[str],
     power: float = 0.5,
     exogenous_only: bool = True,
+    cyclic: bool = False,
+    seed: int = 42,
 ) -> tuple[SqrtStratifiedSampler, SqrtStratifiedSampler]:
     """Single-pass zero-RAM diversity samplers for ``aff_quant`` and ``aff_qual``.
 
@@ -929,8 +1016,8 @@ def build_binding_diversity_samplers(
         ArrowPoolView(bind_pool, np.asarray(v, dtype=np.int32)) for v in qual_by_k.values()
     ]
     return (
-        SqrtStratifiedSampler(quant_views, power=power),
-        SqrtStratifiedSampler(qual_views, power=power),
+        SqrtStratifiedSampler(quant_views, power=power, cyclic=cyclic, seed=seed),
+        SqrtStratifiedSampler(qual_views, power=power, cyclic=cyclic, seed=seed + 1),
     )
 
 
@@ -939,6 +1026,8 @@ def build_elut_i_diversity_samplers(
     *,
     power: float = 0.5,
     exogenous_only: bool = True,
+    cyclic: bool = False,
+    seed: int = 42,
 ) -> tuple[SqrtStratifiedSampler, SqrtStratifiedSampler]:
     """Single-pass zero-RAM ``(mono, multi)`` diversity samplers for Class I elution.
 
@@ -975,8 +1064,8 @@ def build_elut_i_diversity_samplers(
         ArrowPoolView(elut_i_pool, np.asarray(v, dtype=np.int32)) for v in multi_by_k.values()
     ]
     return (
-        SqrtStratifiedSampler(mono_views, power=power),
-        SqrtStratifiedSampler(multi_views, power=power),
+        SqrtStratifiedSampler(mono_views, power=power, cyclic=cyclic, seed=seed),
+        SqrtStratifiedSampler(multi_views, power=power, cyclic=cyclic, seed=seed + 1),
     )
 
 
@@ -984,6 +1073,8 @@ def build_elut_ii_diversity_samplers(
     elut_ii_pool: ArrowObservationPool,
     *,
     power: float = 0.5,
+    cyclic: bool = False,
+    seed: int = 42,
 ) -> dict[str, SqrtStratifiedSampler]:
     """Single-pass zero-RAM diversity samplers for Class II elution preserving length/mono views.
 
@@ -1031,8 +1122,10 @@ def build_elut_ii_diversity_samplers(
         name: SqrtStratifiedSampler(
             [ArrowPoolView(elut_ii_pool, np.asarray(v, dtype=np.int32)) for v in m.values()],
             power=power,
+            cyclic=cyclic,
+            seed=seed + i,
         )
-        for name, m in maps.items()
+        for i, (name, m) in enumerate(maps.items())
     }
 
 
