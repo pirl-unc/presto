@@ -387,3 +387,113 @@ def test_cadenced_hard_decoy_cache_and_uniform_fallback(tmp_path: Path) -> None:
     c1_drawn = [o for o in cached if o.mhc[0].mhc_class == "I"]
     assert all(o.peptide in mined_peps for o in c1_drawn)
     assert all(o.value == 0.0 and o.peptide != "GILGFVFTL" for o in cached)
+
+
+def test_shared_bank_hard_mining_exact_logmeanexp_and_cache_handoff(tmp_path: Path) -> None:
+    """Shared-bank mining scores unique single alleles once, matches exact logmeanexp, & caches."""
+    import math
+
+    import torch
+
+    from presto.models.presto_v8 import PrestoV8, PrestoV8Config
+
+    torch.manual_seed(11)
+    prot_pq = _make_proteome_parquet(tmp_path / "prot_shared.parquet")
+    # 12 polyallelic Class I positives sharing 2 alleles + 4 monoallelic Class II positives
+    pos_c1 = [_make_pos_obs(f"c1_{i}", "GILGFVFTL", "I") for i in range(12)]
+    pos_c2 = [_make_pos_obs(f"c2_{i}", "PKYVKQNTLKLAT", "II") for i in range(4)]
+    all_pos = [*pos_c1, *pos_c2]
+
+    cfg = PrestoV8Config(
+        d_model=32,
+        n_layers=1,
+        n_heads=2,
+        d_ff=64,
+        dropout=0.0,
+        q0_arch="sliding_softpocket",
+        groove_grid_mode="binding_groove",
+        unified_register_priors=True,
+    )
+    model = PrestoV8(cfg)
+    model.eval()
+
+    sampler = OnTheFlyElutionDecoySampler(
+        proteome_parquet=prot_pq,
+        k_uniform=0,
+        k_same_protein=0,
+        k_hard=2,
+        hard_pool_size=16,
+    )
+    selected, stats = sampler.select_hard_decoys_shared_bank(
+        model,
+        all_pos,
+        random.Random(31),
+        shared_bank_size=16,
+        chunk_size=64,
+        k_hard_override=2,
+    )
+    assert len(selected) == 32  # 16 positives * 2 hard decoys each
+    assert all(o.value == 0.0 for o in selected)
+    # 2 Class I alleles * 24 bank peps + 1 Class II allele * 16 = 64 probes (vs 448 legacy!)
+    assert stats["hnm_probe_pairs"] <= 96.0
+
+    # Verify exact logmeanexp parity on a polyallelic Class I decoy vs direct forward_batch
+    poly_decoy = next(o for o in selected if len(o.mhc) == 2)
+    single_a = Observation(
+        observation_id="sa",
+        endpoint="elution_observation",
+        source="test",
+        peptide=poly_decoy.peptide,
+        mhc=(poly_decoy.mhc[0],),
+        value=0.0,
+        unit="binary",
+        qualifier="=",
+        split="train",
+        context=Context(
+            delivery="endogenous",
+            source_n=poly_decoy.context.source_n,
+            source_c=poly_decoy.context.source_c,
+            n_terminus=poly_decoy.context.n_terminus,
+            c_terminus=poly_decoy.context.c_terminus,
+        ),
+    )
+    single_b = Observation(
+        observation_id="sb",
+        endpoint="elution_observation",
+        source="test",
+        peptide=poly_decoy.peptide,
+        mhc=(poly_decoy.mhc[1],),
+        value=0.0,
+        unit="binary",
+        qualifier="=",
+        split="train",
+        context=single_a.context,
+    )
+    poly_clean = Observation(
+        observation_id="sp",
+        endpoint="elution_observation",
+        source="test",
+        peptide=poly_decoy.peptide,
+        mhc=poly_decoy.mhc,
+        value=0.0,
+        unit="binary",
+        qualifier="=",
+        split="train",
+        context=single_a.context,
+    )
+    with torch.inference_mode():
+        out = model.forward_batch(
+            [single_a, single_b, poly_clean], compute_receptors=False, surface_only=True
+        )
+        sa_s, sb_s, sp_s = [float(x) for x in out["row_log_n_surface"].tolist()]
+    mx = max(sa_s, sb_s)
+    lme = mx + math.log(math.exp(sa_s - mx) + math.exp(sb_s - mx)) - math.log(2.0)
+    assert abs(lme - sp_s) < 1e-4
+
+    # Verify seamless handoff to rolling cache on the next (non-mining) step -> 100% cache hit!
+    cached, cstats = sampler.sample_cached_hard_decoys(
+        all_pos, random.Random(32), k_hard_override=2
+    )
+    assert len(cached) == 32
+    assert cstats["hnm_cached_count"] == 32.0
+    assert cstats["hnm_fallback_count"] == 0.0
