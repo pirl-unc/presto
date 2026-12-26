@@ -26,7 +26,7 @@ import json
 import os
 from pathlib import Path
 import sys
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -43,6 +43,9 @@ from presto.data.build_wave10_holistic_hitlist import _resolve_mhc_cached  # noq
 from presto.data.modular import Context, MHCInput, Observation  # noqa: E402
 from presto.data.modular_quantitative import QuantitativeDomain  # noqa: E402
 from presto.data.modular_sources import write_observations_parquet  # noqa: E402
+from presto.data.quantitative_processing_ingestion import (  # noqa: E402
+    _CELL_LINE_ALLELE_FALLBACKS,
+)
 from presto.models.ms_assay import validate_ms_assay_context  # noqa: E402
 
 _AA20 = frozenset("ACDEFGHIKLMNPQRSTVWY")
@@ -173,15 +176,24 @@ def _map_alkylation_str(alk: str) -> str:
     return "unknown"
 
 
-def _load_v12_sample_metadata() -> tuple[
+def _load_v12_sample_metadata(
+    corpus_dir: Path | None = None,
+) -> tuple[
     dict[str, tuple[str, str, str, str]],
     dict[int, str],
     dict[int, str],
     dict[int, str],
 ]:
-    """Load exact 1:1 ``sample_id -> (frag, alk, eng, allele_set)`` + PMID fallback from v12."""
-    samp_path = Path(os.path.expanduser("~/.hitlist/training_corpus/v12/samples.parquet"))
-    if not samp_path.is_file():
+    """Load exact 1:1 ``sample_id -> (frag, alk, eng, allele_set)`` + PMID fallback."""
+    candidates: list[Path] = []
+    if corpus_dir is not None:
+        candidates.append(corpus_dir / "samples.parquet")
+    for ver in ("v13", "v12"):
+        candidates.append(
+            Path(os.path.expanduser(f"~/.hitlist/training_corpus/{ver}/samples.parquet"))
+        )
+    samp_path = next((p for p in candidates if p.is_file()), None)
+    if samp_path is None:
         return {}, {}, {}, {}
     s = pd.read_parquet(
         samp_path,
@@ -210,7 +222,7 @@ def _load_v12_sample_metadata() -> tuple[
     pmid_eng: dict[int, str] = {}
     for pmid_val, grp in s.groupby("pmid"):
         try:
-            pid = int(pmid_val)
+            pid = int(cast(Any, pmid_val))
         except (TypeError, ValueError):
             continue
         frags = [
@@ -280,6 +292,39 @@ def _to_log10_intensity(val: float, scale: str) -> float | None:
     return float(np.log10(val))
 
 
+def _parse_precursor_charge(val: Any) -> int | None:
+    if val is None:
+        return None
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite(fv):
+        return None
+    iv = int(round(fv))
+    return iv if 1 <= iv <= 6 else None
+
+
+def _sample_whole_runs(
+    sub_df: pd.DataFrame, max_rows: int, rng: np.random.Generator
+) -> pd.DataFrame:
+    if len(sub_df) <= max_rows:
+        return sub_df
+    rgs = list(sub_df["run_group_id"].unique())
+    rng.shuffle(rgs)
+    kept: list[pd.DataFrame] = []
+    tot = 0
+    for rg in rgs:
+        sr = sub_df[sub_df["run_group_id"] == rg]
+        if tot + len(sr) > max_rows and tot > 0:
+            if tot < max_rows // 2:
+                kept.append(sr.sample(n=max_rows - tot, random_state=42))
+            break
+        kept.append(sr)
+        tot += len(sr)
+    return pd.concat(kept, ignore_index=True) if kept else sub_df.iloc[:0]
+
+
 def build_wave11(
     out_dir: Path,
     max_per_dataset: int = 120_000,
@@ -293,9 +338,10 @@ def build_wave11(
     if src_parquet is not None:
         src = src_parquet
     else:
+        v13_src = Path(os.path.expanduser("~/.hitlist/training_corpus/v13/quantitative_ms.parquet"))
         v12_src = Path(os.path.expanduser("~/.hitlist/training_corpus/v12/quantitative_ms.parquet"))
         legacy_src = Path(os.path.expanduser("~/.hitlist/quantitative_ms/quantitative_ms.parquet"))
-        src = v12_src if v12_src.is_file() else legacy_src
+        src = v13_src if v13_src.is_file() else (v12_src if v12_src.is_file() else legacy_src)
     if not src.is_file():
         raise FileNotFoundError(f"Missing hitlist quantitative_ms.parquet at {src}")
     is_protected, prot_meta = _load_protected_checker(embargo_dir, panels_dir, split_v2_dir)
@@ -311,6 +357,8 @@ def build_wave11(
         "ms_sample_id",
         "condition_id",
         "run_id",
+        "split_partition",
+        "precursor_charge",
         "mhc_class",
         "mhc_allele_set",
         "measured_pool",
@@ -348,7 +396,19 @@ def build_wave11(
         df["ms_sample_id"] = ""
     if "is_match_between_runs" not in df.columns:
         df["is_match_between_runs"] = False
-    sid_meta, pmid_frag, pmid_alk, pmid_eng = _load_v12_sample_metadata()
+    if "split_partition" not in df.columns:
+        df["split_partition"] = "train"
+    if "precursor_charge" not in df.columns:
+        df["precursor_charge"] = np.nan
+    sid_meta, pmid_frag, pmid_alk, pmid_eng = _load_v12_sample_metadata(src.parent)
+
+    # Strictly drop Hitlist test-partition rows from Wave 11 (zero test leakage!)
+    sp_norm = df["split_partition"].fillna("train").astype(str).str.strip().str.lower()
+    dropped_hitlist_test = int((sp_norm == "test").sum())
+    df = df[sp_norm != "test"].copy()
+    df["split_partition"] = (
+        df["split_partition"].fillna("train").astype(str).str.strip().str.lower()
+    )
 
     # Keep peptide/precursor/peptidoform rows (exclude protein_group bulk expression rows)
     df = df[df["quantification_level"] != "protein_group"].copy()
@@ -599,18 +659,25 @@ def build_wave11(
                 obs_dropped_holdout_sp += 1
                 continue
             al_s = str(getattr(row, "mhc_allele_set", "") or "").strip()
+            cell_nm = str(getattr(row, "cell_line_name", "") or "").strip()
+            if not al_s and cell_nm in _CELL_LINE_ALLELE_FALLBACKS:
+                al_s = ";".join(_CELL_LINE_ALLELE_FALLBACKS[cell_nm])
             mhc = _resolve_mhc_cached(al_s, mhc_cache)
             if mhc is None:
                 obs_dropped_unresolved_mhc += 1
                 continue
             pep = str(row.peptide)
-            split = _protein_split(f"w11:{pep.replace('I', 'L')}")
+            sp_part = str(getattr(row, "split_partition", "train") or "train").lower()
+            split = (
+                "validation" if sp_part == "val" else _protein_split(f"w11:{pep.replace('I', 'L')}")
+            )
             if split == "train" and is_protected(pep):
                 obs_dropped_protected += 1
                 continue
+            z_chg = _parse_precursor_charge(getattr(row, "precursor_charge", None))
             is_obs_r = bool(row.is_observed)
             if is_obs_r:
-                val = float(row.log10_intensity)
+                val = float(cast(Any, row.log10_intensity))
                 qual = "="
             else:
                 lod_raw = getattr(row, "lod_value", None)
@@ -655,6 +722,12 @@ def build_wave11(
                 normalization=f"within_run:{row.run_group_id}",
                 reference=str(ds),
             )
+            sp_clean = str(getattr(row, "mhc_species", "") or "").strip()
+            sp_map = (
+                {"apc": sp_clean, "mhc1": sp_clean, "mhc2": sp_clean}
+                if sp_clean and sp_clean.lower() not in ("nan", "none")
+                else {}
+            )
             obs_list.append(
                 Observation(
                     observation_id=f"w11:{ds}:{j}",
@@ -663,8 +736,9 @@ def build_wave11(
                     peptide=pep,
                     mhc=mhc,
                     context=Context(
+                        species=sp_map,
                         delivery="endogenous",
-                        cell_type=str(getattr(row, "cell_line_name", "") or "") or None,
+                        cell_type=cell_nm or None,
                         ms_assay=ms_ctx,
                     ),
                     split=split,
@@ -676,6 +750,8 @@ def build_wave11(
                         "dataset_id": str(ds),
                         "run_group_id": str(row.run_group_id),
                         "value_status": str(row.value_status),
+                        **({"precursor_charge": z_chg} if z_chg is not None else {}),
+                        **({"unseen_study_val": True} if sp_part == "val" else {}),
                     },
                 )
             )
@@ -690,26 +766,36 @@ def build_wave11(
     obs_write_stats = write_observations_parquet(obs_path, obs_list)
 
     # 4. Emit strictly MHC-free MS physics observations (LC retention time & TIMS 1/K0 IM)
+    #    - Respects Hitlist split_partition (val studies like Sarkizova stay 100% in VAL as
+    #      unseen-lab / unseen-run generalization benchmarks; zero train leak!)
+    #    - Preserves whole runs when capping and preserves precursor_charge for IM & RT!
     phys_list: list[Observation] = []
     rt_cnt = 0
+    rt_unseen_study_val_cnt = 0
     im_cnt = 0
+    im_with_charge_cnt = 0
     for ds, g in out_df.groupby("dataset_id", sort=True):
         obs_only = g[g["is_observed"]]
         if len(obs_only) == 0:
             continue
-        # LC retention time (capped at 3,000 rows/dataset preserving whole runs)
+        # LC retention time (up to 20,000 rows/dataset preserving whole runs!)
         rt_sub = obs_only[obs_only["retention_time_min"].notna()]
         if len(rt_sub) >= 20:
-            if len(rt_sub) > 3_000:
-                rt_sub = rt_sub.sample(n=3_000, random_state=42)
+            rt_sub = _sample_whole_runs(rt_sub, 20_000, rng)
             for j, row in enumerate(rt_sub.itertuples(index=False)):
-                rt_v = float(row.retention_time_min)
-                if not np.isfinite(rt_v):
+                rt_v = float(cast(Any, row.retention_time_min))
+                if not np.isfinite(rt_v) or rt_v <= 0.0:
                     continue
                 pep = str(row.peptide)
-                sp = _protein_split(f"w11_phys:{pep.replace('I', 'L')}")
+                sp_part = str(getattr(row, "split_partition", "train") or "train").lower()
+                sp = (
+                    "validation"
+                    if sp_part == "val"
+                    else _protein_split(f"w11_phys:{pep.replace('I', 'L')}")
+                )
                 if sp == "train" and is_protected(pep):
                     continue
+                z_chg = _parse_precursor_charge(getattr(row, "precursor_charge", None))
                 ms_ctx_p = {
                     k: v
                     for k, v in (
@@ -721,6 +807,15 @@ def build_wave11(
                     )
                     if v and v != "unknown"
                 }
+                prov_rt: dict[str, Any] = {
+                    "dataset_id": str(ds),
+                    "run_group_id": str(row.run_group_id),
+                }
+                if z_chg is not None:
+                    prov_rt["precursor_charge"] = z_chg
+                if sp_part == "val":
+                    prov_rt["unseen_study_val"] = True
+                    rt_unseen_study_val_cnt += 1
                 phys_list.append(
                     Observation(
                         observation_id=f"w11rt:{ds}:{j}",
@@ -740,23 +835,30 @@ def build_wave11(
                             normalization=f"within_run:{row.run_group_id}",
                             reference=str(ds),
                         ),
-                        provenance={"dataset_id": str(ds), "run_group_id": str(row.run_group_id)},
+                        provenance=prov_rt,
                     )
                 )
                 rt_cnt += 1
-        # Gas-phase TIMS ion mobility 1/K0 (capped at 6,000 rows/dataset)
+        # Gas-phase TIMS ion mobility 1/K0 (up to 30,000 rows/dataset preserving whole runs!)
         im_sub = obs_only[obs_only["ion_mobility_inv_k0"].notna()]
         if len(im_sub) >= 20:
-            if len(im_sub) > 6_000:
-                im_sub = im_sub.sample(n=6_000, random_state=42)
+            im_sub = _sample_whole_runs(im_sub, 30_000, rng)
             for j, row in enumerate(im_sub.itertuples(index=False)):
-                im_v = float(row.ion_mobility_inv_k0)
-                if not np.isfinite(im_v):
+                im_v = float(cast(Any, row.ion_mobility_inv_k0))
+                if not np.isfinite(im_v) or im_v <= 0.0:
                     continue
                 pep = str(row.peptide)
-                sp = _protein_split(f"w11_phys:{pep.replace('I', 'L')}")
+                sp_part = str(getattr(row, "split_partition", "train") or "train").lower()
+                sp = (
+                    "validation"
+                    if sp_part == "val"
+                    else _protein_split(f"w11_phys:{pep.replace('I', 'L')}")
+                )
                 if sp == "train" and is_protected(pep):
                     continue
+                z_chg = _parse_precursor_charge(getattr(row, "precursor_charge", None))
+                if z_chg is not None:
+                    im_with_charge_cnt += 1
                 ms_ctx_p = {
                     k: v
                     for k, v in (
@@ -768,6 +870,14 @@ def build_wave11(
                     )
                     if v and v != "unknown"
                 }
+                prov_im: dict[str, Any] = {
+                    "dataset_id": str(ds),
+                    "run_group_id": str(row.run_group_id),
+                }
+                if z_chg is not None:
+                    prov_im["precursor_charge"] = z_chg
+                if sp_part == "val":
+                    prov_im["unseen_study_val"] = True
                 phys_list.append(
                     Observation(
                         observation_id=f"w11im:{ds}:{j}",
@@ -787,7 +897,7 @@ def build_wave11(
                             normalization=f"within_run:{row.run_group_id}",
                             reference=str(ds),
                         ),
-                        provenance={"dataset_id": str(ds), "run_group_id": str(row.run_group_id)},
+                        provenance=prov_im,
                     )
                 )
                 im_cnt += 1
@@ -816,9 +926,12 @@ def build_wave11(
         "wave11_observations_dropped_unresolved_mhc": obs_dropped_unresolved_mhc,
         "wave11_observations_dropped_holdout_species": obs_dropped_holdout_sp,
         "wave11_observations_write_stats": obs_write_stats,
+        "wave11_dropped_hitlist_test_rows": dropped_hitlist_test,
         "wave11_ms_physics_total": len(phys_list),
         "wave11_ms_physics_rt_rows": rt_cnt,
+        "wave11_ms_physics_rt_unseen_study_val_rows": rt_unseen_study_val_cnt,
         "wave11_ms_physics_im_rows": im_cnt,
+        "wave11_ms_physics_im_with_charge_rows": im_with_charge_cnt,
         "wave11_ms_physics_write_stats": phys_write_stats,
         "paired_dia_vs_dda_rows": int(len(paired)),
         "paired_dia_vs_dda_train_rows": int((paired["split"] == "train").sum()),

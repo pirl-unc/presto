@@ -10,15 +10,15 @@ from pathlib import Path
 import torch
 
 from ..legacy.presto import LegacyPresto as Presto
-from ..models.pmhc import stable_noisy_or
-from ..models.affinity import (
+from ..models.pmhc import stable_noisy_or  # ty: ignore[import-not-found]
+from ..models.affinity import (  # ty: ignore[import-not-found]
     DEFAULT_BINDING_LOG10_SCALE,
     DEFAULT_BINDING_MIDPOINT_NM,
     DEFAULT_MAX_AFFINITY_NM,
     binding_prob_from_kd_log10,
 )
-from ..data.collate import DEFAULT_MAX_FLANK_LEN
-from ..data.allele_resolver import (
+from ..data.collate import DEFAULT_MAX_FLANK_LEN  # ty: ignore[import-not-found]
+from ..data.allele_resolver import (  # ty: ignore[import-not-found]
     class_ii_default_dra_allele,
     infer_species,
     infer_mhc_class_optional,
@@ -27,11 +27,19 @@ from ..data.allele_resolver import (
     normalize_mhc_class,
     normalize_species_label,
 )
-from ..data.tokenizer import Tokenizer
+from ..data.tokenizer import Tokenizer  # ty: ignore[import-not-found]
 from ..data.groove import prepare_mhc_input
-from ..data.mhc_index import build_mhc_sequence_lookup, load_mhc_index
-from ..data.mhc_sequence_resolver import lookup_exact_mhc_input, resolve_class_i_groove_halves
-from ..training.checkpointing import load_model_from_checkpoint
+from ..data.mhc_index import (  # ty: ignore[import-not-found]
+    build_mhc_sequence_lookup,
+    load_mhc_index,
+)
+from ..data.mhc_sequence_resolver import (  # ty: ignore[import-not-found]
+    lookup_exact_mhc_input,
+    resolve_class_i_groove_halves,
+)
+from ..training.checkpointing import (  # ty: ignore[import-not-found]
+    load_model_from_checkpoint,
+)
 
 
 @dataclass

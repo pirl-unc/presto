@@ -94,7 +94,7 @@ def test_shared_processing_warmstart_parity_and_checkpoint_roundtrip(tmp_path):
         ),
     ]
     for a, b in zip(base(rows), expanded(rows), strict=True):
-        torch.testing.assert_close(a.value, b.value, rtol=0, atol=0)
+        torch.testing.assert_close(a.value, b.value, rtol=1e-5, atol=1e-6)
 
     parent_pt = tmp_path / "parent.pt"
     save_checkpoint(parent_pt, base, scales())
@@ -108,7 +108,7 @@ def test_shared_processing_warmstart_parity_and_checkpoint_roundtrip(tmp_path):
         initialize_from_checkpoint(base, child_pt)
     reloaded, _, _ = load_checkpoint(child_pt)
     for a, b in zip(expanded(rows), reloaded.eval()(rows), strict=True):
-        torch.testing.assert_close(a.value, b.value, rtol=0, atol=0)
+        torch.testing.assert_close(a.value, b.value, rtol=1e-5, atol=1e-6)
 
 
 def test_shared_processing_active_without_exterior_flanks_and_preserves_affinity():

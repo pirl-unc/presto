@@ -57,6 +57,7 @@ from typing import Any, Callable
 
 import numpy as np
 
+from .assay_measurement import AssayMethod
 from .build_wave9_q1_and_species import (
     _load_protected_checker,
     _load_proteome_seqs,
@@ -65,11 +66,356 @@ from .build_wave9_q1_and_species import (
     _protein_split,
 )
 from .ectodomain import resolve_mhc, resolve_receptor
-from .modular import Context, MHCInput, Observation
+from .modular import Component, Context, ContextAssertion, MHCInput, Observation
 from .modular_quantitative import QuantitativeDomain
 from .modular_sources import write_observations_parquet
 
 _AA20_RE = re.compile(r"^[ACDEFGHIKLMNPQRSTVWY]+$")
+
+# Only guard perturbation modes that physically alter the MHC groove sequence when the
+# allele string lacks an explicit mutation/deletion descriptor (e.g. Mylu ΔMQQPW, #221).
+# Do NOT drop canonical WT allotype panels (`allotype_variant`), chaperone +/- arms
+# (`absent_vs_present`, e.g. ±HLA-DM), or valency contrasts (`other`).
+_SEQ_ALTERING_MHC_PERT_MODES: frozenset[str] = frozenset(
+    {
+        "loss_of_function",
+        "deletion",
+        "point_mutation",
+        "mutagenesis",
+        "truncation",
+        "insertion",
+    }
+)
+
+_MACHINERY_SKIP_TOKENS: frozenset[str] = frozenset({"", "mhc", "none", "nan"})
+
+
+def _clean_str_field(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, float) and math.isnan(val):
+        return ""
+    s = str(val).strip()
+    return "" if s.lower() in ("nan", "none", "null") else s
+
+
+def _parse_machinery_tokens(raw: Any) -> tuple[str, ...]:
+    s = _clean_str_field(raw)
+    if not s:
+        return ()
+    out: list[str] = []
+    for tok in re.split(r"[;,|]", s):
+        t = tok.strip()
+        if not t or t.lower() in _MACHINERY_SKIP_TOKENS:
+            continue
+        # Skip concrete MHC allele names (already carried directly as sequences in row.mhc)
+        if "*" in t:
+            continue
+        out.append(t)
+    return tuple(dict.fromkeys(out))
+
+
+def _infer_assay_method(
+    extraction: str,
+    prep: str,
+    raw_method: str,
+    *,
+    dataset_id: str = "",
+) -> AssayMethod | None:
+    ext = extraction.lower()
+    prp = prep.lower()
+    rm = raw_method.lower()
+    did = dataset_id.lower()
+
+    # Check cellular / yeast-display / pulsing protocols BEFORE "purified" in extraction_method
+    # (e.g. rappazzo_2020 labels extraction_method="purified_in_vitro" on yeast display rows).
+    if (
+        "yeast" in prp
+        or "display" in prp
+        or "flow_cytometry" in rm
+        or "puls" in prp
+        or "transfect" in prp
+        or "whole_cell" in ext
+        or "cell" in ext
+    ):
+        p_axis = "cellular"
+    elif "microsom" in ext or "lysate" in ext:
+        p_axis = "lysate"
+    elif (
+        "purified" in ext
+        or "soluble" in ext
+        or "soluble" in prp
+        or "in_vitro" in ext
+        or "recombinant" in prp
+    ):
+        p_axis = "purified"
+    elif "yeast" in did or "display" in did:
+        p_axis = "cellular"
+    else:
+        p_axis = "unknown"
+
+    if "compet" in rm or "peters_2003" in did or "deeptap" in did:
+        m_axis = "competitive"
+    elif "stabil" in rm or "stabil" in prp:
+        m_axis = "stabilization"
+    elif "refold" in rm or "refold" in prp:
+        m_axis = "refolding"
+    elif (
+        "digest" in prp
+        or "cleavage" in prp
+        or "soh2024" in did
+        or "proteas" in did
+        or "degradom" in did
+        or "merops" in did
+        or "yeast" in did
+        or "rpld" in did
+        or "erap" in did
+        or "nkg2" in did
+        or "kir" in did
+        or "tetramer" in prp
+        or "spr" in prp
+        or "flow_cytometry" in rm
+    ):
+        m_axis = "direct"
+    else:
+        m_axis = "unknown"
+
+    if "radio" in rm or "peters_2003" in did or "deeptap" in did:
+        d_axis = "radioactivity"
+    elif (
+        "fluor" in rm
+        or "yeast" in prp
+        or "yeast" in did
+        or "tetramer" in prp
+        or "tetramer" in rm
+        or "flow_cytometry" in rm
+        or "facs" in prp
+    ):
+        d_axis = "fluorescence"
+    elif "elisa" in rm:
+        d_axis = "elisa"
+    elif "lumin" in rm:
+        d_axis = "luminescence"
+    else:
+        d_axis = "unknown"
+
+    if p_axis == "unknown" and m_axis == "unknown" and d_axis == "unknown":
+        return None
+    return AssayMethod(
+        preparation=p_axis,
+        mechanism=m_axis,
+        detector=d_axis,
+        review_status="database_curated",
+    )
+
+
+def _build_qm_ms_assay(row: Any, *, dataset_id: str) -> dict[str, str]:
+    """Map Hitlist ``quantitative_ms`` / IP columns into canonical ``MS_ASSAY_VOCAB`` axes."""
+    acq = _clean_str_field(getattr(row, "acquisition_mode", None)).lower()
+    qm = _clean_str_field(getattr(row, "quantification_method", None)).lower()
+    inst = _clean_str_field(getattr(row, "instrument", None)).lower()
+    frag = _clean_str_field(getattr(row, "fragmentation", None)).lower()
+    prep = _clean_str_field(getattr(row, "prep_protocol", None)).lower()
+    im = _clean_str_field(getattr(row, "ion_mobility_mode", None)).lower()
+
+    out: dict[str, str] = {}
+
+    if "tomahaq" in acq or "tomahaq" in qm:
+        out["acquisition_scheme"] = "targeted_ms3"
+    elif "mrm" in acq or "prm" in acq or "surequant" in acq or "mrm" in qm:
+        out["acquisition_scheme"] = "targeted_ms2"
+    elif "dia" in acq:
+        out["acquisition_scheme"] = "dia_pasef" if "pasef" in acq else "dia"
+    elif "dda" in acq or "dda" in qm or dataset_id == "morales_2025_hlag_hcmv":
+        out["acquisition_scheme"] = "dda_pasef" if "pasef" in acq else "dda"
+
+    if "tmt" in qm or "itraq" in qm or "tomahaq" in qm:
+        out["labeling_chemistry"] = "tmt_itraq"
+    elif "silac" in qm or "dimethyl" in qm:
+        out["labeling_chemistry"] = "dimethyl_silac"
+    elif qm or dataset_id in ("bergseng_2015_dq", "wu_2019_lc_mrm"):
+        out["labeling_chemistry"] = "label_free"
+
+    if "qtrap" in inst or "triple_quad" in inst or "tsq" in inst:
+        out["analyzer_family"] = "triple_quad"
+    elif "timstof" in inst:
+        out["analyzer_family"] = "timstof"
+    elif "orbitrap" in inst or "q exactive" in inst or "exploris" in inst or "lumos" in inst:
+        out["analyzer_family"] = "orbitrap_high_res"
+    elif "tof" in inst:
+        out["analyzer_family"] = "qtof_medium_res"
+
+    if "ethcd" in frag or "etd" in frag:
+        out["fragmentation_mode"] = "ethcd_etd"
+    elif "hcd" in frag:
+        out["fragmentation_mode"] = "hcd"
+    elif "cid" in frag:
+        out["fragmentation_mode"] = "cid"
+
+    if "acid_elution" in prep or "ip_elution" in prep:
+        out["prep_protocol"] = "acid_elution_ip"
+    elif "mild_acid" in prep:
+        out["prep_protocol"] = "mild_acid_surface"
+    elif "soluble" in prep:
+        out["prep_protocol"] = "soluble_mhc"
+
+    if "pasef" in im or "tims" in im:
+        out["ion_mobility"] = "tims_pasef"
+    elif "faims" in im:
+        out["ion_mobility"] = "faims"
+    elif im == "none":
+        out["ion_mobility"] = "none"
+
+    return out
+
+
+def _build_bio_context_and_method(
+    row: Any,
+    *,
+    dataset_id: str,
+    enzyme: str | None = None,
+    source_n: str | None = None,
+    source_c: str | None = None,
+    n_terminus: bool | None = None,
+    c_terminus: bool | None = None,
+    delivery: str = "peptide",
+    coreceptor: str = "unknown",
+    cell_type: str | None = None,
+    ms_assay: dict[str, str] | None = None,
+    antigen_species_override: str | None = None,
+    mhc_species_fallback: str | None = None,
+    include_assay_method: bool = True,
+) -> tuple[Context, AssayMethod | None, dict[str, Any]]:
+    """Populate species, active/perturbed machinery, pathway gates, & assay covariates.
+
+    Crucial causal invariant for ``PhysiologicalContextEncoder``:
+      - ``active_machinery`` tokens are emitted as ``Component(state="intact")`` (exact
+        ``0.0`` contribution to ``z_ctx``).
+      - Cell-free ``absent_machinery`` tokens (e.g., ``ERAP1;TAP1;TAP2;B2M;proteasome`` on
+        test-tube digests or TAP assays) are recorded STRICTLY in ``processing_pathways``
+        (``absent``) and NEVER as ``Component(state="lost")``, avoiding training-vs-inference
+        ``z_ctx`` domain shift and preventing contamination of real cellular CRISPR KO vectors.
+      - ``Component(state="lost")`` is emitted ONLY when ``perturbation_mode`` explicitly
+        knocks out/removes a targeted component (e.g., ``absent_vs_present`` for ``±HLA-DM``).
+    """
+    proc_sp = _clean_str_field(getattr(row, "processing_species", None)) or _clean_str_field(
+        getattr(row, "organism_name", None)
+    )
+    raw_src_org = _clean_str_field(getattr(row, "source_organism", None))
+    src_org = antigen_species_override or raw_src_org
+    mhc_sp = _clean_str_field(getattr(row, "mhc_species", None)) or (mhc_species_fallback or "")
+    b2m_sp = _clean_str_field(getattr(row, "b2m_species", None))
+    eff_sp = _clean_str_field(getattr(row, "effector_species", None))
+
+    species_map: dict[str, str] = {}
+    if proc_sp:
+        species_map["apc"] = proc_sp
+    if src_org:
+        species_map["antigen"] = src_org
+    if mhc_sp:
+        species_map["mhc1"] = mhc_sp
+        species_map["mhc2"] = b2m_sp or mhc_sp
+    if eff_sp:
+        species_map["immune"] = eff_sp
+
+    active_toks = _parse_machinery_tokens(getattr(row, "active_machinery", None))
+    absent_toks = _parse_machinery_tokens(getattr(row, "absent_machinery", None))
+    pert_mode = _clean_str_field(getattr(row, "perturbation_mode", None)).lower()
+    pert_targets = {
+        t.lower() for t in _parse_machinery_tokens(getattr(row, "perturbation_target", None))
+    }
+
+    components: dict[str, Component] = {}
+    for tok in active_toks:
+        components[tok] = Component(state="intact")
+    if pert_mode in ("absent_vs_present", "knockout", "knockdown"):
+        for tok in absent_toks:
+            t_low = tok.lower()
+            if tok not in components and (not pert_targets or t_low in pert_targets):
+                components[tok] = Component(state="lost")
+
+    act_low = {t.lower() for t in active_toks}
+    abs_low = {t.lower() for t in absent_toks}
+    pw_raw = _clean_str_field(getattr(row, "processing_pathway", None)).lower()
+    pathways: dict[str, ContextAssertion] = {}
+    if any(k in act_low for k in ("proteasome", "psmb5", "psmb8")) or "proteasome" in pw_raw:
+        pathways["cytosolic_proteasome"] = ContextAssertion("present")
+    elif "proteasome" in abs_low:
+        pathways["cytosolic_proteasome"] = ContextAssertion("absent")
+
+    if any(k in act_low for k in ("tap1", "tap2", "tap")) or "tap" in pw_raw:
+        pathways["tap_transport"] = ContextAssertion("present")
+    elif any(k in abs_low for k in ("tap1", "tap2", "tap")):
+        pathways["tap_transport"] = ContextAssertion("absent")
+
+    if any(k in act_low for k in ("erap1", "erap2")) or "erap" in pw_raw:
+        pathways["erap_trimming"] = ContextAssertion("present")
+    elif any(k in abs_low for k in ("erap1", "erap2")):
+        pathways["erap_trimming"] = ContextAssertion("absent")
+
+    if (
+        any(k in act_low for k in ("ctsb", "ctsd", "ctse", "ctsg", "ctsk", "ctsl", "ctss", "lgmn"))
+        or "endolysosom" in pw_raw
+    ):
+        pathways["endolysosomal_proteolysis"] = ContextAssertion("present")
+
+    if "hla-dm" in act_low or "hla_dm" in act_low:
+        pathways["class2_dm_editing"] = ContextAssertion("present")
+    elif "hla-dm" in abs_low or "hla_dm" in abs_low:
+        pathways["class2_dm_editing"] = ContextAssertion("absent")
+
+    prep_vals: dict[str, float] = {}
+    prep_units: dict[str, str] = {}
+    temp_c = _finite_float(getattr(row, "temperature_c", None))
+    if temp_c is not None:
+        prep_vals["temperature_c"] = temp_c
+        prep_units["temperature_c"] = "C"
+    ph_v = _finite_float(getattr(row, "ph", None))
+    if ph_v is not None:
+        prep_vals["ph"] = ph_v
+        prep_units["ph"] = "pH"
+    inc_min = _finite_float(getattr(row, "incubation_time_min", None))
+    if inc_min is not None and inc_min >= 0.0:
+        prep_vals["incubation_time_min"] = inc_min
+        prep_units["incubation_time_min"] = "min"
+
+    ext_m = _clean_str_field(getattr(row, "extraction_method", None))
+    prep_p = _clean_str_field(getattr(row, "prep_protocol", None))
+    raw_am = _clean_str_field(getattr(row, "assay_method", None))
+    method = (
+        _infer_assay_method(ext_m, prep_p, raw_am, dataset_id=dataset_id)
+        if include_assay_method
+        else None
+    )
+
+    ctx = Context(
+        species=species_map,
+        components=components,
+        processing_pathways=pathways,
+        source_n=source_n or None,
+        source_c=source_c or None,
+        n_terminus=n_terminus,
+        c_terminus=c_terminus,
+        cell_type=cell_type or None,
+        enzyme=enzyme,
+        coreceptor=coreceptor,
+        delivery=delivery,
+        preparation=prep_vals,
+        preparation_units=prep_units,
+        ms_assay=dict(ms_assay) if ms_assay else {},
+    )
+    meta_prov: dict[str, Any] = {}
+    if proc_sp:
+        meta_prov["processing_species"] = proc_sp
+    if raw_src_org:
+        meta_prov["source_organism"] = raw_src_org
+    if pw_raw:
+        meta_prov["processing_pathway"] = pw_raw
+    if ext_m:
+        meta_prov["extraction_method"] = ext_m
+    if prep_p:
+        meta_prov["prep_protocol"] = prep_p
+    return ctx, method, meta_prov
 
 
 def _il_key(seq: str) -> str:
@@ -191,8 +537,8 @@ def build_wave10_yeast_continuous(
     # Preserve arm identity in the grouping key: `(dataset_id, arm_key, allele_str, peptide)`
     # so distinct constructs sharing an allele string (e.g. Myotis WT vs ΔMQQPW deletion arm,
     # pirl-unc/presto#221) can NEVER merge measurements across arms!
-    grouped: dict[tuple[str, str, str, str], tuple[list[float], bool, str, str]] = {}
-    ic50_rows: list[tuple[str, str, str, str, float]] = []
+    grouped: dict[tuple[str, str, str, str], tuple[list[float], bool, str, str, Any]] = {}
+    ic50_rows: list[tuple[str, str, str, str, float, Any]] = []
 
     for row in sub.itertuples(index=False):
         did = str(row.dataset_id)
@@ -209,12 +555,13 @@ def build_wave10_yeast_continuous(
         if pep is None or not al_str:
             stats["skipped_invalid"] += 1
             continue
-        # Guard perturbed/deletion constructs whose allele string carries no mutation/deletion
-        # descriptor (e.g. `mylu_b67_01_dmqqpw` sharing WT `MyotisLucifugus-B*67:01`):
-        # never conflate an unresolved deletion arm with the WT MHC sequence (#221)!
+        # Guard ONLY sequence-altering MHC mutation/deletion constructs whose allele string
+        # lacks a mutation/deletion descriptor (e.g. `mylu_b67_01_dmqqpw` sharing WT
+        # `MyotisLucifugus-B*67:01`, #221). Keep canonical WT allotype panels, ±HLA-DM arms,
+        # and valency contrasts cleanly with their exact active/absent machinery context!
         al_low = al_str.lower()
         has_explicit_seq_variant = ("mutant" in al_low) or ("del" in al_low) or ("(" in al_str)
-        if pert_mode not in ("", "none", "nan") and not has_explicit_seq_variant:
+        if pert_mode in _SEQ_ALTERING_MHC_PERT_MODES and not has_explicit_seq_variant:
             stats[f"skipped_unresolved_construct:{did}:{arm_key or pert_mode}"] += 1
             stats["skipped_unresolved_construct_total"] += 1
             continue
@@ -225,7 +572,7 @@ def build_wave10_yeast_continuous(
         if ep == "mhc_binding_ic50":
             qv = _finite_float(getattr(row, "quant_value", None))
             if qv is not None and qv > 0.0:
-                ic50_rows.append((did, arm_key, al_str, pep, qv))
+                ic50_rows.append((did, arm_key, al_str, pep, qv, row))
             continue
 
         vs = str(getattr(row, "value_status", "") or "").strip().lower()
@@ -249,16 +596,16 @@ def build_wave10_yeast_continuous(
         key = (did, arm_key, al_str, pep)
         entry = grouped.get(key)
         if entry is None:
-            grouped[key] = ([raw_val] if raw_val is not None else [], is_bl, unit, b2m_sp)
+            grouped[key] = ([raw_val] if raw_val is not None else [], is_bl, unit, b2m_sp, row)
         else:
-            vals, bl, u0, b0 = entry
+            vals, bl, u0, b0, rep_r = entry
             if raw_val is not None:
                 vals.append(raw_val)
-            grouped[key] = (vals, bl or is_bl, u0 or unit, b0 or b2m_sp)
+            grouped[key] = (vals, bl or is_bl, u0 or unit, b0 or b2m_sp, rep_r)
 
     # First pass: compute strictly TRAIN-split mean/std and p05 per (dataset_id, arm_key)
     train_vals_by_da: dict[tuple[str, str], list[float]] = defaultdict(list)
-    for (did, arm_key, _al_str, pep), (vals, _bl, _u, _b2m) in grouped.items():
+    for (did, arm_key, _al_str, pep), (vals, _bl, _u, _b2m, _rep_r) in grouped.items():
         if not vals:
             continue
         split = _protein_split(f"yeast:{_il_key(pep)}")
@@ -278,8 +625,11 @@ def build_wave10_yeast_continuous(
 
     obs_list: list[Observation] = []
     by_ds_split: Counter[str] = Counter()
+    ctx_arm_cache: dict[
+        tuple[str, str, str], tuple[Context, AssayMethod | None, dict[str, Any]]
+    ] = {}
 
-    for idx, ((did, arm_key, al_str, pep), (vals, bl, unit, b2m_sp)) in enumerate(
+    for idx, ((did, arm_key, al_str, pep), (vals, bl, unit, b2m_sp, rep_row)) in enumerate(
         sorted(grouped.items())
     ):
         da_key = (did, arm_key)
@@ -311,12 +661,24 @@ def build_wave10_yeast_continuous(
             normalization=f"train_zscore:{norm_scope}",
             reference=norm_scope,
         )
+        ctx_key = (did, arm_key, al_str)
+        cached_ctx = ctx_arm_cache.get(ctx_key)
+        if cached_ctx is None:
+            cached_ctx = _build_bio_context_and_method(
+                rep_row,
+                dataset_id=did,
+                delivery="preformed_pmhc",
+                mhc_species_fallback=(mhc[0].species1 if mhc and mhc[0].species1 else None),
+            )
+            ctx_arm_cache[ctx_key] = cached_ctx
+        ctx_y, am_y, meta_y = cached_ctx
         prov: dict[str, Any] = {
             "dataset_id": did,
             "raw_unit": unit,
             "yeast_assay": True,
             "n_replicates": len(vals),
             "below_lod": not bool(vals) and bl,
+            **meta_y,
         }
         if arm_key:
             prov["arm_id"] = arm_key
@@ -329,7 +691,8 @@ def build_wave10_yeast_continuous(
                 source=did,
                 peptide=pep,
                 mhc=mhc,
-                context=Context(delivery="preformed_pmhc"),
+                context=ctx_y,
+                assay_method=am_y,
                 split=split,
                 value=z_val,
                 unit="z_score",
@@ -341,7 +704,7 @@ def build_wave10_yeast_continuous(
         by_ds_split[f"{norm_scope}__{split}__{qual}"] += 1
 
     # Preserve Rappazzo 119 exact IC50 measurements as exact ic50 Observations
-    for j, (did, arm_key, al_str, pep, qv) in enumerate(ic50_rows):
+    for j, (did, arm_key, al_str, pep, qv, rep_row) in enumerate(ic50_rows):
         split = _protein_split(f"yeast:{_il_key(pep)}")
         if split == "train" and is_protected(pep):
             stats["dropped_protected_ic50"] += 1
@@ -349,7 +712,12 @@ def build_wave10_yeast_continuous(
         mhc = _resolve_mhc_cached(al_str, mhc_cache)
         if mhc is None:
             continue
-        prov_i: dict[str, Any] = {"dataset_id": did, "yeast_validation_ic50": True}
+        ctx_i, am_i, meta_i = _build_bio_context_and_method(
+            rep_row,
+            dataset_id=did,
+            delivery="preformed_pmhc",
+        )
+        prov_i: dict[str, Any] = {"dataset_id": did, "yeast_validation_ic50": True, **meta_i}
         if arm_key:
             prov_i["arm_id"] = arm_key
         obs_list.append(
@@ -359,7 +727,8 @@ def build_wave10_yeast_continuous(
                 source=did,
                 peptide=pep,
                 mhc=mhc,
-                context=Context(delivery="preformed_pmhc"),
+                context=ctx_i,
+                assay_method=am_i,
                 split=split,
                 value=float(qv),
                 unit="nM",
@@ -406,10 +775,10 @@ def build_wave10_q1_processing_full(
         "invitrospi_2023_proteasome",
         "zittlau_2025_intact_degradomics",
     )
-    # Group positives by (dataset_id, enzyme, substrate_seq) -> pep -> (sn, sc, nt, ct, log_yields)
-    grouped: dict[tuple[str, str, str], dict[str, tuple[str, str, bool, bool, list[float]]]] = (
-        defaultdict(dict)
-    )
+    # Group positives by (dataset_id, enzyme, substrate_seq) -> pep -> (sn, sc, nt, ct, lys, row)
+    grouped: dict[
+        tuple[str, str, str], dict[str, tuple[str, str, bool, bool, list[float], Any]]
+    ] = defaultdict(dict)
     sub_c = pa_df[
         (pa_df["dataset_id"].isin(cleave_datasets)) & (pa_df["eligibility_status"] == "admitted")
     ]
@@ -438,7 +807,14 @@ def build_wave10_q1_processing_full(
         )
         cur = grouped[(did, enz, sub_seq)].get(pep)
         if cur is None:
-            grouped[(did, enz, sub_seq)][pep] = (sn, sc, nt, ct, [ly] if ly is not None else [])
+            grouped[(did, enz, sub_seq)][pep] = (
+                sn,
+                sc,
+                nt,
+                ct,
+                [ly] if ly is not None else [],
+                row,
+            )
         elif ly is not None:
             cur[4].append(ly)
 
@@ -447,7 +823,7 @@ def build_wave10_q1_processing_full(
     for (did, _enz, sub_seq), pep_map in grouped.items():
         if did != "soh2024_digestion" or _protein_split(sub_seq) != "train":
             continue
-        for pep, (_sn, _sc, _nt, _ct, lys) in pep_map.items():
+        for pep, (_sn, _sc, _nt, _ct, lys, _rep_r) in pep_map.items():
             if lys and not is_protected(pep):
                 soh_train_ly.append(float(sum(lys) / len(lys)))
     soh_mu = float(np.mean(soh_train_ly)) if soh_train_ly else 7.9
@@ -459,7 +835,7 @@ def build_wave10_q1_processing_full(
         split = _protein_split(sub_seq)
         obs_il = {_il_key(p) for p in pep_map}
         sub_hash = hashlib.sha256(sub_seq.encode("utf-8")).hexdigest()[:10]
-        for j, (pep, (sn, sc, nt, ct, lys)) in enumerate(sorted(pep_map.items())):
+        for j, (pep, (sn, sc, nt, ct, lys, rep_row)) in enumerate(sorted(pep_map.items())):
             if split == "train" and is_protected(pep):
                 stats["dropped_protected_train_pos"] += 1
                 continue
@@ -482,7 +858,22 @@ def build_wave10_q1_processing_full(
                 stats["skipped_no_same_substrate_neg"] += 1
                 continue
 
-            prov_pos: dict[str, Any] = {"substrate_hash": sub_hash, "enzyme": enz}
+            ctx_pos, am_pos, meta_pos = _build_bio_context_and_method(
+                rep_row,
+                dataset_id=did,
+                enzyme=enz,
+                source_n=sn,
+                source_c=sc,
+                n_terminus=nt,
+                c_terminus=ct,
+                delivery="protein",
+            )
+            prov_pos: dict[str, Any] = {
+                "substrate_hash": sub_hash,
+                "enzyme": enz,
+                "cut_boundary": "both",
+                **meta_pos,
+            }
             if lys:
                 ly_mean = float(sum(lys) / len(lys))
                 prov_pos["yield_z"] = float(max(-4.0, min(4.0, (ly_mean - soh_mu) / soh_sd)))
@@ -494,14 +885,8 @@ def build_wave10_q1_processing_full(
                     source=did,
                     peptide=pep,
                     mhc=(),
-                    context=Context(
-                        source_n=sn,
-                        source_c=sc,
-                        n_terminus=nt,
-                        c_terminus=ct,
-                        enzyme=enz,
-                        delivery="endogenous",
-                    ),
+                    context=ctx_pos,
+                    assay_method=am_pos,
                     split=split,
                     value=1.0,
                     unit="binary",
@@ -509,6 +894,16 @@ def build_wave10_q1_processing_full(
                 )
             )
             n_pep, n_sn, n_sc, n_nt, n_ct = neg_tuple
+            ctx_neg, am_neg, meta_neg = _build_bio_context_and_method(
+                rep_row,
+                dataset_id=did,
+                enzyme=enz,
+                source_n=n_sn,
+                source_c=n_sc,
+                n_terminus=n_nt,
+                c_terminus=n_ct,
+                delivery="protein",
+            )
             obs_list.append(
                 Observation(
                     observation_id=f"w10q1:{did}:{enz}:{sub_hash}:neg:{j}",
@@ -516,31 +911,90 @@ def build_wave10_q1_processing_full(
                     source=did,
                     peptide=n_pep,
                     mhc=(),
-                    context=Context(
-                        source_n=n_sn,
-                        source_c=n_sc,
-                        n_terminus=n_nt,
-                        c_terminus=n_ct,
-                        enzyme=enz,
-                        delivery="endogenous",
-                    ),
+                    context=ctx_neg,
+                    assay_method=am_neg,
                     split=split,
                     value=0.0,
                     unit="binary",
-                    provenance={"substrate_hash": sub_hash, "enzyme": enz},
+                    provenance={
+                        "substrate_hash": sub_hash,
+                        "enzyme": enz,
+                        "cut_boundary": "both",
+                        **meta_neg,
+                    },
                 )
             )
             by_ds_split[f"{did}__{enz}__{split}"] += 2
 
-    # DeepTAP binary + Peters 2003 continuous TAP IC50
-    seen_tap: set[str] = set()
+    # Peters 2003 continuous TAP IC50 AND DeepTAP binary TAP transport.
+    # Deduplicate each endpoint independently so DeepTAP's binary labels NEVER swallow
+    # Peters 2003's continuous quantitative TAP IC50 supervision!
+    seen_tap_ic50: set[str] = set()
+    sub_peters = pa_df[
+        (pa_df["dataset_id"] == "peters_2003_tap_affinity")
+        & (pa_df["eligibility_status"] == "admitted")
+    ]
+    peters_rows: list[tuple[str, float, str, str, Any]] = []
+    for row in sub_peters.itertuples(index=False):
+        pep = _clean_aa(getattr(row, "peptide", None), min_len=5, max_len=40)
+        qv = _finite_float(getattr(row, "quant_value", None))
+        if pep is None or qv is None or qv <= 0.0:
+            continue
+        il = _il_key(pep)
+        if il in seen_tap_ic50:
+            continue
+        split = _protein_split(f"tap:{il}")
+        if split == "train" and is_protected(pep):
+            stats["dropped_protected_peters_tap"] += 1
+            continue
+        seen_tap_ic50.add(il)
+        q_raw = _clean_str_field(getattr(row, "measurement_inequality", None)) or "="
+        qual = q_raw if q_raw in ("=", "<", "<=", ">", ">=") else "="
+        peters_rows.append((pep, float(qv), qual, split, row))
+
+    p_train_v = [-math.log10(qv) for _p, qv, _q, s, _r in peters_rows if s == "train"]
+    p_mu = float(np.mean(p_train_v)) if p_train_v else -3.5
+    p_sd = float(np.std(p_train_v)) if len(p_train_v) > 2 else 1.0
+    for j, (pep, ic50_nm, qual, split, rep_row) in enumerate(peters_rows):
+        neg_log_ic50 = -math.log10(ic50_nm)
+        ctx_pt, am_pt, meta_pt = _build_bio_context_and_method(
+            rep_row,
+            dataset_id="peters_2003_tap_affinity",
+            enzyme="tap",
+            delivery="peptide",
+        )
+        obs_list.append(
+            Observation(
+                observation_id=f"w10q1:peters_tap:{j}",
+                endpoint="tap_ic50",
+                source="peters_2003_tap_affinity",
+                peptide=pep,
+                mhc=(),
+                context=ctx_pt,
+                assay_method=am_pt,
+                split=split,
+                value=float(ic50_nm),
+                unit="nM",
+                qualifier=qual,
+                provenance={
+                    "assay": "tap_ic50_continuous",
+                    "enzyme": "tap",
+                    "ic50_nm": ic50_nm,
+                    "yield_z": float(max(-4.0, min(4.0, (neg_log_ic50 - p_mu) / max(p_sd, 1e-4)))),
+                    **meta_pt,
+                },
+            )
+        )
+        by_ds_split[f"peters_2003_tap_affinity__{split}"] += 1
+
+    seen_tap_bin: set[str] = set()
     sub_tap = pa_df[
         (pa_df["dataset_id"] == "deeptap_2023_tap_classification")
         & (pa_df["eligibility_status"] == "admitted")
     ]
     for j, row in enumerate(sub_tap.itertuples(index=False)):
         pep = _clean_aa(getattr(row, "peptide", None), min_len=5, max_len=40)
-        if pep is None or _il_key(pep) in seen_tap:
+        if pep is None or _il_key(pep) in seen_tap_bin:
             continue
         qv = _finite_float(getattr(row, "quant_value", None))
         if qv is None or qv not in (0.0, 1.0):
@@ -549,73 +1003,36 @@ def build_wave10_q1_processing_full(
         if split == "train" and is_protected(pep):
             stats["dropped_protected_tap"] += 1
             continue
-        seen_tap.add(_il_key(pep))
+        seen_tap_bin.add(_il_key(pep))
+        ctx_dt, am_dt, meta_dt = _build_bio_context_and_method(
+            row,
+            dataset_id="deeptap_2023_tap_classification",
+            enzyme="tap",
+            delivery="peptide",
+        )
         obs_list.append(
             Observation(
                 observation_id=f"w10q1:deeptap:{j}",
-                endpoint="proteasome_observation",
+                endpoint="tap_transport",
                 source="deeptap_2023_tap_classification",
                 peptide=pep,
                 mhc=(),
-                context=Context(enzyme="none", delivery="endogenous"),
+                context=ctx_dt,
+                assay_method=am_dt,
                 split=split,
                 value=float(qv),
                 unit="binary",
-                provenance={"assay": "tap_transport_binary"},
+                provenance={"assay": "tap_transport_binary", "enzyme": "tap", **meta_dt},
             )
         )
         by_ds_split[f"deeptap_2023_tap_classification__{split}"] += 1
-
-    sub_peters = pa_df[
-        (pa_df["dataset_id"] == "peters_2003_tap_affinity")
-        & (pa_df["eligibility_status"] == "admitted")
-    ]
-    peters_rows: list[tuple[str, float, str]] = []
-    for row in sub_peters.itertuples(index=False):
-        pep = _clean_aa(getattr(row, "peptide", None), min_len=5, max_len=40)
-        qv = _finite_float(getattr(row, "quant_value", None))
-        if pep is None or qv is None or qv <= 0.0:
-            continue
-        split = _protein_split(f"tap:{_il_key(pep)}")
-        if split == "train" and is_protected(pep):
-            stats["dropped_protected_peters_tap"] += 1
-            continue
-        peters_rows.append((pep, -math.log10(qv), split))
-
-    p_train_v = [v for _p, v, s in peters_rows if s == "train"]
-    p_mu = float(np.mean(p_train_v)) if p_train_v else -3.5
-    p_sd = float(np.std(p_train_v)) if len(p_train_v) > 2 else 1.0
-    for j, (pep, neg_log_ic50, split) in enumerate(peters_rows):
-        if _il_key(pep) in seen_tap:
-            continue
-        seen_tap.add(_il_key(pep))
-        ic50_nm = 10.0 ** (-neg_log_ic50)
-        obs_list.append(
-            Observation(
-                observation_id=f"w10q1:peters_tap:{j}",
-                endpoint="proteasome_observation",
-                source="peters_2003_tap_affinity",
-                peptide=pep,
-                mhc=(),
-                context=Context(enzyme="none", delivery="endogenous"),
-                split=split,
-                value=1.0 if ic50_nm <= 500.0 else 0.0,
-                unit="binary",
-                provenance={
-                    "assay": "tap_ic50_continuous",
-                    "ic50_nm": ic50_nm,
-                    "yield_z": float(max(-4.0, min(4.0, (neg_log_ic50 - p_mu) / max(p_sd, 1e-4)))),
-                },
-            )
-        )
-        by_ds_split[f"peters_2003_tap_affinity__{split}"] += 1
 
     # Maben 2021 ERAP1 kinetics (continuous trimming rate / % trimmed!)
     sub_erap = pa_df[
         (pa_df["dataset_id"] == "maben_2021_erap1_kinetics")
         & (pa_df["eligibility_status"] == "admitted")
     ]
-    erap_grouped: dict[tuple[str, str, str], list[float]] = defaultdict(list)
+    erap_grouped: dict[tuple[str, str, str], tuple[list[float], Any]] = {}
     for row in sub_erap.itertuples(index=False):
         pep = _clean_aa(getattr(row, "peptide", None), min_len=5, max_len=40)
         ep = str(getattr(row, "endpoint", "") or "")
@@ -625,29 +1042,40 @@ def build_wave10_q1_processing_full(
         pre = _clean_aa(getattr(row, "precursor_sequence", None), min_len=5, max_len=60) or ""
         sn = pre[: pre.find(pep)][-flank_len:] if (pre and pep in pre) else ""
         val = math.log10(max(qv, 1e-4)) if ep == "erap_trimming_rate" else (qv / 100.0)
-        erap_grouped[(ep, pep, sn)].append(val)
+        ekey = (ep, pep, sn)
+        if ekey not in erap_grouped:
+            erap_grouped[ekey] = ([val], row)
+        else:
+            erap_grouped[ekey][0].append(val)
     for ep_k in ("erap_trimming_rate", "erap_time_course"):
         items = [
-            (pep, sn, float(sum(vs) / len(vs)))
-            for (e, pep, sn), vs in erap_grouped.items()
+            (pep, sn, float(sum(vs) / len(vs)), rep_r)
+            for (e, pep, sn), (vs, rep_r) in erap_grouped.items()
             if e == ep_k
         ]
         if not items:
             continue
         tr_vals = [
             v
-            for pep, _sn, v in items
+            for pep, _sn, v, _rr in items
             if _protein_split(f"erap:{_il_key(pep)}") == "train" and not is_protected(pep)
         ]
-        mu = float(np.mean(tr_vals)) if tr_vals else float(np.mean([v for _, _, v in items]))
+        mu = float(np.mean(tr_vals)) if tr_vals else float(np.mean([v for _, _, v, _ in items]))
         sd = float(np.std(tr_vals)) if len(tr_vals) > 2 else 1.0
         sd = sd if (math.isfinite(sd) and sd > 1e-4) else 1.0
-        for j, (pep, sn, v) in enumerate(sorted(items)):
+        for j, (pep, sn, v, rep_row) in enumerate(sorted(items, key=lambda x: (x[0], x[1]))):
             split = _protein_split(f"erap:{_il_key(pep)}")
             if split == "train" and is_protected(pep):
                 stats["dropped_protected_erap"] += 1
                 continue
             z_v = float(max(-4.0, min(4.0, (v - mu) / sd)))
+            ctx_er, am_er, meta_er = _build_bio_context_and_method(
+                rep_row,
+                dataset_id="maben_2021_erap1_kinetics",
+                enzyme="erap1",
+                source_n=sn or None,
+                delivery="peptide",
+            )
             obs_list.append(
                 Observation(
                     observation_id=f"w10q1:maben_erap1:{ep_k}:{j}",
@@ -655,18 +1083,17 @@ def build_wave10_q1_processing_full(
                     source="maben_2021_erap1_kinetics",
                     peptide=pep,
                     mhc=(),
-                    context=Context(
-                        source_n=sn or None,
-                        enzyme="erap1",
-                        delivery="endogenous",
-                    ),
+                    context=ctx_er,
+                    assay_method=am_er,
                     split=split,
                     value=1.0 if z_v > 0.0 else 0.0,
                     unit="binary",
                     provenance={
                         "assay": ep_k,
                         "enzyme": "erap1",
+                        "cut_boundary": "n_term",
                         "yield_z": z_v,
+                        **meta_er,
                     },
                 )
             )
@@ -678,9 +1105,16 @@ def build_wave10_q1_processing_full(
             (pa_df["dataset_id"] == "merops_2022_endolysosomal_proteases")
             & (pa_df["eligibility_status"] == "admitted")
         ]
-        merops_raw: list[tuple[str, str, str]] = []
+        merops_raw: list[tuple[str, str, str, Any]] = []
         windows_needed: set[str] = set()
         for row in sub_m.itertuples(index=False):
+            org_low = (
+                _clean_str_field(getattr(row, "processing_species", None))
+                or _clean_str_field(getattr(row, "organism_name", None))
+            ).lower()
+            if any(h in org_low for h in ("gallus", "chicken", "canis", "dog")):
+                stats["skipped_merops_holdout_species"] += 1
+                continue
             nf = _clean_aa(getattr(row, "n_flank_15", None), min_len=4, max_len=15)
             cf = _clean_aa(getattr(row, "c_flank_15", None), min_len=4, max_len=15)
             if nf is None or cf is None:
@@ -689,7 +1123,7 @@ def build_wave10_q1_processing_full(
             win = nf[-4:] + cf[:4]
             iso = str(getattr(row, "enzyme_isoform", "") or "")
             enz = _map_cleavage_enzyme("merops_2022_endolysosomal_proteases", iso)
-            merops_raw.append((enz, iso, win))
+            merops_raw.append((enz, iso, win, row))
             windows_needed.add(win)
 
         if windows_needed:
@@ -707,7 +1141,7 @@ def build_wave10_q1_processing_full(
                     break
 
             seen_merops: set[tuple[str, str, int]] = set()
-            for j, (enz, iso, win) in enumerate(merops_raw):
+            for j, (enz, iso, win, rep_row) in enumerate(merops_raw):
                 site = win_to_site.get(win)
                 if site is None:
                     stats["skipped_merops_unmapped"] += 1
@@ -722,9 +1156,11 @@ def build_wave10_q1_processing_full(
                 if cut_pos >= lp and (len(seq) - cut_pos) >= 4:
                     p_start = cut_pos - lp
                     p_end = cut_pos
+                    cut_side = "c_term"
                 elif (len(seq) - cut_pos) >= lp and cut_pos >= 4:
                     p_start = cut_pos
                     p_end = cut_pos + lp
+                    cut_side = "n_term"
                 else:
                     continue
                 pep = seq[p_start:p_end]
@@ -752,6 +1188,17 @@ def build_wave10_q1_processing_full(
                     break
                 if neg_t is None:
                     continue
+                ctx_mp, am_mp, meta_mp = _build_bio_context_and_method(
+                    rep_row,
+                    dataset_id="merops_2022_endolysosomal_proteases",
+                    enzyme=enz,
+                    source_n=sn,
+                    source_c=sc,
+                    n_terminus=(p_start == 0),
+                    c_terminus=(p_end == len(seq)),
+                    delivery="protein",
+                    antigen_species_override="Homo sapiens",
+                )
                 obs_list.append(
                     Observation(
                         observation_id=f"w10q1:merops:{enz}:{sub_hash}:pos:{j}",
@@ -759,21 +1206,32 @@ def build_wave10_q1_processing_full(
                         source="merops_2022_endolysosomal_proteases",
                         peptide=pep,
                         mhc=(),
-                        context=Context(
-                            source_n=sn,
-                            source_c=sc,
-                            n_terminus=(p_start == 0),
-                            c_terminus=(p_end == len(seq)),
-                            enzyme=enz,
-                            delivery="endogenous",
-                        ),
+                        context=ctx_mp,
+                        assay_method=am_mp,
                         split=split,
                         value=1.0,
                         unit="binary",
-                        provenance={"substrate_hash": sub_hash, "enzyme": enz, "isoform": iso},
+                        provenance={
+                            "substrate_hash": sub_hash,
+                            "enzyme": enz,
+                            "isoform": iso,
+                            "cut_boundary": cut_side,
+                            **meta_mp,
+                        },
                     )
                 )
                 n_pep, n_sn, n_sc, n_nt, n_ct = neg_t
+                ctx_mn, am_mn, meta_mn = _build_bio_context_and_method(
+                    rep_row,
+                    dataset_id="merops_2022_endolysosomal_proteases",
+                    enzyme=enz,
+                    source_n=n_sn,
+                    source_c=n_sc,
+                    n_terminus=n_nt,
+                    c_terminus=n_ct,
+                    delivery="protein",
+                    antigen_species_override="Homo sapiens",
+                )
                 obs_list.append(
                     Observation(
                         observation_id=f"w10q1:merops:{enz}:{sub_hash}:neg:{j}",
@@ -781,18 +1239,18 @@ def build_wave10_q1_processing_full(
                         source="merops_2022_endolysosomal_proteases",
                         peptide=n_pep,
                         mhc=(),
-                        context=Context(
-                            source_n=n_sn,
-                            source_c=n_sc,
-                            n_terminus=n_nt,
-                            c_terminus=n_ct,
-                            enzyme=enz,
-                            delivery="endogenous",
-                        ),
+                        context=ctx_mn,
+                        assay_method=am_mn,
                         split=split,
                         value=0.0,
                         unit="binary",
-                        provenance={"substrate_hash": sub_hash, "enzyme": enz, "isoform": iso},
+                        provenance={
+                            "substrate_hash": sub_hash,
+                            "enzyme": enz,
+                            "isoform": iso,
+                            "cut_boundary": cut_side,
+                            **meta_mn,
+                        },
                     )
                 )
                 by_ds_split[f"merops_2022_endolysosomal_proteases__{enz}__{split}"] += 2
@@ -849,7 +1307,13 @@ def build_wave10_q4_ms1_detect(
     sd = sd if (math.isfinite(sd) and sd > 1e-4) else 1.0
 
     ms_ctx = Context(
-        delivery="unknown",
+        species={"antigen": "synthetic_library"},
+        processing_pathways={
+            "cytosolic_proteasome": ContextAssertion("absent"),
+            "tap_transport": ContextAssertion("absent"),
+            "erap_trimming": ContextAssertion("absent"),
+        },
+        delivery="peptide",
         ms_assay={
             "acquisition_scheme": "dda",
             "analyzer_family": "orbitrap_high_res",
@@ -858,6 +1322,12 @@ def build_wave10_q4_ms1_detect(
             "fragmentation_mode": "hcd",
             "prep_protocol": "synthetic_assay",
         },
+    )
+    ms_method = AssayMethod(
+        preparation="purified",
+        mechanism="direct",
+        detector="unknown",
+        review_status="database_curated",
     )
     obs_list: list[Observation] = []
     by_split: Counter[str] = Counter()
@@ -877,6 +1347,7 @@ def build_wave10_q4_ms1_detect(
                 peptide=pep,
                 mhc=(),
                 context=ms_ctx,
+                assay_method=ms_method,
                 split=split,
                 value=1.0,
                 unit="binary",
@@ -902,6 +1373,7 @@ def build_wave10_q4_ms1_detect(
                 peptide=pep,
                 mhc=(),
                 context=ms_ctx,
+                assay_method=ms_method,
                 split=split,
                 value=0.0,
                 unit="binary",
@@ -989,7 +1461,7 @@ def build_wave10_q5_nk_receptors(
         (pa_df["dataset_id"].isin(nk_datasets)) & (pa_df["eligibility_status"] == "admitted")
     ]
     stats: Counter[str] = Counter()
-    grouped: dict[tuple[str, str, str, str], list[float]] = defaultdict(list)
+    grouped: dict[tuple[str, str, str, str], tuple[list[float], Any]] = {}
 
     for row in sub.itertuples(index=False):
         did = str(row.dataset_id)
@@ -1012,24 +1484,29 @@ def build_wave10_q5_nk_receptors(
             val = max(qv, 0.0) / 100.0
         else:
             val = float(qv)
-        grouped[(did, al_str, rec, pep)].append(val)
+        gkey = (did, al_str, rec, pep)
+        if gkey not in grouped:
+            grouped[gkey] = ([val], row)
+        else:
+            grouped[gkey][0].append(val)
 
-    # Train-only z-scoring per (dataset_id, receptor)
-    tr_by_dr: dict[tuple[str, str], list[float]] = defaultdict(list)
-    for (did, _al, rec, pep), vs in grouped.items():
+    # Train-only z-scoring per dataset_id (NOT per receptor!) so cross-receptor affinity
+    # ordering (e.g. NKG2A vs NKG2C on the same MFI scale) is preserved cleanly!
+    tr_by_ds: dict[str, list[float]] = defaultdict(list)
+    for (did, _al, _rec, pep), (vs, _rep_r) in grouped.items():
         if _protein_split(f"nk:{_il_key(pep)}") == "train" and not is_protected(pep):
-            tr_by_dr[(did, rec)].append(float(sum(vs) / len(vs)))
-    dr_norm: dict[tuple[str, str], tuple[float, float]] = {}
-    for k, vl in tr_by_dr.items():
+            tr_by_ds[did].append(float(sum(vs) / len(vs)))
+    ds_norm: dict[str, tuple[float, float]] = {}
+    for k, vl in tr_by_ds.items():
         mu = float(np.mean(vl))
         sd = float(np.std(vl))
-        dr_norm[k] = (mu, sd if (math.isfinite(sd) and sd > 1e-4) else 1.0)
+        ds_norm[k] = (mu, sd if (math.isfinite(sd) and sd > 1e-4) else 1.0)
 
     obs_list: list[Observation] = []
     by_dr_split: Counter[str] = Counter()
 
-    for idx, ((did, al_str, rec, pep), vs) in enumerate(sorted(grouped.items())):
-        if (did, rec) not in dr_norm:
+    for idx, ((did, al_str, rec, pep), (vs, rep_row)) in enumerate(sorted(grouped.items())):
+        if did not in ds_norm:
             continue
         split = _protein_split(f"nk:{_il_key(pep)}")
         if split == "train" and is_protected(pep):
@@ -1038,15 +1515,29 @@ def build_wave10_q5_nk_receptors(
         mhc = _resolve_mhc_cached(al_str, mhc_cache)
         if mhc is None:
             continue
-        mu, sd = dr_norm[(did, rec)]
+        mu, sd = ds_norm[did]
         raw_m = float(sum(vs) / len(vs))
         z_v = float(max(-4.0, min(4.0, (raw_m - mu) / sd)))
         qdom = QuantitativeDomain(
             quantity="nk_receptor_binding_z",
             unit="z_score",
             transform="identity",
-            normalization=f"train_zscore:{did}:{rec}",
+            normalization=f"train_zscore:{did}",
             reference=did,
+        )
+        prep_p = _clean_str_field(getattr(rep_row, "prep_protocol", None)).lower()
+        if "endogenous" in prep_p or "transfect" in prep_p:
+            nk_deliv = "endogenous"
+        elif "puls" in prep_p:
+            nk_deliv = "peptide"
+        else:
+            nk_deliv = "preformed_pmhc"
+        ctx_nk, am_nk, meta_nk = _build_bio_context_and_method(
+            rep_row,
+            dataset_id=did,
+            delivery=nk_deliv,
+            coreceptor="neither",
+            mhc_species_fallback=(mhc[0].species1 if mhc and mhc[0].species1 else None),
         )
         obs_list.append(
             Observation(
@@ -1055,7 +1546,8 @@ def build_wave10_q5_nk_receptors(
                 source=did,
                 peptide=pep,
                 mhc=mhc,
-                context=Context(delivery="preformed_pmhc"),
+                context=ctx_nk,
+                assay_method=am_nk,
                 split=split,
                 value=z_v,
                 unit="z_score",
@@ -1066,6 +1558,7 @@ def build_wave10_q5_nk_receptors(
                     "receptor": rec,
                     "nk_receptor_assay": True,
                     "raw_value": raw_m,
+                    **meta_nk,
                 },
             )
         )
@@ -1077,7 +1570,7 @@ def build_wave10_q5_nk_receptors(
         {
             "by_dataset_receptor_split": dict(sorted(by_dr_split.items())),
             "normalization_train_only": {
-                f"{d}__{r}": {"mean": m, "std": s} for (d, r), (m, s) in sorted(dr_norm.items())
+                d: {"mean": m, "std": s} for d, (m, s) in sorted(ds_norm.items())
             },
             "stats": dict(sorted(stats.items())),
             "protected_meta": prot_meta,
@@ -1098,8 +1591,8 @@ def build_wave10_q3_quant_abundance(
     qm_df = normalize_v12_quant_ms_df(qm_df)
     pa_df = normalize_v12_processing_df(pa_df)
     stats: Counter[str] = Counter()
-    # Group by (dataset_id, allele_str, peptide) -> list[log10_val]
-    grouped: dict[tuple[str, str, str], list[float]] = defaultdict(list)
+    # Group by (dataset_id, allele_str, peptide) -> (list[log10_val], rep_row)
+    grouped: dict[tuple[str, str, str], tuple[list[float], Any]] = {}
 
     qm_datasets = ("bergseng_2015_dq", "pollock_2021_tomahaq", "wu_2019_lc_mrm")
     sub_q = qm_df[
@@ -1116,11 +1609,15 @@ def build_wave10_q3_quant_abundance(
         if _resolve_mhc_cached(al_str, mhc_cache) is None:
             stats["skipped_unresolved_mhc"] += 1
             continue
-        grouped[(did, al_str, pep)].append(math.log10(qv))
+        gkey = (did, al_str, pep)
+        if gkey not in grouped:
+            grouped[gkey] = ([math.log10(qv)], row)
+        else:
+            grouped[gkey][0].append(math.log10(qv))
 
     # Train-only z-scoring per dataset
     tr_by_ds: dict[str, list[float]] = defaultdict(list)
-    for (did, _al, pep), vs in grouped.items():
+    for (did, _al, pep), (vs, _rep_r) in grouped.items():
         if _protein_split(f"q3ab:{_il_key(pep)}") == "train" and not is_protected(pep):
             tr_by_ds[did].append(float(sum(vs) / len(vs)))
     ds_norm: dict[str, tuple[float, float]] = {}
@@ -1132,8 +1629,8 @@ def build_wave10_q3_quant_abundance(
     obs_list: list[Observation] = []
     by_ds_split: Counter[str] = Counter()
 
-    for idx, ((did, al_str, pep), vs) in enumerate(sorted(grouped.items())):
-        if did not in ds_norm:
+    for idx, ((did, al_str, pep), (vs, rep_row)) in enumerate(sorted(grouped.items())):
+        if did != "wu_2019_lc_mrm" and did not in ds_norm:
             continue
         split = _protein_split(f"q3ab:{_il_key(pep)}")
         if split == "train" and is_protected(pep):
@@ -1142,49 +1639,100 @@ def build_wave10_q3_quant_abundance(
         mhc = _resolve_mhc_cached(al_str, mhc_cache)
         if mhc is None:
             continue
-        mu, sd = ds_norm[did]
+        mu, sd = ds_norm.get(did, (0.0, 1.0))
         raw_m = float(sum(vs) / len(vs))
-        z_v = float(max(-4.0, min(4.0, (raw_m - mu) / sd)))
-        qdom = QuantitativeDomain(
-            quantity="surface_abundance_log10_z",
-            unit="z_score",
-            transform="identity",
-            normalization=f"train_zscore:{did}",
-            reference=did,
+        cell_t = _clean_str_field(getattr(rep_row, "cell_line_name", None)) or _clean_str_field(
+            getattr(rep_row, "source_tissue", None)
         )
-        obs_list.append(
-            Observation(
-                observation_id=f"w10q3:{did}:{idx}",
-                endpoint=f"elution_quantity:{did}",
-                source=did,
-                peptide=pep,
-                mhc=mhc,
-                context=Context(delivery="endogenous"),
-                split=split,
-                value=z_v,
-                unit="z_score",
-                qualifier="=",
-                quantity_contract=qdom,
-                provenance={
-                    "dataset_id": did,
-                    "quant_abundance": True,
-                    "log10_raw": raw_m,
-                    "n_replicates": len(vs),
-                },
+        ms_a = _build_qm_ms_assay(rep_row, dataset_id=did)
+        ctx_q3, _am_q3, meta_q3 = _build_bio_context_and_method(
+            rep_row,
+            dataset_id=did,
+            delivery="endogenous",
+            cell_type=cell_t or None,
+            ms_assay=ms_a,
+            mhc_species_fallback=(mhc[0].species1 if mhc and mhc[0].species1 else None),
+            include_assay_method=False,
+        )
+        if did == "wu_2019_lc_mrm":
+            # Preserve true calibrated physical copies/cell (never erase with z-scoring!)
+            qdom = QuantitativeDomain(
+                quantity="surface_copies_per_cell_log10",
+                unit="log10_copies_per_cell",
+                transform="identity",
+                normalization="none",
+                reference=did,
             )
-        )
+            obs_list.append(
+                Observation(
+                    observation_id=f"w10q3:{did}:{idx}",
+                    endpoint="cellular_quantity:copies_per_cell",
+                    source=did,
+                    peptide=pep,
+                    mhc=mhc,
+                    context=ctx_q3,
+                    split=split,
+                    value=raw_m,
+                    unit="log10_copies_per_cell",
+                    qualifier="=",
+                    quantity_contract=qdom,
+                    provenance={
+                        "dataset_id": did,
+                        "quant_abundance": True,
+                        "log10_raw": raw_m,
+                        "n_replicates": len(vs),
+                        **meta_q3,
+                    },
+                )
+            )
+        else:
+            z_v = float(max(-4.0, min(4.0, (raw_m - mu) / sd)))
+            qdom = QuantitativeDomain(
+                quantity="surface_abundance_log10_z",
+                unit="z_score",
+                transform="identity",
+                normalization=f"train_zscore:{did}",
+                reference=did,
+            )
+            obs_list.append(
+                Observation(
+                    observation_id=f"w10q3:{did}:{idx}",
+                    endpoint=f"elution_quantity:{did}",
+                    source=did,
+                    peptide=pep,
+                    mhc=mhc,
+                    context=ctx_q3,
+                    split=split,
+                    value=z_v,
+                    unit="z_score",
+                    qualifier="=",
+                    quantity_contract=qdom,
+                    provenance={
+                        "dataset_id": did,
+                        "quant_abundance": True,
+                        "log10_raw": raw_m,
+                        "n_replicates": len(vs),
+                        **meta_q3,
+                    },
+                )
+            )
         by_ds_split[f"{did}__{split}"] += 1
 
-    # Add Morales 2025 HLA-G / HLA-E positive capture observations
+    # Add Morales 2025 HLA-G / HLA-E positive capture & RMA-S stabilization observations
     sub_hlag = pa_df[
         (pa_df["dataset_id"] == "morales_2025_hlag_hcmv")
         & (pa_df["eligibility_status"] == "admitted")
     ]
-    seen_hlag: set[tuple[str, str]] = set()
+    seen_hlag: set[tuple[str, str, str]] = set()
     for j, row in enumerate(sub_hlag.itertuples(index=False)):
         pep = _clean_aa(getattr(row, "peptide", None), min_len=5, max_len=40)
         al_str = str(getattr(row, "mhc_allele_set", "") or "").strip()
-        if pep is None or not al_str or (al_str, pep) in seen_hlag:
+        prep_p = _clean_str_field(getattr(row, "prep_protocol", None)).lower()
+        is_pulsed = ("puls" in prep_p) or (
+            "synthetic" in _clean_str_field(getattr(row, "extraction_method", None)).lower()
+        )
+        h_deliv = "peptide" if is_pulsed else "endogenous"
+        if pep is None or not al_str or (al_str, pep, h_deliv) in seen_hlag:
             continue
         mhc = _resolve_mhc_cached(al_str, mhc_cache)
         if mhc is None:
@@ -1193,7 +1741,15 @@ def build_wave10_q3_quant_abundance(
         if split == "train" and is_protected(pep):
             stats["dropped_protected_hlag"] += 1
             continue
-        seen_hlag.add((al_str, pep))
+        seen_hlag.add((al_str, pep, h_deliv))
+        ms_a_h = {} if is_pulsed else _build_qm_ms_assay(row, dataset_id="morales_2025_hlag_hcmv")
+        ctx_h, am_h, meta_h = _build_bio_context_and_method(
+            row,
+            dataset_id="morales_2025_hlag_hcmv",
+            delivery=h_deliv,
+            ms_assay=ms_a_h,
+            mhc_species_fallback=(mhc[0].species1 if mhc and mhc[0].species1 else None),
+        )
         obs_list.append(
             Observation(
                 observation_id=f"w10q3:morales_hlag:{j}",
@@ -1201,11 +1757,16 @@ def build_wave10_q3_quant_abundance(
                 source="morales_2025_hlag_hcmv",
                 peptide=pep,
                 mhc=mhc,
-                context=Context(delivery="endogenous"),
+                context=ctx_h,
+                assay_method=am_h,
                 split=split,
                 value=1.0,
                 unit="binary",
-                provenance={"dataset_id": "morales_2025_hlag_hcmv", "non_classical_mhc": True},
+                provenance={
+                    "dataset_id": "morales_2025_hlag_hcmv",
+                    "non_classical_mhc": True,
+                    **meta_h,
+                },
             )
         )
         by_ds_split[f"morales_2025_hlag_hcmv__{split}"] += 1
@@ -1227,7 +1788,7 @@ def build_wave10_q3_quant_abundance(
 def main() -> None:
     import importlib
 
-    hitlist = importlib.import_module("hitlist")
+    hitlist: Any = importlib.import_module("hitlist")
 
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument(

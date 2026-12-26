@@ -606,13 +606,12 @@ def sample_multi_prior_group(
         if L != pos_len
     ]
     decile = proteome_index.expression_decile(protein_id) if protein_id else None
-    has_prot = bool(protein_seq and protein_id and pos_starts)
 
     def _draw_one(spec: str) -> SampledNegative | None:
-        if spec == "local_disjoint" and has_prot:
+        if spec == "local_disjoint" and protein_seq and protein_id and pos_starts:
             hit = sample_same_protein_disjoint(
-                protein_seq=protein_seq,  # type: ignore[arg-type]
-                protein_id=protein_id,  # type: ignore[arg-type]
+                protein_seq=protein_seq,
+                protein_id=protein_id,
                 proteome_id=proteome_id,
                 pos_starts=pos_starts,
                 pos_length=pos_len,
@@ -631,10 +630,10 @@ def sample_multi_prior_group(
                 return hit
             spec = "whole_protein_disjoint"
 
-        if spec == "whole_protein_disjoint" and has_prot:
+        if spec == "whole_protein_disjoint" and protein_seq and protein_id and pos_starts:
             hit = sample_same_protein_disjoint(
-                protein_seq=protein_seq,  # type: ignore[arg-type]
-                protein_id=protein_id,  # type: ignore[arg-type]
+                protein_seq=protein_seq,
+                protein_id=protein_id,
                 proteome_id=proteome_id,
                 pos_starts=pos_starts,
                 pos_length=pos_len,
@@ -653,10 +652,10 @@ def sample_multi_prior_group(
                 return hit
             spec = "expr_matched_proteome"
 
-        if spec == "composition_matched_decoy" and has_prot:
+        if spec == "composition_matched_decoy" and protein_seq and protein_id and pos_starts:
             hit = sample_composition_matched_disjoint(
-                protein_seq=protein_seq,  # type: ignore[arg-type]
-                protein_id=protein_id,  # type: ignore[arg-type]
+                protein_seq=protein_seq,
+                protein_id=protein_id,
                 proteome_id=proteome_id,
                 positive_peptide=positive_peptide,
                 pos_starts=pos_starts,
@@ -703,10 +702,10 @@ def sample_multi_prior_group(
         if spec == "length_prior_decoy" and broad_lengths:
             for _ in range(4):
                 alt_len = broad_lengths[rng.randrange(len(broad_lengths))]
-                if has_prot:
+                if protein_seq and protein_id and pos_starts:
                     hit = sample_same_protein_disjoint(
-                        protein_seq=protein_seq,  # type: ignore[arg-type]
-                        protein_id=protein_id,  # type: ignore[arg-type]
+                        protein_seq=protein_seq,
+                        protein_id=protein_id,
                         proteome_id=proteome_id,
                         pos_starts=pos_starts,
                         pos_length=pos_len,

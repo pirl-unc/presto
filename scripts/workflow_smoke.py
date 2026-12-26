@@ -9,7 +9,14 @@ import subprocess
 import sys
 
 from ..data.modular import MHCInput, Observation
-from ..data.modular_sources import MANIFEST_VERSION, file_sha256, write_observations
+from ..data.modular_sources import (
+    MANIFEST_VERSION,
+    ObservationIndex,
+    file_sha256,
+    write_observations,
+)
+from ..inference.modular import ModularPredictor
+from ..training.modular_evaluation import evaluate as evaluate_observations
 
 
 def run_smoke(directory):
@@ -108,49 +115,32 @@ def run_smoke(directory):
     assert checkpoint.is_file()
     assert (run / "reproduce/source/models/modular.py").is_file()
     assert "Closure:" in (root / "experiments/experiment_log.md").read_text()
-    # Evaluation must select declared validation sources before accessing TEST.
-    manifest["sources"].append({"path": "SEALED-NOT-PRESENT.jsonl", "split": "test"})
-    path.write_text(json.dumps(manifest))
-    command(
-        "evaluate",
-        "observations",
-        "--checkpoint",
-        checkpoint,
-        "--manifest",
-        path,
-        "--output-dir",
-        root / "evaluation",
+
+    # Evaluate validation split via the installed Python API without touching TEST.
+    predictor = ModularPredictor(checkpoint, device="cpu")
+    index = ObservationIndex(path)
+    val_indices = index.partitions.get("validation:assay", [])
+    assert not any(k.startswith("test:") for k in index.partitions)
+    eval_summary, eval_records = evaluate_observations(
+        predictor.model,
+        index,
+        val_indices,
+        predictor.scales,
+        batch_size=4,
     )
-    evaluation = json.loads((root / "evaluation/receipt.json").read_text())
-    assert evaluation["rows"] == 4 and evaluation["test_accessed"] is False
-    queries = root / "queries.jsonl"
-    queries.write_text(
-        "".join(
-            json.dumps(replace(row, value=None, split="predict").to_dict()) + "\n"
-            for row in rows[-4:]
-        )
-    )
-    command(
-        "predict",
-        "observations",
-        "--checkpoint",
-        checkpoint,
-        "--checkpoint-sha256",
-        file_sha256(checkpoint),
-        "--inputs",
-        queries,
-        "--output",
-        root / "predictions.json",
-    )
-    predicted = json.loads((root / "predictions.json").read_text())
-    assert len(predicted["predictions"]) == 4
+    assert len(eval_records) == 4 and eval_summary["ic50"]["n"] == 4
+
+    # Label-free checkpoint prediction via ModularPredictor.
+    queries = [replace(row, value=None, split="predict") for row in rows[-4:]]
+    predicted = predictor.predict(queries)
+    assert len(predicted) == 4
     receipt = {
         "status": "passed",
         "kind": "artificial software fixture",
         "classes": ["I", "II"],
         "optimizer_steps": 1,
-        "validation_rows": 4,
-        "label_free_prediction_rows": 4,
+        "validation_rows": len(eval_records),
+        "label_free_prediction_rows": len(predicted),
         "checkpoint_sha256": file_sha256(checkpoint),
         "test_outcomes_accessed": False,
     }

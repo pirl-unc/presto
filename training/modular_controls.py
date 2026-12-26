@@ -595,8 +595,24 @@ class EMA:
         # Standard bias-corrected warmup so early averages do not retain the random init.
         decay = min(self.decay, (1 + self.updates) / (10 + self.updates))
         parameters = dict(model.named_parameters())
+        alpha = 1.0 - float(decay)
+        by_key: dict[
+            tuple[torch.device, torch.dtype], tuple[list[torch.Tensor], list[torch.Tensor]]
+        ] = {}
         for name in self.names:
-            self.shadow[name].mul_(decay).add_(parameters[name].detach(), alpha=1 - decay)
+            sh = self.shadow[name]
+            pr = parameters[name].detach()
+            if sh.device == pr.device and sh.dtype == pr.dtype:
+                pair = by_key.get((sh.device, sh.dtype))
+                if pair is None:
+                    pair = ([], [])
+                    by_key[(sh.device, sh.dtype)] = pair
+                pair[0].append(sh)
+                pair[1].append(pr)
+            else:
+                sh.mul_(decay).add_(pr, alpha=alpha)
+        for sh_list, pr_list in by_key.values():
+            torch._foreach_lerp_(sh_list, pr_list, alpha)
 
     def swap(self, model):
         return _EMAWeights(self, model)

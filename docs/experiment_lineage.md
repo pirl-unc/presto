@@ -2,9 +2,9 @@
 
 This document traces the full architectural and experimental lineage of **Presto** across five major eras (Nov–Dec 2026), normalized to **one fixed external specialist SoTA denominator table** so regressions and breakthroughs are visible without moving goalposts.
 
-- **Canonical Experiment Registry:** [`experiments/experiment_log.md`](../experiments/experiment_log.md)
-- **Canonical External SoTA Matrix (18 predictors):** [`experiments/2026-12-14_1630_antigravity_comprehensive-external-sota-matrix/README.md`](../experiments/2026-12-14_1630_antigravity_comprehensive-external-sota-matrix/README.md)
-- **Code Contract:** [`training/sota_scoreboard.py`](../training/sota_scoreboard.py) · **Plot Reproducer:** [`scripts/plot_experiment_lineage.py`](../scripts/plot_experiment_lineage.py)
+- **Canonical Experiment Registry:** [`experiments/experiment_log.md`](https://github.com/pirl-unc/presto/blob/main/experiments/experiment_log.md)
+- **Canonical External SoTA Matrix (18 predictors):** [`experiments/2026-12-14_1630_antigravity_comprehensive-external-sota-matrix/README.md`](https://github.com/pirl-unc/presto/blob/main/experiments/2026-12-14_1630_antigravity_comprehensive-external-sota-matrix/README.md)
+- **Code Contract:** [`training/sota_scoreboard.py`](https://github.com/pirl-unc/presto/blob/main/training/sota_scoreboard.py) · **Plot Reproducer:** [`scripts/plot_experiment_lineage.py`](https://github.com/pirl-unc/presto/blob/main/scripts/plot_experiment_lineage.py)
 - **Split Policy:** All metrics below are strictly **held-out VAL** (`test_accessed = False`, `use_thymic_tolerance = False`).
 
 ---
@@ -27,7 +27,7 @@ flowchart TD
 
 ## 2. Normalized `% of Best External Specialist SoTA` Master Table
 
-Every `%` below uses the **exact same canonical external specialist denominators** ([`training/sota_scoreboard.py`](../training/sota_scoreboard.py)):
+Every `%` below uses the **exact same canonical external specialist denominators** ([`training/sota_scoreboard.py`](https://github.com/pirl-unc/presto/blob/main/training/sota_scoreboard.py)):
 
 | Metric | `1:99 I` | `1:999 I` | `1:99 II` | `IC50 I` | `IC50 II` | `Clean HL74` | `CD8+ T-cell` | `CD4+ T-cell` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -35,13 +35,13 @@ Every `%` below uses the **exact same canonical external specialist denominators
 
 | Era / Representative Run | Sidecars / Priors | Step (GPU) | `1:99 I` | `1:999 I` | `1:99 II` | `IC50 I` | `IC50 II` | `HL74` | `CD8+` | `CD4+` | Causality & Key Signals |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| **1. `v4.10 C2/C4`** ([dir](../experiments/2026-12-07_0855_antigravity_presto-v410-online-hnm-bio-prior-hardening/README.md)) | Warm-start, IMGT, thymic index, hardcoded KO anchors | 13k (`H100!`) | **95.4%** (`0.529`) | 93.3% (`0.217`) | 94.2% (`0.408`) | **104.1%** (`0.811`) | **79.5%** (`0.618`) | *(unquar.)* | **94.2%** (`0.661`) | 91.3% (`0.596`) | 8/9 anchored priors; exposed blind PU-HNM tail risk |
-| **2. `v5.0 W5B/W5C`** ([dir](../experiments/2026-12-08_0740_antigravity_presto-v50-phase12-unified-biophysics-causal-negs/README.md)) | IMGT `union58`, 9-mer core, anchored priors | 3k (`H100!`) | 92.6% (`0.514`) | **100.8%** (`0.234`) | 86.5% (`0.375`) | **100.4%** (`0.782`) | 71.9% (`0.560`) | **129.8%** (`0.377`) | 92.9% (`0.652`) | 92.7% (`0.605`) | 8–9/9 priors; InfoNCE + decoy curriculum breakthrough |
-| **3a. `V6_v3` / `V6.5 L`** ([V6](../experiments/2026-12-12_1110_antigravity_presto-v6-v4-codex-mechanistic/README.md), [V6.5](../experiments/2026-12-13_1120_antigravity_presto-v65-dual-geom-latent-and-scale/README.md)) | **From scratch** (5.3–16M), IMGT 58-slot + 9-mer core | 4–6k (`A100`) | 89.4% (`0.496`) | **103.7%** (`0.241`) | **96.2%** *(MS)* | 95.9% (`0.748`) | 60.9% (`0.474`) | 81.8% (`0.238`) | 92.5% (`0.649`) | **94.9%** (`0.620`) | Seq-only PASS; Q1 **102–134%** SoTA; Chk II `0.876` |
-| **3b. `V6_v4` @ 1k** ([dir](../experiments/2026-12-12_1110_antigravity_presto-v6-v4-codex-mechanistic/README.md)) | Same `V6` @ 1k *(convergence speed ref)* | 1k (`L4`) | 67.0% | — | **55.8%** *(MS)* | **87.1%** (`0.679`) | **52.8%** (`0.407`) | 63.2% | 86.5% | 92.7% | Chk II `0.893`; shows IMGT 9-mer 2–3× convergence speed |
-| **4. `V8.5c` @ 500** ([dir](../experiments/2026-12-15_2230_antigravity_presto-v85c-protected-core-h100/README.md)) | **ZERO sidecars / ZERO IMGT / ZERO 9-mer**, Wave 10 | 500 (`T4`) | *(early)* | — | *(early)* | *(bias bug)* | *(early)* | **143.8%** (`0.417`) | *(early)* | *(early)* | Native seq-only CRISPR KO/TEIPP/Cys PASS; `I_radio HL = +0.529` |
-| **5a. `V8.5h joint_causal`** ([dir](../experiments/2026-12-16_2215_antigravity_presto-v85h-causal-guarded-3k-colab/README.md)) | **ZERO sidecars**, Wave 10+11 DIA/DDA, `dedicated_ms_encoder` + `detach_q5_upstream` | **1k** (`L4 bf16`, LIVE) | **40.0%** (`0.222`) | — | 17.3% *(MS 34.6%)* | 38.3% *(I_rad `0.451`)* | 32.1% (`0.249`) | **73.3%** *(103% @ 500)* | 73.6% (`0.516`) | 76.8% (`0.501`) | **FIRST-EVER `10/10` Causality** (Steps 500 & 1k!) + `RT=0.937`, `IM=0.707`, `DIA-DDA=0.353` |
-| **5b. `V8.5h compact_prog`** ([dir](../experiments/2026-12-16_2215_antigravity_presto-v85h-causal-guarded-3k-colab/README.md)) | Same 13.55M + 5-stage progressive | 1.5k (`T4 fp16`, STOPPED) | 12.3% | — | 7.7% | 15.0% | -21.9% | 21.7% | 59.5% | 76.7% | **Symmetry-collapsed** (`A*02:01 == B*07:02`, `asI=1.50` flat) |
+| **1. `v4.10 C2/C4`** ([dir](https://github.com/pirl-unc/presto/blob/main/experiments/2026-12-07_0855_antigravity_presto-v410-online-hnm-bio-prior-hardening/README.md)) | Warm-start, IMGT, thymic index, hardcoded KO anchors | 13k (`H100!`) | **95.4%** (`0.529`) | 93.3% (`0.217`) | 94.2% (`0.408`) | **104.1%** (`0.811`) | **79.5%** (`0.618`) | *(unquar.)* | **94.2%** (`0.661`) | 91.3% (`0.596`) | 8/9 anchored priors; exposed blind PU-HNM tail risk |
+| **2. `v5.0 W5B/W5C`** ([dir](https://github.com/pirl-unc/presto/blob/main/experiments/2026-12-08_0740_antigravity_presto-v50-phase12-unified-biophysics-causal-negs/README.md)) | IMGT `union58`, 9-mer core, anchored priors | 3k (`H100!`) | 92.6% (`0.514`) | **100.8%** (`0.234`) | 86.5% (`0.375`) | **100.4%** (`0.782`) | 71.9% (`0.560`) | **129.8%** (`0.377`) | 92.9% (`0.652`) | 92.7% (`0.605`) | 8–9/9 priors; InfoNCE + decoy curriculum breakthrough |
+| **3a. `V6_v3` / `V6.5 L`** ([V6](https://github.com/pirl-unc/presto/blob/main/experiments/2026-12-12_1110_antigravity_presto-v6-v4-codex-mechanistic/README.md), [V6.5](https://github.com/pirl-unc/presto/blob/main/experiments/2026-12-13_1120_antigravity_presto-v65-dual-geom-latent-and-scale/README.md)) | **From scratch** (5.3–16M), IMGT 58-slot + 9-mer core | 4–6k (`A100`) | 89.4% (`0.496`) | **103.7%** (`0.241`) | **96.2%** *(MS)* | 95.9% (`0.748`) | 60.9% (`0.474`) | 81.8% (`0.238`) | 92.5% (`0.649`) | **94.9%** (`0.620`) | Seq-only PASS; Q1 **102–134%** SoTA; Chk II `0.876` |
+| **3b. `V6_v4` @ 1k** ([dir](https://github.com/pirl-unc/presto/blob/main/experiments/2026-12-12_1110_antigravity_presto-v6-v4-codex-mechanistic/README.md)) | Same `V6` @ 1k *(convergence speed ref)* | 1k (`L4`) | 67.0% | — | **55.8%** *(MS)* | **87.1%** (`0.679`) | **52.8%** (`0.407`) | 63.2% | 86.5% | 92.7% | Chk II `0.893`; shows IMGT 9-mer 2–3× convergence speed |
+| **4. `V8.5c` @ 500** ([dir](https://github.com/pirl-unc/presto/blob/main/experiments/2026-12-15_2230_antigravity_presto-v85c-protected-core-h100/README.md)) | **ZERO sidecars / ZERO IMGT / ZERO 9-mer**, Wave 10 | 500 (`T4`) | *(early)* | — | *(early)* | *(bias bug)* | *(early)* | **143.8%** (`0.417`) | *(early)* | *(early)* | Native seq-only CRISPR KO/TEIPP/Cys PASS; `I_radio HL = +0.529` |
+| **5a. `V8.5h joint_causal`** ([dir](https://github.com/pirl-unc/presto/blob/main/experiments/2026-12-16_2215_antigravity_presto-v85h-causal-guarded-3k-colab/README.md)) | **ZERO sidecars**, Wave 10+11 DIA/DDA, `dedicated_ms_encoder` + `detach_q5_upstream` | **1k** (`L4 bf16`, LIVE) | **40.0%** (`0.222`) | — | 17.3% *(MS 34.6%)* | 38.3% *(I_rad `0.451`)* | 32.1% (`0.249`) | **73.3%** *(103% @ 500)* | 73.6% (`0.516`) | 76.8% (`0.501`) | **FIRST-EVER `10/10` Causality** (Steps 500 & 1k!) + `RT=0.937`, `IM=0.707`, `DIA-DDA=0.353` |
+| **5b. `V8.5h compact_prog`** ([dir](https://github.com/pirl-unc/presto/blob/main/experiments/2026-12-16_2215_antigravity_presto-v85h-causal-guarded-3k-colab/README.md)) | Same 13.55M + 5-stage progressive | 1.5k (`T4 fp16`, STOPPED) | 12.3% | — | 7.7% | 15.0% | -21.9% | 21.7% | 59.5% | 76.7% | **Symmetry-collapsed** (`A*02:01 == B*07:02`, `asI=1.50` flat) |
 
 ![Normalized Predictive Trajectory and Causality Progression Across Presto Eras](figures/lineage/01_presto_era_sota_trajectory.png)
 
@@ -61,7 +61,7 @@ Every `%` below uses the **exact same canonical external specialist denominators
 
 ## 4. Controlled Causal Non-Interference Evidence (`V8.5g`)
 
-In [`2026-12-16_1625_antigravity_presto-v85g-causal-noninterference-ablation`](../experiments/2026-12-16_1625_antigravity_presto-v85g-causal-noninterference-ablation/README.md) (`S_2.6M`, 300 steps, exact same seed & streaming pools), adding **`dedicated_ms_encoder=True`** eliminated Stage-1 MS→MHC poisoning (`IC50 I` at Step 45: `+1.7%` vs `-33.9%` on shared-encoder `progressive_soft`), and **`detach_q5_upstream=True`** rescued Stage 4–5 `HL74` (`17.1% → 55.7%`), `IC50 II` (`-0.5% → 18.0%`), and `CD8+` (`66.8% → 74.8%`). Early Stage-2 Fisher EWC (`progressive_causal_ewc`) hurt by anchoring an under-converged stability state (`7.3%`).
+In [`2026-12-16_1625_antigravity_presto-v85g-causal-noninterference-ablation`](https://github.com/pirl-unc/presto/blob/main/experiments/2026-12-16_1625_antigravity_presto-v85g-causal-noninterference-ablation/README.md) (`S_2.6M`, 300 steps, exact same seed & streaming pools), adding **`dedicated_ms_encoder=True`** eliminated Stage-1 MS→MHC poisoning (`IC50 I` at Step 45: `+1.7%` vs `-33.9%` on shared-encoder `progressive_soft`), and **`detach_q5_upstream=True`** rescued Stage 4–5 `HL74` (`17.1% → 55.7%`), `IC50 II` (`-0.5% → 18.0%`), and `CD8+` (`66.8% → 74.8%`). Early Stage-2 Fisher EWC (`progressive_causal_ewc`) hurt by anchoring an under-converged stability state (`7.3%`).
 
 ![Presto V8.5g 4-Arm Causal Non-Interference Ablation](figures/lineage/02_v85g_causal_noninterference_ablation.png)
 

@@ -65,9 +65,19 @@ _ENZYME_TO_GENES: dict[str, tuple[str, ...]] = {
     "cathepsin_l": ("CTSL",),
     "ctsl": ("CTSL",),
     "cathepsin_b": ("CTSB",),
+    "ctsb": ("CTSB",),
+    "cathepsin_d": ("CTSD",),
+    "ctsd": ("CTSD",),
+    "cathepsin_e": ("CTSE",),
+    "ctse": ("CTSE",),
+    "cathepsin_g": ("CTSG",),
+    "ctsg": ("CTSG",),
     "cathepsin_k": ("CTSK",),
+    "ctsk": ("CTSK",),
     "cathepsin_v": ("CTSV",),
+    "ctsv": ("CTSV",),
     "legumain": ("LGMN",),
+    "lgmn": ("LGMN",),
     "erap1": ("ERAP1",),
     "erap2": ("ERAP2",),
     "tap": ("TAP1", "TAP2"),
@@ -89,12 +99,39 @@ _INTERVENTION_TO_TARGETS: dict[str, tuple[str, ...]] = {
     "epoxomicin": ("PSMB5", "PSMB8", "PSMB9", "PSMB10"),
     "bortezomib": ("PSMB5", "PSMB8"),
     "carfilzomib": ("PSMB5", "PSMB8"),
+    "proteasome": ("PSMB5", "PSMB6", "PSMB7", "PSMB8", "PSMB9", "PSMB10"),
+    "proteasome_inhibitor": ("PSMB5", "PSMB6", "PSMB7", "PSMB8", "PSMB9", "PSMB10"),
     "erap1_inhibitor": ("ERAP1",),
     "erap2_inhibitor": ("ERAP2",),
     "palbociclib": ("CDK4", "CDK6"),
+    "cdk4_6_inhibitor": ("CDK4", "CDK6"),
     "mek_inhibitor": ("MAP2K1", "MAP2K2"),
     "trametinib": ("MAP2K1", "MAP2K2"),
+    "tlr2_amplivant_vs_tlr3_polyic": ("TLR2", "TLR3"),
+    "polyic": ("TLR3",),
+    "amplivant": ("TLR2",),
 }
+
+_POSITIVE_INTERVENTION_PREFIXES: tuple[str, ...] = (
+    "transfection:",
+    "transduction:",
+    "overexpression:",
+    "oe:",
+    "agonist:",
+    "activation:",
+    "rescue:",
+)
+_NEGATIVE_INTERVENTION_PREFIXES: tuple[str, ...] = (
+    "knockout:",
+    "ko:",
+    "knockdown:",
+    "kd:",
+    "inhibitor:",
+    "inhibition:",
+    "antagonist:",
+    "drug:",
+    "depletion:",
+)
 
 
 def _segment_sequence(seq: str, max_len: int = 512) -> tuple[str, ...]:
@@ -168,17 +205,51 @@ def resolve_enzyme_sequences(enzyme_name: str, *, max_len: int = 512) -> tuple[s
     return tuple(out)
 
 
-@lru_cache(maxsize=128)
-def resolve_intervention_sequences(name: str, *, max_len: int = 512) -> tuple[str, ...]:
-    """Resolve a pharmacological intervention to its molecular target protein sequence(s)."""
-    key = str(name or "").strip().lower().replace("-", "_").replace(" ", "_")
+@lru_cache(maxsize=256)
+def parse_intervention_name_and_sign(
+    name: str, *, max_len: int = 512
+) -> tuple[tuple[str, ...], float]:
+    """Resolve an intervention string into ``(target_sequences, biological_sign)``.
+
+    Strips structured action prefixes stored in Hitlist/Presto corpora:
+      - ``transfection:``, ``transduction:``, ``overexpression:``, ``agonist:`` -> ``+1.0``
+      - ``knockout:``, ``knockdown:``, ``inhibitor:``, ``antagonist:``, ``drug:`` -> ``-1.0``
+        (with TLR agonist drugs like ``amplivant`` / ``polyic`` mapped to ``+1.0``).
+    """
+    raw = str(name or "").strip()
+    if not raw:
+        return (), -1.0
+    low = raw.lower()
+    sign = -1.0
+    body = raw
+    for pref in _POSITIVE_INTERVENTION_PREFIXES:
+        if low.startswith(pref):
+            sign = 1.0
+            body = raw[len(pref) :].strip()
+            break
+    else:
+        for pref in _NEGATIVE_INTERVENTION_PREFIXES:
+            if low.startswith(pref):
+                sign = -1.0
+                body = raw[len(pref) :].strip()
+                break
+    key = body.lower().replace("-", "_").replace(" ", "_")
+    if key in ("tlr2_amplivant_vs_tlr3_polyic", "polyic", "amplivant"):
+        sign = 1.0
     genes = _INTERVENTION_TO_TARGETS.get(key)
     if genes is None:
-        return resolve_gene_sequences(name, max_len=max_len)
+        return resolve_gene_sequences(body, max_len=max_len), sign
     out: list[str] = []
     for g in genes:
         out.extend(resolve_gene_sequences(g, max_len=max_len))
-    return tuple(out)
+    return tuple(out), sign
+
+
+@lru_cache(maxsize=256)
+def resolve_intervention_sequences(name: str, *, max_len: int = 512) -> tuple[str, ...]:
+    """Resolve a pharmacological/genetic intervention to its molecular target sequence(s)."""
+    seqs, _ = parse_intervention_name_and_sign(name, max_len=max_len)
+    return seqs
 
 
 @lru_cache(maxsize=128)

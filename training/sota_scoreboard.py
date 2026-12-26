@@ -1,9 +1,9 @@
-"""Canonical ``% of Best External Specialist SoTA``, cross-stage interference, and causality audit.
+"""Task-specific external references, cross-stage interference, and causality audit.
 
 Provides ONE single source of truth across every Presto V8 trainer, micro-benchmark, and
 multi-seed ensemble evaluator for:
-  1. Verified external specialist SoTA baselines across MHC-I, MHC-II, CD8+, CD4+, and Half-Life.
-  2. Automatic ``% of Best External SoTA`` conversion (per metric + MHC-I/II/T-cell/Overall).
+  1. Selected external baselines for binding, presentation, CD8+ and half-life.
+  2. Percentages relative to these references, with raw CD4+ AUROC reported separately.
   3. Cross-stage interference drift detection (tracking peak-so-far vs. current across every
      upstream stage output: MS physics, DIA/DDA, binding/stability, presentation, and T-cell).
   4. Biological plausibility & causal mechanism pass/fail scorecard (pure sequence-only class
@@ -16,8 +16,9 @@ from __future__ import annotations
 import math
 from typing import Any, Mapping, Sequence
 
-#: Verified external specialist baselines on the exact canonical held-out VAL panels
-#: (never modified or extrapolated; test_accessed = False).
+#: Held-out VAL only. See experiments/2026-12-18_0710_codex_presto-recovery-controls
+#: for the external score replay. Macro AUROC averages four CD8+ or three CD4+
+#: assay families. Pooled AUROC includes all rows and has a different reference.
 CANONICAL_EXTERNAL_SOTA: dict[str, dict[str, Any]] = {
     "ppv_1to99_I_pres": {
         "label": "MHC-I 1:99 Pres",
@@ -39,11 +40,19 @@ CANONICAL_EXTERNAL_SOTA: dict[str, dict[str, Any]] = {
         "tool": "NetMHCIIpan_4.3_EL",
         "score": 0.4333,
     },
+    "ppv_1to999_II_pres": {
+        "label": "MHC-II 1:999 Pres",
+        "group": "mhc_ii_999",
+        "tool": "NetMHCIIpan_4.3_EL",
+        "score": 0.2417,
+    },
     "ic50_i": {
         "label": "MHC-I Exact IC50",
         "group": "mhc_i",
-        "tool": "MHCflurry_2.5_BA",
-        "score": 0.7794,
+        "tool": "NetMHCpan_4.2_BA",
+        "score": 0.7584,
+        "alt_tool": "MHCflurry_2.5_BA",
+        "alt_score": 0.7794,
     },
     "ic50_ii": {
         "label": "MHC-II Exact IC50",
@@ -52,39 +61,88 @@ CANONICAL_EXTERNAL_SOTA: dict[str, dict[str, Any]] = {
         "score": 0.7779,
     },
     "hl_clean74_rho": {
-        "label": "MHC-I Clean HL74",
+        "label": "MHC-I Half-Life (within detector)",
         "group": "mhc_i",
         "tool": "NetMHCstabpan_1.0",
         "score": 0.2903,
-        "alt_tool": "BigMHC_EL",
-        "alt_score": 0.4100,
     },
     "cd8_macro_auc": {
         "label": "CD8+ T-cell (Macro)",
         "group": "tcell",
         "tool": "BigMHC_IM",
-        "score": 0.7013,
-        "fallback_key": "cd8_auc",
+        "score": 0.6735,
     },
-    "cd4_macro_auc": {
-        "label": "CD4+ T-cell (Macro)",
-        "group": "tcell",
-        "tool": "NetMHCIIpan_4.3_EL",
-        "score": 0.6524,
-        "fallback_key": "cd4_auc",
+    "cd8_auc": {
+        "label": "CD8+ T-cell (Pooled)",
+        "group": "tcell_pooled",
+        "tool": "BigMHC_IM",
+        "score": 0.7013,
     },
 }
 
-#: Core 7 headline outputs averaged into ``overall_7metric_avg_pct`` (excludes optional 1:999).
-HEADLINE_7_KEYS: tuple[str, ...] = (
+#: EL scores measured against other endpoints are diagnostics only.
+_PRESENTATION_PROXIES = {
+    "hl_clean74_rho": ("BigMHC_EL", 0.4100),
+    "cd4_macro_auc": ("NetMHCIIpan_4.3_EL", 0.6454),
+    "cd4_auc": ("NetMHCIIpan_4.3_EL", 0.6524),
+}
+
+#: Complete pinned external SoTA references across all 15 primary, cross-species, and MS-physics
+#: held-out validation benchmarks (canonical TEST strictly sealed, test_accessed = False).
+#: Cross-species & Half-Life II references directly re-verified on exact held-out splits in
+#: experiments/reports/verified_external_sota_xsp_hlii_2026-12-24.json.
+EXTENDED_EXTERNAL_SOTA: dict[str, dict[str, Any]] = {
+    **{
+        k: {"label": v["label"], "tool": v["tool"], "score": v["score"]}
+        for k, v in CANONICAL_EXTERNAL_SOTA.items()
+        if k != "cd8_auc"
+    },
+    "half_life_class_ii": {
+        "label": "MHC-II Half-Life (n=28)",
+        "tool": "NetMHCIIpan_4.3_BA",
+        "score": 0.5413,
+    },
+    "cd4_macro_auc": {
+        "label": "CD4+ T-cell (Macro)",
+        "tool": "NetMHCIIpan_4.3_EL",
+        "score": 0.6454,
+    },
+    "cattle_clsI_zero_flank": {
+        "label": "Cattle MHC-I (BoLA-6*013:01 zf)",
+        "tool": "NetMHCpan_4.2_EL",
+        "score": 0.9455,
+    },
+    "chicken_clsII_zero_flank": {
+        "label": "Zero-Shot Chicken MHC-II (BLB*02:01 zf)",
+        "tool": "NetMHCIIpan_4.3_BA",
+        "score": 0.6029,
+    },
+    "pig_clsI_zero_flank": {
+        "label": "Pig 15-Allele MHC-I (SLA zf)",
+        "tool": "NetMHCpan_4.2_EL",
+        "score": 0.8922,
+    },
+    "rt_unseen_study": {
+        "label": "Retention Time (unseen study)",
+        "tool": "AlphaPeptDeep_1.5.1",
+        "score": 0.9211,
+    },
+    "im_within_run": {
+        "label": "Ion Mobility (within-run)",
+        "tool": "AlphaPeptDeep_1.5.1",
+        "score": 0.9529,
+    },
+}
+
+MATCHED_6_KEYS = (
     "ppv_1to99_I_pres",
     "ppv_1to99_II_pres",
     "ic50_i",
     "ic50_ii",
     "hl_clean74_rho",
     "cd8_macro_auc",
-    "cd4_macro_auc",
 )
+HEADLINE_7_KEYS = (*MATCHED_6_KEYS, "cd4_macro_auc")
 
 #: Upstream metrics tracked for cross-stage interference across progressive stages.
 INTERFERENCE_TRACKED_KEYS: tuple[tuple[str, str], ...] = (
@@ -121,16 +179,43 @@ def _get_nested(rec: Mapping[str, Any], dotted_key: str) -> float | None:
     return _finite(cur)
 
 
+def clean_hl74_correlation(isolated: Mapping[str, Mapping[str, Any]], metric: str) -> float | None:
+    """Weight correlations within each detector on the canonical 74-row panel."""
+    total = 0.0
+    for detector, count in (("fluorescence", 39), ("radioactivity", 35)):
+        entry = isolated.get(f"I__{detector}__clean", {})
+        value = _finite(entry.get(metric))
+        if entry.get("n") != count or value is None:
+            return None
+        total += count * value
+    return round(total / 74, 4)
+
+
+def tcell_family_macro_auc(
+    isolated: Mapping[str, Mapping[str, Any]], mhc_class: str
+) -> float | None:
+    """Average the same assay families as the matched external validation scores."""
+    families = ["pmhc_multimer", "soluble_factor_release", "activation_or_proliferation"]
+    if mhc_class == "I":
+        families.append("cytotoxicity")
+    values = []
+    for family in families:
+        entry = isolated.get(f"{mhc_class}__{family}", {})
+        value = _finite(entry.get("track_auroc"))
+        if value is None:
+            return None
+        values.append(round(value, 4))
+    return round(sum(values) / len(values), 4)
+
+
 def compute_sota_scoreboard(val_rec: Mapping[str, Any]) -> dict[str, Any]:
-    """Compute per-output and class-grouped ``% of Best External Specialist SoTA``."""
+    """Keep the legacy percentage fields while reporting the selected reference by name."""
     metrics: dict[str, dict[str, Any]] = {}
     grp_pcts: dict[str, list[float]] = {"mhc_i": [], "mhc_ii": [], "tcell": []}
-    headline_pcts: list[float] = []
+    percentages: dict[str, float] = {}
 
     for key, spec in CANONICAL_EXTERNAL_SOTA.items():
         raw = _finite(val_rec.get(key))
-        if raw is None and "fallback_key" in spec:
-            raw = _finite(val_rec.get(str(spec["fallback_key"])))
         if raw is None:
             continue
         ref = float(spec["score"])
@@ -151,18 +236,129 @@ def compute_sota_scoreboard(val_rec: Mapping[str, Any]) -> dict[str, Any]:
             grp = str(spec["group"])
             if grp in grp_pcts:
                 grp_pcts[grp].append(pct)
-            if key in HEADLINE_7_KEYS:
-                headline_pcts.append(pct)
+            percentages[key] = pct
+
+    for key, aggregation in (("cd4_macro_auc", "Macro"), ("cd4_auc", "Pooled")):
+        raw = _finite(val_rec.get(key))
+        if raw is not None:
+            metrics[key] = {
+                "label": f"CD4+ T-cell ({aggregation})",
+                "raw": round(raw, 4),
+                "ref_tool": None,
+                "ref_score": None,
+                "pct_of_sota": None,
+            }
+    for key, (tool, score) in _PRESENTATION_PROXIES.items():
+        if key in metrics:
+            metrics[key]["presentation_proxy"] = {"tool": tool, "score": score}
 
     def _mean(xs: list[float]) -> float | None:
         return round(sum(xs) / len(xs), 1) if xs else None
 
+    def _complete_mean(keys: Sequence[str]) -> float | None:
+        if not all(key in percentages for key in keys):
+            return None
+        return _mean([percentages[key] for key in keys])
+
+    def _complete_min(keys: Sequence[str]) -> float | None:
+        if not all(key in percentages for key in keys):
+            return None
+        return round(min(percentages[key] for key in keys), 1)
+
+    mean_6 = _complete_mean(MATCHED_6_KEYS)
+    xsp = val_rec.get("cross_species_val")
+    xsp_zf_vals: list[float] = []
+    if isinstance(xsp, Mapping):
+        for cohort in xsp.values():
+            if isinstance(cohort, Mapping):
+                zv = _finite(cohort.get("auroc_pres_zero_flank", cohort.get("auroc_pres")))
+                if zv is not None:
+                    xsp_zf_vals.append(zv)
+    xsp_zf_mean = round(sum(xsp_zf_vals) / len(xsp_zf_vals), 4) if xsp_zf_vals else None
+    hl_ii_rho = _finite(val_rec.get("half_life_class_ii"))
+    if hl_ii_rho is None and isinstance(val_rec.get("isolated_half_life"), Mapping):
+        iso_hl = val_rec["isolated_half_life"]
+        c2_fl = iso_hl.get("II__fluorescence__clean")
+        if isinstance(c2_fl, Mapping):
+            hl_ii_rho = _finite(c2_fl.get("spearman"))
+    w11_raw = val_rec.get("wave11_probes")
+    w11: Mapping[str, Any] = w11_raw if isinstance(w11_raw, Mapping) else {}
+    ext_raw: dict[str, float | None] = {
+        **{k: _finite(val_rec.get(k)) for k in CANONICAL_EXTERNAL_SOTA if k != "cd8_auc"},
+        "half_life_class_ii": hl_ii_rho,
+        "cd4_macro_auc": _finite(val_rec.get("cd4_macro_auc")),
+        "cattle_clsI_zero_flank": (
+            _finite(
+                xsp["cattle_clsI_BoLA_6_013_01"].get(
+                    "auroc_pres_zero_flank", xsp["cattle_clsI_BoLA_6_013_01"].get("auroc_pres")
+                )
+            )
+            if isinstance(xsp, Mapping)
+            and isinstance(xsp.get("cattle_clsI_BoLA_6_013_01"), Mapping)
+            else None
+        ),
+        "chicken_clsII_zero_flank": (
+            _finite(
+                xsp["chicken_clsII_BLB_02_01"].get(
+                    "auroc_pres_zero_flank", xsp["chicken_clsII_BLB_02_01"].get("auroc_pres")
+                )
+            )
+            if isinstance(xsp, Mapping) and isinstance(xsp.get("chicken_clsII_BLB_02_01"), Mapping)
+            else None
+        ),
+        "pig_clsI_zero_flank": (
+            _finite(
+                xsp["pig_clsI_SLA_1_04_01_bag15"].get(
+                    "auroc_pres_zero_flank", xsp["pig_clsI_SLA_1_04_01_bag15"].get("auroc_pres")
+                )
+            )
+            if isinstance(xsp, Mapping)
+            and isinstance(xsp.get("pig_clsI_SLA_1_04_01_bag15"), Mapping)
+            else None
+        ),
+        "rt_unseen_study": _finite(w11.get("rt_unseen_study_val_spearman")),
+        "im_within_run": _finite(w11.get("im_val_within_run_spearman")),
+    }
+    extended_pct_sota: dict[str, dict[str, Any]] = {}
+    xsp_pcts: list[float] = []
+    for ek, espec in EXTENDED_EXTERNAL_SOTA.items():
+        rv = ext_raw.get(ek)
+        if rv is None:
+            continue
+        eref = float(espec["score"])
+        epct = round(100.0 * rv / eref, 1) if eref > 0 else None
+        extended_pct_sota[ek] = {
+            "label": str(espec["label"]),
+            "ref_tool": str(espec["tool"]),
+            "ref_score": eref,
+            "raw": round(rv, 4),
+            "pct_of_sota": epct,
+        }
+        if epct is not None and ek in (
+            "cattle_clsI_zero_flank",
+            "chicken_clsII_zero_flank",
+            "pig_clsI_zero_flank",
+        ):
+            xsp_pcts.append(epct)
     return {
         "metrics": metrics,
+        "extended_pct_sota": extended_pct_sota,
         "mhc_i_avg_pct": _mean(grp_pcts["mhc_i"]),
         "mhc_ii_avg_pct": _mean(grp_pcts["mhc_ii"]),
         "tcell_avg_pct": _mean(grp_pcts["tcell"]),
-        "overall_7metric_avg_pct": _mean(headline_pcts),
+        "matched_6metric_avg_pct": mean_6,
+        "mean_6_pct_sota": mean_6,
+        "min_6_pct_sota": _complete_min(MATCHED_6_KEYS),
+        "overall_7metric_avg_pct": _complete_mean(HEADLINE_7_KEYS),
+        "half_life_class_i_pct_sota": percentages.get("hl_clean74_rho"),
+        "half_life_class_ii_rho": hl_ii_rho,
+        "half_life_class_ii_pct_sota": (
+            extended_pct_sota["half_life_class_ii"]["pct_of_sota"]
+            if "half_life_class_ii" in extended_pct_sota
+            else None
+        ),
+        "cross_species_zero_flank_mean_auroc": xsp_zf_mean,
+        "cross_species_zero_flank_mean_pct_sota": _mean(xsp_pcts),
     }
 
 
@@ -321,6 +517,17 @@ def compute_biological_causality_scorecard(val_rec: Mapping[str, Any]) -> dict[s
             "rho < 0.95 & max_diff > 0.01",
         )
 
+    flk = mech.get("flank_missingness_shortcut")
+    if isinstance(flk, Mapping):
+        flk_max = _finite(flk.get("max_abs_shift"))
+        if flk_max is not None:
+            _add(
+                "flank_missingness_no_shortcut",
+                flk_max < 0.25,
+                flk_max,
+                "max_abs_shift < 0.25",
+            )
+
     n_tot = len(checks)
     n_pass = sum(1 for c in checks.values() if c["pass"])
     return {
@@ -336,13 +543,15 @@ def format_sota_summary_line(
     interference: Mapping[str, Any] | None = None,
     causality: Mapping[str, Any] | None = None,
 ) -> str:
-    """Format a compact single-line ``% of External SoTA`` + interference + causality summary."""
+    """Show reference percentages and label any raw AUROCs separately."""
     m = scoreboard.get("metrics") or {}
 
     def _fmt(k: str, tag: str) -> str:
         e = m.get(k)
-        if not e or e.get("pct_of_sota") is None:
+        if not e:
             return f"{tag}=n/a"
+        if e.get("pct_of_sota") is None:
+            return f"{tag}_AUROC={e['raw']:.4f}" if e.get("raw") is not None else f"{tag}=n/a"
         return f"{tag}={e['pct_of_sota']:.1f}%"
 
     parts = [
@@ -350,15 +559,20 @@ def format_sota_summary_line(
         _fmt("ppv_1to99_II_pres", "1:99_II"),
         _fmt("ic50_i", "IC50_I"),
         _fmt("ic50_ii", "IC50_II"),
-        _fmt("hl_clean74_rho", "HL74"),
+        _fmt("hl_clean74_rho", "HalfLife_I"),
         _fmt("cd8_macro_auc", "CD8"),
         _fmt("cd4_macro_auc", "CD4"),
     ]
+
+    def _group(key: str) -> str:
+        value = scoreboard.get(key)
+        return f"{value}%" if value is not None else "n/a"
+
     cls_str = (
-        f"Grp[I={scoreboard.get('mhc_i_avg_pct')}% "
-        f"II={scoreboard.get('mhc_ii_avg_pct')}% "
-        f"TC={scoreboard.get('tcell_avg_pct')}% "
-        f"All7={scoreboard.get('overall_7metric_avg_pct')}%]"
+        f"Grp[I={_group('mhc_i_avg_pct')} "
+        f"II={_group('mhc_ii_avg_pct')} "
+        f"Matched6={_group('matched_6metric_avg_pct')} "
+        f"All7={_group('overall_7metric_avg_pct')}]"
     )
     extra = ""
     if causality and causality.get("total", 0) > 0:
@@ -370,14 +584,18 @@ def format_sota_summary_line(
             extra += f" | INTERFERENCE_ALERT[{al_s}]"
         else:
             extra += f" | Interference=OK(max_drop={interference.get('max_drop', 0.0):.3f})"
-    return f"[v6-sota%] {' '.join(parts)} | {cls_str}{extra}"
+    return f"[v6-reference] {' '.join(parts)} | {cls_str}{extra}"
 
 
 __all__ = [
     "CANONICAL_EXTERNAL_SOTA",
+    "EXTENDED_EXTERNAL_SOTA",
     "HEADLINE_7_KEYS",
+    "MATCHED_6_KEYS",
     "INTERFERENCE_TRACKED_KEYS",
     "compute_biological_causality_scorecard",
+    "clean_hl74_correlation",
+    "tcell_family_macro_auc",
     "compute_sota_scoreboard",
     "compute_stage_interference_report",
     "format_sota_summary_line",

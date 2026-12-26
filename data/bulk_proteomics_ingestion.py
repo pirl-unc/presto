@@ -138,8 +138,10 @@ def build_bulk_proteomics_4enzyme_shard(
     include_unmodified_only: bool = True,
 ) -> dict[str, Any]:
     """Build balanced 4-protease ``bulk_observation`` Parquet shard from Hitlist 2.109.0."""
-    import pyarrow.compute as pc
+    import pyarrow.compute as _pc
     import pyarrow.parquet as pq
+
+    pc: Any = _pc
 
     bdir = Path(hitlist_bundle_dir)
     rng = random.Random(int(seed))

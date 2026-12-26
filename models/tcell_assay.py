@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import cast
+
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -169,7 +171,7 @@ class TCellAssayLayer(nn.Module):
     def _features(self, hidden, track):
         vectors = [hidden]
         for axis in AXES:
-            factor = self.factors[axis][getattr(track, axis)]
+            factor = cast(nn.ParameterDict, self.factors[axis])[getattr(track, axis)]
             vectors.append(factor.expand(*hidden.shape[:-1], self.embedding_dim))
         return torch.cat(vectors, dim=-1)
 
@@ -304,8 +306,9 @@ class TCellStagedHead(nn.Module):
         )
         # Zero-init final linear only (exact 0.0 step-0 residual over calibrated 3-supply
         # floor, with full aligned O(1) step-1 gradient and zero scalar-gate saddle point).
-        nn.init.zeros_(self.tcr_mlp[-1].weight)
-        nn.init.zeros_(self.tcr_mlp[-1].bias)
+        tcr_out = cast(nn.Linear, self.tcr_mlp[-1])
+        nn.init.zeros_(tcr_out.weight)
+        nn.init.zeros_(tcr_out.bias)
         if self.class_specific_tcr and "II" in self.mhc_classes:
             self.tcr_norm_ii = nn.LayerNorm(in_width)
             self.tcr_mlp_ii = nn.Sequential(
@@ -315,8 +318,9 @@ class TCellStagedHead(nn.Module):
                 nn.LayerNorm(d_model),
                 nn.Linear(d_model, 1),
             )
-            nn.init.zeros_(self.tcr_mlp_ii[-1].weight)
-            nn.init.zeros_(self.tcr_mlp_ii[-1].bias)
+            tcr_ii_out = cast(nn.Linear, self.tcr_mlp_ii[-1])
+            nn.init.zeros_(tcr_ii_out.weight)
+            nn.init.zeros_(tcr_ii_out.bias)
         # Strictly non-negative (softplus) class-specific biological cascade supply weights:
         # calibrated logistic slopes (~0.37 bind + ~0.37 stab + ~0.26 no-flank presentation).
         # Under class_specific_tcr=True, Class II omits unsupervised half_life so Class II
@@ -437,6 +441,7 @@ class TCellStagedHead(nn.Module):
         """Score a swapped assay with gradients only to its class-specific coreceptor offset."""
         source = CORECEPTORS.index(observed)
         target = CORECEPTORS.index(swapped)
+        assert self.context_proj is not None
         shared = self.context_proj.weight[0, self.coreceptor_slice]
         offsets = self.coreceptor_offsets[mhc_class]
         baseline = measured_logit.float() - offsets[source] + shared[target] - shared[source]
@@ -446,7 +451,7 @@ class TCellStagedHead(nn.Module):
         total = self.global_bias.squeeze(0)
         for axis in AXES:
             val = getattr(track, axis)
-            axis_dict = self.track_biases[axis]
+            axis_dict = cast(nn.ParameterDict, self.track_biases[axis])
             if val in axis_dict:
                 total = total + axis_dict[val].squeeze(0)
             elif not allow_unknown:
@@ -456,7 +461,9 @@ class TCellStagedHead(nn.Module):
     def track_bias_l2(self) -> torch.Tensor:
         """Mean squared magnitude of factorized track intercepts (shrinks prevalence drift)."""
         sq = [
-            param.squeeze(0).pow(2) for axis in AXES for param in self.track_biases[axis].values()
+            param.squeeze(0).pow(2)
+            for axis in AXES
+            for param in cast(nn.ParameterDict, self.track_biases[axis]).values()
         ]
         if not sq:
             return self.global_bias.new_zeros(())

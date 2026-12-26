@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field, replace
 from functools import lru_cache
 import math
-from typing import Any, Sequence
+from typing import Any, Generic, Sequence, TypeVar, cast
 
 import numpy as np
 import torch
@@ -120,15 +120,32 @@ class _FlatValueRef:
         self.idx = idx
 
 
-class _LazyPooledMap:
+_K = TypeVar("_K")
+
+
+def _zero_init_last_linear(seq: nn.Sequential) -> None:
+    last = seq[-1]
+    assert isinstance(last, nn.Linear)
+    nn.init.zeros_(last.weight)
+    if last.bias is not None:
+        nn.init.zeros_(last.bias)
+
+
+def _first_linear_in_features(seq: nn.Sequential) -> int:
+    first = seq[0]
+    assert isinstance(first, nn.Linear)
+    return int(first.in_features)
+
+
+class _LazyPooledMap(Generic[_K]):
     """Dict-compatible view over concatenated `(N, D)` pooled embeddings with zero eager unbind."""
 
     __slots__ = ("pooled_all", "name_to_idx", "_cache", "_zero_row")
 
-    def __init__(self, pooled_all: torch.Tensor, name_to_idx: dict[str, int]) -> None:
+    def __init__(self, pooled_all: torch.Tensor, name_to_idx: dict[_K, int]) -> None:
         self.pooled_all = pooled_all
         self.name_to_idx = name_to_idx
-        self._cache: dict[str, torch.Tensor] = {}
+        self._cache: dict[_K, torch.Tensor] = {}
         self._zero_row: torch.Tensor | None = None
 
     def __len__(self) -> int:
@@ -146,7 +163,7 @@ class _LazyPooledMap:
     def keys(self):
         return self.name_to_idx.keys()
 
-    def __getitem__(self, key: str) -> torch.Tensor:
+    def __getitem__(self, key: _K) -> torch.Tensor:
         t = self._cache.get(key)
         if t is None:
             idx = self.name_to_idx[key]
@@ -154,7 +171,7 @@ class _LazyPooledMap:
             self._cache[key] = t
         return t
 
-    def get(self, key: str | None, default: Any = None) -> Any:
+    def get(self, key: _K | None, default: Any = None) -> Any:
         if key is None or key not in self.name_to_idx:
             return default
         return self[key]
@@ -169,14 +186,18 @@ class _LazyPooledMap:
 
     def gather(
         self,
-        names: Sequence[str | None],
+        names: Sequence[_K | None],
         *,
         allow_none_zero: bool = False,
     ) -> torch.Tensor:
         """Gather embeddings for `names` in a single `index_select` GPU kernel."""
         dev = self.pooled_all.device
         if not allow_none_zero:
-            idxs = [self.name_to_idx[n] for n in names]  # type: ignore[index]
+            idxs: list[int] = []
+            for n in names:
+                if n is None:
+                    raise KeyError(None)
+                idxs.append(self.name_to_idx[n])
             return self.pooled_all.index_select(0, torch.tensor(idxs, dtype=torch.long, device=dev))
         n_total = self.pooled_all.size(0)
         has_miss = False
@@ -368,6 +389,10 @@ class _SpanTensorIndex:
         if contiguous and expected == flat.size(0):
             return flat
         return flat.index_select(0, torch.tensor(idxs, dtype=torch.long, device=flat.device))
+
+
+_EncodedMap = dict[str, torch.Tensor] | _LazyPooledMap[str]
+_StatesMap = dict[str, torch.Tensor] | _LazyStatesMap
 
 
 @dataclass(frozen=True)
@@ -1360,6 +1385,7 @@ class Presto(nn.Module):
                     dropout=config.dropout,
                     pocket_slot_scheme=config.imgt_pocket_slot_scheme,
                 )
+        self._class_one_hot: torch.Tensor
         self.register_buffer("_class_one_hot", torch.eye(2), persistent=False)
         if self.has_pmhc:
             if config.groove_segment_embedding:
@@ -1457,8 +1483,7 @@ class Presto(nn.Module):
                         nn.Dropout(config.dropout),
                         nn.Linear(config.d_model, config.d_model),
                     )
-                    nn.init.zeros_(self.pmhc_pfr_mlp[-1].weight)
-                    nn.init.zeros_(self.pmhc_pfr_mlp[-1].bias)
+                    _zero_init_last_linear(self.pmhc_pfr_mlp)
             if config.pmhc_refine:
                 with torch.random.fork_rng(devices=[]):
                     self.pmhc_refine = nn.Sequential(
@@ -1468,8 +1493,7 @@ class Presto(nn.Module):
                         nn.Dropout(config.dropout),
                         nn.Linear(config.d_ff, config.d_model),
                     )
-                    nn.init.zeros_(self.pmhc_refine[-1].weight)
-                    nn.init.zeros_(self.pmhc_refine[-1].bias)
+                    _zero_init_last_linear(self.pmhc_refine)
         source_width = (2 * config.d_model + 6) if config.source_context else 0
         self.context_width = (
             (3 * config.d_model if self.has_tcr else 0)
@@ -1526,8 +1550,7 @@ class Presto(nn.Module):
                     nn.GELU(),
                     nn.Linear(max(32, config.d_model // 2), 1),
                 )
-                nn.init.zeros_(self.elution_pmhc_mlp[-1].weight)
-                nn.init.zeros_(self.elution_pmhc_mlp[-1].bias)
+                _zero_init_last_linear(self.elution_pmhc_mlp)
                 if config.elution_pocket_bilinear and not config.unified_pocket_bilinear:
                     with torch.random.fork_rng(devices=[]):
                         self.elution_pocket_bilinear = DirectPocketBilinearHead(
@@ -1569,8 +1592,7 @@ class Presto(nn.Module):
                         nn.GELU(),
                         nn.Linear(max(32, config.d_model // 2), 1),
                     )
-                nn.init.zeros_(self.elution_mhc_abundance_mlp[-1].weight)
-                nn.init.zeros_(self.elution_mhc_abundance_mlp[-1].bias)
+                _zero_init_last_linear(self.elution_mhc_abundance_mlp)
                 if config.imgt_allele_assay_offset:
                     with torch.random.fork_rng(devices=[]):
                         self.elution_mhc_abundance_pocket = IMGTPocketScalarOffset(
@@ -1973,13 +1995,18 @@ class Presto(nn.Module):
     def _zero(self, length: int) -> torch.Tensor:
         return self.encoder.embedding.weight.new_zeros(length)
 
+    def _harmonized_apm_state(self) -> HarmonizedAPCState:
+        assert isinstance(self.apm_state, HarmonizedAPCState)
+        return self.apm_state
+
     def _component_score(self, endpoint, part, features):
         domain = quantity_domain(endpoint)
-        head = (
-            self.quantity_scores[domain][part]
-            if domain is not None
-            else getattr(self, "ms_score" if part == "ms_response" else f"{part}_score")
-        )
+        if domain is not None:
+            domain_scores = self.quantity_scores[domain]
+            assert isinstance(domain_scores, nn.ModuleDict)
+            head = domain_scores[part]
+        else:
+            head = getattr(self, "ms_score" if part == "ms_response" else f"{part}_score")
         return head(features).squeeze(-1)
 
     def _candidate_mean(self, endpoint, scores):
@@ -2008,7 +2035,7 @@ class Presto(nn.Module):
             factor = math.log(2) if transform == "log2" else math.log(10)
         return (torch.logsumexp(scores * factor, 0) - math.log(len(scores))) / factor
 
-    def _encode(self, rows: Sequence[Observation]):
+    def _encode(self, rows: Sequence[Observation]) -> tuple[_EncodedMap, _StatesMap]:
         prepacked = getattr(self, "_prepacked_encode_buckets", None)
         prepacked_row_ids = getattr(self, "_prepacked_row_ids", None)
         prevalid_ids = getattr(self, "_prevalidated_row_ids", None)
@@ -2146,7 +2173,7 @@ class Presto(nn.Module):
         self,
         groove1: str,
         groove2: str,
-        states: dict[str, torch.Tensor],
+        states: _StatesMap,
         mhc_class: str = "I",
         *,
         same_chain: bool | None = None,
@@ -2185,9 +2212,9 @@ class Presto(nn.Module):
     def _batch_groove_states_and_pockets(
         self,
         allele_keys: list[tuple[str, str, str]],
-        states: Any,
+        states: _StatesMap,
         groove_cache: dict[tuple[str, str, str], torch.Tensor],
-        pocket_cache: dict[tuple[str, str], torch.Tensor] | None,
+        pocket_cache: dict[tuple[str, str, int], torch.Tensor] | None,
     ) -> None:
         """Compute groove states and optional pocket pools for all unique alleles in one batch."""
         missing = [k for k in allele_keys if k not in groove_cache]
@@ -2212,18 +2239,17 @@ class Presto(nn.Module):
 
         seg0 = self.groove_segment.weight[0] if self.config.groove_segment_embedding else None
         seg1 = self.groove_segment.weight[1] if self.config.groove_segment_embedding else None
-        is_lazy = isinstance(states, _LazyStatesMap)
 
         g_pad_chunks: list[torch.Tensor] = []
         dst_order: list[int] = []
         for (l1, l2), idxs in by_pair_len.items():
-            if is_lazy:
+            if isinstance(states, _LazyStatesMap):
                 g1_b = states.gather_fixed_len([missing[i][0] for i in idxs], l1)
                 g2_b = states.gather_fixed_len([missing[i][1] for i in idxs], l2)
             else:
                 g1_b = torch.stack([states[missing[i][0]] for i in idxs], dim=0)
                 g2_b = torch.stack([states[missing[i][1]] for i in idxs], dim=0)
-            if seg0 is not None:
+            if seg0 is not None and seg1 is not None:
                 g1_b = g1_b + seg0
                 g2_b = g2_b + seg1
             g_b = torch.cat([g1_b, g2_b], dim=1)  # (M_grp, l1+l2, D)
@@ -2303,7 +2329,7 @@ class Presto(nn.Module):
         queries: torch.Tensor,
         unique_grooves: list[torch.Tensor],
         allele_indices: torch.Tensor,
-        allele_groups: list[tuple[int, torch.Tensor]],
+        allele_groups: list[tuple[int, torch.Tensor]] | None,
         *,
         precomputed_grooves: tuple[torch.Tensor, bool, torch.Tensor | None, torch.Tensor | None]
         | None = None,
@@ -2361,7 +2387,7 @@ class Presto(nn.Module):
             v_all = v_u.index_select(0, allele_indices)
             attn_mask = (
                 None
-                if same_g_len
+                if (same_g_len or pos_g is None or g_lens_t is None)
                 else (pos_g < g_lens_t.index_select(0, allele_indices).unsqueeze(1))
                 .unsqueeze(1)
                 .unsqueeze(2)
@@ -2378,7 +2404,7 @@ class Presto(nn.Module):
                 v_c = v_u.index_select(0, al_c)
                 attn_mask = (
                     None
-                    if same_g_len
+                    if (same_g_len or pos_g is None or g_lens_t is None)
                     else (pos_g < g_lens_t.index_select(0, al_c).unsqueeze(1))
                     .unsqueeze(1)
                     .unsqueeze(2)
@@ -2812,7 +2838,10 @@ class Presto(nn.Module):
         rows: Sequence[Observation],
         target_dev: torch.device,
         target_dtype: torch.dtype,
-    ) -> dict[tuple[str, str | None, str | None, bool | None, bool | None, str], torch.Tensor]:
+    ) -> (
+        dict[tuple[str, str | None, str | None, bool | None, bool | None, str], torch.Tensor]
+        | _LazyPooledMap[tuple[str, str | None, str | None, bool | None, bool | None, str]]
+    ):
         """Batch JunctionCleavageCNN.score_tensors once per MHC class across the full batch."""
         if not (self.config.elution_flank_cnn_w12 and hasattr(self, "elution_flank_cnn")):
             return {}
@@ -2899,13 +2928,13 @@ class Presto(nn.Module):
     def _precompute_interactions(
         self,
         rows: Sequence[Observation],
-        states: dict[str, torch.Tensor],
+        states: _StatesMap,
         *,
-        encoded: dict[str, torch.Tensor] | None = None,
+        encoded: _EncodedMap | None = None,
         id_probs_cache: dict[tuple[str, Any], list[float]] | None = None,
-        pocket_cache: dict[tuple[str, str], torch.Tensor] | None = None,
-        batch_caches: dict[str, dict] | None = None,
-    ) -> dict[tuple[str, str, str, str], torch.Tensor]:
+        pocket_cache: dict[tuple[str, str, int], torch.Tensor] | None = None,
+        batch_caches: dict[str, Any] | None = None,
+    ) -> dict[tuple[str, str, str, str], torch.Tensor] | _SpanTensorIndex:
         """Batch known-class residue cross-attentions, IMGT pocket heads, and pMHC MLPs."""
         if not self.has_pmhc:
             return {}
@@ -2947,7 +2976,9 @@ class Presto(nn.Module):
         need_assay_tracks: dict[
             tuple[str, Any], set[tuple[str, str, str, str, tuple[float, ...]]]
         ] = {}
-        buckets: dict[tuple[int, str], list[tuple[Any, list, str, str]]] = {}
+        buckets: dict[
+            tuple[int, str], list[tuple[Any, list[tuple[int, str, list[float]]], str, str]]
+        ] = {}
         seen: set[tuple[str, str, str, str]] = set()
         mixed_key_plan: dict[
             tuple[str, str, str, str],
@@ -3072,8 +3103,6 @@ class Presto(nn.Module):
         )
         target_dev = first_state.device if first_state is not None else self.device
         target_dtype = first_state.dtype if first_state is not None else torch.float32
-        is_lazy_pooled = isinstance(encoded, _LazyPooledMap)
-        is_lazy_states = isinstance(states, _LazyStatesMap)
 
         if batch_caches is not None:
             flank_cache = self._precompute_flank_cnn(rows, target_dev, target_dtype)
@@ -3083,7 +3112,7 @@ class Presto(nn.Module):
         if batch_caches is not None and encoded is not None and need_elut_ab_mlp and all_alleles:
             ab_mlp_cache = batch_caches.setdefault("elut_ab_mlp", {})
             al_list = list(all_alleles.keys())
-            if is_lazy_pooled:
+            if isinstance(encoded, _LazyPooledMap):
                 al_pairs = torch.cat(
                     [
                         encoded.gather([g1 for g1, _ in al_list]),
@@ -3121,7 +3150,7 @@ class Presto(nn.Module):
                         seen_gg.add(gk)
                         gg_keys.append(gk)
             if gg_keys:
-                if is_lazy_pooled:
+                if isinstance(encoded, _LazyPooledMap):
                     gg_g1 = encoded.gather([k[0] for k in gg_keys])
                     gg_g2 = encoded.gather([k[1] for k in gg_keys])
                 else:
@@ -3232,11 +3261,11 @@ class Presto(nn.Module):
             bucket_pan_id_rows: list[tuple[int, ...]] = []
             allele_idx_rows: list[int] = []
             by_allele_pos: dict[int, list[int]] = {}
-            pep_core_ids_memo: dict[str, list[tuple[int, ...]]] = {}
-            pep_pfr_memo: dict[str, list[list[float]]] = {}
+            pep_core_ids_memo: dict[tuple[str, int, int, int], list[tuple[int, ...]]] = {}
+            pep_pfr_memo: dict[tuple[str, int, int, int], list[list[float]]] = {}
             # Collect unique peptides in this bucket first so we can gather ALL cores in ONE op!
-            uniq_pep_order: list[tuple[str, list]] = []
-            pep_to_uniq_idx: dict[str, int] = {}
+            uniq_pep_order: list[tuple[str, list[tuple[int, str, list[float]]]]] = []
+            pep_to_uniq_idx: dict[tuple[str, int, int, int], int] = {}
             item_pep_uniq_idx: list[int] = []
             offset = 0
             for key, reg_cands, g1, g2 in items:
@@ -3252,7 +3281,7 @@ class Presto(nn.Module):
                             pan_ids_tuple = imgt_pan_class_aa_ids(g1, g2, mhc_class)
                             pan_id_memo[g_key] = pan_ids_tuple
                         bucket_pan_id_rows.append(pan_ids_tuple)
-                pep = key[0] if isinstance(key[0], str) else key[0][0]
+                pep: str = key[0] if isinstance(key[0], str) else key[0][0]
                 if pmhc_hidden_cache is not None and self.config.pmhc_pfr_conditioning:
                     if isinstance(key[0], str):
                         all_unique_peps.setdefault((pep, mhc_class), reg_cands)
@@ -3284,7 +3313,7 @@ class Presto(nn.Module):
             all_identity_single = all(
                 len(rc) == 1 and rc[0][0] == 0 and rc[0][1] == pep for pep, rc in uniq_pep_order
             )
-            if is_lazy_states and all_identity_single:
+            if isinstance(states, _LazyStatesMap) and all_identity_single:
                 uniq_q_all = states.gather_fixed_len([pep for pep, _ in uniq_pep_order], q_len_b)
                 if len(item_pep_uniq_idx) == len(uniq_pep_order) and item_pep_uniq_idx == list(
                     range(len(uniq_pep_order))
@@ -3331,7 +3360,7 @@ class Presto(nn.Module):
                         )
                     uniq_pep_spans.append((u_off, u_off + n_rc))
                     u_off += n_rc
-                if is_lazy_states:
+                if isinstance(states, _LazyStatesMap):
                     all_cores_t = states.gather_fixed_len(uniq_core_names, q_len_b)
                 else:
                     all_cores_t = torch.stack([states[c] for c in uniq_core_names], dim=0)
@@ -3393,7 +3422,7 @@ class Presto(nn.Module):
                 _g_lens: torch.Tensor | None = g_lens_t_b,
                 _pos_g: torch.Tensor | None = pos_g_b,
                 _allele_idx: torch.Tensor = allele_idx_t,
-                _allele_groups: list[tuple[int, torch.Tensor]] = allele_groups,
+                _allele_groups: list[tuple[int, torch.Tensor]] | None = allele_groups,
                 _core_ids: torch.Tensor | None = core_ids_t,
                 _unique_pan: torch.Tensor | None = unique_pan_ids_t,
                 _mhc_cls: str = mhc_class,
@@ -3470,19 +3499,26 @@ class Presto(nn.Module):
                 else None
             )
             if has_unified_pb:
-                direct_dg_all, elution_pb_all, stability_pb_all = (
-                    self.unified_pocket_bilinear.forward_all(
-                        core_ids_t,
-                        None,
-                        pfr_t,
-                        mhc_class,
-                        need_affinity=(direct_dg_cache is not None and has_direct_dg),
-                        need_elution=(elution_pb_cache is not None and need_elution_pb),
-                        need_stability=(stability_pb_cache is not None and need_stability_pb),
-                        unique_pan_groove_ids=unique_pan_ids_t,
-                        allele_indices=allele_idx_t,
+                need_aff = direct_dg_cache is not None and has_direct_dg
+                need_elut = elution_pb_cache is not None and need_elution_pb
+                need_stab = stability_pb_cache is not None and need_stability_pb
+                if need_aff or need_elut or need_stab:
+                    assert core_ids_t is not None and pfr_t is not None
+                    direct_dg_all, elution_pb_all, stability_pb_all = (
+                        self.unified_pocket_bilinear.forward_all(
+                            core_ids_t,
+                            None,
+                            pfr_t,
+                            mhc_class,
+                            need_affinity=need_aff,
+                            need_elution=need_elut,
+                            need_stability=need_stab,
+                            unique_pan_groove_ids=unique_pan_ids_t,
+                            allele_indices=allele_idx_t,
+                        )
                     )
-                )
+                else:
+                    direct_dg_all = elution_pb_all = stability_pb_all = None
             else:
                 direct_dg_all = (
                     self.direct_pocket_bilinear(
@@ -3524,11 +3560,11 @@ class Presto(nn.Module):
                     else None
                 )
             cache.add_bucket(pooled, spans)
-            if direct_dg_all is not None:
+            if direct_dg_all is not None and direct_dg_cache is not None:
                 direct_dg_cache.add_bucket(direct_dg_all, spans)
-            if elution_pb_all is not None:
+            if elution_pb_all is not None and elution_pb_cache is not None:
                 elution_pb_cache.add_bucket(elution_pb_all, spans)
-            if stability_pb_all is not None:
+            if stability_pb_all is not None and stability_pb_cache is not None:
                 stability_pb_cache.add_bucket(stability_pb_all, spans)
 
             if pmhc_hidden_cache is not None and spans:
@@ -3548,7 +3584,7 @@ class Presto(nn.Module):
                 reassem_pooled_spans: list[tuple[tuple[str, str, str, str], int, int]] = []
                 reassem_cls_is_ii: list[int] = []
                 reassem_off = 0
-                if pmhc_hidden_cache is not None and all_pooled_spans:
+                if pmhc_hidden_cache is not None and encoded is not None and all_pooled_spans:
                     raw_pooled_cat = (
                         all_pooled_chunks[0]
                         if len(all_pooled_chunks) == 1
@@ -3637,7 +3673,7 @@ class Presto(nn.Module):
         # Single merged post-interaction pass across ALL (q_len, mhc_class) buckets:
         # runs pmhc_pfr_mlp, pmhc_fusion, pmhc_refine, assay_layer, elution_pmhc_mlp,
         # and half_life ONCE as big Tensor Core GEMMs instead of 10-14 tiny per-q_len passes!
-        if pmhc_hidden_cache is not None and all_pooled_spans:
+        if pmhc_hidden_cache is not None and encoded is not None and all_pooled_spans:
             pooled_global = (
                 all_pooled_chunks[0]
                 if len(all_pooled_chunks) == 1
@@ -3719,7 +3755,7 @@ class Presto(nn.Module):
             tail_g1_names: list[str] = []
             tail_g2_names: list[str] = []
             tail_tp_rows: list[tuple[float, ...]] = []
-            pock_to_idx: dict[tuple[str, str], int] = {}
+            pock_to_idx: dict[tuple[str, str, int], int] = {}
             pock_vecs: list[torch.Tensor] = []
             al_to_idx: dict[tuple[str, str, str], int] = {}
             al_vecs: list[torch.Tensor] = []
@@ -3757,7 +3793,7 @@ class Presto(nn.Module):
                 if pfr_off is None:
                     all_have_pfr = False
                 pock_i = None
-                if all_have_pock:
+                if all_have_pock and pocket_cache is not None:
                     pk = (g1, g2, 1 if mc == "I" else 0)
                     pv = pocket_cache.get(pk)
                     if pv is None:
@@ -3769,7 +3805,7 @@ class Presto(nn.Module):
                             pock_to_idx[pk] = pock_i
                             pock_vecs.append(pv)
                 al_i = None
-                if all_have_al:
+                if all_have_al and allele_enc_cache_ref is not None:
                     ak = (g1, g2, mc)
                     av = allele_enc_cache_ref.get(ak)
                     if av is None:
@@ -3792,7 +3828,7 @@ class Presto(nn.Module):
                     if not exact_1to1_pooled:
                         reg_to_pooled_idx.extend(range(start_i, end_i))
                     reg_to_tail_idx.extend([ti] * n_reg)
-                    if all_have_pfr:
+                    if all_have_pfr and pfr_off is not None:
                         reg_to_pfr_idx.extend(range(pfr_off, pfr_off + n_reg))
                     if all_have_gg and gg_cache_post is not None:
                         gg_k = (g1, g2, 1 if mc == "I" else 0)
@@ -3808,9 +3844,9 @@ class Presto(nn.Module):
                                 gg_open_c_list.append(gp["open_c"])
                         if all_have_gg and gg_i is not None:
                             reg_to_gg_idx.extend([gg_i] * n_reg)
-                    if all_have_pock:
+                    if all_have_pock and pock_i is not None:
                         reg_to_pock_idx.extend([pock_i] * n_reg)
-                    if all_have_al:
+                    if all_have_al and al_i is not None:
                         reg_to_al_idx.extend([al_i] * n_reg)
                     h_cls_is_ii.extend([is_ii_v] * n_reg)
                     hk = (pep, g1, g2, mc, tp)
@@ -3863,7 +3899,7 @@ class Presto(nn.Module):
                     if row_slot_pooled < 0
                     else pooled_global.index_select(0, packed_idx[row_slot_pooled])
                 )
-                if is_lazy_pooled:
+                if isinstance(encoded, _LazyPooledMap):
                     t_g1 = encoded.gather(tail_g1_names)
                     t_g2 = encoded.gather(tail_g2_names)
                 else:
@@ -3965,18 +4001,19 @@ class Presto(nn.Module):
                     else None
                 )
                 pmhc_hidden_cache.add_bucket(hidden_all, h_spans)
-                for ep, sc_t in ep_scores_all.items():
-                    assay_score_cache.add_bucket(
-                        sc_t, [((ep, hk), hs, he) for hk, hs, he in h_spans]
-                    )
-                if elut_res_all is not None:
+                if assay_score_cache is not None:
+                    for ep, sc_t in ep_scores_all.items():
+                        assay_score_cache.add_bucket(
+                            sc_t, [((ep, hk), hs, he) for hk, hs, he in h_spans]
+                        )
+                if elut_res_all is not None and elut_pmhc_res_cache is not None:
                     elut_pmhc_res_cache.add_bucket(elut_res_all, h_spans)
-                if hl_all is not None:
+                if hl_all is not None and hl_head_cache is not None:
                     hl_head_cache.add_bucket(hl_all, h_spans)
         return cache
 
     def _precompute_identities(
-        self, rows: Sequence[Observation], encoded: dict[str, torch.Tensor]
+        self, rows: Sequence[Observation], encoded: _EncodedMap
     ) -> tuple[dict[tuple[str, Any], torch.Tensor], dict[tuple[str, Any], list[float]]]:
         """Batch all identity-head projections and GPU->CPU softmax transfers once per batch."""
         if not self.identity_heads:
@@ -4128,11 +4165,14 @@ class Presto(nn.Module):
         return value, weights
 
     class _PoolRegistersBinding:
-        def __get__(self, instance, owner=None):
+        def __get__(self, instance: Presto | None, owner: type[Presto] | None = None):
+            cls = (
+                owner if owner is not None else (type(instance) if instance is not None else Presto)
+            )
             if instance is None:
-                return owner._pool_registers_impl
+                return cls._pool_registers_impl
             return lambda scores, direction, *, mode=None, mhc_class=None, beta_scale=None: (
-                owner._pool_registers_impl(
+                cls._pool_registers_impl(
                     scores,
                     direction,
                     mode=instance.config.register_pooling_mode if mode is None else mode,
@@ -4584,7 +4624,7 @@ class Presto(nn.Module):
         elution_direct_res: torch.Tensor | None = None,
         precomputed_stability: torch.Tensor | None = None,
         precomputed_pmhc_res: torch.Tensor | None = None,
-        exogenous_loading: bool = False,
+        exogenous_loading: bool | float = False,
         beta_scale=None,
     ):
         """Elution logit with binding/stability entering only via their own scores.
@@ -4594,6 +4634,7 @@ class Presto(nn.Module):
         endpoints themselves); higher affinity (lower value) raises the logit.
         """
         affinity_endpoint = self.config.elution_affinity_endpoint
+        assert affinity_endpoint is not None
         affinity = (
             precomputed_affinity
             if precomputed_affinity is not None
@@ -4780,7 +4821,7 @@ class Presto(nn.Module):
         precomputed_affinity: torch.Tensor | None,
         *,
         precomputed_stability: torch.Tensor | None = None,
-        batch_caches: dict[str, dict] | None = None,
+        batch_caches: dict[str, Any] | None = None,
         row_proc_cache: dict[tuple[Any, ...], dict[str, Any]] | None = None,
         proc_cache_key: tuple[Any, ...] | None = None,
     ):
@@ -4799,7 +4840,7 @@ class Presto(nn.Module):
                     if self.config.source_context
                     else encoded[row_v.peptide]
                 )
-                shift, state_diagnostics = self.apm_state.compute_state_and_supply(
+                shift, state_diagnostics = self._harmonized_apm_state().compute_state_and_supply(
                     components, cell, mhc_class, source_vector
                 )
                 class_processing = class_processing + shift
@@ -4869,10 +4910,13 @@ class Presto(nn.Module):
 
         selection = None
         if self.harmonized_apc and state_diagnostics is not None:
-            selection = self.apm_state.compute_selection(state_diagnostics["state"], hidden)
+            selection = self._harmonized_apm_state().compute_selection(
+                state_diagnostics["state"], hidden
+            )
         shared_terms = None
         if self.config.elution_shared_processing and shared_inv is not None:
             aff_ep = self.config.elution_affinity_endpoint
+            assert aff_ep is not None and precomputed_affinity is not None
             allele_groove_cache = (
                 batch_caches.setdefault("shared_allele_groove", {})
                 if batch_caches is not None
@@ -4913,7 +4957,7 @@ class Presto(nn.Module):
             encoded_raw, tok_raw = self._encode(bulk_rows)
         encoded = {k: v.detach() for k, v in encoded_raw.items()}
         token_states = {k: v.detach() for k, v in tok_raw.items()}
-        ctx_width = int(self.elution_processing[0].in_features) - int(self.config.d_model)
+        ctx_width = _first_linear_in_features(self.elution_processing) - int(self.config.d_model)
         flank_scores_batch = None
         if self.config.elution_flank_cnn_w12 and hasattr(self, "elution_flank_cnn") and bulk_rows:
             sample_t = encoded[bulk_rows[0].peptide]
@@ -5210,6 +5254,7 @@ class Presto(nn.Module):
                 if self.config.pmhc_refine:
                     hidden = hidden + self.pmhc_refine(hidden)
             if contextual and not staged and not tcell_panel:
+                assert context is not None
                 hidden = self.context_fusion(
                     torch.cat([hidden, context.expand(len(hidden), -1)], -1)
                 )
@@ -5305,6 +5350,7 @@ class Presto(nn.Module):
                 precomputed_affinity = None
                 if self.config.elution_shared_processing or direct_dg is not None or use_biophys:
                     aff_ep = self.config.elution_affinity_endpoint
+                    assert aff_ep is not None
                     if use_biophys:
                         precomputed_affinity = self.assay_layer.score_from_dg(
                             _biophys_dg_for_ep(aff_ep), aff_ep
@@ -5330,7 +5376,7 @@ class Presto(nn.Module):
                     self.biophysics_core.predict_kinetic_encoded(
                         "half_life", bio_lat, mhc_class, include_assay_offset=False
                     )
-                    if (self.elution_stability and use_biophys)
+                    if (self.elution_stability and use_biophys and bio_lat is not None)
                     else None
                 )
 
@@ -5410,6 +5456,7 @@ class Presto(nn.Module):
                             junc_attn * torch.stack(det_pool_list, dim=0)
                         )
                 else:
+                    assert processing_context is not None
                     (
                         class_processing,
                         selection,
@@ -5513,6 +5560,7 @@ class Presto(nn.Module):
                 if junc_attn_weights is not None:
                     terms["candidate_junction_weights"] = junc_attn_weights
             elif tcell_panel:
+                assert context is not None
                 track_outputs = (
                     None
                     if fast_single_tcell
@@ -5596,7 +5644,7 @@ class Presto(nn.Module):
                         self.biophysics_core.predict_kinetic_encoded(
                             "half_life", bio_lat, mhc_class, include_assay_offset=False
                         ).detach()
-                        if use_biophys
+                        if use_biophys and bio_lat is not None
                         else self._half_life_intrinsic_scores(
                             hidden,
                             direct_dg,
@@ -5833,6 +5881,7 @@ class Presto(nn.Module):
                                 weight * pos_by_track[selected_tcell.key]
                             )
                         else:
+                            assert track_outputs is not None
                             for key, values in track_outputs.items():
                                 positivity = pos_by_track[key]
                                 ordinal = torch.stack(
@@ -5961,6 +6010,7 @@ class Presto(nn.Module):
                             )
                             tcell_panel[selected_tcell.key].append(weight * positivity)
                         else:
+                            assert track_outputs is not None
                             for key, values in track_outputs.items():
                                 positivity, _ = self._pool_registers(
                                     pos_by_track[key],
@@ -5995,6 +6045,7 @@ class Presto(nn.Module):
                 else:
                     # Diagnostics use a registry-stable reference track so the observed
                     # output descriptor cannot alter biological computation or attention.
+                    assert track_outputs is not None
                     diagnostic_key = next(iter(tcell_panel))
                     scores = track_outputs[diagnostic_key]["positivity"]
                     value, attention = self._pool_registers(
@@ -6019,7 +6070,7 @@ class Presto(nn.Module):
                         tcell_panel[key].append(weight * positivity)
                         tcell_intensity_panel[key].append(weight * ordinal)
             else:
-                if use_biophys and row.endpoint in KINETIC_ENDPOINTS:
+                if use_biophys and bio_lat is not None and row.endpoint in KINETIC_ENDPOINTS:
                     tm0_off = (
                         self._pocket_scalar_offset(
                             self.biophysics_core.tm0_pocket, mhc, mhc_class, hidden.device
@@ -6140,7 +6191,11 @@ class Presto(nn.Module):
                     )
                     else None
                 )
-                if precomp_track_key is not None and precomp_track_key in track_score_cache:
+                if (
+                    track_score_cache is not None
+                    and precomp_track_key is not None
+                    and precomp_track_key in track_score_cache
+                ):
                     assay_scores = track_score_cache[precomp_track_key]
                     if direct_dg is not None:
                         assay_scores = assay_scores + self.assay_layer.signed_scale(
@@ -6260,12 +6315,12 @@ class Presto(nn.Module):
     def _precompute_row_processing(
         self,
         rows: Sequence[Observation],
-        encoded: dict[str, torch.Tensor],
-        token_states: dict[str, torch.Tensor],
+        encoded: _EncodedMap,
+        token_states: _StatesMap,
         *,
-        id_logits_cache: dict[tuple[str, Any], dict[str, torch.Tensor]] | None,
+        id_logits_cache: dict[tuple[str, Any], torch.Tensor] | None,
         id_probs_cache: dict[tuple[str, Any], list[float]] | None,
-        batch_caches: dict[str, dict],
+        batch_caches: dict[str, Any],
     ) -> None:
         """Batch row-level MS alkylation deltas and staged elution processing across all rows.
 
@@ -6350,7 +6405,6 @@ class Presto(nn.Module):
                         ms_assay_cache[id(r)] = d_val
 
         # 1b. Batch ms_fusion + ms_score across all ms_response rows (len(rows) >= 4)
-        is_lazy_pooled = isinstance(encoded, _LazyPooledMap)
         if self.has_ms and len(rows) >= 4:
             ms_rows_by_domain: dict[str | None, list[tuple[Observation, bool]]] = {}
             cov_names = self.config.acquisition_features
@@ -6386,7 +6440,7 @@ class Presto(nn.Module):
                 for dom, items_m in ms_rows_by_domain.items():
                     any_det = any(d for _, d in items_m)
                     all_det = all(d for _, d in items_m)
-                    if is_lazy_pooled and (all_det or not any_det):
+                    if isinstance(encoded, _LazyPooledMap) and (all_det or not any_det):
                         pep_mat = encoded.gather([r_m.peptide for r_m, _ in items_m])
                         if all_det:
                             pep_mat = pep_mat.detach()
@@ -6416,11 +6470,13 @@ class Presto(nn.Module):
                     else:
                         ms_in = pep_mat
                     ms_h = self.ms_fusion(ms_in)
-                    head = (
-                        self.quantity_scores[dom]["ms_response"]
-                        if dom is not None
-                        else self.ms_score
-                    )
+                    if dom is not None:
+                        dom_scores = self.quantity_scores[dom]
+                        assert isinstance(dom_scores, nn.ModuleDict)
+                        head = dom_scores["ms_response"]
+                    else:
+                        head = self.ms_score
+                        assert isinstance(head, nn.Module)
                     ms_vec = head(ms_h).squeeze(-1)
                     elut_delta_flat: torch.Tensor | None = None
                     if has_alk and alk_flat_ms is not None and alk_flat_el is not None:
@@ -6661,7 +6717,7 @@ class Presto(nn.Module):
             n_items = len(items_list)
             d_m = self.config.d_model
             zero_d = first_emb.new_zeros(d_m)
-            if is_lazy_pooled:
+            if isinstance(encoded, _LazyPooledMap):
                 pep_mat = encoded.gather([w[1].peptide for w in items_list])
             else:
                 pep_mat = torch.stack([encoded[w[1].peptide] for w in items_list], dim=0)
@@ -6670,7 +6726,7 @@ class Presto(nn.Module):
                 ctx_parts.append(first_emb.new_zeros((n_items, 3 * d_m)))
             src_mat: torch.Tensor | None = None
             if self.config.source_context and self.has_cellular:
-                if is_lazy_pooled:
+                if isinstance(encoded, _LazyPooledMap):
                     sn_mat = encoded.gather(
                         [w[1].context.source_n for w in items_list], allow_none_zero=True
                     )
@@ -6712,6 +6768,7 @@ class Presto(nn.Module):
                 pctx_all = ctx_all
             p_feat_all = torch.cat([pep_mat, pctx_all], dim=-1)
 
+            token_states_dict = cast(dict[str, torch.Tensor], token_states)
             use_flat_mode = allow_flat and (self.harmonized_apc or not self.config.state_bottleneck)
             if use_flat_mode:
                 # End-to-end flat-tensor processing pipeline (zero unbind / re-stack!)
@@ -6745,9 +6802,11 @@ class Presto(nn.Module):
                         )
                     else:
                         src_vec_all = pep_mat
-                    apc_shift_vec, apc_states_mat = self.apm_state.compute_state_and_supply_flat(
-                        [(w[4], w[5], w[2]) for w in items_list],
-                        src_vec_all,
+                    apc_shift_vec, apc_states_mat = (
+                        self._harmonized_apm_state().compute_state_and_supply_flat(
+                            [(w[4], w[5], w[2]) for w in items_list],
+                            src_vec_all,
+                        )
                     )
                     base_proc_vec = base_proc_vec + apc_shift_vec
 
@@ -6755,18 +6814,20 @@ class Presto(nn.Module):
                     junc_vec = self.elution_junction.forward_flat(
                         [(w[1], w[2]) for w in items_list],
                         apc_states_mat,
-                        token_states,
+                        token_states_dict,
                     )
                     base_proc_vec = base_proc_vec + junc_vec
 
                 shared_flat: dict[str, Any] | None = None
                 if self.config.elution_shared_processing:
-                    shared_flat = self.elution_shared.compute_allele_invariant_batch(
+                    raw_shared_flat = self.elution_shared.compute_allele_invariant_batch(
                         [(w[1], w[6], w[2], w[5], None) for w in items_list],
-                        token_states,
+                        token_states_dict,
                         apc_states_mat=apc_states_mat,
                         return_flat=True,
                     )
+                    assert isinstance(raw_shared_flat, dict)
+                    shared_flat = raw_shared_flat
                     base_proc_vec = base_proc_vec + shared_flat["supply_shifts"]
 
                 if self.config.elution_flank_cnn_w12 and hasattr(self, "elution_flank_cnn"):
@@ -6814,7 +6875,7 @@ class Presto(nn.Module):
                 }
 
             # 2a. Batched elution_processing score (grouped by MHC class)
-            base_proc: list[torch.Tensor | None] = [None] * n_items
+            base_proc_opt: list[torch.Tensor | None] = [None] * n_items
             for mc in ("I", "II"):
                 idxs = [i for i, w in enumerate(items_list) if w[2] == mc]
                 if not idxs:
@@ -6837,7 +6898,9 @@ class Presto(nn.Module):
                     scores = self.elution_processing[2](self.elution_processing[1](h_p)).squeeze(-1)
                 scores_u = scores.unbind(0)
                 for pos, i in enumerate(idxs):
-                    base_proc[i] = scores_u[pos]
+                    base_proc_opt[i] = scores_u[pos]
+            base_proc: list[torch.Tensor] = [t for t in base_proc_opt if t is not None]
+            assert len(base_proc) == n_items
 
             # 2b. Batched apm_state (harmonized APC)
             state_diags: list[dict | None] = [None] * n_items
@@ -6859,7 +6922,7 @@ class Presto(nn.Module):
                 else:
                     src_vec_all = pep_mat
                 src_vec_u = src_vec_all.unbind(0)
-                apc_batch_out = self.apm_state.compute_state_and_supply_batch(
+                apc_batch_out = self._harmonized_apm_state().compute_state_and_supply_batch(
                     [(w[4], w[5], w[2], src_vec_u[i]) for i, w in enumerate(items_list)]
                 )
                 for i, (shift, sd) in enumerate(apc_batch_out):
@@ -6879,11 +6942,11 @@ class Presto(nn.Module):
                         (
                             w[1],
                             w[2],
-                            state_diags[i]["state"] if state_diags[i] is not None else None,
+                            sd["state"] if (sd := state_diags[i]) is not None else None,
                         )
                         for i, w in enumerate(items_list)
                     ],
-                    token_states,
+                    token_states_dict,
                 )
                 for i, (corr, jt) in enumerate(j_batch_out):
                     base_proc[i] = base_proc[i] + corr
@@ -6899,12 +6962,13 @@ class Presto(nn.Module):
                             w[6],
                             w[2],
                             w[5],
-                            state_diags[i]["state"] if state_diags[i] is not None else None,
+                            sd["state"] if (sd := state_diags[i]) is not None else None,
                         )
                         for i, w in enumerate(items_list)
                     ],
-                    token_states,
+                    token_states_dict,
                 )
+                assert isinstance(sh_batch_out, list)
                 for i, sh in enumerate(sh_batch_out):
                     base_proc[i] = base_proc[i] + sh["supply_shift"]
                     shared_invs[i] = sh
@@ -6977,8 +7041,8 @@ class Presto(nn.Module):
     def _precompute_staged_elution(
         self,
         elut_cands: list[tuple[Observation, Any, str, tuple[Any, ...], tuple[float, ...], list]],
-        encoded: dict[str, torch.Tensor],
-        batch_caches: dict[str, dict],
+        encoded: _EncodedMap,
+        batch_caches: dict[str, Any],
         *,
         proc_cache_override: dict | None = None,
         proc_flat_override: dict[str, Any] | None = None,
@@ -6995,6 +7059,7 @@ class Presto(nn.Module):
         if not pmhc_hidden_cache or (proc_flat is None and not proc_cache):
             return
         aff_ep = self.config.elution_affinity_endpoint
+        assert aff_ep is not None
         aff_dir = endpoint_spec(aff_ep).register_direction
         assay_score_cache = batch_caches.get("assay_score")
         direct_dg_cache = batch_caches.get("direct_dg")
@@ -7038,7 +7103,7 @@ class Presto(nn.Module):
                     continue
                 p_ref: Any = pkey_to_idx[pkey]
             else:
-                if pkey not in proc_cache:
+                if proc_cache is None or pkey not in proc_cache:
                     continue
                 p_ref = proc_cache[pkey]
             if not use_biophys and (
@@ -7078,34 +7143,40 @@ class Presto(nn.Module):
         if is_span_hidden:
             r_lens = [pmhc_hidden_cache.span_len(hk) for hk in h_keys]
             hidden_all = pmhc_hidden_cache.gather_keys(h_keys)
-            aff_all = (
-                None
-                if use_biophys
-                else assay_score_cache.gather_keys([(aff_ep, hk) for hk in h_keys])
-            )
-            direct_dg_all = direct_dg_cache.gather_keys(c_keys) if has_any_dg else None
+            if use_biophys:
+                aff_all: torch.Tensor | None = None
+            else:
+                assert assay_score_cache is not None
+                aff_all = assay_score_cache.gather_keys([(aff_ep, hk) for hk in h_keys])
+            if has_any_dg:
+                assert direct_dg_cache is not None
+                direct_dg_all: torch.Tensor | None = direct_dg_cache.gather_keys(c_keys)
+            else:
+                direct_dg_all = None
         else:
             r_lens = [pmhc_hidden_cache[hk].size(0) for hk in h_keys]
             hidden_all = torch.cat([pmhc_hidden_cache[hk] for hk in h_keys], dim=0)
-            aff_all = (
-                None
-                if use_biophys
-                else torch.cat([assay_score_cache[(aff_ep, hk)] for hk in h_keys], dim=0)
-            )
-            direct_dg_all = (
-                torch.cat([direct_dg_cache[ck] for ck in c_keys], dim=0) if has_any_dg else None
-            )
+            if use_biophys:
+                aff_all = None
+            else:
+                assert assay_score_cache is not None
+                aff_all = torch.cat([assay_score_cache[(aff_ep, hk)] for hk in h_keys], dim=0)
+            if has_any_dg:
+                assert direct_dg_cache is not None
+                direct_dg_all = torch.cat([direct_dg_cache[ck] for ck in c_keys], dim=0)
+            else:
+                direct_dg_all = None
         bio_lat_all: dict[str, torch.Tensor] | None = None
         if use_biophys:
-            spb_for_bio = (
-                (
+            if has_any_stab_pb:
+                assert stab_pb_cache is not None
+                spb_for_bio: torch.Tensor | None = (
                     stab_pb_cache.gather_keys(c_keys)
                     if isinstance(stab_pb_cache, _SpanTensorIndex)
                     else torch.cat([stab_pb_cache[ck] for ck in c_keys], dim=0)
                 )
-                if has_any_stab_pb
-                else None
-            )
+            else:
+                spb_for_bio = None
             bio_lat_all = self.biophysics_core.intrinsic_latents(
                 hidden_all, direct_dg=direct_dg_all, stability_pb=spb_for_bio
             )
@@ -7135,6 +7206,7 @@ class Presto(nn.Module):
         )
 
         # 1. Batched calibrated affinity with grad scaling
+        assert aff_all is not None
         if not use_biophys and direct_dg_all is not None:
             aff_all = aff_all + self.assay_layer.signed_scale(aff_ep) * direct_dg_all
         aff_all = self._apply_elution_affinity_grad_scale(aff_all)
@@ -7147,7 +7219,8 @@ class Presto(nn.Module):
             else:
                 apc_states = torch.stack([v[4]["state_diagnostics"]["state"] for v in valid], dim=0)
             apm_sel_all = (
-                self.apm_state.selection(hidden_all) * apc_states.index_select(0, reg_to_cand)
+                self._harmonized_apm_state().selection(hidden_all)
+                * apc_states.index_select(0, reg_to_cand)
             ).sum(-1)
 
         # 3. Batched shared processing allele-specific selection (1 GEMM + unique-allele grooves)
@@ -7321,12 +7394,14 @@ class Presto(nn.Module):
         # 4. Batched pmhc_res and stability register scores
         pmhc_res_all: torch.Tensor | None = None
         if self.config.elution_pmhc_residual:
+            assert elut_pmhc_res_cache is not None
             pmhc_res_all = (
                 elut_pmhc_res_cache.gather_keys(h_keys)
                 if isinstance(elut_pmhc_res_cache, _SpanTensorIndex)
                 else torch.cat([elut_pmhc_res_cache[hk] for hk in h_keys], dim=0)
             )
             if has_any_elut_pb:
+                assert epb_cache is not None
                 epb_all = (
                     epb_cache.gather_keys(c_keys)
                     if isinstance(epb_cache, _SpanTensorIndex)
@@ -7345,12 +7420,14 @@ class Presto(nn.Module):
                     )
                 )
             else:
+                assert hl_head_cache is not None
                 stab_all = (
                     hl_head_cache.gather_keys(h_keys)
                     if isinstance(hl_head_cache, _SpanTensorIndex)
                     else torch.cat([hl_head_cache[hk] for hk in h_keys], dim=0)
                 )
                 if has_any_stab_pb:
+                    assert stab_pb_cache is not None
                     spb_all = (
                         (
                             stab_pb_cache.gather_keys(c_keys)
@@ -7604,6 +7681,7 @@ class Presto(nn.Module):
                 if r_len == 1:
                     pmhc_res_pooled_b = pmhc_res_b[:, 0]
                 else:
+                    assert log_w is not None
                     pmhc_res_pooled_b = torch.logsumexp(log_w + pmhc_res_b, dim=1)
                 if self.config.elution_transmission_gating:
                     cap = float(self.config.elution_pmhc_residual_cap or 1.5)
@@ -7614,6 +7692,7 @@ class Presto(nn.Module):
                     )
                 total_b = total_b + pmhc_res_pooled_b
                 if r_len > 1:
+                    assert log_w is not None
                     log_w = (log_w + pmhc_res_b).log_softmax(dim=1)
                     if need_bucket_full_diag:
                         attn_b = log_w.exp()
@@ -7626,6 +7705,7 @@ class Presto(nn.Module):
                 if r_len == 1:
                     sel_pooled_b = sel_b[:, 0]
                 else:
+                    assert log_w is not None
                     sel_pooled_b = torch.logsumexp(log_w + sel_b, dim=1)
                     if need_bucket_full_diag:
                         attn_b = (log_w + sel_b).softmax(dim=1)
@@ -7694,6 +7774,7 @@ class Presto(nn.Module):
                 if not need_bucket_full_diag:
                     continue
 
+            assert attn_b is not None and aff_attn_before_sel is not None
             entropy_b = (
                 attn_b.new_zeros(m_cnt)
                 if r_len == 1
@@ -7753,7 +7834,7 @@ class Presto(nn.Module):
                         terms["pmhc_residual_scores"] = pmhc_res_u[pos_m]
                 if sel_p_u is not None:
                     terms["selection"] = sel_p_u[pos_m]
-                    if sel_u is not None:
+                    if sel_u is not None and aff_attn_u is not None:
                         terms["selection_scores"] = sel_u[pos_m]
                         terms["affinity_weights"] = aff_attn_u[pos_m]
                 if stab_u is not None:
@@ -7765,6 +7846,12 @@ class Presto(nn.Module):
                 if proc_entry["junction_terms"] is not None:
                     terms["junction_processing"] = proc_entry["junction_terms"]
                 if proc_entry["shared_inv"] is not None:
+                    assert (
+                        sh_g_u is not None
+                        and sh_l_u is not None
+                        and sh_e_u is not None
+                        and det_pool_u is not None
+                    )
                     inv = proc_entry["shared_inv"]
                     sh_terms: dict[str, Any] = {
                         "supply_core": inv["supply_core"],
@@ -7776,6 +7863,7 @@ class Presto(nn.Module):
                         "selection_detached_pool": det_pool_u[pos_m],
                     }
                     if not fast_diag:
+                        assert shared_pmhc_apc_all is not None
                         s0, s1 = spans[ci]
                         sh_terms["pmhc_apc_scores"] = shared_pmhc_apc_all[s0:s1]
                     if inv["masked_pan"] is not None:
@@ -7817,13 +7905,14 @@ class Presto(nn.Module):
             if row.endpoint != "identity" and row.endpoint not in self.config.endpoints:
                 raise ValueError(f"endpoint not allocated: {row.endpoint}")
             if row.endpoint != "identity" and endpoint_spec(row.endpoint).quantitative:
-                if (
-                    row.quantity_contract
-                    != self.config.quantity_domains[quantity_domain(row.endpoint)]
-                ):
+                dom = quantity_domain(row.endpoint)
+                assert dom is not None
+                if row.quantity_contract != self.config.quantity_domains[dom]:
                     raise ValueError("quantity measurement contract differs from checkpoint domain")
         encoded, token_states = self._encode(rows)
         disable_vec = bool(getattr(self, "_disable_batch_vectorization", False))
+        pocket_cache: dict[tuple[str, str, int], torch.Tensor] | None
+        batch_caches: dict[str, Any] | None
         if disable_vec:
             id_logits_cache, id_probs_cache = None, None
             pocket_cache, batch_caches, interaction_cache = None, None, None
@@ -7906,7 +7995,9 @@ class Presto(nn.Module):
                 eff_row, j_vars, _j_prior, _r_cell = rm
                 if j_vars and len(j_vars) > 1:
                     continue
-                uniq_mhc = {}
+                uniq_mhc: dict[
+                    tuple[str, str, str | None, str | None, str | None, str | None], MHCInput
+                ] = {}
                 for mhc in eff_row.mhc:
                     uk = (
                         mhc.groove1,
@@ -8240,7 +8331,9 @@ class Presto(nn.Module):
                 )
                 pep_emb_det = encoded[row.peptide].detach()
                 tok_det = {k: v.detach() for k, v in token_states.items()}
-                ctx_w = int(self.elution_processing[0].in_features) - int(self.config.d_model)
+                ctx_w = _first_linear_in_features(self.elution_processing) - int(
+                    self.config.d_model
+                )
                 null_ctx = pep_emb_det.new_zeros(ctx_w)
                 eff_proc_row, proc_j_vars, proc_j_prior = self._resolve_candidate_junctions(row)
 
@@ -8588,7 +8681,12 @@ class Presto(nn.Module):
             return self._zero(0)
         synth_rows = self.build_binding_pair_rows(pairs, id_prefix="allele_swap")
         preds = self.forward(synth_rows)
-        return torch.stack([pred.value for pred in preds])
+        values: list[torch.Tensor] = []
+        for pred in preds:
+            val = pred.value
+            assert val is not None
+            values.append(val)
+        return torch.stack(values)
 
     def capabilities(self) -> dict:
         outputs = {
@@ -8651,6 +8749,7 @@ class Presto(nn.Module):
         }
         quantity_components = {}
         for domain, readouts in self.quantity_scores.items():
+            assert isinstance(readouts, nn.ModuleDict)
             quantity_components[domain] = {}
             for component in readouts:
                 relevant = [
@@ -8702,10 +8801,11 @@ class Presto(nn.Module):
             row.validate(self.config.max_length)
             selected = self.assay_selection(row)
             self.tcell_selection(row)
-            if selected is not None and track_support is None:
-                track_support = self.assay_capabilities()
-            if selected is not None and track_support[selected.key]["status"] == "random/untrained":
-                raise ValueError(f"assay track: no trained support for {selected.key}")
+            if selected is not None:
+                if track_support is None:
+                    track_support = self.assay_capabilities()
+                if track_support[selected.key]["status"] == "random/untrained":
+                    raise ValueError(f"assay track: no trained support for {selected.key}")
             if row.endpoint == "tcell_response" and self.config.tcell_tracks:
                 if tcell_support is None:
                     tcell_support = self.tcell_capabilities()

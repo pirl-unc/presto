@@ -148,6 +148,8 @@ def _single_class_i_hla_locus(row: Observation) -> str | None:
 
 
 def _is_positive_row(row: Observation, *, ic50_positive_max_nm: float = 500.0) -> bool:
+    if row.value is None:
+        return False
     if row.endpoint in _BINARY_ENDPOINTS:
         return row.qualifier == "=" and float(row.value) >= 0.5
     if row.endpoint in _QUANT_BINDING_ENDPOINTS:
@@ -789,7 +791,7 @@ def generate_apc_perturbation_counterfactuals(
             continue
         if row.endpoint not in ("elution_observation", "tcell_response"):
             continue
-        if row.qualifier != "=" or float(row.value) < 0.5:
+        if row.qualifier != "=" or row.value is None or float(row.value) < 0.5:
             continue
         if is_protected is not None and is_protected(row.peptide):
             stats["skipped_protected"] += 1

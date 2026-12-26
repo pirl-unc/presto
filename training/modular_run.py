@@ -85,7 +85,7 @@ from .modular_sampling import (
 )
 
 
-DEFAULT_TRAINING = {
+DEFAULT_TRAINING: dict[str, Any] = {
     "balance_by": [],
     "stratum_weights": [],
     "seed": 42,
@@ -206,7 +206,7 @@ def preflight(index: ObservationIndex):
     supplied = index.manifest.get("training", {})
     if set(supplied) - DEFAULT_TRAINING.keys() - CONTROL_DEFAULTS.keys() - OPTIONAL_TRAINING_KEYS:
         raise ValueError("unknown modular training option")
-    training = {**DEFAULT_TRAINING, **supplied}
+    training: dict[str, Any] = {**DEFAULT_TRAINING, **supplied}
     if training.get("context_support_policy", "contrasted") not in {"contrasted", "predictive"}:
         raise ValueError("context_support_policy must be contrasted or predictive")
     # Context associations can be learned without an isolated intervention contrast.
@@ -472,11 +472,11 @@ def preflight(index: ObservationIndex):
                     tcell_intensity_levels[selected_tcell_track.key].add(row.tcell_intensity)
             spec = endpoint_spec(row.endpoint)
             route = spec.route
-            if (
-                spec.quantitative
-                and row.quantity_contract != config.quantity_domains[quantity_domain(row.endpoint)]
-            ):
-                raise ValueError("quantity measurement contract differs from configured domain")
+            if spec.quantitative:
+                domain = quantity_domain(row.endpoint)
+                assert domain is not None
+                if row.quantity_contract != config.quantity_domains[domain]:
+                    raise ValueError("quantity measurement contract differs from configured domain")
             if route in ("cellular", "tcr_cellular"):
                 cell = resolve_cell_context(
                     row.context,
@@ -1273,7 +1273,7 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
             derive_empirical_elution_lengths,
         )
 
-        otf_kwargs = {
+        otf_kwargs: dict[str, Any] = {
             "proteome_parquet": otf_decoy_options["proteome_parquet"],
             "excluded_il_keys_path": otf_decoy_options.get("excluded_il_keys_path"),
             "k_uniform": int(otf_decoy_options.get("k_uniform", 4)),
@@ -1502,6 +1502,7 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
         "validation:identity", []
     )
     start_time = time.monotonic()
+    state: dict[str, Any]
     if saved is None:
         initial_metadata = {
             "manifest_sha256": index.manifest_sha256,
@@ -1564,7 +1565,7 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
     )
     # Lazily populated row -> comparison-cell map (only touches rows actually drawn in `order`).
     cell_keys = {}
-    extra_step_options = {}
+    extra_step_options: dict[str, Any] = {}
     famo_balancer = None
     if control(training, "loss_normalization") != "observation_mean":
         extra_step_options["normalization"] = control(training, "loss_normalization")
@@ -1764,17 +1765,22 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
                 " (env-pinned)" if _env_mb_pinned else "",
             )
         use_prefetch = (
-            not replay_indices and len(order) - state["position"] >= training["batch_size"] * 2
+            is_cuda_dev
+            and not replay_indices
+            and len(order) - state["position"] >= training["batch_size"] * 2
         )
         _avail_ram_gb = available_host_ram_gb()
         prefetch_workers, prefetch_depth = auto_prefetch_budget(
             is_cuda=is_cuda_dev,
             available_ram_gb=_avail_ram_gb,
         )
-        _cpu_threads, _cpu_threads_auto = configure_cpu_thread_budget(
-            prefetch_workers=prefetch_workers if use_prefetch else 0,
-            is_cuda=is_cuda_dev,
-        )
+        if is_cuda_dev or os.environ.get("PRESTO_CPU_THREADS", "").strip():
+            _cpu_threads, _cpu_threads_auto = configure_cpu_thread_budget(
+                prefetch_workers=prefetch_workers if use_prefetch else 0,
+                is_cuda=is_cuda_dev,
+            )
+        else:
+            _cpu_threads, _cpu_threads_auto = torch.get_num_threads(), False
         logging.info(
             "host-budget: cpus=%d avail_ram=%s -> prefetch_workers=%d prefetch_depth=%d "
             "cpu_threads=%d (%s)",
@@ -2164,13 +2170,17 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
                 )
                 if ev_gpu_start is not None:
                     ev_gpu_start.record()
-                step_kwargs = {
+                step_kwargs: dict[str, Any] = {
                     "identity_rows": identity_rows,
                     "identity_weight": training["identity_weight"],
-                    "pre_dropped_flanks": pre_dropped_flanks,
-                    "pre_apc_flat_rows": pre_apc_flat_rows,
-                    "pre_swap_rows": pre_swap_rows,
-                    "pre_diff_rows": pre_diff_rows,
+                    **({"pre_dropped_flanks": pre_dropped_flanks} if pre_dropped_flanks else {}),
+                    **(
+                        {"pre_apc_flat_rows": pre_apc_flat_rows}
+                        if pre_apc_flat_rows is not None
+                        else {}
+                    ),
+                    **({"pre_swap_rows": pre_swap_rows} if pre_swap_rows is not None else {}),
+                    **({"pre_diff_rows": pre_diff_rows} if pre_diff_rows is not None else {}),
                     **({"track_coverage": False} if not track_cov else {}),
                     **(
                         {
@@ -2271,13 +2281,15 @@ def _fit_index(index, output_dir, *, device, resume, on_checkpoint=None, shared_
                 for _oom_attempt in range(5):
                     try:
                         with prepared_batch_context(model, prepared_batch):
+                            call_kwargs = dict(step_kwargs)
+                            if auto_micro_max_rows is not None:
+                                call_kwargs["micro_batch_max_rows"] = auto_micro_max_rows
                             step = train_step(
                                 model,
                                 optimizer,
                                 step_rows,
                                 scales,
-                                micro_batch_max_rows=auto_micro_max_rows,
-                                **step_kwargs,
+                                **call_kwargs,
                             )
                         break
                     except torch.OutOfMemoryError:

@@ -8,7 +8,7 @@ from dataclasses import asdict
 import math
 import os
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping, Sequence, cast
 
 import torch
 from torch.nn import functional as F
@@ -41,6 +41,7 @@ from .modular_controls import (
 from .processing_pairs import pair_loss, validate_pair
 from ..models.imgt_groove import (
     NUM_LEGACY_POCKET_SLOTS,
+    POCKET_SLOT_SCHEME_GROOVE91,
     POCKET_SLOT_SCHEME_LEGACY58,
     POCKET_SLOT_SCHEME_UNION46,
     POCKET_SLOT_SCHEME_UNION58,
@@ -144,7 +145,7 @@ def observation_loss_parts(
         # Exact marginal mixture log-likelihood over unknown single allele in a
         # serotype/haplotype/single-chain bag: 2 * (-logsumexp(-0.5 * r_k^2) + log K).
         # Reduces identically to r_0^2 for K == 1 (EM weights softmax(-0.5 r_k^2)).
-        nll = -torch.logsumexp(-0.5 * per_cand_sq, dim=0) + math.log(float(per_cand_sq.numel()))
+        nll = -torch.logsumexp(per_cand_sq * -0.5, dim=0) + math.log(float(per_cand_sq.numel()))
         return {"primary": 2.0 * nll}
     residual = (
         (output.value - value) / scales[row.endpoint].scale
@@ -178,6 +179,7 @@ def _precompute_microbatch_key_scales(
         if row.endpoint == "identity":
             for name in identity_targets(row, model):
                 ikey = identity_head(name)
+                assert ikey is not None
                 key_weights[ikey] = key_weights.get(ikey, 0.0) + 1.0
             continue
         if row.value is None:
@@ -209,7 +211,9 @@ def _precompute_microbatch_key_scales(
         for row in rows:
             if row.endpoint == "identity":
                 for name in identity_targets(row, model):
-                    fam = endpoint_family(identity_head(name))
+                    ikey = identity_head(name)
+                    assert ikey is not None
+                    fam = endpoint_family(ikey)
                     fam_denoms[fam] = fam_denoms.get(fam, 0.0) + 1.0
                     fam_counts[fam] = fam_counts.get(fam, 0) + 1
                 continue
@@ -391,6 +395,7 @@ def batch_loss(
                         F.cross_entropy(logits[None], torch.tensor([target], device=logits.device))
                     )
                     ikey = identity_head(name)
+                    assert ikey is not None
                     fallback_keys.append(ikey)
                     fallback_weights.append(1.0)
                     counts[ikey] += 1
@@ -417,6 +422,7 @@ def batch_loss(
                     grp[4].append(row_w)
                     grp[5].append(row.endpoint)
                 else:
+                    assert output.value is not None
                     bin_preds.append(output.value)
                     bin_tgts.append(float(val))
                     bin_is_elut_neg.append(is_en)
@@ -432,6 +438,7 @@ def batch_loss(
                     raise ValueError(f"missing training-only scaler for {row.endpoint}")
                 val = observation_target(row)
                 sc = scales[row.endpoint]
+                assert output.value is not None
                 cont_preds.append(output.value)
                 if spec.quantitative:
                     cont_offsets.append(float(val))
@@ -557,8 +564,10 @@ def batch_loss(
                     losses.append(
                         F.cross_entropy(logits[None], torch.tensor([target], device=logits.device))
                     )
-                    counts[identity_head(name)] += 1
-                    keys.append(identity_head(name))
+                    ikey = identity_head(name)
+                    assert ikey is not None
+                    counts[ikey] += 1
+                    keys.append(ikey)
                     weights_list.append(1.0)
             else:
                 loss = observation_loss(
@@ -604,16 +613,15 @@ def batch_loss(
         )
     if hasattr(model, "biophysics_core"):
         bio_buf = getattr(model, "_last_biophysics_latents", None) or []
-        agg_lat = None
+        agg_lat: dict[str, torch.Tensor] | None = None
         if bio_buf:
             kon_all = torch.cat([b["log10_kon"].reshape(-1) for b in bio_buf], dim=0)
             coop_list = [
                 b["delta_coop"].reshape(-1) for b in bio_buf if b.get("delta_coop") is not None
             ]
-            agg_lat = {
-                "log10_kon": kon_all,
-                "delta_coop": torch.cat(coop_list, dim=0) if coop_list else None,
-            }
+            agg_lat = {"log10_kon": kon_all}
+            if coop_list:
+                agg_lat["delta_coop"] = torch.cat(coop_list, dim=0)
         base_loss = base_loss + float(
             artifact_l2_scale
         ) * model.biophysics_core.regularization_penalty(agg_lat)
@@ -822,7 +830,7 @@ def train_step(
         from .resource_budget import pack_microbatch_indices
 
         cand_chunks = pack_microbatch_indices(
-            eff_rows,
+            eff_rows if isinstance(eff_rows, (list, tuple)) else list(eff_rows),
             int(micro_batch_max_rows),
             class1_overhang=bool(getattr(model.config, "class1_overhang_registers", False)),
             unified_groove_geometry=bool(getattr(model.config, "unified_groove_geometry", False)),
@@ -881,10 +889,11 @@ def train_step(
         has_grad = False
         is_cuda_step = model.device.type == "cuda"
 
-        model._tcell_tcr_drop_prob = float(tcell_tcr_drop_prob)
+        model_dyn: Any = model
+        model_dyn._tcell_tcr_drop_prob = float(tcell_tcr_drop_prob)
         model._fast_train_diagnostics = True
-        model._need_pmhc_residual_diag = bool(elution_pmhc_residual_l2_weight > 0)
-        model._full_diag_row_ids = full_diag_ids
+        model_dyn._need_pmhc_residual_diag = bool(elution_pmhc_residual_l2_weight > 0)
+        model_dyn._full_diag_row_ids = full_diag_ids
         try:
             with feature_inputs(model):
                 for ch_eff, ch_orig, ch_n in zip(
@@ -1295,10 +1304,10 @@ def train_step(
                         aux_total.backward()
                     loss_accum = loss_accum + aux_total.detach()
         finally:
-            model._tcell_tcr_drop_prob = prev_tcr_drop
+            model_dyn._tcell_tcr_drop_prob = prev_tcr_drop
             model._fast_train_diagnostics = prev_fast_diag
-            model._need_pmhc_residual_diag = prev_need_pmhc_res
-            model._full_diag_row_ids = prev_full_diag_ids
+            model_dyn._need_pmhc_residual_diag = prev_need_pmhc_res
+            model_dyn._full_diag_row_ids = prev_full_diag_ids
 
         if not has_grad:
             raise ValueError("batch contains no trainable loss; frozen rows belong in evaluation")
@@ -1323,9 +1332,10 @@ def train_step(
             if q_rank_pairs_seen > 0:
                 _record_part("quant_pairwise_rank_loss", q_rank_accum)
             loss_parts["quant_pairwise_rank_pairs"] = q_rank_pairs_seen
-        for _rf_k, _rf_v in raw_fam_accum.items():
-            if raw_fam_w.get(_rf_k, 0.0) > 0.0:
-                _record_part(f"raw_fam_{_rf_k}", _rf_v / raw_fam_w[_rf_k])
+        if famo_balancer is not None or normalization == "famo":
+            for _rf_k, _rf_v in raw_fam_accum.items():
+                if raw_fam_w.get(_rf_k, 0.0) > 0.0:
+                    _record_part(f"raw_fam_{_rf_k}", _rf_v / raw_fam_w[_rf_k])
         loss_parts["micro_batches"] = len(eff_chunks)
         if saw_res_l2:
             _record_part("pmhc_residual_l2", res_l2_accum)
@@ -1338,18 +1348,19 @@ def train_step(
         if saw_tb_l2:
             _record_part("tcell_track_bias_l2", tb_l2_accum)
     else:
-        model._tcell_tcr_drop_prob = float(tcell_tcr_drop_prob)
+        model_dyn: Any = model
+        model_dyn._tcell_tcr_drop_prob = float(tcell_tcr_drop_prob)
         model._fast_train_diagnostics = True
-        model._need_pmhc_residual_diag = bool(elution_pmhc_residual_l2_weight > 0)
-        model._full_diag_row_ids = full_diag_ids
+        model_dyn._need_pmhc_residual_diag = bool(elution_pmhc_residual_l2_weight > 0)
+        model_dyn._full_diag_row_ids = full_diag_ids
         try:
             with feature_inputs(model), amp_ctx:
                 all_outputs = model(combined_rows)
         finally:
-            model._tcell_tcr_drop_prob = prev_tcr_drop
+            model_dyn._tcell_tcr_drop_prob = prev_tcr_drop
             model._fast_train_diagnostics = prev_fast_diag
-            model._need_pmhc_residual_diag = prev_need_pmhc_res
-            model._full_diag_row_ids = prev_full_diag_ids
+            model_dyn._need_pmhc_residual_diag = prev_need_pmhc_res
+            model_dyn._full_diag_row_ids = prev_full_diag_ids
 
         cur = 0
         outputs = all_outputs[cur : cur + n_main]
@@ -1377,8 +1388,9 @@ def train_step(
             famo_family_losses_out=famo_fam_losses if normalization == "famo" else None,
             raw_family_losses_out=raw_fam_losses,
         )
-        for _rf_k, _rf_v in raw_fam_losses.items():
-            _record_part(f"raw_fam_{_rf_k}", _rf_v)
+        if famo_balancer is not None or normalization == "famo":
+            for _rf_k, _rf_v in raw_fam_losses.items():
+                _record_part(f"raw_fam_{_rf_k}", _rf_v)
         if normalization == "famo" and famo_balancer is not None and famo_fam_losses:
             famo_w_after = famo_balancer.update(famo_fam_losses)
             for _fk, _fw in famo_w_after.items():
@@ -1426,6 +1438,7 @@ def train_step(
             if processing_pair_margin:
                 loss_parts["processing_pair_margin"] = processing_pair_margin
         if apc_flat_rows:
+            assert apc_contrast_options is not None
             apc_term, apc_parts = apc_contrast_loss(
                 model,
                 sel_draws,
@@ -1514,6 +1527,7 @@ def train_step(
                     parts = observation_loss_parts(
                         output, row, scales, include_ordinal=include_tcell_ord
                     )
+                    assert parts is not None
                     tcell_binary_preds.append(parts["primary"])
                     if "conditional_ordinal" in parts:
                         tcell_ordinal.append(parts["conditional_ordinal"])
@@ -1553,13 +1567,14 @@ def train_step(
                     _record_part("tcell_binary", F.binary_cross_entropy_with_logits(tb_p, tb_t))
                 else:
                     # Mixed ordinal + non-ordinal rows: recompute cleanly in batch
-                    tb_losses = [
-                        observation_loss_parts(output, row, scales, include_ordinal=False)[
-                            "primary"
-                        ]
-                        for row, output in zip(rows, outputs, strict=True)
-                        if row.endpoint == "tcell_response" and row.value is not None
-                    ]
+                    tb_losses: list[torch.Tensor] = []
+                    for row, output in zip(rows, outputs, strict=True):
+                        if row.endpoint == "tcell_response" and row.value is not None:
+                            tb_parts = observation_loss_parts(
+                                output, row, scales, include_ordinal=False
+                            )
+                            assert tb_parts is not None
+                            tb_losses.append(tb_parts["primary"])
                     _record_part("tcell_binary", torch.stack(tb_losses).mean())
         if tcell_ordinal:
             _record_part("tcell_conditional_ordinal", torch.stack(tcell_ordinal).mean())
@@ -1888,7 +1903,7 @@ def train_step(
                     ):
                         model.source_label_support[category].add(label)
     for name, count in counts.items():
-        model.support[name]["observations"] += count
+        model.support[name]["observations"] = int(model.support[name]["observations"]) + count
         if name in model.config.identity_tasks:
             prefixes = (f"identity_heads.{name}.",)
             exact_match = False
@@ -2030,6 +2045,7 @@ def load_checkpoint(
     path: str | Path, *, device: str = "cpu"
 ) -> tuple[ModularPresto, dict[str, TargetScale], dict[str, Any]]:
     payload = torch.load(path, map_location=device, weights_only=True)
+    model: Any
     if payload.get("format") == "presto.modular.v2":
         from ..legacy.modular_v2 import ModularConfig as HistoricalConfig
         from ..legacy.modular_v2 import ModularPresto as HistoricalPresto
@@ -2072,7 +2088,21 @@ def load_checkpoint(
         model = ModularPresto(ModularConfig.from_dict(cfg_data)).to(device)
     else:
         raise ValueError("incompatible checkpoint format")
-    model.load_state_dict(payload["state_dict"], strict=True)
+    sd_to_load = dict(payload["state_dict"])
+    model_sd = model.state_dict()
+    legacy_ms_only = (
+        payload.get("format") == MODEL_VERSION
+        and set(sd_to_load) != set(model_sd)
+        and all(k.startswith("ms_assay.") for k in (set(sd_to_load) ^ set(model_sd)))
+    )
+    if legacy_ms_only:
+        for k in list(sd_to_load):
+            if k not in model_sd:
+                del sd_to_load[k]
+        for k, v in model_sd.items():
+            if k not in sd_to_load:
+                sd_to_load[k] = v.detach().clone()
+    model.load_state_dict(sd_to_load, strict=True)
     if set(payload["support"]) != set(model.support):
         raise ValueError("checkpoint support/module mismatch")
     allowed = {"random/untrained", "indirectly_trained", "directly_supervised", "pretrained_frozen"}
@@ -2081,6 +2111,8 @@ def load_checkpoint(
             raise ValueError(f"invalid checkpoint support: {name}")
     model.support = payload["support"]
     trained = set(payload["trained_parameters"])
+    if legacy_ms_only:
+        trained = {k for k in trained if k in model_sd or not k.startswith("ms_assay.")}
     if trained - dict(model.named_parameters()).keys():
         raise ValueError("checkpoint training coverage refers to absent parameters")
     model.trained_parameters = trained
@@ -2116,6 +2148,16 @@ def load_checkpoint(
         else:
             masks, complete = evidence.get("masks"), evidence.get("complete_history")
             parameters = dict(model.named_parameters())
+            if legacy_ms_only and isinstance(masks, dict) and isinstance(complete, list):
+                masks = {
+                    k: v
+                    for k, v in masks.items()
+                    if k in parameters or not k.startswith("ms_assay.")
+                }
+                for name, param in parameters.items():
+                    if name not in masks and name.startswith("ms_assay."):
+                        masks[name] = torch.zeros_like(param, dtype=torch.bool, device="cpu")
+                complete = [k for k in complete if k in parameters or not k.startswith("ms_assay.")]
             if (
                 not isinstance(masks, dict)
                 or set(masks) != set(parameters)
@@ -2214,9 +2256,11 @@ def initialize_from_checkpoint(
     pocket_scheme_upgraded = has_any_pocket_module and (
         (old_pss == POCKET_SLOT_SCHEME_LEGACY58 and new_pss == POCKET_SLOT_SCHEME_UNION46)
         or (old_pss == POCKET_SLOT_SCHEME_UNION46 and new_pss == POCKET_SLOT_SCHEME_UNION58)
+        or (old_pss == POCKET_SLOT_SCHEME_UNION46 and new_pss == POCKET_SLOT_SCHEME_GROOVE91)
     )
-    pocket_scheme_superset = (
-        old_pss == POCKET_SLOT_SCHEME_UNION46 and new_pss == POCKET_SLOT_SCHEME_UNION58
+    pocket_scheme_superset = old_pss == POCKET_SLOT_SCHEME_UNION46 and new_pss in (
+        POCKET_SLOT_SCHEME_UNION58,
+        POCKET_SLOT_SCHEME_GROOVE91,
     )
     old_ema = bool(old.get("elution_mhc_abundance", False))
     new_ema = bool(new.get("elution_mhc_abundance", False))
@@ -2329,7 +2373,7 @@ def initialize_from_checkpoint(
         or (not old_bdbo and new_bdbo)
         or (not old_bdmc and new_bdmc)
         or (not old_efcw and new_efcw)
-        or (not old_tcth and new_tcth)
+        or (old_tcth != new_tcth)
         or (not old_tccb and new_tccb)
         or (not previous.config.tcell_class_coreceptor and model.config.tcell_class_coreceptor)
         or (not old_mtpm and new_mtpm)
@@ -2399,7 +2443,7 @@ def initialize_from_checkpoint(
         raise ValueError("cannot remove pretrained bulk_digest_missed_cleavage")
     if old_efcw and not new_efcw:
         raise ValueError("cannot remove pretrained elution_flank_cnn_w12")
-    if old_tcth and not new_tcth:
+    if old_tcth and not new_tcth and not allow_interaction_expansion:
         raise ValueError("cannot remove pretrained tcell_thymic_tolerance")
     if previous.config.tcell_class_coreceptor and not model.config.tcell_class_coreceptor:
         raise ValueError("cannot remove pretrained tcell_class_coreceptor")
@@ -2716,6 +2760,12 @@ def initialize_from_checkpoint(
                     and not new_mdap
                     and name in ("apm_state.discrete_mono_raw", "apm_state.discrete_mono_sign")
                 )
+                or (
+                    allow_interaction_expansion
+                    and old_tcth
+                    and not new_tcth
+                    and name.startswith("tcell_staged_head.thymic_theta_raw.")
+                )
             ):
                 continue
             raise ValueError(f"incompatible pretrained module: {name}")
@@ -2783,9 +2833,11 @@ def initialize_from_checkpoint(
                 and hasattr(previous, "apm_state")
                 and hasattr(model, "apm_state")
             ):
-                old_cols = {col[0]: idx for idx, col in enumerate(previous.apm_state.columns)}
+                prev_cols = cast(Sequence[Any], previous.apm_state.columns)
+                cur_cols = cast(Sequence[Any], model.apm_state.columns)
+                old_cols = {col[0]: idx for idx, col in enumerate(prev_cols)}
                 current[name].zero_()
-                for j, col in enumerate(model.apm_state.columns):
+                for j, col in enumerate(cur_cols):
                     if col[0] in old_cols:
                         current[name][j] = value[old_cols[col[0]]]
             elif allow_apc_vocab_expansion and name in (
@@ -3191,8 +3243,10 @@ def initialize_from_checkpoint(
         ):
             model.trained_elements[name] = model.trained_elements[name].to(model.device)
             model.trained_elements[name].zero_()
-            old_cols = {col[0]: idx for idx, col in enumerate(previous.apm_state.columns)}
-            for j, col in enumerate(model.apm_state.columns):
+            prev_cols = cast(Sequence[Any], previous.apm_state.columns)
+            cur_cols = cast(Sequence[Any], model.apm_state.columns)
+            old_cols = {col[0]: idx for idx, col in enumerate(prev_cols)}
+            for j, col in enumerate(cur_cols):
                 if col[0] in old_cols:
                     model.trained_elements[name][j] = old_mask[old_cols[col[0]]]
         elif (

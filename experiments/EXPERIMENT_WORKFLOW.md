@@ -144,22 +144,63 @@ If launching from a dirty working tree (uncommitted changes), note that in the e
 
 Never rely on mutable launcher defaults as the only reproduction path. The `reproduce/` bundle is the source of truth for what was actually run.
 
-## Modal Hardware Policy
+## Experimental Design, Compute Budgeting & Forensics
 
-- Treat hardware as part of the experiment contract when it affects runtime, memory, or optimization behavior.
-- Set the GPU explicitly rather than relying on the repo default.
-- Default choice:
-  - `H100!`
-- Exceptions:
-  - `A100` only for historical-comparison experiments
-  - `H200` only when you intentionally want a different hardware tier
-- Record both the requested GPU string and any observed hardware evidence from logs.
-- Do not mix `A100`, `H100!`, and `H200` inside one comparison table without calling out the hardware difference in the conclusion.
+Every experimental cycle must follow a disciplined hypothesis-driven loop rather than ad hoc multi-change sweeps:
+
+### 1. Forensics First (Before Launching GPU Sweeps)
+- Before designing a new sweep, run a **CPU error-forensics pass** on the current best checkpoint's per-example validation predictions (stratified by MHC locus/allele, peptide length, assay track/detector, and study/lab).
+- Every plan in `agents/<agent>/plans/` must name the specific failure slice it targets (e.g., non-Asp57 Class II alleles, Step-1,500 CD4 assay-track drift, or C-terminal padding leakage) and the mechanistic hypothesis for why the change fixes it.
+- Do not launch GPU sweeps to "try ideas" without first checking what actually failed in the previous best run.
+
+### 2. Strict Single-Factor Ablations (No Kitchen-Sink Bundling)
+- Freeze an explicit **anchor arm** (identical code commit, dataset, seed, batch mix, and optimizer) and vary **exactly one factor per ablation arm**.
+- Never bundle multiple untested changes (e.g., a new head + a batch-quota shift + a loss-weight change) into one arm: positive and negative effects mask each other and waste compute.
+- Combine multiple changes into a **synthesis arm** only *after* each constituent factor has demonstrated a clean single-factor win (or explicitly run a factorial / leave-one-out check).
+
+### 3. Three-Tier Compute Budgeting (`Fast` → `Detailed` → `Hero`)
+- **Tier 1 — Fast Screen:** Use compact capacity (`M` scale, `~8–11M` params) and short matched budgets (`1,000–1,500` steps, `~2–3h`, `~$5–$8/arm` on Spot A100) to screen single-factor hypotheses head-to-head on identical data/seed. Aggressively kill clear losers at Step `1,000` (record why in the experiment README and delete the VM).
+- **Tier 2 — Detailed Validation:** Promote Tier-1 winners to mid-budget confirmation (`M` or `L18M`, `2,500–3,500` steps, `~6–9h`, `~$14–$22/arm`) to catch late-stage crossovers (e.g. larger groove representations overtaking compact ones after Step 1,000, or late-stage T-cell/stability interference), evaluate full `1:999` PPV, dump per-example validation predictions (`.npz`), and verify pairwise deltas via paired bootstrap 95% CIs.
+- **Tier 3 — Hero Candidate:** Reserve full-model release-candidate compute (`L18M–30M+`, `5,000–10,000` steps, `~$30–$65/run`, `2–3` seeds) strictly for the proven Tier-2 winner (or at most one final head-to-head architectural choice). Never burn Hero compute screening unvalidated flags.
+
+### 4. Statistical Rigor & Anti-Noise Selection
+- Never declare a winner from a single noisy checkpoint snapshot on small validation strata (e.g., Class II `1:99` has `120` positives, where 1 peptide = `0.83%` and single checkpoints swing `±3–5 pp`).
+- Always report:
+  1. **Rolling stability** (last-3-eval median or EMA curve alongside peak/final),
+  2. **Per-example validation prediction dumps** (`.npz` / `.parquet`) for every finalist so head-to-head decisions use **paired bootstrap 95% CIs** over identical rows/alleles/runs,
+  3. **Multi-seed confirmation (`2–3` seeds)** before promoting a final hero candidate or touching sealed `TEST`, and
+  4. **Pinned `% SoTA` references** alongside raw metrics (never omit the reference version or mix proxies with matched comparators).
+
+### 5. Cloud Hardware Policy, Cost & Spot Auto-Resume
+- Treat hardware as part of the experiment contract (always record platform, machine type, GPU model/VRAM, wall time, `s/step`, and estimated dollar cost).
+- **GCP Spot (`a2-highgpu-1g`, A100-40GB, `~$2.22/hr`):**
+  - Always set `--instance-termination-action=DELETE` and an explicit `--max-run-duration` cap so zero stray VMs ever idle.
+  - Always wire **idempotent `--auto-resume`** (sync `last.pt`, `val_trajectory.jsonl`, and `telemetry.jsonl` to persistent storage every eval interval, and check/resume from `last.pt` on boot) so Spot preemptions cost ~2 minutes instead of aborting an arm mid-sweep.
+- **Modal Serverless (`A100-40GB ~$2.51/hr`, `H100 ~$4.61/hr`):**
+  - Prefer `PRESTO_MODAL_GPU=H100!` when using Modal compute (unless an experiment explicitly requires another hardware contract); zero Spot preemptions and ~`2×` faster wall-clock than A100.
+  - Do not mix `A100`, `H100!`, and `H200` inside one runtime/convergence comparison without flagging the hardware difference explicitly.
+- Respect user-specified compute platform constraints (e.g., GCP/Colab-only training with Modal Volume used purely for passive artifact storage).
+
+### 6. Automated Tracking & Machine-Generated Reports
+- Never rely on manual chat transcription to track multi-wave campaigns.
+- Generate machine-readable campaign ledgers (`CSV`/`Parquet`), matched-step / matched-dollar learning-curve plots, and compiled PDF/Markdown reports directly from `experiments/*/results/*/val_trajectory.jsonl` and per-example prediction dumps.
+- `experiments/experiment_log.md` remains the single canonical human-readable registry; every experiment family (including aborted or negative results) must appear there on closeout.
+
+## Scientific Hygiene Checklist
+
+Before launching or promoting any generalizing model, verify:
+- [ ] **Sealed `TEST`:** `test_accessed = False` throughout architecture search and hyperparameter tuning.
+- [ ] **True OOD generalization holdouts:** unseen labs/studies (e.g., held-out RT study), unseen species/alleles, zero `run_id` lookup tables, zero runtime provenance enrichment, zero inference sidecars.
+- [ ] **Causal separation:** biological state (`Sample`) strictly separated from terminal protocol (`Measurement`); zero padding or assay leakage into biological latents.
+- [ ] **Checkpoint permanence:** exact aligned groove slot coordinates (`groove_grid_slots`) and config serialized into checkpoints so upstream `mhcseqs` upgrades never break tensor shapes.
 
 ## What Not To Do
 
+- Do not bundle multiple untested changes into one ablation arm.
+- Do not spend hero-scale (`L18M+`, `5,000`-step) compute screening unvalidated flags.
+- Do not launch Spot GPU sweeps without periodic checkpoint syncing and `--auto-resume`.
 - Do not maintain a separate hand-edited machine-readable registry in parallel.
-- Do not leave important results only in `modal_runs/`.
+- Do not leave important results only in `modal_runs/` or chat history.
 - Do not rely on mutable launcher defaults as the only reproduction path; preserve a frozen launch bundle in the experiment directory.
 - Do not compare runs across different contracts without saying so explicitly.
-- Do not rely on chat history as the only explanation for an experiment.
+- Do not declare winners from noisy single-seed, single-checkpoint snapshots without rolling stability and paired bootstrap uncertainty.

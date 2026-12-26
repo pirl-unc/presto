@@ -7,6 +7,7 @@ Requests and receipts belong to the caller's registered experiment directory.
 """
 
 import hashlib
+import importlib
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,7 @@ import subprocess
 import sys
 import time
 
-import modal
+modal = importlib.import_module("modal")
 
 GPU = os.environ.get("PRESTO_MODAL_GPU", "H100!")
 VOLUME_NAME = os.environ.get("PRESTO_MODAL_VOLUME", "presto-checkpoints")

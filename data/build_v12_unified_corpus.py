@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import gzip
 import importlib.metadata
 import json
 import os
@@ -55,6 +56,7 @@ import time
 from typing import Any
 
 import pandas as pd
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 from .build_wave9_q1_and_species import _load_protected_checker
@@ -125,25 +127,116 @@ def _link_or_copy(src: Path, dst: Path) -> None:
         shutil.copy2(src, dst)
 
 
-def _reuse_verified_ms_shards(src_dir: Path, out_dir: Path) -> dict[str, Any]:
-    """Reuse already-compiled MS elution shards from the exact same bundle & embargo."""
+def _stream_filter_parquet_by_protected(
+    src_path: Path,
+    dst_path: Path,
+    *,
+    extra_idx: Any,
+    mhc_class: str,
+) -> tuple[int, int]:
+    """Stream-filter a Parquet file row-group by row-group with tiny peak RAM."""
+    from functools import lru_cache
+
+    is_blocked = lru_cache(250_000)(lambda p: bool(extra_idx.is_protected(p, mhc_class)))
+    pf = pq.ParquetFile(src_path)
+    if "peptide" not in pf.schema_arrow.names:
+        if src_path.resolve() != dst_path.resolve():
+            _link_or_copy(src_path, dst_path)
+        return int(pf.metadata.num_rows), 0
+
+    tmp_dst = dst_path.with_suffix(dst_path.suffix + ".tmp")
+    kept_total = 0
+    dropped_total = 0
+    writer: pq.ParquetWriter | None = None
+    try:
+        for rg_i in range(pf.num_row_groups):
+            tbl = pf.read_row_group(rg_i)
+            peps = tbl.column("peptide").to_pylist()
+            keep_idx = [i for i, p in enumerate(peps) if not (isinstance(p, str) and is_blocked(p))]
+            dropped_total += len(peps) - len(keep_idx)
+            kept_total += len(keep_idx)
+            if len(keep_idx) == len(peps):
+                out_tbl = tbl
+            elif keep_idx:
+                out_tbl = tbl.take(pa.array(keep_idx, type=pa.int64()))
+            else:
+                continue
+            if writer is None:
+                writer = pq.ParquetWriter(tmp_dst, out_tbl.schema, compression="zstd")
+            writer.write_table(out_tbl)
+    finally:
+        if writer is not None:
+            writer.close()
+
+    if dropped_total == 0:
+        if tmp_dst.exists():
+            tmp_dst.unlink()
+        if src_path.resolve() != dst_path.resolve():
+            _link_or_copy(src_path, dst_path)
+    else:
+        tmp_dst.replace(dst_path)
+    return kept_total, dropped_total
+
+
+def _reuse_verified_ms_shards(
+    src_dir: Path,
+    out_dir: Path,
+    *,
+    extra_idx: Any | None = None,
+    extra_embargo_peptides: tuple[set[str], set[str]] | None = None,
+) -> dict[str, Any]:
+    """Reuse already-compiled MS elution shards, stream-filtering any extra embargoed peptides."""
     shards: dict[str, Any] = {}
+    has_extra = bool(
+        extra_idx is not None
+        and extra_embargo_peptides
+        and (extra_embargo_peptides[0] or extra_embargo_peptides[1])
+    )
+    dropped_extra: dict[str, int] = {}
     for fn in _MS_REUSE_FILES:
         sp = src_dir / fn
         if not sp.is_file():
             raise FileNotFoundError(f"--reuse-ms-from missing required file: {sp}")
         dp = out_dir / fn
-        _link_or_copy(sp, dp)
-        if fn.endswith(".parquet"):
-            pf = pq.ParquetFile(dp)
+        if fn.endswith(".parquet") and has_extra:
+            cls = "II" if "cls2" in fn else ("I" if "cls1" in fn else "")
+            kept_n, drop_n = _stream_filter_parquet_by_protected(
+                sp, dp, extra_idx=extra_idx, mhc_class=cls
+            )
+            dropped_extra[fn] = drop_n
             shards[fn.removesuffix(".parquet")] = {
                 "path": str(dp.resolve()),
-                "rows": int(pf.metadata.num_rows),
+                "rows": kept_n,
                 "sha256": file_sha256(dp),
+                "dropped_extra_embargo": drop_n,
             }
+        elif fn == "excluded_ms_and_protected_il_keys.txt.gz" and has_extra:
+            assert extra_embargo_peptides is not None
+            extra_all = extra_embargo_peptides[0] | extra_embargo_peptides[1]
+            with gzip.open(sp, "rt", encoding="utf-8") as fh:
+                keys = {line.strip() for line in fh if line.strip()}
+            for p in extra_all:
+                il = p.replace("I", "L")
+                keys.add(il)
+                for j in range(max(0, len(il) - 7)):
+                    keys.add(il[j : j + 8])
+            with gzip.open(dp, "wt", encoding="utf-8") as out_fh:
+                for k in sorted(keys):
+                    out_fh.write(k + "\n")
+        else:
+            _link_or_copy(sp, dp)
+            if fn.endswith(".parquet"):
+                pf = pq.ParquetFile(dp)
+                shards[fn.removesuffix(".parquet")] = {
+                    "path": str(dp.resolve()),
+                    "rows": int(pf.metadata.num_rows),
+                    "sha256": file_sha256(dp),
+                }
     excl_p = out_dir / "excluded_ms_and_protected_il_keys.txt.gz"
     return {
-        "status": f"reused_from:{src_dir.resolve()}",
+        "status": f"reused_from:{src_dir.resolve()}"
+        + ("+extra_embargo_filtered" if has_extra else ""),
+        "dropped_extra_embargo": dropped_extra,
         "excluded_il_keys": {"path": str(excl_p.resolve()), "sha256": file_sha256(excl_p)},
         "shards": shards,
     }
@@ -161,23 +254,46 @@ def build_unified_v12_corpus(
     reuse_ms_from: Path | None = None,
     reuse_tcell_from: Path | None = None,
     reuse_wave11_from: Path | None = None,
+    enrich_v14_binding: bool = False,
+    extra_embargo_path: Path | None = None,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Compile all Presto training shards from Hitlist v12 into one self-contained directory."""
+    """Compile all Presto training shards from Hitlist into one self-contained directory."""
     t_all = time.monotonic()
     out_dir.mkdir(parents=True, exist_ok=True)
     hitlist_ver = importlib.metadata.version("hitlist")
 
     print(
-        f"[v12-unified] Building unified Presto corpus from hitlist={hitlist_ver}\n"
-        f"  bundle_dir     = {bundle_dir}\n"
-        f"  v12_corpus_dir = {v12_corpus_dir}\n"
-        f"  out_dir        = {out_dir}",
+        f"[v12-unified] Building unified Presto corpus from hitlist={hitlist_ver} "
+        f"(enrich_v14_binding={enrich_v14_binding})\n"
+        f"  bundle_dir         = {bundle_dir}\n"
+        f"  v12_corpus_dir     = {v12_corpus_dir}\n"
+        f"  extra_embargo_path = {extra_embargo_path}\n"
+        f"  out_dir            = {out_dir}",
         flush=True,
     )
 
-    (protected, prot_meta), panels = _load_protected(embargo_dir, panels_dir, split_v2_dir)
-    is_prot, prot_meta_w = _load_protected_checker(embargo_dir, panels_dir, split_v2_dir)
+    from .corpus_builder import ClassSeparatedProtectedIndex, _load_extra_embargo_peptides
+
+    extra_peps: tuple[set[str], set[str]] | None = (
+        _load_extra_embargo_peptides(extra_embargo_path)
+        if (extra_embargo_path is not None and extra_embargo_path.is_file())
+        else None
+    )
+    extra_idx = (
+        ClassSeparatedProtectedIndex(cls1_peptides=extra_peps[0], cls2_peptides=extra_peps[1])
+        if (extra_peps and (extra_peps[0] or extra_peps[1]))
+        else None
+    )
+    (protected, prot_meta), panels = _load_protected(
+        embargo_dir, panels_dir, split_v2_dir, extra_embargo_path=extra_embargo_path
+    )
+    _ = _load_protected_checker
+
+    def is_prot(pep: str) -> bool:
+        return bool(protected.is_protected(pep, "I") or protected.is_protected(pep, "II"))
+
+    prot_meta_w = prot_meta
     print(
         f"[v12-unified] Canonical embargo: {prot_meta['n_unique_protected_peptides']:,} "
         f"unique peptides ({len(panels)} VAL panels + sealed TEST; test_accessed=False)",
@@ -199,7 +315,12 @@ def build_unified_v12_corpus(
     flank_idx: dict[tuple[str, str], tuple[str, str, bool, bool, str, str]] | None = None
     if reuse_ms_from is not None:
         print(f"[v12-unified] Reusing verified MS elution shards from {reuse_ms_from}", flush=True)
-        ms_res = _reuse_verified_ms_shards(reuse_ms_from, out_dir)
+        ms_res = _reuse_verified_ms_shards(
+            reuse_ms_from,
+            out_dir,
+            extra_idx=extra_idx,
+            extra_embargo_peptides=extra_peps,
+        )
     else:
         line_apm_expr = _build_line_apm_expression(bundle_dir)
         sample_cache = _build_sample_context_cache(bundle_dir, line_apm_expr)
@@ -215,16 +336,17 @@ def build_unified_v12_corpus(
         del sample_cache, line_apm_expr
         gc.collect()
 
-    # 3. Binding & stability shards (Kim 2014 + Mamu aliases + ALL verified mutant MHCs + v12 QC)
+    # 3. Binding & stability shards (Kim 2014 + Mamu aliases + verified mutant MHCs + v12/v14 QC)
     bd_res = _build_binding_and_other_shards(
         bundle_dir=bundle_dir,
         out_dir=out_dir,
         protected=protected,
         resolver=resolver,
         v12_corpus_dir=v12_corpus_dir,
+        enrich_v14_binding=enrich_v14_binding,
     )
 
-    # 4. T-cell & TCR shards (with mapped flanks)
+    # 4. T-cell & TCR shards (with mapped flanks; filter extra embargo if reusing)
     if (
         reuse_tcell_from is not None
         and (reuse_tcell_from / "tcell_and_tcr_cls1.parquet").is_file()
@@ -235,12 +357,18 @@ def build_unified_v12_corpus(
         )
         tc_shards: dict[str, Any] = {}
         for fn in ("tcell_and_tcr_cls1.parquet", "tcell_and_tcr_cls2.parquet"):
-            _link_or_copy(reuse_tcell_from / fn, out_dir / fn)
-            pf = pq.ParquetFile(out_dir / fn)
+            sp = reuse_tcell_from / fn
+            dp = out_dir / fn
+            if extra_idx is not None:
+                cls_tc = "II" if "cls2" in fn else "I"
+                _stream_filter_parquet_by_protected(sp, dp, extra_idx=extra_idx, mhc_class=cls_tc)
+            else:
+                _link_or_copy(sp, dp)
+            pf = pq.ParquetFile(dp)
             tc_shards[fn.removesuffix(".parquet")] = {
-                "path": str((out_dir / fn).resolve()),
+                "path": str(dp.resolve()),
                 "rows": int(pf.metadata.num_rows),
-                "sha256": file_sha256(out_dir / fn),
+                "sha256": file_sha256(dp),
             }
         tcell_res: dict[str, Any] = {
             "status": f"reused_from:{reuse_tcell_from}",
@@ -392,6 +520,34 @@ def build_unified_v12_corpus(
             src_parquet=qms_v12_pq,
         )
 
+    # 8b. Universal zero-leakage streaming guard when an extra held-out panel is supplied
+    extra_filter_drops: dict[str, int] = {}
+    if extra_idx is not None:
+        skip_already = set(_MS_REUSE_FILES) | {
+            "host_protein_sequences.parquet",
+            "binding_and_stability_cls1.parquet",
+            "binding_and_stability_cls2.parquet",
+            "tcell_and_tcr_cls1.parquet",
+            "tcell_and_tcr_cls2.parquet",
+        }
+        for fn in UNIFIED_REQUIRED_FILES:
+            if not fn.endswith(".parquet") or fn in skip_already:
+                continue
+            fp = out_dir / fn
+            if not fp.is_file():
+                continue
+            cls_f = "II" if "cls2" in fn else ("I" if "cls1" in fn else "")
+            _, n_drop = _stream_filter_parquet_by_protected(
+                fp, fp, extra_idx=extra_idx, mhc_class=cls_f
+            )
+            if n_drop > 0:
+                extra_filter_drops[fn] = n_drop
+        if extra_filter_drops:
+            print(
+                f"[v12-unified] Extra-embargo universal filter drops: {extra_filter_drops}",
+                flush=True,
+            )
+
     # 9. Verify every required unified file exists and compute unified SHA-256 manifest
     manifest: dict[str, dict[str, Any]] = {}
     for fn in UNIFIED_REQUIRED_FILES:
@@ -451,8 +607,10 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--bundle-dir", type=Path, default=None)
     ap.add_argument(
         "--v12-corpus-dir",
+        "--corpus-dir",
+        dest="v12_corpus_dir",
         type=Path,
-        default=Path.home() / ".hitlist" / "training_corpus" / "v12",
+        default=None,
     )
     ap.add_argument(
         "--embargo-dir",
@@ -472,6 +630,17 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--reuse-ms-from", type=Path, default=None)
     ap.add_argument("--reuse-tcell-from", type=Path, default=None)
     ap.add_argument("--reuse-wave11-from", type=Path, default=None)
+    ap.add_argument(
+        "--enrich-v14-binding",
+        action="store_true",
+        help="Apply Hitlist >=2.205 in-memory binding/stability enrichments.",
+    )
+    ap.add_argument(
+        "--extra-embargo-panel",
+        type=Path,
+        default=None,
+        help="Optional extra held-out panel (.parquet/.jsonl/.txt) excluded from training.",
+    )
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args(argv)
 
@@ -479,14 +648,23 @@ def main(argv: list[str] | None = None) -> None:
 
     hitlist = importlib.import_module("hitlist")
 
-    bundle_dir = args.bundle_dir or Path(
-        hitlist.bundle_path() if hasattr(hitlist, "bundle_path") else hitlist.latest_bundle()
-    )
+    bundle_fn = getattr(hitlist, "bundle_path", None) or getattr(hitlist, "latest_bundle", None)
+    assert callable(bundle_fn), "hitlist must provide bundle_path() or latest_bundle()"
+    bundle_dir = args.bundle_dir or Path(str(bundle_fn()))
+    v12_corpus_dir = args.v12_corpus_dir
+    if v12_corpus_dir is None:
+        for cand_ver in ("v13", "v12"):
+            cand_dir = Path.home() / ".hitlist" / "training_corpus" / cand_ver
+            if cand_dir.is_dir():
+                v12_corpus_dir = cand_dir
+                break
+    if v12_corpus_dir is None:
+        v12_corpus_dir = Path.home() / ".hitlist" / "training_corpus" / "v12"
     repo_root = Path(__file__).resolve().parents[1]
     build_unified_v12_corpus(
         out_dir=args.out_dir,
         bundle_dir=bundle_dir,
-        v12_corpus_dir=args.v12_corpus_dir,
+        v12_corpus_dir=v12_corpus_dir,
         embargo_dir=args.embargo_dir,
         panels_dir=args.panels_dir,
         split_v2_dir=args.split_v2_dir,
@@ -494,6 +672,8 @@ def main(argv: list[str] | None = None) -> None:
         reuse_ms_from=args.reuse_ms_from,
         reuse_tcell_from=args.reuse_tcell_from,
         reuse_wave11_from=args.reuse_wave11_from,
+        enrich_v14_binding=bool(args.enrich_v14_binding),
+        extra_embargo_path=args.extra_embargo_panel,
         seed=args.seed,
     )
 

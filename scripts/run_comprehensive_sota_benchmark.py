@@ -197,7 +197,9 @@ def _score_netmhciipan43_el_both(
     max_workers: int = 6,
 ) -> tuple[dict[str, float], dict[str, float]]:
     """Score NetMHCIIpan 4.3 EL score & -percentile_rank in a single parallel pass."""
-    import mhctools
+    import importlib
+
+    mhctools = importlib.import_module("mhctools")
 
     c_el = _cache_load("NetMHCIIpan43_EL")
     c_rk = _cache_load("NetMHCIIpan43_EL_rank")
@@ -337,7 +339,9 @@ def _score_mhcflurry_pairs(pairs_by_allele: dict[str, set[str]]) -> dict[str, di
     if all(_cache_load(k) is not None for k in keys):
         return {k: _cache_load(k) or {} for k in keys}
     t0 = time.monotonic()
-    from mhcflurry import Class1PresentationPredictor
+    import importlib
+
+    Class1PresentationPredictor = importlib.import_module("mhcflurry").Class1PresentationPredictor
 
     pred = Class1PresentationPredictor.load()
     supported = set(pred.supported_alleles)
@@ -377,7 +381,9 @@ def _score_mhcflurry_pairs(pairs_by_allele: dict[str, set[str]]) -> dict[str, di
 
 def _score_q1_processing(q1_rows: list[Observation]) -> dict[str, dict[str, Any]]:
     """Score ALL Class I & Class II processing/cleavage predictors on held-out Q1 cohorts."""
-    import mhctools
+    import importlib
+
+    mhctools = importlib.import_module("mhctools")
 
     print(f"\n[Q1] Scoring {len(q1_rows)} held-out direct processing rows...", flush=True)
     by_cohort: dict[str, list[Observation]] = defaultdict(list)
@@ -506,7 +512,11 @@ def _score_q1_processing(q1_rows: list[Observation]) -> dict[str, dict[str, Any]
     def _mhcflurry_proc(peps: list[str], nfs: list[str], cfs: list[str]) -> list[float | None]:
 
         # Use the processing predictor bundled inside Class1PresentationPredictor
-        from mhcflurry import Class1PresentationPredictor
+        import importlib
+
+        Class1PresentationPredictor = importlib.import_module(
+            "mhcflurry"
+        ).Class1PresentationPredictor
 
         pres = Class1PresentationPredictor.load()
         p_mod = pres.processing_predictor_with_flanks
@@ -567,7 +577,9 @@ def _score_q1_processing(q1_rows: list[Observation]) -> dict[str, dict[str, Any]
 
 
 def main() -> None:
-    import mhctools
+    import importlib
+
+    mhctools = importlib.import_module("mhctools")
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     t_all = time.monotonic()

@@ -8,10 +8,13 @@ wildly different base rates) by reporting pure isolated assay slices alongside p
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Sequence
 import math
 from typing import Any
 
 import numpy as np
+
+from ..data.modular import ENDPOINTS, observation_target
 
 
 def _safe_spearman(y: np.ndarray, p: np.ndarray) -> float | None:
@@ -76,24 +79,23 @@ def compute_isolated_affinity_metrics(
     cens_groups: dict[str, list[tuple[int, float]]] = defaultdict(list)
 
     for row, pred in zip(rows, pred_log10_nm, strict=True):
-        val = getattr(row, "value", None)
-        if val is None:
+        ep = row.endpoint
+        if row.value is None or ep not in ENDPOINTS or ENDPOINTS[ep].unit != "nM":
             continue
         cls = _mhc_class_of(row)
-        ep = str(getattr(row, "endpoint", "unknown"))
         mech, det = _assay_mech_det(row)
         key = f"{cls}__{ep}__{mech}__{det}"
-        q = str(getattr(row, "qualifier", "="))
-        v_nm = float(val)
+        q = row.qualifier
+        y_l10 = observation_target(row)
         p_val = float(pred)
 
         if q == "=":
-            y_l10 = math.log10(max(v_nm, 1e-3))
             exact_groups[key].append((y_l10, p_val))
-            cens_groups[key].append((1 if v_nm <= cutoff_nm else 0, p_val))
-        elif q in (">", ">=") and v_nm >= cutoff_nm:
+            cens_groups[key].append((int(y_l10 <= cutoff_log10), p_val))
+        # At the cutoff itself, ">" rules out a positive but ">=" leaves it possible.
+        elif (q == ">" and y_l10 >= cutoff_log10) or (q == ">=" and y_l10 > cutoff_log10):
             cens_groups[key].append((0, p_val))
-        elif q in ("<", "<=") and v_nm <= cutoff_nm:
+        elif q in ("<", "<=") and y_l10 <= cutoff_log10:
             cens_groups[key].append((1, p_val))
 
     out: dict[str, dict[str, Any]] = {}
@@ -131,7 +133,7 @@ def compute_isolated_half_life_metrics(
     """Compute stability metrics isolated by ``(mhc_class, detector, cohort)``."""
     groups: dict[str, list[tuple[float, float]]] = defaultdict(list)
     for row, pred in zip(rows, pred_log10_min, strict=True):
-        if getattr(row, "qualifier", "=") != "=" or getattr(row, "value", None) is None:
+        if row.endpoint != "half_life" or row.qualifier != "=" or row.value is None:
             continue
         cls = _mhc_class_of(row)
         _, det = _assay_mech_det(row)
@@ -139,7 +141,7 @@ def compute_isolated_half_life_metrics(
         st = str(prov.get("study_id") or prov.get("study") or "")
         cohort = "suspect_hrs_1014192_194" if ("1014192" in st or "1014194" in st) else "clean"
         key = f"{cls}__{det}__{cohort}"
-        groups[key].append((math.log10(max(float(row.value), 1e-3)), float(pred)))
+        groups[key].append((observation_target(row), float(pred)))
 
     out: dict[str, dict[str, Any]] = {}
     for key in sorted(groups):
@@ -193,9 +195,9 @@ def compute_isolated_tcell_metrics(
 def compute_ms_bias_audit(
     model: Any,
     *,
-    elution_rows: list[Any] = (),
-    tcell_rows: list[Any] = (),
-    aff_rows: list[Any] = (),
+    elution_rows: Sequence[Any] = (),
+    tcell_rows: Sequence[Any] = (),
+    aff_rows: Sequence[Any] = (),
     max_elution: int = 800,
     max_tcell: int = 800,
     max_aff: int = 600,
@@ -407,9 +409,7 @@ def compute_ms_bias_audit(
             for idx, r in enumerate(aff_exact)
         ]
         _, ms_a, _ = _score_elut_batch(aff_proxies)
-        y_l10 = np.array(
-            [math.log10(max(float(r.value), 1e-3)) for r in aff_exact], dtype=np.float64
-        )
+        y_l10 = np.array([observation_target(r) for r in aff_exact], dtype=np.float64)
         yb_a = (y_l10 <= math.log10(500.0)).astype(int)
         audit["purified_binding_independence"] = {
             "n": int(len(aff_exact)),
@@ -425,7 +425,7 @@ def compute_groove_geometry_audit(
     model: Any,
     *,
     allele_catalog: dict[str, dict[str, Any]] | None = None,
-    elution_rows: list[Any] = (),
+    elution_rows: Sequence[Any] = (),
     max_rows_per_slice: int = 128,
 ) -> dict[str, Any]:
     """Audit learned `(open_n, open_c, pref_core_len, bulge_stiffness, reg_beta_scale)`

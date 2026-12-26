@@ -122,7 +122,7 @@ def _load_obs(
 
 @torch.no_grad()
 def _eval_part_b_99(
-    model: PrestoV8,
+    model: PrestoV6 | PrestoV8,
     part_b: dict[str, Any],
     allele_mhc_map: dict[str, MHCInput],
     cls_k: str,
@@ -439,6 +439,7 @@ def main() -> None:
         torch.manual_seed(args.seed)
         np.random.seed(args.seed)
         is_v6 = q0_arch == "v6_ref"
+        model: PrestoV6 | PrestoV8
         if is_v6:
             v6_cfg = PrestoV6Config(
                 d_model=args.d_model,
@@ -449,7 +450,7 @@ def main() -> None:
                 arch_variant="v3_pocket_latent",
                 use_thymic_tolerance=False,
             )
-            model: Any = PrestoV6(v6_cfg).to(device)
+            model = PrestoV6(v6_cfg).to(device)
             opt = torch.optim.AdamW(build_v6_param_groups(model, lr=args.lr, weight_decay=1e-2))
         else:
             cfg = PrestoV8Config(
@@ -494,7 +495,7 @@ def main() -> None:
             w_scale = min(1.0, float(si) / float(max(1, args.warmup)))
             for pg, blr in zip(opt.param_groups, base_lrs, strict=True):
                 pg["lr"] = blr * w_scale
-            if is_v6:
+            if isinstance(model, PrestoV6):
                 m = train_step_v6(
                     model,
                     opt,

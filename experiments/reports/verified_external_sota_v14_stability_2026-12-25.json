@@ -1,0 +1,114 @@
+{
+  "generated_at": "2026-12-25",
+  "test_accessed": false,
+  "overlap_disclosure": "NetMHCstabpan 1.0 was trained on Rasmussen et al. 2016 (PMID 27402703) Class I half-life data, so its score on expanded_half_life_class_i_n1214 has substantial in-sample overlap (an upper-bound reference), whereas Presto v14 is strictly peptide/8-mer/Hamming-1 disjoint. Jappe et al. 2020 Class I Tm (n=400) was published four years after NetMHCstabpan 1.0 and is strictly out-of-sample for both NetMHCstabpan 1.0 and Presto v14.",
+  "expanded_half_life_class_i_n1214": {
+    "n_total": 1214,
+    "NetMHCstabpan_1.0": {
+      "n_scored": 1214,
+      "pred_spearman": 0.8089,
+      "thalf_spearman": 0.809
+    },
+    "NetMHCpan_4.2": {
+      "n_scored": 1202,
+      "ba_spearman": 0.5018,
+      "el_spearman": 0.4948
+    },
+    "rasmussen_or_stabpan_subset": {
+      "n_total": 860,
+      "NetMHCstabpan_1.0": {
+        "n_scored": 860,
+        "pred_spearman": 0.862,
+        "thalf_spearman": 0.862
+      },
+      "NetMHCpan_4.2": {
+        "n_scored": 860,
+        "ba_spearman": 0.4874,
+        "el_spearman": 0.4994
+      }
+    },
+    "non_rasmussen_subset": {
+      "n_total": 354,
+      "NetMHCstabpan_1.0": {
+        "n_scored": 354,
+        "pred_spearman": 0.687,
+        "thalf_spearman": 0.6869
+      },
+      "NetMHCpan_4.2": {
+        "n_scored": 342,
+        "ba_spearman": 0.5833,
+        "el_spearman": 0.5168
+      }
+    }
+  },
+  "expanded_jappe_tm_class_i_n400": {
+    "n_total": 400,
+    "NetMHCstabpan_1.0": {
+      "n_scored": 400,
+      "pred_spearman": 0.3517,
+      "thalf_spearman": 0.3519
+    },
+    "NetMHCpan_4.2": {
+      "n_scored": 400,
+      "ba_spearman": 0.3407,
+      "el_spearman": 0.2393
+    },
+    "by_allele": {
+      "HLA-A*02:01": {
+        "n_total": 171,
+        "NetMHCstabpan_1.0": {
+          "n_scored": 171,
+          "pred_spearman": 0.4792,
+          "thalf_spearman": 0.4788
+        },
+        "NetMHCpan_4.2": {
+          "n_scored": 171,
+          "ba_spearman": 0.5152,
+          "el_spearman": 0.4205
+        }
+      },
+      "HLA-B*07:02": {
+        "n_total": 208,
+        "NetMHCstabpan_1.0": {
+          "n_scored": 208,
+          "pred_spearman": 0.068,
+          "thalf_spearman": 0.0681
+        },
+        "NetMHCpan_4.2": {
+          "n_scored": 208,
+          "ba_spearman": 0.0958,
+          "el_spearman": 0.0722
+        }
+      },
+      "HLA-C*04:01": {
+        "n_total": 21,
+        "NetMHCstabpan_1.0": {
+          "n_scored": 21,
+          "pred_spearman": 0.0228,
+          "thalf_spearman": 0.0349
+        },
+        "NetMHCpan_4.2": {
+          "n_scored": 21,
+          "ba_spearman": -0.0649,
+          "el_spearman": -0.0052
+        }
+      }
+    }
+  },
+  "half_life_class_ii_clean17": {
+    "n": 17,
+    "tool": "NetMHCIIpan_4.3",
+    "ba_spearman": 0.4632,
+    "el_spearman": 0.4142,
+    "best_spearman": 0.4632,
+    "best_mode": "BA"
+  },
+  "half_life_class_ii_legacy28": {
+    "n": 28,
+    "tool": "NetMHCIIpan_4.3",
+    "ba_spearman": 0.5413,
+    "el_spearman": 0.4023,
+    "best_spearman": 0.5413,
+    "best_mode": "BA"
+  }
+}

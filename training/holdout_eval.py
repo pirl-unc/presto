@@ -917,28 +917,27 @@ def collect_holdout_predictions(
     selects the supervised response column using the same resolver as the loss
     loop. Target/mask/qualifier callables share its transformation contract.
     """
+    import importlib
     import torch
 
-    from .mil import (
-        DEFAULT_MIL_EVAL_CHUNK_SIZE,
-        MIL_TASKS,
-        get_mil_channel,
-        predict_mil_channel,
-        resolve_mil_targets,
-    )
+    mil_mod: Any = importlib.import_module(".mil", __package__)
+    DEFAULT_MIL_EVAL_CHUNK_SIZE = mil_mod.DEFAULT_MIL_EVAL_CHUNK_SIZE
+    MIL_TASKS = mil_mod.MIL_TASKS
+    get_mil_channel = mil_mod.get_mil_channel
+    predict_mil_channel = mil_mod.predict_mil_channel
+    resolve_mil_targets = mil_mod.resolve_mil_targets
 
     if mil_chunk_size is None:
         mil_chunk_size = DEFAULT_MIL_EVAL_CHUNK_SIZE
 
-    from .supervision import (
-        PANEL_TASK_SPECS,
-        make_row_target,
-        pair_row_prediction,
-        resolve_row_targets,
-        resolve_row_predictions,
-        reduce_row_predictions,
-        _resolve_output_tensor,
-    )
+    sup_mod: Any = importlib.import_module(".supervision", __package__)
+    PANEL_TASK_SPECS = sup_mod.PANEL_TASK_SPECS
+    make_row_target = sup_mod.make_row_target
+    pair_row_prediction = sup_mod.pair_row_prediction
+    resolve_row_targets = sup_mod.resolve_row_targets
+    resolve_row_predictions = sup_mod.resolve_row_predictions
+    reduce_row_predictions = sup_mod.reduce_row_predictions
+    _resolve_output_tensor = sup_mod._resolve_output_tensor
 
     accumulators = PredictionCollection(
         {spec.name: TaskPredictionAccumulator(spec.name, spec.loss_type) for spec in specs}
@@ -1138,7 +1137,10 @@ def write_holdout_artifacts(
         writer.writeheader()
         writer.writerows(rows)
     if isinstance(accumulators, PredictionCollection):
-        from .evaluation_ledger import reconcile_prediction_artifact
+        import importlib
+
+        ledger_mod: Any = importlib.import_module(".evaluation_ledger", __package__)
+        reconcile_prediction_artifact = ledger_mod.reconcile_prediction_artifact
 
         ledger = reconcile_prediction_artifact(predictions_path, accumulators, expected_batches)
         ledger_name = f"{split}_loss_ledger.json"

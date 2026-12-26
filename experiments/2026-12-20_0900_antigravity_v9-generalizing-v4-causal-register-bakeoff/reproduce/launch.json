@@ -1,0 +1,100 @@
+{
+  "experiment_id": "2026-12-20_0900_antigravity_v9-generalizing-v4-causal-register-bakeoff",
+  "date": "2026-12-20",
+  "agent": "antigravity",
+  "branch": "feat/v9-generalizing-v13",
+  "git_commit": "c75ee3a4",
+  "requested_backend": "gcp",
+  "requested_gpu": "4x independent a2-highgpu-1g (NVIDIA A100-SXM4-40GB, 85 GB RAM each)",
+  "gcp_instances": {
+    "project": "lccc-rubinsteyn-vincent-labs",
+    "machine_type": "a2-highgpu-1g",
+    "gpu": "NVIDIA A100-SXM4-40GB",
+    "ram_gb": 85,
+    "image_family": "pytorch-2-9-cu129-ubuntu-2204-nvidia-580",
+    "max_run_duration_s": 21600,
+    "instance_termination_action": "DELETE",
+    "arms": {
+      "A1_v4_adapted_v13": {"name": "presto-v9-a1", "zone": "us-central1-b"},
+      "A2_v9_dense_scan_dualproc": {"name": "presto-v9-a2", "zone": "us-central1-f"},
+      "A3_v9_sliding_xattn_dualproc": {"name": "presto-v9-a3", "zone": "us-central1-b"},
+      "A4_v9_sliding_softpocket_dualproc": {"name": "presto-v9-a4", "zone": "us-central1-f"}
+    }
+  },
+  "env_overrides": {
+    "PRESTO_BACKEND": "gcp",
+    "PRESTO_GPU": "A100",
+    "PRESTO_V4_STEPS": "3500",
+    "PRESTO_V9_STEPS": "3000"
+  },
+  "corpus": {
+    "name": "2026-12-20_presto-v13-unified",
+    "modal_volume_path": "presto-checkpoints:/2026-12-20_presto-v13-unified",
+    "hitlist_version": "2.172.0",
+    "bundle_dir": "/Users/iskander/.hitlist/dataset/bundles/2026-12-17T21-04-53Z",
+    "training_corpus_dir": "/Users/iskander/.hitlist/training_corpus/v13",
+    "test_accessed": false,
+    "wave11_dropped_hitlist_test_rows": 2547438,
+    "wave11_ms_physics_total": 121611,
+    "wave11_ms_physics_rt_unseen_study_val_rows": 19442,
+    "wave11_ms_physics_im_with_charge_rows": 21731
+  },
+  "arms": [
+    {
+      "arm": "A1_v4_adapted_v13",
+      "launcher": "experiments/2026-12-20_0900_antigravity_v9-generalizing-v4-causal-register-bakeoff/code/runplz_modal_v4_adapted_v13.py",
+      "parent_checkpoint": "2026-12-06_1435_antigravity_presto-v49-maxdata-bio-priors-topology/fits/B2_topo_k12_c2core/last.pt",
+      "steps": 3500,
+      "batch_size": 192,
+      "lr": 0.0001,
+      "seed": 42,
+      "key_changes": [
+        "tcell_thymic_tolerance=False (human-only .npz sidecar removed)",
+        "allow_runtime_provenance_enrichment=False",
+        "tcell_unknown_track_fallback=True",
+        "bio_prior_anchor_weight=0.10",
+        "Hitlist v13 unified corpus (+179k Cls I MS elution)"
+      ]
+    },
+    {
+      "arm": "A2_v9_dense_scan_dualproc",
+      "launcher": "scripts/runplz_presto_v6.py",
+      "arch_variant": "v8_poly_grid_geom_attn__add_proj",
+      "size_preset": "M_5.3M",
+      "params_millions": 7.84,
+      "steps": 3000,
+      "batch_size": 512,
+      "lr": 0.00045,
+      "seed": 42,
+      "register_prior": "dense 1-aa contiguous shift scan (max_scan_shifts=24) + groove-conditioned contact",
+      "causal_structure": "dual-path processing (z_cyto/z_endo + MHC/ctx gate) + bounded WT delta_load=2.0 + dedicated MS encoder + detach Q5 upstream"
+    },
+    {
+      "arm": "A3_v9_sliding_xattn_dualproc",
+      "launcher": "scripts/runplz_presto_v6.py",
+      "arch_variant": "v8_sliding_xattn__add_proj",
+      "size_preset": "M_5.3M",
+      "params_millions": 6.68,
+      "steps": 3000,
+      "batch_size": 512,
+      "lr": 0.00045,
+      "seed": 42,
+      "register_prior": "explicit sliding-register candidates (zero IMGT) + 2-layer raw-groove cross-attention + groove geometric prior",
+      "causal_structure": "identical to A2 (1-change register ablation)"
+    },
+    {
+      "arm": "A4_v9_sliding_softpocket_dualproc",
+      "launcher": "scripts/runplz_presto_v6.py",
+      "arch_variant": "v8_sliding_softpocket__add_proj",
+      "size_preset": "M_5.3M",
+      "params_millions": 6.14,
+      "steps": 3000,
+      "batch_size": 512,
+      "lr": 0.00045,
+      "seed": 42,
+      "register_prior": "explicit sliding-register candidates (zero IMGT) + unblurred 9x64 core x groove-grid soft-pocket bilinear energy (PDB/entropy init) + 1-layer cross-attn + groove geometric prior",
+      "causal_structure": "identical to A2 (1-change register ablation)"
+    }
+  ],
+  "modal_apps": {}
+}

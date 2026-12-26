@@ -44,6 +44,14 @@ def _groove_key(mhc: MHCInput, mhc_class: str) -> tuple[str, str, str]:
 
 
 @lru_cache(maxsize=65536)
+def _chain_identity(a: str, b: str) -> float:
+    """Fast positional sequence identity between two single groove chains in ``[0, 1]``."""
+    n = max(len(a), len(b), 1)
+    matches = sum(1 for ca, cb in zip(a, b) if ca == cb)
+    return float(matches) / float(n)
+
+
+@lru_cache(maxsize=65536)
 def _groove_identity(g1a: str, g2a: str, g1b: str, g2b: str) -> float:
     """Fast positional sequence identity between two MHC groove pairs in ``[0, 1]``."""
     s_a = g1a + "|" + g2a
@@ -151,8 +159,14 @@ class AlleleSwapPool:
             for pep_i, mhc_i, gkey_i in anchors:
                 forbidden = known_on_allele.get(gkey_i, set())
                 lp_i = len(pep_i)
-                # Tiered negative selection: prefer exact/near-same length AND groove-dissimilar
-                # alleles (prevents length shortcuts and Class II DRB1 supertype false negatives).
+                # Tiered negative selection:
+                # - Class I: exact/near-same length AND combined groove identity < cap.
+                # - Class II: invariant HLA-DRA inflates combined identity across DRB1
+                #   alleles to ~0.91, previously excluding DRB1-vs-DRB1 contrasts! Use
+                #   min(id_g1, id_g2) < 0.94 and reserve half of Class II negatives for
+                #   same-locus (shared alpha, distinct beta) contrasts.
+                tier_same_locus_exact: set[str] = set()
+                tier_same_locus_near: set[str] = set()
                 tier_exact_dissim: set[str] = set()
                 tier_near_dissim: set[str] = set()
                 tier_near_any: set[str] = set()
@@ -161,12 +175,23 @@ class AlleleSwapPool:
                     if b_gkey == gkey_i or b_pep == pep_i or b_pep in forbidden:
                         continue
                     dl = abs(len(b_pep) - lp_i)
-                    dissim = (
-                        _groove_identity(gkey_i[1], gkey_i[2], b_gkey[1], b_gkey[2])
-                        < max_groove_identity
-                    )
+                    if mhc_class == "II":
+                        id1 = _chain_identity(gkey_i[1], b_gkey[1])
+                        id2 = _chain_identity(gkey_i[2], b_gkey[2])
+                        dissim = min(id1, id2) < 0.94
+                        same_locus = (id1 >= 0.96 and id2 < 0.96) or (id2 >= 0.96 and id1 < 0.96)
+                    else:
+                        dissim = (
+                            _groove_identity(gkey_i[1], gkey_i[2], b_gkey[1], b_gkey[2])
+                            < max_groove_identity
+                        )
+                        same_locus = False
                     if match_length:
-                        if dl == 0 and dissim:
+                        if same_locus and dissim and dl == 0:
+                            tier_same_locus_exact.add(b_pep)
+                        elif same_locus and dissim and dl <= max_len_delta:
+                            tier_same_locus_near.add(b_pep)
+                        elif dl == 0 and dissim:
                             tier_exact_dissim.add(b_pep)
                         elif dl <= max_len_delta and dissim:
                             tier_near_dissim.add(b_pep)
@@ -175,13 +200,30 @@ class AlleleSwapPool:
                         else:
                             tier_any.add(b_pep)
                     else:
-                        if dissim:
+                        if same_locus and dissim:
+                            tier_same_locus_exact.add(b_pep)
+                        elif dissim:
                             tier_exact_dissim.add(b_pep)
                         else:
                             tier_any.add(b_pep)
 
                 chosen: list[str] = []
-                for tier in (tier_exact_dissim, tier_near_dissim, tier_near_any, tier_any):
+                if mhc_class == "II":
+                    sl_cap = max(1, negatives_per_anchor // 2)
+                    for tier in (tier_same_locus_exact, tier_same_locus_near):
+                        if not tier or len(chosen) >= sl_cap:
+                            continue
+                        pool_t = list(tier - set(chosen))
+                        need = sl_cap - len(chosen)
+                        chosen.extend(rng.sample(pool_t, need) if len(pool_t) > need else pool_t)
+                for tier in (
+                    tier_exact_dissim,
+                    tier_near_dissim,
+                    tier_same_locus_exact,
+                    tier_same_locus_near,
+                    tier_near_any,
+                    tier_any,
+                ):
                     if not tier or len(chosen) >= negatives_per_anchor:
                         continue
                     pool_t = list(tier - set(chosen))

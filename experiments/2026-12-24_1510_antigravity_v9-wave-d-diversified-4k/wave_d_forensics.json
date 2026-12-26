@@ -1,0 +1,719 @@
+{
+  "D1": {
+    "step": 4000,
+    "anchors": {
+      "top_tcell_proto_norms": [
+        [
+          "in_vivo_exposure__infection",
+          1.4932
+        ],
+        [
+          "in_vivo_exposure__autoimmunity",
+          1.4366
+        ],
+        [
+          "in_vivo_exposure__healthy_naive",
+          1.2606
+        ],
+        [
+          "apc_context__none_multimer",
+          1.2236
+        ],
+        [
+          "in_vivo_exposure__cancer",
+          1.1636
+        ]
+      ]
+    },
+    "stability": {
+      "hl_I_prim_pct": 105.6,
+      "hl_I_neg_kd_pct": 119.5,
+      "hl_I_fl_rho": 0.5197752683540138,
+      "hl_I_ra_rho": 0.06898004967469767,
+      "hl_II_prim_pct": -18.0,
+      "hl_II_neg_kd_pct": 74.9,
+      "corr_hl_neg_kd": 0.4944
+    },
+    "ic50_ii": {
+      "full_pct": 68.7,
+      "pure_kd_pct": 69.6,
+      "cross_allele_delta_rho": 0.4814,
+      "fluor_rho": 0.8479077074317638,
+      "radio_rho": 0.5267818728089987
+    },
+    "tcell": {
+      "cd8_macro_pct": 81.9,
+      "cd4_macro_pct": 102.3,
+      "cd8_families_pct_of_sota": {
+        "activation_or_proliferation": 84.8,
+        "cytotoxicity": 74.5,
+        "other_tcell_assay": 51.9,
+        "pmhc_multimer": 78.3,
+        "soluble_factor_release": 90.1
+      },
+      "cd8_families_raw_auc": {
+        "activation_or_proliferation": 0.5709,
+        "cytotoxicity": 0.5017,
+        "other_tcell_assay": 0.3493,
+        "pmhc_multimer": 0.5276,
+        "soluble_factor_release": 0.607
+      },
+      "cd8_mm_head_raw_auc": {
+        "activation_or_proliferation": 0.6265,
+        "cytotoxicity": 0.6,
+        "other_tcell_assay": 0.6434,
+        "pmhc_multimer": 0.5192,
+        "soluble_factor_release": 0.6006
+      },
+      "cd8_pres_raw_auc": {
+        "activation_or_proliferation": 0.6532,
+        "cytotoxicity": 0.5768,
+        "other_tcell_assay": 0.5956,
+        "pmhc_multimer": 0.6106,
+        "soluble_factor_release": 0.6184
+      },
+      "delivery_diag": {
+        "cytotoxicity": {
+          "unknown": {
+            "n": 314,
+            "mean_logit": 0.078,
+            "tc_auc": 0.6377,
+            "pres_auc": 0.5783
+          },
+          "peptide": {
+            "n": 148,
+            "mean_logit": 1.698,
+            "tc_auc": 0.7444,
+            "pres_auc": 0.6352
+          }
+        },
+        "pmhc_multimer": {
+          "preformed_pmhc": {
+            "n": 1420,
+            "mean_logit": 0.927,
+            "tc_auc": 0.5276,
+            "pres_auc": 0.6106
+          }
+        },
+        "activation_or_proliferation": {
+          "unknown": {
+            "n": 1552,
+            "mean_logit": -0.195,
+            "tc_auc": 0.6547,
+            "pres_auc": 0.6366
+          },
+          "peptide": {
+            "n": 61,
+            "mean_logit": -1.884,
+            "tc_auc": 0.3409,
+            "pres_auc": 0.2955
+          }
+        }
+      }
+    }
+  },
+  "D2": {
+    "step": 4000,
+    "anchors": {
+      "top_tcell_proto_norms": [
+        [
+          "in_vivo_exposure__autoimmunity",
+          1.2806
+        ],
+        [
+          "in_vivo_exposure__healthy_naive",
+          1.267
+        ],
+        [
+          "in_vivo_exposure__infection",
+          1.1689
+        ],
+        [
+          "apc_context__none_multimer",
+          1.1646
+        ],
+        [
+          "in_vivo_exposure__cancer",
+          1.1145
+        ]
+      ]
+    },
+    "stability": {
+      "hl_I_prim_pct": 129.7,
+      "hl_I_neg_kd_pct": 133.8,
+      "hl_I_fl_rho": 0.5993620067587739,
+      "hl_I_ra_rho": 0.12828606799257797,
+      "hl_II_prim_pct": -38.0,
+      "hl_II_neg_kd_pct": 88.3,
+      "corr_hl_neg_kd": 0.5131
+    },
+    "ic50_ii": {
+      "full_pct": 70.9,
+      "pure_kd_pct": 72.1,
+      "cross_allele_delta_rho": 0.479,
+      "fluor_rho": 0.606324556006761,
+      "radio_rho": 0.5483847461924075
+    },
+    "tcell": {
+      "cd8_macro_pct": 85.1,
+      "cd4_macro_pct": 100.2,
+      "cd8_families_pct_of_sota": {
+        "activation_or_proliferation": 100.8,
+        "cytotoxicity": 64.0,
+        "other_tcell_assay": 90.1,
+        "pmhc_multimer": 86.9,
+        "soluble_factor_release": 88.6
+      },
+      "cd8_families_raw_auc": {
+        "activation_or_proliferation": 0.6787,
+        "cytotoxicity": 0.4308,
+        "other_tcell_assay": 0.6066,
+        "pmhc_multimer": 0.5856,
+        "soluble_factor_release": 0.5971
+      },
+      "cd8_mm_head_raw_auc": {
+        "activation_or_proliferation": 0.5728,
+        "cytotoxicity": 0.4848,
+        "other_tcell_assay": 0.5956,
+        "pmhc_multimer": 0.5731,
+        "soluble_factor_release": 0.562
+      },
+      "cd8_pres_raw_auc": {
+        "activation_or_proliferation": 0.6732,
+        "cytotoxicity": 0.5542,
+        "other_tcell_assay": 0.6176,
+        "pmhc_multimer": 0.6197,
+        "soluble_factor_release": 0.6308
+      },
+      "delivery_diag": {
+        "cytotoxicity": {
+          "unknown": {
+            "n": 314,
+            "mean_logit": -0.553,
+            "tc_auc": 0.612,
+            "pres_auc": 0.5746
+          },
+          "peptide": {
+            "n": 148,
+            "mean_logit": 2.419,
+            "tc_auc": 0.5847,
+            "pres_auc": 0.646
+          }
+        },
+        "pmhc_multimer": {
+          "preformed_pmhc": {
+            "n": 1420,
+            "mean_logit": 0.497,
+            "tc_auc": 0.5856,
+            "pres_auc": 0.6197
+          }
+        },
+        "activation_or_proliferation": {
+          "unknown": {
+            "n": 1552,
+            "mean_logit": -0.48,
+            "tc_auc": 0.6413,
+            "pres_auc": 0.6452
+          },
+          "peptide": {
+            "n": 61,
+            "mean_logit": 0.349,
+            "tc_auc": 0.2061,
+            "pres_auc": 0.3152
+          }
+        }
+      }
+    }
+  },
+  "D3": {
+    "step": 4000,
+    "anchors": {
+      "top_tcell_proto_norms": [
+        [
+          "in_vivo_exposure__autoimmunity",
+          1.5892
+        ],
+        [
+          "in_vivo_exposure__infection",
+          1.4965
+        ],
+        [
+          "in_vivo_exposure__healthy_naive",
+          1.4127
+        ],
+        [
+          "apc_context__none_multimer",
+          1.241
+        ],
+        [
+          "in_vivo_exposure__cancer",
+          1.2105
+        ]
+      ]
+    },
+    "stability": {
+      "hl_I_prim_pct": 115.1,
+      "hl_I_neg_kd_pct": 119.5,
+      "hl_I_fl_rho": 0.505975987285755,
+      "hl_I_ra_rho": 0.142586809998308,
+      "hl_II_prim_pct": 13.9,
+      "hl_II_neg_kd_pct": 64.1,
+      "corr_hl_neg_kd": 0.5211
+    },
+    "ic50_ii": {
+      "full_pct": 71.1,
+      "pure_kd_pct": 71.7,
+      "cross_allele_delta_rho": 0.5023,
+      "fluor_rho": 0.6459208901702411,
+      "radio_rho": 0.5473699576625193
+    },
+    "tcell": {
+      "cd8_macro_pct": 85.6,
+      "cd4_macro_pct": 93.7,
+      "cd8_families_pct_of_sota": {
+        "activation_or_proliferation": 80.6,
+        "cytotoxicity": 82.4,
+        "other_tcell_assay": 72.6,
+        "pmhc_multimer": 88.8,
+        "soluble_factor_release": 90.3
+      },
+      "cd8_families_raw_auc": {
+        "activation_or_proliferation": 0.5426,
+        "cytotoxicity": 0.5552,
+        "other_tcell_assay": 0.489,
+        "pmhc_multimer": 0.5983,
+        "soluble_factor_release": 0.6085
+      },
+      "cd8_mm_head_raw_auc": {
+        "activation_or_proliferation": 0.6581,
+        "cytotoxicity": 0.5059,
+        "other_tcell_assay": 0.7537,
+        "pmhc_multimer": 0.5934,
+        "soluble_factor_release": 0.6022
+      },
+      "cd8_pres_raw_auc": {
+        "activation_or_proliferation": 0.6786,
+        "cytotoxicity": 0.5328,
+        "other_tcell_assay": 0.5221,
+        "pmhc_multimer": 0.6189,
+        "soluble_factor_release": 0.6299
+      },
+      "delivery_diag": {
+        "cytotoxicity": {
+          "unknown": {
+            "n": 314,
+            "mean_logit": 0.169,
+            "tc_auc": 0.6002,
+            "pres_auc": 0.5576
+          },
+          "peptide": {
+            "n": 148,
+            "mean_logit": 1.258,
+            "tc_auc": 0.7234,
+            "pres_auc": 0.6249
+          }
+        },
+        "pmhc_multimer": {
+          "preformed_pmhc": {
+            "n": 1420,
+            "mean_logit": 0.397,
+            "tc_auc": 0.5983,
+            "pres_auc": 0.6189
+          }
+        },
+        "activation_or_proliferation": {
+          "unknown": {
+            "n": 1552,
+            "mean_logit": -0.491,
+            "tc_auc": 0.6217,
+            "pres_auc": 0.6541
+          },
+          "peptide": {
+            "n": 61,
+            "mean_logit": -1.81,
+            "tc_auc": 0.5197,
+            "pres_auc": 0.2803
+          }
+        }
+      }
+    }
+  },
+  "D4": {
+    "step": 4000,
+    "anchors": {
+      "hl_kd_slope": 0.4135,
+      "hl_kd_center": 2.5888,
+      "top_tcell_proto_norms": [
+        [
+          "in_vivo_exposure__autoimmunity",
+          1.5111
+        ],
+        [
+          "in_vivo_exposure__healthy_naive",
+          1.4434
+        ],
+        [
+          "in_vivo_exposure__infection",
+          1.3779
+        ],
+        [
+          "apc_context__none_multimer",
+          1.2622
+        ],
+        [
+          "in_vivo_exposure__cancer",
+          1.2602
+        ]
+      ]
+    },
+    "stability": {
+      "hl_I_prim_pct": 111.0,
+      "hl_I_neg_kd_pct": 120.0,
+      "hl_I_fl_rho": 0.579611167499296,
+      "hl_I_ra_rho": 0.03547144830833031,
+      "hl_II_prim_pct": -7.5,
+      "hl_II_neg_kd_pct": 95.0,
+      "corr_hl_neg_kd": 0.7729
+    },
+    "ic50_ii": {
+      "full_pct": 68.8,
+      "pure_kd_pct": 69.8,
+      "cross_allele_delta_rho": 0.4709,
+      "fluor_rho": 0.5748295407870734,
+      "radio_rho": 0.5331976254084445
+    },
+    "tcell": {
+      "cd8_macro_pct": 85.5,
+      "cd4_macro_pct": 91.1,
+      "cd8_families_pct_of_sota": {
+        "activation_or_proliferation": 102.2,
+        "cytotoxicity": 68.9,
+        "other_tcell_assay": 55.7,
+        "pmhc_multimer": 85.3,
+        "soluble_factor_release": 85.7
+      },
+      "cd8_families_raw_auc": {
+        "activation_or_proliferation": 0.6884,
+        "cytotoxicity": 0.4639,
+        "other_tcell_assay": 0.375,
+        "pmhc_multimer": 0.5743,
+        "soluble_factor_release": 0.5773
+      },
+      "cd8_mm_head_raw_auc": {
+        "activation_or_proliferation": 0.6029,
+        "cytotoxicity": 0.5064,
+        "other_tcell_assay": 0.7353,
+        "pmhc_multimer": 0.5649,
+        "soluble_factor_release": 0.5784
+      },
+      "cd8_pres_raw_auc": {
+        "activation_or_proliferation": 0.6736,
+        "cytotoxicity": 0.5508,
+        "other_tcell_assay": 0.5294,
+        "pmhc_multimer": 0.6344,
+        "soluble_factor_release": 0.6255
+      },
+      "delivery_diag": {
+        "cytotoxicity": {
+          "unknown": {
+            "n": 314,
+            "mean_logit": -0.492,
+            "tc_auc": 0.5933,
+            "pres_auc": 0.5489
+          },
+          "peptide": {
+            "n": 148,
+            "mean_logit": 2.26,
+            "tc_auc": 0.6928,
+            "pres_auc": 0.6012
+          }
+        },
+        "pmhc_multimer": {
+          "preformed_pmhc": {
+            "n": 1420,
+            "mean_logit": 0.512,
+            "tc_auc": 0.5743,
+            "pres_auc": 0.6344
+          }
+        },
+        "activation_or_proliferation": {
+          "unknown": {
+            "n": 1552,
+            "mean_logit": -0.733,
+            "tc_auc": 0.6542,
+            "pres_auc": 0.6587
+          },
+          "peptide": {
+            "n": 61,
+            "mean_logit": 0.279,
+            "tc_auc": 0.15,
+            "pres_auc": 0.35
+          }
+        }
+      }
+    }
+  },
+  "D5": {
+    "step": 4000,
+    "anchors": {
+      "recog_kd_slope": 0.4735,
+      "recog_kd_center": 2.4308,
+      "recog_proc_lift_scale": 0.2608,
+      "recog_pep_proj_norm": 15.4561,
+      "top_tcell_proto_norms": [
+        [
+          "in_vivo_exposure__healthy_naive",
+          1.1771
+        ],
+        [
+          "in_vivo_exposure__infection",
+          1.0344
+        ],
+        [
+          "apc_context__none_multimer",
+          0.9402
+        ],
+        [
+          "culture_protocol__clone_or_hybridoma",
+          0.9064
+        ],
+        [
+          "in_vivo_exposure__autoimmunity",
+          0.8422
+        ]
+      ]
+    },
+    "stability": {
+      "hl_I_prim_pct": 104.2,
+      "hl_I_neg_kd_pct": 121.8,
+      "hl_I_fl_rho": 0.49534091999218993,
+      "hl_I_ra_rho": 0.08748689227034827,
+      "hl_II_prim_pct": -71.8,
+      "hl_II_neg_kd_pct": 76.3,
+      "corr_hl_neg_kd": 0.5131
+    },
+    "ic50_ii": {
+      "full_pct": 73.7,
+      "pure_kd_pct": 74.5,
+      "cross_allele_delta_rho": 0.5001,
+      "fluor_rho": 0.6194323080057061,
+      "radio_rho": 0.5697827288970138
+    },
+    "tcell": {
+      "cd8_macro_pct": 90.9,
+      "cd4_macro_pct": 99.5,
+      "cd8_families_pct_of_sota": {
+        "activation_or_proliferation": 108.7,
+        "cytotoxicity": 96.2,
+        "other_tcell_assay": 71.0,
+        "pmhc_multimer": 69.9,
+        "soluble_factor_release": 88.9
+      },
+      "cd8_families_raw_auc": {
+        "activation_or_proliferation": 0.7321,
+        "cytotoxicity": 0.6478,
+        "other_tcell_assay": 0.4779,
+        "pmhc_multimer": 0.4709,
+        "soluble_factor_release": 0.5988
+      },
+      "cd8_mm_head_raw_auc": {
+        "activation_or_proliferation": 0.61,
+        "cytotoxicity": 0.4758,
+        "other_tcell_assay": 0.7941,
+        "pmhc_multimer": 0.481,
+        "soluble_factor_release": 0.556
+      },
+      "cd8_pres_raw_auc": {
+        "activation_or_proliferation": 0.6405,
+        "cytotoxicity": 0.5876,
+        "other_tcell_assay": 0.6103,
+        "pmhc_multimer": 0.613,
+        "soluble_factor_release": 0.6171
+      },
+      "delivery_diag": {
+        "cytotoxicity": {
+          "unknown": {
+            "n": 314,
+            "mean_logit": -0.773,
+            "tc_auc": 0.6178,
+            "pres_auc": 0.5619
+          },
+          "peptide": {
+            "n": 148,
+            "mean_logit": -0.821,
+            "tc_auc": 0.7031,
+            "pres_auc": 0.6346
+          }
+        },
+        "pmhc_multimer": {
+          "preformed_pmhc": {
+            "n": 1420,
+            "mean_logit": -0.886,
+            "tc_auc": 0.4709,
+            "pres_auc": 0.613
+          }
+        },
+        "activation_or_proliferation": {
+          "unknown": {
+            "n": 1552,
+            "mean_logit": -0.488,
+            "tc_auc": 0.7036,
+            "pres_auc": 0.6326
+          },
+          "peptide": {
+            "n": 61,
+            "mean_logit": 0.507,
+            "tc_auc": 0.7985,
+            "pres_auc": 0.3242
+          }
+        }
+      }
+    }
+  },
+  "per_allele_1to99_II": {
+    "HLA-DRB1*01:02": {
+      "D1": {
+        "phys_pct": 61.5,
+        "pres_pct": 46.2
+      },
+      "D2": {
+        "phys_pct": 61.5,
+        "pres_pct": 46.2
+      },
+      "D4": {
+        "phys_pct": 61.5,
+        "pres_pct": 61.5
+      },
+      "D5": {
+        "phys_pct": 61.5,
+        "pres_pct": 61.5
+      }
+    },
+    "HLA-DPA1*02:01/DPB1*11:01": {
+      "D1": {
+        "phys_pct": 138.5,
+        "pres_pct": 0.0
+      },
+      "D2": {
+        "phys_pct": 138.5,
+        "pres_pct": 138.5
+      },
+      "D4": {
+        "phys_pct": 123.1,
+        "pres_pct": 153.9
+      },
+      "D5": {
+        "phys_pct": 61.5,
+        "pres_pct": 153.9
+      }
+    },
+    "HLA-DRB1*12:01": {
+      "D1": {
+        "phys_pct": 30.8,
+        "pres_pct": 30.8
+      },
+      "D2": {
+        "phys_pct": 30.8,
+        "pres_pct": 15.4
+      },
+      "D4": {
+        "phys_pct": 30.8,
+        "pres_pct": 61.5
+      },
+      "D5": {
+        "phys_pct": 30.8,
+        "pres_pct": 15.4
+      }
+    },
+    "HLA-DQA1*02:01/DQB1*02:02": {
+      "D1": {
+        "phys_pct": 46.2,
+        "pres_pct": 61.5
+      },
+      "D2": {
+        "phys_pct": 30.8,
+        "pres_pct": 15.4
+      },
+      "D4": {
+        "phys_pct": 46.2,
+        "pres_pct": 46.2
+      },
+      "D5": {
+        "phys_pct": 46.2,
+        "pres_pct": 30.8
+      }
+    },
+    "HLA-DRB4*01:03": {
+      "D1": {
+        "phys_pct": 46.2,
+        "pres_pct": 46.2
+      },
+      "D2": {
+        "phys_pct": 61.5,
+        "pres_pct": 76.9
+      },
+      "D4": {
+        "phys_pct": 15.4,
+        "pres_pct": 46.2
+      },
+      "D5": {
+        "phys_pct": 0.0,
+        "pres_pct": 46.2
+      }
+    },
+    "HLA-DRB1*04:01": {
+      "D1": {
+        "phys_pct": 76.9,
+        "pres_pct": 123.1
+      },
+      "D2": {
+        "phys_pct": 92.3,
+        "pres_pct": 123.1
+      },
+      "D4": {
+        "phys_pct": 92.3,
+        "pres_pct": 123.1
+      },
+      "D5": {
+        "phys_pct": 92.3,
+        "pres_pct": 123.1
+      }
+    },
+    "HLA-DRB3*02:02": {
+      "D1": {
+        "phys_pct": 138.5,
+        "pres_pct": 138.5
+      },
+      "D2": {
+        "phys_pct": 169.2,
+        "pres_pct": 184.6
+      },
+      "D4": {
+        "phys_pct": 169.2,
+        "pres_pct": 169.2
+      },
+      "D5": {
+        "phys_pct": 169.2,
+        "pres_pct": 169.2
+      }
+    },
+    "HLA-DPA1*02:01/DPB1*01:01": {
+      "D1": {
+        "phys_pct": 0.0,
+        "pres_pct": 0.0
+      },
+      "D2": {
+        "phys_pct": 15.4,
+        "pres_pct": 0.0
+      },
+      "D4": {
+        "phys_pct": 15.4,
+        "pres_pct": 0.0
+      },
+      "D5": {
+        "phys_pct": 15.4,
+        "pres_pct": 0.0
+      }
+    }
+  }
+}

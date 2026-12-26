@@ -1,0 +1,58 @@
+{
+  "experiment_id": "2026-12-21_1110_antigravity_mhcseqs258-groove-repr-bakeoff",
+  "date": "2026-12-21",
+  "agent": "antigravity_claude",
+  "branch": "feat/v9-generalizing-v13",
+  "dataset": "2026-12-20_presto-v13-unified",
+  "hitlist_version": "2.172.0",
+  "mhcseqs_version": ">=2.58.0",
+  "test_accessed": false,
+  "compute_platform": "gcp_spot",
+  "machine_type": "a2-highgpu-1g",
+  "gpu": "NVIDIA A100-SXM4-40GB",
+  "zones": ["us-central1-c", "us-central1-f"],
+  "modal_gpu_used": false,
+  "modal_volume_storage": "presto-checkpoints",
+  "arms": {
+    "A8_v9_mhcseqs_groove97": {
+      "track": "PrestoV8_from_scratch",
+      "groove_grid_mode": "imgt_binding97",
+      "n_grid_slots": 97,
+      "steps": 3000,
+      "batch_size": 512,
+      "lr": 0.00045,
+      "max_run_duration": "16h"
+    },
+    "A9_v9_mhcseqs_full193": {
+      "track": "PrestoV8_from_scratch",
+      "groove_grid_mode": "imgt_full193",
+      "n_grid_slots": 193,
+      "steps": 3000,
+      "batch_size": 512,
+      "lr": 0.00045,
+      "max_run_duration": "16h"
+    },
+    "A10_v9_mhcseqs_pocket46": {
+      "track": "PrestoV8_from_scratch",
+      "groove_grid_mode": "imgt_pocket46",
+      "n_grid_slots": 46,
+      "steps": 3000,
+      "batch_size": 512,
+      "lr": 0.00045,
+      "max_run_duration": "16h"
+    },
+    "B4_a1plus_groove91_alleleswap": {
+      "track": "ModularPresto_A1_warmstart",
+      "parent_ckpt": "2026-12-20_0900_antigravity_v9-generalizing-v4-causal-register-bakeoff/fits/A1_v4_adapted_v13/last.pt",
+      "imgt_pocket_slot_scheme": "mhcseqs_groove91",
+      "n_pocket_slots": 91,
+      "allele_swap_weight": 0.12,
+      "allele_diff_weight": 0.0,
+      "steps": 2500,
+      "batch_size": 192,
+      "lr": 5e-05,
+      "ema_decay": 0.995,
+      "max_run_duration": "20h"
+    }
+  }
+}

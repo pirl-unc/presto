@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, replace
 import math
-from typing import Sequence
+from typing import Any, Sequence
 
 import torch
 
@@ -58,7 +58,7 @@ class ModularPredictor:
         panel_support = capabilities.get("assay_tracks", {})
         tcell_support = capabilities.get("tcell_tracks", {})
         for row, output in zip(rows, outputs, strict=True):
-            result = {
+            result: dict[str, Any] = {
                 "observation_id": row.observation_id,
                 "endpoint": row.endpoint,
                 "identity_probabilities": {
@@ -145,6 +145,8 @@ class ModularPredictor:
                 elif spec.quantitative:
                     transformed = float(output.value)
                     contract = row.quantity_contract
+                    if contract is None:
+                        raise ValueError("quantity target requires a measurement contract")
                     result.update(
                         transformed_value=transformed,
                         target_space=contract.target_space,

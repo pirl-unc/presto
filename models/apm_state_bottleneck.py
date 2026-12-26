@@ -49,6 +49,10 @@ def row_state(context):
 
 
 class ApmStateBottleneck(nn.Module):
+    incidence: torch.Tensor
+    mask_i: torch.Tensor
+    mask_ii: torch.Tensor
+
     def __init__(self, d_z: int, d_model: int, mode: str = "structured"):
         super().__init__()
         if mode not in STATE_MODES:

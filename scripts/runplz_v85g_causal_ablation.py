@@ -20,6 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 import gc
 import gzip
+import importlib
 import json
 import math
 import os
@@ -27,8 +28,6 @@ from pathlib import Path
 import random
 import time
 from typing import Any
-
-from runplz import App, ColabConfig, ModalConfig
 
 from presto.scripts.runplz_presto_v6 import (
     _BASE_ENV,
@@ -44,6 +43,9 @@ from presto.scripts.runplz_presto_v6 import (
     VOLUME_NAME,
     WAVE10_VOL_DIR,
     WAVE11_VOL_DIR,
+    App,
+    ColabConfig,
+    ModalConfig,
     evaluate_v6_suites,
     fetch_volume_file_safe,
     image,
@@ -143,7 +145,7 @@ def run_v85g_ablation(
         flush=True,
     )
 
-    import modal
+    modal = importlib.import_module("modal")
 
     vol = modal.Volume.from_name(VOLUME_NAME)
     stage = Path("/tmp/presto_v85g_stage")

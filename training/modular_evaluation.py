@@ -72,6 +72,7 @@ def binary_metrics(labels, scores, decisions):
     }
     positives, negatives = int(labels.sum()), int((~labels).sum())
     if positives and negatives:
+        assert recall is not None
         result["balanced_accuracy"] = (recall + tn / negatives) / 2
         result["auroc"] = float(
             (_ranks(scores)[labels].sum() - positives * (positives + 1) / 2)
@@ -153,6 +154,7 @@ def evaluate(model, index, indices, scales, *, batch_size=64, require_support=Fa
                             scales,
                             tcell_ordinal_weight=model.config.tcell_ordinal_loss_weight,
                         )
+                        assert loss is not None
                         value = float(output.value)
                         spec = endpoint_spec(row.endpoint)
                         panel = {
@@ -206,7 +208,7 @@ def evaluate(model, index, indices, scales, *, batch_size=64, require_support=Fa
                                 scales,
                                 include_ordinal=True,
                             )
-                            if "conditional_ordinal" in parts:
+                            if parts is not None and "conditional_ordinal" in parts:
                                 record["conditional_intensity_loss"] = float(
                                     parts["conditional_ordinal"]
                                 )
@@ -235,7 +237,10 @@ def summarize(
         grouped[record.get("identity_task", record["endpoint"])].append(record)
     result = {}
     for endpoint, rows in grouped.items():
-        metrics = {"n": len(rows), "loss": float(np.mean([row["loss"] for row in rows]))}
+        metrics: dict[str, Any] = {
+            "n": len(rows),
+            "loss": float(np.mean([row["loss"] for row in rows])),
+        }
         if "identity_task" in rows[0]:
             metrics["accuracy"] = sum(row["target"] == row["prediction"] for row in rows) / len(
                 rows

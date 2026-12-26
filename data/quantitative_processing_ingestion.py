@@ -36,7 +36,7 @@ import json
 import math
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -224,10 +224,18 @@ def lookup_flanks(
     return sn_fb, sc_fb, n_term_fb, c_term_fb
 
 
+_ONE_FIELD_GROOVE_RE = re.compile(r"^[A-Za-z0-9-]+[*]\d{1,3}$")
+
+
 def _canonicalize_allele_for_groove(allele: str) -> str:
     al = str(allele).strip()
-    if al.upper() == "HLA-E":
+    up = al.upper()
+    if up == "HLA-E":
         return "HLA-E*01:01"
+    if up == "HLA-G":
+        return "HLA-G*01:01"
+    if _ONE_FIELD_GROOVE_RE.match(al):
+        return f"{al}:01"
     return al
 
 
@@ -237,6 +245,20 @@ def _infer_species(allele: str, default: str = "human") -> str:
         return "mouse"
     if u.startswith("HLA-"):
         return "human"
+    if u.startswith("SLA-"):
+        return "Sus scrofa"
+    if u.startswith("BOLA-"):
+        return "Bos taurus"
+    if u.startswith("DLA-"):
+        return "Canis lupus familiaris"
+    if u.startswith(("GAGA-", "BF2", "BLB")):
+        return "Gallus gallus"
+    if u.startswith("MAMU-"):
+        return "Macaca mulatta"
+    if u.startswith(("PTAL-", "MYOTIS", "MYLU-")):
+        return "bat"
+    if u.startswith(("RANO-", "RT1-")):
+        return "Rattus norvegicus"
     return default
 
 
@@ -248,6 +270,8 @@ def resolve_mhc_tuple(
     species: str | None = None,
 ) -> tuple[MHCInput, ...]:
     """Resolve sorted MHC Class I/II allele strings into canonical IMGT MHCInput objects."""
+    from .ectodomain import resolve_mhc as _resolve_mhc_fallback
+
     out: list[MHCInput] = []
     seen_grooves: set[tuple[str, str, str]] = set()
     for raw_al in sorted(set(alleles)):
@@ -262,6 +286,9 @@ def resolve_mhc_tuple(
                 continue
             seen_grooves.add(sig)
             sp = species if species is not None else _infer_species(al)
+            prov: dict[str, Any] = {"reported_restriction": al}
+            if al != str(raw_al).strip():
+                prov["raw_reported_restriction"] = str(raw_al).strip()
             out.append(
                 MHCInput(
                     groove1=g1,
@@ -269,9 +296,20 @@ def resolve_mhc_tuple(
                     mhc_class=mhc_class,
                     species1=sp,
                     species2=sp,
-                    provenance={"reported_restriction": al},
+                    provenance=prov,
                 )
             )
+            continue
+        try:
+            fb = _resolve_mhc_fallback(str(raw_al).strip(), species=species)
+        except Exception:
+            continue
+        fb_cls = fb.mhc_class or mhc_class
+        sig = (fb_cls, fb.groove1, fb.groove2)
+        if sig in seen_grooves:
+            continue
+        seen_grooves.add(sig)
+        out.append(fb)
     return tuple(out)
 
 
@@ -523,8 +561,8 @@ def build_shapiro_2025_hap1_contrasts(
             bulk_lfc: float | None = float(np.median(b_vals)) if b_vals else None
 
             if in_wt and in_ko:
-                w_v = float(wt_df.at[pep, "med_val"])
-                k_v = float(ko_df.at[pep, "med_val"])
+                w_v = float(cast(Any, wt_df.at[pep, "med_val"]))
+                k_v = float(cast(Any, ko_df.at[pep, "med_val"]))
                 if not (w_v > 0 and k_v > 0):
                     continue
                 raw_lfc = math.log2(k_v / w_v)
@@ -540,7 +578,7 @@ def build_shapiro_2025_hap1_contrasts(
                 if bulk_lfc is not None:
                     c_stat["bulk_adjusted"] += 1
             elif in_ko and not in_wt:
-                if int(ko_df.at[pep, "n_reps"]) < min_censor_reps:
+                if int(cast(Any, ko_df.at[pep, "n_reps"])) < min_censor_reps:
                     c_stat["dropped_low_rep_gain"] += 1
                     continue
                 # Never emit positive B2M-KO gains (non-specific IP background!)
@@ -558,7 +596,7 @@ def build_shapiro_2025_hap1_contrasts(
                 c_stat["right_censored_gain"] += 1
             else:
                 # in_wt and not in_ko
-                if int(wt_df.at[pep, "n_reps"]) < min_censor_reps:
+                if int(cast(Any, wt_df.at[pep, "n_reps"])) < min_censor_reps:
                     c_stat["dropped_low_rep_loss"] += 1
                     continue
                 if bulk_lfc is not None and bulk_lfc < -2.0:
@@ -1264,7 +1302,7 @@ def build_hitlist_quant_ms_generic_contrasts(
         ds_obs_start = len(observations)
         per_cond: dict[str, dict[str, int]] = {}
 
-        for _, cm in cond_meta.iterrows():
+        for cm in cast(list[dict[str, Any]], cond_meta.to_dict(orient="records")):
             cond_id = str(cm["condition_id"])
             ctrl_id = str(cm["control_condition_id"])
             pool_name = str(cm["measured_pool"] or "")
@@ -1379,11 +1417,16 @@ def build_hitlist_quant_ms_generic_contrasts(
 
                 accs = extract_uniprot_accessions(prot_map.get(pep))
                 src_n, src_c, n_term, c_term = lookup_flanks(pep, accs, prot_idx)
+                sp_qms = mhc_tuple[0].species1 if mhc_tuple and mhc_tuple[0].species1 else None
+                sp_map_qms = {"apc": sp_qms, "mhc1": sp_qms, "mhc2": sp_qms} if sp_qms else {}
                 ctx = Context(
+                    species=sp_map_qms,
                     source_n=src_n,
                     source_c=src_c,
                     n_terminus=n_term,
                     c_terminus=c_term,
+                    cell_type=cell_line or None,
+                    delivery="endogenous",
                     interventions=dict(interventions),
                     cytokines=dict(cytokines),
                     components=dict(components),
@@ -1507,7 +1550,7 @@ def build_mapp_proteasome_contrasts(
         )
         ds_start = len(observations)
         per_cond: dict[str, dict[str, int]] = {}
-        for _, cm in cond_meta.iterrows():
+        for cm in cast(list[dict[str, Any]], cond_meta.to_dict(orient="records")):
             cond_id = str(cm["condition_id"])
             ctrl_id = str(cm["control_condition_id"])
             pmid = str(cm["pmid"] or "").strip()
@@ -1790,7 +1833,7 @@ def build_mechanistic_processing_v1(
         teipp["pep_clean"] = teipp["peptide"].astype(str).str.strip().str.upper()
         stats_t: Counter[str] = Counter()
         t_start = len(observations)
-        for _, row in teipp.iterrows():
+        for row in cast(list[dict[str, Any]], teipp.to_dict(orient="records")):
             pep = str(row["pep_clean"])
             if not is_valid_peptide(pep, mhc_class="I", min_len=8, max_len=25):
                 stats_t["dropped_invalid_pep"] += 1
@@ -1986,9 +2029,14 @@ def build_all_quantitative_apc_contrasts_v2(
     _bdir = Path(quant_ms_parquet).parent if Path(quant_ms_parquet).is_file() else None
     if _bdir is None or not (_bdir / "peptide_mappings.parquet").is_file():
         _bdir = resolve_default_hitlist_bundle_dir()
-    if (_bdir is not None or proteome_parquet is not None) and all_obs:
+    _flank_dir = (
+        _bdir
+        if _bdir is not None
+        else (Path(proteome_parquet).parent if proteome_parquet is not None else None)
+    )
+    if _flank_dir is not None and all_obs:
         _fr = FlankResolver.from_hitlist_dir(
-            _bdir if _bdir is not None else Path(proteome_parquet).parent,  # type: ignore[arg-type]
+            _flank_dir,
             host_proteome_parquet=proteome_parquet,
             target_peptides={o.peptide for o in all_obs},
         )

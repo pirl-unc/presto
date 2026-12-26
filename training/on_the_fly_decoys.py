@@ -165,8 +165,10 @@ def derive_empirical_elution_lengths(
     if parquet_paths:
         try:
             import pyarrow as pa
-            import pyarrow.compute as pc
+            import pyarrow.compute as _pc
             import pyarrow.parquet as pq
+
+            pc: Any = _pc
 
             for p in parquet_paths:
                 schema_names = set(pq.read_schema(p).names)
@@ -306,12 +308,15 @@ class OnTheFlyElutionDecoySampler:
         k_hard: int = 0,
         k_uniform_final: int | None = None,
         k_hard_final: int | None = None,
+        k_hard_cls2_max: int | None = None,
         curriculum_start_frac: float = 0.40,
         hard_negative_weight: float = 1.0,
         decoy_loss_weight: float = 1.0,
         decoy_weight_schedule: str = "constant",
         decoy_min_weight: float = 0.25,
         flank_len: int = 15,
+        mirror_parent_flank_missingness: bool = True,
+        matched_flank_dropout_p: float = 0.0,
         apply_to_all_elution_positives: bool = False,
         target_sources: Sequence[str] = (),
     ) -> None:
@@ -358,6 +363,7 @@ class OnTheFlyElutionDecoySampler:
         self.k_hard = int(k_hard)
         self.k_uniform_final = int(k_uniform_final) if k_uniform_final is not None else None
         self.k_hard_final = int(k_hard_final) if k_hard_final is not None else None
+        self.k_hard_cls2_max = int(k_hard_cls2_max) if k_hard_cls2_max is not None else None
         self.curriculum_start_frac = float(curriculum_start_frac)
         self.hard_negative_weight = float(hard_negative_weight)
         self.decoy_loss_weight = float(decoy_loss_weight)
@@ -385,6 +391,11 @@ class OnTheFlyElutionDecoySampler:
             raise ValueError("unified_lengths must be non-empty when provided")
         self.unified_parent_length_fraction = u_parent_f
         self.flank_len = int(flank_len)
+        self.mirror_parent_flank_missingness = bool(mirror_parent_flank_missingness)
+        m_fd = float(matched_flank_dropout_p)
+        if not (0.0 <= m_fd <= 1.0):
+            raise ValueError("matched_flank_dropout_p must be in [0, 1]")
+        self.matched_flank_dropout_p = m_fd
         self.apply_to_all_elution_positives = bool(apply_to_all_elution_positives)
         self.target_sources = frozenset(str(s) for s in target_sources)
 
@@ -507,6 +518,59 @@ class OnTheFlyElutionDecoySampler:
             return pk
         return self.default_proteome
 
+    @staticmethod
+    def _parent_flank_missing(p_ctx: Any) -> tuple[bool, bool]:
+        """Return ``(n_missing, c_missing)`` distinguishing unmapped flanks from genuine termini.
+
+        Genuine annotated protein termini (``n_terminus=True`` with ``source_n=""``) are NOT
+        missing and are preserved per #179; unmapped flanks (``source_n`` empty/None AND
+        ``n_terminus`` falsy) are flagged so decoys mirror the exact missingness pattern.
+        """
+        cands = getattr(p_ctx, "candidate_junctions", ()) or ()
+        if cands:
+            has_n = any(bool(j.source_n) or bool(j.n_terminus) for j in cands)
+            has_c = any(bool(j.source_c) or bool(j.c_terminus) for j in cands)
+            return (not has_n), (not has_c)
+        n_miss = (not p_ctx.source_n) and (not bool(p_ctx.n_terminus))
+        c_miss = (not p_ctx.source_c) and (not bool(p_ctx.c_terminus))
+        return n_miss, c_miss
+
+    @staticmethod
+    def _clone_with_dropped_flanks(row: Observation, *, drop_n: bool, drop_c: bool) -> Observation:
+        """Shallow-clone ``row`` dropping N and/or C flanks without mutating the corpus row."""
+        if not (drop_n or drop_c):
+            return row
+        p_ctx = row.context
+        ctx = object.__new__(type(p_ctx))
+        ctx_d = p_ctx.__dict__.copy()
+        if drop_n:
+            ctx_d["source_n"] = None
+            ctx_d["n_terminus"] = False
+        if drop_c:
+            ctx_d["source_c"] = None
+            ctx_d["c_terminus"] = False
+        if p_ctx.candidate_junctions:
+            new_juncs = []
+            for j in p_ctx.candidate_junctions:
+                jc = object.__new__(type(j))
+                jd = j.__dict__.copy()
+                if drop_n:
+                    jd["source_n"] = None
+                    jd["n_terminus"] = False
+                if drop_c:
+                    jd["source_c"] = None
+                    jd["c_terminus"] = False
+                jc.__dict__.update(jd)
+                new_juncs.append(jc)
+            ctx_d["candidate_junctions"] = tuple(new_juncs)
+        ctx.__dict__.update(ctx_d)
+
+        obs = object.__new__(type(row))
+        obs_d = row.__dict__.copy()
+        obs_d["context"] = ctx
+        obs.__dict__.update(obs_d)
+        return obs
+
     def _make_decoy_obs(
         self,
         parent: Observation,
@@ -527,10 +591,27 @@ class OnTheFlyElutionDecoySampler:
         p_ctx = parent.context
         ctx = object.__new__(type(p_ctx))
         ctx_d = p_ctx.__dict__.copy()
-        ctx_d["source_n"] = source_n
-        ctx_d["source_c"] = source_c
-        ctx_d["n_terminus"] = n_terminus
-        ctx_d["c_terminus"] = c_terminus
+        # Never bleed multi-mapping parent candidate_junctions onto a proteome decoy!
+        ctx_d["candidate_junctions"] = ()
+        if self.mirror_parent_flank_missingness:
+            parent_n_missing, parent_c_missing = self._parent_flank_missing(p_ctx)
+            if parent_n_missing:
+                ctx_d["source_n"] = None
+                ctx_d["n_terminus"] = False
+            else:
+                ctx_d["source_n"] = source_n
+                ctx_d["n_terminus"] = n_terminus
+            if parent_c_missing:
+                ctx_d["source_c"] = None
+                ctx_d["c_terminus"] = False
+            else:
+                ctx_d["source_c"] = source_c
+                ctx_d["c_terminus"] = c_terminus
+        else:
+            ctx_d["source_n"] = source_n
+            ctx_d["source_c"] = source_c
+            ctx_d["n_terminus"] = n_terminus
+            ctx_d["c_terminus"] = c_terminus
         ctx.__dict__.update(ctx_d)
 
         prov = parent.provenance.copy()
@@ -614,9 +695,20 @@ class OnTheFlyElutionDecoySampler:
         out: list[Observation] = list(rows)
         decoy_w = self.effective_decoy_weight(step=step, total_steps=total_steps)
         eff_k_uniform, _ = self.effective_counts(step=step, total_steps=total_steps)
-        for row in rows:
-            if not self._row_needs_decoys(row):
+        drop_p = self.matched_flank_dropout_p
+        for row_idx, raw_row in enumerate(rows):
+            if not self._row_needs_decoys(raw_row):
                 continue
+            row = raw_row
+            if drop_p > 0.0 and rng.random() < drop_p:
+                # 70% drop both flanks, 15% N-only, 15% C-only — identically on parent & decoys!
+                u_side = rng.random()
+                drop_n = u_side < 0.85
+                drop_c = u_side < 0.70 or u_side >= 0.85
+                row = self._clone_with_dropped_flanks(raw_row, drop_n=drop_n, drop_c=drop_c)
+                out[row_idx] = row
+                with self._counts_lock:
+                    self.counts["matched_flank_dropout"] += 1
             mhc_class = self._row_mhc_class(row)
             lengths = (
                 self.unified_lengths
@@ -670,8 +762,13 @@ class OnTheFlyElutionDecoySampler:
                     else "uniform_length_proteome"
                 )
                 if self.unified_lengths is not None:
-                    if self.unified_parent_length_fraction > 0.0 and p_len > 0:
-                        if rng.random() < self.unified_parent_length_fraction:
+                    eff_pf = (
+                        self.class2_parent_length_fraction
+                        if (mhc_class == "II" and self.class2_parent_length_fraction > 0.0)
+                        else self.unified_parent_length_fraction
+                    )
+                    if eff_pf > 0.0 and p_len > 0:
+                        if rng.random() < eff_pf:
                             sample_lengths = (p_len,)
                             decoy_method = "parent_length_proteome"
                 elif mhc_class == "I" and (
@@ -748,11 +845,12 @@ class OnTheFlyElutionDecoySampler:
             for _ in range(self.hard_pool_size):
                 sample_lengths = lengths
                 if self.unified_lengths is not None:
-                    if (
-                        self.unified_parent_length_fraction > 0.0
-                        and p_len > 0
-                        and rng.random() < self.unified_parent_length_fraction
-                    ):
+                    eff_pf = (
+                        self.class2_parent_length_fraction
+                        if (mhc_class == "II" and self.class2_parent_length_fraction > 0.0)
+                        else self.unified_parent_length_fraction
+                    )
+                    if eff_pf > 0.0 and p_len > 0 and rng.random() < eff_pf:
                         sample_lengths = (p_len,)
                 elif mhc_class == "I" and (
                     self.class1_long_fraction > 0.0 or self.class1_parent_length_fraction > 0.0
@@ -808,6 +906,7 @@ class OnTheFlyElutionDecoySampler:
         amp_float16: bool = False,
         chunk_size: int = 512,
         k_hard_override: int | None = None,
+        k_hard_cls2_max: int | None = None,
     ) -> tuple[list[Observation], dict[str, float]]:
         """Score candidate pools under ``torch.no_grad()`` and pick top-``k_hard`` per positive."""
         import contextlib
@@ -840,15 +939,33 @@ class OnTheFlyElutionDecoySampler:
             )
         )
         scores: list[float] = []
+        has_fb = hasattr(model, "forward_batch")
+        supports_surface_only = False
+        if has_fb:
+            import inspect
+
+            try:
+                supports_surface_only = (
+                    "surface_only" in inspect.signature(model.forward_batch).parameters
+                )
+            except (TypeError, ValueError):
+                supports_surface_only = False
         try:
             model.eval()
             model._fast_train_diagnostics = True
-            with torch.no_grad(), amp_ctx:
-                step_cs = max(1, int(chunk_size))
+            with torch.inference_mode(), amp_ctx:
+                # Under inference_mode (zero backward activations), larger chunks dramatically
+                # reduce unique-MHC re-encoding and Python dispatch overhead across 16k decoys.
+                step_cs = max(2048, int(chunk_size) * 4) if has_fb else max(1, int(chunk_size))
                 for i in range(0, len(flat_cands), step_cs):
                     chunk = flat_cands[i : i + step_cs]
-                    if hasattr(model, "forward_batch"):
-                        b_out = model.forward_batch(chunk, compute_receptors=False)
+                    if has_fb:
+                        if supports_surface_only:
+                            b_out = model.forward_batch(
+                                chunk, compute_receptors=False, surface_only=True
+                            )
+                        else:
+                            b_out = model.forward_batch(chunk, compute_receptors=False)
                         surf = b_out["row_log_n_surface"].detach().float().cpu().tolist()
                         scores.extend(float(v) for v in surf)
                         continue
@@ -874,15 +991,22 @@ class OnTheFlyElutionDecoySampler:
         selected: list[Observation] = []
         sel_scores: list[float] = []
         all_scores_sum = sum(scores)
+        cls2_cap = self.k_hard_cls2_max if k_hard_cls2_max is None else max(0, int(k_hard_cls2_max))
         for mhc_class, st, en in spans:
             idxs = list(range(st, en))
             idxs.sort(key=lambda idx: scores[idx], reverse=True)
-            chosen = idxs[:eff_k_hard]
-            for idx in chosen:
-                selected.append(flat_cands[idx])
-                sel_scores.append(scores[idx])
-                self.counts["hard_mined_proteome"] += 1
-                self.counts[f"class_{mhc_class}"] += 1
+            k_take = (
+                min(eff_k_hard, cls2_cap)
+                if (mhc_class == "II" and cls2_cap is not None)
+                else eff_k_hard
+            )
+            chosen = idxs[:k_take]
+            with self._counts_lock:
+                for idx in chosen:
+                    selected.append(flat_cands[idx])
+                    sel_scores.append(scores[idx])
+                    self.counts["hard_mined_proteome"] += 1
+                    self.counts[f"class_{mhc_class}"] += 1
         stats = {
             "hnm_pool_mean": all_scores_sum / max(1, len(scores)),
             "hnm_selected_mean": sum(sel_scores) / max(1, len(sel_scores)),

@@ -1,0 +1,2005 @@
+{
+  "binding_and_stability": {
+    "censoring": {
+      "audit_path": "/Users/iskander/code/presto/artifacts/2026-12-20_presto-v13-unified/censoring_audit.json",
+      "by_qualifier": {
+        "<=": 525,
+        ">=": 4482
+      },
+      "by_scope": {
+        "lab_allele": 135,
+        "lab_allele_len": 565,
+        "lab_assay": 14,
+        "lab_assay_len": 84,
+        "study": 254,
+        "study_len": 3955
+      },
+      "n_inferred_bounds": 5007,
+      "n_needs_review": 339,
+      "n_screened_conc_rows": 243574
+    },
+    "counts": {
+      "admitted_clsI:ec50:standard": 826,
+      "admitted_clsI:half_life:stability_half_life": 21893,
+      "admitted_clsI:half_life:stability_half_life_subthreshold": 4495,
+      "admitted_clsI:ic50:standard": 23107,
+      "admitted_clsI:kd:pmid12135423_kd": 17215,
+      "admitted_clsI:kd:standard": 209,
+      "admitted_clsI:kd_via_ec50:standard": 32474,
+      "admitted_clsI:kd_via_ic50:kim2014_mixed_affinity": 51595,
+      "admitted_clsI:kd_via_ic50:standard": 60601,
+      "admitted_clsI:koff:stability_koff": 39,
+      "admitted_clsI:kon:kinetics_kon": 25,
+      "admitted_clsI:other_3d_structure": 469,
+      "admitted_clsI:other_ligand_presentation": 19833,
+      "admitted_clsI:qualitative_binding:ht_multiplexed_binding": 327,
+      "admitted_clsI:qualitative_binding:qualitative_binding": 50073,
+      "admitted_clsI:td50:stability_td50": 520,
+      "admitted_clsII:ec50:standard": 194,
+      "admitted_clsII:half_life:stability_half_life": 178,
+      "admitted_clsII:ic50:standard": 34635,
+      "admitted_clsII:kd:standard": 1897,
+      "admitted_clsII:kd_via_ec50:standard": 4760,
+      "admitted_clsII:kd_via_ic50:standard": 21781,
+      "admitted_clsII:koff:stability_koff": 3,
+      "admitted_clsII:kon:kinetics_kon": 1,
+      "admitted_clsII:other_3d_structure": 76,
+      "admitted_clsII:other_ligand_presentation": 308,
+      "admitted_clsII:qualitative_binding:ht_multiplexed_binding": 446896,
+      "admitted_clsII:qualitative_binding:qualitative_binding": 14540,
+      "admitted_clsII:td50:stability_td50": 8,
+      "admitted_mutant_mhc": 1596,
+      "dedup_binding": 4238,
+      "drop_bad_conc_value": 194,
+      "drop_embargo": 102844,
+      "drop_invalid_pep": 682,
+      "drop_invalid_val": 643,
+      "drop_kim2014_iedb_overlap": 56003,
+      "drop_length": 1286,
+      "drop_other_allele": 134,
+      "drop_other_embargo": 2326,
+      "drop_other_ptm": 123,
+      "drop_ptm": 2946,
+      "drop_stab_iedb_overlap": 91,
+      "drop_unresolved_allele": 4890,
+      "flagged_v12_method_conflict": 25477,
+      "inferred_censor:<=:lab_allele": 5,
+      "inferred_censor:<=:lab_allele_len": 118,
+      "inferred_censor:<=:lab_assay": 12,
+      "inferred_censor:<=:lab_assay_len": 50,
+      "inferred_censor:<=:study": 22,
+      "inferred_censor:<=:study_len": 239,
+      "inferred_censor:>=:lab_allele": 101,
+      "inferred_censor:>=:lab_allele_len": 336,
+      "inferred_censor:>=:lab_assay_len": 13,
+      "inferred_censor:>=:study": 188,
+      "inferred_censor:>=:study_len": 3516,
+      "raw_binding_rows": 962109,
+      "raw_other_rows": 26710
+    },
+    "elapsed_s": 128.3,
+    "shards": {
+      "binding_and_stability_cls1": {
+        "counts": {
+          "ec50": 826,
+          "half_life": 26388,
+          "ic50": 23107,
+          "kd": 17424,
+          "kd_via_ec50": 32474,
+          "kd_via_ic50": 112196,
+          "koff": 39,
+          "kon": 25,
+          "qualitative_binding": 70702,
+          "td50": 520
+        },
+        "mhc_catalog_size": 295,
+        "path": "/Users/iskander/code/presto/artifacts/2026-12-20_presto-v13-unified/binding_and_stability_cls1.parquet",
+        "rows": 283701,
+        "sha256": "ae90118eb3d977d118091b843e4d1a1450cdbc4d951c6009ac944bf5d612e597"
+      },
+      "binding_and_stability_cls2": {
+        "counts": {
+          "ec50": 194,
+          "half_life": 178,
+          "ic50": 34635,
+          "kd": 1897,
+          "kd_via_ec50": 4760,
+          "kd_via_ic50": 21781,
+          "koff": 3,
+          "kon": 1,
+          "qualitative_binding": 461820,
+          "td50": 8
+        },
+        "mhc_catalog_size": 175,
+        "path": "/Users/iskander/code/presto/artifacts/2026-12-20_presto-v13-unified/binding_and_stability_cls2.parquet",
+        "rows": 525277,
+        "sha256": "742dcd5e6c51f624dcf7d9c3e4aed2f896d2b074fc05a3e4b3c37ad0fd3f59ca"
+      }
+    }
+  },
+  "bulk_proteomics": {
+    "counts_by_enzyme": {
+      "chymotrypsin": {
+        "neg": 20000,
+        "pos": 20000
+      },
+      "gluc": {
+        "neg": 20000,
+        "pos": 20000
+      },
+      "lysc": {
+        "neg": 20000,
+        "pos": 20000
+      },
+      "trypsin": {
+        "neg": 20000,
+        "pos": 20000
+      }
+    },
+    "cys_rates_by_enzyme": {
+      "chymotrypsin": {
+        "neg_cys_pct": 19.93,
+        "pos_cys_pct": 10.52
+      },
+      "gluc": {
+        "neg_cys_pct": 19.45,
+        "pos_cys_pct": 13.57
+      },
+      "lysc": {
+        "neg_cys_pct": 23.36,
+        "pos_cys_pct": 17.77
+      },
+      "trypsin": {
+        "neg_cys_pct": 23.84,
+        "pos_cys_pct": 18.84
+      }
+    },
+    "dropped_embargo": 93068,
+    "dropped_unmapped": 4702,
+    "max_pos_per_enzyme": 20000,
+    "n_rows": 160000,
+    "neg_per_pos": 1,
+    "output_parquet": "/Users/iskander/code/presto/artifacts/2026-12-20_presto-v13-unified/bulk_proteomics_4enzyme_v1.parquet",
+    "protected_index": {
+      "class_separated_protection": true,
+      "exclude_pmids_cls1": [
+        "40466865"
+      ],
+      "exclude_pmids_cls2": [
+        "42797554"
+      ],
+      "mode": "class_separated_split_v2",
+      "n_test_cls1_peptides": 5267,
+      "n_test_cls2_peptides": 2661,
+      "n_unique_protected_cls1": 51796,
+      "n_unique_protected_cls2": 21729,
+      "n_unique_protected_peptides": 64189,
+      "n_val_panels": 15,
+      "split_v2_dir": "/Users/iskander/code/presto/artifacts/2026-12-03_clean-disjoint-split-v2",
+      "test_accessed": false
+    },
+    "schema": "presto.bulk_proteomics_4enzyme.v1",
+    "seed": 42,
+    "sha256": "3a239ea544058907ae21b4975bf60aa3fff516f55199aa1688f563727dbc9a31",
+    "test_accessed": false
+  },
+  "bundle_dir": "/Users/iskander/.hitlist/dataset/bundles/2026-12-17T21-04-53Z",
+  "hitlist_version": "2.172.0",
+  "host_proteome": {
+    "elapsed_s": 29.1,
+    "host_protein_sequences_path": "artifacts/2026-12-20_presto-v13-unified/host_protein_sequences.parquet",
+    "n_total_proteins": 225585,
+    "status": "staged",
+    "thymic_index": {
+      "bytes": 38072763,
+      "n_human_proteins": 97075,
+      "out_path": "artifacts/2026-12-20_presto-v13-unified/human_thymic_index_v1.npz",
+      "repo_ref_path": "/Users/iskander/code/presto/data/reference/human_thymic_index_v1.npz"
+    }
+  },
+  "manifest": {
+    "binding_and_stability_cls1.parquet": {
+      "bytes": 26462758,
+      "rows": 283701,
+      "sha256": "ae90118eb3d977d118091b843e4d1a1450cdbc4d951c6009ac944bf5d612e597"
+    },
+    "binding_and_stability_cls2.parquet": {
+      "bytes": 50999490,
+      "rows": 525277,
+      "sha256": "742dcd5e6c51f624dcf7d9c3e4aed2f896d2b074fc05a3e4b3c37ad0fd3f59ca"
+    },
+    "bulk_proteomics_4enzyme_v1.parquet": {
+      "bytes": 17273112,
+      "rows": 160000,
+      "sha256": "3a239ea544058907ae21b4975bf60aa3fff516f55199aa1688f563727dbc9a31"
+    },
+    "elution_ms_positives_cls1.parquet": {
+      "bytes": 446741741,
+      "rows": 3857581,
+      "sha256": "53eef49ce86b789e0af0c1a3d44d06a0d5557e997ddb71d310e74d7ad57334d9"
+    },
+    "elution_ms_positives_cls2.parquet": {
+      "bytes": 140966919,
+      "rows": 1206097,
+      "sha256": "c8b7cd793f54984ef4a8d5431f9729ee14fa16887cb6ade7daa74e2d81a0a755"
+    },
+    "excluded_ms_and_protected_il_keys.txt.gz": {
+      "bytes": 9879659,
+      "sha256": "f585e1a0c198926ace509346e8b17aa77df8d118c36a6147049c3739cea30457"
+    },
+    "host_protein_sequences.parquet": {
+      "bytes": 142385768,
+      "rows": 225585,
+      "sha256": "5d9b42b1221da7c4dcc3887504fdccd0677af086df501df148a4ca3c8ba9c7e5"
+    },
+    "mechanistic_processing_v1.parquet": {
+      "bytes": 16675,
+      "rows": 4,
+      "sha256": "1fdd644e28d8c3032757c4f7298e64b2ab57adc65b95e810d0e23d458dc8f794"
+    },
+    "quantitative_apc_contrasts_v2.parquet": {
+      "bytes": 46811264,
+      "rows": 399331,
+      "sha256": "c54ce8fcb463e71e980322a8251285a8361272cc1fa1f7d9c328b97c38e6f16d"
+    },
+    "tcell_and_tcr_cls1.parquet": {
+      "bytes": 10465803,
+      "rows": 124689,
+      "sha256": "72acdfa1cf1edad8468c8ad170379462171daac5a4bb35b4b7ffcf93a41530b3"
+    },
+    "tcell_and_tcr_cls2.parquet": {
+      "bytes": 5684767,
+      "rows": 65164,
+      "sha256": "da28caf0f86f960c98224ead3d1706eaab445714be7d99c17aa59b4ed15588ac"
+    },
+    "wave10_q1_processing_full.parquet": {
+      "bytes": 2813593,
+      "rows": 60888,
+      "sha256": "5ab11b1b6f2d6f48e375ae437d461cbeae62f0582a7e1b258e4f921ad38c55e5"
+    },
+    "wave10_q3_quant_abundance.parquet": {
+      "bytes": 1275481,
+      "rows": 20729,
+      "sha256": "53aa63038a3cd1b0c215897bf8809edf61853cb9ba44f9b91fa6a821f24fe77f"
+    },
+    "wave10_q4_ms1_detect.parquet": {
+      "bytes": 988077,
+      "rows": 21184,
+      "sha256": "2e6502440aeb920c274a720310d312af1a51321d55c989015f8305efa22cc2a3"
+    },
+    "wave10_q5_nk_receptors.parquet": {
+      "bytes": 1224031,
+      "rows": 42983,
+      "sha256": "e3b041386a41aa9534bedfe266880bb8f123e972ee7723e509b68c78220ad866"
+    },
+    "wave10_yeast_continuous.parquet": {
+      "bytes": 2398720,
+      "rows": 71805,
+      "sha256": "d009e7c486cfe97e946b78600d8422954d21291c19cf25d475043dc861a8963b"
+    },
+    "wave11_dia_dda_observations.parquet": {
+      "bytes": 5378557,
+      "rows": 139345,
+      "sha256": "7d9accf62376d637826cab2d5e40f669ee63294488d98c78865411796c53b04a"
+    },
+    "wave11_ms_physics_observations.parquet": {
+      "bytes": 3987078,
+      "rows": 121611,
+      "sha256": "ddace2e880f4b31bb273498b60bab584748a2dc654e1156775668b1cb91f9c51"
+    },
+    "wave11_paired_dia_vs_dda.parquet": {
+      "bytes": 755148,
+      "rows": 21266,
+      "sha256": "47b0a22fa78f9e3ae60947cf4222938d8349f0380a4da026e0f98a8f72a0eb99"
+    }
+  },
+  "mechanistic_processing": {
+    "datasets": {
+      "mcshan_morozov_2021_tapbpr": {
+        "filter_stats": {
+          "dropped_val_test_leak": 2
+        },
+        "n_observations": 4
+      }
+    },
+    "excluded_il_keys_loaded": 0,
+    "flank_enrichment": {
+      "already_had_flanks": 0,
+      "enriched": 1,
+      "skipped": 0,
+      "total": 4,
+      "unmapped": 3
+    },
+    "hitlist_processing_assays_inventory": {
+      "bashirova_2020_tapasin_dependence": {
+        "admitted_rows": 97,
+        "endpoints": {
+          "tapasin_independence_score": 97
+        },
+        "total_rows": 97
+      },
+      "cagi_2026_cyhv2_mhcii": {
+        "admitted_rows": 276,
+        "endpoints": {
+          "mhc_capture_detection": 276
+        },
+        "total_rows": 276
+      },
+      "deeptap_2023_tap_classification": {
+        "admitted_rows": 868,
+        "endpoints": {
+          "tap_affinity": 868
+        },
+        "total_rows": 868
+      },
+      "halabi_2021_chicken_blb2": {
+        "admitted_rows": 18433,
+        "endpoints": {
+          "mhc_capture_detection": 18433
+        },
+        "total_rows": 18433
+      },
+      "harrison_2026_chicken_bf2_2101": {
+        "admitted_rows": 3818,
+        "endpoints": {
+          "mhc_capture_detection": 3818
+        },
+        "total_rows": 3818
+      },
+      "hartman_2010_cell_free_class2": {
+        "admitted_rows": 12,
+        "endpoints": {
+          "class2_cell_free_detection": 12
+        },
+        "total_rows": 12
+      },
+      "holec_2025_sct_class1_yeast": {
+        "admitted_rows": 68161,
+        "endpoints": {
+          "yeast_display_mhc_binding": 68161
+        },
+        "total_rows": 68161
+      },
+      "huisman_2022_pathogen_scmhc2": {
+        "admitted_rows": 102276,
+        "endpoints": {
+          "yeast_display_mhc_binding": 102276
+        },
+        "total_rows": 102276
+      },
+      "huisman_2023_hlae_nkg2x": {
+        "admitted_rows": 51471,
+        "endpoints": {
+          "nkg2_cd94_binding": 51471
+        },
+        "total_rows": 51471
+      },
+      "huisman_2023_peptide_display_mhc2": {
+        "admitted_rows": 215702,
+        "endpoints": {
+          "yeast_display_mhc_binding": 215702
+        },
+        "total_rows": 215702
+      },
+      "invitrospi_2023_proteasome": {
+        "admitted_rows": 26466,
+        "endpoints": {
+          "proteasome_cleavage": 30080
+        },
+        "total_rows": 30080
+      },
+      "lin_2023_hlae_sp_nkg2": {
+        "admitted_rows": 264,
+        "endpoints": {
+          "nkg2_cd94_activation": 264
+        },
+        "total_rows": 264
+      },
+      "maben_2021_erap1_kinetics": {
+        "admitted_rows": 105,
+        "endpoints": {
+          "erap_time_course": 36,
+          "erap_trimming_rate": 72
+        },
+        "total_rows": 108
+      },
+      "marijt_2018_teipp_panel": {
+        "admitted_rows": 0,
+        "endpoints": {
+          "other": 16
+        },
+        "total_rows": 16
+      },
+      "mcshan_morozov_2021_tapbpr": {
+        "admitted_rows": 1149,
+        "endpoints": {
+          "mhc_capture_intensity": 1149
+        },
+        "total_rows": 1149
+      },
+      "merops_2022_endolysosomal_proteases": {
+        "admitted_rows": 15574,
+        "endpoints": {
+          "endolysosomal_cleavage": 15908
+        },
+        "total_rows": 15908
+      },
+      "morales_2025_hlag_hcmv": {
+        "admitted_rows": 45,
+        "endpoints": {
+          "mhc_capture_detection": 22,
+          "mhc_surface_stabilization": 23
+        },
+        "total_rows": 45
+      },
+      "murakoshi_2025_kir2dl2_hlac12": {
+        "admitted_rows": 132,
+        "endpoints": {
+          "kir_binding": 60,
+          "nk_degranulation_ifng": 72
+        },
+        "total_rows": 132
+      },
+      "peters_2003_tap_affinity": {
+        "admitted_rows": 613,
+        "endpoints": {
+          "tap_ic50": 613
+        },
+        "total_rows": 613
+      },
+      "proteometools_ms1": {
+        "admitted_rows": 18457,
+        "endpoints": {
+          "synthetic_ms1_response": 77787
+        },
+        "total_rows": 77787
+      },
+      "rappazzo_2020_scmhc2_yeast": {
+        "admitted_rows": 456807,
+        "endpoints": {
+          "mhc_binding_ic50": 119,
+          "yeast_display_mhc_binding": 456688
+        },
+        "total_rows": 456807
+      },
+      "sim_2021_kir2dl2_3_hlac": {
+        "admitted_rows": 206,
+        "endpoints": {
+          "kir_binding": 206
+        },
+        "total_rows": 206
+      },
+      "soh2024_digestion": {
+        "admitted_rows": 208505,
+        "endpoints": {
+          "proteasome_cleavage": 280664
+        },
+        "total_rows": 280664
+      },
+      "wang_2024_bat_mhci_rpld": {
+        "admitted_rows": 22875,
+        "endpoints": {
+          "mhc_capture_intensity": 22875
+        },
+        "total_rows": 22875
+      },
+      "wei_2021_swine_sla1_rpld": {
+        "admitted_rows": 14188,
+        "endpoints": {
+          "mhc_capture_detection": 14188
+        },
+        "total_rows": 14188
+      },
+      "zittlau_2025_intact_degradomics": {
+        "admitted_rows": 4069,
+        "endpoints": {
+          "proteasome_cleavage": 8070
+        },
+        "total_rows": 8070
+      }
+    },
+    "out_parquet": "artifacts/2026-12-20_presto-v13-unified/mechanistic_processing_v1.parquet",
+    "parquet_write_stats": {
+      "counts": {
+        "elution_observation": 4
+      },
+      "mhc_catalog_size": 1,
+      "path": "/Users/iskander/code/presto/artifacts/2026-12-20_presto-v13-unified/mechanistic_processing_v1.parquet",
+      "rows": 4,
+      "sha256": "1fdd644e28d8c3032757c4f7298e64b2ab57adc65b95e810d0e23d458dc8f794"
+    },
+    "protected_index": {
+      "class_separated_protection": true,
+      "exclude_pmids_cls1": [
+        "40466865"
+      ],
+      "exclude_pmids_cls2": [
+        "42797554"
+      ],
+      "mode": "class_separated_split_v2",
+      "n_test_cls1_peptides": 5267,
+      "n_test_cls2_peptides": 2661,
+      "n_unique_protected_cls1": 51796,
+      "n_unique_protected_cls2": 21729,
+      "n_unique_protected_peptides": 64189,
+      "n_val_panels": 15,
+      "split_v2_dir": "/Users/iskander/code/presto/artifacts/2026-12-03_clean-disjoint-split-v2",
+      "test_accessed": false
+    },
+    "schema": "presto.mechanistic_processing.v1",
+    "source_name": "hitlist_mech_proc_v1",
+    "test_accessed": false,
+    "total_observations": 4
+  },
+  "ms": {
+    "counts": {
+      "admitted_cls1_mono": 988150,
+      "admitted_cls1_nonclassical": 5738,
+      "admitted_cls1_poly": 2869431,
+      "admitted_cls1_total": 3857581,
+      "admitted_cls2_mono": 512092,
+      "admitted_cls2_poly": 694005,
+      "admitted_cls2_total": 1206097,
+      "admitted_untyped_mhc_clsI": 447322,
+      "admitted_untyped_mhc_clsII": 162451,
+      "dedup_cls1": 114630,
+      "dedup_cls2": 21524,
+      "dedup_proc": 73433,
+      "drop_bio_ptm:acetylation": 3928,
+      "drop_bio_ptm:carboxymethylation": 462,
+      "drop_bio_ptm:citrullination": 302,
+      "drop_bio_ptm:glycosylation": 139,
+      "drop_bio_ptm:methylation": 12652,
+      "drop_bio_ptm:multiple": 4561,
+      "drop_bio_ptm:other_ptm": 19524,
+      "drop_bio_ptm:phosphorylation": 5116,
+      "drop_contaminant": 17796,
+      "drop_embargo": 579260,
+      "drop_length_cls1": 24664,
+      "drop_length_cls2": 748,
+      "drop_non_peptide": 37,
+      "drop_noncanonical_aa": 1082,
+      "drop_predicted_restriction": 274279,
+      "flank_hit_cls1": 3647226,
+      "flank_hit_cls2": 1197525,
+      "raw_ms_rows": 6827588,
+      "reclaimed_predicted_to_donor_bag": 737338
+    },
+    "elapsed_s": 426.9,
+    "excluded_il_keys": {
+      "n_il_keys": 1828372,
+      "n_protected_8mers": 208987,
+      "path": "/Users/iskander/code/presto/artifacts/2026-12-20_presto-v13-unified/excluded_ms_and_protected_il_keys.txt.gz",
+      "sha256": "f585e1a0c198926ace509346e8b17aa77df8d118c36a6147049c3739cea30457"
+    },
+    "shards": {
+      "elution_ms_positives_cls1": {
+        "counts": {
+          "elution_observation": 3857581
+        },
+        "mhc_catalog_size": 236,
+        "path": "/Users/iskander/code/presto/artifacts/2026-12-20_presto-v13-unified/elution_ms_positives_cls1.parquet",
+        "rows": 3857581,
+        "sha256": "53eef49ce86b789e0af0c1a3d44d06a0d5557e997ddb71d310e74d7ad57334d9"
+      },
+      "elution_ms_positives_cls2": {
+        "counts": {
+          "elution_observation": 1206097
+        },
+        "mhc_catalog_size": 220,
+        "path": "/Users/iskander/code/presto/artifacts/2026-12-20_presto-v13-unified/elution_ms_positives_cls2.parquet",
+        "rows": 1206097,
+        "sha256": "c8b7cd793f54984ef4a8d5431f9729ee14fa16887cb6ade7daa74e2d81a0a755"
+      },
+      "elution_ms_untyped_mhc": {
+        "counts": {
+          "untyped_mhc_ms_observation": 609773
+        },
+        "mhc_catalog_size": 0,
+        "path": "/Users/iskander/code/presto/artifacts/2026-12-20_presto-v13-unified/elution_ms_untyped_mhc.parquet",
+        "rows": 609773,
+        "sha256": "1d0a8ded969349c20e653dbfa5d91646ae36eaa14a58eaa494c483b178b015b9"
+      }
+    }
+  },
+  "protected_meta": {
+    "class_separated_protection": true,
+    "exclude_pmids_cls1": [
+      "40466865"
+    ],
+    "exclude_pmids_cls2": [
+      "42797554"
+    ],
+    "mode": "class_separated_split_v2",
+    "n_test_cls1_peptides": 5267,
+    "n_test_cls2_peptides": 2661,
+    "n_unique_protected_cls1": 51796,
+    "n_unique_protected_cls2": 21729,
+    "n_unique_protected_peptides": 64189,
+    "n_val_panels": 15,
+    "split_v2_dir": "/Users/iskander/code/presto/artifacts/2026-12-03_clean-disjoint-split-v2",
+    "test_accessed": false
+  },
+  "quantitative_apc_contrasts": {
+    "datasets": {
+      "a375_2025_erap1_ko_inh": {
+        "calibration_mode": "lfq_relative",
+        "filter_stats": {
+          "dropped_invalid_pep": 17,
+          "dropped_val_test_leak": 44
+        },
+        "n_observations": 1448,
+        "per_condition": {
+          "a375_erap1_inhibitor_10um (hla_class_i_elution)": {
+            "exact": 740,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          },
+          "a375_erap1_ko (hla_class_i_elution)": {
+            "exact": 708,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          }
+        }
+      },
+      "aflalo_2025_b44_tapbpr": {
+        "calibration_mode": "lfq_relative",
+        "filter_stats": {
+          "dropped_val_test_leak": 330
+        },
+        "n_observations": 6635,
+        "per_condition": {
+          "helam_b4402_tapbpr_kd (hla_class_i_elution)": {
+            "exact": 2994,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          },
+          "helam_b4405_tapbpr_kd (hla_class_i_elution)": {
+            "exact": 3641,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          }
+        }
+      },
+      "altenburg_2026_mouse_tapbpr": {
+        "calibration_mode": "lfq_relative",
+        "filter_stats": {
+          "dropped_val_test_leak": 219
+        },
+        "n_observations": 5254,
+        "per_condition": {
+          "b16_db_ko_kb_tapbpr_kd (hla_class_i_elution)": {
+            "exact": 1098,
+            "left_censored_loss": 9,
+            "right_censored_gain": 5
+          },
+          "b16_kb_ko_db_tapbpr_kd (hla_class_i_elution)": {
+            "exact": 1111,
+            "left_censored_loss": 6,
+            "right_censored_gain": 10
+          },
+          "mc38_db_tapbpr_ko (hla_class_i_elution)": {
+            "exact": 1137,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          },
+          "mc38_kb_tapbpr_ko (hla_class_i_elution)": {
+            "exact": 1878,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          }
+        }
+      },
+      "alvaro_benito_2018_hla_dm": {
+        "calibration_mode": "lfq_relative",
+        "filter_stats": {
+          "dropped_val_test_leak": 83
+        },
+        "n_observations": 402,
+        "per_condition": {
+          "t2_dr3_dm_high (hla_class_ii_elution)": {
+            "exact": 131,
+            "left_censored_loss": 39,
+            "right_censored_gain": 53
+          },
+          "t2_dr3_dm_null (hla_class_ii_elution)": {
+            "exact": 9,
+            "left_censored_loss": 161,
+            "right_censored_gain": 9
+          }
+        }
+      },
+      "chen_2020_b51_erap1_kd": {
+        "calibration_mode": "lfq_relative",
+        "filter_stats": {
+          "dropped_val_test_leak": 743
+        },
+        "n_observations": 9133,
+        "per_condition": {
+          "hela_abc_ko_hla_b_51_01_erap1_shrna (hla_class_i_elution)": {
+            "exact": 8857,
+            "left_censored_loss": 177,
+            "right_censored_gain": 99
+          }
+        }
+      },
+      "chong_2018_ht_immunopeptidomics": {
+        "calibration_mode": "lfq_relative",
+        "filter_stats": {
+          "dropped_val_test_leak": 336
+        },
+        "n_observations": 6293,
+        "per_condition": {
+          "chong_2018_uwb1289_ifng (hla_class_i_elution)": {
+            "exact": 5741,
+            "left_censored_loss": 119,
+            "right_censored_gain": 433
+          }
+        }
+      },
+      "goldberg_2025_mapp": {
+        "filter_stats": {
+          "dropped_invalid_pep": 5057,
+          "dropped_val_test_leak": 6067
+        },
+        "n_observations": 26535,
+        "per_condition": {
+          "a549_mapp_infect_1h": {
+            "exact": 10605,
+            "left_censored_loss": 670,
+            "right_censored_gain": 2264
+          },
+          "a549_mapp_infect_4h": {
+            "exact": 7883,
+            "left_censored_loss": 2296,
+            "right_censored_gain": 2817
+          }
+        }
+      },
+      "gomez_zepeda_2024_pasef": {
+        "calibration_mode": "lfq_relative",
+        "filter_stats": {
+          "dropped_invalid_pep": 6560,
+          "dropped_val_test_leak": 4563
+        },
+        "n_observations": 54987,
+        "per_condition": {
+          "gomez_2024_jy_s1 (hla_class_i_elution)": {
+            "exact": 10681,
+            "left_censored_loss": 694,
+            "right_censored_gain": 70
+          },
+          "gomez_2024_jy_s2 (hla_class_i_elution)": {
+            "exact": 12510,
+            "left_censored_loss": 470,
+            "right_censored_gain": 127
+          },
+          "gomez_2024_raji_s1 (hla_class_i_elution)": {
+            "exact": 14995,
+            "left_censored_loss": 391,
+            "right_censored_gain": 284
+          },
+          "gomez_2024_raji_s2 (hla_class_i_elution)": {
+            "exact": 14043,
+            "left_censored_loss": 482,
+            "right_censored_gain": 240
+          }
+        }
+      },
+      "kaur_2023_b44_tapasin": {
+        "calibration_mode": "lfq_relative",
+        "filter_stats": {
+          "dropped_invalid_pep": 1141,
+          "dropped_val_test_leak": 893
+        },
+        "n_observations": 3658,
+        "per_condition": {
+          "lcl721_221_b4405_tpn_ko (hla_class_i_elution)": {
+            "exact": 3658,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          }
+        }
+      },
+      "meurer_2021_dp_dm": {
+        "calibration_mode": "lfq_relative",
+        "filter_stats": {
+          "dropped_invalid_pep": 244,
+          "dropped_val_test_leak": 2484
+        },
+        "n_observations": 2467,
+        "per_condition": {
+          "dp10_dm_a (hla_class_ii_elution)": {
+            "exact": 657,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          },
+          "dp10_dm_b (hla_class_ii_elution)": {
+            "exact": 702,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          },
+          "dp402_dm_a (hla_class_ii_elution)": {
+            "exact": 607,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          },
+          "dp402_dm_b (hla_class_ii_elution)": {
+            "exact": 501,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          }
+        }
+      },
+      "motz_2022_pig_sla_class1": {
+        "calibration_mode": "lfq_relative",
+        "filter_stats": {
+          "skipped_unresolved_mhc": 1
+        },
+        "n_observations": 0,
+        "per_condition": {}
+      },
+      "olsson_2022_dodm_ratio": {
+        "calibration_mode": "lfq_relative",
+        "filter_stats": {
+          "dropped_invalid_pep": 1220,
+          "dropped_val_test_leak": 4467
+        },
+        "n_observations": 13415,
+        "per_condition": {
+          "t2_dr4_dm_do_high (hla_class_ii_elution)": {
+            "exact": 952,
+            "left_censored_loss": 1010,
+            "right_censored_gain": 1054
+          },
+          "t2_dr4_dm_do_low (hla_class_ii_elution)": {
+            "exact": 1895,
+            "left_censored_loss": 197,
+            "right_censored_gain": 373
+          },
+          "t2_dr4_dm_do_med (hla_class_ii_elution)": {
+            "exact": 1537,
+            "left_censored_loss": 514,
+            "right_censored_gain": 480
+          },
+          "t2_dr4_dm_doko_from_2d7 (hla_class_ii_elution)": {
+            "exact": 878,
+            "left_censored_loss": 1106,
+            "right_censored_gain": 561
+          },
+          "t2_dr4_dm_only (hla_class_ii_elution)": {
+            "exact": 442,
+            "left_censored_loss": 941,
+            "right_censored_gain": 1475
+          }
+        }
+      },
+      "pollock_2021_tomahaq": {
+        "calibration_mode": "targeted_absolute",
+        "filter_stats": {
+          "dropped_invalid_pep": 150,
+          "dropped_val_test_leak": 123
+        },
+        "n_observations": 4665,
+        "per_condition": {
+          "idadpgkg_mc38_ifn_gamma_doxycycline (hla_class_i_elution_tomahaq_ms3)": {
+            "exact": 119,
+            "left_censored_loss": 0,
+            "right_censored_gain": 3
+          },
+          "idadpgkg_mc38_ifn_gamma_doxycycline (hla_class_i_elution_untargeted_tmt)": {
+            "exact": 1432,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          },
+          "idadpgkg_mc38_ifn_gamma_doxycycline_dtag_13 (hla_class_i_elution_tomahaq_ms3)": {
+            "exact": 118,
+            "left_censored_loss": 2,
+            "right_censored_gain": 3
+          },
+          "idadpgkg_mc38_ifn_gamma_doxycycline_dtag_13 (hla_class_i_elution_untargeted_tmt)": {
+            "exact": 1432,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          },
+          "idadpgkg_mc38_ifn_gamma_dtag_13 (hla_class_i_elution_tomahaq_ms3)": {
+            "exact": 119,
+            "left_censored_loss": 1,
+            "right_censored_gain": 4
+          },
+          "idadpgkg_mc38_ifn_gamma_dtag_13 (hla_class_i_elution_untargeted_tmt)": {
+            "exact": 1432,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          }
+        }
+      },
+      "pxd051490_slp_dia_dda": {
+        "calibration_mode": "lfq_relative",
+        "filter_stats": {
+          "dropped_invalid_pep": 3367,
+          "dropped_val_test_leak": 2828,
+          "skipped_unresolved_mhc": 5
+        },
+        "n_observations": 34279,
+        "per_condition": {
+          "pxd051490_d1_av_dda (hla_class_i_elution)": {
+            "exact": 1810,
+            "left_censored_loss": 10,
+            "right_censored_gain": 87
+          },
+          "pxd051490_d1_av_dia (hla_class_i_elution)": {
+            "exact": 762,
+            "left_censored_loss": 2,
+            "right_censored_gain": 0
+          },
+          "pxd051490_d2_av_dda (hla_class_i_elution)": {
+            "exact": 4591,
+            "left_censored_loss": 23,
+            "right_censored_gain": 236
+          },
+          "pxd051490_d2_av_dia (hla_class_i_elution)": {
+            "exact": 1578,
+            "left_censored_loss": 1,
+            "right_censored_gain": 0
+          },
+          "pxd051490_d3_av_dda (hla_class_i_elution)": {
+            "exact": 2270,
+            "left_censored_loss": 37,
+            "right_censored_gain": 70
+          },
+          "pxd051490_d3_av_dia (hla_class_i_elution)": {
+            "exact": 833,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          },
+          "pxd051490_d4_av_dda (hla_class_i_elution)": {
+            "exact": 6916,
+            "left_censored_loss": 78,
+            "right_censored_gain": 69
+          },
+          "pxd051490_d4_av_dia (hla_class_i_elution)": {
+            "exact": 2460,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          },
+          "pxd051490_d5_av_dda (hla_class_i_elution)": {
+            "exact": 4468,
+            "left_censored_loss": 49,
+            "right_censored_gain": 20
+          },
+          "pxd051490_d5_av_dia (hla_class_i_elution)": {
+            "exact": 1599,
+            "left_censored_loss": 1,
+            "right_censored_gain": 0
+          },
+          "pxd051490_d6_av_dda (hla_class_i_elution)": {
+            "exact": 4139,
+            "left_censored_loss": 31,
+            "right_censored_gain": 85
+          },
+          "pxd051490_d6_av_dia (hla_class_i_elution)": {
+            "exact": 2054,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          }
+        }
+      },
+      "pxd054743_b44_tapasin_focusing": {
+        "calibration_mode": "lfq_relative",
+        "filter_stats": {
+          "dropped_invalid_pep": 220,
+          "dropped_val_test_leak": 368
+        },
+        "n_observations": 1317,
+        "per_condition": {
+          "lcl721_220_b4405_w147a_tpn_null (hla_class_i_elution)": {
+            "exact": 1317,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          }
+        }
+      },
+      "sanz_bravo_2018b_erap2_oe": {
+        "counts": {
+          "dropped_contaminant": 78,
+          "dropped_low_rep_gain": 318,
+          "dropped_low_rep_loss": 152,
+          "dropped_reverse": 728,
+          "dropped_val_test_leak": 434,
+          "exact": 1538,
+          "left_censored_loss": 905,
+          "right_censored_gain": 2031
+        },
+        "dataset_id": "sanz_bravo_2018b_erap2_oe",
+        "n_observations": 4474,
+        "plex_median_lfc": 1.1254,
+        "pmid": "29769354"
+      },
+      "shapiro_2025_hap1": {
+        "dataset_id": "shapiro_2025_hap1",
+        "filter_stats": {
+          "dropped_val_test_leak": 17110
+        },
+        "n_observations": 180786,
+        "per_condition": {
+          "hap1_b2m_ko": {
+            "counts": {
+              "bulk_adjusted": 61,
+              "dropped_b2m_background_gain": 74,
+              "dropped_b2m_background_survivor": 263,
+              "dropped_bulk_confounded_loss": 6,
+              "dropped_low_rep_gain": 42,
+              "dropped_low_rep_loss": 1569,
+              "exact": 104,
+              "left_censored_loss": 15579
+            },
+            "gene": "B2M",
+            "median_adj_lfc_by_len": {
+              "10": -7.135,
+              "9": -8.571
+            }
+          },
+          "hap1_calr_ko": {
+            "counts": {
+              "bulk_adjusted": 9767,
+              "dropped_bulk_confounded_loss": 2,
+              "dropped_low_rep_gain": 299,
+              "dropped_low_rep_loss": 694,
+              "exact": 15426,
+              "left_censored_loss": 1399,
+              "right_censored_gain": 587
+            },
+            "gene": "CALR",
+            "median_adj_lfc_by_len": {
+              "10": -0.036,
+              "11": -0.326,
+              "12": -0.118,
+              "13": -0.19,
+              "14": 0.081,
+              "8": 0.289,
+              "9": -0.081
+            }
+          },
+          "hap1_canx_ko": {
+            "counts": {
+              "bulk_adjusted": 9423,
+              "dropped_bulk_confounded_loss": 1,
+              "dropped_low_rep_gain": 233,
+              "dropped_low_rep_loss": 934,
+              "exact": 14825,
+              "left_censored_loss": 1761,
+              "right_censored_gain": 263
+            },
+            "gene": "CANX",
+            "median_adj_lfc_by_len": {
+              "10": -0.255,
+              "11": -0.667,
+              "12": -0.973,
+              "13": -1.086,
+              "14": -1.186,
+              "8": -0.39,
+              "9": -0.093
+            }
+          },
+          "hap1_erap1_ko": {
+            "counts": {
+              "bulk_adjusted": 5616,
+              "dropped_bulk_confounded_gain": 5,
+              "dropped_bulk_confounded_loss": 11,
+              "dropped_low_rep_gain": 174,
+              "dropped_low_rep_loss": 1285,
+              "exact": 8322,
+              "left_censored_loss": 7903,
+              "right_censored_gain": 270
+            },
+            "gene": "ERAP1",
+            "median_adj_lfc_by_len": {
+              "10": 0.245,
+              "11": 0.773,
+              "12": 0.803,
+              "13": 1.294,
+              "14": 0.815,
+              "8": -1.791,
+              "9": -1.058
+            }
+          },
+          "hap1_ganab_ko": {
+            "counts": {
+              "bulk_adjusted": 6923,
+              "dropped_bulk_confounded_gain": 3,
+              "dropped_bulk_confounded_loss": 7,
+              "dropped_low_rep_gain": 145,
+              "dropped_low_rep_loss": 1243,
+              "exact": 10484,
+              "left_censored_loss": 5787,
+              "right_censored_gain": 179
+            },
+            "gene": "GANAB",
+            "median_adj_lfc_by_len": {
+              "10": -1.105,
+              "11": -1.365,
+              "12": -0.791,
+              "13": -0.651,
+              "14": 0.194,
+              "8": -0.786,
+              "9": -0.646
+            }
+          },
+          "hap1_irf2_ko": {
+            "counts": {
+              "bulk_adjusted": 3415,
+              "dropped_bulk_confounded_loss": 11,
+              "dropped_low_rep_gain": 38,
+              "dropped_low_rep_loss": 1561,
+              "exact": 4961,
+              "left_censored_loss": 10988,
+              "right_censored_gain": 31
+            },
+            "gene": "IRF2",
+            "median_adj_lfc_by_len": {
+              "10": -0.944,
+              "11": -1.24,
+              "12": -0.72,
+              "13": -0.585,
+              "8": -1.851,
+              "9": -0.974
+            }
+          },
+          "hap1_pdia3_ko": {
+            "counts": {
+              "bulk_adjusted": 4484,
+              "dropped_bulk_confounded_loss": 10,
+              "dropped_low_rep_gain": 94,
+              "dropped_low_rep_loss": 1436,
+              "exact": 6603,
+              "left_censored_loss": 9472,
+              "right_censored_gain": 100
+            },
+            "gene": "PDIA3",
+            "median_adj_lfc_by_len": {
+              "10": -0.758,
+              "11": -0.482,
+              "12": 0.522,
+              "13": 0.865,
+              "14": 1.386,
+              "8": -0.585,
+              "9": -0.73
+            }
+          },
+          "hap1_sppl3_ko": {
+            "counts": {
+              "bulk_adjusted": 8895,
+              "dropped_bulk_confounded_loss": 1,
+              "dropped_low_rep_gain": 214,
+              "dropped_low_rep_loss": 1072,
+              "exact": 13709,
+              "left_censored_loss": 2739,
+              "right_censored_gain": 132
+            },
+            "gene": "SPPL3",
+            "median_adj_lfc_by_len": {
+              "10": -0.49,
+              "11": -0.793,
+              "12": -0.735,
+              "13": -0.653,
+              "14": -0.097,
+              "8": -1.062,
+              "9": -0.408
+            }
+          },
+          "hap1_tap1_ko": {
+            "counts": {
+              "bulk_adjusted": 5166,
+              "dropped_bulk_confounded_gain": 6,
+              "dropped_bulk_confounded_loss": 20,
+              "dropped_low_rep_gain": 181,
+              "dropped_low_rep_loss": 1285,
+              "exact": 7750,
+              "left_censored_loss": 8466,
+              "right_censored_gain": 538
+            },
+            "gene": "TAP1",
+            "median_adj_lfc_by_len": {
+              "10": -2.344,
+              "11": -1.295,
+              "12": 2.295,
+              "13": 2.921,
+              "14": 3.358,
+              "8": -0.136,
+              "9": -1.719
+            }
+          },
+          "hap1_tap2_ko": {
+            "counts": {
+              "bulk_adjusted": 1747,
+              "dropped_bulk_confounded_gain": 6,
+              "dropped_bulk_confounded_loss": 24,
+              "dropped_low_rep_gain": 94,
+              "dropped_low_rep_loss": 1465,
+              "exact": 2562,
+              "left_censored_loss": 13470,
+              "right_censored_gain": 308
+            },
+            "gene": "TAP2",
+            "median_adj_lfc_by_len": {
+              "10": -1.794,
+              "11": 2.894,
+              "12": 2.634,
+              "13": 2.602,
+              "14": 3.174,
+              "8": -0.559,
+              "9": -2.704
+            }
+          },
+          "hap1_tapbp_ko": {
+            "counts": {
+              "bulk_adjusted": 2723,
+              "dropped_bulk_confounded_loss": 2,
+              "dropped_low_rep_gain": 56,
+              "dropped_low_rep_loss": 1508,
+              "exact": 4091,
+              "left_censored_loss": 11920,
+              "right_censored_gain": 57
+            },
+            "gene": "TAPBP",
+            "median_adj_lfc_by_len": {
+              "10": -1.08,
+              "11": -0.552,
+              "12": 0.679,
+              "13": 1.453,
+              "14": 1.16,
+              "8": -0.528,
+              "9": -0.961
+            }
+          }
+        },
+        "pmid": "40113210"
+      },
+      "stopfer_2020_hipmhc_tmt": {
+        "dataset_id": "stopfer_2020_hipmhc_tmt",
+        "filter_stats": {
+          "dropped_val_test_leak": 1025
+        },
+        "n_observations": 16738,
+        "per_condition": {
+          "ipc_298_ifng": {
+            "median_abs_log2_fc": 0.761,
+            "n_observations": 2291
+          },
+          "ipc_298_palbociclib_10um": {
+            "median_abs_log2_fc": 0.262,
+            "n_observations": 2241
+          },
+          "ipc_298_palbociclib_1um": {
+            "median_abs_log2_fc": -0.958,
+            "n_observations": 753
+          },
+          "sk_mel_28_ifng": {
+            "median_abs_log2_fc": 0.81,
+            "n_observations": 1956
+          },
+          "sk_mel_28_palbociclib_10um": {
+            "median_abs_log2_fc": -0.012,
+            "n_observations": 1085
+          },
+          "sk_mel_28_palbociclib_1um": {
+            "median_abs_log2_fc": -1.016,
+            "n_observations": 450
+          },
+          "sk_mel_2_ifng": {
+            "median_abs_log2_fc": 0.619,
+            "n_observations": 2017
+          },
+          "sk_mel_2_palbociclib_10um": {
+            "median_abs_log2_fc": -0.37,
+            "n_observations": 627
+          },
+          "sk_mel_2_palbociclib_1um": {
+            "median_abs_log2_fc": 0.621,
+            "n_observations": 639
+          },
+          "sk_mel_5_ifng": {
+            "median_abs_log2_fc": 0.673,
+            "n_observations": 2227
+          },
+          "sk_mel_5_palbociclib_10um": {
+            "median_abs_log2_fc": 0.269,
+            "n_observations": 1450
+          },
+          "sk_mel_5_palbociclib_1um": {
+            "median_abs_log2_fc": -0.204,
+            "n_observations": 1002
+          }
+        },
+        "pmid": "32488085"
+      },
+      "stopfer_2021_surequant_isomhc": {
+        "calibration_mode": "targeted_absolute",
+        "filter_stats": {
+          "dropped_val_test_leak": 83
+        },
+        "n_observations": 1950,
+        "per_condition": {
+          "skmel5_binimetinib_100nm (hla_class_i_elution)": {
+            "exact": 1950,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          }
+        }
+      },
+      "strazar_2023_monoallelic_hla2": {
+        "calibration_mode": "lfq_relative",
+        "filter_stats": {
+          "dropped_invalid_pep": 254,
+          "dropped_val_test_leak": 3745
+        },
+        "n_observations": 12026,
+        "per_condition": {
+          "strepii_hla_drb1_11_01_pbs_starvation (hla_class_ii_elution)": {
+            "exact": 3782,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          },
+          "strepii_hla_drb1_11_01_torin (hla_class_ii_elution)": {
+            "exact": 4085,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          },
+          "strepii_hla_drb1_11_01_torin_2xdna (hla_class_ii_elution)": {
+            "exact": 4159,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          }
+        }
+      },
+      "temponeras_2022_erap2i": {
+        "calibration_mode": "lfq_relative",
+        "filter_stats": {
+          "dropped_val_test_leak": 114
+        },
+        "n_observations": 1423,
+        "per_condition": {
+          "molt4_dg011a_1um (hla_class_i_elution)": {
+            "exact": 1233,
+            "left_censored_loss": 38,
+            "right_censored_gain": 152
+          }
+        }
+      },
+      "tsao_2024_erap_hlae": {
+        "calibration_mode": "targeted_absolute",
+        "filter_stats": {
+          "dropped_val_test_leak": 10
+        },
+        "n_observations": 35,
+        "per_condition": {
+          "hct116_b2m_ko (hla_e_elution)": {
+            "exact": 3,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          },
+          "hct116_erap1_erap2_dko (hla_e_elution)": {
+            "exact": 3,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          },
+          "hct116_erap1_ko (hla_e_elution)": {
+            "exact": 3,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          },
+          "hct116_erap2_ko (hla_e_elution)": {
+            "exact": 3,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          },
+          "hct116_hlae_ko (hla_e_elution)": {
+            "exact": 3,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          },
+          "nci_h1650_b2m_ko (hla_e_elution)": {
+            "exact": 2,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          },
+          "nci_h1650_erap1_erap2_dko (hla_e_elution)": {
+            "exact": 2,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          },
+          "nci_h1650_erap1_ko (hla_e_elution)": {
+            "exact": 2,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          },
+          "nci_h1650_erap2_ko (hla_e_elution)": {
+            "exact": 2,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          },
+          "nci_h1650_hlae_ko (hla_e_elution)": {
+            "exact": 2,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          },
+          "scaber_b2m_ko (hla_e_elution)": {
+            "exact": 2,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          },
+          "scaber_erap1_erap2_dko (hla_e_elution)": {
+            "exact": 2,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          },
+          "scaber_erap1_ko (hla_e_elution)": {
+            "exact": 2,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          },
+          "scaber_erap2_ko (hla_e_elution)": {
+            "exact": 2,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          },
+          "scaber_hlae_ko (hla_e_elution)": {
+            "exact": 2,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          }
+        }
+      },
+      "welsh_2020_h2o_ko": {
+        "calibration_mode": "lfq_relative",
+        "filter_stats": {
+          "dropped_invalid_pep": 14,
+          "dropped_val_test_leak": 18
+        },
+        "n_observations": 63,
+        "per_condition": {
+          "b6_bcell_do_ko (hla_class_ii_elution)": {
+            "exact": 62,
+            "left_censored_loss": 0,
+            "right_censored_gain": 1
+          }
+        }
+      },
+      "wolf_levy_2018_mapp": {
+        "filter_stats": {
+          "dropped_invalid_pep": 373,
+          "dropped_val_test_leak": 853
+        },
+        "n_observations": 3409,
+        "per_condition": {
+          "hek293_mapp_tnf_ifng": {
+            "exact": 3409,
+            "left_censored_loss": 0,
+            "right_censored_gain": 0
+          }
+        }
+      },
+      "wolf_levy_2018_mapp_cytokine_timecourse": {
+        "filter_stats": {
+          "dropped_invalid_pep": 683,
+          "dropped_val_test_leak": 1915
+        },
+        "n_observations": 4833,
+        "per_condition": {
+          "hek293_mapp_tnf_1h": {
+            "exact": 1574,
+            "left_censored_loss": 39,
+            "right_censored_gain": 23
+          },
+          "hek293_mapp_tnf_2h": {
+            "exact": 1500,
+            "left_censored_loss": 52,
+            "right_censored_gain": 69
+          },
+          "hek293_mapp_tnf_6h": {
+            "exact": 1456,
+            "left_censored_loss": 87,
+            "right_censored_gain": 33
+          }
+        }
+      },
+      "wolf_levy_2018_mapp_epoxomicin": {
+        "filter_stats": {
+          "dropped_invalid_pep": 672,
+          "dropped_val_test_leak": 870
+        },
+        "n_observations": 3106,
+        "per_condition": {
+          "hek293_mapp_alpha6_epoxo": {
+            "exact": 876,
+            "left_censored_loss": 1850,
+            "right_censored_gain": 380
+          }
+        }
+      }
+    },
+    "excluded_il_keys_loaded": 0,
+    "flank_enrichment": {
+      "already_had_flanks": 4756,
+      "enriched": 392153,
+      "skipped": 0,
+      "total": 399331,
+      "unmapped": 2422
+    },
+    "n_datasets": 26,
+    "out_parquet": "artifacts/2026-12-20_presto-v13-unified/quantitative_apc_contrasts_v2.parquet",
+    "parquet_write_stats": {
+      "counts": {
+        "elution_observation": 399331
+      },
+      "mhc_catalog_size": 45,
+      "path": "/Users/iskander/code/presto/artifacts/2026-12-20_presto-v13-unified/quantitative_apc_contrasts_v2.parquet",
+      "rows": 399331,
+      "sha256": "c54ce8fcb463e71e980322a8251285a8361272cc1fa1f7d9c328b97c38e6f16d"
+    },
+    "protected_index": {
+      "class_separated_protection": true,
+      "exclude_pmids_cls1": [
+        "40466865"
+      ],
+      "exclude_pmids_cls2": [
+        "42797554"
+      ],
+      "mode": "class_separated_split_v2",
+      "n_test_cls1_peptides": 5267,
+      "n_test_cls2_peptides": 2661,
+      "n_unique_protected_cls1": 51796,
+      "n_unique_protected_cls2": 21729,
+      "n_unique_protected_peptides": 64189,
+      "n_val_panels": 15,
+      "split_v2_dir": "/Users/iskander/code/presto/artifacts/2026-12-03_clean-disjoint-split-v2",
+      "test_accessed": false
+    },
+    "proteome_proteins_loaded": 224178,
+    "schema": "presto.quantitative_apc_contrasts.v2",
+    "source_name": "hitlist_quant_apc_v2",
+    "test_accessed": false,
+    "total_observations": 399331
+  },
+  "schema": "presto.unified_hitlist_v12_corpus.v1",
+  "tcell_and_tcr": {
+    "shards": {
+      "tcell_and_tcr_cls1": {
+        "path": "/Users/iskander/code/presto/artifacts/2026-12-20_presto-v13-unified/tcell_and_tcr_cls1.parquet",
+        "rows": 124689,
+        "sha256": "72acdfa1cf1edad8468c8ad170379462171daac5a4bb35b4b7ffcf93a41530b3"
+      },
+      "tcell_and_tcr_cls2": {
+        "path": "/Users/iskander/code/presto/artifacts/2026-12-20_presto-v13-unified/tcell_and_tcr_cls2.parquet",
+        "rows": 65164,
+        "sha256": "da28caf0f86f960c98224ead3d1706eaab445714be7d99c17aa59b4ed15588ac"
+      }
+    },
+    "status": "reused_from:artifacts/2026-12-17_presto-v12-unified"
+  },
+  "test_accessed": false,
+  "total_elapsed_s": 994.9,
+  "v12_corpus_dir": "/Users/iskander/.hitlist/training_corpus/v13",
+  "wave10_orthogonal": {
+    "q1_processing_full": {
+      "by_dataset_split": {
+        "deeptap_2023_tap_classification__train": 542,
+        "deeptap_2023_tap_classification__validation": 185,
+        "invitrospi_2023_proteasome__immunoproteasome_20s__train": 214,
+        "invitrospi_2023_proteasome__immunoproteasome_20s__validation": 82,
+        "invitrospi_2023_proteasome__proteasome_20s__train": 6528,
+        "invitrospi_2023_proteasome__proteasome_20s__validation": 3378,
+        "maben_2021_erap1_kinetics__erap_time_course__train": 2,
+        "maben_2021_erap1_kinetics__erap_trimming_rate__train": 1,
+        "merops_2022_endolysosomal_proteases__cathepsin_l__train": 11912,
+        "merops_2022_endolysosomal_proteases__cathepsin_l__validation": 4200,
+        "merops_2022_endolysosomal_proteases__cathepsin_s__train": 3874,
+        "merops_2022_endolysosomal_proteases__cathepsin_s__validation": 1426,
+        "soh2024_digestion__proteasome_20s__train": 24710,
+        "soh2024_digestion__proteasome_20s__validation": 3000,
+        "zittlau_2025_intact_degradomics__immunoproteasome_20s__train": 286,
+        "zittlau_2025_intact_degradomics__proteasome_20s__train": 548
+      },
+      "n_rows": 60888,
+      "output_parquet": "artifacts/2026-12-20_presto-v13-unified/wave10_q1_processing_full.parquet",
+      "protected_meta": {
+        "class_separated_protection": true,
+        "exclude_pmids_cls1": [
+          "40466865"
+        ],
+        "exclude_pmids_cls2": [
+          "42797554"
+        ],
+        "mode": "class_separated_split_v2",
+        "n_test_cls1_peptides": 5267,
+        "n_test_cls2_peptides": 2661,
+        "n_unique_protected_cls1": 51796,
+        "n_unique_protected_cls2": 21729,
+        "n_unique_protected_peptides": 64189,
+        "n_val_panels": 15,
+        "split_v2_dir": "/Users/iskander/code/presto/artifacts/2026-12-03_clean-disjoint-split-v2",
+        "test_accessed": false
+      },
+      "soh2024_log10_area_norm": {
+        "mean": 7.69899075787462,
+        "std": 1.1789882036103552
+      },
+      "stats": {
+        "dropped_protected_merops": 1428,
+        "dropped_protected_peters_tap": 90,
+        "dropped_protected_tap": 125,
+        "dropped_protected_train_pos": 3869,
+        "skipped_invalid_seq": 1633,
+        "skipped_merops_short_window": 64,
+        "skipped_merops_unmapped": 644,
+        "skipped_no_same_substrate_neg": 48,
+        "skipped_spliced": 39102
+      },
+      "test_accessed": false
+    },
+    "q3_quant_abundance": {
+      "by_dataset_split": {
+        "bergseng_2015_dq__train": 14147,
+        "bergseng_2015_dq__validation": 4940,
+        "morales_2025_hlag_hcmv__train": 4,
+        "morales_2025_hlag_hcmv__validation": 11,
+        "pollock_2021_tomahaq__train": 1301,
+        "pollock_2021_tomahaq__validation": 309,
+        "wu_2019_lc_mrm__train": 12,
+        "wu_2019_lc_mrm__validation": 5
+      },
+      "n_rows": 20729,
+      "normalization_train_only": {
+        "bergseng_2015_dq": {
+          "mean": 7.240475292223839,
+          "std": 0.5774468954731556
+        },
+        "pollock_2021_tomahaq": {
+          "mean": 4.730895881479904,
+          "std": 1.2529179730138853
+        },
+        "wu_2019_lc_mrm": {
+          "mean": 0.5008695132801574,
+          "std": 1.134374619568571
+        }
+      },
+      "output_parquet": "artifacts/2026-12-20_presto-v13-unified/wave10_q3_quant_abundance.parquet",
+      "protected_meta": {
+        "class_separated_protection": true,
+        "exclude_pmids_cls1": [
+          "40466865"
+        ],
+        "exclude_pmids_cls2": [
+          "42797554"
+        ],
+        "mode": "class_separated_split_v2",
+        "n_test_cls1_peptides": 5267,
+        "n_test_cls2_peptides": 2661,
+        "n_unique_protected_cls1": 51796,
+        "n_unique_protected_cls2": 21729,
+        "n_unique_protected_peptides": 64189,
+        "n_val_panels": 15,
+        "split_v2_dir": "/Users/iskander/code/presto/artifacts/2026-12-03_clean-disjoint-split-v2",
+        "test_accessed": false
+      },
+      "stats": {
+        "dropped_protected_hlag": 23,
+        "dropped_protected_train": 4386,
+        "skipped_invalid_qm": 1008
+      },
+      "test_accessed": false
+    },
+    "q4_ms1_detect": {
+      "by_split": {
+        "neg__train": 3419,
+        "neg__validation": 1031,
+        "pos__train": 13103,
+        "pos__validation": 3631
+      },
+      "log10_ms1_norm": {
+        "mean": 8.20194160362957,
+        "std": 0.69653842837828
+      },
+      "n_rows": 21184,
+      "output_parquet": "artifacts/2026-12-20_presto-v13-unified/wave10_q4_ms1_detect.parquet",
+      "protected_meta": {
+        "class_separated_protection": true,
+        "exclude_pmids_cls1": [
+          "40466865"
+        ],
+        "exclude_pmids_cls2": [
+          "42797554"
+        ],
+        "mode": "class_separated_split_v2",
+        "n_test_cls1_peptides": 5267,
+        "n_test_cls2_peptides": 2661,
+        "n_unique_protected_cls1": 51796,
+        "n_unique_protected_cls2": 21729,
+        "n_unique_protected_peptides": 64189,
+        "n_val_panels": 15,
+        "split_v2_dir": "/Users/iskander/code/presto/artifacts/2026-12-03_clean-disjoint-split-v2",
+        "test_accessed": false
+      },
+      "stats": {
+        "dropped_protected_neg": 432,
+        "dropped_protected_pos": 1324
+      },
+      "test_accessed": false
+    },
+    "q5_nk_receptors": {
+      "by_dataset_receptor_split": {
+        "huisman_2023_hlae_nkg2x__nkg2a_cd94__train": 14944,
+        "huisman_2023_hlae_nkg2x__nkg2a_cd94__validation": 3779,
+        "huisman_2023_hlae_nkg2x__nkg2c_cd94__train": 19373,
+        "huisman_2023_hlae_nkg2x__nkg2c_cd94__validation": 4831,
+        "lin_2023_hlae_sp_nkg2__nkg2a_cd94__train": 8,
+        "lin_2023_hlae_sp_nkg2__nkg2a_cd94__validation": 6,
+        "lin_2023_hlae_sp_nkg2__nkg2c_cd94__train": 8,
+        "lin_2023_hlae_sp_nkg2__nkg2c_cd94__validation": 6,
+        "sim_2021_kir2dl2_3_hlac__kir2dl2__train": 1,
+        "sim_2021_kir2dl2_3_hlac__kir2dl2_d135a__train": 1,
+        "sim_2021_kir2dl2_3_hlac__kir2dl2_d183a__train": 1,
+        "sim_2021_kir2dl2_3_hlac__kir2dl2_d72a__train": 1,
+        "sim_2021_kir2dl2_3_hlac__kir2dl2_e106a__train": 1,
+        "sim_2021_kir2dl2_3_hlac__kir2dl2_e21a__train": 1,
+        "sim_2021_kir2dl2_3_hlac__kir2dl2_f181a__train": 1,
+        "sim_2021_kir2dl2_3_hlac__kir2dl2_f45a__train": 1,
+        "sim_2021_kir2dl2_3_hlac__kir2dl2_k44a__train": 1,
+        "sim_2021_kir2dl2_3_hlac__kir2dl2_l104a__train": 1,
+        "sim_2021_kir2dl2_3_hlac__kir2dl2_m70a__train": 1,
+        "sim_2021_kir2dl2_3_hlac__kir2dl2_s132a__train": 1,
+        "sim_2021_kir2dl2_3_hlac__kir2dl2_s133a__train": 1,
+        "sim_2021_kir2dl2_3_hlac__kir2dl2_y105a__train": 1,
+        "sim_2021_kir2dl2_3_hlac__kir2dl3__train": 1,
+        "sim_2021_kir2dl2_3_hlac__kir2dl3_d135a__train": 1,
+        "sim_2021_kir2dl2_3_hlac__kir2dl3_d183a__train": 1,
+        "sim_2021_kir2dl2_3_hlac__kir2dl3_d72a__train": 1,
+        "sim_2021_kir2dl2_3_hlac__kir2dl3_e106a__train": 1,
+        "sim_2021_kir2dl2_3_hlac__kir2dl3_e21a__train": 1,
+        "sim_2021_kir2dl2_3_hlac__kir2dl3_f181a__train": 1,
+        "sim_2021_kir2dl2_3_hlac__kir2dl3_f45a__train": 1,
+        "sim_2021_kir2dl2_3_hlac__kir2dl3_k44a__train": 1,
+        "sim_2021_kir2dl2_3_hlac__kir2dl3_l104a__train": 1,
+        "sim_2021_kir2dl2_3_hlac__kir2dl3_m70a__train": 1,
+        "sim_2021_kir2dl2_3_hlac__kir2dl3_s132a__train": 1,
+        "sim_2021_kir2dl2_3_hlac__kir2dl3_s133a__train": 1,
+        "sim_2021_kir2dl2_3_hlac__kir2dl3_y105a__train": 1
+      },
+      "n_rows": 42983,
+      "normalization_train_only": {
+        "huisman_2023_hlae_nkg2x": {
+          "mean": 0.5660251913785547,
+          "std": 0.43799253622980444
+        },
+        "lin_2023_hlae_sp_nkg2": {
+          "mean": 0.4333693609666667,
+          "std": 0.24959656538967048
+        },
+        "sim_2021_kir2dl2_3_hlac": {
+          "mean": 0.5382321428571428,
+          "std": 0.4725787482443889
+        }
+      },
+      "output_parquet": "artifacts/2026-12-20_presto-v13-unified/wave10_q5_nk_receptors.parquet",
+      "protected_meta": {
+        "class_separated_protection": true,
+        "exclude_pmids_cls1": [
+          "40466865"
+        ],
+        "exclude_pmids_cls2": [
+          "42797554"
+        ],
+        "mode": "class_separated_split_v2",
+        "n_test_cls1_peptides": 5267,
+        "n_test_cls2_peptides": 2661,
+        "n_unique_protected_cls1": 51796,
+        "n_unique_protected_cls2": 21729,
+        "n_unique_protected_peptides": 64189,
+        "n_val_panels": 15,
+        "split_v2_dir": "/Users/iskander/code/presto/artifacts/2026-12-03_clean-disjoint-split-v2",
+        "test_accessed": false
+      },
+      "stats": {
+        "dropped_protected_train": 54,
+        "skipped_ambiguous_multi_receptor": 72
+      },
+      "test_accessed": false
+    },
+    "yeast_continuous": {
+      "by_dataset_split": {
+        "huisman_2023_peptide_display_mhc2:dr401_tetramer_r3__train__=": 9014,
+        "huisman_2023_peptide_display_mhc2:dr401_tetramer_r3__validation__=": 2258,
+        "rappazzo_2020_scmhc2_yeast:dr401_13mer_plus_dm__train__=": 23118,
+        "rappazzo_2020_scmhc2_yeast:dr401_13mer_plus_dm__validation__=": 5773,
+        "rappazzo_2020_scmhc2_yeast__ic50__train": 62,
+        "rappazzo_2020_scmhc2_yeast__ic50__validation": 38,
+        "wang_2024_bat_mhci_rpld:mylu_b67_01_wt__train__<": 628,
+        "wang_2024_bat_mhci_rpld:mylu_b67_01_wt__train__=": 6802,
+        "wang_2024_bat_mhci_rpld:mylu_b67_01_wt__validation__<": 161,
+        "wang_2024_bat_mhci_rpld:mylu_b67_01_wt__validation__=": 1771,
+        "wang_2024_bat_mhci_rpld:ptal_n0101_wt__train__<": 2615,
+        "wang_2024_bat_mhci_rpld:ptal_n0101_wt__train__=": 4035,
+        "wang_2024_bat_mhci_rpld:ptal_n0101_wt__validation__<": 584,
+        "wang_2024_bat_mhci_rpld:ptal_n0101_wt__validation__=": 1014,
+        "wei_2021_swine_sla1_rpld:sla_1_04_01_r156a__train__=": 3673,
+        "wei_2021_swine_sla1_rpld:sla_1_04_01_r156a__validation__=": 912,
+        "wei_2021_swine_sla1_rpld:sla_1_04_01_wt__train__=": 2820,
+        "wei_2021_swine_sla1_rpld:sla_1_04_01_wt__validation__=": 648,
+        "wei_2021_swine_sla1_rpld:sla_1_13_01_f99y__train__=": 3799,
+        "wei_2021_swine_sla1_rpld:sla_1_13_01_f99y__validation__=": 963,
+        "wei_2021_swine_sla1_rpld:sla_1_13_01_wt__train__=": 900,
+        "wei_2021_swine_sla1_rpld:sla_1_13_01_wt__validation__=": 217
+      },
+      "n_rows": 71805,
+      "normalization_train_only": {
+        "huisman_2023_peptide_display_mhc2:dr401_tetramer_r3": {
+          "mean": 5.494553960746408,
+          "std": 1.5924188663707712,
+          "z_lod": -0.8050316296647495
+        },
+        "rappazzo_2020_scmhc2_yeast:dr401_13mer_plus_dm": {
+          "mean": 4.525434726187386,
+          "std": 0.499352655649064,
+          "z_lod": -1.0522317649526078
+        },
+        "wang_2024_bat_mhci_rpld:mylu_b67_01_wt": {
+          "mean": 7.3326027216897165,
+          "std": 0.6198210691074503,
+          "z_lod": -1.7659235432849936
+        },
+        "wang_2024_bat_mhci_rpld:ptal_n0101_wt": {
+          "mean": 6.5466100886655125,
+          "std": 0.7816802477720514,
+          "z_lod": -1.4268382463115739
+        },
+        "wei_2021_swine_sla1_rpld:sla_1_04_01_r156a": {
+          "mean": 69.06570469189582,
+          "std": 12.819074394933443,
+          "z_lod": -1.4092830835770818
+        },
+        "wei_2021_swine_sla1_rpld:sla_1_04_01_wt": {
+          "mean": 69.52630023640663,
+          "std": 12.672093049741859,
+          "z_lod": -1.3830627795748116
+        },
+        "wei_2021_swine_sla1_rpld:sla_1_13_01_f99y": {
+          "mean": 67.91640343950162,
+          "std": 11.941692907619771,
+          "z_lod": -1.4165833580184917
+        },
+        "wei_2021_swine_sla1_rpld:sla_1_13_01_wt": {
+          "mean": 70.02629629629631,
+          "std": 13.29638351874827,
+          "z_lod": -1.359489689117964
+        }
+      },
+      "output_parquet": "artifacts/2026-12-20_presto-v13-unified/wave10_yeast_continuous.parquet",
+      "protected_meta": {
+        "class_separated_protection": true,
+        "exclude_pmids_cls1": [
+          "40466865"
+        ],
+        "exclude_pmids_cls2": [
+          "42797554"
+        ],
+        "mode": "class_separated_split_v2",
+        "n_test_cls1_peptides": 5267,
+        "n_test_cls2_peptides": 2661,
+        "n_unique_protected_cls1": 51796,
+        "n_unique_protected_cls2": 21729,
+        "n_unique_protected_peptides": 64189,
+        "n_val_panels": 15,
+        "split_v2_dir": "/Users/iskander/code/presto/artifacts/2026-12-03_clean-disjoint-split-v2",
+        "test_accessed": false
+      },
+      "stats": {
+        "dropped_protected_ic50": 19,
+        "dropped_protected_train": 179,
+        "skipped_unresolved_construct:holec_2025_sct_class1_yeast:sct_a0201_twist_ladder": 5688,
+        "skipped_unresolved_construct:holec_2025_sct_class1_yeast:sct_a2402_twist_ladder": 5687,
+        "skipped_unresolved_construct:holec_2025_sct_class1_yeast:sct_a6801_twist_ladder": 5688,
+        "skipped_unresolved_construct:holec_2025_sct_class1_yeast:sct_b3502_twist_ladder": 5655,
+        "skipped_unresolved_construct:holec_2025_sct_class1_yeast:sct_b3503_twist_ladder": 5689,
+        "skipped_unresolved_construct:holec_2025_sct_class1_yeast:sct_b5201_twist_ladder": 5687,
+        "skipped_unresolved_construct:holec_2025_sct_class1_yeast:sct_b5502_twist_ladder": 5686,
+        "skipped_unresolved_construct:holec_2025_sct_class1_yeast:sct_b5701_twist_ladder": 5687,
+        "skipped_unresolved_construct:holec_2025_sct_class1_yeast:sct_c0102_twist_ladder": 5687,
+        "skipped_unresolved_construct:holec_2025_sct_class1_yeast:sct_c0401_twist_ladder": 5648,
+        "skipped_unresolved_construct:holec_2025_sct_class1_yeast:sct_c0602_twist_ladder": 5683,
+        "skipped_unresolved_construct:holec_2025_sct_class1_yeast:sct_c1202_twist_ladder": 5676,
+        "skipped_unresolved_construct:huisman_2022_pathogen_scmhc2:dengue_zika_drb10401": 34952,
+        "skipped_unresolved_construct:huisman_2022_pathogen_scmhc2:dengue_zika_drb10402": 34451,
+        "skipped_unresolved_construct:huisman_2022_pathogen_scmhc2:sars_cov_drb10401": 10961,
+        "skipped_unresolved_construct:huisman_2022_pathogen_scmhc2:sars_cov_drb10402": 10967,
+        "skipped_unresolved_construct:huisman_2022_pathogen_scmhc2:sars_cov_drb10404": 10945,
+        "skipped_unresolved_construct:huisman_2023_peptide_display_mhc2:dp401_tetramer_r3": 89746,
+        "skipped_unresolved_construct:huisman_2023_peptide_display_mhc2:dq0602_tetramer_r3": 27231,
+        "skipped_unresolved_construct:huisman_2023_peptide_display_mhc2:dq0603_tetramer_r3": 8289,
+        "skipped_unresolved_construct:huisman_2023_peptide_display_mhc2:dr15_tetramer_r3": 46276,
+        "skipped_unresolved_construct:huisman_2023_peptide_display_mhc2:dr401_monomer_r3": 32885,
+        "skipped_unresolved_construct:rappazzo_2020_scmhc2_yeast:dr401_9mer_minus_dm": 264975,
+        "skipped_unresolved_construct:rappazzo_2020_scmhc2_yeast:dr401_9mer_plus_dm": 145447,
+        "skipped_unresolved_construct:rappazzo_2020_scmhc2_yeast:dr402_9mer_plus_dm": 17366,
+        "skipped_unresolved_construct:wang_2024_bat_mhci_rpld:mylu_b67_01_dmqqpw": 4702,
+        "skipped_unresolved_construct_total": 807354
+      },
+      "test_accessed": false
+    }
+  },
+  "wave11_dia_dda": {
+    "fk_mhc_allele_set_backfilled_rows": 95182,
+    "fk_ms_sample_id_linked_rows": 2323196,
+    "paired_dia_vs_dda_delta_iqr": [
+      -0.157,
+      0.2
+    ],
+    "paired_dia_vs_dda_protected_rows": 1497,
+    "paired_dia_vs_dda_rows": 21266,
+    "paired_dia_vs_dda_spearman": 0.7026,
+    "paired_dia_vs_dda_train_rows": 15651,
+    "paired_dia_vs_dda_unique_peptides": 8866,
+    "paired_dia_vs_dda_val_rows": 4118,
+    "protected_meta": {
+      "class_separated_protection": true,
+      "exclude_pmids_cls1": [
+        "40466865"
+      ],
+      "exclude_pmids_cls2": [
+        "42797554"
+      ],
+      "mode": "class_separated_split_v2",
+      "n_test_cls1_peptides": 5267,
+      "n_test_cls2_peptides": 2661,
+      "n_unique_protected_cls1": 51796,
+      "n_unique_protected_cls2": 21729,
+      "n_unique_protected_peptides": 64189,
+      "n_val_panels": 15,
+      "split_v2_dir": "/Users/iskander/code/presto/artifacts/2026-12-03_clean-disjoint-split-v2",
+      "test_accessed": false
+    },
+    "source_parquet": "/Users/iskander/.hitlist/training_corpus/v13/quantitative_ms.parquet",
+    "test_accessed": false,
+    "total_canonical_peptide_rows": 5366188,
+    "wave11_below_lod_rows": 423225,
+    "wave11_datasets": 31,
+    "wave11_dropped_hitlist_test_rows": 2547438,
+    "wave11_ms_physics_im_rows": 21731,
+    "wave11_ms_physics_im_with_charge_rows": 21731,
+    "wave11_ms_physics_rt_rows": 99880,
+    "wave11_ms_physics_rt_unseen_study_val_rows": 19442,
+    "wave11_ms_physics_total": 121611,
+    "wave11_ms_physics_write_stats": {
+      "counts": {
+        "ms_quantity:ion_mobility": 21731,
+        "ms_quantity:retention_time": 99880
+      },
+      "mhc_catalog_size": 0,
+      "path": "/Users/iskander/code/presto/artifacts/2026-12-20_presto-v13-unified/wave11_ms_physics_observations.parquet",
+      "rows": 121611,
+      "sha256": "ddace2e880f4b31bb273498b60bab584748a2dc654e1156775668b1cb91f9c51"
+    },
+    "wave11_observations_dropped_holdout_species": 0,
+    "wave11_observations_dropped_protected": 13853,
+    "wave11_observations_dropped_unresolved_mhc": 90214,
+    "wave11_observations_total": 139345,
+    "wave11_observations_train": 102918,
+    "wave11_observations_val": 36427,
+    "wave11_observations_write_stats": {
+      "counts": {
+        "elution_quantity:dda_peak_area": 112565,
+        "elution_quantity:dda_tmt_intensity": 14520,
+        "elution_quantity:dia_peak_area": 7244,
+        "elution_quantity:targeted_peak_area": 208,
+        "elution_quantity:targeted_tmt_intensity": 4808
+      },
+      "mhc_catalog_size": 53,
+      "path": "/Users/iskander/code/presto/artifacts/2026-12-20_presto-v13-unified/wave11_dia_dda_observations.parquet",
+      "rows": 139345,
+      "sha256": "7d9accf62376d637826cab2d5e40f669ee63294488d98c78865411796c53b04a"
+    },
+    "wave11_observed_rows": 1503724,
+    "wave11_selected_rows": 1926949,
+    "wave11_unique_runs": 718
+  }
+}

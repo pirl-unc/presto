@@ -39,7 +39,7 @@ import re
 import shutil
 import time
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, cast
 import zipfile
 
 import pandas as pd
@@ -506,7 +506,72 @@ class _LegacyProtectedAdapter:
         return self._inner.is_protected(peptide)
 
 
-def _load_protected(embargo_dir: Path, panels_dir: Path, split_v2_dir: Path | None = None):
+def _load_extra_embargo_peptides(path: Path) -> tuple[set[str], set[str]]:
+    """Load extra class-separated held-out peptides from .jsonl, .parquet, or .txt/.gz."""
+    c1: set[str] = set()
+    c2: set[str] = set()
+    name = path.name.lower()
+    if name.endswith(".parquet"):
+        df = pd.read_parquet(path)
+        for rec in df.to_dict(orient="records"):
+            pep = str(rec.get("peptide") or "").strip().upper()
+            if not pep:
+                continue
+            mhc_list = rec.get("mhc")
+            classes: set[str] = set()
+            if isinstance(mhc_list, (list, tuple)):
+                for m in mhc_list:
+                    if isinstance(m, dict):
+                        mc = (
+                            str(m.get("class_override") or m.get("mhc_class") or "").strip().upper()
+                        )
+                        if mc in ("I", "II"):
+                            classes.add(mc)
+            elif isinstance(rec.get("mhc_class"), str):
+                mc = str(rec.get("mhc_class")).strip().upper()
+                if mc in ("I", "II"):
+                    classes.add(mc)
+            if "I" in classes or not classes:
+                c1.add(pep)
+            if "II" in classes or not classes:
+                c2.add(pep)
+        return c1, c2
+    opener = gzip.open if name.endswith(".gz") else open
+    if ".jsonl" in name:
+        with opener(path, "rt", encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                pep = str(row.get("peptide") or "").strip().upper()
+                if not pep:
+                    continue
+                mhc = row.get("mhc") or []
+                classes = {
+                    str(m.get("class_override") or m.get("mhc_class") or "").strip().upper()
+                    for m in mhc
+                    if isinstance(m, dict)
+                } - {""}
+                if "I" in classes or not classes:
+                    c1.add(pep)
+                if "II" in classes or not classes:
+                    c2.add(pep)
+        return c1, c2
+    with opener(path, "rt", encoding="utf-8") as fh:
+        for line in fh:
+            s = line.strip().upper()
+            if s:
+                c1.add(s)
+                c2.add(s)
+    return c1, c2
+
+
+def _load_protected(
+    embargo_dir: Path,
+    panels_dir: Path,
+    split_v2_dir: Path | None = None,
+    extra_embargo_path: Path | None = None,
+):
     panels = sorted(
         [
             *embargo_dir.rglob("*-validation*.jsonl"),
@@ -521,11 +586,16 @@ def _load_protected(embargo_dir: Path, panels_dir: Path, split_v2_dir: Path | No
             seen.add(p.name)
             uniq.append(p)
 
+    extra_c1: set[str] = set()
+    extra_c2: set[str] = set()
+    if extra_embargo_path is not None and extra_embargo_path.is_file():
+        extra_c1, extra_c2 = _load_extra_embargo_peptides(extra_embargo_path)
+
     if split_v2_dir is not None:
         manifest_path = split_v2_dir / "split_manifest.json"
         split_meta = json.loads(manifest_path.read_text(encoding="utf-8"))
-        val_c1: set[str] = set()
-        val_c2: set[str] = set()
+        val_c1: set[str] = set(extra_c1)
+        val_c2: set[str] = set(extra_c2)
         for p in uniq:
             opener = gzip.open if p.name.endswith(".gz") else open
             with opener(p, "rt", encoding="utf-8") as fh:
@@ -590,6 +660,11 @@ def _load_protected(embargo_dir: Path, panels_dir: Path, split_v2_dir: Path | No
             "n_unique_protected_cls2": len(idx.cls2.exact),
             "n_test_cls1_peptides": len(t1_peps),
             "n_test_cls2_peptides": len(t2_peps),
+            "n_extra_embargo_cls1": len(extra_c1),
+            "n_extra_embargo_cls2": len(extra_c2),
+            "extra_embargo_path": str(extra_embargo_path.resolve())
+            if (extra_embargo_path is not None and extra_embargo_path.is_file())
+            else None,
             "exclude_pmids_cls1": sorted(pmids_1),
             "exclude_pmids_cls2": sorted(pmids_2),
         }
@@ -611,7 +686,7 @@ def _build_line_apm_expression(bundle_dir: Path) -> dict[str, dict[str, dict[str
     for row in df.itertuples(index=False):
         lk = _s(row.line_key)
         gn = _s(row.gene_name)
-        tpm = float(row.tpm)
+        tpm = float(cast(Any, row.tpm))
         if not lk or not gn or not math.isfinite(tpm) or tpm < 0:
             continue
         out[lk][gn] = {
@@ -757,7 +832,7 @@ def _build_sample_context_cache(
     ]
     sdf = pd.read_parquet(samp_path, columns=want).drop_duplicates("sample_id")
     cache: dict[str, dict[str, Any]] = {}
-    for rec in sdf.to_dict(orient="records"):
+    for rec in cast(list[dict[str, Any]], sdf.to_dict(orient="records")):
         sid = _s(rec.get("sample_id"))
         if not sid:
             continue
@@ -1428,7 +1503,7 @@ def _load_v12_binding_enrichment(
         ]
         if "provenance_id" in st_cols:
             sdf = pd.read_parquet(st_path, columns=st_cols)
-            for rec in sdf.to_dict(orient="records"):
+            for rec in cast(list[dict[str, Any]], sdf.to_dict(orient="records")):
                 pid = _s(rec.get("provenance_id"))
                 if not pid:
                     continue
@@ -1463,6 +1538,166 @@ def _load_v12_binding_enrichment(
     return aff_meta, stab_meta
 
 
+_NON_PMHC_STABILITY_TARGETS: frozenset[str] = frozenset(
+    {
+        "pmhc_association_on_rate_half_time",
+        "tcr_pmhc_avidity_pentamer_staining",
+    }
+)
+
+_STABILITY_RESPONSES: frozenset[str] = frozenset(
+    {
+        "half life",
+        "50% dissociation temperature",
+        "off rate",
+        "on rate",
+    }
+)
+
+
+def _concat_frames_safe(base: pd.DataFrame, extra: pd.DataFrame) -> pd.DataFrame:
+    """Concatenate two DataFrames safely even when ``base`` uses pandas Categoricals."""
+    if extra.empty:
+        return base
+    if base.empty:
+        return extra.reset_index(drop=True)
+    b = base.copy()
+    e = extra.copy()
+    for col in set(b.columns) & set(e.columns):
+        if isinstance(b[col].dtype, pd.CategoricalDtype):
+            b[col] = b[col].astype("object")
+        if isinstance(e[col].dtype, pd.CategoricalDtype):
+            e[col] = e[col].astype("object")
+    return pd.concat([b, e], ignore_index=True)
+
+
+def enrich_binding_dataframe_v14(
+    df: pd.DataFrame,
+    *,
+    hitlist_cache_dir: Path | None = None,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Apply Hitlist >=2.205 idempotent binding & stability enrichments in memory.
+
+    Adds (idempotently, without mutating ``~/.hitlist``):
+      1. ``netmhciipan43_ba`` (+71k novel Class II quantitative BA, #1708),
+      2. ``jappe_2020_thermostability`` (+2,720 Tm + 96 37C t1/2, #1709),
+      3. ``pmc_open_stability_tables`` (I-Ad pH 7.4 t1/2 & HLA-E nanoDSF Tm, #1709),
+      4. ``expand_stability_comparator_arms`` (+87 paired +1.0 uM HLA-DM arms, #1242),
+      5. ``refresh_binding_targets`` (tags PMID 22394599 t1/2_on & 22737070, #1718/#1223),
+      6. ``refresh_binding_units`` (#1142 & #1243 stability unit-QC flags),
+      7. ``attach_physical_assay_covariates`` (pH, temperature, ±HLA-DM on stability rows).
+    """
+    import importlib
+
+    binding_sources = importlib.import_module("hitlist.binding_sources")
+    binding_assay_context = importlib.import_module("hitlist.binding_assay_context")
+    stability_context = importlib.import_module("hitlist.stability_context")
+
+    cache = hitlist_cache_dir or (Path.home() / ".hitlist")
+    out = df.copy()
+    stats: dict[str, Any] = {"base_rows": int(len(out))}
+    existing_sources = (
+        set(out["source"].astype("string").fillna("").str.lower().unique().tolist())
+        if "source" in out.columns
+        else set()
+    )
+
+    # 0. Paired +1.0 uM HLA-DM comparator arms (#1242) before external concats preserve dtypes
+    n_before_dm = len(out)
+    out = binding_sources.expand_stability_comparator_arms(out)
+    stats["expanded_hladm_arms"] = int(len(out) - n_before_dm)
+
+    # 1. NetMHCIIpan-4.3 Class II BA (#1708)
+    n43_tar = cache / "netmhciipan-4.3-NetMHCIIpan_train.tar.gz"
+    if "netmhciipan43_ba" not in existing_sources and n43_tar.is_file():
+        n43_raw = binding_sources.scan_netmhciipan43_ba_binding(
+            n43_tar, verify_pinned_digest=True, classify_source=True
+        )
+        n43_novel, n43_sum = binding_sources.deduplicate_netmhciipan43_ba_against_binding(
+            n43_raw, out
+        )
+        out = _concat_frames_safe(out, n43_novel)
+        stats["netmhciipan43_ba_raw"] = int(len(n43_raw))
+        stats["netmhciipan43_ba_novel"] = int(len(n43_novel))
+        stats["netmhciipan43_ba_summary"] = {
+            k: int(v) if isinstance(v, (int, float)) else str(v)
+            for k, v in (n43_sum or {}).items()
+            if not isinstance(v, (dict, list))
+        }
+    else:
+        stats["netmhciipan43_ba_novel"] = 0
+
+    # 2. Jappe 2020 Thermostability (#1709)
+    jappe_zip = cache / "jappe-2020-pmc7726561-supplementary.zip"
+    if "jappe_2020_thermostability" not in existing_sources and jappe_zip.is_file():
+        jappe_df = binding_sources.scan_jappe_2020_thermostability(
+            jappe_zip, verify_pinned_digest=True, classify_source=True
+        )
+        out = _concat_frames_safe(out, jappe_df)
+        stats["jappe_2020_rows"] = int(len(jappe_df))
+    else:
+        stats["jappe_2020_rows"] = 0
+
+    # 3. CC-BY 4.0 PMC open stability tables (#1709)
+    pmc_df = binding_sources.load_pmc_open_stability_tables()
+    if not pmc_df.empty:
+        existing_eids = (
+            set(out["evidence_row_id"].astype("string").fillna("").tolist())
+            if "evidence_row_id" in out.columns
+            else set()
+        )
+        if "evidence_row_id" in pmc_df.columns and existing_eids:
+            pmc_new = pmc_df[~pmc_df["evidence_row_id"].astype("string").isin(existing_eids)]
+        else:
+            pmc_new = pmc_df
+        out = _concat_frames_safe(out, pmc_new)
+        stats["pmc_open_stability_rows"] = int(len(pmc_new))
+    else:
+        stats["pmc_open_stability_rows"] = 0
+
+    # 5 & 6. Non-destructive target & unit QC reviews (#1718, #1223, #1142, #1243)
+    out = binding_assay_context.refresh_binding_targets(out)
+    out = binding_assay_context.refresh_binding_units(out)
+    n_target_excl = int(
+        (
+            out["target_review_status"].astype("string").fillna("")
+            == "non_pmhc_stability_target_excluded"
+        ).sum()
+        if "target_review_status" in out.columns
+        else 0
+    )
+    stats["target_review_excluded_rows"] = n_target_excl
+
+    # 7. Physical assay covariates (pH, temperature, catalyst_context) on stability rows
+    if "response_measured" in out.columns:
+        stab_mask = out["response_measured"].astype("string").fillna("").isin(_STABILITY_RESPONSES)
+        if bool(stab_mask.any()):
+            stab_sub = out.loc[stab_mask].copy()
+            stab_cov = stability_context.attach_physical_assay_covariates(
+                stab_sub, is_stability=True
+            )
+            for col in (
+                "assay_temperature_c",
+                "assay_ph",
+                "catalyst_context",
+                "catalyst_conc_um",
+                "assay_protocol",
+            ):
+                if col in stab_cov.columns:
+                    if col not in out.columns:
+                        out[col] = pd.NA
+                    elif isinstance(out[col].dtype, pd.CategoricalDtype):
+                        out[col] = out[col].astype("object")
+                    vals = stab_cov[col]
+                    if isinstance(vals.dtype, pd.CategoricalDtype):
+                        vals = vals.astype("object")
+                    out.loc[stab_mask, col] = vals.to_numpy()
+            stats["stability_covariates_annotated"] = int(stab_mask.sum())
+
+    stats["enriched_total_rows"] = int(len(out))
+    return out, stats
+
+
 def _build_binding_and_other_shards(
     *,
     bundle_dir: Path,
@@ -1470,8 +1705,9 @@ def _build_binding_and_other_shards(
     protected,
     resolver: Any,
     v12_corpus_dir: Path | None = None,
+    enrich_v14_binding: bool = False,
 ) -> dict[str, Any]:
-    """Emit embargo-clean binding.parquet (IEDB + Kim2014 + NetMHCstabpan) + other_assays."""
+    """Emit embargo-clean binding.parquet (IEDB + Kim2014 + NetMHCstabpan + v14) + other_assays."""
     t0 = time.monotonic()
     bd_path = bundle_dir / "binding.parquet"
     oa_path = bundle_dir / "other_assays.parquet"
@@ -1486,6 +1722,19 @@ def _build_binding_and_other_shards(
         )
 
     df = pd.read_parquet(bd_path)
+    v14_enrich_stats: dict[str, Any] = {}
+    if enrich_v14_binding:
+        df, v14_enrich_stats = enrich_binding_dataframe_v14(df)
+        print(
+            f"[corpus:binding] Applied Hitlist v14 in-memory enrichment: "
+            f"{v14_enrich_stats.get('base_rows', 0):,} -> "
+            f"{v14_enrich_stats.get('enriched_total_rows', len(df)):,} rows "
+            f"(+n43_ba={v14_enrich_stats.get('netmhciipan43_ba_novel', 0):,}, "
+            f"+jappe={v14_enrich_stats.get('jappe_2020_rows', 0):,}, "
+            f"+hladm={v14_enrich_stats.get('expanded_hladm_arms', 0):,}, "
+            f"target_excl={v14_enrich_stats.get('target_review_excluded_rows', 0):,})",
+            flush=True,
+        )
     counts: Counter[str] = Counter()
     cls1_rows: list[dict[str, Any]] = []
     cls2_rows: list[dict[str, Any]] = []
@@ -1498,7 +1747,7 @@ def _build_binding_and_other_shards(
     # all valid concentration records in binding.parquet (never overrides explicit
     # inequalities; upgrades statistically confirmed unlabeled ceiling/floor heaps
     # to inclusive `>=` / `<=` bounds and writes a full audit receipt).
-    raw_records = df.to_dict(orient="records")
+    raw_records = cast(list[dict[str, Any]], df.to_dict(orient="records"))
     censor_policy = CensorScreenPolicy.lab_assay_default()
     censor_candidates: list[dict[str, Any]] = []
     seen_iris: set[str] = set()
@@ -1550,11 +1799,31 @@ def _build_binding_and_other_shards(
         is_mut_row = rec.get("is_mutant_mhc") is True
         src_ds = _s(rec.get("source")).lower()
         ov_status = _s(rec.get("iedb_overlap_status"))
-        if src_ds == "kim2014" and ov_status and ov_status != "no_iedb_nm_overlap":
-            counts["drop_kim2014_iedb_overlap"] += 1
+        if (
+            src_ds in ("kim2014", "netmhciipan43_ba")
+            and ov_status
+            and ov_status != "no_iedb_nm_overlap"
+        ):
+            counts[f"drop_{src_ds}_iedb_overlap"] += 1
             continue
         if src_ds == "netmhcstabpan" and ov_status == "cross_reference_exact_value_overlap_warning":
             counts["drop_stab_iedb_overlap"] += 1
+            continue
+        # Hard-exclude non-pMHC-dissociation targets (#1718 PMID 22394599 ProImmune REVEAL
+        # on-rate half-times t1/2_on; #1223 PMID 22737070 TCR pentamer avidity decay).
+        tgt_status = _s(rec.get("target_review_status"))
+        tgt_meas = _s(rec.get("measured_complex_target"))
+        resp_pre = _s(rec.get("response_measured"))
+        pmid_pre_v = rec.get("pmid")
+        pmid_pre = (
+            str(int(pmid_pre_v)) if (pmid_pre_v is not None and not pd.isna(pmid_pre_v)) else ""
+        )
+        if (
+            tgt_status == "non_pmhc_stability_target_excluded"
+            or tgt_meas in _NON_PMHC_STABILITY_TARGETS
+            or (resp_pre == "half life" and pmid_pre == "22394599")
+        ):
+            counts["drop_non_pmhc_stability_target"] += 1
             continue
         cls_raw = _s(rec.get("mhc_class"))
         if cls_raw not in ("I", "II", "non-classical"):
@@ -1659,7 +1928,17 @@ def _build_binding_and_other_shards(
             ineq = _s(rec.get("measurement_inequality"))
             qual = ineq if ineq in ("=", "<", "<=", ">", ">=") else "="
             am_dict = asdict(AssayMethod("purified", "unknown", "unknown", "database_curated"))
-            sub_cohort = "kim2014_mixed_affinity"
+            sub_cohort = (
+                "netmhciipan43_ba_mixed_affinity"
+                if src_ds == "netmhciipan43_ba"
+                else "kim2014_mixed_affinity"
+            )
+            bp = _s(rec.get("benchmark_partition"))
+            if bp:
+                extra_prov["benchmark_partition"] = bp
+            ces = _s(rec.get("censoring_evidence_status"))
+            if ces:
+                extra_prov["censoring_evidence_status"] = ces
         elif resp == "half life" and rec.get("quantitative_value") is not None:
             qv = rec.get("quantitative_value")
             stab_status = _s(rec.get("stability_value_status"))
@@ -1681,7 +1960,11 @@ def _build_binding_and_other_shards(
                     unit = "min"
                     ineq = _s(rec.get("measurement_inequality"))
                     qual = "<" if ineq in ("<", "<=") else (">" if ineq in (">", ">=") else "=")
-                    sub_cohort = "stability_half_life"
+                    sub_cohort = (
+                        "jappe_2020_half_life"
+                        if src_ds == "jappe_2020_thermostability"
+                        else "stability_half_life"
+                    )
                     am_dict = asdict(normalize_assay_method(rec))
             elif (
                 stab_status == "zero_hour_nondetection_or_subthreshold"
@@ -1711,7 +1994,9 @@ def _build_binding_and_other_shards(
                 unit = "C"
                 ineq = _s(rec.get("measurement_inequality"))
                 qual = ineq if ineq in ("=", "<", ">") else "="
-                sub_cohort = "stability_td50"
+                sub_cohort = (
+                    "jappe_2020_tm" if src_ds == "jappe_2020_thermostability" else "stability_td50"
+                )
                 am_dict = asdict(normalize_assay_method(rec))
         elif resp == "off rate" and rec.get("quantitative_value") is not None:
             qv = rec.get("quantitative_value")
@@ -1796,15 +2081,56 @@ def _build_binding_and_other_shards(
                 obs_phys["ph"] = float(stab_enr["assay_ph"])
                 obs_phys_units["ph"] = "pH"
 
+        # Propagate row-level Hitlist >=2.205 stability unit QC, physical covariates & ±HLA-DM
+        row_uqc = _s(rec.get("unit_review_status")) or _s(rec.get("unit_qc_flag"))
+        if row_uqc and "unit_review_status" not in extra_prov:
+            extra_prov["unit_review_status"] = row_uqc
+            if row_uqc.startswith("unit_suspect_") and "unit_qc_flag" not in extra_prov:
+                extra_prov["unit_qc_flag"] = row_uqc
+        row_proto = _s(rec.get("assay_protocol"))
+        if row_proto and "assay_protocol" not in extra_prov:
+            extra_prov["assay_protocol"] = row_proto
+        for rk, ok, ou in (
+            ("assay_temperature_c", "temperature_c", "C"),
+            ("assay_ph", "ph", "pH"),
+        ):
+            rv = rec.get(rk)
+            if (
+                ok not in obs_phys
+                and rv is not None
+                and not isinstance(rv, bool)
+                and not pd.isna(rv)
+            ):
+                try:
+                    rf = float(rv)
+                    if math.isfinite(rf):
+                        obs_phys[ok] = rf
+                        obs_phys_units[ok] = ou
+                except (TypeError, ValueError):
+                    pass
+
+        cat_ctx = _s(rec.get("catalyst_context")).lower()
+        cat_conc_v = rec.get("catalyst_conc_um")
+        cat_conc: float | None = None
+        if cat_conc_v is not None and not isinstance(cat_conc_v, bool) and not pd.isna(cat_conc_v):
+            try:
+                cf = float(cat_conc_v)
+                if math.isfinite(cf):
+                    cat_conc = cf
+            except (TypeError, ValueError):
+                pass
+        if cat_ctx:
+            extra_prov["catalyst_context"] = cat_ctx
+
         bag_sig = ";".join(a for a, _, _ in bag)
         val_r = round(val, 5)
-        dk = (cls, ep, pep, bag_sig, val_r, qual, sub_cohort)
+        dk = (cls, ep, pep, bag_sig, val_r, qual, sub_cohort, cat_ctx)
         if dk in seen_keys:
             counts["dedup_binding"] += 1
             continue
         seen_keys.add(dk)
 
-        hid = _short_hash("hl273_bd", cls, ep, pep, bag_sig, val_r, qual, sub_cohort)
+        hid = _short_hash("hl273_bd", cls, ep, pep, bag_sig, val_r, qual, sub_cohort, cat_ctx)
         mhc_dicts = _mhc_bag_dicts(cls, tuple(bag))
         if sp_norm:
             for d in mhc_dicts:
@@ -1815,6 +2141,44 @@ def _build_binding_and_other_shards(
         if obs_phys:
             ctx_bd["observation"] = obs_phys
             ctx_bd["observation_units"] = obs_phys_units
+        if (
+            ep in ("half_life", "td50", "koff", "kon")
+            and cls == "II"
+            and cat_ctx in ("hla_dm", "none")
+        ):
+            is_dm_on = cat_ctx == "hla_dm"
+            dm_state = "intact" if is_dm_on else "lost"
+            dm_act = cat_conc if (is_dm_on and cat_conc is not None) else None
+            dm_unit = "uM" if dm_act is not None else None
+            ctx_bd["components"] = {
+                "HLA-DMA": {
+                    "state": dm_state,
+                    "activity": dm_act,
+                    "unit": dm_unit,
+                    "evidence": {
+                        "source": "hitlist_stability_context",
+                        "catalyst_context": cat_ctx,
+                    },
+                },
+                "HLA-DMB": {
+                    "state": dm_state,
+                    "activity": dm_act,
+                    "unit": dm_unit,
+                    "evidence": {
+                        "source": "hitlist_stability_context",
+                        "catalyst_context": cat_ctx,
+                    },
+                },
+            }
+            ctx_bd["processing_pathways"] = {
+                "class2_dm_editing": {
+                    "state": "present" if is_dm_on else "absent",
+                    "evidence": {
+                        "source": "hitlist_stability_context",
+                        "catalyst_context": cat_ctx,
+                    },
+                }
+            }
 
         row_d = {
             "observation_id": f"hl273_bd_{cls}_{ep}_{hid}",
@@ -2003,6 +2367,7 @@ def _build_binding_and_other_shards(
     censor_audit_path.write_text(json.dumps(censor_summary, indent=2), encoding="utf-8")
     return {
         "counts": dict(counts),
+        "v14_enrichment": v14_enrich_stats,
         "censoring": {
             "audit_path": str(censor_audit_path.resolve()),
             "n_screened_conc_rows": censor_summary["n_screened_conc_rows"],
@@ -2143,7 +2508,7 @@ def _build_tcell_and_tcr_shards(
         tcr_a: str,
         tcr_b: str,
         tcell_track: dict[str, str] | None,
-        tcell_intensity: str | None,
+        tcell_intensity: int | None,
         provenance: dict[str, Any],
         dedup_extra: tuple[Any, ...],
     ) -> None:
@@ -2655,9 +3020,11 @@ def main(argv: list[str] | None = None) -> None:
     )
     v12_corpus_dir = args.v12_corpus_dir
     if v12_corpus_dir is None:
-        default_v12 = Path.home() / ".hitlist" / "training_corpus" / "v12"
-        if default_v12.is_dir():
-            v12_corpus_dir = default_v12
+        for cand_ver in ("v13", "v12"):
+            cand_dir = Path.home() / ".hitlist" / "training_corpus" / cand_ver
+            if cand_dir.is_dir():
+                v12_corpus_dir = cand_dir
+                break
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     print(

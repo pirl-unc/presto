@@ -8,6 +8,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 import gzip
 import hashlib
+import importlib
 import math
 from pathlib import Path
 
@@ -83,7 +84,7 @@ def read_gencode_proteins(path):
 
 def map_peptides(peptides, proteins):
     """Find every exact reference occurrence, with no per-peptide hit cap."""
-    import ahocorasick
+    ahocorasick = importlib.import_module("ahocorasick")
 
     automaton = ahocorasick.Automaton()
     for peptide in sorted(set(peptides)):

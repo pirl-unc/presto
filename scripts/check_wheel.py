@@ -66,20 +66,18 @@ import sys
 import presto
 assert Path(presto.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
 assert presto.__version__ == importlib.metadata.version('presto')
-from presto.data.allele_resolver import HUMAN_B2M_SEQUENCE, MOUSE_B2M_SEQUENCE
-assert HUMAN_B2M_SEQUENCE and MOUSE_B2M_SEQUENCE
-from presto.data.bulk_ms import records_from_bulk_frame
-from presto.data.loaders import PrestoDataset
-from presto.data.collate import PrestoCollator
-records, stats = records_from_bulk_frame([
-    {'peptide': 'ACDEFGHIK', 'digestion_enzyme': 'Trypsin/P'}
-])
-assert stats['n_detectability_labels'] == 0
-assert all(record.detectability_label is None for record in records)
-batch = PrestoCollator()(PrestoDataset(bulk_ms_records=records).samples)
-assert 'ms_detectability' not in batch.target_masks
-assert batch.target_masks['excision'].all()
-print('Installed wheel version, B2M resources, bulk loader and masks verified.')
+data_dir = Path(presto.__file__).resolve().parent / 'data'
+for asset in (
+    'b2m_sequences.csv',
+    'assay_measurement_reviews.json',
+    'hitlist_corpus.json',
+    'biology_sequences.json',
+    'cell_line_hla_registry.json',
+):
+    assert (data_dir / asset).is_file(), f'Missing packaged asset: {asset}'
+from presto.data.biology_sequences import _load_catalog
+assert len(_load_catalog()) > 0
+print('Installed wheel version and packaged biological resources verified.')
 import torch
 from presto.models import Presto, PrestoConfig
 from presto.data.modular import MHCInput, Observation

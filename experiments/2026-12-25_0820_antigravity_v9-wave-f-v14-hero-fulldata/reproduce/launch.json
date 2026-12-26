@@ -1,0 +1,84 @@
+{
+  "experiment_id": "2026-12-25_0820_antigravity_v9-wave-f-v14-hero-fulldata",
+  "tracking_issue": "https://github.com/pirl-unc/presto/issues/223",
+  "agent": "antigravity",
+  "git_commit": "f4ec1ff2",
+  "hardware": {
+    "provider": "modal",
+    "requested_gpu": "H100!",
+    "observed_gpu": "NVIDIA H100 80GB HBM3 (79.19 GB)",
+    "timeout_sec": 86400,
+    "min_memory_gb": 24,
+    "env": {
+      "MODAL_IMAGE_BUILDER_VERSION": "2025.06",
+      "PRESTO_MODAL_GPU": "H100!",
+      "PRESTO_GPU": "H100!"
+    }
+  },
+  "dataset": {
+    "unified_corpus_dir": "2026-12-25_presto-v14-unified",
+    "hitlist_version": "2.205.0",
+    "mhcseqs_version": "2.63.0",
+    "expanded_stability_val_rows": 1614,
+    "test_accessed": false
+  },
+  "tier": "tier3_hero_and_full_data",
+  "arms": {
+    "F1": {
+      "run_name": "F1_v14_hero_synth_3k_s42",
+      "size_preset": "M_5.3M",
+      "steps": 3000,
+      "batch_size": 512,
+      "lr": 0.00035,
+      "pool_cap_mode": "v8_max_1200k",
+      "cyclic_epoch_sampling": false,
+      "scale_aux_with_batch_size": false,
+      "modal_app_id": "ap-LbmwaeBpqdtYy6hpF1hoKh",
+      "call_id": "fc-01MAPP9G1YSSXQBFDNBW8D4JF1",
+      "remote_path": "/runplz/cb115353863647d3ac31ab59fb77baaa",
+      "volume_dir": "/runplz/cb115353863647d3ac31ab59fb77baaa/F1_v14_hero_synth_3k_s42__M_5.3M__s42__6f4c27d9"
+    },
+    "F2": {
+      "run_name": "F2_v14_hero_uncapped_cyclic_3k_s42",
+      "size_preset": "M_5.3M",
+      "steps": 3000,
+      "batch_size": 512,
+      "lr": 0.00035,
+      "pool_cap_mode": "uncapped",
+      "cyclic_epoch_sampling": true,
+      "scale_aux_with_batch_size": false,
+      "modal_app_id": "ap-6ZPNJpTd4W1MaQQocpAc8P",
+      "call_id": "fc-01MAPPGG8NP18JKCAQ08MZTCZ0",
+      "remote_path": "/runplz/ed2214b038794608a60d73041fd93d85",
+      "volume_dir": "/runplz/ed2214b038794608a60d73041fd93d85/F2_v14_hero_uncapped_cyclic_3k_s42__M_5.3M__s42__4cb29c44"
+    },
+    "F3": {
+      "run_name": "F3_v14_hero_fulldata_6k_bs1024_s42",
+      "size_preset": "M_5.3M",
+      "steps": 6000,
+      "batch_size": 1024,
+      "lr": 0.00042,
+      "pool_cap_mode": "uncapped",
+      "cyclic_epoch_sampling": true,
+      "scale_aux_with_batch_size": true,
+      "modal_app_id": "ap-GRwIMMjXklj7WdYkH6cA9M",
+      "call_id": "fc-01MAPPQBV5X1QM38JKM7MX0XJ5",
+      "remote_path": "/runplz/1739978c67bb4d21aa211d9598f1e754",
+      "volume_dir": "/runplz/1739978c67bb4d21aa211d9598f1e754/F3_v14_hero_fulldata_6k_bs1024_s42__M_5.3M__s42__58ca7a76"
+    },
+    "F4": {
+      "run_name": "F4_v14_hero_L15M_fulldata_6k_bs1024_s42",
+      "size_preset": "L_15M",
+      "steps": 6000,
+      "batch_size": 1024,
+      "lr": 0.00035,
+      "pool_cap_mode": "uncapped",
+      "cyclic_epoch_sampling": true,
+      "scale_aux_with_batch_size": true,
+      "modal_app_id": "ap-naW2bf9jh496wUJxyTfTvo",
+      "call_id": "fc-01MAPPY7EH2RV7P9WJRAS6T5FB",
+      "remote_path": "/runplz/8f7448c790914a4fa1a56f7439c5f05d",
+      "volume_dir": "/runplz/8f7448c790914a4fa1a56f7439c5f05d/F4_v14_hero_L15M_fulldata_6k_bs1024_s42__L_15M__s42__59b68948"
+    }
+  }
+}

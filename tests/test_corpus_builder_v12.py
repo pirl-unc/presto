@@ -619,7 +619,7 @@ def test_presto_221_myotis_arm_separation_and_gene_specific_kir2d(
     assert r_k44a.name == "human_KIR2DL2_K44A"
     assert r_k44a.chain1 is not None and r_k44a.chain1[43] == "A"
     # Mismatched reference residue at position 44 must fail cleanly
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="mismatch|expected|residue|44"):
         resolve_receptor("kir2dl2_r44a")
 
     hlac_mhc = (MHCInput(groove1="E" * 90, groove2="F" * 90, mhc_class="I"),)
