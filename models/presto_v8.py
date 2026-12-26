@@ -9070,6 +9070,7 @@ class PrestoV8(nn.Module):
             m_slot = m_emb.unsqueeze(1) * db.slot_w.to(dtype=dt).unsqueeze(0)  # (U, M, G, R)
             inv_sr = 1.0 / math.sqrt(float(db.rank))
             # Contract over groove using core_groove_gate prior -> (U, M, R)
+            assert sl_head.core_groove_gate is not None
             cg_w = F.softmax(sl_head.core_groove_gate.float(), dim=-1).to(dtype=dt)  # (M, G)
             m_agg = torch.einsum("umgr,mg->umr", m_slot, cg_w) * inv_sr  # (U, M, R)
             e_pum = torch.einsum("pmr,umr->pum", p_core, m_agg)  # (P, U, M)

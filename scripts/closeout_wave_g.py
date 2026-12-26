@@ -640,7 +640,7 @@ def _run_bootstraps_and_forensics(
             rmse = float(math.sqrt(float(np.mean((yp - yt) ** 2))))
             yb = (yt <= math.log10(500.0)).astype(np.int32)
             y_pred_b = (yp <= math.log10(500.0)).astype(np.int32)
-            has_both = int(yb.min()) != int(yb.max())
+            has_both = int(np.min(yb)) != int(np.max(yb))
             auroc = float(roc_auc_score(yb, -yp)) if has_both else math.nan
             auprc = float(average_precision_score(yb, -yp)) if has_both else math.nan
             return {
