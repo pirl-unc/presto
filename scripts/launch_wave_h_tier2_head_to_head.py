@@ -249,19 +249,29 @@ def build_wave_h_arm_command(
     enable_fast_hnm: bool = True,
     steps_override: int = 0,
     batch_size_override: int = 0,
+    exp_dir: str | Path | None = None,
+    requested_gpu: str = "H100!",
 ) -> list[str]:
     if arm not in WAVE_H_ARMS:
         raise KeyError(f"Unknown Wave H arm {arm!r}; choose from {sorted(WAVE_H_ARMS)}")
     run_name, arm_args = WAVE_H_ARMS[arm]
+    out_dir = (
+        Path(exp_dir) / "results" / run_name
+        if exp_dir is not None and str(exp_dir).strip()
+        else Path("modal_runs/wave_h") / run_name
+    )
     cmd = [
         _resolve_runplz(),
         "modal",
         "--detach",
-        "scripts/runplz_presto_v6.py",
-        "--run-name",
-        run_name,
-        *COMMON_WAVE_H_ARGS,
+        "--gpu",
+        str(requested_gpu),
+        "--outputs-dir",
+        str(out_dir),
     ]
+    if exp_dir is not None and str(exp_dir).strip():
+        cmd.extend(["--log-file", str(Path(exp_dir) / "logs" / f"{arm}_{run_name}.log")])
+    cmd.extend(["scripts/runplz_presto_v6.py", "--run-name", run_name, *COMMON_WAVE_H_ARGS])
     i = 0
     while i < len(arm_args):
         tok = arm_args[i]
@@ -335,6 +345,8 @@ def main(argv: list[str] | None = None) -> int:
             enable_fast_hnm=not args.no_fast_hnm,
             steps_override=args.steps,
             batch_size_override=args.batch_size,
+            exp_dir=args.exp_dir or None,
+            requested_gpu=env["PRESTO_MODAL_GPU"],
         )
         commands[arm] = cmd
         print(f"[{arm}] PRESTO_MODAL_GPU={env['PRESTO_MODAL_GPU']} {shlex.join(cmd)}")
@@ -343,6 +355,8 @@ def main(argv: list[str] | None = None) -> int:
         exp_p = Path(args.exp_dir)
         rep = exp_p / "reproduce"
         (rep / "source").mkdir(parents=True, exist_ok=True)
+        (exp_p / "logs").mkdir(parents=True, exist_ok=True)
+        (exp_p / "results").mkdir(parents=True, exist_ok=True)
         shutil.copy2(Path(__file__), rep / "source" / Path(__file__).name)
         lines = [
             "#!/usr/bin/env bash",
