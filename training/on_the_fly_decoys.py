@@ -954,36 +954,63 @@ class OnTheFlyElutionDecoySampler:
             model.eval()
             model._fast_train_diagnostics = True
             with torch.inference_mode(), amp_ctx:
-                # Under inference_mode (zero backward activations), larger chunks dramatically
-                # reduce unique-MHC re-encoding and Python dispatch overhead across 16k decoys.
-                step_cs = max(2048, int(chunk_size) * 4) if has_fb else max(1, int(chunk_size))
-                for i in range(0, len(flat_cands), step_cs):
-                    chunk = flat_cands[i : i + step_cs]
-                    if has_fb:
-                        if supports_surface_only:
-                            b_out = model.forward_batch(
-                                chunk, compute_receptors=False, surface_only=True
-                            )
-                        else:
-                            b_out = model.forward_batch(chunk, compute_receptors=False)
-                        surf = b_out["row_log_n_surface"].detach().float().cpu().tolist()
-                        scores.extend(float(v) for v in surf)
-                        continue
-                    preds = model(chunk)
-                    aux = getattr(model, "_last_fast_elution_aux", None)
-                    aux_pres = aux.get("elution_presentation") if aux is not None else None
-                    aux_slot = aux.get("row_id_to_slot") if aux is not None else None
-                    aux_pres_cpu = (
-                        aux_pres.detach().float().cpu().tolist() if aux_pres is not None else None
+                # Under inference_mode (zero backward activations), larger chunks reduce
+                # unique-MHC re-encoding overhead, while per-pair groove/contact architectures
+                # (G2/G3/G4) cap initial step_cs to bound polyallelic (pep, MHC) pair counts
+                # and every architecture halves step_cs automatically on CUDA OOM.
+                arch_name = str(getattr(getattr(model, "config", None), "q0_arch", ""))
+                per_pair_heavy = arch_name in (
+                    "sliding_bidirectional",
+                    "pairformer_monotone_dp",
+                    "pairformer_sinkhorn",
+                )
+                if has_fb:
+                    step_cs = (
+                        min(1024, max(256, int(chunk_size) * 2))
+                        if per_pair_heavy
+                        else max(2048, int(chunk_size) * 4)
                     )
-                    for row_c, pr in zip(chunk, preds, strict=True):
-                        if aux_pres_cpu is not None and aux_slot is not None:
-                            sl = aux_slot.get(id(row_c))
-                            if sl is not None:
-                                scores.append(float(aux_pres_cpu[sl]))
-                                continue
-                        v = pr.components.get("elution_presentation", pr.value)
-                        scores.append(float(v.detach().item()))
+                else:
+                    step_cs = max(1, int(chunk_size))
+                i = 0
+                while i < len(flat_cands):
+                    chunk = flat_cands[i : i + step_cs]
+                    try:
+                        if has_fb:
+                            if supports_surface_only:
+                                b_out = model.forward_batch(
+                                    chunk, compute_receptors=False, surface_only=True
+                                )
+                            else:
+                                b_out = model.forward_batch(chunk, compute_receptors=False)
+                            surf = b_out["row_log_n_surface"].detach().float().cpu().tolist()
+                            scores.extend(float(v) for v in surf)
+                        else:
+                            preds = model(chunk)
+                            aux = getattr(model, "_last_fast_elution_aux", None)
+                            aux_pres = aux.get("elution_presentation") if aux is not None else None
+                            aux_slot = aux.get("row_id_to_slot") if aux is not None else None
+                            aux_pres_cpu = (
+                                aux_pres.detach().float().cpu().tolist()
+                                if aux_pres is not None
+                                else None
+                            )
+                            for row_c, pr in zip(chunk, preds, strict=True):
+                                if aux_pres_cpu is not None and aux_slot is not None:
+                                    sl = aux_slot.get(id(row_c))
+                                    if sl is not None:
+                                        scores.append(float(aux_pres_cpu[sl]))
+                                        continue
+                                v = pr.components.get("elution_presentation", pr.value)
+                                scores.append(float(v.detach().item()))
+                        i += len(chunk)
+                    except RuntimeError as exc:
+                        if "out of memory" in str(exc).lower() and step_cs > 32:
+                            if has_cuda:
+                                torch.cuda.empty_cache()
+                            step_cs = max(32, step_cs // 2)
+                            continue
+                        raise
         finally:
             model._fast_train_diagnostics = prev_fast_diag
             model.train(was_training)

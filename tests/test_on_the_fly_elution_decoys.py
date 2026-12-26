@@ -277,3 +277,61 @@ def test_parquet_positive_only_fit_with_on_the_fly_decoys(tmp_path: Path) -> Non
     assert summary["steps"] == 2
     assert summary["on_the_fly_elution_decoys"]["counts"]["uniform_length_proteome"] > 0
     assert summary["on_the_fly_elution_decoys"]["counts"]["whole_protein_disjoint"] > 0
+
+
+def test_select_hard_decoys_oom_halves_chunk_and_recovers(tmp_path: Path) -> None:
+    """select_hard_decoys halves chunk size automatically on simulated CUDA OOM."""
+    import torch
+
+    prot_pq = _make_proteome_parquet(tmp_path / "prot_oom.parquet")
+    pos_rows = [_make_pos_obs(f"p_{i}", "GILGFVFTL", "I") for i in range(4)]
+
+    class _FakeOOMModel(torch.nn.Module):
+        def __init__(self, oom_limit: int) -> None:
+            super().__init__()
+            self.dummy = torch.nn.Parameter(torch.zeros(1))
+            self.oom_limit = oom_limit
+            self.seen_chunk_sizes: list[int] = []
+            self.config = type("Cfg", (), {"q0_arch": "sliding_bidirectional"})()
+
+        def forward_batch(
+            self,
+            chunk: list[Observation],
+            *,
+            compute_receptors: bool = False,
+            surface_only: bool = True,
+        ) -> dict[str, torch.Tensor]:
+            del compute_receptors, surface_only
+            self.seen_chunk_sizes.append(len(chunk))
+            if len(chunk) > self.oom_limit:
+                raise RuntimeError("CUDA out of memory. Tried to allocate 4.29 GiB")
+            scores = torch.tensor(
+                [float(sum(ord(ch) for ch in o.peptide)) for o in chunk], dtype=torch.float32
+            )
+            return {"row_log_n_surface": scores}
+
+    sampler_ref = OnTheFlyElutionDecoySampler(
+        proteome_parquet=prot_pq,
+        k_uniform=0,
+        k_same_protein=0,
+        k_hard=2,
+        hard_pool_size=16,
+    )
+    cand_groups = sampler_ref.sample_hard_candidates(pos_rows, random.Random(123))
+    model_ref = _FakeOOMModel(oom_limit=100_000)
+    sel_ref, _ = sampler_ref.select_hard_decoys(model_ref, cand_groups, chunk_size=256)
+
+    sampler_oom = OnTheFlyElutionDecoySampler(
+        proteome_parquet=prot_pq,
+        k_uniform=0,
+        k_same_protein=0,
+        k_hard=2,
+        hard_pool_size=16,
+    )
+    model_oom = _FakeOOMModel(oom_limit=32)
+    sel_oom, _ = sampler_oom.select_hard_decoys(model_oom, cand_groups, chunk_size=256)
+
+    assert len(sel_oom) == len(sel_ref) == 8
+    assert [o.peptide for o in sel_oom] == [o.peptide for o in sel_ref]
+    assert any(cs > 32 for cs in model_oom.seen_chunk_sizes)
+    assert model_oom.seen_chunk_sizes[-1] <= 32

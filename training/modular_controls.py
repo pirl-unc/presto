@@ -568,22 +568,38 @@ def learning_rate(base, schedule, steps, max_steps):
     return base * (floor + (1 - floor) * 0.5 * (1 + math.cos(math.pi * progress)))
 
 
+def _canonical_param_name(name: str) -> str:
+    return str(name).replace("._orig_mod.", ".").removeprefix("_orig_mod.")
+
+
 class EMA:
-    """Exponential moving average of trainable parameters; raw weights stay authoritative."""
+    """Exponential moving average of trainable parameters; raw weights stay authoritative.
+
+    Keys are stored in canonical uncompiled form (stripping any ``_orig_mod.`` prefix
+    added by ``torch.compile``) so ``update()`` and ``swap()`` work seamlessly across
+    eager, compiled, and resumed models.
+    """
 
     def __init__(self, model, decay, saved=None):
         self.decay = decay
-        self.names = [name for name, value in model.named_parameters() if value.requires_grad]
-        parameters = dict(model.named_parameters())
+        parameters = {
+            _canonical_param_name(name): value
+            for name, value in model.named_parameters()
+            if value.requires_grad
+        }
+        self.names = list(parameters.keys())
         if saved is None:
             self.updates = 0
             self.shadow = {name: parameters[name].detach().clone() for name in self.names}
         else:
-            if list(saved["shadow"]) != self.names:
+            saved_shadow = {
+                _canonical_param_name(k): v for k, v in (saved.get("shadow") or {}).items()
+            }
+            if list(saved_shadow) != self.names:
                 raise ValueError("resume EMA parameter set changed")
             self.updates = saved["updates"]
             self.shadow = {
-                name: saved["shadow"][name].to(parameters[name].device) for name in self.names
+                name: saved_shadow[name].to(parameters[name].device) for name in self.names
             }
 
     def state(self):
@@ -594,7 +610,7 @@ class EMA:
         self.updates += 1
         # Standard bias-corrected warmup so early averages do not retain the random init.
         decay = min(self.decay, (1 + self.updates) / (10 + self.updates))
-        parameters = dict(model.named_parameters())
+        parameters = {_canonical_param_name(n): p for n, p in model.named_parameters()}
         alpha = 1.0 - float(decay)
         by_key: dict[
             tuple[torch.device, torch.dtype], tuple[list[torch.Tensor], list[torch.Tensor]]
@@ -624,14 +640,14 @@ class _EMAWeights:
 
     @torch.no_grad()
     def __enter__(self):
-        parameters = dict(self.model.named_parameters())
+        parameters = {_canonical_param_name(n): p for n, p in self.model.named_parameters()}
         self.raw = {name: parameters[name].detach().clone() for name in self.ema.names}
         for name in self.ema.names:
             parameters[name].copy_(self.ema.shadow[name])
 
     @torch.no_grad()
     def __exit__(self, *exc):
-        parameters = dict(self.model.named_parameters())
+        parameters = {_canonical_param_name(n): p for n, p in self.model.named_parameters()}
         for name in self.ema.names:
             parameters[name].copy_(self.raw[name])
 
