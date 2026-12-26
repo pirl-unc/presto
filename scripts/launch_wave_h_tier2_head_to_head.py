@@ -333,6 +333,7 @@ def main(argv: list[str] | None = None) -> int:
     env = dict(os.environ)
     env.setdefault("PRESTO_MODAL_GPU", "H100!")
     env.setdefault("PRESTO_GPU", "H100!")
+    env.setdefault("MODAL_IMAGE_BUILDER_VERSION", "2025.06")
 
     commands: dict[str, list[str]] = {}
     for arm in arms:
@@ -363,6 +364,7 @@ def main(argv: list[str] | None = None) -> int:
             "set -euo pipefail",
             f"export PRESTO_MODAL_GPU={shlex.quote(env['PRESTO_MODAL_GPU'])}",
             f"export PRESTO_GPU={shlex.quote(env['PRESTO_GPU'])}",
+            f"export MODAL_IMAGE_BUILDER_VERSION={shlex.quote(env['MODAL_IMAGE_BUILDER_VERSION'])}",
             "",
         ]
         for arm, cmd in commands.items():
