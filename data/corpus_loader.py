@@ -18,6 +18,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 import gzip
+import hashlib
 import inspect
 import json
 import math
@@ -30,6 +31,7 @@ from .arrow_pool import (
     _HITLIST_MS_AXIS_COLUMNS,
     ArrowObservationPool,
     _ColumnarArrowRowStore,
+    canonicalize_hitlist_ms_assay_value,
     normalize_hitlist_endpoint_name,
 )
 from .modular import MHCInput
@@ -346,6 +348,140 @@ def _load_mhc_catalog_table(
     return by_id, tuple(ordered), id_to_slot
 
 
+_DICT_ENCODE_ARROW_COLS: frozenset[str] = frozenset(
+    {
+        "modality",
+        "endpoint",
+        "study_id",
+        "dataset_id",
+        "pmid",
+        "benchmark_partition",
+        "external_overlap_flags",
+        "run_group_id",
+        "split",
+        "proteome_id",
+        "line_key",
+        "parent_line_key",
+        "mhc_class",
+        "mhc_resolution_status",
+        "qualifier",
+        "unit",
+        "value_status",
+        "species_apc",
+        "species_mhc",
+        "species_antigen",
+        "assay_preparation",
+        "assay_mechanism",
+        "assay_detector",
+        "delivery_mode",
+        "unit_review_status",
+        "ms_acquisition_scheme",
+        "ms_analyzer_family",
+        "ms_ion_mobility",
+        "ms_fragmentation_mode",
+        "ms_alkylation_state",
+        "ms_labeling_chemistry",
+        "ms_prep_protocol",
+        "ms_search_mode",
+        "ms_rescoring_method",
+        "ms_id_evidence",
+        "digestion_enzyme",
+        "processing_pathway",
+        "active_machinery",
+        "absent_machinery",
+        "cytokines",
+        "cell_line_name",
+        "perturbation_target",
+        "perturbation_mode",
+        "coreceptor",
+        "receptor_gene",
+        "tcell_assay_family",
+        "in_vivo_exposure",
+        "apc_context",
+        "antigen_origin",
+        "host_mhc_genotype",
+        "source_protein",
+        "gene_id",
+        "gene_name",
+    }
+)
+
+
+_CORE_KEEP_COLS: frozenset[str] = frozenset(
+    {
+        "peptide",
+        "mhc_ids",
+        "value",
+        "endpoint",
+        "split",
+        "qualifier",
+        "unit",
+        "modality",
+        "study_id",
+        "dataset_id",
+    }
+)
+
+
+def _prune_all_empty_columns(tbl: Any) -> Any:
+    """Drop 100%-null or 100%-empty-string non-core columns in C++ (0 data loss)."""
+    import pyarrow as pa
+    import pyarrow.compute as _pc_mod
+
+    pc: Any = _pc_mod
+    n = int(tbl.num_rows)
+    if n == 0:
+        return tbl
+    keep_names: list[str] = []
+    for col_name in tbl.schema.names:
+        if col_name in _CORE_KEEP_COLS:
+            keep_names.append(col_name)
+            continue
+        col = tbl[col_name]
+        if int(col.null_count) >= n:
+            continue
+        if pa.types.is_string(col.type) or pa.types.is_large_string(col.type):
+            max_len = pc.max(pc.utf8_length(col)).as_py()
+            if max_len is None or int(max_len) == 0:
+                continue
+        keep_names.append(col_name)
+    if len(keep_names) == len(tbl.schema.names):
+        return tbl
+    return tbl.select(keep_names)
+
+
+def _compact_arrow_table_lossless(tbl: Any) -> Any:
+    """100% lossless C++ Arrow RAM compaction: drop empty cols + dict-encode low-card strings.
+
+    Preserves every non-null/non-empty field value bit-for-bit (``sub_tbl.to_pylist()``
+    transparently decodes Arrow dictionary columns back to Python ``str``) while cutting
+    78-column Hitlist table memory by ~4-6x across 18.89M rows.
+    """
+    import pyarrow as pa
+    import pyarrow.compute as _pc_mod
+
+    pc: Any = _pc_mod
+    n = int(tbl.num_rows)
+    if n == 0:
+        return tbl
+    out_cols: dict[str, Any] = {}
+    for col_name in tbl.schema.names:
+        col = tbl[col_name]
+        if col_name not in _CORE_KEEP_COLS:
+            if int(col.null_count) >= n:
+                continue
+            if pa.types.is_string(col.type) or pa.types.is_large_string(col.type):
+                max_len = pc.max(pc.utf8_length(col)).as_py()
+                if max_len is None or int(max_len) == 0:
+                    continue
+        if col_name in _DICT_ENCODE_ARROW_COLS and (
+            pa.types.is_string(col.type) or pa.types.is_large_string(col.type)
+        ):
+            col = pc.dictionary_encode(col)
+        out_cols[col_name] = col
+    return pa.table(out_cols)
+
+
 def _build_columnar_arrow_pool(
     table: Any,
     *,
@@ -437,6 +573,31 @@ def _build_columnar_arrow_pool(
                 type=pa.string(),
             )
 
+    if stream_name == "ms1_detectability" and "value_status" in names:
+        vstat_m = pc.utf8_lower(
+            pc.utf8_trim_whitespace(pc.fill_null(tbl["value_status"].cast(pa.string()), ""))
+        )
+        is_neg = pc.is_in(
+            vstat_m,
+            value_set=pa.array(
+                [
+                    "negative",
+                    "absent",
+                    "not_detected",
+                    "zero_reported",
+                    "missing",
+                    "missing_not_detected",
+                    "below_lod",
+                    "below_lloq",
+                ]
+            ),
+        )
+        is_pos = pc.and_(
+            pc.invert(pc.fill_null(is_neg, False)),
+            pc.greater(pc.fill_null(val_col, 0.0), 0.0),
+        )
+        val_col = pc.if_else(is_pos, 1.0, 0.0)
+
     qual_col = _str_col("qualifier", "=")
     if stream_name == "quantitative_ms_abundance":
         lod_m = pc.invert(pc.is_finite(val_col))
@@ -464,21 +625,38 @@ def _build_columnar_arrow_pool(
             )
         qual_col = pc.if_else(pc.fill_null(lod_m, False), "<", qual_col)
 
+    def _dict_enc(arr: Any) -> Any:
+        if n > 0 and (pa.types.is_string(arr.type) or pa.types.is_large_string(arr.type)):
+            return pc.dictionary_encode(arr)
+        return arr
+
     cols_pa: dict[str, Any] = {
-        "split": split_col,
-        "endpoint": ep_col,
-        "source": source_col,
-        "mhc_class": _str_col("mhc_class", "I"),
+        "split": _dict_enc(split_col),
+        "endpoint": _dict_enc(ep_col),
+        "source": _dict_enc(source_col),
+        "mhc_class": _dict_enc(_str_col("mhc_class", "I")),
         "peptide": peps,
         "peptide_len": pep_lens,
         "value": val_col,
-        "qualifier": qual_col,
+        "qualifier": _dict_enc(qual_col),
         "n_alleles": n_al_col,
     }
     if "study_id" in names:
-        cols_pa["study_id"] = _str_col("study_id", "")
+        cols_pa["study_id"] = _dict_enc(_str_col("study_id", ""))
+    if "run_group_id" in names:
+        rg_c = _str_col("run_group_id", "")
+        cols_pa["run_group_id"] = _dict_enc(
+            pc.if_else(pc.greater(pc.utf8_length(rg_c), 0), rg_c, source_col)
+        )
+    if "tcell_assay_family" in names:
+        cols_pa["tcell_assay_family"] = _dict_enc(_str_col("tcell_assay_family", ""))
+    if "mhc_ids" in names and n > 0 and bool(pc.all(pc.greater(n_al_col, 0)).as_py()):
+        cols_pa["first_mhc_id"] = pc.fill_null(
+            pc.list_element(tbl["mhc_ids"], 0).cast(pa.int32()), -1
+        )
 
-    store = _ColumnarArrowRowStore(tbl, mhc_id_to_slot=mhc_id_to_slot)
+    compact_tbl = _compact_arrow_table_lossless(tbl)
+    store = _ColumnarArrowRowStore(compact_tbl, mhc_id_to_slot=mhc_id_to_slot)
     return ArrowObservationPool(
         row_store=store,
         indices=np.arange(n, dtype=np.int32),
@@ -688,11 +866,89 @@ def load_protected_embargo_sidecar(path: str | Path) -> Any:
     )
 
 
+_PREVENT_VAL_LEAK_RT_VAL_STUDIES: tuple[str, ...] = ("sarkizova_2020_monoallelic_hla1",)
+_PREVENT_VAL_LEAK_IM_VAL_STUDIES: tuple[str, ...] = ("hofer_2023_tofims_pasef",)
+_IL_HASH_90_10_MODALITIES: frozenset[str] = frozenset(
+    {
+        "antigen_processing",
+        "yeast_display_binding",
+        "nk_receptor_binding",
+        "quantitative_ms_abundance",
+    }
+)
+
+
+def _il_peptide_is_val_mask(pep_norm: Any, *, salt: str, val_mod: int = 10) -> Any:
+    """Deterministic I/L-collapsed peptide validation mask via C++ dictionary encoding."""
+    import pyarrow as pa
+    import pyarrow.compute as _pc_mod
+
+    pc: Any = _pc_mod
+    dict_arr = pc.dictionary_encode(pep_norm).combine_chunks()
+    uniq = dict_arr.dictionary.to_pylist()
+    flags = [
+        (
+            int.from_bytes(
+                hashlib.blake2b(
+                    f"{salt}:{str(p or '').upper().replace('I', 'L')}".encode("utf-8"),
+                    digest_size=8,
+                ).digest(),
+                "big",
+            )
+            % int(val_mod)
+            == 0
+        )
+        for p in uniq
+    ]
+    return pc.take(pa.array(flags, type=pa.bool_()), dict_arr.indices)
+
+
+def _holdout_species_keep_mask(
+    tbl: Any,
+    *,
+    excluded_mhc_ids: set[int],
+    exclude_prefixes: tuple[str, ...],
+) -> Any:
+    """Vectorized C++ mask excluding rows touching holdout cross-species MHC alleles."""
+    import pyarrow as pa
+    import pyarrow.compute as _pc_mod
+
+    pc: Any = _pc_mod
+    n = int(tbl.num_rows)
+    keep = pa.array([True] * n, type=pa.bool_())
+    if not exclude_prefixes or n == 0:
+        return keep
+    names = set(tbl.schema.names)
+    if "species_mhc" in names:
+        sp_low = pc.utf8_lower(
+            pc.utf8_trim_whitespace(pc.fill_null(tbl["species_mhc"].cast(pa.string()), ""))
+        )
+        for pref in exclude_prefixes:
+            keep = pc.and_(keep, pc.invert(pc.starts_with(sp_low, pref)))
+    if "mhc_ids" in names and excluded_mhc_ids:
+        mids_arr = tbl["mhc_ids"].combine_chunks()
+        flat_vals = mids_arr.values
+        if len(flat_vals) > 0:
+            excl_pa = pa.array(sorted(int(x) for x in excluded_mhc_ids), type=pa.int32())
+            is_excl_flat = pc.fill_null(
+                pc.is_in(flat_vals.cast(pa.int32()), value_set=excl_pa), False
+            ).to_numpy(zero_copy_only=False)
+            if bool(is_excl_flat.any()):
+                offsets = mids_arr.offsets.to_numpy(zero_copy_only=False)
+                csum = np.empty(len(is_excl_flat) + 1, dtype=np.int32)
+                csum[0] = 0
+                np.cumsum(is_excl_flat, out=csum[1:])
+                row_has_excl = (csum[offsets[1:]] - csum[offsets[:-1]]) > 0
+                keep = pc.and_(keep, pa.array(~row_has_excl, type=pa.bool_()))
+    return keep
+
+
 def extract_dia_vs_dda_pairs_from_contrasts(
     contrasts_table: Any | None,
     *,
     split: str = "train",
     protected: Any | None = None,
+    split_policy: str = "hitlist_native",
 ) -> list[tuple[str, float]]:
     """Extract median-aggregated ``(peptide, delta_centered)`` DIA-vs-DDA pairs cleanly."""
     if contrasts_table is None or int(contrasts_table.num_rows) == 0:
@@ -710,12 +966,9 @@ def extract_dia_vs_dda_pairs_from_contrasts(
         )
     )
     mask = pc.equal(ct, "dia_vs_dda")
-    if "split" in names:
-        target_splits = (
-            {"val", "validation"}
-            if str(split).strip().lower() in ("val", "validation")
-            else {str(split).strip().lower()}
-        )
+    is_val_req = str(split).strip().lower() in ("val", "validation")
+    if split_policy == "hitlist_native" and "split" in names:
+        target_splits = {"val", "validation"} if is_val_req else {str(split).strip().lower()}
         sp = pc.utf8_lower(
             pc.utf8_trim_whitespace(
                 pc.fill_null(contrasts_table["split"].cast(pa.string()), "train")
@@ -728,12 +981,21 @@ def extract_dia_vs_dda_pairs_from_contrasts(
     peps = pc.utf8_upper(
         pc.utf8_trim_whitespace(pc.fill_null(sub["peptide"].cast(pa.string()), ""))
     )
-    if protected is not None and str(split).strip().lower() == "train":
-        keep = _filter_table_by_protected(sub, peps, protected)
-        sub = sub.filter(pc.fill_null(keep, False)).combine_chunks()
-        peps = pc.utf8_upper(
-            pc.utf8_trim_whitespace(pc.fill_null(sub["peptide"].cast(pa.string()), ""))
-        )
+    keep = pc.and_(
+        pc.greater_equal(pc.utf8_length(peps), 5),
+        pc.match_substring_regex(peps, "^[ACDEFGHIKLMNPQRSTVWY]+$"),
+    )
+    if split_policy == "presto_canonical_embargo":
+        is_val_m = _il_peptide_is_val_mask(peps, salt="w11_diadda")
+        keep = pc.and_(keep, is_val_m if is_val_req else pc.invert(is_val_m))
+    if protected is not None and not is_val_req:
+        keep = pc.and_(keep, _filter_table_by_protected(sub, peps, protected))
+    sub = sub.filter(pc.fill_null(keep, False)).combine_chunks()
+    if int(sub.num_rows) == 0:
+        return []
+    peps = pc.utf8_upper(
+        pc.utf8_trim_whitespace(pc.fill_null(sub["peptide"].cast(pa.string()), ""))
+    )
     by_pep: dict[str, list[float]] = {}
     has_du = "delta_unit" in sub.schema.names
     du_list = sub["delta_unit"].to_pylist() if has_du else ["log10"] * int(sub.num_rows)
@@ -763,6 +1025,8 @@ def build_apc_contrast_pool_from_contrasts(
     split: str = "train",
     protected: Any | None = None,
     max_rows: int | None = None,
+    split_policy: str = "hitlist_native",
+    exclude_mhc_species: Iterable[str] = (),
 ) -> ArrowObservationPool | None:
     """Convert Hitlist ``contrasts.parquet`` perturbation pairs into ``QUANT_CONTRAST_KEY`` rows."""
     if contrasts_table is None or int(contrasts_table.num_rows) == 0:
@@ -791,19 +1055,26 @@ def build_apc_contrast_pool_from_contrasts(
         )
     )
     mask = pc.is_in(ct, value_set=pa.array(list(target_types)))
-    if "split" in names:
-        target_splits = (
-            {"val", "validation"}
-            if str(split).strip().lower() in ("val", "validation")
-            else {str(split).strip().lower()}
-        )
+    is_val_req = str(split).strip().lower() in ("val", "validation")
+    if split_policy == "hitlist_native" and "split" in names:
+        target_splits = {"val", "validation"} if is_val_req else {str(split).strip().lower()}
         sp = pc.utf8_lower(
             pc.utf8_trim_whitespace(
                 pc.fill_null(contrasts_table["split"].cast(pa.string()), "train")
             )
         )
         mask = pc.and_(mask, pc.is_in(sp, value_set=pa.array(sorted(target_splits))))
-    mask = pc.and_(mask, pc.is_valid(contrasts_table["delta_value"]))
+    mask = pc.and_(mask, pc.is_finite(contrasts_table["delta_value"].cast(pa.float64())))
+    if "delta_unit" in names:
+        du_col = pc.utf8_lower(
+            pc.utf8_trim_whitespace(
+                pc.fill_null(contrasts_table["delta_unit"].cast(pa.string()), "")
+            )
+        )
+        mask = pc.and_(
+            mask,
+            pc.invert(pc.is_in(du_col, value_set=pa.array(["enrichment_delta", "presence_delta"]))),
+        )
     sub = contrasts_table.filter(pc.fill_null(mask, False)).combine_chunks()
     if int(sub.num_rows) == 0:
         return None
@@ -811,8 +1082,26 @@ def build_apc_contrast_pool_from_contrasts(
     peps = pc.utf8_upper(
         pc.utf8_trim_whitespace(pc.fill_null(sub["peptide"].cast(pa.string()), ""))
     )
-    keep = pc.greater_equal(pc.utf8_length(peps), 5)
-    if protected is not None and str(split).strip().lower() == "train":
+    keep = pc.and_(
+        pc.greater_equal(pc.utf8_length(peps), 5),
+        pc.match_substring_regex(peps, "^[ACDEFGHIKLMNPQRSTVWY]+$"),
+    )
+    excl_pref = tuple(str(s).strip().lower() for s in exclude_mhc_species if str(s).strip())
+    if excl_pref and not is_val_req:
+        excl_ids = {
+            mid
+            for mid, m_obj in mhc_by_id.items()
+            if any(
+                str(m_obj.species1 or "").strip().lower().startswith(p)
+                or str(m_obj.species2 or "").strip().lower().startswith(p)
+                for p in excl_pref
+            )
+        }
+        keep = pc.and_(
+            keep,
+            _holdout_species_keep_mask(sub, excluded_mhc_ids=excl_ids, exclude_prefixes=excl_pref),
+        )
+    if protected is not None and not is_val_req:
         keep = pc.and_(keep, _filter_table_by_protected(sub, peps, protected))
     sub = sub.filter(pc.fill_null(keep, False)).combine_chunks()
     if int(sub.num_rows) == 0:
@@ -837,6 +1126,7 @@ def build_apc_contrast_pool_from_contrasts(
     out_vals: list[float] = []
     out_quals: list[str] = []
     out_nals: list[int] = []
+    out_perts: list[str] = []
 
     def _infer_pert_mode(ctype_s: str, cond_a_s: str, pert_s: str) -> str:
         c_low = f"{cond_a_s} {pert_s}".lower()
@@ -893,9 +1183,9 @@ def build_apc_contrast_pool_from_contrasts(
             ms_map: dict[str, str] = {}
             for col_k, axis_k in _HITLIST_MS_AXIS_COLUMNS:
                 if col_k in sub_names:
-                    mv = str(row.get(col_k) or "").strip()
-                    if mv and mv != "unknown":
-                        ms_map[axis_k] = mv
+                    mv_c = canonicalize_hitlist_ms_assay_value(axis_k, row.get(col_k))
+                    if mv_c:
+                        ms_map[axis_k] = mv_c
 
             ctx_d: dict[str, Any] = {}
             if intervs:
@@ -955,6 +1245,7 @@ def build_apc_contrast_pool_from_contrasts(
             out_vals.append(1.0)
             out_quals.append("=")
             out_nals.append(len(slot_ids))
+            out_perts.append(pert_t or cond_a or "default")
 
     if not rows_json:
         return None
@@ -973,6 +1264,7 @@ def build_apc_contrast_pool_from_contrasts(
             "value": pa.array(out_vals, type=pa.float64()),
             "qualifier": pa.array(out_quals, type=pa.string()),
             "n_alleles": pa.array(out_nals, type=pa.int32()),
+            "perturbation_target": pa.array(out_perts, type=pa.string()),
         },
         mhc_catalog_objs=mhc_tuple,
         mhc_catalog_dicts=None,
@@ -1021,13 +1313,18 @@ def load_hitlist_unified_export(
     allow_test_split: bool = False,
     protected: Any | None = None,
     stream_postprocess: Mapping[str, Callable[[Any], Any]] | None = None,
+    split_policy: str = "hitlist_native",
+    exclude_mhc_species: Iterable[str] = (),
+    skip_modalities: Iterable[str] = (),
+    load_contrasts: bool = True,
 ) -> HitlistUnifiedExport:
     """Read Hitlist's canonical 4-table lossless export (``hitlist#1723``-``#1725``).
 
     Vectorized C++ PyArrow path (ZERO ``row_json``, ZERO ``json.dumps``/``json.loads``):
       - Enforces ``test_accessed=False`` hygiene and 100% row conservation vs ``manifest.json``.
       - Resolves ``mhc_ids`` directly against ``mhc_catalog.parquet`` with zero ``mhcseqs`` calls.
-      - Runs vectorized C++ filters on ``split``, ``peptide_len``, and optional ``protected``
+      - Runs vectorized C++ filters on ``split`` (or ``presto_canonical_embargo``), canonical
+        20-AA peptides, wet-lab ``value_status``, holdout species, and optional ``protected``
         embargo (via ``pc.dictionary_encode`` unique-peptide evaluation).
       - Keeps each stream in a native columnar ``_ColumnarArrowRowStore``-backed pool.
     """
@@ -1038,8 +1335,18 @@ def load_hitlist_unified_export(
 
     pc: Any = _pc_mod
     d = Path(export_dir)
-    if str(split).strip().lower() == "test" and not allow_test_split:
+    sp_req = str(split).strip().lower()
+    if sp_req == "test" and not allow_test_split:
         raise PermissionError("Refusing to load sealed TEST split (test_accessed=False policy).")
+    if split_policy not in ("hitlist_native", "presto_canonical_embargo"):
+        raise ValueError(
+            f"Unsupported split_policy={split_policy!r}; expected 'hitlist_native' or "
+            "'presto_canonical_embargo'"
+        )
+    if split_policy == "presto_canonical_embargo" and sp_req == "train" and protected is None:
+        raise ValueError(
+            "split_policy='presto_canonical_embargo' requires a ClassSeparatedProtectedIndex"
+        )
     manifest_path = d / "manifest.json"
     if not manifest_path.is_file():
         raise FileNotFoundError(f"Missing manifest.json in Hitlist unified export: {d}")
@@ -1054,6 +1361,30 @@ def load_hitlist_unified_export(
     mhc_by_id, mhc_tuple, id_to_slot = _load_mhc_catalog_table(
         d / "mhc_catalog.parquet", enrich_mhc_fn=enrich_mhc_fn
     )
+    raw_excl_species = tuple(str(s).strip().lower() for s in exclude_mhc_species if str(s).strip())
+    eff_excl_species = (
+        raw_excl_species
+        if raw_excl_species
+        else (
+            ("gallus", "canis")
+            if (split_policy == "presto_canonical_embargo" and sp_req == "train")
+            else ()
+        )
+    )
+    excluded_mhc_ids: set[int] = (
+        {
+            mid
+            for mid, m_obj in mhc_by_id.items()
+            if any(
+                str(m_obj.species1 or "").strip().lower().startswith(p)
+                or str(m_obj.species2 or "").strip().lower().startswith(p)
+                for p in eff_excl_species
+            )
+        }
+        if eff_excl_species
+        else set()
+    )
+    skip_mod_set = {str(m).strip().lower() for m in skip_modalities if str(m).strip()}
 
     obs_dir = d / "observations"
     obs_file = d / "observations.parquet"
@@ -1066,9 +1397,8 @@ def load_hitlist_unified_export(
             f"Missing observations/<modality>.parquet or observations.parquet in {d}"
         )
 
-    target_splits = (
-        {"val", "validation"} if str(split).strip().lower() in ("val", "validation") else {split}
-    )
+    is_val_req = sp_req in ("val", "validation")
+    target_splits = {"val", "validation"} if is_val_req else {sp_req}
 
     # Verify 100% row conservation via Parquet metadata (zero Python row scan!)
     total_seen_rows = 0
@@ -1092,21 +1422,48 @@ def load_hitlist_unified_export(
             f"{int(expected_total):,} total rows, observed {total_seen_rows:,}."
         )
 
-    # Stream one modality source at a time to keep peak RAM low even at 22M+ rows!
+    # Stream one modality source at a time to keep peak RAM low even at 25M+ rows!
     stream_tables: dict[str, list[Any]] = {}
     n_kept_total = 0
 
     for src_path in obs_sources:
+        stem_mod = src_path.stem.strip().lower() if src_path.is_file() else ""
+        if stem_mod and stem_mod in skip_mod_set:
+            continue
+        if (
+            split_policy == "presto_canonical_embargo"
+            and is_val_req
+            and stem_mod
+            in (
+                "class1_elution_ms",
+                "class2_elution_ms",
+                "untyped_elution_ms",
+                "binding_and_stability",
+                "tcell_and_tcr",
+                "bulk_proteomics",
+            )
+        ):
+            # Canonical Presto validation panels evaluate these streams directly
+            continue
+
         src_ds = ds.dataset(src_path, format="parquet", partitioning="hive")
         schema_names = set(src_ds.schema.names)
-        if "split" in schema_names:
+        if split_policy == "hitlist_native" and "split" in schema_names:
             split_filter = ds.field("split").isin(sorted(target_splits))
-            tbl = src_ds.to_table(filter=split_filter).combine_chunks()
+            tbl = src_ds.to_table(filter=split_filter)
+        elif split_policy == "presto_canonical_embargo":
+            if stem_mod == "ms_retention_time" and "dataset_id" in schema_names:
+                val_ds_f = ds.field("dataset_id").isin(list(_PREVENT_VAL_LEAK_RT_VAL_STUDIES))
+                tbl = src_ds.to_table(filter=val_ds_f if is_val_req else ~val_ds_f)
+            elif stem_mod == "ms_ion_mobility" and "dataset_id" in schema_names:
+                val_ds_f = ds.field("dataset_id").isin(list(_PREVENT_VAL_LEAK_IM_VAL_STUDIES))
+                tbl = src_ds.to_table(filter=val_ds_f if is_val_req else ~val_ds_f)
+            else:
+                tbl = src_ds.to_table()
         else:
-            tbl = src_ds.to_table().combine_chunks() if "train" in target_splits else pa.table({})
+            tbl = src_ds.to_table() if "train" in target_splits else pa.table({})
 
-        # Vectorized peptide length + optional class-separated embargo filter in C++
-        stem_mod = src_path.stem.strip().lower() if src_path.is_file() else ""
+        # Vectorized C++ hygiene, canonical 20-AA, wet-lab QC, holdout species, & embargo filters
         default_cls = (
             "I"
             if stem_mod == "class1_elution_ms"
@@ -1116,7 +1473,79 @@ def load_hitlist_unified_export(
             pep_norm = pc.utf8_upper(
                 pc.utf8_trim_whitespace(pc.fill_null(tbl["peptide"].cast(pa.string()), ""))
             )
-            keep_mask = pc.greater_equal(pc.utf8_length(pep_norm), int(min_peptide_len))
+            keep_mask = pc.and_(
+                pc.greater_equal(pc.utf8_length(pep_norm), int(min_peptide_len)),
+                pc.match_substring_regex(pep_norm, "^[ACDEFGHIKLMNPQRSTVWY]+$"),
+            )
+            # Pure wet-lab QC: exclude predicted/failed/unsearched rows
+            if "value_status" in schema_names:
+                vstat_c = pc.utf8_lower(
+                    pc.utf8_trim_whitespace(pc.fill_null(tbl["value_status"].cast(pa.string()), ""))
+                )
+                keep_mask = pc.and_(
+                    keep_mask,
+                    pc.invert(
+                        pc.is_in(
+                            vstat_c,
+                            value_set=pa.array(
+                                ["predicted_not_measured", "failed_qc", "unsearched"]
+                            ),
+                        )
+                    ),
+                )
+            # Exclude PMID 22394599 (inverted t1/2_on, #1718) from binding_and_stability
+            if stem_mod == "binding_and_stability" and "pmid" in schema_names:
+                pm_s = pc.fill_null(tbl["pmid"].cast(pa.string()), "")
+                keep_mask = pc.and_(keep_mask, pc.not_equal(pm_s, "22394599"))
+            # Exclude relative ratios from absolute quantitative MS intensity
+            if stem_mod == "quantitative_ms_abundance" and "endpoint" in schema_names:
+                ep_l = pc.utf8_lower(
+                    pc.utf8_trim_whitespace(pc.fill_null(tbl["endpoint"].cast(pa.string()), ""))
+                )
+                keep_mask = pc.and_(keep_mask, pc.not_equal(ep_l, "ratio_or_fold_change"))
+            # Exclude stray nM IC50 & missing rows from yeast_display_binding
+            if stem_mod == "yeast_display_binding":
+                if "endpoint" in schema_names:
+                    ep_l = pc.utf8_lower(
+                        pc.utf8_trim_whitespace(pc.fill_null(tbl["endpoint"].cast(pa.string()), ""))
+                    )
+                    keep_mask = pc.and_(keep_mask, pc.not_equal(ep_l, "mhc_binding_ic50"))
+                if "value_status" in schema_names:
+                    vstat_y = pc.utf8_lower(
+                        pc.utf8_trim_whitespace(
+                            pc.fill_null(tbl["value_status"].cast(pa.string()), "")
+                        )
+                    )
+                    keep_mask = pc.and_(keep_mask, pc.not_equal(vstat_y, "missing"))
+            # Exclude unsupported non-cleavage/non-elution rows from antigen_processing
+            if stem_mod == "antigen_processing" and "endpoint" in schema_names:
+                ep_l = pc.utf8_lower(
+                    pc.utf8_trim_whitespace(pc.fill_null(tbl["endpoint"].cast(pa.string()), ""))
+                )
+                keep_mask = pc.and_(
+                    keep_mask,
+                    pc.invert(
+                        pc.is_in(
+                            ep_l,
+                            value_set=pa.array(
+                                [
+                                    "tapasin_dependence_score",
+                                    "mhc_surface_stabilization",
+                                    "other",
+                                ]
+                            ),
+                        )
+                    ),
+                )
+            # Require resolved MHC grooves on pMHC/cellular/T-cell/qMS streams
+            if "mhc_ids" in schema_names and stem_mod in (
+                "binding_and_stability",
+                "tcell_and_tcr",
+                "quantitative_ms_abundance",
+                "yeast_display_binding",
+                "nk_receptor_binding",
+            ):
+                keep_mask = pc.and_(keep_mask, pc.greater(pc.list_value_length(tbl["mhc_ids"]), 0))
             if "value" in schema_names and stem_mod in (
                 "binding_and_stability",
                 "tcell_and_tcr",
@@ -1126,14 +1555,28 @@ def load_hitlist_unified_export(
                 "ms_ion_mobility",
             ):
                 keep_mask = pc.and_(keep_mask, pc.is_finite(tbl["value"].cast(pa.float64())))
-            if protected is not None and str(split).strip().lower() == "train":
+            if split_policy == "presto_canonical_embargo" and stem_mod in _IL_HASH_90_10_MODALITIES:
+                is_val_m = _il_peptide_is_val_mask(pep_norm, salt=f"hl_{stem_mod}")
+                keep_mask = pc.and_(keep_mask, is_val_m if is_val_req else pc.invert(is_val_m))
+            if eff_excl_species and not is_val_req:
+                keep_mask = pc.and_(
+                    keep_mask,
+                    _holdout_species_keep_mask(
+                        tbl,
+                        excluded_mhc_ids=excluded_mhc_ids,
+                        exclude_prefixes=eff_excl_species,
+                    ),
+                )
+            if protected is not None and not is_val_req:
                 keep_mask = pc.and_(
                     keep_mask,
                     _filter_table_by_protected(
                         tbl, pep_norm, protected, default_mhc_class=default_cls
                     ),
                 )
-            tbl = tbl.filter(pc.fill_null(keep_mask, False)).combine_chunks()
+            tbl = _prune_all_empty_columns(tbl)
+            schema_names = set(tbl.schema.names)
+            tbl = tbl.filter(pc.fill_null(keep_mask, False))
 
         n_kept = int(tbl.num_rows)
         if n_kept == 0:
@@ -1154,13 +1597,39 @@ def load_hitlist_unified_export(
                         f"{missing_mids[:5]}"
                     )
 
+        # Route any allele-less rows inside class1/2_elution_ms cleanly into untyped_elution_ms!
+        if (
+            len(obs_sources) > 1
+            and stem_mod in ("class1_elution_ms", "class2_elution_ms")
+            and "mhc_ids" in schema_names
+        ):
+            has_m = pc.greater(pc.list_value_length(tbl["mhc_ids"]), 0)
+            if bool(pc.all(has_m).as_py()):
+                stream_tables.setdefault(HITLIST_MODALITY_TO_STREAM[stem_mod], []).append(
+                    _compact_arrow_table_lossless(tbl)
+                )
+            else:
+                typed_tbl = tbl.filter(has_m)
+                untyped_tbl = tbl.filter(pc.invert(has_m))
+                if typed_tbl.num_rows > 0:
+                    stream_tables.setdefault(HITLIST_MODALITY_TO_STREAM[stem_mod], []).append(
+                        _compact_arrow_table_lossless(typed_tbl)
+                    )
+                if untyped_tbl.num_rows > 0:
+                    stream_tables.setdefault("untyped_elution_ms", []).append(
+                        _compact_arrow_table_lossless(untyped_tbl)
+                    )
+            continue
+
         # Fast path: single-stream modality Parquet file -> ZERO Python row scan!
         if (
             len(obs_sources) > 1
             and stem_mod in HITLIST_MODALITY_TO_STREAM
             and stem_mod not in ("binding_and_stability", "tcell_and_tcr", "antigen_processing")
         ):
-            stream_tables.setdefault(HITLIST_MODALITY_TO_STREAM[stem_mod], []).append(tbl)
+            stream_tables.setdefault(HITLIST_MODALITY_TO_STREAM[stem_mod], []).append(
+                _compact_arrow_table_lossless(tbl)
+            )
             continue
 
         mods = tbl["modality"].to_pylist() if "modality" in schema_names else [""] * n_kept
@@ -1183,7 +1652,7 @@ def load_hitlist_unified_export(
                 if mids_i
                 else (str(raw_cls[i] or "U").upper())
             )
-            has_tcr = _is_canonical_aa_seq(tcr_a_col[i], min_len=6) or _is_canonical_aa_seq(
+            has_tcr = _is_canonical_aa_seq(tcr_a_col[i], min_len=6) and _is_canonical_aa_seq(
                 tcr_b_col[i], min_len=6
             )
             sname = _infer_stream_name(
@@ -1195,13 +1664,36 @@ def load_hitlist_unified_export(
             )
             by_stream.setdefault(sname, []).append(i)
         for sname, idxs in by_stream.items():
-            sub_tbl = tbl.take(pa.array(idxs, type=pa.int32())).combine_chunks()
-            stream_tables.setdefault(sname, []).append(sub_tbl)
+            sub_tbl = tbl.take(pa.array(idxs, type=pa.int32()))
+            stream_tables.setdefault(sname, []).append(_compact_arrow_table_lossless(sub_tbl))
 
     pools: dict[str, ArrowObservationPool] = {}
     pp_map = dict(stream_postprocess or {})
     for sname, tbl_list in stream_tables.items():
-        merged = tbl_list[0] if len(tbl_list) == 1 else pa.concat_tables(tbl_list).combine_chunks()
+        if len(tbl_list) == 1:
+            merged = tbl_list[0]
+        else:
+            # Align any dictionary-vs-string columns across shards before concatenating
+            dict_cols: set[str] = set()
+            for t_i in tbl_list:
+                for fld in t_i.schema:
+                    if pa.types.is_dictionary(fld.type):
+                        dict_cols.add(fld.name)
+            aligned: list[Any] = []
+            for t_i in tbl_list:
+                if not dict_cols:
+                    aligned.append(t_i)
+                    continue
+                cols_a: dict[str, Any] = {}
+                for cname in t_i.schema.names:
+                    col = t_i[cname]
+                    if cname in dict_cols and (
+                        pa.types.is_string(col.type) or pa.types.is_large_string(col.type)
+                    ):
+                        col = pc.dictionary_encode(col)
+                    cols_a[cname] = col
+                aligned.append(pa.table(cols_a))
+            merged = pa.concat_tables(aligned, promote_options="default")
         pools[sname] = _build_columnar_arrow_pool(
             merged,
             mhc_objs=mhc_tuple,
@@ -1213,14 +1705,12 @@ def load_hitlist_unified_export(
 
     contrasts_table: Any | None = None
     contrasts_path = d / "contrasts.parquet"
-    if contrasts_path.is_file():
+    if load_contrasts and contrasts_path.is_file():
         c_ds = ds.dataset(contrasts_path, format="parquet")
-        if "split" in c_ds.schema.names:
-            c_tbl = c_ds.to_table(
-                filter=ds.field("split").isin(sorted(target_splits))
-            ).combine_chunks()
+        if split_policy == "hitlist_native" and "split" in c_ds.schema.names:
+            c_tbl = c_ds.to_table(filter=ds.field("split").isin(sorted(target_splits)))
         else:
-            c_tbl = c_ds.to_table().combine_chunks()
+            c_tbl = c_ds.to_table()
         contrasts_table = c_tbl
 
     proteomes_path = d / "proteomes.parquet"

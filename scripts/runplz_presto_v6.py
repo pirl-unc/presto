@@ -1515,11 +1515,11 @@ def compute_aux_batch_scale(batch_size: int, scale_aux_with_batch_size: bool) ->
     image=image,
     gpu=REQUESTED_GPU,
     min_cpu=8,
-    min_memory=24,
+    min_memory=48 if _MIN_VRAM_GB >= 75 else 24,
     timeout=86400,
     env=_BASE_ENV,
     volumes=_VOLUMES,
-    preconditions={"gpu_count": 1, "gpu_memory_gb": _MIN_VRAM_GB, "disk_free_gb": 25},
+    preconditions={"gpu_count": 1, "gpu_memory_gb": _MIN_VRAM_GB, "disk_free_gb": 30},
 )
 def run_presto_v6(
     run_name: str = "V6_unified_6mod",
@@ -2439,15 +2439,6 @@ def run_presto_v6(
     _stab_eps = frozenset(("half_life", "koff", "kon", "tm", "td50"))
     xsp_val_rows = read_observations_parquet(paths["xsp_val"])
 
-    def _hydrate_nk_coreceptor(obs: Observation) -> Observation:
-        if obs.endpoint.startswith("pmhc_quantity:nk_") and (
-            not obs.context.coreceptor or obs.context.coreceptor == "unknown"
-        ):
-            rec_alias = obs.endpoint.split("pmhc_quantity:nk_", 1)[1].strip()
-            if rec_alias:
-                return replace(obs, context=replace(obs.context, coreceptor=rec_alias))
-        return obs
-
     hl_train: Any | None = None
     hl_val: Any | None = None
     hl_protected: Any | None = None
@@ -2501,8 +2492,11 @@ def run_presto_v6(
             "class1_tcell_response": _curate_tc_fn,
             "class2_tcell_response": _curate_tc_fn,
             "paired_tcr_recognition": _curate_tc_fn,
-            "nk_receptor_binding": _hydrate_nk_coreceptor,
         }
+        use_supp_bind_ii = "supp_bind2" in paths
+        hl_skip_mods: list[str] = []
+        if "supp_bulk" in paths:
+            hl_skip_mods.append("bulk_proteomics")
         hl_train = load_hitlist_unified_export(
             hl_staged_dir,
             split="train",
@@ -2510,6 +2504,9 @@ def run_presto_v6(
             enrich_mhc_fn=_enrich_mhc_4d,
             protected=hl_protected,
             stream_postprocess=hl_pp,
+            split_policy="presto_canonical_embargo",
+            exclude_mhc_species=("Gallus", "Canis"),
+            skip_modalities=hl_skip_mods,
         )
         hl_val = load_hitlist_unified_export(
             hl_staged_dir,
@@ -2517,6 +2514,9 @@ def run_presto_v6(
             min_peptide_len=5,
             enrich_mhc_fn=_enrich_mhc_4d,
             stream_postprocess=hl_pp,
+            split_policy="presto_canonical_embargo",
+            skip_modalities=hl_skip_mods,
+            load_contrasts=False,
         )
         for s_k, s_pool in hl_train.streams.items():
             pool_stats[s_k] = dict(s_pool.stats)
@@ -2526,41 +2526,65 @@ def run_presto_v6(
         elut_untyped = (
             hl_train.streams.get("untyped_elution_ms") if bool(use_untyped_elution_ms) else None
         )
+        # Class I affinity: Hitlist 2.211+ has ~215k quant + ~46k qual (strictly larger than v14!)
         bind_i = hl_train.streams.get("class1_quantitative_affinity") or empty_arrow_pool(
             "class1_quantitative_affinity"
         )
-        bind_ii = hl_train.streams.get("class2_quantitative_affinity") or empty_arrow_pool(
-            "class2_quantitative_affinity"
-        )
         aff_quant_i = bind_i.view(list(range(len(bind_i))))
-        aff_quant_ii = bind_ii.view(list(range(len(bind_ii))))
-
         hl_qual_i = hl_train.streams.get("class1_qualitative_binding")
-        hl_qual_ii = hl_train.streams.get("class2_qualitative_binding")
+        aff_qual_i = (
+            hl_qual_i.view(list(range(len(hl_qual_i))))
+            if (hl_qual_i is not None and len(hl_qual_i) > 0)
+            else empty_arrow_pool("class1_qualitative_binding").view([])
+        )
         if hl_qual_i is not None and len(hl_qual_i) > 0:
-            aff_qual_i = hl_qual_i.view(list(range(len(hl_qual_i))))
-        elif "supp_bind1" in paths:
-            supp_bind_i = _load_pool("supp_bind1", paths["supp_bind1"])
-            sb1_eps = supp_bind_i.column_pylist("endpoint")
-            aff_qual_i = supp_bind_i.view(
-                [i for i, ep in enumerate(sb1_eps) if ep == "qualitative_binding"]
+            supp_bind_i = hl_qual_i
+        # Class II affinity: prefer v14b supp_bind2 when available (+48k NetMHCIIpan-4.3 BA!)
+        if use_supp_bind_ii:
+            bind_ii = _load_pool("bind_ii", paths["supp_bind2"], max_rows=cap_limits["bind_ii"])
+            b2_eps = bind_ii.column_pylist("endpoint")
+            aff_quant_ii = bind_ii.view([i for i, ep in enumerate(b2_eps) if ep in _aff_q_eps])
+            aff_qual_ii = bind_ii.view(
+                [i for i, ep in enumerate(b2_eps) if ep == "qualitative_binding"]
+            )
+            stab_ii_extra = list(
+                bind_ii.view([i for i, ep in enumerate(b2_eps) if ep in _stab_eps])
             )
         else:
-            aff_qual_i = empty_arrow_pool("class1_qualitative_binding").view([])
-
-        if hl_qual_ii is not None and len(hl_qual_ii) > 0:
-            aff_qual_ii = hl_qual_ii.view(list(range(len(hl_qual_ii))))
-        elif "supp_bind2" in paths:
-            supp_bind_ii = _load_pool("supp_bind2", paths["supp_bind2"])
-            sb2_eps = supp_bind_ii.column_pylist("endpoint")
-            aff_qual_ii = supp_bind_ii.view(
-                [i for i, ep in enumerate(sb2_eps) if ep == "qualitative_binding"]
+            bind_ii = hl_train.streams.get("class2_quantitative_affinity") or empty_arrow_pool(
+                "class2_quantitative_affinity"
             )
-        else:
-            aff_qual_ii = empty_arrow_pool("class2_qualitative_binding").view([])
-
+            aff_quant_ii = bind_ii.view(list(range(len(bind_ii))))
+            hl_qual_ii = hl_train.streams.get("class2_qualitative_binding")
+            aff_qual_ii = (
+                hl_qual_ii.view(list(range(len(hl_qual_ii))))
+                if (hl_qual_ii is not None and len(hl_qual_ii) > 0)
+                else empty_arrow_pool("class2_qualitative_binding").view([])
+            )
+            if hl_qual_ii is not None and len(hl_qual_ii) > 0:
+                supp_bind_ii = hl_qual_ii
+            stab_ii_extra = []
+        # Stability: merge Hitlist 2.211 stability + v14b Jappe Tm & NetMHCstabpan <6 min rows
+        # Also upgrade Class I qualitative binding when supp_bind1 has strictly more curated rows.
         stab_pool_raw = hl_train.streams.get("peptide_mhc_stability")
         stab_all = list(stab_pool_raw) if stab_pool_raw is not None else []
+        if "supp_bind1" in paths:
+            sb1 = _load_pool("supp_bind1", paths["supp_bind1"])
+            sb1_eps = sb1.column_pylist("endpoint")
+            sb1_qual_idxs = [i for i, ep in enumerate(sb1_eps) if ep == "qualitative_binding"]
+            if len(sb1_qual_idxs) > len(aff_qual_i):
+                aff_qual_i = sb1.view(sb1_qual_idxs)
+                supp_bind_i = sb1
+            seen_stab_keys = {
+                (r.peptide, r.endpoint, r.mhc[0].groove1 if r.mhc else "") for r in stab_all
+            }
+            for r_s in list(sb1.view([i for i, ep in enumerate(sb1_eps) if ep in _stab_eps])) + (
+                stab_ii_extra
+            ):
+                sk = (r_s.peptide, r_s.endpoint, r_s.mhc[0].groove1 if r_s.mhc else "")
+                if sk not in seen_stab_keys:
+                    seen_stab_keys.add(sk)
+                    stab_all.append(r_s)
         stab_rows = [r for r in stab_all if not is_unit_suspect_stability_row(r)]
         n_stab_quarantined = len(stab_all) - len(stab_rows)
 
@@ -2584,6 +2608,8 @@ def run_presto_v6(
             split="train",
             protected=hl_protected,
             max_rows=cap_limits["quant_apc"],
+            split_policy="presto_canonical_embargo",
+            exclude_mhc_species=("Gallus", "Canis"),
         )
         if apc_from_ctr is not None and len(apc_from_ctr) > 0:
             quant_apc_rows = apc_from_ctr
@@ -2802,9 +2828,19 @@ def run_presto_v6(
             return (m_cls, ds, tgt)
         return (m_cls, ds)
 
-    apc_buckets: Sequence[Sequence[Observation]] = list(
-        quant_apc_rows.group_views_by_key(_apc_bucket_key)
-    ) + list(mech_proc_rows.group_views_by_key(_apc_bucket_key))
+    if quant_apc_rows.has_column("perturbation_target"):
+        _apc_cols = (
+            ("mhc_class", "source", "perturbation_target")
+            if apc_stratify_by_target
+            else ("mhc_class", "source")
+        )
+        apc_buckets: Sequence[Sequence[Observation]] = list(
+            quant_apc_rows.group_views_by_columns(_apc_cols)
+        ) + list(mech_proc_rows.group_views_by_key(_apc_bucket_key))
+    else:
+        apc_buckets = list(quant_apc_rows.group_views_by_key(_apc_bucket_key)) + list(
+            mech_proc_rows.group_views_by_key(_apc_bucket_key)
+        )
 
     # Optional Wave 10 holistic multi-modality pools (lazy Arrow pools -> ~0.3 GB RAM!)
     w10_yeast_buckets: list[Sequence[Observation]] = []
@@ -2827,7 +2863,6 @@ def run_presto_v6(
             max_val=max_val,
             rng=rng,
             enrich_mhc_fn=_enrich_mhc_4d,
-            postprocess=_hydrate_nk_coreceptor,
         )
 
     def _cap_val_obs(pool_v: ArrowObservationPool | None, cap_n: int | None) -> list[Observation]:
@@ -2844,14 +2879,18 @@ def run_presto_v6(
         )
         w10_yeast_val = _cap_val_obs(hl_val.streams.get("yeast_display_binding"), w10_yv_cap)
         if len(y_tr) > 0:
-            w10_yeast_buckets = list(
-                y_tr.group_views_by_key(
-                    lambda _i, d: (
-                        str(d.get("source") or ""),
-                        str((d.get("mhc_ids") or [None])[0])
-                        if "mhc_ids" in d
-                        else (str((d.get("mhc") or [{}])[0].get("groove1", ""))[:16]),
-                        str(d.get("qualifier") or ""),
+            w10_yeast_buckets = (
+                list(y_tr.group_views_by_columns(("source", "first_mhc_id", "qualifier")))
+                if y_tr.has_column("first_mhc_id")
+                else list(
+                    y_tr.group_views_by_key(
+                        lambda _i, d: (
+                            str(d.get("source") or ""),
+                            str((d.get("mhc_ids") or [None])[0])
+                            if "mhc_ids" in d
+                            else (str((d.get("mhc") or [{}])[0].get("groove1", ""))[:16]),
+                            str(d.get("qualifier") or ""),
+                        )
                     )
                 )
             )
@@ -2936,13 +2975,20 @@ def run_presto_v6(
         w11_val_obs = _cap_val_obs(hl_val.streams.get("quantitative_ms_abundance"), w11_va_cap)
         if len(w11_tr) > 0:
             w11_quals = w11_tr.column_pylist("qualifier")
-            for rb in w11_tr.group_views_by_key(
-                lambda _i, d: (
-                    str(d.get("source") or ""),
-                    str((d.get("provenance") or {}).get("run_group_id") or d.get("source") or ""),
-                ),
-                min_bucket_size=4,
-            ):
+            w11_views = (
+                w11_tr.group_views_by_columns(("source", "run_group_id"), min_bucket_size=4)
+                if w11_tr.has_column("run_group_id")
+                else w11_tr.group_views_by_key(
+                    lambda _i, d: (
+                        str(d.get("source") or ""),
+                        str(
+                            (d.get("provenance") or {}).get("run_group_id") or d.get("source") or ""
+                        ),
+                    ),
+                    min_bucket_size=4,
+                )
+            )
+            for rb in w11_views:
                 r_idxs = rb._raw_indices
                 obs_i = np.asarray(
                     [i for i in r_idxs.tolist() if w11_quals[i] == "="], dtype=np.int32
@@ -2956,20 +3002,32 @@ def run_presto_v6(
         rt_pool = hl_train.streams.get("ms_retention_time")
         im_pool = hl_train.streams.get("ms_ion_mobility")
         if rt_pool is not None and len(rt_pool) > 0:
-            w11_rt_buckets = rt_pool.group_views_by_key(
-                lambda _i, d: (
-                    str(d.get("source") or ""),
-                    str((d.get("provenance") or {}).get("run_group_id") or d.get("source") or ""),
-                ),
-                min_bucket_size=4,
+            w11_rt_buckets = (
+                rt_pool.group_views_by_columns(("source", "run_group_id"), min_bucket_size=4)
+                if rt_pool.has_column("run_group_id")
+                else rt_pool.group_views_by_key(
+                    lambda _i, d: (
+                        str(d.get("source") or ""),
+                        str(
+                            (d.get("provenance") or {}).get("run_group_id") or d.get("source") or ""
+                        ),
+                    ),
+                    min_bucket_size=4,
+                )
             )
         if im_pool is not None and len(im_pool) > 0:
-            w11_im_buckets = im_pool.group_views_by_key(
-                lambda _i, d: (
-                    str(d.get("source") or ""),
-                    str((d.get("provenance") or {}).get("run_group_id") or d.get("source") or ""),
-                ),
-                min_bucket_size=4,
+            w11_im_buckets = (
+                im_pool.group_views_by_columns(("source", "run_group_id"), min_bucket_size=4)
+                if im_pool.has_column("run_group_id")
+                else im_pool.group_views_by_key(
+                    lambda _i, d: (
+                        str(d.get("source") or ""),
+                        str(
+                            (d.get("provenance") or {}).get("run_group_id") or d.get("source") or ""
+                        ),
+                    ),
+                    min_bucket_size=4,
+                )
             )
         w11_phys_buckets = list(w11_rt_buckets) + list(w11_im_buckets)
         phys_v_cap = 4_000 if very_tight_ram else 24_000
@@ -2977,11 +3035,20 @@ def run_presto_v6(
             _cap_val_obs(hl_val.streams.get("ms_ion_mobility"), phys_v_cap)
         )
         w11_diadda_train = extract_dia_vs_dda_pairs_from_contrasts(
-            hl_train.contrasts_table, split="train", protected=hl_protected
+            hl_train.contrasts_table,
+            split="train",
+            protected=hl_protected,
+            split_policy="presto_canonical_embargo",
         )
         w11_diadda_val = extract_dia_vs_dda_pairs_from_contrasts(
-            hl_val.contrasts_table, split="validation"
+            hl_train.contrasts_table,
+            split="validation",
+            split_policy="presto_canonical_embargo",
         )
+        # Release validation export & 4M-row contrasts table now that all extracts are built
+        hl_val = None
+        hl_train.contrasts_table = None
+        gc.collect()
         print(
             f"[v6] Hitlist 4-table Wave 11 pools loaded: "
             f"run_obs={len(w11_tr):,}/{len(w11_val_obs):,} ({len(w11_run_buckets)} runs>=4) "
@@ -3095,7 +3162,7 @@ def run_presto_v6(
     untyped_elut_pool: StratifiedCyclicPool[Observation] | None = (
         StratifiedCyclicPool(
             elut_untyped.group_views_by_columns(["study_id"])
-            if "study_id" in elut_untyped._columns
+            if elut_untyped.has_column("study_id")
             else elut_untyped.group_views_by_key(
                 lambda _i, d: str(
                     (d.get("provenance") or {}).get("study_id") or d.get("source") or "unknown"
@@ -4962,11 +5029,17 @@ def run_presto_v6(
                                             float(sp_y), 4
                                         )
                         if w10_nk_val:
-                            for rec_ep, tag in (
-                                ("pmhc_quantity:nk_nkg2a_cd94", "nkg2a"),
-                                ("pmhc_quantity:nk_nkg2c_cd94", "nkg2c"),
+                            for rec_eps, tag in (
+                                (
+                                    ("pmhc_quantity:nk_nkg2a_cd94", "pmhc_quantity:nk_klrc1_klrd1"),
+                                    "nkg2a",
+                                ),
+                                (
+                                    ("pmhc_quantity:nk_nkg2c_cd94", "pmhc_quantity:nk_klrc2_klrd1"),
+                                    "nkg2c",
+                                ),
                             ):
-                                n_sub = [r for r in w10_nk_val if r.endpoint == rec_ep][:1024]
+                                n_sub = [r for r in w10_nk_val if r.endpoint in rec_eps][:1024]
                                 if len(n_sub) >= 10:
                                     np_p = _score_val_rows(n_sub, cap=1024)
                                     np_y = [float(r.value or 0.0) for r in n_sub]

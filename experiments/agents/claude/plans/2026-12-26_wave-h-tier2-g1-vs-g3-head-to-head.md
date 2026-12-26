@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-26  
 **Author:** Antigravity  
-**Status:** Approved for Option B — strictly waiting for Hitlist `2.210.0` `mhc-bundle` + verified 4-table `training_export` (`~22M` rows) before launching any Modal runs.  
+**Status:** Ready to launch — Hitlist `2.211.0` (`mhcseqs 2.63.0`, `mhcgnomes 3.107.2`) verified 4-table `training_export` (`25,876,540` obs + `4,098,498` contrasts, `zero_export_caps=true`, `n_excluded_rows=0`) built, forensically audited, and verified with `test_accessed = False` + `Gallus`/`Canis` holdout exclusion.  
 **Parent Roadmap:** `pirl-unc/presto#235`, `pirl-unc/presto#236`  
 **Previous Wave:** Wave G (`experiments/2026-12-25_1415_antigravity_v9-wave-g-binding-interfaces/`)  
 
@@ -23,7 +23,7 @@ Wave G cleanly narrowed our frontier binding interfaces from 5 candidates (`G0`�
 | Option | Corpus | Total Train/Val Rows | Key New Wet-Lab Signal vs Wave G `v14` | Readiness |
 |---|---|---|---|---|
 | **Option A (`v14b` uncapped)** | `artifacts/2026-12-25_presto-v14b-uncapped/` (Hitlist `2.208.0` shards) | **15.13M** (+6.64M vs `v14`) | Uncapped Wave 11 (`3.74M` intensity, `2.42M` RT/IM), uncapped 4-enzyme bulk (`901k`), `606k` untyped MS, 100% 10-axis `ms_assay` on `395k` APC contrasts | **Built & verified on disk right now** (`~1.1 GB` upload to Modal Volume) |
-| **Option B (Hitlist `2.210.0` `v15`)** | Rebuilt Hitlist `2.206`–`2.210.0` 4-table `training_export` (`#1730`) | **~22.0M** | Everything in `v14b` PLUS **1.47M** processing assays (i20S/c20S proteasome, ERAP1/2/IRAP, murine TAP), **576k** negative-controlled T-cell screens (`improve_2024`, `jci_2024`, `gartner_2021`, `31k` WT linkage), **1.55M** multi-lab + Class II TIMS IM (`9.26M` qMS), `source_log2_tpm`, and systemic missingness fixes (`#1729`) | Local `~/.hitlist/` tables finished `processing_assays` (23:23), `tcell` (23:29), `quantitative_ms` (23:43); `dataset` bundle rebuilding now (`23:51`) |
+| **Option B (SELECTED — Hitlist `2.211.0` 4-table + `v14b` supplement)** | `artifacts/2026-12-26_hitlist-2211-training-export/` (`925 MB`) + `v14b` supplement (`supp_bind2`, `supp_bind1`, `supp_bulk`) | **25.88M** raw (`18.89M` zero-leak train + `1.10M` APC contrasts + `1.38M` aux val) | Native columnar Arrow (`4.12M` Cls I MS, `1.29M` Cls II MS, `515k` untyped MS, `215k` Cls I quant + `69k` Cls I qual, `111k` Cls II quant + `462k` Cls II qual, `190k` neg-controlled T-cell, `343k` processing [i20S/c20S/ERAP/MEROPS/TAP], `680k` yeast, `47k` NK [KIR+NKG2A/C], `66k` MS1, `5.13M` qMS, `2.49M` RT, `1.34M` IM, `902k` 4-enzyme digests, `1.10M` APC contrasts, `7.2k` DIA-vs-DDA) | **Verified on disk & audited (`0` validation errors, `0` species/embargo leaks)** |
 
 ---
 
@@ -43,7 +43,7 @@ Exact matched compute, corpus, optimizer (Muon + AdamW WSD), seed (`42`), `--cla
 |---|---|---|---|---|---|
 | **H1_G1_tier2** | `sliding_softpocket_fixed` (Wave G Pareto winner) | `~13.85M` | `5,000 × 2048` | Every `500` steps + full `1:999` + `.npz` dumps | `~4.5–5.5 h` / `~$20–$24` |
 | **H2_G3_tier2** | `pairformer_monotone_dp` (Design A frontier winner) | `~13.89M` | `5,000 × 2048` | Every `500` steps + full `1:999` + `.npz` dumps | `~5.0–6.0 h` / `~$22–$26` |
-| **H3_G3_L_scale** *(optional follow-up only if H2 >= H1)* | `pairformer_monotone_dp` scaled (`L_15M`, `~30M` params) | `~30M` | `5,000 × 2048` | Every `500` steps + full `1:999` + `.npz` dumps | `~7.5 h` / `~$33` |
+| **H3_G3_L15M_tier2** | `pairformer_monotone_dp` scaled (`L_15M`, `~30M` params — exact 1-factor scale-up of `H2`) | `~30M` | `5,000 × 2048` | Every `500` steps + full `1:999` + `.npz` dumps | `~7.5 h` / `~$33` |
 
 ---
 

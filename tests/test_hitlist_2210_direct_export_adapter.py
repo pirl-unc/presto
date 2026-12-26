@@ -637,3 +637,139 @@ def test_resolve_b2m_uses_mhcseqs_curated_vertebrate_table() -> None:
     assert len(pig) == 98 and pig != human
     assert len(cattle) == 98 and cattle != human
     assert len(dog) == 98 and dog != human
+
+
+def test_hitlist_2211_canonical_embargo_holdout_species_ms_vocab_and_qc(tmp_path: Path) -> None:
+    from presto.data.arrow_pool import canonicalize_hitlist_ms_assay_value
+
+    assert canonicalize_hitlist_ms_assay_value("analyzer_family", "orbitrap") == "orbitrap_high_res"
+    assert canonicalize_hitlist_ms_assay_value("ion_mobility", "tims") == "tims_pasef"
+    assert canonicalize_hitlist_ms_assay_value("labeling_chemistry", "tmt") == "tmt_itraq"
+    assert canonicalize_hitlist_ms_assay_value("rescoring_method", "percolator") == "ml_percolator"
+    assert canonicalize_hitlist_ms_assay_value("acquisition_scheme", "mixed") is None
+
+    root = tmp_path / "hl2211_hygiene"
+    (root / "observations").mkdir(parents=True)
+    pq.write_table(
+        pa.table(
+            {
+                "mhc_id": pa.array([0, 1], type=pa.int32()),
+                "canonical_allele": ["HLA-A*02:01", "Gaga-BF2*21:01"],
+                "mhc_class": ["I", "I"],
+                "species": ["Homo sapiens", "Gallus gallus"],
+                "groove1": ["G" * 90, "A" * 88],
+                "groove2": ["S" * 92, "V" * 92],
+                "stalk1": ["T" * 92, "C" * 94],
+                "stalk2": ["K" * 99, "D" * 98],
+            }
+        ),
+        root / "mhc_catalog.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "observation_id": ["e_ok", "e_chicken", "e_bad_aa", "e_untyped"],
+                "modality": ["class1_elution_ms"] * 4,
+                "endpoint": ["elution_ms"] * 4,
+                "dataset_id": ["ds1"] * 4,
+                "study_id": ["pmid:1"] * 4,
+                "split": ["train", "train", "train", "validation"],
+                "peptide": ["GILGFVFTL", "NLVPMVATV", "GILGFVXTL", "GLCTLVAML"],
+                "mhc_ids": pa.array([[0], [1], [0], []], type=pa.list_(pa.int32())),
+                "mhc_class": ["I"] * 4,
+                "species_mhc": ["Homo sapiens", "Gallus gallus", "Homo sapiens", ""],
+                "value": pa.array([1.0] * 4, type=pa.float64()),
+                "qualifier": ["="] * 4,
+                "unit": ["binary"] * 4,
+                "value_status": ["observed"] * 4,
+                "ms_analyzer_family": ["orbitrap"] * 4,
+            }
+        ),
+        root / "observations" / "class1_elution_ms.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "observation_id": ["im_tr", "im_val"],
+                "modality": ["ms_ion_mobility"] * 2,
+                "endpoint": ["ion_mobility_inv_k0"] * 2,
+                "dataset_id": ["gomez_zepeda_2024_pasef", "hofer_2023_tofims_pasef"],
+                "study_id": ["pmid:2", "pmid:3"],
+                "split": ["train", "train"],
+                "peptide": ["GILGFVFTL", "NLVPMVATV"],
+                "mhc_ids": pa.array([[0, 1], [0]], type=pa.list_(pa.int32())),
+                "mhc_class": ["I", "I"],
+                "species_mhc": ["", ""],
+                "value": pa.array([0.91, 0.95], type=pa.float64()),
+                "qualifier": ["="] * 2,
+                "unit": ["inv_k0"] * 2,
+                "value_status": ["observed"] * 2,
+                "ms_ion_mobility": ["tims", "tims"],
+            }
+        ),
+        root / "observations" / "ms_ion_mobility.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "observation_id": ["p_pos", "p_zero", "p_pred"],
+                "modality": ["antigen_processing"] * 3,
+                "endpoint": ["proteasome_cleavage"] * 3,
+                "dataset_id": ["soh2024_digestion"] * 3,
+                "study_id": ["pmid:4"] * 3,
+                "split": ["validation"] * 3,
+                "peptide": ["GILGFVFTL", "NLVPMVATV", "GLCTLVAML"],
+                "mhc_ids": pa.array([[], [], []], type=pa.list_(pa.int32())),
+                "mhc_class": ["I"] * 3,
+                "value": pa.array([25000.0, 0.0, 1.0], type=pa.float64()),
+                "qualifier": ["="] * 3,
+                "unit": ["peak_area", "peak_area", "peak_area"],
+                "value_status": ["observed", "zero_reported", "predicted_not_measured"],
+                "ms_analyzer_family": ["orbitrap"] * 3,
+            }
+        ),
+        root / "observations" / "antigen_processing.parquet",
+    )
+    (root / "manifest.json").write_text(
+        json.dumps({"schema_version": 1, "zero_export_caps": True, "n_total_observations": 9}),
+        encoding="utf-8",
+    )
+    emb = ClassSeparatedProtectedIndex(cls1_peptides=set(), cls2_peptides=set())
+    tr = load_hitlist_unified_export(
+        root,
+        split="train",
+        protected=emb,
+        split_policy="presto_canonical_embargo",
+        exclude_mhc_species=("Gallus", "Canis"),
+    )
+    va = load_hitlist_unified_export(
+        root,
+        split="validation",
+        split_policy="presto_canonical_embargo",
+    )
+    # Chicken + bad_aa excluded; empty-mhc elution routed to untyped_elution_ms!
+    assert [r.observation_id for r in tr.streams["class1_elution_ms"]] == ["e_ok"]
+    assert [r.observation_id for r in tr.streams["untyped_elution_ms"]] == ["e_untyped"]
+    assert tr.streams["class1_elution_ms"][0].context.ms_assay["analyzer_family"] == (
+        "orbitrap_high_res"
+    )
+    # IM study holdout: hofer_2023 strictly in validation, gomez_zepeda in train (with empty mhc!)
+    assert [r.observation_id for r in va.streams["ms_ion_mobility"]] == ["im_val"]
+    assert va.streams["ms_ion_mobility"][0].mhc == ()
+    # Processing: predicted_not_measured dropped; peak_area binarized with raw_value preserved
+    proc_all = list(tr.streams.get("antigen_processing_cleavage") or ()) + list(
+        va.streams.get("antigen_processing_cleavage") or ()
+    )
+    assert {r.observation_id for r in proc_all} == {"p_pos", "p_zero"}
+    by_pid = {r.observation_id: r for r in proc_all}
+    assert by_pid["p_pos"].value == 1.0 and by_pid["p_pos"].provenance["raw_value"] == 25000.0
+    assert by_pid["p_zero"].value == 0.0
+    for pool in [*tr.streams.values(), *va.streams.values()]:
+        for obs in pool:
+            obs.validate()
+
+    # HGNC NK lectin heterodimer aliases (KLRC1/KLRD1 = NKG2A/CD94, KLRC2/KLRD1 = NKG2C/CD94)
+    from presto.data.ectodomain import resolve_receptor
+
+    assert resolve_receptor("klrc1_klrd1").name == "human_NKG2A_CD94"
+    assert resolve_receptor("klrc2_klrd1").name == "human_NKG2C_CD94"

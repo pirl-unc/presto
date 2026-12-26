@@ -217,6 +217,25 @@ WAVE_H_ARMS: dict[str, tuple[str, list[str]]] = {
             "3",
         ],
     ),
+    "H3": (
+        "H3_tier2_G3_L15M_pairformer_dp_5000_bs2048_s42",
+        [
+            "--size-preset",
+            "L_15M",
+            "--steps",
+            "5000",
+            "--batch-size",
+            "2048",
+            "--class1-quant-stratify-power",
+            "0.80",
+            "--arch-variant",
+            "v8_pairformer_monotone_dp__add_proj",
+            "--pairformer-d-pair",
+            "32",
+            "--pairformer-n-layers",
+            "3",
+        ],
+    ),
 }
 
 
@@ -242,8 +261,16 @@ def build_wave_h_arm_command(
         "--run-name",
         run_name,
         *COMMON_WAVE_H_ARGS,
-        *arm_args,
     ]
+    i = 0
+    while i < len(arm_args):
+        tok = arm_args[i]
+        if tok.startswith("--") and i + 1 < len(arm_args) and not arm_args[i + 1].startswith("--"):
+            _set_flag(cmd, tok, arm_args[i + 1])
+            i += 2
+        else:
+            cmd.append(tok)
+            i += 1
     if hitlist_export_dir:
         cmd.extend(["--hitlist-export-dir", hitlist_export_dir])
         if supplement_corpus_dir:
@@ -252,7 +279,7 @@ def build_wave_h_arm_command(
             cmd.extend(["--protected-embargo-file", protected_embargo_file])
     elif unified_corpus_dir:
         cmd.extend(["--unified-corpus-dir", unified_corpus_dir])
-    if enable_fast_hnm and arm in ("H1", "H2"):
+    if enable_fast_hnm and arm in ("H1", "H2", "H3"):
         _set_flag(cmd, "--hard-decoy-shared-bank-size", "32")
         _set_flag(cmd, "--hard-decoy-every-k-steps", "4")
     if int(steps_override) > 0:
@@ -266,13 +293,13 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument(
         "--arms",
-        default="H0,H1,H2",
-        help="Comma-separated Wave H arms to print or launch (H0,H1,H2).",
+        default="H0,H1,H2,H3",
+        help="Comma-separated Wave H arms to print or launch (H0,H1,H2,H3).",
     )
     ap.add_argument(
         "--hitlist-export-dir",
-        default="2026-12-26_hitlist-2210-training-export",
-        help="Hitlist 2.210.0 4-table export path (Modal Volume prefix or local dir).",
+        default="2026-12-26_hitlist-2211-training-export",
+        help="Hitlist 2.211+ 4-table export path (Modal Volume prefix or local dir).",
     )
     ap.add_argument(
         "--supplement-corpus-dir",
