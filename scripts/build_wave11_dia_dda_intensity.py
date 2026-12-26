@@ -26,7 +26,7 @@ import json
 import os
 from pathlib import Path
 import sys
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -222,7 +222,7 @@ def _load_v12_sample_metadata(
     pmid_eng: dict[int, str] = {}
     for pmid_val, grp in s.groupby("pmid"):
         try:
-            pid = int(pmid_val)
+            pid = int(cast(Any, pmid_val))
         except (TypeError, ValueError):
             continue
         frags = [
@@ -677,7 +677,7 @@ def build_wave11(
             z_chg = _parse_precursor_charge(getattr(row, "precursor_charge", None))
             is_obs_r = bool(row.is_observed)
             if is_obs_r:
-                val = float(row.log10_intensity)
+                val = float(cast(Any, row.log10_intensity))
                 qual = "="
             else:
                 lod_raw = getattr(row, "lod_value", None)
@@ -783,7 +783,7 @@ def build_wave11(
         if len(rt_sub) >= 20:
             rt_sub = _sample_whole_runs(rt_sub, 20_000, rng)
             for j, row in enumerate(rt_sub.itertuples(index=False)):
-                rt_v = float(row.retention_time_min)
+                rt_v = float(cast(Any, row.retention_time_min))
                 if not np.isfinite(rt_v) or rt_v <= 0.0:
                     continue
                 pep = str(row.peptide)
@@ -844,7 +844,7 @@ def build_wave11(
         if len(im_sub) >= 20:
             im_sub = _sample_whole_runs(im_sub, 30_000, rng)
             for j, row in enumerate(im_sub.itertuples(index=False)):
-                im_v = float(row.ion_mobility_inv_k0)
+                im_v = float(cast(Any, row.ion_mobility_inv_k0))
                 if not np.isfinite(im_v) or im_v <= 0.0:
                     continue
                 pep = str(row.peptide)

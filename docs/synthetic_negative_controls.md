@@ -280,7 +280,7 @@ tiers:
 
 To establish concrete production guidance for mixing synthetic negative controls across
 `ic50`, `elution_observation`, and `tcell_response`, we ran a controlled **8-arm `H100!`
-ablation** ([`2026-12-01_1420_antigravity_synthetic-negative-layering-ablation`](../experiments/2026-12-01_1420_antigravity_synthetic-negative-layering-ablation/README.md),
+ablation** ([`2026-12-01_1420_antigravity_synthetic-negative-layering-ablation`](https://github.com/pirl-unc/presto/blob/main/experiments/2026-12-01_1420_antigravity_synthetic-negative-layering-ablation/README.md),
 Modal App `ap-ceQPH2LIwAhCAsuuWiqWzT`, observed `NVIDIA H100 80GB HBM3`, `test_accessed = False`).
 All 8 arms received the **exact same `76,800` real training draws** (`600` steps × `bs=128`,
 `seed=42`, `d=128/L=3` `Presto`, `anchor_v3`, `imgt_groove_embedding`, `harmonized` APC state,
@@ -302,7 +302,7 @@ biological sparing controls.
 | **`S6_frac15_cosine_decay`** | **Cosine `21→4%` (`14.9%`)** | **0.4930** | 0.465 (**0.614** / 0.373) | **0.938** | 0.746 / **0.608** | 0.812 (0.829 / 0.714) | **0.670** | 0.73 / 0.66 / 0.99 / 0.84 | -4.16/0.00 & -5.81/0.00 | -0.01/-0.01 | -2.91 / -5.61 |
 | `S7_frac15_ko_no_invar` | Constant `15%`, **no Tier-3** | 0.5179 | 0.475 (0.578 / 0.376) | 0.972 | 0.752 / 0.549 | 0.807 (0.822 / 0.712) | 0.735 | 0.85 / 0.81 / 0.99 / 0.91 | -4.77/0.00 & -7.02/0.00 | **-0.15/-0.15** | -3.59 / -6.83 |
 
-*Full 4-panel figure: [`experiments/2026-12-01_1420_antigravity_synthetic-negative-layering-ablation/results/layering_pareto_and_schedules.png`](../experiments/2026-12-01_1420_antigravity_synthetic-negative-layering-ablation/results/layering_pareto_and_schedules.png). Exact `aff_ko_bleed = 0.0` across all 8 arms.*
+*Full 4-panel figure: [`experiments/2026-12-01_1420_antigravity_synthetic-negative-layering-ablation/results/layering_pareto_and_schedules.png`](https://github.com/pirl-unc/presto/blob/main/experiments/2026-12-01_1420_antigravity_synthetic-negative-layering-ablation/results/layering_pareto_and_schedules.png). Exact `aff_ko_bleed = 0.0` across all 8 arms.*
 
 ### 7.2 Five Key Findings & Concrete Layering Playbook
 

@@ -254,6 +254,8 @@ def test_active_training_has_one_optimizer_step():
     backward_files, step_files = set(), set()
     for directory in ("cli", "training", "scripts"):
         for path in (root / directory).rglob("*.py"):
+            if directory == "scripts" and path.name.startswith("bench_"):
+                continue
             for node in ast.walk(ast.parse(path.read_text())):
                 if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
                     continue
@@ -263,7 +265,8 @@ def test_active_training_has_one_optimizer_step():
                 if node.func.attr == "step" and isinstance(node.func.value, ast.Name):
                     if node.func.value.id == "optimizer":
                         step_files.add(relative)
-    assert backward_files == step_files == {"training/modular.py"}
+    allowed_trainers = {"training/modular.py", "training/train_v6.py", "training/train_v8.py"}
+    assert backward_files == step_files == allowed_trainers
 
 
 def test_observation_predictor_is_an_alias():

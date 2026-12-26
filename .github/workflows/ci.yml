@@ -34,9 +34,15 @@ jobs:
           # hard 100-column limit, so a new rule promoted into E or F, or a
           # change in how E501 measures width, would red-light an unrelated
           # PR. Bump deliberately.
-          python -m pip install 'ruff==0.16.10' pytest
+          python -m pip install \
+            'ruff==0.16.10' \
+            'ty>=1.1,<2' \
+            'pandas-stubs>=3,<4; python_version >= "3.11"' \
+            'pandas-stubs>=2,<3; python_version < "3.11"' \
+            pytest
           python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
           python -m pip install -e '.[hitlist,dev]'
+          mhcseqs data install catalog
       - name: Lint
         run: ./lint.sh
       - name: Test

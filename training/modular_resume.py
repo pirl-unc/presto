@@ -12,6 +12,7 @@ import platform
 import random
 import sys
 import tempfile
+from typing import Any
 
 try:
     import fcntl
@@ -139,16 +140,17 @@ def run_lock(output):
         else:  # pragma: no cover - Windows
             import msvcrt
 
+            win_msvcrt: Any = msvcrt
             stream.seek(0)
             try:
-                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                win_msvcrt.locking(stream.fileno(), win_msvcrt.LK_NBLCK, 1)
             except OSError as error:
                 raise ValueError("another trainer is active in this run directory") from error
             try:
                 yield
             finally:
                 stream.seek(0)
-                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+                win_msvcrt.locking(stream.fileno(), win_msvcrt.LK_UNLCK, 1)
 
 
 def execution_contract(index, config, training, scales, device):
@@ -232,6 +234,7 @@ def optimizer_names(model, optimizer):
 
 def rng_state(sampler, replay, device):
     numpy = np.random.get_state()
+    assert isinstance(numpy, tuple)
     target = torch.device(device)
     return {
         "sampler": sampler.getstate(),

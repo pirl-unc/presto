@@ -5,6 +5,8 @@ boundaries. Missing reference context contributes zero; a known protein end is
 a valid boundary with an empty exterior. This score is not a cleavage rate.
 """
 
+from typing import Any
+
 import torch
 from torch import nn
 
@@ -94,7 +96,7 @@ class JunctionProcessing(nn.Module):
 
     def forward_batch(
         self,
-        items: list[tuple[object, str, torch.Tensor | None]],
+        items: list[tuple[Any, str, torch.Tensor | None]],
         states: dict[str, torch.Tensor],
     ) -> list[tuple[torch.Tensor, dict[str, torch.Tensor]]]:
         """Batched equivalent of ``forward`` across multiple `(row, mhc_class, apc_state)` items."""
@@ -195,7 +197,7 @@ class JunctionProcessing(nn.Module):
 
     def forward_flat(
         self,
-        items: list[tuple[object, str]],
+        items: list[tuple[Any, str]],
         apc_states: torch.Tensor | None,
         token_states: dict[str, torch.Tensor],
     ) -> torch.Tensor:

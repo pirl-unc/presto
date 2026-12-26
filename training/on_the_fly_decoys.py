@@ -165,8 +165,10 @@ def derive_empirical_elution_lengths(
     if parquet_paths:
         try:
             import pyarrow as pa
-            import pyarrow.compute as pc
+            import pyarrow.compute as _pc
             import pyarrow.parquet as pq
+
+            pc: Any = _pc
 
             for p in parquet_paths:
                 schema_names = set(pq.read_schema(p).names)

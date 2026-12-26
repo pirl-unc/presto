@@ -203,18 +203,26 @@ def test_online_hnm_selects_top_k_hardest_decoys_without_grad_and_respects_exclu
             value=0.0,
             unit="binary",
             split="train",
-            provenance={"loss_weight": 0.75},
+            provenance={"loss_weight": 0.75 if j >= 2 else 1.0},
         )
         for j in range(4)
     ]
+    model.eval()
     out1 = model(rows_w1)
     out75 = model(rows_w75)
     loss1, _ = batch_loss(model, rows_w1, out1, scales)
     loss75, _ = batch_loss(model, rows_w75, out75, scales)
-    assert float(loss75) == pytest.approx(0.75 * float(loss1), rel=1e-5)
-    single_1 = observation_loss(out1[0], rows_w1[0], scales, elution_neg_focal_gamma=1.5)
-    single_75 = observation_loss(out75[0], rows_w75[0], scales, elution_neg_focal_gamma=1.5)
-    assert float(single_75) == pytest.approx(0.75 * float(single_1), rel=1e-5)
+    # Weighted-mean denominator preserves uniform scaling while down-weighting lower-weight rows.
+    gamma = float(getattr(model.config, "elution_neg_focal_gamma", 0.0))
+    per_row = [
+        observation_loss(out1[j], rows_w1[j], scales, elution_neg_focal_gamma=gamma)
+        for j in range(4)
+    ]
+    expected_mixed = (per_row[0] + per_row[1] + 0.75 * per_row[2] + 0.75 * per_row[3]) / 3.5
+    assert float(loss75.detach()) == pytest.approx(float(expected_mixed.detach()), rel=1e-5)
+    single_1 = observation_loss(out1[2], rows_w1[2], scales, elution_neg_focal_gamma=1.5)
+    single_75 = observation_loss(out75[2], rows_w75[2], scales, elution_neg_focal_gamma=1.5)
+    assert float(single_75.detach()) == pytest.approx(0.75 * float(single_1.detach()), rel=1e-5)
 
 
 def test_biological_prior_anchor_loss_isolates_apc_grads_and_drives_all_signs(tmp_path):
@@ -249,6 +257,28 @@ def test_biological_prior_anchor_loss_isolates_apc_grads_and_drives_all_signs(tm
     loss.backward()
 
     apc_ids = {id(p) for p in model.apm_state.parameters()}
+    elut_shared = getattr(model, "elution_shared", None)
+    if elut_shared is not None:
+        for attr in (
+            "apc_encoder",
+            "apc_film",
+            "register_apc_film",
+            "yield_theta",
+            "pmhc_apc_proj",
+            "pmhc_swiglu_gate",
+            "pmhc_swiglu_up",
+            "pmhc_swiglu_down",
+            "pmhc_adaln_alpha",
+            "groove_apc_proj",
+            "edit_apc",
+            "hla_locus_gain",
+            "state_film",
+        ):
+            sub = getattr(elut_shared, attr, None)
+            if isinstance(sub, torch.nn.Parameter):
+                apc_ids.add(id(sub))
+            elif isinstance(sub, torch.nn.Module):
+                apc_ids.update(id(p) for p in sub.parameters())
     non_apc_grad = sum(
         float(p.grad.abs().sum().item())
         for p in model.parameters()
@@ -345,5 +375,5 @@ def test_v410_controls_validation():
             "k_hard": 4,
         },
     }
-    with pytest.raises(ValueError, match="hard_pool_size >= k_hard"):
+    with pytest.raises(ValueError, match=r"hard_pool_size >= max\(k_hard, k_hard_final\)"):
         validate_controls(bad_cfg, cfg, [])

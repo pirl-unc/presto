@@ -163,7 +163,7 @@ def encode_state(
     return state, mask
 
 
-def encode_apm_genes(genes: Optional[object], observed: bool = True):
+def encode_apm_genes(genes: Optional[str | Iterable[object]], observed: bool = True):
     """hitlist ``apm_genes_perturbed`` string -> state. Names without an explicit
     kind are treated as knockouts, except compound inhibitors (partial)."""
     if not genes:
@@ -229,6 +229,10 @@ class ApmStateEffects(torch.nn.Module):
 
     Profiles are zero-initialised: with no data the module is the identity.
     """
+
+    incidence: torch.Tensor
+    gate_mask: torch.Tensor
+    gene_mask: torch.Tensor
 
     def __init__(
         self, n_aa: int, junction_window: int = 5, pathway: str = "class_i", n_extra: int = 0

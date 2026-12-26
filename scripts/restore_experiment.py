@@ -37,7 +37,10 @@ def restore(receipt_path, destination):
             if entry is None:
                 raise ValueError("unexpected archive member")
             if member.isfile():
-                content = bundle.extractfile(member).read()
+                extracted = bundle.extractfile(member)
+                if extracted is None:
+                    raise ValueError(f"failed to extract archive member: {member.name}")
+                content = extracted.read()
                 if hashlib.sha256(content).hexdigest() != entry.get("sha256"):
                     raise ValueError("history member hash mismatch")
                 if path.is_symlink() or (
@@ -65,8 +68,12 @@ def restore(receipt_path, destination):
         path.parent.mkdir(parents=True, exist_ok=True)
         if not path.exists() and not path.is_symlink():
             if mode is None:
+                if not isinstance(content, str):
+                    raise ValueError("expected symlink target string")
                 path.symlink_to(content)
             else:
+                if not isinstance(content, bytes):
+                    raise ValueError("expected file content bytes")
                 with path.open("xb") as stream:
                     stream.write(content)
                 path.chmod(mode)

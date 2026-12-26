@@ -126,6 +126,11 @@ def apc_columns(config):
 
 
 class HarmonizedAPCState(nn.Module):
+    mask_i: torch.Tensor
+    mask_ii: torch.Tensor
+    tpm_mono_mask: torch.Tensor
+    discrete_mono_sign: torch.Tensor
+
     def __init__(self, config):
         super().__init__()
         self.config = config

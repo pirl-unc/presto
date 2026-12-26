@@ -18,7 +18,7 @@ import json
 import math
 from pathlib import Path
 import random
-from typing import Any
+from typing import Any, cast
 
 import pandas as pd
 
@@ -93,7 +93,7 @@ def build_expanded_stability_val(
         .isin({"half life", "50% dissociation temperature"})
         & bd["mhc_class"].astype("string").fillna("").isin({"I", "non-classical"})
     ]
-    for rec in stab_df.to_dict(orient="records"):
+    for rec in cast(list[dict[str, Any]], stab_df.to_dict(orient="records")):
         if rec.get("has_ptm") is True:
             continue
         if _s(rec.get("target_review_status")) == "non_pmhc_stability_target_excluded":

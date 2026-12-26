@@ -126,7 +126,9 @@ def _portable_file_lock(lock_path: Path, *, blocking: bool = True):
             finally:
                 fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
         else:  # pragma: no cover - Windows
-            import msvcrt
+            import msvcrt as _msvcrt
+
+            msvcrt: Any = _msvcrt
 
             while True:
                 stream.seek(0)

@@ -36,7 +36,7 @@ import json
 import math
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -561,8 +561,8 @@ def build_shapiro_2025_hap1_contrasts(
             bulk_lfc: float | None = float(np.median(b_vals)) if b_vals else None
 
             if in_wt and in_ko:
-                w_v = float(wt_df.at[pep, "med_val"])
-                k_v = float(ko_df.at[pep, "med_val"])
+                w_v = float(cast(Any, wt_df.at[pep, "med_val"]))
+                k_v = float(cast(Any, ko_df.at[pep, "med_val"]))
                 if not (w_v > 0 and k_v > 0):
                     continue
                 raw_lfc = math.log2(k_v / w_v)
@@ -578,7 +578,7 @@ def build_shapiro_2025_hap1_contrasts(
                 if bulk_lfc is not None:
                     c_stat["bulk_adjusted"] += 1
             elif in_ko and not in_wt:
-                if int(ko_df.at[pep, "n_reps"]) < min_censor_reps:
+                if int(cast(Any, ko_df.at[pep, "n_reps"])) < min_censor_reps:
                     c_stat["dropped_low_rep_gain"] += 1
                     continue
                 # Never emit positive B2M-KO gains (non-specific IP background!)
@@ -596,7 +596,7 @@ def build_shapiro_2025_hap1_contrasts(
                 c_stat["right_censored_gain"] += 1
             else:
                 # in_wt and not in_ko
-                if int(wt_df.at[pep, "n_reps"]) < min_censor_reps:
+                if int(cast(Any, wt_df.at[pep, "n_reps"])) < min_censor_reps:
                     c_stat["dropped_low_rep_loss"] += 1
                     continue
                 if bulk_lfc is not None and bulk_lfc < -2.0:
@@ -1302,7 +1302,7 @@ def build_hitlist_quant_ms_generic_contrasts(
         ds_obs_start = len(observations)
         per_cond: dict[str, dict[str, int]] = {}
 
-        for _, cm in cond_meta.iterrows():
+        for cm in cast(list[dict[str, Any]], cond_meta.to_dict(orient="records")):
             cond_id = str(cm["condition_id"])
             ctrl_id = str(cm["control_condition_id"])
             pool_name = str(cm["measured_pool"] or "")
@@ -1550,7 +1550,7 @@ def build_mapp_proteasome_contrasts(
         )
         ds_start = len(observations)
         per_cond: dict[str, dict[str, int]] = {}
-        for _, cm in cond_meta.iterrows():
+        for cm in cast(list[dict[str, Any]], cond_meta.to_dict(orient="records")):
             cond_id = str(cm["condition_id"])
             ctrl_id = str(cm["control_condition_id"])
             pmid = str(cm["pmid"] or "").strip()
@@ -1833,7 +1833,7 @@ def build_mechanistic_processing_v1(
         teipp["pep_clean"] = teipp["peptide"].astype(str).str.strip().str.upper()
         stats_t: Counter[str] = Counter()
         t_start = len(observations)
-        for _, row in teipp.iterrows():
+        for row in cast(list[dict[str, Any]], teipp.to_dict(orient="records")):
             pep = str(row["pep_clean"])
             if not is_valid_peptide(pep, mhc_class="I", min_len=8, max_len=25):
                 stats_t["dropped_invalid_pep"] += 1
@@ -2029,9 +2029,14 @@ def build_all_quantitative_apc_contrasts_v2(
     _bdir = Path(quant_ms_parquet).parent if Path(quant_ms_parquet).is_file() else None
     if _bdir is None or not (_bdir / "peptide_mappings.parquet").is_file():
         _bdir = resolve_default_hitlist_bundle_dir()
-    if (_bdir is not None or proteome_parquet is not None) and all_obs:
+    _flank_dir = (
+        _bdir
+        if _bdir is not None
+        else (Path(proteome_parquet).parent if proteome_parquet is not None else None)
+    )
+    if _flank_dir is not None and all_obs:
         _fr = FlankResolver.from_hitlist_dir(
-            _bdir if _bdir is not None else Path(proteome_parquet).parent,  # type: ignore[arg-type]
+            _flank_dir,
             host_proteome_parquet=proteome_parquet,
             target_peptides={o.peptide for o in all_obs},
         )

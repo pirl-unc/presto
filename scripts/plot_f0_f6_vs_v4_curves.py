@@ -106,7 +106,7 @@ def resolve_f_path(arm: str) -> Path:
 def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     exp_dir = REPO_ROOT / "experiments"
-    series = [
+    series: list[tuple[str, Path, dict[str, Any]]] = [
         # Prior L18M Track 2 curves (dashed context)
         (
             "A6 (L18M unaligned64)",
@@ -261,7 +261,7 @@ def main() -> None:
                 im_style = {
                     **style,
                     "ls": ":",
-                    "lw": max(1.1, style["lw"] * 0.65),
+                    "lw": max(1.1, float(style["lw"]) * 0.65),
                     "marker": None,
                     "alpha": 0.65,
                 }

@@ -130,7 +130,9 @@ def _records_conflict(a: dict[str, Any], b: dict[str, Any]) -> bool:
 
 def fetch_from_modal_volume(volume_name: str, prefix: str, dst_dir: Path) -> Path:
     """Download ``val_trajectory.jsonl``, ``summary.json``, and ``telemetry.jsonl`` from Modal."""
-    import modal
+    import importlib
+
+    modal = importlib.import_module("modal")
 
     vol = modal.Volume.from_name(volume_name)
     dst_dir.mkdir(parents=True, exist_ok=True)

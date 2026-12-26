@@ -447,7 +447,11 @@ def main() -> None:
             )
 
         if "mhcflurry_2" in teachers:
-            from mhcflurry import Class1PresentationPredictor
+            import importlib
+
+            Class1PresentationPredictor = importlib.import_module(
+                "mhcflurry"
+            ).Class1PresentationPredictor
 
             pred = Class1PresentationPredictor.load()
             sup = set(pred.supported_alleles)

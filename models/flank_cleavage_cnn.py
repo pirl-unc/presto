@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 import math
+from typing import cast
 
 import torch
 from torch import nn
@@ -162,8 +163,9 @@ class JunctionCleavageCNN(nn.Module):
                 nn.GELU(),
                 nn.Linear(64, 1),
             )
-            nn.init.zeros_(mlp[-1].weight)
-            nn.init.zeros_(mlp[-1].bias)
+            out_linear = cast(nn.Linear, mlp[-1])
+            nn.init.zeros_(out_linear.weight)
+            nn.init.zeros_(out_linear.bias)
             self.readout[cls] = mlp
 
     def score_tensors(
@@ -226,10 +228,12 @@ class ElutionMSAlkylationHead(nn.Module):
             nn.GELU(),
             nn.Linear(hidden, 1),
         )
-        nn.init.zeros_(self.biophys[-1].weight)
-        nn.init.zeros_(self.biophys[-1].bias)
-        nn.init.zeros_(self.elution_delta[-1].weight)
-        nn.init.zeros_(self.elution_delta[-1].bias)
+        biophys_out = cast(nn.Linear, self.biophys[-1])
+        elution_delta_out = cast(nn.Linear, self.elution_delta[-1])
+        nn.init.zeros_(biophys_out.weight)
+        nn.init.zeros_(biophys_out.bias)
+        nn.init.zeros_(elution_delta_out.weight)
+        nn.init.zeros_(elution_delta_out.bias)
 
     def forward(
         self,

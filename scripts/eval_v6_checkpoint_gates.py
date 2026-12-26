@@ -214,7 +214,9 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     vol = None
     try:
-        import modal
+        import importlib
+
+        modal = importlib.import_module("modal")
 
         vol = modal.Volume.from_name(VOLUME_NAME)
     except Exception:  # noqa: BLE001

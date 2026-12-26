@@ -789,7 +789,7 @@ def _obs_id(prefix: str, key_parts: tuple[Any, ...]) -> str:
     return f"{prefix}:{h}"
 
 
-def _convert_to_nm(val: float, units: Any) -> float | None:
+def _convert_to_nm(val: Any, units: Any) -> float | None:
     if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(val):
         return None
     if val <= 0:

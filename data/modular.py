@@ -694,6 +694,8 @@ def transformed_target(
 
 
 def observation_target(row: Observation) -> float:
+    if row.value is None:
+        raise ValueError(f"observation {row.observation_id!r} has no target value")
     return transformed_target(
         row.endpoint,
         row.value,
@@ -784,5 +786,7 @@ def fit_target_scales(rows: Iterable[Observation], floor: float = 1e-3) -> dict[
 def supervised_targets(row: Observation) -> frozenset[str]:
     """Task names with observed labels, without interpreting label values."""
     if row.endpoint == "identity":
-        return frozenset(identity_head(name) for name in row.identity_labels)
+        return frozenset(
+            head for name in row.identity_labels if (head := identity_head(name)) is not None
+        )
     return frozenset((row.endpoint,)) if row.value is not None else frozenset()

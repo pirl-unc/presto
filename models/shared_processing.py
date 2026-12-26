@@ -20,7 +20,7 @@ invariant to cellular/APC context and flanking sequence context.
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import Any, cast
 
 import torch
 from torch import nn
@@ -140,6 +140,10 @@ def resolve_composable_pathway_gates(context) -> tuple[float, float, float, floa
 class SharedProcessingModule(nn.Module):
     """Unified Class-I/II boundary/length supply, register overhang, and signed APC module."""
 
+    apc_mask_i: torch.Tensor
+    apc_mask_ii: torch.Tensor
+    pan_yield_caps: torch.Tensor
+
     radius = 6
     pfr_window = 2
     apc_dim = 32
@@ -182,8 +186,9 @@ class SharedProcessingModule(nn.Module):
                 nn.GELU(),
                 nn.Linear(64, self.d_model),
             )
-            nn.init.zeros_(self.length_cont_mlp[-1].weight)
-            nn.init.zeros_(self.length_cont_mlp[-1].bias)
+            length_cont_out = cast(nn.Linear, self.length_cont_mlp[-1])
+            nn.init.zeros_(length_cont_out.weight)
+            nn.init.zeros_(length_cont_out.bias)
         if self.v2:
             half_d = self.d_model // 2
             self.junction_conv3 = nn.Conv1d(self.d_model, half_d, kernel_size=3, padding=1)
@@ -264,8 +269,9 @@ class SharedProcessingModule(nn.Module):
                 nn.GELU(),
                 nn.Linear(16, 1),
             )
-            nn.init.zeros_(self.source_expr_mlp[-1].weight)
-            nn.init.zeros_(self.source_expr_mlp[-1].bias)
+            source_expr_out = cast(nn.Linear, self.source_expr_mlp[-1])
+            nn.init.zeros_(source_expr_out.weight)
+            nn.init.zeros_(source_expr_out.bias)
             self.source_loc_table = nn.Parameter(torch.zeros(len(SOURCE_LOCALIZATIONS), 2))
             self.source_loc_tap_escape = nn.Parameter(torch.zeros(len(SOURCE_LOCALIZATIONS)))
 
@@ -695,9 +701,7 @@ class SharedProcessingModule(nn.Module):
 
     def compute_allele_invariant_batch(
         self,
-        items: list[
-            tuple[object, list[tuple[int, str, list[float]]], str, object, torch.Tensor | None]
-        ],
+        items: list[tuple[Any, list[tuple[int, str, list[float]]], str, Any, torch.Tensor | None]],
         token_states: dict[str, torch.Tensor],
         *,
         apc_states_mat: torch.Tensor | None = None,
@@ -711,10 +715,9 @@ class SharedProcessingModule(nn.Module):
         if not items:
             return {} if return_flat else []
         bsz = len(items)
-        ref = (
-            token_states.bucket_states[0]
-            if hasattr(token_states, "bucket_states")
-            else next(iter(token_states.values()))
+        bucket_states: Any = getattr(token_states, "bucket_states", None)
+        ref: torch.Tensor = (
+            bucket_states[0] if bucket_states is not None else next(iter(token_states.values()))
         )
         dev, dtype = ref.device, ref.dtype
         zero_scalar = ref.new_zeros(())
@@ -881,9 +884,10 @@ class SharedProcessingModule(nn.Module):
                     else 0.35 * torch.tanh(self.state_film(apc_states_mat))
                 )
             else:
-                has_state_idx = [i for i, it in enumerate(items) if it[4] is not None]
-                if has_state_idx:
-                    st_stack = torch.stack([items[i][4] for i in has_state_idx], dim=0)
+                state_pairs = [(i, it[4]) for i, it in enumerate(items) if it[4] is not None]
+                if state_pairs:
+                    has_state_idx = [i for i, _ in state_pairs]
+                    st_stack = torch.stack([st for _, st in state_pairs], dim=0)
                     st_film = (
                         0.60 * torch.asinh(self.state_film(st_stack))
                         if self.expressive_asinh
@@ -1200,7 +1204,7 @@ class SharedProcessingModule(nn.Module):
         affinity_direction: int,
         invariant: dict[str, Any],
         pmhc_hidden: torch.Tensor | None = None,
-        allele_groove_cache: dict[tuple[str, str], dict[str, torch.Tensor]] | None = None,
+        allele_groove_cache: dict[tuple[str, str], dict[str, torch.Tensor | None]] | None = None,
         stability_scores: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
         """Combine cached row-level supply with MHC-candidate-specific selection terms."""
@@ -1248,22 +1252,27 @@ class SharedProcessingModule(nn.Module):
                     pmhc_apc_scores = pmhc_apc_scores + self.compute_adaln_swiglu_pmhc(
                         pmhc_hidden, apc_vec
                     )
-            raw_gs = (g_cached["groove_proj"] * invariant["groove_apc_vec"]).sum(-1)
+            groove_proj = g_cached["groove_proj"]
+            edit_groove = g_cached["edit_groove"]
+            assert groove_proj is not None and edit_groove is not None
+            raw_gs = (groove_proj * invariant["groove_apc_vec"]).sum(-1)
             groove_shift = (
                 0.75 * torch.asinh(raw_gs) if self.expressive_asinh else 0.15 * torch.tanh(raw_gs)
             )
-            raw_ea = (g_cached["edit_groove"] * invariant["edit_apc_vec"]).sum(-1)
+            raw_ea = (edit_groove * invariant["edit_apc_vec"]).sum(-1)
             edit_alpha = (
                 0.60 * torch.asinh(raw_ea) if self.expressive_asinh else 0.25 * torch.tanh(raw_ea)
             )
         tb_lvl = float(invariant.get("tapbpr_level", 0.0))
-        if self.composable_pathways and tb_lvl > 0.0 and g_cached.get("tapbpr_edit") is not None:
-            edit_alpha = edit_alpha + tb_lvl * g_cached["tapbpr_edit"]
+        tapbpr_edit = g_cached.get("tapbpr_edit")
+        if self.composable_pathways and tb_lvl > 0.0 and tapbpr_edit is not None:
+            edit_alpha = edit_alpha + tb_lvl * tapbpr_edit
 
         locus_shift = zero
         raw_hla = invariant["raw_hla"]
         if raw_hla is not None and mhc_class == "I":
             locus_gates = g_cached["locus_gates"]
+            assert locus_gates is not None
             locus_gains = nonneg_bounded(self.hla_locus_gain, cap=0.60)
             locus_shift = (locus_gates * locus_gains * raw_hla).sum(-1)
 

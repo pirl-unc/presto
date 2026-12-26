@@ -41,7 +41,21 @@ class SinusoidalPE(nn.Module):
         Returns:
             (batch, seq_len, d_model)
         """
-        x = x + self.pe[:, : x.size(1)]
+        seq_len = x.size(1)
+        if seq_len <= self.pe.size(1):
+            pe = self.pe[:, :seq_len]
+        else:
+            d_model = self.pe.size(2)
+            position = torch.arange(0, seq_len, dtype=x.dtype, device=x.device).unsqueeze(1)
+            div_term = torch.exp(
+                torch.arange(0, d_model, 2, dtype=x.dtype, device=x.device)
+                * (-math.log(10000.0) / d_model)
+            )
+            pe_ext = torch.zeros(seq_len, d_model, dtype=x.dtype, device=x.device)
+            pe_ext[:, 0::2] = torch.sin(position * div_term)
+            pe_ext[:, 1::2] = torch.cos(position * div_term)
+            pe = pe_ext.unsqueeze(0)
+        x = x + pe
         return self.dropout(x)
 
 

@@ -25,7 +25,7 @@ from __future__ import annotations
 from functools import lru_cache
 import logging
 import math
-from typing import Any, Callable
+from typing import Any, Callable, cast
 
 import torch
 import torch.nn as nn
@@ -1231,6 +1231,8 @@ class IMGTPocketCrossInteraction(nn.Module):
          `O(1)` step-1 gradients.
     """
 
+    pocket_slot_idx: torch.Tensor
+
     def __init__(
         self,
         d_model: int,
@@ -1302,8 +1304,9 @@ class IMGTPocketCrossInteraction(nn.Module):
             nn.LayerNorm(self.d_model),
             nn.Linear(self.d_model, self.d_model),
         )
-        nn.init.zeros_(self.direct_mlp[-1].weight)
-        nn.init.zeros_(self.direct_mlp[-1].bias)
+        direct_out = cast(nn.Linear, self.direct_mlp[-1])
+        nn.init.zeros_(direct_out.weight)
+        nn.init.zeros_(direct_out.bias)
 
     def forward(
         self,
@@ -1380,6 +1383,7 @@ class IMGTPocketCrossInteraction(nn.Module):
             pocket_direct_u = self.direct_pocket_emb(pocket_ids_u).reshape(u_cnt, -1)
             pocket_direct = pocket_direct_u.index_select(0, allele_indices)
         else:
+            assert pan_groove_ids is not None
             groove_raw = self.groove_norm(
                 self.groove_aa_emb(pan_groove_ids) + self.slot_pos_emb.weight.unsqueeze(0)
             )
@@ -1416,6 +1420,10 @@ class IMGTPocketCrossInteraction(nn.Module):
 
 class _SingleClassPocketBilinear(nn.Module):
     """Unblurred 9-pocket x S-IMGT-slot bilinear contact-energy + PFR scalar head for one class."""
+
+    _p9_idx: torch.Tensor
+    _anchor_slots: torch.Tensor
+    _s_idx: torch.Tensor
 
     def __init__(
         self,
@@ -1457,8 +1465,9 @@ class _SingleClassPocketBilinear(nn.Module):
         # Zero-init final projections -> exact 0.0 step-0 warm-start perturbation
         nn.init.zeros_(self.linear_energy.weight)
         nn.init.zeros_(self.linear_energy.bias)
-        nn.init.zeros_(self.mlp[-1].weight)
-        nn.init.zeros_(self.mlp[-1].bias)
+        mlp_out = cast(nn.Linear, self.mlp[-1])
+        nn.init.zeros_(mlp_out.weight)
+        nn.init.zeros_(mlp_out.bias)
         # Non-persistent index buffers (avoid per-bucket arange/tensor H2D calls)
         self.register_buffer(
             "_p9_idx", torch.arange(9, dtype=torch.long).unsqueeze(0), persistent=False
@@ -1668,6 +1677,8 @@ class DirectPocketBilinearHead(nn.Module):
     (improving both full Class II and zero-shot Leave-Allele-Out generalization).
     """
 
+    pocket_slot_idx: torch.Tensor
+
     def __init__(
         self,
         mhc_classes: tuple[str, ...] = ("I", "II"),
@@ -1733,8 +1744,9 @@ class DirectPocketBilinearHead(nn.Module):
                 nn.GELU(),
                 nn.Linear(32, int(d_rank) + 1),
             )
-            nn.init.zeros_(self.len_cont_net[-1].weight)
-            nn.init.zeros_(self.len_cont_net[-1].bias)
+            len_cont_out = cast(nn.Linear, self.len_cont_net[-1])
+            nn.init.zeros_(len_cont_out.weight)
+            nn.init.zeros_(len_cont_out.bias)
             self.len_cont_linear = nn.Linear(self.n_pocket_slots, 1, bias=False)
             nn.init.normal_(self.len_cont_linear.weight, std=1.0 / math.sqrt(self.n_pocket_slots))
 
@@ -1803,6 +1815,8 @@ class IMGTPocketAlleleEncoder(nn.Module):
     exact `0.0` step-0 warm-start perturbation with immediate `O(1)` step-1 gradients.
     """
 
+    pocket_slot_idx: torch.Tensor
+
     def __init__(
         self,
         d_model: int,
@@ -1830,8 +1844,9 @@ class IMGTPocketAlleleEncoder(nn.Module):
             nn.LayerNorm(self.d_model),
             nn.Linear(self.d_model, self.d_model),
         )
-        nn.init.zeros_(self.mlp[-1].weight)
-        nn.init.zeros_(self.mlp[-1].bias)
+        mlp_out = cast(nn.Linear, self.mlp[-1])
+        nn.init.zeros_(mlp_out.weight)
+        nn.init.zeros_(mlp_out.bias)
 
     def forward(self, pan_groove_ids: torch.Tensor, mhc_class: str) -> torch.Tensor:
         """pan_groove_ids: (202,) or (B, 202) -> (d_model,) or (B, d_model)."""
@@ -1853,6 +1868,8 @@ class IMGTPocketScalarOffset(nn.Module):
     (`qual_binding_allele_offset`) so those assays transfer pure within-allele motif
     ranking into `pmhc_binding` without warping calibrated quantitative `IC50` intercepts.
     """
+
+    pocket_slot_idx: torch.Tensor
 
     def __init__(
         self,
@@ -1880,8 +1897,9 @@ class IMGTPocketScalarOffset(nn.Module):
             nn.Dropout(dropout),
             nn.Linear(self.d_hidden, 1),
         )
-        nn.init.zeros_(self.mlp[-1].weight)
-        nn.init.zeros_(self.mlp[-1].bias)
+        mlp_out = cast(nn.Linear, self.mlp[-1])
+        nn.init.zeros_(mlp_out.weight)
+        nn.init.zeros_(mlp_out.bias)
 
     def forward(self, pan_groove_ids: torch.Tensor, mhc_class: str) -> torch.Tensor:
         """pan_groove_ids: (202,) or (B, 202) -> scalar or (B,)."""
@@ -1934,12 +1952,13 @@ class _PocketTaskReadout(nn.Module):
             )
             nn.init.zeros_(lin.weight)
             nn.init.zeros_(lin.bias)
-            nn.init.zeros_(mlp[-1].weight)
-            nn.init.zeros_(mlp[-1].bias)
+            mlp_out = cast(nn.Linear, mlp[-1])
+            nn.init.zeros_(mlp_out.weight)
+            nn.init.zeros_(mlp_out.bias)
             self.by_class[cls] = nn.ModuleDict({"linear": lin, "mlp": mlp})
 
     def forward(self, flat: torch.Tensor, mhc_class: str) -> torch.Tensor:
-        head = self.by_class[mhc_class]
+        head = cast(nn.ModuleDict, self.by_class[mhc_class])
         return (
             self.shared_linear(flat).squeeze(-1)
             + head["linear"](flat).squeeze(-1)
@@ -1957,6 +1976,11 @@ class UnifiedPocketBilinearBasis(nn.Module):
     task readouts (`affinity`, `stability`, `elution`) with configurable `elution` gradient
     scaling so MS elution sharpens rare-allele MHC pocket embeddings without drowning IC50.
     """
+
+    pocket_slot_idx: torch.Tensor
+    _p9_idx: torch.Tensor
+    _anchor_slots: torch.Tensor
+    _s_idx: torch.Tensor
 
     def __init__(
         self,
@@ -2125,6 +2149,7 @@ class UnifiedPocketBilinearBasis(nn.Module):
             mb = mhc_bias_tbl[s_idx_u, unique_pocket_ids].sum(-1).index_select(0, allele_indices)
             e_mat = torch.bmm(u, v_u.index_select(0, allele_indices).transpose(1, 2)) * inv_sqrt_r
         else:
+            assert pan_groove_ids is not None
             pocket_ids = pan_groove_ids.index_select(1, self.pocket_slot_idx)
             s_idx = self._s_idx.expand(bsz, -1)
             v = mhc_v[s_idx, pocket_ids]

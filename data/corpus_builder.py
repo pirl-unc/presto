@@ -39,7 +39,7 @@ import re
 import shutil
 import time
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, cast
 import zipfile
 
 import pandas as pd
@@ -686,7 +686,7 @@ def _build_line_apm_expression(bundle_dir: Path) -> dict[str, dict[str, dict[str
     for row in df.itertuples(index=False):
         lk = _s(row.line_key)
         gn = _s(row.gene_name)
-        tpm = float(row.tpm)
+        tpm = float(cast(Any, row.tpm))
         if not lk or not gn or not math.isfinite(tpm) or tpm < 0:
             continue
         out[lk][gn] = {
@@ -832,7 +832,7 @@ def _build_sample_context_cache(
     ]
     sdf = pd.read_parquet(samp_path, columns=want).drop_duplicates("sample_id")
     cache: dict[str, dict[str, Any]] = {}
-    for rec in sdf.to_dict(orient="records"):
+    for rec in cast(list[dict[str, Any]], sdf.to_dict(orient="records")):
         sid = _s(rec.get("sample_id"))
         if not sid:
             continue
@@ -1503,7 +1503,7 @@ def _load_v12_binding_enrichment(
         ]
         if "provenance_id" in st_cols:
             sdf = pd.read_parquet(st_path, columns=st_cols)
-            for rec in sdf.to_dict(orient="records"):
+            for rec in cast(list[dict[str, Any]], sdf.to_dict(orient="records")):
                 pid = _s(rec.get("provenance_id"))
                 if not pid:
                     continue
@@ -1747,7 +1747,7 @@ def _build_binding_and_other_shards(
     # all valid concentration records in binding.parquet (never overrides explicit
     # inequalities; upgrades statistically confirmed unlabeled ceiling/floor heaps
     # to inclusive `>=` / `<=` bounds and writes a full audit receipt).
-    raw_records = df.to_dict(orient="records")
+    raw_records = cast(list[dict[str, Any]], df.to_dict(orient="records"))
     censor_policy = CensorScreenPolicy.lab_assay_default()
     censor_candidates: list[dict[str, Any]] = []
     seen_iris: set[str] = set()
@@ -2508,7 +2508,7 @@ def _build_tcell_and_tcr_shards(
         tcr_a: str,
         tcr_b: str,
         tcell_track: dict[str, str] | None,
-        tcell_intensity: str | None,
+        tcell_intensity: int | None,
         provenance: dict[str, Any],
         dedup_extra: tuple[Any, ...],
     ) -> None:

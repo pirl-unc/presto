@@ -13,6 +13,8 @@ Supports three modes:
 
 from __future__ import annotations
 
+from typing import cast
+
 import torch
 from torch import nn
 
@@ -131,14 +133,18 @@ class AssayMeasurementLayer(nn.Module):
             )
 
     def _log_scale_and_bias(self, endpoint, track=None):
-        log_s = self.scale_factors["endpoint"][endpoint]
-        bias = self.bias_factors["endpoint"][endpoint]
+        ep_scale = cast(nn.ParameterDict, self.scale_factors["endpoint"])
+        ep_bias = cast(nn.ParameterDict, self.bias_factors["endpoint"])
+        log_s = ep_scale[endpoint]
+        bias = ep_bias[endpoint]
         if track is not None:
             for axis in AXES[1:]:
                 val = getattr(track, axis, None)
-                if val is not None and val in self.scale_factors[axis]:
-                    log_s = log_s + self.scale_factors[axis][val]
-                    bias = bias + self.bias_factors[axis][val]
+                axis_scale = cast(nn.ParameterDict, self.scale_factors[axis])
+                if val is not None and val in axis_scale:
+                    axis_bias = cast(nn.ParameterDict, self.bias_factors[axis])
+                    log_s = log_s + axis_scale[val]
+                    bias = bias + axis_bias[val]
         return log_s, bias
 
     def signed_scale(self, endpoint, track=None):
@@ -165,15 +171,17 @@ class AssayMeasurementLayer(nn.Module):
             ar = allele_repr.to(device=dg.device, dtype=dg.dtype)
             for axis in ("mechanism", "detector"):
                 val = getattr(track, axis, None)
-                if val is not None and val in self.allele_method_weights[axis]:
-                    w = self.allele_method_weights[axis][val].to(device=dg.device, dtype=dg.dtype)
+                axis_weights = cast(nn.ParameterDict, self.allele_method_weights[axis])
+                if val is not None and val in axis_weights:
+                    w = axis_weights[val].to(device=dg.device, dtype=dg.dtype)
                     extra = extra + torch.dot(w, ar)
         if peptide and hasattr(self, "pep_artifact_weights"):
             phi = torch.tensor(peptide_biophys_25(peptide), device=dg.device, dtype=dg.dtype)
             for axis in AXES[1:]:
                 val = getattr(track, axis, None)
-                if val is not None and val in self.pep_artifact_weights[axis]:
-                    w = self.pep_artifact_weights[axis][val].to(device=dg.device, dtype=dg.dtype)
+                axis_weights = cast(nn.ParameterDict, self.pep_artifact_weights[axis])
+                if val is not None and val in axis_weights:
+                    w = axis_weights[val].to(device=dg.device, dtype=dg.dtype)
                     extra = extra + torch.dot(w, phi)
         return extra
 
@@ -199,7 +207,7 @@ class AssayMeasurementLayer(nn.Module):
             p.square().sum()
             for group in (self.pep_artifact_weights, self.allele_method_weights)
             for axis_dict in group.values()
-            for p in axis_dict.values()
+            for p in cast(nn.ParameterDict, axis_dict).values()
         ]
         if not terms:
             return torch.zeros(())
@@ -216,6 +224,7 @@ class AssayMeasurementLayer(nn.Module):
         peptide=None,
     ):
         if self.head_mode in ("monotone_scalar", "monotone_calibrated"):
+            assert self.decoder is not None
             dg = self.decoder(hidden).squeeze(-1)
             if direct_dg is not None:
                 dg = dg + direct_dg.to(dtype=dg.dtype)
@@ -230,11 +239,12 @@ class AssayMeasurementLayer(nn.Module):
         for axis in AXES:
             value = endpoint if axis == "endpoint" else getattr(track, axis, None)
             vector = (
-                self.factors[axis][value]
+                cast(nn.ParameterDict, self.factors[axis])[value]
                 if value is not None
                 else hidden.new_zeros(self.embedding_dim)
             )
             vectors.append(vector.expand(*hidden.shape[:-1], self.embedding_dim))
+        assert self.decoder is not None
         value = self.decoder(torch.cat(vectors, dim=-1)).squeeze(-1)
         out = OUTPUT_POLARITY.get(endpoint, 1) * value
         if direct_dg is not None:
@@ -262,6 +272,7 @@ class AssayMeasurementLayer(nn.Module):
         if not endpoint_tracks:
             return {}
         if self.head_mode in ("monotone_scalar", "monotone_calibrated"):
+            assert self.decoder is not None
             dg = self.decoder(hidden).squeeze(-1)
             if direct_dg is not None:
                 dg = dg + direct_dg.to(dtype=dg.dtype)
@@ -280,15 +291,18 @@ class AssayMeasurementLayer(nn.Module):
                 track.key: self.score(hidden, endpoint, track, direct_dg=direct_dg)
                 for track in endpoint_tracks
             }
-        ep_vec = self.factors["endpoint"][endpoint]
+        ep_vec = cast(nn.ParameterDict, self.factors["endpoint"])[endpoint]
+        prep_factors = cast(nn.ParameterDict, self.factors["preparation"])
+        mech_factors = cast(nn.ParameterDict, self.factors["mechanism"])
+        det_factors = cast(nn.ParameterDict, self.factors["detector"])
         track_vecs = torch.stack(
             [
                 torch.cat(
                     [
                         ep_vec,
-                        self.factors["preparation"][track.preparation],
-                        self.factors["mechanism"][track.mechanism],
-                        self.factors["detector"][track.detector],
+                        prep_factors[track.preparation],
+                        mech_factors[track.mechanism],
+                        det_factors[track.detector],
                     ],
                     dim=-1,
                 )
@@ -301,6 +315,7 @@ class AssayMeasurementLayer(nn.Module):
         tv_exp = track_vecs.view(t_count, *((1,) * (hidden.ndim - 1)), track_vecs.shape[-1]).expand(
             t_count, *hidden.shape[:-1], track_vecs.shape[-1]
         )
+        assert self.decoder is not None
         values = self.decoder(torch.cat([h_exp, tv_exp], dim=-1)).squeeze(-1)
         polarity = OUTPUT_POLARITY.get(endpoint, 1)
         if polarity != 1:

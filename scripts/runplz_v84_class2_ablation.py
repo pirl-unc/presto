@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import gzip
+import importlib
 import json
 import os
 from pathlib import Path
@@ -24,7 +25,36 @@ import random
 import time
 from typing import Any, Sequence
 
-from runplz import App, Image, ModalConfig
+
+def _load_runplz_bindings() -> tuple[Any, Any, Any]:
+    try:
+        mod = importlib.import_module("runplz")
+        return mod.App, mod.Image, mod.ModalConfig
+    except ModuleNotFoundError:
+
+        class _StubBuilder:
+            def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+                pass
+
+            def __getattr__(self, _name: str) -> Any:
+                return lambda *_a, **_kw: self
+
+        class _StubApp(_StubBuilder):
+            def function(self, *_args: Any, **_kwargs: Any) -> Any:
+                return lambda fn: fn
+
+            def local_entrypoint(self, *_args: Any, **_kwargs: Any) -> Any:
+                return lambda fn: fn
+
+        class _StubImage(_StubBuilder):
+            @classmethod
+            def from_registry(cls, *_args: Any, **_kwargs: Any) -> _StubImage:
+                return cls()
+
+        return _StubApp, _StubImage, _StubBuilder
+
+
+App, Image, ModalConfig = _load_runplz_bindings()
 
 VOLUME_NAME = os.environ.get("PRESTO_MODAL_VOLUME", "presto-checkpoints")
 REQUESTED_GPU = os.environ.get("PRESTO_GPU") or os.environ.get("PRESTO_MODAL_GPU") or "H100!"
@@ -845,7 +875,7 @@ def run_class2_ablation(
         }
         (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
         try:
-            import modal
+            modal = importlib.import_module("modal")
 
             modal.Volume.from_name(VOLUME_NAME).commit()
         except Exception:

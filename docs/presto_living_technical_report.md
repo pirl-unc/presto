@@ -6,7 +6,7 @@
 > - **Live Experiments Pending Integration:** `W7B1_datadriven_structural_priors` (Colab L4 #1), `W7B3_strong_decorr_sharpreg_priors` (Colab L4 #2), and Wave 8A (`W8A1_unified_groove_topo`, `W8A2_unified_groove_seqonly` — queued on Colab L4).
 > - **Companion Manuscript:** [`docs/presto_draft_preprint.md`](presto_draft_preprint.md)
 > - **Biological Priors & Causal Chains Audit:** [`docs/biological_priors_and_causal_chains.md`](biological_priors_and_causal_chains.md)
-> - **Canonical Experiment Registry:** [`experiments/experiment_log.md`](../experiments/experiment_log.md)
+> - **Canonical Experiment Registry:** [`experiments/experiment_log.md`](https://github.com/pirl-unc/presto/blob/main/experiments/experiment_log.md)
 
 ---
 
@@ -27,7 +27,7 @@ On our strictly embargoed multi-assay validation suite (zero exact, 8-mer, or Ha
 
 ## 2. Complete Model Inputs & Outputs Specification
 
-All inputs enter `Presto.forward(rows: Sequence[Observation])` via typed, validated dataclasses in [`data/modular.py`](../data/modular.py), [`data/assay_measurement.py`](../data/assay_measurement.py), [`data/tcell_assay.py`](../data/tcell_assay.py), and [`models/ms_assay.py`](../models/ms_assay.py). Provenance fields are strictly excluded from model features.
+All inputs enter `Presto.forward(rows: Sequence[Observation])` via typed, validated dataclasses in [`data/modular.py`](https://github.com/pirl-unc/presto/blob/main/data/modular.py), [`data/assay_measurement.py`](https://github.com/pirl-unc/presto/blob/main/data/assay_measurement.py), [`data/tcell_assay.py`](https://github.com/pirl-unc/presto/blob/main/data/tcell_assay.py), and [`models/ms_assay.py`](https://github.com/pirl-unc/presto/blob/main/models/ms_assay.py). Provenance fields are strictly excluded from model features.
 
 ### 2.1 Complete Model Inputs (`Observation`)
 
@@ -81,7 +81,7 @@ All inputs enter `Presto.forward(rows: Sequence[Observation])` via typed, valida
 |---|---|---|
 | `endpoint` | One of 21 named endpoints or 5 quantitative domain families (`<family>:<domain>`) — see Section 2.2 | Selects prediction head, loss family, and physical units |
 | `assay_method` | `AssayMethod(preparation, mechanism, detector, review_status)` (`preparation`: `purified\|cellular\|lysate\|unknown`; `mechanism`: `competitive\|direct\|stabilization\|refolding\|functional\|unknown`; `detector`: `radioactivity\|fluorescence\|elisa\|luminescence\|unknown`) | Selects counterfactual binding `AssayTrack` (Cheng–Prusoff tracer offset + bounded peptide-artifact residual) |
-| `context.ms_assay` | 7 categorical axes in [`models/ms_assay.py`](../models/ms_assay.py): `alkylation_state`, `labeling_chemistry`, `fragmentation_mode`, `acquisition_mode`, `ms1_resolution_tier`, `prep_protocol`, `search_mode` | Parameterizes factorized `MSAssayLayer` bias over 25-dim peptide biophysics; strictly `0.0` when all axes are `"unknown"` |
+| `context.ms_assay` | 7 categorical axes in [`models/ms_assay.py`](https://github.com/pirl-unc/presto/blob/main/models/ms_assay.py): `alkylation_state`, `labeling_chemistry`, `fragmentation_mode`, `acquisition_mode`, `ms1_resolution_tier`, `prep_protocol`, `search_mode` | Parameterizes factorized `MSAssayLayer` bias over 25-dim peptide biophysics; strictly `0.0` when all axes are `"unknown"` |
 | `tcell_track` | `TCellTrack(family, response, method)` (e.g., `pmhc_multimer`, `soluble_factor_release/ifng_release/elispot`, `activation_or_proliferation`, `cytotoxicity`) | Selects factorized T-cell assay readout track |
 | `tcell_intensity` | `int in {0, 1, 2}` (`low`, `intermediate`, `high`) or `None` | Conditional ordinal response intensity target on positive T-cell tracks |
 | `context.acquisition`, `context.observation`, `context.preparation` | `dict[str, float]` (+ corresponding `*_units`) | Numeric observation/acquisition/preparation covariates (e.g., sample depth, FDR) strictly on the observation side |
@@ -91,7 +91,7 @@ All inputs enter `Presto.forward(rows: Sequence[Observation])` via typed, valida
 
 ### 2.2 Complete Model Outputs (`Prediction`)
 
-`Presto.forward(rows)` returns one [`Prediction`](../models/presto.py#L1196-L1220) object per input `Observation`:
+`Presto.forward(rows)` returns one [`Prediction`](https://github.com/pirl-unc/presto/blob/main/models/presto.py#L1196-L1220) object per input `Observation`:
 
 #### A. Primary Prediction Targets (`Prediction.value` & `Prediction.reference_value`)
 | Endpoint Family | Named Endpoints | Unit / Scale | Physical Quantity Modeled |
@@ -241,7 +241,7 @@ Pooling heterogeneous T-cell assays masks dramatic assay-family differences (bas
 
 - [ ] Integrate final 2,000-step metrics for `W7B1_datadriven_structural_priors` (hit `IC50 II = 0.6155` at step 1,000 before 10h Colab cap) and `W7B3_strong_decorr_sharpreg_priors`.
 - [ ] Integrate **Wave 8A (`W8A1_unified_groove_topo` vs. `W8A2_unified_groove_seqonly`, live on Colab L4)** learned `(open_n, open_c, pref_core_len, bulge_stiffness, reg_beta_scale)` allele tables and `% bulge / % c_ext / % n_ext / % both_ext` register-mode breakdowns.
-- [ ] Implement **Wave 8B** ([spec](../experiments/agents/claude/plans/2026-12-11_wave8b-unified-causal-dag-trafficking-cd4cd8-spec.md)):
+- [ ] Implement **Wave 8B** ([spec](https://github.com/pirl-unc/presto/blob/main/experiments/agents/claude/plans/2026-12-11_wave8b-unified-causal-dag-trafficking-cd4cd8-spec.md)):
   - Unified single-pass full-DAG inference (`Presto.predict_all(...)`) emitting all latent biophysics, shared MHC-I/II binding assay tracks, processing, `Pres`, `MS_Obs`, and simultaneous `CD8+` & `CD4+` T-cell assay panels in one pass.
   - Learned `MHCTraffickingModule` predicting subcellular compartment / loading-pathway weights (`w_er_plc`, `w_tapbpr`, `w_endosomal_miic`, `w_tap_indep`) from `(groove1, groove2)` conditioned on APC cell type/state & delivery.
   - Distinct causal wiring per T-cell assay family (`pmhc_multimer` bypassing endogenous APC processing; functional assays reading delivery/APC-gated `Pres`) across simultaneous `CD8+` and `CD4+` outputs for any MHC input.

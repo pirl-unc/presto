@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 import gzip
 import hashlib
+import importlib
 import json
 import math
 import os
@@ -27,7 +28,36 @@ import sys
 import time
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
-from runplz import App, ColabConfig, Image, ModalConfig
+
+def _load_runplz_bindings() -> tuple[Any, Any, Any, Any]:
+    try:
+        mod = importlib.import_module("runplz")
+        return mod.App, mod.ColabConfig, mod.Image, mod.ModalConfig
+    except ModuleNotFoundError:
+
+        class _StubBuilder:
+            def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+                pass
+
+            def __getattr__(self, _name: str) -> Any:
+                return lambda *_a, **_kw: self
+
+        class _StubApp(_StubBuilder):
+            def function(self, *_args: Any, **_kwargs: Any) -> Any:
+                return lambda fn: fn
+
+            def local_entrypoint(self, *_args: Any, **_kwargs: Any) -> Any:
+                return lambda fn: fn
+
+        class _StubImage(_StubBuilder):
+            @classmethod
+            def from_registry(cls, *_args: Any, **_kwargs: Any) -> _StubImage:
+                return cls()
+
+        return _StubApp, _StubBuilder, _StubImage, _StubBuilder
+
+
+App, ColabConfig, Image, ModalConfig = _load_runplz_bindings()
 
 if TYPE_CHECKING:
     from presto.data.modular import MHCInput
@@ -1945,7 +1975,7 @@ def run_presto_v6(
         if vol is not None:
             return vol
         try:
-            import modal
+            modal = importlib.import_module("modal")
 
             vol = modal.Volume.from_name(VOLUME_NAME)
             return vol
