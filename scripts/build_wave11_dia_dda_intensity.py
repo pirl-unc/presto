@@ -327,12 +327,15 @@ def _sample_whole_runs(
 
 def build_wave11(
     out_dir: Path,
-    max_per_dataset: int = 120_000,
-    max_obs_per_dataset: int = 8_000,
+    max_per_dataset: int | None = None,
+    max_obs_per_dataset: int | None = None,
     embargo_dir: Path = Path("artifacts/presto-v41-omni-validation"),
     panels_dir: Path = Path("artifacts/presto-v41-omni-validation"),
     split_v2_dir: Path = Path("artifacts/2026-12-03_clean-disjoint-split-v2"),
     src_parquet: Path | None = None,
+    *,
+    max_rt_per_dataset: int | None = None,
+    max_im_per_dataset: int | None = None,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     if src_parquet is not None:
@@ -579,18 +582,23 @@ def build_wave11(
         obs_g = g[g["is_observed"]]
         if len(obs_g) < 50:
             continue
-        # Keep whole run_groups together so within-run ranking & LoD comparisons stay intact!
-        if len(g) > max_per_dataset:
+        # Lossless by default (max_per_dataset=None); only cap when caller explicitly requests one.
+        if (
+            max_per_dataset is not None
+            and int(max_per_dataset) > 0
+            and len(g) > int(max_per_dataset)
+        ):
+            cap_ds = int(max_per_dataset)
             rgs = list(g["run_group_id"].unique())
             rng.shuffle(rgs)
             kept: list[pd.DataFrame] = []
             tot = 0
             for rg in rgs:
                 sub = g[g["run_group_id"] == rg]
-                if tot + len(sub) > max_per_dataset and tot > 0:
+                if tot + len(sub) > cap_ds and tot > 0:
                     # Sample within the remaining run if single run is huge
-                    if tot < max_per_dataset // 2:
-                        kept.append(sub.sample(n=max_per_dataset - tot, random_state=42))
+                    if tot < cap_ds // 2:
+                        kept.append(sub.sample(n=cap_ds - tot, random_state=42))
                     break
                 kept.append(sub)
                 tot += len(sub)
@@ -637,18 +645,23 @@ def build_wave11(
     obs_train_cnt = 0
     obs_val_cnt = 0
     for ds, g in out_df.groupby("dataset_id", sort=True):
-        # Keep whole runs up to max_obs_per_dataset per dataset
+        # Lossless by default (max_obs_per_dataset=None); only cap when explicitly requested.
         sub_g = g
-        if len(sub_g) > max_obs_per_dataset:
+        if (
+            max_obs_per_dataset is not None
+            and int(max_obs_per_dataset) > 0
+            and len(sub_g) > int(max_obs_per_dataset)
+        ):
+            cap_obs = int(max_obs_per_dataset)
             rgs = list(sub_g["run_group_id"].unique())
             rng.shuffle(rgs)
             kept_o: list[pd.DataFrame] = []
             tot_o = 0
             for rg in rgs:
                 sr = sub_g[sub_g["run_group_id"] == rg]
-                if tot_o + len(sr) > max_obs_per_dataset and tot_o > 0:
-                    if tot_o < max_obs_per_dataset // 2:
-                        kept_o.append(sr.sample(n=max_obs_per_dataset - tot_o, random_state=42))
+                if tot_o + len(sr) > cap_obs and tot_o > 0:
+                    if tot_o < cap_obs // 2:
+                        kept_o.append(sr.sample(n=cap_obs - tot_o, random_state=42))
                     break
                 kept_o.append(sr)
                 tot_o += len(sr)
@@ -778,10 +791,11 @@ def build_wave11(
         obs_only = g[g["is_observed"]]
         if len(obs_only) == 0:
             continue
-        # LC retention time (up to 20,000 rows/dataset preserving whole runs!)
+        # LC retention time (lossless by default; whole-run cap only when explicitly requested)
         rt_sub = obs_only[obs_only["retention_time_min"].notna()]
         if len(rt_sub) >= 20:
-            rt_sub = _sample_whole_runs(rt_sub, 20_000, rng)
+            if max_rt_per_dataset is not None and int(max_rt_per_dataset) > 0:
+                rt_sub = _sample_whole_runs(rt_sub, int(max_rt_per_dataset), rng)
             for j, row in enumerate(rt_sub.itertuples(index=False)):
                 rt_v = float(cast(Any, row.retention_time_min))
                 if not np.isfinite(rt_v) or rt_v <= 0.0:
@@ -839,10 +853,11 @@ def build_wave11(
                     )
                 )
                 rt_cnt += 1
-        # Gas-phase TIMS ion mobility 1/K0 (up to 30,000 rows/dataset preserving whole runs!)
+        # Gas-phase TIMS ion mobility 1/K0 (lossless by default; cap only when explicitly requested)
         im_sub = obs_only[obs_only["ion_mobility_inv_k0"].notna()]
         if len(im_sub) >= 20:
-            im_sub = _sample_whole_runs(im_sub, 30_000, rng)
+            if max_im_per_dataset is not None and int(max_im_per_dataset) > 0:
+                im_sub = _sample_whole_runs(im_sub, int(max_im_per_dataset), rng)
             for j, row in enumerate(im_sub.itertuples(index=False)):
                 im_v = float(cast(Any, row.ion_mobility_inv_k0))
                 if not np.isfinite(im_v) or im_v <= 0.0:
@@ -910,6 +925,12 @@ def build_wave11(
     summary = {
         "source_parquet": str(src),
         "test_accessed": False,
+        "explicit_caps": {
+            "max_per_dataset": max_per_dataset,
+            "max_obs_per_dataset": max_obs_per_dataset,
+            "max_rt_per_dataset": max_rt_per_dataset,
+            "max_im_per_dataset": max_im_per_dataset,
+        },
         "protected_meta": prot_meta,
         "total_canonical_peptide_rows": total_canonical_rows,
         "fk_ms_sample_id_linked_rows": fk_linked_rows,
@@ -958,9 +979,18 @@ def main() -> None:
         type=Path,
         default=Path("artifacts/2026-12-16_wave11-dia-dda-intensity"),
     )
-    ap.add_argument("--max-per-dataset", type=int, default=120_000)
+    ap.add_argument("--max-per-dataset", type=int, default=None)
+    ap.add_argument("--max-obs-per-dataset", type=int, default=None)
+    ap.add_argument("--max-rt-per-dataset", type=int, default=None)
+    ap.add_argument("--max-im-per-dataset", type=int, default=None)
     args = ap.parse_args()
-    s = build_wave11(args.out_dir, max_per_dataset=args.max_per_dataset)
+    s = build_wave11(
+        args.out_dir,
+        max_per_dataset=args.max_per_dataset,
+        max_obs_per_dataset=args.max_obs_per_dataset,
+        max_rt_per_dataset=args.max_rt_per_dataset,
+        max_im_per_dataset=args.max_im_per_dataset,
+    )
     print(json.dumps({k: v for k, v in s.items() if k != "datasets"}, indent=2))
     print(
         f"Wrote {args.out_dir}/wave11_dia_dda_intensity.parquet & wave11_paired_dia_vs_dda.parquet"

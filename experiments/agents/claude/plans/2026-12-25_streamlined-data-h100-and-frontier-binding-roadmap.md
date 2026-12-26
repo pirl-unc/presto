@@ -2,8 +2,25 @@
 
 **Date:** 2026-12-25  
 **Owner:** Antigravity  
-**Status:** Planning & Issue Registration (Wave F `F1`–`F4` remains live on Modal `H100!`)  
-**Parent Presto Tracking:** [pirl-unc/presto#223](https://github.com/pirl-unc/presto/issues/223) *(plus new dedicated roadmap umbrella issue filed below)*
+**Status:** Active Implementation (Wave F stopped cleanly after matched Step `1,000`–`2,500`; Waves 1–4 implementation underway; **zero training runs until all of Waves 1–4 are complete**)  
+**Parent Presto Tracking:** [pirl-unc/presto#235](https://github.com/pirl-unc/presto/issues/235) *(linked from [#223](https://github.com/pirl-unc/presto/issues/223))*
+
+---
+
+## 0.5. Wave F Empirical Forensics & Actionable Plan Refinements (Post-Early-Stop Analysis)
+
+Stopping Wave F (`F1`–`F4`) cleanly at Step `1,000`–`2,500` saved `~$115` while yielding **five decisive empirical insights** that directly validate and sharpen Waves 1–4:
+
+1. **Empirical Proof of `#224`/`#230` Serial Allele-Loop Latency (`F2` vs `F1` vs `F3`):** At identical `bs=512` (`3,165` rows, `mb=1`), uncapped `F2` ran **1.5× slower** than capped `F1` (`5.4–6.97 s/step` vs `3.6–4.76 s/step`), whereas `F3` (`bs=1024`, `6,815` rows = `2×` rows + `2×` aux pairs) ran at `6.0–6.4 s/step` — actually *faster* than `F2` at Steps `1,250–1,500`! Uncapped shards draw from all `392+146` studies → more unique alleles per batch → more serial Python `for al_i in range(n_al)` GPU launches (`#224`). Eliminating `#224` + `#230` + enabling `torch.compile` + `k_uniform: 8 → 4` (`#226`) will also eliminate `F4`'s `mb=2.0` split (`L_15M`), unlocking **single-microbatch `L_15M` training on one H100**.
+2. **Rare-Allele Starvation, Cross-Species `Pig` Decay, and `CD8+ Multimer` Over-Epoching Validate Wave 2 (`#228`, `#229`, `#226`):**
+   - Rare Class II alleles stayed starved (`DPB1*01:01 = 0.00–0.13`, `DQB1*02:02 = 0.13–0.33`, `DRB1*12:01 = 0.13–0.20`) while mega-alleles hit `0.73–0.80` (`DPB1*11:01`, `DRB3*02:02`).
+   - Non-human `Pig SLA-1*04:01` decayed **−10 to −12 pp** late in training (`F1`: `99.6% → 86.1%`, `E6`: `97.5% → 85.8%`, `F4`: `88.4% → 84.9%`) as unstratified human mega-alleles overwhelmed minority species.
+   - `CD8+ Multimer` decayed on `F1` (`0.589 → 0.500` by Step 2,500) while `CD8+ Activation` soared (`0.662 → 0.761`), showing that `BatchRecipe` (`#227`/`#226`) must explicitly track and flag small-pool over-epoching and stratify T-cell pools by `tcell_assay_family`.
+3. **Stability Head Overfitting on `L_15M` & Multi-Pass Runs (`Clean HL II n=17` Monotonic Decay):** Every Wave F `M_5.3M` arm started at `+108%`–`+179%` SoTA on `Clean HL II (17)` at Step `500` then decayed monotonically (`F1`: `178.8% → 19.0%`; `E6`: `152.9% → 37.0%`), while higher-capacity `F4` (`L_15M`) collapsed *immediately* (`-18.0%` @500, `-27.5%` @1,000) even while hitting `#1` on `Exp HL I (1,214)` (`81.0%`) and `Jappe Tm (400)` (`151.5%`). **Root cause:** `thermodynamic_half_life_anchor` was OFF in Wave F, letting the unconstrained kinetic head memorize the ~30 clean Class II stability rows. **Plan update:** Wire `thermodynamic_half_life_anchor=True` + tight `half_life_kinetic_residual_bound=0.45` into the Wave 4 clean anchor & Tier-2 `L_15M` recipe (and monitor `Clean HL II` + `I__radioactivity__clean`).
+4. **Stage-3 Biological Causality Failure (`ko_cls2_b2m_spared = -2.0..-2.96`, `ko_cls2_hladoa_lift = -1.1..-2.06`):** Every arm (`E6`, `F1`–`F4`) failed both Class II KO causality checks and worsened over training because `ZeroAtWTContextModulator` applies an unconditional class-agnostic `beta = self.shift(z_ctx)` inside `pres_ctx_mod`, so overwhelmingly Class I `B2M` KO contrasts bleed a massive `-2.8` shift directly onto Class II. **Plan update:** Stratify `apc_perturbation_contrasts` cleanly in `BatchRecipe` (`#227`) AND add an opt-in openness/class-aware context modulation gate in `pres_ctx_mod` (zero-at-WT preserved, zero sequence-only class leakage because it routes through the sequence-derived groove openness `open_prob` / `z_pres_base`!).
+5. **Class II Physics Ceiling & `L_15M` Capacity Signal Validate Wave 4 (`G0`–`G4`):** `F4` (`L_15M`) jumped pure Class II binding physics `+5.0 pp` (`0.250 → 0.300`) and `IC50 II` `+3.0 pp` (`68.3% → 71.3%`, highest Step-1,000 pure `IC50 II` ever), yet pure Class II physics still lags presentation by `10–14 pp`. Screening `G0`–`G4` at `M_5.3M` in Tier 1 and scaling the winning binding architecture to single-microbatch `L_15M` in Tier 2 directly attacks this ceiling.
+
+---
 
 ---
 

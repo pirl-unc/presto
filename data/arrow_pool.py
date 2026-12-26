@@ -463,6 +463,28 @@ class ArrowObservationPool(Sequence[Observation]):
         """Inflate a sequence of raw indices (decompressing contiguous blocks once)."""
         return [self._materialize_bytes(b) for _, b in self._row_store.iter_bytes(raw_indices)]
 
+    def materialize_many_sorted(self, raw_indices: Sequence[int] | np.ndarray) -> list[Observation]:
+        """Inflate raw indices in sorted ZSTD block order, restoring caller order."""
+        arr = np.asarray(raw_indices, dtype=np.int64)
+        n = int(arr.size)
+        if n == 0:
+            return []
+        if n == 1:
+            return [self.materialize_raw(int(arr[0]))]
+        order = np.argsort(arr, kind="mergesort")
+        sorted_raw = arr[order]
+        out: list[Observation | None] = [None] * n
+        for pos, (_, raw_b) in enumerate(self._row_store.iter_bytes(sorted_raw)):
+            out[int(order[pos])] = self._materialize_bytes(raw_b)
+        return [o for o in out if o is not None]
+
+    def materialize_indices(self, local_indices: Sequence[int] | np.ndarray) -> list[Observation]:
+        """Inflate local pool indices using block-sorted ZSTD decompression."""
+        arr = np.asarray(local_indices, dtype=np.int64)
+        if arr.size == 0:
+            return []
+        return self.materialize_many_sorted(self._indices[arr])
+
     def __len__(self) -> int:
         return int(self._indices.size)
 
@@ -640,9 +662,16 @@ class ArrowPoolView(Sequence[Observation]):
         if n == 0 or k <= 0:
             return []
         if k >= n:
-            return [self._pool.materialize_raw(int(i)) for i in self._raw_indices.tolist()]
+            return self._pool.materialize_many_sorted(self._raw_indices)
         chosen = rng.sample(range(n), k)
-        return [self._pool.materialize_raw(int(self._raw_indices[j])) for j in chosen]
+        return self._pool.materialize_many_sorted(self._raw_indices[chosen])
+
+    def materialize_indices(self, local_indices: Sequence[int] | np.ndarray) -> list[Observation]:
+        """Inflate local view indices using block-sorted ZSTD decompression."""
+        arr = np.asarray(local_indices, dtype=np.int64)
+        if arr.size == 0:
+            return []
+        return self._pool.materialize_many_sorted(self._raw_indices[arr])
 
     def first_column_value(self, col_name: str) -> Any:
         """Read a single summary-column value for the first element (zero JSON parsing)."""
@@ -836,6 +865,7 @@ class CyclicDeckRegistry:
                 tag = name
 
         out: list[_T] = []
+        mat_fn = getattr(seq, "materialize_indices", None)
         rem = k_req
         while rem > 0:
             avail = n - pos
@@ -845,8 +875,11 @@ class CyclicDeckRegistry:
                 avail = n
             take = min(rem, avail)
             idxs = perm[pos : pos + take]
-            for idx in idxs:
-                out.append(seq[int(idx)])
+            if callable(mat_fn):
+                out.extend(mat_fn(idxs))
+            else:
+                for idx in idxs:
+                    out.append(seq[int(idx)])
             pos += take
             rem -= take
             total_draws += take
@@ -1105,7 +1138,7 @@ def build_elut_ii_diversity_samplers(
         mk = _row_mhc_bucket_key(d)
         plen = int(lens[raw_i]) if lens is not None else len(str(d.get("peptide") or ""))
         is_mono = (int(nals[raw_i]) == 1) if nals is not None else (mk[0] == "m")
-        is_short = 11 <= plen <= 14
+        is_short = plen <= 14
         is_long = plen >= 15
         maps["all_any"].setdefault(mk, []).append(raw_i)
         if is_short:
@@ -1171,12 +1204,19 @@ class ArrowNestedSetSampler:
         allele_pair_arrays: Sequence[np.ndarray],
         *,
         power: float = 0.5,
+        cyclic: bool = True,
+        seed: int = 42,
     ) -> None:
         self._pool = pool
         self._buckets = [np.asarray(a, dtype=np.int32) for a in allele_pair_arrays if len(a) > 0]
         self._total = sum(int(a.shape[0]) for a in self._buckets)
         weights = [float(a.shape[0]) ** float(power) for a in self._buckets]
         self._cum_weights = list(accumulate(weights)) if weights else []
+        self._cyclic = bool(cyclic)
+        self._np_rng = np.random.default_rng(int(seed))
+        self._perms: list[np.ndarray | None] = [None] * len(self._buckets)
+        self._cursors: list[int] = [0] * len(self._buckets)
+        self._draws: list[int] = [0] * len(self._buckets)
 
     def __len__(self) -> int:
         return self._total
@@ -1185,19 +1225,74 @@ class ArrowNestedSetSampler:
     def num_alleles(self) -> int:
         return len(self._buckets)
 
+    def _draw_bucket_rows(self, bi: int, k: int, rng: random.Random) -> np.ndarray:
+        n = int(self._buckets[bi].shape[0])
+        if n <= 0 or k <= 0:
+            return np.zeros((0,), dtype=np.int32)
+        if not self._cyclic:
+            self._draws[bi] += int(k)
+            return np.asarray([rng.randrange(n) for _ in range(k)], dtype=np.int32)
+        perm = self._perms[bi]
+        if perm is None or perm.size != n:
+            perm = np.arange(n, dtype=np.int32)
+            self._np_rng.shuffle(perm)
+            self._perms[bi] = perm
+            self._cursors[bi] = 0
+        pos = self._cursors[bi]
+        chunks: list[np.ndarray] = []
+        rem = int(k)
+        while rem > 0:
+            avail = n - pos
+            if avail <= 0:
+                self._np_rng.shuffle(perm)
+                pos = 0
+                avail = n
+            take = min(rem, avail)
+            chunks.append(perm[pos : pos + take].copy())
+            pos += take
+            rem -= take
+        self._cursors[bi] = pos
+        self._draws[bi] += int(k)
+        return chunks[0] if len(chunks) == 1 else np.concatenate(chunks, axis=0)
+
     def sample(self, rng: random.Random, n: int) -> list[tuple[Observation, Observation]]:
         if n <= 0 or not self._buckets:
             return []
         nb = len(self._buckets)
         chosen_bi = rng.choices(range(nb), cum_weights=self._cum_weights, k=int(n))
-        pairs: list[tuple[Observation, Observation]] = []
+        counts: dict[int, int] = {}
         for bi in chosen_bi:
+            counts[bi] = counts.get(bi, 0) + 1
+        raw_flat: list[int] = []
+        for bi, k in counts.items():
             arr = self._buckets[bi]
-            row_i = rng.randrange(int(arr.shape[0]))
-            s_idx = int(arr[row_i, 0])
-            l_idx = int(arr[row_i, 1])
-            pairs.append((self._pool.materialize_raw(s_idx), self._pool.materialize_raw(l_idx)))
-        return pairs
+            rows = self._draw_bucket_rows(bi, k, rng)
+            for ri in rows.tolist():
+                raw_flat.append(int(arr[ri, 0]))
+                raw_flat.append(int(arr[ri, 1]))
+        mats = self._pool.materialize_many_sorted(raw_flat)
+        return [(mats[i], mats[i + 1]) for i in range(0, len(mats), 2)]
+
+    def coverage_telemetry(self) -> dict[str, float | int | str]:
+        tot_draws = int(sum(self._draws))
+        if self._total <= 0 or not self._buckets:
+            return {
+                "stream_name": "class2_nested_set_pairs",
+                "total_rows": 0,
+                "num_strata": 0,
+                "total_draws": 0,
+                "overall_epochs": 0.0,
+                "unique_coverage_pct": 0.0,
+            }
+        uniq = sum(min(d, int(b.shape[0])) for d, b in zip(self._draws, self._buckets, strict=True))
+        return {
+            "stream_name": "class2_nested_set_pairs",
+            "total_rows": int(self._total),
+            "num_strata": len(self._buckets),
+            "total_draws": tot_draws,
+            "overall_epochs": round(float(tot_draws) / float(self._total), 4),
+            "unique_coverage_pct": round(100.0 * float(uniq) / float(self._total), 2),
+        }
 
 
 def build_nested_set_sister_sampler(
@@ -1206,8 +1301,10 @@ def build_nested_set_sister_sampler(
     kmer_len: int = 9,
     min_short_len: int = 10,
     min_len_diff: int = 1,
-    max_pairs_per_cluster: int = 3,
+    max_pairs_per_cluster: int | None = None,
     power: float = 0.5,
+    cyclic: bool = True,
+    seed: int = 42,
 ) -> ArrowNestedSetSampler:
     """Single-pass zero-RAM mining of monoallelic Class II exact-substring sister pairs."""
     nals = (
@@ -1286,7 +1383,7 @@ def build_nested_set_sister_sampler(
             added = 0
             # Pair shortest core-localized ligands with longer strict-containment sisters
             for si in range(len(members) - 1):
-                if added >= max_pairs_per_cluster:
+                if max_pairs_per_cluster is not None and added >= int(max_pairs_per_cluster):
                     break
                 lo = members[si]
                 # Prefer longest strict-containment sister first for maximal shift span
@@ -1298,15 +1395,16 @@ def build_nested_set_sister_sampler(
                         break
         if pairs_al:
             allele_arrays.append(np.asarray(pairs_al, dtype=np.int32))
-    return ArrowNestedSetSampler(elut_ii_pool, allele_arrays, power=power)
+    return ArrowNestedSetSampler(elut_ii_pool, allele_arrays, power=power, cyclic=cyclic, seed=seed)
 
 
 class ArrowQuantAlleleDiffSampler:
-    """Zero-RAM sampler of exact same-peptide cross-allele quantitative binding pairs.
+    """Zero-RAM cyclic sampler of exact same-peptide cross-allele quantitative binding pairs.
 
     Stores only compact ``int32`` index pairs ``(idx_a, idx_b)`` split into close same-locus
     alleles (high groove identity, e.g. DRB1*04:01 vs *04:05 differing at beta57/71/86) and
-    general allele pairs, materializing ``(obs_a, obs_b)`` lazily via ``ArrowObservationPool``.
+    general allele pairs, drawing via cyclic without-replacement decks and block-sorted ZSTD
+    materialization via ``ArrowObservationPool``.
     """
 
     def __init__(
@@ -1314,10 +1412,18 @@ class ArrowQuantAlleleDiffSampler:
         pool: ArrowObservationPool,
         hard_close_pairs: np.ndarray,
         general_pairs: np.ndarray,
+        *,
+        cyclic: bool = True,
+        seed: int = 42,
     ) -> None:
         self._pool = pool
         self._hard = np.asarray(hard_close_pairs, dtype=np.int32).reshape(-1, 2)
         self._general = np.asarray(general_pairs, dtype=np.int32).reshape(-1, 2)
+        self._cyclic = bool(cyclic)
+        self._np_rng = np.random.default_rng(int(seed))
+        self._perms: list[np.ndarray | None] = [None, None]
+        self._cursors: list[int] = [0, 0]
+        self._draws: list[int] = [0, 0]
 
     def __len__(self) -> int:
         return int(self._hard.shape[0] + self._general.shape[0])
@@ -1329,6 +1435,37 @@ class ArrowQuantAlleleDiffSampler:
             "general": int(self._general.shape[0]),
             "total": len(self),
         }
+
+    def _draw_slot_indices(self, slot: int, m: int, k: int, rng: random.Random) -> np.ndarray:
+        if m <= 0 or k <= 0:
+            return np.zeros((0,), dtype=np.int32)
+        if not self._cyclic:
+            self._draws[slot] += int(k)
+            if k <= m:
+                return np.asarray(rng.sample(range(m), k), dtype=np.int32)
+            return np.asarray([rng.randrange(m) for _ in range(k)], dtype=np.int32)
+        perm = self._perms[slot]
+        if perm is None or perm.size != m:
+            perm = np.arange(m, dtype=np.int32)
+            self._np_rng.shuffle(perm)
+            self._perms[slot] = perm
+            self._cursors[slot] = 0
+        pos = self._cursors[slot]
+        chunks: list[np.ndarray] = []
+        rem = int(k)
+        while rem > 0:
+            avail = m - pos
+            if avail <= 0:
+                self._np_rng.shuffle(perm)
+                pos = 0
+                avail = m
+            take = min(rem, avail)
+            chunks.append(perm[pos : pos + take].copy())
+            pos += take
+            rem -= take
+        self._cursors[slot] = pos
+        self._draws[slot] += int(k)
+        return chunks[0] if len(chunks) == 1 else np.concatenate(chunks, axis=0)
 
     def sample(
         self,
@@ -1349,20 +1486,41 @@ class ArrowQuantAlleleDiffSampler:
             n_hard = int(round(int(n) * float(hard_close_fraction)))
             n_hard = max(0, min(int(n), n_hard))
             n_gen = int(n) - n_hard
-        out: list[tuple[Observation, Observation]] = []
-        for arr, k in ((self._hard, n_hard), (self._general, n_gen)):
+        raw_flat: list[int] = []
+        for slot, arr, k in ((0, self._hard, n_hard), (1, self._general, n_gen)):
             m = int(arr.shape[0])
             if m == 0 or k <= 0:
                 continue
-            idxs = rng.sample(range(m), k) if k <= m else [rng.randrange(m) for _ in range(k)]
-            for ri in idxs:
-                out.append(
-                    (
-                        self._pool.materialize_raw(int(arr[ri, 0])),
-                        self._pool.materialize_raw(int(arr[ri, 1])),
-                    )
-                )
-        return out
+            idxs = self._draw_slot_indices(slot, m, k, rng)
+            for ri in idxs.tolist():
+                raw_flat.append(int(arr[ri, 0]))
+                raw_flat.append(int(arr[ri, 1]))
+        mats = self._pool.materialize_many_sorted(raw_flat)
+        return [(mats[i], mats[i + 1]) for i in range(0, len(mats), 2)]
+
+    def coverage_telemetry(self) -> dict[str, float | int | str]:
+        tot = len(self)
+        tot_draws = int(sum(self._draws))
+        if tot <= 0:
+            return {
+                "stream_name": "cross_allele_affinity_pairs",
+                "total_rows": 0,
+                "num_strata": 0,
+                "total_draws": 0,
+                "overall_epochs": 0.0,
+                "unique_coverage_pct": 0.0,
+            }
+        uniq = min(self._draws[0], int(self._hard.shape[0])) + min(
+            self._draws[1], int(self._general.shape[0])
+        )
+        return {
+            "stream_name": "cross_allele_affinity_pairs",
+            "total_rows": tot,
+            "num_strata": int(self._hard.shape[0] > 0) + int(self._general.shape[0] > 0),
+            "total_draws": tot_draws,
+            "overall_epochs": round(float(tot_draws) / float(tot), 4),
+            "unique_coverage_pct": round(100.0 * float(uniq) / float(tot), 2),
+        }
 
 
 def _groove_seq_identity(g1_a: str, g2_a: str, g1_b: str, g2_b: str) -> float:
@@ -1380,7 +1538,9 @@ def build_quant_allele_diff_sampler(
     ),
     min_diff_log10: float = 0.15,
     close_identity_threshold: float = 0.78,
-    max_pairs_per_group: int = 12,
+    max_pairs_per_group: int | None = None,
+    cyclic: bool = True,
+    seed: int = 42,
 ) -> ArrowQuantAlleleDiffSampler:
     """Single-pass zero-RAM index of exact same-peptide, same-head cross-allele binding pairs."""
     eps = bind_pool.column_pylist("endpoint") if "endpoint" in bind_pool._columns else None
@@ -1481,7 +1641,12 @@ def build_quant_allele_diff_sampler(
             continue
         # Prioritize closest homologous alleles with largest contrast signal
         cands.sort(key=lambda t: (t[0] >= close_identity_threshold, t[0], t[1]), reverse=True)
-        for ident, _dv, ia, ib in cands[: int(max_pairs_per_group)]:
+        sel_cands = (
+            cands[: int(max_pairs_per_group)]
+            if max_pairs_per_group is not None and int(max_pairs_per_group) > 0
+            else cands
+        )
+        for ident, _dv, ia, ib in sel_cands:
             if ident >= float(close_identity_threshold):
                 hard_list.append((ia, ib))
             else:
@@ -1491,4 +1656,4 @@ def build_quant_allele_diff_sampler(
         np.asarray(hard_list, dtype=np.int32) if hard_list else np.zeros((0, 2), dtype=np.int32)
     )
     gen_arr = np.asarray(gen_list, dtype=np.int32) if gen_list else np.zeros((0, 2), dtype=np.int32)
-    return ArrowQuantAlleleDiffSampler(bind_pool, hard_arr, gen_arr)
+    return ArrowQuantAlleleDiffSampler(bind_pool, hard_arr, gen_arr, cyclic=cyclic, seed=seed)

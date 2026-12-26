@@ -29,7 +29,7 @@ from ..data.biological_prior_negatives import (
     generate_apc_perturbation_counterfactuals,
     generate_cross_class_mhc_swaps,
 )
-from ..data.modular import Observation
+from ..data.modular import MHCInput, Observation
 
 SYNTHETIC_SCHEDULES: tuple[str, ...] = ("cosine_decay", "constant")
 
@@ -68,8 +68,9 @@ class SyntheticNegativeLayerer:
 
     def __init__(
         self,
-        train_rows: Iterable[Observation],
+        train_rows: Iterable[Observation] = (),
         *,
+        mhc_catalog: Iterable[MHCInput] | None = None,
         supported_interventions: Sequence[str] = (),
         avg_fraction: float = 0.15,
         schedule: str = "cosine_decay",
@@ -88,7 +89,20 @@ class SyntheticNegativeLayerer:
         self.include_invariance = bool(include_invariance)
         self.seed = int(seed)
         self.supported_interventions = tuple(supported_interventions)
-        self.mhc_pools = collect_mhc_pools_by_class(list(train_rows))
+        if mhc_catalog is not None:
+            pools: dict[str, list[MHCInput]] = {"I": [], "II": []}
+            seen: set[tuple[str, str, str]] = set()
+            for m in mhc_catalog:
+                cls_k = str(m.class_override or m.mhc_class or "").upper()
+                if cls_k not in ("I", "II") or not m.groove1 or not m.groove2:
+                    continue
+                key = (cls_k, m.groove1, m.groove2)
+                if key not in seen:
+                    seen.add(key)
+                    pools[cls_k].append(m)
+            self.mhc_pools = pools
+        else:
+            self.mhc_pools = collect_mhc_pools_by_class(list(train_rows))
         self.counts: Counter[str] = Counter()
         self._counts_lock = threading.Lock()
 

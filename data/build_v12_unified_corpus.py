@@ -95,6 +95,7 @@ UNIFIED_REQUIRED_FILES: tuple[str, ...] = (
     "binding_and_stability_cls2.parquet",
     "elution_ms_positives_cls1.parquet",
     "elution_ms_positives_cls2.parquet",
+    "elution_ms_untyped_mhc.parquet",
     "tcell_and_tcr_cls1.parquet",
     "tcell_and_tcr_cls2.parquet",
     "bulk_proteomics_4enzyme_v1.parquet",
@@ -586,6 +587,12 @@ def build_unified_v12_corpus(
     }
     receipt_path = out_dir / "unified_corpus_receipt.json"
     receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    from .corpus_loader import write_corpus_manifest
+
+    write_corpus_manifest(
+        out_dir,
+        extra_meta={"hitlist_version": hitlist_ver, "unified_receipt": receipt_path.name},
+    )
     print(
         f"\n[v12-unified] COMPLETE in {receipt['total_elapsed_s']}s -> {receipt_path}",
         flush=True,
