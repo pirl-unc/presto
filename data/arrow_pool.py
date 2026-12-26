@@ -721,6 +721,7 @@ class _ColumnarArrowRowStore:
             "line_key",
             "parent_line_key",
             "wt_peptide",
+            "peptide_proforma",
             "peptide_modifications",
             "has_ptm",
             "mhc_resolution_status",

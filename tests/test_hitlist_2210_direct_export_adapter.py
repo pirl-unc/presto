@@ -331,6 +331,7 @@ def _write_hitlist_2210_fixture(root: Path) -> Path:
             "run_group_id": ["lc1"],
             "split": ["train"],
             "peptide": ["GILGFVFTL"],
+            "peptide_proforma": ["GILGFVFTL"],
             "mhc_ids": pa.array([[]], type=pa.list_(pa.int32())),
             "mhc_class": [""],
             "value": pa.array([45.2], type=pa.float64()),
@@ -349,6 +350,7 @@ def _write_hitlist_2210_fixture(root: Path) -> Path:
             "run_group_id": ["tims1"],
             "split": ["train"],
             "peptide": ["GILGFVFTL"],
+            "peptide_proforma": ["GILGFVFTL"],
             "mhc_ids": pa.array([[]], type=pa.list_(pa.int32())),
             "mhc_class": [""],
             "value": pa.array([0.92], type=pa.float64()),
@@ -489,6 +491,7 @@ def test_hitlist_2210_all_12_modalities_contrasts_embargo_and_v8_step(tmp_path: 
     assert qms[2].qualifier == "=" and qms[2].value == pytest.approx(20.0 * math.log10(2.0))
     assert qms[3].qualifier == "<" and qms[3].value == pytest.approx(0.0)
     assert loaded.streams["ms_retention_time"][0].endpoint == "ms_quantity:retention_time"
+    assert loaded.streams["ms_retention_time"][0].provenance["peptide_proforma"] == "GILGFVFTL"
     assert loaded.streams["ms_ion_mobility"][0].endpoint == "ms_quantity:ion_mobility"
     assert loaded.streams["yeast_display_binding"][0].endpoint == "pmhc_quantity:yeast_display"
     assert loaded.streams["nk_receptor_binding"][0].endpoint == "pmhc_quantity:nk_nkg2a"
