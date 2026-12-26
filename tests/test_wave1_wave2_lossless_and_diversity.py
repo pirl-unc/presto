@@ -914,3 +914,152 @@ def test_columnar_arrow_store_fast_to_dict_parity_and_embargo_cache(tmp_path: Pa
     assert len(pos_keys) == 2
     mono_s, _ = build_elut_i_diversity_samplers(pool, power=0.70, cyclic=True, seed=1)
     assert len(mono_s.sample(random.Random(1), 2)) == 2
+
+
+def test_hitlist_2_210_directory_layout_and_flat_covariates(tmp_path: Path) -> None:
+    """Verify full parity with Hitlist 2.210.0 (#1730) observations/<modality>.parquet layout."""
+    exp_dir = tmp_path / "hitlist_2_210"
+    obs_dir = exp_dir / "observations"
+    obs_dir.mkdir(parents=True)
+    m1 = _mhc("I", "HLA-A*02:01")
+    m2 = _mhc("II", "HLA-DRB1*01:01")
+
+    pq.write_table(
+        pa.table(
+            {
+                "mhc_id": pa.array([0, 1], type=pa.int32()),
+                "canonical_allele": ["HLA-A*02:01", "HLA-DRB1*01:01"],
+                "mhc_class": ["I", "II"],
+                "gene": ["HLA-A", "HLA-DRB1"],
+                "species": ["human", "human"],
+                "species_category": ["human", "human"],
+                "is_mutant": [False, False],
+                "groove1": [m1.groove1, m2.groove1],
+                "groove2": [m1.groove2, m2.groove2],
+                "stalk1": [m1.stalk1, m2.stalk1],
+                "stalk2": [m1.stalk2, m2.stalk2],
+                "binding_groove": ["A" * 87, "A" * 87],
+                "groove_surface": ["B" * 40, "B" * 40],
+                "aliases": ["A2", "DR1"],
+            }
+        ),
+        exp_dir / "mhc_catalog.parquet",
+    )
+
+    # Modality 1: class1_elution_ms with flat 10-axis MS, species_*, source_log2_tpm, KO machinery
+    pq.write_table(
+        pa.table(
+            {
+                "observation_id": ["e1", "e2"],
+                "modality": ["class1_elution_ms", "class1_elution_ms"],
+                "endpoint": ["elution_observation", "elution_observation"],
+                "study_id": ["pmid:111", "pmid:111"],
+                "dataset_id": ["ds_elut", "ds_elut"],
+                "split": ["train", "train"],
+                "peptide": ["GILGFVFTL", "NLVPMVATV"],
+                "mhc_ids": pa.array([[0], [0]], type=pa.list_(pa.int32())),
+                "mhc_class": ["I", "I"],
+                "value": pa.array([1.0, 1.0], type=pa.float64()),
+                "qualifier": ["=", "="],
+                "unit": ["binary", "binary"],
+                "source_log2_tpm": pa.array([4.0, None], type=pa.float32()),
+                "species_apc": ["human", "human"],
+                "species_mhc": ["human", "human"],
+                "species_antigen": ["virus", "human"],
+                "ms_acquisition_scheme": ["dia_pasef", "dda"],
+                "ms_analyzer_family": ["timstof", "orbitrap_high_res"],
+                "ms_ion_mobility": ["tims_pasef", "none"],
+                "ms_fragmentation_mode": ["hcd", "unknown"],
+                "active_machinery": ["TAP1;ERAP1", "proteasome"],
+                "absent_machinery": ["B2M", "ERAP1;TAP1"],
+                "perturbation_mode": ["knockout", "cell_free"],
+                "perturbation_target": ["B2M", ""],
+                "cytokines": ["IFNG", ""],
+                "delivery_mode": ["endogenous", "unknown"],
+            }
+        ),
+        obs_dir / "class1_elution_ms.parquet",
+    )
+
+    # Modality 2: binding_and_stability (multi-stream split into IC50 II + stability)
+    pq.write_table(
+        pa.table(
+            {
+                "observation_id": ["b1", "s1"],
+                "modality": ["binding_and_stability", "binding_and_stability"],
+                "endpoint": ["ic50", "half_life"],
+                "study_id": ["pmid:222", "pmid:333"],
+                "dataset_id": ["ds_ba", "ds_hl"],
+                "split": ["train", "train"],
+                "peptide": ["PKYVKQNTLKLAT", "GILGFVFTL"],
+                "mhc_ids": pa.array([[1], [0]], type=pa.list_(pa.int32())),
+                "mhc_class": ["II", "I"],
+                "value": pa.array([12.5, 180.0], type=pa.float64()),
+                "qualifier": ["=", "="],
+                "unit": ["nM", "min"],
+                "assay_preparation": ["purified", "purified"],
+                "assay_mechanism": ["competitive", "stabilization"],
+                "assay_detector": ["fluorescence", "radioactivity"],
+                "unit_review_status": ["verified", "database_curated"],
+                "temperature_c": pa.array([37.0, 37.0], type=pa.float32()),
+                "ph": pa.array([7.4, 7.2], type=pa.float32()),
+            }
+        ),
+        obs_dir / "binding_and_stability.parquet",
+    )
+
+    (exp_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "format": "hitlist-training-export-v1",
+                "zero_export_caps": True,
+                "n_total_observations": 4,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert is_hitlist_unified_export_dir(exp_dir)
+    loaded = load_hitlist_unified_export(exp_dir, split="train")
+    assert loaded.total_loaded_rows == 4
+    assert set(loaded.streams.keys()) == {
+        "class1_elution_ms",
+        "class2_quantitative_affinity",
+        "peptide_mhc_stability",
+    }
+
+    r_ko, r_cellfree = loaded.streams["class1_elution_ms"].materialize_indices([0, 1])
+    assert r_ko.context.ms_assay["acquisition_scheme"] == "dia_pasef"
+    assert r_ko.context.ms_assay["analyzer_family"] == "timstof"
+    assert r_ko.context.ms_assay["ion_mobility"] == "tims_pasef"
+    assert r_ko.context.species == {
+        "apc": "human",
+        "mhc1": "human",
+        "mhc2": "human",
+        "antigen": "virus",
+    }
+    assert r_ko.context.source_expression == pytest.approx(15.0)  # 2**4 - 1
+    assert r_ko.context.delivery == "endogenous"
+    assert r_ko.context.components["B2M"].state == "lost"
+    assert r_ko.context.components["TAP1"].state == "intact"
+    assert r_ko.context.cytokines["IFNG"].state == "present"
+    # Causal KO invariant: cell-free absent_machinery NEVER creates Component(state="lost")!
+    assert "ERAP1" not in r_cellfree.context.components
+    assert r_cellfree.context.processing_pathways["erap_trimming"].state == "absent"
+    assert "fragmentation_mode" not in r_cellfree.context.ms_assay  # "unknown" omitted
+
+    r_ba = loaded.streams["class2_quantitative_affinity"][0]
+    assert r_ba.assay_method is not None
+    assert r_ba.assay_method.preparation == "purified"
+    assert r_ba.assay_method.mechanism == "competitive"
+    assert r_ba.assay_method.detector == "fluorescence"
+    assert r_ba.context.preparation["temperature_c"] == pytest.approx(37.0)
+    assert r_ba.context.preparation["ph"] == pytest.approx(7.4)
+
+    # Explicitly capped export fails fast
+    (exp_dir / "manifest.json").write_text(
+        json.dumps({"zero_export_caps": False, "n_total_observations": 4}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="zero_export_caps"):
+        load_hitlist_unified_export(exp_dir, split="train")

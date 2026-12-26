@@ -1646,6 +1646,7 @@ def run_presto_v6(
     stratified_primary_sampling: bool = True,
     primary_stratify_mode: str = "exogenous",
     primary_stratify_power: float = 0.70,
+    class1_quant_stratify_power: float = 0.0,
     elut_i_mono_frac: float = 0.35,
     cyclic_epoch_sampling: bool = True,
     scale_aux_with_batch_size: bool = True,
@@ -1971,6 +1972,8 @@ def run_presto_v6(
             extra_id_cfg["strat_mode"] = strat_mode_norm
         if abs(float(primary_stratify_power) - 0.5) > 1e-6:
             extra_id_cfg["strat_pow"] = float(primary_stratify_power)
+        if float(class1_quant_stratify_power) > 0.0:
+            extra_id_cfg["c1q_pow"] = float(class1_quant_stratify_power)
         if abs(float(elut_i_mono_frac) - 0.35) > 1e-6:
             extra_id_cfg["e1_mono_f"] = float(elut_i_mono_frac)
     if bool(cyclic_epoch_sampling):
@@ -2925,12 +2928,18 @@ def run_presto_v6(
     if bool(stratified_primary_sampling):
         t_div = time.monotonic()
         p_pow = float(primary_stratify_power)
+        c1q_pow = (
+            float(class1_quant_stratify_power)
+            if float(class1_quant_stratify_power) > 0.0
+            else p_pow
+        )
         strat_mode_norm = str(primary_stratify_mode or "exogenous").strip().lower()
         exo_only = strat_mode_norm == "exogenous"
         aff_qi_div, aff_li_div = build_binding_diversity_samplers(
             bind_i,
             quant_endpoints=_aff_q_eps,
             power=p_pow,
+            quant_power=c1q_pow,
             exogenous_only=exo_only,
             cyclic=bool(cyclic_epoch_sampling),
             seed=int(seed) + 101,
@@ -4743,6 +4752,18 @@ def run_presto_v6(
                 "class1_elution_ms_mono": elut_i_mono_div,
                 "class1_elution_ms_multi": elut_i_multi_div,
                 "class2_elution_ms": elut_ii_div["all_any"] if elut_ii_div is not None else None,
+                "class2_elution_ms_mono_short": (
+                    elut_ii_div["mono_short"] if elut_ii_div is not None else None
+                ),
+                "class2_elution_ms_mono_long": (
+                    elut_ii_div["mono_long"] if elut_ii_div is not None else None
+                ),
+                "class2_elution_ms_all_short": (
+                    elut_ii_div["all_short"] if elut_ii_div is not None else None
+                ),
+                "class2_elution_ms_all_long": (
+                    elut_ii_div["all_long"] if elut_ii_div is not None else None
+                ),
                 "class1_quantitative_affinity": aff_qi_div,
                 "class1_qualitative_binding": aff_li_div,
                 "class2_quantitative_affinity": aff_qii_div,
@@ -4903,6 +4924,7 @@ def main(
     stratified_primary_sampling: bool = True,
     primary_stratify_mode: str = "exogenous",
     primary_stratify_power: float = 0.70,
+    class1_quant_stratify_power: float = 0.0,
     elut_i_mono_frac: float = 0.35,
     cyclic_epoch_sampling: bool = True,
     scale_aux_with_batch_size: bool = True,
@@ -5060,6 +5082,7 @@ def main(
         stratified_primary_sampling=stratified_primary_sampling,
         primary_stratify_mode=primary_stratify_mode,
         primary_stratify_power=primary_stratify_power,
+        class1_quant_stratify_power=class1_quant_stratify_power,
         elut_i_mono_frac=elut_i_mono_frac,
         cyclic_epoch_sampling=cyclic_epoch_sampling,
         scale_aux_with_batch_size=scale_aux_with_batch_size,
