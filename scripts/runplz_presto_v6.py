@@ -161,6 +161,7 @@ _COLAB_HIGH_MEM = "A100" not in _GPU_UPPER and "H100" not in _GPU_UPPER
 
 _REPO_EXCLUDES = (
     ".git",
+    ".claude",
     ".venv",
     ".mypy_cache",
     ".pytest_cache",
