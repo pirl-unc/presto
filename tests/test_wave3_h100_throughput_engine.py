@@ -329,6 +329,10 @@ def test_wave3_ema_compile_checkpoint_resume_roundtrip(tmp_path: Path) -> None:
     assert "encoder" in compiled_names
     assert "groove_surface_encoder" not in compiled_names  # string-taking module stays eager
     assert any(c.startswith("q0_pairformer_head.layers") for c in compiled_names)
+    ind_cfg = getattr(getattr(torch, "_inductor", None), "config", None)
+    triton_cfg = getattr(ind_cfg, "triton", None)
+    if triton_cfg is not None and hasattr(triton_cfg, "coalesce_tiling_analysis"):
+        assert triton_cfg.coalesce_tiling_analysis is False
 
     ema1 = EMA(m1, decay=0.95)
     assert all("_orig_mod" not in k for k in ema1.names)

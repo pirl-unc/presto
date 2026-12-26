@@ -9650,6 +9650,14 @@ def compile_v8_submodules(
     compile_fn = getattr(torch, "compile", None)
     if not callable(compile_fn):
         return []
+    # Work around PyTorch 2.9.x + SymPy 1.14 Inductor bug where
+    # ``tiling_utils.analyze_memory_coalescing`` calls ``sympy.Expr.is_constant()``,
+    # which substitutes random floats in [-1, 1] into ``PowByNatural`` (assert p >= 0)
+    # on dynamic-shape RoPE/Pairformer graphs.
+    ind_cfg = getattr(getattr(torch, "_inductor", None), "config", None)
+    triton_cfg = getattr(ind_cfg, "triton", None)
+    if triton_cfg is not None and hasattr(triton_cfg, "coalesce_tiling_analysis"):
+        triton_cfg.coalesce_tiling_analysis = False
     targets = (
         "encoder",
         "ms_backbone",
