@@ -32,8 +32,13 @@ from typing import Any, TypeVar, overload
 
 import numpy as np
 
+from .assay_measurement import AXES as _ASSAY_METHOD_AXES
 from .modular import (
+    CORECEPTORS,
+    DELIVERY,
     SCHEMA,
+    TCELL_APC_CONTEXTS,
+    TCELL_EXPOSURE_CONTEXTS,
     AssayMethod,
     Component,
     Context,
@@ -48,6 +53,44 @@ from .modular import (
 )
 from .modular_sources import PARQUET_MHC_CATALOG_KEY, _inflate_parquet_row
 from .ms_equivalence import il_key
+
+_HITLIST_MS_AXIS_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("ms_acquisition_scheme", "acquisition_scheme"),
+    ("ms_analyzer_family", "analyzer_family"),
+    ("ms_ion_mobility", "ion_mobility"),
+    ("ms_fragmentation_mode", "fragmentation_mode"),
+    ("ms_alkylation_state", "alkylation_state"),
+    ("ms_labeling_chemistry", "labeling_chemistry"),
+    ("ms_prep_protocol", "prep_protocol"),
+    ("ms_search_mode", "search_mode"),
+    ("ms_rescoring_method", "rescoring_method"),
+    ("ms_id_evidence", "id_evidence"),
+)
+_ASSAY_REVIEW_STATUSES: frozenset[str] = frozenset(
+    {
+        "unknown",
+        "source_tag_unreviewed",
+        "database_curated",
+        "verified",
+        "protocol_citation_conflict",
+    }
+)
+_KO_PERTURBATION_MODES: frozenset[str] = frozenset(
+    {"absent_vs_present", "knockout", "knockdown", "ko", "kd"}
+)
+
+
+def _split_semicolon_tokens(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple)):
+        return [str(x).strip() for x in raw if str(x or "").strip()]
+    s = str(raw).strip()
+    if not s:
+        return []
+    sep = ";" if ";" in s else ","
+    return [tok.strip() for tok in s.split(sep) if tok.strip()]
+
 
 try:
     import orjson as _orjson
@@ -120,6 +163,314 @@ class _ZstdRowStore:
                 cur_lines = raw.split(b"\x00")
                 cur_bi = bi
             yield i, cur_lines[i & self.BLOCK_MASK]
+
+    def get_dict(self, idx: int) -> dict[str, Any]:
+        return _loads_json(self.get_bytes(idx))
+
+    def iter_dicts(
+        self, indices: Sequence[int] | np.ndarray
+    ) -> Iterator[tuple[int, dict[str, Any]]]:
+        for i, raw_b in self.iter_bytes(indices):
+            yield i, _loads_json(raw_b)
+
+
+class _ColumnarArrowRowStore:
+    """Native columnar Arrow row store for Hitlist 4-table exports (zero JSON/ZSTD bloat!).
+
+    Holds a PyArrow ``Table`` directly in memory and constructs lightweight ``Observation``
+    dicts strictly on demand for the sampled minibatch via C++ ``table.take()``, eliminating
+    ``row_json``, ``json.dumps``, and full-table ``to_pylist()`` inflation at startup.
+    """
+
+    def __init__(
+        self,
+        table: Any,
+        *,
+        mhc_id_to_slot: dict[int, int] | None = None,
+    ) -> None:
+        self._table = table.combine_chunks() if hasattr(table, "combine_chunks") else table
+        self._num_rows = int(self._table.num_rows)
+        self._cols = set(self._table.schema.names)
+        self._mhc_id_to_slot = dict(mhc_id_to_slot) if mhc_id_to_slot is not None else None
+
+    def __len__(self) -> int:
+        return self._num_rows
+
+    def compressed_bytes(self) -> int:
+        return int(getattr(self._table, "nbytes", 0))
+
+    @property
+    def has_columnar_mhc_ids(self) -> bool:
+        return "mhc_ids" in self._cols
+
+    def mhc_slot_ids_column(self) -> list[list[int]]:
+        """Return mapped slot-ID lists for all rows directly from Arrow without dict inflation."""
+        if "mhc_ids" not in self._cols:
+            return [[] for _ in range(self._num_rows)]
+        raw_lists = self._table["mhc_ids"].to_pylist()
+        lut = self._mhc_id_to_slot
+        if lut is None:
+            return [[int(x) for x in (lst or ())] for lst in raw_lists]
+        return [[lut[int(x)] for x in (lst or ())] for lst in raw_lists]
+
+    def _row_to_obs_dict(self, idx: int, row: dict[str, Any]) -> dict[str, Any]:
+        raw_mids = row.get("mhc_ids") or ()
+        lut = self._mhc_id_to_slot
+        slot_ids = (
+            [lut[int(m)] for m in raw_mids] if lut is not None else [int(m) for m in raw_mids]
+        )
+
+        ep = str(row.get("endpoint") or "elution_observation").strip()
+        sp = str(row.get("split") or "train").strip().lower()
+        sp_norm = "validation" if sp in ("val", "validation") else sp
+        pep = str(row.get("peptide") or "").strip().upper()
+        val_raw = row.get("value")
+        val_f = float(val_raw) if (val_raw is not None and math.isfinite(float(val_raw))) else 1.0
+        qual_s = str(row.get("qualifier") or "=")
+
+        ctx: dict[str, Any] = {}
+        for ck in ("source_n", "source_c", "cell_type", "enzyme"):
+            cv = row.get(ck)
+            if cv:
+                ctx[ck] = str(cv)
+        deliv_raw = row.get("delivery") or row.get("delivery_mode")
+        if deliv_raw:
+            deliv_s = str(deliv_raw).strip()
+            if deliv_s in DELIVERY:
+                ctx["delivery"] = deliv_s
+        corec_raw = row.get("coreceptor")
+        if corec_raw:
+            corec_s = str(corec_raw).strip()
+            if corec_s in CORECEPTORS:
+                ctx["coreceptor"] = corec_s
+        exp_ctx = row.get("in_vivo_exposure")
+        if exp_ctx and str(exp_ctx).strip() in TCELL_EXPOSURE_CONTEXTS:
+            ctx["in_vivo_exposure"] = str(exp_ctx).strip()
+        apc_ctx = row.get("apc_context")
+        if apc_ctx and str(apc_ctx).strip() in TCELL_APC_CONTEXTS:
+            ctx["apc_context"] = str(apc_ctx).strip()
+        if row.get("n_terminus") is not None:
+            ctx["n_terminus"] = bool(row["n_terminus"])
+        if row.get("c_terminus") is not None:
+            ctx["c_terminus"] = bool(row["c_terminus"])
+        src_expr = row.get("source_expression")
+        src_log2_tpm = row.get("source_log2_tpm")
+        if src_expr is not None and math.isfinite(float(src_expr)):
+            ctx["source_expression"] = float(src_expr)
+            ctx["source_expression_unit"] = str(row.get("source_expression_unit") or "tpm")
+        elif src_log2_tpm is not None and math.isfinite(float(src_log2_tpm)):
+            # Hitlist 2.210+ emits source_log2_tpm = log2(TPM + 1) -> lossless TPM conversion
+            ctx["source_expression"] = float(max(0.0, (2.0 ** float(src_log2_tpm)) - 1.0))
+            ctx["source_expression_unit"] = "tpm"
+
+        # Species map: support nested dict OR Hitlist 2.210+ flat species_* columns
+        sp_map: dict[str, str] = {}
+        raw_sp = row.get("species")
+        if isinstance(raw_sp, dict):
+            sp_map.update({str(k): str(v) for k, v in raw_sp.items() if v})
+        if row.get("species_apc"):
+            sp_map.setdefault("apc", str(row["species_apc"]).strip())
+        if row.get("species_mhc"):
+            sp_m = str(row["species_mhc"]).strip()
+            sp_map.setdefault("mhc1", sp_m)
+            sp_map.setdefault("mhc2", sp_m)
+        if row.get("species_antigen"):
+            sp_map.setdefault("antigen", str(row["species_antigen"]).strip())
+        if sp_map:
+            ctx["species"] = sp_map
+
+        # 10-axis MS protocol: support nested ms_assay dict OR Hitlist 2.210+ flat ms_* columns
+        ms_map: dict[str, str] = {}
+        raw_ms = row.get("ms_assay")
+        if isinstance(raw_ms, dict):
+            ms_map.update({str(k): str(v) for k, v in raw_ms.items() if v and str(v) != "unknown"})
+        for col_k, axis_k in _HITLIST_MS_AXIS_COLUMNS:
+            mv_col = row.get(col_k)
+            if mv_col:
+                mv_s = str(mv_col).strip()
+                if mv_s and mv_s != "unknown":
+                    ms_map.setdefault(axis_k, mv_s)
+        if ms_map:
+            ctx["ms_assay"] = ms_map
+
+        # Physical assay preparation covariates (temperature_c, ph, incubation_time_min)
+        prep_vals: dict[str, float] = {}
+        prep_units: dict[str, str] = {}
+        for p_col, p_unit, require_nonneg in (
+            ("temperature_c", "C", False),
+            ("ph", "pH", False),
+            ("incubation_time_min", "min", True),
+        ):
+            pv_num = row.get(p_col)
+            if pv_num is not None:
+                pv_f = float(pv_num)
+                if math.isfinite(pv_f) and (not require_nonneg or pv_f >= 0.0):
+                    prep_vals[p_col] = pv_f
+                    prep_units[p_col] = p_unit
+        if prep_vals:
+            ctx["preparation"] = prep_vals
+            ctx["preparation_units"] = prep_units
+
+        # Components & processing pathways (preserve causal KO invariant!)
+        comp_map: dict[str, dict[str, Any]] = {}
+        raw_comp = row.get("components")
+        if isinstance(raw_comp, dict) and raw_comp:
+            comp_map.update(
+                {
+                    str(k): (v if isinstance(v, dict) else {"state": str(v)})
+                    for k, v in raw_comp.items()
+                }
+            )
+        active_toks = _split_semicolon_tokens(row.get("active_machinery"))
+        absent_toks = _split_semicolon_tokens(row.get("absent_machinery"))
+        pert_mode = str(row.get("perturbation_mode") or "").strip().lower()
+        pert_targets = {t.lower() for t in _split_semicolon_tokens(row.get("perturbation_target"))}
+        for tok in active_toks:
+            comp_map.setdefault(tok, {"state": "intact"})
+        if pert_mode in _KO_PERTURBATION_MODES:
+            for tok in absent_toks:
+                if tok not in comp_map and (not pert_targets or tok.lower() in pert_targets):
+                    comp_map[tok] = {"state": "lost"}
+        if comp_map:
+            ctx["components"] = comp_map
+
+        pw_map: dict[str, dict[str, Any]] = {}
+        act_low = {t.lower() for t in active_toks}
+        abs_low = {t.lower() for t in absent_toks}
+        pw_raw = str(row.get("processing_pathway") or "").strip().lower()
+        if any(k in act_low for k in ("proteasome", "psmb5", "psmb8")) or "proteasome" in pw_raw:
+            pw_map["cytosolic_proteasome"] = {"state": "present"}
+        elif "proteasome" in abs_low:
+            pw_map["cytosolic_proteasome"] = {"state": "absent"}
+        if any(k in act_low for k in ("tap1", "tap2", "tap")) or "tap" in pw_raw:
+            pw_map["tap_transport"] = {"state": "present"}
+        elif any(k in abs_low for k in ("tap1", "tap2", "tap")):
+            pw_map["tap_transport"] = {"state": "absent"}
+        if any(k in act_low for k in ("erap1", "erap2")) or "erap" in pw_raw:
+            pw_map["erap_trimming"] = {"state": "present"}
+        elif any(k in abs_low for k in ("erap1", "erap2")):
+            pw_map["erap_trimming"] = {"state": "absent"}
+        if "hla-dm" in act_low or "hla_dm" in act_low:
+            pw_map["class2_dm_editing"] = {"state": "present"}
+        elif "hla-dm" in abs_low or "hla_dm" in abs_low:
+            pw_map["class2_dm_editing"] = {"state": "absent"}
+        if pw_map:
+            ctx["processing_pathways"] = pw_map
+
+        raw_cyto = row.get("cytokines")
+        if isinstance(raw_cyto, dict) and raw_cyto:
+            ctx["cytokines"] = {
+                str(k): (v if isinstance(v, dict) else {"state": str(v)})
+                for k, v in raw_cyto.items()
+            }
+        else:
+            cyto_toks = _split_semicolon_tokens(raw_cyto)
+            if cyto_toks:
+                ctx["cytokines"] = {tok: {"state": "present"} for tok in cyto_toks}
+
+        prov: dict[str, Any] = {}
+        for pk in (
+            "study_id",
+            "dataset_id",
+            "pmid",
+            "reference_year",
+            "benchmark_partition",
+            "external_overlap_flags",
+            "run_group_id",
+            "source_record_id",
+            "proteome_id",
+            "source_protein",
+            "gene_id",
+            "gene_name",
+            "line_key",
+            "parent_line_key",
+            "wt_peptide",
+            "peptide_modifications",
+            "has_ptm",
+            "mhc_resolution_status",
+            "value_status",
+            "is_below_lod",
+            "lod_value",
+            "precursor_charge",
+            "unseen_study_val",
+            "cell_line_name",
+            "perturbation_target",
+            "perturbation_mode",
+            "receptor_gene",
+            "tcell_assay_family",
+            "antigen_origin",
+            "host_mhc_genotype",
+        ):
+            pv = row.get(pk)
+            if pv is not None and pv != "" and pv != []:
+                prov[pk] = pv
+
+        obs_dict: dict[str, Any] = {
+            "schema": SCHEMA,
+            "observation_id": str(row.get("observation_id") or f"hl4:{idx}"),
+            "endpoint": ep,
+            "source": str(row.get("dataset_id") or row.get("study_id") or "hitlist_export"),
+            "peptide": pep,
+            "mhc_ids": slot_ids,
+            "context": ctx,
+            "split": sp_norm,
+            "value": val_f,
+            "unit": str(row.get("unit") or ""),
+            "qualifier": qual_s,
+            "tcr_a": str(row.get("tcr_alpha") or ""),
+            "tcr_b": str(row.get("tcr_beta") or ""),
+            "provenance": prov,
+        }
+        am = row.get("assay_method")
+        if isinstance(am, dict) and am:
+            obs_dict["assay_method"] = dict(am)
+        else:
+            am_prep = str(row.get("assay_preparation") or "").strip().lower()
+            am_mech = str(row.get("assay_mechanism") or "").strip().lower()
+            am_det = str(row.get("assay_detector") or "").strip().lower()
+            am_rev = str(row.get("unit_review_status") or "").strip().lower()
+            prep_ok = am_prep if am_prep in _ASSAY_METHOD_AXES["preparation"] else "unknown"
+            mech_ok = am_mech if am_mech in _ASSAY_METHOD_AXES["mechanism"] else "unknown"
+            det_ok = am_det if am_det in _ASSAY_METHOD_AXES["detector"] else "unknown"
+            rev_ok = am_rev if am_rev in _ASSAY_REVIEW_STATUSES else "unknown"
+            if any(x != "unknown" for x in (prep_ok, mech_ok, det_ok)):
+                obs_dict["assay_method"] = {
+                    "preparation": prep_ok,
+                    "mechanism": mech_ok,
+                    "detector": det_ok,
+                    "review_status": rev_ok,
+                }
+        rg = row.get("run_group_id")
+        if rg and ep.startswith(("elution_quantity:", "ms_quantity:")):
+            obs_dict["quantity_contract"] = {
+                "quantity": ep,
+                "unit": str(row.get("unit") or ""),
+                "transform": "identity",
+                "normalization": f"within_run:{rg}",
+                "reference": str(row.get("dataset_id") or ""),
+            }
+        return obs_dict
+
+    def get_dict(self, idx: int) -> dict[str, Any]:
+        i = int(idx)
+        row = self._table.slice(i, 1).to_pylist()[0]
+        return self._row_to_obs_dict(i, row)
+
+    def iter_dicts(
+        self, indices: Sequence[int] | np.ndarray
+    ) -> Iterator[tuple[int, dict[str, Any]]]:
+        import pyarrow as pa
+
+        arr = np.asarray(indices, dtype=np.int32)
+        if arr.size == 0:
+            return
+        # Chunk C++ take() so even full-pool scans stay tiny in peak RAM
+        chunk = 8192
+        for start in range(0, int(arr.size), chunk):
+            sub_idx = arr[start : start + chunk]
+            sub_tbl = self._table.take(pa.array(sub_idx, type=pa.int32()))
+            for orig_i, row in zip(sub_idx.tolist(), sub_tbl.to_pylist(), strict=True):
+                yield int(orig_i), self._row_to_obs_dict(int(orig_i), row)
 
 
 def _observation_from_dict_fast(
@@ -209,7 +560,7 @@ class ArrowObservationPool(Sequence[Observation]):
     def __init__(
         self,
         *,
-        row_store: _ZstdRowStore,
+        row_store: _ZstdRowStore | _ColumnarArrowRowStore,
         indices: np.ndarray,
         columns: dict[str, Any],
         mhc_catalog_objs: tuple[MHCInput, ...] | None,
@@ -440,8 +791,7 @@ class ArrowObservationPool(Sequence[Observation]):
         val_rows = list(val_pool)
         return train_pool, val_rows
 
-    def _materialize_bytes(self, raw_bytes: bytes) -> Observation:
-        d = _loads_json(raw_bytes)
+    def _materialize_dict(self, d: dict[str, Any]) -> Observation:
         if self._mhc_objs is not None and "mhc_ids" in d:
             mids = d.pop("mhc_ids")
             prebuilt = tuple(self._mhc_objs[int(mid)] for mid in mids)
@@ -456,16 +806,19 @@ class ArrowObservationPool(Sequence[Observation]):
             obs = self._postprocess(obs)
         return obs
 
+    def _materialize_bytes(self, raw_bytes: bytes) -> Observation:
+        return self._materialize_dict(_loads_json(raw_bytes))
+
     def materialize_raw(self, raw_idx: int) -> Observation:
-        """Inflate a single row index from the compressed ZSTD store sharing cached MHCs."""
-        return self._materialize_bytes(self._row_store.get_bytes(int(raw_idx)))
+        """Inflate a single row index sharing cached 4-domain MHCs."""
+        return self._materialize_dict(self._row_store.get_dict(int(raw_idx)))
 
     def materialize_many(self, raw_indices: Sequence[int] | np.ndarray) -> list[Observation]:
         """Inflate a sequence of raw indices (decompressing contiguous blocks once)."""
-        return [self._materialize_bytes(b) for _, b in self._row_store.iter_bytes(raw_indices)]
+        return [self._materialize_dict(d) for _, d in self._row_store.iter_dicts(raw_indices)]
 
     def materialize_many_sorted(self, raw_indices: Sequence[int] | np.ndarray) -> list[Observation]:
-        """Inflate raw indices in sorted ZSTD block order, restoring caller order."""
+        """Inflate raw indices in sorted block/table order, restoring caller order."""
         arr = np.asarray(raw_indices, dtype=np.int64)
         n = int(arr.size)
         if n == 0:
@@ -475,8 +828,8 @@ class ArrowObservationPool(Sequence[Observation]):
         order = np.argsort(arr, kind="mergesort")
         sorted_raw = arr[order]
         out: list[Observation | None] = [None] * n
-        for pos, (_, raw_b) in enumerate(self._row_store.iter_bytes(sorted_raw)):
-            out[int(order[pos])] = self._materialize_bytes(raw_b)
+        for pos, (_, row_d) in enumerate(self._row_store.iter_dicts(sorted_raw)):
+            out[int(order[pos])] = self._materialize_dict(row_d)
         return [o for o in out if o is not None]
 
     def materialize_indices(self, local_indices: Sequence[int] | np.ndarray) -> list[Observation]:
@@ -501,8 +854,8 @@ class ArrowObservationPool(Sequence[Observation]):
         return self.materialize_raw(int(self._indices[int(item)]))
 
     def __iter__(self) -> Iterator[Observation]:
-        for _, raw_b in self._row_store.iter_bytes(self._indices):
-            yield self._materialize_bytes(raw_b)
+        for _, row_d in self._row_store.iter_dicts(self._indices):
+            yield self._materialize_dict(row_d)
 
     def view(self, sub_indices: np.ndarray | Sequence[int]) -> ArrowPoolView:
         """Create a zero-copy ``Sequence[Observation]`` view over selected local indices."""
@@ -569,8 +922,24 @@ class ArrowObservationPool(Sequence[Observation]):
                 if v is None or not math.isfinite(float(v)) or float(v) < 0.5:
                     continue
             cand_positions.append(pos)
-        for pos, raw_b in self._row_store.iter_bytes(cand_positions):
-            d = _loads_json(raw_b)
+        # Fast zero-JSON path for native columnar Arrow stores (Hitlist 4-table export!)
+        if (
+            isinstance(self._row_store, _ColumnarArrowRowStore)
+            and self._row_store.has_columnar_mhc_ids
+            and mhc_keys is not None
+            and peps is not None
+        ):
+            splits = self._columns["split"].to_pylist() if "split" in self._columns else None
+            slot_lists = self._row_store.mhc_slot_ids_column()
+            for pos in cand_positions:
+                if splits is not None and splits[pos] != "train":
+                    continue
+                ik = il_key(str(peps[pos] or ""))
+                for mid in slot_lists[pos]:
+                    cls_k, g1, g2 = mhc_keys[int(mid)]
+                    out.add((ik, cls_k, g1, g2))
+            return out
+        for pos, d in self._row_store.iter_dicts(cand_positions):
             if d.get("split") != "train":
                 continue
             if eps is None and d.get("endpoint") not in endpoints:
@@ -601,8 +970,7 @@ class ArrowObservationPool(Sequence[Observation]):
         """Group row indices into ``ArrowPoolView`` buckets without retaining ``Observation``s."""
         target = self._indices if indices is None else np.asarray(indices, dtype=np.int32)
         by_k: dict[Any, list[int]] = {}
-        for raw_i, raw_b in self._row_store.iter_bytes(target):
-            d = _loads_json(raw_b)
+        for raw_i, d in self._row_store.iter_dicts(target):
             k = key_fn(raw_i, d)
             if k is not None:
                 by_k.setdefault(k, []).append(raw_i)
@@ -655,8 +1023,8 @@ class ArrowPoolView(Sequence[Observation]):
         return self._pool.materialize_raw(int(self._raw_indices[int(item)]))
 
     def __iter__(self) -> Iterator[Observation]:
-        for _, raw_b in self._pool._row_store.iter_bytes(self._raw_indices):
-            yield self._pool._materialize_bytes(raw_b)
+        for _, d in self._pool._row_store.iter_dicts(self._raw_indices):
+            yield self._pool._materialize_dict(d)
 
     def sample_list(self, rng: random.Random, k: int) -> list[Observation]:
         n = int(self._raw_indices.size)
@@ -1072,6 +1440,7 @@ def build_binding_diversity_samplers(
     *,
     quant_endpoints: frozenset[str],
     power: float = 0.5,
+    quant_power: float | None = None,
     exogenous_only: bool = True,
     cyclic: bool = False,
     seed: int = 42,
@@ -1093,11 +1462,10 @@ def build_binding_diversity_samplers(
     )
     quant_by_k: dict[Any, list[int]] = {}
     qual_by_k: dict[Any, list[int]] = {}
-    for raw_i, raw_b in bind_pool._row_store.iter_bytes(bind_pool._indices):
+    for raw_i, d in bind_pool._row_store.iter_dicts(bind_pool._indices):
         ep = str(eps[raw_i]) if eps is not None else None
         if ep is not None and ep not in quant_endpoints and ep != "qualitative_binding":
             continue
-        d = _loads_json(raw_b)
         if ep is None:
             ep = str(d.get("endpoint") or "")
         if ep not in quant_endpoints and ep != "qualitative_binding":
@@ -1125,7 +1493,12 @@ def build_binding_diversity_samplers(
         ArrowPoolView(bind_pool, np.asarray(v, dtype=np.int32)) for v in qual_by_k.values()
     ]
     return (
-        SqrtStratifiedSampler(quant_views, power=power, cyclic=cyclic, seed=seed),
+        SqrtStratifiedSampler(
+            quant_views,
+            power=float(power if quant_power is None else quant_power),
+            cyclic=cyclic,
+            seed=seed,
+        ),
         SqrtStratifiedSampler(qual_views, power=power, cyclic=cyclic, seed=seed + 1),
     )
 
@@ -1153,8 +1526,7 @@ def build_elut_i_diversity_samplers(
     )
     mono_by_k: dict[Any, list[int]] = {}
     multi_by_k: dict[Any, list[int]] = {}
-    for raw_i, raw_b in elut_i_pool._row_store.iter_bytes(elut_i_pool._indices):
-        d = _loads_json(raw_b)
+    for raw_i, d in elut_i_pool._row_store.iter_dicts(elut_i_pool._indices):
         mk = _row_mhc_bucket_key(d)
         if exogenous_only:
             k: Any = mk
@@ -1209,8 +1581,7 @@ def build_elut_ii_diversity_samplers(
         "all_long": {},
         "all_any": {},
     }
-    for raw_i, raw_b in elut_ii_pool._row_store.iter_bytes(elut_ii_pool._indices):
-        d = _loads_json(raw_b)
+    for raw_i, d in elut_ii_pool._row_store.iter_dicts(elut_ii_pool._indices):
         mk = _row_mhc_bucket_key(d)
         plen = int(lens[raw_i]) if lens is not None else len(str(d.get("peptide") or ""))
         is_mono = (int(nals[raw_i]) == 1) if nals is not None else (mk[0] == "m")
@@ -1395,7 +1766,7 @@ def build_nested_set_sister_sampler(
         else None
     )
     by_allele: dict[Any, dict[str, int]] = {}
-    for raw_i, raw_b in elut_ii_pool._row_store.iter_bytes(elut_ii_pool._indices):
+    for raw_i, d in elut_ii_pool._row_store.iter_dicts(elut_ii_pool._indices):
         if nals is not None and int(nals[raw_i]) != 1:
             continue
         if vals_col is not None and (
@@ -1405,7 +1776,6 @@ def build_nested_set_sister_sampler(
         pep = str(peps_col[raw_i] or "") if peps_col is not None else ""
         if pep and len(pep) < min_short_len:
             continue
-        d = _loads_json(raw_b)
         if not pep:
             pep = str(d.get("peptide") or "")
         if len(pep) < min_short_len:
@@ -1637,7 +2007,7 @@ def build_quant_allele_diff_sampler(
         dict[tuple[str, str], list[tuple[float, int]]],
     ] = {}
     cat = bind_pool._mhc_objs
-    for raw_i, raw_b in bind_pool._row_store.iter_bytes(bind_pool._indices):
+    for raw_i, d in bind_pool._row_store.iter_dicts(bind_pool._indices):
         if nals is not None and int(nals[raw_i]) != 1:
             continue
         if quals is not None and str(quals[raw_i]) != "=":
@@ -1651,7 +2021,6 @@ def build_quant_allele_diff_sampler(
                 continue
         else:
             v = float("nan")
-        d = _loads_json(raw_b)
         if not ep:
             ep = str(d.get("endpoint") or "")
         if ep not in quant_endpoints:

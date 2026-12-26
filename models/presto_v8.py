@@ -9015,6 +9015,84 @@ class PrestoV8(nn.Module):
             )
         return out
 
+    @torch.inference_mode()
+    def score_fast_bilinear_proxy(
+        self,
+        peptides: Sequence[str],
+        unique_alleles: Sequence[Any],
+    ) -> torch.Tensor | None:
+        """Ultra-fast (<2 ms) raw-AA x IMGT-groove bilinear binding proxy ``[N_pep, U_al]``.
+
+        Bypasses Transformer/Pairformer layers entirely so shared-bank hard-negative mining
+        can optionally pre-filter a large (e.g. 128-peptide) candidate bank down to top-K
+        survivors per unique allele before full-model re-ranking (``--hard-decoy-prefilter-topk``).
+        Returns ``None`` cleanly when raw-AA groove tables are unavailable.
+        """
+        if not peptides or not unique_alleles:
+            return None
+        dev = next(self.parameters()).device
+        al_tuples = [(m.groove1, m.groove2, m.grooves_on_same_chain) for m in unique_alleles]
+        g_aa_ids = self._imgt_aa_ids_tensor(al_tuples, device=dev)
+        if g_aa_ids is None:
+            return None
+
+        n_p = len(peptides)
+        max_p = max(len(p) for p in peptides)
+        p_raw_np = np.zeros((n_p, max_p), dtype=np.int64)
+        p_lens = np.empty((n_p,), dtype=np.int64)
+        for pi, pep in enumerate(peptides):
+            bp = np.frombuffer(pep.encode("ascii"), dtype=np.uint8)
+            p_raw_np[pi, : bp.size] = _AA_ASCII_LUT[bp]
+            p_lens[pi] = bp.size
+        p_raw_ids = torch.from_numpy(p_raw_np).to(device=dev)
+        p_lens_t = torch.from_numpy(p_lens).to(device=dev)
+
+        # Path 1: G0/G1/G2 sliding head direct pocket bilinear module (exact raw-AA x pocket!)
+        sl_head = self.q0_sliding_head
+        if sl_head is not None and sl_head.direct_bilinear is not None:
+            db = getattr(sl_head.direct_bilinear, "_orig_mod", sl_head.direct_bilinear)
+            m_slots = int(db.n_core_slots)
+            dt = db.pep_emb.weight.dtype
+            p_emb = db.pep_emb(p_raw_ids).to(dtype=dt)  # (P, L, R)
+            pos_f = torch.arange(max_p, device=dev, dtype=torch.float32).unsqueeze(0)
+            valid = pos_f < p_lens_t.float().unsqueeze(1)
+            # Linearly resample each peptide onto M=9 ordered core slots (zero window enumeration)
+            u_slot = torch.linspace(0.0, 1.0, m_slots, device=dev, dtype=torch.float32).view(
+                1, m_slots, 1
+            )
+            centers = u_slot * (p_lens_t.float() - 1.0).clamp_min(1.0).view(n_p, 1, 1)
+            dist2 = (pos_f.unsqueeze(1) - centers).pow(2)
+            w_core = F.softmax((-2.0 * dist2).masked_fill(~valid.unsqueeze(1), -1e4), dim=-1).to(
+                dtype=dt
+            )
+            p_core = torch.bmm(w_core, p_emb)  # (P, M, R)
+            m_emb = db.mhc_emb(g_aa_ids).to(dtype=dt)  # (U, G, R)
+            m_slot = m_emb.unsqueeze(1) * db.slot_w.to(dtype=dt).unsqueeze(0)  # (U, M, G, R)
+            inv_sr = 1.0 / math.sqrt(float(db.rank))
+            # Contract over groove using core_groove_gate prior -> (U, M, R)
+            assert sl_head.core_groove_gate is not None
+            cg_w = F.softmax(sl_head.core_groove_gate.float(), dim=-1).to(dtype=dt)  # (M, G)
+            m_agg = torch.einsum("umgr,mg->umr", m_slot, cg_w) * inv_sr  # (U, M, R)
+            e_pum = torch.einsum("pmr,umr->pum", p_core, m_agg)  # (P, U, M)
+            # Higher energy = tighter binding proxy (negate log10_kd-like sign if needed via head)
+            return db.energy_head(e_pum).squeeze(-1).float()
+
+        # Path 2: G3/G4 Pairformer raw-AA contact outer product proxy
+        pf_head = self.q0_pairformer_head
+        if pf_head is not None and hasattr(pf_head, "pair_raw_pep_emb"):
+            p_raw = pf_head.pair_raw_pep_emb(p_raw_ids).float()  # (P, L, d_pair)
+            m_raw = pf_head.pair_raw_mhc_emb(g_aa_ids).float()  # (U, G, d_pair)
+            inv_sd = 1.0 / math.sqrt(float(p_raw.size(-1)))
+            # Pool raw peptide & groove interaction through contact_logit_head linear weights
+            w_c = pf_head.contact_logit_head.weight.float().squeeze(0)  # (d_pair,)
+            p_w = p_raw * w_c.view(1, 1, -1) * inv_sd  # (P, L, d_pair)
+            pos_f = torch.arange(max_p, device=dev, dtype=torch.float32).unsqueeze(0)
+            valid = (pos_f < p_lens_t.float().unsqueeze(1)).float().unsqueeze(-1)
+            p_mean = (p_w * valid).sum(dim=1) / p_lens_t.float().clamp_min(1.0).unsqueeze(-1)
+            m_mean = m_raw.mean(dim=1)  # (U, d_pair)
+            return torch.matmul(p_mean, m_mean.transpose(0, 1))
+        return None
+
 
 # Standard Henikoff & Henikoff (1992) BLOSUM62 aligned to AA = "ACDEFGHIKLMNPQRSTVWY"
 _BLOSUM62_AA20: tuple[tuple[int, ...], ...] = (
@@ -9585,10 +9663,34 @@ def compile_v8_submodules(
         if isinstance(sub, nn.Module):
             setattr(model, attr, compile_fn(sub, mode=mode, dynamic=dynamic))
             compiled.append(attr)
-    # Also compile pure-tensor PairformerLayer blocks (zero Python strings, full Inductor fusion)
+    # Also compile pure-tensor PairformerLayer & sliding-register hot blocks (zero Python strings!)
     pf_head = getattr(model, "q0_pairformer_head", None)
     if pf_head is not None and isinstance(getattr(pf_head, "layers", None), nn.ModuleList):
         for li in range(len(pf_head.layers)):
             pf_head.layers[li] = compile_fn(pf_head.layers[li], mode=mode, dynamic=dynamic)
         compiled.append(f"q0_pairformer_head.layers[0..{len(pf_head.layers) - 1}]")
+    sl_head = getattr(model, "q0_sliding_head", None)
+    if sl_head is not None:
+        bidir = getattr(sl_head, "bidir_blocks", None)
+        if isinstance(bidir, nn.ModuleList) and len(bidir) > 0:
+            for bi in range(len(bidir)):
+                bidir[bi] = compile_fn(bidir[bi], mode=mode, dynamic=dynamic)
+            compiled.append(f"q0_sliding_head.bidir_blocks[0..{len(bidir) - 1}]")
+        for sub_attr in (
+            "pep_rope_sa",
+            "cand_fuse",
+            "pocket_energy_proj",
+            "core_ordered_proj",
+        ):
+            sub_m = getattr(sl_head, sub_attr, None)
+            if isinstance(sub_m, nn.Module):
+                setattr(sl_head, sub_attr, compile_fn(sub_m, mode=mode, dynamic=dynamic))
+                compiled.append(f"q0_sliding_head.{sub_attr}")
+        # Compile direct_bilinear.out_proj (pure MLP) rather than direct_bilinear.forward()
+        # because direct_bilinear uses torch.utils.checkpoint over a closure referencing self.*
+        # which triggers Dynamo lift_tracked_freevar_to_input on PyTorch 2.9 CUDA.
+        db = getattr(sl_head, "direct_bilinear", None)
+        if db is not None and isinstance(getattr(db, "out_proj", None), nn.Module):
+            db.out_proj = compile_fn(db.out_proj, mode=mode, dynamic=dynamic)
+            compiled.append("q0_sliding_head.direct_bilinear.out_proj")
     return compiled

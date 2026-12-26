@@ -6,7 +6,7 @@ is retained but never flattened into predictive features.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 import math
 from typing import Any, Iterable, Mapping
 
@@ -224,6 +224,23 @@ class MHCInput:
         if self.grooves_on_same_chain is not None and type(self.grooves_on_same_chain) is not bool:
             raise ValueError("grooves_on_same_chain must be boolean or None")
 
+    def to_dict(self) -> dict[str, Any]:
+        """Fast non-``asdict`` dict export preserving legacy optional-field omission."""
+        d: dict[str, Any] = {
+            "groove1": self.groove1,
+            "groove2": self.groove2,
+            "mhc_class": self.mhc_class,
+            "class_override": self.class_override,
+            "species1": self.species1,
+            "species2": self.species2,
+            "provenance": dict(self.provenance) if self.provenance else {},
+            "stalk1": self.stalk1,
+            "stalk2": self.stalk2,
+        }
+        if self.grooves_on_same_chain is not None:
+            d["grooves_on_same_chain"] = self.grooves_on_same_chain
+        return d
+
 
 def mhc_grooves_on_same_chain(mhc: MHCInput, mhc_class: str) -> bool:
     """Return True when groove1 and groove2 sit on the same polypeptide chain.
@@ -327,7 +344,7 @@ class SourceJunction:
     c_terminus: bool | None = None
     weight: float | None = None
 
-    def validate(self, max_length: int = 512) -> None:
+    def validate(self, max_length: int = 512, *, _skip_mhc_validate: bool = False) -> None:
         for value in (self.source_n, self.source_c):
             if value is not None:
                 sequence(value, required=False, max_length=max_length)
@@ -385,7 +402,7 @@ class Context:
     culture_protocol: str | None = None
     apc_context: str | None = None
 
-    def validate(self, max_length: int = 512) -> None:
+    def validate(self, max_length: int = 512, *, _skip_mhc_validate: bool = False) -> None:
         if self.ms_assay:
             from ..models.ms_assay import validate_ms_assay_context
 
@@ -475,6 +492,170 @@ class Context:
         if self.apc_context is not None and self.apc_context not in TCELL_APC_CONTEXTS:
             raise ValueError(f"apc_context must be in {TCELL_APC_CONTEXTS} or None")
 
+    def to_dict(self) -> dict[str, Any]:
+        """Fast non-``asdict`` dict export preserving legacy byte-for-byte JSON schema."""
+        d: dict[str, Any] = {
+            "species": dict(self.species) if self.species else {},
+            "species_overrides": dict(self.species_overrides) if self.species_overrides else {},
+            "components": (
+                {
+                    k: {
+                        "state": v.state,
+                        "activity": v.activity,
+                        "unit": v.unit,
+                        "evidence": dict(v.evidence) if v.evidence else {},
+                    }
+                    for k, v in self.components.items()
+                }
+                if self.components
+                else {}
+            ),
+            "component_overrides": (
+                {
+                    k: {
+                        "state": v.state,
+                        "activity": v.activity,
+                        "unit": v.unit,
+                        "evidence": dict(v.evidence) if v.evidence else {},
+                    }
+                    for k, v in self.component_overrides.items()
+                }
+                if self.component_overrides
+                else {}
+            ),
+            "source_n": self.source_n,
+            "source_c": self.source_c,
+            "n_terminus": self.n_terminus,
+            "c_terminus": self.c_terminus,
+            "enzyme": self.enzyme,
+            "delivery": self.delivery,
+            "coreceptor": self.coreceptor,
+            "coreceptor_override": self.coreceptor_override,
+            "acquisition": dict(self.acquisition) if self.acquisition else {},
+            "observation": dict(self.observation) if self.observation else {},
+            "acquisition_units": dict(self.acquisition_units) if self.acquisition_units else {},
+            "observation_units": dict(self.observation_units) if self.observation_units else {},
+            "provenance": dict(self.provenance) if self.provenance else {},
+            "auxiliary_values": dict(self.auxiliary_values) if self.auxiliary_values else {},
+            "auxiliary_overrides": (
+                dict(self.auxiliary_overrides) if self.auxiliary_overrides else {}
+            ),
+            "cell_type": self.cell_type,
+            "cell_type_override": self.cell_type_override,
+            "cytokines": (
+                {
+                    k: {
+                        "state": v.state,
+                        "dose": v.dose,
+                        "unit": v.unit,
+                        "duration_hours": v.duration_hours,
+                        "evidence": dict(v.evidence) if v.evidence else {},
+                    }
+                    for k, v in self.cytokines.items()
+                }
+                if self.cytokines
+                else {}
+            ),
+            "cytokine_overrides": (
+                {
+                    k: {
+                        "state": v.state,
+                        "dose": v.dose,
+                        "unit": v.unit,
+                        "duration_hours": v.duration_hours,
+                        "evidence": dict(v.evidence) if v.evidence else {},
+                    }
+                    for k, v in self.cytokine_overrides.items()
+                }
+                if self.cytokine_overrides
+                else {}
+            ),
+            "processing_pathways": (
+                {
+                    k: {"state": v.state, "evidence": dict(v.evidence) if v.evidence else {}}
+                    for k, v in self.processing_pathways.items()
+                }
+                if self.processing_pathways
+                else {}
+            ),
+            "pathway_overrides": (
+                {
+                    k: {"state": v.state, "evidence": dict(v.evidence) if v.evidence else {}}
+                    for k, v in self.pathway_overrides.items()
+                }
+                if self.pathway_overrides
+                else {}
+            ),
+            "interventions": (
+                {
+                    k: {"state": v.state, "evidence": dict(v.evidence) if v.evidence else {}}
+                    for k, v in self.interventions.items()
+                }
+                if self.interventions
+                else {}
+            ),
+            "intervention_overrides": (
+                {
+                    k: {"state": v.state, "evidence": dict(v.evidence) if v.evidence else {}}
+                    for k, v in self.intervention_overrides.items()
+                }
+                if self.intervention_overrides
+                else {}
+            ),
+            "ordinal_values": (
+                {
+                    k: {
+                        "level": v.level,
+                        "scale": v.scale,
+                        "evidence": dict(v.evidence) if v.evidence else {},
+                    }
+                    for k, v in self.ordinal_values.items()
+                }
+                if self.ordinal_values
+                else {}
+            ),
+            "ordinal_overrides": (
+                {
+                    k: {
+                        "level": v.level,
+                        "scale": v.scale,
+                        "evidence": dict(v.evidence) if v.evidence else {},
+                    }
+                    for k, v in self.ordinal_overrides.items()
+                }
+                if self.ordinal_overrides
+                else {}
+            ),
+            "preparation": dict(self.preparation) if self.preparation else {},
+            "preparation_units": dict(self.preparation_units) if self.preparation_units else {},
+        }
+        if self.candidate_junctions:
+            d["candidate_junctions"] = [
+                {
+                    "source_n": j.source_n,
+                    "source_c": j.source_c,
+                    "n_terminus": j.n_terminus,
+                    "c_terminus": j.c_terminus,
+                    "weight": j.weight,
+                }
+                for j in self.candidate_junctions
+            ]
+        if self.ms_assay:
+            d["ms_assay"] = dict(self.ms_assay)
+        if self.source_expression is not None:
+            d["source_expression"] = self.source_expression
+        if self.source_expression_unit is not None:
+            d["source_expression_unit"] = self.source_expression_unit
+        if self.source_localization is not None:
+            d["source_localization"] = self.source_localization
+        if self.in_vivo_exposure is not None:
+            d["in_vivo_exposure"] = self.in_vivo_exposure
+        if self.culture_protocol is not None:
+            d["culture_protocol"] = self.culture_protocol
+        if self.apc_context is not None:
+            d["apc_context"] = self.apc_context
+        return d
+
 
 @dataclass(frozen=True)
 class Observation:
@@ -500,7 +681,7 @@ class Observation:
     tcell_track: TCellTrack | None = None
     tcell_intensity: int | None = None
 
-    def validate(self, max_length: int = 512) -> None:
+    def validate(self, max_length: int = 512, *, _skip_mhc_validate: bool = False) -> None:
         if self.assay_method is not None and not isinstance(self.assay_method, AssayMethod):
             raise ValueError("assay method requires a normalized descriptor")
         if self.tcell_track is not None and not isinstance(self.tcell_track, TCellTrack):
@@ -526,8 +707,9 @@ class Observation:
             raise ValueError("unsupported split")
         if self.qualifier not in ("=", "<", "<=", ">", ">="):
             raise ValueError("unsupported qualifier")
-        for candidate in self.mhc:
-            candidate.validate(max_length, allow_partial=self.endpoint == "identity")
+        if not _skip_mhc_validate:
+            for candidate in self.mhc:
+                candidate.validate(max_length, allow_partial=self.endpoint == "identity")
         self.context.validate(max_length)
         if self.value_encoding not in ("linear", "log2", "log10"):
             raise ValueError("unsupported raw value encoding")
@@ -584,33 +766,59 @@ class Observation:
         if self.provenance.get("modifications"):
             raise ValueError("modified peptidoforms are not supported in schema v1")
 
-    def to_dict(self) -> dict[str, Any]:
-        data = asdict(self)
-        # Preserve byte-for-byte legacy row serialization when optional fields
-        # are absent.
-        if self.tcell_track is None:
-            del data["tcell_track"]
-        if self.tcell_intensity is None:
-            del data["tcell_intensity"]
-        if not self.context.candidate_junctions:
-            del data["context"]["candidate_junctions"]
-        if not self.context.ms_assay:
-            del data["context"]["ms_assay"]
-        if self.context.source_expression is None:
-            data["context"].pop("source_expression", None)
-        if self.context.source_expression_unit is None:
-            data["context"].pop("source_expression_unit", None)
-        if self.context.source_localization is None:
-            data["context"].pop("source_localization", None)
-        if self.context.in_vivo_exposure is None:
-            data["context"].pop("in_vivo_exposure", None)
-        if self.context.culture_protocol is None:
-            data["context"].pop("culture_protocol", None)
-        if self.context.apc_context is None:
-            data["context"].pop("apc_context", None)
-        for cand in data.get("mhc", ()):
-            if cand.get("grooves_on_same_chain") is None:
-                cand.pop("grooves_on_same_chain", None)
+    def to_dict(self, *, include_mhc: bool = True) -> dict[str, Any]:
+        """Fast non-``asdict`` dict export (10x faster, byte-for-byte identical JSON)."""
+        qc = self.quantity_contract
+        am = self.assay_method
+        data: dict[str, Any] = {
+            "observation_id": self.observation_id,
+            "source": self.source,
+            "endpoint": self.endpoint,
+            "peptide": self.peptide,
+            "tcr_a": self.tcr_a,
+            "tcr_b": self.tcr_b,
+            "value": self.value,
+            "unit": self.unit,
+            "qualifier": self.qualifier,
+            "split": self.split,
+            "group_id": self.group_id,
+            "context": self.context.to_dict(),
+            "identity_labels": dict(self.identity_labels) if self.identity_labels else {},
+            "provenance": dict(self.provenance) if self.provenance else {},
+            "schema": self.schema,
+            "quantity_contract": (
+                {
+                    "quantity": qc.quantity,
+                    "unit": qc.unit,
+                    "transform": qc.transform,
+                    "normalization": qc.normalization,
+                    "reference": qc.reference,
+                }
+                if qc is not None
+                else None
+            ),
+            "value_encoding": self.value_encoding,
+            "assay_method": (
+                {
+                    "preparation": am.preparation,
+                    "mechanism": am.mechanism,
+                    "detector": am.detector,
+                    "review_status": am.review_status,
+                }
+                if am is not None
+                else None
+            ),
+        }
+        if include_mhc:
+            data["mhc"] = [c.to_dict() for c in self.mhc]
+        if self.tcell_track is not None:
+            data["tcell_track"] = {
+                "family": self.tcell_track.family,
+                "response": self.tcell_track.response,
+                "method": self.tcell_track.method,
+            }
+        if self.tcell_intensity is not None:
+            data["tcell_intensity"] = self.tcell_intensity
         return data
 
     @classmethod

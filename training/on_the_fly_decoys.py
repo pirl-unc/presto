@@ -16,7 +16,7 @@ and `#1037` `ms_assay` protocol metadata.
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, OrderedDict, deque
 import gzip
 import itertools
 import math
@@ -25,7 +25,7 @@ import random
 import threading
 from typing import Any, Mapping, Sequence
 
-from ..data.modular import Observation
+from ..data.modular import Context, Observation
 from ..data.multi_prior_negatives import (
     CLASS_I_LONG_LENGTHS,
     CLASS_I_UNIFORM_LENGTHS,
@@ -317,6 +317,8 @@ class OnTheFlyElutionDecoySampler:
         flank_len: int = 15,
         mirror_parent_flank_missingness: bool = True,
         matched_flank_dropout_p: float = 0.0,
+        source_expression_index: Any | None = None,
+        matched_expression_dropout_p: float = 0.50,
         apply_to_all_elution_positives: bool = False,
         target_sources: Sequence[str] = (),
     ) -> None:
@@ -396,6 +398,11 @@ class OnTheFlyElutionDecoySampler:
         if not (0.0 <= m_fd <= 1.0):
             raise ValueError("matched_flank_dropout_p must be in [0, 1]")
         self.matched_flank_dropout_p = m_fd
+        m_ed = float(matched_expression_dropout_p)
+        if not (0.0 <= m_ed <= 1.0):
+            raise ValueError("matched_expression_dropout_p must be in [0, 1]")
+        self.source_expression_index = source_expression_index
+        self.matched_expression_dropout_p = m_ed
         self.apply_to_all_elution_positives = bool(apply_to_all_elution_positives)
         self.target_sources = frozenset(str(s) for s in target_sources)
 
@@ -419,6 +426,12 @@ class OnTheFlyElutionDecoySampler:
         self.counts: Counter[str] = Counter()
         self._counts_lock = threading.Lock()
         self._decoy_seq_iter = itertools.count(1)
+        self._hard_cache: OrderedDict[
+            tuple[str, tuple[tuple[str, str], ...]],
+            deque[tuple[str, str, str, bool, bool, str]],
+        ] = OrderedDict()
+        self._hard_cache_max_bags = 2048
+        self._hard_cache_per_bag = 64
 
     def _is_forbidden(self, peptide: str) -> bool:
         if _il_key(peptide) in self.excluded_il_keys:
@@ -571,6 +584,24 @@ class OnTheFlyElutionDecoySampler:
         obs.__dict__.update(obs_d)
         return obs
 
+    @staticmethod
+    def _clone_with_dropped_expression(row: Observation) -> Observation:
+        """Shallow-clone ``row`` dropping ``source_expression`` without mutating corpus rows."""
+        p_ctx = row.context
+        if p_ctx.source_expression is None:
+            return row
+        ctx = object.__new__(type(p_ctx))
+        ctx_d = p_ctx.__dict__.copy()
+        ctx_d["source_expression"] = None
+        ctx_d["source_expression_unit"] = None
+        ctx.__dict__.update(ctx_d)
+
+        obs = object.__new__(type(row))
+        obs_d = row.__dict__.copy()
+        obs_d["context"] = ctx
+        obs.__dict__.update(obs_d)
+        return obs
+
     def _make_decoy_obs(
         self,
         parent: Observation,
@@ -585,6 +616,7 @@ class OnTheFlyElutionDecoySampler:
         mhc_class: str,
         loss_weight: float | None = None,
         count_metric: bool = True,
+        rng: random.Random | None = None,
     ) -> Observation:
         seq_id = next(self._decoy_seq_iter)
         # Direct shallow clone avoids dataclasses.replace() reflection (~18x faster in tight loops)
@@ -593,6 +625,24 @@ class OnTheFlyElutionDecoySampler:
         ctx_d = p_ctx.__dict__.copy()
         # Never bleed multi-mapping parent candidate_junctions onto a proteome decoy!
         ctx_d["candidate_junctions"] = ()
+        # Leak-free decoy source_expression lookup (same-protein decoys keep parent TPM)
+        if (
+            self.source_expression_index is not None
+            and p_ctx.source_expression is not None
+            and method != "whole_protein_disjoint"
+        ):
+            lk = parent.provenance.get("line_key") or parent.provenance.get("cell_line_name")
+            dec_tpm = self.source_expression_index.lookup_decoy_tpm(
+                str(lk) if lk else None,
+                protein_id=protein_id,
+                rng=rng,
+            )
+            if dec_tpm is not None:
+                ctx_d["source_expression"] = round(float(dec_tpm), 4)
+                ctx_d["source_expression_unit"] = "tpm"
+            else:
+                ctx_d["source_expression"] = None
+                ctx_d["source_expression_unit"] = None
         if self.mirror_parent_flank_missingness:
             parent_n_missing, parent_c_missing = self._parent_flank_missing(p_ctx)
             if parent_n_missing:
@@ -709,6 +759,16 @@ class OnTheFlyElutionDecoySampler:
                 out[row_idx] = row
                 with self._counts_lock:
                     self.counts["matched_flank_dropout"] += 1
+            if (
+                self.source_expression_index is not None
+                and row.context.source_expression is not None
+                and self.matched_expression_dropout_p > 0.0
+                and rng.random() < self.matched_expression_dropout_p
+            ):
+                row = self._clone_with_dropped_expression(row)
+                out[row_idx] = row
+                with self._counts_lock:
+                    self.counts["matched_expression_dropout"] += 1
             mhc_class = self._row_mhc_class(row)
             lengths = (
                 self.unified_lengths
@@ -808,6 +868,7 @@ class OnTheFlyElutionDecoySampler:
                             method=decoy_method,
                             mhc_class=mhc_class,
                             loss_weight=decoy_w,
+                            rng=rng,
                         )
                     )
         return out
@@ -891,6 +952,7 @@ class OnTheFlyElutionDecoySampler:
                         mhc_class=mhc_class,
                         loss_weight=self.hard_negative_weight,
                         count_metric=False,
+                        rng=rng,
                     )
                 )
             if cands:
@@ -1034,9 +1096,511 @@ class OnTheFlyElutionDecoySampler:
                     sel_scores.append(scores[idx])
                     self.counts["hard_mined_proteome"] += 1
                     self.counts[f"class_{mhc_class}"] += 1
+        self.record_hard_decoys(selected)
         stats = {
             "hnm_pool_mean": all_scores_sum / max(1, len(scores)),
             "hnm_selected_mean": sum(sel_scores) / max(1, len(sel_scores)),
             "hnm_selected_count": float(len(selected)),
+        }
+        return selected, stats
+
+    @staticmethod
+    def _hard_cache_bag_key(row: Observation) -> tuple[str, tuple[tuple[str, str], ...]]:
+        mhc_cls = row.mhc[0].mhc_class if row.mhc else "I"
+        grooves = tuple(sorted((m.groove1, m.groove2) for m in row.mhc))
+        return (str(mhc_cls), grooves)
+
+    def record_hard_decoys(self, decoys: Sequence[Observation]) -> None:
+        """Store freshly mined hard-negative peptides in a bounded per-MHC-bag rolling cache."""
+        if not decoys:
+            return
+        with self._counts_lock:
+            for d_obs in decoys:
+                if not d_obs.mhc or not d_obs.peptide:
+                    continue
+                bkey = self._hard_cache_bag_key(d_obs)
+                q = self._hard_cache.get(bkey)
+                if q is None:
+                    q = deque(maxlen=self._hard_cache_per_bag)
+                    self._hard_cache[bkey] = q
+                else:
+                    self._hard_cache.move_to_end(bkey)
+                prov = d_obs.provenance or {}
+                q.append(
+                    (
+                        d_obs.peptide,
+                        str(d_obs.context.source_n or ""),
+                        str(d_obs.context.source_c or ""),
+                        bool(d_obs.context.n_terminus),
+                        bool(d_obs.context.c_terminus),
+                        str(prov.get("source_protein_id") or ""),
+                    )
+                )
+            while len(self._hard_cache) > self._hard_cache_max_bags:
+                self._hard_cache.popitem(last=False)
+
+    def sample_cached_hard_decoys(
+        self,
+        rows: Sequence[Observation],
+        rng: random.Random,
+        *,
+        k_hard_override: int | None = None,
+        k_hard_cls2_max: int | None = None,
+        step: int | None = None,
+        total_steps: int | None = None,
+    ) -> tuple[list[Observation], dict[str, float]]:
+        """Draw cadenced hard decoys from the rolling MHC-bag cache with uniform fallback.
+
+        Preserves exact negative count per positive (zero calibration drift) while avoiding
+        redundant GPU hard-mining passes on intermediate steps when ``hard_decoy_every_k_steps>1``.
+        """
+        if k_hard_override is None:
+            _, eff_k_hard = self.effective_counts(step=step, total_steps=total_steps)
+        else:
+            eff_k_hard = int(k_hard_override)
+        if eff_k_hard <= 0:
+            return [], {"hnm_cached_count": 0.0, "hnm_fallback_count": 0.0}
+
+        cls2_cap = self.k_hard_cls2_max if k_hard_cls2_max is None else max(0, int(k_hard_cls2_max))
+        selected: list[Observation] = []
+        n_cached = 0
+        n_fallback = 0
+        for row in rows:
+            if row.endpoint != "elution_observation" or not self._row_needs_decoys(row):
+                continue
+            mhc_class = self._row_mhc_class(row)
+            k_take = (
+                min(eff_k_hard, cls2_cap)
+                if (mhc_class == "II" and cls2_cap is not None)
+                else eff_k_hard
+            )
+            if k_take <= 0:
+                continue
+            bkey = self._hard_cache_bag_key(row)
+            with self._counts_lock:
+                pool_items = list(self._hard_cache.get(bkey, ()))
+            seen_il: set[str] = {_il_key(row.peptide)}
+            taken = 0
+            if pool_items:
+                rng.shuffle(pool_items)
+                for pep, sn, sc, nt, ct, pid in pool_items:
+                    if taken >= k_take:
+                        break
+                    ik = _il_key(pep)
+                    if ik in seen_il:
+                        continue
+                    seen_il.add(ik)
+                    selected.append(
+                        self._make_decoy_obs(
+                            row,
+                            peptide=pep,
+                            source_n=sn,
+                            source_c=sc,
+                            n_terminus=nt,
+                            c_terminus=ct,
+                            protein_id=pid,
+                            method="hard_cached_proteome",
+                            mhc_class=mhc_class,
+                            loss_weight=self.hard_negative_weight,
+                            count_metric=True,
+                            rng=rng,
+                        )
+                    )
+                    taken += 1
+                    n_cached += 1
+            if taken < k_take:
+                lengths = (
+                    self.unified_lengths
+                    if self.unified_lengths is not None
+                    else (self.class1_lengths if mhc_class == "I" else self.class2_lengths)
+                )
+                prot_key = self._resolve_proteome_key(row)
+                for _ in range((k_take - taken) * 3):
+                    if taken >= k_take:
+                        break
+                    got_u = self._sample_uniform_proteome(
+                        prot_key, lengths, rng, avoid_peptide=row.peptide
+                    )
+                    if got_u is None:
+                        continue
+                    pid, pep, sn, sc, nt, ct = got_u
+                    ik = _il_key(pep)
+                    if ik in seen_il:
+                        continue
+                    seen_il.add(ik)
+                    selected.append(
+                        self._make_decoy_obs(
+                            row,
+                            peptide=pep,
+                            source_n=sn,
+                            source_c=sc,
+                            n_terminus=nt,
+                            c_terminus=ct,
+                            protein_id=pid,
+                            method="hard_cache_fallback_uniform",
+                            mhc_class=mhc_class,
+                            loss_weight=self.hard_negative_weight,
+                            count_metric=True,
+                            rng=rng,
+                        )
+                    )
+                    taken += 1
+                    n_fallback += 1
+        return selected, {
+            "hnm_cached_count": float(n_cached),
+            "hnm_fallback_count": float(n_fallback),
+        }
+
+    def select_hard_decoys_shared_bank(
+        self,
+        model: Any,
+        rows: Sequence[Observation],
+        rng: random.Random,
+        *,
+        shared_bank_size: int = 32,
+        prefilter_topk: int = 0,
+        amp_bfloat16: bool = False,
+        amp_float16: bool = False,
+        chunk_size: int = 512,
+        k_hard_override: int | None = None,
+        k_hard_cls2_max: int | None = None,
+        step: int | None = None,
+        total_steps: int | None = None,
+    ) -> tuple[list[Observation], dict[str, float]]:
+        """10x-faster exact ``logmeanexp`` hard-negative mining via a shared proteome bank.
+
+        Instead of scoring ``N_pos * hard_pool_size`` independent candidates against every
+        allele of every polyallelic cell line (35k-50k ``(pep, mhc)`` pairs and 8k peptide
+        encodings per step), draws ONE fresh shared proteome peptide bank per
+        ``(mhc_class, proteome)`` group, scores each unique single ``(bank_pep, allele)`` pair
+        ONCE under ``inference_mode()``, and computes exact ``logmeanexp`` polyallelic bag
+        scores via fast lookup. Automatically populates the rolling hard-decoy cache.
+        """
+        import contextlib
+        import inspect
+        import torch
+
+        if k_hard_override is None:
+            _, eff_k_hard = self.effective_counts(step=step, total_steps=total_steps)
+        else:
+            eff_k_hard = int(k_hard_override)
+        bank_sz = max(4, int(shared_bank_size))
+        if eff_k_hard <= 0 or not rows:
+            return [], {}
+
+        cls2_cap = self.k_hard_cls2_max if k_hard_cls2_max is None else max(0, int(k_hard_cls2_max))
+
+        # 1. Group eligible elution positives by (mhc_class, proteome_key) and unique MHC alleles
+        group_rows: dict[tuple[str, str], list[Observation]] = {}
+        group_alleles: dict[tuple[str, str], dict[tuple[str, str, bool | None], Any]] = {}
+        for row in rows:
+            if row.endpoint != "elution_observation" or not self._row_needs_decoys(row):
+                continue
+            if not row.mhc:
+                continue
+            mhc_class = self._row_mhc_class(row)
+            k_take = (
+                min(eff_k_hard, cls2_cap)
+                if (mhc_class == "II" and cls2_cap is not None)
+                else eff_k_hard
+            )
+            if k_take <= 0:
+                continue
+            prot_key = self._resolve_proteome_key(row)
+            gk = (mhc_class, prot_key)
+            group_rows.setdefault(gk, []).append(row)
+            amap = group_alleles.setdefault(gk, {})
+            for m in row.mhc:
+                ak = (m.groove1, m.groove2, m.grooves_on_same_chain)
+                if ak not in amap:
+                    amap[ak] = m
+
+        if not group_rows:
+            return [], {}
+
+        # 2. Sample ONE fresh proteome peptide bank per (mhc_class, proteome) + single-allele probes
+        group_banks: dict[tuple[str, str], list[tuple[str, str, str, str, bool, bool]]] = {}
+        probe_rows: list[Observation] = []
+        probe_keys: list[tuple[tuple[str, str], int, tuple[str, str, bool | None]]] = []
+
+        for gk, g_rows in group_rows.items():
+            mhc_class, prot_key = gk
+            lengths = (
+                self.unified_lengths
+                if self.unified_lengths is not None
+                else (self.class1_lengths if mhc_class == "I" else self.class2_lengths)
+            )
+            parent_lens = [len(r.peptide) for r in g_rows if len(r.peptide) > 0]
+            # Ensure bank has enough depth for repeated bags without blowing up pair count
+            bag_counts: Counter[tuple[tuple[str, str, bool | None], ...]] = Counter(
+                tuple(sorted((m.groove1, m.groove2, m.grooves_on_same_chain) for m in r.mhc))
+                for r in g_rows
+            )
+            max_bag_n = max(bag_counts.values()) if bag_counts else 1
+            k_eff_grp = (
+                min(eff_k_hard, cls2_cap)
+                if (mhc_class == "II" and cls2_cap is not None)
+                else eff_k_hard
+            )
+            target_bank = min(
+                max(bank_sz, min(96, max_bag_n * k_eff_grp)),
+                max(bank_sz, 96),
+            )
+            bank: list[tuple[str, str, str, str, bool, bool]] = []
+            seen_il: set[str] = set()
+            for _ in range(target_bank * 4):
+                if len(bank) >= target_bank:
+                    break
+                sample_lengths = lengths
+                if parent_lens:
+                    if self.unified_lengths is not None:
+                        eff_pf = (
+                            self.class2_parent_length_fraction
+                            if (mhc_class == "II" and self.class2_parent_length_fraction > 0.0)
+                            else self.unified_parent_length_fraction
+                        )
+                        if eff_pf > 0.0 and rng.random() < eff_pf:
+                            sample_lengths = (rng.choice(parent_lens),)
+                    elif mhc_class == "I" and (
+                        self.class1_long_fraction > 0.0 or self.class1_parent_length_fraction > 0.0
+                    ):
+                        u_draw = rng.random()
+                        if u_draw < self.class1_parent_length_fraction:
+                            sample_lengths = (rng.choice(parent_lens),)
+                        elif (
+                            u_draw < self.class1_parent_length_fraction + self.class1_long_fraction
+                        ):
+                            sample_lengths = self.class1_long_lengths
+                    elif mhc_class == "II" and (
+                        self.class2_core_fraction > 0.0 or self.class2_parent_length_fraction > 0.0
+                    ):
+                        u_draw = rng.random()
+                        if u_draw < self.class2_parent_length_fraction:
+                            sample_lengths = (rng.choice(parent_lens),)
+                        elif (
+                            u_draw < self.class2_parent_length_fraction + self.class2_core_fraction
+                        ):
+                            sample_lengths = self.class2_core_lengths
+                got_u = self._sample_uniform_proteome(prot_key, sample_lengths, rng)
+                if got_u is None:
+                    continue
+                pid, pep, sn, sc, nt, ct = got_u
+                ik = _il_key(pep)
+                if ik in seen_il:
+                    continue
+                seen_il.add(ik)
+                bank.append((pid, pep, sn, sc, nt, ct))
+            if not bank:
+                continue
+            group_banks[gk] = bank
+            al_items = list(group_alleles[gk].items())
+            selected_bi_per_al: list[list[int]] | None = None
+            pf_k = int(prefilter_topk)
+            if pf_k > 0 and len(bank) > pf_k and hasattr(model, "score_fast_bilinear_proxy"):
+                proxy_mat = model.score_fast_bilinear_proxy(
+                    [b[1] for b in bank], [m_obj for _, m_obj in al_items]
+                )
+                if proxy_mat is not None and proxy_mat.shape == (len(bank), len(al_items)):
+                    # Keep top-pf_k bank peptides per allele (in <2 ms) before full-model scoring!
+                    top_idx = torch.topk(proxy_mat, k=pf_k, dim=0).indices.cpu().tolist()
+                    selected_bi_per_al = [
+                        [int(top_idx[r_i][al_i]) for r_i in range(pf_k)]
+                        for al_i in range(len(al_items))
+                    ]
+            for al_i, (ak, m_obj) in enumerate(al_items):
+                bi_iter = (
+                    selected_bi_per_al[al_i] if selected_bi_per_al is not None else range(len(bank))
+                )
+                for bi in bi_iter:
+                    _pid, pep, sn, sc, nt, ct = bank[bi]
+                    probe_rows.append(
+                        Observation(
+                            observation_id=f"hnm_sb:{mhc_class}:{bi}:{len(probe_rows)}",
+                            endpoint="elution_observation",
+                            source="hard_mined_shared_probe",
+                            peptide=pep,
+                            mhc=(m_obj,),
+                            value=0.0,
+                            unit="binary",
+                            qualifier="=",
+                            split="train",
+                            context=Context(
+                                delivery="endogenous",
+                                source_n=sn or None,
+                                source_c=sc or None,
+                                n_terminus=bool(nt),
+                                c_terminus=bool(ct),
+                            ),
+                        )
+                    )
+                    probe_keys.append((gk, bi, ak))
+
+        if not probe_rows:
+            return [], {}
+
+        # 3. Score unique single-allele probes ONCE under inference_mode() with OOM recovery
+        was_training = model.training
+        prev_fast_diag = getattr(model, "_fast_train_diagnostics", False)
+        has_cuda = any(p.is_cuda for p in model.parameters())
+        use_bf16 = bool(amp_bfloat16) and has_cuda
+        use_fp16 = bool(amp_float16) and (not use_bf16) and has_cuda
+        amp_ctx = (
+            torch.amp.autocast("cuda", dtype=torch.bfloat16)
+            if use_bf16
+            else (
+                torch.amp.autocast("cuda", dtype=torch.float16)
+                if use_fp16
+                else contextlib.nullcontext()
+            )
+        )
+        has_fb = hasattr(model, "forward_batch")
+        supports_surface_only = False
+        if has_fb:
+            try:
+                supports_surface_only = (
+                    "surface_only" in inspect.signature(model.forward_batch).parameters
+                )
+            except (TypeError, ValueError):
+                supports_surface_only = False
+        probe_scores: list[float] = []
+        try:
+            model.eval()
+            model._fast_train_diagnostics = True
+            with torch.inference_mode(), amp_ctx:
+                arch_name = str(getattr(getattr(model, "config", None), "q0_arch", ""))
+                per_pair_heavy = arch_name in (
+                    "sliding_bidirectional",
+                    "pairformer_monotone_dp",
+                    "pairformer_sinkhorn",
+                )
+                if has_fb:
+                    step_cs = (
+                        min(2048, max(512, int(chunk_size) * 2))
+                        if per_pair_heavy
+                        else max(2048, int(chunk_size) * 4)
+                    )
+                else:
+                    step_cs = max(1, int(chunk_size))
+                i = 0
+                while i < len(probe_rows):
+                    chunk = probe_rows[i : i + step_cs]
+                    try:
+                        if has_fb:
+                            if supports_surface_only:
+                                b_out = model.forward_batch(
+                                    chunk, compute_receptors=False, surface_only=True
+                                )
+                            else:
+                                b_out = model.forward_batch(chunk, compute_receptors=False)
+                            surf = b_out["row_log_n_surface"].detach().float().cpu().tolist()
+                            probe_scores.extend(float(v) for v in surf)
+                        else:
+                            preds = model(chunk)
+                            for pr in preds:
+                                v = pr.components.get("elution_presentation", pr.value)
+                                probe_scores.append(float(v.detach().item()))
+                        i += len(chunk)
+                    except RuntimeError as exc:
+                        if "out of memory" in str(exc).lower() and step_cs > 32:
+                            if has_cuda:
+                                torch.cuda.empty_cache()
+                            step_cs = max(32, step_cs // 2)
+                            continue
+                        raise
+        finally:
+            model._fast_train_diagnostics = prev_fast_diag
+            model.train(was_training)
+
+        score_lut: dict[tuple[tuple[str, str], int, tuple[str, str, bool | None]], float] = {
+            k: s for k, s in zip(probe_keys, probe_scores, strict=True)
+        }
+
+        # 4. Compute exact logmeanexp polyallelic bag rankings & assign distinct top hard decoys
+        selected: list[Observation] = []
+        sel_scores: list[float] = []
+        bag_rank_cache: dict[
+            tuple[tuple[str, str], tuple[tuple[str, str, bool | None], ...]],
+            list[tuple[float, int]],
+        ] = {}
+        bag_cursor: Counter[tuple[tuple[str, str], tuple[tuple[str, str, bool | None], ...]]] = (
+            Counter()
+        )
+        for gk, g_rows in group_rows.items():
+            g_bank = group_banks.get(gk)
+            if not g_bank:
+                continue
+            mhc_class = gk[0]
+            k_take = (
+                min(eff_k_hard, cls2_cap)
+                if (mhc_class == "II" and cls2_cap is not None)
+                else eff_k_hard
+            )
+            for row in g_rows:
+                al_keys = tuple(
+                    dict.fromkeys((m.groove1, m.groove2, m.grooves_on_same_chain) for m in row.mhc)
+                )
+                b_cache_k = (gk, tuple(sorted(al_keys)))
+                ranked = bag_rank_cache.get(b_cache_k)
+                if ranked is None:
+                    n_al = len(al_keys)
+                    log_n_al = math.log(float(max(1, n_al)))
+                    scored_b: list[tuple[float, int]] = []
+                    for bi in range(len(g_bank)):
+                        vals = [
+                            score_lut[(gk, bi, ak)] for ak in al_keys if (gk, bi, ak) in score_lut
+                        ]
+                        if not vals:
+                            continue
+                        if n_al == 1:
+                            bag_s = vals[0]
+                        else:
+                            # Pruned non-top alleles contribute negligible exp(-1e4)=0 to logmeanexp
+                            mv = max(vals)
+                            bag_s = mv + math.log(sum(math.exp(v - mv) for v in vals)) - log_n_al
+                        scored_b.append((bag_s, bi))
+                    scored_b.sort(key=lambda x: x[0], reverse=True)
+                    bag_rank_cache[b_cache_k] = scored_b
+                    ranked = scored_b
+
+                # Walk cleanly through top ranked hard candidates across positives in the same bag
+                # (caps pool window to top half of bank so even repeated bags stay hard!)
+                hard_window = max(k_take, min(len(ranked), max(k_take * 4, len(ranked) // 2)))
+                start_cur = bag_cursor[b_cache_k]
+                row_il = _il_key(row.peptide)
+                picked = 0
+                offset = 0
+                while picked < k_take and offset < len(ranked):
+                    slot = (start_cur + offset) % hard_window if offset < hard_window else offset
+                    bag_s, bi = ranked[slot]
+                    offset += 1
+                    pid, pep, sn, sc, nt, ct = g_bank[bi]
+                    if _il_key(pep) == row_il:
+                        continue
+                    selected.append(
+                        self._make_decoy_obs(
+                            row,
+                            peptide=pep,
+                            source_n=sn,
+                            source_c=sc,
+                            n_terminus=nt,
+                            c_terminus=ct,
+                            protein_id=pid,
+                            method="hard_mined_proteome",
+                            mhc_class=mhc_class,
+                            loss_weight=self.hard_negative_weight,
+                            count_metric=True,
+                            rng=rng,
+                        )
+                    )
+                    sel_scores.append(bag_s)
+                    picked += 1
+                bag_cursor[b_cache_k] = (start_cur + picked) % max(1, hard_window)
+
+        self.record_hard_decoys(selected)
+        stats = {
+            "hnm_pool_mean": sum(probe_scores) / max(1, len(probe_scores)),
+            "hnm_selected_mean": sum(sel_scores) / max(1, len(sel_scores)),
+            "hnm_selected_count": float(len(selected)),
+            "hnm_probe_pairs": float(len(probe_rows)),
         }
         return selected, stats

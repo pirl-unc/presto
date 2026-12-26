@@ -18,14 +18,13 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 import json
-import math
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from .arrow_pool import ArrowObservationPool, _ZstdRowStore
-from .modular import SCHEMA, MHCInput
+from .arrow_pool import ArrowObservationPool, _ColumnarArrowRowStore
+from .modular import MHCInput
 
 # Canonical Hitlist v14 shard -> role mapping (stream:*, validation:*, reference:*).
 DEFAULT_V14_SHARD_ROLES: dict[str, str] = {
@@ -219,14 +218,20 @@ def write_corpus_manifest(
 
 
 def is_hitlist_unified_export_dir(path: str | Path) -> bool:
-    """Detect Hitlist's canonical 4-table unified export layout."""
+    """Detect Hitlist's canonical 4-table unified export layout.
+
+    Supports both Hitlist ``2.210.0+`` per-modality directory layout
+    (``observations/<modality>.parquet``) and single-file/hive ``observations.parquet``.
+    """
     d = Path(path)
     if not d.is_dir():
         return False
     has_manifest = (d / "manifest.json").is_file()
     has_mhc = (d / "mhc_catalog.parquet").is_file()
-    has_obs = (d / "observations.parquet").exists()
-    return bool(has_manifest and has_mhc and has_obs)
+    obs_dir = d / "observations"
+    has_obs_dir = obs_dir.is_dir() and any(obs_dir.glob("*.parquet"))
+    has_obs_file = (d / "observations.parquet").exists()
+    return bool(has_manifest and has_mhc and (has_obs_dir or has_obs_file))
 
 
 def _infer_stream_name(modality: str, endpoint: str, mhc_class: str) -> str:
@@ -291,6 +296,11 @@ def _load_mhc_catalog_table(
             prov["allele"] = str(row["canonical_allele"])
         if "gene" in cols and row.get("gene"):
             prov["gene"] = str(row["gene"])
+        for extra_k in ("species_category", "binding_groove", "groove_surface"):
+            if extra_k in cols and row.get(extra_k):
+                prov[extra_k] = str(row[extra_k])
+        if "is_mutant" in cols and row.get("is_mutant") is not None:
+            prov["is_mutant"] = bool(row["is_mutant"])
         m_obj = MHCInput(
             mhc_class=mhc_cls,  # type: ignore[arg-type]
             groove1=str(row.get("groove1") or ""),
@@ -309,44 +319,64 @@ def _load_mhc_catalog_table(
     return by_id, tuple(ordered), id_to_slot
 
 
-def _build_arrow_pool_from_obs_dicts(
-    obs_dicts: list[dict[str, Any]],
-    summary_cols: dict[str, list[Any]],
+def _build_columnar_arrow_pool(
+    table: Any,
     *,
     mhc_objs: tuple[MHCInput, ...],
+    mhc_id_to_slot: dict[int, int],
     total_in_shard: int,
     stream_name: str,
 ) -> ArrowObservationPool:
-    """Pack row dicts + summary columns into a compact ZSTD ``ArrowObservationPool``."""
+    """Wrap a native PyArrow ``Table`` directly in ``ArrowObservationPool`` (zero JSON!)."""
     import pyarrow as pa
+    import pyarrow.compute as _pc_mod
 
-    blocks: list[bytes] = []
-    raw_sizes: list[int] = []
-    buf: list[bytes] = []
-    for d in obs_dicts:
-        buf.append(json.dumps(d, separators=(",", ":")).encode("utf-8"))
-        if len(buf) == _ZstdRowStore.BLOCK_SIZE:
-            joined = b"\x00".join(buf)
-            blocks.append(pa.compress(joined, codec="zstd", asbytes=True))
-            raw_sizes.append(len(joined))
-            buf.clear()
-    if buf:
-        joined = b"\x00".join(buf)
-        blocks.append(pa.compress(joined, codec="zstd", asbytes=True))
-        raw_sizes.append(len(joined))
-    n = len(obs_dicts)
-    store = _ZstdRowStore(blocks, np.asarray(raw_sizes, dtype=np.int32), n)
+    pc: Any = _pc_mod
+    tbl = table.combine_chunks() if hasattr(table, "combine_chunks") else table
+    n = int(tbl.num_rows)
+    names = set(tbl.schema.names)
+
+    def _str_col(col_name: str, default_val: str) -> Any:
+        if col_name in names:
+            return pc.fill_null(tbl[col_name].cast(pa.string()), default_val)
+        return pa.array([default_val] * n, type=pa.string())
+
+    peps = pc.utf8_upper(pc.utf8_trim_whitespace(_str_col("peptide", "")))
+    pep_lens = pc.utf8_length(peps).cast(pa.int32())
+    if "split" in names:
+        raw_sp = pc.utf8_lower(pc.utf8_trim_whitespace(_str_col("split", "train")))
+        split_col = pc.if_else(pc.equal(raw_sp, "val"), "validation", raw_sp)
+    else:
+        split_col = pa.array(["train"] * n, type=pa.string())
+    if "value" in names:
+        val_col = pc.fill_null(tbl["value"].cast(pa.float64()), 1.0)
+    else:
+        val_col = pa.array([1.0] * n, type=pa.float64())
+    if "mhc_ids" in names:
+        n_al_col = pc.fill_null(pc.list_value_length(tbl["mhc_ids"]), 0).cast(pa.int32())
+    else:
+        n_al_col = pa.array([0] * n, type=pa.int32())
+    source_col = (
+        _str_col("dataset_id", "hitlist_export")
+        if "dataset_id" in names
+        else _str_col("study_id", "hitlist_export")
+    )
+
     cols_pa: dict[str, Any] = {
-        "split": pa.array(summary_cols["split"], type=pa.string()),
-        "endpoint": pa.array(summary_cols["endpoint"], type=pa.string()),
-        "source": pa.array(summary_cols["source"], type=pa.string()),
-        "mhc_class": pa.array(summary_cols["mhc_class"], type=pa.string()),
-        "peptide": pa.array(summary_cols["peptide"], type=pa.string()),
-        "peptide_len": pa.array(summary_cols["peptide_len"], type=pa.int32()),
-        "value": pa.array(summary_cols["value"], type=pa.float64()),
-        "qualifier": pa.array(summary_cols["qualifier"], type=pa.string()),
-        "n_alleles": pa.array(summary_cols["n_alleles"], type=pa.int32()),
+        "split": split_col,
+        "endpoint": _str_col("endpoint", "elution_observation"),
+        "source": source_col,
+        "mhc_class": _str_col("mhc_class", "I"),
+        "peptide": peps,
+        "peptide_len": pep_lens,
+        "value": val_col,
+        "qualifier": _str_col("qualifier", "="),
+        "n_alleles": n_al_col,
     }
+    if "study_id" in names:
+        cols_pa["study_id"] = _str_col("study_id", "")
+
+    store = _ColumnarArrowRowStore(tbl, mhc_id_to_slot=mhc_id_to_slot)
     return ArrowObservationPool(
         row_store=store,
         indices=np.arange(n, dtype=np.int32),
@@ -354,7 +384,13 @@ def _build_arrow_pool_from_obs_dicts(
         mhc_catalog_objs=mhc_objs,
         mhc_catalog_dicts=None,
         total_in_shard=total_in_shard,
-        stats={"stream_name": stream_name, "loaded_rows": n, "total_in_shard": total_in_shard},
+        stats={
+            "stream_name": stream_name,
+            "loaded_rows": n,
+            "total_in_shard": total_in_shard,
+            "storage_format": "native_columnar_arrow",
+            "arrow_nbytes_mb": round(store.compressed_bytes() / 1e6, 2),
+        },
     )
 
 
@@ -378,17 +414,23 @@ def load_hitlist_unified_export(
     min_peptide_len: int = 5,
     enrich_mhc_fn: Callable[[MHCInput], MHCInput] | None = None,
     allow_test_split: bool = False,
+    protected: Any | None = None,
 ) -> HitlistUnifiedExport:
     """Read Hitlist's canonical 4-table lossless export (``hitlist#1723``-``#1725``).
 
-    Enforces ``test_accessed=False`` hygiene, resolves ``mhc_ids`` directly against
-    ``mhc_catalog.parquet`` with zero redundant ``mhcseqs`` calls, verifies 100% row
-    conservation against ``manifest.json``, and emits plain-English keyed
-    ``ArrowObservationPool`` streams.
+    Vectorized C++ PyArrow path (ZERO ``row_json``, ZERO ``json.dumps``/``json.loads``):
+      - Enforces ``test_accessed=False`` hygiene and 100% row conservation vs ``manifest.json``.
+      - Resolves ``mhc_ids`` directly against ``mhc_catalog.parquet`` with zero ``mhcseqs`` calls.
+      - Runs vectorized C++ filters on ``split``, ``peptide_len``, and optional ``protected``
+        embargo (via ``pc.dictionary_encode`` unique-peptide evaluation).
+      - Keeps each stream in a native columnar ``_ColumnarArrowRowStore``-backed pool.
     """
+    import pyarrow as pa
+    import pyarrow.compute as _pc_mod
     import pyarrow.dataset as ds
     import pyarrow.parquet as pq
 
+    pc: Any = _pc_mod
     d = Path(export_dir)
     if str(split).strip().lower() == "test" and not allow_test_split:
         raise PermissionError("Refusing to load sealed TEST split (test_accessed=False policy).")
@@ -397,177 +439,156 @@ def load_hitlist_unified_export(
         raise FileNotFoundError(f"Missing manifest.json in Hitlist unified export: {d}")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
+    if manifest.get("zero_export_caps") is False:
+        raise ValueError(
+            "Hitlist unified export manifest reports zero_export_caps=False; "
+            "lossless export required."
+        )
+
     mhc_by_id, mhc_tuple, id_to_slot = _load_mhc_catalog_table(
         d / "mhc_catalog.parquet", enrich_mhc_fn=enrich_mhc_fn
     )
 
-    obs_path = d / "observations.parquet"
-    dataset = ds.dataset(obs_path, format="parquet", partitioning="hive")
+    obs_dir = d / "observations"
+    obs_file = d / "observations.parquet"
+    if obs_dir.is_dir() and any(obs_dir.glob("*.parquet")):
+        obs_sources = sorted(obs_dir.glob("*.parquet"))
+    elif obs_file.exists():
+        obs_sources = [obs_file]
+    else:
+        raise FileNotFoundError(
+            f"Missing observations/<modality>.parquet or observations.parquet in {d}"
+        )
+
     target_splits = (
         {"val", "validation"} if str(split).strip().lower() in ("val", "validation") else {split}
     )
 
-    stream_dicts: dict[str, list[dict[str, Any]]] = {}
-    stream_cols: dict[str, dict[str, list[Any]]] = {}
+    # Verify 100% row conservation via Parquet metadata (zero Python row scan!)
     total_seen_rows = 0
-    total_loaded = 0
-
-    for batch in dataset.to_batches():
-        for row in batch.to_pylist():
-            total_seen_rows += 1
-            sp = str(row.get("split") or "train").strip().lower()
-            if sp not in target_splits:
-                continue
-            pep = str(row.get("peptide") or "").strip().upper()
-            if len(pep) < int(min_peptide_len):
-                continue
-            raw_mids = row.get("mhc_ids") or ()
-            slot_ids: list[int] = []
-            mhc_cls = ""
-            for mid in raw_mids:
-                mi = int(mid)
-                if mi not in id_to_slot:
-                    raise KeyError(
-                        f"Observation {row.get('observation_id')!r} references missing mhc_id={mi}"
-                    )
-                slot_ids.append(id_to_slot[mi])
-                if not mhc_cls:
-                    mhc_cls = str(mhc_by_id[mi].mhc_class)
-            if not mhc_cls:
-                mhc_cls = str(row.get("mhc_class") or ("U" if not slot_ids else "I")).upper()
-
-            ep = str(row.get("endpoint") or "elution_observation").strip()
-            mod = str(row.get("modality") or "").strip()
-            sname = _infer_stream_name(mod, ep, mhc_cls)
-
-            ctx: dict[str, Any] = {}
-            if row.get("source_n"):
-                ctx["source_n"] = str(row["source_n"])
-            if row.get("source_c"):
-                ctx["source_c"] = str(row["source_c"])
-            if row.get("n_terminus") is not None:
-                ctx["n_terminus"] = bool(row["n_terminus"])
-            if row.get("c_terminus") is not None:
-                ctx["c_terminus"] = bool(row["c_terminus"])
-            if row.get("cell_type"):
-                ctx["cell_type"] = str(row["cell_type"])
-            if row.get("delivery"):
-                ctx["delivery"] = str(row["delivery"])
-            if row.get("enzyme"):
-                ctx["enzyme"] = str(row["enzyme"])
-            if row.get("coreceptor"):
-                ctx["coreceptor"] = str(row["coreceptor"])
-            if isinstance(row.get("species"), dict) and row["species"]:
-                ctx["species"] = dict(row["species"])
-            if isinstance(row.get("ms_assay"), dict) and row["ms_assay"]:
-                ctx["ms_assay"] = dict(row["ms_assay"])
-            if isinstance(row.get("components"), dict) and row["components"]:
-                ctx["components"] = {
-                    str(k): (v if isinstance(v, dict) else {"state": str(v)})
-                    for k, v in row["components"].items()
-                }
-            if isinstance(row.get("cytokines"), dict) and row["cytokines"]:
-                ctx["cytokines"] = {
-                    str(k): (v if isinstance(v, dict) else {"state": str(v)})
-                    for k, v in row["cytokines"].items()
-                }
-
-            val_raw = row.get("value")
-            val_f = (
-                float(val_raw) if (val_raw is not None and math.isfinite(float(val_raw))) else 1.0
+    for src_path in obs_sources:
+        if src_path.is_file():
+            total_seen_rows += int(pq.ParquetFile(src_path).metadata.num_rows)
+        else:
+            total_seen_rows += int(
+                ds.dataset(src_path, format="parquet", partitioning="hive").count_rows()
             )
-            qual_s = str(row.get("qualifier") or "=")
-            prov: dict[str, Any] = {}
-            for pk in (
-                "study_id",
-                "dataset_id",
-                "run_group_id",
-                "proteome_id",
-                "source_protein",
-                "precursor_charge",
-                "unseen_study_val",
-            ):
-                if row.get(pk) is not None and row.get(pk) != "":
-                    prov[pk] = row[pk]
-
-            obs_dict: dict[str, Any] = {
-                "schema": SCHEMA,
-                "observation_id": str(row.get("observation_id") or f"hl4:{total_seen_rows}"),
-                "endpoint": ep,
-                "source": str(row.get("dataset_id") or row.get("study_id") or "hitlist_export"),
-                "peptide": pep,
-                "mhc_ids": slot_ids,
-                "context": ctx,
-                "split": "validation" if sp in ("val", "validation") else sp,
-                "value": val_f,
-                "unit": str(row.get("unit") or ""),
-                "qualifier": qual_s,
-                "tcr_a": str(row.get("tcr_alpha") or ""),
-                "tcr_b": str(row.get("tcr_beta") or ""),
-                "provenance": prov,
-            }
-            if isinstance(row.get("assay_method"), dict) and row["assay_method"]:
-                obs_dict["assay_method"] = dict(row["assay_method"])
-            if row.get("run_group_id") and ep.startswith(("elution_quantity:", "ms_quantity:")):
-                obs_dict["quantity_contract"] = {
-                    "quantity": ep,
-                    "unit": str(row.get("unit") or ""),
-                    "transform": "identity",
-                    "normalization": f"within_run:{row['run_group_id']}",
-                    "reference": str(row.get("dataset_id") or ""),
-                }
-
-            stream_dicts.setdefault(sname, []).append(obs_dict)
-            sc = stream_cols.setdefault(
-                sname,
-                {
-                    "split": [],
-                    "endpoint": [],
-                    "source": [],
-                    "mhc_class": [],
-                    "peptide": [],
-                    "peptide_len": [],
-                    "value": [],
-                    "qualifier": [],
-                    "n_alleles": [],
-                },
-            )
-            sc["split"].append(obs_dict["split"])
-            sc["endpoint"].append(ep)
-            sc["source"].append(obs_dict["source"])
-            sc["mhc_class"].append(mhc_cls)
-            sc["peptide"].append(pep)
-            sc["peptide_len"].append(len(pep))
-            sc["value"].append(val_f)
-            sc["qualifier"].append(qual_s)
-            sc["n_alleles"].append(len(slot_ids))
-            total_loaded += 1
-
-    expected_total = manifest.get("observations_total_rows")
+    expected_total = manifest.get("n_total_observations")
+    if expected_total is None:
+        expected_total = manifest.get("observations_total_rows")
+    if expected_total is None:
+        obs_meta = (manifest.get("tables") or {}).get("observations")
+        if isinstance(obs_meta, Mapping):
+            expected_total = obs_meta.get("n_rows")
     if expected_total is not None and int(expected_total) != total_seen_rows:
         raise ValueError(
             f"Hitlist unified export row-conservation mismatch: manifest reports "
             f"{int(expected_total):,} total rows, observed {total_seen_rows:,}."
         )
 
+    # Stream one modality source at a time to keep peak RAM low even at 22M+ rows!
+    stream_tables: dict[str, list[Any]] = {}
+    n_kept_total = 0
+
+    for src_path in obs_sources:
+        src_ds = ds.dataset(src_path, format="parquet", partitioning="hive")
+        schema_names = set(src_ds.schema.names)
+        if "split" in schema_names:
+            split_filter = ds.field("split").isin(sorted(target_splits))
+            tbl = src_ds.to_table(filter=split_filter).combine_chunks()
+        else:
+            tbl = src_ds.to_table().combine_chunks() if "train" in target_splits else pa.table({})
+
+        # Vectorized peptide length + optional embargo filter in C++
+        if tbl.num_rows > 0 and "peptide" in schema_names:
+            pep_norm = pc.utf8_upper(
+                pc.utf8_trim_whitespace(pc.fill_null(tbl["peptide"].cast(pa.string()), ""))
+            )
+            keep_mask = pc.greater_equal(pc.utf8_length(pep_norm), int(min_peptide_len))
+            if protected is not None and str(split).strip().lower() == "train":
+                # Evaluate embargo strictly once per unique peptide via dictionary encoding!
+                dict_arr = pc.dictionary_encode(pep_norm).combine_chunks()
+                uniq_peps = dict_arr.dictionary.to_pylist()
+                blocked_dict = pa.array(
+                    [bool(protected.is_protected(str(p or ""))) for p in uniq_peps],
+                    type=pa.bool_(),
+                )
+                row_blocked = pc.take(blocked_dict, dict_arr.indices)
+                keep_mask = pc.and_(keep_mask, pc.invert(pc.fill_null(row_blocked, False)))
+            tbl = tbl.filter(pc.fill_null(keep_mask, False)).combine_chunks()
+
+        n_kept = int(tbl.num_rows)
+        if n_kept == 0:
+            continue
+        n_kept_total += n_kept
+
+        # Validate mhc_ids foreign keys in bulk (unique IDs only!)
+        if "mhc_ids" in schema_names:
+            flat_mids = pc.list_flatten(tbl["mhc_ids"])
+            if len(flat_mids) > 0:
+                uniq_mids = pc.unique(flat_mids).to_pylist()
+                missing_mids = [
+                    int(m) for m in uniq_mids if m is not None and int(m) not in id_to_slot
+                ]
+                if missing_mids:
+                    raise KeyError(
+                        "Observations reference missing mhc_id(s) not in catalog: "
+                        f"{missing_mids[:5]}"
+                    )
+
+        # Fast path: single-stream modality Parquet file -> ZERO Python row scan!
+        stem_mod = src_path.stem.strip().lower() if src_path.is_file() else ""
+        if (
+            len(obs_sources) > 1
+            and stem_mod in HITLIST_MODALITY_TO_STREAM
+            and stem_mod not in ("binding_and_stability", "tcell_and_tcr")
+        ):
+            stream_tables.setdefault(HITLIST_MODALITY_TO_STREAM[stem_mod], []).append(tbl)
+            continue
+
+        mods = tbl["modality"].to_pylist() if "modality" in schema_names else [""] * n_kept
+        eps = (
+            tbl["endpoint"].to_pylist()
+            if "endpoint" in schema_names
+            else ["elution_observation"] * n_kept
+        )
+        raw_cls = tbl["mhc_class"].to_pylist() if "mhc_class" in schema_names else [None] * n_kept
+        mids_col = tbl["mhc_ids"].to_pylist() if "mhc_ids" in schema_names else [None] * n_kept
+        by_stream: dict[str, list[int]] = {}
+        for i in range(n_kept):
+            mids_i = mids_col[i] or ()
+            cls_i = (
+                str(mhc_by_id[int(mids_i[0])].mhc_class)
+                if mids_i
+                else (str(raw_cls[i] or "U").upper())
+            )
+            sname = _infer_stream_name(str(mods[i] or ""), str(eps[i] or ""), cls_i)
+            by_stream.setdefault(sname, []).append(i)
+        for sname, idxs in by_stream.items():
+            sub_tbl = tbl.take(pa.array(idxs, type=pa.int32())).combine_chunks()
+            stream_tables.setdefault(sname, []).append(sub_tbl)
+
     pools: dict[str, ArrowObservationPool] = {}
-    for sname, dicts in stream_dicts.items():
-        pools[sname] = _build_arrow_pool_from_obs_dicts(
-            dicts,
-            stream_cols[sname],
+    for sname, tbl_list in stream_tables.items():
+        merged = tbl_list[0] if len(tbl_list) == 1 else pa.concat_tables(tbl_list).combine_chunks()
+        pools[sname] = _build_columnar_arrow_pool(
+            merged,
             mhc_objs=mhc_tuple,
-            total_in_shard=len(dicts),
+            mhc_id_to_slot=id_to_slot,
+            total_in_shard=int(merged.num_rows),
             stream_name=sname,
         )
 
     contrasts: dict[str, list[dict[str, Any]]] = {}
     contrasts_path = d / "contrasts.parquet"
     if contrasts_path.is_file():
-        c_rows = pq.read_table(contrasts_path).to_pylist()
-        for cr in c_rows:
-            csp = str(cr.get("split") or "train").strip().lower()
-            if csp not in target_splits:
-                continue
+        c_tbl = pq.read_table(contrasts_path)
+        if "split" in c_tbl.schema.names:
+            c_sp = pc.utf8_lower(
+                pc.utf8_trim_whitespace(pc.fill_null(c_tbl["split"].cast(pa.string()), "train"))
+            )
+            c_tbl = c_tbl.filter(pc.is_in(c_sp, value_set=pa.array(sorted(target_splits))))
+        for cr in c_tbl.to_pylist():
             ctype = str(cr.get("contrast_type") or "unknown").strip().lower()
             contrasts.setdefault(ctype, []).append(cr)
 
@@ -579,7 +600,7 @@ def load_hitlist_unified_export(
         streams=pools,
         contrasts=contrasts,
         proteomes_path=proteomes_path if proteomes_path.is_file() else None,
-        total_loaded_rows=total_loaded,
+        total_loaded_rows=n_kept_total,
     )
 
 

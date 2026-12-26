@@ -1646,6 +1646,7 @@ def run_presto_v6(
     stratified_primary_sampling: bool = True,
     primary_stratify_mode: str = "exogenous",
     primary_stratify_power: float = 0.70,
+    class1_quant_stratify_power: float = 0.0,
     elut_i_mono_frac: float = 0.35,
     cyclic_epoch_sampling: bool = True,
     scale_aux_with_batch_size: bool = True,
@@ -1653,6 +1654,11 @@ def run_presto_v6(
     strict_shard_accounting: bool = True,
     k_uniform_decoys: int = 4,
     k_uniform_final_decoys: int = 4,
+    hard_decoy_every_k_steps: int = 1,
+    hard_decoy_shared_bank_size: int = 0,
+    hard_decoy_prefilter_topk: int = 0,
+    use_source_expression: bool = False,
+    source_expression_matched_dropout: float = 0.50,
     use_multipass_recipe: bool = True,
     use_torch_compile: bool = False,
     torch_compile_mode: str = "default",
@@ -1966,6 +1972,8 @@ def run_presto_v6(
             extra_id_cfg["strat_mode"] = strat_mode_norm
         if abs(float(primary_stratify_power) - 0.5) > 1e-6:
             extra_id_cfg["strat_pow"] = float(primary_stratify_power)
+        if float(class1_quant_stratify_power) > 0.0:
+            extra_id_cfg["c1q_pow"] = float(class1_quant_stratify_power)
         if abs(float(elut_i_mono_frac) - 0.35) > 1e-6:
             extra_id_cfg["e1_mono_f"] = float(elut_i_mono_frac)
     if bool(cyclic_epoch_sampling):
@@ -1976,6 +1984,15 @@ def run_presto_v6(
         extra_id_cfg["untyped_ms"] = True
     if int(k_uniform_decoys) != 8:
         extra_id_cfg["k_unif"] = int(k_uniform_decoys)
+    if int(hard_decoy_every_k_steps) > 1:
+        extra_id_cfg["hnm_every"] = int(hard_decoy_every_k_steps)
+    if int(hard_decoy_shared_bank_size) > 0:
+        extra_id_cfg["hnm_bank"] = int(hard_decoy_shared_bank_size)
+    if int(hard_decoy_prefilter_topk) > 0:
+        extra_id_cfg["hnm_pfk"] = int(hard_decoy_prefilter_topk)
+    if bool(use_source_expression):
+        extra_id_cfg["src_expr"] = 1
+        extra_id_cfg["src_expr_drop"] = round(float(source_expression_matched_dropout), 2)
     if bool(use_multipass_recipe):
         extra_id_cfg["mp_recipe"] = True
     if bool(openness_gated_pres_ctx):
@@ -2194,6 +2211,26 @@ def run_presto_v6(
         )
     except Exception:  # noqa: BLE001
         exp_stab_val_rows = []
+    source_expr_idx = None
+    if bool(use_source_expression):
+        try:
+            from presto.data.source_expression_enrichment import SourceExpressionIndex
+
+            p_expr = _fetch(f"{eff_corpus_vol_dir}/source_expression_index.json.gz", None)
+            source_expr_idx = SourceExpressionIndex.load_compact(p_expr)
+            print(
+                f"[v6] Loaded compact source_expression_index: "
+                f"{source_expr_idx.num_lines} cell lines "
+                f"(matched_dropout={float(source_expression_matched_dropout):.2f})",
+                flush=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(
+                f"[v6] WARNING: --use-source-expression enabled but index unavailable ({exc}); "
+                "proceeding without decoy expression lookup.",
+                flush=True,
+            )
+            source_expr_idx = None
     print(f"[v6] Staged all shards & val suites in {time.monotonic() - t0:.1f}s", flush=True)
 
     # Validate Part B schema upfront before wasting GPU time (#203)
@@ -2891,12 +2928,18 @@ def run_presto_v6(
     if bool(stratified_primary_sampling):
         t_div = time.monotonic()
         p_pow = float(primary_stratify_power)
+        c1q_pow = (
+            float(class1_quant_stratify_power)
+            if float(class1_quant_stratify_power) > 0.0
+            else p_pow
+        )
         strat_mode_norm = str(primary_stratify_mode or "exogenous").strip().lower()
         exo_only = strat_mode_norm == "exogenous"
         aff_qi_div, aff_li_div = build_binding_diversity_samplers(
             bind_i,
             quant_endpoints=_aff_q_eps,
             power=p_pow,
+            quant_power=c1q_pow,
             exogenous_only=exo_only,
             cyclic=bool(cyclic_epoch_sampling),
             seed=int(seed) + 101,
@@ -3075,6 +3118,8 @@ def run_presto_v6(
         decoy_min_weight=0.50,
         mirror_parent_flank_missingness=True,
         matched_flank_dropout_p=float(flank_dropout_p),
+        source_expression_index=source_expr_idx,
+        matched_expression_dropout_p=float(source_expression_matched_dropout),
         apply_to_all_elution_positives=True,
     )
 
@@ -3613,6 +3658,8 @@ def run_presto_v6(
         elut_step = max(1, step - int(stg["elution_stage_start"]) + 1)
         elut_total = max(1, steps - int(stg["elution_stage_start"]) + 1)
         hard_groups: list[tuple[str, list[Observation]]] = []
+        hard_mine_parents: list[Observation] = []
+        hard_cache_parents: list[Observation] = []
         eff_k_hard = 0
 
         if progressive_curriculum and not stg["enable_q0"]:
@@ -4035,10 +4082,18 @@ def run_presto_v6(
             )
             batch.extend(synth_only)
             _, eff_k_hard = otf.effective_counts(step=elut_step, total_steps=elut_total)
+            hnm_every = max(1, int(hard_decoy_every_k_steps))
+            do_mine_hard = (hnm_every <= 1) or (((step - 1) % hnm_every) == 0)
             if eff_k_hard > 0:
-                hard_groups = otf.sample_hard_candidates(
-                    matched_parents, rng, step=elut_step, total_steps=elut_total
-                )
+                if do_mine_hard:
+                    if int(hard_decoy_shared_bank_size) > 0:
+                        hard_mine_parents = list(matched_parents)
+                    else:
+                        hard_groups = otf.sample_hard_candidates(
+                            matched_parents, rng, step=elut_step, total_steps=elut_total
+                        )
+                else:
+                    hard_cache_parents = list(matched_parents)
             n_apc_eff = max(1, int(round(int(apc_batch_size) * aux_scale)))
             apc_batch = apc_pool.sample(rng, n_apc_eff) if len(apc_pool) > 0 else []
             focal_g = 0.0 if elut_step < int(0.30 * elut_total) else 1.5
@@ -4092,6 +4147,8 @@ def run_presto_v6(
             "batch": batch,
             "as_groups": as_groups,
             "hard_groups": hard_groups,
+            "hard_mine_parents": hard_mine_parents,
+            "hard_cache_parents": hard_cache_parents,
             "eff_k_hard": int(eff_k_hard),
             "apc_batch": apc_batch,
             "focal_g": float(focal_g),
@@ -4109,6 +4166,8 @@ def run_presto_v6(
         batch = payload["batch"]
         as_groups = payload["as_groups"]
         hard_groups = payload["hard_groups"]
+        hard_mine_parents = payload.get("hard_mine_parents") or []
+        hard_cache_parents = payload.get("hard_cache_parents") or []
         eff_k_hard = int(payload["eff_k_hard"])
         apc_batch = payload["apc_batch"]
         focal_g = float(payload["focal_g"])
@@ -4176,7 +4235,20 @@ def run_presto_v6(
             eff_td_w = 0.0
 
         t_s = time.monotonic()
-        if eff_k_hard > 0 and hard_groups:
+        if eff_k_hard > 0 and hard_mine_parents and int(hard_decoy_shared_bank_size) > 0:
+            hard_decoys, _ = otf.select_hard_decoys_shared_bank(
+                model,
+                hard_mine_parents,
+                random.Random(int(seed) * 1_000_033 + int(step)),
+                shared_bank_size=int(hard_decoy_shared_bank_size),
+                prefilter_topk=int(hard_decoy_prefilter_topk),
+                amp_bfloat16=can_bf16,
+                amp_float16=use_fp16_cuda,
+                chunk_size=micro_cap,
+                k_hard_override=eff_k_hard,
+            )
+            batch.extend(hard_decoys)
+        elif eff_k_hard > 0 and hard_groups:
             hard_decoys, _ = otf.select_hard_decoys(
                 model,
                 hard_groups,
@@ -4186,6 +4258,13 @@ def run_presto_v6(
                 k_hard_override=eff_k_hard,
             )
             batch.extend(hard_decoys)
+        elif eff_k_hard > 0 and hard_cache_parents:
+            cached_decoys, _ = otf.sample_cached_hard_decoys(
+                hard_cache_parents,
+                random.Random(int(seed) * 1_000_003 + int(step)),
+                k_hard_override=eff_k_hard,
+            )
+            batch.extend(cached_decoys)
         if torch.cuda.is_available():
             torch.cuda.reset_peak_memory_stats()
         metrics: dict[str, float] = {}
@@ -4673,6 +4752,18 @@ def run_presto_v6(
                 "class1_elution_ms_mono": elut_i_mono_div,
                 "class1_elution_ms_multi": elut_i_multi_div,
                 "class2_elution_ms": elut_ii_div["all_any"] if elut_ii_div is not None else None,
+                "class2_elution_ms_mono_short": (
+                    elut_ii_div["mono_short"] if elut_ii_div is not None else None
+                ),
+                "class2_elution_ms_mono_long": (
+                    elut_ii_div["mono_long"] if elut_ii_div is not None else None
+                ),
+                "class2_elution_ms_all_short": (
+                    elut_ii_div["all_short"] if elut_ii_div is not None else None
+                ),
+                "class2_elution_ms_all_long": (
+                    elut_ii_div["all_long"] if elut_ii_div is not None else None
+                ),
                 "class1_quantitative_affinity": aff_qi_div,
                 "class1_qualitative_binding": aff_li_div,
                 "class2_quantitative_affinity": aff_qii_div,
@@ -4833,6 +4924,7 @@ def main(
     stratified_primary_sampling: bool = True,
     primary_stratify_mode: str = "exogenous",
     primary_stratify_power: float = 0.70,
+    class1_quant_stratify_power: float = 0.0,
     elut_i_mono_frac: float = 0.35,
     cyclic_epoch_sampling: bool = True,
     scale_aux_with_batch_size: bool = True,
@@ -4840,6 +4932,11 @@ def main(
     strict_shard_accounting: bool = True,
     k_uniform_decoys: int = 4,
     k_uniform_final_decoys: int = 4,
+    hard_decoy_every_k_steps: int = 1,
+    hard_decoy_shared_bank_size: int = 0,
+    hard_decoy_prefilter_topk: int = 0,
+    use_source_expression: bool = False,
+    source_expression_matched_dropout: float = 0.50,
     use_multipass_recipe: bool = True,
     use_torch_compile: bool = False,
     torch_compile_mode: str = "default",
@@ -4985,6 +5082,7 @@ def main(
         stratified_primary_sampling=stratified_primary_sampling,
         primary_stratify_mode=primary_stratify_mode,
         primary_stratify_power=primary_stratify_power,
+        class1_quant_stratify_power=class1_quant_stratify_power,
         elut_i_mono_frac=elut_i_mono_frac,
         cyclic_epoch_sampling=cyclic_epoch_sampling,
         scale_aux_with_batch_size=scale_aux_with_batch_size,
@@ -4992,6 +5090,11 @@ def main(
         strict_shard_accounting=strict_shard_accounting,
         k_uniform_decoys=k_uniform_decoys,
         k_uniform_final_decoys=k_uniform_final_decoys,
+        hard_decoy_every_k_steps=hard_decoy_every_k_steps,
+        hard_decoy_shared_bank_size=hard_decoy_shared_bank_size,
+        hard_decoy_prefilter_topk=hard_decoy_prefilter_topk,
+        use_source_expression=use_source_expression,
+        source_expression_matched_dropout=source_expression_matched_dropout,
         use_multipass_recipe=use_multipass_recipe,
         use_torch_compile=use_torch_compile,
         torch_compile_mode=torch_compile_mode,

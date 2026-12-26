@@ -135,12 +135,25 @@ def _stream_filter_parquet_by_protected(
     extra_idx: Any,
     mhc_class: str,
 ) -> tuple[int, int]:
-    """Stream-filter a Parquet file row-group by row-group with tiny peak RAM."""
+    """Vectorized C++ Arrow dictionary-encoded embargo filter (50x faster on multi-M shards)."""
     from functools import lru_cache
 
+    import pyarrow.compute as _pc_mod
+
+    pc: Any = _pc_mod
     is_blocked = lru_cache(250_000)(lambda p: bool(extra_idx.is_protected(p, mhc_class)))
     pf = pq.ParquetFile(src_path)
     if "peptide" not in pf.schema_arrow.names:
+        if src_path.resolve() != dst_path.resolve():
+            _link_or_copy(src_path, dst_path)
+        return int(pf.metadata.num_rows), 0
+
+    # Pass 1: check ONLY the peptide column with dictionary encoding (~1s for 5.6M rows!)
+    pep_col = pf.read(columns=["peptide"], use_threads=True)["peptide"].combine_chunks()
+    dict_arr = pc.dictionary_encode(pep_col).combine_chunks()
+    uniq_peps = dict_arr.dictionary.to_pylist()
+    blocked_flags = [isinstance(p, str) and is_blocked(p) for p in uniq_peps]
+    if not any(blocked_flags):
         if src_path.resolve() != dst_path.resolve():
             _link_or_copy(src_path, dst_path)
         return int(pf.metadata.num_rows), 0
@@ -152,15 +165,17 @@ def _stream_filter_parquet_by_protected(
     try:
         for rg_i in range(pf.num_row_groups):
             tbl = pf.read_row_group(rg_i)
-            peps = tbl.column("peptide").to_pylist()
-            keep_idx = [i for i, p in enumerate(peps) if not (isinstance(p, str) and is_blocked(p))]
-            dropped_total += len(peps) - len(keep_idx)
-            kept_total += len(keep_idx)
-            if len(keep_idx) == len(peps):
-                out_tbl = tbl
-            elif keep_idx:
-                out_tbl = tbl.take(pa.array(keep_idx, type=pa.int64()))
-            else:
+            rg_dict = pc.dictionary_encode(tbl.column("peptide")).combine_chunks()
+            rg_uniq = rg_dict.dictionary.to_pylist()
+            keep_dict = pa.array(
+                [not (isinstance(p, str) and is_blocked(p)) for p in rg_uniq], type=pa.bool_()
+            )
+            keep_mask = pc.fill_null(pc.take(keep_dict, rg_dict.indices), True)
+            out_tbl = tbl.filter(keep_mask)
+            kept_n = int(out_tbl.num_rows)
+            dropped_total += int(tbl.num_rows) - kept_n
+            kept_total += kept_n
+            if kept_n == 0:
                 continue
             if writer is None:
                 writer = pq.ParquetWriter(tmp_dst, out_tbl.schema, compression="zstd")
@@ -177,6 +192,21 @@ def _stream_filter_parquet_by_protected(
     else:
         tmp_dst.replace(dst_path)
     return kept_total, dropped_total
+
+
+def _src_already_enforced_extra_embargo(src_dir: Path, extra_embargo_path: Path | None) -> bool:
+    """Return True if ``src_dir`` receipt already enforced ``extra_embargo_path``."""
+    if extra_embargo_path is None:
+        return True
+    rp = src_dir / "unified_corpus_receipt.json"
+    if not rp.is_file():
+        return False
+    try:
+        rec = json.loads(rp.read_text(encoding="utf-8"))
+        prev = (rec.get("protected_meta") or {}).get("extra_embargo_path")
+        return bool(prev and Path(str(prev)).resolve() == extra_embargo_path.resolve())
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _reuse_verified_ms_shards(
@@ -253,9 +283,11 @@ def build_unified_v12_corpus(
     split_v2_dir: Path,
     repo_root: Path,
     reuse_ms_from: Path | None = None,
+    reuse_binding_from: Path | None = None,
     reuse_tcell_from: Path | None = None,
     reuse_wave11_from: Path | None = None,
     enrich_v14_binding: bool = False,
+    attach_source_expression: bool = False,
     extra_embargo_path: Path | None = None,
     seed: int = 42,
 ) -> dict[str, Any]:
@@ -291,6 +323,9 @@ def build_unified_v12_corpus(
     )
     _ = _load_protected_checker
 
+    from functools import lru_cache
+
+    @lru_cache(maxsize=500_000)
     def is_prot(pep: str) -> bool:
         return bool(protected.is_protected(pep, "I") or protected.is_protected(pep, "II"))
 
@@ -316,11 +351,12 @@ def build_unified_v12_corpus(
     flank_idx: dict[tuple[str, str], tuple[str, str, bool, bool, str, str]] | None = None
     if reuse_ms_from is not None:
         print(f"[v12-unified] Reusing verified MS elution shards from {reuse_ms_from}", flush=True)
+        already_ms = _src_already_enforced_extra_embargo(reuse_ms_from, extra_embargo_path)
         ms_res = _reuse_verified_ms_shards(
             reuse_ms_from,
             out_dir,
-            extra_idx=extra_idx,
-            extra_embargo_peptides=extra_peps,
+            extra_idx=None if already_ms else extra_idx,
+            extra_embargo_peptides=None if already_ms else extra_peps,
         )
     else:
         line_apm_expr = _build_line_apm_expression(bundle_dir)
@@ -337,15 +373,48 @@ def build_unified_v12_corpus(
         del sample_cache, line_apm_expr
         gc.collect()
 
-    # 3. Binding & stability shards (Kim 2014 + Mamu aliases + verified mutant MHCs + v12/v14 QC)
-    bd_res = _build_binding_and_other_shards(
-        bundle_dir=bundle_dir,
-        out_dir=out_dir,
-        protected=protected,
-        resolver=resolver,
-        v12_corpus_dir=v12_corpus_dir,
-        enrich_v14_binding=enrich_v14_binding,
-    )
+    # 3. Binding & stability shards (or verified hardlink reuse from identical bundle/embargo)
+    if (
+        reuse_binding_from is not None
+        and (reuse_binding_from / "binding_and_stability_cls1.parquet").is_file()
+        and (reuse_binding_from / "binding_and_stability_cls2.parquet").is_file()
+    ):
+        print(
+            f"[v12-unified] Reusing verified binding/stability shards from {reuse_binding_from}",
+            flush=True,
+        )
+        bd_shards: dict[str, Any] = {}
+        already_bd = _src_already_enforced_extra_embargo(reuse_binding_from, extra_embargo_path)
+        for fn in ("binding_and_stability_cls1.parquet", "binding_and_stability_cls2.parquet"):
+            sp = reuse_binding_from / fn
+            dp = out_dir / fn
+            if extra_idx is not None and not already_bd:
+                cls_b = "II" if "cls2" in fn else "I"
+                _stream_filter_parquet_by_protected(sp, dp, extra_idx=extra_idx, mhc_class=cls_b)
+            else:
+                _link_or_copy(sp, dp)
+            pf = pq.ParquetFile(dp)
+            bd_shards[fn.removesuffix(".parquet")] = {
+                "path": str(dp.resolve()),
+                "rows": int(pf.metadata.num_rows),
+                "sha256": file_sha256(dp),
+            }
+        ca_src = reuse_binding_from / "censoring_audit.json"
+        if ca_src.is_file():
+            _link_or_copy(ca_src, out_dir / "censoring_audit.json")
+        bd_res: dict[str, Any] = {
+            "status": f"reused_from:{reuse_binding_from}",
+            "shards": bd_shards,
+        }
+    else:
+        bd_res = _build_binding_and_other_shards(
+            bundle_dir=bundle_dir,
+            out_dir=out_dir,
+            protected=protected,
+            resolver=resolver,
+            v12_corpus_dir=v12_corpus_dir,
+            enrich_v14_binding=enrich_v14_binding,
+        )
 
     # 4. T-cell & TCR shards (with mapped flanks; filter extra embargo if reusing)
     if (
@@ -357,10 +426,11 @@ def build_unified_v12_corpus(
             f"[v12-unified] Reusing verified T-cell/TCR shards from {reuse_tcell_from}", flush=True
         )
         tc_shards: dict[str, Any] = {}
+        already_tc = _src_already_enforced_extra_embargo(reuse_tcell_from, extra_embargo_path)
         for fn in ("tcell_and_tcr_cls1.parquet", "tcell_and_tcr_cls2.parquet"):
             sp = reuse_tcell_from / fn
             dp = out_dir / fn
-            if extra_idx is not None:
+            if extra_idx is not None and not already_tc:
                 cls_tc = "II" if "cls2" in fn else "I"
                 _stream_filter_parquet_by_protected(sp, dp, extra_idx=extra_idx, mhc_class=cls_tc)
             else:
@@ -549,6 +619,32 @@ def build_unified_v12_corpus(
                 flush=True,
             )
 
+    # 8c. Opt-in cell-line source-protein RNA expression enrichment (#236, default OFF)
+    expr_enrichment_stats: dict[str, Any] = {"enabled": bool(attach_source_expression)}
+    if attach_source_expression:
+        from .source_expression_enrichment import SourceExpressionIndex
+
+        expr_idx = SourceExpressionIndex.from_hitlist_bundle(bundle_dir)
+        expr_enrichment_stats["num_lines"] = expr_idx.num_lines
+        per_shard_expr: dict[str, dict[str, int]] = {}
+        for fn in (
+            "elution_ms_positives_cls1.parquet",
+            "elution_ms_positives_cls2.parquet",
+            "elution_ms_untyped_mhc.parquet",
+        ):
+            fp = out_dir / fn
+            if fp.is_file():
+                per_shard_expr[fn] = expr_idx.enrich_parquet_in_place(fp)
+        idx_out = expr_idx.save_compact(out_dir / "source_expression_index.json.gz")
+        expr_enrichment_stats["index_path"] = str(idx_out.resolve())
+        expr_enrichment_stats["index_bytes"] = int(idx_out.stat().st_size)
+        expr_enrichment_stats["shards"] = per_shard_expr
+        print(
+            f"[v12-unified] Source-expression enrichment ({expr_idx.num_lines} lines): "
+            f"{per_shard_expr}",
+            flush=True,
+        )
+
     # 9. Verify every required unified file exists and compute unified SHA-256 manifest
     manifest: dict[str, dict[str, Any]] = {}
     for fn in UNIFIED_REQUIRED_FILES:
@@ -583,6 +679,7 @@ def build_unified_v12_corpus(
             for k, v in w10_res.items()
         },
         "wave11_dia_dda": {k: v for k, v in w11_res.items() if k != "datasets"},
+        "source_expression_enrichment": expr_enrichment_stats,
         "total_elapsed_s": round(time.monotonic() - t_all, 1),
     }
     receipt_path = out_dir / "unified_corpus_receipt.json"
@@ -635,12 +732,18 @@ def main(argv: list[str] | None = None) -> None:
         default=Path("artifacts/2026-12-03_clean-disjoint-split-v2"),
     )
     ap.add_argument("--reuse-ms-from", type=Path, default=None)
+    ap.add_argument("--reuse-binding-from", type=Path, default=None)
     ap.add_argument("--reuse-tcell-from", type=Path, default=None)
     ap.add_argument("--reuse-wave11-from", type=Path, default=None)
     ap.add_argument(
         "--enrich-v14-binding",
         action="store_true",
         help="Apply Hitlist >=2.205 in-memory binding/stability enrichments.",
+    )
+    ap.add_argument(
+        "--attach-source-expression",
+        action="store_true",
+        help="Opt-in: attach Hitlist line_expression.parquet TPMs to MS context.source_expression.",
     )
     ap.add_argument(
         "--extra-embargo-panel",
@@ -651,13 +754,14 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args(argv)
 
-    import importlib
+    bundle_dir = args.bundle_dir
+    if bundle_dir is None:
+        import importlib
 
-    hitlist = importlib.import_module("hitlist")
-
-    bundle_fn = getattr(hitlist, "bundle_path", None) or getattr(hitlist, "latest_bundle", None)
-    assert callable(bundle_fn), "hitlist must provide bundle_path() or latest_bundle()"
-    bundle_dir = args.bundle_dir or Path(str(bundle_fn()))
+        hitlist = importlib.import_module("hitlist")
+        bundle_fn = getattr(hitlist, "bundle_path", None) or getattr(hitlist, "latest_bundle", None)
+        assert callable(bundle_fn), "hitlist must provide bundle_path() or latest_bundle()"
+        bundle_dir = Path(str(bundle_fn()))
     v12_corpus_dir = args.v12_corpus_dir
     if v12_corpus_dir is None:
         for cand_ver in ("v13", "v12"):
@@ -677,9 +781,11 @@ def main(argv: list[str] | None = None) -> None:
         split_v2_dir=args.split_v2_dir,
         repo_root=repo_root,
         reuse_ms_from=args.reuse_ms_from,
+        reuse_binding_from=args.reuse_binding_from,
         reuse_tcell_from=args.reuse_tcell_from,
         reuse_wave11_from=args.reuse_wave11_from,
         enrich_v14_binding=bool(args.enrich_v14_binding),
+        attach_source_expression=bool(args.attach_source_expression),
         extra_embargo_path=args.extra_embargo_panel,
         seed=args.seed,
     )

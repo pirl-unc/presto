@@ -581,3 +581,485 @@ def test_wave1_audit_fast_study_grouping_shared_zstd_and_untyped_endo_routing(
         if "proc_proj_endo" in n and p.grad is not None
     )
     assert endo_grad > 0.0, "Class II untyped MS must flow gradients into endosomal processing!"
+
+
+def test_apc_ms_assay_backfill_and_uncapped_bulk_default(tmp_path: Path) -> None:
+    """Verify APC ms_assay 10-axis backfill and uncapped bulk proteomics default."""
+    import inspect
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from presto.data.bulk_proteomics_ingestion import build_bulk_proteomics_4enzyme_shard
+    from presto.data.quantitative_processing_ingestion import _enrich_apc_observations_ms_assay
+
+    # 1. Bulk 4-enzyme builder defaults to uncapped (max_pos_per_enzyme == 0)
+    sig = inspect.signature(build_bulk_proteomics_4enzyme_shard)
+    assert sig.parameters["max_pos_per_enzyme"].default == 0
+
+    # 2. _enrich_apc_observations_ms_assay populates canonical 10-axis ms_assay from quant_ms
+    qms_pq = tmp_path / "quant_ms.parquet"
+    tbl = pa.table(
+        {
+            "dataset_id": ["shapiro_2025_hap1", "shapiro_2025_hap1", "stopfer_2020_hipmhc_tmt"],
+            "ms_acquisition_scheme": ["dia", "dia", "dda"],
+            "ms_analyzer_family": ["orbitrap_high_res", "orbitrap_high_res", "orbitrap_high_res"],
+            "ms_labeling": ["label_free", "label_free", "tmt_itraq"],
+            "ms_fragmentation_mode": ["hcd", "hcd", "hcd"],
+            "ms_alkylation_state": ["unalkylated", "unalkylated", "unalkylated"],
+        }
+    )
+    pq.write_table(tbl, qms_pq)
+
+    m1 = _mhc("I", "HLA-A*02:01")
+    obs_list = [
+        _obs(
+            "a1",
+            "GILGFVFTL",
+            ep="elution_observation",
+            mhc=(m1,),
+            prov={"dataset_id": "shapiro_2025_hap1"},
+        ),
+        _obs(
+            "a2",
+            "NLVPMVATV",
+            ep="elution_observation",
+            mhc=(m1,),
+            prov={"dataset_id": "stopfer_2020_hipmhc_tmt"},
+        ),
+    ]
+    assert not obs_list[0].context.ms_assay
+    stats = _enrich_apc_observations_ms_assay(obs_list, qms_pq)
+    assert stats["enriched"] == 2
+    assert stats["datasets_covered"] == 2
+    assert obs_list[0].context.ms_assay["acquisition_scheme"] == "dia"
+    assert obs_list[0].context.ms_assay["labeling_chemistry"] == "label_free"
+    assert obs_list[1].context.ms_assay["labeling_chemistry"] == "tmt_itraq"
+
+
+def test_source_expression_enrichment_decoy_hygiene_and_v8_gradient(tmp_path: Path) -> None:
+    """Verify SourceExpressionIndex, matched-dropout OTF decoy hygiene, and PrestoV8 grad."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import torch
+
+    from presto.data.modular_sources import read_observations_parquet
+    from presto.data.source_expression_enrichment import SourceExpressionIndex
+    from presto.models.presto_v8 import PrestoV8, PrestoV8Config
+    from presto.training.on_the_fly_decoys import OnTheFlyElutionDecoySampler
+
+    # 1. Build synthetic line_expression.parquet + primary_flanks.parquet in a mock bundle
+    bdir = tmp_path / "bundle"
+    bdir.mkdir()
+    pq.write_table(
+        pa.table(
+            {
+                "line_key": ["GM12878", "GM12878", "K562"],
+                "parent_line_key": ["GM12878", "GM12878", "K562"],
+                "gene_name": ["ACTB", "DPM1", "ACTB"],
+                "gene_id": ["ENSG1", "ENSG2", "ENSG1"],
+                "tpm": [250.0, 12.5, 400.0],
+            }
+        ),
+        bdir / "line_expression.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "protein_id": ["ENSP_ACTB", "ENSP_DPM1", "ENSP_SILENT"],
+                "gene_name": ["ACTB", "DPM1", "SILENT_GENE"],
+                "gene_id": ["ENSG1", "ENSG2", "ENSG9"],
+            }
+        ),
+        bdir / "primary_flanks.parquet",
+    )
+
+    idx = SourceExpressionIndex.from_hitlist_bundle(bdir)
+    assert idx.num_lines == 2
+    assert idx.lookup_tpm("GM12878", gene_name="ACTB") == 250.0
+    assert idx.lookup_tpm("GM12878", protein_id="ENSP_DPM1") == 12.5
+    # Mapped silent gene in known cell line -> genuine 0.0 TPM
+    assert idx.lookup_decoy_tpm("GM12878", protein_id="ENSP_SILENT", rng=random.Random(1)) == 0.0
+    # Unmapped isoform in known cell line -> unbiased draw from line's empirical TPMs (never fake 0)
+    bg_tpm = idx.lookup_decoy_tpm("GM12878", protein_id="ENSP_UNMAPPED", rng=random.Random(1))
+    assert bg_tpm in (250.0, 12.5)
+    # Compact gzip round-trip preserves lines & protein_to_gene mapping
+    compact_p = idx.save_compact(tmp_path / "source_expression_index.json.gz")
+    idx_rt = SourceExpressionIndex.load_compact(compact_p)
+    assert idx_rt.num_lines == 2
+    assert idx_rt.lookup_tpm("GM12878", protein_id="ENSP_DPM1") == 12.5
+
+    # 2. Enrich observations + parquet in-place
+    m1 = _mhc("I", "HLA-A*02:01")
+    pos = _obs(
+        "pos_expr",
+        "GILGFVFTL",
+        ep="elution_observation",
+        mhc=(m1,),
+        val=1.0,
+        prov={"line_key": "GM12878", "gene_name": "ACTB", "source_protein": "ENSP_ACTB"},
+    )
+    enriched, estats = idx.enrich_observations([pos])
+    assert estats["enriched"] == 1
+    assert enriched[0].context.source_expression == 250.0
+    assert enriched[0].context.source_expression_unit == "tpm"
+
+    shard_pq = tmp_path / "ms_expr.parquet"
+    write_observations_parquet(shard_pq, [pos])
+    pq_stats = idx.enrich_parquet_in_place(shard_pq)
+    assert pq_stats["enriched"] == 1
+    reloaded = read_observations_parquet(shard_pq)
+    assert reloaded[0].context.source_expression == 250.0
+
+    # 3. OTF decoys: same-protein keeps parent TPM, proteome decoy gets decoy-protein TPM,
+    #    and matched_expression_dropout_p=1.0 drops BOTH parent & decoys jointly to None!
+    prots = {
+        "ENSP_ACTB": "MAAAGILGFVFTLGGGYYYAAAKKKLLLPPPSSS",
+        "ENSP_DPM1": "MTTTQWEASDCVNMKLHGFRTYIPQWEASDFGHL",
+    }
+    sampler_keep = OnTheFlyElutionDecoySampler(
+        proteins_by_id=prots,
+        k_uniform=2,
+        k_same_protein=1,
+        apply_to_all_elution_positives=True,
+        source_expression_index=idx,
+        matched_expression_dropout_p=0.0,
+    )
+    aug_keep = sampler_keep.augment_batch(enriched, random.Random(7))
+    same_decs = [
+        r for r in aug_keep[1:] if r.provenance.get("background_method") == "whole_protein_disjoint"
+    ]
+    unif_decs = [
+        r for r in aug_keep[1:] if r.provenance.get("background_method") != "whole_protein_disjoint"
+    ]
+    assert len(same_decs) == 1 and same_decs[0].context.source_expression == 250.0
+    assert len(unif_decs) == 2
+    for ud in unif_decs:
+        assert ud.context.source_expression in (250.0, 12.5)
+        if ud.provenance["source_protein"] == "ENSP_DPM1":
+            assert ud.context.source_expression == 12.5
+
+    sampler_drop = OnTheFlyElutionDecoySampler(
+        proteins_by_id=prots,
+        k_uniform=2,
+        k_same_protein=1,
+        apply_to_all_elution_positives=True,
+        source_expression_index=idx,
+        matched_expression_dropout_p=1.0,
+    )
+    aug_drop = sampler_drop.augment_batch(enriched, random.Random(7))
+    assert all(r.context.source_expression is None for r in aug_drop)
+    assert sampler_drop.counts["matched_expression_dropout"] == 1
+
+    # 4. PrestoV8 ctx_encoder uses source_expression cleanly (zero shift at None, non-zero grad)
+    torch.manual_seed(0)
+    model = PrestoV8(PrestoV8Config(d_model=64, n_layers=1, n_heads=4, d_ff=128))
+    out_none = model.forward_batch([pos], compute_receptors=False)
+    out_high = model.forward_batch(enriched, compute_receptors=False)
+    diff = float((out_high["row_log_n_surface"] - out_none["row_log_n_surface"]).abs().max().item())
+    assert diff > 0.0
+    out_high["row_log_n_surface"].sum().backward()
+    expr_grad = sum(
+        float(p.grad.abs().sum().item())
+        for n, p in model.named_parameters()
+        if "ctx_encoder" in n and p.grad is not None
+    )
+    assert expr_grad > 0.0
+
+
+def test_columnar_arrow_store_fast_to_dict_parity_and_embargo_cache(tmp_path: Path) -> None:
+    """Verify byte-for-byte fast Observation.to_dict parity, native Arrow store, and embargo."""
+    from dataclasses import asdict
+    import json
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from presto.data.arrow_pool import (
+        _ColumnarArrowRowStore,
+        build_elut_i_diversity_samplers,
+    )
+    from presto.data.assay_measurement import AssayMethod
+    from presto.data.corpus_loader import load_hitlist_unified_export
+    from presto.data.hitlist_binding_expansion import ProtectedIdentityIndex
+    from presto.data.modular import (
+        Component,
+        ContextAssertion,
+        Exposure,
+        OrdinalValue,
+        QuantitativeDomain,
+        SourceJunction,
+    )
+    from presto.data.modular_sources import read_observations_parquet
+
+    # 1. Byte-for-byte parity between fast Observation.to_dict() and legacy dataclasses.asdict()
+    m1 = _mhc("I", "HLA-A*02:01")
+    rich_obs = Observation(
+        observation_id="rich_1",
+        source="test_src",
+        endpoint="elution_quantity:dia_peak_area",
+        peptide="GILGFVFTL",
+        mhc=(m1,),
+        value=5.2,
+        unit="log10_intensity",
+        qualifier="=",
+        split="train",
+        group_id="grp_1",
+        context=Context(
+            species={"apc": "human"},
+            components={"ERAP1": Component("lost", activity=0.0, unit="tpm", evidence={"k": "v"})},
+            source_n="AAA",
+            source_c="GGG",
+            n_terminus=False,
+            c_terminus=True,
+            candidate_junctions=(SourceJunction(source_n="AAA", source_c="GGG", weight=1.0),),
+            delivery="endogenous",
+            cytokines={"IFNG": Exposure("present", dose=10.0, unit="ng/ml", duration_hours=24.0)},
+            interventions={"knockout:ERAP1": ContextAssertion("present")},
+            ordinal_values={"signal": OrdinalValue("high", "3pt")},
+            ms_assay={"acquisition_scheme": "dia", "labeling_chemistry": "label_free"},
+            source_expression=42.5,
+            source_expression_unit="tpm",
+        ),
+        quantity_contract=QuantitativeDomain(
+            quantity="ms_dia_intensity_log10",
+            unit="log10_intensity",
+            transform="identity",
+            normalization="within_run:r1",
+            reference="ds1",
+        ),
+        assay_method=AssayMethod("purified", "competitive", "fluorescence", "database_curated"),
+        provenance={
+            "study_id": "s1",
+            "measurement_lineage": {"namespace": "t", "measurement_id": "1"},
+        },
+    )
+    legacy = asdict(rich_obs)
+    if rich_obs.tcell_track is None:
+        del legacy["tcell_track"]
+    if rich_obs.tcell_intensity is None:
+        del legacy["tcell_intensity"]
+    for cand in legacy["mhc"]:
+        if cand.get("grooves_on_same_chain") is None:
+            cand.pop("grooves_on_same_chain", None)
+    for k in ("source_localization", "in_vivo_exposure", "culture_protocol", "apc_context"):
+        legacy["context"].pop(k, None)
+    assert json.dumps(rich_obs.to_dict(), sort_keys=True) == json.dumps(legacy, sort_keys=True)
+
+    # Round-trip through fast compact-catalog write_observations_parquet
+    pq_out = tmp_path / "rich_rt.parquet"
+    write_observations_parquet(pq_out, [rich_obs, rich_obs])
+    rt = read_observations_parquet(pq_out)
+    assert len(rt) == 2
+    assert rt[0].to_dict() == rich_obs.to_dict()
+
+    # 2. Native columnar Arrow Hitlist 4-table loader (zero row_json + vectorized embargo!)
+    exp_dir = tmp_path / "hitlist_4t"
+    exp_dir.mkdir()
+    pq.write_table(
+        pa.table(
+            {
+                "mhc_id": pa.array([10, 20], type=pa.int32()),
+                "canonical_allele": ["HLA-A*02:01", "HLA-B*07:02"],
+                "mhc_class": ["I", "I"],
+                "species": ["human", "human"],
+                "groove1": [m1.groove1, m1.groove1],
+                "groove2": [m1.groove2, m1.groove2],
+                "stalk1": ["", ""],
+                "stalk2": ["", ""],
+            }
+        ),
+        exp_dir / "mhc_catalog.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "observation_id": ["o1", "o2", "o3"],
+                "modality": ["class1_elution_ms", "class1_elution_ms", "class1_elution_ms"],
+                "endpoint": ["elution_observation"] * 3,
+                "peptide": ["GILGFVFTL", "NLVPMVATV", "SIINFEKL"],
+                "mhc_ids": pa.array([[10], [20], [10]], type=pa.list_(pa.int32())),
+                "mhc_class": ["I", "I", "I"],
+                "value": pa.array([1.0, 1.0, 1.0], type=pa.float64()),
+                "qualifier": ["=", "=", "="],
+                "unit": ["binary", "binary", "binary"],
+                "split": ["train", "train", "train"],
+                "study_id": ["st1", "st1", "st2"],
+                "source_n": ["AAA", "GGG", "CCC"],
+                "source_c": ["TTT", "SSS", "DDD"],
+                "n_terminus": [False, True, False],
+                "c_terminus": [False, False, True],
+            }
+        ),
+        exp_dir / "observations.parquet",
+    )
+    (exp_dir / "manifest.json").write_text(
+        json.dumps({"observations_total_rows": 3, "version": "test"}), encoding="utf-8"
+    )
+    prot = ProtectedIdentityIndex({"SIINFEKL"})
+    assert prot.reason("SIINFEKL") == "exact"
+    assert prot.reason("SIINFEKL") == "exact"  # cached hit
+    assert prot.reason("SIINFEKM") == "hamming1"
+    assert prot.reason("GILGFVFTL") is None
+
+    loaded = load_hitlist_unified_export(exp_dir, split="train", protected=prot)
+    assert loaded.total_loaded_rows == 2
+    pool = loaded.streams["class1_elution_ms"]
+    assert pool.stats["storage_format"] == "native_columnar_arrow"
+    assert isinstance(pool._row_store, _ColumnarArrowRowStore)
+    rows = pool.materialize_indices([0, 1])
+    assert [r.peptide for r in rows] == ["GILGFVFTL", "NLVPMVATV"]
+    assert rows[0].context.source_n == "AAA" and rows[1].context.n_terminus is True
+    pos_keys = pool.extract_positive_pair_keys(frozenset(("elution_observation",)))
+    assert len(pos_keys) == 2
+    mono_s, _ = build_elut_i_diversity_samplers(pool, power=0.70, cyclic=True, seed=1)
+    assert len(mono_s.sample(random.Random(1), 2)) == 2
+
+
+def test_hitlist_2_210_directory_layout_and_flat_covariates(tmp_path: Path) -> None:
+    """Verify full parity with Hitlist 2.210.0 (#1730) observations/<modality>.parquet layout."""
+    exp_dir = tmp_path / "hitlist_2_210"
+    obs_dir = exp_dir / "observations"
+    obs_dir.mkdir(parents=True)
+    m1 = _mhc("I", "HLA-A*02:01")
+    m2 = _mhc("II", "HLA-DRB1*01:01")
+
+    pq.write_table(
+        pa.table(
+            {
+                "mhc_id": pa.array([0, 1], type=pa.int32()),
+                "canonical_allele": ["HLA-A*02:01", "HLA-DRB1*01:01"],
+                "mhc_class": ["I", "II"],
+                "gene": ["HLA-A", "HLA-DRB1"],
+                "species": ["human", "human"],
+                "species_category": ["human", "human"],
+                "is_mutant": [False, False],
+                "groove1": [m1.groove1, m2.groove1],
+                "groove2": [m1.groove2, m2.groove2],
+                "stalk1": [m1.stalk1, m2.stalk1],
+                "stalk2": [m1.stalk2, m2.stalk2],
+                "binding_groove": ["A" * 87, "A" * 87],
+                "groove_surface": ["B" * 40, "B" * 40],
+                "aliases": ["A2", "DR1"],
+            }
+        ),
+        exp_dir / "mhc_catalog.parquet",
+    )
+
+    # Modality 1: class1_elution_ms with flat 10-axis MS, species_*, source_log2_tpm, KO machinery
+    pq.write_table(
+        pa.table(
+            {
+                "observation_id": ["e1", "e2"],
+                "modality": ["class1_elution_ms", "class1_elution_ms"],
+                "endpoint": ["elution_observation", "elution_observation"],
+                "study_id": ["pmid:111", "pmid:111"],
+                "dataset_id": ["ds_elut", "ds_elut"],
+                "split": ["train", "train"],
+                "peptide": ["GILGFVFTL", "NLVPMVATV"],
+                "mhc_ids": pa.array([[0], [0]], type=pa.list_(pa.int32())),
+                "mhc_class": ["I", "I"],
+                "value": pa.array([1.0, 1.0], type=pa.float64()),
+                "qualifier": ["=", "="],
+                "unit": ["binary", "binary"],
+                "source_log2_tpm": pa.array([4.0, None], type=pa.float32()),
+                "species_apc": ["human", "human"],
+                "species_mhc": ["human", "human"],
+                "species_antigen": ["virus", "human"],
+                "ms_acquisition_scheme": ["dia_pasef", "dda"],
+                "ms_analyzer_family": ["timstof", "orbitrap_high_res"],
+                "ms_ion_mobility": ["tims_pasef", "none"],
+                "ms_fragmentation_mode": ["hcd", "unknown"],
+                "active_machinery": ["TAP1;ERAP1", "proteasome"],
+                "absent_machinery": ["B2M", "ERAP1;TAP1"],
+                "perturbation_mode": ["knockout", "cell_free"],
+                "perturbation_target": ["B2M", ""],
+                "cytokines": ["IFNG", ""],
+                "delivery_mode": ["endogenous", "unknown"],
+            }
+        ),
+        obs_dir / "class1_elution_ms.parquet",
+    )
+
+    # Modality 2: binding_and_stability (multi-stream split into IC50 II + stability)
+    pq.write_table(
+        pa.table(
+            {
+                "observation_id": ["b1", "s1"],
+                "modality": ["binding_and_stability", "binding_and_stability"],
+                "endpoint": ["ic50", "half_life"],
+                "study_id": ["pmid:222", "pmid:333"],
+                "dataset_id": ["ds_ba", "ds_hl"],
+                "split": ["train", "train"],
+                "peptide": ["PKYVKQNTLKLAT", "GILGFVFTL"],
+                "mhc_ids": pa.array([[1], [0]], type=pa.list_(pa.int32())),
+                "mhc_class": ["II", "I"],
+                "value": pa.array([12.5, 180.0], type=pa.float64()),
+                "qualifier": ["=", "="],
+                "unit": ["nM", "min"],
+                "assay_preparation": ["purified", "purified"],
+                "assay_mechanism": ["competitive", "stabilization"],
+                "assay_detector": ["fluorescence", "radioactivity"],
+                "unit_review_status": ["verified", "database_curated"],
+                "temperature_c": pa.array([37.0, 37.0], type=pa.float32()),
+                "ph": pa.array([7.4, 7.2], type=pa.float32()),
+            }
+        ),
+        obs_dir / "binding_and_stability.parquet",
+    )
+
+    (exp_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "format": "hitlist-training-export-v1",
+                "zero_export_caps": True,
+                "n_total_observations": 4,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert is_hitlist_unified_export_dir(exp_dir)
+    loaded = load_hitlist_unified_export(exp_dir, split="train")
+    assert loaded.total_loaded_rows == 4
+    assert set(loaded.streams.keys()) == {
+        "class1_elution_ms",
+        "class2_quantitative_affinity",
+        "peptide_mhc_stability",
+    }
+
+    r_ko, r_cellfree = loaded.streams["class1_elution_ms"].materialize_indices([0, 1])
+    assert r_ko.context.ms_assay["acquisition_scheme"] == "dia_pasef"
+    assert r_ko.context.ms_assay["analyzer_family"] == "timstof"
+    assert r_ko.context.ms_assay["ion_mobility"] == "tims_pasef"
+    assert r_ko.context.species == {
+        "apc": "human",
+        "mhc1": "human",
+        "mhc2": "human",
+        "antigen": "virus",
+    }
+    assert r_ko.context.source_expression == pytest.approx(15.0)  # 2**4 - 1
+    assert r_ko.context.delivery == "endogenous"
+    assert r_ko.context.components["B2M"].state == "lost"
+    assert r_ko.context.components["TAP1"].state == "intact"
+    assert r_ko.context.cytokines["IFNG"].state == "present"
+    # Causal KO invariant: cell-free absent_machinery NEVER creates Component(state="lost")!
+    assert "ERAP1" not in r_cellfree.context.components
+    assert r_cellfree.context.processing_pathways["erap_trimming"].state == "absent"
+    assert "fragmentation_mode" not in r_cellfree.context.ms_assay  # "unknown" omitted
+
+    r_ba = loaded.streams["class2_quantitative_affinity"][0]
+    assert r_ba.assay_method is not None
+    assert r_ba.assay_method.preparation == "purified"
+    assert r_ba.assay_method.mechanism == "competitive"
+    assert r_ba.assay_method.detector == "fluorescence"
+    assert r_ba.context.preparation["temperature_c"] == pytest.approx(37.0)
+    assert r_ba.context.preparation["ph"] == pytest.approx(7.4)
+
+    # Explicitly capped export fails fast
+    (exp_dir / "manifest.json").write_text(
+        json.dumps({"zero_export_caps": False, "n_total_observations": 4}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="zero_export_caps"):
+        load_hitlist_unified_export(exp_dir, split="train")
