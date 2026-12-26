@@ -371,8 +371,8 @@ def _mhcseqs_b2m_index() -> dict[str, str]:
 
 def resolve_b2m_sequence(species: str | None = None) -> str:
     """Return canonical mature β2-microglobulin sequence for a vertebrate species."""
-    tbl = _mhcseqs_b2m_index()
-    sp = str(species or "Homo sapiens").strip().lower()
+    raw_sp = str(species or "Homo sapiens").strip()
+    sp = raw_sp.lower()
     alias_map = {
         "human": "homo sapiens",
         "hla": "homo sapiens",
@@ -380,12 +380,36 @@ def resolve_b2m_sequence(species: str | None = None) -> str:
         "h-2": "mus musculus",
         "h2": "mus musculus",
         "chicken": "gallus gallus",
-        "chimp": "homo sapiens",
-        "pan troglodytes": "homo sapiens",
-        "gorilla": "homo sapiens",
-        "gorilla gorilla": "homo sapiens",
+        "cattle": "bos taurus",
+        "bovine": "bos taurus",
+        "pig": "sus scrofa",
+        "swine": "sus scrofa",
+        "dog": "canis lupus familiaris",
+        "canine": "canis lupus familiaris",
+        "rhesus": "macaca mulatta",
+        "chimp": "pan troglodytes",
     }
     sp_norm = alias_map.get(sp, sp)
+    # Prefer mhcseqs >= 2.56.3 curated 288-species vertebrate B2M table first
+    try:
+        import mhcseqs
+
+        lookup_fn = getattr(mhcseqs, "lookup_b2m", None)
+        if callable(lookup_fn):
+            for cand in (raw_sp, sp_norm):
+                if not cand:
+                    continue
+                rec = lookup_fn(cand)
+                if rec is not None:
+                    seq = _clean_aa(
+                        getattr(rec, "mature_sequence", None) or getattr(rec, "sequence", None)
+                    )
+                    if seq and len(seq) >= 70:
+                        return seq
+    except Exception:  # noqa: BLE001
+        pass
+
+    tbl = _mhcseqs_b2m_index()
     if sp_norm in tbl:
         return tbl[sp_norm]
     # Prefix match on genus/species

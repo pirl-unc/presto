@@ -111,12 +111,13 @@ image = (
         "pyyaml",
         "orjson",
         "pyarrow",
-        "mhcgnomes>=3.103.4",
-        "mhcseqs>=2.49.0",
+        "mhcgnomes>=3.107.2",
+        "mhcseqs>=2.63.0",
         "scipy",
         "scikit-learn",
         "psutil",
     )
+    .run_commands("mhcseqs data install catalog")
     .pip_install_local_dir(".", editable=True)
 )
 

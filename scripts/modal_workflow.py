@@ -28,12 +28,14 @@ image = (
         "torch==2.14.1",
         "numpy==2.5.4",
         "pyyaml==6.0.3",
-        "mhcseqs==2.6.13",
-        "hitlist==2.1.12",
-        "pyahocorasick==2.3.1",
-        "psutil==7.2.2",
+        "mhcgnomes>=3.107.2",
+        "mhcseqs>=2.63.0",
+        "hitlist>=2.210.0",
+        "pyahocorasick>=2.3.1",
+        "psutil>=7.2.2",
         "matplotlib>=3.7",
     )
+    .run_commands("mhcseqs data install catalog")
     .env({"OMP_NUM_THREADS": "4", "MKL_NUM_THREADS": "4", "PYTHONDONTWRITEBYTECODE": "1"})
 )
 if modal.is_local():

@@ -1,3 +1,15 @@
+# 2026-12-26 Wave H Tier-2 (`G1` vs `G3`) & Native Hitlist `2.210.0` 4-Table Direct Adapter
+
+Spec: [2026-12-26_wave-h-tier2-g1-vs-g3-head-to-head.md](../experiments/agents/claude/plans/2026-12-26_wave-h-tier2-g1-vs-g3-head-to-head.md)
+
+- [x] **Turn All 4 Stacked Presto PRs (`#240`, `#238`, `#237`, `#239`) 100% Green in CI:** Fixed all `ty check --error-on-warning` diagnostics repo-wide, declared `scikit-learn` & package data in `pyproject.toml`, restored `mhcseqs data install catalog` in `.github/workflows/ci.yml`, fixed all 54 `mkdocs --strict` link warnings, fixed `scripts/check_wheel.py` & `scripts/workflow_smoke.py`, and verified 16/16 CI checks passing across all 4 PRs (`OPEN (CLEAN)`).
+- [x] **Audit Hitlist `2.210.0` `training_export.py` & File Follow-Up Issue (`pirl-unc/hitlist#1733`):** Verified `pirl-unc/hitlist#1730` merged into `hitlist/main` and documented 3 small v1 follow-ups (qualitative binding, bulk digestion enzyme, non-AA TCR clone name separation).
+- [x] **Land PR #5 (`#241`, `feat/hitlist-2210-direct-export-adapter` stacked on `#239`):** Direct native Arrow 4-table ingestion (`data/arrow_pool.py`, `data/corpus_loader.py`, `scripts/runplz_presto_v6.py`), Hitlist `2.210.0` + `2.211.0` (`peptide_proforma`, `digestion_enzyme`, `effector_tcr_name`, `qualitative_binding`) support, unit-exact DIA-vs-DDA `log2→log10` & qMS `missing`/`log2` handling, class-separated PMID/peptide embargo sidecar (`471.7 KB`, `test_accessed=False`), pre-staged `v14b` supplemental shards on Modal Volume, prepared dry-run `scripts/launch_wave_h_tier2_head_to_head.py`, and **4/4 CI green** (20/20 across all 5 stacked PRs `#240`/`#238`/`#237`/`#239`/`#241`).
+- [ ] **Wait for Hitlist `2.210.0` `mhc-bundle` + Generate, Verify & Smoke-Test Live `training_export` (~22M rows):** Strict user constraint — zero Modal launches until Hitlist `mhc-bundle` finishes, `hitlist export training-export --verify` succeeds, and `load_hitlist_unified_export` is verified end-to-end on real data.
+- [ ] **Stage to Modal Volume & Launch Wave H Tier-2 (`H0` parity gate → `H1` `G1` vs `H2` `G3`, `5,000 × bs=2048` on `H100!`):** Run, harvest, pair-bootstrap, and close out in `experiments/experiment_log.md`.
+
+---
+
 # 2026-12-25 Master Roadmap: Streamlined Hitlist↔Presto Data Contract, Batch Diversity, Full-H100 Throughput, and Frontier Binding Interfaces ([presto#235](https://github.com/pirl-unc/presto/issues/235))
 
 Spec: [2026-12-25_streamlined-data-h100-and-frontier-binding-roadmap.md](../experiments/agents/claude/plans/2026-12-25_streamlined-data-h100-and-frontier-binding-roadmap.md)
