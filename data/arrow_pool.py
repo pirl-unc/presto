@@ -422,16 +422,17 @@ class _ColumnarArrowRowStore:
         raw_unit = str(row.get("unit") or "").strip()
         rec_gene = str(row.get("receptor_gene") or "").strip()
 
-        # Guard non-AA TCR clone names (e.g. "OT-I", "DMF5" in Hitlist 2.210.0 tcr_beta)
+        # Prefer Hitlist 2.211+ effector_tcr_name; guard non-AA clone names in tcr_alpha/beta
         raw_tcr_a = str(row.get("tcr_alpha") or "").strip()
         raw_tcr_b = str(row.get("tcr_beta") or "").strip()
         tcr_a_aa = raw_tcr_a.upper() if _is_canonical_aa_seq(raw_tcr_a, min_len=6) else ""
         tcr_b_aa = raw_tcr_b.upper() if _is_canonical_aa_seq(raw_tcr_b, min_len=6) else ""
-        effector_tcr_name = ""
-        if raw_tcr_b and not tcr_b_aa:
-            effector_tcr_name = raw_tcr_b
-        elif raw_tcr_a and not tcr_a_aa:
-            effector_tcr_name = raw_tcr_a
+        effector_tcr_name = str(row.get("effector_tcr_name") or "").strip()
+        if not effector_tcr_name:
+            if raw_tcr_b and not tcr_b_aa:
+                effector_tcr_name = raw_tcr_b
+            elif raw_tcr_a and not tcr_a_aa:
+                effector_tcr_name = raw_tcr_a
 
         ep = normalize_hitlist_endpoint_name(
             mod_raw,
