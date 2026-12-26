@@ -624,3 +624,16 @@ def test_hitlist_2210_nan_value_filter_and_class_separated_pmid_embargo(tmp_path
     assert [r.observation_id for r in loaded.streams["class2_quantitative_affinity"]] == [
         "b_c2_same_pmid"
     ]
+
+
+def test_resolve_b2m_uses_mhcseqs_curated_vertebrate_table() -> None:
+    from presto.data.ectodomain import resolve_b2m_sequence
+
+    human = resolve_b2m_sequence("Homo sapiens")
+    pig = resolve_b2m_sequence("Sus scrofa")
+    cattle = resolve_b2m_sequence("Bos taurus")
+    dog = resolve_b2m_sequence("Canis lupus familiaris")
+    assert len(human) == 99
+    assert len(pig) == 98 and pig != human
+    assert len(cattle) == 98 and cattle != human
+    assert len(dog) == 98 and dog != human

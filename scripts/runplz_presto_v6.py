@@ -257,7 +257,7 @@ image = (
         "pyyaml",
         "orjson",
         "pyarrow",
-        "mhcgnomes>=3.103.4",
+        "mhcgnomes>=3.107.2",
         "mhcseqs>=2.63.0",
         "scipy",
         "scikit-learn",
