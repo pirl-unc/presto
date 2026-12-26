@@ -34,6 +34,7 @@ import numpy as np
 
 from .assay_measurement import AXES as _ASSAY_METHOD_AXES
 from .modular import (
+    _AA_SET,
     CORECEPTORS,
     DELIVERY,
     SCHEMA,
@@ -78,6 +79,189 @@ _ASSAY_REVIEW_STATUSES: frozenset[str] = frozenset(
 _KO_PERTURBATION_MODES: frozenset[str] = frozenset(
     {"absent_vs_present", "knockout", "knockdown", "ko", "kd"}
 )
+_LINEAR_INTENSITY_UNITS: frozenset[str] = frozenset(
+    {
+        "arbitrary_intensity",
+        "peak_area",
+        "tmt_reporter_intensity",
+        "relative_abundance",
+        "psm_count",
+        "copies_per_cell",
+        "fmol",
+    }
+)
+_HITLIST_BINDING_ENDPOINT_MAP: dict[str, str] = {
+    "ic50": "ic50",
+    "kd": "kd",
+    "ec50": "ec50",
+    "kd_via_ic50": "kd_via_ic50",
+    "kd_via_ec50": "kd_via_ec50",
+    "kd_approx_ic50": "kd_via_ic50",
+    "kd_approx_ec50": "kd_via_ec50",
+    "mixed_molar_affinity": "ic50",
+    "mhc_binding_ic50": "ic50",
+    "qualitative_binding": "qualitative_binding",
+    "qualitative": "qualitative_binding",
+    "half_life": "half_life",
+    "koff": "koff",
+    "off_rate": "koff",
+    "kon": "kon",
+    "on_rate": "kon",
+    "tm": "tm",
+    "thermal_stability": "tm",
+    "td50": "td50",
+}
+_HITLIST_TCELL_FAMILY_MAP: dict[str, str] = {
+    "pmhc_multimer": "pmhc_multimer",
+    "th1_cytokine": "soluble_factor_release",
+    "th2_cytokine": "soluble_factor_release",
+    "th17_cytokine": "soluble_factor_release",
+    "treg_regulatory_cytokine": "soluble_factor_release",
+    "other_cytokine": "soluble_factor_release",
+    "soluble_factor_release": "soluble_factor_release",
+    "cytotoxicity": "cytotoxicity",
+    "degranulation": "cytotoxicity",
+    "proliferation": "activation_or_proliferation",
+    "activation_aim": "activation_or_proliferation",
+    "activation_or_proliferation": "activation_or_proliferation",
+    "other_cellular_tcell": "activation_or_proliferation",
+}
+_CANONICAL_TCELL_TOKEN_RE_CHARS: frozenset[str] = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_")
+
+
+def _is_canonical_aa_seq(raw: Any, *, min_len: int = 1) -> bool:
+    if not raw or not isinstance(raw, str):
+        return False
+    s = raw.strip().upper()
+    return len(s) >= min_len and _AA_SET.issuperset(s)
+
+
+def _norm_tcell_token(raw: str, default: str) -> str:
+    s = "".join(ch if ch in _CANONICAL_TCELL_TOKEN_RE_CHARS else "_" for ch in raw.lower()).strip(
+        "_"
+    )
+    while "__" in s:
+        s = s.replace("__", "_")
+    if not s or not s[0].isalpha():
+        return default
+    return s
+
+
+def _infer_processing_enzyme(
+    *,
+    raw_enzyme: Any,
+    active_toks: list[str],
+    dataset_id: str,
+    run_group_id: str,
+    processing_pathway: str,
+    raw_endpoint: str,
+) -> str | None:
+    if raw_enzyme and str(raw_enzyme).strip():
+        return str(raw_enzyme).strip().lower()
+    ds = dataset_id.lower()
+    rg = run_group_id.lower()
+    pw = processing_pathway.lower()
+    ep = raw_endpoint.lower()
+    act = {t.lower() for t in active_toks}
+    if ep in ("tap_ic50", "tap_transport", "tap_affinity") or "tap" in pw:
+        return "tap"
+    for cat in ("ctsb", "ctsd", "ctse", "ctsg", "ctsk", "ctsl", "ctss", "lgmn"):
+        if cat in act or cat in rg:
+            return cat
+    if "erap1" in act or "erap1" in rg:
+        return "erap1"
+    if "erap2" in act or "erap2" in rg:
+        return "erap2"
+    if "irap" in act or "lnpep" in act or "irap" in rg:
+        return "irap"
+    if "erap" in ep or "erap" in ds or "erap" in pw:
+        return "erap1"
+    if any(k in act for k in ("psmb8", "psmb9", "psmb10", "i20s")) or "i20s" in rg:
+        return "i20s"
+    if any(k in act for k in ("psmb5", "psmb6", "psmb7", "c20s")) or "c20s" in rg:
+        return "c20s"
+    if "proteasome" in ep or "proteasome" in pw or "proteasome" in act or "soh2024" in ds:
+        return "proteasome"
+    for bulk_enz in ("trypsin", "chymotrypsin", "gluc", "lysc"):
+        if bulk_enz in rg or bulk_enz in ds:
+            return bulk_enz
+    return None
+
+
+def normalize_hitlist_endpoint_name(
+    modality: str,
+    raw_endpoint: str,
+    *,
+    raw_unit: str = "",
+    receptor_gene: str = "",
+    has_mhc: bool = True,
+    has_tcr_aa: bool = False,
+) -> str:
+    """Map Hitlist 2.210+ raw modality/endpoint names onto canonical Presto ``ENDPOINTS``."""
+    mod = str(modality or "").strip().lower()
+    ep = str(raw_endpoint or "").strip().lower()
+    unit_l = str(raw_unit or "").strip().lower()
+
+    if ep in _HITLIST_BINDING_ENDPOINT_MAP:
+        return _HITLIST_BINDING_ENDPOINT_MAP[ep]
+    if ep in (
+        "elution_observation",
+        "untyped_mhc_ms_observation",
+        "bulk_observation",
+        "ms_response",
+        "digest_observation",
+        "proteasome_observation",
+        "tap_transport",
+        "tap_ic50",
+        "tcell_response",
+        "tcr_binding",
+        "tcr_response",
+    ):
+        return ep
+    if ep.startswith(("ms_quantity:", "elution_quantity:", "cellular_quantity:", "pmhc_quantity:")):
+        return ep
+    if mod == "untyped_elution_ms":
+        return "untyped_mhc_ms_observation"
+    if mod in ("class1_elution_ms", "class2_elution_ms") or ep == "elution_ms":
+        return "elution_observation" if has_mhc else "untyped_mhc_ms_observation"
+    if mod == "ms_retention_time" or ep == "retention_time_min":
+        return "ms_quantity:retention_time"
+    if mod == "ms_ion_mobility" or ep == "ion_mobility_inv_k0":
+        return "ms_quantity:ion_mobility"
+    if mod == "quantitative_ms_abundance" or ep == "mhc_capture_intensity":
+        return "elution_quantity:intensity"
+    if mod == "yeast_display_binding" or ep == "yeast_display_mhc_binding":
+        return "pmhc_quantity:yeast_display"
+    if mod == "nk_receptor_binding" or ep in (
+        "nkg2_cd94_binding",
+        "nkg2_cd94_activation",
+        "kir_binding",
+        "nk_degranulation_ifng",
+    ):
+        rg = _norm_tcell_token(str(receptor_gene or ""), "nkg2")
+        return f"pmhc_quantity:nk_{rg}"
+    if mod == "bulk_proteomics" or ep == "bulk_peptide_detection":
+        return "bulk_observation"
+    if mod == "tcell_and_tcr" or ep in _HITLIST_TCELL_FAMILY_MAP or ep == "tcell_immunogenicity":
+        if has_tcr_aa:
+            return "tcr_binding" if ep == "pmhc_multimer" else "tcr_response"
+        return "tcell_response"
+    if ep == "proteasome_cleavage":
+        return "proteasome_observation"
+    if ep in (
+        "endolysosomal_cleavage",
+        "erap_endpoint_fraction",
+        "erap_time_course",
+        "erap_trimming_rate",
+    ):
+        return "digest_observation"
+    if ep == "tap_affinity":
+        return "tap_ic50" if unit_l in ("nm", "um", "µm", "m") else "tap_transport"
+    if ep == "synthetic_ms1_response":
+        return "ms_response"
+    if ep in ("mhc_capture_detection", "class2_cell_free_detection", "mhc_surface_stabilization"):
+        return "elution_observation" if has_mhc else "digest_observation"
+    return "elution_observation" if has_mhc else "digest_observation"
 
 
 def _split_semicolon_tokens(raw: Any) -> list[str]:
@@ -137,6 +321,19 @@ class _ZstdRowStore:
 
     def compressed_bytes(self) -> int:
         return sum(len(b) for b in self._blocks)
+
+    @classmethod
+    def from_bytes_list(cls, rows: Sequence[bytes]) -> _ZstdRowStore:
+        import pyarrow as pa
+
+        blocks: list[bytes] = []
+        raw_sizes: list[int] = []
+        bsz = cls.BLOCK_SIZE
+        for start in range(0, len(rows), bsz):
+            joined = b"\x00".join(rows[start : start + bsz])
+            raw_sizes.append(len(joined))
+            blocks.append(pa.compress(joined, codec="zstd", asbytes=True))
+        return cls(blocks, np.asarray(raw_sizes, dtype=np.int32), len(rows))
 
     def get_bytes(self, idx: int) -> bytes:
         import pyarrow as pa
@@ -220,19 +417,160 @@ class _ColumnarArrowRowStore:
             [lut[int(m)] for m in raw_mids] if lut is not None else [int(m) for m in raw_mids]
         )
 
-        ep = str(row.get("endpoint") or "elution_observation").strip()
+        mod_raw = str(row.get("modality") or "").strip().lower()
+        ep_raw = str(row.get("endpoint") or "elution_observation").strip()
+        raw_unit = str(row.get("unit") or "").strip()
+        rec_gene = str(row.get("receptor_gene") or "").strip()
+
+        # Guard non-AA TCR clone names (e.g. "OT-I", "DMF5" in Hitlist 2.210.0 tcr_beta)
+        raw_tcr_a = str(row.get("tcr_alpha") or "").strip()
+        raw_tcr_b = str(row.get("tcr_beta") or "").strip()
+        tcr_a_aa = raw_tcr_a.upper() if _is_canonical_aa_seq(raw_tcr_a, min_len=6) else ""
+        tcr_b_aa = raw_tcr_b.upper() if _is_canonical_aa_seq(raw_tcr_b, min_len=6) else ""
+        effector_tcr_name = ""
+        if raw_tcr_b and not tcr_b_aa:
+            effector_tcr_name = raw_tcr_b
+        elif raw_tcr_a and not tcr_a_aa:
+            effector_tcr_name = raw_tcr_a
+
+        ep = normalize_hitlist_endpoint_name(
+            mod_raw,
+            ep_raw,
+            raw_unit=raw_unit,
+            receptor_gene=rec_gene,
+            has_mhc=bool(slot_ids),
+            has_tcr_aa=bool(tcr_a_aa or tcr_b_aa),
+        )
         sp = str(row.get("split") or "train").strip().lower()
         sp_norm = "validation" if sp in ("val", "validation") else sp
         pep = str(row.get("peptide") or "").strip().upper()
         val_raw = row.get("value")
         val_f = float(val_raw) if (val_raw is not None and math.isfinite(float(val_raw))) else 1.0
-        qual_s = str(row.get("qualifier") or "=")
+        qual_s = str(row.get("qualifier") or "=").strip() or "="
+        if qual_s not in ("=", "<", "<=", ">", ">="):
+            qual_s = "="
+
+        # Normalize units & quantitative MS log10/LOD conventions cleanly
+        unit_l = raw_unit.lower()
+        norm_unit = raw_unit
+        if ep in ("ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50", "tap_ic50"):
+            if unit_l in ("um", "µm"):
+                val_f *= 1_000.0
+            elif unit_l == "m":
+                val_f *= 1e9
+            norm_unit = "nM"
+        elif ep == "half_life":
+            if unit_l in ("h", "hr", "hour", "hours"):
+                val_f *= 60.0
+            elif unit_l in ("s", "sec", "second", "seconds"):
+                val_f /= 60.0
+            norm_unit = "min"
+        elif ep == "koff":
+            norm_unit = "1/s"
+        elif ep == "kon":
+            norm_unit = "1/(M*s)"
+        elif ep in ("tm", "td50"):
+            if unit_l in ("k", "kelvin"):
+                val_f -= 273.15
+            norm_unit = "C"
+        elif ep in (
+            "elution_observation",
+            "untyped_mhc_ms_observation",
+            "bulk_observation",
+            "proteasome_observation",
+            "digest_observation",
+            "tap_transport",
+            "ms_response",
+            "qualitative_binding",
+            "tcell_response",
+            "tcr_binding",
+            "tcr_response",
+        ):
+            norm_unit = "binary"
+            if ep in ("elution_observation", "untyped_mhc_ms_observation"):
+                val_f = 1.0
+                qual_s = "="
+            elif val_raw is None or not math.isfinite(float(val_raw)):
+                vstat_l = str(row.get("value_status") or "").strip().lower()
+                val_f = (
+                    0.0
+                    if vstat_l in ("negative", "absent", "not_detected", "below_lod", "below_lloq")
+                    else 1.0
+                )
+        elif ep == "ms_quantity:retention_time":
+            norm_unit = "min"
+        elif ep == "ms_quantity:ion_mobility":
+            norm_unit = "1/K0"
+        elif ep.startswith("elution_quantity:"):
+            vstat_l = str(row.get("value_status") or "").strip().lower()
+            val_finite = val_raw is not None and math.isfinite(float(val_raw))
+            is_lod = (
+                bool(row.get("is_below_lod"))
+                or vstat_l
+                in (
+                    "below_lod",
+                    "below_lloq",
+                    "zero_reported",
+                    "missing",
+                    "missing_not_detected",
+                    "not_detected",
+                )
+                or not val_finite
+            )
+            _log10_of_2 = 0.3010299956639812
+            if is_lod:
+                qual_s = "<"
+                lod_raw = row.get("lod_value")
+                lod_finite = lod_raw is not None and math.isfinite(float(lod_raw))
+                if lod_finite:
+                    lod_f = float(lod_raw)
+                    if "log2" in unit_l:
+                        val_f = lod_f * _log10_of_2
+                    elif unit_l in _LINEAR_INTENSITY_UNITS and lod_f > 0.0:
+                        val_f = math.log10(lod_f)
+                    else:
+                        val_f = lod_f
+                elif val_finite:
+                    vf = float(val_raw)
+                    if "log2" in unit_l:
+                        val_f = vf * _log10_of_2
+                    elif unit_l in _LINEAR_INTENSITY_UNITS and vf > 0.0:
+                        val_f = math.log10(vf)
+                    else:
+                        val_f = vf
+                else:
+                    val_f = 0.0
+                norm_unit = "log10_intensity"
+            elif "log2" in unit_l:
+                val_f = val_f * _log10_of_2
+                norm_unit = "log10_intensity"
+            elif unit_l in _LINEAR_INTENSITY_UNITS and val_f > 0.0:
+                val_f = math.log10(val_f)
+                norm_unit = "log10_intensity"
 
         ctx: dict[str, Any] = {}
-        for ck in ("source_n", "source_c", "cell_type", "enzyme"):
+        for ck in ("source_n", "source_c"):
+            cv = row.get(ck)
+            if cv:
+                cs = str(cv).strip().upper()
+                if _is_canonical_aa_seq(cs):
+                    ctx[ck] = cs
+        for ck in ("cell_type",):
             cv = row.get(ck)
             if cv:
                 ctx[ck] = str(cv)
+        active_toks = _split_semicolon_tokens(row.get("active_machinery"))
+        absent_toks = _split_semicolon_tokens(row.get("absent_machinery"))
+        enz_val = _infer_processing_enzyme(
+            raw_enzyme=row.get("enzyme") or row.get("digestion_enzyme"),
+            active_toks=active_toks,
+            dataset_id=str(row.get("dataset_id") or ""),
+            run_group_id=str(row.get("run_group_id") or ""),
+            processing_pathway=str(row.get("processing_pathway") or ""),
+            raw_endpoint=ep_raw,
+        )
+        if enz_val:
+            ctx["enzyme"] = enz_val
         deliv_raw = row.get("delivery") or row.get("delivery_mode")
         if deliv_raw:
             deliv_s = str(deliv_raw).strip()
@@ -321,8 +659,6 @@ class _ColumnarArrowRowStore:
                     for k, v in raw_comp.items()
                 }
             )
-        active_toks = _split_semicolon_tokens(row.get("active_machinery"))
-        absent_toks = _split_semicolon_tokens(row.get("absent_machinery"))
         pert_mode = str(row.get("perturbation_mode") or "").strip().lower()
         pert_targets = {t.lower() for t in _split_semicolon_tokens(row.get("perturbation_target"))}
         for tok in active_toks:
@@ -404,6 +740,17 @@ class _ColumnarArrowRowStore:
             pv = row.get(pk)
             if pv is not None and pv != "" and pv != []:
                 prov[pk] = pv
+        if effector_tcr_name:
+            prov["effector_tcr_name"] = effector_tcr_name
+        if ep_raw and ep_raw != ep:
+            prov["hitlist_endpoint"] = ep_raw
+        if ep == "untyped_mhc_ms_observation":
+            raw_c = str(row.get("mhc_class") or "").strip().upper()
+            prov["processing_mhc_class"] = (
+                raw_c if raw_c in ("I", "II") else ("II" if len(pep) >= 13 else "I")
+            )
+        if ep.startswith(("elution_quantity:", "ms_quantity:", "pmhc_quantity:")) and not norm_unit:
+            norm_unit = "arbitrary"
 
         obs_dict: dict[str, Any] = {
             "schema": SCHEMA,
@@ -415,12 +762,25 @@ class _ColumnarArrowRowStore:
             "context": ctx,
             "split": sp_norm,
             "value": val_f,
-            "unit": str(row.get("unit") or ""),
+            "unit": norm_unit,
             "qualifier": qual_s,
-            "tcr_a": str(row.get("tcr_alpha") or ""),
-            "tcr_b": str(row.get("tcr_beta") or ""),
+            "tcr_a": tcr_a_aa,
+            "tcr_b": tcr_b_aa,
             "provenance": prov,
         }
+        if ep in ("tcell_response", "tcr_binding", "tcr_response"):
+            raw_fam = str(row.get("tcell_assay_family") or ep_raw or "").strip().lower()
+            canon_fam = _HITLIST_TCELL_FAMILY_MAP.get(raw_fam) or _HITLIST_TCELL_FAMILY_MAP.get(
+                ep_raw.lower(), "soluble_factor_release"
+            )
+            obs_dict["tcell_track"] = {
+                "family": canon_fam,
+                "response": _norm_tcell_token(raw_fam or ep_raw, canon_fam),
+                "method": _norm_tcell_token(
+                    str(row.get("assay_detector") or row.get("assay_mechanism") or "unknown"),
+                    "unknown",
+                ),
+            }
         am = row.get("assay_method")
         if isinstance(am, dict) and am:
             obs_dict["assay_method"] = dict(am)
@@ -441,12 +801,12 @@ class _ColumnarArrowRowStore:
                     "review_status": rev_ok,
                 }
         rg = row.get("run_group_id")
-        if rg and ep.startswith(("elution_quantity:", "ms_quantity:")):
+        if ep.startswith(("elution_quantity:", "ms_quantity:", "pmhc_quantity:")):
             obs_dict["quantity_contract"] = {
                 "quantity": ep,
-                "unit": str(row.get("unit") or ""),
+                "unit": norm_unit or "arbitrary",
                 "transform": "identity",
-                "normalization": f"within_run:{rg}",
+                "normalization": f"within_run:{rg}" if rg else f"within_study:{obs_dict['source']}",
                 "reference": str(row.get("dataset_id") or ""),
             }
         return obs_dict
