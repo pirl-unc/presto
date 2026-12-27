@@ -150,6 +150,111 @@ TARGET_SPECS: tuple[TargetSpec, ...] = (
     ),
 )
 
+_FLOAT32_MAX = float(torch.finfo(torch.float32).max)
+_TCELL_TARGET_SPEC = next(spec for spec in TARGET_SPECS if spec.task_name == "tcell")
+
+
+def _coerce_finite_measurement(
+    raw: Any,
+    *,
+    field_name: str,
+    row_index: int,
+    check_float32: bool = False,
+) -> Optional[float]:
+    """Validate and coerce an optional numeric measurement to a finite float.
+
+    ``None`` denotes an absent measurement. Non-finite inputs (NaN, +inf, -inf)
+    and unparseable values fail loudly with field and row context rather than
+    entering transforms or receiving active supervision masks.
+    """
+    if raw is None:
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Row {row_index} field '{field_name}' must be a finite number or None; got {raw!r}."
+        ) from exc
+    if not math.isfinite(value):
+        raise ValueError(f"Row {row_index} field '{field_name}' must be finite; got {raw!r}.")
+    if check_float32 and abs(value) > _FLOAT32_MAX:
+        raise ValueError(f"Row {row_index} field '{field_name}' overflows float32 ({value!r}).")
+    return value
+
+
+def _is_direct_target_enabled(
+    spec: TargetSpec,
+    *,
+    use_tcell_pathway_mil: bool,
+) -> bool:
+    """Return whether a present measurement supervises the direct row target."""
+    return not (spec.task_name == "tcell" and use_tcell_pathway_mil)
+
+
+def _collate_target_specs(
+    rows: Sequence[Any],
+    *,
+    get_field: Callable[[Any, str], Any],
+    get_use_tcell_pathway_mil: Callable[[Any], bool],
+    allow_tcell_pathway_mil: bool,
+) -> tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor]]:
+    """Shared target validation, eligibility, transform, and tensor collation."""
+    if not allow_tcell_pathway_mil:
+        for row_index, row in enumerate(rows):
+            if get_use_tcell_pathway_mil(row):
+                raise ValueError(
+                    f"Row {row_index} sets use_tcell_pathway_mil=True, which requires "
+                    "multiple-instance T-cell bag collation; use PrestoCollator instead "
+                    "of collate_dict_batch."
+                )
+
+    targets: Dict[str, torch.Tensor] = {}
+    masks: Dict[str, torch.Tensor] = {}
+    for spec in TARGET_SPECS:
+        values: List[float] = []
+        mask: List[float] = []
+        has_any = False
+        for row_index, row in enumerate(rows):
+            raw = get_field(row, spec.sample_field)
+            coerced = _coerce_finite_measurement(
+                raw,
+                field_name=spec.sample_field,
+                row_index=row_index,
+            )
+            if coerced is None:
+                values.append(0.0)
+                mask.append(0.0)
+                continue
+
+            is_enabled = _is_direct_target_enabled(
+                spec,
+                use_tcell_pathway_mil=get_use_tcell_pathway_mil(row),
+            )
+            if not is_enabled:
+                values.append(0.0)
+                mask.append(0.0)
+                continue
+
+            transformed = float(spec.transform(coerced)) if spec.transform is not None else coerced
+            if not math.isfinite(transformed) or abs(transformed) > _FLOAT32_MAX:
+                raise ValueError(
+                    f"Row {row_index} field '{spec.sample_field}' produced non-finite "
+                    f"float32 target {transformed!r} from {raw!r}."
+                )
+            values.append(transformed)
+            mask.append(1.0)
+            has_any = True
+
+        if not has_any:
+            continue
+
+        tensor = torch.tensor(values, dtype=torch.float32)
+        if spec.unsqueeze_last:
+            tensor = tensor.unsqueeze(-1)
+        targets[spec.task_name] = tensor
+        masks[spec.task_name] = torch.tensor(mask, dtype=torch.float32)
+    return targets, masks
+
 
 #: Flank tokens kept on each side. Shared with the inference path, which
 #: previously carried its own literal and disagreed (30 vs 25).
@@ -649,33 +754,12 @@ class PrestoCollator:
     def _collate_targets(
         self, samples: List[PrestoSample]
     ) -> tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor]]:
-        targets: Dict[str, torch.Tensor] = {}
-        masks: Dict[str, torch.Tensor] = {}
-        for spec in TARGET_SPECS:
-            values: List[float] = []
-            mask: List[float] = []
-            has_any = False
-            for sample in samples:
-                raw = getattr(sample, spec.sample_field)
-                if raw is None:
-                    values.append(0.0)
-                    mask.append(0.0)
-                    continue
-                value = spec.transform(raw) if spec.transform is not None else float(raw)
-                values.append(float(value))
-                is_enabled = not (spec.task_name == "tcell" and sample.use_tcell_pathway_mil)
-                mask.append(1.0 if is_enabled else 0.0)
-                has_any = has_any or is_enabled
-
-            if not has_any:
-                continue
-
-            tensor = torch.tensor(values, dtype=torch.float32)
-            if spec.unsqueeze_last:
-                tensor = tensor.unsqueeze(-1)
-            targets[spec.task_name] = tensor
-            masks[spec.task_name] = torch.tensor(mask, dtype=torch.float32)
-        return targets, masks
+        return _collate_target_specs(
+            samples,
+            get_field=getattr,
+            get_use_tcell_pathway_mil=lambda sample: bool(sample.use_tcell_pathway_mil),
+            allow_tcell_pathway_mil=True,
+        )
 
     @staticmethod
     def _collate_fixed_metadata(
@@ -693,10 +777,16 @@ class PrestoCollator:
             [int(getattr(sample, "allele_id", -1)) for sample in samples],
             dtype=torch.long,
         )
-        bind_target_log10 = torch.tensor(
-            [float(getattr(sample, "bind_target_log10", 0.0) or 0.0) for sample in samples],
-            dtype=torch.float32,
-        )
+        bind_target_log10_values: List[float] = []
+        for row_index, sample in enumerate(samples):
+            coerced = _coerce_finite_measurement(
+                getattr(sample, "bind_target_log10", None),
+                field_name="bind_target_log10",
+                row_index=row_index,
+                check_float32=True,
+            )
+            bind_target_log10_values.append(coerced if coerced is not None else 0.0)
+        bind_target_log10 = torch.tensor(bind_target_log10_values, dtype=torch.float32)
         return {
             "dataset_index": dataset_index,
             "peptide_id": peptide_id,
@@ -992,14 +1082,23 @@ class PrestoCollator:
             "binding_unknown": lambda measurement_name, assay_family: measurement_name == "unknown",
         }
 
+        coerced_bind_values = [
+            _coerce_finite_measurement(
+                sample.bind_value,
+                field_name="bind_value",
+                row_index=row_index,
+                check_float32=True,
+            )
+            for row_index, sample in enumerate(samples)
+        ]
+
         for task_name, matcher in task_matchers.items():
             values: List[float] = []
             mask_values: List[float] = []
             qual_values: List[int] = []
             has_any = False
 
-            for sample in samples:
-                raw = sample.bind_value
+            for sample, raw in zip(samples, coerced_bind_values):
                 measurement_name = self._normalize_binding_measurement(sample.bind_measurement_type)
                 assay_family = self._categorize_binding_assay_type(
                     sample.binding_assay_type or sample.bind_measurement_type
@@ -1010,7 +1109,7 @@ class PrestoCollator:
                     qual_values.append(0)
                     continue
 
-                values.append(float(raw))
+                values.append(raw)
                 mask_values.append(1.0)
                 qual_values.append(int(sample.bind_qual))
                 has_any = True
@@ -1251,13 +1350,18 @@ class PrestoCollator:
         has_label = False
         has_method = False
 
-        for sample in samples:
-            raw = sample.tcr_evidence_label
+        for row_index, sample in enumerate(samples):
+            raw = _coerce_finite_measurement(
+                sample.tcr_evidence_label,
+                field_name="tcr_evidence_label",
+                row_index=row_index,
+                check_float32=True,
+            )
             if raw is None:
                 labels.append(0.0)
                 masks.append(0.0)
             else:
-                labels.append(float(raw))
+                labels.append(raw)
                 masks.append(1.0)
                 has_label = True
 
@@ -1477,10 +1581,16 @@ class PrestoCollator:
         if explicit_duration_hours is not None:
             try:
                 value = float(explicit_duration_hours)
-                if value > 0.0:
-                    return value
             except (TypeError, ValueError):
                 pass
+            else:
+                if not math.isfinite(value) or abs(value) > _FLOAT32_MAX:
+                    raise ValueError(
+                        f"Field 'tcell_culture_duration_hours' must be finite; "
+                        f"got {explicit_duration_hours!r}."
+                    )
+                if value > 0.0:
+                    return value
 
         combined = " ".join(
             [
@@ -1542,7 +1652,7 @@ class PrestoCollator:
             "tcell_culture_duration": [],
         }
 
-        for sample in samples:
+        for row_index, sample in enumerate(samples):
             method = self._categorize_tcell_assay_method(
                 sample.tcell_assay_method,
                 sample.tcell_assay_readout,
@@ -1569,8 +1679,14 @@ class PrestoCollator:
                 assay_method=sample.tcell_assay_method,
                 assay_readout=sample.tcell_assay_readout,
             )
+            explicit_duration_hours = _coerce_finite_measurement(
+                sample.tcell_culture_duration_hours,
+                field_name="tcell_culture_duration_hours",
+                row_index=row_index,
+                check_float32=True,
+            )
             culture_duration_hours = self._infer_tcell_culture_duration_hours(
-                explicit_duration_hours=sample.tcell_culture_duration_hours,
+                explicit_duration_hours=explicit_duration_hours,
                 effector_culture=sample.tcell_effector_culture,
                 apc_culture=sample.tcell_apc_culture,
                 in_vitro_process=sample.tcell_in_vitro_process,
@@ -1602,12 +1718,20 @@ class PrestoCollator:
                 float(culture_duration_hours) if culture_duration_hours is not None else 0.0
             )
 
+            tcell_value = _coerce_finite_measurement(
+                sample.tcell_label,
+                field_name="tcell_label",
+                row_index=row_index,
+                check_float32=True,
+            )
+            has_tcell = tcell_value is not None and _is_direct_target_enabled(
+                _TCELL_TARGET_SPEC,
+                use_tcell_pathway_mil=bool(sample.use_tcell_pathway_mil),
+            )
             # Each observed assay column predicts the measured T-cell
             # response, not the category of the apparatus that measured it.
             for values in targets.values():
-                values.append(float(sample.tcell_label) if sample.tcell_label is not None else 0.0)
-
-            has_tcell = sample.tcell_label is not None and not sample.use_tcell_pathway_mil
+                values.append(tcell_value if has_tcell and tcell_value is not None else 0.0)
             masks["tcell_assay_method"].append(1.0 if has_tcell and method_idx != 0 else 0.0)
             masks["tcell_assay_readout"].append(1.0 if has_tcell and readout_idx != 0 else 0.0)
             masks["tcell_apc_type"].append(1.0 if has_tcell and apc_idx != 0 else 0.0)
@@ -1703,7 +1827,13 @@ class PrestoCollator:
             spec.task_name: torch.tensor(
                 [
                     float(value)
-                    if (value := getattr(sample, spec.sample_field)) is not None
+                    if (
+                        (value := getattr(sample, spec.sample_field)) is not None
+                        and _is_direct_target_enabled(
+                            spec,
+                            use_tcell_pathway_mil=bool(sample.use_tcell_pathway_mil),
+                        )
+                    )
                     else 0.0
                     for sample in samples
                 ],
@@ -1898,7 +2028,13 @@ class PrestoCollator:
             for class_label, indices in grouped_indices:
                 bag_index = len(mil_bag_labels)
                 mil_bag_labels.append(float(sample.elution_label))
-                mil_bag_weights.append(float(getattr(sample, "mil_bag_weight", 1.0)))
+                bag_weight = _coerce_finite_measurement(
+                    getattr(sample, "mil_bag_weight", 1.0),
+                    field_name="mil_bag_weight",
+                    row_index=sample_index,
+                    check_float32=True,
+                )
+                mil_bag_weights.append(bag_weight if bag_weight is not None else 1.0)
                 bag_sample_id = sample.sample_id
                 if len(grouped_indices) > 1 and class_label:
                     bag_sample_id = f"{sample.sample_id}:{class_label}"
@@ -2213,66 +2349,56 @@ def collate_dict_batch(
     Returns:
         Dict with tokenized tensors
     """
+    if not batch:
+        raise ValueError("Cannot collate an empty batch.")
+
     tokenizer = tokenizer or Tokenizer()
 
-    result = {}
+    peptides: List[str] = []
+    for row_index, row in enumerate(batch):
+        if "peptide" not in row or row["peptide"] is None:
+            raise ValueError(f"Row {row_index} is missing required field 'peptide'.")
+        peptide = row["peptide"]
+        if not isinstance(peptide, str) or not peptide.strip():
+            raise ValueError(f"Row {row_index} has invalid required field 'peptide': {peptide!r}.")
+        peptides.append(peptide)
 
-    # Required fields
-    if "peptide" in batch[0]:
-        result["pep_tok"] = tokenizer.batch_encode(
-            [b["peptide"] for b in batch], max_len=50, pad=True
-        )
+    result: Dict[str, Any] = {}
+    result["pep_tok"] = tokenizer.batch_encode(peptides, max_len=50, pad=True)
 
-    if "mhc_a" in batch[0]:
+    mhc_a_values = [PrestoCollator._sanitize_optional_sequence(row.get("mhc_a")) for row in batch]
+    if any(mhc_a_values):
         result["mhc_a_tok"] = tokenizer.batch_encode(
-            [PrestoCollator._sanitize_optional_sequence(b.get("mhc_a", "")) for b in batch],
+            mhc_a_values,
             max_len=400,
             pad=True,
         )
 
-    if "mhc_b" in batch[0]:
+    mhc_b_values = [PrestoCollator._sanitize_optional_sequence(row.get("mhc_b")) for row in batch]
+    if any(mhc_b_values):
         result["mhc_b_tok"] = tokenizer.batch_encode(
-            [PrestoCollator._sanitize_optional_sequence(b.get("mhc_b", "")) for b in batch],
+            mhc_b_values,
             max_len=200,
             pad=True,
         )
 
-    result["mhc_class"] = [b.get("mhc_class", "I") for b in batch]
+    result["mhc_class"] = [row.get("mhc_class", "I") for row in batch]
 
-    targets: Dict[str, torch.Tensor] = {}
-    target_masks: Dict[str, torch.Tensor] = {}
+    targets, target_masks = _collate_target_specs(
+        batch,
+        get_field=lambda row, field_name: row.get(field_name),
+        get_use_tcell_pathway_mil=lambda row: bool(row.get("use_tcell_pathway_mil", False)),
+        allow_tcell_pathway_mil=False,
+    )
     for spec in TARGET_SPECS:
-        values: List[float] = []
-        masks: List[float] = []
-        has_any = False
-        for row in batch:
-            raw = row.get(spec.sample_field)
-            if raw is None:
-                values.append(0.0)
-                masks.append(0.0)
-                continue
-            value = spec.transform(raw) if spec.transform is not None else float(raw)
-            values.append(float(value))
-            masks.append(1.0)
-            has_any = True
-
-        if not has_any:
-            continue
-
-        target_tensor = torch.tensor(values, dtype=torch.float32)
-        if spec.unsqueeze_last:
-            target_tensor = target_tensor.unsqueeze(-1)
-        mask_tensor = torch.tensor(masks, dtype=torch.float32)
-
-        result[spec.target_field] = target_tensor
-        result[spec.mask_field] = mask_tensor
-        targets[spec.task_name] = target_tensor
-        target_masks[spec.task_name] = mask_tensor
+        if spec.task_name in targets:
+            result[spec.target_field] = targets[spec.task_name]
+            result[spec.mask_field] = target_masks[spec.task_name]
 
     target_quals: Dict[str, torch.Tensor] = {}
     if "binding" in targets:
         bind_qual = torch.tensor(
-            [[int(row.get("bind_qual", 0))] for row in batch],
+            [[int(row.get("bind_qual", 0) or 0)] for row in batch],
             dtype=torch.long,
         )
         result["bind_qual"] = bind_qual
