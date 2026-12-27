@@ -113,6 +113,12 @@ def test_heteroscedastic_readout_compiled_core_exact_parity() -> None:
     assert torch.allclose(lv_eager_0, lv_c_0, atol=1e-6)
     assert torch.allclose(mu_eager_m, mu_c_m, atol=1e-6)
     assert torch.allclose(lv_eager_m, lv_c_m, atol=1e-6)
+    # 1D single-item scalar readout (e.g. derived kon/koff stability path) must remain 0D!
+    mu_e_1d, lv_e_1d = ro(z[0], e_out[0], e_mod[0], mod_bound=1.5, prior_bias=2.70)
+    mu_c_1d, lv_c_1d = ro(z[0], e_out[0], e_mod[0], mod_bound=1.5, prior_bias=torch.tensor(2.70))
+    assert mu_e_1d.ndim == 0 and mu_c_1d.ndim == 0 and lv_c_1d.ndim == 0
+    assert torch.allclose(mu_e_1d, mu_c_1d, atol=1e-6)
+    assert torch.allclose(lv_e_1d, lv_c_1d, atol=1e-6)
     # No extra parameters or state_dict keys added
     assert all("_compiled" not in k for k in ro.state_dict())
 

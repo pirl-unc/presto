@@ -4565,20 +4565,32 @@ class HeteroscedasticAssayReadout(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if self._compiled_core is not None:
             dt = z_latent.dtype
+            squeeze_1d = z_latent.ndim == 1
+            z_in = z_latent.unsqueeze(0) if squeeze_1d else z_latent
             e_out_t = e_out if e_out.dtype == dt else e_out.to(dtype=dt)
+            if squeeze_1d and e_out_t.ndim == 1:
+                e_out_t = e_out_t.unsqueeze(0)
             if e_mod is None:
-                e_mod_t = torch.zeros_like(z_latent)
-                mb_t = z_latent.new_zeros(())
+                e_mod_t = torch.zeros_like(z_in)
+                mb_t = z_in.new_zeros(())
             else:
                 e_mod_t = e_mod if e_mod.dtype == dt else e_mod.to(dtype=dt)
-                mb_t = z_latent.new_full((), float(mod_bound))
+                if squeeze_1d and e_mod_t.ndim == 1:
+                    e_mod_t = e_mod_t.unsqueeze(0)
+                mb_t = z_in.new_full((), float(mod_bound))
+            lead_shape = z_in.shape[:-1]
             if isinstance(prior_bias, torch.Tensor):
-                pb_t = prior_bias.to(device=z_latent.device, dtype=dt)
+                pb_t = prior_bias.to(device=z_in.device, dtype=dt)
                 if pb_t.ndim == 0:
-                    pb_t = pb_t.expand(z_latent.size(0))
+                    pb_t = pb_t.expand(lead_shape)
+                elif squeeze_1d and pb_t.ndim == 1 and pb_t.numel() == 1:
+                    pb_t = pb_t.reshape(lead_shape)
             else:
-                pb_t = z_latent.new_full((z_latent.size(0),), float(prior_bias))
-            return self._compiled_core(z_latent, e_out_t, e_mod_t, mb_t, pb_t)
+                pb_t = z_in.new_full(lead_shape, float(prior_bias))
+            mu_c, lv_c = self._compiled_core(z_in, e_out_t, e_mod_t, mb_t, pb_t)
+            if squeeze_1d:
+                return mu_c.squeeze(0), lv_c.squeeze(0)
+            return mu_c, lv_c
 
         z_n = self.z_norm(z_latent)
         e_n = self.e_norm(e_out)
