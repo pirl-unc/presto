@@ -3040,6 +3040,8 @@ def train_step_v8(
     dia_dda_weight: float = 0.0,
     indirect_ms_batch: Any | None = None,
     indirect_ms_config: Any | None = None,
+    indirect_assay_batch: Any | None = None,
+    indirect_assay_config: Any | None = None,
     stage_anchor: StageAnchorRegularizer | None = None,
     stage_anchor_weight: float = 0.0,
     max_grad_norm: float = 5.0,
@@ -3331,6 +3333,24 @@ def train_step_v8(
                 phase2_losses.append(il)
                 _record_aux_metrics(im)
                 deferred_total_terms.append(il.detach().float().reshape(()))
+
+        if (
+            indirect_assay_batch is not None
+            and indirect_assay_config is not None
+            and getattr(indirect_assay_config, "any_enabled", False)
+        ):
+            from .indirect_assay_objectives import compute_v8_indirect_assay_loss
+
+            ial, iam = compute_v8_indirect_assay_loss(
+                model,
+                indirect_assay_batch,
+                indirect_assay_config,
+                defer_metric_sync=True,
+            )
+            if ial is not None:
+                phase2_losses.append(ial)
+                _record_aux_metrics(iam)
+                deferred_total_terms.append(ial.detach().float().reshape(()))
 
         if stage_anchor is not None and stage_anchor_weight > 0.0:
             anc_l = stage_anchor.penalty(model)

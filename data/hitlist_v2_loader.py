@@ -466,11 +466,17 @@ def _join_samples_columns(
 
     # Resolve effective mhc_ids (fact row overrides sample default when non-empty)
     if include_sample_mhc_fallback and "mhc_ids" in samp_names:
-        samp_mids = pc.take(samples["mhc_ids"], s_idx)
+        samp_mids = pc.take(samples["mhc_ids"], s_idx).cast(pa.list_(pa.int32()))
         if "mhc_ids" in fact_names:
             f_mids = fact["mhc_ids"]
-            f_len = pc.fill_null(pc.list_value_length(f_mids), 0)
-            eff_mids = pc.if_else(pc.greater(f_len, 0), f_mids, samp_mids)
+            if pa.types.is_null(f_mids.type) or (
+                hasattr(f_mids.type, "value_type") and pa.types.is_null(f_mids.type.value_type)
+            ):
+                eff_mids = samp_mids
+            else:
+                f_mids_i32 = f_mids.cast(pa.list_(pa.int32()))
+                f_len = pc.fill_null(pc.list_value_length(f_mids_i32), 0)
+                eff_mids = pc.if_else(pc.greater(f_len, 0), f_mids_i32, samp_mids)
             out = out.set_column(out.schema.get_field_index("mhc_ids"), "mhc_ids", eff_mids)
         else:
             out = out.append_column("mhc_ids", samp_mids)
