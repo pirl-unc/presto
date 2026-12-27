@@ -426,16 +426,16 @@ def table_rows(census):
 
 def failing_batch(census):
     """Add a batch whose second sample is rejected after observations were written."""
+    rows = [
+        sample(sample_id="good", evidence_row_id="good", mhc_class="II"),
+        sample(sample_id="bad", evidence_row_id="bad", elution_label=1.0),
+    ]
+    batch = PrestoCollator()(rows)
+    batch.targets["elution"][1] = float("nan")
     statements = []
     census.db.set_trace_callback(statements.append)
     with pytest.raises(ValueError, match="nonfinite active observation"):
-        add(
-            census,
-            [
-                sample(sample_id="good", evidence_row_id="good", mhc_class="II"),
-                sample(sample_id="bad", evidence_row_id="bad", elution_label=float("nan")),
-            ],
-        )
+        census.add_batch("train", rows, batch)
     census.db.set_trace_callback(None)
     assert any("INTO observations" in statement for statement in statements)
 
@@ -482,11 +482,13 @@ def test_failed_batch_restores_affinity_audit_counts_and_clipped_rows():
                 evidence_row_id="clipped",
                 bind_value=200000,
                 bind_measurement_type="IC50",
-                elution_label=float("nan"),
+                elution_label=1.0,
             )
         ]
+        batch = PrestoCollator()(rows)
+        batch.targets["elution"][0] = float("nan")
         with pytest.raises(ValueError, match="nonfinite active observation"):
-            add(census, rows)
+            census.add_batch("train", rows, batch)
         assert census.db.execute("SELECT * FROM affinity_target_changes").fetchall() == changes
         assert audit.counts == counts
 
@@ -722,9 +724,12 @@ def test_bag_observations_remain_bags_and_census_is_order_and_chunk_invariant():
 
 
 def test_census_rejects_nonfinite_active_observations():
+    rows = [sample(bind_value=25.0)]
+    batch = PrestoCollator()(rows)
+    batch.targets["binding"][0, 0] = float("nan")
     with OutputCoverageCensus(build_output_contract()) as census:
         with pytest.raises(ValueError, match="nonfinite active observation"):
-            add(census, [sample(bind_value=float("nan"))])
+            census.add_batch("train", rows, batch)
 
 
 def test_class_split_elution_bags_are_two_observations_from_one_source():
