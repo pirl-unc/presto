@@ -4168,48 +4168,6 @@ def run_presto_v6(
             f"paired_dia_vs_dda={len(w11_diadda_train):,}/{len(w11_diadda_val):,}",
             flush=True,
         )
-
-    from presto.training.indirect_ms_intensity import IndirectMSIntensityConfig
-
-    indirect_ms_cfg = IndirectMSIntensityConfig(
-        offset_tobit_weight=float(indirect_ms_offset_tobit_weight),
-        bulk_same_protein_weight=float(indirect_ms_bulk_same_protein_weight),
-        mhc_same_protein_weight=float(indirect_ms_mhc_same_protein_weight),
-        within_sample_rank_weight=float(indirect_ms_rank_weight),
-        within_sample_huber_weight=float(indirect_ms_huber_weight),
-        rank_gauss_weight=float(indirect_ms_rank_gauss_weight),
-        double_diff_weight=float(indirect_ms_double_diff_weight),
-        asymmetric_lod_weight=float(indirect_ms_asymmetric_lod_weight),
-    )
-    indirect_ms_sampler: Any | None = None
-    if indirect_ms_cfg.any_enabled and hl_staged_dir is not None:
-        from presto.data.hitlist_v2_loader import (
-            HitlistV2LoadPolicy,
-            is_hitlist_v2_release_dir,
-        )
-        from presto.data.ms_intensity_pairs import IndirectMSIntensitySampler
-
-        if is_hitlist_v2_release_dir(hl_staged_dir):
-            _ims_pol = HitlistV2LoadPolicy(
-                splits=("train",),
-                allow_test_split=False,
-                max_reference_year=(
-                    int(max_reference_year) if int(max_reference_year) > 0 else None
-                ),
-                include_unknown_reference_year=bool(include_unknown_reference_year),
-                exclude_mhc_species=("gallus", "canis"),
-                exclude_predicted_restriction=bool(exclude_predicted_restriction),
-            )
-            indirect_ms_sampler = IndirectMSIntensitySampler.from_hitlist_v2_release(
-                hl_staged_dir,
-                policy=_ims_pol,
-                protected=hl_protected,
-            )
-            print(
-                f"[v6] Indirect MS intensity sampler (#243) active: "
-                f"{indirect_ms_sampler.summary()}",
-                flush=True,
-            )
     elif use_wave11_shards:
         w11_tr_cap = (
             40_000
@@ -4287,6 +4245,48 @@ def run_presto_v6(
             f"paired_dia_vs_dda={len(w11_diadda_train):,}/{len(w11_diadda_val):,}",
             flush=True,
         )
+
+    from presto.training.indirect_ms_intensity import IndirectMSIntensityConfig
+
+    indirect_ms_cfg = IndirectMSIntensityConfig(
+        offset_tobit_weight=float(indirect_ms_offset_tobit_weight),
+        bulk_same_protein_weight=float(indirect_ms_bulk_same_protein_weight),
+        mhc_same_protein_weight=float(indirect_ms_mhc_same_protein_weight),
+        within_sample_rank_weight=float(indirect_ms_rank_weight),
+        within_sample_huber_weight=float(indirect_ms_huber_weight),
+        rank_gauss_weight=float(indirect_ms_rank_gauss_weight),
+        double_diff_weight=float(indirect_ms_double_diff_weight),
+        asymmetric_lod_weight=float(indirect_ms_asymmetric_lod_weight),
+    )
+    indirect_ms_sampler: Any | None = None
+    if indirect_ms_cfg.any_enabled and hl_staged_dir is not None:
+        from presto.data.hitlist_v2_loader import (
+            HitlistV2LoadPolicy,
+            is_hitlist_v2_release_dir,
+        )
+        from presto.data.ms_intensity_pairs import IndirectMSIntensitySampler
+
+        if is_hitlist_v2_release_dir(hl_staged_dir):
+            _ims_pol = HitlistV2LoadPolicy(
+                splits=("train",),
+                allow_test_split=False,
+                max_reference_year=(
+                    int(max_reference_year) if int(max_reference_year) > 0 else None
+                ),
+                include_unknown_reference_year=bool(include_unknown_reference_year),
+                exclude_mhc_species=("gallus", "canis"),
+                exclude_predicted_restriction=bool(exclude_predicted_restriction),
+            )
+            indirect_ms_sampler = IndirectMSIntensitySampler.from_hitlist_v2_release(
+                hl_staged_dir,
+                policy=_ims_pol,
+                protected=hl_protected,
+            )
+            print(
+                f"[v6] Indirect MS intensity sampler (#243) active: "
+                f"{indirect_ms_sampler.summary()}",
+                flush=True,
+            )
 
     e2_lens = elut_ii.column_numpy("peptide_len")
     e2_nals = elut_ii.column_numpy("n_alleles")
