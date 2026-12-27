@@ -502,13 +502,14 @@ def build_indirect_assay_val_bundle(
     max_same_substrate_pairs: int = 512,
     max_dd_quads_per_family: int = 256,
     seed: int = 42,
+    shared_ctx: Any | None = None,
 ) -> IndirectAssayValBundle:
     """Build deterministic peptide-disjoint held-out validation sets for #278."""
     from ..data.hitlist_v2_loader import HitlistV2LoadPolicy, is_hitlist_v2_release_dir
     from ..data.indirect_assay_pairs import IndirectAssaySampler
 
     d = Path(release_dir)
-    if not is_hitlist_v2_release_dir(d):
+    if shared_ctx is None and not is_hitlist_v2_release_dir(d):
         return IndirectAssayValBundle()
     pol = (
         policy
@@ -525,7 +526,7 @@ def build_indirect_assay_val_bundle(
             il_holdout_val_mod=10,
         )
     )
-    sampler = IndirectAssaySampler.from_hitlist_v2_release(d, policy=pol)
+    sampler = IndirectAssaySampler.from_hitlist_v2_release(d, policy=pol, shared_ctx=shared_ctx)
     rng = random.Random(int(seed))
 
     def _collect_items(router: Any) -> tuple[IndirectAssayItem, ...]:

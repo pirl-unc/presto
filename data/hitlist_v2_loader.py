@@ -884,6 +884,61 @@ class _PrimaryMappingIndex:
         return hyd
 
 
+@dataclass
+class HitlistV2SharedContext:
+    """Shared open Hitlist v2 release handle + prebuilt MHC catalog and peptide-mapping index.
+
+    Opens ``mhc.parquet``, ``samples.parquet``, and builds ``_PrimaryMappingIndex`` once so
+    train/val primary loaders, ``IndirectMSIntensitySampler``, ``IndirectAssaySampler``, and
+    held-out validation bundles reuse the exact same read-only metadata without re-reading or
+    re-indexing 2.47M+ peptide mappings repeatedly at startup.
+    """
+
+    release_dir: Path
+    rel: Any
+    manifest: dict[str, Any]
+    samples_table: Any
+    mhc_by_id: dict[int, MHCInput]
+    mhc_tuple: tuple[MHCInput, ...]
+    id_to_slot: dict[int, int]
+    pmap_idx: _PrimaryMappingIndex
+
+    @classmethod
+    def open(cls, release_dir: str | Path) -> HitlistV2SharedContext:
+        d = Path(release_dir)
+        if not is_hitlist_v2_release_dir(d):
+            raise FileNotFoundError(
+                f"Not a valid Hitlist v2 open_release directory (missing {_V2_REQUIRED_FILES}): {d}"
+            )
+        rel = _open_v2_release(d)
+        manifest = dict(getattr(rel, "manifest", {}) or {})
+        mhc_by_id, mhc_tuple, id_to_slot = _load_v2_mhc_catalog(rel.mhc)
+        samples_table = rel.samples
+        pmap_idx = _PrimaryMappingIndex(rel.peptide_mappings)
+        return cls(
+            release_dir=d,
+            rel=rel,
+            manifest=manifest,
+            samples_table=samples_table,
+            mhc_by_id=mhc_by_id,
+            mhc_tuple=mhc_tuple,
+            id_to_slot=id_to_slot,
+            pmap_idx=pmap_idx,
+        )
+
+    def close(self) -> None:
+        """Release any cached Parquet tables held on the underlying release handle."""
+        cache = getattr(self.rel, "_cache", None)
+        if isinstance(cache, dict):
+            cache.clear()
+        close_fn = getattr(self.rel, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 def _filter_canonical_peptides_and_hygiene(
     table: Any,
     *,
@@ -1068,6 +1123,7 @@ def load_hitlist_v2_release(
     policy: HitlistV2LoadPolicy | None = None,
     protected: Any | None = None,
     stream_postprocess: Mapping[str, Any] | None = None,
+    shared_ctx: HitlistV2SharedContext | None = None,
 ) -> HitlistUnifiedExport:
     """Load a Hitlist v2 ``open_release`` star-schema directory into ``HitlistUnifiedExport``.
 
@@ -1080,7 +1136,7 @@ def load_hitlist_v2_release(
 
     pc: Any = _pc_mod
     d = Path(release_dir)
-    if not is_hitlist_v2_release_dir(d):
+    if shared_ctx is None and not is_hitlist_v2_release_dir(d):
         raise FileNotFoundError(
             f"Not a valid Hitlist v2 open_release directory (missing {_V2_REQUIRED_FILES}): {d}"
         )
@@ -1093,9 +1149,20 @@ def load_hitlist_v2_release(
     is_val_req = bool(canon_splits == {"validation"})
     is_test_accessed = bool("test" in canon_splits)
 
-    rel = _open_v2_release(d)
-    manifest = dict(getattr(rel, "manifest", {}) or {})
-    mhc_by_id, mhc_tuple, id_to_slot = _load_v2_mhc_catalog(rel.mhc)
+    if shared_ctx is not None:
+        rel = shared_ctx.rel
+        manifest = dict(shared_ctx.manifest)
+        mhc_by_id = shared_ctx.mhc_by_id
+        mhc_tuple = shared_ctx.mhc_tuple
+        id_to_slot = shared_ctx.id_to_slot
+        samples_raw = shared_ctx.samples_table
+        pmap_idx = shared_ctx.pmap_idx
+    else:
+        rel = _open_v2_release(d)
+        manifest = dict(getattr(rel, "manifest", {}) or {})
+        mhc_by_id, mhc_tuple, id_to_slot = _load_v2_mhc_catalog(rel.mhc)
+        samples_raw = rel.samples
+        pmap_idx = _PrimaryMappingIndex(rel.peptide_mappings)
 
     excl_pref = tuple(str(s).strip().lower() for s in pol.exclude_mhc_species if str(s).strip())
     excl_mhc_ids = {
@@ -1108,7 +1175,7 @@ def load_hitlist_v2_release(
         )
     }
 
-    samples_filt = _filter_samples_table(rel.samples, pol)
+    samples_filt = _filter_samples_table(samples_raw, pol)
     samples_filt, n_alk_remapped = HitlistMSProtocolNormalizer.normalize_alkylation_column(
         samples_filt, stream_name="class1_elution_ms"
     )
@@ -1118,7 +1185,7 @@ def load_hitlist_v2_release(
     # scanned ONLY for those modalities and strictly filtered to the 10% IL-val peptide partition.
     samples_il_val = (
         HitlistMSProtocolNormalizer.normalize_alkylation_column(
-            _filter_samples_table(rel.samples, pol, extra_splits=("train",)),
+            _filter_samples_table(samples_raw, pol, extra_splits=("train",)),
             stream_name="class1_elution_ms",
         )[0]
         if (is_val_req and bool(il_holdout_set))
@@ -1126,8 +1193,6 @@ def load_hitlist_v2_release(
     )
     sample_ids_il_val_arr = samples_il_val["sample_id"].combine_chunks()
 
-    # Build primary peptide->(flank, protein_id) index ONCE from peptide_mappings.parquet
-    pmap_idx = _PrimaryMappingIndex(rel.peptide_mappings)
     # Every v2 table already receives flanks via C++ pmap_idx.attach_to_table(); pass None for
     # eager Python dict hydrator to avoid inflating a redundant 2.47M-entry Python dict at load!
     flank_hydrator: PeptideFlankHydrator | None = None
@@ -1965,13 +2030,14 @@ def load_hitlist_v2_proteome_dict(
     *,
     default_background_only: bool = True,
     species: Iterable[str] | None = None,
+    shared_ctx: HitlistV2SharedContext | None = None,
 ) -> dict[str, str]:
     """Load ``{protein_id_str -> sequence}`` directly from Hitlist v2 ``proteins.parquet``."""
     import pyarrow as pa
     import pyarrow.compute as _pc_mod
 
     pc: Any = _pc_mod
-    rel = _open_v2_release(Path(release_dir))
+    rel = shared_ctx.rel if shared_ctx is not None else _open_v2_release(Path(release_dir))
     tbl = rel.proteins
     if tbl is None or int(tbl.num_rows) == 0:
         return {}
@@ -1996,10 +2062,14 @@ def load_hitlist_v2_proteome_dict(
     return out
 
 
-def load_hitlist_v2_expression_index(release_dir: str | Path) -> SourceExpressionIndex:
+def load_hitlist_v2_expression_index(
+    release_dir: str | Path,
+    *,
+    shared_ctx: HitlistV2SharedContext | None = None,
+) -> SourceExpressionIndex:
     """Build a ``SourceExpressionIndex`` directly from Hitlist v2 ``expression.parquet``."""
     d = Path(release_dir)
-    rel = _open_v2_release(d)
+    rel = shared_ctx.rel if shared_ctx is not None else _open_v2_release(d)
     expr = rel.expression
     p2g = SourceExpressionIndex.build_protein_to_gene_map(d / "proteins.parquet")
     if expr is None or int(expr.num_rows) == 0:
@@ -2036,6 +2106,7 @@ def load_hitlist_v2_expression_index(release_dir: str | Path) -> SourceExpressio
 
 __all__ = [
     "HitlistV2LoadPolicy",
+    "HitlistV2SharedContext",
     "is_hitlist_v2_release_dir",
     "load_hitlist_v2_expression_index",
     "load_hitlist_v2_proteome_dict",

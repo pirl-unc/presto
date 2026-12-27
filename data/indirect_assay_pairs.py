@@ -313,16 +313,9 @@ def _compute_signed_or_pos_rank_gauss(
     min_group_size: int = 5,
 ) -> np.ndarray:
     """Compute within-sample Rank-Gauss supporting signed continuous values."""
-    if len(transformed_vals) == 0:
-        return np.empty(0, dtype=np.float32)
-    fin = np.isfinite(transformed_vals)
-    if not bool(fin.any()):
-        return np.full(len(transformed_vals), np.nan, dtype=np.float32)
-    # Shift finite values strictly positive (rank-preserving!) so compute_within_sample_rank_gauss
-    # handles signed log2_enrichment and negative log10 values identically.
-    shift = float(-np.min(transformed_vals[fin]) + 1.0)
-    shifted = np.where(fin, transformed_vals.astype(np.float64) + shift, np.nan)
-    return compute_within_sample_rank_gauss(sample_ids, shifted, min_group_size=min_group_size)
+    return compute_within_sample_rank_gauss(
+        sample_ids, transformed_vals, min_group_size=min_group_size, allow_nonpositive=True
+    )
 
 
 def _build_family_index(
@@ -810,7 +803,7 @@ class IndirectAssaySampler:
     def from_tables(
         cls,
         *,
-        mhc_table: Any,
+        mhc_table: Any | None = None,
         samples_table: Any,
         processing_table: Any | None = None,
         pmhc_table: Any | None = None,
@@ -818,6 +811,8 @@ class IndirectAssaySampler:
         peptide_mappings_table: Any | None = None,
         policy: HitlistV2LoadPolicy | None = None,
         protected: Any | None = None,
+        mhc_by_id: Mapping[int, MHCInput] | None = None,
+        pmap_idx: Any | None = None,
     ) -> IndirectAssaySampler:
         pol = policy if policy is not None else HitlistV2LoadPolicy()
         canon_splits = {
@@ -826,11 +821,14 @@ class IndirectAssaySampler:
             if str(s).strip()
         }
         apply_train_embargo = bool("train" in canon_splits)
-        mhc_by_id, _, _ = _load_v2_mhc_catalog(mhc_table)
+        if mhc_by_id is None:
+            mhc_by_id_eff: Mapping[int, MHCInput] = _load_v2_mhc_catalog(mhc_table)[0]
+        else:
+            mhc_by_id_eff = mhc_by_id
         excl_pref = tuple(str(s).strip().lower() for s in pol.exclude_mhc_species if str(s).strip())
         excl_mhc_ids = {
             mid
-            for mid, m_obj in mhc_by_id.items()
+            for mid, m_obj in mhc_by_id_eff.items()
             if any(
                 str(m_obj.species1 or "").strip().lower().startswith(p)
                 or str(m_obj.species2 or "").strip().lower().startswith(p)
@@ -852,7 +850,9 @@ class IndirectAssaySampler:
             else samples_filt
         )
         ms_by_s, par_by_s = _extract_ms_assay_by_sample(samples_il_val)
-        pmap_idx = _PrimaryMappingIndex(peptide_mappings_table)
+        pmap_idx_eff = (
+            pmap_idx if pmap_idx is not None else _PrimaryMappingIndex(peptide_mappings_table)
+        )
 
         def _prep(
             raw_tbl: Any | None,
@@ -881,7 +881,7 @@ class IndirectAssaySampler:
                 policy=pol,
             )
             if attach_flanks:
-                joined, _ = pmap_idx.attach_to_table(joined)
+                joined, _ = pmap_idx_eff.attach_to_table(joined)
             return joined
 
         proc_j = _prep(
@@ -906,7 +906,7 @@ class IndirectAssaySampler:
         proc_idx = _build_family_index(
             proc_j,
             family="processing",
-            mhc_by_id=mhc_by_id,
+            mhc_by_id=mhc_by_id_eff,
             ms_by_s=ms_by_s,
             par_by_s=par_by_s,
             min_peptide_len=pol.min_peptide_len,
@@ -916,7 +916,7 @@ class IndirectAssaySampler:
         yeast_idx = _build_family_index(
             pmhc_j,
             family="yeast_display",
-            mhc_by_id=mhc_by_id,
+            mhc_by_id=mhc_by_id_eff,
             ms_by_s=ms_by_s,
             par_by_s=par_by_s,
             min_peptide_len=pol.min_peptide_len,
@@ -928,7 +928,7 @@ class IndirectAssaySampler:
         nk_idx = _build_family_index(
             rec_j,
             family="nk_receptor",
-            mhc_by_id=mhc_by_id,
+            mhc_by_id=mhc_by_id_eff,
             ms_by_s=ms_by_s,
             par_by_s=par_by_s,
             min_peptide_len=pol.min_peptide_len,
@@ -946,15 +946,17 @@ class IndirectAssaySampler:
         *,
         policy: HitlistV2LoadPolicy | None = None,
         protected: Any | None = None,
+        shared_ctx: Any | None = None,
     ) -> IndirectAssaySampler:
         d = Path(release_dir)
-        if not is_hitlist_v2_release_dir(d):
+        if shared_ctx is None and not is_hitlist_v2_release_dir(d):
             raise FileNotFoundError(f"Not a valid Hitlist v2 release directory: {d}")
         pol = policy if policy is not None else HitlistV2LoadPolicy()
         for s in pol.splits:
             if str(s).strip():
                 _normalize_split_request(s, allow_test_split=bool(pol.allow_test_split))
-        rel = _open_v2_release(d)
+        rel = shared_ctx.rel if shared_ctx is not None else _open_v2_release(d)
+        samples_raw = shared_ctx.samples_table if shared_ctx is not None else rel.samples
         canon_splits = {
             _normalize_split_request(s, allow_test_split=bool(pol.allow_test_split))
             for s in pol.splits
@@ -963,20 +965,22 @@ class IndirectAssaySampler:
         is_val_req = bool(canon_splits == {"validation"})
         il_holdout_set = _norm_v2_il_holdout_modalities(pol.il_holdout_modalities)
         samples_base = (
-            _filter_samples_table(rel.samples, pol, extra_splits=("train",))
+            _filter_samples_table(samples_raw, pol, extra_splits=("train",))
             if (is_val_req and bool(il_holdout_set))
-            else _filter_samples_table(rel.samples, pol)
+            else _filter_samples_table(samples_raw, pol)
         )
         sids_arr = samples_base["sample_id"].combine_chunks()
         return cls.from_tables(
-            mhc_table=rel.mhc,
+            mhc_table=None if shared_ctx is not None else rel.mhc,
             samples_table=samples_base,
             processing_table=_read_v2_fact(rel, "processing_assays", sample_ids=sids_arr),
             pmhc_table=_read_v2_fact(rel, "pmhc_assays", sample_ids=sids_arr),
             receptor_table=_read_v2_fact(rel, "receptor_assays", sample_ids=sids_arr),
-            peptide_mappings_table=rel.peptide_mappings,
+            peptide_mappings_table=None if shared_ctx is not None else rel.peptide_mappings,
             policy=pol,
             protected=protected,
+            mhc_by_id=shared_ctx.mhc_by_id if shared_ctx is not None else None,
+            pmap_idx=shared_ctx.pmap_idx if shared_ctx is not None else None,
         )
 
     def sample_bundle(

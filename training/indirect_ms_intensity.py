@@ -886,17 +886,16 @@ def build_indirect_ms_val_bundle(
     max_monoallelic_pos: int = 256,
     monoallelic_decoy_ratio: int = 9,
     seed: int = 42,
+    shared_ctx: Any | None = None,
 ) -> IndirectMSValBundle:
     """Build a strictly held-out (``split='validation'``) #243 4-metric validation bundle."""
     import random
 
     from ..data.hitlist_v2_loader import (
         HitlistV2LoadPolicy,
+        HitlistV2SharedContext,
         _filter_samples_table,
         _join_samples_columns,
-        _load_v2_mhc_catalog,
-        _open_v2_release,
-        _PrimaryMappingIndex,
         _read_v2_contrasts,
         _read_v2_fact,
         is_hitlist_v2_release_dir,
@@ -909,7 +908,7 @@ def build_indirect_ms_val_bundle(
     )
 
     d = Path(release_dir)
-    if not is_hitlist_v2_release_dir(d):
+    if shared_ctx is None and not is_hitlist_v2_release_dir(d):
         return IndirectMSValBundle()
     pol = (
         policy
@@ -925,9 +924,10 @@ def build_indirect_ms_val_bundle(
         )
     )
     rng = random.Random(int(seed))
+    ctx = shared_ctx if shared_ctx is not None else HitlistV2SharedContext.open(d)
 
     # Metrics 1 & 3: Held-out within-sample MS intensity & absolute copies/fmol calibration
-    val_sampler = IndirectMSIntensitySampler.from_hitlist_v2_release(d, policy=pol)
+    val_sampler = IndirectMSIntensitySampler.from_hitlist_v2_release(d, policy=pol, shared_ctx=ctx)
     ws_items: list[WithinSampleMSItem] = []
     abs_items: list[WithinSampleMSItem] = []
     det_by_sid = val_sampler._mhc_sample_det
@@ -952,11 +952,11 @@ def build_indirect_ms_val_bundle(
                 abs_items.append(it)
 
     # Metrics 2 & 4: Held-out perturbation contrasts + clean monoallelic presentation
-    rel = _open_v2_release(d)
-    mhc_by_id, _, _ = _load_v2_mhc_catalog(rel.mhc)
-    samples_val = _filter_samples_table(rel.samples, pol)
+    rel = ctx.rel
+    mhc_by_id = ctx.mhc_by_id
+    samples_val = _filter_samples_table(ctx.samples_table, pol)
     sids_arr = samples_val["sample_id"].combine_chunks()
-    pmap_idx = _PrimaryMappingIndex(rel.peptide_mappings)
+    pmap_idx = ctx.pmap_idx
 
     pert_pairs: list[IndirectMSPerturbationValPair] = []
     if int(samples_val.num_rows) > 0 and int(max_perturbation_pairs) > 0:
@@ -1127,7 +1127,10 @@ def build_indirect_ms_val_bundle(
                         m_idxs = sorted(rng.sample(m_idxs, int(max_monoallelic_pos) * 2))
                     ms_sub = ms_m.take(pa.array(m_idxs, type=pa.int32()))
                     prot_map = load_hitlist_v2_proteome_dict(
-                        d, default_background_only=True, species=("homo sapiens",)
+                        d,
+                        default_background_only=True,
+                        species=("homo sapiens",),
+                        shared_ctx=ctx,
                     )
                     prot_seqs = [s for s in prot_map.values() if len(s) >= 25]
                     pos_peps_seen: set[str] = set()

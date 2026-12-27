@@ -16,6 +16,25 @@ import math
 from typing import Any
 
 from .biology_sequences import is_canonical_cytokine_token, offline_context_signature
+from .modular import Component, ContextAssertion, Exposure
+
+GENE_CANON_MAP: dict[str, str] = {
+    "TAPBPR": "TAPBPR",
+    "TAPBPL": "TAPBPR",
+    "TAPBP": "TAPBP",
+    "ERAP1": "ERAP1",
+    "ERAP2": "ERAP2",
+    "LNPEP": "LNPEP",
+    "IRAP": "LNPEP",
+    "MTOR": "MTOR",
+    "B2M": "B2M",
+    "HLA-E": "HLA-E",
+    "HLA-DM": "HLA-DM",
+    "HLA-DO": "HLA-DO",
+    "H2-DM": "HLA-DM",
+    "H2-O": "HLA-DO",
+    "PROTEASOME": "proteasome",
+}
 
 _KO_PERTURBATION_MODES: frozenset[str] = frozenset(
     {"knockout", "knockdown", "ko", "kd", "loss_of_function", "depletion", "absent_vs_present"}
@@ -300,6 +319,140 @@ def canonicalize_delivery(raw_delivery: Any, *, override: str | None = None) -> 
     return None
 
 
+def map_perturbation_to_context(
+    pert_target: str,
+    pert_mode: str,
+    cond_id: str,
+) -> (
+    tuple[
+        dict[str, ContextAssertion],
+        dict[str, Exposure],
+        dict[str, Component],
+        dict[str, str],
+        dict[str, str],
+        dict[str, str] | None,
+    ]
+    | None
+):
+    """Map canonical Hitlist ``(perturbation_target, perturbation_mode)`` to Context + control."""
+    mode = str(pert_mode or "").strip().lower()
+    targets = split_semicolon_tokens(pert_target)
+    if not targets or mode in ("", "none", "allotype_variant"):
+        return None
+
+    interventions: dict[str, ContextAssertion] = {}
+    cytokines: dict[str, Exposure] = {}
+    components: dict[str, Component] = {}
+    ctrl_i: dict[str, str] = {}
+    ctrl_c: dict[str, str] = {}
+    ctrl_comp: dict[str, str] | None = None
+
+    if mode in ("knockout", "knockdown", "inhibitor", "loss_of_function"):
+        prefix = (
+            "knockout"
+            if mode == "knockout"
+            else "knockdown"
+            if mode == "knockdown"
+            else "loss_of_function"
+            if mode == "loss_of_function"
+            else "inhibitor"
+        )
+        for t in targets:
+            g = GENE_CANON_MAP.get(t.upper(), t)
+            key = f"{prefix}:{g}"
+            interventions[key] = ContextAssertion("present")
+            ctrl_i[key] = "absent"
+        return interventions, cytokines, components, ctrl_i, ctrl_c, ctrl_comp
+
+    if mode in ("overexpression", "transfection", "transduction", "absent_vs_present"):
+        ctrl_comp = {}
+        for t in targets:
+            g = GENE_CANON_MAP.get(t.upper(), t)
+            key = f"transfection:{g}"
+            interventions[key] = ContextAssertion("present")
+            ctrl_i[key] = "absent"
+            components[g] = Component("intact")
+            ctrl_comp[g] = "lost"
+        return interventions, cytokines, components, ctrl_i, ctrl_c, ctrl_comp
+
+    if mode == "cytokine":
+        # Map immunoproteasome cytokine induction (PSMB8;PSMB9;PSMB10) cleanly to IFNG/TNF
+        upper_t = {t.upper() for t in targets}
+        if upper_t & {"PSMB8", "PSMB9", "PSMB10"}:
+            cid_l = str(cond_id or "").lower()
+            if "ifng" in cid_l:
+                cytokines["IFNG"] = Exposure("present")
+                ctrl_c["IFNG"] = "absent"
+            if "tnf" in cid_l or not cytokines:
+                cytokines["TNF"] = Exposure("present")
+                ctrl_c["TNF"] = "absent"
+        else:
+            for t in targets:
+                cyto = t.upper()
+                if not is_canonical_cytokine_token(cyto):
+                    continue
+                cytokines[cyto] = Exposure("present")
+                ctrl_c[cyto] = "absent"
+        if not cytokines:
+            return None
+        return interventions, cytokines, components, ctrl_i, ctrl_c, ctrl_comp
+
+    if mode in ("drug", "other"):
+        tag = "_".join(targets[:2]).lower().replace(" ", "_")
+        if tag == "tlr2_amplivant_vs_tlr3_polyic":
+            interventions["agonist:TLR2"] = ContextAssertion("present")
+            ctrl_i["agonist:TLR2"] = "absent"
+            ctrl_i["agonist:TLR3"] = "present"
+            return interventions, cytokines, components, ctrl_i, ctrl_c, ctrl_comp
+        key = f"drug:{tag}"
+        interventions[key] = ContextAssertion("present")
+        ctrl_i[key] = "absent"
+        return interventions, cytokines, components, ctrl_i, ctrl_c, ctrl_comp
+
+    return None
+
+
+def extract_ms_assay_from_row(row: Mapping[str, Any]) -> dict[str, str]:
+    """Extract canonical 10-axis MS protocol dict from nested ``ms_assay`` or flat ``ms_*`` cols."""
+    from .arrow_pool import _HITLIST_MS_AXIS_COLUMNS, canonicalize_hitlist_ms_assay_value
+
+    ms_map: dict[str, str] = {}
+    raw_ms = row.get("ms_assay")
+    if isinstance(raw_ms, Mapping):
+        for k, v in raw_ms.items():
+            cv = canonicalize_hitlist_ms_assay_value(str(k), v)
+            if cv:
+                ms_map[str(k)] = cv
+    for col_k, axis_k in _HITLIST_MS_AXIS_COLUMNS:
+        if col_k in row:
+            cv = canonicalize_hitlist_ms_assay_value(axis_k, row.get(col_k))
+            if cv:
+                ms_map.setdefault(axis_k, cv)
+    return ms_map
+
+
+def extract_ms_assay_by_sample(
+    samples_table: Any,
+) -> tuple[dict[int, dict[str, str]], dict[int, str]]:
+    """Extract canonical 10-axis MS assay dicts and acquisition paradigms keyed by ``sample_id``."""
+    from .arrow_pool import _HITLIST_MS_AXIS_COLUMNS
+    from .ms_intensity_pairs import infer_ms_paradigm
+
+    ms_by_s: dict[int, dict[str, str]] = {}
+    par_by_s: dict[int, str] = {}
+    if samples_table is None or int(samples_table.num_rows) == 0:
+        return ms_by_s, par_by_s
+    names = set(samples_table.schema.names)
+    keep_cols = ["sample_id"] + [c for c, _ in _HITLIST_MS_AXIS_COLUMNS if c in names]
+    sub = samples_table.select(keep_cols)
+    for row in sub.to_pylist():
+        sid = int(row["sample_id"])
+        amap = extract_ms_assay_from_row(row)
+        ms_by_s[sid] = amap
+        par_by_s[sid] = infer_ms_paradigm(amap)
+    return ms_by_s, par_by_s
+
+
 @dataclass(frozen=True)
 class SampleBiology:
     """Canonical biological state extracted from one Hitlist sample row."""
@@ -415,14 +568,12 @@ def extract_sample_biology(
         and pmode not in ("none", "allotype_variant")
         and ptarget
     ):
-        from .quantitative_processing_ingestion import _map_perturbation_to_context
-
         eff_target = (
             "MTOR"
             if (pmode == "inhibitor" and "torin" in f"{skey.lower()} {ptarget.lower()}")
             else ptarget
         )
-        mapped = _map_perturbation_to_context(eff_target, pmode, skey)
+        mapped = map_perturbation_to_context(eff_target, pmode, skey)
         if mapped is not None:
             i_m, cy_m, co_m, _, _, _ = mapped
             for k, v in i_m.items():

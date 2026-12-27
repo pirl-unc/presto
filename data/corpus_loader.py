@@ -1541,7 +1541,7 @@ def build_apc_contrast_pool_from_contrasts(
     import pyarrow as pa
     import pyarrow.compute as _pc_mod
 
-    from .quantitative_processing_ingestion import _map_perturbation_to_context
+    from .biological_context import map_perturbation_to_context as _map_perturbation_to_context
     from ..training.apc_contrasts import QUANT_CONTRAST_KEY
 
     pc: Any = _pc_mod
@@ -2340,6 +2340,7 @@ def load_hitlist_unified_export(
     compute_rank_gauss_scores: bool = False,
     il_holdout_modalities: Iterable[str] = (),
     il_holdout_val_mod: int = 10,
+    shared_ctx: Any | None = None,
 ) -> HitlistUnifiedExport:
     """Read Hitlist's canonical 4-table lossless export OR Hitlist v2 ``open_release`` (#242).
 
@@ -2399,6 +2400,7 @@ def load_hitlist_unified_export(
             policy=v2_pol,
             protected=protected,
             stream_postprocess=stream_postprocess,
+            shared_ctx=shared_ctx,
         )
     if split_policy not in ("hitlist_native", "presto_canonical_embargo"):
         raise ValueError(

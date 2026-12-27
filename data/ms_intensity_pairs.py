@@ -27,7 +27,6 @@ from typing import Any
 
 import numpy as np
 
-from .arrow_pool import _HITLIST_MS_AXIS_COLUMNS, canonicalize_hitlist_ms_assay_value
 from .corpus_loader import (
     _filter_table_by_protected,
     _holdout_species_keep_mask,
@@ -79,13 +78,15 @@ def compute_within_sample_rank_gauss(
     intensities: Sequence[float] | np.ndarray,
     *,
     min_group_size: int = 5,
+    allow_nonpositive: bool = False,
 ) -> np.ndarray:
     """Compute exact tie-averaged within-sample Rank-Gauss normal scores ``Phi^-1(r/(N_s+1))``.
 
     Vectorized ``O(N log N)`` C/NumPy sort grouped by ``sample_id``. Invariant to any
     strictly monotone per-sample instrument transform (gain, saturation, TMT compression).
-    Returns ``float32`` array with ``NaN`` for non-positive/non-finite inputs or groups
-    with fewer than ``min_group_size`` finite positive observations.
+    When ``allow_nonpositive=False`` (default, MS intensities), non-positive values return
+    ``NaN``; when ``allow_nonpositive=True``, all finite values (including signed
+    ``log2_enrichment`` or ``0.0`` selection rounds) are ranked natively without shifting.
     """
     from scipy.special import ndtri
 
@@ -95,7 +96,7 @@ def compute_within_sample_rank_gauss(
     out = np.full(n, np.nan, dtype=np.float32)
     if n == 0:
         return out
-    valid = np.isfinite(vals) & (vals > 0.0)
+    valid = np.isfinite(vals) if allow_nonpositive else (np.isfinite(vals) & (vals > 0.0))
     if not bool(valid.any()):
         return out
 
@@ -357,24 +358,9 @@ def _extract_bio_context_by_sample(
 def _extract_ms_assay_by_sample(
     samples_table: Any,
 ) -> tuple[dict[int, dict[str, str]], dict[int, str]]:
-    ms_by_s: dict[int, dict[str, str]] = {}
-    par_by_s: dict[int, str] = {}
-    if samples_table is None or int(samples_table.num_rows) == 0:
-        return ms_by_s, par_by_s
-    names = set(samples_table.schema.names)
-    keep_cols = ["sample_id"] + [c for c, _ in _HITLIST_MS_AXIS_COLUMNS if c in names]
-    sub = samples_table.select(keep_cols)
-    for row in sub.to_pylist():
-        sid = int(row["sample_id"])
-        amap: dict[str, str] = {}
-        for col_k, axis_k in _HITLIST_MS_AXIS_COLUMNS:
-            if col_k in row:
-                cv = canonicalize_hitlist_ms_assay_value(axis_k, row.get(col_k))
-                if cv:
-                    amap[axis_k] = cv
-        ms_by_s[sid] = amap
-        par_by_s[sid] = infer_ms_paradigm(amap)
-    return ms_by_s, par_by_s
+    from .biological_context import extract_ms_assay_by_sample
+
+    return extract_ms_assay_by_sample(samples_table)
 
 
 def _build_compact_ms_index(
@@ -806,7 +792,7 @@ class IndirectMSIntensitySampler:
     def from_tables(
         cls,
         *,
-        mhc_table: Any,
+        mhc_table: Any | None = None,
         samples_table: Any,
         mhc_ms_table: Any | None = None,
         bulk_ms_table: Any | None = None,
@@ -815,6 +801,8 @@ class IndirectMSIntensitySampler:
         policy: HitlistV2LoadPolicy | None = None,
         protected: Any | None = None,
         lod_basis_weights: Mapping[str, float] | None = None,
+        mhc_by_id: Mapping[int, MHCInput] | None = None,
+        pmap_idx: Any | None = None,
     ) -> IndirectMSIntensitySampler:
         """Build directly from PyArrow v2 tables (used by both live loader and unit tests)."""
         pol = policy if policy is not None else HitlistV2LoadPolicy()
@@ -824,11 +812,14 @@ class IndirectMSIntensitySampler:
             if str(s).strip()
         }
         apply_train_embargo = bool("train" in canon_splits)
-        mhc_by_id, _, _ = _load_v2_mhc_catalog(mhc_table)
+        if mhc_by_id is None:
+            mhc_by_id_eff: Mapping[int, MHCInput] = _load_v2_mhc_catalog(mhc_table)[0]
+        else:
+            mhc_by_id_eff = mhc_by_id
         excl_pref = tuple(str(s).strip().lower() for s in pol.exclude_mhc_species if str(s).strip())
         excl_mhc_ids = {
             mid
-            for mid, m_obj in mhc_by_id.items()
+            for mid, m_obj in mhc_by_id_eff.items()
             if any(
                 str(m_obj.species1 or "").strip().lower().startswith(p)
                 or str(m_obj.species2 or "").strip().lower().startswith(p)
@@ -841,7 +832,9 @@ class IndirectMSIntensitySampler:
         )
         ms_by_s, par_by_s = _extract_ms_assay_by_sample(samples_filt)
         bio_ctx_by_s, bio_sig_by_s = _extract_bio_context_by_sample(samples_filt)
-        pmap_idx = _PrimaryMappingIndex(peptide_mappings_table)
+        pmap_idx_eff = (
+            pmap_idx if pmap_idx is not None else _PrimaryMappingIndex(peptide_mappings_table)
+        )
 
         def _prep_fact(raw_tbl: Any | None, *, include_mhc: bool) -> Any | None:
             if raw_tbl is None or int(raw_tbl.num_rows) == 0 or int(samples_filt.num_rows) == 0:
@@ -857,7 +850,7 @@ class IndirectMSIntensitySampler:
             joined = _join_samples_columns(
                 sub, samples_filt, include_sample_mhc_fallback=include_mhc
             )
-            joined, _ = pmap_idx.attach_to_table(joined)
+            joined, _ = pmap_idx_eff.attach_to_table(joined)
             return joined
 
         mhc_joined = _prep_fact(mhc_ms_table, include_mhc=True)
@@ -865,7 +858,7 @@ class IndirectMSIntensitySampler:
 
         mhc_idx = _build_compact_ms_index(
             mhc_joined,
-            mhc_by_id=mhc_by_id,
+            mhc_by_id=mhc_by_id_eff,
             ms_assay_by_sample=ms_by_s,
             paradigm_by_sample=par_by_s,
             bio_ctx_by_sample=bio_ctx_by_s,
@@ -879,7 +872,7 @@ class IndirectMSIntensitySampler:
         )
         bulk_idx = _build_compact_ms_index(
             bulk_joined,
-            mhc_by_id=mhc_by_id,
+            mhc_by_id=mhc_by_id_eff,
             ms_assay_by_sample=ms_by_s,
             paradigm_by_sample=par_by_s,
             bio_ctx_by_sample=bio_ctx_by_s,
@@ -929,18 +922,20 @@ class IndirectMSIntensitySampler:
         policy: HitlistV2LoadPolicy | None = None,
         protected: Any | None = None,
         lod_basis_weights: Mapping[str, float] | None = None,
+        shared_ctx: Any | None = None,
     ) -> IndirectMSIntensitySampler:
         """Open a Hitlist v2 release directory via ``hitlist.open_release`` and index pairs."""
         d = Path(release_dir)
-        if not is_hitlist_v2_release_dir(d):
+        if shared_ctx is None and not is_hitlist_v2_release_dir(d):
             raise FileNotFoundError(f"Not a valid Hitlist v2 release directory: {d}")
         pol = policy if policy is not None else HitlistV2LoadPolicy()
         # Validate splits BEFORE opening fact tables (#244)
         for s in pol.splits:
             if str(s).strip():
                 _normalize_split_request(s, allow_test_split=bool(pol.allow_test_split))
-        rel = _open_v2_release(d)
-        samples_filt = _filter_samples_table(rel.samples, pol)
+        rel = shared_ctx.rel if shared_ctx is not None else _open_v2_release(d)
+        samples_raw = shared_ctx.samples_table if shared_ctx is not None else rel.samples
+        samples_filt = _filter_samples_table(samples_raw, pol)
         sids_arr = samples_filt["sample_id"].combine_chunks()
         mhc_ms = _read_v2_fact(rel, "mhc_ms_peptides", sample_ids=sids_arr)
         bulk_ms = (
@@ -950,15 +945,17 @@ class IndirectMSIntensitySampler:
         )
         ctr = _read_v2_contrasts(rel, sample_ids=sids_arr) if pol.load_contrasts else None
         return cls.from_tables(
-            mhc_table=rel.mhc,
+            mhc_table=None if shared_ctx is not None else rel.mhc,
             samples_table=samples_filt,
             mhc_ms_table=mhc_ms,
             bulk_ms_table=bulk_ms,
-            peptide_mappings_table=rel.peptide_mappings,
+            peptide_mappings_table=None if shared_ctx is not None else rel.peptide_mappings,
             contrasts_table=ctr,
             policy=pol,
             protected=protected,
             lod_basis_weights=lod_basis_weights,
+            mhc_by_id=shared_ctx.mhc_by_id if shared_ctx is not None else None,
+            pmap_idx=shared_ctx.pmap_idx if shared_ctx is not None else None,
         )
 
     def _sample_same_protein_pairs(

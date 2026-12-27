@@ -731,10 +731,86 @@ def test_runner_v15_wiring_ast_guard() -> None:
     for required_sym in (
         'hl_staged_dir / "proteins.parquet"',
         "load_hitlist_v2_expression_index",
+        "HitlistV2SharedContext",
         "build_indirect_ms_val_bundle",
         "build_indirect_assay_val_bundle",
         "evaluate_v8_indirect_ms_suite",
         "evaluate_v8_indirect_assay_suite",
         "il_holdout_modalities",
+        "if not use_wave11_shards:",
     ):
         assert required_sym in src, f"Missing expected v15 runner wiring: {required_sym}"
+
+
+def test_shared_v2_context_bit_identical_and_single_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """HitlistV2SharedContext gives bit-identical loaders/samplers/val bundles in one open."""
+    import presto.data.hitlist_v2_loader as v2_mod
+    import presto.data.indirect_assay_pairs as ia_mod
+    import presto.data.ms_intensity_pairs as ms_mod
+    from presto.data.hitlist_v2_loader import HitlistV2SharedContext
+    from presto.data.ms_intensity_pairs import IndirectMSIntensitySampler
+
+    rel = _write_synthetic_v2_release(tmp_path / "v15_shared")
+    tr_pol = HitlistV2LoadPolicy(
+        splits=("train",),
+        exclude_mhc_species=(),
+        il_holdout_modalities=(
+            "antigen_processing",
+            "yeast_display_binding",
+            "nk_receptor_binding",
+        ),
+        il_holdout_val_mod=5,
+    )
+    va_pol = HitlistV2LoadPolicy(
+        splits=("validation",),
+        exclude_mhc_species=(),
+        il_holdout_modalities=(
+            "antigen_processing",
+            "yeast_display_binding",
+            "nk_receptor_binding",
+        ),
+        il_holdout_val_mod=5,
+    )
+
+    # Standalone baselines (without shared_ctx)
+    exp_plain = load_hitlist_v2_release(rel, policy=tr_pol)
+    ms_plain = IndirectMSIntensitySampler.from_hitlist_v2_release(rel, policy=tr_pol)
+    ia_plain = IndirectAssaySampler.from_hitlist_v2_release(rel, policy=tr_pol)
+    ms_val_plain = build_indirect_ms_val_bundle(rel, seed=42)
+    ia_val_plain = build_indirect_assay_val_bundle(rel, policy=va_pol, seed=42)
+
+    # Open HitlistV2SharedContext ONCE, then forbid any further release re-open or re-index
+    shared_ctx = HitlistV2SharedContext.open(rel)
+
+    def _forbid(*_a: object, **_kw: object) -> None:
+        raise AssertionError("Re-opened Hitlist v2 release or rebuilt _PrimaryMappingIndex!")
+
+    monkeypatch.setattr(v2_mod, "_open_v2_release", _forbid)
+    monkeypatch.setattr(v2_mod, "_PrimaryMappingIndex", _forbid)
+    monkeypatch.setattr(ms_mod, "_open_v2_release", _forbid)
+    monkeypatch.setattr(ms_mod, "_PrimaryMappingIndex", _forbid)
+    monkeypatch.setattr(ia_mod, "_open_v2_release", _forbid)
+    monkeypatch.setattr(ia_mod, "_PrimaryMappingIndex", _forbid)
+
+    exp_shared = load_hitlist_v2_release(rel, policy=tr_pol, shared_ctx=shared_ctx)
+    ms_shared = IndirectMSIntensitySampler.from_hitlist_v2_release(
+        rel, policy=tr_pol, shared_ctx=shared_ctx
+    )
+    ia_shared = IndirectAssaySampler.from_hitlist_v2_release(
+        rel, policy=tr_pol, shared_ctx=shared_ctx
+    )
+    ms_val_shared = build_indirect_ms_val_bundle(rel, seed=42, shared_ctx=shared_ctx)
+    ia_val_shared = build_indirect_assay_val_bundle(
+        rel, policy=va_pol, seed=42, shared_ctx=shared_ctx
+    )
+    shared_ctx.close()
+
+    assert {k: len(v) for k, v in exp_shared.streams.items()} == {
+        k: len(v) for k, v in exp_plain.streams.items()
+    }
+    assert ms_shared.summary() == ms_plain.summary()
+    assert ia_shared.summary() == ia_plain.summary()
+    assert ms_val_shared.summary() == ms_val_plain.summary()
+    assert ia_val_shared.summary() == ia_val_plain.summary()

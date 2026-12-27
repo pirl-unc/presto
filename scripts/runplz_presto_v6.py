@@ -3407,6 +3407,7 @@ def run_presto_v6(
     hl_train: Any | None = None
     hl_val: Any | None = None
     hl_protected: Any | None = None
+    hl_v2_shared_ctx: Any | None = None
     if use_hitlist_4table:
         # Resolve directly from local/mounted directory OR stage all 4 tables from Modal Volume
         for cand_hl in (
@@ -3731,6 +3732,7 @@ def run_presto_v6(
     hl_train: Any | None = None
     hl_val: Any | None = None
     hl_protected: Any | None = None
+    hl_v2_shared_ctx: Any | None = None
     if use_hitlist_4table:
         assert hl_staged_dir is not None
         from presto.data.corpus_builder import ClassSeparatedProtectedIndex
@@ -3786,13 +3788,27 @@ def run_presto_v6(
         hl_skip_mods: list[str] = []
         if "supp_bulk" in paths:
             hl_skip_mods.append("bulk_proteomics")
-        from presto.data.hitlist_v2_loader import is_hitlist_v2_release_dir
+        from presto.data.hitlist_v2_loader import (
+            HitlistV2SharedContext,
+            is_hitlist_v2_release_dir,
+        )
 
+        _is_v2_dir = is_hitlist_v2_release_dir(hl_staged_dir)
         _v2_il_holdout_mods: tuple[str, ...] = (
             ("antigen_processing", "yeast_display_binding", "nk_receptor_binding")
-            if is_hitlist_v2_release_dir(hl_staged_dir)
+            if _is_v2_dir
             else ()
         )
+        if _is_v2_dir:
+            t_ctx = time.monotonic()
+            hl_v2_shared_ctx = HitlistV2SharedContext.open(hl_staged_dir)
+            print(
+                f"[v6] Opened shared Hitlist v2 context once in {time.monotonic() - t_ctx:.1f}s "
+                f"(mhc={len(hl_v2_shared_ctx.mhc_by_id):,}, "
+                f"samples={int(hl_v2_shared_ctx.samples_table.num_rows):,}, "
+                f"peptide_mappings={len(hl_v2_shared_ctx.pmap_idx):,})",
+                flush=True,
+            )
         hl_train = load_hitlist_unified_export(
             hl_staged_dir,
             split="train",
@@ -3807,6 +3823,7 @@ def run_presto_v6(
             max_reference_year=(int(max_reference_year) if int(max_reference_year) > 0 else None),
             include_unknown_reference_year=bool(include_unknown_reference_year),
             il_holdout_modalities=_v2_il_holdout_mods,
+            shared_ctx=hl_v2_shared_ctx,
         )
         hl_val = load_hitlist_unified_export(
             hl_staged_dir,
@@ -3821,6 +3838,7 @@ def run_presto_v6(
             max_reference_year=(int(max_reference_year) if int(max_reference_year) > 0 else None),
             include_unknown_reference_year=bool(include_unknown_reference_year),
             il_holdout_modalities=_v2_il_holdout_mods,
+            shared_ctx=hl_v2_shared_ctx,
         )
         for s_k, s_pool in hl_train.streams.items():
             pool_stats[s_k] = dict(s_pool.stats)
@@ -4218,18 +4236,23 @@ def run_presto_v6(
         w10_nk_val = _cap_val_obs(hl_val.streams.get("nk_receptor_binding"), 12_000)
         if len(nk_tr) > 0:
             w10_nk_buckets = list(nk_tr.group_views_by_columns(("source", "endpoint")))
+        # When Wave 11 run-grouped qMS buckets are active on Hitlist 4-table/v2, keep
+        # w10_qabund_buckets empty so quantitative_ms_abundance is owned by ONE unified
+        # run-grouped pool (no duplicate bucketing, RAM, or double-counted epoch projections).
         qa_tr = hl_train.streams.get("quantitative_ms_abundance") or empty_arrow_pool(
             "quantitative_ms_abundance"
         )
-        w10_qabund_val = _cap_val_obs(hl_val.streams.get("quantitative_ms_abundance"), 12_000)
-        if len(qa_tr) > 0:
-            w10_qabund_buckets = list(qa_tr.group_views_by_columns(("source", "endpoint")))
+        if not use_wave11_shards:
+            w10_qabund_val = _cap_val_obs(hl_val.streams.get("quantitative_ms_abundance"), 12_000)
+            if len(qa_tr) > 0:
+                w10_qabund_buckets = list(qa_tr.group_views_by_columns(("source", "endpoint")))
         print(
             f"[v6] Hitlist 4-table Wave 10 pools loaded: "
             f"yeast={len(y_tr):,}/{len(w10_yeast_val):,} ({len(w10_yeast_buckets)} strata) "
             f"ms1_pos/neg={len(w10_ms1_pos):,}/{len(w10_ms1_neg):,} (val={len(w10_ms1_val):,}) "
             f"nk={len(nk_tr):,}/{len(w10_nk_val):,} "
-            f"qabund={len(qa_tr):,}/{len(w10_qabund_val):,}",
+            f"qabund_w10={len(w10_qabund_buckets)}b/{len(w10_qabund_val):,} "
+            f"(qms_total={len(qa_tr):,}, run_grouped_via_w11={bool(use_wave11_shards)})",
             flush=True,
         )
     elif use_wave10_shards:
@@ -4473,6 +4496,15 @@ def run_presto_v6(
         double_diff_weight=float(indirect_ms_double_diff_weight),
         asymmetric_lod_weight=float(indirect_ms_asymmetric_lod_weight),
     )
+    if hl_staged_dir is not None and hl_v2_shared_ctx is None:
+        from presto.data.hitlist_v2_loader import (
+            HitlistV2SharedContext,
+            is_hitlist_v2_release_dir,
+        )
+
+        if is_hitlist_v2_release_dir(hl_staged_dir):
+            hl_v2_shared_ctx = HitlistV2SharedContext.open(hl_staged_dir)
+
     indirect_ms_sampler: Any | None = None
     if indirect_ms_cfg.any_enabled and hl_staged_dir is not None:
         from presto.data.hitlist_v2_loader import (
@@ -4496,6 +4528,7 @@ def run_presto_v6(
                 hl_staged_dir,
                 policy=_ims_pol,
                 protected=hl_protected,
+                shared_ctx=hl_v2_shared_ctx,
             )
             print(
                 f"[v6] Indirect MS intensity sampler (#243) active: "
@@ -4547,6 +4580,7 @@ def run_presto_v6(
                 hl_staged_dir,
                 policy=_ias_pol,
                 protected=hl_protected,
+                shared_ctx=hl_v2_shared_ctx,
             )
             print(
                 f"[v6] Indirect assay sampler (#278: proc/yeast/NK) active: "
@@ -4584,6 +4618,7 @@ def run_presto_v6(
                 hl_staged_dir,
                 policy=_ims_val_pol,
                 seed=int(seed),
+                shared_ctx=hl_v2_shared_ctx,
             )
             _ias_val_pol = HitlistV2LoadPolicy(
                 splits=("validation",),
@@ -4600,6 +4635,7 @@ def run_presto_v6(
                 hl_staged_dir,
                 policy=_ias_val_pol,
                 seed=int(seed),
+                shared_ctx=hl_v2_shared_ctx,
             )
             print(
                 f"[v6] Held-out #243/#278 val bundles ready: "
@@ -4607,6 +4643,10 @@ def run_presto_v6(
                 f"assays={indirect_assay_val_bundle.summary()}",
                 flush=True,
             )
+    if hl_v2_shared_ctx is not None:
+        hl_v2_shared_ctx.close()
+        hl_v2_shared_ctx = None
+        gc.collect()
     e2_lens = elut_ii.column_numpy("peptide_len")
     e2_nals = elut_ii.column_numpy("n_alleles")
     elut_ii_short = elut_ii.filter_view(e2_lens <= 14)
@@ -6520,11 +6560,10 @@ def run_presto_v6(
                                     sp_n = _safe_spearman(np.asarray(np_y), np.asarray(np_p))
                                     if sp_n is not None:
                                         w10_probes[f"nk_{tag}_spearman"] = round(float(sp_n), 4)
-                        if w10_qabund_val:
+                        _qa_val_src = w10_qabund_val or w11_val_obs
+                        if _qa_val_src:
                             qa_sub = [
-                                r
-                                for r in w10_qabund_val
-                                if r.endpoint.startswith("elution_quantity:")
+                                r for r in _qa_val_src if r.endpoint.startswith("elution_quantity:")
                             ][:1024]
                             if len(qa_sub) >= 10:
                                 qp = _score_val_rows(qa_sub, cap=1024)
@@ -6841,7 +6880,9 @@ def run_presto_v6(
                 "apc_perturbation_contrasts": apc_pool,
                 "yeast_display_binding": yeast_pool,
                 "nk_receptor_binding": nk_pool,
-                "quantitative_ms_abundance": qabund_pool,
+                "quantitative_ms_abundance": (
+                    qabund_pool if len(qabund_pool) > 0 else w11_run_deck_pool
+                ),
                 "ms_retention_time": w11_rt_pool,
                 "ms_ion_mobility": w11_im_pool,
                 "paired_dia_vs_dda_ms": w11_diadda_pool,

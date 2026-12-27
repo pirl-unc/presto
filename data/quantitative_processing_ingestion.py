@@ -43,6 +43,10 @@ import pandas as pd
 import pyarrow.parquet as pq
 
 from ..training.apc_contrasts import QUANT_CONTRAST_KEY
+from .biological_context import (
+    map_perturbation_to_context as _map_perturbation_to_context,
+    split_semicolon_tokens as _split_semicolon_tokens,
+)
 from .hitlist_binding_expansion import FastGrooveResolver
 from .modular import Component, Context, ContextAssertion, Exposure, MHCInput, Observation
 from .modular_sources import write_observations_parquet
@@ -1129,125 +1133,6 @@ _CELL_LINE_ALLELE_FALLBACKS: dict[str, tuple[str, ...]] = {
 _TARGETED_ABSOLUTE_DATASETS: frozenset[str] = frozenset(
     {"tsao_2024_erap_hlae", "stopfer_2021_surequant_isomhc", "pollock_2021_tomahaq"}
 )
-
-_GENE_CANON_MAP: dict[str, str] = {
-    "TAPBPR": "TAPBPR",
-    "TAPBPL": "TAPBPR",
-    "TAPBP": "TAPBP",
-    "ERAP1": "ERAP1",
-    "ERAP2": "ERAP2",
-    "LNPEP": "LNPEP",
-    "IRAP": "LNPEP",
-    "MTOR": "MTOR",
-    "B2M": "B2M",
-    "HLA-E": "HLA-E",
-    "HLA-DM": "HLA-DM",
-    "HLA-DO": "HLA-DO",
-    "H2-DM": "HLA-DM",
-    "H2-O": "HLA-DO",
-    "PROTEASOME": "proteasome",
-}
-
-
-def _split_semicolon_tokens(raw: Any) -> list[str]:
-    if raw is None or (isinstance(raw, float) and math.isnan(raw)):
-        return []
-    return [tok.strip() for tok in str(raw).split(";") if tok.strip()]
-
-
-def _map_perturbation_to_context(
-    pert_target: str,
-    pert_mode: str,
-    cond_id: str,
-) -> (
-    tuple[
-        dict[str, ContextAssertion],
-        dict[str, Exposure],
-        dict[str, Component],
-        dict[str, str],
-        dict[str, str],
-        dict[str, str] | None,
-    ]
-    | None
-):
-    """Map canonical hitlist (perturbation_target, perturbation_mode) to Context + control."""
-    mode = str(pert_mode or "").strip().lower()
-    targets = _split_semicolon_tokens(pert_target)
-    if not targets or mode in ("", "none", "allotype_variant"):
-        return None
-
-    interventions: dict[str, ContextAssertion] = {}
-    cytokines: dict[str, Exposure] = {}
-    components: dict[str, Component] = {}
-    ctrl_i: dict[str, str] = {}
-    ctrl_c: dict[str, str] = {}
-    ctrl_comp: dict[str, str] | None = None
-
-    if mode in ("knockout", "knockdown", "inhibitor", "loss_of_function"):
-        prefix = (
-            "knockout"
-            if mode == "knockout"
-            else "knockdown"
-            if mode == "knockdown"
-            else "loss_of_function"
-            if mode == "loss_of_function"
-            else "inhibitor"
-        )
-        for t in targets:
-            g = _GENE_CANON_MAP.get(t.upper(), t)
-            key = f"{prefix}:{g}"
-            interventions[key] = ContextAssertion("present")
-            ctrl_i[key] = "absent"
-        return interventions, cytokines, components, ctrl_i, ctrl_c, ctrl_comp
-
-    if mode in ("overexpression", "transfection", "transduction", "absent_vs_present"):
-        ctrl_comp = {}
-        for t in targets:
-            g = _GENE_CANON_MAP.get(t.upper(), t)
-            key = f"transfection:{g}"
-            interventions[key] = ContextAssertion("present")
-            ctrl_i[key] = "absent"
-            components[g] = Component("intact")
-            ctrl_comp[g] = "lost"
-        return interventions, cytokines, components, ctrl_i, ctrl_c, ctrl_comp
-
-    if mode == "cytokine":
-        from .biology_sequences import is_canonical_cytokine_token
-
-        # Map immunoproteasome cytokine induction (PSMB8;PSMB9;PSMB10) cleanly to IFNG/TNF
-        upper_t = {t.upper() for t in targets}
-        if upper_t & {"PSMB8", "PSMB9", "PSMB10"}:
-            cid_l = cond_id.lower()
-            if "ifng" in cid_l:
-                cytokines["IFNG"] = Exposure("present")
-                ctrl_c["IFNG"] = "absent"
-            if "tnf" in cid_l or not cytokines:
-                cytokines["TNF"] = Exposure("present")
-                ctrl_c["TNF"] = "absent"
-        else:
-            for t in targets:
-                cyto = t.upper()
-                if not is_canonical_cytokine_token(cyto):
-                    continue
-                cytokines[cyto] = Exposure("present")
-                ctrl_c[cyto] = "absent"
-        if not cytokines:
-            return None
-        return interventions, cytokines, components, ctrl_i, ctrl_c, ctrl_comp
-
-    if mode in ("drug", "other"):
-        tag = "_".join(targets[:2]).lower().replace(" ", "_")
-        if tag == "tlr2_amplivant_vs_tlr3_polyic":
-            interventions["agonist:TLR2"] = ContextAssertion("present")
-            ctrl_i["agonist:TLR2"] = "absent"
-            ctrl_i["agonist:TLR3"] = "present"
-            return interventions, cytokines, components, ctrl_i, ctrl_c, ctrl_comp
-        key = f"drug:{tag}"
-        interventions[key] = ContextAssertion("present")
-        ctrl_i[key] = "absent"
-        return interventions, cytokines, components, ctrl_i, ctrl_c, ctrl_comp
-
-    return None
 
 
 def build_hitlist_quant_ms_generic_contrasts(

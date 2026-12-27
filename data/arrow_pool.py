@@ -77,9 +77,6 @@ _ASSAY_REVIEW_STATUSES: frozenset[str] = frozenset(
         "protocol_citation_conflict",
     }
 )
-_KO_PERTURBATION_MODES: frozenset[str] = frozenset(
-    {"absent_vs_present", "knockout", "knockdown", "ko", "kd"}
-)
 _HITLIST_MS_VALUE_MAP: dict[str, dict[str, str]] = {
     "acquisition_scheme": {
         "mrm": "targeted_ms2",
@@ -189,32 +186,6 @@ _LINEAR_INTENSITY_UNITS: frozenset[str] = frozenset(
         "fmol",
     }
 )
-_HITLIST_BINDING_ENDPOINT_MAP: dict[str, str] = {
-    "ic50": "ic50",
-    "kd": "kd",
-    "ec50": "ec50",
-    "kd_via_ic50": "kd_via_ic50",
-    "kd_via_ec50": "kd_via_ec50",
-    "kd_ic50": "kd_via_ic50",
-    "kd_ec50": "kd_via_ec50",
-    "kd_approx_ic50": "kd_via_ic50",
-    "kd_approx_ec50": "kd_via_ec50",
-    "mixed_molar_affinity": "ic50",
-    "mhc_binding_ic50": "ic50",
-    "qualitative_binding": "qualitative_binding",
-    "qualitative": "qualitative_binding",
-    "half_life": "half_life",
-    "t_half": "half_life",
-    "koff": "koff",
-    "k_off": "koff",
-    "off_rate": "koff",
-    "kon": "kon",
-    "k_on": "kon",
-    "on_rate": "kon",
-    "tm": "tm",
-    "thermal_stability": "tm",
-    "td50": "td50",
-}
 _HITLIST_TCELL_FAMILY_MAP: dict[str, str] = {
     "pmhc_multimer": "pmhc_multimer",
     "th1_cytokine": "soluble_factor_release",
@@ -825,18 +796,10 @@ class _ColumnarArrowRowStore:
         if sp_map:
             ctx["species"] = sp_map
 
-        # 10-axis MS protocol: support nested ms_assay dict OR Hitlist 2.210+ flat ms_* columns
-        ms_map: dict[str, str] = {}
-        raw_ms = row.get("ms_assay")
-        if isinstance(raw_ms, dict):
-            for k, v in raw_ms.items():
-                cv_ms = canonicalize_hitlist_ms_assay_value(str(k), v)
-                if cv_ms:
-                    ms_map[str(k)] = cv_ms
-        for col_k, axis_k in _HITLIST_MS_AXIS_COLUMNS:
-            cv_ms = canonicalize_hitlist_ms_assay_value(axis_k, row.get(col_k))
-            if cv_ms:
-                ms_map.setdefault(axis_k, cv_ms)
+        # 10-axis MS protocol: single source of truth via data/biological_context.py
+        from .biological_context import extract_ms_assay_from_row
+
+        ms_map = extract_ms_assay_from_row(row)
         if ms_map:
             ctx["ms_assay"] = ms_map
 

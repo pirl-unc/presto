@@ -15,7 +15,7 @@ from presto.data.biological_context import (
     extract_sample_biology,
     infer_processing_enzyme,
 )
-from presto.data.modular import Context, MHCInput, Observation
+from presto.data.modular import AssayMethod, Context, MHCInput, Observation
 from presto.data.modular_quantitative import QuantitativeDomain
 from presto.models.presto_v8 import PrestoV8, PrestoV8Config
 from presto.training.train_v8 import compute_v8_tcr_infonce_loss
@@ -497,3 +497,171 @@ def test_biologist_friendly_properties_and_output_aliases() -> None:
     assert out["cellular_state"] is out["z_ctx"]
     assert out["ms_flyability_score"] is out["ms_det_mu"]
     assert out["surface_presentation_state"] is out["z_pres_c"]
+
+
+def test_single_vs_batched_binding_stability_exact_parity() -> None:
+    """Single-row _predict_binding_or_stability must match batched path to <1e-6 on all heads."""
+    model = _tiny_v8()
+    model.eval()
+    rows = [
+        Observation(
+            observation_id="p_ic50",
+            source="iedb",
+            endpoint="ic50",
+            peptide="GILGFVFTL",
+            mhc=(_MHC1,),
+            value=10.0,
+            unit="nM",
+            assay_method=AssayMethod(
+                preparation="purified", mechanism="competitive", detector="radioactivity"
+            ),
+        ),
+        Observation(
+            observation_id="p_hl",
+            source="netmhcstabpan",
+            endpoint="half_life",
+            peptide="NLVPMVATV",
+            mhc=(_MHC1,),
+            value=240.0,
+            unit="min",
+        ),
+        Observation(
+            observation_id="p_td50",
+            source="jappe",
+            endpoint="td50",
+            peptide="GLCTLVAML",
+            mhc=(_MHC1,),
+            value=62.5,
+            unit="C",
+        ),
+        Observation(
+            observation_id="p_tm",
+            source="jappe",
+            endpoint="tm",
+            peptide="ELAGIGILTV",
+            mhc=(_MHC1,),
+            value=58.0,
+            unit="C",
+        ),
+        Observation(
+            observation_id="p_koff",
+            source="spr",
+            endpoint="koff",
+            peptide="LLWNGPMAV",
+            mhc=(_MHC1,),
+            value=1e-4,
+            unit="1/s",
+        ),
+        Observation(
+            observation_id="p_kon",
+            source="spr",
+            endpoint="kon",
+            peptide="YLQPRTFLL",
+            mhc=(_MHC1,),
+            value=1e4,
+            unit="1/Ms",
+        ),
+    ]
+    with torch.inference_mode():
+        d_m = int(model.config.d_model)
+        z_bind_b = torch.randn(len(rows), d_m)
+        z_bind_m = torch.randn(len(rows), d_m)
+        eps = [r.endpoint for r in rows]
+        ams = [r.assay_method for r in rows]
+        ctxs = [r.context for r in rows]
+        mu_b, lv_b = model._predict_binding_or_stability_batch(
+            eps, z_bind_b, z_bind_m, assay_methods=ams, contexts=ctxs
+        )
+        for i, row in enumerate(rows):
+            mu_s, lv_s = model._predict_binding_or_stability(
+                row.endpoint,
+                z_bind_b[i],
+                z_bind_m[i],
+                assay_method=row.assay_method,
+                context=row.context,
+                override_head=None,
+            )
+            assert torch.allclose(mu_s, mu_b[i], atol=1e-6), f"mu mismatch on {row.endpoint}"
+            assert torch.allclose(lv_s, lv_b[i], atol=1e-6), f"lv mismatch on {row.endpoint}"
+
+        # Also verify explicit override_head parity
+        mu_ov_b, lv_ov_b = model._predict_binding_or_stability_batch(
+            eps[:1],
+            z_bind_b[:1],
+            z_bind_m[:1],
+            assay_methods=ams[:1],
+            contexts=ctxs[:1],
+            override_heads=["ic50_fluor"],
+        )
+        mu_ov_s, lv_ov_s = model._predict_binding_or_stability(
+            eps[0],
+            z_bind_b[0],
+            z_bind_m[0],
+            assay_method=ams[0],
+            context=ctxs[0],
+            override_head="ic50_fluor",
+        )
+        assert torch.allclose(mu_ov_s, mu_ov_b[0], atol=1e-6)
+        assert torch.allclose(lv_ov_s, lv_ov_b[0], atol=1e-6)
+
+
+def test_centralized_biological_context_ms_assay_and_rank_gauss() -> None:
+    """Perturbation mapping, 10-axis MS assay extraction, cell types, and Rank-Gauss are unified."""
+    import numpy as np
+
+    from presto.data.biological_context import (
+        extract_ms_assay_from_row,
+        map_perturbation_to_context,
+    )
+    from presto.data.ms_intensity_pairs import compute_within_sample_rank_gauss
+    from presto.models.presto_v8 import _normalize_cell_type
+
+    # Perturbation mapping lives in biological_context (gene alias + overexpression + cytokine)
+    mapped_ko = map_perturbation_to_context("erap1;b2m", "knockout", "erap1_ko")
+    assert mapped_ko is not None
+    intervs, cyts, comps, ctrl_i, _, _ = mapped_ko
+    assert "knockout:ERAP1" in intervs and ctrl_i["knockout:ERAP1"] == "absent"
+    assert "knockout:B2M" in intervs and ctrl_i["knockout:B2M"] == "absent"
+    assert not cyts and not comps
+
+    mapped_oe = map_perturbation_to_context("erap2", "overexpression", "pf_erap2")
+    assert mapped_oe is not None
+    intervs_oe, _, comps_oe, _, _, ctrl_comp = mapped_oe
+    assert "transfection:ERAP2" in intervs_oe
+    assert comps_oe["ERAP2"].state == "intact"
+    assert ctrl_comp == {"ERAP2": "lost"}
+
+    mapped_cyt = map_perturbation_to_context("IFNG", "cytokine", "ifng_24h")
+    assert mapped_cyt is not None
+    _, cyts_c, comps_c, _, ctrl_c, _ = mapped_cyt
+    assert not comps_c and "IFNG" in cyts_c and ctrl_c["IFNG"] == "absent"
+
+    # 10-axis MS assay extractor supports flat Hitlist columns and nested dicts
+    ms_flat = extract_ms_assay_from_row(
+        {
+            "ms_acquisition_scheme": "dia",
+            "ms_analyzer_family": "orbitrap_high_res",
+            "ms_fragmentation_mode": "hcd",
+        }
+    )
+    assert ms_flat is not None
+    assert ms_flat["acquisition_scheme"] == "dia"
+    assert ms_flat["fragmentation_mode"] == "hcd"
+
+    # Model cell-type normalization delegates cleanly to biological_context
+    assert _normalize_cell_type("EBV-LCL") == "ebv_lcl"
+    assert _normalize_cell_type("SK-MEL-5") == "melanoma"
+    assert _normalize_cell_type("macrophage") == "macrophage_monocyte"
+
+    # Unified Rank-Gauss handles signed (allow_nonpositive=True) vs positive-only values
+    sids = np.array([1, 1, 1, 1, 1], dtype=np.int64)
+    signed = np.array([-2.5, -0.1, 0.0, 1.5, 3.2], dtype=np.float64)
+    rg_signed = compute_within_sample_rank_gauss(
+        sids, signed, min_group_size=4, allow_nonpositive=True
+    )
+    assert np.all(np.isfinite(rg_signed))
+    assert list(np.argsort(rg_signed)) == [0, 1, 2, 3, 4]
+    rg_pos = compute_within_sample_rank_gauss(
+        sids, signed, min_group_size=2, allow_nonpositive=False
+    )
+    assert np.isnan(rg_pos[0]) and np.isnan(rg_pos[2]) and np.isfinite(rg_pos[4])

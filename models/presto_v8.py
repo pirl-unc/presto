@@ -3003,7 +3003,13 @@ def _normalize_cell_type(ct: str | None) -> str | None:
     norm = str(ct).strip().lower()
     if norm in _CELL_TO_IDX:
         return norm
-    return _CELL_TYPE_NORM_ALIASES.get(norm)
+    hit = _CELL_TYPE_NORM_ALIASES.get(norm)
+    if hit:
+        return hit
+    from ..data.biological_context import canonicalize_cell_type
+
+    mapped = canonicalize_cell_type(cell_type=ct)
+    return mapped if (mapped in _CELL_TO_IDX) else None
 
 
 def _extract_precursor_charge(row: Observation) -> int | None:
@@ -8212,168 +8218,35 @@ class PrestoV8(nn.Module):
         boltzmann_fe: torch.Tensor | None = None,
         kd_canon_mu: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Predict calibrated ``(mu, log_var)`` for any equilibrium binding or stability assay.
+        """Single-endpoint wrapper delegating strictly to ``_predict_binding_or_stability_batch``.
 
-        When ``distinct_binding_assay_heads=True``:
-          - Equilibrium binding routes through shared ``canonical_kd`` (anchored by purified
-            radioactive IC50 / kd_via_ic50) plus a zero-init, ``(z_bind, z_mhc)``-conditioned
-            bounded residual per physical assay head (``ic50_fluor_purified``, ``ic50_cellular``,
-            ``kd_direct_purified``, ``ec50_cellular``) so MHC-I FITC (+1.5 log10) vs MHC-II
-            DELFIA (~0.0 log10) separate naturally from sequence with zero class labels.
-          - Kinetic half-life routes through distinct ``half_life_radio`` / ``half_life_fluor``
-            head embeddings/biases reading off the same shared ``z_bind``.
+        Accepts either 1D ``(d,)`` or batched 2D ``(B, d)`` latent tensors so ``predict_panel``
+        and ``forward_batch`` share one exact Cheng-Prusoff / thermodynamic-anchor implementation.
         """
-        dev, dt = z_b.device, z_b.dtype
-        mod_b = float(self.config.binding_mod_bound)
-        e_cont = self.output_types.embed_continuous(context, device=dev, dtype=dt)
-        if self.config.distinct_binding_assay_heads and ep in DEFAULT_BINDING_ENDPOINTS:
-            head = override_head or resolve_binding_output_head(ep, assay_method)
-            if head == "qualitative_binding":
-                e_t = self.output_types.embed_canonical("qualitative_binding", device=dev, dtype=dt)
-                e_am = self.output_types.embed_assay_method(assay_method, device=dev, dtype=dt)
-                return self.readout(z_b, e_t, e_am + e_cont, mod_bound=mod_b)
-            e_t = self.output_types.embed_canonical("dissociation_constant", device=dev, dtype=dt)
-            b_t = self.output_types.prior_bias("dissociation_constant", device=dev, dtype=dt)
-            mu_v, lv_v = self.readout(z_b, e_t, e_cont, mod_bound=0.5, prior_bias=b_t)
-            mu_v = self._apply_boltzmann_kd(mu_v, b_t, boltzmann_fe)
-            if self.aff_assay_offset is not None and head in self.aff_assay_offset:
-                off_m = self.aff_assay_offset[head](z_m)
-                bound_c = float(AFFINITY_ASSAY_OFFSET_BOUNDS[head])
-                if (
-                    self.config.topology_gated_aff_offset
-                    and self.aff_assay_offset_open is not None
-                    and head in self.aff_assay_offset_open
-                    and open_prob is not None
-                ):
-                    off_o = self.aff_assay_offset_open[head](z_m)
-                    bound_o = (
-                        float(self.config.aff_fluor_open_bound)
-                        if head == "ic50_fluor_purified"
-                        else bound_c
-                    )
-                    op = open_prob.to(device=dev, dtype=dt)
-                    mu_shift = (1.0 - op) * (bound_c * torch.tanh(off_m[..., 0])) + op * (
-                        bound_o * torch.tanh(off_o[..., 0])
-                    )
-                    lv_off = (1.0 - op) * off_m[..., 1] + op * off_o[..., 1]
-                    pep_b = (1.0 - op) * 0.5 + op * (0.25 if head == "ic50_fluor_purified" else 0.5)
-                else:
-                    mu_shift = bound_c * torch.tanh(off_m[..., 0])
-                    lv_off = off_m[..., 1]
-                    pep_b = 0.5
-                if self.aff_assay_pep_offset is not None and head in self.aff_assay_pep_offset:
-                    off_p = self.aff_assay_pep_offset[head](z_b).squeeze(-1)
-                    mu_shift = mu_shift + pep_b * torch.tanh(off_p)
-                mu_v = mu_v + mu_shift
-                lv_v = 2.0 * torch.tanh((lv_v + lv_off) / 2.0)
-            return mu_v, lv_v
+        squeeze_1d = z_b.ndim == 1
+        zb_2d = z_b.unsqueeze(0) if squeeze_1d else z_b
+        zm_2d = z_m.unsqueeze(0) if z_m.ndim == 1 else z_m
+        bsz = int(zb_2d.size(0))
 
-        if self.config.distinct_binding_assay_heads and ep == "half_life":
-            s_head = override_head or resolve_stability_output_head(ep, assay_method)
-            e_t = self.output_types.embed_canonical("half_life", device=dev, dtype=dt)
-            b_t = self.output_types.prior_bias("half_life", device=dev, dtype=dt)
-            if (
-                self.stab_head_emb is not None
-                and self.stab_head_bias is not None
-                and s_head in self.stab_head_emb
-            ):
-                e_t = e_t + self.stab_head_emb[s_head].to(device=dev, dtype=dt)
-                b_t = b_t + self.stab_head_bias[s_head].to(device=dev, dtype=dt)
-                if (
-                    self.config.topology_gated_stab_offset
-                    and self.stab_head_emb_open is not None
-                    and self.stab_head_bias_open is not None
-                    and s_head in self.stab_head_emb_open
-                    and open_prob is not None
-                ):
-                    op_s = open_prob.to(device=dev, dtype=dt)
-                    e_t = e_t + op_s * self.stab_head_emb_open[s_head].to(device=dev, dtype=dt)
-                    b_t = b_t + op_s * self.stab_head_bias_open[s_head].to(device=dev, dtype=dt)
-            h_mu, h_lv = self.readout(z_b, e_t, e_cont, mod_bound=0.5, prior_bias=b_t)
-            h_mu = self._apply_thermodynamic_half_life(
-                h_mu,
-                z_b,
-                b_t,
-                boltzmann_fe=boltzmann_fe,
-                kd_canon_mu=kd_canon_mu,
-                open_prob=open_prob,
-            )
-            return h_mu, h_lv
+        def _as_1d(t: torch.Tensor | None) -> torch.Tensor | None:
+            if t is None:
+                return None
+            return t.unsqueeze(0) if t.ndim == 0 else t
 
-        if self.config.distinct_binding_assay_heads and ep == "tm":
-            # Anchor sparse Tm (0 direct rows in v12) to calibrated Td50 (°C) + bounded residual
-            td_mu, td_lv = self._predict_binding_or_stability(
-                "td50", z_b, z_m, assay_method=assay_method, context=context
-            )
-            e_tm = self.output_types.embed_canonical("tm", device=dev, dtype=dt)
-            tm_delta, tm_lv = self.readout(z_b, e_tm, e_cont, mod_bound=0.5)
-            return td_mu + 10.0 * torch.tanh(tm_delta / 10.0), 0.5 * (td_lv + tm_lv)
-
-        if self.config.distinct_binding_assay_heads and ep == "koff":
-            # Anchor sparse koff (45 rows) to ln(2)/(60 * half_life) + bounded residual
-            hl_mu, hl_lv = self._predict_binding_or_stability(
-                "half_life",
-                z_b,
-                z_m,
-                assay_method=assay_method,
-                context=context,
-                open_prob=open_prob,
-                boltzmann_fe=boltzmann_fe,
-                kd_canon_mu=kd_canon_mu,
-            )
-            e_ko = self.output_types.embed_canonical("koff", device=dev, dtype=dt)
-            ko_delta, ko_lv = self.readout(z_b, e_ko, e_cont, mod_bound=0.5)
-            return (_LN2_OVER_60_LOG10 - hl_mu) + 1.5 * torch.tanh(ko_delta / 1.5), 0.5 * (
-                hl_lv + ko_lv
-            )
-
-        if self.config.distinct_binding_assay_heads and ep == "kon":
-            # Anchor sparse kon (34 rows) to thermodynamic koff / Kd (1/(M*s) = s^-1 / (nM * 1e-9))
-            ko_mu, ko_lv = self._predict_binding_or_stability(
-                "koff",
-                z_b,
-                z_m,
-                assay_method=assay_method,
-                context=context,
-                open_prob=open_prob,
-                boltzmann_fe=boltzmann_fe,
-                kd_canon_mu=kd_canon_mu,
-            )
-            kd_mu, kd_lv = self._predict_binding_or_stability(
-                "kd",
-                z_b,
-                z_m,
-                assay_method=assay_method,
-                context=context,
-                open_prob=open_prob,
-                boltzmann_fe=boltzmann_fe,
-            )
-            e_kn = self.output_types.embed_canonical("kon", device=dev, dtype=dt)
-            kn_delta, kn_lv = self.readout(z_b, e_kn, e_cont, mod_bound=0.5)
-            return (ko_mu - kd_mu + 9.0) + 1.5 * torch.tanh(kn_delta / 1.5), (
-                (ko_lv + kd_lv + kn_lv) / 3.0
-            )
-
-        e_t = self.output_types.embed_canonical(ep, device=dev, dtype=dt)
-        b_t = self.output_types.prior_bias(ep, device=dev, dtype=dt)
-        e_mod = (
-            self.output_types.embed_endpoint_delta(ep, device=dev, dtype=dt)
-            + self.output_types.embed_assay_method(assay_method, device=dev, dtype=dt)
-            + e_cont
+        mu_b, lv_b = self._predict_binding_or_stability_batch(
+            [ep] * bsz,
+            zb_2d,
+            zm_2d,
+            assay_methods=[assay_method] * bsz,
+            contexts=[context] * bsz,
+            override_heads=([override_head] * bsz if override_head is not None else None),
+            open_prob=_as_1d(open_prob),
+            boltzmann_fe=_as_1d(boltzmann_fe),
+            kd_canon_mu=_as_1d(kd_canon_mu),
         )
-        mu_v, lv_v = self.readout(z_b, e_t, e_mod, mod_bound=mod_b, prior_bias=b_t)
-        if ep == "half_life" and self.config.thermodynamic_half_life_anchor:
-            mu_v = self._apply_thermodynamic_half_life(
-                mu_v,
-                z_b,
-                b_t,
-                boltzmann_fe=boltzmann_fe,
-                kd_canon_mu=kd_canon_mu,
-                open_prob=open_prob,
-            )
-        if ep in ("tm", "td50"):
-            mu_v = mu_v * 25.0 + 50.0
-        return mu_v, lv_v
+        if squeeze_1d:
+            return mu_b.squeeze(0), lv_b.squeeze(0)
+        return mu_b, lv_b
 
     def _predict_binding_or_stability_batch(
         self,
@@ -8383,11 +8256,12 @@ class PrestoV8(nn.Module):
         *,
         assay_methods: Sequence[Any],
         contexts: Sequence[Any],
+        override_heads: Sequence[str | None] | None = None,
         open_prob: torch.Tensor | None = None,
         boltzmann_fe: torch.Tensor | None = None,
         kd_canon_mu: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Vectorized batch equivalent of ``_predict_binding_or_stability`` (exact parity)."""
+        """Single source of truth for equilibrium binding & kinetic/thermal stability readouts."""
         k_n = len(endpoints)
         dev, dt = z_b.device, z_b.dtype
         if k_n == 0:
@@ -8447,21 +8321,30 @@ class PrestoV8(nn.Module):
         g_aff_by_head: dict[str, list[int]] = {}
         g_hl: list[tuple[int, str]] = []
         g_td50: list[int] = []
-        g_derived: list[int] = []  # rare tm/koff/kon (~0-4 rows per batch)
+        g_tm: list[int] = []
+        g_koff: list[int] = []
+        g_kon: list[int] = []
 
         for i, ep in enumerate(endpoints):
+            ov_h = override_heads[i] if override_heads is not None else None
             if ep in DEFAULT_BINDING_ENDPOINTS:
-                hd = resolve_binding_output_head(ep, assay_methods[i])
+                hd = ov_h or resolve_binding_output_head(ep, assay_methods[i])
                 if hd == "qualitative_binding":
                     g_qual.append(i)
                 else:
                     g_aff_by_head.setdefault(hd, []).append(i)
             elif ep == "half_life":
-                g_hl.append((i, resolve_stability_output_head(ep, assay_methods[i])))
+                g_hl.append((i, ov_h or resolve_stability_output_head(ep, assay_methods[i])))
             elif ep == "td50":
                 g_td50.append(i)
+            elif ep == "tm":
+                g_tm.append(i)
+            elif ep == "koff":
+                g_koff.append(i)
+            elif ep == "kon":
+                g_kon.append(i)
             else:
-                g_derived.append(i)
+                raise ValueError(f"Unsupported binding/stability endpoint: {ep!r}")
 
         if g_qual:
             ii = torch.tensor(g_qual, dtype=torch.long, device=dev)
@@ -8650,25 +8533,83 @@ class PrestoV8(nn.Module):
             mu_parts.append(td_mu * 25.0 + 50.0)
             lv_parts.append(td_lv)
 
-        if g_derived:
-            d_mu_l: list[torch.Tensor] = []
-            d_lv_l: list[torch.Tensor] = []
-            for i in g_derived:
-                mv, lv_s = self._predict_binding_or_stability(
-                    endpoints[i],
-                    z_b[i],
-                    z_m[i],
-                    assay_method=assay_methods[i],
-                    context=contexts[i],
-                    open_prob=open_prob[i] if open_prob is not None else None,
-                    boltzmann_fe=boltzmann_fe[i] if boltzmann_fe is not None else None,
-                    kd_canon_mu=kd_canon_mu[i] if kd_canon_mu is not None else None,
-                )
-                d_mu_l.append(mv)
-                d_lv_l.append(lv_s)
-            idx_parts.append(g_derived)
-            mu_parts.append(torch.stack(d_mu_l, dim=0))
-            lv_parts.append(torch.stack(d_lv_l, dim=0))
+        if g_tm:
+            ii = torch.tensor(g_tm, dtype=torch.long, device=dev)
+            td_mu, td_lv = self._predict_binding_or_stability_batch(
+                ["td50"] * len(g_tm),
+                z_b.index_select(0, ii),
+                z_m.index_select(0, ii),
+                assay_methods=[assay_methods[i] for i in g_tm],
+                contexts=[contexts[i] for i in g_tm],
+            )
+            e_tm = (
+                self.output_types.embed_canonical("tm", device=dev, dtype=dt)
+                .unsqueeze(0)
+                .expand(len(g_tm), -1)
+            )
+            tm_delta, tm_lv = self.readout(
+                z_b.index_select(0, ii), e_tm, e_cont.index_select(0, ii), mod_bound=0.5
+            )
+            idx_parts.append(g_tm)
+            mu_parts.append(td_mu + 10.0 * torch.tanh(tm_delta / 10.0))
+            lv_parts.append(0.5 * (td_lv + tm_lv))
+
+        if g_koff:
+            ii = torch.tensor(g_koff, dtype=torch.long, device=dev)
+            hl_mu, hl_lv = self._predict_binding_or_stability_batch(
+                ["half_life"] * len(g_koff),
+                z_b.index_select(0, ii),
+                z_m.index_select(0, ii),
+                assay_methods=[assay_methods[i] for i in g_koff],
+                contexts=[contexts[i] for i in g_koff],
+                open_prob=open_prob.index_select(0, ii) if open_prob is not None else None,
+                boltzmann_fe=boltzmann_fe.index_select(0, ii) if boltzmann_fe is not None else None,
+                kd_canon_mu=kd_canon_mu.index_select(0, ii) if kd_canon_mu is not None else None,
+            )
+            e_ko = (
+                self.output_types.embed_canonical("koff", device=dev, dtype=dt)
+                .unsqueeze(0)
+                .expand(len(g_koff), -1)
+            )
+            ko_delta, ko_lv = self.readout(
+                z_b.index_select(0, ii), e_ko, e_cont.index_select(0, ii), mod_bound=0.5
+            )
+            idx_parts.append(g_koff)
+            mu_parts.append((_LN2_OVER_60_LOG10 - hl_mu) + 1.5 * torch.tanh(ko_delta / 1.5))
+            lv_parts.append(0.5 * (hl_lv + ko_lv))
+
+        if g_kon:
+            ii = torch.tensor(g_kon, dtype=torch.long, device=dev)
+            ko_mu, ko_lv = self._predict_binding_or_stability_batch(
+                ["koff"] * len(g_kon),
+                z_b.index_select(0, ii),
+                z_m.index_select(0, ii),
+                assay_methods=[assay_methods[i] for i in g_kon],
+                contexts=[contexts[i] for i in g_kon],
+                open_prob=open_prob.index_select(0, ii) if open_prob is not None else None,
+                boltzmann_fe=boltzmann_fe.index_select(0, ii) if boltzmann_fe is not None else None,
+                kd_canon_mu=kd_canon_mu.index_select(0, ii) if kd_canon_mu is not None else None,
+            )
+            kd_mu, kd_lv = self._predict_binding_or_stability_batch(
+                ["kd"] * len(g_kon),
+                z_b.index_select(0, ii),
+                z_m.index_select(0, ii),
+                assay_methods=[assay_methods[i] for i in g_kon],
+                contexts=[contexts[i] for i in g_kon],
+                open_prob=open_prob.index_select(0, ii) if open_prob is not None else None,
+                boltzmann_fe=boltzmann_fe.index_select(0, ii) if boltzmann_fe is not None else None,
+            )
+            e_kn = (
+                self.output_types.embed_canonical("kon", device=dev, dtype=dt)
+                .unsqueeze(0)
+                .expand(len(g_kon), -1)
+            )
+            kn_delta, kn_lv = self.readout(
+                z_b.index_select(0, ii), e_kn, e_cont.index_select(0, ii), mod_bound=0.5
+            )
+            idx_parts.append(g_kon)
+            mu_parts.append((ko_mu - kd_mu + 9.0) + 1.5 * torch.tanh(kn_delta / 1.5))
+            lv_parts.append((ko_lv + kd_lv + kn_lv) / 3.0)
 
         flat_i = [i for grp in idx_parts for i in grp]
         all_m = torch.cat(mu_parts, dim=0).to(dtype=dt)
