@@ -3206,6 +3206,7 @@ class PrestoV8Config:
     openness_gated_pres_ctx: bool = False
     use_mechanistic_erap_module: bool = False
     erap_max_precursor_ext: int = 8
+    wide_flank_conv: bool = False
     enable_teacher_heads: bool = False
     teacher_names: tuple[str, ...] = (
         "netmhcpan_4_2",
@@ -4833,6 +4834,41 @@ class PhysiologicalContextEncoder(nn.Module):
         return h_ctx + torch.asinh(self.ctx_refine(h_ctx))
 
 
+class _WideFlankConv(nn.Module):
+    """Multi-scale dilated flank conv preserving sharp ±3 aa cleavage while reaching ±13 aa.
+
+    Default ``flank_conv`` (``k=5`` + ``k=3``) has a ``±3 aa`` receptive field at ``conv[:, w]``
+    and ``conv[:, c_pos]``, discarding ``N-4..N-12`` and ``C+4..C+12`` even though
+    ``flank_window = 12`` tokenizes them. This residual dilated block reaches the full ``±12 aa``
+    N- and C-terminal flanks (for ERAP precursor and Pepsickle/proteasome C-term context) and
+    internal cleavage motifs (NRDC/THOP1) while preserving sharp local P1/P1' resolution.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.local_conv = nn.Sequential(
+            nn.Conv1d(32, 64, kernel_size=5, padding=2),
+            nn.GELU(),
+            nn.Conv1d(64, 64, kernel_size=3, padding=1),
+            nn.GELU(),
+        )
+        self.dilated_block = nn.Sequential(
+            nn.Conv1d(64, 64, kernel_size=5, dilation=2, padding=4),
+            nn.GELU(),
+            nn.Conv1d(64, 64, kernel_size=5, dilation=3, padding=6),
+            nn.GELU(),
+        )
+        self.fuse = nn.Sequential(
+            nn.Conv1d(128, 64, kernel_size=1),
+            nn.GELU(),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h_loc = self.local_conv(x)
+        h_wide = self.dilated_block(h_loc)
+        return h_loc + 0.5 * self.fuse(torch.cat([h_loc, h_wide], dim=1))
+
+
 class ProteinPoolCNN(nn.Module):
     """Lightweight O(L) multi-scale 1D-CNN protein summary encoder (~135k params at d=256).
 
@@ -5315,12 +5351,15 @@ class PrestoV8(nn.Module):
 
         # Stage 2: Processing Node (multi-junction flank Conv -> z_proc) + Context Encoder
         self.flank_aa_emb = nn.Embedding(21, 32, padding_idx=20)
-        self.flank_conv = nn.Sequential(
-            nn.Conv1d(32, 64, kernel_size=5, padding=2),
-            nn.GELU(),
-            nn.Conv1d(64, 64, kernel_size=3, padding=1),
-            nn.GELU(),
-        )
+        if bool(self.config.wide_flank_conv):
+            self.flank_conv: nn.Module = _WideFlankConv()
+        else:
+            self.flank_conv = nn.Sequential(
+                nn.Conv1d(32, 64, kernel_size=5, padding=2),
+                nn.GELU(),
+                nn.Conv1d(64, 64, kernel_size=3, padding=1),
+                nn.GELU(),
+            )
         self.proc_proj = nn.Sequential(
             nn.LayerNorm(64 * 4 + 2),
             nn.Linear(64 * 4 + 2, d),

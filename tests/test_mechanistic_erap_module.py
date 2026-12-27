@@ -576,3 +576,77 @@ def test_evaluate_v8_apc_contrast_suite_p2_pro_vs_ala_split() -> None:
     assert float(res["p2_pro_vs_ala_auroc"]) > 0.8
     ds_res = res["by_dataset"]["chen_2020_b51_erap1_kd"]
     assert ds_res["p2_pro_vs_ala_auroc"] == res["p2_pro_vs_ala_auroc"]
+
+
+def test_wide_flank_conv_reaches_distal_12aa_flanks_and_backprops() -> None:
+    """wide_flank_conv=True sees N-10 / C+10 flank mutations invisible to default ±3 aa conv."""
+    torch.manual_seed(17)
+    cfg_narrow = PrestoV8Config(
+        d_model=32,
+        n_layers=1,
+        n_heads=4,
+        d_ff=64,
+        q0_arch="sliding_softpocket_fixed",
+        groove_grid_mode="resample",
+        wide_flank_conv=False,
+    )
+    cfg_wide = PrestoV8Config(
+        d_model=32,
+        n_layers=1,
+        n_heads=4,
+        d_ff=64,
+        q0_arch="sliding_softpocket_fixed",
+        groove_grid_mode="resample",
+        wide_flank_conv=True,
+    )
+    m_narrow = PrestoV8(cfg_narrow).eval()
+    m_wide = PrestoV8(cfg_wide).eval()
+
+    # Mutate ONLY distal flank positions (N-10 and C+10), keeping ±7 aa around junctions identical!
+    r_a = Observation(
+        observation_id="wf_a",
+        source="test",
+        endpoint="elution_observation",
+        peptide="SIINFEKL",
+        mhc=(_MHC_C1,),
+        context=Context(
+            source_n="WWWWWAAAAAAA",  # N-12..N-8 = W, N-7..N-1 = A
+            source_c="AAAAAAAWWWWW",  # C+1..C+7 = A, C+8..C+12 = W
+            delivery="endogenous",
+        ),
+        value=1.0,
+        unit="binary",
+        qualifier="=",
+    )
+    r_b = Observation(
+        observation_id="wf_b",
+        source="test",
+        endpoint="elution_observation",
+        peptide="SIINFEKL",
+        mhc=(_MHC_C1,),
+        context=Context(
+            source_n="DDDDDAAAAAAA",  # N-12..N-8 mutated W -> D
+            source_c="AAAAAAADDDDD",  # C+8..C+12 mutated W -> D
+            delivery="endogenous",
+        ),
+        value=1.0,
+        unit="binary",
+        qualifier="=",
+    )
+    with torch.no_grad():
+        out_n = m_narrow.forward_batch([r_a, r_b], compute_receptors=False)
+        out_w = m_wide.forward_batch([r_a, r_b], compute_receptors=False)
+        diff_n = float((out_n["q1_mu"][0] - out_n["q1_mu"][1]).abs().item())
+        diff_w = float((out_w["q1_mu"][0] - out_w["q1_mu"][1]).abs().item())
+        assert diff_n < 1e-6, f"Narrow ±3 aa conv should be blind at N-10/C+10, got {diff_n}"
+        assert diff_w > 1e-4, f"Wide ±13 aa conv must respond to N-10/C+10 flanks, got {diff_w}"
+
+    # Verify gradients reach dilated_block and fuse cleanly during training
+    m_wide.train()
+    opt = torch.optim.AdamW(m_wide.parameters(), lr=1e-3)
+    met = train_step_v8(m_wide, opt, [r_a, r_b])
+    assert torch.isfinite(torch.tensor(met["loss_total"]))
+    dil_block = getattr(m_wide.flank_conv, "dilated_block", None)
+    assert isinstance(dil_block, torch.nn.Module)
+    g_dil = sum(float(p.grad.norm().item()) for p in dil_block.parameters() if p.grad is not None)
+    assert g_dil > 0.0

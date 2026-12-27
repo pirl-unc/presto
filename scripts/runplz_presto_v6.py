@@ -2898,6 +2898,7 @@ def run_presto_v6(
     sinkhorn_iters: int = 5,
     openness_gated_pres_ctx: bool = False,
     use_mechanistic_erap_module: bool = False,
+    wide_flank_conv: bool = False,
     optimizer_type: str = "adamw",
     adam_beta2: float = 0.999,
     bilinear_lr_mult: float = -1.0,
@@ -3269,6 +3270,8 @@ def run_presto_v6(
         extra_id_cfg["open_pres_ctx"] = True
     if bool(use_mechanistic_erap_module):
         extra_id_cfg["mech_erap"] = True
+    if bool(wide_flank_conv):
+        extra_id_cfg["wide_flank"] = True
     if v8_q0_arch in ("pairformer_monotone_dp", "pairformer_sinkhorn"):
         extra_id_cfg["pf_dp"] = int(pairformer_d_pair)
         extra_id_cfg["pf_nl"] = int(pairformer_n_layers)
@@ -3402,9 +3405,9 @@ def run_presto_v6(
                 hl_export_spec = eff_corpus_vol_dir
                 break
     use_hitlist_4table = bool(hl_export_spec)
-    eff_supp_dir = str(supplement_corpus_dir or "").strip().rstrip("/") or (
-        eff_corpus_vol_dir if (use_hitlist_4table and eff_corpus_vol_dir != hl_export_spec) else ""
-    )
+    # Never silently overlay legacy v14b corpus shards onto a standalone Hitlist v2/4-table export;
+    # supplements must be explicitly requested via --supplement-corpus-dir.
+    eff_supp_dir = str(supplement_corpus_dir or "").strip().rstrip("/")
     hl_staged_dir: Path | None = None
     paths: dict[str, Path] = {}
     hl_train: Any | None = None
@@ -5377,6 +5380,7 @@ def run_presto_v6(
             sinkhorn_iters=int(sinkhorn_iters),
             openness_gated_pres_ctx=bool(openness_gated_pres_ctx),
             use_mechanistic_erap_module=bool(use_mechanistic_erap_module),
+            wide_flank_conv=bool(wide_flank_conv),
             enable_identity_heads=not bool(use_streamlined_groove_surface),
             enable_teacher_heads=bool(enable_teacher_heads or float(teacher_distill_weight) > 0.0),
             teacher_names=eff_teacher_names
@@ -7088,6 +7092,7 @@ def main(
     sinkhorn_iters: int = 5,
     openness_gated_pres_ctx: bool = False,
     use_mechanistic_erap_module: bool = False,
+    wide_flank_conv: bool = False,
     optimizer_type: str = "adamw",
     adam_beta2: float = 0.999,
     bilinear_lr_mult: float = -1.0,
@@ -7273,6 +7278,7 @@ def main(
         sinkhorn_iters=sinkhorn_iters,
         openness_gated_pres_ctx=openness_gated_pres_ctx,
         use_mechanistic_erap_module=use_mechanistic_erap_module,
+        wide_flank_conv=wide_flank_conv,
         optimizer_type=optimizer_type,
         adam_beta2=adam_beta2,
         bilinear_lr_mult=bilinear_lr_mult if bilinear_lr_mult > 0.0 else None,
