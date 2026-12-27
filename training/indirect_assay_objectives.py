@@ -27,8 +27,12 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+import math
+from pathlib import Path
+import random
 from typing import Any
 
+import numpy as np
 import torch
 
 from ..data.indirect_assay_pairs import (
@@ -43,6 +47,9 @@ from ..data.indirect_assay_pairs import (
 from ..data.modular import Context, Observation
 from ..data.modular_quantitative import QuantitativeDomain
 from .indirect_ms_intensity import (
+    _ndcg_at_k,
+    _pearson_r,
+    _spearman_rho,
     closed_form_sample_offset_tobit_loss,
     deadbanded_pairwise_rank_loss,
     double_difference_loss,
@@ -255,14 +262,11 @@ def compute_v8_indirect_assay_loss(
 
     obs = [_assay_item_to_observation(it, f"ia:{i}") for i, it in enumerate(all_items)]
     out = model.forward_batch(obs)
-    # Processing rows read q1_mu; yeast & NK rows read Group-5 row_obs_mu!
-    q1_mu = out["q1_mu"].float()
-    row_obs_mu = out["row_obs_mu"].float()
-    is_proc_mask = torch.tensor(
-        [it.family == "processing" for it in all_items], device=dev, dtype=torch.bool
-    )
-    # Pure biological score per item (q1_mu for processing, binding/NK readout for yeast/NK)
-    bio_preds = torch.where(is_proc_mask, q1_mu, row_obs_mu)
+    # Use out["primary_mu"] for every endpoint:
+    #   - processing (Group 1 g_q1) -> q1_mu
+    #   - yeast display (Group 5 g_pmhc_q) -> pq_mu (pure Stage-1 z_bind, 0 grad to ms/proc!)
+    #   - NK receptors (Group 5 g_nk) -> nk_mu (Stage-5 recog_interact + q5_rim_encoder!)
+    bio_preds = out["primary_mu"].float()
 
     # For within-sample processing intensities (different peptides in same digest tube),
     # add MHC-free MS flyability g_theta so log10(peak_area) ~= q1_cleavage + g_theta + b_s!
@@ -451,7 +455,344 @@ def compute_v8_indirect_assay_loss(
     return total, {k: float(v.item()) for k, v in raw_metrics.items()}
 
 
+@dataclass(frozen=True)
+class IndirectAssayValBundle:
+    """Strictly held-out peptide-disjoint validation bundle for #278 assays."""
+
+    processing_items: tuple[IndirectAssayItem, ...] = ()
+    processing_same_substrate_pairs: tuple[IndirectAssayPair, ...] = ()
+    processing_double_diff_quads: tuple[IndirectAssayDoubleDiffQuad, ...] = ()
+
+    yeast_items: tuple[IndirectAssayItem, ...] = ()
+    yeast_double_diff_quads: tuple[IndirectAssayDoubleDiffQuad, ...] = ()
+
+    nk_items: tuple[IndirectAssayItem, ...] = ()
+    nk_double_diff_quads: tuple[IndirectAssayDoubleDiffQuad, ...] = ()
+
+    @property
+    def is_empty(self) -> bool:
+        return not (
+            self.processing_items
+            or self.processing_same_substrate_pairs
+            or self.processing_double_diff_quads
+            or self.yeast_items
+            or self.yeast_double_diff_quads
+            or self.nk_items
+            or self.nk_double_diff_quads
+        )
+
+    def summary(self) -> dict[str, int]:
+        return {
+            "processing_items": len(self.processing_items),
+            "processing_same_sub_pairs": len(self.processing_same_substrate_pairs),
+            "processing_dd_quads": len(self.processing_double_diff_quads),
+            "yeast_items": len(self.yeast_items),
+            "yeast_dd_quads": len(self.yeast_double_diff_quads),
+            "nk_items": len(self.nk_items),
+            "nk_dd_quads": len(self.nk_double_diff_quads),
+        }
+
+
+def build_indirect_assay_val_bundle(
+    release_dir: str | Path,
+    *,
+    policy: Any | None = None,
+    max_samples_per_family: int = 24,
+    max_rows_per_sample: int = 256,
+    max_same_substrate_pairs: int = 512,
+    max_dd_quads_per_family: int = 256,
+    seed: int = 42,
+) -> IndirectAssayValBundle:
+    """Build deterministic peptide-disjoint held-out validation sets for #278."""
+    from ..data.hitlist_v2_loader import HitlistV2LoadPolicy, is_hitlist_v2_release_dir
+    from ..data.indirect_assay_pairs import IndirectAssaySampler
+
+    d = Path(release_dir)
+    if not is_hitlist_v2_release_dir(d):
+        return IndirectAssayValBundle()
+    pol = (
+        policy
+        if policy is not None
+        else HitlistV2LoadPolicy(
+            splits=("validation",),
+            allow_test_split=False,
+            exclude_mhc_species=(),
+            il_holdout_modalities=(
+                "antigen_processing",
+                "yeast_display_binding",
+                "nk_receptor_binding",
+            ),
+            il_holdout_val_mod=10,
+        )
+    )
+    sampler = IndirectAssaySampler.from_hitlist_v2_release(d, policy=pol)
+    rng = random.Random(int(seed))
+
+    def _collect_items(router: Any) -> tuple[IndirectAssayItem, ...]:
+        sids = sorted(sid for sid, idxs in router.sample_rows.items() if len(idxs) >= 5)
+        if len(sids) > int(max_samples_per_family):
+            sids = sorted(rng.sample(sids, int(max_samples_per_family)))
+        out: list[IndirectAssayItem] = []
+        for sid in sids:
+            idxs = list(router.sample_rows[sid])
+            if len(idxs) > int(max_rows_per_sample):
+                idxs = sorted(rng.sample(idxs, int(max_rows_per_sample)))
+            for r_i in idxs:
+                out.append(router.index.materialize(r_i))
+        return tuple(out)
+
+    proc_items = _collect_items(sampler.processing)
+    proc_sub_pairs = tuple(
+        sampler.processing.sample_same_substrate_pairs(rng, int(max_same_substrate_pairs))
+    )
+    proc_dd = tuple(sampler.processing.sample_double_diff_quads(rng, int(max_dd_quads_per_family)))
+
+    yeast_items = _collect_items(sampler.yeast)
+    yeast_dd = tuple(sampler.yeast.sample_double_diff_quads(rng, int(max_dd_quads_per_family)))
+
+    nk_items = _collect_items(sampler.nk)
+    nk_dd = tuple(sampler.nk.sample_double_diff_quads(rng, int(max_dd_quads_per_family)))
+
+    return IndirectAssayValBundle(
+        processing_items=proc_items,
+        processing_same_substrate_pairs=proc_sub_pairs,
+        processing_double_diff_quads=proc_dd,
+        yeast_items=yeast_items,
+        yeast_double_diff_quads=yeast_dd,
+        nk_items=nk_items,
+        nk_double_diff_quads=nk_dd,
+    )
+
+
+def _eval_within_sample_metrics(
+    records: Sequence[tuple[int | str, float, float]],
+    *,
+    ndcg_k: int = 20,
+    min_sample_size: int = 5,
+) -> dict[str, Any]:
+    by_s: dict[int | str, tuple[list[float], list[float]]] = {}
+    for sid, yt, yp in records:
+        if math.isfinite(float(yt)) and math.isfinite(float(yp)):
+            yl, pl = by_s.setdefault(sid, ([], []))
+            yl.append(float(yt))
+            pl.append(float(yp))
+    rhos: list[float] = []
+    ndcgs: list[float] = []
+    for yl, pl in by_s.values():
+        if len(yl) < int(min_sample_size):
+            continue
+        ya = np.asarray(yl, dtype=np.float64)
+        pa = np.asarray(pl, dtype=np.float64)
+        r = _spearman_rho(ya, pa)
+        nd = _ndcg_at_k(ya, pa, k=ndcg_k)
+        if math.isfinite(r):
+            rhos.append(r)
+        if math.isfinite(nd):
+            ndcgs.append(nd)
+    return {
+        "n_samples": len(rhos),
+        "median_spearman": float(np.median(rhos)) if rhos else float("nan"),
+        "mean_spearman": float(np.mean(rhos)) if rhos else float("nan"),
+        f"median_ndcg@{ndcg_k}": float(np.median(ndcgs)) if ndcgs else float("nan"),
+    }
+
+
+def _eval_delta_metrics(
+    deltas: Sequence[tuple[float, float, str]],
+) -> dict[str, Any]:
+    yt_l: list[float] = []
+    yp_l: list[float] = []
+    sign_hits = 0
+    sign_total = 0
+    for yt, yp, unit in deltas:
+        if not (math.isfinite(float(yt)) and math.isfinite(float(yp))):
+            continue
+        yt_f = float(yt)
+        yp_f = float(yp)
+        yt_l.append(yt_f)
+        yp_l.append(yp_f)
+        db = default_deadband_for_unit(unit)
+        if abs(yt_f) >= db:
+            sign_total += 1
+            if (yt_f > 0.0 and yp_f > 0.0) or (yt_f < 0.0 and yp_f < 0.0):
+                sign_hits += 1
+    ya = np.asarray(yt_l, dtype=np.float64)
+    pa = np.asarray(yp_l, dtype=np.float64)
+    return {
+        "n": int(len(ya)),
+        "spearman": _spearman_rho(ya, pa),
+        "pearson": _pearson_r(ya, pa),
+        "n_deadbanded": int(sign_total),
+        "sign_accuracy": (float(sign_hits) / float(sign_total)) if sign_total > 0 else float("nan"),
+    }
+
+
+def evaluate_indirect_assay_suite(
+    *,
+    processing_within_sample: Sequence[tuple[int | str, float, float]] = (),
+    processing_same_substrate: Sequence[tuple[float, float, str]] = (),
+    processing_double_diff: Sequence[tuple[float, float, str]] = (),
+    yeast_within_sample: Sequence[tuple[int | str, float, float, str]] = (),
+    yeast_double_diff: Sequence[tuple[float, float, str]] = (),
+    nk_within_sample: Sequence[tuple[int | str, float, float, str]] = (),
+    nk_double_diff: Sequence[tuple[float, float, str]] = (),
+    ndcg_k: int = 20,
+) -> dict[str, Any]:
+    """Compute held-out evaluation metrics across #278 processing, yeast display & NK."""
+    # Yeast breakdown by measurement scale (selection_round, read_count, log2_enrichment)
+    yeast_by_u: dict[str, list[tuple[int | str, float, float]]] = {}
+    for sid, yt, yp, u_s in yeast_within_sample:
+        yeast_by_u.setdefault(str(u_s or "unknown"), []).append((sid, yt, yp))
+    # NK breakdown by receptor family (nkg2a_cd94, nkg2c_cd94)
+    nk_by_rf: dict[str, list[tuple[int | str, float, float]]] = {}
+    for sid, yt, yp, rf in nk_within_sample:
+        nk_by_rf.setdefault(str(rf or "unknown"), []).append((sid, yt, yp))
+
+    return {
+        "processing": {
+            "within_sample": _eval_within_sample_metrics(processing_within_sample, ndcg_k=ndcg_k),
+            "same_substrate": _eval_delta_metrics(processing_same_substrate),
+            "double_diff": _eval_delta_metrics(processing_double_diff),
+        },
+        "yeast_display": {
+            "within_sample": _eval_within_sample_metrics(
+                [(s, y, p) for s, y, p, _ in yeast_within_sample], ndcg_k=ndcg_k
+            ),
+            "by_unit": {
+                u: _eval_within_sample_metrics(recs, ndcg_k=ndcg_k)
+                for u, recs in sorted(yeast_by_u.items())
+            },
+            "double_diff": _eval_delta_metrics(yeast_double_diff),
+        },
+        "nk_receptor": {
+            "within_sample": _eval_within_sample_metrics(
+                [(s, y, p) for s, y, p, _ in nk_within_sample], ndcg_k=ndcg_k
+            ),
+            "by_receptor": {
+                rf: _eval_within_sample_metrics(recs, ndcg_k=ndcg_k)
+                for rf, recs in sorted(nk_by_rf.items())
+            },
+            "double_diff": _eval_delta_metrics(nk_double_diff),
+        },
+    }
+
+
+def evaluate_v8_indirect_assay_suite(
+    model: Any,
+    val_bundle: IndirectAssayValBundle,
+    *,
+    chunk_size: int = 256,
+    ndcg_k: int = 20,
+    processing_include_flyability_in_within_sample: bool = True,
+) -> dict[str, Any]:
+    """Score ``PrestoV8`` on held-out #278 processing, yeast display, and NK validation sets."""
+    if val_bundle.is_empty:
+        return evaluate_indirect_assay_suite(ndcg_k=ndcg_k)
+
+    def _score_items(
+        items: Sequence[IndirectAssayItem], *, add_flyability: bool = False
+    ) -> list[float]:
+        if not items:
+            return []
+        obs = [_assay_item_to_observation(it, f"iav:{i}") for i, it in enumerate(items)]
+        preds: list[float] = []
+        for i0 in range(0, len(obs), int(chunk_size)):
+            ch_obs = obs[i0 : i0 + int(chunk_size)]
+            ch_items = items[i0 : i0 + int(chunk_size)]
+            fb = model.forward_batch(ch_obs)
+            p_t = fb["primary_mu"].detach().float()
+            if add_flyability:
+                p_t = p_t + _predict_processing_flyability(model, ch_items).detach().float()
+            preds.extend(p_t.cpu().tolist())
+        return preds
+
+    def _score_quad_list(
+        quads: Sequence[IndirectAssayDoubleDiffQuad],
+    ) -> list[tuple[float, float, str]]:
+        if not quads:
+            return []
+        flat_items: list[IndirectAssayItem] = []
+        for q in quads:
+            flat_items.extend((q.item_i_a, q.item_i_b, q.item_j_a, q.item_j_b))
+        # Pure biological score (q1_mu / yeast / NK): MS flyability cancels identically on 2x2 DD!
+        p_all = _score_items(flat_items, add_flyability=False)
+        out: list[tuple[float, float, str]] = []
+        for idx, q in enumerate(quads):
+            pred_dd = (p_all[4 * idx] - p_all[4 * idx + 1]) - (
+                p_all[4 * idx + 2] - p_all[4 * idx + 3]
+            )
+            out.append((float(q.target_dd), float(pred_dd), q.unit))
+        return out
+
+    saved_modes = {m: m.training for m in model.modules()}
+    model.eval()
+    try:
+        with torch.inference_mode():
+            # 1. Processing
+            p_ws_preds = _score_items(
+                val_bundle.processing_items,
+                add_flyability=bool(processing_include_flyability_in_within_sample),
+            )
+            proc_ws = [
+                (it.sample_id, float(it.transformed_value), float(pv))
+                for it, pv in zip(val_bundle.processing_items, p_ws_preds, strict=True)
+            ]
+            proc_sub: list[tuple[float, float, str]] = []
+            if val_bundle.processing_same_substrate_pairs:
+                sub_items: list[IndirectAssayItem] = []
+                for pr in val_bundle.processing_same_substrate_pairs:
+                    sub_items.append(pr.item_i)
+                    sub_items.append(pr.item_j)
+                sub_preds = _score_items(
+                    sub_items,
+                    add_flyability=bool(processing_include_flyability_in_within_sample),
+                )
+                for idx, pr in enumerate(val_bundle.processing_same_substrate_pairs):
+                    proc_sub.append(
+                        (
+                            float(pr.delta),
+                            float(sub_preds[2 * idx] - sub_preds[2 * idx + 1]),
+                            pr.unit,
+                        )
+                    )
+            proc_dd = _score_quad_list(val_bundle.processing_double_diff_quads)
+
+            # 2. Yeast Display
+            y_preds = _score_items(val_bundle.yeast_items, add_flyability=False)
+            yeast_ws = [
+                (it.sample_id, float(it.transformed_value), float(pv), it.unit)
+                for it, pv in zip(val_bundle.yeast_items, y_preds, strict=True)
+            ]
+            yeast_dd = _score_quad_list(val_bundle.yeast_double_diff_quads)
+
+            # 3. NK Libraries
+            nk_preds = _score_items(val_bundle.nk_items, add_flyability=False)
+            nk_ws = [
+                (it.sample_id, float(it.transformed_value), float(pv), it.receptor_family)
+                for it, pv in zip(val_bundle.nk_items, nk_preds, strict=True)
+            ]
+            nk_dd = _score_quad_list(val_bundle.nk_double_diff_quads)
+    finally:
+        for mod, was_train in saved_modes.items():
+            mod.train(was_train)
+
+    return evaluate_indirect_assay_suite(
+        processing_within_sample=proc_ws,
+        processing_same_substrate=proc_sub,
+        processing_double_diff=proc_dd,
+        yeast_within_sample=yeast_ws,
+        yeast_double_diff=yeast_dd,
+        nk_within_sample=nk_ws,
+        nk_double_diff=nk_dd,
+        ndcg_k=ndcg_k,
+    )
+
+
 __all__ = [
     "IndirectAssayObjectivesConfig",
+    "IndirectAssayValBundle",
+    "build_indirect_assay_val_bundle",
     "compute_v8_indirect_assay_loss",
+    "evaluate_indirect_assay_suite",
+    "evaluate_v8_indirect_assay_suite",
 ]

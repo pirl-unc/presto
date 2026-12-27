@@ -1905,6 +1905,8 @@ def load_hitlist_unified_export(
     max_reference_year: int | None = None,
     include_unknown_reference_year: bool = False,
     compute_rank_gauss_scores: bool = False,
+    il_holdout_modalities: Iterable[str] = (),
+    il_holdout_val_mod: int = 10,
 ) -> HitlistUnifiedExport:
     """Read Hitlist's canonical 4-table lossless export OR Hitlist v2 ``open_release`` (#242).
 
@@ -1956,6 +1958,8 @@ def load_hitlist_unified_export(
                 "bulk_proteomics" not in {str(m).strip().lower() for m in skip_modalities}
             ),
             compute_rank_gauss_scores=bool(compute_rank_gauss_scores),
+            il_holdout_modalities=tuple(str(m) for m in il_holdout_modalities),
+            il_holdout_val_mod=int(il_holdout_val_mod),
         )
         return load_hitlist_v2_release(
             d,

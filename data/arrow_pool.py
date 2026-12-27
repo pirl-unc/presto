@@ -1017,6 +1017,7 @@ class _ColumnarArrowRowStore:
             "precursor_charge",
             "unseen_study_val",
             "cell_line_name",
+            "expression_profile_id",
             "perturbation_target",
             "perturbation_mode",
             "processing_stage",

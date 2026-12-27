@@ -25,6 +25,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 import math
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -319,13 +320,18 @@ def _ms_item_to_observation(item: WithinSampleMSItem, obs_id: str) -> Observatio
 
 
 def _predict_mhc_items_intensity(model: Any, items: Sequence[WithinSampleMSItem]) -> torch.Tensor:
-    """Predict full MHC-elution intensity ``alpha * f_theta + g_theta`` in ONE batched forward."""
+    """Predict full MHC-elution intensity ``alpha * f_theta + g_theta`` in ONE batched forward.
+
+    Uses ``out["primary_mu"]`` (Group-3 ``elution_quantity:intensity`` head combining
+    ``row_pres_mu`` with paradigm- & charge-conditioned ``ms_int_mu``), NOT binary presence
+    ``row_obs_mu``.
+    """
     if not items:
         dev = next(model.parameters()).device
         return torch.zeros((0,), device=dev, dtype=torch.float32)
     obs = [_ms_item_to_observation(it, f"ims:{idx}") for idx, it in enumerate(items)]
     out = model.forward_batch(obs)
-    return out["row_obs_mu"].float()
+    return out["primary_mu"].float()
 
 
 def _predict_bulk_items_flyability(model: Any, items: Sequence[WithinSampleMSItem]) -> torch.Tensor:
@@ -827,14 +833,499 @@ def evaluate_indirect_ms_intensity_suite(
     return out
 
 
+@dataclass(frozen=True)
+class IndirectMSPerturbationValPair:
+    """Held-out validation contrast pair ``(perturbed_obs, control_obs, target_log2_fc)``."""
+
+    obs_a: Observation
+    obs_b: Observation
+    target_log2_fc: float
+    perturbation_target: str
+
+
+@dataclass(frozen=True)
+class IndirectMSValBundle:
+    """Deterministic held-out validation bundle for the #243 4-metric evaluation suite."""
+
+    within_sample_items: tuple[WithinSampleMSItem, ...] = ()
+    perturbation_pairs: tuple[IndirectMSPerturbationValPair, ...] = ()
+    absolute_items: tuple[WithinSampleMSItem, ...] = ()
+    monoallelic_obs: tuple[Observation, ...] = ()
+    monoallelic_labels: tuple[int, ...] = ()
+
+    @property
+    def is_empty(self) -> bool:
+        return not (
+            self.within_sample_items
+            or self.perturbation_pairs
+            or self.absolute_items
+            or self.monoallelic_obs
+        )
+
+    def summary(self) -> dict[str, int]:
+        return {
+            "within_sample_items": len(self.within_sample_items),
+            "within_sample_samples": len({it.sample_id for it in self.within_sample_items}),
+            "perturbation_pairs": len(self.perturbation_pairs),
+            "absolute_items": len(self.absolute_items),
+            "monoallelic_obs": len(self.monoallelic_obs),
+        }
+
+
+def build_indirect_ms_val_bundle(
+    release_dir: str | Path,
+    *,
+    policy: Any | None = None,
+    max_samples: int = 20,
+    max_rows_per_sample: int = 256,
+    max_perturbation_pairs: int = 512,
+    max_monoallelic_pos: int = 256,
+    monoallelic_decoy_ratio: int = 9,
+    seed: int = 42,
+) -> IndirectMSValBundle:
+    """Build a strictly held-out (``split='validation'``) #243 4-metric validation bundle."""
+    import random
+
+    from ..data.hitlist_v2_loader import (
+        HitlistV2LoadPolicy,
+        _filter_samples_table,
+        _join_samples_columns,
+        _load_v2_mhc_catalog,
+        _open_v2_release,
+        _PrimaryMappingIndex,
+        _read_v2_contrasts,
+        _read_v2_fact,
+        is_hitlist_v2_release_dir,
+        load_hitlist_v2_proteome_dict,
+    )
+    from ..data.modular import Component
+    from ..data.ms_intensity_pairs import (
+        ABSOLUTE_MS_INTENSITY_UNITS,
+        IndirectMSIntensitySampler,
+    )
+
+    d = Path(release_dir)
+    if not is_hitlist_v2_release_dir(d):
+        return IndirectMSValBundle()
+    pol = (
+        policy
+        if policy is not None
+        else HitlistV2LoadPolicy(
+            splits=("validation",),
+            allow_test_split=False,
+            exclude_mhc_species=(),
+            exclude_predicted_restriction=True,
+            exclude_contaminants=True,
+            load_bulk_ms=False,
+            load_contrasts=True,
+        )
+    )
+    rng = random.Random(int(seed))
+
+    # Metrics 1 & 3: Held-out within-sample MS intensity & absolute copies/fmol calibration
+    val_sampler = IndirectMSIntensitySampler.from_hitlist_v2_release(d, policy=pol)
+    ws_items: list[WithinSampleMSItem] = []
+    abs_items: list[WithinSampleMSItem] = []
+    det_by_sid = val_sampler._mhc_sample_det
+    cand_sids = sorted(sid for sid, idxs in det_by_sid.items() if len(idxs) >= 5)
+    if len(cand_sids) > int(max_samples):
+        cand_sids = sorted(rng.sample(cand_sids, int(max_samples)))
+    for sid in cand_sids:
+        idxs = list(det_by_sid[sid])
+        if len(idxs) > int(max_rows_per_sample):
+            idxs = sorted(rng.sample(idxs, int(max_rows_per_sample)))
+        for r_i in idxs:
+            it = val_sampler.mhc_index.materialize(r_i)
+            if it.log10_intensity is not None and math.isfinite(it.log10_intensity):
+                ws_items.append(it)
+    for r_i in range(len(val_sampler.mhc_index)):
+        if (
+            bool(val_sampler.mhc_index.detected[r_i])
+            and val_sampler.mhc_index.intensity_units[r_i] in ABSOLUTE_MS_INTENSITY_UNITS
+        ):
+            it = val_sampler.mhc_index.materialize(r_i)
+            if it.log10_intensity is not None and math.isfinite(it.log10_intensity):
+                abs_items.append(it)
+
+    # Metrics 2 & 4: Held-out perturbation contrasts + clean monoallelic presentation
+    rel = _open_v2_release(d)
+    mhc_by_id, _, _ = _load_v2_mhc_catalog(rel.mhc)
+    samples_val = _filter_samples_table(rel.samples, pol)
+    sids_arr = samples_val["sample_id"].combine_chunks()
+    pmap_idx = _PrimaryMappingIndex(rel.peptide_mappings)
+
+    pert_pairs: list[IndirectMSPerturbationValPair] = []
+    if int(samples_val.num_rows) > 0 and int(max_perturbation_pairs) > 0:
+        ctr_raw = _read_v2_contrasts(rel, sample_ids=sids_arr)
+        if ctr_raw is not None and int(ctr_raw.num_rows) > 0:
+            import pyarrow as pa
+            import pyarrow.compute as _pc_mod
+
+            pc: Any = _pc_mod
+            names_c = set(ctr_raw.schema.names)
+            keep_c = pa.array([True] * int(ctr_raw.num_rows), type=pa.bool_())
+            if "fc_censor_status" in names_c:
+                keep_c = pc.and_(
+                    keep_c,
+                    pc.equal(
+                        pc.utf8_lower(
+                            pc.fill_null(ctr_raw["fc_censor_status"].cast(pa.string()), "")
+                        ),
+                        "exact",
+                    ),
+                )
+            if "target_log2_fc" in names_c:
+                keep_c = pc.and_(
+                    keep_c,
+                    pc.fill_null(pc.is_finite(ctr_raw["target_log2_fc"].cast(pa.float64())), False),
+                )
+            ctr_f = ctr_raw.filter(pc.fill_null(keep_c, False)).combine_chunks()
+            if int(ctr_f.num_rows) > 0:
+                ctr_f = _join_samples_columns(
+                    ctr_f,
+                    samples_val,
+                    sample_id_col="sample_id_a",
+                    include_sample_mhc_fallback=True,
+                )
+                ctr_f, _ = pmap_idx.attach_to_table(ctr_f)
+                n_c = int(ctr_f.num_rows)
+                c_idxs = list(range(n_c))
+                if n_c > int(max_perturbation_pairs):
+                    c_idxs = sorted(rng.sample(c_idxs, int(max_perturbation_pairs)))
+                ctr_sub = ctr_f.take(pa.array(c_idxs, type=pa.int32()))
+                for r_i, row in enumerate(ctr_sub.to_pylist()):
+                    pep = str(row.get("peptide") or "").strip().upper()
+                    if len(pep) < 5 or any(ch not in "ACDEFGHIKLMNPQRSTVWY" for ch in pep):
+                        continue
+                    mids = row.get("mhc_ids") or []
+                    mhc_objs = tuple(
+                        mhc_by_id[int(m)] for m in mids if m is not None and int(m) in mhc_by_id
+                    )
+                    if not mhc_objs:
+                        continue
+                    t_fc = float(row["target_log2_fc"])
+                    if not math.isfinite(t_fc):
+                        continue
+                    ptarget = str(row.get("perturbation_target") or "").strip().upper()
+                    pmode = str(row.get("perturbation_mode") or "").strip().lower()
+                    cond_a = str(row.get("condition_a") or "").strip().lower()
+                    if not ptarget:
+                        continue
+                    state_a = (
+                        "lost"
+                        if (
+                            pmode
+                            in (
+                                "knockout",
+                                "knockdown",
+                                "ko",
+                                "kd",
+                                "inhibitor",
+                                "absent_vs_present",
+                            )
+                            or any(
+                                tok in cond_a for tok in ("_ko", "_kd", "shrna", "sirna", "inhib")
+                            )
+                        )
+                        else "overexpressed"
+                    )
+                    base_ctx_kw: dict[str, Any] = {
+                        "source_n": str(row.get("source_n") or "") or None,
+                        "source_c": str(row.get("source_c") or "") or None,
+                        "n_terminus": bool(row.get("n_terminus"))
+                        if row.get("n_terminus") is not None
+                        else None,
+                        "c_terminus": bool(row.get("c_terminus"))
+                        if row.get("c_terminus") is not None
+                        else None,
+                        "delivery": "endogenous",
+                    }
+                    obs_a = Observation(
+                        observation_id=f"ims_val_pert_a:{r_i}",
+                        source=str(row.get("study_id") or "val_contrast"),
+                        endpoint="elution_observation",
+                        peptide=pep,
+                        mhc=mhc_objs,
+                        context=Context(
+                            components={ptarget: Component(state=state_a)},
+                            **base_ctx_kw,
+                        ),
+                        split="validation",
+                        value=1.0,
+                        unit="binary",
+                        qualifier="=",
+                    )
+                    obs_b = Observation(
+                        observation_id=f"ims_val_pert_b:{r_i}",
+                        source=str(row.get("study_id") or "val_contrast"),
+                        endpoint="elution_observation",
+                        peptide=pep,
+                        mhc=mhc_objs,
+                        context=Context(**base_ctx_kw),
+                        split="validation",
+                        value=1.0,
+                        unit="binary",
+                        qualifier="=",
+                    )
+                    pert_pairs.append(
+                        IndirectMSPerturbationValPair(
+                            obs_a=obs_a,
+                            obs_b=obs_b,
+                            target_log2_fc=t_fc,
+                            perturbation_target=ptarget,
+                        )
+                    )
+
+    # Metric 4: Clean monoallelic presentation AUROC/AUPRC on held-out validation samples
+    mono_obs: list[Observation] = []
+    mono_labels: list[int] = []
+    if (
+        int(samples_val.num_rows) > 0
+        and int(max_monoallelic_pos) > 0
+        and "is_monoallelic" in samples_val.schema.names
+    ):
+        import pyarrow as pa
+        import pyarrow.compute as _pc_mod
+
+        pc_m: Any = _pc_mod
+        mono_s = samples_val.filter(
+            pc_m.fill_null(samples_val["is_monoallelic"].cast(pa.bool_()), False)
+        ).combine_chunks()
+        if int(mono_s.num_rows) > 0:
+            ms_m = _read_v2_fact(
+                rel, "mhc_ms_peptides", sample_ids=mono_s["sample_id"].combine_chunks()
+            )
+            if ms_m is not None and int(ms_m.num_rows) > 0:
+                ms_m = _join_samples_columns(ms_m, mono_s)
+                det_m = pc_m.fill_null(ms_m["detected"].cast(pa.bool_()), True)
+                prim_m = pc_m.fill_null(ms_m["is_primary_precursor"].cast(pa.bool_()), True)
+                m_ok = pc_m.and_(det_m, prim_m)
+                if "is_predicted_restriction" in ms_m.schema.names:
+                    m_ok = pc_m.and_(
+                        m_ok,
+                        pc_m.invert(
+                            pc_m.fill_null(ms_m["is_predicted_restriction"].cast(pa.bool_()), False)
+                        ),
+                    )
+                if "is_potential_contaminant" in ms_m.schema.names:
+                    m_ok = pc_m.and_(
+                        m_ok,
+                        pc_m.invert(
+                            pc_m.fill_null(ms_m["is_potential_contaminant"].cast(pa.bool_()), False)
+                        ),
+                    )
+                ms_m = ms_m.filter(m_ok).combine_chunks()
+                if int(ms_m.num_rows) > 0:
+                    ms_m, _ = pmap_idx.attach_to_table(ms_m)
+                    n_m = int(ms_m.num_rows)
+                    m_idxs = list(range(n_m))
+                    if n_m > int(max_monoallelic_pos) * 2:
+                        m_idxs = sorted(rng.sample(m_idxs, int(max_monoallelic_pos) * 2))
+                    ms_sub = ms_m.take(pa.array(m_idxs, type=pa.int32()))
+                    prot_map = load_hitlist_v2_proteome_dict(
+                        d, default_background_only=True, species=("homo sapiens",)
+                    )
+                    prot_seqs = [s for s in prot_map.values() if len(s) >= 25]
+                    pos_peps_seen: set[str] = set()
+                    pos_rows: list[Observation] = []
+                    for r_i, row in enumerate(ms_sub.to_pylist()):
+                        pep = str(row.get("peptide") or "").strip().upper()
+                        if (
+                            len(pep) < 8
+                            or len(pep) > 25
+                            or any(ch not in "ACDEFGHIKLMNPQRSTVWY" for ch in pep)
+                        ):
+                            continue
+                        mids = row.get("mhc_ids") or []
+                        mhc_objs = tuple(
+                            mhc_by_id[int(m)] for m in mids if m is not None and int(m) in mhc_by_id
+                        )
+                        if len(mhc_objs) != 1:
+                            continue
+                        pos_peps_seen.add(pep.replace("I", "L"))
+                        pos_rows.append(
+                            Observation(
+                                observation_id=f"ims_val_mono_pos:{r_i}",
+                                source=str(row.get("study_id") or "val_mono"),
+                                endpoint="elution_observation",
+                                peptide=pep,
+                                mhc=mhc_objs,
+                                context=Context(
+                                    source_n=str(row.get("source_n") or "") or None,
+                                    source_c=str(row.get("source_c") or "") or None,
+                                    n_terminus=bool(row.get("n_terminus"))
+                                    if row.get("n_terminus") is not None
+                                    else None,
+                                    c_terminus=bool(row.get("c_terminus"))
+                                    if row.get("c_terminus") is not None
+                                    else None,
+                                    delivery="endogenous",
+                                ),
+                                split="validation",
+                                value=1.0,
+                                unit="binary",
+                                qualifier="=",
+                            )
+                        )
+                        if len(pos_rows) >= int(max_monoallelic_pos):
+                            break
+                    if pos_rows and prot_seqs:
+                        for p_idx, p_obs in enumerate(pos_rows):
+                            mono_obs.append(p_obs)
+                            mono_labels.append(1)
+                            plen = len(p_obs.peptide)
+                            has_flank = bool(p_obs.context.source_n or p_obs.context.source_c)
+                            for d_k in range(int(monoallelic_decoy_ratio)):
+                                for _ in range(12):
+                                    seq = prot_seqs[rng.randrange(len(prot_seqs))]
+                                    if len(seq) < plen:
+                                        continue
+                                    st_i = rng.randrange(len(seq) - plen + 1)
+                                    d_pep = seq[st_i : st_i + plen]
+                                    if any(ch not in "ACDEFGHIKLMNPQRSTVWY" for ch in d_pep):
+                                        continue
+                                    if d_pep.replace("I", "L") in pos_peps_seen:
+                                        continue
+                                    d_sn = seq[max(0, st_i - 15) : st_i] if has_flank else None
+                                    d_sc = (
+                                        seq[st_i + plen : st_i + plen + 15] if has_flank else None
+                                    )
+                                    mono_obs.append(
+                                        Observation(
+                                            observation_id=f"ims_val_mono_dec:{p_idx}:{d_k}",
+                                            source=p_obs.source,
+                                            endpoint="elution_observation",
+                                            peptide=d_pep,
+                                            mhc=p_obs.mhc,
+                                            context=Context(
+                                                source_n=d_sn or None,
+                                                source_c=d_sc or None,
+                                                n_terminus=(st_i == 0) if has_flank else False,
+                                                c_terminus=(st_i + plen == len(seq))
+                                                if has_flank
+                                                else False,
+                                                delivery="endogenous",
+                                            ),
+                                            split="validation",
+                                            value=0.0,
+                                            unit="binary",
+                                            qualifier="=",
+                                        )
+                                    )
+                                    mono_labels.append(0)
+                                    break
+
+    return IndirectMSValBundle(
+        within_sample_items=tuple(ws_items),
+        perturbation_pairs=tuple(pert_pairs),
+        absolute_items=tuple(abs_items),
+        monoallelic_obs=tuple(mono_obs),
+        monoallelic_labels=tuple(mono_labels),
+    )
+
+
+def evaluate_v8_indirect_ms_suite(
+    model: Any,
+    val_bundle: IndirectMSValBundle,
+    *,
+    chunk_size: int = 256,
+    ndcg_k: int = 20,
+) -> dict[str, Any]:
+    """Score a ``PrestoV8`` model on a held-out ``IndirectMSValBundle`` (#243 4-metric suite)."""
+    if val_bundle.is_empty:
+        return evaluate_indirect_ms_intensity_suite(ndcg_k=ndcg_k)
+    saved_modes = {m: m.training for m in model.modules()}
+    model.eval()
+    try:
+        with torch.inference_mode():
+            # Metric 1: Within-sample intensity (primary_mu of elution_quantity:intensity)
+            ws_records: list[tuple[int | str, float, float]] = []
+            if val_bundle.within_sample_items:
+                ws_obs = [
+                    _ms_item_to_observation(it, f"ims_v1:{i}")
+                    for i, it in enumerate(val_bundle.within_sample_items)
+                ]
+                preds_ws: list[float] = []
+                for i0 in range(0, len(ws_obs), int(chunk_size)):
+                    fb = model.forward_batch(
+                        ws_obs[i0 : i0 + int(chunk_size)], compute_receptors=False
+                    )
+                    preds_ws.extend(fb["primary_mu"].detach().float().cpu().tolist())
+                for it, p_v in zip(val_bundle.within_sample_items, preds_ws, strict=True):
+                    if it.log10_intensity is not None:
+                        ws_records.append((it.sample_id, float(it.log10_intensity), float(p_v)))
+
+            # Metric 2: Perturbation delta_log2 (presentation delta; MS flyability cancels)
+            pert_deltas: list[tuple[float, float]] = []
+            if val_bundle.perturbation_pairs:
+                obs_all: list[Observation] = []
+                for pp in val_bundle.perturbation_pairs:
+                    obs_all.append(pp.obs_a)
+                    obs_all.append(pp.obs_b)
+                preds_p: list[float] = []
+                for i0 in range(0, len(obs_all), int(chunk_size)):
+                    fb = model.forward_batch(
+                        obs_all[i0 : i0 + int(chunk_size)], compute_receptors=False
+                    )
+                    preds_p.extend(fb["row_pres_mu"].detach().float().cpu().tolist())
+                for idx, pp in enumerate(val_bundle.perturbation_pairs):
+                    pred_delta = float(preds_p[2 * idx] - preds_p[2 * idx + 1])
+                    pert_deltas.append((float(pp.target_log2_fc), pred_delta))
+
+            # Metric 3: Absolute calibration (copies_per_cell / fmol)
+            abs_records: list[tuple[float, float]] = []
+            if val_bundle.absolute_items:
+                abs_obs = [
+                    _ms_item_to_observation(it, f"ims_v3:{i}")
+                    for i, it in enumerate(val_bundle.absolute_items)
+                ]
+                preds_a: list[float] = []
+                for i0 in range(0, len(abs_obs), int(chunk_size)):
+                    fb = model.forward_batch(
+                        abs_obs[i0 : i0 + int(chunk_size)], compute_receptors=False
+                    )
+                    preds_a.extend(fb["primary_mu"].detach().float().cpu().tolist())
+                for it, p_v in zip(val_bundle.absolute_items, preds_a, strict=True):
+                    if it.log10_intensity is not None:
+                        abs_records.append((float(it.log10_intensity), float(p_v)))
+
+            # Metric 4: Monoallelic presentation AUROC/AUPRC (pure presentation_score)
+            mono_records: list[tuple[int, float]] = []
+            if val_bundle.monoallelic_obs:
+                preds_m: list[float] = []
+                for i0 in range(0, len(val_bundle.monoallelic_obs), int(chunk_size)):
+                    fb = model.forward_batch(
+                        list(val_bundle.monoallelic_obs[i0 : i0 + int(chunk_size)]),
+                        compute_receptors=False,
+                    )
+                    preds_m.extend(fb["row_pres_mu"].detach().float().cpu().tolist())
+                for y_m, p_m in zip(val_bundle.monoallelic_labels, preds_m, strict=True):
+                    mono_records.append((int(y_m), float(p_m)))
+    finally:
+        for mod, was_train in saved_modes.items():
+            mod.train(was_train)
+
+    return evaluate_indirect_ms_intensity_suite(
+        within_sample_records=ws_records,
+        perturbation_deltas=pert_deltas,
+        absolute_calibration_records=abs_records,
+        monoallelic_presentation_records=mono_records,
+        ndcg_k=ndcg_k,
+    )
+
+
 __all__ = [
     "IndirectMSIntensityConfig",
+    "IndirectMSPerturbationValPair",
+    "IndirectMSValBundle",
     "asymmetric_lod_margin_loss",
+    "build_indirect_ms_val_bundle",
     "closed_form_sample_offset_tobit_loss",
     "compute_v8_indirect_ms_intensity_loss",
     "deadbanded_pairwise_rank_loss",
     "double_difference_loss",
     "evaluate_indirect_ms_intensity_suite",
+    "evaluate_v8_indirect_ms_suite",
     "pairwise_huber_log_ratio_loss",
     "unit_compression_slope",
     "within_sample_rank_gauss_loss",

@@ -97,33 +97,63 @@ def _load_proteome_parquet(
     *,
     default_proteome_substr: str = "human",
 ) -> tuple[dict[str, str], dict[str, list[tuple[str, str]]], str]:
-    """Load `host_protein_sequences.parquet` into `by_pid` and `by_proteome` maps."""
+    """Load proteome Parquet (legacy ``host_protein_sequences`` OR Hitlist v2 ``proteins.parquet``).
+
+    Supports both:
+      - Legacy/v1 schema: ``["proteome_id", "protein_id", "sequence"]``
+      - Hitlist v2 ``proteins.parquet``: ``["protein_id", "species", "sequence"]`` plus optional
+        ``is_default_background`` (retains ALL valid ``protein_id -> sequence`` mappings in
+        ``by_pid`` for same-protein decoys while building species-scoped ``by_proteome``
+        background pools from ``is_default_background == True`` when present).
+    """
     import pyarrow.parquet as pq
 
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(f"proteome_parquet not found: {p}")
-    tbl = pq.read_table(p, columns=["proteome_id", "protein_id", "sequence"])
+    avail = set(pq.ParquetFile(p).schema_arrow.names)
+    has_proteome_id = "proteome_id" in avail
+    has_species = "species" in avail
+    if "protein_id" not in avail or "sequence" not in avail or not (has_proteome_id or has_species):
+        raise ValueError(
+            f"Unsupported proteome parquet schema at {p}: expected ('protein_id', 'sequence') "
+            f"plus 'proteome_id' or 'species', got {sorted(avail)}"
+        )
+    group_col = "proteome_id" if has_proteome_id else "species"
+    read_cols = [group_col, "protein_id", "sequence"]
+    has_bg_flag = (not has_proteome_id) and ("is_default_background" in avail)
+    if has_bg_flag:
+        read_cols.append("is_default_background")
+    tbl = pq.read_table(p, columns=read_cols)
     pids_col = tbl.column("protein_id").to_pylist()
-    prots_col = tbl.column("proteome_id").to_pylist()
+    prots_col = tbl.column(group_col).to_pylist()
     seqs_col = tbl.column("sequence").to_pylist()
+    bg_col = tbl.column("is_default_background").to_pylist() if has_bg_flag else None
 
     by_pid: dict[str, str] = {}
     by_proteome: dict[str, list[tuple[str, str]]] = {}
-    for prot_id, pid, seq in zip(prots_col, pids_col, seqs_col):
-        if not pid or not seq:
+    by_proteome_all: dict[str, list[tuple[str, str]]] = {}
+    for idx, (prot_id, pid, seq) in enumerate(zip(prots_col, pids_col, seqs_col, strict=True)):
+        if pid is None or not seq:
+            continue
+        pid_s = str(pid).strip()
+        if not pid_s:
             continue
         clean = _clean_protein(str(seq))
         if not clean:
             continue
-        pid_s = str(pid)
-        prot_s = str(prot_id or "default")
+        prot_raw = str(prot_id or "default").strip() or "default"
+        prot_s = prot_raw if has_proteome_id else prot_raw.lower()
         by_pid[pid_s] = clean
         # Also index version-stripped Ensembl/UniProt prefix for fast lookup
         if "." in pid_s:
             by_pid.setdefault(pid_s.split(".", 1)[0], clean)
-        by_proteome.setdefault(prot_s, []).append((pid_s, clean))
+        by_proteome_all.setdefault(prot_s, []).append((pid_s, clean))
+        if bg_col is None or bool(bg_col[idx]):
+            by_proteome.setdefault(prot_s, []).append((pid_s, clean))
 
+    if not by_proteome:
+        by_proteome = by_proteome_all
     if not by_proteome:
         raise ValueError(f"no valid canonical proteins loaded from {p}")
 
@@ -525,10 +555,51 @@ class OnTheFlyElutionDecoySampler:
             return str(pcls)
         return "I" if len(row.peptide) <= 14 else "II"
 
+    _SPECIES_TO_PROTEOME_ALIASES: dict[str, tuple[str, ...]] = {
+        "human": ("homo sapiens", "human"),
+        "homo sapiens": ("homo sapiens", "human"),
+        "mouse": ("mus musculus", "mouse"),
+        "mus musculus": ("mus musculus", "mouse"),
+        "rat": ("rattus norvegicus", "rat"),
+        "rattus norvegicus": ("rattus norvegicus", "rat"),
+        "cattle": ("bos taurus", "cattle", "bovine"),
+        "bos taurus": ("bos taurus", "cattle", "bovine"),
+        "pig": ("sus scrofa", "pig", "swine"),
+        "sus scrofa": ("sus scrofa", "pig", "swine"),
+        "chicken": ("gallus gallus", "chicken"),
+        "gallus gallus": ("gallus gallus", "chicken"),
+        "dog": ("canis lupus", "canis lupus familiaris", "dog"),
+        "canis lupus": ("canis lupus", "canis lupus familiaris", "dog"),
+        "macaque": ("macaca mulatta", "macaca fascicularis", "macaque"),
+        "rhesus": ("macaca mulatta", "macaque"),
+        "macaca mulatta": ("macaca mulatta",),
+    }
+
     def _resolve_proteome_key(self, row: Observation) -> str:
         pk = row.provenance.get("proteome_id")
-        if isinstance(pk, str) and pk in self.by_proteome:
-            return pk
+        if isinstance(pk, str):
+            if pk in self.by_proteome:
+                return pk
+            pk_l = pk.strip().lower()
+            if pk_l in self.by_proteome:
+                return pk_l
+        # Species-aware lookup for Hitlist v2 proteins.parquet (keyed by lowercase species)
+        cand_species: list[str] = []
+        sp_ovr = getattr(row.context, "species_overrides", None) or {}
+        sp_map = getattr(row.context, "species", None) or {}
+        for sp_src in (sp_ovr.get("apc"), sp_map.get("apc"), sp_ovr.get("mhc"), sp_map.get("mhc")):
+            if isinstance(sp_src, str) and sp_src.strip():
+                cand_species.append(sp_src.strip().lower())
+        if row.mhc:
+            m_sp = getattr(row.mhc[0], "species1", None)
+            if isinstance(m_sp, str) and m_sp.strip():
+                cand_species.append(m_sp.strip().lower())
+        for sp_raw in cand_species:
+            if sp_raw in self.by_proteome:
+                return sp_raw
+            for alias in self._SPECIES_TO_PROTEOME_ALIASES.get(sp_raw, ()):
+                if alias in self.by_proteome:
+                    return alias
         return self.default_proteome
 
     @staticmethod
@@ -585,6 +656,32 @@ class OnTheFlyElutionDecoySampler:
         return obs
 
     @staticmethod
+    def _clone_with_expression(row: Observation, tpm: float) -> Observation:
+        """Shallow-clone ``row`` attaching ``source_expression`` (TPM) without mutating corpus."""
+        p_ctx = row.context
+        ctx = object.__new__(type(p_ctx))
+        ctx_d = p_ctx.__dict__.copy()
+        ctx_d["source_expression"] = round(float(tpm), 4)
+        ctx_d["source_expression_unit"] = "tpm"
+        ctx.__dict__.update(ctx_d)
+
+        obs = object.__new__(type(row))
+        obs_d = row.__dict__.copy()
+        obs_d["context"] = ctx
+        obs.__dict__.update(obs_d)
+        return obs
+
+    @staticmethod
+    def _extract_expression_profile_key(prov: Mapping[str, Any] | None) -> str | None:
+        if not prov:
+            return None
+        for k in ("expression_profile_id", "line_key", "cell_line_name"):
+            v = prov.get(k)
+            if v is not None and str(v).strip():
+                return str(v).strip()
+        return None
+
+    @staticmethod
     def _clone_with_dropped_expression(row: Observation) -> Observation:
         """Shallow-clone ``row`` dropping ``source_expression`` without mutating corpus rows."""
         p_ctx = row.context
@@ -631,9 +728,9 @@ class OnTheFlyElutionDecoySampler:
             and p_ctx.source_expression is not None
             and method != "whole_protein_disjoint"
         ):
-            lk = parent.provenance.get("line_key") or parent.provenance.get("cell_line_name")
+            lk = self._extract_expression_profile_key(parent.provenance)
             dec_tpm = self.source_expression_index.lookup_decoy_tpm(
-                str(lk) if lk else None,
+                lk,
                 protein_id=protein_id,
                 rng=rng,
             )
@@ -773,6 +870,26 @@ class OnTheFlyElutionDecoySampler:
                 out[row_idx] = row
                 with self._counts_lock:
                     self.counts["matched_flank_dropout"] += 1
+            if self.source_expression_index is not None and row.context.source_expression is None:
+                # On-the-fly Hitlist v2 expression enrichment for positives (0 RAM overhead)
+                lk_parent = self._extract_expression_profile_key(row.provenance)
+                if lk_parent is not None:
+                    p_tpm = self.source_expression_index.lookup_tpm(
+                        lk_parent,
+                        gene_name=str(row.provenance.get("gene_name") or ""),
+                        gene_id=str(row.provenance.get("gene_id") or ""),
+                        protein_id=str(
+                            row.provenance.get("source_protein")
+                            or row.provenance.get("protein_id")
+                            or row.provenance.get("source_protein_id")
+                            or ""
+                        ),
+                    )
+                    if p_tpm is not None:
+                        row = self._clone_with_expression(row, p_tpm)
+                        out[row_idx] = row
+                        with self._counts_lock:
+                            self.counts["parent_expression_enriched"] += 1
             if (
                 self.source_expression_index is not None
                 and row.context.source_expression is not None

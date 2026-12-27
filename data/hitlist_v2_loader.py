@@ -49,9 +49,11 @@ from .corpus_loader import (
     _QUANTITY_CONTRACT_STREAMS,
     HitlistUnifiedExport,
     _build_columnar_arrow_pool,
+    _canonical_split_salt_for_modality,
     _compact_arrow_table_lossless,
     _filter_table_by_protected,
     _holdout_species_keep_mask,
+    _il_peptide_is_val_mask,
     _normalize_split_request,
 )
 from .ectodomain import ensure_4domain_mhc
@@ -137,6 +139,91 @@ _PROCESSING_KEEP_ENDPOINTS: frozenset[str] = frozenset(
 )
 
 
+_DEFERRED_PMHC_CAPTURE_ENDPOINTS: frozenset[str] = frozenset(
+    {
+        # Cell-free random-peptide-library MS capture (peak_area / continuous percent 0-100)
+        # and ordinal 0..3 T2 surface stabilization tiers; explicitly deferred rather than
+        # coerced into binary cellular elution BCE until dedicated cell-free heads are added.
+        "mhc_capture_intensity",
+        "mhc_capture_detection",
+        "mhc_surface_stabilization",
+    }
+)
+_V2_IL_HOLDOUT_MODALITY_ALIASES: dict[str, str] = {
+    "processing": "antigen_processing",
+    "antigen_processing": "antigen_processing",
+    "antigen_processing_cleavage": "antigen_processing",
+    "yeast": "yeast_display_binding",
+    "yeast_display": "yeast_display_binding",
+    "yeast_display_binding": "yeast_display_binding",
+    "nk": "nk_receptor_binding",
+    "nk_receptor": "nk_receptor_binding",
+    "nk_receptor_binding": "nk_receptor_binding",
+}
+
+
+def _norm_v2_il_holdout_modalities(modalities: Iterable[str]) -> frozenset[str]:
+    out: set[str] = set()
+    for m in modalities:
+        key = str(m or "").strip().lower()
+        if not key:
+            continue
+        out.add(_V2_IL_HOLDOUT_MODALITY_ALIASES.get(key, key))
+    return frozenset(out)
+
+
+def _apply_v2_il_holdout_filter(
+    table: Any,
+    *,
+    modality: str,
+    canon_splits: set[str],
+    policy: HitlistV2LoadPolicy,
+) -> Any:
+    """Enforce deterministic I/L-collapsed peptide-disjoint split for train-only modalities.
+
+    When ``modality`` is enabled in ``policy.il_holdout_modalities``:
+      - ``train`` requests drop rows whose I/L-collapsed peptide hashes to the held-out bucket.
+      - ``validation`` requests keep ALL rows from native ``samples.split == 'validation'``
+        AND keep ONLY rows from ``samples.split == 'train'`` whose I/L-collapsed peptide hashes
+        to the held-out bucket (never accessing ``test``).
+    Guarantees 0% I/L-peptide overlap across primary loaders AND ``IndirectAssaySampler``.
+    """
+    if table is None or int(table.num_rows) == 0:
+        return table
+    enabled = _norm_v2_il_holdout_modalities(policy.il_holdout_modalities)
+    mod_norm = _V2_IL_HOLDOUT_MODALITY_ALIASES.get(
+        modality.strip().lower(), modality.strip().lower()
+    )
+    if mod_norm not in enabled or "peptide" not in table.schema.names:
+        return table
+    want_train = "train" in canon_splits
+    want_val = "validation" in canon_splits
+    if want_train == want_val:
+        return table
+    import pyarrow as pa
+    import pyarrow.compute as _pc_mod
+
+    pc: Any = _pc_mod
+    peps_u = pc.utf8_upper(
+        pc.utf8_trim_whitespace(pc.fill_null(table["peptide"].cast(pa.string()), ""))
+    )
+    salt = _canonical_split_salt_for_modality(mod_norm)
+    is_il_val = _il_peptide_is_val_mask(
+        peps_u, salt=salt, val_mod=max(2, int(policy.il_holdout_val_mod))
+    )
+    if want_train:
+        return table.filter(pc.invert(pc.fill_null(is_il_val, False))).combine_chunks()
+    if "split" in table.schema.names:
+        sp_c = pc.utf8_lower(
+            pc.utf8_trim_whitespace(pc.fill_null(table["split"].cast(pa.string()), ""))
+        )
+        is_native_val = pc.is_in(sp_c, value_set=pa.array(["val", "validation"]))
+        keep = pc.or_(pc.fill_null(is_native_val, False), pc.fill_null(is_il_val, False))
+    else:
+        keep = pc.fill_null(is_il_val, False)
+    return table.filter(keep).combine_chunks()
+
+
 @dataclass(frozen=True)
 class HitlistV2LoadPolicy:
     """Declarative loading, filtering, embargo, and supervision-routing policy (#242)."""
@@ -161,6 +248,8 @@ class HitlistV2LoadPolicy:
     load_contrasts: bool = True
     load_bulk_ms: bool = True
     compute_rank_gauss_scores: bool = False
+    il_holdout_modalities: tuple[str, ...] = ()
+    il_holdout_val_mod: int = 10
 
 
 def is_hitlist_v2_release_dir(path: str | Path) -> bool:
@@ -286,6 +375,64 @@ def _open_v2_release(release_dir: Path) -> Any:
     return _PureArrowV2Release(release_dir)
 
 
+def _read_v2_contrasts(rel: Any, *, sample_ids: Any | None = None) -> Any:
+    """Read ``contrasts.parquet`` / ``paired_comparisons.parquet`` across hitlist versions."""
+    import pyarrow as pa
+    import pyarrow.compute as _pc_mod
+
+    pc: Any = _pc_mod
+    tbl: Any | None = None
+
+    # hitlist 2.216.0's ``paired_comparisons()`` looks for ``paired_comparisons.parquet``
+    # while v15 releases declare ``contrasts.parquet``; try explicit read_table first so
+    # both schema eras work seamlessly!
+    read_tbl = getattr(rel, "read_table", None)
+    if callable(read_tbl):
+        for fname in ("contrasts.parquet", "paired_comparisons.parquet"):
+            try:
+                tbl = read_tbl(fname)
+                break
+            except (FileNotFoundError, KeyError, ValueError):
+                continue
+
+    if tbl is None:
+        for attr in ("contrasts", "paired_comparisons"):
+            fn = getattr(rel, attr, None)
+            if callable(fn):
+                try:
+                    tbl = fn(sample_ids=sample_ids)
+                    break
+                except (FileNotFoundError, KeyError, ValueError):
+                    continue
+
+    if tbl is None or int(tbl.num_rows) == 0:
+        return pa.table({})
+    if (
+        sample_ids is not None
+        and "sample_id_a" in tbl.schema.names
+        and "sample_id_b" in tbl.schema.names
+    ):
+        m = pc.and_(
+            pc.fill_null(pc.is_in(tbl["sample_id_a"], value_set=sample_ids), False),
+            pc.fill_null(pc.is_in(tbl["sample_id_b"], value_set=sample_ids), False),
+        )
+        tbl = tbl.filter(m).combine_chunks()
+    return tbl
+
+
+def _read_v2_fact(rel: Any, method_name: str, *, sample_ids: Any | None = None) -> Any:
+    """Read an optional Hitlist v2 fact table, returning an empty table when undeclared."""
+    import pyarrow as pa
+
+    fn = getattr(rel, method_name, None)
+    if not callable(fn):
+        return pa.table({})
+    try:
+        return fn(sample_ids=sample_ids)
+    except (FileNotFoundError, KeyError, ValueError):
+        return pa.table({})
+
+
 def _load_v2_mhc_catalog(
     mhc_table: Any,
 ) -> tuple[dict[int, MHCInput], tuple[MHCInput, ...], dict[int, int]]:
@@ -340,7 +487,12 @@ def _load_v2_mhc_catalog(
     return mhc_by_id, mhc_tuple, id_to_slot
 
 
-def _filter_samples_table(samples: Any, policy: HitlistV2LoadPolicy) -> Any:
+def _filter_samples_table(
+    samples: Any,
+    policy: HitlistV2LoadPolicy,
+    *,
+    extra_splits: tuple[str, ...] = (),
+) -> Any:
     """Apply split, year-embargo, partition, study, predicted-restriction & FDR filters in C++."""
     import pyarrow as pa
     import pyarrow.compute as _pc_mod
@@ -354,7 +506,7 @@ def _filter_samples_table(samples: Any, policy: HitlistV2LoadPolicy) -> Any:
 
     canon_splits = {
         _normalize_split_request(s, allow_test_split=bool(policy.allow_test_split))
-        for s in policy.splits
+        for s in (*policy.splits, *extra_splits)
         if str(s).strip()
     }
     if "split" in names:
@@ -872,6 +1024,18 @@ def load_hitlist_v2_release(
         samples_filt, stream_name="class1_elution_ms"
     )
     sample_ids_arr = samples_filt["sample_id"].combine_chunks()
+    il_holdout_set = _norm_v2_il_holdout_modalities(pol.il_holdout_modalities)
+    # When requesting validation with il_holdout_modalities enabled, train-split samples are
+    # scanned ONLY for those modalities and strictly filtered to the 10% IL-val peptide partition.
+    samples_il_val = (
+        HitlistMSProtocolNormalizer.normalize_alkylation_column(
+            _filter_samples_table(rel.samples, pol, extra_splits=("train",)),
+            stream_name="class1_elution_ms",
+        )[0]
+        if (is_val_req and bool(il_holdout_set))
+        else samples_filt
+    )
+    sample_ids_il_val_arr = samples_il_val["sample_id"].combine_chunks()
 
     # Build primary peptide->(flank, protein_id) index ONCE from peptide_mappings.parquet
     pmap_idx = _PrimaryMappingIndex(rel.peptide_mappings)
@@ -881,6 +1045,7 @@ def load_hitlist_v2_release(
 
     quarantine_counts: dict[str, int] = {
         "unsupported_endpoint": 0,
+        "deferred_cell_free_capture_or_ordinal": 0,
         "unsupported_unit": 0,
         "unsupported_qualifier": 0,
         "missing_quantity_reference": 0,
@@ -1150,7 +1315,7 @@ def load_hitlist_v2_release(
 
     # 2. bulk_ms_peptides -> bulk_proteomics_digests (strictly MHC-free) + optional RT/IM
     if pol.load_bulk_ms:
-        bulk_raw = rel.bulk_ms_peptides(sample_ids=sample_ids_arr)
+        bulk_raw = _read_v2_fact(rel, "bulk_ms_peptides", sample_ids=sample_ids_arr)
         if bulk_raw is not None and int(bulk_raw.num_rows) > 0:
             bulk = _join_samples_columns(bulk_raw, samples_filt, include_sample_mhc_fallback=False)
             bulk = _normalize_v2_obs_id(bulk, "bulk_ms")
@@ -1192,9 +1357,12 @@ def load_hitlist_v2_release(
                     _add_stream("bulk_proteomics_digests", b_keep)
 
     # 3. pmhc_assays -> quant affinity (I/II), qual binding (I/II), stability, yeast display
-    pmhc_raw = rel.pmhc_assays(sample_ids=sample_ids_arr)
+    use_il_yeast = is_val_req and ("yeast_display_binding" in il_holdout_set)
+    pmhc_samples = samples_il_val if use_il_yeast else samples_filt
+    pmhc_sids = sample_ids_il_val_arr if use_il_yeast else sample_ids_arr
+    pmhc_raw = _read_v2_fact(rel, "pmhc_assays", sample_ids=pmhc_sids)
     if pmhc_raw is not None and int(pmhc_raw.num_rows) > 0:
-        pmhc = _join_samples_columns(pmhc_raw, samples_filt)
+        pmhc = _join_samples_columns(pmhc_raw, pmhc_samples)
         pmhc = _normalize_v2_obs_id(pmhc, "pmhc")
         pmhc, h_st = _filter_canonical_peptides_and_hygiene(
             pmhc,
@@ -1249,9 +1417,20 @@ def load_hitlist_v2_release(
                     if "unit" in pmhc.schema.names
                     else [""] * int(pmhc.num_rows)
                 )
+                splits_pm = (
+                    [str(x or "").strip().lower() for x in pmhc["split"].to_pylist()]
+                    if (use_il_yeast and "split" in pmhc.schema.names)
+                    else [""] * int(pmhc.num_rows)
+                )
                 unit_cache: dict[tuple[str, str], bool] = {}
                 by_s: dict[str, list[int]] = {}
                 for i, (ep_s, u_s) in enumerate(zip(eps_pm, units_pm, strict=True)):
+                    if ep_s in _DEFERRED_PMHC_CAPTURE_ENDPOINTS:
+                        quarantine_counts["deferred_cell_free_capture_or_ordinal"] += 1
+                        continue
+                    if use_il_yeast and ep_s != "yeast_display_mhc_binding":
+                        if splits_pm[i] not in ("val", "validation"):
+                            continue
                     ep_canon = resolve_hitlist_endpoint_strict(
                         "binding_and_stability", ep_s, raw_unit=u_s, has_mhc=True
                     )
@@ -1292,12 +1471,23 @@ def load_hitlist_v2_release(
                     else:
                         quarantine_counts["unsupported_endpoint"] += 1
                 for sn, idxs in by_s.items():
-                    _add_stream(sn, pmhc.take(pa.array(idxs, type=pa.int32())))
+                    sub_pmhc = pmhc.take(pa.array(idxs, type=pa.int32()))
+                    if sn == "yeast_display_binding":
+                        sub_pmhc = _apply_v2_il_holdout_filter(
+                            sub_pmhc,
+                            modality="yeast_display_binding",
+                            canon_splits=canon_splits,
+                            policy=pol,
+                        )
+                    _add_stream(sn, sub_pmhc)
 
     # 4. processing_assays -> antigen_processing_cleavage
-    proc_raw = rel.processing_assays(sample_ids=sample_ids_arr)
+    use_il_proc = is_val_req and ("antigen_processing" in il_holdout_set)
+    proc_samples = samples_il_val if use_il_proc else samples_filt
+    proc_sids = sample_ids_il_val_arr if use_il_proc else sample_ids_arr
+    proc_raw = _read_v2_fact(rel, "processing_assays", sample_ids=proc_sids)
     if proc_raw is not None and int(proc_raw.num_rows) > 0:
-        proc = _join_samples_columns(proc_raw, samples_filt)
+        proc = _join_samples_columns(proc_raw, proc_samples)
         proc = _normalize_v2_obs_id(proc, "proc")
         proc, _ = _filter_canonical_peptides_and_hygiene(
             proc,
@@ -1316,12 +1506,21 @@ def load_hitlist_v2_release(
                     pc.is_in(ep_p, value_set=pa.array(sorted(_PROCESSING_KEEP_ENDPOINTS))), False
                 )
             ).combine_chunks()
+            proc = _apply_v2_il_holdout_filter(
+                proc,
+                modality="antigen_processing",
+                canon_splits=canon_splits,
+                policy=pol,
+            )
             _add_stream("antigen_processing_cleavage", proc)
 
     # 5. receptor_assays -> class1/2 tcell_response, paired_tcr_recognition, nk_receptor_binding
-    rec_raw = rel.receptor_assays(sample_ids=sample_ids_arr)
+    use_il_nk = is_val_req and ("nk_receptor_binding" in il_holdout_set)
+    rec_samples = samples_il_val if use_il_nk else samples_filt
+    rec_sids = sample_ids_il_val_arr if use_il_nk else sample_ids_arr
+    rec_raw = _read_v2_fact(rel, "receptor_assays", sample_ids=rec_sids)
     if rec_raw is not None and int(rec_raw.num_rows) > 0:
-        rec = _join_samples_columns(rec_raw, samples_filt)
+        rec = _join_samples_columns(rec_raw, rec_samples)
         rec = _normalize_v2_obs_id(rec, "rec")
         # Normalize assay_family -> tcell_assay_family for _ColumnarArrowRowStore parity
         if "assay_family" in rec.schema.names and "tcell_assay_family" not in rec.schema.names:
@@ -1353,10 +1552,17 @@ def load_hitlist_v2_release(
                 if "tcr_beta" in rec.schema.names
                 else [None] * int(rec.num_rows)
             )
+            splits_rc = (
+                [str(x or "").strip().lower() for x in rec["split"].to_pylist()]
+                if (use_il_nk and "split" in rec.schema.names)
+                else [""] * int(rec.num_rows)
+            )
             by_rc: dict[str, list[int]] = {}
             for i, rf in enumerate(rf_list):
                 if rf in ("nkg2a_cd94", "nkg2c_cd94", "kir"):
                     by_rc.setdefault("nk_receptor_binding", []).append(i)
+                elif use_il_nk and splits_rc[i] not in ("val", "validation"):
+                    continue
                 elif _is_canonical_aa_seq(ta_list[i], min_len=6) and _is_canonical_aa_seq(
                     tb_list[i], min_len=6
                 ):
@@ -1366,12 +1572,20 @@ def load_hitlist_v2_release(
                 else:
                     by_rc.setdefault("class1_tcell_response", []).append(i)
             for sn, idxs in by_rc.items():
-                _add_stream(sn, rec.take(pa.array(idxs, type=pa.int32())))
+                sub_rc = rec.take(pa.array(idxs, type=pa.int32()))
+                if sn == "nk_receptor_binding":
+                    sub_rc = _apply_v2_il_holdout_filter(
+                        sub_rc,
+                        modality="nk_receptor_binding",
+                        canon_splits=canon_splits,
+                        policy=pol,
+                    )
+                _add_stream(sn, sub_rc)
 
     # 6. contrasts.parquet (join sample_id_a metadata for study_id/dataset_id/split/ms_assay)
     contrasts_table: Any | None = None
     if pol.load_contrasts:
-        c_raw = rel.contrasts(sample_ids=sample_ids_arr)
+        c_raw = _read_v2_contrasts(rel, sample_ids=sample_ids_arr)
         if c_raw is not None and int(c_raw.num_rows) > 0:
             contrasts_table = _join_samples_columns(
                 c_raw, samples_filt, sample_id_col="sample_id_a", include_sample_mhc_fallback=True

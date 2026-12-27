@@ -43,11 +43,14 @@ from .corpus_loader import (
 from .hitlist_normalizer import HitlistMSProtocolNormalizer
 from .hitlist_v2_loader import (
     HitlistV2LoadPolicy,
+    _apply_v2_il_holdout_filter,
     _filter_samples_table,
     _join_samples_columns,
     _load_v2_mhc_catalog,
+    _norm_v2_il_holdout_modalities,
     _open_v2_release,
     _PrimaryMappingIndex,
+    _read_v2_fact,
     is_hitlist_v2_release_dir,
 )
 from .modular import MHCInput
@@ -838,30 +841,67 @@ class IndirectAssaySampler:
         samples_filt, _ = HitlistMSProtocolNormalizer.normalize_alkylation_column(
             samples_filt, stream_name="class1_elution_ms"
         )
-        ms_by_s, par_by_s = _extract_ms_assay_by_sample(samples_filt)
+        is_val_req = bool(canon_splits == {"validation"})
+        il_holdout_set = _norm_v2_il_holdout_modalities(pol.il_holdout_modalities)
+        samples_il_val = (
+            HitlistMSProtocolNormalizer.normalize_alkylation_column(
+                _filter_samples_table(samples_table, pol, extra_splits=("train",)),
+                stream_name="class1_elution_ms",
+            )[0]
+            if (is_val_req and bool(il_holdout_set))
+            else samples_filt
+        )
+        ms_by_s, par_by_s = _extract_ms_assay_by_sample(samples_il_val)
         pmap_idx = _PrimaryMappingIndex(peptide_mappings_table)
 
-        def _prep(raw_tbl: Any | None, *, include_mhc: bool, attach_flanks: bool) -> Any | None:
-            if raw_tbl is None or int(raw_tbl.num_rows) == 0 or int(samples_filt.num_rows) == 0:
+        def _prep(
+            raw_tbl: Any | None,
+            *,
+            modality: str,
+            include_mhc: bool,
+            attach_flanks: bool,
+        ) -> Any | None:
+            use_il_s = is_val_req and (modality in il_holdout_set)
+            s_tbl = samples_il_val if use_il_s else samples_filt
+            if raw_tbl is None or int(raw_tbl.num_rows) == 0 or int(s_tbl.num_rows) == 0:
                 return None
             import pyarrow.compute as _pc_mod
 
             pc: Any = _pc_mod
-            sids_arr = samples_filt["sample_id"].combine_chunks()
+            sids_arr = s_tbl["sample_id"].combine_chunks()
             m_in = pc.fill_null(pc.is_in(raw_tbl["sample_id"], value_set=sids_arr), False)
             sub = raw_tbl.filter(m_in).combine_chunks()
             if int(sub.num_rows) == 0:
                 return None
-            joined = _join_samples_columns(
-                sub, samples_filt, include_sample_mhc_fallback=include_mhc
+            joined = _join_samples_columns(sub, s_tbl, include_sample_mhc_fallback=include_mhc)
+            joined = _apply_v2_il_holdout_filter(
+                joined,
+                modality=modality,
+                canon_splits=canon_splits,
+                policy=pol,
             )
             if attach_flanks:
                 joined, _ = pmap_idx.attach_to_table(joined)
             return joined
 
-        proc_j = _prep(processing_table, include_mhc=False, attach_flanks=True)
-        pmhc_j = _prep(pmhc_table, include_mhc=True, attach_flanks=False)
-        rec_j = _prep(receptor_table, include_mhc=True, attach_flanks=False)
+        proc_j = _prep(
+            processing_table,
+            modality="antigen_processing",
+            include_mhc=False,
+            attach_flanks=True,
+        )
+        pmhc_j = _prep(
+            pmhc_table,
+            modality="yeast_display_binding",
+            include_mhc=True,
+            attach_flanks=False,
+        )
+        rec_j = _prep(
+            receptor_table,
+            modality="nk_receptor_binding",
+            include_mhc=True,
+            attach_flanks=False,
+        )
 
         proc_idx = _build_family_index(
             proc_j,
@@ -915,14 +955,25 @@ class IndirectAssaySampler:
             if str(s).strip():
                 _normalize_split_request(s, allow_test_split=bool(pol.allow_test_split))
         rel = _open_v2_release(d)
-        samples_filt = _filter_samples_table(rel.samples, pol)
-        sids_arr = samples_filt["sample_id"].combine_chunks()
+        canon_splits = {
+            _normalize_split_request(s, allow_test_split=bool(pol.allow_test_split))
+            for s in pol.splits
+            if str(s).strip()
+        }
+        is_val_req = bool(canon_splits == {"validation"})
+        il_holdout_set = _norm_v2_il_holdout_modalities(pol.il_holdout_modalities)
+        samples_base = (
+            _filter_samples_table(rel.samples, pol, extra_splits=("train",))
+            if (is_val_req and bool(il_holdout_set))
+            else _filter_samples_table(rel.samples, pol)
+        )
+        sids_arr = samples_base["sample_id"].combine_chunks()
         return cls.from_tables(
             mhc_table=rel.mhc,
-            samples_table=samples_filt,
-            processing_table=rel.processing_assays(sample_ids=sids_arr),
-            pmhc_table=rel.pmhc_assays(sample_ids=sids_arr),
-            receptor_table=rel.receptor_assays(sample_ids=sids_arr),
+            samples_table=samples_base,
+            processing_table=_read_v2_fact(rel, "processing_assays", sample_ids=sids_arr),
+            pmhc_table=_read_v2_fact(rel, "pmhc_assays", sample_ids=sids_arr),
+            receptor_table=_read_v2_fact(rel, "receptor_assays", sample_ids=sids_arr),
             peptide_mappings_table=rel.peptide_mappings,
             policy=pol,
             protected=protected,

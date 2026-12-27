@@ -41,6 +41,8 @@ from .hitlist_v2_loader import (
     _load_v2_mhc_catalog,
     _open_v2_release,
     _PrimaryMappingIndex,
+    _read_v2_contrasts,
+    _read_v2_fact,
     is_hitlist_v2_release_dir,
 )
 from .modular import MHCInput
@@ -893,9 +895,13 @@ class IndirectMSIntensitySampler:
         rel = _open_v2_release(d)
         samples_filt = _filter_samples_table(rel.samples, pol)
         sids_arr = samples_filt["sample_id"].combine_chunks()
-        mhc_ms = rel.mhc_ms_peptides(sample_ids=sids_arr)
-        bulk_ms = rel.bulk_ms_peptides(sample_ids=sids_arr) if pol.load_bulk_ms else None
-        ctr = rel.contrasts(sample_ids=sids_arr) if pol.load_contrasts else None
+        mhc_ms = _read_v2_fact(rel, "mhc_ms_peptides", sample_ids=sids_arr)
+        bulk_ms = (
+            _read_v2_fact(rel, "bulk_ms_peptides", sample_ids=sids_arr)
+            if pol.load_bulk_ms
+            else None
+        )
+        ctr = _read_v2_contrasts(rel, sample_ids=sids_arr) if pol.load_contrasts else None
         return cls.from_tables(
             mhc_table=rel.mhc,
             samples_table=samples_filt,

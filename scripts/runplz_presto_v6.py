@@ -3329,6 +3329,8 @@ def run_presto_v6(
         paths = dict(fetched_v)
         if (hl_staged_dir / "proteomes.parquet").is_file():
             paths["proteome"] = hl_staged_dir / "proteomes.parquet"
+        elif (hl_staged_dir / "proteins.parquet").is_file():
+            paths["proteome"] = hl_staged_dir / "proteins.parquet"
         elif eff_supp_dir:
             paths["proteome"] = _fetch(f"{eff_supp_dir}/host_protein_sequences.parquet", None)
         if str(protected_embargo_file or "").strip():
@@ -3458,21 +3460,42 @@ def run_presto_v6(
             continue
     source_expr_idx = None
     if bool(use_source_expression):
+        from presto.data.hitlist_v2_loader import (
+            is_hitlist_v2_release_dir,
+            load_hitlist_v2_expression_index,
+        )
         from presto.data.source_expression_enrichment import SourceExpressionIndex
 
-        for _ad in _aux_asset_dirs:
+        if hl_staged_dir is not None and is_hitlist_v2_release_dir(hl_staged_dir):
             try:
-                p_expr = _fetch(f"{_ad}/source_expression_index.json.gz", None)
-                source_expr_idx = SourceExpressionIndex.load_compact(p_expr)
+                source_expr_idx = load_hitlist_v2_expression_index(hl_staged_dir)
                 print(
-                    f"[v6] Loaded compact source_expression_index: "
-                    f"{source_expr_idx.num_lines} cell lines "
-                    f"(from {_ad}, matched_dropout={float(source_expression_matched_dropout):.2f})",
+                    f"[v6] Loaded Hitlist v2 expression.parquet index: "
+                    f"{source_expr_idx.num_lines} profiles "
+                    f"(from {hl_staged_dir.name}, "
+                    f"matched_dropout={float(source_expression_matched_dropout):.2f})",
                     flush=True,
                 )
-                break
-            except Exception:  # noqa: BLE001
-                continue
+            except Exception as exc:  # noqa: BLE001
+                print(
+                    f"[v6] Note: Hitlist v2 expression.parquet load failed ({exc}); "
+                    "checking legacy source_expression_index.json.gz fallback.",
+                    flush=True,
+                )
+        if source_expr_idx is None:
+            for _ad in _aux_asset_dirs:
+                try:
+                    p_expr = _fetch(f"{_ad}/source_expression_index.json.gz", None)
+                    source_expr_idx = SourceExpressionIndex.load_compact(p_expr)
+                    print(
+                        f"[v6] Loaded compact source_expression_index: "
+                        f"{source_expr_idx.num_lines} cell lines (from {_ad}, "
+                        f"matched_dropout={float(source_expression_matched_dropout):.2f})",
+                        flush=True,
+                    )
+                    break
+                except Exception:  # noqa: BLE001
+                    continue
         if source_expr_idx is None:
             print(
                 "[v6] WARNING: --use-source-expression enabled but index unavailable; "
@@ -3612,6 +3635,13 @@ def run_presto_v6(
         hl_skip_mods: list[str] = []
         if "supp_bulk" in paths:
             hl_skip_mods.append("bulk_proteomics")
+        from presto.data.hitlist_v2_loader import is_hitlist_v2_release_dir
+
+        _v2_il_holdout_mods: tuple[str, ...] = (
+            ("antigen_processing", "yeast_display_binding", "nk_receptor_binding")
+            if is_hitlist_v2_release_dir(hl_staged_dir)
+            else ()
+        )
         hl_train = load_hitlist_unified_export(
             hl_staged_dir,
             split="train",
@@ -3625,6 +3655,7 @@ def run_presto_v6(
             exclude_predicted_restriction=bool(exclude_predicted_restriction),
             max_reference_year=(int(max_reference_year) if int(max_reference_year) > 0 else None),
             include_unknown_reference_year=bool(include_unknown_reference_year),
+            il_holdout_modalities=_v2_il_holdout_mods,
         )
         hl_val = load_hitlist_unified_export(
             hl_staged_dir,
@@ -3638,6 +3669,7 @@ def run_presto_v6(
             exclude_predicted_restriction=bool(exclude_predicted_restriction),
             max_reference_year=(int(max_reference_year) if int(max_reference_year) > 0 else None),
             include_unknown_reference_year=bool(include_unknown_reference_year),
+            il_holdout_modalities=_v2_il_holdout_mods,
         )
         for s_k, s_pool in hl_train.streams.items():
             pool_stats[s_k] = dict(s_pool.stats)
@@ -4315,6 +4347,11 @@ def run_presto_v6(
         nk_double_diff_weight=float(indirect_nk_double_diff_weight),
     )
     indirect_assay_sampler: Any | None = None
+    _v2_indirect_holdout_mods: tuple[str, ...] = (
+        "antigen_processing",
+        "yeast_display_binding",
+        "nk_receptor_binding",
+    )
     if indirect_assay_cfg.any_enabled and hl_staged_dir is not None:
         from presto.data.hitlist_v2_loader import (
             HitlistV2LoadPolicy,
@@ -4332,6 +4369,7 @@ def run_presto_v6(
                 include_unknown_reference_year=bool(include_unknown_reference_year),
                 exclude_mhc_species=("gallus", "canis"),
                 exclude_predicted_restriction=bool(exclude_predicted_restriction),
+                il_holdout_modalities=_v2_indirect_holdout_mods,
             )
             indirect_assay_sampler = IndirectAssaySampler.from_hitlist_v2_release(
                 hl_staged_dir,
@@ -4341,6 +4379,60 @@ def run_presto_v6(
             print(
                 f"[v6] Indirect assay sampler (#278: proc/yeast/NK) active: "
                 f"{indirect_assay_sampler.summary()}",
+                flush=True,
+            )
+
+    # Always build held-out #243 & #278 validation bundles on Hitlist v2 releases (even on
+    # Anchor I0 where all #243/#278 weights are 0.0) so every arm logs identical val metrics!
+    indirect_ms_val_bundle: Any | None = None
+    indirect_assay_val_bundle: Any | None = None
+    if hl_staged_dir is not None:
+        from presto.data.hitlist_v2_loader import (
+            HitlistV2LoadPolicy,
+            is_hitlist_v2_release_dir,
+        )
+
+        if is_hitlist_v2_release_dir(hl_staged_dir):
+            from presto.training.indirect_assay_objectives import build_indirect_assay_val_bundle
+            from presto.training.indirect_ms_intensity import build_indirect_ms_val_bundle
+
+            _ims_val_pol = HitlistV2LoadPolicy(
+                splits=("validation",),
+                allow_test_split=False,
+                max_reference_year=(
+                    int(max_reference_year) if int(max_reference_year) > 0 else None
+                ),
+                include_unknown_reference_year=bool(include_unknown_reference_year),
+                exclude_mhc_species=(),
+                exclude_predicted_restriction=bool(exclude_predicted_restriction),
+                load_bulk_ms=False,
+                load_contrasts=True,
+            )
+            indirect_ms_val_bundle = build_indirect_ms_val_bundle(
+                hl_staged_dir,
+                policy=_ims_val_pol,
+                seed=int(seed),
+            )
+            _ias_val_pol = HitlistV2LoadPolicy(
+                splits=("validation",),
+                allow_test_split=False,
+                max_reference_year=(
+                    int(max_reference_year) if int(max_reference_year) > 0 else None
+                ),
+                include_unknown_reference_year=bool(include_unknown_reference_year),
+                exclude_mhc_species=(),
+                exclude_predicted_restriction=bool(exclude_predicted_restriction),
+                il_holdout_modalities=_v2_indirect_holdout_mods,
+            )
+            indirect_assay_val_bundle = build_indirect_assay_val_bundle(
+                hl_staged_dir,
+                policy=_ias_val_pol,
+                seed=int(seed),
+            )
+            print(
+                f"[v6] Held-out #243/#278 val bundles ready: "
+                f"ms={indirect_ms_val_bundle.summary()} "
+                f"assays={indirect_assay_val_bundle.summary()}",
                 flush=True,
             )
     e2_lens = elut_ii.column_numpy("peptide_len")
@@ -4860,9 +4952,24 @@ def run_presto_v6(
     # + gentle same-length online hard-negative mining (k_uniform: default 4 for 2x real rows!)
     eff_k_unif = max(1, int(k_uniform_decoys))
     eff_k_unif_final = max(1, min(eff_k_unif, int(k_uniform_final_decoys)))
+    _otf_extra_excl_il: frozenset[str] = frozenset()
+    if paths.get("excl") is None and hl_protected is not None:
+        # Standalone Hitlist v2 without legacy excl file: guarantee OTF decoys NEVER synthesize
+        # any held-out VAL or sealed TEST peptide from the class-separated embargo index!
+        _prot_peps: set[str] = set()
+        for _sub_idx in (
+            getattr(hl_protected, "cls1", None),
+            getattr(hl_protected, "cls2", None),
+            hl_protected,
+        ):
+            if _sub_idx is not None and hasattr(_sub_idx, "exact"):
+                for _p_ex in _sub_idx.exact:
+                    _prot_peps.add(str(_p_ex).strip().upper().replace("I", "L"))
+        _otf_extra_excl_il = frozenset(_prot_peps)
     otf = OnTheFlyElutionDecoySampler(
         proteome_parquet=paths["proteome"],
         excluded_il_keys_path=paths.get("excl"),
+        excluded_il_keys=_otf_extra_excl_il,
         k_uniform=eff_k_unif,
         k_same_protein=2,
         unified_lengths=tuple(range(5, 41)),
@@ -6336,6 +6443,61 @@ def run_presto_v6(
                                     )
                     v_rec["wave11_probes"] = w11_probes
                     print(f"[v6] step={step} Wave11 probes: {w11_probes}", flush=True)
+                if (
+                    is_v8
+                    and indirect_ms_val_bundle is not None
+                    and not indirect_ms_val_bundle.is_empty
+                ):
+                    from presto.training.indirect_ms_intensity import (
+                        evaluate_v8_indirect_ms_suite,
+                    )
+
+                    ims_eval = evaluate_v8_indirect_ms_suite(
+                        model, indirect_ms_val_bundle, chunk_size=256
+                    )
+                    v_rec["indirect_ms_val"] = ims_eval
+                    _ws = ims_eval.get("within_sample") or {}
+                    _pd = ims_eval.get("perturbation_delta") or {}
+                    _mp = ims_eval.get("monoallelic_presentation") or {}
+                    print(
+                        f"[v6] step={step} #243 indirect MS val: "
+                        f"ws_rho={_ws.get('median_spearman', float('nan')):.4f} "
+                        f"ndcg20={_ws.get('median_ndcg@20', float('nan')):.4f} "
+                        f"(n={_ws.get('n_samples', 0)}) "
+                        f"pert_rho={_pd.get('spearman', float('nan')):.4f} "
+                        f"(n={_pd.get('n_pairs', 0)}) "
+                        f"mono_auc={_mp.get('auroc', float('nan')):.4f}",
+                        flush=True,
+                    )
+                if (
+                    is_v8
+                    and indirect_assay_val_bundle is not None
+                    and not indirect_assay_val_bundle.is_empty
+                ):
+                    from presto.training.indirect_assay_objectives import (
+                        evaluate_v8_indirect_assay_suite,
+                    )
+
+                    ias_eval = evaluate_v8_indirect_assay_suite(
+                        model, indirect_assay_val_bundle, chunk_size=256
+                    )
+                    v_rec["indirect_assay_val"] = ias_eval
+                    _pr_dd = (ias_eval.get("processing") or {}).get("double_diff") or {}
+                    _pr_sub = (ias_eval.get("processing") or {}).get("same_substrate") or {}
+                    _ye_ws = (ias_eval.get("yeast_display") or {}).get("within_sample") or {}
+                    _ye_dd = (ias_eval.get("yeast_display") or {}).get("double_diff") or {}
+                    _nk_ws = (ias_eval.get("nk_receptor") or {}).get("within_sample") or {}
+                    _nk_dd = (ias_eval.get("nk_receptor") or {}).get("double_diff") or {}
+                    print(
+                        f"[v6] step={step} #278 indirect assay val: "
+                        f"proc(sub_rho={_pr_sub.get('spearman', float('nan')):.3f}, "
+                        f"dd_rho={_pr_dd.get('spearman', float('nan')):.3f}) "
+                        f"yeast(ws_rho={_ye_ws.get('median_spearman', float('nan')):.3f}, "
+                        f"dd_rho={_ye_dd.get('spearman', float('nan')):.3f}) "
+                        f"nk(ws_rho={_nk_ws.get('median_spearman', float('nan')):.3f}, "
+                        f"dd_rho={_nk_dd.get('spearman', float('nan')):.3f})",
+                        flush=True,
+                    )
             v_rec["stage_name"] = stg["stage_name"]
             v_rec["amp_mode"] = amp_mode_str
             v_rec["eval_ema"] = True

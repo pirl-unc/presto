@@ -258,7 +258,11 @@ class SourceExpressionIndex:
                 already_set += 1
                 continue
             prov = obs.provenance or {}
-            lk = prov.get("line_key") or prov.get("cell_line_name")
+            lk = (
+                prov.get("expression_profile_id")
+                or prov.get("line_key")
+                or prov.get("cell_line_name")
+            )
             tpm = self.lookup_tpm(
                 str(lk) if lk else None,
                 gene_name=str(prov.get("gene_name") or ""),
@@ -319,7 +323,11 @@ class SourceExpressionIndex:
                         new_rjs.append(raw)
                         continue
                     prov = rec.get("provenance") or {}
-                    lk = prov.get("line_key") or prov.get("cell_line_name")
+                    lk = (
+                        prov.get("expression_profile_id")
+                        or prov.get("line_key")
+                        or prov.get("cell_line_name")
+                    )
                     tpm = self.lookup_tpm(
                         str(lk) if lk else None,
                         gene_name=str(prov.get("gene_name") or ""),
