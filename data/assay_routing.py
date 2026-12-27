@@ -301,9 +301,24 @@ def resolve_capture_route(
         ms_acquisition_scheme=ms_acquisition_scheme,
     )
 
+    # Quarantine TAPBPR kinetic dissociation time-courses (e.g. mcshan_morozov_2021_tapbpr:
+    # 42 timepoints of one single peptide per sample, not a multi-peptide binding screen).
+    if pw_l == "tapbpr_bound_intermediate":
+        return AssayRouteDecision(
+            canonical_endpoint=None,
+            biological_stage="quarantined",
+            quarantine_reason="deferred_kinetic_timecourse",
+        )
+
     # Guard #221: sequence-altering MHC deletion whose catalog allele is still wild-type
     if (
-        pw_l == "purified_mhc_binding"
+        pw_l
+        in (
+            "purified_mhc_binding",
+            "cell_free_pmhc_loading",
+            "preformed_pmhc",
+            "none_preformed_pmhc",
+        )
         and pm_l in ("loss_of_function", "deletion", "knockout")
         and not bool(is_mhc_mutant)
         and ("mqqpw" in pt_l or "insertion" in pt_l or "deletion" in pt_l or "mutant" in pt_l)
@@ -320,7 +335,7 @@ def resolve_capture_route(
         explicit_non_ms = (
             unit_l in _NON_MS_CAPTURE_UNITS
             or any(tok in det_s for tok in _NON_MS_DETECTOR_TOKENS)
-            or pw_l in ("tapbpr_bound_intermediate", "cell_free_chaperone")
+            or pw_l in ("cell_free_chaperone",)
         )
         if not explicit_non_ms:
             return AssayRouteDecision(
@@ -344,8 +359,13 @@ def resolve_capture_route(
             stream_hint="yeast_display_binding",
         )
 
-    # LC-MS capture: distinguish cell-free purified refolding vs whole-cell IP-MS
-    if pw_l == "purified_mhc_binding":
+    # LC-MS capture: distinguish cell-free purified refolding vs whole-cell IP-MS (v5 & v6 enums)
+    if pw_l in (
+        "purified_mhc_binding",
+        "cell_free_pmhc_loading",
+        "preformed_pmhc",
+        "none_preformed_pmhc",
+    ):
         if value is not None and (not math.isfinite(float(value)) or float(value) <= 0.0):
             return AssayRouteDecision(
                 canonical_endpoint=None,
@@ -363,7 +383,7 @@ def resolve_capture_route(
             stream_hint=stream_elut if has_mhc else "untyped_elution_ms",
         )
 
-    if pw_l == "endogenous_whole_cell":
+    if pw_l in ("endogenous_whole_cell", "endogenous_mhc_presentation"):
         if value is not None and (not math.isfinite(float(value)) or float(value) <= 0.0):
             return AssayRouteDecision(
                 canonical_endpoint=None,
@@ -457,13 +477,18 @@ def resolve_assay_route(
         "tcr_binding",
         "tcr_response",
     ):
-        is_ms = ep in (
+        # SCHEMA_VERSION >= 6 unifies polyclonal IEDB pMHC multimer rows under
+        # endpoint="tcr_binding" without TCR chains -> route to tcell_response (pmhc_multimer).
+        eff_ep = ep
+        if ep in ("tcr_binding", "tcr_response") and not has_tcr_aa:
+            eff_ep = "tcell_response"
+        is_ms = eff_ep in (
             "elution_observation",
             "untyped_mhc_ms_observation",
             "bulk_observation",
             "ms_response",
         )
-        is_proc = ep in (
+        is_proc = eff_ep in (
             "elution_observation",
             "untyped_mhc_ms_observation",
             "bulk_observation",
@@ -474,15 +499,15 @@ def resolve_assay_route(
         )
         stage = (
             "tcr_recognition"
-            if ep in ("tcell_response", "tcr_binding", "tcr_response")
+            if eff_ep in ("tcell_response", "tcr_binding", "tcr_response")
             else (
                 "ms_physics"
-                if ep == "ms_response"
+                if eff_ep == "ms_response"
                 else ("cytosolic_processing" if is_proc and not is_ms else "surface_presentation")
             )
         )
         return AssayRouteDecision(
-            canonical_endpoint=ep,
+            canonical_endpoint=eff_ep,
             biological_stage=stage,
             includes_processing=is_proc,
             includes_ms_flyability=is_ms,

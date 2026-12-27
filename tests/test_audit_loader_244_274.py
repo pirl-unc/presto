@@ -708,7 +708,8 @@ def test_264_paired_tcr_endpoint_parity_between_columns_and_observations(tmp_pat
     cases = [
         ("pmhc_multimer", "AAAAAAA", "DDDDDDD", "paired_tcr_recognition", "tcr_binding"),
         ("th1_cytokine", "AAAAAAA", "DDDDDDD", "paired_tcr_recognition", "tcr_response"),
-        ("pmhc_multimer", "AAAAAAA", "", "class1_tcell_response", "tcell_response"),
+        ("pmhc_multimer", "AAAAAAA", "", "paired_tcr_recognition", "tcr_binding"),
+        ("pmhc_multimer", "", "", "class1_tcell_response", "tcell_response"),
         ("pmhc_multimer", "clone_42", "TCR-B1", "class1_tcell_response", "tcell_response"),
     ]
     for ep_in, ta, tb, exp_stream, exp_ep in cases:

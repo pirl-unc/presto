@@ -179,6 +179,8 @@ _LINEAR_INTENSITY_UNITS: frozenset[str] = frozenset(
     {
         "arbitrary_intensity",
         "peak_area",
+        "peak_intensity",
+        "lfq_intensity",
         "tmt_reporter_intensity",
         "relative_abundance",
         "psm_count",
@@ -188,6 +190,7 @@ _LINEAR_INTENSITY_UNITS: frozenset[str] = frozenset(
 )
 _HITLIST_TCELL_FAMILY_MAP: dict[str, str] = {
     "pmhc_multimer": "pmhc_multimer",
+    "tcr_binding": "pmhc_multimer",
     "th1_cytokine": "soluble_factor_release",
     "th2_cytokine": "soluble_factor_release",
     "th17_cytokine": "soluble_factor_release",
@@ -614,130 +617,34 @@ class _ColumnarArrowRowStore:
         sp = str(row.get("split") or "train").strip().lower()
         sp_norm = "validation" if sp in ("val", "validation") else sp
         pep = str(row.get("peptide") or "").strip().upper()
-        val_raw = row.get("value")
-        val_f = float(val_raw) if (val_raw is not None and math.isfinite(float(val_raw))) else 1.0
         qual_norm = normalize_qualifier_strict(row.get("qualifier"))
         if qual_norm is None:
             raise ValueError(
                 f"Unsupported inequality qualifier {row.get('qualifier')!r} on observation "
                 f"{row.get('observation_id')!r} (refusing to coerce to '=')"
             )
-        qual_s = qual_norm
-        orig_val_preserved: float | None = None
-        orig_unit_preserved: str = ""
 
-        # Normalize units & quantitative MS log10/LOD conventions cleanly via shared contract (#260)
-        unit_l = _normalize_unit_token(raw_unit)
-        norm_unit = raw_unit
-        if ep in (
-            "ic50",
-            "kd",
-            "ec50",
-            "kd_via_ic50",
-            "kd_via_ec50",
-            "tap_ic50",
-            "half_life",
-            "koff",
-            "kon",
-            "tm",
-            "td50",
-        ):
-            val_f, norm_unit = convert_measurement_to_canonical(ep, val_f, raw_unit)
-            if ep == "half_life" and val_f == 0.0:
-                # NetMHCstabpan / IEDB SPA 37C subthreshold nondetection (0.0 h):
-                # left-censor below the 0.1 h (6.0 min) assay floor, matching corpus_builder.py!
-                orig_val_preserved = 0.0
-                orig_unit_preserved = raw_unit
-                val_f = 6.0
-                norm_unit = "min"
-                qual_s = "<"
-        elif ep in (
-            "elution_observation",
-            "untyped_mhc_ms_observation",
-            "bulk_observation",
-            "proteasome_observation",
-            "digest_observation",
-            "tap_transport",
-            "ms_response",
-            "qualitative_binding",
-            "tcell_response",
-            "tcr_binding",
-            "tcr_response",
-        ):
-            norm_unit = "binary"
-            qual_s = "="
-            vstat_l = str(row.get("value_status") or "").strip().lower()
-            val_fin = val_raw is not None and math.isfinite(float(val_raw))
-            if val_fin and float(val_raw) not in (0.0, 1.0):
-                orig_val_preserved = float(val_raw)
-                orig_unit_preserved = raw_unit
-            if ep in ("elution_observation", "untyped_mhc_ms_observation", "bulk_observation"):
-                val_f = 1.0
-            elif vstat_l in (
-                "negative",
-                "absent",
-                "not_detected",
-                "zero_reported",
-                "missing",
-                "missing_not_detected",
-                "below_lod",
-                "below_lloq",
-            ):
-                val_f = 0.0
-            elif not val_fin:
-                val_f = 1.0
-            else:
-                val_f = 1.0 if float(val_raw) > 0.0 else 0.0
-        elif ep == "ms_quantity:retention_time":
-            norm_unit = "min"
-        elif ep == "ms_quantity:ion_mobility":
-            norm_unit = "1/K0"
-        elif ep.startswith("elution_quantity:"):
-            vstat_l = str(row.get("value_status") or "").strip().lower()
-            val_finite = val_raw is not None and math.isfinite(float(val_raw))
-            is_lod = (
-                bool(row.get("is_below_lod"))
-                or vstat_l
-                in (
-                    "below_lod",
-                    "below_lloq",
-                    "zero_reported",
-                    "missing",
-                    "missing_not_detected",
-                    "not_detected",
-                )
-                or not val_finite
-            )
-            _log10_of_2 = 0.3010299956639812
-            if is_lod:
-                qual_s = "<"
-                lod_raw = row.get("lod_value")
-                lod_finite = lod_raw is not None and math.isfinite(float(lod_raw))
-                if lod_finite:
-                    lod_f = float(lod_raw)
-                    if "log2" in unit_l:
-                        val_f = lod_f * _log10_of_2
-                    elif unit_l in _LINEAR_INTENSITY_UNITS and lod_f > 0.0:
-                        val_f = math.log10(lod_f)
-                    else:
-                        val_f = lod_f
-                elif val_finite:
-                    vf = float(val_raw)
-                    if "log2" in unit_l:
-                        val_f = vf * _log10_of_2
-                    elif unit_l in _LINEAR_INTENSITY_UNITS and vf > 0.0:
-                        val_f = math.log10(vf)
-                    else:
-                        val_f = vf
-                else:
-                    val_f = 0.0
-                norm_unit = "log10_intensity"
-            elif "log2" in unit_l:
-                val_f = val_f * _log10_of_2
-                norm_unit = "log10_intensity"
-            elif unit_l in _LINEAR_INTENSITY_UNITS and val_f > 0.0:
-                val_f = math.log10(val_f)
-                norm_unit = "log10_intensity"
+        # Fail-closed target resolution: NEVER coerce NULL/is_below_lod to positive 1.0!
+        from .integrity_gates import resolve_target_fail_closed
+
+        resolved_tgt = resolve_target_fail_closed(
+            endpoint=ep,
+            raw_value=row.get("value"),
+            raw_unit=raw_unit,
+            qualifier=qual_norm,
+            is_below_lod=bool(row.get("is_below_lod")),
+            lod_value=row.get("lod_value"),
+            value_status=str(row.get("value_status") or ""),
+            detected=row.get("detected"),
+            observation_id=str(row.get("observation_id") or f"hl4:{idx}"),
+            linear_intensity_units=_LINEAR_INTENSITY_UNITS,
+            convert_physical_fn=convert_measurement_to_canonical,
+        )
+        val_f = resolved_tgt.value
+        norm_unit = resolved_tgt.unit
+        qual_s = resolved_tgt.qualifier
+        orig_val_preserved = resolved_tgt.raw_value_preserved
+        orig_unit_preserved = resolved_tgt.raw_unit_preserved
 
         ctx: dict[str, Any] = {}
         for ck in ("source_n", "source_c"):
@@ -796,12 +703,19 @@ class _ColumnarArrowRowStore:
         if sp_map:
             ctx["species"] = sp_map
 
-        # 10-axis MS protocol: single source of truth via data/biological_context.py
-        from .biological_context import extract_ms_assay_from_row
+        # 10-axis MS protocol & subcellular localization: single source of truth
+        from .biological_context import (
+            canonicalize_source_localization,
+            extract_ms_assay_from_row,
+        )
 
         ms_map = extract_ms_assay_from_row(row)
         if ms_map:
             ctx["ms_assay"] = ms_map
+
+        src_loc = canonicalize_source_localization(row.get("source_localization"))
+        if src_loc is not None:
+            ctx["source_localization"] = src_loc
 
         if bio.preparation:
             ctx["preparation"] = dict(bio.preparation)
@@ -880,8 +794,18 @@ class _ColumnarArrowRowStore:
             "perturbation_mode",
             "processing_stage",
             "substrate_protein_id",
+            "cut_boundary",
             "receptor_family",
             "receptor_gene",
+            "receptor_origin",
+            "pmhc_presentation_format",
+            "verification_assay",
+            "curation_confidence_tier",
+            "evidence_criteria",
+            "clonal_frequency",
+            "tcr_sequence_provenance",
+            "tcr_cdr3_alpha",
+            "tcr_cdr3_beta",
             "tcell_assay_family",
             "antigen_origin",
             "host_mhc_genotype",
@@ -889,6 +813,10 @@ class _ColumnarArrowRowStore:
             pv = row.get(pk)
             if pv is not None and pv != "" and pv != []:
                 prov[pk] = pv
+        if not prov.get("run_group_id") and prov.get("sample_id") is not None:
+            prov["run_group_id"] = f"sample_{prov['sample_id']}"
+        if not prov.get("source_protein") and prov.get("substrate_protein_id") is not None:
+            prov["source_protein"] = str(prov["substrate_protein_id"])
         if effector_tcr_name:
             prov["effector_tcr_name"] = effector_tcr_name
         if orig_val_preserved is not None:
@@ -925,7 +853,11 @@ class _ColumnarArrowRowStore:
             "provenance": prov,
         }
         if ep == "tcell_response":
-            raw_fam = str(row.get("tcell_assay_family") or ep_raw or "").strip().lower()
+            raw_fam = (
+                str(row.get("tcell_assay_family") or row.get("assay_family") or ep_raw or "")
+                .strip()
+                .lower()
+            )
             canon_fam = _HITLIST_TCELL_FAMILY_MAP.get(raw_fam) or _HITLIST_TCELL_FAMILY_MAP.get(
                 ep_raw.lower(), "soluble_factor_release"
             )
@@ -956,7 +888,7 @@ class _ColumnarArrowRowStore:
                     "detector": det_ok,
                     "review_status": rev_ok,
                 }
-        rg = row.get("run_group_id")
+        rg = prov.get("run_group_id") or row.get("run_group_id")
         if ep.startswith(("elution_quantity:", "ms_quantity:", "pmhc_quantity:")):
             if not source_ref:
                 raise ValueError(

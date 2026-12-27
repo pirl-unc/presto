@@ -241,29 +241,40 @@ def _row_precision_weight(row: Observation) -> float:
     return base
 
 
-def _yeast_arm_group_key(row: Observation) -> tuple[Any, ...]:
-    """Scope continuous yeast/RPLD ranking strictly within ``(source, arm_id, mhc_bag)``.
+def _row_sample_group_token(row: Observation) -> str:
+    """Return canonical sample/run scope key (``run_group_id`` -> ``arm_id`` -> ``sample_id``)."""
+    prov = row.provenance or {}
+    rg = prov.get("run_group_id") or prov.get("arm_id")
+    if rg:
+        return str(rg)
+    sid = prov.get("sample_id")
+    if sid is not None:
+        return f"sample_{sid}"
+    return ""
 
-    Prevents z-scores normalized per arm (e.g. Rappazzo ``-HLA-DM`` vs ``+HLA-DM``, or
-    Huisman monomer vs tetramer) from colliding inside the same pairwise/correlation group.
+
+def _yeast_arm_group_key(row: Observation) -> tuple[Any, ...]:
+    """Scope continuous yeast/RPLD ranking strictly within ``(source, sample/arm, unit, mhc_bag)``.
+
+    Prevents z-scores, selection rounds, read counts, or ``±HLA-DM`` arms from colliding inside
+    the same within-sample pairwise/correlation/LoD group.
     """
-    arm = str((row.provenance or {}).get("arm_id") or "")
-    return (row.source, arm, _mhc_bag_identity(row))
+    arm = _row_sample_group_token(row)
+    return (row.source, arm, row.unit or "", _mhc_bag_identity(row))
 
 
 def _yeast_xal_group_key(row: Observation) -> tuple[Any, ...]:
-    """Scope cross-allele yeast ranking by protocol cohort (keeping ±HLA-DM separated)."""
+    """Scope cross-allele yeast ranking by protocol cohort & unit (keeping ±HLA-DM separated)."""
     dm_pw = row.context.processing_pathways.get("class2_dm_editing")
     dm_st = dm_pw.state if dm_pw is not None else ""
-    return (row.source, dm_st, row.peptide)
+    return (row.source, dm_st, row.unit or "", row.peptide)
 
 
 def _quant_abund_group_key(row: Observation) -> tuple[Any, ...]:
-    """Group uncalibrated MS intensities strictly by ``run_group_id`` when present."""
-    prov = row.provenance or {}
-    rg = prov.get("run_group_id")
+    """Group uncalibrated MS intensities by ``run_group_id`` / ``sample_id`` when present."""
+    rg = _row_sample_group_token(row)
     if rg:
-        return (row.source, str(rg))
+        return (row.source, rg)
     return (row.source, _mhc_bag_identity(row))
 
 
@@ -315,6 +326,7 @@ class _V8BatchPlan:
     tap_pair_groups: int = 0
     proc_bn_w: float = 0.0
     proc_bc_w: float = 0.0
+    skip_positive_only_tcr_binding_bce: bool = False
 
 
 def _is_multi_register_strong_binder(row: Observation) -> bool:
@@ -388,7 +400,23 @@ def _build_v8_plan(
     *,
     famo_balancer: FAMOBalancer | None = None,
     split_affinity_by_class: bool = False,
+    has_tcr_infonce: bool = False,
 ) -> _V8BatchPlan:
+    from ..data.assay_routing import is_endolysosomal_observation
+
+    tcr_bind_pos = sum(
+        1
+        for r in rows
+        if r.endpoint == "tcr_binding" and r.value is not None and float(r.value) >= 0.5
+    )
+    tcr_bind_neg = sum(
+        1
+        for r in rows
+        if r.endpoint == "tcr_binding" and r.value is not None and float(r.value) < 0.5
+    )
+    # When tcr_binding is positive-only (VDJdb) and symmetric InfoNCE is active, supervise
+    # tcr_binding strictly via balanced InfoNCE rather than all-positive BCE (prevents +inf drift).
+    skip_pos_tcr_bind_bce = bool(has_tcr_infonce and tcr_bind_pos > 0 and tcr_bind_neg == 0)
     aff_reg_w = qual_w = stab_w = proc_w = tap_reg_w = proc_bn_w = proc_bc_w = 0.0
     elut_w = qabund_cal_w = msdet_w = ms_im_w = tc_w = 0.0
     tap_y: list[float] = []
@@ -479,7 +507,7 @@ def _build_v8_plan(
         elif ep.startswith("pmhc_quantity:nk_"):
             rec_k = ep.split("pmhc_quantity:nk_", 1)[1]
             nk_y.append(float(row.value))
-            nk_g.append((row.source, rec_k, _mhc_bag_identity(row)))
+            nk_g.append((row.source, _row_sample_group_token(row), rec_k, _mhc_bag_identity(row)))
             nk_xrec_g.append((row.source, row.peptide, _mhc_bag_identity(row)))
         elif ep.startswith("pmhc_quantity:"):
             qc = _qualifier_code(row.qualifier)
@@ -507,7 +535,9 @@ def _build_v8_plan(
             if prov.get("yield_z") is not None:
                 py_y.append(float(prov["yield_z"]))
                 py_g.append((row.source, str(row.context.enzyme or "none")))
-            if ep == "digest_observation":
+            if ep in ("digest_observation", "proteasome_observation") and not (
+                is_endolysosomal_observation(row)
+            ):
                 cb = str(prov.get("cut_boundary") or "").lower()
                 if cb in ("both", "n_term") and not bool(row.context.n_terminus):
                     proc_bn_w += w
@@ -539,7 +569,7 @@ def _build_v8_plan(
                 ms_g.append((row.source,))
         elif ep.startswith("ms_quantity:") and row.value is not None:
             # Strictly MHC-free continuous MS physics (retention_time, ion_mobility, synthetic MS1)
-            gk_ms = (row.source, str(prov.get("run_group_id") or row.source), ep)
+            gk_ms = (row.source, _row_sample_group_token(row) or row.source, ep)
             ms_y.append(float(row.value))
             ms_g.append(gk_ms)
             if ep == "ms_quantity:ion_mobility":
@@ -548,14 +578,19 @@ def _build_v8_plan(
                 ms_rt_y.append(float(row.value))
                 ms_rt_g.append(gk_ms)
         elif ep in ("tcell_response", "tcr_binding", "tcr_response"):
-            tc_w += w
-            if row.mhc:
-                fam = row.tcell_track.family if row.tcell_track is not None else ep
-                st_k = _study_scope_key(row)
-                tc_y.append(observation_target(row))
-                tc_g.append(
-                    (_mhc_bag_identity(row), fam, st_k) if st_k else (_mhc_bag_identity(row), fam)
-                )
+            if ep == "tcr_binding" and skip_pos_tcr_bind_bce:
+                pass
+            else:
+                tc_w += w
+                if row.mhc:
+                    fam = row.tcell_track.family if row.tcell_track is not None else ep
+                    st_k = _study_scope_key(row)
+                    tc_y.append(observation_target(row))
+                    tc_g.append(
+                        (_mhc_bag_identity(row), fam, st_k)
+                        if st_k
+                        else (_mhc_bag_identity(row), fam)
+                    )
 
         if (
             row.mhc
@@ -658,6 +693,7 @@ def _build_v8_plan(
         tap_pair_groups=tap_pg,
         proc_bn_w=proc_bn_w,
         proc_bc_w=proc_bc_w,
+        skip_positive_only_tcr_binding_bce=skip_pos_tcr_bind_bce,
     )
 
 
@@ -703,7 +739,7 @@ def _pack_v8_atomic_microbatches(
         elif ep.startswith("pmhc_quantity:nk_") and r.value is not None:
             rk = ep.split("pmhc_quantity:nk_", 1)[1]
             bm = _mhc_bag_identity(r)
-            keys.append(("nk_r", r.source, rk, bm))
+            keys.append(("nk_r", r.source, _row_sample_group_token(r), rk, bm))
             keys.append(("nk_x", r.source, r.peptide, bm))
         elif ep.startswith("pmhc_quantity:") and r.value is not None:
             keys.append(("y_s", _yeast_arm_group_key(r)))
@@ -722,7 +758,7 @@ def _pack_v8_atomic_microbatches(
         elif ep in _MS_DETECT_EPS and (r.provenance or {}).get("ms1_intensity_z") is not None:
             keys.append(("ms_s", r.source))
         elif ep.startswith("ms_quantity:") and r.value is not None:
-            rg_ms = str((r.provenance or {}).get("run_group_id") or r.source)
+            rg_ms = _row_sample_group_token(r) or r.source
             keys.append(("msq_s", r.source, rg_ms, ep))
         elif ep in ("tcell_response", "tcr_binding", "tcr_response") and r.mhc:
             fam = r.tcell_track.family if r.tcell_track is not None else ep
@@ -875,6 +911,8 @@ def _compute_v8_chunk(
     row_best_q0 = b["row_best_q0"]
     cand_m4 = b["cand_mhc4d_ids"]
 
+    from ..data.assay_routing import is_endolysosomal_observation
+
     for idx, row in enumerate(rows):
         if row.value is None:
             continue
@@ -903,7 +941,7 @@ def _compute_v8_chunk(
             rk = ep.split("pmhc_quantity:nk_", 1)[1]
             nk_i.append(idx)
             nk_y.append(float(row.value))
-            nk_g.append((row.source, rk, _mhc_bag_identity(row)))
+            nk_g.append((row.source, _row_sample_group_token(row), rk, _mhc_bag_identity(row)))
             nk_xg.append((row.source, row.peptide, _mhc_bag_identity(row)))
         elif ep.startswith("pmhc_quantity:"):
             qc = _qualifier_code(row.qualifier)
@@ -943,7 +981,9 @@ def _compute_v8_chunk(
                 py_i.append(idx)
                 py_y.append(float(prov["yield_z"]))
                 py_g.append((row.source, str(row.context.enzyme or "none")))
-            if ep == "digest_observation":
+            if ep in ("digest_observation", "proteasome_observation") and not (
+                is_endolysosomal_observation(row)
+            ):
                 cb = str(prov.get("cut_boundary") or "").lower()
                 if cb in ("both", "n_term") and not bool(row.context.n_terminus):
                     pbn_i.append(idx)
@@ -996,7 +1036,7 @@ def _compute_v8_chunk(
                 msc_y.append(float(prov["ms1_intensity_z"]))
                 msc_g.append((row.source,))
         elif ep.startswith("ms_quantity:") and row.value is not None:
-            gk_ms = (row.source, str(prov.get("run_group_id") or row.source), ep)
+            gk_ms = (row.source, _row_sample_group_token(row) or row.source, ep)
             msc_i.append(idx)
             msc_y.append(float(row.value))
             msc_g.append(gk_ms)
@@ -1008,17 +1048,22 @@ def _compute_v8_chunk(
                 ms_rt_i.append(idx)
                 ms_rt_g.append(gk_ms)
         elif ep in ("tcell_response", "tcr_binding", "tcr_response"):
-            tc_i.append(idx)
-            tc_y.append(observation_target(row))
-            tc_w.append(w)
-            if row.mhc:
-                fam = row.tcell_track.family if row.tcell_track is not None else ep
-                st_k = _study_scope_key(row)
-                tc_g.append(
-                    (_mhc_bag_identity(row), fam, st_k) if st_k else (_mhc_bag_identity(row), fam)
-                )
+            if ep == "tcr_binding" and plan.skip_positive_only_tcr_binding_bce:
+                pass
             else:
-                tc_g.append(None)
+                tc_i.append(idx)
+                tc_y.append(observation_target(row))
+                tc_w.append(w)
+                if row.mhc:
+                    fam = row.tcell_track.family if row.tcell_track is not None else ep
+                    st_k = _study_scope_key(row)
+                    tc_g.append(
+                        (_mhc_bag_identity(row), fam, st_k)
+                        if st_k
+                        else (_mhc_bag_identity(row), fam)
+                    )
+                else:
+                    tc_g.append(None)
 
         bc = row_best_q0[idx]
         if (
@@ -2476,9 +2521,14 @@ def compute_v8_tcr_infonce_loss(
     )
     zb_in = z_bind.detach() if model.config.detach_q5_upstream else z_bind
     if model.config.recog_peptide_tcr_surface and isinstance(q0.get("pos_w"), torch.Tensor):
+        tcr_w_in = (
+            q0["tcr_surface_w"]
+            if isinstance(q0.get("tcr_surface_w"), torch.Tensor)
+            else q0["pos_w"]
+        )
         zb_in = zb_in + model._encode_recog_peptide_tcr_surface(
             [r.peptide for r in selected],
-            q0["pos_w"],
+            tcr_w_in,
             device=dev,
             dtype=dt,
         )
@@ -2615,6 +2665,7 @@ def compute_v8_enzyme_contrast_loss(
     dev = next(model.parameters()).device
     dt = next(model.parameters()).dtype
     z_proc = model._encode_processing_junctions(selected, device=dev, dtype=dt)  # (N, d)
+    z_proc_endo = model._last_z_proc_endo
     enz_seq_bag: list[str] = []
     enz_chunks: dict[str, tuple[str, ...]] = {}
     for enz in enz_names:
@@ -2633,7 +2684,19 @@ def compute_v8_enzyme_contrast_loss(
     enz_mat = torch.stack(enz_vecs_list, dim=0)  # (E, d)
     n_sel, d = z_proc.shape
     n_enz = enz_mat.size(0)
-    zp_e = z_proc.unsqueeze(1).expand(n_sel, n_enz, d).reshape(n_sel * n_enz, d)
+    zp_grid = z_proc.unsqueeze(1).expand(n_sel, n_enz, d)
+    if z_proc_endo is not None:
+        from ..data.assay_routing import is_endolysosomal_enzyme
+
+        endo_enz_flags = [is_endolysosomal_enzyme(enz) for enz in enz_names]
+        if any(endo_enz_flags):
+            endo_enz_mask = torch.tensor(endo_enz_flags, dtype=torch.bool, device=dev).view(
+                1, n_enz, 1
+            )
+            zp_grid = torch.where(
+                endo_enz_mask, z_proc_endo.unsqueeze(1).expand(n_sel, n_enz, d), zp_grid
+            )
+    zp_e = zp_grid.reshape(n_sel * n_enz, d)
     ez_e = enz_mat.unsqueeze(0).expand(n_sel, n_enz, d).reshape(n_sel * n_enz, d)
     z_pe = model.proc_enzyme_node(zp_e, ez_e)
     e_clv = model.output_types.embed_canonical("processing_cleavage", device=dev, dtype=dt)
@@ -3202,10 +3265,19 @@ def train_step_v8(
         else:
             loss_t.backward()
 
+    use_tcr = bool(rows and tcr_infonce_weight > 0.0)
+    tcr_sel: list[Observation] = []
+    tcr_seq_bag: list[str] = []
+    tcr_aux_bag: list[str] = []
+    if use_tcr:
+        tcr_sel, tcr_seq_bag, tcr_aux_bag, _ = _select_tcr_infonce_inputs(model, rows)
+        use_tcr = bool(tcr_sel)
+
     plan = _build_v8_plan(
         rows,
         famo_balancer=famo_balancer,
         split_affinity_by_class=bool(split_affinity_by_class),
+        has_tcr_infonce=use_tcr,
     )
     chunks = _pack_v8_atomic_microbatches(rows, micro_batch_max_rows)
     agg: dict[str, float] = {}
@@ -3249,13 +3321,6 @@ def train_step_v8(
     use_qad = bool(quant_allele_diff_pairs and quant_allele_diff_weight > 0.0)
     use_nest = bool(nested_sister_pairs and nested_consistency_weight > 0.0)
     use_aswap = bool(allele_swap_groups and allele_swap_weight > 0.0)
-    use_tcr = bool(rows and tcr_infonce_weight > 0.0)
-    tcr_sel: list[Observation] = []
-    tcr_seq_bag: list[str] = []
-    tcr_aux_bag: list[str] = []
-    if use_tcr:
-        tcr_sel, tcr_seq_bag, tcr_aux_bag, _ = _select_tcr_infonce_inputs(model, rows)
-        use_tcr = bool(tcr_sel)
 
     if use_qad or use_nest or use_aswap or use_tcr:
         shared_peps: list[str] = []

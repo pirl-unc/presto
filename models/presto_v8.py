@@ -4689,10 +4689,10 @@ class PhysiologicalContextEncoder(nn.Module):
                 seqs.extend(resolve_intervention_sequences(name))
             if ctx.enzyme and str(ctx.enzyme).lower() != "none":
                 seqs.extend(resolve_enzyme_sequences(str(ctx.enzyme)))
-            elif row.endpoint in ("tap_transport", "tap_ic50") or (
-                row.endpoint == "proteasome_observation" and not row.mhc
-            ):
+            elif row.endpoint in ("tap_transport", "tap_ic50"):
                 seqs.extend(resolve_enzyme_sequences("tap"))
+            elif row.endpoint == "proteasome_observation":
+                seqs.extend(resolve_enzyme_sequences("proteasome"))
         return seqs
 
     def _pool_protein_chunks(
@@ -6834,12 +6834,16 @@ class PrestoV8(nn.Module):
         for r_i, row in enumerate(rows):
             enz_s = str(row.context.enzyme or "none").lower()
             is_tap_ic50 = row.endpoint == "tap_ic50"
-            is_tap_bin = (
-                row.endpoint == "tap_transport"
-                or (enz_s == "tap" and not is_tap_ic50)
-                or (enz_s == "none" and row.endpoint == "proteasome_observation")
+            is_tap_bin = row.endpoint == "tap_transport" or (enz_s == "tap" and not is_tap_ic50)
+            eff_enz = (
+                "tap"
+                if (is_tap_ic50 or is_tap_bin)
+                else (
+                    "proteasome"
+                    if (enz_s == "none" and row.endpoint == "proteasome_observation")
+                    else enz_s
+                )
             )
-            eff_enz = "tap" if (is_tap_ic50 or is_tap_bin) else enz_s
             ei = enz_cache.get(eff_enz)
             if ei is None:
                 ei = len(uniq_enz_vecs)

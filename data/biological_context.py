@@ -43,18 +43,83 @@ _KO_PERTURBATION_MODES: frozenset[str] = frozenset(
 _DELIVERY_MAP: dict[str, str] = {
     "endogenous": "endogenous",
     "endogenous_processed": "endogenous",
+    "endogenous_mhc_presentation": "endogenous",
     "protein": "protein",
     "whole_protein": "protein",
     "whole_protein_or_organism": "protein",
+    "whole_antigen_uptake": "protein",
     "peptide": "peptide",
     "exogenous_peptide": "peptide",
+    "exogenous_peptide_loading": "peptide",
     "exogenous": "peptide",
+    "synthetic_peptide_library": "peptide",
     "preformed_pmhc": "preformed_pmhc",
     "preformed_pmhc_multimer": "preformed_pmhc",
+    "recombinant_pmhc": "preformed_pmhc",
+    "single_chain_trimer": "preformed_pmhc",
+    "none_preformed_pmhc": "preformed_pmhc",
+    "cell_free_pmhc_loading": "preformed_pmhc",
+    "covalent_sct_display": "preformed_pmhc",
     "multimer": "preformed_pmhc",
     "tetramer": "preformed_pmhc",
+    "other": "unknown",
     "unknown": "unknown",
 }
+
+_PROCESSING_PATHWAY_DELIVERY_FALLBACK: dict[str, str] = {
+    "endogenous_whole_cell": "endogenous",
+    "endogenous_mhc_presentation": "endogenous",
+    "exogenous_peptide_loading": "peptide",
+    "whole_antigen_uptake": "protein",
+    "purified_mhc_binding": "preformed_pmhc",
+    "cell_free_pmhc_loading": "preformed_pmhc",
+    "preformed_pmhc": "preformed_pmhc",
+    "none_preformed_pmhc": "preformed_pmhc",
+    "covalent_sct_display": "preformed_pmhc",
+}
+
+# Canonical HPA/UniProt -> Presto SOURCE_LOCALIZATIONS (data/modular.py)
+_SOURCE_LOCALIZATION_MAP: dict[str, str] = {
+    "cytosol": "cytosolic",
+    "cytosolic": "cytosolic",
+    "cytoplasm": "cytosolic",
+    "er": "er_lumen_signal",
+    "er_lumen": "er_lumen_signal",
+    "er_lumen_signal": "er_lumen_signal",
+    "golgi": "er_lumen_signal",
+    "plasma_membrane": "transmembrane",
+    "er_membrane": "transmembrane",
+    "transmembrane": "transmembrane",
+    "membrane": "transmembrane",
+    "endosome_lysosome": "endosomal",
+    "endosomal": "endosomal",
+    "endosome": "endosomal",
+    "lysosome": "endosomal",
+    "secreted": "secreted",
+    "extracellular": "secreted",
+    "nucleus": "nuclear",
+    "nuclear": "nuclear",
+    "mitochondria": "mitochondrial",
+    "mitochondrial": "mitochondrial",
+}
+
+
+def canonicalize_source_localization(raw: Any) -> str | None:
+    """Map Hitlist ``primary_subcellular_localization`` onto Presto ``SOURCE_LOCALIZATIONS``."""
+    if not raw:
+        return None
+    s = str(raw).strip().lower()
+    if not s or s in ("unknown", "none", "unspecified"):
+        return None
+    if s in _SOURCE_LOCALIZATION_MAP:
+        return _SOURCE_LOCALIZATION_MAP[s]
+    # Handle semicolon-delimited multi-localization strings by taking the first known compartment
+    for tok in s.split(";"):
+        hit = _SOURCE_LOCALIZATION_MAP.get(tok.strip())
+        if hit is not None:
+            return hit
+    return None
+
 
 # Canonical physiological cell-type mapping aligned with PrestoV8._CANONICAL_CELL_TYPES
 _DIRECT_CELL_TYPE_ALIASES: dict[str, str] = {
@@ -307,15 +372,24 @@ def infer_processing_enzyme(
     return None
 
 
-def canonicalize_delivery(raw_delivery: Any, *, override: str | None = None) -> str | None:
+def canonicalize_delivery(
+    raw_delivery: Any,
+    *,
+    override: str | None = None,
+    processing_pathway: Any = None,
+) -> str | None:
     if override:
         return override
-    if not raw_delivery:
-        return None
-    s = str(raw_delivery).strip().lower()
-    mapped = _DELIVERY_MAP.get(s, str(raw_delivery).strip())
-    if mapped in ("endogenous", "protein", "peptide", "preformed_pmhc", "unknown"):
-        return mapped
+    if raw_delivery:
+        s = str(raw_delivery).strip().lower()
+        mapped = _DELIVERY_MAP.get(s, str(raw_delivery).strip())
+        if mapped in ("endogenous", "protein", "peptide", "preformed_pmhc", "unknown"):
+            return mapped
+    if processing_pathway:
+        pw_l = str(processing_pathway).strip().lower()
+        fb = _PROCESSING_PATHWAY_DELIVERY_FALLBACK.get(pw_l)
+        if fb is not None:
+            return fb
     return None
 
 
@@ -504,6 +578,7 @@ def extract_sample_biology(
     delivery = canonicalize_delivery(
         row.get("delivery") or row.get("delivery_mode"),
         override=delivery_override,
+        processing_pathway=row.get("processing_pathway"),
     )
 
     prep_vals: dict[str, float] = {}

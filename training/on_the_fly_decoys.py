@@ -545,6 +545,25 @@ class OnTheFlyElutionDecoySampler:
             return True
         return self.apply_to_all_elution_positives
 
+    def _row_processing_or_bulk_decoy_mode(self, row: Observation) -> str | None:
+        """Return ``'bulk'`` or ``'endolysosomal'`` for positive-only streams needing OTF decoys."""
+        if row.value is None or float(row.value) < 0.5:
+            return None
+        if not (
+            self.apply_to_all_elution_positives
+            or row.provenance.get("requires_on_the_fly_decoys") is True
+            or (self.target_sources and row.source in self.target_sources)
+        ):
+            return None
+        if row.endpoint == "bulk_observation":
+            return "bulk"
+        if row.endpoint == "digest_observation":
+            from ..data.assay_routing import is_endolysosomal_observation
+
+            if is_endolysosomal_observation(row):
+                return "endolysosomal"
+        return None
+
     def _row_mhc_class(self, row: Observation) -> str:
         for m in row.mhc:
             cls = m.class_override or m.mhc_class
@@ -845,6 +864,72 @@ class OnTheFlyElutionDecoySampler:
         drop_p = self.matched_flank_dropout_p
         for row_idx, raw_row in enumerate(rows):
             if not self._row_needs_decoys(raw_row):
+                proc_bulk_mode = self._row_processing_or_bulk_decoy_mode(raw_row)
+                if proc_bulk_mode is not None:
+                    # Generate same-protein / proteome length-matched decoys (value=0.0, matched
+                    # enzyme & MS protocol) so bulk_observation and MEROPS endolysosomal_cleavage
+                    # never degenerate into all-positive (y=1.0) BCE!
+                    prot_key_pb = self._resolve_proteome_key(raw_row)
+                    parent_pid_pb = str(
+                        raw_row.provenance.get("source_protein")
+                        or raw_row.provenance.get("substrate_protein_id")
+                        or raw_row.provenance.get("protein_id")
+                        or ""
+                    )
+                    parent_seq_pb = self.by_pid.get(parent_pid_pb) or (
+                        self.by_pid.get(parent_pid_pb.split(".", 1)[0])
+                        if "." in parent_pid_pb
+                        else None
+                    )
+                    p_len_pb = max(5, len(raw_row.peptide))
+                    n_pb_target = 2
+                    n_pb_done = 0
+                    if parent_seq_pb is not None and len(parent_seq_pb) >= p_len_pb:
+                        for _ in range(n_pb_target):
+                            got_pb = self._sample_from_protein(
+                                parent_seq_pb, p_len_pb, rng, avoid_peptide=raw_row.peptide
+                            )
+                            if got_pb is not None:
+                                pep_b, sn_b, sc_b, nt_b, ct_b = got_pb
+                                out.append(
+                                    self._make_decoy_obs(
+                                        raw_row,
+                                        peptide=pep_b,
+                                        source_n=sn_b,
+                                        source_c=sc_b,
+                                        n_terminus=nt_b,
+                                        c_terminus=ct_b,
+                                        protein_id=parent_pid_pb,
+                                        method=f"{proc_bulk_mode}_same_protein_decoy",
+                                        mhc_class="II"
+                                        if proc_bulk_mode == "endolysosomal"
+                                        else "I",
+                                        loss_weight=decoy_w,
+                                    )
+                                )
+                                n_pb_done += 1
+                    for _ in range(n_pb_target - n_pb_done):
+                        got_up = self._sample_uniform_proteome(
+                            prot_key_pb, (p_len_pb,), rng, avoid_peptide=raw_row.peptide
+                        )
+                        if got_up is not None:
+                            pid_b, pep_b, sn_b, sc_b, nt_b, ct_b = got_up
+                            out.append(
+                                self._make_decoy_obs(
+                                    raw_row,
+                                    peptide=pep_b,
+                                    source_n=sn_b,
+                                    source_c=sc_b,
+                                    n_terminus=nt_b,
+                                    c_terminus=ct_b,
+                                    protein_id=pid_b,
+                                    method=f"{proc_bulk_mode}_proteome_decoy",
+                                    mhc_class="II" if proc_bulk_mode == "endolysosomal" else "I",
+                                    loss_weight=decoy_w,
+                                    rng=rng,
+                                )
+                            )
+                    continue
                 # Apply matched flank dropout symmetrically to quantitative MS elution rows too
                 # so hydrated positives & <LOD negatives never induce a missing-flank shortcut.
                 if (

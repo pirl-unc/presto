@@ -485,6 +485,23 @@ def _build_family_index(
         if "c_terminus" in snames
         else [None] * n
     )
+    # Hydrate exact experimental synthetic substrate flanks from precursor_peptide when present
+    if family == "processing" and "precursor_peptide" in snames:
+        raw_prec = [
+            str(x or "").strip().upper()
+            for x in sub["precursor_peptide"].cast(pa.string()).to_pylist()
+        ]
+        for i in range(n):
+            prec_p = raw_prec[i]
+            pep_p = raw_peps[i]
+            if prec_p and len(prec_p) > len(pep_p):
+                pos_sub = prec_p.find(pep_p)
+                if pos_sub >= 0 and all(ch in "ACDEFGHIKLMNPQRSTVWY" for ch in prec_p):
+                    raw_sn[i] = prec_p[max(0, pos_sub - 15) : pos_sub]
+                    end_sub = pos_sub + len(pep_p)
+                    raw_sc[i] = prec_p[end_sub : min(len(prec_p), end_sub + 15)]
+                    raw_nt[i] = pos_sub == 0
+                    raw_ct[i] = end_sub == len(prec_p)
     # Resolve enzymes per unique sample_id for processing_assays (O(n_samples), not O(n_rows)!)
     enz_by_sample: dict[int, str] = {}
     if family == "processing":

@@ -2867,7 +2867,7 @@ def run_presto_v6(
     tcell_mod_l2_weight: float = 0.0,
     boost_cls2_ba: bool = False,
     quant_pairwise_weight: float = 0.35,
-    enzyme_contrast_weight: float = 0.0,
+    enzyme_contrast_weight: float = 0.10,
     k_hard_cls2_max: int = -1,
     class2_parent_length_fraction: float = 0.0,
     monoallelic_cls2_warmup_frac: float = 0.0,
@@ -4209,16 +4209,23 @@ def run_presto_v6(
         w10_yeast_val = _cap_val_obs(hl_val.streams.get("yeast_display_binding"), w10_yv_cap)
         if len(y_tr) > 0:
             w10_yeast_buckets = (
-                list(y_tr.group_views_by_columns(("source", "first_mhc_id", "qualifier")))
-                if y_tr.has_column("first_mhc_id")
-                else list(
-                    y_tr.group_views_by_key(
-                        lambda _i, d: (
-                            str(d.get("source") or ""),
-                            str((d.get("mhc_ids") or [None])[0])
-                            if "mhc_ids" in d
-                            else (str((d.get("mhc") or [{}])[0].get("groove1", ""))[:16]),
-                            str(d.get("qualifier") or ""),
+                list(
+                    y_tr.group_views_by_columns(("source", "run_group_id", "unit", "first_mhc_id"))
+                )
+                if (y_tr.has_column("run_group_id") and y_tr.has_column("first_mhc_id"))
+                else (
+                    list(y_tr.group_views_by_columns(("source", "first_mhc_id", "qualifier")))
+                    if y_tr.has_column("first_mhc_id")
+                    else list(
+                        y_tr.group_views_by_key(
+                            lambda _i, d: (
+                                str(d.get("source") or ""),
+                                str((d.get("provenance") or {}).get("run_group_id") or ""),
+                                str(d.get("unit") or ""),
+                                str((d.get("mhc_ids") or [None])[0])
+                                if "mhc_ids" in d
+                                else (str((d.get("mhc") or [{}])[0].get("groove1", ""))[:16]),
+                            )
                         )
                     )
                 )
@@ -4235,7 +4242,11 @@ def run_presto_v6(
         )
         w10_nk_val = _cap_val_obs(hl_val.streams.get("nk_receptor_binding"), 12_000)
         if len(nk_tr) > 0:
-            w10_nk_buckets = list(nk_tr.group_views_by_columns(("source", "endpoint")))
+            w10_nk_buckets = (
+                list(nk_tr.group_views_by_columns(("source", "run_group_id", "endpoint")))
+                if nk_tr.has_column("run_group_id")
+                else list(nk_tr.group_views_by_columns(("source", "endpoint")))
+            )
         # When Wave 11 run-grouped qMS buckets are active on Hitlist 4-table/v2, keep
         # w10_qabund_buckets empty so quantitative_ms_abundance is owned by ONE unified
         # run-grouped pool (no duplicate bucketing, RAM, or double-counted epoch projections).
@@ -4754,6 +4765,7 @@ def run_presto_v6(
         w10_yeast_buckets,
         stream_name="yeast_display_binding",
         stratum_temperature=0.50,
+        examples_per_stratum_block=12,
         cyclic_without_replacement=_cyc,
         seed=int(seed) + 511,
     )
@@ -4761,6 +4773,7 @@ def run_presto_v6(
         w10_nk_buckets,
         stream_name="nk_receptor_binding",
         stratum_temperature=0.50,
+        examples_per_stratum_block=12,
         cyclic_without_replacement=_cyc,
         seed=int(seed) + 512,
     )
@@ -6178,6 +6191,11 @@ def run_presto_v6(
         step_rng_state = payload["rng_state"]
 
         if step == start_step + 1:
+            from presto.data.integrity_gates import (
+                audit_assembled_batch_integrity,
+                format_step0_endpoint_truth_table,
+            )
+
             cov = summarize_batch_input_output_coverage(
                 batch,
                 apc_rows=apc_batch,
@@ -6194,6 +6212,14 @@ def run_presto_v6(
                 f"indirect={cov['indirect_batches']}",
                 flush=True,
             )
+            step_audit = audit_assembled_batch_integrity(
+                batch,
+                has_tcr_infonce=bool(float(tcr_infonce_weight) > 0.0 and stg["enable_tcr"]),
+                strict_bce_negatives=True,
+                strict_scale_free_groups=False,
+            )
+            corpus_manifest["step1_label_integrity"] = step_audit
+            print(format_step0_endpoint_truth_table(step_audit), flush=True)
 
         if stg["stage_id"] != last_stage_id and progressive_curriculum:
             prev_stg_id = last_stage_id
@@ -7019,7 +7045,7 @@ def main(
     tcell_mod_l2_weight: float = 0.0,
     boost_cls2_ba: bool = False,
     quant_pairwise_weight: float = 0.35,
-    enzyme_contrast_weight: float = 0.0,
+    enzyme_contrast_weight: float = 0.10,
     k_hard_cls2_max: int = -1,
     class2_parent_length_fraction: float = 0.0,
     monoallelic_cls2_warmup_frac: float = 0.0,

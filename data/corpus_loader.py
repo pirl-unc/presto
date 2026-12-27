@@ -580,9 +580,8 @@ def _build_columnar_arrow_pool(
         units_l = raw_unit_col.to_pylist()
         recs_l = raw_rec_col.to_pylist()
         nals_l = n_al_col.to_pylist()
-        has_tcr_cols = "tcr_alpha" in names and "tcr_beta" in names
-        ta_l = raw_ta_col.to_pylist() if has_tcr_cols else [""] * n
-        tb_l = raw_tb_col.to_pylist() if has_tcr_cols else [""] * n
+        ta_l = raw_ta_col.to_pylist() if "tcr_alpha" in names else [""] * n
+        tb_l = raw_tb_col.to_pylist() if "tcr_beta" in names else [""] * n
         ep_list = [
             normalize_hitlist_endpoint_name(
                 str(m or ""),
@@ -591,9 +590,7 @@ def _build_columnar_arrow_pool(
                 receptor_gene=str(rg or ""),
                 has_mhc=bool(na and int(na) > 0),
                 has_tcr_aa=(
-                    has_tcr_cols
-                    and _is_canonical_aa_seq(ta, min_len=6)
-                    and _is_canonical_aa_seq(tb, min_len=6)
+                    _is_canonical_aa_seq(ta, min_len=6) or _is_canonical_aa_seq(tb, min_len=6)
                 ),
             )
             for m, e, u, rg, na, ta, tb in zip(
@@ -2809,7 +2806,7 @@ def load_hitlist_unified_export(
                 if mids_i
                 else (str(raw_cls[i] or "U").upper())
             )
-            has_tcr = _is_canonical_aa_seq(tcr_a_col[i], min_len=6) and _is_canonical_aa_seq(
+            has_tcr = _is_canonical_aa_seq(tcr_a_col[i], min_len=6) or _is_canonical_aa_seq(
                 tcr_b_col[i], min_len=6
             )
             ep_raw_i = str(eps[i] or "")

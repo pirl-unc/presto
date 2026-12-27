@@ -132,6 +132,7 @@ _PROCESSING_KEEP_ENDPOINTS: frozenset[str] = frozenset(
         "tap_ic50",
         "tap_affinity",
         "tap_transport",
+        "class2_cell_free_detection",
         "mhc_capture_detection",
         "mhc_capture_intensity",
     }
@@ -256,6 +257,9 @@ class HitlistV2LoadPolicy:
     compute_rank_gauss_scores: bool = False
     il_holdout_modalities: tuple[str, ...] = ()
     il_holdout_val_mod: int = 10
+    exclude_cdr3fix_failed: bool = True
+    exclude_synthetic_phage_tcr: bool = True
+    verify_integrity: bool = True
 
 
 def is_hitlist_v2_release_dir(path: str | Path) -> bool:
@@ -737,16 +741,35 @@ def _join_contrast_arm_b_columns(contrasts: Any, samples: Any) -> Any:
     return out
 
 
+def _load_protein_localization_columns(release_dir: Path) -> Any | None:
+    """Read only ``(protein_id, primary_subcellular_localization)`` from ``proteins.parquet``."""
+    prot_path = release_dir / "proteins.parquet"
+    if not prot_path.is_file():
+        return None
+    import pyarrow.parquet as pq
+
+    names = set(pq.read_schema(prot_path).names)
+    loc_col = (
+        "primary_subcellular_localization"
+        if "primary_subcellular_localization" in names
+        else ("subcellular_localization" if "subcellular_localization" in names else None)
+    )
+    if loc_col is None or "protein_id" not in names:
+        return None
+    return pq.read_table(prot_path, columns=["protein_id", loc_col])
+
+
 class _PrimaryMappingIndex:
     """Compact C++ dictionary-join lookup built from ``peptide_mappings.parquet`` (is_primary)."""
 
-    def __init__(self, mapping_table: Any) -> None:
+    def __init__(self, mapping_table: Any, proteins_loc_table: Any | None = None) -> None:
         self._peps: Any = None
         self._sn: Any = None
         self._sc: Any = None
         self._nt: Any = None
         self._ct: Any = None
         self._pid: Any = None
+        self._loc: Any = None
         self._dict_map: dict[str, tuple[str, str, bool, bool]] = {}
         if mapping_table is None or int(mapping_table.num_rows) == 0:
             return
@@ -804,12 +827,37 @@ class _PrimaryMappingIndex:
             if "protein_id" in names
             else pa.array([-1] * int(dedup.num_rows), type=pa.int32())
         )
+        if proteins_loc_table is not None and int(proteins_loc_table.num_rows) > 0:
+            p_names = set(proteins_loc_table.schema.names)
+            loc_col = (
+                "primary_subcellular_localization"
+                if "primary_subcellular_localization" in p_names
+                else ("subcellular_localization" if "subcellular_localization" in p_names else None)
+            )
+            if loc_col is not None and "protein_id" in p_names:
+                from .biological_context import canonicalize_source_localization
+
+                p_ids = proteins_loc_table["protein_id"].cast(pa.int32()).combine_chunks()
+                raw_loc = pc.fill_null(
+                    proteins_loc_table[loc_col].cast(pa.string()), ""
+                ).combine_chunks()
+                loc_dict = pc.dictionary_encode(raw_loc)
+                canon_dict = pa.array(
+                    [
+                        canonicalize_source_localization(v) or ""
+                        for v in loc_dict.dictionary.to_pylist()
+                    ],
+                    type=pa.string(),
+                )
+                p_canon_loc = pc.take(canon_dict, loc_dict.indices)
+                pid_pos = pc.index_in(self._pid, value_set=p_ids)
+                self._loc = pc.fill_null(pc.take(p_canon_loc, pid_pos), "")
 
     def __len__(self) -> int:
         return int(len(self._peps)) if self._peps is not None else 0
 
     def attach_to_table(self, table: Any) -> tuple[Any, int]:
-        """Attach ``source_n``, ``source_c``, ``n_terminus``, ``c_terminus``, ``protein_id``."""
+        """Attach flanks, termini, ``protein_id``, and ``source_localization``."""
         if table is None or int(table.num_rows) == 0 or self._peps is None:
             return table, 0
         import pyarrow as pa
@@ -833,14 +881,20 @@ class _PrimaryMappingIndex:
         ct = pc.fill_null(pc.take(self._ct, pos), False)
         pid = pc.fill_null(pc.take(self._pid, pos), -1)
 
-        out = table
-        for col_name, arr in (
+        cols_to_attach: list[tuple[str, Any]] = [
             ("source_n", sn),
             ("source_c", sc),
             ("n_terminus", nt),
             ("c_terminus", ct),
             ("protein_id", pid),
-        ):
+        ]
+        if self._loc is not None:
+            cols_to_attach.append(
+                ("source_localization", pc.fill_null(pc.take(self._loc, pos), ""))
+            )
+
+        out = table
+        for col_name, arr in cols_to_attach:
             if col_name in out.schema.names:
                 out = out.set_column(out.schema.get_field_index(col_name), col_name, arr)
             else:
@@ -914,7 +968,10 @@ class HitlistV2SharedContext:
         manifest = dict(getattr(rel, "manifest", {}) or {})
         mhc_by_id, mhc_tuple, id_to_slot = _load_v2_mhc_catalog(rel.mhc)
         samples_table = rel.samples
-        pmap_idx = _PrimaryMappingIndex(rel.peptide_mappings)
+        pmap_idx = _PrimaryMappingIndex(
+            rel.peptide_mappings,
+            proteins_loc_table=_load_protein_localization_columns(d),
+        )
         return cls(
             release_dir=d,
             rel=rel,
@@ -1060,10 +1117,20 @@ def _deduplicate_ms_presence_table(table: Any) -> tuple[Any, int]:
 def _compute_within_sample_rank_gauss_column(sample_ids: Any, intensities: Any) -> Any:
     """Vectorized within-sample Rank-Gauss transform ``Phi^-1(rank / (N_s + 1))`` (#243 Obj 3)."""
     import pyarrow as pa
+    import pyarrow.compute as _pc_mod
 
     from .ms_intensity_pairs import compute_within_sample_rank_gauss
 
-    sids = np.asarray(sample_ids.to_numpy(zero_copy_only=False), dtype=np.int64)
+    pc: Any = _pc_mod
+    if pa.types.is_string(sample_ids.type) or pa.types.is_large_string(sample_ids.type):
+        sids = (
+            pc.dictionary_encode(sample_ids)
+            .combine_chunks()
+            .indices.to_numpy(zero_copy_only=False)
+            .astype(np.int64, copy=False)
+        )
+    else:
+        sids = np.asarray(sample_ids.to_numpy(zero_copy_only=False), dtype=np.int64)
     vals = np.asarray(
         intensities.cast(pa.float64()).to_numpy(zero_copy_only=False), dtype=np.float64
     )
@@ -1162,7 +1229,10 @@ def load_hitlist_v2_release(
         manifest = dict(getattr(rel, "manifest", {}) or {})
         mhc_by_id, mhc_tuple, id_to_slot = _load_v2_mhc_catalog(rel.mhc)
         samples_raw = rel.samples
-        pmap_idx = _PrimaryMappingIndex(rel.peptide_mappings)
+        pmap_idx = _PrimaryMappingIndex(
+            rel.peptide_mappings,
+            proteins_loc_table=_load_protein_localization_columns(d),
+        )
 
     excl_pref = tuple(str(s).strip().lower() for s in pol.exclude_mhc_species if str(s).strip())
     excl_mhc_ids = {
@@ -1201,12 +1271,18 @@ def load_hitlist_v2_release(
         "unsupported_endpoint": 0,
         "deferred_cell_free_capture_or_ordinal": 0,
         "deferred_ordinal_surface_stabilization": 0,
+        "deferred_kinetic_timecourse": 0,
         "unmutated_mhc_deletion_construct": 0,
+        "unmutated_receptor_variant": 0,
         "rpld_zero_intensity": 0,
         "allele_level_no_peptide": 0,
         "deferred_chaperone_score": 0,
         "untyped_mhc_skipped": 0,
         "nonpositive_log_target": 0,
+        "null_value_not_below_lod": 0,
+        "merops_short_c_flank": 0,
+        "cdr3fix_qc_failed": 0,
+        "synthetic_phage_tcr_library": 0,
         "unsupported_unit": 0,
         "unsupported_qualifier": 0,
         "missing_quantity_reference": 0,
@@ -1232,9 +1308,23 @@ def load_hitlist_v2_release(
 
     stream_tables: dict[str, list[Any]] = {}
 
+    def _stamp_run_group_id(tbl: Any) -> Any:
+        if tbl is None or int(tbl.num_rows) == 0:
+            return tbl
+        t_names = set(tbl.schema.names)
+        if "run_group_id" not in t_names and "sample_id" in t_names:
+            s_str = pc.binary_join_element_wise(
+                pa.scalar("sample_"),
+                pc.fill_null(tbl["sample_id"].cast(pa.string()), "0"),
+                pa.scalar(""),
+            )
+            tbl = tbl.append_column("run_group_id", s_str)
+        return tbl
+
     def _add_stream(sname: str, tbl: Any) -> None:
         if tbl is None or int(tbl.num_rows) == 0:
             return
+        tbl = _stamp_run_group_id(tbl)
         # Quarantine quantitative rows lacking BOTH dataset_id and study_id (#274)
         if sname in _QUANTITY_CONTRACT_STREAMS:
             t_names = set(tbl.schema.names)
@@ -1349,6 +1439,12 @@ def load_hitlist_v2_release(
                     sub_t = sub_t.append_column(
                         "qualifier", pa.array(["="] * n_s, type=pa.string())
                     )
+                    if "is_below_lod" in sub_t.schema.names:
+                        sub_t = sub_t.set_column(
+                            sub_t.schema.get_field_index("is_below_lod"),
+                            "is_below_lod",
+                            pa.array([False] * n_s, type=pa.bool_()),
+                        )
                     _add_stream(sname, sub_t)
 
             # 1b. Quantitative MS abundance: detected+positive intensity & reported_lloq bounds
@@ -1424,9 +1520,29 @@ def load_hitlist_v2_release(
                     qms_tbl = qms_tbl.append_column(
                         "value_status", pc.if_else(q_det, "observed", "below_lloq")
                     )
+                    # Scope quantitative MS run_group_id by (sample_id, intensity_unit) so samples
+                    # reporting multiple intensity scales (e.g. peak_area + arbitrary_intensity)
+                    # never mix scales inside within-run ranking/correlation/Rank-Gauss!
+                    if (
+                        "run_group_id" not in qms_tbl.schema.names
+                        and "sample_id" in qms_tbl.schema.names
+                    ):
+                        q_rg = pc.binary_join_element_wise(
+                            pa.scalar("sample_"),
+                            pc.fill_null(qms_tbl["sample_id"].cast(pa.string()), "0"),
+                            pa.scalar(":"),
+                            q_unit,
+                            pa.scalar(""),
+                        )
+                        qms_tbl = qms_tbl.append_column("run_group_id", q_rg)
                     if pol.compute_rank_gauss_scores:
+                        rg_key = (
+                            qms_tbl["run_group_id"]
+                            if "run_group_id" in qms_tbl.schema.names
+                            else qms_tbl["sample_id"]
+                        )
                         rg_col = _compute_within_sample_rank_gauss_column(
-                            qms_tbl["sample_id"],
+                            rg_key,
                             pc.if_else(
                                 q_det,
                                 qms_tbl["intensity"].cast(pa.float64()),
@@ -1436,7 +1552,7 @@ def load_hitlist_v2_release(
                         qms_tbl = qms_tbl.append_column("ms1_rank_gauss", rg_col)
                     _add_stream("quantitative_ms_abundance", qms_tbl)
 
-            # 1c. Retention Time & TIMS Ion Mobility (all charge states kept!)
+            # 1c. Retention Time & TIMS Ion Mobility (all charge states kept, strictly detected!)
             has_rt_col = "retention_time_min" in ms_names
             has_irt_col = "irt" in ms_names
             if has_rt_col or has_irt_col:
@@ -1448,7 +1564,7 @@ def load_hitlist_v2_release(
                 if has_rt_col:
                     rt_min = mhc_ms["retention_time_min"].cast(pa.float64())
                     rt_v = pc.if_else(pc.fill_null(pc.is_finite(rt_v), False), rt_v, rt_min)
-                rt_ok = pc.fill_null(pc.is_finite(rt_v), False)
+                rt_ok = pc.and_(det_m, pc.fill_null(pc.is_finite(rt_v), False))
                 rt_tbl = mhc_ms.filter(rt_ok).combine_chunks()
                 if int(rt_tbl.num_rows) > 0:
                     rt_vals = rt_v.filter(rt_ok)
@@ -1461,11 +1577,20 @@ def load_hitlist_v2_release(
                     rt_tbl = rt_tbl.append_column(
                         "qualifier", pa.array(["="] * n_r, type=pa.string())
                     )
+                    if "is_below_lod" in rt_tbl.schema.names:
+                        rt_tbl = rt_tbl.set_column(
+                            rt_tbl.schema.get_field_index("is_below_lod"),
+                            "is_below_lod",
+                            pa.array([False] * n_r, type=pa.bool_()),
+                        )
                     _add_stream("ms_retention_time", rt_tbl)
 
             if "ion_mobility_inv_k0" in ms_names:
                 im_v = mhc_ms["ion_mobility_inv_k0"].cast(pa.float64())
-                im_ok = pc.fill_null(pc.and_(pc.is_finite(im_v), pc.greater(im_v, 0.0)), False)
+                im_ok = pc.and_(
+                    det_m,
+                    pc.fill_null(pc.and_(pc.is_finite(im_v), pc.greater(im_v, 0.0)), False),
+                )
                 im_tbl = mhc_ms.filter(im_ok).combine_chunks()
                 if int(im_tbl.num_rows) > 0:
                     n_im = int(im_tbl.num_rows)
@@ -1481,6 +1606,12 @@ def load_hitlist_v2_release(
                     im_tbl = im_tbl.append_column(
                         "qualifier", pa.array(["="] * n_im, type=pa.string())
                     )
+                    if "is_below_lod" in im_tbl.schema.names:
+                        im_tbl = im_tbl.set_column(
+                            im_tbl.schema.get_field_index("is_below_lod"),
+                            "is_below_lod",
+                            pa.array([False] * n_im, type=pa.bool_()),
+                        )
                     _add_stream("ms_ion_mobility", im_tbl)
 
     # 2. bulk_ms_peptides -> bulk_proteomics_digests (strictly MHC-free) + optional RT/IM
@@ -1524,6 +1655,12 @@ def load_hitlist_v2_release(
                     b_keep = b_keep.append_column(
                         "qualifier", pa.array(["="] * nb, type=pa.string())
                     )
+                    if "is_below_lod" in b_keep.schema.names:
+                        b_keep = b_keep.set_column(
+                            b_keep.schema.get_field_index("is_below_lod"),
+                            "is_below_lod",
+                            pa.array([False] * nb, type=pa.bool_()),
+                        )
                     _add_stream("bulk_proteomics_digests", b_keep)
 
     # 3. pmhc_assays -> quant affinity (I/II), qual binding (I/II), stability, yeast display
@@ -1599,6 +1736,16 @@ def load_hitlist_v2_release(
                     if "value" in pmhc.schema.names
                     else [None] * int(pmhc.num_rows)
                 )
+                blod_pm = (
+                    [bool(x) if x is not None else False for x in pmhc["is_below_lod"].to_pylist()]
+                    if "is_below_lod" in pmhc.schema.names
+                    else [False] * int(pmhc.num_rows)
+                )
+                lod_pm = (
+                    pmhc["lod_value"].to_pylist()
+                    if "lod_value" in pmhc.schema.names
+                    else [None] * int(pmhc.num_rows)
+                )
                 det_pm = (
                     [str(x or "") for x in pmhc["assay_detector"].to_pylist()]
                     if "assay_detector" in pmhc.schema.names
@@ -1672,9 +1819,14 @@ def load_hitlist_v2_release(
                     ep_canon = dec.canonical_endpoint
                     if ep_canon in _PHYSICAL_MEASUREMENT_ENDPOINTS:
                         v_i = vals_pm[i]
-                        if v_i is None or not math.isfinite(float(v_i)):
-                            quarantine_counts["unsupported_unit"] += 1
-                            continue
+                        v_fin = v_i is not None and math.isfinite(float(v_i))
+                        if not v_fin:
+                            l_i = lod_pm[i]
+                            if blod_pm[i] and l_i is not None and math.isfinite(float(l_i)):
+                                v_i = l_i
+                            else:
+                                quarantine_counts["null_value_not_below_lod"] += 1
+                                continue
                         if (
                             ep_canon
                             in ("ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50", "koff", "kon")
@@ -1695,6 +1847,12 @@ def load_hitlist_v2_release(
                             unit_cache[ukey] = uok
                         if not uok:
                             quarantine_counts["unsupported_unit"] += 1
+                            continue
+                    else:
+                        v_i = vals_pm[i]
+                        v_fin = v_i is not None and math.isfinite(float(v_i))
+                        if (not v_fin) and (not blod_pm[i]):
+                            quarantine_counts["null_value_not_below_lod"] += 1
                             continue
                     if (
                         ep_s in ("mhc_capture_intensity", "mhc_capture_detection")
@@ -1791,6 +1949,11 @@ def load_hitlist_v2_release(
                 if "value" in proc.schema.names
                 else [None] * int(proc.num_rows)
             )
+            blod_pr = (
+                [bool(x) if x is not None else False for x in proc["is_below_lod"].to_pylist()]
+                if "is_below_lod" in proc.schema.names
+                else [False] * int(proc.num_rows)
+            )
             det_pr = (
                 [str(x or "") for x in proc["assay_detector"].to_pylist()]
                 if "assay_detector" in proc.schema.names
@@ -1823,6 +1986,7 @@ def load_hitlist_v2_release(
             )
             direct_proc_idxs: list[int] = []
             elut_cap_by_s: dict[str, list[int]] = {}
+            cf_elut_by_s: dict[str, list[int]] = {}
             nonms_cap_idxs: list[int] = []
             for i, (ep_s, u_s) in enumerate(zip(eps_pr, units_pr, strict=True)):
                 if ep_s in ("mhc_capture_detection", "mhc_capture_intensity"):
@@ -1844,28 +2008,171 @@ def load_hitlist_v2_release(
                         q_key = dec.quarantine_reason or "unsupported_endpoint"
                         quarantine_counts[q_key] = quarantine_counts.get(q_key, 0) + 1
                     elif not dec.includes_ms_flyability:
+                        v_i = vals_pr[i]
+                        if (v_i is None or not math.isfinite(float(v_i))) and not blod_pr[i]:
+                            quarantine_counts["null_value_not_below_lod"] += 1
+                            continue
                         nonms_cap_idxs.append(i)
                     else:
                         sn_el = dec.stream_hint or (
                             "class2_elution_ms" if is_c2_pr[i] else "class1_elution_ms"
                         )
                         elut_cap_by_s.setdefault(sn_el, []).append(i)
+                elif ep_s == "class2_cell_free_detection":
+                    if use_il_proc and splits_pr[i] not in ("val", "validation"):
+                        continue
+                    if not mids_pr[i]:
+                        quarantine_counts["untyped_mhc_skipped"] += 1
+                        continue
+                    sn_cf = "class2_elution_ms" if is_c2_pr[i] else "class1_elution_ms"
+                    cf_elut_by_s.setdefault(sn_cf, []).append(i)
                 elif ep_s in _DEFERRED_PROCESSING_CHAPERONE_ENDPOINTS:
                     quarantine_counts["allele_level_no_peptide"] += 1
                 elif ep_s in _PROCESSING_KEEP_ENDPOINTS:
+                    v_i = vals_pr[i]
+                    v_fin = v_i is not None and math.isfinite(float(v_i))
+                    if (not v_fin) and (not blod_pr[i]):
+                        quarantine_counts["null_value_not_below_lod"] += 1
+                        continue
+                    if ep_s == "tap_ic50" and (not v_fin or float(v_i) <= 0.0):
+                        quarantine_counts["nonpositive_log_target"] += 1
+                        continue
                     direct_proc_idxs.append(i)
                 else:
                     quarantine_counts["unsupported_endpoint"] += 1
 
             if direct_proc_idxs:
                 sub_pr = proc.take(pa.array(direct_proc_idxs, type=pa.int32()))
-                sub_pr = _apply_v2_il_holdout_filter(
-                    sub_pr,
-                    modality="antigen_processing",
-                    canon_splits=canon_splits,
-                    policy=pol,
+                # 4a. Hydrate experimental synthetic precursor_peptide flanks (ERAP/proteasome),
+                #     align MEROPS 8-mer P4..P1|P1'..P4' scissile bonds to N-term cut junction,
+                #     and stamp explicit cut_boundary for proc_n_boundary_proj/proc_c_boundary_proj!
+                n_sp = int(sub_pr.num_rows)
+                p_names = set(sub_pr.schema.names)
+                pep_l = [str(x or "").strip().upper() for x in sub_pr["peptide"].to_pylist()]
+                ep_l = [str(x or "").strip().lower() for x in sub_pr["endpoint"].to_pylist()]
+                prec_l = (
+                    [str(x or "").strip().upper() for x in sub_pr["precursor_peptide"].to_pylist()]
+                    if "precursor_peptide" in p_names
+                    else [""] * n_sp
                 )
-                _add_stream("antigen_processing_cleavage", sub_pr)
+                sn_l = (
+                    [str(x or "").strip().upper() for x in sub_pr["source_n"].to_pylist()]
+                    if "source_n" in p_names
+                    else [""] * n_sp
+                )
+                sc_l = (
+                    [str(x or "").strip().upper() for x in sub_pr["source_c"].to_pylist()]
+                    if "source_c" in p_names
+                    else [""] * n_sp
+                )
+                nt_l = (
+                    [bool(x) if x is not None else False for x in sub_pr["n_terminus"].to_pylist()]
+                    if "n_terminus" in p_names
+                    else [False] * n_sp
+                )
+                ct_l = (
+                    [bool(x) if x is not None else False for x in sub_pr["c_terminus"].to_pylist()]
+                    if "c_terminus" in p_names
+                    else [False] * n_sp
+                )
+                new_pep: list[str] = []
+                new_sn: list[str] = []
+                new_sc: list[str] = []
+                new_nt: list[bool] = []
+                new_ct: list[bool] = []
+                new_cb: list[str] = []
+                keep_pr_rows: list[int] = []
+                for idx_p in range(n_sp):
+                    ep_p = ep_l[idx_p]
+                    pep_p = pep_l[idx_p]
+                    sn_p = sn_l[idx_p]
+                    sc_p = sc_l[idx_p]
+                    nt_p = nt_l[idx_p]
+                    ct_p = ct_l[idx_p]
+                    prec_p = prec_l[idx_p]
+                    cb_p = ""
+                    if ep_p == "endolysosomal_cleavage":
+                        # MEROPS 8-mer is P4-P3-P2-P1 | P1'-P2'-P3'-P4' (scissile bond at idx 4).
+                        # Shift so the exact scissile bond sits at the N-terminal junction (P1|P1').
+                        if len(pep_p) == 8:
+                            if len(sc_p) >= 4:
+                                sn_p = (sn_p + pep_p[:4])[-15:]
+                                pep_p = pep_p[4:] + sc_p[:8]
+                                sc_p = sc_p[8:23]
+                                nt_p = False
+                                cb_p = "n_term"
+                            else:
+                                quarantine_counts["merops_short_c_flank"] += 1
+                                continue
+                        elif len(pep_p) < int(pol.min_peptide_len):
+                            quarantine_counts["merops_short_c_flank"] += 1
+                            continue
+                    else:
+                        if prec_p and len(prec_p) > len(pep_p):
+                            pos_sub = prec_p.find(pep_p)
+                            if pos_sub >= 0 and _is_canonical_aa_seq(prec_p):
+                                sn_p = prec_p[max(0, pos_sub - 15) : pos_sub]
+                                end_sub = pos_sub + len(pep_p)
+                                sc_p = prec_p[end_sub : min(len(prec_p), end_sub + 15)]
+                                nt_p = pos_sub == 0
+                                ct_p = end_sub == len(prec_p)
+                        if ep_p in (
+                            "erap_endpoint_fraction",
+                            "erap_trimming_rate",
+                            "erap_time_course",
+                        ):
+                            cb_p = "n_term"
+                        elif ep_p == "proteasome_cleavage":
+                            cb_p = "both"
+                    keep_pr_rows.append(idx_p)
+                    new_pep.append(pep_p)
+                    new_sn.append(sn_p)
+                    new_sc.append(sc_p)
+                    new_nt.append(nt_p)
+                    new_ct.append(ct_p)
+                    new_cb.append(cb_p)
+                if keep_pr_rows:
+                    if len(keep_pr_rows) < n_sp:
+                        sub_pr = sub_pr.take(pa.array(keep_pr_rows, type=pa.int32()))
+                    for cname, arr_v in (
+                        ("peptide", pa.array(new_pep, type=pa.string())),
+                        ("source_n", pa.array(new_sn, type=pa.string())),
+                        ("source_c", pa.array(new_sc, type=pa.string())),
+                        ("n_terminus", pa.array(new_nt, type=pa.bool_())),
+                        ("c_terminus", pa.array(new_ct, type=pa.bool_())),
+                        ("cut_boundary", pa.array(new_cb, type=pa.string())),
+                    ):
+                        if cname in sub_pr.schema.names:
+                            sub_pr = sub_pr.set_column(
+                                sub_pr.schema.get_field_index(cname), cname, arr_v
+                            )
+                        else:
+                            sub_pr = sub_pr.append_column(cname, arr_v)
+                    sub_pr = _apply_v2_il_holdout_filter(
+                        sub_pr,
+                        modality="antigen_processing",
+                        canon_splits=canon_splits,
+                        policy=pol,
+                    )
+                    _add_stream("antigen_processing_cleavage", sub_pr)
+            for sn_cf, idxs in cf_elut_by_s.items():
+                sub_cf = proc.take(pa.array(idxs, type=pa.int32()))
+                n_cf = int(sub_cf.num_rows)
+                if n_cf > 0:
+                    for cname, arr_v in (
+                        ("endpoint", pa.array(["elution_observation"] * n_cf, type=pa.string())),
+                        ("value", pa.array([1.0] * n_cf, type=pa.float64())),
+                        ("unit", pa.array(["binary"] * n_cf, type=pa.string())),
+                        ("qualifier", pa.array(["="] * n_cf, type=pa.string())),
+                        ("delivery_mode", pa.array(["peptide"] * n_cf, type=pa.string())),
+                    ):
+                        if cname in sub_cf.schema.names:
+                            sub_cf = sub_cf.set_column(
+                                sub_cf.schema.get_field_index(cname), cname, arr_v
+                            )
+                        else:
+                            sub_cf = sub_cf.append_column(cname, arr_v)
+                    _add_stream(sn_cf, sub_cf)
             for sn_el, idxs in elut_cap_by_s.items():
                 sub_el = proc.take(pa.array(idxs, type=pa.int32()))
                 n_el = int(sub_el.num_rows)
@@ -1946,12 +2253,65 @@ def load_hitlist_v2_release(
                 if (use_il_nk and "split" in rec.schema.names)
                 else [""] * int(rec.num_rows)
             )
+            pmode_rc = (
+                [str(x or "").strip().lower() for x in rec["perturbation_mode"].to_pylist()]
+                if "perturbation_mode" in rec.schema.names
+                else [""] * int(rec.num_rows)
+            )
+            units_rc = (
+                [str(x or "").strip().lower() for x in rec["unit"].to_pylist()]
+                if "unit" in rec.schema.names
+                else [""] * int(rec.num_rows)
+            )
+            vals_rc = (
+                rec["value"].to_pylist()
+                if "value" in rec.schema.names
+                else [None] * int(rec.num_rows)
+            )
+            blod_rc = (
+                [bool(x) if x is not None else False for x in rec["is_below_lod"].to_pylist()]
+                if "is_below_lod" in rec.schema.names
+                else [False] * int(rec.num_rows)
+            )
+            rorig_rc = (
+                [str(x or "").strip().lower() for x in rec["receptor_origin"].to_pylist()]
+                if "receptor_origin" in rec.schema.names
+                else [""] * int(rec.num_rows)
+            )
+            evid_rc = (
+                rec["evidence_criteria"].to_pylist()
+                if "evidence_criteria" in rec.schema.names
+                else [None] * int(rec.num_rows)
+            )
             by_rc: dict[str, list[int]] = {}
             for i, rf in enumerate(rf_list):
                 if not has_mhc_rc[i]:
                     quarantine_counts["untyped_mhc_skipped"] += 1
                     continue
+                v_r = vals_rc[i]
+                if (v_r is None or not math.isfinite(float(v_r))) and not blod_rc[i]:
+                    quarantine_counts["null_value_not_below_lod"] += 1
+                    continue
+                evid_i = evid_rc[i]
+                if pol.exclude_cdr3fix_failed and evid_i:
+                    if any(str(tok) == "qc:cdr3fix_failed" for tok in evid_i):
+                        quarantine_counts["cdr3fix_qc_failed"] += 1
+                        continue
+                if pol.exclude_synthetic_phage_tcr and rorig_rc[i] in (
+                    "phage_display_library",
+                    "phage_display_mutagenesis_library",
+                ):
+                    quarantine_counts["synthetic_phage_tcr_library"] += 1
+                    continue
                 if rf in ("nkg2a_cd94", "nkg2c_cd94", "kir"):
+                    # Generalized #221 guard: quarantine point-mutant innate receptors whose
+                    # catalog receptor_gene still points to the wild-type sequence (and their
+                    # constant 1.0 normalized_binding_vs_wt single-peptide WT reference controls).
+                    if pmode_rc[i] == "allotype_variant" or (
+                        units_rc[i] == "normalized_binding_vs_wt"
+                    ):
+                        quarantine_counts["unmutated_receptor_variant"] += 1
+                        continue
                     by_rc.setdefault("nk_receptor_binding", []).append(i)
                 elif use_il_nk and splits_rc[i] not in ("val", "validation"):
                     continue
@@ -2008,6 +2368,13 @@ def load_hitlist_v2_release(
         total_loaded += int(merged.num_rows)
 
     receipt["quarantined_rows"] = {k: v for k, v in quarantine_counts.items() if v > 0}
+    if pol.verify_integrity:
+        from .integrity_gates import audit_pool_label_parity, audit_within_sample_groups
+
+        receipt["integrity_audit"] = {
+            "label_parity": audit_pool_label_parity(pools),
+            "within_sample_groups": audit_within_sample_groups(pools),
+        }
     proteins_path = d / "proteins.parquet"
     return HitlistUnifiedExport(
         export_dir=d,

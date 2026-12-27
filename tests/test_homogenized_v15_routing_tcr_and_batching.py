@@ -41,8 +41,23 @@ def _tiny_v8() -> PrestoV8:
 
 
 def test_declarative_assay_routing_separates_non_ms_rpld_and_whole_cell() -> None:
-    # 1. Non-MS TAPBPR fluorescence polarization (mP) -> MS-free exogenous pmhc_quantity
+    # 1a. Non-MS cell-free fluorescence polarization capture -> MS-free exogenous pmhc_quantity
     dec_fp = resolve_assay_route(
+        "antigen_processing",
+        "mhc_capture_intensity",
+        raw_unit="mP",
+        assay_detector="fluorescence_polarization_competition",
+        processing_pathway="cell_free_chaperone",
+        has_mhc=True,
+        value=5.2,
+    )
+    assert dec_fp.canonical_endpoint == "pmhc_quantity:cell_free_capture"
+    assert dec_fp.includes_ms_flyability is False
+    assert dec_fp.includes_processing is False
+    assert dec_fp.delivery_override == "peptide"
+
+    # 1b. TAPBPR kinetic dissociation time-courses (mcshan_morozov_2021_tapbpr) -> quarantined
+    dec_tp_tc = resolve_assay_route(
         "antigen_processing",
         "mhc_capture_intensity",
         raw_unit="mP",
@@ -51,10 +66,8 @@ def test_declarative_assay_routing_separates_non_ms_rpld_and_whole_cell() -> Non
         has_mhc=True,
         value=5.2,
     )
-    assert dec_fp.canonical_endpoint == "pmhc_quantity:cell_free_capture"
-    assert dec_fp.includes_ms_flyability is False
-    assert dec_fp.includes_processing is False
-    assert dec_fp.delivery_override == "peptide"
+    assert dec_tp_tc.canonical_endpoint is None
+    assert dec_tp_tc.quarantine_reason == "deferred_kinetic_timecourse"
 
     # 2. Whole-cell LC-MS capture (e.g. chicken / HLA-G IP-MS) -> endogenous binary elution
     dec_wc = resolve_assay_route(
