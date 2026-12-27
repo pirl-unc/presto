@@ -2778,6 +2778,17 @@ def run_presto_v6(
     indirect_ms_rank_gauss_weight: float = 0.0,
     indirect_ms_double_diff_weight: float = 0.0,
     indirect_ms_asymmetric_lod_weight: float = 0.0,
+    indirect_proc_same_substrate_weight: float = 0.0,
+    indirect_proc_rank_weight: float = 0.0,
+    indirect_proc_rank_gauss_weight: float = 0.0,
+    indirect_proc_double_diff_weight: float = 0.0,
+    indirect_yeast_offset_weight: float = 0.0,
+    indirect_yeast_rank_weight: float = 0.0,
+    indirect_yeast_rank_gauss_weight: float = 0.0,
+    indirect_yeast_double_diff_weight: float = 0.0,
+    indirect_nk_rank_weight: float = 0.0,
+    indirect_nk_rank_gauss_weight: float = 0.0,
+    indirect_nk_double_diff_weight: float = 0.0,
 ) -> dict[str, Any]:
     import gc
 
@@ -4288,6 +4299,50 @@ def run_presto_v6(
                 flush=True,
             )
 
+    from presto.training.indirect_assay_objectives import IndirectAssayObjectivesConfig
+
+    indirect_assay_cfg = IndirectAssayObjectivesConfig(
+        processing_same_substrate_weight=float(indirect_proc_same_substrate_weight),
+        processing_rank_weight=float(indirect_proc_rank_weight),
+        processing_rank_gauss_weight=float(indirect_proc_rank_gauss_weight),
+        processing_double_diff_weight=float(indirect_proc_double_diff_weight),
+        yeast_offset_weight=float(indirect_yeast_offset_weight),
+        yeast_rank_weight=float(indirect_yeast_rank_weight),
+        yeast_rank_gauss_weight=float(indirect_yeast_rank_gauss_weight),
+        yeast_double_diff_weight=float(indirect_yeast_double_diff_weight),
+        nk_rank_weight=float(indirect_nk_rank_weight),
+        nk_rank_gauss_weight=float(indirect_nk_rank_gauss_weight),
+        nk_double_diff_weight=float(indirect_nk_double_diff_weight),
+    )
+    indirect_assay_sampler: Any | None = None
+    if indirect_assay_cfg.any_enabled and hl_staged_dir is not None:
+        from presto.data.hitlist_v2_loader import (
+            HitlistV2LoadPolicy,
+            is_hitlist_v2_release_dir,
+        )
+        from presto.data.indirect_assay_pairs import IndirectAssaySampler
+
+        if is_hitlist_v2_release_dir(hl_staged_dir):
+            _ias_pol = HitlistV2LoadPolicy(
+                splits=("train",),
+                allow_test_split=False,
+                max_reference_year=(
+                    int(max_reference_year) if int(max_reference_year) > 0 else None
+                ),
+                include_unknown_reference_year=bool(include_unknown_reference_year),
+                exclude_mhc_species=("gallus", "canis"),
+                exclude_predicted_restriction=bool(exclude_predicted_restriction),
+            )
+            indirect_assay_sampler = IndirectAssaySampler.from_hitlist_v2_release(
+                hl_staged_dir,
+                policy=_ias_pol,
+                protected=hl_protected,
+            )
+            print(
+                f"[v6] Indirect assay sampler (#278: proc/yeast/NK) active: "
+                f"{indirect_assay_sampler.summary()}",
+                flush=True,
+            )
     e2_lens = elut_ii.column_numpy("peptide_len")
     e2_nals = elut_ii.column_numpy("n_alleles")
     elut_ii_short = elut_ii.filter_view(e2_lens <= 14)
@@ -5723,6 +5778,11 @@ def run_presto_v6(
             if (indirect_ms_sampler is not None and stg["enable_elution"])
             else None
         )
+        indirect_assay_batch = (
+            indirect_assay_sampler.sample_bundle(rng)
+            if (indirect_assay_sampler is not None and stg["enable_q0"])
+            else None
+        )
         return {
             "stg": stg,
             "batch": batch,
@@ -5739,6 +5799,7 @@ def run_presto_v6(
             "qad_batch": qad_batch,
             "teacher_batch": teacher_batch,
             "indirect_ms_batch": indirect_ms_batch,
+            "indirect_assay_batch": indirect_assay_batch,
             "rng_state": rng.getstate(),
         }
 
@@ -5759,6 +5820,7 @@ def run_presto_v6(
         qad_batch = payload["qad_batch"]
         teacher_batch = payload["teacher_batch"]
         indirect_ms_batch = payload.get("indirect_ms_batch")
+        indirect_assay_batch = payload.get("indirect_assay_batch")
         step_rng_state = payload["rng_state"]
 
         if stg["stage_id"] != last_stage_id and progressive_curriculum:
@@ -5901,6 +5963,10 @@ def run_presto_v6(
                         indirect_ms_batch=indirect_ms_batch,
                         indirect_ms_config=(
                             indirect_ms_cfg if indirect_ms_cfg.any_enabled else None
+                        ),
+                        indirect_assay_batch=indirect_assay_batch,
+                        indirect_assay_config=(
+                            indirect_assay_cfg if indirect_assay_cfg.any_enabled else None
                         ),
                         stage_anchor=stage_anchor if stg["stage_id"] >= 3 else None,
                         stage_anchor_weight=(
@@ -6563,6 +6629,17 @@ def main(
     indirect_ms_rank_gauss_weight: float = 0.0,
     indirect_ms_double_diff_weight: float = 0.0,
     indirect_ms_asymmetric_lod_weight: float = 0.0,
+    indirect_proc_same_substrate_weight: float = 0.0,
+    indirect_proc_rank_weight: float = 0.0,
+    indirect_proc_rank_gauss_weight: float = 0.0,
+    indirect_proc_double_diff_weight: float = 0.0,
+    indirect_yeast_offset_weight: float = 0.0,
+    indirect_yeast_rank_weight: float = 0.0,
+    indirect_yeast_rank_gauss_weight: float = 0.0,
+    indirect_yeast_double_diff_weight: float = 0.0,
+    indirect_nk_rank_weight: float = 0.0,
+    indirect_nk_rank_gauss_weight: float = 0.0,
+    indirect_nk_double_diff_weight: float = 0.0,
 ) -> None:
     res = run_presto_v6.remote(
         run_name=run_name,
@@ -6735,5 +6812,16 @@ def main(
         indirect_ms_rank_gauss_weight=indirect_ms_rank_gauss_weight,
         indirect_ms_double_diff_weight=indirect_ms_double_diff_weight,
         indirect_ms_asymmetric_lod_weight=indirect_ms_asymmetric_lod_weight,
+        indirect_proc_same_substrate_weight=indirect_proc_same_substrate_weight,
+        indirect_proc_rank_weight=indirect_proc_rank_weight,
+        indirect_proc_rank_gauss_weight=indirect_proc_rank_gauss_weight,
+        indirect_proc_double_diff_weight=indirect_proc_double_diff_weight,
+        indirect_yeast_offset_weight=indirect_yeast_offset_weight,
+        indirect_yeast_rank_weight=indirect_yeast_rank_weight,
+        indirect_yeast_rank_gauss_weight=indirect_yeast_rank_gauss_weight,
+        indirect_yeast_double_diff_weight=indirect_yeast_double_diff_weight,
+        indirect_nk_rank_weight=indirect_nk_rank_weight,
+        indirect_nk_rank_gauss_weight=indirect_nk_rank_gauss_weight,
+        indirect_nk_double_diff_weight=indirect_nk_double_diff_weight,
     )
     print(json.dumps(res, indent=2))
