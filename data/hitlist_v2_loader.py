@@ -37,13 +37,22 @@ from typing import Any
 
 import numpy as np
 
-from .arrow_pool import ArrowObservationPool, _is_canonical_aa_seq
+from .arrow_pool import (
+    ArrowObservationPool,
+    _is_canonical_aa_seq,
+    convert_measurement_to_canonical,
+    normalize_qualifier_strict,
+    resolve_hitlist_endpoint_strict,
+)
 from .corpus_loader import (
+    _PHYSICAL_MEASUREMENT_ENDPOINTS,
+    _QUANTITY_CONTRACT_STREAMS,
     HitlistUnifiedExport,
     _build_columnar_arrow_pool,
     _compact_arrow_table_lossless,
     _filter_table_by_protected,
     _holdout_species_keep_mask,
+    _normalize_split_request,
 )
 from .ectodomain import ensure_4domain_mhc
 from .hitlist_normalizer import HitlistMSProtocolNormalizer, PeptideFlankHydrator
@@ -280,10 +289,17 @@ def _open_v2_release(release_dir: Path) -> Any:
 def _load_v2_mhc_catalog(
     mhc_table: Any,
 ) -> tuple[dict[int, MHCInput], tuple[MHCInput, ...], dict[int, int]]:
-    """Build ``(mhc_by_id, mhc_tuple, id_to_slot)`` from Hitlist v2 ``mhc.parquet``."""
+    """Build ``(mhc_by_id, mhc_tuple, id_to_slot)`` from Hitlist v2 ``mhc.parquet`` (#247)."""
     mhc_by_id: dict[int, MHCInput] = {}
+    seen_ids: set[int] = set()
     for row in mhc_table.to_pylist():
         mid = int(row["mhc_id"])
+        if mid in seen_ids:
+            raise ValueError(
+                f"Duplicate mhc_id={mid} detected in Hitlist v2 mhc catalog "
+                "(catalog IDs must be strictly unique, #247)."
+            )
+        seen_ids.add(mid)
         g1 = str(row.get("groove1") or "").strip().upper()
         g2 = str(row.get("groove2") or "").strip().upper()
         if not g1 or not g2:
@@ -336,22 +352,25 @@ def _filter_samples_table(samples: Any, policy: HitlistV2LoadPolicy) -> Any:
     names = set(samples.schema.names)
     mask = pa.array([True] * n, type=pa.bool_())
 
-    req_splits = {str(s).strip().lower() for s in policy.splits if str(s).strip()}
-    if "test" in req_splits and not policy.allow_test_split:
-        raise ValueError(
-            "Refusing to load split='test' when policy.allow_test_split=False "
-            "(strict test_accessed=False invariant!)."
-        )
-    if req_splits and "split" in names:
-        norm_targets = set(req_splits)
-        if "val" in norm_targets or "validation" in norm_targets:
-            norm_targets |= {"val", "validation"}
+    canon_splits = {
+        _normalize_split_request(s, allow_test_split=bool(policy.allow_test_split))
+        for s in policy.splits
+        if str(s).strip()
+    }
+    if "split" in names:
         sp_c = pc.utf8_lower(
             pc.utf8_trim_whitespace(pc.fill_null(samples["split"].cast(pa.string()), ""))
         )
-        mask = pc.and_(
-            mask, pc.fill_null(pc.is_in(sp_c, value_set=pa.array(sorted(norm_targets))), False)
-        )
+        if not policy.allow_test_split:
+            # Always exclude explicitly sealed test samples unless authorized (#244)
+            mask = pc.and_(mask, pc.fill_null(pc.not_equal(sp_c, "test"), False))
+        if canon_splits:
+            norm_targets = set(canon_splits)
+            if "validation" in norm_targets:
+                norm_targets.add("val")
+            mask = pc.and_(
+                mask, pc.fill_null(pc.is_in(sp_c, value_set=pa.array(sorted(norm_targets))), False)
+            )
 
     if policy.max_reference_year is not None and "reference_year" in names:
         yr = samples["reference_year"].cast(pa.int32())
@@ -689,8 +708,12 @@ def _deduplicate_ms_presence_table(table: Any) -> tuple[Any, int]:
             pep_col,
             pc.fill_null(table["peptide"].cast(pa.string()), ""),
         )
-    st_enc = pc.dictionary_encode(study_col).combine_chunks()
-    p_enc = pc.dictionary_encode(pep_col).combine_chunks()
+    st_enc = pc.dictionary_encode(study_col)
+    if hasattr(st_enc, "combine_chunks"):
+        st_enc = st_enc.combine_chunks()
+    p_enc = pc.dictionary_encode(pep_col)
+    if hasattr(p_enc, "combine_chunks"):
+        p_enc = p_enc.combine_chunks()
     st_ids = st_enc.indices.to_numpy(zero_copy_only=False)
     p_ids = p_enc.indices.to_numpy(zero_copy_only=False)
 
@@ -848,8 +871,13 @@ def load_hitlist_v2_release(
             f"Not a valid Hitlist v2 open_release directory (missing {_V2_REQUIRED_FILES}): {d}"
         )
     pol = policy if policy is not None else HitlistV2LoadPolicy()
-    req_splits = {str(s).strip().lower() for s in pol.splits}
-    is_val_req = bool(req_splits <= {"val", "validation"})
+    canon_splits = {
+        _normalize_split_request(s, allow_test_split=bool(pol.allow_test_split))
+        for s in pol.splits
+        if str(s).strip()
+    }
+    is_val_req = bool(canon_splits == {"validation"})
+    is_test_accessed = bool("test" in canon_splits)
 
     rel = _open_v2_release(d)
     manifest = dict(getattr(rel, "manifest", {}) or {})
@@ -878,10 +906,17 @@ def load_hitlist_v2_release(
     # eager Python dict hydrator to avoid inflating a redundant 2.47M-entry Python dict at load!
     flank_hydrator: PeptideFlankHydrator | None = None
 
+    quarantine_counts: dict[str, int] = {
+        "unsupported_endpoint": 0,
+        "unsupported_unit": 0,
+        "unsupported_qualifier": 0,
+        "missing_quantity_reference": 0,
+        "relative_ratio_in_intensity": 0,
+    }
     receipt: dict[str, Any] = {
         "loader": "hitlist_v2_open_release",
         "schema_version": manifest.get("schema_version", 2),
-        "test_accessed": bool("test" in req_splits),
+        "test_accessed": is_test_accessed,
         "samples_loaded": int(samples_filt.num_rows),
         "mhc_catalog_size": len(mhc_by_id),
         "primary_peptide_mappings": len(pmap_idx),
@@ -893,13 +928,48 @@ def load_hitlist_v2_release(
         "contaminants_dropped": 0,
         "flanks_joined_rows": {},
         "stream_row_counts": {},
+        "quarantined_rows": {},
     }
 
     stream_tables: dict[str, list[Any]] = {}
 
     def _add_stream(sname: str, tbl: Any) -> None:
-        if tbl is not None and int(tbl.num_rows) > 0:
-            stream_tables.setdefault(sname, []).append(_compact_arrow_table_lossless(tbl))
+        if tbl is None or int(tbl.num_rows) == 0:
+            return
+        # Quarantine quantitative rows lacking BOTH dataset_id and study_id (#274)
+        if sname in _QUANTITY_CONTRACT_STREAMS:
+            t_names = set(tbl.schema.names)
+            n_t = int(tbl.num_rows)
+            ds_ok = (
+                pc.greater(
+                    pc.utf8_length(
+                        pc.utf8_trim_whitespace(
+                            pc.fill_null(tbl["dataset_id"].cast(pa.string()), "")
+                        )
+                    ),
+                    0,
+                )
+                if "dataset_id" in t_names
+                else pa.array([False] * n_t, type=pa.bool_())
+            )
+            st_ok = (
+                pc.greater(
+                    pc.utf8_length(
+                        pc.utf8_trim_whitespace(pc.fill_null(tbl["study_id"].cast(pa.string()), ""))
+                    ),
+                    0,
+                )
+                if "study_id" in t_names
+                else pa.array([False] * n_t, type=pa.bool_())
+            )
+            has_ref = pc.or_(ds_ok, st_ok)
+            n_ok = int(pc.sum(pc.fill_null(has_ref, False)).as_py() or 0)
+            if n_ok < n_t:
+                quarantine_counts["missing_quantity_reference"] += n_t - n_ok
+                tbl = tbl.filter(pc.fill_null(has_ref, False))
+                if int(tbl.num_rows) == 0:
+                    return
+        stream_tables.setdefault(sname, []).append(_compact_arrow_table_lossless(tbl))
 
     # 1. mhc_ms_peptides -> presence (I/II/untyped), quantitative abundance, RT, IM
     mhc_ms_raw = rel.mhc_ms_peptides(sample_ids=sample_ids_arr)
@@ -989,6 +1059,20 @@ def load_hitlist_v2_release(
                     pc.and_(det_m, prim_m),
                     pc.fill_null(pc.and_(pc.is_finite(int_f), pc.greater(int_f, 0.0)), False),
                 )
+                # Exclude relative log2_fold_change / ratio units from single-sample intensity
+                if "intensity_unit" in ms_names:
+                    iu_l = pc.utf8_lower(
+                        pc.utf8_trim_whitespace(
+                            pc.fill_null(mhc_ms["intensity_unit"].cast(pa.string()), "")
+                        )
+                    )
+                    is_rel_ratio = pc.is_in(
+                        iu_l, value_set=pa.array(["log2_fold_change", "ratio_or_fold_change"])
+                    )
+                    quarantine_counts["relative_ratio_in_intensity"] += int(
+                        pc.sum(pc.and_(det_int, is_rel_ratio)).as_py() or 0
+                    )
+                    det_int = pc.and_(det_int, pc.invert(is_rel_ratio))
                 if pol.include_reported_lloq_censored and "lod_value" in ms_names:
                     lod_f = mhc_ms["lod_value"].cast(pa.float64())
                     rep_lloq = pc.and_(
@@ -1165,10 +1249,55 @@ def load_hitlist_v2_release(
                 pmhc = pmhc.filter(pc.invert(pc.and_(is_stab, is_bad_pmid))).combine_chunks()
 
             if int(pmhc.num_rows) > 0:
+                # Quarantine unsupported qualifiers (#262) before dispatch
+                if "qualifier" in pmhc.schema.names:
+                    q_enc = pc.dictionary_encode(
+                        pc.fill_null(pmhc["qualifier"].cast(pa.string()), "")
+                    )
+                    if hasattr(q_enc, "combine_chunks"):
+                        q_enc = q_enc.combine_chunks()
+                    q_ok_u = [
+                        normalize_qualifier_strict(u) is not None
+                        for u in q_enc.dictionary.to_pylist()
+                    ]
+                    if not all(q_ok_u):
+                        q_row_ok = pc.take(pa.array(q_ok_u, type=pa.bool_()), q_enc.indices)
+                        n_q_bad = int(pmhc.num_rows) - int(
+                            pc.sum(pc.fill_null(q_row_ok, False)).as_py() or 0
+                        )
+                        quarantine_counts["unsupported_qualifier"] += n_q_bad
+                        pmhc = pmhc.filter(pc.fill_null(q_row_ok, False)).combine_chunks()
+
+            if int(pmhc.num_rows) > 0:
                 _, is_c2_pm = _classify_mhc_class_array(pmhc, mhc_by_id)
                 eps_pm = [str(x or "").strip().lower() for x in pmhc["endpoint"].to_pylist()]
+                units_pm = (
+                    [str(x or "").strip() for x in pmhc["unit"].to_pylist()]
+                    if "unit" in pmhc.schema.names
+                    else [""] * int(pmhc.num_rows)
+                )
+                unit_cache: dict[tuple[str, str], bool] = {}
                 by_s: dict[str, list[int]] = {}
-                for i, ep_s in enumerate(eps_pm):
+                for i, (ep_s, u_s) in enumerate(zip(eps_pm, units_pm, strict=True)):
+                    ep_canon = resolve_hitlist_endpoint_strict(
+                        "binding_and_stability", ep_s, raw_unit=u_s, has_mhc=True
+                    )
+                    if ep_canon is None:
+                        quarantine_counts["unsupported_endpoint"] += 1
+                        continue
+                    if ep_canon in _PHYSICAL_MEASUREMENT_ENDPOINTS:
+                        ukey = (ep_canon, u_s)
+                        uok = unit_cache.get(ukey)
+                        if uok is None:
+                            try:
+                                convert_measurement_to_canonical(ep_canon, 1.0, u_s)
+                                uok = True
+                            except ValueError:
+                                uok = False
+                            unit_cache[ukey] = uok
+                        if not uok:
+                            quarantine_counts["unsupported_unit"] += 1
+                            continue
                     if ep_s == "yeast_display_mhc_binding":
                         by_s.setdefault("yeast_display_binding", []).append(i)
                     elif ep_s == "qualitative_binding":
@@ -1187,6 +1316,8 @@ def load_hitlist_v2_release(
                             else "class1_quantitative_affinity"
                         )
                         by_s.setdefault(sn, []).append(i)
+                    else:
+                        quarantine_counts["unsupported_endpoint"] += 1
                 for sn, idxs in by_s.items():
                     _add_stream(sn, pmhc.take(pa.array(idxs, type=pa.int32())))
 
@@ -1296,6 +1427,7 @@ def load_hitlist_v2_release(
         receipt["stream_row_counts"][sname] = int(merged.num_rows)
         total_loaded += int(merged.num_rows)
 
+    receipt["quarantined_rows"] = {k: v for k, v in quarantine_counts.items() if v > 0}
     proteins_path = d / "proteins.parquet"
     return HitlistUnifiedExport(
         export_dir=d,
@@ -1309,6 +1441,7 @@ def load_hitlist_v2_release(
         total_loaded_rows=total_loaded,
         flank_hydrator=flank_hydrator,
         normalization_receipt=receipt,
+        test_accessed=is_test_accessed,
     )
 
 

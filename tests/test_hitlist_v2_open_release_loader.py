@@ -440,9 +440,11 @@ def test_hitlist_v2_loader_enforces_all_five_issue_242_rules(tmp_path: Path) -> 
     assert is_hitlist_v2_release_dir(rel_dir)
     assert is_hitlist_unified_export_dir(rel_dir)
 
-    # Strict test_accessed=False guard
-    with pytest.raises(ValueError, match="test_accessed=False"):
+    # Strict test_accessed=False guard & invalid split rejection (#244)
+    with pytest.raises(PermissionError, match="test_accessed=False"):
         load_hitlist_v2_release(rel_dir, policy=HitlistV2LoadPolicy(splits=("test",)))
+    with pytest.raises(ValueError, match="Unsupported split"):
+        load_hitlist_v2_release(rel_dir, policy=HitlistV2LoadPolicy(splits=("trian",)))
 
     # Strict year embargo (include_unknown_reference_year=False drops sample 14 [2026] & 15 [None])
     pol = HitlistV2LoadPolicy(
@@ -491,7 +493,7 @@ def test_hitlist_v2_loader_enforces_all_five_issue_242_rules(tmp_path: Path) -> 
 
     # RT & IM keep ALL charge states (including non-primary row 2 with charge +3 & IM=0.72!)
     im_pool = exp.streams["ms_ion_mobility"]
-    im_vals = sorted(float(im_pool[i].value) for i in range(len(im_pool)))
+    im_vals = sorted(float(v) for i in range(len(im_pool)) if (v := im_pool[i].value) is not None)
     assert len(im_vals) == 3
     assert im_vals[0] == pytest.approx(0.72, abs=1e-4)
 
@@ -537,3 +539,71 @@ def test_hitlist_v2_loader_enforces_all_five_issue_242_rules(tmp_path: Path) -> 
     assert prots == {"101": "MAAAGILGFVFTLGGGNLVPMVATVHHH"}
     eidx = load_hitlist_v2_expression_index(rel_dir)
     assert eidx.lookup_tpm("a375", gene_name="TP53") == pytest.approx(25.0)
+
+
+def test_hitlist_v2_loader_enforces_audit_invariants(tmp_path: Path) -> None:
+    rel_dir = _make_synthetic_v2_release(tmp_path / "v15_audit", include_v3_cols=True)
+
+    # #244: empty splits with allow_test_split=False still excludes sealed test sample
+    all_dev = load_hitlist_v2_release(
+        rel_dir, policy=HitlistV2LoadPolicy(splits=(), allow_test_split=False)
+    )
+    assert all_dev.test_accessed is False
+    assert all_dev.normalization_receipt["test_accessed"] is False
+
+    # #247: duplicate mhc_id in mhc.parquet raises ValueError
+    mhc_tbl = pq.read_table(rel_dir / "mhc.parquet")
+    pq.write_table(pa.concat_tables([mhc_tbl, mhc_tbl.slice(0, 1)]), rel_dir / "mhc.parquet")
+    with pytest.raises(ValueError, match="Duplicate mhc_id"):
+        load_hitlist_v2_release(rel_dir)
+    pq.write_table(mhc_tbl, rel_dir / "mhc.parquet")
+
+    # #259/#260/#262: unrecognized endpoint, unsupported unit, & unsupported qualifier quarantined
+    pmhc_orig = pq.read_table(rel_dir / "pmhc_assays.parquet")
+    bad_rows = pa.Table.from_pylist(
+        [
+            {
+                "obs_id": 9001,
+                "sample_id": 10,
+                "peptide": "AAAAAAAAA",
+                "mhc_ids": [1],
+                "endpoint": "binding_affinity",
+                "value": 50.0,
+                "unit": "nM",
+                "qualifier": "=",
+                "is_predicted_restriction": False,
+            },
+            {
+                "obs_id": 9002,
+                "sample_id": 10,
+                "peptide": "AAAAAAAAA",
+                "mhc_ids": [1],
+                "endpoint": "ic50",
+                "value": 50.0,
+                "unit": "AU",
+                "qualifier": "=",
+                "is_predicted_restriction": False,
+            },
+            {
+                "obs_id": 9003,
+                "sample_id": 10,
+                "peptide": "AAAAAAAAA",
+                "mhc_ids": [1],
+                "endpoint": "ic50",
+                "value": 50.0,
+                "unit": "nM",
+                "qualifier": "~",
+                "is_predicted_restriction": False,
+            },
+        ],
+        schema=pmhc_orig.schema,
+    )
+    pq.write_table(pa.concat_tables([pmhc_orig, bad_rows]), rel_dir / "pmhc_assays.parquet")
+    exp_q = load_hitlist_v2_release(rel_dir)
+    q_counts = exp_q.normalization_receipt["quarantined_rows"]
+    assert q_counts["unsupported_endpoint"] == 1
+    assert q_counts["unsupported_unit"] == 1
+    assert q_counts["unsupported_qualifier"] == 1
+    aff_peps = exp_q.streams["class1_quantitative_affinity"].column_pylist("peptide")
+    assert "AAAAAAAAA" not in aff_peps
+    assert len(aff_peps) == 2
