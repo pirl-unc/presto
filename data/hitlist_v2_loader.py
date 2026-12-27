@@ -1,0 +1,1395 @@
+"""Native Hitlist v2 (``hitlist.open_release``) pure-PyArrow star-schema loader (#242).
+
+Replaces legacy multi-layout corpus adapters with one clean, zero-JSON, pure-PyArrow loader
+directly consuming Hitlist v2 releases (``hitlist >= 2.214.0``, 11 SHA-256 + FK-verified tables:
+5 dimensions ``mhc``, ``samples``, ``proteins``, ``peptide_mappings``, ``expression`` + 6
+physics-scoped facts ``mhc_ms_peptides``, ``bulk_ms_peptides``, ``pmhc_assays``,
+``processing_assays``, ``receptor_assays``, ``contrasts``).
+
+Enforces all five ``pirl-unc/presto#242`` supervision & data-hygiene invariants:
+  1. Pure-PyArrow star-schema ingestion (``hitlist.open_release`` with zero-dependency Parquet
+     fallback), strict ``test_accessed=False`` guard, strict ``include_unknown_reference_year``
+     handling (``pirl-unc/hitlist#1750``), and ``Gallus``/``Canis`` cross-species holdout.
+  2. Untargeted DDA missingness hygiene: ``detected == True`` + ``is_primary_precursor == True``
+     feeds presentation & uncensored intensity; ``detected == False & lod_basis == "reported_lloq"``
+     feeds calibrated left-censored abundance bounds; ``detected == False & lod_basis ==
+     "empirical_run_min"`` is NEVER treated as binary ``y = 0`` non-binding negatives (preserved
+     for ``contrasts.parquet`` & opt-in asymmetric LoD margin pairs in ``#243``); all charge
+     states are preserved for RT and TIMS ``1/K0`` streams.
+  3. 77.1% MS overlap deduplication: deduplicates ``(study_id, mhc_ids, peptide_proforma)`` in
+     presence classification (``class1_elution_ms``, ``class2_elution_ms``, ``untyped_elution_ms``)
+     while keeping full quantitative MS records for abundance/RT/IM/contrasts.
+  4. Predicted-restriction separation (``is_predicted_restriction == False`` when column exists).
+  5. Forward-compatible ``SCHEMA_VERSION >= 3`` metadata hygiene (``is_monoallelic``,
+     ``mhc_allele_set_completeness``, ``allele_pairing_status``, ``mhc_capture_locus``,
+     ``fdr_tier``, ``is_potential_contaminant == False``, and row-level ``ms_id_evidence``).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+import importlib
+import json
+import math
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from .arrow_pool import ArrowObservationPool, _is_canonical_aa_seq
+from .corpus_loader import (
+    HitlistUnifiedExport,
+    _build_columnar_arrow_pool,
+    _compact_arrow_table_lossless,
+    _filter_table_by_protected,
+    _holdout_species_keep_mask,
+)
+from .ectodomain import ensure_4domain_mhc
+from .hitlist_normalizer import HitlistMSProtocolNormalizer, PeptideFlankHydrator
+from .modular import MHCInput
+from .source_expression_enrichment import SourceExpressionIndex
+
+_V2_REQUIRED_FILES: tuple[str, ...] = (
+    "mhc.parquet",
+    "samples.parquet",
+    "mhc_ms_peptides.parquet",
+)
+
+_SAMPLE_JOIN_COLS: tuple[str, ...] = (
+    "study_id",
+    "dataset_id",
+    "pmid",
+    "reference_year",
+    "benchmark_partition",
+    "split",
+    "unseen_study_val",
+    "species_apc",
+    "species_mhc",
+    "species_antigen",
+    "cell_line_name",
+    "expression_profile_id",
+    "mhc_class",
+    "mhc_resolution_status",
+    "processing_pathway",
+    "active_machinery",
+    "absent_machinery",
+    "cytokines",
+    "perturbation_target",
+    "perturbation_mode",
+    "ms_scope",
+    "ms_acquisition_scheme",
+    "ms_analyzer_family",
+    "ms_ion_mobility",
+    "ms_fragmentation_mode",
+    "ms_alkylation_state",
+    "ms_labeling_chemistry",
+    "ms_prep_protocol",
+    "ms_search_mode",
+    "ms_rescoring_method",
+    "ms_id_evidence",
+    "digestion_enzyme",
+    "assay_preparation",
+    "assay_mechanism",
+    "assay_detector",
+    "delivery_mode",
+    "temperature_c",
+    "ph",
+    "incubation_time_min",
+    # Forward-compatible SCHEMA_VERSION >= 3 sample metadata (pirl-unc/hitlist#1773)
+    "is_monoallelic",
+    "has_predicted_restriction",
+    "mhc_allele_set_completeness",
+    "allele_pairing_status",
+    "mhc_capture_locus",
+    "fdr_tier",
+)
+
+_QUANT_AFFINITY_ENDPOINTS: frozenset[str] = frozenset(
+    {"ic50", "kd", "ec50", "kd_ic50", "kd_ec50", "kd_via_ic50", "kd_via_ec50", "mhc_binding_ic50"}
+)
+_STABILITY_ENDPOINTS: frozenset[str] = frozenset(
+    {"t_half", "half_life", "tm", "td50", "k_off", "koff", "k_on", "kon", "association_constant_ka"}
+)
+_PROCESSING_KEEP_ENDPOINTS: frozenset[str] = frozenset(
+    {
+        "proteasome_cleavage",
+        "endolysosomal_cleavage",
+        "erap_endpoint_fraction",
+        "erap_trimming_rate",
+        "erap_time_course",
+        "tap_ic50",
+        "tap_affinity",
+        "tap_transport",
+        "mhc_capture_detection",
+        "mhc_capture_intensity",
+        "tapasin_dependence_score",
+    }
+)
+
+
+@dataclass(frozen=True)
+class HitlistV2LoadPolicy:
+    """Declarative loading, filtering, embargo, and supervision-routing policy (#242)."""
+
+    splits: tuple[str, ...] = ("train",)
+    allow_test_split: bool = False
+    max_reference_year: int | None = None
+    include_unknown_reference_year: bool = False
+    exclude_benchmark_partitions: tuple[str, ...] = ()
+    exclude_pmids: tuple[int, ...] = ()
+    exclude_study_ids: tuple[str, ...] = ()
+    exclude_dataset_ids: tuple[str, ...] = ()
+    exclude_mhc_species: tuple[str, ...] = ("gallus", "canis")
+    exclude_predicted_restriction: bool = True
+    exclude_contaminants: bool = True
+    exclude_partial_subset_from_mil: bool = False
+    allowed_fdr_tiers: tuple[str, ...] | None = None
+    deduplicate_ms_presence: bool = True
+    include_reported_lloq_censored: bool = True
+    exclude_non_pmhc_stability_pmids: tuple[int, ...] = (22394599,)
+    min_peptide_len: int = 5
+    load_contrasts: bool = True
+    load_bulk_ms: bool = True
+    compute_rank_gauss_scores: bool = False
+
+
+def is_hitlist_v2_release_dir(path: str | Path) -> bool:
+    """Return True if ``path`` is a Hitlist v2 ``open_release`` star-schema directory."""
+    d = Path(path)
+    if not d.is_dir():
+        return False
+    return all((d / fn).is_file() for fn in _V2_REQUIRED_FILES)
+
+
+class _PureArrowV2Release:
+    """Zero-dependency PyArrow reader matching ``hitlist.open_release`` for CI / minimal envs."""
+
+    def __init__(self, root: Path) -> None:
+        import pyarrow.parquet as pq
+
+        self.root = root
+        m_path = root / "manifest.json"
+        self.manifest: dict[str, Any] = (
+            json.loads(m_path.read_text(encoding="utf-8")) if m_path.is_file() else {}
+        )
+        self._pq = pq
+        self._cache: dict[str, Any] = {}
+
+    def _read(self, name: str, columns: list[str] | None = None) -> Any:
+        p = self.root / f"{name}.parquet"
+        if not p.is_file():
+            import pyarrow as pa
+
+            return pa.table({})
+        if columns is None:
+            if name not in self._cache:
+                self._cache[name] = self._pq.read_table(p)
+            return self._cache[name]
+        pf = self._pq.ParquetFile(p)
+        avail = set(pf.schema_arrow.names)
+        keep_cols = [c for c in columns if c in avail]
+        return self._pq.read_table(p, columns=keep_cols)
+
+    @property
+    def mhc(self) -> Any:
+        return self._read("mhc")
+
+    @property
+    def samples(self) -> Any:
+        return self._read("samples")
+
+    @property
+    def proteins(self) -> Any:
+        return self._read("proteins")
+
+    @property
+    def peptide_mappings(self) -> Any:
+        return self._read("peptide_mappings")
+
+    @property
+    def expression(self) -> Any:
+        return self._read("expression")
+
+    def mhc_ms_peptides(
+        self, *, sample_ids: Any | None = None, columns: list[str] | None = None, **_kw: Any
+    ) -> Any:
+        return self._filter_fact("mhc_ms_peptides", sample_ids=sample_ids, columns=columns)
+
+    def bulk_ms_peptides(
+        self, *, sample_ids: Any | None = None, columns: list[str] | None = None, **_kw: Any
+    ) -> Any:
+        return self._filter_fact("bulk_ms_peptides", sample_ids=sample_ids, columns=columns)
+
+    def pmhc_assays(
+        self, *, sample_ids: Any | None = None, columns: list[str] | None = None, **_kw: Any
+    ) -> Any:
+        return self._filter_fact("pmhc_assays", sample_ids=sample_ids, columns=columns)
+
+    def processing_assays(
+        self, *, sample_ids: Any | None = None, columns: list[str] | None = None, **_kw: Any
+    ) -> Any:
+        return self._filter_fact("processing_assays", sample_ids=sample_ids, columns=columns)
+
+    def receptor_assays(
+        self, *, sample_ids: Any | None = None, columns: list[str] | None = None, **_kw: Any
+    ) -> Any:
+        return self._filter_fact("receptor_assays", sample_ids=sample_ids, columns=columns)
+
+    def contrasts(
+        self, *, sample_ids: Any | None = None, columns: list[str] | None = None, **_kw: Any
+    ) -> Any:
+        import pyarrow.compute as _pc_mod
+
+        pc: Any = _pc_mod
+        tbl = self._read("contrasts", columns=columns)
+        if sample_ids is None or int(tbl.num_rows) == 0:
+            return tbl
+        if "sample_id_a" in tbl.schema.names and "sample_id_b" in tbl.schema.names:
+            m = pc.and_(
+                pc.fill_null(pc.is_in(tbl["sample_id_a"], value_set=sample_ids), False),
+                pc.fill_null(pc.is_in(tbl["sample_id_b"], value_set=sample_ids), False),
+            )
+            return tbl.filter(m).combine_chunks()
+        return tbl
+
+    def _filter_fact(
+        self, name: str, *, sample_ids: Any | None = None, columns: list[str] | None = None
+    ) -> Any:
+        import pyarrow.compute as _pc_mod
+
+        pc: Any = _pc_mod
+        tbl = self._read(name, columns=columns)
+        if sample_ids is None or int(tbl.num_rows) == 0 or "sample_id" not in tbl.schema.names:
+            return tbl
+        m = pc.fill_null(pc.is_in(tbl["sample_id"], value_set=sample_ids), False)
+        return tbl.filter(m).combine_chunks()
+
+
+def _open_v2_release(release_dir: Path) -> Any:
+    try:
+        hl_mod = importlib.import_module("hitlist")
+        open_fn = getattr(hl_mod, "open_release", None)
+        if callable(open_fn):
+            return open_fn(release_dir)
+    except Exception:
+        pass
+    return _PureArrowV2Release(release_dir)
+
+
+def _load_v2_mhc_catalog(
+    mhc_table: Any,
+) -> tuple[dict[int, MHCInput], tuple[MHCInput, ...], dict[int, int]]:
+    """Build ``(mhc_by_id, mhc_tuple, id_to_slot)`` from Hitlist v2 ``mhc.parquet``."""
+    mhc_by_id: dict[int, MHCInput] = {}
+    for row in mhc_table.to_pylist():
+        mid = int(row["mhc_id"])
+        g1 = str(row.get("groove1") or "").strip().upper()
+        g2 = str(row.get("groove2") or "").strip().upper()
+        if not g1 or not g2:
+            continue
+        cls_raw = str(row.get("mhc_class") or "I").strip().upper()
+        m_cls = "II" if cls_raw in ("II", "2", "CLASS_II") else "I"
+        sp = str(row.get("species") or "").strip() or None
+        s1 = str(row.get("stalk1") or "").strip().upper() or None
+        s2 = str(row.get("stalk2") or "").strip().upper() or None
+        prov: dict[str, Any] = {
+            "mhc_id": mid,
+            "allele": str(row.get("canonical_allele") or "").strip(),
+            "gene": str(row.get("gene") or "").strip(),
+            "species_category": str(row.get("species_category") or "").strip(),
+            "is_mutant": bool(row.get("is_mutant", False)),
+        }
+        bg = str(row.get("binding_groove") or "").strip().upper()
+        gs = str(row.get("groove_surface") or "").strip().upper()
+        if bg:
+            prov["binding_groove"] = bg
+        if gs:
+            prov["groove_surface"] = gs
+        mhc_by_id[mid] = ensure_4domain_mhc(
+            MHCInput(
+                groove1=g1,
+                groove2=g2,
+                stalk1=s1,
+                stalk2=s2,
+                mhc_class=m_cls,
+                species1=sp,
+                species2=sp,
+                provenance=prov,
+            )
+        )
+    ordered_ids = sorted(mhc_by_id)
+    mhc_tuple = tuple(mhc_by_id[i] for i in ordered_ids)
+    id_to_slot = {mid: slot for slot, mid in enumerate(ordered_ids)}
+    return mhc_by_id, mhc_tuple, id_to_slot
+
+
+def _filter_samples_table(samples: Any, policy: HitlistV2LoadPolicy) -> Any:
+    """Apply split, year-embargo, partition, study, predicted-restriction & FDR filters in C++."""
+    import pyarrow as pa
+    import pyarrow.compute as _pc_mod
+
+    pc: Any = _pc_mod
+    n = int(samples.num_rows)
+    if n == 0:
+        return samples
+    names = set(samples.schema.names)
+    mask = pa.array([True] * n, type=pa.bool_())
+
+    req_splits = {str(s).strip().lower() for s in policy.splits if str(s).strip()}
+    if "test" in req_splits and not policy.allow_test_split:
+        raise ValueError(
+            "Refusing to load split='test' when policy.allow_test_split=False "
+            "(strict test_accessed=False invariant!)."
+        )
+    if req_splits and "split" in names:
+        norm_targets = set(req_splits)
+        if "val" in norm_targets or "validation" in norm_targets:
+            norm_targets |= {"val", "validation"}
+        sp_c = pc.utf8_lower(
+            pc.utf8_trim_whitespace(pc.fill_null(samples["split"].cast(pa.string()), ""))
+        )
+        mask = pc.and_(
+            mask, pc.fill_null(pc.is_in(sp_c, value_set=pa.array(sorted(norm_targets))), False)
+        )
+
+    if policy.max_reference_year is not None and "reference_year" in names:
+        yr = samples["reference_year"].cast(pa.int32())
+        yr_ok = pc.fill_null(pc.less_equal(yr, int(policy.max_reference_year)), False)
+        if policy.include_unknown_reference_year:
+            yr_ok = pc.or_(yr_ok, pc.is_null(yr))
+        mask = pc.and_(mask, yr_ok)
+
+    if policy.exclude_benchmark_partitions and "benchmark_partition" in names:
+        bp = pc.utf8_lower(
+            pc.utf8_trim_whitespace(
+                pc.fill_null(samples["benchmark_partition"].cast(pa.string()), "")
+            )
+        )
+        excl_bp = [str(x).strip().lower() for x in policy.exclude_benchmark_partitions]
+        mask = pc.and_(
+            mask, pc.invert(pc.fill_null(pc.is_in(bp, value_set=pa.array(excl_bp)), False))
+        )
+
+    if policy.exclude_pmids and "pmid" in names:
+        pm = samples["pmid"].cast(pa.int64())
+        mask = pc.and_(
+            mask,
+            pc.invert(
+                pc.fill_null(
+                    pc.is_in(pm, value_set=pa.array(list(policy.exclude_pmids), type=pa.int64())),
+                    False,
+                )
+            ),
+        )
+
+    if policy.exclude_study_ids and "study_id" in names:
+        st = pc.fill_null(samples["study_id"].cast(pa.string()), "")
+        mask = pc.and_(
+            mask,
+            pc.invert(
+                pc.fill_null(
+                    pc.is_in(st, value_set=pa.array(list(policy.exclude_study_ids))), False
+                )
+            ),
+        )
+
+    if policy.exclude_dataset_ids and "dataset_id" in names:
+        ds_c = pc.fill_null(samples["dataset_id"].cast(pa.string()), "")
+        mask = pc.and_(
+            mask,
+            pc.invert(
+                pc.fill_null(
+                    pc.is_in(ds_c, value_set=pa.array(list(policy.exclude_dataset_ids))), False
+                )
+            ),
+        )
+
+    if policy.exclude_predicted_restriction and "has_predicted_restriction" in names:
+        hpr = pc.fill_null(samples["has_predicted_restriction"].cast(pa.bool_()), False)
+        mask = pc.and_(mask, pc.invert(hpr))
+
+    if policy.allowed_fdr_tiers is not None and "fdr_tier" in names:
+        ft = pc.utf8_lower(
+            pc.utf8_trim_whitespace(pc.fill_null(samples["fdr_tier"].cast(pa.string()), ""))
+        )
+        ok_ft = [str(x).strip().lower() for x in policy.allowed_fdr_tiers] + [""]
+        mask = pc.and_(mask, pc.fill_null(pc.is_in(ft, value_set=pa.array(ok_ft)), False))
+
+    return samples.filter(pc.fill_null(mask, False)).combine_chunks()
+
+
+def _join_samples_columns(
+    fact: Any,
+    samples: Any,
+    *,
+    sample_id_col: str = "sample_id",
+    include_sample_mhc_fallback: bool = True,
+) -> Any:
+    """Attach selected ``samples.parquet`` columns onto ``fact`` in vectorized C++ PyArrow."""
+    if fact is None or int(fact.num_rows) == 0 or int(samples.num_rows) == 0:
+        return fact
+    import pyarrow as pa
+    import pyarrow.compute as _pc_mod
+
+    pc: Any = _pc_mod
+    s_idx = pc.index_in(fact[sample_id_col], value_set=samples["sample_id"])
+    valid = pc.is_valid(s_idx)
+    if not bool(pc.all(valid).as_py()):
+        fact = fact.filter(valid).combine_chunks()
+        s_idx = pc.index_in(fact[sample_id_col], value_set=samples["sample_id"])
+    if int(fact.num_rows) == 0:
+        return fact
+
+    fact_names = set(fact.schema.names)
+    samp_names = set(samples.schema.names)
+    out = fact
+
+    # Resolve effective mhc_ids (fact row overrides sample default when non-empty)
+    if include_sample_mhc_fallback and "mhc_ids" in samp_names:
+        samp_mids = pc.take(samples["mhc_ids"], s_idx)
+        if "mhc_ids" in fact_names:
+            f_mids = fact["mhc_ids"]
+            f_len = pc.fill_null(pc.list_value_length(f_mids), 0)
+            eff_mids = pc.if_else(pc.greater(f_len, 0), f_mids, samp_mids)
+            out = out.set_column(out.schema.get_field_index("mhc_ids"), "mhc_ids", eff_mids)
+        else:
+            out = out.append_column("mhc_ids", samp_mids)
+
+    for col in _SAMPLE_JOIN_COLS:
+        if col not in samp_names:
+            continue
+        if col in fact_names:
+            # Prefer non-empty row-level ms_id_evidence when present (SCHEMA_VERSION >= 3)
+            if col == "ms_id_evidence":
+                f_str = pc.fill_null(out[col].cast(pa.string()), "")
+                s_str = pc.fill_null(pc.take(samples[col], s_idx).cast(pa.string()), "")
+                merged_c = pc.if_else(pc.greater(pc.utf8_length(f_str), 0), f_str, s_str)
+                out = out.set_column(out.schema.get_field_index(col), col, merged_c)
+            continue
+        out = out.append_column(col, pc.take(samples[col], s_idx))
+    return out
+
+
+class _PrimaryMappingIndex:
+    """Compact C++ dictionary-join lookup built from ``peptide_mappings.parquet`` (is_primary)."""
+
+    def __init__(self, mapping_table: Any) -> None:
+        self._peps: Any = None
+        self._sn: Any = None
+        self._sc: Any = None
+        self._nt: Any = None
+        self._ct: Any = None
+        self._pid: Any = None
+        self._dict_map: dict[str, tuple[str, str, bool, bool]] = {}
+        if mapping_table is None or int(mapping_table.num_rows) == 0:
+            return
+        import pyarrow as pa
+        import pyarrow.compute as _pc_mod
+
+        pc: Any = _pc_mod
+        names = set(mapping_table.schema.names)
+        if "peptide" not in names:
+            return
+        sub = (
+            mapping_table.filter(pc.fill_null(mapping_table["is_primary"].cast(pa.bool_()), False))
+            if "is_primary" in names
+            else mapping_table
+        ).combine_chunks()
+        if int(sub.num_rows) == 0:
+            return
+        peps_u = pc.utf8_upper(
+            pc.utf8_trim_whitespace(pc.fill_null(sub["peptide"].cast(pa.string()), ""))
+        )
+        # Deduplicate keeping first occurrence per unique peptide in O(N) NumPy
+        d_enc = pc.dictionary_encode(peps_u).combine_chunks()
+        idx_arr = d_enc.indices.to_numpy(zero_copy_only=False)
+        n_u = len(d_enc.dictionary)
+        first_pos = np.full(n_u, -1, dtype=np.int32)
+        first_pos[idx_arr[::-1]] = np.arange(len(idx_arr) - 1, -1, -1, dtype=np.int32)
+        take_idx = pa.array(first_pos[first_pos >= 0], type=pa.int32())
+        dedup = sub.take(take_idx)
+
+        self._peps = pc.utf8_upper(
+            pc.utf8_trim_whitespace(pc.fill_null(dedup["peptide"].cast(pa.string()), ""))
+        )
+        self._sn = (
+            pc.utf8_upper(pc.fill_null(dedup["n_flank"].cast(pa.string()), ""))
+            if "n_flank" in names
+            else pa.array([""] * int(dedup.num_rows), type=pa.string())
+        )
+        self._sc = (
+            pc.utf8_upper(pc.fill_null(dedup["c_flank"].cast(pa.string()), ""))
+            if "c_flank" in names
+            else pa.array([""] * int(dedup.num_rows), type=pa.string())
+        )
+        self._nt = (
+            pc.fill_null(dedup["n_terminus"].cast(pa.bool_()), False)
+            if "n_terminus" in names
+            else pa.array([False] * int(dedup.num_rows), type=pa.bool_())
+        )
+        self._ct = (
+            pc.fill_null(dedup["c_terminus"].cast(pa.bool_()), False)
+            if "c_terminus" in names
+            else pa.array([False] * int(dedup.num_rows), type=pa.bool_())
+        )
+        self._pid = (
+            dedup["protein_id"].cast(pa.int32())
+            if "protein_id" in names
+            else pa.array([-1] * int(dedup.num_rows), type=pa.int32())
+        )
+
+    def __len__(self) -> int:
+        return int(len(self._peps)) if self._peps is not None else 0
+
+    def attach_to_table(self, table: Any) -> tuple[Any, int]:
+        """Attach ``source_n``, ``source_c``, ``n_terminus``, ``c_terminus``, ``protein_id``."""
+        if table is None or int(table.num_rows) == 0 or self._peps is None:
+            return table, 0
+        import pyarrow as pa
+        import pyarrow.compute as _pc_mod
+
+        pc: Any = _pc_mod
+        if "peptide" not in table.schema.names:
+            return table, 0
+        peps_u = pc.utf8_upper(
+            pc.utf8_trim_whitespace(pc.fill_null(table["peptide"].cast(pa.string()), ""))
+        )
+        pos = pc.index_in(peps_u, value_set=self._peps)
+        valid = pc.is_valid(pos)
+        n_hit = int(pc.sum(valid).as_py() or 0)
+        if n_hit == 0:
+            return table, 0
+
+        sn = pc.fill_null(pc.take(self._sn, pos), "")
+        sc = pc.fill_null(pc.take(self._sc, pos), "")
+        nt = pc.fill_null(pc.take(self._nt, pos), False)
+        ct = pc.fill_null(pc.take(self._ct, pos), False)
+        pid = pc.fill_null(pc.take(self._pid, pos), -1)
+
+        out = table
+        for col_name, arr in (
+            ("source_n", sn),
+            ("source_c", sc),
+            ("n_terminus", nt),
+            ("c_terminus", ct),
+            ("protein_id", pid),
+        ):
+            if col_name in out.schema.names:
+                out = out.set_column(out.schema.get_field_index(col_name), col_name, arr)
+            else:
+                out = out.append_column(col_name, arr)
+        return out, n_hit
+
+    def lookup(self, peptide: str) -> tuple[str, str, bool, bool] | None:
+        """Lazy O(1) peptide lookup compatible with ``PeptideFlankHydrator.lookup``."""
+        if self._peps is None:
+            return None
+        if not self._dict_map:
+            for p_s, sn_s, sc_s, nt_b, ct_b in zip(
+                self._peps.to_pylist(),
+                self._sn.to_pylist(),
+                self._sc.to_pylist(),
+                self._nt.to_pylist(),
+                self._ct.to_pylist(),
+                strict=True,
+            ):
+                if sn_s or sc_s:
+                    self._dict_map[str(p_s)] = (str(sn_s), str(sc_s), bool(nt_b), bool(ct_b))
+        return self._dict_map.get(str(peptide or "").strip().upper())
+
+    def to_flank_hydrator(self) -> PeptideFlankHydrator:
+        """Build a ``PeptideFlankHydrator`` lazily only when explicitly requested."""
+        hyd = PeptideFlankHydrator()
+        if self._peps is None:
+            return hyd
+        import pyarrow as pa
+
+        tbl = pa.table(
+            {
+                "peptide": self._peps,
+                "source_n": self._sn,
+                "source_c": self._sc,
+                "n_terminus": self._nt,
+                "c_terminus": self._ct,
+            }
+        )
+        hyd.register_arrow_table(tbl)
+        return hyd
+
+
+def _filter_canonical_peptides_and_hygiene(
+    table: Any,
+    *,
+    policy: HitlistV2LoadPolicy,
+    excluded_mhc_ids: set[int],
+    exclude_prefixes: tuple[str, ...],
+    protected: Any | None,
+    is_val_req: bool,
+) -> tuple[Any, dict[str, int]]:
+    """Apply canonical 20-AA, predicted-restriction, contaminant, holdout-species & embargo."""
+    stats = {"pred_restr_dropped": 0, "contaminant_dropped": 0}
+    if table is None or int(table.num_rows) == 0:
+        return table, stats
+    import pyarrow as pa
+    import pyarrow.compute as _pc_mod
+
+    pc: Any = _pc_mod
+    names = set(table.schema.names)
+    peps = pc.utf8_upper(
+        pc.utf8_trim_whitespace(pc.fill_null(table["peptide"].cast(pa.string()), ""))
+    )
+    keep = pc.and_(
+        pc.greater_equal(pc.utf8_length(peps), int(policy.min_peptide_len)),
+        pc.match_substring_regex(peps, "^[ACDEFGHIKLMNPQRSTVWY]+$"),
+    )
+    if policy.exclude_predicted_restriction and "is_predicted_restriction" in names:
+        is_pr = pc.fill_null(table["is_predicted_restriction"].cast(pa.bool_()), False)
+        stats["pred_restr_dropped"] = int(pc.sum(pc.and_(keep, is_pr)).as_py() or 0)
+        keep = pc.and_(keep, pc.invert(is_pr))
+    if policy.exclude_contaminants and "is_potential_contaminant" in names:
+        is_ct = pc.fill_null(table["is_potential_contaminant"].cast(pa.bool_()), False)
+        stats["contaminant_dropped"] = int(pc.sum(pc.and_(keep, is_ct)).as_py() or 0)
+        keep = pc.and_(keep, pc.invert(is_ct))
+    if exclude_prefixes and not is_val_req:
+        keep = pc.and_(
+            keep,
+            _holdout_species_keep_mask(
+                table, excluded_mhc_ids=excluded_mhc_ids, exclude_prefixes=exclude_prefixes
+            ),
+        )
+    if protected is not None and not is_val_req:
+        keep = pc.and_(keep, _filter_table_by_protected(table, peps, protected))
+    return table.filter(pc.fill_null(keep, False)).combine_chunks(), stats
+
+
+def _deduplicate_ms_presence_table(table: Any) -> tuple[Any, int]:
+    """Deduplicate ``(study_id, mhc_ids, peptide_proforma)`` in C++/NumPy (#242 Rule 3)."""
+    n = int(table.num_rows)
+    if n <= 1:
+        return table, 0
+    import pyarrow as pa
+    import pyarrow.compute as _pc_mod
+
+    pc: Any = _pc_mod
+    names = set(table.schema.names)
+    study_col = (
+        pc.fill_null(table["study_id"].cast(pa.string()), "")
+        if "study_id" in names
+        else pa.array([""] * n, type=pa.string())
+    )
+    pep_col = (
+        pc.fill_null(table["peptide_proforma"].cast(pa.string()), "")
+        if "peptide_proforma" in names
+        else pc.fill_null(table["peptide"].cast(pa.string()), "")
+    )
+    if "peptide" in names and "peptide_proforma" in names:
+        pep_col = pc.if_else(
+            pc.greater(pc.utf8_length(pep_col), 0),
+            pep_col,
+            pc.fill_null(table["peptide"].cast(pa.string()), ""),
+        )
+    st_enc = pc.dictionary_encode(study_col).combine_chunks()
+    p_enc = pc.dictionary_encode(pep_col).combine_chunks()
+    st_ids = st_enc.indices.to_numpy(zero_copy_only=False)
+    p_ids = p_enc.indices.to_numpy(zero_copy_only=False)
+
+    if "mhc_ids" in names:
+        m_arr = table["mhc_ids"].combine_chunks()
+        offsets = m_arr.offsets.to_numpy(zero_copy_only=False)
+        flat = m_arr.values.to_numpy(zero_copy_only=False)
+        lens = (offsets[1:] - offsets[:-1]).astype(np.uint64)
+        # Vectorized O(M) order-invariant SplitMix64 bag hash (<40ms for 14M rows, zero loop!)
+        if len(flat) > 0:
+            with np.errstate(over="ignore"):
+                z = flat.astype(np.uint64) + np.uint64(0x9E3779B97F4A7C15)
+                z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+                z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+                e_hash = z ^ (z >> np.uint64(31))
+                csum = np.empty(len(e_hash) + 1, dtype=np.uint64)
+                csum[0] = np.uint64(0)
+                np.cumsum(e_hash, out=csum[1:])
+                m_hash = (csum[offsets[1:]] - csum[offsets[:-1]]) ^ (
+                    lens * np.uint64(0x9E3779B97F4A7C15)
+                )
+        else:
+            m_hash = np.zeros(n, dtype=np.uint64)
+    else:
+        m_hash = np.zeros(n, dtype=np.uint64)
+
+    # Combine (study_idx, pep_idx, mhc_bag_hash) into a 128-bit structured key for O(N log N) dedup
+    key_a = (st_ids.astype(np.uint64) << np.uint64(32)) | (
+        p_ids.astype(np.uint64) & np.uint64(0xFFFFFFFF)
+    )
+    rec = np.empty(n, dtype=[("a", np.uint64), ("b", np.uint64)])
+    rec["a"] = key_a
+    rec["b"] = m_hash
+    _, first_idx = np.unique(rec, return_index=True)
+    if len(first_idx) == n:
+        return table, 0
+    first_idx.sort()
+    dedup = table.take(pa.array(first_idx.astype(np.int32), type=pa.int32()))
+    return dedup, n - int(dedup.num_rows)
+
+
+def _compute_within_sample_rank_gauss_column(sample_ids: Any, intensities: Any) -> Any:
+    """Vectorized within-sample Rank-Gauss transform ``Phi^-1(rank / (N_s + 1))`` (#243 Obj 3)."""
+    import pyarrow as pa
+    from scipy.special import ndtri
+
+    sids = np.asarray(sample_ids.to_numpy(zero_copy_only=False), dtype=np.int64)
+    vals = np.asarray(
+        intensities.cast(pa.float64()).to_numpy(zero_copy_only=False), dtype=np.float64
+    )
+    n = len(vals)
+    out = np.full(n, np.nan, dtype=np.float32)
+    valid = np.isfinite(vals) & (vals > 0.0)
+    if not bool(valid.any()):
+        return pa.array(out, type=pa.float32())
+
+    v_idx = np.flatnonzero(valid)
+    v_sids = sids[v_idx]
+    v_vals = vals[v_idx]
+    # Lexicographical sort by (sample_id, intensity) in C
+    order = np.lexsort((v_vals, v_sids))
+    s_sorted = v_sids[order]
+    val_sorted = v_vals[order]
+    orig_sorted = v_idx[order]
+
+    # Segment boundaries per unique sample_id
+    boundaries = np.flatnonzero(np.concatenate(([True], s_sorted[1:] != s_sorted[:-1], [True])))
+    for b0, b1 in zip(boundaries[:-1], boundaries[1:], strict=True):
+        cnt = int(b1 - b0)
+        if cnt < 5:
+            continue
+        seg_vals = val_sorted[b0:b1]
+        # Average tie ranks in O(cnt)
+        ranks = np.arange(1, cnt + 1, dtype=np.float64)
+        ties = np.flatnonzero(seg_vals[1:] == seg_vals[:-1])
+        if len(ties) > 0:
+            i = 0
+            while i < cnt:
+                j = i + 1
+                while j < cnt and seg_vals[j] == seg_vals[i]:
+                    j += 1
+                if j > i + 1:
+                    ranks[i:j] = 0.5 * (i + 1 + j)
+                i = j
+        u = ranks / float(cnt + 1)
+        out[orig_sorted[b0:b1]] = ndtri(u).astype(np.float32)
+    return pa.array(out, type=pa.float32())
+
+
+def _normalize_v2_obs_id(table: Any, prefix: str) -> Any:
+    """Rename ``obs_id`` -> ``observation_id`` string column cleanly."""
+    import pyarrow as pa
+    import pyarrow.compute as _pc_mod
+
+    pc: Any = _pc_mod
+    if "observation_id" in table.schema.names:
+        return table
+    if "obs_id" in table.schema.names:
+        oid_col = pc.binary_join_element_wise(
+            pa.scalar(f"{prefix}:"), table["obs_id"].cast(pa.string()), pa.scalar("")
+        )
+        return table.append_column("observation_id", oid_col)
+    return table
+
+
+def _classify_mhc_class_array(
+    table: Any, mhc_by_id: Mapping[int, MHCInput]
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(has_mhc_bool, is_class2_bool)`` per row directly from ``mhc_ids``/``mhc_class``."""
+    n = int(table.num_rows)
+    has_mhc = np.zeros(n, dtype=bool)
+    is_cls2 = np.zeros(n, dtype=bool)
+    if n == 0:
+        return has_mhc, is_cls2
+    cls2_ids = {int(mid) for mid, m in mhc_by_id.items() if m.mhc_class == "II"}
+    names = set(table.schema.names)
+    if "mhc_ids" in names:
+        m_arr = table["mhc_ids"].combine_chunks()
+        offsets = m_arr.offsets.to_numpy(zero_copy_only=False)
+        flat = m_arr.values.to_numpy(zero_copy_only=False)
+        lens = offsets[1:] - offsets[:-1]
+        has_mhc = lens > 0
+        if len(flat) > 0 and bool(has_mhc.any()):
+            first_mids = flat[offsets[:-1][has_mhc]]
+            is_c2_flat = np.isin(first_mids, np.fromiter(cls2_ids, dtype=np.int64))
+            is_cls2[has_mhc] = is_c2_flat
+    if "mhc_class" in names:
+        mc_list = table["mhc_class"].to_pylist()
+        for i in range(n):
+            if not has_mhc[i] and str(mc_list[i] or "").strip().upper() in ("II", "2"):
+                is_cls2[i] = True
+    return has_mhc, is_cls2
+
+
+def load_hitlist_v2_release(
+    release_dir: str | Path,
+    *,
+    policy: HitlistV2LoadPolicy | None = None,
+    protected: Any | None = None,
+    stream_postprocess: Mapping[str, Any] | None = None,
+) -> HitlistUnifiedExport:
+    """Load a Hitlist v2 ``open_release`` star-schema directory into ``HitlistUnifiedExport``.
+
+    Returns the exact same ``HitlistUnifiedExport`` container consumed by ``runplz_presto_v6``,
+    ``StratifiedCyclicPool``, and ``BatchRecipe`` — with zero JSON inflation and full ``#242``
+    hygiene enforcement.
+    """
+    import pyarrow as pa
+    import pyarrow.compute as _pc_mod
+
+    pc: Any = _pc_mod
+    d = Path(release_dir)
+    if not is_hitlist_v2_release_dir(d):
+        raise FileNotFoundError(
+            f"Not a valid Hitlist v2 open_release directory (missing {_V2_REQUIRED_FILES}): {d}"
+        )
+    pol = policy if policy is not None else HitlistV2LoadPolicy()
+    req_splits = {str(s).strip().lower() for s in pol.splits}
+    is_val_req = bool(req_splits <= {"val", "validation"})
+
+    rel = _open_v2_release(d)
+    manifest = dict(getattr(rel, "manifest", {}) or {})
+    mhc_by_id, mhc_tuple, id_to_slot = _load_v2_mhc_catalog(rel.mhc)
+
+    excl_pref = tuple(str(s).strip().lower() for s in pol.exclude_mhc_species if str(s).strip())
+    excl_mhc_ids = {
+        mid
+        for mid, m_obj in mhc_by_id.items()
+        if any(
+            str(m_obj.species1 or "").strip().lower().startswith(p)
+            or str(m_obj.species2 or "").strip().lower().startswith(p)
+            for p in excl_pref
+        )
+    }
+
+    samples_filt = _filter_samples_table(rel.samples, pol)
+    samples_filt, n_alk_remapped = HitlistMSProtocolNormalizer.normalize_alkylation_column(
+        samples_filt, stream_name="class1_elution_ms"
+    )
+    sample_ids_arr = samples_filt["sample_id"].combine_chunks()
+
+    # Build primary peptide->(flank, protein_id) index ONCE from peptide_mappings.parquet
+    pmap_idx = _PrimaryMappingIndex(rel.peptide_mappings)
+    # Every v2 table already receives flanks via C++ pmap_idx.attach_to_table(); pass None for
+    # eager Python dict hydrator to avoid inflating a redundant 2.47M-entry Python dict at load!
+    flank_hydrator: PeptideFlankHydrator | None = None
+
+    receipt: dict[str, Any] = {
+        "loader": "hitlist_v2_open_release",
+        "schema_version": manifest.get("schema_version", 2),
+        "test_accessed": bool("test" in req_splits),
+        "samples_loaded": int(samples_filt.num_rows),
+        "mhc_catalog_size": len(mhc_by_id),
+        "primary_peptide_mappings": len(pmap_idx),
+        "alkylation_remapped_samples": int(n_alk_remapped),
+        "dedup_dropped_ms_presence_rows": 0,
+        "dda_empirical_missing_excluded_from_presence": 0,
+        "reported_lloq_censored_kept": 0,
+        "predicted_restriction_dropped": 0,
+        "contaminants_dropped": 0,
+        "flanks_joined_rows": {},
+        "stream_row_counts": {},
+    }
+
+    stream_tables: dict[str, list[Any]] = {}
+
+    def _add_stream(sname: str, tbl: Any) -> None:
+        if tbl is not None and int(tbl.num_rows) > 0:
+            stream_tables.setdefault(sname, []).append(_compact_arrow_table_lossless(tbl))
+
+    # 1. mhc_ms_peptides -> presence (I/II/untyped), quantitative abundance, RT, IM
+    mhc_ms_raw = rel.mhc_ms_peptides(sample_ids=sample_ids_arr)
+    if mhc_ms_raw is not None and int(mhc_ms_raw.num_rows) > 0:
+        mhc_ms = _join_samples_columns(mhc_ms_raw, samples_filt)
+        mhc_ms = _normalize_v2_obs_id(mhc_ms, "mhc_ms")
+        mhc_ms, h_st = _filter_canonical_peptides_and_hygiene(
+            mhc_ms,
+            policy=pol,
+            excluded_mhc_ids=excl_mhc_ids,
+            exclude_prefixes=excl_pref,
+            protected=protected,
+            is_val_req=is_val_req,
+        )
+        receipt["predicted_restriction_dropped"] += h_st["pred_restr_dropped"]
+        receipt["contaminants_dropped"] += h_st["contaminant_dropped"]
+        mhc_ms, n_flk = pmap_idx.attach_to_table(mhc_ms)
+        receipt["flanks_joined_rows"]["mhc_ms_peptides"] = n_flk
+
+        if int(mhc_ms.num_rows) > 0:
+            ms_names = set(mhc_ms.schema.names)
+            det_m = (
+                pc.fill_null(mhc_ms["detected"].cast(pa.bool_()), True)
+                if "detected" in ms_names
+                else pa.array([True] * int(mhc_ms.num_rows), type=pa.bool_())
+            )
+            prim_m = (
+                pc.fill_null(mhc_ms["is_primary_precursor"].cast(pa.bool_()), True)
+                if "is_primary_precursor" in ms_names
+                else pa.array([True] * int(mhc_ms.num_rows), type=pa.bool_())
+            )
+            lod_basis_l = (
+                pc.utf8_lower(
+                    pc.utf8_trim_whitespace(pc.fill_null(mhc_ms["lod_basis"].cast(pa.string()), ""))
+                )
+                if "lod_basis" in ms_names
+                else pa.array([""] * int(mhc_ms.num_rows), type=pa.string())
+            )
+            # Track DDA empirical_run_min missing rows safely excluded from binary negatives (#242)
+            emp_miss = pc.and_(pc.invert(det_m), pc.equal(lod_basis_l, "empirical_run_min"))
+            receipt["dda_empirical_missing_excluded_from_presence"] = int(
+                pc.sum(emp_miss).as_py() or 0
+            )
+
+            # 1a. Presence classification: detected == True & is_primary_precursor == True
+            pres_mask = pc.and_(det_m, prim_m)
+            if pol.exclude_partial_subset_from_mil and "mhc_allele_set_completeness" in ms_names:
+                comp_c = pc.utf8_lower(
+                    pc.fill_null(mhc_ms["mhc_allele_set_completeness"].cast(pa.string()), "")
+                )
+                pres_mask = pc.and_(pres_mask, pc.not_equal(comp_c, "partial_subset"))
+            pres_tbl = mhc_ms.filter(pres_mask).combine_chunks()
+            if pol.deduplicate_ms_presence and int(pres_tbl.num_rows) > 0:
+                pres_tbl, n_dup = _deduplicate_ms_presence_table(pres_tbl)
+                receipt["dedup_dropped_ms_presence_rows"] = int(n_dup)
+
+            if int(pres_tbl.num_rows) > 0:
+                has_mhc_a, is_c2_a = _classify_mhc_class_array(pres_tbl, mhc_by_id)
+                idx_c1 = np.flatnonzero(has_mhc_a & ~is_c2_a)
+                idx_c2 = np.flatnonzero(has_mhc_a & is_c2_a)
+                idx_un = np.flatnonzero(~has_mhc_a)
+                for sname, ep_name, idxs in (
+                    ("class1_elution_ms", "elution_observation", idx_c1),
+                    ("class2_elution_ms", "elution_observation", idx_c2),
+                    ("untyped_elution_ms", "untyped_mhc_ms_observation", idx_un),
+                ):
+                    if len(idxs) == 0:
+                        continue
+                    sub_t = pres_tbl.take(pa.array(idxs.astype(np.int32), type=pa.int32()))
+                    n_s = int(sub_t.num_rows)
+                    sub_t = sub_t.append_column(
+                        "endpoint", pa.array([ep_name] * n_s, type=pa.string())
+                    )
+                    sub_t = sub_t.append_column("value", pa.array([1.0] * n_s, type=pa.float64()))
+                    sub_t = sub_t.append_column(
+                        "unit", pa.array(["binary"] * n_s, type=pa.string())
+                    )
+                    sub_t = sub_t.append_column(
+                        "qualifier", pa.array(["="] * n_s, type=pa.string())
+                    )
+                    _add_stream(sname, sub_t)
+
+            # 1b. Quantitative MS abundance: detected+positive intensity & reported_lloq bounds
+            if "intensity" in ms_names:
+                int_f = mhc_ms["intensity"].cast(pa.float64())
+                det_int = pc.and_(
+                    pc.and_(det_m, prim_m),
+                    pc.fill_null(pc.and_(pc.is_finite(int_f), pc.greater(int_f, 0.0)), False),
+                )
+                if pol.include_reported_lloq_censored and "lod_value" in ms_names:
+                    lod_f = mhc_ms["lod_value"].cast(pa.float64())
+                    rep_lloq = pc.and_(
+                        pc.and_(pc.invert(det_m), prim_m),
+                        pc.and_(
+                            pc.equal(lod_basis_l, "reported_lloq"),
+                            pc.fill_null(
+                                pc.and_(pc.is_finite(lod_f), pc.greater(lod_f, 0.0)), False
+                            ),
+                        ),
+                    )
+                    receipt["reported_lloq_censored_kept"] = int(pc.sum(rep_lloq).as_py() or 0)
+                    qms_mask = pc.or_(det_int, rep_lloq)
+                else:
+                    qms_mask = det_int
+                qms_tbl = mhc_ms.filter(pc.fill_null(qms_mask, False)).combine_chunks()
+                if int(qms_tbl.num_rows) > 0:
+                    n_q = int(qms_tbl.num_rows)
+                    q_det = pc.fill_null(qms_tbl["detected"].cast(pa.bool_()), True)
+                    q_val = pc.if_else(
+                        q_det,
+                        qms_tbl["intensity"].cast(pa.float64()),
+                        qms_tbl["lod_value"].cast(pa.float64())
+                        if "lod_value" in qms_tbl.schema.names
+                        else qms_tbl["intensity"].cast(pa.float64()),
+                    )
+                    q_qual = pc.if_else(q_det, "=", "<")
+                    q_unit = (
+                        pc.fill_null(
+                            qms_tbl["intensity_unit"].cast(pa.string()), "arbitrary_intensity"
+                        )
+                        if "intensity_unit" in qms_tbl.schema.names
+                        else pa.array(["arbitrary_intensity"] * n_q, type=pa.string())
+                    )
+                    qms_tbl = qms_tbl.append_column(
+                        "endpoint", pa.array(["elution_quantity:intensity"] * n_q, type=pa.string())
+                    )
+                    qms_tbl = qms_tbl.append_column("value", q_val)
+                    qms_tbl = qms_tbl.append_column("unit", q_unit)
+                    qms_tbl = qms_tbl.append_column("qualifier", q_qual)
+                    qms_tbl = qms_tbl.append_column(
+                        "value_status", pc.if_else(q_det, "observed", "below_lloq")
+                    )
+                    if pol.compute_rank_gauss_scores:
+                        rg_col = _compute_within_sample_rank_gauss_column(
+                            qms_tbl["sample_id"],
+                            pc.if_else(
+                                q_det,
+                                qms_tbl["intensity"].cast(pa.float64()),
+                                pa.scalar(None, type=pa.float64()),
+                            ),
+                        )
+                        qms_tbl = qms_tbl.append_column("ms1_rank_gauss", rg_col)
+                    _add_stream("quantitative_ms_abundance", qms_tbl)
+
+            # 1c. Retention Time & TIMS Ion Mobility (all charge states kept!)
+            has_rt_col = "retention_time_min" in ms_names
+            has_irt_col = "irt" in ms_names
+            if has_rt_col or has_irt_col:
+                rt_v = (
+                    mhc_ms["irt"].cast(pa.float64())
+                    if has_irt_col
+                    else pa.array([None] * int(mhc_ms.num_rows), type=pa.float64())
+                )
+                if has_rt_col:
+                    rt_min = mhc_ms["retention_time_min"].cast(pa.float64())
+                    rt_v = pc.if_else(pc.fill_null(pc.is_finite(rt_v), False), rt_v, rt_min)
+                rt_ok = pc.fill_null(pc.is_finite(rt_v), False)
+                rt_tbl = mhc_ms.filter(rt_ok).combine_chunks()
+                if int(rt_tbl.num_rows) > 0:
+                    rt_vals = rt_v.filter(rt_ok)
+                    n_r = int(rt_tbl.num_rows)
+                    rt_tbl = rt_tbl.append_column(
+                        "endpoint", pa.array(["ms_quantity:retention_time"] * n_r, type=pa.string())
+                    )
+                    rt_tbl = rt_tbl.append_column("value", rt_vals)
+                    rt_tbl = rt_tbl.append_column("unit", pa.array(["min"] * n_r, type=pa.string()))
+                    rt_tbl = rt_tbl.append_column(
+                        "qualifier", pa.array(["="] * n_r, type=pa.string())
+                    )
+                    _add_stream("ms_retention_time", rt_tbl)
+
+            if "ion_mobility_inv_k0" in ms_names:
+                im_v = mhc_ms["ion_mobility_inv_k0"].cast(pa.float64())
+                im_ok = pc.fill_null(pc.and_(pc.is_finite(im_v), pc.greater(im_v, 0.0)), False)
+                im_tbl = mhc_ms.filter(im_ok).combine_chunks()
+                if int(im_tbl.num_rows) > 0:
+                    n_im = int(im_tbl.num_rows)
+                    im_tbl = im_tbl.append_column(
+                        "endpoint", pa.array(["ms_quantity:ion_mobility"] * n_im, type=pa.string())
+                    )
+                    im_tbl = im_tbl.append_column(
+                        "value", im_tbl["ion_mobility_inv_k0"].cast(pa.float64())
+                    )
+                    im_tbl = im_tbl.append_column(
+                        "unit", pa.array(["1/K0"] * n_im, type=pa.string())
+                    )
+                    im_tbl = im_tbl.append_column(
+                        "qualifier", pa.array(["="] * n_im, type=pa.string())
+                    )
+                    _add_stream("ms_ion_mobility", im_tbl)
+
+    # 2. bulk_ms_peptides -> bulk_proteomics_digests (strictly MHC-free) + optional RT/IM
+    if pol.load_bulk_ms:
+        bulk_raw = rel.bulk_ms_peptides(sample_ids=sample_ids_arr)
+        if bulk_raw is not None and int(bulk_raw.num_rows) > 0:
+            bulk = _join_samples_columns(bulk_raw, samples_filt, include_sample_mhc_fallback=False)
+            bulk = _normalize_v2_obs_id(bulk, "bulk_ms")
+            bulk, h_st = _filter_canonical_peptides_and_hygiene(
+                bulk,
+                policy=pol,
+                excluded_mhc_ids=set(),
+                exclude_prefixes=(),
+                protected=protected,
+                is_val_req=is_val_req,
+            )
+            receipt["contaminants_dropped"] += h_st["contaminant_dropped"]
+            bulk, n_bflk = pmap_idx.attach_to_table(bulk)
+            receipt["flanks_joined_rows"]["bulk_ms_peptides"] = n_bflk
+            if int(bulk.num_rows) > 0:
+                b_det = (
+                    pc.fill_null(bulk["detected"].cast(pa.bool_()), True)
+                    if "detected" in bulk.schema.names
+                    else pa.array([True] * int(bulk.num_rows), type=pa.bool_())
+                )
+                b_prim = (
+                    pc.fill_null(bulk["is_primary_precursor"].cast(pa.bool_()), True)
+                    if "is_primary_precursor" in bulk.schema.names
+                    else pa.array([True] * int(bulk.num_rows), type=pa.bool_())
+                )
+                b_keep = bulk.filter(pc.and_(b_det, b_prim)).combine_chunks()
+                if int(b_keep.num_rows) > 0:
+                    nb = int(b_keep.num_rows)
+                    b_keep = b_keep.append_column(
+                        "endpoint", pa.array(["bulk_observation"] * nb, type=pa.string())
+                    )
+                    b_keep = b_keep.append_column("value", pa.array([1.0] * nb, type=pa.float64()))
+                    b_keep = b_keep.append_column(
+                        "unit", pa.array(["binary"] * nb, type=pa.string())
+                    )
+                    b_keep = b_keep.append_column(
+                        "qualifier", pa.array(["="] * nb, type=pa.string())
+                    )
+                    _add_stream("bulk_proteomics_digests", b_keep)
+
+    # 3. pmhc_assays -> quant affinity (I/II), qual binding (I/II), stability, yeast display
+    pmhc_raw = rel.pmhc_assays(sample_ids=sample_ids_arr)
+    if pmhc_raw is not None and int(pmhc_raw.num_rows) > 0:
+        pmhc = _join_samples_columns(pmhc_raw, samples_filt)
+        pmhc = _normalize_v2_obs_id(pmhc, "pmhc")
+        pmhc, h_st = _filter_canonical_peptides_and_hygiene(
+            pmhc,
+            policy=pol,
+            excluded_mhc_ids=excl_mhc_ids,
+            exclude_prefixes=excl_pref,
+            protected=protected,
+            is_val_req=is_val_req,
+        )
+        receipt["predicted_restriction_dropped"] += h_st["pred_restr_dropped"]
+        if int(pmhc.num_rows) > 0:
+            # Exclude PMID 22394599 non-pMHC stability rows (#1718)
+            if pol.exclude_non_pmhc_stability_pmids and "pmid" in pmhc.schema.names:
+                ep_l = pc.utf8_lower(pc.fill_null(pmhc["endpoint"].cast(pa.string()), ""))
+                is_stab = pc.is_in(ep_l, value_set=pa.array(sorted(_STABILITY_ENDPOINTS)))
+                is_bad_pmid = pc.fill_null(
+                    pc.is_in(
+                        pmhc["pmid"].cast(pa.int64()),
+                        value_set=pa.array(
+                            list(pol.exclude_non_pmhc_stability_pmids), type=pa.int64()
+                        ),
+                    ),
+                    False,
+                )
+                pmhc = pmhc.filter(pc.invert(pc.and_(is_stab, is_bad_pmid))).combine_chunks()
+
+            if int(pmhc.num_rows) > 0:
+                _, is_c2_pm = _classify_mhc_class_array(pmhc, mhc_by_id)
+                eps_pm = [str(x or "").strip().lower() for x in pmhc["endpoint"].to_pylist()]
+                by_s: dict[str, list[int]] = {}
+                for i, ep_s in enumerate(eps_pm):
+                    if ep_s == "yeast_display_mhc_binding":
+                        by_s.setdefault("yeast_display_binding", []).append(i)
+                    elif ep_s == "qualitative_binding":
+                        sn = (
+                            "class2_qualitative_binding"
+                            if is_c2_pm[i]
+                            else "class1_qualitative_binding"
+                        )
+                        by_s.setdefault(sn, []).append(i)
+                    elif ep_s in _STABILITY_ENDPOINTS:
+                        by_s.setdefault("peptide_mhc_stability", []).append(i)
+                    elif ep_s in _QUANT_AFFINITY_ENDPOINTS:
+                        sn = (
+                            "class2_quantitative_affinity"
+                            if is_c2_pm[i]
+                            else "class1_quantitative_affinity"
+                        )
+                        by_s.setdefault(sn, []).append(i)
+                for sn, idxs in by_s.items():
+                    _add_stream(sn, pmhc.take(pa.array(idxs, type=pa.int32())))
+
+    # 4. processing_assays -> antigen_processing_cleavage
+    proc_raw = rel.processing_assays(sample_ids=sample_ids_arr)
+    if proc_raw is not None and int(proc_raw.num_rows) > 0:
+        proc = _join_samples_columns(proc_raw, samples_filt)
+        proc = _normalize_v2_obs_id(proc, "proc")
+        proc, _ = _filter_canonical_peptides_and_hygiene(
+            proc,
+            policy=pol,
+            excluded_mhc_ids=excl_mhc_ids,
+            exclude_prefixes=excl_pref,
+            protected=protected,
+            is_val_req=is_val_req,
+        )
+        proc, n_pflk = pmap_idx.attach_to_table(proc)
+        receipt["flanks_joined_rows"]["processing_assays"] = n_pflk
+        if int(proc.num_rows) > 0 and "endpoint" in proc.schema.names:
+            ep_p = pc.utf8_lower(pc.fill_null(proc["endpoint"].cast(pa.string()), ""))
+            proc = proc.filter(
+                pc.fill_null(
+                    pc.is_in(ep_p, value_set=pa.array(sorted(_PROCESSING_KEEP_ENDPOINTS))), False
+                )
+            ).combine_chunks()
+            _add_stream("antigen_processing_cleavage", proc)
+
+    # 5. receptor_assays -> class1/2 tcell_response, paired_tcr_recognition, nk_receptor_binding
+    rec_raw = rel.receptor_assays(sample_ids=sample_ids_arr)
+    if rec_raw is not None and int(rec_raw.num_rows) > 0:
+        rec = _join_samples_columns(rec_raw, samples_filt)
+        rec = _normalize_v2_obs_id(rec, "rec")
+        # Normalize assay_family -> tcell_assay_family for _ColumnarArrowRowStore parity
+        if "assay_family" in rec.schema.names and "tcell_assay_family" not in rec.schema.names:
+            rec = rec.append_column("tcell_assay_family", rec["assay_family"])
+        rec, _ = _filter_canonical_peptides_and_hygiene(
+            rec,
+            policy=pol,
+            excluded_mhc_ids=excl_mhc_ids,
+            exclude_prefixes=excl_pref,
+            protected=protected,
+            is_val_req=is_val_req,
+        )
+        rec, n_rflk = pmap_idx.attach_to_table(rec)
+        receipt["flanks_joined_rows"]["receptor_assays"] = n_rflk
+        if int(rec.num_rows) > 0:
+            _, is_c2_rc = _classify_mhc_class_array(rec, mhc_by_id)
+            rf_list = (
+                [str(x or "").strip().lower() for x in rec["receptor_family"].to_pylist()]
+                if "receptor_family" in rec.schema.names
+                else [""] * int(rec.num_rows)
+            )
+            ta_list = (
+                rec["tcr_alpha"].to_pylist()
+                if "tcr_alpha" in rec.schema.names
+                else [None] * int(rec.num_rows)
+            )
+            tb_list = (
+                rec["tcr_beta"].to_pylist()
+                if "tcr_beta" in rec.schema.names
+                else [None] * int(rec.num_rows)
+            )
+            by_rc: dict[str, list[int]] = {}
+            for i, rf in enumerate(rf_list):
+                if rf in ("nkg2a_cd94", "nkg2c_cd94", "kir"):
+                    by_rc.setdefault("nk_receptor_binding", []).append(i)
+                elif _is_canonical_aa_seq(ta_list[i], min_len=6) and _is_canonical_aa_seq(
+                    tb_list[i], min_len=6
+                ):
+                    by_rc.setdefault("paired_tcr_recognition", []).append(i)
+                elif rf == "tcr_cd4" or is_c2_rc[i]:
+                    by_rc.setdefault("class2_tcell_response", []).append(i)
+                else:
+                    by_rc.setdefault("class1_tcell_response", []).append(i)
+            for sn, idxs in by_rc.items():
+                _add_stream(sn, rec.take(pa.array(idxs, type=pa.int32())))
+
+    # 6. contrasts.parquet (join sample_id_a metadata for study_id/dataset_id/split/ms_assay)
+    contrasts_table: Any | None = None
+    if pol.load_contrasts:
+        c_raw = rel.contrasts(sample_ids=sample_ids_arr)
+        if c_raw is not None and int(c_raw.num_rows) > 0:
+            contrasts_table = _join_samples_columns(
+                c_raw, samples_filt, sample_id_col="sample_id_a", include_sample_mhc_fallback=True
+            )
+            contrasts_table, n_cflk = pmap_idx.attach_to_table(contrasts_table)
+            receipt["flanks_joined_rows"]["contrasts"] = n_cflk
+
+    # Wrap all streams into zero-JSON ArrowObservationPool objects
+    pools: dict[str, ArrowObservationPool] = {}
+    pp_map = dict(stream_postprocess or {})
+    total_loaded = 0
+    for sname, tbl_list in stream_tables.items():
+        merged = (
+            tbl_list[0]
+            if len(tbl_list) == 1
+            else pa.concat_tables(tbl_list, promote_options="default")
+        )
+        pools[sname] = _build_columnar_arrow_pool(
+            merged,
+            mhc_objs=mhc_tuple,
+            mhc_id_to_slot=id_to_slot,
+            total_in_shard=int(merged.num_rows),
+            stream_name=sname,
+            postprocess=pp_map.get(sname),
+        )
+        receipt["stream_row_counts"][sname] = int(merged.num_rows)
+        total_loaded += int(merged.num_rows)
+
+    proteins_path = d / "proteins.parquet"
+    return HitlistUnifiedExport(
+        export_dir=d,
+        manifest=manifest,
+        mhc_catalog=mhc_by_id,
+        mhc_tuple=mhc_tuple,
+        mhc_id_to_slot=id_to_slot,
+        streams=pools,
+        contrasts_table=contrasts_table,
+        proteomes_path=proteins_path if proteins_path.is_file() else None,
+        total_loaded_rows=total_loaded,
+        flank_hydrator=flank_hydrator,
+        normalization_receipt=receipt,
+    )
+
+
+def load_hitlist_v2_proteome_dict(
+    release_dir: str | Path,
+    *,
+    default_background_only: bool = True,
+    species: Iterable[str] | None = None,
+) -> dict[str, str]:
+    """Load ``{protein_id_str -> sequence}`` directly from Hitlist v2 ``proteins.parquet``."""
+    import pyarrow as pa
+    import pyarrow.compute as _pc_mod
+
+    pc: Any = _pc_mod
+    rel = _open_v2_release(Path(release_dir))
+    tbl = rel.proteins
+    if tbl is None or int(tbl.num_rows) == 0:
+        return {}
+    names = set(tbl.schema.names)
+    mask = pa.array([True] * int(tbl.num_rows), type=pa.bool_())
+    if default_background_only and "is_default_background" in names:
+        mask = pc.and_(mask, pc.fill_null(tbl["is_default_background"].cast(pa.bool_()), False))
+    if species is not None and "species" in names:
+        sp_set = sorted({str(s).strip().lower() for s in species if str(s).strip()})
+        sp_c = pc.utf8_lower(
+            pc.utf8_trim_whitespace(pc.fill_null(tbl["species"].cast(pa.string()), ""))
+        )
+        mask = pc.and_(mask, pc.fill_null(pc.is_in(sp_c, value_set=pa.array(sp_set)), False))
+    sub = tbl.filter(pc.fill_null(mask, False)).combine_chunks()
+    pids = sub["protein_id"].to_pylist()
+    seqs = sub["sequence"].to_pylist()
+    out: dict[str, str] = {}
+    for pid, seq in zip(pids, seqs, strict=True):
+        s = str(seq or "").strip().upper()
+        if s:
+            out[str(pid)] = s
+    return out
+
+
+def load_hitlist_v2_expression_index(release_dir: str | Path) -> SourceExpressionIndex:
+    """Build a ``SourceExpressionIndex`` directly from Hitlist v2 ``expression.parquet``."""
+    d = Path(release_dir)
+    rel = _open_v2_release(d)
+    expr = rel.expression
+    p2g = SourceExpressionIndex.build_protein_to_gene_map(d / "proteins.parquet")
+    if expr is None or int(expr.num_rows) == 0:
+        return SourceExpressionIndex({}, protein_to_gene=p2g)
+    by_line_gene: dict[str, dict[str, float]] = {}
+    names = set(expr.schema.names)
+    if not {"expression_profile_id", "tpm"} <= names:
+        return SourceExpressionIndex({}, protein_to_gene=p2g)
+    cols = ["expression_profile_id", "tpm"]
+    if "gene_name" in names:
+        cols.append("gene_name")
+    if "gene_id" in names:
+        cols.append("gene_id")
+    sub = expr.select(cols)
+    for batch in sub.to_batches(max_chunksize=65_536):
+        l_col = batch["expression_profile_id"].to_pylist()
+        t_col = batch["tpm"].to_pylist()
+        gn_col = batch["gene_name"].to_pylist() if "gene_name" in cols else [None] * len(l_col)
+        gi_col = batch["gene_id"].to_pylist() if "gene_id" in cols else [None] * len(l_col)
+        for lk, tv, gn, gi in zip(l_col, t_col, gn_col, gi_col, strict=True):
+            if not lk or tv is None:
+                continue
+            tf = float(tv)
+            if not math.isfinite(tf) or tf < 0.0:
+                continue
+            lk_s = str(lk).strip().upper()
+            g_map = by_line_gene.setdefault(lk_s, {})
+            if gn:
+                g_map[str(gn).strip().upper()] = tf
+            if gi:
+                g_map[str(gi).strip().upper()] = tf
+    return SourceExpressionIndex(by_line_gene, protein_to_gene=p2g)
+
+
+__all__ = [
+    "HitlistV2LoadPolicy",
+    "is_hitlist_v2_release_dir",
+    "load_hitlist_v2_expression_index",
+    "load_hitlist_v2_proteome_dict",
+    "load_hitlist_v2_release",
+]
