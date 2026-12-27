@@ -168,6 +168,8 @@ class StratifiedCyclicPool(Generic[_T]):
         self._perms: list[np.ndarray | None] = [None] * len(self._strata)
         self._cursors: list[int] = [0] * len(self._strata)
         self._stratum_draws: list[int] = [0] * len(self._strata)
+        self._seen_masks: list[np.ndarray | None] = [None] * len(self._strata)
+        self._seen_unique_counts: list[int] = [0] * len(self._strata)
         first_pool = getattr(self._strata[0], "_pool", None) if self._strata else None
         raw_arrays = [getattr(s, "_raw_indices", None) for s in self._strata]
         if (
@@ -222,6 +224,18 @@ class StratifiedCyclicPool(Generic[_T]):
             else:
                 out_idx = np.asarray([rng.randrange(n) for _ in range(k)], dtype=np.int32)
             self._stratum_draws[si] += int(k)
+            if self._seen_unique_counts[si] < n:
+                mask = self._seen_masks[si]
+                if mask is None:
+                    mask = np.zeros(n, dtype=np.bool_)
+                    self._seen_masks[si] = mask
+                uniq_idx = np.unique(out_idx)
+                newly_seen = int(np.count_nonzero(~mask[uniq_idx]))
+                if newly_seen > 0:
+                    mask[uniq_idx] = True
+                    self._seen_unique_counts[si] += newly_seen
+                    if self._seen_unique_counts[si] >= n:
+                        self._seen_masks[si] = None
             return out_idx
 
         perm = self._perms[si]
@@ -304,7 +318,7 @@ class StratifiedCyclicPool(Generic[_T]):
         return self.sample(rng, n_examples, examples_per_stratum_block=block_size)
 
     def coverage_telemetry(self) -> dict[str, float | int | str]:
-        """Return exact per-stratum epoch and unique coverage telemetry for this stream."""
+        """Return exact per-stratum epoch exposure and distinct unique coverage telemetry."""
         total_draws = int(sum(self._stratum_draws))
         if self._total_rows <= 0 or not self._strata:
             return {
@@ -312,6 +326,7 @@ class StratifiedCyclicPool(Generic[_T]):
                 "total_rows": 0,
                 "num_strata": 0,
                 "total_draws": 0,
+                "unique_rows_seen": 0,
                 "overall_epochs": 0.0,
                 "unique_coverage_pct": 0.0,
                 "min_stratum_epochs": 0.0,
@@ -319,9 +334,16 @@ class StratifiedCyclicPool(Generic[_T]):
                 "max_stratum_epochs": 0.0,
             }
         epochs = [
-            float(d) / float(n) for d, n in zip(self._stratum_draws, self._stratum_sizes) if n > 0
+            float(d) / float(n)
+            for d, n in zip(self._stratum_draws, self._stratum_sizes, strict=True)
+            if n > 0
         ]
-        unique_seen = sum(min(d, n) for d, n in zip(self._stratum_draws, self._stratum_sizes))
+        if self.cyclic_without_replacement:
+            unique_seen = sum(
+                min(d, n) for d, n in zip(self._stratum_draws, self._stratum_sizes, strict=True)
+            )
+        else:
+            unique_seen = sum(self._seen_unique_counts)
         epochs_sorted = sorted(epochs)
         mid = len(epochs_sorted) // 2
         median_ep = (
@@ -334,12 +356,62 @@ class StratifiedCyclicPool(Generic[_T]):
             "total_rows": int(self._total_rows),
             "num_strata": int(len(self._strata)),
             "total_draws": total_draws,
+            "unique_rows_seen": int(unique_seen),
             "overall_epochs": round(float(total_draws) / float(self._total_rows), 4),
             "unique_coverage_pct": round(100.0 * float(unique_seen) / float(self._total_rows), 2),
             "min_stratum_epochs": round(min(epochs_sorted), 4),
             "median_stratum_epochs": round(median_ep, 4),
             "max_stratum_epochs": round(max(epochs_sorted), 4),
         }
+
+
+def scheduled_draws_for_step(total_budget: int, total_steps: int, step: int) -> int:
+    """Distribute ``total_budget`` draws across ``total_steps`` 1-indexed steps exactly.
+
+    Guarantees ``sum(scheduled_draws_for_step(B, T, s) for s in range(1, T + 1)) == B``
+    and keeps every per-step draw within ``{B // T, ceil(B / T)}``:
+      - ``B <= 0`` or ``step > T``: ``0``
+      - Exact multiple (``B % T == 0``): ``B // T`` on every step
+      - Sub-one rate (``0 < B < T``): front-loaded integer Bresenham so step 1 draws ``1``
+        and exactly ``B`` evenly spaced steps draw ``1`` (the other ``T - B`` draw ``0``)
+      - Fractional rate ``> 1`` (``B > T``): floor integer Bresenham so step 1 draws ``B // T``
+        and exactly ``B % T`` evenly spaced steps draw ``B // T + 1``
+    """
+    steps_i = int(total_steps)
+    step_i = int(step)
+    budget_i = int(total_budget)
+    if steps_i <= 0:
+        raise ValueError(f"total_steps must be >= 1, got {total_steps!r}")
+    if step_i < 1:
+        raise ValueError(f"step must be >= 1, got {step!r}")
+    if budget_i <= 0 or step_i > steps_i:
+        return 0
+    q, r = divmod(budget_i, steps_i)
+    if r == 0:
+        return q
+    if q == 0:
+        cum_cur = (step_i * budget_i + steps_i - 1) // steps_i
+        cum_prev = ((step_i - 1) * budget_i + steps_i - 1) // steps_i if step_i > 1 else 0
+        return cum_cur - cum_prev
+    cum_cur = (step_i * budget_i) // steps_i
+    cum_prev = ((step_i - 1) * budget_i) // steps_i
+    return cum_cur - cum_prev
+
+
+@dataclass(frozen=True)
+class StreamBudgetPlan:
+    """Resolved run-wide draw budget and explicit-minimum conflict diagnostics for one stream."""
+
+    stream_name: str
+    pool_rows: int | None
+    desired_per_step: int
+    eligible_steps: int | None
+    total_budget: int | None
+    max_total_draws: int | None
+    min_rows_per_step: int
+    min_conflict: bool = False
+    conflict_reason: str | None = None
+    override_applied: bool = False
 
 
 @dataclass(frozen=True)
@@ -523,7 +595,8 @@ class BatchRecipe:
                 stratify_by=None,
                 stratum_temperature=1.0,
                 examples_per_stratum_block=1,
-                batch_fraction=0.015,
+                batch_fraction=16.0 / 512.0,
+                min_rows_per_step=16,
             ),
             BatchStreamConfig(
                 stream_name="antigen_processing_cleavage",
@@ -544,35 +617,37 @@ class BatchRecipe:
                 stratify_by=("mhc_class", "dataset_id", "perturbation_target"),
                 stratum_temperature=0.50,
                 examples_per_stratum_block=1,
-                batch_fraction=0.06,
-                min_rows_per_step=16,
+                batch_fraction=32.0 / 512.0,
+                min_rows_per_step=32,
             ),
             BatchStreamConfig(
                 stream_name="pdb_crystal_registers",
                 stratify_by=None,
                 stratum_temperature=1.0,
                 examples_per_stratum_block=1,
-                batch_fraction=0.02,
-                min_rows_per_step=8,
+                batch_fraction=0.0,
+                min_rows_per_step=16,
             ),
             BatchStreamConfig(
                 stream_name="class2_nested_set_pairs",
                 stratify_by="mhc_allele",
                 stratum_temperature=0.50,
                 examples_per_stratum_block=1,
-                batch_fraction=0.047,
-                min_rows_per_step=16,
+                batch_fraction=24.0 / 512.0,
+                min_rows_per_step=24,
             ),
             BatchStreamConfig(
                 stream_name="cross_allele_affinity_pairs",
                 stratify_by="pair_difficulty",
                 stratum_temperature=0.65,
                 examples_per_stratum_block=1,
-                batch_fraction=0.07,
-                min_rows_per_step=24,
+                batch_fraction=36.0 / 512.0,
+                min_rows_per_step=36,
             ),
         ]
         if include_wave10:
+            nk_base = 24 if protected_core_famo else 32
+            qa_base = 16 if protected_core_famo else 24
             configs.extend(
                 [
                     BatchStreamConfig(
@@ -580,24 +655,24 @@ class BatchRecipe:
                         stratify_by=("source", "mhc_allele"),
                         stratum_temperature=0.50,
                         examples_per_stratum_block=1,
-                        batch_fraction=0.14,
-                        min_rows_per_step=32,
+                        batch_fraction=72.0 / 512.0,
+                        min_rows_per_step=72,
                     ),
                     BatchStreamConfig(
                         stream_name="nk_receptor_binding",
                         stratify_by=("source", "endpoint"),
                         stratum_temperature=0.50,
                         examples_per_stratum_block=1,
-                        batch_fraction=0.025,
-                        min_rows_per_step=8,
+                        batch_fraction=float(nk_base) / 512.0,
+                        min_rows_per_step=nk_base,
                     ),
                     BatchStreamConfig(
                         stream_name="quantitative_ms_abundance",
                         stratify_by="ms_run_group",
                         stratum_temperature=0.50,
                         examples_per_stratum_block=16,
-                        batch_fraction=0.0625,
-                        min_rows_per_step=16,
+                        batch_fraction=float(qa_base) / 512.0,
+                        min_rows_per_step=qa_base,
                     ),
                 ]
             )
@@ -609,28 +684,147 @@ class BatchRecipe:
                         stratify_by="ms_run_group",
                         stratum_temperature=0.50,
                         examples_per_stratum_block=16,
-                        batch_fraction=0.0625,
-                        min_rows_per_step=16,
+                        batch_fraction=32.0 / 512.0,
+                        min_rows_per_step=32,
                     ),
                     BatchStreamConfig(
                         stream_name="ms_ion_mobility",
                         stratify_by="ms_run_group",
                         stratum_temperature=0.50,
                         examples_per_stratum_block=16,
-                        batch_fraction=0.0625,
-                        min_rows_per_step=16,
+                        batch_fraction=32.0 / 512.0,
+                        min_rows_per_step=32,
                     ),
                     BatchStreamConfig(
                         stream_name="paired_dia_vs_dda_ms",
                         stratify_by=None,
                         stratum_temperature=1.0,
                         examples_per_stratum_block=1,
-                        batch_fraction=0.04,
-                        min_rows_per_step=16,
+                        batch_fraction=64.0 / 512.0,
+                        min_rows_per_step=64,
                     ),
                 ]
             )
         return cls(streams=tuple(configs))
+
+    def resolve_stream_budgets(
+        self,
+        batch_size: int,
+        *,
+        available_streams: Mapping[str, int] | None = None,
+        total_steps: int | None = None,
+        stream_overrides: Mapping[str, int] | None = None,
+        eligible_steps_by_stream: Mapping[str, int] | None = None,
+    ) -> dict[str, StreamBudgetPlan]:
+        """Resolve exact run-wide draw budgets and explicit-minimum conflicts per stream."""
+        bs = max(1, int(batch_size))
+        default_steps = (
+            int(total_steps) if (total_steps is not None and int(total_steps) > 0) else None
+        )
+        plans: dict[str, StreamBudgetPlan] = {}
+        for cfg in self.streams:
+            avail = (
+                None
+                if available_streams is None
+                else max(0, int(available_streams.get(cfg.stream_name, 0)))
+            )
+            if eligible_steps_by_stream is not None and cfg.stream_name in eligible_steps_by_stream:
+                elig_steps: int | None = max(0, int(eligible_steps_by_stream[cfg.stream_name]))
+            else:
+                elig_steps = default_steps
+
+            override_applied = stream_overrides is not None and cfg.stream_name in stream_overrides
+            if (avail is not None and avail <= 0) or (elig_steps is not None and elig_steps <= 0):
+                desired_per_step = 0
+            elif override_applied:
+                assert stream_overrides is not None
+                desired_per_step = max(0, int(stream_overrides[cfg.stream_name]))
+                if avail is not None:
+                    desired_per_step = min(desired_per_step, avail)
+            elif cfg.batch_fraction <= 0.0 and cfg.min_rows_per_step <= 0:
+                desired_per_step = 0
+            else:
+                raw_n = int(round(bs * float(cfg.batch_fraction)))
+                desired_per_step = max(int(cfg.min_rows_per_step), raw_n)
+                if cfg.batch_fraction > 0.0 and desired_per_step == 0:
+                    desired_per_step = 1
+                if avail is not None:
+                    desired_per_step = min(desired_per_step, avail)
+
+            max_total_draws: int | None = None
+            min_conflict = False
+            conflict_reason: str | None = None
+            if (
+                avail is not None
+                and avail > 0
+                and elig_steps is not None
+                and elig_steps > 0
+                and cfg.max_target_epochs is not None
+            ):
+                max_total_draws = int(
+                    math.floor(float(avail) * float(cfg.max_target_epochs) + 1e-12)
+                )
+                desired_total = desired_per_step * elig_steps
+                eff_min = (
+                    min(int(cfg.min_rows_per_step), avail)
+                    if (desired_per_step > 0 and int(cfg.min_rows_per_step) > 0)
+                    else 0
+                )
+                if eff_min > 0 and eff_min * elig_steps > max_total_draws:
+                    min_conflict = True
+                    conflict_reason = (
+                        f"min_rows_per_step={eff_min} x {elig_steps} steps "
+                        f"({eff_min * elig_steps} draws) exceeds "
+                        f"max_target_epochs={cfg.max_target_epochs} budget "
+                        f"({max_total_draws} draws for {avail} rows); enforcing cap"
+                    )
+                total_budget: int | None = min(desired_total, max_total_draws)
+            else:
+                total_budget = (desired_per_step * elig_steps) if elig_steps is not None else None
+
+            plans[cfg.stream_name] = StreamBudgetPlan(
+                stream_name=cfg.stream_name,
+                pool_rows=avail,
+                desired_per_step=desired_per_step,
+                eligible_steps=elig_steps,
+                total_budget=total_budget,
+                max_total_draws=max_total_draws,
+                min_rows_per_step=int(cfg.min_rows_per_step),
+                min_conflict=min_conflict,
+                conflict_reason=conflict_reason,
+                override_applied=override_applied,
+            )
+        return plans
+
+    def find_budget_conflicts(
+        self,
+        pool_sizes: Mapping[str, int],
+        *,
+        batch_size: int,
+        total_steps: int,
+        stream_overrides: Mapping[str, int] | None = None,
+        eligible_steps_by_stream: Mapping[str, int] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Report all streams whose explicit ``min_rows_per_step`` exceeds ``max_target_epochs``."""
+        plans = self.resolve_stream_budgets(
+            batch_size,
+            available_streams=pool_sizes,
+            total_steps=total_steps,
+            stream_overrides=stream_overrides,
+            eligible_steps_by_stream=eligible_steps_by_stream,
+        )
+        return [
+            {
+                "stream_name": p.stream_name,
+                "pool_rows": p.pool_rows,
+                "min_rows_per_step": p.min_rows_per_step,
+                "eligible_steps": p.eligible_steps,
+                "max_total_draws": p.max_total_draws,
+                "conflict_reason": p.conflict_reason,
+            }
+            for p in plans.values()
+            if p.min_conflict
+        ]
 
     def compute_step_counts(
         self,
@@ -638,34 +832,41 @@ class BatchRecipe:
         *,
         available_streams: Mapping[str, int] | None = None,
         total_steps: int | None = None,
+        step: int | None = None,
+        stream_overrides: Mapping[str, int] | None = None,
+        eligible_steps_by_stream: Mapping[str, int] | None = None,
     ) -> dict[str, int]:
-        """Compute exact per-step draw counts scaled cleanly with ``batch_size``."""
-        bs = max(1, int(batch_size))
-        steps_i = int(total_steps) if (total_steps is not None and int(total_steps) > 0) else None
+        """Compute exact per-step draw counts enforcing run-wide ``max_target_epochs`` caps.
+
+        When ``total_steps`` is provided, streams capped by ``max_target_epochs`` use exact
+        integer Bresenham scheduling across 1-indexed ``step`` values (defaulting to step ``1``
+        when ``step is None``), permitting zero-draw steps whenever the run-wide budget allows
+        fewer than one row per step.
+        """
+        if step is not None and int(step) < 1:
+            raise ValueError(f"step must be >= 1, got {step!r}")
+        plans = self.resolve_stream_budgets(
+            batch_size,
+            available_streams=available_streams,
+            total_steps=total_steps,
+            stream_overrides=stream_overrides,
+            eligible_steps_by_stream=eligible_steps_by_stream,
+        )
+        eff_step = 1 if step is None else int(step)
         out: dict[str, int] = {}
-        for cfg in self.streams:
-            avail = (
-                None
-                if available_streams is None
-                else int(available_streams.get(cfg.stream_name, 0))
-            )
-            if avail is not None and avail <= 0:
-                out[cfg.stream_name] = 0
-                continue
-            if cfg.batch_fraction <= 0.0 and cfg.min_rows_per_step <= 0:
-                out[cfg.stream_name] = 0
-                continue
-            raw_n = int(round(bs * float(cfg.batch_fraction)))
-            n_draw = max(int(cfg.min_rows_per_step), raw_n)
-            if cfg.batch_fraction > 0.0 and n_draw == 0:
-                n_draw = 1
-            if avail is not None:
-                n_draw = min(n_draw, avail)
-                if steps_i is not None and cfg.max_target_epochs is not None:
-                    cap_float = float(avail) * float(cfg.max_target_epochs) / float(steps_i)
-                    max_per_step = max(1, int(math.floor(cap_float)))
-                    n_draw = min(n_draw, max_per_step)
-            out[cfg.stream_name] = n_draw
+        for name, plan in plans.items():
+            if plan.desired_per_step <= 0:
+                out[name] = 0
+            elif (
+                plan.total_budget is not None
+                and plan.eligible_steps is not None
+                and plan.eligible_steps > 0
+            ):
+                out[name] = scheduled_draws_for_step(
+                    plan.total_budget, plan.eligible_steps, eff_step
+                )
+            else:
+                out[name] = plan.desired_per_step
         return out
 
     def project_epoch_coverage(
@@ -675,21 +876,39 @@ class BatchRecipe:
         batch_size: int,
         total_steps: int,
         over_epoch_warn_threshold: float = 30.0,
+        stream_overrides: Mapping[str, int] | None = None,
+        eligible_steps_by_stream: Mapping[str, int] | None = None,
+        unprojectable_streams: Mapping[str, str] | None = None,
     ) -> list[dict[str, Any]]:
-        """Project exact per-stream epochs across ``total_steps`` at Step 0 (#226)."""
-        counts = self.compute_step_counts(
-            batch_size, available_streams=pool_sizes, total_steps=total_steps
+        """Project exact per-stream epochs across ``total_steps`` at Step 0 (#226, #255, #256)."""
+        steps_i = max(1, int(total_steps))
+        plans = self.resolve_stream_budgets(
+            batch_size,
+            available_streams=pool_sizes,
+            total_steps=steps_i,
+            stream_overrides=stream_overrides,
+            eligible_steps_by_stream=eligible_steps_by_stream,
         )
         rows: list[dict[str, Any]] = []
-        steps_i = max(1, int(total_steps))
         for cfg in self.streams:
+            plan = plans[cfg.stream_name]
             n_pool = int(pool_sizes.get(cfg.stream_name, 0))
-            per_step = int(counts.get(cfg.stream_name, 0))
-            total_draws = per_step * steps_i
+            unproj_reason = (unprojectable_streams or {}).get(cfg.stream_name)
+            projectable = unproj_reason is None
+            total_draws = int(plan.total_budget or 0)
+            per_step: int | float = (
+                (total_draws // steps_i)
+                if (total_draws % steps_i == 0)
+                else round(float(total_draws) / float(steps_i), 4)
+            )
             epochs = (float(total_draws) / float(n_pool)) if n_pool > 0 else 0.0
             status = "ok"
-            if n_pool <= 0 or per_step <= 0:
+            if not projectable:
+                status = "unprojectable"
+            elif n_pool <= 0 or total_draws <= 0:
                 status = "inactive"
+            elif plan.min_conflict:
+                status = "min_rows_cap_conflict"
             elif epochs < 1.0:
                 status = "under_1_epoch"
             elif epochs > float(over_epoch_warn_threshold):
@@ -698,12 +917,16 @@ class BatchRecipe:
                 {
                     "stream_name": cfg.stream_name,
                     "pool_rows": n_pool,
-                    "draws_per_step": per_step,
-                    "projected_total_draws": total_draws,
-                    "projected_epochs": round(epochs, 2),
+                    "draws_per_step": None if not projectable else per_step,
+                    "projected_total_draws": None if not projectable else total_draws,
+                    "projected_epochs": None if not projectable else round(epochs, 2),
                     "stratify_by": cfg.stratify_by,
                     "stratum_temperature": cfg.stratum_temperature,
                     "status": status,
+                    "projectable": projectable,
+                    "unprojectable_reason": unproj_reason,
+                    "min_rows_conflict": bool(plan.min_conflict),
+                    "conflict_reason": plan.conflict_reason,
                 }
             )
         return rows
@@ -715,29 +938,56 @@ class BatchRecipe:
         batch_size: int,
         total_steps: int,
         over_epoch_warn_threshold: float = 30.0,
+        stream_overrides: Mapping[str, int] | None = None,
+        eligible_steps_by_stream: Mapping[str, int] | None = None,
+        unprojectable_streams: Mapping[str, str] | None = None,
+        projected_rows: Sequence[Mapping[str, Any]] | None = None,
     ) -> str:
         """Render a concise Step-0 projected epoch table for logs & summaries."""
-        proj = self.project_epoch_coverage(
-            pool_sizes,
-            batch_size=batch_size,
-            total_steps=total_steps,
-            over_epoch_warn_threshold=over_epoch_warn_threshold,
+        proj: Sequence[Mapping[str, Any]] = (
+            projected_rows
+            if projected_rows is not None
+            else self.project_epoch_coverage(
+                pool_sizes,
+                batch_size=batch_size,
+                total_steps=total_steps,
+                over_epoch_warn_threshold=over_epoch_warn_threshold,
+                stream_overrides=stream_overrides,
+                eligible_steps_by_stream=eligible_steps_by_stream,
+                unprojectable_streams=unprojectable_streams,
+            )
         )
         lines = [
             f"[BatchRecipe] Projected epoch coverage (bs={batch_size}, steps={total_steps}):",
             (
                 f"  {'stream_name':32s} {'pool_rows':>10s} {'per_step':>8s} "
-                f"{'epochs':>8s} {'temp':>5s} {'status':>20s}"
+                f"{'epochs':>8s} {'temp':>5s} {'status':>22s}"
             ),
         ]
+        notes: list[str] = []
         for r in proj:
-            if r["pool_rows"] == 0 and r["draws_per_step"] == 0:
+            n_pool = int(r["pool_rows"])
+            dps = r["draws_per_step"]
+            ep_val = r["projected_epochs"]
+            if n_pool == 0 and (dps is None or float(dps) == 0.0):
                 continue
+            if dps is None:
+                dps_str = f"{'n/a':>8s}"
+            elif isinstance(dps, int):
+                dps_str = f"{dps:8d}"
+            else:
+                dps_str = f"{float(dps):8.2f}"
+            ep_str = f"{'n/a':>8s}" if ep_val is None else f"{float(ep_val):8.2f}"
             lines.append(
-                f"  {str(r['stream_name']):32s} {int(r['pool_rows']):10,d} "
-                f"{int(r['draws_per_step']):8d} {float(r['projected_epochs']):8.2f} "
-                f"{float(r['stratum_temperature']):5.2f} {str(r['status']):>20s}"
+                f"  {str(r['stream_name']):32s} {n_pool:10,d} "
+                f"{dps_str} {ep_str} "
+                f"{float(r['stratum_temperature']):5.2f} {str(r['status']):>22s}"
             )
+            if r.get("conflict_reason"):
+                notes.append(f"  [conflict] {r['stream_name']}: {r['conflict_reason']}")
+            if r.get("unprojectable_reason"):
+                notes.append(f"  [unprojectable] {r['stream_name']}: {r['unprojectable_reason']}")
+        lines.extend(notes)
         return "\n".join(lines)
 
 
@@ -790,6 +1040,8 @@ __all__ = [
     "BatchRecipe",
     "BatchStreamConfig",
     "StratifiedCyclicPool",
+    "StreamBudgetPlan",
     "build_stratified_cyclic_pool_from_arrow",
+    "scheduled_draws_for_step",
     "summarize_stream_telemetry",
 ]

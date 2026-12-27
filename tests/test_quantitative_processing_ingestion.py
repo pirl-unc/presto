@@ -512,7 +512,10 @@ def test_sanz_bravo_erap2_oe_and_end_to_end_parquet_pool_roundtrip(tmp_path):
     _, _, q_draws = pool.draw(idx, random.Random(7), 0, 0, quant_per_step=2)
     assert len(q_draws) == 2
     trt_row, ctrl_row, _fc, pkey, q_extra = q_draws[0]
-    assert pkey == "sanz_bravo_2018b:pf_erap2_vs_gfp"
+    assert (
+        pkey == "sanz_bravo_2018b_erap2_oe::sanz_bravo_2018b_erap2_oe::lfq_relative::"
+        "sanz_bravo_2018b:pf_erap2_vs_gfp"
+    )
     assert trt_row.context.components["ERAP2"] == Component("intact")
     assert ctrl_row.context.components["ERAP2"] == Component("lost")
     assert q_extra["calibration_mode"] == "lfq_relative"

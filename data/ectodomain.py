@@ -181,11 +181,19 @@ _RECEPTOR_ALIASES: dict[str, tuple[str, str | None, str | None, str]] = {
     "cd4": ("human_CD4", "human_cd4", None, "coreceptor"),
     "human_cd4": ("human_CD4", "human_cd4", None, "coreceptor"),
     "lag3": ("human_LAG3", "human_lag3", None, "coreceptor"),
+    "nkg2": ("human_NKG2A_CD94", "human_cd94", "human_nkg2a", "nk_lectin"),
     "nkg2a": ("human_NKG2A_CD94", "human_cd94", "human_nkg2a", "nk_lectin"),
     "nkg2a_cd94": ("human_NKG2A_CD94", "human_cd94", "human_nkg2a", "nk_lectin"),
     "cd94_nkg2a": ("human_NKG2A_CD94", "human_cd94", "human_nkg2a", "nk_lectin"),
+    "klrc1": ("human_NKG2A_CD94", "human_cd94", "human_nkg2a", "nk_lectin"),
+    "klrc1_klrd1": ("human_NKG2A_CD94", "human_cd94", "human_nkg2a", "nk_lectin"),
+    "klrd1_klrc1": ("human_NKG2A_CD94", "human_cd94", "human_nkg2a", "nk_lectin"),
     "nkg2c": ("human_NKG2C_CD94", "human_cd94", "human_nkg2c", "nk_lectin"),
     "nkg2c_cd94": ("human_NKG2C_CD94", "human_cd94", "human_nkg2c", "nk_lectin"),
+    "cd94_nkg2c": ("human_NKG2C_CD94", "human_cd94", "human_nkg2c", "nk_lectin"),
+    "klrc2": ("human_NKG2C_CD94", "human_cd94", "human_nkg2c", "nk_lectin"),
+    "klrc2_klrd1": ("human_NKG2C_CD94", "human_cd94", "human_nkg2c", "nk_lectin"),
+    "klrd1_klrc2": ("human_NKG2C_CD94", "human_cd94", "human_nkg2c", "nk_lectin"),
     "kir3ds1": ("human_KIR3DS1", "human_kir3ds1", None, "kir"),
     "lilrb1": ("human_LILRB1", "human_lilrb1", None, "lilr"),
     "ilt2": ("human_LILRB1", "human_lilrb1", None, "lilr"),
@@ -371,8 +379,8 @@ def _mhcseqs_b2m_index() -> dict[str, str]:
 
 def resolve_b2m_sequence(species: str | None = None) -> str:
     """Return canonical mature β2-microglobulin sequence for a vertebrate species."""
-    tbl = _mhcseqs_b2m_index()
-    sp = str(species or "Homo sapiens").strip().lower()
+    raw_sp = str(species or "Homo sapiens").strip()
+    sp = raw_sp.lower()
     alias_map = {
         "human": "homo sapiens",
         "hla": "homo sapiens",
@@ -380,12 +388,36 @@ def resolve_b2m_sequence(species: str | None = None) -> str:
         "h-2": "mus musculus",
         "h2": "mus musculus",
         "chicken": "gallus gallus",
-        "chimp": "homo sapiens",
-        "pan troglodytes": "homo sapiens",
-        "gorilla": "homo sapiens",
-        "gorilla gorilla": "homo sapiens",
+        "cattle": "bos taurus",
+        "bovine": "bos taurus",
+        "pig": "sus scrofa",
+        "swine": "sus scrofa",
+        "dog": "canis lupus familiaris",
+        "canine": "canis lupus familiaris",
+        "rhesus": "macaca mulatta",
+        "chimp": "pan troglodytes",
     }
     sp_norm = alias_map.get(sp, sp)
+    # Prefer mhcseqs >= 2.56.3 curated 288-species vertebrate B2M table first
+    try:
+        import mhcseqs
+
+        lookup_fn = getattr(mhcseqs, "lookup_b2m", None)
+        if callable(lookup_fn):
+            for cand in (raw_sp, sp_norm):
+                if not cand:
+                    continue
+                rec = lookup_fn(cand)
+                if rec is not None:
+                    seq = _clean_aa(
+                        getattr(rec, "mature_sequence", None) or getattr(rec, "sequence", None)
+                    )
+                    if seq and len(seq) >= 70:
+                        return seq
+    except Exception:  # noqa: BLE001
+        pass
+
+    tbl = _mhcseqs_b2m_index()
     if sp_norm in tbl:
         return tbl[sp_norm]
     # Prefix match on genus/species

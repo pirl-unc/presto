@@ -20,6 +20,7 @@ from collections import defaultdict
 from dataclasses import replace
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import tempfile
@@ -310,14 +311,28 @@ class APCContrastPool:
             if QUANT_CONTRAST_KEY in row.provenance:
                 self.auxiliary_indices.add(idx)
                 qmeta = row.provenance[QUANT_CONTRAST_KEY]
-                plex_id = str(qmeta.get("plex_id") or "default_plex")
+                prov = row.provenance or {}
+                ds_scope = str(
+                    qmeta.get("dataset_id")
+                    or prov.get("dataset_id")
+                    or qmeta.get("study_id")
+                    or prov.get("study_id")
+                    or row.source
+                    or ""
+                ).strip()
+                study_scope = str(qmeta.get("study_id") or prov.get("study_id") or "").strip()
+                cal_mode = str(qmeta.get("calibration_mode") or "absolute").strip()
+                raw_plex = str(qmeta.get("plex_id") or ds_scope or "default_plex").strip()
+                plex_id = f"{ds_scope}::{study_scope}::{cal_mode}::{raw_plex}"
                 fc = float(qmeta["target_log2_fc"])
                 ctrl_i = dict(qmeta.get("control_interventions") or {})
                 ctrl_c = dict(qmeta.get("control_cytokines") or {})
                 ctrl_comp_raw = qmeta.get("control_components")
                 ctrl_path_raw = qmeta.get("control_pathways")
                 extra_meta = {
-                    "calibration_mode": str(qmeta.get("calibration_mode") or "absolute"),
+                    "calibration_mode": cal_mode,
+                    "dataset_id": ds_scope,
+                    "study_id": study_scope,
                     "fc_censor_status": str(qmeta.get("fc_censor_status") or "exact"),
                     "weight": float(qmeta.get("weight", 1.0)),
                     "control_components": (
@@ -963,38 +978,54 @@ def apc_contrast_loss(
     if quant_draws and quant_weight > 0:
         q_reg_losses = []
         q_reg_weights = []
-        by_plex: dict[str, list[tuple[torch.Tensor, float, str, str, float]]] = defaultdict(list)
+        by_plex: dict[
+            tuple[str, str, str, str], list[tuple[torch.Tensor, float, str, str, float]]
+        ] = defaultdict(list)
         cursor = yld_split
         for q_item in quant_draws:
             fc = float(q_item[2])
             plex_id = str(q_item[3])
             q_extra = q_item[4] if len(q_item) >= 5 and isinstance(q_item[4], dict) else {}
-            cal_mode = str(q_extra.get("calibration_mode") or "absolute")
+            cal_mode = str(q_extra.get("calibration_mode") or "absolute").strip()
+            ds_id = str(q_extra.get("dataset_id") or "").strip()
+            study_id = str(q_extra.get("study_id") or "").strip()
             censor = str(q_extra.get("fc_censor_status") or "exact")
-            item_w = max(0.0, float(q_extra.get("weight", 1.0)))
+            raw_w = float(q_extra.get("weight", 1.0))
+            item_w = raw_w if (math.isfinite(raw_w) and raw_w > 0.0) else 0.0
             delta_logit = outputs[cursor].value - outputs[cursor + 1].value
             cursor += 2
-            by_plex[plex_id].append((delta_logit, fc, cal_mode, censor, item_w))
+            if item_w <= 0.0:
+                continue
+            by_plex[(ds_id, study_id, cal_mode, plex_id)].append(
+                (delta_logit, fc, cal_mode, censor, item_w)
+            )
 
         for items in by_plex.values():
-            # For uncalibrated relative LFQ/DIA-LFQ plexes, mean-center exact rows within the
-            # plex so arbitrary MS injection/normalization offsets never distort total yield,
-            # while 100% of sequence/length/allele selectivity flows cleanly.
+            # For uncalibrated relative LFQ/DIA-LFQ plexes, weight-mean-center active exact rows
+            # within each (dataset_id, study_id, calibration_mode, plex_id) scope so arbitrary
+            # MS injection/normalization offsets never distort total yield, while zero-weight
+            # entries are strictly excluded from all statistics and gradients.
             rel_exact = [
-                (d, max(-4.0, min(4.0, fc)))
-                for d, fc, cm, cs, _ in items
-                if cs == "exact"
+                (d, max(-4.0, min(4.0, fc)), w)
+                for d, fc, cm, cs, w in items
+                if w > 0.0
+                and cs == "exact"
                 and cm in ("lfq_relative", "dia_lfq_relative", "mapp_proteasome_relative")
             ]
-            rel_mean_d = (
-                torch.stack([d for d, _ in rel_exact]).mean() if len(rel_exact) >= 2 else None
-            )
-            rel_mean_fc = (
-                sum(fc for _, fc in rel_exact) / len(rel_exact) if len(rel_exact) >= 2 else None
-            )
+            if len(rel_exact) >= 2:
+                w_sum = sum(w for _, _, w in rel_exact)
+                rel_mean_d = (
+                    torch.stack([(w / w_sum) * d for d, _, w in rel_exact]).sum()
+                    if w_sum > 0.0
+                    else None
+                )
+                rel_mean_fc = (
+                    sum((w / w_sum) * fc for _, fc, w in rel_exact) if w_sum > 0.0 else None
+                )
+            else:
+                rel_mean_d = None
+                rel_mean_fc = None
             for delta_logit, fc, cal_mode, censor, item_w in items:
-                if item_w <= 0.0:
-                    continue
                 clamped_fc = max(-4.0, min(4.0, fc))
                 if censor == "right_censored_gain":
                     # Peptide undetected in control, strongly detected in perturbed arm (e.g. TEIPP

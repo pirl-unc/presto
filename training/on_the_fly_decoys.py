@@ -748,6 +748,20 @@ class OnTheFlyElutionDecoySampler:
         drop_p = self.matched_flank_dropout_p
         for row_idx, raw_row in enumerate(rows):
             if not self._row_needs_decoys(raw_row):
+                # Apply matched flank dropout symmetrically to quantitative MS elution rows too
+                # so hydrated positives & <LOD negatives never induce a missing-flank shortcut.
+                if (
+                    drop_p > 0.0
+                    and raw_row.endpoint.startswith("elution_quantity:")
+                    and (raw_row.context.source_n or raw_row.context.source_c)
+                    and rng.random() < drop_p
+                ):
+                    u_side = rng.random()
+                    out[row_idx] = self._clone_with_dropped_flanks(
+                        raw_row,
+                        drop_n=(u_side < 0.85),
+                        drop_c=(u_side < 0.70 or u_side >= 0.85),
+                    )
                 continue
             row = raw_row
             if drop_p > 0.0 and rng.random() < drop_p:
@@ -1251,14 +1265,47 @@ class OnTheFlyElutionDecoySampler:
             "hnm_fallback_count": float(n_fallback),
         }
 
+    @staticmethod
+    def _hnm_length_bucket(mhc_class: str, pep_len: int) -> tuple[int, int]:
+        """Map ``(mhc_class, pep_len)`` to a tight length-matched hard-mining bucket.
+
+        Class I uses exact canonical lengths (8, 9, 10, 11, 12) so 9-mer positives always mine
+        against deep 9-mer proteome pools (eliminating mixed-length bank collapse seen in H0!).
+        Class II uses compact 2-4 AA windows matching PFR/core geometry.
+        """
+        lp = max(5, int(pep_len))
+        if mhc_class == "I":
+            if lp <= 7:
+                return (5, 7)
+            if lp <= 12:
+                return (lp, lp)
+            if lp <= 16:
+                return (13, 16)
+            return (17, 40)
+        if lp <= 8:
+            return (5, 8)
+        if lp <= 11:
+            return (9, 11)
+        if lp <= 13:
+            return (12, 13)
+        if lp <= 15:
+            return (14, 15)
+        if lp <= 18:
+            return (16, 18)
+        if lp <= 22:
+            return (19, 22)
+        if lp <= 30:
+            return (23, 30)
+        return (31, 40)
+
     def select_hard_decoys_shared_bank(
         self,
         model: Any,
         rows: Sequence[Observation],
         rng: random.Random,
         *,
-        shared_bank_size: int = 32,
-        prefilter_topk: int = 0,
+        shared_bank_size: int = 128,
+        prefilter_topk: int = 24,
         amp_bfloat16: bool = False,
         amp_float16: bool = False,
         chunk_size: int = 512,
@@ -1267,14 +1314,14 @@ class OnTheFlyElutionDecoySampler:
         step: int | None = None,
         total_steps: int | None = None,
     ) -> tuple[list[Observation], dict[str, float]]:
-        """10x-faster exact ``logmeanexp`` hard-negative mining via a shared proteome bank.
+        """Length-bucketed, bilinear-prefiltered exact ``logmeanexp`` hard-negative mining.
 
-        Instead of scoring ``N_pos * hard_pool_size`` independent candidates against every
-        allele of every polyallelic cell line (35k-50k ``(pep, mhc)`` pairs and 8k peptide
-        encodings per step), draws ONE fresh shared proteome peptide bank per
-        ``(mhc_class, proteome)`` group, scores each unique single ``(bank_pep, allele)`` pair
-        ONCE under ``inference_mode()``, and computes exact ``logmeanexp`` polyallelic bag
-        scores via fast lookup. Automatically populates the rolling hard-decoy cache.
+        Partitions positives by ``(mhc_class, proteome_key, length_bucket)`` (exact lengths
+        8/9/10/11/12 for Class I; tight bins for Class II), draws a deep fresh length-matched
+        proteome bank per bucket (default ``128``), runs the ``<2 ms`` Stage-1 bilinear proxy
+        when ``prefilter_topk > 0`` to keep each unique allele's top near-binders, scores each
+        unique single-allele pair ONCE under ``inference_mode()``, and assigns distinct
+        top-ranked hard negatives via exact ``logmeanexp`` polyallelic bag scoring.
         """
         import contextlib
         import inspect
@@ -1290,9 +1337,10 @@ class OnTheFlyElutionDecoySampler:
 
         cls2_cap = self.k_hard_cls2_max if k_hard_cls2_max is None else max(0, int(k_hard_cls2_max))
 
-        # 1. Group eligible elution positives by (mhc_class, proteome_key) and unique MHC alleles
-        group_rows: dict[tuple[str, str], list[Observation]] = {}
-        group_alleles: dict[tuple[str, str], dict[tuple[str, str, bool | None], Any]] = {}
+        # 1. Group eligible elution positives by (mhc_class, proteome_key, (len_lo, len_hi))
+        GroupKey = tuple[str, str, tuple[int, int]]
+        group_rows: dict[GroupKey, list[Observation]] = {}
+        group_alleles: dict[GroupKey, dict[tuple[str, str, bool | None], Any]] = {}
         for row in rows:
             if row.endpoint != "elution_observation" or not self._row_needs_decoys(row):
                 continue
@@ -1307,7 +1355,8 @@ class OnTheFlyElutionDecoySampler:
             if k_take <= 0:
                 continue
             prot_key = self._resolve_proteome_key(row)
-            gk = (mhc_class, prot_key)
+            lbkt = self._hnm_length_bucket(mhc_class, len(row.peptide))
+            gk: GroupKey = (mhc_class, prot_key, lbkt)
             group_rows.setdefault(gk, []).append(row)
             amap = group_alleles.setdefault(gk, {})
             for m in row.mhc:
@@ -1318,20 +1367,20 @@ class OnTheFlyElutionDecoySampler:
         if not group_rows:
             return [], {}
 
-        # 2. Sample ONE fresh proteome peptide bank per (mhc_class, proteome) + single-allele probes
-        group_banks: dict[tuple[str, str], list[tuple[str, str, str, str, bool, bool]]] = {}
+        # 2. Sample ONE deep fresh length-matched proteome bank per (class, proteome, length_bucket)
+        group_banks: dict[GroupKey, list[tuple[str, str, str, str, bool, bool]]] = {}
         probe_rows: list[Observation] = []
-        probe_keys: list[tuple[tuple[str, str], int, tuple[str, str, bool | None]]] = []
+        probe_keys: list[tuple[GroupKey, int, tuple[str, str, bool | None]]] = []
 
         for gk, g_rows in group_rows.items():
-            mhc_class, prot_key = gk
-            lengths = (
+            mhc_class, prot_key, (len_lo, len_hi) = gk
+            fallback_lengths = (
                 self.unified_lengths
                 if self.unified_lengths is not None
                 else (self.class1_lengths if mhc_class == "I" else self.class2_lengths)
             )
-            parent_lens = [len(r.peptide) for r in g_rows if len(r.peptide) > 0]
-            # Ensure bank has enough depth for repeated bags without blowing up pair count
+            bucket_lengths = tuple(range(len_lo, len_hi + 1))
+            # Scale bank depth to bag multiplicity so mega-alleles never repeat the same 16 decoys
             bag_counts: Counter[tuple[tuple[str, str, bool | None], ...]] = Counter(
                 tuple(sorted((m.groove1, m.groove2, m.grooves_on_same_chain) for m in r.mhc))
                 for r in g_rows
@@ -1342,45 +1391,17 @@ class OnTheFlyElutionDecoySampler:
                 if (mhc_class == "II" and cls2_cap is not None)
                 else eff_k_hard
             )
+            max_cap = 256 if int(prefilter_topk) > 0 else 192
             target_bank = min(
-                max(bank_sz, min(96, max_bag_n * k_eff_grp)),
-                max(bank_sz, 96),
+                max(bank_sz, min(max_cap, max_bag_n * k_eff_grp)),
+                max(bank_sz, max_cap),
             )
             bank: list[tuple[str, str, str, str, bool, bool]] = []
             seen_il: set[str] = set()
-            for _ in range(target_bank * 4):
+            for attempt_i in range(target_bank * 4):
                 if len(bank) >= target_bank:
                     break
-                sample_lengths = lengths
-                if parent_lens:
-                    if self.unified_lengths is not None:
-                        eff_pf = (
-                            self.class2_parent_length_fraction
-                            if (mhc_class == "II" and self.class2_parent_length_fraction > 0.0)
-                            else self.unified_parent_length_fraction
-                        )
-                        if eff_pf > 0.0 and rng.random() < eff_pf:
-                            sample_lengths = (rng.choice(parent_lens),)
-                    elif mhc_class == "I" and (
-                        self.class1_long_fraction > 0.0 or self.class1_parent_length_fraction > 0.0
-                    ):
-                        u_draw = rng.random()
-                        if u_draw < self.class1_parent_length_fraction:
-                            sample_lengths = (rng.choice(parent_lens),)
-                        elif (
-                            u_draw < self.class1_parent_length_fraction + self.class1_long_fraction
-                        ):
-                            sample_lengths = self.class1_long_lengths
-                    elif mhc_class == "II" and (
-                        self.class2_core_fraction > 0.0 or self.class2_parent_length_fraction > 0.0
-                    ):
-                        u_draw = rng.random()
-                        if u_draw < self.class2_parent_length_fraction:
-                            sample_lengths = (rng.choice(parent_lens),)
-                        elif (
-                            u_draw < self.class2_parent_length_fraction + self.class2_core_fraction
-                        ):
-                            sample_lengths = self.class2_core_lengths
+                sample_lengths = bucket_lengths if attempt_i < target_bank * 3 else fallback_lengths
                 got_u = self._sample_uniform_proteome(prot_key, sample_lengths, rng)
                 if got_u is None:
                     continue
@@ -1397,14 +1418,14 @@ class OnTheFlyElutionDecoySampler:
             selected_bi_per_al: list[list[int]] | None = None
             pf_k = int(prefilter_topk)
             if pf_k > 0 and len(bank) > pf_k and hasattr(model, "score_fast_bilinear_proxy"):
+                eff_pf_k = min(len(bank), pf_k)
                 proxy_mat = model.score_fast_bilinear_proxy(
                     [b[1] for b in bank], [m_obj for _, m_obj in al_items]
                 )
                 if proxy_mat is not None and proxy_mat.shape == (len(bank), len(al_items)):
-                    # Keep top-pf_k bank peptides per allele (in <2 ms) before full-model scoring!
-                    top_idx = torch.topk(proxy_mat, k=pf_k, dim=0).indices.cpu().tolist()
+                    top_idx = torch.topk(proxy_mat, k=eff_pf_k, dim=0).indices.cpu().tolist()
                     selected_bi_per_al = [
-                        [int(top_idx[r_i][al_i]) for r_i in range(pf_k)]
+                        [int(top_idx[r_i][al_i]) for r_i in range(eff_pf_k)]
                         for al_i in range(len(al_items))
                     ]
             for al_i, (ak, m_obj) in enumerate(al_items):
@@ -1415,7 +1436,7 @@ class OnTheFlyElutionDecoySampler:
                     _pid, pep, sn, sc, nt, ct = bank[bi]
                     probe_rows.append(
                         Observation(
-                            observation_id=f"hnm_sb:{mhc_class}:{bi}:{len(probe_rows)}",
+                            observation_id=f"hnm_sb:{mhc_class}:{len_lo}:{bi}:{len(probe_rows)}",
                             endpoint="elution_observation",
                             source="hard_mined_shared_probe",
                             peptide=pep,
@@ -1475,7 +1496,7 @@ class OnTheFlyElutionDecoySampler:
                 )
                 if has_fb:
                     step_cs = (
-                        min(2048, max(512, int(chunk_size) * 2))
+                        min(4096, max(1024, int(chunk_size) * 2))
                         if per_pair_heavy
                         else max(2048, int(chunk_size) * 4)
                     )
@@ -1511,7 +1532,7 @@ class OnTheFlyElutionDecoySampler:
             model._fast_train_diagnostics = prev_fast_diag
             model.train(was_training)
 
-        score_lut: dict[tuple[tuple[str, str], int, tuple[str, str, bool | None]], float] = {
+        score_lut: dict[tuple[GroupKey, int, tuple[str, str, bool | None]], float] = {
             k: s for k, s in zip(probe_keys, probe_scores, strict=True)
         }
 
@@ -1519,12 +1540,10 @@ class OnTheFlyElutionDecoySampler:
         selected: list[Observation] = []
         sel_scores: list[float] = []
         bag_rank_cache: dict[
-            tuple[tuple[str, str], tuple[tuple[str, str, bool | None], ...]],
+            tuple[GroupKey, tuple[tuple[str, str, bool | None], ...]],
             list[tuple[float, int]],
         ] = {}
-        bag_cursor: Counter[tuple[tuple[str, str], tuple[tuple[str, str, bool | None], ...]]] = (
-            Counter()
-        )
+        bag_cursor: Counter[tuple[GroupKey, tuple[tuple[str, str, bool | None], ...]]] = Counter()
         for gk, g_rows in group_rows.items():
             g_bank = group_banks.get(gk)
             if not g_bank:
@@ -1535,11 +1554,16 @@ class OnTheFlyElutionDecoySampler:
                 if (mhc_class == "II" and cls2_cap is not None)
                 else eff_k_hard
             )
+            bag_freq: Counter[tuple[tuple[str, str, bool | None], ...]] = Counter(
+                tuple(sorted((m.groove1, m.groove2, m.grooves_on_same_chain) for m in r.mhc))
+                for r in g_rows
+            )
             for row in g_rows:
                 al_keys = tuple(
                     dict.fromkeys((m.groove1, m.groove2, m.grooves_on_same_chain) for m in row.mhc)
                 )
-                b_cache_k = (gk, tuple(sorted(al_keys)))
+                al_sorted = tuple(sorted(al_keys))
+                b_cache_k = (gk, al_sorted)
                 ranked = bag_rank_cache.get(b_cache_k)
                 if ranked is None:
                     n_al = len(al_keys)
@@ -1554,7 +1578,6 @@ class OnTheFlyElutionDecoySampler:
                         if n_al == 1:
                             bag_s = vals[0]
                         else:
-                            # Pruned non-top alleles contribute negligible exp(-1e4)=0 to logmeanexp
                             mv = max(vals)
                             bag_s = mv + math.log(sum(math.exp(v - mv) for v in vals)) - log_n_al
                         scored_b.append((bag_s, bi))
@@ -1562,9 +1585,12 @@ class OnTheFlyElutionDecoySampler:
                     bag_rank_cache[b_cache_k] = scored_b
                     ranked = scored_b
 
-                # Walk cleanly through top ranked hard candidates across positives in the same bag
-                # (caps pool window to top half of bank so even repeated bags stay hard!)
-                hard_window = max(k_take, min(len(ranked), max(k_take * 4, len(ranked) // 2)))
+                # Walk distinct top-ranked length-matched hard candidates without 16-peptide wrap!
+                needed_for_bag = k_take * bag_freq[al_sorted]
+                hard_window = min(
+                    len(ranked),
+                    max(needed_for_bag, k_take * 4, len(ranked) // 2),
+                )
                 start_cur = bag_cursor[b_cache_k]
                 row_il = _il_key(row.peptide)
                 picked = 0
@@ -1602,5 +1628,6 @@ class OnTheFlyElutionDecoySampler:
             "hnm_selected_mean": sum(sel_scores) / max(1, len(sel_scores)),
             "hnm_selected_count": float(len(selected)),
             "hnm_probe_pairs": float(len(probe_rows)),
+            "hnm_length_buckets": float(len(group_banks)),
         }
         return selected, stats

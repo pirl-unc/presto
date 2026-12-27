@@ -997,14 +997,17 @@ def test_compile_v8_submodules_covers_binding_heads_and_clean_state_dict(q0_arch
     model = PrestoV8(cfg)
     compiled = compile_v8_submodules(model, mode="default", dynamic=True)
     assert "encoder" in compiled
-    assert "readout" in compiled
+    assert "readout._core" in compiled
     if q0_arch.startswith("sliding_"):
+        assert any("xattn_blocks" in name for name in compiled)
         assert "q0_sliding_head.cand_fuse" in compiled
         assert "q0_sliding_head.direct_bilinear.out_proj" in compiled
     if q0_arch == "sliding_bidirectional":
         assert any("bidir_blocks" in name for name in compiled)
     if q0_arch.startswith("pairformer_"):
         assert any("q0_pairformer_head.layers" in name for name in compiled)
+    if q0_arch == "pairformer_monotone_dp":
+        assert "q0_pairformer_head.monotone_dp.log_matmul" in compiled
 
     cleaned = clean_v8_state_dict(model.state_dict())
     assert not any("_orig_mod." in k for k in cleaned)
