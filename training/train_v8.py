@@ -1847,6 +1847,7 @@ def evaluate_v8_apc_contrast_suite(
     tgts_all: list[float] = []
     censors_all: list[str] = []
     ds_all: list[str] = []
+    p2_all: list[str] = []
     try:
         with torch.no_grad():
             bs = max(1, int(batch_size))
@@ -1875,11 +1876,13 @@ def evaluate_v8_apc_contrast_suite(
                     tgts_all.append(float(m_ch[j]["target_log2_fc"]))
                     censors_all.append(str(m_ch[j].get("fc_censor_status") or "exact"))
                     ds_all.append(str(m_ch[j].get("dataset_id") or p_ch[j].source or "unknown"))
+                    pep_j = p_ch[j].peptide
+                    p2_all.append(pep_j[1].upper() if len(pep_j) >= 2 else "")
     finally:
         model.train(prev_mode)
 
     import numpy as np
-    from scipy.stats import pearsonr, spearmanr
+    from scipy.stats import pearsonr, rankdata, spearmanr
 
     def _summarize(idxs: Sequence[int]) -> dict[str, Any]:
         if not idxs:
@@ -1890,6 +1893,8 @@ def evaluate_v8_apc_contrast_suite(
         ex_m = np.asarray([c == "exact" for c in c_list], dtype=bool)
         lo_m = np.asarray([c == "left_censored_loss" for c in c_list], dtype=bool)
         ga_m = np.asarray([c == "right_censored_gain" for c in c_list], dtype=bool)
+        p2_pro_m = np.asarray([p2_all[i] == "P" for i in idxs], dtype=bool)
+        p2_ala_m = np.asarray([p2_all[i] == "A" for i in idxs], dtype=bool)
 
         rec: dict[str, Any] = {
             "n_pairs": int(len(idxs)),
@@ -1924,10 +1929,33 @@ def evaluate_v8_apc_contrast_suite(
             # Mann-Whitney U AUROC for censored gain > censored loss
             g_vals = p_arr[ga_m]
             l_vals = p_arr[lo_m]
-            wins = float(np.sum(g_vals[:, None] > l_vals[None, :])) + 0.5 * float(
-                np.sum(g_vals[:, None] == l_vals[None, :])
-            )
-            rec["censored_gain_vs_loss_auroc"] = round(wins / float(len(g_vals) * len(l_vals)), 4)
+            ranks_gl = rankdata(np.concatenate([g_vals, l_vals]))
+            n_g = len(g_vals)
+            u_gl = float(np.sum(ranks_gl[:n_g])) - (n_g * (n_g + 1)) / 2.0
+            rec["censored_gain_vs_loss_auroc"] = round(u_gl / float(n_g * len(l_vals)), 4)
+        if int(p2_pro_m.sum()) >= 5 and int(p2_ala_m.sum()) >= 5:
+            # P2-Pro vs. P2-Ala subpeptidome split (e.g. HLA-B*51:01 ERAP1 KD: P2-Pro
+            # is protected from ERAP1 over-trimming in WT while P2-Ala is destroyed in WT
+            # and spared under ERAP1 KD -> higher predicted log2 FC on P2-Ala).
+            a_vals = p_arr[p2_ala_m]
+            pr_vals = p_arr[p2_pro_m]
+            ranks_ap = rankdata(np.concatenate([a_vals, pr_vals]))
+            n_a = len(a_vals)
+            u_ap = float(np.sum(ranks_ap[:n_a])) - (n_a * (n_a + 1)) / 2.0
+            rec["n_p2_pro"] = int(p2_pro_m.sum())
+            rec["n_p2_ala"] = int(p2_ala_m.sum())
+            rec["p2_pro_pred_mean"] = round(float(np.mean(pr_vals)), 4)
+            rec["p2_ala_pred_mean"] = round(float(np.mean(a_vals)), 4)
+            rec["p2_ala_minus_pro_pred_gap"] = round(float(np.mean(a_vals) - np.mean(pr_vals)), 4)
+            rec["p2_pro_vs_ala_auroc"] = round(u_ap / float(n_a * len(pr_vals)), 4)
+            ex_pro = ex_m & p2_pro_m
+            ex_ala = ex_m & p2_ala_m
+            if int(ex_pro.sum()) >= 5 and int(ex_ala.sum()) >= 5:
+                t_pro_m = float(np.mean(t_arr[ex_pro]))
+                t_ala_m = float(np.mean(t_arr[ex_ala]))
+                rec["p2_pro_tgt_mean_exact"] = round(t_pro_m, 4)
+                rec["p2_ala_tgt_mean_exact"] = round(t_ala_m, 4)
+                rec["p2_ala_minus_pro_tgt_gap_exact"] = round(t_ala_m - t_pro_m, 4)
         return rec
 
     out = _summarize(list(range(len(preds_all))))
@@ -1971,7 +1999,14 @@ def v8_stage_grad_norms(model: PrestoV8) -> dict[str, float]:
             "bind_fuse.",
             "hl_kd_",
         ),
-        "processing": ("flank_", "proc_", "junc_", "ctx_encoder.", "default_enzyme_"),
+        "processing": (
+            "flank_",
+            "proc_",
+            "junc_",
+            "ctx_encoder.",
+            "default_enzyme_",
+            "erap_kinetics.",
+        ),
         "presentation": (
             "pres_interact.",
             "pres_ctx_mod.",

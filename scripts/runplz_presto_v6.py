@@ -6799,6 +6799,13 @@ def run_presto_v6(
                         model, apc_contrast_val, max_rows=4_096, batch_size=256
                     )
                     v_rec["apc_contrast_val"] = apc_val_res
+                    _p2_auroc = apc_val_res.get("p2_pro_vs_ala_auroc")
+                    _p2_gap = apc_val_res.get("p2_ala_minus_pro_pred_gap")
+                    _p2_str = (
+                        f" p2_a_vs_p_auroc={_p2_auroc:.4f} p2_gap={_p2_gap:+.4f}"
+                        if _p2_auroc is not None and _p2_gap is not None
+                        else ""
+                    )
                     print(
                         f"[v6] step={step} held-out APC contrast val: "
                         f"n={apc_val_res.get('n_pairs', 0)} "
@@ -6806,7 +6813,8 @@ def run_presto_v6(
                         f"r={apc_val_res.get('pearson', float('nan')):.4f} "
                         f"rmse={apc_val_res.get('rmse_log2_fc', float('nan')):.4f} "
                         f"sign={apc_val_res.get('sign_accuracy_ge_0_5', float('nan')):.3f} "
-                        f"nonzero={apc_val_res.get('frac_nonzero_pred_delta', float('nan')):.3f}",
+                        f"nonzero={apc_val_res.get('frac_nonzero_pred_delta', float('nan')):.3f}"
+                        f"{_p2_str}",
                         flush=True,
                     )
             v_rec["stage_name"] = stg["stage_name"]

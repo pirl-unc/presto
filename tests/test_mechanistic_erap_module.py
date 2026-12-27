@@ -473,3 +473,106 @@ def test_presto_v8_mechanistic_erap_panel_outputs_and_gradients() -> None:
                 float(p.grad.norm().item()) for p in mod_or_param.parameters() if p.grad is not None
             )
         assert gn > 0.0, f"Zero gradient into erap_kinetics.{sub_name}"
+
+    from presto.training.train_v8 import v8_stage_grad_norms
+
+    stage_gn = v8_stage_grad_norms(m_erap)
+    assert stage_gn["grad_processing"] > 0.0
+
+
+def test_evaluate_v8_apc_contrast_suite_p2_pro_vs_ala_split() -> None:
+    """evaluate_v8_apc_contrast_suite reports P2-Pro vs P2-Ala AUROC & gap on ERAP1 KD pairs."""
+    from presto.data.quantitative_processing_ingestion import QUANT_CONTRAST_KEY
+    from presto.training.train_v8 import evaluate_v8_apc_contrast_suite
+
+    torch.manual_seed(11)
+    cfg = PrestoV8Config(
+        d_model=32,
+        n_layers=1,
+        n_heads=4,
+        d_ff=64,
+        q0_arch="sliding_softpocket_fixed",
+        groove_grid_mode="resample",
+        use_dual_processing=True,
+        openness_gated_pres_ctx=True,
+        use_mechanistic_erap_module=True,
+    )
+    model = PrestoV8(cfg)
+    rows: list[Observation] = []
+    # 6 P2-Pro peptides (ERAP1-protected -> drop in ERAP1 KD) and 6 P2-Ala peptides (spared -> gain)
+    pro_peps = ["LPYDEFGHI", "IPFDEFGHV", "VPKDEFGHL", "FPNDEFGHI", "APQDEFGHV", "YPRDEFGHL"]
+    ala_peps = ["LAYDEFGHI", "IAFDEFGHV", "VAKDEFGHL", "FANDEFGHI", "AAQDEFGHV", "YARDEFGHL"]
+    for idx, pep in enumerate(pro_peps):
+        rows.append(
+            Observation(
+                observation_id=f"pro_{idx}",
+                source="chen_2020_b51_erap1_kd",
+                endpoint="elution_observation",
+                peptide=pep,
+                mhc=(_MHC_C1,),
+                context=Context(
+                    source_n="KLMN",
+                    delivery="endogenous",
+                    components={"ERAP1": Component(state="reduced")},
+                ),
+                value=1.0,
+                unit="binary",
+                qualifier="=",
+                provenance={
+                    QUANT_CONTRAST_KEY: {
+                        "dataset_id": "chen_2020_b51_erap1_kd",
+                        "perturbation_target": "ERAP1",
+                        "perturbation_mode": "knockdown",
+                        "target_log2_fc": -1.2,
+                        "fc_censor_status": "exact",
+                        "calibration_mode": "dia_lfq_relative",
+                        "weight": 1.0,
+                        "control_components": {"ERAP1": {"state": "intact"}},
+                    }
+                },
+            )
+        )
+    for idx, pep in enumerate(ala_peps):
+        rows.append(
+            Observation(
+                observation_id=f"ala_{idx}",
+                source="chen_2020_b51_erap1_kd",
+                endpoint="elution_observation",
+                peptide=pep,
+                mhc=(_MHC_C1,),
+                context=Context(
+                    source_n="KLMN",
+                    delivery="endogenous",
+                    components={"ERAP1": Component(state="reduced")},
+                ),
+                value=1.0,
+                unit="binary",
+                qualifier="=",
+                provenance={
+                    QUANT_CONTRAST_KEY: {
+                        "dataset_id": "chen_2020_b51_erap1_kd",
+                        "perturbation_target": "ERAP1",
+                        "perturbation_mode": "knockdown",
+                        "target_log2_fc": 0.4,
+                        "fc_censor_status": "exact",
+                        "calibration_mode": "dia_lfq_relative",
+                        "weight": 1.0,
+                        "control_components": {"ERAP1": {"state": "intact"}},
+                    }
+                },
+            )
+        )
+
+    res = evaluate_v8_apc_contrast_suite(model, rows, max_rows=100, batch_size=32)
+    assert res["n_pairs"] == 12
+    assert res["frac_nonzero_pred_delta"] == 1.0
+    assert res["n_p2_pro"] == 6
+    assert res["n_p2_ala"] == 6
+    assert 0.0 <= float(res["p2_pro_vs_ala_auroc"]) <= 1.0
+    assert abs(float(res["p2_ala_minus_pro_tgt_gap_exact"]) - 1.6) < 1e-4
+    # Even at initialization, X-Pro suppression (1e-4) means P2-Pro has near-zero mature
+    # destruction in WT while P2-Ala suffers mature ERAP1 destruction -> spared more under KD!
+    assert float(res["p2_ala_minus_pro_pred_gap"]) > 0.0
+    assert float(res["p2_pro_vs_ala_auroc"]) > 0.8
+    ds_res = res["by_dataset"]["chen_2020_b51_erap1_kd"]
+    assert ds_res["p2_pro_vs_ala_auroc"] == res["p2_pro_vs_ala_auroc"]
