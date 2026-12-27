@@ -15,7 +15,12 @@ from dataclasses import dataclass, field
 import math
 from typing import Any
 
-from .biology_sequences import is_canonical_cytokine_token, offline_context_signature
+from .biology_sequences import (
+    extract_enzyme_concentration_uM,
+    extract_erap1_haplotype_token,
+    is_canonical_cytokine_token,
+    offline_context_signature,
+)
 from .modular import Component, ContextAssertion, Exposure
 
 GENE_CANON_MAP: dict[str, str] = {
@@ -352,9 +357,16 @@ def infer_processing_enzyme(
     for cat in ("ctsb", "ctsd", "ctse", "ctsg", "ctsk", "ctsl", "ctss", "ctsv", "lgmn"):
         if cat in act or cat in rg:
             return cat
-    if "erap1" in act or "erap1" in rg:
+    hap_tok = extract_erap1_haplotype_token(rg) or extract_erap1_haplotype_token(ds)
+    if hap_tok is not None:
+        return hap_tok
+    has_e1 = "erap1" in act or "erap1" in rg
+    has_e2 = "erap2" in act or "erap2" in rg
+    if has_e1 and has_e2 and ("cell_free_erap" in pw or "stamatakis" in ds or "erap" in ep):
+        return "erap1_erap2"
+    if has_e1:
         return "erap1"
-    if "erap2" in act or "erap2" in rg:
+    if has_e2:
         return "erap2"
     if "irap" in act or "lnpep" in act or "irap" in rg:
         return "irap"
@@ -565,7 +577,7 @@ def extract_sample_biology(
         raw_enzyme=row.get("enzyme") or row.get("digestion_enzyme"),
         active_toks=active_toks,
         dataset_id=str(row.get("dataset_id") or ""),
-        run_group_id=str(row.get("run_group_id") or ""),
+        run_group_id=str(row.get("run_group_id") or row.get("sample_key") or ""),
         processing_pathway=str(row.get("processing_pathway") or ""),
         raw_endpoint=str(row.get("endpoint") or ""),
     )
@@ -597,6 +609,12 @@ def extract_sample_biology(
             if math.isfinite(pv_f) and (not require_nonneg or pv_f >= 0.0):
                 prep_vals[p_col] = pv_f
                 prep_units[p_col] = p_unit
+    conc_um = extract_enzyme_concentration_uM(
+        str(row.get("sample_key") or row.get("run_group_id") or "")
+    )
+    if conc_um is not None and "concentration_uM" not in prep_vals:
+        prep_vals["concentration_uM"] = conc_um
+        prep_units["concentration_uM"] = "uM"
 
     comp_map: dict[str, dict[str, Any]] = {}
     raw_comp = row.get("components")

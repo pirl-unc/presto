@@ -54,6 +54,7 @@ from ..data.biology_sequences import (
 from ..data.ectodomain import STANDARD_RECEPTOR_BUNDLE, ReceptorInput, resolve_receptor
 from ..data.modular import AA, SOURCE_LOCALIZATIONS, Observation
 from .encoders import SequenceEncoder
+from .erap_kinetics import MechanisticERAPModule
 from .execution_policy import (
     FixedBucketPadder,
     V8CompileRegistry,
@@ -3203,6 +3204,8 @@ class PrestoV8Config:
     bidirectional_rounds: int = 2
     sinkhorn_iters: int = 5
     openness_gated_pres_ctx: bool = False
+    use_mechanistic_erap_module: bool = False
+    erap_max_precursor_ext: int = 8
     enable_teacher_heads: bool = False
     teacher_names: tuple[str, ...] = (
         "netmhcpan_4_2",
@@ -5373,6 +5376,15 @@ class PrestoV8(nn.Module):
         self.proc_ctx_mod = ZeroAtWTContextModulator(d, self.config.d_ctx)
         self.proc_enzyme_node = InteractionNode((d, d), d, mode=imode, dropout=self.config.dropout)
         self.default_enzyme_vec = nn.Parameter(torch.zeros(d))
+        self.erap_kinetics: MechanisticERAPModule | None = (
+            MechanisticERAPModule(
+                max_precursor_ext=int(self.config.erap_max_precursor_ext),
+                d_aa=16,
+                d_hidden=max(32, min(128, d)),
+            )
+            if bool(self.config.use_mechanistic_erap_module)
+            else None
+        )
 
         # Stage 3: Surface Presentation = Causal Joint Log-Prob Anchor + Loading Residual
         # log P(pres) = log_sigmoid(-s_kd*(log10_kd - theta_kd)) + a_proc*log_sigmoid(q1) + delta
@@ -6928,6 +6940,16 @@ class PrestoV8(nn.Module):
         else:
             processing_logit, processing_logvar = processing_canon_logit, processing_canon_logvar
 
+        # Optional Mechanistic Class-I ERAP1/ERAP2 (+ IRAP) sequential trimming module (#280)
+        erap_row_kinetics: dict[str, torch.Tensor] | None = None
+        if self.erap_kinetics is not None:
+            erap_row_kinetics = self.erap_kinetics.compute_row_kinetics(rows, device=dev, dtype=dt)
+            cf_f = erap_row_kinetics["is_cell_free_erap"].to(dtype=dt)
+            cf_delta = cf_f * erap_row_kinetics["cell_free_logit"]
+            processing_canon_logit = processing_canon_logit + cf_delta
+            processing_logit = processing_logit + cf_delta
+            n_term_cleavage_logit = n_term_cleavage_logit + cf_delta
+
         # Stage 4a: Strictly MHC-free peptide mass-spec flyability latent (skipped on surface_only)
         if surface_only:
             peptide_ms_state = torch.empty((0, d), device=dev, dtype=dt)
@@ -7054,6 +7076,7 @@ class PrestoV8(nn.Module):
         rim_pad_u: torch.Tensor | None = None
         surface_presentation_state: torch.Tensor | None = None
         c_pres_mu: torch.Tensor | None = None
+        erap_kd_center_out: torch.Tensor | None = None
         dock_unique: dict[str, torch.Tensor] = {}
 
         if n_cands > 0:
@@ -7223,6 +7246,18 @@ class PrestoV8(nn.Module):
             c_pres_phys = -kd_slope * (c_kd - kd_center) + (
                 c_endog * proc_scale * F.logsigmoid(c_q1)
             )
+            erap_kd_center_out = kd_center
+            if self.erap_kinetics is not None and erap_row_kinetics is not None:
+                c_erap_open = _hard_deadzone_open_gate(c_open) if c_open is not None else None
+                c_erap_out = self.erap_kinetics.score_candidates(
+                    erap_row_kinetics,
+                    cand_row_t=cand_row_t,
+                    c_kd=c_kd,
+                    kd_center=kd_center,
+                    c_endog=c_endog,
+                    c_open_gate=c_erap_open,
+                )
+                c_pres_phys = c_pres_phys + c_erap_out["delta_pres"]
 
             e_pres = self.output_types.embed_canonical("surface_presentation", device=dev, dtype=dt)
             e_pres_exp = e_pres.unsqueeze(0).expand(n_cands, -1)
@@ -8002,6 +8037,8 @@ class PrestoV8(nn.Module):
             "processing_latent": cytosolic_processing_state,
             "ms_latent": peptide_ms_state,
             "receptor_recognition_candidates": receptor_recognition_candidates,
+            "erap_row_kinetics": erap_row_kinetics,
+            "erap_kd_center": erap_kd_center_out,
         }
 
     @property
@@ -8787,9 +8824,23 @@ class PrestoV8(nn.Module):
             tcr_seqs = [s for r in rows for s in (r.tcr_a, r.tcr_b) if s]
             _, enc_states = self._encode_all(tcr_seqs)
 
-        # Canonical MHC-free processing enzyme readouts (Pepsickle/ERAMer/DeepTAP/MHCflurry AP):
-        # batch-encode any missing canonical enzyme sequences ONCE per predict_panel() call!
-        panel_enzymes = ("proteasome_20s", "immunoproteasome_20s", "erap1", "erap2", "tap")
+        # Canonical MHC-free processing enzyme readouts (Class I cytosolic/ER, cross-presentation
+        # IRAP, and Class II endolysosomal cathepsins/legumain): batch-encode once per call!
+        z_proc_endo_ctx: torch.Tensor | None = b.get("endolysosomal_processing_state")
+        endo_panel_enzymes: tuple[str, ...] = (
+            ("cathepsin_s", "cathepsin_l", "cathepsin_b", "cathepsin_d", "legumain")
+            if z_proc_endo_ctx is not None
+            else ()
+        )
+        panel_enzymes = (
+            "proteasome_20s",
+            "immunoproteasome_20s",
+            "erap1",
+            "erap2",
+            "irap",
+            "tap",
+            *endo_panel_enzymes,
+        )
         enz_chunks_map = {en: resolve_enzyme_sequences(en) for en in panel_enzymes}
         enz_missing = list(
             dict.fromkeys(
@@ -8839,6 +8890,55 @@ class PrestoV8(nn.Module):
         i20s_c = _proc_ro(z_proc_c_ctx, "immunoproteasome_20s", e_clv_c_p)
         erap1_trim = _proc_ro(z_proc_n_ctx, "erap1", e_clv_n_p)
         erap2_trim = _proc_ro(z_proc_n_ctx, "erap2", e_clv_n_p)
+        irap_trim = _proc_ro(z_proc_n_ctx, "irap", e_clv_n_p)
+        endo_enzyme_preds: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        if z_proc_endo_ctx is not None:
+            for en_k in endo_panel_enzymes:
+                endo_enzyme_preds[f"{en_k}_cleavage"] = _proc_ro(z_proc_endo_ctx, en_k, e_clv_p)
+
+        erap_panel_ro: dict[str, torch.Tensor] | None = None
+        erap_rk = b.get("erap_row_kinetics")
+        if self.erap_kinetics is not None and isinstance(erap_rk, dict):
+            has_best = q0 is not None and any(bc >= 0 for bc in b["row_best_q0"])
+            if has_best and q0 is not None:
+                best_kds: list[torch.Tensor] = []
+                best_ops: list[torch.Tensor] = []
+                pair_op_all = q0.get("pair_open_prob")
+                kd_all = q0["log10_kd"]
+                kdc_raw = b.get("erap_kd_center")
+                kdc_scalar = (
+                    kdc_raw.mean()
+                    if isinstance(kdc_raw, torch.Tensor)
+                    else self.pres_kd_center.to(device=dev, dtype=dt)
+                )
+                for bc_i in b["row_best_q0"]:
+                    if bc_i >= 0:
+                        pi_i = b["cand_pair_ids"][bc_i]
+                        best_kds.append(kd_all[pi_i])
+                        if isinstance(pair_op_all, torch.Tensor):
+                            best_ops.append(_hard_deadzone_open_gate(pair_op_all[pi_i]))
+                        else:
+                            best_ops.append(torch.zeros((), device=dev, dtype=dt))
+                    else:
+                        best_kds.append(kdc_scalar)
+                        best_ops.append(torch.ones((), device=dev, dtype=dt))
+                row_endog_t = torch.tensor(
+                    [
+                        0.0 if r.context.delivery in ("peptide", "preformed_pmhc") else 1.0
+                        for r in rows
+                    ],
+                    device=dev,
+                    dtype=dt,
+                )
+                erap_panel_ro = self.erap_kinetics.compute_panel_readouts(
+                    erap_rk,
+                    best_cand_kd=torch.stack(best_kds, dim=0),
+                    kd_center=kdc_scalar,
+                    best_open_gate=torch.stack(best_ops, dim=0),
+                    row_endog=row_endog_t,
+                )
+            else:
+                erap_panel_ro = self.erap_kinetics.compute_panel_readouts(erap_rk)
         trans_mu, trans_lv = _proc_ro(z_proc_ctx, "tap", e_trans)
         tap_ic50_mu, tap_ic50_lv = _proc_ro(z_proc_ctx, "tap", e_tap_ic50_p, b_tap_ic50_p)
         endog_res_mu, endog_res_lv = self.readout(
@@ -8910,10 +9010,42 @@ class PrestoV8(nn.Module):
                     "immunoproteasome_20s_c_term": (i20s_c[0][i], i20s_c[1][i]),
                     "erap1_trimming": (erap1_trim[0][i], erap1_trim[1][i]),
                     "erap2_trimming": (erap2_trim[0][i], erap2_trim[1][i]),
+                    "irap_trimming": (irap_trim[0][i], irap_trim[1][i]),
                     "transport": (trans_mu[i], trans_lv[i]),
                     "tap_transport": (trans_mu[i], trans_lv[i]),
                     "tap_ic50": (tap_ic50_mu[i], tap_ic50_lv[i]),
                     "endogenous_processing_score": (endog_proc_mu[i], endog_proc_lv[i]),
+                    **{k_en: (v_en[0][i], v_en[1][i]) for k_en, v_en in endo_enzyme_preds.items()},
+                    **(
+                        {
+                            "erap1_trimming_rate": erap_panel_ro["erap1_trimming_rate"][i],
+                            "erap2_trimming_rate": erap_panel_ro["erap2_trimming_rate"][i],
+                            "erap1_epitope_generation": erap_panel_ro["erap1_epitope_generation"][
+                                i
+                            ],
+                            "erap2_epitope_generation": erap_panel_ro["erap2_epitope_generation"][
+                                i
+                            ],
+                            "erap_epitope_generation": erap_panel_ro["erap_epitope_generation"][i],
+                            **(
+                                {
+                                    "erap_overtrimming_survival": erap_panel_ro[
+                                        "erap_overtrimming_survival"
+                                    ][i],
+                                    "erap1_ko_presentation_delta": erap_panel_ro[
+                                        "erap1_ko_presentation_delta"
+                                    ][i],
+                                    "erap2_ko_presentation_delta": erap_panel_ro[
+                                        "erap2_ko_presentation_delta"
+                                    ][i],
+                                }
+                                if bc_q0 >= 0 and "erap_overtrimming_survival" in erap_panel_ro
+                                else {}
+                            ),
+                        }
+                        if erap_panel_ro is not None
+                        else {}
+                    ),
                 },
                 "ms": {
                     "peptide_detectability": ms_pair,

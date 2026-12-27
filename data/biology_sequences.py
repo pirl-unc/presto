@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from functools import lru_cache
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -25,6 +26,25 @@ from typing import Any
 
 _CATALOG_PATH = Path(__file__).with_name("biology_sequences.json")
 _AA20_RE = re.compile(r"^[ACDEFGHIKLMNPQRSTVWY]+$")
+_ERAP1_HAP_RE = re.compile(r"(?:^|[^a-z0-9])erap1[_-]?hap(10|[1-9])(?:[^a-z0-9]|$)", re.IGNORECASE)
+_ERAP1_CONC_NM_RE = re.compile(r"(?:^|[^a-z0-9])(\d+(?:\.\d+)?)nm(?:[^a-z0-9]|$)", re.IGNORECASE)
+
+# Canonical Ombrello (PNAS 2015) / Hutchinson & Stamatakis (JBC / JI 2021) 9-site coding
+# haplotypes of human ERAP1 (1-indexed residues on canonical 948-aa Ensembl ERAP1 = Hap2:
+# 56:E, 127:R, 276:I, 346:G, 349:M, 528:K, 575:D, 725:R, 730:Q).
+ERAP1_POLYMORPHIC_POSITIONS: tuple[int, ...] = (56, 127, 276, 346, 349, 528, 575, 725, 730)
+ERAP1_HAPLOTYPE_MUTATIONS: dict[str, dict[int, str]] = {
+    "erap1_hap1": {127: "P"},
+    "erap1_hap2": {},  # Canonical GRCh38 / Ensembl Release 110 ERAP1
+    "erap1_hap3": {730: "E"},
+    "erap1_hap4": {528: "R", 730: "E"},
+    "erap1_hap5": {346: "D", 528: "R", 730: "E"},
+    "erap1_hap6": {127: "P", 528: "R", 730: "E"},
+    "erap1_hap7": {56: "K", 127: "P", 528: "R", 730: "E"},
+    "erap1_hap8": {127: "P", 276: "M", 528: "R", 730: "E"},
+    "erap1_hap9": {127: "P", 276: "M", 528: "R", 575: "N", 730: "E"},
+    "erap1_hap10": {127: "P", 349: "V", 528: "R", 575: "N", 725: "Q", 730: "E"},
+}
 
 
 @lru_cache(maxsize=1)
@@ -114,6 +134,17 @@ _ENZYME_TO_GENES: dict[str, tuple[str, ...]] = {
     "lgmn": ("LGMN",),
     "erap1": ("ERAP1",),
     "erap2": ("ERAP2",),
+    "erap1_erap2": ("ERAP1", "ERAP2"),
+    "erap1_hap1": ("ERAP1_HAP1",),
+    "erap1_hap2": ("ERAP1_HAP2",),
+    "erap1_hap3": ("ERAP1_HAP3",),
+    "erap1_hap4": ("ERAP1_HAP4",),
+    "erap1_hap5": ("ERAP1_HAP5",),
+    "erap1_hap6": ("ERAP1_HAP6",),
+    "erap1_hap7": ("ERAP1_HAP7",),
+    "erap1_hap8": ("ERAP1_HAP8",),
+    "erap1_hap9": ("ERAP1_HAP9",),
+    "erap1_hap10": ("ERAP1_HAP10",),
     "irap": ("LNPEP",),
     "lnpep": ("LNPEP",),
     "tap": ("TAP1", "TAP2"),
@@ -190,6 +221,57 @@ def _segment_sequence(seq: str, max_len: int = 512) -> tuple[str, ...]:
     return (seq[:max_len], seq[step : step + max_len], seq[-max_len:])
 
 
+def extract_erap1_haplotype_token(text: str | None) -> str | None:
+    """Parse canonical ``erap1_hap1``..``erap1_hap10`` token from sample/condition text."""
+    if not text:
+        return None
+    m = _ERAP1_HAP_RE.search(str(text).strip())
+    if m is None:
+        return None
+    return f"erap1_hap{m.group(1)}"
+
+
+def extract_enzyme_concentration_uM(text: str | None) -> float | None:
+    """Parse nanomolar enzyme concentration token (e.g. ``100nm``/``300nm``) into ``uM``."""
+    if not text:
+        return None
+    m = _ERAP1_CONC_NM_RE.search(str(text).strip())
+    if m is None:
+        return None
+    try:
+        nm = float(m.group(1))
+    except ValueError:
+        return None
+    return nm / 1000.0 if nm > 0.0 else None
+
+
+@lru_cache(maxsize=32)
+def resolve_erap1_haplotype_sequence(haplotype_or_name: str) -> str | None:
+    """Return the exact 948-aa mutated human ERAP1 sequence for ``erap1_hap1``..``erap1_hap10``."""
+    key = str(haplotype_or_name or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if key == "erap1":
+        key = "erap1_hap2"
+    muts = ERAP1_HAPLOTYPE_MUTATIONS.get(key)
+    if muts is None:
+        return None
+    cat = _load_catalog()
+    entry = cat.get("ERAP1")
+    if entry is None:
+        return None
+    chars = list(str(entry["seq"]))
+    for pos_1idx, aa in muts.items():
+        if 1 <= pos_1idx <= len(chars):
+            chars[pos_1idx - 1] = aa
+    return "".join(chars)
+
+
+def extract_erap1_polymorphic_residues(seq: str) -> str:
+    """Extract the 9 canonical ERAP1 functional-site residues directly from a 948-aa sequence."""
+    if not seq or len(seq) < max(ERAP1_POLYMORPHIC_POSITIONS):
+        return ""
+    return "".join(seq[p - 1] for p in ERAP1_POLYMORPHIC_POSITIONS)
+
+
 @lru_cache(maxsize=512)
 def resolve_gene_sequences_offline(name: str, *, max_len: int = 512) -> tuple[str, ...]:
     """Resolve a gene symbol (or raw AA sequence) strictly from the bundled offline catalog."""
@@ -198,6 +280,10 @@ def resolve_gene_sequences_offline(name: str, *, max_len: int = 512) -> tuple[st
         return ()
     if len(raw) >= 25 and _AA20_RE.match(raw.upper()):
         return _segment_sequence(raw.upper(), max_len=max_len)
+
+    hap_seq = resolve_erap1_haplotype_sequence(raw)
+    if hap_seq is not None and raw.strip().lower().replace("-", "_") != "erap1":
+        return _segment_sequence(hap_seq, max_len=max_len)
 
     up = raw.upper()
     norm = up.replace("-", "_")
@@ -434,7 +520,9 @@ def offline_context_signature(
             else resolve_gene_sequences_offline(enzyme)
         )
         if e_seqs:
-            enz_sig = "|".join(s[:12] for s in e_seqs[:3])
+            enz_sig = "|".join(
+                hashlib.sha256(s.encode("ascii")).hexdigest()[:12] for s in e_seqs[:3]
+            )
 
     prep_sig: list[tuple[str, float]] = []
     for k, v in sorted((preparation or {}).items()):

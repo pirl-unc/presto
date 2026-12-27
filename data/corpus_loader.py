@@ -1906,20 +1906,46 @@ def build_apc_contrast_pool_from_contrasts(
                 "ok_proteasome_isoform_diff",
             )
 
-        # 4. MHC-free ERAP/IRAP enzyme addition vs no-enzyme control (stamatakis_2020/2021)
+        # 4. MHC-free ERAP/IRAP enzyme addition or allotype comparison (stamatakis_2020/2021)
+        from .biology_sequences import (
+            extract_enzyme_concentration_uM,
+            extract_erap1_haplotype_token,
+        )
+
+        hap_a = extract_erap1_haplotype_token(cond_a)
+        hap_b = extract_erap1_haplotype_token(cond_b)
+        conc_a = extract_enzyme_concentration_uM(cond_a)
+        conc_b = extract_enzyme_concentration_uM(cond_b)
         gained_trim = [g for g in ("ERAP1", "ERAP2", "LNPEP") if g in sa_act and g not in sb_act]
-        if not raw_mids_t and ctype_s == "erap_allotype" and gained_trim:
-            for g in gained_trim:
-                k_int = f"transfection:{g}"
-                intervs_d[k_int] = {"state": "present"}
-                ctrl_i[k_int] = "absent"
-                comps_d[g] = {"state": "intact"}
-                ctrl_comp[g] = "lost"
-            if len(gained_trim) == 1:
-                enz_map = {"ERAP1": "erap1", "ERAP2": "erap2", "LNPEP": "irap"}
-                enz_a = enz_map[gained_trim[0]]
-                enz_b = None
+        if (
+            not raw_mids_t
+            and ctype_s == "erap_allotype"
+            and (gained_trim or (hap_a and hap_a != hap_b))
+        ):
+            if gained_trim:
+                for g in gained_trim:
+                    k_int = f"transfection:{g}"
+                    intervs_d[k_int] = {"state": "present"}
+                    ctrl_i[k_int] = "absent"
+                    comps_d[g] = {"state": "intact"}
+                    ctrl_comp[g] = "lost"
+                if len(gained_trim) == 1:
+                    enz_map = {"ERAP1": hap_a or "erap1", "ERAP2": "erap2", "LNPEP": "irap"}
+                    enz_a = enz_map[gained_trim[0]]
+                    enz_b = hap_b
+                    has_ctrl_enz = True
+                elif set(gained_trim) == {"ERAP1", "ERAP2"}:
+                    enz_a = "erap1_erap2"
+                    enz_b = None
+                    has_ctrl_enz = True
+            else:
+                enz_a = hap_a
+                enz_b = hap_b or "erap1"
                 has_ctrl_enz = True
+            prep_a_e = {"concentration_uM": conc_a} if conc_a is not None else None
+            prep_b_e = (
+                {"concentration_uM": conc_b} if (conc_b is not None and not gained_trim) else None
+            )
             return _store(
                 {
                     "intervs": intervs_d,
@@ -1931,10 +1957,10 @@ def build_apc_contrast_pool_from_contrasts(
                     "enz_a": enz_a,
                     "enz_b": enz_b,
                     "has_ctrl_enz": has_ctrl_enz,
-                    "prep_a": None,
-                    "prep_b": None,
+                    "prep_a": prep_a_e,
+                    "prep_b": prep_b_e,
                     "ctrl_mhc": None,
-                    "eff_pmode": "absent_vs_present",
+                    "eff_pmode": "absent_vs_present" if gained_trim else "allotype_variant",
                     "endpoint_override": "digest_observation",
                 },
                 "ok_erap_enzyme_addition",

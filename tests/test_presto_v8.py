@@ -1785,6 +1785,7 @@ def test_v85d_predict_panel_single_and_ensemble() -> None:
         "immunoproteasome_20s_c_term",
         "erap1_trimming",
         "erap2_trimming",
+        "irap_trimming",
         "transport",
         "tap_transport",
         "tap_ic50",
