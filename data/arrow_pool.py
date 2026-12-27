@@ -287,7 +287,115 @@ def _infer_processing_enzyme(
     return None
 
 
-def normalize_hitlist_endpoint_name(
+def normalize_qualifier_strict(raw: Any) -> str | None:
+    """Normalize ASCII & Unicode inequalities; return ``None`` on unsupported tokens (#262)."""
+    if raw is None:
+        return "="
+    s = str(raw).strip()
+    if not s or s in ("=", "=="):
+        return "="
+    sl = s.lower()
+    if sl == "exact":
+        return "="
+    if s == "<" or sl == "lt":
+        return "<"
+    if s in ("<=", "≤") or sl == "le":
+        return "<="
+    if s == ">" or sl == "gt":
+        return ">"
+    if s in (">=", "≥") or sl == "ge":
+        return ">="
+    return None
+
+
+def _normalize_unit_token(raw_unit: str) -> str:
+    # Normalize Unicode micro sign (\u00b5) and Greek mu (\u03bc) to ASCII 'u', collapse spaces
+    u = str(raw_unit or "").strip().replace("\u00b5", "u").replace("\u03bc", "u")
+    return " ".join(u.lower().split())
+
+
+def convert_measurement_to_canonical(
+    endpoint: str,
+    value: float,
+    raw_unit: str,
+) -> tuple[float, str]:
+    """Convert physical measurement ``(value, raw_unit)`` to canonical Presto units (#260, #261).
+
+    Raises ``ValueError`` on unsupported units instead of silently relabeling values.
+    """
+    ep = str(endpoint or "").strip()
+    val_f = float(value)
+    u = _normalize_unit_token(raw_unit)
+    u_compact = u.replace(" ", "")
+
+    if ep in ("ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50", "tap_ic50"):
+        if not u_compact or u_compact in ("nm", "nanomolar"):
+            return val_f, "nM"
+        if u_compact in ("pm", "picomolar"):
+            return val_f * 1e-3, "nM"
+        if u_compact in ("um", "micromolar"):
+            return val_f * 1e3, "nM"
+        if u_compact in ("mm", "millimolar"):
+            return val_f * 1e6, "nM"
+        if u_compact in ("m", "molar"):
+            return val_f * 1e9, "nM"
+        if u_compact in ("log10_nm", "log10(nm)"):
+            return float(10.0**val_f), "nM"
+        raise ValueError(f"Unsupported molar affinity unit {raw_unit!r} for endpoint {ep!r}")
+
+    if ep == "half_life":
+        if not u_compact or u_compact in ("min", "mins", "minute", "minutes"):
+            return val_f, "min"
+        if u_compact in ("s", "sec", "secs", "second", "seconds"):
+            return val_f / 60.0, "min"
+        if u_compact in ("h", "hr", "hrs", "hour", "hours"):
+            return val_f * 60.0, "min"
+        if u_compact in ("d", "day", "days"):
+            return val_f * 1440.0, "min"
+        raise ValueError(f"Unsupported half-life unit {raw_unit!r} for endpoint {ep!r}")
+
+    if ep == "koff":
+        if not u_compact or u_compact in ("1/s", "s^-1", "s-1", "sec^-1", "1/sec", "/s"):
+            return val_f, "1/s"
+        if u_compact in ("1/min", "min^-1", "min-1", "/min"):
+            return val_f / 60.0, "1/s"
+        if u_compact in ("1/h", "1/hr", "h^-1", "hr^-1", "/h", "/hr"):
+            return val_f / 3600.0, "1/s"
+        raise ValueError(f"Unsupported koff unit {raw_unit!r} for endpoint {ep!r}")
+
+    if ep == "kon":
+        if not u_compact or u_compact in (
+            "1/(m*s)",
+            "1/(m·s)",
+            "m^-1s^-1",
+            "m-1s-1",
+            "m^-1*s^-1",
+            "1/ms",
+        ):
+            return val_f, "1/(M*s)"
+        if u_compact in ("1/(mm*s)", "mm^-1s^-1", "mm-1s-1", "mm^-1*s^-1"):
+            return val_f * 1e3, "1/(M*s)"
+        if u_compact in ("1/(um*s)", "um^-1s^-1", "um-1s-1", "um^-1*s^-1"):
+            return val_f * 1e6, "1/(M*s)"
+        if u_compact in ("1/(nm*s)", "nm^-1s^-1", "nm-1s-1", "nm^-1*s^-1"):
+            return val_f * 1e9, "1/(M*s)"
+        if u_compact in ("1/(m*min)", "m^-1min^-1", "m-1min-1"):
+            return val_f / 60.0, "1/(M*s)"
+        if u_compact in ("1/(nm*min)", "nm^-1min^-1", "nm-1min-1"):
+            return val_f * 1e9 / 60.0, "1/(M*s)"
+        raise ValueError(f"Unsupported kon unit {raw_unit!r} for endpoint {ep!r}")
+
+    if ep in ("tm", "td50"):
+        if not u_compact or u_compact in ("c", "°c", "degc", "celsius"):
+            return val_f, "C"
+        if u_compact in ("k", "kelvin"):
+            return val_f - 273.15, "C"
+        raise ValueError(f"Unsupported thermal stability unit {raw_unit!r} for endpoint {ep!r}")
+
+    return val_f, str(raw_unit or "").strip()
+
+
+def resolve_hitlist_endpoint_strict(
     modality: str,
     raw_endpoint: str,
     *,
@@ -295,11 +403,11 @@ def normalize_hitlist_endpoint_name(
     receptor_gene: str = "",
     has_mhc: bool = True,
     has_tcr_aa: bool = False,
-) -> str:
-    """Map Hitlist 2.210+ raw modality/endpoint names onto canonical Presto ``ENDPOINTS``."""
+) -> str | None:
+    """Resolve Hitlist modality/endpoint strictly; return ``None`` if unrecognized (#259)."""
     mod = str(modality or "").strip().lower()
     ep = str(raw_endpoint or "").strip().lower()
-    unit_l = str(raw_unit or "").strip().lower()
+    unit_l = _normalize_unit_token(raw_unit)
 
     if ep in _HITLIST_BINDING_ENDPOINT_MAP:
         return _HITLIST_BINDING_ENDPOINT_MAP[ep]
@@ -359,12 +467,39 @@ def normalize_hitlist_endpoint_name(
     ):
         return "digest_observation"
     if ep == "tap_affinity":
-        return "tap_ic50" if unit_l in ("nm", "um", "µm", "m") else "tap_transport"
+        return "tap_ic50" if unit_l in ("nm", "um", "pm", "mm", "m") else "tap_transport"
     if ep == "synthetic_ms1_response":
         return "ms_response"
-    if ep in ("mhc_capture_detection", "class2_cell_free_detection", "mhc_surface_stabilization"):
+    if ep == "mhc_surface_stabilization":
         return "elution_observation" if has_mhc else "digest_observation"
-    return "elution_observation" if has_mhc else "digest_observation"
+    # Never coerce unknown binding_and_stability or future unknown endpoints to elution (#259)!
+    return None
+
+
+def normalize_hitlist_endpoint_name(
+    modality: str,
+    raw_endpoint: str,
+    *,
+    raw_unit: str = "",
+    receptor_gene: str = "",
+    has_mhc: bool = True,
+    has_tcr_aa: bool = False,
+) -> str:
+    """Map Hitlist 2.210+ raw modality/endpoint names onto canonical Presto ``ENDPOINTS`` (#259)."""
+    resolved = resolve_hitlist_endpoint_strict(
+        modality,
+        raw_endpoint,
+        raw_unit=raw_unit,
+        receptor_gene=receptor_gene,
+        has_mhc=has_mhc,
+        has_tcr_aa=has_tcr_aa,
+    )
+    if resolved is None:
+        raise ValueError(
+            f"Unrecognized Hitlist endpoint {raw_endpoint!r} under modality {modality!r} "
+            "(refusing to coerce unknown measurement to positive elution label)."
+        )
+    return resolved
 
 
 def _split_semicolon_tokens(raw: Any) -> list[str]:
@@ -552,35 +687,33 @@ class _ColumnarArrowRowStore:
         pep = str(row.get("peptide") or "").strip().upper()
         val_raw = row.get("value")
         val_f = float(val_raw) if (val_raw is not None and math.isfinite(float(val_raw))) else 1.0
-        qual_s = str(row.get("qualifier") or "=").strip() or "="
-        if qual_s not in ("=", "<", "<=", ">", ">="):
-            qual_s = "="
+        qual_norm = normalize_qualifier_strict(row.get("qualifier"))
+        if qual_norm is None:
+            raise ValueError(
+                f"Unsupported inequality qualifier {row.get('qualifier')!r} on observation "
+                f"{row.get('observation_id')!r} (refusing to coerce to '=')"
+            )
+        qual_s = qual_norm
         orig_val_preserved: float | None = None
         orig_unit_preserved: str = ""
 
-        # Normalize units & quantitative MS log10/LOD conventions cleanly
-        unit_l = raw_unit.lower()
+        # Normalize units & quantitative MS log10/LOD conventions cleanly via shared contract (#260)
+        unit_l = _normalize_unit_token(raw_unit)
         norm_unit = raw_unit
-        if ep in ("ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50", "tap_ic50"):
-            if unit_l in ("um", "µm"):
-                val_f *= 1_000.0
-            elif unit_l == "m":
-                val_f *= 1e9
-            norm_unit = "nM"
-        elif ep == "half_life":
-            if unit_l in ("h", "hr", "hour", "hours"):
-                val_f *= 60.0
-            elif unit_l in ("s", "sec", "second", "seconds"):
-                val_f /= 60.0
-            norm_unit = "min"
-        elif ep == "koff":
-            norm_unit = "1/s"
-        elif ep == "kon":
-            norm_unit = "1/(M*s)"
-        elif ep in ("tm", "td50"):
-            if unit_l in ("k", "kelvin"):
-                val_f -= 273.15
-            norm_unit = "C"
+        if ep in (
+            "ic50",
+            "kd",
+            "ec50",
+            "kd_via_ic50",
+            "kd_via_ec50",
+            "tap_ic50",
+            "half_life",
+            "koff",
+            "kon",
+            "tm",
+            "td50",
+        ):
+            val_f, norm_unit = convert_measurement_to_canonical(ep, val_f, raw_unit)
         elif ep in (
             "elution_observation",
             "untyped_mhc_ms_observation",
@@ -879,11 +1012,14 @@ class _ColumnarArrowRowStore:
         if ep.startswith(("elution_quantity:", "ms_quantity:", "pmhc_quantity:")) and not norm_unit:
             norm_unit = "arbitrary"
 
+        ds_s = str(row.get("dataset_id") or "").strip()
+        st_s = str(row.get("study_id") or "").strip()
+        source_ref = ds_s or st_s
         obs_dict: dict[str, Any] = {
             "schema": SCHEMA,
             "observation_id": str(row.get("observation_id") or f"hl4:{idx}"),
             "endpoint": ep,
-            "source": str(row.get("dataset_id") or row.get("study_id") or "hitlist_export"),
+            "source": source_ref or "hitlist_export",
             "peptide": pep,
             "mhc_ids": slot_ids,
             "context": ctx,
@@ -929,12 +1065,17 @@ class _ColumnarArrowRowStore:
                 }
         rg = row.get("run_group_id")
         if ep.startswith(("elution_quantity:", "ms_quantity:", "pmhc_quantity:")):
+            if not source_ref:
+                raise ValueError(
+                    f"Quantitative observation {obs_dict['observation_id']!r} requires a non-empty "
+                    "dataset_id or study_id reference (#274)."
+                )
             obs_dict["quantity_contract"] = {
                 "quantity": ep,
                 "unit": norm_unit or "arbitrary",
                 "transform": "identity",
-                "normalization": f"within_run:{rg}" if rg else f"within_study:{obs_dict['source']}",
-                "reference": str(row.get("dataset_id") or ""),
+                "normalization": f"within_run:{rg}" if rg else f"within_study:{source_ref}",
+                "reference": source_ref,
             }
         return obs_dict
 
@@ -1330,9 +1471,6 @@ class ArrowObservationPool(Sequence[Observation]):
         if self._postprocess is not None:
             obs = self._postprocess(obs)
         return obs
-
-    def _materialize_bytes(self, raw_bytes: bytes) -> Observation:
-        return self._materialize_dict(_loads_json(raw_bytes))
 
     def materialize_raw(self, raw_idx: int) -> Observation:
         """Inflate a single row index sharing cached 4-domain MHCs."""

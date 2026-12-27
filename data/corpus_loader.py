@@ -31,8 +31,12 @@ from .arrow_pool import (
     _HITLIST_MS_AXIS_COLUMNS,
     ArrowObservationPool,
     _ColumnarArrowRowStore,
+    _is_canonical_aa_seq,
     canonicalize_hitlist_ms_assay_value,
+    convert_measurement_to_canonical,
     normalize_hitlist_endpoint_name,
+    normalize_qualifier_strict,
+    resolve_hitlist_endpoint_strict,
 )
 from .hitlist_normalizer import (
     ContrastCurationPolicy,
@@ -256,32 +260,34 @@ def _infer_stream_name(
     *,
     has_mhc: bool = True,
     has_tcr_aa: bool = False,
-) -> str:
+    raw_unit: str = "",
+    receptor_gene: str = "",
+) -> str | None:
+    """Resolve canonical Presto stream name; return ``None`` on unrecognized endpoints (#259)."""
     mod = str(modality or "").strip().lower()
     ep_raw = str(endpoint or "").strip().lower()
     cls = str(mhc_class or "").strip().upper()
-    ep = normalize_hitlist_endpoint_name(
+    ep = resolve_hitlist_endpoint_strict(
         mod,
         ep_raw,
+        raw_unit=raw_unit,
+        receptor_gene=receptor_gene,
         has_mhc=has_mhc,
         has_tcr_aa=has_tcr_aa,
     )
-    if mod in HITLIST_MODALITY_TO_STREAM and mod not in (
-        "binding_and_stability",
-        "tcell_and_tcr",
-        "antigen_processing",
-    ):
-        return HITLIST_MODALITY_TO_STREAM[mod]
+    if ep is None:
+        return None
+    # Route strictly by canonical resolved endpoint (no modality shadowing, #259, #263).
+    if ep == "untyped_mhc_ms_observation":
+        return "untyped_elution_ms"
+    if ep == "elution_observation":
+        return "class2_elution_ms" if cls == "II" else "class1_elution_ms"
     if ep in ("half_life", "koff", "kon", "tm", "td50"):
         return "peptide_mhc_stability"
     if ep == "qualitative_binding":
         return "class2_qualitative_binding" if cls == "II" else "class1_qualitative_binding"
     if ep in ("ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50"):
         return "class2_quantitative_affinity" if cls == "II" else "class1_quantitative_affinity"
-    if ep == "untyped_mhc_ms_observation":
-        return "untyped_elution_ms"
-    if ep == "elution_observation":
-        return "class2_elution_ms" if cls == "II" else "class1_elution_ms"
     if ep in ("tcr_binding", "tcr_response"):
         return "paired_tcr_recognition"
     if ep == "tcell_response":
@@ -302,7 +308,7 @@ def _infer_stream_name(
         return "antigen_processing_cleavage"
     if ep == "bulk_observation":
         return "bulk_proteomics_digests"
-    return HITLIST_MODALITY_TO_STREAM.get(mod, "class1_elution_ms")
+    return HITLIST_MODALITY_TO_STREAM.get(mod)
 
 
 def _load_mhc_catalog_table(
@@ -310,7 +316,7 @@ def _load_mhc_catalog_table(
     *,
     enrich_mhc_fn: Callable[[MHCInput], MHCInput] | None = None,
 ) -> tuple[dict[int, MHCInput], tuple[MHCInput, ...], dict[int, int]]:
-    """Load deduplicated ``mhc_catalog.parquet`` into shared 4-domain ``MHCInput``s."""
+    """Load deduplicated ``mhc_catalog.parquet`` into shared 4-domain ``MHCInput``s (#247)."""
     import pyarrow.parquet as pq
 
     tbl = pq.read_table(catalog_path)
@@ -321,6 +327,11 @@ def _load_mhc_catalog_table(
     id_to_slot: dict[int, int] = {}
     for row in rows:
         mid = int(row["mhc_id"])
+        if mid in by_id:
+            raise ValueError(
+                f"Duplicate mhc_id={mid} detected in {catalog_path} "
+                "(catalog IDs must be strictly unique, #247)."
+            )
         mhc_cls = str(row.get("mhc_class") or "I").strip().upper()
         if mhc_cls not in ("I", "II"):
             mhc_cls = "I"
@@ -525,18 +536,21 @@ def _build_columnar_arrow_pool(
         n_al_col = pc.fill_null(pc.list_value_length(tbl["mhc_ids"]), 0).cast(pa.int32())
     else:
         n_al_col = pa.array([0] * n, type=pa.int32())
-    source_col = (
-        _str_col("dataset_id", "hitlist_export")
-        if "dataset_id" in names
-        else _str_col("study_id", "hitlist_export")
+    # Consistent dataset_id -> study_id fallback matching _ColumnarArrowRowStore (#274)
+    ds_str = pc.utf8_trim_whitespace(_str_col("dataset_id", ""))
+    st_str = pc.utf8_trim_whitespace(_str_col("study_id", ""))
+    src_nonempty = pc.if_else(pc.greater(pc.utf8_length(ds_str), 0), ds_str, st_str)
+    source_col = pc.if_else(
+        pc.greater(pc.utf8_length(src_nonempty), 0), src_nonempty, "hitlist_export"
     )
 
-    # Canonicalize summary endpoint column via dictionary encoding (O(unique_endpoints)!)
+    # Canonicalize summary endpoint column using identical evidence as row materialization (#264)
     raw_ep_col = _str_col("endpoint", "elution_observation")
     raw_mod_col = _str_col("modality", "")
     raw_unit_col = _str_col("unit", "")
     raw_rec_col = _str_col("receptor_gene", "")
-    # Fast path for single-modality streams whose canonical endpoint is constant
+    raw_ta_col = _str_col("tcr_alpha", "")
+    raw_tb_col = _str_col("tcr_beta", "")
     _const_ep_by_stream = {
         "class1_elution_ms": "elution_observation",
         "class2_elution_ms": "elution_observation",
@@ -551,32 +565,57 @@ def _build_columnar_arrow_pool(
     if stream_name in _const_ep_by_stream:
         ep_col = pa.array([_const_ep_by_stream[stream_name]] * n, type=pa.string())
     else:
-        ep_dict = pc.dictionary_encode(raw_ep_col).combine_chunks()
-        if "modality" not in names and "unit" not in names and "receptor_gene" not in names:
-            mapped_u = [
-                normalize_hitlist_endpoint_name("", str(u or ""), has_mhc=True)
-                for u in ep_dict.dictionary.to_pylist()
-            ]
-            ep_col = pc.take(pa.array(mapped_u, type=pa.string()), ep_dict.indices)
-        else:
-            mods_l = raw_mod_col.to_pylist()
-            eps_l = raw_ep_col.to_pylist()
-            units_l = raw_unit_col.to_pylist()
-            recs_l = raw_rec_col.to_pylist()
-            nals_l = n_al_col.to_pylist()
-            ep_col = pa.array(
-                [
-                    normalize_hitlist_endpoint_name(
-                        str(m or ""),
-                        str(e or ""),
-                        raw_unit=str(u or ""),
-                        receptor_gene=str(rg or ""),
-                        has_mhc=bool(na and int(na) > 0),
-                    )
-                    for m, e, u, rg, na in zip(mods_l, eps_l, units_l, recs_l, nals_l, strict=True)
-                ],
-                type=pa.string(),
+        mods_l = raw_mod_col.to_pylist()
+        eps_l = raw_ep_col.to_pylist()
+        units_l = raw_unit_col.to_pylist()
+        recs_l = raw_rec_col.to_pylist()
+        nals_l = n_al_col.to_pylist()
+        has_tcr_cols = "tcr_alpha" in names and "tcr_beta" in names
+        ta_l = raw_ta_col.to_pylist() if has_tcr_cols else [""] * n
+        tb_l = raw_tb_col.to_pylist() if has_tcr_cols else [""] * n
+        ep_list = [
+            normalize_hitlist_endpoint_name(
+                str(m or ""),
+                str(e or ""),
+                raw_unit=str(u or ""),
+                receptor_gene=str(rg or ""),
+                has_mhc=bool(na and int(na) > 0),
+                has_tcr_aa=(
+                    has_tcr_cols
+                    and _is_canonical_aa_seq(ta, min_len=6)
+                    and _is_canonical_aa_seq(tb, min_len=6)
+                ),
             )
+            for m, e, u, rg, na, ta, tb in zip(
+                mods_l, eps_l, units_l, recs_l, nals_l, ta_l, tb_l, strict=True
+            )
+        ]
+        ep_col = pa.array(ep_list, type=pa.string())
+        # Convert physical measurement summary values to canonical units identically to row
+        # materialization so build_quant_allele_diff_sampler compares canonical nM/min (#261)!
+        _phys_eps = {
+            "ic50",
+            "kd",
+            "ec50",
+            "kd_via_ic50",
+            "kd_via_ec50",
+            "tap_ic50",
+            "half_life",
+            "koff",
+            "kon",
+            "tm",
+            "td50",
+        }
+        if any(ep_s in _phys_eps for ep_s in ep_list):
+            vals_raw_l = val_col.to_pylist()
+            conv_vals: list[float] = []
+            for ep_s, vf, u_s in zip(ep_list, vals_raw_l, units_l, strict=True):
+                if ep_s in _phys_eps and vf is not None and math.isfinite(float(vf)):
+                    cv, _ = convert_measurement_to_canonical(ep_s, float(vf), str(u_s or ""))
+                    conv_vals.append(cv)
+                else:
+                    conv_vals.append(float(vf) if vf is not None else 1.0)
+            val_col = pa.array(conv_vals, type=pa.float64())
 
     if stream_name == "ms1_detectability" and "value_status" in names:
         vstat_m = pc.utf8_lower(
@@ -603,7 +642,12 @@ def _build_columnar_arrow_pool(
         )
         val_col = pc.if_else(is_pos, 1.0, 0.0)
 
-    qual_col = _str_col("qualifier", "=")
+    raw_qual_col = _str_col("qualifier", "=")
+    q_dict = pc.dictionary_encode(raw_qual_col)
+    if hasattr(q_dict, "combine_chunks"):
+        q_dict = q_dict.combine_chunks()
+    q_mapped = [normalize_qualifier_strict(u) or "=" for u in q_dict.dictionary.to_pylist()]
+    qual_col = pc.take(pa.array(q_mapped, type=pa.string()), q_dict.indices)
     if stream_name == "quantitative_ms_abundance":
         lod_m = pc.invert(pc.is_finite(val_col))
         if "is_below_lod" in names:
@@ -871,8 +915,27 @@ def load_protected_embargo_sidecar(path: str | Path) -> Any:
     )
 
 
+_VALID_SPLIT_ALIASES: dict[str, str] = {
+    "train": "train",
+    "val": "validation",
+    "validation": "validation",
+    "test": "test",
+}
 _PREVENT_VAL_LEAK_RT_VAL_STUDIES: tuple[str, ...] = ("sarkizova_2020_monoallelic_hla1",)
 _PREVENT_VAL_LEAK_IM_VAL_STUDIES: tuple[str, ...] = ("hofer_2023_tofims_pasef",)
+_CANONICAL_PANEL_SKIP_MODALITIES: frozenset[str] = frozenset(
+    {
+        "class1_elution_ms",
+        "class2_elution_ms",
+        "untyped_elution_ms",
+        "binding_and_stability",
+        "tcell_and_tcr",
+        "bulk_proteomics",
+    }
+)
+# Shared deterministic I/L-collapsed salt for quantitative MS observations AND derived
+# DIA-vs-DDA comparisons so no linked observation can ever cross train/validation (#271).
+_CANONICAL_MS_SPLIT_SALT: str = "hl_ms_canonical_split"
 _IL_HASH_90_10_MODALITIES: frozenset[str] = frozenset(
     {
         "antigen_processing",
@@ -881,6 +944,381 @@ _IL_HASH_90_10_MODALITIES: frozenset[str] = frozenset(
         "quantitative_ms_abundance",
     }
 )
+_PHYSICAL_MEASUREMENT_ENDPOINTS: frozenset[str] = frozenset(
+    {
+        "ic50",
+        "kd",
+        "ec50",
+        "kd_via_ic50",
+        "kd_via_ec50",
+        "tap_ic50",
+        "half_life",
+        "koff",
+        "kon",
+        "tm",
+        "td50",
+    }
+)
+_QUANTITY_CONTRACT_STREAMS: frozenset[str] = frozenset(
+    {
+        "quantitative_ms_abundance",
+        "ms_retention_time",
+        "ms_ion_mobility",
+        "yeast_display_binding",
+        "nk_receptor_binding",
+    }
+)
+
+
+def _normalize_split_request(split: str, *, allow_test_split: bool = False) -> str:
+    """Validate and canonicalize split requests before scanning any Parquet files (#244, #257)."""
+    raw = str(split or "").strip().lower()
+    if raw not in _VALID_SPLIT_ALIASES:
+        raise ValueError(
+            f"Unsupported split={split!r}; expected one of 'train', 'val', 'validation', 'test'."
+        )
+    canonical = _VALID_SPLIT_ALIASES[raw]
+    if canonical == "test" and not allow_test_split:
+        raise PermissionError(
+            "Refusing to load sealed TEST split (test_accessed=False policy; "
+            "pass allow_test_split=True only for authorized test evaluation)."
+        )
+    return canonical
+
+
+def _canonical_split_salt_for_modality(modality: str) -> str:
+    """Return canonical I/L-hash salt shared across qMS obs and DIA/DDA contrasts (#271)."""
+    mod = str(modality or "").strip().lower()
+    if mod == "quantitative_ms_abundance":
+        return _CANONICAL_MS_SPLIT_SALT
+    return f"hl_{mod}"
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _parquet_row_count(path: Path) -> int:
+    import pyarrow.dataset as ds
+    import pyarrow.parquet as pq
+
+    if path.is_file():
+        return int(pq.ParquetFile(path).metadata.num_rows)
+    return int(ds.dataset(path, format="parquet", partitioning="hive").count_rows())
+
+
+def _validate_declared_table_entry(
+    root: Path,
+    rel_path: str,
+    meta: Mapping[str, Any] | None,
+    *,
+    verify_checksums: bool,
+) -> tuple[Path, int, bool]:
+    fp = root / rel_path
+    if not fp.exists():
+        raise FileNotFoundError(
+            f"Hitlist manifest declares {rel_path!r}, but file is missing in {root} (#246)."
+        )
+    n_rows = _parquet_row_count(fp)
+    verified_sha = False
+    if isinstance(meta, Mapping):
+        decl_rows = meta.get("n_rows")
+        if decl_rows is not None and int(decl_rows) != n_rows:
+            raise ValueError(
+                f"Hitlist manifest row-count mismatch for {rel_path!r}: "
+                f"manifest declares {int(decl_rows):,}, observed {n_rows:,} (#246)."
+            )
+        decl_sha = str(meta.get("sha256") or "").strip().lower()
+        if decl_sha and verify_checksums and fp.is_file():
+            actual_sha = _file_sha256(fp)
+            if actual_sha != decl_sha:
+                raise ValueError(
+                    f"Hitlist manifest SHA-256 mismatch for {rel_path!r}: "
+                    f"expected {decl_sha[:16]}..., got {actual_sha[:16]}... (#246)."
+                )
+            verified_sha = True
+    return fp, n_rows, verified_sha
+
+
+def _validate_unified_export_manifest(
+    root: Path,
+    manifest: Mapping[str, Any],
+    *,
+    verify_checksums: bool = True,
+) -> tuple[list[Path], dict[str, Any]]:
+    """Validate Hitlist 4-table manifest inventory, per-file counts, and SHA-256 digests (#246)."""
+    if manifest.get("zero_export_caps") is False:
+        raise ValueError(
+            "Hitlist unified export manifest reports zero_export_caps=False; "
+            "lossless export required."
+        )
+
+    obs_dir = root / "observations"
+    obs_file = root / "observations.parquet"
+    dir_parquets = sorted(obs_dir.glob("*.parquet")) if obs_dir.is_dir() else []
+    has_single = obs_file.exists()
+    if dir_parquets and has_single:
+        raise ValueError(
+            f"Ambiguous Hitlist unified export in {root}: both observations.parquet and "
+            f"observations/*.parquet ({len(dir_parquets)} files) exist simultaneously (#246)."
+        )
+    disk_obs_sources: list[Path] = (
+        list(dir_parquets) if dir_parquets else ([obs_file] if has_single else [])
+    )
+    if not disk_obs_sources:
+        raise FileNotFoundError(
+            f"Missing observations/<modality>.parquet or observations.parquet in {root}"
+        )
+
+    tables_meta = manifest.get("tables")
+    verified_files: list[str] = []
+    verified_sha_count = 0
+    mode = "minimal"
+    obs_sources = disk_obs_sources
+
+    if isinstance(tables_meta, Mapping):
+        obs_meta = tables_meta.get("observations")
+        if isinstance(obs_meta, Mapping):
+            decl_files_raw = obs_meta.get("files")
+            decl_path_raw = obs_meta.get("path")
+            decl_entries: list[tuple[str, Mapping[str, Any] | None]] = []
+            if isinstance(decl_files_raw, Mapping):
+                for rel_p, f_meta in decl_files_raw.items():
+                    decl_entries.append(
+                        (str(rel_p), f_meta if isinstance(f_meta, Mapping) else None)
+                    )
+            elif isinstance(decl_files_raw, list):
+                for item in decl_files_raw:
+                    if isinstance(item, str):
+                        decl_entries.append((item, None))
+                    elif isinstance(item, Mapping) and item.get("path"):
+                        decl_entries.append((str(item["path"]), item))
+            elif isinstance(decl_path_raw, str) and decl_path_raw.strip():
+                decl_entries.append((decl_path_raw.strip(), obs_meta))
+
+            if decl_entries:
+                mode = "complete"
+                decl_paths: list[Path] = []
+                total_decl_obs_rows = 0
+                for rel_p, f_meta in decl_entries:
+                    fp, n_r, v_sha = _validate_declared_table_entry(
+                        root, rel_p, f_meta, verify_checksums=verify_checksums
+                    )
+                    decl_paths.append(fp)
+                    total_decl_obs_rows += n_r
+                    verified_files.append(rel_p)
+                    if v_sha:
+                        verified_sha_count += 1
+                decl_resolved = {p.resolve() for p in decl_paths}
+                undeclared = sorted(
+                    str(p.relative_to(root))
+                    for p in disk_obs_sources
+                    if p.resolve() not in decl_resolved
+                )
+                if undeclared:
+                    raise ValueError(
+                        "Hitlist manifest inventory mismatch — undeclared observation parquet "
+                        f"file(s) present on disk: {undeclared} (#246)."
+                    )
+                expected_obs_total = obs_meta.get("n_rows")
+                if (
+                    expected_obs_total is not None
+                    and int(expected_obs_total) != total_decl_obs_rows
+                ):
+                    raise ValueError(
+                        f"Hitlist manifest observations total mismatch: declared "
+                        f"{int(expected_obs_total):,}, observed {total_decl_obs_rows:,} (#246)."
+                    )
+                obs_sources = sorted(decl_paths)
+
+        # Validate declared auxiliary tables (mhc_catalog, contrasts, proteomes)
+        for tbl_key, default_rel in (
+            ("mhc_catalog", "mhc_catalog.parquet"),
+            ("contrasts", "contrasts.parquet"),
+            ("proteomes", "proteomes.parquet"),
+        ):
+            t_meta = tables_meta.get(tbl_key)
+            if not isinstance(t_meta, Mapping):
+                continue
+            t_files = t_meta.get("files")
+            t_path = t_meta.get("path")
+            t_n_rows = t_meta.get("n_rows")
+            t_sha = str(t_meta.get("sha256") or "").strip()
+            if isinstance(t_files, Mapping) and t_files:
+                mode = "complete"
+                for rel_p, f_meta in t_files.items():
+                    _, _, v_sha = _validate_declared_table_entry(
+                        root,
+                        str(rel_p),
+                        f_meta if isinstance(f_meta, Mapping) else None,
+                        verify_checksums=verify_checksums,
+                    )
+                    verified_files.append(str(rel_p))
+                    if v_sha:
+                        verified_sha_count += 1
+            elif (
+                (isinstance(t_path, str) and t_path.strip())
+                or t_sha
+                or (t_n_rows is not None and int(t_n_rows) > 0)
+            ):
+                mode = "complete"
+                rel_p = (
+                    str(t_path).strip()
+                    if (isinstance(t_path, str) and t_path.strip())
+                    else default_rel
+                )
+                _, _, v_sha = _validate_declared_table_entry(
+                    root, rel_p, t_meta, verify_checksums=verify_checksums
+                )
+                verified_files.append(rel_p)
+                if v_sha:
+                    verified_sha_count += 1
+
+    # Always enforce total observation row conservation across observed files
+    total_seen_rows = sum(_parquet_row_count(src_path) for src_path in obs_sources)
+    expected_total = manifest.get("n_total_observations")
+    if expected_total is None:
+        expected_total = manifest.get("observations_total_rows")
+    if expected_total is None and isinstance(tables_meta, Mapping):
+        obs_meta = tables_meta.get("observations")
+        if isinstance(obs_meta, Mapping):
+            expected_total = obs_meta.get("n_rows")
+    if expected_total is not None and int(expected_total) != total_seen_rows:
+        raise ValueError(
+            f"Hitlist unified export row-conservation mismatch: manifest reports "
+            f"{int(expected_total):,} total rows, observed {total_seen_rows:,}."
+        )
+
+    return obs_sources, {
+        "mode": mode,
+        "total_observed_rows": total_seen_rows,
+        "verified_files": sorted(set(verified_files)),
+        "verified_sha256_count": verified_sha_count,
+    }
+
+
+def find_cross_partition_contrast_leaks(
+    train_obs_ids: Iterable[str],
+    contrasts_table: Any | None,
+    *,
+    contrast_split: str = "validation",
+    contrast_types: Iterable[str] | None = ("dia_vs_dda",),
+    split_policy: str = "hitlist_native",
+    protected: Any | None = None,
+    allow_test_split: bool = False,
+) -> list[dict[str, str]]:
+    """Detect any contrast in ``contrast_split`` referencing ``train_obs_ids`` (#271)."""
+    if contrasts_table is None or int(contrasts_table.num_rows) == 0:
+        return []
+    train_id_set = {str(x) for x in train_obs_ids if str(x or "").strip()}
+    if not train_id_set:
+        return []
+    import pyarrow as pa
+    import pyarrow.compute as _pc_mod
+
+    pc: Any = _pc_mod
+    canonical_split = _normalize_split_request(contrast_split, allow_test_split=allow_test_split)
+    names = set(contrasts_table.schema.names)
+    if not ({"obs_id_a", "obs_id_b"} & names):
+        return []
+
+    n = int(contrasts_table.num_rows)
+    mask = pa.array([True] * n, type=pa.bool_())
+    if contrast_types is not None and "contrast_type" in names:
+        ctypes = [str(c).strip().lower() for c in contrast_types if str(c).strip()]
+        ct = pc.utf8_lower(
+            pc.utf8_trim_whitespace(
+                pc.fill_null(contrasts_table["contrast_type"].cast(pa.string()), "")
+            )
+        )
+        mask = pc.and_(mask, pc.is_in(ct, value_set=pa.array(ctypes)))
+
+    is_val_req = canonical_split == "validation"
+    if "split" in names:
+        sp = pc.utf8_lower(
+            pc.utf8_trim_whitespace(
+                pc.fill_null(contrasts_table["split"].cast(pa.string()), "train")
+            )
+        )
+        if canonical_split == "test":
+            mask = pc.and_(mask, pc.equal(sp, "test"))
+        else:
+            mask = pc.and_(mask, pc.not_equal(sp, "test"))
+            if split_policy == "hitlist_native":
+                t_sp = ["val", "validation"] if is_val_req else [canonical_split]
+                mask = pc.and_(mask, pc.is_in(sp, value_set=pa.array(t_sp)))
+
+    sub = contrasts_table.filter(pc.fill_null(mask, False)).combine_chunks()
+    if int(sub.num_rows) == 0:
+        return []
+    if (
+        split_policy == "presto_canonical_embargo"
+        and "peptide" in sub.schema.names
+        and canonical_split != "test"
+    ):
+        peps = pc.utf8_upper(
+            pc.utf8_trim_whitespace(pc.fill_null(sub["peptide"].cast(pa.string()), ""))
+        )
+        is_val_m = _il_peptide_is_val_mask(peps, salt=_CANONICAL_MS_SPLIT_SALT)
+        keep = is_val_m if is_val_req else pc.invert(is_val_m)
+        if protected is not None and canonical_split == "train":
+            keep = pc.and_(keep, _filter_table_by_protected(sub, peps, protected))
+        sub = sub.filter(pc.fill_null(keep, False)).combine_chunks()
+        if int(sub.num_rows) == 0:
+            return []
+
+    leaks: list[dict[str, str]] = []
+    oa_col = (
+        sub["obs_id_a"].to_pylist()
+        if "obs_id_a" in sub.schema.names
+        else [None] * int(sub.num_rows)
+    )
+    ob_col = (
+        sub["obs_id_b"].to_pylist()
+        if "obs_id_b" in sub.schema.names
+        else [None] * int(sub.num_rows)
+    )
+    pep_col = (
+        sub["peptide"].to_pylist() if "peptide" in sub.schema.names else [""] * int(sub.num_rows)
+    )
+    for oa, ob, pep_s in zip(oa_col, ob_col, pep_col, strict=True):
+        oa_s = str(oa or "").strip()
+        ob_s = str(ob or "").strip()
+        if (oa_s and oa_s in train_id_set) or (ob_s and ob_s in train_id_set):
+            leaks.append({"peptide": str(pep_s or ""), "obs_id_a": oa_s, "obs_id_b": ob_s})
+    return leaks
+
+
+def assert_no_cross_partition_contrast_leaks(
+    train_obs_ids: Iterable[str],
+    contrasts_table: Any | None,
+    *,
+    contrast_split: str = "validation",
+    contrast_types: Iterable[str] | None = ("dia_vs_dda",),
+    split_policy: str = "hitlist_native",
+    protected: Any | None = None,
+) -> None:
+    """Fail fast if any validation comparison references a training observation ID (#271)."""
+    leaks = find_cross_partition_contrast_leaks(
+        train_obs_ids,
+        contrasts_table,
+        contrast_split=contrast_split,
+        contrast_types=contrast_types,
+        split_policy=split_policy,
+        protected=protected,
+    )
+    if leaks:
+        raise ValueError(
+            f"Cross-partition contrast leakage detected ({len(leaks)} comparison(s) in "
+            f"{contrast_split!r} reference training observation IDs): {leaks[:5]} (#271)."
+        )
 
 
 def _il_peptide_is_val_mask(pep_norm: Any, *, salt: str, val_mod: int = 10) -> Any:
@@ -954,8 +1392,16 @@ def extract_dia_vs_dda_pairs_from_contrasts(
     split: str = "train",
     protected: Any | None = None,
     split_policy: str = "hitlist_native",
+    allow_test_split: bool = False,
+    forbidden_obs_ids: Iterable[str] | None = None,
 ) -> list[tuple[str, float]]:
     """Extract median-aggregated ``(peptide, delta_centered)`` DIA-vs-DDA pairs cleanly."""
+    canonical_split = _normalize_split_request(split, allow_test_split=allow_test_split)
+    if split_policy not in ("hitlist_native", "presto_canonical_embargo"):
+        raise ValueError(
+            f"Unsupported split_policy={split_policy!r}; expected 'hitlist_native' or "
+            "'presto_canonical_embargo'"
+        )
     if contrasts_table is None or int(contrasts_table.num_rows) == 0:
         return []
     import pyarrow as pa
@@ -971,15 +1417,22 @@ def extract_dia_vs_dda_pairs_from_contrasts(
         )
     )
     mask = pc.equal(ct, "dia_vs_dda")
-    is_val_req = str(split).strip().lower() in ("val", "validation")
-    if split_policy == "hitlist_native" and "split" in names:
-        target_splits = {"val", "validation"} if is_val_req else {str(split).strip().lower()}
+    is_val_req = canonical_split == "validation"
+    if "split" in names:
         sp = pc.utf8_lower(
             pc.utf8_trim_whitespace(
                 pc.fill_null(contrasts_table["split"].cast(pa.string()), "train")
             )
         )
-        mask = pc.and_(mask, pc.is_in(sp, value_set=pa.array(sorted(target_splits))))
+        if canonical_split == "test":
+            # Authorized test read selects only stored test rows
+            mask = pc.and_(mask, pc.equal(sp, "test"))
+        else:
+            # Always exclude explicitly sealed test rows from development splits (#244)!
+            mask = pc.and_(mask, pc.not_equal(sp, "test"))
+            if split_policy == "hitlist_native":
+                target_splits = ["val", "validation"] if is_val_req else [canonical_split]
+                mask = pc.and_(mask, pc.is_in(sp, value_set=pa.array(sorted(target_splits))))
     sub = contrasts_table.filter(pc.fill_null(mask, False)).combine_chunks()
     if int(sub.num_rows) == 0:
         return []
@@ -990,14 +1443,37 @@ def extract_dia_vs_dda_pairs_from_contrasts(
         pc.greater_equal(pc.utf8_length(peps), 5),
         pc.match_substring_regex(peps, "^[ACDEFGHIKLMNPQRSTVWY]+$"),
     )
-    if split_policy == "presto_canonical_embargo":
-        is_val_m = _il_peptide_is_val_mask(peps, salt="w11_diadda")
+    if split_policy == "presto_canonical_embargo" and canonical_split != "test":
+        # Shared canonical salt matching quantitative_ms_abundance observations (#271)
+        is_val_m = _il_peptide_is_val_mask(peps, salt=_CANONICAL_MS_SPLIT_SALT)
         keep = pc.and_(keep, is_val_m if is_val_req else pc.invert(is_val_m))
-    if protected is not None and not is_val_req:
+    if protected is not None and canonical_split == "train":
         keep = pc.and_(keep, _filter_table_by_protected(sub, peps, protected))
     sub = sub.filter(pc.fill_null(keep, False)).combine_chunks()
     if int(sub.num_rows) == 0:
         return []
+    if forbidden_obs_ids is not None:
+        forbid = {str(x) for x in forbidden_obs_ids if str(x or "").strip()}
+        if forbid:
+            leaks = []
+            oa_l = (
+                sub["obs_id_a"].to_pylist()
+                if "obs_id_a" in sub.schema.names
+                else [None] * int(sub.num_rows)
+            )
+            ob_l = (
+                sub["obs_id_b"].to_pylist()
+                if "obs_id_b" in sub.schema.names
+                else [None] * int(sub.num_rows)
+            )
+            for oa, ob in zip(oa_l, ob_l, strict=True):
+                if (oa is not None and str(oa) in forbid) or (ob is not None and str(ob) in forbid):
+                    leaks.append((str(oa or ""), str(ob or "")))
+            if leaks:
+                raise ValueError(
+                    f"DIA-vs-DDA contrast split {canonical_split!r} references forbidden "
+                    f"cross-partition observation IDs: {leaks[:5]} (#271)."
+                )
     peps = pc.utf8_upper(
         pc.utf8_trim_whitespace(pc.fill_null(sub["peptide"].cast(pa.string()), ""))
     )
@@ -1034,8 +1510,16 @@ def build_apc_contrast_pool_from_contrasts(
     exclude_mhc_species: Iterable[str] = (),
     flank_hydrator: PeptideFlankHydrator | None = None,
     curation_policy: ContrastCurationPolicy | None = None,
+    allow_test_split: bool = True,
 ) -> ArrowObservationPool | None:
     """Convert Hitlist ``contrasts.parquet`` perturbation pairs into ``QUANT_CONTRAST_KEY`` rows."""
+    # Validate and canonicalize split ONCE before scanning (#244, #257)
+    canonical_split = _normalize_split_request(split, allow_test_split=allow_test_split)
+    if split_policy not in ("hitlist_native", "presto_canonical_embargo"):
+        raise ValueError(
+            f"Unsupported split_policy={split_policy!r}; expected 'hitlist_native' or "
+            "'presto_canonical_embargo'"
+        )
     if contrasts_table is None or int(contrasts_table.num_rows) == 0:
         return None
     import pyarrow as pa
@@ -1063,15 +1547,21 @@ def build_apc_contrast_pool_from_contrasts(
         )
     )
     mask = pc.is_in(ct, value_set=pa.array(list(target_types)))
-    is_val_req = str(split).strip().lower() in ("val", "validation")
-    if split_policy == "hitlist_native" and "split" in names:
-        target_splits = {"val", "validation"} if is_val_req else {str(split).strip().lower()}
+    is_val_req = canonical_split == "validation"
+    if "split" in names:
         sp = pc.utf8_lower(
             pc.utf8_trim_whitespace(
                 pc.fill_null(contrasts_table["split"].cast(pa.string()), "train")
             )
         )
-        mask = pc.and_(mask, pc.is_in(sp, value_set=pa.array(sorted(target_splits))))
+        if canonical_split == "test":
+            mask = pc.and_(mask, pc.equal(sp, "test"))
+        else:
+            # Always exclude sealed test rows from development partitions (#244)!
+            mask = pc.and_(mask, pc.not_equal(sp, "test"))
+            if split_policy == "hitlist_native":
+                target_splits = ["val", "validation"] if is_val_req else [canonical_split]
+                mask = pc.and_(mask, pc.is_in(sp, value_set=pa.array(sorted(target_splits))))
     has_dv = pc.fill_null(pc.is_finite(contrasts_table["delta_value"].cast(pa.float64())), False)
     if "delta_unit" in names:
         du_col = pc.utf8_lower(
@@ -1106,7 +1596,7 @@ def build_apc_contrast_pool_from_contrasts(
         pc.match_substring_regex(peps, "^[ACDEFGHIKLMNPQRSTVWY]+$"),
     )
     excl_pref = tuple(str(s).strip().lower() for s in exclude_mhc_species if str(s).strip())
-    if excl_pref and not is_val_req:
+    if excl_pref and canonical_split == "train":
         excl_ids = {
             mid
             for mid, m_obj in mhc_by_id.items()
@@ -1120,7 +1610,7 @@ def build_apc_contrast_pool_from_contrasts(
             keep,
             _holdout_species_keep_mask(sub, excluded_mhc_ids=excl_ids, exclude_prefixes=excl_pref),
         )
-    if protected is not None and not is_val_req:
+    if protected is not None and canonical_split == "train":
         keep = pc.and_(keep, _filter_table_by_protected(sub, peps, protected))
     sub = sub.filter(pc.fill_null(keep, False)).combine_chunks()
     if int(sub.num_rows) == 0:
@@ -1194,9 +1684,20 @@ def build_apc_contrast_pool_from_contrasts(
             if mapped is None:
                 continue
             intervs, cytos, comps, ctrl_i, ctrl_c, ctrl_comp = mapped
-            raw_mids = row.get("mhc_ids") or ()
-            slot_ids = [int(id_to_slot[int(m)]) for m in raw_mids if int(m) in id_to_slot]
-            ds_id = str(row.get("dataset_id") or row.get("study_id") or "hitlist_contrasts")
+            # Validate ALL mhc_ids references BEFORE deriving endpoint/class/calibration (#258)!
+            raw_mids = list(row.get("mhc_ids") or ())
+            missing_mids = [
+                m
+                for m in raw_mids
+                if (m is None or int(m) not in id_to_slot or int(m) not in mhc_by_id)
+            ]
+            if missing_mids:
+                raise KeyError(
+                    "Contrast references missing mhc_id(s) not in catalog: "
+                    f"{missing_mids[:5]} (#258)."
+                )
+            slot_ids = [int(id_to_slot[int(m)]) for m in raw_mids]
+            ds_id = str(row.get("dataset_id") or row.get("study_id") or "hitlist_contrasts").strip()
             curated = policy.curate(
                 perturbation_target=pert_t,
                 perturbation_mode=pmode,
@@ -1212,12 +1713,10 @@ def build_apc_contrast_pool_from_contrasts(
                 continue
             if curated.fc_censor_status != "exact":
                 n_censored += 1
-            m_cls = (
-                str(mhc_by_id[int(raw_mids[0])].mhc_class)
-                if (raw_mids and int(raw_mids[0]) in mhc_by_id)
-                else "I"
-            )
-            sg_id = str(row.get("sample_group_id") or ds_id)
+            m_cls = str(mhc_by_id[int(raw_mids[0])].mhc_class) if raw_mids else "I"
+            # Scope plex_id by dataset_id so local sample_group_ids never collide (#268)
+            raw_sg_id = str(row.get("sample_group_id") or "").strip()
+            scoped_plex_id = f"{ds_id}::{raw_sg_id}" if raw_sg_id else ds_id
 
             ms_map: dict[str, str] = {}
             for col_k, axis_k in _HITLIST_MS_AXIS_COLUMNS:
@@ -1235,25 +1734,40 @@ def build_apc_contrast_pool_from_contrasts(
                 ctx_d["components"] = {k: {"state": v.state} for k, v in comps.items()}
             if ms_map:
                 ctx_d["ms_assay"] = ms_map
-            # Hydrate flanks from row columns or shared PeptideFlankHydrator (hitlist#1771)
+            # Hydrate flanks non-destructively scoped by source_protein (#248, #249)
             row_sn = str(row.get("source_n") or "").strip().upper()
             row_sc = str(row.get("source_c") or "").strip().upper()
-            if row_sn or row_sc:
-                if row_sn:
-                    ctx_d["source_n"] = row_sn
-                if row_sc:
-                    ctx_d["source_c"] = row_sc
-            elif flank_hydrator is not None:
-                got_f = flank_hydrator.lookup(pep_s)
+            row_nt = row.get("n_terminus")
+            row_ct = row.get("c_terminus")
+            if row_sn:
+                ctx_d["source_n"] = row_sn
+            if row_sc:
+                ctx_d["source_c"] = row_sc
+            if row_nt is not None:
+                ctx_d["n_terminus"] = bool(row_nt)
+            if row_ct is not None:
+                ctx_d["c_terminus"] = bool(row_ct)
+            if (not row_sn or not row_sc) and flank_hydrator is not None:
+                got_f = flank_hydrator.lookup(
+                    pep_s, source_protein=str(row.get("source_protein") or "").strip() or None
+                )
                 if got_f is not None:
                     h_sn, h_sc, h_nt, h_ct = got_f
-                    if h_sn:
+                    did_hyd = False
+                    if not row_sn and h_sn:
                         ctx_d["source_n"] = h_sn
-                    if h_sc:
+                        did_hyd = True
+                    if not row_sc and h_sc:
                         ctx_d["source_c"] = h_sc
-                    ctx_d["n_terminus"] = bool(h_nt)
-                    ctx_d["c_terminus"] = bool(h_ct)
-                    n_flank_hydrated += 1
+                        did_hyd = True
+                    if row_nt is None and h_nt is not None:
+                        ctx_d["n_terminus"] = bool(h_nt)
+                        did_hyd = True
+                    if row_ct is None and h_ct is not None:
+                        ctx_d["c_terminus"] = bool(h_ct)
+                        did_hyd = True
+                    if did_hyd:
+                        n_flank_hydrated += 1
 
             obs_d: dict[str, Any] = {
                 "schema": SCHEMA,
@@ -1263,7 +1777,7 @@ def build_apc_contrast_pool_from_contrasts(
                 "peptide": pep_s,
                 "mhc_ids": slot_ids,
                 "context": ctx_d,
-                "split": "validation" if str(split).lower() in ("val", "validation") else "train",
+                "split": canonical_split,
                 "value": 1.0,
                 "unit": "binary",
                 "qualifier": "=",
@@ -1272,7 +1786,8 @@ def build_apc_contrast_pool_from_contrasts(
                     "dataset_id": ds_id,
                     QUANT_CONTRAST_KEY: {
                         "dataset_id": ds_id,
-                        "plex_id": sg_id,
+                        "plex_id": scoped_plex_id,
+                        "raw_sample_group_id": raw_sg_id,
                         "condition_id": cond_a,
                         "control_condition_id": str(row.get("condition_b") or ""),
                         "perturbation_target": pert_t,
@@ -1289,7 +1804,7 @@ def build_apc_contrast_pool_from_contrasts(
                 },
             }
             rows_json.append(json.dumps(obs_d, separators=(",", ":")).encode("utf-8"))
-            out_splits.append(obs_d["split"])
+            out_splits.append(canonical_split)
             out_eps.append(obs_d["endpoint"])
             out_srcs.append(ds_id)
             out_cls.append(m_cls)
@@ -1348,6 +1863,7 @@ class HitlistUnifiedExport:
     total_loaded_rows: int
     flank_hydrator: PeptideFlankHydrator | None = None
     normalization_receipt: dict[str, Any] = field(default_factory=dict)
+    test_accessed: bool = False
 
     @property
     def contrasts(self) -> dict[str, list[dict[str, Any]]]:
@@ -1374,33 +1890,39 @@ def load_hitlist_unified_export(
     exclude_mhc_species: Iterable[str] = (),
     skip_modalities: Iterable[str] = (),
     load_contrasts: bool = True,
+    verify_manifest_checksums: bool = True,
 ) -> HitlistUnifiedExport:
     """Read Hitlist's canonical 4-table lossless export (``hitlist#1723``-``#1725``).
 
     Vectorized C++ PyArrow path (ZERO ``row_json``, ZERO ``json.dumps``/``json.loads``):
-      - Enforces ``test_accessed=False`` hygiene and 100% row conservation vs ``manifest.json``.
-      - Resolves ``mhc_ids`` directly against ``mhc_catalog.parquet`` with zero ``mhcseqs`` calls.
-      - Runs vectorized C++ filters on ``split`` (or ``presto_canonical_embargo``), canonical
-        20-AA peptides, wet-lab ``value_status``, holdout species, and optional ``protected``
-        embargo (via ``pc.dictionary_encode`` unique-peptide evaluation).
-      - Keeps each stream in a native columnar ``_ColumnarArrowRowStore``-backed pool.
+      - Validates split labels & enforces ``test_accessed=False`` across BOTH observations
+        and contrasts under BOTH split policies (#244).
+      - Validates declared manifest file inventory, per-file counts, and SHA-256 checksums
+        (#246) and strictly unique ``mhc_id`` catalog keys (#247).
+      - Dispatches every file (single-file ``observations.parquet``, mixed shards, or
+        per-modality shards) by actual ``modality`` column before applying skips, QC,
+        split hashing, and typed-vs-untyped elution routing (#245, #263).
+      - Quarantines unrecognized endpoints (#259), unsupported physical units (#260),
+        unsupported qualifiers (#262), and quantitative rows lacking both ``dataset_id``
+        and ``study_id`` (#274) with explicit counts in ``normalization_receipt``.
     """
     import pyarrow as pa
     import pyarrow.compute as _pc_mod
     import pyarrow.dataset as ds
-    import pyarrow.parquet as pq
 
     pc: Any = _pc_mod
     d = Path(export_dir)
-    sp_req = str(split).strip().lower()
-    if sp_req == "test" and not allow_test_split:
-        raise PermissionError("Refusing to load sealed TEST split (test_accessed=False policy).")
+    canonical_split = _normalize_split_request(split, allow_test_split=allow_test_split)
     if split_policy not in ("hitlist_native", "presto_canonical_embargo"):
         raise ValueError(
             f"Unsupported split_policy={split_policy!r}; expected 'hitlist_native' or "
             "'presto_canonical_embargo'"
         )
-    if split_policy == "presto_canonical_embargo" and sp_req == "train" and protected is None:
+    if (
+        split_policy == "presto_canonical_embargo"
+        and canonical_split == "train"
+        and protected is None
+    ):
         raise ValueError(
             "split_policy='presto_canonical_embargo' requires a ClassSeparatedProtectedIndex"
         )
@@ -1409,11 +1931,9 @@ def load_hitlist_unified_export(
         raise FileNotFoundError(f"Missing manifest.json in Hitlist unified export: {d}")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
-    if manifest.get("zero_export_caps") is False:
-        raise ValueError(
-            "Hitlist unified export manifest reports zero_export_caps=False; "
-            "lossless export required."
-        )
+    obs_sources, manifest_verification = _validate_unified_export_manifest(
+        d, manifest, verify_checksums=verify_manifest_checksums
+    )
 
     mhc_by_id, mhc_tuple, id_to_slot = _load_mhc_catalog_table(
         d / "mhc_catalog.parquet", enrich_mhc_fn=enrich_mhc_fn
@@ -1424,7 +1944,7 @@ def load_hitlist_unified_export(
         if raw_excl_species
         else (
             ("gallus", "canis")
-            if (split_policy == "presto_canonical_embargo" and sp_req == "train")
+            if (split_policy == "presto_canonical_embargo" and canonical_split == "train")
             else ()
         )
     )
@@ -1442,91 +1962,101 @@ def load_hitlist_unified_export(
         else set()
     )
     skip_mod_set = {str(m).strip().lower() for m in skip_modalities if str(m).strip()}
+    is_val_req = canonical_split == "validation"
+    target_splits = {"val", "validation"} if is_val_req else {canonical_split}
 
-    obs_dir = d / "observations"
-    obs_file = d / "observations.parquet"
-    if obs_dir.is_dir() and any(obs_dir.glob("*.parquet")):
-        obs_sources = sorted(obs_dir.glob("*.parquet"))
-    elif obs_file.exists():
-        obs_sources = [obs_file]
-    else:
-        raise FileNotFoundError(
-            f"Missing observations/<modality>.parquet or observations.parquet in {d}"
-        )
-
-    is_val_req = sp_req in ("val", "validation")
-    target_splits = {"val", "validation"} if is_val_req else {sp_req}
-
-    # Verify 100% row conservation via Parquet metadata (zero Python row scan!)
-    total_seen_rows = 0
-    for src_path in obs_sources:
-        if src_path.is_file():
-            total_seen_rows += int(pq.ParquetFile(src_path).metadata.num_rows)
-        else:
-            total_seen_rows += int(
-                ds.dataset(src_path, format="parquet", partitioning="hive").count_rows()
-            )
-    expected_total = manifest.get("n_total_observations")
-    if expected_total is None:
-        expected_total = manifest.get("observations_total_rows")
-    if expected_total is None:
-        obs_meta = (manifest.get("tables") or {}).get("observations")
-        if isinstance(obs_meta, Mapping):
-            expected_total = obs_meta.get("n_rows")
-    if expected_total is not None and int(expected_total) != total_seen_rows:
-        raise ValueError(
-            f"Hitlist unified export row-conservation mismatch: manifest reports "
-            f"{int(expected_total):,} total rows, observed {total_seen_rows:,}."
-        )
-
-    # Stream one modality source at a time to keep peak RAM low even at 25M+ rows!
     stream_tables: dict[str, list[Any]] = {}
-    n_kept_total = 0
+    quarantine_counts: dict[str, int] = {
+        "unsupported_endpoint": 0,
+        "unsupported_unit": 0,
+        "unsupported_qualifier": 0,
+        "missing_quantity_reference": 0,
+    }
+    quarantine_examples: dict[str, list[str]] = {
+        "unsupported_endpoint": [],
+        "unsupported_unit": [],
+        "unsupported_qualifier": [],
+    }
+    unit_ok_cache: dict[tuple[str, str], bool] = {}
 
-    for src_path in obs_sources:
-        stem_mod = src_path.stem.strip().lower() if src_path.is_file() else ""
-        if stem_mod and stem_mod in skip_mod_set:
-            continue
+    def _unit_supported(ep_canon: str, raw_u: str) -> bool:
+        if ep_canon not in _PHYSICAL_MEASUREMENT_ENDPOINTS:
+            return True
+        key = (ep_canon, raw_u)
+        cached = unit_ok_cache.get(key)
+        if cached is not None:
+            return cached
+        try:
+            convert_measurement_to_canonical(ep_canon, 1.0, raw_u)
+            unit_ok_cache[key] = True
+            return True
+        except ValueError:
+            unit_ok_cache[key] = False
+            return False
+
+    def _process_modality_table(eff_mod: str, tbl: Any) -> None:
+        if int(tbl.num_rows) == 0:
+            return
+        if eff_mod and eff_mod in skip_mod_set:
+            return
         if (
             split_policy == "presto_canonical_embargo"
             and is_val_req
-            and stem_mod
-            in (
-                "class1_elution_ms",
-                "class2_elution_ms",
-                "untyped_elution_ms",
-                "binding_and_stability",
-                "tcell_and_tcr",
-                "bulk_proteomics",
-            )
+            and eff_mod in _CANONICAL_PANEL_SKIP_MODALITIES
         ):
-            # Canonical Presto validation panels evaluate these streams directly
-            continue
+            return
 
-        src_ds = ds.dataset(src_path, format="parquet", partitioning="hive")
-        schema_names = set(src_ds.schema.names)
-        if split_policy == "hitlist_native" and "split" in schema_names:
-            split_filter = ds.field("split").isin(sorted(target_splits))
-            tbl = src_ds.to_table(filter=split_filter)
-        elif split_policy == "presto_canonical_embargo":
-            if stem_mod == "ms_retention_time" and "dataset_id" in schema_names:
-                val_ds_f = ds.field("dataset_id").isin(list(_PREVENT_VAL_LEAK_RT_VAL_STUDIES))
-                tbl = src_ds.to_table(filter=val_ds_f if is_val_req else ~val_ds_f)
-            elif stem_mod == "ms_ion_mobility" and "dataset_id" in schema_names:
-                val_ds_f = ds.field("dataset_id").isin(list(_PREVENT_VAL_LEAK_IM_VAL_STUDIES))
-                tbl = src_ds.to_table(filter=val_ds_f if is_val_req else ~val_ds_f)
+        schema_names = set(tbl.schema.names)
+        # Apply split & sealed-test hygiene identically for single-file & sharded (#244, #245)
+        if "split" in schema_names:
+            sp_norm = pc.utf8_lower(
+                pc.utf8_trim_whitespace(pc.fill_null(tbl["split"].cast(pa.string()), ""))
+            )
+            if canonical_split == "test":
+                tbl = tbl.filter(pc.fill_null(pc.equal(sp_norm, "test"), False))
             else:
-                tbl = src_ds.to_table()
-        else:
-            tbl = src_ds.to_table() if "train" in target_splits else pa.table({})
+                split_keep = pc.not_equal(sp_norm, "test")
+                if split_policy == "hitlist_native":
+                    split_keep = pc.and_(
+                        split_keep,
+                        pc.is_in(sp_norm, value_set=pa.array(sorted(target_splits))),
+                    )
+                tbl = tbl.filter(pc.fill_null(split_keep, False))
+        elif canonical_split != "train" and split_policy == "hitlist_native":
+            return
+        if int(tbl.num_rows) == 0:
+            return
 
-        # Vectorized C++ hygiene, canonical 20-AA, wet-lab QC, holdout species, & embargo filters
+        if split_policy == "presto_canonical_embargo" and canonical_split != "test":
+            if eff_mod == "ms_retention_time" and "dataset_id" in schema_names:
+                ds_col = pc.utf8_trim_whitespace(
+                    pc.fill_null(tbl["dataset_id"].cast(pa.string()), "")
+                )
+                val_ds_m = pc.is_in(
+                    ds_col, value_set=pa.array(list(_PREVENT_VAL_LEAK_RT_VAL_STUDIES))
+                )
+                tbl = tbl.filter(
+                    pc.fill_null(val_ds_m if is_val_req else pc.invert(val_ds_m), False)
+                )
+            elif eff_mod == "ms_ion_mobility" and "dataset_id" in schema_names:
+                ds_col = pc.utf8_trim_whitespace(
+                    pc.fill_null(tbl["dataset_id"].cast(pa.string()), "")
+                )
+                val_ds_m = pc.is_in(
+                    ds_col, value_set=pa.array(list(_PREVENT_VAL_LEAK_IM_VAL_STUDIES))
+                )
+                tbl = tbl.filter(
+                    pc.fill_null(val_ds_m if is_val_req else pc.invert(val_ds_m), False)
+                )
+        if int(tbl.num_rows) == 0:
+            return
+
         default_cls = (
             "I"
-            if stem_mod == "class1_elution_ms"
-            else ("II" if stem_mod == "class2_elution_ms" else None)
+            if eff_mod == "class1_elution_ms"
+            else ("II" if eff_mod == "class2_elution_ms" else None)
         )
-        if tbl.num_rows > 0 and "peptide" in schema_names:
+        if "peptide" in schema_names:
             pep_norm = pc.utf8_upper(
                 pc.utf8_trim_whitespace(pc.fill_null(tbl["peptide"].cast(pa.string()), ""))
             )
@@ -1534,7 +2064,6 @@ def load_hitlist_unified_export(
                 pc.greater_equal(pc.utf8_length(pep_norm), int(min_peptide_len)),
                 pc.match_substring_regex(pep_norm, "^[ACDEFGHIKLMNPQRSTVWY]+$"),
             )
-            # Pure wet-lab QC: exclude predicted/failed/unsearched rows
             if "value_status" in schema_names:
                 vstat_c = pc.utf8_lower(
                     pc.utf8_trim_whitespace(pc.fill_null(tbl["value_status"].cast(pa.string()), ""))
@@ -1550,18 +2079,15 @@ def load_hitlist_unified_export(
                         )
                     ),
                 )
-            # Exclude PMID 22394599 (inverted t1/2_on, #1718) from binding_and_stability
-            if stem_mod == "binding_and_stability" and "pmid" in schema_names:
+            if eff_mod == "binding_and_stability" and "pmid" in schema_names:
                 pm_s = pc.fill_null(tbl["pmid"].cast(pa.string()), "")
                 keep_mask = pc.and_(keep_mask, pc.not_equal(pm_s, "22394599"))
-            # Exclude relative ratios from absolute quantitative MS intensity
-            if stem_mod == "quantitative_ms_abundance" and "endpoint" in schema_names:
+            if eff_mod == "quantitative_ms_abundance" and "endpoint" in schema_names:
                 ep_l = pc.utf8_lower(
                     pc.utf8_trim_whitespace(pc.fill_null(tbl["endpoint"].cast(pa.string()), ""))
                 )
                 keep_mask = pc.and_(keep_mask, pc.not_equal(ep_l, "ratio_or_fold_change"))
-            # Exclude stray nM IC50 & missing rows from yeast_display_binding
-            if stem_mod == "yeast_display_binding":
+            if eff_mod == "yeast_display_binding":
                 if "endpoint" in schema_names:
                     ep_l = pc.utf8_lower(
                         pc.utf8_trim_whitespace(pc.fill_null(tbl["endpoint"].cast(pa.string()), ""))
@@ -1574,8 +2100,7 @@ def load_hitlist_unified_export(
                         )
                     )
                     keep_mask = pc.and_(keep_mask, pc.not_equal(vstat_y, "missing"))
-            # Exclude unsupported non-cleavage/non-elution rows from antigen_processing
-            if stem_mod == "antigen_processing" and "endpoint" in schema_names:
+            if eff_mod == "antigen_processing" and "endpoint" in schema_names:
                 ep_l = pc.utf8_lower(
                     pc.utf8_trim_whitespace(pc.fill_null(tbl["endpoint"].cast(pa.string()), ""))
                 )
@@ -1594,8 +2119,7 @@ def load_hitlist_unified_export(
                         )
                     ),
                 )
-            # Require resolved MHC grooves on pMHC/cellular/T-cell/qMS streams
-            if "mhc_ids" in schema_names and stem_mod in (
+            if "mhc_ids" in schema_names and eff_mod in (
                 "binding_and_stability",
                 "tcell_and_tcr",
                 "quantitative_ms_abundance",
@@ -1603,7 +2127,7 @@ def load_hitlist_unified_export(
                 "nk_receptor_binding",
             ):
                 keep_mask = pc.and_(keep_mask, pc.greater(pc.list_value_length(tbl["mhc_ids"]), 0))
-            if "value" in schema_names and stem_mod in (
+            if "value" in schema_names and eff_mod in (
                 "binding_and_stability",
                 "tcell_and_tcr",
                 "yeast_display_binding",
@@ -1612,10 +2136,16 @@ def load_hitlist_unified_export(
                 "ms_ion_mobility",
             ):
                 keep_mask = pc.and_(keep_mask, pc.is_finite(tbl["value"].cast(pa.float64())))
-            if split_policy == "presto_canonical_embargo" and stem_mod in _IL_HASH_90_10_MODALITIES:
-                is_val_m = _il_peptide_is_val_mask(pep_norm, salt=f"hl_{stem_mod}")
+            if (
+                split_policy == "presto_canonical_embargo"
+                and canonical_split != "test"
+                and eff_mod in _IL_HASH_90_10_MODALITIES
+            ):
+                is_val_m = _il_peptide_is_val_mask(
+                    pep_norm, salt=_canonical_split_salt_for_modality(eff_mod)
+                )
                 keep_mask = pc.and_(keep_mask, is_val_m if is_val_req else pc.invert(is_val_m))
-            if eff_excl_species and not is_val_req:
+            if eff_excl_species and canonical_split == "train":
                 keep_mask = pc.and_(
                     keep_mask,
                     _holdout_species_keep_mask(
@@ -1624,7 +2154,7 @@ def load_hitlist_unified_export(
                         exclude_prefixes=eff_excl_species,
                     ),
                 )
-            if protected is not None and not is_val_req:
+            if protected is not None and canonical_split == "train":
                 keep_mask = pc.and_(
                     keep_mask,
                     _filter_table_by_protected(
@@ -1635,10 +2165,8 @@ def load_hitlist_unified_export(
             schema_names = set(tbl.schema.names)
             tbl = tbl.filter(pc.fill_null(keep_mask, False))
 
-        n_kept = int(tbl.num_rows)
-        if n_kept == 0:
-            continue
-        n_kept_total += n_kept
+        if int(tbl.num_rows) == 0:
+            return
 
         # Validate mhc_ids foreign keys in bulk (unique IDs only!)
         if "mhc_ids" in schema_names:
@@ -1654,52 +2182,135 @@ def load_hitlist_unified_export(
                         f"{missing_mids[:5]}"
                     )
 
-        # Route any allele-less rows inside class1/2_elution_ms cleanly into untyped_elution_ms!
-        if (
-            len(obs_sources) > 1
-            and stem_mod in ("class1_elution_ms", "class2_elution_ms")
-            and "mhc_ids" in schema_names
-        ):
-            has_m = pc.greater(pc.list_value_length(tbl["mhc_ids"]), 0)
-            if bool(pc.all(has_m).as_py()):
-                stream_tables.setdefault(HITLIST_MODALITY_TO_STREAM[stem_mod], []).append(
+        # Quarantine unsupported inequality qualifiers instead of coercing to '=' (#262)
+        if "qualifier" in schema_names:
+            q_raw = pc.fill_null(tbl["qualifier"].cast(pa.string()), "")
+            q_dict = pc.dictionary_encode(q_raw)
+            if hasattr(q_dict, "combine_chunks"):
+                q_dict = q_dict.combine_chunks()
+            q_uniq = q_dict.dictionary.to_pylist()
+            q_valid_flags = [normalize_qualifier_strict(u) is not None for u in q_uniq]
+            if not all(q_valid_flags):
+                bad_q = [str(u) for u, ok in zip(q_uniq, q_valid_flags, strict=True) if not ok]
+                q_row_ok = pc.take(pa.array(q_valid_flags, type=pa.bool_()), q_dict.indices)
+                n_bad_q = int(tbl.num_rows) - int(
+                    pc.sum(pc.fill_null(q_row_ok, False)).as_py() or 0
+                )
+                quarantine_counts["unsupported_qualifier"] += n_bad_q
+                for bq in bad_q:
+                    if (
+                        bq not in quarantine_examples["unsupported_qualifier"]
+                        and len(quarantine_examples["unsupported_qualifier"]) < 10
+                    ):
+                        quarantine_examples["unsupported_qualifier"].append(bq)
+                tbl = tbl.filter(pc.fill_null(q_row_ok, False))
+                if int(tbl.num_rows) == 0:
+                    return
+
+        # Quarantine quantitative rows missing BOTH dataset_id and study_id (#274)
+        def _filter_quantity_reference(sub_t: Any, sname: str) -> Any:
+            if sname not in _QUANTITY_CONTRACT_STREAMS or int(sub_t.num_rows) == 0:
+                return sub_t
+            s_names = set(sub_t.schema.names)
+            n_t = int(sub_t.num_rows)
+            ds_ok = (
+                pc.greater(
+                    pc.utf8_length(
+                        pc.utf8_trim_whitespace(
+                            pc.fill_null(sub_t["dataset_id"].cast(pa.string()), "")
+                        )
+                    ),
+                    0,
+                )
+                if "dataset_id" in s_names
+                else pa.array([False] * n_t, type=pa.bool_())
+            )
+            st_ok = (
+                pc.greater(
+                    pc.utf8_length(
+                        pc.utf8_trim_whitespace(
+                            pc.fill_null(sub_t["study_id"].cast(pa.string()), "")
+                        )
+                    ),
+                    0,
+                )
+                if "study_id" in s_names
+                else pa.array([False] * n_t, type=pa.bool_())
+            )
+            has_ref = pc.or_(ds_ok, st_ok)
+            n_ok = int(pc.sum(pc.fill_null(has_ref, False)).as_py() or 0)
+            if n_ok < n_t:
+                quarantine_counts["missing_quantity_reference"] += n_t - n_ok
+                return sub_t.filter(pc.fill_null(has_ref, False))
+            return sub_t
+
+        # Always route typed vs untyped elution MS by actual row mhc_ids on EVERY path (#263)!
+        if eff_mod in ("class1_elution_ms", "class2_elution_ms"):
+            if "mhc_ids" in schema_names:
+                has_m = pc.greater(pc.list_value_length(tbl["mhc_ids"]), 0)
+                if bool(pc.all(has_m).as_py()):
+                    stream_tables.setdefault(HITLIST_MODALITY_TO_STREAM[eff_mod], []).append(
+                        _compact_arrow_table_lossless(tbl)
+                    )
+                else:
+                    typed_tbl = tbl.filter(pc.fill_null(has_m, False))
+                    untyped_tbl = tbl.filter(pc.invert(pc.fill_null(has_m, False)))
+                    if int(typed_tbl.num_rows) > 0:
+                        stream_tables.setdefault(HITLIST_MODALITY_TO_STREAM[eff_mod], []).append(
+                            _compact_arrow_table_lossless(typed_tbl)
+                        )
+                    if int(untyped_tbl.num_rows) > 0:
+                        stream_tables.setdefault("untyped_elution_ms", []).append(
+                            _compact_arrow_table_lossless(untyped_tbl)
+                        )
+            else:
+                stream_tables.setdefault("untyped_elution_ms", []).append(
                     _compact_arrow_table_lossless(tbl)
                 )
-            else:
-                typed_tbl = tbl.filter(has_m)
-                untyped_tbl = tbl.filter(pc.invert(has_m))
-                if typed_tbl.num_rows > 0:
-                    stream_tables.setdefault(HITLIST_MODALITY_TO_STREAM[stem_mod], []).append(
-                        _compact_arrow_table_lossless(typed_tbl)
-                    )
-                if untyped_tbl.num_rows > 0:
-                    stream_tables.setdefault("untyped_elution_ms", []).append(
-                        _compact_arrow_table_lossless(untyped_tbl)
-                    )
-            continue
+            return
 
-        # Fast path: single-stream modality Parquet file -> ZERO Python row scan!
-        if (
-            len(obs_sources) > 1
-            and stem_mod in HITLIST_MODALITY_TO_STREAM
-            and stem_mod not in ("binding_and_stability", "tcell_and_tcr", "antigen_processing")
+        # Fast path for pure single-stream modalities (ZERO Python row loop at multi-M scale!)
+        if eff_mod in (
+            "untyped_elution_ms",
+            "ms_retention_time",
+            "ms_ion_mobility",
+            "quantitative_ms_abundance",
+            "yeast_display_binding",
+            "bulk_proteomics",
+            "bulk_proteomics_digests",
         ):
-            stream_tables.setdefault(HITLIST_MODALITY_TO_STREAM[stem_mod], []).append(
-                _compact_arrow_table_lossless(tbl)
-            )
-            continue
+            target_sname = HITLIST_MODALITY_TO_STREAM[eff_mod]
+            if (
+                eff_mod in ("bulk_proteomics", "bulk_proteomics_digests")
+                and "endpoint" in schema_names
+            ):
+                uniq_beps = {
+                    str(x or "").strip().lower()
+                    for x in pc.unique(
+                        pc.fill_null(tbl["endpoint"].cast(pa.string()), "")
+                    ).to_pylist()
+                }
+                if not uniq_beps <= {"", "bulk_peptide_detection", "bulk_observation"}:
+                    target_sname = ""
+            if target_sname:
+                tbl = _filter_quantity_reference(tbl, target_sname)
+                if int(tbl.num_rows) > 0:
+                    stream_tables.setdefault(target_sname, []).append(
+                        _compact_arrow_table_lossless(tbl)
+                    )
+                return
 
-        mods = tbl["modality"].to_pylist() if "modality" in schema_names else [""] * n_kept
-        eps = (
-            tbl["endpoint"].to_pylist()
-            if "endpoint" in schema_names
-            else ["elution_observation"] * n_kept
+        # Strict per-row endpoint + unit + reference dispatch for mixed/physical (#259, #260)
+        n_kept = int(tbl.num_rows)
+        eps = tbl["endpoint"].to_pylist() if "endpoint" in schema_names else [""] * n_kept
+        units_col = tbl["unit"].to_pylist() if "unit" in schema_names else [""] * n_kept
+        rec_col = (
+            tbl["receptor_gene"].to_pylist() if "receptor_gene" in schema_names else [""] * n_kept
         )
         raw_cls = tbl["mhc_class"].to_pylist() if "mhc_class" in schema_names else [None] * n_kept
         mids_col = tbl["mhc_ids"].to_pylist() if "mhc_ids" in schema_names else [None] * n_kept
         tcr_a_col = tbl["tcr_alpha"].to_pylist() if "tcr_alpha" in schema_names else [""] * n_kept
         tcr_b_col = tbl["tcr_beta"].to_pylist() if "tcr_beta" in schema_names else [""] * n_kept
-        from .arrow_pool import _is_canonical_aa_seq
 
         by_stream: dict[str, list[int]] = {}
         for i in range(n_kept):
@@ -1712,17 +2323,127 @@ def load_hitlist_unified_export(
             has_tcr = _is_canonical_aa_seq(tcr_a_col[i], min_len=6) and _is_canonical_aa_seq(
                 tcr_b_col[i], min_len=6
             )
-            sname = _infer_stream_name(
-                str(mods[i] or stem_mod),
-                str(eps[i] or ""),
-                cls_i,
+            ep_raw_i = str(eps[i] or "")
+            u_raw_i = str(units_col[i] or "")
+            rg_i = str(rec_col[i] or "")
+            ep_canon = resolve_hitlist_endpoint_strict(
+                eff_mod,
+                ep_raw_i,
+                raw_unit=u_raw_i,
+                receptor_gene=rg_i,
                 has_mhc=bool(mids_i),
                 has_tcr_aa=has_tcr,
             )
+            if ep_canon is None:
+                quarantine_counts["unsupported_endpoint"] += 1
+                ex = f"{eff_mod}:{ep_raw_i}"
+                if (
+                    ex not in quarantine_examples["unsupported_endpoint"]
+                    and len(quarantine_examples["unsupported_endpoint"]) < 10
+                ):
+                    quarantine_examples["unsupported_endpoint"].append(ex)
+                continue
+            if not _unit_supported(ep_canon, u_raw_i):
+                quarantine_counts["unsupported_unit"] += 1
+                ex = f"{ep_canon}:{u_raw_i}"
+                if (
+                    ex not in quarantine_examples["unsupported_unit"]
+                    and len(quarantine_examples["unsupported_unit"]) < 10
+                ):
+                    quarantine_examples["unsupported_unit"].append(ex)
+                continue
+            sname = _infer_stream_name(
+                eff_mod,
+                ep_raw_i,
+                cls_i,
+                has_mhc=bool(mids_i),
+                has_tcr_aa=has_tcr,
+                raw_unit=u_raw_i,
+                receptor_gene=rg_i,
+            )
+            if sname is None:
+                quarantine_counts["unsupported_endpoint"] += 1
+                continue
             by_stream.setdefault(sname, []).append(i)
         for sname, idxs in by_stream.items():
             sub_tbl = tbl.take(pa.array(idxs, type=pa.int32()))
-            stream_tables.setdefault(sname, []).append(_compact_arrow_table_lossless(sub_tbl))
+            sub_tbl = _filter_quantity_reference(sub_tbl, sname)
+            if int(sub_tbl.num_rows) > 0:
+                stream_tables.setdefault(sname, []).append(_compact_arrow_table_lossless(sub_tbl))
+
+    # Stream one source file at a time; dispatch strictly by actual modality column (#245)
+    for src_path in obs_sources:
+        stem_mod = src_path.stem.strip().lower() if src_path.is_file() else ""
+        src_ds = ds.dataset(src_path, format="parquet", partitioning="hive")
+        schema_names = set(src_ds.schema.names)
+
+        # Fast-skip sharded single-modality files without reading all columns when safe
+        if stem_mod in HITLIST_MODALITY_TO_STREAM and (
+            stem_mod in skip_mod_set
+            or (
+                split_policy == "presto_canonical_embargo"
+                and is_val_req
+                and stem_mod in _CANONICAL_PANEL_SKIP_MODALITIES
+            )
+        ):
+            if "modality" not in schema_names:
+                continue
+            mod_only = src_ds.to_table(columns=["modality"])
+            uniq_file_mods = {
+                str(x or "").strip().lower() or stem_mod
+                for x in pc.unique(
+                    pc.fill_null(mod_only["modality"].cast(pa.string()), "")
+                ).to_pylist()
+            }
+            if all(
+                (m in skip_mod_set)
+                or (
+                    split_policy == "presto_canonical_embargo"
+                    and is_val_req
+                    and m in _CANONICAL_PANEL_SKIP_MODALITIES
+                )
+                for m in uniq_file_mods
+            ):
+                continue
+
+        # Push down coarse split/sealed-test predicate at Parquet scan level for low RAM (#244)
+        scan_filter = None
+        if "split" in schema_names:
+            if canonical_split == "test":
+                scan_filter = None
+            elif split_policy == "hitlist_native":
+                push_vals = sorted(
+                    target_splits
+                    | {s.upper() for s in target_splits}
+                    | {s.capitalize() for s in target_splits}
+                )
+                scan_filter = ds.field("split").isin(push_vals)
+            else:
+                # presto_canonical_embargo dev splits: exclude sealed test rows in scan!
+                scan_filter = ds.field("split").is_null() | (
+                    ~ds.field("split").isin(["test", "TEST", "Test"])
+                )
+
+        tbl = src_ds.to_table(filter=scan_filter) if scan_filter is not None else src_ds.to_table()
+        if int(tbl.num_rows) == 0:
+            continue
+
+        if "modality" in tbl.schema.names:
+            mod_col = pc.utf8_lower(
+                pc.utf8_trim_whitespace(pc.fill_null(tbl["modality"].cast(pa.string()), ""))
+            )
+            uniq_mods = [str(m or "") for m in pc.unique(mod_col).to_pylist()]
+            if len(uniq_mods) == 1:
+                eff_m = uniq_mods[0] or (stem_mod if stem_mod in HITLIST_MODALITY_TO_STREAM else "")
+                _process_modality_table(eff_m, tbl)
+            else:
+                for m_val in sorted(uniq_mods):
+                    eff_m = m_val or (stem_mod if stem_mod in HITLIST_MODALITY_TO_STREAM else "")
+                    sub_m = tbl.filter(pc.fill_null(pc.equal(mod_col, m_val), False))
+                    _process_modality_table(eff_m, sub_m)
+        else:
+            eff_m = stem_mod if stem_mod in HITLIST_MODALITY_TO_STREAM else ""
+            _process_modality_table(eff_m, tbl)
 
     # Build one compact PeptideFlankHydrator from already-loaded flank-bearing streams (zero I/O)
     flank_hydrator = PeptideFlankHydrator()
@@ -1736,9 +2457,16 @@ def load_hitlist_unified_export(
             flank_hydrator.register_arrow_table(t_f)
 
     norm_receipt: dict[str, Any] = {
+        "requested_split": canonical_split,
+        "split_policy": split_policy,
+        "test_accessed": bool(canonical_split == "test"),
+        "manifest_verification": manifest_verification,
         "flank_hydrator_unique_peptides": len(flank_hydrator),
         "alkylation_remapped_rows": {},
         "flanks_hydrated_rows": {},
+        "flanks_ambiguous_rows": {},
+        "quarantined_rows": {k: v for k, v in quarantine_counts.items() if v > 0},
+        "quarantined_examples": {k: v for k, v in quarantine_examples.items() if v},
     }
     _hydrate_streams = frozenset(
         {
@@ -1785,6 +2513,8 @@ def load_hitlist_unified_export(
             merged, n_flk_hyd = flank_hydrator.hydrate_arrow_table(merged)
             if n_flk_hyd > 0:
                 norm_receipt["flanks_hydrated_rows"][sname] = n_flk_hyd
+            if flank_hydrator.last_ambiguous_count > 0:
+                norm_receipt["flanks_ambiguous_rows"][sname] = flank_hydrator.last_ambiguous_count
         pools[sname] = _build_columnar_arrow_pool(
             merged,
             mhc_objs=mhc_tuple,
@@ -1798,12 +2528,44 @@ def load_hitlist_unified_export(
     contrasts_path = d / "contrasts.parquet"
     if load_contrasts and contrasts_path.is_file():
         c_ds = ds.dataset(contrasts_path, format="parquet")
-        if split_policy == "hitlist_native" and "split" in c_ds.schema.names:
-            c_tbl = c_ds.to_table(filter=ds.field("split").isin(sorted(target_splits)))
+        if "split" in c_ds.schema.names:
+            if canonical_split == "test":
+                c_tbl = c_ds.to_table()
+                sp_c = pc.utf8_lower(
+                    pc.utf8_trim_whitespace(pc.fill_null(c_tbl["split"].cast(pa.string()), ""))
+                )
+                c_tbl = c_tbl.filter(pc.fill_null(pc.equal(sp_c, "test"), False))
+            else:
+                # Always exclude sealed test contrasts from development reads (#244)!
+                c_filter = ds.field("split").is_null() | (
+                    ~ds.field("split").isin(["test", "TEST", "Test"])
+                )
+                if split_policy == "hitlist_native":
+                    push_vals = sorted(
+                        target_splits
+                        | {s.upper() for s in target_splits}
+                        | {s.capitalize() for s in target_splits}
+                    )
+                    c_filter = ds.field("split").isin(push_vals)
+                c_tbl = c_ds.to_table(filter=c_filter)
+                if int(c_tbl.num_rows) > 0:
+                    sp_c = pc.utf8_lower(
+                        pc.utf8_trim_whitespace(
+                            pc.fill_null(c_tbl["split"].cast(pa.string()), "train")
+                        )
+                    )
+                    c_keep = pc.not_equal(sp_c, "test")
+                    if split_policy == "hitlist_native":
+                        c_keep = pc.and_(
+                            c_keep,
+                            pc.is_in(sp_c, value_set=pa.array(sorted(target_splits))),
+                        )
+                    c_tbl = c_tbl.filter(pc.fill_null(c_keep, False))
         else:
             c_tbl = c_ds.to_table()
         contrasts_table = c_tbl
 
+    n_kept_total = sum(len(p) for p in pools.values())
     proteomes_path = d / "proteomes.parquet"
     return HitlistUnifiedExport(
         export_dir=d,
@@ -1817,6 +2579,7 @@ def load_hitlist_unified_export(
         total_loaded_rows=n_kept_total,
         flank_hydrator=flank_hydrator,
         normalization_receipt=norm_receipt,
+        test_accessed=bool(canonical_split == "test"),
     )
 
 
@@ -1827,9 +2590,11 @@ __all__ = [
     "HitlistUnifiedExport",
     "assert_complete_partition",
     "assert_lossless_pool_load",
+    "assert_no_cross_partition_contrast_leaks",
     "build_apc_contrast_pool_from_contrasts",
     "empty_arrow_pool",
     "extract_dia_vs_dda_pairs_from_contrasts",
+    "find_cross_partition_contrast_leaks",
     "is_hitlist_unified_export_dir",
     "load_hitlist_unified_export",
     "load_protected_embargo_sidecar",

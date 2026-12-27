@@ -172,10 +172,10 @@ def test_peptide_flank_hydrator_fills_zero_flank_tables_and_skips_complete() -> 
     elut = pa.table(
         {
             "peptide": ["SIINFEKL", "GILGFVFTL", "SIINFEKL"],
-            "source_n": ["LEQL", "KKKG", "XXXX"],
-            "source_c": ["TEWT", "LTVP", "YYYY"],
+            "source_n": ["LEQL", "KKKG", "LEQL"],
+            "source_c": ["TEWT", "LTVP", "TEWT"],
             "n_terminus": [False, True, False],
-            "c_terminus": [False, False, True],
+            "c_terminus": [False, False, False],
         }
     )
     hyd = PeptideFlankHydrator()
@@ -188,7 +188,8 @@ def test_peptide_flank_hydrator_fills_zero_flank_tables_and_skips_complete() -> 
     assert n_hit == 2
     assert hydrated["source_n"].to_pylist() == ["LEQL", "KKKG", ""]
     assert hydrated["source_c"].to_pylist() == ["TEWT", "LTVP", ""]
-    assert hydrated["n_terminus"].to_pylist() == [False, True, False]
+    # Misses preserve nullable None rather than coercing to explicit False (#248)
+    assert hydrated["n_terminus"].to_pylist() == [False, True, None]
 
     # Already-complete table (>=50% flanks) is skipped with zero changes
     same_tbl, n_hit2 = hyd.hydrate_arrow_table(hydrated)

@@ -167,14 +167,6 @@ def _align_groove_indices_arrays(
     )
 
 
-def _align_groove_mode_arrays(
-    groove1: str, groove2: str, mode: str
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Mode-keyed wrapper around ``_align_groove_indices_arrays``."""
-    _, sel_idxs, _ = pan193_grid_specs(mode)
-    return _align_groove_indices_arrays(groove1, groove2, sel_idxs)
-
-
 def _fourier_pos_embed(
     coords: torch.Tensor, d_model: int, *, max_freq: float = 100.0
 ) -> torch.Tensor:
@@ -754,12 +746,8 @@ class _DirectPocketBilinearModule(nn.Module):
         cg_w_shared: torch.Tensor | None = None,
         open_avg_u: torch.Tensor | None = None,
         chunk_size: int = 1024,
-        al_perm: torch.Tensor | None = None,
-        al_inv_perm: torch.Tensor | None = None,
-        al_counts: Sequence[int] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return ``(z_direct: (C, d), e_direct: (C,) float32)`` with zero allele Python loops."""
-        del al_perm, al_inv_perm, al_counts  # Retired: fully vectorized chunked GPU path (#224)
         n_c = core_w.size(0)
         dt = core_w.dtype
         inv_sr = 1.0 / math.sqrt(float(self.rank))
@@ -2041,9 +2029,6 @@ class _SlidingRegisterBindingHead(nn.Module):
         # Allele-grouped zero-copy core-to-groove interaction (zero O(n_c * n_grid) copies)
         core_out: torch.Tensor
         pocket_out: torch.Tensor | None = None
-        al_perm: torch.Tensor | None = None
-        al_inv_perm: torch.Tensor | None = None
-        al_counts: list[int] | None = None
         if self.mode == "xattn":
             c_chunk = 2048 if not self.training else 512
             q_zero_mask = torch.zeros((1, m_slots), device=dev, dtype=torch.bool)
@@ -2364,9 +2349,6 @@ class _SlidingRegisterBindingHead(nn.Module):
                 cg_w_al=cg_w_al if self.mode == "softpocket" else None,
                 cg_w_shared=cg_w if self.mode == "softpocket" else None,
                 open_avg_u=open_avg_u.detach() if self.openness_gated_direct_bilinear else None,
-                al_perm=al_perm,
-                al_inv_perm=al_inv_perm,
-                al_counts=al_counts,
             )
             z_cand = z_cand + z_dir.to(dtype=z_cand.dtype)
             e_pocket_c = e_pocket_c - e_dir
@@ -6840,7 +6822,7 @@ class PrestoV8(nn.Module):
             is_tap_bin = (
                 row.endpoint == "tap_transport"
                 or (enz_s == "tap" and not is_tap_ic50)
-                or (enz_s == "none" and row.endpoint == "proteasome_observation" and not row.mhc)
+                or (enz_s == "none" and row.endpoint == "proteasome_observation")
             )
             eff_enz = "tap" if (is_tap_ic50 or is_tap_bin) else enz_s
             ei = enz_cache.get(eff_enz)
@@ -6862,7 +6844,7 @@ class PrestoV8(nn.Module):
                 "tap_ic50",
                 "bulk_observation",
                 "elution_processing_observation",
-            ) or row.endpoint.startswith("digest_quantity:"):
+            ) or row.endpoint.startswith(("digest_quantity:", "bulk_quantity:")):
                 q1_cont_idx.append(r_i)
                 q1_cont_ctxs.append(row.context)
         z_enzyme = torch.stack(uniq_enz_vecs, dim=0).index_select(
@@ -6923,23 +6905,26 @@ class PrestoV8(nn.Module):
             ]
             _ms_p_names = ("unknown", "dda", "dia", "targeted")
             _ms_p_to_i = {p: idx for idx, p in enumerate(_ms_p_names)}
+            _ms_p_eps = tuple(
+                f"ms_detectability_{p}" if p != "unknown" else "ms_detectability"
+                for p in _ms_p_names
+            )
             _ms_base_tbl = torch.stack(
                 [
-                    self.output_types.embed_canonical(
-                        f"ms_detectability_{p}" if p != "unknown" else "ms_detectability",
-                        device=dev,
-                        dtype=dt,
-                    )
-                    for p in _ms_p_names
+                    self.output_types.embed_canonical(ep_n, device=dev, dtype=dt)
+                    for ep_n in _ms_p_eps
                 ],
                 dim=0,
             )
-            e_ms_base_rows = _ms_base_tbl.index_select(
-                0,
-                torch.tensor(
-                    [_ms_p_to_i.get(p, 0) for p in row_ms_paradigms], dtype=torch.long, device=dev
-                ),
+            _ms_bias_tbl = torch.stack(
+                [self.output_types.prior_bias(ep_n, device=dev, dtype=dt) for ep_n in _ms_p_eps],
+                dim=0,
             )
+            ms_p_idx_t = torch.tensor(
+                [_ms_p_to_i.get(p, 0) for p in row_ms_paradigms], dtype=torch.long, device=dev
+            )
+            e_ms_base_rows = _ms_base_tbl.index_select(0, ms_p_idx_t)
+            b_ms_base_rows = _ms_bias_tbl.index_select(0, ms_p_idx_t)
             chg_drop_p = float(self.config.charge_dropout_p) if self.training else 0.0
             e_ms_mod = self.output_types.embed_ms_assays_batch(
                 [r.context.ms_assay for r in rows], device=dev, dtype=dt
@@ -6973,7 +6958,11 @@ class PrestoV8(nn.Module):
                 row_eff_charges, device=dev, dtype=dt
             )
             ms_det_mu, ms_det_logvar = self.readout(
-                z_ms, e_ms_base_rows, e_ms_mod + e_ms_charge, mod_bound=1.5
+                z_ms,
+                e_ms_base_rows,
+                e_ms_mod + e_ms_charge,
+                mod_bound=1.5,
+                prior_bias=b_ms_base_rows,
             )
 
         # Deduplicate (pep, g1, g2, same_chain) and 4D MHC candidates across all rows
@@ -7359,6 +7348,7 @@ class PrestoV8(nn.Module):
             ep = row.endpoint
             bc_q0 = row_best_q0[r_i]
             ms_p = row_ms_paradigms[r_i]
+            # Explicit MHC-independent endpoint dispatch (never rerouted by optional MHC!)
             if ep.startswith("ms_quantity:"):
                 dom = ep.split(":", 1)[1].lower() if ":" in ep else ""
                 if dom.startswith(("retention_time", "rt")):
@@ -7372,38 +7362,53 @@ class PrestoV8(nn.Module):
                     ep_c = f"elution_quantity_{ms_p}" if ms_p != "unknown" else "elution_quantity"
                     g_ms_qty_ro.append((r_i, ep_c))
                 continue
-            if bc_q0 < 0:
-                if ep in (
-                    "digest_observation",
-                    "proteasome_observation",
-                    "tap_transport",
-                    "tap_ic50",
-                ) or ep.startswith("digest_quantity:"):
-                    g_q1.append(r_i)
-                elif ep in (
-                    "bulk_observation",
-                    "elution_processing_observation",
-                    "untyped_mhc_ms_observation",
-                ):
-                    g_bulk.append(r_i)
-                else:
-                    g_msdet.append(r_i)
+            if ep in (
+                "digest_observation",
+                "proteasome_observation",
+                "tap_transport",
+                "tap_ic50",
+            ) or ep.startswith("digest_quantity:"):
+                g_q1.append(r_i)
                 continue
-            if ep in ("elution_observation", "untyped_mhc_ms_observation"):
+            if ep in ("elution_processing_observation", "untyped_mhc_ms_observation"):
+                if bc_q0 >= 0:
+                    raise ValueError(f"{ep} is allele-less and forbids MHC grooves")
+                g_bulk.append(r_i)
+                continue
+            if ep == "bulk_observation" or ep.startswith("bulk_quantity:"):
+                g_bulk.append(r_i)
+                continue
+            if ep == "ms_response":
+                g_msdet.append(r_i)
+                continue
+            # Explicit MHC-requiring endpoint dispatch (fail clearly if MHC grooves are absent)
+            if ep == "elution_observation":
+                if bc_q0 < 0:
+                    raise ValueError(f"{ep} requires resolved MHC grooves")
                 g_obs.append(r_i)
             elif ep.startswith("elution_quantity:"):
+                if bc_q0 < 0:
+                    raise ValueError(f"{ep} requires resolved MHC grooves")
                 g_elut_qty.append((r_i, ms_p))
             elif ep.startswith("cellular_quantity:"):
+                if bc_q0 < 0:
+                    raise ValueError(f"{ep} requires resolved MHC grooves")
                 g_pres.append(r_i)
-            elif ep == "ms_response":
-                g_msdet.append(r_i)
             elif ep in _bind_stab_eps:
+                if bc_q0 < 0:
+                    raise ValueError(f"{ep} requires resolved MHC grooves")
                 g_bind_stab.append(r_i)
             elif ep.startswith("pmhc_quantity:nk_"):
+                if bc_q0 < 0:
+                    raise ValueError(f"{ep} requires resolved MHC grooves")
                 g_nk.append((r_i, ep.split("pmhc_quantity:nk_", 1)[1]))
             elif ep.startswith("pmhc_quantity:"):
+                if bc_q0 < 0:
+                    raise ValueError(f"{ep} requires resolved MHC grooves")
                 g_pmhc_q.append(r_i)
             elif ep in ("tcell_response", "tcr_binding", "tcr_response"):
+                if bc_q0 < 0:
+                    raise ValueError(f"{ep} requires resolved MHC grooves")
                 fam = (
                     row.tcell_track.family
                     if row.tcell_track is not None
@@ -7420,7 +7425,7 @@ class PrestoV8(nn.Module):
                 else:
                     g_tc_endog.append((r_i, fam))
             else:
-                g_obs.append(r_i)
+                raise ValueError(f"unsupported endpoint for PrestoV8.forward_batch: {ep!r}")
 
         # Group 1: zero-cost direct gathers
         if g_obs:
@@ -7496,56 +7501,40 @@ class PrestoV8(nn.Module):
         if g_ms_qty_ro:
             r_ids = [x[0] for x in g_ms_qty_ro]
             ii = torch.tensor(r_ids, dtype=torch.long, device=dev)
-            e_c = torch.stack(
-                [
-                    self.output_types.embed_canonical(ep_c, device=dev, dtype=dt)
-                    for _, ep_c in g_ms_qty_ro
-                ],
-                dim=0,
-            )
-            b_c = torch.stack(
-                [
-                    self.output_types.prior_bias(ep_c, device=dev, dtype=dt)
-                    for _, ep_c in g_ms_qty_ro
-                ],
-                dim=0,
-            )
-            mod_c = e_ms_mod.index_select(0, ii) + e_ms_charge.index_select(0, ii)
-            mq_mu, mq_lv = self.readout(
-                z_ms.index_select(0, ii), e_c, mod_c, mod_bound=1.5, prior_bias=b_c
+            mq_mu, mq_lv = self._readout_ms_head(
+                z_ms.index_select(0, ii),
+                [ep_c for _, ep_c in g_ms_qty_ro],
+                e_ms_mod.index_select(0, ii),
+                e_ms_charge.index_select(0, ii),
             )
             idx_chunks.append(r_ids)
             mu_chunks.append(mq_mu)
             lv_chunks.append(mq_lv)
 
-        # Group 3: batched elution_quantity:*
+        # Group 3: batched elution_quantity:* (shared MS readout + intensity composition contract)
         if g_elut_qty:
             r_ids = [x[0] for x in g_elut_qty]
             ii = torch.tensor(r_ids, dtype=torch.long, device=dev)
-            e_q = torch.stack(
-                [
-                    self.output_types.embed_canonical(
-                        f"elution_quantity_{mp}" if mp != "unknown" else "elution_quantity",
-                        device=dev,
-                        dtype=dt,
-                    )
-                    for _, mp in g_elut_qty
-                ],
-                dim=0,
+            ep_names = [
+                f"elution_quantity_{mp}" if mp != "unknown" else "elution_quantity"
+                for _, mp in g_elut_qty
+            ]
+            ms_int_mu, ms_int_lv = self._readout_ms_head(
+                z_ms.index_select(0, ii),
+                ep_names,
+                e_ms_mod.index_select(0, ii),
+                e_ms_charge.index_select(0, ii),
             )
-            ms_int_mu, ms_int_lv = self.readout(
-                z_ms.index_select(0, ii), e_q, e_ms_mod.index_select(0, ii), mod_bound=1.5
-            )
-            alpha_t = torch.stack(
-                [
-                    F.softplus(self.ms_int_pres_slope_raw[mp]).to(device=dev, dtype=dt)
-                    for _, mp in g_elut_qty
-                ],
-                dim=0,
+            el_mu, el_lv = self._combine_elution_intensity(
+                row_pres_mu.index_select(0, ii),
+                row_pres_logvar.index_select(0, ii),
+                ms_int_mu,
+                ms_int_lv,
+                [mp for _, mp in g_elut_qty],
             )
             idx_chunks.append(r_ids)
-            mu_chunks.append(alpha_t * row_pres_mu.index_select(0, ii) + ms_int_mu)
-            lv_chunks.append(0.5 * (row_pres_logvar.index_select(0, ii) + ms_int_lv))
+            mu_chunks.append(el_mu)
+            lv_chunks.append(el_lv)
 
         # Group 4: batched binding & stability readouts
         if g_bind_stab:
@@ -8592,18 +8581,78 @@ class PrestoV8(nn.Module):
         inv_p[torch.tensor(flat_i, dtype=torch.long, device=dev)] = torch.arange(k_n, device=dev)
         return all_m.index_select(0, inv_p), all_l.index_select(0, inv_p)
 
+    def _readout_ms_head(
+        self,
+        z_ms: torch.Tensor,
+        output_types: str | Sequence[str],
+        e_ms_mod: torch.Tensor,
+        e_ms_charge: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Shared MS readout contract for ``forward_batch``, ``predict_panel``, and helpers.
+
+        Always combines ``e_ms_mod + e_ms_charge`` (zero when charge is absent) and supplies
+        the canonical ``prior_bias`` for every MS output head so batch and panel predictions
+        cannot drift.
+        """
+        n = z_ms.size(0)
+        dev, dt = z_ms.device, z_ms.dtype
+        if isinstance(output_types, str):
+            e_base = (
+                self.output_types.embed_canonical(output_types, device=dev, dtype=dt)
+                .unsqueeze(0)
+                .expand(n, -1)
+            )
+            b_prior = self.output_types.prior_bias(output_types, device=dev, dtype=dt)
+        else:
+            e_base = torch.stack(
+                [
+                    self.output_types.embed_canonical(ep, device=dev, dtype=dt)
+                    for ep in output_types
+                ],
+                dim=0,
+            )
+            b_prior = torch.stack(
+                [self.output_types.prior_bias(ep, device=dev, dtype=dt) for ep in output_types],
+                dim=0,
+            )
+        e_mod = e_ms_mod if e_ms_charge is None else (e_ms_mod + e_ms_charge)
+        return self.readout(z_ms, e_base, e_mod, mod_bound=1.5, prior_bias=b_prior)
+
+    def _combine_elution_intensity(
+        self,
+        pres_mu: torch.Tensor,
+        pres_lv: torch.Tensor,
+        ms_int_mu: torch.Tensor,
+        ms_int_lv: torch.Tensor,
+        paradigm: str | Sequence[str],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Shared elution-intensity composition ``(alpha * pres + ms_int, 0.5 * (lv_p + lv_m))``."""
+        dev, dt = pres_mu.device, pres_mu.dtype
+        if isinstance(paradigm, str):
+            alpha = F.softplus(self.ms_int_pres_slope_raw[paradigm]).to(device=dev, dtype=dt)
+        else:
+            alpha = torch.stack(
+                [
+                    F.softplus(self.ms_int_pres_slope_raw[mp]).to(device=dev, dtype=dt)
+                    for mp in paradigm
+                ],
+                dim=0,
+            )
+        return alpha * pres_mu + ms_int_mu, 0.5 * (pres_lv + ms_int_lv)
+
     def predict_ms_intensity_component(
         self,
         peptides: Sequence[str],
         *,
         paradigm: str = "unknown",
         ms_assay: Mapping[str, str] | None = None,
+        precursor_charges: Sequence[int | None] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Predict strictly MHC-free MS intensity bias ``(mu, log_var)`` for a given paradigm.
 
         Uses distinct canonical readout heads ``elution_quantity_{dda,dia,targeted}`` (or
         marginalized ``elution_quantity``) parameterized by the 10 orthogonal low-rank
-        ``MS_ASSAY_VOCAB`` axes.
+        ``MS_ASSAY_VOCAB`` axes and optional precursor charges via ``_readout_ms_head``.
         """
         dev = next(self.parameters()).device
         dt = next(self.parameters()).dtype
@@ -8614,15 +8663,39 @@ class PrestoV8(nn.Module):
         z_ms = self._encode_ms_peptides(peptides)
         p_key = paradigm if paradigm in ("dda", "dia", "targeted") else "unknown"
         ep_q = f"elution_quantity_{p_key}" if p_key != "unknown" else "elution_quantity"
-        e_base = (
-            self.output_types.embed_canonical(ep_q, device=dev, dtype=dt).unsqueeze(0).expand(n, -1)
-        )
         e_mod = (
             self.output_types.embed_ms_assay(ms_assay, device=dev, dtype=dt)
             .unsqueeze(0)
             .expand(n, -1)
         )
-        return self.readout(z_ms, e_base, e_mod, mod_bound=1.5)
+        e_charge = (
+            self.output_types.embed_precursor_charges_batch(precursor_charges, device=dev, dtype=dt)
+            if precursor_charges is not None
+            else None
+        )
+        return self._readout_ms_head(z_ms, ep_q, e_mod, e_charge)
+
+    def _predict_panel_with_batch(
+        self,
+        rows: Sequence[Observation],
+        *,
+        receptors: Sequence[str | ReceptorInput] = STANDARD_RECEPTOR_BUNDLE,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Run deterministic eval-mode panel prediction and also return the underlying batch dict.
+
+        Snapshots every submodule's ``.training`` flag on entry, switches to eval mode for
+        deterministic inference, and restores exact per-submodule flags in ``finally:`` so
+        mixed-mode models and exception paths never mutate submodule training states.
+        """
+        if not rows:
+            return [], {"n": 0}
+        prev_modes = [(mod, mod.training) for mod in self.modules()]
+        self.eval()
+        try:
+            return self._predict_panel_eval_body(rows, receptors=receptors)
+        finally:
+            for mod, was_tr in prev_modes:
+                mod.training = was_tr
 
     def predict_panel(
         self,
@@ -8631,6 +8704,9 @@ class PrestoV8(nn.Module):
         receptors: Sequence[str | ReceptorInput] = STANDARD_RECEPTOR_BUNDLE,
     ) -> list[dict[str, Any]]:
         """Generate the complete simultaneous biological + assay output panel for every input row.
+
+        Runs deterministically in evaluation mode while preserving exact per-submodule
+        ``.training`` flags on exit (including on exceptions).
 
         Every row receives all causal outputs in one pass:
           - ``binding``: canonical Kd, IC50, Kd, EC50, qualitative binding
@@ -8642,9 +8718,15 @@ class PrestoV8(nn.Module):
             coreceptor (all 4 T-cell assay families), and paired pMHC:TCR binding & response
           - ``groove_geometry``: learned continuous groove parameters & core span (when present)
         """
-        if not rows:
-            return []
-        was_training = self.training
+        panels, _ = self._predict_panel_with_batch(rows, receptors=receptors)
+        return panels
+
+    def _predict_panel_eval_body(
+        self,
+        rows: Sequence[Observation],
+        *,
+        receptors: Sequence[str | ReceptorInput] = STANDARD_RECEPTOR_BUNDLE,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         b = self.forward_batch(rows, receptors=receptors, compute_receptors=True)
         dev = next(self.parameters()).device
         dt = next(self.parameters()).dtype
@@ -8736,18 +8818,9 @@ class PrestoV8(nn.Module):
         z_ms_all: torch.Tensor = b["z_ms"]
         e_ms_mod_all: torch.Tensor = b["e_ms_mod"]
         e_ms_charge_all: torch.Tensor = b["e_ms_charge"]
-        n_rows = len(rows)
 
         def _ms_head_batch(ep_name: str) -> tuple[torch.Tensor, torch.Tensor]:
-            eb = (
-                self.output_types.embed_canonical(ep_name, device=dev, dtype=dt)
-                .unsqueeze(0)
-                .expand(n_rows, -1)
-            )
-            bb = self.output_types.prior_bias(ep_name, device=dev, dtype=dt)
-            return self.readout(
-                z_ms_all, eb, e_ms_mod_all + e_ms_charge_all, mod_bound=1.5, prior_bias=bb
-            )
+            return self._readout_ms_head(z_ms_all, ep_name, e_ms_mod_all, e_ms_charge_all)
 
         ms_det_dda = _ms_head_batch("ms_detectability_dda")
         ms_det_dia = _ms_head_batch("ms_detectability_dia")
@@ -8768,9 +8841,6 @@ class PrestoV8(nn.Module):
             ms_im = self.im_phys_head(z_ms_all, phi_im_all, e_ms_mod_all)
         else:
             ms_im = _ms_head_batch("ms_ion_mobility")
-        alpha_dda = F.softplus(self.ms_int_pres_slope_raw["dda"]).to(device=dev, dtype=dt)
-        alpha_dia = F.softplus(self.ms_int_pres_slope_raw["dia"]).to(device=dev, dtype=dt)
-        alpha_targ = F.softplus(self.ms_int_pres_slope_raw["targeted"]).to(device=dev, dtype=dt)
         reg_cpu = _extract_reg_info_cpu(q0)
 
         panels: list[dict[str, Any]] = []
@@ -8913,17 +8983,14 @@ class PrestoV8(nn.Module):
                 "apc_ms_observation": (b["row_obs_mu"][i], b["row_obs_log_var"][i]),
                 "ms_elution": (b["row_obs_mu"][i], b["row_obs_log_var"][i]),
                 "cellular_quantity": (p_mu_i, p_lv_i),
-                "elution_intensity_dda": (
-                    alpha_dda * p_mu_i + ms_int_dda[0][i],
-                    0.5 * (p_lv_i + ms_int_dda[1][i]),
+                "elution_intensity_dda": self._combine_elution_intensity(
+                    p_mu_i, p_lv_i, ms_int_dda[0][i], ms_int_dda[1][i], "dda"
                 ),
-                "elution_intensity_dia": (
-                    alpha_dia * p_mu_i + ms_int_dia[0][i],
-                    0.5 * (p_lv_i + ms_int_dia[1][i]),
+                "elution_intensity_dia": self._combine_elution_intensity(
+                    p_mu_i, p_lv_i, ms_int_dia[0][i], ms_int_dia[1][i], "dia"
                 ),
-                "elution_intensity_targeted": (
-                    alpha_targ * p_mu_i + ms_int_targ[0][i],
-                    0.5 * (p_lv_i + ms_int_targ[1][i]),
+                "elution_intensity_targeted": self._combine_elution_intensity(
+                    p_mu_i, p_lv_i, ms_int_targ[0][i], ms_int_targ[1][i], "targeted"
                 ),
             }
 
@@ -9095,9 +9162,7 @@ class PrestoV8(nn.Module):
                     "bulge_excess": gm["bulge_excess"][pi_q0],
                 }
             panels.append(panel)
-        if was_training:
-            self.train()
-        return panels
+        return panels, b
 
     def forward(
         self,
@@ -9352,13 +9417,6 @@ def _compute_groove_slot_entropy_split(
     h_c2 = _norm_ent(counts_c2) if n_c2 >= 2 else h_all
     h_comb = (0.5 * (h_c1 + h_c2)).astype(np.float32) if (n_c1 >= 2 and n_c2 >= 2) else h_all
     return h_comb, h_c1, h_c2
-
-
-def _compute_groove_slot_entropy(
-    mhc_catalog: Sequence[Any], n_grid_per_chain: int = 32
-) -> np.ndarray:
-    """Compute class-balanced normalized Shannon entropy ``H(k) in [0, 1]`` over groove slots."""
-    return _compute_groove_slot_entropy_split(mhc_catalog, n_grid_per_chain=n_grid_per_chain)[0]
 
 
 def _compute_imgt_slot_entropy_split(

@@ -106,22 +106,34 @@ class HitlistMSProtocolNormalizer:
 
 
 class PeptideFlankHydrator:
-    """Compact peptide -> canonical flank lookup built from flank-bearing Arrow tables.
+    """Source-scoped, order-invariant peptide -> canonical flank lookup (#248, #249).
 
     Eliminates the ``0.0%`` flank gap on Hitlist ``2.211.0`` ``quantitative_ms_abundance``,
-    ``contrasts.parquet``, and ``tcell_and_tcr`` using C++ dictionary-encoded unique-peptide
-    joins (zero extra disk reads, auto-skips tables that already carry flanks).
+    ``contrasts.parquet``, and ``tcell_and_tcr`` while enforcing two strict invariants:
+      - **Source-protein scoping & order invariance (#249):** Donor contexts are keyed by
+        ``(peptide, source_protein)``. Targets with a known ``source_protein`` match ONLY that
+        same source protein; targets without ``source_protein`` hydrate ONLY when all donors
+        for that peptide agree on a single unambiguous flank context (preserving missingness
+        when multiple proteins/contexts conflict, independent of donor row order).
+      - **Non-destructive hydration (#248):** Existing non-empty flanks and non-null terminal
+        flags are never overwritten, lookup misses leave every column untouched, and nullable
+        ``n_terminus``/``c_terminus`` flags are never coerced from ``None`` to ``False``.
     """
 
     def __init__(self) -> None:
-        # peptide_upper -> (source_n, source_c, n_terminus, c_terminus)
-        self._flanks: dict[str, tuple[str, str, bool, bool]] = {}
+        # (peptide_upper, source_protein_norm) -> set of (sn, sc, nt_or_none, ct_or_none)
+        self._by_pep_prot: dict[
+            tuple[str, str], set[tuple[str, str, bool | None, bool | None]]
+        ] = {}
+        # peptide_upper -> set of all distinct (sn, sc, nt_or_none, ct_or_none) across donors
+        self._by_pep_all: dict[str, set[tuple[str, str, bool | None, bool | None]]] = {}
+        self.last_ambiguous_count: int = 0
 
     def __len__(self) -> int:
-        return len(self._flanks)
+        return len(self._by_pep_all)
 
     def register_arrow_table(self, table: Any) -> int:
-        """Harvest non-empty canonical flanks from ``table`` via C++ unique-peptide filtering."""
+        """Harvest all distinct canonical flank contexts from ``table`` (order-invariant)."""
         if table is None or int(table.num_rows) == 0:
             return 0
         names = set(table.schema.names)
@@ -160,56 +172,100 @@ class PeptideFlankHydrator:
             sub_cols.append("n_terminus")
         if "c_terminus" in names:
             sub_cols.append("c_terminus")
+        has_prot = "source_protein" in names
+        if has_prot:
+            sub_cols.append("source_protein")
         sub = table.select(sub_cols).filter(has_any).combine_chunks()
-        peps_d = pc.dictionary_encode(
+
+        # Deduplicate exact (peptide, source_protein, sn, sc, nt, ct) rows in C++ before Python
+        # so multi-million-row tables collapse to unique contexts with ZERO order dependence!
+        p_norm = pc.utf8_upper(
+            pc.utf8_trim_whitespace(pc.fill_null(sub["peptide"].cast(pa.string()), ""))
+        )
+        sn_s = (
             pc.utf8_upper(
-                pc.utf8_trim_whitespace(pc.fill_null(sub["peptide"].cast(pa.string()), ""))
+                pc.utf8_trim_whitespace(pc.fill_null(sub["source_n"].cast(pa.string()), ""))
             )
-        ).combine_chunks()
-        uniq_peps = peps_d.dictionary.to_pylist()
-        idx_arr = peps_d.indices.to_numpy(zero_copy_only=False)
-        # Keep first occurrence index per unique peptide in O(N) NumPy
-        import numpy as np
-
-        n_u = len(uniq_peps)
-        first_pos = np.full(n_u, -1, dtype=np.int32)
-        # Reverse order so earliest index overwrites later ones (deterministic!)
-        rev_idx = idx_arr[::-1]
-        rev_pos = np.arange(len(idx_arr) - 1, -1, -1, dtype=np.int32)
-        first_pos[rev_idx] = rev_pos
-        take_idx = first_pos[first_pos >= 0]
-        dedup = sub.take(pa.array(take_idx, type=pa.int32()))
-
-        p_list = dedup["peptide"].cast(pa.string()).to_pylist()
-        sn_list = dedup["source_n"].cast(pa.string()).to_pylist() if has_sn else [""] * len(p_list)
-        sc_list = dedup["source_c"].cast(pa.string()).to_pylist() if has_sc else [""] * len(p_list)
-        nt_list = (
-            dedup["n_terminus"].to_pylist()
-            if "n_terminus" in dedup.schema.names
-            else [False] * len(p_list)
+            if has_sn
+            else pa.array([""] * int(sub.num_rows), type=pa.string())
         )
-        ct_list = (
-            dedup["c_terminus"].to_pylist()
-            if "c_terminus" in dedup.schema.names
-            else [False] * len(p_list)
+        sc_s = (
+            pc.utf8_upper(
+                pc.utf8_trim_whitespace(pc.fill_null(sub["source_c"].cast(pa.string()), ""))
+            )
+            if has_sc
+            else pa.array([""] * int(sub.num_rows), type=pa.string())
         )
+        prot_s = (
+            pc.utf8_trim_whitespace(pc.fill_null(sub["source_protein"].cast(pa.string()), ""))
+            if has_prot
+            else pa.array([""] * int(sub.num_rows), type=pa.string())
+        )
+        nt_s = (
+            pc.if_else(
+                pc.is_null(sub["n_terminus"]),
+                "N",
+                pc.if_else(sub["n_terminus"].cast(pa.bool_()), "T", "F"),
+            )
+            if "n_terminus" in sub.schema.names
+            else pa.array(["N"] * int(sub.num_rows), type=pa.string())
+        )
+        ct_s = (
+            pc.if_else(
+                pc.is_null(sub["c_terminus"]),
+                "N",
+                pc.if_else(sub["c_terminus"].cast(pa.bool_()), "T", "F"),
+            )
+            if "c_terminus" in sub.schema.names
+            else pa.array(["N"] * int(sub.num_rows), type=pa.string())
+        )
+        sig = pc.binary_join_element_wise(p_norm, prot_s, sn_s, sc_s, nt_s, ct_s, pa.scalar("\x1f"))
+        uniq_sigs = pc.unique(sig).to_pylist()
         added = 0
-        for p_raw, sn_raw, sc_raw, nt_raw, ct_raw in zip(
-            p_list, sn_list, sc_list, nt_list, ct_list, strict=True
-        ):
-            p_u = str(p_raw or "").strip().upper()
-            if not p_u or p_u in self._flanks:
+        for raw_sig in uniq_sigs:
+            if not raw_sig:
+                continue
+            parts = str(raw_sig).split("\x1f")
+            if len(parts) != 6:
+                continue
+            p_u, prot_v, sn_raw, sc_raw, nt_code, ct_code = parts
+            if not p_u:
                 continue
             sn = _clean_flank(sn_raw)
             sc = _clean_flank(sc_raw)
-            if sn or sc:
-                self._flanks[p_u] = (sn, sc, bool(nt_raw), bool(ct_raw))
+            if not sn and not sc:
+                continue
+            nt_val: bool | None = True if nt_code == "T" else (False if nt_code == "F" else None)
+            ct_val: bool | None = True if ct_code == "T" else (False if ct_code == "F" else None)
+            ctx_t = (sn, sc, nt_val, ct_val)
+            all_set = self._by_pep_all.setdefault(p_u, set())
+            if ctx_t not in all_set:
+                all_set.add(ctx_t)
                 added += 1
+            if prot_v:
+                self._by_pep_prot.setdefault((p_u, prot_v), set()).add(ctx_t)
         return added
 
-    def lookup(self, peptide: str) -> tuple[str, str, bool, bool] | None:
-        """Return ``(source_n, source_c, n_terminus, c_terminus)`` or ``None``."""
-        return self._flanks.get(str(peptide or "").strip().upper())
+    def lookup(
+        self,
+        peptide: str,
+        *,
+        source_protein: str | None = None,
+    ) -> tuple[str, str, bool | None, bool | None] | None:
+        """Return unambiguous ``(source_n, source_c, n_terminus, c_terminus)`` or ``None``."""
+        p_u = str(peptide or "").strip().upper()
+        if not p_u:
+            return None
+        prot_s = str(source_protein or "").strip()
+        if prot_s:
+            cands = self._by_pep_prot.get((p_u, prot_s))
+            if cands and len(cands) == 1:
+                return next(iter(cands))
+            return None
+        cands_all = self._by_pep_all.get(p_u)
+        if cands_all and len(cands_all) == 1:
+            return next(iter(cands_all))
+        return None
 
     def hydrate_arrow_table(
         self,
@@ -217,12 +273,15 @@ class PeptideFlankHydrator:
         *,
         skip_if_fill_rate_ge: float = 0.50,
     ) -> tuple[Any, int]:
-        """Hydrate missing ``source_n``/``source_c`` columns on ``table`` via unique-peptide join.
+        """Hydrate missing ``source_n``/``source_c`` (and null terminal flags) non-destructively.
 
-        Zero-cost no-op if ``table`` already has ``>= skip_if_fill_rate_ge`` flank coverage.
-        Returns ``(hydrated_table, n_hydrated_rows)``.
+        - Scoped by ``source_protein`` when present (#249); ambiguous contexts stay missing.
+        - Preserves existing flanks & terminal flags; lookup misses leave all fields untouched
+          (#248).
+        - Returns ``(hydrated_table, n_actually_updated_rows)``.
         """
-        if table is None or int(table.num_rows) == 0 or not self._flanks:
+        self.last_ambiguous_count = 0
+        if table is None or int(table.num_rows) == 0 or not self._by_pep_all:
             return table, 0
         names = set(table.schema.names)
         if "peptide" not in names:
@@ -252,56 +311,126 @@ class PeptideFlankHydrator:
         pep_norm = pc.utf8_upper(
             pc.utf8_trim_whitespace(pc.fill_null(table["peptide"].cast(pa.string()), ""))
         )
-        dict_arr = pc.dictionary_encode(pep_norm).combine_chunks()
-        uniq_peps = dict_arr.dictionary.to_pylist()
+        has_prot = "source_protein" in names
+        if has_prot:
+            prot_norm = pc.utf8_trim_whitespace(
+                pc.fill_null(table["source_protein"].cast(pa.string()), "")
+            )
+            key_arr = pc.binary_join_element_wise(pep_norm, prot_norm, pa.scalar("\x1f"))
+        else:
+            key_arr = pep_norm
+        dict_arr = pc.dictionary_encode(key_arr)
+        if hasattr(dict_arr, "combine_chunks"):
+            dict_arr = dict_arr.combine_chunks()
+        uniq_keys = dict_arr.dictionary.to_pylist()
         u_sn: list[str] = []
         u_sc: list[str] = []
-        u_nt: list[bool] = []
-        u_ct: list[bool] = []
+        u_nt: list[bool | None] = []
+        u_ct: list[bool | None] = []
         u_hit: list[bool] = []
-        flanks_map = self._flanks
-        for p in uniq_peps:
-            got = flanks_map.get(str(p or ""))
+        u_ambig: list[bool] = []
+        for raw_k in uniq_keys:
+            ks = str(raw_k or "")
+            if has_prot and "\x1f" in ks:
+                p_u, prot_v = ks.split("\x1f", 1)
+            else:
+                p_u, prot_v = ks, ""
+            got = self.lookup(p_u, source_protein=prot_v)
             if got is None:
                 u_sn.append("")
                 u_sc.append("")
-                u_nt.append(False)
-                u_ct.append(False)
+                u_nt.append(None)
+                u_ct.append(None)
                 u_hit.append(False)
+                is_amb = (
+                    len(self._by_pep_prot.get((p_u, prot_v), ())) > 1
+                    if prot_v
+                    else len(self._by_pep_all.get(p_u, ())) > 1
+                )
+                u_ambig.append(is_amb)
             else:
                 u_sn.append(got[0])
                 u_sc.append(got[1])
                 u_nt.append(got[2])
                 u_ct.append(got[3])
                 u_hit.append(True)
+                u_ambig.append(False)
 
+        row_ambig = pc.take(pa.array(u_ambig, type=pa.bool_()), dict_arr.indices)
+        self.last_ambiguous_count = int(pc.sum(row_ambig).as_py() or 0)
         row_hit = pc.take(pa.array(u_hit, type=pa.bool_()), dict_arr.indices)
-        n_hit = int(pc.sum(row_hit).as_py() or 0)
-        if n_hit == 0:
+        if int(pc.sum(row_hit).as_py() or 0) == 0:
             return table, 0
 
-        new_sn = pc.take(pa.array(u_sn, type=pa.string()), dict_arr.indices)
-        new_sc = pc.take(pa.array(u_sc, type=pa.string()), dict_arr.indices)
-        new_nt = pc.take(pa.array(u_nt, type=pa.bool_()), dict_arr.indices)
-        new_ct = pc.take(pa.array(u_ct, type=pa.bool_()), dict_arr.indices)
+        cand_sn = pc.take(pa.array(u_sn, type=pa.string()), dict_arr.indices)
+        cand_sc = pc.take(pa.array(u_sc, type=pa.string()), dict_arr.indices)
+        cand_nt = pc.take(pa.array(u_nt, type=pa.bool_()), dict_arr.indices)
+        cand_ct = pc.take(pa.array(u_ct, type=pa.bool_()), dict_arr.indices)
 
+        # Fill ONLY missing values on matched rows; preserve ALL existing values & misses untouched!
         if sn_existing is not None:
-            new_sn = pc.if_else(pc.greater(pc.utf8_length(sn_existing), 0), sn_existing, new_sn)
+            fill_sn = pc.and_(
+                row_hit,
+                pc.and_(
+                    pc.equal(pc.utf8_length(sn_existing), 0), pc.greater(pc.utf8_length(cand_sn), 0)
+                ),
+            )
+            new_sn = pc.if_else(fill_sn, cand_sn, table["source_n"].cast(pa.string()))
+        else:
+            fill_sn = pc.and_(row_hit, pc.greater(pc.utf8_length(cand_sn), 0))
+            new_sn = cand_sn
+
         if sc_existing is not None:
-            new_sc = pc.if_else(pc.greater(pc.utf8_length(sc_existing), 0), sc_existing, new_sc)
+            fill_sc = pc.and_(
+                row_hit,
+                pc.and_(
+                    pc.equal(pc.utf8_length(sc_existing), 0), pc.greater(pc.utf8_length(cand_sc), 0)
+                ),
+            )
+            new_sc = pc.if_else(fill_sc, cand_sc, table["source_c"].cast(pa.string()))
+        else:
+            fill_sc = pc.and_(row_hit, pc.greater(pc.utf8_length(cand_sc), 0))
+            new_sc = cand_sc
+
+        has_nt = "n_terminus" in names
+        if has_nt:
+            nt_orig = table["n_terminus"].cast(pa.bool_())
+            fill_nt = pc.and_(row_hit, pc.and_(pc.is_null(nt_orig), pc.is_valid(cand_nt)))
+            new_nt = pc.if_else(fill_nt, cand_nt, nt_orig)
+        else:
+            fill_nt = pc.and_(row_hit, pc.is_valid(cand_nt))
+            new_nt = cand_nt
+
+        has_ct = "c_terminus" in names
+        if has_ct:
+            ct_orig = table["c_terminus"].cast(pa.bool_())
+            fill_ct = pc.and_(row_hit, pc.and_(pc.is_null(ct_orig), pc.is_valid(cand_ct)))
+            new_ct = pc.if_else(fill_ct, cand_ct, ct_orig)
+        else:
+            fill_ct = pc.and_(row_hit, pc.is_valid(cand_ct))
+            new_ct = cand_ct
+
+        any_updated = pc.or_(pc.or_(fill_sn, fill_sc), pc.or_(fill_nt, fill_ct))
+        n_updated = int(pc.sum(pc.fill_null(any_updated, False)).as_py() or 0)
+        if n_updated == 0:
+            return table, 0
 
         out = table
-        for col_name, col_arr in (
+        col_updates: list[tuple[str, Any]] = [
             ("source_n", new_sn),
             ("source_c", new_sc),
-            ("n_terminus", new_nt),
-            ("c_terminus", new_ct),
-        ):
+        ]
+        # Only append new nullable terminal columns if they already existed or donor supplied values
+        if has_nt or int(pc.sum(pc.fill_null(fill_nt, False)).as_py() or 0) > 0:
+            col_updates.append(("n_terminus", new_nt))
+        if has_ct or int(pc.sum(pc.fill_null(fill_ct, False)).as_py() or 0) > 0:
+            col_updates.append(("c_terminus", new_ct))
+        for col_name, col_arr in col_updates:
             if col_name in out.schema.names:
                 out = out.set_column(out.schema.get_field_index(col_name), col_name, col_arr)
             else:
                 out = out.append_column(col_name, col_arr)
-        return out, n_hit
+        return out, n_updated
 
 
 @dataclass(frozen=True)
@@ -414,42 +543,105 @@ class ContrastCurationPolicy:
         )
 
 
+def _single_tcell_pool_completeness(
+    pool: Any,
+    *,
+    min_flank_fraction: float = 0.05,
+    min_delivery_fraction: float = 0.01,
+) -> tuple[bool, str]:
+    """Check usable delivery & flank coverage on a SINGLE active T-cell pool (#272)."""
+    if pool is None or len(pool) == 0:
+        return True, "empty_pool"
+    store = getattr(pool, "_row_store", None)
+    tbl = getattr(store, "_table", None)
+    if tbl is None:
+        return False, "legacy_curated_pool"
+    n = int(tbl.num_rows)
+    if n == 0:
+        return True, "empty_pool"
+    import pyarrow as pa
+    import pyarrow.compute as _pc_mod
+
+    pc: Any = _pc_mod
+    names = set(tbl.schema.names)
+
+    # Check non-blank, non-null usable delivery values (never accept an all-blank column!)
+    deliv_frac = 0.0
+    for dcol in ("delivery", "delivery_mode"):
+        if dcol in names:
+            d_s = pc.utf8_trim_whitespace(pc.fill_null(tbl[dcol].cast(pa.string()), ""))
+            d_ok = pc.and_(
+                pc.greater(pc.utf8_length(d_s), 0),
+                pc.not_equal(pc.utf8_lower(d_s), "unknown"),
+            )
+            deliv_frac = max(deliv_frac, float(pc.sum(d_ok).as_py() or 0) / n)
+    if deliv_frac < float(min_delivery_fraction):
+        if "delivery" not in names and "delivery_mode" not in names:
+            return True, "missing_delivery_column"
+        return True, f"empty_delivery_values({100.0 * deliv_frac:.1f}%)"
+
+    # Check non-blank flanks (either source_n or source_c)
+    flank_frac = 0.0
+    if "source_n" in names or "source_c" in names:
+        sn = (
+            pc.utf8_trim_whitespace(pc.fill_null(tbl["source_n"].cast(pa.string()), ""))
+            if "source_n" in names
+            else pa.array([""] * n, type=pa.string())
+        )
+        sc = (
+            pc.utf8_trim_whitespace(pc.fill_null(tbl["source_c"].cast(pa.string()), ""))
+            if "source_c" in names
+            else pa.array([""] * n, type=pa.string())
+        )
+        has_f = pc.or_(pc.greater(pc.utf8_length(sn), 0), pc.greater(pc.utf8_length(sc), 0))
+        flank_frac = float(pc.sum(has_f).as_py() or 0) / n
+    if flank_frac < float(min_flank_fraction):
+        return True, f"low_flank_coverage({100.0 * flank_frac:.1f}%)"
+    return False, "complete"
+
+
+def audit_tcell_pool_completeness(
+    pools_by_name: dict[str, Any],
+    *,
+    min_flank_fraction: float = 0.05,
+    min_delivery_fraction: float = 0.01,
+) -> dict[str, tuple[bool, str]]:
+    """Evaluate delivery & flank completeness independently for each named T-cell pool (#272)."""
+    return {
+        str(name): _single_tcell_pool_completeness(
+            pool,
+            min_flank_fraction=min_flank_fraction,
+            min_delivery_fraction=min_delivery_fraction,
+        )
+        for name, pool in pools_by_name.items()
+    }
+
+
 def tcell_pool_needs_curated_supplement(
     pools: Iterable[Any],
     *,
     min_flank_fraction: float = 0.05,
+    min_delivery_fraction: float = 0.01,
 ) -> tuple[bool, str]:
-    """Return ``(True, reason)`` if Hitlist T-cell streams lack ``delivery`` or flanks (#1771).
+    """Return ``(True, reason)`` if ANY active T-cell pool lacks usable delivery or flanks (#272).
 
-    Auto-retires (returns ``(False, 'complete')``) once Hitlist ``2.212+`` populates both
-    ``delivery`` and ``source_n``/``source_c`` on ``tcell_and_tcr.parquet``.
+    Evaluates each active pool independently (never letting one pool's delivery column mask
+    another pool's missing delivery or low flank coverage).
     """
     active = [p for p in pools if p is not None and len(p) > 0]
     if not active:
         return True, "empty_hitlist_tcell_pools"
-    has_delivery_col = False
-    max_flank_frac = 0.0
-    for p in active:
-        store = getattr(p, "_row_store", None)
-        tbl = getattr(store, "_table", None)
-        if tbl is None:
-            # Legacy JSON-backed pool -> assume already curated
-            return False, "legacy_curated_pool"
-        names = set(tbl.schema.names)
-        if "delivery" in names or "delivery_mode" in names:
-            has_delivery_col = True
-        if "source_n" in names and int(tbl.num_rows) > 0:
-            import pyarrow as pa
-            import pyarrow.compute as _pc_mod
-
-            pc: Any = _pc_mod
-            sn = pc.fill_null(tbl["source_n"].cast(pa.string()), "")
-            frac = float(pc.sum(pc.greater(pc.utf8_length(sn), 0)).as_py() or 0) / int(tbl.num_rows)
-            max_flank_frac = max(max_flank_frac, frac)
-    if not has_delivery_col:
-        return True, "missing_delivery_column"
-    if max_flank_frac < float(min_flank_fraction):
-        return True, f"low_flank_coverage({100.0 * max_flank_frac:.1f}%)"
+    reasons: list[str] = []
+    for idx, p in enumerate(active):
+        needs, reason = _single_tcell_pool_completeness(
+            p,
+            min_flank_fraction=min_flank_fraction,
+            min_delivery_fraction=min_delivery_fraction,
+        )
+        if needs:
+            reasons.append(f"pool[{idx}]:{reason}")
+    if reasons:
+        return True, "; ".join(reasons)
     return False, "complete"
 
 
@@ -458,5 +650,6 @@ __all__ = [
     "CuratedContrast",
     "HitlistMSProtocolNormalizer",
     "PeptideFlankHydrator",
+    "audit_tcell_pool_completeness",
     "tcell_pool_needs_curated_supplement",
 ]

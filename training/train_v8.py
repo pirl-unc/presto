@@ -1587,6 +1587,51 @@ def _compute_v8_chunk(
     return total, metrics
 
 
+_RELATIVE_APC_CALIBRATION_MODES: frozenset[str] = frozenset(
+    {"lfq_relative", "dia_lfq_relative", "mapp_proteasome_relative"}
+)
+
+
+def _apc_contrast_weight(meta: Mapping[str, Any]) -> float:
+    """Return finite positive contrast weight or ``0.0`` when ignored/invalid."""
+    raw = meta.get("weight", 1.0)
+    if raw is None:
+        return 1.0
+    try:
+        w = float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+    return w if (math.isfinite(w) and w > 0.0) else 0.0
+
+
+def _apc_contrast_centering_scope(
+    row: Observation,
+    meta: Mapping[str, Any],
+) -> tuple[str, str, str, str] | None:
+    """Scope relative plex-centering by ``(dataset_id, study_id, calibration_mode, plex_id)``.
+
+    Prevents unrelated datasets, studies, or normalization regimes that reuse local plex
+    identifiers (e.g. ``"1"``) from being centered together.
+    """
+    cal = str(meta.get("calibration_mode") or "").strip()
+    if cal not in _RELATIVE_APC_CALIBRATION_MODES:
+        return None
+    prov = row.provenance or {}
+    ds_id = str(
+        meta.get("dataset_id")
+        or prov.get("dataset_id")
+        or meta.get("study_id")
+        or prov.get("study_id")
+        or row.source
+        or ""
+    ).strip()
+    study_id = str(meta.get("study_id") or prov.get("study_id") or "").strip()
+    local_plex = str(meta.get("plex_id") or ds_id or "").strip()
+    if not local_plex:
+        return None
+    return (ds_id, study_id, cal, local_plex)
+
+
 def _prepare_apc_contrast_pairs(
     contrast_rows: Sequence[Observation],
 ) -> tuple[list[Observation], list[Observation], list[dict[str, Any]]]:
@@ -1596,6 +1641,8 @@ def _prepare_apc_contrast_pairs(
     for row in contrast_rows:
         c = (row.provenance or {}).get(QUANT_CONTRAST_KEY)
         if not isinstance(c, dict):
+            continue
+        if _apc_contrast_weight(c) <= 0.0:
             continue
         tgt = c.get("target_log2_fc")
         if tgt is None or not math.isfinite(float(tgt)):
@@ -1614,9 +1661,23 @@ def _score_apc_contrast_from_batch(
     offset: int = 0,
     defer_metric_sync: bool = False,
 ) -> tuple[torch.Tensor | None, dict[str, Any]]:
+    """Score paired APC perturbation contrasts with dataset-scoped weighted plex-centering.
+
+    Zero-weight (``weight <= 0``) entries are excluded before group statistics, eligibility
+    counts, loss computation, and autograd so ignored rows have exact zero gradient and
+    cannot shift active group means. Fractional positive weights use weight-weighted group
+    means inside each ``(dataset_id, study_id, calibration_mode, plex_id)`` group with
+    ``>= 2`` active exact entries, giving exact equality to unweighted means for uniform
+    weights and continuous behavior as any weight approaches ``0+``.
+    """
     m = len(valid_pert)
     if m == 0:
         return None, {}
+    raw_weights = [_apc_contrast_weight(c) for c in metas]
+    active_pos = [i for i, w in enumerate(raw_weights) if w > 0.0]
+    if not active_pos:
+        return None, {}
+
     s0 = int(offset)
     s2 = s0 + 2 * m
     surf_mu = b["row_pres_mu"][s0:s2]
@@ -1625,47 +1686,57 @@ def _score_apc_contrast_from_batch(
     q1_lv = b["q1_log_var"][s0:s2]
     dev, dt = surf_mu.device, surf_mu.dtype
 
+    act_t = torch.tensor(active_pos, dtype=torch.long, device=dev)
+    act_ctrl_t = act_t + m
+    act_rows = [valid_pert[i] for i in active_pos]
+    act_metas = [metas[i] for i in active_pos]
+    act_weights = [raw_weights[i] for i in active_pos]
+
     use_q1 = torch.tensor(
         [
             (not r.mhc) or str(c.get("calibration_mode") or "") == "mapp_proteasome_relative"
-            for r, c in zip(valid_pert, metas, strict=True)
+            for r, c in zip(act_rows, act_metas, strict=True)
         ],
         device=dev,
         dtype=torch.bool,
     )
-    sc_p = torch.where(use_q1, q1_mu[:m], surf_mu[:m])
-    sc_c = torch.where(use_q1, q1_mu[m:], surf_mu[m:])
+    sc_p = torch.where(use_q1, q1_mu.index_select(0, act_t), surf_mu.index_select(0, act_t))
+    sc_c = torch.where(
+        use_q1, q1_mu.index_select(0, act_ctrl_t), surf_mu.index_select(0, act_ctrl_t)
+    )
     lv_pair = 0.5 * (
-        torch.where(use_q1, q1_lv[:m], surf_lv[:m]) + torch.where(use_q1, q1_lv[m:], surf_lv[m:])
+        torch.where(use_q1, q1_lv.index_select(0, act_t), surf_lv.index_select(0, act_t))
+        + torch.where(
+            use_q1, q1_lv.index_select(0, act_ctrl_t), surf_lv.index_select(0, act_ctrl_t)
+        )
     )
     pred_fc = (sc_p - sc_c) / math.log(2.0)
 
-    tgt_fc = torch.tensor([float(c["target_log2_fc"]) for c in metas], device=dev, dtype=dt)
-    weights = torch.tensor(
-        [max(0.0, float(c.get("weight", 1.0))) for c in metas], device=dev, dtype=dt
-    )
-    censor = [str(c.get("fc_censor_status") or "exact") for c in metas]
+    tgt_fc = torch.tensor([float(c["target_log2_fc"]) for c in act_metas], device=dev, dtype=dt)
+    weights = torch.tensor(act_weights, device=dev, dtype=dt)
+    censor = [str(c.get("fc_censor_status") or "exact") for c in act_metas]
 
-    # Plex-center ONLY TIC-normalized relative LFQ / MAPP (NEVER calibrated KOs like B2M!)
-    plex_exact: dict[str, list[int]] = {}
-    for i, c in enumerate(metas):
-        cal = str(c.get("calibration_mode") or "")
-        if censor[i] == "exact" and cal in (
-            "lfq_relative",
-            "dia_lfq_relative",
-            "mapp_proteasome_relative",
-        ):
-            pid = str(c.get("plex_id") or c.get("dataset_id") or "")
-            if pid:
-                plex_exact.setdefault(pid, []).append(i)
+    # Plex-center ONLY active exact TIC-normalized relative LFQ / MAPP within each
+    # (dataset_id, study_id, calibration_mode, plex_id) scope (NEVER calibrated KOs!).
+    plex_exact: dict[tuple[str, str, str, str], list[int]] = {}
+    for i, (row, c) in enumerate(zip(act_rows, act_metas, strict=True)):
+        if censor[i] != "exact":
+            continue
+        scope_key = _apc_contrast_centering_scope(row, c)
+        if scope_key is not None:
+            plex_exact.setdefault(scope_key, []).append(i)
 
     pred_adj = pred_fc.clone()
     tgt_adj = tgt_fc.clone()
     for idxs in plex_exact.values():
         if len(idxs) >= 2:
             ii = torch.tensor(idxs, dtype=torch.long, device=dev)
-            pred_adj[ii] = pred_fc[ii] - pred_fc[ii].mean()
-            tgt_adj[ii] = tgt_fc[ii] - tgt_fc[ii].mean()
+            w_grp = weights.index_select(0, ii)
+            w_norm = w_grp / w_grp.sum().clamp_min(1e-12)
+            pred_sub = pred_fc.index_select(0, ii)
+            tgt_sub = tgt_fc.index_select(0, ii)
+            pred_adj[ii] = pred_sub - (w_norm * pred_sub).sum()
+            tgt_adj[ii] = tgt_sub - (w_norm * tgt_sub).sum()
 
     q_codes = torch.tensor(
         [
@@ -1680,7 +1751,7 @@ def _score_apc_contrast_from_batch(
     return loss, _finalize_aux_metrics(
         {
             "loss_apc_contrast": loss.detach(),
-            "apc_contrast_pairs": float(m),
+            "apc_contrast_pairs": float(len(active_pos)),
         },
         defer_metric_sync=defer_metric_sync,
     )

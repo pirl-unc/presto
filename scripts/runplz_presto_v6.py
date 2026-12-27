@@ -1512,6 +1512,1091 @@ def compute_aux_batch_scale(batch_size: int, scale_aux_with_batch_size: bool) ->
     return max(1.0, float(batch_size) / 512.0)
 
 
+def _canonicalize_stability_value_unit(value: Any, unit: Any) -> tuple[Any, str]:
+    """Normalize stability scalar measurement value + unit for duplicate comparison (#273)."""
+    unit_norm = str(unit or "").strip().lower()
+    if value is None:
+        return None, unit_norm
+    try:
+        val_f = float(value)
+    except (TypeError, ValueError):
+        return str(value).strip(), unit_norm
+    if not math.isfinite(val_f):
+        return str(value), unit_norm
+    if unit_norm in ("h", "hr", "hrs", "hour", "hours"):
+        return round(val_f * 60.0, 9), "min"
+    if unit_norm in ("s", "sec", "secs", "second", "seconds"):
+        return round(val_f / 60.0, 9), "min"
+    if unit_norm in ("m", "min", "mins", "minute", "minutes"):
+        return round(val_f, 9), "min"
+    if unit_norm in ("c", "degc", "celsius", "°c"):
+        return round(val_f, 9), "c"
+    if unit_norm in ("k", "kelvin"):
+        return round(val_f - 273.15, 9), "c"
+    if unit_norm in ("1/min", "min^-1", "min-1"):
+        return round(val_f / 60.0, 9), "1/s"
+    if unit_norm in ("1/s", "s^-1", "s-1", "1/sec"):
+        return round(val_f, 9), "1/s"
+    return round(val_f, 9), unit_norm
+
+
+def _sortable_identity_token(obj: Any) -> str:
+    """Produce a type-safe, deterministic string sort key for arbitrary nested identity tuples."""
+    if obj is None:
+        return "N:"
+    if isinstance(obj, bool):
+        return f"B:{int(obj)}"
+    if isinstance(obj, (int, float)):
+        return f"F:{obj!r}"
+    if isinstance(obj, str):
+        return f"S:{obj}"
+    if isinstance(obj, (tuple, list)):
+        return "(" + ",".join(_sortable_identity_token(x) for x in obj) + ")"
+    return f"O:{obj!r}"
+
+
+def stability_record_identity_keys(obs: Any) -> tuple[tuple[Any, ...], tuple[Any, ...] | None]:
+    """Build complete record & candidate identity keys for stability supplement merging (#273).
+
+    Includes peptide, endpoint, ALL MHC candidates (both grooves, stalks, class, and chain
+    topology), source, study/reference provenance, measurement value/qualifier/unit, assay
+    method descriptor, and record identity (``observation_id`` plus optional upstream
+    ``assay_iri``).
+    """
+    peptide = str(getattr(obs, "peptide", "") or "").strip().upper()
+    endpoint = str(getattr(obs, "endpoint", "") or "").strip().lower()
+
+    mhc_raw = tuple(getattr(obs, "mhc", ()) or ())
+    cand_tuples: list[tuple[Any, ...]] = []
+    for m in mhc_raw:
+        m_cls = (
+            str(getattr(m, "class_override", None) or getattr(m, "mhc_class", None) or "")
+            .strip()
+            .upper()
+        )
+        g1 = str(getattr(m, "groove1", "") or "").strip().upper()
+        g2 = str(getattr(m, "groove2", "") or "").strip().upper()
+        s1 = str(getattr(m, "stalk1", None) or "").strip().upper()
+        s2 = str(getattr(m, "stalk2", None) or "").strip().upper()
+        same_chain = getattr(m, "grooves_on_same_chain", None)
+        cand_tuples.append((m_cls, g1, g2, s1, s2, same_chain))
+    candidates_key = tuple(sorted(cand_tuples, key=_sortable_identity_token))
+
+    source = str(getattr(obs, "source", "") or "").strip().lower()
+    prov_obj = getattr(obs, "provenance", None)
+    prov: Mapping[str, Any] = prov_obj if isinstance(prov_obj, Mapping) else {}
+    raw_obj = prov.get("raw_record")
+    raw: Mapping[str, Any] = raw_obj if isinstance(raw_obj, Mapping) else {}
+
+    study_id = ""
+    for k in ("study_id", "study", "pmid", "reference_id", "reference_iri"):
+        v = prov.get(k)
+        if v is None:
+            v = raw.get(k)
+        if v is not None and str(v).strip():
+            study_id = str(v).strip().lower()
+            break
+
+    source_dataset = ""
+    for k in ("source_dataset", "dataset_id"):
+        v = prov.get(k)
+        if v is None:
+            v = raw.get(k)
+        if v is not None and str(v).strip():
+            source_dataset = str(v).strip().lower()
+            break
+
+    assay_iri_val = prov.get("assay_iri")
+    if assay_iri_val is None:
+        assay_iri_val = raw.get("assay_iri")
+    assay_iri = str(assay_iri_val or "").strip().lower()
+
+    qualifier = str(getattr(obs, "qualifier", "=") or "=").strip()
+    canon_val, canon_unit = _canonicalize_stability_value_unit(
+        getattr(obs, "value", None), getattr(obs, "unit", None)
+    )
+
+    am = getattr(obs, "assay_method", None)
+    if am is not None:
+        assay_sig: tuple[Any, ...] | None = (
+            str(getattr(am, "preparation", "") or "").strip().lower(),
+            str(getattr(am, "mechanism", "") or "").strip().lower(),
+            str(getattr(am, "detector", "") or "").strip().lower(),
+        )
+    else:
+        assay_sig = None
+
+    obs_id = str(getattr(obs, "observation_id", "") or "").strip()
+    evidence_core = (
+        peptide,
+        endpoint,
+        candidates_key,
+        source,
+        study_id,
+        qualifier,
+        canon_val,
+        canon_unit,
+        assay_sig,
+    )
+    exact_key = ("record", evidence_core, source_dataset, obs_id)
+    assay_iri_key = ("assay_iri", evidence_core, assay_iri) if assay_iri else None
+    return exact_key, assay_iri_key
+
+
+def merge_stability_supplements(
+    native_rows: Sequence[Any],
+    *supplement_batches: Sequence[Any],
+) -> tuple[list[Any], dict[str, Any]]:
+    """Merge supplemental stability observations without dropping distinct evidence (#273).
+
+    - Preserves all ``native_rows`` as the authoritative base pool.
+    - Deduplicates supplemental rows ONLY when they match complete record + candidate +
+      source/study + measurement identity (exact record key or shared upstream ``assay_iri``).
+    - Guarantees deterministic row-order invariance across supplemental input permutations.
+    - Returns ``(merged_rows, receipt)`` accounting for all inputs and exclusions.
+    """
+    merged: list[Any] = list(native_rows)
+    seen_exact: set[tuple[Any, ...]] = set()
+    seen_iri: set[tuple[Any, ...]] = set()
+    for row in merged:
+        exact_k, iri_k = stability_record_identity_keys(row)
+        seen_exact.add(exact_k)
+        if iri_k is not None:
+            seen_iri.add(iri_k)
+
+    all_supp: list[Any] = []
+    for batch in supplement_batches:
+        if batch:
+            all_supp.extend(batch)
+
+    # Sort supplemental candidates deterministically by complete identity so output and
+    # duplicate resolution are 100% invariant to input row order.
+    keyed_supp: list[tuple[str, tuple[Any, ...], tuple[Any, ...] | None, Any]] = []
+    for row in all_supp:
+        exact_k, iri_k = stability_record_identity_keys(row)
+        sort_tok = (
+            f"{_sortable_identity_token(exact_k)}|{_sortable_identity_token(iri_k)}|"
+            f"{str(getattr(row, 'observation_id', '') or '')}"
+        )
+        keyed_supp.append((sort_tok, exact_k, iri_k, row))
+    keyed_supp.sort(key=lambda item: item[0])
+
+    kept_supp = 0
+    dup_exact = 0
+    dup_iri = 0
+    dropped_ids: list[str] = []
+    for _sort_tok, exact_k, iri_k, row in keyed_supp:
+        if exact_k in seen_exact:
+            dup_exact += 1
+            dropped_ids.append(str(getattr(row, "observation_id", "") or ""))
+            continue
+        if iri_k is not None and iri_k in seen_iri:
+            dup_iri += 1
+            dropped_ids.append(str(getattr(row, "observation_id", "") or ""))
+            continue
+        seen_exact.add(exact_k)
+        if iri_k is not None:
+            seen_iri.add(iri_k)
+        merged.append(row)
+        kept_supp += 1
+
+    receipt: dict[str, Any] = {
+        "native_input_rows": len(native_rows),
+        "supplement_input_rows": len(all_supp),
+        "supplement_kept_rows": kept_supp,
+        "supplement_duplicates_dropped": dup_exact + dup_iri,
+        "duplicates_dropped_by_reason": {
+            "exact_record_identity": dup_exact,
+            "canonical_assay_iri": dup_iri,
+        },
+        "merged_before_quarantine_rows": len(merged),
+        "dropped_observation_ids_sample": dropped_ids[:20],
+    }
+    return merged, receipt
+
+
+class RunnerBatchAllocationConfig:
+    """Shared effective allocation parameters driving both Step-0 projections and step draws."""
+
+    __slots__ = (
+        "apc_batch_size",
+        "balanced_wave11_phys",
+        "batch_size",
+        "boost_cls2_ba",
+        "enzyme_contrast_weight",
+        "is_v8",
+        "nested_batch_pairs",
+        "nested_consistency_weight",
+        "progressive_curriculum",
+        "protected_core_famo",
+        "q1_num_buckets",
+        "qabund_w10_rows",
+        "qad_i_rows",
+        "qad_ii_rows",
+        "quant_allele_diff_pairs_i",
+        "quant_allele_diff_pairs_ii",
+        "quant_allele_diff_weight",
+        "scale_aux_with_batch_size",
+        "stage1b_mhc_weight",
+        "stage_fracs",
+        "tcr_paired_batch_size",
+        "total_steps",
+        "use_multipass_recipe",
+        "use_untyped_elution_ms",
+        "use_wave10_shards",
+        "use_wave11_shards",
+        "w11_phys_all_rows",
+        "w11_phys_bucket_count",
+        "w11_run_count",
+        "w11_run_row_lengths",
+    )
+
+    def __init__(
+        self,
+        *,
+        batch_size: int,
+        total_steps: int,
+        use_multipass_recipe: bool = True,
+        protected_core_famo: bool = False,
+        boost_cls2_ba: bool = False,
+        is_v8: bool = True,
+        use_untyped_elution_ms: bool = True,
+        use_wave10_shards: bool = False,
+        use_wave11_shards: bool = False,
+        balanced_wave11_phys: bool = False,
+        scale_aux_with_batch_size: bool = True,
+        progressive_curriculum: bool = False,
+        stage_fracs: tuple[float, float, float, float, float] = (0.05, 0.17, 0.54, 0.12, 0.12),
+        stage1b_mhc_weight: float = 0.0,
+        apc_batch_size: int = 32,
+        tcr_paired_batch_size: int = 16,
+        nested_consistency_weight: float = 0.0,
+        nested_batch_pairs: int = 24,
+        quant_allele_diff_weight: float = 0.0,
+        quant_allele_diff_pairs_i: int = 12,
+        quant_allele_diff_pairs_ii: int = 24,
+        enzyme_contrast_weight: float = 0.0,
+        q1_num_buckets: int = 0,
+        qabund_w10_rows: int | None = None,
+        w11_run_count: int = 0,
+        w11_run_row_lengths: tuple[int, ...] = (),
+        w11_phys_all_rows: int | None = None,
+        w11_phys_bucket_count: int = 0,
+        qad_i_rows: int | None = None,
+        qad_ii_rows: int | None = None,
+    ) -> None:
+        self.batch_size = int(batch_size)
+        self.total_steps = int(total_steps)
+        self.use_multipass_recipe = bool(use_multipass_recipe)
+        self.protected_core_famo = bool(protected_core_famo)
+        self.boost_cls2_ba = bool(boost_cls2_ba)
+        self.is_v8 = bool(is_v8)
+        self.use_untyped_elution_ms = bool(use_untyped_elution_ms)
+        self.use_wave10_shards = bool(use_wave10_shards)
+        self.use_wave11_shards = bool(use_wave11_shards)
+        self.balanced_wave11_phys = bool(balanced_wave11_phys)
+        self.scale_aux_with_batch_size = bool(scale_aux_with_batch_size)
+        self.progressive_curriculum = bool(progressive_curriculum)
+        self.stage_fracs = stage_fracs
+        self.stage1b_mhc_weight = float(stage1b_mhc_weight)
+        self.apc_batch_size = int(apc_batch_size)
+        self.tcr_paired_batch_size = int(tcr_paired_batch_size)
+        self.nested_consistency_weight = float(nested_consistency_weight)
+        self.nested_batch_pairs = int(nested_batch_pairs)
+        self.quant_allele_diff_weight = float(quant_allele_diff_weight)
+        self.quant_allele_diff_pairs_i = int(quant_allele_diff_pairs_i)
+        self.quant_allele_diff_pairs_ii = int(quant_allele_diff_pairs_ii)
+        self.enzyme_contrast_weight = float(enzyme_contrast_weight)
+        self.q1_num_buckets = int(q1_num_buckets)
+        self.qabund_w10_rows = qabund_w10_rows
+        self.w11_run_count = int(w11_run_count)
+        self.w11_run_row_lengths = tuple(w11_run_row_lengths)
+        self.w11_phys_all_rows = w11_phys_all_rows
+        self.w11_phys_bucket_count = int(w11_phys_bucket_count)
+        self.qad_i_rows = qad_i_rows
+        self.qad_ii_rows = qad_ii_rows
+
+
+class StepStreamAllocation:
+    """Exact per-step stream request counts produced by ``RunnerBatchAllocator``."""
+
+    __slots__ = ("counts", "stage", "step", "sub_counts")
+
+    def __init__(
+        self,
+        *,
+        step: int,
+        stage: dict[str, Any],
+        counts: dict[str, int],
+        sub_counts: dict[str, int],
+    ) -> None:
+        self.step = int(step)
+        self.stage = stage
+        self.counts = counts
+        self.sub_counts = sub_counts
+
+
+class RunnerBatchAllocator:
+    """Single source of truth for Step-0 epoch projections AND per-step sampler draws (#255, #256).
+
+    Incorporates CLI overrides (``apc_batch_size``, ``tcr_paired_batch_size``,
+    ``nested_batch_pairs``, ``quant_allele_diff_*``, ``enzyme_contrast_weight``,
+    ``scale_aux_with_batch_size``), Wave 10/11 flags, progressive curriculum stage gates,
+    and run-wide ``max_target_epochs`` Bresenham budgets so projected and actual requests agree.
+    """
+
+    def __init__(
+        self,
+        recipe: Any,
+        pool_sizes: Mapping[str, int],
+        config: RunnerBatchAllocationConfig,
+    ) -> None:
+        from presto.data.batch_recipe import CANONICAL_STREAM_NAMES, scheduled_draws_for_step
+        from presto.training.train_v8 import resolve_v8_progressive_stage
+
+        self.recipe = recipe
+        self.config = config
+        self._canonical_streams = CANONICAL_STREAM_NAMES
+        self._scheduled_draws_for_step = scheduled_draws_for_step
+        self._resolve_stage = resolve_v8_progressive_stage
+
+        self.total_steps = max(1, int(config.total_steps))
+        self.batch_size = max(1, int(config.batch_size))
+        self.aux_scale = compute_aux_batch_scale(
+            self.batch_size, bool(config.scale_aux_with_batch_size)
+        )
+        self.pool_sizes: dict[str, int] = {
+            name: max(0, int(pool_sizes.get(name, 0))) for name in CANONICAL_STREAM_NAMES
+        }
+
+        # Sub-pool capacities for streams split across multiple underlying samplers
+        if config.qabund_w10_rows is not None:
+            self._qabund_w10_rows = max(0, int(config.qabund_w10_rows))
+        elif int(config.w11_run_count) == 0:
+            self._qabund_w10_rows = self.pool_sizes["quantitative_ms_abundance"]
+        else:
+            self._qabund_w10_rows = 0
+        self._w11_run_count = max(0, int(config.w11_run_count))
+        self._w11_run_capped_lens = tuple(
+            min(16, max(0, int(x))) for x in config.w11_run_row_lengths
+        )
+        if config.w11_phys_all_rows is not None:
+            self._w11_phys_all_rows = max(0, int(config.w11_phys_all_rows))
+        else:
+            self._w11_phys_all_rows = (
+                self.pool_sizes["ms_retention_time"] + self.pool_sizes["ms_ion_mobility"]
+            )
+        self._w11_phys_bucket_count = max(0, int(config.w11_phys_bucket_count))
+        if config.qad_i_rows is not None or config.qad_ii_rows is not None:
+            self._qad_i_rows = max(0, int(config.qad_i_rows or 0))
+            self._qad_ii_rows = max(0, int(config.qad_ii_rows or 0))
+        else:
+            self._qad_i_rows = 0
+            self._qad_ii_rows = self.pool_sizes["cross_allele_affinity_pairs"]
+
+        # Exact stage boundary accounting
+        self._use_progressive = bool(config.is_v8 and config.progressive_curriculum)
+        if self._use_progressive:
+            s1 = resolve_v8_progressive_stage(
+                1,
+                self.total_steps,
+                stage_fracs=config.stage_fracs,
+                stage1b_mhc_weight=float(config.stage1b_mhc_weight),
+            )
+            b1 = min(self.total_steps, int(s1["stage_end"]))
+            b2 = b1
+            if b1 < self.total_steps:
+                s2 = resolve_v8_progressive_stage(
+                    b1 + 1,
+                    self.total_steps,
+                    stage_fracs=config.stage_fracs,
+                    stage1b_mhc_weight=float(config.stage1b_mhc_weight),
+                )
+                b2 = min(self.total_steps, int(s2["stage_end"]))
+            b3 = b2
+            if b2 < self.total_steps:
+                s3 = resolve_v8_progressive_stage(
+                    b2 + 1,
+                    self.total_steps,
+                    stage_fracs=config.stage_fracs,
+                    stage1b_mhc_weight=float(config.stage1b_mhc_weight),
+                )
+                b3 = min(self.total_steps, int(s3["stage_end"]))
+            b4 = b3
+            if b3 < self.total_steps:
+                s4 = resolve_v8_progressive_stage(
+                    b3 + 1,
+                    self.total_steps,
+                    stage_fracs=config.stage_fracs,
+                    stage1b_mhc_weight=float(config.stage1b_mhc_weight),
+                )
+                b4 = min(self.total_steps, int(s4["stage_end"]))
+            self._b1, self._b2, self._b3, self._b4 = b1, b2, b3, b4
+        else:
+            self._b1 = 0
+            self._b2 = 0
+            self._b3 = 0
+            self._b4 = 0
+
+        self._n_stage1 = self._b1
+        self._n_stage2 = max(0, self._b2 - self._b1)
+        self._n_stage3 = max(0, self._b3 - self._b2)
+        self._n_stage4 = max(0, self._b4 - self._b3)
+        self._n_stage5 = max(0, self.total_steps - self._b4) if self._use_progressive else 0
+        self._n_elution_steps = (
+            max(0, self.total_steps - self._b2) if self._use_progressive else self.total_steps
+        )
+        self._n_stab_steps = (
+            max(0, self.total_steps - self._b1) if self._use_progressive else self.total_steps
+        )
+        self._n_tcell_steps = (
+            max(0, self.total_steps - self._b3) if self._use_progressive else self.total_steps
+        )
+
+        # Eligible steps per stream for recipe budget resolution (so epoch caps apply cleanly
+        # across active steps only, e.g. T-cell streams active in Stages 4-5).
+        self._eligible_steps_by_stream: dict[str, int] = {
+            name: self._n_elution_steps for name in CANONICAL_STREAM_NAMES
+        }
+        self._eligible_steps_by_stream["peptide_mhc_stability"] = self._n_stab_steps
+        self._eligible_steps_by_stream["class1_tcell_response"] = self._n_tcell_steps
+        self._eligible_steps_by_stream["class2_tcell_response"] = self._n_tcell_steps
+        self._eligible_steps_by_stream["nk_receptor_binding"] = self._n_tcell_steps
+        self._eligible_steps_by_stream["paired_tcr_recognition"] = (
+            self._n_stage5 if self._use_progressive else self.total_steps
+        )
+        self._eligible_steps_by_stream["antigen_processing_cleavage"] = self.total_steps
+        self._eligible_steps_by_stream["bulk_proteomics_digests"] = self.total_steps
+        self._eligible_steps_by_stream["paired_dia_vs_dda_ms"] = self.total_steps
+        self._eligible_steps_by_stream["yeast_display_binding"] = self._n_stab_steps
+        self._eligible_steps_by_stream["pdb_crystal_registers"] = self._n_stab_steps
+        self._eligible_steps_by_stream["cross_allele_affinity_pairs"] = self._n_stab_steps
+
+        self._recipe_plans = self.recipe.resolve_stream_budgets(
+            self.batch_size,
+            available_streams=self.pool_sizes,
+            total_steps=self.total_steps,
+            eligible_steps_by_stream=self._eligible_steps_by_stream,
+        )
+
+        # Precompute stability total-budget enforcement across Stage 2 + Stages 3-5
+        self._stab_capped_budget: int | None = None
+        if config.use_multipass_recipe and self.recipe.has("peptide_mhc_stability"):
+            stab_plan = self._recipe_plans.get("peptide_mhc_stability")
+            if (
+                stab_plan is not None
+                and stab_plan.max_total_draws is not None
+                and self._n_stab_steps > 0
+            ):
+                avail_s = self.pool_sizes["peptide_mhc_stability"]
+                st2_uncapped = (
+                    min(avail_s, max(1, int(round(self.batch_size * 0.16)))) if avail_s > 0 else 0
+                )
+                uncapped_tot = (
+                    self._n_stage2 * st2_uncapped
+                    + self._n_elution_steps * stab_plan.desired_per_step
+                )
+                if uncapped_tot > stab_plan.max_total_draws:
+                    self._stab_capped_budget = stab_plan.max_total_draws
+
+    def stage_for_step(self, step: int) -> dict[str, Any]:
+        """Resolve stage dictionary for 1-indexed ``step``."""
+        if int(step) < 1:
+            raise ValueError(f"step must be >= 1, got {step!r}")
+        if self._use_progressive:
+            return dict(
+                self._resolve_stage(
+                    int(step),
+                    self.total_steps,
+                    stage_fracs=self.config.stage_fracs,
+                    stage1b_mhc_weight=float(self.config.stage1b_mhc_weight),
+                )
+            )
+        return {
+            "stage_id": 0,
+            "stage_name": "joint",
+            "q14_lr_scale": 1.0,
+            "ms_dedicated_lr_scale": 1.0,
+            "mhc_pretrain_weight": 0.0,
+            "dia_dda_weight": 0.10 if self.config.use_wave11_shards else 0.0,
+            "enable_q0": True,
+            "enable_elution": True,
+            "enable_wave11_intensity": bool(self.config.use_wave11_shards),
+            "enable_tcell": True,
+            "enable_tcr": True,
+            "elution_stage_start": 1,
+        }
+
+    def unprojectable_streams(self) -> dict[str, str]:
+        """Return streams whose exact per-row exposure cannot be projected deterministically."""
+        cfg = self.config
+        unproj: dict[str, str] = {}
+        if cfg.use_wave11_shards and self._w11_run_count > 0 and self._n_elution_steps > 0:
+            if not self._w11_run_capped_lens:
+                unproj["quantitative_ms_abundance"] = (
+                    "wave11 run-level sampling draws min(len(run), 16) rows per sampled run; "
+                    "per-run lengths unavailable"
+                )
+            elif len(set(self._w11_run_capped_lens)) > 1:
+                unproj["quantitative_ms_abundance"] = (
+                    "wave11 run-level sampling draws heterogeneous row counts per sampled run "
+                    f"(min={min(self._w11_run_capped_lens)}, max={max(self._w11_run_capped_lens)})"
+                )
+
+        if cfg.use_wave11_shards and self._w11_phys_all_rows > 0:
+            has_rt = self.pool_sizes["ms_retention_time"] > 0
+            has_im = self.pool_sizes["ms_ion_mobility"] > 0
+            if has_rt and has_im and not cfg.balanced_wave11_phys and self._n_elution_steps > 0:
+                reason = (
+                    "sampled from combined w11_phys_all_pool (balanced_wave11_phys=False); "
+                    "individual RT vs IM split is stochastic"
+                )
+                unproj["ms_retention_time"] = reason
+                unproj["ms_ion_mobility"] = reason
+            elif self._use_progressive and self._n_stage1 > 0 and self._w11_phys_bucket_count > 0:
+                reason = (
+                    "Stage 1 samples variable-length buckets from combined w11_phys_buckets; "
+                    "per-stream RT/IM row exposure during Stage 1 is stochastic"
+                )
+                if has_rt:
+                    unproj["ms_retention_time"] = reason
+                if has_im:
+                    unproj["ms_ion_mobility"] = reason
+        return unproj
+
+    def _recipe_draw_for_elig_step(self, stream_name: str, elig_step: int) -> int:
+        plan = self._recipe_plans.get(stream_name)
+        if plan is None or plan.desired_per_step <= 0:
+            return 0
+        if plan.total_budget is not None and plan.eligible_steps and plan.eligible_steps > 0:
+            return self._scheduled_draws_for_step(plan.total_budget, plan.eligible_steps, elig_step)
+        return plan.desired_per_step
+
+    def step_allocation(self, step: int) -> StepStreamAllocation:
+        """Compute exact per-stream sampler request counts for 1-indexed ``step``."""
+        step_i = int(step)
+        stg = self.stage_for_step(step_i)
+        cfg = self.config
+        bs = self.batch_size
+        aux_scale = self.aux_scale
+        avail = self.pool_sizes
+
+        counts: dict[str, int] = {name: 0 for name in self._canonical_streams}
+        sub_counts: dict[str, int] = {
+            "qabund_w10": 0,
+            "w11_runs": 0,
+            "w11_phys_all": 0,
+            "w10_ms1_half": 0,
+            "qad_i": 0,
+            "qad_ii": 0,
+            "w11_phys_s1_buckets": 0,
+            "w11_phys_s1_per_bucket": 0,
+        }
+
+        if cfg.progressive_curriculum and not stg["enable_q0"]:
+            # Stage 1: MHC-free identifiability pre-anchor
+            counts["antigen_processing_cleavage"] = (
+                min(avail["antigen_processing_cleavage"], max(32, int(round(bs * 0.50))))
+                if avail["antigen_processing_cleavage"] > 0
+                else 0
+            )
+            counts["bulk_proteomics_digests"] = (
+                min(avail["bulk_proteomics_digests"], max(16, int(round(bs * 0.25))))
+                if avail["bulk_proteomics_digests"] > 0
+                else 0
+            )
+            if cfg.use_wave10_shards:
+                sub_counts["w10_ms1_half"] = max(16, int(round(bs * 0.125)))
+            if cfg.use_wave11_shards and self._w11_phys_bucket_count > 0:
+                sub_counts["w11_phys_s1_buckets"] = min(3, self._w11_phys_bucket_count)
+                sub_counts["w11_phys_s1_per_bucket"] = 16
+        elif cfg.progressive_curriculum and not stg["enable_elution"]:
+            # Stage 2: Q0 Binding & Stability warmup + gentle Stage 1 replay
+            n_aq1_raw = max(1, int(round(bs * 0.30)))
+            n_al1_raw = max(1, int(round(bs * 0.05)))
+            n_aq2_raw = max(1, int(round(bs * 0.32)))
+            n_al2_raw = max(1, int(round(bs * 0.05)))
+            n_st2_raw = max(1, int(round(bs * 0.16)))
+            n_pr2_raw = (
+                max(1, int(round(bs * 0.06))) if avail["antigen_processing_cleavage"] > 0 else 0
+            )
+            n_bk2_raw = max(
+                1, bs - n_aq1_raw - n_al1_raw - n_aq2_raw - n_al2_raw - n_st2_raw - n_pr2_raw
+            )
+            counts["class1_quantitative_affinity"] = min(
+                avail["class1_quantitative_affinity"], n_aq1_raw
+            )
+            counts["class1_qualitative_binding"] = min(
+                avail["class1_qualitative_binding"], n_al1_raw
+            )
+            counts["class2_quantitative_affinity"] = min(
+                avail["class2_quantitative_affinity"], n_aq2_raw
+            )
+            counts["class2_qualitative_binding"] = min(
+                avail["class2_qualitative_binding"], n_al2_raw
+            )
+            if self._stab_capped_budget is not None and self._n_stab_steps > 0:
+                stab_elig_idx = max(1, step_i - self._b1)
+                counts["peptide_mhc_stability"] = self._scheduled_draws_for_step(
+                    self._stab_capped_budget, self._n_stab_steps, stab_elig_idx
+                )
+            else:
+                counts["peptide_mhc_stability"] = min(avail["peptide_mhc_stability"], n_st2_raw)
+            counts["antigen_processing_cleavage"] = min(
+                avail["antigen_processing_cleavage"], n_pr2_raw
+            )
+            counts["bulk_proteomics_digests"] = min(avail["bulk_proteomics_digests"], n_bk2_raw)
+            if cfg.use_wave10_shards:
+                if avail["yeast_display_binding"] > 0:
+                    counts["yeast_display_binding"] = min(avail["yeast_display_binding"], 48)
+                sub_counts["w10_ms1_half"] = 12
+            if avail["pdb_crystal_registers"] > 0:
+                counts["pdb_crystal_registers"] = min(avail["pdb_crystal_registers"], 16)
+        else:
+            # Joint mode OR Progressive Stages 3 / 4 / 5
+            elut_elig_idx = max(1, step_i - self._b2) if self._use_progressive else step_i
+            stab_elig_idx = max(1, step_i - self._b1) if self._use_progressive else step_i
+            tc_elig_idx = max(1, step_i - self._b3) if self._use_progressive else step_i
+
+            if cfg.use_multipass_recipe:
+                n_elut_i = self._recipe_draw_for_elig_step("class1_elution_ms", elut_elig_idx)
+                n_elut_ii = self._recipe_draw_for_elig_step("class2_elution_ms", elut_elig_idx)
+                n_elut_untyped = (
+                    self._recipe_draw_for_elig_step("untyped_elution_ms", elut_elig_idx)
+                    if cfg.use_untyped_elution_ms
+                    else 0
+                )
+                n_aff_qi = self._recipe_draw_for_elig_step(
+                    "class1_quantitative_affinity", elut_elig_idx
+                )
+                n_aff_li = self._recipe_draw_for_elig_step(
+                    "class1_qualitative_binding", elut_elig_idx
+                )
+                n_aff_qii = self._recipe_draw_for_elig_step(
+                    "class2_quantitative_affinity", elut_elig_idx
+                )
+                n_aff_lii = self._recipe_draw_for_elig_step(
+                    "class2_qualitative_binding", elut_elig_idx
+                )
+                if self._stab_capped_budget is not None and self._n_stab_steps > 0:
+                    n_stab = self._scheduled_draws_for_step(
+                        self._stab_capped_budget, self._n_stab_steps, stab_elig_idx
+                    )
+                else:
+                    n_stab = self._recipe_draw_for_elig_step("peptide_mhc_stability", stab_elig_idx)
+                n_tc_i = (
+                    self._recipe_draw_for_elig_step("class1_tcell_response", tc_elig_idx)
+                    if stg["enable_tcell"]
+                    else 0
+                )
+                n_tc_ii = (
+                    self._recipe_draw_for_elig_step("class2_tcell_response", tc_elig_idx)
+                    if stg["enable_tcell"]
+                    else 0
+                )
+                n_proc = self._recipe_draw_for_elig_step("antigen_processing_cleavage", step_i)
+                n_bulk_recipe = self._recipe_draw_for_elig_step("bulk_proteomics_digests", step_i)
+            elif cfg.protected_core_famo:
+                n_elut_i = max(1, int(round(bs * (0.23 if cfg.boost_cls2_ba else 0.25))))
+                n_elut_ii = max(1, int(round(bs * (0.23 if cfg.boost_cls2_ba else 0.25))))
+                n_elut_untyped = (
+                    max(1, int(round(bs * 0.04)))
+                    if (cfg.use_untyped_elution_ms and avail["untyped_elution_ms"] > 0)
+                    else 0
+                )
+                n_aff_qi = max(1, int(round(bs * 0.14)))
+                n_aff_li = max(1, int(round(bs * 0.02)))
+                n_aff_qii = max(1, int(round(bs * (0.20 if cfg.boost_cls2_ba else 0.16))))
+                n_aff_lii = max(1, int(round(bs * 0.02)))
+                n_stab = max(1, int(round(bs * 0.08)))
+                n_tc_i = max(1, int(round(bs * 0.04))) if stg["enable_tcell"] else 0
+                n_tc_ii = max(1, int(round(bs * 0.03))) if stg["enable_tcell"] else 0
+                n_proc = (
+                    max(1, int(round(bs * 0.03))) if avail["antigen_processing_cleavage"] > 0 else 0
+                )
+                n_bulk_recipe = 1
+            else:
+                n_elut_i = max(1, int(round(bs * 0.22)))
+                n_elut_ii = max(1, int(round(bs * (0.22 if cfg.is_v8 else 0.20))))
+                n_elut_untyped = (
+                    max(1, int(round(bs * 0.04)))
+                    if (cfg.use_untyped_elution_ms and avail["untyped_elution_ms"] > 0)
+                    else 0
+                )
+                n_aff_qi = max(1, int(round(bs * 0.12)))
+                n_aff_li = max(1, int(round(bs * 0.03)))
+                n_aff_qii = max(1, int(round(bs * (0.14 if cfg.is_v8 else 0.11))))
+                n_aff_lii = max(1, int(round(bs * 0.03)))
+                n_stab = max(1, int(round(bs * (0.10 if cfg.is_v8 else 0.08))))
+                n_tc_i = max(1, int(round(bs * 0.07))) if stg["enable_tcell"] else 0
+                n_tc_ii = max(1, int(round(bs * 0.07))) if stg["enable_tcell"] else 0
+                proc_frac = 0.06 if int(cfg.q1_num_buckets) >= 5 else 0.04
+                n_proc = (
+                    max(1, int(round(bs * proc_frac)))
+                    if avail["antigen_processing_cleavage"] > 0
+                    else 0
+                )
+                n_bulk_recipe = 1
+
+            if not stg["enable_tcell"]:
+                extra_s3 = max(0, int(round(bs * 0.07)))
+                n_elut_i += extra_s3 // 3
+                n_elut_ii += extra_s3 // 3
+                n_aff_qii += extra_s3 - 2 * (extra_s3 // 3)
+
+            if cfg.use_multipass_recipe:
+                n_bulk = int(n_bulk_recipe)
+                used_prim = (
+                    n_elut_i
+                    + n_elut_ii
+                    + n_elut_untyped
+                    + n_aff_qi
+                    + n_aff_li
+                    + n_aff_qii
+                    + n_aff_lii
+                    + n_stab
+                    + n_tc_i
+                    + n_tc_ii
+                    + n_proc
+                    + n_bulk
+                )
+                surplus = max(0, bs - used_prim)
+                if surplus > 0:
+                    e1_plan = self._recipe_plans.get("class1_elution_ms")
+                    e2_plan = self._recipe_plans.get("class2_elution_ms")
+                    e1_uncapped = e1_plan is None or e1_plan.max_total_draws is None
+                    e2_uncapped = e2_plan is None or e2_plan.max_total_draws is None
+                    if e1_uncapped and e2_uncapped:
+                        n_elut_i += surplus // 2
+                        n_elut_ii += surplus - (surplus // 2)
+                    elif e1_uncapped:
+                        n_elut_i += surplus
+                    elif e2_uncapped:
+                        n_elut_ii += surplus
+            else:
+                n_bulk = max(
+                    1,
+                    bs
+                    - n_elut_i
+                    - n_elut_ii
+                    - n_elut_untyped
+                    - n_aff_qi
+                    - n_aff_li
+                    - n_aff_qii
+                    - n_aff_lii
+                    - n_stab
+                    - n_tc_i
+                    - n_tc_ii
+                    - n_proc,
+                )
+
+            if float(cfg.enzyme_contrast_weight) > 0.0 and avail["bulk_proteomics_digests"] > 0:
+                n_bulk = max(16, n_bulk)
+
+            counts["class1_elution_ms"] = min(avail["class1_elution_ms"], n_elut_i)
+            counts["class2_elution_ms"] = min(avail["class2_elution_ms"], n_elut_ii)
+            counts["untyped_elution_ms"] = (
+                min(avail["untyped_elution_ms"], n_elut_untyped)
+                if cfg.use_untyped_elution_ms
+                else 0
+            )
+            counts["class1_quantitative_affinity"] = min(
+                avail["class1_quantitative_affinity"], n_aff_qi
+            )
+            counts["class1_qualitative_binding"] = min(
+                avail["class1_qualitative_binding"], n_aff_li
+            )
+            counts["class2_quantitative_affinity"] = min(
+                avail["class2_quantitative_affinity"], n_aff_qii
+            )
+            counts["class2_qualitative_binding"] = min(
+                avail["class2_qualitative_binding"], n_aff_lii
+            )
+            counts["peptide_mhc_stability"] = min(avail["peptide_mhc_stability"], n_stab)
+            counts["class1_tcell_response"] = min(avail["class1_tcell_response"], n_tc_i)
+            counts["class2_tcell_response"] = min(avail["class2_tcell_response"], n_tc_ii)
+            counts["antigen_processing_cleavage"] = min(
+                avail["antigen_processing_cleavage"], n_proc
+            )
+            counts["bulk_proteomics_digests"] = min(avail["bulk_proteomics_digests"], n_bulk)
+
+            # Auxiliary streams gated by stage and configured CLI overrides
+            if stg["enable_tcr"] and avail["paired_tcr_recognition"] > 0:
+                n_tp = max(1, int(round(int(cfg.tcr_paired_batch_size) * aux_scale)))
+                counts["paired_tcr_recognition"] = min(avail["paired_tcr_recognition"], n_tp)
+            if cfg.use_wave10_shards:
+                if avail["yeast_display_binding"] > 0:
+                    n_yeast_base = (
+                        72 if cfg.use_multipass_recipe else (48 if cfg.protected_core_famo else 80)
+                    )
+                    n_yeast = max(1, int(round(n_yeast_base * aux_scale)))
+                    counts["yeast_display_binding"] = min(avail["yeast_display_binding"], n_yeast)
+                sub_counts["w10_ms1_half"] = max(1, int(round(16 * aux_scale)))
+                if avail["nk_receptor_binding"] > 0 and stg["enable_tcell"]:
+                    n_nk = max(1, int(round((24 if cfg.protected_core_famo else 32) * aux_scale)))
+                    counts["nk_receptor_binding"] = min(avail["nk_receptor_binding"], n_nk)
+                if self._qabund_w10_rows > 0:
+                    n_qa = max(1, int(round((16 if cfg.protected_core_famo else 24) * aux_scale)))
+                    sub_counts["qabund_w10"] = min(self._qabund_w10_rows, n_qa)
+            if cfg.use_wave11_shards and stg["enable_wave11_intensity"] and self._w11_run_count > 0:
+                sub_counts["w11_runs"] = min(self._w11_run_count, max(2, int(round(2 * aux_scale))))
+            w11_rows_exact = 0
+            if sub_counts["w11_runs"] > 0 and self._w11_run_capped_lens:
+                if len(set(self._w11_run_capped_lens)) == 1:
+                    w11_rows_exact = sub_counts["w11_runs"] * self._w11_run_capped_lens[0]
+            counts["quantitative_ms_abundance"] = sub_counts["qabund_w10"] + w11_rows_exact
+
+            if cfg.use_wave11_shards and self._w11_phys_all_rows > 0:
+                if cfg.balanced_wave11_phys:
+                    n_phys = max(32, int(round(32 * aux_scale)))
+                    counts["ms_retention_time"] = min(avail["ms_retention_time"], n_phys)
+                    counts["ms_ion_mobility"] = min(avail["ms_ion_mobility"], n_phys)
+                else:
+                    sub_counts["w11_phys_all"] = min(self._w11_phys_all_rows, 24)
+                    if avail["ms_retention_time"] > 0 and avail["ms_ion_mobility"] == 0:
+                        counts["ms_retention_time"] = sub_counts["w11_phys_all"]
+                    elif avail["ms_ion_mobility"] > 0 and avail["ms_retention_time"] == 0:
+                        counts["ms_ion_mobility"] = sub_counts["w11_phys_all"]
+
+            if avail["pdb_crystal_registers"] > 0:
+                counts["pdb_crystal_registers"] = min(avail["pdb_crystal_registers"], 16)
+            if avail["apc_perturbation_contrasts"] > 0:
+                n_apc = max(1, int(round(int(cfg.apc_batch_size) * aux_scale)))
+                counts["apc_perturbation_contrasts"] = min(
+                    avail["apc_perturbation_contrasts"], n_apc
+                )
+
+        # Pair / contrast streams shared across stages (each gated by its own stage flag)
+        if (
+            cfg.use_wave11_shards
+            and avail["paired_dia_vs_dda_ms"] > 0
+            and float(stg["dia_dda_weight"]) > 0.0
+        ):
+            n_diadda = max(1, int(round(64 * aux_scale)))
+            counts["paired_dia_vs_dda_ms"] = min(avail["paired_dia_vs_dda_ms"], n_diadda)
+        if (
+            float(cfg.nested_consistency_weight) > 0.0
+            and stg["enable_elution"]
+            and avail["class2_nested_set_pairs"] > 0
+        ):
+            n_nested = max(1, int(round(int(cfg.nested_batch_pairs) * aux_scale)))
+            counts["class2_nested_set_pairs"] = min(avail["class2_nested_set_pairs"], n_nested)
+        if stg["enable_q0"] and float(cfg.quant_allele_diff_weight) > 0.0:
+            if self._qad_i_rows > 0 and int(cfg.quant_allele_diff_pairs_i) > 0:
+                n_qad_i = max(1, int(round(int(cfg.quant_allele_diff_pairs_i) * aux_scale)))
+                sub_counts["qad_i"] = min(self._qad_i_rows, n_qad_i)
+            if self._qad_ii_rows > 0 and int(cfg.quant_allele_diff_pairs_ii) > 0:
+                n_qad_ii = max(1, int(round(int(cfg.quant_allele_diff_pairs_ii) * aux_scale)))
+                sub_counts["qad_ii"] = min(self._qad_ii_rows, n_qad_ii)
+            counts["cross_allele_affinity_pairs"] = sub_counts["qad_i"] + sub_counts["qad_ii"]
+
+        return StepStreamAllocation(
+            step=step_i,
+            stage=stg,
+            counts=counts,
+            sub_counts=sub_counts,
+        )
+
+    def project_epoch_coverage(
+        self,
+        *,
+        over_epoch_warn_threshold: float = 30.0,
+    ) -> list[dict[str, Any]]:
+        """Project exact run-wide per-stream draws and epochs from the shared step allocator."""
+        unproj = self.unprojectable_streams()
+        totals: dict[str, int] = {name: 0 for name in self._canonical_streams}
+        for s in range(1, self.total_steps + 1):
+            alloc_s = self.step_allocation(s)
+            for name, cnt in alloc_s.counts.items():
+                totals[name] += int(cnt)
+
+        rows: list[dict[str, Any]] = []
+        listed_names: list[str] = [cfg_s.stream_name for cfg_s in self.recipe.streams]
+        listed_set = set(listed_names)
+        for name in sorted(self._canonical_streams):
+            if name not in listed_set and (totals.get(name, 0) > 0 or name in unproj):
+                listed_names.append(name)
+
+        for name in listed_names:
+            cfg_s = self.recipe.get(name) if self.recipe.has(name) else None
+            n_pool = self.pool_sizes.get(name, 0)
+            unproj_reason = unproj.get(name)
+            projectable = unproj_reason is None
+            plan = self._recipe_plans.get(name)
+            min_conflict = bool(plan.min_conflict) if plan is not None else False
+            conflict_reason = plan.conflict_reason if plan is not None else None
+            total_draws = int(totals.get(name, 0))
+            per_step: int | float = (
+                (total_draws // self.total_steps)
+                if (total_draws % self.total_steps == 0)
+                else round(float(total_draws) / float(self.total_steps), 4)
+            )
+            epochs = (float(total_draws) / float(n_pool)) if n_pool > 0 else 0.0
+            if not projectable:
+                status = "unprojectable"
+            elif n_pool <= 0 or total_draws <= 0:
+                status = "inactive"
+            elif min_conflict:
+                status = "min_rows_cap_conflict"
+            elif epochs < 1.0:
+                status = "under_1_epoch"
+            elif epochs > float(over_epoch_warn_threshold):
+                status = "high_repeat_warning"
+            else:
+                status = "ok"
+            rows.append(
+                {
+                    "stream_name": name,
+                    "pool_rows": n_pool,
+                    "draws_per_step": None if not projectable else per_step,
+                    "projected_total_draws": None if not projectable else total_draws,
+                    "projected_epochs": None if not projectable else round(epochs, 2),
+                    "stratify_by": cfg_s.stratify_by if cfg_s is not None else None,
+                    "stratum_temperature": (
+                        cfg_s.stratum_temperature if cfg_s is not None else 1.0
+                    ),
+                    "status": status,
+                    "projectable": projectable,
+                    "unprojectable_reason": unproj_reason,
+                    "min_rows_conflict": min_conflict,
+                    "conflict_reason": conflict_reason,
+                }
+            )
+        return rows
+
+    def format_projected_epoch_table(
+        self,
+        *,
+        over_epoch_warn_threshold: float = 30.0,
+    ) -> str:
+        """Render the Step-0 projected epoch table using the exact runner allocation."""
+        proj = self.project_epoch_coverage(over_epoch_warn_threshold=over_epoch_warn_threshold)
+        return str(
+            self.recipe.format_projected_epoch_table(
+                self.pool_sizes,
+                batch_size=self.batch_size,
+                total_steps=self.total_steps,
+                over_epoch_warn_threshold=over_epoch_warn_threshold,
+                projected_rows=proj,
+            )
+        )
+
+
+def sample_auxiliary_streams_for_step(
+    alloc: StepStreamAllocation,
+    *,
+    rng: random.Random,
+    tc_paired_pool: Any = None,
+    yeast_pool: Any = None,
+    nk_pool: Any = None,
+    qabund_pool: Any = None,
+    w11_run_sampler: Any = None,
+    w11_rt_pool: Any = None,
+    w11_im_pool: Any = None,
+    w11_phys_all_pool: Any = None,
+    w11_phys_buckets: Sequence[Sequence[Any]] = (),
+    crystal_pool: Any = None,
+    apc_pool: Any = None,
+    w11_diadda_pool: Any = None,
+    nested_sampler: Any = None,
+    qad_sampler_i: Any = None,
+    qad_sampler_ii: Any = None,
+    w10_ms1_pos: Sequence[Any] = (),
+    w10_ms1_neg: Sequence[Any] = (),
+    draw_seq_fn: Any = None,
+    quant_allele_diff_hard_frac: float = 0.65,
+) -> dict[str, list[Any]]:
+    """Execute all auxiliary & pair stream draws strictly from a ``StepStreamAllocation`` (#256).
+
+    Never calls ``.sample()`` on streams allocated 0 draws (including stage-gated auxiliaries),
+    guaranteeing exact equality between projected and realized sampler requests.
+    """
+    c = alloc.counts
+    sc = alloc.sub_counts
+    raw_aux: list[Any] = []
+
+    if tc_paired_pool is not None and c.get("paired_tcr_recognition", 0) > 0:
+        raw_aux.extend(tc_paired_pool.sample(rng, int(c["paired_tcr_recognition"])))
+
+    if yeast_pool is not None and c.get("yeast_display_binding", 0) > 0:
+        raw_aux.extend(yeast_pool.sample(rng, int(c["yeast_display_binding"])))
+
+    if sc.get("w10_ms1_half", 0) > 0 and w10_ms1_pos and w10_ms1_neg:
+        n_ms1 = int(sc["w10_ms1_half"])
+        if draw_seq_fn is not None:
+            raw_aux.extend(draw_seq_fn(w10_ms1_pos, n_ms1, rng, name="w10_ms1_pos"))
+            raw_aux.extend(draw_seq_fn(w10_ms1_neg, n_ms1, rng, name="w10_ms1_neg"))
+        else:
+            raw_aux.extend(rng.sample(w10_ms1_pos, min(n_ms1, len(w10_ms1_pos))))
+            raw_aux.extend(rng.sample(w10_ms1_neg, min(n_ms1, len(w10_ms1_neg))))
+
+    if nk_pool is not None and c.get("nk_receptor_binding", 0) > 0:
+        raw_aux.extend(nk_pool.sample(rng, int(c["nk_receptor_binding"])))
+
+    if qabund_pool is not None and sc.get("qabund_w10", 0) > 0:
+        raw_aux.extend(qabund_pool.sample(rng, int(sc["qabund_w10"])))
+
+    if w11_run_sampler is not None and sc.get("w11_runs", 0) > 0:
+        raw_aux.extend(w11_run_sampler(n_runs=int(sc["w11_runs"]), max_per_run=16))
+
+    if sc.get("w11_phys_s1_buckets", 0) > 0 and w11_phys_buckets:
+        n_b = min(int(sc["w11_phys_s1_buckets"]), len(w11_phys_buckets))
+        per_b = max(1, int(sc.get("w11_phys_s1_per_bucket", 16)))
+        for pb in rng.sample(w11_phys_buckets, n_b):
+            raw_aux.extend(rng.sample(pb, min(per_b, len(pb))))
+    elif sc.get("w11_phys_all", 0) > 0 and w11_phys_all_pool is not None:
+        raw_aux.extend(w11_phys_all_pool.sample(rng, int(sc["w11_phys_all"])))
+    else:
+        if w11_rt_pool is not None and c.get("ms_retention_time", 0) > 0:
+            raw_aux.extend(w11_rt_pool.sample(rng, int(c["ms_retention_time"])))
+        if w11_im_pool is not None and c.get("ms_ion_mobility", 0) > 0:
+            raw_aux.extend(w11_im_pool.sample(rng, int(c["ms_ion_mobility"])))
+
+    if crystal_pool is not None and c.get("pdb_crystal_registers", 0) > 0:
+        raw_aux.extend(crystal_pool.sample(rng, int(c["pdb_crystal_registers"])))
+
+    apc_batch = (
+        list(apc_pool.sample(rng, int(c["apc_perturbation_contrasts"])))
+        if (apc_pool is not None and c.get("apc_perturbation_contrasts", 0) > 0)
+        else []
+    )
+    dia_dda_batch = (
+        list(w11_diadda_pool.sample(rng, int(c["paired_dia_vs_dda_ms"])))
+        if (w11_diadda_pool is not None and c.get("paired_dia_vs_dda_ms", 0) > 0)
+        else []
+    )
+    nested_batch = (
+        list(nested_sampler.sample(rng, int(c["class2_nested_set_pairs"])))
+        if (nested_sampler is not None and c.get("class2_nested_set_pairs", 0) > 0)
+        else []
+    )
+    qad_batch: list[Any] = []
+    if qad_sampler_i is not None and sc.get("qad_i", 0) > 0:
+        qad_batch.extend(
+            qad_sampler_i.sample(
+                rng,
+                int(sc["qad_i"]),
+                hard_close_fraction=float(quant_allele_diff_hard_frac),
+            )
+        )
+    if qad_sampler_ii is not None and sc.get("qad_ii", 0) > 0:
+        qad_batch.extend(
+            qad_sampler_ii.sample(
+                rng,
+                int(sc["qad_ii"]),
+                hard_close_fraction=float(quant_allele_diff_hard_frac),
+            )
+        )
+
+    return {
+        "raw_aux": raw_aux,
+        "apc_batch": apc_batch,
+        "dia_dda_batch": dia_dda_batch,
+        "nested_batch": nested_batch,
+        "qad_batch": qad_batch,
+    }
+
+
 @app.function(
     image=image,
     gpu=REQUESTED_GPU,
@@ -1712,6 +2797,7 @@ def run_presto_v6(
     )
     from presto.data.corpus_loader import (
         assert_complete_partition,
+        assert_no_cross_partition_contrast_leaks,
         build_apc_contrast_pool_from_contrasts,
         empty_arrow_pool,
         extract_dia_vs_dda_pairs_from_contrasts,
@@ -1722,7 +2808,7 @@ def run_presto_v6(
     )
     from presto.data.curate_tcell_context import curate_tcell_observation
     from presto.data.ectodomain import ensure_4domain_mhc
-    from presto.data.hitlist_normalizer import tcell_pool_needs_curated_supplement
+    from presto.data.hitlist_normalizer import audit_tcell_pool_completeness
     from presto.data.tcell_context_mapping import enrich_tcell_observation_context
     from presto.data.modular import Observation
     from presto.data.modular_sources import read_observations_parquet
@@ -1767,7 +2853,6 @@ def run_presto_v6(
         StageAnchorRegularizer,
         build_v8_optimizer,
         compute_v8_lr,
-        resolve_v8_progressive_stage,
         train_step_v8,
     )
 
@@ -2569,7 +3654,8 @@ def run_presto_v6(
         # Stability: merge Hitlist 2.211 stability + v14b Jappe Tm & NetMHCstabpan <6 min rows
         # Also upgrade Class I qualitative binding when supp_bind1 has strictly more curated rows.
         stab_pool_raw = hl_train.streams.get("peptide_mhc_stability")
-        stab_all = list(stab_pool_raw) if stab_pool_raw is not None else []
+        stab_native = list(stab_pool_raw) if stab_pool_raw is not None else []
+        sb1_stab_extra: list[Observation] = []
         if "supp_bind1" in paths:
             sb1 = _load_pool("supp_bind1", paths["supp_bind1"])
             sb1_eps = sb1.column_pylist("endpoint")
@@ -2577,18 +3663,21 @@ def run_presto_v6(
             if len(sb1_qual_idxs) > len(aff_qual_i):
                 aff_qual_i = sb1.view(sb1_qual_idxs)
                 supp_bind_i = sb1
-            seen_stab_keys = {
-                (r.peptide, r.endpoint, r.mhc[0].groove1 if r.mhc else "") for r in stab_all
-            }
-            for r_s in list(sb1.view([i for i, ep in enumerate(sb1_eps) if ep in _stab_eps])) + (
-                stab_ii_extra
-            ):
-                sk = (r_s.peptide, r_s.endpoint, r_s.mhc[0].groove1 if r_s.mhc else "")
-                if sk not in seen_stab_keys:
-                    seen_stab_keys.add(sk)
-                    stab_all.append(r_s)
+            sb1_stab_extra = list(sb1.view([i for i, ep in enumerate(sb1_eps) if ep in _stab_eps]))
+        stab_all, stab_merge_receipt = merge_stability_supplements(
+            stab_native,
+            sb1_stab_extra,
+            stab_ii_extra,
+        )
         stab_rows = [r for r in stab_all if not is_unit_suspect_stability_row(r)]
         n_stab_quarantined = len(stab_all) - len(stab_rows)
+        stab_merge_receipt["unit_suspect_quarantined_rows"] = n_stab_quarantined
+        stab_merge_receipt["final_clean_rows"] = len(stab_rows)
+        if stab_merge_receipt["supplement_input_rows"] > 0:
+            print(
+                f"[v6] Stability merge receipt: {stab_merge_receipt}",
+                flush=True,
+            )
 
         tcell_i = hl_train.streams.get("class1_tcell_response") or empty_arrow_pool(
             "class1_tcell_response"
@@ -2596,21 +3685,29 @@ def run_presto_v6(
         tcell_ii = hl_train.streams.get("class2_tcell_response") or empty_arrow_pool(
             "class2_tcell_response"
         )
-        tc_needs_supp, tc_supp_reason = tcell_pool_needs_curated_supplement((tcell_i, tcell_ii))
-        if tc_needs_supp and ("supp_tc1" in paths or "supp_tc2" in paths):
+        tc_audit = audit_tcell_pool_completeness(
+            {"class1_tcell_response": tcell_i, "class2_tcell_response": tcell_ii}
+        )
+        tc1_needs, tc1_reason = tc_audit["class1_tcell_response"]
+        tc2_needs, tc2_reason = tc_audit["class2_tcell_response"]
+        if tc1_needs and "supp_tc1" in paths:
             print(
-                f"[v6] Hitlist tcell_and_tcr lacks complete metadata ({tc_supp_reason}, "
-                "hitlist#1771); overlaying curated supplement T-cell shards.",
+                f"[v6] Hitlist class1_tcell_response lacks complete metadata ({tc1_reason}, "
+                "hitlist#1771); overlaying curated supplement class1 T-cell shard.",
                 flush=True,
             )
-            if "supp_tc1" in paths:
-                tcell_i = _load_pool(
-                    "tcell_i", paths["supp_tc1"], max_rows=cap_limits["tcell_i"], curate_tc=True
-                )
-            if "supp_tc2" in paths:
-                tcell_ii = _load_pool(
-                    "tcell_ii", paths["supp_tc2"], max_rows=cap_limits["tcell_ii"], curate_tc=True
-                )
+            tcell_i = _load_pool(
+                "tcell_i", paths["supp_tc1"], max_rows=cap_limits["tcell_i"], curate_tc=True
+            )
+        if tc2_needs and "supp_tc2" in paths:
+            print(
+                f"[v6] Hitlist class2_tcell_response lacks complete metadata ({tc2_reason}, "
+                "hitlist#1771); overlaying curated supplement class2 T-cell shard.",
+                flush=True,
+            )
+            tcell_ii = _load_pool(
+                "tcell_ii", paths["supp_tc2"], max_rows=cap_limits["tcell_ii"], curate_tc=True
+            )
         if hl_train.normalization_receipt:
             print(
                 f"[v6] Hitlist 4-table normalization receipt: {hl_train.normalization_receipt}",
@@ -2698,6 +3795,20 @@ def run_presto_v6(
         )
         stab_rows = [r for r in stab_all if not is_unit_suspect_stability_row(r)]
         n_stab_quarantined = len(stab_all) - len(stab_rows)
+        stab_merge_receipt: dict[str, Any] = {
+            "native_input_rows": len(stab_all),
+            "supplement_input_rows": 0,
+            "supplement_kept_rows": 0,
+            "supplement_duplicates_dropped": 0,
+            "duplicates_dropped_by_reason": {
+                "exact_record_identity": 0,
+                "canonical_assay_iri": 0,
+            },
+            "merged_before_quarantine_rows": len(stab_all),
+            "dropped_observation_ids_sample": [],
+            "unit_suspect_quarantined_rows": n_stab_quarantined,
+            "final_clean_rows": len(stab_rows),
+        }
 
     # Stratify every output sub-family so EVERY minibatch supervises all heads cleanly
     def _group_buckets(rows_in: list[Observation], key_fn: Any) -> list[list[Observation]]:
@@ -2723,67 +3834,6 @@ def run_presto_v6(
         if cyclic_decks is not None:
             return cyclic_decks.draw(seq, n_req, name=name)
         return sample_rng.sample(seq, min(n_req, len(seq)))
-
-    def _sample_stratified(
-        buckets: Sequence[Sequence[Observation]],
-        n_req: int,
-        sample_rng: random.Random = rng,
-        *,
-        name: str = "",
-    ) -> list[Observation]:
-        if not buckets or n_req <= 0:
-            return []
-        out: list[Observation] = []
-        order = list(range(len(buckets)))
-        sample_rng.shuffle(order)
-        base = max(1, n_req // len(buckets))
-        for bi in order:
-            b = buckets[bi]
-            take = min(base, len(b), n_req - len(out))
-            if take > 0:
-                b_tag = f"{name}[{bi}]" if name else ""
-                out.extend(_draw_seq(b, take, sample_rng, name=b_tag))
-            if len(out) >= n_req:
-                break
-        if len(out) < n_req:
-            for bi in order:
-                b = buckets[bi]
-                need = n_req - len(out)
-                if need <= 0:
-                    break
-                if cyclic_decks is not None:
-                    b_tag = f"{name}[{bi}]" if name else ""
-                    out.extend(cyclic_decks.draw(b, 1, name=b_tag))
-                else:
-                    out.append(b[sample_rng.randrange(len(b))])
-        return out[:n_req]
-
-    def _sample_sqrt_stratified(
-        buckets: Sequence[Sequence[Observation]],
-        n_req: int,
-        sample_rng: random.Random = rng,
-        *,
-        name: str = "",
-    ) -> list[Observation]:
-        """Temperature-smoothed (sqrt-count) sampling (prevents 1-row bucket takeover)."""
-        if not buckets or n_req <= 0:
-            return []
-        weights = [math.sqrt(float(len(b))) for b in buckets]
-        chosen_bi = sample_rng.choices(range(len(buckets)), weights=weights, k=n_req)
-        counts: dict[int, int] = {}
-        for bi in chosen_bi:
-            counts[bi] = counts.get(bi, 0) + 1
-        out: list[Observation] = []
-        for bi, k in counts.items():
-            b = buckets[bi]
-            if cyclic_decks is not None:
-                b_tag = f"{name}[{bi}]" if name else ""
-                out.extend(cyclic_decks.draw(b, k, name=b_tag))
-            elif k <= len(b):
-                out.extend(sample_rng.sample(b, k))
-            else:
-                out.extend(sample_rng.choices(b, k=k))
-        return out
 
     stab_buckets: list[Sequence[Observation]] = list(
         _group_buckets(
@@ -3063,6 +4113,21 @@ def run_presto_v6(
             protected=hl_protected,
             split_policy="presto_canonical_embargo",
         )
+        # Fail fast if any validation DIA/DDA comparison references a training qMS row (#271)
+        _w11_tr_store_tbl = getattr(getattr(w11_tr, "_row_store", None), "_table", None)
+        if (
+            _w11_tr_store_tbl is not None
+            and "observation_id" in _w11_tr_store_tbl.schema.names
+            and int(_w11_tr_store_tbl.num_rows) > 0
+        ):
+            assert_no_cross_partition_contrast_leaks(
+                _w11_tr_store_tbl["observation_id"].to_pylist(),
+                hl_train.contrasts_table,
+                contrast_split="validation",
+                contrast_types=("dia_vs_dda",),
+                split_policy="presto_canonical_embargo",
+                protected=hl_protected,
+            )
         w11_diadda_val = extract_dia_vs_dda_pairs_from_contrasts(
             hl_train.contrasts_table,
             split="validation",
@@ -3543,6 +4608,7 @@ def run_presto_v6(
         "stability_quarantine_enabled": True,
         "stability_clean_rows": len(stab_rows),
         "stability_quarantined_1014192_194": n_stab_quarantined,
+        "stability_merge_receipt": stab_merge_receipt,
         "staged_pools": pool_stats,
         "wave9_adapters_status": {
             "quantitative_apc_contrasts_v2": (
@@ -3575,6 +4641,16 @@ def run_presto_v6(
         stream_name="pdb_crystal_registers",
         cyclic_without_replacement=_cyc,
         seed=int(seed) + 519,
+    )
+    parsed_stage_fracs_list = [float(x.strip()) for x in str(stage_fracs).split(",") if x.strip()]
+    if len(parsed_stage_fracs_list) != 5:
+        raise ValueError(f"stage_fracs must have 5 comma-separated floats, got: {stage_fracs!r}")
+    parsed_stage_fracs: tuple[float, float, float, float, float] = (
+        parsed_stage_fracs_list[0],
+        parsed_stage_fracs_list[1],
+        parsed_stage_fracs_list[2],
+        parsed_stage_fracs_list[3],
+        parsed_stage_fracs_list[4],
     )
     batch_recipe = BatchRecipe.default_multipass_recipe(
         protected_core_famo=bool(protected_core_famo),
@@ -3614,13 +4690,45 @@ def run_presto_v6(
         ),
         "pdb_crystal_registers": len(crystal_pool),
     }
-    projected_epochs = batch_recipe.project_epoch_coverage(
-        _pool_sizes_for_proj, batch_size=int(batch_size), total_steps=int(steps)
-    )
-    print(
-        batch_recipe.format_projected_epoch_table(
-            _pool_sizes_for_proj, batch_size=int(batch_size), total_steps=int(steps)
+    step_allocator = RunnerBatchAllocator(
+        batch_recipe,
+        _pool_sizes_for_proj,
+        RunnerBatchAllocationConfig(
+            batch_size=int(batch_size),
+            total_steps=int(steps),
+            use_multipass_recipe=bool(use_multipass_recipe),
+            protected_core_famo=bool(protected_core_famo),
+            boost_cls2_ba=bool(boost_cls2_ba),
+            is_v8=bool(is_v8),
+            use_untyped_elution_ms=bool(untyped_elut_pool is not None),
+            use_wave10_shards=bool(use_wave10_shards),
+            use_wave11_shards=bool(use_wave11_shards),
+            balanced_wave11_phys=bool(balanced_wave11_phys),
+            scale_aux_with_batch_size=bool(scale_aux_with_batch_size),
+            progressive_curriculum=bool(progressive_curriculum),
+            stage_fracs=parsed_stage_fracs,
+            stage1b_mhc_weight=float(stage1b_mhc_weight),
+            apc_batch_size=int(apc_batch_size),
+            tcr_paired_batch_size=int(tcr_paired_batch_size),
+            nested_consistency_weight=float(nested_consistency_weight),
+            nested_batch_pairs=int(nested_batch_pairs),
+            quant_allele_diff_weight=float(quant_allele_diff_weight),
+            quant_allele_diff_pairs_i=int(quant_allele_diff_pairs_i),
+            quant_allele_diff_pairs_ii=int(quant_allele_diff_pairs_ii),
+            enzyme_contrast_weight=float(enzyme_contrast_weight),
+            q1_num_buckets=len(q1_buckets),
+            qabund_w10_rows=len(qabund_pool),
+            w11_run_count=len(w11_run_deck_pool),
+            w11_run_row_lengths=tuple(len(rb) for rb, _, _ in w11_run_buckets),
+            w11_phys_all_rows=len(w11_phys_all_pool),
+            w11_phys_bucket_count=len(w11_phys_buckets),
+            qad_i_rows=len(qad_sampler_i) if qad_sampler_i is not None else 0,
+            qad_ii_rows=len(qad_sampler_ii) if qad_sampler_ii is not None else 0,
         ),
+    )
+    projected_epochs = step_allocator.project_epoch_coverage()
+    print(
+        step_allocator.format_projected_epoch_table(),
         flush=True,
     )
     corpus_manifest["projected_epoch_coverage"] = projected_epochs
@@ -4153,42 +5261,12 @@ def run_presto_v6(
     stage_anchor: StageAnchorRegularizer | None = (
         StageAnchorRegularizer() if (is_v8 and float(stage_anchor_weight) > 0.0) else None
     )
-    parsed_stage_fracs_list = [float(x.strip()) for x in str(stage_fracs).split(",") if x.strip()]
-    if len(parsed_stage_fracs_list) != 5:
-        raise ValueError(f"stage_fracs must have 5 comma-separated floats, got: {stage_fracs!r}")
-    parsed_stage_fracs: tuple[float, float, float, float, float] = (
-        parsed_stage_fracs_list[0],
-        parsed_stage_fracs_list[1],
-        parsed_stage_fracs_list[2],
-        parsed_stage_fracs_list[3],
-        parsed_stage_fracs_list[4],
-    )
 
     def _build_cpu_step(step: int) -> dict[str, Any]:
         """Pure-CPU step assembly executed on the background prefetch worker."""
-        stg = (
-            resolve_v8_progressive_stage(
-                step,
-                steps,
-                stage_fracs=parsed_stage_fracs,
-                stage1b_mhc_weight=float(stage1b_mhc_weight),
-            )
-            if (is_v8 and progressive_curriculum)
-            else {
-                "stage_id": 0,
-                "stage_name": "joint",
-                "q14_lr_scale": 1.0,
-                "ms_dedicated_lr_scale": 1.0,
-                "mhc_pretrain_weight": 0.0,
-                "dia_dda_weight": 0.10 if use_wave11_shards else 0.0,
-                "enable_q0": True,
-                "enable_elution": True,
-                "enable_wave11_intensity": bool(use_wave11_shards),
-                "enable_tcell": True,
-                "enable_tcr": True,
-                "elution_stage_start": 1,
-            }
-        )
+        alloc = step_allocator.step_allocation(step)
+        stg = alloc.stage
+        ac = alloc.counts
         elut_step = max(1, step - int(stg["elution_stage_start"]) + 1)
         elut_total = max(1, steps - int(stg["elution_stage_start"]) + 1)
         hard_groups: list[tuple[str, list[Observation]]] = []
@@ -4196,66 +5274,97 @@ def run_presto_v6(
         hard_cache_parents: list[Observation] = []
         eff_k_hard = 0
 
+        aux_draws = sample_auxiliary_streams_for_step(
+            alloc,
+            rng=rng,
+            tc_paired_pool=tc_paired_pool,
+            yeast_pool=yeast_pool,
+            nk_pool=nk_pool,
+            qabund_pool=qabund_pool,
+            w11_run_sampler=_sample_wave11_runs,
+            w11_rt_pool=w11_rt_pool,
+            w11_im_pool=w11_im_pool,
+            w11_phys_all_pool=w11_phys_all_pool,
+            w11_phys_buckets=w11_phys_buckets,
+            crystal_pool=crystal_pool,
+            apc_pool=apc_pool,
+            w11_diadda_pool=w11_diadda_pool,
+            nested_sampler=nested_sampler,
+            qad_sampler_i=qad_sampler_i,
+            qad_sampler_ii=qad_sampler_ii,
+            w10_ms1_pos=w10_ms1_pos,
+            w10_ms1_neg=w10_ms1_neg,
+            draw_seq_fn=_draw_seq,
+            quant_allele_diff_hard_frac=float(quant_allele_diff_hard_frac),
+        )
+        apc_batch: list[Observation] = aux_draws["apc_batch"]
+        dia_dda_batch = aux_draws["dia_dda_batch"]
+        nested_batch: list[tuple[Observation, Observation]] = aux_draws["nested_batch"]
+        qad_batch: list[tuple[Observation, Observation]] = aux_draws["qad_batch"]
+
         if progressive_curriculum and not stg["enable_q0"]:
             # Stage 1 (MHC-free identifiability pre-anchor: Q1 cleavage/TAP + Q4 MS1 + bulk)
-            n_proc_s1 = max(32, int(round(batch_size * 0.50)))
-            n_bulk_s1 = max(16, int(round(batch_size * 0.25)))
+            n_proc_s1 = ac["antigen_processing_cleavage"]
+            n_bulk_s1 = ac["bulk_proteomics_digests"]
             raw_batch = (
-                _sample_stratified(q1_buckets, n_proc_s1) if q1_buckets else []
-            ) + rng.sample(bulk_rows, min(n_bulk_s1, len(bulk_rows)))
-            if use_wave10_shards and w10_ms1_pos and w10_ms1_neg:
-                n_ms_half = max(16, int(round(batch_size * 0.125)))
-                raw_batch.extend(rng.sample(w10_ms1_pos, min(n_ms_half, len(w10_ms1_pos))))
-                raw_batch.extend(rng.sample(w10_ms1_neg, min(n_ms_half, len(w10_ms1_neg))))
-            if use_wave11_shards and w11_phys_buckets:
-                for pb in rng.sample(w11_phys_buckets, min(3, len(w11_phys_buckets))):
-                    raw_batch.extend(rng.sample(pb, min(16, len(pb))))
+                (q1_proc_pool.sample(rng, n_proc_s1) if n_proc_s1 > 0 else [])
+                + (bulk_pool.sample(rng, n_bulk_s1) if n_bulk_s1 > 0 else [])
+                + aux_draws["raw_aux"]
+            )
             as_groups = []
             batch = list(raw_batch)
-            apc_batch: list[Observation] = []
             focal_g = 0.0
         elif progressive_curriculum and not stg["enable_elution"]:
             # Stage 2 (Q0 Binding & Stability warmup + gentle Stage 1 replay, zero elution/TC!)
-            n_aq1 = max(1, int(round(batch_size * 0.30)))
-            n_al1 = max(1, int(round(batch_size * 0.05)))
-            n_aq2 = max(1, int(round(batch_size * 0.32)))
-            n_al2 = max(1, int(round(batch_size * 0.05)))
-            n_st2 = max(1, int(round(batch_size * 0.16)))
-            n_pr2 = max(1, int(round(batch_size * 0.06))) if q1_proc_train else 0
-            n_bk2 = max(1, batch_size - n_aq1 - n_al1 - n_aq2 - n_al2 - n_st2 - n_pr2)
+            n_aq1 = ac["class1_quantitative_affinity"]
+            n_al1 = ac["class1_qualitative_binding"]
+            n_aq2 = ac["class2_quantitative_affinity"]
+            n_al2 = ac["class2_qualitative_binding"]
+            n_st2 = ac["peptide_mhc_stability"]
+            n_pr2 = ac["antigen_processing_cleavage"]
+            n_bk2 = ac["bulk_proteomics_digests"]
             raw_batch = (
                 (
-                    aff_qi_div.sample(rng, min(n_aq1, len(aff_qi_div)))
-                    if aff_qi_div is not None and len(aff_qi_div) > 0
-                    else rng.sample(aff_quant_i, min(n_aq1, len(aff_quant_i)))
+                    (
+                        aff_qi_div.sample(rng, min(n_aq1, len(aff_qi_div)))
+                        if aff_qi_div is not None and len(aff_qi_div) > 0
+                        else rng.sample(aff_quant_i, min(n_aq1, len(aff_quant_i)))
+                    )
+                    if n_aq1 > 0
+                    else []
                 )
                 + (
-                    aff_li_div.sample(rng, min(n_al1, len(aff_li_div)))
-                    if aff_li_div is not None and len(aff_li_div) > 0
-                    else rng.sample(aff_qual_i, min(n_al1, len(aff_qual_i)))
+                    (
+                        aff_li_div.sample(rng, min(n_al1, len(aff_li_div)))
+                        if aff_li_div is not None and len(aff_li_div) > 0
+                        else rng.sample(aff_qual_i, min(n_al1, len(aff_qual_i)))
+                    )
+                    if n_al1 > 0
+                    else []
                 )
                 + (
-                    aff_qii_div.sample(rng, min(n_aq2, len(aff_qii_div)))
-                    if aff_qii_div is not None and len(aff_qii_div) > 0
-                    else rng.sample(aff_quant_ii, min(n_aq2, len(aff_quant_ii)))
+                    (
+                        aff_qii_div.sample(rng, min(n_aq2, len(aff_qii_div)))
+                        if aff_qii_div is not None and len(aff_qii_div) > 0
+                        else rng.sample(aff_quant_ii, min(n_aq2, len(aff_quant_ii)))
+                    )
+                    if n_aq2 > 0
+                    else []
                 )
                 + (
-                    aff_lii_div.sample(rng, min(n_al2, len(aff_lii_div)))
-                    if aff_lii_div is not None and len(aff_lii_div) > 0
-                    else rng.sample(aff_qual_ii, min(n_al2, len(aff_qual_ii)))
+                    (
+                        aff_lii_div.sample(rng, min(n_al2, len(aff_lii_div)))
+                        if aff_lii_div is not None and len(aff_lii_div) > 0
+                        else rng.sample(aff_qual_ii, min(n_al2, len(aff_qual_ii)))
+                    )
+                    if n_al2 > 0
+                    else []
                 )
-                + _sample_sqrt_stratified(stab_buckets, n_st2)
-                + (_sample_stratified(q1_buckets, n_pr2) if n_pr2 > 0 else [])
-                + rng.sample(bulk_rows, min(n_bk2, len(bulk_rows)))
+                + (stab_pool.sample(rng, n_st2) if n_st2 > 0 else [])
+                + (q1_proc_pool.sample(rng, n_pr2) if n_pr2 > 0 else [])
+                + (bulk_pool.sample(rng, n_bk2) if n_bk2 > 0 else [])
+                + aux_draws["raw_aux"]
             )
-            if use_wave10_shards:
-                if w10_yeast_buckets:
-                    raw_batch.extend(_sample_stratified(w10_yeast_buckets, 48))
-                if w10_ms1_pos and w10_ms1_neg:
-                    raw_batch.extend(rng.sample(w10_ms1_pos, min(12, len(w10_ms1_pos))))
-                    raw_batch.extend(rng.sample(w10_ms1_neg, min(12, len(w10_ms1_neg))))
-            if crystal_rows:
-                raw_batch.extend(rng.sample(crystal_rows, min(16, len(crystal_rows))))
             as_anchors = 24 if batch_size >= 512 else 16
             as_negs = 20 if batch_size >= 512 else 16
             as_groups = allele_swap_pool.sample_groups(
@@ -4267,108 +5376,30 @@ def run_presto_v6(
             batch = list(raw_batch) + [
                 r for r in synth_aug[len(raw_batch) :] if len(r.peptide) >= 5
             ]
-            apc_batch = []
             focal_g = 0.0
         else:
             # Joint mode OR Progressive Stages 3 / 4 / 5
-            n_bulk_recipe = 1
-            if bool(use_multipass_recipe):
-                rc = batch_recipe.compute_step_counts(
-                    int(batch_size), available_streams=_pool_sizes_for_proj, total_steps=int(steps)
-                )
-                n_elut_i = rc["class1_elution_ms"]
-                n_elut_ii = rc["class2_elution_ms"]
-                n_elut_untyped = rc.get("untyped_elution_ms", 0)
-                n_aff_qi = rc["class1_quantitative_affinity"]
-                n_aff_li = rc["class1_qualitative_binding"]
-                n_aff_qii = rc["class2_quantitative_affinity"]
-                n_aff_lii = rc["class2_qualitative_binding"]
-                n_stab = rc["peptide_mhc_stability"]
-                n_tc_i = rc["class1_tcell_response"] if stg["enable_tcell"] else 0
-                n_tc_ii = rc["class2_tcell_response"] if stg["enable_tcell"] else 0
-                n_proc = rc["antigen_processing_cleavage"] if q1_proc_train else 0
-                n_bulk_recipe = rc["bulk_proteomics_digests"]
-            elif protected_core_famo:
-                # Legacy core-heavy batch mix
-                n_elut_i = max(1, int(round(batch_size * (0.23 if boost_cls2_ba else 0.25))))
-                n_elut_ii = max(1, int(round(batch_size * (0.23 if boost_cls2_ba else 0.25))))
-                n_elut_untyped = (
-                    max(1, int(round(batch_size * 0.04))) if untyped_elut_pool is not None else 0
-                )
-                n_aff_qi = max(1, int(round(batch_size * 0.14)))
-                n_aff_li = max(1, int(round(batch_size * 0.02)))
-                n_aff_qii = max(1, int(round(batch_size * (0.20 if boost_cls2_ba else 0.16))))
-                n_aff_lii = max(1, int(round(batch_size * 0.02)))
-                n_stab = max(1, int(round(batch_size * 0.08)))
-                n_tc_i = max(1, int(round(batch_size * 0.04))) if stg["enable_tcell"] else 0
-                n_tc_ii = max(1, int(round(batch_size * 0.03))) if stg["enable_tcell"] else 0
-                n_proc = max(1, int(round(batch_size * 0.03))) if q1_proc_train else 0
-            else:
-                n_elut_i = max(1, int(round(batch_size * 0.22)))
-                n_elut_ii = max(1, int(round(batch_size * (0.22 if is_v8 else 0.20))))
-                n_elut_untyped = (
-                    max(1, int(round(batch_size * 0.04))) if untyped_elut_pool is not None else 0
-                )
-                # Balanced quant/qual split (boosted Class II quant & clean stab for V8)
-                n_aff_qi = max(1, int(round(batch_size * 0.12)))
-                n_aff_li = max(1, int(round(batch_size * 0.03)))
-                n_aff_qii = max(1, int(round(batch_size * (0.14 if is_v8 else 0.11))))
-                n_aff_lii = max(1, int(round(batch_size * 0.03)))
-                n_stab = max(1, int(round(batch_size * (0.10 if is_v8 else 0.08))))
-                n_tc_i = max(1, int(round(batch_size * 0.07))) if stg["enable_tcell"] else 0
-                n_tc_ii = max(1, int(round(batch_size * 0.07))) if stg["enable_tcell"] else 0
-                proc_frac = 0.06 if len(q1_buckets) >= 5 else 0.04
-                n_proc = max(1, int(round(batch_size * proc_frac))) if q1_proc_train else 0
-            if not stg["enable_tcell"]:
-                # Stage 3: reallocate unused T-cell slots to elution & Class II affinity
-                extra_s3 = max(0, int(round(batch_size * 0.07)))
-                n_elut_i += extra_s3 // 3
-                n_elut_ii += extra_s3 // 3
-                n_aff_qii += extra_s3 - 2 * (extra_s3 // 3)
-            if bool(use_multipass_recipe):
-                n_bulk = max(1, int(n_bulk_recipe))
-                used_prim = (
-                    n_elut_i
-                    + n_elut_ii
-                    + n_elut_untyped
-                    + n_aff_qi
-                    + n_aff_li
-                    + n_aff_qii
-                    + n_aff_lii
-                    + n_stab
-                    + n_tc_i
-                    + n_tc_ii
-                    + n_proc
-                    + n_bulk
-                )
-                surplus = max(0, int(batch_size) - used_prim)
-                if surplus > 0:
-                    # Reinvest budget saved from epoch-capped small pools into huge MS elution pools
-                    n_elut_i += surplus // 2
-                    n_elut_ii += surplus - (surplus // 2)
-            else:
-                n_bulk = max(
-                    1,
-                    batch_size
-                    - n_elut_i
-                    - n_elut_ii
-                    - n_elut_untyped
-                    - n_aff_qi
-                    - n_aff_li
-                    - n_aff_qii
-                    - n_aff_lii
-                    - n_stab
-                    - n_tc_i
-                    - n_tc_ii
-                    - n_proc,
-                )
+            n_elut_i = ac["class1_elution_ms"]
+            n_elut_ii = ac["class2_elution_ms"]
+            n_elut_untyped = ac["untyped_elution_ms"]
+            n_aff_qi = ac["class1_quantitative_affinity"]
+            n_aff_li = ac["class1_qualitative_binding"]
+            n_aff_qii = ac["class2_quantitative_affinity"]
+            n_aff_lii = ac["class2_qualitative_binding"]
+            n_stab = ac["peptide_mhc_stability"]
+            n_tc_i = ac["class1_tcell_response"]
+            n_tc_ii = ac["class2_tcell_response"]
+            n_proc = ac["antigen_processing_cleavage"]
+            n_bulk = ac["bulk_proteomics_digests"]
             n_e2_req = min(n_elut_ii, len(elut_ii))
             use_mono_e2 = (
                 float(monoallelic_cls2_warmup_frac) > 0.0
                 and len(elut_ii_mono) >= max(32, n_e2_req)
                 and elut_step < int(float(monoallelic_cls2_warmup_frac) * elut_total)
             )
-            if elut_ii_div is not None:
+            if n_e2_req <= 0:
+                elut_ii_batch: list[Observation] = []
+            elif elut_ii_div is not None:
                 if use_mono_e2:
                     prog_m = float(elut_step) / float(
                         max(1, int(float(monoallelic_cls2_warmup_frac) * elut_total))
@@ -4498,18 +5529,16 @@ def run_presto_v6(
                 )
             tc_i_pool_eff = tc_i_pool if stg["enable_tcr"] else tc_i_pop_pool
             tc_ii_pool_eff = tc_ii_pool if stg["enable_tcr"] else tc_ii_pop_pool
-            bulk_batch = (
-                bulk_pool.sample(rng, max(16, n_bulk))
-                if (float(enzyme_contrast_weight) > 0.0 and len(bulk_pool) > 0)
-                else bulk_pool.sample(rng, n_bulk)
-            )
+            bulk_batch = bulk_pool.sample(rng, n_bulk) if n_bulk > 0 else []
             untyped_batch = (
                 untyped_elut_pool.sample(rng, n_elut_untyped)
                 if (untyped_elut_pool is not None and n_elut_untyped > 0)
                 else []
             )
-            if elut_i_mono_div is not None and elut_i_multi_div is not None:
-                n_e1_req = min(n_elut_i, len(elut_i))
+            n_e1_req = min(n_elut_i, len(elut_i))
+            if n_e1_req <= 0:
+                elut_i_batch: list[Observation] = []
+            elif elut_i_mono_div is not None and elut_i_multi_div is not None:
                 if len(elut_i_mono_div) > 0 and len(elut_i_multi_div) > 0:
                     n_e1_m = max(1, min(n_e1_req, int(round(n_e1_req * float(elut_i_mono_frac)))))
                     n_e1_p = max(0, n_e1_req - n_e1_m)
@@ -4521,82 +5550,66 @@ def run_presto_v6(
                 else:
                     elut_i_batch = elut_i_multi_div.sample(rng, n_e1_req)
             else:
-                elut_i_batch = _draw_seq(elut_i, n_elut_i, rng, name="elut_i")
+                elut_i_batch = _draw_seq(elut_i, n_e1_req, rng, name="elut_i")
             raw_batch = (
                 elut_i_batch
                 + elut_ii_batch
                 + untyped_batch
                 + (
-                    aff_qi_div.sample(rng, min(n_aff_qi, len(aff_qi_div)))
-                    if aff_qi_div is not None and len(aff_qi_div) > 0
-                    else _draw_seq(aff_quant_i, n_aff_qi, rng, name="aff_quant_i")
-                )
-                + (
-                    aff_li_div.sample(rng, min(n_aff_li, len(aff_li_div)))
-                    if aff_li_div is not None and len(aff_li_div) > 0
-                    else _draw_seq(aff_qual_i, n_aff_li, rng, name="aff_qual_i")
+                    (
+                        aff_qi_div.sample(rng, min(n_aff_qi, len(aff_qi_div)))
+                        if aff_qi_div is not None and len(aff_qi_div) > 0
+                        else _draw_seq(aff_quant_i, n_aff_qi, rng, name="aff_quant_i")
+                    )
+                    if n_aff_qi > 0
+                    else []
                 )
                 + (
                     (
-                        aff_qii_div.sample_blocks(
-                            rng,
-                            min(n_aff_qii, len(aff_qii_div)),
-                            block_size=(
-                                int(aff_qii_block_size)
-                                if int(aff_qii_block_size) > 0
-                                else (4 if bool(use_multipass_recipe) else 1)
-                            ),
-                        )
-                        if (int(aff_qii_block_size) > 1 or bool(use_multipass_recipe))
-                        else aff_qii_div.sample(rng, min(n_aff_qii, len(aff_qii_div)))
+                        aff_li_div.sample(rng, min(n_aff_li, len(aff_li_div)))
+                        if aff_li_div is not None and len(aff_li_div) > 0
+                        else _draw_seq(aff_qual_i, n_aff_li, rng, name="aff_qual_i")
                     )
-                    if aff_qii_div is not None and len(aff_qii_div) > 0
-                    else _draw_seq(aff_quant_ii, n_aff_qii, rng, name="aff_quant_ii")
+                    if n_aff_li > 0
+                    else []
                 )
                 + (
-                    aff_lii_div.sample(rng, min(n_aff_lii, len(aff_lii_div)))
-                    if aff_lii_div is not None and len(aff_lii_div) > 0
-                    else _draw_seq(aff_qual_ii, n_aff_lii, rng, name="aff_qual_ii")
+                    (
+                        (
+                            aff_qii_div.sample_blocks(
+                                rng,
+                                min(n_aff_qii, len(aff_qii_div)),
+                                block_size=(
+                                    int(aff_qii_block_size)
+                                    if int(aff_qii_block_size) > 0
+                                    else (4 if bool(use_multipass_recipe) else 1)
+                                ),
+                            )
+                            if (int(aff_qii_block_size) > 1 or bool(use_multipass_recipe))
+                            else aff_qii_div.sample(rng, min(n_aff_qii, len(aff_qii_div)))
+                        )
+                        if aff_qii_div is not None and len(aff_qii_div) > 0
+                        else _draw_seq(aff_quant_ii, n_aff_qii, rng, name="aff_quant_ii")
+                    )
+                    if n_aff_qii > 0
+                    else []
                 )
-                + stab_pool.sample(rng, n_stab)
+                + (
+                    (
+                        aff_lii_div.sample(rng, min(n_aff_lii, len(aff_lii_div)))
+                        if aff_lii_div is not None and len(aff_lii_div) > 0
+                        else _draw_seq(aff_qual_ii, n_aff_lii, rng, name="aff_qual_ii")
+                    )
+                    if n_aff_lii > 0
+                    else []
+                )
+                + (stab_pool.sample(rng, n_stab) if n_stab > 0 else [])
                 + (tc_i_pool_eff.sample(rng, n_tc_i) if n_tc_i > 0 else [])
                 + (tc_ii_pool_eff.sample(rng, n_tc_ii) if n_tc_ii > 0 else [])
                 + (q1_proc_pool.sample(rng, n_proc) if n_proc > 0 else [])
                 + bulk_batch
+                + aux_draws["raw_aux"]
             )
-            if stg["enable_tcr"] and len(tc_paired_pool) > 0:
-                n_tp = max(1, int(round(int(tcr_paired_batch_size) * aux_scale)))
-                raw_batch.extend(tc_paired_pool.sample(rng, n_tp))
-            if use_wave10_shards:
-                if len(yeast_pool) > 0:
-                    n_yeast_base = (
-                        72 if bool(use_multipass_recipe) else (48 if protected_core_famo else 80)
-                    )
-                    n_yeast = max(1, int(round(n_yeast_base * aux_scale)))
-                    raw_batch.extend(yeast_pool.sample(rng, n_yeast))
-                if w10_ms1_pos and w10_ms1_neg:
-                    n_ms1 = max(1, int(round(16 * aux_scale)))
-                    raw_batch.extend(_draw_seq(w10_ms1_pos, n_ms1, rng, name="w10_ms1_pos"))
-                    raw_batch.extend(_draw_seq(w10_ms1_neg, n_ms1, rng, name="w10_ms1_neg"))
-                if len(nk_pool) > 0 and stg["enable_tcell"]:
-                    n_nk = max(1, int(round((24 if protected_core_famo else 32) * aux_scale)))
-                    raw_batch.extend(nk_pool.sample(rng, n_nk))
-                if len(qabund_pool) > 0:
-                    n_qa = max(1, int(round((16 if protected_core_famo else 24) * aux_scale)))
-                    raw_batch.extend(qabund_pool.sample(rng, n_qa))
-            if use_wave11_shards and stg["enable_wave11_intensity"] and len(w11_run_deck_pool) > 0:
-                n_w11_runs = max(2, int(round(2 * aux_scale)))
-                raw_batch.extend(_sample_wave11_runs(n_runs=n_w11_runs, max_per_run=16))
-            if use_wave11_shards and len(w11_phys_all_pool) > 0:
-                if balanced_wave11_phys:
-                    # Guaranteed 32*aux_scale RT + 32*aux_scale IM rows every step via cyclic runs
-                    n_phys_rows = max(32, int(round(32 * aux_scale)))
-                    raw_batch.extend(w11_rt_pool.sample(rng, n_phys_rows))
-                    raw_batch.extend(w11_im_pool.sample(rng, n_phys_rows))
-                else:
-                    raw_batch.extend(w11_phys_all_pool.sample(rng, 24))
-            if len(crystal_pool) > 0:
-                raw_batch.extend(crystal_pool.sample(rng, 16))
             # Smart cross-allele MS binding InfoNCE groups (pure Q0 pocket specificity)
             as_anchors = max(16, int(round(24 * aux_scale))) if batch_size >= 512 else 16
             as_negs = 20 if batch_size >= 512 else 16
@@ -4628,8 +5641,6 @@ def run_presto_v6(
                         )
                 else:
                     hard_cache_parents = list(matched_parents)
-            n_apc_eff = max(1, int(round(int(apc_batch_size) * aux_scale)))
-            apc_batch = apc_pool.sample(rng, n_apc_eff) if len(apc_pool) > 0 else []
             focal_g = 0.0 if elut_step < int(0.30 * elut_total) else 1.5
 
         mhc_pre_batch = (
@@ -4637,40 +5648,6 @@ def run_presto_v6(
             if (mhc_catalog and float(stg["mhc_pretrain_weight"]) > 0.0)
             else []
         )
-        n_diadda_eff = max(1, int(round(64 * aux_scale)))
-        dia_dda_batch = (
-            w11_diadda_pool.sample(rng, n_diadda_eff)
-            if (
-                use_wave11_shards
-                and len(w11_diadda_pool) > 0
-                and float(stg["dia_dda_weight"]) > 0.0
-            )
-            else []
-        )
-        n_nested_eff = max(1, int(round(int(nested_batch_pairs) * aux_scale)))
-        nested_batch: list[tuple[Observation, Observation]] = (
-            nested_sampler.sample(rng, n_nested_eff)
-            if (nested_sampler is not None and len(nested_sampler) > 0 and stg["enable_elution"])
-            else []
-        )
-        qad_batch: list[tuple[Observation, Observation]] = []
-        if stg["enable_q0"] and float(quant_allele_diff_weight) > 0.0:
-            if qad_sampler_i is not None and len(qad_sampler_i) > 0:
-                qad_batch.extend(
-                    qad_sampler_i.sample(
-                        rng,
-                        max(1, int(round(int(quant_allele_diff_pairs_i) * aux_scale))),
-                        hard_close_fraction=float(quant_allele_diff_hard_frac),
-                    )
-                )
-            if qad_sampler_ii is not None and len(qad_sampler_ii) > 0:
-                qad_batch.extend(
-                    qad_sampler_ii.sample(
-                        rng,
-                        max(1, int(round(int(quant_allele_diff_pairs_ii) * aux_scale))),
-                        hard_close_fraction=float(quant_allele_diff_hard_frac),
-                    )
-                )
         teacher_batch: list[TeacherDistillRecord] = (
             teacher_pool.sample(rng, int(teacher_distill_batch_size))
             if (teacher_pool is not None and len(teacher_pool) > 0 and stg["enable_q0"])
