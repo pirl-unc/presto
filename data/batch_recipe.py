@@ -611,6 +611,7 @@ class BatchRecipe:
                 stratum_temperature=0.50,
                 examples_per_stratum_block=1,
                 batch_fraction=bulk_f,
+                min_rows_per_step=16,
             ),
             BatchStreamConfig(
                 stream_name="apc_perturbation_contrasts",

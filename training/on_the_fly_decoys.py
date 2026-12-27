@@ -1454,8 +1454,8 @@ class OnTheFlyElutionDecoySampler:
 
         cls2_cap = self.k_hard_cls2_max if k_hard_cls2_max is None else max(0, int(k_hard_cls2_max))
 
-        # 1. Group eligible elution positives by (mhc_class, proteome_key, (len_lo, len_hi))
-        GroupKey = tuple[str, str, tuple[int, int]]
+        # 1. Group eligible elution positives by (mhc_class, proteome_key, len_bucket, delivery)
+        GroupKey = tuple[str, str, tuple[int, int], str]
         group_rows: dict[GroupKey, list[Observation]] = {}
         group_alleles: dict[GroupKey, dict[tuple[str, str, bool | None], Any]] = {}
         for row in rows:
@@ -1473,7 +1473,10 @@ class OnTheFlyElutionDecoySampler:
                 continue
             prot_key = self._resolve_proteome_key(row)
             lbkt = self._hnm_length_bucket(mhc_class, len(row.peptide))
-            gk: GroupKey = (mhc_class, prot_key, lbkt)
+            deliv_k = (
+                "peptide" if row.context.delivery in ("peptide", "preformed_pmhc") else "endogenous"
+            )
+            gk: GroupKey = (mhc_class, prot_key, lbkt, deliv_k)
             group_rows.setdefault(gk, []).append(row)
             amap = group_alleles.setdefault(gk, {})
             for m in row.mhc:
@@ -1490,7 +1493,7 @@ class OnTheFlyElutionDecoySampler:
         probe_keys: list[tuple[GroupKey, int, tuple[str, str, bool | None]]] = []
 
         for gk, g_rows in group_rows.items():
-            mhc_class, prot_key, (len_lo, len_hi) = gk
+            mhc_class, prot_key, (len_lo, len_hi), deliv_k = gk
             fallback_lengths = (
                 self.unified_lengths
                 if self.unified_lengths is not None
@@ -1563,7 +1566,7 @@ class OnTheFlyElutionDecoySampler:
                             qualifier="=",
                             split="train",
                             context=Context(
-                                delivery="endogenous",
+                                delivery=deliv_k,
                                 source_n=sn or None,
                                 source_c=sc or None,
                                 n_terminus=bool(nt),

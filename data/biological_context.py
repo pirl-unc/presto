@@ -1,0 +1,513 @@
+"""Single source of truth for Hitlist biological sample context extraction.
+
+Centralizes translation of Hitlist sample metadata (``cell_line_name``, ``source_tissue``,
+``active_machinery``, ``absent_machinery``, ``cytokines``, ``perturbation_target``,
+``perturbation_mode``, ``digestion_enzyme``, ``delivery_mode``, ``temperature_c``,
+``ph``, ``incubation_time_min``) into Presto biological context so single-arm streams
+(``arrow_pool.py``), paired comparisons (``corpus_loader.py``), and indirect 2x2
+double-differences (``ms_intensity_pairs.py``) share identical semantics.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+import math
+from typing import Any
+
+from .biology_sequences import is_canonical_cytokine_token, offline_context_signature
+
+_KO_PERTURBATION_MODES: frozenset[str] = frozenset(
+    {"knockout", "knockdown", "ko", "kd", "loss_of_function", "depletion", "absent_vs_present"}
+)
+
+_DELIVERY_MAP: dict[str, str] = {
+    "endogenous": "endogenous",
+    "endogenous_processed": "endogenous",
+    "protein": "protein",
+    "whole_protein": "protein",
+    "whole_protein_or_organism": "protein",
+    "peptide": "peptide",
+    "exogenous_peptide": "peptide",
+    "exogenous": "peptide",
+    "preformed_pmhc": "preformed_pmhc",
+    "preformed_pmhc_multimer": "preformed_pmhc",
+    "multimer": "preformed_pmhc",
+    "tetramer": "preformed_pmhc",
+    "unknown": "unknown",
+}
+
+# Canonical physiological cell-type mapping aligned with PrestoV8._CANONICAL_CELL_TYPES
+_DIRECT_CELL_TYPE_ALIASES: dict[str, str] = {
+    "ebv_lcl": "ebv_lcl",
+    "b_lcl": "ebv_lcl",
+    "lcl": "ebv_lcl",
+    "b_cell": "b_cell",
+    "b cell": "b_cell",
+    "b-cell": "b_cell",
+    "lymphoblast": "ebv_lcl",
+    "lymphoblastoid": "ebv_lcl",
+    "modc": "modc",
+    "dendritic_cell": "modc",
+    "dendritic cell": "modc",
+    "dc": "modc",
+    "macrophage": "macrophage_monocyte",
+    "macrophage_monocyte": "macrophage_monocyte",
+    "monocyte": "macrophage_monocyte",
+    "pbmc": "pbmc_leukocyte",
+    "pbmc_leukocyte": "pbmc_leukocyte",
+    "mononuclear cell": "pbmc_leukocyte",
+    "lymphocyte": "pbmc_leukocyte",
+    "plasma cell": "b_cell",
+    "t_cell": "t_cell_lineage",
+    "t cell": "t_cell_lineage",
+    "t_cell_lineage": "t_cell_lineage",
+    "t2": "t2_tap_deficient",
+    "t2_tap_deficient": "t2_tap_deficient",
+    "melanocyte": "melanoma",
+    "melanoma": "melanoma",
+    "carcinoma": "carcinoma",
+    "epithelial cell": "carcinoma",
+    "endothelial cell": "healthy_tissue",
+    "healthy_tissue": "healthy_tissue",
+    "glioma_neural_tumor": "glioma_neural_tumor",
+    "sarcoma_stromal_tumor": "sarcoma_stromal_tumor",
+    "hematologic_tumor": "hematologic_tumor",
+    "tumor_unspecified": "tumor_unspecified",
+    "monoallelic_line": "monoallelic_line",
+    "tumor_target": "tumor_target",
+    "none_multimer": "none_multimer",
+}
+
+_CELL_LINE_EXACT_TO_CANONICAL: dict[str, str] = {
+    # EBV-transformed B-LCL / B-cell lines
+    "jy": "ebv_lcl",
+    "c1r": "ebv_lcl",
+    "721.221": "ebv_lcl",
+    "b721.221": "ebv_lcl",
+    "raji": "ebv_lcl",
+    "daudi": "ebv_lcl",
+    "granta-519": "ebv_lcl",
+    "je6.1": "t_cell_lineage",
+    "jurkat": "t_cell_lineage",
+    "sup-t1": "t_cell_lineage",
+    "molt-4": "t_cell_lineage",
+    "cem": "t_cell_lineage",
+    "t2": "t2_tap_deficient",
+    # Myeloid / hematologic lines
+    "thp-1": "macrophage_monocyte",
+    "thp1": "macrophage_monocyte",
+    "u937": "macrophage_monocyte",
+    "u-937": "macrophage_monocyte",
+    "mutz-3": "modc",
+    "k562": "hematologic_tumor",
+    "k-562": "hematologic_tumor",
+    "hap1": "hematologic_tumor",
+    "mv4-11": "hematologic_tumor",
+    "hl-60": "hematologic_tumor",
+    "p815": "hematologic_tumor",
+    "el4": "t_cell_lineage",
+    "rma": "t_cell_lineage",
+    "rma-s": "t2_tap_deficient",
+    "avol-1": "hematologic_tumor",
+    # Melanoma lines
+    "a375": "melanoma",
+    "a2058": "melanoma",
+    "sk-mel-28": "melanoma",
+    "sk-mel-5": "melanoma",
+    "mewo": "melanoma",
+    "mel624": "melanoma",
+    "fm82": "melanoma",
+    "fm93/2": "melanoma",
+    "wm266-4": "melanoma",
+    "b16": "melanoma",
+    "b16-f10": "melanoma",
+    # Carcinoma / epithelial lines
+    "hela": "carcinoma",
+    "hek293": "carcinoma",
+    "hek293t": "carcinoma",
+    "293t": "carcinoma",
+    "a549": "carcinoma",
+    "a431": "carcinoma",
+    "mcf7": "carcinoma",
+    "mcf-7": "carcinoma",
+    "mda-mb-231": "carcinoma",
+    "hct116": "carcinoma",
+    "ht-29": "carcinoma",
+    "sw480": "carcinoma",
+    "colo205": "carcinoma",
+    "pc-3": "carcinoma",
+    "lncap": "carcinoma",
+    "hepg2": "carcinoma",
+    "huh7": "carcinoma",
+    "panc-1": "carcinoma",
+    "ovcar-3": "carcinoma",
+    "sk-ov-3": "carcinoma",
+    "rcc": "carcinoma",
+    "ct26": "carcinoma",
+    "mc38": "carcinoma",
+    "4t1": "carcinoma",
+    # Glioma / neural
+    "u87": "glioma_neural_tumor",
+    "u87mg": "glioma_neural_tumor",
+    "u251": "glioma_neural_tumor",
+    "t98g": "glioma_neural_tumor",
+    # Sarcoma / stromal
+    "u2os": "sarcoma_stromal_tumor",
+    "saos-2": "sarcoma_stromal_tumor",
+    "ht1080": "sarcoma_stromal_tumor",
+    "nih3t3": "healthy_tissue",
+}
+
+_SOURCE_TISSUE_TO_CANONICAL: dict[str, str] = {
+    "blood_immune": "pbmc_leukocyte",
+    "blood": "pbmc_leukocyte",
+    "spleen": "pbmc_leukocyte",
+    "lymph_node": "pbmc_leukocyte",
+    "bone_marrow": "hematologic_tumor",
+    "thymus": "t_cell_lineage",
+    "skin": "melanoma",
+    "brain_cns": "glioma_neural_tumor",
+    "peripheral_nervous": "glioma_neural_tumor",
+    "lung": "carcinoma",
+    "liver": "carcinoma",
+    "kidney": "carcinoma",
+    "pancreas": "carcinoma",
+    "gi_tract": "carcinoma",
+    "breast": "carcinoma",
+    "bladder": "carcinoma",
+    "endocrine": "carcinoma",
+    "upper_aerodigestive": "carcinoma",
+    "reproductive_female": "carcinoma",
+    "reproductive_male": "carcinoma",
+    "reproductive_privileged": "healthy_tissue",
+    "heart": "healthy_tissue",
+    "muscle": "healthy_tissue",
+    "vascular": "healthy_tissue",
+    "bone_connective": "sarcoma_stromal_tumor",
+}
+
+
+def split_semicolon_tokens(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple)):
+        return [str(x).strip() for x in raw if str(x or "").strip()]
+    s = str(raw).strip()
+    if not s:
+        return []
+    sep = ";" if ";" in s else ","
+    return [tok.strip() for tok in s.split(sep) if tok.strip()]
+
+
+def canonicalize_cell_type(
+    *,
+    cell_type: str | None = None,
+    cell_line_name: str | None = None,
+    source_tissue: str | None = None,
+) -> str | None:
+    """Map explicit ``cell_type``, ``cell_line_name``, or ``source_tissue`` to canonical labels."""
+    for raw in (cell_type, cell_line_name):
+        if not raw:
+            continue
+        s = str(raw).strip().lower()
+        if not s or s in ("none", "unknown", "unspecified", "unknown/unspecified", "other"):
+            continue
+        hit = _DIRECT_CELL_TYPE_ALIASES.get(s) or _CELL_LINE_EXACT_TO_CANONICAL.get(s)
+        if hit:
+            return hit
+        # Prefix / substring heuristics for common cell line families (e.g. "721.221-Cas9", "B-LCL")
+        if "721.221" in s or "b-lcl" in s or "blcl" in s or "ebv" in s or "lcl" in s:
+            return "ebv_lcl"
+        if "melanoma" in s or "sk-mel" in s or s.startswith("mel"):
+            return "melanoma"
+        if "glioma" in s or "glioblastoma" in s or "gbm" in s:
+            return "glioma_neural_tumor"
+        if "sarcoma" in s:
+            return "sarcoma_stromal_tumor"
+        if "leukemia" in s or "lymphoma" in s or "myeloma" in s or "aml" in s or "cll" in s:
+            return "hematologic_tumor"
+        if "dendritic" in s or "modc" in s:
+            return "modc"
+        if "macrophage" in s or "monocyte" in s:
+            return "macrophage_monocyte"
+        if "pbmc" in s:
+            return "pbmc_leukocyte"
+        if "t cell" in s or "t-cell" in s or "jurkat" in s:
+            return "t_cell_lineage"
+        if "b cell" in s or "b-cell" in s:
+            return "b_cell"
+        if "carcinoma" in s or "hela" in s or "hek293" in s or "epithelial" in s:
+            return "carcinoma"
+    if source_tissue:
+        st = str(source_tissue).strip().lower().replace(" ", "_")
+        if st in _SOURCE_TISSUE_TO_CANONICAL:
+            return _SOURCE_TISSUE_TO_CANONICAL[st]
+    return None
+
+
+def infer_processing_enzyme(
+    *,
+    raw_enzyme: Any = None,
+    active_toks: list[str] | tuple[str, ...] = (),
+    dataset_id: str = "",
+    run_group_id: str = "",
+    processing_pathway: str = "",
+    raw_endpoint: str = "",
+) -> str | None:
+    """Resolve canonical processing protease/transporter name from Hitlist sample metadata."""
+    if raw_enzyme and str(raw_enzyme).strip():
+        return str(raw_enzyme).strip().lower()
+    ds = str(dataset_id or "").lower()
+    rg = str(run_group_id or "").lower()
+    pw = str(processing_pathway or "").lower()
+    ep = str(raw_endpoint or "").lower()
+    act = {str(t).strip().lower() for t in active_toks if str(t or "").strip()}
+    if ep in ("tap_ic50", "tap_transport", "tap_affinity") or "tap" in pw:
+        return "tap"
+    for cat in ("ctsb", "ctsd", "ctse", "ctsg", "ctsk", "ctsl", "ctss", "ctsv", "lgmn"):
+        if cat in act or cat in rg:
+            return cat
+    if "erap1" in act or "erap1" in rg:
+        return "erap1"
+    if "erap2" in act or "erap2" in rg:
+        return "erap2"
+    if "irap" in act or "lnpep" in act or "irap" in rg:
+        return "irap"
+    if "erap" in ep or "erap" in ds or "erap" in pw:
+        return "erap1"
+    if any(k in act for k in ("psmb8", "psmb9", "psmb10", "i20s")) or "i20s" in rg:
+        return "i20s"
+    if any(k in act for k in ("psmb5", "psmb6", "psmb7", "c20s")) or "c20s" in rg:
+        return "c20s"
+    if "proteasome" in ep or "proteasome" in pw or "proteasome" in act or "soh2024" in ds:
+        return "proteasome"
+    for bulk_enz in ("trypsin", "chymotrypsin", "gluc", "lysc", "aspn", "argc"):
+        if bulk_enz in rg or bulk_enz in ds:
+            return bulk_enz
+    return None
+
+
+def canonicalize_delivery(raw_delivery: Any, *, override: str | None = None) -> str | None:
+    if override:
+        return override
+    if not raw_delivery:
+        return None
+    s = str(raw_delivery).strip().lower()
+    mapped = _DELIVERY_MAP.get(s, str(raw_delivery).strip())
+    if mapped in ("endogenous", "protein", "peptide", "preformed_pmhc", "unknown"):
+        return mapped
+    return None
+
+
+@dataclass(frozen=True)
+class SampleBiology:
+    """Canonical biological state extracted from one Hitlist sample row."""
+
+    components: dict[str, dict[str, Any]] = field(default_factory=dict)
+    cytokines: dict[str, dict[str, Any]] = field(default_factory=dict)
+    interventions: dict[str, dict[str, Any]] = field(default_factory=dict)
+    enzyme: str | None = None
+    cell_type: str | None = None
+    delivery: str | None = None
+    preparation: dict[str, float] = field(default_factory=dict)
+    preparation_units: dict[str, str] = field(default_factory=dict)
+    processing_pathway: str = ""
+
+    def signature(self) -> tuple[Any, ...]:
+        return offline_context_signature(
+            interventions=self.interventions,
+            cytokines=self.cytokines,
+            components=self.components,
+            enzyme=self.enzyme,
+            preparation=self.preparation,
+        )
+
+
+def extract_sample_biology(
+    row: Mapping[str, Any],
+    *,
+    include_perturbation_mapping: bool = False,
+    delivery_override: str | None = None,
+) -> SampleBiology:
+    """Extract canonical biological state from a Hitlist sample or joined fact row."""
+    active_toks = split_semicolon_tokens(row.get("active_machinery"))
+    absent_toks = split_semicolon_tokens(row.get("absent_machinery"))
+
+    enzyme = infer_processing_enzyme(
+        raw_enzyme=row.get("enzyme") or row.get("digestion_enzyme"),
+        active_toks=active_toks,
+        dataset_id=str(row.get("dataset_id") or ""),
+        run_group_id=str(row.get("run_group_id") or ""),
+        processing_pathway=str(row.get("processing_pathway") or ""),
+        raw_endpoint=str(row.get("endpoint") or ""),
+    )
+
+    cell_type = canonicalize_cell_type(
+        cell_type=row.get("cell_type"),
+        cell_line_name=row.get("cell_line_name"),
+        source_tissue=row.get("source_tissue"),
+    )
+    delivery = canonicalize_delivery(
+        row.get("delivery") or row.get("delivery_mode"),
+        override=delivery_override,
+    )
+
+    prep_vals: dict[str, float] = {}
+    prep_units: dict[str, str] = {}
+    for p_col, p_unit, require_nonneg in (
+        ("temperature_c", "C", False),
+        ("ph", "pH", False),
+        ("incubation_time_min", "min", True),
+    ):
+        pv_num = row.get(p_col)
+        if pv_num is not None:
+            try:
+                pv_f = float(pv_num)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(pv_f) and (not require_nonneg or pv_f >= 0.0):
+                prep_vals[p_col] = pv_f
+                prep_units[p_col] = p_unit
+
+    comp_map: dict[str, dict[str, Any]] = {}
+    raw_comp = row.get("components")
+    if isinstance(raw_comp, dict) and raw_comp:
+        comp_map.update(
+            {
+                str(k): (dict(v) if isinstance(v, dict) else {"state": str(v)})
+                for k, v in raw_comp.items()
+            }
+        )
+
+    intervs_map: dict[str, dict[str, Any]] = {}
+    raw_int = row.get("interventions")
+    if isinstance(raw_int, dict) and raw_int:
+        intervs_map.update(
+            {
+                str(k): (dict(v) if isinstance(v, dict) else {"state": str(v)})
+                for k, v in raw_int.items()
+            }
+        )
+
+    cytos_map: dict[str, dict[str, Any]] = {}
+    raw_cyto = row.get("cytokines")
+    if isinstance(raw_cyto, dict) and raw_cyto:
+        cytos_map.update(
+            {
+                str(k): (dict(v) if isinstance(v, dict) else {"state": str(v)})
+                for k, v in raw_cyto.items()
+            }
+        )
+    else:
+        for tok in split_semicolon_tokens(raw_cyto):
+            tu = tok.strip().upper()
+            if tu and (not include_perturbation_mapping or is_canonical_cytokine_token(tu)):
+                cytos_map[tu] = {"state": "present"}
+
+    pmode = str(row.get("perturbation_mode") or "").strip().lower()
+    ptarget = str(row.get("perturbation_target") or "").strip()
+    skey = str(row.get("sample_key") or "").strip()
+
+    if (
+        include_perturbation_mapping
+        and pmode
+        and pmode not in ("none", "allotype_variant")
+        and ptarget
+    ):
+        from .quantitative_processing_ingestion import _map_perturbation_to_context
+
+        eff_target = (
+            "MTOR"
+            if (pmode == "inhibitor" and "torin" in f"{skey.lower()} {ptarget.lower()}")
+            else ptarget
+        )
+        mapped = _map_perturbation_to_context(eff_target, pmode, skey)
+        if mapped is not None:
+            i_m, cy_m, co_m, _, _, _ = mapped
+            for k, v in i_m.items():
+                intervs_map[k] = {"state": str(v.state)}
+            for k, v in cy_m.items():
+                cytos_map[k] = {"state": str(v.state)}
+            for k, v in co_m.items():
+                comp_map[k] = {"state": str(v.state)}
+
+    pert_targets = {t.lower() for t in split_semicolon_tokens(ptarget)}
+    for tok in active_toks:
+        comp_map.setdefault(tok, {"state": "intact"})
+    if pmode in _KO_PERTURBATION_MODES:
+        for tok in absent_toks:
+            if tok not in comp_map and (not pert_targets or tok.lower() in pert_targets):
+                comp_map[tok] = {"state": "lost"}
+
+    return SampleBiology(
+        components=comp_map,
+        cytokines=cytos_map,
+        interventions=intervs_map,
+        enzyme=enzyme,
+        cell_type=cell_type,
+        delivery=delivery,
+        preparation=prep_vals,
+        preparation_units=prep_units,
+        processing_pathway=str(row.get("processing_pathway") or "").strip(),
+    )
+
+
+def extract_sample_biology_by_id(
+    samples_table: Any,
+) -> tuple[dict[int, dict[str, Any]], dict[int, tuple[Any, ...]]]:
+    """Vectorized per-sample biological state + offline context signature table."""
+    bio_by_s: dict[int, dict[str, Any]] = {}
+    sig_by_s: dict[int, tuple[Any, ...]] = {}
+    if samples_table is None or int(samples_table.num_rows) == 0:
+        return bio_by_s, sig_by_s
+    names = set(samples_table.schema.names)
+    bio_cols = [
+        c
+        for c in (
+            "sample_id",
+            "sample_key",
+            "dataset_id",
+            "perturbation_mode",
+            "perturbation_target",
+            "active_machinery",
+            "absent_machinery",
+            "cytokines",
+            "cell_line_name",
+            "source_tissue",
+            "processing_pathway",
+            "digestion_enzyme",
+            "delivery_mode",
+            "temperature_c",
+            "ph",
+            "incubation_time_min",
+        )
+        if c in names
+    ]
+    if "sample_id" not in bio_cols:
+        return bio_by_s, sig_by_s
+
+    sub = samples_table.select(bio_cols)
+    for row in sub.to_pylist():
+        sid = int(row["sample_id"])
+        bio = extract_sample_biology(row, include_perturbation_mapping=True)
+        intervs_s = {k: str(v.get("state", "present")) for k, v in bio.interventions.items()}
+        cytos_s = {k: str(v.get("state", "present")) for k, v in bio.cytokines.items()}
+        comps_s = {
+            k: str(v.get("state", "intact"))
+            for k, v in bio.components.items()
+            if str(v.get("state", "intact")) != "intact"
+        }
+        sig = offline_context_signature(
+            interventions=bio.interventions,
+            cytokines=bio.cytokines,
+            components=bio.components,
+        )
+        bio_by_s[sid] = {
+            "interventions": intervs_s,
+            "cytokines": cytos_s,
+            "components": comps_s,
+            "cell_type": bio.cell_type,
+        }
+        sig_by_s[sid] = sig
+    return bio_by_s, sig_by_s

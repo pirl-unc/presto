@@ -6786,18 +6786,18 @@ class PrestoV8(nn.Module):
         else:
             row_cr_vecs = []
 
-        # Stage 2: Processing z_proc (multi-junction MIL) + physiological z_ctx (0 at WT)
-        z_proc = self._encode_processing_junctions(rows, device=dev, dtype=dt)
-        z_proc_n = self._last_z_proc_n
-        z_proc_c = self._last_z_proc_c
-        z_proc_endo = self._last_z_proc_endo
-        z_ctx = self.ctx_encoder.forward_batch(rows, enc_pooled, device=dev, dtype=dt)
-        z_proc_ctx = self.proc_ctx_mod(z_proc, z_ctx)
-        z_proc_n_ctx = self.proc_ctx_mod(z_proc_n, z_ctx)
-        z_proc_c_ctx = self.proc_ctx_mod(z_proc_c, z_ctx)
-        z_proc_endo_ctx = (
-            self.proc_endo_ctx_mod(z_proc_endo, z_ctx)
-            if (z_proc_endo is not None and self.proc_endo_ctx_mod is not None)
+        # Stage 2: Antigen Processing (multi-junction flanks) + cellular state (exact 0 at WT)
+        cytosolic_junction_state = self._encode_processing_junctions(rows, device=dev, dtype=dt)
+        n_boundary_junction_state = self._last_z_proc_n
+        c_boundary_junction_state = self._last_z_proc_c
+        endolysosomal_junction_state = self._last_z_proc_endo
+        cellular_state = self.ctx_encoder.forward_batch(rows, enc_pooled, device=dev, dtype=dt)
+        cytosolic_processing_state = self.proc_ctx_mod(cytosolic_junction_state, cellular_state)
+        n_boundary_processing_state = self.proc_ctx_mod(n_boundary_junction_state, cellular_state)
+        c_boundary_processing_state = self.proc_ctx_mod(c_boundary_junction_state, cellular_state)
+        endolysosomal_processing_state = (
+            self.proc_endo_ctx_mod(endolysosomal_junction_state, cellular_state)
+            if (endolysosomal_junction_state is not None and self.proc_endo_ctx_mod is not None)
             else None
         )
 
@@ -6859,21 +6859,37 @@ class PrestoV8(nn.Module):
         z_enzyme = torch.stack(uniq_enz_vecs, dim=0).index_select(
             0, torch.tensor(row_enz_ids, dtype=torch.long, device=dev)
         )
-        z_proc_enz = self.proc_enzyme_node(z_proc_ctx, z_enzyme)
-        z_proc_n_enz = self.proc_enzyme_node(z_proc_n_ctx, z_enzyme)
-        z_proc_c_enz = self.proc_enzyme_node(z_proc_c_ctx, z_enzyme)
+        # Route direct endolysosomal protease observations (cathepsins CTSB/D/E/G/K/L/S/V & LGMN)
+        # through the dedicated endolysosomal processing branch so they never corrupt cytosolic
+        # proteasome/ERAP representations!
+        if endolysosomal_processing_state is not None:
+            from ..data.assay_routing import is_endolysosomal_observation
+
+            endo_flags = [is_endolysosomal_observation(r) for r in rows]
+            if any(endo_flags):
+                endo_mask = torch.tensor(endo_flags, dtype=torch.bool, device=dev).unsqueeze(-1)
+                proc_state_for_readout = torch.where(
+                    endo_mask, endolysosomal_processing_state, cytosolic_processing_state
+                )
+            else:
+                proc_state_for_readout = cytosolic_processing_state
+        else:
+            proc_state_for_readout = cytosolic_processing_state
+        z_proc_enz = self.proc_enzyme_node(proc_state_for_readout, z_enzyme)
+        z_proc_n_enz = self.proc_enzyme_node(n_boundary_processing_state, z_enzyme)
+        z_proc_c_enz = self.proc_enzyme_node(c_boundary_processing_state, z_enzyme)
         proc_head_idx = torch.tensor(row_proc_head_ids, dtype=torch.long, device=dev)
         proc_head_tbl = torch.stack([e_proc_cleave, e_proc_trans, e_tap_ic50], dim=0)
         proc_bias_tbl = torch.stack([b_proc_cleave, b_proc_trans, b_tap_ic50], dim=0)
         e_proc_canon_t = proc_head_tbl.index_select(0, proc_head_idx)
         b_proc_canon_t = proc_bias_tbl.index_select(0, proc_head_idx)
-        q1_canon_mu, q1_canon_lv = self.readout(
+        processing_canon_logit, processing_canon_logvar = self.readout(
             z_proc_enz, e_proc_canon_t, prior_bias=b_proc_canon_t
         )
         e_cn_t = e_proc_cleave_n.unsqueeze(0).expand(n, -1)
         e_cc_t = e_proc_cleave_c.unsqueeze(0).expand(n, -1)
-        q1_n_mu, q1_n_logvar = self.readout(z_proc_n_enz, e_cn_t)
-        q1_c_mu, q1_c_logvar = self.readout(z_proc_c_enz, e_cc_t)
+        n_term_cleavage_logit, n_term_cleavage_logvar = self.readout(z_proc_n_enz, e_cn_t)
+        c_term_cleavage_logit, c_term_cleavage_logvar = self.readout(z_proc_c_enz, e_cc_t)
         if (not surface_only) and q1_cont_idx:
             # Check physical continuous covariates on CPU before GPU readout (zero .item() sync!)
             has_q1_cont = any(
@@ -6887,7 +6903,7 @@ class PrestoV8(nn.Module):
                 q1_mod_all = torch.zeros((n, d), device=dev, dtype=dt).index_copy(
                     0, torch.tensor(q1_cont_idx, dtype=torch.long, device=dev), q1_c_sub
                 )
-                q1_mu, q1_logvar = self.readout(
+                processing_logit, processing_logvar = self.readout(
                     z_proc_enz,
                     e_proc_canon_t,
                     q1_mod_all,
@@ -6895,20 +6911,23 @@ class PrestoV8(nn.Module):
                     prior_bias=b_proc_canon_t,
                 )
             else:
-                q1_mu, q1_logvar = q1_canon_mu, q1_canon_lv
+                processing_logit, processing_logvar = (
+                    processing_canon_logit,
+                    processing_canon_logvar,
+                )
         else:
-            q1_mu, q1_logvar = q1_canon_mu, q1_canon_lv
+            processing_logit, processing_logvar = processing_canon_logit, processing_canon_logvar
 
-        # Stage 4a: Strictly MHC-free peptide MS detectability latent (skipped on surface_only)
+        # Stage 4a: Strictly MHC-free peptide mass-spec flyability latent (skipped on surface_only)
         if surface_only:
-            z_ms = torch.empty((0, d), device=dev, dtype=dt)
+            peptide_ms_state = torch.empty((0, d), device=dev, dtype=dt)
             e_ms_mod = torch.empty((0, d), device=dev, dtype=dt)
             e_ms_charge = torch.empty((0, d), device=dev, dtype=dt)
-            ms_det_mu = torch.zeros((n,), device=dev, dtype=dt)
-            ms_det_logvar = torch.zeros((n,), device=dev, dtype=dt)
+            ms_flyability_logit = torch.zeros((n,), device=dev, dtype=dt)
+            ms_flyability_logvar = torch.zeros((n,), device=dev, dtype=dt)
             row_ms_paradigms: list[str] = []
         else:
-            z_ms = self._encode_ms_peptides([r.peptide for r in rows], enc_pooled)
+            peptide_ms_state = self._encode_ms_peptides([r.peptide for r in rows], enc_pooled)
             row_ms_paradigms = [
                 infer_ms_acquisition_paradigm(r.endpoint, r.context.ms_assay) for r in rows
             ]
@@ -6966,8 +6985,8 @@ class PrestoV8(nn.Module):
             e_ms_charge = self.output_types.embed_precursor_charges_batch(
                 row_eff_charges, device=dev, dtype=dt
             )
-            ms_det_mu, ms_det_logvar = self.readout(
-                z_ms,
+            ms_flyability_logit, ms_flyability_logvar = self.readout(
+                peptide_ms_state,
                 e_ms_base_rows,
                 e_ms_mod + e_ms_charge,
                 mod_bound=1.5,
@@ -7009,21 +7028,21 @@ class PrestoV8(nn.Module):
             row_cand_spans.append((s0, c_cur))
 
         n_cands = c_cur
-        row_pres_mu = torch.zeros((n,), device=dev, dtype=dt)
-        row_pres_phys_mu = torch.zeros((n,), device=dev, dtype=dt)
-        row_pres_logvar = torch.zeros((n,), device=dev, dtype=dt)
+        surface_presentation_logit = torch.zeros((n,), device=dev, dtype=dt)
+        surface_presentation_phys_logit = torch.zeros((n,), device=dev, dtype=dt)
+        surface_presentation_logvar = torch.zeros((n,), device=dev, dtype=dt)
         c_delta_wt_out: torch.Tensor | None = None
-        row_obs_mu = ms_det_mu.to(dtype=dt).clone()
-        row_obs_logvar = ms_det_logvar.to(dtype=dt).clone()
+        elution_detection_logit = ms_flyability_logit.to(dtype=dt).clone()
+        elution_detection_logvar = ms_flyability_logvar.to(dtype=dt).clone()
         row_best_q0 = [-1] * n
         row_best_sf = [-1] * n
 
-        q0_out: dict[str, torch.Tensor] | None = None
-        z_mhc_u: torch.Tensor | None = None
-        z_mhc_q5_u: torch.Tensor | None = None
+        binding_outputs: dict[str, torch.Tensor] | None = None
+        mhc_ectodomain_state: torch.Tensor | None = None
+        mhc_recognition_state: torch.Tensor | None = None
         rim_bank_u: torch.Tensor | None = None
         rim_pad_u: torch.Tensor | None = None
-        z_pres_c: torch.Tensor | None = None
+        surface_presentation_state: torch.Tensor | None = None
         c_pres_mu: torch.Tensor | None = None
         dock_unique: dict[str, torch.Tensor] = {}
 
@@ -7032,21 +7051,21 @@ class PrestoV8(nn.Module):
             cand_pair_t = torch.tensor(cand_pair_ids, dtype=torch.long, device=dev)
             cand_m4_t = torch.tensor(cand_mhc4d_ids, dtype=torch.long, device=dev)
 
-            # Stage 1: Intrinsic pMHC binding latent z_bind [U_pair, d]
-            q0_out = self._encode_binding_pairs(unique_pairs, enc_pooled, enc_states)
-            z_bind_u = q0_out["z_bind"]
-            kd_u_mu, kd_u_lv = self.canonical_kd_from_q0(q0_out)
-            q0_out["log10_kd"] = kd_u_mu
-            q0_out["log10_kd_logvar"] = kd_u_lv
+            # Stage 1: Intrinsic pMHC binding latent pmhc_binding_state [U_pair, d]
+            binding_outputs = self._encode_binding_pairs(unique_pairs, enc_pooled, enc_states)
+            pmhc_binding_state_u = binding_outputs["z_bind"]
+            kd_u_mu, kd_u_lv = self.canonical_kd_from_q0(binding_outputs)
+            binding_outputs["log10_kd"] = kd_u_mu
+            binding_outputs["log10_kd_logvar"] = kd_u_lv
             if self.config.recog_peptide_tcr_surface and isinstance(
-                q0_out.get("pos_w"), torch.Tensor
+                binding_outputs.get("pos_w"), torch.Tensor
             ):
                 tcr_w_in = (
-                    q0_out["tcr_surface_w"]
-                    if isinstance(q0_out.get("tcr_surface_w"), torch.Tensor)
-                    else q0_out["pos_w"]
+                    binding_outputs["tcr_surface_w"]
+                    if isinstance(binding_outputs.get("tcr_surface_w"), torch.Tensor)
+                    else binding_outputs["pos_w"]
                 )
-                q0_out["z_tcr_pep_surf"] = self._encode_recog_peptide_tcr_surface(
+                binding_outputs["z_tcr_pep_surf"] = self._encode_recog_peptide_tcr_surface(
                     [p[0] for p in unique_pairs],
                     tcr_w_in,
                     device=dev,
@@ -7056,19 +7075,21 @@ class PrestoV8(nn.Module):
                 e_hl = self.output_types.embed_canonical("half_life", device=dev, dtype=dt)
                 b_hl = self.output_types.prior_bias("half_life", device=dev, dtype=dt)
                 hl_u_mu, hl_u_lv = self.readout(
-                    z_bind_u, e_hl.unsqueeze(0).expand(z_bind_u.size(0), -1), prior_bias=b_hl
+                    pmhc_binding_state_u,
+                    e_hl.unsqueeze(0).expand(pmhc_binding_state_u.size(0), -1),
+                    prior_bias=b_hl,
                 )
                 hl_u_mu = self._apply_thermodynamic_half_life(
                     hl_u_mu,
-                    z_bind_u,
+                    pmhc_binding_state_u,
                     b_hl,
                     kd_canon_mu=kd_u_mu,
-                    open_prob=q0_out.get("pair_open_prob"),
+                    open_prob=binding_outputs.get("pair_open_prob"),
                 )
-                q0_out["log10_half_life"] = hl_u_mu
-                q0_out["log10_half_life_logvar"] = hl_u_lv
+                binding_outputs["log10_half_life"] = hl_u_mu
+                binding_outputs["log10_half_life_logvar"] = hl_u_lv
 
-            # 4D MHC ectodomain summary z_mhc [U_mhc, d] (+ unified groove_surface rim cache)
+            # 4-domain MHC ectodomain summary mhc_ectodomain_state [U_mhc, d] (+ groove_surface rim)
             mhc_surf_u: dict[str, torch.Tensor] | None = None
             if self.groove_surface_encoder is not None:
                 mhc_surf_u = self.groove_surface_encoder(
@@ -7082,7 +7103,7 @@ class PrestoV8(nn.Module):
             else:
                 g1_u = torch.stack([enc_pooled[m[0]] for m in unique_mhc4d], dim=0)
                 g2_u = torch.stack([enc_pooled[m[1]] for m in unique_mhc4d], dim=0)
-            z_mhc_u = self.mhc_g_proj(torch.cat([g1_u, g2_u], dim=-1))
+            mhc_ectodomain_state = self.mhc_g_proj(torch.cat([g1_u, g2_u], dim=-1))
             zero_d = torch.zeros((d,), device=dev, dtype=dt)
             if any(m[2] is not None for m in unique_mhc4d):
                 s1_u = torch.stack(
@@ -7091,7 +7112,7 @@ class PrestoV8(nn.Module):
                 hs1 = torch.tensor(
                     [1.0 if m[2] else 0.0 for m in unique_mhc4d], device=dev, dtype=dt
                 ).unsqueeze(-1)
-                z_mhc_u = z_mhc_u + hs1 * self.mhc_s1_proj(s1_u)
+                mhc_ectodomain_state = mhc_ectodomain_state + hs1 * self.mhc_s1_proj(s1_u)
             if any(m[3] is not None for m in unique_mhc4d):
                 s2_u = torch.stack(
                     [enc_pooled[m[3]] if m[3] else zero_d for m in unique_mhc4d], dim=0
@@ -7099,15 +7120,15 @@ class PrestoV8(nn.Module):
                 hs2 = torch.tensor(
                     [1.0 if m[3] else 0.0 for m in unique_mhc4d], device=dev, dtype=dt
                 ).unsqueeze(-1)
-                z_mhc_u = z_mhc_u + hs2 * self.mhc_s2_proj(s2_u)
+                mhc_ectodomain_state = mhc_ectodomain_state + hs2 * self.mhc_s2_proj(s2_u)
 
             # Stage 3: Surface Presentation = Causal Joint Log-Prob Anchor + Loading Residual
-            c_zbind = z_bind_u.index_select(0, cand_pair_t)
-            c_zproc = z_proc_ctx.index_select(0, cand_row_t)
-            c_zmhc = z_mhc_u.index_select(0, cand_m4_t)
-            c_zctx = z_ctx.index_select(0, cand_row_t)
+            c_zbind = pmhc_binding_state_u.index_select(0, cand_pair_t)
+            c_zproc = cytosolic_processing_state.index_select(0, cand_row_t)
+            c_zmhc = mhc_ectodomain_state.index_select(0, cand_m4_t)
+            c_zctx = cellular_state.index_select(0, cand_row_t)
             c_kd = kd_u_mu.index_select(0, cand_pair_t)
-            pair_op = q0_out.get("pair_open_prob")
+            pair_op = binding_outputs.get("pair_open_prob")
             c_open = (
                 pair_op.detach().index_select(0, cand_pair_t).to(dtype=dt)
                 if isinstance(pair_op, torch.Tensor)
@@ -7126,8 +7147,8 @@ class PrestoV8(nn.Module):
                 if (self.config.openness_gated_pres_ctx and c_open is not None)
                 else c_open
             )
-            if z_proc_endo_ctx is not None and self.dual_proc_gate is not None:
-                c_zproc_e = z_proc_endo_ctx.index_select(0, cand_row_t)
+            if endolysosomal_processing_state is not None and self.dual_proc_gate is not None:
+                c_zproc_e = endolysosomal_processing_state.index_select(0, cand_row_t)
                 g_endo_raw = self.dual_proc_gate(torch.cat([c_zmhc, c_zctx], dim=-1))
                 if self.config.openness_gated_pres_ctx and c_open_gate is not None:
                     # Exact 0.0 on closed grooves (<=0.15) and exact 1.0 on open grooves (>=0.85)
@@ -7147,9 +7168,9 @@ class PrestoV8(nn.Module):
             if self.pres_ctx_mod_open is not None and c_open_gate is not None:
                 z_pres_open = self.pres_ctx_mod_open(z_pres_base, c_zctx)
                 op_w = c_open_gate.unsqueeze(-1)
-                z_pres_c = (1.0 - op_w) * z_pres_closed + op_w * z_pres_open
+                surface_presentation_state = (1.0 - op_w) * z_pres_closed + op_w * z_pres_open
             else:
-                z_pres_c = z_pres_closed
+                surface_presentation_state = z_pres_closed
 
             # Biophysical joint probability gating: non-binders cannot hijack top-0.1% tail!
             if (
@@ -7172,14 +7193,14 @@ class PrestoV8(nn.Module):
                 kd_slope = F.softplus(self.pres_kd_slope_raw).to(dtype=dt)
                 kd_center = self.pres_kd_center.to(dtype=dt)
                 proc_scale = F.softplus(self.pres_proc_scale_raw).to(dtype=dt)
-            c_q1_cyto = q1_canon_mu.index_select(0, cand_row_t)
+            c_q1_cyto = processing_canon_logit.index_select(0, cand_row_t)
             if (
                 self.config.openness_gated_pres_ctx
-                and z_proc_endo_ctx is not None
+                and endolysosomal_processing_state is not None
                 and c_open_gate is not None
             ):
                 # Seal B2M/TAP cytosolic KO bleed onto open-groove Class II inside c_pres_phys!
-                z_pe_all = self.proc_enzyme_node(z_proc_endo_ctx, z_enzyme)
+                z_pe_all = self.proc_enzyme_node(endolysosomal_processing_state, z_enzyme)
                 q1_endo_canon_mu, _ = self.readout(
                     z_pe_all, e_proc_canon_t, prior_bias=b_proc_canon_t
                 )
@@ -7196,7 +7217,7 @@ class PrestoV8(nn.Module):
             e_pres = self.output_types.embed_canonical("surface_presentation", device=dev, dtype=dt)
             e_pres_exp = e_pres.unsqueeze(0).expand(n_cands, -1)
             c_delta_wt_raw, _ = self.readout(z_pres_base, e_pres_exp)
-            c_delta_all_raw, c_pres_lv = self.readout(z_pres_c, e_pres_exp)
+            c_delta_all_raw, c_pres_lv = self.readout(surface_presentation_state, e_pres_exp)
             wt_bound = float(self.config.pres_wt_delta_bound)
             wt_bound_open = float(self.config.pres_wt_delta_bound_open)
             if wt_bound_open > 0.0 and c_open is not None:
@@ -7209,15 +7230,15 @@ class PrestoV8(nn.Module):
                 c_delta_wt = c_delta_wt_raw
             # Exogenous delivery bypasses endogenous APC loading residual (exact 0 flank leak)
             c_delta_wt = c_endog * c_delta_wt
-            # Perturbation delta is EXACT 0.0 at WT (z_pres_c == z_pres_base), full KO range
+            # Perturbation delta is EXACT 0.0 at WT, full KO range when perturbed
             c_delta_ctx = c_delta_all_raw - c_delta_wt_raw
             c_delta_load = c_delta_wt + c_delta_ctx
             c_delta_wt_out = c_delta_wt
             c_pres_mu = c_pres_phys + c_delta_load
 
             # Stage 4b: Exact additive MS log-odds factorization (100% elution grads -> pres!)
-            c_ms_mu = ms_det_mu.index_select(0, cand_row_t)
-            c_ms_lv = ms_det_logvar.index_select(0, cand_row_t)
+            c_ms_mu = ms_flyability_logit.index_select(0, cand_row_t)
+            c_ms_lv = ms_flyability_logvar.index_select(0, cand_row_t)
             c_obs_mu = c_pres_mu + c_ms_mu
             c_obs_lv = 0.5 * (c_pres_lv + c_ms_lv)
 
@@ -7227,31 +7248,35 @@ class PrestoV8(nn.Module):
             )
             log_bag = torch.log(bag_cnt.clamp_min(1.0))
             lse_p, w_p = _segment_logsumexp_and_softmax(c_pres_mu, cand_row_t, n)
-            row_pres_mu = torch.where(bag_cnt > 0.5, (lse_p - log_bag).to(dtype=dt), row_pres_mu)
+            surface_presentation_logit = torch.where(
+                bag_cnt > 0.5, (lse_p - log_bag).to(dtype=dt), surface_presentation_logit
+            )
             if surface_only:
                 return {
                     "n": n,
-                    "row_log_n_surface": row_pres_mu,
-                    "row_pres_mu": row_pres_mu,
+                    "row_log_n_surface": surface_presentation_logit,
+                    "row_pres_mu": surface_presentation_logit,
                 }
             lse_pp, _ = _segment_logsumexp_and_softmax(c_pres_phys, cand_row_t, n)
-            row_pres_phys_mu = torch.where(
-                bag_cnt > 0.5, (lse_pp - log_bag).to(dtype=dt), row_pres_phys_mu
+            surface_presentation_phys_logit = torch.where(
+                bag_cnt > 0.5, (lse_pp - log_bag).to(dtype=dt), surface_presentation_phys_logit
             )
-            row_pres_logvar = torch.zeros((n,), device=dev, dtype=dt).index_add_(
+            surface_presentation_logvar = torch.zeros((n,), device=dev, dtype=dt).index_add_(
                 0, cand_row_t, (w_p * c_pres_lv).to(dtype=dt)
             )
             lse_o, w_o = _segment_logsumexp_and_softmax(c_obs_mu, cand_row_t, n)
-            row_obs_mu = torch.where(bag_cnt > 0.5, (lse_o - log_bag).to(dtype=dt), row_obs_mu)
-            row_obs_logvar = torch.where(
+            elution_detection_logit = torch.where(
+                bag_cnt > 0.5, (lse_o - log_bag).to(dtype=dt), elution_detection_logit
+            )
+            elution_detection_logvar = torch.where(
                 bag_cnt > 0.5,
                 torch.zeros((n,), device=dev, dtype=dt).index_add_(
                     0, cand_row_t, (w_o * c_obs_lv).to(dtype=dt)
                 ),
-                row_obs_logvar,
+                elution_detection_logvar,
             )
 
-            # Separate causal selectors (Q0 argmin kd vs Q3 argmax pres) with 0 .item() stalls!
+            # Separate causal selectors (binding argmin Kd vs presentation argmax surface)
             has_multi = any((s1 - s0) > 1 for s0, s1 in row_cand_spans)
             if not has_multi:
                 for r_i, (s0, s1) in enumerate(row_cand_spans):
@@ -7274,13 +7299,17 @@ class PrestoV8(nn.Module):
 
             # Stage 5a: Sequence-conditioned MHC x Receptor docking over unique MHCs
             e_dock = self.output_types.embed_canonical("receptor_docking", device=dev, dtype=dt)
-            z_zero_u = torch.zeros_like(z_mhc_u)
+            z_zero_u = torch.zeros_like(mhc_ectodomain_state)
             z_pop_tcr_u = (
                 self.tcr_attn.population_repertoire_tcr.to(device=dev, dtype=dt)
                 .unsqueeze(0)
-                .expand(z_mhc_u.size(0), -1)
+                .expand(mhc_ectodomain_state.size(0), -1)
             )
-            z_mhc_q5_u = z_mhc_u.detach() if self.config.detach_q5_upstream else z_mhc_u
+            mhc_recognition_state = (
+                mhc_ectodomain_state.detach()
+                if self.config.detach_q5_upstream
+                else mhc_ectodomain_state
+            )
             if self.q5_rim_encoder is not None:
                 if mhc_surf_u is not None and self.q5_rim_encoder.use_surface_states_only:
                     rim_sum_u, rim_bank_u, rim_pad_u = (
@@ -7298,12 +7327,12 @@ class PrestoV8(nn.Module):
                         device=dev,
                         dtype=dt,
                     )
-                z_mhc_q5_u = z_mhc_q5_u + rim_sum_u
+                mhc_recognition_state = mhc_recognition_state + rim_sum_u
             for rec in resolved_recs:
                 if rec.name not in dock_rec_names:
                     continue
                 rv = rec_vecs[rec.name]
-                rv_u = rv.unsqueeze(0).expand(z_mhc_u.size(0), -1)
+                rv_u = rv.unsqueeze(0).expand(mhc_ectodomain_state.size(0), -1)
                 if (
                     self.q5_rim_encoder is not None
                     and rim_bank_u is not None
@@ -7312,18 +7341,20 @@ class PrestoV8(nn.Module):
                     rv_u = rv_u + self.q5_rim_encoder.attend_receptor(rv_u, rim_bank_u, rim_pad_u)
                 z_d = self.recog_interact(
                     z_zero_u,
-                    z_mhc_q5_u,
+                    mhc_recognition_state,
                     rv_u,
                     z_pop_tcr_u,
                 )
-                d_mu, _ = self.readout(z_d, e_dock.unsqueeze(0).expand(z_mhc_u.size(0), -1))
+                d_mu, _ = self.readout(
+                    z_d, e_dock.unsqueeze(0).expand(mhc_ectodomain_state.size(0), -1)
+                )
                 dock_unique[rec.name] = d_mu
 
         if surface_only:
             return {
                 "n": n,
-                "row_log_n_surface": row_pres_mu,
-                "row_pres_mu": row_pres_mu,
+                "row_log_n_surface": surface_presentation_logit,
+                "row_pres_mu": surface_presentation_logit,
             }
 
         # Resolve per-row primary (mu, log_var) via endpoint-grouped vectorized GPU batches!
@@ -7332,19 +7363,19 @@ class PrestoV8(nn.Module):
         mu_chunks: list[torch.Tensor] = []
         lv_chunks: list[torch.Tensor] = []
 
-        g_obs: list[int] = []
-        g_pres: list[int] = []
-        g_msdet: list[int] = []
-        g_q1: list[int] = []
-        g_bulk: list[int] = []
-        g_ms_im_phys: list[int] = []
-        g_ms_qty_ro: list[tuple[int, str]] = []
-        g_elut_qty: list[tuple[int, str]] = []
-        g_bind_stab: list[int] = []
-        g_nk: list[tuple[int, str]] = []
-        g_pmhc_q: list[int] = []
-        g_tc_exog: list[tuple[int, str, bool]] = []
-        g_tc_endog: list[tuple[int, str]] = []
+        elution_rows: list[int] = []
+        surface_quantity_rows: list[int] = []
+        ms_flyability_rows: list[int] = []
+        processing_rows: list[int] = []
+        bulk_and_untyped_rows: list[int] = []
+        ms_ion_mobility_rows: list[int] = []
+        ms_quantity_rows: list[tuple[int, str]] = []
+        elution_quantity_rows: list[tuple[int, str]] = []
+        binding_and_stability_rows: list[int] = []
+        nk_recognition_rows: list[tuple[int, str]] = []
+        uncalibrated_pmhc_rows: list[int] = []
+        exogenous_tcell_rows: list[tuple[int, str, bool]] = []
+        endogenous_tcell_rows: list[tuple[int, str]] = []
 
         _bind_stab_eps = set(DEFAULT_BINDING_ENDPOINTS) | {
             "half_life",
@@ -7361,15 +7392,15 @@ class PrestoV8(nn.Module):
             if ep.startswith("ms_quantity:"):
                 dom = ep.split(":", 1)[1].lower() if ":" in ep else ""
                 if dom.startswith(("retention_time", "rt")):
-                    g_ms_qty_ro.append((r_i, "ms_retention_time"))
+                    ms_quantity_rows.append((r_i, "ms_retention_time"))
                 elif dom.startswith(("ion_mobility", "im", "inv_k0")):
                     if self.im_phys_head is not None:
-                        g_ms_im_phys.append(r_i)
+                        ms_ion_mobility_rows.append(r_i)
                     else:
-                        g_ms_qty_ro.append((r_i, "ms_ion_mobility"))
+                        ms_quantity_rows.append((r_i, "ms_ion_mobility"))
                 else:
                     ep_c = f"elution_quantity_{ms_p}" if ms_p != "unknown" else "elution_quantity"
-                    g_ms_qty_ro.append((r_i, ep_c))
+                    ms_quantity_rows.append((r_i, ep_c))
                 continue
             if ep in (
                 "digest_observation",
@@ -7377,44 +7408,44 @@ class PrestoV8(nn.Module):
                 "tap_transport",
                 "tap_ic50",
             ) or ep.startswith("digest_quantity:"):
-                g_q1.append(r_i)
+                processing_rows.append(r_i)
                 continue
             if ep in ("elution_processing_observation", "untyped_mhc_ms_observation"):
                 if bc_q0 >= 0:
                     raise ValueError(f"{ep} is allele-less and forbids MHC grooves")
-                g_bulk.append(r_i)
+                bulk_and_untyped_rows.append(r_i)
                 continue
             if ep == "bulk_observation" or ep.startswith("bulk_quantity:"):
-                g_bulk.append(r_i)
+                bulk_and_untyped_rows.append(r_i)
                 continue
             if ep == "ms_response":
-                g_msdet.append(r_i)
+                ms_flyability_rows.append(r_i)
                 continue
             # Explicit MHC-requiring endpoint dispatch (fail clearly if MHC grooves are absent)
             if ep == "elution_observation":
                 if bc_q0 < 0:
                     raise ValueError(f"{ep} requires resolved MHC grooves")
-                g_obs.append(r_i)
+                elution_rows.append(r_i)
             elif ep.startswith("elution_quantity:"):
                 if bc_q0 < 0:
                     raise ValueError(f"{ep} requires resolved MHC grooves")
-                g_elut_qty.append((r_i, ms_p))
+                elution_quantity_rows.append((r_i, ms_p))
             elif ep.startswith("cellular_quantity:"):
                 if bc_q0 < 0:
                     raise ValueError(f"{ep} requires resolved MHC grooves")
-                g_pres.append(r_i)
+                surface_quantity_rows.append(r_i)
             elif ep in _bind_stab_eps:
                 if bc_q0 < 0:
                     raise ValueError(f"{ep} requires resolved MHC grooves")
-                g_bind_stab.append(r_i)
+                binding_and_stability_rows.append(r_i)
             elif ep.startswith("pmhc_quantity:nk_"):
                 if bc_q0 < 0:
                     raise ValueError(f"{ep} requires resolved MHC grooves")
-                g_nk.append((r_i, ep.split("pmhc_quantity:nk_", 1)[1]))
+                nk_recognition_rows.append((r_i, ep.split("pmhc_quantity:nk_", 1)[1]))
             elif ep.startswith("pmhc_quantity:"):
                 if bc_q0 < 0:
                     raise ValueError(f"{ep} requires resolved MHC grooves")
-                g_pmhc_q.append(r_i)
+                uncalibrated_pmhc_rows.append(r_i)
             elif ep in ("tcell_response", "tcr_binding", "tcr_response"):
                 if bc_q0 < 0:
                     raise ValueError(f"{ep} requires resolved MHC grooves")
@@ -7430,89 +7461,89 @@ class PrestoV8(nn.Module):
                 )
                 if is_exog:
                     add_exog = fam != "pmhc_multimer" and ep != "tcr_binding"
-                    g_tc_exog.append((r_i, fam, add_exog))
+                    exogenous_tcell_rows.append((r_i, fam, add_exog))
                 else:
-                    g_tc_endog.append((r_i, fam))
+                    endogenous_tcell_rows.append((r_i, fam))
             else:
                 raise ValueError(f"unsupported endpoint for PrestoV8.forward_batch: {ep!r}")
 
         # Group 1: zero-cost direct gathers
-        if g_obs:
-            ii = torch.tensor(g_obs, dtype=torch.long, device=dev)
-            idx_chunks.append(g_obs)
-            mu_chunks.append(row_obs_mu.index_select(0, ii))
-            lv_chunks.append(row_obs_logvar.index_select(0, ii))
-        if g_pres:
-            ii = torch.tensor(g_pres, dtype=torch.long, device=dev)
-            idx_chunks.append(g_pres)
-            mu_chunks.append(row_pres_mu.index_select(0, ii))
-            lv_chunks.append(row_pres_logvar.index_select(0, ii))
-        if g_msdet:
-            ii = torch.tensor(g_msdet, dtype=torch.long, device=dev)
-            idx_chunks.append(g_msdet)
-            mu_chunks.append(ms_det_mu.index_select(0, ii))
-            lv_chunks.append(ms_det_logvar.index_select(0, ii))
-        if g_q1:
-            ii = torch.tensor(g_q1, dtype=torch.long, device=dev)
-            idx_chunks.append(g_q1)
-            mu_chunks.append(q1_mu.index_select(0, ii))
-            lv_chunks.append(q1_logvar.index_select(0, ii))
-        if g_bulk:
-            ii = torch.tensor(g_bulk, dtype=torch.long, device=dev)
-            idx_chunks.append(g_bulk)
-            # Route untyped Class II MS through endolysosomal processing (z_proc_endo_ctx) when
-            # dual processing is active, keeping Class I untyped MS on cytosolic processing!
-            if z_proc_endo_ctx is not None:
+        if elution_rows:
+            ii = torch.tensor(elution_rows, dtype=torch.long, device=dev)
+            idx_chunks.append(elution_rows)
+            mu_chunks.append(elution_detection_logit.index_select(0, ii))
+            lv_chunks.append(elution_detection_logvar.index_select(0, ii))
+        if surface_quantity_rows:
+            ii = torch.tensor(surface_quantity_rows, dtype=torch.long, device=dev)
+            idx_chunks.append(surface_quantity_rows)
+            mu_chunks.append(surface_presentation_logit.index_select(0, ii))
+            lv_chunks.append(surface_presentation_logvar.index_select(0, ii))
+        if ms_flyability_rows:
+            ii = torch.tensor(ms_flyability_rows, dtype=torch.long, device=dev)
+            idx_chunks.append(ms_flyability_rows)
+            mu_chunks.append(ms_flyability_logit.index_select(0, ii))
+            lv_chunks.append(ms_flyability_logvar.index_select(0, ii))
+        if processing_rows:
+            ii = torch.tensor(processing_rows, dtype=torch.long, device=dev)
+            idx_chunks.append(processing_rows)
+            mu_chunks.append(processing_logit.index_select(0, ii))
+            lv_chunks.append(processing_logvar.index_select(0, ii))
+        if bulk_and_untyped_rows:
+            ii = torch.tensor(bulk_and_untyped_rows, dtype=torch.long, device=dev)
+            idx_chunks.append(bulk_and_untyped_rows)
+            # Route untyped Class II MS through endolysosomal processing when dual processing is
+            # active, keeping Class I untyped MS on cytosolic processing!
+            if endolysosomal_processing_state is not None:
                 is_untyped_c2 = [
                     rows[r_i].endpoint == "untyped_mhc_ms_observation"
                     and str((rows[r_i].provenance or {}).get("processing_mhc_class") or "").upper()
                     == "II"
-                    for r_i in g_bulk
+                    for r_i in bulk_and_untyped_rows
                 ]
             else:
                 is_untyped_c2 = []
-            if z_proc_endo_ctx is not None and any(is_untyped_c2):
+            if endolysosomal_processing_state is not None and any(is_untyped_c2):
                 z_pe_sub = self.proc_enzyme_node(
-                    z_proc_endo_ctx.index_select(0, ii), z_enzyme.index_select(0, ii)
+                    endolysosomal_processing_state.index_select(0, ii), z_enzyme.index_select(0, ii)
                 )
                 q1_e_mu, q1_e_lv = self.readout(
                     z_pe_sub,
-                    e_proc_cleave.unsqueeze(0).expand(len(g_bulk), -1),
-                    prior_bias=b_proc_cleave.unsqueeze(0).expand(len(g_bulk)),
+                    e_proc_cleave.unsqueeze(0).expand(len(bulk_and_untyped_rows), -1),
+                    prior_bias=b_proc_cleave.unsqueeze(0).expand(len(bulk_and_untyped_rows)),
                 )
                 c2_m = torch.tensor(is_untyped_c2, dtype=torch.bool, device=dev)
-                q1_b_mu = torch.where(c2_m, q1_e_mu, q1_mu.index_select(0, ii))
-                q1_b_lv = torch.where(c2_m, q1_e_lv, q1_logvar.index_select(0, ii))
+                q1_b_mu = torch.where(c2_m, q1_e_mu, processing_logit.index_select(0, ii))
+                q1_b_lv = torch.where(c2_m, q1_e_lv, processing_logvar.index_select(0, ii))
             else:
-                q1_b_mu = q1_mu.index_select(0, ii)
-                q1_b_lv = q1_logvar.index_select(0, ii)
-            mu_chunks.append(q1_b_mu + ms_det_mu.index_select(0, ii))
-            lv_chunks.append(0.5 * (q1_b_lv + ms_det_logvar.index_select(0, ii)))
+                q1_b_mu = processing_logit.index_select(0, ii)
+                q1_b_lv = processing_logvar.index_select(0, ii)
+            mu_chunks.append(q1_b_mu + ms_flyability_logit.index_select(0, ii))
+            lv_chunks.append(0.5 * (q1_b_lv + ms_flyability_logvar.index_select(0, ii)))
 
         # Group 2: batched MHC-free MS physics / intensity
-        if g_ms_im_phys:
+        if ms_ion_mobility_rows:
             assert self.im_phys_head is not None
-            ii = torch.tensor(g_ms_im_phys, dtype=torch.long, device=dev)
+            ii = torch.tensor(ms_ion_mobility_rows, dtype=torch.long, device=dev)
             phi_im = torch.tensor(
                 [
                     _peptide_im_physics_features(rows[r_i].peptide, row_eff_charges[r_i])
-                    for r_i in g_ms_im_phys
+                    for r_i in ms_ion_mobility_rows
                 ],
                 device=dev,
                 dtype=dt,
             )
             im_mu, im_lv = self.im_phys_head(
-                z_ms.index_select(0, ii), phi_im, e_ms_mod.index_select(0, ii)
+                peptide_ms_state.index_select(0, ii), phi_im, e_ms_mod.index_select(0, ii)
             )
-            idx_chunks.append(g_ms_im_phys)
+            idx_chunks.append(ms_ion_mobility_rows)
             mu_chunks.append(im_mu)
             lv_chunks.append(im_lv)
-        if g_ms_qty_ro:
-            r_ids = [x[0] for x in g_ms_qty_ro]
+        if ms_quantity_rows:
+            r_ids = [x[0] for x in ms_quantity_rows]
             ii = torch.tensor(r_ids, dtype=torch.long, device=dev)
             mq_mu, mq_lv = self._readout_ms_head(
-                z_ms.index_select(0, ii),
-                [ep_c for _, ep_c in g_ms_qty_ro],
+                peptide_ms_state.index_select(0, ii),
+                [ep_c for _, ep_c in ms_quantity_rows],
                 e_ms_mod.index_select(0, ii),
                 e_ms_charge.index_select(0, ii),
             )
@@ -7521,91 +7552,91 @@ class PrestoV8(nn.Module):
             lv_chunks.append(mq_lv)
 
         # Group 3: batched elution_quantity:* (shared MS readout + intensity composition contract)
-        if g_elut_qty:
-            r_ids = [x[0] for x in g_elut_qty]
+        if elution_quantity_rows:
+            r_ids = [x[0] for x in elution_quantity_rows]
             ii = torch.tensor(r_ids, dtype=torch.long, device=dev)
             ep_names = [
                 f"elution_quantity_{mp}" if mp != "unknown" else "elution_quantity"
-                for _, mp in g_elut_qty
+                for _, mp in elution_quantity_rows
             ]
             ms_int_mu, ms_int_lv = self._readout_ms_head(
-                z_ms.index_select(0, ii),
+                peptide_ms_state.index_select(0, ii),
                 ep_names,
                 e_ms_mod.index_select(0, ii),
                 e_ms_charge.index_select(0, ii),
             )
             el_mu, el_lv = self._combine_elution_intensity(
-                row_pres_mu.index_select(0, ii),
-                row_pres_logvar.index_select(0, ii),
+                surface_presentation_logit.index_select(0, ii),
+                surface_presentation_logvar.index_select(0, ii),
                 ms_int_mu,
                 ms_int_lv,
-                [mp for _, mp in g_elut_qty],
+                [mp for _, mp in elution_quantity_rows],
             )
             idx_chunks.append(r_ids)
             mu_chunks.append(el_mu)
             lv_chunks.append(el_lv)
 
         # Group 4: batched binding & stability readouts
-        if g_bind_stab:
-            assert q0_out is not None and z_mhc_u is not None
+        if binding_and_stability_rows:
+            assert binding_outputs is not None and mhc_ectodomain_state is not None
             pi_t = torch.tensor(
-                [cand_pair_ids[row_best_q0[r_i]] for r_i in g_bind_stab],
+                [cand_pair_ids[row_best_q0[r_i]] for r_i in binding_and_stability_rows],
                 dtype=torch.long,
                 device=dev,
             )
             mi_t = torch.tensor(
-                [cand_mhc4d_ids[row_best_q0[r_i]] for r_i in g_bind_stab],
+                [cand_mhc4d_ids[row_best_q0[r_i]] for r_i in binding_and_stability_rows],
                 dtype=torch.long,
                 device=dev,
             )
-            pair_op_bs = q0_out.get("pair_open_prob")
+            pair_op_bs = binding_outputs.get("pair_open_prob")
             op_bs = (
                 pair_op_bs.detach().index_select(0, pi_t)
                 if isinstance(pair_op_bs, torch.Tensor)
                 else None
             )
-            pair_bfe_bs = q0_out.get("boltzmann_fe")
+            pair_bfe_bs = binding_outputs.get("boltzmann_fe")
             bfe_bs = (
                 pair_bfe_bs.index_select(0, pi_t) if isinstance(pair_bfe_bs, torch.Tensor) else None
             )
             bs_mu, bs_lv = self._predict_binding_or_stability_batch(
-                [rows[r_i].endpoint for r_i in g_bind_stab],
-                q0_out["z_bind"].index_select(0, pi_t),
-                z_mhc_u.index_select(0, mi_t),
-                assay_methods=[rows[r_i].assay_method for r_i in g_bind_stab],
-                contexts=[rows[r_i].context for r_i in g_bind_stab],
+                [rows[r_i].endpoint for r_i in binding_and_stability_rows],
+                binding_outputs["z_bind"].index_select(0, pi_t),
+                mhc_ectodomain_state.index_select(0, mi_t),
+                assay_methods=[rows[r_i].assay_method for r_i in binding_and_stability_rows],
+                contexts=[rows[r_i].context for r_i in binding_and_stability_rows],
                 open_prob=op_bs,
                 boltzmann_fe=bfe_bs,
-                kd_canon_mu=q0_out["log10_kd"].index_select(0, pi_t),
+                kd_canon_mu=binding_outputs["log10_kd"].index_select(0, pi_t),
             )
-            idx_chunks.append(g_bind_stab)
+            idx_chunks.append(binding_and_stability_rows)
             mu_chunks.append(bs_mu)
             lv_chunks.append(bs_lv)
 
-        # Group 5: batched NK & pmhc_quantity:*
-        if g_nk:
-            assert q0_out is not None and z_mhc_u is not None
-            r_ids = [x[0] for x in g_nk]
+        # Group 5: batched NK & uncalibrated pmhc_quantity:* (yeast display, cell-free capture)
+        if nk_recognition_rows:
+            assert binding_outputs is not None and mhc_ectodomain_state is not None
+            r_ids = [x[0] for x in nk_recognition_rows]
             pi_t = torch.tensor(
                 [cand_pair_ids[row_best_q0[r_i]] for r_i in r_ids], dtype=torch.long, device=dev
             )
             mi_t = torch.tensor(
                 [cand_mhc4d_ids[row_best_q0[r_i]] for r_i in r_ids], dtype=torch.long, device=dev
             )
-            zb_nk = q0_out["z_bind"].index_select(0, pi_t)
+            zb_nk = binding_outputs["z_bind"].index_select(0, pi_t)
             if self.config.detach_q5_upstream:
                 zb_nk = zb_nk.detach()
             zm_nk = (
-                z_mhc_q5_u.index_select(0, mi_t)
-                if z_mhc_q5_u is not None
+                mhc_recognition_state.index_select(0, mi_t)
+                if mhc_recognition_state is not None
                 else (
-                    z_mhc_u.index_select(0, mi_t).detach()
+                    mhc_ectodomain_state.index_select(0, mi_t).detach()
                     if self.config.detach_q5_upstream
-                    else z_mhc_u.index_select(0, mi_t)
+                    else mhc_ectodomain_state.index_select(0, mi_t)
                 )
             )
             rv_l: list[torch.Tensor] = []
-            for r_i, rec_alias in g_nk:
+            for r_i, rec_alias in nk_recognition_rows:
                 row_sp = resolve_row_immune_species(rows[r_i])
                 try:
                     rr = resolve_receptor(rec_alias, species=row_sp)
@@ -7628,63 +7659,71 @@ class PrestoV8(nn.Module):
                 .unsqueeze(0)
                 .expand(len(r_ids), -1)
             )
-            z_rc = self.recog_interact(zb_nk, zm_nk, rv_nk, z_pop_tcr)
+            nk_recognition_state = self.recog_interact(zb_nk, zm_nk, rv_nk, z_pop_tcr)
             e_t = (
                 self.output_types.embed_canonical("receptor_docking", device=dev, dtype=dt)
                 .unsqueeze(0)
                 .expand(len(r_ids), -1)
             )
-            nk_mu, nk_lv = self.readout(z_rc, e_t)
+            nk_mu, nk_lv = self.readout(nk_recognition_state, e_t)
             idx_chunks.append(r_ids)
             mu_chunks.append(nk_mu)
             lv_chunks.append(nk_lv)
-        if g_pmhc_q:
-            assert q0_out is not None
+        if uncalibrated_pmhc_rows:
+            assert binding_outputs is not None
             pi_t = torch.tensor(
-                [cand_pair_ids[row_best_q0[r_i]] for r_i in g_pmhc_q], dtype=torch.long, device=dev
+                [cand_pair_ids[row_best_q0[r_i]] for r_i in uncalibrated_pmhc_rows],
+                dtype=torch.long,
+                device=dev,
             )
             e_t = (
                 self.output_types.embed_canonical("pmhc_quantity", device=dev, dtype=dt)
                 .unsqueeze(0)
-                .expand(len(g_pmhc_q), -1)
+                .expand(len(uncalibrated_pmhc_rows), -1)
             )
-            pq_mu, pq_lv = self.readout(q0_out["z_bind"].index_select(0, pi_t), e_t)
-            idx_chunks.append(g_pmhc_q)
+            pq_mu, pq_lv = self.readout(binding_outputs["z_bind"].index_select(0, pi_t), e_t)
+            idx_chunks.append(uncalibrated_pmhc_rows)
             mu_chunks.append(pq_mu)
             lv_chunks.append(pq_lv)
 
-        # Group 6: batched T-cell & paired TCR recognition (exogenous + endogenous)
+        # Group 6: batched T-cell & TCR recognition (exogenous + endogenous)
         z_tcr_pep_u = (
-            q0_out.get("z_tcr_pep_surf")
-            if (q0_out is not None and isinstance(q0_out.get("z_tcr_pep_surf"), torch.Tensor))
+            binding_outputs.get("z_tcr_pep_surf")
+            if (
+                binding_outputs is not None
+                and isinstance(binding_outputs.get("z_tcr_pep_surf"), torch.Tensor)
+            )
             else None
         )
-        if g_tc_exog:
-            assert q0_out is not None and z_mhc_u is not None
-            r_ids = [x[0] for x in g_tc_exog]
+        if exogenous_tcell_rows:
+            assert binding_outputs is not None and mhc_ectodomain_state is not None
+            r_ids = [x[0] for x in exogenous_tcell_rows]
             pi_t = torch.tensor(
                 [cand_pair_ids[row_best_q0[r_i]] for r_i in r_ids], dtype=torch.long, device=dev
             )
             mi_t = torch.tensor(
                 [cand_mhc4d_ids[row_best_q0[r_i]] for r_i in r_ids], dtype=torch.long, device=dev
             )
-            zb_q5 = q0_out["z_bind"].index_select(0, pi_t)
+            zb_recog = binding_outputs["z_bind"].index_select(0, pi_t)
             if self.config.detach_q5_upstream:
-                zb_q5 = zb_q5.detach()
+                zb_recog = zb_recog.detach()
             if z_tcr_pep_u is not None:
-                zb_q5 = zb_q5 + z_tcr_pep_u.index_select(0, pi_t)
-            zm_q5 = (
-                z_mhc_q5_u.index_select(0, mi_t)
-                if z_mhc_q5_u is not None
+                zb_recog = zb_recog + z_tcr_pep_u.index_select(0, pi_t)
+            zm_recog = (
+                mhc_recognition_state.index_select(0, mi_t)
+                if mhc_recognition_state is not None
                 else (
-                    z_mhc_u.index_select(0, mi_t).detach()
+                    mhc_ectodomain_state.index_select(0, mi_t).detach()
                     if self.config.detach_q5_upstream
-                    else z_mhc_u.index_select(0, mi_t)
+                    else mhc_ectodomain_state.index_select(0, mi_t)
                 )
             )
             z_cr_b = torch.stack([row_cr_vecs[r_i] for r_i in r_ids], dim=0)
             z_tcr_b = self.tcr_attn.encode_batch(
-                zb_q5, [(rows[r_i].tcr_a, rows[r_i].tcr_b) for r_i in r_ids], enc_pooled, enc_states
+                zb_recog,
+                [(rows[r_i].tcr_a, rows[r_i].tcr_b) for r_i in r_ids],
+                enc_pooled,
+                enc_states,
             )
             if self.q5_rim_encoder is not None and rim_bank_u is not None and rim_pad_u is not None:
                 z_tcr_b = z_tcr_b + self.q5_rim_encoder.attend_receptor(
@@ -7692,14 +7731,16 @@ class PrestoV8(nn.Module):
                     rim_bank_u.index_select(0, mi_t),
                     rim_pad_u.index_select(0, mi_t),
                 )
-            z_rc_b = self.recog_interact(zb_q5, zm_q5, z_cr_b, z_tcr_b)
+            receptor_recognition_state = self.recog_interact(zb_recog, zm_recog, z_cr_b, z_tcr_b)
             ctxs_b = [rows[r_i].context for r_i in r_ids]
             e_tc_mod = self.output_types.embed_tcell_protocols_batch(
                 ctxs_b, device=dev, dtype=dt
             ) + self.output_types.embed_continuous_batch(ctxs_b, device=dev, dtype=dt)
-            if any(add_e for _, _, add_e in g_tc_exog):
+            if any(add_e for _, _, add_e in exogenous_tcell_rows):
                 exog_mask = torch.tensor(
-                    [1.0 if add_e else 0.0 for _, _, add_e in g_tc_exog], device=dev, dtype=dt
+                    [1.0 if add_e else 0.0 for _, _, add_e in exogenous_tcell_rows],
+                    device=dev,
+                    dtype=dt,
                 ).unsqueeze(-1)
                 e_tc_mod = e_tc_mod + exog_mask * self.output_types.exogenous_emb.to(
                     device=dev, dtype=dt
@@ -7709,31 +7750,31 @@ class PrestoV8(nn.Module):
                     self.output_types.embed_canonical(
                         "pmhc_multimer" if fam == "pmhc_multimer" else fam, device=dev, dtype=dt
                     )
-                    for _, fam, _ in g_tc_exog
+                    for _, fam, _ in exogenous_tcell_rows
                 ],
                 dim=0,
             )
-            tc_mu, tc_lv = self.readout(z_rc_b, e_t, e_tc_mod, mod_bound=1.5)
+            tc_mu, tc_lv = self.readout(receptor_recognition_state, e_t, e_tc_mod, mod_bound=1.5)
             sup_ex = self._compute_recog_supply_anchor(
-                q0_out["log10_kd"].index_select(0, pi_t), is_endog=False
+                binding_outputs["log10_kd"].index_select(0, pi_t), is_endog=False
             )
             if sup_ex is not None:
                 tc_mu = tc_mu + sup_ex
-            ord_b = self.tcell_ordinal_head(z_rc_b)
+            ord_b = self.tcell_ordinal_head(receptor_recognition_state)
             for pos_j, r_i in enumerate(r_ids):
                 tcell_ord_logits[r_i] = ord_b[pos_j]
             idx_chunks.append(r_ids)
             mu_chunks.append(tc_mu)
             lv_chunks.append(tc_lv)
 
-        if g_tc_endog:
+        if endogenous_tcell_rows:
             assert (
-                q0_out is not None
-                and z_mhc_u is not None
-                and z_pres_c is not None
+                binding_outputs is not None
+                and mhc_ectodomain_state is not None
+                and surface_presentation_state is not None
                 and c_pres_mu is not None
             )
-            r_ids = [x[0] for x in g_tc_endog]
+            r_ids = [x[0] for x in endogenous_tcell_rows]
             bc_sf_l = [row_best_sf[r_i] for r_i in r_ids]
             pi_sf_t = torch.tensor(
                 [cand_pair_ids[bc] for bc in bc_sf_l], dtype=torch.long, device=dev
@@ -7742,20 +7783,20 @@ class PrestoV8(nn.Module):
                 [cand_mhc4d_ids[bc] for bc in bc_sf_l], dtype=torch.long, device=dev
             )
             bc_sf_t = torch.tensor(bc_sf_l, dtype=torch.long, device=dev)
-            zb_sf = q0_out["z_bind"].index_select(0, pi_sf_t)
-            zp_sf = z_pres_c.index_select(0, bc_sf_t)
+            zb_sf = binding_outputs["z_bind"].index_select(0, pi_sf_t)
+            zp_sf = surface_presentation_state.index_select(0, bc_sf_t)
             if self.config.detach_q5_upstream:
                 zb_sf = zb_sf.detach()
                 zp_sf = zp_sf.detach()
             if z_tcr_pep_u is not None:
                 zb_sf = zb_sf + z_tcr_pep_u.index_select(0, pi_sf_t)
             zm_sf = (
-                z_mhc_q5_u.index_select(0, mi_sf_t)
-                if z_mhc_q5_u is not None
+                mhc_recognition_state.index_select(0, mi_sf_t)
+                if mhc_recognition_state is not None
                 else (
-                    z_mhc_u.index_select(0, mi_sf_t).detach()
+                    mhc_ectodomain_state.index_select(0, mi_sf_t).detach()
                     if self.config.detach_q5_upstream
-                    else z_mhc_u.index_select(0, mi_sf_t)
+                    else mhc_ectodomain_state.index_select(0, mi_sf_t)
                 )
             )
             z_cr_b = torch.stack([row_cr_vecs[r_i] for r_i in r_ids], dim=0)
@@ -7768,11 +7809,11 @@ class PrestoV8(nn.Module):
                     rim_bank_u.index_select(0, mi_sf_t),
                     rim_pad_u.index_select(0, mi_sf_t),
                 )
-            z_rc_b = self.recog_interact(zb_sf, zm_sf, z_cr_b, z_tcr_b)
-            z_eff_b = (
-                z_rc_b
+            receptor_recognition_state = self.recog_interact(zb_sf, zm_sf, z_cr_b, z_tcr_b)
+            tcell_effector_state = (
+                receptor_recognition_state
                 if (self.config.recog_supply_anchor or self.effector_interact is None)
-                else self.effector_interact(z_rc_b, zp_sf)
+                else self.effector_interact(receptor_recognition_state, zp_sf)
             )
             ctxs_b = [rows[r_i].context for r_i in r_ids]
             e_tc_mod = self.output_types.embed_tcell_protocols_batch(
@@ -7781,19 +7822,19 @@ class PrestoV8(nn.Module):
             e_t = torch.stack(
                 [
                     self.output_types.embed_canonical(fam, device=dev, dtype=dt)
-                    for _, fam in g_tc_endog
+                    for _, fam in endogenous_tcell_rows
                 ],
                 dim=0,
             )
-            tc_mu, tc_lv = self.readout(z_eff_b, e_t, e_tc_mod, mod_bound=1.5)
+            tc_mu, tc_lv = self.readout(tcell_effector_state, e_t, e_tc_mod, mod_bound=1.5)
             sup_en = self._compute_recog_supply_anchor(
-                q0_out["log10_kd"].index_select(0, pi_sf_t),
+                binding_outputs["log10_kd"].index_select(0, pi_sf_t),
                 c_pres_mu.index_select(0, bc_sf_t),
                 is_endog=True,
             )
             if sup_en is not None:
                 tc_mu = tc_mu + sup_en
-            ord_b = self.tcell_ordinal_head(z_eff_b)
+            ord_b = self.tcell_ordinal_head(tcell_effector_state)
             for pos_j, r_i in enumerate(r_ids):
                 tcell_ord_logits[r_i] = ord_b[pos_j]
             idx_chunks.append(r_ids)
@@ -7809,28 +7850,28 @@ class PrestoV8(nn.Module):
         primary_mu = all_mu.index_select(0, inv_perm)
         primary_log_var = all_lv.index_select(0, inv_perm)
 
-        # Optional eval-time candidate-level Q5 summary (for Codex Gate 4 & unified eval suites)
-        q5_cands: dict[str, Any] | None = None
+        # Optional eval-time candidate-level receptor recognition summary
+        receptor_recognition_candidates: dict[str, Any] | None = None
         if (
             n_cands > 0
             and (not self.training)
-            and q0_out is not None
-            and z_mhc_u is not None
-            and z_pres_c is not None
+            and binding_outputs is not None
+            and mhc_ectodomain_state is not None
+            and surface_presentation_state is not None
         ):
             cand_row_t = torch.tensor(cand_row_ids, dtype=torch.long, device=dev)
             cand_pair_t = torch.tensor(cand_pair_ids, dtype=torch.long, device=dev)
             cand_m4_t = torch.tensor(cand_mhc4d_ids, dtype=torch.long, device=dev)
-            c_zbind_q5 = q0_out["z_bind"].index_select(0, cand_pair_t)
+            c_zbind_recog = binding_outputs["z_bind"].index_select(0, cand_pair_t)
             if z_tcr_pep_u is not None:
-                c_zbind_q5 = c_zbind_q5 + z_tcr_pep_u.index_select(0, cand_pair_t)
+                c_zbind_recog = c_zbind_recog + z_tcr_pep_u.index_select(0, cand_pair_t)
             c_cr = torch.stack(row_cr_vecs, dim=0).index_select(0, cand_row_t)
             c_tcr_pairs = [(rows[ri].tcr_a, rows[ri].tcr_b) for ri in cand_row_ids]
-            c_z_tcr = self.tcr_attn.encode_batch(c_zbind_q5, c_tcr_pairs, enc_pooled, enc_states)
-            c_zmhc_q5 = (
-                z_mhc_q5_u.index_select(0, cand_m4_t)
-                if z_mhc_q5_u is not None
-                else z_mhc_u.index_select(0, cand_m4_t)
+            c_z_tcr = self.tcr_attn.encode_batch(c_zbind_recog, c_tcr_pairs, enc_pooled, enc_states)
+            c_zmhc_recog = (
+                mhc_recognition_state.index_select(0, cand_m4_t)
+                if mhc_recognition_state is not None
+                else mhc_ectodomain_state.index_select(0, cand_m4_t)
             )
             if self.q5_rim_encoder is not None and rim_bank_u is not None and rim_pad_u is not None:
                 c_z_tcr = c_z_tcr + self.q5_rim_encoder.attend_receptor(
@@ -7838,26 +7879,26 @@ class PrestoV8(nn.Module):
                     rim_bank_u.index_select(0, cand_m4_t),
                     rim_pad_u.index_select(0, cand_m4_t),
                 )
-            z_rc_c = self.recog_interact(
-                c_zbind_q5,
-                c_zmhc_q5,
+            cand_recognition_state = self.recog_interact(
+                c_zbind_recog,
+                c_zmhc_recog,
                 c_cr,
                 c_z_tcr,
             )
-            z_eff_c = (
-                z_rc_c
+            cand_effector_state = (
+                cand_recognition_state
                 if (self.config.recog_supply_anchor or self.effector_interact is None)
-                else self.effector_interact(z_rc_c, z_pres_c)
+                else self.effector_interact(cand_recognition_state, surface_presentation_state)
             )
             e_mm = (
                 self.output_types.embed_canonical("pmhc_multimer", device=dev, dtype=dt)
                 .unsqueeze(0)
                 .expand(n_cands, -1)
             )
-            mm_c, _ = self.readout(z_rc_c, e_mm)
-            c_kd_q5 = q0_out["log10_kd"].index_select(0, cand_pair_t)
-            sup_c_ex = self._compute_recog_supply_anchor(c_kd_q5, is_endog=False)
-            sup_c_en = self._compute_recog_supply_anchor(c_kd_q5, c_pres_mu, is_endog=True)
+            mm_c, _ = self.readout(cand_recognition_state, e_mm)
+            c_kd_recog = binding_outputs["log10_kd"].index_select(0, cand_pair_t)
+            sup_c_ex = self._compute_recog_supply_anchor(c_kd_recog, is_endog=False)
+            sup_c_en = self._compute_recog_supply_anchor(c_kd_recog, c_pres_mu, is_endog=True)
             if sup_c_ex is not None:
                 mm_c = mm_c + sup_c_ex
             tc_vals: dict[str, torch.Tensor] = {}
@@ -7871,11 +7912,11 @@ class PrestoV8(nn.Module):
                     .unsqueeze(0)
                     .expand(n_cands, -1)
                 )
-                v_c, _ = self.readout(z_eff_c, ef)
+                v_c, _ = self.readout(cand_effector_state, ef)
                 if sup_c_en is not None:
                     v_c = v_c + sup_c_en
                 tc_vals[fam_k] = v_c
-            q5_cands = {
+            receptor_recognition_candidates = {
                 "tcell_multimer_binding": mm_c,
                 "tcell_functional_endogenous": tc_vals["soluble_factor_release"],
                 "tcell_values": tc_vals,
@@ -7886,32 +7927,35 @@ class PrestoV8(nn.Module):
             "primary_mu": primary_mu,
             "primary_values": primary_mu,
             "primary_log_var": primary_log_var,
-            "q0": q0_out,
-            "q0_pairs": q0_out,
-            "q1_mu": q1_mu,
-            "q1_log_var": q1_logvar,
-            "q1_n_mu": q1_n_mu,
-            "q1_n_log_var": q1_n_logvar,
-            "q1_c_mu": q1_c_mu,
-            "q1_c_log_var": q1_c_logvar,
-            "z_proc_ctx": z_proc_ctx,
-            "z_proc_n_ctx": z_proc_n_ctx,
-            "z_proc_c_ctx": z_proc_c_ctx,
-            "z_ctx": z_ctx,
-            "row_pres_mu": row_pres_mu,
-            "row_log_n_surface": row_pres_mu,
-            "row_log_n_surface_physics": row_pres_phys_mu,
+            "q0": binding_outputs,
+            "q0_pairs": binding_outputs,
+            "q1_mu": processing_logit,
+            "q1_log_var": processing_logvar,
+            "q1_n_mu": n_term_cleavage_logit,
+            "q1_n_log_var": n_term_cleavage_logvar,
+            "q1_c_mu": c_term_cleavage_logit,
+            "q1_c_log_var": c_term_cleavage_logvar,
+            "z_proc_ctx": cytosolic_processing_state,
+            "z_proc_n_ctx": n_boundary_processing_state,
+            "z_proc_c_ctx": c_boundary_processing_state,
+            "z_ctx": cellular_state,
+            "row_pres_mu": surface_presentation_logit,
+            "row_log_n_surface": surface_presentation_logit,
+            "row_log_n_surface_physics": surface_presentation_phys_logit,
             "c_delta_wt": c_delta_wt_out,
-            "row_pres_log_var": row_pres_logvar,
-            "row_obs_mu": row_obs_mu,
-            "row_obs_log_var": row_obs_logvar,
-            "ms_det_mu": ms_det_mu,
-            "ms_det_log_var": ms_det_logvar,
-            "z_ms": z_ms,
+            "row_pres_log_var": surface_presentation_logvar,
+            "row_obs_mu": elution_detection_logit,
+            "row_obs_log_var": elution_detection_logvar,
+            "ms_det_mu": ms_flyability_logit,
+            "ms_det_log_var": ms_flyability_logvar,
+            "z_ms": peptide_ms_state,
             "e_ms_mod": e_ms_mod,
             "e_ms_charge": e_ms_charge,
-            "q4": {"ms_observation": row_obs_mu, "ms_detectability": ms_det_mu},
-            "q5_cands": q5_cands,
+            "q4": {
+                "ms_observation": elution_detection_logit,
+                "ms_detectability": ms_flyability_logit,
+            },
+            "q5_cands": receptor_recognition_candidates,
             "dock_unique": dock_unique,
             "tcell_ord_logits": tcell_ord_logits,
             "row_best_q0": row_best_q0,
@@ -7923,26 +7967,37 @@ class PrestoV8(nn.Module):
             "row_cand_spans": row_cand_spans,
             "enc_pooled": enc_pooled,
             "enc_states": None if self.training else enc_states,
-            "z_mhc_u": z_mhc_u,
-            "z_mhc_q5_u": z_mhc_q5_u,
+            "z_mhc_u": mhc_ectodomain_state,
+            "z_mhc_q5_u": mhc_recognition_state,
             "rim_bank_u": rim_bank_u,
             "rim_pad_u": rim_pad_u,
-            "z_pres_c": z_pres_c,
+            "z_pres_c": surface_presentation_state,
             "c_pres_mu": c_pres_mu,
             "row_cr_vecs": row_cr_vecs,
             # Plain-English stage/latent aliases (zero copy; same tensors as legacy keys)
-            "binding": q0_out,
-            "processing_score": q1_mu,
-            "processing_cleavage_n_score": q1_n_mu,
-            "processing_cleavage_c_score": q1_c_mu,
-            "presentation_score": row_pres_mu,
+            "binding": binding_outputs,
+            "processing_score": processing_logit,
+            "processing_cleavage_n_score": n_term_cleavage_logit,
+            "processing_cleavage_c_score": c_term_cleavage_logit,
+            "cytosolic_processing_state": cytosolic_processing_state,
+            "endolysosomal_processing_state": endolysosomal_processing_state,
+            "cellular_state": cellular_state,
+            "presentation_score": surface_presentation_logit,
+            "surface_presentation_state": surface_presentation_state,
             "wildtype_loading_residual": c_delta_wt_out,
-            "ms_elution_score": row_obs_mu,
-            "mhc_latent": z_mhc_u,
-            "mhc_recognition_latent": z_mhc_q5_u,
-            "processing_latent": z_proc_ctx,
-            "ms_latent": z_ms,
+            "ms_flyability_score": ms_flyability_logit,
+            "ms_elution_score": elution_detection_logit,
+            "mhc_latent": mhc_ectodomain_state,
+            "mhc_recognition_latent": mhc_recognition_state,
+            "processing_latent": cytosolic_processing_state,
+            "ms_latent": peptide_ms_state,
+            "receptor_recognition_candidates": receptor_recognition_candidates,
         }
+
+    @property
+    def binding_architecture(self) -> str:
+        """Plain-English alias for the active peptide-MHC binding architecture name."""
+        return self.q0_arch
 
     @property
     def binding_head(self) -> nn.Module | None:
@@ -7950,8 +8005,40 @@ class PrestoV8(nn.Module):
         return getattr(self, "q0_sliding_head", None) or getattr(self, "q0_pairformer_head", None)
 
     @property
+    def sliding_register_binding_head(self) -> _SlidingRegisterBindingHead | None:
+        """Plain-English alias for the sliding-register pMHC binding head."""
+        return self.q0_sliding_head
+
+    @property
+    def pairformer_binding_head(
+        self,
+    ) -> PairformerMonotoneDPBindingHead | PairformerSinkhornBindingHead | None:
+        """Plain-English alias for the Pairformer pMHC binding head."""
+        return self.q0_pairformer_head
+
+    @property
+    def cytosolic_flank_projector(self) -> nn.Sequential:
+        """Plain-English alias for the cytosolic (proteasome/ERAP) junction projector."""
+        return self.proc_proj
+
+    @property
+    def endolysosomal_flank_projector(self) -> nn.Sequential | None:
+        """Plain-English alias for the endolysosomal (cathepsin/legumain) junction projector."""
+        return self.proc_proj_endo
+
+    @property
+    def cellular_state_encoder(self) -> PhysiologicalContextEncoder:
+        """Plain-English alias for the biological perturbation & cell-state encoder."""
+        return self.ctx_encoder
+
+    @property
     def tcr_kir_rim_encoder(self) -> Q5RimEncoder | None:
         """Plain-English alias for the 13-slot MHC TCR/KIR helix-rim encoder."""
+        return self.q5_rim_encoder
+
+    @property
+    def mhc_receptor_rim_encoder(self) -> Q5RimEncoder | None:
+        """Plain-English alias for the MHC helix-rim receptor-docking encoder."""
         return self.q5_rim_encoder
 
     @property

@@ -754,8 +754,8 @@ class Observation:
                 and "cellular" not in spec.parts
             ):
                 raise ValueError("only cellular and pMHC observations support candidate MHC bags")
-            if route in ("tcr", "tcr_cellular") and not (self.tcr_a and self.tcr_b):
-                raise ValueError("paired TCR sequences required")
+            if route in ("tcr", "tcr_cellular") and not (self.tcr_a or self.tcr_b):
+                raise ValueError("at least one TCR chain sequence required")
             if self.value is not None:
                 observation_target(self)
             if self.identity_labels:

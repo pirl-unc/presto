@@ -1739,6 +1739,9 @@ class RunnerBatchAllocationConfig:
         "scale_aux_with_batch_size",
         "stage1b_mhc_weight",
         "stage_fracs",
+        "suppress_raw_nk",
+        "suppress_raw_qms",
+        "suppress_raw_yeast",
         "tcr_paired_batch_size",
         "total_steps",
         "use_multipass_recipe",
@@ -1784,6 +1787,9 @@ class RunnerBatchAllocationConfig:
         w11_phys_bucket_count: int = 0,
         qad_i_rows: int | None = None,
         qad_ii_rows: int | None = None,
+        suppress_raw_yeast: bool = False,
+        suppress_raw_nk: bool = False,
+        suppress_raw_qms: bool = False,
     ) -> None:
         self.batch_size = int(batch_size)
         self.total_steps = int(total_steps)
@@ -1815,6 +1821,9 @@ class RunnerBatchAllocationConfig:
         self.w11_phys_bucket_count = int(w11_phys_bucket_count)
         self.qad_i_rows = qad_i_rows
         self.qad_ii_rows = qad_ii_rows
+        self.suppress_raw_yeast = bool(suppress_raw_yeast)
+        self.suppress_raw_nk = bool(suppress_raw_nk)
+        self.suppress_raw_qms = bool(suppress_raw_qms)
 
 
 class StepStreamAllocation:
@@ -2031,7 +2040,12 @@ class RunnerBatchAllocator:
         """Return streams whose exact per-row exposure cannot be projected deterministically."""
         cfg = self.config
         unproj: dict[str, str] = {}
-        if cfg.use_wave11_shards and self._w11_run_count > 0 and self._n_elution_steps > 0:
+        if (
+            cfg.use_wave11_shards
+            and (not cfg.suppress_raw_qms)
+            and self._w11_run_count > 0
+            and self._n_elution_steps > 0
+        ):
             if not self._w11_run_capped_lens:
                 unproj["quantitative_ms_abundance"] = (
                     "wave11 run-level sampling draws min(len(run), 16) rows per sampled run; "
@@ -2147,7 +2161,7 @@ class RunnerBatchAllocator:
             )
             counts["bulk_proteomics_digests"] = min(avail["bulk_proteomics_digests"], n_bk2_raw)
             if cfg.use_wave10_shards:
-                if avail["yeast_display_binding"] > 0:
+                if avail["yeast_display_binding"] > 0 and not cfg.suppress_raw_yeast:
                     counts["yeast_display_binding"] = min(avail["yeast_display_binding"], 48)
                 sub_counts["w10_ms1_half"] = 12
             if avail["pdb_crystal_registers"] > 0:
@@ -2214,7 +2228,9 @@ class RunnerBatchAllocator:
                 n_proc = (
                     max(1, int(round(bs * 0.03))) if avail["antigen_processing_cleavage"] > 0 else 0
                 )
-                n_bulk_recipe = 1
+                n_bulk_recipe = (
+                    max(16, int(round(bs * 0.02))) if avail["bulk_proteomics_digests"] > 0 else 0
+                )
             else:
                 n_elut_i = max(1, int(round(bs * 0.22)))
                 n_elut_ii = max(1, int(round(bs * (0.22 if cfg.is_v8 else 0.20))))
@@ -2325,20 +2341,29 @@ class RunnerBatchAllocator:
                 n_tp = max(1, int(round(int(cfg.tcr_paired_batch_size) * aux_scale)))
                 counts["paired_tcr_recognition"] = min(avail["paired_tcr_recognition"], n_tp)
             if cfg.use_wave10_shards:
-                if avail["yeast_display_binding"] > 0:
+                if avail["yeast_display_binding"] > 0 and not cfg.suppress_raw_yeast:
                     n_yeast_base = (
                         72 if cfg.use_multipass_recipe else (48 if cfg.protected_core_famo else 80)
                     )
                     n_yeast = max(1, int(round(n_yeast_base * aux_scale)))
                     counts["yeast_display_binding"] = min(avail["yeast_display_binding"], n_yeast)
                 sub_counts["w10_ms1_half"] = max(1, int(round(16 * aux_scale)))
-                if avail["nk_receptor_binding"] > 0 and stg["enable_tcell"]:
+                if (
+                    avail["nk_receptor_binding"] > 0
+                    and stg["enable_tcell"]
+                    and not cfg.suppress_raw_nk
+                ):
                     n_nk = max(1, int(round((24 if cfg.protected_core_famo else 32) * aux_scale)))
                     counts["nk_receptor_binding"] = min(avail["nk_receptor_binding"], n_nk)
-                if self._qabund_w10_rows > 0:
+                if self._qabund_w10_rows > 0 and not cfg.suppress_raw_qms:
                     n_qa = max(1, int(round((16 if cfg.protected_core_famo else 24) * aux_scale)))
                     sub_counts["qabund_w10"] = min(self._qabund_w10_rows, n_qa)
-            if cfg.use_wave11_shards and stg["enable_wave11_intensity"] and self._w11_run_count > 0:
+            if (
+                cfg.use_wave11_shards
+                and stg["enable_wave11_intensity"]
+                and self._w11_run_count > 0
+                and not cfg.suppress_raw_qms
+            ):
                 sub_counts["w11_runs"] = min(self._w11_run_count, max(2, int(round(2 * aux_scale))))
             w11_rows_exact = 0
             if sub_counts["w11_runs"] > 0 and self._w11_run_capped_lens:
@@ -2480,6 +2505,125 @@ class RunnerBatchAllocator:
                 projected_rows=proj,
             )
         )
+
+
+def summarize_batch_input_output_coverage(
+    rows: Sequence[Any],
+    *,
+    apc_rows: Sequence[Any] = (),
+    indirect_ms_batch: Any | None = None,
+    indirect_assay_batch: Any | None = None,
+) -> dict[str, Any]:
+    """Audit active inputs and output endpoint families present in one assembled training step."""
+    all_rows = list(rows) + list(apc_rows)
+    ep_counts: dict[str, int] = {}
+    inputs: dict[str, int] = {
+        "peptides": 0,
+        "flanks": 0,
+        "mhc_grooves": 0,
+        "mhc_stalks": 0,
+        "tcr_paired": 0,
+        "tcr_single_chain": 0,
+        "enzyme": 0,
+        "endolysosomal_enzyme": 0,
+        "perturbations_components": 0,
+        "cytokines": 0,
+        "interventions": 0,
+        "cell_type": 0,
+        "source_expression": 0,
+        "delivery_exogenous": 0,
+        "delivery_endogenous": 0,
+        "assay_method": 0,
+        "ms_assay": 0,
+        "precursor_charge": 0,
+        "physical_prep_covariates": 0,
+        "tcell_protocols": 0,
+    }
+    from presto.data.assay_routing import is_endolysosomal_observation
+
+    for r in all_rows:
+        ep = str(getattr(r, "endpoint", "") or "")
+        ep_counts[ep] = ep_counts.get(ep, 0) + 1
+        if getattr(r, "peptide", ""):
+            inputs["peptides"] += 1
+        mhc_t = getattr(r, "mhc", ()) or ()
+        if mhc_t:
+            inputs["mhc_grooves"] += 1
+            if any(getattr(m, "stalk1", None) or getattr(m, "stalk2", None) for m in mhc_t):
+                inputs["mhc_stalks"] += 1
+        ta = bool(getattr(r, "tcr_a", ""))
+        tb = bool(getattr(r, "tcr_b", ""))
+        if ta and tb:
+            inputs["tcr_paired"] += 1
+        elif ta or tb:
+            inputs["tcr_single_chain"] += 1
+        ctx = getattr(r, "context", None)
+        if ctx is not None:
+            if ctx.source_n or ctx.source_c or ctx.candidate_junctions:
+                inputs["flanks"] += 1
+            if ctx.enzyme:
+                inputs["enzyme"] += 1
+            if is_endolysosomal_observation(r):
+                inputs["endolysosomal_enzyme"] += 1
+            if any(
+                getattr(c, "state", "intact") != "intact" for c in (ctx.components or {}).values()
+            ):
+                inputs["perturbations_components"] += 1
+            if ctx.cytokines:
+                inputs["cytokines"] += 1
+            if ctx.interventions:
+                inputs["interventions"] += 1
+            if ctx.cell_type_override or ctx.cell_type:
+                inputs["cell_type"] += 1
+            if ctx.source_expression is not None:
+                inputs["source_expression"] += 1
+            if ctx.delivery in ("peptide", "preformed_pmhc"):
+                inputs["delivery_exogenous"] += 1
+            elif ctx.delivery in ("endogenous", "protein"):
+                inputs["delivery_endogenous"] += 1
+            if ctx.ms_assay:
+                inputs["ms_assay"] += 1
+            if ctx.preparation or ctx.observation:
+                inputs["physical_prep_covariates"] += 1
+            if ctx.in_vivo_exposure or ctx.apc_context or ctx.culture_protocol:
+                inputs["tcell_protocols"] += 1
+        if getattr(r, "assay_method", None) is not None:
+            inputs["assay_method"] += 1
+        prov = getattr(r, "provenance", None) or {}
+        if isinstance(prov, dict) and prov.get("precursor_charge") is not None:
+            inputs["precursor_charge"] += 1
+
+    indirect_summary: dict[str, int] = {}
+    if indirect_ms_batch is not None:
+        for attr in (
+            "offset_tobit_samples",
+            "bulk_same_protein_pairs",
+            "mhc_same_protein_pairs",
+            "double_diff_quads",
+            "asymmetric_lod_pairs",
+        ):
+            val = getattr(indirect_ms_batch, attr, None)
+            if val:
+                indirect_summary[f"ms_{attr}"] = len(val)
+    if indirect_assay_batch is not None:
+        for attr in (
+            "processing_same_substrate_groups",
+            "processing_double_diff_quads",
+            "yeast_samples",
+            "yeast_double_diff_quads",
+            "nk_samples",
+            "nk_double_diff_quads",
+        ):
+            val = getattr(indirect_assay_batch, attr, None)
+            if val:
+                indirect_summary[f"assay_{attr}"] = len(val)
+
+    return {
+        "total_rows": len(all_rows),
+        "endpoint_counts": dict(sorted(ep_counts.items())),
+        "input_coverage": inputs,
+        "indirect_batches": indirect_summary,
+    }
 
 
 def sample_auxiliary_streams_for_step(
@@ -2789,6 +2933,7 @@ def run_presto_v6(
     indirect_nk_rank_weight: float = 0.0,
     indirect_nk_rank_gauss_weight: float = 0.0,
     indirect_nk_double_diff_weight: float = 0.0,
+    dedup_indirect_raw_streams: bool = True,
 ) -> dict[str, Any]:
     import gc
 
@@ -2926,6 +3071,12 @@ def run_presto_v6(
         extra_id_cfg["pocket_lr_mult"] = float(pocket_lr_mult)
     if float(pocket_weight_decay) != 0.0:
         extra_id_cfg["pocket_weight_decay"] = float(pocket_weight_decay)
+    if str(hitlist_export_dir or "").strip():
+        # Native Hitlist v2 / 4-table releases always include yeast display, NK, qMS, RT, IM,
+        # and DIA-vs-DDA streams; auto-enable them so runs never silently draw 0 rows/step!
+        use_wave10_shards = True
+        use_wave11_shards = True
+        balanced_wave11_phys = True
     if bool(use_wave10_shards):
         extra_id_cfg["use_wave10_shards"] = True
     if bool(use_wave11_shards):
@@ -4923,6 +5074,38 @@ def run_presto_v6(
         ),
         "pdb_crystal_registers": len(crystal_pool),
     }
+    _suppress_raw_yeast = bool(
+        dedup_indirect_raw_streams
+        and indirect_assay_sampler is not None
+        and (
+            float(indirect_yeast_offset_weight) > 0.0
+            or float(indirect_yeast_rank_weight) > 0.0
+            or float(indirect_yeast_rank_gauss_weight) > 0.0
+            or float(indirect_yeast_double_diff_weight) > 0.0
+        )
+    )
+    _suppress_raw_nk = bool(
+        dedup_indirect_raw_streams
+        and indirect_assay_sampler is not None
+        and (
+            float(indirect_nk_rank_weight) > 0.0
+            or float(indirect_nk_rank_gauss_weight) > 0.0
+            or float(indirect_nk_double_diff_weight) > 0.0
+        )
+    )
+    _suppress_raw_qms = bool(
+        dedup_indirect_raw_streams
+        and indirect_ms_sampler is not None
+        and (
+            float(indirect_ms_offset_tobit_weight) > 0.0
+            or float(indirect_ms_mhc_same_protein_weight) > 0.0
+            or float(indirect_ms_rank_weight) > 0.0
+            or float(indirect_ms_huber_weight) > 0.0
+            or float(indirect_ms_rank_gauss_weight) > 0.0
+            or float(indirect_ms_double_diff_weight) > 0.0
+            or float(indirect_ms_asymmetric_lod_weight) > 0.0
+        )
+    )
     step_allocator = RunnerBatchAllocator(
         batch_recipe,
         _pool_sizes_for_proj,
@@ -4957,6 +5140,9 @@ def run_presto_v6(
             w11_phys_bucket_count=len(w11_phys_buckets),
             qad_i_rows=len(qad_sampler_i) if qad_sampler_i is not None else 0,
             qad_ii_rows=len(qad_sampler_ii) if qad_sampler_ii is not None else 0,
+            suppress_raw_yeast=_suppress_raw_yeast,
+            suppress_raw_nk=_suppress_raw_nk,
+            suppress_raw_qms=_suppress_raw_qms,
         ),
     )
     projected_epochs = step_allocator.project_epoch_coverage()
@@ -5951,6 +6137,24 @@ def run_presto_v6(
         indirect_assay_batch = payload.get("indirect_assay_batch")
         step_rng_state = payload["rng_state"]
 
+        if step == start_step + 1:
+            cov = summarize_batch_input_output_coverage(
+                batch,
+                apc_rows=apc_batch,
+                indirect_ms_batch=indirect_ms_batch,
+                indirect_assay_batch=indirect_assay_batch,
+            )
+            corpus_manifest["step1_input_output_coverage"] = cov
+            active_in = {k: v for k, v in cov["input_coverage"].items() if v > 0}
+            inactive_in = [k for k, v in cov["input_coverage"].items() if v == 0]
+            print(
+                f"[v6] Step-{step} Input/Output Coverage Receipt: "
+                f"rows={cov['total_rows']} endpoints={len(cov['endpoint_counts'])} "
+                f"active_inputs={active_in} zero_inputs={inactive_in} "
+                f"indirect={cov['indirect_batches']}",
+                flush=True,
+            )
+
         if stg["stage_id"] != last_stage_id and progressive_curriculum:
             prev_stg_id = last_stage_id
             last_stage_id = int(stg["stage_id"])
@@ -6840,6 +7044,7 @@ def main(
     indirect_nk_rank_weight: float = 0.0,
     indirect_nk_rank_gauss_weight: float = 0.0,
     indirect_nk_double_diff_weight: float = 0.0,
+    dedup_indirect_raw_streams: bool = True,
 ) -> None:
     res = run_presto_v6.remote(
         run_name=run_name,
@@ -7023,5 +7228,6 @@ def main(
         indirect_nk_rank_weight=indirect_nk_rank_weight,
         indirect_nk_rank_gauss_weight=indirect_nk_rank_gauss_weight,
         indirect_nk_double_diff_weight=indirect_nk_double_diff_weight,
+        dedup_indirect_raw_streams=dedup_indirect_raw_streams,
     )
     print(json.dumps(res, indent=2))

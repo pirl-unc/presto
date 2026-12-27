@@ -260,36 +260,16 @@ def _infer_processing_enzyme(
     processing_pathway: str,
     raw_endpoint: str,
 ) -> str | None:
-    if raw_enzyme and str(raw_enzyme).strip():
-        return str(raw_enzyme).strip().lower()
-    ds = dataset_id.lower()
-    rg = run_group_id.lower()
-    pw = processing_pathway.lower()
-    ep = raw_endpoint.lower()
-    act = {t.lower() for t in active_toks}
-    if ep in ("tap_ic50", "tap_transport", "tap_affinity") or "tap" in pw:
-        return "tap"
-    for cat in ("ctsb", "ctsd", "ctse", "ctsg", "ctsk", "ctsl", "ctss", "lgmn"):
-        if cat in act or cat in rg:
-            return cat
-    if "erap1" in act or "erap1" in rg:
-        return "erap1"
-    if "erap2" in act or "erap2" in rg:
-        return "erap2"
-    if "irap" in act or "lnpep" in act or "irap" in rg:
-        return "irap"
-    if "erap" in ep or "erap" in ds or "erap" in pw:
-        return "erap1"
-    if any(k in act for k in ("psmb8", "psmb9", "psmb10", "i20s")) or "i20s" in rg:
-        return "i20s"
-    if any(k in act for k in ("psmb5", "psmb6", "psmb7", "c20s")) or "c20s" in rg:
-        return "c20s"
-    if "proteasome" in ep or "proteasome" in pw or "proteasome" in act or "soh2024" in ds:
-        return "proteasome"
-    for bulk_enz in ("trypsin", "chymotrypsin", "gluc", "lysc"):
-        if bulk_enz in rg or bulk_enz in ds:
-            return bulk_enz
-    return None
+    from .biological_context import infer_processing_enzyme
+
+    return infer_processing_enzyme(
+        raw_enzyme=raw_enzyme,
+        active_toks=active_toks,
+        dataset_id=dataset_id,
+        run_group_id=run_group_id,
+        processing_pathway=processing_pathway,
+        raw_endpoint=raw_endpoint,
+    )
 
 
 def normalize_qualifier_strict(raw: Any) -> str | None:
@@ -408,77 +388,31 @@ def resolve_hitlist_endpoint_strict(
     receptor_gene: str = "",
     has_mhc: bool = True,
     has_tcr_aa: bool = False,
+    assay_detector: str = "",
+    assay_mechanism: str = "",
+    processing_pathway: str = "",
+    ms_acquisition_scheme: str = "",
 ) -> str | None:
-    """Resolve Hitlist modality/endpoint strictly; return ``None`` if unrecognized (#259)."""
-    mod = str(modality or "").strip().lower()
-    ep = str(raw_endpoint or "").strip().lower()
-    unit_l = _normalize_unit_token(raw_unit)
+    """Resolve Hitlist modality/endpoint strictly via declarative ``data/assay_routing.py``."""
+    from .assay_routing import resolve_assay_route
 
-    if ep in _HITLIST_BINDING_ENDPOINT_MAP:
-        return _HITLIST_BINDING_ENDPOINT_MAP[ep]
-    if ep in (
-        "elution_observation",
-        "untyped_mhc_ms_observation",
-        "bulk_observation",
-        "ms_response",
-        "digest_observation",
-        "proteasome_observation",
-        "tap_transport",
-        "tap_ic50",
-        "tcell_response",
-        "tcr_binding",
-        "tcr_response",
-    ):
-        return ep
-    if ep.startswith(("ms_quantity:", "elution_quantity:", "cellular_quantity:", "pmhc_quantity:")):
-        return ep
-    if mod == "untyped_elution_ms":
-        return "untyped_mhc_ms_observation"
-    if mod in ("class1_elution_ms", "class2_elution_ms") or ep in (
-        "elution_ms",
-        "mhc_capture_detection",
-        "class2_cell_free_detection",
-    ):
-        return "elution_observation" if has_mhc else "untyped_mhc_ms_observation"
-    if mod == "ms_retention_time" or ep == "retention_time_min":
-        return "ms_quantity:retention_time"
-    if mod == "ms_ion_mobility" or ep == "ion_mobility_inv_k0":
-        return "ms_quantity:ion_mobility"
-    if mod == "quantitative_ms_abundance" or ep == "mhc_capture_intensity":
-        return "elution_quantity:intensity"
-    if mod == "yeast_display_binding" or ep == "yeast_display_mhc_binding":
-        return "pmhc_quantity:yeast_display"
-    if mod == "nk_receptor_binding" or ep in (
-        "nkg2_cd94_binding",
-        "nkg2_cd94_activation",
-        "kir_binding",
-        "nk_degranulation_ifng",
-    ):
-        rg = _norm_tcell_token(str(receptor_gene or ""), "nkg2")
-        return f"pmhc_quantity:nk_{rg}"
-    if mod == "bulk_proteomics" or ep == "bulk_peptide_detection":
-        return "bulk_observation"
-    if mod == "tcell_and_tcr" or ep in _HITLIST_TCELL_FAMILY_MAP or ep == "tcell_immunogenicity":
-        if has_tcr_aa:
-            return "tcr_binding" if ep == "pmhc_multimer" else "tcr_response"
-        return "tcell_response"
-    if ep == "proteasome_cleavage":
-        return "proteasome_observation"
-    if ep in (
-        "endolysosomal_cleavage",
-        "erap_endpoint_fraction",
-        "erap_time_course",
-        "erap_trimming_rate",
-    ):
-        return "digest_observation"
-    if ep == "tap_affinity":
-        return "tap_ic50" if unit_l in ("nm", "um", "pm", "mm", "m") else "tap_transport"
-    if ep == "synthetic_ms1_response":
-        return "ms_response"
-    if ep == "mhc_surface_stabilization":
+    # Preserve legacy fallback for explicit mhc_surface_stabilization tests when called directly
+    if str(raw_endpoint or "").strip().lower() == "mhc_surface_stabilization":
         return "elution_observation" if has_mhc else "digest_observation"
-    # Never coerce unknown binding_and_stability or future unknown endpoints to elution (#259)!
-    return None
+
+    dec = resolve_assay_route(
+        modality,
+        raw_endpoint,
+        raw_unit=raw_unit,
+        receptor_gene=receptor_gene,
+        assay_detector=assay_detector,
+        assay_mechanism=assay_mechanism,
+        processing_pathway=processing_pathway,
+        ms_acquisition_scheme=ms_acquisition_scheme,
+        has_mhc=has_mhc,
+        has_tcr_aa=has_tcr_aa,
+    )
+    return dec.canonical_endpoint
 
 
 def normalize_hitlist_endpoint_name(
@@ -677,13 +611,32 @@ class _ColumnarArrowRowStore:
             elif raw_tcr_a and not tcr_a_aa:
                 effector_tcr_name = raw_tcr_a
 
-        ep = normalize_hitlist_endpoint_name(
+        from .assay_routing import resolve_assay_route
+        from .biological_context import extract_sample_biology
+
+        route_dec = resolve_assay_route(
             mod_raw,
             ep_raw,
             raw_unit=raw_unit,
             receptor_gene=rec_gene,
+            assay_detector=str(row.get("assay_detector") or ""),
+            assay_mechanism=str(row.get("assay_mechanism") or ""),
+            processing_pathway=str(row.get("processing_pathway") or ""),
+            ms_acquisition_scheme=str(row.get("ms_acquisition_scheme") or ""),
             has_mhc=bool(slot_ids),
-            has_tcr_aa=bool(tcr_a_aa and tcr_b_aa),
+            has_tcr_aa=bool(tcr_a_aa or tcr_b_aa),
+        )
+        ep = (
+            route_dec.canonical_endpoint
+            if route_dec.canonical_endpoint is not None
+            else normalize_hitlist_endpoint_name(
+                mod_raw,
+                ep_raw,
+                raw_unit=raw_unit,
+                receptor_gene=rec_gene,
+                has_mhc=bool(slot_ids),
+                has_tcr_aa=bool(tcr_a_aa or tcr_b_aa),
+            )
         )
         if ep in _MHC_FREE_ENDPOINTS:
             slot_ids = []
@@ -719,6 +672,14 @@ class _ColumnarArrowRowStore:
             "td50",
         ):
             val_f, norm_unit = convert_measurement_to_canonical(ep, val_f, raw_unit)
+            if ep == "half_life" and val_f == 0.0:
+                # NetMHCstabpan / IEDB SPA 37C subthreshold nondetection (0.0 h):
+                # left-censor below the 0.1 h (6.0 min) assay floor, matching corpus_builder.py!
+                orig_val_preserved = 0.0
+                orig_unit_preserved = raw_unit
+                val_f = 6.0
+                norm_unit = "min"
+                qual_s = "<"
         elif ep in (
             "elution_observation",
             "untyped_mhc_ms_observation",
@@ -814,42 +775,15 @@ class _ColumnarArrowRowStore:
                 cs = str(cv).strip().upper()
                 if _is_canonical_aa_seq(cs):
                     ctx[ck] = cs
-        for ck in ("cell_type",):
-            cv = row.get(ck)
-            if cv:
-                ctx[ck] = str(cv)
         active_toks = _split_semicolon_tokens(row.get("active_machinery"))
         absent_toks = _split_semicolon_tokens(row.get("absent_machinery"))
-        enz_val = _infer_processing_enzyme(
-            raw_enzyme=row.get("enzyme") or row.get("digestion_enzyme"),
-            active_toks=active_toks,
-            dataset_id=str(row.get("dataset_id") or ""),
-            run_group_id=str(row.get("run_group_id") or ""),
-            processing_pathway=str(row.get("processing_pathway") or ""),
-            raw_endpoint=ep_raw,
-        )
-        if enz_val:
-            ctx["enzyme"] = enz_val
-        deliv_raw = row.get("delivery") or row.get("delivery_mode")
-        if deliv_raw:
-            deliv_raw_s = str(deliv_raw).strip().lower()
-            _deliv_map = {
-                "endogenous": "endogenous",
-                "endogenous_processed": "endogenous",
-                "protein": "protein",
-                "whole_protein": "protein",
-                "whole_protein_or_organism": "protein",
-                "peptide": "peptide",
-                "exogenous_peptide": "peptide",
-                "exogenous": "peptide",
-                "preformed_pmhc": "preformed_pmhc",
-                "multimer": "preformed_pmhc",
-                "tetramer": "preformed_pmhc",
-                "unknown": "unknown",
-            }
-            deliv_s = _deliv_map.get(deliv_raw_s, str(deliv_raw).strip())
-            if deliv_s in DELIVERY:
-                ctx["delivery"] = deliv_s
+        bio = extract_sample_biology(row, delivery_override=route_dec.delivery_override)
+        if bio.cell_type:
+            ctx["cell_type"] = bio.cell_type
+        if bio.enzyme:
+            ctx["enzyme"] = bio.enzyme
+        if bio.delivery and bio.delivery in DELIVERY:
+            ctx["delivery"] = bio.delivery
         corec_raw = row.get("coreceptor")
         if corec_raw:
             corec_s = str(corec_raw).strip()
@@ -906,49 +840,21 @@ class _ColumnarArrowRowStore:
         if ms_map:
             ctx["ms_assay"] = ms_map
 
-        # Physical assay preparation covariates (temperature_c, ph, incubation_time_min)
-        prep_vals: dict[str, float] = {}
-        prep_units: dict[str, str] = {}
-        for p_col, p_unit, require_nonneg in (
-            ("temperature_c", "C", False),
-            ("ph", "pH", False),
-            ("incubation_time_min", "min", True),
-        ):
-            pv_num = row.get(p_col)
-            if pv_num is not None:
-                pv_f = float(pv_num)
-                if math.isfinite(pv_f) and (not require_nonneg or pv_f >= 0.0):
-                    prep_vals[p_col] = pv_f
-                    prep_units[p_col] = p_unit
-        if prep_vals:
-            ctx["preparation"] = prep_vals
-            ctx["preparation_units"] = prep_units
+        if bio.preparation:
+            ctx["preparation"] = dict(bio.preparation)
+            ctx["preparation_units"] = dict(bio.preparation_units)
+        if bio.components:
+            ctx["components"] = dict(bio.components)
+        if bio.interventions:
+            ctx["interventions"] = dict(bio.interventions)
+        if bio.cytokines:
+            ctx["cytokines"] = dict(bio.cytokines)
 
-        # Components & processing pathways (preserve causal KO invariant!)
-        comp_map: dict[str, dict[str, Any]] = {}
-        raw_comp = row.get("components")
-        if isinstance(raw_comp, dict) and raw_comp:
-            comp_map.update(
-                {
-                    str(k): (v if isinstance(v, dict) else {"state": str(v)})
-                    for k, v in raw_comp.items()
-                }
-            )
-        pert_mode = str(row.get("perturbation_mode") or "").strip().lower()
-        pert_targets = {t.lower() for t in _split_semicolon_tokens(row.get("perturbation_target"))}
-        for tok in active_toks:
-            comp_map.setdefault(tok, {"state": "intact"})
-        if pert_mode in _KO_PERTURBATION_MODES:
-            for tok in absent_toks:
-                if tok not in comp_map and (not pert_targets or tok.lower() in pert_targets):
-                    comp_map[tok] = {"state": "lost"}
-        if comp_map:
-            ctx["components"] = comp_map
-
+        # Preserve processing_pathways assertions when explicitly present on row metadata
         pw_map: dict[str, dict[str, Any]] = {}
         act_low = {t.lower() for t in active_toks}
         abs_low = {t.lower() for t in absent_toks}
-        pw_raw = str(row.get("processing_pathway") or "").strip().lower()
+        pw_raw = bio.processing_pathway.lower()
         if any(k in act_low for k in ("proteasome", "psmb5", "psmb8")) or "proteasome" in pw_raw:
             pw_map["cytosolic_proteasome"] = {"state": "present"}
         elif "proteasome" in abs_low:
@@ -967,17 +873,6 @@ class _ColumnarArrowRowStore:
             pw_map["class2_dm_editing"] = {"state": "absent"}
         if pw_map:
             ctx["processing_pathways"] = pw_map
-
-        raw_cyto = row.get("cytokines")
-        if isinstance(raw_cyto, dict) and raw_cyto:
-            ctx["cytokines"] = {
-                str(k): (v if isinstance(v, dict) else {"state": str(v)})
-                for k, v in raw_cyto.items()
-            }
-        else:
-            cyto_toks = _split_semicolon_tokens(raw_cyto)
-            if cyto_toks:
-                ctx["cytokines"] = {tok: {"state": "present"} for tok in cyto_toks}
 
         prov: dict[str, Any] = {}
         for pk in (

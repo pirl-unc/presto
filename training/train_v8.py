@@ -2518,11 +2518,20 @@ def compute_v8_tcr_infonce_loss(
     logits_tb, _ = model.readout(z_rc, e_tb.unsqueeze(0).expand(m_n * m_n, -1))
     logits_tr, _ = model.readout(z_rc, e_tr.unsqueeze(0).expand(m_n * m_n, -1))
 
-    # Mask false negatives off-diagonal where pMHC_i == pMHC_j or TCR_i == TCR_j
+    # Stratify InfoNCE by chain-completeness signature (paired vs beta-only vs alpha-only)
+    # so the contrastive loss cannot shortcut on chain completeness, AND mask shared-chain
+    # false negatives whenever pMHC matches or any present TCR alpha/beta sequence matches!
+    chain_sigs = [(bool(r.tcr_a), bool(r.tcr_b)) for r in selected]
     fn_rows = [[False] * m_n for _ in range(m_n)]
     for i in range(m_n):
+        ta_i, tb_i = tcr_keys[i]
         for j in range(m_n):
-            if i != j and (pmhc_keys[i] == pmhc_keys[j] or tcr_keys[i] == tcr_keys[j]):
+            if i == j:
+                continue
+            ta_j, tb_j = tcr_keys[j]
+            same_sig = chain_sigs[i] == chain_sigs[j]
+            shared_tcr = bool((ta_i and ta_i == ta_j) or (tb_i and tb_i == tb_j))
+            if (not same_sig) or pmhc_keys[i] == pmhc_keys[j] or shared_tcr:
                 fn_rows[i][j] = True
     valid_row_ids = [i for i in range(m_n) if sum(1 for j in range(m_n) if not fn_rows[i][j]) >= 2]
     valid_col_ids = [j for j in range(m_n) if sum(1 for i in range(m_n) if not fn_rows[i][j]) >= 2]
@@ -2543,10 +2552,12 @@ def compute_v8_tcr_infonce_loss(
     if not parts:
         return None, {}
     loss = torch.stack(parts).mean().to(dtype=dt)
+    n_single_chain = sum(1 for ha, hb in chain_sigs if not (ha and hb))
     return loss, _finalize_aux_metrics(
         {
             "loss_tcr_infonce": loss.detach(),
             "tcr_infonce_pairs": float(m_n),
+            "tcr_infonce_single_chain_pairs": float(n_single_chain),
         },
         defer_metric_sync=defer_metric_sync,
     )

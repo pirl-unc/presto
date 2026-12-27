@@ -349,82 +349,9 @@ def _extract_bio_context_by_sample(
     samples_table: Any,
 ) -> tuple[dict[int, dict[str, Any]], dict[int, tuple[Any, ...]]]:
     """Extract per-sample biological perturbation/cytokine/component state + offline signatures."""
-    from .biology_sequences import is_canonical_cytokine_token, offline_context_signature
-    from .quantitative_processing_ingestion import _map_perturbation_to_context
+    from .biological_context import extract_sample_biology_by_id
 
-    bio_by_s: dict[int, dict[str, Any]] = {}
-    sig_by_s: dict[int, tuple[Any, ...]] = {}
-    if samples_table is None or int(samples_table.num_rows) == 0:
-        return bio_by_s, sig_by_s
-    names = set(samples_table.schema.names)
-    bio_cols = [
-        c
-        for c in (
-            "sample_id",
-            "sample_key",
-            "perturbation_mode",
-            "perturbation_target",
-            "active_machinery",
-            "absent_machinery",
-            "cytokines",
-            "cell_line_name",
-        )
-        if c in names
-    ]
-    if "sample_id" not in bio_cols:
-        return bio_by_s, sig_by_s
-
-    sub = samples_table.select(bio_cols)
-    for row in sub.to_pylist():
-        sid = int(row["sample_id"])
-        intervs: dict[str, str] = {}
-        cytos: dict[str, str] = {}
-        comps: dict[str, str] = {}
-        pmode = str(row.get("perturbation_mode") or "").strip().lower()
-        ptarget = str(row.get("perturbation_target") or "").strip()
-        skey = str(row.get("sample_key") or "").strip()
-
-        if pmode == "inhibitor" and "torin" in f"{skey.lower()} {ptarget.lower()}":
-            ptarget = "MTOR"
-        if pmode and pmode not in ("none", "allotype_variant") and ptarget:
-            mapped = _map_perturbation_to_context(ptarget, pmode, skey)
-            if mapped is not None:
-                i_m, cy_m, co_m, _, _, _ = mapped
-                for k, v in i_m.items():
-                    intervs[k] = str(v.state)
-                for k, v in cy_m.items():
-                    cytos[k] = str(v.state)
-                for k, v in co_m.items():
-                    comps[k] = str(v.state)
-
-        raw_cy = str(row.get("cytokines") or "").strip()
-        if raw_cy:
-            for tok in raw_cy.split(";"):
-                tu = tok.strip().upper()
-                if tu and is_canonical_cytokine_token(tu):
-                    cytos[tu] = "present"
-
-        raw_abs = str(row.get("absent_machinery") or "").strip()
-        if raw_abs and pmode in ("knockout", "knockdown", "loss_of_function"):
-            for tok in raw_abs.split(";"):
-                t_s = tok.strip()
-                if t_s:
-                    comps.setdefault(t_s, "lost")
-
-        cell_s = str(row.get("cell_line_name") or "").strip() or None
-        sig = offline_context_signature(
-            interventions={k: {"state": v} for k, v in intervs.items()},
-            cytokines={k: {"state": v} for k, v in cytos.items()},
-            components={k: {"state": v} for k, v in comps.items()},
-        )
-        bio_by_s[sid] = {
-            "interventions": intervs,
-            "cytokines": cytos,
-            "components": comps,
-            "cell_type": cell_s,
-        }
-        sig_by_s[sid] = sig
-    return bio_by_s, sig_by_s
+    return extract_sample_biology_by_id(samples_table)
 
 
 def _extract_ms_assay_by_sample(

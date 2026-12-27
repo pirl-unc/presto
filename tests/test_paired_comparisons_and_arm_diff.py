@@ -726,7 +726,7 @@ def test_v5_paired_comparisons_and_tapasin_quarantine(tmp_path: Path) -> None:
 
     exp = load_hitlist_v2_release(rel, policy=HitlistV2LoadPolicy(splits=("train",)))
     # tapasin_dependence_score was quarantined safely; remaining processing row materializes cleanly
-    assert exp.normalization_receipt["quarantined_rows"]["deferred_chaperone_score"] == 1
+    assert exp.normalization_receipt["quarantined_rows"]["allele_level_no_peptide"] == 1
     proc_pool = exp.streams["antigen_processing_cleavage"]
     assert len(proc_pool) == 1
     assert proc_pool[0].endpoint == "proteasome_observation"
