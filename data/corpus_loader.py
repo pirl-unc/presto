@@ -16,7 +16,7 @@ Hitlist 4-table unified export (``hitlist#1723``-``#1725``):
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import gzip
 import hashlib
 import inspect
@@ -33,6 +33,11 @@ from .arrow_pool import (
     _ColumnarArrowRowStore,
     canonicalize_hitlist_ms_assay_value,
     normalize_hitlist_endpoint_name,
+)
+from .hitlist_normalizer import (
+    ContrastCurationPolicy,
+    HitlistMSProtocolNormalizer,
+    PeptideFlankHydrator,
 )
 from .modular import MHCInput
 
@@ -1027,6 +1032,8 @@ def build_apc_contrast_pool_from_contrasts(
     max_rows: int | None = None,
     split_policy: str = "hitlist_native",
     exclude_mhc_species: Iterable[str] = (),
+    flank_hydrator: PeptideFlankHydrator | None = None,
+    curation_policy: ContrastCurationPolicy | None = None,
 ) -> ArrowObservationPool | None:
     """Convert Hitlist ``contrasts.parquet`` perturbation pairs into ``QUANT_CONTRAST_KEY`` rows."""
     if contrasts_table is None or int(contrasts_table.num_rows) == 0:
@@ -1038,6 +1045,7 @@ def build_apc_contrast_pool_from_contrasts(
     from ..training.apc_contrasts import QUANT_CONTRAST_KEY
 
     pc: Any = _pc_mod
+    policy = curation_policy if curation_policy is not None else ContrastCurationPolicy()
     names = set(contrasts_table.schema.names)
     if not {"contrast_type", "peptide", "delta_value"} <= names:
         return None
@@ -1064,17 +1072,28 @@ def build_apc_contrast_pool_from_contrasts(
             )
         )
         mask = pc.and_(mask, pc.is_in(sp, value_set=pa.array(sorted(target_splits))))
-    mask = pc.and_(mask, pc.is_finite(contrasts_table["delta_value"].cast(pa.float64())))
+    has_dv = pc.fill_null(pc.is_finite(contrasts_table["delta_value"].cast(pa.float64())), False)
     if "delta_unit" in names:
         du_col = pc.utf8_lower(
             pc.utf8_trim_whitespace(
                 pc.fill_null(contrasts_table["delta_unit"].cast(pa.string()), "")
             )
         )
-        mask = pc.and_(
-            mask,
-            pc.invert(pc.is_in(du_col, value_set=pa.array(["enrichment_delta", "presence_delta"]))),
-        )
+        # Keep presence_delta (delta_value is NULL in Hitlist 2.211+/v15; direction comes from
+        # value_a vs value_b via ContrastCurationPolicy -> left/right-censored KO signals).
+        is_pd = pc.equal(du_col, "presence_delta")
+        if "value_a" in names and "value_b" in names:
+            va_f = contrasts_table["value_a"].cast(pa.float64())
+            vb_f = contrasts_table["value_b"].cast(pa.float64())
+            va_det = pc.fill_null(pc.and_(pc.is_finite(va_f), pc.greater(va_f, 0.0)), False)
+            vb_det = pc.fill_null(pc.and_(pc.is_finite(vb_f), pc.greater(vb_f, 0.0)), False)
+            pd_valid = pc.and_(is_pd, pc.or_(has_dv, pc.xor(va_det, vb_det)))
+        else:
+            pd_valid = pc.and_(is_pd, has_dv)
+        mask = pc.and_(mask, pc.not_equal(du_col, "enrichment_delta"))
+        mask = pc.and_(mask, pc.or_(has_dv, pd_valid))
+    else:
+        mask = pc.and_(mask, has_dv)
     sub = contrasts_table.filter(pc.fill_null(mask, False)).combine_chunks()
     if int(sub.num_rows) == 0:
         return None
@@ -1146,22 +1165,27 @@ def build_apc_contrast_pool_from_contrasts(
 
     sub_names = set(sub.schema.names)
     idx_r = 0
-    _log2_of_10 = 3.321928094887362
+    n_censored = 0
+    n_flank_hydrated = 0
     for rec_batch in sub.to_batches(max_chunksize=16_384):
         for row in rec_batch.to_pylist():
             idx_r += 1
             pep_s = str(row.get("peptide") or "").strip().upper()
-            d_raw = row.get("delta_value")
-            if not pep_s or d_raw is None:
-                continue
-            d_f = float(d_raw)
-            if not math.isfinite(d_f):
-                continue
             du_s = str(row.get("delta_unit") or "").strip().lower()
-            if du_s in ("enrichment_delta", "presence_delta"):
+            d_raw = row.get("delta_value")
+            if not pep_s:
                 continue
-            if "log10" in du_s:
-                d_f *= _log2_of_10
+            d_f: float | None = None
+            if d_raw is not None:
+                d_cand = float(d_raw)
+                if math.isfinite(d_cand):
+                    d_f = d_cand
+            if d_f is None and du_s != "presence_delta":
+                continue
+            va_raw = row.get("value_a")
+            vb_raw = row.get("value_b")
+            va_f = float(va_raw) if va_raw is not None else None
+            vb_f = float(vb_raw) if vb_raw is not None else None
             ctype_s = str(row.get("contrast_type") or "").strip().lower()
             cond_a = str(row.get("condition_a") or "").strip()
             pert_t = str(row.get("perturbation_target") or "").strip()
@@ -1172,12 +1196,27 @@ def build_apc_contrast_pool_from_contrasts(
             intervs, cytos, comps, ctrl_i, ctrl_c, ctrl_comp = mapped
             raw_mids = row.get("mhc_ids") or ()
             slot_ids = [int(id_to_slot[int(m)]) for m in raw_mids if int(m) in id_to_slot]
+            ds_id = str(row.get("dataset_id") or row.get("study_id") or "hitlist_contrasts")
+            curated = policy.curate(
+                perturbation_target=pert_t,
+                perturbation_mode=pmode,
+                delta_value=d_f,
+                delta_unit=du_s,
+                dataset_id=ds_id,
+                contrast_type=ctype_s,
+                has_mhc=bool(slot_ids),
+                value_a=va_f,
+                value_b=vb_f,
+            )
+            if curated is None:
+                continue
+            if curated.fc_censor_status != "exact":
+                n_censored += 1
             m_cls = (
                 str(mhc_by_id[int(raw_mids[0])].mhc_class)
                 if (raw_mids and int(raw_mids[0]) in mhc_by_id)
                 else "I"
             )
-            ds_id = str(row.get("dataset_id") or row.get("study_id") or "hitlist_contrasts")
             sg_id = str(row.get("sample_group_id") or ds_id)
 
             ms_map: dict[str, str] = {}
@@ -1196,12 +1235,26 @@ def build_apc_contrast_pool_from_contrasts(
                 ctx_d["components"] = {k: {"state": v.state} for k, v in comps.items()}
             if ms_map:
                 ctx_d["ms_assay"] = ms_map
+            # Hydrate flanks from row columns or shared PeptideFlankHydrator (hitlist#1771)
+            row_sn = str(row.get("source_n") or "").strip().upper()
+            row_sc = str(row.get("source_c") or "").strip().upper()
+            if row_sn or row_sc:
+                if row_sn:
+                    ctx_d["source_n"] = row_sn
+                if row_sc:
+                    ctx_d["source_c"] = row_sc
+            elif flank_hydrator is not None:
+                got_f = flank_hydrator.lookup(pep_s)
+                if got_f is not None:
+                    h_sn, h_sc, h_nt, h_ct = got_f
+                    if h_sn:
+                        ctx_d["source_n"] = h_sn
+                    if h_sc:
+                        ctx_d["source_c"] = h_sc
+                    ctx_d["n_terminus"] = bool(h_nt)
+                    ctx_d["c_terminus"] = bool(h_ct)
+                    n_flank_hydrated += 1
 
-            cal_mode = (
-                "mapp_proteasome_relative"
-                if (ctype_s == "proteasome_isoform" or not slot_ids)
-                else ("hipmhc_absolute" if "hipmhc" in ds_id.lower() else "lfq_relative")
-            )
             obs_d: dict[str, Any] = {
                 "schema": SCHEMA,
                 "observation_id": str(row.get("contrast_id") or f"hl4_ctr:{idx_r}"),
@@ -1225,10 +1278,10 @@ def build_apc_contrast_pool_from_contrasts(
                         "perturbation_target": pert_t,
                         "perturbation_mode": pmode,
                         "contrast_type": ctype_s,
-                        "target_log2_fc": d_f,
-                        "fc_censor_status": "exact",
-                        "calibration_mode": cal_mode,
-                        "weight": 1.0,
+                        "target_log2_fc": curated.target_log2_fc,
+                        "fc_censor_status": curated.fc_censor_status,
+                        "calibration_mode": curated.calibration_mode,
+                        "weight": curated.weight,
                         "control_interventions": ctrl_i,
                         "control_cytokines": ctrl_c,
                         "control_components": ctrl_comp or {},
@@ -1273,6 +1326,8 @@ def build_apc_contrast_pool_from_contrasts(
             "stream_name": "apc_perturbation_contrasts",
             "loaded_rows": n_out,
             "total_in_shard": n_out,
+            "censored_rows": n_censored,
+            "flank_hydrated_rows": n_flank_hydrated,
             "storage_format": "zstd_from_hitlist_contrasts",
         },
     )
@@ -1291,6 +1346,8 @@ class HitlistUnifiedExport:
     contrasts_table: Any | None
     proteomes_path: Path | None
     total_loaded_rows: int
+    flank_hydrator: PeptideFlankHydrator | None = None
+    normalization_receipt: dict[str, Any] = field(default_factory=dict)
 
     @property
     def contrasts(self) -> dict[str, list[dict[str, Any]]]:
@@ -1667,6 +1724,31 @@ def load_hitlist_unified_export(
             sub_tbl = tbl.take(pa.array(idxs, type=pa.int32()))
             stream_tables.setdefault(sname, []).append(_compact_arrow_table_lossless(sub_tbl))
 
+    # Build one compact PeptideFlankHydrator from already-loaded flank-bearing streams (zero I/O)
+    flank_hydrator = PeptideFlankHydrator()
+    for src_s in (
+        "class1_elution_ms",
+        "class2_elution_ms",
+        "untyped_elution_ms",
+        "antigen_processing_cleavage",
+    ):
+        for t_f in stream_tables.get(src_s, ()):
+            flank_hydrator.register_arrow_table(t_f)
+
+    norm_receipt: dict[str, Any] = {
+        "flank_hydrator_unique_peptides": len(flank_hydrator),
+        "alkylation_remapped_rows": {},
+        "flanks_hydrated_rows": {},
+    }
+    _hydrate_streams = frozenset(
+        {
+            "quantitative_ms_abundance",
+            "class1_tcell_response",
+            "class2_tcell_response",
+            "paired_tcr_recognition",
+        }
+    )
+
     pools: dict[str, ArrowObservationPool] = {}
     pp_map = dict(stream_postprocess or {})
     for sname, tbl_list in stream_tables.items():
@@ -1694,6 +1776,15 @@ def load_hitlist_unified_export(
                     cols_a[cname] = col
                 aligned.append(pa.table(cols_a))
             merged = pa.concat_tables(aligned, promote_options="default")
+        merged, n_alk_remap = HitlistMSProtocolNormalizer.normalize_alkylation_column(
+            merged, stream_name=sname
+        )
+        if n_alk_remap > 0:
+            norm_receipt["alkylation_remapped_rows"][sname] = n_alk_remap
+        if sname in _hydrate_streams and len(flank_hydrator) > 0:
+            merged, n_flk_hyd = flank_hydrator.hydrate_arrow_table(merged)
+            if n_flk_hyd > 0:
+                norm_receipt["flanks_hydrated_rows"][sname] = n_flk_hyd
         pools[sname] = _build_columnar_arrow_pool(
             merged,
             mhc_objs=mhc_tuple,
@@ -1724,6 +1815,8 @@ def load_hitlist_unified_export(
         contrasts_table=contrasts_table,
         proteomes_path=proteomes_path if proteomes_path.is_file() else None,
         total_loaded_rows=n_kept_total,
+        flank_hydrator=flank_hydrator,
+        normalization_receipt=norm_receipt,
     )
 
 

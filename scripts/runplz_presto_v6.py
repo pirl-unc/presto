@@ -1722,6 +1722,7 @@ def run_presto_v6(
     )
     from presto.data.curate_tcell_context import curate_tcell_observation
     from presto.data.ectodomain import ensure_4domain_mhc
+    from presto.data.hitlist_normalizer import tcell_pool_needs_curated_supplement
     from presto.data.tcell_context_mapping import enrich_tcell_observation_context
     from presto.data.modular import Observation
     from presto.data.modular_sources import read_observations_parquet
@@ -2595,6 +2596,26 @@ def run_presto_v6(
         tcell_ii = hl_train.streams.get("class2_tcell_response") or empty_arrow_pool(
             "class2_tcell_response"
         )
+        tc_needs_supp, tc_supp_reason = tcell_pool_needs_curated_supplement((tcell_i, tcell_ii))
+        if tc_needs_supp and ("supp_tc1" in paths or "supp_tc2" in paths):
+            print(
+                f"[v6] Hitlist tcell_and_tcr lacks complete metadata ({tc_supp_reason}, "
+                "hitlist#1771); overlaying curated supplement T-cell shards.",
+                flush=True,
+            )
+            if "supp_tc1" in paths:
+                tcell_i = _load_pool(
+                    "tcell_i", paths["supp_tc1"], max_rows=cap_limits["tcell_i"], curate_tc=True
+                )
+            if "supp_tc2" in paths:
+                tcell_ii = _load_pool(
+                    "tcell_ii", paths["supp_tc2"], max_rows=cap_limits["tcell_ii"], curate_tc=True
+                )
+        if hl_train.normalization_receipt:
+            print(
+                f"[v6] Hitlist 4-table normalization receipt: {hl_train.normalization_receipt}",
+                flush=True,
+            )
         if "supp_bulk" in paths:
             bulk_rows = _load_pool("bulk", paths["supp_bulk"], max_rows=cap_limits["bulk"])
         else:
@@ -2611,6 +2632,7 @@ def run_presto_v6(
             max_rows=cap_limits["quant_apc"],
             split_policy="presto_canonical_embargo",
             exclude_mhc_species=("Gallus", "Canis"),
+            flank_hydrator=hl_train.flank_hydrator,
         )
         if apc_from_ctr is not None and len(apc_from_ctr) > 0:
             quant_apc_rows = apc_from_ctr

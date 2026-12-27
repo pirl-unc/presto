@@ -54,6 +54,11 @@ from ..data.biology_sequences import (
 from ..data.ectodomain import STANDARD_RECEPTOR_BUNDLE, ReceptorInput, resolve_receptor
 from ..data.modular import AA, SOURCE_LOCALIZATIONS, Observation
 from .encoders import SequenceEncoder
+from .execution_policy import (
+    FixedBucketPadder,
+    V8CompileRegistry,
+    resolve_binding_compute_policy,
+)
 from .groove_geometry import unified_candidates_v2_cached
 from .binding_interfaces import (
     BINDING_ROLE_NAMES,
@@ -244,6 +249,19 @@ class _PreLNCrossAttnBlock(nn.Module):
         self.w_up = nn.Linear(d_model, d_ff)
         self.w_down = nn.Linear(d_ff, d_model)
         self.drop3 = nn.Dropout(dropout)
+        self._compiled_xattn_batched: Any | None = None
+        self._compiled_sattn_ffn: Any | None = None
+
+    def enable_compiled_kernels(
+        self, *, compile_fn: Any, mode: str = "default", dynamic: bool = True
+    ) -> None:
+        """Compile hot batched cross-attention & FFN kernels with zero state_dict key drift."""
+        self._compiled_xattn_batched = compile_fn(
+            self._forward_xattn_batched_impl, mode=mode, dynamic=dynamic
+        )
+        self._compiled_sattn_ffn = compile_fn(
+            self._forward_sattn_ffn_impl, mode=mode, dynamic=dynamic
+        )
 
     def precompute_kv(self, kv: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Project unique-allele ``kv [U, K, d]`` once into ``(k_al, v_al)`` ``[U, H, K, dh]``."""
@@ -259,18 +277,13 @@ class _PreLNCrossAttnBlock(nn.Module):
         v_al = v_al.view(u_n, k_len, n_h, dh).transpose(1, 2).contiguous()
         return k_al, v_al
 
-    def forward_xattn_batched_kv(
+    def _forward_xattn_batched_impl(
         self,
         q: torch.Tensor,
         k_al: torch.Tensor,
         v_al: torch.Tensor,
         al_idx: torch.Tensor,
     ) -> torch.Tensor:
-        """Fully vectorized batched cross-attention across arbitrary allele indices (zero loops).
-
-        Eliminates serial per-allele Python loops and ``.bincount().cpu().tolist()`` CUDA syncs
-        while matching ``forward_xattn_shared_kv`` to FP32 1-ULP (#224).
-        """
         bs, m_len, d = q.shape
         n_h = self.xattn.num_heads
         dh = d // n_h
@@ -288,6 +301,25 @@ class _PreLNCrossAttnBlock(nn.Module):
         )
         xa = self.xattn.out_proj(xa_h.transpose(1, 2).reshape(bs, m_len, d))
         return q + self.drop1(xa)
+
+    def forward_xattn_batched_kv(
+        self,
+        q: torch.Tensor,
+        k_al: torch.Tensor,
+        v_al: torch.Tensor,
+        al_idx: torch.Tensor,
+    ) -> torch.Tensor:
+        """Fully vectorized batched cross-attention across arbitrary allele indices (zero loops).
+
+        Eliminates serial per-allele Python loops and ``.bincount().cpu().tolist()`` CUDA syncs
+        while matching ``forward_xattn_shared_kv`` to FP32 1-ULP (#224).
+        """
+        fn = (
+            self._compiled_xattn_batched
+            if self._compiled_xattn_batched is not None
+            else self._forward_xattn_batched_impl
+        )
+        return fn(q, k_al, v_al, al_idx)
 
     def forward_xattn_shared_kv(
         self, q: torch.Tensor, k_one: torch.Tensor, v_one: torch.Tensor
@@ -309,8 +341,7 @@ class _PreLNCrossAttnBlock(nn.Module):
         xa = self.xattn.out_proj(xa_h.transpose(1, 2).reshape(bs, m_len, d))
         return q + self.drop1(xa)
 
-    def forward_sattn_ffn(self, q: torch.Tensor) -> torch.Tensor:
-        """Unmasked FlashAttention self-attention + SwiGLU FFN on full ``[B, M, d]`` cores."""
+    def _forward_sattn_ffn_impl(self, q: torch.Tensor) -> torch.Tensor:
         bs, m_len, d = q.shape
         n_h = self.sattn.num_heads
         dh = d // n_h
@@ -331,6 +362,15 @@ class _PreLNCrossAttnBlock(nn.Module):
         fn = self.ffn_norm(q)
         q = q + self.drop3(self.w_down(F.silu(self.w_gate(fn)) * self.w_up(fn)))
         return q
+
+    def forward_sattn_ffn(self, q: torch.Tensor) -> torch.Tensor:
+        """Unmasked FlashAttention self-attention + SwiGLU FFN on full ``[B, M, d]`` cores."""
+        fn = (
+            self._compiled_sattn_ffn
+            if self._compiled_sattn_ffn is not None
+            else self._forward_sattn_ffn_impl
+        )
+        return fn(q)
 
     def forward(
         self,
@@ -2069,11 +2109,19 @@ class _SlidingRegisterBindingHead(nn.Module):
             else:
                 cg_w = F.softmax(self.core_groove_gate.float(), dim=-1).to(dtype=dt)  # (M, K)
             inv_sr = 1.0 / math.sqrt(float(self.r_dim))
-            p_chunk = 1024 if self.training else 2048
+            policy = resolve_binding_compute_policy(dev)
+            p_chunk = (
+                policy.sliding_pocket_chunk_train
+                if self.training
+                else policy.sliding_pocket_chunk_eval
+            )
             use_chunk_ckpt = bool(
                 self.training
                 and torch.is_grad_enabled()
-                and (n_c > 4096 or (per_chunk_grid and n_c > p_chunk))
+                and (
+                    n_c > policy.sliding_ckpt_candidate_threshold
+                    or (per_chunk_grid and n_c > p_chunk)
+                )
             )
 
             # 1. Fully vectorized chunked soft-pocket bilinear GEMMs (zero Python allele loops,
@@ -2192,9 +2240,19 @@ class _SlidingRegisterBindingHead(nn.Module):
             # 2. Precompute K/V ONCE for per-allele grids (<=512) OR per-chunk on unique groove
             #    sources when g_grid_eff is per-pair (>512, G2 sliding_bidirectional) so large
             #    polyallelic hard-mining batches never allocate multi-GB (N_pairs, 87, 512) K/V.
-            xa_chunk = 1024 if self.training else 2048
-            use_ffn_ckpt = bool(self.training and n_c > 32768 and torch.is_grad_enabled())
-            ffn_chunk = 8192 if not self.training else 4096
+            xa_chunk = (
+                policy.sliding_xattn_chunk_train
+                if self.training
+                else policy.sliding_xattn_chunk_eval
+            )
+            use_ffn_ckpt = bool(
+                self.training
+                and n_c > max(32768, policy.sliding_ckpt_candidate_threshold)
+                and torch.is_grad_enabled()
+            )
+            ffn_chunk = (
+                policy.sliding_ffn_chunk_train if self.training else policy.sliding_ffn_chunk_eval
+            )
             for blk in self.xattn_blocks:
                 assert isinstance(blk, _PreLNCrossAttnBlock)
                 if not per_chunk_grid:
@@ -4445,6 +4503,56 @@ class HeteroscedasticAssayReadout(nn.Module):
         nn.init.normal_(self.mod_b_mu.weight, std=0.05)
         nn.init.zeros_(self.mod_w_lv.weight)
         nn.init.zeros_(self.mod_b_lv.weight)
+        self._compiled_core: Any | None = None
+
+    def enable_compiled_core(
+        self, *, compile_fn: Any, mode: str = "default", dynamic: bool = True
+    ) -> None:
+        """Compile invariant-signature tensor core (zero None/dtype recompile churn!)."""
+        self._compiled_core = compile_fn(self._forward_tensor_core, mode=mode, dynamic=dynamic)
+
+    def _forward_tensor_core(
+        self,
+        z_latent: torch.Tensor,
+        e_out: torch.Tensor,
+        e_mod: torch.Tensor,
+        mod_bound_t: torch.Tensor,
+        prior_bias_t: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        z_n = self.z_norm(z_latent)
+        e_n = self.e_norm(e_out)
+        if (
+            self.mode == "shared_film"
+            and self.film_gamma is not None
+            and self.film_beta is not None
+            and self.hid_norm is not None
+            and self.ffn is not None
+            and self.out_norm is not None
+        ):
+            gamma = torch.tanh(self.film_gamma(e_n))
+            h = self.hid_norm(z_n * (1.0 + gamma) + self.film_beta(e_n))
+            h = self.out_norm(h + self.ffn(h))
+        else:
+            h = z_n
+        inv_sqrt_d = 1.0 / math.sqrt(float(self.d_model))
+        w_mu = self.to_w_mu(e_n) * inv_sqrt_d
+        b_mu = self.to_b_mu(e_n).squeeze(-1)
+        mu_canon = (h * w_mu).sum(dim=-1) + b_mu + prior_bias_t
+        w_lv = self.to_w_lv(e_n) * inv_sqrt_d
+        b_lv = self.to_b_lv(e_n).squeeze(-1)
+        lv_raw = (h * w_lv).sum(dim=-1) + b_lv
+
+        # All mod_* linears have bias=False -> e_mod == 0 produces exact 0.0 shift & 0.0 lv delta!
+        m_w = self.mod_w_mu(e_mod) * inv_sqrt_d
+        m_b = self.mod_b_mu(e_mod).squeeze(-1)
+        raw_delta = (h * m_w).sum(dim=-1) + m_b
+        mu = mu_canon + mod_bound_t * torch.tanh(raw_delta)
+        m_lvw = self.mod_w_lv(e_mod) * inv_sqrt_d
+        m_lvb = self.mod_b_lv(e_mod).squeeze(-1)
+        lv_raw = lv_raw + (h * m_lvw).sum(dim=-1) + m_lvb
+
+        log_var = 2.0 * torch.tanh(lv_raw / 2.0)
+        return mu, log_var
 
     def forward(
         self,
@@ -4455,6 +4563,23 @@ class HeteroscedasticAssayReadout(nn.Module):
         mod_bound: float = 0.5,
         prior_bias: torch.Tensor | float = 0.0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._compiled_core is not None:
+            dt = z_latent.dtype
+            e_out_t = e_out if e_out.dtype == dt else e_out.to(dtype=dt)
+            if e_mod is None:
+                e_mod_t = torch.zeros_like(z_latent)
+                mb_t = z_latent.new_zeros(())
+            else:
+                e_mod_t = e_mod if e_mod.dtype == dt else e_mod.to(dtype=dt)
+                mb_t = z_latent.new_full((), float(mod_bound))
+            if isinstance(prior_bias, torch.Tensor):
+                pb_t = prior_bias.to(device=z_latent.device, dtype=dt)
+                if pb_t.ndim == 0:
+                    pb_t = pb_t.expand(z_latent.size(0))
+            else:
+                pb_t = z_latent.new_full((z_latent.size(0),), float(prior_bias))
+            return self._compiled_core(z_latent, e_out_t, e_mod_t, mb_t, pb_t)
+
         z_n = self.z_norm(z_latent)
         e_n = self.e_norm(e_out)
         if (
@@ -5472,10 +5597,7 @@ class PrestoV8(nn.Module):
 
     @staticmethod
     def _seq_length_bucket(length: int) -> int:
-        for b in (16, 32, 96, 128, 256, 512):
-            if length <= b:
-                return b
-        return length
+        return FixedBucketPadder.bucket_width(length, buckets=FixedBucketPadder.AUX_SEQ_BUCKETS)
 
     def _encode_all(
         self,
@@ -5500,9 +5622,8 @@ class PrestoV8(nn.Module):
             by_bkt: dict[int, list[str]] = {}
             for s in uniq:
                 by_bkt.setdefault(self._seq_length_bucket(len(s)), []).append(s)
-            for bucket in by_bkt.values():
-                max_l = max(len(s) for s in bucket)
-                arr = np.zeros((len(bucket), max_l), dtype=np.int64)
+            for bkt_w, bucket in by_bkt.items():
+                arr = np.zeros((len(bucket), bkt_w), dtype=np.int64)
                 for i, s in enumerate(bucket):
                     raw = np.frombuffer(s.encode("ascii"), dtype=np.uint8)
                     arr[i, : raw.size] = _AA_ASCII_LUT[raw]
@@ -5513,7 +5634,7 @@ class PrestoV8(nn.Module):
                 for i, s in enumerate(bucket):
                     pooled_map[s] = pooled[i]
                     ls = len(s)
-                    states_map[s] = states[i] if ls == max_l else states[i, :ls]
+                    states_map[s] = states[i] if ls == bkt_w else states[i, :ls]
                     state_loc[s] = (bkt_i, i)
             self._last_enc_state_id = id(states_map)
             self._last_enc_state_bkts = state_bkts
@@ -5526,9 +5647,8 @@ class PrestoV8(nn.Module):
             by_bkt_m: dict[int, list[str]] = {}
             for s in uniq_main:
                 by_bkt_m.setdefault(self._seq_length_bucket(len(s)), []).append(s)
-            for bucket in by_bkt_m.values():
-                max_l = max(len(s) for s in bucket)
-                arr = np.zeros((len(bucket), max_l), dtype=np.int64)
+            for bkt_w, bucket in by_bkt_m.items():
+                arr = np.zeros((len(bucket), bkt_w), dtype=np.int64)
                 for i, s in enumerate(bucket):
                     raw = np.frombuffer(s.encode("ascii"), dtype=np.uint8)
                     arr[i, : raw.size] = _AA_ASCII_LUT[raw]
@@ -5539,7 +5659,7 @@ class PrestoV8(nn.Module):
                 for i, s in enumerate(bucket):
                     pooled_map[s] = pooled[i]
                     ls = len(s)
-                    states_map[s] = states[i] if ls == max_l else states[i, :ls]
+                    states_map[s] = states[i] if ls == bkt_w else states[i, :ls]
                     state_loc[s] = (bkt_i, i)
         self._last_enc_state_id = id(states_map)
         self._last_enc_state_bkts = state_bkts
@@ -5550,9 +5670,8 @@ class PrestoV8(nn.Module):
             by_bkt_a: dict[int, list[str]] = {}
             for s in uniq_aux:
                 by_bkt_a.setdefault(self._seq_length_bucket(len(s)), []).append(s)
-            for bucket in by_bkt_a.values():
-                max_l = max(len(s) for s in bucket)
-                arr = np.zeros((len(bucket), max_l), dtype=np.int64)
+            for bkt_w, bucket in by_bkt_a.items():
+                arr = np.zeros((len(bucket), bkt_w), dtype=np.int64)
                 for i, s in enumerate(bucket):
                     raw = np.frombuffer(s.encode("ascii"), dtype=np.uint8)
                     arr[i, : raw.size] = _AA_ASCII_LUT[raw]
@@ -5575,9 +5694,8 @@ class PrestoV8(nn.Module):
             for s in uniq:
                 by_bkt.setdefault(self._seq_length_bucket(len(s)), []).append(s)
             ms_map: dict[str, torch.Tensor] = {}
-            for bucket in by_bkt.values():
-                max_l = max(len(s) for s in bucket)
-                arr = np.zeros((len(bucket), max_l), dtype=np.int64)
+            for bkt_w, bucket in by_bkt.items():
+                arr = np.zeros((len(bucket), bkt_w), dtype=np.int64)
                 for i, s in enumerate(bucket):
                     raw = np.frombuffer(s.encode("ascii"), dtype=np.uint8)
                     arr[i, : raw.size] = _AA_ASCII_LUT[raw]
@@ -9642,63 +9760,7 @@ def compile_v8_submodules(
 ) -> list[str]:
     """Selectively ``torch.compile`` compute-heavy pure-tensor submodules of ``PrestoV8`` (#231).
 
-    Compiles tensor-only hot blocks (sequence encoder, MS backbone, readout,
-    presentation/recognition interaction nodes, and Pairformer layers) while leaving
-    string-collation wrappers (including ``groove_surface_encoder``) eager so Dynamo sees
-    zero graph breaks and checkpoints stay 100% key-compatible via ``clean_v8_state_dict``.
+    Delegates to ``V8CompileRegistry`` (see ``models/execution_policy.py``), preserving strict
+    ``clean_v8_state_dict`` checkpoint key parity and PyTorch 2.9/SymPy 1.14 safeguards.
     """
-    compile_fn = getattr(torch, "compile", None)
-    if not callable(compile_fn):
-        return []
-    # Work around PyTorch 2.9.x + SymPy 1.14 Inductor bug where
-    # ``tiling_utils.analyze_memory_coalescing`` calls ``sympy.Expr.is_constant()``,
-    # which substitutes random floats in [-1, 1] into ``PowByNatural`` (assert p >= 0)
-    # on dynamic-shape RoPE/Pairformer graphs.
-    ind_cfg = getattr(getattr(torch, "_inductor", None), "config", None)
-    triton_cfg = getattr(ind_cfg, "triton", None)
-    if triton_cfg is not None and hasattr(triton_cfg, "coalesce_tiling_analysis"):
-        triton_cfg.coalesce_tiling_analysis = False
-    targets = (
-        "encoder",
-        "ms_backbone",
-        "readout",
-        "pres_interact",
-        "recog_interact",
-    )
-    compiled: list[str] = []
-    for attr in targets:
-        sub = getattr(model, attr, None)
-        if isinstance(sub, nn.Module):
-            setattr(model, attr, compile_fn(sub, mode=mode, dynamic=dynamic))
-            compiled.append(attr)
-    # Also compile pure-tensor PairformerLayer & sliding-register hot blocks (zero Python strings!)
-    pf_head = getattr(model, "q0_pairformer_head", None)
-    if pf_head is not None and isinstance(getattr(pf_head, "layers", None), nn.ModuleList):
-        for li in range(len(pf_head.layers)):
-            pf_head.layers[li] = compile_fn(pf_head.layers[li], mode=mode, dynamic=dynamic)
-        compiled.append(f"q0_pairformer_head.layers[0..{len(pf_head.layers) - 1}]")
-    sl_head = getattr(model, "q0_sliding_head", None)
-    if sl_head is not None:
-        bidir = getattr(sl_head, "bidir_blocks", None)
-        if isinstance(bidir, nn.ModuleList) and len(bidir) > 0:
-            for bi in range(len(bidir)):
-                bidir[bi] = compile_fn(bidir[bi], mode=mode, dynamic=dynamic)
-            compiled.append(f"q0_sliding_head.bidir_blocks[0..{len(bidir) - 1}]")
-        for sub_attr in (
-            "pep_rope_sa",
-            "cand_fuse",
-            "pocket_energy_proj",
-            "core_ordered_proj",
-        ):
-            sub_m = getattr(sl_head, sub_attr, None)
-            if isinstance(sub_m, nn.Module):
-                setattr(sl_head, sub_attr, compile_fn(sub_m, mode=mode, dynamic=dynamic))
-                compiled.append(f"q0_sliding_head.{sub_attr}")
-        # Compile direct_bilinear.out_proj (pure MLP) rather than direct_bilinear.forward()
-        # because direct_bilinear uses torch.utils.checkpoint over a closure referencing self.*
-        # which triggers Dynamo lift_tracked_freevar_to_input on PyTorch 2.9 CUDA.
-        db = getattr(sl_head, "direct_bilinear", None)
-        if db is not None and isinstance(getattr(db, "out_proj", None), nn.Module):
-            db.out_proj = compile_fn(db.out_proj, mode=mode, dynamic=dynamic)
-            compiled.append("q0_sliding_head.direct_bilinear.out_proj")
-    return compiled
+    return V8CompileRegistry.compile_model(model, mode=mode, dynamic=dynamic)

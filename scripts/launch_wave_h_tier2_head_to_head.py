@@ -167,7 +167,7 @@ COMMON_WAVE_H_ARGS: list[str] = [
 
 WAVE_H_ARMS: dict[str, tuple[str, list[str]]] = {
     "H0": (
-        "H0_parity_G3_sharedbank32_everyk4_1500_bs1024_s42",
+        "H0b_parity_G3_lenbucket_pf24_1500_bs1024_s42",
         [
             "--steps",
             "1500",
@@ -182,9 +182,11 @@ WAVE_H_ARMS: dict[str, tuple[str, list[str]]] = {
             "--pairformer-n-layers",
             "3",
             "--hard-decoy-shared-bank-size",
-            "32",
+            "128",
+            "--hard-decoy-prefilter-topk",
+            "24",
             "--hard-decoy-every-k-steps",
-            "4",
+            "1",
         ],
     ),
     "H1": (
@@ -290,8 +292,9 @@ def build_wave_h_arm_command(
     elif unified_corpus_dir:
         cmd.extend(["--unified-corpus-dir", unified_corpus_dir])
     if enable_fast_hnm and arm in ("H1", "H2", "H3"):
-        _set_flag(cmd, "--hard-decoy-shared-bank-size", "32")
-        _set_flag(cmd, "--hard-decoy-every-k-steps", "4")
+        _set_flag(cmd, "--hard-decoy-shared-bank-size", "128")
+        _set_flag(cmd, "--hard-decoy-prefilter-topk", "24")
+        _set_flag(cmd, "--hard-decoy-every-k-steps", "1")
     if int(steps_override) > 0:
         _set_flag(cmd, "--steps", str(int(steps_override)))
     if int(batch_size_override) > 0:

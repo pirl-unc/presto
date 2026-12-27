@@ -32,6 +32,7 @@ atomic microbatch packing + unified 11-family FAMO.
 from __future__ import annotations
 
 from collections import OrderedDict, defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 import math
 from typing import Any, Sequence
@@ -1586,13 +1587,9 @@ def _compute_v8_chunk(
     return total, metrics
 
 
-def compute_v8_apc_contrast_loss(
-    model: PrestoV8,
+def _prepare_apc_contrast_pairs(
     contrast_rows: Sequence[Observation],
-    *,
-    defer_metric_sync: bool = False,
-) -> tuple[torch.Tensor | None, dict[str, Any]]:
-    """Paired perturbation-vs-control contrast loss (plex-centering ONLY on relative LFQ/MAPP!)."""
+) -> tuple[list[Observation], list[Observation], list[dict[str, Any]]]:
     valid_pert: list[Observation] = []
     valid_ctrl: list[Observation] = []
     metas: list[dict[str, Any]] = []
@@ -1606,13 +1603,26 @@ def compute_v8_apc_contrast_loss(
         valid_pert.append(row)
         valid_ctrl.append(_make_control_observation(row, c))
         metas.append(c)
-    if not valid_pert:
-        return None, {}
+    return valid_pert, valid_ctrl, metas
 
+
+def _score_apc_contrast_from_batch(
+    b: Mapping[str, Any],
+    valid_pert: Sequence[Observation],
+    metas: Sequence[dict[str, Any]],
+    *,
+    offset: int = 0,
+    defer_metric_sync: bool = False,
+) -> tuple[torch.Tensor | None, dict[str, Any]]:
     m = len(valid_pert)
-    b = model.forward_batch(valid_pert + valid_ctrl, compute_receptors=False)
-    surf_mu, surf_lv = b["row_pres_mu"], b["row_pres_log_var"]
-    q1_mu, q1_lv = b["q1_mu"], b["q1_log_var"]
+    if m == 0:
+        return None, {}
+    s0 = int(offset)
+    s2 = s0 + 2 * m
+    surf_mu = b["row_pres_mu"][s0:s2]
+    surf_lv = b["row_pres_log_var"][s0:s2]
+    q1_mu = b["q1_mu"][s0:s2]
+    q1_lv = b["q1_log_var"][s0:s2]
     dev, dt = surf_mu.device, surf_mu.dtype
 
     use_q1 = torch.tensor(
@@ -1673,6 +1683,22 @@ def compute_v8_apc_contrast_loss(
             "apc_contrast_pairs": float(m),
         },
         defer_metric_sync=defer_metric_sync,
+    )
+
+
+def compute_v8_apc_contrast_loss(
+    model: PrestoV8,
+    contrast_rows: Sequence[Observation],
+    *,
+    defer_metric_sync: bool = False,
+) -> tuple[torch.Tensor | None, dict[str, Any]]:
+    """Paired perturbation-vs-control contrast loss (plex-centering ONLY on relative LFQ/MAPP!)."""
+    valid_pert, valid_ctrl, metas = _prepare_apc_contrast_pairs(contrast_rows)
+    if not valid_pert:
+        return None, {}
+    b = model.forward_batch(valid_pert + valid_ctrl, compute_receptors=False)
+    return _score_apc_contrast_from_batch(
+        b, valid_pert, metas, offset=0, defer_metric_sync=defer_metric_sync
     )
 
 
@@ -1866,51 +1892,95 @@ def compute_v8_nested_consistency_loss(
 
     ri = q0.get("reg_info")
     if float(register_kl_weight) > 0.0 and isinstance(ri, dict):
-        cand_probs: torch.Tensor = ri["cand_probs"]
-        cand_log_probs: torch.Tensor = ri["cand_log_probs"]
-        rp_l = ri["cand_pair_ids"].detach().cpu().tolist()
-        rs_l = ri["cand_starts"].detach().cpu().tolist()
-        rl_l = ri["cand_lens"].detach().cpu().tolist()
-        by_pair: dict[int, list[tuple[int, int, int]]] = {}
-        exact_idx: dict[tuple[int, int, int], int] = {}
-        for ci, (pi_v, st_v, ln_v) in enumerate(zip(rp_l, rs_l, rl_l, strict=True)):
-            by_pair.setdefault(int(pi_v), []).append((int(st_v), int(ln_v), ci))
-            exact_idx[(int(pi_v), int(st_v), int(ln_v))] = ci
+        role_m = ri.get("role_marginals")
+        if isinstance(role_m, torch.Tensor) and role_m.ndim == 3 and role_m.size(2) >= 2:
+            # Zero-sync 100% GPU-resident shift-KL directly on dense P1 marginals (G3/G4)!
+            p1_all = role_m[:, :, 1].float().clamp_min(1e-8)  # (2M, max_L)
+            max_l = int(p1_all.size(1))
+            lens_t = torch.tensor([len(p[0]) for p in pair_tuples], dtype=torch.long, device=dev)
+            n_starts_all = (lens_t - lens_t.clamp(max=9) + 1).clamp(min=1, max=max(1, max_l))
+            pos_g = torch.arange(max_l, dtype=torch.long, device=dev).unsqueeze(0)
+            valid_all = (pos_g < n_starts_all.unsqueeze(1)).float()
+            p1_norm = p1_all * valid_all
+            p1_norm = p1_norm / p1_norm.sum(dim=1, keepdim=True).clamp_min(1e-8)
+            log_p1 = p1_norm.clamp_min(1e-8).log()
 
-        kl_terms: list[torch.Tensor] = []
-        kl_masks: list[torch.Tensor] = []
-        for j, delta in enumerate(deltas):
-            if delta < 0:
-                continue
-            s_pi = 2 * j
-            l_pi = 2 * j + 1
-            s_cis: list[int] = []
-            l_cis: list[int] = []
-            for st_s, ln_s, ci_s in by_pair.get(s_pi, ()):
-                ci_l = exact_idx.get((l_pi, st_s + delta, ln_s))
-                if ci_l is not None:
-                    s_cis.append(ci_s)
-                    l_cis.append(ci_l)
-            if not s_cis:
-                continue
-            p_s = cand_probs.index_select(
-                0, torch.tensor(s_cis, dtype=torch.long, device=dev)
-            ).detach()
-            mass_s = p_s.sum()
-            valid_m = (mass_s >= 0.25).to(dtype=torch.float32)
-            q_s = p_s / mass_s.clamp_min(1e-6)
-            log_p_l = cand_log_probs.index_select(
-                0, torch.tensor(l_cis, dtype=torch.long, device=dev)
+            p_short = p1_norm[0::2].detach()  # (M, max_L)
+            log_p_long = log_p1[1::2]  # (M, max_L)
+            n_st_s = n_starts_all[0::2]  # (M,)
+            n_st_l = n_starts_all[1::2]  # (M,)
+            deltas_t = torch.tensor(deltas, dtype=torch.long, device=dev)  # (M,)
+            shifted = pos_g + deltas_t.unsqueeze(1)  # (M, max_L)
+            overlap = (
+                (deltas_t >= 0).unsqueeze(1)
+                & (pos_g < n_st_s.unsqueeze(1))
+                & (shifted >= 0)
+                & (shifted < n_st_l.unsqueeze(1))
             )
-            kl_j = (q_s * (q_s.clamp_min(1e-8).log() - log_p_l)).sum().clamp_min(0.0)
-            kl_terms.append(kl_j * valid_m)
-            kl_masks.append(valid_m)
-        if kl_terms:
-            n_valid = torch.stack(kl_masks).sum()
-            reg_kl_loss = (torch.stack(kl_terms).sum() / n_valid.clamp_min(1.0)).to(dtype=dt)
-            parts.append(float(register_kl_weight) * reg_kl_loss)
+            ov_f = overlap.float()
+            p_s_ov = p_short * ov_f
+            mass_s = p_s_ov.sum(dim=1)  # (M,)
+            valid_m = (mass_s >= 0.25).float()
+            q_s = p_s_ov / mass_s.clamp_min(1e-6).unsqueeze(1)
+            gathered_log_l = log_p_long.gather(1, shifted.clamp(0, max_l - 1))
+            kl_vec = (
+                (q_s * (q_s.clamp_min(1e-8).log() - gathered_log_l) * ov_f)
+                .sum(dim=1)
+                .clamp_min(0.0)
+            )
+            n_valid = valid_m.sum()
+            reg_kl_loss: torch.Tensor = ((kl_vec * valid_m).sum() / n_valid.clamp_min(1.0)).to(
+                dtype=dt
+            )
+            parts.append(reg_kl_loss * float(register_kl_weight))
             met["loss_nested_reg_kl"] = reg_kl_loss.detach()
             met["nested_reg_kl_pairs"] = n_valid.detach()
+        else:
+            cand_probs: torch.Tensor = ri["cand_probs"]
+            cand_log_probs: torch.Tensor = ri["cand_log_probs"]
+            rp_l = ri["cand_pair_ids"].detach().cpu().tolist()
+            rs_l = ri["cand_starts"].detach().cpu().tolist()
+            rl_l = ri["cand_lens"].detach().cpu().tolist()
+            by_pair: dict[int, list[tuple[int, int, int]]] = {}
+            exact_idx: dict[tuple[int, int, int], int] = {}
+            for ci, (pi_v, st_v, ln_v) in enumerate(zip(rp_l, rs_l, rl_l, strict=True)):
+                by_pair.setdefault(int(pi_v), []).append((int(st_v), int(ln_v), ci))
+                exact_idx[(int(pi_v), int(st_v), int(ln_v))] = ci
+
+            kl_terms: list[torch.Tensor] = []
+            kl_masks: list[torch.Tensor] = []
+            for j, delta in enumerate(deltas):
+                if delta < 0:
+                    continue
+                s_pi = 2 * j
+                l_pi = 2 * j + 1
+                s_cis: list[int] = []
+                l_cis: list[int] = []
+                for st_s, ln_s, ci_s in by_pair.get(s_pi, ()):
+                    ci_l = exact_idx.get((l_pi, st_s + delta, ln_s))
+                    if ci_l is not None:
+                        s_cis.append(ci_s)
+                        l_cis.append(ci_l)
+                if not s_cis:
+                    continue
+                p_s = cand_probs.index_select(
+                    0, torch.tensor(s_cis, dtype=torch.long, device=dev)
+                ).detach()
+                mass_s = p_s.sum()
+                valid_m = (mass_s >= 0.25).to(dtype=torch.float32)
+                q_s = p_s / mass_s.clamp_min(1e-6)
+                log_p_l = cand_log_probs.index_select(
+                    0, torch.tensor(l_cis, dtype=torch.long, device=dev)
+                )
+                kl_j = (q_s * (q_s.clamp_min(1e-8).log() - log_p_l)).sum().clamp_min(0.0)
+                kl_terms.append(kl_j * valid_m)
+                kl_masks.append(valid_m)
+            if kl_terms:
+                n_valid = torch.stack(kl_masks).sum()
+                reg_kl_loss = (torch.stack(kl_terms).sum() / n_valid.clamp_min(1.0)).to(dtype=dt)
+                parts.append(float(register_kl_weight) * reg_kl_loss)
+                met["loss_nested_reg_kl"] = reg_kl_loss.detach()
+                met["nested_reg_kl_pairs"] = n_valid.detach()
 
     if not parts:
         return None, {}
@@ -1995,19 +2065,9 @@ def compute_v8_quant_allele_diff_loss(
     return loss, _finalize_aux_metrics(met, defer_metric_sync=defer_metric_sync)
 
 
-def compute_v8_coreceptor_swap_loss(
-    model: PrestoV8,
-    rows: Sequence[Observation],
-    *,
-    max_rows: int = 32,
-    defer_metric_sync: bool = False,
-) -> tuple[torch.Tensor | None, dict[str, Any]]:
-    """Counterfactual CD8 <-> CD4 coreceptor-swap negative loss on known-coreceptor positives.
-
-    NEVER treats missing/``unknown`` coreceptor as a negative! Only flips ``CD8 <-> CD4`` on
-    real positive T-cell / TCR rows whose actual coreceptor is known, enforcing that a mismatched
-    coreceptor cannot dock productively on the wrong MHC class.
-    """
+def _prepare_coreceptor_swap_rows(
+    rows: Sequence[Observation], *, max_rows: int = 32
+) -> list[Observation]:
     swapped: list[Observation] = []
     for row in rows:
         if row.endpoint not in ("tcell_response", "tcr_binding", "tcr_response"):
@@ -2022,39 +2082,61 @@ def compute_v8_coreceptor_swap_loss(
             continue
         opp = "CD4" if eff_cr == "CD8" else "CD8"
         swapped.append(replace(row, context=replace(row.context, coreceptor_override=opp)))
-    if not swapped:
-        return None, {}
     if len(swapped) > max_rows:
         step = max(1, len(swapped) // max_rows)
         swapped = swapped[::step][:max_rows]
-    b = model.forward_batch(swapped, compute_receptors=False)
-    mu = b["primary_mu"]
+    return swapped
+
+
+def _score_coreceptor_swap_from_batch(
+    b: Mapping[str, Any],
+    n_swapped: int,
+    *,
+    offset: int = 0,
+    defer_metric_sync: bool = False,
+) -> tuple[torch.Tensor | None, dict[str, Any]]:
+    if n_swapped <= 0:
+        return None, {}
+    mu = b["primary_mu"][int(offset) : int(offset) + int(n_swapped)]
     zeros = torch.zeros_like(mu)
     loss = F.binary_cross_entropy_with_logits(mu, zeros)
     return loss, _finalize_aux_metrics(
         {
             "loss_coreceptor_swap": loss.detach(),
-            "coreceptor_swap_n": float(len(swapped)),
+            "coreceptor_swap_n": float(n_swapped),
         },
         defer_metric_sync=defer_metric_sync,
     )
 
 
-def compute_v8_tcr_infonce_loss(
+def compute_v8_coreceptor_swap_loss(
     model: PrestoV8,
     rows: Sequence[Observation],
     *,
-    temperature: float = 0.25,
-    max_pairs: int = 32,
+    max_rows: int = 32,
     defer_metric_sync: bool = False,
 ) -> tuple[torch.Tensor | None, dict[str, Any]]:
-    """Frequency-balanced symmetric CLIP/InfoNCE contrast over real paired ``(pMHC, TCR)`` rows.
+    """Counterfactual CD8 <-> CD4 coreceptor-swap negative loss on known-coreceptor positives.
 
-    NEVER fabricates fake TCR negatives for rows without a TCR! Uses only real positive paired
-    ``(pMHC_i, TCR_i)`` observations in the batch (across ``tcell_response``, ``tcr_binding``,
-    and ``tcr_response``) so every TCR and every pMHC appears symmetrically as positive and
-    negative (preventing VDJdb frequency-shortcutting).
+    NEVER treats missing/``unknown`` coreceptor as a negative! Only flips ``CD8 <-> CD4`` on
+    real positive T-cell / TCR rows whose actual coreceptor is known, enforcing that a mismatched
+    coreceptor cannot dock productively on the wrong MHC class.
     """
+    swapped = _prepare_coreceptor_swap_rows(rows, max_rows=max_rows)
+    if not swapped:
+        return None, {}
+    b = model.forward_batch(swapped, compute_receptors=False)
+    return _score_coreceptor_swap_from_batch(
+        b, len(swapped), offset=0, defer_metric_sync=defer_metric_sync
+    )
+
+
+def _select_tcr_infonce_inputs(
+    model: PrestoV8,
+    rows: Sequence[Observation],
+    *,
+    max_pairs: int = 32,
+) -> tuple[list[Observation], list[str], list[str], dict[str, ReceptorInput]]:
     selected: list[Observation] = []
     seen_exact: set[tuple[str, str, str, str, str]] = set()
     for row in rows:
@@ -2077,14 +2159,12 @@ def compute_v8_tcr_infonce_loss(
             break
 
     if len(selected) < 2:
-        return None, {}
-
+        return [], [], [], {}
     pmhc_keys = [(r.peptide, r.mhc[0].groove1, r.mhc[0].groove2) for r in selected]
     tcr_keys = [(r.tcr_a, r.tcr_b) for r in selected]
     if len(set(pmhc_keys)) < 2 or len(set(tcr_keys)) < 2:
-        return None, {}
+        return [], [], [], {}
 
-    # Collect all sequences (peptides & TCRs via main encoder; MHC/stalks/receptors via aux)
     seq_bag: list[str] = []
     aux_bag: list[str] = []
     resolved_recs: dict[str, ReceptorInput] = {}
@@ -2117,8 +2197,37 @@ def compute_v8_tcr_infonce_loss(
                     aux_bag.append(rr.chain1)
                 if rr.chain2:
                     aux_bag.append(rr.chain2)
+    return selected, seq_bag, aux_bag, resolved_recs
 
-    enc_pooled, enc_states = model._encode_all(seq_bag, aux_seqs=aux_bag)
+
+def compute_v8_tcr_infonce_loss(
+    model: PrestoV8,
+    rows: Sequence[Observation],
+    *,
+    temperature: float = 0.25,
+    max_pairs: int = 32,
+    preencoded: tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]] | None = None,
+    defer_metric_sync: bool = False,
+) -> tuple[torch.Tensor | None, dict[str, Any]]:
+    """Frequency-balanced symmetric CLIP/InfoNCE contrast over real paired ``(pMHC, TCR)`` rows.
+
+    NEVER fabricates fake TCR negatives for rows without a TCR! Uses only real positive paired
+    ``(pMHC_i, TCR_i)`` observations in the batch (across ``tcell_response``, ``tcr_binding``,
+    and ``tcr_response``) so every TCR and every pMHC appears symmetrically as positive and
+    negative (preventing VDJdb frequency-shortcutting).
+    """
+    selected, seq_bag, aux_bag, resolved_recs = _select_tcr_infonce_inputs(
+        model, rows, max_pairs=max_pairs
+    )
+    if not selected:
+        return None, {}
+    pmhc_keys = [(r.peptide, r.mhc[0].groove1, r.mhc[0].groove2) for r in selected]
+    tcr_keys = [(r.tcr_a, r.tcr_b) for r in selected]
+
+    if preencoded is not None:
+        enc_pooled, enc_states = preencoded
+    else:
+        enc_pooled, enc_states = model._encode_all(seq_bag, aux_seqs=aux_bag)
     pair_tuples = [
         (r.peptide, r.mhc[0].groove1, r.mhc[0].groove2, r.mhc[0].grooves_on_same_chain)
         for r in selected
@@ -2929,10 +3038,19 @@ def train_step_v8(
             else:
                 agg[mk] = float(mv)
 
+    # Phase 1: Shared _encode_all + single backward across QAD, nested-set, allele-swap & TCR
     use_qad = bool(quant_allele_diff_pairs and quant_allele_diff_weight > 0.0)
     use_nest = bool(nested_sister_pairs and nested_consistency_weight > 0.0)
     use_aswap = bool(allele_swap_groups and allele_swap_weight > 0.0)
-    if use_qad or use_nest or use_aswap:
+    use_tcr = bool(rows and tcr_infonce_weight > 0.0)
+    tcr_sel: list[Observation] = []
+    tcr_seq_bag: list[str] = []
+    tcr_aux_bag: list[str] = []
+    if use_tcr:
+        tcr_sel, tcr_seq_bag, tcr_aux_bag, _ = _select_tcr_infonce_inputs(model, rows)
+        use_tcr = bool(tcr_sel)
+
+    if use_qad or use_nest or use_aswap or use_tcr:
         shared_peps: list[str] = []
         shared_aux: list[str] = []
         need_mhc_aux = model.groove_surface_encoder is None
@@ -2960,6 +3078,9 @@ def train_step_v8(
                 shared_peps.append(pep)
                 if need_mhc_aux:
                     shared_aux.extend((mhc.groove1, mhc.groove2))
+        if use_tcr:
+            shared_peps.extend(tcr_seq_bag)
+            shared_aux.extend(tcr_aux_bag)
 
         with amp_ctx:
             shared_enc: tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]] | None = (
@@ -3010,6 +3131,19 @@ def train_step_v8(
                     shared_losses.append(w_al)
                     _record_aux_metrics(am)
                     deferred_total_terms.append(w_al.detach().float().reshape(()))
+            if use_tcr:
+                til, tim = compute_v8_tcr_infonce_loss(
+                    model,
+                    rows,
+                    temperature=tcr_infonce_temperature,
+                    preencoded=shared_enc,
+                    defer_metric_sync=True,
+                )
+                if til is not None:
+                    w_til = float(tcr_infonce_weight) * til
+                    shared_losses.append(w_til)
+                    _record_aux_metrics(tim)
+                    deferred_total_terms.append(w_til.detach().float().reshape(()))
             if shared_losses:
                 shared_aux_total = torch.stack(shared_losses).sum()
             else:
@@ -3033,120 +3167,122 @@ def train_step_v8(
             _record_aux_metrics(tdm)
             deferred_total_terms.append(w_tdl.detach().float().reshape(()))
 
+    # Phase 2: Coalesce APC contrast + coreceptor swap into ONE forward_batch and sum with
+    # DIA/DDA, enzyme contrast, stage anchor, and L2 regularizers into ONE single backward!
+    phase2_losses: list[torch.Tensor] = []
+    apc_pert: list[Observation] = []
+    apc_ctrl: list[Observation] = []
+    apc_metas: list[dict[str, Any]] = []
     if apc_contrast_rows and apc_contrast_weight > 0.0:
-        with amp_ctx:
-            cl, cm = compute_v8_apc_contrast_loss(model, apc_contrast_rows, defer_metric_sync=True)
-        if cl is not None:
-            ew = (
-                float(plan.fixed_famo_weights["apc_contrast"])
-                if (
-                    plan.fixed_famo_weights is not None
-                    and "apc_contrast" in plan.fixed_famo_weights
+        apc_pert, apc_ctrl, apc_metas = _prepare_apc_contrast_pairs(apc_contrast_rows)
+    cswap_rows: list[Observation] = (
+        _prepare_coreceptor_swap_rows(rows) if (rows and coreceptor_swap_weight > 0.0) else []
+    )
+    with amp_ctx:
+        if apc_pert or cswap_rows:
+            comb_rows = apc_pert + apc_ctrl + cswap_rows
+            comb_out = model.forward_batch(comb_rows, compute_receptors=False)
+            if apc_pert:
+                cl, cm = _score_apc_contrast_from_batch(
+                    comb_out, apc_pert, apc_metas, offset=0, defer_metric_sync=True
                 )
-                else float(apc_contrast_weight)
-            )
-            w_cl = ew * cl
-            _backward(w_cl)
-            _record_aux_metrics(cm)
-            deferred_total_terms.append(w_cl.detach().float().reshape(()))
+                if cl is not None:
+                    ew = (
+                        float(plan.fixed_famo_weights["apc_contrast"])
+                        if (
+                            plan.fixed_famo_weights is not None
+                            and "apc_contrast" in plan.fixed_famo_weights
+                        )
+                        else float(apc_contrast_weight)
+                    )
+                    w_cl = ew * cl
+                    phase2_losses.append(w_cl)
+                    _record_aux_metrics(cm)
+                    deferred_total_terms.append(w_cl.detach().float().reshape(()))
+            if cswap_rows:
+                csl, csm = _score_coreceptor_swap_from_batch(
+                    comb_out,
+                    len(cswap_rows),
+                    offset=2 * len(apc_pert),
+                    defer_metric_sync=True,
+                )
+                if csl is not None:
+                    w_csl = float(coreceptor_swap_weight) * csl
+                    phase2_losses.append(w_csl)
+                    _record_aux_metrics(csm)
+                    deferred_total_terms.append(w_csl.detach().float().reshape(()))
 
-    if rows and coreceptor_swap_weight > 0.0:
-        with amp_ctx:
-            csl, csm = compute_v8_coreceptor_swap_loss(model, rows, defer_metric_sync=True)
-        if csl is not None:
-            w_csl = float(coreceptor_swap_weight) * csl
-            _backward(w_csl)
-            _record_aux_metrics(csm)
-            deferred_total_terms.append(w_csl.detach().float().reshape(()))
-
-    if rows and tcr_infonce_weight > 0.0:
-        with amp_ctx:
-            til, tim = compute_v8_tcr_infonce_loss(
-                model, rows, temperature=tcr_infonce_temperature, defer_metric_sync=True
-            )
-        if til is not None:
-            w_til = float(tcr_infonce_weight) * til
-            _backward(w_til)
-            _record_aux_metrics(tim)
-            deferred_total_terms.append(w_til.detach().float().reshape(()))
-
-    if rows and enzyme_contrast_weight > 0.0:
-        with amp_ctx:
+        if rows and enzyme_contrast_weight > 0.0:
             ezl, ezm = compute_v8_enzyme_contrast_loss(model, rows, defer_metric_sync=True)
-        if ezl is not None:
-            w_ezl = float(enzyme_contrast_weight) * ezl
-            _backward(w_ezl)
-            _record_aux_metrics(ezm)
-            deferred_total_terms.append(w_ezl.detach().float().reshape(()))
+            if ezl is not None:
+                w_ezl = float(enzyme_contrast_weight) * ezl
+                phase2_losses.append(w_ezl)
+                _record_aux_metrics(ezm)
+                deferred_total_terms.append(w_ezl.detach().float().reshape(()))
 
-    if mhc_pretrain_inputs and mhc_pretrain_weight > 0.0:
-        with amp_ctx:
+        if mhc_pretrain_inputs and mhc_pretrain_weight > 0.0:
             ml, mm = compute_v8_mhc_pretrain_loss(model, mhc_pretrain_inputs)
-        if ml is not None:
-            w_ml = float(mhc_pretrain_weight) * ml
-            _backward(w_ml)
-            _record_aux_metrics(mm)
-            deferred_total_terms.append(w_ml.detach().float().reshape(()))
+            if ml is not None:
+                w_ml = float(mhc_pretrain_weight) * ml
+                phase2_losses.append(w_ml)
+                _record_aux_metrics(mm)
+                deferred_total_terms.append(w_ml.detach().float().reshape(()))
 
-    if dia_dda_pairs and dia_dda_weight > 0.0:
-        with amp_ctx:
+        if dia_dda_pairs and dia_dda_weight > 0.0:
             dl, dm = compute_v8_dia_dda_contrast_loss(
                 model,
                 [p for p, _ in dia_dda_pairs],
                 [d for _, d in dia_dda_pairs],
                 defer_metric_sync=True,
             )
-        if dl is not None:
-            w_dl = float(dia_dda_weight) * dl
-            _backward(w_dl)
-            _record_aux_metrics(dm)
-            deferred_total_terms.append(w_dl.detach().float().reshape(()))
+            if dl is not None:
+                w_dl = float(dia_dda_weight) * dl
+                phase2_losses.append(w_dl)
+                _record_aux_metrics(dm)
+                deferred_total_terms.append(w_dl.detach().float().reshape(()))
 
-    if stage_anchor is not None and stage_anchor_weight > 0.0:
-        with amp_ctx:
+        if stage_anchor is not None and stage_anchor_weight > 0.0:
             anc_l = stage_anchor.penalty(model)
-        if anc_l is not None:
-            w_anc = float(stage_anchor_weight) * anc_l
-            _backward(w_anc)
-            deferred_gpu["loss_stage_anchor"] = anc_l.detach().float().reshape(())
-            deferred_total_terms.append(w_anc.detach().float().reshape(()))
+            if anc_l is not None:
+                w_anc = float(stage_anchor_weight) * anc_l
+                phase2_losses.append(w_anc)
+                deferred_gpu["loss_stage_anchor"] = anc_l.detach().float().reshape(())
+                deferred_total_terms.append(w_anc.detach().float().reshape(()))
 
-    if float(tcell_mod_l2_weight) > 0.0:
-        # Gentle L2 regularization on T-cell assay-protocol & exogenous modulators (prevents
-        # assay-method shortcutting and boosts generalization across CD8+/CD4+ tracks).
-        ot = model.output_types
-        tc_reg_params: list[torch.Tensor] = [ot.exogenous_emb]
-        for attr_name in ("tcell_proto_emb", "tcell_mod"):
-            tc_mod = getattr(ot, attr_name, None)
-            if isinstance(tc_mod, torch.nn.Module):
-                tc_reg_params.extend(p for p in tc_mod.parameters() if p.requires_grad)
-        if float(getattr(model.config, "recog_pep_surface_bound", 0.0)) > 0.0:
-            for attr_name in ("recog_pep_proj", "recog_pep_aa_emb"):
-                rp_mod = getattr(model, attr_name, None)
-                if isinstance(rp_mod, torch.nn.Module):
-                    tc_reg_params.extend(p for p in rp_mod.parameters() if p.requires_grad)
-        with amp_ctx:
+        if float(tcell_mod_l2_weight) > 0.0:
+            ot = model.output_types
+            tc_reg_params: list[torch.Tensor] = [ot.exogenous_emb]
+            for attr_name in ("tcell_proto_emb", "tcell_mod"):
+                tc_mod = getattr(ot, attr_name, None)
+                if isinstance(tc_mod, torch.nn.Module):
+                    tc_reg_params.extend(p for p in tc_mod.parameters() if p.requires_grad)
+            if float(getattr(model.config, "recog_pep_surface_bound", 0.0)) > 0.0:
+                for attr_name in ("recog_pep_proj", "recog_pep_aa_emb"):
+                    rp_mod = getattr(model, attr_name, None)
+                    if isinstance(rp_mod, torch.nn.Module):
+                        tc_reg_params.extend(p for p in rp_mod.parameters() if p.requires_grad)
             tc_l2 = torch.stack([p.float().pow(2).mean() for p in tc_reg_params]).mean()
-        w_tc = float(tcell_mod_l2_weight) * tc_l2
-        _backward(w_tc)
-        deferred_gpu["loss_tcell_mod_l2"] = tc_l2.detach().float().reshape(())
-        deferred_total_terms.append(w_tc.detach().float().reshape(()))
+            w_tc = float(tcell_mod_l2_weight) * tc_l2
+            phase2_losses.append(w_tc)
+            deferred_gpu["loss_tcell_mod_l2"] = tc_l2.detach().float().reshape(())
+            deferred_total_terms.append(w_tc.detach().float().reshape(()))
 
-    if float(aff_offset_l2_weight) > 0.0:
-        # Gentle L2 regularization on binding assay-offset MLPs (prevents sparse fluorescence or
-        # cellular assay heads from saturating to +/-2.0 log10 bounds and leaking across grooves).
-        aff_reg_params: list[torch.Tensor] = []
-        for attr_name in ("aff_assay_offset", "aff_assay_offset_open", "aff_assay_pep_offset"):
-            mod_a = getattr(model, attr_name, None)
-            if isinstance(mod_a, torch.nn.Module):
-                aff_reg_params.extend(p for p in mod_a.parameters() if p.requires_grad)
-        if aff_reg_params:
-            with amp_ctx:
+        if float(aff_offset_l2_weight) > 0.0:
+            aff_reg_params: list[torch.Tensor] = []
+            for attr_name in ("aff_assay_offset", "aff_assay_offset_open", "aff_assay_pep_offset"):
+                mod_a = getattr(model, attr_name, None)
+                if isinstance(mod_a, torch.nn.Module):
+                    aff_reg_params.extend(p for p in mod_a.parameters() if p.requires_grad)
+            if aff_reg_params:
                 aff_l2 = torch.stack([p.float().pow(2).mean() for p in aff_reg_params]).mean()
-            w_aff = float(aff_offset_l2_weight) * aff_l2
-            _backward(w_aff)
-            deferred_gpu["loss_aff_offset_l2"] = aff_l2.detach().float().reshape(())
-            deferred_total_terms.append(w_aff.detach().float().reshape(()))
+                w_aff = float(aff_offset_l2_weight) * aff_l2
+                phase2_losses.append(w_aff)
+                deferred_gpu["loss_aff_offset_l2"] = aff_l2.detach().float().reshape(())
+                deferred_total_terms.append(w_aff.detach().float().reshape(()))
+
+        phase2_total = torch.stack(phase2_losses).sum() if phase2_losses else None
+    if phase2_total is not None:
+        _backward(phase2_total)
 
     if use_scaler and has_grad and grad_scaler is not None:
         grad_scaler.unscale_(optimizer)

@@ -33,6 +33,8 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint as _grad_checkpoint
 
+from .execution_policy import FixedBucketPadder, resolve_binding_compute_policy
+
 # 12 interpretable structural roles exposed in predict_panel() and binding_register
 BINDING_ROLE_NAMES: tuple[str, ...] = (
     "N_PFR",
@@ -530,6 +532,7 @@ class PairformerLayer(nn.Module):
         *,
         dropout: float = 0.1,
         use_role_feedback: bool = True,
+        n_grid: int | None = None,
     ) -> None:
         super().__init__()
         self.d_model = int(d_model)
@@ -537,6 +540,9 @@ class PairformerLayer(nn.Module):
         self.n_heads = int(n_heads)
         self.dh = d_model // self.n_heads
         self.use_role_feedback = bool(use_role_feedback)
+        # Precompute static K->multiple-of-8 SDPA padding (e.g. K=87 -> +1 = 88) as a plain Python
+        # int so TorchDynamo never creates SymInt `% 8` guard branches under dynamic=True!
+        self._sdpa_k_pad: int = (-int(n_grid)) % 8 if n_grid is not None else 0
 
         # Pair bias projections (L x K -> n_heads)
         self.z_norm = nn.LayerNorm(d_pair)
@@ -609,25 +615,31 @@ class PairformerLayer(nn.Module):
         bias_p2m = self.z_to_bias_p2m(zn).permute(0, 3, 1, 2).contiguous()  # (P, H, L, K)
         bias_m2p = self.z_to_bias_m2p(zn).permute(0, 3, 2, 1).contiguous()  # (P, H, K, L)
 
-        # 1. Peptide -> MHC pair-biased cross-attention
+        neg_inf = torch.finfo(dt).min / 4.0
+        # 1. Peptide -> MHC pair-biased cross-attention (static K=87 -> 88 Cutlass SDPA alignment)
         qp = self.p2m_q(self.p_q_norm(h_p)).view(bs, l_len, self.n_heads, self.dh).transpose(1, 2)
         km, vm = self.p2m_kv(self.m_kv_norm(h_m)).chunk(2, dim=-1)
         km = km.view(bs, k_len, self.n_heads, self.dh).transpose(1, 2)
         vm = vm.view(bs, k_len, self.n_heads, self.dh).transpose(1, 2)
+        if self._sdpa_k_pad > 0:
+            km_sd = F.pad(km, (0, 0, 0, self._sdpa_k_pad), value=0.0)
+            vm_sd = F.pad(vm, (0, 0, 0, self._sdpa_k_pad), value=0.0)
+            bias_p2m_sd = F.pad(bias_p2m, (0, self._sdpa_k_pad), value=neg_inf)
+        else:
+            km_sd, vm_sd, bias_p2m_sd = km, vm, bias_p2m
         xa_p = F.scaled_dot_product_attention(
-            qp, km, vm, attn_mask=bias_p2m, dropout_p=self.drop.p if self.training else 0.0
+            qp, km_sd, vm_sd, attn_mask=bias_p2m_sd, dropout_p=self.drop.p if self.training else 0.0
         )
         h_p = (h_p + self.drop(self.p2m_out(xa_p.transpose(1, 2).reshape(bs, l_len, d)))) * p_valid
 
         # 2. Shift-equivariant peptide RoPE self-attention
         h_p = self.pep_sa(h_p, p_pad_mask)
 
-        # 3. MHC -> Peptide pair-biased cross-attention (true induced fit!)
+        # 3. MHC -> Peptide pair-biased cross-attention (L is pre-padded to {16,24,32,40} upstream)
         qm = self.m2p_q(self.m_q_norm(h_m)).view(bs, k_len, self.n_heads, self.dh).transpose(1, 2)
         kp, vp = self.m2p_kv(self.p_kv_norm(h_p)).chunk(2, dim=-1)
         kp = kp.view(bs, l_len, self.n_heads, self.dh).transpose(1, 2)
         vp = vp.view(bs, l_len, self.n_heads, self.dh).transpose(1, 2)
-        neg_inf = torch.finfo(dt).min / 4.0
         m2p_mask = bias_m2p.masked_fill(p_pad_mask.view(bs, 1, 1, l_len), neg_inf)
         xa_m = F.scaled_dot_product_attention(
             qm, kp, vp, attn_mask=m2p_mask, dropout_p=self.drop.p if self.training else 0.0
@@ -680,88 +692,127 @@ def _safe_logsumexp(x: torch.Tensor, dim: int, neg_inf: float = -1e9) -> torch.T
     return torch.where(all_inf, torch.full_like(out, neg_inf), out).squeeze(dim)
 
 
-def monotone_alignment_forward_backward(
+class LogSemiringMatmul(nn.Module):
+    """Fusable log-semiring matrix product ``C[i, j] = logsumexp_k(X[i, k] + Y[k, j])``.
+
+    Compiles once under ``torch.compile(dynamic=True)`` in <1.5 s and powers the O(log L)
+    parallel prefix/suffix scan in ``MonotoneAlignmentDP`` with zero recompiles across any
+    ``(B, L)``.
+    """
+
+    def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        neg_inf = -1e9
+        s = (x.unsqueeze(-1) + y.unsqueeze(-3)).clamp_min(neg_inf)
+        m = s.amax(dim=-2)
+        valid = m > -1e8
+        m_safe = torch.where(valid, m, torch.zeros_like(m))
+        diff = (s - m_safe.unsqueeze(-2)).clamp_min(-80.0)
+        lse = m_safe + torch.log(torch.exp(diff).sum(dim=-2).clamp_min(1e-30))
+        return torch.where(valid, lse, torch.full_like(m, neg_inf))
+
+
+def _monotone_dp_parallel_core(
     emissions: torch.Tensor,
     transitions: torch.Tensor,
     pep_lens: torch.Tensor,
     *,
     start_log_prior: torch.Tensor,
     accept_log_prior: torch.Tensor,
+    log_matmul_fn: Any,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Exact differentiable log-space Forward-Backward DP over the 13-state monotone DAG (#233).
-
-    Args:
-        emissions: ``[P, L, 13]`` fp32 emission energies (higher = more favorable, Boltzmann sign).
-        transitions: ``[P, 13, 13]`` fp32 log-transition matrix (``-1e9`` for forbidden edges).
-        pep_lens: ``[P]`` int64 true lengths (``>= 4``).
-        start_log_prior: ``[P, 13]`` fp32 allowed start state scores at ``i=0``.
-        accept_log_prior: ``[P, 13]`` fp32 allowed end state scores at ``i=L-1``.
-
-    Returns:
-        ``(log_Z [P], gamma_13 [P, L, 13], gamma_12 [P, L, 12])`` in fp32, where
-        ``d(log_Z)/d(emissions) == gamma_13`` identically at every valid position!
-    """
-    bs, max_l, n_s = emissions.shape
-    dev = emissions.device
-    neg_inf = -1e9
+    """Exact O(log L) parallel log-semiring prefix/suffix Forward-Backward DP."""
     em = emissions.float()
-    tr = transitions.float()  # (P, S_prev, S_next)
+    tr = transitions.float()
     sp = start_log_prior.float()
     ap = accept_log_prior.float()
+    bs, max_l, n_s = em.shape
+    dev = em.device
+    neg_inf = -1e9
 
-    # Forward pass: alpha[t, s] = log sum of paths ending at position t in state s
-    alpha_list: list[torch.Tensor] = []
-    a_prev = torch.where(sp > -1e8, sp + em[:, 0, :], torch.full_like(sp, neg_inf))
-    alpha_list.append(a_prev)
-    for t in range(1, max_l):
-        # (P, S_prev, 1) + (P, S_prev, S_next) -> safe logsumexp over S_prev -> (P, S_next)
-        edge_ok = (a_prev.unsqueeze(2) > -1e8) & (tr > -1e8)
-        cand = torch.where(edge_ok, a_prev.unsqueeze(2) + tr, torch.full_like(tr, neg_inf))
-        trans_in = _safe_logsumexp(cand, dim=1, neg_inf=neg_inf)
-        a_next = torch.where(
-            trans_in > -1e8, trans_in + em[:, t, :], torch.full_like(trans_in, neg_inf)
+    a0 = torch.where(sp > -1e8, sp + em[:, 0, :], torch.full_like(sp, neg_inf))
+    if max_l == 1:
+        alpha = a0.unsqueeze(1)
+        beta = ap.unsqueeze(1)
+    else:
+        n_steps = max_l - 1
+        t_idx = torch.arange(1, max_l, device=dev).unsqueeze(0)
+        active = (t_idx < pep_lens.unsqueeze(1)).unsqueeze(-1).unsqueeze(-1)
+        eye = torch.eye(n_s, device=dev, dtype=torch.bool)
+        i_log = torch.where(
+            eye,
+            torch.zeros((n_s, n_s), device=dev, dtype=torch.float32),
+            torch.full((n_s, n_s), neg_inf, device=dev, dtype=torch.float32),
         )
-        valid_t = (t < pep_lens).unsqueeze(1)
-        a_cur = torch.where(valid_t, a_next, a_prev)
-        alpha_list.append(a_cur)
-        a_prev = a_cur
-    alpha = torch.stack(alpha_list, dim=1)  # (P, L, S)
+        step_raw = torch.where(
+            tr.unsqueeze(1) > -1e8,
+            tr.unsqueeze(1) + em[:, 1:, :].unsqueeze(2),
+            torch.full((bs, n_steps, n_s, n_s), neg_inf, device=dev, dtype=torch.float32),
+        )
+        a_mat = torch.where(active, step_raw, i_log.view(1, 1, n_s, n_s))
 
-    # Exact log partition function at t = L_p - 1
-    last_idx = (pep_lens - 1).clamp(0, max_l - 1)
-    a_last = alpha.gather(1, last_idx.view(bs, 1, 1).expand(bs, 1, n_s)).squeeze(1)
+        # Inclusive forward prefix scan: P[:, k] = A[0] (x) ... (x) A[k] in ceil(log2(L)) steps
+        p_mat = a_mat
+        stride = 1
+        while stride < n_steps:
+            comb = log_matmul_fn(p_mat[:, :-stride], p_mat[:, stride:])
+            p_mat = torch.cat((p_mat[:, :stride], comb), dim=1)
+            stride <<= 1
+
+        s_f = (a0.view(bs, 1, n_s, 1) + p_mat).clamp_min(neg_inf)
+        mf = s_f.amax(dim=2)
+        vf = mf > -1e8
+        mf_s = torch.where(vf, mf, torch.zeros_like(mf))
+        a_rest = torch.where(
+            vf,
+            mf_s
+            + torch.log(
+                torch.exp((s_f - mf_s.unsqueeze(2)).clamp_min(-80.0)).sum(dim=2).clamp_min(1e-30)
+            ),
+            torch.full_like(mf, neg_inf),
+        )
+        alpha = torch.cat((a0.unsqueeze(1), a_rest), dim=1)
+
+        # Inclusive backward suffix scan: Q[:, k] = A[k] (x) ... (x) A[N-1] in ceil(log2(L)) steps
+        q_mat = a_mat
+        stride = 1
+        while stride < n_steps:
+            comb = log_matmul_fn(q_mat[:, :-stride], q_mat[:, stride:])
+            q_mat = torch.cat((comb, q_mat[:, -stride:]), dim=1)
+            stride <<= 1
+
+        s_b = (q_mat + ap.view(bs, 1, 1, n_s)).clamp_min(neg_inf)
+        mb = s_b.amax(dim=3)
+        vb = mb > -1e8
+        mb_s = torch.where(vb, mb, torch.zeros_like(mb))
+        b_head = torch.where(
+            vb,
+            mb_s
+            + torch.log(
+                torch.exp((s_b - mb_s.unsqueeze(3)).clamp_min(-80.0)).sum(dim=3).clamp_min(1e-30)
+            ),
+            torch.full_like(mb, neg_inf),
+        )
+        beta = torch.cat((b_head, ap.unsqueeze(1)), dim=1)
+
+    a_last = alpha[:, -1, :]
     end_ok = (a_last > -1e8) & (ap > -1e8)
     end_scores = torch.where(end_ok, a_last + ap, torch.full_like(a_last, neg_inf))
-    log_z = _safe_logsumexp(end_scores, dim=-1, neg_inf=neg_inf)  # (P,)
-
-    # Backward pass: beta[t, s] = log sum of paths from t+1..L_p-1 starting after state s at t
-    beta_list: list[torch.Tensor] = [
-        torch.zeros((bs, n_s), device=dev, dtype=torch.float32)
-    ] * max_l
-    is_last_max = (last_idx == (max_l - 1)).unsqueeze(1)
-    b_cur = torch.where(is_last_max, ap, torch.full_like(ap, neg_inf))
-    beta_list[max_l - 1] = b_cur
-    for t in range(max_l - 2, -1, -1):
-        # Transition from state s at t to s_next at t+1 with emission em[:, t+1, s_next]
-        next_ok = (b_cur > -1e8).unsqueeze(1) & (tr > -1e8)
-        cand_b = torch.where(
-            next_ok,
-            (em[:, t + 1, :] + b_cur).unsqueeze(1) + tr,
-            torch.full_like(tr, neg_inf),
-        )
-        step_b = _safe_logsumexp(cand_b, dim=2, neg_inf=neg_inf)
-        is_end_t = (last_idx == t).unsqueeze(1)
-        is_before_end = (t < last_idx).unsqueeze(1)
-        b_cur = torch.where(
-            is_end_t,
-            ap,
-            torch.where(is_before_end, step_b, torch.full_like(step_b, neg_inf)),
-        )
-        beta_list[t] = b_cur
-    beta = torch.stack(beta_list, dim=1)  # (P, L, S)
+    me = end_scores.amax(dim=-1)
+    ve = me > -1e8
+    me_s = torch.where(ve, me, torch.zeros_like(me))
+    log_z = torch.where(
+        ve,
+        me_s
+        + torch.log(
+            torch.exp((end_scores - me_s.unsqueeze(-1)).clamp_min(-80.0))
+            .sum(dim=-1)
+            .clamp_min(1e-30)
+        ),
+        torch.full_like(me, neg_inf),
+    )
 
     pos_grid = torch.arange(max_l, device=dev).unsqueeze(0)
-    valid_mask = (pos_grid < pep_lens.unsqueeze(1)).unsqueeze(-1)  # (P, L, 1)
+    valid_mask = (pos_grid < pep_lens.unsqueeze(1)).unsqueeze(-1)
     valid_state = valid_mask & (alpha > -1e8) & (beta > -1e8) & (log_z.view(bs, 1, 1) > -1e8)
     raw_log_g = torch.where(
         valid_state,
@@ -771,11 +822,94 @@ def monotone_alignment_forward_backward(
     unnorm_g = torch.exp(raw_log_g.clamp(-80.0, 20.0)) * valid_state.float()
     gamma_13 = unnorm_g / unnorm_g.sum(dim=-1, keepdim=True).clamp_min(1e-12) * valid_mask.float()
 
-    # Collapse 13 internal states -> 12 public roles (Bulge_45 [5] + Bulge_56 [7] -> Bulge [10])
-    gamma_12 = torch.zeros((bs, max_l, len(BINDING_ROLE_NAMES)), device=dev, dtype=torch.float32)
-    for s_idx, r_idx in enumerate(_DP_STATE_TO_ROLE):
-        gamma_12[:, :, r_idx] = gamma_12[:, :, r_idx] + gamma_13[:, :, s_idx]
+    # Vectorized 13 internal states -> 12 public roles (Bulge_45 [5] + Bulge_56 [7] -> Bulge [10])
+    g_bulge = gamma_13[:, :, 5:6] + gamma_13[:, :, 7:8]
+    gamma_12 = torch.cat(
+        (
+            gamma_13[:, :, 0:5],
+            gamma_13[:, :, 6:7],
+            gamma_13[:, :, 8:12],
+            g_bulge,
+            gamma_13[:, :, 12:13],
+        ),
+        dim=-1,
+    )
     return log_z, gamma_13, gamma_12
+
+
+_DEFAULT_LOG_MATMUL = LogSemiringMatmul()
+
+
+def monotone_alignment_forward_backward(
+    emissions: torch.Tensor,
+    transitions: torch.Tensor,
+    pep_lens: torch.Tensor,
+    *,
+    start_log_prior: torch.Tensor,
+    accept_log_prior: torch.Tensor,
+    log_matmul_fn: Any | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact differentiable log-space Forward-Backward DP over the 13-state monotone DAG (#233).
+
+    Uses an exact O(log L) parallel log-semiring prefix/suffix scan (4-6 vectorized steps for
+    L <= 40 instead of 2*L sequential Python iterations), sub-chunking along the batch axis when
+    ``B * (L - 1) > 40960`` so temporary scan tensors stay under ~360 MB.
+    """
+    fn = _DEFAULT_LOG_MATMUL if log_matmul_fn is None else log_matmul_fn
+    bs, max_l, _ = emissions.shape
+    n_steps = max(1, max_l - 1)
+    max_bs = max(64, 40960 // n_steps)
+    if bs <= max_bs:
+        return _monotone_dp_parallel_core(
+            emissions,
+            transitions,
+            pep_lens,
+            start_log_prior=start_log_prior,
+            accept_log_prior=accept_log_prior,
+            log_matmul_fn=fn,
+        )
+    lz_p: list[torch.Tensor] = []
+    g13_p: list[torch.Tensor] = []
+    g12_p: list[torch.Tensor] = []
+    for s0 in range(0, bs, max_bs):
+        s1 = min(bs, s0 + max_bs)
+        lz_c, g13_c, g12_c = _monotone_dp_parallel_core(
+            emissions[s0:s1],
+            transitions[s0:s1],
+            pep_lens[s0:s1],
+            start_log_prior=start_log_prior[s0:s1],
+            accept_log_prior=accept_log_prior[s0:s1],
+            log_matmul_fn=fn,
+        )
+        lz_p.append(lz_c)
+        g13_p.append(g13_c)
+        g12_p.append(g12_c)
+    return torch.cat(lz_p, dim=0), torch.cat(g13_p, dim=0), torch.cat(g12_p, dim=0)
+
+
+class MonotoneAlignmentDP(nn.Module):
+    """Parameter-free parallel-scan Forward-Backward DP module with compilable ``log_matmul``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.log_matmul = LogSemiringMatmul()
+
+    def forward(
+        self,
+        emissions: torch.Tensor,
+        transitions: torch.Tensor,
+        pep_lens: torch.Tensor,
+        start_log_prior: torch.Tensor,
+        accept_log_prior: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return monotone_alignment_forward_backward(
+            emissions,
+            transitions,
+            pep_lens,
+            start_log_prior=start_log_prior,
+            accept_log_prior=accept_log_prior,
+            log_matmul_fn=self.log_matmul,
+        )
 
 
 def _build_monotone_transition_matrices(
@@ -971,12 +1105,13 @@ class PairformerMonotoneDPBindingHead(nn.Module):
                     d_ff,
                     dropout=dropout,
                     use_role_feedback=(li < n_layers - 1),
+                    n_grid=self.n_grid,
                 )
                 for li in range(max(1, int(n_layers)))
             ]
         )
 
-        # Contact attention + 13-state emission energies + 2D contact logits (for optional PDB loss)
+        # Contact attention + 13-state emission energies + compiled MonotoneAlignmentDP
         self.contact_logit_head = nn.Linear(d_pair, 1)
         em_out = nn.Linear(d_model // 2, _DP_NUM_STATES)
         nn.init.normal_(em_out.weight, std=0.05)
@@ -987,6 +1122,7 @@ class PairformerMonotoneDPBindingHead(nn.Module):
             nn.GELU(),
             em_out,
         )
+        self.monotone_dp = MonotoneAlignmentDP()
 
         # Role-weighted binding latent readout z_bind [P, d]
         self.role_pool_proj = nn.Sequential(
@@ -1113,8 +1249,8 @@ class PairformerMonotoneDPBindingHead(nn.Module):
         )
         beta_f = beta_c.float().clamp_min(1e-3)
         scaled_em = beta_f.view(n_c, 1, 1) * emissions
-        log_z, gamma_13, gamma_12 = monotone_alignment_forward_backward(
-            scaled_em, tr_mat, pep_lens_c, start_log_prior=start_p, accept_log_prior=accept_p
+        log_z, gamma_13, gamma_12 = self.monotone_dp(
+            scaled_em, tr_mat, pep_lens_c, start_p, accept_p
         )
 
         if self.boltzmann_em_energy:
@@ -1141,6 +1277,122 @@ class PairformerMonotoneDPBindingHead(nn.Module):
         tcr_surface_w = (gamma_12[:, :, 4:9].sum(dim=-1) + gamma_12[:, :, 10]).to(dtype=dt)
         return z_bind, core_occ_norm, tcr_surface_w, boltzmann_fe, gamma_12, contact_logits, log_z
 
+    def _run_chunk_positional(
+        self,
+        p_bank_c: torch.Tensor,
+        pep_lens_c: torch.Tensor,
+        g_ctx_u: torch.Tensor,
+        h_m_u: torch.Tensor,
+        g_coords: torch.Tensor,
+        al_c: torch.Tensor,
+        beta_c: torch.Tensor,
+        open_c: torch.Tensor,
+        kn_u: torch.Tensor,
+        kc_u: torch.Tensor,
+        gs_u: torch.Tensor,
+        gl_u: torch.Tensor,
+        td_u: torch.Tensor,
+        p_raw_c: torch.Tensor,
+        g_aa_ids: torch.Tensor,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        has_raw = p_raw_c.numel() > 0 and g_aa_ids.numel() > 0
+        return self._run_chunk(
+            p_bank_c,
+            pep_lens_c,
+            g_ctx_u,
+            h_m_u,
+            g_coords,
+            al_c,
+            beta_c,
+            open_c,
+            kn_u,
+            kc_u,
+            gs_u,
+            gl_u,
+            td_u,
+            p_raw_c=p_raw_c if has_raw else None,
+            g_aa_ids=g_aa_ids if has_raw else None,
+            use_ckpt=False,
+        )
+
+    def _exec_chunk(
+        self,
+        p_bank_c: torch.Tensor,
+        pep_lens_c: torch.Tensor,
+        g_ctx_u: torch.Tensor,
+        h_m_u: torch.Tensor,
+        g_coords: torch.Tensor,
+        al_c: torch.Tensor,
+        beta_c: torch.Tensor,
+        open_c: torch.Tensor,
+        kn_u: torch.Tensor,
+        kc_u: torch.Tensor,
+        gs_u: torch.Tensor,
+        gl_u: torch.Tensor,
+        td_u: torch.Tensor,
+        *,
+        p_raw_c: torch.Tensor | None,
+        g_aa_ids: torch.Tensor | None,
+        ckpt_scope: str,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        if ckpt_scope == "full_chunk":
+            dev = p_bank_c.device
+            empty_raw = torch.empty((0,), dtype=torch.long, device=dev)
+            has_raw = p_raw_c is not None and g_aa_ids is not None
+            return _grad_checkpoint(
+                self._run_chunk_positional,
+                p_bank_c,
+                pep_lens_c,
+                g_ctx_u,
+                h_m_u,
+                g_coords,
+                al_c,
+                beta_c,
+                open_c,
+                kn_u,
+                kc_u,
+                gs_u,
+                gl_u,
+                td_u,
+                p_raw_c if has_raw and p_raw_c is not None else empty_raw,
+                g_aa_ids if has_raw and g_aa_ids is not None else empty_raw,
+                use_reentrant=False,
+            )
+        return self._run_chunk(
+            p_bank_c,
+            pep_lens_c,
+            g_ctx_u,
+            h_m_u,
+            g_coords,
+            al_c,
+            beta_c,
+            open_c,
+            kn_u,
+            kc_u,
+            gs_u,
+            gl_u,
+            td_u,
+            p_raw_c=p_raw_c,
+            g_aa_ids=g_aa_ids,
+            use_ckpt=(ckpt_scope == "layers"),
+        )
+
     def forward(
         self,
         peptides: Sequence[str],
@@ -1166,21 +1418,34 @@ class PairformerMonotoneDPBindingHead(nn.Module):
         h_m_u = g_grid + self.groove_coord_proj(g_coords).unsqueeze(0)
         td_u = self.trans_delta_head(g_ctx_u)
 
-        # Length-bucketed + pair-chunked gradient checkpointing keeps peak z_pair VRAM < 1.5 GB
-        # and cuts padding FLOPs 2.5-3x on polyallelic H100 batches with exact zero math drift!
+        # Device-aware compute policy + fixed multiple-of-8 length buckets {16, 24, 32, 40}:
+        # eliminates Dynamo dynamic-shape recompiles AND keeps z_pair + DP tape out of persistent
+        # VRAM via full-chunk gradient checkpointing (~18 GB vs 60 GB at bs=2048 on H100!).
+        policy = resolve_binding_compute_policy(dev)
         pair_chunk = (
             int(pair_chunk_override)
             if (pair_chunk_override is not None and int(pair_chunk_override) > 0)
-            else (512 if self.training else 1024)
+            else (policy.pair_chunk_train if self.training else policy.pair_chunk_eval)
         )
-        use_ckpt = bool(self.training and torch.is_grad_enabled() and n_pairs > 256)
-        min_p = min(pep_lens_list) if pep_lens_list else max_p
-        if pair_chunk_override is not None and int(pair_chunk_override) <= 0:
-            use_buckets = False
-        else:
-            use_buckets = (n_pairs > pair_chunk) or (n_pairs > 256 and max_p > min_p + 4)
+        want_ckpt = bool(
+            self.training
+            and torch.is_grad_enabled()
+            and n_pairs > policy.pairformer_ckpt_pair_threshold
+        )
+        ckpt_scope = policy.pairformer_checkpoint_scope if want_ckpt else "none"
+        disable_buckets = pair_chunk_override is not None and int(pair_chunk_override) <= 0
+        bucket_groups = FixedBucketPadder.group_indices_by_bucket(
+            pep_lens_list, buckets=FixedBucketPadder.PEPTIDE_BUCKETS
+        )
 
-        if not use_buckets:
+        if disable_buckets or (len(bucket_groups) == 1 and n_pairs <= pair_chunk):
+            l_pad = FixedBucketPadder.bucket_width(max_p, buckets=FixedBucketPadder.PEPTIDE_BUCKETS)
+            p_bank_pad = FixedBucketPadder.pad_right(p_bank, dim=1, target_len=l_pad, value=0.0)
+            p_raw_pad = (
+                FixedBucketPadder.pad_right(p_raw_ids, dim=1, target_len=l_pad, value=0)
+                if p_raw_ids is not None
+                else None
+            )
             (
                 z_bind,
                 core_occ_norm,
@@ -1189,8 +1454,8 @@ class PairformerMonotoneDPBindingHead(nn.Module):
                 gamma_12,
                 contact_logits,
                 log_z,
-            ) = self._run_chunk(
-                p_bank,
+            ) = self._exec_chunk(
+                p_bank_pad,
                 pep_lens_t,
                 g_ctx_u,
                 h_m_u,
@@ -1203,15 +1468,16 @@ class PairformerMonotoneDPBindingHead(nn.Module):
                 g_u["gamma_short"],
                 g_u["gamma_long"],
                 td_u,
-                p_raw_c=p_raw_ids,
+                p_raw_c=p_raw_pad,
                 g_aa_ids=g_aa_ids,
-                use_ckpt=use_ckpt,
+                ckpt_scope=ckpt_scope,
             )
+            if l_pad > max_p:
+                core_occ_norm = core_occ_norm[:, :max_p]
+                tcr_surface_w = tcr_surface_w[:, :max_p]
+                gamma_12 = gamma_12[:, :max_p, :]
+                contact_logits = contact_logits[:, :max_p, :]
         else:
-            b_groups: list[list[int]] = [[], [], [], []]
-            for pi, lp in enumerate(pep_lens_list):
-                bi = 0 if lp <= 10 else (1 if lp <= 15 else (2 if lp <= 22 else 3))
-                b_groups[bi].append(pi)
             order_idx: list[int] = []
             zb_l: list[torch.Tensor] = []
             pw_l: list[torch.Tensor] = []
@@ -1220,17 +1486,24 @@ class PairformerMonotoneDPBindingHead(nn.Module):
             g12_l: list[torch.Tensor] = []
             cl_l: list[torch.Tensor] = []
             lz_l: list[torch.Tensor] = []
-            for grp in b_groups:
-                if not grp:
-                    continue
+            for l_pad, grp in bucket_groups:
                 for s0 in range(0, len(grp), pair_chunk):
                     ch_ids = grp[s0 : s0 + pair_chunk]
                     order_idx.extend(ch_ids)
                     idx_t = torch.tensor(ch_ids, dtype=torch.long, device=dev)
-                    l_c = max(pep_lens_list[i] for i in ch_ids)
                     al_c = pair_al_t.index_select(0, idx_t)
-                    zb_c, pw_c, ts_c, fe_c, g12_c, cl_c, lz_c = self._run_chunk(
-                        p_bank.index_select(0, idx_t)[:, :l_c, :],
+                    pb_sub = FixedBucketPadder.pad_right(
+                        p_bank.index_select(0, idx_t), dim=1, target_len=l_pad, value=0.0
+                    )
+                    pr_sub = (
+                        FixedBucketPadder.pad_right(
+                            p_raw_ids.index_select(0, idx_t), dim=1, target_len=l_pad, value=0
+                        )
+                        if p_raw_ids is not None
+                        else None
+                    )
+                    zb_c, pw_c, ts_c, fe_c, g12_c, cl_c, lz_c = self._exec_chunk(
+                        pb_sub,
                         pep_lens_t.index_select(0, idx_t),
                         g_ctx_u,
                         h_m_u,
@@ -1243,14 +1516,17 @@ class PairformerMonotoneDPBindingHead(nn.Module):
                         g_u["gamma_short"],
                         g_u["gamma_long"],
                         td_u,
-                        p_raw_c=p_raw_ids.index_select(0, idx_t)[:, :l_c]
-                        if p_raw_ids is not None
-                        else None,
+                        p_raw_c=pr_sub,
                         g_aa_ids=g_aa_ids,
-                        use_ckpt=use_ckpt,
+                        ckpt_scope=ckpt_scope,
                     )
-                    pad_r = max_p - l_c
-                    if pad_r > 0:
+                    if l_pad > max_p:
+                        pw_c = pw_c[:, :max_p]
+                        ts_c = ts_c[:, :max_p]
+                        g12_c = g12_c[:, :max_p, :]
+                        cl_c = cl_c[:, :max_p, :]
+                    elif l_pad < max_p:
+                        pad_r = max_p - l_pad
                         pw_c = F.pad(pw_c, (0, pad_r), value=0.0)
                         ts_c = F.pad(ts_c, (0, pad_r), value=0.0)
                         g12_c = F.pad(g12_c, (0, 0, 0, pad_r), value=0.0)
@@ -1395,6 +1671,7 @@ class PairformerSinkhornBindingHead(nn.Module):
                     d_ff,
                     dropout=dropout,
                     use_role_feedback=False,
+                    n_grid=self.n_grid,
                 )
                 for _ in range(max(1, int(n_layers)))
             ]
