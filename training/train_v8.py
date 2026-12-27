@@ -1773,6 +1773,127 @@ def compute_v8_apc_contrast_loss(
     )
 
 
+def evaluate_v8_apc_contrast_suite(
+    model: PrestoV8,
+    contrast_rows: Sequence[Observation],
+    *,
+    max_rows: int = 4096,
+    batch_size: int = 256,
+) -> dict[str, Any]:
+    """Evaluate held-out paired biological contrasts (Spearman, Pearson, RMSE, sign & censoring).
+
+    Also computes ``frac_nonzero_pred_delta`` as an explicit canary so silent zero-delta
+    control-construction regressions can never pass undetected.
+    """
+    if not contrast_rows:
+        return {"n_pairs": 0}
+    rows_use: Sequence[Observation] = contrast_rows
+    if max_rows > 0 and len(contrast_rows) > int(max_rows):
+        step = max(1, len(contrast_rows) // int(max_rows))
+        rows_use = [contrast_rows[i] for i in range(0, len(contrast_rows), step)][: int(max_rows)]
+
+    valid_pert, valid_ctrl, metas = _prepare_apc_contrast_pairs(rows_use)
+    if not valid_pert:
+        return {"n_pairs": 0}
+
+    prev_mode = model.training
+    model.eval()
+    preds_all: list[float] = []
+    tgts_all: list[float] = []
+    censors_all: list[str] = []
+    ds_all: list[str] = []
+    try:
+        with torch.no_grad():
+            bs = max(1, int(batch_size))
+            for i0 in range(0, len(valid_pert), bs):
+                p_ch = valid_pert[i0 : i0 + bs]
+                c_ch = valid_ctrl[i0 : i0 + bs]
+                m_ch = metas[i0 : i0 + bs]
+                m = len(p_ch)
+                fb = model.forward_batch(list(p_ch) + list(c_ch), compute_receptors=False)
+                surf_mu = fb["row_pres_mu"].float()
+                q1_mu = fb["q1_mu"].float()
+                use_q1 = torch.tensor(
+                    [
+                        (not r.mhc)
+                        or str(cm.get("calibration_mode") or "") == "mapp_proteasome_relative"
+                        for r, cm in zip(p_ch, m_ch, strict=True)
+                    ],
+                    device=surf_mu.device,
+                    dtype=torch.bool,
+                )
+                sc_p = torch.where(use_q1, q1_mu[:m], surf_mu[:m])
+                sc_c = torch.where(use_q1, q1_mu[m : 2 * m], surf_mu[m : 2 * m])
+                p_fc = ((sc_p - sc_c) / math.log(2.0)).detach().cpu().tolist()
+                for j, pf in enumerate(p_fc):
+                    preds_all.append(float(pf))
+                    tgts_all.append(float(m_ch[j]["target_log2_fc"]))
+                    censors_all.append(str(m_ch[j].get("fc_censor_status") or "exact"))
+                    ds_all.append(str(m_ch[j].get("dataset_id") or p_ch[j].source or "unknown"))
+    finally:
+        model.train(prev_mode)
+
+    import numpy as np
+    from scipy.stats import pearsonr, spearmanr
+
+    def _summarize(idxs: Sequence[int]) -> dict[str, Any]:
+        if not idxs:
+            return {"n_pairs": 0}
+        p_arr = np.asarray([preds_all[i] for i in idxs], dtype=np.float64)
+        t_arr = np.asarray([tgts_all[i] for i in idxs], dtype=np.float64)
+        c_list = [censors_all[i] for i in idxs]
+        ex_m = np.asarray([c == "exact" for c in c_list], dtype=bool)
+        lo_m = np.asarray([c == "left_censored_loss" for c in c_list], dtype=bool)
+        ga_m = np.asarray([c == "right_censored_gain" for c in c_list], dtype=bool)
+
+        rec: dict[str, Any] = {
+            "n_pairs": int(len(idxs)),
+            "n_exact": int(ex_m.sum()),
+            "n_censored_loss": int(lo_m.sum()),
+            "n_censored_gain": int(ga_m.sum()),
+            "frac_nonzero_pred_delta": round(float(np.mean(np.abs(p_arr) > 1e-6)), 4),
+            "mean_abs_pred_fc": round(float(np.mean(np.abs(p_arr))), 4),
+        }
+        if int(ex_m.sum()) >= 3:
+            pe, te = p_arr[ex_m], t_arr[ex_m]
+            rec["rmse_log2_fc"] = round(float(np.sqrt(np.mean((pe - te) ** 2))), 4)
+            rec["mean_pred_fc_exact"] = round(float(np.mean(pe)), 4)
+            rec["mean_target_fc_exact"] = round(float(np.mean(te)), 4)
+            if float(np.std(pe)) > 1e-9 and float(np.std(te)) > 1e-9:
+                sp_v = spearmanr(te, pe).statistic
+                pr_v = pearsonr(te, pe).statistic
+                if sp_v is not None and math.isfinite(float(sp_v)):
+                    rec["spearman"] = round(float(sp_v), 4)
+                if pr_v is not None and math.isfinite(float(pr_v)):
+                    rec["pearson"] = round(float(pr_v), 4)
+            big = np.abs(te) >= 0.5
+            if int(big.sum()) >= 1:
+                rec["sign_accuracy_ge_0_5"] = round(
+                    float(np.mean(np.sign(pe[big]) == np.sign(te[big]))), 4
+                )
+        if int(lo_m.sum()) > 0:
+            rec["mean_pred_fc_censored_loss"] = round(float(np.mean(p_arr[lo_m])), 4)
+        if int(ga_m.sum()) > 0:
+            rec["mean_pred_fc_censored_gain"] = round(float(np.mean(p_arr[ga_m])), 4)
+        if int(lo_m.sum()) >= 2 and int(ga_m.sum()) >= 2:
+            # Mann-Whitney U AUROC for censored gain > censored loss
+            g_vals = p_arr[ga_m]
+            l_vals = p_arr[lo_m]
+            wins = float(np.sum(g_vals[:, None] > l_vals[None, :])) + 0.5 * float(
+                np.sum(g_vals[:, None] == l_vals[None, :])
+            )
+            rec["censored_gain_vs_loss_auroc"] = round(wins / float(len(g_vals) * len(l_vals)), 4)
+        return rec
+
+    out = _summarize(list(range(len(preds_all))))
+    by_ds: dict[str, list[int]] = {}
+    for i, ds_k in enumerate(ds_all):
+        by_ds.setdefault(ds_k, []).append(i)
+    if by_ds:
+        out["by_dataset"] = {ds_k: _summarize(idxs) for ds_k, idxs in sorted(by_ds.items())}
+    return out
+
+
 def _finalize_aux_metrics(
     raw_metrics: dict[str, Any], *, defer_metric_sync: bool = False
 ) -> dict[str, Any]:
@@ -3842,6 +3963,7 @@ __all__ = [
     "compute_v8_mhc_pretrain_loss",
     "compute_v8_nested_consistency_loss",
     "compute_v8_tcr_infonce_loss",
+    "evaluate_v8_apc_contrast_suite",
     "heteroscedastic_tobit_loss",
     "resolve_v8_progressive_stage",
     "train_step_v8",

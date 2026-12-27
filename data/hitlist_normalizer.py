@@ -475,6 +475,7 @@ class ContrastCurationPolicy:
     ) -> CuratedContrast | None:
         du = str(delta_unit or "").strip().lower()
         if du == "enrichment_delta":
+            # Ordinal yeast selection-round / raw read-count deltas are not log2 fold-changes.
             return None
 
         gene_u = str(perturbation_target or "").strip().upper()
@@ -484,11 +485,14 @@ class ContrastCurationPolicy:
         )
         ctype = str(contrast_type or "").strip().lower()
         ds_low = str(dataset_id or "").strip().lower()
-        cal_mode = (
-            "mapp_proteasome_relative"
-            if (ctype == "proteasome_isoform" or not has_mhc)
-            else ("hipmhc_absolute" if "hipmhc" in ds_low else "dia_lfq_relative")
-        )
+        if ctype == "proteasome_isoform" or not has_mhc:
+            cal_mode = "mapp_proteasome_relative"
+        elif "hipmhc" in ds_low:
+            cal_mode = "hipmhc_absolute"
+        elif any(k in ds_low for k in ("surequant_isomhc", "tsao_2024_erap_hlae")):
+            cal_mode = "targeted_absolute"
+        else:
+            cal_mode = "dia_lfq_relative"
 
         if du == "presence_delta":
             direction = 0

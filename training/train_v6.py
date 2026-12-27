@@ -32,7 +32,14 @@ import torch
 from torch.nn import functional as F
 
 from ..data.ectodomain import ReceptorInput, resolve_receptor
-from ..data.modular import Component, ContextAssertion, Exposure, Observation, observation_target
+from ..data.modular import (
+    Component,
+    ContextAssertion,
+    Exposure,
+    MHCInput,
+    Observation,
+    observation_target,
+)
 from ..models.presto_v6 import PrestoV6, resolve_row_immune_species
 from .allele_swap import AlleleSwapGroup, flatten_allele_swap_pairs
 from .apc_contrasts import QUANT_CONTRAST_KEY
@@ -1228,6 +1235,12 @@ def _make_control_observation(row: Observation, contrast: dict[str, Any]) -> Obs
     for k, st in (contrast.get("control_components") or {}).items():
         if st in ("absent", "none", None):
             ctrl_comps.pop(str(k), None)
+        elif isinstance(st, dict):
+            ctrl_comps[str(k)] = Component(
+                state=str(st.get("state") or "unknown"),
+                activity=st.get("activity"),
+                unit=st.get("unit"),
+            )
         else:
             ctrl_comps[str(k)] = Component(state=str(st))
     ctrl_cyto = dict(ctx.cytokines)
@@ -1236,30 +1249,67 @@ def _make_control_observation(row: Observation, contrast: dict[str, Any]) -> Obs
             ctrl_cyto.pop(str(k), None)
         else:
             ctrl_cyto[str(k)] = Exposure(state=str(st))
-    ctrl_interv = dict(ctx.interventions)
-    for k, st in (contrast.get("control_interventions") or {}).items():
-        if st in ("absent", "none", None):
-            ctrl_interv.pop(str(k), None)
-        else:
-            ctrl_interv[str(k)] = ContextAssertion(state=str(st))
+    raw_ctrl_i = contrast.get("control_interventions")
+    if isinstance(raw_ctrl_i, dict) and raw_ctrl_i:
+        ctrl_interv = dict(ctx.interventions)
+        for k, st in raw_ctrl_i.items():
+            if st in ("absent", "none", None):
+                ctrl_interv.pop(str(k), None)
+            else:
+                ctrl_interv[str(k)] = ContextAssertion(state=str(st))
+    elif isinstance(raw_ctrl_i, dict):
+        # Empty control_interventions={} denotes an unperturbed WT control arm
+        # (matching training/apc_contrasts.py:_apply_apc_condition; fixes silent 0-delta bug).
+        ctrl_interv = {}
+    else:
+        ctrl_interv = dict(ctx.interventions)
     ctrl_pw = dict(ctx.processing_pathways)
     for k, st in (contrast.get("control_pathways") or {}).items():
         if st in ("none", None):
             ctrl_pw.pop(str(k), None)
         else:
             ctrl_pw[str(k)] = ContextAssertion(state=str(st))
+    ctrl_kwargs: dict[str, Any] = {
+        "components": ctrl_comps,
+        "component_overrides": {},
+        "cytokines": ctrl_cyto,
+        "cytokine_overrides": {},
+        "interventions": ctrl_interv,
+        "intervention_overrides": {},
+        "processing_pathways": ctrl_pw,
+        "pathway_overrides": {},
+    }
+    if "control_enzyme" in contrast:
+        raw_enz = contrast.get("control_enzyme")
+        ctrl_kwargs["enzyme"] = str(raw_enz) if raw_enz else None
+    if "control_preparation" in contrast and isinstance(contrast.get("control_preparation"), dict):
+        ctrl_kwargs["preparation"] = dict(contrast["control_preparation"])
+        if isinstance(contrast.get("control_preparation_units"), dict):
+            ctrl_kwargs["preparation_units"] = dict(contrast["control_preparation_units"])
     # Clear perturbed-arm overrides so control represents the explicit control arm
-    ctrl_ctx = replace(
-        ctx,
-        components=ctrl_comps,
-        component_overrides={},
-        cytokines=ctrl_cyto,
-        cytokine_overrides={},
-        interventions=ctrl_interv,
-        intervention_overrides={},
-        processing_pathways=ctrl_pw,
-        pathway_overrides={},
-    )
+    ctrl_ctx = replace(ctx, **ctrl_kwargs)
+    raw_ctrl_mhc = contrast.get("control_mhc")
+    if isinstance(raw_ctrl_mhc, (list, tuple)) and raw_ctrl_mhc:
+        ctrl_mhc = tuple(
+            m
+            if isinstance(m, MHCInput)
+            else MHCInput(
+                groove1=str(m["groove1"]),
+                groove2=str(m["groove2"]),
+                stalk1=m.get("stalk1"),
+                stalk2=m.get("stalk2"),
+                mhc_class=str(m.get("mhc_class") or "I"),
+                species1=m.get("species1"),
+                species2=m.get("species2"),
+            )
+            for m in raw_ctrl_mhc
+        )
+        return replace(
+            row,
+            observation_id=f"{row.observation_id}:ctrl",
+            mhc=ctrl_mhc,
+            context=ctrl_ctx,
+        )
     return replace(row, observation_id=f"{row.observation_id}:ctrl", context=ctrl_ctx)
 
 

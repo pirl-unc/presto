@@ -134,6 +134,12 @@ _PROCESSING_KEEP_ENDPOINTS: frozenset[str] = frozenset(
         "tap_transport",
         "mhc_capture_detection",
         "mhc_capture_intensity",
+    }
+)
+_DEFERRED_PROCESSING_CHAPERONE_ENDPOINTS: frozenset[str] = frozenset(
+    {
+        # Continuous chaperone dependence ratios lack a canonical endpoint in arrow_pool;
+        # quarantine explicitly rather than raising ValueError on materialization.
         "tapasin_dependence_score",
     }
 )
@@ -341,6 +347,8 @@ class _PureArrowV2Release:
 
         pc: Any = _pc_mod
         tbl = self._read("contrasts", columns=columns)
+        if int(tbl.num_rows) == 0:
+            tbl = self._read("paired_comparisons", columns=columns)
         if sample_ids is None or int(tbl.num_rows) == 0:
             return tbl
         if "sample_id_a" in tbl.schema.names and "sample_id_b" in tbl.schema.names:
@@ -390,8 +398,10 @@ def _read_v2_contrasts(rel: Any, *, sample_ids: Any | None = None) -> Any:
     if callable(read_tbl):
         for fname in ("contrasts.parquet", "paired_comparisons.parquet"):
             try:
-                tbl = read_tbl(fname)
-                break
+                cand = read_tbl(fname)
+                if cand is not None and int(cand.num_rows) > 0:
+                    tbl = cand
+                    break
             except (FileNotFoundError, KeyError, ValueError):
                 continue
 
@@ -400,13 +410,22 @@ def _read_v2_contrasts(rel: Any, *, sample_ids: Any | None = None) -> Any:
             fn = getattr(rel, attr, None)
             if callable(fn):
                 try:
-                    tbl = fn(sample_ids=sample_ids)
-                    break
+                    cand = fn(sample_ids=sample_ids)
+                    if cand is not None and int(cand.num_rows) > 0:
+                        tbl = cand
+                        break
                 except (FileNotFoundError, KeyError, ValueError):
                     continue
 
     if tbl is None or int(tbl.num_rows) == 0:
         return pa.table({})
+    # Hitlist SCHEMA_VERSION >= 5 renames contrast_type/id -> comparison_type/id;
+    # attach canonical aliases so downstream contrast builders work across v4 and v5.
+    c_names = set(tbl.schema.names)
+    if "contrast_type" not in c_names and "comparison_type" in c_names:
+        tbl = tbl.append_column("contrast_type", tbl["comparison_type"])
+    if "contrast_id" not in c_names and "comparison_id" in c_names:
+        tbl = tbl.append_column("contrast_id", tbl["comparison_id"])
     if (
         sample_ids is not None
         and "sample_id_a" in tbl.schema.names
@@ -645,6 +664,76 @@ def _join_samples_columns(
                 out = out.set_column(out.schema.get_field_index(col), col, merged_c)
             continue
         out = out.append_column(col, pc.take(samples[col], s_idx))
+    return out
+
+
+_CONTRAST_ARM_B_JOIN_COLS: tuple[str, ...] = (
+    "mhc_ids",
+    "active_machinery",
+    "absent_machinery",
+    "cytokines",
+    "perturbation_mode",
+    "perturbation_target",
+    "incubation_time_min",
+    "temperature_c",
+    "ph",
+    "digestion_enzyme",
+    "processing_pathway",
+)
+
+
+def _join_contrast_arm_b_columns(contrasts: Any, samples: Any) -> Any:
+    """Attach Arm-B (``sample_id_b``) biological metadata with prefix ``arm_b_`` in C++ PyArrow.
+
+    Also repairs genetic-loss contrasts (e.g. ``hap1_b2m_ko`` vs ``hap1_wildtype``) where Arm A
+    has empty ``mhc_ids`` because surface MHC was knocked out, inheriting Arm B's MHC alleles
+    so Stage 3 MHC presentation loss is not mis-routed as an MHC-free Stage 2 assay.
+    """
+    if (
+        contrasts is None
+        or int(contrasts.num_rows) == 0
+        or samples is None
+        or int(samples.num_rows) == 0
+        or "sample_id_b" not in contrasts.schema.names
+        or "sample_id" not in samples.schema.names
+    ):
+        return contrasts
+    import pyarrow as pa
+    import pyarrow.compute as _pc_mod
+
+    pc: Any = _pc_mod
+    sb_idx = pc.index_in(contrasts["sample_id_b"], value_set=samples["sample_id"])
+    samp_names = set(samples.schema.names)
+    out = contrasts
+    out_names = set(out.schema.names)
+    for col in _CONTRAST_ARM_B_JOIN_COLS:
+        if col not in samp_names:
+            continue
+        b_name = f"arm_b_{col}"
+        if b_name in out_names:
+            continue
+        taken = pc.take(samples[col], sb_idx)
+        if col == "mhc_ids":
+            taken = taken.cast(pa.list_(pa.int32()))
+        out = out.append_column(b_name, taken)
+        out_names.add(b_name)
+
+    # Inherit arm_b_mhc_ids when mhc_ids is empty on a genetic loss arm A (e.g. B2M KO)
+    if {"mhc_ids", "arm_b_mhc_ids", "perturbation_mode"} <= out_names:
+        cur_m = out["mhc_ids"].cast(pa.list_(pa.int32()))
+        b_m = out["arm_b_mhc_ids"].cast(pa.list_(pa.int32()))
+        cur_empty = pc.equal(pc.fill_null(pc.list_value_length(cur_m), 0), 0)
+        b_nonempty = pc.greater(pc.fill_null(pc.list_value_length(b_m), 0), 0)
+        pm_l = pc.utf8_lower(
+            pc.utf8_trim_whitespace(pc.fill_null(out["perturbation_mode"].cast(pa.string()), ""))
+        )
+        is_loss_mode = pc.is_in(
+            pm_l, value_set=pa.array(["knockout", "knockdown", "inhibitor", "loss_of_function"])
+        )
+        inherit_m = pc.and_(pc.and_(cur_empty, b_nonempty), is_loss_mode)
+        if bool(pc.any(pc.fill_null(inherit_m, False)).as_py()):
+            eff_m = pc.if_else(inherit_m, b_m, cur_m)
+            out = out.set_column(out.schema.get_field_index("mhc_ids"), "mhc_ids", eff_m)
     return out
 
 
@@ -1046,6 +1135,7 @@ def load_hitlist_v2_release(
     quarantine_counts: dict[str, int] = {
         "unsupported_endpoint": 0,
         "deferred_cell_free_capture_or_ordinal": 0,
+        "deferred_chaperone_score": 0,
         "unsupported_unit": 0,
         "unsupported_qualifier": 0,
         "missing_quantity_reference": 0,
@@ -1501,6 +1591,16 @@ def load_hitlist_v2_release(
         receipt["flanks_joined_rows"]["processing_assays"] = n_pflk
         if int(proc.num_rows) > 0 and "endpoint" in proc.schema.names:
             ep_p = pc.utf8_lower(pc.fill_null(proc["endpoint"].cast(pa.string()), ""))
+            is_def_chap = pc.fill_null(
+                pc.is_in(
+                    ep_p,
+                    value_set=pa.array(sorted(_DEFERRED_PROCESSING_CHAPERONE_ENDPOINTS)),
+                ),
+                False,
+            )
+            n_def_chap = int(pc.sum(is_def_chap).as_py() or 0)
+            if n_def_chap > 0:
+                quarantine_counts["deferred_chaperone_score"] += n_def_chap
             proc = proc.filter(
                 pc.fill_null(
                     pc.is_in(ep_p, value_set=pa.array(sorted(_PROCESSING_KEEP_ENDPOINTS))), False
@@ -1582,7 +1682,7 @@ def load_hitlist_v2_release(
                     )
                 _add_stream(sn, sub_rc)
 
-    # 6. contrasts.parquet (join sample_id_a metadata for study_id/dataset_id/split/ms_assay)
+    # 6. contrasts.parquet (join both sample_id_a and sample_id_b biological metadata)
     contrasts_table: Any | None = None
     if pol.load_contrasts:
         c_raw = _read_v2_contrasts(rel, sample_ids=sample_ids_arr)
@@ -1590,6 +1690,7 @@ def load_hitlist_v2_release(
             contrasts_table = _join_samples_columns(
                 c_raw, samples_filt, sample_id_col="sample_id_a", include_sample_mhc_fallback=True
             )
+            contrasts_table = _join_contrast_arm_b_columns(contrasts_table, samples_filt)
             contrasts_table, n_cflk = pmap_idx.attach_to_table(contrasts_table)
             receipt["flanks_joined_rows"]["contrasts"] = n_cflk
 

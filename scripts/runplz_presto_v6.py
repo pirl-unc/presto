@@ -3797,6 +3797,26 @@ def run_presto_v6(
             exclude_mhc_species=("Gallus", "Canis"),
             flank_hydrator=hl_train.flank_hydrator,
         )
+        apc_val_from_ctr = (
+            build_apc_contrast_pool_from_contrasts(
+                hl_val.contrasts_table,
+                mhc_by_id=hl_val.mhc_catalog,
+                mhc_tuple=hl_val.mhc_tuple,
+                id_to_slot=hl_val.mhc_id_to_slot,
+                split="validation",
+                max_rows=4_096,
+                split_policy="hitlist_native",
+                flank_hydrator=hl_val.flank_hydrator,
+                allow_test_split=False,
+            )
+            if hl_val is not None and hl_val.contrasts_table is not None
+            else None
+        )
+        apc_contrast_val: list[Observation] = (
+            list(apc_val_from_ctr)
+            if (apc_val_from_ctr is not None and len(apc_val_from_ctr) > 0)
+            else []
+        )
         if apc_from_ctr is not None and len(apc_from_ctr) > 0:
             quant_apc_rows = apc_from_ctr
         elif "supp_quant_apc" in paths:
@@ -3844,6 +3864,7 @@ def run_presto_v6(
         )
         mech_proc_rows = _load_pool("mech_proc", paths["mech_proc"])
         apc_contrast_pool = ConcatPoolView([quant_apc_rows, mech_proc_rows])
+        apc_contrast_val = []
         q1_proc_train, q1_proc_val = ArrowObservationPool.from_parquet_train_val(
             paths["q1_cleave"], min_peptide_len=5
         )
@@ -6496,6 +6517,23 @@ def run_presto_v6(
                         f"dd_rho={_ye_dd.get('spearman', float('nan')):.3f}) "
                         f"nk(ws_rho={_nk_ws.get('median_spearman', float('nan')):.3f}, "
                         f"dd_rho={_nk_dd.get('spearman', float('nan')):.3f})",
+                        flush=True,
+                    )
+                if is_v8 and apc_contrast_val:
+                    from presto.training.train_v8 import evaluate_v8_apc_contrast_suite
+
+                    apc_val_res = evaluate_v8_apc_contrast_suite(
+                        model, apc_contrast_val, max_rows=4_096, batch_size=256
+                    )
+                    v_rec["apc_contrast_val"] = apc_val_res
+                    print(
+                        f"[v6] step={step} held-out APC contrast val: "
+                        f"n={apc_val_res.get('n_pairs', 0)} "
+                        f"rho={apc_val_res.get('spearman', float('nan')):.4f} "
+                        f"r={apc_val_res.get('pearson', float('nan')):.4f} "
+                        f"rmse={apc_val_res.get('rmse_log2_fc', float('nan')):.4f} "
+                        f"sign={apc_val_res.get('sign_accuracy_ge_0_5', float('nan')):.3f} "
+                        f"nonzero={apc_val_res.get('frac_nonzero_pred_delta', float('nan')):.3f}",
                         flush=True,
                     )
             v_rec["stage_name"] = stg["stage_name"]

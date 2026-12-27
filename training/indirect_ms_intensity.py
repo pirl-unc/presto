@@ -32,7 +32,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from ..data.modular import Context, Observation
+from ..data.modular import Component, Context, ContextAssertion, Exposure, Observation
 from ..data.modular_quantitative import QuantitativeDomain
 from ..data.ms_intensity_pairs import (
     COMPRESSED_MS_INTENSITY_UNITS,
@@ -291,6 +291,10 @@ def _ms_item_to_observation(item: WithinSampleMSItem, obs_id: str) -> Observatio
         c_terminus=item.c_terminus,
         ms_assay=dict(item.ms_assay),
         delivery="endogenous",
+        cell_type=item.cell_type,
+        interventions={k: ContextAssertion(state=v) for k, v in item.interventions.items()},
+        cytokines={k: Exposure(state=v) for k, v in item.cytokines.items()},
+        components={k: Component(state=v) for k, v in item.components.items()},
     )
     val = (
         float(item.log10_intensity)

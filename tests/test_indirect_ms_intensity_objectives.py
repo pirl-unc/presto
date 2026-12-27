@@ -80,6 +80,8 @@ def _make_synthetic_v2_ms_release(root: Path) -> Path:
                 "ms_acquisition_scheme": ["dda", "dda", "dda", "dda"],
                 "ms_analyzer_family": ["orbitrap", "orbitrap", "orbitrap", "orbitrap"],
                 "ms_alkylation_state": ["unalkylated"] * 4,
+                "perturbation_mode": ["knockout", "none", "none", "none"],
+                "perturbation_target": ["ERAP1", "", "", ""],
             }
         ),
         root / "samples.parquet",

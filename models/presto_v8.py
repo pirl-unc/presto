@@ -3836,13 +3836,22 @@ class ContinuousAssayModulator(nn.Module):
                 d_temp = max(-4.0, min(4.0, (tv - 37.0) / 10.0))
                 break
 
-        # 3. Incubation / assay time: canonical 1.0 h -> 0.0
+        # 3. Incubation / assay time: canonical 1.0 h -> 0.0 (explicit 0.0 -> 1e-3 h = -3.0)
         d_time = 0.0
-        for dk in ("incubation_time", "time", "duration", "duration_hours", "assay_time"):
-            if dk in vals and vals[dk] > 0.0:
+        for dk in (
+            "incubation_time",
+            "incubation_time_min",
+            "time",
+            "duration",
+            "duration_hours",
+            "assay_time",
+        ):
+            if dk in vals and vals[dk] >= 0.0:
                 t_hr = vals[dk]
                 tu = units.get(dk, "")
-                if tu in ("min", "mins", "minute", "minutes"):
+                if tu in ("min", "mins", "minute", "minutes") or (
+                    not tu and dk == "incubation_time_min"
+                ):
                     t_hr = t_hr / 60.0
                 elif tu in ("s", "sec", "secs", "second", "seconds"):
                     t_hr = t_hr / 3600.0

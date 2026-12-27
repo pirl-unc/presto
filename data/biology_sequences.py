@@ -16,10 +16,12 @@ This allows Presto V8's shared ``SequenceEncoder`` to transfer automatically acr
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from functools import lru_cache
 import json
 from pathlib import Path
 import re
+from typing import Any
 
 _CATALOG_PATH = Path(__file__).with_name("biology_sequences.json")
 _AA20_RE = re.compile(r"^[ACDEFGHIKLMNPQRSTVWY]+$")
@@ -42,7 +44,13 @@ _GENE_ALIASES: dict[str, tuple[str, ...]] = {
     "HLA-DO": ("HLA-DOA", "HLA-DOB"),
     "HLA_DOA": ("HLA-DOA",),
     "HLA_DOB": ("HLA-DOB",),
+    "H2_DM": ("HLA-DMA", "HLA-DMB"),
+    "H2-DM": ("HLA-DMA", "HLA-DMB"),
+    "H2_O": ("HLA-DOA", "HLA-DOB"),
+    "H2-O": ("HLA-DOA", "HLA-DOB"),
     "HLA_DR": ("CIITA",),
+    "IRAP": ("LNPEP",),
+    "LNPEP": ("LNPEP",),
     "TAP": ("TAP1", "TAP2"),
     "TNFA": ("TNF",),
     "TNF_A": ("TNF",),
@@ -52,8 +60,34 @@ _GENE_ALIASES: dict[str, tuple[str, ...]] = {
     "GM_CSF": ("CSF2",),
     "LPS": ("TLR4",),
     "PROTEASOME": ("PSMB5", "PSMB6", "PSMB7"),
+    "C20S": ("PSMB5", "PSMB6", "PSMB7"),
+    "I20S": ("PSMB8", "PSMB9", "PSMB10"),
     "IMMUNOPROTEASOME": ("PSMB8", "PSMB9", "PSMB10"),
 }
+
+CANONICAL_CYTOKINE_TOKENS: frozenset[str] = frozenset(
+    {
+        "IFNG",
+        "IFN_G",
+        "IFN-G",
+        "TNF",
+        "TNFA",
+        "TNF_A",
+        "TNF-A",
+        "IFNA",
+        "IFNA1",
+        "IFNB",
+        "IFNB1",
+        "IL2",
+        "IL4",
+        "GMCSF",
+        "GM_CSF",
+        "GM-CSF",
+        "CSF2",
+        "LPS",
+        "TLR4",
+    }
+)
 
 _ENZYME_TO_GENES: dict[str, tuple[str, ...]] = {
     "proteasome_20s": ("PSMB5", "PSMB6", "PSMB7"),
@@ -80,6 +114,8 @@ _ENZYME_TO_GENES: dict[str, tuple[str, ...]] = {
     "lgmn": ("LGMN",),
     "erap1": ("ERAP1",),
     "erap2": ("ERAP2",),
+    "irap": ("LNPEP",),
+    "lnpep": ("LNPEP",),
     "tap": ("TAP1", "TAP2"),
     "trypsin": ("PRSS1",),
     "chymotrypsin": ("CTRB1",),
@@ -103,10 +139,15 @@ _INTERVENTION_TO_TARGETS: dict[str, tuple[str, ...]] = {
     "proteasome_inhibitor": ("PSMB5", "PSMB6", "PSMB7", "PSMB8", "PSMB9", "PSMB10"),
     "erap1_inhibitor": ("ERAP1",),
     "erap2_inhibitor": ("ERAP2",),
+    "dg011a": ("ERAP2",),
     "palbociclib": ("CDK4", "CDK6"),
     "cdk4_6_inhibitor": ("CDK4", "CDK6"),
     "mek_inhibitor": ("MAP2K1", "MAP2K2"),
     "trametinib": ("MAP2K1", "MAP2K2"),
+    "binimetinib": ("MAP2K1", "MAP2K2"),
+    "torin": ("MTOR",),
+    "torin1": ("MTOR",),
+    "mtor_inhibitor": ("MTOR",),
     "tlr2_amplivant_vs_tlr3_polyic": ("TLR2", "TLR3"),
     "polyic": ("TLR3",),
     "amplivant": ("TLR2",),
@@ -128,6 +169,8 @@ _NEGATIVE_INTERVENTION_PREFIXES: tuple[str, ...] = (
     "kd:",
     "inhibitor:",
     "inhibition:",
+    "loss_of_function:",
+    "lof:",
     "antagonist:",
     "drug:",
     "depletion:",
@@ -148,12 +191,11 @@ def _segment_sequence(seq: str, max_len: int = 512) -> tuple[str, ...]:
 
 
 @lru_cache(maxsize=512)
-def resolve_gene_sequences(name: str, *, max_len: int = 512) -> tuple[str, ...]:
-    """Resolve a gene symbol (or raw AA sequence) into canonical sequence chunk(s)."""
+def resolve_gene_sequences_offline(name: str, *, max_len: int = 512) -> tuple[str, ...]:
+    """Resolve a gene symbol (or raw AA sequence) strictly from the bundled offline catalog."""
     raw = str(name or "").strip()
     if not raw:
         return ()
-    # Allow passing a raw amino-acid sequence directly (e.g. non-human ortholog!)
     if len(raw) >= 25 and _AA20_RE.match(raw.upper()):
         return _segment_sequence(raw.upper(), max_len=max_len)
 
@@ -169,7 +211,25 @@ def resolve_gene_sequences(name: str, *, max_len: int = 512) -> tuple[str, ...]:
         entry = cat.get(sym) or cat.get(sym.replace("_", "-"))
         if entry is not None:
             out.extend(_segment_sequence(str(entry["seq"]), max_len=max_len))
-            continue
+    return tuple(out)
+
+
+@lru_cache(maxsize=512)
+def resolve_gene_sequences(name: str, *, max_len: int = 512) -> tuple[str, ...]:
+    """Resolve a gene symbol (or raw AA sequence) into canonical sequence chunk(s)."""
+    offline = resolve_gene_sequences_offline(name, max_len=max_len)
+    if offline:
+        return offline
+    raw = str(name or "").strip()
+    if not raw:
+        return ()
+    up = raw.upper()
+    norm = up.replace("-", "_")
+    targets = _GENE_ALIASES.get(up) or _GENE_ALIASES.get(norm)
+    if targets is None:
+        targets = (up.replace("_", "-") if up.startswith("HLA_") else up,)
+    out: list[str] = []
+    for sym in targets:
         # Optional live pyensembl lookup for any unseen HGNC gene symbol
         try:
             import importlib
@@ -256,3 +316,135 @@ def resolve_intervention_sequences(name: str, *, max_len: int = 512) -> tuple[st
 def resolve_cytokine_sequences(name: str, *, max_len: int = 512) -> tuple[str, ...]:
     """Resolve a cytokine/stimulus name to its canonical ligand/receptor protein sequence(s)."""
     return resolve_gene_sequences(name, max_len=max_len)
+
+
+@lru_cache(maxsize=256)
+def parse_intervention_name_and_sign_offline(
+    name: str, *, max_len: int = 512
+) -> tuple[tuple[str, ...], float]:
+    """Strictly offline variant of ``parse_intervention_name_and_sign`` (zero pyensembl)."""
+    raw = str(name or "").strip()
+    if not raw:
+        return (), -1.0
+    low = raw.lower()
+    sign = -1.0
+    body = raw
+    for pref in _POSITIVE_INTERVENTION_PREFIXES:
+        if low.startswith(pref):
+            sign = 1.0
+            body = raw[len(pref) :].strip()
+            break
+    else:
+        for pref in _NEGATIVE_INTERVENTION_PREFIXES:
+            if low.startswith(pref):
+                sign = -1.0
+                body = raw[len(pref) :].strip()
+                break
+    key = body.lower().replace("-", "_").replace(" ", "_")
+    if key in ("tlr2_amplivant_vs_tlr3_polyic", "polyic", "amplivant"):
+        sign = 1.0
+    genes = _INTERVENTION_TO_TARGETS.get(key)
+    if genes is None:
+        return resolve_gene_sequences_offline(body, max_len=max_len), sign
+    out: list[str] = []
+    for g in genes:
+        out.extend(resolve_gene_sequences_offline(g, max_len=max_len))
+    return tuple(out), sign
+
+
+def is_canonical_cytokine_token(name: str) -> bool:
+    """Return True if ``name`` is a recognized cytokine/immune-stimulus token."""
+    u = str(name or "").strip().upper()
+    if not u:
+        return False
+    return u in CANONICAL_CYTOKINE_TOKENS or u.replace("-", "_") in CANONICAL_CYTOKINE_TOKENS
+
+
+def offline_context_signature(
+    *,
+    interventions: Mapping[str, Any] | None = None,
+    cytokines: Mapping[str, Any] | None = None,
+    components: Mapping[str, Any] | None = None,
+    enzyme: str | None = None,
+    preparation: Mapping[str, float] | None = None,
+) -> tuple[object, ...]:
+    """Canonical signature of all offline-resolvable biological state visible to PrestoV8.
+
+    Comparing ``offline_context_signature(arm_a) != offline_context_signature(arm_b)``
+    guarantees that a paired contrast produces a strictly non-zero model input delta
+    without ever triggering slow live ``pyensembl`` lookups during corpus loading.
+    """
+    comp_sig: list[tuple[str, float, float]] = []
+    for name, comp in (components or {}).items():
+        if isinstance(comp, dict):
+            st = str(comp.get("state") or "").strip().lower()
+            act = comp.get("activity")
+        else:
+            st = str(getattr(comp, "state", "") or "").strip().lower()
+            act = getattr(comp, "activity", None)
+        mag = 0.0
+        if st == "lost":
+            mag = -1.0
+        elif st == "reduced":
+            mag = -0.5
+        elif st in ("elevated", "overexpressed", "increased", "high"):
+            mag = 1.0
+        act_v = 0.0
+        if st != "intact" and isinstance(act, (int, float)):
+            act_v = round(float(act), 4)
+        if mag == 0.0 and act_v == 0.0:
+            continue
+        seqs = resolve_gene_sequences_offline(name)
+        if seqs:
+            comp_sig.append((seqs[0][:16], mag, act_v))
+
+    cyto_sig: list[str] = []
+    for name, exp in (cytokines or {}).items():
+        st = (
+            str(exp.get("state") or "").strip().lower()
+            if isinstance(exp, dict)
+            else str(getattr(exp, "state", "") or "").strip().lower()
+        )
+        if st != "present":
+            continue
+        seqs = resolve_gene_sequences_offline(name)
+        if seqs:
+            cyto_sig.append(seqs[0][:16])
+
+    int_sig: list[tuple[str, float]] = []
+    for name, ass in (interventions or {}).items():
+        st = (
+            str(ass.get("state") or "").strip().lower()
+            if isinstance(ass, dict)
+            else str(getattr(ass, "state", "") or "").strip().lower()
+        )
+        if st != "present":
+            continue
+        seqs, sgn = parse_intervention_name_and_sign_offline(name)
+        if seqs:
+            int_sig.append((seqs[0][:16], float(sgn)))
+
+    enz_sig = ""
+    if enzyme and str(enzyme).strip().lower() not in ("", "none"):
+        ek = str(enzyme).strip().lower().replace("-", "_").replace(" ", "_")
+        genes = _ENZYME_TO_GENES.get(ek)
+        e_seqs = (
+            tuple(s for g in genes for s in resolve_gene_sequences_offline(g))
+            if genes is not None
+            else resolve_gene_sequences_offline(enzyme)
+        )
+        if e_seqs:
+            enz_sig = "|".join(s[:12] for s in e_seqs[:3])
+
+    prep_sig: list[tuple[str, float]] = []
+    for k, v in sorted((preparation or {}).items()):
+        if isinstance(v, (int, float)):
+            prep_sig.append((str(k).strip().lower(), round(float(v), 4)))
+
+    return (
+        tuple(sorted(comp_sig)),
+        tuple(sorted(cyto_sig)),
+        tuple(sorted(int_sig)),
+        enz_sig,
+        tuple(prep_sig),
+    )

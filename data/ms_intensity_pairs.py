@@ -164,6 +164,10 @@ class WithinSampleMSItem:
     n_terminus: bool | None = None
     c_terminus: bool | None = None
     is_bulk: bool = False
+    interventions: dict[str, str] = field(default_factory=dict)
+    cytokines: dict[str, str] = field(default_factory=dict)
+    components: dict[str, str] = field(default_factory=dict)
+    cell_type: str | None = None
 
 
 @dataclass(frozen=True)
@@ -293,6 +297,8 @@ class _CompactMSTableIndex:
     paradigm_by_sample: dict[int, str]
     mhc_by_id: Mapping[int, MHCInput]
     is_bulk: bool
+    bio_ctx_by_sample: dict[int, dict[str, Any]] = field(default_factory=dict)
+    bio_sig_by_sample: dict[int, tuple[Any, ...]] = field(default_factory=dict)
 
     def __len__(self) -> int:
         return len(self.peptides)
@@ -305,6 +311,7 @@ class _CompactMSTableIndex:
         rg_v = float(self.rank_gauss[i])
         pid_v = int(self.protein_ids[i])
         ms_a = self.ms_assay_by_sample.get(sid, {})
+        bio = self.bio_ctx_by_sample.get(sid) or {}
         mhc_objs = (
             tuple(self.mhc_by_id[m] for m in self.mhc_id_lists[i] if m in self.mhc_by_id)
             if not self.is_bulk
@@ -331,7 +338,93 @@ class _CompactMSTableIndex:
             n_terminus=self.n_terminus[i],
             c_terminus=self.c_terminus[i],
             is_bulk=self.is_bulk,
+            interventions=dict(bio.get("interventions") or {}),
+            cytokines=dict(bio.get("cytokines") or {}),
+            components=dict(bio.get("components") or {}),
+            cell_type=bio.get("cell_type"),
         )
+
+
+def _extract_bio_context_by_sample(
+    samples_table: Any,
+) -> tuple[dict[int, dict[str, Any]], dict[int, tuple[Any, ...]]]:
+    """Extract per-sample biological perturbation/cytokine/component state + offline signatures."""
+    from .biology_sequences import is_canonical_cytokine_token, offline_context_signature
+    from .quantitative_processing_ingestion import _map_perturbation_to_context
+
+    bio_by_s: dict[int, dict[str, Any]] = {}
+    sig_by_s: dict[int, tuple[Any, ...]] = {}
+    if samples_table is None or int(samples_table.num_rows) == 0:
+        return bio_by_s, sig_by_s
+    names = set(samples_table.schema.names)
+    bio_cols = [
+        c
+        for c in (
+            "sample_id",
+            "sample_key",
+            "perturbation_mode",
+            "perturbation_target",
+            "active_machinery",
+            "absent_machinery",
+            "cytokines",
+            "cell_line_name",
+        )
+        if c in names
+    ]
+    if "sample_id" not in bio_cols:
+        return bio_by_s, sig_by_s
+
+    sub = samples_table.select(bio_cols)
+    for row in sub.to_pylist():
+        sid = int(row["sample_id"])
+        intervs: dict[str, str] = {}
+        cytos: dict[str, str] = {}
+        comps: dict[str, str] = {}
+        pmode = str(row.get("perturbation_mode") or "").strip().lower()
+        ptarget = str(row.get("perturbation_target") or "").strip()
+        skey = str(row.get("sample_key") or "").strip()
+
+        if pmode == "inhibitor" and "torin" in f"{skey.lower()} {ptarget.lower()}":
+            ptarget = "MTOR"
+        if pmode and pmode not in ("none", "allotype_variant") and ptarget:
+            mapped = _map_perturbation_to_context(ptarget, pmode, skey)
+            if mapped is not None:
+                i_m, cy_m, co_m, _, _, _ = mapped
+                for k, v in i_m.items():
+                    intervs[k] = str(v.state)
+                for k, v in cy_m.items():
+                    cytos[k] = str(v.state)
+                for k, v in co_m.items():
+                    comps[k] = str(v.state)
+
+        raw_cy = str(row.get("cytokines") or "").strip()
+        if raw_cy:
+            for tok in raw_cy.split(";"):
+                tu = tok.strip().upper()
+                if tu and is_canonical_cytokine_token(tu):
+                    cytos[tu] = "present"
+
+        raw_abs = str(row.get("absent_machinery") or "").strip()
+        if raw_abs and pmode in ("knockout", "knockdown", "loss_of_function"):
+            for tok in raw_abs.split(";"):
+                t_s = tok.strip()
+                if t_s:
+                    comps.setdefault(t_s, "lost")
+
+        cell_s = str(row.get("cell_line_name") or "").strip() or None
+        sig = offline_context_signature(
+            interventions={k: {"state": v} for k, v in intervs.items()},
+            cytokines={k: {"state": v} for k, v in cytos.items()},
+            components={k: {"state": v} for k, v in comps.items()},
+        )
+        bio_by_s[sid] = {
+            "interventions": intervs,
+            "cytokines": cytos,
+            "components": comps,
+            "cell_type": cell_s,
+        }
+        sig_by_s[sid] = sig
+    return bio_by_s, sig_by_s
 
 
 def _extract_ms_assay_by_sample(
@@ -363,6 +456,8 @@ def _build_compact_ms_index(
     mhc_by_id: Mapping[int, MHCInput],
     ms_assay_by_sample: dict[int, dict[str, str]],
     paradigm_by_sample: dict[int, str],
+    bio_ctx_by_sample: dict[int, dict[str, Any]] | None = None,
+    bio_sig_by_sample: dict[int, tuple[Any, ...]] | None = None,
     is_bulk: bool,
     min_peptide_len: int = 5,
     excluded_mhc_ids: set[int] | frozenset[int] = frozenset(),
@@ -375,6 +470,8 @@ def _build_compact_ms_index(
     import pyarrow.compute as _pc_mod
 
     pc: Any = _pc_mod
+    bio_ctx_map = dict(bio_ctx_by_sample) if bio_ctx_by_sample is not None else {}
+    bio_sig_map = dict(bio_sig_by_sample) if bio_sig_by_sample is not None else {}
     empty = _CompactMSTableIndex(
         peptides=[],
         sample_ids=np.empty(0, dtype=np.int64),
@@ -397,6 +494,8 @@ def _build_compact_ms_index(
         paradigm_by_sample=paradigm_by_sample,
         mhc_by_id=mhc_by_id,
         is_bulk=is_bulk,
+        bio_ctx_by_sample=bio_ctx_map,
+        bio_sig_by_sample=bio_sig_map,
     )
     if table is None or int(table.num_rows) == 0:
         return empty
@@ -596,6 +695,8 @@ def _build_compact_ms_index(
         paradigm_by_sample=paradigm_by_sample,
         mhc_by_id=mhc_by_id,
         is_bulk=is_bulk,
+        bio_ctx_by_sample=bio_ctx_map,
+        bio_sig_by_sample=bio_sig_map,
     )
 
 
@@ -609,6 +710,7 @@ class IndirectMSIntensitySampler:
         bulk_index: _CompactMSTableIndex,
         arm_pairs: Sequence[tuple[int, int, str]] = (),
         lod_basis_weights: Mapping[str, float] | None = None,
+        require_distinct_arm_context: bool = True,
     ) -> None:
         self.mhc_index = mhc_index
         self.bulk_index = bulk_index
@@ -676,6 +778,7 @@ class IndirectMSIntensitySampler:
 
         # 2x2 double-difference arm pairs: pairs (sid_a, sid_b) sharing >=2 detected peptides
         self._dd_arm_shared: list[tuple[int, int, str, list[tuple[int, int]]]] = []
+        self._dd_skipped_identical_ctx: int = 0
         seen_arm_pairs: set[tuple[int, int]] = set()
         # Explicit arm pairs (e.g. from contrasts.parquet) + same-study multi-arm pairs
         cand_arm_pairs: list[tuple[int, int, str]] = list(arm_pairs)
@@ -714,6 +817,17 @@ class IndirectMSIntensitySampler:
                 and self.mhc_index.intensity_units[map_b[p]] not in RANK_ONLY_MS_INTENSITY_UNITS
             ]
             if len(shared_idx_pairs) >= 2:
+                if require_distinct_arm_context:
+                    ia0, ib0 = shared_idx_pairs[0]
+                    m_a = self.mhc_index.mhc_id_lists[ia0]
+                    m_b = self.mhc_index.mhc_id_lists[ib0]
+                    ms_a = self.mhc_index.ms_assay_by_sample.get(sid_a, {})
+                    ms_b = self.mhc_index.ms_assay_by_sample.get(sid_b, {})
+                    bio_a = self.mhc_index.bio_sig_by_sample.get(sid_a, ())
+                    bio_b = self.mhc_index.bio_sig_by_sample.get(sid_b, ())
+                    if m_a == m_b and ms_a == ms_b and bio_a == bio_b:
+                        self._dd_skipped_identical_ctx += 1
+                        continue
                 seen_arm_pairs.add(key)
                 self._dd_arm_shared.append((sid_a, sid_b, st, shared_idx_pairs))
 
@@ -757,6 +871,7 @@ class IndirectMSIntensitySampler:
             "within_sample_pair_samples": len(self._mhc_within_samples),
             "within_sample_offset_samples": len(self._mhc_group_samples),
             "double_difference_arm_pairs": len(self._dd_arm_shared),
+            "dd_arm_pairs_skipped_identical_context": int(self._dd_skipped_identical_ctx),
             "asymmetric_lod_groups": len(self._lod_groups),
         }
 
@@ -798,6 +913,7 @@ class IndirectMSIntensitySampler:
             samples_filt, stream_name="class1_elution_ms"
         )
         ms_by_s, par_by_s = _extract_ms_assay_by_sample(samples_filt)
+        bio_ctx_by_s, bio_sig_by_s = _extract_bio_context_by_sample(samples_filt)
         pmap_idx = _PrimaryMappingIndex(peptide_mappings_table)
 
         def _prep_fact(raw_tbl: Any | None, *, include_mhc: bool) -> Any | None:
@@ -825,6 +941,8 @@ class IndirectMSIntensitySampler:
             mhc_by_id=mhc_by_id,
             ms_assay_by_sample=ms_by_s,
             paradigm_by_sample=par_by_s,
+            bio_ctx_by_sample=bio_ctx_by_s,
+            bio_sig_by_sample=bio_sig_by_s,
             is_bulk=False,
             min_peptide_len=pol.min_peptide_len,
             excluded_mhc_ids=excl_mhc_ids,
@@ -837,6 +955,8 @@ class IndirectMSIntensitySampler:
             mhc_by_id=mhc_by_id,
             ms_assay_by_sample=ms_by_s,
             paradigm_by_sample=par_by_s,
+            bio_ctx_by_sample=bio_ctx_by_s,
+            bio_sig_by_sample=bio_sig_by_s,
             is_bulk=True,
             min_peptide_len=pol.min_peptide_len,
             protected=protected,

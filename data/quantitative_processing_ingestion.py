@@ -1136,10 +1136,14 @@ _GENE_CANON_MAP: dict[str, str] = {
     "TAPBP": "TAPBP",
     "ERAP1": "ERAP1",
     "ERAP2": "ERAP2",
+    "LNPEP": "LNPEP",
+    "IRAP": "LNPEP",
+    "MTOR": "MTOR",
     "B2M": "B2M",
     "HLA-E": "HLA-E",
     "HLA-DM": "HLA-DM",
     "HLA-DO": "HLA-DO",
+    "H2-DM": "HLA-DM",
     "H2-O": "HLA-DO",
     "PROTEASOME": "proteasome",
 }
@@ -1179,29 +1183,37 @@ def _map_perturbation_to_context(
     ctrl_c: dict[str, str] = {}
     ctrl_comp: dict[str, str] | None = None
 
-    if mode in ("knockout", "knockdown", "inhibitor"):
+    if mode in ("knockout", "knockdown", "inhibitor", "loss_of_function"):
         prefix = (
             "knockout"
             if mode == "knockout"
             else "knockdown"
             if mode == "knockdown"
+            else "loss_of_function"
+            if mode == "loss_of_function"
             else "inhibitor"
         )
         for t in targets:
             g = _GENE_CANON_MAP.get(t.upper(), t)
-            interventions[f"{prefix}:{g}"] = ContextAssertion("present")
+            key = f"{prefix}:{g}"
+            interventions[key] = ContextAssertion("present")
+            ctrl_i[key] = "absent"
         return interventions, cytokines, components, ctrl_i, ctrl_c, ctrl_comp
 
-    if mode in ("overexpression", "transfection", "transduction"):
+    if mode in ("overexpression", "transfection", "transduction", "absent_vs_present"):
         ctrl_comp = {}
         for t in targets:
             g = _GENE_CANON_MAP.get(t.upper(), t)
-            interventions[f"transfection:{g}"] = ContextAssertion("present")
+            key = f"transfection:{g}"
+            interventions[key] = ContextAssertion("present")
+            ctrl_i[key] = "absent"
             components[g] = Component("intact")
             ctrl_comp[g] = "lost"
         return interventions, cytokines, components, ctrl_i, ctrl_c, ctrl_comp
 
     if mode == "cytokine":
+        from .biology_sequences import is_canonical_cytokine_token
+
         # Map immunoproteasome cytokine induction (PSMB8;PSMB9;PSMB10) cleanly to IFNG/TNF
         upper_t = {t.upper() for t in targets}
         if upper_t & {"PSMB8", "PSMB9", "PSMB10"}:
@@ -1215,13 +1227,24 @@ def _map_perturbation_to_context(
         else:
             for t in targets:
                 cyto = t.upper()
+                if not is_canonical_cytokine_token(cyto):
+                    continue
                 cytokines[cyto] = Exposure("present")
                 ctrl_c[cyto] = "absent"
+        if not cytokines:
+            return None
         return interventions, cytokines, components, ctrl_i, ctrl_c, ctrl_comp
 
     if mode in ("drug", "other"):
         tag = "_".join(targets[:2]).lower().replace(" ", "_")
-        interventions[f"drug:{tag}"] = ContextAssertion("present")
+        if tag == "tlr2_amplivant_vs_tlr3_polyic":
+            interventions["agonist:TLR2"] = ContextAssertion("present")
+            ctrl_i["agonist:TLR2"] = "absent"
+            ctrl_i["agonist:TLR3"] = "present"
+            return interventions, cytokines, components, ctrl_i, ctrl_c, ctrl_comp
+        key = f"drug:{tag}"
+        interventions[key] = ContextAssertion("present")
+        ctrl_i[key] = "absent"
         return interventions, cytokines, components, ctrl_i, ctrl_c, ctrl_comp
 
     return None
