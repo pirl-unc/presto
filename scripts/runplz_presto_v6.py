@@ -2770,6 +2770,14 @@ def run_presto_v6(
     exclude_predicted_restriction: bool = True,
     max_reference_year: int = 0,
     include_unknown_reference_year: bool = False,
+    indirect_ms_offset_tobit_weight: float = 0.0,
+    indirect_ms_bulk_same_protein_weight: float = 0.0,
+    indirect_ms_mhc_same_protein_weight: float = 0.0,
+    indirect_ms_rank_weight: float = 0.0,
+    indirect_ms_huber_weight: float = 0.0,
+    indirect_ms_rank_gauss_weight: float = 0.0,
+    indirect_ms_double_diff_weight: float = 0.0,
+    indirect_ms_asymmetric_lod_weight: float = 0.0,
 ) -> dict[str, Any]:
     import gc
 
@@ -4238,6 +4246,48 @@ def run_presto_v6(
             flush=True,
         )
 
+    from presto.training.indirect_ms_intensity import IndirectMSIntensityConfig
+
+    indirect_ms_cfg = IndirectMSIntensityConfig(
+        offset_tobit_weight=float(indirect_ms_offset_tobit_weight),
+        bulk_same_protein_weight=float(indirect_ms_bulk_same_protein_weight),
+        mhc_same_protein_weight=float(indirect_ms_mhc_same_protein_weight),
+        within_sample_rank_weight=float(indirect_ms_rank_weight),
+        within_sample_huber_weight=float(indirect_ms_huber_weight),
+        rank_gauss_weight=float(indirect_ms_rank_gauss_weight),
+        double_diff_weight=float(indirect_ms_double_diff_weight),
+        asymmetric_lod_weight=float(indirect_ms_asymmetric_lod_weight),
+    )
+    indirect_ms_sampler: Any | None = None
+    if indirect_ms_cfg.any_enabled and hl_staged_dir is not None:
+        from presto.data.hitlist_v2_loader import (
+            HitlistV2LoadPolicy,
+            is_hitlist_v2_release_dir,
+        )
+        from presto.data.ms_intensity_pairs import IndirectMSIntensitySampler
+
+        if is_hitlist_v2_release_dir(hl_staged_dir):
+            _ims_pol = HitlistV2LoadPolicy(
+                splits=("train",),
+                allow_test_split=False,
+                max_reference_year=(
+                    int(max_reference_year) if int(max_reference_year) > 0 else None
+                ),
+                include_unknown_reference_year=bool(include_unknown_reference_year),
+                exclude_mhc_species=("gallus", "canis"),
+                exclude_predicted_restriction=bool(exclude_predicted_restriction),
+            )
+            indirect_ms_sampler = IndirectMSIntensitySampler.from_hitlist_v2_release(
+                hl_staged_dir,
+                policy=_ims_pol,
+                protected=hl_protected,
+            )
+            print(
+                f"[v6] Indirect MS intensity sampler (#243) active: "
+                f"{indirect_ms_sampler.summary()}",
+                flush=True,
+            )
+
     e2_lens = elut_ii.column_numpy("peptide_len")
     e2_nals = elut_ii.column_numpy("n_alleles")
     elut_ii_short = elut_ii.filter_view(e2_lens <= 14)
@@ -5668,6 +5718,11 @@ def run_presto_v6(
             if (teacher_pool is not None and len(teacher_pool) > 0 and stg["enable_q0"])
             else []
         )
+        indirect_ms_batch = (
+            indirect_ms_sampler.sample_bundle(rng)
+            if (indirect_ms_sampler is not None and stg["enable_elution"])
+            else None
+        )
         return {
             "stg": stg,
             "batch": batch,
@@ -5683,6 +5738,7 @@ def run_presto_v6(
             "nested_batch": nested_batch,
             "qad_batch": qad_batch,
             "teacher_batch": teacher_batch,
+            "indirect_ms_batch": indirect_ms_batch,
             "rng_state": rng.getstate(),
         }
 
@@ -5702,6 +5758,7 @@ def run_presto_v6(
         nested_batch = payload["nested_batch"]
         qad_batch = payload["qad_batch"]
         teacher_batch = payload["teacher_batch"]
+        indirect_ms_batch = payload.get("indirect_ms_batch")
         step_rng_state = payload["rng_state"]
 
         if stg["stage_id"] != last_stage_id and progressive_curriculum:
@@ -5841,6 +5898,10 @@ def run_presto_v6(
                         mhc_pretrain_weight=float(stg["mhc_pretrain_weight"]),
                         dia_dda_pairs=dia_dda_batch,
                         dia_dda_weight=float(stg["dia_dda_weight"]),
+                        indirect_ms_batch=indirect_ms_batch,
+                        indirect_ms_config=(
+                            indirect_ms_cfg if indirect_ms_cfg.any_enabled else None
+                        ),
                         stage_anchor=stage_anchor if stg["stage_id"] >= 3 else None,
                         stage_anchor_weight=(
                             float(stage_anchor_weight) if stg["stage_id"] >= 3 else 0.0
@@ -6494,6 +6555,14 @@ def main(
     exclude_predicted_restriction: bool = True,
     max_reference_year: int = 0,
     include_unknown_reference_year: bool = False,
+    indirect_ms_offset_tobit_weight: float = 0.0,
+    indirect_ms_bulk_same_protein_weight: float = 0.0,
+    indirect_ms_mhc_same_protein_weight: float = 0.0,
+    indirect_ms_rank_weight: float = 0.0,
+    indirect_ms_huber_weight: float = 0.0,
+    indirect_ms_rank_gauss_weight: float = 0.0,
+    indirect_ms_double_diff_weight: float = 0.0,
+    indirect_ms_asymmetric_lod_weight: float = 0.0,
 ) -> None:
     res = run_presto_v6.remote(
         run_name=run_name,
@@ -6658,5 +6727,13 @@ def main(
         exclude_predicted_restriction=exclude_predicted_restriction,
         max_reference_year=max_reference_year,
         include_unknown_reference_year=include_unknown_reference_year,
+        indirect_ms_offset_tobit_weight=indirect_ms_offset_tobit_weight,
+        indirect_ms_bulk_same_protein_weight=indirect_ms_bulk_same_protein_weight,
+        indirect_ms_mhc_same_protein_weight=indirect_ms_mhc_same_protein_weight,
+        indirect_ms_rank_weight=indirect_ms_rank_weight,
+        indirect_ms_huber_weight=indirect_ms_huber_weight,
+        indirect_ms_rank_gauss_weight=indirect_ms_rank_gauss_weight,
+        indirect_ms_double_diff_weight=indirect_ms_double_diff_weight,
+        indirect_ms_asymmetric_lod_weight=indirect_ms_asymmetric_lod_weight,
     )
     print(json.dumps(res, indent=2))

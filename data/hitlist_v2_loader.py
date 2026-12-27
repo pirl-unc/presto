@@ -758,49 +758,16 @@ def _deduplicate_ms_presence_table(table: Any) -> tuple[Any, int]:
 def _compute_within_sample_rank_gauss_column(sample_ids: Any, intensities: Any) -> Any:
     """Vectorized within-sample Rank-Gauss transform ``Phi^-1(rank / (N_s + 1))`` (#243 Obj 3)."""
     import pyarrow as pa
-    from scipy.special import ndtri
+
+    from .ms_intensity_pairs import compute_within_sample_rank_gauss
 
     sids = np.asarray(sample_ids.to_numpy(zero_copy_only=False), dtype=np.int64)
     vals = np.asarray(
         intensities.cast(pa.float64()).to_numpy(zero_copy_only=False), dtype=np.float64
     )
-    n = len(vals)
-    out = np.full(n, np.nan, dtype=np.float32)
-    valid = np.isfinite(vals) & (vals > 0.0)
-    if not bool(valid.any()):
-        return pa.array(out, type=pa.float32())
-
-    v_idx = np.flatnonzero(valid)
-    v_sids = sids[v_idx]
-    v_vals = vals[v_idx]
-    # Lexicographical sort by (sample_id, intensity) in C
-    order = np.lexsort((v_vals, v_sids))
-    s_sorted = v_sids[order]
-    val_sorted = v_vals[order]
-    orig_sorted = v_idx[order]
-
-    # Segment boundaries per unique sample_id
-    boundaries = np.flatnonzero(np.concatenate(([True], s_sorted[1:] != s_sorted[:-1], [True])))
-    for b0, b1 in zip(boundaries[:-1], boundaries[1:], strict=True):
-        cnt = int(b1 - b0)
-        if cnt < 5:
-            continue
-        seg_vals = val_sorted[b0:b1]
-        # Average tie ranks in O(cnt)
-        ranks = np.arange(1, cnt + 1, dtype=np.float64)
-        ties = np.flatnonzero(seg_vals[1:] == seg_vals[:-1])
-        if len(ties) > 0:
-            i = 0
-            while i < cnt:
-                j = i + 1
-                while j < cnt and seg_vals[j] == seg_vals[i]:
-                    j += 1
-                if j > i + 1:
-                    ranks[i:j] = 0.5 * (i + 1 + j)
-                i = j
-        u = ranks / float(cnt + 1)
-        out[orig_sorted[b0:b1]] = ndtri(u).astype(np.float32)
-    return pa.array(out, type=pa.float32())
+    return pa.array(
+        compute_within_sample_rank_gauss(sids, vals, min_group_size=5), type=pa.float32()
+    )
 
 
 def _normalize_v2_obs_id(table: Any, prefix: str) -> Any:
