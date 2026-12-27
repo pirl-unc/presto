@@ -195,6 +195,8 @@ _HITLIST_BINDING_ENDPOINT_MAP: dict[str, str] = {
     "ec50": "ec50",
     "kd_via_ic50": "kd_via_ic50",
     "kd_via_ec50": "kd_via_ec50",
+    "kd_ic50": "kd_via_ic50",
+    "kd_ec50": "kd_via_ec50",
     "kd_approx_ic50": "kd_via_ic50",
     "kd_approx_ec50": "kd_via_ec50",
     "mixed_molar_affinity": "ic50",
@@ -202,9 +204,12 @@ _HITLIST_BINDING_ENDPOINT_MAP: dict[str, str] = {
     "qualitative_binding": "qualitative_binding",
     "qualitative": "qualitative_binding",
     "half_life": "half_life",
+    "t_half": "half_life",
     "koff": "koff",
+    "k_off": "koff",
     "off_rate": "koff",
     "kon": "kon",
+    "k_on": "kon",
     "on_rate": "kon",
     "tm": "tm",
     "thermal_stability": "tm",
@@ -827,7 +832,22 @@ class _ColumnarArrowRowStore:
             ctx["enzyme"] = enz_val
         deliv_raw = row.get("delivery") or row.get("delivery_mode")
         if deliv_raw:
-            deliv_s = str(deliv_raw).strip()
+            deliv_raw_s = str(deliv_raw).strip().lower()
+            _deliv_map = {
+                "endogenous": "endogenous",
+                "endogenous_processed": "endogenous",
+                "protein": "protein",
+                "whole_protein": "protein",
+                "whole_protein_or_organism": "protein",
+                "peptide": "peptide",
+                "exogenous_peptide": "peptide",
+                "exogenous": "peptide",
+                "preformed_pmhc": "preformed_pmhc",
+                "multimer": "preformed_pmhc",
+                "tetramer": "preformed_pmhc",
+                "unknown": "unknown",
+            }
+            deliv_s = _deliv_map.get(deliv_raw_s, str(deliv_raw).strip())
             if deliv_s in DELIVERY:
                 ctx["delivery"] = deliv_s
         corec_raw = row.get("coreceptor")
@@ -963,6 +983,8 @@ class _ColumnarArrowRowStore:
         for pk in (
             "study_id",
             "dataset_id",
+            "sample_id",
+            "protein_id",
             "pmid",
             "reference_year",
             "benchmark_partition",
@@ -980,14 +1002,26 @@ class _ColumnarArrowRowStore:
             "peptide_modifications",
             "has_ptm",
             "mhc_resolution_status",
+            "is_monoallelic",
+            "mhc_allele_set_completeness",
+            "allele_pairing_status",
+            "mhc_capture_locus",
+            "fdr_tier",
+            "ms_id_evidence",
             "value_status",
             "is_below_lod",
             "lod_value",
+            "lod_basis",
+            "intensity_unit",
+            "ms1_rank_gauss",
             "precursor_charge",
             "unseen_study_val",
             "cell_line_name",
             "perturbation_target",
             "perturbation_mode",
+            "processing_stage",
+            "substrate_protein_id",
+            "receptor_family",
             "receptor_gene",
             "tcell_assay_family",
             "antigen_origin",

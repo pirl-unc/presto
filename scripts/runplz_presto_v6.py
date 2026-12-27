@@ -2767,6 +2767,9 @@ def run_presto_v6(
     hitlist_export_dir: str = "",
     supplement_corpus_dir: str = "",
     protected_embargo_file: str = "",
+    exclude_predicted_restriction: bool = True,
+    max_reference_year: int = 0,
+    include_unknown_reference_year: bool = False,
 ) -> dict[str, Any]:
     import gc
 
@@ -3249,21 +3252,27 @@ def run_presto_v6(
             hl_staged_dir.mkdir(parents=True, exist_ok=True)
             mf_p = _fetch(f"{hl_export_spec}/manifest.json", f"{hl_export_spec}/manifest.json")
             mf_data = json.loads(mf_p.read_text(encoding="utf-8"))
-            hl_rel_files: list[str] = ["mhc_catalog.parquet"]
+            hl_rel_files: list[str] = []
+            files_meta = mf_data.get("files")
             tables_meta = mf_data.get("tables") or {}
-            if "proteomes" in tables_meta:
-                hl_rel_files.append(
-                    str(tables_meta["proteomes"].get("path") or "proteomes.parquet")
-                )
-            if "contrasts" in tables_meta:
-                hl_rel_files.append(
-                    str(tables_meta["contrasts"].get("path") or "contrasts.parquet")
-                )
-            obs_files_meta = (tables_meta.get("observations") or {}).get("files") or {}
-            if obs_files_meta:
-                hl_rel_files.extend(sorted(str(k) for k in obs_files_meta))
+            if isinstance(files_meta, dict) and files_meta and not tables_meta:
+                # Hitlist v2 open_release manifest lists all 11 star-schema Parquet files (#242)
+                hl_rel_files = sorted(str(k) for k in files_meta if str(k).endswith(".parquet"))
             else:
-                hl_rel_files.append("observations.parquet")
+                hl_rel_files = ["mhc_catalog.parquet"]
+                if "proteomes" in tables_meta:
+                    hl_rel_files.append(
+                        str(tables_meta["proteomes"].get("path") or "proteomes.parquet")
+                    )
+                if "contrasts" in tables_meta:
+                    hl_rel_files.append(
+                        str(tables_meta["contrasts"].get("path") or "contrasts.parquet")
+                    )
+                obs_files_meta = (tables_meta.get("observations") or {}).get("files") or {}
+                if obs_files_meta:
+                    hl_rel_files.extend(sorted(str(k) for k in obs_files_meta))
+                else:
+                    hl_rel_files.append("observations.parquet")
             with ThreadPoolExecutor(max_workers=4) as pool:
                 list(
                     pool.map(
@@ -3594,6 +3603,9 @@ def run_presto_v6(
             split_policy="presto_canonical_embargo",
             exclude_mhc_species=("Gallus", "Canis"),
             skip_modalities=hl_skip_mods,
+            exclude_predicted_restriction=bool(exclude_predicted_restriction),
+            max_reference_year=(int(max_reference_year) if int(max_reference_year) > 0 else None),
+            include_unknown_reference_year=bool(include_unknown_reference_year),
         )
         hl_val = load_hitlist_unified_export(
             hl_staged_dir,
@@ -3604,6 +3616,9 @@ def run_presto_v6(
             split_policy="presto_canonical_embargo",
             skip_modalities=hl_skip_mods,
             load_contrasts=False,
+            exclude_predicted_restriction=bool(exclude_predicted_restriction),
+            max_reference_year=(int(max_reference_year) if int(max_reference_year) > 0 else None),
+            include_unknown_reference_year=bool(include_unknown_reference_year),
         )
         for s_k, s_pool in hl_train.streams.items():
             pool_stats[s_k] = dict(s_pool.stats)
@@ -6476,6 +6491,9 @@ def main(
     hitlist_export_dir: str = "",
     supplement_corpus_dir: str = "",
     protected_embargo_file: str = "",
+    exclude_predicted_restriction: bool = True,
+    max_reference_year: int = 0,
+    include_unknown_reference_year: bool = False,
 ) -> None:
     res = run_presto_v6.remote(
         run_name=run_name,
@@ -6637,5 +6655,8 @@ def main(
         hitlist_export_dir=hitlist_export_dir,
         supplement_corpus_dir=supplement_corpus_dir,
         protected_embargo_file=protected_embargo_file,
+        exclude_predicted_restriction=exclude_predicted_restriction,
+        max_reference_year=max_reference_year,
+        include_unknown_reference_year=include_unknown_reference_year,
     )
     print(json.dumps(res, indent=2))

@@ -237,14 +237,24 @@ def write_corpus_manifest(
 
 
 def is_hitlist_unified_export_dir(path: str | Path) -> bool:
-    """Detect Hitlist's canonical 4-table unified export layout.
+    """Detect Hitlist's canonical 4-table unified export OR Hitlist v2 ``open_release`` layout.
 
-    Supports both Hitlist ``2.210.0+`` per-modality directory layout
-    (``observations/<modality>.parquet``) and single-file/hive ``observations.parquet``.
+    Supports:
+      - Hitlist v2 ``open_release`` star-schema (``mhc.parquet`` + ``samples.parquet`` +
+        ``mhc_ms_peptides.parquet``, ``pirl-unc/presto#242``),
+      - Hitlist ``2.210.0+`` per-modality directory layout (``observations/<modality>.parquet``),
+      - Single-file / hive ``observations.parquet`` layout.
     """
     d = Path(path)
     if not d.is_dir():
         return False
+    # Hitlist v2 open_release star-schema (hitlist >= 2.214.0, #242)
+    if (
+        (d / "mhc.parquet").is_file()
+        and (d / "samples.parquet").is_file()
+        and (d / "mhc_ms_peptides.parquet").is_file()
+    ):
+        return True
     has_manifest = (d / "manifest.json").is_file()
     has_mhc = (d / "mhc_catalog.parquet").is_file()
     obs_dir = d / "observations"
@@ -1891,8 +1901,16 @@ def load_hitlist_unified_export(
     skip_modalities: Iterable[str] = (),
     load_contrasts: bool = True,
     verify_manifest_checksums: bool = True,
+    exclude_predicted_restriction: bool = True,
+    max_reference_year: int | None = None,
+    include_unknown_reference_year: bool = False,
+    compute_rank_gauss_scores: bool = False,
 ) -> HitlistUnifiedExport:
-    """Read Hitlist's canonical 4-table lossless export (``hitlist#1723``-``#1725``).
+    """Read Hitlist's canonical 4-table lossless export OR Hitlist v2 ``open_release`` (#242).
+
+    Auto-delegates to ``load_hitlist_v2_release`` when ``export_dir`` is a Hitlist v2
+    star-schema release directory (``mhc.parquet`` + ``samples.parquet`` +
+    ``mhc_ms_peptides.parquet``), preserving a single unified contract for all callers.
 
     Vectorized C++ PyArrow path (ZERO ``row_json``, ZERO ``json.dumps``/``json.loads``):
       - Validates split labels & enforces ``test_accessed=False`` across BOTH observations
@@ -1913,6 +1931,38 @@ def load_hitlist_unified_export(
     pc: Any = _pc_mod
     d = Path(export_dir)
     canonical_split = _normalize_split_request(split, allow_test_split=allow_test_split)
+
+    from .hitlist_v2_loader import (
+        HitlistV2LoadPolicy,
+        is_hitlist_v2_release_dir,
+        load_hitlist_v2_release,
+    )
+
+    if is_hitlist_v2_release_dir(d):
+        raw_excl = tuple(str(s).strip().lower() for s in exclude_mhc_species if str(s).strip())
+        eff_excl = (
+            raw_excl if raw_excl else (("gallus", "canis") if canonical_split == "train" else ())
+        )
+        v2_pol = HitlistV2LoadPolicy(
+            splits=(canonical_split,),
+            allow_test_split=bool(allow_test_split),
+            max_reference_year=max_reference_year,
+            include_unknown_reference_year=bool(include_unknown_reference_year),
+            exclude_mhc_species=eff_excl,
+            exclude_predicted_restriction=bool(exclude_predicted_restriction),
+            min_peptide_len=int(min_peptide_len),
+            load_contrasts=bool(load_contrasts),
+            load_bulk_ms=(
+                "bulk_proteomics" not in {str(m).strip().lower() for m in skip_modalities}
+            ),
+            compute_rank_gauss_scores=bool(compute_rank_gauss_scores),
+        )
+        return load_hitlist_v2_release(
+            d,
+            policy=v2_pol,
+            protected=protected,
+            stream_postprocess=stream_postprocess,
+        )
     if split_policy not in ("hitlist_native", "presto_canonical_embargo"):
         raise ValueError(
             f"Unsupported split_policy={split_policy!r}; expected 'hitlist_native' or "
