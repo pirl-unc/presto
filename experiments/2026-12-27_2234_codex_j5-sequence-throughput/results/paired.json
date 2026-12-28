@@ -1,0 +1,266 @@
+{
+  "torch": "2.16.0",
+  "parity": [
+    {
+      "registers": false,
+      "scores_max_abs": 3.5762786865234375e-07,
+      "gradients_max_abs": 9.5367431640625e-07,
+      "gradient_tensors": 340
+    },
+    {
+      "registers": true,
+      "scores_max_abs": 4.76837158203125e-07,
+      "gradients_max_abs": 9.5367431640625e-07,
+      "gradient_tensors": 340
+    }
+  ],
+  "cells": [
+    {
+      "registers": false,
+      "pair": 0,
+      "reference": {
+        "process_ms": 807.663,
+        "wall_ms": 1222.8
+      },
+      "presto": {
+        "process_ms": 785.765,
+        "wall_ms": 891.084
+      }
+    },
+    {
+      "registers": false,
+      "pair": 1,
+      "presto": {
+        "process_ms": 699.273,
+        "wall_ms": 693.468
+      },
+      "reference": {
+        "process_ms": 737.772,
+        "wall_ms": 1521.605
+      }
+    },
+    {
+      "registers": false,
+      "pair": 2,
+      "reference": {
+        "process_ms": 749.575,
+        "wall_ms": 1234.503
+      },
+      "presto": {
+        "process_ms": 692.572,
+        "wall_ms": 686.351
+      }
+    },
+    {
+      "registers": false,
+      "pair": 3,
+      "presto": {
+        "process_ms": 719.008,
+        "wall_ms": 749.119
+      },
+      "reference": {
+        "process_ms": 732.774,
+        "wall_ms": 1008.024
+      }
+    },
+    {
+      "registers": false,
+      "pair": 4,
+      "reference": {
+        "process_ms": 709.029,
+        "wall_ms": 803.388
+      },
+      "presto": {
+        "process_ms": 720.412,
+        "wall_ms": 928.462
+      }
+    },
+    {
+      "registers": false,
+      "pair": 5,
+      "presto": {
+        "process_ms": 722.679,
+        "wall_ms": 774.724
+      },
+      "reference": {
+        "process_ms": 700.0,
+        "wall_ms": 939.772
+      }
+    },
+    {
+      "registers": false,
+      "pair": 6,
+      "reference": {
+        "process_ms": 701.385,
+        "wall_ms": 759.853
+      },
+      "presto": {
+        "process_ms": 557.449,
+        "wall_ms": 578.943
+      }
+    },
+    {
+      "registers": false,
+      "pair": 7,
+      "presto": {
+        "process_ms": 561.478,
+        "wall_ms": 531.295
+      },
+      "reference": {
+        "process_ms": 656.58,
+        "wall_ms": 1028.298
+      }
+    },
+    {
+      "registers": true,
+      "pair": 0,
+      "reference": {
+        "process_ms": 712.914,
+        "wall_ms": 883.504
+      },
+      "presto": {
+        "process_ms": 770.777,
+        "wall_ms": 893.334
+      }
+    },
+    {
+      "registers": true,
+      "pair": 1,
+      "presto": {
+        "process_ms": 745.364,
+        "wall_ms": 961.689
+      },
+      "reference": {
+        "process_ms": 821.529,
+        "wall_ms": 1982.04
+      }
+    },
+    {
+      "registers": true,
+      "pair": 2,
+      "reference": {
+        "process_ms": 966.723,
+        "wall_ms": 1756.314
+      },
+      "presto": {
+        "process_ms": 896.579,
+        "wall_ms": 1434.4
+      }
+    },
+    {
+      "registers": true,
+      "pair": 3,
+      "presto": {
+        "process_ms": 652.32,
+        "wall_ms": 983.762
+      },
+      "reference": {
+        "process_ms": 774.694,
+        "wall_ms": 974.329
+      }
+    },
+    {
+      "registers": true,
+      "pair": 4,
+      "reference": {
+        "process_ms": 742.154,
+        "wall_ms": 1105.977
+      },
+      "presto": {
+        "process_ms": 890.586,
+        "wall_ms": 1061.408
+      }
+    },
+    {
+      "registers": true,
+      "pair": 5,
+      "presto": {
+        "process_ms": 875.226,
+        "wall_ms": 1349.447
+      },
+      "reference": {
+        "process_ms": 652.214,
+        "wall_ms": 852.698
+      }
+    },
+    {
+      "registers": true,
+      "pair": 6,
+      "reference": {
+        "process_ms": 615.518,
+        "wall_ms": 707.576
+      },
+      "presto": {
+        "process_ms": 873.194,
+        "wall_ms": 1778.855
+      }
+    },
+    {
+      "registers": true,
+      "pair": 7,
+      "presto": {
+        "process_ms": 909.151,
+        "wall_ms": 1821.206
+      },
+      "reference": {
+        "process_ms": 830.423,
+        "wall_ms": 1427.557
+      }
+    }
+  ],
+  "cpu": "arm64",
+  "threads": 1,
+  "elapsed_s": 49.343,
+  "config": {
+    "agent": "Codex / GPT-6",
+    "date": "2026-12-27",
+    "launch": "./experiments/2026-12-27_2234_codex_j5-sequence-throughput/reproduce/launch.sh",
+    "models": {
+      "reference": "a98b730f56489e51024198e97469ea6e2e9f299b",
+      "presto": "14d02bf3080a03e550dd2caef5b169f8e51cd0cb"
+    },
+    "model_tree_dirty": false,
+    "source": "git archive of committed Python only, no working tree files",
+    "dataset": "deterministic random tokens, equal alternate 9 and 15, every fourth pair biallelic, 1 positive in 7",
+    "seed": 42,
+    "validation": false,
+    "test_accessed": false,
+    "pretraining": false,
+    "training": false,
+    "checkpoint_writes": false,
+    "optimizer": false,
+    "loss": "Mean BCE with logits on primary_mu for backward timing. MS-only uses mean squared encoding.",
+    "gpu": null,
+    "max_containers": 1,
+    "timeout_seconds": 480,
+    "stop_new_cells_after_seconds": 340,
+    "warmup": 2,
+    "repeats": 8,
+    "elution_rows": [
+      32
+    ],
+    "ms_rows": 4096,
+    "cpu_overrides": {
+      "gpu": null,
+      "elution_rows": [
+        128
+      ],
+      "ms_rows": 512,
+      "threads": 1,
+      "precision": "float32"
+    },
+    "paired_overrides": {
+      "gpu": null,
+      "elution_rows": [
+        32
+      ],
+      "threads": 1,
+      "precision": "float32",
+      "paired": true,
+      "repeats": 8
+    },
+    "threads": 1,
+    "precision": "float32",
+    "paired": true
+  }
+}
