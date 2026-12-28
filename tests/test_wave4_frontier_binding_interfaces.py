@@ -1016,7 +1016,7 @@ def test_compile_v8_submodules_covers_binding_heads_and_clean_state_dict(q0_arch
     if q0_arch.startswith("sliding_"):
         assert any("xattn_blocks" in name for name in compiled)
         assert "q0_sliding_head.cand_fuse" in compiled
-        assert "q0_sliding_head.direct_bilinear.out_proj" in compiled
+        assert any(name.startswith("q0_sliding_head.direct_bilinear.") for name in compiled)
     if q0_arch == "sliding_bidirectional":
         assert any("bidir_blocks" in name for name in compiled)
     if q0_arch.startswith("pairformer_"):

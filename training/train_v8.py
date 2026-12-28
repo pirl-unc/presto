@@ -33,6 +33,7 @@ from __future__ import annotations
 
 from collections import OrderedDict, defaultdict
 from collections.abc import Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 import math
 from typing import Any, Sequence
@@ -42,6 +43,7 @@ from torch.nn import functional as F
 
 from ..data.ectodomain import ReceptorInput, resolve_receptor
 from ..data.modular import Observation
+from ..models.execution_policy import HardwareRuntimePlanner, TrainingExecutionPlan
 from ..models.presto_v6 import resolve_row_immune_species
 from ..models.presto_v8 import (
     PrestoV8,
@@ -848,6 +850,9 @@ def _compute_v8_chunk(
     sb_scores_out: list[torch.Tensor] | None = None,
     sb_pair_chunk_size: int = 0,
     sb_pres_chunk_size: int = 0,
+    sb_cand_budget: int | None = None,
+    sb_skip_ckpt_budget: int | None = None,
+    execution_plan: TrainingExecutionPlan | None = None,
     return_aux_cache: bool = False,
     main_out_ref: list[dict[str, Any]] | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
@@ -1365,6 +1370,9 @@ def _compute_v8_chunk(
                 main_out=b,
                 pair_chunk_size=int(sb_pair_chunk_size),
                 pres_chunk_size=int(sb_pres_chunk_size),
+                cand_budget=sb_cand_budget,
+                skip_ckpt_budget=sb_skip_ckpt_budget,
+                execution_plan=execution_plan,
             )
             if sb_scores_out is not None:
                 sb_scores_out.append(sb_out["pair_max_pres_logit"])
@@ -3965,14 +3973,29 @@ def train_step_v8(
     shared_bank_engine: Any | None = None,
     fuse_aux_passes: bool = True,
     fuse_shared_bank_phase_a: bool | None = None,
+    execution_plan: TrainingExecutionPlan | None = None,
 ) -> dict[str, float]:
     """Execute one exact-parity microbatched V8 gradient step with unified FAMO & bf16/fp16 AMP."""
     model.train()
     optimizer.zero_grad(set_to_none=True)
-    dev_type = next(model.parameters()).device.type
+    model_dev = HardwareRuntimePlanner.model_device(model)
+    dev_type = model_dev.type
+    exec_plan = (
+        execution_plan
+        if execution_plan is not None
+        else HardwareRuntimePlanner.plan_training(
+            model,
+            device=model_dev,
+            uses_shared_bank=(shared_bank_batch is not None),
+        )
+    )
     amp_enabled = bool(use_bf16 or use_fp16) and dev_type == "cuda"
     amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
-    amp_ctx = torch.autocast(device_type=dev_type, dtype=amp_dtype, enabled=amp_enabled)
+    amp_ctx: Any = (
+        torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=True)
+        if amp_enabled
+        else nullcontext()
+    )
     use_scaler = bool(grad_scaler is not None and use_fp16 and not use_bf16 and dev_type == "cuda")
 
     has_grad = False
@@ -4051,18 +4074,10 @@ def train_step_v8(
                 deferred_total_terms.append(w_aff.detach().float().reshape(()))
         return reg_terms
 
-    _dev_vram_gb = 0.0
-    if dev_type == "cuda" and torch.cuda.is_available():
-        try:
-            _dev_vram_gb = float(torch.cuda.get_device_properties(0).total_memory) / (1024.0**3)
-        except Exception:
-            _dev_vram_gb = 0.0
-    if _dev_vram_gb >= 70.0:
-        sb_pair_chunk_sz = 6144 if int(model.config.d_model) >= 384 else 8192
-        sb_pres_chunk_sz = 65536 if int(model.config.d_model) >= 384 else 131072
-    else:
-        sb_pair_chunk_sz = 3072 if int(model.config.d_model) >= 384 else 4096
-        sb_pres_chunk_sz = 8192
+    sb_pair_chunk_sz = int(exec_plan.sb_pair_chunk_size)
+    sb_pres_chunk_sz = int(exec_plan.sb_pres_chunk_size)
+    sb_cand_budget_sz = int(exec_plan.sb_cand_budget)
+    sb_skip_ckpt_sz = int(exec_plan.sb_skip_ckpt_budget)
 
     w_elut_sb = _plan_family_weight(plan, "elution") if shared_bank_batch is not None else 0.0
     can_fuse_sb = shared_bank_batch is not None and len(chunks) == 1 and w_elut_sb > 0.0
@@ -4070,9 +4085,7 @@ def train_step_v8(
         fuse_sb_in_a = (
             can_fuse_sb
             and bool(fuse_aux_passes)
-            and int(model.config.d_model) < 384
-            and len(rows) <= 8192
-            and (_dev_vram_gb >= 70.0 or dev_type == "cpu")
+            and exec_plan.should_fuse_shared_bank_phase_a(len(rows), len(chunks))
         )
     else:
         fuse_sb_in_a = can_fuse_sb and bool(fuse_shared_bank_phase_a)
@@ -4131,6 +4144,9 @@ def train_step_v8(
                 sb_scores_out=sb_scores_phase_a if (is_single_chunk and fuse_sb_in_a) else None,
                 sb_pair_chunk_size=sb_pair_chunk_sz,
                 sb_pres_chunk_size=sb_pres_chunk_sz,
+                sb_cand_budget=sb_cand_budget_sz,
+                sb_skip_ckpt_budget=sb_skip_ckpt_sz,
+                execution_plan=exec_plan,
                 return_aux_cache=need_aux_cache,
                 main_out_ref=main_out_ref,
             )
@@ -4225,6 +4241,9 @@ def train_step_v8(
                     cache_indexed_by_pos_slot=True,
                     pair_chunk_size=sb_pair_chunk_sz,
                     pres_chunk_size=sb_pres_chunk_sz,
+                    cand_budget=sb_cand_budget_sz,
+                    skip_ckpt_budget=sb_skip_ckpt_sz,
+                    execution_plan=exec_plan,
                 )
                 pos_mu_sb: torch.Tensor = pos_out_sb["primary_mu"].float()
                 neg_mu_sb: torch.Tensor = sb_out["neg_obs_logits"].float()
@@ -4980,7 +4999,11 @@ def build_v8_optimizer(
 ) -> torch.optim.Optimizer:
     """Build ``PrestoV8`` optimizer (``adamw`` or hybrid ``muon_adamw``)."""
     opt_kind = str(optimizer_type or "adamw").strip().lower()
-    use_fused = bool(torch.cuda.is_available()) if fused_adamw is None else bool(fused_adamw)
+    use_fused = (
+        HardwareRuntimePlanner.supports_fused_adamw_for_model(model)
+        if fused_adamw is None
+        else bool(fused_adamw)
+    )
     betas = (0.9, float(adam_beta2))
     if opt_kind == "adamw":
         groups = build_v8_param_groups(

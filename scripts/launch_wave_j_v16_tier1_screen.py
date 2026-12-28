@@ -296,18 +296,33 @@ WAVE_J_ARMS: dict[str, tuple[str, list[str], list[str]]] = {
 }
 
 
+def _resolve_arm_run_name(arm: str, *, run_tag: str = "") -> str:
+    base_name = WAVE_J_ARMS[arm][0]
+    tag = str(run_tag or "").strip()
+    if not tag:
+        return base_name
+    for old_tok in ("_2k_", "_2548_"):
+        if old_tok in base_name:
+            return base_name.replace(old_tok, f"_{tag}_", 1)
+    return f"{base_name}_{tag}"
+
+
 def build_wave_j_arm_command(
     arm: str,
     *,
     hitlist_export_dir: str = DEFAULT_V16_VOL_DIR,
     steps_override: int = 0,
+    eval_every_override: int = 0,
+    warmup_override: int = 0,
     batch_size_override: int = 0,
+    run_tag: str = "",
     exp_dir: str | Path | None = DEFAULT_EXP_DIR,
     requested_gpu: str = "H100!",
 ) -> list[str]:
     if arm not in WAVE_J_ARMS:
         raise KeyError(f"Unknown Wave J arm {arm!r}; choose from {list(WAVE_J_ARMS)}")
-    run_name, arm_args, rm_flags = WAVE_J_ARMS[arm]
+    _base_run_name, arm_args, rm_flags = WAVE_J_ARMS[arm]
+    run_name = _resolve_arm_run_name(arm, run_tag=run_tag)
     out_dir = (
         Path(exp_dir) / "results" / run_name
         if exp_dir is not None and str(exp_dir).strip()
@@ -340,6 +355,10 @@ def build_wave_j_arm_command(
         cmd.extend(["--hitlist-export-dir", hitlist_export_dir])
     if int(steps_override) > 0:
         _set_flag(cmd, "--steps", str(int(steps_override)))
+    if int(eval_every_override) > 0:
+        _set_flag(cmd, "--eval-every-steps", str(int(eval_every_override)))
+    if int(warmup_override) > 0:
+        _set_flag(cmd, "--warmup-steps", str(int(warmup_override)))
     if int(batch_size_override) > 0:
         _set_flag(cmd, "--batch-size", str(int(batch_size_override)))
     return cmd
@@ -382,7 +401,14 @@ def main(argv: list[str] | None = None) -> int:
         help="Standalone Hitlist v16 release directory on Modal Volume.",
     )
     ap.add_argument("--steps", type=int, default=0)
+    ap.add_argument("--eval-every-steps", type=int, default=0)
+    ap.add_argument("--warmup-steps", type=int, default=0)
     ap.add_argument("--batch-size", type=int, default=0)
+    ap.add_argument(
+        "--run-tag",
+        default="",
+        help="Optional run-name step/campaign tag replacing _2k_/_2548_ (e.g. '500').",
+    )
     ap.add_argument("--exp-dir", default=DEFAULT_EXP_DIR)
     ap.add_argument("--max-workers", type=int, default=6, help="Parallel submissions after arm 0.")
     ap.add_argument("--launch", action="store_true", help="Actually invoke Modal detached runs.")
@@ -399,7 +425,10 @@ def main(argv: list[str] | None = None) -> int:
             arm,
             hitlist_export_dir=args.hitlist_export_dir,
             steps_override=args.steps,
+            eval_every_override=args.eval_every_steps,
+            warmup_override=args.warmup_steps,
             batch_size_override=args.batch_size,
+            run_tag=args.run_tag,
             exp_dir=args.exp_dir or None,
             requested_gpu=env["PRESTO_MODAL_GPU"],
         )
@@ -461,7 +490,10 @@ def main(argv: list[str] | None = None) -> int:
             "schema_version": 8,
             "steps": int(args.steps) if int(args.steps) > 0 else 2000,
             "batch_size": int(args.batch_size) if int(args.batch_size) > 0 else 2048,
-            "eval_every_steps": 500,
+            "eval_every_steps": (
+                int(args.eval_every_steps) if int(args.eval_every_steps) > 0 else 500
+            ),
+            "run_tag": str(args.run_tag or ""),
             "test_accessed": False,
             "arms": {a: shlex.join(c) for a, c in all_commands.items()},
         }
@@ -494,7 +526,10 @@ def main(argv: list[str] | None = None) -> int:
                     break
             if app_id:
                 break
-        return arm_k, {"run_name": WAVE_J_ARMS[arm_k][0], "app_id": app_id}
+        return arm_k, {
+            "run_name": _resolve_arm_run_name(arm_k, run_tag=args.run_tag),
+            "app_id": app_id,
+        }
 
     launched_records: dict[str, dict[str, str]] = {}
     arm_items = list(commands.items())

@@ -385,9 +385,9 @@ class PFRGrooveRimAttention(nn.Module):
         dev, dt = p_bank.device, p_bank.dtype
 
         # When g_grid is per-allele (n_al <= threshold, e.g. G1), precompute K/V once and use
-        # VRAM-aware H100 chunks (8,192 pairs instead of hardcoded 1,024 -> 8x fewer SDPA calls!);
-        # when per-pair (G2), project K/V per chunk on ONLY unique groove sources in that chunk.
-        policy = resolve_binding_compute_policy(dev)
+        # VRAM- and width-aware chunks; when per-pair (G2), project K/V per chunk on ONLY unique
+        # groove sources in that chunk.
+        policy = resolve_binding_compute_policy(dev, d_model=d)
         if n_al <= self._precompute_grid_threshold:
             p_chunk = max(
                 1024,
@@ -1529,10 +1529,15 @@ class PairformerMonotoneDPBindingHead(nn.Module):
         h_m_u = g_grid + self.groove_coord_proj(g_coords).unsqueeze(0)
         td_u = self.trans_delta_head(g_ctx_u)
 
-        # Device-aware compute policy + fixed multiple-of-8 length buckets {16, 24, 32, 40}:
+        # Device- & width-aware compute policy + fixed multiple-of-8 length buckets {16,24,32,40}:
         # eliminates Dynamo dynamic-shape recompiles AND keeps z_pair + DP tape out of persistent
         # VRAM via full-chunk gradient checkpointing (~18 GB vs 60 GB at bs=2048 on H100!).
-        policy = resolve_binding_compute_policy(dev)
+        policy = resolve_binding_compute_policy(
+            dev,
+            d_model=int(self.d_model),
+            n_layers=len(self.layers),
+            binding_arch="pairformer_monotone_dp",
+        )
         pair_chunk = (
             int(pair_chunk_override)
             if (pair_chunk_override is not None and int(pair_chunk_override) > 0)

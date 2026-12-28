@@ -108,7 +108,9 @@ class ConformerConvModule(nn.Module):
         )
         self.post_norm = nn.LayerNorm(d_model)
         self.pw_out = nn.Linear(d_model, d_model)
-        nn.init.zeros_(self.pw_out.weight)
+        # Small residual init (0.02) preserves step-0 Transformer stability while allowing
+        # immediate step-1 gradient flow into dw_conv and pw_in.
+        nn.init.normal_(self.pw_out.weight, std=0.02)
         nn.init.zeros_(self.pw_out.bias)
         self.dropout = nn.Dropout(dropout)
 

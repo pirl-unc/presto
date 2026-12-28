@@ -1,25 +1,31 @@
-"""Unified execution policy, TensorCore-aligned bucketing, and compile registry for PrestoV8.
+"""Unified hardware-aware runtime planner, shape bucketing, and compile registry for Presto.
 
-Consolidates shape bucketing, GPU-aware chunking/checkpointing, and TorchDynamo compilation
-into three small, single-responsibility abstractions:
+Consolidates hardware capability probing, training & inference execution planning,
+TensorCore-aligned bucketing, GPU-aware chunking/checkpointing, and TorchDynamo compilation
+into one canonical, device-agnostic module:
 
-  1. ``FixedBucketPadder``: Pads sequences and binding chunks to a small fixed set of
+  1. ``HardwareProfile`` & ``ModelWorkloadSpec``: Capture actual system/GPU characteristics
+     (device type, SM architecture, VRAM, CPU cores, native BF16/FP16/TF32, verified
+     CUDA ``grouped_mm`` autograd support, fused AdamW, pinned memory, ``torch.compile``)
+     and model memory geometry (``d_model``, ``n_layers``, binding architecture).
+  2. ``HardwareRuntimePlanner``: Computes ``TrainingExecutionPlan``, ``InferenceExecutionPlan``,
+     and ``BindingComputePolicy`` monotonically from ``(HardwareProfile, ModelWorkloadSpec)``
+     with built-in geometric OOM backoff (``backoff_for_oom``), replacing scattered VRAM
+     magic numbers across training, shared-bank negative scoring, and inference.
+  3. ``FixedBucketPadder``: Pads sequences and binding chunks to a small fixed set of
      multiple-of-8 widths (``PEPTIDE_BUCKETS = (16, 24, 32, 40)``), eliminating mid-run
-     TorchDynamo dynamic-shape recompiles AND unlocking H100 Cutlass/Flash SDPA alignment
-     (e.g., padding the 87-slot IMGT groove axis to 88 with masked dummy slots).
-  2. ``BindingComputePolicy``: Resolves VRAM-aware chunk sizes and gradient-checkpointing
-     boundaries once per device (replacing scattered 24 GB-era hardcoded chunk constants).
-  3. ``V8CompileRegistry``: Declaratively compiles all pure-tensor hot paths (sequence
-     encoders, invariant-signature readout core, Pairformer layers + Monotone Alignment DP,
-     and sliding-register cross-attention/FFN blocks) with PyTorch 2.9/SymPy 1.14 safeguards
-     and strict ``state_dict`` key compatibility.
+     TorchDynamo dynamic-shape recompiles and unlocking TensorCore/Flash SDPA alignment.
+  4. ``V8CompileRegistry``: Declaratively compiles all pure-tensor hot paths while preserving
+     strict ``state_dict`` key compatibility and PyTorch 2.9/SymPy 1.14 safeguards.
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
+import os
 from typing import Any, Literal
 
 import torch
@@ -28,6 +34,22 @@ from torch.nn import functional as F
 
 PEPTIDE_BUCKETS: tuple[int, ...] = (16, 24, 32, 40)
 AUX_SEQ_BUCKETS: tuple[int, ...] = (16, 32, 64, 96, 128, 256, 512)
+
+
+def _align_int(value: float, multiple: int, *, minimum: int, maximum: int) -> int:
+    m = max(1, int(multiple))
+    rounded = int(round(float(value) / float(m))) * m
+    return max(int(minimum), min(int(maximum), rounded))
+
+
+def _piecewise_linear(x: float, knots: Sequence[tuple[float, float]]) -> float:
+    if x <= knots[0][0]:
+        return float(knots[0][1])
+    for (x0, y0), (x1, y1) in zip(knots[:-1], knots[1:], strict=True):
+        if x <= x1:
+            t = (x - x0) / max(1e-9, x1 - x0)
+            return float(y0 + t * (y1 - y0))
+    return float(knots[-1][1])
 
 
 class FixedBucketPadder:
@@ -110,9 +132,184 @@ class FixedBucketPadder:
         )
 
 
+@lru_cache(maxsize=16)
+def probe_cuda_grouped_mm_autograd(device_index: int, dtype: torch.dtype) -> bool:
+    """One-time self-test confirming CUDA ``grouped_mm`` forward+backward parity on this GPU.
+
+    Verifies leading, middle, and trailing empty groups (``offs = [0, 7, 7, 13, 19, 19]``)
+    with non-uniform upstream gradients against an FP32 eager reference so silent hardware or
+    PyTorch kernel bugs fall back cleanly to eager einsum.
+    """
+    gmm = getattr(F, "grouped_mm", None) or getattr(torch, "_grouped_mm", None)
+    if gmm is None or not torch.cuda.is_available():
+        return False
+    if dtype not in (torch.bfloat16, torch.float16):
+        return False
+    try:
+        cap = torch.cuda.get_device_capability(device_index)
+        if cap[0] < 8:
+            return False
+        dev = torch.device("cuda", device_index)
+        tol = 1e-1 if dtype == torch.float16 else 5e-2
+        with torch.enable_grad():
+            a_base = torch.randn((19, 16), device=dev, dtype=dtype) * 0.5
+            b_base = torch.randn((6, 16, 32), device=dev, dtype=dtype) * 0.5
+            w_out = torch.randn((19, 32), device=dev, dtype=dtype) * 0.5
+            a = a_base.detach().clone().requires_grad_(True)
+            b = b_base.detach().clone().requires_grad_(True)
+            # Group 0 empty (leading), 1 active [0:7], 2 empty (middle),
+            # 3 active [7:13], 4 active [13:19], 5 empty (trailing).
+            offs = torch.tensor([0, 7, 7, 13, 19, 19], device=dev, dtype=torch.int32)
+            out = gmm(a, b, offs=offs)
+            (out * w_out).sum().backward()
+
+            a_ref = a_base.detach().float().clone().requires_grad_(True)
+            b_ref = b_base.detach().float().clone().requires_grad_(True)
+            ref = torch.cat(
+                [
+                    a_ref[:7] @ b_ref[1],
+                    a_ref[7:13] @ b_ref[3],
+                    a_ref[13:] @ b_ref[4],
+                ],
+                dim=0,
+            )
+            (ref * w_out.float()).sum().backward()
+
+            if (
+                not torch.isfinite(out).all()
+                or a.grad is None
+                or b.grad is None
+                or a_ref.grad is None
+                or b_ref.grad is None
+                or not torch.isfinite(a.grad).all()
+                or not torch.isfinite(b.grad).all()
+            ):
+                return False
+            if float((out.detach().float() - ref.detach()).abs().max().item()) > tol:
+                return False
+            if float((a.grad.detach().float() - a_ref.grad.detach()).abs().max().item()) > tol:
+                return False
+            if float((b.grad.detach().float() - b_ref.grad.detach()).abs().max().item()) > tol:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+@dataclass(frozen=True)
+class HardwareProfile:
+    """Captured capabilities of a target compute device (CUDA GPU, Apple MPS, or CPU)."""
+
+    device_type: Literal["cuda", "mps", "cpu"]
+    device_index: int | None
+    device_name: str
+    sm_major: int
+    sm_minor: int
+    total_vram_gb: float
+    cpu_count: int
+    supports_bf16: bool
+    supports_fp16: bool
+    supports_tf32: bool
+    supports_grouped_mm: bool
+    supports_fused_adamw: bool
+    supports_pin_memory: bool
+    supports_torch_compile: bool
+    sdpa_align_multiple: int = 8
+
+    @property
+    def torch_device(self) -> torch.device:
+        if self.device_type == "cuda" and self.device_index is not None:
+            return torch.device("cuda", int(self.device_index))
+        return torch.device(self.device_type)
+
+    @property
+    def usable_vram_gb(self) -> float:
+        """Usable VRAM after reserving fixed CUDA driver, allocator, and optimizer headroom."""
+        if self.device_type == "cuda":
+            return max(2.0, float(self.total_vram_gb) - 4.0)
+        if self.device_type == "mps":
+            return max(2.0, float(self.total_vram_gb) * 0.65)
+        return 0.0
+
+    def summary(self) -> str:
+        if self.device_type == "cuda":
+            return (
+                f"{self.device_name} (cuda:{self.device_index}, sm{self.sm_major}{self.sm_minor}, "
+                f"{self.total_vram_gb:.1f}GB, bf16={self.supports_bf16}, "
+                f"gmm={self.supports_grouped_mm}, compile={self.supports_torch_compile}, "
+                f"cpus={self.cpu_count})"
+            )
+        if self.device_type == "mps":
+            return (
+                f"{self.device_name} "
+                f"(mps, ~{self.total_vram_gb:.1f}GB unified, cpus={self.cpu_count})"
+            )
+        return f"{self.device_name} (cpu, cpus={self.cpu_count})"
+
+
+@dataclass(frozen=True)
+class ModelWorkloadSpec:
+    """Architecture and width descriptors governing activation memory and compute chunking."""
+
+    d_model: int = 256
+    n_layers: int = 4
+    d_ff: int = 1024
+    binding_arch: str = "sliding_softpocket_fixed"
+    uses_direct_bilinear: bool = True
+    uses_shared_bank: bool = False
+
+    @property
+    def is_pairformer(self) -> bool:
+        return "pairformer" in str(self.binding_arch)
+
+    @property
+    def is_bidirectional_sliding(self) -> bool:
+        return str(self.binding_arch) == "sliding_bidirectional"
+
+    @property
+    def width_memory_scale(self) -> float:
+        """Super-linear activation footprint scale relative to ``M_5.3M`` (``d=256, L=4``)."""
+        w_scale = (max(64, int(self.d_model)) / 256.0) ** 1.5
+        d_scale = (max(1, int(self.n_layers)) / 4.0) ** 0.35
+        return max(0.5, float(w_scale * d_scale))
+
+    @property
+    def effective_memory_scale(self) -> float:
+        arch_mult = 1.25 if self.is_pairformer else (1.20 if self.is_bidirectional_sliding else 1.0)
+        return float(self.width_memory_scale * arch_mult)
+
+    @classmethod
+    def from_model(
+        cls,
+        model: Any,
+        *,
+        uses_shared_bank: bool = False,
+    ) -> ModelWorkloadSpec:
+        cfg = getattr(model, "config", None)
+        if cfg is None:
+            return cls(uses_shared_bank=bool(uses_shared_bank))
+        d_model = int(getattr(cfg, "d_model", 256) or 256)
+        n_layers = int(getattr(cfg, "n_layers", 4) or 4)
+        d_ff = int(getattr(cfg, "d_ff", d_model * 4) or (d_model * 4))
+        binding_arch = str(
+            getattr(model, "q0_arch", None)
+            or getattr(cfg, "q0_arch", None)
+            or "sliding_softpocket_fixed"
+        )
+        uses_db = bool(getattr(cfg, "direct_pocket_bilinear", True))
+        return cls(
+            d_model=d_model,
+            n_layers=n_layers,
+            d_ff=d_ff,
+            binding_arch=binding_arch,
+            uses_direct_bilinear=uses_db,
+            uses_shared_bank=bool(uses_shared_bank),
+        )
+
+
 @dataclass(frozen=True)
 class BindingComputePolicy:
-    """Device-aware chunking, checkpointing, and SDPA alignment policy for Q0 binding heads."""
+    """Device- and width-aware chunking, checkpointing, and SDPA alignment policy for binding."""
 
     pair_chunk_train: int = 1024
     pair_chunk_eval: int = 2048
@@ -127,13 +324,274 @@ class BindingComputePolicy:
     sliding_ckpt_candidate_threshold: int = 16384
     sdpa_align_multiple: int = 8
 
+    def backoff_for_oom(self, factor: float = 0.5) -> BindingComputePolicy:
+        """Return a strictly tighter policy after an out-of-memory error."""
+        f = max(0.125, min(0.9, float(factor)))
+        return BindingComputePolicy(
+            pair_chunk_train=max(
+                128,
+                _align_int(
+                    self.pair_chunk_train * f, 64, minimum=128, maximum=self.pair_chunk_train
+                ),
+            ),
+            pair_chunk_eval=max(
+                256,
+                _align_int(self.pair_chunk_eval * f, 64, minimum=256, maximum=self.pair_chunk_eval),
+            ),
+            pairformer_checkpoint_scope="full_chunk",
+            pairformer_ckpt_pair_threshold=max(64, int(self.pairformer_ckpt_pair_threshold * f)),
+            sliding_pocket_chunk_train=max(
+                512,
+                _align_int(
+                    self.sliding_pocket_chunk_train * f,
+                    256,
+                    minimum=512,
+                    maximum=self.sliding_pocket_chunk_train,
+                ),
+            ),
+            sliding_pocket_chunk_eval=max(
+                1024,
+                _align_int(
+                    self.sliding_pocket_chunk_eval * f,
+                    256,
+                    minimum=1024,
+                    maximum=self.sliding_pocket_chunk_eval,
+                ),
+            ),
+            sliding_xattn_chunk_train=max(
+                512,
+                _align_int(
+                    self.sliding_xattn_chunk_train * f,
+                    256,
+                    minimum=512,
+                    maximum=self.sliding_xattn_chunk_train,
+                ),
+            ),
+            sliding_xattn_chunk_eval=max(
+                1024,
+                _align_int(
+                    self.sliding_xattn_chunk_eval * f,
+                    256,
+                    minimum=1024,
+                    maximum=self.sliding_xattn_chunk_eval,
+                ),
+            ),
+            sliding_ffn_chunk_train=max(
+                1024,
+                _align_int(
+                    self.sliding_ffn_chunk_train * f,
+                    512,
+                    minimum=1024,
+                    maximum=self.sliding_ffn_chunk_train,
+                ),
+            ),
+            sliding_ffn_chunk_eval=max(
+                2048,
+                _align_int(
+                    self.sliding_ffn_chunk_eval * f,
+                    512,
+                    minimum=2048,
+                    maximum=self.sliding_ffn_chunk_eval,
+                ),
+            ),
+            sliding_ckpt_candidate_threshold=max(
+                2048,
+                _align_int(
+                    self.sliding_ckpt_candidate_threshold * f,
+                    1024,
+                    minimum=2048,
+                    maximum=self.sliding_ckpt_candidate_threshold,
+                ),
+            ),
+            sdpa_align_multiple=self.sdpa_align_multiple,
+        )
 
-@lru_cache(maxsize=16)
-def _resolve_policy_for_vram_tier(vram_gb_bucket: int) -> BindingComputePolicy:
-    """Return a clean compute policy tuned for ``vram_gb_bucket`` GPU memory."""
-    if vram_gb_bucket >= 70:
-        # H100 / H200 / A100-80GB: saturate 132 SMs with larger chunks & full-chunk checkpointing
-        # on Pairformer (keeps z_pair + DP tape out of persistent VRAM -> ~18 GB vs 60 GB!).
+
+@dataclass(frozen=True)
+class TrainingExecutionPlan:
+    """Complete hardware- and workload-aware runtime contract for training steps."""
+
+    hardware: HardwareProfile
+    workload: ModelWorkloadSpec
+    amp_mode: Literal["bf16", "fp16", "fp32"]
+    use_bf16: bool
+    use_fp16: bool
+    use_grad_scaler: bool
+    use_fused_adamw: bool
+    pin_memory: bool
+    prefetch_workers: int
+    allow_torch_compile: bool
+    initial_micro_cap: int
+    aimd_target_low: float
+    aimd_target_high: float
+    sb_pair_chunk_size: int
+    sb_pres_chunk_size: int
+    sb_cand_budget: int
+    sb_skip_ckpt_budget: int
+    fuse_shared_bank_phase_a_max_rows: int
+    binding: BindingComputePolicy
+
+    def should_fuse_shared_bank_phase_a(self, n_rows: int, n_chunks: int) -> bool:
+        """Whether Shared-Bank decoys can safely fuse into Phase A's single backward pass."""
+        return (
+            int(n_chunks) == 1
+            and int(self.fuse_shared_bank_phase_a_max_rows) > 0
+            and int(n_rows) <= int(self.fuse_shared_bank_phase_a_max_rows)
+        )
+
+    def autocast_context(self) -> AbstractContextManager[Any]:
+        """Return a portable autocast context (``nullcontext`` when running FP32 / non-CUDA)."""
+        if self.hardware.device_type == "cuda" and (self.use_bf16 or self.use_fp16):
+            dtype = torch.bfloat16 if self.use_bf16 else torch.float16
+            return torch.autocast(device_type="cuda", dtype=dtype, enabled=True)
+        return nullcontext()
+
+    def backoff_for_oom(self, attempt: int = 1) -> TrainingExecutionPlan:
+        """Return a strictly tighter training plan after ``attempt`` OOM errors."""
+        k = max(0, int(attempt))
+        if k == 0:
+            return self
+        scale = 0.5**k
+        return TrainingExecutionPlan(
+            hardware=self.hardware,
+            workload=self.workload,
+            amp_mode=self.amp_mode,
+            use_bf16=self.use_bf16,
+            use_fp16=self.use_fp16,
+            use_grad_scaler=self.use_grad_scaler,
+            use_fused_adamw=self.use_fused_adamw,
+            pin_memory=self.pin_memory,
+            prefetch_workers=self.prefetch_workers,
+            allow_torch_compile=self.allow_torch_compile,
+            initial_micro_cap=max(
+                64,
+                _align_int(
+                    self.initial_micro_cap * scale, 32, minimum=64, maximum=self.initial_micro_cap
+                ),
+            ),
+            aimd_target_low=max(0.60, self.aimd_target_low - 0.04 * k),
+            aimd_target_high=max(0.75, self.aimd_target_high - 0.04 * k),
+            sb_pair_chunk_size=max(
+                512,
+                _align_int(
+                    self.sb_pair_chunk_size * scale,
+                    256,
+                    minimum=512,
+                    maximum=self.sb_pair_chunk_size,
+                ),
+            ),
+            sb_pres_chunk_size=max(
+                2048,
+                _align_int(
+                    self.sb_pres_chunk_size * scale,
+                    1024,
+                    minimum=2048,
+                    maximum=self.sb_pres_chunk_size,
+                ),
+            ),
+            sb_cand_budget=max(
+                2048,
+                _align_int(
+                    self.sb_cand_budget * scale, 1024, minimum=2048, maximum=self.sb_cand_budget
+                ),
+            ),
+            sb_skip_ckpt_budget=0,
+            fuse_shared_bank_phase_a_max_rows=0,
+            binding=self.binding.backoff_for_oom(scale),
+        )
+
+    def summary(self) -> str:
+        return (
+            f"hw=[{self.hardware.summary()}] "
+            f"model=[d={self.workload.d_model}, L={self.workload.n_layers}, "
+            f"arch={self.workload.binding_arch}, "
+            f"scale={self.workload.effective_memory_scale:.2f}x] "
+            f"train=[amp={self.amp_mode}, fused_adamw={self.use_fused_adamw}, "
+            f"pin={self.pin_memory}, micro_cap={self.initial_micro_cap}, "
+            f"aimd={self.aimd_target_low:.2f}..{self.aimd_target_high:.2f}, "
+            f"sb_pair={self.sb_pair_chunk_size}, sb_cand={self.sb_cand_budget}, "
+            f"sb_skip_ckpt={self.sb_skip_ckpt_budget}, "
+            f"fuse_sb_max={self.fuse_shared_bank_phase_a_max_rows}, "
+            f"bind_pocket={self.binding.sliding_pocket_chunk_train}]"
+        )
+
+
+@dataclass(frozen=True)
+class InferenceExecutionPlan:
+    """Complete hardware- and workload-aware runtime contract for batched inference."""
+
+    hardware: HardwareProfile
+    workload: ModelWorkloadSpec
+    amp_mode: Literal["bf16", "fp16", "fp32"]
+    use_autocast: bool
+    use_collated: bool
+    row_batch_size: int
+    panel_batch_size: int
+    pin_memory: bool
+    allow_torch_compile: bool
+    binding: BindingComputePolicy
+
+    def autocast_context(self, enabled: bool | None = None) -> AbstractContextManager[Any]:
+        """Return portable inference autocast context (respecting explicit ``enabled``)."""
+        want = self.use_autocast if enabled is None else bool(enabled)
+        if want and self.hardware.device_type == "cuda" and self.amp_mode in ("bf16", "fp16"):
+            dtype = torch.bfloat16 if self.amp_mode == "bf16" else torch.float16
+            return torch.autocast(device_type="cuda", dtype=dtype, enabled=True)
+        return nullcontext()
+
+    def backoff_for_oom(self, attempt: int = 1) -> InferenceExecutionPlan:
+        """Return a strictly tighter inference plan after ``attempt`` OOM errors."""
+        k = max(0, int(attempt))
+        if k == 0:
+            return self
+        scale = 0.5**k
+        new_row = max(
+            16,
+            _align_int(self.row_batch_size * scale, 16, minimum=16, maximum=self.row_batch_size),
+        )
+        new_panel = max(
+            8,
+            _align_int(self.panel_batch_size * scale, 8, minimum=8, maximum=self.panel_batch_size),
+        )
+        return InferenceExecutionPlan(
+            hardware=self.hardware,
+            workload=self.workload,
+            amp_mode=self.amp_mode,
+            use_autocast=self.use_autocast,
+            use_collated=self.use_collated,
+            row_batch_size=new_row,
+            panel_batch_size=new_panel,
+            pin_memory=self.pin_memory,
+            allow_torch_compile=self.allow_torch_compile,
+            binding=self.binding.backoff_for_oom(scale),
+        )
+
+    def summary(self) -> str:
+        return (
+            f"hw=[{self.hardware.summary()}] "
+            f"model=[d={self.workload.d_model}, L={self.workload.n_layers}, "
+            f"arch={self.workload.binding_arch}] "
+            f"infer=[amp={self.amp_mode}, autocast={self.use_autocast}, "
+            f"collated={self.use_collated}, row_bs={self.row_batch_size}, "
+            f"panel_bs={self.panel_batch_size}, pin={self.pin_memory}, "
+            f"bind_pocket={self.binding.sliding_pocket_chunk_eval}]"
+        )
+
+
+def _compute_binding_policy(
+    hw: HardwareProfile, workload: ModelWorkloadSpec
+) -> BindingComputePolicy:
+    """Compute a monotonic, width-aware ``BindingComputePolicy`` from hardware + workload."""
+    if hw.device_type == "cuda":
+        vpw = hw.usable_vram_gb / workload.effective_memory_scale
+    elif hw.device_type == "mps":
+        # Conservative unified-memory budget on Apple Silicon
+        vpw = min(14.0, hw.usable_vram_gb / workload.effective_memory_scale)
+    else:
+        vpw = 0.0
+
+    if hw.device_type == "cuda" and vpw >= 60.0:
+        # H100-M, H200-M/L, B200: saturate wide SMs with large chunks & high ckpt threshold
         return BindingComputePolicy(
             pair_chunk_train=2048,
             pair_chunk_eval=4096,
@@ -146,50 +604,411 @@ def _resolve_policy_for_vram_tier(vram_gb_bucket: int) -> BindingComputePolicy:
             sliding_ffn_chunk_train=32768,
             sliding_ffn_chunk_eval=32768,
             sliding_ckpt_candidate_threshold=65536,
-            sdpa_align_multiple=8,
+            sdpa_align_multiple=hw.sdpa_align_multiple,
         )
-    if vram_gb_bucket >= 35:
-        # A100-40GB / L40S
+    if hw.device_type == "cuda" and vpw >= 30.0:
+        # H100-L (d=384), H200-XL (d=512), A100-40GB-M
+        return BindingComputePolicy(
+            pair_chunk_train=1536,
+            pair_chunk_eval=3072,
+            pairformer_checkpoint_scope="full_chunk",
+            pairformer_ckpt_pair_threshold=384,
+            sliding_pocket_chunk_train=8192,
+            sliding_pocket_chunk_eval=12288,
+            sliding_xattn_chunk_train=8192,
+            sliding_xattn_chunk_eval=12288,
+            sliding_ffn_chunk_train=16384,
+            sliding_ffn_chunk_eval=24576,
+            sliding_ckpt_candidate_threshold=32768,
+            sdpa_align_multiple=hw.sdpa_align_multiple,
+        )
+    if hw.device_type == "cuda" and vpw >= 16.0:
+        # L4/A10G/RTX4090-24GB-M, H100-XL (d=512), A100-40GB-L
         return BindingComputePolicy(
             pair_chunk_train=1024,
             pair_chunk_eval=2048,
             pairformer_checkpoint_scope="full_chunk",
             pairformer_ckpt_pair_threshold=256,
+            sliding_pocket_chunk_train=4096,
+            sliding_pocket_chunk_eval=8192,
+            sliding_xattn_chunk_train=4096,
+            sliding_xattn_chunk_eval=8192,
+            sliding_ffn_chunk_train=8192,
+            sliding_ffn_chunk_eval=16384,
+            sliding_ckpt_candidate_threshold=16384,
+            sdpa_align_multiple=hw.sdpa_align_multiple,
+        )
+    if vpw >= 8.0:
+        # T4-16GB-M, L4-24GB-L, A100-40GB-XL, Apple Silicon MPS
+        return BindingComputePolicy(
+            pair_chunk_train=512,
+            pair_chunk_eval=1024,
+            pairformer_checkpoint_scope="full_chunk",
+            pairformer_ckpt_pair_threshold=192,
             sliding_pocket_chunk_train=2048,
             sliding_pocket_chunk_eval=4096,
             sliding_xattn_chunk_train=2048,
             sliding_xattn_chunk_eval=4096,
-            sliding_ffn_chunk_train=8192,
-            sliding_ffn_chunk_eval=16384,
-            sliding_ckpt_candidate_threshold=16384,
-            sdpa_align_multiple=8,
+            sliding_ffn_chunk_train=4096,
+            sliding_ffn_chunk_eval=8192,
+            sliding_ckpt_candidate_threshold=8192,
+            sdpa_align_multiple=hw.sdpa_align_multiple,
         )
-    # 16-24 GB GPUs (L4 / T4 / A10G) and CPU
+    # T4-16GB-L/XL, constrained MPS, and CPU
     return BindingComputePolicy(
-        pair_chunk_train=512,
+        pair_chunk_train=256,
         pair_chunk_eval=1024,
         pairformer_checkpoint_scope="full_chunk",
-        pairformer_ckpt_pair_threshold=256,
+        pairformer_ckpt_pair_threshold=128,
         sliding_pocket_chunk_train=1024,
         sliding_pocket_chunk_eval=2048,
         sliding_xattn_chunk_train=1024,
         sliding_xattn_chunk_eval=2048,
-        sliding_ffn_chunk_train=4096,
-        sliding_ffn_chunk_eval=8192,
+        sliding_ffn_chunk_train=2048,
+        sliding_ffn_chunk_eval=4096,
         sliding_ckpt_candidate_threshold=4096,
+        sdpa_align_multiple=hw.sdpa_align_multiple,
+    )
+
+
+class HardwareRuntimePlanner:
+    """Canonical hardware prober & runtime planner for Presto training and inference."""
+
+    @staticmethod
+    def resolve_device(device: torch.device | str | None = "auto") -> torch.device:
+        """Resolve ``"auto"`` / ``None`` to the best available device (CUDA -> MPS -> CPU)."""
+        if device is None or (isinstance(device, str) and device.strip().lower() == "auto"):
+            if torch.cuda.is_available():
+                return torch.device("cuda", int(torch.cuda.current_device()))
+            mps_mod = getattr(torch.backends, "mps", None)
+            if mps_mod is not None and bool(mps_mod.is_available()):
+                return torch.device("mps")
+            return torch.device("cpu")
+        dev = torch.device(device)
+        if dev.type == "cuda" and dev.index is None and torch.cuda.is_available():
+            return torch.device("cuda", int(torch.cuda.current_device()))
+        return dev
+
+    @staticmethod
+    def model_device(model: Any) -> torch.device:
+        """Return the actual device holding ``model`` parameters/buffers (never assumes cuda:0)."""
+        if isinstance(model, nn.Module):
+            for p in model.parameters():
+                return p.device
+            for b in model.buffers():
+                return b.device
+        return torch.device("cpu")
+
+    @staticmethod
+    def supports_fused_adamw_for_model(model: Any) -> bool:
+        """True iff all trainable parameters are CUDA floating-point tensors."""
+        if not isinstance(model, nn.Module) or not torch.cuda.is_available():
+            return False
+        seen_any = False
+        for p in model.parameters():
+            if not p.requires_grad:
+                continue
+            seen_any = True
+            if p.device.type != "cuda" or not p.is_floating_point():
+                return False
+        return seen_any
+
+    @classmethod
+    def probe_hardware(cls, device: torch.device | str | None = "auto") -> HardwareProfile:
+        """Capture real hardware capabilities for ``device`` (cached per concrete device)."""
+        dev = cls.resolve_device(device)
+        idx = int(dev.index) if (dev.type == "cuda" and dev.index is not None) else -1
+        return _probe_hardware_cached(dev.type, idx)
+
+    @classmethod
+    def plan_binding(
+        cls,
+        *,
+        device: torch.device | str | None = None,
+        hardware: HardwareProfile | None = None,
+        workload: ModelWorkloadSpec | None = None,
+    ) -> BindingComputePolicy:
+        hw = hardware if hardware is not None else cls.probe_hardware(device)
+        wl = workload if workload is not None else ModelWorkloadSpec()
+        return _compute_binding_policy(hw, wl)
+
+    @classmethod
+    def plan_training(
+        cls,
+        model: Any = None,
+        *,
+        device: torch.device | str | None = None,
+        hardware: HardwareProfile | None = None,
+        workload: ModelWorkloadSpec | None = None,
+        allow_fp16: bool = True,
+        uses_shared_bank: bool = False,
+    ) -> TrainingExecutionPlan:
+        """Build a complete, hardware- and width-aware ``TrainingExecutionPlan``."""
+        if hardware is not None:
+            hw = hardware
+        elif device is not None:
+            hw = cls.probe_hardware(device)
+        elif model is not None:
+            hw = cls.probe_hardware(cls.model_device(model))
+        else:
+            hw = cls.probe_hardware("auto")
+        wl = (
+            workload
+            if workload is not None
+            else ModelWorkloadSpec.from_model(model, uses_shared_bank=uses_shared_bank)
+        )
+        binding = _compute_binding_policy(hw, wl)
+
+        if hw.device_type == "cuda" and hw.supports_bf16:
+            amp_mode: Literal["bf16", "fp16", "fp32"] = "bf16"
+        elif hw.device_type == "cuda" and allow_fp16 and hw.supports_fp16:
+            amp_mode = "fp16"
+        else:
+            amp_mode = "fp32"
+
+        use_bf16 = amp_mode == "bf16"
+        use_fp16 = amp_mode == "fp16"
+        use_grad_scaler = use_fp16
+
+        if hw.device_type == "cuda":
+            vpw = hw.usable_vram_gb / wl.effective_memory_scale
+            # Smooth piecewise-linear micro_cap scaling (matches H100 M=10240, H100 L=2560,
+            # A100-40 M=2560, L4-24 M=1024, T4-16 M=512, T4-16 L=256).
+            raw_cap = _piecewise_linear(
+                vpw,
+                (
+                    (3.0, 128.0),
+                    (6.0, 256.0),
+                    (12.0, 512.0),
+                    (20.0, 1024.0),
+                    (36.0, 2560.0),
+                    (60.0, 8192.0),
+                    (76.0, 10240.0),
+                    (130.0, 12288.0),
+                ),
+            )
+            init_cap = _align_int(raw_cap, 32, minimum=64, maximum=16384)
+            if vpw >= 60.0:
+                fuse_max = 8192 if vpw >= 110.0 else 4096
+                sb_pair, sb_pres, sb_cand, sb_skip = 8192, 131072, 49152, 32768
+            elif vpw >= 30.0:
+                sb_pair, sb_pres, sb_cand, sb_skip, fuse_max = 6144, 65536, 24576, 0, 0
+            elif vpw >= 16.0:
+                sb_pair, sb_pres, sb_cand, sb_skip, fuse_max = 4096, 16384, 16384, 0, 0
+            elif vpw >= 8.0:
+                sb_pair, sb_pres, sb_cand, sb_skip, fuse_max = 2048, 8192, 8192, 0, 0
+            else:
+                sb_pair, sb_pres, sb_cand, sb_skip, fuse_max = 1024, 4096, 4096, 0, 0
+            aimd_high = (
+                0.92 if hw.total_vram_gb >= 70.0 else (0.88 if hw.total_vram_gb >= 24.0 else 0.85)
+            )
+            aimd_low = 0.78 if hw.total_vram_gb >= 35.0 else 0.72
+        elif hw.device_type == "mps":
+            init_cap = _align_int(512.0 / wl.effective_memory_scale, 32, minimum=64, maximum=512)
+            sb_pair, sb_pres, sb_cand, sb_skip, fuse_max = 2048, 8192, 8192, 0, 0
+            aimd_low, aimd_high = 0.70, 0.82
+        else:
+            init_cap = _align_int(256.0 / wl.effective_memory_scale, 32, minimum=64, maximum=512)
+            sb_pair, sb_pres, sb_cand, sb_skip = 4096, 8192, 16384, 0
+            fuse_max = 8192 if wl.d_model < 384 else 0
+            aimd_low, aimd_high = 0.75, 0.85
+
+        prefetch_workers = 2 if hw.cpu_count >= 8 else 1
+        return TrainingExecutionPlan(
+            hardware=hw,
+            workload=wl,
+            amp_mode=amp_mode,
+            use_bf16=use_bf16,
+            use_fp16=use_fp16,
+            use_grad_scaler=use_grad_scaler,
+            use_fused_adamw=bool(hw.supports_fused_adamw),
+            pin_memory=bool(hw.supports_pin_memory),
+            prefetch_workers=prefetch_workers,
+            allow_torch_compile=bool(hw.supports_torch_compile),
+            initial_micro_cap=init_cap,
+            aimd_target_low=aimd_low,
+            aimd_target_high=aimd_high,
+            sb_pair_chunk_size=sb_pair,
+            sb_pres_chunk_size=sb_pres,
+            sb_cand_budget=sb_cand,
+            sb_skip_ckpt_budget=sb_skip,
+            fuse_shared_bank_phase_a_max_rows=fuse_max,
+            binding=binding,
+        )
+
+    @classmethod
+    def plan_inference(
+        cls,
+        model: Any = None,
+        *,
+        device: torch.device | str | None = None,
+        hardware: HardwareProfile | None = None,
+        workload: ModelWorkloadSpec | None = None,
+        allow_fp16: bool = True,
+    ) -> InferenceExecutionPlan:
+        """Build a complete, hardware- and width-aware ``InferenceExecutionPlan``."""
+        if hardware is not None:
+            hw = hardware
+        elif device is not None:
+            hw = cls.probe_hardware(device)
+        elif model is not None:
+            hw = cls.probe_hardware(cls.model_device(model))
+        else:
+            hw = cls.probe_hardware("auto")
+        wl = workload if workload is not None else ModelWorkloadSpec.from_model(model)
+        binding = _compute_binding_policy(hw, wl)
+
+        if hw.device_type == "cuda" and hw.supports_bf16:
+            amp_mode: Literal["bf16", "fp16", "fp32"] = "bf16"
+        elif hw.device_type == "cuda" and allow_fp16 and hw.supports_fp16:
+            amp_mode = "fp16"
+        else:
+            amp_mode = "fp32"
+
+        if hw.device_type == "cuda":
+            vpw = hw.usable_vram_gb / wl.effective_memory_scale
+            raw_bs = _piecewise_linear(
+                vpw,
+                (
+                    (4.0, 256.0),
+                    (10.0, 512.0),
+                    (18.0, 1024.0),
+                    (32.0, 2048.0),
+                    (64.0, 4096.0),
+                    (120.0, 6144.0),
+                ),
+            )
+            row_bs = _align_int(raw_bs, 64, minimum=128, maximum=8192)
+        elif hw.device_type == "mps":
+            row_bs = _align_int(512.0 / wl.effective_memory_scale, 64, minimum=128, maximum=512)
+        else:
+            row_bs = _align_int(256.0 / wl.effective_memory_scale, 64, minimum=64, maximum=256)
+
+        panel_bs = _align_int(row_bs * 0.5, 32, minimum=64, maximum=max(64, row_bs))
+        return InferenceExecutionPlan(
+            hardware=hw,
+            workload=wl,
+            amp_mode=amp_mode,
+            use_autocast=(hw.device_type == "cuda" and amp_mode in ("bf16", "fp16")),
+            use_collated=True,
+            row_batch_size=row_bs,
+            panel_batch_size=panel_bs,
+            pin_memory=bool(hw.supports_pin_memory),
+            allow_torch_compile=bool(hw.supports_torch_compile),
+            binding=binding,
+        )
+
+
+@lru_cache(maxsize=16)
+def _probe_hardware_cached(device_type: str, device_index: int) -> HardwareProfile:
+    cpu_cnt = max(1, int(os.cpu_count() or 1))
+    if device_type == "cuda" and torch.cuda.is_available():
+        idx = device_index if device_index >= 0 else int(torch.cuda.current_device())
+        props = torch.cuda.get_device_properties(idx)
+        sm_major, sm_minor = torch.cuda.get_device_capability(idx)
+        total_gb = float(props.total_memory) / (1024.0**3)
+        can_bf16 = bool(sm_major >= 8 and torch.cuda.is_bf16_supported(including_emulation=False))
+        can_fp16 = bool(sm_major >= 7)
+        can_tf32 = bool(sm_major >= 8)
+        gmm_dt = torch.bfloat16 if can_bf16 else torch.float16
+        can_gmm = bool(sm_major >= 8 and probe_cuda_grouped_mm_autograd(idx, gmm_dt))
+        can_compile = bool(sm_major >= 7 and callable(getattr(torch, "compile", None)))
+        return HardwareProfile(
+            device_type="cuda",
+            device_index=idx,
+            device_name=str(props.name),
+            sm_major=int(sm_major),
+            sm_minor=int(sm_minor),
+            total_vram_gb=total_gb,
+            cpu_count=cpu_cnt,
+            supports_bf16=can_bf16,
+            supports_fp16=can_fp16,
+            supports_tf32=can_tf32,
+            supports_grouped_mm=can_gmm,
+            supports_fused_adamw=True,
+            supports_pin_memory=True,
+            supports_torch_compile=can_compile,
+            sdpa_align_multiple=8,
+        )
+    if device_type == "mps":
+        mps_gb = 16.0
+        mps_ns = getattr(torch, "mps", None)
+        rec_fn = getattr(mps_ns, "recommended_max_memory", None) if mps_ns is not None else None
+        if callable(rec_fn):
+            try:
+                val = float(rec_fn())
+                if val > 0.0:
+                    mps_gb = val / (1024.0**3)
+            except Exception:
+                pass
+        return HardwareProfile(
+            device_type="mps",
+            device_index=None,
+            device_name="Apple Silicon MPS",
+            sm_major=0,
+            sm_minor=0,
+            total_vram_gb=mps_gb,
+            cpu_count=cpu_cnt,
+            supports_bf16=False,
+            supports_fp16=False,
+            supports_tf32=False,
+            supports_grouped_mm=False,
+            supports_fused_adamw=False,
+            supports_pin_memory=False,
+            supports_torch_compile=False,
+            sdpa_align_multiple=8,
+        )
+    return HardwareProfile(
+        device_type="cpu",
+        device_index=None,
+        device_name="CPU",
+        sm_major=0,
+        sm_minor=0,
+        total_vram_gb=0.0,
+        cpu_count=cpu_cnt,
+        supports_bf16=False,
+        supports_fp16=False,
+        supports_tf32=False,
+        supports_grouped_mm=False,
+        supports_fused_adamw=False,
+        supports_pin_memory=False,
+        supports_torch_compile=False,
         sdpa_align_multiple=8,
     )
 
 
-def resolve_binding_compute_policy(device: torch.device | str) -> BindingComputePolicy:
-    """Resolve the ``BindingComputePolicy`` for ``device`` with zero per-step overhead."""
+@lru_cache(maxsize=64)
+def _resolve_binding_policy_cached(
+    device_type: str,
+    device_index: int,
+    d_model: int,
+    n_layers: int,
+    binding_arch: str,
+) -> BindingComputePolicy:
+    hw = _probe_hardware_cached(device_type, device_index)
+    wl = ModelWorkloadSpec(d_model=d_model, n_layers=n_layers, binding_arch=binding_arch)
+    return _compute_binding_policy(hw, wl)
+
+
+def resolve_binding_compute_policy(
+    device: torch.device | str,
+    *,
+    d_model: int = 256,
+    n_layers: int = 4,
+    binding_arch: str = "sliding_softpocket_fixed",
+) -> BindingComputePolicy:
+    """Resolve the ``BindingComputePolicy`` for ``device`` & model scale with zero per-step cost."""
     dev = torch.device(device)
-    if dev.type != "cuda" or not torch.cuda.is_available():
-        return _resolve_policy_for_vram_tier(0)
-    idx = dev.index if dev.index is not None else torch.cuda.current_device()
-    total_gb = int(torch.cuda.get_device_properties(idx).total_memory // (1024**3))
-    tier = 75 if total_gb >= 70 else (40 if total_gb >= 35 else 20)
-    return _resolve_policy_for_vram_tier(tier)
+    if dev.type == "cuda" and torch.cuda.is_available():
+        idx = int(dev.index) if dev.index is not None else int(torch.cuda.current_device())
+        return _resolve_binding_policy_cached(
+            "cuda", idx, int(d_model), int(n_layers), str(binding_arch)
+        )
+    if dev.type == "mps":
+        return _resolve_binding_policy_cached(
+            "mps", -1, int(d_model), int(n_layers), str(binding_arch)
+        )
+    return _resolve_binding_policy_cached("cpu", -1, int(d_model), int(n_layers), str(binding_arch))
 
 
 def configure_dynamo_for_v8(*, min_cache_size_limit: int = 32) -> None:
@@ -242,11 +1061,16 @@ class V8CompileRegistry:
         *,
         mode: str = "default",
         dynamic: bool = True,
+        respect_hardware_policy: bool = False,
     ) -> list[str]:
         """Selectively compile pure-tensor hot paths while preserving checkpoint key parity."""
         compile_fn = getattr(torch, "compile", None)
         if not callable(compile_fn):
             return []
+        if respect_hardware_policy:
+            hw = HardwareRuntimePlanner.probe_hardware(HardwareRuntimePlanner.model_device(model))
+            if not hw.supports_torch_compile:
+                return []
         configure_dynamo_for_v8()
         compiled: list[str] = []
 
@@ -335,7 +1159,13 @@ __all__ = [
     "PEPTIDE_BUCKETS",
     "BindingComputePolicy",
     "FixedBucketPadder",
+    "HardwareProfile",
+    "HardwareRuntimePlanner",
+    "InferenceExecutionPlan",
+    "ModelWorkloadSpec",
+    "TrainingExecutionPlan",
     "V8CompileRegistry",
     "configure_dynamo_for_v8",
+    "probe_cuda_grouped_mm_autograd",
     "resolve_binding_compute_policy",
 ]

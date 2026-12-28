@@ -59,7 +59,10 @@ from .erap_kinetics import MechanisticERAPModule
 from .lab_digestion import LabDigestionHead, is_mapp_proteasome_observation
 from .execution_policy import (
     FixedBucketPadder,
+    HardwareRuntimePlanner,
+    TrainingExecutionPlan,
     V8CompileRegistry,
+    probe_cuda_grouped_mm_autograd,
     resolve_binding_compute_policy,
 )
 from .register_layout import RegisterLayout, spans_for_length
@@ -650,37 +653,17 @@ def _init_mhc_core_groove_contact_logits(
     return gain * torch.cat([s1, s2], dim=-1)
 
 
-@lru_cache(maxsize=8)
-def _probe_cuda_grouped_mm_autograd(device_index: int, dtype: torch.dtype) -> bool:
-    """One-time self-test confirming CUDA ``grouped_mm`` forward+backward works on this GPU."""
-    gmm = getattr(F, "grouped_mm", None) or getattr(torch, "_grouped_mm", None)
-    if gmm is None or not torch.cuda.is_available():
-        return False
-    if dtype not in (torch.bfloat16, torch.float16):
-        return False
-    try:
-        cap = torch.cuda.get_device_capability(device_index)
-        if cap[0] < 8:
-            return False
-        dev = torch.device("cuda", device_index)
-        with torch.enable_grad():
-            a = torch.randn((19, 16), device=dev, dtype=dtype, requires_grad=True)
-            b = torch.randn((3, 16, 32), device=dev, dtype=dtype, requires_grad=True)
-            offs = torch.tensor([0, 7, 19], device=dev, dtype=torch.int32)
-            out = gmm(a, b, offs=offs)
-            out.sum().backward()
-            ref = torch.cat([a[:7] @ b[1], a[7:] @ b[2]], dim=0)
-            if not torch.isfinite(out).all() or a.grad is None or b.grad is None:
-                return False
-            if float((out.detach().float() - ref.detach().float()).abs().max().item()) > 5e-2:
-                return False
-        return True
-    except Exception:
-        return False
+_probe_cuda_grouped_mm_autograd = probe_cuda_grouped_mm_autograd
 
 
 def _can_use_cuda_grouped_mm(
-    device: torch.device, dtype: torch.dtype, k_dim: int, n_groups: int, cnt: int
+    device: torch.device,
+    dtype: torch.dtype,
+    k_dim: int,
+    n_groups: int,
+    cnt: int,
+    *,
+    total_groups: int = 0,
 ) -> bool:
     if (
         device.type != "cuda"
@@ -688,6 +671,7 @@ def _can_use_cuda_grouped_mm(
         or (k_dim % 16) != 0
         or n_groups <= 0
         or n_groups > 512
+        or total_groups > 8192
         or cnt < max(64, 4 * n_groups)
     ):
         return False
@@ -831,7 +815,9 @@ class _DirectPocketBilinearModule(nn.Module):
         cnt, m_slots, r_dim = pc_ch.shape
         n_al = m_slot_t.size(0)
         g_dim = m_slot_t.size(3)
-        if _can_use_cuda_grouped_mm(pc_ch.device, gmm_dt, r_dim, n_al, cnt):
+        if _can_use_cuda_grouped_mm(
+            pc_ch.device, gmm_dt, r_dim, n_al, cnt, total_groups=m_slots * n_al
+        ):
             self._last_used_grouped_mm = True
             dev = pc_ch.device
             perm = torch.argsort(al_ch)
@@ -901,7 +887,7 @@ class _DirectPocketBilinearModule(nn.Module):
             .contiguous()
         )
 
-        policy = resolve_binding_compute_policy(dev)
+        policy = resolve_binding_compute_policy(dev, d_model=self.d_model)
         if chunk_size is None:
             cs = (
                 policy.sliding_pocket_chunk_train
@@ -2258,7 +2244,14 @@ class _SlidingRegisterBindingHead(nn.Module):
         core_out: torch.Tensor
         pocket_out: torch.Tensor | None = None
         if self.mode == "xattn":
-            c_chunk = 2048 if not self.training else 512
+            xa_pol = resolve_binding_compute_policy(
+                dev, d_model=self.d_model, binding_arch="sliding_xattn"
+            )
+            c_chunk = (
+                max(2048, xa_pol.sliding_xattn_chunk_eval // 4)
+                if not self.training
+                else max(512, xa_pol.sliding_xattn_chunk_train // 4)
+            )
             q_zero_mask = torch.zeros((1, m_slots), device=dev, dtype=torch.bool)
             core_x_parts: list[torch.Tensor] = []
             for s0 in range(0, n_c, c_chunk):
@@ -2322,7 +2315,16 @@ class _SlidingRegisterBindingHead(nn.Module):
             else:
                 cg_w = F.softmax(self.core_groove_gate.float(), dim=-1).to(dtype=dt)  # (M, K)
             inv_sr = 1.0 / math.sqrt(float(self.r_dim))
-            policy = resolve_binding_compute_policy(dev)
+            sl_arch = (
+                "sliding_bidirectional"
+                if self.bidir_blocks is not None
+                else (
+                    "sliding_softpocket_fixed"
+                    if self.pfr_rim_attn is not None
+                    else "sliding_softpocket"
+                )
+            )
+            policy = resolve_binding_compute_policy(dev, d_model=self.d_model, binding_arch=sl_arch)
             p_chunk = (
                 policy.sliding_pocket_chunk_train
                 if self.training
@@ -2354,7 +2356,9 @@ class _SlidingRegisterBindingHead(nn.Module):
                 cnt = hc_ch.size(0)
                 n_src = v_al_t_in.size(0)
                 gmm_dt = _effective_grouped_mm_dtype(hc_ch)
-                if _can_use_cuda_grouped_mm(hc_ch.device, gmm_dt, self.r_dim, n_src, cnt):
+                if _can_use_cuda_grouped_mm(
+                    hc_ch.device, gmm_dt, self.r_dim, n_src, cnt, total_groups=self.n_ch * n_src
+                ):
                     self._last_softpocket_used_grouped_mm = True
                     pre_fn = (
                         self._compiled_softpocket_pre
@@ -2617,7 +2621,7 @@ class _SlidingRegisterBindingHead(nn.Module):
         z_cand = self.cand_fuse(torch.cat(fuse_parts, dim=-1))
         e_pocket_c = self.cand_energy_head(z_cand).squeeze(-1).float()
         if self.direct_bilinear is not None and p_raw_ids is not None and g_aa_ids is not None:
-            db_policy = resolve_binding_compute_policy(dev)
+            db_policy = resolve_binding_compute_policy(dev, d_model=self.d_model)
             db_chunk = (
                 db_policy.sliding_pocket_chunk_train
                 if self.training
@@ -3339,6 +3343,8 @@ _CELL_TO_IDX: dict[str, int] = {ct: idx for idx, ct in enumerate(_CANONICAL_CELL
 _CELL_TYPE_NORM_ALIASES: dict[str, str] = {
     "b_lcl": "ebv_lcl",
     "lcl": "ebv_lcl",
+    "b_cell": "primary_b_cell",
+    "monoallelic_b_cell": "monoallelic_host",
     "dendritic_cell": "modc",
     "dc": "modc",
     "pbmc": "pbmc_leukocyte",
@@ -9082,7 +9088,8 @@ class PrestoV8(nn.Module):
         # Optional eval-time candidate-level receptor recognition summary
         receptor_recognition_candidates: dict[str, Any] | None = None
         if (
-            n_cands > 0
+            compute_receptors
+            and n_cands > 0
             and (not self.training)
             and binding_outputs is not None
             and mhc_ectodomain_state is not None
@@ -9266,6 +9273,9 @@ class PrestoV8(nn.Module):
         cache_indexed_by_pos_slot: bool = False,
         pair_chunk_size: int = 0,
         pres_chunk_size: int = 0,
+        cand_budget: int | None = None,
+        skip_ckpt_budget: int | None = None,
+        execution_plan: TrainingExecutionPlan | None = None,
     ) -> dict[str, torch.Tensor]:
         """Score deduplicated ``K_neg:1`` shared-bank decoys with exact parity to ``forward_batch``.
 
@@ -9347,12 +9357,18 @@ class PrestoV8(nn.Module):
                     )
                     pair_slices.append((s0, e0, c_est))
             else:
-                # Saturate 80 GB H100 with wider 49,152-candidate chunks on M_5.3M (d_model < 384)
-                # while keeping L_15M (d_model >= 384) cleanly capped at 24,576 candidates!
-                if eff_pair_chunk >= 8192 and int(self.config.d_model) < 384:
-                    cand_budget = 49152
-                else:
-                    cand_budget = max(eff_pair_chunk * 4, 16384)
+                # Derive candidate-chunk and selective-checkpointing budgets from the unified
+                # HardwareRuntimePlanner (or explicit caller overrides) instead of VRAM heuristics.
+                sb_plan = (
+                    execution_plan
+                    if execution_plan is not None
+                    else HardwareRuntimePlanner.plan_training(self, uses_shared_bank=True)
+                )
+                eff_cand_budget = (
+                    int(cand_budget)
+                    if (cand_budget is not None and int(cand_budget) > 0)
+                    else max(int(sb_plan.sb_cand_budget), eff_pair_chunk * 2)
+                )
                 max_pairs_sl = eff_pair_chunk * 2
                 s0 = 0
                 while s0 < n_pairs_total:
@@ -9360,16 +9376,24 @@ class PrestoV8(nn.Module):
                     e0 = s0
                     while e0 < n_pairs_total and (e0 - s0) < max_pairs_sl:
                         n_sp = len(spans_for_length(len(cb_full.unique_pairs[e0][0])))
-                        if e0 > s0 and (c_acc + n_sp) > cand_budget:
+                        if e0 > s0 and (c_acc + n_sp) > eff_cand_budget:
                             break
                         c_acc += n_sp
                         e0 += 1
                     pair_slices.append((s0, e0, c_acc))
                     s0 = e0
 
-            skip_ckpt_budget = (
-                32768 if (eff_pair_chunk >= 8192 and int(self.config.d_model) < 384) else 0
-            )
+            if skip_ckpt_budget is not None:
+                eff_skip_ckpt_budget = max(0, int(skip_ckpt_budget))
+            elif eff_pair_chunk < 256:
+                eff_skip_ckpt_budget = 0
+            else:
+                sb_plan_sk = (
+                    execution_plan
+                    if execution_plan is not None
+                    else HardwareRuntimePlanner.plan_training(self, uses_shared_bank=True)
+                )
+                eff_skip_ckpt_budget = max(0, int(sb_plan_sk.sb_skip_ckpt_budget))
             unckpt_cands_used = 0
             for s0, e0, c_slice in pair_slices:
                 sl_pairs = cb_full.unique_pairs[s0:e0]
@@ -9437,7 +9461,7 @@ class PrestoV8(nn.Module):
                     return zb_c, kd_c, op_t
 
                 use_outer_ckpt = torch.is_grad_enabled()
-                if use_outer_ckpt and (unckpt_cands_used + c_slice) <= skip_ckpt_budget:
+                if use_outer_ckpt and (unckpt_cands_used + c_slice) <= eff_skip_ckpt_budget:
                     use_outer_ckpt = False
                     unckpt_cands_used += c_slice
 
@@ -10481,11 +10505,14 @@ class PrestoV8(nn.Module):
         rows: Sequence[Observation],
         *,
         receptors: Sequence[str | ReceptorInput] = STANDARD_RECEPTOR_BUNDLE,
+        batch_size: int | None = None,
+        use_autocast: bool = False,
     ) -> list[dict[str, Any]]:
         """Generate the complete simultaneous biological + assay output panel for every input row.
 
         Runs deterministically in evaluation mode while preserving exact per-submodule
-        ``.training`` flags on exit (including on exceptions).
+        ``.training`` flags on exit (including on exceptions). Automatically chunks large
+        row lists using ``HardwareRuntimePlanner.plan_inference`` with OOM backoff.
 
         Every row receives all causal outputs in one pass:
           - ``binding``: canonical Kd, IC50, Kd, EC50, qualitative binding
@@ -10497,8 +10524,41 @@ class PrestoV8(nn.Module):
             coreceptor (all 4 T-cell assay families), and paired pMHC:TCR binding & response
           - ``groove_geometry``: learned continuous groove parameters & core span (when present)
         """
-        panels, _ = self._predict_panel_with_batch(rows, receptors=receptors)
-        return panels
+        if not rows:
+            return []
+        inf_plan = HardwareRuntimePlanner.plan_inference(self)
+        cur_bs = (
+            max(1, int(batch_size))
+            if (batch_size is not None and int(batch_size) > 0)
+            else max(1, int(inf_plan.panel_batch_size))
+        )
+        out_panels: list[dict[str, Any]] = []
+        pos = 0
+        n_total = len(rows)
+        while pos < n_total:
+            end = min(n_total, pos + cur_bs)
+            try:
+                if use_autocast:
+                    with torch.inference_mode(), inf_plan.autocast_context(enabled=True):
+                        chunk_panels, _ = self._predict_panel_with_batch(
+                            rows[pos:end], receptors=receptors
+                        )
+                else:
+                    chunk_panels, _ = self._predict_panel_with_batch(
+                        rows[pos:end], receptors=receptors
+                    )
+                out_panels.extend(chunk_panels)
+                pos = end
+            except (torch.OutOfMemoryError, RuntimeError) as exc:
+                if (
+                    not isinstance(exc, torch.OutOfMemoryError)
+                    and "out of memory" not in str(exc).lower()
+                ) or cur_bs <= 1:
+                    raise
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                cur_bs = max(1, cur_bs // 2)
+        return out_panels
 
     def _predict_panel_eval_body(
         self,

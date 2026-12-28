@@ -3019,6 +3019,7 @@ def run_presto_v6(
     from presto.data.tcell_context_mapping import enrich_tcell_observation_context
     from presto.data.modular import Observation
     from presto.data.modular_sources import read_observations_parquet
+    from presto.models.execution_policy import HardwareRuntimePlanner
     from presto.models.presto_v6 import PrestoV6, PrestoV6Config
     from presto.models.presto_v8 import (
         PrestoV8,
@@ -3067,17 +3068,14 @@ def run_presto_v6(
         raise ValueError("Pass at most one of resume_from (full continuation) or warm_start_from")
 
     torch.manual_seed(seed)
-    if torch.cuda.is_available():
+    device = HardwareRuntimePlanner.resolve_device("auto")
+    hw_profile = HardwareRuntimePlanner.probe_hardware(device)
+    if hw_profile.supports_tf32:
         torch.set_float32_matmul_precision("high")
     np.random.seed(seed)
     rng = random.Random(seed)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"
-    vram_gb = (
-        torch.cuda.get_device_properties(0).total_memory / (1024**3)
-        if torch.cuda.is_available()
-        else 0.0
-    )
+    gpu_name = hw_profile.device_name
+    vram_gb = hw_profile.total_vram_gb
     backend = _detect_backend()
     arch_dims = resolve_v6_model_config(
         size_preset,
@@ -5847,12 +5845,17 @@ def run_presto_v6(
         flush=True,
     )
 
-    can_bf16 = bool(
-        torch.cuda.is_available() and torch.cuda.is_bf16_supported(including_emulation=False)
+    train_exec_plan = HardwareRuntimePlanner.plan_training(
+        model,
+        hardware=hw_profile,
+        allow_fp16=bool(use_fp16_amp and is_v8),
+        uses_shared_bank=bool(use_shared_bank_negatives),
     )
-    use_fp16_cuda = bool(use_fp16_amp and is_v8 and torch.cuda.is_available() and not can_bf16)
-    grad_scaler = torch.amp.GradScaler("cuda") if use_fp16_cuda else None
+    can_bf16 = bool(train_exec_plan.use_bf16)
+    use_fp16_cuda = bool(train_exec_plan.use_fp16)
+    grad_scaler = torch.amp.GradScaler("cuda") if train_exec_plan.use_grad_scaler else None
     amp_mode_str = "bf16" if can_bf16 else ("fp16+GradScaler" if use_fp16_cuda else "fp32")
+    print(f"[v6] Execution plan: {train_exec_plan.summary()}", flush=True)
     print(
         f"[v6] AMP precision={amp_mode_str} progressive_curriculum={bool(progressive_curriculum)} "
         f"wave11={bool(use_wave11_shards)} stage1b_mhc_w={float(stage1b_mhc_weight):.3f}",
@@ -5886,7 +5889,7 @@ def run_presto_v6(
         )
     # Compile pure-tensor hot submodules AFTER structural prior init & checkpoint restore (#231).
     # EMA uses canonical uncompiled keys, so both fresh and --auto-resume runs stay 100% synced.
-    if is_v8 and bool(use_torch_compile) and torch.cuda.is_available():
+    if is_v8 and bool(use_torch_compile) and train_exec_plan.allow_torch_compile:
         compiled_mods = compile_v8_submodules(model, mode=str(torch_compile_mode or "default"))
         print(
             f"[v6] torch.compile enabled (mode={torch_compile_mode}): compiled {compiled_mods}",
@@ -5912,21 +5915,13 @@ def run_presto_v6(
                 out_r.extend(_draw_seq(rb, max_per_run, sample_rng, name="w11_run_all"))
         return out_r
 
-    width_scale = (256.0 / float(max(128, model_cfg.d_model))) ** 1.5
-    if vram_gb >= 70.0:
-        base_cap = 10240
-    elif vram_gb >= 35.0:
-        base_cap = 768
-    elif vram_gb >= 20.0:
-        base_cap = 512
-    else:
-        base_cap = 384 if use_fp16_cuda else 256
-    init_cap = max(64, int(round(base_cap * width_scale / 32.0)) * 32)
+    init_cap = int(train_exec_plan.initial_micro_cap)
     micro_ctrl = AdaptiveMicrobatchController(
         init_cap,
         min_cap=64,
         max_cap=16384,
-        target_high=0.92 if vram_gb >= 70.0 else 0.88,
+        target_low=float(train_exec_plan.aimd_target_low),
+        target_high=float(train_exec_plan.aimd_target_high),
     )
     micro_cap = micro_ctrl.micro_cap
     telem_path = out_dir / "telemetry.jsonl"
@@ -6421,7 +6416,7 @@ def run_presto_v6(
                 random.Random(int(seed) * 1_000_039 + int(step)),
                 step=step,
                 total_steps=steps,
-                pin_memory=True,
+                pin_memory=train_exec_plan.pin_memory,
                 training=True,
             )
             if (sb_engine is not None and stg["enable_elution"])
@@ -6448,7 +6443,7 @@ def run_presto_v6(
                     receptors=("CD8", "CD4", "coreceptor_independent"),
                     compute_receptors=True,
                     training=True,
-                    pin_memory=True,
+                    pin_memory=train_exec_plan.pin_memory,
                 )
         return {
             "stg": stg,
@@ -6626,13 +6621,14 @@ def run_presto_v6(
                 receptors=("CD8", "CD4", "coreceptor_independent"),
                 compute_receptors=True,
                 training=True,
-                pin_memory=True,
+                pin_memory=train_exec_plan.pin_memory,
             )
-        if torch.cuda.is_available():
-            torch.cuda.reset_peak_memory_stats()
+        if hw_profile.device_type == "cuda":
+            torch.cuda.reset_peak_memory_stats(hw_profile.device_index)
         metrics: dict[str, float] = {}
         for _oom_try in range(6):
             micro_cap = micro_ctrl.micro_cap
+            step_exec_plan = train_exec_plan.backoff_for_oom(_oom_try)
             try:
                 if is_v8:
                     metrics = train_step_v8(
@@ -6700,6 +6696,7 @@ def run_presto_v6(
                         collated_batch=collated_batch,
                         shared_bank_batch=shared_bank_batch,
                         shared_bank_engine=sb_engine,
+                        execution_plan=step_exec_plan,
                     )
                 else:
                     metrics = train_step_v6(
@@ -6736,16 +6733,19 @@ def run_presto_v6(
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
                 prev_cap = micro_cap
-                new_cap = micro_ctrl.on_oom()
+                new_cap = micro_ctrl.on_oom(batch_rows=len(batch))
                 print(
                     f"[v6] OOM at step={step} micro_cap={prev_cap} -> backing off to "
-                    f"micro_cap={new_cap} (oom_count={micro_ctrl.oom_count})",
+                    f"micro_cap={new_cap} (oom_count={micro_ctrl.oom_count}, "
+                    f"sb_pair={train_exec_plan.backoff_for_oom(_oom_try + 1).sb_pair_chunk_size})",
                     flush=True,
                 )
                 if new_cap == prev_cap and _oom_try >= 2:
                     raise
         step_vram_pk = (
-            torch.cuda.max_memory_allocated() / (1024**3) if torch.cuda.is_available() else 0.0
+            torch.cuda.max_memory_allocated(hw_profile.device_index) / (1024**3)
+            if hw_profile.device_type == "cuda"
+            else 0.0
         )
         prev_cap = micro_ctrl.micro_cap
         micro_cap = micro_ctrl.on_step_ok(

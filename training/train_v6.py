@@ -1599,11 +1599,19 @@ class AdaptiveMicrobatchController:
                 self.steps_since_change = 0
         return self.micro_cap
 
-    def on_oom(self) -> int:
-        """Halve ``micro_cap`` and latch ceiling on OOM so retry succeeds cleanly."""
+    def on_oom(self, *, batch_rows: int | None = None) -> int:
+        """Halve ``micro_cap`` and latch ceiling on OOM so retry succeeds cleanly.
+
+        When ``batch_rows`` is provided and ``micro_cap >= batch_rows`` (single-chunk OOM),
+        immediately drops below ``batch_rows`` (to ``batch_rows // 2``) on the first OOM
+        instead of wasting multiple retries halving an over-wide cap above ``batch_rows``.
+        """
         self.oom_count += 1
         prev = self.micro_cap
-        halved = self._align(max(self.min_cap, prev // 2))
+        eff_prev = prev
+        if batch_rows is not None and int(batch_rows) > self.min_cap and prev >= int(batch_rows):
+            eff_prev = int(batch_rows)
+        halved = self._align(max(self.min_cap, eff_prev // 2))
         if halved >= prev and prev > self.min_cap:
             halved = max(self.min_cap, prev - self.step_align)
         self.micro_cap = halved

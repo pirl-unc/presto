@@ -38,6 +38,12 @@ from ..data.modular import (
     QuantitativeDomain,
     TCellTrack,
 )
+from ..data.tensor_batch import collate_observations_to_v8_batch
+from ..models.execution_policy import (
+    HardwareRuntimePlanner,
+    InferenceExecutionPlan,
+    V8CompileRegistry,
+)
 from ..models.presto_v8 import (
     PrestoV8,
     PrestoV8Config,
@@ -113,6 +119,10 @@ _REQUIRES_MHC: frozenset[str] = frozenset(
 )
 
 _REQUIRES_PAIRED_TCR: frozenset[str] = frozenset(("tcr_binding", "individual_response"))
+
+_REQUIRES_RECEPTORS: frozenset[str] = frozenset(
+    ("multimer", "tcell_response", "tcr_binding", "individual_response")
+)
 
 
 @dataclass(frozen=True)
@@ -559,12 +569,27 @@ class PrestoV9Unified:
         model: PrestoV8,
         *,
         checkpoint_id: str = "in_memory",
+        execution_plan: InferenceExecutionPlan | None = None,
     ) -> None:
         self.model = model.eval()
         self.checkpoint_id = str(checkpoint_id)
+        self._explicit_execution_plan: InferenceExecutionPlan | None = execution_plan
         # Optional few-shot affine calibration (slope, intercept, unit) per run_id
         self._rt_calibrations: dict[str, tuple[float, float, str]] = {}
         self._im_calibrations: dict[str, tuple[float, float]] = {}
+
+    @property
+    def execution_plan(self) -> InferenceExecutionPlan:
+        """Hardware- and model-aware inference execution plan (auto-refreshed on device moves)."""
+        if self._explicit_execution_plan is not None:
+            return self._explicit_execution_plan
+        return HardwareRuntimePlanner.plan_inference(self.model)
+
+    def enable_compile(self, *, mode: str = "default", dynamic: bool = True) -> list[str]:
+        """Compile pure-tensor hot paths when supported by the target device."""
+        return V8CompileRegistry.compile_model(
+            self.model, mode=mode, dynamic=dynamic, respect_hardware_policy=True
+        )
 
     @classmethod
     def from_checkpoint(
@@ -574,14 +599,15 @@ class PrestoV9Unified:
         device: str | torch.device = "cpu",
         use_ema: bool = True,
     ) -> PrestoV9Unified:
-        """Load a standalone Presto V9 / V8 ``.pt`` checkpoint."""
+        """Load a standalone Presto V9 / V8 ``.pt`` checkpoint (supports ``device='auto'``)."""
         p = Path(path)
+        target_dev = HardwareRuntimePlanner.resolve_device(device)
         digest = hashlib.sha256(p.read_bytes()).hexdigest()[:12]
-        ckpt = torch.load(p, map_location=device, weights_only=False)
+        ckpt = torch.load(p, map_location=target_dev, weights_only=False)
         cfg_dict = ckpt.get("model_config") or {}
         valid_fields = set(PrestoV8Config.__dataclass_fields__.keys())
         cfg = PrestoV8Config(**{k: v for k, v in cfg_dict.items() if k in valid_fields})
-        model = PrestoV8(cfg).to(device)
+        model = PrestoV8(cfg).to(target_dev)
         model.load_state_dict(ckpt["model_state_dict"], strict=True)
         ema_sd = ckpt.get("ema_state_dict") if use_ema else None
         if isinstance(ema_sd, Mapping):
@@ -637,13 +663,27 @@ class PrestoV9Unified:
         self._im_calibrations[str(run_id)] = (float(slope), float(intercept))
         return float(slope), float(intercept)
 
-    @torch.no_grad()
-    def batch(self, requests: Sequence[tuple[Sample, Question]]) -> list[Answer]:
-        """Score an ordered batch of ``(Sample, Question)`` pairs in one vectorized pass."""
+    @torch.inference_mode()
+    def batch(
+        self,
+        requests: Sequence[tuple[Sample, Question]],
+        *,
+        batch_size: int | None = None,
+        use_autocast: bool | None = None,
+        use_collated: bool | None = None,
+    ) -> list[Answer]:
+        """Score an ordered batch of ``(Sample, Question)`` pairs with hardware-aware execution.
+
+        Uses ``HardwareRuntimePlanner.plan_inference`` for hardware-sized chunking, portable
+        AMP autocast (BF16/FP16 on CUDA, FP32 on CPU/MPS), collated tensor execution, automatic
+        receptor gating (skipping receptor encoding/docking when no T-cell/receptor endpoint is
+        requested), and lossless OOM chunk backoff.
+        """
         out: list[Answer | None] = [None] * len(requests)
         active_pos: list[int] = []
         active_obs: list[Observation] = []
         active_key: list[str] = []
+        active_ep: list[str] = []
 
         for idx, (sample, q) in enumerate(requests):
             req_ep = q.endpoint
@@ -684,92 +724,143 @@ class PrestoV9Unified:
             active_pos.append(idx)
             active_obs.append(obs)
             active_key.append(key)
+            active_ep.append(ep)
 
         if active_obs:
-            fb = self.model.forward_batch(active_obs, compute_receptors=True)
-            vals_by_key = {
-                k: fb[k].detach().float().cpu().tolist()
-                for k in ("primary_mu", "primary_log_var", "q1_mu", "row_log_n_surface")
-                if k in fb
-            }
-            need_reg = any(k == "binding_register" for k in active_key)
-            reg_cpu = _extract_reg_info_cpu(fb.get("q0")) if need_reg else None
-            for j, pos in enumerate(active_pos):
-                sample, q = requests[pos]
-                req_ep = q.endpoint
-                ep = resolve_v9_endpoint(req_ep)
-                meas = q.measurement
-                unit = V9_OUTPUT_UNITS[ep]
-                status = "ok"
-                used = ["peptide"]
-                if sample.mhc and ep in _REQUIRES_MHC:
-                    used.append("mhc")
-                if active_key[j] == "binding_register":
-                    bc = fb["row_best_q0"][j]
-                    reg_d = (
-                        decode_binding_register(
-                            sample.peptide,
-                            fb.get("q0"),
-                            fb["cand_pair_ids"][bc],
-                            cached_cpu=reg_cpu,
+            plan = self.execution_plan
+            cur_bs = (
+                max(1, int(batch_size))
+                if (batch_size is not None and int(batch_size) > 0)
+                else max(1, int(plan.row_batch_size))
+            )
+            eff_collated = plan.use_collated if use_collated is None else bool(use_collated)
+            n_active = len(active_obs)
+            start = 0
+            while start < n_active:
+                end = min(n_active, start + cur_bs)
+                chunk_obs = active_obs[start:end]
+                chunk_pos = active_pos[start:end]
+                chunk_key = active_key[start:end]
+                chunk_ep = active_ep[start:end]
+                need_receptors = any(ep in _REQUIRES_RECEPTORS for ep in chunk_ep)
+                try:
+                    with plan.autocast_context(use_autocast):
+                        if eff_collated:
+                            coll = collate_observations_to_v8_batch(
+                                chunk_obs,
+                                self.model,
+                                compute_receptors=need_receptors,
+                                training=False,
+                                pin_memory=plan.pin_memory,
+                            )
+                            fb = self.model.forward_collated(coll)
+                        else:
+                            fb = self.model.forward_batch(
+                                chunk_obs, compute_receptors=need_receptors
+                            )
+                except (torch.OutOfMemoryError, RuntimeError) as exc:
+                    if (
+                        not isinstance(exc, torch.OutOfMemoryError)
+                        and "out of memory" not in str(exc).lower()
+                    ) or cur_bs <= 1:
+                        raise
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    cur_bs = max(1, cur_bs // 2)
+                    continue
+
+                vals_by_key = {
+                    k: fb[k].detach().float().cpu().tolist()
+                    for k in ("primary_mu", "primary_log_var", "q1_mu", "row_log_n_surface")
+                    if k in fb
+                }
+                need_reg = any(k == "binding_register" for k in chunk_key)
+                reg_cpu = _extract_reg_info_cpu(fb.get("q0")) if need_reg else None
+                for j, pos in enumerate(chunk_pos):
+                    sample, q = requests[pos]
+                    req_ep = q.endpoint
+                    ep = chunk_ep[j]
+                    meas = q.measurement
+                    unit = V9_OUTPUT_UNITS[ep]
+                    status = "ok"
+                    used = ["peptide"]
+                    if sample.mhc and ep in _REQUIRES_MHC:
+                        used.append("mhc")
+                    if chunk_key[j] == "binding_register":
+                        bc = fb["row_best_q0"][j]
+                        reg_d = (
+                            decode_binding_register(
+                                sample.peptide,
+                                fb.get("q0"),
+                                fb["cand_pair_ids"][bc],
+                                cached_cpu=reg_cpu,
+                            )
+                            if bc >= 0
+                            else None
                         )
-                        if bc >= 0
+                        if reg_d is None:
+                            out[pos] = Answer(
+                                observation_id=sample.observation_id,
+                                endpoint=req_ep,
+                                value=None,
+                                unit=unit,
+                                status="unavailable",
+                                issues=("binding_register_unavailable",),
+                                used=tuple(used),
+                                checkpoint=self.checkpoint_id,
+                            )
+                        else:
+                            out[pos] = Answer(
+                                observation_id=sample.observation_id,
+                                endpoint=req_ep,
+                                value=float(reg_d["core_start"]),
+                                unit=unit,
+                                status=status,
+                                used=tuple(used),
+                                checkpoint=self.checkpoint_id,
+                                metadata=reg_d,
+                            )
+                        continue
+                    raw_v = float(vals_by_key[chunk_key[j]][j])
+                    lv = (
+                        float(vals_by_key["primary_log_var"][j])
+                        if chunk_key[j] == "primary_mu" and "primary_log_var" in vals_by_key
                         else None
                     )
-                    if reg_d is None:
-                        out[pos] = Answer(
-                            observation_id=sample.observation_id,
-                            endpoint=req_ep,
-                            value=None,
-                            unit=unit,
-                            status="unavailable",
-                            issues=("binding_register_unavailable",),
-                            used=tuple(used),
-                            checkpoint=self.checkpoint_id,
-                        )
-                    else:
-                        out[pos] = Answer(
-                            observation_id=sample.observation_id,
-                            endpoint=req_ep,
-                            value=float(reg_d["core_start"]),
-                            unit=unit,
-                            status=status,
-                            used=tuple(used),
-                            checkpoint=self.checkpoint_id,
-                            metadata=reg_d,
-                        )
-                    continue
-                raw_v = float(vals_by_key[active_key[j]][j])
-                lv = (
-                    float(vals_by_key["primary_log_var"][j])
-                    if active_key[j] == "primary_mu" and "primary_log_var" in vals_by_key
-                    else None
-                )
-                if ep in _REQUIRES_PAIRED_TCR:
-                    used.extend(("tcr_a", "tcr_b"))
-                if ep == "ion_mobility" and meas.precursor_charge is not None:
-                    used.append("precursor_charge")
-                if ep == "retention_time" and meas.run_id and meas.run_id in self._rt_calibrations:
-                    sl, ic, cal_u = self._rt_calibrations[meas.run_id]
-                    raw_v = sl * raw_v + ic
-                    unit = cal_u
-                    status = "calibrated"
-                    used.append("run_calibration")
-                elif ep == "ion_mobility" and meas.run_id and meas.run_id in self._im_calibrations:
-                    sl, ic = self._im_calibrations[meas.run_id]
-                    raw_v = sl * raw_v + ic
-                    status = "calibrated"
-                    used.append("run_calibration")
-                out[pos] = Answer(
-                    observation_id=sample.observation_id,
-                    endpoint=req_ep,
-                    value=raw_v,
-                    unit=unit,
-                    status=status,
-                    uncertainty_log_var=lv,
-                    used=tuple(used),
-                    checkpoint=self.checkpoint_id,
-                )
+                    if ep in _REQUIRES_PAIRED_TCR:
+                        used.extend(("tcr_a", "tcr_b"))
+                    if ep == "ion_mobility" and meas.precursor_charge is not None:
+                        used.append("precursor_charge")
+                    if (
+                        ep == "retention_time"
+                        and meas.run_id
+                        and meas.run_id in self._rt_calibrations
+                    ):
+                        sl, ic, cal_u = self._rt_calibrations[meas.run_id]
+                        raw_v = sl * raw_v + ic
+                        unit = cal_u
+                        status = "calibrated"
+                        used.append("run_calibration")
+                    elif (
+                        ep == "ion_mobility"
+                        and meas.run_id
+                        and meas.run_id in self._im_calibrations
+                    ):
+                        sl, ic = self._im_calibrations[meas.run_id]
+                        raw_v = sl * raw_v + ic
+                        status = "calibrated"
+                        used.append("run_calibration")
+                    out[pos] = Answer(
+                        observation_id=sample.observation_id,
+                        endpoint=req_ep,
+                        value=raw_v,
+                        unit=unit,
+                        status=status,
+                        uncertainty_log_var=lv,
+                        used=tuple(used),
+                        checkpoint=self.checkpoint_id,
+                    )
+                start = end
 
         return [a for a in out if a is not None]
 
