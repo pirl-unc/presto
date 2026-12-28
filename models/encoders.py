@@ -96,6 +96,7 @@ class SequenceEncoder(nn.Module):
         pool: str = "mean",
         max_len: int = 512,
         vocab_size: Optional[int] = None,
+        transformer_width: Optional[int] = None,
     ):
         """
         Args:
@@ -107,6 +108,7 @@ class SequenceEncoder(nn.Module):
             pool: Pooling mode - "mean", "cls", or "first"
             max_len: Maximum sequence length
             vocab_size: Vocabulary size (default: len(AA_VOCAB))
+            transformer_width: Internal width. Token lookups and both outputs stay d_model wide.
         """
         super().__init__()
         self.d_model = d_model
@@ -116,10 +118,14 @@ class SequenceEncoder(nn.Module):
         d_ff = d_ff or 4 * d_model
 
         self.embedding = nn.Embedding(vocab_size, d_model, padding_idx=0)
-        self.pos_enc = SinusoidalPE(d_model, max_len, dropout)
+        width = d_model if transformer_width is None else transformer_width
+        self.input_projection = (
+            nn.Identity() if width == d_model else nn.Linear(d_model, width, bias=False)
+        )
+        self.pos_enc = SinusoidalPE(width, max_len, dropout)
 
         encoder_layer = nn.TransformerEncoderLayer(
-            d_model=d_model,
+            d_model=width,
             nhead=n_heads,
             dim_feedforward=d_ff,
             dropout=dropout,
@@ -131,6 +137,9 @@ class SequenceEncoder(nn.Module):
             encoder_layer,
             num_layers=n_layers,
             enable_nested_tensor=False,  # keep norm_first without nested tensor warnings
+        )
+        self.output_projection = (
+            nn.Identity() if width == d_model else nn.Linear(width, d_model, bias=False)
         )
         self.norm = nn.LayerNorm(d_model)
         self.gradient_checkpointing: bool = False
@@ -168,7 +177,7 @@ class SequenceEncoder(nn.Module):
 
         # Embed and add position
         h = self.embedding(x)  # (B, L, d_model)
-        h = self.pos_enc(h)
+        h = self.pos_enc(self.input_projection(h))
 
         # Create attention mask for transformer (True = ignore)
         # For empty sequences, set first position to attend to avoid NaN
@@ -195,7 +204,7 @@ class SequenceEncoder(nn.Module):
                 h = self.transformer.norm(h)
         else:
             h = self.transformer(h, src_key_padding_mask=attn_mask)
-        h = self.norm(h)
+        h = self.norm(self.output_projection(h))
 
         # Pool
         if self.pool == "cls" or self.pool == "first":

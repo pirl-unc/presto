@@ -2760,6 +2760,7 @@ def run_presto_v6(
     ordinal_binding: bool = False,
     shared_stability: bool = False,
     kinetic_presentation: bool = False,
+    bio_encoder_size: str = "default",
     optimizer_type: str = "adamw",
     adam_beta2: float = 0.999,
     bilinear_lr_mult: float = -1.0,
@@ -2969,6 +2970,10 @@ def run_presto_v6(
         extra_id_cfg["protected_core_famo"] = True
     if bool(progressive_curriculum) and str(stage_fracs).strip() != "0.05,0.17,0.54,0.12,0.12":
         extra_id_cfg["stage_fracs"] = str(stage_fracs).strip()
+    if bio_encoder_size != "default":
+        if not is_v8 or bio_encoder_size != "large" or not dedicated_ms_encoder:
+            raise ValueError("bio_encoder_size='large' requires V8 and --dedicated-ms-encoder")
+        extra_id_cfg["bio_encoder_size"] = bio_encoder_size
     if bool(dedicated_ms_encoder):
         extra_id_cfg["dedicated_ms_encoder"] = True
     if bool(detach_q5_upstream):
@@ -5047,6 +5052,7 @@ def run_presto_v6(
             ordinal_binding=ordinal_binding,
             shared_stability=shared_stability,
             kinetic_presentation=kinetic_presentation,
+            bio_encoder_size=bio_encoder_size,
             enable_identity_heads=not bool(use_streamlined_groove_surface),
             enable_teacher_heads=bool(enable_teacher_heads or float(teacher_distill_weight) > 0.0),
             teacher_names=eff_teacher_names
@@ -6652,6 +6658,7 @@ def main(
     ordinal_binding: bool = False,
     shared_stability: bool = False,
     kinetic_presentation: bool = False,
+    bio_encoder_size: str = "default",
     optimizer_type: str = "adamw",
     adam_beta2: float = 0.999,
     bilinear_lr_mult: float = -1.0,
@@ -6842,6 +6849,7 @@ def main(
         ordinal_binding=ordinal_binding,
         shared_stability=shared_stability,
         kinetic_presentation=kinetic_presentation,
+        bio_encoder_size=bio_encoder_size,
         optimizer_type=optimizer_type,
         adam_beta2=adam_beta2,
         bilinear_lr_mult=bilinear_lr_mult if bilinear_lr_mult > 0.0 else None,

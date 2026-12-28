@@ -3226,8 +3226,13 @@ class PrestoV8Config:
     ordinal_binding: bool = False
     shared_stability: bool = False
     kinetic_presentation: bool = False
+    bio_encoder_size: str = "default"
 
     def __post_init__(self) -> None:
+        if self.bio_encoder_size not in ("default", "large"):
+            raise ValueError("bio_encoder_size must be 'default' or 'large'")
+        if self.bio_encoder_size != "default" and not self.dedicated_ms_encoder:
+            raise ValueError("Scaling only the biological encoder requires dedicated_ms_encoder")
         if self.ordinal_binding and not self.coarse_binding:
             raise ValueError("ordinal_binding requires coarse_binding")
         if self.kinetic_presentation and not self.shared_stability:
@@ -4910,33 +4915,27 @@ class PrestoV8(nn.Module):
         d = int(self.config.d_model)
         imode = str(self.config.interaction_mode)
 
-        if self.config.use_streamlined_groove_surface or self.config.use_lean_aligned_encoder:
-            # Compact 2-layer Transformer strictly for short peptides & TCR chains, plus O(L)
-            # ProteinPoolCNN for long auxiliary proteins (APM genes, cytokines, receptors, stalks).
-            self.encoder = SequenceEncoder(
-                d_model=d,
-                n_layers=min(2, self.config.n_layers),
-                n_heads=self.config.n_heads,
-                d_ff=max(2 * d, self.config.d_ff // 2),
-                dropout=self.config.dropout,
-                max_len=self.config.max_length,
-                vocab_size=21,
-            )
-            self.aux_protein_encoder: ProteinPoolCNN | None = ProteinPoolCNN(
-                d_model=d, dropout=self.config.dropout, vocab_size=21
-            )
-        else:
-            # Shared SequenceEncoder across macromolecules (peptides, MHC, TCR, NK, APM genes)
-            self.encoder = SequenceEncoder(
-                d_model=d,
-                n_layers=self.config.n_layers,
-                n_heads=self.config.n_heads,
-                d_ff=self.config.d_ff,
-                dropout=self.config.dropout,
-                max_len=self.config.max_length,
-                vocab_size=21,
-            )
-            self.aux_protein_encoder = None
+        compact = self.config.use_streamlined_groove_surface or self.config.use_lean_aligned_encoder
+        layers = min(2, self.config.n_layers) if compact else self.config.n_layers
+        feedforward = max(2 * d, self.config.d_ff // 2) if compact else self.config.d_ff
+        # J5 scales only the biological Transformer. Raw AA lookups and downstream
+        # tensors retain d_model, including the independent MS and groove encoders.
+        large = self.config.bio_encoder_size == "large"
+        self.encoder = SequenceEncoder(
+            d_model=d,
+            transformer_width=512 if large else None,
+            n_layers=6 if large else layers,
+            n_heads=8 if large else self.config.n_heads,
+            d_ff=2048 if large else feedforward,
+            dropout=self.config.dropout,
+            max_len=self.config.max_length,
+            vocab_size=21,
+        )
+        self.aux_protein_encoder: ProteinPoolCNN | None = (
+            ProteinPoolCNN(d_model=d, dropout=self.config.dropout, vocab_size=21)
+            if compact
+            else None
+        )
 
         self.groove_surface_encoder: GrooveSurfaceTransformer | None = None
 

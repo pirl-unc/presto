@@ -75,6 +75,12 @@ The new switches default to off for compatibility. The runner accepts `--coarse-
 
 For shared stability checkpoints, list each supported thermal endpoint in the checkpoint's top-level `verified_endpoints` after confirming training coverage and validating the readout. For example, `["tm"]` enables Tm alone. For a verified ordinal model, include `"binding_strength"` to return `strength_probabilities` in the binding call metadata. The unified panel withholds unverified values. Low-level tensors remain available during training. Legacy checkpoints retain their previous Td50 behavior and withhold Tm.
 
+## Scaling the biological encoder independently
+
+Use `--bio-encoder-size large --dedicated-ms-encoder` on a V8 run for J5. The biological Transformer uses six layers, 512 channels, eight attention heads and 2,048 feed-forward units. Linear projections preserve the original residue lookup and downstream width. The dedicated MS encoder, groove encoder and assay heads retain the base preset dimensions. Keep the global preset and the other options fixed for a matched comparison. The default leaves historical parameter shapes and run identifiers unchanged.
+
+J5 can be tested without register-aware loading, shared stability or any new loss. It increases work per sequence. Measure throughput and peak memory separately from validation quality.
+
 ## One model for both MHC classes
 
 Set `register_presentation=True` on a sliding `PrestoV8Config` to move pooling past cellular loading. The default remains early pooling. The option adds no parameters. It works with `sliding_softpocket_fixed`, `sliding_softpocket`, `sliding_xattn` and `sliding_bidirectional`. Encoders without corresponding per-register states reject this option.

@@ -12875,6 +12875,20 @@ new summary.
 - [ ] **4G. Vectorize `shared_processing.compute_allele_invariant_batch` & `_encode` token slicing**, plus optional `torch.compile` on `SequenceEncoder` (benchmarked live on H100! at `bs=128/256/512`).
 - [ ] **4H. Verification:** Exact forward & backward grad parity vs unbatched `model([row])` on ALL endpoints (`elution_observation`, `ic50`, `kd_via_ic50`, `half_life`, `qualitative_binding`, `tcell_response`), pytest suite green, and live `H100!` benchmark proving real 24-stratum `s/step`, rows/sec, and VRAM utilization!
 
+## J5 biological encoder capacity and execution review
+
+### Specification
+
+Keep the Wave I worktree and checkpoints untouched. Start from the two isolated branches. Add a single opt-in biological encoder size with a 512-wide, six-layer Transformer, 8 heads and 2048 feed-forward units. Keep the external feature width, residue embedding and dedicated MS model, grooves, readouts, and other modules fixed. Require the dedicated MS path for the scaled experiment. Reject invalid options before loading data, preserve old configs, record the selected size in run identity, and verify checkpoint round trips.
+
+- [x] Implement J5, verify both MHC classes, unchanged non-encoder parameter shapes and MS-only gradient isolation.
+- [ ] C — inspect redundant collation and tensor gathers first. Tensorize repeated sequence packing and the analytical gather, preserving duplicates, masks and gradients. Identify remaining host work. Keep the existing shared auxiliary backward phases.
+- [ ] B — remove the observed variable prior from the compiled readout signature while preserving learned gradients. Check synthetic parity and steady-state CPU/GPU boundaries. Keep batch, loss and mining schedules unchanged.
+- [ ] D — review distributed viability, gradient normalization, sampling and cost. No multi-GPU launches. Compare single-device throughput and memory before recommending scaling.
+- [ ] Review explicit laboratory digest vs endogenous MAPP versus unresolved preparation. Keep bulk volume fixed. Provide separate opt-in routing where supported and test isolation, including decoys.
+- [ ] Profile synthetic data only, one Modal H100, $5 maximum, no data mounts or checkpoints. Preserve reproducibility bundle, raw measurements and limitations. No predictive claims or access to validation, TEST or blind corpora.
+- [ ] Verify lint, focused and full tests and record review. Publish PR changes and keep the integration local.
+
 ## Shared physical states and measurement resolution
 
 ### Design and acceptance criteria
