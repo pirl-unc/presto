@@ -2,6 +2,8 @@
 
 ## 2026-12-28
 
+- Compare structural spans to the full-peptide and centered baselines before interpreting high accuracy. Count examples that actually require an overhang. Inspect the deposited structure and primary publication for unusual labels, and retain the original comparison alongside any post-hoc exclusions.
+- Check references and save originals before refactoring untracked scripts. Separate long markup from Python and compare rendered bytes before and after. An absence of repository callers does not establish that a command-line tool is unused.
 - Check the output representation before comparing alignment algorithms. A P1 marginal paired with a fixed nine-residue width can hide accurate end positions. Measure both start and full-span accuracy, and audit legacy supervision by structure and sequence across releases.
 - Trace both sides of mixed precision. A small FP32 embedding can widen an entire residual stream, while a BF16 weighted sum can lose small contributions. Validate losses and gradient norms before the optimizer changes its state.
 

@@ -13113,3 +13113,16 @@ The first pass found a wide FP32 core residual, BF16 latent accumulation and ung
 - [Validation report](../experiments/2026-12-28_0818_codex_register-decoding-and-precision/README.md) records structural overlap, five frozen models, the 12-row filtered Class II panel, decoder comparisons, terminal-extension checks and the Pairformer span limitation. Keep G1 and the full posterior. The endpoint diagnostic remains experimental.
 - 2420f257 keeps the wide BF16 core residual compact, accumulates posterior-weighted features and losses in FP32, and rejects nonfinite unscaled updates before optimizer state changes. No parameter or checkpoint schema changes. CPU autocast preserved every native register call on these fixtures. No GPU or held-out TEST run.
 - The isolated checkout with byte-identical model, trainer and regression tests passed ./lint.sh and all 1,265 tests (27 warnings). In the active checkout ./lint.sh also discovers 832 existing Ruff errors across 15 untracked scripts. Verified that all affected paths were untracked and left those files untouched.
+
+## 2026-12-28 · Script maintenance and G1/G3 follow-up
+
+- [x] Inventory the 832 findings, check tracked and local script callers, and back up originals outside the worktree before editing. Preserve generated content and the paths of command-line entry points. A missing reference alone is insufficient evidence to delete an untracked file.
+- [x] Extract static report assets, format long Python expressions, fix remaining lint and type issues. Compare template rendering byte for byte and exercise the CLIs without publishing or touching datasets. Do not lower lint standards.
+- [x] Follow the [register plan](../experiments/agents/codex/plans/2026-12-28_g1-g3-register-sensitivity.md). Verify exact joint endpoint recovery and matched flank sensitivity on local validation only. Preserve frozen predictions, confidence intervals and comparison tables.
+- [x] Run ./lint.sh, ./test.sh serially, review edits and write up findings, limitations and decisions in the registry.
+
+### Review
+
+- [Script maintenance](2026-12-28_script-maintenance.md) covers the 832 original findings, caller checks, local patch and checks on five report templates. The editable Hitlist import fix is in 12164b34. The active checkout passed ./lint.sh and two serial full-suite runs of 1,265 tests with 27 warnings each. No local command was deleted or published.
+- [Frozen G1/G3 study](../experiments/2026-12-28_0838_codex_g1-g3-register-sensitivity/README.md) covers 102 structures, 3,072 paired extensions per model, exact endpoint decoding and both simple baselines. The launcher replay reproduced the five CSVs, figure and decompressed per-record file byte for byte. G1 remains the default. G3's 69/70 Class I span score matches the whole-peptide rule. Review the incomplete 4GBX reference separately and collect additional distinct cores before comparing architectures again.
+- No new training, external jobs, production changes or TEST access. The 18 modified local scripts and five associated templates remain untracked. Live Wave J and concurrent campaign edits stayed outside the commits.

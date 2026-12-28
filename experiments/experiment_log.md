@@ -3936,3 +3936,23 @@ The CPU-only comparison covers Wave G last checkpoints G0–G4, with EMA when av
 | G4 Sinkhorn | 31 | 11 | 0.844 | 18 | 50 | 0.88 / 8.09 |
 
 Each extension adds five random residues to one end (seed 42). Frame retention tests consistency only. Highest span probability, summed start mass, median and 9-mer-only readouts tied on filtered native exact counts per model. Centering got 5/12. The public G3/G4 width cap makes 20 Class I spans impossible. A diagnostic P1 × P9 marginal decoder over legal spans improved G3 to 69/70 Class I and gave 11/12 filtered Class II full spans. Keep G1 and its distribution. No evidence for a general winner with seven core clusters. All 510 CPU BF16 and FP32 native calls agreed. No H100 speed or convergence claim. [Per-row results](./2026-12-28_0818_codex_register-decoding-and-precision/results/predictions.json), [4,000 paired core bootstrap intervals](./2026-12-28_0818_codex_register-decoding-and-precision/results/metrics.json) and [endpoint diagnostic](./2026-12-28_0818_codex_register-decoding-and-precision/results/endpoints.json).
+
+## 2026-12-28 · G1 versus G3 joint register decoding and flank sensitivity
+
+Codex (GPT-6) · [Report and figure](./2026-12-28_0838_codex_g1-g3-register-sensitivity/README.md) · [Launcher](./2026-12-28_0838_codex_g1-g3-register-sensitivity/reproduce/launch.sh) · [Hashes and environment](./2026-12-28_0838_codex_g1-g3-register-sensitivity/reproduce/launch.json) · [Paired calls](./2026-12-28_0838_codex_g1-g3-register-sensitivity/results/paired.jsonl.gz)
+
+Frozen [Wave G](./2026-12-25_1415_antigravity_v9-wave-g-binding-interfaces/README.md) V14 checkpoints G1 and G3, 1,500 steps, batch 1,024, seed 42, EMA when present. The original training report records the weights and corpus. No additional training, pretraining, losses, teacher targets or affinity comparisons. Only Hitlist v16 structural validation scored core start and full span against the register distribution. The placeholder Kd was ignored. No censored or quantitative assay labels. TEST and blind cohorts stayed sealed for model selection (`test_accessed=false`). Revision `49e49c4b` with uncommitted scripts and reporting work. No model changes. One arm64 CPU thread, PyTorch 2.16.0, FP32 inference in batches of at most 16. No Modal GPU requested or allocated.
+
+All 70 Class I and 32 Class II rows were scored. Twenty Class II rows overlapped the 151 legacy structures by PDB ID, peptide or core after collapsing I/L for sequence comparisons. The other 12 comprise seven cores. Synthetic retention counted the original span under 32 paired uniform amino acid draws per core and end, extended outward by 1, 3, 5 or 10 positions. Each model saw 102 originals and 3,072 extensions. The table uses row counts on native structures and equal core weights on five-residue extensions. Extensions have no measured labels.
+
+| Decision | I span /70 | II filtered start /12 | II filtered span /12 | Five-residue retention | Top three |
+|---|---:|---:|---:|---:|---:|
+| G1 highest span | 69 | 12 | 12 | 80.2% | 87.4% |
+| G3 public formatter | 50 | 12 | 12 | 70.1% | 87.2% |
+| G3 marginal product on G1 span set | 69 | 12 | 11 | 70.0% | 85.6% |
+| G3 exact joint, all paths | 69 | 12 | 11 | 70.0% | 85.6% |
+| G3 joint on G1 span set | 69 | 12 | 11 | 70.0% | 85.6% |
+
+**Keep G1 and expose the entire posterior.** The joint decoder recovered all 19 long Class I spans. The whole-peptide baseline also scored 69/70, and both models missed the single annotated overhang. The [4GBX paper](https://pmc.ncbi.nlm.nih.gov/articles/PMC3530167/) describes a P2–P11 peptide lacking P1. A post-hoc sensitivity check excluding 4GBX left 11/11 native Class II spans for both and five-residue retention of 93.6% versus 81.7%. The primary gap across all seven cores was +10.2 points (4,000 paired bootstrap draws, 95% interval +2.2 to +19.3, four wins and three ties, exact sign p = 0.125). Repeated flanks do not resolve small-sample uncertainty. The [controls](./2026-12-28_0838_codex_g1-g3-register-sensitivity/results/controls.csv) include both the tether-flag and partial-occupancy sensitivities.
+
+The first pass took 14.56 s / 23.79 s for G1 / G3. A replay took 17.91 s / 34.56 s with tests in progress. G3 includes extra FP64 path analysis, so these times do not establish a speed ranking. Native calls matched the earlier archive. The joint posterior agreed with exhaustive enumeration of 1,177 paths on a short example and reproduced P1 and P9 marginals within 1e−6. Replayed predictions, all five tables and figure matched exactly.
