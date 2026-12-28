@@ -210,13 +210,26 @@ def test_aimd_sb_skip_ckpt_ramp_shrink_and_oom_latch() -> None:
     ctrl.on_step_ok(peak_vram_gb=44.0, total_vram_gb=80.0, batch_rows=5738, micro_batches=1)
     assert ctrl.sb_skip_ckpt_budget > 32768
     grown = ctrl.sb_skip_ckpt_budget
-    # High VRAM (>92%) -> shrinks sb_skip_ckpt_budget gently
+    # High VRAM (>92%) -> shrinks ONLY sb_skip_ckpt_budget (preserves micro_cap) & latches ceiling
     ctrl.on_step_ok(peak_vram_gb=75.0, total_vram_gb=80.0, batch_rows=5738, micro_batches=1)
     assert ctrl.sb_skip_ckpt_budget < grown
-    # OOM -> drops sb_skip_ckpt_budget immediately to 0 and latches max_safe_sb_skip_ckpt
+    assert ctrl.micro_cap == 12288
+    latched = ctrl.sb_skip_ckpt_budget
+    assert ctrl.max_safe_sb_skip_ckpt == latched
+    # Subsequent low-VRAM steps must NOT oscillate back above the latched ceiling
+    for _ in range(10):
+        ctrl.on_step_ok(peak_vram_gb=59.6, total_vram_gb=79.2, batch_rows=5746, micro_batches=1)
+    assert ctrl.sb_skip_ckpt_budget == latched
+    assert ctrl.micro_cap == 12288
+    # When sb_skip_ckpt_budget reaches 0, high VRAM then shrinks micro_cap
+    ctrl.sb_skip_ckpt_budget = 0
+    ctrl.on_step_ok(peak_vram_gb=75.0, total_vram_gb=80.0, batch_rows=5738, micro_batches=1)
+    assert ctrl.micro_cap < 12288
+    # Re-enable skip_ckpt briefly to verify OOM drops it immediately to 0 and latches
+    ctrl.sb_skip_ckpt_budget = 16384
     ctrl.on_oom(batch_rows=5738)
     assert ctrl.sb_skip_ckpt_budget == 0
-    assert ctrl.max_safe_sb_skip_ckpt < grown
+    assert ctrl.max_safe_sb_skip_ckpt <= 8192
 
 
 def test_fast_peptide_ms_collated_exact_forward_and_backward_parity() -> None:

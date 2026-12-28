@@ -1593,12 +1593,17 @@ class AdaptiveMicrobatchController:
         if frac > self.target_high:
             changed = False
             if self.sb_skip_ckpt_budget > 0:
+                # Re-enable shared-bank gradient checkpointing BEFORE ever shrinking
+                # micro_cap below batch_rows (splitting main into 2 microbatches forces
+                # Phase-B double forwards and recompiles). Latch max_safe_sb_skip_ckpt so
+                # AIMD converges once instead of oscillating into >target_high VRAM.
                 shrunk_sb = self._align_sb(int(self.sb_skip_ckpt_budget * 0.75))
                 if shrunk_sb >= self.sb_skip_ckpt_budget:
                     shrunk_sb = max(0, self.sb_skip_ckpt_budget - self.sb_skip_ckpt_step)
                 self.sb_skip_ckpt_budget = shrunk_sb
+                self.max_safe_sb_skip_ckpt = min(self.max_safe_sb_skip_ckpt, shrunk_sb)
                 changed = True
-            if self.micro_cap > self.min_cap:
+            elif self.micro_cap > self.min_cap:
                 new_cap = self._align(int(self.micro_cap * self.shrink_factor))
                 if new_cap < self.micro_cap:
                     self.micro_cap = new_cap
@@ -1608,7 +1613,10 @@ class AdaptiveMicrobatchController:
             return self.micro_cap
         if frac < self.target_low and self.steps_since_change >= self.probe_interval:
             if micro_batches > 1 and self.micro_cap < min(batch_rows, self.max_safe_cap):
-                ceiling = min(max(batch_rows, self.min_cap), self.max_safe_cap)
+                # Pad target ceiling up to the next 512-row boundary so ±20-row batch
+                # fluctuations cannot accidentally split a single-chunk batch into 2.
+                padded_rows = ((max(batch_rows, self.min_cap) + 511) // 512) * 512
+                ceiling = min(padded_rows, self.max_safe_cap)
                 grown = self._align(int(self.micro_cap * self.grow_factor))
                 if grown <= self.micro_cap:
                     grown = self._align(self.micro_cap + self.step_align)
@@ -1617,15 +1625,9 @@ class AdaptiveMicrobatchController:
                     self.micro_cap = new_cap
                     self.steps_since_change = 0
             elif self.sb_skip_ckpt_budget < self.max_safe_sb_skip_ckpt:
-                # Single-chunk microbatch is already saturated; ramp uncheckpointed shared-bank
-                # candidate budget into free VRAM to eliminate redundant backward recomputation!
-                grown_sb = (
-                    self._align_sb(int(self.sb_skip_ckpt_budget * self.grow_factor))
-                    if self.sb_skip_ckpt_budget > 0
-                    else self.sb_skip_ckpt_step
-                )
-                if grown_sb <= self.sb_skip_ckpt_budget:
-                    grown_sb = self.sb_skip_ckpt_budget + self.sb_skip_ckpt_step
+                # Single-chunk microbatch is already saturated; step uncheckpointed
+                # shared-bank candidates additively (+sb_skip_ckpt_step) into free VRAM.
+                grown_sb = self.sb_skip_ckpt_budget + self.sb_skip_ckpt_step
                 new_sb = min(self.max_safe_sb_skip_ckpt, grown_sb)
                 if new_sb > self.sb_skip_ckpt_budget:
                     self.sb_skip_ckpt_budget = new_sb
