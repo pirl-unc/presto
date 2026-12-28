@@ -31,6 +31,7 @@ Restores all 7 legacy ``models/presto.py`` generalities inside a strictly causal
 
 from __future__ import annotations
 
+from collections import ChainMap
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 import math
@@ -5094,6 +5095,22 @@ class ProteinPoolCNN(nn.Module):
         return self.out_proj(torch.cat([mean_p, max_p], dim=-1))
 
 
+class _PackedResidues(dict[str, torch.Tensor]):
+    """Per-encoding residue views plus the source tensors used for batched gathers."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.buckets: list[torch.Tensor] = []
+        self.locations: dict[str, tuple[int, int]] = {}
+
+    def add_bucket(self, sequences: Sequence[str], states: torch.Tensor) -> None:
+        bucket = len(self.buckets)
+        self.buckets.append(states)
+        for row, seq in enumerate(sequences):
+            self[seq] = states[row] if len(seq) == states.size(1) else states[row, : len(seq)]
+            self.locations[seq] = (bucket, row)
+
+
 class PrestoV8(nn.Module):
     """Unified, zero-sidecar, sequence-grounded causal latent DAG (Presto V8)."""
 
@@ -5139,9 +5156,6 @@ class PrestoV8(nn.Module):
         self.q0_arch = str(self.config.q0_arch)
         self.groove_grid_mode = str(self.config.groove_grid_mode)
         self._imgt_grid_slots: tuple[tuple[str, str], ...] | None = None
-        self._last_enc_state_id: int | None = None
-        self._last_enc_state_bkts: list[torch.Tensor] = []
-        self._last_enc_state_loc: dict[str, tuple[int, int]] = {}
         self._imgt_grid_indices: tuple[int, ...] | None = None
         self._imgt_grid_half1_count: int = 0
         self.q0_imgt_aa_emb: nn.Embedding | None = None
@@ -5860,24 +5874,15 @@ class PrestoV8(nn.Module):
     def _encode_all_collated(
         self,
         seqs_coll: Any,
-    ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+    ) -> tuple[dict[str, torch.Tensor], _PackedResidues]:
         """Run sequence encoders directly on pre-bucketed pinned token tensors."""
         pooled_map: dict[str, torch.Tensor] = {}
-        states_map: dict[str, torch.Tensor] = {}
-        state_bkts: list[torch.Tensor] = []
-        state_loc: dict[str, tuple[int, int]] = {}
-        for bkt_w, tok_t, b_seqs in seqs_coll.main_buckets:
+        states_map = _PackedResidues()
+        for _bkt_w, tok_t, b_seqs in seqs_coll.main_buckets:
             pooled, states = self.encoder(tok_t)
-            bkt_i = len(state_bkts)
-            state_bkts.append(states)
+            states_map.add_bucket(b_seqs, states)
             for i, s in enumerate(b_seqs):
                 pooled_map[s] = pooled[i]
-                ls = len(s)
-                states_map[s] = states[i] if ls == bkt_w else states[i, :ls]
-                state_loc[s] = (bkt_i, i)
-        self._last_enc_state_id = id(states_map)
-        self._last_enc_state_bkts = state_bkts
-        self._last_enc_state_loc = state_loc
         if self.aux_protein_encoder is not None:
             for _bkt_w, tok_t, b_seqs in seqs_coll.aux_buckets:
                 pooled_a = self.aux_protein_encoder(tok_t)
@@ -5971,20 +5976,15 @@ class PrestoV8(nn.Module):
         seqs: Sequence[str],
         *,
         aux_seqs: Sequence[str] | None = None,
-    ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+    ) -> tuple[dict[str, torch.Tensor], _PackedResidues]:
         dev = next(self.parameters()).device
         pooled_map: dict[str, torch.Tensor] = {}
-        states_map: dict[str, torch.Tensor] = {}
-        state_bkts: list[torch.Tensor] = []
-        state_loc: dict[str, tuple[int, int]] = {}
+        states_map = _PackedResidues()
 
         if self.aux_protein_encoder is None:
             all_in = (*seqs, *(aux_seqs or ())) if aux_seqs else seqs
             uniq = list(dict.fromkeys(s for s in all_in if s))
             if not uniq:
-                self._last_enc_state_id = id(states_map)
-                self._last_enc_state_bkts = state_bkts
-                self._last_enc_state_loc = state_loc
                 return pooled_map, states_map
             by_bkt: dict[int, list[str]] = {}
             for s in uniq:
@@ -5996,16 +5996,9 @@ class PrestoV8(nn.Module):
                     arr[i, : raw.size] = _AA_ASCII_LUT[raw]
                 tokens = torch.from_numpy(arr).to(device=dev, non_blocking=True)
                 pooled, states = self.encoder(tokens)
-                bkt_i = len(state_bkts)
-                state_bkts.append(states)
+                states_map.add_bucket(bucket, states)
                 for i, s in enumerate(bucket):
                     pooled_map[s] = pooled[i]
-                    ls = len(s)
-                    states_map[s] = states[i] if ls == bkt_w else states[i, :ls]
-                    state_loc[s] = (bkt_i, i)
-            self._last_enc_state_id = id(states_map)
-            self._last_enc_state_bkts = state_bkts
-            self._last_enc_state_loc = state_loc
             return pooled_map, states_map
 
         # Lean aligned encoder: compact 2-layer Transformer for peptides/TCRs, O(L) CNN for aux!
@@ -6021,16 +6014,9 @@ class PrestoV8(nn.Module):
                     arr[i, : raw.size] = _AA_ASCII_LUT[raw]
                 tokens = torch.from_numpy(arr).to(device=dev, non_blocking=True)
                 pooled, states = self.encoder(tokens)
-                bkt_i = len(state_bkts)
-                state_bkts.append(states)
+                states_map.add_bucket(bucket, states)
                 for i, s in enumerate(bucket):
                     pooled_map[s] = pooled[i]
-                    ls = len(s)
-                    states_map[s] = states[i] if ls == bkt_w else states[i, :ls]
-                    state_loc[s] = (bkt_i, i)
-        self._last_enc_state_id = id(states_map)
-        self._last_enc_state_bkts = state_bkts
-        self._last_enc_state_loc = state_loc
 
         uniq_aux = list(dict.fromkeys(s for s in (aux_seqs or ()) if s and s not in pooled_map))
         if uniq_aux:
@@ -6389,7 +6375,7 @@ class PrestoV8(nn.Module):
     ) -> dict[str, torch.Tensor]:
         """Compute strictly context-free intrinsic pMHC binding latent ``z_bind [P, d]``."""
         n_pairs = len(unique_pairs)
-        first_t = next(iter(enc_pooled.values()))
+        first_t = enc_pooled[unique_pairs[0][0]]
         dev, dt = first_t.device, first_t.dtype
         d = self.config.d_model
 
@@ -6496,15 +6482,14 @@ class PrestoV8(nn.Module):
                 pep_to_u[p_str] = ui
                 u_peps.append(p_str)
             pair_pep_idx.append(ui)
-        pair_pep_t = torch.tensor(pair_pep_idx, dtype=torch.long, device=dev)
         state_bkts_ref: Sequence[torch.Tensor] | None = None
         state_loc_ref: Mapping[str, tuple[int, int]] | None = None
         if precomputed_state_bkts is not None and precomputed_state_loc is not None:
             state_bkts_ref = precomputed_state_bkts
             state_loc_ref = precomputed_state_loc
-        elif getattr(self, "_last_enc_state_id", None) == id(enc_states):
-            state_bkts_ref = getattr(self, "_last_enc_state_bkts", None)
-            state_loc_ref = getattr(self, "_last_enc_state_loc", None)
+        elif isinstance(enc_states, _PackedResidues):
+            state_bkts_ref = enc_states.buckets
+            state_loc_ref = enc_states.locations
         use_bkt_gather = (
             bool(state_bkts_ref)
             and state_loc_ref is not None
@@ -6537,6 +6522,7 @@ class PrestoV8(nn.Module):
             )
             p_bank = u_cat.index_select(0, pair_cat_t)
         else:
+            pair_pep_t = torch.tensor(pair_pep_idx, dtype=torch.long, device=dev)
             u_padded = [
                 (
                     enc_states[p_str]
@@ -8969,12 +8955,12 @@ class PrestoV8(nn.Module):
 
         # 1. Encode U_d unique bank decoy peptides ONCE (main + dedicated MS + N/C flanks)
         enc_pooled_d, enc_states_d = self._encode_all_collated(sb_d.seq_buckets)
-        sb_state_bkts = tuple(self._last_enc_state_bkts)
-        sb_state_loc = dict(self._last_enc_state_loc)
-        enc_pooled_all = {**cache["enc_pooled"], **enc_pooled_d}
-        enc_states_all = {**cache["enc_states"], **enc_states_d}
-        # Keep fast contiguous bucket-gather active for all decoy peptides (zero Python F.pad!).
-        self._last_enc_state_id = id(enc_states_all)
+        # Both the forward and checkpoint replay use this bank's own tensors and
+        # row locations, even when another batch has since used the encoder.
+        sb_state_bkts = tuple(enc_states_d.buckets)
+        sb_state_loc = enc_states_d.locations
+        enc_pooled_all = ChainMap(enc_pooled_d, cache["enc_pooled"])
+        enc_states_all = ChainMap(enc_states_d, cache["enc_states"])
 
         # 2. Intrinsic pMHC binding on U_pair unique (decoy, allele) pairs ONLY (chunk-safe!)
         n_pairs_total = len(sb_d.binding.unique_pairs)

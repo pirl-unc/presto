@@ -454,6 +454,9 @@ def test_chunked_checkpointed_shared_bank_and_multichunk_train_step_exact_parity
         < 1e-5
     )
     sb_ref["neg_obs_logits"].sum().backward()
+    # Force replay after an unrelated encoding. The diagnostic must be set anew.
+    model_chk._encode_all(["ACDEFG"])
+    model_chk._last_bind_used_bkt_gather = False
     sb_chk["neg_obs_logits"].sum().backward()
     assert getattr(model_chk, "_last_bind_used_bkt_gather", False) is True
     max_rel_diff = 0.0
@@ -688,3 +691,27 @@ def test_shared_bank_parent_length_matching_and_aimd_transient_recovery() -> Non
     # Real OOM still permanently latches max_safe_cap
     c_oom = ctrl.on_oom()
     assert ctrl.max_safe_cap == c_oom
+
+
+def test_residue_buckets_survive_intervening_encode_and_match_plain_mapping() -> None:
+    torch.manual_seed(31)
+    model = _make_model().eval()
+    a, b, d, q = _make_mhc_catalog()
+    sequences = ["A" * 8, "G" * 21, "A" * 8, "C" * 11]
+    pairs = [
+        (seq, mhc.groove1, mhc.groove2, mhc.grooves_on_same_chain)
+        for seq, mhc in zip(sequences, (a, d, b, q), strict=True)
+    ]
+    pooled, states = model._encode_all(sequences)
+    assert len(states.buckets) > 1
+    model._encode_all(["ACDEFG"])
+    fast = model._encode_binding_pairs(pairs, pooled, states)["z_bind"]
+    assert model._last_bind_used_bkt_gather
+    reference = model._encode_binding_pairs(pairs, pooled, dict(states))["z_bind"]
+    assert not model._last_bind_used_bkt_gather
+    torch.testing.assert_close(fast, reference)
+    grad = torch.randn_like(fast)
+    torch.testing.assert_close(
+        torch.autograd.grad(fast, states.buckets, grad),
+        torch.autograd.grad(reference, states.buckets, grad),
+    )

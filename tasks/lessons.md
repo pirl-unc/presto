@@ -2,6 +2,9 @@
 
 ## 2026-12-28
 
+- Keep packed tensors and row locations with the encoder result. Dictionary identity cannot establish ownership after combining batches. Test checkpoint replay after an unrelated encoder call.
+- Before copying a sequence per register, check which weights depend only on length and offset. Share those projections and test output order, gradients and allocation shapes against the original equations, including flank and interpolated windows.
+
 - **Keep Antigravity plans, ideas, and backlog under `experiments/agents/antigravity/` — never under `experiments/agents/claude/`:** `AGENTS.md` Rule 11 listed `codex/` and `claude/` as historical examples before Antigravity joined the repo; always create and use `experiments/agents/antigravity/{plans,ideas.md,todo.md}` for Antigravity work so per-agent provenance matches our `*_antigravity_*` experiment directories cleanly.
 
 ## 2026-12-27 architecture census & peer-review discipline

@@ -13067,3 +13067,25 @@ Scope is an architecture specification for the Hitlist panel. Use the Wave I v15
 - Compared each catalogue section to the categorical metadata in v15 and v16. All 15 pMHC, 12 processing and 15 receptor names, all six comparison types and the measurement fields in both MS tables were accounted for. The 40 distinct names and 57 table–endpoint–unit combinations include unsupported records. The current runner has no evidence here of a completed 25–35M shared-encoder comparison.
 - Verified five diagrams for referenced nodes, local documentation links and whitespace. Checked the interactive diagram statically and exercised 66 selections and state restoration with a simulated DOM. Visual rendering in the client was not checked.
 - Ran `./test.sh` on register output, dual processing, MS factorization, gradient isolation, simultaneous panel and V9 interface tests. All 11 passed. Repository `./lint.sh` stopped at 832 existing Ruff errors in Python scripts. No Python code was edited. No unpublished result was independently reproduced.
+
+## 2026-12-28 · Wave J shared-bank gather and sliding-register memory
+
+Scope is the current V9 runner using PrestoV8 at f525e549, integrated on c17409da. Preserve checkpoint keys, encoder calls, dropout, every placement and class-independent scoring. No edits to run configs, training data, live jobs or checkpoint storage. Compare execution with the existing definition using software fixtures.
+
+- [x] Attach residue buckets and row locations to their encoding. Pass the decoy layout explicitly through both bank branches, keep parent states available for MHC lookup and preserve plain mapping compatibility. Remove the mutable model-wide ID check. Prove checkpoint replay takes the packed path after another encode, with mixed lengths, repeated peptides, ordinary mapping reference, and output/parameter-gradient comparisons.
+- [x] Replace the candidate-by-padded-length-by-hidden tensor. Group pairs by peptide length, share the original soft core weights across equal lengths, and compute all windows with batched matrix products. Restore pair-major candidate order before allele interactions. Preserve the direct pocket projection, terminal adjacency, plain and rim-weighted flank means, 8-mer/long bulges, exact empty-flank gates and occupancy weights. Do not prune registers.
+- [ ] Check old-equation vs grouped outputs, ordering, gradient parity and absence of the expanded tensor, including mixed lengths to 42, alleles and chunked backward. Run ./lint.sh, targeted tests and serial ./test.sh. Document what changed and limitations. Publish the tested changes locally without disturbing unrelated work.
+
+### Integration check
+
+The active checkout now has concurrent shared-bank edits to gather, reuse groove surfaces and sort pairs. Keep the grouped projection in a separate commit that applies independently of the gather change. Skip reorder operations for already sorted inputs. Verify a composite checkout with the parallel edits and preserve their ownership and unstaged state.
+
+Use Neon's checkpoint tensor arguments and precomputed groove surfaces from c17409da. Replace the transient global dictionary ID / last bucket storage with the packed residue mapping used by the independent branch. Preserve the existing gather diagnostic, negative ordering and training options. Investigate any failures on the clean baseline before deciding whether further edits are in scope.
+
+### Baseline checks
+
+All three failures in the first serial run also fail on an untouched c17409da checkout. Keep their repairs separate from the register implementation.
+
+- [ ] Bring the existing one-field resolution guard and regression check over from 31c0e2a1. Reconcile the outdated single-chain test with the loader contract from the earlier integration, keeping no-chain rejection.
+- [ ] Route the isolated peptide profiler's backward pass through the trainer's scaled/unscaled loss helper. Preserve the no-independent-trainer test and the measured phase boundary.
+- [ ] Verify the original failures and full suite on the combined local branch, then record the results.
