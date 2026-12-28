@@ -1,0 +1,394 @@
+"""Unit & exact-parity tests for Async Shared-Bank 50:1 Negative Engine & Hard-Decoy Replay."""
+
+from __future__ import annotations
+
+import random
+
+import torch
+
+from presto.data.modular import (
+    Component,
+    Context,
+    Exposure,
+    MHCInput,
+    Observation,
+)
+from presto.data.tensor_batch import collate_observations_to_v8_batch
+from presto.models.presto_v8 import PrestoV8, PrestoV8Config
+from presto.training.on_the_fly_decoys import OnTheFlyElutionDecoySampler
+from presto.training.shared_bank_negatives import SharedBankNegativeEngine
+from presto.training.train_v8 import build_v8_optimizer, train_step_v8
+
+
+def _tiny_proteome() -> dict[str, str]:
+    aa = "ACDEFGHIKLMNPQRSTVWY"
+    rng = random.Random(2026)
+    out: dict[str, str] = {}
+    for i in range(40):
+        out[f"P{i:03d}"] = "".join(rng.choice(aa) for _ in range(180))
+    return out
+
+
+def _make_mhc_catalog() -> tuple[MHCInput, MHCInput, MHCInput, MHCInput]:
+    g1_a = (
+        "GSHSMRYFFTSVSRPGRGEPRFIAVGYVDDTQFVRFDSDAASQRMEPRAPWIEQEGPEYWDGETRKVKAHSQTHRVDLGTLRGYYNQSEA"
+    )
+    g2_a = (
+        "GSHTVQRMYGCDVGSDWRFLRGYHQYAYDGKDYIALKEDLRSWTAADMAAQTTKHKWEAAHVAEQLRAYLEGTCVEWLRRYLENGKETL"
+        "QRTD"
+    )
+    g1_b = (
+        "GSHSMRYFYTAMSRPGRGEPRFISVGYVDDTQFVRFDSDAASPREEPRAPWIEQEGPEYWDRNTQIFKTNTQTDRESLRNLRGYYNQSEA"
+    )
+    g2_b = (
+        "GSHTLQSMYGCDVGPDGRLLRGHNQYAYDGKDYIALNEDLRSWTAADTAAQITQRKWEAARVAEQDRAYLEGTCVEWLRRYLENGKDTL"
+        "ERAD"
+    )
+    g1_d = "IKEEHVIIQAEFYLNPDQSGEFMFDFDGDEIFHVDMAKKETVWRLEEFGRFASFEAQGALANIAVDKANLEIMTKRSNYTPITN"
+    g2_d = (
+        "GDTRPRFLWQLKFECHFFNGTERVRLLERCIYNQEESVRFDSDVGEYRAVTELGRPDAEYWNSQKDLLEQRRAAVDTYCRHNYGVGESF"
+        "TVQRR"
+    )
+    g1_q = "EDIVADHVASCGVNLYQFYGPSGQYTHEFDGDEEFYVDLERKETAWRWPEFSKFGGFDPQGALRNMAVAKHNLNIMIKRYNSTAATN"
+    g2_q = (
+        "RDSPEDFVYQFKGLCYFTNGTERVRGVTRHIYNREEYVRFDSDVGVYRAVTPQGRPVAEYWNSQKEVLERTRAELDTVCRHNYQLELRT"
+        "TLQRR"
+    )
+    return (
+        MHCInput(mhc_class="I", groove1=g1_a, groove2=g2_a, grooves_on_same_chain=True),
+        MHCInput(mhc_class="I", groove1=g1_b, groove2=g2_b, grooves_on_same_chain=True),
+        MHCInput(mhc_class="II", groove1=g1_d, groove2=g2_d, grooves_on_same_chain=False),
+        MHCInput(mhc_class="II", groove1=g1_q, groove2=g2_q, grooves_on_same_chain=False),
+    )
+
+
+def _make_sample_rows() -> list[Observation]:
+    a02, b08, dr1, dq3 = _make_mhc_catalog()
+    return [
+        # Monoallelic Class I positive with DDA orbitrap + flanks + expression
+        Observation(
+            observation_id="pos_c1_mono",
+            endpoint="elution_observation",
+            source="unit_test",
+            peptide="GILGFVFTL",
+            mhc=(a02,),
+            value=1.0,
+            unit="binary",
+            context=Context(
+                cell_type="melanoma",
+                source_n="KLTN",
+                source_c="TVPS",
+                source_expression=45.0,
+                source_expression_unit="tpm",
+                ms_assay={"acquisition_scheme": "dda", "alkylation_state": "alkylated"},
+            ),
+        ),
+        # Polyallelic 2-allele Class I positive with IFN-gamma + DIA
+        Observation(
+            observation_id="pos_c1_poly",
+            endpoint="elution_observation",
+            source="unit_test",
+            peptide="NLVPMVATV",
+            mhc=(a02, b08),
+            value=1.0,
+            unit="binary",
+            context=Context(
+                cell_type="b_cell",
+                cytokines={
+                    "IFNG": Exposure(state="present", dose=10.0, unit="ng/mL", duration_hours=24.0)
+                },
+                components={"ERAP1": Component(state="lost")},
+                source_n="AAAA",
+                source_c="GGGG",
+                ms_assay={"acquisition_scheme": "dia", "alkylation_state": "unalkylated"},
+            ),
+        ),
+        # Polyallelic Class II positive with missing flanks (tests mirror_parent_flank_missingness)
+        Observation(
+            observation_id="pos_c2_poly",
+            endpoint="elution_observation",
+            source="unit_test",
+            peptide="PKYVKQNTLKLAT",
+            mhc=(dr1, dq3),
+            value=1.0,
+            unit="binary",
+            context=Context(
+                cell_type="dendritic_cell",
+                source_n="",
+                source_c="",
+                ms_assay={"acquisition_scheme": "dda", "alkylation_state": "open_cysteinylation"},
+            ),
+        ),
+        # Exogenous peptide-pulsed Class I positive (delivery="peptide")
+        Observation(
+            observation_id="pos_c1_exog",
+            endpoint="elution_observation",
+            source="unit_test",
+            peptide="ELAGIGILTV",
+            mhc=(a02,),
+            value=1.0,
+            unit="binary",
+            context=Context(
+                delivery="peptide",
+                source_n="MMMM",
+                source_c="VVVV",
+                ms_assay={"acquisition_scheme": "dda", "alkylation_state": "alkylated"},
+            ),
+        ),
+    ]
+
+
+def _make_model(*, use_erap: bool = False) -> PrestoV8:
+    cfg = PrestoV8Config(
+        d_model=64,
+        n_layers=2,
+        n_heads=4,
+        d_ff=128,
+        dropout=0.0,
+        q0_arch="sliding_softpocket",
+        groove_grid_mode="imgt_groove87",
+        use_streamlined_groove_surface=True,
+        dedicated_ms_encoder=True,
+        detach_q5_upstream=True,
+        distinct_binding_assay_heads=True,
+        use_dual_processing=True,
+        q5_tcr_kir_rim=True,
+        direct_pocket_bilinear=True,
+        physical_mz_im=True,
+        topology_split_presentation=True,
+        openness_gated_pres_ctx=True,
+        thermodynamic_half_life_anchor=True,
+        recog_supply_anchor=True,
+        recog_peptide_tcr_surface=True,
+        use_mechanistic_erap_module=use_erap,
+        separate_lab_digestion=True,
+        enable_identity_heads=False,
+    )
+    model = PrestoV8(cfg)
+    model.eval()
+    return model
+
+
+def test_shared_bank_exact_parity_with_independent_forward_batch() -> None:
+    """Every [N_pos, K_neg] shared-bank score must match independent forward_batch (<1e-5)."""
+    for use_erap in (False, True):
+        torch.manual_seed(17)
+        model = _make_model(use_erap=use_erap)
+        rows = _make_sample_rows()
+        otf = OnTheFlyElutionDecoySampler(
+            proteins_by_id=_tiny_proteome(),
+            k_uniform=4,
+            k_same_protein=0,
+            k_hard=0,
+            apply_to_all_elution_positives=True,
+        )
+        engine = SharedBankNegativeEngine(
+            otf,
+            k_neg=12,
+            k_hard=4,
+            bank_size_per_class=24,
+            n_disjoint_sets=8,
+        )
+        coll = collate_observations_to_v8_batch(rows, model, training=False)
+        sb = engine.build_collated_bank(
+            rows, model, random.Random(101), step=1, total_steps=100, training=False
+        )
+        assert sb is not None
+
+        with torch.no_grad():
+            main_out = model.forward_collated(coll, return_shared_bank_cache=True)
+            sb_out = model.forward_shared_bank_decoys(sb, main_out=main_out)
+
+        # Materialize the exact same decoy Observations independently and score via forward_batch
+        indep_obs: list[Observation] = []
+        slot_coords: list[tuple[int, int]] = []
+        n_pos = int(sb.pos_row_indices.numel())
+        k_neg = int(sb.k_neg)
+        # Reconstruct exact decoy per (slot, j) from cand_pres_idx
+        pres_dctx = sb.pres_dctx_idx.tolist()
+        dctx_dec = sb.dctx_decoy_idx.tolist()
+        dctx_expr = sb.dctx_expr_vals.squeeze(-1).tolist()
+        slot_to_dctx: dict[tuple[int, int], int] = {}
+        for ps, ns, pri in zip(
+            sb.cand_pos_slot.tolist(),
+            sb.cand_neg_slot.tolist(),
+            sb.cand_pres_idx.tolist(),
+            strict=True,
+        ):
+            slot_to_dctx[(ps, ns)] = pres_dctx[pri]
+
+        for slot_i in range(n_pos):
+            p_row = rows[int(sb.pos_row_indices[slot_i].item())]
+            for j in range(k_neg):
+                if not bool(sb.pos_neg_valid[slot_i, j].item()):
+                    continue
+                dci = slot_to_dctx[(slot_i, j)]
+                dec_e = sb.unique_decoys[dctx_dec[dci]]
+                expr_v = dctx_expr[dci]
+                p_ctx = p_row.context
+                indep_obs.append(
+                    Observation(
+                        observation_id=f"ref:{slot_i}:{j}",
+                        endpoint="elution_observation",
+                        source="ref",
+                        peptide=dec_e.peptide,
+                        mhc=p_row.mhc,
+                        value=0.0,
+                        unit="binary",
+                        context=Context(
+                            cell_type=p_ctx.cell_type,
+                            cell_type_override=p_ctx.cell_type_override,
+                            components=p_ctx.components,
+                            component_overrides=p_ctx.component_overrides,
+                            cytokines=p_ctx.cytokines,
+                            cytokine_overrides=p_ctx.cytokine_overrides,
+                            interventions=p_ctx.interventions,
+                            intervention_overrides=p_ctx.intervention_overrides,
+                            delivery=p_ctx.delivery,
+                            enzyme=p_ctx.enzyme,
+                            source_n=dec_e.source_n,
+                            source_c=dec_e.source_c,
+                            n_terminus=dec_e.n_terminus,
+                            c_terminus=dec_e.c_terminus,
+                            source_expression=expr_v if expr_v > 0.0 else None,
+                            source_expression_unit="log1p_tpm",
+                            source_localization=dec_e.source_localization,
+                            ms_assay=p_ctx.ms_assay,
+                        ),
+                        provenance=p_row.provenance,
+                    )
+                )
+                slot_coords.append((slot_i, j))
+
+        with torch.no_grad():
+            ref_out = model.forward_batch(indep_obs, compute_receptors=False)
+        ref_obs_mu = ref_out["row_obs_mu"]
+        ref_pres_mu = ref_out["row_pres_mu"]
+        max_obs_err = 0.0
+        max_pres_err = 0.0
+        for idx, (slot_i, j) in enumerate(slot_coords):
+            e_obs = float((sb_out["neg_obs_logits"][slot_i, j] - ref_obs_mu[idx]).abs().item())
+            e_pres = float((sb_out["neg_pres_logits"][slot_i, j] - ref_pres_mu[idx]).abs().item())
+            max_obs_err = max(max_obs_err, e_obs)
+            max_pres_err = max(max_pres_err, e_pres)
+        assert max_obs_err < 1e-5, f"use_erap={use_erap} max_obs_err={max_obs_err}"
+        assert max_pres_err < 1e-5, f"use_erap={use_erap} max_pres_err={max_pres_err}"
+
+
+def test_rotating_disjoint_sets_zero_overlap_and_zero_pass_hard_replay() -> None:
+    """Consecutive rotating negative sets are disjoint and zero-pass replay feeds step 2."""
+    torch.manual_seed(29)
+    model = _make_model(use_erap=False)
+    rows = _make_sample_rows()
+    otf = OnTheFlyElutionDecoySampler(
+        proteins_by_id=_tiny_proteome(),
+        k_uniform=4,
+        k_same_protein=0,
+        k_hard=0,
+        apply_to_all_elution_positives=True,
+    )
+    engine = SharedBankNegativeEngine(
+        otf,
+        k_neg=50,
+        k_hard=8,
+        bank_size_per_class=64,
+        n_disjoint_sets=8,
+    )
+
+    # Check disjoint protein coverage across consecutive rotating sets
+    b1 = engine._draw_rotating_bank(
+        "I", "default", random.Random(1), set_idx=0, target_size=32, exclude_il=set()
+    )
+    b2 = engine._draw_rotating_bank(
+        "I", "default", random.Random(2), set_idx=1, target_size=32, exclude_il=set()
+    )
+    pids1 = {e.protein_id for e in b1}
+    pids2 = {e.protein_id for e in b2}
+    assert pids1 and pids2 and pids1.isdisjoint(pids2)
+
+    # Step 1: cache starts empty (0 hard assigned), train_step_v8 updates cache with 0 extra pass
+    opt = build_v8_optimizer(model, lr=1e-3)
+    sb1 = engine.build_collated_bank(rows, model, random.Random(11), step=1, total_steps=100)
+    assert sb1 is not None
+    assert sb1.n_hard_assigned == 0
+    assert sb1.n_fresh_assigned == len(rows) * 50
+
+    coll1 = collate_observations_to_v8_batch(rows, model, training=True)
+    m1 = train_step_v8(
+        model,
+        opt,
+        rows,
+        collated_batch=coll1,
+        shared_bank_batch=sb1,
+        shared_bank_engine=engine,
+        neg_focal_gamma=0.0,
+        elution_listwise_weight=0.25,
+    )
+    assert m1["sb_hard_pushed"] > 0
+    assert engine.hard_cache.stats()["cached_alleles"] == 4
+    assert engine.hard_cache.stats()["cached_entries"] > 0
+    assert m1["loss_sb_infonce"] > 0.0
+
+    # Verify gradients flowed cleanly into binding, processing, presentation, and MS backbone
+    assert model.q0_sliding_head is not None
+    assert model.ms_backbone is not None
+    assert any(
+        p.grad is not None and float(p.grad.abs().max()) > 0
+        for p in model.q0_sliding_head.parameters()
+    )
+    assert any(
+        p.grad is not None and float(p.grad.abs().max()) > 0
+        for p in model.pres_interact.parameters()
+    )
+    assert any(
+        p.grad is not None and float(p.grad.abs().max()) > 0 for p in model.ms_backbone.parameters()
+    )
+
+    # Step 2: async CPU worker automatically mixes replayed hard decoys + fresh rotating bank!
+    sb2 = engine.build_collated_bank(rows, model, random.Random(12), step=2, total_steps=100)
+    assert sb2 is not None
+    assert sb2.set_idx == 1
+    assert sb2.n_hard_assigned > 0
+    assert sb2.n_hard_assigned + sb2.n_fresh_assigned == len(rows) * 50
+    # Verify NO batch positive leaked into any decoy slot
+    pos_ils = {r.peptide.replace("I", "L") for r in rows}
+    assert all(e.il_key not in pos_ils for e in sb2.unique_decoys)
+
+
+def test_conformer_sequence_encoder_bucket_invariance_and_grads() -> None:
+    """Conformer depthwise conv (k=3, k=5) is invariant to FixedBucketPadder pad width."""
+    from presto.models.encoders import ConformerConvModule, SequenceEncoder
+
+    for k in (3, 5):
+        torch.manual_seed(41 + k)
+        enc = SequenceEncoder(
+            d_model=64,
+            n_layers=2,
+            n_heads=4,
+            d_ff=128,
+            dropout=0.0,
+            vocab_size=21,
+            conformer_kernel_size=k,
+        )
+        # Non-zero init pw_out to genuinely exercise conv receptive field across boundaries
+        assert enc.conformer_convs is not None
+        for blk in enc.conformer_convs:
+            assert isinstance(blk, ConformerConvModule)
+            torch.nn.init.normal_(blk.pw_out.weight, std=0.1)
+        enc.eval()
+        # Same 9-mer padded to bucket width 16 vs bucket width 32
+        x16 = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8, 9] + [0] * 7], dtype=torch.long)
+        x32 = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8, 9] + [0] * 23], dtype=torch.long)
+        with torch.no_grad():
+            p16, h16 = enc(x16)
+            p32, h32 = enc(x32)
+        assert float((p16 - p32).abs().max().item()) < 1e-5
+        assert float((h16[:, :9] - h32[:, :9]).abs().max().item()) < 1e-5
+
+        enc.train()
+        p_tr, _ = enc(x16)
+        p_tr.sum().backward()
+        assert any(
+            p.grad is not None and float(p.grad.abs().max()) > 0
+            for p in enc.conformer_convs.parameters()
+        )

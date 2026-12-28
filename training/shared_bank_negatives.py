@@ -1,0 +1,992 @@
+"""Async Shared-Bank 50:1 Negative Engine & Zero-Extra-Forward-Pass Hard-Decoy Replay (#282).
+
+Solves two bottlenecks simultaneously for immunopeptidomics MS elution training:
+
+1. **Shared-Bank Deduplicated 50:1 (or 32:1–64:1) Negatives (100% async on CPU):**
+   - Partitions the background proteome into ``N_sets`` (default ``500``) HLApollo-style
+     disjoint rotating negative sets so consecutive steps/epochs sweep millions of unique
+     proteome peptides without memorizing false negatives.
+   - Inside ``StepPrefetcher`` on CPU, draws a rotating length-stratified bank per active
+     ``(mhc_class, species)`` group plus per-allele replayed hard decoys, and pre-collates
+     only the deduplicated unique bank peptides (``~200–400``), unique ``(decoy, allele)``
+     binding pairs (``~4k–7k`` at ``bs=2048`` — smaller than ``10:1`` independent decoys!),
+     unique ``(decoy, ctx)`` processing contexts, and unique ``(decoy, ms_assay)`` pairs into
+     pinned ``CollatedSharedBankDecoys`` tensors.
+   - On GPU, ``PrestoV8.forward_shared_bank_decoys`` computes exact ``logmeanexp`` polyallelic
+     surface presentation + MS detection bias into a ``[N_pos, K_neg]`` tensor (exact ``<1e-5``
+     parity with independent ``forward_batch``), feeding true ``(K_neg + 1)``-way in-bag
+     InfoNCE/ListNet + Bayes-calibrated BCE with exact gradients and false-negative masking.
+
+2. **Zero-Extra-Forward-Pass Hard-Decoy Replay (0 ms synchronous GPU mining):**
+   - Eliminates synchronous GPU ``select_hard_decoys_shared_bank`` passes completely.
+   - At the end of every step, takes detached presentation logits already computed on all bank
+     ``(decoy, allele)`` pairs during the normal forward pass and pushes top-K false positives
+     per unique allele into a thread-safe ``HardDecoyReplayCache`` (``<0.5 ms`` CPU transfer).
+   - Subsequent steps asynchronously mix replayed hard decoys with fresh rotating proteome
+     bank decoys (e.g., ``42`` fresh + ``8`` hard = ``50:1``) right inside ``StepPrefetcher``.
+"""
+
+from __future__ import annotations
+
+from collections import OrderedDict, deque
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+import math
+import random
+import threading
+from typing import Any
+
+import numpy as np
+import torch
+
+from ..data.modular import Context, Observation
+from ..data.tensor_batch import (
+    CollatedBindingPairs,
+    CollatedJunctions,
+    CollatedSeqBuckets,
+    _cached_surface_alignment,
+    _pin,
+    _tokenize_seq_buckets,
+)
+from ..models.ms_assay import canonicalize_ms_assay_context, infer_ms_acquisition_paradigm
+from .on_the_fly_decoys import OnTheFlyElutionDecoySampler, _il_key
+
+_MS_PARADIGM_TO_IDX: dict[str, int] = {"unknown": 0, "dda": 1, "dia": 2, "targeted": 3}
+
+
+@dataclass(frozen=True, slots=True)
+class BankDecoyEntry:
+    """Compact CPU descriptor of a single proteome or replayed hard decoy peptide."""
+
+    peptide: str
+    il_key: str
+    source_n: str
+    source_c: str
+    n_terminus: bool
+    c_terminus: bool
+    protein_id: str
+    species: str = ""
+    source_localization: str = ""
+
+
+class HardDecoyReplayCache:
+    """Thread-safe per-allele ring buffer fed by detached bank scores (0 ms extra GPU pass)."""
+
+    def __init__(self, *, max_alleles: int = 4096, ring_size: int = 64) -> None:
+        self.max_alleles = max(16, int(max_alleles))
+        self.ring_size = max(4, int(ring_size))
+        self._lock = threading.RLock()
+        self._by_allele: OrderedDict[tuple[str, str, bool | None], deque[BankDecoyEntry]] = (
+            OrderedDict()
+        )
+        self._total_pushes: int = 0
+
+    def push_allele_hits(
+        self,
+        updates: Mapping[tuple[str, str, bool | None], Sequence[BankDecoyEntry]],
+    ) -> int:
+        """Insert newly scored high-logit false-positive decoys into each allele's ring buffer."""
+        n_added = 0
+        with self._lock:
+            for akey, entries in updates.items():
+                if not entries:
+                    continue
+                dq = self._by_allele.get(akey)
+                if dq is None:
+                    dq = deque(maxlen=self.ring_size)
+                    self._by_allele[akey] = dq
+                else:
+                    self._by_allele.move_to_end(akey)
+                existing = {e.il_key for e in dq}
+                for entry in entries:
+                    if entry.il_key in existing:
+                        continue
+                    if len(dq) == dq.maxlen and dq:
+                        evicted = dq.popleft()
+                        existing.discard(evicted.il_key)
+                    dq.append(entry)
+                    existing.add(entry.il_key)
+                    n_added += 1
+            while len(self._by_allele) > self.max_alleles:
+                self._by_allele.popitem(last=False)
+            self._total_pushes += n_added
+        return n_added
+
+    def sample_for_alleles(
+        self,
+        allele_keys: Sequence[tuple[str, str, bool | None]],
+        rng: random.Random,
+        *,
+        k_hard: int,
+        exclude_il_keys: frozenset[str] | set[str],
+        allowed_lengths: frozenset[int] | None = None,
+    ) -> list[BankDecoyEntry]:
+        """Draw up to ``k_hard`` unique replayed hard decoys across a positive's MHC alleles."""
+        if k_hard <= 0 or not allele_keys:
+            return []
+        candidates: list[BankDecoyEntry] = []
+        with self._lock:
+            for akey in allele_keys:
+                dq = self._by_allele.get(akey)
+                if dq:
+                    candidates.extend(dq)
+        if not candidates:
+            return []
+        rng.shuffle(candidates)
+        out: list[BankDecoyEntry] = []
+        seen: set[str] = set(exclude_il_keys)
+        for entry in candidates:
+            if len(out) >= k_hard:
+                break
+            if entry.il_key in seen:
+                continue
+            if allowed_lengths is not None and len(entry.peptide) not in allowed_lengths:
+                continue
+            seen.add(entry.il_key)
+            out.append(entry)
+        return out
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            n_entries = sum(len(dq) for dq in self._by_allele.values())
+            return {
+                "cached_alleles": len(self._by_allele),
+                "cached_entries": n_entries,
+                "total_pushes": self._total_pushes,
+            }
+
+
+@dataclass(frozen=True)
+class CollatedSharedBankDecoys:
+    """Pinned tensor bundle for deduplicated ``K_neg:1`` shared-bank elution scoring."""
+
+    pos_row_indices: torch.Tensor  # (N_pos,) int64 into main batch
+    k_neg: int
+    unique_decoys: tuple[BankDecoyEntry, ...]  # (U_d,)
+    decoy_peptides: tuple[str, ...]  # (U_d,)
+    seq_buckets: CollatedSeqBuckets
+    junctions: CollatedJunctions
+    decoy_loc_ids: torch.Tensor  # (U_d,) int64
+    binding: CollatedBindingPairs  # unique (decoy, allele) pairs (U_pair,)
+    pair_decoy_idx: torch.Tensor  # (U_pair,) int64 into U_d
+    pair_allele_idx: torch.Tensor  # (U_pair,) int64 into U_a
+    unique_allele_keys: tuple[tuple[str, str, bool | None], ...]  # (U_a,)
+    unique_mhc4d_keys: tuple[tuple[str, str, str | None, str | None], ...]  # (U_m4,)
+    dctx_decoy_idx: torch.Tensor  # (U_dctx,) int64 into U_d
+    dctx_parent_row: torch.Tensor  # (U_dctx,) int64 into main batch
+    dctx_expr_vals: torch.Tensor  # (U_dctx, 1) float32
+    dctx_is_endog: torch.Tensor  # (U_dctx,) float32
+    dctx_erap_obs: tuple[Observation, ...] | None  # populated only if model.erap_kinetics
+    pres_pair_idx: torch.Tensor  # (U_pres,) int64 into U_pair
+    pres_dctx_idx: torch.Tensor  # (U_pres,) int64 into U_dctx
+    pres_mhc4d_idx: torch.Tensor  # (U_pres,) int64 into U_m4
+    dms_decoy_idx: torch.Tensor  # (U_dms,) int64 into U_d
+    dms_parent_row: torch.Tensor  # (U_dms,) int64 into main batch
+    cand_pos_slot: torch.Tensor  # (N_cand,) int64 in [0, N_pos)
+    cand_neg_slot: torch.Tensor  # (N_cand,) int64 in [0, K_neg)
+    cand_pres_idx: torch.Tensor  # (N_cand,) int64 in [0, U_pres)
+    pos_neg_dms_idx: torch.Tensor  # (N_pos, K_neg) int64 in [0, U_dms)
+    pos_neg_valid: torch.Tensor  # (N_pos, K_neg) bool
+    pos_neg_weight: torch.Tensor  # (N_pos, K_neg) float32
+    pos_neg_is_hard: torch.Tensor  # (N_pos, K_neg) bool
+    set_idx: int
+    n_hard_assigned: int
+    n_fresh_assigned: int
+
+    def to(
+        self, device: torch.device | str, *, non_blocking: bool = False
+    ) -> CollatedSharedBankDecoys:
+        return CollatedSharedBankDecoys(
+            pos_row_indices=self.pos_row_indices.to(device=device, non_blocking=non_blocking),
+            k_neg=self.k_neg,
+            unique_decoys=self.unique_decoys,
+            decoy_peptides=self.decoy_peptides,
+            seq_buckets=self.seq_buckets.to(device, non_blocking=non_blocking),
+            junctions=self.junctions.to(device, non_blocking=non_blocking),
+            decoy_loc_ids=self.decoy_loc_ids.to(device=device, non_blocking=non_blocking),
+            binding=self.binding.to(device, non_blocking=non_blocking),
+            pair_decoy_idx=self.pair_decoy_idx.to(device=device, non_blocking=non_blocking),
+            pair_allele_idx=self.pair_allele_idx.to(device=device, non_blocking=non_blocking),
+            unique_allele_keys=self.unique_allele_keys,
+            unique_mhc4d_keys=self.unique_mhc4d_keys,
+            dctx_decoy_idx=self.dctx_decoy_idx.to(device=device, non_blocking=non_blocking),
+            dctx_parent_row=self.dctx_parent_row.to(device=device, non_blocking=non_blocking),
+            dctx_expr_vals=self.dctx_expr_vals.to(device=device, non_blocking=non_blocking),
+            dctx_is_endog=self.dctx_is_endog.to(device=device, non_blocking=non_blocking),
+            dctx_erap_obs=self.dctx_erap_obs,
+            pres_pair_idx=self.pres_pair_idx.to(device=device, non_blocking=non_blocking),
+            pres_dctx_idx=self.pres_dctx_idx.to(device=device, non_blocking=non_blocking),
+            pres_mhc4d_idx=self.pres_mhc4d_idx.to(device=device, non_blocking=non_blocking),
+            dms_decoy_idx=self.dms_decoy_idx.to(device=device, non_blocking=non_blocking),
+            dms_parent_row=self.dms_parent_row.to(device=device, non_blocking=non_blocking),
+            cand_pos_slot=self.cand_pos_slot.to(device=device, non_blocking=non_blocking),
+            cand_neg_slot=self.cand_neg_slot.to(device=device, non_blocking=non_blocking),
+            cand_pres_idx=self.cand_pres_idx.to(device=device, non_blocking=non_blocking),
+            pos_neg_dms_idx=self.pos_neg_dms_idx.to(device=device, non_blocking=non_blocking),
+            pos_neg_valid=self.pos_neg_valid.to(device=device, non_blocking=non_blocking),
+            pos_neg_weight=self.pos_neg_weight.to(device=device, non_blocking=non_blocking),
+            pos_neg_is_hard=self.pos_neg_is_hard.to(device=device, non_blocking=non_blocking),
+            set_idx=self.set_idx,
+            n_hard_assigned=self.n_hard_assigned,
+            n_fresh_assigned=self.n_fresh_assigned,
+        )
+
+
+def _base_bio_ctx_signature(row: Observation) -> tuple[Any, ...]:
+    """Hashable biological context key invariant to source_expression / source_localization."""
+    ctx = row.context
+    comps = tuple(
+        sorted(
+            (
+                str(k),
+                str(v.state),
+                None if v.activity is None else round(float(v.activity), 5),
+                str(v.unit or ""),
+            )
+            for k, v in (
+                {**ctx.components, **ctx.component_overrides}
+                if ctx.component_overrides
+                else ctx.components
+            ).items()
+        )
+    )
+    cyts = tuple(
+        sorted(
+            (
+                str(k),
+                str(v.state),
+                None if v.dose is None else round(float(v.dose), 5),
+                None if v.duration_hours is None else round(float(v.duration_hours), 5),
+            )
+            for k, v in (
+                {**ctx.cytokines, **ctx.cytokine_overrides}
+                if ctx.cytokine_overrides
+                else ctx.cytokines
+            ).items()
+        )
+    )
+    intvs = tuple(
+        sorted(
+            (str(k), str(v.state))
+            for k, v in (
+                {**ctx.interventions, **ctx.intervention_overrides}
+                if ctx.intervention_overrides
+                else ctx.interventions
+            ).items()
+        )
+    )
+    return (
+        str(ctx.cell_type_override or ctx.cell_type or "").strip().lower(),
+        str(ctx.delivery or ""),
+        str(ctx.enzyme or ""),
+        comps,
+        cyts,
+        intvs,
+    )
+
+
+def _ms_ctx_signature(row: Observation) -> tuple[Any, ...]:
+    """Hashable MS detection context key matching ``PrestoV8.forward_batch``."""
+    from ..models.presto_v8 import ContinuousAssayModulator
+
+    ctx = row.context
+    paradigm = infer_ms_acquisition_paradigm(row.endpoint, ctx.ms_assay)
+    canon = tuple(sorted(canonicalize_ms_assay_context(ctx.ms_assay).items()))
+    prov = row.provenance or {}
+    chg_raw = prov.get("precursor_charge")
+    chg = int(chg_raw) if isinstance(chg_raw, (int, float)) and chg_raw > 0 else None
+    cont = tuple(
+        round(float(v), 5) for v in ContinuousAssayModulator.extract_normalized_vector(ctx)
+    )
+    return (paradigm, canon, chg, cont)
+
+
+class SharedBankNegativeEngine:
+    """Async CPU generator for HLApollo-style rotating 50:1 shared-bank negatives + hard replay."""
+
+    def __init__(
+        self,
+        otf: OnTheFlyElutionDecoySampler,
+        *,
+        k_neg: int = 50,
+        k_hard: int = 8,
+        bank_size_per_class: int = 56,
+        n_disjoint_sets: int = 500,
+        hard_cache_max_alleles: int = 4096,
+        hard_cache_ring_size: int = 64,
+        hard_push_topk_per_allele: int = 6,
+    ) -> None:
+        if k_neg <= 0:
+            raise ValueError("k_neg must be > 0")
+        if k_hard < 0 or k_hard > k_neg:
+            raise ValueError("k_hard must be in [0, k_neg]")
+        self.otf = otf
+        self.k_neg = int(k_neg)
+        self.k_hard = int(k_hard)
+        self.bank_size_per_class = max(int(bank_size_per_class), int(k_neg))
+        self.n_disjoint_sets = max(1, int(n_disjoint_sets))
+        self.hard_push_topk_per_allele = max(1, int(hard_push_topk_per_allele))
+        self.hard_cache = HardDecoyReplayCache(
+            max_alleles=hard_cache_max_alleles,
+            ring_size=hard_cache_ring_size,
+        )
+        # Pre-partition each proteome into disjoint protein shards (O(1) sampling, zero rejection!)
+        # For small proteomes (len < n_disjoint_sets), store all proteins and stride start offsets.
+        self._protein_shards: dict[str, tuple[bool, list[list[tuple[str, str]]]]] = {}
+        for prot_key, entries in self.otf.by_proteome.items():
+            if len(entries) >= self.n_disjoint_sets:
+                shards: list[list[tuple[str, str]]] = [[] for _ in range(self.n_disjoint_sets)]
+                for idx, item in enumerate(entries):
+                    shards[idx % self.n_disjoint_sets].append(item)
+                self._protein_shards[prot_key] = (True, shards)
+            else:
+                self._protein_shards[prot_key] = (False, [list(entries)])
+
+    def _sample_from_disjoint_set(
+        self,
+        prot_key: str,
+        lengths: Sequence[int],
+        rng: random.Random,
+        *,
+        set_idx: int,
+        exclude_il: set[str],
+    ) -> BankDecoyEntry | None:
+        """Sample one valid proteome decoy strictly from disjoint set ``set_idx``."""
+        use_protein_shards, shards = self._protein_shards.get(
+            prot_key, self._protein_shards[self.otf.default_proteome]
+        )
+        pool = shards[set_idx % len(shards)] if use_protein_shards else shards[0]
+        if not pool or not lengths:
+            return None
+        flank_len = self.otf.flank_len
+        n_sets = self.n_disjoint_sets
+        eff_set = set_idx % n_sets
+
+        for _ in range(32):
+            pid, seq = pool[rng.randrange(len(pool))]
+            plen = int(lengths[rng.randrange(len(lengths))])
+            max_start = len(seq) - plen
+            if max_start < 0:
+                continue
+            if use_protein_shards:
+                start = rng.randint(0, max_start)
+            else:
+                # Position-strided disjointness when proteome has < n_disjoint_sets proteins
+                eff_mod = min(n_sets, max(1, max_start + 1))
+                rem = eff_set % eff_mod
+                n_pos = ((max_start - rem) // eff_mod) + 1
+                if n_pos <= 0:
+                    continue
+                start = rem + rng.randrange(n_pos) * eff_mod
+            pep = seq[start : start + plen]
+            ik = _il_key(pep)
+            if ik in exclude_il or self.otf._is_forbidden(pep):
+                continue
+            src_n = seq[max(0, start - flank_len) : start]
+            src_c = seq[start + plen : min(len(seq), start + plen + flank_len)]
+            return BankDecoyEntry(
+                peptide=pep,
+                il_key=ik,
+                source_n=src_n,
+                source_c=src_c,
+                n_terminus=(start == 0),
+                c_terminus=(start + plen == len(seq)),
+                protein_id=pid,
+                species=prot_key,
+            )
+        return None
+
+    def _draw_rotating_bank(
+        self,
+        mhc_class: str,
+        prot_key: str,
+        rng: random.Random,
+        *,
+        set_idx: int,
+        target_size: int,
+        exclude_il: set[str],
+    ) -> list[BankDecoyEntry]:
+        """Draw a length-stratified rotating proteome bank for one ``(mhc_class, species)``."""
+        if self.otf.unified_lengths is not None:
+            lengths = self.otf.unified_lengths
+        elif mhc_class == "I":
+            lengths = self.otf.class1_lengths
+        else:
+            lengths = self.otf.class2_lengths
+        bank: list[BankDecoyEntry] = []
+        seen = set(exclude_il)
+        # First pass: stratified sweep across lengths so every length bin is represented
+        n_l = max(1, len(lengths))
+        for i in range(target_size * 3):
+            if len(bank) >= target_size:
+                break
+            if i < target_size:
+                len_pick: Sequence[int] = (lengths[i % n_l],)
+            else:
+                len_pick = lengths
+            entry = self._sample_from_disjoint_set(
+                prot_key, len_pick, rng, set_idx=set_idx, exclude_il=seen
+            )
+            if entry is None:
+                continue
+            seen.add(entry.il_key)
+            bank.append(entry)
+        return bank
+
+    def build_collated_bank(
+        self,
+        rows: Sequence[Observation],
+        model: Any,
+        rng: random.Random,
+        *,
+        step: int,
+        total_steps: int | None = None,
+        pin_memory: bool = False,
+        training: bool = True,
+    ) -> CollatedSharedBankDecoys | None:
+        """Assemble and pre-collate ``K_neg:1`` rotating + hard-replayed negatives on CPU."""
+        from ..models.presto_v8 import _AA_ASCII_LUT, _FLANK_AA_LUT, _LOC_TO_IDX
+
+        pos_row_indices: list[int] = []
+        for r_i, row in enumerate(rows):
+            if (
+                row.endpoint == "elution_observation"
+                and row.mhc
+                and self.otf._row_needs_decoys(row)
+            ):
+                pos_row_indices.append(r_i)
+        if not pos_row_indices:
+            return None
+
+        set_idx = max(0, int(step) - 1) % self.n_disjoint_sets
+        n_pos = len(pos_row_indices)
+        k_neg = self.k_neg
+
+        # Collect per-allele positive I/L keys in this batch to strictly prevent false negatives
+        allele_pos_il: dict[tuple[str, str, bool | None], set[str]] = {}
+        group_pos_slots: dict[tuple[str, str], list[int]] = {}
+        for slot_i, r_i in enumerate(pos_row_indices):
+            row = rows[r_i]
+            ik = _il_key(row.peptide)
+            mhc_class = self.otf._row_mhc_class(row)
+            prot_key = self.otf._resolve_proteome_key(row)
+            group_pos_slots.setdefault((mhc_class, prot_key), []).append(slot_i)
+            for m in row.mhc:
+                ak = (m.groove1, m.groove2, m.grooves_on_same_chain)
+                allele_pos_il.setdefault(ak, set()).add(ik)
+
+        # Draw rotating disjoint bank per (mhc_class, prot_key)
+        group_banks: dict[tuple[str, str], list[BankDecoyEntry]] = {}
+        for gk, _slots in group_pos_slots.items():
+            mhc_class, prot_key = gk
+            group_banks[gk] = self._draw_rotating_bank(
+                mhc_class,
+                prot_key,
+                rng,
+                set_idx=set_idx,
+                target_size=self.bank_size_per_class,
+                exclude_il=set(),
+            )
+
+        # Resolve per-decoy weight schedule matching OTF sampler
+        fresh_w = float(self.otf.effective_decoy_weight(step=step, total_steps=total_steps))
+        hard_w = float(self.otf.hard_negative_weight)
+        eff_k_hard = min(self.k_hard, k_neg)
+        expr_idx = self.otf.source_expression_index
+        expr_drop_p = float(self.otf.matched_expression_dropout_p) if training else 0.0
+        flank_drop_p = float(self.otf.matched_flank_dropout_p) if training else 0.0
+        mirror_flank = bool(self.otf.mirror_parent_flank_missingness)
+
+        # Unique lookup tables built in one linear pass
+        decoy_to_idx: dict[tuple[str, str, str, bool, bool, str], int] = {}
+        unique_decoys: list[BankDecoyEntry] = []
+
+        def _intern_decoy(entry: BankDecoyEntry, *, mask_flanks: bool) -> int:
+            if mask_flanks:
+                e = BankDecoyEntry(
+                    peptide=entry.peptide,
+                    il_key=entry.il_key,
+                    source_n="",
+                    source_c="",
+                    n_terminus=False,
+                    c_terminus=False,
+                    protein_id=entry.protein_id,
+                    species=entry.species,
+                    source_localization=entry.source_localization,
+                )
+            else:
+                e = entry
+            dk = (
+                e.peptide,
+                e.source_n,
+                e.source_c,
+                e.n_terminus,
+                e.c_terminus,
+                e.source_localization,
+            )
+            di = decoy_to_idx.get(dk)
+            if di is None:
+                di = len(unique_decoys)
+                decoy_to_idx[dk] = di
+                unique_decoys.append(e)
+            return di
+
+        allele_to_idx: dict[tuple[str, str, bool | None], int] = {}
+        unique_alleles: list[tuple[str, str, bool | None]] = []
+        mhc4d_to_idx: dict[tuple[str, str, str | None, str | None], int] = {}
+        unique_mhc4d: list[tuple[str, str, str | None, str | None]] = []
+
+        pair_to_idx: dict[tuple[int, int], int] = {}
+        pair_decoy_ids: list[int] = []
+        pair_allele_ids: list[int] = []
+        unique_pairs_str: list[tuple[str, str, str, bool | None]] = []
+
+        # Deduplicate parent biological contexts & MS contexts
+        base_ctx_sig_to_rep: dict[tuple[Any, ...], int] = {}
+        ms_ctx_sig_to_rep: dict[tuple[Any, ...], int] = {}
+        row_base_ctx_rep: dict[int, int] = {}
+        row_ms_ctx_rep: dict[int, int] = {}
+        for r_i in pos_row_indices:
+            row = rows[r_i]
+            bsig = _base_bio_ctx_signature(row)
+            rep_b = base_ctx_sig_to_rep.get(bsig)
+            if rep_b is None:
+                rep_b = r_i
+                base_ctx_sig_to_rep[bsig] = rep_b
+            row_base_ctx_rep[r_i] = rep_b
+
+            msig = _ms_ctx_signature(row)
+            rep_m = ms_ctx_sig_to_rep.get(msig)
+            if rep_m is None:
+                rep_m = r_i
+                ms_ctx_sig_to_rep[msig] = rep_m
+            row_ms_ctx_rep[r_i] = rep_m
+
+        dctx_to_idx: dict[tuple[int, int, int, float], int] = {}
+        dctx_decoy_ids: list[int] = []
+        dctx_parent_rows: list[int] = []
+        dctx_expr_vals_l: list[float] = []
+        dctx_is_endog_l: list[float] = []
+
+        pres_to_idx: dict[tuple[int, int, int], int] = {}
+        pres_pair_ids: list[int] = []
+        pres_dctx_ids: list[int] = []
+        pres_mhc4d_ids: list[int] = []
+
+        dms_to_idx: dict[tuple[int, int], int] = {}
+        dms_decoy_ids: list[int] = []
+        dms_parent_rows: list[int] = []
+
+        cand_pos_slot_l: list[int] = []
+        cand_neg_slot_l: list[int] = []
+        cand_pres_idx_l: list[int] = []
+
+        pos_neg_dms = np.zeros((n_pos, k_neg), dtype=np.int64)
+        pos_neg_valid = np.zeros((n_pos, k_neg), dtype=np.bool_)
+        pos_neg_weight = np.full((n_pos, k_neg), fresh_w, dtype=np.float32)
+        pos_neg_is_hard = np.zeros((n_pos, k_neg), dtype=np.bool_)
+
+        n_hard_assigned = 0
+        n_fresh_assigned = 0
+
+        # Pre-draw ONE step-shared rotating hard slice per unique allele from the 64-entry ring
+        # buffer so positives sharing an allele reuse the exact same K_hard binding pairs per step
+        # (cutting U_pair ~2.5-3.2x while still rotating across all 64 cached decoys across steps!).
+        step_hard_by_allele: dict[tuple[str, str, bool | None], list[BankDecoyEntry]] = {}
+        if eff_k_hard > 0:
+            for ak in allele_pos_il:
+                step_hard_by_allele[ak] = self.hard_cache.sample_for_alleles(
+                    (ak,),
+                    rng,
+                    k_hard=eff_k_hard,
+                    exclude_il_keys=allele_pos_il.get(ak, frozenset()),
+                )
+
+        for slot_i, r_i in enumerate(pos_row_indices):
+            row = rows[r_i]
+            mhc_class = self.otf._row_mhc_class(row)
+            prot_key = self.otf._resolve_proteome_key(row)
+            bank = group_banks.get((mhc_class, prot_key), ())
+
+            # Alleles in this positive's bag + forbidden positive I/L keys
+            bag_al_ids: list[int] = []
+            bag_m4_ids: list[int] = []
+            bag_al_keys: list[tuple[str, str, bool | None]] = []
+            forbid_il: set[str] = {_il_key(row.peptide)}
+            for m in row.mhc:
+                ak = (m.groove1, m.groove2, m.grooves_on_same_chain)
+                bag_al_keys.append(ak)
+                forbid_il.update(allele_pos_il.get(ak, ()))
+                ai = allele_to_idx.get(ak)
+                if ai is None:
+                    ai = len(unique_alleles)
+                    allele_to_idx[ak] = ai
+                    unique_alleles.append(ak)
+                bag_al_ids.append(ai)
+                mk = (m.groove1, m.groove2, m.stalk1, m.stalk2)
+                mi = mhc4d_to_idx.get(mk)
+                if mi is None:
+                    mi = len(unique_mhc4d)
+                    mhc4d_to_idx[mk] = mi
+                    unique_mhc4d.append(mk)
+                bag_m4_ids.append(mi)
+
+            # 1. Draw step-shared replayed hard decoys across this positive's MHC alleles
+            allowed_lens = (
+                frozenset(self.otf.unified_lengths)
+                if self.otf.unified_lengths is not None
+                else frozenset(
+                    self.otf.class1_lengths if mhc_class == "I" else self.otf.class2_lengths
+                )
+            )
+            hard_entries: list[BankDecoyEntry] = []
+            used_il = set(forbid_il)
+            if eff_k_hard > 0:
+                for ak in bag_al_keys:
+                    for e in step_hard_by_allele.get(ak, ()):
+                        if len(hard_entries) >= eff_k_hard:
+                            break
+                        if e.il_key in used_il or len(e.peptide) not in allowed_lens:
+                            continue
+                        used_il.add(e.il_key)
+                        hard_entries.append(e)
+                    if len(hard_entries) >= eff_k_hard:
+                        break
+            chosen: list[tuple[BankDecoyEntry, bool]] = [(e, True) for e in hard_entries]
+
+            # 2. Fill remaining slots from the shared rotating bank prefix (exact allele sharing!)
+            # Every step rotates to a brand-new disjoint proteome shard (1/N_sets), so using the
+            # bank prefix maximizes (decoy, allele) deduplication (~3x fewer pairs & 2x less VRAM!)
+            # while spare tail slots cleanly absorb any positive I/L collision.
+            if len(chosen) < k_neg and bank:
+                for cand_e in bank:
+                    if len(chosen) >= k_neg:
+                        break
+                    if cand_e.il_key in used_il:
+                        continue
+                    used_il.add(cand_e.il_key)
+                    chosen.append((cand_e, False))
+
+            parent_has_flanks = bool(row.context.source_n or row.context.source_c)
+            mask_flanks_base = mirror_flank and not parent_has_flanks
+            is_endog_f = 0.0 if row.context.delivery in ("peptide", "preformed_pmhc") else 1.0
+            rep_b = row_base_ctx_rep[r_i]
+            rep_m = row_ms_ctx_rep[r_i]
+            parent_expr_key = (
+                self.otf._extract_expression_profile_key(row.provenance)
+                if expr_idx is not None
+                else None
+            )
+            use_expr = (
+                expr_idx is not None
+                and parent_expr_key is not None
+                and row.context.source_expression is not None
+                and (expr_drop_p <= 0.0 or rng.random() >= expr_drop_p)
+            )
+
+            for j, (entry, is_hard) in enumerate(chosen):
+                mask_f = mask_flanks_base or (flank_drop_p > 0.0 and rng.random() < flank_drop_p)
+                di = _intern_decoy(entry, mask_flanks=mask_f)
+                dec_e = unique_decoys[di]
+
+                # Source expression value (exact match to OTF sampler!)
+                expr_val = 0.0
+                if (
+                    use_expr
+                    and expr_idx is not None
+                    and parent_expr_key is not None
+                    and entry.protein_id
+                ):
+                    raw_tpm = expr_idx.lookup_tpm(parent_expr_key, protein_id=entry.protein_id)
+                    if raw_tpm is not None and math.isfinite(float(raw_tpm)):
+                        expr_val = math.log1p(max(0.0, float(raw_tpm)))
+                expr_q = round(expr_val, 4)
+
+                # Intern (decoy, base_ctx, is_endog, expr)
+                dck = (di, rep_b, int(is_endog_f > 0.5), expr_q)
+                dci = dctx_to_idx.get(dck)
+                if dci is None:
+                    dci = len(dctx_decoy_ids)
+                    dctx_to_idx[dck] = dci
+                    dctx_decoy_ids.append(di)
+                    dctx_parent_rows.append(rep_b)
+                    dctx_expr_vals_l.append(expr_val)
+                    dctx_is_endog_l.append(is_endog_f)
+
+                # Intern (decoy, ms_ctx)
+                dmk = (di, rep_m)
+                dmi = dms_to_idx.get(dmk)
+                if dmi is None:
+                    dmi = len(dms_decoy_ids)
+                    dms_to_idx[dmk] = dmi
+                    dms_decoy_ids.append(di)
+                    dms_parent_rows.append(rep_m)
+
+                pos_neg_dms[slot_i, j] = dmi
+                pos_neg_valid[slot_i, j] = True
+                pos_neg_weight[slot_i, j] = hard_w if is_hard else fresh_w
+                pos_neg_is_hard[slot_i, j] = is_hard
+                if is_hard:
+                    n_hard_assigned += 1
+                else:
+                    n_fresh_assigned += 1
+
+                # Intern unique (decoy, allele) binding pairs + (pair, dctx, mhc4d) pres triples
+                for ai, mi in zip(bag_al_ids, bag_m4_ids, strict=True):
+                    pk_i = (di, ai)
+                    pi = pair_to_idx.get(pk_i)
+                    if pi is None:
+                        pi = len(pair_decoy_ids)
+                        pair_to_idx[pk_i] = pi
+                        pair_decoy_ids.append(di)
+                        pair_allele_ids.append(ai)
+                        g1, g2, sc = unique_alleles[ai]
+                        unique_pairs_str.append((dec_e.peptide, g1, g2, sc))
+
+                    prk = (pi, dci, mi)
+                    pri = pres_to_idx.get(prk)
+                    if pri is None:
+                        pri = len(pres_pair_ids)
+                        pres_to_idx[prk] = pri
+                        pres_pair_ids.append(pi)
+                        pres_dctx_ids.append(dci)
+                        pres_mhc4d_ids.append(mi)
+
+                    cand_pos_slot_l.append(slot_i)
+                    cand_neg_slot_l.append(j)
+                    cand_pres_idx_l.append(pri)
+
+        if not unique_decoys or not cand_pres_idx_l:
+            return None
+
+        # Pre-tokenize unique bank decoy peptides into CollatedSeqBuckets + CollatedJunctions
+        decoy_peps = tuple(e.peptide for e in unique_decoys)
+        main_seqs_extra: list[str] = list(decoy_peps)
+        if getattr(model, "groove_surface_encoder", None) is None:
+            for g1, g2, _sc in unique_alleles:
+                main_seqs_extra.append(g1)
+                main_seqs_extra.append(g2)
+        main_buckets = _tokenize_seq_buckets(main_seqs_extra, _AA_ASCII_LUT, pin_memory=pin_memory)
+        ded_ms = bool(getattr(model.config, "dedicated_ms_encoder", False))
+        ms_buckets = (
+            _tokenize_seq_buckets(decoy_peps, _AA_ASCII_LUT, pin_memory=pin_memory)
+            if ded_ms
+            else ()
+        )
+        ms_row_idx: torch.Tensor | None = None
+        if ms_buckets:
+            ms_seq_to_i: dict[str, int] = {}
+            cur_m = 0
+            for _w, _t, seqs in ms_buckets:
+                for s in seqs:
+                    ms_seq_to_i[s] = cur_m
+                    cur_m += 1
+            ms_row_idx = _pin(
+                torch.tensor([ms_seq_to_i[p] for p in decoy_peps], dtype=torch.long),
+                pin_memory,
+            )
+        seq_buckets = CollatedSeqBuckets(
+            main_buckets=main_buckets,
+            aux_buckets=(),
+            ms_buckets=ms_buckets,
+            ms_row_idx=ms_row_idx,
+        )
+
+        # Pre-tokenize N/C flank junctions for U_d unique decoys (exact match to tensor_batch!)
+        w_f = int(getattr(model.config, "flank_window", 12))
+        u_d = len(unique_decoys)
+        j_pep_lens = [len(e.peptide) for e in unique_decoys]
+        max_p = max(1, max(j_pep_lens))
+        j_arr = np.full((u_d, 2 * w_f + max_p), 20, dtype=np.int64)
+        c_pos_arr = np.zeros((u_d,), dtype=np.int64)
+        nt_arr = np.zeros((u_d, 1), dtype=np.float32)
+        ct_arr = np.zeros((u_d, 1), dtype=np.float32)
+        loc_arr = np.zeros((u_d,), dtype=np.int64)
+        for i, e in enumerate(unique_decoys):
+            p_raw = np.frombuffer(e.peptide.encode("ascii"), dtype=np.uint8)
+            lp = p_raw.size
+            if e.source_n:
+                sn = e.source_n[-w_f:]
+                sn_raw = np.frombuffer(sn.encode("ascii"), dtype=np.uint8)
+                j_arr[i, w_f - sn_raw.size : w_f] = _FLANK_AA_LUT[sn_raw]
+            if lp > 0:
+                j_arr[i, w_f : w_f + lp] = _FLANK_AA_LUT[p_raw]
+            if e.source_c:
+                sc = e.source_c[:w_f]
+                sc_raw = np.frombuffer(sc.encode("ascii"), dtype=np.uint8)
+                j_arr[i, w_f + lp : w_f + lp + sc_raw.size] = _FLANK_AA_LUT[sc_raw]
+            c_pos_arr[i] = w_f + lp - 1
+            if e.n_terminus:
+                nt_arr[i, 0] = 1.0
+            if e.c_terminus:
+                ct_arr[i, 0] = 1.0
+            if e.source_localization in _LOC_TO_IDX:
+                loc_arr[i] = _LOC_TO_IDX[e.source_localization] + 1
+
+        junctions = CollatedJunctions(
+            tokens=_pin(torch.from_numpy(j_arr), pin_memory),
+            pep_lens=_pin(torch.tensor(j_pep_lens, dtype=torch.long), pin_memory),
+            c_pos=_pin(torch.from_numpy(c_pos_arr), pin_memory),
+            nt_flags=_pin(torch.from_numpy(nt_arr), pin_memory),
+            ct_flags=_pin(torch.from_numpy(ct_arr), pin_memory),
+            junc_row_ids=_pin(torch.arange(u_d, dtype=torch.long), pin_memory),
+            max_p=max_p,
+            row_is_endo_proc=None,
+            lab_digestion=None,
+        )
+
+        # Pre-align unique alleles & raw peptide tokens for CollatedBindingPairs (LRU-cached!)
+        u_pair_lens = [len(p[0]) for p in unique_pairs_str]
+        max_up = max(1, max(u_pair_lens))
+        p_raw_arr = np.zeros((len(unique_pairs_str), max_up), dtype=np.int64)
+        for p_i, pair in enumerate(unique_pairs_str):
+            bp = np.frombuffer(pair[0].encode("ascii"), dtype=np.uint8)
+            p_raw_arr[p_i, : bp.size] = _AA_ASCII_LUT[bp]
+
+        pair_surf_aa_t: torch.Tensor | None = None
+        pair_surf_ins_t: torch.Tensor | None = None
+        pair_surf_topo_t: torch.Tensor | None = None
+        gse = getattr(model, "groove_surface_encoder", None)
+        if gse is not None and unique_alleles:
+            surf_idx = tuple(int(x) for x in gse.surface_indices)
+            aa_l: list[np.ndarray] = []
+            ins_l: list[np.ndarray] = []
+            topo_l: list[int] = []
+            for g1, g2, sc in unique_alleles:
+                aa_i, ins_i = _cached_surface_alignment(g1, g2, surf_idx)
+                aa_l.append(aa_i)
+                ins_l.append(ins_i)
+                topo_l.append(-1 if sc is None else (1 if sc else 0))
+            pair_surf_aa_t = _pin(torch.from_numpy(np.stack(aa_l, axis=0)), pin_memory)
+            pair_surf_ins_t = _pin(torch.from_numpy(np.stack(ins_l, axis=0)), pin_memory)
+            pair_surf_topo_t = _pin(
+                torch.tensor(topo_l, dtype=torch.long),
+                pin_memory,
+            )
+
+        binding = CollatedBindingPairs(
+            n_cands=len(unique_pairs_str),
+            unique_pairs=tuple(unique_pairs_str),
+            unique_mhc4d=tuple(unique_mhc4d),
+            unique_alleles=tuple(unique_alleles),
+            cand_row_ids_list=(),
+            cand_pair_ids_list=(),
+            cand_mhc4d_ids_list=(),
+            cand_row_t=None,
+            cand_pair_t=None,
+            cand_m4_t=None,
+            cand_is_endog=None,
+            row_cand_spans=(),
+            has_multi_cand=False,
+            pair_al_idx=_pin(torch.tensor(pair_allele_ids, dtype=torch.long), pin_memory),
+            pair_pep_lens=_pin(torch.tensor(u_pair_lens, dtype=torch.long), pin_memory),
+            pair_pep_raw_ids=_pin(torch.from_numpy(p_raw_arr), pin_memory),
+            pair_surf_aa_ids=pair_surf_aa_t,
+            pair_surf_ins=pair_surf_ins_t,
+            pair_surf_topo_ids=pair_surf_topo_t,
+            mhc4d_surf_aa_ids=None,
+            mhc4d_surf_ins=None,
+        )
+
+        # Optional lightweight ERAP Observation descriptors ONLY when mechanistic ERAP is enabled
+        dctx_erap_obs: tuple[Observation, ...] | None = None
+        if getattr(model, "erap_kinetics", None) is not None:
+            erap_l: list[Observation] = []
+            for di, rep_b, is_e_f in zip(
+                dctx_decoy_ids, dctx_parent_rows, dctx_is_endog_l, strict=True
+            ):
+                dec_e = unique_decoys[di]
+                p_row = rows[rep_b]
+                p_ctx = p_row.context
+                erap_l.append(
+                    Observation(
+                        observation_id=f"sb_erap:{di}:{rep_b}",
+                        endpoint="elution_observation",
+                        source="shared_bank_decoy",
+                        peptide=dec_e.peptide,
+                        mhc=(),
+                        value=0.0,
+                        unit="binary",
+                        context=Context(
+                            cell_type=p_ctx.cell_type,
+                            cell_type_override=p_ctx.cell_type_override,
+                            components=p_ctx.components,
+                            component_overrides=p_ctx.component_overrides,
+                            cytokines=p_ctx.cytokines,
+                            cytokine_overrides=p_ctx.cytokine_overrides,
+                            interventions=p_ctx.interventions,
+                            intervention_overrides=p_ctx.intervention_overrides,
+                            delivery=p_ctx.delivery if is_e_f < 0.5 else "endogenous",
+                            source_n=dec_e.source_n,
+                            source_c=dec_e.source_c,
+                            n_terminus=dec_e.n_terminus,
+                            c_terminus=dec_e.c_terminus,
+                        ),
+                        provenance=p_row.provenance,
+                    )
+                )
+            dctx_erap_obs = tuple(erap_l)
+
+        return CollatedSharedBankDecoys(
+            pos_row_indices=_pin(torch.tensor(pos_row_indices, dtype=torch.long), pin_memory),
+            k_neg=k_neg,
+            unique_decoys=tuple(unique_decoys),
+            decoy_peptides=decoy_peps,
+            seq_buckets=seq_buckets,
+            junctions=junctions,
+            decoy_loc_ids=_pin(torch.from_numpy(loc_arr), pin_memory),
+            binding=binding,
+            pair_decoy_idx=_pin(torch.tensor(pair_decoy_ids, dtype=torch.long), pin_memory),
+            pair_allele_idx=_pin(torch.tensor(pair_allele_ids, dtype=torch.long), pin_memory),
+            unique_allele_keys=tuple(unique_alleles),
+            unique_mhc4d_keys=tuple(unique_mhc4d),
+            dctx_decoy_idx=_pin(torch.tensor(dctx_decoy_ids, dtype=torch.long), pin_memory),
+            dctx_parent_row=_pin(torch.tensor(dctx_parent_rows, dtype=torch.long), pin_memory),
+            dctx_expr_vals=_pin(
+                torch.tensor(dctx_expr_vals_l, dtype=torch.float32).unsqueeze(-1),
+                pin_memory,
+            ),
+            dctx_is_endog=_pin(torch.tensor(dctx_is_endog_l, dtype=torch.float32), pin_memory),
+            dctx_erap_obs=dctx_erap_obs,
+            pres_pair_idx=_pin(torch.tensor(pres_pair_ids, dtype=torch.long), pin_memory),
+            pres_dctx_idx=_pin(torch.tensor(pres_dctx_ids, dtype=torch.long), pin_memory),
+            pres_mhc4d_idx=_pin(torch.tensor(pres_mhc4d_ids, dtype=torch.long), pin_memory),
+            dms_decoy_idx=_pin(torch.tensor(dms_decoy_ids, dtype=torch.long), pin_memory),
+            dms_parent_row=_pin(torch.tensor(dms_parent_rows, dtype=torch.long), pin_memory),
+            cand_pos_slot=_pin(torch.tensor(cand_pos_slot_l, dtype=torch.long), pin_memory),
+            cand_neg_slot=_pin(torch.tensor(cand_neg_slot_l, dtype=torch.long), pin_memory),
+            cand_pres_idx=_pin(torch.tensor(cand_pres_idx_l, dtype=torch.long), pin_memory),
+            pos_neg_dms_idx=_pin(torch.from_numpy(pos_neg_dms), pin_memory),
+            pos_neg_valid=_pin(torch.from_numpy(pos_neg_valid), pin_memory),
+            pos_neg_weight=_pin(torch.from_numpy(pos_neg_weight), pin_memory),
+            pos_neg_is_hard=_pin(torch.from_numpy(pos_neg_is_hard), pin_memory),
+            set_idx=set_idx,
+            n_hard_assigned=n_hard_assigned,
+            n_fresh_assigned=n_fresh_assigned,
+        )
+
+    def update_hard_cache_from_scores(
+        self,
+        sb: CollatedSharedBankDecoys,
+        pair_max_pres_logit: torch.Tensor,
+    ) -> int:
+        """Zero-extra-pass HNM update: push top-K bank false positives per allele (<0.5 ms)."""
+        n_pairs = int(pair_max_pres_logit.numel())
+        if n_pairs <= 0:
+            return 0
+        scores_np = pair_max_pres_logit.detach().float().cpu().numpy()
+        d_idx_np = sb.pair_decoy_idx.detach().cpu().numpy()
+        a_idx_np = sb.pair_allele_idx.detach().cpu().numpy()
+
+        by_al: dict[int, list[tuple[float, int]]] = {}
+        for p_i in range(n_pairs):
+            ai = int(a_idx_np[p_i])
+            by_al.setdefault(ai, []).append((float(scores_np[p_i]), int(d_idx_np[p_i])))
+
+        k_push = self.hard_push_topk_per_allele
+        updates: dict[tuple[str, str, bool | None], list[BankDecoyEntry]] = {}
+        for ai, scored in by_al.items():
+            scored.sort(key=lambda x: x[0], reverse=True)
+            akey = sb.unique_allele_keys[ai]
+            updates[akey] = [sb.unique_decoys[di] for _, di in scored[:k_push]]
+        return self.hard_cache.push_allele_hits(updates)

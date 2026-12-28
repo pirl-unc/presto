@@ -2927,10 +2927,16 @@ def run_presto_v6(
     use_mechanistic_erap_module: bool = False,
     wide_flank_conv: bool = False,
     separate_lab_digestion: bool = False,
+    conformer_kernel_size: int = 0,
     aux_every_k_steps: int = 1,
     fast_peptide_ms_batch_size: int = 0,
     fast_peptide_ms_weight: float = 0.35,
     use_tensor_collation: bool = False,
+    use_shared_bank_negatives: bool = False,
+    shared_bank_k_neg: int = 50,
+    shared_bank_hard_k: int = 8,
+    shared_bank_size: int = 56,
+    shared_bank_disjoint_sets: int = 500,
     optimizer_type: str = "adamw",
     adam_beta2: float = 0.999,
     bilinear_lr_mult: float = -1.0,
@@ -3306,12 +3312,21 @@ def run_presto_v6(
         extra_id_cfg["wide_flank"] = True
     if bool(separate_lab_digestion):
         extra_id_cfg["sep_lab_dig"] = True
+    if int(conformer_kernel_size) > 0:
+        extra_id_cfg["conf_k"] = int(conformer_kernel_size)
     if int(aux_every_k_steps) > 1:
         extra_id_cfg["aux_every"] = int(aux_every_k_steps)
     if int(fast_peptide_ms_batch_size) > 0:
         extra_id_cfg["fast_pms_bs"] = int(fast_peptide_ms_batch_size)
     if bool(use_tensor_collation):
         extra_id_cfg["tensor_coll"] = True
+    if bool(use_shared_bank_negatives):
+        extra_id_cfg["sb_neg"] = {
+            "k_neg": int(shared_bank_k_neg),
+            "k_hard": int(shared_bank_hard_k),
+            "bank_size": int(shared_bank_size),
+            "n_sets": int(shared_bank_disjoint_sets),
+        }
     if v8_q0_arch in ("pairformer_monotone_dp", "pairformer_sinkhorn"):
         extra_id_cfg["pf_dp"] = int(pairformer_d_pair)
         extra_id_cfg["pf_nl"] = int(pairformer_n_layers)
@@ -4035,6 +4050,26 @@ def run_presto_v6(
             if (apc_val_from_ctr is not None and len(apc_val_from_ctr) > 0)
             else []
         )
+        from presto.data.hitlist_v2_loader import load_hitlist_v2_structural_registers
+
+        structural_registers_val = load_hitlist_v2_structural_registers(
+            hl_staged_dir,
+            splits=("validation",),
+            allow_test_split=False,
+            shared_ctx=hl_v2_shared_ctx,
+        )
+        _a1_va_p = hl_val.streams.get("class1_quantitative_affinity")
+        cys_gate_binders_val: list[Observation] = []
+        if _a1_va_p is not None and len(_a1_va_p) > 0:
+            _cys_cand = [
+                r
+                for r in _a1_va_p.view(list(range(min(len(_a1_va_p), 20_000))))
+                if r.value is not None
+                and float(r.value) <= 500.0
+                and r.qualifier in ("=", "<", "<=")
+                and r.mhc
+            ]
+            cys_gate_binders_val = _cys_cand[:2_000]
         if apc_from_ctr is not None and len(apc_from_ctr) > 0:
             quant_apc_rows = apc_from_ctr
         elif "supp_quant_apc" in paths:
@@ -4084,6 +4119,8 @@ def run_presto_v6(
         mech_proc_rows = _load_pool("mech_proc", paths["mech_proc"])
         apc_contrast_pool = ConcatPoolView([quant_apc_rows, mech_proc_rows])
         apc_contrast_val = []
+        structural_registers_val = []
+        cys_gate_binders_val = []
         q1_proc_train, q1_proc_val = ArrowObservationPool.from_parquet_train_val(
             paths["q1_cleave"], min_peptide_len=5
         )
@@ -4746,7 +4783,9 @@ def run_presto_v6(
         {"length_le_14": len(elut_ii_mono_short), "length_ge_15": len(elut_ii_mono_long)},
     )
     bulk_buckets: list[Sequence[Observation]] = list(
-        bulk_rows.group_views_by_key(
+        bulk_rows.group_views_by_columns(["digestion_enzyme"])
+        if bulk_rows.has_column("digestion_enzyme")
+        else bulk_rows.group_views_by_key(
             lambda _i, d: str((d.get("context") or {}).get("enzyme") or "none").lower()
         )
     )
@@ -4908,39 +4947,80 @@ def run_presto_v6(
     )
     crystal_rows: list[Observation] = []
     if use_crystal_registers:
-        crys_rel_uni = f"{eff_corpus_vol_dir}/crystal-registers-v41.jsonl.gz"
-        crys_rel = (
-            "2026-11-30_1500_antigravity_presto-omni-v41-corpus-refresh"
-            "/prepared/crystal-registers-v41.jsonl.gz"
-        )
-        crys_candidates = [
-            mounted_vol / crys_rel_uni,
-            mounted_vol / crys_rel,
-            Path("artifacts/2026-12-13_wave10-holistic-hitlist/crystal-registers-v41.jsonl.gz"),
-        ]
-        if local_root is not None:
-            crys_candidates.insert(0, local_root / "crystal-registers-v41.jsonl.gz")
-        cp_found = next((p for p in crys_candidates if p.is_file()), None)
-        if cp_found is None:
-            for rel_try in (crys_rel_uni, crys_rel):
-                try:
-                    cp_found = _fetch(rel_try)
-                    if cp_found.is_file():
-                        break
-                except Exception as exc:
-                    print(
-                        f"[v6] Warning: could not fetch crystal registers {rel_try} ({exc})",
-                        flush=True,
+        if hl_staged_dir is not None and (hl_staged_dir / "structural_registers.parquet").is_file():
+            from presto.data.hitlist_v2_loader import load_hitlist_v2_structural_registers
+            from presto.data.modular import Context
+
+            v16_tr_regs = load_hitlist_v2_structural_registers(
+                hl_staged_dir,
+                splits=("train",),
+                allow_test_split=False,
+                shared_ctx=hl_v2_shared_ctx,
+            )
+            for rec in v16_tr_regs:
+                core_s = rec.core_9mer or rec.binding_span
+                if not core_s or len(core_s) < 5:
+                    continue
+                crystal_rows.append(
+                    Observation(
+                        observation_id=f"v16_sreg:{rec.register_id}:{rec.pdb_id}",
+                        endpoint="qualitative_binding",
+                        source="hitlist_v16_structural_registers",
+                        peptide=rec.peptide,
+                        mhc=(_enrich_mhc_4d(rec.mhc),),
+                        value=1.0,
+                        unit="binary",
+                        split="train",
+                        context=Context(delivery="peptide"),
+                        provenance={
+                            "crystal_register": {
+                                "core_start": int(rec.core_start),
+                                "core_9mer": rec.core_9mer,
+                                "core": core_s,
+                                "pdb_id": rec.pdb_id,
+                            }
+                        },
                     )
-        if cp_found is not None and cp_found.is_file():
-            crystal_rows = [
-                replace(r, mhc=tuple(_enrich_mhc_4d(m) for m in r.mhc)) if r.mhc else r
-                for r in load_crystal_register_observations(cp_found)
-            ]
+                )
             print(
-                f"[v6] Loaded {len(crystal_rows)} PDB crystal registers from {cp_found}",
+                f"[v6] Loaded {len(crystal_rows)} leak-free TRAIN PDB crystal registers from "
+                f"{hl_staged_dir / 'structural_registers.parquet'} (val/test strictly held out)",
                 flush=True,
             )
+        else:
+            crys_rel_uni = f"{eff_corpus_vol_dir}/crystal-registers-v41.jsonl.gz"
+            crys_rel = (
+                "2026-11-30_1500_antigravity_presto-omni-v41-corpus-refresh"
+                "/prepared/crystal-registers-v41.jsonl.gz"
+            )
+            crys_candidates = [
+                mounted_vol / crys_rel_uni,
+                mounted_vol / crys_rel,
+                Path("artifacts/2026-12-13_wave10-holistic-hitlist/crystal-registers-v41.jsonl.gz"),
+            ]
+            if local_root is not None:
+                crys_candidates.insert(0, local_root / "crystal-registers-v41.jsonl.gz")
+            cp_found = next((p for p in crys_candidates if p.is_file()), None)
+            if cp_found is None:
+                for rel_try in (crys_rel_uni, crys_rel):
+                    try:
+                        cp_found = _fetch(rel_try)
+                        if cp_found.is_file():
+                            break
+                    except Exception as exc:
+                        print(
+                            f"[v6] Warning: could not fetch crystal registers {rel_try} ({exc})",
+                            flush=True,
+                        )
+            if cp_found is not None and cp_found.is_file():
+                crystal_rows = [
+                    replace(r, mhc=tuple(_enrich_mhc_4d(m) for m in r.mhc)) if r.mhc else r
+                    for r in load_crystal_register_observations(cp_found)
+                ]
+                print(
+                    f"[v6] Loaded {len(crystal_rows)} PDB crystal registers from {cp_found}",
+                    flush=True,
+                )
 
     nested_sampler: ArrowNestedSetSampler | None = None
     if float(nested_consistency_weight) > 0.0:
@@ -5339,6 +5419,24 @@ def run_presto_v6(
         apply_to_all_elution_positives=True,
     )
 
+    sb_engine: Any | None = None
+    if bool(use_shared_bank_negatives) and is_v8:
+        from presto.training.shared_bank_negatives import SharedBankNegativeEngine
+
+        sb_engine = SharedBankNegativeEngine(
+            otf,
+            k_neg=int(shared_bank_k_neg),
+            k_hard=int(shared_bank_hard_k),
+            bank_size_per_class=int(shared_bank_size),
+            n_disjoint_sets=int(shared_bank_disjoint_sets),
+        )
+        print(
+            f"[v6] Async Shared-Bank Negative Engine ENABLED: "
+            f"k_neg={shared_bank_k_neg} (k_hard={shared_bank_hard_k} zero-pass replay), "
+            f"bank_size={shared_bank_size}/class, disjoint_sets={shared_bank_disjoint_sets}",
+            flush=True,
+        )
+
     # Smart biologically grounded negatives (cosine-decayed ratios, zero train-pos conflict):
     # 1. Causal cross-endpoint biophysical negatives (balanced across ClsI/ClsII/Stab + BS-scaled!)
     _elut_pos_pairs = elut_i.extract_positive_pair_keys(
@@ -5463,6 +5561,7 @@ def run_presto_v6(
             use_mechanistic_erap_module=bool(use_mechanistic_erap_module),
             wide_flank_conv=bool(wide_flank_conv),
             separate_lab_digestion=bool(separate_lab_digestion),
+            conformer_kernel_size=int(conformer_kernel_size),
             enable_identity_heads=not bool(use_streamlined_groove_surface),
             enable_teacher_heads=bool(enable_teacher_heads or float(teacher_distill_weight) > 0.0),
             teacher_names=eff_teacher_names
@@ -6215,25 +6314,34 @@ def run_presto_v6(
                 raw_batch, step=elut_step, total_steps=elut_total, rng=rng
             )
             synth_only = [r for r in synth_aug[len(raw_batch) :] if len(r.peptide) >= 5]
-            batch = otf.augment_batch(raw_batch, rng, step=elut_step, total_steps=elut_total)
+            batch = otf.augment_batch(
+                raw_batch,
+                rng,
+                step=elut_step,
+                total_steps=elut_total,
+                include_uniform_elution=(sb_engine is None),
+            )
             matched_parents = batch[: len(raw_batch)]
             batch, _ = causal_neg_gen.augment_batch(
                 batch, step=elut_step, total_steps=elut_total, rng=rng
             )
             batch.extend(synth_only)
-            _, eff_k_hard = otf.effective_counts(step=elut_step, total_steps=elut_total)
-            hnm_every = max(1, int(hard_decoy_every_k_steps))
-            do_mine_hard = (hnm_every <= 1) or (((step - 1) % hnm_every) == 0)
-            if eff_k_hard > 0:
-                if do_mine_hard:
-                    if int(hard_decoy_shared_bank_size) > 0:
-                        hard_mine_parents = list(matched_parents)
+            if sb_engine is not None:
+                eff_k_hard = 0
+            else:
+                _, eff_k_hard = otf.effective_counts(step=elut_step, total_steps=elut_total)
+                hnm_every = max(1, int(hard_decoy_every_k_steps))
+                do_mine_hard = (hnm_every <= 1) or (((step - 1) % hnm_every) == 0)
+                if eff_k_hard > 0:
+                    if do_mine_hard:
+                        if int(hard_decoy_shared_bank_size) > 0:
+                            hard_mine_parents = list(matched_parents)
+                        else:
+                            hard_groups = otf.sample_hard_candidates(
+                                matched_parents, rng, step=elut_step, total_steps=elut_total
+                            )
                     else:
-                        hard_groups = otf.sample_hard_candidates(
-                            matched_parents, rng, step=elut_step, total_steps=elut_total
-                        )
-                else:
-                    hard_cache_parents = list(matched_parents)
+                        hard_cache_parents = list(matched_parents)
             focal_g = 0.0 if elut_step < int(0.30 * elut_total) else 1.5
 
         mhc_pre_batch = (
@@ -6300,6 +6408,19 @@ def run_presto_v6(
                 fast_peptide_ms_rows.extend(
                     _draw_seq(w10_ms1_neg, n_fp_ms1_h, rng, name="fp_ms1_n")
                 )
+        shared_bank_cpu = (
+            sb_engine.build_collated_bank(
+                batch,
+                model,
+                random.Random(int(seed) * 1_000_039 + int(step)),
+                step=step,
+                total_steps=steps,
+                pin_memory=True,
+                training=True,
+            )
+            if (sb_engine is not None and stg["enable_elution"])
+            else None
+        )
         collated_batch_cpu = None
         if bool(use_tensor_collation) and is_v8:
             from presto.data.tensor_batch import collate_observations_to_v8_batch
@@ -6327,6 +6448,7 @@ def run_presto_v6(
             "stg": stg,
             "batch": batch,
             "collated_batch": collated_batch_cpu,
+            "shared_bank_batch": shared_bank_cpu,
             "as_groups": as_groups,
             "hard_groups": hard_groups,
             "hard_mine_parents": hard_mine_parents,
@@ -6352,6 +6474,7 @@ def run_presto_v6(
         stg = payload["stg"]
         batch = payload["batch"]
         collated_batch = payload.get("collated_batch")
+        shared_bank_batch = payload.get("shared_bank_batch")
         as_groups = payload["as_groups"]
         hard_groups = payload["hard_groups"]
         hard_mine_parents = payload.get("hard_mine_parents") or []
@@ -6569,6 +6692,8 @@ def run_presto_v6(
                         grad_scaler=grad_scaler,
                         famo_balancer=famo if stg["enable_elution"] else None,
                         collated_batch=collated_batch,
+                        shared_bank_batch=shared_bank_batch,
+                        shared_bank_engine=sb_engine,
                     )
                 else:
                     metrics = train_step_v6(
@@ -7007,6 +7132,42 @@ def run_presto_v6(
                         f"{_p2_str}",
                         flush=True,
                     )
+                if is_v8 and structural_registers_val:
+                    from presto.training.train_v8 import evaluate_v8_structural_registers
+
+                    sreg_res = evaluate_v8_structural_registers(
+                        model, structural_registers_val, batch_size=128
+                    )
+                    v_rec["v16_structural_registers_val"] = sreg_res
+                    print(
+                        f"[v6] step={step} v16 held-out PDB registers: "
+                        f"n={sreg_res.get('n_total', 0)} "
+                        f"combined={sreg_res.get('combined_exact_acc', 0.0):.4f} "
+                        f"cls1={sreg_res.get('class1_exact_acc')} "
+                        f"(n={sreg_res.get('class1_n', 0)}) "
+                        f"cls2={sreg_res.get('class2_exact_acc')} "
+                        f"cls2_nt={sreg_res.get('class2_nontethered_exact_acc')} "
+                        f"(n={sreg_res.get('class2_nontethered_n', 0)})",
+                        flush=True,
+                    )
+                if is_v8 and cys_gate_binders_val:
+                    from presto.training.train_v8 import evaluate_v8_cysteine_debiasing_gate
+
+                    cys_res = evaluate_v8_cysteine_debiasing_gate(
+                        model, cys_gate_binders_val, batch_size=256
+                    )
+                    v_rec["cysteine_debiasing_gate"] = cys_res
+                    _pn = cys_res.get("pres_neutrality") or {}
+                    print(
+                        f"[v6] step={step} #282 Cysteine gate (n={cys_res.get('n_binders', 0)}, "
+                        f"cys={cys_res.get('n_cys', 0)}): "
+                        f"Pres_inv={cys_res.get('pres_protocol_invariance_max_abs_diff', 0.0):.1e} "
+                        f"Pres_ratio={_pn.get('cys_top25_enrichment_ratio')} "
+                        f"Pres_auroc={_pn.get('cys_auroc')} "
+                        f"MS_unalk_vs_tcep={cys_res.get('ms_obs_unalk_minus_alk_tcep_cys_delta')} "
+                        f"MS_unalk_vs_lysis={cys_res.get('ms_obs_unalk_minus_alk_lysis_cys_delta')}",
+                        flush=True,
+                    )
             v_rec["stage_name"] = stg["stage_name"]
             v_rec["amp_mode"] = amp_mode_str
             v_rec["eval_ema"] = True
@@ -7280,10 +7441,16 @@ def main(
     use_mechanistic_erap_module: bool = False,
     wide_flank_conv: bool = False,
     separate_lab_digestion: bool = False,
+    conformer_kernel_size: int = 0,
     aux_every_k_steps: int = 1,
     fast_peptide_ms_batch_size: int = 0,
     fast_peptide_ms_weight: float = 0.35,
     use_tensor_collation: bool = False,
+    use_shared_bank_negatives: bool = False,
+    shared_bank_k_neg: int = 50,
+    shared_bank_hard_k: int = 8,
+    shared_bank_size: int = 56,
+    shared_bank_disjoint_sets: int = 500,
     optimizer_type: str = "adamw",
     adam_beta2: float = 0.999,
     bilinear_lr_mult: float = -1.0,
@@ -7471,10 +7638,16 @@ def main(
         use_mechanistic_erap_module=use_mechanistic_erap_module,
         wide_flank_conv=wide_flank_conv,
         separate_lab_digestion=separate_lab_digestion,
+        conformer_kernel_size=conformer_kernel_size,
         aux_every_k_steps=aux_every_k_steps,
         fast_peptide_ms_batch_size=fast_peptide_ms_batch_size,
         fast_peptide_ms_weight=fast_peptide_ms_weight,
         use_tensor_collation=use_tensor_collation,
+        use_shared_bank_negatives=use_shared_bank_negatives,
+        shared_bank_k_neg=shared_bank_k_neg,
+        shared_bank_hard_k=shared_bank_hard_k,
+        shared_bank_size=shared_bank_size,
+        shared_bank_disjoint_sets=shared_bank_disjoint_sets,
         optimizer_type=optimizer_type,
         adam_beta2=adam_beta2,
         bilinear_lr_mult=bilinear_lr_mult if bilinear_lr_mult > 0.0 else None,

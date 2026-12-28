@@ -709,6 +709,10 @@ def _build_columnar_arrow_pool(
         )
     if "tcell_assay_family" in names:
         cols_pa["tcell_assay_family"] = _dict_enc(_str_col("tcell_assay_family", ""))
+    if "digestion_enzyme" in names:
+        cols_pa["digestion_enzyme"] = _dict_enc(
+            pc.utf8_lower(pc.utf8_trim_whitespace(_str_col("digestion_enzyme", "none")))
+        )
     if "mhc_ids" in names and n > 0 and bool(pc.all(pc.greater(n_al_col, 0)).as_py()):
         cols_pa["first_mhc_id"] = pc.fill_null(
             pc.list_element(tbl["mhc_ids"], 0).cast(pa.int32()), -1

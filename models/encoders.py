@@ -8,6 +8,7 @@ from typing import Optional, Tuple
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 _DEFAULT_VOCAB_SIZE = 26
 
@@ -80,6 +81,48 @@ class LearnablePE(nn.Module):
         return self.dropout(x)
 
 
+class ConformerConvModule(nn.Module):
+    """Lightweight Conformer depthwise separable conv module with exact pad masking (#282).
+
+    Architecture: Pre-LN -> Pointwise(d -> 2d) -> GLU -> PadMask(0) -> DWConv1d(k) ->
+    LayerNorm -> SiLU -> Pointwise(d -> d, zero-init) -> Dropout -> PadMask(0).
+    Zeroing padded positions before the depthwise convolution guarantees exact invariance
+    to ``FixedBucketPadder`` bucket widths on variable-length peptides.
+    """
+
+    def __init__(self, d_model: int, kernel_size: int = 3, dropout: float = 0.1) -> None:
+        super().__init__()
+        k = int(kernel_size)
+        if k < 3 or (k % 2) == 0:
+            raise ValueError(f"ConformerConvModule requires odd kernel_size >= 3, got {k}")
+        self.kernel_size = k
+        self.norm = nn.LayerNorm(d_model)
+        self.pw_in = nn.Linear(d_model, 2 * d_model)
+        self.dw_conv = nn.Conv1d(
+            d_model,
+            d_model,
+            kernel_size=k,
+            padding=k // 2,
+            groups=d_model,
+            bias=False,
+        )
+        self.post_norm = nn.LayerNorm(d_model)
+        self.pw_out = nn.Linear(d_model, d_model)
+        nn.init.zeros_(self.pw_out.weight)
+        nn.init.zeros_(self.pw_out.bias)
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, x: torch.Tensor, valid_mask: torch.Tensor) -> torch.Tensor:
+        """Apply masked local convolution residual to ``x: (B, L, d)``."""
+        m = valid_mask.unsqueeze(-1).to(dtype=x.dtype)
+        h = self.pw_in(self.norm(x))
+        h = F.glu(h, dim=-1) * m
+        h = self.dw_conv(h.transpose(1, 2)).transpose(1, 2)
+        h = F.silu(self.post_norm(h))
+        h = self.dropout(self.pw_out(h)) * m
+        return x + h
+
+
 class SequenceEncoder(nn.Module):
     """Transformer encoder for amino acid sequences.
 
@@ -96,6 +139,7 @@ class SequenceEncoder(nn.Module):
         pool: str = "mean",
         max_len: int = 512,
         vocab_size: Optional[int] = None,
+        conformer_kernel_size: int = 0,
     ):
         """
         Args:
@@ -131,6 +175,19 @@ class SequenceEncoder(nn.Module):
             encoder_layer,
             num_layers=n_layers,
             enable_nested_tensor=False,  # keep norm_first without nested tensor warnings
+        )
+        self.conformer_kernel_size = int(conformer_kernel_size)
+        self.conformer_convs: Optional[nn.ModuleList] = (
+            nn.ModuleList(
+                [
+                    ConformerConvModule(
+                        d_model, kernel_size=self.conformer_kernel_size, dropout=dropout
+                    )
+                    for _ in range(n_layers)
+                ]
+            )
+            if self.conformer_kernel_size > 0
+            else None
         )
         self.norm = nn.LayerNorm(d_model)
         self.gradient_checkpointing: bool = False
@@ -177,7 +234,29 @@ class SequenceEncoder(nn.Module):
         attn_mask[:, 0] = attn_mask[:, 0] & has_content
 
         # Transform (with optional per-layer activation checkpointing for <=24 GB GPUs)
-        if (
+        if self.conformer_convs is not None:
+            for layer, conv_blk in zip(self.transformer.layers, self.conformer_convs, strict=True):
+                if (
+                    self.gradient_checkpointing
+                    and self.training
+                    and torch.is_grad_enabled()
+                    and h.requires_grad
+                ):
+                    from torch.utils.checkpoint import checkpoint as _ckpt
+
+                    h = _ckpt(
+                        lambda x, _l=layer, _c=conv_blk, _am=attn_mask, _vm=mask: _c(
+                            _l(x, src_key_padding_mask=_am), _vm
+                        ),
+                        h,
+                        use_reentrant=False,
+                    )
+                else:
+                    h = layer(h, src_key_padding_mask=attn_mask)
+                    h = conv_blk(h, mask)
+            if self.transformer.norm is not None:
+                h = self.transformer.norm(h)
+        elif (
             self.gradient_checkpointing
             and self.training
             and torch.is_grad_enabled()

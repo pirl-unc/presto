@@ -32,11 +32,24 @@ PEP_BIOPHYS_DIM = 25
 #: pulldown_antibody, mhc_construct, search_engine, quant_normalization, quantification_level)
 #: are transparently mapped via ``canonicalize_ms_assay_context()`` for full shard compatibility.
 MS_ASSAY_VOCAB: dict[str, tuple[str, ...]] = {
-    # --- 1. Sample Prep & Chemistry (4 axes) ---
+    # --- 1. Sample Prep & Chemistry (6 axes; Hitlist v16 SCHEMA_VERSION=8 / presto#282) ---
     "alkylation_state": (
         "unalkylated",
         "alkylated",
         "open_cysteinylation",
+        "mixed",
+        "unknown",
+    ),
+    "reduction_reagent": (
+        "none",
+        "tcep",
+        "dtt",
+        "unknown",
+    ),
+    "alkylation_timing": (
+        "none",
+        "lysis_only",
+        "post_elution",
         "unknown",
     ),
     "labeling_chemistry": (
@@ -413,6 +426,39 @@ class MSAssayLayer(nn.Module):
 
     def _bias_dict(self, axis: str) -> nn.ParameterDict:
         return cast(nn.ParameterDict, self.biases[axis])
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, torch.Tensor],
+        prefix: str,
+        local_metadata: dict[str, object],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        # Backward-compatible zero-fill for newly added MS protocol axes/values
+        # (e.g. alkylation_state="mixed", reduction_reagent, alkylation_timing -> exact 0.0!).
+        ref_t = next(self.parameters())
+        for axis, values in self.vocab.items():
+            for val in values:
+                wk = f"{prefix}weights.{axis}.{val}"
+                bk = f"{prefix}biases.{axis}.{val}"
+                if wk not in state_dict:
+                    state_dict[wk] = torch.zeros(
+                        PEP_BIOPHYS_DIM, device=ref_t.device, dtype=ref_t.dtype
+                    )
+                if bk not in state_dict:
+                    state_dict[bk] = torch.zeros((), device=ref_t.device, dtype=ref_t.dtype)
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
 
     def forward(
         self,

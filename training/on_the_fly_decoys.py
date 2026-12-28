@@ -857,10 +857,13 @@ class OnTheFlyElutionDecoySampler:
         *,
         step: int | None = None,
         total_steps: int | None = None,
+        include_uniform_elution: bool = True,
     ) -> list[Observation]:
         out: list[Observation] = list(rows)
         decoy_w = self.effective_decoy_weight(step=step, total_steps=total_steps)
         eff_k_uniform, _ = self.effective_counts(step=step, total_steps=total_steps)
+        if not include_uniform_elution:
+            eff_k_uniform = 0
         drop_p = self.matched_flank_dropout_p
         for row_idx, raw_row in enumerate(rows):
             if not self._row_needs_decoys(raw_row):

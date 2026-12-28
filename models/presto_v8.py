@@ -3269,6 +3269,7 @@ class PrestoV8Config:
     erap_max_precursor_ext: int = 8
     wide_flank_conv: bool = False
     separate_lab_digestion: bool = False
+    conformer_kernel_size: int = 0
     enable_teacher_heads: bool = False
     teacher_names: tuple[str, ...] = (
         "netmhcpan_4_2",
@@ -4257,6 +4258,12 @@ class OutputTypeEmbedder(nn.Module):
                 )
                 padded_b[: old_b.size(0)] = old_b
                 state_dict[k_bias] = padded_b
+        # Backward-compatible zero-fill for newly added MS assay axes/values
+        # (e.g. alkylation_state__mixed, reduction_reagent__*, alkylation_timing__* -> exact 0.0!).
+        for ms_k, ms_p in self.ms_axis_emb.items():
+            full_k = f"{prefix}ms_axis_emb.{ms_k}"
+            if full_k not in state_dict:
+                state_dict[full_k] = torch.zeros_like(ms_p)
         super()._load_from_state_dict(
             state_dict,
             prefix,
@@ -4871,11 +4878,25 @@ class PhysiologicalContextEncoder(nn.Module):
                 z_ctx = z_ctx.index_add(0, row_t, contrib.to(dtype=z_ctx.dtype))
             del valid_rows
 
+        z_pre_source = z_ctx + self.cell_emb(bio_ctx.cell_ids).to(dtype=dtype)
+        self._last_z_ctx_pre_source: torch.Tensor | None = z_pre_source
+        return self.finish_from_pre_source(
+            z_pre_source, bio_ctx.loc_ids, bio_ctx.expr_vals, dtype=dtype
+        )
+
+    def finish_from_pre_source(
+        self,
+        z_pre_source: torch.Tensor,
+        loc_ids: torch.Tensor,
+        expr_vals: torch.Tensor,
+        *,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Apply source localization/expression + exact-zero-at-WT ``asinh`` refinement."""
         z_ctx = (
-            z_ctx
-            + self.cell_emb(bio_ctx.cell_ids).to(dtype=dtype)
-            + self.loc_emb(bio_ctx.loc_ids).to(dtype=dtype)
-            + self.expr_proj(bio_ctx.expr_vals.to(dtype=dtype))
+            z_pre_source
+            + self.loc_emb(loc_ids).to(dtype=dtype)
+            + self.expr_proj(expr_vals.to(dtype=dtype))
         )
         h_ctx = torch.asinh(z_ctx)
         return h_ctx + torch.asinh(self.ctx_refine(h_ctx))
@@ -4996,15 +5017,16 @@ class PhysiologicalContextEncoder(nn.Module):
             contrib = p_h * torch.tanh(self.state_gate(sf_t)) + self.state_mod(sf_t)
             z_ctx = z_ctx.index_add(0, row_t, contrib.to(dtype=z_ctx.dtype))
 
-        z_ctx = (
-            z_ctx
-            + self.cell_emb(torch.from_numpy(cell_ids).to(device=device)).to(dtype=dtype)
-            + self.loc_emb(torch.from_numpy(loc_ids).to(device=device)).to(dtype=dtype)
-            + self.expr_proj(torch.from_numpy(expr_vals).to(device=device, dtype=dtype))
+        z_pre_source = z_ctx + self.cell_emb(torch.from_numpy(cell_ids).to(device=device)).to(
+            dtype=dtype
         )
-        # Exact 0.0 at WT because ctx_refine uses bias=False and GELU(0) == 0!
-        h_ctx = torch.asinh(z_ctx)
-        return h_ctx + torch.asinh(self.ctx_refine(h_ctx))
+        self._last_z_ctx_pre_source = z_pre_source
+        return self.finish_from_pre_source(
+            z_pre_source,
+            torch.from_numpy(loc_ids).to(device=device),
+            torch.from_numpy(expr_vals).to(device=device, dtype=dtype),
+            dtype=dtype,
+        )
 
 
 class _WideFlankConv(nn.Module):
@@ -5096,6 +5118,7 @@ class PrestoV8(nn.Module):
                 dropout=self.config.dropout,
                 max_len=self.config.max_length,
                 vocab_size=21,
+                conformer_kernel_size=int(self.config.conformer_kernel_size),
             )
             self.aux_protein_encoder: ProteinPoolCNN | None = ProteinPoolCNN(
                 d_model=d, dropout=self.config.dropout, vocab_size=21
@@ -5110,6 +5133,7 @@ class PrestoV8(nn.Module):
                 dropout=self.config.dropout,
                 max_len=self.config.max_length,
                 vocab_size=21,
+                conformer_kernel_size=int(self.config.conformer_kernel_size),
             )
             self.aux_protein_encoder = None
 
@@ -7249,6 +7273,8 @@ class PrestoV8(nn.Module):
     def forward_collated(
         self,
         collated: Any,
+        *,
+        return_shared_bank_cache: bool = False,
     ) -> dict[str, Any]:
         """Execute ``forward_batch`` directly from a pre-collated ``CollatedV8Batch``."""
         dev = next(self.parameters()).device
@@ -7258,6 +7284,7 @@ class PrestoV8(nn.Module):
             compute_receptors=bool(coll_dev.compute_receptors),
             surface_only=bool(coll_dev.surface_only),
             collated=coll_dev,
+            return_shared_bank_cache=return_shared_bank_cache,
         )
 
     def forward_batch(
@@ -7268,6 +7295,7 @@ class PrestoV8(nn.Module):
         compute_receptors: bool = True,
         surface_only: bool = False,
         collated: Any | None = None,
+        return_shared_bank_cache: bool = False,
     ) -> dict[str, Any]:
         """Single-pass vectorized causal latent DAG returning dense latents & ``(mu, log_var)``.
 
@@ -7590,6 +7618,8 @@ class PrestoV8(nn.Module):
             n_term_cleavage_logit = n_term_cleavage_logit + cf_delta
 
         # Stage 4a: Strictly MHC-free peptide mass-spec flyability latent (skipped on surface_only)
+        e_ms_base_rows: torch.Tensor | None = None
+        b_ms_base_rows: torch.Tensor | None = None
         if surface_only:
             peptide_ms_state = torch.empty((0, d), device=dev, dtype=dt)
             e_ms_mod = torch.empty((0, d), device=dev, dtype=dt)
@@ -8865,6 +8895,277 @@ class PrestoV8(nn.Module):
             "receptor_recognition_candidates": receptor_recognition_candidates,
             "erap_row_kinetics": erap_row_kinetics,
             "erap_kd_center": erap_kd_center_out,
+            **(
+                {
+                    "_sb_cache": {
+                        "cellular_state_pre_source": getattr(
+                            self.ctx_encoder, "_last_z_ctx_pre_source", None
+                        ),
+                        "mhc_ectodomain_state": mhc_ectodomain_state,
+                        "unique_mhc4d_to_idx": {mk: idx for idx, mk in enumerate(unique_mhc4d)},
+                        "e_ms_base_rows": e_ms_base_rows,
+                        "b_ms_base_rows": b_ms_base_rows,
+                        "e_ms_mod": e_ms_mod,
+                        "e_ms_charge": e_ms_charge,
+                        "z_enzyme": z_enzyme,
+                        "e_proc_canon_t": e_proc_canon_t,
+                        "b_proc_canon_t": b_proc_canon_t,
+                        "enc_pooled": enc_pooled,
+                        "enc_states": enc_states,
+                    }
+                }
+                if return_shared_bank_cache
+                else {}
+            ),
+        }
+
+    def forward_shared_bank_decoys(
+        self,
+        sb: Any,
+        *,
+        main_out: Mapping[str, Any],
+    ) -> dict[str, torch.Tensor]:
+        """Score deduplicated ``K_neg:1`` shared-bank decoys with exact parity to ``forward_batch``.
+
+        Encodes each unique bank peptide ONCE, runs intrinsic pMHC binding ONLY on unique
+        ``(decoy, allele)`` pairs, reuses parent MHC ectodomain / biological context / MS assay
+        embeddings from ``main_out["_sb_cache"]``, and scatters exact MIL ``logmeanexp`` surface
+        presentation + MS detection logits into ``[N_pos, K_neg]``.
+        """
+        cache = main_out.get("_sb_cache")
+        if not isinstance(cache, Mapping):
+            raise ValueError(
+                "forward_shared_bank_decoys requires main_out from "
+                "forward_batch/forward_collated(..., return_shared_bank_cache=True)"
+            )
+        dev = next(self.parameters()).device
+        dt = next(self.parameters()).dtype
+        sb_d = sb.to(dev, non_blocking=True)
+
+        # 1. Encode U_d unique bank decoy peptides ONCE (main + dedicated MS + N/C flanks)
+        enc_pooled_d, enc_states_d = self._encode_all_collated(sb_d.seq_buckets)
+        enc_pooled_all = {**cache["enc_pooled"], **enc_pooled_d}
+        enc_states_all = {**cache["enc_states"], **enc_states_d}
+
+        # 2. Intrinsic pMHC binding on U_pair unique (decoy, allele) pairs ONLY
+        binding_out = self._encode_binding_pairs(
+            sb_d.binding.unique_pairs,
+            enc_pooled_all,
+            enc_states_all,
+            collated_binding=sb_d.binding,
+        )
+        z_bind_u = binding_out["z_bind"]
+        kd_u_mu, _ = self.canonical_kd_from_q0(binding_out)
+        pair_op = binding_out.get("pair_open_prob")
+
+        # 3. Reuse parent 4-domain MHC ectodomain latents for U_m4 unique bag MHCs
+        mhc4d_map: Mapping[tuple[str, str, str | None, str | None], int] = cache[
+            "unique_mhc4d_to_idx"
+        ]
+        mhc_ecto_main: torch.Tensor = cache["mhc_ectodomain_state"]
+        mhc4d_idx_t = torch.tensor(
+            [mhc4d_map[mk] for mk in sb_d.unique_mhc4d_keys], dtype=torch.long, device=dev
+        )
+        mhc_ecto_u = mhc_ecto_main.index_select(0, mhc4d_idx_t)
+
+        # 4. Flanks on U_d unique decoys -> context-modulated processing on U_dctx
+        z_junc_d = self._encode_processing_junctions_collated(
+            sb_d.junctions, len(sb_d.unique_decoys), device=dev, dtype=dt
+        )
+        z_junc_endo_d = self._last_z_proc_endo
+        z_pre_main: torch.Tensor = cache["cellular_state_pre_source"]
+        z_ctx_dctx = self.ctx_encoder.finish_from_pre_source(
+            z_pre_main.index_select(0, sb_d.dctx_parent_row),
+            sb_d.decoy_loc_ids.index_select(0, sb_d.dctx_decoy_idx),
+            sb_d.dctx_expr_vals,
+            dtype=dt,
+        )
+        z_proc_cyto_dctx = self.proc_ctx_mod(
+            z_junc_d.index_select(0, sb_d.dctx_decoy_idx), z_ctx_dctx
+        )
+        z_proc_endo_dctx = (
+            self.proc_endo_ctx_mod(z_junc_endo_d.index_select(0, sb_d.dctx_decoy_idx), z_ctx_dctx)
+            if (z_junc_endo_d is not None and self.proc_endo_ctx_mod is not None)
+            else None
+        )
+        z_enz_dctx = cache["z_enzyme"].index_select(0, sb_d.dctx_parent_row)
+        e_pc_dctx = cache["e_proc_canon_t"].index_select(0, sb_d.dctx_parent_row)
+        b_pc_dctx = cache["b_proc_canon_t"].index_select(0, sb_d.dctx_parent_row)
+        q1_cyto_dctx, _ = self.readout(
+            self.proc_enzyme_node(z_proc_cyto_dctx, z_enz_dctx),
+            e_pc_dctx,
+            prior_bias=b_pc_dctx,
+        )
+        q1_endo_dctx: torch.Tensor | None = None
+        if self.config.openness_gated_pres_ctx and z_proc_endo_dctx is not None:
+            q1_endo_dctx, _ = self.readout(
+                self.proc_enzyme_node(z_proc_endo_dctx, z_enz_dctx),
+                e_pc_dctx,
+                prior_bias=b_pc_dctx,
+            )
+
+        erap_dctx_kin: dict[str, torch.Tensor] | None = None
+        if self.erap_kinetics is not None and sb_d.dctx_erap_obs:
+            erap_dctx_kin = self.erap_kinetics.compute_row_kinetics(
+                sb_d.dctx_erap_obs, device=dev, dtype=dt
+            )
+
+        # 5. Stage 3 presentation on U_pres unique (pair, dctx, mhc4d) triples (exact parity!)
+        p_pair = sb_d.pres_pair_idx
+        p_dctx = sb_d.pres_dctx_idx
+        p_m4 = sb_d.pres_mhc4d_idx
+        n_pres = int(p_pair.numel())
+
+        c_zbind = z_bind_u.index_select(0, p_pair)
+        c_zproc = z_proc_cyto_dctx.index_select(0, p_dctx)
+        c_zmhc = mhc_ecto_u.index_select(0, p_m4)
+        c_zctx = z_ctx_dctx.index_select(0, p_dctx)
+        c_kd = kd_u_mu.index_select(0, p_pair)
+        c_endog = sb_d.dctx_is_endog.index_select(0, p_dctx).to(dtype=dt)
+        c_open = (
+            pair_op.detach().index_select(0, p_pair).to(dtype=dt)
+            if isinstance(pair_op, torch.Tensor)
+            else None
+        )
+        c_open_gate = (
+            _hard_deadzone_open_gate(c_open)
+            if (self.config.openness_gated_pres_ctx and c_open is not None)
+            else c_open
+        )
+        if z_proc_endo_dctx is not None and self.dual_proc_gate is not None:
+            c_zproc_e = z_proc_endo_dctx.index_select(0, p_dctx)
+            g_endo_raw = self.dual_proc_gate(torch.cat([c_zmhc, c_zctx], dim=-1))
+            if self.config.openness_gated_pres_ctx and c_open_gate is not None:
+                op_g = c_open_gate.unsqueeze(-1)
+                in_mid = ((op_g > 0.0) & (op_g < 1.0)).to(dtype=dt)
+                g_endo_mid = torch.sigmoid(g_endo_raw.float()).to(dtype=dt)
+                g_endo = (1.0 - in_mid) * op_g + in_mid * (0.5 * op_g + 0.5 * g_endo_mid)
+            else:
+                g_endo = torch.sigmoid(g_endo_raw).to(dtype=dt)
+            c_zproc = (1.0 - g_endo) * c_zproc + g_endo * c_zproc_e
+
+        c_zproc_eff = c_endog.unsqueeze(-1) * c_zproc
+        z_pres_base = self.pres_interact(c_zbind, c_zproc_eff, c_zmhc)
+        z_pres_closed = self.pres_ctx_mod(z_pres_base, c_zctx)
+        if self.pres_ctx_mod_open is not None and c_open_gate is not None:
+            z_pres_open = self.pres_ctx_mod_open(z_pres_base, c_zctx)
+            op_w = c_open_gate.unsqueeze(-1)
+            z_pres_state = (1.0 - op_w) * z_pres_closed + op_w * z_pres_open
+        else:
+            z_pres_state = z_pres_closed
+
+        if (
+            self.config.topology_split_presentation
+            and c_open is not None
+            and self.pres_kd_slope_open_raw is not None
+            and self.pres_kd_center_open is not None
+            and self.pres_proc_scale_open_raw is not None
+        ):
+            kd_slope = (1.0 - c_open) * F.softplus(self.pres_kd_slope_raw).to(
+                dtype=dt
+            ) + c_open * F.softplus(self.pres_kd_slope_open_raw).to(dtype=dt)
+            kd_center = (1.0 - c_open) * self.pres_kd_center.to(
+                dtype=dt
+            ) + c_open * self.pres_kd_center_open.to(dtype=dt)
+            proc_scale = (1.0 - c_open) * F.softplus(self.pres_proc_scale_raw).to(
+                dtype=dt
+            ) + c_open * F.softplus(self.pres_proc_scale_open_raw).to(dtype=dt)
+        else:
+            kd_slope = F.softplus(self.pres_kd_slope_raw).to(dtype=dt)
+            kd_center = self.pres_kd_center.to(dtype=dt)
+            proc_scale = F.softplus(self.pres_proc_scale_raw).to(dtype=dt)
+
+        c_q1_cyto = q1_cyto_dctx.index_select(0, p_dctx)
+        if q1_endo_dctx is not None and c_open_gate is not None:
+            c_q1 = (1.0 - c_open_gate) * c_q1_cyto + c_open_gate * q1_endo_dctx.index_select(
+                0, p_dctx
+            )
+        else:
+            c_q1 = c_q1_cyto
+        c_pres_phys = -kd_slope * (c_kd - kd_center) + (c_endog * proc_scale * F.logsigmoid(c_q1))
+        if self.erap_kinetics is not None and erap_dctx_kin is not None:
+            c_erap_open = _hard_deadzone_open_gate(c_open) if c_open is not None else None
+            c_erap_out = self.erap_kinetics.score_candidates(
+                erap_dctx_kin,
+                cand_row_t=p_dctx,
+                c_kd=c_kd,
+                kd_center=kd_center,
+                c_endog=c_endog,
+                c_open_gate=c_erap_open,
+            )
+            c_pres_phys = c_pres_phys + c_erap_out["delta_pres"]
+
+        e_pres = self.output_types.embed_canonical("surface_presentation", device=dev, dtype=dt)
+        e_pres_exp = e_pres.unsqueeze(0).expand(n_pres, -1)
+        c_delta_wt_raw, _ = self.readout(z_pres_base, e_pres_exp)
+        c_delta_all_raw, _ = self.readout(z_pres_state, e_pres_exp)
+        wt_bound = float(self.config.pres_wt_delta_bound)
+        wt_bound_open = float(self.config.pres_wt_delta_bound_open)
+        if wt_bound_open > 0.0 and c_open is not None:
+            wb_closed = wt_bound if wt_bound > 0.0 else 2.0
+            wb_eff = ((1.0 - c_open) * wb_closed + c_open * wt_bound_open).clamp_min(1e-3)
+            c_delta_wt = wb_eff * torch.tanh(c_delta_wt_raw / wb_eff)
+        elif wt_bound > 0.0:
+            c_delta_wt = wt_bound * torch.tanh(c_delta_wt_raw / wt_bound)
+        else:
+            c_delta_wt = c_delta_wt_raw
+        c_delta_wt = c_endog * c_delta_wt
+        c_delta_ctx = c_delta_all_raw - c_delta_wt_raw
+        c_pres_mu = c_pres_phys + c_delta_wt + c_delta_ctx
+
+        # 6. Stage 4 MS flyability on U_dms unique (decoy, ms_assay) pairs
+        z_ms_d = self._encode_ms_peptides_collated(
+            sb_d.seq_buckets, sb_d.decoy_peptides, enc_pooled_d
+        )
+        e_ms_base_main: torch.Tensor = cache["e_ms_base_rows"]
+        b_ms_base_main: torch.Tensor = cache["b_ms_base_rows"]
+        e_ms_mod_main: torch.Tensor = cache["e_ms_mod"]
+        e_ms_chg_main: torch.Tensor = cache["e_ms_charge"]
+        ms_det_dms, _ = self.readout(
+            z_ms_d.index_select(0, sb_d.dms_decoy_idx),
+            e_ms_base_main.index_select(0, sb_d.dms_parent_row),
+            e_ms_mod_main.index_select(0, sb_d.dms_parent_row)
+            + e_ms_chg_main.index_select(0, sb_d.dms_parent_row),
+            mod_bound=1.5,
+            prior_bias=b_ms_base_main.index_select(0, sb_d.dms_parent_row),
+        )
+
+        # 7. Exact MIL logmeanexp into [N_pos, K_neg] + additive MS detection logit
+        n_pos = int(sb_d.pos_row_indices.numel())
+        k_neg = int(sb_d.k_neg)
+        n_slots = n_pos * k_neg
+        flat_slot = sb_d.cand_pos_slot * k_neg + sb_d.cand_neg_slot
+        cand_pres = c_pres_mu.index_select(0, sb_d.cand_pres_idx)
+        bag_cnt = torch.zeros((n_slots,), device=dev, dtype=dt).index_add_(
+            0, flat_slot, torch.ones_like(cand_pres)
+        )
+        lse_p, _ = _segment_logsumexp_and_softmax(cand_pres, flat_slot, n_slots)
+        neg_pres_logits = (
+            (lse_p - torch.log(bag_cnt.clamp_min(1.0))).to(dtype=dt).view(n_pos, k_neg)
+        )
+        neg_ms_logits = ms_det_dms.index_select(0, sb_d.pos_neg_dms_idx.reshape(-1)).view(
+            n_pos, k_neg
+        )
+        neg_obs_logits = neg_pres_logits + neg_ms_logits
+
+        # Detached per-(decoy, allele) max presentation score for zero-extra-pass HNM replay!
+        n_pairs = int(z_bind_u.size(0))
+        pair_max_pres = torch.full((n_pairs,), -1e4, device=dev, dtype=torch.float32)
+        pair_max_pres.scatter_reduce_(
+            0,
+            p_pair,
+            c_pres_mu.detach().float(),
+            reduce="amax",
+            include_self=False,
+        )
+        return {
+            "neg_obs_logits": neg_obs_logits,
+            "neg_pres_logits": neg_pres_logits,
+            "pair_max_pres_logit": pair_max_pres,
+            "pos_row_indices": sb_d.pos_row_indices,
+            "pos_neg_valid": sb_d.pos_neg_valid,
+            "pos_neg_weight": sb_d.pos_neg_weight,
+            "pos_neg_is_hard": sb_d.pos_neg_is_hard,
         }
 
     @property

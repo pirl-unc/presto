@@ -1,5 +1,9 @@
 # Lessons
 
+## 2026-12-28
+
+- **Keep Antigravity plans, ideas, and backlog under `experiments/agents/antigravity/` — never under `experiments/agents/claude/`:** `AGENTS.md` Rule 11 listed `codex/` and `claude/` as historical examples before Antigravity joined the repo; always create and use `experiments/agents/antigravity/{plans,ideas.md,todo.md}` for Antigravity work so per-agent provenance matches our `*_antigravity_*` experiment directories cleanly.
+
 ## 2026-12-27 architecture census & peer-review discipline
 
 - **Inventory the release before claiming a biological flowchart covers every Hitlist observable.** Count raw endpoint names, column-valued MS measurements, canonical training endpoints, and model output-type embeddings separately. Keep detection and intensity, cell-free capture and endogenous elution, direct processing and cellular presentation, and paired contrasts distinct. Mark data fields that are not trained rather than drawing them as implemented outputs.

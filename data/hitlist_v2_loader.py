@@ -94,6 +94,8 @@ _SAMPLE_JOIN_COLS: tuple[str, ...] = (
     "ms_ion_mobility",
     "ms_fragmentation_mode",
     "ms_alkylation_state",
+    "ms_reduction_reagent",
+    "ms_alkylation_timing",
     "ms_labeling_chemistry",
     "ms_prep_protocol",
     "ms_search_mode",
@@ -2562,11 +2564,123 @@ def load_hitlist_v2_expression_index(
     return SourceExpressionIndex(by_line_gene, protein_to_gene=p2g)
 
 
+@dataclass(frozen=True)
+class StructuralRegisterRecord:
+    """Experimental PDB crystal binding register from Hitlist ``structural_registers.parquet``."""
+
+    register_id: int
+    pdb_id: str
+    mhc_id: int | None
+    mhc_class: str
+    species: str
+    mhc_allele: str
+    mhc: MHCInput
+    peptide: str
+    core_start: int
+    core_9mer: str
+    binding_span: str
+    p2_pos: int | None
+    p_omega_pos: int | None
+    bulge_len: int | None
+    n_pfr_len: int
+    c_pfr_len: int
+    is_tethered: bool
+    resolution_a: float | None
+    split: str
+
+
+def load_hitlist_v2_structural_registers(
+    release_dir: str | Path,
+    *,
+    splits: Iterable[str] = ("validation",),
+    allow_test_split: bool = False,
+    non_tethered_only: bool = False,
+    shared_ctx: HitlistV2SharedContext | None = None,
+) -> list[StructuralRegisterRecord]:
+    """Load experimental PDB crystal registers from Hitlist v16+ ``structural_registers.parquet``.
+
+    Enforces fail-closed sealed-TEST protection (raises ``PermissionError`` if ``"test"`` is
+    requested while ``allow_test_split=False``). Returns an empty list on pre-v16 releases that
+    do not ship ``structural_registers.parquet``.
+    """
+    req_splits = tuple(str(s).strip().lower() for s in splits)
+    if "test" in req_splits and not bool(allow_test_split):
+        raise PermissionError(
+            "Refusing to load 'test' split from structural_registers.parquet while "
+            "allow_test_split=False (canonical TEST is strictly sealed)."
+        )
+    p = Path(release_dir) / "structural_registers.parquet"
+    if not p.is_file():
+        return []
+    import pyarrow.parquet as pq
+
+    tbl = pq.read_table(p)
+    if int(tbl.num_rows) == 0:
+        return []
+    mhc_by_id: dict[int, MHCInput] = dict(shared_ctx.mhc_by_id) if shared_ctx is not None else {}
+    out: list[StructuralRegisterRecord] = []
+    for row in tbl.to_pylist():
+        sp = str(row.get("split") or "").strip().lower()
+        if sp not in req_splits:
+            continue
+        is_teth = bool(row.get("is_tethered") or False)
+        if non_tethered_only and is_teth:
+            continue
+        pep = str(row.get("peptide") or "").strip().upper()
+        g1 = str(row.get("groove1") or "").strip().upper()
+        g2 = str(row.get("groove2") or "").strip().upper()
+        m_cls = str(row.get("mhc_class") or "").strip().upper()
+        if not pep or not g1 or not g2 or m_cls not in ("I", "II"):
+            continue
+        mid_raw = row.get("mhc_id")
+        mid = int(mid_raw) if mid_raw is not None else None
+        mhc_obj = mhc_by_id.get(mid) if mid is not None else None
+        if mhc_obj is None:
+            mhc_obj = MHCInput(
+                mhc_class=m_cls,
+                groove1=g1,
+                groove2=g2,
+                grooves_on_same_chain=(m_cls == "I"),
+                species1=str(row.get("species") or "") or None,
+                species2=str(row.get("species") or "") or None,
+            )
+        p2_raw = row.get("p2_pos")
+        po_raw = row.get("p_omega_pos")
+        bl_raw = row.get("bulge_len")
+        res_raw = row.get("resolution_a")
+        out.append(
+            StructuralRegisterRecord(
+                register_id=int(row.get("register_id") or 0),
+                pdb_id=str(row.get("pdb_id") or ""),
+                mhc_id=mid,
+                mhc_class=m_cls,
+                species=str(row.get("species") or ""),
+                mhc_allele=str(row.get("mhc_allele") or ""),
+                mhc=mhc_obj,
+                peptide=pep,
+                core_start=int(row.get("core_start") or 0),
+                core_9mer=str(row.get("core_9mer") or "").strip().upper(),
+                binding_span=str(row.get("binding_span") or "").strip().upper(),
+                p2_pos=int(p2_raw) if p2_raw is not None else None,
+                p_omega_pos=int(po_raw) if po_raw is not None else None,
+                bulge_len=int(bl_raw) if bl_raw is not None else None,
+                n_pfr_len=int(row.get("n_pfr_len") or 0),
+                c_pfr_len=int(row.get("c_pfr_len") or 0),
+                is_tethered=is_teth,
+                resolution_a=float(res_raw) if res_raw is not None else None,
+                split=sp,
+            )
+        )
+    return out
+
+
 __all__ = [
     "HitlistV2LoadPolicy",
     "HitlistV2SharedContext",
+    "StructuralRegisterRecord",
     "is_hitlist_v2_release_dir",
     "load_hitlist_v2_expression_index",
     "load_hitlist_v2_proteome_dict",
     "load_hitlist_v2_release",
+    "load_hitlist_v2_structural_registers",
 ]

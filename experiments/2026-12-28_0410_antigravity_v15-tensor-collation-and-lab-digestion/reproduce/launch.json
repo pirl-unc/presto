@@ -3,13 +3,18 @@
   "agent": "antigravity",
   "branch": "feat/tensor-collation-and-lab-digestion",
   "parent_commit": "e1346ffb",
-  "dataset_contract": "Standalone SCHEMA_VERSION=6 Hitlist v15 (bulk_ms_peptides.parquet 3.62M rows train-only for 3-way split verification; realistic synthetic Wave I step batches for local MPS throughput/parity benchmarking; canonical TEST strictly sealed, test_accessed=False)",
+  "dataset_contract": "Standalone SCHEMA_VERSION=6 Hitlist v15 (presto-checkpoints/2026-12-27_hitlist-v15-open-release/) for live H100! step profiling; rebuilt SCHEMA_VERSION=8 Hitlist v16 (presto-checkpoints/2026-12-28_hitlist-v16-open-release/, 14/14 files byte-verified) for chemistry/register/RT-IM verification; canonical TEST strictly sealed (test_accessed=False)",
   "modal_gpu_requested": "H100!",
-  "modal_status": "blocked_workspace_spend_limit (Workspace ac-jIp1WeMGmxkiXzdiWB5ltd exceeded spend limit on 2026-12-28; frozen profiler ready in scripts/modal_profile_v15_step.py)",
+  "modal_gpu_observed": "NVIDIA H100 80GB HBM3 (79.2 GB, torch==2.16.0+cu132)",
+  "modal_app_ids": {
+    "h100_10x_benchmark": "ap-Ae7A2xqysUsawmxGmz7gG3",
+    "h100_50x_shared_bank_benchmark": "ap-OG1YWR86PPyyldwCLNLDc2"
+  },
   "local_hardware": "Apple Silicon MPS (macOS, PyTorch MPS + 8 CPU threads)",
   "commands": {
+    "modal_h100_10x": "MODAL_IMAGE_BUILDER_VERSION=2025.06 PRESTO_MODAL_GPU=H100! modal run scripts/modal_profile_v15_step.py --include-collated",
+    "modal_h100_50x": "MODAL_IMAGE_BUILDER_VERSION=2025.06 PRESTO_MODAL_GPU=H100! modal run scripts/modal_profile_v15_step.py --shared-bank-only --out-json experiments/2026-12-28_0410_antigravity_v15-tensor-collation-and-lab-digestion/h100_live_benchmark_50x.json",
     "local_benchmark": "PYTHONPATH=/Users/iskander/code python scripts/bench_collation_and_fast_ms_local.py",
-    "modal_h100_profiler": "MODAL_IMAGE_BUILDER_VERSION=2025.06 PRESTO_MODAL_GPU=H100! modal run scripts/modal_profile_v15_step.py --include-collated",
-    "unit_and_parity_tests": "pytest -q -n 2 tests/test_lab_digestion_and_mapp_routing.py tests/test_tensor_collation_parity.py tests/test_fail_closed_integrity_and_schema_v6.py tests/test_homogenized_v15_routing_tcr_and_batching.py tests/test_v15_runner_proteome_expression_and_indirect_eval.py tests/test_mechanistic_erap_module.py tests/test_presto_v8.py"
+    "unit_and_parity_tests": "pytest -q -n 2 tests/test_shared_bank_50x_negatives.py tests/test_v16_chemistry_registers_and_cys_gate.py tests/test_lab_digestion_and_mapp_routing.py tests/test_tensor_collation_parity.py tests/test_fail_closed_integrity_and_schema_v6.py tests/test_homogenized_v15_routing_tcr_and_batching.py tests/test_v15_runner_proteome_expression_and_indirect_eval.py tests/test_mechanistic_erap_module.py tests/test_presto_v8.py"
   }
 }

@@ -811,9 +811,15 @@ def _compute_v8_chunk(
     tobit_beta_nll: float = 0.5,
     ms_physics_direct_weight: float = 0.0,
     collated_batch: Any | None = None,
+    shared_bank_batch: Any | None = None,
+    sb_scores_out: list[torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     b = model.forward_batch(
-        rows, receptors=receptors, compute_receptors=True, collated=collated_batch
+        rows,
+        receptors=receptors,
+        compute_receptors=True,
+        collated=collated_batch,
+        return_shared_bank_cache=shared_bank_batch is not None,
     )
     mu: torch.Tensor = b["primary_mu"]
     lv: torch.Tensor = b["primary_log_var"]
@@ -1302,7 +1308,7 @@ def _compute_v8_chunk(
         fam_contribs["processing"] = p_loss
         metric_tensors["loss_processing"] = p_loss
 
-    # 5. Elution (focal BCE + in-bag listwise InfoNCE)
+    # 5. Elution (focal BCE + in-bag listwise InfoNCE + optional deduplicated 50:1 shared bank!)
     if el_i and plan.elut_w > 0.0:
         p = mu[torch.tensor(el_i, dtype=torch.long, device=dev)]
         y = torch.tensor(el_y, device=dev, dtype=dt)
@@ -1312,13 +1318,53 @@ def _compute_v8_chunk(
             fm = torch.tensor(el_foc, device=dev, dtype=torch.bool) & (y < 0.5)
             prob = torch.sigmoid(p.detach()).clamp_min(1e-4)
             bce = torch.where(fm, bce * (prob ** float(neg_focal_gamma)), bce)
-        e_loss = _weighted_sum_over(bce, w_t, plan.elut_w)
-        if elution_listwise_weight > 0.0 and el_obs_i and plan.elut_infonce_bags > 0:
-            ns, nc = _in_bag_listwise_infonce_terms(mu, rows, el_obs_i)
-            if ns is not None and nc > 0:
-                e_loss = e_loss + float(elution_listwise_weight) * (
-                    ns / float(plan.elut_infonce_bags)
-                )
+        if shared_bank_batch is not None:
+            sb_out = model.forward_shared_bank_decoys(shared_bank_batch, main_out=b)
+            if sb_scores_out is not None:
+                sb_scores_out.append(sb_out["pair_max_pres_logit"])
+            pos_idx_sb = sb_out["pos_row_indices"]
+            pos_mu_sb = mu.index_select(0, pos_idx_sb)
+            neg_mu_sb = sb_out["neg_obs_logits"]
+            valid_sb = sb_out["pos_neg_valid"]
+            w_neg_sb = sb_out["pos_neg_weight"].to(dtype=neg_mu_sb.dtype)
+            neg_bce_sb = F.binary_cross_entropy_with_logits(
+                neg_mu_sb, torch.zeros_like(neg_mu_sb), reduction="none"
+            )
+            if neg_focal_gamma > 0.0:
+                neg_prob_sb = torch.sigmoid(neg_mu_sb.detach()).clamp_min(1e-4)
+                neg_bce_sb = neg_bce_sb * (neg_prob_sb ** float(neg_focal_gamma))
+            valid_f_sb = valid_sb.to(dtype=neg_mu_sb.dtype)
+            sb_w_eff = w_neg_sb * valid_f_sb
+            sb_neg_bce_sum = (neg_bce_sb * sb_w_eff).sum()
+            sb_w_total = float(sb_w_eff.sum().detach().item())
+            k_neg_sb = max(1, int(neg_mu_sb.size(1)))
+            # Exact Bayes 1:K_neg stationary odds (-log(K_neg)) while preserving 10:1 multitask
+            # gradient norm scale (denom ~ N_pos * (1 + min(K_neg, 10)))!
+            ref_scale = 10.0 / max(10.0, float(k_neg_sb))
+            eff_denom = max(1e-6, float(plan.elut_w) + sb_w_total * ref_scale)
+            e_loss = ((bce * w_t).sum() + sb_neg_bce_sum) / eff_denom
+            if elution_listwise_weight > 0.0:
+                has_any_sb = valid_sb.any(dim=1)
+                if bool(has_any_sb.any().item()):
+                    all_logits_sb = torch.cat(
+                        [pos_mu_sb.unsqueeze(1), neg_mu_sb.masked_fill(~valid_sb, -1e4)],
+                        dim=1,
+                    )
+                    sel_l = all_logits_sb[has_any_sb].float()
+                    sb_infonce = F.cross_entropy(
+                        sel_l,
+                        torch.zeros(sel_l.size(0), dtype=torch.long, device=dev),
+                    ).to(dtype=dt)
+                    e_loss = e_loss + float(elution_listwise_weight) * sb_infonce
+                    metric_tensors["loss_sb_infonce"] = sb_infonce
+        else:
+            e_loss = _weighted_sum_over(bce, w_t, plan.elut_w)
+            if elution_listwise_weight > 0.0 and el_obs_i and plan.elut_infonce_bags > 0:
+                ns, nc = _in_bag_listwise_infonce_terms(mu, rows, el_obs_i)
+                if ns is not None and nc > 0:
+                    e_loss = e_loss + float(elution_listwise_weight) * (
+                        ns / float(plan.elut_infonce_bags)
+                    )
         fam_contribs["elution"] = e_loss
         metric_tensors["loss_elution"] = e_loss
 
@@ -3442,6 +3488,8 @@ def train_step_v8(
     grad_scaler: Any | None = None,
     famo_balancer: FAMOBalancer | None = None,
     collated_batch: Any | None = None,
+    shared_bank_batch: Any | None = None,
+    shared_bank_engine: Any | None = None,
 ) -> dict[str, float]:
     """Execute one exact-parity microbatched V8 gradient step with unified FAMO & bf16/fp16 AMP."""
     model.train()
@@ -3478,8 +3526,10 @@ def train_step_v8(
     )
     chunks = _pack_v8_atomic_microbatches(rows, micro_batch_max_rows)
     agg: dict[str, float] = {}
+    sb_scores_out: list[torch.Tensor] = []
     for ch_idx, ch in enumerate(chunks):
         use_coll = collated_batch if (len(chunks) == 1 and ch_idx == 0) else None
+        use_sb = shared_bank_batch if (len(chunks) == 1 and ch_idx == 0) else None
         with amp_ctx:
             lc, mc = _compute_v8_chunk(
                 model,
@@ -3498,10 +3548,19 @@ def train_step_v8(
                 tobit_beta_nll=tobit_beta_nll,
                 ms_physics_direct_weight=ms_physics_direct_weight,
                 collated_batch=use_coll,
+                shared_bank_batch=use_sb,
+                sb_scores_out=sb_scores_out if use_sb is not None else None,
             )
         _backward(lc)
         for k, v in mc.items():
             agg[k] = agg.get(k, 0.0) + v
+    if shared_bank_batch is not None and shared_bank_engine is not None and sb_scores_out:
+        n_pushed = int(
+            shared_bank_engine.update_hard_cache_from_scores(shared_bank_batch, sb_scores_out[0])
+        )
+        agg["sb_hard_pushed"] = float(n_pushed)
+        agg["sb_hard_assigned"] = float(shared_bank_batch.n_hard_assigned)
+        agg["sb_fresh_assigned"] = float(shared_bank_batch.n_fresh_assigned)
 
     # Deferred GPU metric accumulator + unified shared _encode_all pass across binding contrasts
     # (#230): cuts redundant encoder passes and replaces ~25 sequential .item() CUDA sync stalls
@@ -4234,6 +4293,260 @@ def build_v8_optimizer(
     )
 
 
+def evaluate_v8_structural_registers(
+    model: PrestoV8,
+    records: Sequence[Any],
+    *,
+    batch_size: int = 256,
+) -> dict[str, Any]:
+    """Evaluate binding-register accuracy on held-out experimental PDB structures (v16 #1795).
+
+    Supports ``StructuralRegisterRecord`` items from ``load_hitlist_v2_structural_registers``.
+    Reports Class II exact core-start accuracy (all & non-tethered), Class I exact span/start
+    accuracy (all & bulged >=10-mers), and combined accuracy across all evaluated complexes.
+    """
+    from ..data.modular import Context
+    from ..models.presto_v8 import _extract_reg_info_cpu, decode_binding_register
+    import numpy as np
+
+    if not records:
+        return {"n_total": 0}
+    was_training = model.training
+    model.eval()
+    obs_all = [
+        Observation(
+            observation_id=f"sreg:{r.register_id}:{r.pdb_id}",
+            endpoint="kd",
+            source="structural_registers",
+            peptide=r.peptide,
+            mhc=(r.mhc,),
+            value=100.0,
+            unit="nM",
+            context=Context(delivery="peptide"),
+        )
+        for r in records
+    ]
+    c1_exact = 0
+    c1_n = 0
+    c1_bulge_exact = 0
+    c1_bulge_n = 0
+    c2_exact = 0
+    c2_pm1 = 0
+    c2_n = 0
+    c2_nt_exact = 0
+    c2_nt_n = 0
+    occ_masses: list[float] = []
+
+    bs = max(1, int(batch_size))
+    with torch.inference_mode():
+        for s0 in range(0, len(obs_all), bs):
+            chunk_obs = obs_all[s0 : s0 + bs]
+            chunk_rec = records[s0 : s0 + bs]
+            out = model.forward_batch(chunk_obs, compute_receptors=False)
+            q0 = out.get("q0")
+            reg_cpu = _extract_reg_info_cpu(q0)
+            row_best = out["row_best_q0"]
+            cand_pairs = out["cand_pair_ids"]
+            for i, rec in enumerate(chunk_rec):
+                bc = row_best[i]
+                if bc < 0:
+                    continue
+                pi = cand_pairs[bc]
+                dec = decode_binding_register(rec.peptide, q0, pi, cached_cpu=reg_cpu)
+                if not isinstance(dec, dict):
+                    continue
+                pred_s = int(dec["core_start"])
+                pred_e = int(dec["core_end"])
+                true_s = int(rec.core_start)
+                true_len = (
+                    len(rec.binding_span)
+                    if rec.binding_span
+                    else (len(rec.core_9mer) if rec.core_9mer else min(9, len(rec.peptide)))
+                )
+                true_e = min(len(rec.peptide), true_s + max(1, true_len))
+                pos_occ = dec.get("pos_occupancy") or []
+                if pos_occ and true_e > true_s:
+                    occ_masses.append(float(sum(pos_occ[true_s:true_e])))
+                if rec.mhc_class == "II":
+                    c2_n += 1
+                    hit = pred_s == true_s
+                    if hit:
+                        c2_exact += 1
+                    if abs(pred_s - true_s) <= 1:
+                        c2_pm1 += 1
+                    if not bool(rec.is_tethered):
+                        c2_nt_n += 1
+                        if hit:
+                            c2_nt_exact += 1
+                else:
+                    c1_n += 1
+                    # Class I: exact start & binding span match (overhangs & bulged >=10-mers)
+                    hit_c1 = pred_s == true_s and pred_e == true_e
+                    if hit_c1:
+                        c1_exact += 1
+                    if len(rec.peptide) >= 10:
+                        c1_bulge_n += 1
+                        if hit_c1:
+                            c1_bulge_exact += 1
+
+    if was_training:
+        model.train()
+    n_tot = c1_n + c2_n
+    return {
+        "n_total": n_tot,
+        "combined_exact_acc": round((c1_exact + c2_exact) / max(1, n_tot), 4),
+        "class1_n": c1_n,
+        "class1_exact_acc": round(c1_exact / max(1, c1_n), 4) if c1_n else None,
+        "class1_bulge_n": c1_bulge_n,
+        "class1_bulge_exact_acc": round(c1_bulge_exact / max(1, c1_bulge_n), 4)
+        if c1_bulge_n
+        else None,
+        "class2_n": c2_n,
+        "class2_exact_acc": round(c2_exact / max(1, c2_n), 4) if c2_n else None,
+        "class2_pm1_acc": round(c2_pm1 / max(1, c2_n), 4) if c2_n else None,
+        "class2_nontethered_n": c2_nt_n,
+        "class2_nontethered_exact_acc": round(c2_nt_exact / max(1, c2_nt_n), 4)
+        if c2_nt_n
+        else None,
+        "mean_core_occupancy_mass": round(float(np.mean(occ_masses)), 4) if occ_masses else None,
+    }
+
+
+def evaluate_v8_cysteine_debiasing_gate(
+    model: PrestoV8,
+    ba_binder_rows: Sequence[Observation],
+    *,
+    batch_size: int = 256,
+) -> dict[str, Any]:
+    """Cysteine de-biasing validation gate (#282 Item 4): MS-free ``Pres`` vs. ``MS_Obs``.
+
+    Conditioned strictly on held-out in-vitro binding-affinity binders (``Kd/IC50 <= 500 nM``),
+    verifies:
+      1. Exact architectural invariance of MS-free ``Pres`` across MS protocols (``max_diff == 0``).
+      2. Near-neutral Cysteine enrichment in biological ``Pres`` (no MS Cysteine blind spot).
+      3. Protocol-conditioned Cysteine shifts in ``MS_Obs`` across ``unalkylated``,
+         ``alkylated+lysis_only``, ``alkylated+post_elution+tcep``, ``open_cysteinylation``,
+         and ``mixed``.
+    """
+    from ..data.modular import Context
+    import numpy as np
+
+    valid_rows = [r for r in ba_binder_rows if r.mhc and r.peptide]
+    has_cys = np.asarray(["C" in r.peptide.upper() for r in valid_rows], dtype=bool)
+    n_cys = int(has_cys.sum())
+    n_nocys = int((~has_cys).sum())
+    if n_cys < 1 or n_nocys < 1:
+        return {"n_binders": len(valid_rows), "n_cys": n_cys, "n_non_cys": n_nocys}
+
+    protocols: dict[str, dict[str, str]] = {
+        "unalkylated": {
+            "alkylation_state": "unalkylated",
+            "reduction_reagent": "none",
+            "alkylation_timing": "none",
+        },
+        "alkylated_lysis_only": {
+            "alkylation_state": "alkylated",
+            "reduction_reagent": "none",
+            "alkylation_timing": "lysis_only",
+        },
+        "alkylated_post_elution_tcep": {
+            "alkylation_state": "alkylated",
+            "reduction_reagent": "tcep",
+            "alkylation_timing": "post_elution",
+        },
+        "open_cysteinylation": {
+            "alkylation_state": "open_cysteinylation",
+            "reduction_reagent": "none",
+            "alkylation_timing": "none",
+        },
+        "mixed": {
+            "alkylation_state": "mixed",
+        },
+    }
+
+    was_training = model.training
+    model.eval()
+    bs = max(1, int(batch_size))
+
+    def _score_proto(ms_dict: dict[str, str]) -> tuple[np.ndarray, np.ndarray]:
+        pres_l: list[np.ndarray] = []
+        obs_l: list[np.ndarray] = []
+        with torch.inference_mode():
+            for s0 in range(0, len(valid_rows), bs):
+                chunk = [
+                    Observation(
+                        observation_id=f"cys:{r.observation_id}",
+                        endpoint="elution_observation",
+                        source="cysteine_gate",
+                        peptide=r.peptide,
+                        mhc=r.mhc,
+                        value=1.0,
+                        unit="binary",
+                        context=Context(
+                            cell_type=r.context.cell_type,
+                            source_n=r.context.source_n,
+                            source_c=r.context.source_c,
+                            n_terminus=r.context.n_terminus,
+                            c_terminus=r.context.c_terminus,
+                            ms_assay=ms_dict,
+                        ),
+                    )
+                    for r in valid_rows[s0 : s0 + bs]
+                ]
+                out = model.forward_batch(chunk, compute_receptors=False)
+                pres_l.append(out["row_pres_mu"].detach().float().cpu().numpy())
+                obs_l.append(out["row_obs_mu"].detach().float().cpu().numpy())
+        return np.concatenate(pres_l, axis=0), np.concatenate(obs_l, axis=0)
+
+    def _cys_stats(scores: np.ndarray) -> dict[str, float]:
+        c_s = scores[has_cys]
+        nc_s = scores[~has_cys]
+        delta = float(np.median(c_s) - np.median(nc_s))
+        thresh = float(np.quantile(scores, 0.75))
+        top_c = float((c_s >= thresh).mean())
+        top_nc = float((nc_s >= thresh).mean())
+        ratio = float(top_c / max(1e-6, top_nc))
+        # Exact Mann-Whitney AUROC (0.50 = neutral, <0.50 = Cys penalized)
+        n_tot = len(scores)
+        order = np.argsort(scores, kind="mergesort")
+        ranks = np.empty(n_tot, dtype=np.float64)
+        ranks[order] = np.arange(1, n_tot + 1, dtype=np.float64)
+        u = float(ranks[has_cys].sum() - n_cys * (n_cys + 1) / 2.0)
+        auroc = u / float(n_cys * n_nocys)
+        return {
+            "cys_minus_noncys_median_delta": round(delta, 4),
+            "cys_top25_enrichment_ratio": round(ratio, 4),
+            "cys_auroc": round(auroc, 4),
+        }
+
+    pres_by_p: dict[str, np.ndarray] = {}
+    obs_stats: dict[str, dict[str, float]] = {}
+    for pname, ms_d in protocols.items():
+        p_arr, o_arr = _score_proto(ms_d)
+        pres_by_p[pname] = p_arr
+        obs_stats[pname] = _cys_stats(o_arr)
+
+    if was_training:
+        model.train()
+
+    ref_pres = pres_by_p["unalkylated"]
+    max_pres_diff = max(float(np.max(np.abs(ref_pres - arr))) for arr in pres_by_p.values())
+    unalk_delta = obs_stats["unalkylated"]["cys_minus_noncys_median_delta"]
+    alk_tcep_delta = obs_stats["alkylated_post_elution_tcep"]["cys_minus_noncys_median_delta"]
+    alk_lysis_delta = obs_stats["alkylated_lysis_only"]["cys_minus_noncys_median_delta"]
+
+    return {
+        "n_binders": len(valid_rows),
+        "n_cys": n_cys,
+        "n_non_cys": n_nocys,
+        "pres_protocol_invariance_max_abs_diff": max_pres_diff,
+        "pres_neutrality": _cys_stats(ref_pres),
+        "ms_obs_by_protocol": obs_stats,
+        "ms_obs_unalk_minus_alk_tcep_cys_delta": round(unalk_delta - alk_tcep_delta, 4),
+        "ms_obs_unalk_minus_alk_lysis_cys_delta": round(unalk_delta - alk_lysis_delta, 4),
+    }
+
+
 __all__ = [
     "CompositeMuonAdamW",
     "StageAnchorRegularizer",
@@ -4251,6 +4564,8 @@ __all__ = [
     "compute_v8_nested_consistency_loss",
     "compute_v8_tcr_infonce_loss",
     "evaluate_v8_apc_contrast_suite",
+    "evaluate_v8_cysteine_debiasing_gate",
+    "evaluate_v8_structural_registers",
     "heteroscedastic_tobit_loss",
     "resolve_v8_progressive_stage",
     "train_step_v8",

@@ -2118,7 +2118,7 @@ def test_v85f_distinct_dia_dda_targeted_heads_10axes_lowrank_and_mhc_free_rt_im(
     from presto.models.presto_v8_ensemble import PrestoV8Ensemble
     from presto.training.train_v8 import train_step_v8
 
-    assert len(MS_ASSAY_AXES) == 10
+    assert len(MS_ASSAY_AXES) == 12
     dia_ctx = {
         "alkylation_state": "alkylated",
         "labeling_chemistry": "label_free",

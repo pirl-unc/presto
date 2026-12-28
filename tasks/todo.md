@@ -1,3 +1,17 @@
+# 2026-12-28 Async Shared-Bank 50:1 Negative Engine, Zero-Overhead Hard-Decoy Replay & Hitlist `v16` (`SCHEMA_VERSION = 8`) / `#282` Integration
+
+Spec: [2026-12-28_async-shared-bank-50x-negatives-and-v16.md](../experiments/agents/antigravity/plans/2026-12-28_async-shared-bank-50x-negatives-and-v16.md)
+
+- [x] **Step 1 — Close Live Modal `H100!` Profiler (`ap-Ae7A2xqysUsawmxGmz7gG3`):** Harvested `h100_live_benchmark.json` across all 6 `10:1` Baseline/Option B/Option C conditions (`22.87h/$90.34 → 6.92h/$27.35`, `3.30×` faster, `0` post-warmup Dynamo recompiles, `1.19e-6` parity; diagnosed `4.93s` sync HNM = `61%` of baseline step).
+- [x] **Step 2 — Async Shared-Bank `50:1` Negative Engine + Zero-Extra-Forward-Pass Hard-Decoy Replay (`#282` Item 1):** Implemented `training/shared_bank_negatives.py` (HLApollo-style 500 rotating disjoint negative sets + lock-free `HardDecoyReplayCache` + shared-prefix `bank_size=56` + step-shared per-allele `k_hard=8`), `PrestoV8.forward_shared_bank_decoys`, exact 51-way InfoNCE + Bayes-calibrated BCE in `training/train_v8.py`, and `--use-shared-bank-negatives` in `scripts/runplz_presto_v6.py` (`0 ms` sync GPU HNM, 100% async `StepPrefetcher`).
+- [x] **Step 3 — Hitlist `v16` (`SCHEMA_VERSION = 8`) + `#282` Items 2–4 (MS Chemistry, `structural_registers.parquet`, Cysteine De-Biasing Gate, Conformer):** Added `"mixed"` alkylation + `reduction_reagent` + `alkylation_timing` (`MS_ASSAY_AXES` `10 → 12`) with zero-init `strict=True` checkpoint compat, wired leak-free `v16/structural_registers.parquet` (`463` train / `102` held-out val, `0` I/L overlap, sealed TEST guard) for both train & eval, added `evaluate_v8_cysteine_debiasing_gate` (`0.0` `Pres` protocol invariance + 5-protocol `MS_Obs`), added pad-masked `ConformerConvModule` (`k=3/5`, `<1e-5` bucket invariance), and added native Arrow `"digestion_enzyme"` summary column (eliminating 65s startup stall).
+- [x] **Step 4 — Verification, Live `H100!` `50:1` Benchmark & `v16` Modal Sync:** Verified `91/91` pytest passing across 9 suites (incl. live `~/.hitlist/releases/v16`) + `ruff` & `ty --error-on-warning` clean; profiled tightened `50:1` live on `NVIDIA H100 80GB HBM3` (`ap-OG1YWR86PPyyldwCLNLDc2` → **`3.30h / $13.04`** per full Class I epoch at `bs=4096` single-pass `41.45 GB` VRAM, **`6.93×` faster & cheaper than `I0`** with `5×` deeper negatives and `8.34e-7` parity!); byte-verified `14/14` `v16` files (`1,261.5 MB`) on Modal Volume `presto-checkpoints/2026-12-28_hitlist-v16-open-release/`; updated `README.md` + `experiments/experiment_log.md`.
+
+**Review:**
+- **Live `H100!` `50:1` Breakthrough:** Tightening `shared_bank_size` from `128 → 56` with shared-prefix rotating disjoint shards + step-shared per-allele hard replay cut unique `(decoy, allele)` pairs `>2×` (`25,852 → 12,463` at `bs=1024`; only `17,697` at `bs=4096` for `~98,300` effective negatives/step), eliminating `bs=4096` OOM splitting and hitting **`3.30h ($13.04)` per full Class I epoch (`6.93×` vs. `22.87h / $90.34`)**.
+
+---
+
 # 2026-12-27 Dedicated Lab Digestion Head, MAPP Routing, H100 Acceleration & Tensor-Native Collation (`feat/tensor-collation-and-lab-digestion`)
 
 Spec: [2026-12-27_lab-digestion-and-tensor-collation.md](../experiments/agents/claude/plans/2026-12-27_lab-digestion-and-tensor-collation.md)

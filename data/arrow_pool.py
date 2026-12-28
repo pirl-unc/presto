@@ -62,6 +62,8 @@ _HITLIST_MS_AXIS_COLUMNS: tuple[tuple[str, str], ...] = (
     ("ms_ion_mobility", "ion_mobility"),
     ("ms_fragmentation_mode", "fragmentation_mode"),
     ("ms_alkylation_state", "alkylation_state"),
+    ("ms_reduction_reagent", "reduction_reagent"),
+    ("ms_alkylation_timing", "alkylation_timing"),
     ("ms_labeling_chemistry", "labeling_chemistry"),
     ("ms_prep_protocol", "prep_protocol"),
     ("ms_search_mode", "search_mode"),
@@ -107,7 +109,17 @@ _HITLIST_MS_VALUE_MAP: dict[str, dict[str, str]] = {
         "uvpd": "unknown",
         "mixed": "unknown",
     },
-    "alkylation_state": {
+    "alkylation_state": {},
+    "reduction_reagent": {
+        "tcep_hcl": "tcep",
+        "dithiothreitol": "dtt",
+        "unreduced": "none",
+        "mixed": "unknown",
+    },
+    "alkylation_timing": {
+        "post_elution_reduced_alkylated": "post_elution",
+        "post_ip": "post_elution",
+        "in_lysis": "lysis_only",
         "mixed": "unknown",
     },
     "labeling_chemistry": {
