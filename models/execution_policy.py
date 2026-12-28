@@ -139,13 +139,13 @@ def _resolve_policy_for_vram_tier(vram_gb_bucket: int) -> BindingComputePolicy:
             pair_chunk_eval=4096,
             pairformer_checkpoint_scope="full_chunk",
             pairformer_ckpt_pair_threshold=512,
-            sliding_pocket_chunk_train=4096,
-            sliding_pocket_chunk_eval=8192,
-            sliding_xattn_chunk_train=4096,
-            sliding_xattn_chunk_eval=8192,
-            sliding_ffn_chunk_train=16384,
+            sliding_pocket_chunk_train=16384,
+            sliding_pocket_chunk_eval=16384,
+            sliding_xattn_chunk_train=16384,
+            sliding_xattn_chunk_eval=16384,
+            sliding_ffn_chunk_train=32768,
             sliding_ffn_chunk_eval=32768,
-            sliding_ckpt_candidate_threshold=49152,
+            sliding_ckpt_candidate_threshold=65536,
             sdpa_align_multiple=8,
         )
     if vram_gb_bucket >= 35:
@@ -217,6 +217,10 @@ class V8CompileRegistry:
         "encoder",
         "ms_backbone",
         "pres_interact",
+        "pres_ctx_mod",
+        "pres_ctx_mod_open",
+        "dual_proc_gate",
+        "proc_ctx_mod",
         "recog_interact",
     )
     SLIDING_SUBMODULE_TARGETS: tuple[str, ...] = (

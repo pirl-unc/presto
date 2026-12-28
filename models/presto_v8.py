@@ -1739,6 +1739,7 @@ class _SlidingRegisterBindingHead(nn.Module):
         *,
         p_raw_ids: torch.Tensor | None = None,
         g_aa_ids: torch.Tensor | None = None,
+        disable_inner_ckpt: bool = False,
     ) -> dict[str, Any]:
         n_pairs, max_p, d = p_bank.shape
         dev, dt = p_bank.device, p_bank.dtype
@@ -2103,7 +2104,8 @@ class _SlidingRegisterBindingHead(nn.Module):
                 else policy.sliding_pocket_chunk_eval
             )
             use_chunk_ckpt = bool(
-                self.training
+                (not disable_inner_ckpt)
+                and self.training
                 and torch.is_grad_enabled()
                 and (
                     n_c > policy.sliding_ckpt_candidate_threshold
@@ -2233,7 +2235,8 @@ class _SlidingRegisterBindingHead(nn.Module):
                 else policy.sliding_xattn_chunk_eval
             )
             use_ffn_ckpt = bool(
-                self.training
+                (not disable_inner_ckpt)
+                and self.training
                 and n_c > max(32768, policy.sliding_ckpt_candidate_threshold)
                 and torch.is_grad_enabled()
             )
@@ -6379,6 +6382,7 @@ class PrestoV8(nn.Module):
         precomputed_surf_out: Mapping[str, torch.Tensor] | None = None,
         precomputed_state_bkts: Sequence[torch.Tensor] | None = None,
         precomputed_state_loc: Mapping[str, tuple[int, int]] | None = None,
+        disable_inner_ckpt: bool = False,
     ) -> dict[str, torch.Tensor]:
         """Compute strictly context-free intrinsic pMHC binding latent ``z_bind [P, d]``."""
         n_pairs = len(unique_pairs)
@@ -6810,6 +6814,7 @@ class PrestoV8(nn.Module):
                     beta_p,
                     p_raw_ids=p_raw_ids_s_t if g_aa_ids_s is not None else None,
                     g_aa_ids=g_aa_ids_s,
+                    disable_inner_ckpt=disable_inner_ckpt,
                 )
             sl_geom = sl_out["geom"]
             out_sl: dict[str, Any] = {
@@ -8998,8 +9003,31 @@ class PrestoV8(nn.Module):
             has_real_ckpt_inputs = len(ckpt_inputs_sb) > 0
             if not has_real_ckpt_inputs:
                 ckpt_inputs_sb = (torch.zeros((), device=dev, dtype=dt, requires_grad=True),)
-            for s0 in range(0, n_pairs_total, eff_pair_chunk):
-                e0 = min(n_pairs_total, s0 + eff_pair_chunk)
+            # Build candidate-budgeted outer pair slices on length-sorted unique_pairs so short
+            # 5-9-mers pack up to 2*eff_pair_chunk pairs in one wide call while long 18-40-mers
+            # stay cleanly bounded at <= cand_budget candidates (preventing 188k-candidate spikes
+            # and eliminating double-nested inner checkpointing inside q0_sliding_head!).
+            pair_slices: list[tuple[int, int]] = []
+            if eff_pair_chunk < 256:
+                for s0 in range(0, n_pairs_total, eff_pair_chunk):
+                    pair_slices.append((s0, min(n_pairs_total, s0 + eff_pair_chunk)))
+            else:
+                cand_budget = max(eff_pair_chunk * 4, 16384)
+                max_pairs_sl = eff_pair_chunk * 2
+                s0 = 0
+                while s0 < n_pairs_total:
+                    c_acc = 0
+                    e0 = s0
+                    while e0 < n_pairs_total and (e0 - s0) < max_pairs_sl:
+                        n_sp = len(spans_for_length(len(cb_full.unique_pairs[e0][0])))
+                        if e0 > s0 and (c_acc + n_sp) > cand_budget:
+                            break
+                        c_acc += n_sp
+                        e0 += 1
+                    pair_slices.append((s0, e0))
+                    s0 = e0
+
+            for s0, e0 in pair_slices:
                 sl_pairs = cb_full.unique_pairs[s0:e0]
                 max_p_sl = max(1, max(len(p[0]) for p in sl_pairs))
                 cb_sl = CollatedBindingPairs(
@@ -9052,6 +9080,7 @@ class PrestoV8(nn.Module):
                         precomputed_surf_out=_surf_map,
                         precomputed_state_bkts=_bkts,
                         precomputed_state_loc=sb_state_loc,
+                        disable_inner_ckpt=True,
                     )
                     zb_c = bo["z_bind"]
                     kd_c, _ = self.canonical_kd_from_q0(bo)

@@ -1003,15 +1003,66 @@ def _build_reg_info_from_p1_probs(
     p1_probs: torch.Tensor,
     pep_lens: Sequence[int],
     *,
+    p9_probs: torch.Tensor | None = None,
     core_len_default: int = 9,
+    max_core_len: int = 15,
 ) -> dict[str, Any]:
     """Emit ``reg_info`` compatible with PDB ``core_align``, nested-set KL, and register entropy.
 
+    When ``p9_probs`` is provided (G3/G4 role marginals), decodes the full joint ``(P1, P9)``
+    span distribution over valid core lengths ``[min(L, 8), min(L, max_core_len)]`` so bulged
+    Class I >=10-mers report their true variable-length span instead of being capped at 9.
     100% vectorized GPU tensor ops (zero per-pair Python loops, zero serial CUDA kernel launches).
     """
     dev = p1_probs.device
     max_l = int(p1_probs.size(1))
     pep_lens_t = torch.tensor(pep_lens, dtype=torch.long, device=dev)
+    if p9_probs is not None:
+        pos = torch.arange(max_l, dtype=torch.long, device=dev)
+        s_grid = pos.view(1, max_l, 1)
+        e_grid = pos.view(1, 1, max_l)
+        span_len = e_grid - s_grid + 1
+        min_clen = pep_lens_t.clamp(max=min(int(core_len_default) - 1, 8)).view(-1, 1, 1)
+        max_clen = pep_lens_t.clamp(max=max(int(core_len_default), int(max_core_len))).view(
+            -1, 1, 1
+        )
+        valid_se = (
+            (e_grid < pep_lens_t.view(-1, 1, 1)) & (span_len >= min_clen) & (span_len <= max_clen)
+        )
+        valid_f = valid_se.to(dtype=torch.float32)
+        joint_raw = (
+            p1_probs.float().clamp_min(1e-8).unsqueeze(2)
+            * p9_probs.float().clamp_min(1e-8).unsqueeze(1)
+            * valid_f
+        )
+        probs_3d = joint_raw / joint_raw.sum(dim=(1, 2), keepdim=True).clamp_min(1e-8)
+        log_p_3d = probs_3d.clamp_min(1e-8).log() * valid_f
+
+        n_cands = valid_se.sum(dim=(1, 2)).clamp_min(1)
+        reg_entropy = -(probs_3d * log_p_3d).sum(dim=(1, 2))
+        denom_h = torch.log(n_cands.to(dtype=torch.float32).clamp_min(2.0))
+        reg_norm_entropy = torch.where(
+            n_cands > 1, reg_entropy / denom_h, torch.zeros_like(reg_entropy)
+        )
+
+        nz = valid_se.nonzero(as_tuple=False)  # (N_cand, 3): [pair_idx, start_pos, end_pos]
+        cand_pair_ids = nz[:, 0]
+        cand_starts = nz[:, 1]
+        cand_lens = nz[:, 2] - nz[:, 1] + 1
+        cand_probs = probs_3d[valid_se]
+        cand_log_probs = log_p_3d[valid_se]
+        return {
+            "cand_pair_ids": cand_pair_ids,
+            "cand_starts": cand_starts,
+            "cand_lens": cand_lens,
+            "cand_energies": -cand_log_probs,
+            "cand_log_probs": cand_log_probs,
+            "cand_probs": cand_probs,
+            "reg_entropy": reg_entropy,
+            "reg_norm_entropy": reg_norm_entropy,
+            "cand_counts": n_cands.to(dtype=torch.float32),
+        }
+
     clen = pep_lens_t.clamp(max=int(core_len_default))
     n_starts = (pep_lens_t - clen + 1).clamp(min=1, max=max(1, max_l))
     pos = torch.arange(max_l, dtype=torch.long, device=dev).unsqueeze(0)
@@ -1563,7 +1614,9 @@ class PairformerMonotoneDPBindingHead(nn.Module):
             contact_logits = torch.cat(cl_l, dim=0).index_select(0, inv_t)
             log_z = torch.cat(lz_l, dim=0).index_select(0, inv_t)
 
-        reg_info = _build_reg_info_from_p1_probs(gamma_12[:, :, 1], pep_lens_list)
+        reg_info = _build_reg_info_from_p1_probs(
+            gamma_12[:, :, 1], pep_lens_list, p9_probs=gamma_12[:, :, 9]
+        )
         reg_info["role_marginals"] = gamma_12
         reg_info["role_names"] = BINDING_ROLE_NAMES
 
@@ -1947,7 +2000,9 @@ class PairformerSinkhornBindingHead(nn.Module):
             contact_logits = torch.cat(cl_l, dim=0).index_select(0, inv_t)
             plan = torch.cat(pl_l, dim=0).index_select(0, inv_t)
 
-        reg_info = _build_reg_info_from_p1_probs(role_marginals[:, :, 1], pep_lens_list)
+        reg_info = _build_reg_info_from_p1_probs(
+            role_marginals[:, :, 1], pep_lens_list, p9_probs=role_marginals[:, :, 9]
+        )
         reg_info["role_marginals"] = role_marginals
         reg_info["role_names"] = BINDING_ROLE_NAMES
 

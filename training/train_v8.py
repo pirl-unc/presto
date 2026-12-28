@@ -3627,7 +3627,7 @@ def train_step_v8(
                     _dev_vram_gb = 0.0
             if _dev_vram_gb >= 70.0:
                 pair_chunk_sz = 6144 if int(model.config.d_model) >= 384 else 8192
-                pres_chunk_sz = 16384 if int(model.config.d_model) >= 384 else 24576
+                pres_chunk_sz = 65536 if int(model.config.d_model) >= 384 else 131072
             else:
                 pair_chunk_sz = 3072 if int(model.config.d_model) >= 384 else 4096
                 pres_chunk_sz = 8192

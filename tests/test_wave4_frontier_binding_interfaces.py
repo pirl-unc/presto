@@ -467,6 +467,21 @@ def test_wave_g_dry_run_launcher_builds_all_five_arms() -> None:
     assert float(ri["reg_norm_entropy"][1].item()) == 0.0
     assert 0.0 < float(ri["reg_norm_entropy"][2].item()) <= 1.0001
 
+    # Verify joint (P1, P9) span decoding recovers bulged Class I >=10-mer spans (e.g. 11-mer)
+    # and canonical 9-mer Class II cores inside a 15-mer (fixes G3 9-residue span cap!).
+    p1_b = torch.full((2, 15), 1e-4)
+    p9_b = torch.full((2, 15), 1e-4)
+    p1_b[0, 0] = 0.99
+    p9_b[0, 10] = 0.99  # bulged 11-mer Class I: span [0..10], len=11
+    p1_b[1, 3] = 0.99
+    p9_b[1, 11] = 0.99  # 15-mer Class II: canonical 9-mer core [3..11], len=9
+    ri_se = _build_reg_info_from_p1_probs(p1_b, [11, 15], p9_probs=p9_b)
+    for pi_idx, (exp_s, exp_l) in enumerate(((0, 11), (3, 9))):
+        mask_p = ri_se["cand_pair_ids"] == pi_idx
+        best_i = int(ri_se["cand_probs"][mask_p].argmax().item())
+        assert int(ri_se["cand_starts"][mask_p][best_i].item()) == exp_s
+        assert int(ri_se["cand_lens"][mask_p][best_i].item()) == exp_l
+
 
 def test_wave4_bf16_zero_dead_params_and_pairformer_bucket_chunk_parity() -> None:
     """Audit guarantees: BF16 finite grads, zero dead params on G3/G4, zero legacy PFR dead
