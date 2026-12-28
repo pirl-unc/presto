@@ -2,6 +2,9 @@
 
 ## 2026-12-28
 
+- Check the output representation before comparing alignment algorithms. A P1 marginal paired with a fixed nine-residue width can hide accurate end positions. Measure both start and full-span accuracy, and audit legacy supervision by structure and sequence across releases.
+- Trace both sides of mixed precision. A small FP32 embedding can widen an entire residual stream, while a BF16 weighted sum can lose small contributions. Validate losses and gradient norms before the optimizer changes its state.
+
 - Keep packed tensors and row locations with the encoder result. Dictionary identity cannot establish ownership after combining batches. Test checkpoint replay after an unrelated encoder call.
 - Before copying a sequence per register, check which weights depend only on length and offset. Share those projections and test output order, gradients and allocation shapes against the original equations, including flank and interpolated windows.
 

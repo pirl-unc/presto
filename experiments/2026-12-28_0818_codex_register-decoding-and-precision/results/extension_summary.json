@@ -1,0 +1,82 @@
+{
+  "G1": {
+    "N": {
+      "native": 11,
+      "marginal": 11,
+      "median": 8,
+      "nine": 11,
+      "center": 2
+    },
+    "C": {
+      "native": 10,
+      "marginal": 10,
+      "median": 8,
+      "nine": 10,
+      "center": 2
+    }
+  },
+  "G0": {
+    "N": {
+      "native": 10,
+      "marginal": 10,
+      "median": 10,
+      "nine": 10,
+      "center": 2
+    },
+    "C": {
+      "native": 11,
+      "marginal": 11,
+      "median": 11,
+      "nine": 11,
+      "center": 2
+    }
+  },
+  "G2": {
+    "N": {
+      "native": 8,
+      "marginal": 8,
+      "median": 8,
+      "nine": 8,
+      "center": 2
+    },
+    "C": {
+      "native": 8,
+      "marginal": 8,
+      "median": 9,
+      "nine": 8,
+      "center": 2
+    }
+  },
+  "G3": {
+    "N": {
+      "native": 8,
+      "marginal": 8,
+      "median": 8,
+      "nine": 8,
+      "center": 2
+    },
+    "C": {
+      "native": 9,
+      "marginal": 9,
+      "median": 9,
+      "nine": 9,
+      "center": 2
+    }
+  },
+  "G4": {
+    "N": {
+      "native": 7,
+      "marginal": 7,
+      "median": 5,
+      "nine": 7,
+      "center": 2
+    },
+    "C": {
+      "native": 11,
+      "marginal": 11,
+      "median": 10,
+      "nine": 11,
+      "center": 2
+    }
+  }
+}

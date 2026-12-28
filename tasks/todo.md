@@ -13097,3 +13097,19 @@ All three failures in the first serial run also fail on an untouched c17409da ch
 - Compared four sliding variants against f525e549 with identical synthetic inputs, state dictionaries and seeds (372 candidate positions each across both classes). Maximum absolute FP32 differences were 1.08e-6 or less for outputs and 9.54e-7 or less for parameter gradients. CPU BF16 autocast returned identical sampled outputs. The largest individual gradient change was 0.0009765625, above the FP32 tolerance. Relative gradient L2 change was at most 0.013%. These checks do not establish GPU parity, convergence or speed.
 - Lint passed. The serial suite passed 1,261 tests with 27 warnings at a299f3e6. After incorporating the concurrent long-peptide sampling change 48d6464d, the shared-bank, tensor-collation, register and three baseline regression checks passed (23 tests) and lint passed again. The isolated projection also passed 39 focused tests and lint in the local assay-panel checkout a2079f6b.
 - The former full peptide copy would be 3.81 GiB for 200,000 candidates × 40 positions × 256 channels in BF16. This is a single avoided allocation. Grouped projections, permutations, register interactions and gradients still require memory. No H100 timing, peak-memory measurement, training run or held-out evaluation was performed for this change.
+
+## 2026-12-28 · Register decoders and BF16 safety
+
+[Detailed spec](../experiments/agents/codex/plans/2026-12-28_register-decoding-and-precision.md)
+
+- [x] Freeze checkpoint and validation inputs, audit legacy overlap and compare shared-posterior decisions alongside archived architectures. Save matched predictions and uncertainty.
+- [x] Audit signal and activation dtypes, logs, mixed-precision forward and backward, optimizer protection and regression cases. Preserve checkpoint and training semantics for finite inputs.
+- [x] Run focused and full checks. Record results in the experiment registry and review here.
+
+The first pass found a wide FP32 core residual, BF16 latent accumulation and unguarded optimizer steps. Follow the [verification addendum](../experiments/agents/codex/plans/2026-12-28_register-decoding-and-precision.md) for separate numerical checks and a terminal-extension stress test on the filtered Class II validation rows.
+
+### Review
+
+- [Validation report](../experiments/2026-12-28_0818_codex_register-decoding-and-precision/README.md) records structural overlap, five frozen models, the 12-row filtered Class II panel, decoder comparisons, terminal-extension checks and the Pairformer span limitation. Keep G1 and the full posterior. The endpoint diagnostic remains experimental.
+- 2420f257 keeps the wide BF16 core residual compact, accumulates posterior-weighted features and losses in FP32, and rejects nonfinite unscaled updates before optimizer state changes. No parameter or checkpoint schema changes. CPU autocast preserved every native register call on these fixtures. No GPU or held-out TEST run.
+- The isolated checkout with byte-identical model, trainer and regression tests passed ./lint.sh and all 1,265 tests (27 warnings). In the active checkout ./lint.sh also discovers 832 existing Ruff errors across 15 untracked scripts. Verified that all affected paths were untracked and left those files untouched.

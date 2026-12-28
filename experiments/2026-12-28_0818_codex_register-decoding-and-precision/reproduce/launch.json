@@ -1,0 +1,291 @@
+{
+  "commit": "2420f257a2eee6dfd22b6ed79e17ba0a1d8e49c1",
+  "dirty": true,
+  "code_diff": "",
+  "host": "arm64",
+  "torch": "2.16.0",
+  "test_accessed": false,
+  "env": {
+    "OMP_NUM_THREADS": 1
+  },
+  "agent": "Codex GPT-6",
+  "device": "cpu",
+  "argv": "reproduce/launch.sh",
+  "split": "validation",
+  "inputs": {
+    "artifacts/2026-12-25_presto-v14-unified/crystal-registers-v41.jsonl.gz": "7a6255a8b633a503ff39899a44566473ab0f5dece7f2ee50a45157379d1a639b",
+    "/Users/iskander/.hitlist/releases/v16/structural_registers.parquet": "1ddc785cc33d0a9980efe48a9efb6c1f388d9c033f04625ec293a58b0b8c0e9b"
+  },
+  "variants": {
+    "G1": {
+      "source": "/tmp/presto_wave_g_raw/G1/last.pt",
+      "sha256": "ca8df500b11f7c42a6da1d364b1fe07db2585c082fbfa7840e8c9b4616ded7a5",
+      "arch": "sliding_softpocket_fixed",
+      "fp32": {
+        "dtypes": {
+          "q0_sliding_head.core_norm": {
+            "input": "torch.float32",
+            "output": "torch.float32"
+          },
+          "q0_sliding_head.to_u": {
+            "input": "torch.float32",
+            "output": "torch.float32"
+          },
+          "q0_sliding_head.pocket_slot_proj": {
+            "input": "torch.float32",
+            "output": "torch.float32"
+          },
+          "q0_sliding_head.cand_fuse": {
+            "input": "torch.float32",
+            "output": "torch.float32"
+          },
+          "q0_sliding_head.cand_energy_head": {
+            "input": "torch.float32",
+            "output": "torch.float32"
+          },
+          "cand_probs": "torch.float32",
+          "cand_log_probs": "torch.float32",
+          "cand_energies": "torch.float32",
+          "reg_entropy": "torch.float32",
+          "z_bind": "torch.float32",
+          "boltzmann_fe": "torch.float32",
+          "pos_w": "torch.float32"
+        },
+        "seconds": 1.3764079170068726
+      },
+      "bf16": {
+        "dtypes": {
+          "q0_sliding_head.core_norm": {
+            "input": "torch.bfloat16",
+            "output": "torch.bfloat16"
+          },
+          "q0_sliding_head.to_u": {
+            "input": "torch.bfloat16",
+            "output": "torch.bfloat16"
+          },
+          "q0_sliding_head.pocket_slot_proj": {
+            "input": "torch.bfloat16",
+            "output": "torch.bfloat16"
+          },
+          "q0_sliding_head.cand_fuse": {
+            "input": "torch.float32",
+            "output": "torch.bfloat16"
+          },
+          "q0_sliding_head.cand_energy_head": {
+            "input": "torch.bfloat16",
+            "output": "torch.bfloat16"
+          },
+          "cand_probs": "torch.float32",
+          "cand_log_probs": "torch.float32",
+          "cand_energies": "torch.float32",
+          "reg_entropy": "torch.float32",
+          "z_bind": "torch.bfloat16",
+          "boltzmann_fe": "torch.float32",
+          "pos_w": "torch.float32"
+        },
+        "seconds": 5.355972375022247
+      },
+      "extension_seconds": 0.14866408304078504
+    },
+    "G0": {
+      "source": "/tmp/presto_wave_g_raw/G0/last.pt",
+      "sha256": "a8ccb75ea7a28c8ac8d497778fec0c5890313eb8ed33284f627903036ca28d2c",
+      "arch": "sliding_softpocket",
+      "fp32": {
+        "dtypes": {
+          "q0_sliding_head.core_norm": {
+            "input": "torch.float32",
+            "output": "torch.float32"
+          },
+          "q0_sliding_head.to_u": {
+            "input": "torch.float32",
+            "output": "torch.float32"
+          },
+          "q0_sliding_head.pocket_slot_proj": {
+            "input": "torch.float32",
+            "output": "torch.float32"
+          },
+          "q0_sliding_head.cand_fuse": {
+            "input": "torch.float32",
+            "output": "torch.float32"
+          },
+          "q0_sliding_head.cand_energy_head": {
+            "input": "torch.float32",
+            "output": "torch.float32"
+          },
+          "cand_probs": "torch.float32",
+          "cand_log_probs": "torch.float32",
+          "cand_energies": "torch.float32",
+          "reg_entropy": "torch.float32",
+          "z_bind": "torch.float32",
+          "boltzmann_fe": "torch.float32",
+          "pos_w": "torch.float32"
+        },
+        "seconds": 0.6249377920175903
+      },
+      "bf16": {
+        "dtypes": {
+          "q0_sliding_head.core_norm": {
+            "input": "torch.bfloat16",
+            "output": "torch.bfloat16"
+          },
+          "q0_sliding_head.to_u": {
+            "input": "torch.bfloat16",
+            "output": "torch.bfloat16"
+          },
+          "q0_sliding_head.pocket_slot_proj": {
+            "input": "torch.bfloat16",
+            "output": "torch.bfloat16"
+          },
+          "q0_sliding_head.cand_fuse": {
+            "input": "torch.float32",
+            "output": "torch.bfloat16"
+          },
+          "q0_sliding_head.cand_energy_head": {
+            "input": "torch.bfloat16",
+            "output": "torch.bfloat16"
+          },
+          "cand_probs": "torch.float32",
+          "cand_log_probs": "torch.float32",
+          "cand_energies": "torch.float32",
+          "reg_entropy": "torch.float32",
+          "z_bind": "torch.bfloat16",
+          "boltzmann_fe": "torch.float32",
+          "pos_w": "torch.float32"
+        },
+        "seconds": 5.282174666004721
+      },
+      "extension_seconds": 0.13234554196242243
+    },
+    "G2": {
+      "source": "/tmp/presto_wave_g_raw/G2/last.pt",
+      "sha256": "ee24b350af8b2171ffb66f2208c9babeb6d8a80c5fecb465b964f7e13469130f",
+      "arch": "sliding_bidirectional",
+      "fp32": {
+        "dtypes": {
+          "q0_sliding_head.core_norm": {
+            "input": "torch.float32",
+            "output": "torch.float32"
+          },
+          "q0_sliding_head.to_u": {
+            "input": "torch.float32",
+            "output": "torch.float32"
+          },
+          "q0_sliding_head.pocket_slot_proj": {
+            "input": "torch.float32",
+            "output": "torch.float32"
+          },
+          "q0_sliding_head.cand_fuse": {
+            "input": "torch.float32",
+            "output": "torch.float32"
+          },
+          "q0_sliding_head.cand_energy_head": {
+            "input": "torch.float32",
+            "output": "torch.float32"
+          },
+          "cand_probs": "torch.float32",
+          "cand_log_probs": "torch.float32",
+          "cand_energies": "torch.float32",
+          "reg_entropy": "torch.float32",
+          "z_bind": "torch.float32",
+          "boltzmann_fe": "torch.float32",
+          "pos_w": "torch.float32"
+        },
+        "seconds": 0.7798446249798872
+      },
+      "bf16": {
+        "dtypes": {
+          "q0_sliding_head.core_norm": {
+            "input": "torch.bfloat16",
+            "output": "torch.bfloat16"
+          },
+          "q0_sliding_head.to_u": {
+            "input": "torch.bfloat16",
+            "output": "torch.bfloat16"
+          },
+          "q0_sliding_head.pocket_slot_proj": {
+            "input": "torch.bfloat16",
+            "output": "torch.bfloat16"
+          },
+          "q0_sliding_head.cand_fuse": {
+            "input": "torch.float32",
+            "output": "torch.bfloat16"
+          },
+          "q0_sliding_head.cand_energy_head": {
+            "input": "torch.bfloat16",
+            "output": "torch.bfloat16"
+          },
+          "cand_probs": "torch.float32",
+          "cand_log_probs": "torch.float32",
+          "cand_energies": "torch.float32",
+          "reg_entropy": "torch.float32",
+          "z_bind": "torch.bfloat16",
+          "boltzmann_fe": "torch.float32",
+          "pos_w": "torch.float32"
+        },
+        "seconds": 7.370047707983758
+      },
+      "extension_seconds": 0.2123852499644272
+    },
+    "G3": {
+      "source": "/tmp/presto_wave_g_raw/G3/last.pt",
+      "sha256": "f81f14d1accc20f7bf5860cf841bad76ba3561dd73870949f052ab9ea224b2cc",
+      "arch": "pairformer_monotone_dp",
+      "fp32": {
+        "dtypes": {
+          "cand_probs": "torch.float32",
+          "cand_log_probs": "torch.float32",
+          "cand_energies": "torch.float32",
+          "reg_entropy": "torch.float32",
+          "z_bind": "torch.float32",
+          "boltzmann_fe": "torch.float32",
+          "pos_w": "torch.float32"
+        },
+        "seconds": 1.04726370802382
+      },
+      "bf16": {
+        "dtypes": {
+          "cand_probs": "torch.float32",
+          "cand_log_probs": "torch.float32",
+          "cand_energies": "torch.float32",
+          "reg_entropy": "torch.float32",
+          "z_bind": "torch.bfloat16",
+          "boltzmann_fe": "torch.float32",
+          "pos_w": "torch.float32"
+        },
+        "seconds": 8.768277166003827
+      },
+      "extension_seconds": 0.26851458300370723
+    },
+    "G4": {
+      "source": "/tmp/presto_wave_g_raw/G4/last.pt",
+      "sha256": "55f096fbedb1e2811895883973443e353ad6dd4df290ff810d7a74d52c881058",
+      "arch": "pairformer_sinkhorn",
+      "fp32": {
+        "dtypes": {
+          "cand_probs": "torch.float32",
+          "cand_log_probs": "torch.float32",
+          "cand_energies": "torch.float32",
+          "reg_entropy": "torch.float32",
+          "z_bind": "torch.float32",
+          "boltzmann_fe": "torch.float32",
+          "pos_w": "torch.float32"
+        },
+        "seconds": 0.8829354579793289
+      },
+      "bf16": {
+        "dtypes": {
+          "cand_probs": "torch.float32",
+          "cand_log_probs": "torch.float32",
+          "cand_energies": "torch.float32",
+          "reg_entropy": "torch.float32",
+          "z_bind": "torch.bfloat16",
+          "boltzmann_fe": "torch.float32",
+          "pos_w": "torch.float32"
+        },
+        "seconds": 8.08880358398892
+      },
+      "extension_seconds": 0.22892837499966845
+    }
+  }
+}
