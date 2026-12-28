@@ -1,5 +1,7 @@
 # Longer G1 and G3 training on Modal
 
+**[Read the Wave J handoff before interpreting the results](HANDOFF.md).** The source archive for both heads omitted the APC sequence catalog. The pinned loader loses detector metadata. Exclude APC perturbation efficacy and method-specific calibration from claims about this comparison. Retain the observations as evidence about the deployed recipe. The controls below document the failure modes without modifying the run.
+
 28 December 2026 · Codex (GPT-6) · [Study plan](../agents/codex/plans/2026-12-28_longer-register-comparison.md) · [Pinned configuration](reproduce/launch.json)
 
 **Submitted on 28 December at 10:16 EST.** [Modal app](https://modal.com/apps/iskandr/main/ap-OgHMYnwV10zaRbDzwIV0IO) · [Call IDs and storage prefix](results/submission.json) · [Local comparison](results/comparison.md) · [Committed checkpoints](results/progress.json)
@@ -11,6 +13,22 @@ The [initial registration](results/image-only.json) built an image but submitted
 A rebuild of the local v16 alias after preflight changed nine file digests. The remote manifest and structural hash were checked against the earlier archive. CPU scoring verifies the content hash, retrieves the originally submitted structural table when needed and projects just the validation split into a temporary directory. The live local release remains unchanged.
 
 ## Training and validation report
+
+### 16:42 EST learning audit
+
+G1 finished in 15,179.5 trainer seconds, with a sampled peak of 45.16 GiB. G3 has validation through 1,000 at this report snapshot. The [handoff](HANDOFF.md) separates sampled training losses and group gradient norms from independent validation. Pages 12 and 13 compare the 3,000-step checkpoint with archived models and show the six G1 checks. The paired uncertainty describes this panel, conditional on seed 42. TEST and UNC NUT are sealed for selection.
+
+Reproduction uses the original recipe and checkpoints in this experiment's Modal namespace. With `results/runs/G1/step-{00500,01000,01500,02000,02500,03000}.pt`, G3 step 00500, the collector JSON/JSONL outputs and canonical validation inputs present, run from this directory
+
+```sh
+OMP_NUM_THREADS=1 python reproduce/learning_audit.py
+OMP_NUM_THREADS=1 python reproduce/assay_inputs.py --offline
+python reproduce/report.py --refresh
+```
+
+The [CPU replay](reproduce/learning_audit.py) verifies the deployed source and IC50 panel digests, uses the training revision's allele key function and matches the 14 December archived prediction caches under `experiments/2026-12-14_1630_antigravity_comprehensive-external-sota-matrix/predictions`. It validates complete coverage and each external correlation, compares canonical Kd with the selected IC50 readout, and bootstraps 4,000 paired draws over I/L-collapsed peptide clusters. [JSON](results/learning-audit.json) includes raw context weight changes and per-allele correlations for groups of at least ten rows. [NPZ](results/learning-audit.npz) contains row indices, measured log10 nM and point predictions. The external arrays contain the corresponding class subset in row order. The controls restore the catalog in a temporary copy only for offline lookup. They leave the original package unchanged.
+
+The [descriptor check](reproduce/assay_inputs.py) with `--offline` runs the original Arrow materializer with placeholder measurements and each archived IC50 and half-life descriptor combination. Add `--refresh-weights` to recheck the saved detector-specific weights offline. Without that flag it regenerates [aggregate counts and weight summaries](results/assay-inputs.json) from the approved Modal release, verifying both input hashes against the original manifest, filtering samples to training and selecting only IDs and endpoint from pMHC facts. Source counts precede training filters. Minibatch draws, gradient updates and unique exposure are different quantities. The [report snapshot](results/report-data.json) stores the G1 stream receipt, timing, probes, audit results and source digests. The analysis used local CPU on a dirty checkout at 6c62cb16 with archived 7a470ee6 model code. No extra training or GPU.
 
 [PDF with training, validation, register and runtime plots](../../output/pdf/presto-register-comparison.pdf) · [Data and source hashes](results/report-data.json) · [Latest trajectory](results/trajectory.csv)
 

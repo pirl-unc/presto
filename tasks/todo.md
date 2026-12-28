@@ -13153,5 +13153,24 @@ The [submitted pair](../experiments/2026-12-28_0907_codex_longer-register-compar
 
 - [x] Verify G1's first checkpoint by downloading and reading the original 500-step archive. Separate the 32 Class II starts from the full-span metric.
 - [x] Build and visually check a reproducible PDF with current training curves, validation outcomes, speed, earlier screens and recommendations.
-- [ ] Check exact IC50 predictions against the original validation measurements, then include 500 nM performance and paired uncertainty in the PDF.
+- [x] Check exact IC50 predictions against the original validation measurements, then include 500 nM performance and paired uncertainty in the PDF.
 - [ ] Refresh with both arms, report limitations and preserve the evidence for the final decision.
+
+### 28 Dec · G1 learning dynamics handoff for Wave J
+
+- [x] Scope the validation-only review in the longer register comparison spec.
+- [x] Audit task curves, perturbations and gradients, replay canonical and assay ranks.
+- [x] Check the frozen external targets, publish a reproducible handoff and record limitations.
+
+#### Review
+
+The [handoff](../experiments/2026-12-28_0907_codex_longer-register-comparison/HANDOFF.md) and [report](../output/pdf/presto-register-comparison.pdf) cover six G1 validations and the first two G3 validations. Recorded IC50 ranks matched on CPU within 0.002 at every G1 checkpoint. I checked all 1,339 rows against three archived external references on their corresponding class, all 14 eligible Class II strata, six offline catalog controls and all archived IC50 and half-life descriptor combinations. The output corrections for both half-life detectors and the IC50 fluorescence detector stayed zero. I rendered and inspected all 14 pages, checked margins and text extraction and verified lint on the checkout and the reporting files. TEST and UNC NUT remain sealed.
+
+The initial serial test run during the concurrent Wave J edits had 1,279 passes and six failures. After ef3604bf all six passed in a focused rerun. This was not a second full suite. The archived G1 and G3 model code remains pinned to 7a470ee6.
+
+### GCP follow-up after G3
+
+- [x] Document [ordering, evidence and budget](../experiments/agents/codex/plans/2026-12-28_gcp-ligand-epoch.md) for the separately approved one-GPU run.
+- [ ] Complete the Modal G3 comparison, refresh matched analyses and inspect the bounds for the $100 GCP budget.
+- [ ] Verify corrected inputs, all distinct eligible Class I and II ligand rows, negative coverage and restart behavior before spending.
+- [ ] Run the isolated full epoch as authorized, close out validation and confirm cleanup.

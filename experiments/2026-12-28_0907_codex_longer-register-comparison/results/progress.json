@@ -1,5 +1,5 @@
 {
-  "checked_at": "2026-12-28T19:55:19.524737+00:00",
+  "checked_at": "2026-12-28T21:52:23.828163+00:00",
   "app": "ap-OgHMYnwV10zaRbDzwIV0IO",
   "arms": {
     "G1": {
@@ -40,7 +40,17 @@
       "torch": "2.9.1+cu128",
       "revision": "7a470ee60ab0d685b10a426d303391ebba7acc71",
       "test_accessed": false,
-      "state": "loading"
+      "state": "checkpoint",
+      "step": 1000,
+      "run_id": "register_G3_2adcba4d8464__M_5.3M__s42__261026a9",
+      "latest_step": 1150,
+      "latest_loss": 1.0999,
+      "median_seconds_per_step": 4.5649999999999995,
+      "max_sampled_vram_gb": 38.42,
+      "validated": [
+        500,
+        1000
+      ]
     }
   }
 }

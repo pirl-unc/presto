@@ -3988,3 +3988,17 @@ Both conditions use BF16, 256-wide four-layer encoders, seed 42, batch 1,024, Mu
 | G3 | Pairformer monotone DP | H100! requested, queued serially | Submitted | Pending |
 
 The [time series](./2026-12-28_0907_codex_longer-register-comparison/results/timing.json) excludes warmup and evaluation intervals from steady-state estimates. The local collector compares common snapshots using the public decoder and an exact joint G3 readout, 4,000 paired core resamples and saved per-example predictions. No new validation or test scores were available at launch. Do not treat step counts as distinct-row coverage or use the other agent's isolated 2,048-row diagnostic as a matched benchmark.
+
+### 28 December, 16:42 EST · G1 completion and learning audit, G3 through 1,000
+
+[Wave J handoff](./experiments/2026-12-28_0907_codex_longer-register-comparison/HANDOFF.md) · [Paired IC50 replay](./experiments/2026-12-28_0907_codex_longer-register-comparison/results/learning-audit.json) · [Detector coverage](./experiments/2026-12-28_0907_codex_longer-register-comparison/results/assay-inputs.json) · [PDF](../output/pdf/presto-register-comparison.pdf)
+
+Same 7a470ee6 recipe and one H100! (NVIDIA H100 80GB HBM3 with 79.19 GiB) per serial call. G1 finished in 4.22 trainer hours, 45.16 GiB sampled peak. CPU analysis at 6c62cb16 with uncommitted reporting edits, no new GPU. No canonical TEST or blind UNC NUT during search. The six G1 EMA validations and matched G3 observations use the pinned canonical panels. IC50 is exact-only Spearman. PPV uses 1:99. The additional 1:999 G1 results are .2130 and .1917 for Classes I and II. Thresholds, calibration and 500 nM confusion counts are in the [separate replay](./experiments/2026-12-28_0907_codex_longer-register-comparison/results/affinity-03000.json). The runner does not emit an overall validation loss.
+
+| Arm | Step | IC50 I / II | PPV I / II | Class II starts | CD8 / CD4 macro AUROC |
+|---|---:|---|---|---|---|
+| G1 | 1,000 | .5679 / .5002 | .4743 / .3000 | 31/32 | .6129 / .5719 |
+| G3 | 1,000 | .5261 / .4477 | .4018 / .1917 | 31/32 | .6150 / .5618 |
+| G1 | 3,000 | .5600 / .5502 | .4859 / .3833 | 32/32 | .5915 / .5944 |
+
+Retain G1 as the interim control. G1 at 3,000 trails archived NetMHCpan 4.2 BA and NetMHCIIpan 4.3 BA by .198 and .228 on the same rows, with 4,000 peptide-cluster paired 95% intervals for G1 minus reference of [−.285, −.116] and [−.267, −.190]. G1 IC50 and canonical Kd predictions matched exactly at 3,000. All fluorescence output corrections stayed at zero, consistent with loss of optical and radiometric detector metadata at ingestion. Both runs used the same Python-only archive, omitting the APC protein catalog. This prevents interpretation of perturbation efficacy. The separate Wave J packaging needs its own verification. Resolve both issues before extrapolating to a full data pass.

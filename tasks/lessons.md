@@ -794,3 +794,7 @@
 - **Never `sudo poweroff` a scarce GPU VM when any worker exits non-zero, and never store orchestrator logs only in `/tmp`:** Always gate `--poweroff-when-done` on `all(rc == 0 for rc in rcs.values())`, keep logs on persistent disk (`~/presto_v9_run/logs/`), and rely on GCP `--max-run-duration=... --instance-termination-action=DELETE` as the billing safety net so a fast import/arg bug never releases a rare multi-GPU allocation before logs are inspected.
 - **Check `STATES` / shared schema width before extending `data/modular.py`:** V4's APC linear layer width is tied to `len(STATES) == 5`; represent overexpression perturbations via `Context.interventions={"overexpression:<GENE>": ContextAssertion(state="present")}` (`parse_intervention_name_and_sign` -> `+1.0`) rather than mutating `STATES`.
 - **On GCE Ubuntu 22.04 Deep Learning VMs inside custom VPCs with Cloud NAT, verify `resolvectl` DNS (`8.8.8.8` fallback) and use Python 3.12 (`uv venv`)** because `/usr/bin/python3` is 3.10 while `mhcgnomes>=3.103.4` requires Python >=3.11.
+
+### 28 Dec · Training bundle completeness
+
+The longer register comparison shipped only Python source. The APC sequence resolver silently accepted an absent data/biology_sequences.json. For any new training bundle, test resolution using the deployed archive in a clean environment with no workstation caches. Pin runtime data files alongside source, verify required inputs resolve before training and record coverage. Check the weights and the actual readout before interpreting a flat probe as a modeling failure.

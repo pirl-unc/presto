@@ -191,6 +191,7 @@ class Report:
         xname="step",
         dots=True,
         phases=False,
+        reference=None,
     ):
         left = x + 38
         right = x + w - 10
@@ -216,6 +217,12 @@ class Report:
             self.text(left - 6, yy(v) + 3, num(v, style), 8.2, REG, GREY, "right")
         for v in xticks:
             self.text(xx(v), bot + 13, f"{v:,}", 8.3, REG, GREY, "center")
+        if reference is not None:
+            assert lo <= reference <= hi
+            self.c.saveState()
+            self.c.setDash(4, 3)
+            self.line(left, yy(reference), right, yy(reference), BLUE, 1.25)
+            self.c.restoreState()
         if xname:
             self.text(x + w / 2 + 13, bot + 25, xname, 8, REG, GREY, "center")
         for color, pts in groups:
@@ -261,8 +268,8 @@ class Report:
             X,
             294,
             "G1 recovered 31 of 32 Class II starts by step 500 and all 32 at 1,500. From 1,500 "
-            "to 2,500, Class II presentation PPV rose from 30.0% to 36.7% and IC50 rank "
-            "correlation rose from 0.526 to 0.547.",
+            "to 3,000, Class II presentation PPV rose from 30.0% to 38.3% and IC50 rank "
+            "correlation rose from 0.526 to 0.550. NetMHCIIpan 4.3 scored 0.778 on IC50.",
             stop=327,
         )
         self.legend(352)
@@ -298,9 +305,9 @@ class Report:
         self.para(
             X,
             696,
-            "Require a durable gain in presentation or binding without sacrificing the other "
-            "class. Inspect the last three validations, full span, and sensitivity to added "
-            "flanks. Retain the distribution over registers for downstream modeling.",
+            "Audit input coverage before scaling. Both archives omitted the APC protein "
+            "catalog. G1 gave identical IC50 and canonical Kd scores at step 3,000. "
+            "The paired analysis on page 12 quantifies the affinity gap.",
             stop=731,
         )
         self.para(
@@ -377,17 +384,17 @@ class Report:
         self.page(
             "03    Validation",
             "Presentation and binding by class",
-            "Positive predictive value (PPV) measures recovery in a ranked candidate set. IC50 "
-            "uses Spearman correlation on exact measurements. All curves use moving-average "
-            "model weights with validation every 500 updates.",
+            "Dashed lines mark the archived external references named above each plot. "
+            "PPV measures recovery in a ranked candidate set. IC50 uses Spearman correlation "
+            "on exact measurements. Each dot uses moving-average weights.",
         )
         self.legend(165)
         for i, (key, name, lim, style) in enumerate(
             [
-                ("ppv_1to99_I_pres", "Class I PPV at 1:99", (0, 0.60), ".0%"),
-                ("ppv_1to99_II_pres", "Class II PPV at 1:99", (0, 0.60), ".0%"),
-                ("ic50_i", "Class I IC50 correlation", (0.2, 0.8), ".2f"),
-                ("ic50_ii", "Class II IC50 correlation", (0.2, 0.8), ".2f"),
+                ("ppv_1to99_I_pres", "I    PPV 1:99   /   BigMHC EL", (0, 0.60), ".0%"),
+                ("ppv_1to99_II_pres", "II   PPV 1:99   /   NetMHCIIpan 4.3 EL", (0, 0.60), ".0%"),
+                ("ic50_i", "I    IC50   /   NetMHCpan 4.2 BA", (0.2, 0.8), ".2f"),
+                ("ic50_ii", "II   IC50   /   NetMHCIIpan 4.3 BA", (0.2, 0.8), ".2f"),
             ]
         ):
             self.chart(
@@ -399,6 +406,7 @@ class Report:
                 self.curves(key),
                 lim,
                 style,
+                reference=self.val["G1"][-1]["references"][key]["ref_score"],
             )
         self.section(580, "Rare-positive ranking at 1:999")
         rows = []
@@ -424,9 +432,9 @@ class Report:
         self.para(
             X,
             736,
-            "Only measured 1:999 checkpoints appear here. The 1:99 panels cover 173 Class I "
-            "positives across 10 alleles and 120 Class II positives across eight alleles. Small "
-            "changes can reflect only a few rank reversals.",
+            "At 1:999, MHCflurry presentation reached 23.2% for Class I and NetMHCIIpan "
+            "4.3 EL reached 24.2% for Class II. These panels cover 173 Class I positives "
+            "across ten alleles and 120 Class II positives across eight alleles.",
             size=10.4,
             stop=781,
         )
@@ -562,7 +570,7 @@ class Report:
             711,
             "Keep presentation and MS observation separate",
             "G1 reached strong analytical correlations while the cysteine ratio stayed below "
-            "one through step 2,500. Check matched peptides and independent non-MS binders "
+            "one through step 3,000. Check matched peptides and independent non-MS binders "
             "before attributing the gap to chemistry.",
             78,
         )
@@ -1142,9 +1150,171 @@ class Report:
             stop=791,
         )
 
+    def external(self):
+        self.page(
+            "12    External comparisons",
+            "How large is the affinity gap?",
+            "Each comparison uses exactly the same validation rows. G1 scores come from local "
+            "replay of saved weights. The external predictions are from the 14 December "
+            "archive. Higher Spearman correlation is better.",
+        )
+        checks = self.data["learning-audit"]["runs"]["G1"]["checkpoints"]
+        latest = checks["3000"]
+        rows = []
+        for cls, key, label in [
+            ("I", "MHCflurry25_BA_neglog10", "MHCflurry 2.5 BA"),
+            ("I", "NetMHCpan42_BA", "NetMHCpan 4.2 BA"),
+            ("II", "NetMHCIIpan43_BA", "NetMHCIIpan 4.3 BA"),
+            ("I", "assay_2000", "G1 at 2,000"),
+            ("II", "assay_2000", "G1 at 2,000"),
+        ]:
+            score = latest[cls]
+            ref = score["rank"].get(key, checks["2000"][cls]["rank"]["assay"])
+            delta = score["paired"]["comparisons"][key]
+            lo, hi = delta["ci95"]
+            rows.append(
+                [
+                    cls,
+                    label,
+                    num(score["rank"]["assay"]),
+                    num(ref),
+                    num(delta["delta"], "+.3f"),
+                    f"[{lo:+.3f}, {hi:+.3f}]",
+                ]
+            )
+        self.table(
+            165,
+            ["Class", "Comparator", "G1 at 3k", "Reference", "Gap", "Paired 95% CI"],
+            [51, 146, 79, 78, 61, 133],
+            rows,
+            h=24,
+            marks=(0, 2),
+        )
+        self.para(
+            X,
+            331,
+            "The gap is G1 at 3,000 minus the comparator. We resampled 75 Class I and 159 "
+            "Class II peptide clusters 4,000 times, grouping I/L variants together. The "
+            "intervals describe panel uncertainty for this seed. Class I's late drop is "
+            "inconclusive. Class II improved over the last 1,000 steps.",
+            stop=385,
+        )
+        self.section(417, "The gap persists within a single assay method")
+        rows = []
+        for cls, key in [("I", "NetMHCpan42_BA"), ("II", "NetMHCIIpan43_BA")]:
+            for det, row in latest[cls]["detector"].items():
+                rows.append(
+                    [
+                        cls,
+                        det.title(),
+                        f"{row['n']:,}",
+                        num(row["canonical"]),
+                        num(row["assay"]),
+                        num(row[key]),
+                    ]
+                )
+        self.table(
+            432,
+            ["Class", "Detector", "Rows", "G1 Kd", "G1 IC50", "NetMHC BA"],
+            [55, 132, 70, 90, 92, 109],
+            rows,
+            h=22,
+        )
+        self.para(
+            X,
+            566,
+            "NetMHC uses the class-specific versions above. All 14 Class II alleles with at least "
+            "ten exact measurements scored higher with NetMHCIIpan. Detector correction alone "
+            "cannot explain this pattern. Class I has only 28 fluorescence rows.",
+            stop=610,
+        )
+        self.note(
+            634,
+            "IC50 and half-life lost detector information",
+            "The loader sent all 12,737 purified optical IC50 records to the radio reference "
+            "and all 33,196 half-life records to the generic route. The final fluorescence "
+            "corrections for IC50 and both half-life detector adjustments stayed at zero.",
+            93,
+        )
+        self.para(
+            X,
+            757,
+            "Optical combines fluorescence and luminescence. Preserve that ambiguity when "
+            "normalizing metadata. The paired data identify a ranking deficit, but cannot "
+            "isolate which internal representation caused it.",
+            size=10.3,
+            stop=789,
+        )
+
+    def learning(self):
+        self.page(
+            "13    Training dynamics",
+            "Learning differs sharply by task",
+            "G1 validation every 500 steps. Values are Spearman correlations unless marked "
+            "AUROC. The CDR3 diagnostic measures sensitivity on one example. A larger change "
+            "does not necessarily mean more accurate receptor predictions.",
+        )
+        v = self.val["G1"]
+        rows = []
+        for label, key in [
+            ("Retention time", "rt"),
+            ("Ion mobility", "im"),
+            ("Ion mobility, no charge", "im_no_charge"),
+            ("MS intensity, sample median", "ms_intensity"),
+            ("MS perturbation differences", "ms_delta"),
+            ("TAP classification AUROC", "tap"),
+            ("Digestion AUROC", "digestion"),
+            ("Yeast display II", "yeast_ii"),
+            ("CD4 macro AUROC", "cd4_macro_auc"),
+            ("CD8 macro AUROC", "cd8_macro_auc"),
+            ("CD8 multimer AUROC", "cd8_multi"),
+            ("CD8 activation AUROC", "cd8_act"),
+            ("CDR3 change, absolute", "cdr3"),
+            ("NK receptor A", "nk_a"),
+            ("NK receptor C", "nk_c"),
+        ]:
+            rows.append([label, *[num(r[key]) for r in v]])
+        self.table(
+            165,
+            ["Readout", *[f"{r['step']:,}" for r in v]],
+            [188] + [60] * 6,
+            rows,
+            h=19,
+            fs=9.5,
+            marks=(0, 3, 5, 8, 13),
+        )
+        self.section(505, "How much training did each task get?")
+        self.para(
+            X,
+            527,
+            "Draws divided by pool size reached 1.54 for Class I quantitative affinity, "
+            "3.73 for Class II, 3.10 for NK binding, 4.61 for paired receptors and 103.67 for "
+            "the 463 structures. Class I elution reached 0.40. Repeated draws do not guarantee "
+            "distinct coverage. The paired DIA/DDA pool was empty.",
+            stop=583,
+        )
+        self.note(
+            604,
+            "Exclude the APC perturbation probes from biological conclusions",
+            "The source bundle omitted the protein catalog. Zero of six named controls "
+            "resolved offline. All six resolved when the file was restored in a control copy. "
+            "G1 perturbation projection and gate weights stayed fixed from 500 to 3,000, "
+            "while the cell-type and location embeddings changed.",
+            105,
+        )
+        self.para(
+            X,
+            741,
+            "Verify the archive and assay routing before scaling. Evaluate lab digestion on its "
+            "dedicated output. The archived enzyme probe reads generic cleavage. The intensity "
+            "panel has 20 samples, 496 contrasts and no absolute calibration rows.",
+            size=10.4,
+            stop=789,
+        )
+
     def methods(self):
         self.page(
-            "12    Decision record",
+            "14    Decision record",
             "How to compare the checkpoints",
             "Use the median of the last three common evaluations, alongside the final step and "
             "individual trajectories. A dash means unavailable. A single seed cannot measure "
@@ -1263,6 +1433,8 @@ class Report:
             self.wave_i,
             self.wave_j,
             self.thresholds,
+            self.external,
+            self.learning,
             self.methods,
         ):
             fn()

@@ -87,6 +87,20 @@ def capture():
                     reg_ii=round(32 * reg["class2_exact_acc"]),
                     rt=r["wave11_probes"]["rt_unseen_study_val_spearman"],
                     im=r["wave11_probes"]["im_val_within_run_spearman"],
+                    im_no_charge=r["wave11_probes"]["im_val_no_charge_spearman"],
+                    yeast_ii=r["wave10_probes"]["yeast_II_spearman"],
+                    nk_a=r["wave10_probes"]["nk_nkg2a_spearman"],
+                    nk_c=r["wave10_probes"]["nk_nkg2c_spearman"],
+                    ms_intensity=r["indirect_ms_val"]["within_sample"]["median_spearman"],
+                    ms_delta=r["indirect_ms_val"]["perturbation_delta"]["spearman"],
+                    cdr3=r["paired_tcr_probe"]["cdr3_mut_delta_bind"],
+                    cd8_multi=r["cd8_multimer_auc"],
+                    cd8_act=r["cd8_act_auc"],
+                    tap=r["q1_direct_cleavage_val"]["deeptap_2023_tap_classification__tap"][
+                        "auroc"
+                    ],
+                    digestion=r["q1_direct_cleavage_val"]["soh2024_digestion__c20s"]["auroc"],
+                    ko=r["mechanistic_audit"]["ko_counterfactual_probes"],
                     cys=cys["pres_neutrality"]["cys_top25_enrichment_ratio"],
                     cys_invariance=cys["pres_protocol_invariance_max_abs_diff"],
                     binding=r["isolated_binding"],
@@ -143,7 +157,7 @@ def capture():
             for x in old(f"{J}/h100_diag_v16{suffix}.json")['results']
         },
     )
-    data = dict(
+    data: dict = dict(
         time=status["checked_at"],
         revision=PIN,
         archive=ARCHIVE,
@@ -161,5 +175,14 @@ def capture():
         assert all(m["run_id"] == runs[a]["run_id"] for a, m in entry["models"].items())
         audits.append(entry)
     data["audit"] = max(audits, key=lambda e: (len(e["models"]), e["step"])) if audits else None
+    for key in ("learning-audit", "assay-inputs"):
+        item = read(RESULTS.relative_to(ROOT) / (key + ".json"))
+        assert item["revision"] == PIN and not item["test_accessed"]
+        data[key] = item
+    summary = read(RESULTS.relative_to(ROOT) / "runs/G1/summary.json")
+    assert (
+        summary["run_id"] == runs["G1"]["run_id"] == data["learning-audit"]["runs"]["G1"]["run_id"]
+    )
+    data["exposure"] = summary["stream_coverage_telemetry"]
     save(SNAPSHOT, clean(data))
     print("Snapshot", {a: r["validation"][-1]["step"] for a, r in runs.items()})

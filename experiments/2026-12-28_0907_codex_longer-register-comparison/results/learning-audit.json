@@ -1,0 +1,1920 @@
+{
+  "revision": "7a470ee60ab0d685b10a426d303391ebba7acc71",
+  "test_accessed": false,
+  "source_sha256": "24e89bcdea7f939468f4becf1d829a5bef3d046d6b8f7d23867772ad62b5b1f9",
+  "validation_sha256": "00de6ca8c87eed3e0643bcac6afb46479121adeb967d51329fd55aa45a33bf54",
+  "references": {
+    "MHCflurry25_BA_neglog10": [
+      "I",
+      0.7794,
+      "5f39bbedf3e368f61073c989ac63388d7a8e556b2cf28057c77fd196b8ce952e"
+    ],
+    "NetMHCpan42_BA": [
+      "I",
+      0.7584,
+      "ac8c86da5d41662bd6c9e496a589ff37dfbd8bb44d458ca593cd524624fbac5a"
+    ],
+    "NetMHCIIpan43_BA": [
+      "II",
+      0.7779,
+      "d579b0a5b9f441cb1389ad36777f098eec36648956ea9c3d4bcc14f5d75d5e24"
+    ]
+  },
+  "catalog": {
+    "sha256": "5933658665a8968ca9d42640715620f7cdfbce81e3330b4ea2596eab35e4a917",
+    "bytes": 37586,
+    "deployed": {
+      "entries": 0,
+      "resolved": {
+        "B2M": 0,
+        "TAP1": 0,
+        "IFNG": 0,
+        "CIITA": 0,
+        "HLA_DOA": 0,
+        "HLA_DM": 0
+      }
+    },
+    "with_catalog": {
+      "entries": 57,
+      "resolved": {
+        "B2M": 1,
+        "TAP1": 2,
+        "IFNG": 1,
+        "CIITA": 3,
+        "HLA_DOA": 1,
+        "HLA_DM": 2
+      }
+    }
+  },
+  "runs": {
+    "G1": {
+      "windows": {
+        "500": {
+          "n_logged": 21,
+          "grad_binding": 0.8949,
+          "grad_encoder": 0.4024,
+          "grad_lab_digestion": 0.1528,
+          "grad_ms_obs": 2.9049,
+          "grad_presentation": 0.0799,
+          "grad_processing": 0.36,
+          "grad_readout": 1.1522,
+          "grad_recognition": 0.3499,
+          "loss_aff_offset_l2": 0.148,
+          "loss_affinity": 1.8703,
+          "loss_allele_swap": 1.4603,
+          "loss_allele_swap_I": 1.36605,
+          "loss_allele_swap_II": 1.5545,
+          "loss_apc_contrast": 1.50925,
+          "loss_core_align": 0.036,
+          "loss_coreceptor_swap": 0.26539999999999997,
+          "loss_docking": 0.3257,
+          "loss_elution": 0.5209,
+          "loss_enzyme_contrast": 1.1322999999999999,
+          "loss_fast_peptide_ms": 1.7406,
+          "loss_ms_detect": 1.7055,
+          "loss_nested_consistency": 0.56055,
+          "loss_nested_kd": 0.13415,
+          "loss_nested_reg_kl": 0.48009999999999997,
+          "loss_nk_receptor": 1.3961,
+          "loss_pres_residual_l2": 0.1553,
+          "loss_processing": 0.9412,
+          "loss_quant_abundance": 1.3495,
+          "loss_quant_allele_diff": 1.143,
+          "loss_quant_allele_diff_I": 1.2630499999999998,
+          "loss_quant_allele_diff_II": 1.0334,
+          "loss_stability": 0.991,
+          "loss_tcell": 0.6021,
+          "loss_tcell_mod_l2": 0.0001,
+          "loss_tcr_infonce": 3.2656,
+          "loss_total": 2.3508,
+          "loss_yeast_continuous": 2.5871
+        },
+        "1000": {
+          "n_logged": 20,
+          "grad_binding": 0.8741,
+          "grad_encoder": 0.28669999999999995,
+          "grad_lab_digestion": 0.15560000000000002,
+          "grad_ms_obs": 2.3028000000000004,
+          "grad_presentation": 0.08399999999999999,
+          "grad_processing": 0.32275,
+          "grad_readout": 1.0378,
+          "grad_recognition": 0.1261,
+          "loss_aff_offset_l2": 0.11155,
+          "loss_affinity": 1.3961999999999999,
+          "loss_allele_swap": 0.8194,
+          "loss_allele_swap_I": 0.5563,
+          "loss_allele_swap_II": 1.1116,
+          "loss_apc_contrast": 1.2485,
+          "loss_core_align": 0.0038,
+          "loss_coreceptor_swap": 0.0717,
+          "loss_docking": 0.0121,
+          "loss_elution": 0.38234999999999997,
+          "loss_enzyme_contrast": 0.3083,
+          "loss_fast_peptide_ms": 0.7324999999999999,
+          "loss_ms_detect": 0.7656499999999999,
+          "loss_nested_consistency": 0.5841,
+          "loss_nested_kd": 0.2098,
+          "loss_nested_reg_kl": 0.4118,
+          "loss_nk_receptor": 1.4278,
+          "loss_pres_residual_l2": 0.09905,
+          "loss_processing": 0.905,
+          "loss_quant_abundance": 1.2661,
+          "loss_quant_allele_diff": 0.9669,
+          "loss_quant_allele_diff_I": 0.8774,
+          "loss_quant_allele_diff_II": 0.9718,
+          "loss_stability": 0.6654500000000001,
+          "loss_tcell": 0.39115,
+          "loss_tcell_mod_l2": 0.0007,
+          "loss_tcr_infonce": 2.7344,
+          "loss_total": 1.3432,
+          "loss_yeast_continuous": 2.26915
+        },
+        "1500": {
+          "n_logged": 20,
+          "grad_binding": 0.7885500000000001,
+          "grad_encoder": 0.2262,
+          "grad_lab_digestion": 0.1489,
+          "grad_ms_obs": 2.30235,
+          "grad_presentation": 0.0789,
+          "grad_processing": 0.1839,
+          "grad_readout": 1.0582,
+          "grad_recognition": 0.09845,
+          "loss_aff_offset_l2": 0.0879,
+          "loss_affinity": 1.2640500000000001,
+          "loss_allele_swap": 0.83,
+          "loss_allele_swap_I": 0.5903,
+          "loss_allele_swap_II": 1.0901,
+          "loss_apc_contrast": 1.2232,
+          "loss_binder_reg_entropy": 0.3192,
+          "loss_core_align": 0.00845,
+          "loss_coreceptor_swap": 0.0333,
+          "loss_docking": 0.00785,
+          "loss_elution": 0.33685,
+          "loss_enzyme_contrast": 0.3733,
+          "loss_fast_peptide_ms": 0.6278,
+          "loss_ms_detect": 0.73385,
+          "loss_nested_consistency": 0.4574,
+          "loss_nested_kd": 0.2009,
+          "loss_nested_reg_kl": 0.2584,
+          "loss_nk_receptor": 1.4755,
+          "loss_pres_residual_l2": 0.0619,
+          "loss_processing": 0.71985,
+          "loss_quant_abundance": 1.31905,
+          "loss_quant_allele_diff": 0.8374,
+          "loss_quant_allele_diff_I": 0.8379,
+          "loss_quant_allele_diff_II": 0.8386,
+          "loss_stability": 0.5516,
+          "loss_tcell": 0.33245,
+          "loss_tcell_mod_l2": 0.00145,
+          "loss_tcr_infonce": 2.6719,
+          "loss_total": 1.205,
+          "loss_yeast_continuous": 2.1301
+        },
+        "2000": {
+          "n_logged": 20,
+          "grad_binding": 0.7175,
+          "grad_encoder": 0.1733,
+          "grad_lab_digestion": 0.14739999999999998,
+          "grad_ms_obs": 2.23855,
+          "grad_presentation": 0.08115,
+          "grad_processing": 0.19595,
+          "grad_readout": 1.0457,
+          "grad_recognition": 0.09004999999999999,
+          "loss_aff_offset_l2": 0.07075000000000001,
+          "loss_affinity": 1.1862,
+          "loss_allele_swap": 0.8218,
+          "loss_allele_swap_I": 0.5689,
+          "loss_allele_swap_II": 1.0757,
+          "loss_apc_contrast": 1.2897,
+          "loss_binder_reg_entropy": 0.30379999999999996,
+          "loss_core_align": 0.0028,
+          "loss_coreceptor_swap": 0.0091,
+          "loss_docking": 0.00635,
+          "loss_elution": 0.33704999999999996,
+          "loss_enzyme_contrast": 0.2256,
+          "loss_fast_peptide_ms": 0.5646,
+          "loss_ms_detect": 0.59185,
+          "loss_nested_consistency": 0.4582,
+          "loss_nested_kd": 0.2112,
+          "loss_nested_reg_kl": 0.3027,
+          "loss_nk_receptor": 1.43665,
+          "loss_pres_residual_l2": 0.043649999999999994,
+          "loss_processing": 0.7291000000000001,
+          "loss_quant_abundance": 1.1857,
+          "loss_quant_allele_diff": 0.9263,
+          "loss_quant_allele_diff_I": 0.8473,
+          "loss_quant_allele_diff_II": 0.941,
+          "loss_stability": 0.5119,
+          "loss_tcell": 0.33585,
+          "loss_tcell_mod_l2": 0.00185,
+          "loss_tcr_infonce": 2.4844,
+          "loss_total": 1.0816,
+          "loss_yeast_continuous": 2.1483499999999998
+        },
+        "2500": {
+          "n_logged": 20,
+          "grad_binding": 0.8607,
+          "grad_encoder": 0.1882,
+          "grad_lab_digestion": 0.13835,
+          "grad_ms_obs": 2.0025,
+          "grad_presentation": 0.09090000000000001,
+          "grad_processing": 0.2071,
+          "grad_readout": 1.1492499999999999,
+          "grad_recognition": 0.08940000000000001,
+          "loss_aff_offset_l2": 0.0601,
+          "loss_affinity": 1.14585,
+          "loss_allele_swap": 0.7406,
+          "loss_allele_swap_I": 0.3439,
+          "loss_allele_swap_II": 1.0381,
+          "loss_apc_contrast": 1.2148,
+          "loss_binder_reg_entropy": 0.29345,
+          "loss_core_align": 0.0011,
+          "loss_coreceptor_swap": 0.0093,
+          "loss_docking": 0.007050000000000001,
+          "loss_elution": 0.3272,
+          "loss_enzyme_contrast": 0.2103,
+          "loss_fast_peptide_ms": 0.50685,
+          "loss_ms_detect": 0.61435,
+          "loss_nested_consistency": 0.7842,
+          "loss_nested_kd": 0.3672,
+          "loss_nested_reg_kl": 0.4348,
+          "loss_nk_receptor": 1.36435,
+          "loss_pres_residual_l2": 0.03225,
+          "loss_processing": 0.7081,
+          "loss_quant_abundance": 1.12615,
+          "loss_quant_allele_diff": 0.8447,
+          "loss_quant_allele_diff_I": 0.8177,
+          "loss_quant_allele_diff_II": 0.8394,
+          "loss_stability": 0.4393,
+          "loss_tcell": 0.34445000000000003,
+          "loss_tcell_mod_l2": 0.0023499999999999997,
+          "loss_tcr_infonce": 2.3125,
+          "loss_total": 1.0804,
+          "loss_yeast_continuous": 1.9613
+        },
+        "3000": {
+          "n_logged": 20,
+          "grad_binding": 0.91425,
+          "grad_encoder": 0.2079,
+          "grad_lab_digestion": 0.126,
+          "grad_ms_obs": 1.49815,
+          "grad_presentation": 0.0874,
+          "grad_processing": 0.2559,
+          "grad_readout": 1.153,
+          "grad_recognition": 0.08345,
+          "loss_aff_offset_l2": 0.05605,
+          "loss_affinity": 1.03935,
+          "loss_allele_swap": 0.7342,
+          "loss_allele_swap_I": 0.4761,
+          "loss_allele_swap_II": 0.9754,
+          "loss_apc_contrast": 1.2404,
+          "loss_binder_reg_entropy": 0.2445,
+          "loss_core_align": 0.0003,
+          "loss_coreceptor_swap": 0.0046,
+          "loss_docking": 0.0049,
+          "loss_elution": 0.30925,
+          "loss_enzyme_contrast": 0.2304,
+          "loss_fast_peptide_ms": 0.5135000000000001,
+          "loss_ms_detect": 0.5501,
+          "loss_nested_consistency": 0.4623,
+          "loss_nested_kd": 0.2321,
+          "loss_nested_reg_kl": 0.2279,
+          "loss_nk_receptor": 1.3952,
+          "loss_pres_residual_l2": 0.027549999999999998,
+          "loss_processing": 0.6909000000000001,
+          "loss_quant_abundance": 1.0218500000000001,
+          "loss_quant_allele_diff": 0.7542,
+          "loss_quant_allele_diff_I": 0.8301,
+          "loss_quant_allele_diff_II": 0.83,
+          "loss_stability": 0.41035,
+          "loss_tcell": 0.29200000000000004,
+          "loss_tcell_mod_l2": 0.0025,
+          "loss_tcr_infonce": 2.3438,
+          "loss_total": 1.02305,
+          "loss_yeast_continuous": 2.0185500000000003
+        }
+      },
+      "checkpoints": {
+        "500": {
+          "sha256": "e2ae314ce5a59b2d27d66c30d2ec42643b15c4b1d9e3ac2c7a18cc0727b38679",
+          "context": {
+            "ctx_encoder.prot_proj.weight": {
+              "norm": 6.54202127456665,
+              "max_change_from_500": 0.0
+            },
+            "ctx_encoder.state_mod.weight": {
+              "norm": 6.363976001739502,
+              "max_change_from_500": 0.0
+            },
+            "ctx_encoder.state_gate.weight": {
+              "norm": 6.611170768737793,
+              "max_change_from_500": 0.0
+            },
+            "ctx_encoder.cell_emb.weight": {
+              "norm": 1.615257740020752,
+              "max_change_from_500": 0.0
+            },
+            "ctx_encoder.loc_emb.weight": {
+              "norm": 1.1400057077407837,
+              "max_change_from_500": 0.0
+            },
+            "ctx_encoder.expr_proj.weight": {
+              "norm": 0.0,
+              "max_change_from_500": 0.0
+            },
+            "ctx_encoder.ctx_refine.0.weight": {
+              "norm": 6.625476837158203,
+              "max_change_from_500": 0.0
+            },
+            "ctx_encoder.ctx_refine.2.weight": {
+              "norm": 6.610069751739502,
+              "max_change_from_500": 0.0
+            }
+          },
+          "I": {
+            "n": 169,
+            "rank": {
+              "assay": 0.5262529789607356,
+              "canonical": 0.5262529789607356,
+              "MHCflurry25_BA_neglog10": 0.7794245069323099,
+              "NetMHCpan42_BA": 0.7584454946418004
+            },
+            "readout_agreement": 1.0,
+            "detector": {
+              "fluorescence": {
+                "n": 28,
+                "assay": 0.6004378762999452,
+                "canonical": 0.6004378762999452,
+                "MHCflurry25_BA_neglog10": 0.7416529830322934,
+                "NetMHCpan42_BA": 0.6349206349206349
+              },
+              "radioactivity": {
+                "n": 141,
+                "assay": 0.4901287134289393,
+                "canonical": 0.4901287134289393,
+                "MHCflurry25_BA_neglog10": 0.7170987433118816,
+                "NetMHCpan42_BA": 0.73183878052493
+              }
+            },
+            "allele": {
+              "HLA-A*02:01": {
+                "n": 40,
+                "assay": 0.7577861163227018,
+                "canonical": 0.7577861163227018,
+                "MHCflurry25_BA_neglog10": 0.8838649155722328,
+                "NetMHCpan42_BA": 0.8365853658536587
+              },
+              "HLA-A*02:02": {
+                "n": 12,
+                "assay": 0.43356643356643365,
+                "canonical": 0.43356643356643365,
+                "MHCflurry25_BA_neglog10": 0.6013986013986015,
+                "NetMHCpan42_BA": 0.6923076923076924
+              },
+              "HLA-A*02:03": {
+                "n": 12,
+                "assay": 0.2797202797202798,
+                "canonical": 0.2797202797202798,
+                "MHCflurry25_BA_neglog10": 0.8671328671328673,
+                "NetMHCpan42_BA": 0.8181818181818183
+              },
+              "HLA-A*02:06": {
+                "n": 10,
+                "assay": -0.1515151515151515,
+                "canonical": -0.1515151515151515,
+                "MHCflurry25_BA_neglog10": -0.1515151515151515,
+                "NetMHCpan42_BA": 0.13939393939393938
+              },
+              "HLA-A*03:01": {
+                "n": 12,
+                "assay": 0.35664335664335667,
+                "canonical": 0.35664335664335667,
+                "MHCflurry25_BA_neglog10": 0.5104895104895105,
+                "NetMHCpan42_BA": 0.5944055944055945
+              },
+              "HLA-A*11:01": {
+                "n": 12,
+                "assay": -0.3216783216783217,
+                "canonical": -0.3216783216783217,
+                "MHCflurry25_BA_neglog10": -0.04895104895104895,
+                "NetMHCpan42_BA": -0.09090909090909093
+              }
+            }
+          },
+          "II": {
+            "n": 1170,
+            "rank": {
+              "assay": 0.4638697326965122,
+              "canonical": 0.4638697326965122,
+              "NetMHCIIpan43_BA": 0.7778625782202189
+            },
+            "readout_agreement": 1.0,
+            "detector": {
+              "fluorescence": {
+                "n": 41,
+                "assay": 0.7380392583850501,
+                "canonical": 0.7380392583850501,
+                "NetMHCIIpan43_BA": 0.8417179356544843
+              },
+              "radioactivity": {
+                "n": 1129,
+                "assay": 0.4491458265812743,
+                "canonical": 0.4491458265812743,
+                "NetMHCIIpan43_BA": 0.7723151649060402
+              }
+            },
+            "allele": {
+              "HLA-DRB1*01:01": {
+                "n": 101,
+                "assay": 0.600382081223295,
+                "canonical": 0.600382081223295,
+                "NetMHCIIpan43_BA": 0.8520893587602286
+              },
+              "HLA-DRB1*03:01": {
+                "n": 43,
+                "assay": 0.13409845967985504,
+                "canonical": 0.13409845967985504,
+                "NetMHCIIpan43_BA": 0.6991845363938387
+              },
+              "HLA-DRB1*04:01": {
+                "n": 120,
+                "assay": 0.46500245621846953,
+                "canonical": 0.46500245621846953,
+                "NetMHCIIpan43_BA": 0.7693098386477674
+              },
+              "HLA-DRB1*04:04": {
+                "n": 95,
+                "assay": 0.45593793307294017,
+                "canonical": 0.45593793307294017,
+                "NetMHCIIpan43_BA": 0.7435889360335544
+              },
+              "HLA-DRB1*04:05": {
+                "n": 94,
+                "assay": 0.3041585689284875,
+                "canonical": 0.3041585689284875,
+                "NetMHCIIpan43_BA": 0.7754004320605798
+              },
+              "HLA-DRB1*07:01": {
+                "n": 66,
+                "assay": 0.2898922846323014,
+                "canonical": 0.2898922846323014,
+                "NetMHCIIpan43_BA": 0.7308992987564461
+              },
+              "HLA-DRB1*08:02": {
+                "n": 77,
+                "assay": 0.5966939433937918,
+                "canonical": 0.5966939433937918,
+                "NetMHCIIpan43_BA": 0.780479148332737
+              },
+              "HLA-DRB1*09:01": {
+                "n": 65,
+                "assay": 0.29362850633694354,
+                "canonical": 0.29362850633694354,
+                "NetMHCIIpan43_BA": 0.3070249244959601
+              },
+              "HLA-DRB1*11:01": {
+                "n": 85,
+                "assay": 0.6756631310180401,
+                "canonical": 0.6756631310180401,
+                "NetMHCIIpan43_BA": 0.8206163002352157
+              },
+              "HLA-DRB1*13:02": {
+                "n": 88,
+                "assay": 0.14039652875659658,
+                "canonical": 0.14039652875659658,
+                "NetMHCIIpan43_BA": 0.8441183336039272
+              },
+              "HLA-DRB1*15:01": {
+                "n": 106,
+                "assay": 0.48094145276156397,
+                "canonical": 0.48094145276156397,
+                "NetMHCIIpan43_BA": 0.848599736629983
+              },
+              "HLA-DRB3*01:01": {
+                "n": 36,
+                "assay": 0.17554697554697557,
+                "canonical": 0.17554697554697557,
+                "NetMHCIIpan43_BA": 0.5907335907335908
+              },
+              "HLA-DRB4*01:01": {
+                "n": 87,
+                "assay": 0.16948712341455033,
+                "canonical": 0.16948712341455033,
+                "NetMHCIIpan43_BA": 0.5905325605800458
+              },
+              "HLA-DRB5*01:01": {
+                "n": 91,
+                "assay": 0.5490119569637814,
+                "canonical": 0.5490119569637814,
+                "NetMHCIIpan43_BA": 0.8248916001045388
+              }
+            }
+          }
+        },
+        "1000": {
+          "sha256": "6d6c69645c44efa8f6d5fc8492607af7b76c9eaf44c29c0fabc1759dec1c3de6",
+          "context": {
+            "ctx_encoder.prot_proj.weight": {
+              "norm": 6.54202127456665,
+              "max_change_from_500": 0.0
+            },
+            "ctx_encoder.state_mod.weight": {
+              "norm": 6.363976001739502,
+              "max_change_from_500": 0.0
+            },
+            "ctx_encoder.state_gate.weight": {
+              "norm": 6.611170768737793,
+              "max_change_from_500": 0.0
+            },
+            "ctx_encoder.cell_emb.weight": {
+              "norm": 2.506324052810669,
+              "max_change_from_500": 0.1054656133055687
+            },
+            "ctx_encoder.loc_emb.weight": {
+              "norm": 1.8327536582946777,
+              "max_change_from_500": 0.08816740661859512
+            },
+            "ctx_encoder.expr_proj.weight": {
+              "norm": 0.0,
+              "max_change_from_500": 0.0
+            },
+            "ctx_encoder.ctx_refine.0.weight": {
+              "norm": 6.870903491973877,
+              "max_change_from_500": 0.03515317291021347
+            },
+            "ctx_encoder.ctx_refine.2.weight": {
+              "norm": 6.834738254547119,
+              "max_change_from_500": 0.04214990884065628
+            }
+          },
+          "I": {
+            "n": 169,
+            "rank": {
+              "assay": 0.5676366788393242,
+              "canonical": 0.5676366788393242,
+              "MHCflurry25_BA_neglog10": 0.7794245069323099,
+              "NetMHCpan42_BA": 0.7584454946418004
+            },
+            "readout_agreement": 1.0,
+            "detector": {
+              "fluorescence": {
+                "n": 28,
+                "assay": 0.6332785987958401,
+                "canonical": 0.6332785987958401,
+                "MHCflurry25_BA_neglog10": 0.7416529830322934,
+                "NetMHCpan42_BA": 0.6349206349206349
+              },
+              "radioactivity": {
+                "n": 141,
+                "assay": 0.5607785723044346,
+                "canonical": 0.5607785723044346,
+                "MHCflurry25_BA_neglog10": 0.7170987433118816,
+                "NetMHCpan42_BA": 0.73183878052493
+              }
+            },
+            "allele": {
+              "HLA-A*02:01": {
+                "n": 40,
+                "assay": 0.7923076923076925,
+                "canonical": 0.7923076923076925,
+                "MHCflurry25_BA_neglog10": 0.8838649155722328,
+                "NetMHCpan42_BA": 0.8365853658536587
+              },
+              "HLA-A*02:02": {
+                "n": 12,
+                "assay": 0.6153846153846154,
+                "canonical": 0.6153846153846154,
+                "MHCflurry25_BA_neglog10": 0.6013986013986015,
+                "NetMHCpan42_BA": 0.6923076923076924
+              },
+              "HLA-A*02:03": {
+                "n": 12,
+                "assay": 0.7342657342657343,
+                "canonical": 0.7342657342657343,
+                "MHCflurry25_BA_neglog10": 0.8671328671328673,
+                "NetMHCpan42_BA": 0.8181818181818183
+              },
+              "HLA-A*02:06": {
+                "n": 10,
+                "assay": 0.16363636363636364,
+                "canonical": 0.16363636363636364,
+                "MHCflurry25_BA_neglog10": -0.1515151515151515,
+                "NetMHCpan42_BA": 0.13939393939393938
+              },
+              "HLA-A*03:01": {
+                "n": 12,
+                "assay": 0.2867132867132868,
+                "canonical": 0.2867132867132868,
+                "MHCflurry25_BA_neglog10": 0.5104895104895105,
+                "NetMHCpan42_BA": 0.5944055944055945
+              },
+              "HLA-A*11:01": {
+                "n": 12,
+                "assay": -0.34965034965034975,
+                "canonical": -0.34965034965034975,
+                "MHCflurry25_BA_neglog10": -0.04895104895104895,
+                "NetMHCpan42_BA": -0.09090909090909093
+              }
+            }
+          },
+          "II": {
+            "n": 1170,
+            "rank": {
+              "assay": 0.5001616220199643,
+              "canonical": 0.5001616220199643,
+              "NetMHCIIpan43_BA": 0.7778625782202189
+            },
+            "readout_agreement": 1.0,
+            "detector": {
+              "fluorescence": {
+                "n": 41,
+                "assay": 0.6870646672780413,
+                "canonical": 0.6870646672780413,
+                "NetMHCIIpan43_BA": 0.8417179356544843
+              },
+              "radioactivity": {
+                "n": 1129,
+                "assay": 0.4865824484352595,
+                "canonical": 0.4865824484352595,
+                "NetMHCIIpan43_BA": 0.7723151649060402
+              }
+            },
+            "allele": {
+              "HLA-DRB1*01:01": {
+                "n": 101,
+                "assay": 0.698884336816238,
+                "canonical": 0.698884336816238,
+                "NetMHCIIpan43_BA": 0.8520893587602286
+              },
+              "HLA-DRB1*03:01": {
+                "n": 43,
+                "assay": 0.514799154334038,
+                "canonical": 0.514799154334038,
+                "NetMHCIIpan43_BA": 0.6991845363938387
+              },
+              "HLA-DRB1*04:01": {
+                "n": 120,
+                "assay": 0.45117156582628964,
+                "canonical": 0.45117156582628964,
+                "NetMHCIIpan43_BA": 0.7693098386477674
+              },
+              "HLA-DRB1*04:04": {
+                "n": 95,
+                "assay": 0.5046228250798998,
+                "canonical": 0.5046228250798998,
+                "NetMHCIIpan43_BA": 0.7435889360335544
+              },
+              "HLA-DRB1*04:05": {
+                "n": 94,
+                "assay": 0.4692297688923369,
+                "canonical": 0.4692297688923369,
+                "NetMHCIIpan43_BA": 0.7754004320605798
+              },
+              "HLA-DRB1*07:01": {
+                "n": 66,
+                "assay": 0.35867568478088874,
+                "canonical": 0.35867568478088874,
+                "NetMHCIIpan43_BA": 0.7308992987564461
+              },
+              "HLA-DRB1*08:02": {
+                "n": 77,
+                "assay": 0.68441289572607,
+                "canonical": 0.68441289572607,
+                "NetMHCIIpan43_BA": 0.780479148332737
+              },
+              "HLA-DRB1*09:01": {
+                "n": 65,
+                "assay": 0.21974059476168262,
+                "canonical": 0.21974059476168262,
+                "NetMHCIIpan43_BA": 0.3070249244959601
+              },
+              "HLA-DRB1*11:01": {
+                "n": 85,
+                "assay": 0.747582729604963,
+                "canonical": 0.747582729604963,
+                "NetMHCIIpan43_BA": 0.8206163002352157
+              },
+              "HLA-DRB1*13:02": {
+                "n": 88,
+                "assay": 0.11676155003908127,
+                "canonical": 0.11676155003908127,
+                "NetMHCIIpan43_BA": 0.8441183336039272
+              },
+              "HLA-DRB1*15:01": {
+                "n": 106,
+                "assay": 0.6567320216357093,
+                "canonical": 0.6567320216357093,
+                "NetMHCIIpan43_BA": 0.848599736629983
+              },
+              "HLA-DRB3*01:01": {
+                "n": 36,
+                "assay": 0.4208494208494209,
+                "canonical": 0.4208494208494209,
+                "NetMHCIIpan43_BA": 0.5907335907335908
+              },
+              "HLA-DRB4*01:01": {
+                "n": 87,
+                "assay": 0.14662274227375366,
+                "canonical": 0.14662274227375366,
+                "NetMHCIIpan43_BA": 0.5905325605800458
+              },
+              "HLA-DRB5*01:01": {
+                "n": 91,
+                "assay": 0.5509311058495024,
+                "canonical": 0.5509311058495024,
+                "NetMHCIIpan43_BA": 0.8248916001045388
+              }
+            }
+          }
+        },
+        "1500": {
+          "sha256": "99d9e59e100f39953ea1e111ef0fa9d43bbc2e9040d1def3c17a05a5bc2d5730",
+          "context": {
+            "ctx_encoder.prot_proj.weight": {
+              "norm": 6.54202127456665,
+              "max_change_from_500": 0.0
+            },
+            "ctx_encoder.state_mod.weight": {
+              "norm": 6.363976001739502,
+              "max_change_from_500": 0.0
+            },
+            "ctx_encoder.state_gate.weight": {
+              "norm": 6.611170768737793,
+              "max_change_from_500": 0.0
+            },
+            "ctx_encoder.cell_emb.weight": {
+              "norm": 2.990316867828369,
+              "max_change_from_500": 0.15018534660339355
+            },
+            "ctx_encoder.loc_emb.weight": {
+              "norm": 2.203317403793335,
+              "max_change_from_500": 0.11968841403722763
+            },
+            "ctx_encoder.expr_proj.weight": {
+              "norm": 0.0,
+              "max_change_from_500": 0.0
+            },
+            "ctx_encoder.ctx_refine.0.weight": {
+              "norm": 7.081988334655762,
+              "max_change_from_500": 0.05454523488879204
+            },
+            "ctx_encoder.ctx_refine.2.weight": {
+              "norm": 7.066402435302734,
+              "max_change_from_500": 0.07450602203607559
+            }
+          },
+          "I": {
+            "n": 169,
+            "rank": {
+              "assay": 0.5668684263152939,
+              "canonical": 0.5668684263152939,
+              "MHCflurry25_BA_neglog10": 0.7794245069323099,
+              "NetMHCpan42_BA": 0.7584454946418004
+            },
+            "readout_agreement": 1.0,
+            "detector": {
+              "fluorescence": {
+                "n": 28,
+                "assay": 0.679255610290093,
+                "canonical": 0.679255610290093,
+                "MHCflurry25_BA_neglog10": 0.7416529830322934,
+                "NetMHCpan42_BA": 0.6349206349206349
+              },
+              "radioactivity": {
+                "n": 141,
+                "assay": 0.5690604781971567,
+                "canonical": 0.5690604781971567,
+                "MHCflurry25_BA_neglog10": 0.7170987433118816,
+                "NetMHCpan42_BA": 0.73183878052493
+              }
+            },
+            "allele": {
+              "HLA-A*02:01": {
+                "n": 40,
+                "assay": 0.7836772983114448,
+                "canonical": 0.7836772983114448,
+                "MHCflurry25_BA_neglog10": 0.8838649155722328,
+                "NetMHCpan42_BA": 0.8365853658536587
+              },
+              "HLA-A*02:02": {
+                "n": 12,
+                "assay": 0.5384615384615385,
+                "canonical": 0.5384615384615385,
+                "MHCflurry25_BA_neglog10": 0.6013986013986015,
+                "NetMHCpan42_BA": 0.6923076923076924
+              },
+              "HLA-A*02:03": {
+                "n": 12,
+                "assay": 0.7552447552447553,
+                "canonical": 0.7552447552447553,
+                "MHCflurry25_BA_neglog10": 0.8671328671328673,
+                "NetMHCpan42_BA": 0.8181818181818183
+              },
+              "HLA-A*02:06": {
+                "n": 10,
+                "assay": 0.0303030303030303,
+                "canonical": 0.0303030303030303,
+                "MHCflurry25_BA_neglog10": -0.1515151515151515,
+                "NetMHCpan42_BA": 0.13939393939393938
+              },
+              "HLA-A*03:01": {
+                "n": 12,
+                "assay": 0.2867132867132868,
+                "canonical": 0.2867132867132868,
+                "MHCflurry25_BA_neglog10": 0.5104895104895105,
+                "NetMHCpan42_BA": 0.5944055944055945
+              },
+              "HLA-A*11:01": {
+                "n": 12,
+                "assay": -0.3076923076923077,
+                "canonical": -0.3076923076923077,
+                "MHCflurry25_BA_neglog10": -0.04895104895104895,
+                "NetMHCpan42_BA": -0.09090909090909093
+              }
+            }
+          },
+          "II": {
+            "n": 1170,
+            "rank": {
+              "assay": 0.5259582530788268,
+              "canonical": 0.5259582530788268,
+              "NetMHCIIpan43_BA": 0.7778625782202189
+            },
+            "readout_agreement": 1.0,
+            "detector": {
+              "fluorescence": {
+                "n": 41,
+                "assay": 0.8279730012667015,
+                "canonical": 0.8279730012667015,
+                "NetMHCIIpan43_BA": 0.8417179356544843
+              },
+              "radioactivity": {
+                "n": 1129,
+                "assay": 0.5079747084805539,
+                "canonical": 0.5079747084805539,
+                "NetMHCIIpan43_BA": 0.7723151649060402
+              }
+            },
+            "allele": {
+              "HLA-DRB1*01:01": {
+                "n": 101,
+                "assay": 0.6436748476508224,
+                "canonical": 0.6436748476508224,
+                "NetMHCIIpan43_BA": 0.8520893587602286
+              },
+              "HLA-DRB1*03:01": {
+                "n": 43,
+                "assay": 0.42298399275143467,
+                "canonical": 0.42298399275143467,
+                "NetMHCIIpan43_BA": 0.6991845363938387
+              },
+              "HLA-DRB1*04:01": {
+                "n": 120,
+                "assay": 0.5440098107546569,
+                "canonical": 0.5440098107546569,
+                "NetMHCIIpan43_BA": 0.7693098386477674
+              },
+              "HLA-DRB1*04:04": {
+                "n": 95,
+                "assay": 0.612036142738153,
+                "canonical": 0.612036142738153,
+                "NetMHCIIpan43_BA": 0.7435889360335544
+              },
+              "HLA-DRB1*04:05": {
+                "n": 94,
+                "assay": 0.4051172939063775,
+                "canonical": 0.4051172939063775,
+                "NetMHCIIpan43_BA": 0.7754004320605798
+              },
+              "HLA-DRB1*07:01": {
+                "n": 66,
+                "assay": 0.36345607890350684,
+                "canonical": 0.36345607890350684,
+                "NetMHCIIpan43_BA": 0.7308992987564461
+              },
+              "HLA-DRB1*08:02": {
+                "n": 77,
+                "assay": 0.6733576523705409,
+                "canonical": 0.6733576523705409,
+                "NetMHCIIpan43_BA": 0.780479148332737
+              },
+              "HLA-DRB1*09:01": {
+                "n": 65,
+                "assay": 0.12187899522485368,
+                "canonical": 0.12187899522485368,
+                "NetMHCIIpan43_BA": 0.3070249244959601
+              },
+              "HLA-DRB1*11:01": {
+                "n": 85,
+                "assay": 0.6452634202566384,
+                "canonical": 0.6452634202566384,
+                "NetMHCIIpan43_BA": 0.8206163002352157
+              },
+              "HLA-DRB1*13:02": {
+                "n": 88,
+                "assay": 0.2044152676822062,
+                "canonical": 0.2044152676822062,
+                "NetMHCIIpan43_BA": 0.8441183336039272
+              },
+              "HLA-DRB1*15:01": {
+                "n": 106,
+                "assay": 0.6316615487138169,
+                "canonical": 0.6316615487138169,
+                "NetMHCIIpan43_BA": 0.848599736629983
+              },
+              "HLA-DRB3*01:01": {
+                "n": 36,
+                "assay": 0.39253539253539255,
+                "canonical": 0.39253539253539255,
+                "NetMHCIIpan43_BA": 0.5907335907335908
+              },
+              "HLA-DRB4*01:01": {
+                "n": 87,
+                "assay": 0.13322671187241003,
+                "canonical": 0.13322671187241003,
+                "NetMHCIIpan43_BA": 0.5905325605800458
+              },
+              "HLA-DRB5*01:01": {
+                "n": 91,
+                "assay": 0.6100185943642358,
+                "canonical": 0.6100185943642358,
+                "NetMHCIIpan43_BA": 0.8248916001045388
+              }
+            }
+          }
+        },
+        "2000": {
+          "sha256": "779b5602d98c78fa8e658dbaa91d197177a36121883100f62b657d5311945623",
+          "context": {
+            "ctx_encoder.prot_proj.weight": {
+              "norm": 6.54202127456665,
+              "max_change_from_500": 0.0
+            },
+            "ctx_encoder.state_mod.weight": {
+              "norm": 6.363976001739502,
+              "max_change_from_500": 0.0
+            },
+            "ctx_encoder.state_gate.weight": {
+              "norm": 6.611170768737793,
+              "max_change_from_500": 0.0
+            },
+            "ctx_encoder.cell_emb.weight": {
+              "norm": 3.3140103816986084,
+              "max_change_from_500": 0.19149446487426758
+            },
+            "ctx_encoder.loc_emb.weight": {
+              "norm": 2.441838026046753,
+              "max_change_from_500": 0.13536155223846436
+            },
+            "ctx_encoder.expr_proj.weight": {
+              "norm": 0.0,
+              "max_change_from_500": 0.0
+            },
+            "ctx_encoder.ctx_refine.0.weight": {
+              "norm": 7.2612762451171875,
+              "max_change_from_500": 0.07321108877658844
+            },
+            "ctx_encoder.ctx_refine.2.weight": {
+              "norm": 7.300290107727051,
+              "max_change_from_500": 0.09351637959480286
+            }
+          },
+          "I": {
+            "n": 169,
+            "rank": {
+              "assay": 0.5908259710452476,
+              "canonical": 0.5908259710452476,
+              "MHCflurry25_BA_neglog10": 0.7794245069323099,
+              "NetMHCpan42_BA": 0.7584454946418004
+            },
+            "readout_agreement": 1.0,
+            "detector": {
+              "fluorescence": {
+                "n": 28,
+                "assay": 0.6392993979200876,
+                "canonical": 0.6392993979200876,
+                "MHCflurry25_BA_neglog10": 0.7416529830322934,
+                "NetMHCpan42_BA": 0.6349206349206349
+              },
+              "radioactivity": {
+                "n": 141,
+                "assay": 0.5930585260036458,
+                "canonical": 0.5930585260036458,
+                "MHCflurry25_BA_neglog10": 0.7170987433118816,
+                "NetMHCpan42_BA": 0.73183878052493
+              }
+            },
+            "allele": {
+              "HLA-A*02:01": {
+                "n": 40,
+                "assay": 0.7624765478424016,
+                "canonical": 0.7624765478424016,
+                "MHCflurry25_BA_neglog10": 0.8838649155722328,
+                "NetMHCpan42_BA": 0.8365853658536587
+              },
+              "HLA-A*02:02": {
+                "n": 12,
+                "assay": 0.6993006993006995,
+                "canonical": 0.6993006993006995,
+                "MHCflurry25_BA_neglog10": 0.6013986013986015,
+                "NetMHCpan42_BA": 0.6923076923076924
+              },
+              "HLA-A*02:03": {
+                "n": 12,
+                "assay": 0.7762237762237763,
+                "canonical": 0.7762237762237763,
+                "MHCflurry25_BA_neglog10": 0.8671328671328673,
+                "NetMHCpan42_BA": 0.8181818181818183
+              },
+              "HLA-A*02:06": {
+                "n": 10,
+                "assay": 0.1515151515151515,
+                "canonical": 0.1515151515151515,
+                "MHCflurry25_BA_neglog10": -0.1515151515151515,
+                "NetMHCpan42_BA": 0.13939393939393938
+              },
+              "HLA-A*03:01": {
+                "n": 12,
+                "assay": 0.5314685314685316,
+                "canonical": 0.5314685314685316,
+                "MHCflurry25_BA_neglog10": 0.5104895104895105,
+                "NetMHCpan42_BA": 0.5944055944055945
+              },
+              "HLA-A*11:01": {
+                "n": 12,
+                "assay": -0.5174825174825175,
+                "canonical": -0.5174825174825175,
+                "MHCflurry25_BA_neglog10": -0.04895104895104895,
+                "NetMHCpan42_BA": -0.09090909090909093
+              }
+            }
+          },
+          "II": {
+            "n": 1170,
+            "rank": {
+              "assay": 0.5162098857767909,
+              "canonical": 0.5162098857767909,
+              "NetMHCIIpan43_BA": 0.7778625782202189
+            },
+            "readout_agreement": 1.0,
+            "detector": {
+              "fluorescence": {
+                "n": 41,
+                "assay": 0.5866629280083433,
+                "canonical": 0.5866629280083433,
+                "NetMHCIIpan43_BA": 0.8417179356544843
+              },
+              "radioactivity": {
+                "n": 1129,
+                "assay": 0.5077790942420887,
+                "canonical": 0.5077790942420887,
+                "NetMHCIIpan43_BA": 0.7723151649060402
+              }
+            },
+            "allele": {
+              "HLA-DRB1*01:01": {
+                "n": 101,
+                "assay": 0.6354391458173065,
+                "canonical": 0.6354391458173065,
+                "NetMHCIIpan43_BA": 0.8520893587602286
+              },
+              "HLA-DRB1*03:01": {
+                "n": 43,
+                "assay": 0.5055874358199939,
+                "canonical": 0.5055874358199939,
+                "NetMHCIIpan43_BA": 0.6991845363938387
+              },
+              "HLA-DRB1*04:01": {
+                "n": 120,
+                "assay": 0.5265136128106687,
+                "canonical": 0.5265136128106687,
+                "NetMHCIIpan43_BA": 0.7693098386477674
+              },
+              "HLA-DRB1*04:04": {
+                "n": 95,
+                "assay": 0.5159331737692683,
+                "canonical": 0.5159331737692683,
+                "NetMHCIIpan43_BA": 0.7435889360335544
+              },
+              "HLA-DRB1*04:05": {
+                "n": 94,
+                "assay": 0.5044504490316825,
+                "canonical": 0.5044504490316825,
+                "NetMHCIIpan43_BA": 0.7754004320605798
+              },
+              "HLA-DRB1*07:01": {
+                "n": 66,
+                "assay": 0.31172762197840836,
+                "canonical": 0.31172762197840836,
+                "NetMHCIIpan43_BA": 0.7308992987564461
+              },
+              "HLA-DRB1*08:02": {
+                "n": 77,
+                "assay": 0.7057872425704106,
+                "canonical": 0.7057872425704106,
+                "NetMHCIIpan43_BA": 0.780479148332737
+              },
+              "HLA-DRB1*09:01": {
+                "n": 65,
+                "assay": 0.10662499869142211,
+                "canonical": 0.10662499869142211,
+                "NetMHCIIpan43_BA": 0.3070249244959601
+              },
+              "HLA-DRB1*11:01": {
+                "n": 85,
+                "assay": 0.7145055772657328,
+                "canonical": 0.7145055772657328,
+                "NetMHCIIpan43_BA": 0.8206163002352157
+              },
+              "HLA-DRB1*13:02": {
+                "n": 88,
+                "assay": 0.2842493649448715,
+                "canonical": 0.2842493649448715,
+                "NetMHCIIpan43_BA": 0.8441183336039272
+              },
+              "HLA-DRB1*15:01": {
+                "n": 106,
+                "assay": 0.701099100524412,
+                "canonical": 0.701099100524412,
+                "NetMHCIIpan43_BA": 0.848599736629983
+              },
+              "HLA-DRB3*01:01": {
+                "n": 36,
+                "assay": 0.4211068211068212,
+                "canonical": 0.4211068211068212,
+                "NetMHCIIpan43_BA": 0.5907335907335908
+              },
+              "HLA-DRB4*01:01": {
+                "n": 87,
+                "assay": 0.019132629814708087,
+                "canonical": 0.019132629814708087,
+                "NetMHCIIpan43_BA": 0.5905325605800458
+              },
+              "HLA-DRB5*01:01": {
+                "n": 91,
+                "assay": 0.6108069584293245,
+                "canonical": 0.6108069584293245,
+                "NetMHCIIpan43_BA": 0.8248916001045388
+              }
+            }
+          }
+        },
+        "2500": {
+          "sha256": "e78b252ebb01a720ee2dd9d76e519789fce2f7fcba7bea827eca8555587798fc",
+          "context": {
+            "ctx_encoder.prot_proj.weight": {
+              "norm": 6.54202127456665,
+              "max_change_from_500": 0.0
+            },
+            "ctx_encoder.state_mod.weight": {
+              "norm": 6.363976001739502,
+              "max_change_from_500": 0.0
+            },
+            "ctx_encoder.state_gate.weight": {
+              "norm": 6.611170768737793,
+              "max_change_from_500": 0.0
+            },
+            "ctx_encoder.cell_emb.weight": {
+              "norm": 3.5506582260131836,
+              "max_change_from_500": 0.213807612657547
+            },
+            "ctx_encoder.loc_emb.weight": {
+              "norm": 2.594191312789917,
+              "max_change_from_500": 0.15230584144592285
+            },
+            "ctx_encoder.expr_proj.weight": {
+              "norm": 0.0,
+              "max_change_from_500": 0.0
+            },
+            "ctx_encoder.ctx_refine.0.weight": {
+              "norm": 7.384924411773682,
+              "max_change_from_500": 0.08667322993278503
+            },
+            "ctx_encoder.ctx_refine.2.weight": {
+              "norm": 7.479842185974121,
+              "max_change_from_500": 0.11052253842353821
+            }
+          },
+          "I": {
+            "n": 169,
+            "rank": {
+              "assay": 0.567545930563832,
+              "canonical": 0.567545930563832,
+              "MHCflurry25_BA_neglog10": 0.7794245069323099,
+              "NetMHCpan42_BA": 0.7584454946418004
+            },
+            "readout_agreement": 1.0,
+            "detector": {
+              "fluorescence": {
+                "n": 28,
+                "assay": 0.6338259441707716,
+                "canonical": 0.6338259441707716,
+                "MHCflurry25_BA_neglog10": 0.7416529830322934,
+                "NetMHCpan42_BA": 0.6349206349206349
+              },
+              "radioactivity": {
+                "n": 141,
+                "assay": 0.6258928900482216,
+                "canonical": 0.6258928900482216,
+                "MHCflurry25_BA_neglog10": 0.7170987433118816,
+                "NetMHCpan42_BA": 0.73183878052493
+              }
+            },
+            "allele": {
+              "HLA-A*02:01": {
+                "n": 40,
+                "assay": 0.7135084427767355,
+                "canonical": 0.7135084427767355,
+                "MHCflurry25_BA_neglog10": 0.8838649155722328,
+                "NetMHCpan42_BA": 0.8365853658536587
+              },
+              "HLA-A*02:02": {
+                "n": 12,
+                "assay": 0.6993006993006995,
+                "canonical": 0.6993006993006995,
+                "MHCflurry25_BA_neglog10": 0.6013986013986015,
+                "NetMHCpan42_BA": 0.6923076923076924
+              },
+              "HLA-A*02:03": {
+                "n": 12,
+                "assay": 0.8041958041958043,
+                "canonical": 0.8041958041958043,
+                "MHCflurry25_BA_neglog10": 0.8671328671328673,
+                "NetMHCpan42_BA": 0.8181818181818183
+              },
+              "HLA-A*02:06": {
+                "n": 10,
+                "assay": 0.0303030303030303,
+                "canonical": 0.0303030303030303,
+                "MHCflurry25_BA_neglog10": -0.1515151515151515,
+                "NetMHCpan42_BA": 0.13939393939393938
+              },
+              "HLA-A*03:01": {
+                "n": 12,
+                "assay": 0.3216783216783217,
+                "canonical": 0.3216783216783217,
+                "MHCflurry25_BA_neglog10": 0.5104895104895105,
+                "NetMHCpan42_BA": 0.5944055944055945
+              },
+              "HLA-A*11:01": {
+                "n": 12,
+                "assay": -0.3076923076923077,
+                "canonical": -0.3076923076923077,
+                "MHCflurry25_BA_neglog10": -0.04895104895104895,
+                "NetMHCpan42_BA": -0.09090909090909093
+              }
+            }
+          },
+          "II": {
+            "n": 1170,
+            "rank": {
+              "assay": 0.5472368964209375,
+              "canonical": 0.5472368964209375,
+              "NetMHCIIpan43_BA": 0.7778625782202189
+            },
+            "readout_agreement": 1.0,
+            "detector": {
+              "fluorescence": {
+                "n": 41,
+                "assay": 0.5728269675650124,
+                "canonical": 0.5728269675650124,
+                "NetMHCIIpan43_BA": 0.8417179356544843
+              },
+              "radioactivity": {
+                "n": 1129,
+                "assay": 0.5402046402533662,
+                "canonical": 0.5402046402533662,
+                "NetMHCIIpan43_BA": 0.7723151649060402
+              }
+            },
+            "allele": {
+              "HLA-DRB1*01:01": {
+                "n": 101,
+                "assay": 0.6686556999591321,
+                "canonical": 0.6686556999591321,
+                "NetMHCIIpan43_BA": 0.8520893587602286
+              },
+              "HLA-DRB1*03:01": {
+                "n": 43,
+                "assay": 0.5194805194805194,
+                "canonical": 0.5194805194805194,
+                "NetMHCIIpan43_BA": 0.6991845363938387
+              },
+              "HLA-DRB1*04:01": {
+                "n": 120,
+                "assay": 0.5180642972030872,
+                "canonical": 0.5180642972030872,
+                "NetMHCIIpan43_BA": 0.7693098386477674
+              },
+              "HLA-DRB1*04:04": {
+                "n": 95,
+                "assay": 0.4737223365504682,
+                "canonical": 0.4737223365504682,
+                "NetMHCIIpan43_BA": 0.7435889360335544
+              },
+              "HLA-DRB1*04:05": {
+                "n": 94,
+                "assay": 0.5304667914279457,
+                "canonical": 0.5304667914279457,
+                "NetMHCIIpan43_BA": 0.7754004320605798
+              },
+              "HLA-DRB1*07:01": {
+                "n": 66,
+                "assay": 0.3934744489835276,
+                "canonical": 0.3934744489835276,
+                "NetMHCIIpan43_BA": 0.7308992987564461
+              },
+              "HLA-DRB1*08:02": {
+                "n": 77,
+                "assay": 0.6837293372784036,
+                "canonical": 0.6837293372784036,
+                "NetMHCIIpan43_BA": 0.780479148332737
+              },
+              "HLA-DRB1*09:01": {
+                "n": 65,
+                "assay": 0.12404252768446646,
+                "canonical": 0.12404252768446646,
+                "NetMHCIIpan43_BA": 0.3070249244959601
+              },
+              "HLA-DRB1*11:01": {
+                "n": 85,
+                "assay": 0.7193034743997246,
+                "canonical": 0.7193034743997246,
+                "NetMHCIIpan43_BA": 0.8206163002352157
+              },
+              "HLA-DRB1*13:02": {
+                "n": 88,
+                "assay": 0.46167901702356595,
+                "canonical": 0.46167901702356595,
+                "NetMHCIIpan43_BA": 0.8441183336039272
+              },
+              "HLA-DRB1*15:01": {
+                "n": 106,
+                "assay": 0.6812684370556482,
+                "canonical": 0.6812684370556482,
+                "NetMHCIIpan43_BA": 0.848599736629983
+              },
+              "HLA-DRB3*01:01": {
+                "n": 36,
+                "assay": 0.4790218790218791,
+                "canonical": 0.4790218790218791,
+                "NetMHCIIpan43_BA": 0.5907335907335908
+              },
+              "HLA-DRB4*01:01": {
+                "n": 87,
+                "assay": 0.12706636047696224,
+                "canonical": 0.12706636047696224,
+                "NetMHCIIpan43_BA": 0.5905325605800458
+              },
+              "HLA-DRB5*01:01": {
+                "n": 91,
+                "assay": 0.5991009465537642,
+                "canonical": 0.5991009465537642,
+                "NetMHCIIpan43_BA": 0.8248916001045388
+              }
+            }
+          }
+        },
+        "3000": {
+          "sha256": "9b31ed68f36a9c422518d95811c84ef885b05cda719e276fc738d97c4786dfc2",
+          "context": {
+            "ctx_encoder.prot_proj.weight": {
+              "norm": 6.54202127456665,
+              "max_change_from_500": 0.0
+            },
+            "ctx_encoder.state_mod.weight": {
+              "norm": 6.363976001739502,
+              "max_change_from_500": 0.0
+            },
+            "ctx_encoder.state_gate.weight": {
+              "norm": 6.611170768737793,
+              "max_change_from_500": 0.0
+            },
+            "ctx_encoder.cell_emb.weight": {
+              "norm": 3.60398268699646,
+              "max_change_from_500": 0.21727600693702698
+            },
+            "ctx_encoder.loc_emb.weight": {
+              "norm": 2.6354963779449463,
+              "max_change_from_500": 0.15538166463375092
+            },
+            "ctx_encoder.expr_proj.weight": {
+              "norm": 0.0,
+              "max_change_from_500": 0.0
+            },
+            "ctx_encoder.ctx_refine.0.weight": {
+              "norm": 7.417381286621094,
+              "max_change_from_500": 0.09230609238147736
+            },
+            "ctx_encoder.ctx_refine.2.weight": {
+              "norm": 7.528127193450928,
+              "max_change_from_500": 0.11518888175487518
+            }
+          },
+          "I": {
+            "n": 169,
+            "rank": {
+              "assay": 0.5600821956863598,
+              "canonical": 0.5600821956863598,
+              "MHCflurry25_BA_neglog10": 0.7794245069323099,
+              "NetMHCpan42_BA": 0.7584454946418004
+            },
+            "readout_agreement": 1.0,
+            "detector": {
+              "fluorescence": {
+                "n": 28,
+                "assay": 0.668856048166393,
+                "canonical": 0.668856048166393,
+                "MHCflurry25_BA_neglog10": 0.7416529830322934,
+                "NetMHCpan42_BA": 0.6349206349206349
+              },
+              "radioactivity": {
+                "n": 141,
+                "assay": 0.5950685310781525,
+                "canonical": 0.5950685310781525,
+                "MHCflurry25_BA_neglog10": 0.7170987433118816,
+                "NetMHCpan42_BA": 0.73183878052493
+              }
+            },
+            "allele": {
+              "HLA-A*02:01": {
+                "n": 40,
+                "assay": 0.7478424015009383,
+                "canonical": 0.7478424015009383,
+                "MHCflurry25_BA_neglog10": 0.8838649155722328,
+                "NetMHCpan42_BA": 0.8365853658536587
+              },
+              "HLA-A*02:02": {
+                "n": 12,
+                "assay": 0.5734265734265735,
+                "canonical": 0.5734265734265735,
+                "MHCflurry25_BA_neglog10": 0.6013986013986015,
+                "NetMHCpan42_BA": 0.6923076923076924
+              },
+              "HLA-A*02:03": {
+                "n": 12,
+                "assay": 0.7762237762237763,
+                "canonical": 0.7762237762237763,
+                "MHCflurry25_BA_neglog10": 0.8671328671328673,
+                "NetMHCpan42_BA": 0.8181818181818183
+              },
+              "HLA-A*02:06": {
+                "n": 10,
+                "assay": 0.22424242424242422,
+                "canonical": 0.22424242424242422,
+                "MHCflurry25_BA_neglog10": -0.1515151515151515,
+                "NetMHCpan42_BA": 0.13939393939393938
+              },
+              "HLA-A*03:01": {
+                "n": 12,
+                "assay": 0.4895104895104896,
+                "canonical": 0.4895104895104896,
+                "MHCflurry25_BA_neglog10": 0.5104895104895105,
+                "NetMHCpan42_BA": 0.5944055944055945
+              },
+              "HLA-A*11:01": {
+                "n": 12,
+                "assay": -0.4265734265734266,
+                "canonical": -0.4265734265734266,
+                "MHCflurry25_BA_neglog10": -0.04895104895104895,
+                "NetMHCpan42_BA": -0.09090909090909093
+              }
+            },
+            "paired": {
+              "n_clusters": 75,
+              "comparisons": {
+                "canonical": {
+                  "delta": 0.0,
+                  "ci95": [
+                    0.0,
+                    0.0
+                  ]
+                },
+                "MHCflurry25_BA_neglog10": {
+                  "delta": -0.21934231124595016,
+                  "ci95": [
+                    -0.3249877704030538,
+                    -0.1187133151276616
+                  ]
+                },
+                "NetMHCpan42_BA": {
+                  "delta": -0.1983632989554407,
+                  "ci95": [
+                    -0.2848915824080056,
+                    -0.11571962605414673
+                  ]
+                },
+                "assay_2000": {
+                  "delta": -0.030743775358887837,
+                  "ci95": [
+                    -0.07498892566767676,
+                    0.010934008913741215
+                  ]
+                }
+              }
+            }
+          },
+          "II": {
+            "n": 1170,
+            "rank": {
+              "assay": 0.5501900323556288,
+              "canonical": 0.5501900323556288,
+              "NetMHCIIpan43_BA": 0.7778625782202189
+            },
+            "readout_agreement": 1.0,
+            "detector": {
+              "fluorescence": {
+                "n": 41,
+                "assay": 0.45959055446301406,
+                "canonical": 0.45959055446301406,
+                "NetMHCIIpan43_BA": 0.8417179356544843
+              },
+              "radioactivity": {
+                "n": 1129,
+                "assay": 0.5476376602737079,
+                "canonical": 0.5476376602737079,
+                "NetMHCIIpan43_BA": 0.7723151649060402
+              }
+            },
+            "allele": {
+              "HLA-DRB1*01:01": {
+                "n": 101,
+                "assay": 0.6610665065439474,
+                "canonical": 0.6610665065439474,
+                "NetMHCIIpan43_BA": 0.8520893587602286
+              },
+              "HLA-DRB1*03:01": {
+                "n": 43,
+                "assay": 0.5078526125037753,
+                "canonical": 0.5078526125037753,
+                "NetMHCIIpan43_BA": 0.6991845363938387
+              },
+              "HLA-DRB1*04:01": {
+                "n": 120,
+                "assay": 0.5014019132993206,
+                "canonical": 0.5014019132993206,
+                "NetMHCIIpan43_BA": 0.7693098386477674
+              },
+              "HLA-DRB1*04:04": {
+                "n": 95,
+                "assay": 0.4408061423140203,
+                "canonical": 0.4408061423140203,
+                "NetMHCIIpan43_BA": 0.7435889360335544
+              },
+              "HLA-DRB1*04:05": {
+                "n": 94,
+                "assay": 0.5610997522055508,
+                "canonical": 0.5610997522055508,
+                "NetMHCIIpan43_BA": 0.7754004320605798
+              },
+              "HLA-DRB1*07:01": {
+                "n": 66,
+                "assay": 0.42996409495006205,
+                "canonical": 0.42996409495006205,
+                "NetMHCIIpan43_BA": 0.7308992987564461
+              },
+              "HLA-DRB1*08:02": {
+                "n": 77,
+                "assay": 0.7250714780074631,
+                "canonical": 0.7250714780074631,
+                "NetMHCIIpan43_BA": 0.780479148332737
+              },
+              "HLA-DRB1*09:01": {
+                "n": 65,
+                "assay": 0.10317208830133301,
+                "canonical": 0.10317208830133301,
+                "NetMHCIIpan43_BA": 0.3070249244959601
+              },
+              "HLA-DRB1*11:01": {
+                "n": 85,
+                "assay": 0.7130007378387782,
+                "canonical": 0.7130007378387782,
+                "NetMHCIIpan43_BA": 0.8206163002352157
+              },
+              "HLA-DRB1*13:02": {
+                "n": 88,
+                "assay": 0.4960043326125654,
+                "canonical": 0.4960043326125654,
+                "NetMHCIIpan43_BA": 0.8441183336039272
+              },
+              "HLA-DRB1*15:01": {
+                "n": 106,
+                "assay": 0.6807494943886557,
+                "canonical": 0.6807494943886557,
+                "NetMHCIIpan43_BA": 0.848599736629983
+              },
+              "HLA-DRB3*01:01": {
+                "n": 36,
+                "assay": 0.46203346203346213,
+                "canonical": 0.46203346203346213,
+                "NetMHCIIpan43_BA": 0.5907335907335908
+              },
+              "HLA-DRB4*01:01": {
+                "n": 87,
+                "assay": 0.18398582026389565,
+                "canonical": 0.18398582026389565,
+                "NetMHCIIpan43_BA": 0.5905325605800458
+              },
+              "HLA-DRB5*01:01": {
+                "n": 91,
+                "assay": 0.606466974434644,
+                "canonical": 0.606466974434644,
+                "NetMHCIIpan43_BA": 0.8248916001045388
+              }
+            },
+            "paired": {
+              "n_clusters": 159,
+              "comparisons": {
+                "canonical": {
+                  "delta": 0.0,
+                  "ci95": [
+                    0.0,
+                    0.0
+                  ]
+                },
+                "NetMHCIIpan43_BA": {
+                  "delta": -0.22767254586459007,
+                  "ci95": [
+                    -0.2673983291902676,
+                    -0.18953697671622882
+                  ]
+                },
+                "assay_2000": {
+                  "delta": 0.033980146578837855,
+                  "ci95": [
+                    0.009982815127739908,
+                    0.05844841184568
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "run_id": "register_G1_2adcba4d8464__M_5.3M__s42__3fb6b542"
+    },
+    "G3": {
+      "windows": {
+        "500": {
+          "n_logged": 21,
+          "grad_binding": 1.0502,
+          "grad_encoder": 0.6346,
+          "grad_lab_digestion": 0.1668,
+          "grad_ms_obs": 2.7854,
+          "grad_presentation": 0.0737,
+          "grad_processing": 0.2462,
+          "grad_readout": 1.1903,
+          "grad_recognition": 0.3269,
+          "loss_aff_offset_l2": 0.148,
+          "loss_affinity": 1.7812,
+          "loss_allele_swap": 1.49785,
+          "loss_allele_swap_I": 1.5241500000000001,
+          "loss_allele_swap_II": 1.4878,
+          "loss_apc_contrast": 1.5135999999999998,
+          "loss_core_align": 0.0436,
+          "loss_coreceptor_swap": 0.3419,
+          "loss_docking": 0.3095,
+          "loss_elution": 0.5227,
+          "loss_enzyme_contrast": 1.15285,
+          "loss_fast_peptide_ms": 1.7445,
+          "loss_ms_detect": 1.7371,
+          "loss_nested_consistency": 0.57945,
+          "loss_nested_kd": 0.1027,
+          "loss_nested_reg_kl": 0.49475,
+          "loss_nk_receptor": 1.3447,
+          "loss_pres_residual_l2": 0.1929,
+          "loss_processing": 0.9188,
+          "loss_quant_abundance": 1.329,
+          "loss_quant_allele_diff": 1.11225,
+          "loss_quant_allele_diff_I": 1.2121,
+          "loss_quant_allele_diff_II": 1.0137,
+          "loss_stability": 0.8835,
+          "loss_tcell": 0.5385,
+          "loss_tcell_mod_l2": 0.0001,
+          "loss_tcr_infonce": 3.3202499999999997,
+          "loss_total": 2.5701,
+          "loss_yeast_continuous": 2.4843
+        }
+      },
+      "checkpoints": {
+        "500": {
+          "sha256": "f2526930d5b9c4d75a34dcc8e7d3a65a6cce45255fcfdeedf82e3e6fa3d93443",
+          "context": {
+            "ctx_encoder.prot_proj.weight": {
+              "norm": 6.543045997619629,
+              "max_change_from_500": 0.0
+            },
+            "ctx_encoder.state_mod.weight": {
+              "norm": 6.423001289367676,
+              "max_change_from_500": 0.0
+            },
+            "ctx_encoder.state_gate.weight": {
+              "norm": 6.434128761291504,
+              "max_change_from_500": 0.0
+            },
+            "ctx_encoder.cell_emb.weight": {
+              "norm": 1.7229994535446167,
+              "max_change_from_500": 0.0
+            },
+            "ctx_encoder.loc_emb.weight": {
+              "norm": 1.2340786457061768,
+              "max_change_from_500": 0.0
+            },
+            "ctx_encoder.expr_proj.weight": {
+              "norm": 0.0,
+              "max_change_from_500": 0.0
+            },
+            "ctx_encoder.ctx_refine.0.weight": {
+              "norm": 6.635257244110107,
+              "max_change_from_500": 0.0
+            },
+            "ctx_encoder.ctx_refine.2.weight": {
+              "norm": 6.60734748840332,
+              "max_change_from_500": 0.0
+            }
+          },
+          "I": {
+            "n": 169,
+            "rank": {
+              "assay": 0.4022274351581853,
+              "canonical": 0.4022274351581853,
+              "MHCflurry25_BA_neglog10": 0.7794245069323099,
+              "NetMHCpan42_BA": 0.7584454946418004
+            },
+            "readout_agreement": 1.0,
+            "detector": {
+              "fluorescence": {
+                "n": 28,
+                "assay": 0.5714285714285714,
+                "canonical": 0.5714285714285714,
+                "MHCflurry25_BA_neglog10": 0.7416529830322934,
+                "NetMHCpan42_BA": 0.6349206349206349
+              },
+              "radioactivity": {
+                "n": 141,
+                "assay": 0.42256557161141906,
+                "canonical": 0.42256557161141906,
+                "MHCflurry25_BA_neglog10": 0.7170987433118816,
+                "NetMHCpan42_BA": 0.73183878052493
+              }
+            },
+            "allele": {
+              "HLA-A*02:01": {
+                "n": 40,
+                "assay": 0.6881801125703566,
+                "canonical": 0.6881801125703566,
+                "MHCflurry25_BA_neglog10": 0.8838649155722328,
+                "NetMHCpan42_BA": 0.8365853658536587
+              },
+              "HLA-A*02:02": {
+                "n": 12,
+                "assay": -0.10489510489510491,
+                "canonical": -0.10489510489510491,
+                "MHCflurry25_BA_neglog10": 0.6013986013986015,
+                "NetMHCpan42_BA": 0.6923076923076924
+              },
+              "HLA-A*02:03": {
+                "n": 12,
+                "assay": 0.32867132867132864,
+                "canonical": 0.32867132867132864,
+                "MHCflurry25_BA_neglog10": 0.8671328671328673,
+                "NetMHCpan42_BA": 0.8181818181818183
+              },
+              "HLA-A*02:06": {
+                "n": 10,
+                "assay": -0.006060606060606061,
+                "canonical": -0.006060606060606061,
+                "MHCflurry25_BA_neglog10": -0.1515151515151515,
+                "NetMHCpan42_BA": 0.13939393939393938
+              },
+              "HLA-A*03:01": {
+                "n": 12,
+                "assay": 0.18881118881118883,
+                "canonical": 0.18881118881118883,
+                "MHCflurry25_BA_neglog10": 0.5104895104895105,
+                "NetMHCpan42_BA": 0.5944055944055945
+              },
+              "HLA-A*11:01": {
+                "n": 12,
+                "assay": -0.1258741258741259,
+                "canonical": -0.1258741258741259,
+                "MHCflurry25_BA_neglog10": -0.04895104895104895,
+                "NetMHCpan42_BA": -0.09090909090909093
+              }
+            }
+          },
+          "II": {
+            "n": 1170,
+            "rank": {
+              "assay": 0.40371282816433196,
+              "canonical": 0.40371282816433196,
+              "NetMHCIIpan43_BA": 0.7778625782202189
+            },
+            "readout_agreement": 1.0,
+            "detector": {
+              "fluorescence": {
+                "n": 41,
+                "assay": 0.6525657922252621,
+                "canonical": 0.6525657922252621,
+                "NetMHCIIpan43_BA": 0.8417179356544843
+              },
+              "radioactivity": {
+                "n": 1129,
+                "assay": 0.39128010621435194,
+                "canonical": 0.39128010621435194,
+                "NetMHCIIpan43_BA": 0.7723151649060402
+              }
+            },
+            "allele": {
+              "HLA-DRB1*01:01": {
+                "n": 101,
+                "assay": 0.537798901448805,
+                "canonical": 0.537798901448805,
+                "NetMHCIIpan43_BA": 0.8520893587602286
+              },
+              "HLA-DRB1*03:01": {
+                "n": 43,
+                "assay": 0.3710359408033827,
+                "canonical": 0.3710359408033827,
+                "NetMHCIIpan43_BA": 0.6991845363938387
+              },
+              "HLA-DRB1*04:01": {
+                "n": 120,
+                "assay": 0.3656813071273772,
+                "canonical": 0.3656813071273772,
+                "NetMHCIIpan43_BA": 0.7693098386477674
+              },
+              "HLA-DRB1*04:04": {
+                "n": 95,
+                "assay": 0.35485869063985936,
+                "canonical": 0.35485869063985936,
+                "NetMHCIIpan43_BA": 0.7435889360335544
+              },
+              "HLA-DRB1*04:05": {
+                "n": 94,
+                "assay": 0.10122242853175391,
+                "canonical": 0.10122242853175391,
+                "NetMHCIIpan43_BA": 0.7754004320605798
+              },
+              "HLA-DRB1*07:01": {
+                "n": 66,
+                "assay": 0.1784610888832393,
+                "canonical": 0.1784610888832393,
+                "NetMHCIIpan43_BA": 0.7308992987564461
+              },
+              "HLA-DRB1*08:02": {
+                "n": 77,
+                "assay": 0.4848795557812699,
+                "canonical": 0.4848795557812699,
+                "NetMHCIIpan43_BA": 0.780479148332737
+              },
+              "HLA-DRB1*09:01": {
+                "n": 65,
+                "assay": 0.1262716217337645,
+                "canonical": 0.1262716217337645,
+                "NetMHCIIpan43_BA": 0.3070249244959601
+              },
+              "HLA-DRB1*11:01": {
+                "n": 85,
+                "assay": 0.5607383485478229,
+                "canonical": 0.5607383485478229,
+                "NetMHCIIpan43_BA": 0.8206163002352157
+              },
+              "HLA-DRB1*13:02": {
+                "n": 88,
+                "assay": 0.06419925944114953,
+                "canonical": 0.06419925944114953,
+                "NetMHCIIpan43_BA": 0.8441183336039272
+              },
+              "HLA-DRB1*15:01": {
+                "n": 106,
+                "assay": 0.6015427209149679,
+                "canonical": 0.6015427209149679,
+                "NetMHCIIpan43_BA": 0.848599736629983
+              },
+              "HLA-DRB3*01:01": {
+                "n": 36,
+                "assay": 0.29369369369369375,
+                "canonical": 0.29369369369369375,
+                "NetMHCIIpan43_BA": 0.5907335907335908
+              },
+              "HLA-DRB4*01:01": {
+                "n": 87,
+                "assay": 0.0747398253990609,
+                "canonical": 0.0747398253990609,
+                "NetMHCIIpan43_BA": 0.5905325605800458
+              },
+              "HLA-DRB5*01:01": {
+                "n": 91,
+                "assay": 0.6004069233888607,
+                "canonical": 0.6004069233888607,
+                "NetMHCIIpan43_BA": 0.8248916001045388
+              }
+            }
+          }
+        }
+      },
+      "run_id": "register_G3_2adcba4d8464__M_5.3M__s42__261026a9"
+    }
+  }
+}
