@@ -1,3 +1,15 @@
+# 2026-12-27 Wave I Standalone `v15` (`SCHEMA_VERSION = 6`) Tier-1 Screen (`I0`–`I12`) & Post-`v15` All-Atom PTM Plan (`#281`)
+
+Specs: [2026-12-27_wave-i-v15-tier1-screen.md](../experiments/agents/claude/plans/2026-12-27_wave-i-v15-tier1-screen.md) · [2026-12-27_all-atom-ptm-and-shared-capacity-plan.md](../experiments/agents/claude/plans/2026-12-27_all-atom-ptm-and-shared-capacity-plan.md) · Handoff: [handoff_wave_i_v15_2026-12-27.md](handoff_wave_i_v15_2026-12-27.md)
+
+- [x] **Re-Sync Rebuilt `SCHEMA_VERSION = 6` `v15` to Modal Volume:** Deleted stale `contrasts.parquet`, batch-uploaded all 12 rebuilt files (`698.6 MB`) into `presto-checkpoints/2026-12-27_hitlist-v15-open-release/`, and verified `13/13` exact remote byte parity (`710.1 MiB`, `protected_embargo_peptides.json.gz` intact).
+- [x] **File Post-`v15` All-Atom PTM & Shared-Capacity Plan (`pirl-unc/presto#281`):** Documented `AllAtomResidueEncoder` (`G_mono` vs. `G_local_atom`), pre-elution vs. post-elution causal boundary, exact monoisotopic PTM `m/z`, Axis-A sharing (`P0`–`P3`), and matched ±PTM `ΔiRT`/`ΔCCS` evaluation plan.
+- [x] **Fix Standalone `v15` Supplement Fallback & Add `--wide-flank-conv` (`e50d61a6`):** Removed silent `v14b` fallback on `eff_supp_dir`, added residual multi-scale dilated `_WideFlankConv` (`±13 aa` reaching full `flank_window = 12`), added unit test + preflight check validating all 13 `Wave I` arm CLI flags against `runner.main()` (`ruff` / `ty --error-on-warning` / `pytest` 100% green).
+- [x] **Launch Wave I (`I0`–`I12`, 13 Single-Factor Arms × `1,000` Steps × `bs=1024`, Modal `H100!`):** Submitting all 13 detached runs & recording App IDs in `reproduce/launch.json` + handoff doc.
+- [ ] **Close Out Wave I (~2h) & Run `tsamerge` Calibration + Zero-Leakage NUT Carcinoma External Eval:** Pull `val_trajectory.jsonl` + `val_predictions.npz`, compute 4,000-resample paired bootstraps, Guo `T` / unlabeled `std(logit)` / `%Rank` / `HLA-A/B/C` calibration, update `experiment_log.md`, and promote winners to Tier-2 (`3k–5k` steps).
+
+---
+
 # 2026-12-27 Mechanistic Class-I ERAP1/ERAP2 Module (`#280`), Sequence-Resolved ERAP1 Haplotypes (`Hap1–Hap10`) & Full Processing Panel Readouts
 
 Spec: [2026-12-27_mechanistic-class1-erap-module-280.md](../experiments/agents/claude/plans/2026-12-27_mechanistic-class1-erap-module-280.md)
