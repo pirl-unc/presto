@@ -111,6 +111,12 @@ MS_ASSAY_VOCAB: dict[str, tuple[str, ...]] = {
 
 MS_ASSAY_AXES: tuple[str, ...] = tuple(MS_ASSAY_VOCAB.keys())
 
+# Input vocabulary can grow without resizing legacy V6 parameter dictionaries.
+MS_PROTOCOL_VALUES = {
+    **MS_ASSAY_VOCAB,
+    "alkylation_state": (*MS_ASSAY_VOCAB["alkylation_state"], "mixed"),
+}
+
 #: Legacy value aliases accepted on canonical axes for backward compatibility with older shards.
 _LEGACY_VALUE_ALIASES: dict[str, dict[str, str]] = {
     "fragmentation_mode": {"uvpd": "unknown"},
@@ -228,7 +234,7 @@ def canonicalize_ms_assay_context(
         if not v or v == "unknown":
             continue
         v = _LEGACY_VALUE_ALIASES.get(axis, {}).get(v, v)
-        if v != "unknown" and v in MS_ASSAY_VOCAB[axis]:
+        if v != "unknown" and v in MS_PROTOCOL_VALUES[axis]:
             out[axis] = v
 
     # 2. Fold legacy acquisition_mode -> acquisition_scheme + analyzer_family + ion_mobility
@@ -368,7 +374,7 @@ def validate_ms_assay_context(ms_assay: Mapping[str, str]) -> None:
     """Validate optional MS protocol metadata against ``MS_ASSAY_VOCAB`` (and legacy aliases)."""
     for axis, value in ms_assay.items():
         if axis in MS_ASSAY_VOCAB:
-            valid_vals = MS_ASSAY_VOCAB[axis]
+            valid_vals = MS_PROTOCOL_VALUES[axis]
             legacy_vals = _LEGACY_VALUE_ALIASES.get(axis, {})
             if not isinstance(value, str) or (value not in valid_vals and value not in legacy_vals):
                 raise ValueError(

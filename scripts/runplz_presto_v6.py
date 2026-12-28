@@ -2753,6 +2753,9 @@ def run_presto_v6(
     bidirectional_rounds: int = 2,
     sinkhorn_iters: int = 5,
     openness_gated_pres_ctx: bool = False,
+    register_presentation: bool = False,
+    calibrated_ms_units: str = "",
+    learn_mixed_alkylation: bool = False,
     optimizer_type: str = "adamw",
     adam_beta2: float = 0.999,
     bilinear_lr_mult: float = -1.0,
@@ -3115,6 +3118,19 @@ def run_presto_v6(
         extra_id_cfg["mp_recipe"] = True
     if bool(openness_gated_pres_ctx):
         extra_id_cfg["open_pres_ctx"] = True
+    if register_presentation:
+        if not is_v8 or not v8_q0_arch.startswith("sliding_"):
+            raise ValueError("register_presentation requires a V8 sliding binding encoder")
+        extra_id_cfg["register_presentation"] = True
+    amount_units = tuple(sorted({u.strip() for u in calibrated_ms_units.split(",") if u.strip()}))
+    if amount_units:
+        if not is_v8:
+            raise ValueError("calibrated_ms_units requires a V8 model")
+        extra_id_cfg["calibrated_ms_units"] = amount_units
+    if learn_mixed_alkylation:
+        if not is_v8:
+            raise ValueError("learn_mixed_alkylation requires a V8 model")
+        extra_id_cfg["learn_mixed_alkylation"] = True
     if v8_q0_arch in ("pairformer_monotone_dp", "pairformer_sinkhorn"):
         extra_id_cfg["pf_dp"] = int(pairformer_d_pair)
         extra_id_cfg["pf_nl"] = int(pairformer_n_layers)
@@ -5006,6 +5022,9 @@ def run_presto_v6(
             bidirectional_rounds=int(bidirectional_rounds),
             sinkhorn_iters=int(sinkhorn_iters),
             openness_gated_pres_ctx=bool(openness_gated_pres_ctx),
+            register_presentation=bool(register_presentation),
+            calibrated_ms_units=amount_units,
+            learn_mixed_alkylation=learn_mixed_alkylation,
             enable_identity_heads=not bool(use_streamlined_groove_surface),
             enable_teacher_heads=bool(enable_teacher_heads or float(teacher_distill_weight) > 0.0),
             teacher_names=eff_teacher_names
@@ -6604,6 +6623,9 @@ def main(
     bidirectional_rounds: int = 2,
     sinkhorn_iters: int = 5,
     openness_gated_pres_ctx: bool = False,
+    register_presentation: bool = False,
+    calibrated_ms_units: str = "",
+    learn_mixed_alkylation: bool = False,
     optimizer_type: str = "adamw",
     adam_beta2: float = 0.999,
     bilinear_lr_mult: float = -1.0,
@@ -6787,6 +6809,9 @@ def main(
         bidirectional_rounds=bidirectional_rounds,
         sinkhorn_iters=sinkhorn_iters,
         openness_gated_pres_ctx=openness_gated_pres_ctx,
+        register_presentation=register_presentation,
+        calibrated_ms_units=calibrated_ms_units,
+        learn_mixed_alkylation=learn_mixed_alkylation,
         optimizer_type=optimizer_type,
         adam_beta2=adam_beta2,
         bilinear_lr_mult=bilinear_lr_mult if bilinear_lr_mult > 0.0 else None,

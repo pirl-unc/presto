@@ -20,8 +20,9 @@ tables:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 import hashlib
+import json
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -38,6 +39,8 @@ from ..data.modular import (
     QuantitativeDomain,
     TCellTrack,
 )
+from ..models.ms_assay import MS_ASSAY_AXES
+from .percentiles import PercentileReference
 from ..models.presto_v8 import (
     PrestoV8,
     PrestoV8Config,
@@ -62,7 +65,10 @@ V9_OUTPUT_UNITS: dict[str, str] = {
     "processing_transport": "logit",
     "surface_presentation": "logit",
     "apc_ms_observation": "logit",
-    "elution_intensity": "log10_intensity",
+    "elution_intensity": "relative_score",
+    "elution_amount": "log10_copies_per_cell",
+    "presentation_percentile": "percent",
+    "ms_observation_percentile": "percent",
     "retention_time": "irt",
     "ion_mobility": "inv_k0",
     "detectability": "logit",
@@ -76,8 +82,43 @@ V9_ENDPOINT_ALIASES: dict[str, str] = {
     "cleavage": "processing_cleavage",
     "transport": "processing_transport",
     "ms_elution": "apc_ms_observation",
+    "presentation_logit": "surface_presentation",
+    "ms_observation_logit": "apc_ms_observation",
+    "binding_register_distribution": "binding_register",
     "tcr_response": "individual_response",
 }
+
+
+_RANK_SOURCES = {
+    "presentation_percentile": "surface_presentation",
+    "ms_observation_percentile": "apc_ms_observation",
+}
+
+DEFAULT_PANEL = (
+    "kd",
+    "ic50",
+    "ec50",
+    "qualitative_binding",
+    "kon",
+    "koff",
+    "half_life",
+    "tm",
+    "td50",
+    "binding_register_distribution",
+    "presentation_logit",
+    "presentation_percentile",
+    "ms_observation_logit",
+    "ms_observation_percentile",
+    "elution_intensity",
+    "elution_amount",
+    "multimer",
+    "tcell_response",
+    "processing_cleavage",
+    "processing_transport",
+    "detectability",
+    "retention_time",
+    "ion_mobility",
+)
 
 
 def resolve_v9_endpoint(endpoint: str) -> str:
@@ -105,6 +146,7 @@ _REQUIRES_MHC: frozenset[str] = frozenset(
         "surface_presentation",
         "apc_ms_observation",
         "elution_intensity",
+        "elution_amount",
         "multimer",
         "tcell_response",
         "tcr_binding",
@@ -124,6 +166,13 @@ class CellState:
     interventions: Mapping[str, str] = field(default_factory=dict)
     cytokines: Mapping[str, float | str] = field(default_factory=dict)
     enzyme: str | None = None
+    source_expression_tpm: float | None = None
+    source_localization: str | None = None
+
+    def __post_init__(self) -> None:
+        abundance = self.source_expression_tpm
+        if abundance is not None and (not np.isfinite(abundance) or abundance < 0):
+            raise ValueError("source_expression_tpm must be finite and nonnegative")
 
 
 @dataclass(frozen=True)
@@ -193,6 +242,16 @@ class Measurement:
     tcell_family: str = "soluble_factor_release"
     tcell_response: str = "ifng"
     tcell_method: str = "elispot"
+    alkylation_state: str | None = None
+    labeling_chemistry: str | None = None
+    prep_protocol: str | None = None
+    rescoring_method: str | None = None
+    id_evidence: str | None = None
+    amount_unit: str = "copies_per_cell"
+
+    def __post_init__(self) -> None:
+        if self.amount_unit not in ("copies_per_cell", "fmol"):
+            raise ValueError("amount_unit must be copies_per_cell or fmol")
 
 
 @dataclass(frozen=True)
@@ -201,6 +260,7 @@ class Question:
 
     endpoint: str
     measurement: Measurement = field(default_factory=Measurement)
+    name: str | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -245,13 +305,7 @@ class Answer:
 def _build_context(sample: Sample, meas: Measurement) -> Context:
     cs = sample.cell_state
     ms_assay: dict[str, str] = {}
-    for k in (
-        "acquisition_scheme",
-        "analyzer_family",
-        "ion_mobility",
-        "fragmentation_mode",
-        "search_mode",
-    ):
+    for k in MS_ASSAY_AXES:
         val = getattr(meas, k)
         if val:
             ms_assay[k] = str(val)
@@ -274,6 +328,9 @@ def _build_context(sample: Sample, meas: Measurement) -> Context:
         n_terminus=sample.n_terminus,
         c_terminus=sample.c_terminus,
         enzyme=cs.enzyme,
+        source_expression=cs.source_expression_tpm,
+        source_expression_unit="tpm" if cs.source_expression_tpm is not None else None,
+        source_localization=cs.source_localization,
         delivery=cs.delivery,
         coreceptor=sample.coreceptor,
         cell_type=cs.cell_type,
@@ -364,7 +421,7 @@ def _sample_question_to_observation(sample: Sample, q: Question) -> tuple[Observ
                 observation_id=sample.observation_id,
                 source="v9_query",
                 split="predict",
-                endpoint="digest_observation",
+                endpoint="tap_transport",
                 peptide=sample.peptide,
                 mhc=(),
                 context=ctx,
@@ -400,20 +457,23 @@ def _sample_question_to_observation(sample: Sample, q: Question) -> tuple[Observ
             ),
             "primary_mu",
         )
-    if ep == "elution_intensity":
+    if ep in ("elution_intensity", "elution_amount"):
+        absolute = ep == "elution_amount"
         qd = QuantitativeDomain(
-            quantity="dia_peak_area",
-            unit="log10_intensity",
+            quantity=meas.amount_unit if absolute else "intensity",
+            unit=f"log10_{meas.amount_unit}" if absolute else "log10_intensity",
             transform="identity",
-            normalization="within_run_zscore",
-            reference="run_median",
+            normalization="none" if absolute else "within_run",
+            reference="calibrated_amount" if absolute else "run_median",
         )
         return (
             Observation(
                 observation_id=sample.observation_id,
                 source="v9_query",
                 split="predict",
-                endpoint="elution_quantity:dia_peak_area",
+                # A "dia_" prefix would override the actual protocol even on DDA.
+                endpoint="elution_quantity:intensity",
+                unit=qd.unit,
                 peptide=sample.peptide,
                 mhc=sample.mhc,
                 quantity_contract=qd,
@@ -562,6 +622,7 @@ class PrestoV9Unified:
     ) -> None:
         self.model = model.eval()
         self.checkpoint_id = str(checkpoint_id)
+        self._rank_curves: dict[str, PercentileReference] = {}
         # Optional few-shot affine calibration (slope, intercept, unit) per run_id
         self._rt_calibrations: dict[str, tuple[float, float, str]] = {}
         self._im_calibrations: dict[str, tuple[float, float]] = {}
@@ -584,12 +645,14 @@ class PrestoV9Unified:
         model = PrestoV8(cfg).to(device)
         model.load_state_dict(ckpt["model_state_dict"], strict=True)
         ema_sd = ckpt.get("ema_state_dict") if use_ema else None
+        shadow = None
         if isinstance(ema_sd, Mapping):
             shadow = ema_sd.get("shadow") if isinstance(ema_sd.get("shadow"), Mapping) else ema_sd
             if shadow:
                 model.load_state_dict(shadow, strict=False)
         run_tag = str(ckpt.get("run_id") or p.stem)
-        return cls(model, checkpoint_id=f"{run_tag}@{digest}")
+        weights = "ema" if isinstance(ema_sd, Mapping) and shadow else "raw"
+        return cls(model, checkpoint_id=f"{run_tag}@{digest}/{weights}")
 
     def calibrate_run_rt(
         self,
@@ -637,9 +700,104 @@ class PrestoV9Unified:
         self._im_calibrations[str(run_id)] = (float(slope), float(intercept))
         return float(slope), float(intercept)
 
-    @torch.no_grad()
+    def _rank_key(self, sample: Sample, question: Question) -> str:
+        """Bind the reference to the ordered allele bag and scoring context."""
+        if question.endpoint not in _RANK_SOURCES or not sample.mhc:
+            raise ValueError("A percentile endpoint and MHC context are required")
+        scope: dict[str, Any] = {
+            "checkpoint": self.checkpoint_id,
+            "endpoint": question.endpoint,
+            "mhc": [
+                (m.groove1, m.groove2, m.grooves_on_same_chain, m.stalk1, m.stalk2)
+                for m in sample.mhc
+            ],
+            "cell": asdict(sample.cell_state),
+            "source_context": (
+                bool(sample.source_n),
+                bool(sample.source_c),
+                sample.n_terminus,
+                sample.c_terminus,
+            ),
+        }
+        if question.endpoint == "ms_observation_percentile":
+            scope["ms"] = _build_context(sample, question.measurement).ms_assay
+            scope["charge"] = question.measurement.precursor_charge
+        return hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest()
+
+    def fit_percentile_reference(
+        self, sample: Sample, question: Question, logits: Sequence[float], *, background: str
+    ) -> None:
+        """Fit one output on reference logits scored with this checkpoint and context."""
+        key = self._rank_key(sample, question)
+        self._rank_curves[key] = PercentileReference.fit(logits, background=background)
+
+    def export_percentile_references(self) -> dict[str, dict[str, Any]]:
+        """Return JSON-compatible curves scoped to a specific set of weights."""
+        if self.checkpoint_id == "in_memory":
+            raise ValueError("Assign a unique checkpoint_id before exporting references")
+        return {key: asdict(curve) for key, curve in self._rank_curves.items()}
+
+    def load_percentile_references(self, references: Mapping[str, Mapping[str, Any]]) -> None:
+        self._rank_curves.update(
+            {key: PercentileReference(**ref) for key, ref in references.items()}
+        )
+
     def batch(self, requests: Sequence[tuple[Sample, Question]]) -> list[Answer]:
-        """Score an ordered batch of ``(Sample, Question)`` pairs in one vectorized pass."""
+        """Answer in order, sharing the same forward pass and logits with percentile requests."""
+        direct: list[tuple[Sample, Question]] = []
+        positions: list[int] = []
+        indices: dict[tuple[int, str, Measurement], int] = {}
+        for sample, question in requests:
+            source = _RANK_SOURCES.get(question.endpoint, resolve_v9_endpoint(question.endpoint))
+            key = (id(sample), source, question.measurement)
+            if key not in indices:
+                indices[key] = len(direct)
+                direct.append((sample, Question(source, question.measurement)))
+            positions.append(indices[key])
+        scores = self._score(direct)
+        results = []
+        for (sample, question), index in zip(requests, positions, strict=True):
+            answer = replace(scores[index], endpoint=question.endpoint)
+            if (
+                question.endpoint == "binding_register_distribution"
+                and answer.status == "ok"
+                and "by_allele" not in answer.metadata
+            ):
+                # A best-window heuristic from an older model is not a distribution.
+                answer = replace(
+                    answer,
+                    value=None,
+                    status="unavailable",
+                    issues=("no_register_distribution",),
+                    metadata={},
+                )
+            if question.endpoint in _RANK_SOURCES:
+                score = answer.value
+                answer = replace(answer, value=None, unit="percent", uncertainty_log_var=None)
+                if score is not None:
+                    curve = self._rank_curves.get(self._rank_key(sample, question))
+                    if curve is None:
+                        answer = replace(
+                            answer, status="unavailable", issues=("no_matching_reference",)
+                        )
+                    else:
+                        percent, log_percent, outside = curve.evaluate(score)
+                        answer = replace(
+                            answer,
+                            value=percent,
+                            status="calibrated",
+                            metadata={
+                                "background": curve.background,
+                                "reference_size": curve.size,
+                                "log_percentile": log_percent,
+                                "extrapolated": outside,
+                            },
+                        )
+            results.append(answer)
+        return results
+
+    @torch.no_grad()
+    def _score(self, requests: Sequence[tuple[Sample, Question]]) -> list[Answer]:
         out: list[Answer | None] = [None] * len(requests)
         active_pos: list[int] = []
         active_obs: list[Observation] = []
@@ -651,14 +809,33 @@ class PrestoV9Unified:
             if ep not in V9_OUTPUT_UNITS:
                 raise ValueError(f"Unknown V9 endpoint: {req_ep!r}")
             unit = V9_OUTPUT_UNITS[ep]
-            if ep in _UNAVAILABLE_ENDPOINTS:
+            issue = _UNAVAILABLE_ENDPOINTS.get(ep)
+            if ep == "elution_amount":
+                unit = f"log10_{q.measurement.amount_unit}"
+                if unit not in self.model.ms_amount_heads:
+                    issue = "no_calibrated_amount_head"
+            if (
+                ep
+                in (
+                    "apc_ms_observation",
+                    "elution_intensity",
+                    "elution_amount",
+                    "retention_time",
+                    "ion_mobility",
+                    "detectability",
+                )
+                and q.measurement.alkylation_state == "mixed"
+                and not self.model.config.learn_mixed_alkylation
+            ):
+                issue = "mixed_alkylation_not_supported"
+            if issue:
                 out[idx] = Answer(
                     observation_id=sample.observation_id,
                     endpoint=req_ep,
                     value=None,
                     unit=unit,
                     status="unavailable",
-                    issues=(_UNAVAILABLE_ENDPOINTS[ep],),
+                    issues=(issue,),
                     checkpoint=self.checkpoint_id,
                 )
                 continue
@@ -694,12 +871,21 @@ class PrestoV9Unified:
             }
             need_reg = any(k == "binding_register" for k in active_key)
             reg_cpu = _extract_reg_info_cpu(fb.get("q0")) if need_reg else None
+            by_pair = reg_cpu.get("by_pair") if reg_cpu is not None else None
+            register_offsets = [0]
+            explained = None
+            if by_pair and "presentation_registers" in fb:
+                for pair in fb["cand_pair_ids"]:
+                    register_offsets.append(register_offsets[-1] + len(by_pair[pair]))
+                explained = fb["presentation_registers"]["presentation_weights"].cpu().tolist()
             for j, pos in enumerate(active_pos):
                 sample, q = requests[pos]
                 req_ep = q.endpoint
                 ep = resolve_v9_endpoint(req_ep)
                 meas = q.measurement
-                unit = V9_OUTPUT_UNITS[ep]
+                unit = (
+                    f"log10_{meas.amount_unit}" if ep == "elution_amount" else V9_OUTPUT_UNITS[ep]
+                )
                 status = "ok"
                 used = ["peptide"]
                 if sample.mhc and ep in _REQUIRES_MHC:
@@ -716,6 +902,28 @@ class PrestoV9Unified:
                         if bc >= 0
                         else None
                     )
+                    if reg_d is not None and by_pair:
+                        first, last = fb["row_cand_spans"][j]
+                        alleles = []
+                        for candidate in range(first, last):
+                            pair = fb["cand_pair_ids"][candidate]
+                            placements = []
+                            for index, (start, length, weight, _) in enumerate(by_pair[pair]):
+                                end = start + length
+                                placement = {
+                                    "start": start,
+                                    "end": end,
+                                    "core": sample.peptide[start:end],
+                                    "n_pfr": sample.peptide[:start],
+                                    "c_pfr": sample.peptide[end:],
+                                    "binding_weight": weight,
+                                }
+                                if explained is not None:
+                                    offset = register_offsets[candidate]
+                                    placement["presentation_weight"] = explained[offset + index]
+                                placements.append(placement)
+                            alleles.append(placements)
+                        reg_d["by_allele"] = alleles
                     if reg_d is None:
                         out[pos] = Answer(
                             observation_id=sample.observation_id,
@@ -780,9 +988,27 @@ class PrestoV9Unified:
         """Return the predicted binding core, offset, flanks, and candidate distribution."""
         return self.answer(sample, Question("binding_register"))
 
-    def panel(self, sample: Sample, questions: Sequence[Question]) -> dict[str, Answer]:
-        ans = self.batch([(sample, q) for q in questions])
-        return {q.endpoint: a for q, a in zip(questions, ans, strict=True)}
+    def panel(
+        self,
+        sample: Sample,
+        questions: Sequence[Question] | None = None,
+        *,
+        measurement: Measurement | None = None,
+    ) -> dict[str, Answer]:
+        """Return the standard panel, or a user-selected set with unique result names."""
+        if questions is None:
+            conditions = measurement or Measurement()
+            endpoints = DEFAULT_PANEL
+            if sample.tcr_a and sample.tcr_b:
+                endpoints += ("tcr_binding", "individual_response")
+            questions = [Question(endpoint, conditions) for endpoint in endpoints]
+        elif measurement is not None:
+            raise ValueError("Pass conditions on individual questions for a custom panel")
+        names = [q.name or q.endpoint for q in questions]
+        if len(set(names)) != len(names):
+            raise ValueError("Use unique Question names for repeated endpoints")
+        answers = self.batch([(sample, q) for q in questions])
+        return dict(zip(names, answers, strict=True))
 
     def measure(
         self,
@@ -802,6 +1028,7 @@ class PrestoV9Unified:
 
 __all__ = [
     "Answer",
+    "DEFAULT_PANEL",
     "CellState",
     "Measurement",
     "PrestoV9Unified",

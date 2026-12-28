@@ -32,7 +32,7 @@ from typing import Any, TypeVar, overload
 
 import numpy as np
 
-from ..models.ms_assay import MS_ASSAY_VOCAB as _MS_ASSAY_VOCAB
+from ..models.ms_assay import MS_PROTOCOL_VALUES as _MS_ASSAY_VOCAB
 from .assay_measurement import AXES as _ASSAY_METHOD_AXES
 from .modular import (
     _AA_SET,
@@ -108,9 +108,6 @@ _HITLIST_MS_VALUE_MAP: dict[str, dict[str, str]] = {
         "etd": "ethcd_etd",
         "ethcd": "ethcd_etd",
         "uvpd": "unknown",
-        "mixed": "unknown",
-    },
-    "alkylation_state": {
         "mixed": "unknown",
     },
     "labeling_chemistry": {
@@ -740,7 +737,10 @@ class _ColumnarArrowRowStore:
                 orig_val_preserved = float(val_raw)
                 orig_unit_preserved = raw_unit
             if ep in ("elution_observation", "untyped_mhc_ms_observation", "bulk_observation"):
-                val_f = 1.0
+                # A presence-only stream records a detection by construction.
+                # An explicit binary call can also be a measured negative.
+                if unit_l != "binary" or not val_fin or val_f not in (0.0, 1.0):
+                    val_f = 1.0
             elif vstat_l in (
                 "negative",
                 "absent",
@@ -1043,6 +1043,22 @@ class _ColumnarArrowRowStore:
             prov["processing_mhc_class"] = (
                 raw_c if raw_c in ("I", "II") else ("II" if len(pep) >= 13 else "I")
             )
+        # These two physical units arrive as linear intensity columns. The
+        # ordinary intensity conversion above already took log10, including LLOQs.
+        amount_unit = unit_l
+        is_amount = ep.startswith("elution_quantity:") and amount_unit in (
+            "copies_per_cell",
+            "fmol",
+        )
+        if ep.startswith("elution_quantity:") and amount_unit:
+            prov["signal_unit"] = amount_unit
+        if is_amount:
+            raw_amount = row.get("lod_value") if qual_s == "<" else None
+            if raw_amount is None:
+                raw_amount = row.get("value")
+            if raw_amount is None or not math.isfinite(float(raw_amount)) or float(raw_amount) <= 0:
+                raise ValueError("Absolute MS measurements require a positive amount or bound")
+            norm_unit = f"log10_{amount_unit}"
         if ep.startswith(("elution_quantity:", "ms_quantity:", "pmhc_quantity:")) and not norm_unit:
             norm_unit = "arbitrary"
 
@@ -1108,7 +1124,11 @@ class _ColumnarArrowRowStore:
                 "quantity": ep,
                 "unit": norm_unit or "arbitrary",
                 "transform": "identity",
-                "normalization": f"within_run:{rg}" if rg else f"within_study:{source_ref}",
+                "normalization": (
+                    "none"
+                    if is_amount
+                    else (f"within_run:{rg}" if rg else f"within_study:{source_ref}")
+                ),
                 "reference": source_ref,
             }
         return obs_dict

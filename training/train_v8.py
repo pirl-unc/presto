@@ -259,12 +259,14 @@ def _yeast_xal_group_key(row: Observation) -> tuple[Any, ...]:
 
 
 def _quant_abund_group_key(row: Observation) -> tuple[Any, ...]:
-    """Group uncalibrated MS intensities strictly by ``run_group_id`` when present."""
-    prov = row.provenance or {}
-    rg = prov.get("run_group_id")
-    if rg:
-        return (row.source, str(rg))
-    return (row.source, _mhc_bag_identity(row))
+    """Only rank signals measured on a common scale in the same sample/run."""
+    provenance = row.provenance or {}
+    scale = provenance.get("signal_unit") or row.unit
+    run = provenance.get("run_group_id")
+    sample = provenance.get("sample_id")
+    if run or sample is not None:
+        return (row.source, scale, str(run or ""), str(sample) if sample is not None else "")
+    return (row.source, scale, _mhc_bag_identity(row))
 
 
 @dataclass(frozen=True)
@@ -283,6 +285,7 @@ class _V8BatchPlan:
     proc_yield_groups: int
     elut_w: float
     elut_infonce_bags: int
+    calibrated_ms_units: tuple[str, ...]
     qabund_cal_w: float
     qabund_rank_groups: int
     qabund_corr_groups: int
@@ -386,6 +389,7 @@ def _count_lod_groups(
 def _build_v8_plan(
     rows: Sequence[Observation],
     *,
+    calibrated_ms_units: tuple[str, ...] = (),
     famo_balancer: FAMOBalancer | None = None,
     split_affinity_by_class: bool = False,
 ) -> _V8BatchPlan:
@@ -524,6 +528,8 @@ def _build_v8_plan(
             qabund_cal_w += w
             qa_y.append(float(row.value))
             qa_g.append(_quant_abund_group_key(row))
+        elif ep.startswith("elution_quantity:") and row.unit in calibrated_ms_units:
+            qabund_cal_w += w
         elif ep.startswith("elution_quantity:"):
             qc = _qualifier_code(row.qualifier)
             qgk = _quant_abund_group_key(row)
@@ -626,6 +632,7 @@ def _build_v8_plan(
         proc_yield_groups=_count_corr_groups(py_y, py_g),
         elut_w=elut_w,
         elut_infonce_bags=_count_eligible_infonce_bags(rows),
+        calibrated_ms_units=calibrated_ms_units,
         qabund_cal_w=qabund_cal_w,
         qabund_rank_groups=qa_rg,
         qabund_corr_groups=qa_cg,
@@ -977,6 +984,11 @@ def _compute_v8_chunk(
             qa_rk_i.append(idx)
             qa_rk_y.append(float(row.value))
             qa_rk_g.append(qgk)
+        elif ep.startswith("elution_quantity:") and row.unit in plan.calibrated_ms_units:
+            qa_cal_i.append(idx)
+            qa_cal_y.append(float(row.value))
+            qa_cal_q.append(_qualifier_code(row.qualifier))
+            qa_cal_w.append(w)
         elif ep.startswith("elution_quantity:"):
             qc = _qualifier_code(row.qualifier)
             qgk = _quant_abund_group_key(row)
@@ -1813,7 +1825,7 @@ def v8_stage_grad_norms(model: PrestoV8) -> dict[str, float]:
             "pres_kd_",
             "pres_proc_",
         ),
-        "ms_obs": ("ms_backbone.", "ms_seq_encoder.", "ms_int_pres_slope_raw."),
+        "ms_obs": ("ms_backbone.", "ms_seq_encoder.", "ms_int_pres_slope_raw.", "ms_amount_heads."),
         "recognition": (
             "missing_rec",
             "rec_pair_proj.",
@@ -3072,6 +3084,7 @@ def train_step_v8(
 
     plan = _build_v8_plan(
         rows,
+        calibrated_ms_units=model.config.calibrated_ms_units,
         famo_balancer=famo_balancer,
         split_affinity_by_class=bool(split_affinity_by_class),
     )

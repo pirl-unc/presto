@@ -94,6 +94,7 @@ from .presto_v6 import (
     _segment_logsumexp_and_softmax,
     resolve_row_immune_species,
 )
+from .register_presentation import PresentationRegisters
 
 VALID_INTERACTION_MODES: tuple[str, ...] = (
     "concat_ffn",
@@ -2430,6 +2431,7 @@ class _SlidingRegisterBindingHead(nn.Module):
         )
         return {
             "z_bind": z_bind,
+            "register_states": z_cand,
             "pos_w": pos_w,
             "boltzmann_fe": boltzmann_fe,
             "reg_info": {
@@ -3216,7 +3218,20 @@ class PrestoV8Config:
         "other",
     )
 
+    register_presentation: bool = False
+    calibrated_ms_units: tuple[str, ...] = ()
+    learn_mixed_alkylation: bool = False
+
     def __post_init__(self) -> None:
+        if set(self.calibrated_ms_units) - {"log10_copies_per_cell", "log10_fmol"}:
+            raise ValueError("Unsupported calibrated MS amount unit")
+        if self.register_presentation and self.q0_arch not in (
+            "sliding_xattn",
+            "sliding_softpocket",
+            "sliding_softpocket_fixed",
+            "sliding_bidirectional",
+        ):
+            raise ValueError("register_presentation requires a sliding binding encoder")
         if self.interaction_mode not in VALID_INTERACTION_MODES:
             raise ValueError(
                 f"Unknown interaction_mode={self.interaction_mode!r}; "
@@ -4849,6 +4864,32 @@ class ProteinPoolCNN(nn.Module):
         return self.out_proj(torch.cat([mean_p, max_p], dim=-1))
 
 
+class CalibratedMSAmount(nn.Module):
+    """An assay-specific log10 amount after instrument response calibration.
+
+    Each unit has its own positive scale, intercept and measurement noise.
+    Protocol offsets vanish with unknown protocol. A calibrated amount does
+    not inherit the detection or uncalibrated peak-intensity bias.
+    """
+
+    def __init__(self, width: int) -> None:
+        super().__init__()
+        self.log_scale = nn.Parameter(torch.zeros(()))
+        self.intercept = nn.Parameter(torch.zeros(()))
+        self.protocol_offset = nn.Parameter(torch.zeros(width))
+        self.log_noise_variance = nn.Parameter(torch.zeros(()))
+
+    def forward(
+        self, presentation: torch.Tensor, log_variance: torch.Tensor, protocol: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        offset = (protocol * self.protocol_offset).sum(dim=-1)
+        amount = self.log_scale.exp() * presentation + self.intercept + offset
+        amount_log_variance = torch.logaddexp(
+            log_variance + 2 * self.log_scale, self.log_noise_variance
+        )
+        return amount.to(presentation.dtype), amount_log_variance.to(log_variance.dtype)
+
+
 class PrestoV8(nn.Module):
     """Unified, zero-sidecar, sequence-grounded causal latent DAG (Presto V8)."""
 
@@ -5403,6 +5444,9 @@ class PrestoV8(nn.Module):
             nn.Linear(d, d),
         )
         # Positive biological-abundance -> MS intensity slopes (softplus(0.5413) == 1.0 at step 0)
+        self.ms_amount_heads = nn.ModuleDict(
+            {unit: CalibratedMSAmount(d) for unit in self.config.calibrated_ms_units}
+        )
         self.ms_int_pres_slope_raw = nn.ParameterDict(
             {k: nn.Parameter(torch.tensor(0.5413)) for k in ("dda", "dia", "targeted", "unknown")}
         )
@@ -5494,6 +5538,10 @@ class PrestoV8(nn.Module):
 
         # Universal Output-Type Embedder + Heteroscedastic Readout (z + e_out + bounded e_mod)
         self.output_types = OutputTypeEmbedder(d)
+        if self.config.learn_mixed_alkylation:
+            self.output_types.ms_axis_emb["alkylation_state__mixed"] = nn.Parameter(
+                torch.zeros(self.output_types.ms_axis_rank)
+            )
         self.readout = HeteroscedasticAssayReadout(
             d, dropout=self.config.dropout, mode=self.config.readout_mode
         )
@@ -6410,6 +6458,8 @@ class PrestoV8(nn.Module):
                 "reg_info": sl_out["reg_info"],
                 "geom": sl_geom,
             }
+            if self.config.register_presentation:
+                out_sl["register_states"] = sl_out["register_states"]
             for opt_k in ("role_marginals", "contact_logits", "tcr_surface_w", "sinkhorn_plan"):
                 if opt_k in sl_out:
                     out_sl[opt_k] = sl_out[opt_k]
@@ -7003,6 +7053,7 @@ class PrestoV8(nn.Module):
         row_pres_mu = torch.zeros((n,), device=dev, dtype=dt)
         row_pres_phys_mu = torch.zeros((n,), device=dev, dtype=dt)
         row_pres_logvar = torch.zeros((n,), device=dev, dtype=dt)
+        register_details: dict[str, torch.Tensor] | None = None
         c_delta_wt_out: torch.Tensor | None = None
         row_obs_mu = ms_det_mu.to(dtype=dt).clone()
         row_obs_logvar = ms_det_logvar.to(dtype=dt).clone()
@@ -7093,7 +7144,6 @@ class PrestoV8(nn.Module):
                 z_mhc_u = z_mhc_u + hs2 * self.mhc_s2_proj(s2_u)
 
             # Stage 3: Surface Presentation = Causal Joint Log-Prob Anchor + Loading Residual
-            c_zbind = z_bind_u.index_select(0, cand_pair_t)
             c_zproc = z_proc_ctx.index_select(0, cand_row_t)
             c_zmhc = z_mhc_u.index_select(0, cand_m4_t)
             c_zctx = z_ctx.index_select(0, cand_row_t)
@@ -7133,14 +7183,39 @@ class PrestoV8(nn.Module):
                 c_zproc = (1.0 - g_endo) * c_zproc + g_endo * c_zproc_e
             # Gate endogenous processing features cleanly to 0 on exogenous peptide/pMHC delivery!
             c_zproc_eff = c_endog.unsqueeze(-1) * c_zproc
-            z_pres_base = self.pres_interact(c_zbind, c_zproc_eff, c_zmhc)
-            z_pres_closed = self.pres_ctx_mod(z_pres_base, c_zctx)
-            if self.pres_ctx_mod_open is not None and c_open_gate is not None:
-                z_pres_open = self.pres_ctx_mod_open(z_pres_base, c_zctx)
-                op_w = c_open_gate.unsqueeze(-1)
-                z_pres_c = (1.0 - op_w) * z_pres_closed + op_w * z_pres_open
+            # Loading sees one vector per candidate by default, or one per
+            # register. The physical anchor below always runs once per candidate.
+            registers = None
+            loading_gate = c_open_gate
+            if self.config.register_presentation:
+                register_info: Any = q0_out["reg_info"]
+                registers = PresentationRegisters.expand(
+                    states=q0_out.pop("register_states"),
+                    pair_ids=register_info["cand_pair_ids"],
+                    log_weights=register_info["cand_log_probs"],
+                    counts=register_info["cand_counts"],
+                    candidate_pairs=cand_pair_t,
+                    n_registers=sum(
+                        len(row.mhc) * len(_unified_spans_for_len(len(row.peptide)))
+                        for row in rows
+                        if row.mhc
+                    ),
+                )
+                loading_binding = registers.states
+                c_zproc_eff = registers.gather(c_zproc_eff)
+                c_zmhc = registers.gather(c_zmhc)
+                c_zctx = registers.gather(c_zctx)
+                if loading_gate is not None:
+                    loading_gate = registers.gather(loading_gate)
             else:
-                z_pres_c = z_pres_closed
+                loading_binding = z_bind_u.index_select(0, cand_pair_t)
+
+            loading_base = self.pres_interact(loading_binding, c_zproc_eff, c_zmhc)
+            loading_state = self.pres_ctx_mod(loading_base, c_zctx)
+            if self.pres_ctx_mod_open is not None and loading_gate is not None:
+                open_state = self.pres_ctx_mod_open(loading_base, c_zctx)
+                openness = loading_gate.unsqueeze(-1)
+                loading_state = (1.0 - openness) * loading_state + openness * open_state
 
             # Biophysical joint probability gating: non-binders cannot hijack top-0.1% tail!
             if (
@@ -7184,27 +7259,36 @@ class PrestoV8(nn.Module):
                 c_endog * proc_scale * F.logsigmoid(c_q1)
             )
 
-            e_pres = self.output_types.embed_canonical("surface_presentation", device=dev, dtype=dt)
-            e_pres_exp = e_pres.unsqueeze(0).expand(n_cands, -1)
-            c_delta_wt_raw, _ = self.readout(z_pres_base, e_pres_exp)
-            c_delta_all_raw, c_pres_lv = self.readout(z_pres_c, e_pres_exp)
-            wt_bound = float(self.config.pres_wt_delta_bound)
-            wt_bound_open = float(self.config.pres_wt_delta_bound_open)
-            if wt_bound_open > 0.0 and c_open is not None:
-                wb_closed = wt_bound if wt_bound > 0.0 else 2.0
-                wb_eff = ((1.0 - c_open) * wb_closed + c_open * wt_bound_open).clamp_min(1e-3)
-                c_delta_wt = wb_eff * torch.tanh(c_delta_wt_raw / wb_eff)
-            elif wt_bound > 0.0:
-                c_delta_wt = wt_bound * torch.tanh(c_delta_wt_raw / wt_bound)
+            loading_input = self.output_types.embed_canonical(
+                "surface_presentation", device=dev, dtype=dt
+            ).expand(loading_base.size(0), -1)
+            baseline_score, _ = self.readout(loading_base, loading_input)
+            context_score, loading_log_variance = self.readout(loading_state, loading_input)
+            bound = float(self.config.pres_wt_delta_bound)
+            open_bound = float(self.config.pres_wt_delta_bound_open)
+            if open_bound > 0.0 and c_open is not None:
+                closed_bound = bound if bound > 0.0 else 2.0
+                limit = ((1.0 - c_open) * closed_bound + c_open * open_bound).clamp_min(1e-3)
+                if registers is not None:
+                    limit = registers.gather(limit)
+                wildtype_loading = limit * torch.tanh(baseline_score / limit)
+            elif bound > 0.0:
+                wildtype_loading = bound * torch.tanh(baseline_score / bound)
             else:
-                c_delta_wt = c_delta_wt_raw
-            # Exogenous delivery bypasses endogenous APC loading residual (exact 0 flank leak)
-            c_delta_wt = c_endog * c_delta_wt
-            # Perturbation delta is EXACT 0.0 at WT (z_pres_c == z_pres_base), full KO range
-            c_delta_ctx = c_delta_all_raw - c_delta_wt_raw
-            c_delta_load = c_delta_wt + c_delta_ctx
-            c_delta_wt_out = c_delta_wt
-            c_pres_mu = c_pres_phys + c_delta_load
+                wildtype_loading = baseline_score
+            # Supplied peptides bypass endogenous loading. The context adjustment
+            # vanishes at the reference state, even when the baseline is bounded.
+            endogenous = registers.gather(c_endog) if registers is not None else c_endog
+            wildtype_loading = endogenous * wildtype_loading
+            loading = wildtype_loading + (context_score - baseline_score)
+            if registers is not None:
+                loading, wildtype_loading, loading_state, loading_log_variance, register_details = (
+                    registers.pool(loading, wildtype_loading, loading_state, loading_log_variance)
+                )
+            z_pres_c = loading_state
+            c_pres_lv = loading_log_variance
+            c_delta_wt_out = wildtype_loading
+            c_pres_mu = c_pres_phys + loading
 
             # Stage 4b: Exact additive MS log-odds factorization (100% elution grads -> pres!)
             c_ms_mu = ms_det_mu.index_select(0, cand_row_t)
@@ -7330,6 +7414,7 @@ class PrestoV8(nn.Module):
         g_bulk: list[int] = []
         g_ms_im_phys: list[int] = []
         g_ms_qty_ro: list[tuple[int, str]] = []
+        amount_rows: dict[str, list[int]] = {}
         g_elut_qty: list[tuple[int, str]] = []
         g_bind_stab: list[int] = []
         g_nk: list[tuple[int, str]] = []
@@ -7389,7 +7474,10 @@ class PrestoV8(nn.Module):
             elif ep.startswith("elution_quantity:"):
                 if bc_q0 < 0:
                     raise ValueError(f"{ep} requires resolved MHC grooves")
-                g_elut_qty.append((r_i, ms_p))
+                if row.unit is not None and row.unit in self.ms_amount_heads:
+                    amount_rows.setdefault(row.unit, []).append(r_i)
+                else:
+                    g_elut_qty.append((r_i, ms_p))
             elif ep.startswith("cellular_quantity:"):
                 if bc_q0 < 0:
                     raise ValueError(f"{ep} requires resolved MHC grooves")
@@ -7512,6 +7600,16 @@ class PrestoV8(nn.Module):
             lv_chunks.append(mq_lv)
 
         # Group 3: batched elution_quantity:* (shared MS readout + intensity composition contract)
+        for unit, indices in amount_rows.items():
+            index = torch.tensor(indices, dtype=torch.long, device=dev)
+            amount, log_variance = self.ms_amount_heads[unit](
+                row_pres_mu.index_select(0, index),
+                row_pres_logvar.index_select(0, index),
+                e_ms_mod.index_select(0, index),
+            )
+            idx_chunks.append(indices)
+            mu_chunks.append(amount)
+            lv_chunks.append(log_variance)
         if g_elut_qty:
             r_ids = [x[0] for x in g_elut_qty]
             ii = torch.tensor(r_ids, dtype=torch.long, device=dev)
@@ -7892,6 +7990,9 @@ class PrestoV8(nn.Module):
             "row_pres_mu": row_pres_mu,
             "row_log_n_surface": row_pres_mu,
             "row_log_n_surface_physics": row_pres_phys_mu,
+            **(
+                {"presentation_registers": register_details} if register_details is not None else {}
+            ),
             "c_delta_wt": c_delta_wt_out,
             "row_pres_log_var": row_pres_logvar,
             "row_obs_mu": row_obs_mu,
@@ -8717,6 +8818,8 @@ class PrestoV8(nn.Module):
           - ``receptors``: MHC x coreceptor/NK docking, innate/population immunogenicity given
             coreceptor (all 4 T-cell assay families), and paired pMHC:TCR binding & response
           - ``groove_geometry``: learned continuous groove parameters & core span (when present)
+          - ``presentation_registers`` (opt-in): zero-based half-open spans and
+            [allele, register] weights in the input MHC order
         """
         panels, _ = self._predict_panel_with_batch(rows, receptors=receptors)
         return panels
@@ -8842,6 +8945,8 @@ class PrestoV8(nn.Module):
         else:
             ms_im = _ms_head_batch("ms_ion_mobility")
         reg_cpu = _extract_reg_info_cpu(q0)
+        register_details = b.get("presentation_registers")
+        register_offset = 0
 
         panels: list[dict[str, Any]] = []
         for i, row in enumerate(rows):
@@ -8891,6 +8996,19 @@ class PrestoV8(nn.Module):
                 "binding_register": None,
                 "groove_geometry": None,
             }
+            if self.config.register_presentation:
+                panel["presentation_registers"] = None
+                if register_details is not None and row.mhc:
+                    spans = _unified_spans_for_len(len(row.peptide))
+                    stop = register_offset + len(row.mhc) * len(spans)
+                    panel["presentation_registers"] = {
+                        "spans": tuple((start, start + length) for start, length in spans),
+                        **{
+                            name: values[register_offset:stop].reshape(len(row.mhc), len(spans))
+                            for name, values in register_details.items()
+                        },
+                    }
+                    register_offset = stop
             if bc_q0 < 0 or q0 is None or z_mhc_u is None or z_pres_c is None:
                 panels.append(panel)
                 continue
