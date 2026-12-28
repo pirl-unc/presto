@@ -443,15 +443,20 @@ class SharedBankNegativeEngine:
             lengths = self.otf.class2_lengths
         bank: list[BankDecoyEntry] = []
         seen = set(exclude_il)
-        # First pass: stratified sweep across lengths so every length bin is represented
-        n_l = max(1, len(lengths))
+        # Shuffle length order before the stratified sweep AND shuffle the resulting bank so
+        # taking the prefix bank[:k_broad] covers ALL lengths uniformly (including 30..40-mers!)
+        # rather than truncating at the ascending-order prefix (5..26-mers) while still keeping
+        # 100% identical prefix sharing across positives in the same sub-bank.
+        len_order = list(lengths)
+        rng.shuffle(len_order)
+        n_l = max(1, len(len_order))
         for i in range(target_size * 3):
             if len(bank) >= target_size:
                 break
             if i < target_size:
-                len_pick: Sequence[int] = (lengths[i % n_l],)
+                len_pick: Sequence[int] = (len_order[i % n_l],)
             else:
-                len_pick = lengths
+                len_pick = len_order
             entry = self._sample_from_disjoint_set(
                 prot_key, len_pick, rng, set_idx=set_idx, exclude_il=seen
             )
@@ -459,6 +464,7 @@ class SharedBankNegativeEngine:
                 continue
             seen.add(entry.il_key)
             bank.append(entry)
+        rng.shuffle(bank)
         return bank
 
     def build_collated_bank(
