@@ -36,7 +36,7 @@
 | **J3** | `ap-tNh8yOCtLWwkNgj6uwVcOY` | `J3_conf_k3_sb50x_G1_v16_2k_bs2048_s42` | `--conformer-kernel-size 3` (pad-masked Conformer depthwise conv `k=3`) | `2048 × 2,000` |
 | **J4** | `ap-lTUzKKbmB2rz500pW4fIJK` | `J4_conf_k5_sb50x_G1_v16_2k_bs2048_s42` | `--conformer-kernel-size 5` (pad-masked Conformer depthwise conv `k=5`) | `2048 × 2,000` |
 | **J5** | `ap-TFKiuBlHCG2Swi5p2Boxfo` | `J5_scale_L15M_sb50x_G1_v16_2k_bs2048_s42` | `--size-preset L_15M` (`~33.5M` shared trunk capacity) | `2048 × 2,000` |
-| **J6** | `ap-EW5D4hfAOCDPDa7ElfoEIz` | `J6_waveI_bio_synth_sb50x_G1_v16_2k_bs2048_s42` | Proven Wave-I zero-regression bio synthesis (`I5` ERAP `#280` + `I6` RNA + `I10` `#278` NK) | `2048 × 2,000` |
+| **J6** | `ap-Pi75QrNKk2Ri083YbqCQJY` | `J6_waveI_bio_synth_sb50x_G1_v16_2k_bs2048_s42` | Proven Wave-I zero-regression bio synthesis (`I5` ERAP `#280` + `I6` RNA + `I10` `#278` NK; re-launched @ `f7656ee7` after `(source, enzyme, is_pos)` `q1_proc` stratification) | `2048 × 2,000` |
 | **J7** | `ap-6mi55eDYJqoOYoZKPFrxnu` | `J7_full1ep_bs4096_sb50x_G1_v16_2548_s42` | Full `1.00` Class I epoch (`bs=4096 × 2,548`, `lr=8.0e-4`, `pms=2048`, `eval_every=637`) | `4096 × 2,548` (`1.00` Cls-I / `2.47` Cls-II ep) |
 
 ## 4. Status & Pending Closeout

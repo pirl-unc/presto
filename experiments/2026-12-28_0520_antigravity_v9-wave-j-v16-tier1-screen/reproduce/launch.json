@@ -1,6 +1,6 @@
 {
   "requested_gpu": "H100!",
-  "git_commit": "b0baa936cd2e8458471f39dcdbb28bb28c8345ba",
+  "git_commit": "f7656ee72e50a47b1837a8cc83f7532003495aeb",
   "git_dirty": true,
   "hitlist_export_dir": "2026-12-28_hitlist-v16-open-release",
   "supplement_corpus_dir": "",
@@ -46,7 +46,7 @@
     },
     "J6": {
       "run_name": "J6_waveI_bio_synth_sb50x_G1_v16_2k_bs2048_s42",
-      "app_id": "ap-EW5D4hfAOCDPDa7ElfoEIz"
+      "app_id": "ap-Pi75QrNKk2Ri083YbqCQJY"
     },
     "J7": {
       "run_name": "J7_full1ep_bs4096_sb50x_G1_v16_2548_s42",

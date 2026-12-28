@@ -17,7 +17,7 @@
 | **J3** | `ap-tNh8yOCtLWwkNgj6uwVcOY` | `J3_conf_k3_sb50x_G1_v16_2k_bs2048_s42` | Conformer depthwise conv `k=3` |
 | **J4** | `ap-lTUzKKbmB2rz500pW4fIJK` | `J4_conf_k5_sb50x_G1_v16_2k_bs2048_s42` | Conformer depthwise conv `k=5` |
 | **J5** | `ap-TFKiuBlHCG2Swi5p2Boxfo` | `J5_scale_L15M_sb50x_G1_v16_2k_bs2048_s42` | `L_15M` (`~33.5M` trunk scaling) |
-| **J6** | `ap-EW5D4hfAOCDPDa7ElfoEIz` | `J6_waveI_bio_synth_sb50x_G1_v16_2k_bs2048_s42` | Proven Wave-I bio synthesis (`I5` ERAP + `I6` RNA + `I10` NK) |
+| **J6** | `ap-Pi75QrNKk2Ri083YbqCQJY` | `J6_waveI_bio_synth_sb50x_G1_v16_2k_bs2048_s42` | Proven Wave-I bio synthesis (`I5` ERAP + `I6` RNA + `I10` NK; `@ f7656ee7`) |
 | **J7** | `ap-6mi55eDYJqoOYoZKPFrxnu` | `J7_full1ep_bs4096_sb50x_G1_v16_2548_s42` | Full `1.00` Class I epoch (`bs=4096 × 2,548`, `lr=8.0e-4`) |
 
 ## 2. Key Links
