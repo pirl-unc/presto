@@ -17,6 +17,8 @@ Presto trains on a harmonized multi-assay corpus curated through `hitlist`, `mhc
 
 ## Architecture (High Level)
 
+See the [register-aware presentation diagram and parallel assay panel](register_presentation.md) for the opt-in architecture and its measurement contracts.
+
 1. **Shared Sequence Encoder & 3D IMGT Groove Geometry:** encodes peptides (Class I whole peptide + overhangs; Class II 9-mer core + flanking regions) and 202-slot IMGT-aligned MHC grooves, paired with 46-slot 3D-verified (`NetMHCpan-34 ∪ NetMHCIIpan-34`) pocket cross-attention and an unblurred `9×46` `DirectPocketBilinearHead` over thermodynamic register pooling.
 2. **Intrinsic Binding & Stability:** shared thermodynamic free energy $\Delta G(p, m)$ and stability barrier $\Delta G^\ddagger(p, m)$ (strictly invariant to cellular/APC context: `max |Δ| = 0.0`) mapped through factorized assay heads.
 3. **Antigen Processing & Cellular Context:** multi-scale 12+6 AA `JunctionCleavageCNN` over source-protein flanks plus `SharedProcessingModule` conditioned on cell type, cytokines, knockouts/drugs, and continuous monotonic RNA `log(1+TPM)` expression (exact `0.0` cross-class bleed), aggregated over multi-allele bags via `power_norm (p=0.5)` MIL pooling.

@@ -12874,3 +12874,37 @@ new summary.
 - [ ] **4F. Async CPU batch prefetcher** in `training/modular_run.py` (`ThreadPoolExecutor` / bounded `Queue(maxsize=4)` overlapping Parquet materialization + OTF decoy augmentation + row preparation with H100 forward/backward).
 - [ ] **4G. Vectorize `shared_processing.compute_allele_invariant_batch` & `_encode` token slicing**, plus optional `torch.compile` on `SequenceEncoder` (benchmarked live on H100! at `bs=128/256/512`).
 - [ ] **4H. Verification:** Exact forward & backward grad parity vs unbatched `model([row])` on ALL endpoints (`elution_observation`, `ic50`, `kd_via_ic50`, `half_life`, `qualitative_binding`, `tcell_response`), pytest suite green, and live `H100!` benchmark proving real 24-stratum `s/step`, rows/sec, and VRAM utilization!
+
+## 2026-12-27 Register-aware presentation
+
+### Design and acceptance criteria
+
+On the published #279 baseline, add one opt-in change to the sliding encoders. Keep the existing parameter set, intrinsic binding, affinity, stability and processing calculations. Evaluate the existing nonlinear loading and cellular context layers on each real binding register before reducing to one score per row and allele. Group repeated peptide–groove pairs by observation when applying context. Compute the log of the binding-weighted mean of exponentiated loading scores, then add the existing physical score once. Normalized contributions inform the pooled presentation state and the log-variance summary. Keep the wild-type penalty at one value per candidate. Apply MS effects and allele aggregation once, in the existing order. Keep receptor detachment unchanged.
+
+Expose intrinsic and presentation-conditioned weights separately, with coordinates for every allele. Keep the ordinary model and saved-checkpoint defaults unchanged. Reject incompatible encoders explicitly. Include the option in the runner configuration and run identity. Register pooling requires no new labels. Keep sealed cohorts out of scope.
+
+- [x] Verify the published base, development branch changes, candidate ordering and assay routing.
+- [x] Implement late pooling, configuration, runner support and panel diagnostics.
+- [x] Verify gradients, numerical identities, row and allele isolation, fast inference, checkpoint and panel compatibility using synthetic unit tests.
+- [x] Run lint and test scripts, check compatibility with the development branch, record results and prepare a draft PR.
+
+### Extended inference contract
+
+- [x] Verify pan-class candidate enumeration including terminal flanks, label independence, and direct gradients to intrinsic register scores without a register target. Keep source context separate from residues within the ligand.
+- [x] Provide a parallel assay panel with distinct endpoints, repeated condition support, all candidate placements, uncertainty/status and units. Preserve explicit lack of support for unverified readouts.
+- [x] Fit independent monotone percentage ranks from native reference logits, with checkpoint, MHC, background, cellular context and MS condition matching. Refuse to invent ranks without a matching reference. Check ties, tail behavior, serialization and condition isolation. Leave model fitting and accuracy claims to separate studies.
+
+### MS measurement routing
+
+- [x] Keep detection and relative intensity separate. Preserve calibrated copies per cell and fmol in Arrow records, including reported numeric censoring limits. Give each opt-in absolute amount its own log-scale readout and censored likelihood. Prevent pooling across incompatible signal units, and verify which gradients reach the presentation and instrument branches.
+- [x] Document the graph and validation limits. Recheck the local integration without writing to the active worktree.
+- [x] Fix the baseline resolver failure separately. On the unmodified base, catalog lookup recovers a legacy alias from a padded group name that admits multiple distinct grooves. Route these names through the existing alias and unique-groove checks. Verify both the ambiguous case and the known aliases.
+- [x] Preserve explicit binary MS labels in the Arrow reader and test both values. Keep presence-only input and the existing missing-intensity filter distinct. Check literal legacy alias resolution independently of the padded group.
+
+### Review
+
+- The register option reuses the existing loading layers. Single-register scores match the baseline. Synthetic gradients reach both groove types without structural labels.
+- The panel requests 23 results, plus two with paired receptors. Binary observation, relative intensity and calibrated amounts use separate readouts. Checkpoint-specific references supply percent ranks. Tm is unavailable pending verified supervision.
+- The resolver regression reproduced on the unchanged base with mhcseqs 2.63.1. The dedicated fix distinguishes a literal alias from an ambiguous padded group.
+- The diagram renders successfully. `./lint.sh` and `./test.sh -q --tb=short` passed on the PR branch with 1,218 tests and 27 warnings.
+- No training or evaluation on held-out cohorts took place. Structural accuracy, convergence, cross-class parity and bias after calibration remain open.
