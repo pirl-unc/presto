@@ -1015,24 +1015,14 @@ def build_indirect_ms_val_bundle(
                     cond_a = str(row.get("condition_a") or "").strip().lower()
                     if not ptarget:
                         continue
-                    state_a = (
-                        "lost"
-                        if (
-                            pmode
-                            in (
-                                "knockout",
-                                "knockdown",
-                                "ko",
-                                "kd",
-                                "inhibitor",
-                                "absent_vs_present",
-                            )
-                            or any(
-                                tok in cond_a for tok in ("_ko", "_kd", "shrna", "sirna", "inhib")
-                            )
-                        )
-                        else "overexpressed"
-                    )
+                    is_loss = pmode in (
+                        "knockout",
+                        "knockdown",
+                        "ko",
+                        "kd",
+                        "inhibitor",
+                        "absent_vs_present",
+                    ) or any(tok in cond_a for tok in ("_ko", "_kd", "shrna", "sirna", "inhib"))
                     base_ctx_kw: dict[str, Any] = {
                         "source_n": str(row.get("source_n") or "") or None,
                         "source_c": str(row.get("source_c") or "") or None,
@@ -1044,16 +1034,29 @@ def build_indirect_ms_val_bundle(
                         else None,
                         "delivery": "endogenous",
                     }
+                    if is_loss:
+                        ctx_a = Context(
+                            components={ptarget: Component(state="lost")},
+                            **base_ctx_kw,
+                        )
+                        ctx_b = Context(**base_ctx_kw)
+                    else:
+                        ctx_a = Context(
+                            interventions={f"transfection:{ptarget}": ContextAssertion("present")},
+                            components={ptarget: Component(state="intact")},
+                            **base_ctx_kw,
+                        )
+                        ctx_b = Context(
+                            components={ptarget: Component(state="lost")},
+                            **base_ctx_kw,
+                        )
                     obs_a = Observation(
                         observation_id=f"ims_val_pert_a:{r_i}",
                         source=str(row.get("study_id") or "val_contrast"),
                         endpoint="elution_observation",
                         peptide=pep,
                         mhc=mhc_objs,
-                        context=Context(
-                            components={ptarget: Component(state=state_a)},
-                            **base_ctx_kw,
-                        ),
+                        context=ctx_a,
                         split="validation",
                         value=1.0,
                         unit="binary",
@@ -1065,7 +1068,7 @@ def build_indirect_ms_val_bundle(
                         endpoint="elution_observation",
                         peptide=pep,
                         mhc=mhc_objs,
-                        context=Context(**base_ctx_kw),
+                        context=ctx_b,
                         split="validation",
                         value=1.0,
                         unit="binary",
