@@ -63,5 +63,8 @@
     "precision": "float32",
     "paired": true,
     "repeats": 6
+  },
+  "modal_env": {
+    "MODAL_IMAGE_BUILDER_VERSION": "2025.06"
   }
 }

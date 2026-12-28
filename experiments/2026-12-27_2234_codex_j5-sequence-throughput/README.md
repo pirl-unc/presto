@@ -10,6 +10,42 @@ The launch is capped at one H100 for 480 seconds with retries disabled and an ea
 
 The independent local CPU check uses `reproduce/launch.sh --cpu`, FP32 with one thread, 128 synthetic observations and 512 MS sequences. Its purpose is to detect regressions and verify end-to-end numerical parity on a small bounded workload. It does not predict GPU throughput. Rebuild the epoch planning table from the aggregate Wave I counts with `python reproduce/epoch_budget.py`.
 
+## H100 results
+
+**The optimized base model ran 1.45× faster on 5,868 register-aware elution rows and 1.45× faster on 11,736.** The dedicated MS encoder alone ran 10.36× faster on 4,096 rows. That isolated gain is already included in the elution result. Surface scoring improved less. Keep the optimized base as the GPU comparison point and J5 as an independent capacity experiment.
+
+The [Modal run](https://modal.com/apps/iskandr/main/ap-04NlBAI6QhvYm0b3HQXJrA) finished all 38 conditions on one NVIDIA H100 80GB HBM3 with 79.19 GiB visible, PyTorch 2.9.1+cu128 and CUDA 12.8. [Raw samples and configuration](results/summary.json) include two warmups excluded from each median of five synchronized measurements. Elution and MS include backward. Surface uses inference mode. Memory is peak allocated by PyTorch, including the model. Peak reserved over the study was 47.01 GiB. Results measure eager execution with the original observation API. No tensor collator, auxiliary training losses, optimizer updates, real-data transfers, or lab-digestion changes from `5887fb14` ran on the H100.
+
+<!-- H100 timings -->
+| Workload | Rows | Registers | Old ms | New ms | Gain | J5 ms | New / J5 GiB |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| MS encoder | 4,096 | — | 159.1 | 15.4 | 10.36× | — | 1.54 |
+| Elution | 1,024 | pooled | 171.9 | 150.5 | 1.14× | 144.4 | 4.50 / 5.86 |
+| Elution | 1,024 | per register | 183.1 | 139.8 | 1.31× | 146.8 | 4.50 / 5.86 |
+| Elution | 5,868 | pooled | 703.5 | 462.6 | 1.52× | 494.2 | 25.05 / 32.17 |
+| Elution | 5,868 | per register | 702.0 | 482.9 | 1.45× | 502.7 | 25.05 / 32.17 |
+| Elution | 11,736 | pooled | 1,448.4 | 1,001.6 | 1.45× | 1,013.8 | 27.73 / 41.80 |
+| Elution | 11,736 | per register | 1,455.1 | 1,001.3 | 1.45× | 1,074.5 | 27.73 / 41.80 |
+| Surface | 1,024 | pooled | 61.0 | 56.2 | 1.08× | 60.8 | 1.59 / 1.69 |
+| Surface | 1,024 | per register | 59.5 | 58.0 | 1.03× | 69.1 | 1.59 / 1.69 |
+| Surface | 5,868 | pooled | 183.9 | 168.7 | 1.09× | 176.3 | 7.04 / 7.13 |
+| Surface | 5,868 | per register | 194.6 | 177.3 | 1.10× | 180.6 | 7.04 / 7.13 |
+| Surface | 11,736 | pooled | 351.0 | 348.0 | 1.01× | 402.1 | 10.99 / 11.08 |
+| Surface | 11,736 | per register | 350.9 | 345.4 | 1.02× | 355.8 | 10.99 / 11.08 |
+<!-- end H100 timings -->
+
+With the same weights and 16 FP32 rows the maximum absolute differences were 5.37e-7 in the checked scores and 9.49e-6 in the 340 gradient tensors, across both register settings. Timed BF16 runs were checked for finite results. They do not establish gradient equivalence in BF16. The synthetic inputs have four possible groove pairs, no context features, no dropout and no receptors. No validation or accuracy claim follows. Only the modules that the toy loss reaches are active. Measure the real mix before changing the microbatch cap.
+
+### Interpreting the one-hour goal
+
+At 5,868 synthetic rows, the revised register-aware mean was 495 ms. Even before mining and optimizer work, that exceeds the 384 ms training budget for an aggregate Class I draw equivalent at a base batch of 1,024, assuming this expansion. At 11,736 rows, the mean was 1,030 ms against 767 ms at 2,048. These are workload comparisons, not predicted epoch lengths. The target needs additional gains in the full pipeline. At the larger size J5 adds about 7% to median register-aware elution time and 14.07 GiB of peak allocated memory. Its predictive benefit remains untested.
+
+The separate step profiler in `5887fb14` uses 25% Class I sampling with replacement. At a base batch of 4,096 that means 1,024 Class I draws, 2,363 steps per draw equivalent and a **1.371 s** training-step budget with six minutes reserved. A single draw equivalent under uniform sampling with replacement is expected to cover only about 63% of unique rows. Count distinct examples, collated chunks actually consumed, and time across complete four-step cadence windows. The trainer in that revision drops the pre-collated batch when it splits the input into multiple chunks. Do not multiply the Apple and H100 speedups. Both optimizations gather dedicated MS embeddings in bulk.
+
+### Launch and cost
+
+Run `reproduce/launch.sh --modal` and regenerate this table with `python reproduce/summarize.py`. The model archives use only the two clean snapshots. The launcher was based on `e7fc0185` with the builder override and source-based function packaging recorded here. After the [initial quota rejection](results/modal_attempt.json), two setup attempts stopped before GPU execution. The first needed image builder 2025.06. The second required importing the profiler from source across Python 3.12 and 3.11. The final app completed and all attempts were verified stopped with zero tasks. The worker measured 136.085 s, with a 148 s app lifetime. The H100 portion for 148 s at [Modal list pricing](https://modal.com/pricing) of $0.001192/s is about $0.18. This is a runtime estimate. The invoice can differ due to actual allocation duration, CPU, memory and image preparation.
+
 ## Can one H100 finish in an hour?
 
 **The current recipe misses the target.** The Wave I I0 summary records 5,131.8 seconds for 1,000 steps on a 79.19 GiB H100. In the 40 telemetry samples after step one, median step time was 4.12 s, median batch size was 5,393 expanded observations, the microbatch cap was 6,144 and reported VRAM ranged from 33.87 to 47.20 GiB. This is a historical workload reference. The two synthetic models here have different input mixtures, no compiled kernels, no training loop and no optimizer.
@@ -87,6 +123,4 @@ The [128-row matched check](results/paired128.json) ran for 118.7 seconds. Ratio
 | 128 | pooled | 6 | 1.023 | 1.021 |
 | 128 | register-aware | 6 | 1.300 | 1.017 |
 
-**Decision.** The 128-row CPU comparison shows no full-pass speedup. Register-aware wall time remains a regression risk. The first sequential result overstates the process-time penalty observed in the paired check. Keep the old reference for profiling. Keep J5 opt-in as a separate capacity experiment. No single-device or multi-device throughput claim follows from these results.
-
-**GPU status.** Requested one Modal `H100!`. After source transfer was authorized, the [launch attempt](results/modal_attempt.json) stopped during app creation. Modal reported that the configured workspace had exceeded its spend limit. The worker never ran and the call that passes the source archives was never reached. No new GPU was observed, no GPU memory measurements are available and the profile used $0 of the $5 allowance. The one-hour objective remains unverified.
+**Decision.** The 128-row CPU comparison shows no full-pass speedup. Register-aware wall time remains a regression risk. The first sequential result overstates the process-time penalty observed in the paired check. Keep the old reference for profiling. Keep J5 opt-in as a separate capacity experiment. Treat these local timings separately from the H100 study.

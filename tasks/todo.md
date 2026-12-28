@@ -12886,7 +12886,7 @@ Keep the Wave I worktree and checkpoints untouched. Start from the two isolated 
 - [x] B — review the observed prior guard and cadence, leaving the runner, compiler fix and new collator to the concurrent branch. Derive the one-hour target for the recorded Wave I draws and for coverage of the separate monoallelic and multiallelic pools. Include other stream quotas and use measured runtime where available.
 - [x] D — review distributed viability, gradient normalization, sampling and cost. No multi-GPU launches. Defer scaling until single-device throughput and memory are verified.
 - [x] Review the boundary between laboratory digestion and endogenous MAPP. The parallel branch owns routing, gradient tests, and additional bulk draws. Keep volume fixed here.
-- [ ] Profile synthetic data only, one Modal H100, $5 maximum, no data mounts or checkpoints. Preserve reproducibility bundle, raw measurements and limitations. No predictive claims or access to validation, TEST or blind corpora.
+- [x] Profile synthetic data only, one Modal H100, $5 maximum, no data mounts or checkpoints. Preserve reproducibility bundle, raw measurements and limitations. No predictive claims or access to validation, TEST or blind corpora.
 - [x] Verify lint and focused tests in both worktrees, the full suite on the PR branch, and record review. Keep the integration local.
 
 ### Review of J5 and the one-hour goal
@@ -12894,7 +12894,7 @@ Keep the Wave I worktree and checkpoints untouched. Start from the two isolated 
 - J5 is opt-in. The matched synthetic network goes from 13.32M to 29.34M parameters with the MS backbone fixed at 1,060,096 parameters. Historical configurations keep the original widths.
 - The execution changes pack sequences by length and avoid repeated projections. Synthetic FP32 score and gradient differences were below 1e-6. The paired 128-row CPU comparison did not show a speedup. Register-aware wall time regressed 30% in that sample. Keep the old revision available as a control.
 - The one-hour target requires more than 672 unique Class I positives per second end to end. Check monoallelic, multiallelic and auxiliary coverage separately. The 35% monoallelic allocation can leave a gap even after one aggregate draw equivalent.
-- One-H100 profiling was authorized. Modal rejected app creation because the workspace spend limit was reached. No GPU was allocated. Retry the pinned launcher when workspace capacity is available. Keep the parallel work on the collator, chemistry routing and runner separate. No distributed training was launched.
+- The approved one-H100 synthetic profile completed after the workspace limit was raised. All 38 conditions ran on an H100 80GB with 79.19 GiB visible. At 5,868 and 11,736 rows the revised register-aware base was 1.45× faster. This leaves end-to-end epoch speed open. The parallel collation, digestion and runner changes were excluded. No distributed training was launched.
 - Both lint runs passed. The full PR suite passed 1,234 tests, the Wave I branch passed 117 focused tests, and 19 panel, register and scaling tests passed after the merge-friendly placement of the panel setup. No predictive data were used.
 
 ## Shared physical states and measurement resolution

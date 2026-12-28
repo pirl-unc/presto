@@ -315,7 +315,8 @@ def main():
         cpu=2.0,
         memory=12288,
         scaledown_window=2,
-        serialized=True,
+        # Ship the standalone profiler as source across Python 3.12 and 3.11.
+        serialized=False,
     )(measure)
     with modal.enable_output(), app.run():
         print("App", app.app_id, flush=True)
