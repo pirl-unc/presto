@@ -7,6 +7,11 @@
 
 - **Separate a biological quantity from how an assay reports it.** Route quantitative, binary and explicitly graded binding results through the same method-conditioned affinity. Keep detection thresholds, measurement noise and protocol offsets out of presentation. Check coverage in the active release before inferring which thermal endpoint is supervised from an older audit.
 
+## 2026-12-27 — Runtime and coverage
+
+- Compute one-epoch budgets per independently sampled pool. Report unique row coverage alongside total draws and separate the runner batch argument from expanded rows. A median step time excludes cold start and validation.
+- Verify actual loss grouping before estimating a speedup from fusion. A compiler guard warning identifies a specific specialization, and a ready prefetch queue can coexist with main-thread CPU work.
+
 ## 2026-12-25
 
 - **Wave G binding-interface screen (`G0`–`G4`, `1,500 × 1024`, Modal `H100!`) proves: (1) Monotone Alignment DP is essential on Pairformer for open-groove Class II (`G3 vs G4 = +42.3 pp* 1:99 II`, `+11.6 pp* IC50 II`, `+30.3 pp VAL reg`), (2) `G1` (`sliding_softpocket_fixed`) sets an all-time pure All-14 record (`96.5%`, `11/11` causality) at half Wave E's steps, and (3) `power=0.70` exogenous stratification under-epoched Class I mega-alleles at `1,500` steps (`0.59` epochs on `HLA-A*02:01`/`A*03:01`):** Retire unconstrained Sinkhorn (`G4`), deprioritize heavy `G2` (`66.7 GB`, `mb=2`, `9/11` causality), and promote **`G1` (`sliding_softpocket_fixed`) + `G3` (`pairformer_monotone_dp`)** to Tier-2 (`4k–6k` steps × `bs=2048` on uncapped `v14b`) where `class1_quantitative_affinity` gets `5–8` full epochs (and log all `sample_class2_curriculum_stratified` sub-samplers into `stream_coverage_telemetry` instead of the unused `all_any` wrapper).

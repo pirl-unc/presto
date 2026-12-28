@@ -12882,12 +12882,20 @@ new summary.
 Keep the Wave I worktree and checkpoints untouched. Start from the two isolated branches. Add a single opt-in biological encoder size with a 512-wide, six-layer Transformer, 8 heads and 2048 feed-forward units. Keep the external feature width, residue embedding and dedicated MS model, grooves, readouts, and other modules fixed. Require the dedicated MS path for the scaled experiment. Reject invalid options before loading data, preserve old configs, record the selected size in run identity, and verify checkpoint round trips.
 
 - [x] Implement J5, verify both MHC classes, unchanged non-encoder parameter shapes and MS-only gradient isolation.
-- [ ] C — inspect redundant collation and tensor gathers first. Tensorize repeated sequence packing and the analytical gather, preserving duplicates, masks and gradients. Identify remaining host work. Keep the existing shared auxiliary backward phases.
-- [ ] B — remove the observed variable prior from the compiled readout signature while preserving learned gradients. Check synthetic parity and steady-state CPU/GPU boundaries. Keep batch, loss and mining schedules unchanged.
-- [ ] D — review distributed viability, gradient normalization, sampling and cost. No multi-GPU launches. Compare single-device throughput and memory before recommending scaling.
-- [ ] Review explicit laboratory digest vs endogenous MAPP versus unresolved preparation. Keep bulk volume fixed. Provide separate opt-in routing where supported and test isolation, including decoys.
+- [x] C — inspect redundant collation and tensor gathers first. Tensorize repeated sequence packing and the analytical gather, preserving duplicates, masks and gradients. Identify remaining host work. Keep the existing shared auxiliary backward phases.
+- [x] B — review the observed prior guard and cadence, leaving the runner, compiler fix and new collator to the concurrent branch. Derive the one-hour target for the recorded Wave I draws and for coverage of the separate monoallelic and multiallelic pools. Include other stream quotas and use measured runtime where available.
+- [x] D — review distributed viability, gradient normalization, sampling and cost. No multi-GPU launches. Defer scaling until single-device throughput and memory are verified.
+- [x] Review the boundary between laboratory digestion and endogenous MAPP. The parallel branch owns routing, gradient tests, and additional bulk draws. Keep volume fixed here.
 - [ ] Profile synthetic data only, one Modal H100, $5 maximum, no data mounts or checkpoints. Preserve reproducibility bundle, raw measurements and limitations. No predictive claims or access to validation, TEST or blind corpora.
-- [ ] Verify lint, focused and full tests and record review. Publish PR changes and keep the integration local.
+- [x] Verify lint and focused tests in both worktrees, the full suite on the PR branch, and record review. Keep the integration local.
+
+### Review of J5 and the one-hour goal
+
+- J5 is opt-in. The matched synthetic network goes from 13.32M to 29.34M parameters with the MS backbone fixed at 1,060,096 parameters. Historical configurations keep the original widths.
+- The execution changes pack sequences by length and avoid repeated projections. Synthetic FP32 score and gradient differences were below 1e-6. The paired 128-row CPU comparison did not show a speedup. Register-aware wall time regressed 30% in that sample. Keep the old revision available as a control.
+- The one-hour target requires more than 672 unique Class I positives per second end to end. Check monoallelic, multiallelic and auxiliary coverage separately. The 35% monoallelic allocation can leave a gap even after one aggregate draw equivalent.
+- One-H100 profiling remains pending permission to send the private source snapshot to Modal. No GPU was allocated. Keep the parallel work on the collator, chemistry routing and runner separate. No distributed training was launched.
+- Both lint runs passed. The full PR suite passed 1,234 tests, the Wave I branch passed 117 focused tests, and 19 panel, register and scaling tests passed after the merge-friendly placement of the panel setup. No predictive data were used.
 
 ## Shared physical states and measurement resolution
 

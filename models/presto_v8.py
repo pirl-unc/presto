@@ -9131,9 +9131,9 @@ class PrestoV8(nn.Module):
             ms_im = self.im_phys_head(z_ms_all, phi_im_all, e_ms_mod_all)
         else:
             ms_im = _ms_head_batch("ms_ion_mobility")
-        reg_cpu = _extract_reg_info_cpu(q0)
         register_details = b.get("presentation_registers")
         register_offset = 0
+        reg_cpu = _extract_reg_info_cpu(q0)
 
         panels: list[dict[str, Any]] = []
         for i, row in enumerate(rows):
