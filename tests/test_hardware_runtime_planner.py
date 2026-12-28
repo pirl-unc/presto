@@ -187,7 +187,7 @@ def test_hardware_planner_matrix_monotonicity_and_precision_gating() -> None:
                 >= large_p.binding.sliding_pocket_chunk_train
             )
 
-    # 4. Exact H100 v7 sweet-spot anchors & H200 L_15M unlock
+    # 4. Exact H100 v7 sweet-spot anchors & H100-L / H200 unlock
     h100_m = HardwareRuntimePlanner.plan_training(
         hardware=profiles["h100"], workload=workloads["M_5.3M"]
     )
@@ -195,31 +195,33 @@ def test_hardware_planner_matrix_monotonicity_and_precision_gating() -> None:
     assert h100_m.binding.sliding_ffn_chunk_train == 32768
     assert h100_m.sb_pair_chunk_size == 8192
     assert h100_m.sb_cand_budget == 49152
-    assert h100_m.sb_skip_ckpt_budget == 32768
-    assert h100_m.fuse_shared_bank_phase_a_max_rows == 6400
+    assert h100_m.sb_skip_ckpt_budget == 65536
+    assert h100_m.fuse_shared_bank_phase_a_max_rows == 12288
     assert h100_m.should_fuse_shared_bank_phase_a(5866, 1)
-    assert not h100_m.should_fuse_shared_bank_phase_a(8000, 1)
+    assert h100_m.should_fuse_shared_bank_phase_a(11476, 1)
+    assert not h100_m.should_fuse_shared_bank_phase_a(14000, 1)
     assert not h100_m.should_fuse_shared_bank_phase_a(2048, 2)
-    assert h100_m.initial_micro_cap == 10240
+    assert h100_m.initial_micro_cap == 12288
     assert h100_m.aimd_target_high == 0.92
 
     h100_l = HardwareRuntimePlanner.plan_training(
         hardware=profiles["h100"], workload=workloads["L_15M"]
     )
-    assert not h100_l.should_fuse_shared_bank_phase_a(2048, 1)
-    assert h100_l.sb_skip_ckpt_budget == 0
-    assert h100_l.sb_cand_budget == 24576
-    assert h100_l.initial_micro_cap >= 2048
+    assert h100_l.should_fuse_shared_bank_phase_a(5866, 1)
+    assert not h100_l.should_fuse_shared_bank_phase_a(8000, 1)
+    assert h100_l.sb_skip_ckpt_budget == 24576
+    assert h100_l.sb_cand_budget == 32768
+    assert h100_l.initial_micro_cap >= 5738
 
     h200_l = HardwareRuntimePlanner.plan_training(
         hardware=profiles["h200"], workload=workloads["L_15M"]
     )
-    assert h200_l.should_fuse_shared_bank_phase_a(2048, 1)
+    assert h200_l.should_fuse_shared_bank_phase_a(11500, 1)
     assert h200_l.sb_cand_budget == 49152
     h200_m = HardwareRuntimePlanner.plan_training(
         hardware=profiles["h200"], workload=workloads["M_5.3M"]
     )
-    assert h200_m.should_fuse_shared_bank_phase_a(6000, 1)
+    assert h200_m.should_fuse_shared_bank_phase_a(16000, 1)
 
     # 5. Architecture overhead awareness
     wl_g1 = ModelWorkloadSpec(d_model=256, n_layers=4, binding_arch="sliding_softpocket_fixed")

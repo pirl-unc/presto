@@ -753,10 +753,14 @@ class PrestoV9Unified:
                                 training=False,
                                 pin_memory=plan.pin_memory,
                             )
-                            fb = self.model.forward_collated(coll)
+                            fb = self.model.forward_collated(
+                                coll, compute_tcell_candidates=need_receptors
+                            )
                         else:
                             fb = self.model.forward_batch(
-                                chunk_obs, compute_receptors=need_receptors
+                                chunk_obs,
+                                compute_receptors=need_receptors,
+                                compute_tcell_candidates=need_receptors,
                             )
                 except (torch.OutOfMemoryError, RuntimeError) as exc:
                     if (

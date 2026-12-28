@@ -3385,6 +3385,20 @@ def run_presto_v6(
 
     mounted_vol = Path("/volume") if Path("/volume").is_dir() else Path("/out")
     local_root = Path(local_data_dir) if local_data_dir else None
+    compile_cache_dir = HardwareRuntimePlanner.configure_persistent_compile_cache(
+        hw_profile, volume_root=mounted_vol
+    )
+    from presto.data.hitlist_v2_cache import (
+        load_or_build_npz_index_cache,
+        resolve_default_pool_cache_dir,
+    )
+
+    pool_cache_dir = resolve_default_pool_cache_dir(mounted_vol)
+    if compile_cache_dir is not None or pool_cache_dir is not None:
+        print(
+            f"[v6] Persistent caches: compile={compile_cache_dir} pool={pool_cache_dir}",
+            flush=True,
+        )
     vol: Any | None = None
 
     def _get_modal_volume() -> Any | None:
@@ -3443,6 +3457,24 @@ def run_presto_v6(
                     batch.put_file(str(p), f"{vol_out_prefix}/{p.name}")
         except Exception as exc:
             print(f"[v6] Warning: volume sync failed ({exc}); local outputs intact.", flush=True)
+
+    def _sync_cache_dir(local_dir: Path | None) -> None:
+        """Persist freshly populated compile/pool caches on Modal Volume for sibling containers."""
+        if not sync_volume or local_dir is None or not local_dir.is_dir():
+            return
+        v = _get_modal_volume()
+        if v is None:
+            return
+        try:
+            rel_sub = local_dir.relative_to(mounted_vol).as_posix()
+        except ValueError:
+            return
+        try:
+            with v.batch_upload(force=True) as batch:
+                batch.put_directory(str(local_dir), rel_sub)
+            print(f"[v6] Persisted cache directory to volume: {rel_sub}", flush=True)
+        except Exception as exc:
+            print(f"[v6] Note: cache volume upload skipped ({exc})", flush=True)
 
     t0 = time.monotonic()
     # Auto-detect Hitlist 2.210+ unified lossless 4-table export (--hitlist-export-dir OR
@@ -3883,6 +3915,7 @@ def run_presto_v6(
             include_unknown_reference_year=bool(include_unknown_reference_year),
             il_holdout_modalities=_v2_il_holdout_mods,
             shared_ctx=hl_v2_shared_ctx,
+            cache_dir=pool_cache_dir,
         )
         hl_val = load_hitlist_unified_export(
             hl_staged_dir,
@@ -3898,9 +3931,14 @@ def run_presto_v6(
             include_unknown_reference_year=bool(include_unknown_reference_year),
             il_holdout_modalities=_v2_il_holdout_mods,
             shared_ctx=hl_v2_shared_ctx,
+            cache_dir=pool_cache_dir,
         )
         for s_k, s_pool in hl_train.streams.items():
             pool_stats[s_k] = dict(s_pool.stats)
+        pool_cache_written = bool(
+            (hl_train.normalization_receipt or {}).get("disk_cache_written")
+            or (hl_val.normalization_receipt or {}).get("disk_cache_written")
+        )
 
         elut_i = hl_train.streams.get("class1_elution_ms") or empty_arrow_pool("class1_elution_ms")
         elut_ii = hl_train.streams.get("class2_elution_ms") or empty_arrow_pool("class2_elution_ms")
@@ -5021,14 +5059,47 @@ def run_presto_v6(
                     flush=True,
                 )
 
+    hl_train_cache_tag = (
+        str((hl_train.normalization_receipt or {}).get("disk_cache_key") or "")
+        if (use_hitlist_4table and hl_train is not None)
+        else ""
+    )
     nested_sampler: ArrowNestedSetSampler | None = None
     if float(nested_consistency_weight) > 0.0:
         t_ns = time.monotonic()
-        nested_sampler = build_nested_set_sister_sampler(
-            elut_ii, power=0.5, cyclic=bool(cyclic_epoch_sampling), seed=int(seed) + 601
-        )
+        if hl_train_cache_tag and pool_cache_dir is not None:
+            ns_key = f"nested_{hl_train_cache_tag}_n{len(elut_ii)}"
+            ns_arrs, ns_hit = load_or_build_npz_index_cache(
+                pool_cache_dir,
+                ns_key,
+                lambda: {
+                    f"b{i}": arr
+                    for i, arr in enumerate(
+                        build_nested_set_sister_sampler(
+                            elut_ii,
+                            power=0.5,
+                            cyclic=bool(cyclic_epoch_sampling),
+                            seed=int(seed) + 601,
+                        )._buckets
+                    )
+                },
+            )
+            ordered_b = [ns_arrs[f"b{i}"] for i in range(len(ns_arrs))]
+            nested_sampler = ArrowNestedSetSampler(
+                elut_ii,
+                ordered_b,
+                power=0.5,
+                cyclic=bool(cyclic_epoch_sampling),
+                seed=int(seed) + 601,
+            )
+            ns_src = "cache" if ns_hit else "built"
+        else:
+            nested_sampler = build_nested_set_sister_sampler(
+                elut_ii, power=0.5, cyclic=bool(cyclic_epoch_sampling), seed=int(seed) + 601
+            )
+            ns_src = "built"
         print(
-            f"[v6] Built zero-RAM Class II nested-set sister sampler in "
+            f"[v6] Loaded Class II nested-set sister sampler ({ns_src}) in "
             f"{time.monotonic() - t_ns:.1f}s: {len(nested_sampler):,} exact-substring "
             f"pairs across {nested_sampler.num_alleles} monoallelic alleles",
             flush=True,
@@ -5038,26 +5109,84 @@ def run_presto_v6(
     qad_sampler_ii: ArrowQuantAlleleDiffSampler | None = None
     if float(quant_allele_diff_weight) > 0.0:
         t_qad = time.monotonic()
+        qad_srcs: list[str] = []
         if int(quant_allele_diff_pairs_i) > 0:
-            qad_sampler_i = build_quant_allele_diff_sampler(
-                bind_i,
-                quant_endpoints=_aff_q_eps,
-                cyclic=bool(cyclic_epoch_sampling),
-                seed=int(seed) + 602,
-            )
+            if hl_train_cache_tag and pool_cache_dir is not None:
+                q1_key = f"qad_i_{hl_train_cache_tag}_n{len(bind_i)}"
+
+                def _mk_q1() -> dict[str, np.ndarray]:
+                    s1 = build_quant_allele_diff_sampler(
+                        bind_i,
+                        quant_endpoints=_aff_q_eps,
+                        cyclic=bool(cyclic_epoch_sampling),
+                        seed=int(seed) + 602,
+                    )
+                    return {"hard": s1._hard, "general": s1._general}
+
+                q1_arrs, q1_hit = load_or_build_npz_index_cache(pool_cache_dir, q1_key, _mk_q1)
+                qad_sampler_i = ArrowQuantAlleleDiffSampler(
+                    bind_i,
+                    q1_arrs["hard"],
+                    q1_arrs["general"],
+                    cyclic=bool(cyclic_epoch_sampling),
+                    seed=int(seed) + 602,
+                )
+                qad_srcs.append("I:cache" if q1_hit else "I:built")
+            else:
+                qad_sampler_i = build_quant_allele_diff_sampler(
+                    bind_i,
+                    quant_endpoints=_aff_q_eps,
+                    cyclic=bool(cyclic_epoch_sampling),
+                    seed=int(seed) + 602,
+                )
+                qad_srcs.append("I:built")
         if int(quant_allele_diff_pairs_ii) > 0:
-            qad_sampler_ii = build_quant_allele_diff_sampler(
-                bind_ii,
-                quant_endpoints=_aff_q_eps,
-                cyclic=bool(cyclic_epoch_sampling),
-                seed=int(seed) + 603,
-            )
+            if hl_train_cache_tag and pool_cache_dir is not None:
+                q2_key = f"qad_ii_{hl_train_cache_tag}_n{len(bind_ii)}"
+
+                def _mk_q2() -> dict[str, np.ndarray]:
+                    s2 = build_quant_allele_diff_sampler(
+                        bind_ii,
+                        quant_endpoints=_aff_q_eps,
+                        cyclic=bool(cyclic_epoch_sampling),
+                        seed=int(seed) + 603,
+                    )
+                    return {"hard": s2._hard, "general": s2._general}
+
+                q2_arrs, q2_hit = load_or_build_npz_index_cache(pool_cache_dir, q2_key, _mk_q2)
+                qad_sampler_ii = ArrowQuantAlleleDiffSampler(
+                    bind_ii,
+                    q2_arrs["hard"],
+                    q2_arrs["general"],
+                    cyclic=bool(cyclic_epoch_sampling),
+                    seed=int(seed) + 603,
+                )
+                qad_srcs.append("II:cache" if q2_hit else "II:built")
+            else:
+                qad_sampler_ii = build_quant_allele_diff_sampler(
+                    bind_ii,
+                    quant_endpoints=_aff_q_eps,
+                    cyclic=bool(cyclic_epoch_sampling),
+                    seed=int(seed) + 603,
+                )
+                qad_srcs.append("II:built")
         print(
-            f"[v6] Built zero-RAM quant AlleleDiff samplers in {time.monotonic() - t_qad:.1f}s: "
+            f"[v6] Loaded quant AlleleDiff samplers ({','.join(qad_srcs)}) in "
+            f"{time.monotonic() - t_qad:.1f}s: "
             f"ClsI={qad_sampler_i.counts if qad_sampler_i is not None else 'off'} "
             f"ClsII={qad_sampler_ii.counts if qad_sampler_ii is not None else 'off'}",
             flush=True,
         )
+    if (
+        pool_cache_dir is not None
+        and use_hitlist_4table
+        and (
+            bool(locals().get("pool_cache_written", False))
+            or bool(locals().get("ns_src", "") == "built")
+            or any("built" in s for s in locals().get("qad_srcs", ()))
+        )
+    ):
+        _sync_cache_dir(pool_cache_dir)
 
     teacher_pool: TeacherDistillPool | None = None
     eff_teacher_names = tuple(
@@ -5916,12 +6045,23 @@ def run_presto_v6(
         return out_r
 
     init_cap = int(train_exec_plan.initial_micro_cap)
+    sb_skip_max = (
+        max(int(train_exec_plan.sb_skip_ckpt_budget) * 4, 262144)
+        if (bool(use_shared_bank_negatives) and hw_profile.total_vram_gb >= 70.0)
+        else (
+            max(int(train_exec_plan.sb_skip_ckpt_budget) * 2, 65536)
+            if (bool(use_shared_bank_negatives) and hw_profile.total_vram_gb >= 35.0)
+            else 0
+        )
+    )
     micro_ctrl = AdaptiveMicrobatchController(
         init_cap,
         min_cap=64,
         max_cap=16384,
         target_low=float(train_exec_plan.aimd_target_low),
         target_high=float(train_exec_plan.aimd_target_high),
+        sb_skip_ckpt_budget=int(train_exec_plan.sb_skip_ckpt_budget),
+        sb_skip_ckpt_max=int(sb_skip_max),
     )
     micro_cap = micro_ctrl.micro_cap
     telem_path = out_dir / "telemetry.jsonl"
@@ -6423,6 +6563,8 @@ def run_presto_v6(
             else None
         )
         collated_batch_cpu = None
+        fast_peptide_ms_collated_cpu = None
+        apc_cswap_collated_cpu = None
         if bool(use_tensor_collation) and is_v8:
             from presto.data.tensor_batch import collate_observations_to_v8_batch
 
@@ -6445,6 +6587,44 @@ def run_presto_v6(
                     training=True,
                     pin_memory=train_exec_plan.pin_memory,
                 )
+            if fast_peptide_ms_rows and float(fast_peptide_ms_weight) > 0.0:
+                fast_peptide_ms_collated_cpu = collate_observations_to_v8_batch(
+                    fast_peptide_ms_rows,
+                    model,
+                    receptors=(),
+                    compute_receptors=False,
+                    training=True,
+                    pin_memory=train_exec_plan.pin_memory,
+                )
+            if run_aux_step:
+                from presto.training.train_v8 import (
+                    _prepare_apc_contrast_pairs,
+                    _prepare_coreceptor_swap_rows,
+                )
+
+                apc_p_cpu, apc_c_cpu, _ = (
+                    _prepare_apc_contrast_pairs(apc_batch) if apc_batch else ([], [], [])
+                )
+                csw_cpu = (
+                    _prepare_coreceptor_swap_rows(batch)
+                    if (
+                        stg["enable_tcell"]
+                        and float(coreceptor_swap_weight) > 0.0
+                        and not hard_mine_parents
+                        and not hard_groups
+                    )
+                    else []
+                )
+                comb_cpu = apc_p_cpu + apc_c_cpu + csw_cpu
+                if comb_cpu:
+                    apc_cswap_collated_cpu = collate_observations_to_v8_batch(
+                        comb_cpu,
+                        model,
+                        receptors=(),
+                        compute_receptors=False,
+                        training=True,
+                        pin_memory=train_exec_plan.pin_memory,
+                    )
         return {
             "stg": stg,
             "batch": batch,
@@ -6456,6 +6636,7 @@ def run_presto_v6(
             "hard_cache_parents": hard_cache_parents,
             "eff_k_hard": int(eff_k_hard),
             "apc_batch": apc_batch,
+            "apc_cswap_collated": apc_cswap_collated_cpu,
             "focal_g": float(focal_g),
             "mhc_pre_batch": mhc_pre_batch,
             "dia_dda_batch": dia_dda_batch,
@@ -6465,6 +6646,7 @@ def run_presto_v6(
             "indirect_ms_batch": indirect_ms_batch,
             "indirect_assay_batch": indirect_assay_batch,
             "fast_peptide_ms_rows": fast_peptide_ms_rows,
+            "fast_peptide_ms_collated": fast_peptide_ms_collated_cpu,
             "run_aux_step": bool(run_aux_step),
             "aux_weight_mult": float(min(aux_k, 4)) if run_aux_step else 0.0,
             "rng_state": rng.getstate(),
@@ -6482,6 +6664,7 @@ def run_presto_v6(
         hard_cache_parents = payload.get("hard_cache_parents") or []
         eff_k_hard = int(payload["eff_k_hard"])
         apc_batch = payload["apc_batch"]
+        apc_cswap_collated = payload.get("apc_cswap_collated")
         focal_g = float(payload["focal_g"])
         mhc_pre_batch = payload["mhc_pre_batch"]
         dia_dda_batch = payload["dia_dda_batch"]
@@ -6491,6 +6674,7 @@ def run_presto_v6(
         indirect_ms_batch = payload.get("indirect_ms_batch")
         indirect_assay_batch = payload.get("indirect_assay_batch")
         fast_peptide_ms_rows = payload.get("fast_peptide_ms_rows") or []
+        fast_peptide_ms_collated = payload.get("fast_peptide_ms_collated")
         aux_w_mult = float(payload.get("aux_weight_mult", 1.0))
         step_rng_state = payload["rng_state"]
 
@@ -6628,7 +6812,11 @@ def run_presto_v6(
         metrics: dict[str, float] = {}
         for _oom_try in range(6):
             micro_cap = micro_ctrl.micro_cap
-            step_exec_plan = train_exec_plan.backoff_for_oom(_oom_try)
+            step_exec_plan = (
+                train_exec_plan.with_sb_skip_ckpt_budget(micro_ctrl.sb_skip_ckpt_budget)
+                if _oom_try == 0
+                else train_exec_plan.backoff_for_oom(_oom_try)
+            )
             try:
                 if is_v8:
                     metrics = train_step_v8(
@@ -6683,7 +6871,9 @@ def run_presto_v6(
                             indirect_assay_cfg if indirect_assay_cfg.any_enabled else None
                         ),
                         fast_peptide_ms_rows=fast_peptide_ms_rows,
+                        fast_peptide_ms_collated=fast_peptide_ms_collated,
                         fast_peptide_ms_weight=float(fast_peptide_ms_weight),
+                        apc_cswap_collated=apc_cswap_collated,
                         stage_anchor=stage_anchor if stg["stage_id"] >= 3 else None,
                         stage_anchor_weight=(
                             float(stage_anchor_weight) if stg["stage_id"] >= 3 else 0.0
@@ -6748,15 +6938,17 @@ def run_presto_v6(
             else 0.0
         )
         prev_cap = micro_ctrl.micro_cap
+        prev_sb_skip = micro_ctrl.sb_skip_ckpt_budget
         micro_cap = micro_ctrl.on_step_ok(
             peak_vram_gb=step_vram_pk,
             total_vram_gb=vram_gb,
             batch_rows=len(batch),
             micro_batches=int(metrics.get("micro_batches", 1.0)),
         )
-        if micro_cap != prev_cap:
+        if micro_cap != prev_cap or micro_ctrl.sb_skip_ckpt_budget != prev_sb_skip:
             print(
-                f"[v6] AIMD micro_cap {prev_cap} -> {micro_cap} "
+                f"[v6] AIMD micro_cap {prev_cap}->{micro_cap} "
+                f"sb_skip_ckpt {prev_sb_skip}->{micro_ctrl.sb_skip_ckpt_budget} "
                 f"(peak_vram={step_vram_pk:.1f}/{vram_gb:.1f}GB, rows={len(batch)})",
                 flush=True,
             )
@@ -6813,10 +7005,35 @@ def run_presto_v6(
                     flush=True,
                 )
 
+        if step == start_step + 1 and compile_cache_dir is not None and bool(use_torch_compile):
+            # Persist fresh Inductor/Triton compile cache on Modal Volume right after Step 1
+            # so sibling or follow-up containers skip the ~3 min cold compile!
+            _sync_cache_dir(compile_cache_dir)
+
         if step % eval_every_steps == 0 or step == steps:
             opt.zero_grad(set_to_none=True)
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+            # Save & sync trained checkpoint BEFORE running evaluation suites so a downstream
+            # eval probe error can never discard hours of trained weights!
+            ckpt_p = out_dir / "last.pt"
+            ckpt_rng_pre = random.Random()
+            ckpt_rng_pre.setstate(step_rng_state)
+            save_v6_checkpoint(
+                ckpt_p,
+                step=step,
+                run_id=run_id,
+                run_name=run_name,
+                size_preset=size_preset,
+                model_config=asdict(model_cfg),
+                model=model,
+                optimizer=opt,
+                famo=famo,
+                rng=ckpt_rng_pre,
+                val_history=val_hist,
+                ema=ema,
+            )
+            _sync([telem_path, ckpt_p])
             with ema.swap(model):
                 v_rec = evaluate_v6_suites(
                     model,

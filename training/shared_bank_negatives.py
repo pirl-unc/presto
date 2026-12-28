@@ -325,10 +325,11 @@ class SharedBankNegativeEngine:
         k_hard: int = 8,
         bank_size_per_class: int = 56,
         n_disjoint_sets: int = 500,
-        n_sub_banks: int = 2,
+        n_sub_banks: int = 1,
         hard_cache_max_alleles: int = 4096,
         hard_cache_ring_size: int = 64,
         hard_push_topk_per_allele: int = 6,
+        expr_quant_step: float = 0.25,
     ) -> None:
         if k_neg <= 0:
             raise ValueError("k_neg must be > 0")
@@ -341,6 +342,7 @@ class SharedBankNegativeEngine:
         self.n_disjoint_sets = max(1, int(n_disjoint_sets))
         self.n_sub_banks = max(1, int(n_sub_banks))
         self.hard_push_topk_per_allele = max(1, int(hard_push_topk_per_allele))
+        self.expr_quant_step = max(0.0, float(expr_quant_step))
         self.hard_cache = HardDecoyReplayCache(
             max_alleles=hard_cache_max_alleles,
             ring_size=hard_cache_ring_size,
@@ -467,6 +469,55 @@ class SharedBankNegativeEngine:
         rng.shuffle(bank)
         return bank
 
+    @staticmethod
+    def _length_bank_bucket(
+        mhc_class: str,
+        p_len: int,
+        allowed_lengths: Sequence[int] | frozenset[int] | None = None,
+    ) -> tuple[int, ...]:
+        """Exact length for core binders (I: 8..12, II: 12..16), coarse buckets for long tails.
+
+        Prevents drawing 24+ separate rotating length sub-banks for sparse 17..40-mer tails
+        (which dominate sliding-window candidate FLOPs) while preserving exact parent-length
+        competition across all canonical Class I and Class II core peptide lengths.
+        """
+        ln = int(p_len)
+        if str(mhc_class).upper() == "I":
+            if 8 <= ln <= 12:
+                raw: tuple[int, ...] = (ln,)
+            elif ln <= 7:
+                raw = (5, 6, 7)
+            elif ln <= 15:
+                raw = (13, 14, 15)
+            elif ln <= 20:
+                raw = (16, 17, 18, 19, 20)
+            else:
+                raw = tuple(range(21, 41))
+        else:
+            if 12 <= ln <= 16:
+                raw = (ln,)
+            elif ln <= 9:
+                raw = (5, 6, 7, 8, 9)
+            elif ln <= 11:
+                raw = (10, 11)
+            elif ln <= 18:
+                raw = (17, 18)
+            elif ln <= 21:
+                raw = (19, 20, 21)
+            elif ln <= 25:
+                raw = (22, 23, 24, 25)
+            elif ln <= 30:
+                raw = (26, 27, 28, 29, 30)
+            else:
+                raw = tuple(range(31, 41))
+        if allowed_lengths is not None:
+            allow_s = frozenset(int(x) for x in allowed_lengths)
+            filt = tuple(x for x in raw if x in allow_s)
+            if filt:
+                return filt
+            return (ln,)
+        return raw
+
     def build_collated_bank(
         self,
         rows: Sequence[Observation],
@@ -503,7 +554,7 @@ class SharedBankNegativeEngine:
         allele_pos_il: dict[tuple[str, str, bool | None], set[str]] = {}
         slot_sub_bank: list[int] = [0] * n_pos
         group_sub_keys: set[tuple[str, str, int]] = set()
-        group_len_keys: set[tuple[str, str, int, int]] = set()
+        group_len_keys: set[tuple[str, str, int, tuple[int, ...]]] = set()
         n_sb = self.n_sub_banks
         for slot_i, r_i in enumerate(pos_row_indices):
             row = rows[r_i]
@@ -524,7 +575,13 @@ class SharedBankNegativeEngine:
             slot_sub_bank[slot_i] = sb_id
             group_sub_keys.add((mhc_class, prot_key, sb_id))
             if self._parent_length_fraction(mhc_class) > 0.0 and len(row.peptide) > 0:
-                group_len_keys.add((mhc_class, prot_key, sb_id, len(row.peptide)))
+                allowed_cls = (
+                    self.otf.unified_lengths
+                    if self.otf.unified_lengths is not None
+                    else (self.otf.class1_lengths if mhc_class == "I" else self.otf.class2_lengths)
+                )
+                l_bkt = self._length_bank_bucket(mhc_class, len(row.peptide), allowed_cls)
+                group_len_keys.add((mhc_class, prot_key, sb_id, l_bkt))
 
         # Draw distinct rotating disjoint sub-banks per (mhc_class, prot_key, sub_bank_id)
         group_banks: dict[tuple[str, str, int], list[BankDecoyEntry]] = {}
@@ -552,12 +609,11 @@ class SharedBankNegativeEngine:
             used_set.update(e.il_key for e in b_list)
             group_banks[(mhc_class, prot_key, sb_id)] = b_list
 
-        # Draw compact exact-parent-length rotating sub-banks matching OTF's
-        # unified_parent_length_fraction (e.g. 55% exact-length + 45% uniform 5..40) so Class I
-        # 9-mers and Class II 14-16-mers compete against deep same-length decoys while still
-        # sharing identical (decoy, allele) pairs across all same-length positives in the step!
-        len_banks: dict[tuple[str, str, int, int], list[BankDecoyEntry]] = {}
-        for mhc_class, prot_key, sb_id, p_len in sorted(group_len_keys):
+        # Draw compact length-bucketed rotating sub-banks (exact length for core Class I 8..12 &
+        # Class II 12..16; coarse buckets for sparse long tails) so core positives compete against
+        # deep same-length decoys while collapsing long-tail 17..40-mer bank explosions.
+        len_banks: dict[tuple[str, str, int, tuple[int, ...]], list[BankDecoyEntry]] = {}
+        for mhc_class, prot_key, sb_id, l_bkt in sorted(group_len_keys):
             plf = self._parent_length_fraction(mhc_class)
             target_len_n = min(k_neg, max(4, int(round(k_neg * plf)) + 6))
             used_set = seen_by_cls_prot.setdefault((mhc_class, prot_key), set())
@@ -568,7 +624,7 @@ class SharedBankNegativeEngine:
                 set_idx=set_idx,
                 target_size=target_len_n,
                 exclude_il=used_set,
-                lengths_override=(p_len,),
+                lengths_override=l_bkt,
             )
             if len(lb_list) < max(1, target_len_n // 2):
                 lb_list = self._draw_rotating_bank(
@@ -578,10 +634,10 @@ class SharedBankNegativeEngine:
                     set_idx=set_idx,
                     target_size=target_len_n,
                     exclude_il=set(),
-                    lengths_override=(p_len,),
+                    lengths_override=l_bkt,
                 )
             used_set.update(e.il_key for e in lb_list)
-            len_banks[(mhc_class, prot_key, sb_id, p_len)] = lb_list
+            len_banks[(mhc_class, prot_key, sb_id, l_bkt)] = lb_list
 
         # Resolve per-decoy weight schedule matching OTF sampler.
         # NOTE: otf.augment_batch ALREADY applied matched_flank_dropout_p (N/C independently) and
@@ -633,8 +689,13 @@ class SharedBankNegativeEngine:
         mhc4d_to_idx: dict[tuple[str, str, str | None, str | None], int] = {}
         unique_mhc4d: list[tuple[str, str, str | None, str | None]] = []
 
-        pair_to_idx: dict[tuple[int, int], int] = {}
+        # Key binding pairs strictly on (peptide, allele_idx) — NOT (di, allele_idx)!
+        # Intrinsic binding ignores N/C flanks & localization, so deduplicating by peptide
+        # eliminates 2x-4x redundant binding passes caused by parent flank dropout while
+        # remaining 100% bit-identical to independent forward_batch!
+        pair_to_idx: dict[tuple[str, int], int] = {}
         pair_decoy_ids: list[int] = []
+        pair_decoy_flank_score: list[int] = []
         pair_allele_ids: list[int] = []
         unique_pairs_str: list[tuple[str, str, str, bool | None]] = []
 
@@ -671,7 +732,7 @@ class SharedBankNegativeEngine:
         pres_dctx_ids: list[int] = []
         pres_mhc4d_ids: list[int] = []
 
-        dms_to_idx: dict[tuple[int, int], int] = {}
+        dms_to_idx: dict[tuple[str, int], int] = {}
         dms_decoy_ids: list[int] = []
         dms_parent_rows: list[int] = []
 
@@ -709,7 +770,13 @@ class SharedBankNegativeEngine:
             bank = group_banks.get((mhc_class, prot_key, sb_id), ())
             p_len = len(row.peptide)
             plf = self._parent_length_fraction(mhc_class)
-            len_bank = len_banks.get((mhc_class, prot_key, sb_id, p_len), ()) if plf > 0.0 else ()
+            allowed_cls = (
+                self.otf.unified_lengths
+                if self.otf.unified_lengths is not None
+                else (self.otf.class1_lengths if mhc_class == "I" else self.otf.class2_lengths)
+            )
+            l_bkt = self._length_bank_bucket(mhc_class, p_len, allowed_cls)
+            len_bank = len_banks.get((mhc_class, prot_key, sb_id, l_bkt), ()) if plf > 0.0 else ()
 
             # Alleles in this positive's bag + forbidden positive I/L keys
             bag_al_ids: list[int] = []
@@ -826,7 +893,8 @@ class SharedBankNegativeEngine:
                 di = _intern_decoy(entry, mask_n=mask_n, mask_c=mask_c)
                 dec_e = unique_decoys[di]
 
-                # Source expression value (exact match to OTF sampler, incl. empirical fallback!)
+                # Source expression value (exact match to OTF sampler, quantized to compact
+                # log1p(TPM) bins when expr_quant_step > 0 so decoys deduplicate cleanly!)
                 expr_val = 0.0
                 if (
                     use_expr
@@ -839,6 +907,9 @@ class SharedBankNegativeEngine:
                     )
                     if raw_tpm is not None and math.isfinite(float(raw_tpm)):
                         expr_val = math.log1p(max(0.0, float(raw_tpm)))
+                        if expr_val > 0.0 and self.expr_quant_step > 0.0:
+                            q_step = self.expr_quant_step
+                            expr_val = max(q_step, round(expr_val / q_step) * q_step)
                 expr_q = round(expr_val, 4)
 
                 # Mirror parent source_localization when BankDecoyEntry has none (exact match to
@@ -861,8 +932,8 @@ class SharedBankNegativeEngine:
                     dctx_expr_vals_l.append(expr_val)
                     dctx_is_endog_l.append(is_endog_f)
 
-                # Intern (decoy, ms_ctx)
-                dmk = (di, rep_m)
+                # Intern (peptide, ms_ctx) — MS flyability ignores flanks & localization!
+                dmk = (dec_e.peptide, rep_m)
                 dmi = dms_to_idx.get(dmk)
                 if dmi is None:
                     dmi = len(dms_decoy_ids)
@@ -879,17 +950,26 @@ class SharedBankNegativeEngine:
                 else:
                     n_fresh_assigned += 1
 
-                # Intern unique (decoy, allele) binding pairs + (pair, dctx, mhc4d) pres triples
+                # Intern unique (peptide, allele) binding pairs + (pair, dctx, mhc4d) pres triples.
+                # Prefer the fullest-flank BankDecoyEntry as the replay representative for each pair
+                # so hard-decoy replay retains genomic flanks even when a parent had flank dropout!
+                flank_richness = (1 if dec_e.source_n or dec_e.n_terminus else 0) + (
+                    1 if dec_e.source_c or dec_e.c_terminus else 0
+                )
                 for ai, mi in zip(bag_al_ids, bag_m4_ids, strict=True):
-                    pk_i = (di, ai)
+                    pk_i = (dec_e.peptide, ai)
                     pi = pair_to_idx.get(pk_i)
                     if pi is None:
                         pi = len(pair_decoy_ids)
                         pair_to_idx[pk_i] = pi
                         pair_decoy_ids.append(di)
+                        pair_decoy_flank_score.append(flank_richness)
                         pair_allele_ids.append(ai)
                         g1, g2, sc = unique_alleles[ai]
                         unique_pairs_str.append((dec_e.peptide, g1, g2, sc))
+                    elif flank_richness > pair_decoy_flank_score[pi]:
+                        pair_decoy_ids[pi] = di
+                        pair_decoy_flank_score[pi] = flank_richness
 
                     prk = (pi, dci, mi)
                     pri = pres_to_idx.get(prk)

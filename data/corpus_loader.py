@@ -2371,6 +2371,7 @@ def load_hitlist_unified_export(
     il_holdout_modalities: Iterable[str] = (),
     il_holdout_val_mod: int = 10,
     shared_ctx: Any | None = None,
+    cache_dir: str | Path | None = None,
 ) -> HitlistUnifiedExport:
     """Read Hitlist's canonical 4-table lossless export OR Hitlist v2 ``open_release`` (#242).
 
@@ -2431,6 +2432,7 @@ def load_hitlist_unified_export(
             protected=protected,
             stream_postprocess=stream_postprocess,
             shared_ctx=shared_ctx,
+            cache_dir=cache_dir,
         )
     if split_policy not in ("hitlist_native", "presto_canonical_embargo"):
         raise ValueError(

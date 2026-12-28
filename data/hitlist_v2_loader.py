@@ -1193,6 +1193,7 @@ def load_hitlist_v2_release(
     protected: Any | None = None,
     stream_postprocess: Mapping[str, Any] | None = None,
     shared_ctx: HitlistV2SharedContext | None = None,
+    cache_dir: str | Path | None = None,
 ) -> HitlistUnifiedExport:
     """Load a Hitlist v2 ``open_release`` star-schema directory into ``HitlistUnifiedExport``.
 
@@ -1235,6 +1236,44 @@ def load_hitlist_v2_release(
             rel.peptide_mappings,
             proteins_loc_table=_load_protein_localization_columns(d),
         )
+
+    eff_cache_dir = Path(cache_dir) if cache_dir is not None else None
+    cache_key: str | None = None
+    if eff_cache_dir is not None and not is_test_accessed:
+        from .hitlist_v2_cache import compute_hitlist_v2_cache_key, try_load_cached_v2_tables
+
+        cache_key = compute_hitlist_v2_cache_key(d, pol, protected=protected)
+        cached = try_load_cached_v2_tables(eff_cache_dir, cache_key)
+        if cached is not None:
+            c_tables, c_contrasts, c_receipt = cached
+            pp_map_c = dict(stream_postprocess or {})
+            pools_c: dict[str, ArrowObservationPool] = {}
+            total_c = 0
+            for sname, tbl in c_tables.items():
+                pools_c[sname] = _build_columnar_arrow_pool(
+                    tbl,
+                    mhc_objs=mhc_tuple,
+                    mhc_id_to_slot=id_to_slot,
+                    total_in_shard=int(tbl.num_rows),
+                    stream_name=sname,
+                    postprocess=pp_map_c.get(sname),
+                )
+                total_c += int(tbl.num_rows)
+            proteins_path_c = d / "proteins.parquet"
+            return HitlistUnifiedExport(
+                export_dir=d,
+                manifest=manifest,
+                mhc_catalog=mhc_by_id,
+                mhc_tuple=mhc_tuple,
+                mhc_id_to_slot=id_to_slot,
+                streams=pools_c,
+                contrasts_table=c_contrasts,
+                proteomes_path=proteins_path_c if proteins_path_c.is_file() else None,
+                total_loaded_rows=total_c,
+                flank_hydrator=None,
+                normalization_receipt=c_receipt,
+                test_accessed=False,
+            )
 
     excl_pref = tuple(str(s).strip().lower() for s in pol.exclude_mhc_species if str(s).strip())
     excl_mhc_ids = {
@@ -2441,6 +2480,7 @@ def load_hitlist_v2_release(
 
     # Wrap all streams into zero-JSON ArrowObservationPool objects
     pools: dict[str, ArrowObservationPool] = {}
+    merged_tables: dict[str, Any] = {}
     pp_map = dict(stream_postprocess or {})
     total_loaded = 0
     for sname, tbl_list in stream_tables.items():
@@ -2449,6 +2489,7 @@ def load_hitlist_v2_release(
             if len(tbl_list) == 1
             else pa.concat_tables(tbl_list, promote_options="default")
         )
+        merged_tables[sname] = merged
         pools[sname] = _build_columnar_arrow_pool(
             merged,
             mhc_objs=mhc_tuple,
@@ -2468,6 +2509,15 @@ def load_hitlist_v2_release(
             "label_parity": audit_pool_label_parity(pools),
             "within_sample_groups": audit_within_sample_groups(pools),
         }
+    if eff_cache_dir is not None and cache_key and not is_test_accessed:
+        from .hitlist_v2_cache import save_cached_v2_tables
+
+        saved_c = save_cached_v2_tables(
+            eff_cache_dir, cache_key, merged_tables, contrasts_table, receipt
+        )
+        receipt["disk_cache_hit"] = False
+        receipt["disk_cache_written"] = bool(saved_c)
+        receipt["disk_cache_key"] = cache_key
     proteins_path = d / "proteins.parquet"
     return HitlistUnifiedExport(
         export_dir=d,

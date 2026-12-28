@@ -1546,6 +1546,9 @@ class AdaptiveMicrobatchController:
         grow_factor: float = 1.5,
         shrink_factor: float = 0.85,
         probe_interval: int = 5,
+        sb_skip_ckpt_budget: int = 0,
+        sb_skip_ckpt_max: int = 0,
+        sb_skip_ckpt_step: int = 8192,
     ) -> None:
         self.min_cap = max(32, int(min_cap))
         self.max_cap = max(self.min_cap, int(max_cap))
@@ -1557,12 +1560,22 @@ class AdaptiveMicrobatchController:
         self.probe_interval = max(1, int(probe_interval))
         self.micro_cap = self._align(max(self.min_cap, min(self.max_cap, int(initial_cap))))
         self.max_safe_cap = self.max_cap
+        self.sb_skip_ckpt_step = max(1024, int(sb_skip_ckpt_step))
+        self.sb_skip_ckpt_budget = max(0, int(sb_skip_ckpt_budget))
+        self.sb_skip_ckpt_max = max(self.sb_skip_ckpt_budget, int(sb_skip_ckpt_max))
+        self.max_safe_sb_skip_ckpt = self.sb_skip_ckpt_max
         self.oom_count = 0
         self.steps_since_change = 0
 
     def _align(self, val: int) -> int:
         a = self.step_align
         return max(self.min_cap, int(round(val / float(a))) * a)
+
+    def _align_sb(self, val: int) -> int:
+        if val <= 0:
+            return 0
+        a = self.sb_skip_ckpt_step
+        return max(a, int(round(val / float(a))) * a)
 
     def on_step_ok(
         self,
@@ -1572,41 +1585,66 @@ class AdaptiveMicrobatchController:
         batch_rows: int,
         micro_batches: int,
     ) -> int:
-        """Update ``micro_cap`` from observed GPU VRAM utilization; return updated cap."""
+        """Update ``micro_cap`` and ``sb_skip_ckpt_budget`` from observed GPU VRAM."""
         self.steps_since_change += 1
         if total_vram_gb <= 0.0 or peak_vram_gb <= 0.0:
             return self.micro_cap
         frac = peak_vram_gb / total_vram_gb
-        if frac > self.target_high and self.micro_cap > self.min_cap:
-            new_cap = self._align(int(self.micro_cap * self.shrink_factor))
-            if new_cap < self.micro_cap:
-                self.micro_cap = new_cap
+        if frac > self.target_high:
+            changed = False
+            if self.sb_skip_ckpt_budget > 0:
+                shrunk_sb = self._align_sb(int(self.sb_skip_ckpt_budget * 0.75))
+                if shrunk_sb >= self.sb_skip_ckpt_budget:
+                    shrunk_sb = max(0, self.sb_skip_ckpt_budget - self.sb_skip_ckpt_step)
+                self.sb_skip_ckpt_budget = shrunk_sb
+                changed = True
+            if self.micro_cap > self.min_cap:
+                new_cap = self._align(int(self.micro_cap * self.shrink_factor))
+                if new_cap < self.micro_cap:
+                    self.micro_cap = new_cap
+                    changed = True
+            if changed:
                 self.steps_since_change = 0
             return self.micro_cap
-        if (
-            frac < self.target_low
-            and micro_batches > 1
-            and self.micro_cap < min(batch_rows, self.max_safe_cap)
-            and self.steps_since_change >= self.probe_interval
-        ):
-            ceiling = min(max(batch_rows, self.min_cap), self.max_safe_cap)
-            grown = self._align(int(self.micro_cap * self.grow_factor))
-            if grown <= self.micro_cap:
-                grown = self._align(self.micro_cap + self.step_align)
-            new_cap = min(ceiling, grown)
-            if new_cap > self.micro_cap:
-                self.micro_cap = new_cap
-                self.steps_since_change = 0
+        if frac < self.target_low and self.steps_since_change >= self.probe_interval:
+            if micro_batches > 1 and self.micro_cap < min(batch_rows, self.max_safe_cap):
+                ceiling = min(max(batch_rows, self.min_cap), self.max_safe_cap)
+                grown = self._align(int(self.micro_cap * self.grow_factor))
+                if grown <= self.micro_cap:
+                    grown = self._align(self.micro_cap + self.step_align)
+                new_cap = min(ceiling, grown)
+                if new_cap > self.micro_cap:
+                    self.micro_cap = new_cap
+                    self.steps_since_change = 0
+            elif self.sb_skip_ckpt_budget < self.max_safe_sb_skip_ckpt:
+                # Single-chunk microbatch is already saturated; ramp uncheckpointed shared-bank
+                # candidate budget into free VRAM to eliminate redundant backward recomputation!
+                grown_sb = (
+                    self._align_sb(int(self.sb_skip_ckpt_budget * self.grow_factor))
+                    if self.sb_skip_ckpt_budget > 0
+                    else self.sb_skip_ckpt_step
+                )
+                if grown_sb <= self.sb_skip_ckpt_budget:
+                    grown_sb = self.sb_skip_ckpt_budget + self.sb_skip_ckpt_step
+                new_sb = min(self.max_safe_sb_skip_ckpt, grown_sb)
+                if new_sb > self.sb_skip_ckpt_budget:
+                    self.sb_skip_ckpt_budget = new_sb
+                    self.steps_since_change = 0
         return self.micro_cap
 
     def on_oom(self, *, batch_rows: int | None = None) -> int:
-        """Halve ``micro_cap`` and latch ceiling on OOM so retry succeeds cleanly.
+        """Disable skip-ckpt & halve ``micro_cap`` on OOM so retry succeeds cleanly.
 
         When ``batch_rows`` is provided and ``micro_cap >= batch_rows`` (single-chunk OOM),
         immediately drops below ``batch_rows`` (to ``batch_rows // 2``) on the first OOM
         instead of wasting multiple retries halving an over-wide cap above ``batch_rows``.
         """
         self.oom_count += 1
+        if self.sb_skip_ckpt_budget > 0:
+            self.max_safe_sb_skip_ckpt = min(
+                self.max_safe_sb_skip_ckpt, max(0, self.sb_skip_ckpt_budget // 2)
+            )
+            self.sb_skip_ckpt_budget = 0
         prev = self.micro_cap
         eff_prev = prev
         if batch_rows is not None and int(batch_rows) > self.min_cap and prev >= int(batch_rows):

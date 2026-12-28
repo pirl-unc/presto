@@ -3801,12 +3801,13 @@ def compute_v8_fast_peptide_ms_loss(
     model: PrestoV8,
     rows: Sequence[Observation],
     *,
+    collated: Any | None = None,
     defer_metric_sync: bool = False,
 ) -> tuple[torch.Tensor | None, dict[str, Any]]:
     """Fast MHC-free peptide-only MS supervision (bulk digests, MS1, LC-RT, TIMS 1/K0)."""
     if not rows:
         return None, {}
-    out = model.forward_peptide_ms_batch(rows)
+    out = model.forward_peptide_ms_batch(rows, collated=collated)
     mu: torch.Tensor = out["primary_mu"].float()
     dev = mu.device
     dt = mu.dtype
@@ -3959,7 +3960,9 @@ def train_step_v8(
     indirect_assay_batch: Any | None = None,
     indirect_assay_config: Any | None = None,
     fast_peptide_ms_rows: Sequence[Observation] = (),
+    fast_peptide_ms_collated: Any | None = None,
     fast_peptide_ms_weight: float = 0.35,
+    apc_cswap_collated: Any | None = None,
     stage_anchor: StageAnchorRegularizer | None = None,
     stage_anchor_weight: float = 0.0,
     max_grad_norm: float = 5.0,
@@ -4187,7 +4190,10 @@ def train_step_v8(
                 regs_done_in_phase_a = True
                 if fast_peptide_ms_rows and float(fast_peptide_ms_weight) > 0.0:
                     fp_l, fp_m = compute_v8_fast_peptide_ms_loss(
-                        model, fast_peptide_ms_rows, defer_metric_sync=True
+                        model,
+                        fast_peptide_ms_rows,
+                        collated=fast_peptide_ms_collated,
+                        defer_metric_sync=True,
                     )
                     fast_ms_done_in_phase_a = True
                     if fp_l is not None:
@@ -4481,7 +4487,11 @@ def train_step_v8(
     with amp_ctx:
         if apc_pert or cswap_rows:
             comb_rows = apc_pert + apc_ctrl + cswap_rows
-            if fuse_aux_passes:
+            if apc_cswap_collated is not None and len(
+                getattr(apc_cswap_collated, "rows", ())
+            ) == len(comb_rows):
+                comb_out = model.forward_collated(apc_cswap_collated)
+            elif fuse_aux_passes:
                 from ..data.tensor_batch import collate_observations_to_v8_batch
 
                 comb_coll = collate_observations_to_v8_batch(
@@ -4601,7 +4611,10 @@ def train_step_v8(
     if fast_peptide_ms_rows and float(fast_peptide_ms_weight) > 0.0 and not fast_ms_done_in_phase_a:
         with amp_ctx:
             fp_l, fp_m = compute_v8_fast_peptide_ms_loss(
-                model, fast_peptide_ms_rows, defer_metric_sync=True
+                model,
+                fast_peptide_ms_rows,
+                collated=fast_peptide_ms_collated,
+                defer_metric_sync=True,
             )
             w_fp = (float(fast_peptide_ms_weight) * fp_l) if fp_l is not None else None
         if w_fp is not None:

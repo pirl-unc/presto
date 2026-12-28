@@ -514,6 +514,33 @@ class TrainingExecutionPlan:
             binding=self.binding.backoff_for_oom(scale),
         )
 
+    def with_sb_skip_ckpt_budget(self, budget: int) -> TrainingExecutionPlan:
+        """Return a copy with an AIMD-adjusted shared-bank uncheckpointed candidate budget."""
+        b = max(0, int(budget))
+        if b == self.sb_skip_ckpt_budget:
+            return self
+        return TrainingExecutionPlan(
+            hardware=self.hardware,
+            workload=self.workload,
+            amp_mode=self.amp_mode,
+            use_bf16=self.use_bf16,
+            use_fp16=self.use_fp16,
+            use_grad_scaler=self.use_grad_scaler,
+            use_fused_adamw=self.use_fused_adamw,
+            pin_memory=self.pin_memory,
+            prefetch_workers=self.prefetch_workers,
+            allow_torch_compile=self.allow_torch_compile,
+            initial_micro_cap=self.initial_micro_cap,
+            aimd_target_low=self.aimd_target_low,
+            aimd_target_high=self.aimd_target_high,
+            sb_pair_chunk_size=self.sb_pair_chunk_size,
+            sb_pres_chunk_size=self.sb_pres_chunk_size,
+            sb_cand_budget=self.sb_cand_budget,
+            sb_skip_ckpt_budget=b,
+            fuse_shared_bank_phase_a_max_rows=self.fuse_shared_bank_phase_a_max_rows,
+            binding=self.binding,
+        )
+
     def summary(self) -> str:
         return (
             f"hw=[{self.hardware.summary()}] "
@@ -727,6 +754,48 @@ class HardwareRuntimePlanner:
                 return False
         return seen_any
 
+    @staticmethod
+    def configure_persistent_compile_cache(
+        hardware: HardwareProfile,
+        *,
+        volume_root: Any | None = None,
+    ) -> Any | None:
+        """Configure persistent Inductor/Triton compile cache isolated by PyTorch & GPU SM."""
+        if hardware.device_type != "cuda" or not hardware.supports_torch_compile:
+            return None
+        from pathlib import Path
+
+        if str(os.environ.get("PRESTO_DISABLE_COMPILE_CACHE", "")).strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        ):
+            return None
+        env_root = str(os.environ.get("PRESTO_INDUCTOR_CACHE_DIR", "")).strip()
+        if env_root:
+            base = Path(env_root)
+        elif (
+            volume_root is not None
+            and Path(volume_root).is_dir()
+            and os.access(Path(volume_root), os.W_OK)
+        ):
+            base = Path(volume_root) / ".cache" / "presto_compile"
+        else:
+            base = Path.home() / ".cache" / "presto" / "compile"
+        pt_slug = str(torch.__version__).replace("+", "_").replace("/", "_")
+        sub = base / f"pt{pt_slug}_sm{hardware.sm_major}{hardware.sm_minor}"
+        ind_dir = sub / "inductor"
+        tri_dir = sub / "triton"
+        try:
+            ind_dir.mkdir(parents=True, exist_ok=True)
+            tri_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return None
+        os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", str(ind_dir))
+        os.environ.setdefault("TRITON_CACHE_DIR", str(tri_dir))
+        os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
+        return sub
+
     @classmethod
     def probe_hardware(cls, device: torch.device | str | None = "auto") -> HardwareProfile:
         """Capture real hardware capabilities for ``device`` (cached per concrete device)."""
@@ -786,8 +855,9 @@ class HardwareRuntimePlanner:
 
         if hw.device_type == "cuda":
             vpw = hw.usable_vram_gb / wl.effective_memory_scale
-            # Smooth piecewise-linear micro_cap scaling (matches H100 M=10240, H100 L=2560,
-            # A100-40 M=2560, L4-24 M=1024, T4-16 M=512, T4-16 L=256).
+            # Smooth piecewise-linear micro_cap scaling across T4/L4/A100/H100/H200 & model widths.
+            # With exact (peptide, allele) shared-bank deduplication, H100-M fits bs=4096 (~11.5k
+            # rows) and H100-L fits bs=2048 (~5.8k rows) cleanly in 1 fused Phase-A chunk!
             raw_cap = _piecewise_linear(
                 vpw,
                 (
@@ -795,18 +865,18 @@ class HardwareRuntimePlanner:
                     (6.0, 256.0),
                     (12.0, 512.0),
                     (20.0, 1024.0),
-                    (36.0, 2560.0),
-                    (60.0, 8192.0),
-                    (76.0, 10240.0),
-                    (130.0, 12288.0),
+                    (36.0, 6144.0),
+                    (60.0, 10240.0),
+                    (76.0, 12288.0),
+                    (130.0, 16384.0),
                 ),
             )
             init_cap = _align_int(raw_cap, 32, minimum=64, maximum=16384)
             if vpw >= 60.0:
-                fuse_max = 8192 if vpw >= 110.0 else 6400
-                sb_pair, sb_pres, sb_cand, sb_skip = 8192, 131072, 49152, 32768
+                fuse_max = 16384 if vpw >= 110.0 else 12288
+                sb_pair, sb_pres, sb_cand, sb_skip = 8192, 131072, 49152, 65536
             elif vpw >= 30.0:
-                sb_pair, sb_pres, sb_cand, sb_skip, fuse_max = 6144, 65536, 24576, 0, 0
+                sb_pair, sb_pres, sb_cand, sb_skip, fuse_max = 6144, 65536, 32768, 24576, 6400
             elif vpw >= 16.0:
                 sb_pair, sb_pres, sb_cand, sb_skip, fuse_max = 4096, 16384, 16384, 0, 0
             elif vpw >= 8.0:

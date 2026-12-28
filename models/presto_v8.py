@@ -7445,25 +7445,32 @@ class PrestoV8(nn.Module):
     def forward_peptide_ms_batch(
         self,
         rows: Sequence[Observation],
+        *,
+        collated: Any | None = None,
     ) -> dict[str, Any]:
         """Ultra-fast MHC-free forward pass for large peptide-only MS sub-batches.
 
         Supports ``bulk_observation`` (non-MAPP lab protease digests), ``ms_response``,
         ``ms_quantity:retention_time``, and ``ms_quantity:ion_mobility`` without touching
         MHC groove alignment, binding heads, receptor encoders, or cellular context.
+        Accepts an optional pre-collated ``CollatedV8Batch`` (built asynchronously on CPU)
+        so zero Python tokenization, regex, or charge-parsing runs on the GPU thread.
         Matches ``forward_batch(rows, compute_receptors=False)`` numerically to ``<1e-5``.
         """
+        coll_d: Any | None = None
+        if collated is not None:
+            dev = next(self.parameters()).device
+            dt = next(self.parameters()).dtype
+            coll_d = collated.to(dev, non_blocking=True)
+            rows = coll_d.rows
+        else:
+            dev = next(self.parameters()).device
+            dt = next(self.parameters()).dtype
         n = len(rows)
-        dev = next(self.parameters()).device
-        dt = next(self.parameters()).dtype
         if n == 0:
             z0 = torch.zeros((0,), device=dev, dtype=dt)
             return {"n": 0, "primary_mu": z0, "primary_log_var": z0, "ms_det_mu": z0}
 
-        peptide_ms_state = self._encode_ms_peptides([r.peptide for r in rows], None)
-        row_ms_paradigms = [
-            infer_ms_acquisition_paradigm(r.endpoint, r.context.ms_assay) for r in rows
-        ]
         _ms_p_names = ("unknown", "dda", "dia", "targeted")
         _ms_p_to_i = {p: idx for idx, p in enumerate(_ms_p_names)}
         _ms_p_eps = tuple(
@@ -7477,48 +7484,91 @@ class PrestoV8(nn.Module):
             [self.output_types.prior_bias(ep_n, device=dev, dtype=dt) for ep_n in _ms_p_eps],
             dim=0,
         )
-        ms_p_idx_t = torch.tensor(
-            [_ms_p_to_i.get(p, 0) for p in row_ms_paradigms], dtype=torch.long, device=dev
-        )
-        e_ms_base_rows = _ms_base_tbl.index_select(0, ms_p_idx_t)
-        b_ms_base_rows = _ms_bias_tbl.index_select(0, ms_p_idx_t)
-        chg_drop_p = float(self.config.charge_dropout_p) if self.training else 0.0
-        e_ms_mod = self.output_types.embed_ms_assays_batch(
-            [r.context.ms_assay for r in rows], device=dev, dtype=dt
-        )
-        ms_cont_idx: list[int] = []
-        ms_cont_ctxs: list[Any] = []
-        row_eff_charges: list[int | None] = []
-        for r_i, r in enumerate(rows):
-            if r.endpoint.startswith(("ms_", "bulk_")):
-                ms_cont_idx.append(r_i)
-                ms_cont_ctxs.append(r.context)
-            z_chg = _extract_precursor_charge(r)
-            if (
-                z_chg is not None
-                and chg_drop_p > 0.0
-                and r.endpoint == "ms_quantity:ion_mobility"
-                and float(torch.rand((), device="cpu").item()) < chg_drop_p
-            ):
-                z_chg = None
-            row_eff_charges.append(z_chg)
-        if ms_cont_idx:
-            has_ms_cont = any(
-                any(abs(v) > 0.0 for v in ContinuousAssayModulator.extract_normalized_vector(c))
-                for c in ms_cont_ctxs
+        d = int(self.config.d_model)
+        if coll_d is not None:
+            enc_p_ms: dict[str, torch.Tensor] | None = None
+            if not bool(self.config.dedicated_ms_encoder):
+                enc_p_ms, _ = self._encode_all_collated(coll_d.seqs)
+            peptide_ms_state = self._encode_ms_peptides_collated(
+                coll_d.seqs, [r.peptide for r in rows], enc_p_ms
             )
-            if has_ms_cont:
-                ms_c_sub = self.output_types.embed_continuous_batch(
-                    ms_cont_ctxs, device=dev, dtype=dt
+            ms_p_idx_t = coll_d.assays.row_ms_paradigm_ids
+            e_ms_base_rows = _ms_base_tbl.index_select(0, ms_p_idx_t)
+            b_ms_base_rows = _ms_bias_tbl.index_select(0, ms_p_idx_t)
+            e_ms_mod = self.output_types.embed_ms_assays_collated(
+                coll_d.assays.ms_assay_uniq_keys,
+                coll_d.assays.row_ms_assay_ids,
+                device=dev,
+                dtype=dt,
+            )
+            if coll_d.assays.ms_cont_idx is not None and coll_d.assays.ms_cont_feats is not None:
+                ms_c_sub = self.output_types.continuous_mod.forward_tensor(
+                    coll_d.assays.ms_cont_feats.to(dtype=dt)
                 )
                 e_ms_mod = e_ms_mod.index_add(
-                    0,
-                    torch.tensor(ms_cont_idx, dtype=torch.long, device=dev),
-                    ms_c_sub.to(dtype=e_ms_mod.dtype),
+                    0, coll_d.assays.ms_cont_idx, ms_c_sub.to(dtype=e_ms_mod.dtype)
                 )
-        e_ms_charge = self.output_types.embed_precursor_charges_batch(
-            row_eff_charges, device=dev, dtype=dt
-        )
+            if (
+                coll_d.assays.ms_charge_nz_idx is not None
+                and coll_d.assays.ms_charge_nz_feats is not None
+            ):
+                chg_h = self.output_types.charge_mod(
+                    coll_d.assays.ms_charge_nz_feats.to(dtype=dt)
+                ).to(dtype=dt)
+                e_ms_charge = torch.zeros((n, d), device=dev, dtype=dt).index_copy(
+                    0, coll_d.assays.ms_charge_nz_idx, chg_h
+                )
+            else:
+                e_ms_charge = torch.zeros((n, d), device=dev, dtype=dt)
+            row_eff_charges: list[int | None] = list(coll_d.assays.row_eff_charges)
+            row_ms_paradigms: list[str] = []
+        else:
+            peptide_ms_state = self._encode_ms_peptides([r.peptide for r in rows], None)
+            row_ms_paradigms = [
+                infer_ms_acquisition_paradigm(r.endpoint, r.context.ms_assay) for r in rows
+            ]
+            ms_p_idx_t = torch.tensor(
+                [_ms_p_to_i.get(p, 0) for p in row_ms_paradigms], dtype=torch.long, device=dev
+            )
+            e_ms_base_rows = _ms_base_tbl.index_select(0, ms_p_idx_t)
+            b_ms_base_rows = _ms_bias_tbl.index_select(0, ms_p_idx_t)
+            chg_drop_p = float(self.config.charge_dropout_p) if self.training else 0.0
+            e_ms_mod = self.output_types.embed_ms_assays_batch(
+                [r.context.ms_assay for r in rows], device=dev, dtype=dt
+            )
+            ms_cont_idx: list[int] = []
+            ms_cont_ctxs: list[Any] = []
+            row_eff_charges = []
+            for r_i, r in enumerate(rows):
+                if r.endpoint.startswith(("ms_", "bulk_")):
+                    ms_cont_idx.append(r_i)
+                    ms_cont_ctxs.append(r.context)
+                z_chg = _extract_precursor_charge(r)
+                if (
+                    z_chg is not None
+                    and chg_drop_p > 0.0
+                    and r.endpoint == "ms_quantity:ion_mobility"
+                    and float(torch.rand((), device="cpu").item()) < chg_drop_p
+                ):
+                    z_chg = None
+                row_eff_charges.append(z_chg)
+            if ms_cont_idx:
+                has_ms_cont = any(
+                    any(abs(v) > 0.0 for v in ContinuousAssayModulator.extract_normalized_vector(c))
+                    for c in ms_cont_ctxs
+                )
+                if has_ms_cont:
+                    ms_c_sub = self.output_types.embed_continuous_batch(
+                        ms_cont_ctxs, device=dev, dtype=dt
+                    )
+                    e_ms_mod = e_ms_mod.index_add(
+                        0,
+                        torch.tensor(ms_cont_idx, dtype=torch.long, device=dev),
+                        ms_c_sub.to(dtype=e_ms_mod.dtype),
+                    )
+            e_ms_charge = self.output_types.embed_precursor_charges_batch(
+                row_eff_charges, device=dev, dtype=dt
+            )
         ms_flyability_logit, ms_flyability_logvar = self.readout(
             peptide_ms_state,
             e_ms_base_rows,
@@ -7527,54 +7577,82 @@ class PrestoV8(nn.Module):
             prior_bias=b_ms_base_rows,
         )
 
-        ms_resp_rows: list[int] = []
-        bulk_rows_i: list[int] = []
-        im_rows_i: list[int] = []
-        ms_qty_rows: list[tuple[int, str]] = []
-        for r_i, row in enumerate(rows):
-            ep = row.endpoint
-            if ep == "ms_response":
-                ms_resp_rows.append(r_i)
-            elif ep == "bulk_observation" or ep.startswith("bulk_quantity:"):
-                if is_mapp_proteasome_observation(row):
-                    raise ValueError(
-                        "forward_peptide_ms_batch expects laboratory bulk_observation, not MAPP"
-                    )
-                bulk_rows_i.append(r_i)
-            elif ep.startswith("ms_quantity:"):
-                dom = ep.split(":", 1)[1].lower()
-                if dom.startswith(("retention_time", "rt")):
-                    ms_qty_rows.append((r_i, "ms_retention_time"))
-                elif dom.startswith(("ion_mobility", "im", "inv_k0")):
-                    if self.im_phys_head is not None:
-                        im_rows_i.append(r_i)
+        cg_fast = coll_d.groups if (coll_d is not None and coll_d.groups is not None) else None
+        if cg_fast is not None:
+            ms_resp_rows = list(cg_fast.ms_flyability_rows)
+            bulk_rows_i = (
+                list(cg_fast.lab_bulk_rows)
+                if self.lab_digestion_head is not None
+                else list(cg_fast.endog_bulk_rows)
+            )
+            im_rows_i = list(cg_fast.ms_ion_mobility_rows)
+            ms_qty_rows = list(cg_fast.ms_quantity_rows)
+        else:
+            ms_resp_rows = []
+            bulk_rows_i = []
+            im_rows_i = []
+            ms_qty_rows = []
+            for r_i, row in enumerate(rows):
+                ep = row.endpoint
+                if ep == "ms_response":
+                    ms_resp_rows.append(r_i)
+                elif ep == "bulk_observation" or ep.startswith("bulk_quantity:"):
+                    if is_mapp_proteasome_observation(row):
+                        raise ValueError(
+                            "forward_peptide_ms_batch expects laboratory bulk_observation, not MAPP"
+                        )
+                    bulk_rows_i.append(r_i)
+                elif ep.startswith("ms_quantity:"):
+                    dom = ep.split(":", 1)[1].lower()
+                    if dom.startswith(("retention_time", "rt")):
+                        ms_qty_rows.append((r_i, "ms_retention_time"))
+                    elif dom.startswith(("ion_mobility", "im", "inv_k0")):
+                        if self.im_phys_head is not None:
+                            im_rows_i.append(r_i)
+                        else:
+                            ms_qty_rows.append((r_i, "ms_ion_mobility"))
                     else:
-                        ms_qty_rows.append((r_i, "ms_ion_mobility"))
+                        mp = row_ms_paradigms[r_i]
+                        ep_c = f"elution_quantity_{mp}" if mp != "unknown" else "elution_quantity"
+                        ms_qty_rows.append((r_i, ep_c))
                 else:
-                    mp = row_ms_paradigms[r_i]
-                    ep_c = f"elution_quantity_{mp}" if mp != "unknown" else "elution_quantity"
-                    ms_qty_rows.append((r_i, ep_c))
-            else:
-                raise ValueError(f"Unsupported endpoint for forward_peptide_ms_batch: {ep!r}")
+                    raise ValueError(f"Unsupported endpoint for forward_peptide_ms_batch: {ep!r}")
 
         idx_chunks: list[list[int]] = []
         mu_chunks: list[torch.Tensor] = []
         lv_chunks: list[torch.Tensor] = []
 
         if ms_resp_rows:
-            ii = torch.tensor(ms_resp_rows, dtype=torch.long, device=dev)
+            ii = (
+                cg_fast.ms_flyability_t
+                if (cg_fast is not None and cg_fast.ms_flyability_t is not None)
+                else torch.tensor(ms_resp_rows, dtype=torch.long, device=dev)
+            )
             idx_chunks.append(ms_resp_rows)
             mu_chunks.append(ms_flyability_logit.index_select(0, ii))
             lv_chunks.append(ms_flyability_logvar.index_select(0, ii))
 
         if bulk_rows_i:
-            ii = torch.tensor(bulk_rows_i, dtype=torch.long, device=dev)
-            b_obs = [rows[r_i] for r_i in bulk_rows_i]
-            if self.lab_digestion_head is not None:
-                dig_mu, dig_lv = self.lab_digestion_head.forward_observations(
-                    b_obs, device=dev, dtype=dt
+            ii = (
+                cg_fast.lab_bulk_t
+                if (
+                    cg_fast is not None
+                    and self.lab_digestion_head is not None
+                    and cg_fast.lab_bulk_t is not None
                 )
+                else torch.tensor(bulk_rows_i, dtype=torch.long, device=dev)
+            )
+            if self.lab_digestion_head is not None:
+                if coll_d is not None and coll_d.junctions.lab_digestion is not None:
+                    dig_mu, dig_lv = self.lab_digestion_head.forward_tensors(
+                        coll_d.junctions.lab_digestion, dtype=dt
+                    )
+                else:
+                    dig_mu, dig_lv = self.lab_digestion_head.forward_observations(
+                        [rows[r_i] for r_i in bulk_rows_i], device=dev, dtype=dt
+                    )
             else:
+                b_obs = [rows[r_i] for r_i in bulk_rows_i]
                 # Legacy fallback when separate_lab_digestion=False
                 z_junc = self._encode_processing_junctions(b_obs, device=dev, dtype=dt)
                 z_ctx_b = self.ctx_encoder.forward_batch(b_obs, {}, device=dev, dtype=dt)
@@ -7608,15 +7686,22 @@ class PrestoV8(nn.Module):
 
         if im_rows_i:
             assert self.im_phys_head is not None
-            ii = torch.tensor(im_rows_i, dtype=torch.long, device=dev)
-            phi_im = torch.tensor(
-                [
-                    _peptide_im_physics_features(rows[r_i].peptide, row_eff_charges[r_i])
-                    for r_i in im_rows_i
-                ],
-                device=dev,
-                dtype=dt,
+            ii = (
+                cg_fast.ms_ion_mobility_t
+                if (cg_fast is not None and cg_fast.ms_ion_mobility_t is not None)
+                else torch.tensor(im_rows_i, dtype=torch.long, device=dev)
             )
+            if coll_d is not None and coll_d.assays.im_phys_feats is not None:
+                phi_im = coll_d.assays.im_phys_feats.to(dtype=dt)
+            else:
+                phi_im = torch.tensor(
+                    [
+                        _peptide_im_physics_features(rows[r_i].peptide, row_eff_charges[r_i])
+                        for r_i in im_rows_i
+                    ],
+                    device=dev,
+                    dtype=dt,
+                )
             im_mu, im_lv = self.im_phys_head(
                 peptide_ms_state.index_select(0, ii), phi_im, e_ms_mod.index_select(0, ii)
             )
@@ -7626,7 +7711,11 @@ class PrestoV8(nn.Module):
 
         if ms_qty_rows:
             r_ids = [x[0] for x in ms_qty_rows]
-            ii = torch.tensor(r_ids, dtype=torch.long, device=dev)
+            ii = (
+                cg_fast.ms_quantity_t
+                if (cg_fast is not None and cg_fast.ms_quantity_t is not None)
+                else torch.tensor(r_ids, dtype=torch.long, device=dev)
+            )
             mq_mu, mq_lv = self._readout_ms_head(
                 peptide_ms_state.index_select(0, ii),
                 [ep_c for _, ep_c in ms_qty_rows],
@@ -7655,6 +7744,7 @@ class PrestoV8(nn.Module):
         *,
         return_shared_bank_cache: bool = False,
         return_aux_cache: bool = False,
+        compute_tcell_candidates: bool = True,
     ) -> dict[str, Any]:
         """Execute ``forward_batch`` directly from a pre-collated ``CollatedV8Batch``."""
         dev = next(self.parameters()).device
@@ -7662,6 +7752,7 @@ class PrestoV8(nn.Module):
         return self.forward_batch(
             coll_dev.rows,
             compute_receptors=bool(coll_dev.compute_receptors),
+            compute_tcell_candidates=bool(compute_tcell_candidates),
             surface_only=bool(coll_dev.surface_only),
             collated=coll_dev,
             return_shared_bank_cache=return_shared_bank_cache,
@@ -7674,6 +7765,7 @@ class PrestoV8(nn.Module):
         *,
         receptors: Sequence[str | ReceptorInput] = STANDARD_RECEPTOR_BUNDLE,
         compute_receptors: bool = True,
+        compute_tcell_candidates: bool = True,
         surface_only: bool = False,
         collated: Any | None = None,
         return_shared_bank_cache: bool = False,
@@ -9136,7 +9228,7 @@ class PrestoV8(nn.Module):
         # Optional eval-time candidate-level receptor recognition summary
         receptor_recognition_candidates: dict[str, Any] | None = None
         if (
-            compute_receptors
+            compute_tcell_candidates
             and n_cands > 0
             and (not self.training)
             and binding_outputs is not None
@@ -9430,6 +9522,16 @@ class PrestoV8(nn.Module):
                         e0 += 1
                     pair_slices.append((s0, e0, c_acc))
                     s0 = e0
+                # Merge tiny trailing slice (<128 pairs) into previous slice when within 1.25x
+                # candidate budget to eliminate degenerate 1-pair torch.compile shape guards!
+                if len(pair_slices) >= 2:
+                    ps_prev, pe_prev, pc_prev = pair_slices[-2]
+                    ps_last, pe_last, pc_last = pair_slices[-1]
+                    if (pe_last - ps_last) < 128 and (pc_prev + pc_last) <= int(
+                        eff_cand_budget * 1.25
+                    ):
+                        pair_slices[-2] = (ps_prev, pe_last, pc_prev + pc_last)
+                        pair_slices.pop()
 
             if skip_ckpt_budget is not None:
                 eff_skip_ckpt_budget = max(0, int(skip_ckpt_budget))
@@ -9443,9 +9545,20 @@ class PrestoV8(nn.Module):
                 )
                 eff_skip_ckpt_budget = max(0, int(sb_plan_sk.sb_skip_ckpt_budget))
             unckpt_cands_used = 0
+            _sb_width_buckets = (10, 12, 16, 20, 24, 32, 40)
+            full_raw_w = (
+                int(cb_full.pair_pep_raw_ids.size(1)) if cb_full.pair_pep_raw_ids is not None else 0
+            )
             for s0, e0, c_slice in pair_slices:
                 sl_pairs = cb_full.unique_pairs[s0:e0]
-                max_p_sl = max(1, max(len(p[0]) for p in sl_pairs))
+                raw_max_p_sl = max(1, max(len(p[0]) for p in sl_pairs))
+                # Snap slice peptide width to fixed bucket widths so torch.compile sees <=7 shapes
+                max_p_sl = next(
+                    (b for b in _sb_width_buckets if b >= raw_max_p_sl),
+                    raw_max_p_sl,
+                )
+                if full_raw_w > 0:
+                    max_p_sl = min(max_p_sl, full_raw_w)
                 cb_sl = CollatedBindingPairs(
                     n_cands=e0 - s0,
                     unique_pairs=sl_pairs,
