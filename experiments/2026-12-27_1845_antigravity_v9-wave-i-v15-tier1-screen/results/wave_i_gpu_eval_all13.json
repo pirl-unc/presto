@@ -1,0 +1,6049 @@
+{
+  "observed_gpu": "NVIDIA H100 80GB HBM3 (79.19 GB)",
+  "requested_gpu": "H100!",
+  "test_accessed": false,
+  "n_apc_contrast_val": 19281,
+  "n_w11_phys_val": 4840,
+  "n_ref10k_peps": 10000,
+  "cal_alleles": [
+    "HLA-A*01:01",
+    "HLA-A*02:01",
+    "HLA-A*03:01",
+    "HLA-A*11:01",
+    "HLA-A*24:02",
+    "HLA-A*29:02",
+    "HLA-A*33:01",
+    "HLA-B*07:02",
+    "HLA-B*07:06",
+    "HLA-B*08:01",
+    "HLA-B*13:01",
+    "HLA-B*18:01",
+    "HLA-B*27:02",
+    "HLA-B*27:05",
+    "HLA-B*35:01",
+    "HLA-B*40:02",
+    "HLA-B*44:02",
+    "HLA-B*45:01",
+    "HLA-B*51:01",
+    "HLA-B*57:01",
+    "HLA-C*02:02",
+    "HLA-C*03:03",
+    "HLA-C*03:04",
+    "HLA-C*04:01",
+    "HLA-C*05:01",
+    "HLA-C*06:02",
+    "HLA-C*07:01",
+    "HLA-C*07:02",
+    "HLA-C*07:06",
+    "HLA-C*08:02"
+  ],
+  "arms": {
+    "I0": {
+      "ckpt_rel_path": "runplz/d65608f358704e5fa9d69ff0d70ade2e/I0_anchor_G1_v15_1k_bs1024_s42__M_5.3M__s42__0a113db0/last.pt",
+      "meta": {
+        "step": 1000,
+        "run_id": "I0_anchor_G1_v15_1k_bs1024_s42__M_5.3M__s42__0a113db0",
+        "used_ema": true,
+        "groove_grid_mode": "binding_groove",
+        "n_grid_slots": 87,
+        "direct_pocket_bilinear": true,
+        "params": 13853963
+      },
+      "elapsed_sec": 46.2,
+      "apc_contrast_val": {
+        "n_pairs": 19281,
+        "n_exact": 15584,
+        "n_censored_loss": 2261,
+        "n_censored_gain": 1436,
+        "frac_nonzero_pred_delta": 1.0,
+        "mean_abs_pred_fc": 0.6381,
+        "rmse_log2_fc": 1.6871,
+        "mean_pred_fc_exact": 0.5738,
+        "mean_target_fc_exact": -0.2188,
+        "spearman": 0.2119,
+        "pearson": 0.204,
+        "sign_accuracy_ge_0_5": 0.4864,
+        "mean_pred_fc_censored_loss": 0.6496,
+        "mean_pred_fc_censored_gain": 0.9121,
+        "censored_gain_vs_loss_auroc": 0.6416,
+        "n_p2_pro": 7686,
+        "n_p2_ala": 6044,
+        "p2_pro_pred_mean": 0.3604,
+        "p2_ala_pred_mean": 0.627,
+        "p2_ala_minus_pro_pred_gap": 0.2666,
+        "p2_pro_vs_ala_auroc": 0.6699,
+        "p2_pro_tgt_mean_exact": -0.7603,
+        "p2_ala_tgt_mean_exact": 0.1291,
+        "p2_ala_minus_pro_tgt_gap_exact": 0.8894,
+        "by_dataset": {
+          "chen_2020_b51_erap1_kd": {
+            "n_pairs": 19281,
+            "n_exact": 15584,
+            "n_censored_loss": 2261,
+            "n_censored_gain": 1436,
+            "frac_nonzero_pred_delta": 1.0,
+            "mean_abs_pred_fc": 0.6381,
+            "rmse_log2_fc": 1.6871,
+            "mean_pred_fc_exact": 0.5738,
+            "mean_target_fc_exact": -0.2188,
+            "spearman": 0.2119,
+            "pearson": 0.204,
+            "sign_accuracy_ge_0_5": 0.4864,
+            "mean_pred_fc_censored_loss": 0.6496,
+            "mean_pred_fc_censored_gain": 0.9121,
+            "censored_gain_vs_loss_auroc": 0.6416,
+            "n_p2_pro": 7686,
+            "n_p2_ala": 6044,
+            "p2_pro_pred_mean": 0.3604,
+            "p2_ala_pred_mean": 0.627,
+            "p2_ala_minus_pro_pred_gap": 0.2666,
+            "p2_pro_vs_ala_auroc": 0.6699,
+            "p2_pro_tgt_mean_exact": -0.7603,
+            "p2_ala_tgt_mean_exact": 0.1291,
+            "p2_ala_minus_pro_tgt_gap_exact": 0.8894
+          }
+        }
+      },
+      "wave11_rt_im_val": {
+        "rt_val_within_run_spearman": 0.9424,
+        "im_val_within_run_spearman": 0.8336,
+        "im_val_rmse_inv_k0": 0.1557,
+        "im_val_no_charge_spearman": 0.8336,
+        "im_val_no_charge_rmse_inv_k0": 0.1557
+      },
+      "register_accuracy": {
+        "pdb151_train_fit_diagnostic": {
+          "orig": {
+            "n": 151.0,
+            "top1_exact": 0.9933774834437086,
+            "within_1": 1.0,
+            "mean_norm_entropy": 0.008072635761589403,
+            "mean_top1_p": 0.9935641655629134
+          },
+          "+5rand_N": {
+            "n": 151.0,
+            "top1_exact": 0.9668874172185431,
+            "within_1": 0.9735099337748344,
+            "mean_norm_entropy": 0.10186621192052975,
+            "mean_top1_p": 0.9368523178807945
+          },
+          "+5rand_C": {
+            "n": 151.0,
+            "top1_exact": 0.9867549668874173,
+            "within_1": 0.9933774834437086,
+            "mean_norm_entropy": 0.0848748344370861,
+            "mean_top1_p": 0.946199105960265
+          },
+          "split_warning": "151/151 crystal records in crystal-registers-v41.jsonl.gz are labeled split='train' and supervised by --use-crystal-registers; training-fit diagnostic ONLY, not held-out structural generalization."
+        },
+        "val244_teacher_agreement": {
+          "note": "Held-out validation peptides compared against NetMHCIIpan 4.3 teacher cores (not experimental crystal structures).",
+          "n": 244,
+          "agree_exact": 0.8074,
+          "within_1": 0.8648,
+          "mean_norm_entropy": 0.3785,
+          "mean_top1_p": 0.7048,
+          "by_locus": {
+            "DRB1": 0.8186,
+            "DRB345": 0.75
+          }
+        }
+      },
+      "calibration": {
+        "unlabeled_pooled_mean": -2.6705,
+        "unlabeled_pooled_std": 0.7136,
+        "tsamerge_unlabeled_gamma": 1.6231,
+        "ref_mhcflurry_std": 1.34,
+        "ref_bigmhc_std": 2.5,
+        "unlabeled_by_locus": {
+          "HLA-A": {
+            "n_alleles": 7,
+            "mean": -2.5876,
+            "std": 0.7525,
+            "p98": -0.3532,
+            "p99": 0.3934
+          },
+          "HLA-B": {
+            "n_alleles": 13,
+            "mean": -2.5644,
+            "std": 0.6905,
+            "p98": -0.5978,
+            "p99": 0.1446
+          },
+          "HLA-C": {
+            "n_alleles": 10,
+            "mean": -2.8665,
+            "std": 0.6736,
+            "p98": -0.9869,
+            "p99": -0.4503
+          }
+        },
+        "guo_val_part_b_I_fixed_b0": {
+          "T": 0.5115,
+          "intercept": 0.0,
+          "raw_nll": 0.09722,
+          "cal_nll": 0.05525,
+          "raw_ece": 0.07078,
+          "cal_ece": 0.01849
+        },
+        "guo_val_part_b_I_free_b": {
+          "T": 0.7766,
+          "intercept": -2.3694,
+          "raw_nll": 0.09722,
+          "cal_nll": 0.03318,
+          "raw_ece": 0.07078,
+          "cal_ece": 0.00131
+        },
+        "guo_val_part_b_I_by_locus": {
+          "HLA-A": {
+            "n": 6300,
+            "n_pos": 63,
+            "fixed_b0": {
+              "T": 0.524,
+              "intercept": 0.0,
+              "raw_nll": 0.1039,
+              "cal_nll": 0.06308,
+              "raw_ece": 0.07542,
+              "cal_ece": 0.02344
+            },
+            "free_b": {
+              "T": 0.7975,
+              "intercept": -2.5375,
+              "raw_nll": 0.1039,
+              "cal_nll": 0.0337,
+              "raw_ece": 0.07542,
+              "cal_ece": 0.00285
+            }
+          },
+          "HLA-B": {
+            "n": 9500,
+            "n_pos": 95,
+            "fixed_b0": {
+              "T": 0.5066,
+              "intercept": 0.0,
+              "raw_nll": 0.09695,
+              "cal_nll": 0.05357,
+              "raw_ece": 0.07051,
+              "cal_ece": 0.01668
+            },
+            "free_b": {
+              "T": 0.7754,
+              "intercept": -2.2959,
+              "raw_nll": 0.09695,
+              "cal_nll": 0.03411,
+              "raw_ece": 0.07051,
+              "cal_ece": 0.0017
+            }
+          },
+          "HLA-C": {
+            "n": 1500,
+            "n_pos": 15,
+            "fixed_b0": {
+              "T": 0.4756,
+              "intercept": 0.0,
+              "raw_nll": 0.07088,
+              "cal_nll": 0.03257,
+              "raw_ece": 0.05389,
+              "cal_ece": 0.00935
+            },
+            "free_b": {
+              "T": 0.6562,
+              "intercept": -1.8989,
+              "raw_nll": 0.07088,
+              "cal_nll": 0.02372,
+              "raw_ece": 0.05389,
+              "cal_ece": 0.00326
+            }
+          }
+        },
+        "per_allele_ref10k": {
+          "HLA-A*01:01": {
+            "mean": -2.7608,
+            "std": 0.6123,
+            "p50": -2.8427,
+            "p98": -1.2579,
+            "p99": -0.649,
+            "p99_5": 0.0523
+          },
+          "HLA-A*02:01": {
+            "mean": -2.413,
+            "std": 0.7571,
+            "p50": -2.5404,
+            "p98": 0.0059,
+            "p99": 0.617,
+            "p99_5": 1.2134
+          },
+          "HLA-A*03:01": {
+            "mean": -2.5937,
+            "std": 0.7875,
+            "p50": -2.7608,
+            "p98": -0.2847,
+            "p99": 0.3999,
+            "p99_5": 0.934
+          },
+          "HLA-A*11:01": {
+            "mean": -2.48,
+            "std": 0.822,
+            "p50": -2.6565,
+            "p98": 0.0005,
+            "p99": 0.6681,
+            "p99_5": 1.2632
+          },
+          "HLA-A*24:02": {
+            "mean": -2.5735,
+            "std": 0.6671,
+            "p50": -2.6727,
+            "p98": -0.5927,
+            "p99": 0.1679,
+            "p99_5": 1.0008
+          },
+          "HLA-A*29:02": {
+            "mean": -2.7162,
+            "std": 0.7822,
+            "p50": -2.8842,
+            "p98": -0.4319,
+            "p99": 0.4045,
+            "p99_5": 1.1579
+          },
+          "HLA-A*33:01": {
+            "mean": -2.5758,
+            "std": 0.7578,
+            "p50": -2.7197,
+            "p98": -0.2143,
+            "p99": 0.5273,
+            "p99_5": 1.0112
+          },
+          "HLA-B*07:02": {
+            "mean": -2.5147,
+            "std": 0.7675,
+            "p50": -2.6579,
+            "p98": -0.1755,
+            "p99": 0.5194,
+            "p99_5": 1.1854
+          },
+          "HLA-B*07:06": {
+            "mean": -2.6998,
+            "std": 0.698,
+            "p50": -2.82,
+            "p98": -0.7284,
+            "p99": -0.0647,
+            "p99_5": 0.6224
+          },
+          "HLA-B*08:01": {
+            "mean": -2.5245,
+            "std": 0.7501,
+            "p50": -2.6603,
+            "p98": -0.2917,
+            "p99": 0.317,
+            "p99_5": 0.7383
+          },
+          "HLA-B*13:01": {
+            "mean": -2.4998,
+            "std": 0.6668,
+            "p50": -2.6125,
+            "p98": -0.616,
+            "p99": -0.075,
+            "p99_5": 0.3878
+          },
+          "HLA-B*18:01": {
+            "mean": -2.6743,
+            "std": 0.5357,
+            "p50": -2.7297,
+            "p98": -1.3179,
+            "p99": -0.7937,
+            "p99_5": -0.1575
+          },
+          "HLA-B*27:02": {
+            "mean": -2.6543,
+            "std": 0.738,
+            "p50": -2.7994,
+            "p98": -0.4515,
+            "p99": 0.4149,
+            "p99_5": 1.1598
+          },
+          "HLA-B*27:05": {
+            "mean": -2.4854,
+            "std": 0.725,
+            "p50": -2.614,
+            "p98": -0.3107,
+            "p99": 0.6133,
+            "p99_5": 1.1728
+          },
+          "HLA-B*35:01": {
+            "mean": -2.5385,
+            "std": 0.6441,
+            "p50": -2.6265,
+            "p98": -0.7939,
+            "p99": -0.0646,
+            "p99_5": 0.7068
+          },
+          "HLA-B*40:02": {
+            "mean": -2.4791,
+            "std": 0.7318,
+            "p50": -2.6118,
+            "p98": -0.3012,
+            "p99": 0.5589,
+            "p99_5": 1.3104
+          },
+          "HLA-B*44:02": {
+            "mean": -2.4785,
+            "std": 0.6006,
+            "p50": -2.5639,
+            "p98": -0.9094,
+            "p99": -0.1081,
+            "p99_5": 0.768
+          },
+          "HLA-B*45:01": {
+            "mean": -2.5619,
+            "std": 0.5531,
+            "p50": -2.625,
+            "p98": -1.0279,
+            "p99": -0.4703,
+            "p99_5": 0.1932
+          },
+          "HLA-B*51:01": {
+            "mean": -2.6747,
+            "std": 0.5923,
+            "p50": -2.7423,
+            "p98": -1.14,
+            "p99": -0.6274,
+            "p99_5": -0.0748
+          },
+          "HLA-B*57:01": {
+            "mean": -2.5516,
+            "std": 0.8419,
+            "p50": -2.7189,
+            "p98": 0.0206,
+            "p99": 0.7954,
+            "p99_5": 1.5276
+          },
+          "HLA-C*02:02": {
+            "mean": -2.8118,
+            "std": 0.6787,
+            "p50": -2.9306,
+            "p98": -0.8972,
+            "p99": -0.3453,
+            "p99_5": 0.1583
+          },
+          "HLA-C*03:03": {
+            "mean": -2.5523,
+            "std": 0.6765,
+            "p50": -2.647,
+            "p98": -0.7037,
+            "p99": -0.1331,
+            "p99_5": 0.4549
+          },
+          "HLA-C*03:04": {
+            "mean": -2.5729,
+            "std": 0.6815,
+            "p50": -2.67,
+            "p98": -0.722,
+            "p99": -0.1166,
+            "p99_5": 0.4415
+          },
+          "HLA-C*04:01": {
+            "mean": -2.9473,
+            "std": 0.5338,
+            "p50": -3.003,
+            "p98": -1.5873,
+            "p99": -1.2107,
+            "p99_5": -0.7359
+          },
+          "HLA-C*05:01": {
+            "mean": -2.9792,
+            "std": 0.6571,
+            "p50": -3.079,
+            "p98": -1.15,
+            "p99": -0.5665,
+            "p99_5": 0.0016
+          },
+          "HLA-C*06:02": {
+            "mean": -2.9359,
+            "std": 0.6506,
+            "p50": -3.0448,
+            "p98": -1.0539,
+            "p99": -0.5194,
+            "p99_5": -0.0577
+          },
+          "HLA-C*07:01": {
+            "mean": -2.9811,
+            "std": 0.6892,
+            "p50": -3.1135,
+            "p98": -0.9178,
+            "p99": -0.3172,
+            "p99_5": 0.1526
+          },
+          "HLA-C*07:02": {
+            "mean": -2.9674,
+            "std": 0.5965,
+            "p50": -3.0537,
+            "p98": -1.268,
+            "p99": -0.7803,
+            "p99_5": -0.3408
+          },
+          "HLA-C*07:06": {
+            "mean": -2.9811,
+            "std": 0.6892,
+            "p50": -3.1128,
+            "p98": -0.9165,
+            "p99": -0.3162,
+            "p99_5": 0.1507
+          },
+          "HLA-C*08:02": {
+            "mean": -2.9358,
+            "std": 0.6746,
+            "p50": -3.044,
+            "p98": -1.0714,
+            "p99": -0.5305,
+            "p99_5": 0.0438
+          }
+        }
+      }
+    },
+    "I1": {
+      "ckpt_rel_path": "runplz/483cc9bbd8a249b4a2360922cd855a12/I1_arch_G3_pairformer_v15_1k_bs1024_s42__M_5.3M__s42__7258d96e/last.pt",
+      "meta": {
+        "step": 1000,
+        "run_id": "I1_arch_G3_pairformer_v15_1k_bs1024_s42__M_5.3M__s42__7258d96e",
+        "used_ema": true,
+        "groove_grid_mode": "binding_groove",
+        "n_grid_slots": 87,
+        "direct_pocket_bilinear": true,
+        "params": 18201875
+      },
+      "elapsed_sec": 68.5,
+      "apc_contrast_val": {
+        "n_pairs": 19281,
+        "n_exact": 15584,
+        "n_censored_loss": 2261,
+        "n_censored_gain": 1436,
+        "frac_nonzero_pred_delta": 1.0,
+        "mean_abs_pred_fc": 0.5876,
+        "rmse_log2_fc": 1.6856,
+        "mean_pred_fc_exact": 0.5488,
+        "mean_target_fc_exact": -0.2188,
+        "spearman": 0.1594,
+        "pearson": 0.154,
+        "sign_accuracy_ge_0_5": 0.4632,
+        "mean_pred_fc_censored_loss": 0.5962,
+        "mean_pred_fc_censored_gain": 0.767,
+        "censored_gain_vs_loss_auroc": 0.6187,
+        "n_p2_pro": 7686,
+        "n_p2_ala": 6044,
+        "p2_pro_pred_mean": 0.4264,
+        "p2_ala_pred_mean": 0.6028,
+        "p2_ala_minus_pro_pred_gap": 0.1765,
+        "p2_pro_vs_ala_auroc": 0.6331,
+        "p2_pro_tgt_mean_exact": -0.7603,
+        "p2_ala_tgt_mean_exact": 0.1291,
+        "p2_ala_minus_pro_tgt_gap_exact": 0.8894,
+        "by_dataset": {
+          "chen_2020_b51_erap1_kd": {
+            "n_pairs": 19281,
+            "n_exact": 15584,
+            "n_censored_loss": 2261,
+            "n_censored_gain": 1436,
+            "frac_nonzero_pred_delta": 1.0,
+            "mean_abs_pred_fc": 0.5876,
+            "rmse_log2_fc": 1.6856,
+            "mean_pred_fc_exact": 0.5488,
+            "mean_target_fc_exact": -0.2188,
+            "spearman": 0.1594,
+            "pearson": 0.154,
+            "sign_accuracy_ge_0_5": 0.4632,
+            "mean_pred_fc_censored_loss": 0.5962,
+            "mean_pred_fc_censored_gain": 0.767,
+            "censored_gain_vs_loss_auroc": 0.6187,
+            "n_p2_pro": 7686,
+            "n_p2_ala": 6044,
+            "p2_pro_pred_mean": 0.4264,
+            "p2_ala_pred_mean": 0.6028,
+            "p2_ala_minus_pro_pred_gap": 0.1765,
+            "p2_pro_vs_ala_auroc": 0.6331,
+            "p2_pro_tgt_mean_exact": -0.7603,
+            "p2_ala_tgt_mean_exact": 0.1291,
+            "p2_ala_minus_pro_tgt_gap_exact": 0.8894
+          }
+        }
+      },
+      "wave11_rt_im_val": {
+        "rt_val_within_run_spearman": 0.9477,
+        "im_val_within_run_spearman": 0.8319,
+        "im_val_rmse_inv_k0": 0.1488,
+        "im_val_no_charge_spearman": 0.8319,
+        "im_val_no_charge_rmse_inv_k0": 0.1488
+      },
+      "register_accuracy": {
+        "pdb151_train_fit_diagnostic": {
+          "orig": {
+            "n": 151.0,
+            "top1_exact": 0.9933774834437086,
+            "within_1": 1.0,
+            "mean_norm_entropy": 0.011449291390728474,
+            "mean_top1_p": 0.9917625298013247
+          },
+          "+5rand_N": {
+            "n": 151.0,
+            "top1_exact": 0.8741721854304636,
+            "within_1": 0.8807947019867549,
+            "mean_norm_entropy": 0.14301653642384102,
+            "mean_top1_p": 0.8898823841059603
+          },
+          "+5rand_C": {
+            "n": 151.0,
+            "top1_exact": 0.9403973509933775,
+            "within_1": 0.9403973509933775,
+            "mean_norm_entropy": 0.10249319867549665,
+            "mean_top1_p": 0.9155172913907285
+          },
+          "split_warning": "151/151 crystal records in crystal-registers-v41.jsonl.gz are labeled split='train' and supervised by --use-crystal-registers; training-fit diagnostic ONLY, not held-out structural generalization."
+        },
+        "val244_teacher_agreement": {
+          "note": "Held-out validation peptides compared against NetMHCIIpan 4.3 teacher cores (not experimental crystal structures).",
+          "n": 244,
+          "agree_exact": 0.873,
+          "within_1": 0.9221,
+          "mean_norm_entropy": 0.3435,
+          "mean_top1_p": 0.7626,
+          "by_locus": {
+            "DRB1": 0.8824,
+            "DRB345": 0.825
+          }
+        }
+      },
+      "calibration": {
+        "unlabeled_pooled_mean": -2.7745,
+        "unlabeled_pooled_std": 0.7369,
+        "tsamerge_unlabeled_gamma": 1.5719,
+        "ref_mhcflurry_std": 1.34,
+        "ref_bigmhc_std": 2.5,
+        "unlabeled_by_locus": {
+          "HLA-A": {
+            "n_alleles": 7,
+            "mean": -2.725,
+            "std": 0.79,
+            "p98": -0.4462,
+            "p99": 0.3366
+          },
+          "HLA-B": {
+            "n_alleles": 13,
+            "mean": -2.7126,
+            "std": 0.7467,
+            "p98": -0.5464,
+            "p99": 0.1838
+          },
+          "HLA-C": {
+            "n_alleles": 10,
+            "mean": -2.8895,
+            "std": 0.6688,
+            "p98": -1.1361,
+            "p99": -0.6503
+          }
+        },
+        "guo_val_part_b_I_fixed_b0": {
+          "T": 0.5336,
+          "intercept": 0.0,
+          "raw_nll": 0.0945,
+          "cal_nll": 0.05805,
+          "raw_ece": 0.06714,
+          "cal_ece": 0.02001
+        },
+        "guo_val_part_b_I_free_b": {
+          "T": 0.8228,
+          "intercept": -2.4373,
+          "raw_nll": 0.0945,
+          "cal_nll": 0.03362,
+          "raw_ece": 0.06714,
+          "cal_ece": 0.00157
+        },
+        "guo_val_part_b_I_by_locus": {
+          "HLA-A": {
+            "n": 6300,
+            "n_pos": 63,
+            "fixed_b0": {
+              "T": 0.5644,
+              "intercept": 0.0,
+              "raw_nll": 0.10276,
+              "cal_nll": 0.06979,
+              "raw_ece": 0.0722,
+              "cal_ece": 0.02686
+            },
+            "free_b": {
+              "T": 0.8814,
+              "intercept": -2.7236,
+              "raw_nll": 0.10276,
+              "cal_nll": 0.03377,
+              "raw_ece": 0.0722,
+              "cal_ece": 0.00192
+            }
+          },
+          "HLA-B": {
+            "n": 9500,
+            "n_pos": 95,
+            "fixed_b0": {
+              "T": 0.5156,
+              "intercept": 0.0,
+              "raw_nll": 0.09137,
+              "cal_nll": 0.05266,
+              "raw_ece": 0.065,
+              "cal_ece": 0.01635
+            },
+            "free_b": {
+              "T": 0.7892,
+              "intercept": -2.2338,
+              "raw_nll": 0.09137,
+              "cal_nll": 0.03426,
+              "raw_ece": 0.065,
+              "cal_ece": 0.00263
+            }
+          },
+          "HLA-C": {
+            "n": 1500,
+            "n_pos": 15,
+            "fixed_b0": {
+              "T": 0.495,
+              "intercept": 0.0,
+              "raw_nll": 0.07959,
+              "cal_nll": 0.04109,
+              "raw_ece": 0.05958,
+              "cal_ece": 0.01418
+            },
+            "free_b": {
+              "T": 0.6696,
+              "intercept": -2.1676,
+              "raw_nll": 0.07959,
+              "cal_nll": 0.02544,
+              "raw_ece": 0.05958,
+              "cal_ece": 0.00404
+            }
+          }
+        },
+        "per_allele_ref10k": {
+          "HLA-A*01:01": {
+            "mean": -2.9624,
+            "std": 0.6706,
+            "p50": -3.046,
+            "p98": -1.2758,
+            "p99": -0.6332,
+            "p99_5": 0.0009
+          },
+          "HLA-A*02:01": {
+            "mean": -2.5535,
+            "std": 0.7835,
+            "p50": -2.6801,
+            "p98": -0.1504,
+            "p99": 0.5088,
+            "p99_5": 1.0598
+          },
+          "HLA-A*03:01": {
+            "mean": -2.5852,
+            "std": 0.8097,
+            "p50": -2.7353,
+            "p98": -0.2096,
+            "p99": 0.5391,
+            "p99_5": 1.2102
+          },
+          "HLA-A*11:01": {
+            "mean": -2.6257,
+            "std": 0.839,
+            "p50": -2.7843,
+            "p98": -0.0808,
+            "p99": 0.8337,
+            "p99_5": 1.585
+          },
+          "HLA-A*24:02": {
+            "mean": -2.8163,
+            "std": 0.7263,
+            "p50": -2.944,
+            "p98": -0.8551,
+            "p99": 0.093,
+            "p99_5": 1.0515
+          },
+          "HLA-A*29:02": {
+            "mean": -2.8325,
+            "std": 0.8367,
+            "p50": -3.0252,
+            "p98": -0.4143,
+            "p99": 0.3003,
+            "p99_5": 0.9261
+          },
+          "HLA-A*33:01": {
+            "mean": -2.6995,
+            "std": 0.7629,
+            "p50": -2.8438,
+            "p98": -0.4723,
+            "p99": 0.1664,
+            "p99_5": 0.8493
+          },
+          "HLA-B*07:02": {
+            "mean": -2.5891,
+            "std": 0.7303,
+            "p50": -2.6978,
+            "p98": -0.4943,
+            "p99": 0.2808,
+            "p99_5": 0.9752
+          },
+          "HLA-B*07:06": {
+            "mean": -2.6537,
+            "std": 0.7266,
+            "p50": -2.775,
+            "p98": -0.6012,
+            "p99": 0.2307,
+            "p99_5": 1.0009
+          },
+          "HLA-B*08:01": {
+            "mean": -2.6477,
+            "std": 0.8021,
+            "p50": -2.8027,
+            "p98": -0.2166,
+            "p99": 0.4245,
+            "p99_5": 0.9102
+          },
+          "HLA-B*13:01": {
+            "mean": -2.6323,
+            "std": 0.8057,
+            "p50": -2.7958,
+            "p98": -0.3138,
+            "p99": 0.206,
+            "p99_5": 0.859
+          },
+          "HLA-B*18:01": {
+            "mean": -3.0393,
+            "std": 0.688,
+            "p50": -3.1533,
+            "p98": -1.1064,
+            "p99": -0.3136,
+            "p99_5": 0.3534
+          },
+          "HLA-B*27:02": {
+            "mean": -2.8011,
+            "std": 0.7513,
+            "p50": -2.9335,
+            "p98": -0.7031,
+            "p99": 0.2963,
+            "p99_5": 1.2881
+          },
+          "HLA-B*27:05": {
+            "mean": -2.5325,
+            "std": 0.7513,
+            "p50": -2.651,
+            "p98": -0.4417,
+            "p99": 0.4445,
+            "p99_5": 1.3273
+          },
+          "HLA-B*35:01": {
+            "mean": -2.7312,
+            "std": 0.7507,
+            "p50": -2.8518,
+            "p98": -0.6427,
+            "p99": 0.1323,
+            "p99_5": 0.9324
+          },
+          "HLA-B*40:02": {
+            "mean": -2.6779,
+            "std": 0.6557,
+            "p50": -2.7726,
+            "p98": -0.856,
+            "p99": 0.2216,
+            "p99_5": 0.9078
+          },
+          "HLA-B*44:02": {
+            "mean": -2.7007,
+            "std": 0.6865,
+            "p50": -2.8058,
+            "p98": -0.831,
+            "p99": 0.1036,
+            "p99_5": 1.2645
+          },
+          "HLA-B*45:01": {
+            "mean": -2.6909,
+            "std": 0.6538,
+            "p50": -2.7973,
+            "p98": -0.5375,
+            "p99": 0.0536,
+            "p99_5": 0.5787
+          },
+          "HLA-B*51:01": {
+            "mean": -2.7621,
+            "std": 0.6952,
+            "p50": -2.866,
+            "p98": -0.8488,
+            "p99": -0.3626,
+            "p99_5": 0.1577
+          },
+          "HLA-B*57:01": {
+            "mean": -2.8055,
+            "std": 0.8526,
+            "p50": -2.9595,
+            "p98": -0.205,
+            "p99": 0.6931,
+            "p99_5": 1.4145
+          },
+          "HLA-C*02:02": {
+            "mean": -2.8602,
+            "std": 0.6506,
+            "p50": -2.943,
+            "p98": -1.131,
+            "p99": -0.7412,
+            "p99_5": -0.3759
+          },
+          "HLA-C*03:03": {
+            "mean": -2.695,
+            "std": 0.6709,
+            "p50": -2.7767,
+            "p98": -0.9538,
+            "p99": -0.3865,
+            "p99_5": 0.2513
+          },
+          "HLA-C*03:04": {
+            "mean": -2.6606,
+            "std": 0.6638,
+            "p50": -2.7414,
+            "p98": -0.968,
+            "p99": -0.3717,
+            "p99_5": 0.2383
+          },
+          "HLA-C*04:01": {
+            "mean": -2.9715,
+            "std": 0.5303,
+            "p50": -3.032,
+            "p98": -1.6216,
+            "p99": -1.1855,
+            "p99_5": -0.7181
+          },
+          "HLA-C*05:01": {
+            "mean": -2.8699,
+            "std": 0.7231,
+            "p50": -2.98,
+            "p98": -0.8658,
+            "p99": -0.2964,
+            "p99_5": 0.3289
+          },
+          "HLA-C*06:02": {
+            "mean": -2.9382,
+            "std": 0.6456,
+            "p50": -3.0274,
+            "p98": -1.2864,
+            "p99": -0.7703,
+            "p99_5": -0.271
+          },
+          "HLA-C*07:01": {
+            "mean": -2.9127,
+            "std": 0.6672,
+            "p50": -3.0079,
+            "p98": -1.1248,
+            "p99": -0.6634,
+            "p99_5": -0.2147
+          },
+          "HLA-C*07:02": {
+            "mean": -3.208,
+            "std": 0.5703,
+            "p50": -3.2764,
+            "p98": -1.7628,
+            "p99": -1.3399,
+            "p99_5": -0.9788
+          },
+          "HLA-C*07:06": {
+            "mean": -2.9127,
+            "std": 0.6672,
+            "p50": -3.0079,
+            "p98": -1.1248,
+            "p99": -0.6634,
+            "p99_5": -0.2147
+          },
+          "HLA-C*08:02": {
+            "mean": -2.8661,
+            "std": 0.7203,
+            "p50": -2.977,
+            "p98": -0.8572,
+            "p99": -0.2417,
+            "p99_5": 0.2605
+          }
+        }
+      }
+    },
+    "I2": {
+      "ckpt_rel_path": "runplz/c8ce931a199d43c2a8ef4a059f61924a/I2_arch_G0_sliding_v15_1k_bs1024_s42__M_5.3M__s42__a0bfd075/last.pt",
+      "meta": {
+        "step": 1000,
+        "run_id": "I2_arch_G0_sliding_v15_1k_bs1024_s42__M_5.3M__s42__a0bfd075",
+        "used_ema": true,
+        "groove_grid_mode": "binding_groove",
+        "n_grid_slots": 87,
+        "direct_pocket_bilinear": true,
+        "params": 12199435
+      },
+      "elapsed_sec": 37.4,
+      "apc_contrast_val": {
+        "n_pairs": 19281,
+        "n_exact": 15584,
+        "n_censored_loss": 2261,
+        "n_censored_gain": 1436,
+        "frac_nonzero_pred_delta": 1.0,
+        "mean_abs_pred_fc": 0.4404,
+        "rmse_log2_fc": 1.536,
+        "mean_pred_fc_exact": 0.1265,
+        "mean_target_fc_exact": -0.2188,
+        "spearman": 0.2099,
+        "pearson": 0.1979,
+        "sign_accuracy_ge_0_5": 0.5837,
+        "mean_pred_fc_censored_loss": 0.187,
+        "mean_pred_fc_censored_gain": 0.4484,
+        "censored_gain_vs_loss_auroc": 0.6331,
+        "n_p2_pro": 7686,
+        "n_p2_ala": 6044,
+        "p2_pro_pred_mean": -0.1479,
+        "p2_ala_pred_mean": 0.1396,
+        "p2_ala_minus_pro_pred_gap": 0.2874,
+        "p2_pro_vs_ala_auroc": 0.6845,
+        "p2_pro_tgt_mean_exact": -0.7603,
+        "p2_ala_tgt_mean_exact": 0.1291,
+        "p2_ala_minus_pro_tgt_gap_exact": 0.8894,
+        "by_dataset": {
+          "chen_2020_b51_erap1_kd": {
+            "n_pairs": 19281,
+            "n_exact": 15584,
+            "n_censored_loss": 2261,
+            "n_censored_gain": 1436,
+            "frac_nonzero_pred_delta": 1.0,
+            "mean_abs_pred_fc": 0.4404,
+            "rmse_log2_fc": 1.536,
+            "mean_pred_fc_exact": 0.1265,
+            "mean_target_fc_exact": -0.2188,
+            "spearman": 0.2099,
+            "pearson": 0.1979,
+            "sign_accuracy_ge_0_5": 0.5837,
+            "mean_pred_fc_censored_loss": 0.187,
+            "mean_pred_fc_censored_gain": 0.4484,
+            "censored_gain_vs_loss_auroc": 0.6331,
+            "n_p2_pro": 7686,
+            "n_p2_ala": 6044,
+            "p2_pro_pred_mean": -0.1479,
+            "p2_ala_pred_mean": 0.1396,
+            "p2_ala_minus_pro_pred_gap": 0.2874,
+            "p2_pro_vs_ala_auroc": 0.6845,
+            "p2_pro_tgt_mean_exact": -0.7603,
+            "p2_ala_tgt_mean_exact": 0.1291,
+            "p2_ala_minus_pro_tgt_gap_exact": 0.8894
+          }
+        }
+      },
+      "wave11_rt_im_val": {
+        "rt_val_within_run_spearman": 0.9336,
+        "im_val_within_run_spearman": 0.8306,
+        "im_val_rmse_inv_k0": 0.152,
+        "im_val_no_charge_spearman": 0.8306,
+        "im_val_no_charge_rmse_inv_k0": 0.152
+      },
+      "register_accuracy": {
+        "pdb151_train_fit_diagnostic": {
+          "orig": {
+            "n": 151.0,
+            "top1_exact": 0.9933774834437086,
+            "within_1": 1.0,
+            "mean_norm_entropy": 0.008732688741721853,
+            "mean_top1_p": 0.9930697019867548
+          },
+          "+5rand_N": {
+            "n": 151.0,
+            "top1_exact": 0.9933774834437086,
+            "within_1": 1.0,
+            "mean_norm_entropy": 0.06386385430463576,
+            "mean_top1_p": 0.9649442450331124
+          },
+          "+5rand_C": {
+            "n": 151.0,
+            "top1_exact": 0.9867549668874173,
+            "within_1": 0.9933774834437086,
+            "mean_norm_entropy": 0.05223019205298013,
+            "mean_top1_p": 0.966391324503311
+          },
+          "split_warning": "151/151 crystal records in crystal-registers-v41.jsonl.gz are labeled split='train' and supervised by --use-crystal-registers; training-fit diagnostic ONLY, not held-out structural generalization."
+        },
+        "val244_teacher_agreement": {
+          "note": "Held-out validation peptides compared against NetMHCIIpan 4.3 teacher cores (not experimental crystal structures).",
+          "n": 244,
+          "agree_exact": 0.8484,
+          "within_1": 0.9221,
+          "mean_norm_entropy": 0.435,
+          "mean_top1_p": 0.6561,
+          "by_locus": {
+            "DRB1": 0.8578,
+            "DRB345": 0.8
+          }
+        }
+      },
+      "calibration": {
+        "unlabeled_pooled_mean": -2.5594,
+        "unlabeled_pooled_std": 0.6921,
+        "tsamerge_unlabeled_gamma": 1.6735,
+        "ref_mhcflurry_std": 1.34,
+        "ref_bigmhc_std": 2.5,
+        "unlabeled_by_locus": {
+          "HLA-A": {
+            "n_alleles": 7,
+            "mean": -2.5013,
+            "std": 0.7746,
+            "p98": -0.2133,
+            "p99": 0.5749
+          },
+          "HLA-B": {
+            "n_alleles": 13,
+            "mean": -2.5182,
+            "std": 0.6776,
+            "p98": -0.6244,
+            "p99": 0.0472
+          },
+          "HLA-C": {
+            "n_alleles": 10,
+            "mean": -2.6537,
+            "std": 0.6378,
+            "p98": -0.9197,
+            "p99": -0.4108
+          }
+        },
+        "guo_val_part_b_I_fixed_b0": {
+          "T": 0.5108,
+          "intercept": 0.0,
+          "raw_nll": 0.10632,
+          "cal_nll": 0.06259,
+          "raw_ece": 0.07817,
+          "cal_ece": 0.02321
+        },
+        "guo_val_part_b_I_free_b": {
+          "T": 0.7877,
+          "intercept": -2.5767,
+          "raw_nll": 0.10632,
+          "cal_nll": 0.03306,
+          "raw_ece": 0.07817,
+          "cal_ece": 0.00139
+        },
+        "guo_val_part_b_I_by_locus": {
+          "HLA-A": {
+            "n": 6300,
+            "n_pos": 63,
+            "fixed_b0": {
+              "T": 0.5282,
+              "intercept": 0.0,
+              "raw_nll": 0.11291,
+              "cal_nll": 0.07118,
+              "raw_ece": 0.08244,
+              "cal_ece": 0.02789
+            },
+            "free_b": {
+              "T": 0.8323,
+              "intercept": -2.7901,
+              "raw_nll": 0.11291,
+              "cal_nll": 0.03318,
+              "raw_ece": 0.08244,
+              "cal_ece": 0.00329
+            }
+          },
+          "HLA-B": {
+            "n": 9500,
+            "n_pos": 95,
+            "fixed_b0": {
+              "T": 0.5002,
+              "intercept": 0.0,
+              "raw_nll": 0.10487,
+              "cal_nll": 0.05922,
+              "raw_ece": 0.07711,
+              "cal_ece": 0.02074
+            },
+            "free_b": {
+              "T": 0.7703,
+              "intercept": -2.4362,
+              "raw_nll": 0.10487,
+              "cal_nll": 0.03411,
+              "raw_ece": 0.07711,
+              "cal_ece": 0.00128
+            }
+          },
+          "HLA-C": {
+            "n": 1500,
+            "n_pos": 15,
+            "fixed_b0": {
+              "T": 0.4963,
+              "intercept": 0.0,
+              "raw_nll": 0.08784,
+              "cal_nll": 0.04728,
+              "raw_ece": 0.06799,
+              "cal_ece": 0.01922
+            },
+            "free_b": {
+              "T": 0.6527,
+              "intercept": -2.4942,
+              "raw_nll": 0.08784,
+              "cal_nll": 0.02382,
+              "raw_ece": 0.06799,
+              "cal_ece": 0.00562
+            }
+          }
+        },
+        "per_allele_ref10k": {
+          "HLA-A*01:01": {
+            "mean": -2.7077,
+            "std": 0.6114,
+            "p50": -2.7836,
+            "p98": -1.2277,
+            "p99": -0.6708,
+            "p99_5": 0.1781
+          },
+          "HLA-A*02:01": {
+            "mean": -2.2557,
+            "std": 0.803,
+            "p50": -2.4074,
+            "p98": 0.225,
+            "p99": 0.8459,
+            "p99_5": 1.4315
+          },
+          "HLA-A*03:01": {
+            "mean": -2.4675,
+            "std": 0.8484,
+            "p50": -2.644,
+            "p98": 0.1828,
+            "p99": 0.9478,
+            "p99_5": 1.7558
+          },
+          "HLA-A*11:01": {
+            "mean": -2.4224,
+            "std": 0.9052,
+            "p50": -2.617,
+            "p98": 0.5153,
+            "p99": 1.3101,
+            "p99_5": 1.9368
+          },
+          "HLA-A*24:02": {
+            "mean": -2.487,
+            "std": 0.6157,
+            "p50": -2.5677,
+            "p98": -0.8116,
+            "p99": -0.0017,
+            "p99_5": 0.7774
+          },
+          "HLA-A*29:02": {
+            "mean": -2.5723,
+            "std": 0.7792,
+            "p50": -2.7248,
+            "p98": -0.3705,
+            "p99": 0.3047,
+            "p99_5": 0.9145
+          },
+          "HLA-A*33:01": {
+            "mean": -2.5967,
+            "std": 0.7291,
+            "p50": -2.7224,
+            "p98": -0.6262,
+            "p99": -0.0123,
+            "p99_5": 0.6153
+          },
+          "HLA-B*07:02": {
+            "mean": -2.5535,
+            "std": 0.6468,
+            "p50": -2.6529,
+            "p98": -0.6558,
+            "p99": -0.107,
+            "p99_5": 0.375
+          },
+          "HLA-B*07:06": {
+            "mean": -2.6506,
+            "std": 0.5968,
+            "p50": -2.7318,
+            "p98": -0.9662,
+            "p99": -0.401,
+            "p99_5": 0.0542
+          },
+          "HLA-B*08:01": {
+            "mean": -2.5141,
+            "std": 0.6934,
+            "p50": -2.6282,
+            "p98": -0.5726,
+            "p99": -0.0468,
+            "p99_5": 0.3599
+          },
+          "HLA-B*13:01": {
+            "mean": -2.3414,
+            "std": 0.8138,
+            "p50": -2.482,
+            "p98": 0.0924,
+            "p99": 0.5962,
+            "p99_5": 1.1093
+          },
+          "HLA-B*18:01": {
+            "mean": -2.6271,
+            "std": 0.5824,
+            "p50": -2.6967,
+            "p98": -1.1641,
+            "p99": -0.482,
+            "p99_5": 0.2569
+          },
+          "HLA-B*27:02": {
+            "mean": -2.5506,
+            "std": 0.6141,
+            "p50": -2.6296,
+            "p98": -0.9441,
+            "p99": -0.259,
+            "p99_5": 0.4286
+          },
+          "HLA-B*27:05": {
+            "mean": -2.3597,
+            "std": 0.6448,
+            "p50": -2.4469,
+            "p98": -0.618,
+            "p99": 0.0194,
+            "p99_5": 0.6897
+          },
+          "HLA-B*35:01": {
+            "mean": -2.5339,
+            "std": 0.6177,
+            "p50": -2.5982,
+            "p98": -0.9698,
+            "p99": -0.4142,
+            "p99_5": 0.0763
+          },
+          "HLA-B*40:02": {
+            "mean": -2.4574,
+            "std": 0.7096,
+            "p50": -2.5483,
+            "p98": -0.2893,
+            "p99": 0.5132,
+            "p99_5": 1.482
+          },
+          "HLA-B*44:02": {
+            "mean": -2.4669,
+            "std": 0.6758,
+            "p50": -2.5568,
+            "p98": -0.625,
+            "p99": 0.161,
+            "p99_5": 1.0618
+          },
+          "HLA-B*45:01": {
+            "mean": -2.4878,
+            "std": 0.6317,
+            "p50": -2.5668,
+            "p98": -0.7658,
+            "p99": 0.1859,
+            "p99_5": 1.069
+          },
+          "HLA-B*51:01": {
+            "mean": -2.7651,
+            "std": 0.6131,
+            "p50": -2.8317,
+            "p98": -1.1753,
+            "p99": -0.7039,
+            "p99_5": -0.2617
+          },
+          "HLA-B*57:01": {
+            "mean": -2.428,
+            "std": 0.7983,
+            "p50": -2.567,
+            "p98": -0.137,
+            "p99": 0.6906,
+            "p99_5": 1.5315
+          },
+          "HLA-C*02:02": {
+            "mean": -2.6542,
+            "std": 0.6547,
+            "p50": -2.7606,
+            "p98": -0.8526,
+            "p99": -0.281,
+            "p99_5": 0.2757
+          },
+          "HLA-C*03:03": {
+            "mean": -2.4262,
+            "std": 0.6726,
+            "p50": -2.5257,
+            "p98": -0.5589,
+            "p99": -0.0367,
+            "p99_5": 0.5518
+          },
+          "HLA-C*03:04": {
+            "mean": -2.4423,
+            "std": 0.6679,
+            "p50": -2.5408,
+            "p98": -0.5845,
+            "p99": -0.0571,
+            "p99_5": 0.5247
+          },
+          "HLA-C*04:01": {
+            "mean": -2.8031,
+            "std": 0.5803,
+            "p50": -2.8734,
+            "p98": -1.2421,
+            "p99": -0.735,
+            "p99_5": -0.2293
+          },
+          "HLA-C*05:01": {
+            "mean": -2.7828,
+            "std": 0.715,
+            "p50": -2.9111,
+            "p98": -0.6405,
+            "p99": -0.01,
+            "p99_5": 0.5444
+          },
+          "HLA-C*06:02": {
+            "mean": -2.7946,
+            "std": 0.5653,
+            "p50": -2.8688,
+            "p98": -1.2986,
+            "p99": -0.9061,
+            "p99_5": -0.6157
+          },
+          "HLA-C*07:01": {
+            "mean": -2.5977,
+            "std": 0.5561,
+            "p50": -2.664,
+            "p98": -1.125,
+            "p99": -0.7307,
+            "p99_5": -0.4105
+          },
+          "HLA-C*07:02": {
+            "mean": -2.7373,
+            "std": 0.5028,
+            "p50": -2.7855,
+            "p98": -1.406,
+            "p99": -1.1082,
+            "p99_5": -0.7964
+          },
+          "HLA-C*07:06": {
+            "mean": -2.5977,
+            "std": 0.5561,
+            "p50": -2.664,
+            "p98": -1.1252,
+            "p99": -0.7307,
+            "p99_5": -0.4088
+          },
+          "HLA-C*08:02": {
+            "mean": -2.7013,
+            "std": 0.7292,
+            "p50": -2.8335,
+            "p98": -0.5282,
+            "p99": 0.0853,
+            "p99_5": 0.5651
+          }
+        }
+      }
+    },
+    "I3": {
+      "ckpt_rel_path": "runplz/3a3ad60951334f22847f9df1cc49915a/I3_scale_L15M_G1_v15_1k_bs1024_s42__L_15M__s42__ce694112/last.pt",
+      "meta": {
+        "step": 1000,
+        "run_id": "I3_scale_L15M_G1_v15_1k_bs1024_s42__L_15M__s42__ce694112",
+        "used_ema": true,
+        "groove_grid_mode": "binding_groove",
+        "n_grid_slots": 87,
+        "direct_pocket_bilinear": true,
+        "params": 33505419
+      },
+      "elapsed_sec": 46.6,
+      "apc_contrast_val": {
+        "n_pairs": 19281,
+        "n_exact": 15584,
+        "n_censored_loss": 2261,
+        "n_censored_gain": 1436,
+        "frac_nonzero_pred_delta": 1.0,
+        "mean_abs_pred_fc": 0.4195,
+        "rmse_log2_fc": 1.5574,
+        "mean_pred_fc_exact": 0.2409,
+        "mean_target_fc_exact": -0.2188,
+        "spearman": 0.2024,
+        "pearson": 0.1933,
+        "sign_accuracy_ge_0_5": 0.5521,
+        "mean_pred_fc_censored_loss": 0.2793,
+        "mean_pred_fc_censored_gain": 0.506,
+        "censored_gain_vs_loss_auroc": 0.648,
+        "n_p2_pro": 7686,
+        "n_p2_ala": 6044,
+        "p2_pro_pred_mean": 0.0797,
+        "p2_ala_pred_mean": 0.2687,
+        "p2_ala_minus_pro_pred_gap": 0.189,
+        "p2_pro_vs_ala_auroc": 0.6228,
+        "p2_pro_tgt_mean_exact": -0.7603,
+        "p2_ala_tgt_mean_exact": 0.1291,
+        "p2_ala_minus_pro_tgt_gap_exact": 0.8894,
+        "by_dataset": {
+          "chen_2020_b51_erap1_kd": {
+            "n_pairs": 19281,
+            "n_exact": 15584,
+            "n_censored_loss": 2261,
+            "n_censored_gain": 1436,
+            "frac_nonzero_pred_delta": 1.0,
+            "mean_abs_pred_fc": 0.4195,
+            "rmse_log2_fc": 1.5574,
+            "mean_pred_fc_exact": 0.2409,
+            "mean_target_fc_exact": -0.2188,
+            "spearman": 0.2024,
+            "pearson": 0.1933,
+            "sign_accuracy_ge_0_5": 0.5521,
+            "mean_pred_fc_censored_loss": 0.2793,
+            "mean_pred_fc_censored_gain": 0.506,
+            "censored_gain_vs_loss_auroc": 0.648,
+            "n_p2_pro": 7686,
+            "n_p2_ala": 6044,
+            "p2_pro_pred_mean": 0.0797,
+            "p2_ala_pred_mean": 0.2687,
+            "p2_ala_minus_pro_pred_gap": 0.189,
+            "p2_pro_vs_ala_auroc": 0.6228,
+            "p2_pro_tgt_mean_exact": -0.7603,
+            "p2_ala_tgt_mean_exact": 0.1291,
+            "p2_ala_minus_pro_tgt_gap_exact": 0.8894
+          }
+        }
+      },
+      "wave11_rt_im_val": {
+        "rt_val_within_run_spearman": 0.9268,
+        "im_val_within_run_spearman": 0.8445,
+        "im_val_rmse_inv_k0": 0.1529,
+        "im_val_no_charge_spearman": 0.8445,
+        "im_val_no_charge_rmse_inv_k0": 0.1529
+      },
+      "register_accuracy": {
+        "pdb151_train_fit_diagnostic": {
+          "orig": {
+            "n": 151.0,
+            "top1_exact": 0.9933774834437086,
+            "within_1": 1.0,
+            "mean_norm_entropy": 0.008310867549668878,
+            "mean_top1_p": 0.9925696357615893
+          },
+          "+5rand_N": {
+            "n": 151.0,
+            "top1_exact": 0.9668874172185431,
+            "within_1": 0.9735099337748344,
+            "mean_norm_entropy": 0.07543770198675497,
+            "mean_top1_p": 0.9538477814569536
+          },
+          "+5rand_C": {
+            "n": 151.0,
+            "top1_exact": 0.9801324503311258,
+            "within_1": 0.9867549668874173,
+            "mean_norm_entropy": 0.06544171523178806,
+            "mean_top1_p": 0.9588446953642379
+          },
+          "split_warning": "151/151 crystal records in crystal-registers-v41.jsonl.gz are labeled split='train' and supervised by --use-crystal-registers; training-fit diagnostic ONLY, not held-out structural generalization."
+        },
+        "val244_teacher_agreement": {
+          "note": "Held-out validation peptides compared against NetMHCIIpan 4.3 teacher cores (not experimental crystal structures).",
+          "n": 244,
+          "agree_exact": 0.8484,
+          "within_1": 0.9344,
+          "mean_norm_entropy": 0.3704,
+          "mean_top1_p": 0.717,
+          "by_locus": {
+            "DRB1": 0.8578,
+            "DRB345": 0.8
+          }
+        }
+      },
+      "calibration": {
+        "unlabeled_pooled_mean": -2.4906,
+        "unlabeled_pooled_std": 0.6645,
+        "tsamerge_unlabeled_gamma": 1.7432,
+        "ref_mhcflurry_std": 1.34,
+        "ref_bigmhc_std": 2.5,
+        "unlabeled_by_locus": {
+          "HLA-A": {
+            "n_alleles": 7,
+            "mean": -2.4757,
+            "std": 0.7552,
+            "p98": -0.3664,
+            "p99": 0.4334
+          },
+          "HLA-B": {
+            "n_alleles": 13,
+            "mean": -2.4281,
+            "std": 0.6401,
+            "p98": -0.6613,
+            "p99": -0.0154
+          },
+          "HLA-C": {
+            "n_alleles": 10,
+            "mean": -2.5823,
+            "std": 0.6158,
+            "p98": -1.0312,
+            "p99": -0.5704
+          }
+        },
+        "guo_val_part_b_I_fixed_b0": {
+          "T": 0.4738,
+          "intercept": 0.0,
+          "raw_nll": 0.10566,
+          "cal_nll": 0.05375,
+          "raw_ece": 0.0797,
+          "cal_ece": 0.01807
+        },
+        "guo_val_part_b_I_free_b": {
+          "T": 0.7161,
+          "intercept": -2.348,
+          "raw_nll": 0.10566,
+          "cal_nll": 0.03248,
+          "raw_ece": 0.0797,
+          "cal_ece": 0.00159
+        },
+        "guo_val_part_b_I_by_locus": {
+          "HLA-A": {
+            "n": 6300,
+            "n_pos": 63,
+            "fixed_b0": {
+              "T": 0.4998,
+              "intercept": 0.0,
+              "raw_nll": 0.11071,
+              "cal_nll": 0.06297,
+              "raw_ece": 0.08291,
+              "cal_ece": 0.02373
+            },
+            "free_b": {
+              "T": 0.7666,
+              "intercept": -2.6474,
+              "raw_nll": 0.11071,
+              "cal_nll": 0.03188,
+              "raw_ece": 0.08291,
+              "cal_ece": 0.00134
+            }
+          },
+          "HLA-B": {
+            "n": 9500,
+            "n_pos": 95,
+            "fixed_b0": {
+              "T": 0.4557,
+              "intercept": 0.0,
+              "raw_nll": 0.10577,
+              "cal_nll": 0.04973,
+              "raw_ece": 0.08002,
+              "cal_ece": 0.01496
+            },
+            "free_b": {
+              "T": 0.6794,
+              "intercept": -2.1261,
+              "raw_nll": 0.10577,
+              "cal_nll": 0.03373,
+              "raw_ece": 0.08002,
+              "cal_ece": 0.00184
+            }
+          },
+          "HLA-C": {
+            "n": 1500,
+            "n_pos": 15,
+            "fixed_b0": {
+              "T": 0.4679,
+              "intercept": 0.0,
+              "raw_nll": 0.08375,
+              "cal_nll": 0.03895,
+              "raw_ece": 0.06524,
+              "cal_ece": 0.0137
+            },
+            "free_b": {
+              "T": 0.6279,
+              "intercept": -2.1672,
+              "raw_nll": 0.08375,
+              "cal_nll": 0.024,
+              "raw_ece": 0.06524,
+              "cal_ece": 0.00459
+            }
+          }
+        },
+        "per_allele_ref10k": {
+          "HLA-A*01:01": {
+            "mean": -2.7466,
+            "std": 0.6114,
+            "p50": -2.8208,
+            "p98": -1.3172,
+            "p99": -0.8472,
+            "p99_5": -0.1872
+          },
+          "HLA-A*02:01": {
+            "mean": -2.277,
+            "std": 0.7632,
+            "p50": -2.4132,
+            "p98": -0.0043,
+            "p99": 0.6621,
+            "p99_5": 1.3603
+          },
+          "HLA-A*03:01": {
+            "mean": -2.3989,
+            "std": 0.8033,
+            "p50": -2.5484,
+            "p98": -0.0815,
+            "p99": 0.7503,
+            "p99_5": 1.5296
+          },
+          "HLA-A*11:01": {
+            "mean": -2.3104,
+            "std": 0.8528,
+            "p50": -2.472,
+            "p98": 0.3404,
+            "p99": 1.1271,
+            "p99_5": 1.8055
+          },
+          "HLA-A*24:02": {
+            "mean": -2.435,
+            "std": 0.6128,
+            "p50": -2.5195,
+            "p98": -0.7874,
+            "p99": 0.0159,
+            "p99_5": 0.8673
+          },
+          "HLA-A*29:02": {
+            "mean": -2.5669,
+            "std": 0.7737,
+            "p50": -2.7161,
+            "p98": -0.4689,
+            "p99": 0.1578,
+            "p99_5": 0.9401
+          },
+          "HLA-A*33:01": {
+            "mean": -2.5948,
+            "std": 0.7204,
+            "p50": -2.7258,
+            "p98": -0.6468,
+            "p99": -0.1646,
+            "p99_5": 0.4512
+          },
+          "HLA-B*07:02": {
+            "mean": -2.3668,
+            "std": 0.6677,
+            "p50": -2.4618,
+            "p98": -0.4395,
+            "p99": 0.1842,
+            "p99_5": 0.7028
+          },
+          "HLA-B*07:06": {
+            "mean": -2.4534,
+            "std": 0.6501,
+            "p50": -2.5363,
+            "p98": -0.6114,
+            "p99": -0.0213,
+            "p99_5": 0.519
+          },
+          "HLA-B*08:01": {
+            "mean": -2.4199,
+            "std": 0.6554,
+            "p50": -2.5115,
+            "p98": -0.5561,
+            "p99": -0.0474,
+            "p99_5": 0.3677
+          },
+          "HLA-B*13:01": {
+            "mean": -2.3093,
+            "std": 0.6975,
+            "p50": -2.4193,
+            "p98": -0.238,
+            "p99": 0.2858,
+            "p99_5": 0.7061
+          },
+          "HLA-B*18:01": {
+            "mean": -2.6676,
+            "std": 0.4812,
+            "p50": -2.7125,
+            "p98": -1.4911,
+            "p99": -0.9021,
+            "p99_5": -0.3916
+          },
+          "HLA-B*27:02": {
+            "mean": -2.3586,
+            "std": 0.7079,
+            "p50": -2.4674,
+            "p98": -0.3347,
+            "p99": 0.5522,
+            "p99_5": 1.4696
+          },
+          "HLA-B*27:05": {
+            "mean": -2.1761,
+            "std": 0.6858,
+            "p50": -2.2669,
+            "p98": -0.2424,
+            "p99": 0.4939,
+            "p99_5": 1.4586
+          },
+          "HLA-B*35:01": {
+            "mean": -2.5117,
+            "std": 0.5987,
+            "p50": -2.5755,
+            "p98": -0.9815,
+            "p99": -0.3346,
+            "p99_5": 0.2136
+          },
+          "HLA-B*40:02": {
+            "mean": -2.5158,
+            "std": 0.6074,
+            "p50": -2.6015,
+            "p98": -0.698,
+            "p99": 0.1528,
+            "p99_5": 0.6117
+          },
+          "HLA-B*44:02": {
+            "mean": -2.3912,
+            "std": 0.5582,
+            "p50": -2.4525,
+            "p98": -0.9992,
+            "p99": -0.3124,
+            "p99_5": 0.3468
+          },
+          "HLA-B*45:01": {
+            "mean": -2.4606,
+            "std": 0.516,
+            "p50": -2.5125,
+            "p98": -1.0366,
+            "p99": -0.5501,
+            "p99_5": 0.0412
+          },
+          "HLA-B*51:01": {
+            "mean": -2.4928,
+            "std": 0.5683,
+            "p50": -2.5414,
+            "p98": -1.095,
+            "p99": -0.632,
+            "p99_5": -0.1166
+          },
+          "HLA-B*57:01": {
+            "mean": -2.4412,
+            "std": 0.7376,
+            "p50": -2.5457,
+            "p98": -0.392,
+            "p99": 0.2991,
+            "p99_5": 1.1356
+          },
+          "HLA-C*02:02": {
+            "mean": -2.4112,
+            "std": 0.5965,
+            "p50": -2.475,
+            "p98": -0.9188,
+            "p99": -0.5415,
+            "p99_5": -0.1205
+          },
+          "HLA-C*03:03": {
+            "mean": -2.3917,
+            "std": 0.6475,
+            "p50": -2.4738,
+            "p98": -0.6671,
+            "p99": -0.1925,
+            "p99_5": 0.2695
+          },
+          "HLA-C*03:04": {
+            "mean": -2.3867,
+            "std": 0.6533,
+            "p50": -2.4739,
+            "p98": -0.6437,
+            "p99": -0.113,
+            "p99_5": 0.3947
+          },
+          "HLA-C*04:01": {
+            "mean": -2.7689,
+            "std": 0.544,
+            "p50": -2.8048,
+            "p98": -1.5057,
+            "p99": -1.0883,
+            "p99_5": -0.6208
+          },
+          "HLA-C*05:01": {
+            "mean": -2.7823,
+            "std": 0.69,
+            "p50": -2.8798,
+            "p98": -0.8474,
+            "p99": -0.2696,
+            "p99_5": 0.2303
+          },
+          "HLA-C*06:02": {
+            "mean": -2.574,
+            "std": 0.5688,
+            "p50": -2.6345,
+            "p98": -1.1686,
+            "p99": -0.7992,
+            "p99_5": -0.4282
+          },
+          "HLA-C*07:01": {
+            "mean": -2.5812,
+            "std": 0.5231,
+            "p50": -2.6273,
+            "p98": -1.3444,
+            "p99": -0.9975,
+            "p99_5": -0.7262
+          },
+          "HLA-C*07:02": {
+            "mean": -2.6054,
+            "std": 0.5123,
+            "p50": -2.6428,
+            "p98": -1.4164,
+            "p99": -1.1824,
+            "p99_5": -0.9003
+          },
+          "HLA-C*07:06": {
+            "mean": -2.5812,
+            "std": 0.5231,
+            "p50": -2.6273,
+            "p98": -1.3453,
+            "p99": -0.9976,
+            "p99_5": -0.7262
+          },
+          "HLA-C*08:02": {
+            "mean": -2.7401,
+            "std": 0.6931,
+            "p50": -2.8416,
+            "p98": -0.7356,
+            "p99": -0.1293,
+            "p99_5": 0.3784
+          }
+        }
+      }
+    },
+    "I4": {
+      "ckpt_rel_path": "runplz/20db825a9de04ad1983fec315710e5c4/I4_shared_enc_G1_v15_1k_bs1024_s42__M_5.3M__s42__e2df8fdb/last.pt",
+      "meta": {
+        "step": 1000,
+        "run_id": "I4_shared_enc_G1_v15_1k_bs1024_s42__M_5.3M__s42__e2df8fdb",
+        "used_ema": true,
+        "groove_grid_mode": "binding_groove",
+        "n_grid_slots": 87,
+        "direct_pocket_bilinear": true,
+        "params": 12793867
+      },
+      "elapsed_sec": 39.3,
+      "apc_contrast_val": {
+        "n_pairs": 19281,
+        "n_exact": 15584,
+        "n_censored_loss": 2261,
+        "n_censored_gain": 1436,
+        "frac_nonzero_pred_delta": 1.0,
+        "mean_abs_pred_fc": 0.4264,
+        "rmse_log2_fc": 1.5795,
+        "mean_pred_fc_exact": 0.2337,
+        "mean_target_fc_exact": -0.2188,
+        "spearman": 0.1503,
+        "pearson": 0.1443,
+        "sign_accuracy_ge_0_5": 0.5344,
+        "mean_pred_fc_censored_loss": 0.312,
+        "mean_pred_fc_censored_gain": 0.506,
+        "censored_gain_vs_loss_auroc": 0.6202,
+        "n_p2_pro": 7686,
+        "n_p2_ala": 6044,
+        "p2_pro_pred_mean": 0.188,
+        "p2_ala_pred_mean": 0.193,
+        "p2_ala_minus_pro_pred_gap": 0.0049,
+        "p2_pro_vs_ala_auroc": 0.501,
+        "p2_pro_tgt_mean_exact": -0.7603,
+        "p2_ala_tgt_mean_exact": 0.1291,
+        "p2_ala_minus_pro_tgt_gap_exact": 0.8894,
+        "by_dataset": {
+          "chen_2020_b51_erap1_kd": {
+            "n_pairs": 19281,
+            "n_exact": 15584,
+            "n_censored_loss": 2261,
+            "n_censored_gain": 1436,
+            "frac_nonzero_pred_delta": 1.0,
+            "mean_abs_pred_fc": 0.4264,
+            "rmse_log2_fc": 1.5795,
+            "mean_pred_fc_exact": 0.2337,
+            "mean_target_fc_exact": -0.2188,
+            "spearman": 0.1503,
+            "pearson": 0.1443,
+            "sign_accuracy_ge_0_5": 0.5344,
+            "mean_pred_fc_censored_loss": 0.312,
+            "mean_pred_fc_censored_gain": 0.506,
+            "censored_gain_vs_loss_auroc": 0.6202,
+            "n_p2_pro": 7686,
+            "n_p2_ala": 6044,
+            "p2_pro_pred_mean": 0.188,
+            "p2_ala_pred_mean": 0.193,
+            "p2_ala_minus_pro_pred_gap": 0.0049,
+            "p2_pro_vs_ala_auroc": 0.501,
+            "p2_pro_tgt_mean_exact": -0.7603,
+            "p2_ala_tgt_mean_exact": 0.1291,
+            "p2_ala_minus_pro_tgt_gap_exact": 0.8894
+          }
+        }
+      },
+      "wave11_rt_im_val": {
+        "rt_val_within_run_spearman": 0.9317,
+        "im_val_within_run_spearman": 0.791,
+        "im_val_rmse_inv_k0": 0.1528,
+        "im_val_no_charge_spearman": 0.791,
+        "im_val_no_charge_rmse_inv_k0": 0.1528
+      },
+      "register_accuracy": {
+        "pdb151_train_fit_diagnostic": {
+          "orig": {
+            "n": 151.0,
+            "top1_exact": 0.9933774834437086,
+            "within_1": 1.0,
+            "mean_norm_entropy": 0.009269801324503309,
+            "mean_top1_p": 0.9927964304635761
+          },
+          "+5rand_N": {
+            "n": 151.0,
+            "top1_exact": 0.9602649006622517,
+            "within_1": 0.9668874172185431,
+            "mean_norm_entropy": 0.11223873509933771,
+            "mean_top1_p": 0.9349560794701983
+          },
+          "+5rand_C": {
+            "n": 151.0,
+            "top1_exact": 0.9867549668874173,
+            "within_1": 0.9933774834437086,
+            "mean_norm_entropy": 0.09699855629139072,
+            "mean_top1_p": 0.9397571788079468
+          },
+          "split_warning": "151/151 crystal records in crystal-registers-v41.jsonl.gz are labeled split='train' and supervised by --use-crystal-registers; training-fit diagnostic ONLY, not held-out structural generalization."
+        },
+        "val244_teacher_agreement": {
+          "note": "Held-out validation peptides compared against NetMHCIIpan 4.3 teacher cores (not experimental crystal structures).",
+          "n": 244,
+          "agree_exact": 0.8566,
+          "within_1": 0.9057,
+          "mean_norm_entropy": 0.3809,
+          "mean_top1_p": 0.7008,
+          "by_locus": {
+            "DRB1": 0.8676,
+            "DRB345": 0.8
+          }
+        }
+      },
+      "calibration": {
+        "unlabeled_pooled_mean": -2.4682,
+        "unlabeled_pooled_std": 0.7041,
+        "tsamerge_unlabeled_gamma": 1.6451,
+        "ref_mhcflurry_std": 1.34,
+        "ref_bigmhc_std": 2.5,
+        "unlabeled_by_locus": {
+          "HLA-A": {
+            "n_alleles": 7,
+            "mean": -2.4696,
+            "std": 0.7677,
+            "p98": -0.2356,
+            "p99": 0.5585
+          },
+          "HLA-B": {
+            "n_alleles": 13,
+            "mean": -2.4399,
+            "std": 0.7152,
+            "p98": -0.4279,
+            "p99": 0.3108
+          },
+          "HLA-C": {
+            "n_alleles": 10,
+            "mean": -2.5041,
+            "std": 0.6382,
+            "p98": -0.7582,
+            "p99": -0.2956
+          }
+        },
+        "guo_val_part_b_I_fixed_b0": {
+          "T": 0.5032,
+          "intercept": 0.0,
+          "raw_nll": 0.11089,
+          "cal_nll": 0.06356,
+          "raw_ece": 0.08228,
+          "cal_ece": 0.02308
+        },
+        "guo_val_part_b_I_free_b": {
+          "T": 0.7849,
+          "intercept": -2.6079,
+          "raw_nll": 0.11089,
+          "cal_nll": 0.03351,
+          "raw_ece": 0.08228,
+          "cal_ece": 0.00209
+        },
+        "guo_val_part_b_I_by_locus": {
+          "HLA-A": {
+            "n": 6300,
+            "n_pos": 63,
+            "fixed_b0": {
+              "T": 0.5288,
+              "intercept": 0.0,
+              "raw_nll": 0.1197,
+              "cal_nll": 0.07569,
+              "raw_ece": 0.0872,
+              "cal_ece": 0.02928
+            },
+            "free_b": {
+              "T": 0.8483,
+              "intercept": -2.7983,
+              "raw_nll": 0.1197,
+              "cal_nll": 0.03549,
+              "raw_ece": 0.0872,
+              "cal_ece": 0.00288
+            }
+          },
+          "HLA-B": {
+            "n": 9500,
+            "n_pos": 95,
+            "fixed_b0": {
+              "T": 0.4899,
+              "intercept": 0.0,
+              "raw_nll": 0.10826,
+              "cal_nll": 0.05897,
+              "raw_ece": 0.08087,
+              "cal_ece": 0.02046
+            },
+            "free_b": {
+              "T": 0.761,
+              "intercept": -2.5073,
+              "raw_nll": 0.10826,
+              "cal_nll": 0.03314,
+              "raw_ece": 0.08087,
+              "cal_ece": 0.00287
+            }
+          },
+          "HLA-C": {
+            "n": 1500,
+            "n_pos": 15,
+            "fixed_b0": {
+              "T": 0.4587,
+              "intercept": 0.0,
+              "raw_nll": 0.09054,
+              "cal_nll": 0.04004,
+              "raw_ece": 0.07111,
+              "cal_ece": 0.01341
+            },
+            "free_b": {
+              "T": 0.6308,
+              "intercept": -2.2041,
+              "raw_nll": 0.09054,
+              "cal_nll": 0.02494,
+              "raw_ece": 0.07111,
+              "cal_ece": 0.00302
+            }
+          }
+        },
+        "per_allele_ref10k": {
+          "HLA-A*01:01": {
+            "mean": -2.7527,
+            "std": 0.612,
+            "p50": -2.834,
+            "p98": -1.2011,
+            "p99": -0.6109,
+            "p99_5": 0.007
+          },
+          "HLA-A*02:01": {
+            "mean": -2.1973,
+            "std": 0.7965,
+            "p50": -2.3412,
+            "p98": 0.3498,
+            "p99": 1.0515,
+            "p99_5": 1.6403
+          },
+          "HLA-A*03:01": {
+            "mean": -2.4056,
+            "std": 0.7931,
+            "p50": -2.5779,
+            "p98": -0.014,
+            "p99": 0.6425,
+            "p99_5": 1.3816
+          },
+          "HLA-A*11:01": {
+            "mean": -2.4157,
+            "std": 0.8418,
+            "p50": -2.5969,
+            "p98": 0.2035,
+            "p99": 1.0068,
+            "p99_5": 1.6768
+          },
+          "HLA-A*24:02": {
+            "mean": -2.5047,
+            "std": 0.6468,
+            "p50": -2.594,
+            "p98": -0.6983,
+            "p99": 0.1437,
+            "p99_5": 0.8535
+          },
+          "HLA-A*29:02": {
+            "mean": -2.4952,
+            "std": 0.7928,
+            "p50": -2.6749,
+            "p98": -0.1955,
+            "p99": 0.5634,
+            "p99_5": 1.3482
+          },
+          "HLA-A*33:01": {
+            "mean": -2.5162,
+            "std": 0.7525,
+            "p50": -2.6733,
+            "p98": -0.3889,
+            "p99": 0.1746,
+            "p99_5": 0.8828
+          },
+          "HLA-B*07:02": {
+            "mean": -2.3309,
+            "std": 0.7286,
+            "p50": -2.4575,
+            "p98": -0.2272,
+            "p99": 0.5215,
+            "p99_5": 1.2282
+          },
+          "HLA-B*07:06": {
+            "mean": -2.5207,
+            "std": 0.6875,
+            "p50": -2.6365,
+            "p98": -0.6808,
+            "p99": 0.154,
+            "p99_5": 0.8583
+          },
+          "HLA-B*08:01": {
+            "mean": -2.451,
+            "std": 0.7585,
+            "p50": -2.6011,
+            "p98": -0.2582,
+            "p99": 0.2141,
+            "p99_5": 0.7991
+          },
+          "HLA-B*13:01": {
+            "mean": -2.4699,
+            "std": 0.7731,
+            "p50": -2.6257,
+            "p98": -0.2068,
+            "p99": 0.417,
+            "p99_5": 1.0332
+          },
+          "HLA-B*18:01": {
+            "mean": -2.5816,
+            "std": 0.5603,
+            "p50": -2.6426,
+            "p98": -1.171,
+            "p99": -0.6541,
+            "p99_5": -0.0236
+          },
+          "HLA-B*27:02": {
+            "mean": -2.5172,
+            "std": 0.7431,
+            "p50": -2.6789,
+            "p98": -0.3464,
+            "p99": 0.4427,
+            "p99_5": 1.3735
+          },
+          "HLA-B*27:05": {
+            "mean": -2.3789,
+            "std": 0.7917,
+            "p50": -2.5497,
+            "p98": -0.0348,
+            "p99": 0.7779,
+            "p99_5": 1.5128
+          },
+          "HLA-B*35:01": {
+            "mean": -2.4066,
+            "std": 0.6744,
+            "p50": -2.4987,
+            "p98": -0.5707,
+            "p99": 0.091,
+            "p99_5": 0.8773
+          },
+          "HLA-B*40:02": {
+            "mean": -2.3817,
+            "std": 0.7417,
+            "p50": -2.5113,
+            "p98": -0.1523,
+            "p99": 0.6912,
+            "p99_5": 1.5383
+          },
+          "HLA-B*44:02": {
+            "mean": -2.3562,
+            "std": 0.6692,
+            "p50": -2.4554,
+            "p98": -0.6756,
+            "p99": 0.1073,
+            "p99_5": 1.1087
+          },
+          "HLA-B*45:01": {
+            "mean": -2.394,
+            "std": 0.6036,
+            "p50": -2.463,
+            "p98": -0.8259,
+            "p99": -0.2711,
+            "p99_5": 0.4226
+          },
+          "HLA-B*51:01": {
+            "mean": -2.5645,
+            "std": 0.6217,
+            "p50": -2.6398,
+            "p98": -0.9421,
+            "p99": -0.5084,
+            "p99_5": -0.0184
+          },
+          "HLA-B*57:01": {
+            "mean": -2.3652,
+            "std": 0.8328,
+            "p50": -2.532,
+            "p98": 0.2661,
+            "p99": 1.1434,
+            "p99_5": 1.7635
+          },
+          "HLA-C*02:02": {
+            "mean": -2.4757,
+            "std": 0.6281,
+            "p50": -2.5814,
+            "p98": -0.704,
+            "p99": -0.2869,
+            "p99_5": 0.2455
+          },
+          "HLA-C*03:03": {
+            "mean": -2.2597,
+            "std": 0.6404,
+            "p50": -2.3476,
+            "p98": -0.5567,
+            "p99": -0.0245,
+            "p99_5": 0.3724
+          },
+          "HLA-C*03:04": {
+            "mean": -2.235,
+            "std": 0.6447,
+            "p50": -2.3278,
+            "p98": -0.5146,
+            "p99": 0.038,
+            "p99_5": 0.3655
+          },
+          "HLA-C*04:01": {
+            "mean": -2.5368,
+            "std": 0.5303,
+            "p50": -2.5857,
+            "p98": -1.1842,
+            "p99": -0.8319,
+            "p99_5": -0.3472
+          },
+          "HLA-C*05:01": {
+            "mean": -2.6378,
+            "std": 0.6354,
+            "p50": -2.7338,
+            "p98": -0.8637,
+            "p99": -0.2491,
+            "p99_5": 0.2073
+          },
+          "HLA-C*06:02": {
+            "mean": -2.4678,
+            "std": 0.6325,
+            "p50": -2.5739,
+            "p98": -0.6646,
+            "p99": -0.2221,
+            "p99_5": 0.1508
+          },
+          "HLA-C*07:01": {
+            "mean": -2.6072,
+            "std": 0.6331,
+            "p50": -2.7242,
+            "p98": -0.8081,
+            "p99": -0.4223,
+            "p99_5": -0.0351
+          },
+          "HLA-C*07:02": {
+            "mean": -2.5918,
+            "std": 0.6103,
+            "p50": -2.6952,
+            "p98": -0.8782,
+            "p99": -0.4581,
+            "p99_5": -0.0866
+          },
+          "HLA-C*07:06": {
+            "mean": -2.6072,
+            "std": 0.6331,
+            "p50": -2.7239,
+            "p98": -0.8081,
+            "p99": -0.4186,
+            "p99_5": -0.0351
+          },
+          "HLA-C*08:02": {
+            "mean": -2.6223,
+            "std": 0.63,
+            "p50": -2.7203,
+            "p98": -0.8236,
+            "p99": -0.3107,
+            "p99_5": 0.2568
+          }
+        }
+      }
+    },
+    "I5": {
+      "ckpt_rel_path": "runplz/5725694e61df41f897d53e2cfd0af98d/I5_mech_erap_G1_v15_1k_bs1024_s42__M_5.3M__s42__42c2624c/last.pt",
+      "meta": {
+        "step": 1000,
+        "run_id": "I5_mech_erap_G1_v15_1k_bs1024_s42__M_5.3M__s42__42c2624c",
+        "used_ema": true,
+        "groove_grid_mode": "binding_groove",
+        "n_grid_slots": 87,
+        "direct_pocket_bilinear": true,
+        "params": 13916117
+      },
+      "elapsed_sec": 53.1,
+      "apc_contrast_val": {
+        "n_pairs": 19281,
+        "n_exact": 15584,
+        "n_censored_loss": 2261,
+        "n_censored_gain": 1436,
+        "frac_nonzero_pred_delta": 1.0,
+        "mean_abs_pred_fc": 0.5379,
+        "rmse_log2_fc": 1.6373,
+        "mean_pred_fc_exact": 0.4842,
+        "mean_target_fc_exact": -0.2188,
+        "spearman": 0.2265,
+        "pearson": 0.2127,
+        "sign_accuracy_ge_0_5": 0.4851,
+        "mean_pred_fc_censored_loss": 0.5237,
+        "mean_pred_fc_censored_gain": 0.7986,
+        "censored_gain_vs_loss_auroc": 0.6703,
+        "n_p2_pro": 7686,
+        "n_p2_ala": 6044,
+        "p2_pro_pred_mean": 0.2303,
+        "p2_ala_pred_mean": 0.5439,
+        "p2_ala_minus_pro_pred_gap": 0.3137,
+        "p2_pro_vs_ala_auroc": 0.7556,
+        "p2_pro_tgt_mean_exact": -0.7603,
+        "p2_ala_tgt_mean_exact": 0.1291,
+        "p2_ala_minus_pro_tgt_gap_exact": 0.8894,
+        "by_dataset": {
+          "chen_2020_b51_erap1_kd": {
+            "n_pairs": 19281,
+            "n_exact": 15584,
+            "n_censored_loss": 2261,
+            "n_censored_gain": 1436,
+            "frac_nonzero_pred_delta": 1.0,
+            "mean_abs_pred_fc": 0.5379,
+            "rmse_log2_fc": 1.6373,
+            "mean_pred_fc_exact": 0.4842,
+            "mean_target_fc_exact": -0.2188,
+            "spearman": 0.2265,
+            "pearson": 0.2127,
+            "sign_accuracy_ge_0_5": 0.4851,
+            "mean_pred_fc_censored_loss": 0.5237,
+            "mean_pred_fc_censored_gain": 0.7986,
+            "censored_gain_vs_loss_auroc": 0.6703,
+            "n_p2_pro": 7686,
+            "n_p2_ala": 6044,
+            "p2_pro_pred_mean": 0.2303,
+            "p2_ala_pred_mean": 0.5439,
+            "p2_ala_minus_pro_pred_gap": 0.3137,
+            "p2_pro_vs_ala_auroc": 0.7556,
+            "p2_pro_tgt_mean_exact": -0.7603,
+            "p2_ala_tgt_mean_exact": 0.1291,
+            "p2_ala_minus_pro_tgt_gap_exact": 0.8894
+          }
+        }
+      },
+      "wave11_rt_im_val": {
+        "rt_val_within_run_spearman": 0.9305,
+        "im_val_within_run_spearman": 0.8445,
+        "im_val_rmse_inv_k0": 0.1537,
+        "im_val_no_charge_spearman": 0.8445,
+        "im_val_no_charge_rmse_inv_k0": 0.1537
+      },
+      "register_accuracy": {
+        "pdb151_train_fit_diagnostic": {
+          "orig": {
+            "n": 151.0,
+            "top1_exact": 0.9933774834437086,
+            "within_1": 1.0,
+            "mean_norm_entropy": 0.008123682119205295,
+            "mean_top1_p": 0.9925561324503314
+          },
+          "+5rand_N": {
+            "n": 151.0,
+            "top1_exact": 0.9735099337748344,
+            "within_1": 0.9801324503311258,
+            "mean_norm_entropy": 0.09784166225165558,
+            "mean_top1_p": 0.9417475430463578
+          },
+          "+5rand_C": {
+            "n": 151.0,
+            "top1_exact": 1.0,
+            "within_1": 1.0,
+            "mean_norm_entropy": 0.07816158278145693,
+            "mean_top1_p": 0.9505760264900666
+          },
+          "split_warning": "151/151 crystal records in crystal-registers-v41.jsonl.gz are labeled split='train' and supervised by --use-crystal-registers; training-fit diagnostic ONLY, not held-out structural generalization."
+        },
+        "val244_teacher_agreement": {
+          "note": "Held-out validation peptides compared against NetMHCIIpan 4.3 teacher cores (not experimental crystal structures).",
+          "n": 244,
+          "agree_exact": 0.8443,
+          "within_1": 0.8975,
+          "mean_norm_entropy": 0.3858,
+          "mean_top1_p": 0.7017,
+          "by_locus": {
+            "DRB1": 0.8578,
+            "DRB345": 0.775
+          }
+        }
+      },
+      "calibration": {
+        "unlabeled_pooled_mean": -2.929,
+        "unlabeled_pooled_std": 0.7998,
+        "tsamerge_unlabeled_gamma": 1.4482,
+        "ref_mhcflurry_std": 1.34,
+        "ref_bigmhc_std": 2.5,
+        "unlabeled_by_locus": {
+          "HLA-A": {
+            "n_alleles": 7,
+            "mean": -2.9567,
+            "std": 0.8745,
+            "p98": -0.4094,
+            "p99": 0.4567
+          },
+          "HLA-B": {
+            "n_alleles": 13,
+            "mean": -2.9516,
+            "std": 0.8069,
+            "p98": -0.6724,
+            "p99": 0.1317
+          },
+          "HLA-C": {
+            "n_alleles": 10,
+            "mean": -2.8802,
+            "std": 0.7306,
+            "p98": -0.948,
+            "p99": -0.4112
+          }
+        },
+        "guo_val_part_b_I_fixed_b0": {
+          "T": 0.5773,
+          "intercept": 0.0,
+          "raw_nll": 0.07437,
+          "cal_nll": 0.04922,
+          "raw_ece": 0.04902,
+          "cal_ece": 0.01503
+        },
+        "guo_val_part_b_I_free_b": {
+          "T": 0.8492,
+          "intercept": -2.1366,
+          "raw_nll": 0.07437,
+          "cal_nll": 0.03292,
+          "raw_ece": 0.04902,
+          "cal_ece": 0.00143
+        },
+        "guo_val_part_b_I_by_locus": {
+          "HLA-A": {
+            "n": 6300,
+            "n_pos": 63,
+            "fixed_b0": {
+              "T": 0.5977,
+              "intercept": 0.0,
+              "raw_nll": 0.07986,
+              "cal_nll": 0.05664,
+              "raw_ece": 0.05246,
+              "cal_ece": 0.01982
+            },
+            "free_b": {
+              "T": 0.8905,
+              "intercept": -2.3465,
+              "raw_nll": 0.07986,
+              "cal_nll": 0.03348,
+              "raw_ece": 0.05246,
+              "cal_ece": 0.002
+            }
+          },
+          "HLA-B": {
+            "n": 9500,
+            "n_pos": 95,
+            "fixed_b0": {
+              "T": 0.5716,
+              "intercept": 0.0,
+              "raw_nll": 0.07211,
+              "cal_nll": 0.04644,
+              "raw_ece": 0.04709,
+              "cal_ece": 0.01259
+            },
+            "free_b": {
+              "T": 0.8364,
+              "intercept": -1.9958,
+              "raw_nll": 0.07211,
+              "cal_nll": 0.03359,
+              "raw_ece": 0.04709,
+              "cal_ece": 0.00186
+            }
+          },
+          "HLA-C": {
+            "n": 1500,
+            "n_pos": 15,
+            "fixed_b0": {
+              "T": 0.5151,
+              "intercept": 0.0,
+              "raw_nll": 0.06561,
+              "cal_nll": 0.03463,
+              "raw_ece": 0.04785,
+              "cal_ece": 0.01048
+            },
+            "free_b": {
+              "T": 0.6977,
+              "intercept": -1.9243,
+              "raw_nll": 0.06561,
+              "cal_nll": 0.02451,
+              "raw_ece": 0.04785,
+              "cal_ece": 0.00465
+            }
+          }
+        },
+        "per_allele_ref10k": {
+          "HLA-A*01:01": {
+            "mean": -3.2151,
+            "std": 0.7354,
+            "p50": -3.2632,
+            "p98": -1.4795,
+            "p99": -0.8824,
+            "p99_5": -0.1373
+          },
+          "HLA-A*02:01": {
+            "mean": -2.7729,
+            "std": 0.9079,
+            "p50": -2.9121,
+            "p98": 0.0083,
+            "p99": 0.8837,
+            "p99_5": 1.5652
+          },
+          "HLA-A*03:01": {
+            "mean": -2.8864,
+            "std": 0.9055,
+            "p50": -3.0384,
+            "p98": -0.2716,
+            "p99": 0.4458,
+            "p99_5": 1.139
+          },
+          "HLA-A*11:01": {
+            "mean": -2.9017,
+            "std": 0.9489,
+            "p50": -3.0459,
+            "p98": -0.0493,
+            "p99": 0.8184,
+            "p99_5": 1.5094
+          },
+          "HLA-A*24:02": {
+            "mean": -2.9717,
+            "std": 0.7763,
+            "p50": -3.0726,
+            "p98": -0.7941,
+            "p99": 0.104,
+            "p99_5": 0.8429
+          },
+          "HLA-A*29:02": {
+            "mean": -2.98,
+            "std": 0.9183,
+            "p50": -3.1274,
+            "p98": -0.2857,
+            "p99": 0.6405,
+            "p99_5": 1.3171
+          },
+          "HLA-A*33:01": {
+            "mean": -2.9689,
+            "std": 0.844,
+            "p50": -3.1048,
+            "p98": -0.4008,
+            "p99": 0.4079,
+            "p99_5": 1.0798
+          },
+          "HLA-B*07:02": {
+            "mean": -2.8528,
+            "std": 0.865,
+            "p50": -3.0006,
+            "p98": -0.3387,
+            "p99": 0.3774,
+            "p99_5": 1.0124
+          },
+          "HLA-B*07:06": {
+            "mean": -3.1274,
+            "std": 0.803,
+            "p50": -3.2593,
+            "p98": -0.9315,
+            "p99": -0.1888,
+            "p99_5": 0.3654
+          },
+          "HLA-B*08:01": {
+            "mean": -3.0756,
+            "std": 0.9023,
+            "p50": -3.2676,
+            "p98": -0.3336,
+            "p99": 0.3353,
+            "p99_5": 0.8422
+          },
+          "HLA-B*13:01": {
+            "mean": -3.0202,
+            "std": 0.773,
+            "p50": -3.1366,
+            "p98": -0.8945,
+            "p99": -0.3125,
+            "p99_5": 0.2324
+          },
+          "HLA-B*18:01": {
+            "mean": -3.1087,
+            "std": 0.6771,
+            "p50": -3.1882,
+            "p98": -1.3728,
+            "p99": -0.6153,
+            "p99_5": 0.0955
+          },
+          "HLA-B*27:02": {
+            "mean": -2.6761,
+            "std": 0.8363,
+            "p50": -2.8257,
+            "p98": -0.2579,
+            "p99": 0.589,
+            "p99_5": 1.2497
+          },
+          "HLA-B*27:05": {
+            "mean": -2.6494,
+            "std": 0.7562,
+            "p50": -2.7615,
+            "p98": -0.5756,
+            "p99": 0.2312,
+            "p99_5": 1.0
+          },
+          "HLA-B*35:01": {
+            "mean": -3.0024,
+            "std": 0.7514,
+            "p50": -3.0981,
+            "p98": -0.9297,
+            "p99": -0.1198,
+            "p99_5": 0.583
+          },
+          "HLA-B*40:02": {
+            "mean": -2.9893,
+            "std": 0.8895,
+            "p50": -3.1394,
+            "p98": -0.1715,
+            "p99": 0.8752,
+            "p99_5": 1.5884
+          },
+          "HLA-B*44:02": {
+            "mean": -2.7901,
+            "std": 0.6988,
+            "p50": -2.8822,
+            "p98": -0.964,
+            "p99": -0.1661,
+            "p99_5": 0.9181
+          },
+          "HLA-B*45:01": {
+            "mean": -3.0698,
+            "std": 0.6429,
+            "p50": -3.136,
+            "p98": -1.2976,
+            "p99": -0.5575,
+            "p99_5": 0.113
+          },
+          "HLA-B*51:01": {
+            "mean": -3.1006,
+            "std": 0.6922,
+            "p50": -3.1889,
+            "p98": -1.2728,
+            "p99": -0.6715,
+            "p99_5": -0.1206
+          },
+          "HLA-B*57:01": {
+            "mean": -2.9087,
+            "std": 0.9342,
+            "p50": -3.0689,
+            "p98": 0.0761,
+            "p99": 0.8853,
+            "p99_5": 1.6742
+          },
+          "HLA-C*02:02": {
+            "mean": -2.7463,
+            "std": 0.7298,
+            "p50": -2.8402,
+            "p98": -0.7878,
+            "p99": -0.1665,
+            "p99_5": 0.2547
+          },
+          "HLA-C*03:03": {
+            "mean": -2.6453,
+            "std": 0.7738,
+            "p50": -2.7377,
+            "p98": -0.6003,
+            "p99": 0.0197,
+            "p99_5": 0.6779
+          },
+          "HLA-C*03:04": {
+            "mean": -2.6302,
+            "std": 0.769,
+            "p50": -2.7179,
+            "p98": -0.6428,
+            "p99": 0.0274,
+            "p99_5": 0.6412
+          },
+          "HLA-C*04:01": {
+            "mean": -3.0053,
+            "std": 0.6046,
+            "p50": -3.0443,
+            "p98": -1.6222,
+            "p99": -1.1947,
+            "p99_5": -0.7693
+          },
+          "HLA-C*05:01": {
+            "mean": -2.9645,
+            "std": 0.7648,
+            "p50": -3.0653,
+            "p98": -0.85,
+            "p99": -0.1904,
+            "p99_5": 0.3877
+          },
+          "HLA-C*06:02": {
+            "mean": -2.8861,
+            "std": 0.6664,
+            "p50": -2.9565,
+            "p98": -1.1262,
+            "p99": -0.6449,
+            "p99_5": -0.2765
+          },
+          "HLA-C*07:01": {
+            "mean": -2.9546,
+            "std": 0.7025,
+            "p50": -3.0481,
+            "p98": -0.9996,
+            "p99": -0.5544,
+            "p99_5": -0.2361
+          },
+          "HLA-C*07:02": {
+            "mean": -3.0357,
+            "std": 0.6642,
+            "p50": -3.1243,
+            "p98": -1.2522,
+            "p99": -0.9043,
+            "p99_5": -0.4362
+          },
+          "HLA-C*07:06": {
+            "mean": -2.9546,
+            "std": 0.7025,
+            "p50": -3.0478,
+            "p98": -0.9993,
+            "p99": -0.5566,
+            "p99_5": -0.2361
+          },
+          "HLA-C*08:02": {
+            "mean": -2.9789,
+            "std": 0.7673,
+            "p50": -3.0807,
+            "p98": -0.8763,
+            "p99": -0.2894,
+            "p99_5": 0.3
+          }
+        }
+      }
+    },
+    "I6": {
+      "ckpt_rel_path": "runplz/e6d667a001494f6b9d435f2f54daee8a/I6_src_expr_G1_v15_1k_bs1024_s42__M_5.3M__s42__896fa25f/last.pt",
+      "meta": {
+        "step": 1000,
+        "run_id": "I6_src_expr_G1_v15_1k_bs1024_s42__M_5.3M__s42__896fa25f",
+        "used_ema": true,
+        "groove_grid_mode": "binding_groove",
+        "n_grid_slots": 87,
+        "direct_pocket_bilinear": true,
+        "params": 13853963
+      },
+      "elapsed_sec": 41.7,
+      "apc_contrast_val": {
+        "n_pairs": 19281,
+        "n_exact": 15584,
+        "n_censored_loss": 2261,
+        "n_censored_gain": 1436,
+        "frac_nonzero_pred_delta": 1.0,
+        "mean_abs_pred_fc": 0.4925,
+        "rmse_log2_fc": 1.5106,
+        "mean_pred_fc_exact": -0.128,
+        "mean_target_fc_exact": -0.2188,
+        "spearman": 0.2019,
+        "pearson": 0.1924,
+        "sign_accuracy_ge_0_5": 0.6132,
+        "mean_pred_fc_censored_loss": -0.035,
+        "mean_pred_fc_censored_gain": 0.2542,
+        "censored_gain_vs_loss_auroc": 0.6386,
+        "n_p2_pro": 7686,
+        "n_p2_ala": 6044,
+        "p2_pro_pred_mean": -0.3876,
+        "p2_ala_pred_mean": -0.0993,
+        "p2_ala_minus_pro_pred_gap": 0.2883,
+        "p2_pro_vs_ala_auroc": 0.6647,
+        "p2_pro_tgt_mean_exact": -0.7603,
+        "p2_ala_tgt_mean_exact": 0.1291,
+        "p2_ala_minus_pro_tgt_gap_exact": 0.8894,
+        "by_dataset": {
+          "chen_2020_b51_erap1_kd": {
+            "n_pairs": 19281,
+            "n_exact": 15584,
+            "n_censored_loss": 2261,
+            "n_censored_gain": 1436,
+            "frac_nonzero_pred_delta": 1.0,
+            "mean_abs_pred_fc": 0.4925,
+            "rmse_log2_fc": 1.5106,
+            "mean_pred_fc_exact": -0.128,
+            "mean_target_fc_exact": -0.2188,
+            "spearman": 0.2019,
+            "pearson": 0.1924,
+            "sign_accuracy_ge_0_5": 0.6132,
+            "mean_pred_fc_censored_loss": -0.035,
+            "mean_pred_fc_censored_gain": 0.2542,
+            "censored_gain_vs_loss_auroc": 0.6386,
+            "n_p2_pro": 7686,
+            "n_p2_ala": 6044,
+            "p2_pro_pred_mean": -0.3876,
+            "p2_ala_pred_mean": -0.0993,
+            "p2_ala_minus_pro_pred_gap": 0.2883,
+            "p2_pro_vs_ala_auroc": 0.6647,
+            "p2_pro_tgt_mean_exact": -0.7603,
+            "p2_ala_tgt_mean_exact": 0.1291,
+            "p2_ala_minus_pro_tgt_gap_exact": 0.8894
+          }
+        }
+      },
+      "wave11_rt_im_val": {
+        "rt_val_within_run_spearman": 0.9461,
+        "im_val_within_run_spearman": 0.8283,
+        "im_val_rmse_inv_k0": 0.1557,
+        "im_val_no_charge_spearman": 0.8283,
+        "im_val_no_charge_rmse_inv_k0": 0.1557
+      },
+      "register_accuracy": {
+        "pdb151_train_fit_diagnostic": {
+          "orig": {
+            "n": 151.0,
+            "top1_exact": 0.9933774834437086,
+            "within_1": 1.0,
+            "mean_norm_entropy": 0.00930515894039735,
+            "mean_top1_p": 0.9919854039735093
+          },
+          "+5rand_N": {
+            "n": 151.0,
+            "top1_exact": 0.9668874172185431,
+            "within_1": 0.9735099337748344,
+            "mean_norm_entropy": 0.09554007284768212,
+            "mean_top1_p": 0.9414586821192052
+          },
+          "+5rand_C": {
+            "n": 151.0,
+            "top1_exact": 0.9933774834437086,
+            "within_1": 1.0,
+            "mean_norm_entropy": 0.07551333774834439,
+            "mean_top1_p": 0.9556713112582783
+          },
+          "split_warning": "151/151 crystal records in crystal-registers-v41.jsonl.gz are labeled split='train' and supervised by --use-crystal-registers; training-fit diagnostic ONLY, not held-out structural generalization."
+        },
+        "val244_teacher_agreement": {
+          "note": "Held-out validation peptides compared against NetMHCIIpan 4.3 teacher cores (not experimental crystal structures).",
+          "n": 244,
+          "agree_exact": 0.873,
+          "within_1": 0.9221,
+          "mean_norm_entropy": 0.3928,
+          "mean_top1_p": 0.6966,
+          "by_locus": {
+            "DRB1": 0.9069,
+            "DRB345": 0.7
+          }
+        }
+      },
+      "calibration": {
+        "unlabeled_pooled_mean": -2.6909,
+        "unlabeled_pooled_std": 0.72,
+        "tsamerge_unlabeled_gamma": 1.6088,
+        "ref_mhcflurry_std": 1.34,
+        "ref_bigmhc_std": 2.5,
+        "unlabeled_by_locus": {
+          "HLA-A": {
+            "n_alleles": 7,
+            "mean": -2.6232,
+            "std": 0.7651,
+            "p98": -0.3768,
+            "p99": 0.3376
+          },
+          "HLA-B": {
+            "n_alleles": 13,
+            "mean": -2.586,
+            "std": 0.6915,
+            "p98": -0.6301,
+            "p99": 0.0898
+          },
+          "HLA-C": {
+            "n_alleles": 10,
+            "mean": -2.8748,
+            "std": 0.6873,
+            "p98": -1.0699,
+            "p99": -0.6024
+          }
+        },
+        "guo_val_part_b_I_fixed_b0": {
+          "T": 0.5106,
+          "intercept": 0.0,
+          "raw_nll": 0.09129,
+          "cal_nll": 0.0506,
+          "raw_ece": 0.06615,
+          "cal_ece": 0.01599
+        },
+        "guo_val_part_b_I_free_b": {
+          "T": 0.7557,
+          "intercept": -2.2189,
+          "raw_nll": 0.09129,
+          "cal_nll": 0.03261,
+          "raw_ece": 0.06615,
+          "cal_ece": 0.00165
+        },
+        "guo_val_part_b_I_by_locus": {
+          "HLA-A": {
+            "n": 6300,
+            "n_pos": 63,
+            "fixed_b0": {
+              "T": 0.5305,
+              "intercept": 0.0,
+              "raw_nll": 0.10091,
+              "cal_nll": 0.06192,
+              "raw_ece": 0.07259,
+              "cal_ece": 0.02266
+            },
+            "free_b": {
+              "T": 0.8042,
+              "intercept": -2.4882,
+              "raw_nll": 0.10091,
+              "cal_nll": 0.03402,
+              "raw_ece": 0.07259,
+              "cal_ece": 0.00185
+            }
+          },
+          "HLA-B": {
+            "n": 9500,
+            "n_pos": 95,
+            "fixed_b0": {
+              "T": 0.4982,
+              "intercept": 0.0,
+              "raw_nll": 0.09039,
+              "cal_nll": 0.04683,
+              "raw_ece": 0.06589,
+              "cal_ece": 0.01313
+            },
+            "free_b": {
+              "T": 0.7315,
+              "intercept": -2.0722,
+              "raw_nll": 0.09039,
+              "cal_nll": 0.0329,
+              "raw_ece": 0.06589,
+              "cal_ece": 0.00148
+            }
+          },
+          "HLA-C": {
+            "n": 1500,
+            "n_pos": 15,
+            "fixed_b0": {
+              "T": 0.4872,
+              "intercept": 0.0,
+              "raw_nll": 0.05656,
+              "cal_nll": 0.02618,
+              "raw_ece": 0.04321,
+              "cal_ece": 0.00676
+            },
+            "free_b": {
+              "T": 0.6222,
+              "intercept": -1.4716,
+              "raw_nll": 0.05656,
+              "cal_nll": 0.02157,
+              "raw_ece": 0.04321,
+              "cal_ece": 0.00489
+            }
+          }
+        },
+        "per_allele_ref10k": {
+          "HLA-A*01:01": {
+            "mean": -2.8293,
+            "std": 0.6396,
+            "p50": -2.8976,
+            "p98": -1.2365,
+            "p99": -0.6873,
+            "p99_5": 0.0973
+          },
+          "HLA-A*02:01": {
+            "mean": -2.439,
+            "std": 0.753,
+            "p50": -2.5645,
+            "p98": -0.0904,
+            "p99": 0.552,
+            "p99_5": 1.2065
+          },
+          "HLA-A*03:01": {
+            "mean": -2.5942,
+            "std": 0.8237,
+            "p50": -2.7476,
+            "p98": -0.2157,
+            "p99": 0.5069,
+            "p99_5": 1.1024
+          },
+          "HLA-A*11:01": {
+            "mean": -2.4878,
+            "std": 0.8414,
+            "p50": -2.6401,
+            "p98": -0.0076,
+            "p99": 0.6829,
+            "p99_5": 1.2615
+          },
+          "HLA-A*24:02": {
+            "mean": -2.6926,
+            "std": 0.6625,
+            "p50": -2.794,
+            "p98": -0.7509,
+            "p99": 0.0024,
+            "p99_5": 0.6404
+          },
+          "HLA-A*29:02": {
+            "mean": -2.7203,
+            "std": 0.7886,
+            "p50": -2.8747,
+            "p98": -0.4759,
+            "p99": 0.3604,
+            "p99_5": 1.1271
+          },
+          "HLA-A*33:01": {
+            "mean": -2.5995,
+            "std": 0.7508,
+            "p50": -2.7342,
+            "p98": -0.2984,
+            "p99": 0.3063,
+            "p99_5": 0.7915
+          },
+          "HLA-B*07:02": {
+            "mean": -2.6099,
+            "std": 0.7726,
+            "p50": -2.7306,
+            "p98": -0.2039,
+            "p99": 0.4222,
+            "p99_5": 0.9467
+          },
+          "HLA-B*07:06": {
+            "mean": -2.8309,
+            "std": 0.7365,
+            "p50": -2.946,
+            "p98": -0.6506,
+            "p99": 0.0065,
+            "p99_5": 0.5492
+          },
+          "HLA-B*08:01": {
+            "mean": -2.5804,
+            "std": 0.8136,
+            "p50": -2.7469,
+            "p98": -0.1331,
+            "p99": 0.4315,
+            "p99_5": 0.8279
+          },
+          "HLA-B*13:01": {
+            "mean": -2.5665,
+            "std": 0.6408,
+            "p50": -2.6583,
+            "p98": -0.7233,
+            "p99": -0.1732,
+            "p99_5": 0.4471
+          },
+          "HLA-B*18:01": {
+            "mean": -2.7929,
+            "std": 0.5744,
+            "p50": -2.865,
+            "p98": -1.2782,
+            "p99": -0.6463,
+            "p99_5": 0.1409
+          },
+          "HLA-B*27:02": {
+            "mean": -2.6559,
+            "std": 0.7045,
+            "p50": -2.7726,
+            "p98": -0.6213,
+            "p99": 0.1396,
+            "p99_5": 0.9794
+          },
+          "HLA-B*27:05": {
+            "mean": -2.4746,
+            "std": 0.7213,
+            "p50": -2.5834,
+            "p98": -0.451,
+            "p99": 0.2942,
+            "p99_5": 0.9601
+          },
+          "HLA-B*35:01": {
+            "mean": -2.5582,
+            "std": 0.6302,
+            "p50": -2.6316,
+            "p98": -0.8782,
+            "p99": -0.0885,
+            "p99_5": 0.5281
+          },
+          "HLA-B*40:02": {
+            "mean": -2.5309,
+            "std": 0.7415,
+            "p50": -2.6725,
+            "p98": -0.2056,
+            "p99": 0.5501,
+            "p99_5": 1.242
+          },
+          "HLA-B*44:02": {
+            "mean": -2.3675,
+            "std": 0.5899,
+            "p50": -2.4402,
+            "p98": -0.9127,
+            "p99": -0.1805,
+            "p99_5": 0.8113
+          },
+          "HLA-B*45:01": {
+            "mean": -2.4991,
+            "std": 0.5457,
+            "p50": -2.561,
+            "p98": -1.07,
+            "p99": -0.5306,
+            "p99_5": 0.113
+          },
+          "HLA-B*51:01": {
+            "mean": -2.6878,
+            "std": 0.5724,
+            "p50": -2.7467,
+            "p98": -1.1979,
+            "p99": -0.8482,
+            "p99_5": -0.3106
+          },
+          "HLA-B*57:01": {
+            "mean": -2.4636,
+            "std": 0.729,
+            "p50": -2.5795,
+            "p98": -0.2625,
+            "p99": 0.5296,
+            "p99_5": 1.266
+          },
+          "HLA-C*02:02": {
+            "mean": -2.9167,
+            "std": 0.6303,
+            "p50": -3.0039,
+            "p98": -1.1676,
+            "p99": -0.7098,
+            "p99_5": -0.2873
+          },
+          "HLA-C*03:03": {
+            "mean": -2.5704,
+            "std": 0.6552,
+            "p50": -2.6576,
+            "p98": -0.7926,
+            "p99": -0.288,
+            "p99_5": 0.1622
+          },
+          "HLA-C*03:04": {
+            "mean": -2.5488,
+            "std": 0.6545,
+            "p50": -2.6333,
+            "p98": -0.7688,
+            "p99": -0.2658,
+            "p99_5": 0.2222
+          },
+          "HLA-C*04:01": {
+            "mean": -3.0545,
+            "std": 0.5842,
+            "p50": -3.1139,
+            "p98": -1.5569,
+            "p99": -1.0878,
+            "p99_5": -0.5996
+          },
+          "HLA-C*05:01": {
+            "mean": -3.3104,
+            "std": 0.6986,
+            "p50": -3.421,
+            "p98": -1.3107,
+            "p99": -0.7815,
+            "p99_5": -0.2535
+          },
+          "HLA-C*06:02": {
+            "mean": -2.9027,
+            "std": 0.5958,
+            "p50": -2.9716,
+            "p98": -1.3093,
+            "p99": -0.9141,
+            "p99_5": -0.4872
+          },
+          "HLA-C*07:01": {
+            "mean": -2.7074,
+            "std": 0.6387,
+            "p50": -2.8033,
+            "p98": -0.8833,
+            "p99": -0.4593,
+            "p99_5": -0.2306
+          },
+          "HLA-C*07:02": {
+            "mean": -2.7991,
+            "std": 0.5849,
+            "p50": -2.8636,
+            "p98": -1.2314,
+            "p99": -0.8689,
+            "p99_5": -0.5174
+          },
+          "HLA-C*07:06": {
+            "mean": -2.7074,
+            "std": 0.6387,
+            "p50": -2.8029,
+            "p98": -0.8836,
+            "p99": -0.4593,
+            "p99_5": -0.2327
+          },
+          "HLA-C*08:02": {
+            "mean": -3.2301,
+            "std": 0.7178,
+            "p50": -3.3434,
+            "p98": -1.2025,
+            "p99": -0.6482,
+            "p99_5": -0.0835
+          }
+        }
+      }
+    },
+    "I7": {
+      "ckpt_rel_path": "runplz/f063dbabdb57467f9c2252c754c9083e/I7_ind_ms_243_G1_v15_1k_bs1024_s42__M_5.3M__s42__0a113db0/last.pt",
+      "meta": {
+        "step": 1000,
+        "run_id": "I7_ind_ms_243_G1_v15_1k_bs1024_s42__M_5.3M__s42__0a113db0",
+        "used_ema": true,
+        "groove_grid_mode": "binding_groove",
+        "n_grid_slots": 87,
+        "direct_pocket_bilinear": true,
+        "params": 13853963
+      },
+      "elapsed_sec": 42.7,
+      "apc_contrast_val": {
+        "n_pairs": 19281,
+        "n_exact": 15584,
+        "n_censored_loss": 2261,
+        "n_censored_gain": 1436,
+        "frac_nonzero_pred_delta": 1.0,
+        "mean_abs_pred_fc": 3.6848,
+        "rmse_log2_fc": 3.7842,
+        "mean_pred_fc_exact": -3.6951,
+        "mean_target_fc_exact": -0.2188,
+        "spearman": 0.1421,
+        "pearson": 0.1366,
+        "sign_accuracy_ge_0_5": 0.5644,
+        "mean_pred_fc_censored_loss": -3.6713,
+        "mean_pred_fc_censored_gain": -3.5944,
+        "censored_gain_vs_loss_auroc": 0.603,
+        "n_p2_pro": 7686,
+        "n_p2_ala": 6044,
+        "p2_pro_pred_mean": -3.7408,
+        "p2_ala_pred_mean": -3.6988,
+        "p2_ala_minus_pro_pred_gap": 0.042,
+        "p2_pro_vs_ala_auroc": 0.5603,
+        "p2_pro_tgt_mean_exact": -0.7603,
+        "p2_ala_tgt_mean_exact": 0.1291,
+        "p2_ala_minus_pro_tgt_gap_exact": 0.8894,
+        "by_dataset": {
+          "chen_2020_b51_erap1_kd": {
+            "n_pairs": 19281,
+            "n_exact": 15584,
+            "n_censored_loss": 2261,
+            "n_censored_gain": 1436,
+            "frac_nonzero_pred_delta": 1.0,
+            "mean_abs_pred_fc": 3.6848,
+            "rmse_log2_fc": 3.7842,
+            "mean_pred_fc_exact": -3.6951,
+            "mean_target_fc_exact": -0.2188,
+            "spearman": 0.1421,
+            "pearson": 0.1366,
+            "sign_accuracy_ge_0_5": 0.5644,
+            "mean_pred_fc_censored_loss": -3.6713,
+            "mean_pred_fc_censored_gain": -3.5944,
+            "censored_gain_vs_loss_auroc": 0.603,
+            "n_p2_pro": 7686,
+            "n_p2_ala": 6044,
+            "p2_pro_pred_mean": -3.7408,
+            "p2_ala_pred_mean": -3.6988,
+            "p2_ala_minus_pro_pred_gap": 0.042,
+            "p2_pro_vs_ala_auroc": 0.5603,
+            "p2_pro_tgt_mean_exact": -0.7603,
+            "p2_ala_tgt_mean_exact": 0.1291,
+            "p2_ala_minus_pro_tgt_gap_exact": 0.8894
+          }
+        }
+      },
+      "wave11_rt_im_val": {
+        "rt_val_within_run_spearman": 0.9465,
+        "im_val_within_run_spearman": 0.8267,
+        "im_val_rmse_inv_k0": 0.1568,
+        "im_val_no_charge_spearman": 0.8267,
+        "im_val_no_charge_rmse_inv_k0": 0.1568
+      },
+      "register_accuracy": {
+        "pdb151_train_fit_diagnostic": {
+          "orig": {
+            "n": 151.0,
+            "top1_exact": 0.9933774834437086,
+            "within_1": 1.0,
+            "mean_norm_entropy": 0.009368894039735102,
+            "mean_top1_p": 0.9931519867549674
+          },
+          "+5rand_N": {
+            "n": 151.0,
+            "top1_exact": 0.9602649006622517,
+            "within_1": 0.9668874172185431,
+            "mean_norm_entropy": 0.10194819867549673,
+            "mean_top1_p": 0.9361381854304636
+          },
+          "+5rand_C": {
+            "n": 151.0,
+            "top1_exact": 0.9867549668874173,
+            "within_1": 0.9933774834437086,
+            "mean_norm_entropy": 0.07586166225165561,
+            "mean_top1_p": 0.9556446490066226
+          },
+          "split_warning": "151/151 crystal records in crystal-registers-v41.jsonl.gz are labeled split='train' and supervised by --use-crystal-registers; training-fit diagnostic ONLY, not held-out structural generalization."
+        },
+        "val244_teacher_agreement": {
+          "note": "Held-out validation peptides compared against NetMHCIIpan 4.3 teacher cores (not experimental crystal structures).",
+          "n": 244,
+          "agree_exact": 0.873,
+          "within_1": 0.9016,
+          "mean_norm_entropy": 0.3694,
+          "mean_top1_p": 0.7128,
+          "by_locus": {
+            "DRB1": 0.8824,
+            "DRB345": 0.825
+          }
+        }
+      },
+      "calibration": {
+        "unlabeled_pooled_mean": -1.7449,
+        "unlabeled_pooled_std": 0.5181,
+        "tsamerge_unlabeled_gamma": 2.2355,
+        "ref_mhcflurry_std": 1.34,
+        "ref_bigmhc_std": 2.5,
+        "unlabeled_by_locus": {
+          "HLA-A": {
+            "n_alleles": 7,
+            "mean": -1.7887,
+            "std": 0.5591,
+            "p98": -0.2081,
+            "p99": 0.1121
+          },
+          "HLA-B": {
+            "n_alleles": 13,
+            "mean": -1.8391,
+            "std": 0.5036,
+            "p98": -0.3687,
+            "p99": -0.0066
+          },
+          "HLA-C": {
+            "n_alleles": 10,
+            "mean": -1.5919,
+            "std": 0.4697,
+            "p98": -0.4261,
+            "p99": -0.2174
+          }
+        },
+        "guo_val_part_b_I_fixed_b0": {
+          "T": 0.2892,
+          "intercept": 0.0,
+          "raw_nll": 0.18374,
+          "cal_nll": 0.04913,
+          "raw_ece": 0.1496,
+          "cal_ece": 0.01469
+        },
+        "guo_val_part_b_I_free_b": {
+          "T": 0.425,
+          "intercept": -1.9049,
+          "raw_nll": 0.18374,
+          "cal_nll": 0.03541,
+          "raw_ece": 0.1496,
+          "cal_ece": 0.00157
+        },
+        "guo_val_part_b_I_by_locus": {
+          "HLA-A": {
+            "n": 6300,
+            "n_pos": 63,
+            "fixed_b0": {
+              "T": 0.2865,
+              "intercept": 0.0,
+              "raw_nll": 0.19539,
+              "cal_nll": 0.05824,
+              "raw_ece": 0.15868,
+              "cal_ece": 0.02176
+            },
+            "free_b": {
+              "T": 0.4289,
+              "intercept": -2.1938,
+              "raw_nll": 0.19539,
+              "cal_nll": 0.03542,
+              "raw_ece": 0.15868,
+              "cal_ece": 0.00203
+            }
+          },
+          "HLA-B": {
+            "n": 9500,
+            "n_pos": 95,
+            "fixed_b0": {
+              "T": 0.2986,
+              "intercept": 0.0,
+              "raw_nll": 0.17599,
+              "cal_nll": 0.04545,
+              "raw_ece": 0.14314,
+              "cal_ece": 0.01095
+            },
+            "free_b": {
+              "T": 0.4301,
+              "intercept": -1.7124,
+              "raw_nll": 0.17599,
+              "cal_nll": 0.03614,
+              "raw_ece": 0.14314,
+              "cal_ece": 0.00193
+            }
+          },
+          "HLA-C": {
+            "n": 1500,
+            "n_pos": 15,
+            "fixed_b0": {
+              "T": 0.2349,
+              "intercept": 0.0,
+              "raw_nll": 0.18384,
+              "cal_nll": 0.03225,
+              "raw_ece": 0.15316,
+              "cal_ece": 0.00796
+            },
+            "free_b": {
+              "T": 0.3063,
+              "intercept": -1.4148,
+              "raw_nll": 0.18384,
+              "cal_nll": 0.02651,
+              "raw_ece": 0.15316,
+              "cal_ece": 0.00365
+            }
+          }
+        },
+        "per_allele_ref10k": {
+          "HLA-A*01:01": {
+            "mean": -1.9731,
+            "std": 0.4853,
+            "p50": -2.0394,
+            "p98": -0.6805,
+            "p99": -0.2593,
+            "p99_5": 0.0816
+          },
+          "HLA-A*02:01": {
+            "mean": -1.6073,
+            "std": 0.5365,
+            "p50": -1.6993,
+            "p98": -0.0133,
+            "p99": 0.2545,
+            "p99_5": 0.4872
+          },
+          "HLA-A*03:01": {
+            "mean": -1.85,
+            "std": 0.5577,
+            "p50": -1.9503,
+            "p98": -0.3104,
+            "p99": -0.0023,
+            "p99_5": 0.2503
+          },
+          "HLA-A*11:01": {
+            "mean": -1.8295,
+            "std": 0.6153,
+            "p50": -1.9431,
+            "p98": -0.1379,
+            "p99": 0.2127,
+            "p99_5": 0.4572
+          },
+          "HLA-A*24:02": {
+            "mean": -1.7056,
+            "std": 0.4521,
+            "p50": -1.76,
+            "p98": -0.3997,
+            "p99": 0.062,
+            "p99_5": 0.3475
+          },
+          "HLA-A*29:02": {
+            "mean": -1.8612,
+            "std": 0.6245,
+            "p50": -1.9854,
+            "p98": -0.0825,
+            "p99": 0.2403,
+            "p99_5": 0.5354
+          },
+          "HLA-A*33:01": {
+            "mean": -1.6946,
+            "std": 0.5359,
+            "p50": -1.7808,
+            "p98": -0.161,
+            "p99": 0.0791,
+            "p99_5": 0.2837
+          },
+          "HLA-B*07:02": {
+            "mean": -1.725,
+            "std": 0.5575,
+            "p50": -1.8155,
+            "p98": -0.1263,
+            "p99": 0.1949,
+            "p99_5": 0.4578
+          },
+          "HLA-B*07:06": {
+            "mean": -1.8844,
+            "std": 0.5432,
+            "p50": -1.9763,
+            "p98": -0.305,
+            "p99": 0.012,
+            "p99_5": 0.289
+          },
+          "HLA-B*08:01": {
+            "mean": -1.7862,
+            "std": 0.5648,
+            "p50": -1.8942,
+            "p98": -0.1936,
+            "p99": 0.1625,
+            "p99_5": 0.4057
+          },
+          "HLA-B*13:01": {
+            "mean": -1.9174,
+            "std": 0.4384,
+            "p50": -1.9763,
+            "p98": -0.7372,
+            "p99": -0.4737,
+            "p99_5": -0.2396
+          },
+          "HLA-B*18:01": {
+            "mean": -1.8195,
+            "std": 0.4141,
+            "p50": -1.8671,
+            "p98": -0.6632,
+            "p99": -0.3274,
+            "p99_5": -0.0437
+          },
+          "HLA-B*27:02": {
+            "mean": -1.9083,
+            "std": 0.4961,
+            "p50": -1.9962,
+            "p98": -0.4459,
+            "p99": -0.0234,
+            "p99_5": 0.317
+          },
+          "HLA-B*27:05": {
+            "mean": -1.8832,
+            "std": 0.5333,
+            "p50": -1.9781,
+            "p98": -0.2806,
+            "p99": 0.1236,
+            "p99_5": 0.4541
+          },
+          "HLA-B*35:01": {
+            "mean": -1.8055,
+            "std": 0.4762,
+            "p50": -1.8787,
+            "p98": -0.4557,
+            "p99": -0.0897,
+            "p99_5": 0.278
+          },
+          "HLA-B*40:02": {
+            "mean": -1.7614,
+            "std": 0.522,
+            "p50": -1.8368,
+            "p98": -0.2317,
+            "p99": 0.1302,
+            "p99_5": 0.421
+          },
+          "HLA-B*44:02": {
+            "mean": -1.864,
+            "std": 0.5064,
+            "p50": -1.9316,
+            "p98": -0.3994,
+            "p99": 0.0256,
+            "p99_5": 0.6242
+          },
+          "HLA-B*45:01": {
+            "mean": -1.919,
+            "std": 0.4514,
+            "p50": -1.9785,
+            "p98": -0.5077,
+            "p99": -0.115,
+            "p99_5": 0.1415
+          },
+          "HLA-B*51:01": {
+            "mean": -1.839,
+            "std": 0.4077,
+            "p50": -1.8886,
+            "p98": -0.7438,
+            "p99": -0.4648,
+            "p99_5": -0.1964
+          },
+          "HLA-B*57:01": {
+            "mean": -1.7948,
+            "std": 0.5527,
+            "p50": -1.8987,
+            "p98": -0.0803,
+            "p99": 0.2686,
+            "p99_5": 0.5763
+          },
+          "HLA-C*02:02": {
+            "mean": -1.7043,
+            "std": 0.4215,
+            "p50": -1.7476,
+            "p98": -0.6469,
+            "p99": -0.4369,
+            "p99_5": -0.2715
+          },
+          "HLA-C*03:03": {
+            "mean": -1.3822,
+            "std": 0.457,
+            "p50": -1.4334,
+            "p98": -0.2837,
+            "p99": -0.0982,
+            "p99_5": 0.0575
+          },
+          "HLA-C*03:04": {
+            "mean": -1.3746,
+            "std": 0.4567,
+            "p50": -1.4247,
+            "p98": -0.2742,
+            "p99": -0.0873,
+            "p99_5": 0.0911
+          },
+          "HLA-C*04:01": {
+            "mean": -1.6505,
+            "std": 0.4207,
+            "p50": -1.6812,
+            "p98": -0.608,
+            "p99": -0.3661,
+            "p99_5": -0.1454
+          },
+          "HLA-C*05:01": {
+            "mean": -1.8298,
+            "std": 0.4682,
+            "p50": -1.89,
+            "p98": -0.5716,
+            "p99": -0.3109,
+            "p99_5": -0.1151
+          },
+          "HLA-C*06:02": {
+            "mean": -1.5953,
+            "std": 0.4149,
+            "p50": -1.6276,
+            "p98": -0.6004,
+            "p99": -0.3964,
+            "p99_5": -0.2333
+          },
+          "HLA-C*07:01": {
+            "mean": -1.5507,
+            "std": 0.4478,
+            "p50": -1.6052,
+            "p98": -0.3621,
+            "p99": -0.1711,
+            "p99_5": 0.0324
+          },
+          "HLA-C*07:02": {
+            "mean": -1.4941,
+            "std": 0.4516,
+            "p50": -1.5349,
+            "p98": -0.3693,
+            "p99": -0.1709,
+            "p99_5": 0.0299
+          },
+          "HLA-C*07:06": {
+            "mean": -1.5507,
+            "std": 0.4478,
+            "p50": -1.6053,
+            "p98": -0.3621,
+            "p99": -0.1708,
+            "p99_5": 0.0324
+          },
+          "HLA-C*08:02": {
+            "mean": -1.7868,
+            "std": 0.4721,
+            "p50": -1.845,
+            "p98": -0.5296,
+            "p99": -0.2728,
+            "p99_5": -0.0835
+          }
+        }
+      }
+    },
+    "I8": {
+      "ckpt_rel_path": "runplz/9bb65262cf7f4b65b83f2d844b543848/I8_ind_proc_278_G1_v15_1k_bs1024_s42__M_5.3M__s42__0a113db0/last.pt",
+      "meta": {
+        "step": 1000,
+        "run_id": "I8_ind_proc_278_G1_v15_1k_bs1024_s42__M_5.3M__s42__0a113db0",
+        "used_ema": true,
+        "groove_grid_mode": "binding_groove",
+        "n_grid_slots": 87,
+        "direct_pocket_bilinear": true,
+        "params": 13853963
+      },
+      "elapsed_sec": 43.3,
+      "apc_contrast_val": {
+        "n_pairs": 19281,
+        "n_exact": 15584,
+        "n_censored_loss": 2261,
+        "n_censored_gain": 1436,
+        "frac_nonzero_pred_delta": 1.0,
+        "mean_abs_pred_fc": 0.3984,
+        "rmse_log2_fc": 1.5318,
+        "mean_pred_fc_exact": 0.0124,
+        "mean_target_fc_exact": -0.2188,
+        "spearman": 0.1643,
+        "pearson": 0.1497,
+        "sign_accuracy_ge_0_5": 0.5798,
+        "mean_pred_fc_censored_loss": 0.0899,
+        "mean_pred_fc_censored_gain": 0.2476,
+        "censored_gain_vs_loss_auroc": 0.5944,
+        "n_p2_pro": 7686,
+        "n_p2_ala": 6044,
+        "p2_pro_pred_mean": -0.1452,
+        "p2_ala_pred_mean": -0.0189,
+        "p2_ala_minus_pro_pred_gap": 0.1263,
+        "p2_pro_vs_ala_auroc": 0.5773,
+        "p2_pro_tgt_mean_exact": -0.7603,
+        "p2_ala_tgt_mean_exact": 0.1291,
+        "p2_ala_minus_pro_tgt_gap_exact": 0.8894,
+        "by_dataset": {
+          "chen_2020_b51_erap1_kd": {
+            "n_pairs": 19281,
+            "n_exact": 15584,
+            "n_censored_loss": 2261,
+            "n_censored_gain": 1436,
+            "frac_nonzero_pred_delta": 1.0,
+            "mean_abs_pred_fc": 0.3984,
+            "rmse_log2_fc": 1.5318,
+            "mean_pred_fc_exact": 0.0124,
+            "mean_target_fc_exact": -0.2188,
+            "spearman": 0.1643,
+            "pearson": 0.1497,
+            "sign_accuracy_ge_0_5": 0.5798,
+            "mean_pred_fc_censored_loss": 0.0899,
+            "mean_pred_fc_censored_gain": 0.2476,
+            "censored_gain_vs_loss_auroc": 0.5944,
+            "n_p2_pro": 7686,
+            "n_p2_ala": 6044,
+            "p2_pro_pred_mean": -0.1452,
+            "p2_ala_pred_mean": -0.0189,
+            "p2_ala_minus_pro_pred_gap": 0.1263,
+            "p2_pro_vs_ala_auroc": 0.5773,
+            "p2_pro_tgt_mean_exact": -0.7603,
+            "p2_ala_tgt_mean_exact": 0.1291,
+            "p2_ala_minus_pro_tgt_gap_exact": 0.8894
+          }
+        }
+      },
+      "wave11_rt_im_val": {
+        "rt_val_within_run_spearman": 0.9503,
+        "im_val_within_run_spearman": 0.8194,
+        "im_val_rmse_inv_k0": 0.1579,
+        "im_val_no_charge_spearman": 0.8194,
+        "im_val_no_charge_rmse_inv_k0": 0.1579
+      },
+      "register_accuracy": {
+        "pdb151_train_fit_diagnostic": {
+          "orig": {
+            "n": 151.0,
+            "top1_exact": 0.9933774834437086,
+            "within_1": 1.0,
+            "mean_norm_entropy": 0.00818023178807947,
+            "mean_top1_p": 0.9927691854304634
+          },
+          "+5rand_N": {
+            "n": 151.0,
+            "top1_exact": 0.9867549668874173,
+            "within_1": 0.9933774834437086,
+            "mean_norm_entropy": 0.08966770198675499,
+            "mean_top1_p": 0.9461430794701983
+          },
+          "+5rand_C": {
+            "n": 151.0,
+            "top1_exact": 0.9933774834437086,
+            "within_1": 0.9933774834437086,
+            "mean_norm_entropy": 0.06319730463576159,
+            "mean_top1_p": 0.9586926291390718
+          },
+          "split_warning": "151/151 crystal records in crystal-registers-v41.jsonl.gz are labeled split='train' and supervised by --use-crystal-registers; training-fit diagnostic ONLY, not held-out structural generalization."
+        },
+        "val244_teacher_agreement": {
+          "note": "Held-out validation peptides compared against NetMHCIIpan 4.3 teacher cores (not experimental crystal structures).",
+          "n": 244,
+          "agree_exact": 0.873,
+          "within_1": 0.9221,
+          "mean_norm_entropy": 0.3978,
+          "mean_top1_p": 0.6937,
+          "by_locus": {
+            "DRB1": 0.8824,
+            "DRB345": 0.825
+          }
+        }
+      },
+      "calibration": {
+        "unlabeled_pooled_mean": -2.1942,
+        "unlabeled_pooled_std": 0.6547,
+        "tsamerge_unlabeled_gamma": 1.7692,
+        "ref_mhcflurry_std": 1.34,
+        "ref_bigmhc_std": 2.5,
+        "unlabeled_by_locus": {
+          "HLA-A": {
+            "n_alleles": 7,
+            "mean": -2.1135,
+            "std": 0.6901,
+            "p98": -0.0317,
+            "p99": 0.7889
+          },
+          "HLA-B": {
+            "n_alleles": 13,
+            "mean": -2.127,
+            "std": 0.6557,
+            "p98": -0.1204,
+            "p99": 0.6511
+          },
+          "HLA-C": {
+            "n_alleles": 10,
+            "mean": -2.338,
+            "std": 0.6021,
+            "p98": -0.6001,
+            "p99": -0.0919
+          }
+        },
+        "guo_val_part_b_I_fixed_b0": {
+          "T": 0.4567,
+          "intercept": 0.0,
+          "raw_nll": 0.1533,
+          "cal_nll": 0.08228,
+          "raw_ece": 0.11909,
+          "cal_ece": 0.0326
+        },
+        "guo_val_part_b_I_free_b": {
+          "T": 0.7533,
+          "intercept": -3.0552,
+          "raw_nll": 0.1533,
+          "cal_nll": 0.03354,
+          "raw_ece": 0.11909,
+          "cal_ece": 0.00137
+        },
+        "guo_val_part_b_I_by_locus": {
+          "HLA-A": {
+            "n": 6300,
+            "n_pos": 63,
+            "fixed_b0": {
+              "T": 0.4768,
+              "intercept": 0.0,
+              "raw_nll": 0.16475,
+              "cal_nll": 0.09711,
+              "raw_ece": 0.12658,
+              "cal_ece": 0.04094
+            },
+            "free_b": {
+              "T": 0.7749,
+              "intercept": -3.2366,
+              "raw_nll": 0.16475,
+              "cal_nll": 0.03392,
+              "raw_ece": 0.12658,
+              "cal_ece": 0.00245
+            }
+          },
+          "HLA-B": {
+            "n": 9500,
+            "n_pos": 95,
+            "fixed_b0": {
+              "T": 0.448,
+              "intercept": 0.0,
+              "raw_nll": 0.1513,
+              "cal_nll": 0.07751,
+              "raw_ece": 0.11783,
+              "cal_ece": 0.02901
+            },
+            "free_b": {
+              "T": 0.7602,
+              "intercept": -2.9774,
+              "raw_nll": 0.1513,
+              "cal_nll": 0.03449,
+              "raw_ece": 0.11783,
+              "cal_ece": 0.00186
+            }
+          },
+          "HLA-C": {
+            "n": 1500,
+            "n_pos": 15,
+            "fixed_b0": {
+              "T": 0.4003,
+              "intercept": 0.0,
+              "raw_nll": 0.11789,
+              "cal_nll": 0.04814,
+              "raw_ece": 0.09624,
+              "cal_ece": 0.02017
+            },
+            "free_b": {
+              "T": 0.5548,
+              "intercept": -2.6223,
+              "raw_nll": 0.11789,
+              "cal_nll": 0.02292,
+              "raw_ece": 0.09624,
+              "cal_ece": 0.00385
+            }
+          }
+        },
+        "per_allele_ref10k": {
+          "HLA-A*01:01": {
+            "mean": -2.3323,
+            "std": 0.5612,
+            "p50": -2.3952,
+            "p98": -0.9692,
+            "p99": -0.4202,
+            "p99_5": 0.2799
+          },
+          "HLA-A*02:01": {
+            "mean": -1.9355,
+            "std": 0.7188,
+            "p50": -2.0812,
+            "p98": 0.3437,
+            "p99": 1.0703,
+            "p99_5": 1.7156
+          },
+          "HLA-A*03:01": {
+            "mean": -2.0817,
+            "std": 0.7288,
+            "p50": -2.2527,
+            "p98": 0.1613,
+            "p99": 0.9399,
+            "p99_5": 1.6748
+          },
+          "HLA-A*11:01": {
+            "mean": -2.0387,
+            "std": 0.8037,
+            "p50": -2.2276,
+            "p98": 0.504,
+            "p99": 1.3794,
+            "p99_5": 2.0066
+          },
+          "HLA-A*24:02": {
+            "mean": -2.2262,
+            "std": 0.6022,
+            "p50": -2.3335,
+            "p98": -0.4463,
+            "p99": 0.2365,
+            "p99_5": 1.052
+          },
+          "HLA-A*29:02": {
+            "mean": -2.1179,
+            "std": 0.6545,
+            "p50": -2.261,
+            "p98": -0.1723,
+            "p99": 0.5822,
+            "p99_5": 1.3166
+          },
+          "HLA-A*33:01": {
+            "mean": -2.0625,
+            "std": 0.6574,
+            "p50": -2.2068,
+            "p98": -0.0599,
+            "p99": 0.6331,
+            "p99_5": 1.2457
+          },
+          "HLA-B*07:02": {
+            "mean": -2.1041,
+            "std": 0.7436,
+            "p50": -2.2647,
+            "p98": 0.3591,
+            "p99": 1.0776,
+            "p99_5": 1.6035
+          },
+          "HLA-B*07:06": {
+            "mean": -2.2104,
+            "std": 0.7003,
+            "p50": -2.3639,
+            "p98": 0.0231,
+            "p99": 0.7709,
+            "p99_5": 1.3772
+          },
+          "HLA-B*08:01": {
+            "mean": -2.0789,
+            "std": 0.6875,
+            "p50": -2.2456,
+            "p98": 0.1086,
+            "p99": 0.647,
+            "p99_5": 1.4055
+          },
+          "HLA-B*13:01": {
+            "mean": -1.9961,
+            "std": 0.6373,
+            "p50": -2.1172,
+            "p98": -0.0811,
+            "p99": 0.5032,
+            "p99_5": 0.9387
+          },
+          "HLA-B*18:01": {
+            "mean": -2.2768,
+            "std": 0.5273,
+            "p50": -2.3664,
+            "p98": -0.7616,
+            "p99": -0.1787,
+            "p99_5": 0.5434
+          },
+          "HLA-B*27:02": {
+            "mean": -2.221,
+            "std": 0.7159,
+            "p50": -2.391,
+            "p98": -0.0165,
+            "p99": 0.9264,
+            "p99_5": 2.0096
+          },
+          "HLA-B*27:05": {
+            "mean": -2.0617,
+            "std": 0.7115,
+            "p50": -2.2297,
+            "p98": 0.204,
+            "p99": 1.0492,
+            "p99_5": 1.7321
+          },
+          "HLA-B*35:01": {
+            "mean": -2.187,
+            "std": 0.6103,
+            "p50": -2.2929,
+            "p98": -0.4668,
+            "p99": 0.3354,
+            "p99_5": 1.221
+          },
+          "HLA-B*40:02": {
+            "mean": -2.0303,
+            "std": 0.6967,
+            "p50": -2.1846,
+            "p98": 0.2485,
+            "p99": 1.0136,
+            "p99_5": 1.697
+          },
+          "HLA-B*44:02": {
+            "mean": -2.0747,
+            "std": 0.5712,
+            "p50": -2.1732,
+            "p98": -0.5207,
+            "p99": 0.2664,
+            "p99_5": 1.3586
+          },
+          "HLA-B*45:01": {
+            "mean": -2.073,
+            "std": 0.5189,
+            "p50": -2.1524,
+            "p98": -0.525,
+            "p99": 0.1738,
+            "p99_5": 0.7559
+          },
+          "HLA-B*51:01": {
+            "mean": -2.2665,
+            "std": 0.5112,
+            "p50": -2.3517,
+            "p98": -0.8196,
+            "p99": -0.2937,
+            "p99_5": 0.1186
+          },
+          "HLA-B*57:01": {
+            "mean": -2.0697,
+            "std": 0.7433,
+            "p50": -2.2294,
+            "p98": 0.4465,
+            "p99": 1.1797,
+            "p99_5": 1.8333
+          },
+          "HLA-C*02:02": {
+            "mean": -2.3434,
+            "std": 0.6293,
+            "p50": -2.4624,
+            "p98": -0.5252,
+            "p99": -0.0186,
+            "p99_5": 0.4883
+          },
+          "HLA-C*03:03": {
+            "mean": -2.1906,
+            "std": 0.6274,
+            "p50": -2.2961,
+            "p98": -0.3891,
+            "p99": 0.178,
+            "p99_5": 0.7066
+          },
+          "HLA-C*03:04": {
+            "mean": -2.1637,
+            "std": 0.6272,
+            "p50": -2.2683,
+            "p98": -0.3662,
+            "p99": 0.176,
+            "p99_5": 0.7276
+          },
+          "HLA-C*04:01": {
+            "mean": -2.2887,
+            "std": 0.5001,
+            "p50": -2.3509,
+            "p98": -0.95,
+            "p99": -0.5521,
+            "p99_5": -0.0237
+          },
+          "HLA-C*05:01": {
+            "mean": -2.5129,
+            "std": 0.63,
+            "p50": -2.6219,
+            "p98": -0.6541,
+            "p99": -0.1414,
+            "p99_5": 0.402
+          },
+          "HLA-C*06:02": {
+            "mean": -2.3211,
+            "std": 0.5171,
+            "p50": -2.4014,
+            "p98": -0.8684,
+            "p99": -0.468,
+            "p99_5": 0.0367
+          },
+          "HLA-C*07:01": {
+            "mean": -2.3422,
+            "std": 0.6019,
+            "p50": -2.47,
+            "p98": -0.478,
+            "p99": -0.0255,
+            "p99_5": 0.4157
+          },
+          "HLA-C*07:02": {
+            "mean": -2.4286,
+            "std": 0.513,
+            "p50": -2.5149,
+            "p98": -0.927,
+            "p99": -0.5761,
+            "p99_5": -0.1333
+          },
+          "HLA-C*07:06": {
+            "mean": -2.3422,
+            "std": 0.6019,
+            "p50": -2.4702,
+            "p98": -0.4789,
+            "p99": -0.0274,
+            "p99_5": 0.4168
+          },
+          "HLA-C*08:02": {
+            "mean": -2.447,
+            "std": 0.659,
+            "p50": -2.5705,
+            "p98": -0.4781,
+            "p99": 0.0684,
+            "p99_5": 0.5259
+          }
+        }
+      }
+    },
+    "I9": {
+      "ckpt_rel_path": "runplz/7723a20731834800be1cdaa2adc9e2ba/I9_ind_yeast_278_G1_v15_1k_bs1024_s42__M_5.3M__s42__0a113db0/last.pt",
+      "meta": {
+        "step": 1000,
+        "run_id": "I9_ind_yeast_278_G1_v15_1k_bs1024_s42__M_5.3M__s42__0a113db0",
+        "used_ema": true,
+        "groove_grid_mode": "binding_groove",
+        "n_grid_slots": 87,
+        "direct_pocket_bilinear": true,
+        "params": 13853963
+      },
+      "elapsed_sec": 41.4,
+      "apc_contrast_val": {
+        "n_pairs": 19281,
+        "n_exact": 15584,
+        "n_censored_loss": 2261,
+        "n_censored_gain": 1436,
+        "frac_nonzero_pred_delta": 1.0,
+        "mean_abs_pred_fc": 0.5799,
+        "rmse_log2_fc": 1.5155,
+        "mean_pred_fc_exact": -0.2819,
+        "mean_target_fc_exact": -0.2188,
+        "spearman": 0.2157,
+        "pearson": 0.203,
+        "sign_accuracy_ge_0_5": 0.6163,
+        "mean_pred_fc_censored_loss": -0.2414,
+        "mean_pred_fc_censored_gain": 0.088,
+        "censored_gain_vs_loss_auroc": 0.6437,
+        "n_p2_pro": 7686,
+        "n_p2_ala": 6044,
+        "p2_pro_pred_mean": -0.6943,
+        "p2_ala_pred_mean": -0.1291,
+        "p2_ala_minus_pro_pred_gap": 0.5652,
+        "p2_pro_vs_ala_auroc": 0.7793,
+        "p2_pro_tgt_mean_exact": -0.7603,
+        "p2_ala_tgt_mean_exact": 0.1291,
+        "p2_ala_minus_pro_tgt_gap_exact": 0.8894,
+        "by_dataset": {
+          "chen_2020_b51_erap1_kd": {
+            "n_pairs": 19281,
+            "n_exact": 15584,
+            "n_censored_loss": 2261,
+            "n_censored_gain": 1436,
+            "frac_nonzero_pred_delta": 1.0,
+            "mean_abs_pred_fc": 0.5799,
+            "rmse_log2_fc": 1.5155,
+            "mean_pred_fc_exact": -0.2819,
+            "mean_target_fc_exact": -0.2188,
+            "spearman": 0.2157,
+            "pearson": 0.203,
+            "sign_accuracy_ge_0_5": 0.6163,
+            "mean_pred_fc_censored_loss": -0.2414,
+            "mean_pred_fc_censored_gain": 0.088,
+            "censored_gain_vs_loss_auroc": 0.6437,
+            "n_p2_pro": 7686,
+            "n_p2_ala": 6044,
+            "p2_pro_pred_mean": -0.6943,
+            "p2_ala_pred_mean": -0.1291,
+            "p2_ala_minus_pro_pred_gap": 0.5652,
+            "p2_pro_vs_ala_auroc": 0.7793,
+            "p2_pro_tgt_mean_exact": -0.7603,
+            "p2_ala_tgt_mean_exact": 0.1291,
+            "p2_ala_minus_pro_tgt_gap_exact": 0.8894
+          }
+        }
+      },
+      "wave11_rt_im_val": {
+        "rt_val_within_run_spearman": 0.9486,
+        "im_val_within_run_spearman": 0.8306,
+        "im_val_rmse_inv_k0": 0.1583,
+        "im_val_no_charge_spearman": 0.8306,
+        "im_val_no_charge_rmse_inv_k0": 0.1583
+      },
+      "register_accuracy": {
+        "pdb151_train_fit_diagnostic": {
+          "orig": {
+            "n": 151.0,
+            "top1_exact": 0.9933774834437086,
+            "within_1": 1.0,
+            "mean_norm_entropy": 0.008247258278145694,
+            "mean_top1_p": 0.9927260662251659
+          },
+          "+5rand_N": {
+            "n": 151.0,
+            "top1_exact": 0.9470198675496688,
+            "within_1": 0.9536423841059603,
+            "mean_norm_entropy": 0.11074471523178801,
+            "mean_top1_p": 0.9316009205298017
+          },
+          "+5rand_C": {
+            "n": 151.0,
+            "top1_exact": 0.9933774834437086,
+            "within_1": 1.0,
+            "mean_norm_entropy": 0.05917644370860925,
+            "mean_top1_p": 0.963787238410596
+          },
+          "split_warning": "151/151 crystal records in crystal-registers-v41.jsonl.gz are labeled split='train' and supervised by --use-crystal-registers; training-fit diagnostic ONLY, not held-out structural generalization."
+        },
+        "val244_teacher_agreement": {
+          "note": "Held-out validation peptides compared against NetMHCIIpan 4.3 teacher cores (not experimental crystal structures).",
+          "n": 244,
+          "agree_exact": 0.8443,
+          "within_1": 0.8975,
+          "mean_norm_entropy": 0.4333,
+          "mean_top1_p": 0.6567,
+          "by_locus": {
+            "DRB1": 0.8578,
+            "DRB345": 0.775
+          }
+        }
+      },
+      "calibration": {
+        "unlabeled_pooled_mean": -2.6294,
+        "unlabeled_pooled_std": 0.7293,
+        "tsamerge_unlabeled_gamma": 1.5882,
+        "ref_mhcflurry_std": 1.34,
+        "ref_bigmhc_std": 2.5,
+        "unlabeled_by_locus": {
+          "HLA-A": {
+            "n_alleles": 7,
+            "mean": -2.5999,
+            "std": 0.7873,
+            "p98": -0.1967,
+            "p99": 0.5894
+          },
+          "HLA-B": {
+            "n_alleles": 13,
+            "mean": -2.5827,
+            "std": 0.7326,
+            "p98": -0.4538,
+            "p99": 0.2675
+          },
+          "HLA-C": {
+            "n_alleles": 10,
+            "mean": -2.7107,
+            "std": 0.6738,
+            "p98": -0.8162,
+            "p99": -0.2976
+          }
+        },
+        "guo_val_part_b_I_fixed_b0": {
+          "T": 0.5131,
+          "intercept": 0.0,
+          "raw_nll": 0.10097,
+          "cal_nll": 0.05873,
+          "raw_ece": 0.07353,
+          "cal_ece": 0.02049
+        },
+        "guo_val_part_b_I_free_b": {
+          "T": 0.7907,
+          "intercept": -2.4551,
+          "raw_nll": 0.10097,
+          "cal_nll": 0.03363,
+          "raw_ece": 0.07353,
+          "cal_ece": 0.0016
+        },
+        "guo_val_part_b_I_by_locus": {
+          "HLA-A": {
+            "n": 6300,
+            "n_pos": 63,
+            "fixed_b0": {
+              "T": 0.5438,
+              "intercept": 0.0,
+              "raw_nll": 0.10792,
+              "cal_nll": 0.07016,
+              "raw_ece": 0.07694,
+              "cal_ece": 0.02708
+            },
+            "free_b": {
+              "T": 0.8499,
+              "intercept": -2.641,
+              "raw_nll": 0.10792,
+              "cal_nll": 0.03542,
+              "raw_ece": 0.07694,
+              "cal_ece": 0.00282
+            }
+          },
+          "HLA-B": {
+            "n": 9500,
+            "n_pos": 95,
+            "fixed_b0": {
+              "T": 0.5002,
+              "intercept": 0.0,
+              "raw_nll": 0.09871,
+              "cal_nll": 0.05424,
+              "raw_ece": 0.07224,
+              "cal_ece": 0.01737
+            },
+            "free_b": {
+              "T": 0.7707,
+              "intercept": -2.3363,
+              "raw_nll": 0.09871,
+              "cal_nll": 0.0337,
+              "raw_ece": 0.07224,
+              "cal_ece": 0.00219
+            }
+          },
+          "HLA-C": {
+            "n": 1500,
+            "n_pos": 15,
+            "fixed_b0": {
+              "T": 0.4383,
+              "intercept": 0.0,
+              "raw_nll": 0.08607,
+              "cal_nll": 0.03653,
+              "raw_ece": 0.06812,
+              "cal_ece": 0.01215
+            },
+            "free_b": {
+              "T": 0.6325,
+              "intercept": -2.2042,
+              "raw_nll": 0.08607,
+              "cal_nll": 0.02343,
+              "raw_ece": 0.06812,
+              "cal_ece": 0.00455
+            }
+          }
+        },
+        "per_allele_ref10k": {
+          "HLA-A*01:01": {
+            "mean": -2.8354,
+            "std": 0.6694,
+            "p50": -2.9326,
+            "p98": -1.1194,
+            "p99": -0.4857,
+            "p99_5": 0.3088
+          },
+          "HLA-A*02:01": {
+            "mean": -2.4277,
+            "std": 0.7736,
+            "p50": -2.5755,
+            "p98": -0.0051,
+            "p99": 0.7139,
+            "p99_5": 1.2661
+          },
+          "HLA-A*03:01": {
+            "mean": -2.6141,
+            "std": 0.7987,
+            "p50": -2.7929,
+            "p98": -0.1867,
+            "p99": 0.4229,
+            "p99_5": 1.1407
+          },
+          "HLA-A*11:01": {
+            "mean": -2.5229,
+            "std": 0.819,
+            "p50": -2.7058,
+            "p98": -0.0184,
+            "p99": 0.6453,
+            "p99_5": 1.2653
+          },
+          "HLA-A*24:02": {
+            "mean": -2.5535,
+            "std": 0.6955,
+            "p50": -2.6761,
+            "p98": -0.5762,
+            "p99": 0.3759,
+            "p99_5": 1.3028
+          },
+          "HLA-A*29:02": {
+            "mean": -2.6409,
+            "std": 0.8129,
+            "p50": -2.841,
+            "p98": -0.1085,
+            "p99": 0.6905,
+            "p99_5": 1.2823
+          },
+          "HLA-A*33:01": {
+            "mean": -2.6049,
+            "std": 0.8624,
+            "p50": -2.7711,
+            "p98": 0.2584,
+            "p99": 0.9819,
+            "p99_5": 1.5506
+          },
+          "HLA-B*07:02": {
+            "mean": -2.5314,
+            "std": 0.8064,
+            "p50": -2.7,
+            "p98": -0.035,
+            "p99": 0.7627,
+            "p99_5": 1.3276
+          },
+          "HLA-B*07:06": {
+            "mean": -2.7594,
+            "std": 0.7728,
+            "p50": -2.9309,
+            "p98": -0.4819,
+            "p99": 0.3123,
+            "p99_5": 1.1262
+          },
+          "HLA-B*08:01": {
+            "mean": -2.6108,
+            "std": 0.8356,
+            "p50": -2.7901,
+            "p98": -0.1792,
+            "p99": 0.3955,
+            "p99_5": 0.8782
+          },
+          "HLA-B*13:01": {
+            "mean": -2.564,
+            "std": 0.7091,
+            "p50": -2.6826,
+            "p98": -0.5841,
+            "p99": 0.012,
+            "p99_5": 0.6578
+          },
+          "HLA-B*18:01": {
+            "mean": -2.6716,
+            "std": 0.5844,
+            "p50": -2.7421,
+            "p98": -1.077,
+            "p99": -0.5199,
+            "p99_5": 0.0106
+          },
+          "HLA-B*27:02": {
+            "mean": -2.4847,
+            "std": 0.7497,
+            "p50": -2.6389,
+            "p98": -0.2637,
+            "p99": 0.6105,
+            "p99_5": 1.5074
+          },
+          "HLA-B*27:05": {
+            "mean": -2.3743,
+            "std": 0.7533,
+            "p50": -2.5151,
+            "p98": -0.117,
+            "p99": 0.6603,
+            "p99_5": 1.5276
+          },
+          "HLA-B*35:01": {
+            "mean": -2.6205,
+            "std": 0.7143,
+            "p50": -2.7335,
+            "p98": -0.6411,
+            "p99": 0.0042,
+            "p99_5": 0.7947
+          },
+          "HLA-B*40:02": {
+            "mean": -2.4968,
+            "std": 0.749,
+            "p50": -2.6411,
+            "p98": -0.17,
+            "p99": 0.6617,
+            "p99_5": 1.3802
+          },
+          "HLA-B*44:02": {
+            "mean": -2.5735,
+            "std": 0.6477,
+            "p50": -2.6633,
+            "p98": -0.8801,
+            "p99": 0.0068,
+            "p99_5": 1.2299
+          },
+          "HLA-B*45:01": {
+            "mean": -2.6444,
+            "std": 0.5277,
+            "p50": -2.7033,
+            "p98": -1.1965,
+            "p99": -0.6106,
+            "p99_5": 0.0359
+          },
+          "HLA-B*51:01": {
+            "mean": -2.7859,
+            "std": 0.6565,
+            "p50": -2.8761,
+            "p98": -1.0723,
+            "p99": -0.4972,
+            "p99_5": 0.1088
+          },
+          "HLA-B*57:01": {
+            "mean": -2.4575,
+            "std": 0.8315,
+            "p50": -2.6058,
+            "p98": 0.0842,
+            "p99": 0.7962,
+            "p99_5": 1.4682
+          },
+          "HLA-C*02:02": {
+            "mean": -2.6609,
+            "std": 0.6358,
+            "p50": -2.7789,
+            "p98": -0.8122,
+            "p99": -0.3226,
+            "p99_5": 0.0927
+          },
+          "HLA-C*03:03": {
+            "mean": -2.4858,
+            "std": 0.6637,
+            "p50": -2.6046,
+            "p98": -0.6098,
+            "p99": -0.0883,
+            "p99_5": 0.4437
+          },
+          "HLA-C*03:04": {
+            "mean": -2.4994,
+            "std": 0.6715,
+            "p50": -2.6186,
+            "p98": -0.6113,
+            "p99": -0.0684,
+            "p99_5": 0.5109
+          },
+          "HLA-C*04:01": {
+            "mean": -2.79,
+            "std": 0.5558,
+            "p50": -2.8614,
+            "p98": -1.2961,
+            "p99": -0.826,
+            "p99_5": -0.2961
+          },
+          "HLA-C*05:01": {
+            "mean": -2.75,
+            "std": 0.6482,
+            "p50": -2.8643,
+            "p98": -0.8717,
+            "p99": -0.3702,
+            "p99_5": 0.2267
+          },
+          "HLA-C*06:02": {
+            "mean": -2.6974,
+            "std": 0.6163,
+            "p50": -2.7882,
+            "p98": -0.9902,
+            "p99": -0.5531,
+            "p99_5": -0.0239
+          },
+          "HLA-C*07:01": {
+            "mean": -2.821,
+            "std": 0.7328,
+            "p50": -2.9765,
+            "p98": -0.7125,
+            "p99": -0.1359,
+            "p99_5": 0.3032
+          },
+          "HLA-C*07:02": {
+            "mean": -2.8894,
+            "std": 0.6677,
+            "p50": -3.0046,
+            "p98": -1.0297,
+            "p99": -0.5067,
+            "p99_5": -0.0723
+          },
+          "HLA-C*07:06": {
+            "mean": -2.821,
+            "std": 0.7328,
+            "p50": -2.976,
+            "p98": -0.7121,
+            "p99": -0.1341,
+            "p99_5": 0.3005
+          },
+          "HLA-C*08:02": {
+            "mean": -2.692,
+            "std": 0.6736,
+            "p50": -2.8188,
+            "p98": -0.7788,
+            "p99": -0.2664,
+            "p99_5": 0.2673
+          }
+        }
+      }
+    },
+    "I10": {
+      "ckpt_rel_path": "runplz/effa6ae051384add8a563ee5e7543bea/I10_ind_nk_278_G1_v15_1k_bs1024_s42__M_5.3M__s42__0a113db0/last.pt",
+      "meta": {
+        "step": 1000,
+        "run_id": "I10_ind_nk_278_G1_v15_1k_bs1024_s42__M_5.3M__s42__0a113db0",
+        "used_ema": true,
+        "groove_grid_mode": "binding_groove",
+        "n_grid_slots": 87,
+        "direct_pocket_bilinear": true,
+        "params": 13853963
+      },
+      "elapsed_sec": 42.2,
+      "apc_contrast_val": {
+        "n_pairs": 19281,
+        "n_exact": 15584,
+        "n_censored_loss": 2261,
+        "n_censored_gain": 1436,
+        "frac_nonzero_pred_delta": 1.0,
+        "mean_abs_pred_fc": 0.4494,
+        "rmse_log2_fc": 1.5568,
+        "mean_pred_fc_exact": 0.2257,
+        "mean_target_fc_exact": -0.2188,
+        "spearman": 0.2191,
+        "pearson": 0.202,
+        "sign_accuracy_ge_0_5": 0.5768,
+        "mean_pred_fc_censored_loss": 0.2893,
+        "mean_pred_fc_censored_gain": 0.5706,
+        "censored_gain_vs_loss_auroc": 0.6461,
+        "n_p2_pro": 7686,
+        "n_p2_ala": 6044,
+        "p2_pro_pred_mean": -0.0228,
+        "p2_ala_pred_mean": 0.2533,
+        "p2_ala_minus_pro_pred_gap": 0.2761,
+        "p2_pro_vs_ala_auroc": 0.6887,
+        "p2_pro_tgt_mean_exact": -0.7603,
+        "p2_ala_tgt_mean_exact": 0.1291,
+        "p2_ala_minus_pro_tgt_gap_exact": 0.8894,
+        "by_dataset": {
+          "chen_2020_b51_erap1_kd": {
+            "n_pairs": 19281,
+            "n_exact": 15584,
+            "n_censored_loss": 2261,
+            "n_censored_gain": 1436,
+            "frac_nonzero_pred_delta": 1.0,
+            "mean_abs_pred_fc": 0.4494,
+            "rmse_log2_fc": 1.5568,
+            "mean_pred_fc_exact": 0.2257,
+            "mean_target_fc_exact": -0.2188,
+            "spearman": 0.2191,
+            "pearson": 0.202,
+            "sign_accuracy_ge_0_5": 0.5768,
+            "mean_pred_fc_censored_loss": 0.2893,
+            "mean_pred_fc_censored_gain": 0.5706,
+            "censored_gain_vs_loss_auroc": 0.6461,
+            "n_p2_pro": 7686,
+            "n_p2_ala": 6044,
+            "p2_pro_pred_mean": -0.0228,
+            "p2_ala_pred_mean": 0.2533,
+            "p2_ala_minus_pro_pred_gap": 0.2761,
+            "p2_pro_vs_ala_auroc": 0.6887,
+            "p2_pro_tgt_mean_exact": -0.7603,
+            "p2_ala_tgt_mean_exact": 0.1291,
+            "p2_ala_minus_pro_tgt_gap_exact": 0.8894
+          }
+        }
+      },
+      "wave11_rt_im_val": {
+        "rt_val_within_run_spearman": 0.9497,
+        "im_val_within_run_spearman": 0.8317,
+        "im_val_rmse_inv_k0": 0.1532,
+        "im_val_no_charge_spearman": 0.8317,
+        "im_val_no_charge_rmse_inv_k0": 0.1532
+      },
+      "register_accuracy": {
+        "pdb151_train_fit_diagnostic": {
+          "orig": {
+            "n": 151.0,
+            "top1_exact": 0.9933774834437086,
+            "within_1": 1.0,
+            "mean_norm_entropy": 0.007515370860927153,
+            "mean_top1_p": 0.9942035099337746
+          },
+          "+5rand_N": {
+            "n": 151.0,
+            "top1_exact": 0.9602649006622517,
+            "within_1": 0.9668874172185431,
+            "mean_norm_entropy": 0.08931140397350996,
+            "mean_top1_p": 0.9461808211920533
+          },
+          "+5rand_C": {
+            "n": 151.0,
+            "top1_exact": 0.9933774834437086,
+            "within_1": 1.0,
+            "mean_norm_entropy": 0.059854251655629145,
+            "mean_top1_p": 0.9658153377483437
+          },
+          "split_warning": "151/151 crystal records in crystal-registers-v41.jsonl.gz are labeled split='train' and supervised by --use-crystal-registers; training-fit diagnostic ONLY, not held-out structural generalization."
+        },
+        "val244_teacher_agreement": {
+          "note": "Held-out validation peptides compared against NetMHCIIpan 4.3 teacher cores (not experimental crystal structures).",
+          "n": 244,
+          "agree_exact": 0.8689,
+          "within_1": 0.9057,
+          "mean_norm_entropy": 0.3607,
+          "mean_top1_p": 0.7209,
+          "by_locus": {
+            "DRB1": 0.8775,
+            "DRB345": 0.825
+          }
+        }
+      },
+      "calibration": {
+        "unlabeled_pooled_mean": -2.6503,
+        "unlabeled_pooled_std": 0.7004,
+        "tsamerge_unlabeled_gamma": 1.6537,
+        "ref_mhcflurry_std": 1.34,
+        "ref_bigmhc_std": 2.5,
+        "unlabeled_by_locus": {
+          "HLA-A": {
+            "n_alleles": 7,
+            "mean": -2.61,
+            "std": 0.7547,
+            "p98": -0.39,
+            "p99": 0.2749
+          },
+          "HLA-B": {
+            "n_alleles": 13,
+            "mean": -2.6374,
+            "std": 0.7063,
+            "p98": -0.5797,
+            "p99": 0.1633
+          },
+          "HLA-C": {
+            "n_alleles": 10,
+            "mean": -2.6953,
+            "std": 0.6491,
+            "p98": -0.9346,
+            "p99": -0.4755
+          }
+        },
+        "guo_val_part_b_I_fixed_b0": {
+          "T": 0.5112,
+          "intercept": 0.0,
+          "raw_nll": 0.09568,
+          "cal_nll": 0.05421,
+          "raw_ece": 0.06967,
+          "cal_ece": 0.0181
+        },
+        "guo_val_part_b_I_free_b": {
+          "T": 0.7705,
+          "intercept": -2.3495,
+          "raw_nll": 0.09568,
+          "cal_nll": 0.03273,
+          "raw_ece": 0.06967,
+          "cal_ece": 0.00201
+        },
+        "guo_val_part_b_I_by_locus": {
+          "HLA-A": {
+            "n": 6300,
+            "n_pos": 63,
+            "fixed_b0": {
+              "T": 0.5288,
+              "intercept": 0.0,
+              "raw_nll": 0.10277,
+              "cal_nll": 0.0629,
+              "raw_ece": 0.07407,
+              "cal_ece": 0.02279
+            },
+            "free_b": {
+              "T": 0.8173,
+              "intercept": -2.5338,
+              "raw_nll": 0.10277,
+              "cal_nll": 0.03425,
+              "raw_ece": 0.07407,
+              "cal_ece": 0.00256
+            }
+          },
+          "HLA-B": {
+            "n": 9500,
+            "n_pos": 95,
+            "fixed_b0": {
+              "T": 0.5095,
+              "intercept": 0.0,
+              "raw_nll": 0.09272,
+              "cal_nll": 0.05144,
+              "raw_ece": 0.06734,
+              "cal_ece": 0.01617
+            },
+            "free_b": {
+              "T": 0.7631,
+              "intercept": -2.2521,
+              "raw_nll": 0.09272,
+              "cal_nll": 0.03289,
+              "raw_ece": 0.06734,
+              "cal_ece": 0.00179
+            }
+          },
+          "HLA-C": {
+            "n": 1500,
+            "n_pos": 15,
+            "fixed_b0": {
+              "T": 0.4239,
+              "intercept": 0.0,
+              "raw_nll": 0.08469,
+              "cal_nll": 0.03331,
+              "raw_ece": 0.06788,
+              "cal_ece": 0.01096
+            },
+            "free_b": {
+              "T": 0.586,
+              "intercept": -1.9847,
+              "raw_nll": 0.08469,
+              "cal_nll": 0.02303,
+              "raw_ece": 0.06788,
+              "cal_ece": 0.00351
+            }
+          }
+        },
+        "per_allele_ref10k": {
+          "HLA-A*01:01": {
+            "mean": -2.7385,
+            "std": 0.6187,
+            "p50": -2.8178,
+            "p98": -1.2398,
+            "p99": -0.6259,
+            "p99_5": 0.0035
+          },
+          "HLA-A*02:01": {
+            "mean": -2.4746,
+            "std": 0.78,
+            "p50": -2.6249,
+            "p98": -0.0689,
+            "p99": 0.5493,
+            "p99_5": 1.3356
+          },
+          "HLA-A*03:01": {
+            "mean": -2.5542,
+            "std": 0.8124,
+            "p50": -2.6913,
+            "p98": -0.234,
+            "p99": 0.4677,
+            "p99_5": 1.0231
+          },
+          "HLA-A*11:01": {
+            "mean": -2.4645,
+            "std": 0.8421,
+            "p50": -2.6099,
+            "p98": -0.0164,
+            "p99": 0.5966,
+            "p99_5": 1.3382
+          },
+          "HLA-A*24:02": {
+            "mean": -2.7235,
+            "std": 0.6633,
+            "p50": -2.824,
+            "p98": -0.7908,
+            "p99": -0.1036,
+            "p99_5": 0.7294
+          },
+          "HLA-A*29:02": {
+            "mean": -2.6339,
+            "std": 0.7448,
+            "p50": -2.7783,
+            "p98": -0.4368,
+            "p99": 0.1834,
+            "p99_5": 0.7402
+          },
+          "HLA-A*33:01": {
+            "mean": -2.681,
+            "std": 0.7445,
+            "p50": -2.8253,
+            "p98": -0.451,
+            "p99": 0.1821,
+            "p99_5": 0.7822
+          },
+          "HLA-B*07:02": {
+            "mean": -2.5804,
+            "std": 0.7338,
+            "p50": -2.7233,
+            "p98": -0.2946,
+            "p99": 0.3527,
+            "p99_5": 0.9265
+          },
+          "HLA-B*07:06": {
+            "mean": -2.6819,
+            "std": 0.7237,
+            "p50": -2.8302,
+            "p98": -0.4791,
+            "p99": 0.1997,
+            "p99_5": 0.8389
+          },
+          "HLA-B*08:01": {
+            "mean": -2.6079,
+            "std": 0.74,
+            "p50": -2.772,
+            "p98": -0.3598,
+            "p99": 0.2902,
+            "p99_5": 0.9448
+          },
+          "HLA-B*13:01": {
+            "mean": -2.6057,
+            "std": 0.7162,
+            "p50": -2.7423,
+            "p98": -0.482,
+            "p99": 0.138,
+            "p99_5": 0.6273
+          },
+          "HLA-B*18:01": {
+            "mean": -2.7666,
+            "std": 0.6162,
+            "p50": -2.8669,
+            "p98": -0.974,
+            "p99": -0.4208,
+            "p99_5": 0.3347
+          },
+          "HLA-B*27:02": {
+            "mean": -2.6038,
+            "std": 0.7451,
+            "p50": -2.7351,
+            "p98": -0.4929,
+            "p99": 0.5515,
+            "p99_5": 1.3817
+          },
+          "HLA-B*27:05": {
+            "mean": -2.4528,
+            "std": 0.7315,
+            "p50": -2.5838,
+            "p98": -0.3276,
+            "p99": 0.3662,
+            "p99_5": 1.2287
+          },
+          "HLA-B*35:01": {
+            "mean": -2.7213,
+            "std": 0.644,
+            "p50": -2.8244,
+            "p98": -0.975,
+            "p99": -0.1219,
+            "p99_5": 0.5687
+          },
+          "HLA-B*40:02": {
+            "mean": -2.5798,
+            "std": 0.7535,
+            "p50": -2.7333,
+            "p98": -0.2362,
+            "p99": 0.5879,
+            "p99_5": 1.3313
+          },
+          "HLA-B*44:02": {
+            "mean": -2.6635,
+            "std": 0.6306,
+            "p50": -2.7388,
+            "p98": -0.9951,
+            "p99": -0.2509,
+            "p99_5": 0.7356
+          },
+          "HLA-B*45:01": {
+            "mean": -2.5928,
+            "std": 0.5655,
+            "p50": -2.6633,
+            "p98": -0.9905,
+            "p99": -0.447,
+            "p99_5": 0.1464
+          },
+          "HLA-B*51:01": {
+            "mean": -2.813,
+            "std": 0.6247,
+            "p50": -2.9007,
+            "p98": -1.1427,
+            "p99": -0.6003,
+            "p99_5": -0.0581
+          },
+          "HLA-B*57:01": {
+            "mean": -2.6169,
+            "std": 0.8356,
+            "p50": -2.7782,
+            "p98": -0.125,
+            "p99": 0.7151,
+            "p99_5": 1.4591
+          },
+          "HLA-C*02:02": {
+            "mean": -2.9044,
+            "std": 0.6778,
+            "p50": -2.9946,
+            "p98": -1.0655,
+            "p99": -0.5225,
+            "p99_5": -0.139
+          },
+          "HLA-C*03:03": {
+            "mean": -2.4973,
+            "std": 0.6541,
+            "p50": -2.5911,
+            "p98": -0.7281,
+            "p99": -0.3405,
+            "p99_5": 0.115
+          },
+          "HLA-C*03:04": {
+            "mean": -2.5047,
+            "std": 0.6726,
+            "p50": -2.6026,
+            "p98": -0.6716,
+            "p99": -0.212,
+            "p99_5": 0.1769
+          },
+          "HLA-C*04:01": {
+            "mean": -2.6974,
+            "std": 0.5249,
+            "p50": -2.7439,
+            "p98": -1.3486,
+            "p99": -0.9946,
+            "p99_5": -0.586
+          },
+          "HLA-C*05:01": {
+            "mean": -2.7896,
+            "std": 0.6663,
+            "p50": -2.8912,
+            "p98": -0.9348,
+            "p99": -0.4278,
+            "p99_5": 0.0425
+          },
+          "HLA-C*06:02": {
+            "mean": -2.7408,
+            "std": 0.6716,
+            "p50": -2.8373,
+            "p98": -1.0029,
+            "p99": -0.4702,
+            "p99_5": 0.0081
+          },
+          "HLA-C*07:01": {
+            "mean": -2.6892,
+            "std": 0.6291,
+            "p50": -2.783,
+            "p98": -0.9029,
+            "p99": -0.4833,
+            "p99_5": -0.0167
+          },
+          "HLA-C*07:02": {
+            "mean": -2.7618,
+            "std": 0.552,
+            "p50": -2.8155,
+            "p98": -1.3039,
+            "p99": -0.8632,
+            "p99_5": -0.4886
+          },
+          "HLA-C*07:06": {
+            "mean": -2.6892,
+            "std": 0.6291,
+            "p50": -2.7827,
+            "p98": -0.904,
+            "p99": -0.4833,
+            "p99_5": -0.0159
+          },
+          "HLA-C*08:02": {
+            "mean": -2.6788,
+            "std": 0.687,
+            "p50": -2.7891,
+            "p98": -0.7358,
+            "p99": -0.3065,
+            "p99_5": 0.1751
+          }
+        }
+      }
+    },
+    "I11": {
+      "ckpt_rel_path": "runplz/1dd11f79375f46808aa5f13359b91003/I11_tcr_2x_G1_v15_1k_bs1024_s42__M_5.3M__s42__0a113db0/last.pt",
+      "meta": {
+        "step": 1000,
+        "run_id": "I11_tcr_2x_G1_v15_1k_bs1024_s42__M_5.3M__s42__0a113db0",
+        "used_ema": true,
+        "groove_grid_mode": "binding_groove",
+        "n_grid_slots": 87,
+        "direct_pocket_bilinear": true,
+        "params": 13853963
+      },
+      "elapsed_sec": 45.5,
+      "apc_contrast_val": {
+        "n_pairs": 19281,
+        "n_exact": 15584,
+        "n_censored_loss": 2261,
+        "n_censored_gain": 1436,
+        "frac_nonzero_pred_delta": 1.0,
+        "mean_abs_pred_fc": 0.572,
+        "rmse_log2_fc": 1.6498,
+        "mean_pred_fc_exact": 0.4918,
+        "mean_target_fc_exact": -0.2188,
+        "spearman": 0.209,
+        "pearson": 0.2017,
+        "sign_accuracy_ge_0_5": 0.5009,
+        "mean_pred_fc_censored_loss": 0.5438,
+        "mean_pred_fc_censored_gain": 0.815,
+        "censored_gain_vs_loss_auroc": 0.6522,
+        "n_p2_pro": 7686,
+        "n_p2_ala": 6044,
+        "p2_pro_pred_mean": 0.2717,
+        "p2_ala_pred_mean": 0.5461,
+        "p2_ala_minus_pro_pred_gap": 0.2745,
+        "p2_pro_vs_ala_auroc": 0.6805,
+        "p2_pro_tgt_mean_exact": -0.7603,
+        "p2_ala_tgt_mean_exact": 0.1291,
+        "p2_ala_minus_pro_tgt_gap_exact": 0.8894,
+        "by_dataset": {
+          "chen_2020_b51_erap1_kd": {
+            "n_pairs": 19281,
+            "n_exact": 15584,
+            "n_censored_loss": 2261,
+            "n_censored_gain": 1436,
+            "frac_nonzero_pred_delta": 1.0,
+            "mean_abs_pred_fc": 0.572,
+            "rmse_log2_fc": 1.6498,
+            "mean_pred_fc_exact": 0.4918,
+            "mean_target_fc_exact": -0.2188,
+            "spearman": 0.209,
+            "pearson": 0.2017,
+            "sign_accuracy_ge_0_5": 0.5009,
+            "mean_pred_fc_censored_loss": 0.5438,
+            "mean_pred_fc_censored_gain": 0.815,
+            "censored_gain_vs_loss_auroc": 0.6522,
+            "n_p2_pro": 7686,
+            "n_p2_ala": 6044,
+            "p2_pro_pred_mean": 0.2717,
+            "p2_ala_pred_mean": 0.5461,
+            "p2_ala_minus_pro_pred_gap": 0.2745,
+            "p2_pro_vs_ala_auroc": 0.6805,
+            "p2_pro_tgt_mean_exact": -0.7603,
+            "p2_ala_tgt_mean_exact": 0.1291,
+            "p2_ala_minus_pro_tgt_gap_exact": 0.8894
+          }
+        }
+      },
+      "wave11_rt_im_val": {
+        "rt_val_within_run_spearman": 0.9408,
+        "im_val_within_run_spearman": 0.8333,
+        "im_val_rmse_inv_k0": 0.1564,
+        "im_val_no_charge_spearman": 0.8333,
+        "im_val_no_charge_rmse_inv_k0": 0.1564
+      },
+      "register_accuracy": {
+        "pdb151_train_fit_diagnostic": {
+          "orig": {
+            "n": 151.0,
+            "top1_exact": 0.9933774834437086,
+            "within_1": 1.0,
+            "mean_norm_entropy": 0.008188311258278146,
+            "mean_top1_p": 0.993675629139073
+          },
+          "+5rand_N": {
+            "n": 151.0,
+            "top1_exact": 0.9735099337748344,
+            "within_1": 0.9801324503311258,
+            "mean_norm_entropy": 0.10115309271523178,
+            "mean_top1_p": 0.9372449072847685
+          },
+          "+5rand_C": {
+            "n": 151.0,
+            "top1_exact": 0.9933774834437086,
+            "within_1": 1.0,
+            "mean_norm_entropy": 0.08805445033112581,
+            "mean_top1_p": 0.9410975562913909
+          },
+          "split_warning": "151/151 crystal records in crystal-registers-v41.jsonl.gz are labeled split='train' and supervised by --use-crystal-registers; training-fit diagnostic ONLY, not held-out structural generalization."
+        },
+        "val244_teacher_agreement": {
+          "note": "Held-out validation peptides compared against NetMHCIIpan 4.3 teacher cores (not experimental crystal structures).",
+          "n": 244,
+          "agree_exact": 0.8238,
+          "within_1": 0.873,
+          "mean_norm_entropy": 0.3693,
+          "mean_top1_p": 0.707,
+          "by_locus": {
+            "DRB1": 0.8235,
+            "DRB345": 0.825
+          }
+        }
+      },
+      "calibration": {
+        "unlabeled_pooled_mean": -2.6984,
+        "unlabeled_pooled_std": 0.7214,
+        "tsamerge_unlabeled_gamma": 1.6055,
+        "ref_mhcflurry_std": 1.34,
+        "ref_bigmhc_std": 2.5,
+        "unlabeled_by_locus": {
+          "HLA-A": {
+            "n_alleles": 7,
+            "mean": -2.6403,
+            "std": 0.7724,
+            "p98": -0.3639,
+            "p99": 0.3864
+          },
+          "HLA-B": {
+            "n_alleles": 13,
+            "mean": -2.6098,
+            "std": 0.7055,
+            "p98": -0.6208,
+            "p99": 0.1345
+          },
+          "HLA-C": {
+            "n_alleles": 10,
+            "mean": -2.8541,
+            "std": 0.6783,
+            "p98": -0.9367,
+            "p99": -0.4335
+          }
+        },
+        "guo_val_part_b_I_fixed_b0": {
+          "T": 0.5148,
+          "intercept": 0.0,
+          "raw_nll": 0.09476,
+          "cal_nll": 0.05416,
+          "raw_ece": 0.0686,
+          "cal_ece": 0.01774
+        },
+        "guo_val_part_b_I_free_b": {
+          "T": 0.7853,
+          "intercept": -2.3544,
+          "raw_nll": 0.09476,
+          "cal_nll": 0.03305,
+          "raw_ece": 0.0686,
+          "cal_ece": 0.00157
+        },
+        "guo_val_part_b_I_by_locus": {
+          "HLA-A": {
+            "n": 6300,
+            "n_pos": 63,
+            "fixed_b0": {
+              "T": 0.528,
+              "intercept": 0.0,
+              "raw_nll": 0.10138,
+              "cal_nll": 0.06213,
+              "raw_ece": 0.07337,
+              "cal_ece": 0.02315
+            },
+            "free_b": {
+              "T": 0.8037,
+              "intercept": -2.5494,
+              "raw_nll": 0.10138,
+              "cal_nll": 0.03302,
+              "raw_ece": 0.07337,
+              "cal_ece": 0.00246
+            }
+          },
+          "HLA-B": {
+            "n": 9500,
+            "n_pos": 95,
+            "fixed_b0": {
+              "T": 0.5108,
+              "intercept": 0.0,
+              "raw_nll": 0.09363,
+              "cal_nll": 0.05208,
+              "raw_ece": 0.0674,
+              "cal_ece": 0.01544
+            },
+            "free_b": {
+              "T": 0.7876,
+              "intercept": -2.2596,
+              "raw_nll": 0.09363,
+              "cal_nll": 0.03424,
+              "raw_ece": 0.0674,
+              "cal_ece": 0.0019
+            }
+          },
+          "HLA-C": {
+            "n": 1500,
+            "n_pos": 15,
+            "fixed_b0": {
+              "T": 0.4688,
+              "intercept": 0.0,
+              "raw_nll": 0.07409,
+              "cal_nll": 0.03321,
+              "raw_ece": 0.05745,
+              "cal_ece": 0.01041
+            },
+            "free_b": {
+              "T": 0.6425,
+              "intercept": -1.9217,
+              "raw_nll": 0.07409,
+              "cal_nll": 0.02381,
+              "raw_ece": 0.05745,
+              "cal_ece": 0.003
+            }
+          }
+        },
+        "per_allele_ref10k": {
+          "HLA-A*01:01": {
+            "mean": -2.8106,
+            "std": 0.6273,
+            "p50": -2.9028,
+            "p98": -1.2433,
+            "p99": -0.6747,
+            "p99_5": 0.0371
+          },
+          "HLA-A*02:01": {
+            "mean": -2.4566,
+            "std": 0.7688,
+            "p50": -2.5892,
+            "p98": -0.1,
+            "p99": 0.6045,
+            "p99_5": 1.1953
+          },
+          "HLA-A*03:01": {
+            "mean": -2.5986,
+            "std": 0.8231,
+            "p50": -2.7659,
+            "p98": -0.1576,
+            "p99": 0.4411,
+            "p99_5": 1.1434
+          },
+          "HLA-A*11:01": {
+            "mean": -2.5029,
+            "std": 0.8577,
+            "p50": -2.6825,
+            "p98": 0.0308,
+            "p99": 0.7353,
+            "p99_5": 1.3827
+          },
+          "HLA-A*24:02": {
+            "mean": -2.6852,
+            "std": 0.6703,
+            "p50": -2.785,
+            "p98": -0.7868,
+            "p99": 0.0124,
+            "p99_5": 0.8806
+          },
+          "HLA-A*29:02": {
+            "mean": -2.7318,
+            "std": 0.8061,
+            "p50": -2.8989,
+            "p98": -0.3379,
+            "p99": 0.5498,
+            "p99_5": 1.2773
+          },
+          "HLA-A*33:01": {
+            "mean": -2.6962,
+            "std": 0.7633,
+            "p50": -2.84,
+            "p98": -0.4205,
+            "p99": 0.3441,
+            "p99_5": 0.8912
+          },
+          "HLA-B*07:02": {
+            "mean": -2.5405,
+            "std": 0.762,
+            "p50": -2.6861,
+            "p98": -0.2497,
+            "p99": 0.4657,
+            "p99_5": 1.0409
+          },
+          "HLA-B*07:06": {
+            "mean": -2.6687,
+            "std": 0.6855,
+            "p50": -2.7875,
+            "p98": -0.7842,
+            "p99": -0.0896,
+            "p99_5": 0.6804
+          },
+          "HLA-B*08:01": {
+            "mean": -2.5526,
+            "std": 0.7745,
+            "p50": -2.7086,
+            "p98": -0.1576,
+            "p99": 0.3641,
+            "p99_5": 0.8573
+          },
+          "HLA-B*13:01": {
+            "mean": -2.5176,
+            "std": 0.6194,
+            "p50": -2.6123,
+            "p98": -0.8511,
+            "p99": -0.4245,
+            "p99_5": 0.1544
+          },
+          "HLA-B*18:01": {
+            "mean": -2.7811,
+            "std": 0.5602,
+            "p50": -2.8525,
+            "p98": -1.3468,
+            "p99": -0.7779,
+            "p99_5": -0.2168
+          },
+          "HLA-B*27:02": {
+            "mean": -2.7061,
+            "std": 0.7774,
+            "p50": -2.8628,
+            "p98": -0.4628,
+            "p99": 0.4113,
+            "p99_5": 1.3343
+          },
+          "HLA-B*27:05": {
+            "mean": -2.5162,
+            "std": 0.7607,
+            "p50": -2.6578,
+            "p98": -0.3093,
+            "p99": 0.4998,
+            "p99_5": 1.2413
+          },
+          "HLA-B*35:01": {
+            "mean": -2.5983,
+            "std": 0.65,
+            "p50": -2.6969,
+            "p98": -0.8103,
+            "p99": -0.1719,
+            "p99_5": 0.7078
+          },
+          "HLA-B*40:02": {
+            "mean": -2.5184,
+            "std": 0.7336,
+            "p50": -2.6578,
+            "p98": -0.2708,
+            "p99": 0.5681,
+            "p99_5": 1.3157
+          },
+          "HLA-B*44:02": {
+            "mean": -2.5329,
+            "std": 0.6408,
+            "p50": -2.6294,
+            "p98": -0.8322,
+            "p99": -0.0947,
+            "p99_5": 0.8193
+          },
+          "HLA-B*45:01": {
+            "mean": -2.5935,
+            "std": 0.5762,
+            "p50": -2.6658,
+            "p98": -0.9751,
+            "p99": -0.4021,
+            "p99_5": 0.1997
+          },
+          "HLA-B*51:01": {
+            "mean": -2.8067,
+            "std": 0.5946,
+            "p50": -2.8798,
+            "p98": -1.2414,
+            "p99": -0.7233,
+            "p99_5": -0.2439
+          },
+          "HLA-B*57:01": {
+            "mean": -2.5953,
+            "std": 0.8724,
+            "p50": -2.7666,
+            "p98": 0.0344,
+            "p99": 0.8482,
+            "p99_5": 1.613
+          },
+          "HLA-C*02:02": {
+            "mean": -2.8281,
+            "std": 0.6453,
+            "p50": -2.9264,
+            "p98": -1.025,
+            "p99": -0.5556,
+            "p99_5": -0.0604
+          },
+          "HLA-C*03:03": {
+            "mean": -2.5741,
+            "std": 0.6905,
+            "p50": -2.6747,
+            "p98": -0.6626,
+            "p99": -0.0657,
+            "p99_5": 0.457
+          },
+          "HLA-C*03:04": {
+            "mean": -2.5864,
+            "std": 0.6899,
+            "p50": -2.6874,
+            "p98": -0.676,
+            "p99": -0.0881,
+            "p99_5": 0.465
+          },
+          "HLA-C*04:01": {
+            "mean": -2.981,
+            "std": 0.5394,
+            "p50": -3.0268,
+            "p98": -1.6199,
+            "p99": -1.1638,
+            "p99_5": -0.7184
+          },
+          "HLA-C*05:01": {
+            "mean": -2.963,
+            "std": 0.6523,
+            "p50": -3.0538,
+            "p98": -1.141,
+            "p99": -0.5448,
+            "p99_5": -0.0645
+          },
+          "HLA-C*06:02": {
+            "mean": -2.9372,
+            "std": 0.6771,
+            "p50": -3.0516,
+            "p98": -0.9876,
+            "p99": -0.5064,
+            "p99_5": -0.0472
+          },
+          "HLA-C*07:01": {
+            "mean": -2.9194,
+            "std": 0.7103,
+            "p50": -3.0473,
+            "p98": -0.8091,
+            "p99": -0.271,
+            "p99_5": 0.1877
+          },
+          "HLA-C*07:02": {
+            "mean": -2.9551,
+            "std": 0.6395,
+            "p50": -3.0492,
+            "p98": -1.1389,
+            "p99": -0.6787,
+            "p99_5": -0.2198
+          },
+          "HLA-C*07:06": {
+            "mean": -2.9195,
+            "std": 0.7103,
+            "p50": -3.047,
+            "p98": -0.8084,
+            "p99": -0.2697,
+            "p99_5": 0.1868
+          },
+          "HLA-C*08:02": {
+            "mean": -2.8773,
+            "std": 0.6584,
+            "p50": -2.9737,
+            "p98": -1.0337,
+            "p99": -0.5622,
+            "p99_5": -0.047
+          }
+        }
+      }
+    },
+    "I12": {
+      "ckpt_rel_path": "runplz/a09f104e269e42a48e949ce0a98bdbfe/I12_wide_flank_G1_v15_1k_bs1024_s42__M_5.3M__s42__f7b158ee/last.pt",
+      "meta": {
+        "step": 1000,
+        "run_id": "I12_wide_flank_G1_v15_1k_bs1024_s42__M_5.3M__s42__f7b158ee",
+        "used_ema": true,
+        "groove_grid_mode": "binding_groove",
+        "n_grid_slots": 87,
+        "direct_pocket_bilinear": true,
+        "params": 13903307
+      },
+      "elapsed_sec": 45.5,
+      "apc_contrast_val": {
+        "n_pairs": 19281,
+        "n_exact": 15584,
+        "n_censored_loss": 2261,
+        "n_censored_gain": 1436,
+        "frac_nonzero_pred_delta": 1.0,
+        "mean_abs_pred_fc": 0.3566,
+        "rmse_log2_fc": 1.5352,
+        "mean_pred_fc_exact": 0.0798,
+        "mean_target_fc_exact": -0.2188,
+        "spearman": 0.1601,
+        "pearson": 0.1521,
+        "sign_accuracy_ge_0_5": 0.5747,
+        "mean_pred_fc_censored_loss": 0.141,
+        "mean_pred_fc_censored_gain": 0.331,
+        "censored_gain_vs_loss_auroc": 0.6178,
+        "n_p2_pro": 7686,
+        "n_p2_ala": 6044,
+        "p2_pro_pred_mean": -0.0512,
+        "p2_ala_pred_mean": 0.0465,
+        "p2_ala_minus_pro_pred_gap": 0.0977,
+        "p2_pro_vs_ala_auroc": 0.5746,
+        "p2_pro_tgt_mean_exact": -0.7603,
+        "p2_ala_tgt_mean_exact": 0.1291,
+        "p2_ala_minus_pro_tgt_gap_exact": 0.8894,
+        "by_dataset": {
+          "chen_2020_b51_erap1_kd": {
+            "n_pairs": 19281,
+            "n_exact": 15584,
+            "n_censored_loss": 2261,
+            "n_censored_gain": 1436,
+            "frac_nonzero_pred_delta": 1.0,
+            "mean_abs_pred_fc": 0.3566,
+            "rmse_log2_fc": 1.5352,
+            "mean_pred_fc_exact": 0.0798,
+            "mean_target_fc_exact": -0.2188,
+            "spearman": 0.1601,
+            "pearson": 0.1521,
+            "sign_accuracy_ge_0_5": 0.5747,
+            "mean_pred_fc_censored_loss": 0.141,
+            "mean_pred_fc_censored_gain": 0.331,
+            "censored_gain_vs_loss_auroc": 0.6178,
+            "n_p2_pro": 7686,
+            "n_p2_ala": 6044,
+            "p2_pro_pred_mean": -0.0512,
+            "p2_ala_pred_mean": 0.0465,
+            "p2_ala_minus_pro_pred_gap": 0.0977,
+            "p2_pro_vs_ala_auroc": 0.5746,
+            "p2_pro_tgt_mean_exact": -0.7603,
+            "p2_ala_tgt_mean_exact": 0.1291,
+            "p2_ala_minus_pro_tgt_gap_exact": 0.8894
+          }
+        }
+      },
+      "wave11_rt_im_val": {
+        "rt_val_within_run_spearman": 0.9405,
+        "im_val_within_run_spearman": 0.8488,
+        "im_val_rmse_inv_k0": 0.1503,
+        "im_val_no_charge_spearman": 0.8488,
+        "im_val_no_charge_rmse_inv_k0": 0.1503
+      },
+      "register_accuracy": {
+        "pdb151_train_fit_diagnostic": {
+          "orig": {
+            "n": 151.0,
+            "top1_exact": 0.9933774834437086,
+            "within_1": 1.0,
+            "mean_norm_entropy": 0.008126509933774834,
+            "mean_top1_p": 0.9926594172185432
+          },
+          "+5rand_N": {
+            "n": 151.0,
+            "top1_exact": 0.9801324503311258,
+            "within_1": 0.9867549668874173,
+            "mean_norm_entropy": 0.09427952980132455,
+            "mean_top1_p": 0.9447104900662247
+          },
+          "+5rand_C": {
+            "n": 151.0,
+            "top1_exact": 0.9933774834437086,
+            "within_1": 1.0,
+            "mean_norm_entropy": 0.08241309933774835,
+            "mean_top1_p": 0.9460820132450327
+          },
+          "split_warning": "151/151 crystal records in crystal-registers-v41.jsonl.gz are labeled split='train' and supervised by --use-crystal-registers; training-fit diagnostic ONLY, not held-out structural generalization."
+        },
+        "val244_teacher_agreement": {
+          "note": "Held-out validation peptides compared against NetMHCIIpan 4.3 teacher cores (not experimental crystal structures).",
+          "n": 244,
+          "agree_exact": 0.8607,
+          "within_1": 0.8934,
+          "mean_norm_entropy": 0.3665,
+          "mean_top1_p": 0.7184,
+          "by_locus": {
+            "DRB1": 0.8627,
+            "DRB345": 0.85
+          }
+        }
+      },
+      "calibration": {
+        "unlabeled_pooled_mean": -2.6355,
+        "unlabeled_pooled_std": 0.6871,
+        "tsamerge_unlabeled_gamma": 1.6859,
+        "ref_mhcflurry_std": 1.34,
+        "ref_bigmhc_std": 2.5,
+        "unlabeled_by_locus": {
+          "HLA-A": {
+            "n_alleles": 7,
+            "mean": -2.5148,
+            "std": 0.7222,
+            "p98": -0.2966,
+            "p99": 0.4806
+          },
+          "HLA-B": {
+            "n_alleles": 13,
+            "mean": -2.6051,
+            "std": 0.6971,
+            "p98": -0.5686,
+            "p99": 0.1872
+          },
+          "HLA-C": {
+            "n_alleles": 10,
+            "mean": -2.7595,
+            "std": 0.6266,
+            "p98": -0.9581,
+            "p99": -0.4255
+          }
+        },
+        "guo_val_part_b_I_fixed_b0": {
+          "T": 0.5259,
+          "intercept": 0.0,
+          "raw_nll": 0.09384,
+          "cal_nll": 0.05504,
+          "raw_ece": 0.06733,
+          "cal_ece": 0.01812
+        },
+        "guo_val_part_b_I_free_b": {
+          "T": 0.8016,
+          "intercept": -2.3659,
+          "raw_nll": 0.09384,
+          "cal_nll": 0.03342,
+          "raw_ece": 0.06733,
+          "cal_ece": 0.00164
+        },
+        "guo_val_part_b_I_by_locus": {
+          "HLA-A": {
+            "n": 6300,
+            "n_pos": 63,
+            "fixed_b0": {
+              "T": 0.5423,
+              "intercept": 0.0,
+              "raw_nll": 0.10271,
+              "cal_nll": 0.06486,
+              "raw_ece": 0.07324,
+              "cal_ece": 0.02363
+            },
+            "free_b": {
+              "T": 0.8418,
+              "intercept": -2.5664,
+              "raw_nll": 0.10271,
+              "cal_nll": 0.03482,
+              "raw_ece": 0.07324,
+              "cal_ece": 0.00195
+            }
+          },
+          "HLA-B": {
+            "n": 9500,
+            "n_pos": 95,
+            "fixed_b0": {
+              "T": 0.5211,
+              "intercept": 0.0,
+              "raw_nll": 0.08995,
+              "cal_nll": 0.05112,
+              "raw_ece": 0.06424,
+              "cal_ece": 0.01536
+            },
+            "free_b": {
+              "T": 0.7934,
+              "intercept": -2.2451,
+              "raw_nll": 0.08995,
+              "cal_nll": 0.03357,
+              "raw_ece": 0.06424,
+              "cal_ece": 0.00184
+            }
+          },
+          "HLA-C": {
+            "n": 1500,
+            "n_pos": 15,
+            "fixed_b0": {
+              "T": 0.4689,
+              "intercept": 0.0,
+              "raw_nll": 0.08121,
+              "cal_nll": 0.03765,
+              "raw_ece": 0.06259,
+              "cal_ece": 0.01226
+            },
+            "free_b": {
+              "T": 0.6415,
+              "intercept": -2.0948,
+              "raw_nll": 0.08121,
+              "cal_nll": 0.02452,
+              "raw_ece": 0.06259,
+              "cal_ece": 0.00319
+            }
+          }
+        },
+        "per_allele_ref10k": {
+          "HLA-A*01:01": {
+            "mean": -2.6865,
+            "std": 0.5673,
+            "p50": -2.7698,
+            "p98": -1.202,
+            "p99": -0.5621,
+            "p99_5": -0.0054
+          },
+          "HLA-A*02:01": {
+            "mean": -2.4537,
+            "std": 0.7484,
+            "p50": -2.5986,
+            "p98": -0.004,
+            "p99": 0.8252,
+            "p99_5": 1.3673
+          },
+          "HLA-A*03:01": {
+            "mean": -2.4238,
+            "std": 0.7596,
+            "p50": -2.5882,
+            "p98": -0.158,
+            "p99": 0.5215,
+            "p99_5": 1.0697
+          },
+          "HLA-A*11:01": {
+            "mean": -2.3675,
+            "std": 0.8058,
+            "p50": -2.5481,
+            "p98": 0.116,
+            "p99": 0.8581,
+            "p99_5": 1.4479
+          },
+          "HLA-A*24:02": {
+            "mean": -2.5204,
+            "std": 0.6684,
+            "p50": -2.6434,
+            "p98": -0.4752,
+            "p99": 0.3571,
+            "p99_5": 1.1008
+          },
+          "HLA-A*29:02": {
+            "mean": -2.5943,
+            "std": 0.7491,
+            "p50": -2.7638,
+            "p98": -0.2062,
+            "p99": 0.5702,
+            "p99_5": 1.3043
+          },
+          "HLA-A*33:01": {
+            "mean": -2.5574,
+            "std": 0.6807,
+            "p50": -2.6866,
+            "p98": -0.4365,
+            "p99": 0.2744,
+            "p99_5": 0.905
+          },
+          "HLA-B*07:02": {
+            "mean": -2.5383,
+            "std": 0.7623,
+            "p50": -2.6893,
+            "p98": -0.2389,
+            "p99": 0.5078,
+            "p99_5": 1.281
+          },
+          "HLA-B*07:06": {
+            "mean": -2.6428,
+            "std": 0.7136,
+            "p50": -2.7835,
+            "p98": -0.5695,
+            "p99": 0.1215,
+            "p99_5": 0.9036
+          },
+          "HLA-B*08:01": {
+            "mean": -2.6917,
+            "std": 0.8327,
+            "p50": -2.8903,
+            "p98": -0.1209,
+            "p99": 0.4282,
+            "p99_5": 0.8819
+          },
+          "HLA-B*13:01": {
+            "mean": -2.5467,
+            "std": 0.6998,
+            "p50": -2.6795,
+            "p98": -0.4456,
+            "p99": 0.1237,
+            "p99_5": 0.6574
+          },
+          "HLA-B*18:01": {
+            "mean": -2.8059,
+            "std": 0.527,
+            "p50": -2.8664,
+            "p98": -1.4079,
+            "p99": -0.7801,
+            "p99_5": -0.2532
+          },
+          "HLA-B*27:02": {
+            "mean": -2.5247,
+            "std": 0.7144,
+            "p50": -2.6607,
+            "p98": -0.3845,
+            "p99": 0.4904,
+            "p99_5": 1.3039
+          },
+          "HLA-B*27:05": {
+            "mean": -2.4188,
+            "std": 0.7225,
+            "p50": -2.5488,
+            "p98": -0.3169,
+            "p99": 0.6693,
+            "p99_5": 1.4167
+          },
+          "HLA-B*35:01": {
+            "mean": -2.6442,
+            "std": 0.6448,
+            "p50": -2.7434,
+            "p98": -0.7978,
+            "p99": -0.03,
+            "p99_5": 0.7572
+          },
+          "HLA-B*40:02": {
+            "mean": -2.5373,
+            "std": 0.7083,
+            "p50": -2.6744,
+            "p98": -0.3723,
+            "p99": 0.4601,
+            "p99_5": 1.3152
+          },
+          "HLA-B*44:02": {
+            "mean": -2.5382,
+            "std": 0.6429,
+            "p50": -2.642,
+            "p98": -0.852,
+            "p99": -0.1355,
+            "p99_5": 0.8414
+          },
+          "HLA-B*45:01": {
+            "mean": -2.6337,
+            "std": 0.5062,
+            "p50": -2.6935,
+            "p98": -1.3266,
+            "p99": -0.7066,
+            "p99_5": -0.0766
+          },
+          "HLA-B*51:01": {
+            "mean": -2.8046,
+            "std": 0.5511,
+            "p50": -2.8786,
+            "p98": -1.3333,
+            "p99": -0.8398,
+            "p99_5": -0.3755
+          },
+          "HLA-B*57:01": {
+            "mean": -2.5399,
+            "std": 0.83,
+            "p50": -2.725,
+            "p98": 0.018,
+            "p99": 1.0228,
+            "p99_5": 1.6121
+          },
+          "HLA-C*02:02": {
+            "mean": -2.6849,
+            "std": 0.6107,
+            "p50": -2.7941,
+            "p98": -0.9426,
+            "p99": -0.4489,
+            "p99_5": 0.0689
+          },
+          "HLA-C*03:03": {
+            "mean": -2.5498,
+            "std": 0.629,
+            "p50": -2.6603,
+            "p98": -0.7185,
+            "p99": -0.1841,
+            "p99_5": 0.3756
+          },
+          "HLA-C*03:04": {
+            "mean": -2.5413,
+            "std": 0.6344,
+            "p50": -2.6521,
+            "p98": -0.6771,
+            "p99": -0.1428,
+            "p99_5": 0.4183
+          },
+          "HLA-C*04:01": {
+            "mean": -2.7232,
+            "std": 0.502,
+            "p50": -2.7808,
+            "p98": -1.3753,
+            "p99": -0.8723,
+            "p99_5": -0.4069
+          },
+          "HLA-C*05:01": {
+            "mean": -2.7301,
+            "std": 0.6301,
+            "p50": -2.8375,
+            "p98": -0.8961,
+            "p99": -0.3167,
+            "p99_5": 0.205
+          },
+          "HLA-C*06:02": {
+            "mean": -2.8677,
+            "std": 0.5699,
+            "p50": -2.9586,
+            "p98": -1.2097,
+            "p99": -0.7132,
+            "p99_5": -0.1925
+          },
+          "HLA-C*07:01": {
+            "mean": -2.9131,
+            "std": 0.6434,
+            "p50": -3.0377,
+            "p98": -0.9249,
+            "p99": -0.3655,
+            "p99_5": 0.0795
+          },
+          "HLA-C*07:02": {
+            "mean": -2.9876,
+            "std": 0.5717,
+            "p50": -3.0741,
+            "p98": -1.2764,
+            "p99": -0.861,
+            "p99_5": -0.3842
+          },
+          "HLA-C*07:06": {
+            "mean": -2.913,
+            "std": 0.6434,
+            "p50": -3.0375,
+            "p98": -0.9249,
+            "p99": -0.3655,
+            "p99_5": 0.0818
+          },
+          "HLA-C*08:02": {
+            "mean": -2.6849,
+            "std": 0.6408,
+            "p50": -2.7959,
+            "p98": -0.7944,
+            "p99": -0.276,
+            "p99_5": 0.1661
+          }
+        }
+      }
+    }
+  },
+  "total_elapsed_sec": 630.5
+}

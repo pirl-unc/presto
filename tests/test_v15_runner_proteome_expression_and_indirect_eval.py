@@ -738,8 +738,81 @@ def test_runner_v15_wiring_ast_guard() -> None:
         "evaluate_v8_indirect_assay_suite",
         "il_holdout_modalities",
         "if not use_wave11_shards:",
+        "_load_wave11_phys_val_fallback",
+        "load_contrasts=True",
     ):
         assert required_sym in src, f"Missing expected v15 runner wiring: {required_sym}"
+    # Guard that hl_val loads validation contrasts so chen_2020_b51_erap1_kd runs online
+    hl_val_idx = src.index("hl_val = load_hitlist_unified_export(")
+    hl_val_block = src[hl_val_idx : hl_val_idx + 600]
+    assert "load_contrasts=True" in hl_val_block
+    assert "load_contrasts=False" not in hl_val_block
+
+
+def test_wave11_phys_val_fallback_strictly_validation_only(tmp_path: Path) -> None:
+    """Wave 11 RT/IM fallback strictly loads validation RT/IM rows (never train or test)."""
+    from presto.data.modular import Observation, QuantitativeDomain
+    from presto.data.modular_sources import write_observations_parquet
+    from presto.scripts.runplz_presto_v6 import _load_wave11_phys_val_fallback
+
+    q_rt = QuantitativeDomain("rt", "min", "identity", "within_run", "test")
+    q_im = QuantitativeDomain("im", "inv_k0", "identity", "within_run", "test")
+    obs = [
+        Observation(
+            observation_id="tr_rt",
+            source="s1",
+            endpoint="ms_quantity:retention_time",
+            peptide="SIINFEKL",
+            value=25.0,
+            unit="min",
+            quantity_contract=q_rt,
+            split="train",
+        ),
+        Observation(
+            observation_id="va_rt",
+            source="s2",
+            endpoint="ms_quantity:retention_time",
+            peptide="GILGFVFTL",
+            value=31.0,
+            unit="min",
+            quantity_contract=q_rt,
+            split="validation",
+        ),
+        Observation(
+            observation_id="va_im",
+            source="s2",
+            endpoint="ms_quantity:ion_mobility",
+            peptide="NLVPMVATV",
+            value=0.95,
+            unit="inv_k0",
+            quantity_contract=q_im,
+            split="validation",
+        ),
+        Observation(
+            observation_id="te_rt",
+            source="s3",
+            endpoint="ms_quantity:retention_time",
+            peptide="YMLDLQPET",
+            value=40.0,
+            unit="min",
+            quantity_contract=q_rt,
+            split="test",
+        ),
+        Observation(
+            observation_id="va_other",
+            source="s2",
+            endpoint="bulk_observation",
+            peptide="ELAGIGILTV",
+            value=1.0,
+            unit="binary",
+            split="validation",
+        ),
+    ]
+    pq_path = tmp_path / "wave11_ms_physics_observations.parquet"
+    write_observations_parquet(pq_path, obs)
+
+    loaded = _load_wave11_phys_val_fallback(pq_path, max_val=10)
+    assert [r.observation_id for r in loaded] == ["va_rt", "va_im"]
 
 
 def test_shared_v2_context_bit_identical_and_single_open(

@@ -1,0 +1,8 @@
+{
+  "I0": "runplz/d65608f358704e5fa9d69ff0d70ade2e/I0_anchor_G1_v15_1k_bs1024_s42__M_5.3M__s42__0a113db0/last.pt",
+  "I3": "runplz/3a3ad60951334f22847f9df1cc49915a/I3_scale_L15M_G1_v15_1k_bs1024_s42__L_15M__s42__ce694112/last.pt",
+  "I4": "runplz/20db825a9de04ad1983fec315710e5c4/I4_shared_enc_G1_v15_1k_bs1024_s42__M_5.3M__s42__e2df8fdb/last.pt",
+  "I5": "runplz/5725694e61df41f897d53e2cfd0af98d/I5_mech_erap_G1_v15_1k_bs1024_s42__M_5.3M__s42__42c2624c/last.pt",
+  "I6": "runplz/e6d667a001494f6b9d435f2f54daee8a/I6_src_expr_G1_v15_1k_bs1024_s42__M_5.3M__s42__896fa25f/last.pt",
+  "I10": "runplz/effa6ae051384add8a563ee5e7543bea/I10_ind_nk_278_G1_v15_1k_bs1024_s42__M_5.3M__s42__0a113db0/last.pt"
+}

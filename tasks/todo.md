@@ -5,8 +5,12 @@ Specs: [2026-12-27_wave-i-v15-tier1-screen.md](../experiments/agents/claude/plan
 - [x] **Re-Sync Rebuilt `SCHEMA_VERSION = 6` `v15` to Modal Volume:** Deleted stale `contrasts.parquet`, batch-uploaded all 12 rebuilt files (`698.6 MB`) into `presto-checkpoints/2026-12-27_hitlist-v15-open-release/`, and verified `13/13` exact remote byte parity (`710.1 MiB`, `protected_embargo_peptides.json.gz` intact).
 - [x] **File Post-`v15` All-Atom PTM & Shared-Capacity Plan (`pirl-unc/presto#281`):** Documented `AllAtomResidueEncoder` (`G_mono` vs. `G_local_atom`), pre-elution vs. post-elution causal boundary, exact monoisotopic PTM `m/z`, Axis-A sharing (`P0`–`P3`), and matched ±PTM `ΔiRT`/`ΔCCS` evaluation plan.
 - [x] **Fix Standalone `v15` Supplement Fallback & Add `--wide-flank-conv` (`e50d61a6`):** Removed silent `v14b` fallback on `eff_supp_dir`, added residual multi-scale dilated `_WideFlankConv` (`±13 aa` reaching full `flank_window = 12`), added unit test + preflight check validating all 13 `Wave I` arm CLI flags against `runner.main()` (`ruff` / `ty --error-on-warning` / `pytest` 100% green).
-- [x] **Launch Wave I (`I0`–`I12`, 13 Single-Factor Arms × `1,000` Steps × `bs=1024`, Modal `H100!`):** Submitting all 13 detached runs & recording App IDs in `reproduce/launch.json` + handoff doc.
-- [ ] **Close Out Wave I (~2h) & Run `tsamerge` Calibration + Zero-Leakage NUT Carcinoma External Eval:** Pull `val_trajectory.jsonl` + `val_predictions.npz`, compute 4,000-resample paired bootstraps, Guo `T` / unlabeled `std(logit)` / `%Rank` / `HLA-A/B/C` calibration, update `experiment_log.md`, and promote winners to Tier-2 (`3k–5k` steps).
+- [x] **Launch Wave I (`I0`–`I12`, 13 Single-Factor Arms × `1,000` Steps × `bs=1024`, Modal `H100!`):** Submitted all 13 detached runs & recorded App IDs in `reproduce/launch.json` + handoff doc.
+- [x] **Close Out Wave I (`13/13` Arms, Modal `H100!`, `test_accessed = False`, UNC NUT Sealed):** Harvested all 13 `val_trajectory.jsonl` / `summary.json` / `telemetry.jsonl` / Modal logs; dumped all 13 `val_predictions.npz` (`1:99` + `1:999` decoys); evaluated full `19,281`-pair `chen_2020_b51`, Wave-11 RT/IM, `pdb151_train_fit_diagnostic` + `val244_teacher_agreement`, `ref_10k` calibration + Guo `T` + per-locus `HLA-A/B/C`; computed 4,000-resample paired bootstraps (`1:99` + `1:999` + `Exp HL I n=1,214` + `Jappe Tm n=400` + `IC50 I/II` + `CD8`/`CD4`) & exact/≤500 nM forensics; ran public dev external eval (`COLO829`/`HCC1395` ONLY, UNC NUT & `TEST` strictly sealed); filed upstream Hitlist issues `#1793`/`#1794`/`#1795`; fixed runner `hl_val` contrast & Wave-11 val-only RT/IM fallbacks (`12/12` tests passing); and updated experiment `README.md` + `experiments/experiment_log.md`.
+
+**Review (Wave I Closeout):**
+- **Top Large-N & Biological Winners (promote to Tier 2):** `I3` (`L_15M` `33.5M`: `#1` `1:99 II 82.7%`, beats MHCflurry/CapHLA/MHCPrime on strictly-unseen `COLO829` zero-RNA, lifts `Topiary Preset 3` `COLO829` AUPRC `0.2316 → 0.2701` / `P@50 54% → 68%`), `I5` (Mechanistic ERAP `#280`: zero regressions, `#1` `Exp HL I 81.5%`, `#1` `1:999 II 89.7%`, `chen_b51 P2-Pro AUC 0.756`, `#1` `pert_rho 0.314`, `#1` `HCC1395` Preset 1c & `ens4 0.1829`), `I6` (Source RNA expression: `#1` RNA-free `1:999 I 98.1%`, `VALreg 87.3%`, zero regressions), `I10` (`#278` NK: `#1` `IC50 I 92.5%*`, `<=500 nM` AUC `0.909`, lifted NK probes, zero regressions), and `I8` (`#278` Proc, half weight).
+- **Critical Lessons Captured:** (1) `1k` steps (`0.12` Class I elution epochs) severely undertrains `G1` on standalone `v15` — test `3k–5k` duration before major trunk changes; (2) `G1` decisively beats `G0` (`Jappe Tm -29.6*`) and `G3` (`1:99 II -23.1*`, `1:999 II -48.3*`); (3) `I4` shared `256`-d encoder boosted internal Large-N Mean-6 (`82.3%`) with `-1.06M` params but suffered interference on `IM` (`-0.043`), `chen_b51` (`0.501`), TCR CDR3 (`0.003`), and `COLO829` (`0.1246`); (4) kill `I7` (`#243` MS 5-loss bundle) and reduce `I9` yeast weights `3–4×`; (5) replace noisy `n=74` `Half-Life I` with `n >= 100` `Exp HL I (n=1,214)` + `Jappe Tm (n=400)`; and (6) root-caused 0/13 Cys alkylation dissociation in Hitlist `v15`/`v16` (`#1793`).
 
 ---
 
@@ -12979,3 +12983,47 @@ new summary.
 - [ ] **4F. Async CPU batch prefetcher** in `training/modular_run.py` (`ThreadPoolExecutor` / bounded `Queue(maxsize=4)` overlapping Parquet materialization + OTF decoy augmentation + row preparation with H100 forward/backward).
 - [ ] **4G. Vectorize `shared_processing.compute_allele_invariant_batch` & `_encode` token slicing**, plus optional `torch.compile` on `SequenceEncoder` (benchmarked live on H100! at `bs=128/256/512`).
 - [ ] **4H. Verification:** Exact forward & backward grad parity vs unbatched `model([row])` on ALL endpoints (`elution_observation`, `ic50`, `kd_via_ic50`, `half_life`, `qualitative_binding`, `tcell_response`), pytest suite green, and live `H100!` benchmark proving real 24-stratum `s/step`, rows/sec, and VRAM utilization!
+
+# Network architecture review — 2026-12-27
+
+- [x] Trace active inputs, output heads, assay metadata, and loss routing in `PrestoV8`.
+- [x] Check latent supervision and detach/gating boundaries against code or focused tests.
+- [x] Record findings and review limits with precise source references.
+
+### Review
+
+Scope: current `PrestoV8` implementation, using the 2026-12-27 Wave I `I0` launch flags (`sliding_softpocket_fixed`, dual processing, distinct binding heads, dedicated MS encoder, `detach_q5_upstream`, and recognition supply anchor). This is a code and training-path review, not a checkpoint calibration audit.
+
+- Inputs are mostly sensible at the sequence/biological/measurement boundary. Binding is peptide + MHC only; source junctions feed processing; MS flyability is MHC-free; assay descriptors enter terminal readouts. Exceptions: source expression/localization enter the processing context rather than only abundance/presentation; `processing_pathways` annotations are not consumed by `PrestoV8`; immune species may fall back to MHC molecular species for receptor lookup. MS acquisition scheme is encoded twice, as paradigm head selection and as one of the MS assay-axis embeddings.
+- Output granularity is incomplete. `tcell_track.response` and `.method` are ignored by the V8 primary readout; only `.family` selects the canonical type. `pmhc_quantity:*` non-NK domains all share one output, `cellular_quantity:*` share presentation, and `digest_quantity:*` share the processing logit. The 34 canonical entries are output embeddings in a shared readout, not 34 independently calibrated assay heads. `tcell_ordinal_head` emits logits but the V8 trainer never uses them.
+- Related outputs do not all train their source latents in the active recipe. Affinity/stability, elution, and presentation losses reach binding; direct processing and endogenous elution reach processing; MS observations reach the dedicated MS path; recognition losses reach recognition. `detach_q5_upstream=True` intentionally stops T-cell/NK gradients at binding/MHC/presentation. `recog_supply_anchor=True` also consumes detached binding/presentation scores. Exogenous delivery gates processing out of presentation. The primary V8 trainer does not consume `digest_quantity:*` or `bulk_quantity:*` rows.
+- Verification: `python -m pytest -q tests/test_presto_v8.py -k 'additive_ms_factorization_and_direct_elution_to_binding_grad or v85g_causal_noninterference_ms_backbone_q5_detach_ewc_and_scoreboard'` passed (`2 passed, 48 deselected`). Static dispatch/loss inspection covered the remaining claims. A separate interactive PyTorch probe failed on import with an intermittent Xbyak aarch64 runtime error, so no additional dynamic equality claim is made.
+
+# Hitlist observables and assay modifiers census — 2026-12-27
+
+- [x] Reconcile current Hitlist release observables with Presto's accepted endpoints and the proposed diagram.
+- [x] Count existing assay modifier axes and specify a non-redundant target schema.
+- [x] Count required output definitions by explicit taxonomy and record limits.
+
+### Review
+
+- Read the local Hitlist v15 manifest and Parquet schemas, then scanned only categorical endpoint and assay metadata columns. The pMHC, processing, and receptor fact tables contain 15, 12, and 15 raw endpoint names respectively, or 40 distinct names after two shared capture names are deduplicated. The two MS fact tables hold detection, intensity, retention time/iRT, ion mobility/CCS and identification evidence as columns. The paired-comparison table has six comparison types and four delta units; these are contrasts of readouts, not six independent biology heads.
+- The live Wave I startup reports 22 active canonical endpoint strings. The generic observation schema defines 23 fixed names plus six open-ended quantitative endpoint families. `PrestoV8` has 34 output-type embedding rows. These counts have different meanings and should not be conflated with a count of calibrated assay tracks.
+- The current assay layer has 10 categorical MS axes, three binding-method axes, three T-cell protocol axes, five shared continuous axes, and precursor charge: 22 slots in total. Some are biological context or post-observation evidence, so 22 is not a target number of assay modifiers. Proposed architecture uses typed, sparse condition blocks and an explicit output definition, with enzyme/delivery and effector context routed to biological states where appropriate.
+- The updated diagram must include cell-free display/capture, direct proteolysis and TAP, bulk proteomics, MS physical readouts, endogenous pMHC elution, receptor binding, functional T/NK readouts, and paired contrasts. Raw v15 fields such as iRT, CCS, PSM counts, replicate support, and `peptide_proforma` are present but not all individually trained by the current loader/model.
+
+## 2026-12-27 Full assay panel definition
+
+Scope is an architecture specification for the Hitlist panel. Use the Wave I v15 model as the implementation reference and compare the v16 metadata in the local release. Describe an individual peptide, its possible sources, alleles and binding registers, and the readouts that can be requested for a given experimental design. Keep the design separate from checkpoint support.
+
+- [x] Trace current MHC-II processing, register decoding, capture, MS response and receptor paths. Verify the raw assay names and the measurement columns against the local schemas without reading prediction targets.
+- [x] Define a graph and a named output inventory in the docs. Specify which input affects which latent, how a latent reaches an assay, and how missing data, censoring, context and contrasts affect supervision.
+- [x] Write a comparison plan for capacity, training horizon, local convolution, negative sampling, percentile calibration, RNA integration and the cysteine audit. Distinguish changes to the network from changes to the loss, measurement conditions and downstream scoring. Use comparable external endpoints and holdouts.
+- [x] Check the mapping for every raw endpoint, both MS tables and all comparison types, plus the key restrictions on inference and gradients. Record the checks and limitations.
+
+### Review
+
+- Wrote the [proposed architecture and measurement catalogue](../docs/assay_panel_architecture.md) and [architecture comparison plan](../experiments/agents/codex/plans/2026-12-27_assay_panel_architecture_comparison.md). This was a design review. No training, predictive evaluation or production code changes were made.
+- Compared each catalogue section to the categorical metadata in v15 and v16. All 15 pMHC, 12 processing and 15 receptor names, all six comparison types and the measurement fields in both MS tables were accounted for. The 40 distinct names and 57 table–endpoint–unit combinations include unsupported records. The current runner has no evidence here of a completed 25–35M shared-encoder comparison.
+- Verified five diagrams for referenced nodes, local documentation links and whitespace. Checked the interactive diagram statically and exercised 66 selections and state restoration with a simulated DOM. Visual rendering in the client was not checked.
+- Ran `./test.sh` on register output, dual processing, MS factorization, gradient isolation, simultaneous panel and V9 interface tests. All 11 passed. Repository `./lint.sh` stopped at 832 existing Ruff errors in Python scripts. No Python code was edited. No unpublished result was independently reproduced.

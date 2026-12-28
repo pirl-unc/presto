@@ -75,6 +75,33 @@ VAL_PARQUET_VOL_DIR = "2026-12-10_canonical-val-parquet"
 PPV_EXP_NAME = "2026-12-02_1010_antigravity_v44-ppv-percentile-rank-ms-benchmark"
 
 
+def _load_wave11_phys_val_fallback(
+    parquet_path: str | Path,
+    *,
+    max_val: int = 24_000,
+    min_peptide_len: int = 5,
+) -> list[Any]:
+    """Load strictly validation-split RT/IM observations from a canonical Wave 11 parquet.
+
+    Used strictly for held-out validation probes when a standalone Hitlist v2 release has
+    zero ``split == 'validation'`` RT/IM samples. Never reads ``train`` or ``test`` rows.
+    """
+    from presto.data.modular_sources import read_observations_parquet
+
+    rows = read_observations_parquet(Path(parquet_path))
+    val_rows = [
+        r
+        for r in rows
+        if str(r.split or "").strip().lower() == "validation"
+        and len(r.peptide) >= int(min_peptide_len)
+        and r.endpoint in ("ms_quantity:retention_time", "ms_quantity:ion_mobility")
+    ]
+    if max_val > 0 and len(val_rows) > int(max_val):
+        step = max(1, len(val_rows) // int(max_val))
+        val_rows = val_rows[::step][: int(max_val)]
+    return val_rows
+
+
 def resolve_training_shard_dirs(
     *,
     unified_corpus_dir: str = "",
@@ -3839,7 +3866,7 @@ def run_presto_v6(
             stream_postprocess=hl_pp,
             split_policy="presto_canonical_embargo",
             skip_modalities=hl_skip_mods,
-            load_contrasts=False,
+            load_contrasts=True,
             exclude_predicted_restriction=bool(exclude_predicted_restriction),
             max_reference_year=(int(max_reference_year) if int(max_reference_year) > 0 else None),
             include_unknown_reference_year=bool(include_unknown_reference_year),
@@ -4387,6 +4414,24 @@ def run_presto_v6(
         w11_phys_val = _cap_val_obs(hl_val.streams.get("ms_retention_time"), phys_v_cap) + (
             _cap_val_obs(hl_val.streams.get("ms_ion_mobility"), phys_v_cap)
         )
+        w11_phys_val_src = "hitlist_native"
+        if not w11_phys_val:
+            try:
+                _w11_fb_path = _fetch(
+                    f"{eff_wave11_vol_dir}/wave11_ms_physics_observations.parquet",
+                    None,
+                )
+                w11_phys_val = _load_wave11_phys_val_fallback(
+                    _w11_fb_path,
+                    max_val=phys_v_cap * 2,
+                )
+                if w11_phys_val:
+                    w11_phys_val_src = "wave11_canonical_val_fallback"
+            except Exception as exc:  # noqa: BLE001
+                print(
+                    f"[v6] Note: Wave 11 RT/IM val fallback unavailable ({exc})",
+                    flush=True,
+                )
         w11_diadda_train = extract_dia_vs_dda_pairs_from_contrasts(
             hl_train.contrasts_table,
             split="train",
@@ -4421,7 +4466,7 @@ def run_presto_v6(
             f"[v6] Hitlist 4-table Wave 11 pools loaded: "
             f"run_obs={len(w11_tr):,}/{len(w11_val_obs):,} ({len(w11_run_buckets)} runs>=4) "
             f"rt_runs={len(w11_rt_buckets)} im_runs={len(w11_im_buckets)} "
-            f"(phys_val={len(w11_phys_val):,}) "
+            f"(phys_val={len(w11_phys_val):,} [{w11_phys_val_src}]) "
             f"paired_dia_vs_dda={len(w11_diadda_train):,}/{len(w11_diadda_val):,}",
             flush=True,
         )
@@ -4938,7 +4983,8 @@ def run_presto_v6(
         f"quarantined_1014192_194={n_stab_quarantined:,}) "
         f"tc_I={len(tcell_i):,} ({len(tc_i_buckets)} fams) "
         f"tc_II={len(tcell_ii):,} ({len(tc_ii_buckets)} fams) "
-        f"bulk={len(bulk_rows):,} apc_contrasts={len(apc_contrast_pool):,} "
+        f"bulk={len(bulk_rows):,} "
+        f"apc_contrasts={len(apc_contrast_pool):,}/{len(apc_contrast_val):,} "
         f"({len(apc_buckets)} studies) "
         f"q1_proc={len(q1_proc_train):,}/{len(q1_proc_val):,} xsp_val={len(xsp_val_rows):,}",
         flush=True,
