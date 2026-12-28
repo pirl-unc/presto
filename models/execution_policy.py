@@ -34,7 +34,9 @@ from torch.nn import functional as F
 
 PEPTIDE_BUCKETS: tuple[int, ...] = (16, 24, 32, 40)
 AUX_SEQ_BUCKETS: tuple[int, ...] = (16, 32, 64, 96, 128, 256, 512)
-CUDA_GROUPED_MM_MAX_GROUPS: int = 1024
+# PyTorch's CUTLASS grouped_mm kernel checks `num_groups < 1024` (strictly less than 1024,
+# so 1024 groups throws RuntimeError!). Cap at 512 and self-verify the boundary in our probe.
+CUDA_GROUPED_MM_MAX_GROUPS: int = 512
 
 
 def _align_int(value: float, multiple: int, *, minimum: int, maximum: int) -> int:
@@ -191,6 +193,17 @@ def probe_cuda_grouped_mm_autograd(device_index: int, dtype: torch.dtype) -> boo
             if float((a.grad.detach().float() - a_ref.grad.detach()).abs().max().item()) > tol:
                 return False
             if float((b.grad.detach().float() - b_ref.grad.detach()).abs().max().item()) > tol:
+                return False
+            # Also verify the exact CUDA_GROUPED_MM_MAX_GROUPS boundary on this PyTorch/CUDA build
+            a_lim = torch.randn((CUDA_GROUPED_MM_MAX_GROUPS, 16), device=dev, dtype=dtype) * 0.25
+            b_lim = (
+                torch.randn((CUDA_GROUPED_MM_MAX_GROUPS, 16, 16), device=dev, dtype=dtype) * 0.25
+            )
+            offs_lim = torch.arange(
+                1, CUDA_GROUPED_MM_MAX_GROUPS + 1, device=dev, dtype=torch.int32
+            )
+            out_lim = gmm(a_lim, b_lim, offs=offs_lim)
+            if not torch.isfinite(out_lim).all():
                 return False
         return True
     except Exception:

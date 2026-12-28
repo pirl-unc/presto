@@ -558,8 +558,8 @@ def test_grouped_mm_tiled_above_1024_groups_exact_parity() -> None:
     def _ref_grouped_mm(
         mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Tensor
     ) -> torch.Tensor:
-        assert offs.numel() <= pv8.CUDA_GROUPED_MM_MAX_GROUPS, (
-            f"Exceeded 1024 grouped_mm limit: {offs.numel()}"
+        assert offs.numel() <= pv8.CUDA_GROUPED_MM_MAX_GROUPS < 1024, (
+            f"Exceeded grouped_mm limit ({pv8.CUDA_GROUPED_MM_MAX_GROUPS}): {offs.numel()}"
         )
         out_parts: list[torch.Tensor] = []
         prev = 0
