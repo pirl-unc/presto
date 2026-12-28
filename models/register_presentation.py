@@ -61,6 +61,14 @@ class PresentationRegisters:
     def gather(self, per_candidate: torch.Tensor) -> torch.Tensor:
         return per_candidate.index_select(0, self.candidate_ids)
 
+    def pool_score(self, loading: torch.Tensor) -> torch.Tensor:
+        """The same log partition ratio for score-only callers, without pooling vectors."""
+        ids, n = self.candidate_ids, self.n_candidates
+        prior = self.log_weights.float()
+        base, _ = _segment_logsumexp_and_softmax(prior, ids, n)
+        total, _ = _segment_logsumexp_and_softmax(prior + loading.float(), ids, n)
+        return (total - base).to(loading.dtype)
+
     def pool(
         self,
         loading: torch.Tensor,

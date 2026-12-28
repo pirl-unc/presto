@@ -3735,14 +3735,22 @@ class InteractionNode(nn.Module):
             )
             self.out_norm = nn.LayerNorm(d)
 
-    def forward(self, *inputs: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, *inputs: torch.Tensor, candidate_ids: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """In register mode only the first input has one row per placement."""
         if len(inputs) != len(self.in_dims):
             raise ValueError(f"Expected {len(self.in_dims)} inputs, got {len(inputs)}")
         normed = [ln(x) for ln, x in zip(self.in_norms, inputs, strict=True)]
         if self.mode == "concat_ffn":
+            if candidate_ids is not None:
+                normed[1:] = [x.index_select(0, candidate_ids) for x in normed[1:]]
             return self.out_norm(self.concat_mlp(torch.cat(normed, dim=-1)))
 
         projs = [proj(x) for proj, x in zip(self.projs, normed, strict=True)]
+        if candidate_ids is not None:
+            # Condition on processing and MHC once per candidate, then gather.
+            projs[1:] = [x.index_select(0, candidate_ids) for x in projs[1:]]
         if self.mode == "add_proj":
             h = torch.stack(projs, dim=0).sum(dim=0)
         elif self.mode == "hadamard_proj":
@@ -3792,10 +3800,17 @@ class ZeroAtWTContextModulator(nn.Module):
         for mod in (self.scale, self.shift, self.ctx_u):
             nn.init.normal_(mod.weight, std=0.02)
 
-    def forward(self, z_base: torch.Tensor, z_ctx: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, z_base: torch.Tensor, z_ctx: torch.Tensor, candidate_ids: torch.Tensor | None = None
+    ) -> torch.Tensor:
         gamma = 0.5 * torch.tanh(self.scale(z_ctx))
         beta = self.shift(z_ctx)
-        bilin = self.bilin_out(self.ctx_u(z_ctx) * torch.tanh(self.base_v(z_base)))
+        context = self.ctx_u(z_ctx)
+        if candidate_ids is not None:
+            gamma = gamma.index_select(0, candidate_ids)
+            beta = beta.index_select(0, candidate_ids)
+            context = context.index_select(0, candidate_ids)
+        bilin = self.bilin_out(context * torch.tanh(self.base_v(z_base)))
         return z_base * (1.0 + gamma) + beta + bilin
 
 
@@ -5660,6 +5675,19 @@ class PrestoV8(nn.Module):
     def _seq_length_bucket(length: int) -> int:
         return FixedBucketPadder.bucket_width(length, buckets=FixedBucketPadder.AUX_SEQ_BUCKETS)
 
+    def _sequence_buckets(self, sequences: Sequence[str], device: torch.device):
+        # Keep first-seen order within each bucket, including for dropout.
+        by_width: dict[int, list[str]] = {}
+        for sequence in dict.fromkeys(sequences):
+            if sequence:
+                by_width.setdefault(self._seq_length_bucket(len(sequence)), []).append(sequence)
+        for width, bucket in by_width.items():
+            # Fixed-width byte strings use NUL padding, mapped to the padding token.
+            ascii_ids = (
+                np.asarray(bucket, dtype=f"S{width}").view(np.uint8).reshape(len(bucket), width)
+            )
+            yield bucket, torch.from_numpy(_AA_ASCII_LUT[ascii_ids]).to(device, non_blocking=True)
+
     def _encode_all(
         self,
         seqs: Sequence[str],
@@ -5671,75 +5699,24 @@ class PrestoV8(nn.Module):
         states_map: dict[str, torch.Tensor] = {}
         state_bkts: list[torch.Tensor] = []
         state_loc: dict[str, tuple[int, int]] = {}
-
-        if self.aux_protein_encoder is None:
-            all_in = (*seqs, *(aux_seqs or ())) if aux_seqs else seqs
-            uniq = list(dict.fromkeys(s for s in all_in if s))
-            if not uniq:
-                self._last_enc_state_id = id(states_map)
-                self._last_enc_state_bkts = state_bkts
-                self._last_enc_state_loc = state_loc
-                return pooled_map, states_map
-            by_bkt: dict[int, list[str]] = {}
-            for s in uniq:
-                by_bkt.setdefault(self._seq_length_bucket(len(s)), []).append(s)
-            for bkt_w, bucket in by_bkt.items():
-                arr = np.zeros((len(bucket), bkt_w), dtype=np.int64)
-                for i, s in enumerate(bucket):
-                    raw = np.frombuffer(s.encode("ascii"), dtype=np.uint8)
-                    arr[i, : raw.size] = _AA_ASCII_LUT[raw]
-                tokens = torch.from_numpy(arr).to(device=dev, non_blocking=True)
-                pooled, states = self.encoder(tokens)
-                bkt_i = len(state_bkts)
-                state_bkts.append(states)
-                for i, s in enumerate(bucket):
-                    pooled_map[s] = pooled[i]
-                    ls = len(s)
-                    states_map[s] = states[i] if ls == bkt_w else states[i, :ls]
-                    state_loc[s] = (bkt_i, i)
-            self._last_enc_state_id = id(states_map)
-            self._last_enc_state_bkts = state_bkts
-            self._last_enc_state_loc = state_loc
-            return pooled_map, states_map
-
-        # Lean aligned encoder: compact 2-layer Transformer for peptides/TCRs, O(L) CNN for aux!
-        uniq_main = list(dict.fromkeys(s for s in seqs if s))
-        if uniq_main:
-            by_bkt_m: dict[int, list[str]] = {}
-            for s in uniq_main:
-                by_bkt_m.setdefault(self._seq_length_bucket(len(s)), []).append(s)
-            for bkt_w, bucket in by_bkt_m.items():
-                arr = np.zeros((len(bucket), bkt_w), dtype=np.int64)
-                for i, s in enumerate(bucket):
-                    raw = np.frombuffer(s.encode("ascii"), dtype=np.uint8)
-                    arr[i, : raw.size] = _AA_ASCII_LUT[raw]
-                tokens = torch.from_numpy(arr).to(device=dev, non_blocking=True)
-                pooled, states = self.encoder(tokens)
-                bkt_i = len(state_bkts)
-                state_bkts.append(states)
-                for i, s in enumerate(bucket):
-                    pooled_map[s] = pooled[i]
-                    ls = len(s)
-                    states_map[s] = states[i] if ls == bkt_w else states[i, :ls]
-                    state_loc[s] = (bkt_i, i)
+        if self.aux_protein_encoder is None and aux_seqs:
+            seqs = (*seqs, *aux_seqs)
+        for bucket, tokens in self._sequence_buckets(seqs, dev):
+            pooled, states = self.encoder(tokens)
+            bkt_i = len(state_bkts)
+            state_bkts.append(states)
+            pooled_map.update(zip(bucket, pooled.unbind(), strict=True))
+            for i, (seq, state) in enumerate(zip(bucket, states.unbind(), strict=True)):
+                states_map[seq] = state if state.size(0) == len(seq) else state[: len(seq)]
+                state_loc[seq] = (bkt_i, i)
         self._last_enc_state_id = id(states_map)
         self._last_enc_state_bkts = state_bkts
         self._last_enc_state_loc = state_loc
-
-        uniq_aux = list(dict.fromkeys(s for s in (aux_seqs or ()) if s and s not in pooled_map))
-        if uniq_aux:
-            by_bkt_a: dict[int, list[str]] = {}
-            for s in uniq_aux:
-                by_bkt_a.setdefault(self._seq_length_bucket(len(s)), []).append(s)
-            for bkt_w, bucket in by_bkt_a.items():
-                arr = np.zeros((len(bucket), bkt_w), dtype=np.int64)
-                for i, s in enumerate(bucket):
-                    raw = np.frombuffer(s.encode("ascii"), dtype=np.uint8)
-                    arr[i, : raw.size] = _AA_ASCII_LUT[raw]
-                tokens = torch.from_numpy(arr).to(device=dev, non_blocking=True)
-                pooled_a = self.aux_protein_encoder(tokens)
-                for i, s in enumerate(bucket):
-                    pooled_map[s] = pooled_a[i]
+        if self.aux_protein_encoder is not None and aux_seqs:
+            aux_only = [s for s in aux_seqs if s not in pooled_map]
+            for bucket, tokens in self._sequence_buckets(aux_only, dev):
+                pooled_aux = self.aux_protein_encoder(tokens)
+                pooled_map.update(zip(bucket, pooled_aux.unbind(), strict=True))
         return pooled_map, states_map
 
     def _encode_ms_peptides(
@@ -5749,23 +5726,20 @@ class PrestoV8(nn.Module):
     ) -> torch.Tensor:
         """Encode peptides into strictly MHC-free MS latent ``z_ms`` (dedicated or shared)."""
         if self.ms_backbone is not None:
-            uniq = list(dict.fromkeys(p for p in peptides if p))
             dev = next(self.parameters()).device
-            by_bkt: dict[int, list[str]] = {}
-            for s in uniq:
-                by_bkt.setdefault(self._seq_length_bucket(len(s)), []).append(s)
-            ms_map: dict[str, torch.Tensor] = {}
-            for bkt_w, bucket in by_bkt.items():
-                arr = np.zeros((len(bucket), bkt_w), dtype=np.int64)
-                for i, s in enumerate(bucket):
-                    raw = np.frombuffer(s.encode("ascii"), dtype=np.uint8)
-                    arr[i, : raw.size] = _AA_ASCII_LUT[raw]
-                tokens = torch.from_numpy(arr).to(device=dev, non_blocking=True)
+            blocks: list[torch.Tensor] = []
+            offsets: dict[str, int] = {}
+            for bucket, tokens in self._sequence_buckets(peptides, dev):
                 pooled, _ = self.ms_backbone(tokens)
-                for i, s in enumerate(bucket):
-                    ms_map[s] = pooled[i]
-            pep_t = torch.stack([ms_map[p] for p in peptides], dim=0)
-            return self.ms_seq_encoder(pep_t)
+                blocks.append(pooled)
+                offsets.update((seq, i) for i, seq in enumerate(bucket, start=len(offsets)))
+            if not blocks:
+                return next(self.parameters()).new_empty((0, self.config.d_model))
+            # One gather accumulates repeated peptides in backward. Per-row tensor
+            # selects used to produce a full bucket gradient for every selected row.
+            ordered = blocks[0] if len(blocks) == 1 else torch.cat(blocks)
+            rows = torch.tensor([offsets[p] for p in peptides], device=dev)
+            return self.ms_seq_encoder(ordered.index_select(0, rows))
         if enc_pooled is None:
             enc_pooled, _ = self._encode_all(peptides)
         pep_t = torch.stack([enc_pooled[p] for p in peptides], dim=0)
@@ -7231,18 +7205,18 @@ class PrestoV8(nn.Module):
                     ),
                 )
                 loading_binding = registers.states
-                c_zproc_eff = registers.gather(c_zproc_eff)
-                c_zmhc = registers.gather(c_zmhc)
-                c_zctx = registers.gather(c_zctx)
                 if loading_gate is not None:
                     loading_gate = registers.gather(loading_gate)
             else:
                 loading_binding = z_bind_u.index_select(0, cand_pair_t)
 
-            loading_base = self.pres_interact(loading_binding, c_zproc_eff, c_zmhc)
-            loading_state = self.pres_ctx_mod(loading_base, c_zctx)
+            owners = registers.candidate_ids if registers is not None else None
+            loading_base = self.pres_interact(
+                loading_binding, c_zproc_eff, c_zmhc, candidate_ids=owners
+            )
+            loading_state = self.pres_ctx_mod(loading_base, c_zctx, owners)
             if self.pres_ctx_mod_open is not None and loading_gate is not None:
-                open_state = self.pres_ctx_mod_open(loading_base, c_zctx)
+                open_state = self.pres_ctx_mod_open(loading_base, c_zctx, owners)
                 openness = loading_gate.unsqueeze(-1)
                 loading_state = (1.0 - openness) * loading_state + openness * open_state
 
@@ -7295,9 +7269,11 @@ class PrestoV8(nn.Module):
                 c_pres_phys = (
                     c_pres_phys + 2.0 * torch.sigmoid(self.kinetic_presentation_scale) * kinetic
                 )
+            # Every register asks the same question. Project its embedding once
+            # and broadcast the resulting coefficients across all loading states.
             loading_input = self.output_types.embed_canonical(
                 "surface_presentation", device=dev, dtype=dt
-            ).expand(loading_base.size(0), -1)
+            ).unsqueeze(0)
             baseline_score, _ = self.readout(loading_base, loading_input)
             context_score, loading_log_variance = self.readout(loading_state, loading_input)
             bound = float(self.config.pres_wt_delta_bound)
@@ -7317,7 +7293,10 @@ class PrestoV8(nn.Module):
             endogenous = registers.gather(c_endog) if registers is not None else c_endog
             wildtype_loading = endogenous * wildtype_loading
             loading = wildtype_loading + (context_score - baseline_score)
-            if registers is not None:
+            if registers is not None and surface_only:
+                # Mining needs no conditional state, variance, or WT diagnostic.
+                loading = registers.pool_score(loading)
+            elif registers is not None:
                 loading, wildtype_loading, loading_state, loading_log_variance, register_details = (
                     registers.pool(loading, wildtype_loading, loading_state, loading_log_variance)
                 )
@@ -7325,12 +7304,6 @@ class PrestoV8(nn.Module):
             c_pres_lv = loading_log_variance
             c_delta_wt_out = wildtype_loading
             c_pres_mu = c_pres_phys + loading
-
-            # Stage 4b: Exact additive MS log-odds factorization (100% elution grads -> pres!)
-            c_ms_mu = ms_det_mu.index_select(0, cand_row_t)
-            c_ms_lv = ms_det_logvar.index_select(0, cand_row_t)
-            c_obs_mu = c_pres_mu + c_ms_mu
-            c_obs_lv = 0.5 * (c_pres_lv + c_ms_lv)
 
             # MIL logmeanexp bag aggregation across candidate MHC alleles
             bag_cnt = torch.zeros((n,), device=dev, dtype=dt).index_add_(
@@ -7345,6 +7318,12 @@ class PrestoV8(nn.Module):
                     "row_log_n_surface": row_pres_mu,
                     "row_pres_mu": row_pres_mu,
                 }
+            # Stage 4b: Exact additive MS log-odds factorization (100% elution grads -> pres!)
+            c_ms_mu = ms_det_mu.index_select(0, cand_row_t)
+            c_ms_lv = ms_det_logvar.index_select(0, cand_row_t)
+            c_obs_mu = c_pres_mu + c_ms_mu
+            c_obs_lv = 0.5 * (c_pres_lv + c_ms_lv)
+
             lse_pp, _ = _segment_logsumexp_and_softmax(c_pres_phys, cand_row_t, n)
             row_pres_phys_mu = torch.where(
                 bag_cnt > 0.5, (lse_pp - log_bag).to(dtype=dt), row_pres_phys_mu

@@ -61,3 +61,50 @@ def test_j5_register_gradient_and_analytical_isolation(tmp_path: Path) -> None:
     torch.testing.assert_close(
         restored.forward_batch(rows, compute_receptors=False)["row_pres_mu"], result["row_pres_mu"]
     )
+
+
+@pytest.mark.parametrize("mode", ["concat_ffn", "add_proj", "hadamard_proj", "gated_add_hadamard"])
+def test_project_before_register_expansion(mode):
+    from presto.models.presto_v8 import InteractionNode, ZeroAtWTContextModulator
+
+    layer = InteractionNode((32, 32, 32), 32, mode=mode, dropout=0.0)
+    context = ZeroAtWTContextModulator(32, 16)
+    ids = torch.tensor([0, 0, 0, 1, 2, 2, 2, 2])
+    binding = torch.randn(8, 32, requires_grad=True)
+    processing = torch.randn(3, 32, requires_grad=True)
+    mhc = torch.randn(3, 32, requires_grad=True)
+    apc = torch.randn(3, 16, requires_grad=True)
+    legacy = context(layer(binding, processing[ids], mhc[ids]), apc[ids])
+    packed = context(layer(binding, processing, mhc, candidate_ids=ids), apc, ids)
+    torch.testing.assert_close(packed, legacy)
+    args = (binding, processing, mhc, apc, *layer.parameters(), *context.parameters())
+    g = torch.randn_like(packed)
+    torch.testing.assert_close(
+        torch.autograd.grad(packed, args, g),
+        torch.autograd.grad(legacy, args, g),
+        atol=1e-5,
+        rtol=1e-5,
+    )
+
+
+def test_ms_gather_matches_per_sequence_lookup_and_gradients():
+    from presto.models.presto_v8 import _AA_ASCII_LUT
+    import numpy as np
+
+    model = small_model()
+    peps = ["AAAAAA", "ACDEFGHIKLMNPQRST", "AAAAAA", "Y" * 33, "C" * 16, "Y" * 33]
+    expected = {}
+    for p in dict.fromkeys(peps):
+        tok = torch.zeros(1, model._seq_length_bucket(len(p)), dtype=torch.long)
+        tok[0, : len(p)] = torch.from_numpy(
+            _AA_ASCII_LUT[np.frombuffer(p.encode(), dtype=np.uint8)]
+        )
+        expected[p] = model.ms_backbone(tok)[0][0]
+    old = model.ms_seq_encoder(torch.stack([expected[p] for p in peps]))
+    new = model._encode_ms_peptides(peps)
+    torch.testing.assert_close(old, new)
+    w = torch.randn_like(new)
+    args = tuple(model.ms_backbone.parameters())
+    torch.testing.assert_close(
+        torch.autograd.grad(new, args, w), torch.autograd.grad(old, args, w), atol=1e-5, rtol=1e-5
+    )
