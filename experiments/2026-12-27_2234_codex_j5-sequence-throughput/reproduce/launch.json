@@ -5,7 +5,8 @@
     "./experiments/2026-12-27_2234_codex_j5-sequence-throughput/reproduce/launch.sh --smoke",
     "./experiments/2026-12-27_2234_codex_j5-sequence-throughput/reproduce/launch.sh --cpu",
     "./experiments/2026-12-27_2234_codex_j5-sequence-throughput/reproduce/launch.sh --paired",
-    "./experiments/2026-12-27_2234_codex_j5-sequence-throughput/reproduce/launch.sh --paired128"
+    "./experiments/2026-12-27_2234_codex_j5-sequence-throughput/reproduce/launch.sh --paired128",
+    "./experiments/2026-12-27_2234_codex_j5-sequence-throughput/reproduce/launch.sh --modal"
   ],
   "models": {
     "reference": "a98b730f56489e51024198e97469ea6e2e9f299b",
