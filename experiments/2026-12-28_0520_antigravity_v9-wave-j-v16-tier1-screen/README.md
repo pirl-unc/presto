@@ -3,7 +3,8 @@
 - **Experiment ID:** `2026-12-28_0520_antigravity_v9-wave-j-v16-tier1-screen`
 - **Date:** `2026-12-28`
 - **Agent / Model:** Antigravity
-- **Git Commit:** `b0baa936cd2e8458471f39dcdbb28bb28c8345ba` (branch `feat/tensor-collation-and-lab-digestion`, clean except two pre-existing untouched report files)
+- **Git Commit:** `7a470ee6` for `J1`–`J7` (`J0` completed @ `2759b127`, branch `feat/tensor-collation-and-lab-digestion`)
+- **H100! Occupancy & Gradient-Flow Diagnostics:** [`h100_diag_v16.json`](h100_diag_v16.json) (`v4` full 4-config + 16-module grad flow) · [`h100_diag_v16_v5.json`](h100_diag_v16_v5.json) (`v5` post-fix verification: `J1` `16.27s → 9.10s → 6.28s/step`, `2.59×` faster, `8,746` sup rows/s, `SM=45.7%`, `35.5 GB` alloc VRAM, `bkt_gather=11/11`, `0/0` NaN/Inf)
 - **Design Spec:** [`2026-12-28_wave-j-v16-tier1-screen.md`](../agents/antigravity/plans/2026-12-28_wave-j-v16-tier1-screen.md)
 - **Reproducibility Bundle:** [`reproduce/launch.sh`](reproduce/launch.sh) · [`reproduce/launch.json`](reproduce/launch.json) · [`reproduce/source/launch_wave_j_v16_tier1_screen.py`](reproduce/source/launch_wave_j_v16_tier1_screen.py)
 - **Handoff Doc:** [`tasks/handoff_wave_j_v16_2026-12-28.md`](../../tasks/handoff_wave_j_v16_2026-12-28.md)
@@ -26,18 +27,18 @@
   - Step 1: `loss=14.2715`, `elut=11.6514`, `sb=50:1(Up=18,761, Upr=44,170, nce=4.41, h=0)`, `vram=30.5 GB` (`38.5%` H100, zero AIMD backoff).
   - Step 25: `loss=9.5830`, `elut=1.5692`, `sb=50:1(Up=19,874, Upr=43,390, nce=4.32, h=8,040)` (`100%` `8`-hard/positive zero-pass replay), `wait=0ms`, `vram=32.4 GB`, `s/step=8.29s` (heavy 4× aux step).
 
-## 3. Live Wave J Arms (`8/8` Detached on Modal `H100!`)
+## 3. Live Wave J Arms (`J0` Completed + `J1`–`J7` Detached on Modal `H100!` @ `7a470ee6`)
 
-| Arm | Modal App ID | Run Name | Single Factor vs. `J1` Anchor | Budget (`bs × steps`) |
-|---|---|---|---|---|
-| **J0** | `ap-YA2i8oWZmXXIf3fideMduB` | `J0_ctrl_10x_G1_v16_2k_bs2048_s42` | Legacy `10:1` OTF + `hnm_every=4` (direct `10:1` vs. `50:1` control) | `2048 × 2,000` (`0.53` Cls-I / `0.97` Cls-II ep) |
-| **J1** | `ap-ueDUAEovyIVI6j9u31HgCp` | `J1_anchor_sb50x_G1_v16_2k_bs2048_s42` | **Frozen Anchor** (`50:1` Async Shared-Bank + Zero-Pass Replay, `500` disjoint sets) | `2048 × 2,000` (`0.53` Cls-I / `0.97` Cls-II ep) |
-| **J2** | `ap-JAXwzC7JSMOKes8KrVTYr5` | `J2_sb64x_G1_v16_2k_bs2048_s42` | `64:1` Shared-Bank depth (`54` fresh + `10` hard, `bank_size=70`) | `2048 × 2,000` |
-| **J3** | `ap-tNh8yOCtLWwkNgj6uwVcOY` | `J3_conf_k3_sb50x_G1_v16_2k_bs2048_s42` | `--conformer-kernel-size 3` (pad-masked Conformer depthwise conv `k=3`) | `2048 × 2,000` |
-| **J4** | `ap-lTUzKKbmB2rz500pW4fIJK` | `J4_conf_k5_sb50x_G1_v16_2k_bs2048_s42` | `--conformer-kernel-size 5` (pad-masked Conformer depthwise conv `k=5`) | `2048 × 2,000` |
-| **J5** | `ap-TFKiuBlHCG2Swi5p2Boxfo` | `J5_scale_L15M_sb50x_G1_v16_2k_bs2048_s42` | `--size-preset L_15M` (`~33.5M` shared trunk capacity) | `2048 × 2,000` |
-| **J6** | `ap-Pi75QrNKk2Ri083YbqCQJY` | `J6_waveI_bio_synth_sb50x_G1_v16_2k_bs2048_s42` | Proven Wave-I zero-regression bio synthesis (`I5` ERAP `#280` + `I6` RNA + `I10` `#278` NK; re-launched @ `f7656ee7` after `(source, enzyme, is_pos)` `q1_proc` stratification) | `2048 × 2,000` |
-| **J7** | `ap-6mi55eDYJqoOYoZKPFrxnu` | `J7_full1ep_bs4096_sb50x_G1_v16_2548_s42` | Full `1.00` Class I epoch (`bs=4096 × 2,548`, `lr=8.0e-4`, `pms=2048`, `eval_every=637`) | `4096 × 2,548` (`1.00` Cls-I / `2.47` Cls-II ep) |
+| Arm | Modal App ID | Status | Run Name | Single Factor vs. `J1` Anchor | Budget (`bs × steps`) |
+|---|---|---|---|---|---|
+| **J0** | `ap-YA2i8oWZmXXIf3fideMduB` | **DONE** (`5.01h`) | `J0_ctrl_10x_G1_v16_2k_bs2048_s42` | Legacy `10:1` OTF + `hnm_every=4` (direct `10:1` vs. `50:1` control) | `2048 × 2,000` (`0.53` Cls-I / `0.97` Cls-II ep) |
+| **J1** | `ap-LBn3RvZv69RaOhW8GnXcMf` | Running | `J1_anchor_sb50x_G1_v16_2k_bs2048_s42` | **Frozen Anchor** (`50:1` Async Shared-Bank `v5` + Zero-Pass Replay, `500` disjoint sets, `55%/65%` parent-length-matched + shuffled `5..40`-mers, length-sorted cand-budgeted chunks) | `2048 × 2,000` (`~3.5h`) |
+| **J2** | `ap-xipZSGywG8orJgPHtYN6sq` | Running | `J2_sb64x_G1_v16_2k_bs2048_s42` | `64:1` Shared-Bank depth (`54` fresh + `10` hard, `bank_size=70`) | `2048 × 2,000` |
+| **J3** | `ap-vB2gwvDxnyPi0F4ko1p4Cp` | Running | `J3_conf_k3_sb50x_G1_v16_2k_bs2048_s42` | `--conformer-kernel-size 3` (pad-masked Conformer depthwise conv `k=3`) | `2048 × 2,000` |
+| **J4** | `ap-Ybz62ONZmWH3D4WKdNJCge` | Running | `J4_conf_k5_sb50x_G1_v16_2k_bs2048_s42` | `--conformer-kernel-size 5` (pad-masked Conformer depthwise conv `k=5`) | `2048 × 2,000` |
+| **J5** | `ap-c6FpIr4mpoydD0mxUC3wf7` | Running | `J5_scale_L15M_sb50x_G1_v16_2k_bs2048_s42` | `--size-preset L_15M` (`~33.5M` shared trunk capacity) | `2048 × 2,000` |
+| **J6** | `ap-CvkCFLMMU7zS301o8OPvBf` | Running | `J6_waveI_bio_synth_sb50x_G1_v16_2k_bs2048_s42` | Proven Wave-I zero-regression bio synthesis (`I5` ERAP `#280` + `I6` RNA + `I10` `#278` NK) | `2048 × 2,000` |
+| **J7** | `ap-cl8sIoXDmPSw2CoI391lKt` | Running | `J7_full1ep_bs4096_sb50x_G1_v16_2548_s42` | Full `1.00` Class I epoch (`bs=4096 × 2,548`, `lr=8.0e-4`, `pms=2048`, `eval_every=637`) | `4096 × 2,548` (`1.00` Cls-I / `2.47` Cls-II ep) |
 
 ## 4. Status & Pending Closeout
 

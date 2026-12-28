@@ -1,7 +1,8 @@
 {
   "requested_gpu": "H100!",
-  "git_commit": "f7656ee72e50a47b1837a8cc83f7532003495aeb",
-  "git_dirty": true,
+  "git_commit": "7a470ee6",
+  "git_commit_J0": "2759b127",
+  "git_dirty": false,
   "hitlist_export_dir": "2026-12-28_hitlist-v16-open-release",
   "supplement_corpus_dir": "",
   "schema_version": 8,
@@ -22,7 +23,7 @@
   "launched_apps": {
     "J1": {
       "run_name": "J1_anchor_sb50x_G1_v16_2k_bs2048_s42",
-      "app_id": "ap-ueDUAEovyIVI6j9u31HgCp"
+      "app_id": "ap-LBn3RvZv69RaOhW8GnXcMf"
     },
     "J0": {
       "run_name": "J0_ctrl_10x_G1_v16_2k_bs2048_s42",
@@ -30,27 +31,27 @@
     },
     "J2": {
       "run_name": "J2_sb64x_G1_v16_2k_bs2048_s42",
-      "app_id": "ap-JAXwzC7JSMOKes8KrVTYr5"
+      "app_id": "ap-xipZSGywG8orJgPHtYN6sq"
     },
     "J3": {
       "run_name": "J3_conf_k3_sb50x_G1_v16_2k_bs2048_s42",
-      "app_id": "ap-tNh8yOCtLWwkNgj6uwVcOY"
+      "app_id": "ap-vB2gwvDxnyPi0F4ko1p4Cp"
     },
     "J4": {
       "run_name": "J4_conf_k5_sb50x_G1_v16_2k_bs2048_s42",
-      "app_id": "ap-lTUzKKbmB2rz500pW4fIJK"
+      "app_id": "ap-Ybz62ONZmWH3D4WKdNJCge"
     },
     "J5": {
       "run_name": "J5_scale_L15M_sb50x_G1_v16_2k_bs2048_s42",
-      "app_id": "ap-TFKiuBlHCG2Swi5p2Boxfo"
+      "app_id": "ap-c6FpIr4mpoydD0mxUC3wf7"
     },
     "J6": {
       "run_name": "J6_waveI_bio_synth_sb50x_G1_v16_2k_bs2048_s42",
-      "app_id": "ap-Pi75QrNKk2Ri083YbqCQJY"
+      "app_id": "ap-CvkCFLMMU7zS301o8OPvBf"
     },
     "J7": {
       "run_name": "J7_full1ep_bs4096_sb50x_G1_v16_2548_s42",
-      "app_id": "ap-6mi55eDYJqoOYoZKPFrxnu"
+      "app_id": "ap-cl8sIoXDmPSw2CoI391lKt"
     }
   }
 }
