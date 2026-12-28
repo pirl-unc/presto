@@ -3462,6 +3462,13 @@ def compute_v8_fast_peptide_ms_loss(
     )
 
 
+def backward_v8_loss(loss: torch.Tensor, *, grad_scaler: Any | None = None) -> None:
+    """Accumulate one loss in the trainer or in an isolated phase profile."""
+    if grad_scaler is not None:
+        loss = grad_scaler.scale(loss)
+    loss.backward()
+
+
 def train_step_v8(
     model: PrestoV8,
     optimizer: torch.optim.Optimizer,
@@ -3542,10 +3549,7 @@ def train_step_v8(
     def _backward(loss_t: torch.Tensor) -> None:
         nonlocal has_grad
         has_grad = True
-        if use_scaler and grad_scaler is not None:
-            grad_scaler.scale(loss_t).backward()
-        else:
-            loss_t.backward()
+        backward_v8_loss(loss_t, grad_scaler=grad_scaler if use_scaler else None)
 
     use_tcr = bool(rows and tcr_infonce_weight > 0.0)
     tcr_sel: list[Observation] = []

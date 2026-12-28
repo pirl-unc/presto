@@ -89,6 +89,7 @@ def profile_v15_configs(
     from presto.training.allele_swap import AlleleSwapPool
     from presto.training.on_the_fly_decoys import OnTheFlyElutionDecoySampler
     from presto.training.train_v8 import (
+        backward_v8_loss,
         build_v8_optimizer,
         compute_v8_fast_peptide_ms_loss,
         train_step_v8,
@@ -412,7 +413,7 @@ def profile_v15_configs(
                 with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
                     fl, _ = compute_v8_fast_peptide_ms_loss(model, fp_rows, defer_metric_sync=True)
                 if fl is not None:
-                    fl.backward()
+                    backward_v8_loss(fl)
                 opt.zero_grad(set_to_none=True)
                 pms_only_ms_l.append(_sync_ms(t_fp))
 
