@@ -649,6 +649,9 @@ class PrestoV8Ensemble(nn.Module):
             member_row_panels = [mp[i] for mp in all_panels]
             combined: dict[str, Any] = {}
             for k in member_row_panels[0]:
+                if k == "presentation_registers" and not all(k in mp for mp in member_row_panels):
+                    # Mixed ensembles do not have a common loading distribution.
+                    continue
                 if k == "binding_register":
                     if have_batches:
                         bc_q0 = row_best_q0[i]

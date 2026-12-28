@@ -384,7 +384,14 @@ class FastGrooveResolver:
                         result = (alpha_e.groove1, beta_e.groove2)
                 except Exception:  # noqa: BLE001
                     result = None
-            elif cls == "I" and hasattr(self._catalog, "lookup"):
+            # mhcseqs may recover a historic alias from a padded group name
+            # (Mamu-B*017 -> B*17 -> B*017:01). For training data, accept
+            # literal aliases or groups with a unique groove via _safe_lookup.
+            elif (
+                cls == "I"
+                and hasattr(self._catalog, "lookup")
+                and not re.fullmatch(r"[^*/\s]+\*\d+", al_s)
+            ):
                 try:
                     rec_c1 = self._catalog.lookup(al_s)
                     if rec_c1 and rec_c1.groove1 and rec_c1.groove2:

@@ -1,0 +1,124 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 802" width="1180" height="802" role="img" aria-labelledby="title desc">
+  <title id="title">Presto assay panel with register-aware presentation</title>
+  <desc id="desc">Class I and class II share register enumeration. Binding and processing inform register-specific loading. Reference kinetics can contribute to presentation directly. After pooling, presentation feeds separate detection, intensity, calibrated amount and receptor readouts. Protocols condition the relevant measurements. Percentiles come from reference distributions.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7Z" fill="#50677d"/></marker>
+    <style>
+      text {font: 15px Arial, sans-serif; fill: #193349; text-anchor: middle}
+      .head {font-weight: bold; font-size: 14px; letter-spacing: 1.5px; fill: #53677e}
+      .label {font-weight: bold; font-size: 16px}
+      .note {font-size: 13px; fill: #465f74}
+      .input {fill: #f1f5f9; stroke: #c6d2e0}
+      .latent {fill: #e4f1ff; stroke: #86b3d9}
+      .output {fill: #e2f7ef; stroke: #8acbb7}
+      .condition {fill: #fff3dc; stroke: #ddbd86}
+      .rank {fill: #f0ebff; stroke: #b3a4d9}
+      .edge {fill: none; stroke: #50677d; stroke-width: 1.8; marker-end: url(#arrow)}
+      .protocol {stroke-dasharray: 5 4}
+    </style>
+  </defs>
+  <rect width="1180" height="802" fill="white" rx="14"/>
+  <text class="head" x="124" y="33">INPUTS</text>
+  <text class="head" x="421" y="33">SHARED LATENTS</text>
+  <text class="head" x="762" y="33">PARALLEL OUTPUTS</text>
+  <text class="head" x="1060" y="33">CONDITIONS</text>
+
+  <!-- Binding and stability -->
+  <rect class="input" x="20" y="110" width="208" height="72" rx="9"/>
+  <text class="label" x="124" y="140">Peptide + MHC</text>
+  <text class="note" x="124" y="162">Class I or II, same path</text>
+  <path class="edge" d="M228 146H301"/>
+  <rect class="latent" x="302" y="92" width="238" height="108" rx="9"/>
+  <text class="label" x="421" y="119">Binding by register</text>
+  <text x="421" y="143">Core + peptide flanks</text>
+  <text class="note" x="421" y="166">Pair affinity, kinetics</text>
+  <text class="note" x="421" y="183">and thermal stability</text>
+  <path class="edge" d="M540 146H606"/>
+  <rect class="output" x="607" y="53" width="310" height="186" rx="10"/>
+  <path stroke="#b5dfd2" d="M607 90H917M607 127H917M607 164H917M607 201H917M762 53V239"/>
+  <text x="684" y="77">Kd</text><text x="839" y="77">IC50</text>
+  <text x="684" y="114">EC50</text><text x="839" y="114">Binding call</text>
+  <text x="684" y="151">Association rate</text><text x="839" y="151">Dissociation rate</text>
+  <text x="684" y="188">Half-life</text><text x="839" y="188">Td50</text>
+  <text x="684" y="225">Tm</text><text x="839" y="225">Register weights</text>
+  <rect class="condition" x="968" y="82" width="184" height="119" rx="9"/>
+  <text class="label" x="1060" y="109">Binding assay</text>
+  <text x="1060" y="135">Preparation</text><text x="1060" y="158">Mechanism</text>
+  <text x="1060" y="181">Detector</text>
+  <path class="edge protocol" d="M968 142H919"/>
+
+  <!-- Biological supply and processing -->
+  <rect class="input" x="20" y="253" width="208" height="112" rx="9"/>
+  <text class="label" x="124" y="281">Peptide + source</text>
+  <text x="124" y="305">Protein flanks, TPM</text>
+  <text x="124" y="328">APC state, delivery</text>
+  <text class="note" x="124" y="349">Machinery and cytokines</text>
+  <path class="edge" d="M228 309H301"/>
+  <rect class="latent" x="302" y="263" width="238" height="92" rx="9"/>
+  <text class="label" x="421" y="290">Antigen processing</text>
+  <text x="421" y="314">Cytosolic + endosomal</text>
+  <text class="note" x="421" y="336">Groove and APC gating</text>
+  <path class="edge" d="M540 309H606"/>
+  <rect class="output" x="607" y="285" width="310" height="48" rx="9"/>
+  <path stroke="#b5dfd2" d="M762 285V333"/>
+  <text x="684" y="314">Cleavage</text><text x="839" y="314">TAP transport</text>
+  <rect class="condition" x="968" y="285" width="184" height="48" rx="9"/>
+  <text x="1060" y="314">Enzyme / substrate</text>
+  <path class="edge protocol" d="M968 309H919"/>
+
+  <path class="edge" d="M355 200V226H267V435H301"/>
+  <path class="edge" d="M421 355V390"/>
+  <rect class="latent" x="302" y="391" width="238" height="88" rx="9"/>
+  <text class="label" x="421" y="418">Loading by register</text>
+  <text x="421" y="443">Pool registers, then alleles</text>
+  <text class="note" x="421" y="464">Surface presentation</text>
+  <path class="edge" d="M540 435H606"/>
+  <rect class="output" x="607" y="414" width="310" height="42" rx="9"/>
+  <text x="762" y="440">Presentation logit</text>
+  <path class="edge" d="M917 435H967"/>
+  <rect class="rank" x="968" y="414" width="184" height="42" rx="9"/>
+  <text x="1060" y="440">Presentation %Rank</text>
+
+  <!-- Analytical and immune readouts -->
+  <rect class="input" x="20" y="534" width="208" height="74" rx="9"/>
+  <text class="label" x="124" y="564">Peptide</text>
+  <text class="note" x="124" y="586">Independent MS encoding</text>
+  <path class="edge" d="M228 571H301"/>
+  <rect class="latent" x="302" y="530" width="238" height="82" rx="9"/>
+  <text class="label" x="421" y="555">MS response</text>
+  <text x="421" y="578">Detection and intensity</text>
+  <text class="note" x="421" y="598">Separate measurement effects</text>
+  <path class="edge" d="M540 571H606"/>
+  <path class="edge" d="M540 457H572V518H606"/>
+  <rect class="output" x="607" y="495" width="310" height="149" rx="9"/>
+  <path stroke="#b5dfd2" d="M607 532H917M607 569H917M607 606H917M762 532V644"/>
+  <text x="762" y="519">MS observation logit</text>
+  <text x="684" y="556">Relative intensity</text><text x="839" y="556">Absolute amount</text>
+  <text x="684" y="593">Detectability</text><text x="839" y="593">Retention time</text>
+  <text x="684" y="630">Ion mobility</text><text class="note" x="839" y="630">Copies/cell or fmol*</text>
+  <path class="edge" d="M917 513H967"/>
+  <rect class="rank" x="968" y="492" width="184" height="42" rx="9"/>
+  <text x="1060" y="518">MS %Rank</text>
+  <rect class="condition" x="968" y="551" width="184" height="88" rx="9"/>
+  <text class="label" x="1060" y="576">MS protocol</text>
+  <text x="1060" y="598">Prep, instrument,</text><text x="1060" y="620">acquisition, charge</text>
+  <path class="edge protocol" d="M968 595H919"/>
+
+  <rect class="input" x="20" y="671" width="208" height="72" rx="9"/>
+  <text class="label" x="124" y="701">Receptor + pMHC</text>
+  <text class="note" x="124" y="723">Coreceptor and repertoire</text>
+  <path class="edge" d="M228 707H301"/>
+  <path class="edge" d="M350 479V504H267V682H301"/>
+  <rect class="latent" x="302" y="671" width="238" height="72" rx="9"/>
+  <text class="label" x="421" y="700">Recognition</text>
+  <text class="note" x="421" y="723">Supply for endogenous assays</text>
+  <path class="edge" d="M540 707H606"/>
+  <rect class="output" x="607" y="668" width="310" height="78" rx="9"/>
+  <path stroke="#b5dfd2" d="M607 707H917M762 668V746"/>
+  <text x="684" y="693">Multimer</text><text x="839" y="693">TCR binding</text>
+  <text x="684" y="731">T-cell response</text><text x="839" y="731">Clone response</text>
+  <rect class="condition" x="968" y="671" width="184" height="72" rx="9"/>
+  <text x="1060" y="702">Marker, method,</text><text x="1060" y="724">assay family</text>
+  <path class="edge protocol" d="M968 707H919"/>
+  <text class="note" x="590" y="780">* Absolute amounts require unit-specific supervision. Violet boxes use separate reference populations. Thermal readouts require verification.</text>
+</svg>

@@ -12874,3 +12874,76 @@ new summary.
 - [ ] **4F. Async CPU batch prefetcher** in `training/modular_run.py` (`ThreadPoolExecutor` / bounded `Queue(maxsize=4)` overlapping Parquet materialization + OTF decoy augmentation + row preparation with H100 forward/backward).
 - [ ] **4G. Vectorize `shared_processing.compute_allele_invariant_batch` & `_encode` token slicing**, plus optional `torch.compile` on `SequenceEncoder` (benchmarked live on H100! at `bs=128/256/512`).
 - [ ] **4H. Verification:** Exact forward & backward grad parity vs unbatched `model([row])` on ALL endpoints (`elution_observation`, `ic50`, `kd_via_ic50`, `half_life`, `qualitative_binding`, `tcell_response`), pytest suite green, and live `H100!` benchmark proving real 24-stratum `s/step`, rows/sec, and VRAM utilization!
+
+## J5 biological encoder capacity and execution review
+
+### Specification
+
+Keep the Wave I worktree and checkpoints untouched. Start from the two isolated branches. Add a single opt-in biological encoder size with a 512-wide, six-layer Transformer, 8 heads and 2048 feed-forward units. Keep the external feature width, residue embedding and dedicated MS model, grooves, readouts, and other modules fixed. Require the dedicated MS path for the scaled experiment. Reject invalid options before loading data, preserve old configs, record the selected size in run identity, and verify checkpoint round trips.
+
+- [x] Implement J5, verify both MHC classes, unchanged non-encoder parameter shapes and MS-only gradient isolation.
+- [x] C — inspect redundant collation and tensor gathers first. Tensorize repeated sequence packing and the analytical gather, preserving duplicates, masks and gradients. Identify remaining host work. Keep the existing shared auxiliary backward phases.
+- [x] B — review the observed prior guard and cadence, leaving the runner, compiler fix and new collator to the concurrent branch. Derive the one-hour target for the recorded Wave I draws and for coverage of the separate monoallelic and multiallelic pools. Include other stream quotas and use measured runtime where available.
+- [x] D — review distributed viability, gradient normalization, sampling and cost. No multi-GPU launches. Defer scaling until single-device throughput and memory are verified.
+- [x] Review the boundary between laboratory digestion and endogenous MAPP. The parallel branch owns routing, gradient tests, and additional bulk draws. Keep volume fixed here.
+- [x] Profile synthetic data only, one Modal H100, $5 maximum, no data mounts or checkpoints. Preserve reproducibility bundle, raw measurements and limitations. No predictive claims or access to validation, TEST or blind corpora.
+- [x] Verify lint and focused tests in both worktrees, the full suite on the PR branch, and record review. Keep the integration local.
+
+### Review of J5 and the one-hour goal
+
+- J5 is opt-in. The matched synthetic network goes from 13.32M to 29.34M parameters with the MS backbone fixed at 1,060,096 parameters. Historical configurations keep the original widths.
+- The execution changes pack sequences by length and avoid repeated projections. Synthetic FP32 score and gradient differences were below 1e-6. The paired 128-row CPU comparison did not show a speedup. Register-aware wall time regressed 30% in that sample. Keep the old revision available as a control.
+- The one-hour target requires more than 672 unique Class I positives per second end to end. Check monoallelic, multiallelic and auxiliary coverage separately. The 35% monoallelic allocation can leave a gap even after one aggregate draw equivalent.
+- The approved one-H100 synthetic profile completed after the workspace limit was raised. All 38 conditions ran on an H100 80GB with 79.19 GiB visible. At 5,868 and 11,736 rows the revised register-aware base was 1.45× faster. This leaves end-to-end epoch speed open. The parallel collation, digestion and runner changes were excluded. No distributed training was launched.
+- Both lint runs passed. The full PR suite passed 1,234 tests, the Wave I branch passed 117 focused tests, and 19 panel, register and scaling tests passed after the merge-friendly placement of the panel setup. No predictive data were used.
+
+## Shared physical states and measurement resolution
+
+### Design and acceptance criteria
+
+Use the same sequence-derived binding state in both MHC classes. Under the coarse binding option, replace the independent binary classifier with a monotone detection model on log10 affinity. Route competitive assays through IC50, direct purified binding through Kd and cellular direct response through EC50. Missing mechanisms use the reference affinity without assuming a detector. Learn a threshold and positive width from assay metadata alone. Preserve explicit ordinal grades when supplied. Treat unspecific positives as binary evidence only. Check target identity, gradients, polarity and fallback behavior.
+
+Stability readouts should share a reference kinetic state and a separate thermal state per unique peptide and groove. Keep endpoint and method corrections downstream. Derive reference Koff and Kon consistently with Kd and half-life. Give presentation an independently selectable contribution from the bounded kinetic component that remains after accounting for affinity. Use that path during decoy scoring too. Preserve old checkpoints, avoid direct Tm and Td50 substitution, and explicitly gate thermal output availability for the new architecture.
+
+- [x] Implement and verify common quantitative binding and binary or ordinal observation paths.
+- [x] Implement and verify shared stability and direct kinetic contribution to presentation, including protocol isolation.
+- [x] Wire config, run identity, checkpoint support, panel and documentation in both isolated trees.
+- [x] Test loss routing, units, gradients, reference conditions and compatibility. Run lint and tests, update the draft and record results.
+
+### Review
+
+`./lint.sh` and `./test.sh -q --tb=short` passed with 1,227 tests. A change in the detector-specific half-life correction changes the half-life readout while keeping presentation fixed. For both groove types, positive binding calls backpropagate to the same affinity as quantitative measurements. The optional ordered likelihood partitions the probability of a positive call and does not score graded labels twice. The panel withholds unverified thermal and ordinal readouts. This verifies routing and arithmetic. Held-out performance and calibration remain open.
+
+## 2026-12-27 Register-aware presentation
+
+### Design and acceptance criteria
+
+On the published #279 baseline, add one opt-in change to the sliding encoders. Keep the existing parameter set, intrinsic binding, affinity, stability and processing calculations. Evaluate the existing nonlinear loading and cellular context layers on each real binding register before reducing to one score per row and allele. Group repeated peptide–groove pairs by observation when applying context. Compute the log of the binding-weighted mean of exponentiated loading scores, then add the existing physical score once. Normalized contributions inform the pooled presentation state and the log-variance summary. Keep the wild-type penalty at one value per candidate. Apply MS effects and allele aggregation once, in the existing order. Keep receptor detachment unchanged.
+
+Expose intrinsic and presentation-conditioned weights separately, with coordinates for every allele. Keep the ordinary model and saved-checkpoint defaults unchanged. Reject incompatible encoders explicitly. Include the option in the runner configuration and run identity. Register pooling requires no new labels. Keep sealed cohorts out of scope.
+
+- [x] Verify the published base, development branch changes, candidate ordering and assay routing.
+- [x] Implement late pooling, configuration, runner support and panel diagnostics.
+- [x] Verify gradients, numerical identities, row and allele isolation, fast inference, checkpoint and panel compatibility using synthetic unit tests.
+- [x] Run lint and test scripts, check compatibility with the development branch, record results and prepare a draft PR.
+
+### Extended inference contract
+
+- [x] Verify pan-class candidate enumeration including terminal flanks, label independence, and direct gradients to intrinsic register scores without a register target. Keep source context separate from residues within the ligand.
+- [x] Provide a parallel assay panel with distinct endpoints, repeated condition support, all candidate placements, uncertainty/status and units. Preserve explicit lack of support for unverified readouts.
+- [x] Fit independent monotone percentage ranks from native reference logits, with checkpoint, MHC, background, cellular context and MS condition matching. Refuse to invent ranks without a matching reference. Check ties, tail behavior, serialization and condition isolation. Leave model fitting and accuracy claims to separate studies.
+
+### MS measurement routing
+
+- [x] Keep detection and relative intensity separate. Preserve calibrated copies per cell and fmol in Arrow records, including reported numeric censoring limits. Give each opt-in absolute amount its own log-scale readout and censored likelihood. Prevent pooling across incompatible signal units, and verify which gradients reach the presentation and instrument branches.
+- [x] Document the graph and validation limits. Recheck the local integration without writing to the active worktree.
+- [x] Fix the baseline resolver failure separately. On the unmodified base, catalog lookup recovers a legacy alias from a padded group name that admits multiple distinct grooves. Route these names through the existing alias and unique-groove checks. Verify both the ambiguous case and the known aliases.
+- [x] Preserve explicit binary MS labels in the Arrow reader and test both values. Keep presence-only input and the existing missing-intensity filter distinct. Check literal legacy alias resolution independently of the padded group.
+
+### Review
+
+- The register option reuses the existing loading layers. Single-register scores match the baseline. Synthetic gradients reach both groove types without structural labels.
+- The panel requests 23 results, plus two with paired receptors. Binary observation, relative intensity and calibrated amounts use separate readouts. Checkpoint-specific references supply percent ranks. Tm is unavailable pending verified supervision.
+- The resolver regression reproduced on the unchanged base with mhcseqs 2.63.1. The dedicated fix distinguishes a literal alias from an ambiguous padded group.
+- The diagram renders successfully. `./lint.sh` and `./test.sh -q --tb=short` passed on the PR branch with 1,218 tests and 27 warnings.
+- No training or evaluation on held-out cohorts took place. Structural accuracy, convergence, cross-class parity and bias after calibration remain open.

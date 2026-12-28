@@ -1,0 +1,816 @@
+{
+  "torch": "2.9.1+cu128",
+  "parity": [
+    {
+      "registers": false,
+      "scores_max_abs": 5.364418029785156e-07,
+      "gradients_max_abs": 9.488314390182495e-06,
+      "gradient_tensors": 340
+    },
+    {
+      "registers": true,
+      "scores_max_abs": 4.76837158203125e-07,
+      "gradients_max_abs": 6.586313247680664e-06,
+      "gradient_tensors": 340
+    }
+  ],
+  "cells": [
+    {
+      "package": "reference",
+      "registers": false,
+      "large": false,
+      "mode": "ms_encoder",
+      "rows": 4096,
+      "times_ms": [
+        164.232,
+        160.554,
+        156.26,
+        155.665,
+        159.142
+      ],
+      "median_ms": 159.142,
+      "peak_alloc_bytes": 1651004416,
+      "peak_reserved_bytes": 2206203904,
+      "params": 13321203,
+      "ms_params": 1060096
+    },
+    {
+      "package": "presto",
+      "registers": false,
+      "large": false,
+      "mode": "ms_encoder",
+      "rows": 4096,
+      "times_ms": [
+        15.658,
+        15.659,
+        15.357,
+        15.27,
+        15.284
+      ],
+      "median_ms": 15.357,
+      "peak_alloc_bytes": 1651004416,
+      "peak_reserved_bytes": 2206203904,
+      "params": 13321203,
+      "ms_params": 1060096
+    },
+    {
+      "package": "reference",
+      "registers": false,
+      "large": false,
+      "mode": "elution",
+      "rows": 1024,
+      "times_ms": [
+        171.334,
+        171.916,
+        170.187,
+        191.438,
+        188.533
+      ],
+      "median_ms": 171.916,
+      "peak_alloc_bytes": 4830612480,
+      "peak_reserved_bytes": 6494879744,
+      "params": 13321203,
+      "ms_params": 1060096
+    },
+    {
+      "package": "presto",
+      "registers": false,
+      "large": false,
+      "mode": "elution",
+      "rows": 1024,
+      "times_ms": [
+        150.535,
+        140.846,
+        154.532,
+        150.871,
+        147.928
+      ],
+      "median_ms": 150.535,
+      "peak_alloc_bytes": 4830620672,
+      "peak_reserved_bytes": 6488588288,
+      "params": 13321203,
+      "ms_params": 1060096
+    },
+    {
+      "package": "reference",
+      "registers": true,
+      "large": false,
+      "mode": "elution",
+      "rows": 1024,
+      "times_ms": [
+        183.117,
+        178.337,
+        186.616,
+        190.22,
+        179.574
+      ],
+      "median_ms": 183.117,
+      "peak_alloc_bytes": 4830612480,
+      "peak_reserved_bytes": 6482296832,
+      "params": 13321203,
+      "ms_params": 1060096
+    },
+    {
+      "package": "presto",
+      "registers": true,
+      "large": false,
+      "mode": "elution",
+      "rows": 1024,
+      "times_ms": [
+        139.165,
+        148.539,
+        138.801,
+        139.765,
+        154.584
+      ],
+      "median_ms": 139.765,
+      "peak_alloc_bytes": 4830620672,
+      "peak_reserved_bytes": 6486491136,
+      "params": 13321203,
+      "ms_params": 1060096
+    },
+    {
+      "package": "presto",
+      "registers": false,
+      "large": true,
+      "mode": "elution",
+      "rows": 1024,
+      "times_ms": [
+        153.776,
+        144.381,
+        143.95,
+        142.352,
+        156.074
+      ],
+      "median_ms": 144.381,
+      "peak_alloc_bytes": 6296226304,
+      "peak_reserved_bytes": 7944011776,
+      "params": 29338611,
+      "ms_params": 1060096
+    },
+    {
+      "package": "presto",
+      "registers": true,
+      "large": true,
+      "mode": "elution",
+      "rows": 1024,
+      "times_ms": [
+        148.506,
+        146.819,
+        146.436,
+        146.978,
+        146.24
+      ],
+      "median_ms": 146.819,
+      "peak_alloc_bytes": 6296226304,
+      "peak_reserved_bytes": 7941914624,
+      "params": 29338611,
+      "ms_params": 1060096
+    },
+    {
+      "package": "reference",
+      "registers": false,
+      "large": false,
+      "mode": "surface",
+      "rows": 1024,
+      "times_ms": [
+        62.285,
+        61.551,
+        60.964,
+        60.212,
+        59.634
+      ],
+      "median_ms": 60.964,
+      "peak_alloc_bytes": 1712364032,
+      "peak_reserved_bytes": 2264924160,
+      "params": 13321203,
+      "ms_params": 1060096
+    },
+    {
+      "package": "presto",
+      "registers": false,
+      "large": false,
+      "mode": "surface",
+      "rows": 1024,
+      "times_ms": [
+        56.529,
+        56.227,
+        56.102,
+        56.269,
+        56.177
+      ],
+      "median_ms": 56.227,
+      "peak_alloc_bytes": 1712364032,
+      "peak_reserved_bytes": 2264924160,
+      "params": 13321203,
+      "ms_params": 1060096
+    },
+    {
+      "package": "reference",
+      "registers": true,
+      "large": false,
+      "mode": "surface",
+      "rows": 1024,
+      "times_ms": [
+        60.062,
+        59.811,
+        59.463,
+        59.395,
+        59.384
+      ],
+      "median_ms": 59.463,
+      "peak_alloc_bytes": 1712364032,
+      "peak_reserved_bytes": 2264924160,
+      "params": 13321203,
+      "ms_params": 1060096
+    },
+    {
+      "package": "presto",
+      "registers": true,
+      "large": false,
+      "mode": "surface",
+      "rows": 1024,
+      "times_ms": [
+        58.313,
+        58.033,
+        57.859,
+        57.994,
+        57.842
+      ],
+      "median_ms": 57.994,
+      "peak_alloc_bytes": 1712364032,
+      "peak_reserved_bytes": 2264924160,
+      "params": 13321203,
+      "ms_params": 1060096
+    },
+    {
+      "package": "presto",
+      "registers": false,
+      "large": true,
+      "mode": "surface",
+      "rows": 1024,
+      "times_ms": [
+        68.894,
+        61.717,
+        60.378,
+        60.706,
+        60.788
+      ],
+      "median_ms": 60.788,
+      "peak_alloc_bytes": 1815022592,
+      "peak_reserved_bytes": 2292187136,
+      "params": 29338611,
+      "ms_params": 1060096
+    },
+    {
+      "package": "presto",
+      "registers": true,
+      "large": true,
+      "mode": "surface",
+      "rows": 1024,
+      "times_ms": [
+        59.563,
+        60.648,
+        70.441,
+        71.767,
+        69.072
+      ],
+      "median_ms": 69.072,
+      "peak_alloc_bytes": 1815022592,
+      "peak_reserved_bytes": 2292187136,
+      "params": 29338611,
+      "ms_params": 1060096
+    },
+    {
+      "package": "reference",
+      "registers": false,
+      "large": false,
+      "mode": "elution",
+      "rows": 5868,
+      "times_ms": [
+        742.732,
+        660.693,
+        704.559,
+        688.65,
+        703.459
+      ],
+      "median_ms": 703.459,
+      "peak_alloc_bytes": 26901637632,
+      "peak_reserved_bytes": 31444697088,
+      "params": 13321203,
+      "ms_params": 1060096
+    },
+    {
+      "package": "presto",
+      "registers": false,
+      "large": false,
+      "mode": "elution",
+      "rows": 5868,
+      "times_ms": [
+        462.634,
+        454.927,
+        457.888,
+        511.866,
+        588.041
+      ],
+      "median_ms": 462.634,
+      "peak_alloc_bytes": 26901684736,
+      "peak_reserved_bytes": 31444697088,
+      "params": 13321203,
+      "ms_params": 1060096
+    },
+    {
+      "package": "reference",
+      "registers": true,
+      "large": false,
+      "mode": "elution",
+      "rows": 5868,
+      "times_ms": [
+        918.478,
+        702.049,
+        689.351,
+        701.269,
+        734.225
+      ],
+      "median_ms": 702.049,
+      "peak_alloc_bytes": 26901637632,
+      "peak_reserved_bytes": 31446794240,
+      "params": 13321203,
+      "ms_params": 1060096
+    },
+    {
+      "package": "presto",
+      "registers": true,
+      "large": false,
+      "mode": "elution",
+      "rows": 5868,
+      "times_ms": [
+        480.955,
+        482.916,
+        512.587,
+        459.019,
+        540.184
+      ],
+      "median_ms": 482.916,
+      "peak_alloc_bytes": 26901684736,
+      "peak_reserved_bytes": 31444697088,
+      "params": 13321203,
+      "ms_params": 1060096
+    },
+    {
+      "package": "presto",
+      "registers": false,
+      "large": true,
+      "mode": "elution",
+      "rows": 5868,
+      "times_ms": [
+        488.886,
+        494.245,
+        486.713,
+        504.65,
+        644.697
+      ],
+      "median_ms": 494.245,
+      "peak_alloc_bytes": 34537473536,
+      "peak_reserved_bytes": 39116079104,
+      "params": 29338611,
+      "ms_params": 1060096
+    },
+    {
+      "package": "presto",
+      "registers": true,
+      "large": true,
+      "mode": "elution",
+      "rows": 5868,
+      "times_ms": [
+        502.742,
+        545.243,
+        488.11,
+        483.75,
+        582.096
+      ],
+      "median_ms": 502.742,
+      "peak_alloc_bytes": 34537473536,
+      "peak_reserved_bytes": 39116079104,
+      "params": 29338611,
+      "ms_params": 1060096
+    },
+    {
+      "package": "reference",
+      "registers": false,
+      "large": false,
+      "mode": "surface",
+      "rows": 5868,
+      "times_ms": [
+        332.181,
+        183.865,
+        182.624,
+        184.289,
+        181.743
+      ],
+      "median_ms": 183.865,
+      "peak_alloc_bytes": 7559069184,
+      "peak_reserved_bytes": 8415870976,
+      "params": 13321203,
+      "ms_params": 1060096
+    },
+    {
+      "package": "presto",
+      "registers": false,
+      "large": false,
+      "mode": "surface",
+      "rows": 5868,
+      "times_ms": [
+        168.586,
+        168.587,
+        168.711,
+        169.788,
+        300.925
+      ],
+      "median_ms": 168.711,
+      "peak_alloc_bytes": 7559069184,
+      "peak_reserved_bytes": 8415870976,
+      "params": 13321203,
+      "ms_params": 1060096
+    },
+    {
+      "package": "reference",
+      "registers": true,
+      "large": false,
+      "mode": "surface",
+      "rows": 5868,
+      "times_ms": [
+        312.048,
+        194.573,
+        196.382,
+        189.909,
+        189.984
+      ],
+      "median_ms": 194.573,
+      "peak_alloc_bytes": 7559069184,
+      "peak_reserved_bytes": 8415870976,
+      "params": 13321203,
+      "ms_params": 1060096
+    },
+    {
+      "package": "presto",
+      "registers": true,
+      "large": false,
+      "mode": "surface",
+      "rows": 5868,
+      "times_ms": [
+        177.326,
+        176.851,
+        177.587,
+        176.862,
+        292.854
+      ],
+      "median_ms": 177.326,
+      "peak_alloc_bytes": 7559069184,
+      "peak_reserved_bytes": 8415870976,
+      "params": 13321203,
+      "ms_params": 1060096
+    },
+    {
+      "package": "presto",
+      "registers": false,
+      "large": true,
+      "mode": "surface",
+      "rows": 5868,
+      "times_ms": [
+        175.897,
+        176.26,
+        176.549,
+        173.415,
+        308.911
+      ],
+      "median_ms": 176.26,
+      "peak_alloc_bytes": 7658172416,
+      "peak_reserved_bytes": 8355053568,
+      "params": 29338611,
+      "ms_params": 1060096
+    },
+    {
+      "package": "presto",
+      "registers": true,
+      "large": true,
+      "mode": "surface",
+      "rows": 5868,
+      "times_ms": [
+        179.809,
+        180.574,
+        179.944,
+        180.819,
+        311.294
+      ],
+      "median_ms": 180.574,
+      "peak_alloc_bytes": 7658172416,
+      "peak_reserved_bytes": 8355053568,
+      "params": 29338611,
+      "ms_params": 1060096
+    },
+    {
+      "package": "reference",
+      "registers": false,
+      "large": false,
+      "mode": "elution",
+      "rows": 11736,
+      "times_ms": [
+        1435.891,
+        1608.157,
+        1448.383,
+        1420.782,
+        1599.884
+      ],
+      "median_ms": 1448.383,
+      "peak_alloc_bytes": 29776214528,
+      "peak_reserved_bytes": 35364274176,
+      "params": 13321203,
+      "ms_params": 1060096
+    },
+    {
+      "package": "presto",
+      "registers": false,
+      "large": false,
+      "mode": "elution",
+      "rows": 11736,
+      "times_ms": [
+        1112.622,
+        1001.625,
+        949.055,
+        1120.855,
+        960.414
+      ],
+      "median_ms": 1001.625,
+      "peak_alloc_bytes": 29776308736,
+      "peak_reserved_bytes": 35364274176,
+      "params": 13321203,
+      "ms_params": 1060096
+    },
+    {
+      "package": "reference",
+      "registers": true,
+      "large": false,
+      "mode": "elution",
+      "rows": 11736,
+      "times_ms": [
+        1455.14,
+        1684.265,
+        1402.435,
+        1389.343,
+        1542.58
+      ],
+      "median_ms": 1455.14,
+      "peak_alloc_bytes": 29776214528,
+      "peak_reserved_bytes": 35364274176,
+      "params": 13321203,
+      "ms_params": 1060096
+    },
+    {
+      "package": "presto",
+      "registers": true,
+      "large": false,
+      "mode": "elution",
+      "rows": 11736,
+      "times_ms": [
+        1113.795,
+        964.35,
+        963.272,
+        1107.178,
+        1001.339
+      ],
+      "median_ms": 1001.339,
+      "peak_alloc_bytes": 29776308736,
+      "peak_reserved_bytes": 35364274176,
+      "params": 13321203,
+      "ms_params": 1060096
+    },
+    {
+      "package": "presto",
+      "registers": false,
+      "large": true,
+      "mode": "elution",
+      "rows": 11736,
+      "times_ms": [
+        1152.564,
+        1007.673,
+        1013.757,
+        1138.275,
+        1010.019
+      ],
+      "median_ms": 1013.757,
+      "peak_alloc_bytes": 44884084736,
+      "peak_reserved_bytes": 50474254336,
+      "params": 29338611,
+      "ms_params": 1060096
+    },
+    {
+      "package": "presto",
+      "registers": true,
+      "large": true,
+      "mode": "elution",
+      "rows": 11736,
+      "times_ms": [
+        1227.37,
+        1026.672,
+        1041.062,
+        1333.947,
+        1074.478
+      ],
+      "median_ms": 1074.478,
+      "peak_alloc_bytes": 44884084736,
+      "peak_reserved_bytes": 50474254336,
+      "params": 29338611,
+      "ms_params": 1060096
+    },
+    {
+      "package": "reference",
+      "registers": false,
+      "large": false,
+      "mode": "surface",
+      "rows": 11736,
+      "times_ms": [
+        351.478,
+        350.302,
+        350.449,
+        482.205,
+        351.032
+      ],
+      "median_ms": 351.032,
+      "peak_alloc_bytes": 11796549632,
+      "peak_reserved_bytes": 13981712384,
+      "params": 13321203,
+      "ms_params": 1060096
+    },
+    {
+      "package": "presto",
+      "registers": false,
+      "large": false,
+      "mode": "surface",
+      "rows": 11736,
+      "times_ms": [
+        327.233,
+        518.124,
+        327.768,
+        556.37,
+        347.982
+      ],
+      "median_ms": 347.982,
+      "peak_alloc_bytes": 11796549632,
+      "peak_reserved_bytes": 13981712384,
+      "params": 13321203,
+      "ms_params": 1060096
+    },
+    {
+      "package": "reference",
+      "registers": true,
+      "large": false,
+      "mode": "surface",
+      "rows": 11736,
+      "times_ms": [
+        349.245,
+        350.933,
+        350.963,
+        484.664,
+        348.145
+      ],
+      "median_ms": 350.933,
+      "peak_alloc_bytes": 11796549632,
+      "peak_reserved_bytes": 13981712384,
+      "params": 13321203,
+      "ms_params": 1060096
+    },
+    {
+      "package": "presto",
+      "registers": true,
+      "large": false,
+      "mode": "surface",
+      "rows": 11736,
+      "times_ms": [
+        330.774,
+        467.469,
+        328.266,
+        475.15,
+        345.38
+      ],
+      "median_ms": 345.38,
+      "peak_alloc_bytes": 11796549632,
+      "peak_reserved_bytes": 13981712384,
+      "params": 13321203,
+      "ms_params": 1060096
+    },
+    {
+      "package": "presto",
+      "registers": false,
+      "large": true,
+      "mode": "surface",
+      "rows": 11736,
+      "times_ms": [
+        329.534,
+        463.307,
+        402.112,
+        503.66,
+        326.189
+      ],
+      "median_ms": 402.112,
+      "peak_alloc_bytes": 11894925824,
+      "peak_reserved_bytes": 13952352256,
+      "params": 29338611,
+      "ms_params": 1060096
+    },
+    {
+      "package": "presto",
+      "registers": true,
+      "large": true,
+      "mode": "surface",
+      "rows": 11736,
+      "times_ms": [
+        355.834,
+        500.509,
+        338.876,
+        495.972,
+        335.285
+      ],
+      "median_ms": 355.834,
+      "peak_alloc_bytes": 11894925824,
+      "peak_reserved_bytes": 13952352256,
+      "params": 29338611,
+      "ms_params": 1060096
+    }
+  ],
+  "gpu": "NVIDIA H100 80GB HBM3",
+  "memory_bytes": 85031190528,
+  "cuda": "12.8",
+  "elapsed_s": 136.085,
+  "app_id": "ap-04NlBAI6QhvYm0b3HQXJrA",
+  "config": {
+    "agent": "Codex / GPT-6",
+    "date": "2026-12-27",
+    "launch": [
+      "./experiments/2026-12-27_2234_codex_j5-sequence-throughput/reproduce/launch.sh --smoke",
+      "./experiments/2026-12-27_2234_codex_j5-sequence-throughput/reproduce/launch.sh --cpu",
+      "./experiments/2026-12-27_2234_codex_j5-sequence-throughput/reproduce/launch.sh --paired",
+      "./experiments/2026-12-27_2234_codex_j5-sequence-throughput/reproduce/launch.sh --paired128",
+      "./experiments/2026-12-27_2234_codex_j5-sequence-throughput/reproduce/launch.sh --modal"
+    ],
+    "models": {
+      "reference": "a98b730f56489e51024198e97469ea6e2e9f299b",
+      "presto": "14d02bf3080a03e550dd2caef5b169f8e51cd0cb"
+    },
+    "model_tree_dirty": false,
+    "source": "git archive of committed Python only, no working tree files",
+    "dataset": "deterministic random tokens, equal alternate 9 and 15, every fourth pair biallelic, 1 positive in 7",
+    "seed": 42,
+    "validation": false,
+    "test_accessed": false,
+    "pretraining": false,
+    "training": false,
+    "checkpoint_writes": false,
+    "optimizer": false,
+    "loss": "Mean BCE with logits on primary_mu for backward timing. MS-only uses mean squared encoding.",
+    "gpu": "H100!",
+    "max_containers": 1,
+    "timeout_seconds": 480,
+    "stop_new_cells_after_seconds": 340,
+    "warmup": 2,
+    "repeats": 5,
+    "elution_rows": [
+      1024,
+      5868,
+      11736
+    ],
+    "ms_rows": 4096,
+    "cpu_overrides": {
+      "gpu": null,
+      "elution_rows": [
+        128
+      ],
+      "ms_rows": 512,
+      "threads": 1,
+      "precision": "float32"
+    },
+    "paired_overrides": {
+      "gpu": null,
+      "elution_rows": [
+        32
+      ],
+      "threads": 1,
+      "precision": "float32",
+      "paired": true,
+      "repeats": 8
+    },
+    "paired128_overrides": {
+      "gpu": null,
+      "elution_rows": [
+        128
+      ],
+      "threads": 1,
+      "precision": "float32",
+      "paired": true,
+      "repeats": 6
+    },
+    "modal_env": {
+      "MODAL_IMAGE_BUILDER_VERSION": "2025.06"
+    }
+  }
+}

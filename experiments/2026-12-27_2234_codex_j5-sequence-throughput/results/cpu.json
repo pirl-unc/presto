@@ -1,0 +1,329 @@
+{
+  "torch": "2.16.0",
+  "parity": [
+    {
+      "registers": false,
+      "scores_max_abs": 3.5762786865234375e-07,
+      "gradients_max_abs": 9.5367431640625e-07,
+      "gradient_tensors": 340
+    },
+    {
+      "registers": true,
+      "scores_max_abs": 4.76837158203125e-07,
+      "gradients_max_abs": 9.5367431640625e-07,
+      "gradient_tensors": 340
+    }
+  ],
+  "cells": [
+    {
+      "package": "reference",
+      "registers": false,
+      "large": false,
+      "mode": "ms_encoder",
+      "rows": 512,
+      "times_ms": [
+        436.167,
+        500.018,
+        477.326,
+        460.545,
+        488.891
+      ],
+      "median_ms": 477.326,
+      "peak_alloc_bytes": null,
+      "peak_reserved_bytes": null,
+      "params": 13321203,
+      "ms_params": 1060096
+    },
+    {
+      "package": "presto",
+      "registers": false,
+      "large": false,
+      "mode": "ms_encoder",
+      "rows": 512,
+      "times_ms": [
+        466.314,
+        462.705,
+        445.219,
+        513.225,
+        479.797
+      ],
+      "median_ms": 466.314,
+      "peak_alloc_bytes": null,
+      "peak_reserved_bytes": null,
+      "params": 13321203,
+      "ms_params": 1060096
+    },
+    {
+      "package": "reference",
+      "registers": false,
+      "large": false,
+      "mode": "elution",
+      "rows": 128,
+      "times_ms": [
+        1854.479,
+        1544.992,
+        1637.09,
+        1635.932,
+        1704.394
+      ],
+      "median_ms": 1637.09,
+      "peak_alloc_bytes": null,
+      "peak_reserved_bytes": null,
+      "params": 13321203,
+      "ms_params": 1060096
+    },
+    {
+      "package": "presto",
+      "registers": false,
+      "large": false,
+      "mode": "elution",
+      "rows": 128,
+      "times_ms": [
+        2182.217,
+        2918.553,
+        2179.383,
+        1810.542,
+        1640.618
+      ],
+      "median_ms": 2179.383,
+      "peak_alloc_bytes": null,
+      "peak_reserved_bytes": null,
+      "params": 13321203,
+      "ms_params": 1060096
+    },
+    {
+      "package": "reference",
+      "registers": true,
+      "large": false,
+      "mode": "elution",
+      "rows": 128,
+      "times_ms": [
+        1721.553,
+        2189.974,
+        2073.13,
+        1724.658,
+        1601.054
+      ],
+      "median_ms": 1724.658,
+      "peak_alloc_bytes": null,
+      "peak_reserved_bytes": null,
+      "params": 13321203,
+      "ms_params": 1060096
+    },
+    {
+      "package": "presto",
+      "registers": true,
+      "large": false,
+      "mode": "elution",
+      "rows": 128,
+      "times_ms": [
+        1587.184,
+        2595.235,
+        2660.186,
+        2304.535,
+        2637.376
+      ],
+      "median_ms": 2595.235,
+      "peak_alloc_bytes": null,
+      "peak_reserved_bytes": null,
+      "params": 13321203,
+      "ms_params": 1060096
+    },
+    {
+      "package": "presto",
+      "registers": false,
+      "large": true,
+      "mode": "elution",
+      "rows": 128,
+      "times_ms": [
+        3021.64,
+        3578.117,
+        3388.72,
+        3605.612,
+        3012.647
+      ],
+      "median_ms": 3388.72,
+      "peak_alloc_bytes": null,
+      "peak_reserved_bytes": null,
+      "params": 29338611,
+      "ms_params": 1060096
+    },
+    {
+      "package": "presto",
+      "registers": true,
+      "large": true,
+      "mode": "elution",
+      "rows": 128,
+      "times_ms": [
+        2951.485,
+        3715.095,
+        3975.814,
+        3306.211,
+        3310.694
+      ],
+      "median_ms": 3310.694,
+      "peak_alloc_bytes": null,
+      "peak_reserved_bytes": null,
+      "params": 29338611,
+      "ms_params": 1060096
+    },
+    {
+      "package": "reference",
+      "registers": false,
+      "large": false,
+      "mode": "surface",
+      "rows": 128,
+      "times_ms": [
+        338.553,
+        357.737,
+        389.152,
+        431.532,
+        488.174
+      ],
+      "median_ms": 389.152,
+      "peak_alloc_bytes": null,
+      "peak_reserved_bytes": null,
+      "params": 13321203,
+      "ms_params": 1060096
+    },
+    {
+      "package": "presto",
+      "registers": false,
+      "large": false,
+      "mode": "surface",
+      "rows": 128,
+      "times_ms": [
+        362.617,
+        357.696,
+        355.774,
+        396.398,
+        398.241
+      ],
+      "median_ms": 362.617,
+      "peak_alloc_bytes": null,
+      "peak_reserved_bytes": null,
+      "params": 13321203,
+      "ms_params": 1060096
+    },
+    {
+      "package": "reference",
+      "registers": true,
+      "large": false,
+      "mode": "surface",
+      "rows": 128,
+      "times_ms": [
+        510.762,
+        501.24,
+        511.621,
+        520.537,
+        579.234
+      ],
+      "median_ms": 511.621,
+      "peak_alloc_bytes": null,
+      "peak_reserved_bytes": null,
+      "params": 13321203,
+      "ms_params": 1060096
+    },
+    {
+      "package": "presto",
+      "registers": true,
+      "large": false,
+      "mode": "surface",
+      "rows": 128,
+      "times_ms": [
+        455.989,
+        392.686,
+        485.749,
+        436.879,
+        401.709
+      ],
+      "median_ms": 436.879,
+      "peak_alloc_bytes": null,
+      "peak_reserved_bytes": null,
+      "params": 13321203,
+      "ms_params": 1060096
+    },
+    {
+      "package": "presto",
+      "registers": false,
+      "large": true,
+      "mode": "surface",
+      "rows": 128,
+      "times_ms": [
+        843.528,
+        656.674,
+        812.414,
+        771.61,
+        987.53
+      ],
+      "median_ms": 812.414,
+      "peak_alloc_bytes": null,
+      "peak_reserved_bytes": null,
+      "params": 29338611,
+      "ms_params": 1060096
+    },
+    {
+      "package": "presto",
+      "registers": true,
+      "large": true,
+      "mode": "surface",
+      "rows": 128,
+      "times_ms": [
+        666.964,
+        699.244,
+        764.181,
+        813.705,
+        658.083
+      ],
+      "median_ms": 699.244,
+      "peak_alloc_bytes": null,
+      "peak_reserved_bytes": null,
+      "params": 29338611,
+      "ms_params": 1060096
+    }
+  ],
+  "cpu": "arm64",
+  "threads": 1,
+  "elapsed_s": 137.098,
+  "config": {
+    "agent": "Codex / GPT-6",
+    "date": "2026-12-27",
+    "launch": "./experiments/2026-12-27_2234_codex_j5-sequence-throughput/reproduce/launch.sh",
+    "models": {
+      "reference": "a98b730f56489e51024198e97469ea6e2e9f299b",
+      "presto": "14d02bf3080a03e550dd2caef5b169f8e51cd0cb"
+    },
+    "model_tree_dirty": false,
+    "source": "git archive of committed Python only, no working tree files",
+    "dataset": "deterministic random tokens, equal alternate 9 and 15, every fourth pair biallelic, 1 positive in 7",
+    "seed": 42,
+    "validation": false,
+    "test_accessed": false,
+    "pretraining": false,
+    "training": false,
+    "checkpoint_writes": false,
+    "optimizer": false,
+    "loss": "Mean BCE with logits on primary_mu for backward timing. MS-only uses mean squared encoding.",
+    "gpu": null,
+    "max_containers": 1,
+    "timeout_seconds": 480,
+    "stop_new_cells_after_seconds": 340,
+    "warmup": 2,
+    "repeats": 5,
+    "elution_rows": [
+      128
+    ],
+    "ms_rows": 512,
+    "cpu_overrides": {
+      "gpu": null,
+      "elution_rows": [
+        128
+      ],
+      "ms_rows": 512,
+      "threads": 1,
+      "precision": "float32"
+    },
+    "threads": 1,
+    "precision": "float32"
+  }
+}

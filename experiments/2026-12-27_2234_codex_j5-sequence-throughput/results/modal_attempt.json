@@ -1,0 +1,16 @@
+{
+  "date_utc": "2026-12-28",
+  "client": "modal 1.7.0",
+  "launcher_revision": "250a89927eb9b017fc7a3945336568311eac1bce",
+  "launch": "./experiments/2026-12-27_2234_codex_j5-sequence-throughput/reproduce/launch.sh --modal",
+  "requested_gpu": "H100!",
+  "app_name": "presto-j5-synthetic-throughput",
+  "phase": "app.run",
+  "exit_code": 1,
+  "error": "modal.exception.ResourceExhaustedError: Workspace [redacted] has exceeded its spend limit",
+  "profile_remote_called": false,
+  "observed_gpu": null,
+  "gpu_seconds": 0,
+  "checkpoint_writes": false,
+  "test_accessed": false
+}

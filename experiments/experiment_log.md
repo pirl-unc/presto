@@ -1,3 +1,33 @@
+## 2026-12-27 — J5 synthetic throughput and one-hour coverage budget
+
+Codex / GPT-6. [Protocol, measured timings and conclusions](2026-12-27_2234_codex_j5-sequence-throughput/README.md) and [pinned invocation](2026-12-27_2234_codex_j5-sequence-throughput/reproduce/launch.json).
+
+- **Source and data.** Clean committed model trees at `a98b730f` and `14d02bf3`, with the new benchmark scripts outside the snapshots. Seed 42, random 9- and 15-residue sequences, two candidates every fourth pair, equal representation of both groove types and one positive per seven elution observations. Historical I0 aggregate counts and timing inform [epoch budgets](2026-12-27_2234_codex_j5-sequence-throughput/results/budget.json) only.
+- **Training and assays.** No pretraining, optimizer, checkpoints, extra objectives or model selection. Unit-weight mean binary cross-entropy on the selected elution score for timing backward, mean squared embedding on the isolated MS encoder and no loss for surface scoring. Exact synthetic labels only. No experimental assay inputs, censoring, predictive validation, TEST or prediction dumps apply to this runtime study. TEST and blind datasets remained sealed.
+- **Hardware.** The [successful launch](https://modal.com/apps/iskandr/main/ap-04NlBAI6QhvYm0b3HQXJrA) requested one Modal H100! and observed NVIDIA H100 80GB HBM3, 79.19 GiB visible, torch 2.9.1+cu128. It finished all 38 [timing conditions](2026-12-27_2234_codex_j5-sequence-throughput/results/summary.json) in 136.085 worker seconds. Two warmups, five measured samples, eager BF16, no data volumes. The original spend-limit rejection and two setup failures preceded the successful run. The launcher at `e7fc0185` was adjusted to use image builder 2025.06 and source packaging.
+- **Local control.** Local arm64 CPU, one thread, PyTorch 2.16.0 FP32. [Sequential samples](2026-12-27_2234_codex_j5-sequence-throughput/results/cpu.json) and paired repeats at [32](2026-12-27_2234_codex_j5-sequence-throughput/results/paired.json) and [128](2026-12-27_2234_codex_j5-sequence-throughput/results/paired128.json) rows.
+
+| H100 median time and workload | Reference | Revised | Revised J5 |
+| --- | ---: | ---: | ---: |
+| 4,096 MS rows, ms | 159.1 | 15.4 | same MS capacity |
+| 5,868 elution rows, pooled, ms | 703.5 | 462.6 | 494.2 |
+| 5,868 elution rows, per register, ms | 702.0 | 482.9 | 502.7 |
+| 11,736 elution rows, per register, ms | 1,455.1 | 1,001.3 | 1,074.5 |
+| 11,736 surface rows, per register, ms | 350.9 | 345.4 | 355.8 |
+| 11,736 elution rows, per register, peak allocated GiB | 27.73 | 27.73 | 41.80 |
+
+**GPU decision.** Prefer the revised base for the next end-to-end comparison. At both larger register-aware sizes it gave a 1.45× speedup. Maximum FP32 score and gradient differences were below 1e-5. Peak reserved across the study was 47.01 GiB. The experiment excludes the separate CPU collator, lab digestion, data access, hard-negative selection, optimizer and auxiliary training phases. No measured full-epoch time yet.
+
+| CPU condition | Reference | Revised | Revised J5 |
+| --- | ---: | ---: | ---: |
+| 512 MS rows, median ms | 477 | 466 | same MS capacity |
+| 128 elution rows, pooled, median ms | 1,637 | 2,179 | 3,389 |
+| 128 elution rows, per register, median ms | 1,725 | 2,595 | 3,311 |
+| 128 surface rows, pooled, median ms | 389 | 363 | 812 |
+| 128 surface rows, per register, median ms | 512 | 437 | 699 |
+
+**CPU decision.** Retain the reference for local speed comparisons. In six alternating pairs per setting at 128 rows, revised/reference median wall-time ratios were 1.023 pooled and 1.300 per register, with process-time ratios 1.021 and 1.017. Score and gradient errors were below 1e-6. No full-pass speed gain established. J5 scales the model from 13.32M to 29.34M at fixed MS capacity. Keep it opt-in. A one-hour run needs separate coverage counters for each pool.
+
 ## 2026-10-16 — Molecular MHC species and independent source-role audit
 
 - **Agent/model:** Codex / GPT-6; [experiment and reproduction](2026-10-16_1440_codex_molecular-species-lineage/README.md).

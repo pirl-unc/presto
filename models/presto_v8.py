@@ -43,7 +43,7 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint as _grad_checkpoint
 
-from ..data.assay_measurement import AXES as ASSAY_AXES
+from ..data.assay_measurement import AXES as ASSAY_AXES, AssayMethod
 from ..data.biology_sequences import (
     parse_intervention_name_and_sign,
     resolve_cytokine_sequences,
@@ -94,6 +94,8 @@ from .presto_v6 import (
     _segment_logsumexp_and_softmax,
     resolve_row_immune_species,
 )
+from .physical_readouts import STABILITY_ENDPOINTS, BindingCalls, StabilityReadouts, binding_scale
+from .register_presentation import PresentationRegisters
 
 VALID_INTERACTION_MODES: tuple[str, ...] = (
     "concat_ffn",
@@ -2430,6 +2432,7 @@ class _SlidingRegisterBindingHead(nn.Module):
         )
         return {
             "z_bind": z_bind,
+            "register_states": z_cand,
             "pos_w": pos_w,
             "boltzmann_fe": boltzmann_fe,
             "reg_info": {
@@ -3216,7 +3219,35 @@ class PrestoV8Config:
         "other",
     )
 
+    register_presentation: bool = False
+    calibrated_ms_units: tuple[str, ...] = ()
+    learn_mixed_alkylation: bool = False
+    coarse_binding: bool = False
+    ordinal_binding: bool = False
+    shared_stability: bool = False
+    kinetic_presentation: bool = False
+    bio_encoder_size: str = "default"
+
     def __post_init__(self) -> None:
+        if self.bio_encoder_size not in ("default", "large"):
+            raise ValueError("bio_encoder_size must be 'default' or 'large'")
+        if self.bio_encoder_size != "default" and not self.dedicated_ms_encoder:
+            raise ValueError("Scaling only the biological encoder requires dedicated_ms_encoder")
+        if self.ordinal_binding and not self.coarse_binding:
+            raise ValueError("ordinal_binding requires coarse_binding")
+        if self.kinetic_presentation and not self.shared_stability:
+            raise ValueError("kinetic_presentation requires shared_stability")
+        if self.kinetic_presentation and self.half_life_kinetic_residual_bound <= 0:
+            raise ValueError("kinetic_presentation requires a positive kinetic residual bound")
+        if set(self.calibrated_ms_units) - {"log10_copies_per_cell", "log10_fmol"}:
+            raise ValueError("Unsupported calibrated MS amount unit")
+        if self.register_presentation and self.q0_arch not in (
+            "sliding_xattn",
+            "sliding_softpocket",
+            "sliding_softpocket_fixed",
+            "sliding_bidirectional",
+        ):
+            raise ValueError("register_presentation requires a sliding binding encoder")
         if self.interaction_mode not in VALID_INTERACTION_MODES:
             raise ValueError(
                 f"Unknown interaction_mode={self.interaction_mode!r}; "
@@ -3704,14 +3735,22 @@ class InteractionNode(nn.Module):
             )
             self.out_norm = nn.LayerNorm(d)
 
-    def forward(self, *inputs: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, *inputs: torch.Tensor, candidate_ids: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """In register mode only the first input has one row per placement."""
         if len(inputs) != len(self.in_dims):
             raise ValueError(f"Expected {len(self.in_dims)} inputs, got {len(inputs)}")
         normed = [ln(x) for ln, x in zip(self.in_norms, inputs, strict=True)]
         if self.mode == "concat_ffn":
+            if candidate_ids is not None:
+                normed[1:] = [x.index_select(0, candidate_ids) for x in normed[1:]]
             return self.out_norm(self.concat_mlp(torch.cat(normed, dim=-1)))
 
         projs = [proj(x) for proj, x in zip(self.projs, normed, strict=True)]
+        if candidate_ids is not None:
+            # Condition on processing and MHC once per candidate, then gather.
+            projs[1:] = [x.index_select(0, candidate_ids) for x in projs[1:]]
         if self.mode == "add_proj":
             h = torch.stack(projs, dim=0).sum(dim=0)
         elif self.mode == "hadamard_proj":
@@ -3761,10 +3800,17 @@ class ZeroAtWTContextModulator(nn.Module):
         for mod in (self.scale, self.shift, self.ctx_u):
             nn.init.normal_(mod.weight, std=0.02)
 
-    def forward(self, z_base: torch.Tensor, z_ctx: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, z_base: torch.Tensor, z_ctx: torch.Tensor, candidate_ids: torch.Tensor | None = None
+    ) -> torch.Tensor:
         gamma = 0.5 * torch.tanh(self.scale(z_ctx))
         beta = self.shift(z_ctx)
-        bilin = self.bilin_out(self.ctx_u(z_ctx) * torch.tanh(self.base_v(z_base)))
+        context = self.ctx_u(z_ctx)
+        if candidate_ids is not None:
+            gamma = gamma.index_select(0, candidate_ids)
+            beta = beta.index_select(0, candidate_ids)
+            context = context.index_select(0, candidate_ids)
+        bilin = self.bilin_out(context * torch.tanh(self.base_v(z_base)))
         return z_base * (1.0 + gamma) + beta + bilin
 
 
@@ -4849,6 +4895,32 @@ class ProteinPoolCNN(nn.Module):
         return self.out_proj(torch.cat([mean_p, max_p], dim=-1))
 
 
+class CalibratedMSAmount(nn.Module):
+    """An assay-specific log10 amount after instrument response calibration.
+
+    Each unit has its own positive scale, intercept and measurement noise.
+    Protocol offsets vanish with unknown protocol. A calibrated amount does
+    not inherit the detection or uncalibrated peak-intensity bias.
+    """
+
+    def __init__(self, width: int) -> None:
+        super().__init__()
+        self.log_scale = nn.Parameter(torch.zeros(()))
+        self.intercept = nn.Parameter(torch.zeros(()))
+        self.protocol_offset = nn.Parameter(torch.zeros(width))
+        self.log_noise_variance = nn.Parameter(torch.zeros(()))
+
+    def forward(
+        self, presentation: torch.Tensor, log_variance: torch.Tensor, protocol: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        offset = (protocol * self.protocol_offset).sum(dim=-1)
+        amount = self.log_scale.exp() * presentation + self.intercept + offset
+        amount_log_variance = torch.logaddexp(
+            log_variance + 2 * self.log_scale, self.log_noise_variance
+        )
+        return amount.to(presentation.dtype), amount_log_variance.to(log_variance.dtype)
+
+
 class PrestoV8(nn.Module):
     """Unified, zero-sidecar, sequence-grounded causal latent DAG (Presto V8)."""
 
@@ -4858,33 +4930,27 @@ class PrestoV8(nn.Module):
         d = int(self.config.d_model)
         imode = str(self.config.interaction_mode)
 
-        if self.config.use_streamlined_groove_surface or self.config.use_lean_aligned_encoder:
-            # Compact 2-layer Transformer strictly for short peptides & TCR chains, plus O(L)
-            # ProteinPoolCNN for long auxiliary proteins (APM genes, cytokines, receptors, stalks).
-            self.encoder = SequenceEncoder(
-                d_model=d,
-                n_layers=min(2, self.config.n_layers),
-                n_heads=self.config.n_heads,
-                d_ff=max(2 * d, self.config.d_ff // 2),
-                dropout=self.config.dropout,
-                max_len=self.config.max_length,
-                vocab_size=21,
-            )
-            self.aux_protein_encoder: ProteinPoolCNN | None = ProteinPoolCNN(
-                d_model=d, dropout=self.config.dropout, vocab_size=21
-            )
-        else:
-            # Shared SequenceEncoder across macromolecules (peptides, MHC, TCR, NK, APM genes)
-            self.encoder = SequenceEncoder(
-                d_model=d,
-                n_layers=self.config.n_layers,
-                n_heads=self.config.n_heads,
-                d_ff=self.config.d_ff,
-                dropout=self.config.dropout,
-                max_len=self.config.max_length,
-                vocab_size=21,
-            )
-            self.aux_protein_encoder = None
+        compact = self.config.use_streamlined_groove_surface or self.config.use_lean_aligned_encoder
+        layers = min(2, self.config.n_layers) if compact else self.config.n_layers
+        feedforward = max(2 * d, self.config.d_ff // 2) if compact else self.config.d_ff
+        # J5 scales only the biological Transformer. Raw AA lookups and downstream
+        # tensors retain d_model, including the independent MS and groove encoders.
+        large = self.config.bio_encoder_size == "large"
+        self.encoder = SequenceEncoder(
+            d_model=d,
+            transformer_width=512 if large else None,
+            n_layers=6 if large else layers,
+            n_heads=8 if large else self.config.n_heads,
+            d_ff=2048 if large else feedforward,
+            dropout=self.config.dropout,
+            max_len=self.config.max_length,
+            vocab_size=21,
+        )
+        self.aux_protein_encoder: ProteinPoolCNN | None = (
+            ProteinPoolCNN(d_model=d, dropout=self.config.dropout, vocab_size=21)
+            if compact
+            else None
+        )
 
         self.groove_surface_encoder: GrooveSurfaceTransformer | None = None
 
@@ -5403,6 +5469,9 @@ class PrestoV8(nn.Module):
             nn.Linear(d, d),
         )
         # Positive biological-abundance -> MS intensity slopes (softplus(0.5413) == 1.0 at step 0)
+        self.ms_amount_heads = nn.ModuleDict(
+            {unit: CalibratedMSAmount(d) for unit in self.config.calibrated_ms_units}
+        )
         self.ms_int_pres_slope_raw = nn.ParameterDict(
             {k: nn.Parameter(torch.tensor(0.5413)) for k in ("dda", "dia", "targeted", "unknown")}
         )
@@ -5494,6 +5563,19 @@ class PrestoV8(nn.Module):
 
         # Universal Output-Type Embedder + Heteroscedastic Readout (z + e_out + bounded e_mod)
         self.output_types = OutputTypeEmbedder(d)
+        self.binding_calls = (
+            BindingCalls(d, ordinal=self.config.ordinal_binding)
+            if self.config.coarse_binding
+            else None
+        )
+        self.stability_readouts = StabilityReadouts(d) if self.config.shared_stability else None
+        self.kinetic_presentation_scale = (
+            nn.Parameter(torch.zeros(())) if self.config.kinetic_presentation else None
+        )
+        if self.config.learn_mixed_alkylation:
+            self.output_types.ms_axis_emb["alkylation_state__mixed"] = nn.Parameter(
+                torch.zeros(self.output_types.ms_axis_rank)
+            )
         self.readout = HeteroscedasticAssayReadout(
             d, dropout=self.config.dropout, mode=self.config.readout_mode
         )
@@ -5593,6 +5675,19 @@ class PrestoV8(nn.Module):
     def _seq_length_bucket(length: int) -> int:
         return FixedBucketPadder.bucket_width(length, buckets=FixedBucketPadder.AUX_SEQ_BUCKETS)
 
+    def _sequence_buckets(self, sequences: Sequence[str], device: torch.device):
+        # Keep first-seen order within each bucket, including for dropout.
+        by_width: dict[int, list[str]] = {}
+        for sequence in dict.fromkeys(sequences):
+            if sequence:
+                by_width.setdefault(self._seq_length_bucket(len(sequence)), []).append(sequence)
+        for width, bucket in by_width.items():
+            # Fixed-width byte strings use NUL padding, mapped to the padding token.
+            ascii_ids = (
+                np.asarray(bucket, dtype=f"S{width}").view(np.uint8).reshape(len(bucket), width)
+            )
+            yield bucket, torch.from_numpy(_AA_ASCII_LUT[ascii_ids]).to(device, non_blocking=True)
+
     def _encode_all(
         self,
         seqs: Sequence[str],
@@ -5604,75 +5699,24 @@ class PrestoV8(nn.Module):
         states_map: dict[str, torch.Tensor] = {}
         state_bkts: list[torch.Tensor] = []
         state_loc: dict[str, tuple[int, int]] = {}
-
-        if self.aux_protein_encoder is None:
-            all_in = (*seqs, *(aux_seqs or ())) if aux_seqs else seqs
-            uniq = list(dict.fromkeys(s for s in all_in if s))
-            if not uniq:
-                self._last_enc_state_id = id(states_map)
-                self._last_enc_state_bkts = state_bkts
-                self._last_enc_state_loc = state_loc
-                return pooled_map, states_map
-            by_bkt: dict[int, list[str]] = {}
-            for s in uniq:
-                by_bkt.setdefault(self._seq_length_bucket(len(s)), []).append(s)
-            for bkt_w, bucket in by_bkt.items():
-                arr = np.zeros((len(bucket), bkt_w), dtype=np.int64)
-                for i, s in enumerate(bucket):
-                    raw = np.frombuffer(s.encode("ascii"), dtype=np.uint8)
-                    arr[i, : raw.size] = _AA_ASCII_LUT[raw]
-                tokens = torch.from_numpy(arr).to(device=dev, non_blocking=True)
-                pooled, states = self.encoder(tokens)
-                bkt_i = len(state_bkts)
-                state_bkts.append(states)
-                for i, s in enumerate(bucket):
-                    pooled_map[s] = pooled[i]
-                    ls = len(s)
-                    states_map[s] = states[i] if ls == bkt_w else states[i, :ls]
-                    state_loc[s] = (bkt_i, i)
-            self._last_enc_state_id = id(states_map)
-            self._last_enc_state_bkts = state_bkts
-            self._last_enc_state_loc = state_loc
-            return pooled_map, states_map
-
-        # Lean aligned encoder: compact 2-layer Transformer for peptides/TCRs, O(L) CNN for aux!
-        uniq_main = list(dict.fromkeys(s for s in seqs if s))
-        if uniq_main:
-            by_bkt_m: dict[int, list[str]] = {}
-            for s in uniq_main:
-                by_bkt_m.setdefault(self._seq_length_bucket(len(s)), []).append(s)
-            for bkt_w, bucket in by_bkt_m.items():
-                arr = np.zeros((len(bucket), bkt_w), dtype=np.int64)
-                for i, s in enumerate(bucket):
-                    raw = np.frombuffer(s.encode("ascii"), dtype=np.uint8)
-                    arr[i, : raw.size] = _AA_ASCII_LUT[raw]
-                tokens = torch.from_numpy(arr).to(device=dev, non_blocking=True)
-                pooled, states = self.encoder(tokens)
-                bkt_i = len(state_bkts)
-                state_bkts.append(states)
-                for i, s in enumerate(bucket):
-                    pooled_map[s] = pooled[i]
-                    ls = len(s)
-                    states_map[s] = states[i] if ls == bkt_w else states[i, :ls]
-                    state_loc[s] = (bkt_i, i)
+        if self.aux_protein_encoder is None and aux_seqs:
+            seqs = (*seqs, *aux_seqs)
+        for bucket, tokens in self._sequence_buckets(seqs, dev):
+            pooled, states = self.encoder(tokens)
+            bkt_i = len(state_bkts)
+            state_bkts.append(states)
+            pooled_map.update(zip(bucket, pooled.unbind(), strict=True))
+            for i, (seq, state) in enumerate(zip(bucket, states.unbind(), strict=True)):
+                states_map[seq] = state if state.size(0) == len(seq) else state[: len(seq)]
+                state_loc[seq] = (bkt_i, i)
         self._last_enc_state_id = id(states_map)
         self._last_enc_state_bkts = state_bkts
         self._last_enc_state_loc = state_loc
-
-        uniq_aux = list(dict.fromkeys(s for s in (aux_seqs or ()) if s and s not in pooled_map))
-        if uniq_aux:
-            by_bkt_a: dict[int, list[str]] = {}
-            for s in uniq_aux:
-                by_bkt_a.setdefault(self._seq_length_bucket(len(s)), []).append(s)
-            for bkt_w, bucket in by_bkt_a.items():
-                arr = np.zeros((len(bucket), bkt_w), dtype=np.int64)
-                for i, s in enumerate(bucket):
-                    raw = np.frombuffer(s.encode("ascii"), dtype=np.uint8)
-                    arr[i, : raw.size] = _AA_ASCII_LUT[raw]
-                tokens = torch.from_numpy(arr).to(device=dev, non_blocking=True)
-                pooled_a = self.aux_protein_encoder(tokens)
-                for i, s in enumerate(bucket):
-                    pooled_map[s] = pooled_a[i]
+        if self.aux_protein_encoder is not None and aux_seqs:
+            aux_only = [s for s in aux_seqs if s not in pooled_map]
+            for bucket, tokens in self._sequence_buckets(aux_only, dev):
+                pooled_aux = self.aux_protein_encoder(tokens)
+                pooled_map.update(zip(bucket, pooled_aux.unbind(), strict=True))
         return pooled_map, states_map
 
     def _encode_ms_peptides(
@@ -5682,23 +5726,20 @@ class PrestoV8(nn.Module):
     ) -> torch.Tensor:
         """Encode peptides into strictly MHC-free MS latent ``z_ms`` (dedicated or shared)."""
         if self.ms_backbone is not None:
-            uniq = list(dict.fromkeys(p for p in peptides if p))
             dev = next(self.parameters()).device
-            by_bkt: dict[int, list[str]] = {}
-            for s in uniq:
-                by_bkt.setdefault(self._seq_length_bucket(len(s)), []).append(s)
-            ms_map: dict[str, torch.Tensor] = {}
-            for bkt_w, bucket in by_bkt.items():
-                arr = np.zeros((len(bucket), bkt_w), dtype=np.int64)
-                for i, s in enumerate(bucket):
-                    raw = np.frombuffer(s.encode("ascii"), dtype=np.uint8)
-                    arr[i, : raw.size] = _AA_ASCII_LUT[raw]
-                tokens = torch.from_numpy(arr).to(device=dev, non_blocking=True)
+            blocks: list[torch.Tensor] = []
+            offsets: dict[str, int] = {}
+            for bucket, tokens in self._sequence_buckets(peptides, dev):
                 pooled, _ = self.ms_backbone(tokens)
-                for i, s in enumerate(bucket):
-                    ms_map[s] = pooled[i]
-            pep_t = torch.stack([ms_map[p] for p in peptides], dim=0)
-            return self.ms_seq_encoder(pep_t)
+                blocks.append(pooled)
+                offsets.update((seq, i) for i, seq in enumerate(bucket, start=len(offsets)))
+            if not blocks:
+                return next(self.parameters()).new_empty((0, self.config.d_model))
+            # One gather accumulates repeated peptides in backward. Per-row tensor
+            # selects used to produce a full bucket gradient for every selected row.
+            ordered = blocks[0] if len(blocks) == 1 else torch.cat(blocks)
+            rows = torch.tensor([offsets[p] for p in peptides], device=dev)
+            return self.ms_seq_encoder(ordered.index_select(0, rows))
         if enc_pooled is None:
             enc_pooled, _ = self._encode_all(peptides)
         pep_t = torch.stack([enc_pooled[p] for p in peptides], dim=0)
@@ -6410,6 +6451,8 @@ class PrestoV8(nn.Module):
                 "reg_info": sl_out["reg_info"],
                 "geom": sl_geom,
             }
+            if self.config.register_presentation:
+                out_sl["register_states"] = sl_out["register_states"]
             for opt_k in ("role_marginals", "contact_logits", "tcr_surface_w", "sinkhorn_plan"):
                 if opt_k in sl_out:
                     out_sl[opt_k] = sl_out[opt_k]
@@ -7003,6 +7046,7 @@ class PrestoV8(nn.Module):
         row_pres_mu = torch.zeros((n,), device=dev, dtype=dt)
         row_pres_phys_mu = torch.zeros((n,), device=dev, dtype=dt)
         row_pres_logvar = torch.zeros((n,), device=dev, dtype=dt)
+        register_details: dict[str, torch.Tensor] | None = None
         c_delta_wt_out: torch.Tensor | None = None
         row_obs_mu = ms_det_mu.to(dtype=dt).clone()
         row_obs_logvar = ms_det_logvar.to(dtype=dt).clone()
@@ -7043,7 +7087,17 @@ class PrestoV8(nn.Module):
                     device=dev,
                     dtype=dt,
                 )
-            if not surface_only:
+            if self.stability_readouts is not None:
+                if not surface_only or self.kinetic_presentation_scale is not None:
+                    q0_out.update(
+                        self._stability_states(
+                            z_bind_u,
+                            kd_u_mu,
+                            q0_out.get("pair_open_prob"),
+                            surface_only=surface_only,
+                        )
+                    )
+            elif not surface_only:
                 e_hl = self.output_types.embed_canonical("half_life", device=dev, dtype=dt)
                 b_hl = self.output_types.prior_bias("half_life", device=dev, dtype=dt)
                 hl_u_mu, hl_u_lv = self.readout(
@@ -7093,7 +7147,6 @@ class PrestoV8(nn.Module):
                 z_mhc_u = z_mhc_u + hs2 * self.mhc_s2_proj(s2_u)
 
             # Stage 3: Surface Presentation = Causal Joint Log-Prob Anchor + Loading Residual
-            c_zbind = z_bind_u.index_select(0, cand_pair_t)
             c_zproc = z_proc_ctx.index_select(0, cand_row_t)
             c_zmhc = z_mhc_u.index_select(0, cand_m4_t)
             c_zctx = z_ctx.index_select(0, cand_row_t)
@@ -7133,14 +7186,39 @@ class PrestoV8(nn.Module):
                 c_zproc = (1.0 - g_endo) * c_zproc + g_endo * c_zproc_e
             # Gate endogenous processing features cleanly to 0 on exogenous peptide/pMHC delivery!
             c_zproc_eff = c_endog.unsqueeze(-1) * c_zproc
-            z_pres_base = self.pres_interact(c_zbind, c_zproc_eff, c_zmhc)
-            z_pres_closed = self.pres_ctx_mod(z_pres_base, c_zctx)
-            if self.pres_ctx_mod_open is not None and c_open_gate is not None:
-                z_pres_open = self.pres_ctx_mod_open(z_pres_base, c_zctx)
-                op_w = c_open_gate.unsqueeze(-1)
-                z_pres_c = (1.0 - op_w) * z_pres_closed + op_w * z_pres_open
+            # Loading sees one vector per candidate by default, or one per
+            # register. The physical anchor below always runs once per candidate.
+            registers = None
+            loading_gate = c_open_gate
+            if self.config.register_presentation:
+                register_info: Any = q0_out["reg_info"]
+                registers = PresentationRegisters.expand(
+                    states=q0_out.pop("register_states"),
+                    pair_ids=register_info["cand_pair_ids"],
+                    log_weights=register_info["cand_log_probs"],
+                    counts=register_info["cand_counts"],
+                    candidate_pairs=cand_pair_t,
+                    n_registers=sum(
+                        len(row.mhc) * len(_unified_spans_for_len(len(row.peptide)))
+                        for row in rows
+                        if row.mhc
+                    ),
+                )
+                loading_binding = registers.states
+                if loading_gate is not None:
+                    loading_gate = registers.gather(loading_gate)
             else:
-                z_pres_c = z_pres_closed
+                loading_binding = z_bind_u.index_select(0, cand_pair_t)
+
+            owners = registers.candidate_ids if registers is not None else None
+            loading_base = self.pres_interact(
+                loading_binding, c_zproc_eff, c_zmhc, candidate_ids=owners
+            )
+            loading_state = self.pres_ctx_mod(loading_base, c_zctx, owners)
+            if self.pres_ctx_mod_open is not None and loading_gate is not None:
+                open_state = self.pres_ctx_mod_open(loading_base, c_zctx, owners)
+                openness = loading_gate.unsqueeze(-1)
+                loading_state = (1.0 - openness) * loading_state + openness * open_state
 
             # Biophysical joint probability gating: non-binders cannot hijack top-0.1% tail!
             if (
@@ -7184,33 +7262,48 @@ class PrestoV8(nn.Module):
                 c_endog * proc_scale * F.logsigmoid(c_q1)
             )
 
-            e_pres = self.output_types.embed_canonical("surface_presentation", device=dev, dtype=dt)
-            e_pres_exp = e_pres.unsqueeze(0).expand(n_cands, -1)
-            c_delta_wt_raw, _ = self.readout(z_pres_base, e_pres_exp)
-            c_delta_all_raw, c_pres_lv = self.readout(z_pres_c, e_pres_exp)
-            wt_bound = float(self.config.pres_wt_delta_bound)
-            wt_bound_open = float(self.config.pres_wt_delta_bound_open)
-            if wt_bound_open > 0.0 and c_open is not None:
-                wb_closed = wt_bound if wt_bound > 0.0 else 2.0
-                wb_eff = ((1.0 - c_open) * wb_closed + c_open * wt_bound_open).clamp_min(1e-3)
-                c_delta_wt = wb_eff * torch.tanh(c_delta_wt_raw / wb_eff)
-            elif wt_bound > 0.0:
-                c_delta_wt = wt_bound * torch.tanh(c_delta_wt_raw / wt_bound)
+            if self.kinetic_presentation_scale is not None:
+                # Affinity already enters the physical score. Only add excess
+                # log residence at fixed affinity, once per candidate.
+                kinetic = q0_out["kinetic_residual"].index_select(0, cand_pair_t)
+                c_pres_phys = (
+                    c_pres_phys + 2.0 * torch.sigmoid(self.kinetic_presentation_scale) * kinetic
+                )
+            # Every register asks the same question. Project its embedding once
+            # and broadcast the resulting coefficients across all loading states.
+            loading_input = self.output_types.embed_canonical(
+                "surface_presentation", device=dev, dtype=dt
+            ).unsqueeze(0)
+            baseline_score, _ = self.readout(loading_base, loading_input)
+            context_score, loading_log_variance = self.readout(loading_state, loading_input)
+            bound = float(self.config.pres_wt_delta_bound)
+            open_bound = float(self.config.pres_wt_delta_bound_open)
+            if open_bound > 0.0 and c_open is not None:
+                closed_bound = bound if bound > 0.0 else 2.0
+                limit = ((1.0 - c_open) * closed_bound + c_open * open_bound).clamp_min(1e-3)
+                if registers is not None:
+                    limit = registers.gather(limit)
+                wildtype_loading = limit * torch.tanh(baseline_score / limit)
+            elif bound > 0.0:
+                wildtype_loading = bound * torch.tanh(baseline_score / bound)
             else:
-                c_delta_wt = c_delta_wt_raw
-            # Exogenous delivery bypasses endogenous APC loading residual (exact 0 flank leak)
-            c_delta_wt = c_endog * c_delta_wt
-            # Perturbation delta is EXACT 0.0 at WT (z_pres_c == z_pres_base), full KO range
-            c_delta_ctx = c_delta_all_raw - c_delta_wt_raw
-            c_delta_load = c_delta_wt + c_delta_ctx
-            c_delta_wt_out = c_delta_wt
-            c_pres_mu = c_pres_phys + c_delta_load
-
-            # Stage 4b: Exact additive MS log-odds factorization (100% elution grads -> pres!)
-            c_ms_mu = ms_det_mu.index_select(0, cand_row_t)
-            c_ms_lv = ms_det_logvar.index_select(0, cand_row_t)
-            c_obs_mu = c_pres_mu + c_ms_mu
-            c_obs_lv = 0.5 * (c_pres_lv + c_ms_lv)
+                wildtype_loading = baseline_score
+            # Supplied peptides bypass endogenous loading. The context adjustment
+            # vanishes at the reference state, even when the baseline is bounded.
+            endogenous = registers.gather(c_endog) if registers is not None else c_endog
+            wildtype_loading = endogenous * wildtype_loading
+            loading = wildtype_loading + (context_score - baseline_score)
+            if registers is not None and surface_only:
+                # Mining needs no conditional state, variance, or WT diagnostic.
+                loading = registers.pool_score(loading)
+            elif registers is not None:
+                loading, wildtype_loading, loading_state, loading_log_variance, register_details = (
+                    registers.pool(loading, wildtype_loading, loading_state, loading_log_variance)
+                )
+            z_pres_c = loading_state
+            c_pres_lv = loading_log_variance
+            c_delta_wt_out = wildtype_loading
+            c_pres_mu = c_pres_phys + loading
 
             # MIL logmeanexp bag aggregation across candidate MHC alleles
             bag_cnt = torch.zeros((n,), device=dev, dtype=dt).index_add_(
@@ -7225,6 +7318,12 @@ class PrestoV8(nn.Module):
                     "row_log_n_surface": row_pres_mu,
                     "row_pres_mu": row_pres_mu,
                 }
+            # Stage 4b: Exact additive MS log-odds factorization (100% elution grads -> pres!)
+            c_ms_mu = ms_det_mu.index_select(0, cand_row_t)
+            c_ms_lv = ms_det_logvar.index_select(0, cand_row_t)
+            c_obs_mu = c_pres_mu + c_ms_mu
+            c_obs_lv = 0.5 * (c_pres_lv + c_ms_lv)
+
             lse_pp, _ = _segment_logsumexp_and_softmax(c_pres_phys, cand_row_t, n)
             row_pres_phys_mu = torch.where(
                 bag_cnt > 0.5, (lse_pp - log_bag).to(dtype=dt), row_pres_phys_mu
@@ -7330,6 +7429,7 @@ class PrestoV8(nn.Module):
         g_bulk: list[int] = []
         g_ms_im_phys: list[int] = []
         g_ms_qty_ro: list[tuple[int, str]] = []
+        amount_rows: dict[str, list[int]] = {}
         g_elut_qty: list[tuple[int, str]] = []
         g_bind_stab: list[int] = []
         g_nk: list[tuple[int, str]] = []
@@ -7389,7 +7489,10 @@ class PrestoV8(nn.Module):
             elif ep.startswith("elution_quantity:"):
                 if bc_q0 < 0:
                     raise ValueError(f"{ep} requires resolved MHC grooves")
-                g_elut_qty.append((r_i, ms_p))
+                if row.unit is not None and row.unit in self.ms_amount_heads:
+                    amount_rows.setdefault(row.unit, []).append(r_i)
+                else:
+                    g_elut_qty.append((r_i, ms_p))
             elif ep.startswith("cellular_quantity:"):
                 if bc_q0 < 0:
                     raise ValueError(f"{ep} requires resolved MHC grooves")
@@ -7512,6 +7615,16 @@ class PrestoV8(nn.Module):
             lv_chunks.append(mq_lv)
 
         # Group 3: batched elution_quantity:* (shared MS readout + intensity composition contract)
+        for unit, indices in amount_rows.items():
+            index = torch.tensor(indices, dtype=torch.long, device=dev)
+            amount, log_variance = self.ms_amount_heads[unit](
+                row_pres_mu.index_select(0, index),
+                row_pres_logvar.index_select(0, index),
+                e_ms_mod.index_select(0, index),
+            )
+            idx_chunks.append(indices)
+            mu_chunks.append(amount)
+            lv_chunks.append(log_variance)
         if g_elut_qty:
             r_ids = [x[0] for x in g_elut_qty]
             ii = torch.tensor(r_ids, dtype=torch.long, device=dev)
@@ -7568,6 +7681,12 @@ class PrestoV8(nn.Module):
                 open_prob=op_bs,
                 boltzmann_fe=bfe_bs,
                 kd_canon_mu=q0_out["log10_kd"].index_select(0, pi_t),
+                reference_states={
+                    key: q0_out[key].index_select(0, pi_t)
+                    for key in ("log10_koff", "thermal_reference_celsius")
+                }
+                if self.stability_readouts is not None
+                else None,
             )
             idx_chunks.append(g_bind_stab)
             mu_chunks.append(bs_mu)
@@ -7892,6 +8011,9 @@ class PrestoV8(nn.Module):
             "row_pres_mu": row_pres_mu,
             "row_log_n_surface": row_pres_mu,
             "row_log_n_surface_physics": row_pres_phys_mu,
+            **(
+                {"presentation_registers": register_details} if register_details is not None else {}
+            ),
             "c_delta_wt": c_delta_wt_out,
             "row_pres_log_var": row_pres_logvar,
             "row_obs_mu": row_obs_mu,
@@ -7984,6 +8106,31 @@ class PrestoV8(nn.Module):
             kd_mu, b_kd, bfe if isinstance(bfe, torch.Tensor) else None
         )
         return kd_mu, kd_lv
+
+    def _stability_states(
+        self,
+        binding: torch.Tensor,
+        affinity: torch.Tensor,
+        openness: torch.Tensor | None,
+        *,
+        surface_only: bool = False,
+    ) -> dict[str, torch.Tensor]:
+        """Reference conditions. No detector, assay type, APC or MS metadata."""
+        assert self.stability_readouts is not None
+        prior = affinity.new_full(affinity.shape, 1.5)
+        baseline = self._apply_thermodynamic_half_life(
+            prior,
+            binding,
+            prior,
+            kd_canon_mu=affinity,
+            open_prob=openness.detach() if openness is not None else None,
+        )
+        return self.stability_readouts.reference(
+            binding,
+            baseline,
+            self.config.half_life_kinetic_residual_bound,
+            surface_only=surface_only,
+        )
 
     def _apply_thermodynamic_half_life(
         self,
@@ -8127,6 +8274,23 @@ class PrestoV8(nn.Module):
           - Kinetic half-life routes through distinct ``half_life_radio`` / ``half_life_fluor``
             head embeddings/biases reading off the same shared ``z_bind``.
         """
+        if (self.binding_calls is not None and ep in DEFAULT_BINDING_ENDPOINTS) or (
+            self.stability_readouts is not None and ep in STABILITY_ENDPOINTS
+        ):
+            binding = z_b.reshape(-1, z_b.shape[-1])
+            count = binding.shape[0]
+            values, noise = self._predict_binding_or_stability_batch(
+                [ep] * count,
+                binding,
+                z_m.reshape(-1, z_m.shape[-1]),
+                assay_methods=[assay_method] * count,
+                contexts=[context] * count,
+                override_heads=[override_head] * count if override_head else None,
+                open_prob=open_prob.reshape(-1) if open_prob is not None else None,
+                boltzmann_fe=boltzmann_fe.reshape(-1) if boltzmann_fe is not None else None,
+                kd_canon_mu=kd_canon_mu.reshape(-1) if kd_canon_mu is not None else None,
+            )
+            return values.reshape(z_b.shape[:-1]), noise.reshape(z_b.shape[:-1])
         dev, dt = z_b.device, z_b.dtype
         mod_b = float(self.config.binding_mod_bound)
         e_cont = self.output_types.embed_continuous(context, device=dev, dtype=dt)
@@ -8287,6 +8451,115 @@ class PrestoV8(nn.Module):
         *,
         assay_methods: Sequence[Any],
         contexts: Sequence[Any],
+        override_heads: Sequence[str | None] | None = None,
+        open_prob: torch.Tensor | None = None,
+        boltzmann_fe: torch.Tensor | None = None,
+        kd_canon_mu: torch.Tensor | None = None,
+        reference_states: dict[str, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Read protocol-specific measurements, then reduce precision where requested."""
+        if override_heads is not None and self.stability_readouts is not None:
+            methods = list(assay_methods)
+            for i, override in enumerate(override_heads):
+                if override in STABILITY_HALF_LIFE_HEADS:
+                    detector = "fluorescence" if override == "half_life_fluor" else "radioactivity"
+                    methods[i] = replace(methods[i] or AssayMethod(), detector=detector)
+            assay_methods = methods
+        calls = (
+            [i for i, ep in enumerate(endpoints) if ep == "qualitative_binding"]
+            if self.binding_calls is not None
+            else []
+        )
+        stability = (
+            [i for i, ep in enumerate(endpoints) if ep in STABILITY_ENDPOINTS]
+            if self.stability_readouts is not None
+            else []
+        )
+        if self.binding_calls is not None and kd_canon_mu is None:
+            kd_canon_mu, _ = self.canonical_kd_from_q0(
+                {"z_bind": z_b, "boltzmann_fe": boltzmann_fe}
+            )
+        if not calls and not stability:
+            return self._standard_assay_batch(
+                endpoints,
+                z_b,
+                z_m,
+                assay_methods=assay_methods,
+                contexts=contexts,
+                override_heads=override_heads,
+                open_prob=open_prob,
+                boltzmann_fe=boltzmann_fe,
+                kd_canon_mu=kd_canon_mu,
+            )
+
+        device, dtype = z_b.device, z_b.dtype
+        if kd_canon_mu is None:
+            kd_canon_mu, _ = self.canonical_kd_from_q0(
+                {"z_bind": z_b, "boltzmann_fe": boltzmann_fe}
+            )
+        scales = list(endpoints)
+        for i in calls:
+            scales[i] = binding_scale(assay_methods[i])
+        # Unknown protocols retain the canonical affinity instead of guessing a detector.
+        predictions = kd_canon_mu
+        log_variances = torch.zeros_like(predictions)
+        special = set(stability)
+        standard = [i for i, ep in enumerate(scales) if i not in special and ep != "reference"]
+        if standard:
+            indices = torch.tensor(standard, device=device)
+            values, noise = self._standard_assay_batch(
+                [scales[i] for i in standard],
+                z_b.index_select(0, indices),
+                z_m.index_select(0, indices),
+                assay_methods=[assay_methods[i] for i in standard],
+                contexts=[contexts[i] for i in standard],
+                override_heads=[override_heads[i] for i in standard]
+                if override_heads is not None
+                else None,
+                open_prob=open_prob.index_select(0, indices) if open_prob is not None else None,
+                boltzmann_fe=boltzmann_fe.index_select(0, indices)
+                if boltzmann_fe is not None
+                else None,
+                kd_canon_mu=kd_canon_mu.index_select(0, indices),
+            )
+            predictions = predictions.index_copy(0, indices, values.to(predictions.dtype))
+            log_variances = log_variances.index_copy(0, indices, noise.to(log_variances.dtype))
+
+        def protocol(rows: list[int]) -> torch.Tensor:
+            return self.output_types.embed_assay_methods_batch(
+                [assay_methods[i] for i in rows], device=device, dtype=dtype
+            ) + self.output_types.embed_continuous_batch(
+                [contexts[i] for i in rows], device=device, dtype=dtype
+            )
+
+        if stability and self.stability_readouts is not None:
+            indices = torch.tensor(stability, device=device)
+            if reference_states is None:
+                reference_states = self._stability_states(z_b, kd_canon_mu, open_prob)
+            states = {k: v.index_select(0, indices) for k, v in reference_states.items()}
+            states["log10_kd"] = kd_canon_mu.index_select(0, indices)
+            values, noise = self.stability_readouts(
+                [endpoints[i] for i in stability], states, protocol(stability)
+            )
+            predictions = predictions.index_copy(0, indices, values.to(predictions.dtype))
+            log_variances = log_variances.index_copy(0, indices, noise.to(log_variances.dtype))
+        if calls and self.binding_calls is not None:
+            indices = torch.tensor(calls, device=device)
+            logits = self.binding_calls(predictions.index_select(0, indices), protocol(calls))
+            predictions = predictions.index_copy(0, indices, logits.to(predictions.dtype))
+            # Binary likelihoods use logits. Do not return a log-nM variance as logit noise.
+            log_variances = log_variances.index_fill(0, indices, 0.0)
+        return predictions, log_variances
+
+    def _standard_assay_batch(
+        self,
+        endpoints: Sequence[str],
+        z_b: torch.Tensor,
+        z_m: torch.Tensor,
+        *,
+        assay_methods: Sequence[Any],
+        contexts: Sequence[Any],
+        override_heads: Sequence[str | None] | None = None,
         open_prob: torch.Tensor | None = None,
         boltzmann_fe: torch.Tensor | None = None,
         kd_canon_mu: torch.Tensor | None = None,
@@ -8320,6 +8593,14 @@ class PrestoV8(nn.Module):
             mu_v, lv_v = self.readout(
                 z_b, e_t, e_ep_d + e_am + e_cont, mod_bound=mod_b, prior_bias=b_t
             )
+            if self.binding_calls is not None and kd_canon_mu is not None:
+                affinity_rows = torch.tensor(
+                    [ep in DEFAULT_BINDING_ENDPOINTS for ep in endpoints], device=dev
+                )
+                measured = self.binding_calls.condition_affinity(
+                    kd_canon_mu, e_ep_d + e_am + e_cont, mod_b
+                )
+                mu_v = torch.where(affinity_rows, measured, mu_v)
             if self.config.thermodynamic_half_life_anchor and any(
                 ep == "half_life" for ep in endpoints
             ):
@@ -8355,7 +8636,9 @@ class PrestoV8(nn.Module):
 
         for i, ep in enumerate(endpoints):
             if ep in DEFAULT_BINDING_ENDPOINTS:
-                hd = resolve_binding_output_head(ep, assay_methods[i])
+                hd = (override_heads[i] if override_heads else None) or resolve_binding_output_head(
+                    ep, assay_methods[i]
+                )
                 if hd == "qualitative_binding":
                     g_qual.append(i)
                 else:
@@ -8400,11 +8683,16 @@ class PrestoV8(nn.Module):
                 mod_bound=0.5,
                 prior_bias=b_kd,
             )
-            base_mu = self._apply_boltzmann_kd(
-                base_mu,
-                b_kd,
-                boltzmann_fe.index_select(0, ii_all) if boltzmann_fe is not None else None,
-            )
+            if self.binding_calls is not None and kd_canon_mu is not None:
+                base_mu = self.binding_calls.condition_affinity(
+                    kd_canon_mu.index_select(0, ii_all), e_cont.index_select(0, ii_all), 0.5
+                )
+            else:
+                base_mu = self._apply_boltzmann_kd(
+                    base_mu,
+                    b_kd,
+                    boltzmann_fe.index_select(0, ii_all) if boltzmann_fe is not None else None,
+                )
             pos = 0
             for hd, grp in g_aff_by_head.items():
                 m_cnt = len(grp)
@@ -8717,6 +9005,8 @@ class PrestoV8(nn.Module):
           - ``receptors``: MHC x coreceptor/NK docking, innate/population immunogenicity given
             coreceptor (all 4 T-cell assay families), and paired pMHC:TCR binding & response
           - ``groove_geometry``: learned continuous groove parameters & core span (when present)
+          - ``presentation_registers`` (opt-in): zero-based half-open spans and
+            [allele, register] weights in the input MHC order
         """
         panels, _ = self._predict_panel_with_batch(rows, receptors=receptors)
         return panels
@@ -8841,6 +9131,8 @@ class PrestoV8(nn.Module):
             ms_im = self.im_phys_head(z_ms_all, phi_im_all, e_ms_mod_all)
         else:
             ms_im = _ms_head_batch("ms_ion_mobility")
+        register_details = b.get("presentation_registers")
+        register_offset = 0
         reg_cpu = _extract_reg_info_cpu(q0)
 
         panels: list[dict[str, Any]] = []
@@ -8891,6 +9183,19 @@ class PrestoV8(nn.Module):
                 "binding_register": None,
                 "groove_geometry": None,
             }
+            if self.config.register_presentation:
+                panel["presentation_registers"] = None
+                if register_details is not None and row.mhc:
+                    spans = _unified_spans_for_len(len(row.peptide))
+                    stop = register_offset + len(row.mhc) * len(spans)
+                    panel["presentation_registers"] = {
+                        "spans": tuple((start, start + length) for start, length in spans),
+                        **{
+                            name: values[register_offset:stop].reshape(len(row.mhc), len(spans))
+                            for name, values in register_details.items()
+                        },
+                    }
+                    register_offset = stop
             if bc_q0 < 0 or q0 is None or z_mhc_u is None or z_pres_c is None:
                 panels.append(panel)
                 continue

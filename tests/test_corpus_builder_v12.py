@@ -344,6 +344,9 @@ def test_fast_groove_resolver_mhcgnomes_alias_and_safe_one_field() -> None:
     assert res.resolve("Mamu-B*008", "I") is not None
     # Ambiguous 1-field alleles (multiple distinct grooves) must NOT be fabricated
     assert res.resolve("Mamu-B*017", "I") is None
+    # The literal historical spelling retains its curated, specific meaning.
+    assert res.resolve("Mamu-B*017:01", "I") is not None
+    assert res.resolve("Mamu-B*17", "I") == res.resolve("Mamu-B*017:01", "I")
 
     # Mutant MHC verification: real mhcseqs mutations pass; silent WT fallback is rejected!
     bag_c67s = res.resolve_bag("HLA-B*14:02 C67S mutant", "I")

@@ -1,0 +1,233 @@
+{
+  "torch": "2.16.0",
+  "parity": [
+    {
+      "registers": false,
+      "scores_max_abs": 3.5762786865234375e-07,
+      "gradients_max_abs": 9.5367431640625e-07,
+      "gradient_tensors": 340
+    },
+    {
+      "registers": true,
+      "scores_max_abs": 4.76837158203125e-07,
+      "gradients_max_abs": 9.5367431640625e-07,
+      "gradient_tensors": 340
+    }
+  ],
+  "cells": [
+    {
+      "registers": false,
+      "pair": 0,
+      "reference": {
+        "process_ms": 2751.227,
+        "wall_ms": 4196.64
+      },
+      "presto": {
+        "process_ms": 2992.539,
+        "wall_ms": 5395.857
+      }
+    },
+    {
+      "registers": false,
+      "pair": 1,
+      "presto": {
+        "process_ms": 2818.862,
+        "wall_ms": 3921.562
+      },
+      "reference": {
+        "process_ms": 2725.657,
+        "wall_ms": 3793.686
+      }
+    },
+    {
+      "registers": false,
+      "pair": 2,
+      "reference": {
+        "process_ms": 2500.244,
+        "wall_ms": 3630.464
+      },
+      "presto": {
+        "process_ms": 2788.13,
+        "wall_ms": 3475.805
+      }
+    },
+    {
+      "registers": false,
+      "pair": 3,
+      "presto": {
+        "process_ms": 2134.513,
+        "wall_ms": 2151.21
+      },
+      "reference": {
+        "process_ms": 2977.273,
+        "wall_ms": 4152.47
+      }
+    },
+    {
+      "registers": false,
+      "pair": 4,
+      "reference": {
+        "process_ms": 2761.816,
+        "wall_ms": 3816.3
+      },
+      "presto": {
+        "process_ms": 2756.518,
+        "wall_ms": 3859.527
+      }
+    },
+    {
+      "registers": false,
+      "pair": 5,
+      "presto": {
+        "process_ms": 2609.264,
+        "wall_ms": 3152.427
+      },
+      "reference": {
+        "process_ms": 2588.811,
+        "wall_ms": 2822.555
+      }
+    },
+    {
+      "registers": true,
+      "pair": 0,
+      "reference": {
+        "process_ms": 2917.559,
+        "wall_ms": 3491.008
+      },
+      "presto": {
+        "process_ms": 2852.537,
+        "wall_ms": 3948.293
+      }
+    },
+    {
+      "registers": true,
+      "pair": 1,
+      "presto": {
+        "process_ms": 2723.546,
+        "wall_ms": 3861.805
+      },
+      "reference": {
+        "process_ms": 2642.416,
+        "wall_ms": 2597.314
+      }
+    },
+    {
+      "registers": true,
+      "pair": 2,
+      "reference": {
+        "process_ms": 2629.452,
+        "wall_ms": 3086.827
+      },
+      "presto": {
+        "process_ms": 2637.377,
+        "wall_ms": 2986.801
+      }
+    },
+    {
+      "registers": true,
+      "pair": 3,
+      "presto": {
+        "process_ms": 2311.572,
+        "wall_ms": 2223.242
+      },
+      "reference": {
+        "process_ms": 2374.694,
+        "wall_ms": 2337.874
+      }
+    },
+    {
+      "registers": true,
+      "pair": 4,
+      "reference": {
+        "process_ms": 2517.875,
+        "wall_ms": 2603.392
+      },
+      "presto": {
+        "process_ms": 2850.879,
+        "wall_ms": 4630.132
+      }
+    },
+    {
+      "registers": true,
+      "pair": 5,
+      "presto": {
+        "process_ms": 2775.185,
+        "wall_ms": 4440.627
+      },
+      "reference": {
+        "process_ms": 2611.747,
+        "wall_ms": 3024.593
+      }
+    }
+  ],
+  "cpu": "arm64",
+  "threads": 1,
+  "elapsed_s": 118.711,
+  "config": {
+    "agent": "Codex / GPT-6",
+    "date": "2026-12-27",
+    "launch": [
+      "./experiments/2026-12-27_2234_codex_j5-sequence-throughput/reproduce/launch.sh --smoke",
+      "./experiments/2026-12-27_2234_codex_j5-sequence-throughput/reproduce/launch.sh --cpu",
+      "./experiments/2026-12-27_2234_codex_j5-sequence-throughput/reproduce/launch.sh --paired",
+      "./experiments/2026-12-27_2234_codex_j5-sequence-throughput/reproduce/launch.sh --paired128"
+    ],
+    "models": {
+      "reference": "a98b730f56489e51024198e97469ea6e2e9f299b",
+      "presto": "14d02bf3080a03e550dd2caef5b169f8e51cd0cb"
+    },
+    "model_tree_dirty": false,
+    "source": "git archive of committed Python only, no working tree files",
+    "dataset": "deterministic random tokens, equal alternate 9 and 15, every fourth pair biallelic, 1 positive in 7",
+    "seed": 42,
+    "validation": false,
+    "test_accessed": false,
+    "pretraining": false,
+    "training": false,
+    "checkpoint_writes": false,
+    "optimizer": false,
+    "loss": "Mean BCE with logits on primary_mu for backward timing. MS-only uses mean squared encoding.",
+    "gpu": null,
+    "max_containers": 1,
+    "timeout_seconds": 480,
+    "stop_new_cells_after_seconds": 340,
+    "warmup": 2,
+    "repeats": 6,
+    "elution_rows": [
+      128
+    ],
+    "ms_rows": 4096,
+    "cpu_overrides": {
+      "gpu": null,
+      "elution_rows": [
+        128
+      ],
+      "ms_rows": 512,
+      "threads": 1,
+      "precision": "float32"
+    },
+    "paired_overrides": {
+      "gpu": null,
+      "elution_rows": [
+        32
+      ],
+      "threads": 1,
+      "precision": "float32",
+      "paired": true,
+      "repeats": 8
+    },
+    "paired128_overrides": {
+      "gpu": null,
+      "elution_rows": [
+        128
+      ],
+      "threads": 1,
+      "precision": "float32",
+      "paired": true,
+      "repeats": 6
+    },
+    "threads": 1,
+    "precision": "float32",
+    "paired": true
+  }
+}
