@@ -13148,3 +13148,10 @@ The first pass found a wide FP32 core residual, BF16 latent accumulation and ung
 ### Launch review
 
 The [submitted pair](../experiments/2026-12-28_0907_codex_longer-register-comparison/results/submission.json) uses the same 7a470ee6 source for both heads and a fresh per-arm directory on the existing volume. The initial image-only attempt submitted no calls. G1 has completed optimizer steps on an H100 with 79.19 GiB and G3 waits for the single slot. Both 3,000-step runs remain subject to their time limits. Local comparison runs on matching checkpoints only. [Progress and results](../experiments/2026-12-28_0907_codex_longer-register-comparison/results/comparison.md) distinguish sampled update times from wall clock intervals. The sampler ramps from 8 to 10 scheduled negatives. This is a longer register comparison, with fewer primary draws than a full epoch.
+
+### PDF report and recommendations
+
+- [x] Verify G1's first checkpoint by downloading and reading the original 500-step archive. Separate the 32 Class II starts from the full-span metric.
+- [x] Build and visually check a reproducible PDF with current training curves, validation outcomes, speed, earlier screens and recommendations.
+- [ ] Check exact IC50 predictions against the original validation measurements, then include 500 nM performance and paired uncertainty in the PDF.
+- [ ] Refresh with both arms, report limitations and preserve the evidence for the final decision.

@@ -1,11 +1,11 @@
 {
-  "checked_at": "2026-12-28T15:40:45.232629+00:00",
+  "checked_at": "2026-12-28T19:55:19.524737+00:00",
   "app": "ap-OgHMYnwV10zaRbDzwIV0IO",
   "arms": {
     "G1": {
       "tasks": [],
       "calls": [
-        "PENDING"
+        "SUCCESS"
       ],
       "arm": "G1",
       "gpu": "NVIDIA H100 80GB HBM3",
@@ -13,13 +13,34 @@
       "torch": "2.9.1+cu128",
       "revision": "7a470ee60ab0d685b10a426d303391ebba7acc71",
       "test_accessed": false,
-      "state": "loading"
+      "state": "complete",
+      "step": 3000,
+      "run_id": "register_G1_2adcba4d8464__M_5.3M__s42__3fb6b542",
+      "latest_step": 3000,
+      "latest_loss": 0.8728,
+      "median_seconds_per_step": 3.725,
+      "max_sampled_vram_gb": 45.16,
+      "validated": [
+        500,
+        1000,
+        1500,
+        2000,
+        2500,
+        3000
+      ]
     },
     "G3": {
       "tasks": [],
       "calls": [
         "PENDING"
-      ]
+      ],
+      "arm": "G3",
+      "gpu": "NVIDIA H100 80GB HBM3",
+      "memory_gib": 79.19146728515625,
+      "torch": "2.9.1+cu128",
+      "revision": "7a470ee60ab0d685b10a426d303391ebba7acc71",
+      "test_accessed": false,
+      "state": "loading"
     }
   }
 }
