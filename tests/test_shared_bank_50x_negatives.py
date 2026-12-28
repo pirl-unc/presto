@@ -642,9 +642,11 @@ def test_shared_bank_parent_length_matching_and_aimd_transient_recovery() -> Non
         rows, model, random.Random(77), step=1, total_steps=100, training=True
     )
     assert sb is not None
-    # Pairs must be monotonically length-sorted for tight max_p chunking
+    # Pairs must be monotonically length-sorted for tight max_p chunking AND cover 30..40-mers
+    # (regression guard against ascending-length prefix truncation at ~26-mers!).
     u_lens = [len(p[0]) for p in sb.binding.unique_pairs]
     assert u_lens == sorted(u_lens)
+    assert any(ln >= 30 for ln in u_lens), f"30+mers missing from broad bank: max_len={max(u_lens)}"
 
     # Every positive must receive ~55% exact parent-length decoys + broad 5..40 coverage
     pres_dctx = sb.pres_dctx_idx.tolist()
