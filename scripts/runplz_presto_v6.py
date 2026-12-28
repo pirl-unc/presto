@@ -2926,6 +2926,11 @@ def run_presto_v6(
     openness_gated_pres_ctx: bool = False,
     use_mechanistic_erap_module: bool = False,
     wide_flank_conv: bool = False,
+    separate_lab_digestion: bool = False,
+    aux_every_k_steps: int = 1,
+    fast_peptide_ms_batch_size: int = 0,
+    fast_peptide_ms_weight: float = 0.35,
+    use_tensor_collation: bool = False,
     optimizer_type: str = "adamw",
     adam_beta2: float = 0.999,
     bilinear_lr_mult: float = -1.0,
@@ -3299,6 +3304,14 @@ def run_presto_v6(
         extra_id_cfg["mech_erap"] = True
     if bool(wide_flank_conv):
         extra_id_cfg["wide_flank"] = True
+    if bool(separate_lab_digestion):
+        extra_id_cfg["sep_lab_dig"] = True
+    if int(aux_every_k_steps) > 1:
+        extra_id_cfg["aux_every"] = int(aux_every_k_steps)
+    if int(fast_peptide_ms_batch_size) > 0:
+        extra_id_cfg["fast_pms_bs"] = int(fast_peptide_ms_batch_size)
+    if bool(use_tensor_collation):
+        extra_id_cfg["tensor_coll"] = True
     if v8_q0_arch in ("pairformer_monotone_dp", "pairformer_sinkhorn"):
         extra_id_cfg["pf_dp"] = int(pairformer_d_pair)
         extra_id_cfg["pf_nl"] = int(pairformer_n_layers)
@@ -3987,6 +4000,9 @@ def run_presto_v6(
             bulk_rows = hl_train.streams.get("bulk_proteomics_digests") or empty_arrow_pool(
                 "bulk_proteomics_digests"
             )
+        mapp_rows = hl_train.streams.get("mapp_proteasome_ms") or empty_arrow_pool(
+            "mapp_proteasome_ms"
+        )
         apc_from_ctr = build_apc_contrast_pool_from_contrasts(
             hl_train.contrasts_table,
             mhc_by_id=hl_train.mhc_catalog,
@@ -4061,6 +4077,7 @@ def run_presto_v6(
             "tcell_ii", paths["tc2"], max_rows=cap_limits["tcell_ii"], curate_tc=True
         )
         bulk_rows = _load_pool("bulk", paths["bulk"], max_rows=cap_limits["bulk"])
+        mapp_rows = empty_arrow_pool("mapp_proteasome_ms")
         quant_apc_rows = _load_pool(
             "quant_apc", paths["quant_apc"], max_rows=cap_limits["quant_apc"]
         )
@@ -4807,6 +4824,22 @@ def run_presto_v6(
         cyclic_without_replacement=_cyc,
         seed=int(seed) + 509,
     )
+    mapp_buckets: list[Sequence[Observation]] = (
+        list(mapp_rows.group_views_by_columns(["source"]))
+        if (len(mapp_rows) > 0 and mapp_rows.has_column("source"))
+        else ([mapp_rows] if len(mapp_rows) > 0 else [])
+    )
+    mapp_pool: StratifiedCyclicPool[Observation] | None = (
+        StratifiedCyclicPool(
+            mapp_buckets,
+            stream_name="mapp_proteasome_ms",
+            stratum_temperature=0.50,
+            cyclic_without_replacement=_cyc,
+            seed=int(seed) + 518,
+        )
+        if mapp_buckets
+        else None
+    )
     apc_pool = StratifiedCyclicPool(
         apc_buckets,
         stream_name="apc_perturbation_contrasts",
@@ -5429,6 +5462,7 @@ def run_presto_v6(
             openness_gated_pres_ctx=bool(openness_gated_pres_ctx),
             use_mechanistic_erap_module=bool(use_mechanistic_erap_module),
             wide_flank_conv=bool(wide_flank_conv),
+            separate_lab_digestion=bool(separate_lab_digestion),
             enable_identity_heads=not bool(use_streamlined_groove_surface),
             enable_teacher_heads=bool(enable_teacher_heads or float(teacher_distill_weight) > 0.0),
             teacher_names=eff_teacher_names
@@ -5840,10 +5874,16 @@ def run_presto_v6(
             draw_seq_fn=_draw_seq,
             quant_allele_diff_hard_frac=float(quant_allele_diff_hard_frac),
         )
-        apc_batch: list[Observation] = aux_draws["apc_batch"]
-        dia_dda_batch = aux_draws["dia_dda_batch"]
-        nested_batch: list[tuple[Observation, Observation]] = aux_draws["nested_batch"]
-        qad_batch: list[tuple[Observation, Observation]] = aux_draws["qad_batch"]
+        aux_k = max(1, int(aux_every_k_steps))
+        run_aux_step = (aux_k <= 1) or (((step - 1) % aux_k) == 0)
+        apc_batch: list[Observation] = aux_draws["apc_batch"] if run_aux_step else []
+        dia_dda_batch = aux_draws["dia_dda_batch"] if run_aux_step else []
+        nested_batch: list[tuple[Observation, Observation]] = (
+            aux_draws["nested_batch"] if run_aux_step else []
+        )
+        qad_batch: list[tuple[Observation, Observation]] = (
+            aux_draws["qad_batch"] if run_aux_step else []
+        )
 
         if progressive_curriculum and not stg["enable_q0"]:
             # Stage 1 (MHC-free identifiability pre-anchor: Q1 cleavage/TAP + Q4 MS1 + bulk)
@@ -6073,6 +6113,11 @@ def run_presto_v6(
             tc_i_pool_eff = tc_i_pool if stg["enable_tcr"] else tc_i_pop_pool
             tc_ii_pool_eff = tc_ii_pool if stg["enable_tcr"] else tc_ii_pop_pool
             bulk_batch = bulk_pool.sample(rng, n_bulk) if n_bulk > 0 else []
+            mapp_batch = (
+                mapp_pool.sample(rng, min(len(mapp_pool), max(8, n_proc // 2)))
+                if (mapp_pool is not None and len(mapp_pool) > 0 and n_proc > 0)
+                else []
+            )
             untyped_batch = (
                 untyped_elut_pool.sample(rng, n_elut_untyped)
                 if (untyped_elut_pool is not None and n_elut_untyped > 0)
@@ -6150,14 +6195,19 @@ def run_presto_v6(
                 + (tc_i_pool_eff.sample(rng, n_tc_i) if n_tc_i > 0 else [])
                 + (tc_ii_pool_eff.sample(rng, n_tc_ii) if n_tc_ii > 0 else [])
                 + (q1_proc_pool.sample(rng, n_proc) if n_proc > 0 else [])
+                + mapp_batch
                 + bulk_batch
                 + aux_draws["raw_aux"]
             )
             # Smart cross-allele MS binding InfoNCE groups (pure Q0 pocket specificity)
             as_anchors = max(16, int(round(24 * aux_scale))) if batch_size >= 512 else 16
             as_negs = 20 if batch_size >= 512 else 16
-            as_groups = allele_swap_pool.sample_groups(
-                raw_batch, rng, anchors_per_class=as_anchors, negatives_per_anchor=as_negs
+            as_groups = (
+                allele_swap_pool.sample_groups(
+                    raw_batch, rng, anchors_per_class=as_anchors, negatives_per_anchor=as_negs
+                )
+                if run_aux_step
+                else []
             )
             # Smart biologically grounded negatives: OTF proteome + balanced causal +
             # full-catalog pocket-scrambled binding & cross-class swaps (all cosine-decayed!)
@@ -6188,27 +6238,95 @@ def run_presto_v6(
 
         mhc_pre_batch = (
             rng.sample(mhc_catalog, min(32, len(mhc_catalog)))
-            if (mhc_catalog and float(stg["mhc_pretrain_weight"]) > 0.0)
+            if (run_aux_step and mhc_catalog and float(stg["mhc_pretrain_weight"]) > 0.0)
             else []
         )
         teacher_batch: list[TeacherDistillRecord] = (
             teacher_pool.sample(rng, int(teacher_distill_batch_size))
-            if (teacher_pool is not None and len(teacher_pool) > 0 and stg["enable_q0"])
+            if (
+                run_aux_step
+                and teacher_pool is not None
+                and len(teacher_pool) > 0
+                and stg["enable_q0"]
+            )
             else []
         )
         indirect_ms_batch = (
             indirect_ms_sampler.sample_bundle(rng)
-            if (indirect_ms_sampler is not None and stg["enable_elution"])
+            if (run_aux_step and indirect_ms_sampler is not None and stg["enable_elution"])
             else None
         )
         indirect_assay_batch = (
             indirect_assay_sampler.sample_bundle(rng)
-            if (indirect_assay_sampler is not None and stg["enable_q0"])
+            if (run_aux_step and indirect_assay_sampler is not None and stg["enable_q0"])
             else None
         )
+        fast_peptide_ms_rows: list[Observation] = []
+        n_fp_req = int(fast_peptide_ms_batch_size)
+        if n_fp_req > 0:
+            n_fp_bulk_pos = (
+                min(len(bulk_pool), max(1, int(round(n_fp_req * 0.14))))
+                if len(bulk_pool) > 0
+                else 0
+            )
+            if n_fp_bulk_pos > 0:
+                fp_bulk_pos = bulk_pool.sample(rng, n_fp_bulk_pos)
+                fast_peptide_ms_rows.extend(
+                    otf.augment_batch(fp_bulk_pos, rng, step=elut_step, total_steps=elut_total)
+                )
+            n_fp_rt = (
+                min(len(w11_rt_pool), max(0, int(round(n_fp_req * 0.24))))
+                if len(w11_rt_pool) > 0
+                else 0
+            )
+            if n_fp_rt > 0:
+                fast_peptide_ms_rows.extend(w11_rt_pool.sample(rng, n_fp_rt))
+            n_fp_im = (
+                min(len(w11_im_pool), max(0, int(round(n_fp_req * 0.24))))
+                if len(w11_im_pool) > 0
+                else 0
+            )
+            if n_fp_im > 0:
+                fast_peptide_ms_rows.extend(w11_im_pool.sample(rng, n_fp_im))
+            n_fp_ms1_h = (
+                min(len(w10_ms1_pos), len(w10_ms1_neg), max(0, int(round(n_fp_req * 0.05))))
+                if (w10_ms1_pos and w10_ms1_neg)
+                else 0
+            )
+            if n_fp_ms1_h > 0:
+                fast_peptide_ms_rows.extend(
+                    _draw_seq(w10_ms1_pos, n_fp_ms1_h, rng, name="fp_ms1_p")
+                )
+                fast_peptide_ms_rows.extend(
+                    _draw_seq(w10_ms1_neg, n_fp_ms1_h, rng, name="fp_ms1_n")
+                )
+        collated_batch_cpu = None
+        if bool(use_tensor_collation) and is_v8:
+            from presto.data.tensor_batch import collate_observations_to_v8_batch
+
+            # When not mining new hard decoys on GPU this step, fold cached hard decoys right
+            # inside the CPU worker and pre-collate the entire batch asynchronously!
+            if eff_k_hard > 0 and hard_cache_parents and not hard_mine_parents and not hard_groups:
+                cached_decoys_cpu, _ = otf.sample_cached_hard_decoys(
+                    hard_cache_parents,
+                    random.Random(int(seed) * 1_000_003 + int(step)),
+                    k_hard_override=eff_k_hard,
+                )
+                batch.extend(cached_decoys_cpu)
+                hard_cache_parents = []
+            if not hard_mine_parents and not hard_groups:
+                collated_batch_cpu = collate_observations_to_v8_batch(
+                    batch,
+                    model,
+                    receptors=("CD8", "CD4", "coreceptor_independent"),
+                    compute_receptors=True,
+                    training=True,
+                    pin_memory=True,
+                )
         return {
             "stg": stg,
             "batch": batch,
+            "collated_batch": collated_batch_cpu,
             "as_groups": as_groups,
             "hard_groups": hard_groups,
             "hard_mine_parents": hard_mine_parents,
@@ -6223,6 +6341,9 @@ def run_presto_v6(
             "teacher_batch": teacher_batch,
             "indirect_ms_batch": indirect_ms_batch,
             "indirect_assay_batch": indirect_assay_batch,
+            "fast_peptide_ms_rows": fast_peptide_ms_rows,
+            "run_aux_step": bool(run_aux_step),
+            "aux_weight_mult": float(min(aux_k, 4)) if run_aux_step else 0.0,
             "rng_state": rng.getstate(),
         }
 
@@ -6230,6 +6351,7 @@ def run_presto_v6(
         nonlocal last_stage_id, micro_cap
         stg = payload["stg"]
         batch = payload["batch"]
+        collated_batch = payload.get("collated_batch")
         as_groups = payload["as_groups"]
         hard_groups = payload["hard_groups"]
         hard_mine_parents = payload.get("hard_mine_parents") or []
@@ -6244,6 +6366,8 @@ def run_presto_v6(
         teacher_batch = payload["teacher_batch"]
         indirect_ms_batch = payload.get("indirect_ms_batch")
         indirect_assay_batch = payload.get("indirect_assay_batch")
+        fast_peptide_ms_rows = payload.get("fast_peptide_ms_rows") or []
+        aux_w_mult = float(payload.get("aux_weight_mult", 1.0))
         step_rng_state = payload["rng_state"]
 
         if step == start_step + 1:
@@ -6314,8 +6438,8 @@ def run_presto_v6(
                 tag_scale = 1.0
             pg["lr"] = cur_lr * float(pg.get("lr_mult", 1.0)) * tag_scale
 
-        eff_cswap_w = float(coreceptor_swap_weight) if stg["enable_tcell"] else 0.0
-        eff_tcr_w = float(tcr_infonce_weight) if stg["enable_tcr"] else 0.0
+        eff_cswap_w = (float(coreceptor_swap_weight) * aux_w_mult) if stg["enable_tcell"] else 0.0
+        eff_tcr_w = (float(tcr_infonce_weight) * aux_w_mult) if stg["enable_tcr"] else 0.0
         if float(binder_reg_entropy_weight) > 0.0:
             frac_s = float(step) / float(max(1, steps))
             ent_sf = max(0.0, min(0.95, float(binder_reg_entropy_start_frac)))
@@ -6364,6 +6488,17 @@ def run_presto_v6(
                 k_hard_override=eff_k_hard,
             )
             batch.extend(cached_decoys)
+        if bool(use_tensor_collation) and is_v8 and collated_batch is None:
+            from presto.data.tensor_batch import collate_observations_to_v8_batch
+
+            collated_batch = collate_observations_to_v8_batch(
+                batch,
+                model,
+                receptors=("CD8", "CD4", "coreceptor_independent"),
+                compute_receptors=True,
+                training=True,
+                pin_memory=True,
+            )
         if torch.cuda.is_available():
             torch.cuda.reset_peak_memory_stats()
         metrics: dict[str, float] = {}
@@ -6389,31 +6524,31 @@ def run_presto_v6(
                         ms_physics_direct_weight=float(ms_physics_direct_weight),
                         tcell_mod_l2_weight=float(tcell_mod_l2_weight),
                         aff_offset_l2_weight=float(aff_offset_l2_weight),
-                        enzyme_contrast_weight=float(enzyme_contrast_weight),
+                        enzyme_contrast_weight=float(enzyme_contrast_weight) * aux_w_mult,
                         nested_sister_pairs=nested_batch,
-                        nested_consistency_weight=float(nested_consistency_weight),
+                        nested_consistency_weight=float(nested_consistency_weight) * aux_w_mult,
                         nested_kd_weight=float(nested_kd_weight),
                         nested_register_kl_weight=float(nested_register_kl_weight),
                         quant_allele_diff_pairs=qad_batch,
-                        quant_allele_diff_weight=float(quant_allele_diff_weight),
+                        quant_allele_diff_weight=float(quant_allele_diff_weight) * aux_w_mult,
                         teacher_distill_records=teacher_batch,
-                        teacher_distill_weight=eff_td_w,
+                        teacher_distill_weight=eff_td_w * aux_w_mult,
                         teacher_ba_weight=float(teacher_ba_weight),
                         teacher_el_weight=float(teacher_el_weight),
                         teacher_core_weight=float(teacher_core_weight),
                         teacher_proc_weight=float(teacher_proc_weight),
                         apc_contrast_rows=apc_batch,
-                        apc_contrast_weight=0.30,
+                        apc_contrast_weight=0.30 * aux_w_mult,
                         allele_swap_groups=as_groups,
-                        allele_swap_weight=allele_swap_weight,
+                        allele_swap_weight=allele_swap_weight * aux_w_mult,
                         allele_swap_temperature=allele_swap_temperature,
                         allele_swap_margin=allele_swap_margin,
                         coreceptor_swap_weight=eff_cswap_w,
                         tcr_infonce_weight=eff_tcr_w,
                         mhc_pretrain_inputs=mhc_pre_batch,
-                        mhc_pretrain_weight=float(stg["mhc_pretrain_weight"]),
+                        mhc_pretrain_weight=float(stg["mhc_pretrain_weight"]) * aux_w_mult,
                         dia_dda_pairs=dia_dda_batch,
-                        dia_dda_weight=float(stg["dia_dda_weight"]),
+                        dia_dda_weight=float(stg["dia_dda_weight"]) * aux_w_mult,
                         indirect_ms_batch=indirect_ms_batch,
                         indirect_ms_config=(
                             indirect_ms_cfg if indirect_ms_cfg.any_enabled else None
@@ -6422,6 +6557,8 @@ def run_presto_v6(
                         indirect_assay_config=(
                             indirect_assay_cfg if indirect_assay_cfg.any_enabled else None
                         ),
+                        fast_peptide_ms_rows=fast_peptide_ms_rows,
+                        fast_peptide_ms_weight=float(fast_peptide_ms_weight),
                         stage_anchor=stage_anchor if stg["stage_id"] >= 3 else None,
                         stage_anchor_weight=(
                             float(stage_anchor_weight) if stg["stage_id"] >= 3 else 0.0
@@ -6431,6 +6568,7 @@ def run_presto_v6(
                         use_fp16=use_fp16_cuda,
                         grad_scaler=grad_scaler,
                         famo_balancer=famo if stg["enable_elution"] else None,
+                        collated_batch=collated_batch,
                     )
                 else:
                     metrics = train_step_v6(
@@ -7141,6 +7279,11 @@ def main(
     openness_gated_pres_ctx: bool = False,
     use_mechanistic_erap_module: bool = False,
     wide_flank_conv: bool = False,
+    separate_lab_digestion: bool = False,
+    aux_every_k_steps: int = 1,
+    fast_peptide_ms_batch_size: int = 0,
+    fast_peptide_ms_weight: float = 0.35,
+    use_tensor_collation: bool = False,
     optimizer_type: str = "adamw",
     adam_beta2: float = 0.999,
     bilinear_lr_mult: float = -1.0,
@@ -7327,6 +7470,11 @@ def main(
         openness_gated_pres_ctx=openness_gated_pres_ctx,
         use_mechanistic_erap_module=use_mechanistic_erap_module,
         wide_flank_conv=wide_flank_conv,
+        separate_lab_digestion=separate_lab_digestion,
+        aux_every_k_steps=aux_every_k_steps,
+        fast_peptide_ms_batch_size=fast_peptide_ms_batch_size,
+        fast_peptide_ms_weight=fast_peptide_ms_weight,
+        use_tensor_collation=use_tensor_collation,
         optimizer_type=optimizer_type,
         adam_beta2=adam_beta2,
         bilinear_lr_mult=bilinear_lr_mult if bilinear_lr_mult > 0.0 else None,

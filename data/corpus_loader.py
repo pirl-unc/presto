@@ -569,6 +569,7 @@ def _build_columnar_arrow_pool(
         "ms_ion_mobility": "ms_quantity:ion_mobility",
         "quantitative_ms_abundance": "elution_quantity:intensity",
         "yeast_display_binding": "pmhc_quantity:yeast_display",
+        "mapp_proteasome_ms": "elution_processing_observation",
         "bulk_proteomics_digests": "bulk_observation",
         "ms1_detectability": "ms_response",
     }

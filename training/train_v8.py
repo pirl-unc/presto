@@ -810,8 +810,11 @@ def _compute_v8_chunk(
     binder_reg_entropy_open_only: bool = False,
     tobit_beta_nll: float = 0.5,
     ms_physics_direct_weight: float = 0.0,
+    collated_batch: Any | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    b = model.forward_batch(rows, receptors=receptors, compute_receptors=True)
+    b = model.forward_batch(
+        rows, receptors=receptors, compute_receptors=True, collated=collated_batch
+    )
     mu: torch.Tensor = b["primary_mu"]
     lv: torch.Tensor = b["primary_log_var"]
     dev, dt = mu.device, mu.dtype
@@ -2007,6 +2010,7 @@ def v8_stage_grad_norms(model: PrestoV8) -> dict[str, float]:
             "default_enzyme_",
             "erap_kinetics.",
         ),
+        "lab_digestion": ("lab_digestion_head.",),
         "presentation": (
             "pres_interact.",
             "pres_ctx_mod.",
@@ -2656,95 +2660,148 @@ def compute_v8_enzyme_contrast_loss(
     max_rows: int = 32,
     defer_metric_sync: bool = False,
 ) -> tuple[torch.Tensor | None, dict[str, Any]]:
-    """Pure-Q1 protease specificity contrast across distinct enzymes (ZERO Q4 MS bias!).
+    """Pure cleavage specificity contrast across distinct enzymes (ZERO MS detectability bias!).
 
-    Takes positive enzyme-labeled rows (``bulk_observation``, ``digest_observation``,
-    ``proteasome_observation``) across >=2 distinct enzymes in the batch (e.g. trypsin,
-    chymotrypsin, Lys-C, Glu-C, c20S, CatS, CatL) and contrasts each peptide+flanks scored
-    under its true enzyme against the other enzymes in Q1 cleavage space only. Because the
-    peptide sequence is identical across enzyme candidates, MS detectability cancels identically.
+    When ``model.lab_digestion_head`` is active (``separate_lab_digestion=True``), laboratory
+    protease contrast (trypsin, chymotrypsin, Lys-C, Glu-C on ``bulk_observation``) runs strictly
+    inside ``LabDigestionHead`` while endogenous cellular protease contrast (proteasome, ERAP,
+    cathepsins, legumain on ``digest_observation`` / ``proteasome_observation`` / MAPP) runs
+    strictly inside cytosolic/endolysosomal processing — preventing tryptic K/R gradients from
+    leaking into cellular antigen processing!
     """
     from ..data.biology_sequences import resolve_enzyme_sequences
+    from ..models.lab_digestion import (
+        canonicalize_lab_digestion_enzyme,
+        is_mapp_proteasome_observation,
+    )
 
-    by_enz: dict[str, list[Observation]] = {}
+    dev = next(model.parameters()).device
+    dt = next(model.parameters()).dtype
+    inv_temp = 1.0 / max(float(temperature), 0.05)
+
+    loss_parts: list[torch.Tensor] = []
+    acc_parts: list[torch.Tensor] = []
+    total_sel = 0
+
+    use_sep_lab = model.lab_digestion_head is not None
+    by_lab_enz: dict[str, list[Observation]] = {}
+    by_cell_enz: dict[str, list[Observation]] = {}
+
     for row in rows:
         if row.endpoint not in (
             "bulk_observation",
             "digest_observation",
             "proteasome_observation",
+            "elution_processing_observation",
         ):
             continue
         if row.value is None or float(row.value) < 0.5:
             continue
+        if (
+            use_sep_lab
+            and row.endpoint == "bulk_observation"
+            and not is_mapp_proteasome_observation(row)
+        ):
+            lab_e = canonicalize_lab_digestion_enzyme(row.context.enzyme)
+            if lab_e != "unknown":
+                by_lab_enz.setdefault(lab_e, []).append(row)
+            continue
         enz = str(row.context.enzyme or "").strip().lower()
         if not enz or enz in ("none", "tap"):
-            continue
+            if row.endpoint == "proteasome_observation" or is_mapp_proteasome_observation(row):
+                enz = "proteasome"
+            else:
+                continue
         if not resolve_enzyme_sequences(enz):
             continue
-        by_enz.setdefault(enz, []).append(row)
+        by_cell_enz.setdefault(enz, []).append(row)
 
-    if len(by_enz) < 2:
-        return None, {}
-
-    enz_names = sorted(by_enz.keys())
-    per_e = max(1, int(max_rows) // len(enz_names))
-    selected: list[Observation] = []
-    targets_l: list[int] = []
-    for e_idx, enz in enumerate(enz_names):
-        for r in by_enz[enz][:per_e]:
-            selected.append(r)
-            targets_l.append(e_idx)
-    if len(selected) < 2:
-        return None, {}
-
-    dev = next(model.parameters()).device
-    dt = next(model.parameters()).dtype
-    z_proc = model._encode_processing_junctions(selected, device=dev, dtype=dt)  # (N, d)
-    z_proc_endo = model._last_z_proc_endo
-    enz_seq_bag: list[str] = []
-    enz_chunks: dict[str, tuple[str, ...]] = {}
-    for enz in enz_names:
-        ch = resolve_enzyme_sequences(enz)
-        enz_chunks[enz] = ch
-        enz_seq_bag.extend(ch)
-    enc_pooled, _ = model._encode_all((), aux_seqs=enz_seq_bag)
-    enz_vecs_list: list[torch.Tensor] = []
-    for enz in enz_names:
-        ev = model.ctx_encoder._pool_protein_chunks(enz_chunks[enz], enc_pooled)
-        enz_vecs_list.append(
-            ev.to(device=dev, dtype=dt)
-            if ev is not None
-            else model.default_enzyme_vec.to(device=dev, dtype=dt)
-        )
-    enz_mat = torch.stack(enz_vecs_list, dim=0)  # (E, d)
-    n_sel, d = z_proc.shape
-    n_enz = enz_mat.size(0)
-    zp_grid = z_proc.unsqueeze(1).expand(n_sel, n_enz, d)
-    if z_proc_endo is not None:
-        from ..data.assay_routing import is_endolysosomal_enzyme
-
-        endo_enz_flags = [is_endolysosomal_enzyme(enz) for enz in enz_names]
-        if any(endo_enz_flags):
-            endo_enz_mask = torch.tensor(endo_enz_flags, dtype=torch.bool, device=dev).view(
-                1, n_enz, 1
+    # 1. Isolated laboratory protease contrast (trypsin vs chymotrypsin vs Lys-C vs Glu-C)
+    if use_sep_lab and len(by_lab_enz) >= 2:
+        assert model.lab_digestion_head is not None
+        lab_names = sorted(by_lab_enz.keys())
+        per_le = max(1, int(max_rows) // len(lab_names))
+        lab_sel: list[Observation] = []
+        lab_tgt: list[int] = []
+        for e_idx, enz in enumerate(lab_names):
+            for r in by_lab_enz[enz][:per_le]:
+                lab_sel.append(r)
+                lab_tgt.append(e_idx)
+        if len(lab_sel) >= 2:
+            s_lab = (
+                model.lab_digestion_head.score_all_enzymes(
+                    lab_sel, lab_names, device=dev, dtype=dt
+                ).float()
+                * inv_temp
             )
-            zp_grid = torch.where(
-                endo_enz_mask, z_proc_endo.unsqueeze(1).expand(n_sel, n_enz, d), zp_grid
-            )
-    zp_e = zp_grid.reshape(n_sel * n_enz, d)
-    ez_e = enz_mat.unsqueeze(0).expand(n_sel, n_enz, d).reshape(n_sel * n_enz, d)
-    z_pe = model.proc_enzyme_node(zp_e, ez_e)
-    e_clv = model.output_types.embed_canonical("processing_cleavage", device=dev, dtype=dt)
-    logits_flat, _ = model.readout(z_pe, e_clv.unsqueeze(0).expand(n_sel * n_enz, -1))
-    s_mat = logits_flat.view(n_sel, n_enz).float() / max(float(temperature), 0.05)
-    tgt = torch.tensor(targets_l, dtype=torch.long, device=dev)
-    loss = F.cross_entropy(s_mat, tgt).to(dtype=dt)
-    acc_t = (s_mat.argmax(dim=-1) == tgt).float().mean().detach()
+            tgt_lab = torch.tensor(lab_tgt, dtype=torch.long, device=dev)
+            loss_parts.append(F.cross_entropy(s_lab, tgt_lab).to(dtype=dt))
+            acc_parts.append((s_lab.argmax(dim=-1) == tgt_lab).float().mean().detach())
+            total_sel += len(lab_sel)
+
+    # 2. Endogenous cellular protease contrast (cytosolic proteasome/ERAP & endolysosomal)
+    if len(by_cell_enz) >= 2:
+        enz_names = sorted(by_cell_enz.keys())
+        per_e = max(1, int(max_rows) // len(enz_names))
+        selected: list[Observation] = []
+        targets_l: list[int] = []
+        for e_idx, enz in enumerate(enz_names):
+            for r in by_cell_enz[enz][:per_e]:
+                selected.append(r)
+                targets_l.append(e_idx)
+        if len(selected) >= 2:
+            z_proc = model._encode_processing_junctions(selected, device=dev, dtype=dt)  # (N, d)
+            z_proc_endo = model._last_z_proc_endo
+            enz_seq_bag: list[str] = []
+            enz_chunks: dict[str, tuple[str, ...]] = {}
+            for enz in enz_names:
+                ch = resolve_enzyme_sequences(enz)
+                enz_chunks[enz] = ch
+                enz_seq_bag.extend(ch)
+            enc_pooled, _ = model._encode_all((), aux_seqs=enz_seq_bag)
+            enz_vecs_list: list[torch.Tensor] = []
+            for enz in enz_names:
+                ev = model.ctx_encoder._pool_protein_chunks(enz_chunks[enz], enc_pooled)
+                enz_vecs_list.append(
+                    ev.to(device=dev, dtype=dt)
+                    if ev is not None
+                    else model.default_enzyme_vec.to(device=dev, dtype=dt)
+                )
+            enz_mat = torch.stack(enz_vecs_list, dim=0)  # (E, d)
+            n_sel, d = z_proc.shape
+            n_enz = enz_mat.size(0)
+            zp_grid = z_proc.unsqueeze(1).expand(n_sel, n_enz, d)
+            if z_proc_endo is not None:
+                from ..data.assay_routing import is_endolysosomal_enzyme
+
+                endo_enz_flags = [is_endolysosomal_enzyme(enz) for enz in enz_names]
+                if any(endo_enz_flags):
+                    endo_enz_mask = torch.tensor(endo_enz_flags, dtype=torch.bool, device=dev).view(
+                        1, n_enz, 1
+                    )
+                    zp_grid = torch.where(
+                        endo_enz_mask, z_proc_endo.unsqueeze(1).expand(n_sel, n_enz, d), zp_grid
+                    )
+            zp_e = zp_grid.reshape(n_sel * n_enz, d)
+            ez_e = enz_mat.unsqueeze(0).expand(n_sel, n_enz, d).reshape(n_sel * n_enz, d)
+            z_pe = model.proc_enzyme_node(zp_e, ez_e)
+            e_clv = model.output_types.embed_canonical("processing_cleavage", device=dev, dtype=dt)
+            logits_flat, _ = model.readout(z_pe, e_clv.unsqueeze(0).expand(n_sel * n_enz, -1))
+            s_mat = logits_flat.view(n_sel, n_enz).float() * inv_temp
+            tgt = torch.tensor(targets_l, dtype=torch.long, device=dev)
+            loss_parts.append(F.cross_entropy(s_mat, tgt).to(dtype=dt))
+            acc_parts.append((s_mat.argmax(dim=-1) == tgt).float().mean().detach())
+            total_sel += n_sel
+
+    if not loss_parts:
+        return None, {}
+    loss = torch.stack(loss_parts).mean()
+    acc_t = torch.stack(acc_parts).mean().detach()
     return loss, _finalize_aux_metrics(
         {
             "loss_enzyme_contrast": loss.detach(),
             "enzyme_contrast_acc": acc_t,
-            "enzyme_contrast_n": float(n_sel),
+            "enzyme_contrast_n": float(total_sel),
         },
         defer_metric_sync=defer_metric_sync,
     )
@@ -3220,6 +3277,108 @@ class StageAnchorRegularizer:
         return (total / float(numel)).to(dtype=dt)
 
 
+def compute_v8_fast_peptide_ms_loss(
+    model: PrestoV8,
+    rows: Sequence[Observation],
+    *,
+    defer_metric_sync: bool = False,
+) -> tuple[torch.Tensor | None, dict[str, Any]]:
+    """Fast MHC-free peptide-only MS supervision (bulk digests, MS1, LC-RT, TIMS 1/K0)."""
+    if not rows:
+        return None, {}
+    out = model.forward_peptide_ms_batch(rows)
+    mu: torch.Tensor = out["primary_mu"]
+    dev = mu.device
+    dt = mu.dtype
+
+    ms_i: list[int] = []
+    ms_y: list[float] = []
+    ms_w: list[float] = []
+    msc_i: list[int] = []
+    msc_y: list[float] = []
+    msc_g: list[tuple[Any, ...] | None] = []
+    ms_im_i: list[int] = []
+    ms_im_y: list[float] = []
+    ms_im_w: list[float] = []
+    ms_rt_i: list[int] = []
+    ms_rt_g: list[tuple[Any, ...] | None] = []
+
+    for idx, row in enumerate(rows):
+        if row.value is None:
+            continue
+        ep = row.endpoint
+        w = _row_precision_weight(row)
+        if ep in _MS_DETECT_EPS:
+            ms_i.append(idx)
+            ms_y.append(observation_target(row))
+            ms_w.append(w)
+        elif ep.startswith("ms_quantity:"):
+            gk = (row.source, _row_sample_group_token(row) or row.source, ep)
+            msc_i.append(idx)
+            msc_y.append(float(row.value))
+            msc_g.append(gk)
+            if ep == "ms_quantity:ion_mobility":
+                ms_im_i.append(idx)
+                ms_im_y.append(float(row.value))
+                ms_im_w.append(w)
+            elif ep == "ms_quantity:retention_time":
+                ms_rt_i.append(idx)
+                ms_rt_g.append(gk)
+
+    parts: list[torch.Tensor] = []
+    if ms_i:
+        p = mu[torch.tensor(ms_i, dtype=torch.long, device=dev)]
+        y = torch.tensor(ms_y, device=dev, dtype=dt)
+        w_t = torch.tensor(ms_w, device=dev, dtype=dt)
+        denom = float(sum(ms_w))
+        if denom > 0.0:
+            parts.append(
+                _weighted_sum_over(
+                    F.binary_cross_entropy_with_logits(p, y, reduction="none"), w_t, denom
+                )
+            )
+    if msc_i:
+        p_c = mu[torch.tensor(msc_i, dtype=torch.long, device=dev)]
+        y_c = torch.tensor(msc_y, device=dev, dtype=dt)
+        cs, cc = _within_study_pearson_terms(p_c, y_c, msc_g)
+        if cs is not None and cc > 0:
+            parts.append(0.5 * (cs / float(cc)))
+    if ms_im_i:
+        p_im = mu[torch.tensor(ms_im_i, dtype=torch.long, device=dev)].float()
+        y_im = torch.tensor(ms_im_y, device=dev, dtype=torch.float32)
+        w_im = torch.tensor(ms_im_w, device=dev, dtype=torch.float32)
+        denom_im = float(sum(ms_im_w))
+        if denom_im > 0.0:
+            phys_im = bool(getattr(model.config, "physical_mz_im", False))
+            im_reg = (15.0 if phys_im else 10.0) * F.smooth_l1_loss(
+                p_im, y_im, reduction="none", beta=0.02 if phys_im else 0.05
+            )
+            parts.append(_weighted_sum_over(im_reg, w_im, denom_im).to(dtype=dt))
+    if ms_rt_i:
+        by_rt: dict[tuple[Any, ...], list[int]] = {}
+        for pos_k, gk in enumerate(ms_rt_g):
+            if gk is not None:
+                by_rt.setdefault(gk, []).append(ms_rt_i[pos_k])
+        rt_anc: list[torch.Tensor] = []
+        for idxs in by_rt.values():
+            if len(idxs) < 3:
+                continue
+            pr = mu[torch.tensor(idxs, dtype=torch.long, device=dev)].float()
+            pr_mean = pr.mean()
+            pr_std = torch.sqrt(pr.var(unbiased=False).clamp_min(1e-6))
+            rt_anc.append(pr_mean.pow(2) + (pr_std - 1.0).pow(2))
+        if rt_anc:
+            parts.append((0.05 * torch.stack(rt_anc).mean()).to(dtype=dt))
+
+    if not parts:
+        return None, {}
+    loss = torch.stack(parts).sum()
+    return loss, _finalize_aux_metrics(
+        {"loss_fast_peptide_ms": loss.detach(), "fast_peptide_ms_n": float(len(rows))},
+        defer_metric_sync=defer_metric_sync,
+    )
+
+
 def train_step_v8(
     model: PrestoV8,
     optimizer: torch.optim.Optimizer,
@@ -3272,6 +3431,8 @@ def train_step_v8(
     indirect_ms_config: Any | None = None,
     indirect_assay_batch: Any | None = None,
     indirect_assay_config: Any | None = None,
+    fast_peptide_ms_rows: Sequence[Observation] = (),
+    fast_peptide_ms_weight: float = 0.35,
     stage_anchor: StageAnchorRegularizer | None = None,
     stage_anchor_weight: float = 0.0,
     max_grad_norm: float = 5.0,
@@ -3280,6 +3441,7 @@ def train_step_v8(
     use_fp16: bool = False,
     grad_scaler: Any | None = None,
     famo_balancer: FAMOBalancer | None = None,
+    collated_batch: Any | None = None,
 ) -> dict[str, float]:
     """Execute one exact-parity microbatched V8 gradient step with unified FAMO & bf16/fp16 AMP."""
     model.train()
@@ -3316,7 +3478,8 @@ def train_step_v8(
     )
     chunks = _pack_v8_atomic_microbatches(rows, micro_batch_max_rows)
     agg: dict[str, float] = {}
-    for ch in chunks:
+    for ch_idx, ch in enumerate(chunks):
+        use_coll = collated_batch if (len(chunks) == 1 and ch_idx == 0) else None
         with amp_ctx:
             lc, mc = _compute_v8_chunk(
                 model,
@@ -3334,6 +3497,7 @@ def train_step_v8(
                 binder_reg_entropy_open_only=binder_reg_entropy_open_only,
                 tobit_beta_nll=tobit_beta_nll,
                 ms_physics_direct_weight=ms_physics_direct_weight,
+                collated_batch=use_coll,
             )
         _backward(lc)
         for k, v in mc.items():
@@ -3627,6 +3791,17 @@ def train_step_v8(
     if phase2_total is not None:
         _backward(phase2_total)
 
+    if fast_peptide_ms_rows and float(fast_peptide_ms_weight) > 0.0:
+        with amp_ctx:
+            fp_l, fp_m = compute_v8_fast_peptide_ms_loss(
+                model, fast_peptide_ms_rows, defer_metric_sync=True
+            )
+            w_fp = (float(fast_peptide_ms_weight) * fp_l) if fp_l is not None else None
+        if w_fp is not None:
+            _backward(w_fp)
+            _record_aux_metrics(fp_m)
+            deferred_total_terms.append(w_fp.detach().float().reshape(()))
+
     if use_scaler and has_grad and grad_scaler is not None:
         grad_scaler.unscale_(optimizer)
     agg.update(v8_stage_grad_norms(model))
@@ -3716,6 +3891,7 @@ def _classify_v8_param(
     ms_ded_prefixes = (
         "ms_backbone.",
         "ms_seq_encoder.",
+        "lab_digestion_head.",
     )
     q14_prefixes = (
         "flank_",

@@ -34,6 +34,7 @@ CANONICAL_STREAM_NAMES: frozenset[str] = frozenset(
         "class2_tcell_response",
         "paired_tcr_recognition",
         "antigen_processing_cleavage",
+        "mapp_proteasome_ms",
         "bulk_proteomics_digests",
         "apc_perturbation_contrasts",
         "yeast_display_binding",

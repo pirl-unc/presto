@@ -37,7 +37,12 @@ NEGATIVE_BINARY_STATUS_TOKENS: frozenset[str] = BELOW_LOD_STATUS_TOKENS | frozen
 )
 
 PRESENCE_ONLY_ENDPOINTS: frozenset[str] = frozenset(
-    {"elution_observation", "untyped_mhc_ms_observation", "bulk_observation"}
+    {
+        "elution_observation",
+        "elution_processing_observation",
+        "untyped_mhc_ms_observation",
+        "bulk_observation",
+    }
 )
 
 MEASURED_BINARY_ENDPOINTS: frozenset[str] = frozenset(

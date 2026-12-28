@@ -1,0 +1,61 @@
+{
+  "device": "mps",
+  "torch_version": "2.16.0",
+  "model_params": 11080853,
+  "lab_digestion_head_params": 32350,
+  "benchmarks": [
+    {
+      "kind": "full_forward_bs128",
+      "total_rows": 739,
+      "unique_pairs": 1041,
+      "unique_alleles": 45,
+      "cpu_pre_collate_ms": 23.2,
+      "uncollated_forward_ms": 937.2,
+      "collated_forward_ms": 803.6,
+      "gpu_thread_saved_ms": 133.6,
+      "gpu_thread_speedup": 1.166,
+      "max_abs_parity_err": 9.5367431640625e-07
+    },
+    {
+      "kind": "full_forward_bs256",
+      "total_rows": 1343,
+      "unique_pairs": 2068,
+      "unique_alleles": 45,
+      "cpu_pre_collate_ms": 58.2,
+      "uncollated_forward_ms": 1421.5,
+      "collated_forward_ms": 1040.6,
+      "gpu_thread_saved_ms": 380.8,
+      "gpu_thread_speedup": 1.366,
+      "max_abs_parity_err": 9.5367431640625e-07
+    },
+    {
+      "kind": "cpu_prefetch_collate_bs1024",
+      "total_rows": 4953,
+      "unique_pairs": 8194,
+      "unique_alleles": 45,
+      "cpu_pre_collate_ms": 278.6
+    },
+    {
+      "kind": "cpu_prefetch_collate_bs2048",
+      "total_rows": 9804,
+      "unique_pairs": 16340,
+      "unique_alleles": 45,
+      "cpu_pre_collate_ms": 436.8
+    },
+    {
+      "kind": "cpu_prefetch_collate_bs4096",
+      "total_rows": 19510,
+      "unique_pairs": 32655,
+      "unique_alleles": 45,
+      "cpu_pre_collate_ms": 1013.8
+    },
+    {
+      "kind": "fast_peptide_ms_1024",
+      "total_rows": 1024,
+      "full_forward_batch_ms": 508.7,
+      "fast_peptide_ms_batch_ms": 176.1,
+      "speedup": 2.889,
+      "max_abs_parity_err": 0.0
+    }
+  ]
+}

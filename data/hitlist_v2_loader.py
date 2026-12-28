@@ -1614,7 +1614,13 @@ def load_hitlist_v2_release(
                         )
                     _add_stream("ms_ion_mobility", im_tbl)
 
-    # 2. bulk_ms_peptides -> bulk_proteomics_digests (strictly MHC-free) + optional RT/IM
+    # 2. bulk_ms_peptides -> clean 3-way biological split (all strictly MHC-free):
+    #    (a) ms_prep_protocol == "synthetic_library" (ProteomeTools MS1, SureQuant):
+    #        -> stream "ms1_detectability" (endpoint="ms_response", pos & neg!)
+    #    (b) ms_prep_protocol == "mapp" (endogenous cellular 20S proteasome IP):
+    #        -> stream "mapp_proteasome_ms" (elution_processing_observation, proteasome)
+    #    (c) ms_prep_protocol in ("enzymatic_digest", "unknown", "") (lab digests):
+    #        -> stream "bulk_proteomics_digests" (endpoint="bulk_observation")
     if pol.load_bulk_ms:
         bulk_raw = _read_v2_fact(rel, "bulk_ms_peptides", sample_ids=sample_ids_arr)
         if bulk_raw is not None and int(bulk_raw.num_rows) > 0:
@@ -1632,36 +1638,121 @@ def load_hitlist_v2_release(
             bulk, n_bflk = pmap_idx.attach_to_table(bulk)
             receipt["flanks_joined_rows"]["bulk_ms_peptides"] = n_bflk
             if int(bulk.num_rows) > 0:
+                n_all_b = int(bulk.num_rows)
                 b_det = (
                     pc.fill_null(bulk["detected"].cast(pa.bool_()), True)
                     if "detected" in bulk.schema.names
-                    else pa.array([True] * int(bulk.num_rows), type=pa.bool_())
+                    else pa.array([True] * n_all_b, type=pa.bool_())
                 )
                 b_prim = (
                     pc.fill_null(bulk["is_primary_precursor"].cast(pa.bool_()), True)
                     if "is_primary_precursor" in bulk.schema.names
-                    else pa.array([True] * int(bulk.num_rows), type=pa.bool_())
+                    else pa.array([True] * n_all_b, type=pa.bool_())
                 )
-                b_keep = bulk.filter(pc.and_(b_det, b_prim)).combine_chunks()
-                if int(b_keep.num_rows) > 0:
-                    nb = int(b_keep.num_rows)
-                    b_keep = b_keep.append_column(
-                        "endpoint", pa.array(["bulk_observation"] * nb, type=pa.string())
-                    )
-                    b_keep = b_keep.append_column("value", pa.array([1.0] * nb, type=pa.float64()))
-                    b_keep = b_keep.append_column(
-                        "unit", pa.array(["binary"] * nb, type=pa.string())
-                    )
-                    b_keep = b_keep.append_column(
-                        "qualifier", pa.array(["="] * nb, type=pa.string())
-                    )
-                    if "is_below_lod" in b_keep.schema.names:
-                        b_keep = b_keep.set_column(
-                            b_keep.schema.get_field_index("is_below_lod"),
-                            "is_below_lod",
-                            pa.array([False] * nb, type=pa.bool_()),
+                prep_l = (
+                    pc.utf8_lower(
+                        pc.utf8_trim_whitespace(
+                            pc.fill_null(bulk["ms_prep_protocol"].cast(pa.string()), "")
                         )
+                    )
+                    if "ms_prep_protocol" in bulk.schema.names
+                    else pa.array([""] * n_all_b, type=pa.string())
+                )
+                is_synth = pc.is_in(
+                    prep_l, value_set=pa.array(["synthetic_library", "synthetic_assay"])
+                )
+                is_mapp = pc.is_in(prep_l, value_set=pa.array(["mapp", "mapp_proteasome_ip"]))
+                is_lab_bulk = pc.and_(pc.invert(is_synth), pc.invert(is_mapp))
+
+                def _set_or_append_col(tbl_in: Any, name: str, arr: Any) -> Any:
+                    if name in tbl_in.schema.names:
+                        return tbl_in.set_column(tbl_in.schema.get_field_index(name), name, arr)
+                    return tbl_in.append_column(name, arr)
+
+                # (a) Synthetic peptide libraries -> pure MS flyability (ms_response, pos + neg!)
+                synth_tbl = bulk.filter(pc.and_(b_prim, is_synth)).combine_chunks()
+                n_synth_pos = 0
+                n_synth_neg = 0
+                if int(synth_tbl.num_rows) > 0:
+                    ns = int(synth_tbl.num_rows)
+                    s_det_b = (
+                        pc.fill_null(synth_tbl["detected"].cast(pa.bool_()), True)
+                        if "detected" in synth_tbl.schema.names
+                        else pa.array([True] * ns, type=pa.bool_())
+                    )
+                    s_vals = pc.if_else(s_det_b, pa.scalar(1.0), pa.scalar(0.0)).cast(pa.float64())
+                    n_synth_pos = int(pc.sum(s_det_b).as_py() or 0)
+                    n_synth_neg = ns - n_synth_pos
+                    synth_tbl = _set_or_append_col(
+                        synth_tbl, "endpoint", pa.array(["ms_response"] * ns, type=pa.string())
+                    )
+                    synth_tbl = _set_or_append_col(synth_tbl, "value", s_vals)
+                    synth_tbl = _set_or_append_col(
+                        synth_tbl, "unit", pa.array(["binary"] * ns, type=pa.string())
+                    )
+                    synth_tbl = _set_or_append_col(
+                        synth_tbl, "qualifier", pa.array(["="] * ns, type=pa.string())
+                    )
+                    synth_tbl = _set_or_append_col(
+                        synth_tbl, "is_below_lod", pa.array([False] * ns, type=pa.bool_())
+                    )
+                    _add_stream("ms1_detectability", synth_tbl)
+
+                # (b) Endogenous MAPP 20S proteasome IP -> cytosolic proteasome + MS detectability
+                mapp_tbl = bulk.filter(pc.and_(pc.and_(b_det, b_prim), is_mapp)).combine_chunks()
+                n_mapp = int(mapp_tbl.num_rows)
+                if n_mapp > 0:
+                    mapp_tbl = _set_or_append_col(
+                        mapp_tbl,
+                        "endpoint",
+                        pa.array(["elution_processing_observation"] * n_mapp, type=pa.string()),
+                    )
+                    mapp_tbl = _set_or_append_col(
+                        mapp_tbl,
+                        "digestion_enzyme",
+                        pa.array(["proteasome"] * n_mapp, type=pa.string()),
+                    )
+                    mapp_tbl = _set_or_append_col(
+                        mapp_tbl, "value", pa.array([1.0] * n_mapp, type=pa.float64())
+                    )
+                    mapp_tbl = _set_or_append_col(
+                        mapp_tbl, "unit", pa.array(["binary"] * n_mapp, type=pa.string())
+                    )
+                    mapp_tbl = _set_or_append_col(
+                        mapp_tbl, "qualifier", pa.array(["="] * n_mapp, type=pa.string())
+                    )
+                    mapp_tbl = _set_or_append_col(
+                        mapp_tbl, "is_below_lod", pa.array([False] * n_mapp, type=pa.bool_())
+                    )
+                    _add_stream("mapp_proteasome_ms", mapp_tbl)
+
+                # (c) Laboratory protease digests -> LabDigestionHead + MS detectability
+                b_keep = bulk.filter(pc.and_(pc.and_(b_det, b_prim), is_lab_bulk)).combine_chunks()
+                nb = int(b_keep.num_rows)
+                if nb > 0:
+                    b_keep = _set_or_append_col(
+                        b_keep, "endpoint", pa.array(["bulk_observation"] * nb, type=pa.string())
+                    )
+                    b_keep = _set_or_append_col(
+                        b_keep, "value", pa.array([1.0] * nb, type=pa.float64())
+                    )
+                    b_keep = _set_or_append_col(
+                        b_keep, "unit", pa.array(["binary"] * nb, type=pa.string())
+                    )
+                    b_keep = _set_or_append_col(
+                        b_keep, "qualifier", pa.array(["="] * nb, type=pa.string())
+                    )
+                    b_keep = _set_or_append_col(
+                        b_keep, "is_below_lod", pa.array([False] * nb, type=pa.bool_())
+                    )
                     _add_stream("bulk_proteomics_digests", b_keep)
+
+                receipt["bulk_ms_protocol_split"] = {
+                    "lab_enzymatic_digests": nb,
+                    "mapp_proteasome_ms": n_mapp,
+                    "synthetic_ms1_pos": n_synth_pos,
+                    "synthetic_ms1_neg": n_synth_neg,
+                }
 
     # 3. pmhc_assays -> quant affinity (I/II), qual binding (I/II), stability, yeast display
     use_il_yeast = is_val_req and ("yeast_display_binding" in il_holdout_set)

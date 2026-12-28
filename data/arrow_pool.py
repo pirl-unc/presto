@@ -149,6 +149,7 @@ _MHC_FREE_ENDPOINTS: frozenset[str] = frozenset(
         "ms_response",
         "proteasome_observation",
         "digest_observation",
+        "elution_processing_observation",
         "tap_transport",
         "tap_ic50",
         "bulk_observation",

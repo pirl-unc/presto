@@ -466,6 +466,7 @@ def resolve_assay_route(
 
     if ep in (
         "elution_observation",
+        "elution_processing_observation",
         "untyped_mhc_ms_observation",
         "bulk_observation",
         "ms_response",
@@ -484,12 +485,14 @@ def resolve_assay_route(
             eff_ep = "tcell_response"
         is_ms = eff_ep in (
             "elution_observation",
+            "elution_processing_observation",
             "untyped_mhc_ms_observation",
             "bulk_observation",
             "ms_response",
         )
         is_proc = eff_ep in (
             "elution_observation",
+            "elution_processing_observation",
             "untyped_mhc_ms_observation",
             "bulk_observation",
             "digest_observation",
@@ -503,7 +506,11 @@ def resolve_assay_route(
             else (
                 "ms_physics"
                 if eff_ep == "ms_response"
-                else ("cytosolic_processing" if is_proc and not is_ms else "surface_presentation")
+                else (
+                    "cytosolic_processing"
+                    if ((is_proc and not is_ms) or eff_ep == "elution_processing_observation")
+                    else "surface_presentation"
+                )
             )
         )
         return AssayRouteDecision(

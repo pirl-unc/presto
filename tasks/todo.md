@@ -1,3 +1,19 @@
+# 2026-12-27 Dedicated Lab Digestion Head, MAPP Routing, H100 Acceleration & Tensor-Native Collation (`feat/tensor-collation-and-lab-digestion`)
+
+Spec: [2026-12-27_lab-digestion-and-tensor-collation.md](../experiments/agents/claude/plans/2026-12-27_lab-digestion-and-tensor-collation.md)
+
+- [x] **Step 1 — Upfront Audit & Spec:** Audited live `v15` `bulk_ms_peptides.parquet` (`2.05M` `enzymatic_digest` Bekker-Jensen 4-protease, `209k` endogenous `mapp` proteasome IP, `72.9k / 6.1k` `synthetic_library` ProteomeTools MS1), diagnosed `HeteroscedasticAssayReadout` Dynamo `recompile_limit=32` root cause (`prior_bias` `requires_grad` + `e_mod=None` mismatch), and wrote spec.
+- [x] **Step 2 — `LabDigestionHead` + 3-Way Bulk MS Split (`models/lab_digestion.py`, `data/hitlist_v2_loader.py`, `models/presto_v8.py`, `training/train_v8.py`, `scripts/runplz_presto_v6.py`):** Implemented isolated `32,350`-param scissile-boundary `LabDigestionHead`, opt-in `--separate-lab-digestion`, 3-way `bulk_ms_peptides` split (`bulk_proteomics_digests`: `2,048,019` / `mapp_proteasome_ms`: `209,132` / `ms1_detectability`: `78,963` [`72,852` pos + `6,111` neg]), isolated enzyme-contrast loss, and strict gradient-routing tests (`7/7` passing incl. live `v15` `verify_integrity=True`).
+- [x] **Step 3 — Dynamo Zero-Recompile Fix + Cadence & Fast Peptide-Only MS + `H100!` Profiler (`Option B`):** Fixed `HeteroscedasticAssayReadout` compiled cores (`<= 4` graphs, `0` post-warmup recompiles), implemented `PrestoV8.forward_peptide_ms_batch` (`2.89×` speedup, `0.0` max error) + `compute_v8_fast_peptide_ms_loss`, wired `--aux-every-k-steps` & `--fast-peptide-ms-batch-size`, and created `scripts/modal_profile_v15_step.py` (live Modal `H100!` run blocked by workspace spend limit `ac-jIp1WeMGmxkiXzdiWB5ltd`).
+- [x] **Step 4 — Tensor-Native Collation (`data/tensor_batch.py` + `PrestoV8.forward_collated`, `Option C`):** Implemented pinned `CollatedV8Batch` async CPU pre-collation in `StepPrefetcher` + LRU-cached IMGT surface alignment + `--use-tensor-collation`, passing strict `<1e-5` output, parameter-gradient, and post-`AdamW.step()` weight parity tests across all 22 endpoints (`2/2` passing).
+- [x] **Step 5 — Local MPS/CPU Benchmark, Registry Closure & Final Verification:** Measured `1.17×` (`bs=128`, `9.54e-7` err) and `1.37×` (`bs=256`, `-380.8 ms` GPU-thread saved vs `58.2 ms` async CPU collation) MPS forward speedups plus `278.6 / 436.8 / 1,013.8 ms` async CPU pre-collation at `bs=1024/2048/4096` and `2.89×` fast peptide-MS speedup (`0.0` err); registered under `experiments/2026-12-28_0410_antigravity_v15-tensor-collation-and-lab-digestion/` + `experiments/experiment_log.md` (`test_accessed = False`); verified `15/15` files clean on `ruff` & `ty --error-on-warning` and `85/85` pytest passing across 7 suites.
+
+**Review:**
+- **Zero-overlap parallel track with Codex PR `#283`:** All new logic lives in standalone modules (`models/lab_digestion.py`, `data/tensor_batch.py`) behind opt-in flags defaulting to `False` (`--separate-lab-digestion`, `--use-tensor-collation`, `--aux-every-k-steps`, `--fast-peptide-ms-batch-size`), keeping `forward_batch`, `predict_panel()`, and legacy checkpoints 100% compatible.
+- **Action needed for live `H100!` profiling:** Raise Modal spend limit on workspace `ac-jIp1WeMGmxkiXzdiWB5ltd` and run `MODAL_IMAGE_BUILDER_VERSION=2025.06 PRESTO_MODAL_GPU=H100! modal run scripts/modal_profile_v15_step.py --include-collated`.
+
+---
+
 # 2026-12-27 Wave I Standalone `v15` (`SCHEMA_VERSION = 6`) Tier-1 Screen (`I0`–`I12`) & Post-`v15` All-Atom PTM Plan (`#281`)
 
 Specs: [2026-12-27_wave-i-v15-tier1-screen.md](../experiments/agents/claude/plans/2026-12-27_wave-i-v15-tier1-screen.md) · [2026-12-27_all-atom-ptm-and-shared-capacity-plan.md](../experiments/agents/claude/plans/2026-12-27_all-atom-ptm-and-shared-capacity-plan.md) · Handoff: [handoff_wave_i_v15_2026-12-27.md](handoff_wave_i_v15_2026-12-27.md)
