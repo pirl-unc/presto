@@ -504,3 +504,99 @@ def test_arrow_nested_set_sister_sampler_end_to_end(tmp_path: Path) -> None:
     for lo, hi in pairs:
         assert len(lo.peptide) < len(hi.peptide)
         assert lo.peptide in hi.peptide
+
+
+@pytest.mark.parametrize(
+    "lengths", [[13, 13, 13], [8, 8, 10, 14, 42], [15, 8, 9, *range(42, 4, -1), 12, 8]]
+)
+def test_register_layout_projection_and_gradients(lengths):
+    from presto.models.groove_geometry import unified_candidates_v2_cached
+    from presto.models.register_layout import RegisterLayout
+
+    torch.manual_seed(48)
+    peptides = ["A" * length for length in lengths]
+    layout = RegisterLayout.build(peptides, torch.device("cpu"))
+    if lengths == sorted(lengths):
+        assert layout.pair_order.numel() == layout.restore_order.numel() == 0
+    expected = [
+        (i, start, len(core))
+        for i, peptide in enumerate(peptides)
+        for start, core, _ in unified_candidates_v2_cached(peptide)
+    ]
+    assert (
+        list(
+            zip(
+                layout.pair_ids.tolist(),
+                layout.expand(layout.starts).tolist(),
+                layout.expand(layout.lengths).tolist(),
+                strict=True,
+            )
+        )
+        == expected
+    )
+    assert layout.starts.numel() == sum(
+        len(unified_candidates_v2_cached("A" * length)) for length in set(lengths)
+    )
+
+    width = max(lengths)
+    states = torch.randn(len(peptides), width, 19, dtype=torch.float64, requires_grad=True)
+    mask = torch.arange(width)[None, :] < layout.peptide_lengths[:, None]
+    weights = torch.randn(len(mask), 11, width, dtype=states.dtype) * mask[:, None, :]
+    dense = torch.bmm(layout.expand(weights), states.index_select(0, layout.pair_ids))
+    grouped = layout.project(states, weights)
+    torch.testing.assert_close(grouped, dense)
+    gradient = torch.randn_like(dense)
+    torch.testing.assert_close(
+        torch.autograd.grad(grouped, states, gradient),
+        torch.autograd.grad(dense, states, gradient),
+    )
+
+
+@pytest.mark.parametrize("arch", ["sliding_softpocket_fixed", "sliding_bidirectional"])
+def test_register_head_does_not_copy_peptides_per_span(arch, monkeypatch):
+    from presto.models.register_layout import RegisterLayout, spans_for_length
+
+    model = _make_model(q0_arch=arch).train()
+    lengths = [12, 42, 9, 8, 16, 12, 15, 5, 13]
+    mhc = (_mhc_c1(), _mhc_c2())
+    rows = [
+        Observation(
+            observation_id=str(i),
+            source="fixture",
+            endpoint="ic50",
+            peptide=("ACDEFGHIKLMNPQRSTVWY" * 3)[i : i + length],
+            mhc=mhc,
+        )
+        for i, length in enumerate(lengths)
+    ]
+    candidates = len(mhc) * sum(len(spans_for_length(n)) for n in lengths)
+    original = torch.Tensor.index_select
+
+    def check_gather(tensor, dim, index):
+        if dim == 0 and tensor.ndim == 3 and tensor.shape[1] == max(lengths):
+            assert index.numel() != candidates, "Replicated a padded peptide for every register"
+        return original(tensor, dim, index)
+
+    def evaluate():
+        model.zero_grad(set_to_none=True)
+        torch.manual_seed(428)
+        out = model.forward_batch(rows, compute_receptors=False)
+        info = out["q0"]["reg_info"]
+        assert info["cand_probs"].numel() == candidates
+        loss = out["primary_mu"].mean() + info["cand_probs"].square().mean()
+        loss.backward()
+        return (
+            out["primary_mu"].detach(),
+            info["cand_probs"].detach(),
+            {name: p.grad for name, p in model.named_parameters() if p.grad is not None},
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.Tensor, "index_select", check_gather)
+        grouped = evaluate()
+
+    def dense(layout, states, weights):
+        return torch.bmm(layout.expand(weights), states.index_select(0, layout.pair_ids))
+
+    monkeypatch.setattr(RegisterLayout, "project", dense)
+    torch.testing.assert_close(grouped, evaluate(), rtol=1e-5, atol=1e-5)

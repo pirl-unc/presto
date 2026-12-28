@@ -34,6 +34,7 @@ from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint as _grad_checkpoint
 
 from .execution_policy import FixedBucketPadder, resolve_binding_compute_policy
+from .register_layout import RegisterLayout
 
 # 12 interpretable structural roles exposed in predict_panel() and binding_register
 BINDING_ROLE_NAMES: tuple[str, ...] = (
@@ -321,6 +322,8 @@ class PFRGrooveRimAttention(nn.Module):
         ends_f: torch.Tensor,
         pfr_n_scale: torch.Tensor,
         pfr_c_scale: torch.Tensor,
+        *,
+        layout: RegisterLayout | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return ``(z_n_pfr [C, d], z_c_pfr [C, d])`` attending directly into MHC groove."""
         n_p, max_p, d = p_bank.shape
@@ -396,6 +399,9 @@ class PFRGrooveRimAttention(nn.Module):
         w_c = c_mask.float() * torch.exp(-0.35 * (dist_c - 1.0).clamp_min(0.0))
         n_cnt = n_mask.float().sum(dim=1, keepdim=True)
         c_cnt = c_mask.float().sum(dim=1, keepdim=True)
+        if layout is not None:
+            n_cnt = layout.expand(n_cnt)
+            c_cnt = layout.expand(c_cnt)
         has_n = (n_cnt > 0.5).to(dtype=dt)
         has_c = (c_cnt > 0.5).to(dtype=dt)
         w_n_norm = (w_n / w_n.sum(dim=1, keepdim=True).clamp_min(1e-6)).to(dtype=dt)
@@ -403,7 +409,14 @@ class PFRGrooveRimAttention(nn.Module):
         n_len_emb = self.n_dist_proj(torch.log1p(n_cnt).to(dtype=dt))
         c_len_emb = self.c_dist_proj(torch.log1p(c_cnt).to(dtype=dt))
 
-        # Gather pair-level p_rim in chunks to avoid (C, L, d) peak blowup
+        if layout is not None:
+            pooled = layout.project(p_rim, torch.stack((w_n_norm, w_c_norm), dim=1))
+            return (
+                (self.n_fuse(pooled[:, 0]) + n_len_emb) * has_n * pfr_n_scale.unsqueeze(-1),
+                (self.c_fuse(pooled[:, 1]) + c_len_emb) * has_c * pfr_c_scale.unsqueeze(-1),
+            )
+
+        # Custom callers can supply arbitrary spans outside the shared templates.
         n_c = c_pair_t.size(0)
         cs = 2048
         zn_parts: list[torch.Tensor] = []

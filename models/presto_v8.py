@@ -61,7 +61,7 @@ from .execution_policy import (
     V8CompileRegistry,
     resolve_binding_compute_policy,
 )
-from .groove_geometry import unified_candidates_v2_cached
+from .register_layout import RegisterLayout, spans_for_length
 from .binding_interfaces import (
     BINDING_ROLE_NAMES,
     BidirectionalInducedFitBlock,
@@ -217,13 +217,8 @@ class _PreLNJointBlock(nn.Module):
         return x
 
 
-@lru_cache(maxsize=128)
-def _unified_spans_for_len(lp: int) -> tuple[tuple[int, int], ...]:
-    """Cached ``((start, core_len), ...)`` spans for peptide length ``lp`` (zero slicing)."""
-    if lp < 5:
-        return ((0, lp),)
-    cands = unified_candidates_v2_cached("A" * lp)
-    return tuple((int(st), len(core)) for st, core, _ in cands)
+# Retain the length helper for register-level presentation callers.
+_unified_spans_for_len = spans_for_length
 
 
 class _PreLNCrossAttnBlock(nn.Module):
@@ -705,7 +700,7 @@ class _DirectPocketBilinearModule(nn.Module):
 
     def _direct_bilinear_chunk(
         self,
-        cw_ch: torch.Tensor,
+        cw_ch: torch.Tensor | None,
         p_emb: torch.Tensor,
         pair_ch: torch.Tensor,
         m_slot_t: torch.Tensor,
@@ -715,9 +710,9 @@ class _DirectPocketBilinearModule(nn.Module):
         open_avg_u: torch.Tensor | None,
         inv_sr: float,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        dt = cw_ch.dtype
-        cnt = cw_ch.size(0)
-        pc_ch = torch.bmm(cw_ch, p_emb.index_select(0, pair_ch))  # (cnt, M, R)
+        pc_ch = p_emb if cw_ch is None else torch.bmm(cw_ch, p_emb.index_select(0, pair_ch))
+        dt = p_emb.dtype
+        cnt = pc_ch.size(0)
         ms_ch = m_slot_t.index_select(0, al_ch)  # (cnt, M, R, G)
         e_cmg = torch.einsum("cmr,cmrg->cmg", pc_ch, ms_ch) * inv_sr
         z_ch = self.out_proj(e_cmg.reshape(cnt, -1)).to(dtype=dt)
@@ -748,12 +743,15 @@ class _DirectPocketBilinearModule(nn.Module):
         cg_w_shared: torch.Tensor | None = None,
         open_avg_u: torch.Tensor | None = None,
         chunk_size: int = 1024,
+        layout: RegisterLayout | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return ``(z_direct: (C, d), e_direct: (C,) float32)`` with zero allele Python loops."""
-        n_c = core_w.size(0)
+        n_c = pair_idx.numel()
         dt = core_w.dtype
         inv_sr = 1.0 / math.sqrt(float(self.rank))
         p_emb = self.pep_emb(p_raw_ids).to(dtype=dt)  # (N_pairs, L, R)
+        if layout is not None:
+            p_emb = layout.project(p_emb, core_w)
         m_emb = self.mhc_emb(g_aa_ids).to(dtype=dt)  # (U_al, G, R)
         # Pre-transpose per unique allele: (U_al, M, R, G) (~2-5 MB total)
         m_slot_t = (
@@ -766,7 +764,7 @@ class _DirectPocketBilinearModule(nn.Module):
         use_ckpt = bool(self.training and n_c > 4096 and torch.is_grad_enabled())
         if n_c <= cs and not use_ckpt:
             return self._direct_bilinear_chunk(
-                core_w,
+                core_w if layout is None else None,
                 p_emb,
                 pair_idx,
                 m_slot_t,
@@ -781,14 +779,15 @@ class _DirectPocketBilinearModule(nn.Module):
         e_parts: list[torch.Tensor] = []
         for s0 in range(0, n_c, cs):
             s1 = min(n_c, s0 + cs)
-            cw_ch = core_w[s0:s1]
+            cw_ch = core_w[s0:s1] if layout is None else None
+            p_ch = p_emb if layout is None else p_emb[s0:s1]
             pair_ch = pair_idx[s0:s1]
             al_ch = al_idx[s0:s1]
             if use_ckpt:
                 z_ch, e_ch = _grad_checkpoint(
                     self._direct_bilinear_chunk,
                     cw_ch,
-                    p_emb,
+                    p_ch,
                     pair_ch,
                     m_slot_t,
                     al_ch,
@@ -801,7 +800,7 @@ class _DirectPocketBilinearModule(nn.Module):
             else:
                 z_ch, e_ch = self._direct_bilinear_chunk(
                     cw_ch,
-                    p_emb,
+                    p_ch,
                     pair_ch,
                     m_slot_t,
                     al_ch,
@@ -1829,30 +1828,17 @@ class _SlidingRegisterBindingHead(nn.Module):
             else:
                 g_grid_eff = self.mhc_global_adaln(g_grid_c, g_ctx_u)
 
-        # Enumerate contiguous core windows per unique pair (zero mhc_class branch, length-cached!)
-        cand_pair_idx: list[int] = []
-        cand_starts: list[int] = []
-        cand_lens: list[int] = []
-        cand_pep_lens: list[int] = []
-        for p_i, pep in enumerate(peptides):
-            lp = len(pep)
-            for start, clen in _unified_spans_for_len(lp):
-                cand_pair_idx.append(p_i)
-                cand_starts.append(start)
-                cand_lens.append(clen)
-                cand_pep_lens.append(lp)
-
-        n_c = len(cand_pair_idx)
-        c_pair_t = torch.tensor(cand_pair_idx, dtype=torch.long, device=dev)
+        # Interpolation depends only on the span geometry. Build it once per
+        # (peptide length, register), then project all pairs sharing that length.
+        layout = RegisterLayout.build(peptides, dev)
+        c_pair_t = layout.pair_ids
+        n_c = c_pair_t.numel()
         c_al_t = pair_al_t.index_select(0, c_pair_t)
-        starts_l = torch.tensor(cand_starts, dtype=torch.long, device=dev)
-        lens_l = torch.tensor(cand_lens, dtype=torch.long, device=dev)
-        starts_f = starts_l.float()
-        clens_f = lens_l.float()
-        plens_f = torch.tensor(cand_pep_lens, dtype=torch.float32, device=dev)
-        oh_n = starts_f
-        oh_c = (plens_f - starts_f - clens_f).clamp_min(0.0)
+        starts_f = layout.starts.float()
+        clens_f = layout.lengths.float()
+        plens_f = layout.peptide_lengths.float()
         w_c = (clens_f - 1.0).clamp_min(1.0)
+        n_templates = starts_f.numel()
 
         # Extract M=9 ordered core tokens (exact identity when core_len==9; smooth grid or
         # crystallographically anchor-pinned bulge mapping otherwise — zero mhc_class branch!)
@@ -1862,22 +1848,22 @@ class _SlidingRegisterBindingHead(nn.Module):
         c_t1 = (starts_f + clens_f - 1.0).unsqueeze(1)  # (C, 1)
         centers = c_t0 + slot_u.unsqueeze(0) * (c_t1 - c_t0)  # (C, M)
         in_core = (pos_l >= c_t0 - 1e-4) & (pos_l <= c_t1 + 1e-4)  # (C, L)
-        slot_in_core = in_core.unsqueeze(1).expand(n_c, m_slots, max_p)  # (C, M, L)
+        slot_in_core = in_core.unsqueeze(1).expand(n_templates, m_slots, max_p)  # (C, M, L)
         sigma = (
             torch.where(
                 (clens_f - float(m_slots)).abs() < 0.1,
                 torch.full_like(clens_f, 0.25),
                 (w_c / float(max(m_slots - 1, 1))).clamp(0.45, 1.25),
             )
-            .view(n_c, 1, 1)
-            .expand(n_c, m_slots, 1)
+            .view(n_templates, 1, 1)
+            .expand(n_templates, m_slots, 1)
         )
         if self.anchor_pinned_bulge and m_slots == 9:
             # Pin N-term P1-P4 [0..3] and C-term P7-P9 [L-3..L-1] at sigma=0.25 (zero blur)
             # while focusing the central bulge strictly on slots P5-P6 (L>=10) or P5 (L==8).
-            # Check in Python from cand_lens to avoid 3 GPU->CPU .item() sync stalls!
-            has_bulge = any(cl >= 10 for cl in cand_lens)
-            has_8mer = any(cl == 8 for cl in cand_lens)
+            # Check in Python from template lengths to avoid 3 GPU->CPU .item() sync stalls!
+            has_bulge = any(cl >= 10 for cl in layout.core_lengths)
+            has_8mer = any(cl == 8 for cl in layout.core_lengths)
             if has_bulge or has_8mer:
                 is_bulge = clens_f >= 9.5  # (C,)
                 is_8mer = (clens_f - 8.0).abs() < 0.1  # (C,)
@@ -1946,12 +1932,28 @@ class _SlidingRegisterBindingHead(nn.Module):
         core_logits = (-0.5 * dist2 / sigma.pow(2)).masked_fill(~slot_in_core, -1e4)
         core_w = F.softmax(core_logits, dim=-1).to(dtype=dt)  # (C, M, L)
 
-        p_cand = p_bank.index_select(0, c_pair_t)  # (C, L, d)
-        core_h = torch.bmm(core_w, p_cand) + self.core_slot_emb.weight.to(dtype=dt).unsqueeze(0)
-
-        # Exact-zero PFR features when oh_n == 0 or oh_c == 0
         n_mask = (pos_l < c_t0) & (pos_l < plens_f.unsqueeze(1))
         c_mask = (pos_l > c_t1) & (pos_l < plens_f.unsqueeze(1))
+        if self.pfr_rim_attn is None:
+            # The two ordinary flank means are two more rows of the same projection.
+            flanks = torch.stack((n_mask, c_mask), dim=1).float()
+            means = flanks / flanks.sum(dim=2, keepdim=True).clamp_min(1.0)
+            weights = torch.cat((core_w, means.to(dtype=dt)), dim=1)
+        else:
+            weights = core_w
+        projected = layout.project(p_bank, weights)
+        core_h = projected[:, :m_slots] + self.core_slot_emb.weight.to(dtype=dt).unsqueeze(0)
+
+        # Only the compressed register outputs and small scalar metadata need
+        # candidate order. The interaction and pooling below remain allele-specific.
+        starts_l = layout.expand(layout.starts)
+        lens_l = layout.expand(layout.lengths)
+        starts_f = starts_l.float()
+        clens_f = lens_l.float()
+        oh_n = starts_f
+        oh_c = (layout.expand(plens_f) - starts_f - clens_f).clamp_min(0.0)
+        w_c = (clens_f - 1.0).clamp_min(1.0)
+
         if self.pfr_rim_attn is not None:
             pfr_n_sc = (
                 pfr_n_scale_u.index_select(0, c_al_t)
@@ -1975,10 +1977,11 @@ class _SlidingRegisterBindingHead(nn.Module):
                 c_pair_t,
                 n_mask,
                 c_mask,
-                starts_f,
-                starts_f + clens_f - 1.0,
+                c_t0.squeeze(1),
+                c_t1.squeeze(1),
                 pfr_n_sc,
                 pfr_c_sc,
+                layout=layout,
             )
         else:
             assert (
@@ -1989,12 +1992,8 @@ class _SlidingRegisterBindingHead(nn.Module):
                 and g_n_rim_u is not None
                 and g_c_rim_u is not None
             )
-            n_cnt = n_mask.to(dtype=torch.float32).sum(dim=1, keepdim=True).clamp_min(1.0)
-            n_mean = torch.einsum(
-                "cl,cld->cd", (n_mask.to(dtype=torch.float32) / n_cnt).to(dtype=dt), p_cand
-            )
-            n_adj_idx = (starts_f.long() - 1).clamp_min(0)
-            n_adj = p_cand[torch.arange(n_c, device=dev), n_adj_idx]
+            n_mean = projected[:, m_slots]
+            n_adj = p_bank[c_pair_t, (starts_l - 1).clamp_min(0)]
             n_gate = (oh_n > 0.5).to(dtype=dt).unsqueeze(-1)
             if pfr_n_scale_u is not None:
                 n_gate = n_gate * pfr_n_scale_u.index_select(0, c_al_t).unsqueeze(-1)
@@ -2003,12 +2002,8 @@ class _SlidingRegisterBindingHead(nn.Module):
                 + self.n_pfr_len_proj(torch.log1p(oh_n).to(dtype=dt).unsqueeze(-1))
             ) * (n_gate * (1.0 + torch.tanh(g_n_rim_u.index_select(0, c_al_t))))
 
-            c_cnt = c_mask.to(dtype=torch.float32).sum(dim=1, keepdim=True).clamp_min(1.0)
-            c_mean = torch.einsum(
-                "cl,cld->cd", (c_mask.to(dtype=torch.float32) / c_cnt).to(dtype=dt), p_cand
-            )
-            c_adj_idx = (starts_f.long() + clens_f.long()).clamp_max(max_p - 1)
-            c_adj = p_cand[torch.arange(n_c, device=dev), c_adj_idx]
+            c_mean = projected[:, m_slots + 1]
+            c_adj = p_bank[c_pair_t, (starts_l + lens_l).clamp_max(max_p - 1)]
             c_gate = (oh_c > 0.5).to(dtype=dt).unsqueeze(-1)
             if pfr_c_scale_u is not None:
                 c_gate = c_gate * pfr_c_scale_u.index_select(0, c_al_t).unsqueeze(-1)
@@ -2348,6 +2343,7 @@ class _SlidingRegisterBindingHead(nn.Module):
                 g_aa_ids,
                 c_pair_t,
                 c_al_t,
+                layout=layout,
                 cg_w_al=cg_w_al if self.mode == "softpocket" else None,
                 cg_w_shared=cg_w if self.mode == "softpocket" else None,
                 open_avg_u=open_avg_u.detach() if self.openness_gated_direct_bilinear else None,
@@ -2408,7 +2404,7 @@ class _SlidingRegisterBindingHead(nn.Module):
             0, c_pair_t, (reg_w.to(dtype=z_bind_dt).unsqueeze(-1) * z_cand).to(dtype=z_bind_dt)
         )
         # Project candidate register weights back onto peptide positions -> contiguous pos_w
-        span_box = in_core.to(dtype=torch.float32) / clens_f.unsqueeze(1).clamp_min(1.0)
+        span_box = layout.expand(in_core).float() / clens_f.unsqueeze(1).clamp_min(1.0)
         pos_w = (
             torch.zeros((n_pairs, max_p), device=dev, dtype=torch.float32)
             .index_add_(0, c_pair_t, reg_w.unsqueeze(-1) * span_box)
