@@ -4230,6 +4230,7 @@ def run_presto_v6(
             lambda _i, d: (
                 str(d.get("source") or ""),
                 str((d.get("context") or {}).get("enzyme") or "none").lower(),
+                1 if (d.get("value") is not None and float(d["value"]) >= 0.5) else 0,
             )
         )
     )
