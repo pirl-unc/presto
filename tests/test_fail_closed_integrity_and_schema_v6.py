@@ -682,7 +682,12 @@ def test_schema_v6_loader_integrity_precursor_flanks_merops_and_quarantines(
     assert exp.normalization_receipt["integrity_audit"]["label_parity"]["status"] == "ok"
 
     # Yeast display: 2 observed + 1 below-LoD with qualifier="<" (NOT value=1.0, qualifier="=")
-    yd_rows = list(exp.streams["yeast_display_binding"])
+    yd_pool = exp.streams["yeast_display_binding"]
+    assert yd_pool.has_column("unit")
+    assert (
+        len(yd_pool.group_views_by_columns(("source", "run_group_id", "unit", "first_mhc_id"))) >= 1
+    )
+    yd_rows = list(yd_pool)
     assert len(yd_rows) == 3
     yd_by_id = {r.observation_id: r for r in yd_rows}
     assert yd_by_id["pmhc:y3"].qualifier == "<"

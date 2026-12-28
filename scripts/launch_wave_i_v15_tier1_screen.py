@@ -23,6 +23,7 @@ zero legacy `v14b` supplement, sealed canonical `TEST` with `test_accessed=False
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -370,6 +371,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--steps", type=int, default=0)
     ap.add_argument("--batch-size", type=int, default=0)
     ap.add_argument("--exp-dir", default=DEFAULT_EXP_DIR)
+    ap.add_argument("--max-workers", type=int, default=4, help="Parallel submissions after arm 0.")
     ap.add_argument("--launch", action="store_true", help="Actually invoke Modal detached runs.")
     args = ap.parse_args(argv)
 
@@ -446,14 +448,11 @@ def main(argv: list[str] | None = None) -> int:
         print("\nDry run complete (pass --launch to submit detached Modal H100! runs).")
         return 0
 
-    launched_records: dict[str, dict[str, str]] = {}
-    for arm, cmd in commands.items():
-        print(f"\n>>> Launching {arm} on Modal ({env['PRESTO_MODAL_GPU']})...", flush=True)
-        proc = subprocess.run(cmd, env=env, check=True, text=True, capture_output=True)
+    def _submit_one(arm_k: str, cmd_k: list[str]) -> tuple[str, dict[str, str]]:
+        print(f"\n>>> Launching {arm_k} on Modal ({env['PRESTO_MODAL_GPU']})...", flush=True)
+        proc = subprocess.run(cmd_k, env=env, check=True, text=True, capture_output=True)
         if proc.stdout:
-            print(proc.stdout.strip(), flush=True)
-        if proc.stderr:
-            print(proc.stderr.strip(), file=sys.stderr, flush=True)
+            print(f"[{arm_k}] {proc.stdout.strip().splitlines()[-1]}", flush=True)
         app_id = ""
         for line in (proc.stdout + "\n" + proc.stderr).splitlines():
             for tok in line.split():
@@ -462,15 +461,30 @@ def main(argv: list[str] | None = None) -> int:
                     break
             if app_id:
                 break
-        launched_records[arm] = {
-            "run_name": WAVE_I_ARMS[arm][0],
-            "app_id": app_id,
-        }
+        return arm_k, {"run_name": WAVE_I_ARMS[arm_k][0], "app_id": app_id}
+
+    launched_records: dict[str, dict[str, str]] = {}
+    arm_items = list(commands.items())
+    if arm_items:
+        # Submit first arm sequentially to prime the Modal image cache, then parallelize rest.
+        first_arm, first_cmd = arm_items[0]
+        k0, rec0 = _submit_one(first_arm, first_cmd)
+        launched_records[k0] = rec0
+        rest = arm_items[1:]
+        if rest:
+            workers = max(1, min(int(args.max_workers), len(rest)))
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                futs = [ex.submit(_submit_one, ak, ck) for ak, ck in rest]
+                for fut in futs:
+                    ak, rec = fut.result()
+                    launched_records[ak] = rec
     if args.exp_dir:
         lj_path = Path(args.exp_dir) / "reproduce" / "launch.json"
         if lj_path.is_file():
             lj = json.loads(lj_path.read_text(encoding="utf-8"))
-            lj["launched_apps"] = launched_records
+            existing = dict(lj.get("launched_apps") or {})
+            existing.update(launched_records)
+            lj["launched_apps"] = existing
             lj_path.write_text(json.dumps(lj, indent=2) + "\n", encoding="utf-8")
     return 0
 

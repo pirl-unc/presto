@@ -686,6 +686,7 @@ def _build_columnar_arrow_pool(
             return pc.dictionary_encode(arr)
         return arr
 
+    unit_col = _str_col("unit", "") if "unit" in names else _str_col("value_unit", "")
     cols_pa: dict[str, Any] = {
         "split": _dict_enc(split_col),
         "endpoint": _dict_enc(ep_col),
@@ -694,6 +695,7 @@ def _build_columnar_arrow_pool(
         "peptide": peps,
         "peptide_len": pep_lens,
         "value": val_col,
+        "unit": _dict_enc(unit_col),
         "qualifier": _dict_enc(qual_col),
         "n_alleles": n_al_col,
     }

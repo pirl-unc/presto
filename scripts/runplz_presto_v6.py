@@ -4218,7 +4218,9 @@ def run_presto_v6(
                 list(
                     y_tr.group_views_by_columns(("source", "run_group_id", "unit", "first_mhc_id"))
                 )
-                if (y_tr.has_column("run_group_id") and y_tr.has_column("first_mhc_id"))
+                if all(
+                    y_tr.has_column(c) for c in ("source", "run_group_id", "unit", "first_mhc_id")
+                )
                 else (
                     list(y_tr.group_views_by_columns(("source", "first_mhc_id", "qualifier")))
                     if y_tr.has_column("first_mhc_id")
