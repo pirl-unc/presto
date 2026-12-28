@@ -1,0 +1,36 @@
+[
+  {
+    "arm": "G1",
+    "step": 1,
+    "time": "2026-12-28 10:32:29-05:00",
+    "loss": 10.7841,
+    "single_step_s": 207.47,
+    "wait_ms": 1192.0,
+    "batch_rows": 6228,
+    "peak_gib": 32.8
+  },
+  {
+    "arm": "G1",
+    "step": 25,
+    "time": "2026-12-28 10:34:28-05:00",
+    "loss": 9.0014,
+    "single_step_s": 6.76,
+    "wait_ms": 0.0,
+    "batch_rows": 6228,
+    "peak_gib": 34.2,
+    "wall_s_per_update": 4.958333333333333,
+    "steady": false
+  },
+  {
+    "arm": "G1",
+    "step": 100,
+    "time": "2026-12-28 10:40:17-05:00",
+    "loss": 3.0664,
+    "single_step_s": 7.93,
+    "wait_ms": 0.0,
+    "batch_rows": 6226,
+    "peak_gib": 33.2,
+    "wall_s_per_update": 4.653333333333333,
+    "steady": true
+  }
+]

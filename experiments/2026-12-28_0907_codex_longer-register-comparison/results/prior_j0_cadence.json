@@ -1,0 +1,19 @@
+{
+  "run_id": "J0_ctrl_10x_G1_v16_2k_bs2048_s42__M_5.3M__s42__fd70cf31",
+  "ordinary": {
+    "samples": 60,
+    "median_s": 7.38,
+    "median_wait_ms": 0.0,
+    "with_allele_pairs": 0
+  },
+  "auxiliary": {
+    "samples": 19,
+    "median_s": 9.87,
+    "median_wait_ms": 0.0,
+    "with_allele_pairs": 19
+  },
+  "source": "experiments/2026-12-28_0520_antigravity_v9-wave-j-v16-tier1-screen/results/J0_ctrl_10x_G1_v16_2k_bs2048_s42/telemetry.jsonl",
+  "sha256": "d66545ad65bec4575f60b60c998a9fc2496613fb05217c32edbedb02cc0d4b7c",
+  "exclude_through": 25,
+  "aux_steps": "(step - 1) % 4 == 0"
+}

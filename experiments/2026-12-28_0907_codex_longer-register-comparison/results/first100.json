@@ -1,0 +1,42 @@
+[
+  {
+    "step": 1,
+    "batch_rows": 6228,
+    "prefetch_wait_ms": 1191.6,
+    "s_per_step": 207.47,
+    "loss_total": 10.7841,
+    "vram_gb": 32.84
+  },
+  {
+    "step": 25,
+    "batch_rows": 6228,
+    "prefetch_wait_ms": 0.1,
+    "s_per_step": 6.76,
+    "loss_total": 9.0014,
+    "vram_gb": 34.22
+  },
+  {
+    "step": 50,
+    "batch_rows": 6228,
+    "prefetch_wait_ms": 0.1,
+    "s_per_step": 3.98,
+    "loss_total": 3.9023,
+    "vram_gb": 33.77
+  },
+  {
+    "step": 75,
+    "batch_rows": 6224,
+    "prefetch_wait_ms": 0.1,
+    "s_per_step": 3.84,
+    "loss_total": 3.5165,
+    "vram_gb": 34.45
+  },
+  {
+    "step": 100,
+    "batch_rows": 6226,
+    "prefetch_wait_ms": 0.1,
+    "s_per_step": 7.93,
+    "loss_total": 3.0664,
+    "vram_gb": 33.23
+  }
+]

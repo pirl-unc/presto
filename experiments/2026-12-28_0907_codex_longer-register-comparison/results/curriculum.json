@@ -1,0 +1,26 @@
+[
+  {
+    "first": 1,
+    "last": 1200,
+    "proteome": 6,
+    "same_protein": 2,
+    "hard": 0,
+    "total": 8
+  },
+  {
+    "first": 1201,
+    "last": 2399,
+    "proteome": 6,
+    "same_protein": 2,
+    "hard": 1,
+    "total": 9
+  },
+  {
+    "first": 2400,
+    "last": 3000,
+    "proteome": 6,
+    "same_protein": 2,
+    "hard": 2,
+    "total": 10
+  }
+]

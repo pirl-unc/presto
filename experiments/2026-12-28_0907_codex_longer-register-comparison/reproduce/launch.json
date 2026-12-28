@@ -107,5 +107,12 @@
   "environment": {
     "MODAL_IMAGE_BUILDER_VERSION": "2025.06",
     "PRESTO_MODAL_GPU": "H100!"
-  }
+  },
+  "invocation": "reproduce/launch.sh --launch-pair",
+  "launch_base": "d5fb74af",
+  "launcher_changes": "Use an importable worker after the image-only attempt. Model sources unchanged.",
+  "budget_usd": 100,
+  "max_concurrent_gpus": 1,
+  "remote_manifest_sha256": "b26248bc6db889bd5838160f109083b7fe5eeb89b689ce06423a936ee63414ca",
+  "worker_sha256": "556054942c185539b37edc37e53db8415eaf640f6df5989fa00c728281788e82"
 }

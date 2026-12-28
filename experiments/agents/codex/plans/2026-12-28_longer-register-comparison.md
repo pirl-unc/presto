@@ -25,3 +25,27 @@ Commit 7a470ee60ab0d685b10a426d303391ebba7acc71 landed in the shared branch duri
 ### CPU check of 7a470ee6
 
 Before any upload, check whether both frozen Wave G checkpoints still load and whether G3's new public product-of-marginals readout reproduces the aggregate full-span counts from the offline decoder. Use the same 102 internal validation examples, report per-example predictions, and compare the two equations on the same weights. Include only original structures to verify execution and the known width limitation. Do not train on these rows or generalize the result to the proposed longer runs.
+
+## Approved launch
+
+28 December 2026, 10:15 EST. The user approved the proposed 3,000-step G1/G3 full comparison, using existing Modal v16 data and an additional $100 total. Keep one H100 at a time and charge all launch attempts against that limit. Use the launcher at 799d9764 and model at 7a470ee6. Limit each arm to 27,000 seconds plus 900 seconds startup. Both at those limits estimate $84.25 in compute. Monitor the unique receipt, task states, first live measurements, 500-step checkpoints and exceptions. Stay out of Wave J and all sealed cohorts.
+
+### Launch recovery
+
+The first app stopped after image build before any worker calls. Local Python 3.12 cannot submit a serialized function to the pinned Python 3.11 image. Preserve that receipt, split the standalone worker into an importable source file and use Modal's file-based function registration. Keep all data, model, training options, timeouts and concurrency identical. Reserve the full 31 seconds at the compute estimate for the failed registration.
+
+### Collection and paired readout
+
+Use only the submitted FunctionCall IDs and their fresh output namespace for status and collection. Download committed metrics, validation trajectories and checkpoints in that namespace. Validate run ID, arm, step and seed on receipt. Deduplicate by step when summarizing. Preserve raw trajectories locally. Do not count time queued as GPU time. Use the pinned inference helper to score the same 102 original structures and 32 paired five-residue draws per end on the 32 Class II validation rows for fresh v16-only runs. Compare start, entire span, top three, joint and endpoint-product results, with 4GBX distinguished. Report paired 4,000-resample uncertainty at core level. Avoid substituting teacher or training examples. Summarize incomplete arms separately and report the highest common checkpoint.
+
+### Validation release identity
+
+The local Hitlist v16 release was rebuilt at 09:29 between preflight and approval. Nine file receipts differ. The Modal v16 structural file still matches the original SHA-256. Use that exact snapshot for CPU post-processing. Verify both manifest and content digests. Select only validation records into an isolated scratch file before scoring. Never overwrite the live release or follow a newer local alias.
+
+### Bounded observation
+
+Keep the two original calls as the sole source of measurements. Collect JSON status and telemetry and derive one matched-step table per update. An optional local single-use collection loop may read these two calls until both end, with no training submissions. Re-evaluate matched snapshots at 1,500 and 3,000 updates if available or at the last common checkpoint after an early stop. Persist the primary readouts and endpoint summaries without committing checkpoint binaries. Only a complete pair supports the planned 3,000-step comparison.
+
+For the comparison to the other agent's timing, use elapsed log timestamps across successive optimizer reports per call. Exclude the first 25 updates from the steady estimate and mark any interval crossing an evaluation. A single logged step can coincide with the four-step auxiliary cadence. Keep sampled device occupancy and end-to-end timing separate. The other agent's 50:1 and 64:1 conditions are contextual only. Generate a local Markdown status and results table from these timing records, committed trajectories and paired structural outputs. Freeze the launch manifest once a receipt exists.
+
+The full runner gradually increases hard negatives, unlike the fixed diagnostic. Evaluate the pinned sampler's count method for each optimizer step of the 3,000-step horizon. Break down the sampled telemetry by requested hard-negative count and fourth-step auxiliary cadence. Count scheduled negatives separately from realized observations. For the earlier 2,000-step J0 trajectory, use the observed presence of allele contrast pairs to confirm the two cadence groups.

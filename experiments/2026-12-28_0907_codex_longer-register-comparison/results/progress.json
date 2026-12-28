@@ -1,0 +1,25 @@
+{
+  "checked_at": "2026-12-28T15:40:45.232629+00:00",
+  "app": "ap-OgHMYnwV10zaRbDzwIV0IO",
+  "arms": {
+    "G1": {
+      "tasks": [],
+      "calls": [
+        "PENDING"
+      ],
+      "arm": "G1",
+      "gpu": "NVIDIA H100 80GB HBM3",
+      "memory_gib": 79.19146728515625,
+      "torch": "2.9.1+cu128",
+      "revision": "7a470ee60ab0d685b10a426d303391ebba7acc71",
+      "test_accessed": false,
+      "state": "loading"
+    },
+    "G3": {
+      "tasks": [],
+      "calls": [
+        "PENDING"
+      ]
+    }
+  }
+}

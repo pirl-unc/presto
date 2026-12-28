@@ -2,7 +2,44 @@
 
 28 December 2026 · Codex (GPT-6) · [Study plan](../agents/codex/plans/2026-12-28_longer-register-comparison.md) · [Pinned configuration](reproduce/launch.json)
 
-**Status — CPU checks complete. No paid training submitted.** The earlier allowance covered v15 profiling. This separate v16 comparison requires its own compute budget. The only new predictions below are a local replay of frozen models.
+**Submitted on 28 December at 10:16 EST.** [Modal app](https://modal.com/apps/iskandr/main/ap-OgHMYnwV10zaRbDzwIV0IO) · [Call IDs and storage prefix](results/submission.json) · [Local comparison](results/comparison.md) · [Committed checkpoints](results/progress.json)
+
+The approved comparison runs G1 and G3 on one H100 at a time under a $100 total allowance. Both calls were submitted with the same managed worker. G1 acquired an NVIDIA H100 80GB HBM3 (79.19 GiB available) at 10:20 EST. It selected the standalone v16 volume and PyTorch 2.9.1+cu128. The historical J0 and CPU results below are separate from this new experiment.
+
+The [initial registration](results/image-only.json) built an image but submitted no GPU calls. Modal requires a compatible Python version for a serialized function. The [file-based worker](reproduce/longer_register_worker.py) uses the image's interpreter instead. It is the only automatic source mount. Presto is supplied from the 109-file Git archive at the pinned revision. The launcher uses the existing workspace, detached execution, and an experiment-specific directory whose identifier is in the receipt.
+
+A rebuild of the local v16 alias after preflight changed nine file digests. The remote manifest and structural hash were checked against the earlier archive. CPU scoring verifies the content hash, retrieves the originally submitted structural table when needed and projects just the validation split into a temporary directory. The live local release remains unchanged.
+
+## How to interpret the run
+
+G1 reached step 100 at 10:40:17 EST. Its [first 100 steps](results/first100.json) include a 207.47 s compilation and training step. The coverage receipt counted 6,292 rows across 24 endpoints, including 64 APC contrasts. The optimizer logged 6,228 main rows on step 1. The sampled training loss went from 10.7841 to 3.0664. Peak allocation across the five telemetry samples was 34.45 GiB. The less frequent console logs include only steps 1, 25 and 100, with a maximum of 34.2 GiB. All four post-startup telemetry samples reported 0.1 ms of prefetch wait.
+
+The interval from step 25 to 100 took 349 seconds for 75 updates, or **4.653 seconds per update**, including the auxiliary cadence. Step 100 alone took 7.93 seconds. Starting from the observed allocation time of 10:20:28 EST leaves approximately 8.9 seconds per remaining update for G1 under its limit, including future validations and hard mining. This is a feasibility check. Only validation on matched checkpoints informs architecture selection.
+
+The v16 loader reported schema 8, no supplemental corpus, 463 training structures and 323,668 nested pairs from 78 alleles. It excluded 1,824,045 DDA empirical missing values from presence supervision, kept 170 measurements censored at a reported quantification limit, and removed 3,610,221 duplicate MS presence rows. Both arms use the same training pool and holdouts. TEST and blind cohorts stay sealed during architecture selection.
+
+| Ligand pool | Eligible rows | Planned draws per step | Draws over 3,000 steps | Fraction by count |
+|---|---:|---:|---:|---:|
+| Class I | 2,157,332 | 287 | 861,000 | 39.9% |
+| Class II | 885,043 | 215 | 645,000 | 72.9% |
+
+These counts describe the sampler allocation. Repetition and stratification can reduce distinct coverage. At this batch mix, even without repeats, Class I alone requires at least 7,517 updates for a full pass. The hour target would require at most 0.479 seconds per update before reserving any time for setup or validation. Holding the early measured rate constant gives 9.72 hours for that draw count. This is an extrapolation from the initial phase with eight scheduled decoys. This experiment measures longer training and cannot certify a full epoch.
+
+### Timing and the Wave J comparison
+
+The same source revision includes the Wave J improvements. The 50:1 shared-bank path is disabled. The [other agent's diagnostic](../2026-12-28_0520_antigravity_v9-wave-j-v16-tier1-screen/h100_diag_v16_v5.json) measured 5.52 s on J0 fast and 6.28 s on J1 at batch 2,048. Its J0 fast condition uses two hard negatives from the start. These are different workloads from the current 1,024-row experiments.
+
+The [archived sampler](reproduce/schedule.py) gives the following [requested counts](results/curriculum.json) per eligible positive. A failed same-protein draw falls back to the proteome. Once active, hard selection runs every fourth update using the 128-candidate bank and top-24 prefilter, with cache reuse between mining steps. Availability and filtering can reduce realized counts. Loss weights change over training.
+
+| Steps | Proteome | Same protein | Hard | Total requested |
+|---|---:|---:|---:|---:|
+| 1–1,200 | 6 | 2 | 0 | 8 |
+| 1,201–2,399 | 6 | 2 | 1 | 9 |
+| 2,400–3,000 | 6 | 2 | 2 | 10 |
+
+The [diagnostic](../../scripts/modal_diag_wave_j_h100.py) already enables allele swap, APC, TCR, coreceptor and enzyme losses on scheduled steps. It omits some paired terms including nested consistency and quantitative allele differences. In the [full runner](../../scripts/runplz_presto_v6.py) the four-step cadence scales active weights by four. The sampled auxiliary pair counts are not quadrupled. The [training step](../../training/train_v8.py) already shares an encoder pass and backward across several of those losses.
+
+As a check, the [earlier J0 telemetry](results/prior_j0_cadence.json) after step 25 gives median 9.87 s on 19 sampled auxiliary steps and 7.38 s on 60 ordinary steps. Both had median 0 ms prefetch wait. Mining coincides with auxiliary steps when active. This comparison cannot isolate the contribution of any one loss or establish the potential saving from fusion. Use `cadence(path)` from [the collector](reproduce/follow.py) on the indicated telemetry to reproduce those medians. For the new runs, [wall clock intervals](results/timing.json) start after step 25 and exclude intervals spanning an evaluation. The runner prints updates 1 and 25, then every 100th update. Those later single-step samples systematically skip the phase where `(step - 1) % 4 == 0`.
 
 ## What longer training might resolve
 
@@ -29,15 +66,15 @@ At revision `7a470ee60ab0d685b10a426d303391ebba7acc71`, the new G3 public format
 
 One CPU thread, FP32 inference. G3 timing includes a separate FP64 joint calculation. Neither timing is a throughput benchmark. Twenty Class II records overlap the historical structural supervision. Report agreement here solely to detect regressions. The [4GBX partial-occupancy caveat](https://pmc.ncbi.nlm.nih.gov/articles/PMC3530167/) and the whole-peptide Class I baseline still apply. The [paired replay](results/cpu_replay.json) includes row IDs and predictions. The [prior per-allele and length results](results/prior_strata.json) cover the original non-overlap screen and the five-residue synthetic extensions from the earlier experiment. No new synthetic data were generated for this check.
 
-Hitlist v16 structural validation only. Score zero-based start and full span. No pretraining, parameter updates, loss weighting, censored assay scoring, or affinity threshold metrics in this replay. TEST and blind cohorts remain sealed for selection (`test_accessed=false`). The comparison uses the [same inputs and weight hashes](../2026-12-28_0838_codex_g1-g3-register-sensitivity/reproduce/launch.json) as the prior diagnostic. No new Modal application or cost.
+Hitlist v16 structural validation only. Score zero-based start and full span. No pretraining, parameter updates, loss weighting, censored assay scoring, or affinity threshold metrics in this replay. TEST and blind cohorts remain sealed for selection (`test_accessed=false`). The comparison uses the [same inputs and weight hashes](../2026-12-28_0838_codex_g1-g3-register-sensitivity/reproduce/launch.json) as the prior diagnostic. The local replay incurred no Modal charge.
 
-## Proposed paired run
+## Paired run contract
 
 Run the 256-wide M model for 3,000 steps per head, batch 1,024, seed 42, learning rate 0.0004, 100 warmup steps, WSD decay and 500-step evaluation intervals. Vary the binding head only. The [manifest](reproduce/launch.json) records 90 shared arguments and pins the source-tree hash. These runs have more optimizer steps but fewer total primary draws than J0. Cross-check snapshots within the new pair, where the schedule and exposure match.
 
 The source recipe uses the Wave J0 v16 multitask sampling and objective weights. Use the dedicated analytical encoder, lab digestion, tensor collation, scheduled proteome, same-protein and hard sampling, internal validation controls, and protected FAMO families. Core alignment has weight 0.10, nested consistency 0.15, allele differences 0.20, enzyme contrast 0.10 and TCR InfoNCE 0.15. Use the existing internal validation suites and only the v16 training split for direct structural supervision. Preserve censoring and assay routing as in the pinned runner. Monitor IC50, PPV, stability and other endpoints alongside structure metrics. Do not use external or TEST outcomes for model selection.
 
-**Boundaries.** One Modal function with a single concurrent container and single-use workers. Request `H100!`, cap CPU at 8 and memory at 96 GiB, with zero application retries. Allow 27,000 seconds of function runtime plus 900 seconds of startup per arm. At [Modal list rates](https://modal.com/pricing), charging all eight as physical cores gives an estimated $84.25 for both at their time limits. This is a resource estimate. The invoice may include builds, storage and other costs. A $100 total budget would leave headroom. A run that averages over nine seconds per step including evaluation and data loading may time out short of 3,000.
+**Boundaries.** One Modal function with a single concurrent container and single-use workers. Request `H100!`, cap CPU at 8 and memory at 96 GiB, with zero application retries. Allow 27,000 seconds of function runtime plus 900 seconds of startup per arm. At [Modal list rates](https://modal.com/pricing), charging all eight as physical cores gives an estimated $84.25 for both at their time limits. This is a resource estimate. The invoice may include builds, storage and other costs. The $100 ceiling includes the image build and any recovery. A run that averages over nine seconds per step including evaluation and data loading may time out short of 3,000.
 
 Use the existing `presto-checkpoints` volume, a fresh random experiment namespace, and separate output trees per arm. Direct volume commits preserve the current resumable checkpoint and a copy every evaluation. No private workspace files beyond the allowlisted pinned Python sources and worker are required. The local workspace is dirty with unrelated reports and work in progress. Neither the working directory nor local datasets are bundled. Keep the final evaluation and interval analyses pending until real checkpoints exist.
 
@@ -47,10 +84,30 @@ From the repository root in the shared environment, run these local checks.
 
 ```sh
 d=experiments/2026-12-28_0907_codex_longer-register-comparison
-python "$d/reproduce/prepare.py"
 python "$d/reproduce/trajectory.py"
+python "$d/reproduce/schedule.py"
 OMP_NUM_THREADS=1 python "$d/reproduce/check_heads.py"
 "$d/reproduce/launch.sh"
 ```
 
 The default launcher is a dry run. The separate `--launch-pair` flag submits paid work and records the app ID, call IDs and output prefix in `results/submission.json`. A second invocation refuses to overwrite an existing receipt. The trajectory extractor needs the local J0 summary file identified in the saved output. The frozen replay needs the two local Wave G checkpoints and validation data.
+
+## Collection
+
+The dry run verifies the immutable arguments and Git archive. Do not resubmit either call to check status. Run the following commands from the repository root in the shared environment.
+
+```sh
+python "$d/reproduce/follow.py" --once
+```
+
+The local collector reads only the submitted calls. With no arguments it checks every five minutes for up to 20 hours, stops once both calls are terminal and generates the comparison. The timer depends on the local Mac session and connectivity. The detached workers commit to Modal independently. Before the first successful evaluation the worker receipt can still say `loading` while optimizer logs show updates. Raw trajectories and downloaded weights stay under the ignored `results/runs/{G1,G3}/` tree. Only the matching checkpoints at 1,500, 3,000 or the last common step of a partial run trigger automatic paired analysis.
+
+At a common saved step, these commands can reproduce the CPU analysis separately. Replace the step value with the last common step for a partial run.
+
+```sh
+step=3000
+python "$d/reproduce/collect.py" --checkpoint "$step"
+OMP_NUM_THREADS=1 MPLBACKEND=Agg python "$d/reproduce/paired.py" "$step"
+```
+
+The paired endpoint diagnostic checks run identity and step before scoring all 102 native structures and 2,048 matched five-residue extensions. Both models start fresh with v16 structural supervision. Preserve all 32 Class II validation rows and also show the subset without 4GBX. The earlier historical-overlap exclusion applies only to the older models. On the frozen Wave G control, applying the same historical filter reproduced the original five-residue retention counts exactly (632/768 G1, 561/768 G3 joint).

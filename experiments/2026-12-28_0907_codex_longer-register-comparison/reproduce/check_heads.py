@@ -27,7 +27,7 @@ def main():
         ).splitlines()
         if json.loads(line)["side"] == "native"
     ]
-    out = {
+    out: dict[str, object] = {
         "revision": PIN,
         "test_accessed": False,
         "device": "cpu",
@@ -42,10 +42,15 @@ def main():
         path = ROOT / PREVIOUS / "code" / "score.py"
         assert path.read_bytes() == git("show", f"{PIN}:{PREVIOUS}/code/score.py")
         spec = importlib.util.spec_from_file_location("score", path)
+        if spec is None or spec.loader is None:
+            raise ImportError(path)
         score = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(score)
-        assert Path(sys.modules["presto"].__file__).is_relative_to(temp)
-        observations, meta = score.get_rows()
+        source = sys.modules["presto"].__file__
+        assert source and Path(source).is_relative_to(temp)
+        from validation_input import get_rows
+
+        observations, meta = get_rows(score, manifest, temp)
         assert len(observations) == len(old) == 102
         assert all(r["id"] == s["id"] for r, s in zip(meta, old, strict=True))
         out["ids"] = [r["id"] for r in meta]

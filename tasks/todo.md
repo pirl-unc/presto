@@ -13137,3 +13137,14 @@ The first pass found a wide FP32 core residual, BF16 latent accumulation and ung
 
 - [Longer training study](../experiments/2026-12-28_0907_codex_longer-register-comparison/README.md) records the CPU check and the older J0 trajectory. Both frozen heads matched all 102 expected calls under the pinned revision, including G3's endpoint-product readout. The local dry run verified the source package and the two architecture configurations. The normal ./lint.sh passed and ./test.sh passed all 1,265 tests (27 warnings).
 - The new v16 training allowance is pending. No GPU or paid job has been started. Existing jobs and checkpoint trees were left alone.
+
+### Approved Modal run
+
+- [x] Confirm the $100 additional cap, one concurrent H100, two 3,000-step arms and isolated output prefix.
+- [x] Submit and check the receipt, actual device, release integrity and optimizer progress. Track any retry against the same total.
+- [x] Verify sampling phases, timing windows, source identity and the read-only collection path. Keep the pinned pair separate from Wave J.
+- [ ] Checkpoint, compare the available validation outputs, and update the study record.
+
+### Launch review
+
+The [submitted pair](../experiments/2026-12-28_0907_codex_longer-register-comparison/results/submission.json) uses the same 7a470ee6 source for both heads and a fresh per-arm directory on the existing volume. The initial image-only attempt submitted no calls. G1 has completed optimizer steps on an H100 with 79.19 GiB and G3 waits for the single slot. Both 3,000-step runs remain subject to their time limits. Local comparison runs on matching checkpoints only. [Progress and results](../experiments/2026-12-28_0907_codex_longer-register-comparison/results/comparison.md) distinguish sampled update times from wall clock intervals. The sampler ramps from 8 to 10 scheduled negatives. This is a longer register comparison, with fewer primary draws than a full epoch.

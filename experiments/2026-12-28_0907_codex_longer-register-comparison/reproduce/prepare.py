@@ -118,6 +118,8 @@ def forensics():
 
 
 def main():
+    if (HERE.parent / "results" / "submission.json").exists():
+        raise RuntimeError("Cannot replace the configuration of a submitted experiment")
     args = recipe()
     archive, files = package()
     cfg = dict(
@@ -131,6 +133,7 @@ def main():
         architectures=VARIANTS,
         volume="presto-checkpoints",
         source_sha256=hashlib.sha256(archive).hexdigest(),
+        worker_sha256=hashlib.sha256((HERE / "longer_register_worker.py").read_bytes()).hexdigest(),
         python_files=len(files),
         environment=dict(MODAL_IMAGE_BUILDER_VERSION="2025.06", PRESTO_MODAL_GPU="H100!"),
     )
