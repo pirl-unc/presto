@@ -261,7 +261,19 @@ def compute_v8_indirect_assay_loss(
         return None, {}
 
     obs = [_assay_item_to_observation(it, f"ia:{i}") for i, it in enumerate(all_items)]
-    out = model.forward_batch(obs)
+    if hasattr(model, "forward_collated"):
+        from ..data.tensor_batch import collate_observations_to_v8_batch
+
+        coll_ia = collate_observations_to_v8_batch(
+            obs,
+            model,
+            compute_receptors=False,
+            training=bool(getattr(model, "training", False)),
+            pin_memory=False,
+        )
+        out = model.forward_collated(coll_ia)
+    else:
+        out = model.forward_batch(obs)
     # Use out["primary_mu"] for every endpoint:
     #   - processing (Group 1 g_q1) -> q1_mu
     #   - yeast display (Group 5 g_pmhc_q) -> pq_mu (pure Stage-1 z_bind, 0 grad to ms/proc!)

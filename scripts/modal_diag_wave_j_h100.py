@@ -288,6 +288,7 @@ def run_v16_h100_diagnostic(
     n_timed: int = 8,
     n_timed_j1: int = 12,
     quick_j1_only: bool = False,
+    compare_fused_aux: bool = False,
 ) -> dict[str, Any]:
     import sys
 
@@ -533,6 +534,12 @@ def run_v16_h100_diagnostic(
         timed_steps: int,
         deep_profile: bool = False,
         audit_grads: bool = False,
+        fuse_aux_passes: bool = True,
+        fuse_shared_bank_phase_a: bool | None = None,
+        k_neg: int = 50,
+        k_hard: int = 8,
+        bank_size: int = 56,
+        include_qad_nested: bool = False,
     ) -> dict[str, Any]:
         torch._dynamo.reset()
         torch.cuda.empty_cache()
@@ -553,15 +560,57 @@ def run_v16_h100_diagnostic(
         sb_engine = (
             SharedBankNegativeEngine(
                 otf,
-                k_neg=50,
-                k_hard=8,
-                bank_size_per_class=56,
+                k_neg=k_neg,
+                k_hard=k_hard,
+                bank_size_per_class=bank_size,
                 n_disjoint_sets=500,
                 n_sub_banks=2,
             )
             if use_shared_bank
             else None
         )
+
+        # Build synthetic-free real v16 QAD (12 Cls I + 24 Cls II) & nested (24 Cls II) pairs
+        # when benchmarking full Wave J aux parity!
+        qad_pool_pairs: list[tuple[Any, Any]] = []
+        nest_pool_pairs: list[tuple[Any, Any]] = []
+        if include_qad_nested:
+            for st_a, n_need in ((a1, 48), (a2, 96)):
+                by_p: dict[str, list[Any]] = {}
+                for _k in range(min(len(st_a), 8000)):
+                    ob = st_a[rng.randrange(len(st_a))]
+                    if ob.mhc and ob.value is not None:
+                        by_p.setdefault(ob.peptide, []).append(ob)
+                for obs_l in by_p.values():
+                    if len(obs_l) >= 2 and obs_l[0].mhc[0].groove1 != obs_l[1].mhc[0].groove1:
+                        qad_pool_pairs.append((obs_l[0], obs_l[1]))
+                        if len(qad_pool_pairs) >= n_need:
+                            break
+            e2_sample = [e2[rng.randrange(len(e2))] for _ in range(min(len(e2), 4000))]
+            e2_by_al: dict[str, list[Any]] = {}
+            for ob in e2_sample:
+                if ob.mhc and len(ob.mhc) == 1:
+                    e2_by_al.setdefault(ob.mhc[0].groove2, []).append(ob)
+            for obs_l in e2_by_al.values():
+                obs_s = sorted(obs_l, key=lambda x: len(x.peptide))
+                for i_s in range(min(len(obs_s), 60)):
+                    sh = obs_s[i_s]
+                    if len(sh.peptide) < 11:
+                        continue
+                    for j_l in range(i_s + 1, min(len(obs_s), 120)):
+                        lg = obs_s[j_l]
+                        if len(lg.peptide) > len(sh.peptide) and sh.peptide in lg.peptide:
+                            nest_pool_pairs.append((sh, lg))
+                            break
+                    if len(nest_pool_pairs) >= 96:
+                        break
+                if len(nest_pool_pairs) >= 96:
+                    break
+            print(
+                f"[diag] {tag} sampled real v16 qad_pool={len(qad_pool_pairs)} "
+                f"nest_pool={len(nest_pool_pairs)}",
+                flush=True,
+            )
 
         total_iters = n_warmup + timed_steps
         steps_data = []
@@ -717,7 +766,17 @@ def run_v16_h100_diagnostic(
                             docking_loss_weight=0.25,
                             tcell_rank_weight=0.15,
                             split_affinity_by_class=True,
+                            tcell_mod_l2_weight=0.03 if include_qad_nested else 0.0,
+                            aff_offset_l2_weight=0.02 if include_qad_nested else 0.0,
                             enzyme_contrast_weight=0.10 * aux_m,
+                            nested_sister_pairs=(
+                                nest_pool_pairs[:24] if (include_qad_nested and do_aux) else ()
+                            ),
+                            nested_consistency_weight=0.15 * aux_m if include_qad_nested else 0.0,
+                            quant_allele_diff_pairs=(
+                                qad_pool_pairs[:36] if (include_qad_nested and do_aux) else ()
+                            ),
+                            quant_allele_diff_weight=0.20 * aux_m if include_qad_nested else 0.0,
                             apc_contrast_rows=apc_b if do_aux else (),
                             apc_contrast_weight=0.30 * aux_m,
                             allele_swap_groups=as_grps if do_aux else (),
@@ -731,6 +790,8 @@ def run_v16_h100_diagnostic(
                             collated_batch=coll_b,
                             shared_bank_batch=sb_b,
                             shared_bank_engine=sb_engine,
+                            fuse_aux_passes=fuse_aux_passes,
+                            fuse_shared_bank_phase_a=fuse_shared_bank_phase_a,
                         )
                         break
                     except torch.OutOfMemoryError:
@@ -1144,7 +1205,61 @@ def run_v16_h100_diagnostic(
         )
         return res
 
-    if quick_j1_only:
+    if compare_fused_aux:
+        results = [
+            _diag_one(
+                "J1_v5_unfused_before",
+                size_preset="M_5.3M",
+                bs=2048,
+                use_shared_bank=True,
+                hnm_every=0,
+                aux_every=4,
+                fast_pms_bs=1024,
+                micro_cap_init=10240,
+                timed_steps=8,
+                deep_profile=False,
+                audit_grads=False,
+                fuse_aux_passes=False,
+                fuse_shared_bank_phase_a=False,
+                include_qad_nested=True,
+            ),
+            _diag_one(
+                "J1_v6_fused_after",
+                size_preset="M_5.3M",
+                bs=2048,
+                use_shared_bank=True,
+                hnm_every=0,
+                aux_every=4,
+                fast_pms_bs=1024,
+                micro_cap_init=10240,
+                timed_steps=8,
+                deep_profile=False,
+                audit_grads=False,
+                fuse_aux_passes=True,
+                fuse_shared_bank_phase_a=True,
+                include_qad_nested=True,
+            ),
+            _diag_one(
+                "J2_v6_64x_fused_after",
+                size_preset="M_5.3M",
+                bs=2048,
+                use_shared_bank=True,
+                hnm_every=0,
+                aux_every=4,
+                fast_pms_bs=1024,
+                micro_cap_init=10240,
+                timed_steps=8,
+                deep_profile=False,
+                audit_grads=False,
+                fuse_aux_passes=True,
+                fuse_shared_bank_phase_a=True,
+                k_neg=64,
+                k_hard=10,
+                bank_size=70,
+                include_qad_nested=True,
+            ),
+        ]
+    elif quick_j1_only:
         results = [
             _diag_one(
                 "J0_fast_10x_bs2048",
@@ -1246,6 +1361,7 @@ def main(
     n_timed: int = 8,
     n_timed_j1: int = 12,
     quick_j1_only: bool = False,
+    compare_fused_aux: bool = False,
 ) -> None:
     payload = run_v16_h100_diagnostic.remote(
         v16_subdir=v16_subdir,
@@ -1253,6 +1369,7 @@ def main(
         n_timed=n_timed,
         n_timed_j1=n_timed_j1,
         quick_j1_only=quick_j1_only,
+        compare_fused_aux=compare_fused_aux,
     )
     out_p = Path(out_json)
     out_p.parent.mkdir(parents=True, exist_ok=True)

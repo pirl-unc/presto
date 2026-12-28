@@ -1138,6 +1138,130 @@ def collate_observations_to_v8_batch(
     )
 
 
+def collate_binding_pairs_only(
+    unique_pairs: Sequence[tuple[str, str, str, bool | None]],
+    model: Any,
+    *,
+    extra_main_seqs: Sequence[str] = (),
+    extra_aux_seqs: Sequence[str] = (),
+    pin_memory: bool = False,
+) -> tuple[CollatedSeqBuckets, CollatedBindingPairs]:
+    """Pre-collate deduplicated ``(peptide, groove1, groove2, same_chain)`` binding pairs on CPU.
+
+    Used to fuse auxiliary binding-contrast objectives (quantitative allele-diff, nested-set
+    consistency, allele-swap) into ONE collated ``_encode_all_collated`` + ONE
+    ``_encode_binding_pairs`` call with LRU-cached IMGT surface alignment and bucket-gather.
+    """
+    from ..models.presto_v8 import _AA_ASCII_LUT
+
+    pairs_t = tuple(unique_pairs)
+    n_pairs = len(pairs_t)
+    has_surf_enc = getattr(model, "groove_surface_encoder", None) is not None
+    surf_indices: tuple[int, ...] | None = (
+        tuple(model.groove_surface_encoder.surface_indices) if has_surf_enc else None
+    )
+    use_aux_cnn = getattr(model, "aux_protein_encoder", None) is not None
+
+    main_seqs: list[str] = [p[0] for p in pairs_t if p[0]]
+    if extra_main_seqs:
+        main_seqs.extend(s for s in extra_main_seqs if s)
+    aux_seqs: list[str] = []
+    if not has_surf_enc:
+        for _pep, g1, g2, _sc in pairs_t:
+            if g1:
+                aux_seqs.append(g1)
+            if g2:
+                aux_seqs.append(g2)
+    if extra_aux_seqs:
+        aux_seqs.extend(s for s in extra_aux_seqs if s)
+
+    if use_aux_cnn:
+        main_buckets = _tokenize_seq_buckets(main_seqs, _AA_ASCII_LUT, pin_memory=pin_memory)
+        aux_buckets = _tokenize_seq_buckets(aux_seqs, _AA_ASCII_LUT, pin_memory=pin_memory)
+    else:
+        main_buckets = _tokenize_seq_buckets(
+            (*main_seqs, *aux_seqs), _AA_ASCII_LUT, pin_memory=pin_memory
+        )
+        aux_buckets = ()
+
+    allele_to_idx: dict[tuple[str, str, bool | None], int] = {}
+    unique_alleles: list[tuple[str, str, bool | None]] = []
+    pair_allele_idx: list[int] = []
+    for _pep, g1, g2, same_chain in pairs_t:
+        ak = (g1, g2, same_chain)
+        ai = allele_to_idx.get(ak)
+        if ai is None:
+            ai = len(unique_alleles)
+            allele_to_idx[ak] = ai
+            unique_alleles.append(ak)
+        pair_allele_idx.append(ai)
+
+    pair_al_t: torch.Tensor | None = None
+    pair_pep_lens_t: torch.Tensor | None = None
+    pair_pep_raw_t: torch.Tensor | None = None
+    pair_surf_aa_t: torch.Tensor | None = None
+    pair_surf_ins_t: torch.Tensor | None = None
+    pair_surf_topo_t: torch.Tensor | None = None
+
+    if n_pairs > 0:
+        u_pair_lens = [len(p[0]) for p in pairs_t]
+        max_up = max(u_pair_lens)
+        p_raw_arr = np.zeros((n_pairs, max_up), dtype=np.int64)
+        for p_i, pair in enumerate(pairs_t):
+            bp = np.frombuffer(pair[0].encode("ascii"), dtype=np.uint8)
+            p_raw_arr[p_i, : bp.size] = _AA_ASCII_LUT[bp]
+        pair_al_t = _pin(torch.tensor(pair_allele_idx, dtype=torch.long), pin_memory)
+        pair_pep_lens_t = _pin(torch.tensor(u_pair_lens, dtype=torch.long), pin_memory)
+        pair_pep_raw_t = _pin(torch.from_numpy(p_raw_arr), pin_memory)
+
+        if surf_indices is not None:
+            n_s = len(surf_indices)
+            n_al = len(unique_alleles)
+            al_aa = np.empty((n_al, n_s), dtype=np.int64)
+            al_ins = np.empty((n_al, n_s), dtype=np.float32)
+            al_topo = np.full((n_al,), -1, dtype=np.int64)
+            for al_i, (g1, g2, sc) in enumerate(unique_alleles):
+                aa_i, ins_i = _cached_surface_alignment(g1, g2, surf_indices)
+                al_aa[al_i] = aa_i
+                al_ins[al_i] = ins_i
+                if sc is not None:
+                    al_topo[al_i] = 1 if sc else 0
+            pair_surf_aa_t = _pin(torch.from_numpy(al_aa), pin_memory)
+            pair_surf_ins_t = _pin(torch.from_numpy(al_ins), pin_memory)
+            pair_surf_topo_t = _pin(torch.from_numpy(al_topo), pin_memory)
+
+    seq_buckets = CollatedSeqBuckets(
+        main_buckets=main_buckets,
+        aux_buckets=aux_buckets,
+        ms_buckets=(),
+        ms_row_idx=None,
+    )
+    binding = CollatedBindingPairs(
+        n_cands=n_pairs,
+        unique_pairs=pairs_t,
+        unique_mhc4d=(),
+        unique_alleles=tuple(unique_alleles),
+        cand_row_ids_list=(),
+        cand_pair_ids_list=(),
+        cand_mhc4d_ids_list=(),
+        cand_row_t=None,
+        cand_pair_t=None,
+        cand_m4_t=None,
+        cand_is_endog=None,
+        row_cand_spans=(),
+        has_multi_cand=False,
+        pair_al_idx=pair_al_t,
+        pair_pep_lens=pair_pep_lens_t,
+        pair_pep_raw_ids=pair_pep_raw_t,
+        pair_surf_aa_ids=pair_surf_aa_t,
+        pair_surf_ins=pair_surf_ins_t,
+        pair_surf_topo_ids=pair_surf_topo_t,
+        mhc4d_surf_aa_ids=None,
+        mhc4d_surf_ins=None,
+    )
+    return seq_buckets, binding
+
+
 __all__ = [
     "CollatedAssayInputs",
     "CollatedBindingPairs",
@@ -1146,5 +1270,6 @@ __all__ = [
     "CollatedJunctions",
     "CollatedSeqBuckets",
     "CollatedV8Batch",
+    "collate_binding_pairs_only",
     "collate_observations_to_v8_batch",
 ]

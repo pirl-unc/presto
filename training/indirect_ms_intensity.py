@@ -334,7 +334,19 @@ def _predict_mhc_items_intensity(model: Any, items: Sequence[WithinSampleMSItem]
         dev = next(model.parameters()).device
         return torch.zeros((0,), device=dev, dtype=torch.float32)
     obs = [_ms_item_to_observation(it, f"ims:{idx}") for idx, it in enumerate(items)]
-    out = model.forward_batch(obs)
+    if hasattr(model, "forward_collated"):
+        from ..data.tensor_batch import collate_observations_to_v8_batch
+
+        coll_ims = collate_observations_to_v8_batch(
+            obs,
+            model,
+            compute_receptors=False,
+            training=bool(getattr(model, "training", False)),
+            pin_memory=False,
+        )
+        out = model.forward_collated(coll_ims)
+    else:
+        out = model.forward_batch(obs)
     return out["primary_mu"].float()
 
 

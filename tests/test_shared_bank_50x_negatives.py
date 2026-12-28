@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import random
+from typing import Any
 
+import pytest
 import torch
 
 from presto.data.modular import (
@@ -518,9 +520,14 @@ def test_chunked_checkpointed_shared_bank_and_multichunk_train_step_exact_parity
     assert abs(m_single["loss_total"] - m_multi["loss_total"]) < 1e-4
     assert abs(m_single["loss_sb_infonce"] - m_multi["loss_sb_infonce"]) < 1e-4
     # Parameter updates must match between single-chunk and 2-chunk micro-batched steps!
+    # (Exclude shift-invariant softmax energy biases whose exact gradient is 0.0 and whose ~1e-9
+    # FP32 rounding jitter gets amplified by AdamW's 1/(|g| + 1e-8) normalization.)
     max_param_diff = max(
         float((p1.detach() - p2.detach()).abs().max().item())
-        for p1, p2 in zip(model_single.parameters(), model_multi.parameters(), strict=True)
+        for (n1, p1), (_n2, p2) in zip(
+            model_single.named_parameters(), model_multi.named_parameters(), strict=True
+        )
+        if not n1.endswith("energy_head.bias")
     )
     assert max_param_diff < 5e-5, f"single vs multi-chunk param diff={max_param_diff}"
 
@@ -717,3 +724,457 @@ def test_residue_buckets_survive_intervening_encode_and_match_plain_mapping() ->
         torch.autograd.grad(fast, states.buckets, grad),
         torch.autograd.grad(reference, states.buckets, grad),
     )
+
+
+def test_fused_aux_and_phase_a_shared_bank_exact_loss_and_gradient_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fused Phase-A Shared-Bank + TCR + enzyme + fast-MS + collated Phase 1/2 matches legacy."""
+    import copy
+
+    from presto.training import train_v8 as tv8
+    from presto.training.allele_swap import AlleleSwapGroup
+
+    torch.manual_seed(99)
+    a02, b08, dr1, dq3 = _make_mhc_catalog()
+    cfg = PrestoV8Config(
+        d_model=32,
+        n_heads=4,
+        n_layers=1,
+        dropout=0.0,
+        q0_arch="sliding_softpocket_fixed",
+        groove_grid_mode="binding_groove",
+        groove_topology_dropout_p=0.0,
+        charge_dropout_p=0.0,
+        direct_pocket_bilinear=True,
+        direct_bilinear_rank=4,
+        dedicated_ms_encoder=True,
+        use_dual_processing=True,
+        separate_lab_digestion=True,
+        q5_tcr_kir_rim=True,
+        recog_peptide_tcr_surface=True,
+        detach_q5_upstream=True,
+        distinct_binding_assay_heads=True,
+        topology_gated_aff_offset=True,
+    )
+    model_fused = PrestoV8(cfg)
+    model_ref = copy.deepcopy(model_fused)
+
+    # Rich batch activating EVERY objective simultaneously
+    rows = list(_make_sample_rows())
+    # Affinity + crystal core_align
+    rows.extend(
+        [
+            Observation(
+                observation_id="aff_c1_a",
+                endpoint="ic50",
+                source="aff_s",
+                peptide="GILGFVFTL",
+                mhc=(a02,),
+                value=25.0,
+                unit="nM",
+                qualifier="=",
+                provenance={"core_start": 0, "core_end": 9, "is_crystal": True},
+            ),
+            Observation(
+                observation_id="aff_c2_a",
+                endpoint="ic50",
+                source="aff_s",
+                peptide="PKYVKQNTLKLAT",
+                mhc=(dr1,),
+                value=80.0,
+                unit="nM",
+                qualifier="=",
+                provenance={"crystal_register": {"core_start": 2, "core_9mer": "YVKQNTLKL"}},
+            ),
+            # Paired TCR rows (activates tcr_infonce + coreceptor_swap!)
+            Observation(
+                observation_id="tcr_1",
+                endpoint="tcr_binding",
+                source="vdj",
+                peptide="GILGFVFTL",
+                mhc=(a02,),
+                tcr_a="CAVSESPFGNEKLTF",
+                tcr_b="CASSIRSSYEQYF",
+                value=1.0,
+                unit="binary",
+                context=Context(coreceptor="CD8", delivery="preformed_pmhc"),
+            ),
+            Observation(
+                observation_id="tcr_2",
+                endpoint="tcell_response",
+                source="vdj",
+                peptide="NLVPMVATV",
+                mhc=(b08,),
+                tcr_a="CAASANNARLMF",
+                tcr_b="CASSLAPGATNEKLFF",
+                value=1.0,
+                unit="binary",
+                context=Context(coreceptor="CD8", delivery="endogenous"),
+            ),
+            Observation(
+                observation_id="tcr_3",
+                endpoint="tcell_response",
+                source="vdj",
+                peptide="PKYVKQNTLKLAT",
+                mhc=(dr1,),
+                tcr_a="CAVRDNYGQNFVF",
+                tcr_b="CASSLGQAYEQYF",
+                value=1.0,
+                unit="binary",
+                context=Context(coreceptor="CD4", delivery="endogenous"),
+            ),
+            # Cellular + lab enzyme rows (activates BOTH branches of enzyme_contrast!)
+            Observation(
+                observation_id="enz_prot",
+                endpoint="proteasome_observation",
+                source="mapp",
+                peptide="GILGFVFTL",
+                value=1.0,
+                unit="binary",
+                context=Context(enzyme="proteasome", source_n="KLTN", source_c="TVPS"),
+            ),
+            Observation(
+                observation_id="enz_cat",
+                endpoint="digest_observation",
+                source="cat_s",
+                peptide="PKYVKQNTLKLAT",
+                value=1.0,
+                unit="binary",
+                context=Context(enzyme="cathepsin_s", source_n="AAAA", source_c="GGGG"),
+            ),
+            Observation(
+                observation_id="lab_tryp",
+                endpoint="bulk_observation",
+                source="bulk_s",
+                peptide="ELAGIGILTK",
+                value=1.0,
+                unit="binary",
+                context=Context(enzyme="trypsin", source_n="KKKR", source_c="AAAD"),
+            ),
+            Observation(
+                observation_id="lab_chymo",
+                endpoint="bulk_observation",
+                source="bulk_s",
+                peptide="FLPSDFFPSF",
+                value=1.0,
+                unit="binary",
+                context=Context(enzyme="chymotrypsin", source_n="WWFY", source_c="LMPG"),
+            ),
+        ]
+    )
+
+    otf = OnTheFlyElutionDecoySampler(
+        proteins_by_id=_tiny_proteome(), k_uniform=2, k_hard=0, apply_to_all_elution_positives=True
+    )
+    eng_f = SharedBankNegativeEngine(
+        otf, k_neg=6, k_hard=2, bank_size_per_class=12, n_disjoint_sets=4
+    )
+    eng_r = SharedBankNegativeEngine(
+        otf, k_neg=6, k_hard=2, bank_size_per_class=12, n_disjoint_sets=4
+    )
+    sb_f = eng_f.build_collated_bank(rows, model_fused, random.Random(17), step=1, total_steps=10)
+    sb_r = eng_r.build_collated_bank(rows, model_ref, random.Random(17), step=1, total_steps=10)
+    assert sb_f is not None and sb_r is not None
+    coll_f = collate_observations_to_v8_batch(rows, model_fused, compute_receptors=True)
+    coll_r = collate_observations_to_v8_batch(rows, model_ref, compute_receptors=True)
+
+    qad_pairs = [
+        (
+            Observation(
+                observation_id="qad_1a",
+                endpoint="ic50",
+                source="qad",
+                peptide="GILGFVFTL",
+                mhc=(a02,),
+                value=10.0,
+                unit="nM",
+            ),
+            Observation(
+                observation_id="qad_1b",
+                endpoint="ic50",
+                source="qad",
+                peptide="GILGFVFTL",
+                mhc=(b08,),
+                value=5000.0,
+                unit="nM",
+            ),
+        ),
+        (
+            Observation(
+                observation_id="qad_2a",
+                endpoint="ic50",
+                source="qad",
+                peptide="PKYVKQNTLKLAT",
+                mhc=(dr1,),
+                value=30.0,
+                unit="nM",
+            ),
+            Observation(
+                observation_id="qad_2b",
+                endpoint="ic50",
+                source="qad",
+                peptide="PKYVKQNTLKLAT",
+                mhc=(dq3,),
+                value=8000.0,
+                unit="nM",
+            ),
+        ),
+    ]
+    nested_pairs = [
+        (
+            Observation(
+                observation_id="nest_s",
+                endpoint="elution_observation",
+                source="nest",
+                peptide="YVKQNTLKL",
+                mhc=(dr1,),
+                value=1.0,
+                unit="binary",
+            ),
+            Observation(
+                observation_id="nest_l",
+                endpoint="elution_observation",
+                source="nest",
+                peptide="PKYVKQNTLKLAT",
+                mhc=(dr1,),
+                value=1.0,
+                unit="binary",
+            ),
+        ),
+    ]
+    as_groups = [
+        AlleleSwapGroup(
+            mhc=a02,
+            positive_peptide="GILGFVFTL",
+            negative_peptides=("NLVPMVATV", "ELAGIGILTV"),
+            mhc_class="I",
+        ),
+        AlleleSwapGroup(
+            mhc=dr1,
+            positive_peptide="PKYVKQNTLKLAT",
+            negative_peptides=("YVKQNTLKL", "GILGFVFTL"),
+            mhc_class="II",
+        ),
+    ]
+    apc_rows = [
+        Observation(
+            observation_id="apc_1",
+            endpoint="elution_observation",
+            source="apc",
+            peptide="GILGFVFTL",
+            mhc=(a02,),
+            value=1.0,
+            unit="binary",
+            context=Context(
+                components={"ERAP1": Component(state="lost")},
+                source_n="AAAA",
+                source_c="GGGG",
+            ),
+            provenance={
+                tv8.QUANT_CONTRAST_KEY: {
+                    "target_log2_fc": -1.5,
+                    "weight": 1.0,
+                    "dataset_id": "test_apc",
+                    "study_id": "s1",
+                    "calibration_mode": "lfq_relative",
+                    "plex_id": "p1",
+                }
+            },
+        ),
+        Observation(
+            observation_id="apc_2",
+            endpoint="elution_observation",
+            source="apc",
+            peptide="NLVPMVATV",
+            mhc=(b08,),
+            value=1.0,
+            unit="binary",
+            context=Context(
+                components={"ERAP1": Component(state="lost")},
+                source_n="KLTN",
+                source_c="TVPS",
+            ),
+            provenance={
+                tv8.QUANT_CONTRAST_KEY: {
+                    "target_log2_fc": 1.2,
+                    "weight": 1.0,
+                    "dataset_id": "test_apc",
+                    "study_id": "s1",
+                    "calibration_mode": "lfq_relative",
+                    "plex_id": "p1",
+                }
+            },
+        ),
+    ]
+    fast_ms_rows = [
+        Observation(
+            observation_id="fp_bulk_pos",
+            endpoint="bulk_observation",
+            source="fp",
+            peptide="ELAGIGILTK",
+            value=1.0,
+            unit="binary",
+            context=Context(enzyme="trypsin", source_n="KKR", source_c="AAD"),
+        ),
+        Observation(
+            observation_id="fp_bulk_neg",
+            endpoint="bulk_observation",
+            source="fp",
+            peptide="VVVVVVVVVL",
+            value=0.0,
+            unit="binary",
+            context=Context(enzyme="trypsin", source_n="AAA", source_c="GGG"),
+        ),
+        Observation(
+            observation_id="fp_rt_1",
+            endpoint="ms_quantity:retention_time",
+            source="fp_rt",
+            peptide="GILGFVFTL",
+            value=42.0,
+            unit="irt",
+        ),
+        Observation(
+            observation_id="fp_rt_2",
+            endpoint="ms_quantity:retention_time",
+            source="fp_rt",
+            peptide="NLVPMVATV",
+            value=55.0,
+            unit="irt",
+        ),
+        Observation(
+            observation_id="fp_rt_3",
+            endpoint="ms_quantity:retention_time",
+            source="fp_rt",
+            peptide="PKYVKQNTLKLAT",
+            value=31.0,
+            unit="irt",
+        ),
+    ]
+
+    # Use no-op optimizer.step so p.grad remains untouched for exact gradient comparison!
+    class _NoStepOpt(torch.optim.Optimizer):
+        def __init__(self, params: Any) -> None:
+            super().__init__(params, {})
+
+        def step(self, closure: Any = None) -> Any:
+            return None
+
+    bwd_counts: list[int] = [0]
+    orig_bwd = tv8.backward_v8_loss
+
+    def _counting_bwd(loss_t: torch.Tensor, *, grad_scaler: object = None) -> None:
+        bwd_counts[0] += 1
+        orig_bwd(loss_t, grad_scaler=grad_scaler)
+
+    monkeypatch.setattr(tv8, "backward_v8_loss", _counting_bwd)
+
+    def _run_step(
+        m: PrestoV8,
+        coll: object,
+        sb: object,
+        eng: SharedBankNegativeEngine,
+        *,
+        fuse_aux: bool,
+        fuse_sb: bool,
+    ) -> dict[str, float]:
+        return train_step_v8(
+            m,
+            _NoStepOpt(m.parameters()),
+            rows,
+            neg_focal_gamma=1.5,
+            elution_listwise_weight=0.25,
+            core_align_weight=0.10,
+            tcell_mod_l2_weight=0.03,
+            aff_offset_l2_weight=0.02,
+            enzyme_contrast_weight=0.12,
+            nested_sister_pairs=nested_pairs,
+            nested_consistency_weight=0.15,
+            quant_allele_diff_pairs=qad_pairs,
+            quant_allele_diff_weight=0.20,
+            apc_contrast_rows=apc_rows,
+            apc_contrast_weight=0.30,
+            allele_swap_groups=as_groups,
+            allele_swap_weight=0.10,
+            coreceptor_swap_weight=0.08,
+            tcr_infonce_weight=0.15,
+            fast_peptide_ms_rows=fast_ms_rows,
+            fast_peptide_ms_weight=0.35,
+            collated_batch=coll,
+            shared_bank_batch=sb,
+            shared_bank_engine=eng,
+            fuse_aux_passes=fuse_aux,
+            fuse_shared_bank_phase_a=fuse_sb,
+        )
+
+    bwd_counts[0] = 0
+    m_ref = _run_step(model_ref, coll_r, sb_r, eng_r, fuse_aux=False, fuse_sb=False)
+    ref_bwds = bwd_counts[0]
+
+    bwd_counts[0] = 0
+    m_fused = _run_step(model_fused, coll_f, sb_f, eng_f, fuse_aux=True, fuse_sb=True)
+    fused_bwds = bwd_counts[0]
+
+    # Full aux step: 5 backwards (Phase A + Phase B + Phase 1 + Phase 2 + fast MS) -> 3!
+    assert ref_bwds == 5, f"expected 5 unfused backwards, got {ref_bwds}"
+    assert fused_bwds == 3, f"expected 3 fused backwards, got {fused_bwds}"
+    assert model_fused._last_bind_used_bkt_gather
+
+    for k in (
+        "loss_total",
+        "loss_elution",
+        "loss_sb_infonce",
+        "loss_quant_allele_diff",
+        "loss_nested_consistency",
+        "loss_nested_reg_kl",
+        "loss_allele_swap",
+        "loss_tcr_infonce",
+        "loss_enzyme_contrast",
+        "loss_apc_contrast",
+        "loss_coreceptor_swap",
+        "loss_fast_peptide_ms",
+        "loss_tcell_mod_l2",
+        "loss_aff_offset_l2",
+        "loss_core_align",
+        "gnorm",
+    ):
+        assert k in m_fused and k in m_ref, f"missing metric {k}"
+        assert abs(m_fused[k] - m_ref[k]) < 1e-4, f"{k}: fused={m_fused[k]} ref={m_ref[k]}"
+
+    for (n_f, p_f), (n_r, p_r) in zip(
+        model_fused.named_parameters(), model_ref.named_parameters(), strict=True
+    ):
+        assert n_f == n_r
+        assert (p_f.grad is None) == (p_r.grad is None), f"grad presence mismatch on {n_f}"
+        if p_f.grad is not None and p_r.grad is not None:
+            torch.testing.assert_close(
+                p_f.grad,
+                p_r.grad,
+                atol=2e-4,
+                rtol=1e-5,
+                msg=f"grad mismatch on {n_f}",
+            )
+
+    # Non-aux step (75% of training steps!): 4 backwards -> EXACTLY 1 backward!
+    bwd_counts[0] = 0
+    train_step_v8(
+        model_fused,
+        _NoStepOpt(model_fused.parameters()),
+        rows,
+        collated_batch=coll_f,
+        shared_bank_batch=sb_f,
+        shared_bank_engine=eng_f,
+        neg_focal_gamma=1.5,
+        elution_listwise_weight=0.25,
+        core_align_weight=0.10,
+        tcell_mod_l2_weight=0.03,
+        aff_offset_l2_weight=0.02,
+        enzyme_contrast_weight=0.0,
+        coreceptor_swap_weight=0.0,
+        tcr_infonce_weight=0.0,
+        fast_peptide_ms_rows=fast_ms_rows,
+        fast_peptide_ms_weight=0.35,
+        fuse_aux_passes=True,
+        fuse_shared_bank_phase_a=True,
+    )
+    assert bwd_counts[0] == 1, f"expected 1 backward on non-aux fused step, got {bwd_counts[0]}"

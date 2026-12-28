@@ -7140,12 +7140,19 @@ class PrestoV8(nn.Module):
                 z_chg = None
             row_eff_charges.append(z_chg)
         if ms_cont_idx:
-            ms_c_sub = self.output_types.embed_continuous_batch(ms_cont_ctxs, device=dev, dtype=dt)
-            e_ms_mod = e_ms_mod.index_add(
-                0,
-                torch.tensor(ms_cont_idx, dtype=torch.long, device=dev),
-                ms_c_sub.to(dtype=e_ms_mod.dtype),
+            has_ms_cont = any(
+                any(abs(v) > 0.0 for v in ContinuousAssayModulator.extract_normalized_vector(c))
+                for c in ms_cont_ctxs
             )
+            if has_ms_cont:
+                ms_c_sub = self.output_types.embed_continuous_batch(
+                    ms_cont_ctxs, device=dev, dtype=dt
+                )
+                e_ms_mod = e_ms_mod.index_add(
+                    0,
+                    torch.tensor(ms_cont_idx, dtype=torch.long, device=dev),
+                    ms_c_sub.to(dtype=e_ms_mod.dtype),
+                )
         e_ms_charge = self.output_types.embed_precursor_charges_batch(
             row_eff_charges, device=dev, dtype=dt
         )
@@ -7284,6 +7291,7 @@ class PrestoV8(nn.Module):
         collated: Any,
         *,
         return_shared_bank_cache: bool = False,
+        return_aux_cache: bool = False,
     ) -> dict[str, Any]:
         """Execute ``forward_batch`` directly from a pre-collated ``CollatedV8Batch``."""
         dev = next(self.parameters()).device
@@ -7294,6 +7302,7 @@ class PrestoV8(nn.Module):
             surface_only=bool(coll_dev.surface_only),
             collated=coll_dev,
             return_shared_bank_cache=return_shared_bank_cache,
+            return_aux_cache=return_aux_cache,
         )
 
     def forward_batch(
@@ -7305,6 +7314,7 @@ class PrestoV8(nn.Module):
         surface_only: bool = False,
         collated: Any | None = None,
         return_shared_bank_cache: bool = False,
+        return_aux_cache: bool = False,
     ) -> dict[str, Any]:
         """Single-pass vectorized causal latent DAG returning dense latents & ``(mu, log_var)``.
 
@@ -8924,6 +8934,17 @@ class PrestoV8(nn.Module):
                     }
                 }
                 if return_shared_bank_cache
+                else {}
+            ),
+            **(
+                {
+                    "_aux_cache": {
+                        "enc_states": enc_states,
+                        "cytosolic_junction_state": cytosolic_junction_state,
+                        "endolysosomal_junction_state": endolysosomal_junction_state,
+                    }
+                }
+                if return_aux_cache
                 else {}
             ),
         }
