@@ -650,6 +650,65 @@ def _init_mhc_core_groove_contact_logits(
     return gain * torch.cat([s1, s2], dim=-1)
 
 
+@lru_cache(maxsize=8)
+def _probe_cuda_grouped_mm_autograd(device_index: int, dtype: torch.dtype) -> bool:
+    """One-time self-test confirming CUDA ``grouped_mm`` forward+backward works on this GPU."""
+    gmm = getattr(F, "grouped_mm", None) or getattr(torch, "_grouped_mm", None)
+    if gmm is None or not torch.cuda.is_available():
+        return False
+    if dtype not in (torch.bfloat16, torch.float16):
+        return False
+    try:
+        cap = torch.cuda.get_device_capability(device_index)
+        if cap[0] < 8:
+            return False
+        dev = torch.device("cuda", device_index)
+        with torch.enable_grad():
+            a = torch.randn((19, 16), device=dev, dtype=dtype, requires_grad=True)
+            b = torch.randn((3, 16, 32), device=dev, dtype=dtype, requires_grad=True)
+            offs = torch.tensor([0, 7, 19], device=dev, dtype=torch.int32)
+            out = gmm(a, b, offs=offs)
+            out.sum().backward()
+            ref = torch.cat([a[:7] @ b[1], a[7:] @ b[2]], dim=0)
+            if not torch.isfinite(out).all() or a.grad is None or b.grad is None:
+                return False
+            if float((out.detach().float() - ref.detach().float()).abs().max().item()) > 5e-2:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def _can_use_cuda_grouped_mm(
+    device: torch.device, dtype: torch.dtype, k_dim: int, n_groups: int, cnt: int
+) -> bool:
+    if (
+        device.type != "cuda"
+        or dtype not in (torch.bfloat16, torch.float16)
+        or (k_dim % 16) != 0
+        or n_groups <= 0
+        or n_groups > 512
+        or cnt < max(64, 4 * n_groups)
+    ):
+        return False
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    return _probe_cuda_grouped_mm_autograd(int(idx), dtype)
+
+
+def _effective_grouped_mm_dtype(tensor: torch.Tensor) -> torch.dtype:
+    if tensor.device.type == "cuda" and torch.is_autocast_enabled("cuda"):
+        return torch.get_autocast_dtype("cuda")
+    return tensor.dtype
+
+
+def _call_grouped_mm(mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
+    gmm = getattr(F, "grouped_mm", None) or getattr(torch, "_grouped_mm", None)
+    assert gmm is not None
+    if mat_b.dtype != mat_a.dtype:
+        mat_b = mat_b.to(dtype=mat_a.dtype)
+    return gmm(mat_a, mat_b, offs=offs)
+
+
 class _DirectPocketBilinearModule(nn.Module):
     """Unblurred direct ``M x G`` raw-AA peptide-core x IMGT-groove bilinear contact head.
 
@@ -698,6 +757,61 @@ class _DirectPocketBilinearModule(nn.Module):
                 self.energy_head_open.bias.copy_(self.energy_head.bias)
         else:
             self.energy_head_open = None
+        self._compiled_tail: Any | None = None
+        self._compiled_eager_chunk: Any | None = None
+        self._last_used_grouped_mm: bool = False
+
+    def enable_compiled_kernels(
+        self, *, compile_fn: Any, mode: str = "default", dynamic: bool = True
+    ) -> None:
+        """Compile direct-bilinear readout & fallback einsum kernels (zero state_dict drift)."""
+        self._compiled_tail = compile_fn(
+            self._direct_bilinear_tail_impl, mode=mode, dynamic=dynamic
+        )
+        self._compiled_eager_chunk = compile_fn(
+            self._direct_bilinear_eager_impl, mode=mode, dynamic=dynamic
+        )
+
+    def _direct_bilinear_tail_impl(
+        self,
+        e_cmg: torch.Tensor,
+        al_ch: torch.Tensor,
+        cg_w_al: torch.Tensor | None,
+        cg_w_shared: torch.Tensor | None,
+        open_avg_u: torch.Tensor | None,
+        out_dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        cnt = e_cmg.size(0)
+        z_ch = self.out_proj(e_cmg.reshape(cnt, -1)).to(dtype=out_dtype)
+        if cg_w_al is not None:
+            e_m = (e_cmg * cg_w_al.index_select(0, al_ch).to(dtype=e_cmg.dtype)).sum(dim=-1)
+        elif cg_w_shared is not None:
+            e_m = (e_cmg * cg_w_shared.unsqueeze(0).to(dtype=e_cmg.dtype)).sum(dim=-1)
+        else:
+            e_m = e_cmg.mean(dim=-1)
+        if self.energy_head_open is not None and open_avg_u is not None:
+            oa = open_avg_u.index_select(0, al_ch).float()
+            e_c = self.energy_head(e_m).squeeze(-1).float()
+            e_o = self.energy_head_open(e_m).squeeze(-1).float()
+            e_ch = (1.0 - oa) * e_c + oa * e_o
+        else:
+            e_ch = self.energy_head(e_m).squeeze(-1).float()
+        return z_ch, e_ch
+
+    def _direct_bilinear_eager_impl(
+        self,
+        pc_ch: torch.Tensor,
+        m_slot_t: torch.Tensor,
+        al_ch: torch.Tensor,
+        cg_w_al: torch.Tensor | None,
+        cg_w_shared: torch.Tensor | None,
+        open_avg_u: torch.Tensor | None,
+        inv_sr: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        dt = pc_ch.dtype
+        ms_ch = m_slot_t.index_select(0, al_ch)  # (cnt, M, R, G)
+        e_cmg = torch.einsum("cmr,cmrg->cmg", pc_ch, ms_ch) * inv_sr
+        return self._direct_bilinear_tail_impl(e_cmg, al_ch, cg_w_al, cg_w_shared, open_avg_u, dt)
 
     def _direct_bilinear_chunk(
         self,
@@ -712,25 +826,49 @@ class _DirectPocketBilinearModule(nn.Module):
         inv_sr: float,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         pc_ch = p_emb if cw_ch is None else torch.bmm(cw_ch, p_emb.index_select(0, pair_ch))
-        dt = p_emb.dtype
-        cnt = pc_ch.size(0)
-        ms_ch = m_slot_t.index_select(0, al_ch)  # (cnt, M, R, G)
-        e_cmg = torch.einsum("cmr,cmrg->cmg", pc_ch, ms_ch) * inv_sr
-        z_ch = self.out_proj(e_cmg.reshape(cnt, -1)).to(dtype=dt)
-        if cg_w_al is not None:
-            e_m = (e_cmg * cg_w_al.index_select(0, al_ch)).sum(dim=-1)
-        elif cg_w_shared is not None:
-            e_m = (e_cmg * cg_w_shared.unsqueeze(0)).sum(dim=-1)
-        else:
-            e_m = e_cmg.mean(dim=-1)
-        if self.energy_head_open is not None and open_avg_u is not None:
-            oa = open_avg_u.index_select(0, al_ch).float()
-            e_c = self.energy_head(e_m).squeeze(-1).float()
-            e_o = self.energy_head_open(e_m).squeeze(-1).float()
-            e_ch = (1.0 - oa) * e_c + oa * e_o
-        else:
-            e_ch = self.energy_head(e_m).squeeze(-1).float()
-        return z_ch, e_ch
+        dt = pc_ch.dtype
+        gmm_dt = _effective_grouped_mm_dtype(pc_ch)
+        cnt, m_slots, r_dim = pc_ch.shape
+        n_al = m_slot_t.size(0)
+        g_dim = m_slot_t.size(3)
+        if _can_use_cuda_grouped_mm(pc_ch.device, gmm_dt, r_dim, n_al, cnt):
+            self._last_used_grouped_mm = True
+            dev = pc_ch.device
+            perm = torch.argsort(al_ch)
+            counts = torch.bincount(al_ch, minlength=n_al)
+            offs_c = torch.cumsum(counts, dim=0, dtype=torch.int32)
+            pc_sorted = pc_ch.index_select(0, perm).to(dtype=gmm_dt)
+            al_sorted = al_ch.index_select(0, perm)
+            g_pad = ((g_dim + 15) // 16) * 16
+            ms_use = (F.pad(m_slot_t, (0, g_pad - g_dim)) if g_pad > g_dim else m_slot_t).to(
+                dtype=gmm_dt
+            )
+            pc_flat = pc_sorted.transpose(0, 1).contiguous().reshape(m_slots * cnt, r_dim)
+            ms_b = ms_use.transpose(0, 1).contiguous().reshape(m_slots * n_al, r_dim, g_pad)
+            offs_all = (
+                offs_c.unsqueeze(0)
+                + (torch.arange(m_slots, device=dev, dtype=torch.int32) * cnt).unsqueeze(1)
+            ).reshape(-1)
+            e_flat = _call_grouped_mm(pc_flat, ms_b, offs_all)
+            e_cmg_s = e_flat.view(m_slots, cnt, g_pad)[:, :, :g_dim].transpose(0, 1).contiguous()
+            e_cmg_s = e_cmg_s * inv_sr
+            tail_fn = (
+                self._compiled_tail
+                if self._compiled_tail is not None
+                else self._direct_bilinear_tail_impl
+            )
+            z_s, e_s = tail_fn(e_cmg_s, al_sorted, cg_w_al, cg_w_shared, open_avg_u, dt)
+            inv_perm = torch.empty_like(perm)
+            inv_perm[perm] = torch.arange(cnt, device=dev)
+            return z_s.index_select(0, inv_perm), e_s.index_select(0, inv_perm)
+
+        self._last_used_grouped_mm = False
+        eager_fn = (
+            self._compiled_eager_chunk
+            if self._compiled_eager_chunk is not None
+            else self._direct_bilinear_eager_impl
+        )
+        return eager_fn(pc_ch, m_slot_t, al_ch, cg_w_al, cg_w_shared, open_avg_u, inv_sr)
 
     def forward(
         self,
@@ -743,26 +881,41 @@ class _DirectPocketBilinearModule(nn.Module):
         cg_w_al: torch.Tensor | None = None,
         cg_w_shared: torch.Tensor | None = None,
         open_avg_u: torch.Tensor | None = None,
-        chunk_size: int = 1024,
+        chunk_size: int | None = None,
+        disable_inner_ckpt: bool = False,
         layout: RegisterLayout | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return ``(z_direct: (C, d), e_direct: (C,) float32)`` with zero allele Python loops."""
         n_c = pair_idx.numel()
+        dev = pair_idx.device
         dt = core_w.dtype
         inv_sr = 1.0 / math.sqrt(float(self.rank))
         p_emb = self.pep_emb(p_raw_ids).to(dtype=dt)  # (N_pairs, L, R)
         if layout is not None:
             p_emb = layout.project(p_emb, core_w)
         m_emb = self.mhc_emb(g_aa_ids).to(dtype=dt)  # (U_al, G, R)
-        # Pre-transpose per unique allele: (U_al, M, R, G) (~2-5 MB total)
+        # Pre-transpose per unique allele: (U_al, M, R, G) (~0.5-2 MB total)
         m_slot_t = (
             (m_emb.unsqueeze(1) * self.slot_w.to(dtype=dt).unsqueeze(0))
             .transpose(2, 3)
             .contiguous()
         )
 
-        cs = max(256, int(chunk_size) if self.training else max(2048, int(chunk_size)))
-        use_ckpt = bool(self.training and n_c > 4096 and torch.is_grad_enabled())
+        policy = resolve_binding_compute_policy(dev)
+        if chunk_size is None:
+            cs = (
+                policy.sliding_pocket_chunk_train
+                if self.training
+                else policy.sliding_pocket_chunk_eval
+            )
+        else:
+            cs = max(256, int(chunk_size) if self.training else max(2048, int(chunk_size)))
+        use_ckpt = bool(
+            (not disable_inner_ckpt)
+            and self.training
+            and n_c > policy.sliding_ckpt_candidate_threshold
+            and torch.is_grad_enabled()
+        )
         if n_c <= cs and not use_ckpt:
             return self._direct_bilinear_chunk(
                 core_w if layout is None else None,
@@ -1696,6 +1849,77 @@ class _SlidingRegisterBindingHead(nn.Module):
         else:
             self.pfr_energy_head = None
         self._per_chunk_grid_threshold = 512
+        self._compiled_softpocket_pre: Any | None = None
+        self._compiled_softpocket_post: Any | None = None
+        self._compiled_softpocket_eager: Any | None = None
+        self._last_softpocket_used_grouped_mm: bool = False
+
+    def enable_compiled_kernels(
+        self, *, compile_fn: Any, mode: str = "default", dynamic: bool = True
+    ) -> None:
+        """Compile pure-tensor soft-pocket pre/post/fallback kernels (zero state_dict drift)."""
+        if self.mode != "softpocket":
+            return
+        self._compiled_softpocket_pre = compile_fn(
+            self._softpocket_pre_impl, mode=mode, dynamic=dynamic
+        )
+        self._compiled_softpocket_post = compile_fn(
+            self._softpocket_post_impl, mode=mode, dynamic=dynamic
+        )
+        self._compiled_softpocket_eager = compile_fn(
+            self._softpocket_eager_impl, mode=mode, dynamic=dynamic
+        )
+
+    def _softpocket_pre_impl(self, hc_ch: torch.Tensor) -> torch.Tensor:
+        assert self.core_norm is not None and self.to_u is not None
+        cnt = hc_ch.size(0)
+        return self.to_u(self.core_norm(hc_ch)).view(cnt, self.n_core_slots, self.n_ch, self.r_dim)
+
+    def _softpocket_post_impl(
+        self,
+        hc_ch: torch.Tensor,
+        e_mat_ch: torch.Tensor,
+        al_ch: torch.Tensor,
+        cg_w_al_in: torch.Tensor | None,
+        sal_al_in: torch.Tensor | None,
+        cg_w_in: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        assert self.pocket_energy_proj is not None and self.pocket_slot_proj is not None
+        cnt = hc_ch.size(0)
+        edt = e_mat_ch.dtype
+        if cg_w_al_in is not None and sal_al_in is not None:
+            e_sum_ch = (
+                torch.einsum(
+                    "cmkh,cmk->cmh",
+                    e_mat_ch,
+                    cg_w_al_in.index_select(0, al_ch).to(dtype=edt),
+                )
+                * sal_al_in.index_select(0, al_ch).to(dtype=edt).unsqueeze(-1)
+            ).reshape(cnt, -1)
+        else:
+            assert cg_w_in is not None
+            e_sum_ch = torch.einsum("cmkh,mk->cmh", e_mat_ch, cg_w_in.to(dtype=edt)).reshape(
+                cnt, -1
+            )
+        p_out_ch = self.pocket_energy_proj(e_sum_ch)
+        hc_p_ch = hc_ch + self.pocket_slot_proj(e_mat_ch.reshape(cnt, self.n_core_slots, -1))
+        return p_out_ch, hc_p_ch
+
+    def _softpocket_eager_impl(
+        self,
+        hc_ch: torch.Tensor,
+        grid_ch: torch.Tensor,
+        al_ch: torch.Tensor,
+        v_al_t_in: torch.Tensor,
+        cg_w_al_in: torch.Tensor | None,
+        sal_al_in: torch.Tensor | None,
+        cg_w_in: torch.Tensor | None,
+        inv_sr: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        u_ch = self._softpocket_pre_impl(hc_ch)
+        v_ch = v_al_t_in.index_select(0, grid_ch)
+        e_mat_ch = torch.einsum("cmhr,chrk->cmkh", u_ch, v_ch) * inv_sr
+        return self._softpocket_post_impl(hc_ch, e_mat_ch, al_ch, cg_w_al_in, sal_al_in, cg_w_in)
 
     def groove_geometry(
         self, g_ctx_u: torch.Tensor, g_grid: torch.Tensor
@@ -1789,7 +2013,8 @@ class _SlidingRegisterBindingHead(nn.Module):
             ).unsqueeze(-1)
             cond_g = torch.cat((z_pep_g, g_ctx_u.index_select(0, pair_al_t)), dim=-1)
             p_bank = self.pep_global_adaln(p_bank, cond_g, valid_mask=p_val_m)
-            p_bank = self.pep_rope_sa(p_bank, p_pad_m)
+            all_unpadded_p = all(len(p) == max_p for p in peptides)
+            p_bank = self.pep_rope_sa(p_bank, p_pad_m, all_unpadded=all_unpadded_p)
             g_coords = build_imgt_groove_coords(
                 g_grid.size(1),
                 tuple(self.groove_grid_slots or ()),  # type: ignore[arg-type]
@@ -2114,7 +2339,7 @@ class _SlidingRegisterBindingHead(nn.Module):
             )
 
             # 1. Fully vectorized chunked soft-pocket bilinear GEMMs (zero Python allele loops,
-            #    zero .bincount().cpu().tolist() CUDA sync stalls, torch.compile-friendly! #224).
+            #    zero .bincount().cpu().tolist() CUDA sync stalls, Hopper grouped_mm fast-path!).
             #    When per_chunk_grid=True (G2 per-pair g_grid_eff with 5k-50k pairs), project
             #    v_sub per chunk on ONLY the unique groove sources in [s0:s1] (~128 pairs vs 50k).
             def _softpocket_chunk(
@@ -2126,23 +2351,70 @@ class _SlidingRegisterBindingHead(nn.Module):
                 sal_al_in: torch.Tensor | None,
                 cg_w_in: torch.Tensor | None,
             ) -> tuple[torch.Tensor, torch.Tensor]:
-                assert self.core_norm is not None and self.to_u is not None
-                assert self.pocket_energy_proj is not None and self.pocket_slot_proj is not None
                 cnt = hc_ch.size(0)
-                u_ch = self.to_u(self.core_norm(hc_ch)).view(cnt, m_slots, self.n_ch, self.r_dim)
-                v_ch = v_al_t_in.index_select(0, grid_ch)  # (cnt, n_ch, r_dim, K)
-                e_mat_ch = torch.einsum("cmhr,chrk->cmkh", u_ch, v_ch) * inv_sr
-                if cg_w_al_in is not None and sal_al_in is not None:
-                    e_sum_ch = (
-                        torch.einsum("cmkh,cmk->cmh", e_mat_ch, cg_w_al_in.index_select(0, al_ch))
-                        * sal_al_in.index_select(0, al_ch).unsqueeze(-1)
-                    ).reshape(cnt, -1)
-                else:
-                    assert cg_w_in is not None
-                    e_sum_ch = torch.einsum("cmkh,mk->cmh", e_mat_ch, cg_w_in).reshape(cnt, -1)
-                p_out_ch = self.pocket_energy_proj(e_sum_ch)
-                hc_p_ch = hc_ch + self.pocket_slot_proj(e_mat_ch.reshape(cnt, m_slots, -1))
-                return p_out_ch, hc_p_ch
+                n_src = v_al_t_in.size(0)
+                gmm_dt = _effective_grouped_mm_dtype(hc_ch)
+                if _can_use_cuda_grouped_mm(hc_ch.device, gmm_dt, self.r_dim, n_src, cnt):
+                    self._last_softpocket_used_grouped_mm = True
+                    pre_fn = (
+                        self._compiled_softpocket_pre
+                        if self._compiled_softpocket_pre is not None
+                        else self._softpocket_pre_impl
+                    )
+                    post_fn = (
+                        self._compiled_softpocket_post
+                        if self._compiled_softpocket_post is not None
+                        else self._softpocket_post_impl
+                    )
+                    u_ch = pre_fn(hc_ch).to(dtype=gmm_dt)  # (C, M, H, R)
+                    perm = torch.argsort(grid_ch)
+                    counts = torch.bincount(grid_ch, minlength=n_src)
+                    offs_m = torch.cumsum(counts * m_slots, dim=0, dtype=torch.int32)
+                    u_s = u_ch.index_select(0, perm)
+                    hc_s = hc_ch.index_select(0, perm)
+                    al_s = al_ch.index_select(0, perm)
+                    k_dim = v_al_t_in.size(3)
+                    k_pad = ((k_dim + 15) // 16) * 16
+                    v_use = (
+                        F.pad(v_al_t_in, (0, k_pad - k_dim)) if k_pad > k_dim else v_al_t_in
+                    ).to(dtype=gmm_dt)
+                    u_flat = (
+                        u_s.permute(2, 0, 1, 3)
+                        .contiguous()
+                        .reshape(self.n_ch * cnt * m_slots, self.r_dim)
+                    )
+                    v_b = (
+                        v_use.permute(1, 0, 2, 3)
+                        .contiguous()
+                        .reshape(self.n_ch * n_src, self.r_dim, k_pad)
+                    )
+                    offs_all = (
+                        offs_m.unsqueeze(0)
+                        + (
+                            torch.arange(self.n_ch, device=dev, dtype=torch.int32) * (cnt * m_slots)
+                        ).unsqueeze(1)
+                    ).reshape(-1)
+                    e_flat = _call_grouped_mm(u_flat, v_b, offs_all)
+                    e_mat_s = (
+                        e_flat.view(self.n_ch, cnt, m_slots, k_pad)[..., :k_dim]
+                        .permute(1, 2, 3, 0)
+                        .contiguous()
+                        * inv_sr
+                    )
+                    p_s, h_s = post_fn(hc_s, e_mat_s, al_s, cg_w_al_in, sal_al_in, cg_w_in)
+                    inv_perm = torch.empty_like(perm)
+                    inv_perm[perm] = torch.arange(cnt, device=dev)
+                    return p_s.index_select(0, inv_perm), h_s.index_select(0, inv_perm)
+
+                self._last_softpocket_used_grouped_mm = False
+                eager_fn = (
+                    self._compiled_softpocket_eager
+                    if self._compiled_softpocket_eager is not None
+                    else self._softpocket_eager_impl
+                )
+                return eager_fn(
+                    hc_ch, grid_ch, al_ch, v_al_t_in, cg_w_al_in, sal_al_in, cg_w_in, inv_sr
+                )
 
             def _softpocket_chunk_from_grid(
                 hc_ch: torch.Tensor,
@@ -2345,6 +2617,12 @@ class _SlidingRegisterBindingHead(nn.Module):
         z_cand = self.cand_fuse(torch.cat(fuse_parts, dim=-1))
         e_pocket_c = self.cand_energy_head(z_cand).squeeze(-1).float()
         if self.direct_bilinear is not None and p_raw_ids is not None and g_aa_ids is not None:
+            db_policy = resolve_binding_compute_policy(dev)
+            db_chunk = (
+                db_policy.sliding_pocket_chunk_train
+                if self.training
+                else db_policy.sliding_pocket_chunk_eval
+            )
             z_dir, e_dir = self.direct_bilinear(
                 core_w,
                 p_raw_ids,
@@ -2352,6 +2630,8 @@ class _SlidingRegisterBindingHead(nn.Module):
                 c_pair_t,
                 c_al_t,
                 layout=layout,
+                chunk_size=db_chunk,
+                disable_inner_ckpt=disable_inner_ckpt,
                 cg_w_al=cg_w_al if self.mode == "softpocket" else None,
                 cg_w_shared=cg_w if self.mode == "softpocket" else None,
                 open_avg_u=open_avg_u.detach() if self.openness_gated_direct_bilinear else None,
@@ -6480,8 +6760,21 @@ class PrestoV8(nn.Module):
             g_pad_mask = torch.ones((n_al, 0), device=dev, dtype=torch.bool)
 
         # Build per-pair peptide tokens with ZERO CopySlices & ZERO per-pair SelectBackward0!
+        # Bucket width to FixedBucketPadder.PEPTIDE_BUCKETS (16, 24, 32, 40) for sliding heads
+        # to eliminate mid-run TorchDynamo recompiles and keep FlashAttention 8-aligned!
         pep_lens = [len(p[0]) for p in unique_pairs]
-        max_p = max(pep_lens)
+        max_p_raw = max(pep_lens)
+        use_sliding_bkt = self.q0_arch in (
+            "sliding_xattn",
+            "sliding_softpocket",
+            "sliding_softpocket_fixed",
+            "sliding_bidirectional",
+        )
+        max_p = (
+            FixedBucketPadder.bucket_width(max_p_raw, buckets=FixedBucketPadder.PEPTIDE_BUCKETS)
+            if use_sliding_bkt
+            else max_p_raw
+        )
         pep_to_u: dict[str, int] = {}
         u_peps: list[str] = []
         pair_pep_idx: list[int] = []
@@ -6779,6 +7072,10 @@ class PrestoV8(nn.Module):
 
             if collated_binding is not None and collated_binding.pair_pep_raw_ids is not None:
                 p_raw_ids_s_t = collated_binding.pair_pep_raw_ids
+                if p_raw_ids_s_t.size(1) < max_p:
+                    p_raw_ids_s_t = F.pad(p_raw_ids_s_t, (0, max_p - p_raw_ids_s_t.size(1)))
+                elif p_raw_ids_s_t.size(1) > max_p:
+                    p_raw_ids_s_t = p_raw_ids_s_t[:, :max_p]
             else:
                 p_raw_ids = np.zeros((n_pairs, max_p), dtype=np.int64)
                 for p_i, pair in enumerate(unique_pairs):
@@ -6817,17 +7114,29 @@ class PrestoV8(nn.Module):
                     disable_inner_ckpt=disable_inner_ckpt,
                 )
             sl_geom = sl_out["geom"]
+            pos_w_out = sl_out["pos_w"]
+            if use_sliding_bkt and max_p > max_p_raw and isinstance(pos_w_out, torch.Tensor):
+                pos_w_out = pos_w_out[:, :max_p_raw]
             out_sl: dict[str, Any] = {
                 "z_bind": sl_out["z_bind"],
                 "beta": beta_p,
-                "pos_w": sl_out["pos_w"],
+                "pos_w": pos_w_out,
                 "boltzmann_fe": sl_out["boltzmann_fe"],
                 "reg_info": sl_out["reg_info"],
                 "geom": sl_geom,
             }
             for opt_k in ("role_marginals", "contact_logits", "tcr_surface_w", "sinkhorn_plan"):
                 if opt_k in sl_out:
-                    out_sl[opt_k] = sl_out[opt_k]
+                    v_opt = sl_out[opt_k]
+                    if (
+                        use_sliding_bkt
+                        and max_p > max_p_raw
+                        and opt_k in ("role_marginals", "tcr_surface_w")
+                        and isinstance(v_opt, torch.Tensor)
+                        and v_opt.size(1) == max_p
+                    ):
+                        v_opt = v_opt[:, :max_p_raw]
+                    out_sl[opt_k] = v_opt
             if "open_n_u" in sl_geom and "open_c_u" in sl_geom:
                 out_sl["pair_open_prob"] = (
                     (0.5 * (sl_geom["open_n_u"] + sl_geom["open_c_u"]))
@@ -9028,12 +9337,22 @@ class PrestoV8(nn.Module):
             # 5-9-mers pack up to 2*eff_pair_chunk pairs in one wide call while long 18-40-mers
             # stay cleanly bounded at <= cand_budget candidates (preventing 188k-candidate spikes
             # and eliminating double-nested inner checkpointing inside q0_sliding_head!).
-            pair_slices: list[tuple[int, int]] = []
+            pair_slices: list[tuple[int, int, int]] = []
             if eff_pair_chunk < 256:
                 for s0 in range(0, n_pairs_total, eff_pair_chunk):
-                    pair_slices.append((s0, min(n_pairs_total, s0 + eff_pair_chunk)))
+                    e0 = min(n_pairs_total, s0 + eff_pair_chunk)
+                    c_est = sum(
+                        len(spans_for_length(len(cb_full.unique_pairs[i][0])))
+                        for i in range(s0, e0)
+                    )
+                    pair_slices.append((s0, e0, c_est))
             else:
-                cand_budget = max(eff_pair_chunk * 4, 16384)
+                # Saturate 80 GB H100 with wider 49,152-candidate chunks on M_5.3M (d_model < 384)
+                # while keeping L_15M (d_model >= 384) cleanly capped at 24,576 candidates!
+                if eff_pair_chunk >= 8192 and int(self.config.d_model) < 384:
+                    cand_budget = 49152
+                else:
+                    cand_budget = max(eff_pair_chunk * 4, 16384)
                 max_pairs_sl = eff_pair_chunk * 2
                 s0 = 0
                 while s0 < n_pairs_total:
@@ -9045,10 +9364,14 @@ class PrestoV8(nn.Module):
                             break
                         c_acc += n_sp
                         e0 += 1
-                    pair_slices.append((s0, e0))
+                    pair_slices.append((s0, e0, c_acc))
                     s0 = e0
 
-            for s0, e0 in pair_slices:
+            skip_ckpt_budget = (
+                32768 if (eff_pair_chunk >= 8192 and int(self.config.d_model) < 384) else 0
+            )
+            unckpt_cands_used = 0
+            for s0, e0, c_slice in pair_slices:
                 sl_pairs = cb_full.unique_pairs[s0:e0]
                 max_p_sl = max(1, max(len(p[0]) for p in sl_pairs))
                 cb_sl = CollatedBindingPairs(
@@ -9113,7 +9436,12 @@ class PrestoV8(nn.Module):
                     )
                     return zb_c, kd_c, op_t
 
-                if torch.is_grad_enabled():
+                use_outer_ckpt = torch.is_grad_enabled()
+                if use_outer_ckpt and (unckpt_cands_used + c_slice) <= skip_ckpt_budget:
+                    use_outer_ckpt = False
+                    unckpt_cands_used += c_slice
+
+                if use_outer_ckpt:
                     zb_c, kd_c, op_t = _ckpt(
                         _bind_chunk_fn,
                         *ckpt_inputs_sb,

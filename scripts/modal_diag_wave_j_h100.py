@@ -1028,7 +1028,17 @@ def run_v16_h100_diagnostic(
                         t0 = time.perf_counter()
                         backward_v8_loss(o_sb["neg_obs_logits"].sum() + o_pos["primary_mu"].sum())
                         ms_sb_bwd = _sync_ms(t0)
+
+                        # Measure exact MuonAdamW optimizer step latency (with live gradients!)
+                        t0 = time.perf_counter()
+                        opt.step()
+                        ms_opt_step = _sync_ms(t0)
                         model.zero_grad(set_to_none=True)
+
+                        sl_h = getattr(model, "q0_sliding_head", None)
+                        db_m = getattr(sl_h, "direct_bilinear", None) if sl_h is not None else None
+                        used_gmm_sp = bool(getattr(sl_h, "_last_softpocket_used_grouped_mm", False))
+                        used_gmm_db = bool(getattr(db_m, "_last_used_grouped_mm", False))
 
                         t0 = time.perf_counter()
                         with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
@@ -1062,6 +1072,9 @@ def run_v16_h100_diagnostic(
                             "phase_b_sb_fwd_ms": round(ms_sb_fwd, 1),
                             "phase_b_sb_bwd_ms": round(ms_sb_bwd, 1),
                             "fast_pms_fwd_bwd_ms": round(ms_fast_pms, 1),
+                            "muon_adamw_opt_step_ms": round(ms_opt_step, 1),
+                            "softpocket_used_grouped_mm": used_gmm_sp,
+                            "direct_bilinear_used_grouped_mm": used_gmm_db,
                             "sb_binding_chunks": chunk_info,
                         }
 
@@ -1208,7 +1221,7 @@ def run_v16_h100_diagnostic(
     if compare_fused_aux:
         results = [
             _diag_one(
-                "J1_v5_unfused_before",
+                "J1_v7_hopper_fused",
                 size_preset="M_5.3M",
                 bs=2048,
                 use_shared_bank=True,
@@ -1216,31 +1229,15 @@ def run_v16_h100_diagnostic(
                 aux_every=4,
                 fast_pms_bs=1024,
                 micro_cap_init=10240,
-                timed_steps=8,
-                deep_profile=False,
-                audit_grads=False,
-                fuse_aux_passes=False,
-                fuse_shared_bank_phase_a=False,
-                include_qad_nested=True,
-            ),
-            _diag_one(
-                "J1_v6_fused_after",
-                size_preset="M_5.3M",
-                bs=2048,
-                use_shared_bank=True,
-                hnm_every=0,
-                aux_every=4,
-                fast_pms_bs=1024,
-                micro_cap_init=10240,
-                timed_steps=8,
-                deep_profile=False,
-                audit_grads=False,
+                timed_steps=10,
+                deep_profile=True,
+                audit_grads=True,
                 fuse_aux_passes=True,
                 fuse_shared_bank_phase_a=True,
                 include_qad_nested=True,
             ),
             _diag_one(
-                "J2_v6_64x_fused_after",
+                "J2_v7_64x_hopper_fused",
                 size_preset="M_5.3M",
                 bs=2048,
                 use_shared_bank=True,
@@ -1256,6 +1253,22 @@ def run_v16_h100_diagnostic(
                 k_neg=64,
                 k_hard=10,
                 bank_size=70,
+                include_qad_nested=True,
+            ),
+            _diag_one(
+                "J5_v7_L15M_hopper_fused",
+                size_preset="L_15M",
+                bs=2048,
+                use_shared_bank=True,
+                hnm_every=0,
+                aux_every=4,
+                fast_pms_bs=1024,
+                micro_cap_init=5568,
+                timed_steps=8,
+                deep_profile=False,
+                audit_grads=False,
+                fuse_aux_passes=True,
+                fuse_shared_bank_phase_a=False,
                 include_qad_nested=True,
             ),
         ]

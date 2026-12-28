@@ -5922,7 +5922,12 @@ def run_presto_v6(
     else:
         base_cap = 384 if use_fp16_cuda else 256
     init_cap = max(64, int(round(base_cap * width_scale / 32.0)) * 32)
-    micro_ctrl = AdaptiveMicrobatchController(init_cap, min_cap=64, max_cap=16384)
+    micro_ctrl = AdaptiveMicrobatchController(
+        init_cap,
+        min_cap=64,
+        max_cap=16384,
+        target_high=0.92 if vram_gb >= 70.0 else 0.88,
+    )
     micro_cap = micro_ctrl.micro_cap
     telem_path = out_dir / "telemetry.jsonl"
     val_path = out_dir / "val_trajectory.jsonl"

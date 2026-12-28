@@ -104,8 +104,13 @@ class RegisterLayout:
         for (length, count, registers), block in zip(self.groups, blocks, strict=True):
             matrix = weights[template : template + registers, :, :length].flatten(0, 1)
             tokens = block[:, :length]
-            out = torch.bmm(matrix.expand(count, -1, -1), tokens)
-            parts.append(out.view(count * registers, slots, features))
+            if count >= 4:
+                # Single dense 2D GEMM (count * features, length) @ (length, registers * slots)
+                # avoids broadcasting `matrix` across `count` small bmm slabs + broadcast backward!
+                out = torch.nn.functional.linear(tokens.transpose(1, 2), matrix).transpose(1, 2)
+            else:
+                out = torch.bmm(matrix.expand(count, -1, -1), tokens)
+            parts.append(out.reshape(count * registers, slots, features))
             template += registers
         result = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
         return result.index_select(0, self.restore_order) if self.restore_order.numel() else result

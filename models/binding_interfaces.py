@@ -245,7 +245,13 @@ class RoPESelfAttentionBlock(nn.Module):
         self.w_down = nn.Linear(d_ff, d_model)
         self.drop2 = nn.Dropout(dropout)
 
-    def forward(self, x: torch.Tensor, pad_mask: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        pad_mask: torch.Tensor,
+        *,
+        all_unpadded: bool = False,
+    ) -> torch.Tensor:
         bs, l_len, d = x.shape
         valid = (~pad_mask).to(dtype=x.dtype).unsqueeze(-1)
         xn = self.sa_norm(x)
@@ -253,7 +259,7 @@ class RoPESelfAttentionBlock(nn.Module):
         q = apply_rope_1d(q.view(bs, l_len, self.n_heads, self.dh).transpose(1, 2))
         k = apply_rope_1d(k.view(bs, l_len, self.n_heads, self.dh).transpose(1, 2))
         v = v.view(bs, l_len, self.n_heads, self.dh).transpose(1, 2)
-        attn_mask = (~pad_mask).view(bs, 1, 1, l_len)
+        attn_mask = None if all_unpadded else (~pad_mask).view(bs, 1, 1, l_len)
         out = F.scaled_dot_product_attention(
             q, k, v, attn_mask=attn_mask, dropout_p=self.drop1.p if self.training else 0.0
         )
@@ -286,6 +292,54 @@ class PFRGrooveRimAttention(nn.Module):
         self.c_fuse = nn.Linear(d_model, d_model)
         self.drop = nn.Dropout(dropout)
         self._precompute_grid_threshold = 512
+        self._compiled_attend_precomputed: Any | None = None
+        self._compiled_finalize: Any | None = None
+
+    def enable_compiled_kernels(
+        self, *, compile_fn: Any, mode: str = "default", dynamic: bool = True
+    ) -> None:
+        """Compile pure-tensor PFR attention & pooling projections with zero state_dict drift."""
+        self._compiled_attend_precomputed = compile_fn(
+            self._attend_precomputed_kv_impl, mode=mode, dynamic=dynamic
+        )
+        self._compiled_finalize = compile_fn(self._finalize_pfr_impl, mode=mode, dynamic=dynamic)
+
+    def _attend_precomputed_kv_impl(
+        self,
+        pb_ch: torch.Tensor,
+        k_al: torch.Tensor,
+        v_al: torch.Tensor,
+        al_ch: torch.Tensor,
+    ) -> torch.Tensor:
+        bs_c, max_p, d = pb_ch.shape
+        q_ch = (
+            self.q_proj(self.q_norm(pb_ch)).view(bs_c, max_p, self.n_heads, self.dh).transpose(1, 2)
+        )
+        xa_ch = F.scaled_dot_product_attention(
+            q_ch,
+            k_al.index_select(0, al_ch),
+            v_al.index_select(0, al_ch),
+            dropout_p=self.drop.p if self.training else 0.0,
+        )
+        return pb_ch + self.drop(self.out_proj(xa_ch.transpose(1, 2).reshape(bs_c, max_p, d)))
+
+    def _finalize_pfr_impl(
+        self,
+        pooled_n: torch.Tensor,
+        pooled_c: torch.Tensor,
+        n_cnt: torch.Tensor,
+        c_cnt: torch.Tensor,
+        pfr_n_scale: torch.Tensor,
+        pfr_c_scale: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        dt = pooled_n.dtype
+        has_n = (n_cnt > 0.5).to(dtype=dt)
+        has_c = (c_cnt > 0.5).to(dtype=dt)
+        n_len_emb = self.n_dist_proj(torch.log1p(n_cnt).to(dtype=dt))
+        c_len_emb = self.c_dist_proj(torch.log1p(c_cnt).to(dtype=dt))
+        z_n = (self.n_fuse(pooled_n) + n_len_emb) * has_n * pfr_n_scale.unsqueeze(-1)
+        z_c = (self.c_fuse(pooled_c) + c_len_emb) * has_c * pfr_c_scale.unsqueeze(-1)
+        return z_n, z_c
 
     def _attend_chunk_on_grid(
         self,
@@ -330,47 +384,38 @@ class PFRGrooveRimAttention(nn.Module):
         n_al, k_len, _ = g_grid.shape
         dev, dt = p_bank.device, p_bank.dtype
 
-        # When g_grid is per-allele (n_al <= threshold, e.g. G1), precompute K/V once; when
-        # per-pair (G2 sliding_bidirectional, n_al can be 5k-50k), project K/V per chunk on ONLY
-        # the unique groove sources referenced by that chunk to prevent multi-GB VRAM blowups.
-        p_chunk = 512 if (self.training and n_al > self._precompute_grid_threshold) else 1024
+        # When g_grid is per-allele (n_al <= threshold, e.g. G1), precompute K/V once and use
+        # VRAM-aware H100 chunks (8,192 pairs instead of hardcoded 1,024 -> 8x fewer SDPA calls!);
+        # when per-pair (G2), project K/V per chunk on ONLY unique groove sources in that chunk.
+        policy = resolve_binding_compute_policy(dev)
         if n_al <= self._precompute_grid_threshold:
+            p_chunk = max(
+                1024,
+                (
+                    policy.sliding_xattn_chunk_train // 2
+                    if self.training
+                    else policy.sliding_xattn_chunk_eval // 2
+                ),
+            )
             kv_al = self.kv_proj(self.kv_norm(g_grid))
             k_al, v_al = kv_al.chunk(2, dim=-1)
             k_al = k_al.view(n_al, k_len, self.n_heads, self.dh).transpose(1, 2).contiguous()
             v_al = v_al.view(n_al, k_len, self.n_heads, self.dh).transpose(1, 2).contiguous()
-
-            q_p_all = (
-                self.q_proj(self.q_norm(p_bank))
-                .view(n_p, max_p, self.n_heads, self.dh)
-                .transpose(1, 2)
+            attend_fn = (
+                self._compiled_attend_precomputed
+                if self._compiled_attend_precomputed is not None
+                else self._attend_precomputed_kv_impl
             )
             if n_p <= p_chunk:
-                k_p = k_al.index_select(0, pair_al_t)
-                v_p = v_al.index_select(0, pair_al_t)
-                xa_p = F.scaled_dot_product_attention(
-                    q_p_all, k_p, v_p, dropout_p=self.drop.p if self.training else 0.0
-                )
-                p_rim = p_bank + self.drop(
-                    self.out_proj(xa_p.transpose(1, 2).reshape(n_p, max_p, d))
-                )
+                p_rim = attend_fn(p_bank, k_al, v_al, pair_al_t)
             else:
                 p_rim_parts: list[torch.Tensor] = []
                 for p0 in range(0, n_p, p_chunk):
                     p1 = min(n_p, p0 + p_chunk)
-                    al_ch = pair_al_t[p0:p1]
-                    xa_ch = F.scaled_dot_product_attention(
-                        q_p_all[p0:p1],
-                        k_al.index_select(0, al_ch),
-                        v_al.index_select(0, al_ch),
-                        dropout_p=self.drop.p if self.training else 0.0,
-                    )
-                    p_rim_parts.append(
-                        p_bank[p0:p1]
-                        + self.drop(self.out_proj(xa_ch.transpose(1, 2).reshape(p1 - p0, max_p, d)))
-                    )
+                    p_rim_parts.append(attend_fn(p_bank[p0:p1], k_al, v_al, pair_al_t[p0:p1]))
                 p_rim = torch.cat(p_rim_parts, dim=0)
         else:
+            p_chunk = policy.pair_chunk_train if self.training else policy.pair_chunk_eval
             use_pfr_ckpt = bool(self.training and torch.is_grad_enabled() and n_p > p_chunk)
             p_rim_parts = []
             for p0 in range(0, n_p, p_chunk):
@@ -402,21 +447,23 @@ class PFRGrooveRimAttention(nn.Module):
         if layout is not None:
             n_cnt = layout.expand(n_cnt)
             c_cnt = layout.expand(c_cnt)
-        has_n = (n_cnt > 0.5).to(dtype=dt)
-        has_c = (c_cnt > 0.5).to(dtype=dt)
         w_n_norm = (w_n / w_n.sum(dim=1, keepdim=True).clamp_min(1e-6)).to(dtype=dt)
         w_c_norm = (w_c / w_c.sum(dim=1, keepdim=True).clamp_min(1e-6)).to(dtype=dt)
-        n_len_emb = self.n_dist_proj(torch.log1p(n_cnt).to(dtype=dt))
-        c_len_emb = self.c_dist_proj(torch.log1p(c_cnt).to(dtype=dt))
 
         if layout is not None:
             pooled = layout.project(p_rim, torch.stack((w_n_norm, w_c_norm), dim=1))
-            return (
-                (self.n_fuse(pooled[:, 0]) + n_len_emb) * has_n * pfr_n_scale.unsqueeze(-1),
-                (self.c_fuse(pooled[:, 1]) + c_len_emb) * has_c * pfr_c_scale.unsqueeze(-1),
+            fin_fn = (
+                self._compiled_finalize
+                if self._compiled_finalize is not None
+                else self._finalize_pfr_impl
             )
+            return fin_fn(pooled[:, 0], pooled[:, 1], n_cnt, c_cnt, pfr_n_scale, pfr_c_scale)
 
         # Custom callers can supply arbitrary spans outside the shared templates.
+        has_n = (n_cnt > 0.5).to(dtype=dt)
+        has_c = (c_cnt > 0.5).to(dtype=dt)
+        n_len_emb = self.n_dist_proj(torch.log1p(n_cnt).to(dtype=dt))
+        c_len_emb = self.c_dist_proj(torch.log1p(c_cnt).to(dtype=dt))
         n_c = c_pair_t.size(0)
         cs = 2048
         zn_parts: list[torch.Tensor] = []

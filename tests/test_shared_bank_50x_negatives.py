@@ -1178,3 +1178,65 @@ def test_fused_aux_and_phase_a_shared_bank_exact_loss_and_gradient_parity(
         fuse_shared_bank_phase_a=True,
     )
     assert bwd_counts[0] == 1, f"expected 1 backward on non-aux fused step, got {bwd_counts[0]}"
+
+
+def test_sliding_head_2d_layout_bucketed_width_and_unpadded_rope_parity() -> None:
+    """Verify exact forward+grad parity for RegisterLayout 2D GEMM, RoPE fast path, & bilinear."""
+    from presto.models.binding_interfaces import RoPESelfAttentionBlock
+    from presto.models.register_layout import RegisterLayout
+
+    torch.manual_seed(123)
+    # 1. RegisterLayout.project 2D F.linear vs reference broadcast torch.bmm
+    peps = ["GILGFVFTL"] * 6 + ["PKYVKQNTLKLAT"] * 5 + ["ELAGIGILTV"] * 4
+    layout = RegisterLayout.build(peps, torch.device("cpu"))
+    max_p = max(len(p) for p in peps)
+    n_t = int(layout.starts.numel())
+    states = torch.randn((len(peps), max_p, 16), requires_grad=True)
+    weights = torch.randn((n_t, 9, max_p), requires_grad=True)
+    out_fast = layout.project(states, weights)
+
+    ordered = states.index_select(0, layout.pair_order) if layout.pair_order.numel() else states
+    parts_ref = []
+    tpl = 0
+    for (length, count, regs), blk in zip(
+        layout.groups, ordered.split([g[1] for g in layout.groups], dim=0), strict=True
+    ):
+        mat = weights[tpl : tpl + regs, :, :length].flatten(0, 1)
+        out_r = torch.bmm(mat.expand(count, -1, -1), blk[:, :length])
+        parts_ref.append(out_r.view(count * regs, 9, 16))
+        tpl += regs
+    cat_ref = parts_ref[0] if len(parts_ref) == 1 else torch.cat(parts_ref, dim=0)
+    out_ref = (
+        cat_ref.index_select(0, layout.restore_order) if layout.restore_order.numel() else cat_ref
+    )
+    torch.testing.assert_close(out_fast, out_ref, atol=1e-5, rtol=1e-5)
+    g_out = torch.randn_like(out_fast)
+    g_fast = torch.autograd.grad(out_fast, (states, weights), g_out, retain_graph=True)
+    g_ref = torch.autograd.grad(out_ref, (states, weights), g_out)
+    for gf, gr in zip(g_fast, g_ref, strict=True):
+        torch.testing.assert_close(gf, gr, atol=1e-5, rtol=1e-5)
+
+    # 2. RoPESelfAttentionBlock(all_unpadded=True) vs masked (all-False pad_mask)
+    blk = RoPESelfAttentionBlock(32, 4, 64, dropout=0.0).eval()
+    x = torch.randn((8, 16, 32), requires_grad=True)
+    pad_m = torch.zeros((8, 16), dtype=torch.bool)
+    y_unpad = blk(x, pad_m, all_unpadded=True)
+    y_masked = blk(x, pad_m, all_unpadded=False)
+    torch.testing.assert_close(y_unpad, y_masked, atol=1e-5, rtol=1e-5)
+    gx_u = torch.autograd.grad(y_unpad.sum(), x, retain_graph=True)[0]
+    gx_m = torch.autograd.grad(y_masked.sum(), x)[0]
+    torch.testing.assert_close(gx_u, gx_m, atol=1e-5, rtol=1e-5)
+
+    # 3. Bucketed max_p in _encode_binding_pairs preserves exact pos_w raw width (max_p_raw=13)
+    a02, _, dr1, _ = _make_mhc_catalog()
+    model = _make_model(use_erap=False)
+    model.eval()
+    pairs = [
+        ("GILGFVFTL", a02.groove1, a02.groove2, True),
+        ("PKYVKQNTLKLAT", dr1.groove1, dr1.groove2, False),
+    ]
+    ep, es = model._encode_all([p[0] for p in pairs])
+    q0 = model._encode_binding_pairs(pairs, ep, es)
+    assert q0["pos_w"].shape == (2, 13), f"expected raw pos_w width 13, got {q0['pos_w'].shape}"
+    assert torch.isfinite(q0["z_bind"]).all()
+    assert torch.isfinite(q0["boltzmann_fe"]).all()

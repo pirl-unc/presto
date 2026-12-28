@@ -258,7 +258,7 @@ WAVE_J_ARMS: dict[str, tuple[str, list[str], list[str]]] = {
     ),
     "J5": (
         "J5_scale_L15M_sb50x_G1_v16_2k_bs2048_s42",
-        ["--size-preset", "L_15M"],
+        ["--size-preset", "L_15M", "--lr", "3.5e-4", "--warmup-steps", "200"],
         [],
     ),
     "J6": (

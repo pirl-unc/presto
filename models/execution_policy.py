@@ -221,9 +221,14 @@ class V8CompileRegistry:
         "pres_ctx_mod_open",
         "dual_proc_gate",
         "proc_ctx_mod",
+        "proc_proj",
+        "proc_proj_endo",
         "recog_interact",
     )
     SLIDING_SUBMODULE_TARGETS: tuple[str, ...] = (
+        "dual_term_enc",
+        "pep_global_adaln",
+        "mhc_global_adaln",
         "pep_rope_sa",
         "cand_fuse",
         "pocket_energy_proj",
@@ -275,9 +280,23 @@ class V8CompileRegistry:
                 dp_mod.log_matmul = compile_fn(lm_mod, mode=mode, dynamic=True)
                 compiled.append("q0_pairformer_head.monotone_dp.log_matmul")
 
-        # Sliding-register hot blocks (including xattn_blocks which were previously uncompiled!)
+        # GrooveSurfaceEncoder Transformer layers (pure tensor; zero state_dict drift)
+        gse = getattr(model, "groove_surface_encoder", None)
+        if gse is not None and isinstance(getattr(gse, "layers", None), nn.ModuleList):
+            for li in range(len(gse.layers)):
+                gse.layers[li] = compile_fn(gse.layers[li], mode=mode, dynamic=dynamic)
+            compiled.append(f"groove_surface_encoder.layers[0..{len(gse.layers) - 1}]")
+
+        # Sliding-register hot blocks (including softpocket, PFR rim attn & direct bilinear!)
         sl_head = getattr(model, "q0_sliding_head", None)
         if sl_head is not None:
+            if hasattr(sl_head, "enable_compiled_kernels"):
+                sl_head.enable_compiled_kernels(compile_fn=compile_fn, mode=mode, dynamic=dynamic)
+                compiled.append("q0_sliding_head._softpocket_core")
+            pfr_rim = getattr(sl_head, "pfr_rim_attn", None)
+            if pfr_rim is not None and hasattr(pfr_rim, "enable_compiled_kernels"):
+                pfr_rim.enable_compiled_kernels(compile_fn=compile_fn, mode=mode, dynamic=dynamic)
+                compiled.append("q0_sliding_head.pfr_rim_attn")
             bidir = getattr(sl_head, "bidir_blocks", None)
             if isinstance(bidir, nn.ModuleList) and len(bidir) > 0:
                 for bi in range(len(bidir)):
@@ -300,9 +319,13 @@ class V8CompileRegistry:
                     setattr(sl_head, sub_attr, compile_fn(sub_m, mode=mode, dynamic=dynamic))
                     compiled.append(f"q0_sliding_head.{sub_attr}")
             db = getattr(sl_head, "direct_bilinear", None)
-            if db is not None and isinstance(getattr(db, "out_proj", None), nn.Module):
-                db.out_proj = compile_fn(db.out_proj, mode=mode, dynamic=dynamic)
-                compiled.append("q0_sliding_head.direct_bilinear.out_proj")
+            if db is not None:
+                if hasattr(db, "enable_compiled_kernels"):
+                    db.enable_compiled_kernels(compile_fn=compile_fn, mode=mode, dynamic=dynamic)
+                    compiled.append("q0_sliding_head.direct_bilinear._chunk")
+                elif isinstance(getattr(db, "out_proj", None), nn.Module):
+                    db.out_proj = compile_fn(db.out_proj, mode=mode, dynamic=dynamic)
+                    compiled.append("q0_sliding_head.direct_bilinear.out_proj")
 
         return compiled
 
