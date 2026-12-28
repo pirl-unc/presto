@@ -13126,3 +13126,14 @@ The first pass found a wide FP32 core residual, BF16 latent accumulation and ung
 - [Script maintenance](2026-12-28_script-maintenance.md) covers the 832 original findings, caller checks, local patch and checks on five report templates. The editable Hitlist import fix is in 12164b34. The active checkout passed ./lint.sh and two serial full-suite runs of 1,265 tests with 27 warnings each. No local command was deleted or published.
 - [Frozen G1/G3 study](../experiments/2026-12-28_0838_codex_g1-g3-register-sensitivity/README.md) covers 102 structures, 3,072 paired extensions per model, exact endpoint decoding and both simple baselines. The launcher replay reproduced the five CSVs, figure and decompressed per-record file byte for byte. G1 remains the default. G3's 69/70 Class I span score matches the whole-peptide rule. Review the incomplete 4GBX reference separately and collect additional distinct cores before comparing architectures again.
 - No new training, external jobs, production changes or TEST access. The 18 modified local scripts and five associated templates remain untracked. Live Wave J and concurrent campaign edits stayed outside the commits.
+
+## 2026-12-28 · Longer Modal register comparison
+
+- [x] Review prior spend, running apps, and G1/G3 validation evidence. Isolate the frozen revision from concurrent Wave J development.
+- [x] Follow the [comparison plan](../experiments/agents/codex/plans/2026-12-28_longer-register-comparison.md). Freeze the matched configurations, validate the source bundle and estimate the required compute allowance.
+- [ ] If approved, run the bounded training comparison on the existing Modal workspace, verify progress and checkpoint isolation, and record the available validation evidence, costs and limitations.
+
+### Preflight review
+
+- [Longer training study](../experiments/2026-12-28_0907_codex_longer-register-comparison/README.md) records the CPU check and the older J0 trajectory. Both frozen heads matched all 102 expected calls under the pinned revision, including G3's endpoint-product readout. The local dry run verified the source package and the two architecture configurations. The normal ./lint.sh passed and ./test.sh passed all 1,265 tests (27 warnings).
+- The new v16 training allowance is pending. No GPU or paid job has been started. Existing jobs and checkpoint trees were left alone.

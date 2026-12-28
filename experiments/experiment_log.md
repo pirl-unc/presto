@@ -3956,3 +3956,18 @@ All 70 Class I and 32 Class II rows were scored. Twenty Class II rows overlapped
 **Keep G1 and expose the entire posterior.** The joint decoder recovered all 19 long Class I spans. The whole-peptide baseline also scored 69/70, and both models missed the single annotated overhang. The [4GBX paper](https://pmc.ncbi.nlm.nih.gov/articles/PMC3530167/) describes a P2–P11 peptide lacking P1. A post-hoc sensitivity check excluding 4GBX left 11/11 native Class II spans for both and five-residue retention of 93.6% versus 81.7%. The primary gap across all seven cores was +10.2 points (4,000 paired bootstrap draws, 95% interval +2.2 to +19.3, four wins and three ties, exact sign p = 0.125). Repeated flanks do not resolve small-sample uncertainty. The [controls](./2026-12-28_0838_codex_g1-g3-register-sensitivity/results/controls.csv) include both the tether-flag and partial-occupancy sensitivities.
 
 The first pass took 14.56 s / 23.79 s for G1 / G3. A replay took 17.91 s / 34.56 s with tests in progress. G3 includes extra FP64 path analysis, so these times do not establish a speed ranking. Native calls matched the earlier archive. The joint posterior agreed with exhaustive enumeration of 1,177 paths on a short example and reproduced P1 and P9 marginals within 1e−6. Replayed predictions, all five tables and figure matched exactly.
+
+## 2026-12-28 · Longer G1/G3 comparison, local checks
+
+Codex (GPT-6) · [Experiment and commands](./2026-12-28_0907_codex_longer-register-comparison/README.md) · [Pinned source and arguments](./2026-12-28_0907_codex_longer-register-comparison/reproduce/launch.json) · [Native predictions](./2026-12-28_0907_codex_longer-register-comparison/results/cpu_replay.json)
+
+Local compatibility check on revision 7a470ee6 with unrelated worktree edits. The source archive uses Git objects from the pinned commit. Reuse the two frozen [Wave G](./2026-12-25_1415_antigravity_v9-wave-g-binding-interfaces/README.md) V14 final models, seed 42, 1,500 original steps, batch 1,024, EMA when available. Evaluate Hitlist v16 structural validation only (70 Class I, 32 Class II). Compare each native span to the [earlier decision rule](./2026-12-28_0838_codex_g1-g3-register-sensitivity/README.md). Twenty Class II rows overlap historical supervision. No new training, pretraining, synthetic examples, clinical cutoffs, censored affinity labels, loss weighting, or TEST metrics. Keep canonical TEST and blind cohorts sealed for selection (`test_accessed=false`).
+
+| Head | I span | II start | II span | Previous rule agreement | CPU seconds |
+|---|---:|---:|---:|---:|---:|
+| G1 sliding | 69/70 | 32/32 | 32/32 | 102/102 | 1.45 |
+| G3 monotone, product of endpoint marginals | 69/70 | 32/32 | 31/32 | 102/102 | 1.13 |
+
+One CPU thread, FP32. G3 timing includes a separate joint calculation. Keep G1 as the reference. The new variable-width decoder reproduces the prior product heuristic. The archived J0 control reached 32/32 Class II starts by step 1,000, whereas IC50 II ρ rose from 0.5259 then to 0.5821 at 2,000 and presentation PPV II at 1:99 fell from 35.0% to 32.5%. See the [J0 trajectory and rolling medians](./2026-12-28_0907_codex_longer-register-comparison/results/J0_ctrl_10x_G1_v16_2k_bs2048_s42_trajectory.json).
+
+The proposed 3,000-step matched comparison requests one Modal `H100!` at a time. The local dry run validated the arguments. No new GPU allocated, no paid runs submitted, no observed training outcomes from the proposal. The prior v15 throughput allowance was separate.

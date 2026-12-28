@@ -1,0 +1,642 @@
+[
+  {
+    "mhc": "I",
+    "allele": "",
+    "length": 9,
+    "side": "native",
+    "n": 3,
+    "cores": 3,
+    "g1": 3,
+    "g3_joint": 3
+  },
+  {
+    "mhc": "I",
+    "allele": "H2-D*b",
+    "length": 8,
+    "side": "native",
+    "n": 1,
+    "cores": 1,
+    "g1": 1,
+    "g3_joint": 1
+  },
+  {
+    "mhc": "I",
+    "allele": "H2-D*b",
+    "length": 9,
+    "side": "native",
+    "n": 5,
+    "cores": 2,
+    "g1": 5,
+    "g3_joint": 5
+  },
+  {
+    "mhc": "I",
+    "allele": "H2-D*b",
+    "length": 10,
+    "side": "native",
+    "n": 3,
+    "cores": 2,
+    "g1": 3,
+    "g3_joint": 3
+  },
+  {
+    "mhc": "I",
+    "allele": "H2-D*d",
+    "length": 9,
+    "side": "native",
+    "n": 1,
+    "cores": 1,
+    "g1": 1,
+    "g3_joint": 1
+  },
+  {
+    "mhc": "I",
+    "allele": "H2-D*uniprot:O78207",
+    "length": 10,
+    "side": "native",
+    "n": 1,
+    "cores": 1,
+    "g1": 1,
+    "g3_joint": 1
+  },
+  {
+    "mhc": "I",
+    "allele": "H2-K*b",
+    "length": 8,
+    "side": "native",
+    "n": 1,
+    "cores": 1,
+    "g1": 1,
+    "g3_joint": 1
+  },
+  {
+    "mhc": "I",
+    "allele": "H2-K*d",
+    "length": 9,
+    "side": "native",
+    "n": 1,
+    "cores": 1,
+    "g1": 1,
+    "g3_joint": 1
+  },
+  {
+    "mhc": "I",
+    "allele": "H2-L*d",
+    "length": 9,
+    "side": "native",
+    "n": 1,
+    "cores": 1,
+    "g1": 1,
+    "g3_joint": 1
+  },
+  {
+    "mhc": "I",
+    "allele": "H2-T23*b",
+    "length": 9,
+    "side": "native",
+    "n": 1,
+    "cores": 1,
+    "g1": 1,
+    "g3_joint": 1
+  },
+  {
+    "mhc": "I",
+    "allele": "HLA-A*02:01",
+    "length": 8,
+    "side": "native",
+    "n": 1,
+    "cores": 1,
+    "g1": 1,
+    "g3_joint": 1
+  },
+  {
+    "mhc": "I",
+    "allele": "HLA-A*02:01",
+    "length": 9,
+    "side": "native",
+    "n": 16,
+    "cores": 14,
+    "g1": 16,
+    "g3_joint": 16
+  },
+  {
+    "mhc": "I",
+    "allele": "HLA-A*02:01",
+    "length": 10,
+    "side": "native",
+    "n": 6,
+    "cores": 5,
+    "g1": 6,
+    "g3_joint": 6
+  },
+  {
+    "mhc": "I",
+    "allele": "HLA-A*02:01",
+    "length": 11,
+    "side": "native",
+    "n": 1,
+    "cores": 1,
+    "g1": 1,
+    "g3_joint": 1
+  },
+  {
+    "mhc": "I",
+    "allele": "HLA-A*03:01",
+    "length": 8,
+    "side": "native",
+    "n": 1,
+    "cores": 1,
+    "g1": 1,
+    "g3_joint": 1
+  },
+  {
+    "mhc": "I",
+    "allele": "HLA-A*03:01",
+    "length": 9,
+    "side": "native",
+    "n": 1,
+    "cores": 1,
+    "g1": 1,
+    "g3_joint": 1
+  },
+  {
+    "mhc": "I",
+    "allele": "HLA-A*11:01",
+    "length": 10,
+    "side": "native",
+    "n": 1,
+    "cores": 1,
+    "g1": 1,
+    "g3_joint": 1
+  },
+  {
+    "mhc": "I",
+    "allele": "HLA-A*24:02",
+    "length": 8,
+    "side": "native",
+    "n": 1,
+    "cores": 1,
+    "g1": 1,
+    "g3_joint": 1
+  },
+  {
+    "mhc": "I",
+    "allele": "HLA-A*24:02",
+    "length": 10,
+    "side": "native",
+    "n": 1,
+    "cores": 1,
+    "g1": 1,
+    "g3_joint": 1
+  },
+  {
+    "mhc": "I",
+    "allele": "HLA-B*07:02",
+    "length": 9,
+    "side": "native",
+    "n": 1,
+    "cores": 1,
+    "g1": 1,
+    "g3_joint": 1
+  },
+  {
+    "mhc": "I",
+    "allele": "HLA-B*08:01",
+    "length": 9,
+    "side": "native",
+    "n": 2,
+    "cores": 2,
+    "g1": 1,
+    "g3_joint": 1
+  },
+  {
+    "mhc": "I",
+    "allele": "HLA-B*15:01",
+    "length": 9,
+    "side": "native",
+    "n": 1,
+    "cores": 1,
+    "g1": 1,
+    "g3_joint": 1
+  },
+  {
+    "mhc": "I",
+    "allele": "HLA-B*27:05",
+    "length": 9,
+    "side": "native",
+    "n": 2,
+    "cores": 2,
+    "g1": 2,
+    "g3_joint": 2
+  },
+  {
+    "mhc": "I",
+    "allele": "HLA-B*42:01",
+    "length": 9,
+    "side": "native",
+    "n": 1,
+    "cores": 1,
+    "g1": 1,
+    "g3_joint": 1
+  },
+  {
+    "mhc": "I",
+    "allele": "HLA-B*44:02",
+    "length": 10,
+    "side": "native",
+    "n": 1,
+    "cores": 1,
+    "g1": 1,
+    "g3_joint": 1
+  },
+  {
+    "mhc": "I",
+    "allele": "HLA-B*44:03",
+    "length": 9,
+    "side": "native",
+    "n": 2,
+    "cores": 2,
+    "g1": 2,
+    "g3_joint": 2
+  },
+  {
+    "mhc": "I",
+    "allele": "HLA-B*44:03",
+    "length": 10,
+    "side": "native",
+    "n": 1,
+    "cores": 1,
+    "g1": 1,
+    "g3_joint": 1
+  },
+  {
+    "mhc": "I",
+    "allele": "HLA-B*44:05",
+    "length": 9,
+    "side": "native",
+    "n": 2,
+    "cores": 2,
+    "g1": 2,
+    "g3_joint": 2
+  },
+  {
+    "mhc": "I",
+    "allele": "HLA-B*44:05",
+    "length": 10,
+    "side": "native",
+    "n": 1,
+    "cores": 1,
+    "g1": 1,
+    "g3_joint": 1
+  },
+  {
+    "mhc": "I",
+    "allele": "HLA-B*57:01",
+    "length": 10,
+    "side": "native",
+    "n": 2,
+    "cores": 2,
+    "g1": 2,
+    "g3_joint": 2
+  },
+  {
+    "mhc": "I",
+    "allele": "HLA-B*57:01",
+    "length": 11,
+    "side": "native",
+    "n": 1,
+    "cores": 1,
+    "g1": 1,
+    "g3_joint": 1
+  },
+  {
+    "mhc": "I",
+    "allele": "HLA-C*04:01",
+    "length": 9,
+    "side": "native",
+    "n": 1,
+    "cores": 1,
+    "g1": 1,
+    "g3_joint": 1
+  },
+  {
+    "mhc": "I",
+    "allele": "HLA-C*04:106",
+    "length": 9,
+    "side": "native",
+    "n": 1,
+    "cores": 1,
+    "g1": 1,
+    "g3_joint": 1
+  },
+  {
+    "mhc": "I",
+    "allele": "HLA-C*05:108",
+    "length": 9,
+    "side": "native",
+    "n": 1,
+    "cores": 1,
+    "g1": 1,
+    "g3_joint": 1
+  },
+  {
+    "mhc": "I",
+    "allele": "HLA-E*01:03",
+    "length": 9,
+    "side": "native",
+    "n": 1,
+    "cores": 1,
+    "g1": 1,
+    "g3_joint": 1
+  },
+  {
+    "mhc": "I",
+    "allele": "HLA-G*01:04",
+    "length": 9,
+    "side": "native",
+    "n": 1,
+    "cores": 1,
+    "g1": 1,
+    "g3_joint": 1
+  },
+  {
+    "mhc": "I",
+    "allele": "Rano-A*av1",
+    "length": 9,
+    "side": "native",
+    "n": 1,
+    "cores": 1,
+    "g1": 1,
+    "g3_joint": 1
+  },
+  {
+    "mhc": "II",
+    "allele": "H2-Ea*d/H2-EB*uniprot:E5FDD7",
+    "length": 12,
+    "side": "C",
+    "n": 32,
+    "cores": 1,
+    "g1": 32,
+    "g3_joint": 30
+  },
+  {
+    "mhc": "II",
+    "allele": "H2-Ea*d/H2-EB*uniprot:E5FDD7",
+    "length": 12,
+    "side": "N",
+    "n": 32,
+    "cores": 1,
+    "g1": 23,
+    "g3_joint": 17
+  },
+  {
+    "mhc": "II",
+    "allele": "H2-Ea*d/H2-EB*uniprot:E5FDD7",
+    "length": 12,
+    "side": "native",
+    "n": 1,
+    "cores": 1,
+    "g1": 1,
+    "g3_joint": 1
+  },
+  {
+    "mhc": "II",
+    "allele": "H2-Ea*d/H2-EB*uniprot:E5FDD7",
+    "length": 13,
+    "side": "C",
+    "n": 64,
+    "cores": 1,
+    "g1": 64,
+    "g3_joint": 64
+  },
+  {
+    "mhc": "II",
+    "allele": "H2-Ea*d/H2-EB*uniprot:E5FDD7",
+    "length": 13,
+    "side": "N",
+    "n": 64,
+    "cores": 1,
+    "g1": 58,
+    "g3_joint": 36
+  },
+  {
+    "mhc": "II",
+    "allele": "H2-Ea*d/H2-EB*uniprot:E5FDD7",
+    "length": 13,
+    "side": "native",
+    "n": 2,
+    "cores": 1,
+    "g1": 2,
+    "g3_joint": 2
+  },
+  {
+    "mhc": "II",
+    "allele": "HLA-DRA*01:01",
+    "length": 10,
+    "side": "C",
+    "n": 32,
+    "cores": 1,
+    "g1": 0,
+    "g3_joint": 0
+  },
+  {
+    "mhc": "II",
+    "allele": "HLA-DRA*01:01",
+    "length": 10,
+    "side": "N",
+    "n": 32,
+    "cores": 1,
+    "g1": 0,
+    "g3_joint": 0
+  },
+  {
+    "mhc": "II",
+    "allele": "HLA-DRA*01:01",
+    "length": 10,
+    "side": "native",
+    "n": 1,
+    "cores": 1,
+    "g1": 1,
+    "g3_joint": 0
+  },
+  {
+    "mhc": "II",
+    "allele": "HLA-DRA*01:01/HLA-DRB1*01:01",
+    "length": 15,
+    "side": "C",
+    "n": 32,
+    "cores": 1,
+    "g1": 30,
+    "g3_joint": 32
+  },
+  {
+    "mhc": "II",
+    "allele": "HLA-DRA*01:01/HLA-DRB1*01:01",
+    "length": 15,
+    "side": "N",
+    "n": 32,
+    "cores": 1,
+    "g1": 32,
+    "g3_joint": 32
+  },
+  {
+    "mhc": "II",
+    "allele": "HLA-DRA*01:01/HLA-DRB1*01:01",
+    "length": 15,
+    "side": "native",
+    "n": 1,
+    "cores": 1,
+    "g1": 1,
+    "g3_joint": 1
+  },
+  {
+    "mhc": "II",
+    "allele": "HLA-DRA*01:01/HLA-DRB1*01:01",
+    "length": 18,
+    "side": "C",
+    "n": 64,
+    "cores": 1,
+    "g1": 10,
+    "g3_joint": 0
+  },
+  {
+    "mhc": "II",
+    "allele": "HLA-DRA*01:01/HLA-DRB1*01:01",
+    "length": 18,
+    "side": "N",
+    "n": 64,
+    "cores": 1,
+    "g1": 64,
+    "g3_joint": 64
+  },
+  {
+    "mhc": "II",
+    "allele": "HLA-DRA*01:01/HLA-DRB1*01:01",
+    "length": 18,
+    "side": "native",
+    "n": 2,
+    "cores": 1,
+    "g1": 2,
+    "g3_joint": 2
+  },
+  {
+    "mhc": "II",
+    "allele": "HLA-DRA*01:01/HLA-DRB1*04:01",
+    "length": 12,
+    "side": "C",
+    "n": 32,
+    "cores": 1,
+    "g1": 32,
+    "g3_joint": 29
+  },
+  {
+    "mhc": "II",
+    "allele": "HLA-DRA*01:01/HLA-DRB1*04:01",
+    "length": 12,
+    "side": "N",
+    "n": 32,
+    "cores": 1,
+    "g1": 31,
+    "g3_joint": 13
+  },
+  {
+    "mhc": "II",
+    "allele": "HLA-DRA*01:01/HLA-DRB1*04:01",
+    "length": 12,
+    "side": "native",
+    "n": 1,
+    "cores": 1,
+    "g1": 1,
+    "g3_joint": 1
+  },
+  {
+    "mhc": "II",
+    "allele": "HLA-DRA*01:01/HLA-DRB1*04:01",
+    "length": 13,
+    "side": "C",
+    "n": 32,
+    "cores": 1,
+    "g1": 32,
+    "g3_joint": 32
+  },
+  {
+    "mhc": "II",
+    "allele": "HLA-DRA*01:01/HLA-DRB1*04:01",
+    "length": 13,
+    "side": "N",
+    "n": 32,
+    "cores": 1,
+    "g1": 32,
+    "g3_joint": 20
+  },
+  {
+    "mhc": "II",
+    "allele": "HLA-DRA*01:01/HLA-DRB1*04:01",
+    "length": 13,
+    "side": "native",
+    "n": 1,
+    "cores": 1,
+    "g1": 1,
+    "g3_joint": 1
+  },
+  {
+    "mhc": "II",
+    "allele": "HLA-DRA*01:01/HLA-DRB1*04:01",
+    "length": 14,
+    "side": "C",
+    "n": 64,
+    "cores": 1,
+    "g1": 64,
+    "g3_joint": 64
+  },
+  {
+    "mhc": "II",
+    "allele": "HLA-DRA*01:01/HLA-DRB1*04:01",
+    "length": 14,
+    "side": "N",
+    "n": 64,
+    "cores": 1,
+    "g1": 64,
+    "g3_joint": 64
+  },
+  {
+    "mhc": "II",
+    "allele": "HLA-DRA*01:01/HLA-DRB1*04:01",
+    "length": 14,
+    "side": "native",
+    "n": 2,
+    "cores": 1,
+    "g1": 2,
+    "g3_joint": 2
+  },
+  {
+    "mhc": "II",
+    "allele": "HLA-DRA*01:01/HLA-DRB3*03:01",
+    "length": 13,
+    "side": "C",
+    "n": 32,
+    "cores": 1,
+    "g1": 32,
+    "g3_joint": 32
+  },
+  {
+    "mhc": "II",
+    "allele": "HLA-DRA*01:01/HLA-DRB3*03:01",
+    "length": 13,
+    "side": "N",
+    "n": 32,
+    "cores": 1,
+    "g1": 32,
+    "g3_joint": 32
+  },
+  {
+    "mhc": "II",
+    "allele": "HLA-DRA*01:01/HLA-DRB3*03:01",
+    "length": 13,
+    "side": "native",
+    "n": 1,
+    "cores": 1,
+    "g1": 1,
+    "g3_joint": 1
+  }
+]
