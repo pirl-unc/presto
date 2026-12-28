@@ -80,6 +80,7 @@ def _make_sample_rows() -> list[Observation]:
                 source_c="TVPS",
                 source_expression=45.0,
                 source_expression_unit="tpm",
+                source_localization="cytosol",
                 ms_assay={"acquisition_scheme": "dda", "alkylation_state": "alkylated"},
             ),
         ),
@@ -100,6 +101,7 @@ def _make_sample_rows() -> list[Observation]:
                 components={"ERAP1": Component(state="lost")},
                 source_n="AAAA",
                 source_c="GGGG",
+                source_localization="membrane",
                 ms_assay={"acquisition_scheme": "dia", "alkylation_state": "unalkylated"},
             ),
         ),
@@ -252,7 +254,9 @@ def test_shared_bank_exact_parity_with_independent_forward_batch() -> None:
                             c_terminus=dec_e.c_terminus,
                             source_expression=expr_v if expr_v > 0.0 else None,
                             source_expression_unit="log1p_tpm",
-                            source_localization=dec_e.source_localization,
+                            source_localization=(
+                                dec_e.source_localization or p_ctx.source_localization
+                            ),
                             ms_assay=p_ctx.ms_assay,
                         ),
                         provenance=p_row.provenance,
@@ -541,12 +545,17 @@ def test_shared_bank_zero_double_flank_dropout_and_exact_bce_odds_scaling() -> N
         test_rows, model, random.Random(5), step=1, total_steps=100, training=True
     )
     assert sb50 is not None
-    # Verify EVERY decoy mirrors its parent's exact (has_n, has_c) missingness (0 double-drops!)
+    # Verify EVERY decoy mirrors its parent's exact (has_n, has_c) missingness AND
+    # source_localization (0 double-drops, 0 loc==0 shortcut leak!)
+    from presto.models.presto_v8 import _LOC_TO_IDX
+
     pres_dctx = sb50.pres_dctx_idx.tolist()
     dctx_dec = sb50.dctx_decoy_idx.tolist()
+    dctx_loc = sb50.dctx_loc_ids.tolist()
     for ps, pri in zip(sb50.cand_pos_slot.tolist(), sb50.cand_pres_idx.tolist(), strict=True):
         parent = test_rows[int(sb50.pos_row_indices[ps].item())]
-        dec_e = sb50.unique_decoys[dctx_dec[pres_dctx[pri]]]
+        dci = pres_dctx[pri]
+        dec_e = sb50.unique_decoys[dctx_dec[dci]]
         if parent.context.source_n:
             assert dec_e.source_n or dec_e.n_terminus, "Double N-flank drop detected on decoy!"
         else:
@@ -555,6 +564,11 @@ def test_shared_bank_zero_double_flank_dropout_and_exact_bce_odds_scaling() -> N
             assert dec_e.source_c or dec_e.c_terminus, "Double C-flank drop detected on decoy!"
         else:
             assert dec_e.source_c == "" and not dec_e.c_terminus
+        p_loc = str(parent.context.source_localization or "")
+        exp_loc_id = int(_LOC_TO_IDX[p_loc]) + 1 if p_loc in _LOC_TO_IDX else 0
+        assert dctx_loc[dci] == exp_loc_id, (
+            f"source_localization shortcut leak: decoy loc={dctx_loc[dci]} != parent {exp_loc_id}"
+        )
 
     # Verify exact K_neg-invariance of BCE scale across K_neg = 50 vs K_neg = 64 (no 5x blowup!):
     # At constant zero logits, bce_only must match across K_neg=50 and K_neg=64 (<1e-3) and sit

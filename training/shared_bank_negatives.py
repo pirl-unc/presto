@@ -176,6 +176,7 @@ class CollatedSharedBankDecoys:
     dctx_decoy_idx: torch.Tensor  # (U_dctx,) int64 into U_d
     dctx_parent_row: torch.Tensor  # (U_dctx,) int64 into main batch
     dctx_pos_slot: torch.Tensor  # (U_dctx,) int64 into [0, N_pos)
+    dctx_loc_ids: torch.Tensor  # (U_dctx,) int64 mirrored parent/decoy localization IDs
     dctx_expr_vals: torch.Tensor  # (U_dctx, 1) float32
     dctx_is_endog: torch.Tensor  # (U_dctx,) float32
     dctx_erap_obs: tuple[Observation, ...] | None  # populated only if model.erap_kinetics
@@ -216,6 +217,7 @@ class CollatedSharedBankDecoys:
             dctx_decoy_idx=self.dctx_decoy_idx.to(device=device, non_blocking=non_blocking),
             dctx_parent_row=self.dctx_parent_row.to(device=device, non_blocking=non_blocking),
             dctx_pos_slot=self.dctx_pos_slot.to(device=device, non_blocking=non_blocking),
+            dctx_loc_ids=self.dctx_loc_ids.to(device=device, non_blocking=non_blocking),
             dctx_expr_vals=self.dctx_expr_vals.to(device=device, non_blocking=non_blocking),
             dctx_is_endog=self.dctx_is_endog.to(device=device, non_blocking=non_blocking),
             dctx_erap_obs=self.dctx_erap_obs,
@@ -323,7 +325,7 @@ class SharedBankNegativeEngine:
         k_hard: int = 8,
         bank_size_per_class: int = 56,
         n_disjoint_sets: int = 500,
-        n_sub_banks: int = 4,
+        n_sub_banks: int = 2,
         hard_cache_max_alleles: int = 4096,
         hard_cache_ring_size: int = 64,
         hard_push_topk_per_allele: int = 6,
@@ -604,9 +606,10 @@ class SharedBankNegativeEngine:
                 ms_ctx_sig_to_rep[msig] = rep_m
             row_ms_ctx_rep[r_i] = rep_m
 
-        dctx_to_idx: dict[tuple[int, int, int, float], int] = {}
+        dctx_to_idx: dict[tuple[int, int, int, float, int], int] = {}
         dctx_decoy_ids: list[int] = []
         dctx_parent_rows: list[int] = []
+        dctx_loc_ids_l: list[int] = []
         dctx_expr_vals_l: list[float] = []
         dctx_is_endog_l: list[float] = []
 
@@ -729,11 +732,15 @@ class SharedBankNegativeEngine:
                 and row.context.source_expression is not None
             )
 
+            parent_loc_str = str(row.context.source_localization or "")
+            parent_loc_id = (
+                int(_LOC_TO_IDX[parent_loc_str]) + 1 if parent_loc_str in _LOC_TO_IDX else 0
+            )
             for j, (entry, is_hard) in enumerate(chosen):
                 di = _intern_decoy(entry, mask_n=mask_n, mask_c=mask_c)
                 dec_e = unique_decoys[di]
 
-                # Source expression value (exact match to OTF sampler!)
+                # Source expression value (exact match to OTF sampler, incl. empirical fallback!)
                 expr_val = 0.0
                 if (
                     use_expr
@@ -741,19 +748,30 @@ class SharedBankNegativeEngine:
                     and parent_expr_key is not None
                     and entry.protein_id
                 ):
-                    raw_tpm = expr_idx.lookup_tpm(parent_expr_key, protein_id=entry.protein_id)
+                    raw_tpm = expr_idx.lookup_decoy_tpm(
+                        parent_expr_key, protein_id=entry.protein_id, rng=rng
+                    )
                     if raw_tpm is not None and math.isfinite(float(raw_tpm)):
                         expr_val = math.log1p(max(0.0, float(raw_tpm)))
                 expr_q = round(expr_val, 4)
 
-                # Intern (decoy, base_ctx, is_endog, expr)
-                dck = (di, rep_b, int(is_endog_f > 0.5), expr_q)
+                # Mirror parent source_localization when BankDecoyEntry has none (exact match to
+                # OTF _make_decoy_obs copying p_ctx.source_localization — prevents loc==0 leak!)
+                eff_loc_id = (
+                    int(_LOC_TO_IDX[dec_e.source_localization]) + 1
+                    if dec_e.source_localization in _LOC_TO_IDX
+                    else parent_loc_id
+                )
+
+                # Intern (decoy, base_ctx, is_endog, expr, loc_id)
+                dck = (di, rep_b, int(is_endog_f > 0.5), expr_q, eff_loc_id)
                 dci = dctx_to_idx.get(dck)
                 if dci is None:
                     dci = len(dctx_decoy_ids)
                     dctx_to_idx[dck] = dci
                     dctx_decoy_ids.append(di)
                     dctx_parent_rows.append(rep_b)
+                    dctx_loc_ids_l.append(eff_loc_id)
                     dctx_expr_vals_l.append(expr_val)
                     dctx_is_endog_l.append(is_endog_f)
 
@@ -1002,6 +1020,7 @@ class SharedBankNegativeEngine:
             dctx_decoy_idx=_pin(torch.tensor(dctx_decoy_ids, dtype=torch.long), pin_memory),
             dctx_parent_row=_pin(torch.tensor(dctx_parent_rows, dtype=torch.long), pin_memory),
             dctx_pos_slot=_pin(torch.tensor(dctx_pos_slots, dtype=torch.long), pin_memory),
+            dctx_loc_ids=_pin(torch.tensor(dctx_loc_ids_l, dtype=torch.long), pin_memory),
             dctx_expr_vals=_pin(
                 torch.tensor(dctx_expr_vals_l, dtype=torch.float32).unsqueeze(-1),
                 pin_memory,

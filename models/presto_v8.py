@@ -9074,7 +9074,7 @@ class PrestoV8(nn.Module):
         z_pre_main: torch.Tensor = cache["cellular_state_pre_source"]
         z_ctx_dctx = self.ctx_encoder.finish_from_pre_source(
             z_pre_main.index_select(0, dctx_row_idx),
-            sb_d.decoy_loc_ids.index_select(0, sb_d.dctx_decoy_idx),
+            sb_d.dctx_loc_ids,
             sb_d.dctx_expr_vals,
             dtype=dt,
         )
