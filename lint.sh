@@ -47,6 +47,7 @@ TY_ARGS=()
 while IFS= read -r target; do
   TY_ARGS+=("${TY_ROOT}/presto/${target}")
 done < <("${PYTHON}" - "${REPO_ROOT}/pyproject.toml" "${TY_ROOT}/ty.toml" <<'PY'
+from importlib.util import find_spec
 import json
 import pathlib
 import sys
@@ -58,6 +59,14 @@ except ModuleNotFoundError:  # pragma: no cover - Python < 3.11
 
 pyproject_path = pathlib.Path(sys.argv[1])
 ty_toml_path = pathlib.Path(sys.argv[2])
+# Setuptools editable installs can use an import hook that ty cannot follow.
+# Expose only the package selected by this interpreter in the temporary root.
+hitlist = find_spec("hitlist")
+if hitlist and hitlist.origin and hitlist.submodule_search_locations:
+    package = pathlib.Path(hitlist.origin).parent
+    if str(package.parent) not in sys.path:
+        (ty_toml_path.parent / "hitlist").symlink_to(package, target_is_directory=True)
+
 cfg = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
 ty_cfg = cfg.get("tool", {}).get("ty", {})
 env_cfg = dict(ty_cfg.get("environment", {}))
