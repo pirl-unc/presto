@@ -174,6 +174,7 @@ class CollatedSharedBankDecoys:
     unique_mhc4d_keys: tuple[tuple[str, str, str | None, str | None], ...]  # (U_m4,)
     dctx_decoy_idx: torch.Tensor  # (U_dctx,) int64 into U_d
     dctx_parent_row: torch.Tensor  # (U_dctx,) int64 into main batch
+    dctx_pos_slot: torch.Tensor  # (U_dctx,) int64 into [0, N_pos)
     dctx_expr_vals: torch.Tensor  # (U_dctx, 1) float32
     dctx_is_endog: torch.Tensor  # (U_dctx,) float32
     dctx_erap_obs: tuple[Observation, ...] | None  # populated only if model.erap_kinetics
@@ -182,6 +183,7 @@ class CollatedSharedBankDecoys:
     pres_mhc4d_idx: torch.Tensor  # (U_pres,) int64 into U_m4
     dms_decoy_idx: torch.Tensor  # (U_dms,) int64 into U_d
     dms_parent_row: torch.Tensor  # (U_dms,) int64 into main batch
+    dms_pos_slot: torch.Tensor  # (U_dms,) int64 into [0, N_pos)
     cand_pos_slot: torch.Tensor  # (N_cand,) int64 in [0, N_pos)
     cand_neg_slot: torch.Tensor  # (N_cand,) int64 in [0, K_neg)
     cand_pres_idx: torch.Tensor  # (N_cand,) int64 in [0, U_pres)
@@ -192,6 +194,7 @@ class CollatedSharedBankDecoys:
     set_idx: int
     n_hard_assigned: int
     n_fresh_assigned: int
+    pos_collated: Any | None = None  # optional CollatedV8Batch for N_pos positive rows only
 
     def to(
         self, device: torch.device | str, *, non_blocking: bool = False
@@ -211,6 +214,7 @@ class CollatedSharedBankDecoys:
             unique_mhc4d_keys=self.unique_mhc4d_keys,
             dctx_decoy_idx=self.dctx_decoy_idx.to(device=device, non_blocking=non_blocking),
             dctx_parent_row=self.dctx_parent_row.to(device=device, non_blocking=non_blocking),
+            dctx_pos_slot=self.dctx_pos_slot.to(device=device, non_blocking=non_blocking),
             dctx_expr_vals=self.dctx_expr_vals.to(device=device, non_blocking=non_blocking),
             dctx_is_endog=self.dctx_is_endog.to(device=device, non_blocking=non_blocking),
             dctx_erap_obs=self.dctx_erap_obs,
@@ -219,6 +223,7 @@ class CollatedSharedBankDecoys:
             pres_mhc4d_idx=self.pres_mhc4d_idx.to(device=device, non_blocking=non_blocking),
             dms_decoy_idx=self.dms_decoy_idx.to(device=device, non_blocking=non_blocking),
             dms_parent_row=self.dms_parent_row.to(device=device, non_blocking=non_blocking),
+            dms_pos_slot=self.dms_pos_slot.to(device=device, non_blocking=non_blocking),
             cand_pos_slot=self.cand_pos_slot.to(device=device, non_blocking=non_blocking),
             cand_neg_slot=self.cand_neg_slot.to(device=device, non_blocking=non_blocking),
             cand_pres_idx=self.cand_pres_idx.to(device=device, non_blocking=non_blocking),
@@ -229,6 +234,11 @@ class CollatedSharedBankDecoys:
             set_idx=self.set_idx,
             n_hard_assigned=self.n_hard_assigned,
             n_fresh_assigned=self.n_fresh_assigned,
+            pos_collated=(
+                self.pos_collated.to(device, non_blocking=non_blocking)
+                if self.pos_collated is not None
+                else None
+            ),
         )
 
 
@@ -927,6 +937,21 @@ class SharedBankNegativeEngine:
                 )
             dctx_erap_obs = tuple(erap_l)
 
+        from ..data.tensor_batch import collate_observations_to_v8_batch
+
+        pos_row_to_slot = {r_i: s_i for s_i, r_i in enumerate(pos_row_indices)}
+        dctx_pos_slots = [pos_row_to_slot[r_i] for r_i in dctx_parent_rows]
+        dms_pos_slots = [pos_row_to_slot[r_i] for r_i in dms_parent_rows]
+        pos_rows = [rows[r_i] for r_i in pos_row_indices]
+        pos_collated = collate_observations_to_v8_batch(
+            pos_rows,
+            model,
+            receptors=(),
+            compute_receptors=False,
+            training=training,
+            pin_memory=pin_memory,
+        )
+
         return CollatedSharedBankDecoys(
             pos_row_indices=_pin(torch.tensor(pos_row_indices, dtype=torch.long), pin_memory),
             k_neg=k_neg,
@@ -942,6 +967,7 @@ class SharedBankNegativeEngine:
             unique_mhc4d_keys=tuple(unique_mhc4d),
             dctx_decoy_idx=_pin(torch.tensor(dctx_decoy_ids, dtype=torch.long), pin_memory),
             dctx_parent_row=_pin(torch.tensor(dctx_parent_rows, dtype=torch.long), pin_memory),
+            dctx_pos_slot=_pin(torch.tensor(dctx_pos_slots, dtype=torch.long), pin_memory),
             dctx_expr_vals=_pin(
                 torch.tensor(dctx_expr_vals_l, dtype=torch.float32).unsqueeze(-1),
                 pin_memory,
@@ -953,6 +979,7 @@ class SharedBankNegativeEngine:
             pres_mhc4d_idx=_pin(torch.tensor(pres_mhc4d_ids, dtype=torch.long), pin_memory),
             dms_decoy_idx=_pin(torch.tensor(dms_decoy_ids, dtype=torch.long), pin_memory),
             dms_parent_row=_pin(torch.tensor(dms_parent_rows, dtype=torch.long), pin_memory),
+            dms_pos_slot=_pin(torch.tensor(dms_pos_slots, dtype=torch.long), pin_memory),
             cand_pos_slot=_pin(torch.tensor(cand_pos_slot_l, dtype=torch.long), pin_memory),
             cand_neg_slot=_pin(torch.tensor(cand_neg_slot_l, dtype=torch.long), pin_memory),
             cand_pres_idx=_pin(torch.tensor(cand_pres_idx_l, dtype=torch.long), pin_memory),
@@ -963,6 +990,7 @@ class SharedBankNegativeEngine:
             set_idx=set_idx,
             n_hard_assigned=n_hard_assigned,
             n_fresh_assigned=n_fresh_assigned,
+            pos_collated=pos_collated,
         )
 
     def update_hard_cache_from_scores(

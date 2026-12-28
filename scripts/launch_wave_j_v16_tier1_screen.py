@@ -394,9 +394,8 @@ def main(argv: list[str] | None = None) -> int:
     env.setdefault("PRESTO_GPU", "H100!")
     env.setdefault("MODAL_IMAGE_BUILDER_VERSION", "2025.06")
 
-    commands: dict[str, list[str]] = {}
-    for arm in arms:
-        cmd = build_wave_j_arm_command(
+    all_commands: dict[str, list[str]] = {
+        arm: build_wave_j_arm_command(
             arm,
             hitlist_export_dir=args.hitlist_export_dir,
             steps_override=args.steps,
@@ -404,10 +403,15 @@ def main(argv: list[str] | None = None) -> int:
             exp_dir=args.exp_dir or None,
             requested_gpu=env["PRESTO_MODAL_GPU"],
         )
-        commands[arm] = cmd
+        for arm in WAVE_J_ARMS
+    }
+    commands: dict[str, list[str]] = {arm: all_commands[arm] for arm in arms}
 
-    validate_all_arm_flags(commands)
-    print(f"[preflight] Verified all CLI flags across {len(commands)} Wave J arms against runner.")
+    validate_all_arm_flags(all_commands)
+    print(
+        f"[preflight] Verified all CLI flags across {len(all_commands)} Wave J arms "
+        f"(selected {len(commands)}: {','.join(arms)}) against runner."
+    )
     for arm, cmd in commands.items():
         print(f"[{arm}] PRESTO_MODAL_GPU={env['PRESTO_MODAL_GPU']} {shlex.join(cmd)}")
 
@@ -436,30 +440,34 @@ def main(argv: list[str] | None = None) -> int:
             f"export MODAL_IMAGE_BUILDER_VERSION={shlex.quote(env['MODAL_IMAGE_BUILDER_VERSION'])}",
             "",
         ]
-        for arm, cmd in commands.items():
+        for arm, cmd in all_commands.items():
             lines.append(f"# {arm}")
             lines.append(shlex.join(cmd))
         (rep / "launch.sh").write_text("\n".join(lines) + "\n", encoding="utf-8")
-        (rep / "launch.json").write_text(
-            json.dumps(
-                {
-                    "requested_gpu": env["PRESTO_MODAL_GPU"],
-                    "git_commit": git_sha,
-                    "git_dirty": git_dirty,
-                    "hitlist_export_dir": args.hitlist_export_dir,
-                    "supplement_corpus_dir": "",
-                    "schema_version": 8,
-                    "steps": int(args.steps) if int(args.steps) > 0 else 2000,
-                    "batch_size": int(args.batch_size) if int(args.batch_size) > 0 else 2048,
-                    "eval_every_steps": 500,
-                    "test_accessed": False,
-                    "arms": {a: shlex.join(c) for a, c in commands.items()},
-                },
-                indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
-        )
+        lj_path = rep / "launch.json"
+        existing_launched: dict[str, dict[str, str]] = {}
+        if lj_path.is_file():
+            try:
+                prev_lj = json.loads(lj_path.read_text(encoding="utf-8"))
+                existing_launched = dict(prev_lj.get("launched_apps") or {})
+            except Exception:
+                existing_launched = {}
+        lj_payload: dict[str, object] = {
+            "requested_gpu": env["PRESTO_MODAL_GPU"],
+            "git_commit": git_sha,
+            "git_dirty": git_dirty,
+            "hitlist_export_dir": args.hitlist_export_dir,
+            "supplement_corpus_dir": "",
+            "schema_version": 8,
+            "steps": int(args.steps) if int(args.steps) > 0 else 2000,
+            "batch_size": int(args.batch_size) if int(args.batch_size) > 0 else 2048,
+            "eval_every_steps": 500,
+            "test_accessed": False,
+            "arms": {a: shlex.join(c) for a, c in all_commands.items()},
+        }
+        if existing_launched:
+            lj_payload["launched_apps"] = existing_launched
+        lj_path.write_text(json.dumps(lj_payload, indent=2) + "\n", encoding="utf-8")
 
     if not args.launch:
         print("\nDry run complete (pass --launch to submit detached Modal H100! runs).")
@@ -467,7 +475,15 @@ def main(argv: list[str] | None = None) -> int:
 
     def _submit_one(arm_k: str, cmd_k: list[str]) -> tuple[str, dict[str, str]]:
         print(f"\n>>> Launching {arm_k} on Modal ({env['PRESTO_MODAL_GPU']})...", flush=True)
-        proc = subprocess.run(cmd_k, env=env, check=True, text=True, capture_output=True)
+        proc = subprocess.run(cmd_k, env=env, check=False, text=True, capture_output=True)
+        if proc.returncode != 0:
+            if proc.stdout:
+                print(f"[{arm_k} stdout]\n{proc.stdout.strip()}", flush=True)
+            if proc.stderr:
+                print(f"[{arm_k} stderr]\n{proc.stderr.strip()}", flush=True)
+            raise subprocess.CalledProcessError(
+                proc.returncode, cmd_k, output=proc.stdout, stderr=proc.stderr
+            )
         if proc.stdout:
             print(f"[{arm_k}] {proc.stdout.strip().splitlines()[-1]}", flush=True)
         app_id = ""

@@ -392,3 +392,118 @@ def test_conformer_sequence_encoder_bucket_invariance_and_grads() -> None:
             p.grad is not None and float(p.grad.abs().max()) > 0
             for p in enc.conformer_convs.parameters()
         )
+
+
+def test_chunked_checkpointed_shared_bank_and_multichunk_train_step_exact_parity() -> None:
+    """Chunked/checkpointed shared-bank matches unchunked (<1e-5) and runs when len(chunks)>1."""
+    torch.manual_seed(73)
+    model_ref = _make_model(use_erap=False)
+    model_chk = _make_model(use_erap=False)
+    model_chk.load_state_dict(model_ref.state_dict())
+
+    rows = _make_sample_rows()
+    otf = OnTheFlyElutionDecoySampler(
+        proteins_by_id=_tiny_proteome(),
+        k_uniform=4,
+        k_same_protein=0,
+        k_hard=0,
+        apply_to_all_elution_positives=True,
+    )
+    engine = SharedBankNegativeEngine(
+        otf,
+        k_neg=16,
+        k_hard=4,
+        bank_size_per_class=24,
+        n_disjoint_sets=8,
+    )
+    sb = engine.build_collated_bank(
+        rows, model_ref, random.Random(303), step=1, total_steps=100, training=False
+    )
+    assert sb is not None
+    assert sb.pos_collated is not None
+
+    # 1. Forward + backward parity between unchunked and pair/pres-chunked checkpointed pass
+    model_ref.train()
+    model_chk.train()
+    out_pos_ref = model_ref.forward_collated(sb.pos_collated, return_shared_bank_cache=True)
+    sb_ref = model_ref.forward_shared_bank_decoys(
+        sb, main_out=out_pos_ref, cache_indexed_by_pos_slot=True
+    )
+    out_pos_chk = model_chk.forward_collated(sb.pos_collated, return_shared_bank_cache=True)
+    sb_chk = model_chk.forward_shared_bank_decoys(
+        sb,
+        main_out=out_pos_chk,
+        cache_indexed_by_pos_slot=True,
+        pair_chunk_size=7,
+        pres_chunk_size=11,
+    )
+    assert (
+        float((sb_ref["neg_obs_logits"] - sb_chk["neg_obs_logits"]).detach().abs().max().item())
+        < 1e-5
+    )
+    assert (
+        float((sb_ref["neg_pres_logits"] - sb_chk["neg_pres_logits"]).detach().abs().max().item())
+        < 1e-5
+    )
+    sb_ref["neg_obs_logits"].sum().backward()
+    sb_chk["neg_obs_logits"].sum().backward()
+    max_grad_diff = 0.0
+    for (n1, p1), (_n2, p2) in zip(
+        model_ref.named_parameters(), model_chk.named_parameters(), strict=True
+    ):
+        if p1.grad is None and p2.grad is None:
+            continue
+        assert p1.grad is not None and p2.grad is not None, f"grad mismatch on {n1}"
+        max_grad_diff = max(max_grad_diff, float((p1.grad - p2.grad).abs().max().item()))
+    assert max_grad_diff < 1e-4, f"chunked checkpoint grad diff={max_grad_diff}"
+
+    # 2. Regression test: train_step_v8 with micro_batch_max_rows=2 (forces len(chunks)=2)
+    # MUST still execute Phase B shared-bank 16:1 and match single-chunk losses (<1e-4)!
+    model_single = _make_model(use_erap=False)
+    model_multi = _make_model(use_erap=False)
+    model_multi.load_state_dict(model_single.state_dict())
+    opt_s = build_v8_optimizer(model_single, lr=1e-3)
+    opt_m = build_v8_optimizer(model_multi, lr=1e-3)
+    coll = collate_observations_to_v8_batch(rows, model_single, training=True)
+    engine_m = SharedBankNegativeEngine(
+        otf,
+        k_neg=16,
+        k_hard=4,
+        bank_size_per_class=24,
+        n_disjoint_sets=8,
+    )
+
+    m_single = train_step_v8(
+        model_single,
+        opt_s,
+        rows,
+        collated_batch=coll,
+        shared_bank_batch=sb,
+        shared_bank_engine=engine,
+        micro_batch_max_rows=0,
+        neg_focal_gamma=0.0,
+        elution_listwise_weight=0.25,
+    )
+    m_multi = train_step_v8(
+        model_multi,
+        opt_m,
+        rows,
+        collated_batch=coll,
+        shared_bank_batch=sb,
+        shared_bank_engine=engine_m,
+        micro_batch_max_rows=2,
+        neg_focal_gamma=0.0,
+        elution_listwise_weight=0.25,
+    )
+    assert m_multi["sb_k_neg"] == 16.0
+    assert m_multi["loss_sb_infonce"] > 0.0
+    assert m_multi["sb_hard_pushed"] > 0.0
+    assert abs(m_single["loss_elution"] - m_multi["loss_elution"]) < 1e-4
+    assert abs(m_single["loss_total"] - m_multi["loss_total"]) < 1e-4
+    assert abs(m_single["loss_sb_infonce"] - m_multi["loss_sb_infonce"]) < 1e-4
+    # Parameter updates must match between single-chunk and 2-chunk micro-batched steps!
+    max_param_diff = max(
+        float((p1.detach() - p2.detach()).abs().max().item())
+        for p1, p2 in zip(model_single.parameters(), model_multi.parameters(), strict=True)
+    )
+    assert max_param_diff < 5e-5, f"single vs multi-chunk param diff={max_param_diff}"

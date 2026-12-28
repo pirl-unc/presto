@@ -8924,14 +8924,22 @@ class PrestoV8(nn.Module):
         sb: Any,
         *,
         main_out: Mapping[str, Any],
+        cache_indexed_by_pos_slot: bool = False,
+        pair_chunk_size: int = 0,
+        pres_chunk_size: int = 0,
     ) -> dict[str, torch.Tensor]:
         """Score deduplicated ``K_neg:1`` shared-bank decoys with exact parity to ``forward_batch``.
 
         Encodes each unique bank peptide ONCE, runs intrinsic pMHC binding ONLY on unique
-        ``(decoy, allele)`` pairs, reuses parent MHC ectodomain / biological context / MS assay
-        embeddings from ``main_out["_sb_cache"]``, and scatters exact MIL ``logmeanexp`` surface
-        presentation + MS detection logits into ``[N_pos, K_neg]``.
+        ``(decoy, allele)`` pairs (optionally pair-chunked with activation checkpointing to cap
+        peak H100 VRAM even at ``bs=4096`` / ``L_15M`` / ``64:1``), reuses parent MHC ectodomain /
+        biological context / MS assay embeddings from ``main_out["_sb_cache"]``, and scatters exact
+        MIL ``logmeanexp`` surface presentation + MS detection logits into ``[N_pos, K_neg]``.
         """
+        from torch.utils.checkpoint import checkpoint as _ckpt
+
+        from ..data.tensor_batch import CollatedBindingPairs
+
         cache = main_out.get("_sb_cache")
         if not isinstance(cache, Mapping):
             raise ValueError(
@@ -8941,22 +8949,112 @@ class PrestoV8(nn.Module):
         dev = next(self.parameters()).device
         dt = next(self.parameters()).dtype
         sb_d = sb.to(dev, non_blocking=True)
+        dctx_row_idx: torch.Tensor = (
+            sb_d.dctx_pos_slot if cache_indexed_by_pos_slot else sb_d.dctx_parent_row
+        )
+        dms_row_idx: torch.Tensor = (
+            sb_d.dms_pos_slot if cache_indexed_by_pos_slot else sb_d.dms_parent_row
+        )
 
         # 1. Encode U_d unique bank decoy peptides ONCE (main + dedicated MS + N/C flanks)
         enc_pooled_d, enc_states_d = self._encode_all_collated(sb_d.seq_buckets)
         enc_pooled_all = {**cache["enc_pooled"], **enc_pooled_d}
         enc_states_all = {**cache["enc_states"], **enc_states_d}
 
-        # 2. Intrinsic pMHC binding on U_pair unique (decoy, allele) pairs ONLY
-        binding_out = self._encode_binding_pairs(
-            sb_d.binding.unique_pairs,
-            enc_pooled_all,
-            enc_states_all,
-            collated_binding=sb_d.binding,
-        )
-        z_bind_u = binding_out["z_bind"]
-        kd_u_mu, _ = self.canonical_kd_from_q0(binding_out)
-        pair_op = binding_out.get("pair_open_prob")
+        # 2. Intrinsic pMHC binding on U_pair unique (decoy, allele) pairs ONLY (chunk-safe!)
+        n_pairs_total = len(sb_d.binding.unique_pairs)
+        eff_pair_chunk = int(pair_chunk_size)
+        if eff_pair_chunk > 0 and n_pairs_total > eff_pair_chunk:
+            zb_parts: list[torch.Tensor] = []
+            kd_parts: list[torch.Tensor] = []
+            op_parts: list[torch.Tensor] = []
+            has_op = True
+            cb_full = sb_d.binding
+            for s0 in range(0, n_pairs_total, eff_pair_chunk):
+                e0 = min(n_pairs_total, s0 + eff_pair_chunk)
+                sl_pairs = cb_full.unique_pairs[s0:e0]
+                max_p_sl = max(1, max(len(p[0]) for p in sl_pairs))
+                cb_sl = CollatedBindingPairs(
+                    n_cands=e0 - s0,
+                    unique_pairs=sl_pairs,
+                    unique_mhc4d=cb_full.unique_mhc4d,
+                    unique_alleles=cb_full.unique_alleles,
+                    cand_row_ids_list=(),
+                    cand_pair_ids_list=(),
+                    cand_mhc4d_ids_list=(),
+                    cand_row_t=None,
+                    cand_pair_t=None,
+                    cand_m4_t=None,
+                    cand_is_endog=None,
+                    row_cand_spans=(),
+                    has_multi_cand=False,
+                    pair_al_idx=(
+                        cb_full.pair_al_idx[s0:e0] if cb_full.pair_al_idx is not None else None
+                    ),
+                    pair_pep_lens=(
+                        cb_full.pair_pep_lens[s0:e0] if cb_full.pair_pep_lens is not None else None
+                    ),
+                    pair_pep_raw_ids=(
+                        cb_full.pair_pep_raw_ids[s0:e0, :max_p_sl]
+                        if cb_full.pair_pep_raw_ids is not None
+                        else None
+                    ),
+                    pair_surf_aa_ids=cb_full.pair_surf_aa_ids,
+                    pair_surf_ins=cb_full.pair_surf_ins,
+                    pair_surf_topo_ids=cb_full.pair_surf_topo_ids,
+                    mhc4d_surf_aa_ids=None,
+                    mhc4d_surf_ins=None,
+                )
+
+                def _bind_chunk_fn(
+                    _dummy: torch.Tensor,
+                    _cb: CollatedBindingPairs = cb_sl,
+                ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                    bo = self._encode_binding_pairs(
+                        _cb.unique_pairs,
+                        enc_pooled_all,
+                        enc_states_all,
+                        collated_binding=_cb,
+                    )
+                    zb_c = bo["z_bind"]
+                    kd_c, _ = self.canonical_kd_from_q0(bo)
+                    op_c = bo.get("pair_open_prob")
+                    op_t = (
+                        op_c
+                        if isinstance(op_c, torch.Tensor)
+                        else torch.empty((0,), device=dev, dtype=dt)
+                    )
+                    return zb_c, kd_c, op_t
+
+                if torch.is_grad_enabled():
+                    zb_c, kd_c, op_t = _ckpt(
+                        _bind_chunk_fn,
+                        torch.zeros((), device=dev, dtype=dt, requires_grad=True),
+                        use_reentrant=False,
+                    )
+                else:
+                    zb_c, kd_c, op_t = _bind_chunk_fn(torch.zeros((), device=dev, dtype=dt))
+                zb_parts.append(zb_c)
+                kd_parts.append(kd_c)
+                if op_t.numel() > 0:
+                    op_parts.append(op_t)
+                else:
+                    has_op = False
+            z_bind_u = torch.cat(zb_parts, dim=0)
+            kd_u_mu = torch.cat(kd_parts, dim=0)
+            pair_op: torch.Tensor | None = (
+                torch.cat(op_parts, dim=0) if (has_op and op_parts) else None
+            )
+        else:
+            binding_out = self._encode_binding_pairs(
+                sb_d.binding.unique_pairs,
+                enc_pooled_all,
+                enc_states_all,
+                collated_binding=sb_d.binding,
+            )
+            z_bind_u = binding_out["z_bind"]
+            kd_u_mu, _ = self.canonical_kd_from_q0(binding_out)
+            pair_op = binding_out.get("pair_open_prob")
 
         # 3. Reuse parent 4-domain MHC ectodomain latents for U_m4 unique bag MHCs
         mhc4d_map: Mapping[tuple[str, str, str | None, str | None], int] = cache[
@@ -8975,7 +9073,7 @@ class PrestoV8(nn.Module):
         z_junc_endo_d = self._last_z_proc_endo
         z_pre_main: torch.Tensor = cache["cellular_state_pre_source"]
         z_ctx_dctx = self.ctx_encoder.finish_from_pre_source(
-            z_pre_main.index_select(0, sb_d.dctx_parent_row),
+            z_pre_main.index_select(0, dctx_row_idx),
             sb_d.decoy_loc_ids.index_select(0, sb_d.dctx_decoy_idx),
             sb_d.dctx_expr_vals,
             dtype=dt,
@@ -8988,9 +9086,9 @@ class PrestoV8(nn.Module):
             if (z_junc_endo_d is not None and self.proc_endo_ctx_mod is not None)
             else None
         )
-        z_enz_dctx = cache["z_enzyme"].index_select(0, sb_d.dctx_parent_row)
-        e_pc_dctx = cache["e_proc_canon_t"].index_select(0, sb_d.dctx_parent_row)
-        b_pc_dctx = cache["b_proc_canon_t"].index_select(0, sb_d.dctx_parent_row)
+        z_enz_dctx = cache["z_enzyme"].index_select(0, dctx_row_idx)
+        e_pc_dctx = cache["e_proc_canon_t"].index_select(0, dctx_row_idx)
+        b_pc_dctx = cache["b_proc_canon_t"].index_select(0, dctx_row_idx)
         q1_cyto_dctx, _ = self.readout(
             self.proc_enzyme_node(z_proc_cyto_dctx, z_enz_dctx),
             e_pc_dctx,
@@ -9010,108 +9108,168 @@ class PrestoV8(nn.Module):
                 sb_d.dctx_erap_obs, device=dev, dtype=dt
             )
 
-        # 5. Stage 3 presentation on U_pres unique (pair, dctx, mhc4d) triples (exact parity!)
+        # 5. Stage 3 presentation on U_pres unique (pair, dctx, mhc4d) triples (chunk-safe!)
         p_pair = sb_d.pres_pair_idx
         p_dctx = sb_d.pres_dctx_idx
         p_m4 = sb_d.pres_mhc4d_idx
         n_pres = int(p_pair.numel())
-
-        c_zbind = z_bind_u.index_select(0, p_pair)
-        c_zproc = z_proc_cyto_dctx.index_select(0, p_dctx)
-        c_zmhc = mhc_ecto_u.index_select(0, p_m4)
-        c_zctx = z_ctx_dctx.index_select(0, p_dctx)
-        c_kd = kd_u_mu.index_select(0, p_pair)
-        c_endog = sb_d.dctx_is_endog.index_select(0, p_dctx).to(dtype=dt)
-        c_open = (
-            pair_op.detach().index_select(0, p_pair).to(dtype=dt)
-            if isinstance(pair_op, torch.Tensor)
-            else None
-        )
-        c_open_gate = (
-            _hard_deadzone_open_gate(c_open)
-            if (self.config.openness_gated_pres_ctx and c_open is not None)
-            else c_open
-        )
-        if z_proc_endo_dctx is not None and self.dual_proc_gate is not None:
-            c_zproc_e = z_proc_endo_dctx.index_select(0, p_dctx)
-            g_endo_raw = self.dual_proc_gate(torch.cat([c_zmhc, c_zctx], dim=-1))
-            if self.config.openness_gated_pres_ctx and c_open_gate is not None:
-                op_g = c_open_gate.unsqueeze(-1)
-                in_mid = ((op_g > 0.0) & (op_g < 1.0)).to(dtype=dt)
-                g_endo_mid = torch.sigmoid(g_endo_raw.float()).to(dtype=dt)
-                g_endo = (1.0 - in_mid) * op_g + in_mid * (0.5 * op_g + 0.5 * g_endo_mid)
-            else:
-                g_endo = torch.sigmoid(g_endo_raw).to(dtype=dt)
-            c_zproc = (1.0 - g_endo) * c_zproc + g_endo * c_zproc_e
-
-        c_zproc_eff = c_endog.unsqueeze(-1) * c_zproc
-        z_pres_base = self.pres_interact(c_zbind, c_zproc_eff, c_zmhc)
-        z_pres_closed = self.pres_ctx_mod(z_pres_base, c_zctx)
-        if self.pres_ctx_mod_open is not None and c_open_gate is not None:
-            z_pres_open = self.pres_ctx_mod_open(z_pres_base, c_zctx)
-            op_w = c_open_gate.unsqueeze(-1)
-            z_pres_state = (1.0 - op_w) * z_pres_closed + op_w * z_pres_open
-        else:
-            z_pres_state = z_pres_closed
-
-        if (
-            self.config.topology_split_presentation
-            and c_open is not None
-            and self.pres_kd_slope_open_raw is not None
-            and self.pres_kd_center_open is not None
-            and self.pres_proc_scale_open_raw is not None
-        ):
-            kd_slope = (1.0 - c_open) * F.softplus(self.pres_kd_slope_raw).to(
-                dtype=dt
-            ) + c_open * F.softplus(self.pres_kd_slope_open_raw).to(dtype=dt)
-            kd_center = (1.0 - c_open) * self.pres_kd_center.to(
-                dtype=dt
-            ) + c_open * self.pres_kd_center_open.to(dtype=dt)
-            proc_scale = (1.0 - c_open) * F.softplus(self.pres_proc_scale_raw).to(
-                dtype=dt
-            ) + c_open * F.softplus(self.pres_proc_scale_open_raw).to(dtype=dt)
-        else:
-            kd_slope = F.softplus(self.pres_kd_slope_raw).to(dtype=dt)
-            kd_center = self.pres_kd_center.to(dtype=dt)
-            proc_scale = F.softplus(self.pres_proc_scale_raw).to(dtype=dt)
-
-        c_q1_cyto = q1_cyto_dctx.index_select(0, p_dctx)
-        if q1_endo_dctx is not None and c_open_gate is not None:
-            c_q1 = (1.0 - c_open_gate) * c_q1_cyto + c_open_gate * q1_endo_dctx.index_select(
-                0, p_dctx
-            )
-        else:
-            c_q1 = c_q1_cyto
-        c_pres_phys = -kd_slope * (c_kd - kd_center) + (c_endog * proc_scale * F.logsigmoid(c_q1))
-        if self.erap_kinetics is not None and erap_dctx_kin is not None:
-            c_erap_open = _hard_deadzone_open_gate(c_open) if c_open is not None else None
-            c_erap_out = self.erap_kinetics.score_candidates(
-                erap_dctx_kin,
-                cand_row_t=p_dctx,
-                c_kd=c_kd,
-                kd_center=kd_center,
-                c_endog=c_endog,
-                c_open_gate=c_erap_open,
-            )
-            c_pres_phys = c_pres_phys + c_erap_out["delta_pres"]
-
         e_pres = self.output_types.embed_canonical("surface_presentation", device=dev, dtype=dt)
-        e_pres_exp = e_pres.unsqueeze(0).expand(n_pres, -1)
-        c_delta_wt_raw, _ = self.readout(z_pres_base, e_pres_exp)
-        c_delta_all_raw, _ = self.readout(z_pres_state, e_pres_exp)
-        wt_bound = float(self.config.pres_wt_delta_bound)
-        wt_bound_open = float(self.config.pres_wt_delta_bound_open)
-        if wt_bound_open > 0.0 and c_open is not None:
-            wb_closed = wt_bound if wt_bound > 0.0 else 2.0
-            wb_eff = ((1.0 - c_open) * wb_closed + c_open * wt_bound_open).clamp_min(1e-3)
-            c_delta_wt = wb_eff * torch.tanh(c_delta_wt_raw / wb_eff)
-        elif wt_bound > 0.0:
-            c_delta_wt = wt_bound * torch.tanh(c_delta_wt_raw / wt_bound)
+        pair_op_det: torch.Tensor | None = (
+            pair_op.detach().to(dtype=dt) if isinstance(pair_op, torch.Tensor) else None
+        )
+        dctx_endog_dt = sb_d.dctx_is_endog.to(dtype=dt)
+
+        def _stage3_pres_slice(
+            sl_pair: torch.Tensor,
+            sl_dctx: torch.Tensor,
+            sl_m4: torch.Tensor,
+            _z_bind_u: torch.Tensor,
+            _z_proc_cyto: torch.Tensor,
+            _mhc_ecto_u: torch.Tensor,
+            _z_ctx_dctx: torch.Tensor,
+            _kd_u_mu: torch.Tensor,
+            _q1_cyto_dctx: torch.Tensor,
+        ) -> torch.Tensor:
+            m_sl = int(sl_pair.numel())
+            c_zbind = _z_bind_u.index_select(0, sl_pair)
+            c_zproc = _z_proc_cyto.index_select(0, sl_dctx)
+            c_zmhc = _mhc_ecto_u.index_select(0, sl_m4)
+            c_zctx = _z_ctx_dctx.index_select(0, sl_dctx)
+            c_kd = _kd_u_mu.index_select(0, sl_pair)
+            c_endog = dctx_endog_dt.index_select(0, sl_dctx)
+            c_open = pair_op_det.index_select(0, sl_pair) if pair_op_det is not None else None
+            c_open_gate = (
+                _hard_deadzone_open_gate(c_open)
+                if (self.config.openness_gated_pres_ctx and c_open is not None)
+                else c_open
+            )
+            if z_proc_endo_dctx is not None and self.dual_proc_gate is not None:
+                c_zproc_e = z_proc_endo_dctx.index_select(0, sl_dctx)
+                g_endo_raw = self.dual_proc_gate(torch.cat([c_zmhc, c_zctx], dim=-1))
+                if self.config.openness_gated_pres_ctx and c_open_gate is not None:
+                    op_g = c_open_gate.unsqueeze(-1)
+                    in_mid = ((op_g > 0.0) & (op_g < 1.0)).to(dtype=dt)
+                    g_endo_mid = torch.sigmoid(g_endo_raw.float()).to(dtype=dt)
+                    g_endo = (1.0 - in_mid) * op_g + in_mid * (0.5 * op_g + 0.5 * g_endo_mid)
+                else:
+                    g_endo = torch.sigmoid(g_endo_raw).to(dtype=dt)
+                c_zproc = (1.0 - g_endo) * c_zproc + g_endo * c_zproc_e
+
+            c_zproc_eff = c_endog.unsqueeze(-1) * c_zproc
+            z_pres_base = self.pres_interact(c_zbind, c_zproc_eff, c_zmhc)
+            z_pres_closed = self.pres_ctx_mod(z_pres_base, c_zctx)
+            if self.pres_ctx_mod_open is not None and c_open_gate is not None:
+                z_pres_open = self.pres_ctx_mod_open(z_pres_base, c_zctx)
+                op_w = c_open_gate.unsqueeze(-1)
+                z_pres_state = (1.0 - op_w) * z_pres_closed + op_w * z_pres_open
+            else:
+                z_pres_state = z_pres_closed
+
+            if (
+                self.config.topology_split_presentation
+                and c_open is not None
+                and self.pres_kd_slope_open_raw is not None
+                and self.pres_kd_center_open is not None
+                and self.pres_proc_scale_open_raw is not None
+            ):
+                kd_slope = (1.0 - c_open) * F.softplus(self.pres_kd_slope_raw).to(
+                    dtype=dt
+                ) + c_open * F.softplus(self.pres_kd_slope_open_raw).to(dtype=dt)
+                kd_center = (1.0 - c_open) * self.pres_kd_center.to(
+                    dtype=dt
+                ) + c_open * self.pres_kd_center_open.to(dtype=dt)
+                proc_scale = (1.0 - c_open) * F.softplus(self.pres_proc_scale_raw).to(
+                    dtype=dt
+                ) + c_open * F.softplus(self.pres_proc_scale_open_raw).to(dtype=dt)
+            else:
+                kd_slope = F.softplus(self.pres_kd_slope_raw).to(dtype=dt)
+                kd_center = self.pres_kd_center.to(dtype=dt)
+                proc_scale = F.softplus(self.pres_proc_scale_raw).to(dtype=dt)
+
+            c_q1_cyto = _q1_cyto_dctx.index_select(0, sl_dctx)
+            if q1_endo_dctx is not None and c_open_gate is not None:
+                c_q1 = (1.0 - c_open_gate) * c_q1_cyto + c_open_gate * q1_endo_dctx.index_select(
+                    0, sl_dctx
+                )
+            else:
+                c_q1 = c_q1_cyto
+            c_pres_phys = -kd_slope * (c_kd - kd_center) + (
+                c_endog * proc_scale * F.logsigmoid(c_q1)
+            )
+            if self.erap_kinetics is not None and erap_dctx_kin is not None:
+                c_erap_open = _hard_deadzone_open_gate(c_open) if c_open is not None else None
+                c_erap_out = self.erap_kinetics.score_candidates(
+                    erap_dctx_kin,
+                    cand_row_t=sl_dctx,
+                    c_kd=c_kd,
+                    kd_center=kd_center,
+                    c_endog=c_endog,
+                    c_open_gate=c_erap_open,
+                )
+                c_pres_phys = c_pres_phys + c_erap_out["delta_pres"]
+
+            e_pres_exp = e_pres.unsqueeze(0).expand(m_sl, -1)
+            c_delta_wt_raw, _ = self.readout(z_pres_base, e_pres_exp)
+            c_delta_all_raw, _ = self.readout(z_pres_state, e_pres_exp)
+            wt_bound = float(self.config.pres_wt_delta_bound)
+            wt_bound_open = float(self.config.pres_wt_delta_bound_open)
+            if wt_bound_open > 0.0 and c_open is not None:
+                wb_closed = wt_bound if wt_bound > 0.0 else 2.0
+                wb_eff = ((1.0 - c_open) * wb_closed + c_open * wt_bound_open).clamp_min(1e-3)
+                c_delta_wt = wb_eff * torch.tanh(c_delta_wt_raw / wb_eff)
+            elif wt_bound > 0.0:
+                c_delta_wt = wt_bound * torch.tanh(c_delta_wt_raw / wt_bound)
+            else:
+                c_delta_wt = c_delta_wt_raw
+            c_delta_wt = c_endog * c_delta_wt
+            c_delta_ctx = c_delta_all_raw - c_delta_wt_raw
+            return c_pres_phys + c_delta_wt + c_delta_ctx
+
+        eff_pres_chunk = int(pres_chunk_size)
+        if eff_pres_chunk > 0 and n_pres > eff_pres_chunk:
+            pres_parts: list[torch.Tensor] = []
+            for s0 in range(0, n_pres, eff_pres_chunk):
+                e0 = min(n_pres, s0 + eff_pres_chunk)
+                if torch.is_grad_enabled():
+                    part_p = _ckpt(
+                        _stage3_pres_slice,
+                        p_pair[s0:e0],
+                        p_dctx[s0:e0],
+                        p_m4[s0:e0],
+                        z_bind_u,
+                        z_proc_cyto_dctx,
+                        mhc_ecto_u,
+                        z_ctx_dctx,
+                        kd_u_mu,
+                        q1_cyto_dctx,
+                        use_reentrant=False,
+                    )
+                else:
+                    part_p = _stage3_pres_slice(
+                        p_pair[s0:e0],
+                        p_dctx[s0:e0],
+                        p_m4[s0:e0],
+                        z_bind_u,
+                        z_proc_cyto_dctx,
+                        mhc_ecto_u,
+                        z_ctx_dctx,
+                        kd_u_mu,
+                        q1_cyto_dctx,
+                    )
+                pres_parts.append(part_p)
+            c_pres_mu = torch.cat(pres_parts, dim=0)
         else:
-            c_delta_wt = c_delta_wt_raw
-        c_delta_wt = c_endog * c_delta_wt
-        c_delta_ctx = c_delta_all_raw - c_delta_wt_raw
-        c_pres_mu = c_pres_phys + c_delta_wt + c_delta_ctx
+            c_pres_mu = _stage3_pres_slice(
+                p_pair,
+                p_dctx,
+                p_m4,
+                z_bind_u,
+                z_proc_cyto_dctx,
+                mhc_ecto_u,
+                z_ctx_dctx,
+                kd_u_mu,
+                q1_cyto_dctx,
+            )
 
         # 6. Stage 4 MS flyability on U_dms unique (decoy, ms_assay) pairs
         z_ms_d = self._encode_ms_peptides_collated(
@@ -9123,11 +9281,10 @@ class PrestoV8(nn.Module):
         e_ms_chg_main: torch.Tensor = cache["e_ms_charge"]
         ms_det_dms, _ = self.readout(
             z_ms_d.index_select(0, sb_d.dms_decoy_idx),
-            e_ms_base_main.index_select(0, sb_d.dms_parent_row),
-            e_ms_mod_main.index_select(0, sb_d.dms_parent_row)
-            + e_ms_chg_main.index_select(0, sb_d.dms_parent_row),
+            e_ms_base_main.index_select(0, dms_row_idx),
+            e_ms_mod_main.index_select(0, dms_row_idx) + e_ms_chg_main.index_select(0, dms_row_idx),
             mod_bound=1.5,
-            prior_bias=b_ms_base_main.index_select(0, sb_d.dms_parent_row),
+            prior_bias=b_ms_base_main.index_select(0, dms_row_idx),
         )
 
         # 7. Exact MIL logmeanexp into [N_pos, K_neg] + additive MS detection logit

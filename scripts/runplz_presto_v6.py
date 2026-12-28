@@ -6780,6 +6780,15 @@ def run_presto_v6(
                     if "affinity_ii" in fw
                     else fw.get("affinity", 0.0)
                 )
+                sb_str = (
+                    f" sb={int(metrics['sb_k_neg'])}:1"
+                    f"(Up={int(metrics.get('sb_u_pair', 0))},"
+                    f"Upr={int(metrics.get('sb_u_pres', 0))},"
+                    f"nce={metrics.get('loss_sb_infonce', 0.0):.2f},"
+                    f"h={int(metrics.get('sb_hard_assigned', 0))})"
+                    if metrics.get("sb_k_neg", 0.0) > 0.0
+                    else ""
+                )
                 print(
                     f"[v6] step={step:4d}/{steps} [{stg['stage_name']}] "
                     f"loss={metrics['loss_total']:.4f} "
@@ -6791,7 +6800,8 @@ def run_presto_v6(
                     f"asI={metrics.get('loss_allele_swap_I', 0.0):.3f} "
                     f"asII={metrics.get('loss_allele_swap_II', 0.0):.3f} "
                     f"fw(e/a/s/t)={fw.get('elution', 0):.2f}/{fw_aff:.2f}/"
-                    f"{fw.get('stability', 0):.2f}/{fw.get('tcell', 0):.2f} "
+                    f"{fw.get('stability', 0):.2f}/{fw.get('tcell', 0):.2f}"
+                    f"{sb_str} "
                     f"s/step={dt_s:.2f} wait={wait_ms:.0f}ms "
                     f"rows={len(batch)} vram={vram_pk:.1f}GB",
                     flush=True,

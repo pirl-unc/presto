@@ -327,6 +327,23 @@ class _V8BatchPlan:
     proc_bn_w: float = 0.0
     proc_bc_w: float = 0.0
     skip_positive_only_tcr_binding_bce: bool = False
+    elut_w_eff: float = 0.0
+    has_shared_bank: bool = False
+
+
+def _plan_family_weight(plan: _V8BatchPlan, fam: str) -> float:
+    """Exact scalar family weight matching ``_compute_v8_chunk`` (FAMO or uniform)."""
+    if fam not in plan.active_core_fams:
+        return 0.0
+    if plan.fixed_famo_weights is not None:
+        w_map = plan.fixed_famo_weights
+        f_act = [f for f in plan.active_core_fams if f in w_map]
+        f_ext = [f for f in plan.active_core_fams if f not in w_map]
+        if fam in w_map:
+            w_sum = sum(w_map[f] for f in f_act)
+            return (float(w_map[fam]) / float(w_sum)) if w_sum > 0.0 else 0.0
+        return (0.25 / float(len(f_ext))) if f_ext else 0.0
+    return 1.0 / float(max(1, len(plan.active_core_fams)))
 
 
 def _is_multi_register_strong_binder(row: Observation) -> bool:
@@ -401,6 +418,7 @@ def _build_v8_plan(
     famo_balancer: FAMOBalancer | None = None,
     split_affinity_by_class: bool = False,
     has_tcr_infonce: bool = False,
+    shared_bank_batch: Any | None = None,
 ) -> _V8BatchPlan:
     from ..data.assay_routing import is_endolysosomal_observation
 
@@ -645,6 +663,16 @@ def _build_v8_plan(
     if tc_w > 0.0:
         active.append("tcell")
 
+    has_sb = shared_bank_batch is not None
+    if has_sb:
+        sb_valid_f = shared_bank_batch.pos_neg_valid.to(dtype=torch.float32)
+        sb_w_total = float((shared_bank_batch.pos_neg_weight.float() * sb_valid_f).sum().item())
+        k_neg_sb = max(1, int(shared_bank_batch.k_neg))
+        ref_scale = 10.0 / max(10.0, float(k_neg_sb))
+        elut_w_eff = max(1e-6, float(elut_w) + sb_w_total * ref_scale)
+    else:
+        elut_w_eff = float(elut_w)
+
     fixed_w = dict(famo_balancer.weights()) if famo_balancer is not None else None
     return _V8BatchPlan(
         aff_reg_w=aff_reg_w,
@@ -694,6 +722,8 @@ def _build_v8_plan(
         proc_bn_w=proc_bn_w,
         proc_bc_w=proc_bc_w,
         skip_positive_only_tcr_binding_bce=skip_pos_tcr_bind_bce,
+        elut_w_eff=elut_w_eff,
+        has_shared_bank=has_sb,
     )
 
 
@@ -1358,8 +1388,14 @@ def _compute_v8_chunk(
                     e_loss = e_loss + float(elution_listwise_weight) * sb_infonce
                     metric_tensors["loss_sb_infonce"] = sb_infonce
         else:
-            e_loss = _weighted_sum_over(bce, w_t, plan.elut_w)
-            if elution_listwise_weight > 0.0 and el_obs_i and plan.elut_infonce_bags > 0:
+            eff_elut_d = plan.elut_w_eff if plan.elut_w_eff > 0.0 else plan.elut_w
+            e_loss = _weighted_sum_over(bce, w_t, eff_elut_d)
+            if (
+                not plan.has_shared_bank
+                and elution_listwise_weight > 0.0
+                and el_obs_i
+                and plan.elut_infonce_bags > 0
+            ):
                 ns, nc = _in_bag_listwise_infonce_terms(mu, rows, el_obs_i)
                 if ns is not None and nc > 0:
                     e_loss = e_loss + float(elution_listwise_weight) * (
@@ -3523,13 +3559,28 @@ def train_step_v8(
         famo_balancer=famo_balancer,
         split_affinity_by_class=bool(split_affinity_by_class),
         has_tcr_infonce=use_tcr,
+        shared_bank_batch=shared_bank_batch,
     )
     chunks = _pack_v8_atomic_microbatches(rows, micro_batch_max_rows)
     agg: dict[str, float] = {}
-    sb_scores_out: list[torch.Tensor] = []
+
+    # Phase A: Main batch micro-chunks (zero VRAM overlap with Shared-Bank Phase B!)
     for ch_idx, ch in enumerate(chunks):
-        use_coll = collated_batch if (len(chunks) == 1 and ch_idx == 0) else None
-        use_sb = shared_bank_batch if (len(chunks) == 1 and ch_idx == 0) else None
+        if len(chunks) == 1 and ch_idx == 0:
+            use_coll = collated_batch
+        elif collated_batch is not None:
+            from ..data.tensor_batch import collate_observations_to_v8_batch
+
+            use_coll = collate_observations_to_v8_batch(
+                ch,
+                model,
+                receptors=receptors,
+                compute_receptors=True,
+                training=model.training,
+                pin_memory=False,
+            )
+        else:
+            use_coll = None
         with amp_ctx:
             lc, mc = _compute_v8_chunk(
                 model,
@@ -3548,19 +3599,90 @@ def train_step_v8(
                 tobit_beta_nll=tobit_beta_nll,
                 ms_physics_direct_weight=ms_physics_direct_weight,
                 collated_batch=use_coll,
-                shared_bank_batch=use_sb,
-                sb_scores_out=sb_scores_out if use_sb is not None else None,
+                shared_bank_batch=None,
+                sb_scores_out=None,
             )
         _backward(lc)
         for k, v in mc.items():
             agg[k] = agg.get(k, 0.0) + v
-    if shared_bank_batch is not None and shared_bank_engine is not None and sb_scores_out:
-        n_pushed = int(
-            shared_bank_engine.update_hard_cache_from_scores(shared_bank_batch, sb_scores_out[0])
-        )
-        agg["sb_hard_pushed"] = float(n_pushed)
-        agg["sb_hard_assigned"] = float(shared_bank_batch.n_hard_assigned)
-        agg["sb_fresh_assigned"] = float(shared_bank_batch.n_fresh_assigned)
+
+    # Phase B: Decoupled chunk-safe 50:1/64:1 Shared-Bank elution pass (ALWAYS runs regardless
+    # of len(chunks), with zero Phase-A activation overlap & exact FAMO/Bayes scaling!)
+    if shared_bank_batch is not None:
+        w_elut_sb = _plan_family_weight(plan, "elution")
+        if w_elut_sb > 0.0:
+            pair_chunk_sz = 3072 if int(model.config.d_model) >= 384 else 4096
+            with amp_ctx:
+                if getattr(shared_bank_batch, "pos_collated", None) is not None:
+                    pos_out_sb = model.forward_collated(
+                        shared_bank_batch.pos_collated,
+                        return_shared_bank_cache=True,
+                    )
+                else:
+                    pos_rows_sb = [
+                        rows[int(i)]
+                        for i in shared_bank_batch.pos_row_indices.detach().cpu().tolist()
+                    ]
+                    pos_out_sb = model.forward_batch(
+                        pos_rows_sb,
+                        compute_receptors=False,
+                        return_shared_bank_cache=True,
+                    )
+                sb_out = model.forward_shared_bank_decoys(
+                    shared_bank_batch,
+                    main_out=pos_out_sb,
+                    cache_indexed_by_pos_slot=True,
+                    pair_chunk_size=pair_chunk_sz,
+                    pres_chunk_size=8192,
+                )
+                pos_mu_sb: torch.Tensor = pos_out_sb["primary_mu"]
+                neg_mu_sb: torch.Tensor = sb_out["neg_obs_logits"]
+                valid_sb: torch.Tensor = sb_out["pos_neg_valid"]
+                w_neg_sb = sb_out["pos_neg_weight"].to(dtype=neg_mu_sb.dtype)
+                neg_bce_sb = F.binary_cross_entropy_with_logits(
+                    neg_mu_sb, torch.zeros_like(neg_mu_sb), reduction="none"
+                )
+                if neg_focal_gamma > 0.0:
+                    neg_prob_sb = torch.sigmoid(neg_mu_sb.detach()).clamp_min(1e-4)
+                    neg_bce_sb = neg_bce_sb * (neg_prob_sb ** float(neg_focal_gamma))
+                valid_f_sb = valid_sb.to(dtype=neg_mu_sb.dtype)
+                sb_w_eff = w_neg_sb * valid_f_sb
+                eff_denom_sb = max(1e-6, float(plan.elut_w_eff))
+                sb_elut_loss = (neg_bce_sb * sb_w_eff).sum() / eff_denom_sb
+                sb_infonce_val: torch.Tensor | None = None
+                if elution_listwise_weight > 0.0:
+                    has_any_sb = valid_sb.any(dim=1)
+                    if bool(has_any_sb.any().item()):
+                        all_logits_sb = torch.cat(
+                            [pos_mu_sb.unsqueeze(1), neg_mu_sb.masked_fill(~valid_sb, -1e4)],
+                            dim=1,
+                        )
+                        sel_l = all_logits_sb[has_any_sb].float()
+                        sb_infonce_val = F.cross_entropy(
+                            sel_l,
+                            torch.zeros(sel_l.size(0), dtype=torch.long, device=sel_l.device),
+                        ).to(dtype=pos_mu_sb.dtype)
+                        sb_elut_loss = (
+                            sb_elut_loss + float(elution_listwise_weight) * sb_infonce_val
+                        )
+                sb_weighted = float(w_elut_sb) * sb_elut_loss
+            _backward(sb_weighted)
+            agg["loss_elution"] = agg.get("loss_elution", 0.0) + float(sb_elut_loss.detach().item())
+            agg["loss_total"] = agg.get("loss_total", 0.0) + float(sb_weighted.detach().item())
+            if sb_infonce_val is not None:
+                agg["loss_sb_infonce"] = float(sb_infonce_val.detach().item())
+            agg["sb_k_neg"] = float(shared_bank_batch.k_neg)
+            agg["sb_u_pair"] = float(len(shared_bank_batch.binding.unique_pairs))
+            agg["sb_u_pres"] = float(shared_bank_batch.pres_pair_idx.numel())
+            if shared_bank_engine is not None:
+                n_pushed = int(
+                    shared_bank_engine.update_hard_cache_from_scores(
+                        shared_bank_batch, sb_out["pair_max_pres_logit"]
+                    )
+                )
+                agg["sb_hard_pushed"] = float(n_pushed)
+                agg["sb_hard_assigned"] = float(shared_bank_batch.n_hard_assigned)
+                agg["sb_fresh_assigned"] = float(shared_bank_batch.n_fresh_assigned)
 
     # Deferred GPU metric accumulator + unified shared _encode_all pass across binding contrasts
     # (#230): cuts redundant encoder passes and replaces ~25 sequential .item() CUDA sync stalls
