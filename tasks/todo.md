@@ -13075,7 +13075,7 @@ Scope is the current V9 runner using PrestoV8 at f525e549, integrated on c17409d
 
 - [x] Attach residue buckets and row locations to their encoding. Pass the decoy layout explicitly through both bank branches, keep parent states available for MHC lookup and preserve plain mapping compatibility. Remove the mutable model-wide ID check. Prove checkpoint replay takes the packed path after another encode, with mixed lengths, repeated peptides, ordinary mapping reference, and output/parameter-gradient comparisons.
 - [x] Replace the candidate-by-padded-length-by-hidden tensor. Group pairs by peptide length, share the original soft core weights across equal lengths, and compute all windows with batched matrix products. Restore pair-major candidate order before allele interactions. Preserve the direct pocket projection, terminal adjacency, plain and rim-weighted flank means, 8-mer/long bulges, exact empty-flank gates and occupancy weights. Do not prune registers.
-- [ ] Check old-equation vs grouped outputs, ordering, gradient parity and absence of the expanded tensor, including mixed lengths to 42, alleles and chunked backward. Run ./lint.sh, targeted tests and serial ./test.sh. Document what changed and limitations. Publish the tested changes locally without disturbing unrelated work.
+- [x] Check old-equation vs grouped outputs, ordering, gradient parity and absence of the expanded tensor, including mixed lengths to 42, alleles and chunked backward. Run ./lint.sh, targeted tests and serial ./test.sh. Document what changed and limitations. Publish the tested changes locally without disturbing unrelated work.
 
 ### Integration check
 
@@ -13087,6 +13087,13 @@ Use Neon's checkpoint tensor arguments and precomputed groove surfaces from c174
 
 All three failures in the first serial run also fail on an untouched c17409da checkout. Keep their repairs separate from the register implementation.
 
-- [ ] Bring the existing one-field resolution guard and regression check over from 31c0e2a1. Reconcile the outdated single-chain test with the loader contract from the earlier integration, keeping no-chain rejection.
-- [ ] Route the isolated peptide profiler's backward pass through the trainer's scaled/unscaled loss helper. Preserve the no-independent-trainer test and the measured phase boundary.
-- [ ] Verify the original failures and full suite on the combined local branch, then record the results.
+- [x] Bring the existing one-field resolution guard and regression check over from 31c0e2a1. Reconcile the outdated single-chain test with the loader contract from the earlier integration, keeping no-chain rejection.
+- [x] Route the isolated peptide profiler's backward pass through the trainer's scaled/unscaled loss helper. Preserve the no-independent-trainer test and the measured phase boundary.
+- [x] Verify the original failures and full suite on the combined local branch, then record the results.
+
+### Review
+
+- Wave J still instantiates PrestoV8 under the V9 interface. The two changes touch three model files (+221 / −115), with 123 added regression-test lines. No learned parameters, assay endpoints, scoring definitions or negative counts changed in these two commits. The packed mapping owns the buckets during checkpoint replay. Grouped matrix products preserve the original soft interpolation at all lengths, including 9-mers. The ordinary flank means are two extra projection rows. The weighted rim path uses separate weights.
+- Compared four sliding variants against f525e549 with identical synthetic inputs, state dictionaries and seeds (372 candidate positions each across both classes). Maximum absolute FP32 differences were 1.08e-6 or less for outputs and 9.54e-7 or less for parameter gradients. CPU BF16 autocast returned identical sampled outputs. The largest individual gradient change was 0.0009765625, above the FP32 tolerance. Relative gradient L2 change was at most 0.013%. These checks do not establish GPU parity, convergence or speed.
+- Lint passed. The serial suite passed 1,261 tests with 27 warnings at a299f3e6. After incorporating the concurrent long-peptide sampling change 48d6464d, the shared-bank, tensor-collation, register and three baseline regression checks passed (23 tests) and lint passed again. The isolated projection also passed 39 focused tests and lint in the local assay-panel checkout a2079f6b.
+- The former full peptide copy would be 3.81 GiB for 200,000 candidates × 40 positions × 256 channels in BF16. This is a single avoided allocation. Grouped projections, permutations, register interactions and gradients still require memory. No H100 timing, peak-memory measurement, training run or held-out evaluation was performed for this change.
