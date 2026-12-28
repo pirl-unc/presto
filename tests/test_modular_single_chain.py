@@ -82,16 +82,18 @@ def test_assays_and_direct_pair_validation_remain_strict():
             unit="nM",
             identity_labels={},
         ).validate()
-    with pytest.raises(ValueError, match="paired TCR"):
-        replace(
-            single("tcr_a"),
-            endpoint="tcr_binding",
-            peptide="ACDEFGHIK",
-            mhc=(MHCInput(AA, AA),),
-            value=1,
-            unit="binary",
-            identity_labels={},
-        ).validate()
+    binding = replace(
+        single("tcr_a"),
+        endpoint="tcr_binding",
+        peptide="ACDEFGHIK",
+        mhc=(MHCInput(AA, AA),),
+        value=1,
+        unit="binary",
+        identity_labels={},
+    )
+    binding.validate()
+    with pytest.raises(ValueError, match="at least one TCR chain"):
+        replace(binding, tcr_a="", tcr_b="").validate()
 
 
 def test_mhc_bags_still_require_trained_internal_annotation_heads():
