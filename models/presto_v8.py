@@ -1943,7 +1943,11 @@ class _SlidingRegisterBindingHead(nn.Module):
         else:
             weights = core_w
         projected = layout.project(p_bank, weights)
-        core_h = projected[:, :m_slots] + self.core_slot_emb.weight.to(dtype=dt).unsqueeze(0)
+        # The embedding is tiny, but adding it in FP32 widens the entire
+        # [register, slot, channel] residual stream under BF16 autocast.
+        slot_dtype = torch.bfloat16 if projected.dtype == torch.bfloat16 else dt
+        slot_embedding = self.core_slot_emb.weight.to(dtype=slot_dtype)
+        core_h = projected[:, :m_slots] + slot_embedding
 
         # Only the compressed register outputs and small scalar metadata need
         # candidate order. The interaction and pooling below remain allele-specific.
@@ -2400,9 +2404,12 @@ class _SlidingRegisterBindingHead(nn.Module):
             torch.zeros_like(reg_entropy),
         )
 
-        z_bind_dt = z_cand.dtype
-        z_bind = torch.zeros((n_pairs, d), device=dev, dtype=z_bind_dt).index_add_(
-            0, c_pair_t, (reg_w.to(dtype=z_bind_dt).unsqueeze(-1) * z_cand).to(dtype=z_bind_dt)
+        # Accumulate the posterior expectation in FP32. Rounding each weight
+        # before summation can erase small contributions on long peptides.
+        z_bind = (
+            torch.zeros((n_pairs, d), device=dev, dtype=torch.float32)
+            .index_add_(0, c_pair_t, reg_w.unsqueeze(-1) * z_cand)
+            .to(dtype=z_cand.dtype)
         )
         # Project candidate register weights back onto peptide positions -> contiguous pos_w
         span_box = layout.expand(in_core).float() / clens_f.unsqueeze(1).clamp_min(1.0)

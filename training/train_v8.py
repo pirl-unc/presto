@@ -168,7 +168,7 @@ def heteroscedastic_tobit_loss(
 
     out = torch.where(qual_code < 0, left_nll, exact_nll)
     out = torch.where(qual_code > 0, right_nll, out)
-    return out.to(dtype=mu.dtype)
+    return out
 
 
 def _within_study_pearson_terms(
@@ -198,7 +198,7 @@ def _within_study_pearson_terms(
         terms.append((1.0 - corr) * is_valid)
     if not terms:
         return None, 0
-    return torch.stack(terms).sum().to(dtype=preds.dtype), len(terms)
+    return torch.stack(terms).sum(), len(terms)
 
 
 def _implied_lod_margin_terms(
@@ -854,8 +854,9 @@ def _compute_v8_chunk(
         collated=collated_batch,
         return_shared_bank_cache=shared_bank_batch is not None,
     )
-    mu: torch.Tensor = b["primary_mu"]
-    lv: torch.Tensor = b["primary_log_var"]
+    # Leave dense model activations in AMP, but construct targets and losses in FP32.
+    mu: torch.Tensor = b["primary_mu"].float()
+    lv: torch.Tensor = b["primary_log_var"].float()
     dev, dt = mu.device, mu.dtype
 
     aff_i: list[int] = []
@@ -1357,7 +1358,7 @@ def _compute_v8_chunk(
                 sb_scores_out.append(sb_out["pair_max_pres_logit"])
             pos_idx_sb = sb_out["pos_row_indices"]
             pos_mu_sb = mu.index_select(0, pos_idx_sb)
-            neg_mu_sb = sb_out["neg_obs_logits"]
+            neg_mu_sb = sb_out["neg_obs_logits"].float()
             valid_sb = sb_out["pos_neg_valid"]
             w_neg_sb = sb_out["pos_neg_weight"].to(dtype=neg_mu_sb.dtype)
             neg_bce_sb = F.binary_cross_entropy_with_logits(
@@ -3370,7 +3371,7 @@ def compute_v8_fast_peptide_ms_loss(
     if not rows:
         return None, {}
     out = model.forward_peptide_ms_batch(rows)
-    mu: torch.Tensor = out["primary_mu"]
+    mu: torch.Tensor = out["primary_mu"].float()
     dev = mu.device
     dt = mu.dtype
 
@@ -3653,8 +3654,8 @@ def train_step_v8(
                     pair_chunk_size=pair_chunk_sz,
                     pres_chunk_size=pres_chunk_sz,
                 )
-                pos_mu_sb: torch.Tensor = pos_out_sb["primary_mu"]
-                neg_mu_sb: torch.Tensor = sb_out["neg_obs_logits"]
+                pos_mu_sb: torch.Tensor = pos_out_sb["primary_mu"].float()
+                neg_mu_sb: torch.Tensor = sb_out["neg_obs_logits"].float()
                 valid_sb: torch.Tensor = sb_out["pos_neg_valid"]
                 w_neg_sb = sb_out["pos_neg_weight"].to(dtype=neg_mu_sb.dtype)
                 neg_bce_sb = F.binary_cross_entropy_with_logits(
@@ -4007,14 +4008,8 @@ def train_step_v8(
         grad_scaler.unscale_(optimizer)
     agg.update(v8_stage_grad_norms(model))
     gnorm_t = torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
-    if has_grad:
-        if use_scaler and grad_scaler is not None:
-            grad_scaler.step(optimizer)
-            grad_scaler.update()
-        else:
-            optimizer.step()
-
-    # ONE single bulk GPU->CPU metric transfer for the entire step (including gnorm & aux losses)
+    # Reuse the existing metric transfer to validate unscaled steps before any
+    # optimizer state changes. FP16 GradScaler retains its own overflow handling.
     deferred_gpu["gnorm"] = gnorm_t.detach().float().reshape(())
     if deferred_total_terms:
         deferred_gpu["_aux_total_add"] = torch.stack(deferred_total_terms).sum()
@@ -4026,6 +4021,19 @@ def train_step_v8(
                 agg["loss_total"] = agg.get("loss_total", 0.0) + float(dv)
             else:
                 agg[dk] = float(dv)
+
+    if has_grad:
+        if use_scaler and grad_scaler is not None:
+            grad_scaler.step(optimizer)
+            grad_scaler.update()
+        else:
+            if not math.isfinite(agg["gnorm"]) or not math.isfinite(agg.get("loss_total", 0.0)):
+                optimizer.zero_grad(set_to_none=True)
+                raise FloatingPointError(
+                    f"Nonfinite training step before optimizer update "
+                    f"(loss={agg.get('loss_total')}, gradient norm={agg['gnorm']})"
+                )
+            optimizer.step()
 
     if famo_balancer is not None:
         fl = {fam: agg[f"loss_{fam}"] for fam in famo_balancer.families if f"loss_{fam}" in agg}
