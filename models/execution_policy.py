@@ -34,6 +34,7 @@ from torch.nn import functional as F
 
 PEPTIDE_BUCKETS: tuple[int, ...] = (16, 24, 32, 40)
 AUX_SEQ_BUCKETS: tuple[int, ...] = (16, 32, 64, 96, 128, 256, 512)
+CUDA_GROUPED_MM_MAX_GROUPS: int = 1024
 
 
 def _align_int(value: float, multiple: int, *, minimum: int, maximum: int) -> int:
@@ -789,7 +790,7 @@ class HardwareRuntimePlanner:
             )
             init_cap = _align_int(raw_cap, 32, minimum=64, maximum=16384)
             if vpw >= 60.0:
-                fuse_max = 8192 if vpw >= 110.0 else 4096
+                fuse_max = 8192 if vpw >= 110.0 else 6400
                 sb_pair, sb_pres, sb_cand, sb_skip = 8192, 131072, 49152, 32768
             elif vpw >= 30.0:
                 sb_pair, sb_pres, sb_cand, sb_skip, fuse_max = 6144, 65536, 24576, 0, 0
@@ -1156,6 +1157,7 @@ class V8CompileRegistry:
 
 __all__ = [
     "AUX_SEQ_BUCKETS",
+    "CUDA_GROUPED_MM_MAX_GROUPS",
     "PEPTIDE_BUCKETS",
     "BindingComputePolicy",
     "FixedBucketPadder",

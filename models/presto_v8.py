@@ -58,6 +58,7 @@ from .encoders import SequenceEncoder
 from .erap_kinetics import MechanisticERAPModule
 from .lab_digestion import LabDigestionHead, is_mapp_proteasome_observation
 from .execution_policy import (
+    CUDA_GROUPED_MM_MAX_GROUPS,
     FixedBucketPadder,
     HardwareRuntimePlanner,
     TrainingExecutionPlan,
@@ -662,16 +663,13 @@ def _can_use_cuda_grouped_mm(
     k_dim: int,
     n_groups: int,
     cnt: int,
-    *,
-    total_groups: int = 0,
 ) -> bool:
     if (
         device.type != "cuda"
         or dtype not in (torch.bfloat16, torch.float16)
         or (k_dim % 16) != 0
         or n_groups <= 0
-        or n_groups > 512
-        or total_groups > 8192
+        or n_groups > CUDA_GROUPED_MM_MAX_GROUPS
         or cnt < max(64, 4 * n_groups)
     ):
         return False
@@ -688,6 +686,10 @@ def _effective_grouped_mm_dtype(tensor: torch.Tensor) -> torch.dtype:
 def _call_grouped_mm(mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
     gmm = getattr(F, "grouped_mm", None) or getattr(torch, "_grouped_mm", None)
     assert gmm is not None
+    if offs.numel() > CUDA_GROUPED_MM_MAX_GROUPS:
+        raise ValueError(
+            f"grouped_mm got {offs.numel()} groups (> {CUDA_GROUPED_MM_MAX_GROUPS} kernel limit)"
+        )
     if mat_b.dtype != mat_a.dtype:
         mat_b = mat_b.to(dtype=mat_a.dtype)
     return gmm(mat_a, mat_b, offs=offs)
@@ -815,9 +817,7 @@ class _DirectPocketBilinearModule(nn.Module):
         cnt, m_slots, r_dim = pc_ch.shape
         n_al = m_slot_t.size(0)
         g_dim = m_slot_t.size(3)
-        if _can_use_cuda_grouped_mm(
-            pc_ch.device, gmm_dt, r_dim, n_al, cnt, total_groups=m_slots * n_al
-        ):
+        if _can_use_cuda_grouped_mm(pc_ch.device, gmm_dt, r_dim, n_al, cnt):
             self._last_used_grouped_mm = True
             dev = pc_ch.device
             perm = torch.argsort(al_ch)
@@ -829,14 +829,37 @@ class _DirectPocketBilinearModule(nn.Module):
             ms_use = (F.pad(m_slot_t, (0, g_pad - g_dim)) if g_pad > g_dim else m_slot_t).to(
                 dtype=gmm_dt
             )
-            pc_flat = pc_sorted.transpose(0, 1).contiguous().reshape(m_slots * cnt, r_dim)
-            ms_b = ms_use.transpose(0, 1).contiguous().reshape(m_slots * n_al, r_dim, g_pad)
-            offs_all = (
-                offs_c.unsqueeze(0)
-                + (torch.arange(m_slots, device=dev, dtype=torch.int32) * cnt).unsqueeze(1)
-            ).reshape(-1)
-            e_flat = _call_grouped_mm(pc_flat, ms_b, offs_all)
-            e_cmg_s = e_flat.view(m_slots, cnt, g_pad)[:, :, :g_dim].transpose(0, 1).contiguous()
+            if m_slots * n_al <= CUDA_GROUPED_MM_MAX_GROUPS:
+                pc_flat = pc_sorted.transpose(0, 1).contiguous().reshape(m_slots * cnt, r_dim)
+                ms_b = ms_use.transpose(0, 1).contiguous().reshape(m_slots * n_al, r_dim, g_pad)
+                offs_all = (
+                    offs_c.unsqueeze(0)
+                    + (torch.arange(m_slots, device=dev, dtype=torch.int32) * cnt).unsqueeze(1)
+                ).reshape(-1)
+                e_flat = _call_grouped_mm(pc_flat, ms_b, offs_all)
+                e_cmg_s = (
+                    e_flat.view(m_slots, cnt, g_pad)[:, :, :g_dim].transpose(0, 1).contiguous()
+                )
+            else:
+                # Tile across core slots so every grouped_mm call stays <= 1024 groups
+                slot_step = max(1, CUDA_GROUPED_MM_MAX_GROUPS // n_al)
+                pc_t = pc_sorted.transpose(0, 1).contiguous()
+                ms_t = ms_use.transpose(0, 1).contiguous()
+                e_parts: list[torch.Tensor] = []
+                for s0 in range(0, m_slots, slot_step):
+                    s1 = min(m_slots, s0 + slot_step)
+                    k_s = s1 - s0
+                    offs_s = (
+                        offs_c.unsqueeze(0)
+                        + (torch.arange(k_s, device=dev, dtype=torch.int32) * cnt).unsqueeze(1)
+                    ).reshape(-1)
+                    ef_s = _call_grouped_mm(
+                        pc_t[s0:s1].reshape(k_s * cnt, r_dim),
+                        ms_t[s0:s1].reshape(k_s * n_al, r_dim, g_pad),
+                        offs_s,
+                    )
+                    e_parts.append(ef_s.view(k_s, cnt, g_pad)[:, :, :g_dim])
+                e_cmg_s = torch.cat(e_parts, dim=0).transpose(0, 1).contiguous()
             e_cmg_s = e_cmg_s * inv_sr
             tail_fn = (
                 self._compiled_tail
@@ -2356,9 +2379,7 @@ class _SlidingRegisterBindingHead(nn.Module):
                 cnt = hc_ch.size(0)
                 n_src = v_al_t_in.size(0)
                 gmm_dt = _effective_grouped_mm_dtype(hc_ch)
-                if _can_use_cuda_grouped_mm(
-                    hc_ch.device, gmm_dt, self.r_dim, n_src, cnt, total_groups=self.n_ch * n_src
-                ):
+                if _can_use_cuda_grouped_mm(hc_ch.device, gmm_dt, self.r_dim, n_src, cnt):
                     self._last_softpocket_used_grouped_mm = True
                     pre_fn = (
                         self._compiled_softpocket_pre
@@ -2382,29 +2403,56 @@ class _SlidingRegisterBindingHead(nn.Module):
                     v_use = (
                         F.pad(v_al_t_in, (0, k_pad - k_dim)) if k_pad > k_dim else v_al_t_in
                     ).to(dtype=gmm_dt)
-                    u_flat = (
-                        u_s.permute(2, 0, 1, 3)
-                        .contiguous()
-                        .reshape(self.n_ch * cnt * m_slots, self.r_dim)
-                    )
-                    v_b = (
-                        v_use.permute(1, 0, 2, 3)
-                        .contiguous()
-                        .reshape(self.n_ch * n_src, self.r_dim, k_pad)
-                    )
-                    offs_all = (
-                        offs_m.unsqueeze(0)
-                        + (
-                            torch.arange(self.n_ch, device=dev, dtype=torch.int32) * (cnt * m_slots)
-                        ).unsqueeze(1)
-                    ).reshape(-1)
-                    e_flat = _call_grouped_mm(u_flat, v_b, offs_all)
-                    e_mat_s = (
-                        e_flat.view(self.n_ch, cnt, m_slots, k_pad)[..., :k_dim]
-                        .permute(1, 2, 3, 0)
-                        .contiguous()
-                        * inv_sr
-                    )
+                    if self.n_ch * n_src <= CUDA_GROUPED_MM_MAX_GROUPS:
+                        u_flat = (
+                            u_s.permute(2, 0, 1, 3)
+                            .contiguous()
+                            .reshape(self.n_ch * cnt * m_slots, self.r_dim)
+                        )
+                        v_b = (
+                            v_use.permute(1, 0, 2, 3)
+                            .contiguous()
+                            .reshape(self.n_ch * n_src, self.r_dim, k_pad)
+                        )
+                        offs_all = (
+                            offs_m.unsqueeze(0)
+                            + (
+                                torch.arange(self.n_ch, device=dev, dtype=torch.int32)
+                                * (cnt * m_slots)
+                            ).unsqueeze(1)
+                        ).reshape(-1)
+                        e_flat = _call_grouped_mm(u_flat, v_b, offs_all)
+                        e_mat_s = (
+                            e_flat.view(self.n_ch, cnt, m_slots, k_pad)[..., :k_dim]
+                            .permute(1, 2, 3, 0)
+                            .contiguous()
+                            * inv_sr
+                        )
+                    else:
+                        # Tile across channels so every grouped_mm call stays <= 1024 groups
+                        ch_step = max(1, CUDA_GROUPED_MM_MAX_GROUPS // n_src)
+                        u_c = u_s.permute(2, 0, 1, 3).contiguous()
+                        v_c = v_use.permute(1, 0, 2, 3).contiguous()
+                        e_parts_ch: list[torch.Tensor] = []
+                        for c0 in range(0, self.n_ch, ch_step):
+                            c1 = min(self.n_ch, c0 + ch_step)
+                            k_c = c1 - c0
+                            offs_ch = (
+                                offs_m.unsqueeze(0)
+                                + (
+                                    torch.arange(k_c, device=dev, dtype=torch.int32)
+                                    * (cnt * m_slots)
+                                ).unsqueeze(1)
+                            ).reshape(-1)
+                            ef_c = _call_grouped_mm(
+                                u_c[c0:c1].reshape(k_c * cnt * m_slots, self.r_dim),
+                                v_c[c0:c1].reshape(k_c * n_src, self.r_dim, k_pad),
+                                offs_ch,
+                            )
+                            e_parts_ch.append(ef_c.view(k_c, cnt, m_slots, k_pad)[..., :k_dim])
+                        e_mat_s = (
+                            torch.cat(e_parts_ch, dim=0).permute(1, 2, 3, 0).contiguous() * inv_sr
+                        )
                     p_s, h_s = post_fn(hc_s, e_mat_s, al_s, cg_w_al_in, sal_al_in, cg_w_in)
                     inv_perm = torch.empty_like(perm)
                     inv_perm[perm] = torch.arange(cnt, device=dev)

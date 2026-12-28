@@ -196,9 +196,9 @@ def test_hardware_planner_matrix_monotonicity_and_precision_gating() -> None:
     assert h100_m.sb_pair_chunk_size == 8192
     assert h100_m.sb_cand_budget == 49152
     assert h100_m.sb_skip_ckpt_budget == 32768
-    assert h100_m.fuse_shared_bank_phase_a_max_rows == 4096
-    assert h100_m.should_fuse_shared_bank_phase_a(2048, 1)
-    assert not h100_m.should_fuse_shared_bank_phase_a(4400, 1)
+    assert h100_m.fuse_shared_bank_phase_a_max_rows == 6400
+    assert h100_m.should_fuse_shared_bank_phase_a(5866, 1)
+    assert not h100_m.should_fuse_shared_bank_phase_a(8000, 1)
     assert not h100_m.should_fuse_shared_bank_phase_a(2048, 2)
     assert h100_m.initial_micro_cap == 10240
     assert h100_m.aimd_target_high == 0.92
@@ -549,3 +549,108 @@ def test_resolve_binding_compute_policy_backward_compat_and_width_scaling() -> N
     p_cpu_wide = resolve_binding_compute_policy("cpu", d_model=384, n_layers=6)
     assert p_cpu_1arg.sliding_pocket_chunk_train == p_cpu_wide.sliding_pocket_chunk_train == 1024
     assert p_cpu_1arg.sdpa_align_multiple == 8
+
+
+def test_grouped_mm_tiled_above_1024_groups_exact_parity() -> None:
+    """Both direct_bilinear and softpocket tile grouped_mm cleanly whenever total_groups > 1024."""
+    from presto.models import presto_v8 as pv8
+
+    def _ref_grouped_mm(
+        mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Tensor
+    ) -> torch.Tensor:
+        assert offs.numel() <= pv8.CUDA_GROUPED_MM_MAX_GROUPS, (
+            f"Exceeded 1024 grouped_mm limit: {offs.numel()}"
+        )
+        out_parts: list[torch.Tensor] = []
+        prev = 0
+        for g_i, end_t in enumerate(offs.tolist()):
+            end = int(end_t)
+            if end > prev:
+                out_parts.append(mat_a[prev:end] @ mat_b[g_i])
+            prev = end
+        return torch.cat(out_parts, dim=0)
+
+    torch.manual_seed(99)
+    # 300 alleles (>256 -> 4*300=1200 > 1024 in softpocket and 9*300=2700 > 1024 in bilinear!)
+    n_al = 300
+    n_pairs = 600
+    max_p = 10
+    d = 32
+    n_grid = 20
+
+    # 1. DirectPocketBilinearModule tiled vs eager parity
+    db = pv8._DirectPocketBilinearModule(d, n_core_slots=9, n_grid=n_grid, rank=16).eval()
+    core_w = torch.softmax(torch.randn(n_pairs, 9, max_p), dim=-1)
+    p_raw = torch.randint(1, 21, (n_pairs, max_p))
+    g_aa = torch.randint(0, 21, (n_al, n_grid))
+    pair_idx = torch.arange(n_pairs, dtype=torch.long)
+    al_idx = torch.arange(n_pairs, dtype=torch.long) % n_al
+    # Leave some alleles empty too to exercise empty-group tiling!
+    al_idx[al_idx == 0] = 1
+    al_idx[al_idx == 150] = 151
+    al_idx[al_idx == 299] = 298
+
+    with torch.no_grad():
+        z_eager, e_eager = db(core_w, p_raw, g_aa, pair_idx, al_idx)
+        assert not db._last_used_grouped_mm
+        with (
+            patch.object(pv8, "_can_use_cuda_grouped_mm", return_value=True),
+            patch.object(pv8, "_call_grouped_mm", side_effect=_ref_grouped_mm),
+        ):
+            z_gmm, e_gmm = db(core_w, p_raw, g_aa, pair_idx, al_idx)
+            assert db._last_used_grouped_mm
+    assert torch.allclose(z_eager, z_gmm, atol=1e-5, rtol=1e-4)
+    assert torch.allclose(e_eager, e_gmm, atol=1e-5, rtol=1e-4)
+
+    # 2. _SlidingRegisterBindingHead softpocket tiled vs eager parity
+    sl = pv8._SlidingRegisterBindingHead(
+        d_model=d,
+        n_heads=4,
+        d_ff=64,
+        dropout=0.0,
+        mode="softpocket",
+        n_grid=n_grid,
+        n_ch=4,
+        direct_pocket_bilinear=True,
+        direct_bilinear_rank=16,
+    ).eval()
+    peptides = ["GILGFVFTL"] * n_pairs
+    p_bank = torch.randn(n_pairs, max_p, d)
+    g_ctx = torch.randn(n_al, 2 * d)
+    g_grid = torch.randn(n_al, n_grid, d)
+    g_bank = torch.empty((n_al, 0, d))
+    g_pad = torch.ones((n_al, 0), dtype=torch.bool)
+    beta_p = torch.ones(n_pairs)
+    with torch.no_grad():
+        out_eager = sl(
+            peptides,
+            p_bank,
+            g_ctx,
+            g_grid,
+            g_bank,
+            g_pad,
+            al_idx,
+            beta_p,
+            p_raw_ids=p_raw,
+            g_aa_ids=g_aa,
+        )
+        assert not sl._last_softpocket_used_grouped_mm
+        with (
+            patch.object(pv8, "_can_use_cuda_grouped_mm", return_value=True),
+            patch.object(pv8, "_call_grouped_mm", side_effect=_ref_grouped_mm),
+        ):
+            out_gmm = sl(
+                peptides,
+                p_bank,
+                g_ctx,
+                g_grid,
+                g_bank,
+                g_pad,
+                al_idx,
+                beta_p,
+                p_raw_ids=p_raw,
+                g_aa_ids=g_aa,
+            )
+            assert sl._last_softpocket_used_grouped_mm
+    assert torch.allclose(out_eager["z_bind"], out_gmm["z_bind"], atol=1e-5, rtol=1e-4)
+    assert torch.allclose(out_eager["boltzmann_fe"], out_gmm["boltzmann_fe"], atol=1e-5, rtol=1e-4)
