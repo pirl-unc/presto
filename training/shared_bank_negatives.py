@@ -33,6 +33,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import math
 import random
+import zlib
 import threading
 from typing import Any
 
@@ -322,6 +323,7 @@ class SharedBankNegativeEngine:
         k_hard: int = 8,
         bank_size_per_class: int = 56,
         n_disjoint_sets: int = 500,
+        n_sub_banks: int = 4,
         hard_cache_max_alleles: int = 4096,
         hard_cache_ring_size: int = 64,
         hard_push_topk_per_allele: int = 6,
@@ -335,6 +337,7 @@ class SharedBankNegativeEngine:
         self.k_hard = int(k_hard)
         self.bank_size_per_class = max(int(bank_size_per_class), int(k_neg))
         self.n_disjoint_sets = max(1, int(n_disjoint_sets))
+        self.n_sub_banks = max(1, int(n_sub_banks))
         self.hard_push_topk_per_allele = max(1, int(hard_push_topk_per_allele))
         self.hard_cache = HardDecoyReplayCache(
             max_alleles=hard_cache_max_alleles,
@@ -472,54 +475,83 @@ class SharedBankNegativeEngine:
         n_pos = len(pos_row_indices)
         k_neg = self.k_neg
 
-        # Collect per-allele positive I/L keys in this batch to strictly prevent false negatives
+        # Collect per-allele positive I/L keys + deterministic allele-sharded sub-bank IDs
+        # so positives sharing an allele share the exact same bank (keeping U_pair compact)
+        # while the batch as a whole sweeps n_sub_banks x bank_size unique decoy peptides
+        # (~896/step for MS flyability & flank encoders instead of 112/step!).
         allele_pos_il: dict[tuple[str, str, bool | None], set[str]] = {}
-        group_pos_slots: dict[tuple[str, str], list[int]] = {}
+        slot_sub_bank: list[int] = [0] * n_pos
+        group_sub_keys: set[tuple[str, str, int]] = set()
+        n_sb = self.n_sub_banks
         for slot_i, r_i in enumerate(pos_row_indices):
             row = rows[r_i]
             ik = _il_key(row.peptide)
             mhc_class = self.otf._row_mhc_class(row)
             prot_key = self.otf._resolve_proteome_key(row)
-            group_pos_slots.setdefault((mhc_class, prot_key), []).append(slot_i)
+            min_ak: tuple[str, str, bool | None] | None = None
             for m in row.mhc:
                 ak = (m.groove1, m.groove2, m.grooves_on_same_chain)
                 allele_pos_il.setdefault(ak, set()).add(ik)
+                if min_ak is None or (ak[0], ak[1]) < (min_ak[0], min_ak[1]):
+                    min_ak = ak
+            sb_id = (
+                int(zlib.crc32(f"{min_ak[0]}|{min_ak[1]}".encode()) % n_sb)
+                if (min_ak is not None and n_sb > 1)
+                else 0
+            )
+            slot_sub_bank[slot_i] = sb_id
+            group_sub_keys.add((mhc_class, prot_key, sb_id))
 
-        # Draw rotating disjoint bank per (mhc_class, prot_key)
-        group_banks: dict[tuple[str, str], list[BankDecoyEntry]] = {}
-        for gk, _slots in group_pos_slots.items():
-            mhc_class, prot_key = gk
-            group_banks[gk] = self._draw_rotating_bank(
+        # Draw distinct rotating disjoint sub-banks per (mhc_class, prot_key, sub_bank_id)
+        group_banks: dict[tuple[str, str, int], list[BankDecoyEntry]] = {}
+        seen_by_cls_prot: dict[tuple[str, str], set[str]] = {}
+        for mhc_class, prot_key, sb_id in sorted(group_sub_keys):
+            used_set = seen_by_cls_prot.setdefault((mhc_class, prot_key), set())
+            b_list = self._draw_rotating_bank(
                 mhc_class,
                 prot_key,
                 rng,
                 set_idx=set_idx,
                 target_size=self.bank_size_per_class,
-                exclude_il=set(),
+                exclude_il=used_set,
             )
+            # Fall back cleanly without cross-sub-bank exclusion on tiny unit-test proteomes
+            if len(b_list) < k_neg:
+                b_list = self._draw_rotating_bank(
+                    mhc_class,
+                    prot_key,
+                    rng,
+                    set_idx=set_idx,
+                    target_size=self.bank_size_per_class,
+                    exclude_il=set(),
+                )
+            used_set.update(e.il_key for e in b_list)
+            group_banks[(mhc_class, prot_key, sb_id)] = b_list
 
-        # Resolve per-decoy weight schedule matching OTF sampler
+        # Resolve per-decoy weight schedule matching OTF sampler.
+        # NOTE: otf.augment_batch ALREADY applied matched_flank_dropout_p (N/C independently) and
+        # matched_expression_dropout_p to parent positives before build_collated_bank is called!
+        # Mirror parent N/C flanks & expression presence verbatim with ZERO second dropout roll so
+        # positives and decoys have exact 1:1 identical missingness (preventing flank shortcuts!).
         fresh_w = float(self.otf.effective_decoy_weight(step=step, total_steps=total_steps))
         hard_w = float(self.otf.hard_negative_weight)
         eff_k_hard = min(self.k_hard, k_neg)
         expr_idx = self.otf.source_expression_index
-        expr_drop_p = float(self.otf.matched_expression_dropout_p) if training else 0.0
-        flank_drop_p = float(self.otf.matched_flank_dropout_p) if training else 0.0
         mirror_flank = bool(self.otf.mirror_parent_flank_missingness)
 
         # Unique lookup tables built in one linear pass
         decoy_to_idx: dict[tuple[str, str, str, bool, bool, str], int] = {}
         unique_decoys: list[BankDecoyEntry] = []
 
-        def _intern_decoy(entry: BankDecoyEntry, *, mask_flanks: bool) -> int:
-            if mask_flanks:
+        def _intern_decoy(entry: BankDecoyEntry, *, mask_n: bool, mask_c: bool) -> int:
+            if mask_n or mask_c:
                 e = BankDecoyEntry(
                     peptide=entry.peptide,
                     il_key=entry.il_key,
-                    source_n="",
-                    source_c="",
-                    n_terminus=False,
-                    c_terminus=False,
+                    source_n="" if mask_n else entry.source_n,
+                    source_c="" if mask_c else entry.source_c,
+                    n_terminus=False if mask_n else entry.n_terminus,
+                    c_terminus=False if mask_c else entry.c_terminus,
                     protein_id=entry.protein_id,
                     species=entry.species,
                     source_localization=entry.source_localization,
@@ -616,7 +648,7 @@ class SharedBankNegativeEngine:
             row = rows[r_i]
             mhc_class = self.otf._row_mhc_class(row)
             prot_key = self.otf._resolve_proteome_key(row)
-            bank = group_banks.get((mhc_class, prot_key), ())
+            bank = group_banks.get((mhc_class, prot_key, slot_sub_bank[slot_i]), ())
 
             # Alleles in this positive's bag + forbidden positive I/L keys
             bag_al_ids: list[int] = []
@@ -677,8 +709,12 @@ class SharedBankNegativeEngine:
                     used_il.add(cand_e.il_key)
                     chosen.append((cand_e, False))
 
-            parent_has_flanks = bool(row.context.source_n or row.context.source_c)
-            mask_flanks_base = mirror_flank and not parent_has_flanks
+            mask_n = (
+                mirror_flank and not bool(row.context.source_n) and not bool(row.context.n_terminus)
+            )
+            mask_c = (
+                mirror_flank and not bool(row.context.source_c) and not bool(row.context.c_terminus)
+            )
             is_endog_f = 0.0 if row.context.delivery in ("peptide", "preformed_pmhc") else 1.0
             rep_b = row_base_ctx_rep[r_i]
             rep_m = row_ms_ctx_rep[r_i]
@@ -691,12 +727,10 @@ class SharedBankNegativeEngine:
                 expr_idx is not None
                 and parent_expr_key is not None
                 and row.context.source_expression is not None
-                and (expr_drop_p <= 0.0 or rng.random() >= expr_drop_p)
             )
 
             for j, (entry, is_hard) in enumerate(chosen):
-                mask_f = mask_flanks_base or (flank_drop_p > 0.0 and rng.random() < flank_drop_p)
-                di = _intern_decoy(entry, mask_flanks=mask_f)
+                di = _intern_decoy(entry, mask_n=mask_n, mask_c=mask_c)
                 dec_e = unique_decoys[di]
 
                 # Source expression value (exact match to OTF sampler!)

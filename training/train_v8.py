@@ -668,8 +668,11 @@ def _build_v8_plan(
         sb_valid_f = shared_bank_batch.pos_neg_valid.to(dtype=torch.float32)
         sb_w_total = float((shared_bank_batch.pos_neg_weight.float() * sb_valid_f).sum().item())
         k_neg_sb = max(1, int(shared_bank_batch.k_neg))
-        ref_scale = 10.0 / max(10.0, float(k_neg_sb))
-        elut_w_eff = max(1e-6, float(elut_w) + sb_w_total * ref_scale)
+        # Exact 10:1 total BCE odds parity with legacy OTF (2 same-protein in main_batch +
+        # 8.0/k_neg scaled across k_neg=50/64 diverse shared-bank negatives), while keeping
+        # full (k_neg + 1)-way Listwise InfoNCE for deep extreme-tail ranking pressure!
+        sb_bce_scale = 8.0 / max(8.0, float(k_neg_sb))
+        elut_w_eff = max(1e-6, float(elut_w) + sb_w_total * sb_bce_scale)
     else:
         elut_w_eff = float(elut_w)
 
@@ -1364,14 +1367,12 @@ def _compute_v8_chunk(
                 neg_prob_sb = torch.sigmoid(neg_mu_sb.detach()).clamp_min(1e-4)
                 neg_bce_sb = neg_bce_sb * (neg_prob_sb ** float(neg_focal_gamma))
             valid_f_sb = valid_sb.to(dtype=neg_mu_sb.dtype)
-            sb_w_eff = w_neg_sb * valid_f_sb
+            k_neg_sb = max(1, int(neg_mu_sb.size(1)))
+            sb_bce_scale = 8.0 / max(8.0, float(k_neg_sb))
+            sb_w_eff = w_neg_sb * valid_f_sb * sb_bce_scale
             sb_neg_bce_sum = (neg_bce_sb * sb_w_eff).sum()
             sb_w_total = float(sb_w_eff.sum().detach().item())
-            k_neg_sb = max(1, int(neg_mu_sb.size(1)))
-            # Exact Bayes 1:K_neg stationary odds (-log(K_neg)) while preserving 10:1 multitask
-            # gradient norm scale (denom ~ N_pos * (1 + min(K_neg, 10)))!
-            ref_scale = 10.0 / max(10.0, float(k_neg_sb))
-            eff_denom = max(1e-6, float(plan.elut_w) + sb_w_total * ref_scale)
+            eff_denom = max(1e-6, float(plan.elut_w) + sb_w_total)
             e_loss = ((bce * w_t).sum() + sb_neg_bce_sum) / eff_denom
             if elution_listwise_weight > 0.0:
                 has_any_sb = valid_sb.any(dim=1)
@@ -3646,7 +3647,9 @@ def train_step_v8(
                     neg_prob_sb = torch.sigmoid(neg_mu_sb.detach()).clamp_min(1e-4)
                     neg_bce_sb = neg_bce_sb * (neg_prob_sb ** float(neg_focal_gamma))
                 valid_f_sb = valid_sb.to(dtype=neg_mu_sb.dtype)
-                sb_w_eff = w_neg_sb * valid_f_sb
+                k_neg_sb = max(1, int(neg_mu_sb.size(1)))
+                sb_bce_scale = 8.0 / max(8.0, float(k_neg_sb))
+                sb_w_eff = w_neg_sb * valid_f_sb * sb_bce_scale
                 eff_denom_sb = max(1e-6, float(plan.elut_w_eff))
                 sb_elut_loss = (neg_bce_sb * sb_w_eff).sum() / eff_denom_sb
                 sb_infonce_val: torch.Tensor | None = None

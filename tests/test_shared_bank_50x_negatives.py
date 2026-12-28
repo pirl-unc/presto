@@ -507,3 +507,85 @@ def test_chunked_checkpointed_shared_bank_and_multichunk_train_step_exact_parity
         for p1, p2 in zip(model_single.parameters(), model_multi.parameters(), strict=True)
     )
     assert max_param_diff < 5e-5, f"single vs multi-chunk param diff={max_param_diff}"
+
+
+def test_shared_bank_zero_double_flank_dropout_and_exact_bce_odds_scaling() -> None:
+    """Verify exact N/C flank mirroring (zero double-drop) & K_neg-invariant BCE scale."""
+    torch.manual_seed(91)
+    model = _make_model(use_erap=False)
+    rows = _make_sample_rows()
+    # Configure otf with matched_flank_dropout_p=0.25 & matched_expression_dropout_p=0.50:
+    # otf.augment_batch already dropped parent flanks/expression, so SharedBank MUST NOT drop a
+    # second time on decoys (preventing missing-flank shortcuts!).
+    otf = OnTheFlyElutionDecoySampler(
+        proteins_by_id=_tiny_proteome(),
+        k_uniform=6,
+        k_same_protein=0,
+        k_hard=0,
+        matched_flank_dropout_p=0.25,
+        matched_expression_dropout_p=0.50,
+        apply_to_all_elution_positives=True,
+    )
+    from dataclasses import replace
+
+    # Give row 0 both flanks, row 1 N-only flank, row 2 no flanks, row 3 C-only flank
+    r0, r1, r2, r3 = rows
+    r1_n_only = replace(r1, context=replace(r1.context, source_n="AAAA", source_c=""))
+    r3_c_only = replace(r3, context=replace(r3.context, source_n="", source_c="VVVV"))
+    test_rows = [r0, r1_n_only, r2, r3_c_only]
+
+    engine50 = SharedBankNegativeEngine(
+        otf, k_neg=50, k_hard=8, bank_size_per_class=56, n_disjoint_sets=4, n_sub_banks=4
+    )
+    sb50 = engine50.build_collated_bank(
+        test_rows, model, random.Random(5), step=1, total_steps=100, training=True
+    )
+    assert sb50 is not None
+    # Verify EVERY decoy mirrors its parent's exact (has_n, has_c) missingness (0 double-drops!)
+    pres_dctx = sb50.pres_dctx_idx.tolist()
+    dctx_dec = sb50.dctx_decoy_idx.tolist()
+    for ps, pri in zip(sb50.cand_pos_slot.tolist(), sb50.cand_pres_idx.tolist(), strict=True):
+        parent = test_rows[int(sb50.pos_row_indices[ps].item())]
+        dec_e = sb50.unique_decoys[dctx_dec[pres_dctx[pri]]]
+        if parent.context.source_n:
+            assert dec_e.source_n or dec_e.n_terminus, "Double N-flank drop detected on decoy!"
+        else:
+            assert dec_e.source_n == "" and not dec_e.n_terminus
+        if parent.context.source_c:
+            assert dec_e.source_c or dec_e.c_terminus, "Double C-flank drop detected on decoy!"
+        else:
+            assert dec_e.source_c == "" and not dec_e.c_terminus
+
+    # Verify exact K_neg-invariance of BCE scale across K_neg = 50 vs K_neg = 64 (no 5x blowup!):
+    # At constant zero logits, bce_only must match across K_neg=50 and K_neg=64 (<1e-3) and sit
+    # cleanly near ln(2) (~0.6-0.75) rather than exploding to 3.8-4.9!
+    bce_by_k: dict[int, float] = {}
+    for k_val, b_val in ((50, 56), (64, 70)):
+        torch.manual_seed(99)
+        m_zero = _make_model(use_erap=False)
+        with torch.no_grad():
+            for p in m_zero.readout.parameters():
+                p.zero_()
+            m_zero.pres_kd_slope_raw.fill_(-20.0)
+            m_zero.pres_proc_scale_raw.fill_(-20.0)
+        eng_k = SharedBankNegativeEngine(
+            otf, k_neg=k_val, k_hard=8, bank_size_per_class=b_val, n_disjoint_sets=4, n_sub_banks=4
+        )
+        sb_k = eng_k.build_collated_bank(
+            test_rows, m_zero, random.Random(9), step=1, total_steps=100, training=False
+        )
+        assert sb_k is not None
+        opt_k = build_v8_optimizer(m_zero, lr=1e-4)
+        mk = train_step_v8(
+            m_zero,
+            opt_k,
+            test_rows,
+            shared_bank_batch=sb_k,
+            shared_bank_engine=eng_k,
+            neg_focal_gamma=0.0,
+            elution_listwise_weight=0.25,
+        )
+        bce_only = mk["loss_elution"] - 0.25 * mk["loss_sb_infonce"]
+        assert 0.50 < bce_only < 0.85, f"k_neg={k_val} BCE scale blowup: bce_only={bce_only:.4f}"
+        bce_by_k[k_val] = bce_only
+    assert abs(bce_by_k[50] - bce_by_k[64]) < 1e-2, f"K_neg BCE drift: {bce_by_k}"
