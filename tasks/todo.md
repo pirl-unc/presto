@@ -12875,6 +12875,23 @@ new summary.
 - [ ] **4G. Vectorize `shared_processing.compute_allele_invariant_batch` & `_encode` token slicing**, plus optional `torch.compile` on `SequenceEncoder` (benchmarked live on H100! at `bs=128/256/512`).
 - [ ] **4H. Verification:** Exact forward & backward grad parity vs unbatched `model([row])` on ALL endpoints (`elution_observation`, `ic50`, `kd_via_ic50`, `half_life`, `qualitative_binding`, `tcell_response`), pytest suite green, and live `H100!` benchmark proving real 24-stratum `s/step`, rows/sec, and VRAM utilization!
 
+## Shared physical states and measurement resolution
+
+### Design and acceptance criteria
+
+Use the same sequence-derived binding state in both MHC classes. Under the coarse binding option, replace the independent binary classifier with a monotone detection model on log10 affinity. Route competitive assays through IC50, direct purified binding through Kd and cellular direct response through EC50. Missing mechanisms use the reference affinity without assuming a detector. Learn a threshold and positive width from assay metadata alone. Preserve explicit ordinal grades when supplied. Treat unspecific positives as binary evidence only. Check target identity, gradients, polarity and fallback behavior.
+
+Stability readouts should share a reference kinetic state and a separate thermal state per unique peptide and groove. Keep endpoint and method corrections downstream. Derive reference Koff and Kon consistently with Kd and half-life. Give presentation an independently selectable contribution from the bounded kinetic component that remains after accounting for affinity. Use that path during decoy scoring too. Preserve old checkpoints, avoid direct Tm and Td50 substitution, and explicitly gate thermal output availability for the new architecture.
+
+- [x] Implement and verify common quantitative binding and binary or ordinal observation paths.
+- [x] Implement and verify shared stability and direct kinetic contribution to presentation, including protocol isolation.
+- [x] Wire config, run identity, checkpoint support, panel and documentation in both isolated trees.
+- [x] Test loss routing, units, gradients, reference conditions and compatibility. Run lint and tests, update the draft and record results.
+
+### Review
+
+`./lint.sh` and `./test.sh -q --tb=short` passed with 1,227 tests. A change in the detector-specific half-life correction changes the half-life readout while keeping presentation fixed. For both groove types, positive binding calls backpropagate to the same affinity as quantitative measurements. The optional ordered likelihood partitions the probability of a positive call and does not score graded labels twice. The panel withholds unverified thermal and ordinal readouts. This verifies routing and arithmetic. Held-out performance and calibration remain open.
+
 ## 2026-12-27 Register-aware presentation
 
 ### Design and acceptance criteria

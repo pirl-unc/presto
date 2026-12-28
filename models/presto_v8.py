@@ -43,7 +43,7 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint as _grad_checkpoint
 
-from ..data.assay_measurement import AXES as ASSAY_AXES
+from ..data.assay_measurement import AXES as ASSAY_AXES, AssayMethod
 from ..data.biology_sequences import (
     parse_intervention_name_and_sign,
     resolve_cytokine_sequences,
@@ -94,6 +94,7 @@ from .presto_v6 import (
     _segment_logsumexp_and_softmax,
     resolve_row_immune_species,
 )
+from .physical_readouts import STABILITY_ENDPOINTS, BindingCalls, StabilityReadouts, binding_scale
 from .register_presentation import PresentationRegisters
 
 VALID_INTERACTION_MODES: tuple[str, ...] = (
@@ -3221,8 +3222,18 @@ class PrestoV8Config:
     register_presentation: bool = False
     calibrated_ms_units: tuple[str, ...] = ()
     learn_mixed_alkylation: bool = False
+    coarse_binding: bool = False
+    ordinal_binding: bool = False
+    shared_stability: bool = False
+    kinetic_presentation: bool = False
 
     def __post_init__(self) -> None:
+        if self.ordinal_binding and not self.coarse_binding:
+            raise ValueError("ordinal_binding requires coarse_binding")
+        if self.kinetic_presentation and not self.shared_stability:
+            raise ValueError("kinetic_presentation requires shared_stability")
+        if self.kinetic_presentation and self.half_life_kinetic_residual_bound <= 0:
+            raise ValueError("kinetic_presentation requires a positive kinetic residual bound")
         if set(self.calibrated_ms_units) - {"log10_copies_per_cell", "log10_fmol"}:
             raise ValueError("Unsupported calibrated MS amount unit")
         if self.register_presentation and self.q0_arch not in (
@@ -5538,6 +5549,15 @@ class PrestoV8(nn.Module):
 
         # Universal Output-Type Embedder + Heteroscedastic Readout (z + e_out + bounded e_mod)
         self.output_types = OutputTypeEmbedder(d)
+        self.binding_calls = (
+            BindingCalls(d, ordinal=self.config.ordinal_binding)
+            if self.config.coarse_binding
+            else None
+        )
+        self.stability_readouts = StabilityReadouts(d) if self.config.shared_stability else None
+        self.kinetic_presentation_scale = (
+            nn.Parameter(torch.zeros(())) if self.config.kinetic_presentation else None
+        )
         if self.config.learn_mixed_alkylation:
             self.output_types.ms_axis_emb["alkylation_state__mixed"] = nn.Parameter(
                 torch.zeros(self.output_types.ms_axis_rank)
@@ -7094,7 +7114,17 @@ class PrestoV8(nn.Module):
                     device=dev,
                     dtype=dt,
                 )
-            if not surface_only:
+            if self.stability_readouts is not None:
+                if not surface_only or self.kinetic_presentation_scale is not None:
+                    q0_out.update(
+                        self._stability_states(
+                            z_bind_u,
+                            kd_u_mu,
+                            q0_out.get("pair_open_prob"),
+                            surface_only=surface_only,
+                        )
+                    )
+            elif not surface_only:
                 e_hl = self.output_types.embed_canonical("half_life", device=dev, dtype=dt)
                 b_hl = self.output_types.prior_bias("half_life", device=dev, dtype=dt)
                 hl_u_mu, hl_u_lv = self.readout(
@@ -7259,6 +7289,13 @@ class PrestoV8(nn.Module):
                 c_endog * proc_scale * F.logsigmoid(c_q1)
             )
 
+            if self.kinetic_presentation_scale is not None:
+                # Affinity already enters the physical score. Only add excess
+                # log residence at fixed affinity, once per candidate.
+                kinetic = q0_out["kinetic_residual"].index_select(0, cand_pair_t)
+                c_pres_phys = (
+                    c_pres_phys + 2.0 * torch.sigmoid(self.kinetic_presentation_scale) * kinetic
+                )
             loading_input = self.output_types.embed_canonical(
                 "surface_presentation", device=dev, dtype=dt
             ).expand(loading_base.size(0), -1)
@@ -7666,6 +7703,12 @@ class PrestoV8(nn.Module):
                 open_prob=op_bs,
                 boltzmann_fe=bfe_bs,
                 kd_canon_mu=q0_out["log10_kd"].index_select(0, pi_t),
+                reference_states={
+                    key: q0_out[key].index_select(0, pi_t)
+                    for key in ("log10_koff", "thermal_reference_celsius")
+                }
+                if self.stability_readouts is not None
+                else None,
             )
             idx_chunks.append(g_bind_stab)
             mu_chunks.append(bs_mu)
@@ -8086,6 +8129,31 @@ class PrestoV8(nn.Module):
         )
         return kd_mu, kd_lv
 
+    def _stability_states(
+        self,
+        binding: torch.Tensor,
+        affinity: torch.Tensor,
+        openness: torch.Tensor | None,
+        *,
+        surface_only: bool = False,
+    ) -> dict[str, torch.Tensor]:
+        """Reference conditions. No detector, assay type, APC or MS metadata."""
+        assert self.stability_readouts is not None
+        prior = affinity.new_full(affinity.shape, 1.5)
+        baseline = self._apply_thermodynamic_half_life(
+            prior,
+            binding,
+            prior,
+            kd_canon_mu=affinity,
+            open_prob=openness.detach() if openness is not None else None,
+        )
+        return self.stability_readouts.reference(
+            binding,
+            baseline,
+            self.config.half_life_kinetic_residual_bound,
+            surface_only=surface_only,
+        )
+
     def _apply_thermodynamic_half_life(
         self,
         hl_mu: torch.Tensor,
@@ -8228,6 +8296,23 @@ class PrestoV8(nn.Module):
           - Kinetic half-life routes through distinct ``half_life_radio`` / ``half_life_fluor``
             head embeddings/biases reading off the same shared ``z_bind``.
         """
+        if (self.binding_calls is not None and ep in DEFAULT_BINDING_ENDPOINTS) or (
+            self.stability_readouts is not None and ep in STABILITY_ENDPOINTS
+        ):
+            binding = z_b.reshape(-1, z_b.shape[-1])
+            count = binding.shape[0]
+            values, noise = self._predict_binding_or_stability_batch(
+                [ep] * count,
+                binding,
+                z_m.reshape(-1, z_m.shape[-1]),
+                assay_methods=[assay_method] * count,
+                contexts=[context] * count,
+                override_heads=[override_head] * count if override_head else None,
+                open_prob=open_prob.reshape(-1) if open_prob is not None else None,
+                boltzmann_fe=boltzmann_fe.reshape(-1) if boltzmann_fe is not None else None,
+                kd_canon_mu=kd_canon_mu.reshape(-1) if kd_canon_mu is not None else None,
+            )
+            return values.reshape(z_b.shape[:-1]), noise.reshape(z_b.shape[:-1])
         dev, dt = z_b.device, z_b.dtype
         mod_b = float(self.config.binding_mod_bound)
         e_cont = self.output_types.embed_continuous(context, device=dev, dtype=dt)
@@ -8388,6 +8473,115 @@ class PrestoV8(nn.Module):
         *,
         assay_methods: Sequence[Any],
         contexts: Sequence[Any],
+        override_heads: Sequence[str | None] | None = None,
+        open_prob: torch.Tensor | None = None,
+        boltzmann_fe: torch.Tensor | None = None,
+        kd_canon_mu: torch.Tensor | None = None,
+        reference_states: dict[str, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Read protocol-specific measurements, then reduce precision where requested."""
+        if override_heads is not None and self.stability_readouts is not None:
+            methods = list(assay_methods)
+            for i, override in enumerate(override_heads):
+                if override in STABILITY_HALF_LIFE_HEADS:
+                    detector = "fluorescence" if override == "half_life_fluor" else "radioactivity"
+                    methods[i] = replace(methods[i] or AssayMethod(), detector=detector)
+            assay_methods = methods
+        calls = (
+            [i for i, ep in enumerate(endpoints) if ep == "qualitative_binding"]
+            if self.binding_calls is not None
+            else []
+        )
+        stability = (
+            [i for i, ep in enumerate(endpoints) if ep in STABILITY_ENDPOINTS]
+            if self.stability_readouts is not None
+            else []
+        )
+        if self.binding_calls is not None and kd_canon_mu is None:
+            kd_canon_mu, _ = self.canonical_kd_from_q0(
+                {"z_bind": z_b, "boltzmann_fe": boltzmann_fe}
+            )
+        if not calls and not stability:
+            return self._standard_assay_batch(
+                endpoints,
+                z_b,
+                z_m,
+                assay_methods=assay_methods,
+                contexts=contexts,
+                override_heads=override_heads,
+                open_prob=open_prob,
+                boltzmann_fe=boltzmann_fe,
+                kd_canon_mu=kd_canon_mu,
+            )
+
+        device, dtype = z_b.device, z_b.dtype
+        if kd_canon_mu is None:
+            kd_canon_mu, _ = self.canonical_kd_from_q0(
+                {"z_bind": z_b, "boltzmann_fe": boltzmann_fe}
+            )
+        scales = list(endpoints)
+        for i in calls:
+            scales[i] = binding_scale(assay_methods[i])
+        # Unknown protocols retain the canonical affinity instead of guessing a detector.
+        predictions = kd_canon_mu
+        log_variances = torch.zeros_like(predictions)
+        special = set(stability)
+        standard = [i for i, ep in enumerate(scales) if i not in special and ep != "reference"]
+        if standard:
+            indices = torch.tensor(standard, device=device)
+            values, noise = self._standard_assay_batch(
+                [scales[i] for i in standard],
+                z_b.index_select(0, indices),
+                z_m.index_select(0, indices),
+                assay_methods=[assay_methods[i] for i in standard],
+                contexts=[contexts[i] for i in standard],
+                override_heads=[override_heads[i] for i in standard]
+                if override_heads is not None
+                else None,
+                open_prob=open_prob.index_select(0, indices) if open_prob is not None else None,
+                boltzmann_fe=boltzmann_fe.index_select(0, indices)
+                if boltzmann_fe is not None
+                else None,
+                kd_canon_mu=kd_canon_mu.index_select(0, indices),
+            )
+            predictions = predictions.index_copy(0, indices, values.to(predictions.dtype))
+            log_variances = log_variances.index_copy(0, indices, noise.to(log_variances.dtype))
+
+        def protocol(rows: list[int]) -> torch.Tensor:
+            return self.output_types.embed_assay_methods_batch(
+                [assay_methods[i] for i in rows], device=device, dtype=dtype
+            ) + self.output_types.embed_continuous_batch(
+                [contexts[i] for i in rows], device=device, dtype=dtype
+            )
+
+        if stability and self.stability_readouts is not None:
+            indices = torch.tensor(stability, device=device)
+            if reference_states is None:
+                reference_states = self._stability_states(z_b, kd_canon_mu, open_prob)
+            states = {k: v.index_select(0, indices) for k, v in reference_states.items()}
+            states["log10_kd"] = kd_canon_mu.index_select(0, indices)
+            values, noise = self.stability_readouts(
+                [endpoints[i] for i in stability], states, protocol(stability)
+            )
+            predictions = predictions.index_copy(0, indices, values.to(predictions.dtype))
+            log_variances = log_variances.index_copy(0, indices, noise.to(log_variances.dtype))
+        if calls and self.binding_calls is not None:
+            indices = torch.tensor(calls, device=device)
+            logits = self.binding_calls(predictions.index_select(0, indices), protocol(calls))
+            predictions = predictions.index_copy(0, indices, logits.to(predictions.dtype))
+            # Binary likelihoods use logits. Do not return a log-nM variance as logit noise.
+            log_variances = log_variances.index_fill(0, indices, 0.0)
+        return predictions, log_variances
+
+    def _standard_assay_batch(
+        self,
+        endpoints: Sequence[str],
+        z_b: torch.Tensor,
+        z_m: torch.Tensor,
+        *,
+        assay_methods: Sequence[Any],
+        contexts: Sequence[Any],
+        override_heads: Sequence[str | None] | None = None,
         open_prob: torch.Tensor | None = None,
         boltzmann_fe: torch.Tensor | None = None,
         kd_canon_mu: torch.Tensor | None = None,
@@ -8421,6 +8615,14 @@ class PrestoV8(nn.Module):
             mu_v, lv_v = self.readout(
                 z_b, e_t, e_ep_d + e_am + e_cont, mod_bound=mod_b, prior_bias=b_t
             )
+            if self.binding_calls is not None and kd_canon_mu is not None:
+                affinity_rows = torch.tensor(
+                    [ep in DEFAULT_BINDING_ENDPOINTS for ep in endpoints], device=dev
+                )
+                measured = self.binding_calls.condition_affinity(
+                    kd_canon_mu, e_ep_d + e_am + e_cont, mod_b
+                )
+                mu_v = torch.where(affinity_rows, measured, mu_v)
             if self.config.thermodynamic_half_life_anchor and any(
                 ep == "half_life" for ep in endpoints
             ):
@@ -8456,7 +8658,9 @@ class PrestoV8(nn.Module):
 
         for i, ep in enumerate(endpoints):
             if ep in DEFAULT_BINDING_ENDPOINTS:
-                hd = resolve_binding_output_head(ep, assay_methods[i])
+                hd = (override_heads[i] if override_heads else None) or resolve_binding_output_head(
+                    ep, assay_methods[i]
+                )
                 if hd == "qualitative_binding":
                     g_qual.append(i)
                 else:
@@ -8501,11 +8705,16 @@ class PrestoV8(nn.Module):
                 mod_bound=0.5,
                 prior_bias=b_kd,
             )
-            base_mu = self._apply_boltzmann_kd(
-                base_mu,
-                b_kd,
-                boltzmann_fe.index_select(0, ii_all) if boltzmann_fe is not None else None,
-            )
+            if self.binding_calls is not None and kd_canon_mu is not None:
+                base_mu = self.binding_calls.condition_affinity(
+                    kd_canon_mu.index_select(0, ii_all), e_cont.index_select(0, ii_all), 0.5
+                )
+            else:
+                base_mu = self._apply_boltzmann_kd(
+                    base_mu,
+                    b_kd,
+                    boltzmann_fe.index_select(0, ii_all) if boltzmann_fe is not None else None,
+                )
             pos = 0
             for hd, grp in g_aff_by_head.items():
                 m_cnt = len(grp)

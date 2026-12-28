@@ -1089,13 +1089,21 @@ def _compute_v8_chunk(
             p_q = mu.index_select(0, ii_q)
             y_q = torch.tensor([qual_y[k] for k in sel_qual], device=dev, dtype=dt)
             w_q = torch.tensor([qual_w[k] for k in sel_qual], device=dev, dtype=dt)
-            parts.append(
-                _weighted_sum_over(
-                    F.binary_cross_entropy_with_logits(p_q, y_q, reduction="none"),
-                    w_q,
-                    qual_denom,
-                )
-            )
+            calls = model.binding_calls
+            if calls is not None and calls.grade_gaps is not None:
+                grades = []
+                for k in sel_qual:
+                    row = rows[qual_i[k]]
+                    grade = (row.provenance or {}).get("binding_strength")
+                    if grade is not None and (
+                        row.value != 1 or grade not in ("low", "intermediate", "high")
+                    ):
+                        raise ValueError("Binding strength requires a graded positive")
+                    grades.append(grade)
+                call_loss = calls.loss(p_q, y_q, grades)
+            else:
+                call_loss = F.binary_cross_entropy_with_logits(p_q, y_q, reduction="none")
+            parts.append(_weighted_sum_over(call_loss, w_q, qual_denom))
         return torch.stack(parts).sum() if parts else None
 
     if plan.split_affinity_by_class:
@@ -1816,6 +1824,8 @@ def v8_stage_grad_norms(model: PrestoV8) -> dict[str, float]:
             "allele_pool_",
             "bind_fuse.",
             "hl_kd_",
+            "binding_calls.",
+            "stability_readouts.",
         ),
         "processing": ("flank_", "proc_", "junc_", "ctx_encoder.", "default_enzyme_"),
         "presentation": (
@@ -1824,6 +1834,7 @@ def v8_stage_grad_norms(model: PrestoV8) -> dict[str, float]:
             "pres_ctx_mod_open.",
             "pres_kd_",
             "pres_proc_",
+            "kinetic_presentation_scale",
         ),
         "ms_obs": ("ms_backbone.", "ms_seq_encoder.", "ms_int_pres_slope_raw.", "ms_amount_heads."),
         "recognition": (

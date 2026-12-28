@@ -9,8 +9,9 @@ tables:
     ``precursor_charge``) on arbitrary unseen labs/runs. Optional few-shot affine per-run
     calibration (``calibrate_run_rt`` / ``calibrate_run_im``) can be layered on top without
     ever causing unseen runs to abstain.
-  - **Honest endpoint gating:** ``tm`` explicitly returns ``status="unavailable"`` until real
-    melting-temperature training data exists; ``tcr_binding`` and ``individual_response``
+  - **Honest endpoint gating:** shared thermal readouts require endpoint-specific
+    verification in the checkpoint. Legacy predictors continue to withhold Tm.
+    ``tcr_binding`` and ``individual_response``
     explicitly require paired ``tcr_a`` + ``tcr_b`` sequences and never silently fall back to
     population T-cell estimates.
   - **Strict causal boundary:** ``Sample`` carries biological inputs (peptide, MHC, flanks,
@@ -40,6 +41,7 @@ from ..data.modular import (
     TCellTrack,
 )
 from ..models.ms_assay import MS_ASSAY_AXES
+from ..models.physical_readouts import binding_scale
 from .percentiles import PercentileReference
 from ..models.presto_v8 import (
     PrestoV8,
@@ -140,6 +142,7 @@ _REQUIRES_MHC: frozenset[str] = frozenset(
         "qualitative_binding",
         "binding_register",
         "half_life",
+        "tm",
         "td50",
         "koff",
         "kon",
@@ -367,6 +370,7 @@ def _sample_question_to_observation(sample: Sample, q: Question) -> tuple[Observ
         "ec50",
         "qualitative_binding",
         "half_life",
+        "tm",
         "td50",
         "koff",
         "kon",
@@ -619,8 +623,10 @@ class PrestoV9Unified:
         model: PrestoV8,
         *,
         checkpoint_id: str = "in_memory",
+        verified_endpoints: Sequence[str] = (),
     ) -> None:
         self.model = model.eval()
+        self.verified_endpoints = frozenset(verified_endpoints)
         self.checkpoint_id = str(checkpoint_id)
         self._rank_curves: dict[str, PercentileReference] = {}
         # Optional few-shot affine calibration (slope, intercept, unit) per run_id
@@ -652,7 +658,11 @@ class PrestoV9Unified:
                 model.load_state_dict(shadow, strict=False)
         run_tag = str(ckpt.get("run_id") or p.stem)
         weights = "ema" if isinstance(ema_sd, Mapping) and shadow else "raw"
-        return cls(model, checkpoint_id=f"{run_tag}@{digest}/{weights}")
+        return cls(
+            model,
+            checkpoint_id=f"{run_tag}@{digest}/{weights}",
+            verified_endpoints=ckpt.get("verified_endpoints", ()),
+        )
 
     def calibrate_run_rt(
         self,
@@ -810,6 +820,8 @@ class PrestoV9Unified:
                 raise ValueError(f"Unknown V9 endpoint: {req_ep!r}")
             unit = V9_OUTPUT_UNITS[ep]
             issue = _UNAVAILABLE_ENDPOINTS.get(ep)
+            if ep in ("tm", "td50") and self.model.config.shared_stability:
+                issue = None if ep in self.verified_endpoints else "no_verified_training_data"
             if ep == "elution_amount":
                 unit = f"log10_{q.measurement.amount_unit}"
                 if unit not in self.model.ms_amount_heads:
@@ -869,6 +881,14 @@ class PrestoV9Unified:
                 for k in ("primary_mu", "primary_log_var", "q1_mu", "row_log_n_surface")
                 if k in fb
             }
+            grades = None
+            calls = self.model.binding_calls
+            if (
+                calls is not None
+                and calls.grade_gaps is not None
+                and "binding_strength" in self.verified_endpoints
+            ):
+                grades = calls.grade_log_probabilities(fb["primary_mu"]).exp().cpu().tolist()
             need_reg = any(k == "binding_register" for k in active_key)
             reg_cpu = _extract_reg_info_cpu(fb.get("q0")) if need_reg else None
             by_pair = reg_cpu.get("by_pair") if reg_cpu is not None else None
@@ -953,6 +973,15 @@ class PrestoV9Unified:
                     if active_key[j] == "primary_mu" and "primary_log_var" in vals_by_key
                     else None
                 )
+                metadata: dict[str, Any] = {}
+                if ep == "qualitative_binding" and calls is not None:
+                    lv = None
+                    metadata["binding_scale"] = binding_scale(active_obs[j].assay_method)
+                    metadata["positive_probability"] = float(np.exp(-np.logaddexp(0.0, -raw_v)))
+                    if grades is not None:
+                        metadata["strength_probabilities"] = dict(
+                            zip(("negative", "low", "intermediate", "high"), grades[j], strict=True)
+                        )
                 if ep in _REQUIRES_PAIRED_TCR:
                     used.extend(("tcr_a", "tcr_b"))
                 if ep == "ion_mobility" and meas.precursor_charge is not None:
@@ -975,6 +1004,7 @@ class PrestoV9Unified:
                     unit=unit,
                     status=status,
                     uncertainty_log_var=lv,
+                    metadata=metadata,
                     used=tuple(used),
                     checkpoint=self.checkpoint_id,
                 )

@@ -4,25 +4,96 @@
 
 Green cells are separate measurements or reported scores. Dashed arrows show which experimental conditions can change each readout. The violet cells are fitted reference transforms. Availability depends on the checkpoint and supplied inputs.
 
+## Design principle — shared physical latents and parallel measurement readouts
+
+**Give each underlying physical quantity a shared state. Give each assay a readout of that state under its experimental conditions.** Biology downstream of the measurement target should consume the reference state directly. Keep detector effects, thresholds, noise and reporting units in the measurement layer. This way a change to a detector can change a reported half-life while leaving presentation fixed.
+
+Three decisions apply when adding an observable.
+
+1. **What varies in the underlying system?** A new physical state needs supporting measurements or contrasts. Several assays may jointly constrain a single state.
+2. **What did the experiment measure?** Different observables can have separate units, calibration and noise. Measurements of the same quantity under different protocols share a readout with condition inputs.
+3. **How precisely was it reported?** Choose the likelihood for an exact value, a bound, an ordered grade or a binary call. Score each observation once. Derive reference ranks after inference.
+
+### Binding at different resolutions
+
+```mermaid
+flowchart TD
+    B[Reference affinity] --> A[Assay-conditioned log10 nM]
+    M[Preparation, mechanism, detector] -.-> A
+    A --> Q[Value or censoring bound]
+    A --> D[Detection threshold and noise]
+    M -.-> D
+    D --> Y[Binary call]
+    D --> G[Ordered grade]
+```
+
+With `coarse_binding=True`, a call uses the same predicted mean as its quantitative counterpart. Competitive measurements use the IC50 scale. Direct cellular measurements use EC50 and other direct measurements use Kd. These are modeling choices for interpreting the calls. They do not turn a qualitative result into a measured concentration. Missing or unsupported mechanisms and conflicting protocol annotations use the reference affinity. Known method attributes can still adjust detection.
+
+For predicted log10 concentration `a`, the positive logit is `(threshold - a) / width`. At fixed conditions, smaller concentrations always raise the probability of a positive call. A learned threshold starts at log10(500 nM) and the width stays positive. The unknown protocol has a shared baseline. Only quantitative observations anchor the absolute scale. Binary labels alone cannot separate a change in the threshold from a shift in affinity.
+
+The `qualitative_binding` answer retains its logit and reports `binding_scale` and `positive_probability` in metadata. With `ordinal_binding=True`, two additional ordered cutoffs partition positive probability into low, intermediate and high. The loader accepts explicit `binding_strength` grades or labels such as `qualitative_measurement="Positive-High"`. A graded observation gets one categorical loss. An ungraded positive uses the sum across all positive grades, so it supplies no evidence about their relative frequencies. Leave ordinal binding disabled on binary-only exports.
+
+### Kinetics in presentation
+
+```mermaid
+flowchart LR
+    B[Binding state] --> A[Reference affinity]
+    B --> K[Kinetic residual]
+    B --> T[Thermal reference]
+    A --> R[Reference dissociation rate]
+    K --> R
+    A --> P[Presentation]
+    K --> P
+    R --> H[Half-life]
+    R --> O[koff]
+    R --> I[kon]
+    A --> I
+    T --> M[Tm]
+    T --> D[Td50]
+```
+
+With `shared_stability=True`, the binding state supplies one effective kinetic state and one thermal reference per peptide–groove pair. Each of the five assay readouts has its own protocol correction and noise. At reference conditions the single-component model uses `koff = ln(2) / (60 × half_life_minutes)` and `kon = koff / (Kd_nM × 10⁻⁹)`. These identities apply before assay corrections. Tm and Td50 both read the thermal reference in degrees Celsius. Td50 has its own offset. A measurement of one does not verify the other.
+
+The recommended configuration anchors log half-life to affinity and bounds the learned residual to ±0.45 log10 minutes. With `kinetic_presentation=True`, presentation reads that residual directly with a positive learned coefficient. This adds one kinetic contribution per peptide and allele, including during fast candidate scoring. It leaves the affinity term in place and the relative register weights unchanged. Presentation gradients reach the kinetics parameters without going through a half-life assay or the thermal readouts.
+
+```python
+from presto.models.presto_v8 import PrestoV8Config
+
+config = PrestoV8Config(
+    q0_arch="sliding_softpocket_fixed",
+    register_presentation=True,
+    distinct_binding_assay_heads=True,
+    coarse_binding=True,
+    shared_stability=True,
+    thermodynamic_half_life_anchor=True,
+    half_life_kinetic_residual_bound=0.45,
+    kinetic_presentation=True,
+)
+```
+
+The new switches default to off for compatibility. The runner accepts `--coarse-binding`, `--ordinal-binding`, `--shared-stability` and `--kinetic-presentation` separately. The ordinal option requires coarse binding. The kinetic contribution requires shared stability and a positive residual bound. Compare each change against its own control before adopting a combined configuration.
+
+For shared stability checkpoints, list each supported thermal endpoint in the checkpoint's top-level `verified_endpoints` after confirming training coverage and validating the readout. For example, `["tm"]` enables Tm alone. For a verified ordinal model, include `"binding_strength"` to return `strength_probabilities` in the binding call metadata. The unified panel withholds unverified values. Low-level tensors remain available during training. Legacy checkpoints retain their previous Td50 behavior and withhold Tm.
+
 ## One model for both MHC classes
 
 Set `register_presentation=True` on a sliding `PrestoV8Config` to move pooling past cellular loading. The default remains early pooling. The option adds no parameters. It works with `sliding_softpocket_fixed`, `sliding_softpocket`, `sliding_xattn` and `sliding_bidirectional`. Encoders without corresponding per-register states reject this option.
 
 Both MHC classes use the same candidate enumeration and share parameters. A register is a candidate interval within the ligand. Its peptide flanking residues (PFRs) are the parts of the ligand on either side of that interval. The source flanks are outside the ligand in its parent protein. Only the latter describe the cleavage junctions. A groove may favor the full ligand or a shorter interval with PFRs. Nothing here imposes a class-specific fraction of overhangs. The current span policy gives peptides of eight residues or fewer only their full span.
 
-The binding encoder scores each placement once per unique peptide–groove pair. The intrinsic distribution and pooled binding state feed affinity and stability readouts as before. For presentation, the new path evaluates the shared nonlinear loading layers on each placement, using that observation's APC context, processing state, MHC and delivery. The existing processing gate and bypass for supplied peptides are preserved.
+The binding encoder scores each placement once per unique peptide–groove pair. The pooled binding state feeds the reference affinity, kinetics and thermal readouts. For presentation, the new path evaluates the shared nonlinear loading layers on each placement, using that observation's APC context, processing state, MHC and delivery. The existing processing gate and bypass for supplied peptides are preserved.
 
 For intrinsic weights `w` and per-register loading adjustments `d`, each allele receives
 
 ```text
 loading contribution = log(sum(w * exp(d))) - log(sum(w))
-presentation logit   = existing physical score + loading contribution
+presentation logit   = physical score including optional kinetics + loading contribution
 presentation weights = softmax(log(w) + d)
 ```
 
 The calculation uses segmented log-sum-exp. A constant adjustment shifts total presentation by that amount while preserving register proportions. Zero adjustment gives zero change for any number of placements. The physical affinity and processing terms enter once. Normalized contributions pool the presentation state and summarize the existing log-variance estimates. These weights describe each register’s contribution to the model score. Occupancies would require independent experimental validation.
 
-Allele pooling follows register pooling. A repeated pair can have different presentation weights in two cellular contexts. The recognition path still consumes pooled states, honors `detach_q5_upstream`, and uses supply for endogenous responses. There is no new DM-specific parameter, per-register TCR docking or explicit half-life input into presentation. The register gradients can come from ordinary presentation losses without structural labels. This alone cannot establish structural accuracy, learning speed or parity across classes.
+Allele pooling follows register pooling. A repeated pair can have different presentation weights in two cellular contexts. The recognition path still consumes pooled states, honors `detach_q5_upstream`, and uses supply for endogenous responses. DM-specific parameters and per-register TCR docking remain outside this model. The register gradients can come from ordinary presentation losses without structural labels. This alone cannot establish structural accuracy, learning speed or parity across classes.
 
 ## One forward pass, several experimental questions
 
@@ -41,12 +112,12 @@ The default panel requests 23 results. Supplying both TCR chains adds two more. 
 | `kd` | Equilibrium dissociation constant, log10 nM |
 | `ic50` | Half-maximal inhibition, log10 nM |
 | `ec50` | Half-maximal effective concentration, log10 nM |
-| `qualitative_binding` | Binding class logit |
+| `qualitative_binding` | Binding call logit, optionally with ordered strength probabilities |
 | `kon` | Association rate, log10 inverse molar seconds |
 | `koff` | Dissociation rate, log10 inverse seconds |
 | `half_life` | Complex stability, log10 minutes |
 | `td50` | Thermal dissociation readout, degrees Celsius |
-| `tm` | Melting temperature, unavailable pending verified supervision |
+| `tm` | Melting temperature, degrees Celsius when verified |
 | `binding_register_distribution` | Placement weights and PFRs for each allele |
 | `presentation_logit` | Biological presentation score without MS protocol inputs |
 | `presentation_percentile` | Upper-tail percent of a matched background |
@@ -93,7 +164,7 @@ For binary data, supply a measured 0 or 1 with unit `binary`. A record in a pres
 
 The loader retains the original signal unit for comparison groups. With no absolute head selected, the existing relative objective still applies within matching groups. A checkpoint without the requested amount head returns `unavailable`. Enabling a head creates trainable parameters and does not establish that sufficient supervision reached them. Verify coverage and calibration before using a checkpoint for absolute quantities.
 
-The runner records three independent options in its run identity. Test each against a matched control.
+The runner also records these options in its run identity. Test each against a matched control.
 
 | Option | Effect |
 |---|---|

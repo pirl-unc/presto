@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 802" width="1180" height="802" role="img" aria-labelledby="title desc">
   <title id="title">Presto assay panel with register-aware presentation</title>
-  <desc id="desc">Class I and class II share register enumeration. Binding and processing both inform register-specific loading. After pooling, presentation feeds separate detection, intensity, calibrated amount and receptor readouts. Protocols condition the relevant measurements. Percentiles come from reference distributions.</desc>
+  <desc id="desc">Class I and class II share register enumeration. Binding and processing inform register-specific loading. Reference kinetics can contribute to presentation directly. After pooling, presentation feeds separate detection, intensity, calibrated amount and receptor readouts. Protocols condition the relevant measurements. Percentiles come from reference distributions.</desc>
   <defs>
     <marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7Z" fill="#50677d"/></marker>
     <style>
@@ -31,16 +31,16 @@
   <rect class="latent" x="302" y="92" width="238" height="108" rx="9"/>
   <text class="label" x="421" y="119">Binding by register</text>
   <text x="421" y="143">Core + peptide flanks</text>
-  <text class="note" x="421" y="166">Intrinsic weights, affinity</text>
-  <text class="note" x="421" y="183">and exposed surface</text>
+  <text class="note" x="421" y="166">Pair affinity, kinetics</text>
+  <text class="note" x="421" y="183">and thermal stability</text>
   <path class="edge" d="M540 146H606"/>
   <rect class="output" x="607" y="53" width="310" height="186" rx="10"/>
-  <path stroke="#b5dfd2" d="M607 90H917M607 127H917M607 164H917M607 201H917M762 53V201"/>
+  <path stroke="#b5dfd2" d="M607 90H917M607 127H917M607 164H917M607 201H917M762 53V239"/>
   <text x="684" y="77">Kd</text><text x="839" y="77">IC50</text>
-  <text x="684" y="114">EC50</text><text x="839" y="114">Binding class</text>
+  <text x="684" y="114">EC50</text><text x="839" y="114">Binding call</text>
   <text x="684" y="151">Association rate</text><text x="839" y="151">Dissociation rate</text>
   <text x="684" y="188">Half-life</text><text x="839" y="188">Td50</text>
-  <text x="762" y="225">Binding register distribution</text>
+  <text x="684" y="225">Tm</text><text x="839" y="225">Register weights</text>
   <rect class="condition" x="968" y="82" width="184" height="119" rx="9"/>
   <text class="label" x="1060" y="109">Binding assay</text>
   <text x="1060" y="135">Preparation</text><text x="1060" y="158">Mechanism</text>
@@ -120,5 +120,5 @@
   <rect class="condition" x="968" y="671" width="184" height="72" rx="9"/>
   <text x="1060" y="702">Marker, method,</text><text x="1060" y="724">assay family</text>
   <path class="edge protocol" d="M968 707H919"/>
-  <text class="note" x="590" y="780">* Absolute amounts require unit-specific supervision. Violet boxes use separate reference populations. Tm remains unavailable.</text>
+  <text class="note" x="590" y="780">* Absolute amounts require unit-specific supervision. Violet boxes use separate reference populations. Thermal readouts require verification.</text>
 </svg>

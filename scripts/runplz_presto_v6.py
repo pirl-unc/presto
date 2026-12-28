@@ -2756,6 +2756,10 @@ def run_presto_v6(
     register_presentation: bool = False,
     calibrated_ms_units: str = "",
     learn_mixed_alkylation: bool = False,
+    coarse_binding: bool = False,
+    ordinal_binding: bool = False,
+    shared_stability: bool = False,
+    kinetic_presentation: bool = False,
     optimizer_type: str = "adamw",
     adam_beta2: float = 0.999,
     bilinear_lr_mult: float = -1.0,
@@ -3131,6 +3135,20 @@ def run_presto_v6(
         if not is_v8:
             raise ValueError("learn_mixed_alkylation requires a V8 model")
         extra_id_cfg["learn_mixed_alkylation"] = True
+    if ordinal_binding and not coarse_binding:
+        raise ValueError("ordinal_binding requires coarse_binding")
+    if kinetic_presentation and not shared_stability:
+        raise ValueError("kinetic_presentation requires shared_stability")
+    for option, enabled in (
+        ("coarse_binding", coarse_binding),
+        ("ordinal_binding", ordinal_binding),
+        ("shared_stability", shared_stability),
+        ("kinetic_presentation", kinetic_presentation),
+    ):
+        if enabled:
+            if not is_v8:
+                raise ValueError(f"{option} requires a V8 model")
+            extra_id_cfg[option] = True
     if v8_q0_arch in ("pairformer_monotone_dp", "pairformer_sinkhorn"):
         extra_id_cfg["pf_dp"] = int(pairformer_d_pair)
         extra_id_cfg["pf_nl"] = int(pairformer_n_layers)
@@ -5025,6 +5043,10 @@ def run_presto_v6(
             register_presentation=bool(register_presentation),
             calibrated_ms_units=amount_units,
             learn_mixed_alkylation=learn_mixed_alkylation,
+            coarse_binding=coarse_binding,
+            ordinal_binding=ordinal_binding,
+            shared_stability=shared_stability,
+            kinetic_presentation=kinetic_presentation,
             enable_identity_heads=not bool(use_streamlined_groove_surface),
             enable_teacher_heads=bool(enable_teacher_heads or float(teacher_distill_weight) > 0.0),
             teacher_names=eff_teacher_names
@@ -6626,6 +6648,10 @@ def main(
     register_presentation: bool = False,
     calibrated_ms_units: str = "",
     learn_mixed_alkylation: bool = False,
+    coarse_binding: bool = False,
+    ordinal_binding: bool = False,
+    shared_stability: bool = False,
+    kinetic_presentation: bool = False,
     optimizer_type: str = "adamw",
     adam_beta2: float = 0.999,
     bilinear_lr_mult: float = -1.0,
@@ -6812,6 +6838,10 @@ def main(
         register_presentation=register_presentation,
         calibrated_ms_units=calibrated_ms_units,
         learn_mixed_alkylation=learn_mixed_alkylation,
+        coarse_binding=coarse_binding,
+        ordinal_binding=ordinal_binding,
+        shared_stability=shared_stability,
+        kinetic_presentation=kinetic_presentation,
         optimizer_type=optimizer_type,
         adam_beta2=adam_beta2,
         bilinear_lr_mult=bilinear_lr_mult if bilinear_lr_mult > 0.0 else None,

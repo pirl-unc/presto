@@ -1030,6 +1030,17 @@ class _ColumnarArrowRowStore:
             pv = row.get(pk)
             if pv is not None and pv != "" and pv != []:
                 prov[pk] = pv
+        if ep == "qualitative_binding":
+            grade = (
+                str(row.get("binding_strength") or row.get("qualitative_measurement") or "")
+                .strip()
+                .lower()
+                .removeprefix("positive-")
+            )
+            if grade in ("low", "intermediate", "high"):
+                if val_f != 1.0:
+                    raise ValueError("Positive binding grade conflicts with a negative label")
+                prov["binding_strength"] = grade
         if effector_tcr_name:
             prov["effector_tcr_name"] = effector_tcr_name
         if orig_val_preserved is not None:
@@ -1101,6 +1112,14 @@ class _ColumnarArrowRowStore:
             am_prep = str(row.get("assay_preparation") or "").strip().lower()
             am_mech = str(row.get("assay_mechanism") or "").strip().lower()
             am_det = str(row.get("assay_detector") or "").strip().lower()
+            # Match unambiguous aliases across exports for both resolutions.
+            # A combined fluorescence/luminescence tag still has no unique detector.
+            if am_mech == "competitive_binding":
+                am_mech = "competitive"
+            elif am_mech == "direct_biophysical_binding":
+                am_mech = "direct"
+            if am_det == "radiometric":
+                am_det = "radioactivity"
             am_rev = str(row.get("unit_review_status") or "").strip().lower()
             prep_ok = am_prep if am_prep in _ASSAY_METHOD_AXES["preparation"] else "unknown"
             mech_ok = am_mech if am_mech in _ASSAY_METHOD_AXES["mechanism"] else "unknown"
