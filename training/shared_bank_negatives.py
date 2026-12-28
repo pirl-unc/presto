@@ -411,6 +411,16 @@ class SharedBankNegativeEngine:
             )
         return None
 
+    def _parent_length_fraction(self, mhc_class: str) -> float:
+        """Mirror OTF parent-length-matched decoy fraction for exact length distribution parity."""
+        if self.otf.unified_lengths is not None:
+            if mhc_class == "II" and self.otf.class2_parent_length_fraction > 0.0:
+                return float(self.otf.class2_parent_length_fraction)
+            return float(self.otf.unified_parent_length_fraction)
+        if mhc_class == "I":
+            return float(self.otf.class1_parent_length_fraction)
+        return float(self.otf.class2_parent_length_fraction)
+
     def _draw_rotating_bank(
         self,
         mhc_class: str,
@@ -420,9 +430,12 @@ class SharedBankNegativeEngine:
         set_idx: int,
         target_size: int,
         exclude_il: set[str],
+        lengths_override: Sequence[int] | None = None,
     ) -> list[BankDecoyEntry]:
         """Draw a length-stratified rotating proteome bank for one ``(mhc_class, species)``."""
-        if self.otf.unified_lengths is not None:
+        if lengths_override is not None:
+            lengths = lengths_override
+        elif self.otf.unified_lengths is not None:
             lengths = self.otf.unified_lengths
         elif mhc_class == "I":
             lengths = self.otf.class1_lengths
@@ -484,6 +497,7 @@ class SharedBankNegativeEngine:
         allele_pos_il: dict[tuple[str, str, bool | None], set[str]] = {}
         slot_sub_bank: list[int] = [0] * n_pos
         group_sub_keys: set[tuple[str, str, int]] = set()
+        group_len_keys: set[tuple[str, str, int, int]] = set()
         n_sb = self.n_sub_banks
         for slot_i, r_i in enumerate(pos_row_indices):
             row = rows[r_i]
@@ -503,6 +517,8 @@ class SharedBankNegativeEngine:
             )
             slot_sub_bank[slot_i] = sb_id
             group_sub_keys.add((mhc_class, prot_key, sb_id))
+            if self._parent_length_fraction(mhc_class) > 0.0 and len(row.peptide) > 0:
+                group_len_keys.add((mhc_class, prot_key, sb_id, len(row.peptide)))
 
         # Draw distinct rotating disjoint sub-banks per (mhc_class, prot_key, sub_bank_id)
         group_banks: dict[tuple[str, str, int], list[BankDecoyEntry]] = {}
@@ -529,6 +545,37 @@ class SharedBankNegativeEngine:
                 )
             used_set.update(e.il_key for e in b_list)
             group_banks[(mhc_class, prot_key, sb_id)] = b_list
+
+        # Draw compact exact-parent-length rotating sub-banks matching OTF's
+        # unified_parent_length_fraction (e.g. 55% exact-length + 45% uniform 5..40) so Class I
+        # 9-mers and Class II 14-16-mers compete against deep same-length decoys while still
+        # sharing identical (decoy, allele) pairs across all same-length positives in the step!
+        len_banks: dict[tuple[str, str, int, int], list[BankDecoyEntry]] = {}
+        for mhc_class, prot_key, sb_id, p_len in sorted(group_len_keys):
+            plf = self._parent_length_fraction(mhc_class)
+            target_len_n = min(k_neg, max(4, int(round(k_neg * plf)) + 6))
+            used_set = seen_by_cls_prot.setdefault((mhc_class, prot_key), set())
+            lb_list = self._draw_rotating_bank(
+                mhc_class,
+                prot_key,
+                rng,
+                set_idx=set_idx,
+                target_size=target_len_n,
+                exclude_il=used_set,
+                lengths_override=(p_len,),
+            )
+            if len(lb_list) < max(1, target_len_n // 2):
+                lb_list = self._draw_rotating_bank(
+                    mhc_class,
+                    prot_key,
+                    rng,
+                    set_idx=set_idx,
+                    target_size=target_len_n,
+                    exclude_il=set(),
+                    lengths_override=(p_len,),
+                )
+            used_set.update(e.il_key for e in lb_list)
+            len_banks[(mhc_class, prot_key, sb_id, p_len)] = lb_list
 
         # Resolve per-decoy weight schedule matching OTF sampler.
         # NOTE: otf.augment_batch ALREADY applied matched_flank_dropout_p (N/C independently) and
@@ -635,15 +682,16 @@ class SharedBankNegativeEngine:
         n_fresh_assigned = 0
 
         # Pre-draw ONE step-shared rotating hard slice per unique allele from the 64-entry ring
-        # buffer so positives sharing an allele reuse the exact same K_hard binding pairs per step
-        # (cutting U_pair ~2.5-3.2x while still rotating across all 64 cached decoys across steps!).
+        # buffer (broad enough to cover length buckets while keeping positives sharing an allele
+        # + length bucket reusing the exact same K_hard binding pairs per step!).
         step_hard_by_allele: dict[tuple[str, str, bool | None], list[BankDecoyEntry]] = {}
         if eff_k_hard > 0:
+            hard_pool_draw = min(64, max(eff_k_hard * 3, 24))
             for ak in allele_pos_il:
                 step_hard_by_allele[ak] = self.hard_cache.sample_for_alleles(
                     (ak,),
                     rng,
-                    k_hard=eff_k_hard,
+                    k_hard=hard_pool_draw,
                     exclude_il_keys=allele_pos_il.get(ak, frozenset()),
                 )
 
@@ -651,7 +699,11 @@ class SharedBankNegativeEngine:
             row = rows[r_i]
             mhc_class = self.otf._row_mhc_class(row)
             prot_key = self.otf._resolve_proteome_key(row)
-            bank = group_banks.get((mhc_class, prot_key, slot_sub_bank[slot_i]), ())
+            sb_id = slot_sub_bank[slot_i]
+            bank = group_banks.get((mhc_class, prot_key, sb_id), ())
+            p_len = len(row.peptide)
+            plf = self._parent_length_fraction(mhc_class)
+            len_bank = len_banks.get((mhc_class, prot_key, sb_id, p_len), ()) if plf > 0.0 else ()
 
             # Alleles in this positive's bag + forbidden positive I/L keys
             bag_al_ids: list[int] = []
@@ -676,7 +728,7 @@ class SharedBankNegativeEngine:
                     unique_mhc4d.append(mk)
                 bag_m4_ids.append(mi)
 
-            # 1. Draw step-shared replayed hard decoys across this positive's MHC alleles
+            # 1. Draw step-shared replayed hard decoys (preferring same length bucket first!)
             allowed_lens = (
                 frozenset(self.otf.unified_lengths)
                 if self.otf.unified_lengths is not None
@@ -684,25 +736,53 @@ class SharedBankNegativeEngine:
                     self.otf.class1_lengths if mhc_class == "I" else self.otf.class2_lengths
                 )
             )
+            len_lo, len_hi = OnTheFlyElutionDecoySampler._hnm_length_bucket(mhc_class, p_len)
             hard_entries: list[BankDecoyEntry] = []
             used_il = set(forbid_il)
             if eff_k_hard > 0:
+                # Pass 1: tight length-bucket hard decoys (9-mer vs 9-mer, Class II 14-16 vs 14-16)
                 for ak in bag_al_keys:
                     for e in step_hard_by_allele.get(ak, ()):
                         if len(hard_entries) >= eff_k_hard:
                             break
-                        if e.il_key in used_il or len(e.peptide) not in allowed_lens:
+                        if (
+                            e.il_key in used_il
+                            or not (len_lo <= len(e.peptide) <= len_hi)
+                            or len(e.peptide) not in allowed_lens
+                        ):
                             continue
                         used_il.add(e.il_key)
                         hard_entries.append(e)
                     if len(hard_entries) >= eff_k_hard:
                         break
+                # Pass 2: fill any remaining hard slots from allowed_lens
+                if len(hard_entries) < eff_k_hard:
+                    for ak in bag_al_keys:
+                        for e in step_hard_by_allele.get(ak, ()):
+                            if len(hard_entries) >= eff_k_hard:
+                                break
+                            if e.il_key in used_il or len(e.peptide) not in allowed_lens:
+                                continue
+                            used_il.add(e.il_key)
+                            hard_entries.append(e)
+                        if len(hard_entries) >= eff_k_hard:
+                            break
             chosen: list[tuple[BankDecoyEntry, bool]] = [(e, True) for e in hard_entries]
 
-            # 2. Fill remaining slots from the shared rotating bank prefix (exact allele sharing!)
-            # Every step rotates to a brand-new disjoint proteome shard (1/N_sets), so using the
-            # bank prefix maximizes (decoy, allele) deduplication (~3x fewer pairs & 2x less VRAM!)
-            # while spare tail slots cleanly absorb any positive I/L collision.
+            # 2a. Fill parent-length-matched fraction from exact-length rotating sub-bank
+            rem_fresh = max(0, k_neg - len(chosen))
+            k_matched_slot = int(round(rem_fresh * plf)) if (plf > 0.0 and len_bank) else 0
+            if k_matched_slot > 0:
+                target_after_matched = min(k_neg, len(chosen) + k_matched_slot)
+                for cand_e in len_bank:
+                    if len(chosen) >= target_after_matched:
+                        break
+                    if cand_e.il_key in used_il:
+                        continue
+                    used_il.add(cand_e.il_key)
+                    chosen.append((cand_e, False))
+
+            # 2b. Fill remaining slots from the broad uniform rotating bank (length-cliff prior!)
             if len(chosen) < k_neg and bank:
                 for cand_e in bank:
                     if len(chosen) >= k_neg:
@@ -896,6 +976,21 @@ class SharedBankNegativeEngine:
             row_is_endo_proc=None,
             lab_digestion=None,
         )
+
+        # Length-sort unique (decoy, allele) binding pairs so chunked sliding-window scoring
+        # evaluates 8-11-mer chunks at max_p<=11 (1-3 windows) instead of padding every Class I
+        # chunk out to max_p=40 (32 windows)! Exact zero-approximation permutation.
+        if len(unique_pairs_str) > 1:
+            pair_order = sorted(
+                range(len(unique_pairs_str)), key=lambda idx: len(unique_pairs_str[idx][0])
+            )
+            old_to_new = [0] * len(pair_order)
+            for new_i, old_i in enumerate(pair_order):
+                old_to_new[old_i] = new_i
+            unique_pairs_str = [unique_pairs_str[i] for i in pair_order]
+            pair_decoy_ids = [pair_decoy_ids[i] for i in pair_order]
+            pair_allele_ids = [pair_allele_ids[i] for i in pair_order]
+            pres_pair_ids = [old_to_new[pi] for pi in pres_pair_ids]
 
         # Pre-align unique alleles & raw peptide tokens for CollatedBindingPairs (LRU-cached!)
         u_pair_lens = [len(p[0]) for p in unique_pairs_str]

@@ -6387,6 +6387,9 @@ class PrestoV8(nn.Module):
         enc_states: Mapping[str, torch.Tensor],
         *,
         collated_binding: Any | None = None,
+        precomputed_surf_out: Mapping[str, torch.Tensor] | None = None,
+        precomputed_state_bkts: Sequence[torch.Tensor] | None = None,
+        precomputed_state_loc: Mapping[str, tuple[int, int]] | None = None,
     ) -> dict[str, torch.Tensor]:
         """Compute strictly context-free intrinsic pMHC binding latent ``z_bind [P, d]``."""
         n_pairs = len(unique_pairs)
@@ -6418,7 +6421,10 @@ class PrestoV8(nn.Module):
         c1 = self.groove_chain_emb.weight[1].to(dtype=dt)
         top_drop_p = float(self.config.groove_topology_dropout_p) if self.training else 0.0
         surf_out: dict[str, torch.Tensor] | None = None
-        if self.groove_surface_encoder is not None:
+        if precomputed_surf_out is not None:
+            surf_out = dict(precomputed_surf_out)
+            g_ctx_u = torch.cat([surf_out["z_g1"], surf_out["z_g2"]], dim=-1)
+        elif self.groove_surface_encoder is not None:
             if collated_binding is not None and collated_binding.pair_surf_aa_ids is not None:
                 surf_out = self.groove_surface_encoder.forward_collated(
                     collated_binding.pair_surf_aa_ids,
@@ -6495,21 +6501,30 @@ class PrestoV8(nn.Module):
                 u_peps.append(p_str)
             pair_pep_idx.append(ui)
         pair_pep_t = torch.tensor(pair_pep_idx, dtype=torch.long, device=dev)
+        state_bkts_ref: Sequence[torch.Tensor] | None = None
+        state_loc_ref: Mapping[str, tuple[int, int]] | None = None
+        if precomputed_state_bkts is not None and precomputed_state_loc is not None:
+            state_bkts_ref = precomputed_state_bkts
+            state_loc_ref = precomputed_state_loc
+        elif getattr(self, "_last_enc_state_id", None) == id(enc_states):
+            state_bkts_ref = getattr(self, "_last_enc_state_bkts", None)
+            state_loc_ref = getattr(self, "_last_enc_state_loc", None)
         use_bkt_gather = (
-            getattr(self, "_last_enc_state_id", None) == id(enc_states)
-            and bool(getattr(self, "_last_enc_state_bkts", None))
-            and all(p in self._last_enc_state_loc for p in u_peps)
+            bool(state_bkts_ref)
+            and state_loc_ref is not None
+            and all(p in state_loc_ref for p in u_peps)
         )
-        if use_bkt_gather:
+        self._last_bind_used_bkt_gather = bool(use_bkt_gather)
+        if use_bkt_gather and state_bkts_ref is not None and state_loc_ref is not None:
             by_bkt_u: dict[int, list[tuple[int, int]]] = {}
             for ui, p_str in enumerate(u_peps):
-                bkt_i, row_i = self._last_enc_state_loc[p_str]
+                bkt_i, row_i = state_loc_ref[p_str]
                 by_bkt_u.setdefault(bkt_i, []).append((ui, row_i))
             bkt_chunks: list[torch.Tensor] = []
             bkt_u_order: list[int] = []
             for bkt_i, items in by_bkt_u.items():
                 row_idx_t = torch.tensor([ri for _, ri in items], dtype=torch.long, device=dev)
-                bkt_st = self._last_enc_state_bkts[bkt_i].index_select(0, row_idx_t)
+                bkt_st = state_bkts_ref[bkt_i].index_select(0, row_idx_t)
                 bl = bkt_st.size(1)
                 if bl > max_p:
                     bkt_st = bkt_st[:, :max_p, :]
@@ -8958,8 +8973,12 @@ class PrestoV8(nn.Module):
 
         # 1. Encode U_d unique bank decoy peptides ONCE (main + dedicated MS + N/C flanks)
         enc_pooled_d, enc_states_d = self._encode_all_collated(sb_d.seq_buckets)
+        sb_state_bkts = tuple(self._last_enc_state_bkts)
+        sb_state_loc = dict(self._last_enc_state_loc)
         enc_pooled_all = {**cache["enc_pooled"], **enc_pooled_d}
         enc_states_all = {**cache["enc_states"], **enc_states_d}
+        # Keep fast contiguous bucket-gather active for all decoy peptides (zero Python F.pad!).
+        self._last_enc_state_id = id(enc_states_all)
 
         # 2. Intrinsic pMHC binding on U_pair unique (decoy, allele) pairs ONLY (chunk-safe!)
         n_pairs_total = len(sb_d.binding.unique_pairs)
@@ -8970,6 +8989,26 @@ class PrestoV8(nn.Module):
             op_parts: list[torch.Tensor] = []
             has_op = True
             cb_full = sb_d.binding
+            # Precompute MHC groove surfaces ONCE across all unique alleles instead of repeating
+            # groove_surface_encoder on every chunk & checkpoint recomputation!
+            top_drop_p_sb = float(self.config.groove_topology_dropout_p) if self.training else 0.0
+            surf_keys_sb: tuple[str, ...] = ()
+            surf_vals_sb: tuple[torch.Tensor, ...] = ()
+            if self.groove_surface_encoder is not None and cb_full.pair_surf_aa_ids is not None:
+                surf_dict_sb = self.groove_surface_encoder.forward_collated(
+                    cb_full.pair_surf_aa_ids,
+                    cb_full.pair_surf_ins,
+                    cb_full.pair_surf_topo_ids,
+                    dtype=dt,
+                    top_drop_p=top_drop_p_sb,
+                )
+                surf_keys_sb = tuple(surf_dict_sb.keys())
+                surf_vals_sb = tuple(surf_dict_sb[k] for k in surf_keys_sb)
+            n_bkt_sb = len(sb_state_bkts)
+            ckpt_inputs_sb: tuple[torch.Tensor, ...] = (*sb_state_bkts, *surf_vals_sb)
+            has_real_ckpt_inputs = len(ckpt_inputs_sb) > 0
+            if not has_real_ckpt_inputs:
+                ckpt_inputs_sb = (torch.zeros((), device=dev, dtype=dt, requires_grad=True),)
             for s0 in range(0, n_pairs_total, eff_pair_chunk):
                 e0 = min(n_pairs_total, s0 + eff_pair_chunk)
                 sl_pairs = cb_full.unique_pairs[s0:e0]
@@ -9007,14 +9046,23 @@ class PrestoV8(nn.Module):
                 )
 
                 def _bind_chunk_fn(
-                    _dummy: torch.Tensor,
+                    *tensors: torch.Tensor,
                     _cb: CollatedBindingPairs = cb_sl,
                 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                    _bkts = tensors[:n_bkt_sb] if has_real_ckpt_inputs else sb_state_bkts
+                    _surf_map: dict[str, torch.Tensor] | None = (
+                        dict(zip(surf_keys_sb, tensors[n_bkt_sb:], strict=True))
+                        if (has_real_ckpt_inputs and surf_keys_sb)
+                        else None
+                    )
                     bo = self._encode_binding_pairs(
                         _cb.unique_pairs,
                         enc_pooled_all,
                         enc_states_all,
                         collated_binding=_cb,
+                        precomputed_surf_out=_surf_map,
+                        precomputed_state_bkts=_bkts,
+                        precomputed_state_loc=sb_state_loc,
                     )
                     zb_c = bo["z_bind"]
                     kd_c, _ = self.canonical_kd_from_q0(bo)
@@ -9029,11 +9077,11 @@ class PrestoV8(nn.Module):
                 if torch.is_grad_enabled():
                     zb_c, kd_c, op_t = _ckpt(
                         _bind_chunk_fn,
-                        torch.zeros((), device=dev, dtype=dt, requires_grad=True),
+                        *ckpt_inputs_sb,
                         use_reentrant=False,
                     )
                 else:
-                    zb_c, kd_c, op_t = _bind_chunk_fn(torch.zeros((), device=dev, dtype=dt))
+                    zb_c, kd_c, op_t = _bind_chunk_fn(*ckpt_inputs_sb)
                 zb_parts.append(zb_c)
                 kd_parts.append(kd_c)
                 if op_t.numel() > 0:
@@ -9051,6 +9099,8 @@ class PrestoV8(nn.Module):
                 enc_pooled_all,
                 enc_states_all,
                 collated_binding=sb_d.binding,
+                precomputed_state_bkts=sb_state_bkts,
+                precomputed_state_loc=sb_state_loc,
             )
             z_bind_u = binding_out["z_bind"]
             kd_u_mu, _ = self.canonical_kd_from_q0(binding_out)

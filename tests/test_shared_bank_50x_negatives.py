@@ -200,6 +200,9 @@ def test_shared_bank_exact_parity_with_independent_forward_batch() -> None:
         with torch.no_grad():
             main_out = model.forward_collated(coll, return_shared_bank_cache=True)
             sb_out = model.forward_shared_bank_decoys(sb, main_out=main_out)
+        assert getattr(model, "_last_bind_used_bkt_gather", False) is True
+        u_pair_lens = [len(p[0]) for p in sb.binding.unique_pairs]
+        assert u_pair_lens == sorted(u_pair_lens), "unique_pairs must be length-sorted"
 
         # Materialize the exact same decoy Observations independently and score via forward_batch
         indep_obs: list[Observation] = []
@@ -441,6 +444,7 @@ def test_chunked_checkpointed_shared_bank_and_multichunk_train_step_exact_parity
         pair_chunk_size=7,
         pres_chunk_size=11,
     )
+    assert getattr(model_chk, "_last_bind_used_bkt_gather", False) is True
     assert (
         float((sb_ref["neg_obs_logits"] - sb_chk["neg_obs_logits"]).detach().abs().max().item())
         < 1e-5
@@ -451,15 +455,20 @@ def test_chunked_checkpointed_shared_bank_and_multichunk_train_step_exact_parity
     )
     sb_ref["neg_obs_logits"].sum().backward()
     sb_chk["neg_obs_logits"].sum().backward()
-    max_grad_diff = 0.0
+    assert getattr(model_chk, "_last_bind_used_bkt_gather", False) is True
+    max_rel_diff = 0.0
     for (n1, p1), (_n2, p2) in zip(
         model_ref.named_parameters(), model_chk.named_parameters(), strict=True
     ):
         if p1.grad is None and p2.grad is None:
             continue
         assert p1.grad is not None and p2.grad is not None, f"grad mismatch on {n1}"
-        max_grad_diff = max(max_grad_diff, float((p1.grad - p2.grad).abs().max().item()))
-    assert max_grad_diff < 1e-4, f"chunked checkpoint grad diff={max_grad_diff}"
+        torch.testing.assert_close(p1.grad, p2.grad, atol=2e-4, rtol=1e-5)
+        rel_d = float((p1.grad - p2.grad).abs().max().item()) / max(
+            1.0, float(p1.grad.abs().max().item())
+        )
+        max_rel_diff = max(max_rel_diff, rel_d)
+    assert max_rel_diff < 1e-5, f"chunked checkpoint rel grad diff={max_rel_diff}"
 
     # 2. Regression test: train_step_v8 with micro_batch_max_rows=2 (forces len(chunks)=2)
     # MUST still execute Phase B shared-bank 16:1 and match single-chunk losses (<1e-4)!
@@ -603,3 +612,79 @@ def test_shared_bank_zero_double_flank_dropout_and_exact_bce_odds_scaling() -> N
         assert 0.50 < bce_only < 0.85, f"k_neg={k_val} BCE scale blowup: bce_only={bce_only:.4f}"
         bce_by_k[k_val] = bce_only
     assert abs(bce_by_k[50] - bce_by_k[64]) < 1e-2, f"K_neg BCE drift: {bce_by_k}"
+
+
+def test_shared_bank_parent_length_matching_and_aimd_transient_recovery() -> None:
+    """Wave-J unified_lengths=5..40 keeps 55% exact parent-length decoys & length-sorted pairs."""
+    from presto.training.train_v6 import AdaptiveMicrobatchController
+
+    torch.manual_seed(131)
+    model = _make_model(use_erap=False)
+    rows = _make_sample_rows()
+    otf = OnTheFlyElutionDecoySampler(
+        proteins_by_id=_tiny_proteome(),
+        k_uniform=6,
+        k_same_protein=0,
+        k_hard=0,
+        unified_lengths=tuple(range(5, 41)),
+        unified_parent_length_fraction=0.55,
+        apply_to_all_elution_positives=True,
+    )
+    engine = SharedBankNegativeEngine(
+        otf,
+        k_neg=50,
+        k_hard=8,
+        bank_size_per_class=56,
+        n_disjoint_sets=4,
+        n_sub_banks=2,
+    )
+    sb = engine.build_collated_bank(
+        rows, model, random.Random(77), step=1, total_steps=100, training=True
+    )
+    assert sb is not None
+    # Pairs must be monotonically length-sorted for tight max_p chunking
+    u_lens = [len(p[0]) for p in sb.binding.unique_pairs]
+    assert u_lens == sorted(u_lens)
+
+    # Every positive must receive ~55% exact parent-length decoys + broad 5..40 coverage
+    pres_dctx = sb.pres_dctx_idx.tolist()
+    dctx_dec = sb.dctx_decoy_idx.tolist()
+    slot_decoy_lens: dict[tuple[int, int], int] = {}
+    for ps, ns, pri in zip(
+        sb.cand_pos_slot.tolist(),
+        sb.cand_neg_slot.tolist(),
+        sb.cand_pres_idx.tolist(),
+        strict=True,
+    ):
+        slot_decoy_lens[(ps, ns)] = len(sb.unique_decoys[dctx_dec[pres_dctx[pri]]].peptide)
+
+    for slot_i in range(int(sb.pos_row_indices.numel())):
+        parent = rows[int(sb.pos_row_indices[slot_i].item())]
+        p_len = len(parent.peptide)
+        lens_i = [
+            slot_decoy_lens[(slot_i, j)]
+            for j in range(sb.k_neg)
+            if bool(sb.pos_neg_valid[slot_i, j].item())
+        ]
+        n_exact = sum(1 for ln in lens_i if ln == p_len)
+        n_other = len(lens_i) - n_exact
+        assert n_exact >= 24, f"slot={slot_i} len={p_len} got only {n_exact}/50 exact-length decoys"
+        assert n_other >= 15, (
+            f"slot={slot_i} len={p_len} lost broad length-cliff decoys ({n_other})"
+        )
+
+    # Verify AIMD recovers from a transient compile-warmup VRAM spike (>88%) without latching
+    ctrl = AdaptiveMicrobatchController(10240, min_cap=64, max_cap=16384, probe_interval=2)
+    c_shrunk = ctrl.on_step_ok(
+        peak_vram_gb=72.0, total_vram_gb=79.2, batch_rows=13346, micro_batches=2
+    )
+    assert c_shrunk < 10240
+    assert ctrl.max_safe_cap == 16384
+    ctrl.on_step_ok(peak_vram_gb=42.0, total_vram_gb=79.2, batch_rows=13346, micro_batches=2)
+    c_recovered = ctrl.on_step_ok(
+        peak_vram_gb=42.0, total_vram_gb=79.2, batch_rows=13346, micro_batches=2
+    )
+    assert c_recovered > c_shrunk
+    # Real OOM still permanently latches max_safe_cap
+    c_oom = ctrl.on_oom()
+    assert ctrl.max_safe_cap == c_oom

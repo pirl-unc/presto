@@ -3612,7 +3612,20 @@ def train_step_v8(
     if shared_bank_batch is not None:
         w_elut_sb = _plan_family_weight(plan, "elution")
         if w_elut_sb > 0.0:
-            pair_chunk_sz = 3072 if int(model.config.d_model) >= 384 else 4096
+            _dev_vram_gb = 0.0
+            if torch.cuda.is_available():
+                try:
+                    _dev_vram_gb = float(torch.cuda.get_device_properties(0).total_memory) / (
+                        1024.0**3
+                    )
+                except Exception:
+                    _dev_vram_gb = 0.0
+            if _dev_vram_gb >= 70.0:
+                pair_chunk_sz = 6144 if int(model.config.d_model) >= 384 else 8192
+                pres_chunk_sz = 16384 if int(model.config.d_model) >= 384 else 24576
+            else:
+                pair_chunk_sz = 3072 if int(model.config.d_model) >= 384 else 4096
+                pres_chunk_sz = 8192
             with amp_ctx:
                 if getattr(shared_bank_batch, "pos_collated", None) is not None:
                     pos_out_sb = model.forward_collated(
@@ -3634,7 +3647,7 @@ def train_step_v8(
                     main_out=pos_out_sb,
                     cache_indexed_by_pos_slot=True,
                     pair_chunk_size=pair_chunk_sz,
-                    pres_chunk_size=8192,
+                    pres_chunk_size=pres_chunk_sz,
                 )
                 pos_mu_sb: torch.Tensor = pos_out_sb["primary_mu"]
                 neg_mu_sb: torch.Tensor = sb_out["neg_obs_logits"]

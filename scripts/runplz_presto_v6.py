@@ -5914,7 +5914,7 @@ def run_presto_v6(
 
     width_scale = (256.0 / float(max(128, model_cfg.d_model))) ** 1.5
     if vram_gb >= 70.0:
-        base_cap = 6144
+        base_cap = 10240
     elif vram_gb >= 35.0:
         base_cap = 768
     elif vram_gb >= 20.0:

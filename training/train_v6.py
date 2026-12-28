@@ -1581,7 +1581,6 @@ class AdaptiveMicrobatchController:
             new_cap = self._align(int(self.micro_cap * self.shrink_factor))
             if new_cap < self.micro_cap:
                 self.micro_cap = new_cap
-                self.max_safe_cap = min(self.max_safe_cap, self.micro_cap)
                 self.steps_since_change = 0
             return self.micro_cap
         if (
