@@ -1,3 +1,13 @@
+# 2026-12-28 Wave J Single-Factor Tier-1 Comparative Screen (`J0`–`J7`) on Standalone Hitlist `v16`
+
+Spec: [2026-12-28_wave-j-v16-tier1-screen.md](../experiments/agents/antigravity/plans/2026-12-28_wave-j-v16-tier1-screen.md) · Handoff: [handoff_wave_j_v16_2026-12-28.md](handoff_wave_j_v16_2026-12-28.md)
+
+- [x] **Step 1 — Fix `v16` Indirect MS Val Bundle (`"overexpressed"`) & Canary VRAM/Multi-Chunk Bug (`2759b127`, `b0baa936`):** Fixed `training/indirect_ms_intensity.py` canonical perturbation states, decoupled Phase-A main batch from Phase-B `50:1` Shared-Bank (always active regardless of `len(chunks)` with exact FAMO/Bayes scaling), added checkpointed pair/presentation chunking (cutting `J1` H100 peak VRAM from `76.8 GB → 30.5–32.4 GB`), and verified `59/59` pytest + `ruff` + `ty --error-on-warning` clean.
+- [x] **Step 2 — Verify `J1` Canary & Launch All 8 Wave J Arms (`J0`–`J7`) on Modal `H100!`:** Verified `J1` (`ap-ueDUAEovyIVI6j9u31HgCp`) through Step 25 (`3,789` parity checks `0` violations, `463` leak-free PDB train registers, `sb=50:1`, `h=8,040` = 100% hard replay, `wait=0ms`, `vram=32.4 GB`), then fanned out `J0, J2–J7` in parallel (`8/8` live on `H100!`, frozen in `reproduce/launch.json`).
+- [ ] **Step 3 — Verify `J0, J2–J7` Startup & Close Out Wave J Once Complete (`T+3.5–5.0h`):** Confirm `J5` (`L_15M`), `J2` (`64:1`), and `J7` (`bs=4096`) clear Step 25 cleanly; pull all 8 trajectories & checkpoints; run full paired bootstrap + `102`-complex held-out PDB + unseen-study RT/IM + `#282` Cysteine De-Biasing Gate + public dev (`COLO829`/`HCC1395`, keeping `TEST` & UNC NUT strictly sealed); update experiment `README.md` & `experiments/experiment_log.md`.
+
+---
+
 # 2026-12-28 Async Shared-Bank 50:1 Negative Engine, Zero-Overhead Hard-Decoy Replay & Hitlist `v16` (`SCHEMA_VERSION = 8`) / `#282` Integration
 
 Spec: [2026-12-28_async-shared-bank-50x-negatives-and-v16.md](../experiments/agents/antigravity/plans/2026-12-28_async-shared-bank-50x-negatives-and-v16.md)
