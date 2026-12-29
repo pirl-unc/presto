@@ -208,9 +208,36 @@ _NEGATIVE_INTERVENTION_PREFIXES: tuple[str, ...] = (
 )
 
 
-def require_training_catalog() -> dict[str, int]:
-    """Fail before training if packaging silently removed the APC protein inputs."""
-    controls = ("B2M", "TAP1", "IFNG", "CIITA", "HLA_DOA", "HLA_DM")
+def verify_training_catalog() -> dict[str, Any]:
+    """Fail closed before training if bundled APC/protease/cytokine sequences are missing.
+
+    Returns an audit receipt (path, SHA-256, entry count, canonical control segment counts)
+    suitable for startup logs and ``corpus_manifest``.
+    """
+    if not _CATALOG_PATH.is_file():
+        raise RuntimeError(
+            f"Missing bundled protein catalog at {_CATALOG_PATH}. "
+            "Include data/biology_sequences.json in the training package."
+        )
+    cat = _load_catalog()
+    if not cat:
+        raise RuntimeError(
+            f"Bundled protein catalog at {_CATALOG_PATH} is empty (0 entries). "
+            "Include a populated data/biology_sequences.json in the training package."
+        )
+    controls = (
+        "B2M",
+        "TAP1",
+        "ERAP1",
+        "ERAP2",
+        "PSMB8",
+        "IFNG",
+        "CIITA",
+        "HLA_DOA",
+        "HLA_DM",
+        "CTSS",
+        "PRSS1",
+    )
     resolved = {name: len(resolve_gene_sequences_offline(name)) for name in controls}
     missing = [key for key, count in resolved.items() if not count]
     if missing:
@@ -218,7 +245,18 @@ def require_training_catalog() -> dict[str, int]:
             f"Missing APC proteins {missing} in {_CATALOG_PATH}. "
             "Include the runtime catalog in the training package."
         )
-    return resolved
+    sha256 = hashlib.sha256(_CATALOG_PATH.read_bytes()).hexdigest()
+    return {
+        "path": str(_CATALOG_PATH),
+        "sha256": sha256,
+        "n_entries": len(cat),
+        "resolved_controls": resolved,
+    }
+
+
+def require_training_catalog() -> dict[str, int]:
+    """Fail before training if packaging silently removed the APC protein inputs."""
+    return dict(verify_training_catalog()["resolved_controls"])
 
 
 def _segment_sequence(seq: str, max_len: int = 512) -> tuple[str, ...]:

@@ -1747,6 +1747,7 @@ class RunnerBatchAllocationConfig:
 
     __slots__ = (
         "apc_batch_size",
+        "aux_every_k_steps",
         "balanced_wave11_phys",
         "batch_size",
         "boost_cls2_ba",
@@ -1817,6 +1818,7 @@ class RunnerBatchAllocationConfig:
         suppress_raw_yeast: bool = False,
         suppress_raw_nk: bool = False,
         suppress_raw_qms: bool = False,
+        aux_every_k_steps: int = 1,
     ) -> None:
         self.batch_size = int(batch_size)
         self.total_steps = int(total_steps)
@@ -1851,6 +1853,7 @@ class RunnerBatchAllocationConfig:
         self.suppress_raw_yeast = bool(suppress_raw_yeast)
         self.suppress_raw_nk = bool(suppress_raw_nk)
         self.suppress_raw_qms = bool(suppress_raw_qms)
+        self.aux_every_k_steps = max(1, int(aux_every_k_steps))
 
 
 class StepStreamAllocation:
@@ -2410,30 +2413,37 @@ class RunnerBatchAllocator:
                     elif avail["ms_ion_mobility"] > 0 and avail["ms_retention_time"] == 0:
                         counts["ms_ion_mobility"] = sub_counts["w11_phys_all"]
 
+            aux_k = max(1, int(cfg.aux_every_k_steps))
+            run_aux_step = (aux_k <= 1) or (((step_i - 1) % aux_k) == 0)
             if avail["pdb_crystal_registers"] > 0:
                 counts["pdb_crystal_registers"] = min(avail["pdb_crystal_registers"], 16)
-            if avail["apc_perturbation_contrasts"] > 0:
+            if run_aux_step and avail["apc_perturbation_contrasts"] > 0:
                 n_apc = max(1, int(round(int(cfg.apc_batch_size) * aux_scale)))
                 counts["apc_perturbation_contrasts"] = min(
                     avail["apc_perturbation_contrasts"], n_apc
                 )
 
+        aux_k = max(1, int(cfg.aux_every_k_steps))
+        run_aux_step = (aux_k <= 1) or (((step_i - 1) % aux_k) == 0)
+
         # Pair / contrast streams shared across stages (each gated by its own stage flag)
         if (
-            cfg.use_wave11_shards
+            run_aux_step
+            and cfg.use_wave11_shards
             and avail["paired_dia_vs_dda_ms"] > 0
             and float(stg["dia_dda_weight"]) > 0.0
         ):
             n_diadda = max(1, int(round(64 * aux_scale)))
             counts["paired_dia_vs_dda_ms"] = min(avail["paired_dia_vs_dda_ms"], n_diadda)
         if (
-            float(cfg.nested_consistency_weight) > 0.0
+            run_aux_step
+            and float(cfg.nested_consistency_weight) > 0.0
             and stg["enable_elution"]
             and avail["class2_nested_set_pairs"] > 0
         ):
             n_nested = max(1, int(round(int(cfg.nested_batch_pairs) * aux_scale)))
             counts["class2_nested_set_pairs"] = min(avail["class2_nested_set_pairs"], n_nested)
-        if stg["enable_q0"] and float(cfg.quant_allele_diff_weight) > 0.0:
+        if run_aux_step and stg["enable_q0"] and float(cfg.quant_allele_diff_weight) > 0.0:
             if self._qad_i_rows > 0 and int(cfg.quant_allele_diff_pairs_i) > 0:
                 n_qad_i = max(1, int(round(int(cfg.quant_allele_diff_pairs_i) * aux_scale)))
                 sub_counts["qad_i"] = min(self._qad_i_rows, n_qad_i)
@@ -2676,6 +2686,7 @@ def sample_auxiliary_streams_for_step(
     w10_ms1_neg: Sequence[Any] = (),
     draw_seq_fn: Any = None,
     quant_allele_diff_hard_frac: float = 0.65,
+    sample_aux_contrasts: bool = True,
 ) -> dict[str, list[Any]]:
     """Execute all auxiliary & pair stream draws strictly from a ``StepStreamAllocation`` (#256).
 
@@ -2728,21 +2739,33 @@ def sample_auxiliary_streams_for_step(
 
     apc_batch = (
         list(apc_pool.sample(rng, int(c["apc_perturbation_contrasts"])))
-        if (apc_pool is not None and c.get("apc_perturbation_contrasts", 0) > 0)
+        if (
+            sample_aux_contrasts
+            and apc_pool is not None
+            and c.get("apc_perturbation_contrasts", 0) > 0
+        )
         else []
     )
     dia_dda_batch = (
         list(w11_diadda_pool.sample(rng, int(c["paired_dia_vs_dda_ms"])))
-        if (w11_diadda_pool is not None and c.get("paired_dia_vs_dda_ms", 0) > 0)
+        if (
+            sample_aux_contrasts
+            and w11_diadda_pool is not None
+            and c.get("paired_dia_vs_dda_ms", 0) > 0
+        )
         else []
     )
     nested_batch = (
         list(nested_sampler.sample(rng, int(c["class2_nested_set_pairs"])))
-        if (nested_sampler is not None and c.get("class2_nested_set_pairs", 0) > 0)
+        if (
+            sample_aux_contrasts
+            and nested_sampler is not None
+            and c.get("class2_nested_set_pairs", 0) > 0
+        )
         else []
     )
     qad_batch: list[Any] = []
-    if qad_sampler_i is not None and sc.get("qad_i", 0) > 0:
+    if sample_aux_contrasts and qad_sampler_i is not None and sc.get("qad_i", 0) > 0:
         qad_batch.extend(
             qad_sampler_i.sample(
                 rng,
@@ -2750,7 +2773,7 @@ def sample_auxiliary_streams_for_step(
                 hard_close_fraction=float(quant_allele_diff_hard_frac),
             )
         )
-    if qad_sampler_ii is not None and sc.get("qad_ii", 0) > 0:
+    if sample_aux_contrasts and qad_sampler_ii is not None and sc.get("qad_ii", 0) > 0:
         qad_batch.extend(
             qad_sampler_ii.sample(
                 rng,
@@ -3508,10 +3531,18 @@ def run_presto_v6(
                 hl_export_spec = eff_corpus_vol_dir
                 break
     use_hitlist_4table = bool(hl_export_spec)
-    if use_hitlist_4table and is_v8:
-        from presto.data.biology_sequences import require_training_catalog
+    biology_catalog_receipt: dict[str, Any] | None = None
+    if is_v8:
+        from presto.data.biology_sequences import verify_training_catalog
 
-        print(f"[v6] APC protein segments {require_training_catalog()}", flush=True)
+        biology_catalog_receipt = verify_training_catalog()
+        print(
+            f"[v6] Bundled biology_sequences.json verified: "
+            f"entries={biology_catalog_receipt['n_entries']} "
+            f"sha256={str(biology_catalog_receipt['sha256'])[:12]} "
+            f"controls={biology_catalog_receipt['resolved_controls']}",
+            flush=True,
+        )
     # Never silently overlay legacy v14b corpus shards onto a standalone Hitlist v2/4-table export;
     # supplements must be explicitly requested via --supplement-corpus-dir.
     eff_supp_dir = str(supplement_corpus_dir or "").strip().rstrip("/")
@@ -4551,6 +4582,7 @@ def run_presto_v6(
             protected=hl_protected,
             split_policy="presto_canonical_embargo",
         )
+        hl_val_ctr = hl_val.contrasts_table if hl_val is not None else None
         # Fail fast if any validation DIA/DDA comparison references a training qMS row (#271)
         _w11_tr_store_tbl = getattr(getattr(w11_tr, "_row_store", None), "_table", None)
         if (
@@ -4558,19 +4590,41 @@ def run_presto_v6(
             and "observation_id" in _w11_tr_store_tbl.schema.names
             and int(_w11_tr_store_tbl.num_rows) > 0
         ):
+            _tr_obs_ids = _w11_tr_store_tbl["observation_id"].to_pylist()
             assert_no_cross_partition_contrast_leaks(
-                _w11_tr_store_tbl["observation_id"].to_pylist(),
+                _tr_obs_ids,
                 hl_train.contrasts_table,
                 contrast_split="validation",
                 contrast_types=("dia_vs_dda",),
                 split_policy="presto_canonical_embargo",
                 protected=hl_protected,
             )
-        w11_diadda_val = extract_dia_vs_dda_pairs_from_contrasts(
-            hl_train.contrasts_table,
-            split="validation",
-            split_policy="presto_canonical_embargo",
+            if hl_val_ctr is not None:
+                assert_no_cross_partition_contrast_leaks(
+                    _tr_obs_ids,
+                    hl_val_ctr,
+                    contrast_split="validation",
+                    contrast_types=("dia_vs_dda",),
+                    split_policy="hitlist_native",
+                )
+        w11_diadda_val_src = "hitlist_native"
+        w11_diadda_val = (
+            extract_dia_vs_dda_pairs_from_contrasts(
+                hl_val_ctr,
+                split="validation",
+                split_policy="hitlist_native",
+                allow_test_split=False,
+            )
+            if hl_val_ctr is not None
+            else []
         )
+        if not w11_diadda_val:
+            w11_diadda_val_src = "presto_canonical_embargo"
+            w11_diadda_val = extract_dia_vs_dda_pairs_from_contrasts(
+                hl_train.contrasts_table,
+                split="validation",
+                split_policy="presto_canonical_embargo",
+            )
         # Release validation export & 4M-row contrasts table now that all extracts are built
         hl_val = None
         hl_train.contrasts_table = None
@@ -4580,7 +4634,8 @@ def run_presto_v6(
             f"run_obs={len(w11_tr):,}/{len(w11_val_obs):,} ({len(w11_run_buckets)} runs>=4) "
             f"rt_runs={len(w11_rt_buckets)} im_runs={len(w11_im_buckets)} "
             f"(phys_val={len(w11_phys_val):,} [{w11_phys_val_src}]) "
-            f"paired_dia_vs_dda={len(w11_diadda_train):,}/{len(w11_diadda_val):,}",
+            f"paired_dia_vs_dda={len(w11_diadda_train):,}/{len(w11_diadda_val):,} "
+            f"[{w11_diadda_val_src}]",
             flush=True,
         )
     elif use_wave11_shards:
@@ -5357,6 +5412,7 @@ def run_presto_v6(
     corpus_manifest = {
         "run_id": run_id,
         "ppv_mhc_sha256": ppv_mhc_sha256,
+        "biology_sequence_catalog": biology_catalog_receipt,
         "corpus_mode": CORPUS_MODE,
         "exact_microbatch_parity": True,
         "stability_quarantine_enabled": True,
@@ -5513,6 +5569,7 @@ def run_presto_v6(
             suppress_raw_yeast=_suppress_raw_yeast,
             suppress_raw_nk=_suppress_raw_nk,
             suppress_raw_qms=_suppress_raw_qms,
+            aux_every_k_steps=int(aux_every_k_steps),
         ),
     )
     projected_epochs = step_allocator.project_epoch_coverage()
@@ -6131,6 +6188,8 @@ def run_presto_v6(
         hard_cache_parents: list[Observation] = []
         eff_k_hard = 0
 
+        aux_k = max(1, int(aux_every_k_steps))
+        run_aux_step = (aux_k <= 1) or (((step - 1) % aux_k) == 0)
         aux_draws = sample_auxiliary_streams_for_step(
             alloc,
             rng=rng,
@@ -6153,17 +6212,12 @@ def run_presto_v6(
             w10_ms1_neg=w10_ms1_neg,
             draw_seq_fn=_draw_seq,
             quant_allele_diff_hard_frac=float(quant_allele_diff_hard_frac),
+            sample_aux_contrasts=run_aux_step,
         )
-        aux_k = max(1, int(aux_every_k_steps))
-        run_aux_step = (aux_k <= 1) or (((step - 1) % aux_k) == 0)
-        apc_batch: list[Observation] = aux_draws["apc_batch"] if run_aux_step else []
-        dia_dda_batch = aux_draws["dia_dda_batch"] if run_aux_step else []
-        nested_batch: list[tuple[Observation, Observation]] = (
-            aux_draws["nested_batch"] if run_aux_step else []
-        )
-        qad_batch: list[tuple[Observation, Observation]] = (
-            aux_draws["qad_batch"] if run_aux_step else []
-        )
+        apc_batch: list[Observation] = aux_draws["apc_batch"]
+        dia_dda_batch = aux_draws["dia_dda_batch"]
+        nested_batch: list[tuple[Observation, Observation]] = aux_draws["nested_batch"]
+        qad_batch: list[tuple[Observation, Observation]] = aux_draws["qad_batch"]
 
         if progressive_curriculum and not stg["enable_q0"]:
             # Stage 1 (MHC-free identifiability pre-anchor: Q1 cleavage/TAP + Q4 MS1 + bulk)
@@ -7502,6 +7556,129 @@ def run_presto_v6(
         for step, payload, wait_ms in prefetcher:
             _run_gpu_step(step, payload, wait_ms)
 
+    stream_cov = summarize_stream_telemetry(
+        {
+            "class1_elution_ms_mono": elut_i_mono_div,
+            "class1_elution_ms_multi": elut_i_multi_div,
+            "class2_elution_ms": elut_ii_div["all_any"] if elut_ii_div is not None else None,
+            "class2_elution_ms_mono_short": (
+                elut_ii_div["mono_short"] if elut_ii_div is not None else None
+            ),
+            "class2_elution_ms_mono_long": (
+                elut_ii_div["mono_long"] if elut_ii_div is not None else None
+            ),
+            "class2_elution_ms_all_short": (
+                elut_ii_div["all_short"] if elut_ii_div is not None else None
+            ),
+            "class2_elution_ms_all_long": (
+                elut_ii_div["all_long"] if elut_ii_div is not None else None
+            ),
+            "class1_quantitative_affinity": aff_qi_div,
+            "class1_qualitative_binding": aff_li_div,
+            "class2_quantitative_affinity": aff_qii_div,
+            "class2_qualitative_binding": aff_lii_div,
+            "untyped_elution_ms": untyped_elut_pool,
+            "peptide_mhc_stability": stab_pool,
+            "class1_tcell_response": tc_i_pool,
+            "class2_tcell_response": tc_ii_pool,
+            "paired_tcr_recognition": tc_paired_pool,
+            "antigen_processing_cleavage": q1_proc_pool,
+            "bulk_proteomics_digests": bulk_pool,
+            "apc_perturbation_contrasts": apc_pool,
+            "yeast_display_binding": yeast_pool,
+            "nk_receptor_binding": nk_pool,
+            "quantitative_ms_abundance": (
+                qabund_pool if len(qabund_pool) > 0 else w11_run_deck_pool
+            ),
+            "ms_retention_time": w11_rt_pool,
+            "ms_ion_mobility": w11_im_pool,
+            "paired_dia_vs_dda_ms": w11_diadda_pool,
+            "pdb_crystal_registers": crystal_pool,
+            "class2_nested_set_pairs": nested_sampler,
+            "cross_allele_affinity_pairs_i": qad_sampler_i,
+            "cross_allele_affinity_pairs_ii": qad_sampler_ii,
+        }
+    )
+    distinct_row_coverage: dict[str, dict[str, float | int]] = {}
+    if elut_i_mono_div is not None and elut_i_multi_div is not None:
+        m_cov = stream_cov.get("class1_elution_ms_mono") or {}
+        p_cov = stream_cov.get("class1_elution_ms_multi") or {}
+        tot_r = int(m_cov.get("total_rows", 0)) + int(p_cov.get("total_rows", 0))
+        tot_d = int(m_cov.get("total_draws", 0)) + int(p_cov.get("total_draws", 0))
+        uniq_r = int(m_cov.get("unique_rows_seen", 0)) + int(p_cov.get("unique_rows_seen", 0))
+        distinct_row_coverage["class1_elution_ms"] = {
+            "pool_rows": tot_r,
+            "total_draws": tot_d,
+            "unique_rows_seen": uniq_r,
+            "overall_epochs": round(float(tot_d) / float(tot_r), 4) if tot_r > 0 else 0.0,
+            "unique_coverage_pct": (
+                round(100.0 * float(uniq_r) / float(tot_r), 2) if tot_r > 0 else 0.0
+            ),
+        }
+    if elut_ii_div is not None:
+        e2_tot = len(elut_ii_div["all_any"])
+        e2_draws = sum(
+            int((stream_cov.get(k) or {}).get("total_draws", 0))
+            for k in (
+                "class2_elution_ms",
+                "class2_elution_ms_mono_short",
+                "class2_elution_ms_mono_long",
+                "class2_elution_ms_all_short",
+                "class2_elution_ms_all_long",
+            )
+        )
+        e2_uniq = elut_ii_div["all_any"].shared_unique_rows_seen()
+        if e2_uniq is None:
+            e2_uniq = min(
+                e2_tot,
+                sum(
+                    int((stream_cov.get(k) or {}).get("unique_rows_seen", 0))
+                    for k in ("class2_elution_ms_all_short", "class2_elution_ms_all_long")
+                ),
+            )
+        distinct_row_coverage["class2_elution_ms"] = {
+            "pool_rows": int(e2_tot),
+            "total_draws": int(e2_draws),
+            "unique_rows_seen": int(e2_uniq),
+            "overall_epochs": round(float(e2_draws) / float(e2_tot), 4) if e2_tot > 0 else 0.0,
+            "unique_coverage_pct": (
+                round(100.0 * float(e2_uniq) / float(e2_tot), 2) if e2_tot > 0 else 0.0
+            ),
+        }
+    for _sk, _sv in stream_cov.items():
+        if _sk.startswith(("class1_elution_ms_", "class2_elution_ms")):
+            continue
+        _tr = int(_sv.get("total_rows", 0))
+        _td = int(_sv.get("total_draws", 0))
+        if _tr <= 0 and _td <= 0:
+            continue
+        _ur = int(_sv.get("unique_rows_seen", 0))
+        distinct_row_coverage[_sk] = {
+            "pool_rows": _tr,
+            "total_draws": _td,
+            "unique_rows_seen": _ur,
+            "overall_epochs": float(_sv.get("overall_epochs", 0.0)),
+            "unique_coverage_pct": float(_sv.get("unique_coverage_pct", 0.0)),
+        }
+    if distinct_row_coverage:
+        _cov_brief = " | ".join(
+            (
+                f"{k}={v['unique_rows_seen']:,}/{v['pool_rows']:,}"
+                f"({v['unique_coverage_pct']:.1f}%, {v['total_draws']:,}d)"
+            )
+            for k, v in distinct_row_coverage.items()
+            if k
+            in (
+                "class1_elution_ms",
+                "class2_elution_ms",
+                "class1_quantitative_affinity",
+                "class2_quantitative_affinity",
+                "peptide_mhc_stability",
+                "bulk_proteomics_digests",
+            )
+        )
+        print(f"[v6] Distinct-row coverage: {_cov_brief}", flush=True)
+
     summary = {
         "run_id": run_id,
         "run_name": run_name,
@@ -7525,49 +7702,8 @@ def run_presto_v6(
         "scale_aux_with_batch_size": bool(scale_aux_with_batch_size),
         "aux_batch_scale": round(aux_scale, 3),
         "cyclic_deck_coverage": cyclic_decks.summary() if cyclic_decks is not None else None,
-        "stream_coverage_telemetry": summarize_stream_telemetry(
-            {
-                "class1_elution_ms_mono": elut_i_mono_div,
-                "class1_elution_ms_multi": elut_i_multi_div,
-                "class2_elution_ms": elut_ii_div["all_any"] if elut_ii_div is not None else None,
-                "class2_elution_ms_mono_short": (
-                    elut_ii_div["mono_short"] if elut_ii_div is not None else None
-                ),
-                "class2_elution_ms_mono_long": (
-                    elut_ii_div["mono_long"] if elut_ii_div is not None else None
-                ),
-                "class2_elution_ms_all_short": (
-                    elut_ii_div["all_short"] if elut_ii_div is not None else None
-                ),
-                "class2_elution_ms_all_long": (
-                    elut_ii_div["all_long"] if elut_ii_div is not None else None
-                ),
-                "class1_quantitative_affinity": aff_qi_div,
-                "class1_qualitative_binding": aff_li_div,
-                "class2_quantitative_affinity": aff_qii_div,
-                "class2_qualitative_binding": aff_lii_div,
-                "untyped_elution_ms": untyped_elut_pool,
-                "peptide_mhc_stability": stab_pool,
-                "class1_tcell_response": tc_i_pool,
-                "class2_tcell_response": tc_ii_pool,
-                "paired_tcr_recognition": tc_paired_pool,
-                "antigen_processing_cleavage": q1_proc_pool,
-                "bulk_proteomics_digests": bulk_pool,
-                "apc_perturbation_contrasts": apc_pool,
-                "yeast_display_binding": yeast_pool,
-                "nk_receptor_binding": nk_pool,
-                "quantitative_ms_abundance": (
-                    qabund_pool if len(qabund_pool) > 0 else w11_run_deck_pool
-                ),
-                "ms_retention_time": w11_rt_pool,
-                "ms_ion_mobility": w11_im_pool,
-                "paired_dia_vs_dda_ms": w11_diadda_pool,
-                "pdb_crystal_registers": crystal_pool,
-                "class2_nested_set_pairs": nested_sampler,
-                "cross_allele_affinity_pairs_i": qad_sampler_i,
-                "cross_allele_affinity_pairs_ii": qad_sampler_ii,
-            }
-        ),
+        "stream_coverage_telemetry": stream_cov,
+        "distinct_row_coverage": distinct_row_coverage,
         "elapsed_sec": round(time.monotonic() - t_train, 1),
         "final_val": val_hist[-1] if val_hist else None,
         "val_history": val_hist,

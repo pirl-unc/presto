@@ -1834,6 +1834,7 @@ class SqrtStratifiedSampler:
         power: float = 0.5,
         cyclic: bool = False,
         seed: int = 42,
+        shared_seen_mask: np.ndarray | None = None,
     ) -> None:
         self._buckets: tuple[Sequence[Observation], ...] = tuple(b for b in buckets if len(b) > 0)
         self._power = float(power)
@@ -1843,6 +1844,9 @@ class SqrtStratifiedSampler:
         )
         self._total_rows = sum(len(b) for b in self._buckets)
         self._bucket_draws: list[int] = [0] * len(self._buckets)
+        self._seen_masks: list[np.ndarray | None] = [None] * len(self._buckets)
+        self._seen_unique_counts: list[int] = [0] * len(self._buckets)
+        self._shared_seen_mask: np.ndarray | None = shared_seen_mask
         weights = [float(len(b)) ** self._power for b in self._buckets]
         self._cum_weights: list[float] = list(accumulate(weights))
         self._bucket_ids: list[int] = list(range(len(self._buckets)))
@@ -1865,6 +1869,30 @@ class SqrtStratifiedSampler:
     def num_buckets(self) -> int:
         return len(self._buckets)
 
+    def _record_seen_bucket_indices(self, bi: int, idxs: np.ndarray) -> None:
+        if self._cyclic or idxs.size == 0:
+            return
+        n = len(self._buckets[bi])
+        if self._seen_unique_counts[bi] >= n:
+            return
+        mask = self._seen_masks[bi]
+        if mask is None:
+            mask = np.zeros(n, dtype=np.bool_)
+            self._seen_masks[bi] = mask
+        uniq_idx = np.unique(idxs)
+        newly_seen = int(np.count_nonzero(~mask[uniq_idx]))
+        if newly_seen > 0:
+            mask[uniq_idx] = True
+            self._seen_unique_counts[bi] += newly_seen
+            if self._seen_unique_counts[bi] >= n:
+                self._seen_masks[bi] = None
+
+    def shared_unique_rows_seen(self) -> int | None:
+        """Exact deduplicated distinct-row count across sibling samplers sharing a bitmask."""
+        if self._shared_seen_mask is None:
+            return None
+        return int(np.count_nonzero(self._shared_seen_mask))
+
     def _draw_indices_from_bucket(self, bi: int, k: int, rng: random.Random) -> np.ndarray:
         b = self._buckets[bi]
         n = len(b)
@@ -1873,16 +1901,18 @@ class SqrtStratifiedSampler:
         if self._decks is not None:
             return self._decks.draw_indices(b, k, name=f"b_{bi}")
         if k <= n:
-            return np.asarray(rng.sample(range(n), k), dtype=np.int32)
-        return np.asarray([rng.randrange(n) for _ in range(k)], dtype=np.int32)
+            out_idx = np.asarray(rng.sample(range(n), k), dtype=np.int32)
+        else:
+            out_idx = np.asarray([rng.randrange(n) for _ in range(k)], dtype=np.int32)
+        self._record_seen_bucket_indices(bi, out_idx)
+        return out_idx
 
     def _draw_from_bucket(self, bi: int, k: int, rng: random.Random) -> list[Observation]:
         b = self._buckets[bi]
         if self._decks is not None:
             return self._decks.draw(b, k, name=f"b_{bi}")
-        if k <= len(b):
-            return rng.sample(b, k)
-        return rng.choices(b, k=k)
+        idxs = self._draw_indices_from_bucket(bi, k, rng)
+        return [b[int(i)] for i in idxs.tolist()]
 
     def _materialize_counts(self, counts: dict[int, int], rng: random.Random) -> list[Observation]:
         for bi, k in counts.items():
@@ -1896,6 +1926,8 @@ class SqrtStratifiedSampler:
             if not raw_chunks:
                 return []
             all_raw = raw_chunks[0] if len(raw_chunks) == 1 else np.concatenate(raw_chunks, axis=0)
+            if self._shared_seen_mask is not None and all_raw.size > 0:
+                self._shared_seen_mask[all_raw] = True
             return self._shared_arrow_pool.materialize_many_sorted(all_raw)
         out: list[Observation] = []
         for bi, k in counts.items():
@@ -1938,13 +1970,14 @@ class SqrtStratifiedSampler:
         return self._materialize_counts(counts, rng)
 
     def coverage_telemetry(self) -> dict[str, float | int]:
-        """Return exact per-bucket epoch and unique coverage telemetry."""
+        """Return exact per-bucket epoch and distinct unique-row coverage telemetry."""
         total_draws = int(sum(self._bucket_draws))
         if self._total_rows <= 0 or not self._buckets:
             return {
                 "total_rows": 0,
                 "num_strata": 0,
                 "total_draws": 0,
+                "unique_rows_seen": 0,
                 "overall_epochs": 0.0,
                 "unique_coverage_pct": 0.0,
                 "min_stratum_epochs": 0.0,
@@ -1953,13 +1986,17 @@ class SqrtStratifiedSampler:
             }
         sizes = [len(b) for b in self._buckets]
         epochs = sorted(float(d) / float(n) for d, n in zip(self._bucket_draws, sizes) if n > 0)
-        unique_seen = sum(min(d, n) for d, n in zip(self._bucket_draws, sizes))
+        if self._cyclic:
+            unique_seen = sum(min(d, n) for d, n in zip(self._bucket_draws, sizes))
+        else:
+            unique_seen = sum(self._seen_unique_counts)
         mid = len(epochs) // 2
         med_ep = epochs[mid] if len(epochs) % 2 == 1 else 0.5 * (epochs[mid - 1] + epochs[mid])
         return {
             "total_rows": int(self._total_rows),
             "num_strata": int(len(self._buckets)),
             "total_draws": total_draws,
+            "unique_rows_seen": int(unique_seen),
             "overall_epochs": round(float(total_draws) / float(self._total_rows), 4),
             "unique_coverage_pct": round(100.0 * float(unique_seen) / float(self._total_rows), 2),
             "min_stratum_epochs": round(epochs[0], 4),
@@ -2183,12 +2220,15 @@ def build_elut_ii_diversity_samplers(
                     maps["mono_short"].setdefault(mk, []).append(raw_i)
                 elif is_long:
                     maps["mono_long"].setdefault(mk, []).append(raw_i)
+    max_raw = max((max(v) for m in maps.values() for v in m.values() if v), default=-1) + 1
+    shared_seen_mask = np.zeros(max_raw, dtype=np.bool_) if max_raw > 0 else None
     return {
         name: SqrtStratifiedSampler(
             [ArrowPoolView(elut_ii_pool, np.asarray(v, dtype=np.int32)) for v in m.values()],
             power=power,
             cyclic=cyclic,
             seed=seed + i,
+            shared_seen_mask=shared_seen_mask,
         )
         for i, (name, m) in enumerate(maps.items())
     }
@@ -2249,6 +2289,8 @@ class ArrowNestedSetSampler:
         self._perms: list[np.ndarray | None] = [None] * len(self._buckets)
         self._cursors: list[int] = [0] * len(self._buckets)
         self._draws: list[int] = [0] * len(self._buckets)
+        self._seen_masks: list[np.ndarray | None] = [None] * len(self._buckets)
+        self._seen_unique_counts: list[int] = [0] * len(self._buckets)
 
     def __len__(self) -> int:
         return self._total
@@ -2263,7 +2305,20 @@ class ArrowNestedSetSampler:
             return np.zeros((0,), dtype=np.int32)
         if not self._cyclic:
             self._draws[bi] += int(k)
-            return np.asarray([rng.randrange(n) for _ in range(k)], dtype=np.int32)
+            out_idx = np.asarray([rng.randrange(n) for _ in range(k)], dtype=np.int32)
+            if self._seen_unique_counts[bi] < n and out_idx.size > 0:
+                mask = self._seen_masks[bi]
+                if mask is None:
+                    mask = np.zeros(n, dtype=np.bool_)
+                    self._seen_masks[bi] = mask
+                u = np.unique(out_idx)
+                newly = int(np.count_nonzero(~mask[u]))
+                if newly > 0:
+                    mask[u] = True
+                    self._seen_unique_counts[bi] += newly
+                    if self._seen_unique_counts[bi] >= n:
+                        self._seen_masks[bi] = None
+            return out_idx
         perm = self._perms[bi]
         if perm is None or perm.size != n:
             perm = np.arange(n, dtype=np.int32)
@@ -2313,15 +2368,22 @@ class ArrowNestedSetSampler:
                 "total_rows": 0,
                 "num_strata": 0,
                 "total_draws": 0,
+                "unique_rows_seen": 0,
                 "overall_epochs": 0.0,
                 "unique_coverage_pct": 0.0,
             }
-        uniq = sum(min(d, int(b.shape[0])) for d, b in zip(self._draws, self._buckets, strict=True))
+        if self._cyclic:
+            uniq = sum(
+                min(d, int(b.shape[0])) for d, b in zip(self._draws, self._buckets, strict=True)
+            )
+        else:
+            uniq = sum(self._seen_unique_counts)
         return {
             "stream_name": "class2_nested_set_pairs",
             "total_rows": int(self._total),
             "num_strata": len(self._buckets),
             "total_draws": tot_draws,
+            "unique_rows_seen": int(uniq),
             "overall_epochs": round(float(tot_draws) / float(self._total), 4),
             "unique_coverage_pct": round(100.0 * float(uniq) / float(self._total), 2),
         }
@@ -2477,6 +2539,8 @@ class ArrowQuantAlleleDiffSampler:
         self._perms: list[np.ndarray | None] = [None, None]
         self._cursors: list[int] = [0, 0]
         self._draws: list[int] = [0, 0]
+        self._seen_masks: list[np.ndarray | None] = [None, None]
+        self._seen_unique_counts: list[int] = [0, 0]
 
     def __len__(self) -> int:
         return int(self._hard.shape[0] + self._general.shape[0])
@@ -2495,8 +2559,22 @@ class ArrowQuantAlleleDiffSampler:
         if not self._cyclic:
             self._draws[slot] += int(k)
             if k <= m:
-                return np.asarray(rng.sample(range(m), k), dtype=np.int32)
-            return np.asarray([rng.randrange(m) for _ in range(k)], dtype=np.int32)
+                out_idx = np.asarray(rng.sample(range(m), k), dtype=np.int32)
+            else:
+                out_idx = np.asarray([rng.randrange(m) for _ in range(k)], dtype=np.int32)
+            if self._seen_unique_counts[slot] < m and out_idx.size > 0:
+                mask = self._seen_masks[slot]
+                if mask is None:
+                    mask = np.zeros(m, dtype=np.bool_)
+                    self._seen_masks[slot] = mask
+                u = np.unique(out_idx)
+                newly = int(np.count_nonzero(~mask[u]))
+                if newly > 0:
+                    mask[u] = True
+                    self._seen_unique_counts[slot] += newly
+                    if self._seen_unique_counts[slot] >= m:
+                        self._seen_masks[slot] = None
+            return out_idx
         perm = self._perms[slot]
         if perm is None or perm.size != m:
             perm = np.arange(m, dtype=np.int32)
@@ -2560,17 +2638,22 @@ class ArrowQuantAlleleDiffSampler:
                 "total_rows": 0,
                 "num_strata": 0,
                 "total_draws": 0,
+                "unique_rows_seen": 0,
                 "overall_epochs": 0.0,
                 "unique_coverage_pct": 0.0,
             }
-        uniq = min(self._draws[0], int(self._hard.shape[0])) + min(
-            self._draws[1], int(self._general.shape[0])
-        )
+        if self._cyclic:
+            uniq = min(self._draws[0], int(self._hard.shape[0])) + min(
+                self._draws[1], int(self._general.shape[0])
+            )
+        else:
+            uniq = sum(self._seen_unique_counts)
         return {
             "stream_name": "cross_allele_affinity_pairs",
             "total_rows": tot,
             "num_strata": int(self._hard.shape[0] > 0) + int(self._general.shape[0] > 0),
             "total_draws": tot_draws,
+            "unique_rows_seen": int(uniq),
             "overall_epochs": round(float(tot_draws) / float(tot), 4),
             "unique_coverage_pct": round(100.0 * float(uniq) / float(tot), 2),
         }

@@ -271,6 +271,7 @@ class ModelWorkloadSpec:
     binding_arch: str = "sliding_softpocket_fixed"
     uses_direct_bilinear: bool = True
     uses_shared_bank: bool = False
+    conformer_kernel_size: int = 0
 
     @property
     def is_pairformer(self) -> bool:
@@ -290,7 +291,8 @@ class ModelWorkloadSpec:
     @property
     def effective_memory_scale(self) -> float:
         arch_mult = 1.25 if self.is_pairformer else (1.20 if self.is_bidirectional_sliding else 1.0)
-        return float(self.width_memory_scale * arch_mult)
+        conv_mult = 1.15 if int(self.conformer_kernel_size) > 0 else 1.0
+        return float(self.width_memory_scale * arch_mult * conv_mult)
 
     @classmethod
     def from_model(
@@ -311,6 +313,7 @@ class ModelWorkloadSpec:
             or "sliding_softpocket_fixed"
         )
         uses_db = bool(getattr(cfg, "direct_pocket_bilinear", True))
+        conv_k = int(getattr(cfg, "conformer_kernel_size", 0) or 0)
         return cls(
             d_model=d_model,
             n_layers=n_layers,
@@ -318,6 +321,7 @@ class ModelWorkloadSpec:
             binding_arch=binding_arch,
             uses_direct_bilinear=uses_db,
             uses_shared_bank=bool(uses_shared_bank),
+            conformer_kernel_size=conv_k,
         )
 
 

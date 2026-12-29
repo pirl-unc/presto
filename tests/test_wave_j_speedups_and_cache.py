@@ -10,6 +10,7 @@ from typing import Any
 
 import numpy as np
 import pyarrow as pa
+import pytest
 import torch
 
 from presto.data.hitlist_v2_cache import (
@@ -651,3 +652,239 @@ def test_v16_assay_descriptor_routing_and_gradient_update() -> None:
     ]
     for tk in tracked_keys:
         assert any(tk in k for k in moved), f"{tk} stayed static after real update: {moved}"
+
+
+def test_verify_training_catalog_receipt_and_fail_closed(monkeypatch: Any) -> None:
+    """Bundled biology_sequences.json receipt logs SHA-256 + controls and fails closed."""
+    from presto.data import biology_sequences as bio_cat
+
+    receipt = bio_cat.verify_training_catalog()
+    assert Path(str(receipt["path"])).is_file()
+    assert len(str(receipt["sha256"])) == 64
+    assert int(receipt["n_entries"]) >= 50
+    controls = receipt["resolved_controls"]
+    for sym in ("B2M", "TAP1", "ERAP1", "ERAP2", "PSMB8", "CTSS", "PRSS1", "HLA_DM", "HLA_DOA"):
+        assert int(controls[sym]) > 0
+
+    monkeypatch.setattr(bio_cat, "_load_catalog", lambda: {})
+    with pytest.raises(RuntimeError, match="empty"):
+        bio_cat.verify_training_catalog()
+
+
+def test_aux_every_k_steps_skips_off_cadence_contrast_draws() -> None:
+    """aux_every_k_steps=4 projects & draws aux contrasts ONLY on 1, 5, 9, ... with zero waste."""
+    from presto.data.batch_recipe import BatchRecipe
+    from presto.scripts.runplz_presto_v6 import (
+        RunnerBatchAllocationConfig,
+        RunnerBatchAllocator,
+        sample_auxiliary_streams_for_step,
+    )
+
+    class _CounterPool:
+        def __init__(self, n: int) -> None:
+            self.n = n
+            self.calls = 0
+            self.total_req = 0
+
+        def __len__(self) -> int:
+            return self.n
+
+        def sample(self, rng: random.Random, k: int, **kwargs: Any) -> list[int]:
+            self.calls += 1
+            self.total_req += int(k)
+            return [0] * int(k)
+
+    recipe = BatchRecipe.default_multipass_recipe(
+        protected_core_famo=True, include_wave10=True, include_wave11=True
+    )
+    pool_sizes = {
+        "class1_elution_ms": 100_000,
+        "class2_elution_ms": 100_000,
+        "untyped_elution_ms": 10_000,
+        "class1_quantitative_affinity": 50_000,
+        "class1_qualitative_binding": 20_000,
+        "class2_quantitative_affinity": 50_000,
+        "class2_qualitative_binding": 20_000,
+        "peptide_mhc_stability": 10_000,
+        "class1_tcell_response": 10_000,
+        "class2_tcell_response": 10_000,
+        "paired_tcr_recognition": 5_000,
+        "antigen_processing_cleavage": 20_000,
+        "bulk_proteomics_digests": 20_000,
+        "apc_perturbation_contrasts": 20_000,
+        "yeast_display_binding": 20_000,
+        "nk_receptor_binding": 20_000,
+        "quantitative_ms_abundance": 20_000,
+        "ms_retention_time": 20_000,
+        "ms_ion_mobility": 20_000,
+        "paired_dia_vs_dda_ms": 10_000,
+        "pdb_crystal_registers": 500,
+        "class2_nested_set_pairs": 10_000,
+        "cross_allele_affinity_pairs": 10_000,
+    }
+    cfg = RunnerBatchAllocationConfig(
+        batch_size=512,
+        total_steps=12,
+        use_multipass_recipe=True,
+        protected_core_famo=True,
+        is_v8=True,
+        use_wave10_shards=True,
+        use_wave11_shards=True,
+        balanced_wave11_phys=True,
+        scale_aux_with_batch_size=False,
+        apc_batch_size=16,
+        nested_consistency_weight=0.1,
+        nested_batch_pairs=20,
+        quant_allele_diff_weight=0.2,
+        quant_allele_diff_pairs_i=8,
+        quant_allele_diff_pairs_ii=12,
+        qad_i_rows=4_000,
+        qad_ii_rows=6_000,
+        aux_every_k_steps=4,
+    )
+    alloc = RunnerBatchAllocator(recipe, pool_sizes, cfg)
+    proj = {r["stream_name"]: r for r in alloc.project_epoch_coverage()}
+    # 12 steps at k=4 -> active only on steps 1, 5, 9 (3 steps)
+    assert proj["apc_perturbation_contrasts"]["projected_total_draws"] == 3 * 16
+    assert proj["class2_nested_set_pairs"]["projected_total_draws"] == 3 * 20
+    assert proj["cross_allele_affinity_pairs"]["projected_total_draws"] == 3 * (8 + 12)
+    assert proj["paired_dia_vs_dda_ms"]["projected_total_draws"] == 3 * 64
+
+    apc_p, dd_p, nest_p, q1_p, q2_p = (
+        _CounterPool(20_000),
+        _CounterPool(10_000),
+        _CounterPool(10_000),
+        _CounterPool(4_000),
+        _CounterPool(6_000),
+    )
+    rng = random.Random(11)
+    for s in range(1, 13):
+        a_s = alloc.step_allocation(s)
+        run_aux = ((s - 1) % 4) == 0
+        out = sample_auxiliary_streams_for_step(
+            a_s,
+            rng=rng,
+            apc_pool=apc_p,
+            w11_diadda_pool=dd_p,
+            nested_sampler=nest_p,
+            qad_sampler_i=q1_p,
+            qad_sampler_ii=q2_p,
+            sample_aux_contrasts=run_aux,
+        )
+        if not run_aux:
+            assert out["apc_batch"] == []
+            assert out["dia_dda_batch"] == []
+            assert out["nested_batch"] == []
+            assert out["qad_batch"] == []
+    assert apc_p.calls == 3 and apc_p.total_req == 48
+    assert dd_p.calls == 3 and dd_p.total_req == 192
+    assert nest_p.calls == 3 and nest_p.total_req == 60
+    assert q1_p.calls == 3 and q2_p.calls == 3
+
+    # Belt-and-suspenders: sample_aux_contrasts=False suppresses draws even if alloc counts > 0
+    apc_guard = _CounterPool(100)
+    sample_auxiliary_streams_for_step(
+        alloc.step_allocation(1),
+        rng=rng,
+        apc_pool=apc_guard,
+        sample_aux_contrasts=False,
+    )
+    assert apc_guard.calls == 0
+
+
+def test_distinct_row_coverage_exact_with_replacement_and_elut_ii_union() -> None:
+    """With-replacement samplers report true distinct rows, and elut_ii shares a union bitmask."""
+    from presto.data.arrow_pool import (
+        ArrowObservationPool,
+        SqrtStratifiedSampler,
+        build_elut_ii_diversity_samplers,
+    )
+
+    dr1 = MHCInput(mhc_class="II", groove1=_DR1_A, groove2=_DR1_B, grooves_on_same_chain=False)
+    rows = [
+        Observation(
+            observation_id=f"c2_{i}",
+            source="unit",
+            endpoint="elution_observation",
+            peptide=("PKYVKQNTLKLA" if i < 10 else "PKYVKQNTLKLATGR"),
+            mhc=(dr1,),
+            value=1.0,
+            unit="binary",
+        )
+        for i in range(20)
+    ]
+    # 1. With-replacement single-bucket draws collide -> unique_rows_seen strictly < total_draws
+    wr = SqrtStratifiedSampler([rows[:10]], power=0.5, cyclic=False, seed=7)
+    rng = random.Random(7)
+    for _ in range(10):
+        wr.sample(rng, 2)
+    tel_wr = wr.coverage_telemetry()
+    assert tel_wr["total_draws"] == 20
+    assert int(tel_wr["unique_rows_seen"]) <= 10
+    assert int(tel_wr["unique_rows_seen"]) < int(tel_wr["total_draws"])
+
+    # 2. Overlapping mono_short and all_short share a union bitmask with zero double-counting
+    from presto.data.arrow_pool import _ColumnarArrowRowStore
+
+    c2_tbl = pa.table(
+        {
+            "observation_id": [r.observation_id for r in rows],
+            "source": [r.source for r in rows],
+            "endpoint": [r.endpoint for r in rows],
+            "peptide": [r.peptide for r in rows],
+            "mhc_ids": [[0]] * len(rows),
+            "value": [1.0] * len(rows),
+            "qualifier": ["="] * len(rows),
+            "unit": ["binary"] * len(rows),
+        }
+    )
+    store = _ColumnarArrowRowStore(c2_tbl, mhc_id_to_slot={0: 0})
+    pool = ArrowObservationPool(
+        row_store=store,
+        indices=np.arange(len(rows), dtype=np.int32),
+        columns={
+            "peptide_len": pa.array([len(r.peptide) for r in rows], type=pa.int32()),
+            "n_alleles": pa.array([1] * len(rows), type=pa.int32()),
+        },
+        mhc_catalog_objs=(dr1,),
+        mhc_catalog_dicts=None,
+    )
+    elut_ii_div = build_elut_ii_diversity_samplers(pool, power=0.5, cyclic=True, seed=9)
+    elut_ii_div["mono_short"].sample(rng, 10)  # sees all 10 short rows (0..9)
+    elut_ii_div["all_short"].sample(rng, 10)  # overlaps the exact same 10 short rows!
+    assert elut_ii_div["all_any"].shared_unique_rows_seen() == 10
+    elut_ii_div["all_long"].sample(rng, 4)  # adds 4 distinct long rows (10..13)
+    assert elut_ii_div["all_any"].shared_unique_rows_seen() == 14
+
+
+def test_dia_vs_dda_val_extraction_hitlist_native_and_conformer_workload_scale() -> None:
+    """Hitlist-native DIA/DDA validation pairs extract cleanly and Conformer scales memory."""
+    from dataclasses import replace
+
+    from presto.data.corpus_loader import extract_dia_vs_dda_pairs_from_contrasts
+    from presto.models.execution_policy import ModelWorkloadSpec
+
+    tbl = pa.table(
+        {
+            "contrast_type": ["dia_vs_dda", "dia_vs_dda", "dia_vs_dda", "dia_vs_dda"],
+            "split": ["validation", "validation", "test", "train"],
+            "peptide": ["GILGFVFTL", "GILGFVFTL", "NLVPMVATV", "GLCTLVAML"],
+            "delta_value": [1.0, 3.0, -2.0, 0.5],
+            "delta_unit": ["log2", "log2", "log2", "log2"],
+        }
+    )
+    val_pairs = extract_dia_vs_dda_pairs_from_contrasts(
+        tbl, split="validation", split_policy="hitlist_native", allow_test_split=False
+    )
+    assert len(val_pairs) == 1
+    assert val_pairs[0][0] == "GILGFVFTL"
+    # median(1.0, 3.0) * log10(2) == 2.0 * 0.30103
+    assert abs(val_pairs[0][1] - 2.0 * 0.3010299956639812) < 1e-6
+
+    m_base = _small_v8(dedicated_ms=True, seed=5)
+    m_conf = PrestoV8(replace(m_base.config, conformer_kernel_size=3))
+    spec_base = ModelWorkloadSpec.from_model(m_base, uses_shared_bank=True)
+    spec_conf = ModelWorkloadSpec.from_model(m_conf, uses_shared_bank=True)
+    assert spec_base.conformer_kernel_size == 0
+    assert spec_conf.conformer_kernel_size == 3
+    assert abs(spec_conf.effective_memory_scale / spec_base.effective_memory_scale - 1.15) < 1e-6
