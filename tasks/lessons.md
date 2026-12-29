@@ -1,5 +1,9 @@
 # Lessons
 
+## 2026-12-29
+
+- For cached constant tensors shared by evaluation and training, check both call orders. A tensor created during PyTorch inference mode can fail in a trainable projection that saves it for backward. Disable inference mode only during cache entry creation and verify reuse with a real weight gradient.
+
 ## 2026-12-28
 
 - Compare structural spans to the full-peptide and centered baselines before interpreting high accuracy. Count examples that actually require an overhang. Inspect the deposited structure and primary publication for unusual labels, and retain the original comparison alongside any post-hoc exclusions.

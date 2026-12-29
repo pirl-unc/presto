@@ -186,7 +186,10 @@ def build_imgt_groove_coords(
     if cached is not None and cached.device == device and cached.dtype == dtype:
         return cached
     arr = _build_imgt_groove_coords_np(int(n_grid), norm_slots)
-    t = torch.from_numpy(arr.copy()).to(device=device, dtype=dtype)
+    # Inference can populate this cache before training. The trainable projection
+    # must be able to save its constant input for the weight gradient.
+    with torch.inference_mode(False):
+        t = torch.from_numpy(arr.copy()).to(device=device, dtype=dtype)
     if len(_GROOVE_COORDS_TENSOR_CACHE) < 128:
         _GROOVE_COORDS_TENSOR_CACHE[key] = t
     return t

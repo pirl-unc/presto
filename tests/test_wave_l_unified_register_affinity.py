@@ -746,6 +746,25 @@ def test_aimd_latches_max_safe_cap_on_high_vram_shrink() -> None:
         assert cap_next == cap1
 
 
+def test_cached_groove_coords_support_training_after_inference() -> None:
+    from unittest.mock import patch
+
+    from presto.models import binding_interfaces
+
+    slots = (("HALF1", 5), ("HALF2", 70))
+    device = torch.device("cpu")
+    coords = binding_interfaces.build_imgt_groove_coords
+    with patch.dict(binding_interfaces._GROOVE_COORDS_TENSOR_CACHE, clear=True):
+        for dtype in (torch.float32, torch.float64):
+            with torch.inference_mode():
+                first = coords(2, slots, device=device, dtype=dtype)
+            cached = coords(2, slots, device=device, dtype=dtype)
+            assert first is cached
+            weight = torch.ones(5, 1, dtype=dtype, requires_grad=True)
+            (cached @ weight).sum().backward()
+            torch.testing.assert_close(weight.grad, cached.sum(0).unsqueeze(1))
+
+
 def test_pres_kd_nonbinder_cap_and_separate_nk_peptide_attention_and_cached_coords() -> None:
     """Verify non-binder Kd saturation, peptide-sensitive NK head, and cached IMGT coords."""
     from presto.models.binding_interfaces import build_imgt_groove_coords
