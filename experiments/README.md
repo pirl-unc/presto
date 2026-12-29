@@ -13,7 +13,7 @@ Do not rely on thread context, detached Modal app names, or scattered `modal_run
 
 Start here:
 - [EXPERIMENT_WORKFLOW.md](./EXPERIMENT_WORKFLOW.md) for the experiment lifecycle
-- [AGENT_COORDINATION.md](./AGENT_COORDINATION.md) for Codex/Claude planning, handoff, and canonical-record rules
+- [AGENT_COORDINATION.md](./AGENT_COORDINATION.md) for Codex, Claude and Neon planning, handoff, and canonical-record rules
 - [model_to_beat.md](./model_to_beat.md) for the current stable baselines by dataset/metric
 - [../docs/repo_inventory.md](../docs/repo_inventory.md) for the repo-wide keep / ignore / regenerate split
 
@@ -32,6 +32,10 @@ experiments/
       todo.md
       plans/
     claude/
+      ideas.md
+      todo.md
+      plans/
+    neon/
       ideas.md
       todo.md
       plans/
@@ -212,7 +216,7 @@ Include:
 - explicit comparison table with condition descriptions
 - runtime environment
 - requested Modal GPU and actual observed hardware / GPU memory if run on Modal
-- held-out validation metrics and held-out test metrics when a test split exists
+- held-out validation metrics during selection and test metrics for final evaluation
 - enough saved per-example predictions/labels to recompute downstream metrics later
 - evaluation metrics
 - result summary
@@ -266,7 +270,7 @@ If a test split is intentionally omitted, say so explicitly in the experiment RE
 # <Experiment Title>
 
 - Date: `YYYY-MM-DD`
-- Agent: `codex` / `claude` / `codex_claude`
+- Agent: `codex` / `claude` / `neon` / `codex_claude`
 - Purpose: `<what question this experiment answers>`
 
 ## Reproducibility
@@ -336,4 +340,4 @@ If a test split is intentionally omitted, say so explicitly in the experiment RE
   - any hardware evidence from logs (for example total VRAM)
   - whether the run should be compared only within the same hardware family or across hardware
 
-For Codex, Claude, or any future agent: read [EXPERIMENT_WORKFLOW.md](./EXPERIMENT_WORKFLOW.md) before starting or extending experimental work. It explains how to use `ideas.md`, `todo.md`, `plans/`, timestamped experiment directories, and the canonical markdown log together.
+For Codex, Claude, Neon, or any future agent: read [EXPERIMENT_WORKFLOW.md](./EXPERIMENT_WORKFLOW.md) before starting or extending experimental work. It explains how to use `ideas.md`, `todo.md`, `plans/`, timestamped experiment directories, and the canonical markdown log together.
