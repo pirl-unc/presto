@@ -35,7 +35,7 @@ def test_corpus_qualification_requires_an_explicit_complete_pin():
 
 @pytest.fixture
 def frozen_bundle(tmp_path, monkeypatch, request):
-    from hitlist import builder, curation, downloads, supplement
+    from hitlist import binding_sources, builder, curation, downloads, supplement
     from hitlist.training_bundle import write_training_bundle
     from hitlist.parquet_io import atomic_write_parquet
 
@@ -54,6 +54,14 @@ def frozen_bundle(tmp_path, monkeypatch, request):
     curation._clear_curation_caches()
     try:
         monkeypatch.setattr(supplement, "scan_supplementary", lambda **kwargs: pd.DataFrame())
+        # Recent Hitlist versions also append packaged stability tables, even when
+        # only the fixture CSV was registered. Keep this corpus limited to its rows.
+        monkeypatch.setattr(
+            binding_sources,
+            "load_pmc_open_stability_tables",
+            lambda **kwargs: pd.DataFrame(),
+            raising=False,
+        )
 
         def empty(path):
             frame = pd.DataFrame()
