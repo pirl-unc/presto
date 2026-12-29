@@ -18,14 +18,14 @@
       "same_protein_fallback": 2580
     },
     "r5": {
-      "primary_positive": 43008,
+      "primary_positive": 570368,
       "primary_other": 0,
-      "whole_protein_disjoint": 81852,
-      "parent_length_proteome": 151876,
-      "unified_length_proteome": 110336,
-      "other_elution_rows": 6113,
-      "hard_mined_proteome": 86016,
-      "same_protein_fallback": 4164
+      "whole_protein_disjoint": 1088014,
+      "parent_length_proteome": 2012627,
+      "unified_length_proteome": 1462303,
+      "other_elution_rows": 80494,
+      "hard_mined_proteome": 1140736,
+      "same_protein_fallback": 52722
     }
   },
   "latest_cursors": {
@@ -34,8 +34,8 @@
       7150
     ],
     "r5": [
-      30496,
-      12512
+      404444,
+      165924
     ]
   },
   "first_step_seconds": {
@@ -65,5 +65,15 @@
     }
   },
   "matched_speedup": 6.269918950740926,
-  "test_accessed": false
+  "test_accessed": false,
+  "r5_since_step_26": {
+    "steps": [
+      26,
+      557
+    ],
+    "mean_seconds": 6.817917233219941,
+    "median_seconds": 6.242411150500175,
+    "total_seconds": 3627.1319680730085,
+    "extrapolated_trainer_hours": 5.6285694492026845
+  }
 }

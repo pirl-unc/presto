@@ -7,14 +7,18 @@ project=lccc-rubinsteyn-vincent-labs
 bucket=gs://presto-g1-357760984037-20261228-ce8f
 work="${PRESTO_GCP_WORK:-/private/tmp/presto-ligand-gcp-20261228}"
 name=presto-g1-20261228-ce8f
-zone=us-central1-a
+zone=us-central1-c
 mkdir -p "$work"
 attempt=1
 duration=43200
-if [[ ${1:-} == --retry-5 ]]; then
-  attempt=5
-  duration=37800
-  name="$name-r5"
+if [[ ${1:-} == --launch ]]; then
+  echo "This recovery script requires --retry-9 and the archived step 500. New jobs require their own reservation." >&2
+  exit 1
+fi
+if [[ ${1:-} == --retry-9 ]]; then
+  attempt=9
+  duration=31500
+  name="$name-r9"
   digest=$(python3 -c 'import json;print(json.load(open("../results/reservation.json"))["source_sha256"])')
   [[ "$(shasum -a 256 "$work/package.tar.gz" | cut -d ' ' -f 1)" == "$digest" ]]
 else
@@ -34,8 +38,11 @@ gcloud storage objects describe "$bucket/inputs.tar" --format='value(size)' | gr
 existing=$(gcloud compute instances list --project="$project" --filter="labels.workload=presto-g1-ce8f" --format='value(name)')
 [[ -z "$existing" ]] || { echo "Instance already exists"; exit 1; }
 suffix=""
-if [[ $attempt == 5 ]]; then
-  suffix="-r5"
+if [[ $attempt == 9 ]]; then
+  gcloud storage objects describe "$bucket/cpp-tools.tar" --format='value(size)' | grep -x '51473920'
+  gcloud storage objects describe "$bucket/snapshots/step-00500.tar" --format='value(size)' | grep -x '171315200'
+  gcloud storage objects describe "$bucket/openmp.deb" --format='value(size)' | grep -x '147370'
+  suffix="-r9"
   disks=$(gcloud compute disks list --project="$project" --filter="name~presto-g1-20261228-ce8f" --format='value(name)')
   [[ -z "$disks" ]] || { echo "Confirm cleanup of the first boot disk"; exit 1; }
 fi
@@ -48,7 +55,7 @@ if [[ $attempt == 1 ]]; then
   gcloud storage cp "$work/package.tar.gz" "$bucket/package.tar.gz" --if-generation-match=0
 fi
 gcloud compute instances create "$name" --project="$project" --zone="$zone" \
-    --machine-type=a3-highgpu-1g --provisioning-model=FLEX_START --request-valid-for-duration=5m \
+    --machine-type=a3-highgpu-1g --provisioning-model=FLEX_START --request-valid-for-duration=20m \
     --max-run-duration="${duration}s" --instance-termination-action=DELETE --maintenance-policy=TERMINATE \
     --no-restart-on-failure --reservation-affinity=none --no-address --subnet=parakeet-bench-us-central1 \
     --image-project=deeplearning-platform-release --image=pytorch-2-9-cu129-ubuntu-2404-nvidia-580-v20261215 \

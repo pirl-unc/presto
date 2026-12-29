@@ -1,0 +1,27 @@
+[
+  {
+    "creationTimestamp": "2026-12-28T20:57:11.410-08:00",
+    "guestAccelerators": [
+      {
+        "acceleratorCount": 1,
+        "acceleratorType": "https://www.googleapis.com/compute/v1/projects/lccc-rubinsteyn-vincent-labs/zones/us-central1-c/acceleratorTypes/nvidia-h100-80gb"
+      }
+    ],
+    "lastStartTimestamp": "2026-12-28T20:57:57.920-08:00",
+    "machineType": "https://www.googleapis.com/compute/v1/projects/lccc-rubinsteyn-vincent-labs/zones/us-central1-c/machineTypes/a3-highgpu-1g",
+    "name": "presto-g1-20261228-ce8f-r9",
+    "scheduling": {
+      "automaticRestart": false,
+      "instanceTerminationAction": "DELETE",
+      "maxRunDuration": {
+        "nanos": 0,
+        "seconds": "31500"
+      },
+      "onHostMaintenance": "TERMINATE",
+      "preemptible": false,
+      "provisioningModel": "FLEX_START"
+    },
+    "status": "RUNNING",
+    "zone": "https://www.googleapis.com/compute/v1/projects/lccc-rubinsteyn-vincent-labs/zones/us-central1-c"
+  }
+]

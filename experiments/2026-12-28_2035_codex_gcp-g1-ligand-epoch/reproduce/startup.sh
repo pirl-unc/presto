@@ -39,7 +39,10 @@ tar -xf inputs.tar
 # Never silently start over when a recovery object exists or listing fails.
 gcloud storage ls --recursive "$bucket" > objects.txt
 resume=$(grep -E '/snapshots/step-[0-9]{5}.tar$' objects.txt | sort | tail -1 || true)
-if [[ -n "$resume" ]]; then gcloud storage cp "$resume" resume.tar; fi
+[[ "$resume" == "$bucket/snapshots/step-00500.tar" ]] || { echo "Expected the step 500 continuation"; exit 1; }
+gcloud storage cp "$resume" resume.tar
+echo "b0ccac665559e83e00eee9cae9d56b987dfcfcafbcb483f3678173236afdc1fe  resume.tar" | sha256sum -c -
+
 for attempt in $(seq 1 60); do if nvidia-smi; then break; fi; sleep 10; done
 nvidia-smi
 gcloud storage cp "$bucket/deps.tar" .
@@ -57,6 +60,30 @@ gcloud storage cp "$bucket/python-headers.deb" .
 echo "f5924a06298ae0689128498276d3a555e02615a4ecfa8f4417d679a097586f35  python-headers.deb" | sha256sum -c -
 dpkg-deb -x python-headers.deb /opt/presto-headers
 export CPATH="/opt/presto-headers/usr/include/python3.12:/opt/presto-headers/usr/include:/opt/presto-headers/usr/include/x86_64-linux-gnu/python3.12"
+# Triton only needed C. A rare Inductor fallback also compiles CPU C++ kernels.
+gcloud storage cp "$bucket/cpp-tools.tar" .
+echo "5834601c14e317b4352e4c0d3928e6ac1c87068bf8c60ef9179216ae646c9373  cpp-tools.tar" | sha256sum -c -
+mkdir -p cpp-tools /opt/presto-cxx
+tar -xf cpp-tools.tar -C cpp-tools
+(cd cpp-tools && sha256sum -c checksums)
+for deb in cpp-tools/*.deb; do dpkg-deb -x "$deb" /opt/presto-cxx; done
+gcloud storage cp "$bucket/openmp.deb" .
+echo "cc2ca1193d2c11d7383bdb03dd333cc621d128237b82dafeb8d7f2bd8302f3dd  openmp.deb" | sha256sum -c -
+dpkg-deb -x openmp.deb /opt/presto-cxx
+cxxroot=/opt/presto-cxx/usr
+test -f "$cxxroot/lib/gcc/x86_64-linux-gnu/13/libgomp.so"
+export CXX="$cxxroot/bin/x86_64-linux-gnu-g++-13"
+ln -sfn x86_64-linux-gnu-g++-13 "$cxxroot/bin/g++"
+export PATH="$cxxroot/bin:$PATH"
+export CPLUS_INCLUDE_PATH="$cxxroot/include/c++/13:$cxxroot/include/x86_64-linux-gnu/c++/13:$cxxroot/include/c++/13/backward"
+export LIBRARY_PATH="$cxxroot/lib/gcc/x86_64-linux-gnu/13:$cxxroot/lib/x86_64-linux-gnu:/usr/lib/gcc/x86_64-linux-gnu/13"
+"$CXX" --version
+"$CXX" -std=c++17 -O2 -fopenmp -x c++ - -o check-cxx <<'CPP'
+#include <vector>
+#include <iostream>
+int main() { std::vector<int> x{1, 2, 3}; std::cout << "C++17 link passed" << std::endl; return x.size() == 3 ? 0 : 1; }
+CPP
+./check-cxx
 "$py" -u - <<'CHECK'
 import torch
 import torch._inductor.config
@@ -64,6 +91,11 @@ if hasattr(torch._inductor.config.triton, "coalesce_tiling_analysis"):
     torch._inductor.config.triton.coalesce_tiling_analysis = False
 def tiny(x):
     return (x.sin()*x).float().sum()
+cpu=torch.randn((128,64),requires_grad=True)
+test=torch.compile(tiny,fullgraph=True)(cpu)
+test.backward()
+assert torch.isfinite(test) and torch.isfinite(cpu.grad).all()
+print("Compiled CPU C++ forward/backward passed")
 x=torch.ones((256,256),dtype=torch.bfloat16,device="cuda",requires_grad=True)
 loss=torch.compile(tiny,fullgraph=True)(x)
 loss.backward()

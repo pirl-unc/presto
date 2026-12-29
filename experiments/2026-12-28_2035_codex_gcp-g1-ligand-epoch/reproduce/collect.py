@@ -74,6 +74,10 @@ def final():
         raise ValueError("Packaged and worker checks disagree")
     records = [json.loads(s) for s in read("result/ligand_epoch.jsonl").splitlines()]
     counts = check(records)
+    resumed = int(data["auto_resumed_from_step"])
+    archive = json.loads((RESULTS / f"external-{resumed:05d}.json").read_text())
+    if data["run_id"] != archive["run_id"] or archive["step"] != resumed:
+        raise ValueError("Unexpected continuation checkpoint")
     if (
         len(records) != ARGS["steps"]
         or records[-1]["unique"] != CFG["eligible"]
@@ -94,7 +98,11 @@ def final():
         "ppv_1to999_II_pres",
     ]
     hist = data["val_history"]
-    if hist[-1]["step"] != ARGS["steps"] or not all(row["eval_ema"] for row in hist):
+    expected = [
+        *range(ARGS["eval_every_steps"], ARGS["steps"], ARGS["eval_every_steps"]),
+        ARGS["steps"],
+    ]
+    if [r["step"] for r in hist] != expected or not all(row["eval_ema"] for row in hist):
         raise ValueError("Final EMA validation missing")
     with (RESULTS / "trajectory.csv").open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore", lineterminator="\n")
@@ -107,13 +115,17 @@ def final():
             "arch_variant",
             "params",
             "steps",
-            "elapsed_sec",
+            "auto_resumed_from_step",
             "observed_gpu",
             "vram_gb",
             "ligand_epoch",
         )
     }
-    summary["median_seconds_after_warmup"] = median(r["seconds"] for r in records[25:])
+    summary["latest_segment_elapsed_sec"] = data["elapsed_sec"]
+    summary["retained_update_seconds"] = sum(r["seconds"] for r in records)
+    steady = [r["seconds"] for r in records[25:] if not resumed < r["step"] <= resumed + 25]
+    summary["median_seconds_after_warmup"] = median(steady)
+    summary["mean_seconds_after_warmup"] = sum(steady) / len(steady)
     summary["last_three_medians"] = {
         key: median(r[key] for r in hist[-3:])
         for key in fields[1:]

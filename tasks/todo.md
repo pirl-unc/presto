@@ -13201,3 +13201,5 @@ The initial serial test run during the concurrent Wave J edits had 1,279 passes 
 
 - The original memory controller failed the measured H100 case for the no-bank path. The new behavior passes it and retains the original bank-enabled response. The focused suites had 30 passes. Repository lint and all 1,308 tests passed with 27 warnings.
 - Attempt five passed its byte-for-byte preflight and BF16 numerical checks. Mean trainer time improved by a factor of 6.27 over the same updates 2–24. This supports keeping the corrected worker within the one-GPU ceiling. The original one-hour performance goal is still out of reach at the measured throughput.
+- [ ] Publish the GCP learning curves and endpoint comparison separately from the frozen Modal comparison. Verify cleanup and preserve the private checkpoints.
+- [x] Stage the missing C++ compiler offline and validate CPU code generation. Recover the verified post-validation step-500 snapshot within the original budget.

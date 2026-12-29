@@ -63,3 +63,21 @@ Use the archived validation-only IC50 records and the pinned reference predictio
 ## 22:11 EST · Memory pressure handling
 
 Attempts four and five reported identical behavior at step 6. At 73.6 of 79.2 GiB, the controller lowered the shared-bank checkpoint bypass allowance from 65,536 to 49,152. This workload has no shared-bank backward pass. The subsequent main batch exhausted memory. Give workloads without that pass a zero initial checkpoint bypass allowance. Keep explicit bank mode at the same tuned values. Reproduce the 14,848-row ceiling and measured pressure with a synthetic H100 hardware profile, and verify that the next update lowers the active row ceiling only for the non-bank workload. Do not restart or modify the live job.
+
+## Reporting the GCP run
+
+Record training losses and recorded update durations separately from validation. Compare assay and canonical predictions on the exact matched panel, with bootstrap uncertainty for external differences and per-detector strata. Show how the operational readouts and perturbation metrics change. Keep the closed G1/G3 Modal report intact. Generate a separate GCP PDF from the saved receipts, with the cumulative exposure audit and caveats. Confirm GPU and disk cleanup. Preserve all private model snapshots at their isolated storage location.
+
+## 23:21 EST · Restore step 500 with CPU code generation available
+
+Attempt five reached 557 optimizer updates. At the next new shape Inductor required C++ codegen. The interpreter header and GPU compile test passed but the image lacks a usable g++. Keep the same package, first 500 updates, checkpoint and primary cursor. Fetch Ubuntu Noble amd64 g++-13 and libstdc++ development packages by their official archive paths and validate against the same main index used for the Python headers. Extract in a private directory. Check both a real C++17 link/run and Inductor CPU + GPU forward/backward before loading pools. Require the exact post-validation step-500 tar by digest and refuse an empty restart. Exclude the uncheckpointed 57 updates from final coverage. The failed worker has been deleted. Limit the next VM to 9 hours including startup, reserving 3 hours cumulatively for all earlier attempts. No new hyperparameters.
+
+## 23:29 EST · Capacity retry
+
+GCE reported a stockout in us-central1-a. No VM started and no disk remained. Request one H100 in us-central1-b after checking both lists, with a 15-minute queue window. Keep the same 9-hour maximum, snapshot and code. The successful allocation will have its own start receipt. Do not label failed requests as instances.
+
+The second zone returned the same capacity error with no GPU. Use a serial request in us-central1-c, then return to the previously successful us-central1-a if needed. Confirm no resources exist between attempts. Keep the nine-hour limit. Time in the queue has no active GPU. Record allocation and stockout receipts separately.
+
+## 23:56 EST · Restore the OpenMP dynamic library
+
+The new smoke test caught a toolchain packaging problem before loading the data. The C++ executable links but Inductor builds a shared object. The GCC development package symlink libgomp.so targets ../../../x86_64-linux-gnu/libgomp.so.1, absent under the private toolchain root. The linker fell back to the static archive and rejected a thread-local relocation. Include the matching Ubuntu libgomp1 package and check that the shared object resolves before launching. Keep the original model, checkpoint, and runtime choices. The next request is restricted to 8 h 45 min, reserving another 15 minutes for this setup attempt.
