@@ -1,0 +1,65 @@
+{
+  "pmid:15749848": {
+    "class": "II",
+    "rows": 1129,
+    "peptides": 124,
+    "alleles": 14,
+    "cells": 1117,
+    "rectangles": 164298,
+    "participating_peptides": 120,
+    "allele_pairs": 91,
+    "all_four_stable": {
+      "rectangles": 6481,
+      "peptides": 93,
+      "allele_pairs": 91,
+      "r_500": 0.26676552017425625,
+      "r_final": 0.6121889363905108
+    },
+    "interaction_change_500_to_final_ci": [
+      0.2456,
+      0.3698
+    ],
+    "interaction_gap_final_minus_reference_ci": [
+      -0.2336,
+      -0.1597
+    ]
+  },
+  "pmid:16172378": {
+    "class": "I",
+    "rows": 141,
+    "peptides": 47,
+    "alleles": 25,
+    "cells": 141,
+    "rectangles": 590,
+    "participating_peptides": 39,
+    "allele_pairs": 27,
+    "interaction_change_500_to_final_ci": [
+      0.0006,
+      0.3463
+    ],
+    "interaction_gap_final_minus_reference_ci": [
+      -0.1527,
+      0.0231
+    ]
+  },
+  "pmid:22943201": {
+    "class": "I",
+    "rows": 28,
+    "peptides": 28,
+    "alleles": 1,
+    "cells": 28,
+    "rectangles": 0,
+    "participating_peptides": 0,
+    "allele_pairs": 0
+  },
+  "pmid:8958223": {
+    "class": "II",
+    "rows": 41,
+    "peptides": 35,
+    "alleles": 2,
+    "cells": 41,
+    "rectangles": 15,
+    "participating_peptides": 6,
+    "allele_pairs": 1
+  }
+}

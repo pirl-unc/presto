@@ -4114,3 +4114,18 @@ Final 1:999 PPV reached 22.5% I and 20.0% II. MHCflurry 2.5 and NetMHCIIpan 4.3 
 Codex (GPT-6) reanalysed [29 validation snapshots](2026-12-29_1148_codex_measured-sample-comparison/results/checkpoints.md) in [the batch comparison](2026-12-29_1148_codex_measured-sample-comparison/README.md). [Reproduction and source revisions](2026-12-29_1148_codex_measured-sample-comparison/reproduce/launch.json) cover GCP G1 at 3ac6b115 and Modal J, K and L at c70db312, 3ce4457c and fc6714e3. Hitlist v16 schema 8, training draws and existing EMA validation metrics only. The original runs used seed 42 on H100 hardware, Modal requested H100! and GCP observed 79.18 GiB. This CPU accounting pass used no GPU or new model calls. TEST and blind UNC NUT stayed sealed during selection.
 
 The original joint objective used adaptive family weights and a 0.25 listwise term. Affinity and stability measurements feed their assay readouts, MS observations train elution, peptide MS batches carry 0.35 weight, and the immune assays train recognition. Measured negatives, censored labels and resampled contrast members count. Generated negatives, swaps and controls do not. G1 used ten typed-parent comparisons and K0 used two same-protein requests plus 50 bank assignments. K0 at 1,000 and G1 at 2,000 reached 87.1% and 87.0% of matched references at 7.871M and 7.923M estimated draws. PPV I / II was 48.1% / 36.7% and 51.6% / 40.0%, with IC50 II correlations .5602 and .5592. G1 at 2,972 reaches 88.1% at 11.773M without a K0 peer. Keep a single model implementation. Test the sampling changes independently before attributing differences to the negative policy.
+
+## 2026-12-29 — Register stability and learned allele preferences in G1
+
+Codex (GPT-6) · [Report and plot](2026-12-29_1237_codex_register-and-affinity-learning/README.md) · [Design](2026-12-29_1237_codex_register-and-affinity-learning/design.md) · [Reproduction](2026-12-29_1237_codex_register-and-affinity-learning/reproduce/launch.json) · [Source run](2026-12-28_2035_codex_gcp-g1-ligand-epoch/README.md)
+
+CPU replay of six saved validation checkpoints and a training-pool audit on the frozen Hitlist v16 schema 8 release with Presto exclusions. No new fitting or inference. Canonical TEST and blind UNC NUT stayed sealed for selection. GCP revision 3ac6b115 trained G1 from scratch with structural priors, seed 42, batch 2,048 and 2,972 updates on one H100 with 79.18 GiB. The adaptive joint loss included listwise ranking (0.25), quantitative allele differences (0.20), structural starts (0.10), nested consistency (0.15), TCR InfoNCE (0.15) and peptide MS (0.35). Ten negative comparisons per typed ligand. This analysis compares only exact purified competitive IC50 to the log10 nM assay readout and checks predicted start marginals. The binary training labels are counted separately.
+
+| HLA-DR validation, 1,129 measurements in one study | Step 500 | Step 2,972 |
+|---|---:|---:|
+| Mean peptide Spearman | .758 | .758 |
+| Mean within-allele Spearman | .409 | .555 |
+| Interaction agreement | .287 | .595 |
+| Interaction agreement on unchanged starts | .267 | .612 |
+
+The paired peptide bootstrap interval for the overall interaction gain is +.246 to +.370. The stable subset is descriptive and has no structural labels. A single array accounts for 418,308 binary calls with 5,623 peptides showing different calls across alleles. Retain G1 as the control. Test matched four-measurement IC50 contrasts first and assay-specific binary supervision separately. This single-study diagnostic cannot establish performance on new families or a training speed difference between classes.

@@ -1,0 +1,208 @@
+{
+  "class1": {
+    "qualitative": 45106,
+    "quantitative": 219581,
+    "unit": {
+      "binary": 45106
+    },
+    "value": {
+      "1.0": 29899,
+      "0.0": 15207
+    },
+    "qualifier": {
+      "=": 45072,
+      ">": 34
+    },
+    "dataset_id": {
+      "iedb": 45101,
+      "cedar": 5
+    },
+    "study_id": {
+      "pmid:35296092": 12085,
+      "pmhc:iedb": 8798,
+      "pmid:34535575": 5605,
+      "pmid:40073263": 2091,
+      "pmid:23555576": 1358,
+      "pmid:41258064": 627,
+      "pmid:39890694": 594,
+      "pmid:15104671": 545
+    },
+    "assay_detector": {
+      "fluorescence_or_luminescence": 30401,
+      "unknown": 14008,
+      "radiometric": 697
+    },
+    "assay_mechanism": {
+      "direct_biophysical_binding": 29619,
+      "unknown": 14008,
+      "competitive_binding": 1479
+    },
+    "by_dataset_value": {
+      "('iedb', 1.0)": 29899,
+      "('iedb', 0.0)": 15202,
+      "('cedar', 0.0)": 5
+    },
+    "by_study_value": {
+      "('pmid:35296092', 1.0)": 12084,
+      "('pmhc:iedb', 0.0)": 7725,
+      "('pmid:34535575', 1.0)": 5588,
+      "('pmid:40073263', 1.0)": 2081,
+      "('pmid:23555576', 0.0)": 1279,
+      "('pmhc:iedb', 1.0)": 1073,
+      "('pmid:41258064', 0.0)": 594,
+      "('pmid:39890694', 1.0)": 594
+    },
+    "missing_conditions": [
+      "temperature_c",
+      "ph",
+      "incubation_time_min"
+    ],
+    "methods": {
+      "('purified', 'direct_biophysical_binding', 'fluorescence_or_luminescence')": 22400,
+      "('purified', 'unknown', 'unknown')": 12704,
+      "('cellular', 'direct_biophysical_binding', 'fluorescence_or_luminescence')": 6873,
+      "('cellular', 'unknown', 'unknown')": 832,
+      "('cellular', 'competitive_binding', 'fluorescence_or_luminescence')": 741,
+      "('unknown', 'unknown', 'unknown')": 472,
+      "('purified', 'competitive_binding', 'fluorescence_or_luminescence')": 387,
+      "('purified', 'competitive_binding', 'radiometric')": 333
+    },
+    "mhc_bag_size": {
+      "1": 45090,
+      "4": 6,
+      "2": 6,
+      "3": 4
+    },
+    "quant_endpoints": {
+      "kd_ic50": 156288,
+      "kd_ec50": 27218,
+      "ic50": 21626,
+      "kd": 13837,
+      "ec50": 612
+    },
+    "unique_qualitative_peptides": 31801,
+    "qualitative_labels_by_locus": {
+      "HLA-A": 13188,
+      "SLA-1": 12541,
+      "HLA-B": 6213,
+      "TrichosurusVulpecula-UB": 5605,
+      "H2-K": 1717,
+      "FLA-E": 1654,
+      "H2-D": 1137,
+      "HLA-C": 998
+    },
+    "ic50_training_rectangles": {
+      "allele_pair_groups": 435,
+      "eligible_cells": 12825,
+      "panels": 36,
+      "with_known_detector": 36
+    }
+  },
+  "class2": {
+    "qualitative": 457821,
+    "quantitative": 107108,
+    "microarray": {
+      "rows": 418308,
+      "alleles": 6,
+      "peptides": 69718,
+      "samples": 1,
+      "distinct_unambiguous_cells": 418308,
+      "complete_peptides": 69718,
+      "discordant_peptides": 5623,
+      "allele_pairs_with_both_directions": 15,
+      "possible_opposite_pairs": 20007771
+    },
+    "unit": {
+      "binary": 457821
+    },
+    "value": {
+      "0.0": 429425,
+      "1.0": 28396
+    },
+    "qualifier": {
+      "=": 457645,
+      ">": 121,
+      ">=": 55
+    },
+    "dataset_id": {
+      "iedb": 457821
+    },
+    "study_id": {
+      "pmid:32903714": 418308,
+      "pmid:35486722": 16446,
+      "pmid:33705522": 12142,
+      "pmid:35781135": 1389,
+      "pmid:10689116": 665,
+      "pmhc:iedb": 386,
+      "pmid:17324966": 380,
+      "pmid:17239816": 378
+    },
+    "assay_detector": {
+      "unknown": 448287,
+      "fluorescence_or_luminescence": 8514,
+      "radiometric": 1020
+    },
+    "assay_mechanism": {
+      "unknown": 448132,
+      "competitive_binding": 7015,
+      "direct_biophysical_binding": 2674
+    },
+    "by_dataset_value": {
+      "('iedb', 0.0)": 429425,
+      "('iedb', 1.0)": 28396
+    },
+    "by_study_value": {
+      "('pmid:32903714', 0.0)": 410146,
+      "('pmid:35486722', 0.0)": 14276,
+      "('pmid:33705522', 1.0)": 12142,
+      "('pmid:32903714', 1.0)": 8162,
+      "('pmid:35486722', 1.0)": 2170,
+      "('pmid:35781135', 1.0)": 1389,
+      "('pmid:10689116', 0.0)": 480,
+      "('pmhc:iedb', 1.0)": 338
+    },
+    "missing_conditions": [
+      "temperature_c",
+      "ph",
+      "incubation_time_min"
+    ],
+    "methods": {
+      "('unknown', 'unknown', 'unknown')": 446896,
+      "('purified', 'competitive_binding', 'fluorescence_or_luminescence')": 4593,
+      "('purified', 'direct_biophysical_binding', 'fluorescence_or_luminescence')": 1643,
+      "('cellular', 'competitive_binding', 'fluorescence_or_luminescence')": 1492,
+      "('purified', 'competitive_binding', 'radiometric')": 915,
+      "('purified', 'unknown', 'unknown')": 785,
+      "('cellular', 'direct_biophysical_binding', 'fluorescence_or_luminescence')": 724,
+      "('cellular', 'unknown', 'unknown')": 451
+    },
+    "mhc_bag_size": {
+      "1": 457813,
+      "2": 8
+    },
+    "quant_endpoints": {
+      "kd_ic50": 69398,
+      "ic50": 31047,
+      "kd_ec50": 4833,
+      "kd": 1709,
+      "ec50": 121
+    },
+    "unique_qualitative_peptides": 85936,
+    "qualitative_labels_by_locus": {
+      "HLA-DRA": 455074,
+      "HLA-DQA1": 1012,
+      "H2-Aa": 724,
+      "HLA-DPA1": 549,
+      "H2-Ea": 279,
+      "Rano-Ba": 83,
+      "Rano-Da": 74,
+      "BoLA-DRA": 18
+    },
+    "ic50_training_rectangles": {
+      "eligible_cells": 23395,
+      "panels": 88,
+      "allele_pair_groups": 3028,
+      "with_known_detector": 87
+    }
+  }
+}

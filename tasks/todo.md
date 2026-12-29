@@ -13269,6 +13269,8 @@ The initial serial test run during the concurrent Wave J edits had 1,279 passes 
 
 [Plan](../experiments/agents/codex/plans/2026-12-29_register-and-affinity-learning.md)
 
-- [ ] Check related work and overlap with scheduled Presto experiments.
-- [ ] Separate structural alignment, generic peptide ranking and allele specificity in saved validation outputs.
-- [ ] Write up findings and propose distinct controls for the next training design.
+- [x] Check related work and overlap with scheduled Presto experiments.
+- [x] Separate structural alignment, generic peptide ranking and allele specificity in saved validation outputs.
+- [x] Write up findings and propose distinct controls for the next training design.
+
+**Review.** The [six-checkpoint analysis](../experiments/2026-12-29_1237_codex_register-and-affinity-learning/README.md) found continuing gains in HLA-DR specificity even for pairs with unchanged predicted starts. The [design](../experiments/2026-12-29_1237_codex_register-and-affinity-learning/design.md) separates matched quantitative comparisons, binary array calibration and changes to the alignment model. Reproduced the diagnostic, checked the plot, and passed repository lint and five targeted tests. No new training or cloud resources.
