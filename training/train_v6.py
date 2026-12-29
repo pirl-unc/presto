@@ -1529,7 +1529,9 @@ class AdaptiveMicrobatchController:
     hardware throughput knob (zero effect on gradients or optimization math). This controller:
       - Grows ``micro_cap`` (x1.5, aligned to ``step_align``) when ``peak_vram < target_low``
         and the batch is still split across >1 microbatches.
-      - Gently shrinks ``micro_cap`` (x0.85) if ``peak_vram > target_high``.
+      - Gently shrinks ``micro_cap`` (x0.85) if ``peak_vram > target_high``. If the
+        step ran as one microbatch, keep the lower cap as a ceiling to avoid
+        alternating between one and two microbatches.
       - On ``torch.OutOfMemoryError``, halves ``micro_cap`` and latches ``max_safe_cap`` so
         training retries the exact same step cleanly and never oscillates back into OOM.
     """
@@ -1607,9 +1609,10 @@ class AdaptiveMicrobatchController:
                 new_cap = self._align(int(self.micro_cap * self.shrink_factor))
                 if new_cap < self.micro_cap:
                     self.micro_cap = new_cap
-                    # Latch max_safe_cap so AIMD converges once instead of oscillating
-                    # back and forth between mb=2 and >target_high mb=1 every probe_interval!
-                    self.max_safe_cap = min(self.max_safe_cap, new_cap)
+                    # A split batch can still recover from a transient warmup spike.
+                    # Keep any earlier ceiling from a single microbatch or an OOM.
+                    if micro_batches == 1:
+                        self.max_safe_cap = min(self.max_safe_cap, new_cap)
                     changed = True
             if changed:
                 self.steps_since_change = 0

@@ -13173,14 +13173,14 @@ The initial serial test run during the concurrent Wave J edits had 1,279 passes 
 - [x] Document [ordering, evidence and budget](../experiments/agents/codex/plans/2026-12-28_gcp-ligand-epoch.md) for the separately approved one-GPU run.
 - [x] Complete the Modal G3 comparison, refresh matched analyses and inspect the bounds for the $100 GCP budget.
 - [x] Verify corrected inputs, all distinct eligible Class I and II ligand rows, negative coverage and restart behavior before spending.
-- [ ] Run the isolated full epoch as authorized, close out validation and confirm cleanup.
+- [x] Run the isolated full epoch as authorized, close out validation and confirm cleanup.
 
 ### 28 Dec 20:35 · Repair and retry the full G1 ligand run
 
 - [x] Close out G3 with CPU paired evidence and the final PDF.
 - [x] Verify archived descriptor routing and a live update through the current model. Require APC catalog availability in deployed training.
 - [x] Implement an opt-in deterministic ligand pass and bounded private GCP runner. Test row accounting, negative multiplicities, tails, resume and compatibility.
-- [ ] Check for duplicate work, run one GPU under the cumulative $100 budget, verify results and record the review.
+- [x] Check for duplicate work, run one GPU under the cumulative $100 budget, verify results and record the review.
 
 #### Review through 21:05 EST
 
@@ -13192,16 +13192,16 @@ The initial serial test run during the concurrent Wave J edits had 1,279 passes 
 
 - [x] Attribute the stall to concrete native calls and save the first 24 completed steps to isolated storage.
 - [x] Confirm the previous VM is deleted. Verify BF16 attention values, gradients and backend before running the unchanged G1 bundle.
-- [ ] Measure warm throughput and coverage against the remaining budget. Reconcile costs and artifacts.
+- [x] Measure warm throughput and coverage against the remaining budget. Reconcile costs and artifacts.
 - [x] Provide the same backend choice on future launches, with a cleanup regression test and default-off compatibility.
-- [ ] Validate available EMA snapshots on the same external-reference rows and report actual movement separately from coverage.
+- [x] Validate available EMA snapshots on the same external-reference rows and report actual movement separately from coverage.
 - [x] Prevent the memory controller from reacting to high VRAM by adjusting a dormant shared-bank budget. Test the recorded GCP case and the enabled-bank control.
 
 #### Review through 22:16 EST
 
 - The original memory controller failed the measured H100 case for the no-bank path. The new behavior passes it and retains the original bank-enabled response. The focused suites had 30 passes. Repository lint and all 1,308 tests passed with 27 warnings.
 - Attempt five passed its byte-for-byte preflight and BF16 numerical checks. Mean trainer time improved by a factor of 6.27 over the same updates 2–24. This supports keeping the corrected worker within the one-GPU ceiling. The original one-hour performance goal is still out of reach at the measured throughput.
-- [ ] Publish the GCP learning curves and endpoint comparison separately from the frozen Modal comparison. Verify cleanup and preserve the private checkpoints.
+- [x] Publish the GCP learning curves and endpoint comparison separately from the frozen Modal comparison. Verify cleanup and preserve the private checkpoints.
 - [x] Stage the missing C++ compiler offline and validate CPU code generation. Recover the verified post-validation step-500 snapshot within the original budget.
 
 ### Dec 29 · MHC-II data and register forensics
@@ -13215,10 +13215,29 @@ The initial serial test run during the concurrent Wave J edits had 1,279 passes 
 
 **Review, steps 500–1,000.** [Audit](../experiments/2026-12-28_2035_codex_gcp-g1-ligand-epoch/class2.md) and [PDF](../output/pdf/presto-gcp-g1.pdf). The 35,728 blocked public pairs remain excluded. The original external benchmark heavily overlaps the comparator's training archive. On the 676 supported IC50 observations with no shared nine-residue substring in either BA set, the step-1,000 within-allele correlations are 0.335 (G1) and 0.333 (4.3e). Compare the separate panels at subsequent evaluations. Do not infer unseen-peptide performance from the canonical gap.
 
+### Dec 29 · Close the GCP ligand epoch
+
+- [x] Reconcile the private final summary with the journal and verified primary counts. Check the final exit, persisted snapshots, worker operations and boot disks.
+- [x] Replay all remaining EMA snapshots against the pinned references and the separate Class II panel. Compare midpoint, final and late median performance. Check ranking against absolute errors.
+- [x] Add a final report page with two held-out observations. Group the 1,170 canonical measurements by step-500 start probability, holding row IDs and groups fixed at all six steps. Plot changes in start and mean absolute error. Show the separate 676-row IC50 panel at 500 nM with counts, precision, recall, ranking and concentration error for the same rows. Verify both against archived predictions and do not use either panel for fitting.
+- [x] On the same 676 paired validation rows, compare step 2,972 with 1,500, holding targets and predictors aligned by observation ID. Reuse the peptide bootstrap and omit one PMID at a time to check study dependence. Use the recorded predictions without retraining or fitting.
+- [x] Inspect the rendered report, reconcile the timing and budget estimate and record what the curves support in the experiment registry.
+
+**Review.** [Final report](../output/pdf/presto-gcp-g1.pdf) and [audit](../experiments/2026-12-28_2035_codex_gcp-g1-ligand-epoch/class2.md). The journal reconciled all 3,042,375 primary rows and 30,423,750 negative comparisons. All six checkpoints were scored. Retained training took 5.64 hours. Cost is estimated from the [worker operations](../experiments/2026-12-28_2035_codex_gcp-g1-ligand-epoch/results/worker-operations.csv) and the planning rate. Cleanup and private checkpoint persistence were confirmed. Class II IC50 continued improving after step 1,500 on the separate 676 observations (+0.063 [0.019, 0.105]). Presentation and NK scores warrant independent diagnosis.
+
 ### Dec 29 · Wave L integration verification
 
 - [x] Share per-allele decoding across single and ensemble panels. Test member order, alignment, winning index, uncertainty and responsibilities.
 - [x] Isolate state changes in collated parity comparisons, check buffers and gradients with unchanged tolerance.
 - [x] Review the full test and lint results and document local cloud sign-in status.
 
-**Review.** All five original failures pass after rebuilding per-allele summaries from combined candidate scores and comparing independently updated ERAP buffers. The focused tests passed 74/74. The complete suite passed 1,320 tests with 27 warnings, including the new three-mode checks. Repository lint and the additional experiment lint and type checks pass. The GCP job still uses the original package. The latest verified snapshot is 1,500. Further report collection and confirmation of cleanup require interactive project reauthentication. Do not relaunch.
+**Review.** All five original failures pass after rebuilding per-allele summaries from combined candidate scores and comparing independently updated ERAP buffers. The focused tests passed 74/74. The complete suite passed 1,320 tests with 27 warnings, including the new three-mode checks. Repository lint and the additional experiment lint and type checks pass. Access to GCP recovered. The epoch review above supersedes the earlier step-1,500 status.
+
+#### Follow-up on the shared IMGT coordinate cache
+
+- [x] Reproduce the four planner failures on the current checkout with a cold cache, independently of the frozen GCP package.
+- [x] Cover the first lookup under inference mode followed by reuse under autograd, including conversion to a second dtype. Require identity reuse and a correct gradient.
+- [x] Create cache entries as ordinary constant tensors on misses only. Preserve device keys, cache size, values and every cache hit. Run the planner, report checks, repository lint and full suite.
+- [x] Resolve the separate controller regression exposed by the shared-bank tests. Preserve the ceiling after a high-memory single microbatch or a real OOM. Allow a split batch to recover after a transient spike. Exercise both pre-existing controller contracts without changing test thresholds.
+
+**Review.** The original run of the suite on 214b6b9f exposed five failures from caching tensors during inference and one from the permanent ceiling on transient split-batch memory spikes. The new regression reproduced the backward error before the cache fix. After both changes the entire serial suite passed, 1,323 tests with 27 warnings. Repository lint, explicit checks on both reporting scripts, six prediction cross-checks and inspection of all five PDF pages passed. The GCP training package predates both defects.
