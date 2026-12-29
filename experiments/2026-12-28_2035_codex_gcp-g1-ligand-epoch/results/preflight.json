@@ -1,0 +1,42 @@
+{
+  "apc_segments": {
+    "B2M": 1,
+    "TAP1": 2,
+    "IFNG": 1,
+    "CIITA": 3,
+    "HLA_DOA": 1,
+    "HLA_DM": 2
+  },
+  "plan": "5f8a879f19a8503e7d216399280c6a5a9df6c4d3d55a697bb4f3f557e427012f",
+  "steps": 2972,
+  "primary_rows": [
+    2157332,
+    885043
+  ],
+  "descriptor_groups": 42,
+  "routes": {
+    "ec50/ec50_cellular": 734,
+    "ec50/kd_direct_purified": 592,
+    "ic50/ic50_cellular": 7005,
+    "ic50/ic50_fluor_purified": 12856,
+    "ic50/ic50_radio_purified": 49857,
+    "kd/ic50_cellular": 618,
+    "kd/ic50_fluor_purified": 18819,
+    "kd/ic50_radio_purified": 1464,
+    "kd/kd_direct_purified": 32,
+    "kd_ic50/ic50_fluor_purified": 1294,
+    "kd_ic50/ic50_radio_purified": 272885,
+    "qualitative_binding/qualitative_binding": 555724,
+    "t_half/half_life_fluor": 4157,
+    "t_half/half_life_radio": 28943,
+    "t_half/half_life": 96,
+    "tm/tm": 3798
+  },
+  "detectors": {
+    "fluorescence_or_luminescence": 112294,
+    "radioactivity": 170682,
+    "unknown": 675898
+  },
+  "split": "train",
+  "test_accessed": false
+}

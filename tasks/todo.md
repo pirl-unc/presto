@@ -13171,6 +13171,19 @@ The initial serial test run during the concurrent Wave J edits had 1,279 passes 
 ### GCP follow-up after G3
 
 - [x] Document [ordering, evidence and budget](../experiments/agents/codex/plans/2026-12-28_gcp-ligand-epoch.md) for the separately approved one-GPU run.
-- [ ] Complete the Modal G3 comparison, refresh matched analyses and inspect the bounds for the $100 GCP budget.
-- [ ] Verify corrected inputs, all distinct eligible Class I and II ligand rows, negative coverage and restart behavior before spending.
+- [x] Complete the Modal G3 comparison, refresh matched analyses and inspect the bounds for the $100 GCP budget.
+- [x] Verify corrected inputs, all distinct eligible Class I and II ligand rows, negative coverage and restart behavior before spending.
 - [ ] Run the isolated full epoch as authorized, close out validation and confirm cleanup.
+
+### 28 Dec 20:35 · Repair and retry the full G1 ligand run
+
+- [x] Close out G3 with CPU paired evidence and the final PDF.
+- [x] Verify archived descriptor routing and a live update through the current model. Require APC catalog availability in deployed training.
+- [x] Implement an opt-in deterministic ligand pass and bounded private GCP runner. Test row accounting, negative multiplicities, tails, resume and compatibility.
+- [ ] Check for duplicate work, run one GPU under the cumulative $100 budget, verify results and record the review.
+
+#### Review through 21:05 EST
+
+- Completed both 3,000-step jobs, extracted matched predictions and inspected the 14-page [final comparative report](../output/pdf/presto-register-comparison.pdf). The GCP control is a separate run.
+- Branch lint passed. After the projection correction, the full serial suite completed with 1,302 passes and 27 warnings. The focused tests exercise replay, the partial batch, mismatched parents, split containment, live detector updates and Adam isolation.
+- GCP received pinned 3ac6b115 before the concurrent auxiliary scheduling edits. Its [preflight](../experiments/2026-12-28_2035_codex_gcp-g1-ligand-epoch/results/preflight.json) matched the local output byte for byte. Confirmed 79.18 GiB available on one H100. Two pre-training failures used no optimizer steps and both instances were deleted. Online package installation is disabled on the successful bootstrap.

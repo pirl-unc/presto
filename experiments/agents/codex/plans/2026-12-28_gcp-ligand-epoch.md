@@ -23,3 +23,27 @@ Enforce an independent server lifetime and cost cap based on live regional price
 ## Report
 
 Save the launch receipt, effective configuration, per-stream coverage, negative counts, wall and device timings, observed GPU memory, billing evidence, EMA validation curves, validation predictions, external comparisons and tests under the canonical experiment registry. Regenerate the PDF with final matched-step and full-epoch measurements. State validation uncertainty and the single-seed limitations. Confirm teardown and preserve only intended checkpoints.
+
+## Implementation and verification at 20:35 EST
+
+The pair finished at 3,000. Keep G1. Its paired IC50 differences against G3 are inconclusive and it held up better under synthetic flank extensions. Start from b15c0aa0 including the other agent's 5ea89333 optical and radiometric alias fix. Keep Wave K untouched. Replay all archived descriptor combinations through the shipped Arrow path, test live detector and context updates, stage a verified source archive with the runtime catalogs and reject their absence. Guard old checkpoint loading. Run a deterministic full G1 control on v16, a fresh private output prefix, with explicit uniform, same-source and mined negatives on each eligible typed positive and normal controls for the remaining streams. Preserve row identity and restore the exact cursor. Commit only after successful optimization. Run the authorized epoch in the approved project using a bounded, automatically deleted VM. Check routing, artifacts, independent dose of each training task, costs and storage after execution. Store only metrics and receipts in Git.
+
+## First GCP attempt and recovery
+
+The 20:52 EST worker identified PyTorch 2.9.1+cu129 but failed before step 1 because Ubuntu marked its system Python as externally managed. Keep the original model, optimizer, validation files and source package. Switch dependency installation to a disposable virtual environment inheriting system PyTorch. Confirm the prior worker and boot disk are gone. Reserve 15 minutes for attempt 1 and overhead, bound attempt 2 to 11 h 45 min and retain the same one-GPU restriction. Require a fresh atomic retry receipt. Check the shutdown outcome in GCE after any exit.
+
+## Integration check after deac8ac0
+
+The concurrent monitoring patch reports coverage using auxiliary stratified samplers. Exact mode bypasses these, which would leave two misleading zero totals. Report the two exact cursors in the new summary when enabled. Confirm zero, partial, resumed and full counts in the existing deterministic traversal test. The frozen 3ac6b115 package already emits its own coverage file and has no second summary to correct.
+
+## Offline dependency recovery
+
+The second attempt loaded CUDA PyTorch in the virtual environment but could not resolve PyPI on the private training subnet. Preserve private networking and the current application bundle. Cache CPython 3.12 Linux wheels using pip download, verify the public mhcseqs catalog against its published release manifest and stage a hashed dependency tar. Require an offline dependency-resolution check before allocation. Use no external VM package downloads. Retry only after confirming cleanup and allocate at most 11 h 30 min with a cumulative half-hour reserve for previous setup.
+
+## Startup projection consistency
+
+The live startup table still prints the historical 574/431 allocation before the exact override. Compute both the allocation and the coverage summary from the shared integer cursor in the branch. Prove the 2,972-step totals and the 71-row partial batch agree. Keep the ongoing training job on its pinned weights and plan. Its per-step log and journal supersede the generic projection.
+
+## Compile check before reloading pools
+
+Attempt three verified the release counts, coverage permutation and 1,024 typed positives, but Triton failed to compile its CUDA helper because the DLVM omits Python.h. Confirm the failed instance and disk were removed. Extract Ubuntu Noble libpython3.12-dev 3.12.3-1 locally on the next VM, with SHA-256 verified against the official repository. Check a compiled BF16 CUDA forward/backward before loading pools. Keep the same training package and GPU. Charge the approximately 11-minute setup to the existing allowance and reserve at least 45 minutes of the initial 12-hour budget for prior attempts and overhead.

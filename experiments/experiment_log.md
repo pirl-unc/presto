@@ -4039,3 +4039,15 @@ Both calls succeeded on Modal H100! (NVIDIA H100 80GB HBM3, 79.19 GiB). Original
 | G3 | 5.24 | 39.92 | .470 / .325 | .196 / .183 | .606 / .570 | 81.5% |
 
 Keep G1 as the faster control. G3 recovered on affinity. Both classes' paired IC50 and 1:99 intervals include zero. G1 held the Class II full span better under five-residue extensions, +8.2 pp [3.3, 14.2] compared with joint G3 over 17 cores. The [IC50 audit](./2026-12-28_0907_codex_longer-register-comparison/results/affinity-03000.json) includes 500 nM classification, Pearson and RMSE. No global validation loss was logged. TEST and UNC NUT were withheld for model selection. Recheck input routing before scaling.
+
+### 2026-12-28 21:01 EST · Corrected G1 ligand epoch on GCP · Codex GPT-6
+
+[Experiment and reproduction instructions](./2026-12-28_2035_codex_gcp-g1-ligand-epoch/README.md) · [Configuration](./2026-12-28_2035_codex_gcp-g1-ligand-epoch/reproduce/launch.json) · [Archived training descriptors](./2026-12-28_2035_codex_gcp-g1-ligand-epoch/results/preflight.json) · [Allocation](./2026-12-28_2035_codex_gcp-g1-ligand-epoch/results/instance-r4.json)
+
+One GCP H100 80GB HBM3 (79.18 GiB), PyTorch 2.9.1+cu129, no additional Modal jobs. Pin 3ac6b115, standalone original v16 schema 8 with the same file digests as the matched comparison. The first three setup attempts used no optimization steps, were deleted and count against the same $100 GCP cap. The offline install loads the data, and the fourth attempt stages the missing Python headers for Triton. Training preflight on GCP exactly matched the local asset and descriptor receipt. All six APC controls resolve. The prior package had zero. IC50 now sends 12,856 source rows to the optical correction and 7,005 to the cellular correction. The remaining 49,857 select the reference route, including unresolved methods. Half-life assigns 4,157 optical, 28,943 radio and 96 generic. Counts are before eligibility and sampling.
+
+| Arm | Primary ligand rows I / II | Updates | Negatives requested per typed positive | Validation |
+|---|---:|---:|---|---|
+| G1 from structural priors, seed 42 | 2,157,332 / 885,043 | 2,972 planned | Six random, two same protein with reported fallback, two freshly mined | EMA every 500 and final |
+
+The full-width model uses 2,048 as the runner batch setting and 1,024 exact primary rows per full update. Auxiliary tasks cycle. Separate lab digestion and analytical representation, quantitative and censored affinity and stability, observed MS presence and conditional intensity, recognition, 0.10 structural alignment, 0.15 nested consistency, 0.20 cross-allele quantitative loss and 0.15 TCR InfoNCE retain the original G1 definitions. Exclude empirical DDA missing calls. The run changes data exposure and input routing together. Treat it as a new control, with no single-factor attribution. TEST and UNC NUT remain sealed during selection. No new validation claims at allocation. The paired G1/G3 report remains the completed comparison.
