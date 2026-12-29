@@ -86,7 +86,11 @@ def main() -> None:
         print(f"[wave-l:{arm}] Published atomic GCS snapshot step={step}", flush=True)
 
     runner.save_v6_checkpoint = atomic_snapshot
-    runner.run_presto_v6(**args)
+    run_fn = runner.run_presto_v6
+    for attr in ("fn", "func", "__wrapped__"):
+        if hasattr(run_fn, attr):
+            run_fn = getattr(run_fn, attr)
+    run_fn(**args)
 
     summaries = list(output.glob("*/summary.json"))
     if not summaries:

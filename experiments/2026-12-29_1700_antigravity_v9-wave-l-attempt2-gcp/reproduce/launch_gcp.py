@@ -38,8 +38,16 @@ V16_REL_DIR = "2026-12-29_hitlist-v16-rebuilt"
 WORKLOAD_LABEL = "presto-wave-l-20261229"
 
 
+def _unwrap_runner_fn() -> Any:
+    fn = runner.run_presto_v6
+    for attr in ("fn", "func", "__wrapped__"):
+        if hasattr(fn, attr):
+            fn = getattr(fn, attr)
+    return fn
+
+
 def _cli_tokens_to_kwargs(tokens: list[str]) -> dict[str, Any]:
-    sig = inspect.signature(runner.run_presto_v6)
+    sig = inspect.signature(_unwrap_runner_fn())
     params = sig.parameters
     out: dict[str, Any] = {}
     i = 0
@@ -153,7 +161,7 @@ def main() -> None:
     inputs_meta = json.loads(inputs_meta_p.read_text(encoding="utf-8"))
     commit = _git("rev-parse", "HEAD").decode().strip()
 
-    sig = inspect.signature(runner.run_presto_v6)
+    sig = inspect.signature(_unwrap_runner_fn())
     arms_spec: dict[str, dict[str, Any]] = {}
     for arm_key, (run_name, ov, rem, desc) in WAVE_L_ARMS.items():
         tokens = _apply_overrides(WAVE_L_BASE_ARGS, ov, rem) + [
