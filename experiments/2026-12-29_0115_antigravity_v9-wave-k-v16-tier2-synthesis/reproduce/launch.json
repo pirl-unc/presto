@@ -1,7 +1,7 @@
 {
   "requested_gpu": "H100!",
   "backend": "modal",
-  "git_commit": "5ea8933371be9518cd3a87187010b5f6b815cf5b",
+  "git_commit": "3ce4457cecaf524d77457606827f179a91d2459f",
   "git_dirty": true,
   "hitlist_export_dir": "2026-12-28_hitlist-v16-open-release",
   "schema_version": 8,
@@ -19,27 +19,27 @@
   "launched_apps": {
     "K0": {
       "run_name": "K0_anchor_bs4096_G1_v16_1500_s42",
-      "app_id": "ap-T9x3ptjLVomrfoL1LOakKt",
+      "app_id": "ap-7esDAXY4AM8wWzVA4mssEh",
       "backend": "modal"
     },
     "K1": {
       "run_name": "K1_conf_k3_bs4096_G1_v16_1500_s42",
-      "app_id": "ap-jSZJsqcQzLKVAgOOSTXpuE",
+      "app_id": "ap-cbnq4uICfNqnsIVh7tRIXx",
       "backend": "modal"
     },
     "K2": {
       "run_name": "K2_erap_rna_conf_k3_bs4096_v16_1500_s42",
-      "app_id": "ap-JstYqpDCfTBxURLkWqk3lE",
+      "app_id": "ap-l8tmTAkuXhjWqx4T3Z4oTj",
       "backend": "modal"
     },
     "K3": {
       "run_name": "K3_scale_L15M_conf_k3_bs4096_v16_1500_s42",
-      "app_id": "ap-kx9lf8IVkhLFPrQaFU4e6D",
+      "app_id": "ap-cKf5GijlUUB6cJ1e1RMfwf",
       "backend": "modal"
     },
     "K4": {
       "run_name": "K4_bio_nk_conf_k3_bs4096_v16_1500_s42",
-      "app_id": "ap-Xqxt711DiLAw49sH3sGe0L",
+      "app_id": "ap-pqt9KEfYL1Y4FLUvJrByOb",
       "backend": "modal"
     }
   }
