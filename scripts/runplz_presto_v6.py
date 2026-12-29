@@ -1889,6 +1889,8 @@ class RunnerBatchAllocator:
         recipe: Any,
         pool_sizes: Mapping[str, int],
         config: RunnerBatchAllocationConfig,
+        *,
+        exact_ligand_batch_size: int = 0,
     ) -> None:
         from presto.data.batch_recipe import CANONICAL_STREAM_NAMES, scheduled_draws_for_step
         from presto.training.train_v8 import resolve_v8_progressive_stage
@@ -1899,6 +1901,7 @@ class RunnerBatchAllocator:
         self._scheduled_draws_for_step = scheduled_draws_for_step
         self._resolve_stage = resolve_v8_progressive_stage
 
+        self.exact_ligand_batch_size = exact_ligand_batch_size
         self.total_steps = max(1, int(config.total_steps))
         self.batch_size = max(1, int(config.batch_size))
         self.aux_scale = compute_aux_batch_scale(
@@ -2451,6 +2454,15 @@ class RunnerBatchAllocator:
                 n_qad_ii = max(1, int(round(int(cfg.quant_allele_diff_pairs_ii) * aux_scale)))
                 sub_counts["qad_ii"] = min(self._qad_ii_rows, n_qad_ii)
             counts["cross_allele_affinity_pairs"] = sub_counts["qad_i"] + sub_counts["qad_ii"]
+
+        if self.exact_ligand_batch_size:
+            from presto.training.ligand_epoch import ligand_cursor
+
+            sizes = (avail["class1_elution_ms"], avail["class2_elution_ms"])
+            prev = ligand_cursor(sizes, self.exact_ligand_batch_size, step_i - 1)
+            end = ligand_cursor(sizes, self.exact_ligand_batch_size, step_i)
+            counts["class1_elution_ms"] = end[0] - prev[0]
+            counts["class2_elution_ms"] = end[1] - prev[1]
 
         return StepStreamAllocation(
             step=step_i,
@@ -5568,6 +5580,7 @@ def run_presto_v6(
             suppress_raw_qms=_suppress_raw_qms,
             aux_every_k_steps=int(aux_every_k_steps),
         ),
+        exact_ligand_batch_size=exact_ligand_batch_size,
     )
     projected_epochs = step_allocator.project_epoch_coverage()
     print(

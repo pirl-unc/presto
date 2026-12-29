@@ -14,6 +14,13 @@ import numpy as np
 from ..data.modular import Observation
 
 
+def ligand_cursor(sizes: tuple[int, int], batch_size: int, step: int) -> tuple[int, int]:
+    """Cumulative Class I and II draws shared by projection, sampling and recovery."""
+    stop = min(sum(sizes), step * batch_size)
+    first = stop * sizes[0] // sum(sizes)
+    return first, stop - first
+
+
 class LigandEpoch:
     """Index batches by the optimizer's 1-based step. Only committed steps advance coverage."""
 
@@ -65,9 +72,7 @@ class LigandEpoch:
             raise ValueError("Existing ligand journal requires a checkpoint or a new run directory")
 
     def cursor(self, step: int) -> tuple[int, int]:
-        stop = min(sum(self.sizes), step * self.batch_size)
-        i = stop * self.sizes[0] // sum(self.sizes)
-        return i, stop - i
+        return ligand_cursor(self.sizes, self.batch_size, step)
 
     def indices(self, step: int) -> tuple[np.ndarray, np.ndarray]:
         if not 1 <= step <= self.steps:

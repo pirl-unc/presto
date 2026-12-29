@@ -99,3 +99,22 @@ def test_legacy_contrasts_with_new_reader_are_verified_and_split_filtered(tmp_pa
     path.write_bytes(b"different generation")
     with pytest.raises(ValueError, match="manifest"):
         _read_v2_contrasts(NewReader(), sample_ids=pa.array([1, 2]))
+
+
+def test_exact_projection_uses_the_training_cursor():
+    from presto.data.batch_recipe import BatchRecipe
+    from presto.scripts.runplz_presto_v6 import RunnerBatchAllocationConfig, RunnerBatchAllocator
+
+    pools = {"class1_elution_ms": 2157332, "class2_elution_ms": 885043}
+    plan = RunnerBatchAllocator(
+        BatchRecipe.default_multipass_recipe(),
+        pools,
+        RunnerBatchAllocationConfig(batch_size=2048, total_steps=2972, use_multipass_recipe=True),
+        exact_ligand_batch_size=1024,
+    )
+    streams = {r["stream_name"]: r for r in plan.project_epoch_coverage()}
+    for stream, n in pools.items():
+        assert streams[stream]["projected_total_draws"] == n
+        assert streams[stream]["projected_epochs"] == 1.0
+    last = plan.step_allocation(2972)
+    assert sum(last.counts[k] for k in pools) == 71
