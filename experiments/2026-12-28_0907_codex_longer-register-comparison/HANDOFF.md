@@ -4,7 +4,9 @@
 
 **Keep G1 as the control. Fix the input paths before buying more training.** The 32-structure Class II register panel saturates early. Quantitative binding is still well behind external models on the same rows. Two inputs had no opportunity to teach their intended outputs. Only the assay vocabulary issue is known to be in the common loader. Check the actual Wave J bundle separately.
 
-This handoff covers one seed (42), Hitlist v16, revision 7a470ee6, 256-wide G1, 1,024 batch size and 3,000 steps in 4.22 trainer hours on an H100. G3 is ongoing. At step 1,000 both get 31/32 Class II starts. G1 leads G3 on Class II 1:99 presentation PPV (30.0% vs 19.2%) and IC50 rank (0.500 vs 0.448). G3 has no clear deficit on every task. CD8 macro AUROC is 0.613 vs 0.615. Both use the same input bundle. This is a head comparison under the limitations below.
+Both 256-wide runs finished 3,000 steps on the original v16 snapshot, seed 42, revision 7a470ee6, batch size 1,024. G1 took 4.22 trainer hours and G3 took 5.24. **The early affinity ordering reversed.** Class II IC50 rank was .500 vs .448 at step 1,000 and .550 vs .570 at step 3,000. Last-three medians were .547 vs .545. Final Class II presentation PPV was 38.3% vs 32.5% at 1:99. The paired intervals for both differences include zero. The clearest G1 advantage was robustness to extra flanks, particularly at the N terminus. [Paired evidence](results/comparison.md)
+
+The [GCP retry](../2026-12-28_2035_codex_gcp-g1-ligand-epoch/README.md) uses branch fixes for the two input failures below. Its standalone preflight resolves all six APC controls and replays all 42 training descriptor groups. Confirm that weights move and compare new validation observations before claiming a predictive gain. The rerun also changes coverage, batch size and hard mining, so it cannot isolate the effect of an individual fix.
 
 ## Two checks to run first
 

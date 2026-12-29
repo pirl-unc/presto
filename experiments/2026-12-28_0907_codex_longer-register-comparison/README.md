@@ -6,7 +6,7 @@
 
 **Submitted on 28 December at 10:16 EST.** [Modal app](https://modal.com/apps/iskandr/main/ap-OgHMYnwV10zaRbDzwIV0IO) · [Call IDs and storage prefix](results/submission.json) · [Local comparison](results/comparison.md) · [Committed checkpoints](results/progress.json)
 
-The approved comparison runs G1 and G3 on one H100 at a time under a $100 total allowance. Both calls were submitted with the same managed worker. G1 acquired an NVIDIA H100 80GB HBM3 (79.19 GiB available) at 10:20 EST. It selected the standalone v16 volume and PyTorch 2.9.1+cu128. The historical J0 and CPU results below are separate from this new experiment.
+The approved comparison ran G1 and G3 on one H100 at a time under a $100 total allowance. Both calls were submitted with the same managed worker. G1 acquired an NVIDIA H100 80GB HBM3 (79.19 GiB available) at 10:20 EST. It selected the standalone v16 volume and PyTorch 2.9.1+cu128. The historical J0 and CPU results below are separate from this new experiment.
 
 The [initial registration](results/image-only.json) built an image but submitted no GPU calls. Modal requires a compatible Python version for a serialized function. The [file-based worker](reproduce/longer_register_worker.py) uses the image's interpreter instead. It is the only automatic source mount. Presto is supplied from the 109-file Git archive at the pinned revision. The launcher uses the existing workspace, detached execution, and an experiment-specific directory whose identifier is in the receipt.
 
@@ -14,11 +14,25 @@ A rebuild of the local v16 alias after preflight changed nine file digests. The 
 
 ## Training and validation report
 
-### 16:42 EST learning audit
+### Completed comparison, 28 December 2026
 
-G1 finished in 15,179.5 trainer seconds, with a sampled peak of 45.16 GiB. G3 has validation through 1,000 at this report snapshot. The [handoff](HANDOFF.md) separates sampled training losses and group gradient norms from independent validation. Pages 12 and 13 compare the 3,000-step checkpoint with archived models and show the six G1 checks. The paired uncertainty describes this panel, conditional on seed 42. TEST and UNC NUT are sealed for selection.
+Both serial calls finished 3,000 steps on an NVIDIA H100 80GB HBM3. [Report with plots](../../output/pdf/presto-register-comparison.pdf) · [Matched trajectories](results/trajectory.csv) · [Paired structural results](results/comparison.md) · [Exact IC50 replay](results/affinity-03000.json)
 
-Reproduction uses the original recipe and checkpoints in this experiment's Modal namespace. With `results/runs/G1/step-{00500,01000,01500,02000,02500,03000}.pt`, G3 step 00500, the collector JSON/JSONL outputs and canonical validation inputs present, run from this directory
+| Seed 42, EMA at 3,000 | G1 | G3 |
+|---|---:|---:|
+| Trainer hours | 4.22 | 5.24 |
+| 1:99 presentation PPV, I / II | 48.6% / 38.3% | 47.0% / 32.5% |
+| 1:999 presentation PPV, I / II | 21.3% / 19.2% | 19.6% / 18.3% |
+| Spearman for exact IC50, I / II | 0.560 / 0.550 | 0.606 / 0.570 |
+| Last three median IC50, I / II | 0.567 / 0.547 | 0.606 / 0.545 |
+| Class II starts / complete spans | 32 / 32 | 32 / 31 |
+| Class II retained spans with five extra residues, out of 2,048 | 1,931 | 1,806 (joint) |
+
+**Keep G1 as the control.** G3 caught up on native starts and led on final IC50. G1 trained faster and retained the span more often when we extended the peptide. The equal-core difference was +8.2 percentage points, with a paired 95% interval of +3.3 to +14.2 across 17 cores. The paired intervals for both classes on IC50 and 1:99 PPV included zero. These describe sampling uncertainty at one seed. The two systems still trail the external IC50 references. The [handoff](HANDOFF.md) explains which inputs failed in the packaged model and what was verified before the [corrected G1 run](../2026-12-28_2035_codex_gcp-g1-ligand-epoch/README.md).
+
+Canonical TEST and blind UNC NUT remain sealed. Validation sampling and dumps are documented below. Both original packages are frozen.
+
+Reproduction uses the original recipe and checkpoints in this experiment's Modal namespace. With `results/runs/G1/step-{00500,01000,01500,02000,02500,03000}.pt`, the corresponding G3 checkpoints, the collector JSON/JSONL outputs and canonical validation inputs present, run from this directory
 
 ```sh
 OMP_NUM_THREADS=1 python reproduce/learning_audit.py
