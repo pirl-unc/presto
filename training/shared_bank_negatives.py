@@ -827,33 +827,69 @@ class SharedBankNegativeEngine:
             len_lo, len_hi = OnTheFlyElutionDecoySampler._hnm_length_bucket(mhc_class, p_len)
             hard_entries: list[BankDecoyEntry] = []
             used_il = set(forbid_il)
-            if eff_k_hard > 0:
+            if eff_k_hard > 0 and bag_al_keys:
+                # Balanced round-robin across ALL alleles in a multi-allele bag!
+                # Previously iterating `for ak in bag_al_keys` linearly filled all 8 hard
+                # slots from bag_al_keys[0] alone, starving HLA-B/C and DP/DQ in diploid bags.
+                rr_alleles = list(bag_al_keys)
+                if len(rr_alleles) > 1:
+                    rng.shuffle(rr_alleles)
                 # Pass 1: tight length-bucket hard decoys (9-mer vs 9-mer, Class II 14-16 vs 14-16)
-                for ak in bag_al_keys:
-                    for e in step_hard_by_allele.get(ak, ()):
+                rr_lists_p1 = [
+                    [
+                        e
+                        for e in step_hard_by_allele.get(ak, ())
+                        if (len_lo <= len(e.peptide) <= len_hi) and len(e.peptide) in allowed_lens
+                    ]
+                    for ak in rr_alleles
+                ]
+                rr_ptrs = [0] * len(rr_alleles)
+                while len(hard_entries) < eff_k_hard:
+                    progressed = False
+                    for idx_a, cand_list in enumerate(rr_lists_p1):
                         if len(hard_entries) >= eff_k_hard:
                             break
-                        if (
-                            e.il_key in used_il
-                            or not (len_lo <= len(e.peptide) <= len_hi)
-                            or len(e.peptide) not in allowed_lens
-                        ):
-                            continue
-                        used_il.add(e.il_key)
-                        hard_entries.append(e)
-                    if len(hard_entries) >= eff_k_hard:
-                        break
-                # Pass 2: fill any remaining hard slots from allowed_lens
-                if len(hard_entries) < eff_k_hard:
-                    for ak in bag_al_keys:
-                        for e in step_hard_by_allele.get(ak, ()):
-                            if len(hard_entries) >= eff_k_hard:
-                                break
-                            if e.il_key in used_il or len(e.peptide) not in allowed_lens:
+                        ptr = rr_ptrs[idx_a]
+                        while ptr < len(cand_list):
+                            e = cand_list[ptr]
+                            ptr += 1
+                            if e.il_key in used_il:
                                 continue
                             used_il.add(e.il_key)
                             hard_entries.append(e)
-                        if len(hard_entries) >= eff_k_hard:
+                            progressed = True
+                            break
+                        rr_ptrs[idx_a] = ptr
+                    if not progressed:
+                        break
+                # Pass 2: round-robin fallback across allowed_lens for any remaining hard slots
+                if len(hard_entries) < eff_k_hard:
+                    rr_lists_p2 = [
+                        [
+                            e
+                            for e in step_hard_by_allele.get(ak, ())
+                            if len(e.peptide) in allowed_lens
+                        ]
+                        for ak in rr_alleles
+                    ]
+                    rr_ptrs2 = [0] * len(rr_alleles)
+                    while len(hard_entries) < eff_k_hard:
+                        progressed = False
+                        for idx_a, cand_list in enumerate(rr_lists_p2):
+                            if len(hard_entries) >= eff_k_hard:
+                                break
+                            ptr = rr_ptrs2[idx_a]
+                            while ptr < len(cand_list):
+                                e = cand_list[ptr]
+                                ptr += 1
+                                if e.il_key in used_il:
+                                    continue
+                                used_il.add(e.il_key)
+                                hard_entries.append(e)
+                                progressed = True
+                                break
+                            rr_ptrs2[idx_a] = ptr
+                        if not progressed:
                             break
             chosen: list[tuple[BankDecoyEntry, bool]] = [(e, True) for e in hard_entries]
 

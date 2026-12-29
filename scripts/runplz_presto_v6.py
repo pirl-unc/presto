@@ -2908,6 +2908,7 @@ def run_presto_v6(
     register_free_energy_mode: str = "",
     readout_mode: str = "split_linear",
     use_ms_biophys_protocol: bool = False,
+    bag_agg_mode: str = "logmeanexp",
     coupled_boltzmann_kd: bool = False,
     boltzmann_kd_residual_bound: float = 0.0,
     boltzmann_em_energy: bool = False,
@@ -3391,6 +3392,8 @@ def run_presto_v6(
         extra_id_cfg["sep_lab_dig"] = True
     if bool(use_ms_biophys_protocol):
         extra_id_cfg["ms_biophys"] = True
+    if str(bag_agg_mode or "logmeanexp").strip() != "logmeanexp":
+        extra_id_cfg["bag_agg"] = str(bag_agg_mode).strip()
     if int(conformer_kernel_size) > 0:
         extra_id_cfg["conf_k"] = int(conformer_kernel_size)
     if int(aux_every_k_steps) > 1:
@@ -5761,8 +5764,13 @@ def run_presto_v6(
     # Large-N unseen-study v16 elution validation suites (1:99 + top-0.1%, test_accessed=False)
     v16_largen_elut_i_suite: list[dict[str, Any]] = []
     v16_largen_elut_ii_suite: list[dict[str, Any]] = []
+    v16_ma_elut_i_suite: list[dict[str, Any]] = []
+    v16_ma_elut_ii_suite: list[dict[str, Any]] = []
     if use_hitlist_4table and hl_val is not None:
-        from presto.training.isolated_assay_eval import build_v16_largen_elution_suite
+        from presto.training.isolated_assay_eval import (
+            build_v16_largen_elution_suite,
+            build_v16_multiallele_elution_suite,
+        )
 
         v16_largen_elut_i_suite = build_v16_largen_elution_suite(
             hl_val.streams.get("class1_elution_ms"),
@@ -5780,6 +5788,24 @@ def run_presto_v6(
             k_neg=99,
             seed=int(seed) + 202,
         )
+        v16_ma_elut_i_suite = build_v16_multiallele_elution_suite(
+            hl_val.streams.get("class1_elution_ms"),
+            otf,
+            max_bags=12,
+            max_pos_per_bag=100,
+            min_pos_per_bag=30,
+            k_neg=99,
+            seed=int(seed) + 303,
+        )
+        v16_ma_elut_ii_suite = build_v16_multiallele_elution_suite(
+            hl_val.streams.get("class2_elution_ms"),
+            otf,
+            max_bags=8,
+            max_pos_per_bag=100,
+            min_pos_per_bag=20,
+            k_neg=99,
+            seed=int(seed) + 404,
+        )
         if v16_largen_elut_i_suite or v16_largen_elut_ii_suite:
             n_p1 = sum(len(x["positives"]) for x in v16_largen_elut_i_suite)
             n_p2 = sum(len(x["positives"]) for x in v16_largen_elut_ii_suite)
@@ -5787,6 +5813,15 @@ def run_presto_v6(
                 f"[v6] Staged Large-N v16 unseen-study elution val suites (1:99): "
                 f"Class I={n_p1:,} pos/{len(v16_largen_elut_i_suite)} alleles, "
                 f"Class II={n_p2:,} pos/{len(v16_largen_elut_ii_suite)} alleles",
+                flush=True,
+            )
+        if v16_ma_elut_i_suite or v16_ma_elut_ii_suite:
+            n_ma1 = sum(len(x["positives"]) for x in v16_ma_elut_i_suite)
+            n_ma2 = sum(len(x["positives"]) for x in v16_ma_elut_ii_suite)
+            print(
+                f"[v6] Staged Multi-Allele v16 unseen-study elution val suites (1:99): "
+                f"Class I={n_ma1:,} pos/{len(v16_ma_elut_i_suite)} bags, "
+                f"Class II={n_ma2:,} pos/{len(v16_ma_elut_ii_suite)} bags",
                 flush=True,
             )
 
@@ -5915,6 +5950,7 @@ def run_presto_v6(
             wide_flank_conv=bool(wide_flank_conv),
             separate_lab_digestion=bool(separate_lab_digestion),
             use_ms_biophys_protocol=bool(use_ms_biophys_protocol),
+            bag_agg_mode=str(bag_agg_mode or "logmeanexp"),
             conformer_kernel_size=int(conformer_kernel_size),
             enable_identity_heads=not bool(use_streamlined_groove_surface),
             enable_teacher_heads=bool(enable_teacher_heads or float(teacher_distill_weight) > 0.0),
@@ -7755,6 +7791,47 @@ def run_presto_v6(
                                 f"phys={el2_nat.get('ppv_1to99_physics')}",
                                 flush=True,
                             )
+                if is_v8 and (v16_ma_elut_i_suite or v16_ma_elut_ii_suite):
+                    from presto.training.isolated_assay_eval import (
+                        evaluate_multiallele_elution_suite,
+                    )
+
+                    if v16_ma_elut_i_suite:
+                        ma1_nat = evaluate_multiallele_elution_suite(
+                            model, v16_ma_elut_i_suite, batch_size=512
+                        )
+                        if ma1_nat:
+                            v_rec["v16_multiallele_elution_i_val"] = ma1_nat
+                            print(
+                                f"[v6] step={step} v16 Multi-Allele Class I Elution 1:99 "
+                                f"(n_pos={ma1_nat.get('n_pos', 0)}/"
+                                f"{ma1_nat.get('n_bags', 0)}bags): "
+                                f"ppv99={ma1_nat.get('ppv_1to99_pres')} "
+                                f"top0.1%={ma1_nat.get('ppv_top0_1pct_pres')} "
+                                f"auprc={ma1_nat.get('auprc_pres')} "
+                                f"pos_mu={ma1_nat.get('mean_pos_pres_logit')} "
+                                f"w1={ma1_nat.get('mean_top1_allele_resp')} "
+                                f"loc={ma1_nat.get('locus_resp_share')}",
+                                flush=True,
+                            )
+                    if v16_ma_elut_ii_suite:
+                        ma2_nat = evaluate_multiallele_elution_suite(
+                            model, v16_ma_elut_ii_suite, batch_size=512
+                        )
+                        if ma2_nat:
+                            v_rec["v16_multiallele_elution_ii_val"] = ma2_nat
+                            print(
+                                f"[v6] step={step} v16 Multi-Allele Class II Elution 1:99 "
+                                f"(n_pos={ma2_nat.get('n_pos', 0)}/"
+                                f"{ma2_nat.get('n_bags', 0)}bags): "
+                                f"ppv99={ma2_nat.get('ppv_1to99_pres')} "
+                                f"top0.1%={ma2_nat.get('ppv_top0_1pct_pres')} "
+                                f"auprc={ma2_nat.get('auprc_pres')} "
+                                f"pos_mu={ma2_nat.get('mean_pos_pres_logit')} "
+                                f"w1={ma2_nat.get('mean_top1_allele_resp')} "
+                                f"loc={ma2_nat.get('locus_resp_share')}",
+                                flush=True,
+                            )
                 if is_v8 and structural_registers_val:
                     from presto.training.train_v8 import evaluate_v8_structural_registers
 
@@ -8077,6 +8154,7 @@ def main(
     register_free_energy_mode: str = "",
     readout_mode: str = "split_linear",
     use_ms_biophys_protocol: bool = False,
+    bag_agg_mode: str = "logmeanexp",
     coupled_boltzmann_kd: bool = False,
     boltzmann_kd_residual_bound: float = 0.0,
     boltzmann_em_energy: bool = False,
@@ -8278,6 +8356,7 @@ def main(
         register_free_energy_mode=register_free_energy_mode,
         readout_mode=readout_mode,
         use_ms_biophys_protocol=use_ms_biophys_protocol,
+        bag_agg_mode=bag_agg_mode,
         coupled_boltzmann_kd=coupled_boltzmann_kd,
         boltzmann_kd_residual_bound=boltzmann_kd_residual_bound,
         boltzmann_em_energy=boltzmann_em_energy,

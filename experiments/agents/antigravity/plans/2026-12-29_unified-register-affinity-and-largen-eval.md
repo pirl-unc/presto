@@ -145,3 +145,32 @@ Do **not** bundle untested changes! Once Wave K (`K0`–`K4`) completes Step 1,5
    - Verify `G3` exact `log_z` invariance when adding `0..15` neutral solvent-exposed PFR residues.
 2. **Code quality:** `pytest`, `ruff check`, `ruff format --check`, and `ty check --extra-search-path .. --error-on-warning` clean.
 3. **Timing & memory parity check:** Confirm `L1` / `L3` stay within `<5%` step-time overhead of `L0` under `torch.compile` on `H100!`.
+
+---
+
+## 5. Multi-Allele Predictions & Multi-Allele MS Learning Audit & Fixes (`L4` & `L5`)
+
+In Hitlist `v16` (`SCHEMA_VERSION = 8`), multi-allele MS is the majority of immunopeptidomics data:
+- **Train:** `4,662,062` multi-allele Class I (`73.7%` of typed Class I MS; `2,156` samples, median `|A|=4`, p90 `6`, max `22`) and `1,042,945` multi-allele Class II (`29.6%`; `729` samples, median `|A|=5`, p90 `10`, max `25`); `0` duplicate `mhc_ids` inside any sample bag.
+- **Validation:** `1,147,532` multi-allele Class I (`91.6%` of typed val MS; `158` samples, median `|A|=6`) and `5,276` multi-allele Class II (`7` samples).
+
+Forensic code inspection exposed **four concrete multi-allele defects** fixed in Wave L:
+
+1. **Physical Additive Abundance (`bag_agg_mode = "logsumexp"`) replacing `logmeanexp` (`lse - log|A|`):**
+   - Legacy `logmeanexp` subtracted `log(|A|)` (`-1.79` nats for 6 alleles, `-2.30` for 10 alleles, `-3.09` for 22 alleles), which (a) violated monotonicity in the allele set, (b) inflated per-allele logits by `+log|A|` on multi-allele-heavy alleles in BCE, (c) diluted focal-BCE negative gradients on multi-allele false-positive decoys by up to `50x`, and (d) averaged instead of summing surface copies for `elution_intensity` and `surface_quantity`.
+   - Switching to physical additive surface copies (`Pres_bag = logsumexp_a(s_a)`, `Obs_bag = Pres_bag + m_MS`, responsibility `w_a = softmax_a(s_a) = N_a / sum_b N_b`) is exact identity for `|A|=1`, strictly monotone in `|A|`, preserves exact post-IP additive MS factorization and quantitative log-abundance, eliminates the `-log|A|` bias, and preserves exact EM deconvolution gradients `d Pres_bag / d s_a = w_a`.
+2. **Balanced Round-Robin Multi-Allele Hard-Decoy Sampling (`training/shared_bank_negatives.py`):**
+   - Previously, Pass 1 iterated linearly `for ak in bag_al_keys:` and filled all `k_hard = 8` hard decoy slots from `bag_al_keys[0]` alone, giving alleles `2..K` (`HLA-B`, `HLA-C`, `HLA-DP/DQ`) zero hard negatives in multi-allele bags. Fixed to shuffle `bag_al_keys` and draw round-robin across every allele in the bag.
+3. **First-Class Multi-Allele Inference & Deconvolution API (`forward_batch` & `predict_panel`):**
+   - `forward_batch` now returns per-candidate `c_pres_weights` (`w_p`), `c_pres_phys`, and `c_obs_mu`.
+   - `predict_panel` now returns `panel["alleles"]` (every allele's `canonical_log10_kd`, `surface_presentation_logit`, `surface_presentation_physics`, `ms_observation_logit`, `presentation_responsibility`, and full `binding_register` distribution) and `panel["deconvolution"]` (best binding/presentation allele indices, `top_presentation_responsibility`, responsibility entropy, and exact equilibrium `bag_log10_kd = -(1/ln 10) logsumexp(-ln 10 * kd_a)`).
+4. **Large-N Multi-Allele Unseen-Study Online Validation Suite (`build_v16_multiallele_elution_suite` / `evaluate_multiallele_elution_suite`):**
+   - Evaluates up to `12` unseen-study `v16` Class I multi-allele bags (`~1,200` pos / `120k` `1:99` decoys) and `7` Class II multi-allele bags online on `1:99` PPV, top-`0.1%` PPV, AUROC, AUPRC, mono-vs-multi `Pres` logit calibration gap, top-1 allele responsibility, responsibility entropy, and HLA-A/B/C locus deconvolution shares.
+
+### Updated 6-Arm Wave L Launch Matrix (`L0`–`L5`, `1,000` Steps × `bs=4096`, Modal `H100!`)
+- **`L0`**: Clean `G1` anchor (`occupancy_weighted_pocket_energy`, `split_linear`, `logmeanexp`, `MSAssayLayer`, `--disable-cudnn-sdpa`, `--aux-every-k-steps 2`).
+- **`L1`**: `L0` + Unified Exact Equilibrium Partition-Function `G1` (`exact_equilibrium_partition`, `rank=32` cooperative bilinear, zero class split).
+- **`L2`**: `L0` + Diagnostic Readout-Only Control (`--readout-mode binding_mlp`).
+- **`L3`**: `L0` + Unified Exact Equilibrium Partition-Function `G3` (`pairformer_monotone_dp`, `-log_Z / ln(10)`, fixed `(P1, P9)` span decoder).
+- **`L4`**: `L0` + Physical Additive Multi-Allele (`--bag-agg-mode logsumexp` + round-robin multi-allele hard decoys) — strict single-factor test vs. `L0`.
+- **`L5`**: Hero Synthesis Preview (`L_15M` `34.7M` + Conformer `k=3` + `L1` exact-eq `G1` + `L4` `logsumexp` MA + fast CPU-precollated ERAP `#280` + Source RNA).

@@ -137,6 +137,58 @@ VALID_REGISTER_FREE_ENERGY_MODES: tuple[str, ...] = (
     "frozen_steric_free_energy",
     "exact_equilibrium_partition",
 )
+VALID_BAG_AGG_MODES: tuple[str, ...] = (
+    "logmeanexp",
+    "logsumexp",
+    "noisy_or",
+)
+
+
+def _aggregate_allele_bag_logits(
+    scores: torch.Tensor,
+    seg_ids: torch.Tensor,
+    n_segs: int,
+    bag_cnt: torch.Tensor,
+    mode: str,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Aggregate per-allele presentation logits over each row's candidate MHC bag.
+
+    Returns ``(bag_logit [n_segs], resp_weights [n_cands])``:
+      - ``"logmeanexp"`` (legacy): ``logsumexp(s) - log(|A|)``, ``w = softmax(s)``.
+      - ``"logsumexp"`` (physical additive surface copies ``N_tot = sum_a N_a``):
+        ``logsumexp(s)``, ``w = softmax(s) = N_a / N_tot``. Monotone in ``|A|``,
+        zero ``-log(|A|)`` bias between monoallelic and 6–10-allele bags, exact
+        post-IP additive MS factorization.
+      - ``"noisy_or"`` (probabilistic union ``1 - prod_a (1 - sigmoid(s_a))``):
+        exact float32 ``logit(1 - exp(-sum_a softplus(s_a)))``, responsibility
+        ``w_a = softplus(s_a) / sum_b softplus(s_b)``.
+    """
+    if mode == "logsumexp":
+        lse, w = _segment_logsumexp_and_softmax(scores, seg_ids, n_segs)
+        return lse, w
+    if mode == "noisy_or":
+        sp = F.softplus(scores.float())
+        lam = torch.zeros((n_segs,), device=scores.device, dtype=torch.float32).index_add_(
+            0, seg_ids, sp
+        )
+        lam_safe = lam.clamp_min(1e-7)
+        # Exact stable log(exp(lam) - 1) across all lam > 0:
+        #   lam <= ln(2): log(expm1(lam))
+        #   lam >  ln(2): lam + log1p(-exp(-lam))
+        big = lam_safe > 0.6931471805599453
+        logit_small = torch.log(torch.expm1(lam_safe.clamp_max(1.0)).clamp_min(1e-12))
+        logit_big = lam_safe + torch.log1p(-torch.exp(-lam_safe).clamp_max(1.0 - 1e-7))
+        bag_logit = torch.where(big, logit_big, logit_small)
+        denom = lam.index_select(0, seg_ids).clamp_min(1e-12)
+        w = sp / denom
+        # Fall back to softmax responsibility when all alleles are deeply negative (sp -> 0)
+        _, w_sm = _segment_logsumexp_and_softmax(scores, seg_ids, n_segs)
+        w = torch.where(denom > 1e-6, w, w_sm)
+        return bag_logit, w
+    # Legacy default: "logmeanexp"
+    lse, w = _segment_logsumexp_and_softmax(scores, seg_ids, n_segs)
+    log_bag = torch.log(bag_cnt.float().clamp_min(1.0))
+    return lse - log_bag, w
 
 
 @lru_cache(maxsize=16384)
@@ -3682,6 +3734,7 @@ class PrestoV8Config:
     wide_flank_conv: bool = False
     separate_lab_digestion: bool = False
     use_ms_biophys_protocol: bool = False
+    bag_agg_mode: str = "logmeanexp"
     conformer_kernel_size: int = 0
     enable_teacher_heads: bool = False
     teacher_names: tuple[str, ...] = (
@@ -3713,6 +3766,10 @@ class PrestoV8Config:
         if self.readout_mode not in VALID_READOUT_MODES:
             raise ValueError(
                 f"Unknown readout_mode={self.readout_mode!r}; expected one of {VALID_READOUT_MODES}"
+            )
+        if self.bag_agg_mode not in VALID_BAG_AGG_MODES:
+            raise ValueError(
+                f"Unknown bag_agg_mode={self.bag_agg_mode!r}; expected one of {VALID_BAG_AGG_MODES}"
             )
         if self.groove_grid_mode not in VALID_GROOVE_GRID_MODES:
             raise ValueError(
@@ -8412,6 +8469,9 @@ class PrestoV8(nn.Module):
         rim_pad_u: torch.Tensor | None = None
         surface_presentation_state: torch.Tensor | None = None
         c_pres_mu: torch.Tensor | None = None
+        c_pres_phys: torch.Tensor | None = None
+        c_pres_weights: torch.Tensor | None = None
+        c_obs_mu: torch.Tensor | None = None
         erap_kd_center_out: torch.Tensor | None = None
         dock_unique: dict[str, torch.Tensor] = {}
 
@@ -8642,41 +8702,45 @@ class PrestoV8(nn.Module):
 
             # Stage 4b: Exact additive MS log-odds factorization (100% elution grads -> pres!)
             c_ms_mu = ms_flyability_logit.index_select(0, cand_row_t)
-            c_ms_lv = ms_flyability_logvar.index_select(0, cand_row_t)
             c_obs_mu = c_pres_mu + c_ms_mu
-            c_obs_lv = 0.5 * (c_pres_lv + c_ms_lv)
 
-            # MIL logmeanexp bag aggregation across candidate MHC alleles
+            # Multi-allele bag aggregation across candidate MHC alleles
             bag_cnt = torch.zeros((n,), device=dev, dtype=dt).index_add_(
                 0, cand_row_t, torch.ones((n_cands,), device=dev, dtype=dt)
             )
-            log_bag = torch.log(bag_cnt.clamp_min(1.0))
-            lse_p, w_p = _segment_logsumexp_and_softmax(c_pres_mu, cand_row_t, n)
+            agg_mode = str(self.config.bag_agg_mode)
+            bag_p, w_p = _aggregate_allele_bag_logits(c_pres_mu, cand_row_t, n, bag_cnt, agg_mode)
+            c_pres_weights = w_p.to(dtype=dt)
             surface_presentation_logit = torch.where(
-                bag_cnt > 0.5, (lse_p - log_bag).to(dtype=dt), surface_presentation_logit
+                bag_cnt > 0.5, bag_p.to(dtype=dt), surface_presentation_logit
             )
             if surface_only:
                 return {
                     "n": n,
                     "row_log_n_surface": surface_presentation_logit,
                     "row_pres_mu": surface_presentation_logit,
+                    "c_pres_mu": c_pres_mu,
+                    "c_pres_weights": c_pres_weights,
+                    "row_cand_spans": row_cand_spans,
                 }
-            lse_pp, _ = _segment_logsumexp_and_softmax(c_pres_phys, cand_row_t, n)
+            bag_pp, _ = _aggregate_allele_bag_logits(c_pres_phys, cand_row_t, n, bag_cnt, agg_mode)
             surface_presentation_phys_logit = torch.where(
-                bag_cnt > 0.5, (lse_pp - log_bag).to(dtype=dt), surface_presentation_phys_logit
+                bag_cnt > 0.5, bag_pp.to(dtype=dt), surface_presentation_phys_logit
             )
             surface_presentation_logvar = torch.zeros((n,), device=dev, dtype=dt).index_add_(
                 0, cand_row_t, (w_p * c_pres_lv).to(dtype=dt)
             )
-            lse_o, w_o = _segment_logsumexp_and_softmax(c_obs_mu, cand_row_t, n)
+            # Post-IP MS detection happens ONCE on the pooled eluted peptides:
+            # ElutionLogit = PresBagLogit + MSDetectabilityLogit (exact for logsumexp,
+            # logmeanexp, and noisy_or alike, with zero redundant segment reduction!).
             elution_detection_logit = torch.where(
-                bag_cnt > 0.5, (lse_o - log_bag).to(dtype=dt), elution_detection_logit
+                bag_cnt > 0.5,
+                (surface_presentation_logit + ms_flyability_logit).to(dtype=dt),
+                elution_detection_logit,
             )
             elution_detection_logvar = torch.where(
                 bag_cnt > 0.5,
-                torch.zeros((n,), device=dev, dtype=dt).index_add_(
-                    0, cand_row_t, (w_o * c_obs_lv).to(dtype=dt)
-                ),
+                (0.5 * (surface_presentation_logvar + ms_flyability_logvar)).to(dtype=dt),
                 elution_detection_logvar,
             )
 
@@ -9494,6 +9558,9 @@ class PrestoV8(nn.Module):
             "rim_pad_u": rim_pad_u,
             "z_pres_c": surface_presentation_state,
             "c_pres_mu": c_pres_mu,
+            "c_pres_phys": c_pres_phys,
+            "c_pres_weights": c_pres_weights,
+            "c_obs_mu": c_obs_mu,
             "row_cr_vecs": row_cr_vecs,
             # Plain-English stage/latent aliases (zero copy; same tensors as legacy keys)
             "binding": binding_outputs,
@@ -10079,7 +10146,7 @@ class PrestoV8(nn.Module):
                 )
             ms_det_dms = ms_det_dms + 2.0 * torch.tanh(dms_bio / 2.0)
 
-        # 7. Exact MIL logmeanexp into [N_pos, K_neg] + additive MS detection logit
+        # 7. Exact multi-allele bag aggregation into [N_pos, K_neg] + additive MS detection logit
         n_pos = int(sb_d.pos_row_indices.numel())
         k_neg = int(sb_d.k_neg)
         n_slots = n_pos * k_neg
@@ -10088,10 +10155,10 @@ class PrestoV8(nn.Module):
         bag_cnt = torch.zeros((n_slots,), device=dev, dtype=dt).index_add_(
             0, flat_slot, torch.ones_like(cand_pres)
         )
-        lse_p, _ = _segment_logsumexp_and_softmax(cand_pres, flat_slot, n_slots)
-        neg_pres_logits = (
-            (lse_p - torch.log(bag_cnt.clamp_min(1.0))).to(dtype=dt).view(n_pos, k_neg)
+        bag_p_neg, _ = _aggregate_allele_bag_logits(
+            cand_pres, flat_slot, n_slots, bag_cnt, str(self.config.bag_agg_mode)
         )
+        neg_pres_logits = bag_p_neg.to(dtype=dt).view(n_pos, k_neg)
         neg_ms_logits = ms_det_dms.index_select(0, sb_d.pos_neg_dms_idx.reshape(-1)).view(
             n_pos, k_neg
         )
@@ -11498,6 +11565,81 @@ class PrestoV8(nn.Module):
                     "n_pfr_mass": gm["n_pfr_mass"][pi_q0],
                     "c_pfr_mass": gm["c_pfr_mass"][pi_q0],
                     "bulge_excess": gm["bulge_excess"][pi_q0],
+                }
+
+            # First-class per-allele breakdown & allele deconvolution posterior across row.mhc
+            s0_r, s1_r = b["row_cand_spans"][i]
+            c_pres_t = b.get("c_pres_mu")
+            c_phys_t = b.get("c_pres_phys")
+            c_obs_t = b.get("c_obs_mu")
+            c_w_t = b.get("c_pres_weights")
+            per_al_entries: list[dict[str, Any]] = []
+            al_kds: list[torch.Tensor] = []
+            al_ws: list[torch.Tensor] = []
+            for loc_k, c_idx in enumerate(range(s0_r, s1_r)):
+                pi_k = b["cand_pair_ids"][c_idx]
+                m_obj_k = row.mhc[loc_k] if loc_k < len(row.mhc) else None
+                m_prov_k = getattr(m_obj_k, "provenance", None) or {}
+                al_name_k = str(
+                    m_prov_k.get("allele")
+                    or m_prov_k.get("mhc_name")
+                    or getattr(m_obj_k, "name", None)
+                    or f"allele_{loc_k}"
+                )
+                kd_k = q0["log10_kd"][pi_k]
+                al_kds.append(kd_k)
+                w_k = (
+                    c_w_t[c_idx]
+                    if isinstance(c_w_t, torch.Tensor)
+                    else torch.tensor(1.0 / max(1, s1_r - s0_r), device=dev, dtype=dt)
+                )
+                al_ws.append(w_k)
+                per_al_entries.append(
+                    {
+                        "allele_index": loc_k,
+                        "allele": al_name_k,
+                        "canonical_log10_kd": (kd_k, q0["log10_kd_logvar"][pi_k]),
+                        "surface_presentation_logit": (
+                            c_pres_t[c_idx] if isinstance(c_pres_t, torch.Tensor) else p_mu_i
+                        ),
+                        "surface_presentation_physics": (
+                            c_phys_t[c_idx]
+                            if isinstance(c_phys_t, torch.Tensor)
+                            else b["row_log_n_surface_physics"][i]
+                        ),
+                        "ms_observation_logit": (
+                            c_obs_t[c_idx]
+                            if isinstance(c_obs_t, torch.Tensor)
+                            else b["row_obs_mu"][i]
+                        ),
+                        "presentation_responsibility": w_k,
+                        "binding_register": decode_binding_register(
+                            row.peptide, q0, pi_k, cached_cpu=reg_cpu
+                        ),
+                    }
+                )
+            n_al_row = len(per_al_entries)
+            if n_al_row > 0:
+                ws_vec = torch.stack(al_ws, dim=0).float().clamp_min(1e-8)
+                ent_val = -(ws_vec * torch.log(ws_vec)).sum()
+                norm_ent = (
+                    ent_val / math.log(float(n_al_row))
+                    if n_al_row > 1
+                    else torch.zeros_like(ent_val)
+                )
+                kd_vec = torch.stack(al_kds, dim=0).float()
+                ln10 = math.log(10.0)
+                bag_kd = (-torch.logsumexp(-ln10 * kd_vec, dim=0) / ln10).to(dtype=dt)
+                panel["alleles"] = per_al_entries
+                panel["deconvolution"] = {
+                    "n_alleles": n_al_row,
+                    "bag_agg_mode": str(self.config.bag_agg_mode),
+                    "best_binding_allele_index": int(bc_q0 - s0_r),
+                    "best_presentation_allele_index": int(bc_sf - s0_r),
+                    "top_presentation_responsibility": ws_vec.max().to(dtype=dt),
+                    "responsibility_entropy": ent_val.to(dtype=dt),
+                    "responsibility_norm_entropy": norm_ent.to(dtype=dt),
+                    "bag_log10_kd": bag_kd,
                 }
             panels.append(panel)
         return panels, b

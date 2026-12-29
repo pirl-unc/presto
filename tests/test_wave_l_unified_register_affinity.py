@@ -440,3 +440,280 @@ def test_largen_v16_tcell_and_elution_evaluators() -> None:
     assert el_res["n_pos"] == 16
     assert el_res["ppv_1to99_pres"] is not None
     assert el_res["auroc_pres"] is not None
+
+
+def test_multiallele_bag_agg_logsumexp_monotonicity_and_deconvolution_panel() -> None:
+    """Verify physical additive logsumexp bag aggregation, Noisy-OR stability, and predict_panel."""
+    import random as _r
+
+    from presto.models.presto_v8 import _aggregate_allele_bag_logits
+    from presto.training.isolated_assay_eval import (
+        build_v16_multiallele_elution_suite,
+        evaluate_multiallele_elution_suite,
+    )
+
+    # 1. Exact unit-level math on _aggregate_allele_bag_logits
+    scores = torch.tensor([4.0, -6.0, -6.0, -6.0, -6.0, -6.0], requires_grad=True)
+    seg = torch.zeros(6, dtype=torch.long)
+    cnt = torch.tensor([6.0])
+
+    bag_lme, _ = _aggregate_allele_bag_logits(scores, seg, 1, cnt, "logmeanexp")
+    bag_lse, w_lse = _aggregate_allele_bag_logits(scores, seg, 1, cnt, "logsumexp")
+    bag_nor, w_nor = _aggregate_allele_bag_logits(scores, seg, 1, cnt, "noisy_or")
+
+    # logmeanexp suffers -log(6) = -1.7918 penalty; logsumexp & noisy_or preserve ~+4.00!
+    assert abs(float(bag_lme.item()) - (4.0 - math.log(6.0))) < 1e-3
+    assert abs(float(bag_lse.item()) - 4.0) < 1e-3
+    assert float(bag_nor.item()) > 4.0 and math.isfinite(float(bag_nor.item()))
+    assert float(w_lse[0].item()) > 0.999 and abs(float(w_lse.sum().item()) - 1.0) < 1e-5
+    assert float(w_nor[0].item()) > 0.99
+
+    # Exact gradient check: d(logsumexp)/d(s_a) == w_a
+    bag_lse.sum().backward()
+    assert scores.grad is not None
+    assert torch.allclose(scores.grad, w_lse.detach(), atol=1e-5)
+
+    # Noisy-OR numerical stability at extremes [-20, +20]
+    for extreme_v in (-20.0, -5.0, 0.0, 5.0, 20.0):
+        ex_s = torch.tensor([extreme_v, extreme_v - 2.0])
+        ex_b, ex_w = _aggregate_allele_bag_logits(
+            ex_s, torch.zeros(2, dtype=torch.long), 1, torch.tensor([2.0]), "noisy_or"
+        )
+        assert torch.isfinite(ex_b).all() and torch.isfinite(ex_w).all()
+        assert abs(float(ex_w.sum().item()) - 1.0) < 1e-5
+
+    # 2. End-to-end PrestoV8 monotonicity & predict_panel per-allele deconvolution
+    torch.manual_seed(7)
+    cfg = PrestoV8Config(
+        d_model=32,
+        n_layers=1,
+        n_heads=4,
+        d_ff=64,
+        q0_arch="sliding_softpocket_fixed",
+        register_free_energy_mode="exact_equilibrium_partition",
+        bag_agg_mode="logsumexp",
+        direct_pocket_bilinear=True,
+        direct_bilinear_rank=8,
+        use_dual_processing=True,
+        dedicated_ms_encoder=True,
+        groove_grid_mode="binding_groove",
+        use_streamlined_groove_surface=True,
+    )
+    model = PrestoV8(cfg)
+    model.eval()
+    m1 = _dummy_mhc()
+    m2 = MHCInput(
+        mhc_class="I",
+        groove1="GSHSMRYFYTAVSRPGRGEPRFIAVGYVDDTQFVRFDSDAASPRMAPRAPWIEQEGPEYWDRNTQIFKTNTQTYRESLRNLRGYYNQSEA",
+        groove2="GSHTLQSMYGCDVGPDGRLLRGHDQYAYDGKDYIALNEDLRSWTAADTAAQITQRKWEAAREAEQRRAYLEGECVEWLRRYLENGKDKLE",
+        grooves_on_same_chain=True,
+        provenance={"allele": "HLA-B*07:02"},
+    )
+    m3 = MHCInput(
+        mhc_class="I",
+        groove1="GSHSMRYFDTAVSRPGRGEPRFISVGYVDDTQFVRFDSDAASPRGEPRAPWVEQEGPEYWDRETQKYKRQAQADRVSLRNLRGYYNQSED",
+        groove2="GSHTLQWMYGCDLGPDGRLLRGYDQSAYDGKDYIALNEDLRSWTAADTAAQITQRKWEAAREAEQWRAYLEGTCVEWLRRYLENGKETLQ",
+        grooves_on_same_chain=True,
+        provenance={"allele": "HLA-C*07:02"},
+    )
+    r_single = Observation(
+        observation_id="s1",
+        source="test",
+        endpoint="elution_observation",
+        peptide="NLVPMVATV",
+        mhc=(m1,),
+        value=1.0,
+        context=Context(),
+    )
+    r_multi = Observation(
+        observation_id="m3",
+        source="test",
+        endpoint="elution_observation",
+        peptide="NLVPMVATV",
+        mhc=(m1, m2, m3),
+        value=1.0,
+        context=Context(),
+    )
+    with torch.no_grad():
+        out = model.forward_batch([r_single, r_multi], compute_receptors=False)
+        # Strict monotonicity: adding m2 & m3 can NEVER reduce presentation under logsumexp!
+        assert float(out["row_pres_mu"][1].item()) >= float(out["row_pres_mu"][0].item()) - 1e-5
+        # Exact post-IP additive MS factorization
+        assert torch.allclose(out["row_obs_mu"], out["row_pres_mu"] + out["ms_det_mu"], atol=1e-5)
+        panels = model.predict_panel([r_multi])
+    p0 = panels[0]
+    assert "alleles" in p0 and len(p0["alleles"]) == 3
+    assert "deconvolution" in p0 and p0["deconvolution"]["n_alleles"] == 3
+    assert p0["deconvolution"]["bag_agg_mode"] == "logsumexp"
+    w_sum = sum(float(a["presentation_responsibility"].item()) for a in p0["alleles"])
+    assert abs(w_sum - 1.0) < 1e-5
+    kds = torch.stack([a["canonical_log10_kd"][0].float() for a in p0["alleles"]])
+    ln10 = math.log(10.0)
+    expected_bag_kd = float((-torch.logsumexp(-ln10 * kds, dim=0) / ln10).item())
+    assert abs(float(p0["deconvolution"]["bag_log10_kd"].item()) - expected_bag_kd) < 1e-4
+
+    # 3. Multi-allele v16 elution suite builder & evaluator
+    ma_pos = [
+        Observation(
+            observation_id=f"ma_{i}",
+            source="test",
+            endpoint="elution_observation",
+            peptide=f"GL{chr(65 + (i % 20))}PMVATV",
+            mhc=(m1, m2, m3),
+            value=1.0,
+            context=Context(),
+        )
+        for i in range(18)
+    ]
+
+    class _FakeOTFMA:
+        default_proteome = "human"
+
+        def _sample_uniform_proteome(
+            self, _pk: str, lengths: tuple[int, ...], rng: _r.Random
+        ) -> tuple:
+            aas = "ACDEFGHIKLMNPQRSTVWY"
+            pep = "".join(rng.choice(aas) for _ in range(lengths[0]))
+            return ("P0", pep, "", "", False, False)
+
+    ma_suite = build_v16_multiallele_elution_suite(
+        ma_pos, _FakeOTFMA(), max_bags=4, max_pos_per_bag=15, min_pos_per_bag=10, k_neg=15
+    )
+    assert len(ma_suite) == 1
+    ma_res = evaluate_multiallele_elution_suite(model, ma_suite, batch_size=32)
+    assert ma_res["n_bags"] == 1
+    assert ma_res["ppv_1to99_pres"] is not None
+    assert ma_res["mean_top1_allele_resp"] is not None
+    assert "HLA-B" in ma_res["locus_resp_share"] and "HLA-C" in ma_res["locus_resp_share"]
+
+
+def test_shared_bank_round_robin_multiallele_hard_decoys_and_logsumexp_parity() -> None:
+    """Verify round-robin hard-decoy allocation across ALL bag alleles + exact logsumexp parity."""
+    import random as _r
+
+    from presto.training.on_the_fly_decoys import OnTheFlyElutionDecoySampler
+    from presto.training.shared_bank_negatives import BankDecoyEntry, SharedBankNegativeEngine
+
+    torch.manual_seed(9)
+    cfg = PrestoV8Config(
+        d_model=32,
+        n_layers=1,
+        n_heads=4,
+        d_ff=64,
+        q0_arch="sliding_softpocket_fixed",
+        bag_agg_mode="logsumexp",
+        dedicated_ms_encoder=True,
+        groove_grid_mode="binding_groove",
+        use_streamlined_groove_surface=True,
+    )
+    model = PrestoV8(cfg)
+    model.eval()
+
+    # Build tiny in-memory OTF sampler
+    otf = OnTheFlyElutionDecoySampler(
+        proteins_by_id={
+            f"P{k}": (
+                "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY"
+                f"M{chr(65 + (k % 20))}KLVQSTPRVWYACDEFGHIKLMNPQ"
+            )
+            for k in range(40)
+        },
+        k_uniform=4,
+        k_same_protein=0,
+        k_hard=0,
+        class1_lengths=(9,),
+        mirror_parent_flank_missingness=True,
+        apply_to_all_elution_positives=True,
+    )
+    eng = SharedBankNegativeEngine(
+        otf, k_neg=12, k_hard=8, bank_size_per_class=24, n_disjoint_sets=4
+    )
+
+    # 4 distinct Class I alleles in one bag
+    alleles = [
+        MHCInput(
+            mhc_class="I",
+            groove1=f"{chr(65 + k)}{_G1_DEFAULT[1:]}",
+            groove2=_G2_DEFAULT,
+            grooves_on_same_chain=True,
+        )
+        for k in range(4)
+    ]
+    # Populate 6 distinct hard decoys per allele (prefixed by allele index!)
+    updates = {}
+    for k, m in enumerate(alleles):
+        ak = (m.groove1, m.groove2, m.grooves_on_same_chain)
+        updates[ak] = [
+            BankDecoyEntry(
+                peptide=f"{'ACDF'[k]}{'GHKMNP'[j]}LVPMVAT",
+                il_key=f"{'ACDF'[k]}{'GHKMNP'[j]}LVPMVAT".replace("I", "L"),
+                source_n="AAA",
+                source_c="DDD",
+                n_terminus=False,
+                c_terminus=False,
+                protein_id=f"H{k}_{j}",
+                species="human",
+            )
+            for j in range(6)
+        ]
+    eng.hard_cache.push_allele_hits(updates)
+
+    pos_row = Observation(
+        observation_id="ma_pos",
+        source="test",
+        endpoint="elution_observation",
+        peptide="NLVPMVATV",
+        mhc=tuple(alleles),
+        value=1.0,
+        context=Context(source_n="AAA", source_c="DDD"),
+    )
+    sb = eng.build_collated_bank([pos_row], model, _r.Random(42), step=1, training=False)
+    assert sb is not None
+    # Check that all 4 alleles contributed hard decoys (2 each -> 8 total, NOT 8 from allele 0!)
+    hard_mask = sb.pos_neg_is_hard[0].tolist()
+    assert sum(1 for x in hard_mask if x) == 8
+    # Identify which allele-prefixed hard decoys made it into unique_decoys
+    hard_prefixes = {e.peptide[0] for e in sb.unique_decoys if e.peptide.endswith("LVPMVAT")}
+    assert hard_prefixes == {"A", "C", "D", "F"}, (
+        f"Expected balanced round-robin hard decoys across all 4 alleles, got {hard_prefixes}"
+    )
+
+    # Check exact forward_shared_bank_decoys vs. forward_batch parity under logsumexp!
+    with torch.no_grad():
+        main_out = model.forward_batch(
+            [pos_row], compute_receptors=False, return_shared_bank_cache=True
+        )
+        sb_out = model.forward_shared_bank_decoys(sb, main_out=main_out)
+        # Reconstruct the first 3 negative rows explicitly and compare!
+        for j in range(3):
+            dms_i = int(sb.pos_neg_dms_idx[0, j].item())
+            dec_e = sb.unique_decoys[int(sb.dms_decoy_idx[dms_i].item())]
+            neg_obs = Observation(
+                observation_id=f"ref_neg_{j}",
+                source="test",
+                endpoint="elution_observation",
+                peptide=dec_e.peptide,
+                mhc=tuple(alleles),
+                value=0.0,
+                context=Context(
+                    source_n=dec_e.source_n,
+                    source_c=dec_e.source_c,
+                    n_terminus=dec_e.n_terminus,
+                    c_terminus=dec_e.c_terminus,
+                ),
+            )
+            ref_out = model.forward_batch([neg_obs], compute_receptors=False)
+            assert (
+                abs(
+                    float(sb_out["neg_pres_logits"][0, j].item())
+                    - float(ref_out["row_pres_mu"][0].item())
+                )
+                < 1e-4
+            )
+            assert (
+                abs(
+                    float(sb_out["neg_obs_logits"][0, j].item())
+                    - float(ref_out["row_obs_mu"][0].item())
+                )
+                < 1e-4
+            )

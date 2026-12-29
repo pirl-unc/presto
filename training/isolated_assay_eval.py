@@ -1039,6 +1039,7 @@ def evaluate_largen_elution_suite(
                     "auroc_pres": au,
                     "auprc_pres": ap,
                     "ppv_1to99_physics": round(ppv99_ph, 4) if ppv99_ph is not None else None,
+                    "mean_pos_pres_logit": round(float(np.mean(s_pres[:n_pos])), 4),
                 }
                 tot_pos += n_pos
                 tot_dec += n_dec
@@ -1046,6 +1047,11 @@ def evaluate_largen_elution_suite(
         model.train(was_training)
     if not ppv99_pres_l:
         return {}
+    pos_mu_l = [
+        float(v["mean_pos_pres_logit"])
+        for v in per_allele.values()
+        if v.get("mean_pos_pres_logit") is not None
+    ]
     return {
         "n_alleles": len(ppv99_pres_l),
         "n_pos": tot_pos,
@@ -1055,5 +1061,312 @@ def evaluate_largen_elution_suite(
         "auroc_pres": round(float(np.mean(auroc_pres_l)), 4) if auroc_pres_l else None,
         "auprc_pres": round(float(np.mean(auprc_pres_l)), 4) if auprc_pres_l else None,
         "ppv_1to99_physics": (round(float(np.mean(ppv99_phys_l)), 4) if ppv99_phys_l else None),
+        "mean_pos_pres_logit": round(float(np.mean(pos_mu_l)), 4) if pos_mu_l else None,
         "per_allele": per_allele,
+    }
+
+
+def _locus_group_of_allele(name: str) -> str:
+    s = str(name or "").upper()
+    if s.startswith("HLA-A"):
+        return "HLA-A"
+    if s.startswith("HLA-B"):
+        return "HLA-B"
+    if s.startswith("HLA-C"):
+        return "HLA-C"
+    if s.startswith("HLA-DR"):
+        return "HLA-DR"
+    if s.startswith("HLA-DQ"):
+        return "HLA-DQ"
+    if s.startswith("HLA-DP"):
+        return "HLA-DP"
+    return "other"
+
+
+def build_v16_multiallele_elution_suite(
+    elut_pool: Any,
+    otf_sampler: Any,
+    *,
+    max_bags: int = 12,
+    max_pos_per_bag: int = 100,
+    min_pos_per_bag: int = 30,
+    min_alleles: int = 2,
+    max_alleles: int = 12,
+    k_neg: int = 99,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Build a deterministic Large-N multi-allele unseen-study validation elution suite.
+
+    Groups strictly held-out ``v16`` validation rows with ``min_alleles <= |A| <= max_alleles``
+    by their exact allele set (e.g. 4–6 allele diploid human cell lines / patient tissues),
+    pairing each bag's unique positives with ``k_neg`` length-matched I/L-disjoint proteome
+    decoys under neutral zero-flank context so bag PPV and allele deconvolution can be
+    measured cleanly online with zero ``TEST`` access.
+    """
+    import random
+
+    if elut_pool is None or len(elut_pool) == 0 or otf_sampler is None:
+        return []
+
+    def _il(s: str) -> str:
+        return s.upper().replace("I", "L")
+
+    by_bag_peps: dict[tuple[Any, ...], dict[str, int]] = {}
+    if hasattr(elut_pool, "has_column") and elut_pool.has_column("mhc_ids"):
+        mhc_col = elut_pool.column_pylist("mhc_ids")
+        pep_col = elut_pool.column_pylist("peptide")
+        for idx, (mids, pep_raw) in enumerate(zip(mhc_col, pep_col, strict=True)):
+            if not mids or not (int(min_alleles) <= len(mids) <= int(max_alleles)) or not pep_raw:
+                continue
+            pep = str(pep_raw).strip().upper()
+            if len(pep) < 8 or len(pep) > 35:
+                continue
+            bag_k = tuple(sorted(int(x) for x in mids))
+            slot = by_bag_peps.setdefault(bag_k, {})
+            il_k = _il(pep)
+            if il_k not in slot:
+                slot[il_k] = idx
+    else:
+        step = max(1, len(elut_pool) // 60_000)
+        for idx in range(0, len(elut_pool), step):
+            r = elut_pool[idx]
+            ms = getattr(r, "mhc", ())
+            if not (int(min_alleles) <= len(ms) <= int(max_alleles)):
+                continue
+            if not all(m.groove1 for m in ms):
+                continue
+            pep = str(r.peptide).strip().upper()
+            if len(pep) < 8 or len(pep) > 35:
+                continue
+            bag_k = tuple(sorted((m.groove1, m.groove2) for m in ms))
+            slot = by_bag_peps.setdefault(bag_k, {})
+            il_k = _il(pep)
+            if il_k not in slot:
+                slot[il_k] = idx
+
+    ranked = sorted(
+        [
+            (bk, pep_map)
+            for bk, pep_map in by_bag_peps.items()
+            if len(pep_map) >= int(min_pos_per_bag)
+        ],
+        key=lambda x: (-len(x[1]), str(x[0])),
+    )[: int(max_bags)]
+    if not ranked:
+        return []
+
+    rng = random.Random(int(seed))
+    suite: list[dict[str, Any]] = []
+    seen_bags: set[tuple[tuple[str, str], ...]] = set()
+    for _bk, pep_map in ranked:
+        all_il = set(pep_map.keys())
+        sorted_items = sorted(pep_map.items(), key=lambda x: x[0])
+        if len(sorted_items) > int(max_pos_per_bag):
+            chosen_items = rng.sample(sorted_items, int(max_pos_per_bag))
+        else:
+            chosen_items = sorted_items
+        chosen_indices = [idx for _, idx in chosen_items]
+        pos_obs_raw = [elut_pool[idx] for idx in chosen_indices]
+        if not pos_obs_raw or len(pos_obs_raw[0].mhc) < int(min_alleles):
+            continue
+        mhc_tuple = tuple(pos_obs_raw[0].mhc)
+        g_bag = tuple(sorted((m.groove1, m.groove2) for m in mhc_tuple))
+        if not all(g[0] for g in g_bag) or g_bag in seen_bags:
+            continue
+        seen_bags.add(g_bag)
+        pos_peps = [str(r.peptide).strip().upper() for r in pos_obs_raw]
+        prot_key = (
+            otf_sampler._resolve_proteome_key(pos_obs_raw[0])
+            if hasattr(otf_sampler, "_resolve_proteome_key")
+            else otf_sampler.default_proteome
+        )
+        dec_peps: list[str] = []
+        used_dec_il: set[str] = set(all_il)
+        for p_str in pos_peps:
+            p_len = len(p_str)
+            got_n = 0
+            tries = 0
+            while got_n < int(k_neg) and tries < int(k_neg) * 4:
+                tries += 1
+                got = otf_sampler._sample_uniform_proteome(prot_key, (p_len,), rng)
+                if got is None:
+                    break
+                d_pep = str(got[1]).strip().upper()
+                d_il = _il(d_pep)
+                if d_il in used_dec_il:
+                    continue
+                used_dec_il.add(d_il)
+                dec_peps.append(d_pep)
+                got_n += 1
+        if len(dec_peps) < len(pos_peps) * 10:
+            continue
+        al_labels: list[str] = []
+        for idx_m, m_o in enumerate(mhc_tuple):
+            prov = getattr(m_o, "provenance", None) or {}
+            al_labels.append(
+                str(
+                    prov.get("allele")
+                    or prov.get("mhc_name")
+                    or getattr(m_o, "name", None)
+                    or f"al_{idx_m}"
+                )
+            )
+        suite.append(
+            {
+                "bag_id": f"bag_{len(suite)}_{len(mhc_tuple)}al",
+                "alleles": tuple(al_labels),
+                "mhc": mhc_tuple,
+                "positives": tuple(pos_peps),
+                "decoys": tuple(dec_peps),
+            }
+        )
+    return suite
+
+
+def evaluate_multiallele_elution_suite(
+    model: Any,
+    suite: Sequence[dict[str, Any]],
+    *,
+    batch_size: int = 512,
+) -> dict[str, Any]:
+    """Evaluate multi-allele unseen-study elution PPV, calibration, and allele deconvolution."""
+    import torch
+
+    from ..data.modular import Context, Observation
+
+    if not suite:
+        return {}
+    was_training = bool(getattr(model, "training", False))
+    model.eval()
+    per_bag: dict[str, dict[str, Any]] = {}
+    ppv99_l: list[float] = []
+    top01_l: list[float] = []
+    auroc_l: list[float] = []
+    auprc_l: list[float] = []
+    pos_mu_l: list[float] = []
+    top1_resp_l: list[float] = []
+    norm_ent_l: list[float] = []
+    locus_totals: dict[str, float] = {}
+    tot_pos = 0
+    tot_dec = 0
+    try:
+        with torch.inference_mode():
+            for entry in suite:
+                bag_id = str(entry["bag_id"])
+                al_labels = tuple(entry["alleles"])
+                mhc_bag = tuple(entry["mhc"])
+                n_al = len(mhc_bag)
+                pos_peps = entry["positives"]
+                dec_peps = entry["decoys"]
+                n_pos = len(pos_peps)
+                n_dec = len(dec_peps)
+                if n_pos == 0 or n_dec == 0 or n_al < 2:
+                    continue
+                all_peps = [*pos_peps, *dec_peps]
+                pres_parts: list[np.ndarray] = []
+                pos_w_rows: list[np.ndarray] = []
+                for s0 in range(0, len(all_peps), max(1, int(batch_size))):
+                    ch_peps = all_peps[s0 : s0 + max(1, int(batch_size))]
+                    obs_ch = [
+                        Observation(
+                            observation_id=f"v16ma:{bag_id}:{s0 + j}",
+                            source="v16_multiallele_val",
+                            endpoint="elution_observation",
+                            peptide=p_s,
+                            mhc=mhc_bag,
+                            context=Context(),
+                            split="validation",
+                            value=None,
+                        )
+                        for j, p_s in enumerate(ch_peps)
+                    ]
+                    fb = model.forward_batch(obs_ch, compute_receptors=False, surface_only=True)
+                    pres_parts.append(fb["row_pres_mu"].detach().float().cpu().numpy())
+                    # Extract per-allele deconvolution responsibilities for positive slice
+                    if s0 < n_pos:
+                        n_take = min(len(ch_peps), n_pos - s0)
+                        cw = fb.get("c_pres_weights")
+                        if isinstance(cw, torch.Tensor) and int(cw.numel()) >= n_take * n_al:
+                            w_np = (
+                                cw[: n_take * n_al]
+                                .detach()
+                                .float()
+                                .cpu()
+                                .numpy()
+                                .reshape(n_take, n_al)
+                            )
+                            pos_w_rows.append(w_np)
+                y = np.zeros(n_pos + n_dec, dtype=int)
+                y[:n_pos] = 1
+                s_pres = np.concatenate(pres_parts, axis=0)
+                ord_p = np.argsort(-s_pres, kind="mergesort")
+                ppv99 = float(y[ord_p[:n_pos]].mean())
+                k01 = max(1, int(round(0.001 * (n_pos + n_dec))))
+                ppv01 = float(y[ord_p[:k01]].mean())
+                au = _safe_auroc(y, s_pres)
+                ap = _safe_auprc(y, s_pres)
+                pos_mu = float(np.mean(s_pres[:n_pos]))
+                ppv99_l.append(ppv99)
+                top01_l.append(ppv01)
+                pos_mu_l.append(pos_mu)
+                if au is not None:
+                    auroc_l.append(float(au))
+                if ap is not None:
+                    auprc_l.append(float(ap))
+                bag_rec: dict[str, Any] = {
+                    "n_alleles": n_al,
+                    "alleles": list(al_labels),
+                    "n_pos": n_pos,
+                    "n_dec": n_dec,
+                    "ppv_1to99_pres": round(ppv99, 4),
+                    "ppv_top0_1pct_pres": round(ppv01, 4),
+                    "auroc_pres": au,
+                    "auprc_pres": ap,
+                    "mean_pos_pres_logit": round(pos_mu, 4),
+                }
+                if pos_w_rows:
+                    w_mat = np.concatenate(pos_w_rows, axis=0)
+                    w_clip = np.clip(w_mat, 1e-8, 1.0)
+                    top1_r = float(np.mean(np.max(w_mat, axis=1)))
+                    nent_r = float(np.mean(-np.sum(w_clip * np.log(w_clip), axis=1)) / np.log(n_al))
+                    top1_resp_l.append(top1_r)
+                    norm_ent_l.append(nent_r)
+                    bag_rec["mean_top1_allele_resp"] = round(top1_r, 4)
+                    bag_rec["mean_resp_norm_entropy"] = round(nent_r, 4)
+                    # Track soft locus shares when bag contains HLA-A/B/C or DR/DQ/DP
+                    loc_sum = np.sum(w_mat, axis=0)
+                    bag_loc: dict[str, float] = {}
+                    for a_i, al_name in enumerate(al_labels):
+                        lg = _locus_group_of_allele(al_name)
+                        bag_loc[lg] = bag_loc.get(lg, 0.0) + float(loc_sum[a_i])
+                        locus_totals[lg] = locus_totals.get(lg, 0.0) + float(loc_sum[a_i])
+                    bag_tot = max(1e-8, sum(bag_loc.values()))
+                    bag_rec["locus_resp_share"] = {
+                        k: round(v / bag_tot, 4) for k, v in sorted(bag_loc.items())
+                    }
+                per_bag[bag_id] = bag_rec
+                tot_pos += n_pos
+                tot_dec += n_dec
+    finally:
+        model.train(was_training)
+    if not ppv99_l:
+        return {}
+    loc_tot_sum = sum(locus_totals.values())
+    return {
+        "n_bags": len(ppv99_l),
+        "n_pos": tot_pos,
+        "n_dec": tot_dec,
+        "ppv_1to99_pres": round(float(np.mean(ppv99_l)), 4),
+        "ppv_top0_1pct_pres": round(float(np.mean(top01_l)), 4),
+        "auroc_pres": round(float(np.mean(auroc_l)), 4) if auroc_l else None,
+        "auprc_pres": round(float(np.mean(auprc_l)), 4) if auprc_l else None,
+        "mean_pos_pres_logit": round(float(np.mean(pos_mu_l)), 4),
+        "mean_top1_allele_resp": round(float(np.mean(top1_resp_l)), 4) if top1_resp_l else None,
+        "mean_resp_norm_entropy": round(float(np.mean(norm_ent_l)), 4) if norm_ent_l else None,
+        "locus_resp_share": (
+            {k: round(v / loc_tot_sum, 4) for k, v in sorted(locus_totals.items())}
+            if loc_tot_sum > 0.0
+            else {}
+        ),
+        "per_bag": per_bag,
     }

@@ -268,7 +268,16 @@ WAVE_L_ARMS: dict[str, tuple[str, list[str], list[str], str]] = {
         "L0 + Unified Exact Partition-Function G3 (Pairformer + Monotone DP, -log_Z/ln10)",
     ),
     "L4": (
-        "L4_hero_L15M_eq_conf_erap_rna_v16_1000_s42",
+        "L4_multiallele_lse_G1_v16_1000_s42",
+        [
+            "--bag-agg-mode",
+            "logsumexp",
+        ],
+        [],
+        "L0 + Physical Additive Multi-Allele (logsumexp + round-robin MA hard decoys)",
+    ),
+    "L5": (
+        "L5_hero_L15M_eq_lse_conf_erap_rna_v16_1000_s42",
         [
             "--register-free-energy-mode",
             "exact_equilibrium_partition",
@@ -276,6 +285,8 @@ WAVE_L_ARMS: dict[str, tuple[str, list[str], list[str], str]] = {
             "32",
             "--binder-reg-entropy-weight",
             "0.0",
+            "--bag-agg-mode",
+            "logsumexp",
             "--size-preset",
             "L_15M",
             "--lr",
@@ -288,7 +299,7 @@ WAVE_L_ARMS: dict[str, tuple[str, list[str], list[str], str]] = {
             "--use-source-expression",
         ],
         ["--binder-reg-entropy-open-only"],
-        "Hero Synthesis Preview: L1 exact-eq G1 + L_15M + Conf k=3 + fast ERAP #280 + RNA",
+        "Hero Synthesis: L1 exact-eq G1 + L4 logsumexp MA + L_15M + Conf k=3 + fast ERAP + RNA",
     ),
 }
 
@@ -351,11 +362,11 @@ def _git_info() -> tuple[str, bool]:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Wave L Unified Register-Affinity Launcher")
-    ap.add_argument("--arms", default="L0,L1,L2,L3,L4", help="Comma-separated arms to run")
+    ap.add_argument("--arms", default="L0,L1,L2,L3,L4,L5", help="Comma-separated arms to run")
     ap.add_argument("--gpu", default=os.environ.get("PRESTO_MODAL_GPU", "H100!"))
     ap.add_argument("--hitlist-export-dir", default=DEFAULT_V16_VOL_DIR)
     ap.add_argument("--exp-dir", type=Path, default=DEFAULT_EXP_DIR)
-    ap.add_argument("--max-workers", type=int, default=5)
+    ap.add_argument("--max-workers", type=int, default=6)
     ap.add_argument("--launch", action="store_true", help="Actually submit detached Modal jobs")
     args = ap.parse_args()
 
@@ -403,7 +414,14 @@ def main() -> None:
         cmds[arm] = (run_name, cmd, desc)
 
     launch_sh = repro_dir / "launch.sh"
-    sh_lines = ["#!/usr/bin/env bash", "set -euo pipefail", f"# Commit: {commit}", ""]
+    sh_lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        f"# Commit: {commit}",
+        'export MODAL_IMAGE_BUILDER_VERSION="${MODAL_IMAGE_BUILDER_VERSION:-2025.06}"',
+        f'export PRESTO_MODAL_GPU="${{PRESTO_MODAL_GPU:-{args.gpu}}}"',
+        "",
+    ]
     for arm in selected:
         run_name, cmd, desc = cmds[arm]
         sh_lines.append(f"# {arm}: {desc}")
@@ -439,6 +457,7 @@ def main() -> None:
 
     env = dict(os.environ)
     env["PRESTO_MODAL_GPU"] = args.gpu
+    env.setdefault("MODAL_IMAGE_BUILDER_VERSION", "2025.06")
 
     def _submit(arm_key: str) -> tuple[str, str, str, int]:
         run_name, cmd, _desc = cmds[arm_key]
@@ -454,7 +473,12 @@ def main() -> None:
             except Exception:  # noqa: BLE001
                 pass
         if res.returncode != 0:
-            print(f"[Wave L] ERROR submitting {arm_key}: {res.stderr[-800:]}", flush=True)
+            print(
+                f"[Wave L] ERROR submitting {arm_key} (rc={res.returncode}):\n"
+                f"--- STDOUT ---\n{res.stdout[-1500:]}\n"
+                f"--- STDERR ---\n{res.stderr[-1500:]}",
+                flush=True,
+            )
         return arm_key, run_name, app_id, res.returncode
 
     launched: dict[str, dict[str, str]] = {}
