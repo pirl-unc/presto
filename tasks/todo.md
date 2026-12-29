@@ -13187,3 +13187,11 @@ The initial serial test run during the concurrent Wave J edits had 1,279 passes 
 - Completed both 3,000-step jobs, extracted matched predictions and inspected the 14-page [final comparative report](../output/pdf/presto-register-comparison.pdf). The GCP control is a separate run.
 - Branch lint passed. After the projection correction, the full serial suite completed with 1,302 passes and 27 warnings. The focused tests exercise replay, the partial batch, mismatched parents, split containment, live detector updates and Adam isolation.
 - GCP received pinned 3ac6b115 before the concurrent auxiliary scheduling edits. Its [preflight](../experiments/2026-12-28_2035_codex_gcp-g1-ligand-epoch/results/preflight.json) matched the local output byte for byte. Confirmed 79.18 GiB available on one H100. Two pre-training failures used no optimizer steps and both instances were deleted. Online package installation is disabled on the successful bootstrap.
+
+### 21:52 EST · GCP attention recovery
+
+- [x] Attribute the stall to concrete native calls and save the first 24 completed steps to isolated storage.
+- [x] Confirm the previous VM is deleted. Verify BF16 attention values, gradients and backend before running the unchanged G1 bundle.
+- [ ] Measure warm throughput and coverage against the remaining budget. Reconcile costs and artifacts.
+- [x] Provide the same backend choice on future launches, with a cleanup regression test and default-off compatibility.
+- [ ] Validate available EMA snapshots on the same external-reference rows and report actual movement separately from coverage.

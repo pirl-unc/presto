@@ -1,7 +1,6 @@
 """Read only this run's GCS receipts. No VM or trainer calls."""
 
 import argparse
-from collections import Counter
 import csv
 from datetime import datetime, timezone
 import json
@@ -9,6 +8,8 @@ from pathlib import Path
 import re
 from statistics import median
 import subprocess
+
+from compare_attention import check
 
 HERE = Path(__file__).resolve().parent
 RESULTS = HERE.parent / "results"
@@ -27,8 +28,10 @@ def write(filename, data):
 
 def log_status():
     text = read("latest.log")
-    receipt = max(RESULTS.glob("instance*.json"), key=lambda p: p.stat().st_mtime)
-    (current,) = json.loads(receipt.read_text())
+    current = max(
+        (json.loads(p.read_text())[0] for p in RESULTS.glob("instance*.json") if p.stat().st_size),
+        key=lambda instance: datetime.fromisoformat(instance["lastStartTimestamp"]),
+    )
     if "Starting " in text and f"Starting {current['name']} at " not in text:
         raise ValueError("No current worker log")
     runtime = re.findall(r"^Runtime .*", text, re.M)
@@ -39,6 +42,11 @@ def log_status():
         runtime=runtime[-1] if runtime else None,
         test_accessed=False,
     )
+    if text.splitlines()[-1].startswith('{"step":'):
+        latest = json.loads(text.splitlines()[-1])
+        if latest["plan"] != json.loads((RESULTS / "preflight.json").read_text())["plan"]:
+            raise ValueError("Unexpected coverage plan")
+        status["latest_commit"] = latest
     status["training_rows"] = []
     for line in text.splitlines():
         m = re.search(r"\[v6\] step=\s*(\d+)/(\d+) ", line)
@@ -47,7 +55,7 @@ def log_status():
         step, total = map(int, m.groups())
         if total != ARGS["steps"]:
             raise ValueError("Unexpected training length")
-        row = dict(step=step)
+        row: dict[str, int | float] = dict(step=step)
         for k, v in re.findall(r"(\S+?)=([\d.-]+)", line[m.end() :]):
             if k in {"loss", "elut", "aff", "stab", "tc", "s/step", "wait", "rows", "vram"}:
                 row[k] = float(v)
@@ -65,25 +73,10 @@ def final():
     if preflight != local:
         raise ValueError("Packaged and worker checks disagree")
     records = [json.loads(s) for s in read("result/ligand_epoch.jsonl").splitlines()]
-    n_i, n_ii = CFG["eligible"]
-    counts = Counter()
-    for step, r in enumerate(records, 1):
-        stop = min(n_i + n_ii, step * ARGS["exact_ligand_batch_size"])
-        i = stop * n_i // (n_i + n_ii)
-        if r["step"] != step or r["unique"] != [i, stop - i] or r["plan"] != local["plan"]:
-            raise ValueError(f"Broken cursor at step {step}")
-        counts.update(r["counts"])
-    pos = counts["primary_positive"]
+    counts = check(records)
     if (
         len(records) != ARGS["steps"]
-        or pos + counts["primary_other"] != n_i + n_ii
-        or counts["hard_mined_proteome"] != 2 * pos
-        or sum(
-            counts[k]
-            for k in ("unified_length_proteome", "parent_length_proteome", "whole_protein_disjoint")
-        )
-        != 8 * pos
-        or counts["whole_protein_disjoint"] + counts["same_protein_fallback"] != 2 * pos
+        or records[-1]["unique"] != CFG["eligible"]
         or data["ligand_epoch"]["counts"] != counts
         or not data["ligand_epoch"]["complete"]
     ):

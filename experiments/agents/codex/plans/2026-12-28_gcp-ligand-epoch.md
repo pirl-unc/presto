@@ -47,3 +47,15 @@ The live startup table still prints the historical 574/431 allocation before the
 ## Compile check before reloading pools
 
 Attempt three verified the release counts, coverage permutation and 1,024 typed positives, but Triton failed to compile its CUDA helper because the DLVM omits Python.h. Confirm the failed instance and disk were removed. Extract Ubuntu Noble libpython3.12-dev 3.12.3-1 locally on the next VM, with SHA-256 verified against the official repository. Check a compiled BF16 CUDA forward/backward before loading pools. Keep the same training package and GPU. Charge the approximately 11-minute setup to the existing allowance and reserve at least 45 minutes of the initial 12-hour budget for prior attempts and overhead.
+
+## 21:52 EST · Replace the attention backend after measuring stalls
+
+Attempt four cannot fit in the allowance. All 192 native NVRTC samples (of 220 active samples) are cuDNN attention plan builds, 84 forward and 108 backward. Test the same dynamic shapes with cuDNN SDPA disabled and all other backends left available. Keep the application archive, dataset, precision, steps, class quotas, negatives and optimizer unchanged. Preserve attempt four's diagnostics and discard its incomplete traversal since no durable checkpoint exists. Confirm the old VM and disk are gone before reserving 10.5 hours maximum for attempt five. Use an explicit cache directory on the private VM. Check forward and backward against a math reference, verify actual flash dispatch for an eligible shape, and emit periodic progress from the durable row journal. Require a measured post-warmup rate that fits the remaining allowance. Record timing with the first compilation separated and compare equivalent step ranges.
+
+## Portable runner change
+
+Expose the preflighted backend adjustment as an opt-in --disable-cudnn-sdpa on both runner entry points. Leave all original backends untouched by default. Read and restore only the cuDNN attention switch, including on training errors, around the training/validation loop. Preserve old run identities, adding a distinct field only for opt-in runs. Exercise both initial states and cleanup after an exception. Use the unchanged frozen application bundle for GCP with the equivalent process-level switch applied at startup.
+
+## Checkpoint readout
+
+Use the archived validation-only IC50 records and the pinned reference predictions from the matched G1/G3 campaign. Verify the panel digest, row order, class, detector, target and external Spearman values before accepting any comparison. At each available post-eval snapshot, confirm EMA predictions reproduce the trainer to within 0.002 Spearman and save aligned raw predictions, absolute metrics, detector and allele strata and paired I/L-cluster bootstrap intervals (4,000 draws). Check raw context and detector parameter movement across checkpoints. Distinguish nonzero weights from improvement in held-out predictions. Preserve TEST and UNC NUT embargo.

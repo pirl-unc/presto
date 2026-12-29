@@ -11,10 +11,10 @@ zone=us-central1-a
 mkdir -p "$work"
 attempt=1
 duration=43200
-if [[ ${1:-} == --retry-4 ]]; then
-  attempt=4
-  duration=40500
-  name="$name-r4"
+if [[ ${1:-} == --retry-5 ]]; then
+  attempt=5
+  duration=37800
+  name="$name-r5"
   digest=$(python3 -c 'import json;print(json.load(open("../results/reservation.json"))["source_sha256"])')
   [[ "$(shasum -a 256 "$work/package.tar.gz" | cut -d ' ' -f 1)" == "$digest" ]]
 else
@@ -34,8 +34,8 @@ gcloud storage objects describe "$bucket/inputs.tar" --format='value(size)' | gr
 existing=$(gcloud compute instances list --project="$project" --filter="labels.workload=presto-g1-ce8f" --format='value(name)')
 [[ -z "$existing" ]] || { echo "Instance already exists"; exit 1; }
 suffix=""
-if [[ $attempt == 4 ]]; then
-  suffix="-r4"
+if [[ $attempt == 5 ]]; then
+  suffix="-r5"
   disks=$(gcloud compute disks list --project="$project" --filter="name~presto-g1-20261228-ce8f" --format='value(name)')
   [[ -z "$disks" ]] || { echo "Confirm cleanup of the first boot disk"; exit 1; }
 fi

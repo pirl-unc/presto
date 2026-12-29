@@ -5,9 +5,17 @@ mkdir -p /opt/presto-run
 cd /opt/presto-run
 bucket=gs://presto-g1-357760984037-20261228-ce8f
 exec >>/var/log/presto-job.log 2>&1
+export HOME=/root PYTORCH_KERNEL_CACHE_PATH="$PWD/kernel-cache" CUDA_CACHE_PATH="$PWD/cuda-cache"
+mkdir -p "$PYTORCH_KERNEL_CACHE_PATH" "$CUDA_CACHE_PATH"
 export CLOUDSDK_CORE_DISABLE_PROMPTS=1 CLOUDSDK_STORAGE_PARALLEL_COMPOSITE_UPLOAD_ENABLED=False
 sync_log() {
     tail -c 180000 /var/log/presto-job.log > latest.log
+    for journal in output/*/ligand_epoch.jsonl; do
+        if [[ -s "$journal" ]]; then
+            tail -1 "$journal" >> latest.log
+            gcloud storage cp --quiet "$journal" "$bucket/diagnostics/$(hostname)/ligand_epoch.jsonl" >/dev/null 2>&1 || true
+        fi
+    done
     gcloud storage cp --quiet latest.log "$bucket/latest.log" >/dev/null 2>&1 || true
 }
 finish() {
@@ -61,8 +69,33 @@ loss=torch.compile(tiny,fullgraph=True)(x)
 loss.backward()
 assert torch.isfinite(loss) and x.grad is not None and torch.isfinite(x.grad).all()
 print("Compiled CUDA forward/backward passed", torch.__version__, torch.cuda.get_device_name())
+# Recheck the training backend on this exact image. Keep dropout off only
+# for the numerical check, so gradients are comparable across kernels.
+from torch.nn.functional import scaled_dot_product_attention
+torch.backends.cuda.enable_cudnn_sdp(False)
+torch.manual_seed(42)
+q, k, v = [torch.randn(16, 8, 16, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True) for _ in range(3)]
+out = scaled_dot_product_attention(q, k, v)
+print("Attention backend", type(out.grad_fn).__name__)
+assert "FlashAttention" in type(out.grad_fn).__name__
+ref = ((q.float() @ k.float().transpose(-1, -2)) / (32 ** 0.5)).softmax(-1) @ v.float()
+g = torch.randn_like(out)
+actual = torch.autograd.grad(out, (q,k,v), g)
+expected = torch.autograd.grad(ref, (q,k,v), g.float())
+for name, a, b in zip(["output","dq","dk","dv"], (out,*actual), (ref,*expected)):
+    rel = (a.float()-b.float()).norm()/b.float().norm()
+    print("Attention relative L2", name, rel.item())
+    assert rel < 0.02
 CHECK
 sync_log
 "$py" -u preflight.py
 gcloud storage cp preflight.json "$bucket/preflight.json"
-"$py" -u worker.py
+# Disable cuDNN SDPA only in the training process. Dynamic sequence shapes
+# otherwise build fresh forward/backward plans at almost every step.
+"$py" -u -c '
+import runpy, torch
+torch.backends.cuda.enable_cudnn_sdp(False)
+assert not torch.backends.cuda.cudnn_sdp_enabled() and torch.backends.cuda.flash_sdp_enabled()
+print("Training attention: cuDNN SDPA off, FlashAttention and fallbacks available")
+runpy.run_path("worker.py", run_name="__main__")
+'
