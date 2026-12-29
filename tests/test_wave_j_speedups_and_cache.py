@@ -888,3 +888,44 @@ def test_dia_vs_dda_val_extraction_hitlist_native_and_conformer_workload_scale()
     assert spec_base.conformer_kernel_size == 0
     assert spec_conf.conformer_kernel_size == 3
     assert abs(spec_conf.effective_memory_scale / spec_base.effective_memory_scale - 1.15) < 1e-6
+
+
+def test_commit_mounted_cache_dir_uses_commit_never_batch_upload(tmp_path: Path) -> None:
+    """Mounted volume caches must use volume.commit() and NEVER self-upload via batch_upload."""
+    from presto.data.hitlist_v2_cache import commit_mounted_cache_dir
+
+    mounted = tmp_path / "out"
+    cache = mounted / ".cache" / "presto_compile"
+    cache.mkdir(parents=True)
+    outside = tmp_path / "local_only"
+    outside.mkdir()
+
+    class _FakeVol:
+        def __init__(self, *, fail_commit: bool = False) -> None:
+            self.commits = 0
+            self.fail_commit = fail_commit
+
+        def commit(self) -> None:
+            self.commits += 1
+            if self.fail_commit:
+                raise RuntimeError("not mounted via this handle")
+
+        def batch_upload(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("batch_upload must never be called on a mounted volume cache")
+
+    vol = _FakeVol()
+    ok, status = commit_mounted_cache_dir(vol, cache, mounted)
+    assert ok is True
+    assert status == "committed:.cache/presto_compile"
+    assert vol.commits == 1
+
+    # Outside mounted_vol -> no-op
+    ok_out, status_out = commit_mounted_cache_dir(vol, outside, mounted)
+    assert ok_out is False and status_out == "outside_mounted_volume"
+    assert vol.commits == 1
+
+    # Commit failure is non-fatal (returns False without raising)
+    vol_err = _FakeVol(fail_commit=True)
+    ok_err, status_err = commit_mounted_cache_dir(vol_err, cache, mounted)
+    assert ok_err is False
+    assert "commit_skipped:.cache/presto_compile" in status_err

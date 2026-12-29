@@ -236,8 +236,40 @@ def load_or_build_npz_index_cache(
     return arrays, False
 
 
+def commit_mounted_cache_dir(
+    volume: Any | None,
+    local_dir: Path | None,
+    mounted_vol: Path | None,
+) -> tuple[bool, str]:
+    """Commit local writes inside a mounted Modal Volume without re-uploading via RPC.
+
+    Calling ``volume.batch_upload(force=True).put_directory(...)`` on a directory that already
+    lives inside ``mounted_vol`` (e.g. ``/out/.cache/presto_compile`` at 2.4+ GB) streams the
+    entire cache back onto itself over RPC and deadlocks concurrent containers at Step 1.
+    Always use ``volume.commit()`` (or rely on container-exit commit) for mounted volume paths.
+    """
+    if volume is None or local_dir is None or mounted_vol is None or not local_dir.is_dir():
+        return False, "inactive"
+    try:
+        rel_sub = local_dir.resolve().relative_to(mounted_vol.resolve()).as_posix()
+    except ValueError:
+        try:
+            rel_sub = local_dir.relative_to(mounted_vol).as_posix()
+        except ValueError:
+            return False, "outside_mounted_volume"
+    commit_fn = getattr(volume, "commit", None)
+    if not callable(commit_fn):
+        return False, f"no_commit_api:{rel_sub}"
+    try:
+        commit_fn()
+        return True, f"committed:{rel_sub}"
+    except Exception as exc:  # noqa: BLE001
+        return False, f"commit_skipped:{rel_sub}:{exc}"
+
+
 __all__ = [
     "CACHE_SCHEMA_VERSION",
+    "commit_mounted_cache_dir",
     "compute_hitlist_v2_cache_key",
     "load_or_build_npz_index_cache",
     "resolve_default_pool_cache_dir",

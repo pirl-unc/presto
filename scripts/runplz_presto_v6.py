@@ -3430,6 +3430,7 @@ def run_presto_v6(
         hw_profile, volume_root=mounted_vol
     )
     from presto.data.hitlist_v2_cache import (
+        commit_mounted_cache_dir,
         load_or_build_npz_index_cache,
         resolve_default_pool_cache_dir,
     )
@@ -3500,22 +3501,18 @@ def run_presto_v6(
             print(f"[v6] Warning: volume sync failed ({exc}); local outputs intact.", flush=True)
 
     def _sync_cache_dir(local_dir: Path | None) -> None:
-        """Persist freshly populated compile/pool caches on Modal Volume for sibling containers."""
+        """Persist freshly populated compile/pool caches on a mounted Modal Volume safely."""
         if not sync_volume or local_dir is None or not local_dir.is_dir():
             return
-        v = _get_modal_volume()
-        if v is None:
-            return
-        try:
-            rel_sub = local_dir.relative_to(mounted_vol).as_posix()
-        except ValueError:
-            return
-        try:
-            with v.batch_upload(force=True) as batch:
-                batch.put_directory(str(local_dir), rel_sub)
-            print(f"[v6] Persisted cache directory to volume: {rel_sub}", flush=True)
-        except Exception as exc:
-            print(f"[v6] Note: cache volume upload skipped ({exc})", flush=True)
+        t_c = time.monotonic()
+        ok, status = commit_mounted_cache_dir(_get_modal_volume(), local_dir, mounted_vol)
+        if ok:
+            print(
+                f"[v6] Committed mounted volume cache: {status} ({time.monotonic() - t_c:.2f}s)",
+                flush=True,
+            )
+        elif status not in ("inactive", "outside_mounted_volume"):
+            print(f"[v6] Note: cache volume commit skipped ({status})", flush=True)
 
     t0 = time.monotonic()
     # Auto-detect Hitlist 2.210+ unified lossless 4-table export (--hitlist-export-dir OR
