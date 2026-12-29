@@ -14,7 +14,9 @@ resume vs. weights-only warm-start (#211), canonical unit-aware & method-aware e
 
 from __future__ import annotations
 
+from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import asdict, replace
 import gzip
 import hashlib
@@ -2803,6 +2805,25 @@ def sample_auxiliary_streams_for_step(
     }
 
 
+@contextmanager
+def _training_attention(*, disable_cudnn_sdpa: bool) -> Generator[None, None, None]:
+    """Avoid repeated cuDNN attention plan builds for variable sequence shapes."""
+    if not disable_cudnn_sdpa:
+        yield
+        return
+
+    import torch
+
+    backend = torch.backends.cuda
+    previous = backend.cudnn_sdp_enabled()
+    try:
+        backend.enable_cudnn_sdp(False)
+        print("[v6] cuDNN SDPA disabled for training and validation", flush=True)
+        yield
+    finally:
+        backend.enable_cudnn_sdp(previous)
+
+
 @app.function(
     image=image,
     gpu=REQUESTED_GPU,
@@ -3010,6 +3031,7 @@ def run_presto_v6(
     indirect_nk_rank_gauss_weight: float = 0.0,
     indirect_nk_double_diff_weight: float = 0.0,
     dedup_indirect_raw_streams: bool = True,
+    disable_cudnn_sdpa: bool = False,
 ) -> dict[str, Any]:
     import gc
 
@@ -3187,6 +3209,8 @@ def run_presto_v6(
         extra_id_cfg["protected_core_famo"] = True
     if bool(progressive_curriculum) and str(stage_fracs).strip() != "0.05,0.17,0.54,0.12,0.12":
         extra_id_cfg["stage_fracs"] = str(stage_fracs).strip()
+    if disable_cudnn_sdpa:
+        extra_id_cfg["disable_cudnn_sdpa"] = True
     if bool(dedicated_ms_encoder):
         extra_id_cfg["dedicated_ms_encoder"] = True
     if bool(detach_q5_upstream):
@@ -7562,7 +7586,10 @@ def run_presto_v6(
             )
             _sync([telem_path, val_path, ckpt_p])
 
-    with StepPrefetcher(range(start_step + 1, steps + 1), _build_cpu_step, maxsize=2) as prefetcher:
+    with (
+        _training_attention(disable_cudnn_sdpa=disable_cudnn_sdpa),
+        StepPrefetcher(range(start_step + 1, steps + 1), _build_cpu_step, maxsize=2) as prefetcher,
+    ):
         for step, payload, wait_ms in prefetcher:
             _run_gpu_step(step, payload, wait_ms)
 
@@ -7924,6 +7951,7 @@ def main(
     indirect_nk_rank_gauss_weight: float = 0.0,
     indirect_nk_double_diff_weight: float = 0.0,
     dedup_indirect_raw_streams: bool = True,
+    disable_cudnn_sdpa: bool = False,
 ) -> None:
     res = run_presto_v6.remote(
         run_name=run_name,
@@ -8067,6 +8095,7 @@ def main(
         use_multipass_recipe=use_multipass_recipe,
         use_torch_compile=use_torch_compile,
         torch_compile_mode=torch_compile_mode,
+        disable_cudnn_sdpa=disable_cudnn_sdpa,
         pairformer_d_pair=pairformer_d_pair,
         pairformer_n_layers=pairformer_n_layers,
         bidirectional_rounds=bidirectional_rounds,
