@@ -4129,3 +4129,18 @@ CPU replay of six saved validation checkpoints and a training-pool audit on the 
 | Interaction agreement on unchanged starts | .267 | .612 |
 
 The paired peptide bootstrap interval for the overall interaction gain is +.246 to +.370. The stable subset is descriptive and has no structural labels. A single array accounts for 418,308 binary calls with 5,623 peptides showing different calls across alleles. Retain G1 as the control. Test matched four-measurement IC50 contrasts first and assay-specific binary supervision separately. This single-study diagnostic cannot establish performance on new families or a training speed difference between classes.
+
+## 2026-12-29 — Microarray source verification before panel loss design
+
+Codex (GPT-6) · [Source audit](2026-12-29_1343_codex_microarray-provenance/README.md) · [Reproduction and hashes](2026-12-29_1343_codex_microarray-provenance/reproduce/launch.json) · [Counts](2026-12-29_1343_codex_microarray-provenance/source_counts.json) · [Proposed loss experiments](agents/codex/plans/2026-12-29_panel-loss-campaign.md)
+
+CPU source verification at Presto 6caf316e with unrelated local edits, Hitlist checkout ed66508. Compared the G1 Hitlist v16 schema 8 training snapshot, local v16 schema 9 training snapshot and original binding bundle. The source screen used IEDB assay metadata and the label check used exact binary calls only. Two public array spot files were checked for identity, duplicate counts, flags and shared sequence support. No model inference, training, losses, pretraining, negatives, prediction dumps, cloud or GPU. No validation metrics were sought. TEST and blind outcomes stayed sealed because the task was provenance before training.
+
+| Source | Result |
+|---|---|
+| PMID 32903714 | Six DR groups, 418,890 matching calls, 8,167 positives. The old training exclusion removes 97 peptides across all six groups. |
+| PMIDs 19864486 and 36979478 | 459 and 345 binary array measurements in the export. |
+| PMIDs 35486722 and 33705522 | Mammalian and yeast display share the multiplexed method string with arrays. |
+| PMID 32482711 | 63,798 distinct peptides per file, 9,010 exact shared with Wendorff. Absent by PMID in the local binding bundle. |
+
+Keep the row-level DR restrictions. Repair platform provenance upstream and gate the common baseline on schema 10 compatibility. Do not treat related arrays as independent validation without family exclusions. Two runs reproduced identical counts. No C-arm launched.

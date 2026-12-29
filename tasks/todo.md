@@ -13274,3 +13274,13 @@ The initial serial test run during the concurrent Wave J edits had 1,279 passes 
 - [x] Write up findings and propose distinct controls for the next training design.
 
 **Review.** The [six-checkpoint analysis](../experiments/2026-12-29_1237_codex_register-and-affinity-learning/README.md) found continuing gains in HLA-DR specificity even for pairs with unchanged predicted starts. The [design](../experiments/2026-12-29_1237_codex_register-and-affinity-learning/design.md) separates matched quantitative comparisons, binary array calibration and changes to the alignment model. Reproduced the diagnostic, checked the plot, and passed repository lint and five targeted tests. No new training or cloud resources.
+
+## 2026-12-29 Codex assay evidence and loss design
+
+[Plan](../experiments/agents/codex/plans/2026-12-29_panel-loss-campaign.md)
+
+- [x] Trace the array, compare release identities and check related datasets for the same risks.
+- [x] Verify current routing, training losses and actual comparison groups against sources.
+- [x] Write the staged loss comparison, budget gates, acceptance criteria and review. Stop before launch.
+
+**Review.** [Source verification](../experiments/2026-12-29_1343_codex_microarray-provenance/README.md) matched all six DR groups and identified a separate overlapping public intensity dataset. The [campaign design](../experiments/agents/codex/plans/2026-12-29_panel-loss-campaign.md) separates the release refresh, C0–C5 comparisons and later loss-weighting tests. Two runs reproduced identical aggregate digests. Repository lint and 15 focused tests passed. No training, cloud resources, dataset writes or external posts.
