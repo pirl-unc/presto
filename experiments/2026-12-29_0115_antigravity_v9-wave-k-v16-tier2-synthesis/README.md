@@ -3,6 +3,7 @@
 - **Experiment ID:** `2026-12-29_0115_antigravity_v9-wave-k-v16-tier2-synthesis`
 - **Date:** 2026-12-29
 - **Agent / Model:** Antigravity
+- **Git Commit:** `5ea89333` (`feat/tensor-collation-and-lab-digestion`, includes `71f0e1ea` zero-oscillation AIMD + `5ea89333` Hitlist `v16` binding/stability detector routing fix & `LabDigestionHead` probe fix)
 - **Design Plan:** [2026-12-29_wave-k-v16-tier2-synthesis-bs4096.md](../agents/antigravity/plans/2026-12-29_wave-k-v16-tier2-synthesis-bs4096.md)
 - **Hardware Contract:** `PRESTO_MODAL_GPU=H100!` (80 GB HBM3, SM 9.0, BF16, `torch.compile`, persistent Modal Volume Hitlist `v16` Arrow IPC + Inductor caches, zero-oscillation AIMD `71f0e1ea`)
 - **Dataset Contract:** Standalone rebuilt `SCHEMA_VERSION = 8` Hitlist `v16` (`2026-12-28_hitlist-v16-open-release`, canonical `TEST` and blind UNC NUT strictly sealed with `test_accessed = False`, zero legacy supplement).
@@ -21,11 +22,11 @@
 
 | Arm | Run Name | Strict Single-Factor Change | Modal App ID | Status |
 |---|---|---|---|---|
-| `K0` | `K0_anchor_bs4096_G1_v16_1500_s42` | Tier-2 Anchor (`J7` + v16 detector routing fix + AIMD fix) | _Pending launch_ | Pending |
-| `K1` | `K1_conf_k3_bs4096_G1_v16_1500_s42` | `K0` + Conformer depthwise conv `k=3` | _Pending launch_ | Pending |
-| `K2` | `K2_erap_rna_conf_k3_bs4096_v16_1500_s42` | `K1` + Mechanistic ERAP (`#280`) + Source RNA | _Pending launch_ | Pending |
-| `K3` | `K3_scale_L15M_conf_k3_bs4096_v16_1500_s42` | `K1` + `L_15M` (`~34.7M` trunk, `lr=5.0e-4`, `warmup=200`) | _Pending launch_ | Pending |
-| `K4` | `K4_bio_nk_conf_k3_bs4096_v16_1500_s42` | `K2` + `#278` Indirect NK libraries | _Pending launch_ | Pending |
+| `K0` | `K0_anchor_bs4096_G1_v16_1500_s42` | Tier-2 Anchor (`J7` + v16 detector routing fix + AIMD fix) | `ap-T9x3ptjLVomrfoL1LOakKt` | Running (`H100!`, warm cache) |
+| `K1` | `K1_conf_k3_bs4096_G1_v16_1500_s42` | `K0` + Conformer depthwise conv `k=3` | `ap-jSZJsqcQzLKVAgOOSTXpuE` | Running (`H100!`, warm cache) |
+| `K2` | `K2_erap_rna_conf_k3_bs4096_v16_1500_s42` | `K1` + Mechanistic ERAP (`#280`) + Source RNA | `ap-JstYqpDCfTBxURLkWqk3lE` | Running (`H100!`, warm cache) |
+| `K3` | `K3_scale_L15M_conf_k3_bs4096_v16_1500_s42` | `K1` + `L_15M` (`~34.7M` trunk, `lr=5.0e-4`, `warmup=200`) | `ap-kx9lf8IVkhLFPrQaFU4e6D` | Running (`H100!`, warm cache) |
+| `K4` | `K4_bio_nk_conf_k3_bs4096_v16_1500_s42` | `K2` + `#278` Indirect NK libraries | `ap-Xqxt711DiLAw49sH3sGe0L` | Running (`H100!`, warm cache) |
 
 ## 3. Results & Closeout
 
