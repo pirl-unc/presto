@@ -978,6 +978,8 @@ def _build_monotone_transition_matrices(
     gamma_short: torch.Tensor,
     gamma_long: torch.Tensor,
     extra_deltas: torch.Tensor,
+    *,
+    exact_equilibrium_partition: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Build groove-conditioned ``(transitions [P,13,13], start_prior, accept_prior)``.
 
@@ -995,6 +997,55 @@ def _build_monotone_transition_matrices(
     gs = gamma_short.float().clamp(0.0, 25.0)
     gl = gamma_long.float().clamp(0.0, 25.0)
     ed = 0.5 * torch.tanh(extra_deltas.float())  # (P, 8) fine learned adjustments
+
+    if exact_equilibrium_partition:
+        # Exact thermodynamic scaling in natural-log units (beta_phys = ln 10):
+        # Open grooves (kn == 0, kc == 0) pay EXACT 0.0 per overhanging residue -> length-invariant
+        # log_Z across 8-mers through 40-mers, zero wall-closing gradient from long non-binders!
+        beta_phys = math.log(10.0)
+        pen_n = beta_phys * 5.0 * torch.tanh((0.50 * kn) / 5.0)
+        pen_c = beta_phys * 5.0 * torch.tanh((0.50 * kc) / 5.0)
+        pen_gl = beta_phys * 2.5 * torch.tanh((0.25 * gl) / 2.5)
+        pen_gs = beta_phys * 2.5 * torch.tanh((0.30 * gs) / 2.5)
+
+        tr[:, 0, 0] = -pen_n
+        tr[:, 0, 1] = 0.0
+        tr[:, 1, 2] = 0.0
+        tr[:, 2, 3] = 0.0
+        tr[:, 3, 4] = 0.0
+        tr[:, 4, 5] = -pen_gl + ed[:, 1]
+        tr[:, 4, 6] = 0.0
+        tr[:, 4, 8] = -pen_gs + ed[:, 2]
+        tr[:, 5, 5] = -pen_gl + ed[:, 3]
+        tr[:, 5, 6] = 0.0
+        tr[:, 5, 8] = -0.5 * pen_gs + ed[:, 4]
+        tr[:, 6, 7] = -pen_gl + ed[:, 5]
+        tr[:, 6, 8] = 0.0
+        tr[:, 7, 7] = -pen_gl + ed[:, 6]
+        tr[:, 7, 8] = 0.0
+        tr[:, 8, 9] = 0.0
+        tr[:, 9, 10] = 0.0
+        tr[:, 10, 11] = 0.0
+        tr[:, 11, 12] = -pen_c
+        tr[:, 12, 12] = -pen_c
+
+        short_pen = -(25.0 + 0.5 * gs)
+        tr[:, 1, 3] = short_pen
+        tr[:, 2, 4] = short_pen
+        tr[:, 3, 6] = short_pen
+        tr[:, 3, 8] = 1.5 * short_pen
+        tr[:, 8, 10] = short_pen
+        tr[:, 8, 11] = short_pen
+        tr[:, 9, 11] = short_pen
+
+        start_prior = torch.full((bs, _DP_NUM_STATES), neg_inf, device=dev, dtype=torch.float32)
+        start_prior[:, 0] = -pen_n
+        start_prior[:, 1] = 0.0
+
+        accept_prior = torch.full((bs, _DP_NUM_STATES), neg_inf, device=dev, dtype=torch.float32)
+        accept_prior[:, 11] = 0.0
+        accept_prior[:, 12] = 0.0
+        return tr, start_prior, accept_prior
 
     # 0: N_PFR -> 0 (stay N_PFR, penalized by kappa_n), 0 -> 1 (enter P1)
     tr[:, 0, 0] = -0.35 * kn + ed[:, 0]
@@ -1165,6 +1216,7 @@ class PairformerMonotoneDPBindingHead(nn.Module):
         dropout: float = 0.1,
         groove_grid_slots: tuple[tuple[str, int | str], ...] = (),
         boltzmann_em_energy: bool = True,
+        exact_equilibrium_partition: bool = False,
     ) -> None:
         super().__init__()
         self.d_model = int(d_model)
@@ -1172,6 +1224,7 @@ class PairformerMonotoneDPBindingHead(nn.Module):
         self.d_pair = int(d_pair)
         self.groove_grid_slots = tuple(groove_grid_slots)
         self.boltzmann_em_energy = bool(boltzmann_em_energy)
+        self.exact_equilibrium_partition = bool(exact_equilibrium_partition)
 
         # Groove structural parameter predictor (matches _SlidingRegisterBindingHead contract!)
         self.groove_grid_geom_proj = nn.Linear(d_model, 1)
@@ -1252,8 +1305,12 @@ class PairformerMonotoneDPBindingHead(nn.Module):
         raw = self.groove_geom_mlp(torch.cat((g_ctx_u, g_loc), dim=-1)).float()
         kappa_n_raw = 8.0 * torch.tanh(raw[:, 0] / 8.0)
         kappa_c_raw = 8.0 * torch.tanh(raw[:, 1] / 8.0)
-        kappa_n = F.softplus(kappa_n_raw)
-        kappa_c = F.softplus(kappa_c_raw)
+        if self.exact_equilibrium_partition:
+            kappa_n = F.relu(kappa_n_raw)
+            kappa_c = F.relu(kappa_c_raw)
+        else:
+            kappa_n = F.softplus(kappa_n_raw)
+            kappa_c = F.softplus(kappa_c_raw)
         w0 = 3.0 + 10.0 * torch.sigmoid(raw[:, 2])
         gamma_short = F.softplus(6.0 * torch.tanh(raw[:, 3] / 6.0))
         gamma_long = F.softplus(6.0 * torch.tanh(raw[:, 4] / 6.0))
@@ -1357,24 +1414,40 @@ class PairformerMonotoneDPBindingHead(nn.Module):
             gs_u.index_select(0, al_c),
             gl_u.index_select(0, al_c),
             td_u.index_select(0, al_c),
+            exact_equilibrium_partition=self.exact_equilibrium_partition,
         )
-        beta_f = beta_c.float().clamp_min(1e-3)
-        scaled_em = beta_f.view(n_c, 1, 1) * emissions
-        log_z, gamma_13, gamma_12 = self.monotone_dp(
-            scaled_em, tr_mat, pep_lens_c, start_p, accept_p
-        )
-
-        if self.boltzmann_em_energy:
-            # Length-invariant thermodynamic free energy: sum core+bulge (states 1..11) / 9 plus
-            # length-normalized PFR mean (exact 0 when overhang==0), avoiding L/9 drift on 25-mers.
-            core_em = (gamma_13[:, :, 1:12].detach() * emissions[:, :, 1:12]).sum(dim=(1, 2)) / 9.0
-            n_w = gamma_13[:, :, 0].detach()
-            c_w = gamma_13[:, :, 12].detach()
-            n_em = (n_w * emissions[:, :, 0]).sum(dim=1) / n_w.sum(dim=1).clamp_min(1.0)
-            c_em = (c_w * emissions[:, :, 12]).sum(dim=1) / c_w.sum(dim=1).clamp_min(1.0)
-            boltzmann_fe = (-(core_em + 0.25 * (n_em + c_em))).to(dtype=dt)
+        if self.exact_equilibrium_partition:
+            # Exact equilibrium DP partition function: zero far-tail PFR emissions (strict length
+            # invariance across 8-40mers), pinned universal beta_phys = ln(10), zero detach!
+            em_eq = emissions.clone()
+            em_eq[:, :, 0] = 0.0
+            em_eq[:, :, 12] = 0.0
+            beta_phys = math.log(10.0)
+            scaled_em = beta_phys * em_eq
+            log_z, gamma_13, gamma_12 = self.monotone_dp(
+                scaled_em, tr_mat, pep_lens_c, start_p, accept_p
+            )
+            boltzmann_fe = (-log_z / beta_phys).to(dtype=dt)
         else:
-            boltzmann_fe = (-log_z / (beta_f * pep_lens_c.float().clamp_min(9.0))).to(dtype=dt)
+            beta_f = beta_c.float().clamp_min(1e-3)
+            scaled_em = beta_f.view(n_c, 1, 1) * emissions
+            log_z, gamma_13, gamma_12 = self.monotone_dp(
+                scaled_em, tr_mat, pep_lens_c, start_p, accept_p
+            )
+
+            if self.boltzmann_em_energy:
+                # Length-invariant thermodynamic free energy: sum core+bulge (states 1..11) / 9
+                # plus length-normalized PFR mean (exact 0 at overhang==0), avoiding L/9 drift.
+                core_em = (gamma_13[:, :, 1:12].detach() * emissions[:, :, 1:12]).sum(
+                    dim=(1, 2)
+                ) / 9.0
+                n_w = gamma_13[:, :, 0].detach()
+                c_w = gamma_13[:, :, 12].detach()
+                n_em = (n_w * emissions[:, :, 0]).sum(dim=1) / n_w.sum(dim=1).clamp_min(1.0)
+                c_em = (c_w * emissions[:, :, 12]).sum(dim=1) / c_w.sum(dim=1).clamp_min(1.0)
+                boltzmann_fe = (-(core_em + 0.25 * (n_em + c_em))).to(dtype=dt)
+            else:
+                boltzmann_fe = (-log_z / (beta_f * pep_lens_c.float().clamp_min(9.0))).to(dtype=dt)
 
         g12_dt = gamma_12.to(dtype=dt)
         role_den = g12_dt.sum(dim=1, keepdim=True).clamp_min(1e-5)

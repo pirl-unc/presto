@@ -16,9 +16,10 @@ Properties:
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from functools import lru_cache
 import math
-from typing import Mapping, cast
+from typing import cast
 
 import torch
 from torch import nn
@@ -611,6 +612,61 @@ class MSAssayLayer(nn.Module):
             return active_deltas
         pos_t = torch.tensor(active_row_positions, dtype=torch.long, device=device)
         return active_deltas.new_zeros((n,)).index_copy(0, pos_t, active_deltas)
+
+    def forward_collated(
+        self,
+        peptides: Sequence[str],
+        uniq_keys: Sequence[tuple[tuple[str, str], ...]],
+        row_ids: torch.Tensor,
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Fast deduplicated MS protocol bias from pre-canonicalized keys & row IDs."""
+        n = len(peptides)
+        if n == 0 or (len(uniq_keys) == 1 and not uniq_keys[0]):
+            return torch.zeros((n,), device=device, dtype=dtype)
+        u_cnt = len(uniq_keys)
+        zero_w = torch.zeros((PEP_BIOPHYS_DIM,), device=device, dtype=dtype)
+        zero_b = torch.zeros((), device=device, dtype=dtype)
+        w_list: list[torch.Tensor] = []
+        b_list: list[torch.Tensor] = []
+        any_active = False
+        for key in uniq_keys:
+            if not key:
+                w_list.append(zero_w)
+                b_list.append(zero_b)
+                continue
+            w_acc = zero_w
+            b_acc = zero_b
+            for axis, val in key:
+                if axis in self.weights and val in self._weight_dict(axis):
+                    w_acc = w_acc + self._weight_dict(axis)[val].to(device=device, dtype=dtype)
+                    b_acc = b_acc + self._bias_dict(axis)[val].to(device=device, dtype=dtype)
+                    any_active = True
+            w_list.append(w_acc)
+            b_list.append(b_acc)
+        if not any_active or u_cnt == 0:
+            return torch.zeros((n,), device=device, dtype=dtype)
+        w_tbl = torch.stack(w_list, dim=0)  # (U, 25)
+        b_tbl = torch.stack(b_list, dim=0)  # (U,)
+        # Deduplicate peptides -> phi_25 table once per unique peptide
+        pep_to_i: dict[str, int] = {}
+        uniq_phi: list[tuple[float, ...]] = []
+        p_ids: list[int] = []
+        for pep in peptides:
+            pi = pep_to_i.get(pep)
+            if pi is None:
+                pi = len(uniq_phi)
+                pep_to_i[pep] = pi
+                uniq_phi.append(_peptide_biophys_25_cached(pep))
+            p_ids.append(pi)
+        phi_tbl = torch.tensor(uniq_phi, device=device, dtype=dtype)
+        phi_rows = phi_tbl.index_select(0, torch.tensor(p_ids, dtype=torch.long, device=device))
+        r_ids = row_ids if row_ids.device == device else row_ids.to(device=device)
+        w_rows = w_tbl.index_select(0, r_ids)
+        b_rows = b_tbl.index_select(0, r_ids)
+        return (phi_rows * w_rows).sum(dim=-1) + b_rows
 
     def l2_penalty(self) -> torch.Tensor:
         """Sum of squared protocol weights (excludes scalar intercepts) for L2 regularization."""

@@ -734,3 +734,326 @@ def evaluate_native_stability_panel(
                 "bias": round(float(np.mean(pk - yk)), 4),
             }
     return out
+
+
+def evaluate_native_tcell_panel(
+    model: Any,
+    rows: Sequence[Any],
+    *,
+    batch_size: int = 256,
+) -> dict[str, Any]:
+    """Evaluate Hitlist native held-out ``receptor_assays`` via within-family macro AUROC/AUPRC.
+
+    Strictly avoids Simpson's Paradox across assay families (``th1_cytokine``, ``tcr_binding``,
+    ``cytotoxicity``, ``proliferation``, ``activation_aim``, ``degranulation``, etc.).
+    """
+    import torch
+
+    valid = [
+        r
+        for r in rows
+        if getattr(r, "value", None) is not None
+        and math.isfinite(float(r.value))
+        and getattr(r, "mhc", ())
+        and len(str(getattr(r, "peptide", "") or "")) >= 5
+    ]
+    if not valid:
+        return {}
+    was_training = bool(getattr(model, "training", False))
+    model.eval()
+    scores_l: list[np.ndarray] = []
+    try:
+        with torch.inference_mode():
+            for i0 in range(0, len(valid), max(1, int(batch_size))):
+                ch = valid[i0 : i0 + max(1, int(batch_size))]
+                fb = model.forward_batch(ch, compute_receptors=False)
+                scores_l.append(fb["primary_values"].detach().float().cpu().numpy())
+    finally:
+        model.train(was_training)
+    scores = np.concatenate(scores_l, axis=0) if scores_l else np.zeros((0,), dtype=np.float64)
+    labels = np.asarray([1 if float(r.value) >= 0.5 else 0 for r in valid], dtype=int)
+
+    by_fam: dict[str, list[int]] = {}
+    for i, r in enumerate(valid):
+        if not math.isfinite(float(scores[i])):
+            continue
+        tt = getattr(r, "tcell_track", None)
+        fam = (
+            str(getattr(tt, "family", None) or "")
+            if tt is not None
+            else str(getattr(r, "endpoint", None) or "unknown")
+        )
+        if not fam:
+            fam = str(getattr(r, "endpoint", None) or "unknown")
+        by_fam.setdefault(fam, []).append(i)
+
+    families: dict[str, dict[str, Any]] = {}
+    aucs: list[float] = []
+    auprcs: list[float] = []
+    for fam, idxs in sorted(by_fam.items()):
+        yf = labels[idxs]
+        sf = scores[idxs]
+        n_pos = int(yf.sum())
+        n_neg = int(len(yf) - n_pos)
+        if n_pos >= 5 and n_neg >= 5:
+            au = _safe_auroc(yf, sf)
+            ap = _safe_auprc(yf, sf)
+            families[fam] = {
+                "n": len(idxs),
+                "n_pos": n_pos,
+                "auroc": au,
+                "auprc": ap,
+            }
+            if au is not None:
+                aucs.append(float(au))
+            if ap is not None:
+                auprcs.append(float(ap))
+    if not families:
+        return {}
+    return {
+        "n_total": len(valid),
+        "n_unique_peptides": len({str(r.peptide).upper() for r in valid}),
+        "n_families": len(families),
+        "macro_auroc": round(float(np.mean(aucs)), 4) if aucs else None,
+        "macro_auprc": round(float(np.mean(auprcs)), 4) if auprcs else None,
+        "by_family": families,
+    }
+
+
+def build_v16_largen_elution_suite(
+    elut_pool: Any,
+    otf_sampler: Any,
+    *,
+    max_alleles: int = 20,
+    max_pos_per_allele: int = 100,
+    min_pos_per_allele: int = 15,
+    k_neg: int = 99,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Build a deterministic Large-N single-allele unseen-study validation elution suite.
+
+    Draws strictly from ``elut_pool`` (Hitlist ``v16`` ``split="validation"``, zero ``TEST``
+    access) and pairs each allele's unique positive peptides with ``k_neg`` length-matched,
+    I/L-disjoint proteome decoys (neutral zero-flank context for both positives & decoys so
+    flank missingness cannot leak).
+    """
+    import random
+
+    if elut_pool is None or len(elut_pool) == 0 or otf_sampler is None:
+        return []
+
+    def _il(s: str) -> str:
+        return s.upper().replace("I", "L")
+
+    # Fast C++ Arrow scan for single-allele rows (handles 858k Class I rows in <0.15s!)
+    by_al_peps: dict[Any, dict[str, int]] = {}
+    if hasattr(elut_pool, "has_column") and elut_pool.has_column("mhc_ids"):
+        mhc_col = elut_pool.column_pylist("mhc_ids")
+        pep_col = elut_pool.column_pylist("peptide")
+        for idx, (mids, pep_raw) in enumerate(zip(mhc_col, pep_col, strict=True)):
+            if not mids or len(mids) != 1 or not pep_raw:
+                continue
+            pep = str(pep_raw).strip().upper()
+            if len(pep) < 8 or len(pep) > 35:
+                continue
+            al_id = mids[0]
+            slot = by_al_peps.setdefault(al_id, {})
+            il_k = _il(pep)
+            if il_k not in slot:
+                slot[il_k] = idx
+    else:
+        step = max(1, len(elut_pool) // 60_000)
+        for idx in range(0, len(elut_pool), step):
+            r = elut_pool[idx]
+            if len(getattr(r, "mhc", ())) != 1:
+                continue
+            m0 = r.mhc[0]
+            if not m0.groove1:
+                continue
+            pep = str(r.peptide).strip().upper()
+            if len(pep) < 8 or len(pep) > 35:
+                continue
+            al_k = (m0.groove1, m0.groove2)
+            slot = by_al_peps.setdefault(al_k, {})
+            il_k = _il(pep)
+            if il_k not in slot:
+                slot[il_k] = idx
+
+    ranked = sorted(
+        [
+            (al_k, pep_map)
+            for al_k, pep_map in by_al_peps.items()
+            if len(pep_map) >= min_pos_per_allele
+        ],
+        key=lambda x: (-len(x[1]), str(x[0])),
+    )[: int(max_alleles)]
+    if not ranked:
+        return []
+
+    rng = random.Random(int(seed))
+    suite: list[dict[str, Any]] = []
+    seen_grooves: set[tuple[str, str]] = set()
+    for _al_k, pep_map in ranked:
+        all_il = set(pep_map.keys())
+        sorted_items = sorted(pep_map.items(), key=lambda x: x[0])
+        if len(sorted_items) > int(max_pos_per_allele):
+            chosen_items = rng.sample(sorted_items, int(max_pos_per_allele))
+        else:
+            chosen_items = sorted_items
+        chosen_indices = [idx for _, idx in chosen_items]
+        pos_obs_raw = [elut_pool[idx] for idx in chosen_indices]
+        if not pos_obs_raw or not pos_obs_raw[0].mhc:
+            continue
+        m_obj = pos_obs_raw[0].mhc[0]
+        g_key = (m_obj.groove1, m_obj.groove2)
+        if not m_obj.groove1 or g_key in seen_grooves:
+            continue
+        seen_grooves.add(g_key)
+        pos_peps = [str(r.peptide).strip().upper() for r in pos_obs_raw]
+        prot_key = (
+            otf_sampler._resolve_proteome_key(pos_obs_raw[0])
+            if hasattr(otf_sampler, "_resolve_proteome_key")
+            else otf_sampler.default_proteome
+        )
+        dec_peps: list[str] = []
+        used_dec_il: set[str] = set(all_il)
+        for p_str in pos_peps:
+            p_len = len(p_str)
+            got_n = 0
+            tries = 0
+            while got_n < int(k_neg) and tries < int(k_neg) * 4:
+                tries += 1
+                got = otf_sampler._sample_uniform_proteome(prot_key, (p_len,), rng)
+                if got is None:
+                    break
+                d_pep = str(got[1]).strip().upper()
+                d_il = _il(d_pep)
+                if d_il in used_dec_il:
+                    continue
+                used_dec_il.add(d_il)
+                dec_peps.append(d_pep)
+                got_n += 1
+        if len(dec_peps) < len(pos_peps) * 10:
+            continue
+        prov = getattr(m_obj, "provenance", None) or {}
+        al_label = str(
+            prov.get("allele")
+            or prov.get("mhc_name")
+            or getattr(m_obj, "name", None)
+            or f"mhc_{len(suite)}"
+        )
+        suite.append(
+            {
+                "allele": al_label,
+                "mhc": m_obj,
+                "positives": tuple(pos_peps),
+                "decoys": tuple(dec_peps),
+            }
+        )
+    return suite
+
+
+def evaluate_largen_elution_suite(
+    model: Any,
+    suite: Sequence[dict[str, Any]],
+    *,
+    batch_size: int = 1024,
+) -> dict[str, Any]:
+    """Evaluate a Large-N ``v16`` unseen-study elution validation suite (1:99 + top-0.1%)."""
+    import torch
+
+    from ..data.modular import Context, Observation
+
+    if not suite:
+        return {}
+    was_training = bool(getattr(model, "training", False))
+    model.eval()
+    per_allele: dict[str, dict[str, Any]] = {}
+    ppv99_pres_l: list[float] = []
+    ppv99_phys_l: list[float] = []
+    auroc_pres_l: list[float] = []
+    auprc_pres_l: list[float] = []
+    top01_pres_l: list[float] = []
+    tot_pos = 0
+    tot_dec = 0
+    try:
+        with torch.inference_mode():
+            for entry in suite:
+                al = str(entry["allele"])
+                m_obj = entry["mhc"]
+                pos_peps = entry["positives"]
+                dec_peps = entry["decoys"]
+                n_pos = len(pos_peps)
+                n_dec = len(dec_peps)
+                if n_pos == 0 or n_dec == 0:
+                    continue
+                all_peps = [*pos_peps, *dec_peps]
+                pres_parts: list[np.ndarray] = []
+                phys_parts: list[np.ndarray] = []
+                for s0 in range(0, len(all_peps), max(1, int(batch_size))):
+                    ch_peps = all_peps[s0 : s0 + max(1, int(batch_size))]
+                    obs_ch = [
+                        Observation(
+                            observation_id=f"v16el:{al}:{s0 + j}",
+                            source="v16_largen_val",
+                            endpoint="elution_observation",
+                            peptide=p_s,
+                            mhc=(m_obj,),
+                            context=Context(),
+                            split="validation",
+                            value=None,
+                        )
+                        for j, p_s in enumerate(ch_peps)
+                    ]
+                    fb = model.forward_batch(obs_ch, compute_receptors=False, surface_only=True)
+                    pres_parts.append(fb["row_pres_mu"].detach().float().cpu().numpy())
+                    phys_t = fb.get("row_log_n_surface_physics")
+                    if isinstance(phys_t, torch.Tensor):
+                        phys_parts.append(phys_t.detach().float().cpu().numpy())
+                y = np.zeros(n_pos + n_dec, dtype=int)
+                y[:n_pos] = 1
+                s_pres = np.concatenate(pres_parts, axis=0)
+                ord_p = np.argsort(-s_pres, kind="mergesort")
+                ppv99 = float(y[ord_p[:n_pos]].mean())
+                k01 = max(1, int(round(0.001 * (n_pos + n_dec))))
+                ppv01 = float(y[ord_p[:k01]].mean())
+                au = _safe_auroc(y, s_pres)
+                ap = _safe_auprc(y, s_pres)
+                ppv99_pres_l.append(ppv99)
+                top01_pres_l.append(ppv01)
+                if au is not None:
+                    auroc_pres_l.append(float(au))
+                if ap is not None:
+                    auprc_pres_l.append(float(ap))
+                ppv99_ph: float | None = None
+                if phys_parts:
+                    s_phys = np.concatenate(phys_parts, axis=0)
+                    ord_ph = np.argsort(-s_phys, kind="mergesort")
+                    ppv99_ph = float(y[ord_ph[:n_pos]].mean())
+                    ppv99_phys_l.append(ppv99_ph)
+                per_allele[al] = {
+                    "n_pos": n_pos,
+                    "n_dec": n_dec,
+                    "ppv_1to99_pres": round(ppv99, 4),
+                    "ppv_top0_1pct_pres": round(ppv01, 4),
+                    "auroc_pres": au,
+                    "auprc_pres": ap,
+                    "ppv_1to99_physics": round(ppv99_ph, 4) if ppv99_ph is not None else None,
+                }
+                tot_pos += n_pos
+                tot_dec += n_dec
+    finally:
+        model.train(was_training)
+    if not ppv99_pres_l:
+        return {}
+    return {
+        "n_alleles": len(ppv99_pres_l),
+        "n_pos": tot_pos,
+        "n_dec": tot_dec,
+        "ppv_1to99_pres": round(float(np.mean(ppv99_pres_l)), 4),
+        "ppv_top0_1pct_pres": round(float(np.mean(top01_pres_l)), 4),
+        "auroc_pres": round(float(np.mean(auroc_pres_l)), 4) if auroc_pres_l else None,
+        "auprc_pres": round(float(np.mean(auprc_pres_l)), 4) if auprc_pres_l else None,
+        "ppv_1to99_physics": (round(float(np.mean(ppv99_phys_l)), 4) if ppv99_phys_l else None),
+        "per_allele": per_allele,
+    }

@@ -27,7 +27,7 @@ Models endoplasmic-reticulum N-terminal peptide trimming biophysically instead o
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import math
 
@@ -360,6 +360,10 @@ class MechanisticERAPModule(nn.Module):
         self.kd_retention_logit = nn.Parameter(torch.tensor(-1.1, dtype=torch.float32))  # ~0.25
         self.oe_boost_raw = nn.Parameter(torch.tensor(0.5, dtype=torch.float32))  # 1 + ~0.97
 
+        # Running baseline E[log(p_gen)] over known-flank peptides for zero-shortcut missing-flank
+        # marginalization (true protein N-termini keep exact k=0 -> log(1.0) = 0.0!).
+        self.register_buffer("known_flank_log_pgen_ema", torch.tensor(-0.35, dtype=torch.float32))
+
     def _activity_table(self, *, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
         """Map mode codes ``{0: absent/KO, 1: WT, 2: inh, 3: KD, 4: OE}`` to continuous rates."""
         zero = torch.zeros((), device=device, dtype=torch.float32)
@@ -369,13 +373,13 @@ class MechanisticERAPModule(nn.Module):
         oe = 1.0 + F.softplus(self.oe_boost_raw.float())
         return torch.stack([zero, one, inh, kd, oe], dim=0).to(dtype=dtype)
 
-    def _prepare_batch_arrays(
+    def prepare_batch_arrays_cpu(
         self,
         rows: Sequence[Observation],
         *,
-        device: torch.device,
+        pin_memory: bool = False,
     ) -> dict[str, torch.Tensor]:
-        """Vectorized NumPy extraction of intermediate trimming steps ``k = 0..K``."""
+        """Vectorized CPU NumPy extraction of trimming steps ``k = 0..K`` (prefetch-thread safe)."""
         n = len(rows)
         kmax = self.max_precursor_ext
         k1 = kmax + 1
@@ -394,6 +398,7 @@ class MechanisticERAPModule(nn.Module):
         ir_mode = np.zeros(n, dtype=np.int64)
         conc_s = np.ones(n, dtype=np.float32)
         is_cf = np.zeros(n, dtype=np.bool_)
+        n_flank_unknown = np.zeros(n, dtype=np.bool_)
 
         # Build padded full sequence window [f_{-K}..f_{-1}, peptide] for exact body means
         max_pep = max((len(r.peptide) for r in rows), default=1)
@@ -413,7 +418,8 @@ class MechanisticERAPModule(nn.Module):
                 pn1[i] = p_ids[lp - 2] if lp >= 2 else _PAD_IDX
 
             ctx = row.context
-            sn_raw = "" if bool(ctx.n_terminus) else (ctx.source_n or "")
+            is_nterm = bool(ctx.n_terminus)
+            sn_raw = "" if is_nterm else (ctx.source_n or "")
             sn = sn_raw[-kmax:]
             lsn = len(sn)
             if lsn > 0:
@@ -439,41 +445,68 @@ class MechanisticERAPModule(nn.Module):
             ir_mode[i] = st.irap_mode
             conc_s[i] = st.conc_scale
             is_cf[i] = st.is_cell_free_erap
+            n_flank_unknown[i] = (not is_nterm) and (lsn == 0) and (not st.is_cell_free_erap)
             if st.is_cell_free_erap:
                 exact_k[i] = lsn
             if len(st.erap1_poly_residues) == _N_POLY_SITES:
                 rb = np.frombuffer(st.erap1_poly_residues.encode("ascii"), dtype=np.uint8)
                 poly_idx[i] = _AA_LUT[np.minimum(rb, 127)]
 
+        def _t(arr: np.ndarray) -> torch.Tensor:
+            t = torch.from_numpy(arr)
+            return t.pin_memory() if pin_memory else t
+
         return {
-            "p1": torch.from_numpy(p1).to(device=device),
-            "p2": torch.from_numpy(p2).to(device=device),
-            "p3": torch.from_numpy(p3).to(device=device),
-            "pn1": torch.from_numpy(pn1).to(device=device),
-            "pn": torch.from_numpy(pn).to(device=device),
-            "seq_buf": torch.from_numpy(seq_buf).to(device=device),
-            "pep_lens": torch.from_numpy(pep_lens).to(device=device),
-            "len_k": torch.from_numpy(len_k).to(device=device),
-            "avail_mask": torch.from_numpy(avail_mask).to(device=device),
-            "exact_k": torch.from_numpy(exact_k).to(device=device),
-            "poly_idx": torch.from_numpy(poly_idx).to(device=device),
-            "e1_mode": torch.from_numpy(e1_mode).to(device=device),
-            "e2_mode": torch.from_numpy(e2_mode).to(device=device),
-            "ir_mode": torch.from_numpy(ir_mode).to(device=device),
-            "conc_scale": torch.from_numpy(conc_s).to(device=device),
-            "is_cell_free": torch.from_numpy(is_cf).to(device=device),
+            "p1": _t(p1),
+            "p2": _t(p2),
+            "p3": _t(p3),
+            "pn1": _t(pn1),
+            "pn": _t(pn),
+            "seq_buf": _t(seq_buf),
+            "pep_lens": _t(pep_lens),
+            "len_k": _t(len_k),
+            "avail_mask": _t(avail_mask),
+            "exact_k": _t(exact_k),
+            "poly_idx": _t(poly_idx),
+            "e1_mode": _t(e1_mode),
+            "e2_mode": _t(e2_mode),
+            "ir_mode": _t(ir_mode),
+            "conc_scale": _t(conc_s),
+            "is_cell_free": _t(is_cf),
+            "n_flank_unknown": _t(n_flank_unknown),
         }
 
-    def compute_row_kinetics(
+    def _prepare_batch_arrays(
         self,
         rows: Sequence[Observation],
         *,
         device: torch.device,
+    ) -> dict[str, torch.Tensor]:
+        """Vectorized NumPy extraction of intermediate trimming steps ``k = 0..K``."""
+        cpu_arrs = self.prepare_batch_arrays_cpu(rows, pin_memory=False)
+        return {k: v.to(device=device) for k, v in cpu_arrs.items()}
+
+    def compute_row_kinetics(
+        self,
+        rows: Sequence[Observation] | Mapping[str, torch.Tensor],
+        *,
+        device: torch.device,
         dtype: torch.dtype,
     ) -> dict[str, torch.Tensor]:
-        """Compute per-step trimming rates, epitope generation, and cell-free digest logits."""
-        arrs = self._prepare_batch_arrays(rows, device=device)
-        n = len(rows)
+        """Compute per-step trimming rates, epitope generation, and cell-free digest logits.
+
+        Accepts either ``Sequence[Observation]`` or pre-collated tensor dicts produced on a
+        background CPU prefetch thread via ``prepare_batch_arrays_cpu()`` (0 ms GPU Python).
+        """
+        if isinstance(rows, Mapping):
+            arrs = {
+                k: (v if v.device == device else v.to(device=device, non_blocking=True))
+                for k, v in rows.items()
+            }
+            n = int(arrs["pep_lens"].size(0))
+        else:
+            arrs = self._prepare_batch_arrays(rows, device=device)
+            n = len(rows)
         kmax = self.max_precursor_ext
         k1 = kmax + 1
 
@@ -599,6 +632,15 @@ class MechanisticERAPModule(nn.Module):
             dtype=dtype
         ) + self.cell_free_logit_bias.to(device=device, dtype=dtype)
 
+        if self.training and "n_flank_unknown" in arrs:
+            known_cellular = (~arrs["n_flank_unknown"]) & (~arrs["is_cell_free"])
+            if bool(known_cellular.any()):
+                with torch.no_grad():
+                    cur_mean = torch.log(p_gen.detach().float()[known_cellular]).mean()
+                    ema_buf = self.known_flank_log_pgen_ema
+                    assert isinstance(ema_buf, torch.Tensor)
+                    ema_buf.mul_(0.95).add_(cur_mean.to(device=ema_buf.device) * 0.05)
+
         return {
             "lam_erap1": lam_e1,  # (N, K+1)
             "lam_erap2": lam_e2,  # (N, K+1)
@@ -611,6 +653,7 @@ class MechanisticERAPModule(nn.Module):
             "epitope_generation": p_gen,  # (N,)
             "cell_free_logit": cf_logit,  # (N,)
             "is_cell_free_erap": arrs["is_cell_free"],  # (N,) bool
+            "n_flank_unknown": arrs["n_flank_unknown"],  # (N,) bool
         }
 
     @staticmethod
@@ -670,9 +713,15 @@ class MechanisticERAPModule(nn.Module):
         eff_gate = class1_gate * c_endog.to(dtype=dt)
 
         alpha = F.softplus(self.pres_scale_raw).to(device=dev, dtype=dt)
-        log_net = torch.log(c_p_gen.float()).to(dtype=dt) + torch.log(p_survive.float()).to(
-            dtype=dt
-        )
+        log_p_gen = torch.log(c_p_gen.float()).to(dtype=dt)
+        n_flk_unk = row_kinetics.get("n_flank_unknown")
+        if isinstance(n_flk_unk, torch.Tensor):
+            c_unk = n_flk_unk.index_select(0, cand_row_t)
+            ema_buf = self.known_flank_log_pgen_ema
+            assert isinstance(ema_buf, torch.Tensor)
+            base_lp = ema_buf.to(device=dev, dtype=dt).expand_as(log_p_gen)
+            log_p_gen = torch.where(c_unk, base_lp, log_p_gen)
+        log_net = log_p_gen + torch.log(p_survive.float()).to(dtype=dt)
         delta_pres = eff_gate * alpha * log_net
         return {
             "delta_pres": delta_pres,

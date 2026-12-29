@@ -348,6 +348,7 @@ class CollatedV8Batch:
     assays: CollatedAssayInputs
     binding: CollatedBindingPairs
     groups: CollatedEndpointGroups | None
+    erap_arrays: dict[str, torch.Tensor] | None = None
 
     def to(self, device: torch.device | str, *, non_blocking: bool = False) -> CollatedV8Batch:
         return CollatedV8Batch(
@@ -365,6 +366,14 @@ class CollatedV8Batch:
             groups=(
                 self.groups.to(device=device, non_blocking=non_blocking)
                 if self.groups is not None
+                else None
+            ),
+            erap_arrays=(
+                {
+                    k: v.to(device=device, non_blocking=non_blocking)
+                    for k, v in self.erap_arrays.items()
+                }
+                if self.erap_arrays is not None
                 else None
             ),
         )
@@ -1135,6 +1144,11 @@ def collate_observations_to_v8_batch(
             mhc4d_surf_ins=mhc4d_surf_ins_t,
         ),
         groups=groups,
+        erap_arrays=(
+            model.erap_kinetics.prepare_batch_arrays_cpu(rows, pin_memory=pin_memory)
+            if (getattr(model, "erap_kinetics", None) is not None and n > 0)
+            else None
+        ),
     )
 
 

@@ -4714,11 +4714,13 @@ def _classify_v8_param(
         "pos_energy_",
         "allele_pool_",
         "bind_fuse.",
+        "binding_readout_mlp.",
     )
     ms_ded_prefixes = (
         "ms_backbone.",
         "ms_seq_encoder.",
         "lab_digestion_head.",
+        "ms_biophys_layer.",
     )
     q14_prefixes = (
         "flank_",
@@ -4742,7 +4744,9 @@ def _classify_v8_param(
         return ("scalar", True)
     if decouple_bilinear and "direct_bilinear." in name:
         return ("bilinear", True)
-    is_ms_axis = name.startswith(("output_types.ms_axis_emb.", "output_types.ms_axis_proj."))
+    is_ms_axis = name.startswith(
+        ("output_types.ms_axis_emb.", "output_types.ms_axis_proj.", "ms_biophys_layer.weights.")
+    )
     no_wd = (not is_ms_axis) and (
         p.ndim < 2
         or name.endswith(".bias")

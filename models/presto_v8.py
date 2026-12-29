@@ -90,6 +90,7 @@ from .imgt_groove import (
 from .ms_assay import (
     MS_ASSAY_AXES,
     MS_ASSAY_VOCAB,
+    MSAssayLayer,
     canonicalize_ms_assay_context,
     infer_ms_acquisition_paradigm,
 )
@@ -126,6 +127,7 @@ VALID_Q0_ARCHS: tuple[str, ...] = (
 VALID_READOUT_MODES: tuple[str, ...] = (
     "shared_film",
     "split_linear",
+    "binding_mlp",
 )
 VALID_GROOVE_GRID_MODES: tuple[str, ...] = ("resample", *VALID_V8_IMGT_GRID_MODES)
 VALID_REGISTER_FREE_ENERGY_MODES: tuple[str, ...] = (
@@ -133,6 +135,7 @@ VALID_REGISTER_FREE_ENERGY_MODES: tuple[str, ...] = (
     "occupancy_weighted_pocket_energy",
     "full_register_free_energy",
     "frozen_steric_free_energy",
+    "exact_equilibrium_partition",
 )
 
 
@@ -711,6 +714,7 @@ class _DirectPocketBilinearModule(nn.Module):
         n_grid: int,
         rank: int = 16,
         openness_gated: bool = False,
+        cooperative_energy: bool = False,
     ) -> None:
         super().__init__()
         self.d_model = int(d_model)
@@ -718,6 +722,7 @@ class _DirectPocketBilinearModule(nn.Module):
         self.n_grid = int(n_grid)
         self.rank = int(rank)
         self.openness_gated = bool(openness_gated)
+        self.cooperative_energy = bool(cooperative_energy)
         self.pep_emb = nn.Embedding(24, self.rank, padding_idx=0)
         self.mhc_emb = nn.Embedding(IMGT_AA_VOCAB_SIZE, self.rank)
         nn.init.normal_(self.pep_emb.weight, std=0.25)
@@ -736,6 +741,18 @@ class _DirectPocketBilinearModule(nn.Module):
         self.energy_head = nn.Linear(self.n_core_slots, 1)
         nn.init.normal_(self.energy_head.weight, std=0.02)
         nn.init.zeros_(self.energy_head.bias)
+        if self.cooperative_energy:
+            coop_out = nn.Linear(32, 1)
+            nn.init.zeros_(coop_out.weight)
+            nn.init.zeros_(coop_out.bias)
+            self.energy_coop_mlp: nn.Sequential | None = nn.Sequential(
+                nn.LayerNorm(self.n_core_slots),
+                nn.Linear(self.n_core_slots, 32),
+                nn.GELU(),
+                coop_out,
+            )
+        else:
+            self.energy_coop_mlp = None
         if self.openness_gated:
             self.energy_head_open: nn.Linear | None = nn.Linear(self.n_core_slots, 1)
             with torch.no_grad():
@@ -782,6 +799,8 @@ class _DirectPocketBilinearModule(nn.Module):
             e_ch = (1.0 - oa) * e_c + oa * e_o
         else:
             e_ch = self.energy_head(e_m).squeeze(-1).float()
+        if self.energy_coop_mlp is not None:
+            e_ch = e_ch + self.energy_coop_mlp(e_m).squeeze(-1).float()
         return z_ch, e_ch
 
     def _direct_bilinear_eager_impl(
@@ -1622,9 +1641,13 @@ class _SlidingRegisterBindingHead(nn.Module):
             self.boltzmann_detached_geom = (
                 self.register_free_energy_mode == "frozen_steric_free_energy"
             )
+            self.exact_equilibrium_partition = (
+                self.register_free_energy_mode == "exact_equilibrium_partition"
+            )
         else:
             self.boltzmann_em_energy = bool(boltzmann_em_energy)
             self.boltzmann_detached_geom = bool(boltzmann_detached_geom)
+            self.exact_equilibrium_partition = False
             if self.boltzmann_detached_geom:
                 self.register_free_energy_mode = "frozen_steric_free_energy"
             elif self.boltzmann_em_energy:
@@ -1673,6 +1696,7 @@ class _SlidingRegisterBindingHead(nn.Module):
                 n_grid=self.n_grid,
                 rank=int(direct_bilinear_rank),
                 openness_gated=self.openness_gated_direct_bilinear,
+                cooperative_energy=self.exact_equilibrium_partition,
             )
             if self.direct_pocket_bilinear
             else None
@@ -1850,7 +1874,21 @@ class _SlidingRegisterBindingHead(nn.Module):
             nn.Dropout(dropout),
             nn.Linear(self.d_model, self.d_model),
         )
-        self.cand_energy_head = nn.Linear(self.d_model, 1)
+        if self.exact_equilibrium_partition:
+            # Unified nonlinear per-register binding free-energy MLP (d -> d -> 1) operating
+            # BEFORE register pooling across core + pocket + rim-PFR representations.
+            e_out = nn.Linear(self.d_model, 1)
+            nn.init.normal_(e_out.weight, std=0.02)
+            nn.init.zeros_(e_out.bias)
+            self.cand_energy_head: nn.Module = nn.Sequential(
+                nn.LayerNorm(self.d_model),
+                nn.Linear(self.d_model, self.d_model),
+                nn.GELU(),
+                nn.Dropout(dropout),
+                e_out,
+            )
+        else:
+            self.cand_energy_head = nn.Linear(self.d_model, 1)
         if self.openness_gated_direct_bilinear:
             # Zero-at-overhang-0 direct PFR & flank-length energy residual for open grooves
             self.pfr_energy_head: nn.Linear | None = nn.Linear(2 * self.d_model + 2, 1, bias=False)
@@ -1940,8 +1978,14 @@ class _SlidingRegisterBindingHead(nn.Module):
         # while staying near-identity across the entire physical range ([-3.5, +3.5]).
         kappa_n_raw = 8.0 * torch.tanh(raw[:, 0] / 8.0)
         kappa_c_raw = 8.0 * torch.tanh(raw[:, 1] / 8.0)
-        kappa_n = F.softplus(kappa_n_raw)
-        kappa_c = F.softplus(kappa_c_raw)
+        if self.exact_equilibrium_partition:
+            # Exact-zero-floor open-groove wall: open ends (kappa_raw < 0) have exact 0.0 wall
+            # penalty AND exact 0.0 wall-closing gradient from non-binding long peptides!
+            kappa_n = F.relu(kappa_n_raw)
+            kappa_c = F.relu(kappa_c_raw)
+        else:
+            kappa_n = F.softplus(kappa_n_raw)
+            kappa_c = F.softplus(kappa_c_raw)
         w0 = 6.0 + 4.0 * torch.sigmoid(raw[:, 2])  # centered at 8.0 (9 residues)
         gamma_short = F.softplus(6.0 * torch.tanh(raw[:, 3] / 6.0))
         gamma_long = F.softplus(6.0 * torch.tanh(raw[:, 4] / 6.0))
@@ -1981,7 +2025,11 @@ class _SlidingRegisterBindingHead(nn.Module):
         g_u = self.groove_geometry(g_ctx_u, g_grid)
         g_n_rim_u = self.groove_n_rim(g_ctx_u) if self.groove_n_rim is not None else None
         g_c_rim_u = self.groove_c_rim(g_ctx_u) if self.groove_c_rim is not None else None
-        if self.boltzmann_em_energy or self.boltzmann_detached_geom:
+        if (
+            self.boltzmann_em_energy
+            or self.boltzmann_detached_geom
+            or self.exact_equilibrium_partition
+        ):
             # Uncapped openness: ~0.03 for closed Class I (+3.5) vs ~0.95 for open Class II (-3.0)
             open_n_u = torch.sigmoid(-g_u["kappa_n_raw"])
             open_c_u = torch.sigmoid(-g_u["kappa_c_raw"])
@@ -2703,29 +2751,50 @@ class _SlidingRegisterBindingHead(nn.Module):
             )
             e_pfr = self.pfr_energy_head(pfr_in).squeeze(-1).float()
             e_pocket_c = e_pocket_c + has_oh * e_pfr
-        e_cand = e_pocket_c - 0.25 * e_geom
-        beta_c = beta_p.float().index_select(0, c_pair_t)
-        neg_scaled_c = -beta_c * e_cand
-        lse_neg, reg_w = _segment_logsumexp_and_softmax(neg_scaled_c, c_pair_t, n_pairs)
-        if self.boltzmann_detached_geom:
-            # Exact thermodynamic free energy with detached geometry & inverse temperature:
-            # preserves true min_r thermodynamic free energy + Class I bulge steric cost AND
-            # exact 0.0 gradient leak into kappa/gamma/beta_p!
-            e_cand_fe = e_pocket_c - 0.25 * e_geom.detach()
-            beta_det_c = beta_c.detach().clamp_min(1e-3)
-            lse_fe, _ = _segment_logsumexp_and_softmax(-beta_det_c * e_cand_fe, c_pair_t, n_pairs)
-            boltzmann_fe = (-lse_fe / beta_p.float().detach().clamp_min(1e-3)).to(dtype=dt)
-        elif self.boltzmann_em_energy:
-            # Exact EM expected pocket energy: identical first-order EM weight w_r on pocket
-            # chemistry (cand_energy_head & direct_bilinear), zero gradient leak into overhang
-            # steric penalties or beta_p, and zero -(1/beta)*H(w) multi-register decoy bias!
-            boltzmann_fe = (
-                torch.zeros((n_pairs,), device=dev, dtype=torch.float32)
-                .index_add_(0, c_pair_t, reg_w.detach() * e_pocket_c)
-                .to(dtype=dt)
+        if self.exact_equilibrium_partition:
+            # Exact equilibrium statistical-mechanics partition function in log10(nM) units:
+            #   g_r = E_chem(r) + DeltaG_steric(r),  DeltaG_steric in [0, 5.0] log10 nM
+            #   w_r = softmax(-ln(10) * g_r),  F_eq = -(1/ln(10)) * logsumexp(-ln(10) * g_r)
+            # Zero class split, zero learnable temperature cheating, zero wall runaway,
+            # and exact responsibility-weighted gradients (dF_eq / dg_r = w_r)!
+            steric_raw = (
+                kn * oh_n
+                + kc * oh_c
+                + g_short * F.relu(-dw_c).pow(2)
+                + g_long * F.relu(dw_c).pow(2)
             )
+            delta_g_steric = 5.0 * torch.tanh(steric_raw / 5.0)
+            e_cand = e_pocket_c + delta_g_steric
+            beta_phys = math.log(10.0)
+            neg_scaled_c = -beta_phys * e_cand
+            lse_neg, reg_w = _segment_logsumexp_and_softmax(neg_scaled_c, c_pair_t, n_pairs)
+            boltzmann_fe = (-lse_neg / beta_phys).to(dtype=dt)
         else:
-            boltzmann_fe = (-lse_neg / beta_p.float().clamp_min(1e-3)).to(dtype=dt)
+            e_cand = e_pocket_c - 0.25 * e_geom
+            beta_c = beta_p.float().index_select(0, c_pair_t)
+            neg_scaled_c = -beta_c * e_cand
+            lse_neg, reg_w = _segment_logsumexp_and_softmax(neg_scaled_c, c_pair_t, n_pairs)
+            if self.boltzmann_detached_geom:
+                # Exact thermodynamic free energy with detached geometry & inverse temperature:
+                # preserves true min_r thermodynamic free energy + Class I bulge steric cost AND
+                # exact 0.0 gradient leak into kappa/gamma/beta_p!
+                e_cand_fe = e_pocket_c - 0.25 * e_geom.detach()
+                beta_det_c = beta_c.detach().clamp_min(1e-3)
+                lse_fe, _ = _segment_logsumexp_and_softmax(
+                    -beta_det_c * e_cand_fe, c_pair_t, n_pairs
+                )
+                boltzmann_fe = (-lse_fe / beta_p.float().detach().clamp_min(1e-3)).to(dtype=dt)
+            elif self.boltzmann_em_energy:
+                # Exact EM expected pocket energy: identical first-order EM weight w_r on pocket
+                # chemistry (cand_energy_head & direct_bilinear), zero gradient leak into overhang
+                # steric penalties or beta_p, and zero -(1/beta)*H(w) multi-register decoy bias!
+                boltzmann_fe = (
+                    torch.zeros((n_pairs,), device=dev, dtype=torch.float32)
+                    .index_add_(0, c_pair_t, reg_w.detach() * e_pocket_c)
+                    .to(dtype=dt)
+                )
+            else:
+                boltzmann_fe = (-lse_neg / beta_p.float().clamp_min(1e-3)).to(dtype=dt)
         cand_log_probs = neg_scaled_c - lse_neg.index_select(0, c_pair_t)
         reg_entropy = torch.zeros((n_pairs,), device=dev, dtype=torch.float32).index_add_(
             0, c_pair_t, -(reg_w * cand_log_probs)
@@ -3612,6 +3681,7 @@ class PrestoV8Config:
     erap_max_precursor_ext: int = 8
     wide_flank_conv: bool = False
     separate_lab_digestion: bool = False
+    use_ms_biophys_protocol: bool = False
     conformer_kernel_size: int = 0
     enable_teacher_heads: bool = False
     teacher_names: tuple[str, ...] = (
@@ -5754,6 +5824,9 @@ class PrestoV8(nn.Module):
                         self.config.register_free_energy_mode == "occupancy_weighted_pocket_energy"
                         or self.config.boltzmann_em_energy
                     ),
+                    exact_equilibrium_partition=bool(
+                        self.config.register_free_energy_mode == "exact_equilibrium_partition"
+                    ),
                 )
             elif self.q0_arch == "pairformer_sinkhorn":
                 self.q0_pairformer_head = PairformerSinkhornBindingHead(
@@ -6124,8 +6197,33 @@ class PrestoV8(nn.Module):
 
         # Universal Output-Type Embedder + Heteroscedastic Readout (z + e_out + bounded e_mod)
         self.output_types = OutputTypeEmbedder(d)
+        base_readout_mode = (
+            "split_linear"
+            if self.config.readout_mode == "binding_mlp"
+            else self.config.readout_mode
+        )
         self.readout = HeteroscedasticAssayReadout(
-            d, dropout=self.config.dropout, mode=self.config.readout_mode
+            d, dropout=self.config.dropout, mode=base_readout_mode
+        )
+        if self.config.readout_mode == "binding_mlp":
+            # Unified nonlinear residual decoder strictly for binding/stability (zero cross-stage
+            # interference with processing/presentation/MS/recognition, zero class splitting!).
+            b_mlp_out = nn.Linear(d, d)
+            nn.init.zeros_(b_mlp_out.weight)
+            nn.init.zeros_(b_mlp_out.bias)
+            self.binding_readout_mlp: nn.Sequential | None = nn.Sequential(
+                nn.LayerNorm(d),
+                nn.Linear(d, d),
+                nn.GELU(),
+                nn.Dropout(self.config.dropout),
+                b_mlp_out,
+            )
+        else:
+            self.binding_readout_mlp = None
+        # Optional direct biophysical MS protocol bias layer (breaks triple-product saddle point
+        # for Cysteine alkylation/reduction/timing while preserving exact 0.0 at unknown/Step-0!).
+        self.ms_biophys_layer: MSAssayLayer | None = (
+            MSAssayLayer() if self.config.use_ms_biophys_protocol else None
         )
         # Optional V8.6 distinct z_bind-coupled physical binding & stability assay heads:
         # Factored into allele-level shift (z_mhc, full Cheng-Prusoff bound) + small regularized
@@ -7584,6 +7682,22 @@ class PrestoV8(nn.Module):
             mod_bound=1.5,
             prior_bias=b_ms_base_rows,
         )
+        if self.ms_biophys_layer is not None:
+            if coll_d is not None:
+                bio_d = self.ms_biophys_layer.forward_collated(
+                    [r.peptide for r in rows],
+                    coll_d.assays.ms_assay_uniq_keys,
+                    coll_d.assays.row_ms_assay_ids,
+                    device=dev,
+                    dtype=dt,
+                )
+            else:
+                bio_d = self.ms_biophys_layer.forward_batch_flat(
+                    [(r.peptide, r.context.ms_assay) for r in rows],
+                    device=dev,
+                    dtype=dt,
+                )
+            ms_flyability_logit = ms_flyability_logit + 2.0 * torch.tanh(bio_d / 2.0)
 
         cg_fast = coll_d.groups if (coll_d is not None and coll_d.groups is not None) else None
         if cg_fast is not None:
@@ -8092,7 +8206,14 @@ class PrestoV8(nn.Module):
         # Optional Mechanistic Class-I ERAP1/ERAP2 (+ IRAP) sequential trimming module (#280)
         erap_row_kinetics: dict[str, torch.Tensor] | None = None
         if self.erap_kinetics is not None:
-            erap_row_kinetics = self.erap_kinetics.compute_row_kinetics(rows, device=dev, dtype=dt)
+            erap_in = (
+                collated.erap_arrays
+                if (collated is not None and collated.erap_arrays is not None)
+                else rows
+            )
+            erap_row_kinetics = self.erap_kinetics.compute_row_kinetics(
+                erap_in, device=dev, dtype=dt
+            )
             cf_f = erap_row_kinetics["is_cell_free_erap"].to(dtype=dt)
             cf_delta = cf_f * erap_row_kinetics["cell_free_logit"]
             processing_canon_logit = processing_canon_logit + cf_delta
@@ -8215,6 +8336,22 @@ class PrestoV8(nn.Module):
                 mod_bound=1.5,
                 prior_bias=b_ms_base_rows,
             )
+            if self.ms_biophys_layer is not None:
+                if collated is not None:
+                    bio_d = self.ms_biophys_layer.forward_collated(
+                        [r.peptide for r in rows],
+                        collated.assays.ms_assay_uniq_keys,
+                        collated.assays.row_ms_assay_ids,
+                        device=dev,
+                        dtype=dt,
+                    )
+                else:
+                    bio_d = self.ms_biophys_layer.forward_batch_flat(
+                        [(r.peptide, r.context.ms_assay) for r in rows],
+                        device=dev,
+                        dtype=dt,
+                    )
+                ms_flyability_logit = ms_flyability_logit + 2.0 * torch.tanh(bio_d / 2.0)
 
         # Deduplicate (pep, g1, g2, same_chain) and 4D MHC candidates across all rows
         if collated is not None:
@@ -9390,6 +9527,15 @@ class PrestoV8(nn.Module):
                         "b_ms_base_rows": b_ms_base_rows,
                         "e_ms_mod": e_ms_mod,
                         "e_ms_charge": e_ms_charge,
+                        "ms_assay_uniq_keys": (
+                            collated.assays.ms_assay_uniq_keys if collated is not None else None
+                        ),
+                        "row_ms_assay_ids": (
+                            collated.assays.row_ms_assay_ids if collated is not None else None
+                        ),
+                        "row_ms_assays": (
+                            tuple(r.context.ms_assay for r in rows) if collated is None else None
+                        ),
                         "z_enzyme": z_enzyme,
                         "e_proc_canon_t": e_proc_canon_t,
                         "b_proc_canon_t": b_proc_canon_t,
@@ -9713,10 +9859,17 @@ class PrestoV8(nn.Module):
             )
 
         erap_dctx_kin: dict[str, torch.Tensor] | None = None
-        if self.erap_kinetics is not None and sb_d.dctx_erap_obs:
-            erap_dctx_kin = self.erap_kinetics.compute_row_kinetics(
-                sb_d.dctx_erap_obs, device=dev, dtype=dt
-            )
+        erap_dctx_idx: torch.Tensor | None = None
+        if self.erap_kinetics is not None:
+            if sb_d.dctx_erap_arrays is not None and sb_d.dctx_erap_idx is not None:
+                erap_dctx_kin = self.erap_kinetics.compute_row_kinetics(
+                    sb_d.dctx_erap_arrays, device=dev, dtype=dt
+                )
+                erap_dctx_idx = sb_d.dctx_erap_idx
+            elif sb_d.dctx_erap_obs:
+                erap_dctx_kin = self.erap_kinetics.compute_row_kinetics(
+                    sb_d.dctx_erap_obs, device=dev, dtype=dt
+                )
 
         # 5. Stage 3 presentation on U_pres unique (pair, dctx, mhc4d) triples (chunk-safe!)
         p_pair = sb_d.pres_pair_idx
@@ -9808,9 +9961,12 @@ class PrestoV8(nn.Module):
             )
             if self.erap_kinetics is not None and erap_dctx_kin is not None:
                 c_erap_open = _hard_deadzone_open_gate(c_open) if c_open is not None else None
+                erap_cand_t = (
+                    erap_dctx_idx.index_select(0, sl_dctx) if erap_dctx_idx is not None else sl_dctx
+                )
                 c_erap_out = self.erap_kinetics.score_candidates(
                     erap_dctx_kin,
-                    cand_row_t=sl_dctx,
+                    cand_row_t=erap_cand_t,
                     c_kd=c_kd,
                     kd_center=kd_center,
                     c_endog=c_endog,
@@ -9896,6 +10052,32 @@ class PrestoV8(nn.Module):
             mod_bound=1.5,
             prior_bias=b_ms_base_main.index_select(0, dms_row_idx),
         )
+        if self.ms_biophys_layer is not None:
+            dms_peps = [
+                sb_d.decoy_peptides[int(i)] for i in sb_d.dms_decoy_idx.detach().cpu().tolist()
+            ]
+            uk = cache.get("ms_assay_uniq_keys")
+            r_ma_ids = cache.get("row_ms_assay_ids")
+            if uk is not None and isinstance(r_ma_ids, torch.Tensor):
+                dms_bio = self.ms_biophys_layer.forward_collated(
+                    dms_peps,
+                    uk,
+                    r_ma_ids.index_select(0, dms_row_idx),
+                    device=dev,
+                    dtype=dt,
+                )
+            else:
+                r_ma_raw = cache.get("row_ms_assays") or ()
+                dms_rows_cpu = dms_row_idx.detach().cpu().tolist()
+                dms_bio = self.ms_biophys_layer.forward_batch_flat(
+                    [
+                        (dms_peps[k_i], r_ma_raw[int(r_i)] if int(r_i) < len(r_ma_raw) else None)
+                        for k_i, r_i in enumerate(dms_rows_cpu)
+                    ],
+                    device=dev,
+                    dtype=dt,
+                )
+            ms_det_dms = ms_det_dms + 2.0 * torch.tanh(dms_bio / 2.0)
 
         # 7. Exact MIL logmeanexp into [N_pos, K_neg] + additive MS detection logit
         n_pos = int(sb_d.pos_row_indices.numel())
@@ -10002,14 +10184,22 @@ class PrestoV8(nn.Module):
         if not self.config.coupled_boltzmann_kd or boltzmann_fe is None:
             return readout_mu
         fe = boltzmann_fe.to(device=readout_mu.device, dtype=readout_mu.dtype)
+        if self.config.register_free_energy_mode == "exact_equilibrium_partition":
+            # 100% equilibrium partition-function affinity: zero competing linear readout_mu!
+            return prior_bias + fe
         res_b = float(self.config.boltzmann_kd_residual_bound)
         if res_b > 0.0:
             return prior_bias + fe + res_b * torch.tanh((readout_mu - prior_bias) / res_b)
         return readout_mu + fe
 
+    def _decode_binding_latent(self, z_bind: torch.Tensor) -> torch.Tensor:
+        if self.binding_readout_mlp is not None:
+            return z_bind + self.binding_readout_mlp(z_bind)
+        return z_bind
+
     def canonical_kd_from_q0(self, q0_out: Mapping[str, Any]) -> tuple[torch.Tensor, torch.Tensor]:
         """Single source of truth for canonical ``(log10_kd, log_var)`` from Q0 binding outputs."""
-        z_bind_u: torch.Tensor = q0_out["z_bind"]
+        z_bind_u: torch.Tensor = self._decode_binding_latent(q0_out["z_bind"])
         dev, dt = z_bind_u.device, z_bind_u.dtype
         e_kd = self.output_types.embed_canonical("ic50", device=dev, dtype=dt)
         b_kd = self.output_types.prior_bias("ic50", device=dev, dtype=dt)
@@ -10195,6 +10385,7 @@ class PrestoV8(nn.Module):
         open_prob: torch.Tensor | None = None,
         boltzmann_fe: torch.Tensor | None = None,
         kd_canon_mu: torch.Tensor | None = None,
+        _z_decoded: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Single source of truth for equilibrium binding & kinetic/thermal stability readouts."""
         k_n = len(endpoints)
@@ -10202,6 +10393,8 @@ class PrestoV8(nn.Module):
         if k_n == 0:
             z0 = torch.zeros((0,), device=dev, dtype=dt)
             return z0, z0
+        if not _z_decoded:
+            z_b = self._decode_binding_latent(z_b)
         mod_b = float(self.config.binding_mod_bound)
         e_cont = self.output_types.embed_continuous_batch(contexts, device=dev, dtype=dt)
 
@@ -10307,18 +10500,40 @@ class PrestoV8(nn.Module):
                 .expand(len(aff_all_idx), -1)
             )
             b_kd = self.output_types.prior_bias("dissociation_constant", device=dev, dtype=dt)
+            e_cont_aff = e_cont.index_select(0, ii_all)
             base_mu, base_lv = self.readout(
                 z_b.index_select(0, ii_all),
                 e_kd,
-                e_cont.index_select(0, ii_all),
+                e_cont_aff,
                 mod_bound=0.5,
                 prior_bias=b_kd,
             )
-            base_mu = self._apply_boltzmann_kd(
-                base_mu,
-                b_kd,
-                boltzmann_fe.index_select(0, ii_all) if boltzmann_fe is not None else None,
-            )
+            if (
+                self.config.register_free_energy_mode == "exact_equilibrium_partition"
+                and boltzmann_fe is not None
+            ):
+                base_mu_nomod, _ = self.readout(
+                    z_b.index_select(0, ii_all),
+                    e_kd,
+                    None,
+                    mod_bound=0.5,
+                    prior_bias=b_kd,
+                )
+                cont_delta = base_mu - base_mu_nomod
+                base_mu = (
+                    self._apply_boltzmann_kd(
+                        base_mu_nomod,
+                        b_kd,
+                        boltzmann_fe.index_select(0, ii_all),
+                    )
+                    + cont_delta
+                )
+            else:
+                base_mu = self._apply_boltzmann_kd(
+                    base_mu,
+                    b_kd,
+                    boltzmann_fe.index_select(0, ii_all) if boltzmann_fe is not None else None,
+                )
             pos = 0
             for hd, grp in g_aff_by_head.items():
                 m_cnt = len(grp)
@@ -10476,6 +10691,7 @@ class PrestoV8(nn.Module):
                 z_m.index_select(0, ii),
                 assay_methods=[assay_methods[i] for i in g_tm],
                 contexts=[contexts[i] for i in g_tm],
+                _z_decoded=True,
             )
             e_tm = (
                 self.output_types.embed_canonical("tm", device=dev, dtype=dt)
@@ -10500,6 +10716,7 @@ class PrestoV8(nn.Module):
                 open_prob=open_prob.index_select(0, ii) if open_prob is not None else None,
                 boltzmann_fe=boltzmann_fe.index_select(0, ii) if boltzmann_fe is not None else None,
                 kd_canon_mu=kd_canon_mu.index_select(0, ii) if kd_canon_mu is not None else None,
+                _z_decoded=True,
             )
             e_ko = (
                 self.output_types.embed_canonical("koff", device=dev, dtype=dt)
@@ -10524,6 +10741,7 @@ class PrestoV8(nn.Module):
                 open_prob=open_prob.index_select(0, ii) if open_prob is not None else None,
                 boltzmann_fe=boltzmann_fe.index_select(0, ii) if boltzmann_fe is not None else None,
                 kd_canon_mu=kd_canon_mu.index_select(0, ii) if kd_canon_mu is not None else None,
+                _z_decoded=True,
             )
             kd_mu, kd_lv = self._predict_binding_or_stability_batch(
                 ["kd"] * len(g_kon),
@@ -10533,6 +10751,7 @@ class PrestoV8(nn.Module):
                 contexts=[contexts[i] for i in g_kon],
                 open_prob=open_prob.index_select(0, ii) if open_prob is not None else None,
                 boltzmann_fe=boltzmann_fe.index_select(0, ii) if boltzmann_fe is not None else None,
+                _z_decoded=True,
             )
             e_kn = (
                 self.output_types.embed_canonical("kon", device=dev, dtype=dt)

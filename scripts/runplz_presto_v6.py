@@ -2906,6 +2906,8 @@ def run_presto_v6(
     aff_fluor_open_bound: float = 0.5,
     aff_offset_l2_weight: float = 0.0,
     register_free_energy_mode: str = "",
+    readout_mode: str = "split_linear",
+    use_ms_biophys_protocol: bool = False,
     coupled_boltzmann_kd: bool = False,
     boltzmann_kd_residual_bound: float = 0.0,
     boltzmann_em_energy: bool = False,
@@ -3193,7 +3195,7 @@ def run_presto_v6(
         else:
             v8_imode = v8_spec
         extra_id_cfg["v8_q0_arch"] = v8_q0_arch
-        extra_id_cfg["v8_readout_mode"] = "split_linear"
+        extra_id_cfg["v8_readout_mode"] = str(readout_mode or "split_linear")
         extra_id_cfg["v8_param_groups"] = "v84"
     if abs(float(parent_length_fraction) - 0.55) > 1e-6:
         extra_id_cfg["parent_length_fraction"] = float(parent_length_fraction)
@@ -3387,6 +3389,8 @@ def run_presto_v6(
         extra_id_cfg["wide_flank"] = True
     if bool(separate_lab_digestion):
         extra_id_cfg["sep_lab_dig"] = True
+    if bool(use_ms_biophys_protocol):
+        extra_id_cfg["ms_biophys"] = True
     if int(conformer_kernel_size) > 0:
         extra_id_cfg["conf_k"] = int(conformer_kernel_size)
     if int(aux_every_k_steps) > 1:
@@ -4208,15 +4212,49 @@ def run_presto_v6(
             excluded_tool_tags=("netmhciipan_4_3",),
             max_rows=4_096,
         )
-        if v16_native_stability_val or v16_nonoverlap_cls2_ba_val:
+        _a1_va_p = hl_val.streams.get("class1_quantitative_affinity")
+        _a2_va_p = hl_val.streams.get("class2_quantitative_affinity")
+        v16_native_cls1_ba_val: list[Observation] = (
+            list(_a1_va_p.view(list(range(min(len(_a1_va_p), 4_096)))))
+            if (_a1_va_p is not None and len(_a1_va_p) > 0)
+            else []
+        )
+        v16_native_cls2_ba_val: list[Observation] = (
+            list(_a2_va_p.view(list(range(min(len(_a2_va_p), 4_096)))))
+            if (_a2_va_p is not None and len(_a2_va_p) > 0)
+            else []
+        )
+
+        def _sample_native_tcell(pool_tc: Any, max_rows: int = 3_000) -> list[Observation]:
+            if pool_tc is None or len(pool_tc) == 0:
+                return []
+            if len(pool_tc) <= max_rows:
+                return list(pool_tc)
+            step_tc = max(1, len(pool_tc) // max_rows)
+            return list(pool_tc.view(list(range(0, len(pool_tc), step_tc))[:max_rows]))
+
+        v16_native_tcell_i_val: list[Observation] = _sample_native_tcell(
+            hl_val.streams.get("class1_tcell_response"), max_rows=3_000
+        )
+        v16_native_tcell_ii_val: list[Observation] = _sample_native_tcell(
+            hl_val.streams.get("class2_tcell_response"), max_rows=3_000
+        )
+        if (
+            v16_native_stability_val
+            or v16_nonoverlap_cls2_ba_val
+            or v16_native_cls1_ba_val
+            or v16_native_tcell_i_val
+        ):
             print(
-                f"[v6] Hitlist native val panels staged: "
+                f"[v6] Hitlist native Large-N val panels staged: "
+                f"cls1_ba={len(v16_native_cls1_ba_val):,} "
+                f"cls2_ba={len(v16_native_cls2_ba_val):,} "
+                f"nonoverlap_cls2_ba={len(v16_nonoverlap_cls2_ba_val):,} (0% NetMHCIIpan4.3) "
                 f"stability={len(v16_native_stability_val):,} "
-                f"nonoverlap_cls2_ba={len(v16_nonoverlap_cls2_ba_val):,} "
-                f"(0% netmhciipan_4_3 overlap)",
+                f"tcell_I={len(v16_native_tcell_i_val):,} "
+                f"tcell_II={len(v16_native_tcell_ii_val):,}",
                 flush=True,
             )
-        _a1_va_p = hl_val.streams.get("class1_quantitative_affinity")
         cys_gate_binders_val: list[Observation] = []
         if _a1_va_p is not None and len(_a1_va_p) > 0:
             _cys_cand = [
@@ -4280,6 +4318,10 @@ def run_presto_v6(
         structural_registers_val = []
         v16_native_stability_val = []
         v16_nonoverlap_cls2_ba_val = []
+        v16_native_cls1_ba_val = []
+        v16_native_cls2_ba_val = []
+        v16_native_tcell_i_val = []
+        v16_native_tcell_ii_val = []
         cys_gate_binders_val = []
         q1_proc_train, q1_proc_val = ArrowObservationPool.from_parquet_train_val(
             paths["q1_cleave"], min_peptide_len=5
@@ -5716,6 +5758,38 @@ def run_presto_v6(
             flush=True,
         )
 
+    # Large-N unseen-study v16 elution validation suites (1:99 + top-0.1%, test_accessed=False)
+    v16_largen_elut_i_suite: list[dict[str, Any]] = []
+    v16_largen_elut_ii_suite: list[dict[str, Any]] = []
+    if use_hitlist_4table and hl_val is not None:
+        from presto.training.isolated_assay_eval import build_v16_largen_elution_suite
+
+        v16_largen_elut_i_suite = build_v16_largen_elution_suite(
+            hl_val.streams.get("class1_elution_ms"),
+            otf,
+            max_alleles=15,
+            max_pos_per_allele=120,
+            k_neg=99,
+            seed=int(seed) + 101,
+        )
+        v16_largen_elut_ii_suite = build_v16_largen_elution_suite(
+            hl_val.streams.get("class2_elution_ms"),
+            otf,
+            max_alleles=15,
+            max_pos_per_allele=120,
+            k_neg=99,
+            seed=int(seed) + 202,
+        )
+        if v16_largen_elut_i_suite or v16_largen_elut_ii_suite:
+            n_p1 = sum(len(x["positives"]) for x in v16_largen_elut_i_suite)
+            n_p2 = sum(len(x["positives"]) for x in v16_largen_elut_ii_suite)
+            print(
+                f"[v6] Staged Large-N v16 unseen-study elution val suites (1:99): "
+                f"Class I={n_p1:,} pos/{len(v16_largen_elut_i_suite)} alleles, "
+                f"Class II={n_p2:,} pos/{len(v16_largen_elut_ii_suite)} alleles",
+                flush=True,
+            )
+
     # Smart biologically grounded negatives (cosine-decayed ratios, zero train-pos conflict):
     # 1. Causal cross-endpoint biophysical negatives (balanced across ClsI/ClsII/Stab + BS-scaled!)
     _elut_pos_pairs = elut_i.extract_positive_pair_keys(
@@ -5795,7 +5869,7 @@ def run_presto_v6(
             dropout=0.1,
             interaction_mode=v8_imode,
             q0_arch=v8_q0_arch,
-            readout_mode="split_linear",
+            readout_mode=str(readout_mode or "split_linear"),
             dedicated_ms_encoder=bool(dedicated_ms_encoder),
             detach_q5_upstream=bool(detach_q5_upstream),
             distinct_binding_assay_heads=bool(distinct_binding_assay_heads),
@@ -5840,6 +5914,7 @@ def run_presto_v6(
             use_mechanistic_erap_module=bool(use_mechanistic_erap_module),
             wide_flank_conv=bool(wide_flank_conv),
             separate_lab_digestion=bool(separate_lab_digestion),
+            use_ms_biophys_protocol=bool(use_ms_biophys_protocol),
             conformer_kernel_size=int(conformer_kernel_size),
             enable_identity_heads=not bool(use_streamlined_groove_surface),
             enable_teacher_heads=bool(enable_teacher_heads or float(teacher_distill_weight) > 0.0),
@@ -7581,6 +7656,105 @@ def run_presto_v6(
                             f"auprc500={no_c2.get('auprc_500nm')}",
                             flush=True,
                         )
+                if is_v8 and (v16_native_cls1_ba_val or v16_native_cls2_ba_val):
+                    from presto.training.isolated_assay_eval import (
+                        evaluate_nonoverlap_binding_panel,
+                    )
+
+                    if v16_native_cls1_ba_val:
+                        nat_c1 = evaluate_nonoverlap_binding_panel(
+                            model, v16_native_cls1_ba_val, batch_size=256
+                        )
+                        if nat_c1:
+                            v_rec["v16_native_cls1_ba_val"] = nat_c1
+                            print(
+                                f"[v6] step={step} v16 Large-N Class I BA "
+                                f"(n_exact={nat_c1.get('n_exact', 0)}, "
+                                f"alleles={nat_c1.get('n_unique_alleles_exact', 0)}): "
+                                f"rho={nat_c1.get('spearman')} rmse={nat_c1.get('rmse_log10_nm')} "
+                                f"auroc500={nat_c1.get('auroc_500nm')}",
+                                flush=True,
+                            )
+                    if v16_native_cls2_ba_val:
+                        nat_c2 = evaluate_nonoverlap_binding_panel(
+                            model, v16_native_cls2_ba_val, batch_size=256
+                        )
+                        if nat_c2:
+                            v_rec["v16_native_cls2_ba_val"] = nat_c2
+                            print(
+                                f"[v6] step={step} v16 Large-N Class II BA "
+                                f"(n_exact={nat_c2.get('n_exact', 0)}, "
+                                f"alleles={nat_c2.get('n_unique_alleles_exact', 0)}): "
+                                f"rho={nat_c2.get('spearman')} rmse={nat_c2.get('rmse_log10_nm')} "
+                                f"auroc500={nat_c2.get('auroc_500nm')}",
+                                flush=True,
+                            )
+                if is_v8 and (v16_native_tcell_i_val or v16_native_tcell_ii_val):
+                    from presto.training.isolated_assay_eval import evaluate_native_tcell_panel
+
+                    if v16_native_tcell_i_val:
+                        tc1_nat = evaluate_native_tcell_panel(
+                            model, v16_native_tcell_i_val, batch_size=256
+                        )
+                        if tc1_nat:
+                            v_rec["v16_native_tcell_i_val"] = tc1_nat
+                            print(
+                                f"[v6] step={step} v16 Large-N Class I T-cell "
+                                f"(n={tc1_nat.get('n_total', 0)}, "
+                                f"fams={tc1_nat.get('n_families', 0)}): "
+                                f"macro_auroc={tc1_nat.get('macro_auroc')} "
+                                f"macro_auprc={tc1_nat.get('macro_auprc')}",
+                                flush=True,
+                            )
+                    if v16_native_tcell_ii_val:
+                        tc2_nat = evaluate_native_tcell_panel(
+                            model, v16_native_tcell_ii_val, batch_size=256
+                        )
+                        if tc2_nat:
+                            v_rec["v16_native_tcell_ii_val"] = tc2_nat
+                            print(
+                                f"[v6] step={step} v16 Large-N Class II T-cell "
+                                f"(n={tc2_nat.get('n_total', 0)}, "
+                                f"fams={tc2_nat.get('n_families', 0)}): "
+                                f"macro_auroc={tc2_nat.get('macro_auroc')} "
+                                f"macro_auprc={tc2_nat.get('macro_auprc')}",
+                                flush=True,
+                            )
+                if is_v8 and (v16_largen_elut_i_suite or v16_largen_elut_ii_suite):
+                    from presto.training.isolated_assay_eval import evaluate_largen_elution_suite
+
+                    if v16_largen_elut_i_suite:
+                        el1_nat = evaluate_largen_elution_suite(
+                            model, v16_largen_elut_i_suite, batch_size=1024
+                        )
+                        if el1_nat:
+                            v_rec["v16_largen_elution_i_val"] = el1_nat
+                            print(
+                                f"[v6] step={step} v16 Large-N Class I Elution 1:99 "
+                                f"(n_pos={el1_nat.get('n_pos', 0)}/"
+                                f"{el1_nat.get('n_alleles', 0)}al): "
+                                f"ppv99={el1_nat.get('ppv_1to99_pres')} "
+                                f"top0.1%={el1_nat.get('ppv_top0_1pct_pres')} "
+                                f"auprc={el1_nat.get('auprc_pres')} "
+                                f"phys={el1_nat.get('ppv_1to99_physics')}",
+                                flush=True,
+                            )
+                    if v16_largen_elut_ii_suite:
+                        el2_nat = evaluate_largen_elution_suite(
+                            model, v16_largen_elut_ii_suite, batch_size=1024
+                        )
+                        if el2_nat:
+                            v_rec["v16_largen_elution_ii_val"] = el2_nat
+                            print(
+                                f"[v6] step={step} v16 Large-N Class II Elution 1:99 "
+                                f"(n_pos={el2_nat.get('n_pos', 0)}/"
+                                f"{el2_nat.get('n_alleles', 0)}al): "
+                                f"ppv99={el2_nat.get('ppv_1to99_pres')} "
+                                f"top0.1%={el2_nat.get('ppv_top0_1pct_pres')} "
+                                f"auprc={el2_nat.get('auprc_pres')} "
+                                f"phys={el2_nat.get('ppv_1to99_physics')}",
+                                flush=True,
+                            )
                 if is_v8 and structural_registers_val:
                     from presto.training.train_v8 import evaluate_v8_structural_registers
 
@@ -7901,6 +8075,8 @@ def main(
     aff_fluor_open_bound: float = 0.5,
     aff_offset_l2_weight: float = 0.0,
     register_free_energy_mode: str = "",
+    readout_mode: str = "split_linear",
+    use_ms_biophys_protocol: bool = False,
     coupled_boltzmann_kd: bool = False,
     boltzmann_kd_residual_bound: float = 0.0,
     boltzmann_em_energy: bool = False,
@@ -8100,6 +8276,8 @@ def main(
         aff_fluor_open_bound=aff_fluor_open_bound,
         aff_offset_l2_weight=aff_offset_l2_weight,
         register_free_energy_mode=register_free_energy_mode,
+        readout_mode=readout_mode,
+        use_ms_biophys_protocol=use_ms_biophys_protocol,
         coupled_boltzmann_kd=coupled_boltzmann_kd,
         boltzmann_kd_residual_bound=boltzmann_kd_residual_bound,
         boltzmann_em_energy=boltzmann_em_energy,

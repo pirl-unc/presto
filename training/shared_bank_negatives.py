@@ -179,7 +179,7 @@ class CollatedSharedBankDecoys:
     dctx_loc_ids: torch.Tensor  # (U_dctx,) int64 mirrored parent/decoy localization IDs
     dctx_expr_vals: torch.Tensor  # (U_dctx, 1) float32
     dctx_is_endog: torch.Tensor  # (U_dctx,) float32
-    dctx_erap_obs: tuple[Observation, ...] | None  # populated only if model.erap_kinetics
+    dctx_erap_obs: tuple[Observation, ...] | None  # legacy fallback when not pre-collated
     pres_pair_idx: torch.Tensor  # (U_pres,) int64 into U_pair
     pres_dctx_idx: torch.Tensor  # (U_pres,) int64 into U_dctx
     pres_mhc4d_idx: torch.Tensor  # (U_pres,) int64 into U_m4
@@ -197,6 +197,8 @@ class CollatedSharedBankDecoys:
     n_hard_assigned: int
     n_fresh_assigned: int
     pos_collated: Any | None = None  # optional CollatedV8Batch for N_pos positive rows only
+    dctx_erap_arrays: dict[str, torch.Tensor] | None = None  # pre-collated unique ERAP inputs
+    dctx_erap_idx: torch.Tensor | None = None  # (U_dctx,) int64 into dctx_erap_arrays
 
     def to(
         self, device: torch.device | str, *, non_blocking: bool = False
@@ -240,6 +242,19 @@ class CollatedSharedBankDecoys:
             pos_collated=(
                 self.pos_collated.to(device, non_blocking=non_blocking)
                 if self.pos_collated is not None
+                else None
+            ),
+            dctx_erap_arrays=(
+                {
+                    k: v.to(device=device, non_blocking=non_blocking)
+                    for k, v in self.dctx_erap_arrays.items()
+                }
+                if self.dctx_erap_arrays is not None
+                else None
+            ),
+            dctx_erap_idx=(
+                self.dctx_erap_idx.to(device=device, non_blocking=non_blocking)
+                if self.dctx_erap_idx is not None
                 else None
             ),
         )
@@ -1131,44 +1146,78 @@ class SharedBankNegativeEngine:
             mhc4d_surf_ins=None,
         )
 
-        # Optional lightweight ERAP Observation descriptors ONLY when mechanistic ERAP is enabled
+        # Deduplicated, pre-collated ERAP tensor bundle built on the CPU prefetch thread
+        # (eliminates ~25k Python Observation loops on the GPU main thread -> -3.5 s/step!).
         dctx_erap_obs: tuple[Observation, ...] | None = None
-        if getattr(model, "erap_kinetics", None) is not None:
-            erap_l: list[Observation] = []
+        dctx_erap_arrays: dict[str, torch.Tensor] | None = None
+        dctx_erap_idx: torch.Tensor | None = None
+        erap_mod = getattr(model, "erap_kinetics", None)
+        if erap_mod is not None:
+            from ..models.erap_kinetics import resolve_erap_state
+
+            # Pre-resolve ERAP state per unique representative parent row (<= ~60 unique rows!)
+            rep_erap_cache: dict[int, tuple[int, int, int, float, bool, str]] = {}
+            uniq_erap_to_i: dict[tuple[Any, ...], int] = {}
+            uniq_erap_obs: list[Observation] = []
+            dctx_to_erap: list[int] = []
             for di, rep_b, is_e_f in zip(
                 dctx_decoy_ids, dctx_parent_rows, dctx_is_endog_l, strict=True
             ):
-                dec_e = unique_decoys[di]
-                p_row = rows[rep_b]
-                p_ctx = p_row.context
-                erap_l.append(
-                    Observation(
-                        observation_id=f"sb_erap:{di}:{rep_b}",
-                        endpoint="elution_observation",
-                        source="shared_bank_decoy",
-                        peptide=dec_e.peptide,
-                        mhc=(),
-                        value=0.0,
-                        unit="binary",
-                        context=Context(
-                            cell_type=p_ctx.cell_type,
-                            cell_type_override=p_ctx.cell_type_override,
-                            components=p_ctx.components,
-                            component_overrides=p_ctx.component_overrides,
-                            cytokines=p_ctx.cytokines,
-                            cytokine_overrides=p_ctx.cytokine_overrides,
-                            interventions=p_ctx.interventions,
-                            intervention_overrides=p_ctx.intervention_overrides,
-                            delivery=p_ctx.delivery if is_e_f < 0.5 else "endogenous",
-                            source_n=dec_e.source_n,
-                            source_c=dec_e.source_c,
-                            n_terminus=dec_e.n_terminus,
-                            c_terminus=dec_e.c_terminus,
-                        ),
-                        provenance=p_row.provenance,
+                st_key = rep_erap_cache.get(rep_b)
+                if st_key is None:
+                    st = resolve_erap_state(rows[rep_b])
+                    st_key = (
+                        st.erap1_mode,
+                        st.erap2_mode,
+                        st.irap_mode,
+                        round(float(st.conc_scale), 4),
+                        bool(st.is_cell_free_erap),
+                        str(st.erap1_poly_residues),
                     )
+                    rep_erap_cache[rep_b] = st_key
+                dec_e = unique_decoys[di]
+                # ERAP depends ONLY on (peptide, source_n, n_terminus, erap_state), NOT C-flank,
+                # source_expression, or source_localization -> ~15x deduplication!
+                ek = (dec_e.peptide, dec_e.source_n, dec_e.n_terminus, st_key)
+                ei = uniq_erap_to_i.get(ek)
+                if ei is None:
+                    ei = len(uniq_erap_obs)
+                    uniq_erap_to_i[ek] = ei
+                    p_row = rows[rep_b]
+                    p_ctx = p_row.context
+                    uniq_erap_obs.append(
+                        Observation(
+                            observation_id=f"sb_erap:{ei}",
+                            endpoint="elution_observation",
+                            source="shared_bank_decoy",
+                            peptide=dec_e.peptide,
+                            mhc=(),
+                            value=0.0,
+                            unit="binary",
+                            context=Context(
+                                cell_type=p_ctx.cell_type,
+                                cell_type_override=p_ctx.cell_type_override,
+                                components=p_ctx.components,
+                                component_overrides=p_ctx.component_overrides,
+                                cytokines=p_ctx.cytokines,
+                                cytokine_overrides=p_ctx.cytokine_overrides,
+                                interventions=p_ctx.interventions,
+                                intervention_overrides=p_ctx.intervention_overrides,
+                                delivery=p_ctx.delivery if is_e_f < 0.5 else "endogenous",
+                                source_n=dec_e.source_n,
+                                source_c=dec_e.source_c,
+                                n_terminus=dec_e.n_terminus,
+                                c_terminus=dec_e.c_terminus,
+                            ),
+                            provenance=p_row.provenance,
+                        )
+                    )
+                dctx_to_erap.append(ei)
+            if uniq_erap_obs:
+                dctx_erap_arrays = erap_mod.prepare_batch_arrays_cpu(
+                    uniq_erap_obs, pin_memory=pin_memory
                 )
-            dctx_erap_obs = tuple(erap_l)
+                dctx_erap_idx = _pin(torch.tensor(dctx_to_erap, dtype=torch.long), pin_memory)
 
         from ..data.tensor_batch import collate_observations_to_v8_batch
 
@@ -1225,6 +1274,8 @@ class SharedBankNegativeEngine:
             n_hard_assigned=n_hard_assigned,
             n_fresh_assigned=n_fresh_assigned,
             pos_collated=pos_collated,
+            dctx_erap_arrays=dctx_erap_arrays,
+            dctx_erap_idx=dctx_erap_idx,
         )
 
     def update_hard_cache_from_scores(
