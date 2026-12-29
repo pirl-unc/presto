@@ -8,6 +8,7 @@ from statistics import mean, median
 import sys
 import tarfile
 
+import numpy as np
 from reportlab.pdfgen.canvas import Canvas
 
 from compare_attention import ARGS, RESULTS, check
@@ -395,8 +396,8 @@ class GCP(layout.Report):
             'Class II',
             'How much does the benchmark matter?',
             'The public NetMHCIIpan 4.3 training archive contains 1,160 of the 1,170 '
-            'canonical IC50 measurements by peptide and allele. None of those 1,170 peptides '
-            'occur in the G1 quantitative Class II training pool.',
+            'canonical IC50 measurements by peptide and allele. None of the 159 corresponding '
+            'peptides occur in the G1 quantitative Class II training pool.',
         )
         rows = []
         for v in self.rows:
@@ -507,6 +508,124 @@ class GCP(layout.Report):
             stop=797,
         )
 
+    def final_checks(self):
+        """Keep the first evaluation's confidence groups fixed across all later replays."""
+        with np.load(RESULTS / "placement-00500.npz", allow_pickle=False) as first:
+            ids, starts = first["row_index"], first["start"]
+            groups = np.array_split(np.argsort(first["mass"]), 4)
+        low, high = groups[0], groups[-1]
+        history = []
+        for row in self.rows:
+            step = row["step"]
+            with (
+                np.load(RESULTS / f"external-{step:05d}.npz", allow_pickle=False) as scores,
+                np.load(RESULTS / f"placement-{step:05d}.npz", allow_pickle=False) as reg,
+            ):
+                ii = scores["class_id"] == "II"
+                np.testing.assert_array_equal(ids, scores["row_index"][ii])
+                np.testing.assert_array_equal(ids, reg["row_index"])
+                changed = reg["start"] != starts
+                errors = np.abs(scores["assay"][ii] - scores["measured_log10_nm"][ii])
+            history.append(
+                dict(
+                    step=step,
+                    changes=int(changed.sum()),
+                    low_change=float(changed[low].mean()),
+                    high_change=float(changed[high].mean()),
+                    low_error=float(errors[low].mean()),
+                    high_error=float(errors[high].mean()),
+                )
+            )
+        last = history[-1]
+        self.page(
+            "Class II follow-up",
+            "What changed after step 500?",
+            f"Group the {len(ids):,} canonical IC50 rows by how much probability G1 assigned "
+            "to its top start at step 500. Keep the same rows in each group through the last "
+            "checkpoint. The charts show the two outer quartiles.",
+        )
+        self.legend(
+            170, [(f"Lowest confidence  /  {len(low)}", CLAY), (f"Highest  /  {len(high)}", SEA)]
+        )
+        for x, title, key, ymax, scale in [
+            (X, "Start differs from step 500", "change", 0.8, ".0%"),
+            (332, "Mean absolute error, log10 nM", "error", 1.8, ".1f"),
+        ]:
+            self.chart(
+                x,
+                187,
+                262,
+                154,
+                title,
+                [
+                    (CLAY, self.curve(history, "low_" + key)),
+                    (SEA, self.curve(history, "high_" + key)),
+                ],
+                (0, ymax),
+                scale,
+                xticks=self.ticks,
+            )
+        self.para(
+            X,
+            363,
+            f"Across all four groups, {last['changes']} starts changed. The fraction was "
+            f"{last['low_change']:.1%} in the lowest quartile and {last['high_change']:.1%} "
+            "in the highest. Absolute errors converged. These rows lack structural labels, "
+            "so the direction of a change tells us nothing about its correctness.",
+            size=10.2,
+            lead=14,
+            stop=422,
+        )
+        self.section(456, "A separate test of the 500 nM cutoff")
+        panel = json.loads((RESULTS / f"novel-{self.step:05d}.json").read_text())["symmetric_ic50"]
+        g1, ref = panel["assay"], panel["reference"]
+        self.para(
+            X,
+            481,
+            f"Of the {g1['n']} exact IC50 measurements without a shared nine-residue sequence "
+            f"in either affinity training set, {g1['positive']} were at or below 500 nM. "
+            "Both methods use the same threshold without refitting.",
+            size=10.2,
+            lead=14,
+            stop=527,
+        )
+        lines = []
+        for name, d in [("G1", g1), ("NetMHCIIpan 4.3e", ref)]:
+            _, fp, fn, tp = d["confusion_tn_fp_fn_tp"]
+            lines.append(
+                [name, str(tp), str(fp), str(fn), f"{d['precision']:.1%}", f"{d['recall']:.1%}"]
+            )
+        self.table(
+            543,
+            ["Method", "Hits", "False calls", "Misses", "Precision", "Recall"],
+            [143, 60, 90, 75, 96, 84],
+            lines,
+            marks=(0,),
+        )
+        self.note(
+            639,
+            "Better ranking can still mean fewer recovered binders",
+            f"Across thresholds, G1 reached AUPRC {g1['auprc']:.3f} versus {ref['auprc']:.3f}. "
+            "At 500 nM, G1 made fewer false calls and missed more measured binders. "
+            f"RMSE was {g1['rmse']:.2f} versus {ref['rmse']:.2f} log10 nM.",
+        )
+        sensitivity = json.loads((RESULTS / "class2-sensitivity.json").read_text())
+        gap = sensitivity["paired"]["comparisons"]["midpoint"]
+        lower, upper = gap["ci95"]
+        omissions = sensitivity["leave_one_study_out"]
+        changes = [row["final_minus_midpoint"] for row in omissions]
+        self.para(
+            X,
+            753,
+            f"IC50 Spearman improved by {gap['delta']:+.3f} from step 1,500 "
+            f"(paired 95% interval [{lower:+.3f}, {upper:+.3f}]). One study supplied "
+            f"{max(s['removed'] for s in omissions)} rows. Omitting each study in turn gave "
+            f"gains from {min(changes):+.3f} to {max(changes):+.3f}.",
+            size=10.2,
+            lead=14,
+            stop=798,
+        )
+
     def outputs(self):
         self.page(
             "Validation",
@@ -601,5 +720,7 @@ if __name__ == "__main__":
     report.audit_table()
     report.exposure()
     report.outputs()
+    if report.step == 2972:
+        report.final_checks()
     report.c.save()
     print(DEST)

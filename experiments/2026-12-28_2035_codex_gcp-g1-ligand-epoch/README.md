@@ -2,7 +2,22 @@
 
 28 December 2026 · Codex · [Design and budget](../agents/codex/plans/2026-12-28_gcp-ligand-epoch.md) · [Input forensics](../2026-12-28_0907_codex_longer-register-comparison/HANDOFF.md)
 
-The first offline attempt on December 28 verified the training data, then failed during compilation. This run uses G1 at full width with the v16 training release, fixed 6 uniform + 2 same-protein requests + 2 mined negatives per typed positive. G3 completed before the first GCP allocation. TEST and UNC NUT remain sealed throughout development. No fresh evaluation results until the run completes its first validation. This is a corrected reference run, with changed input routing and example traversal. It cannot establish the causal contribution of either change alone.
+**Completed 29 December 2026.** [Training and validation plots](../../output/pdf/presto-gcp-g1.pdf) · [Coverage](results/epoch.json) · [Checkpoint scores](results/trajectory.csv) · [Class II audit](class2.md)
+
+The full 256-wide G1 finished all 2,972 updates after G3 closed on Modal. We changed input routing and the order and coverage of ligand examples together. This run measures their combined performance. Canonical TEST and UNC NUT stayed sealed for model selection.
+
+| Validation measure | Earlier G1, step 3,000 | GCP, step 1,500 | GCP, step 2,972 | GCP, last three median |
+|---|---:|---:|---:|---:|
+| Class I IC50 Spearman | 0.560 | 0.692 | 0.666 | 0.666 |
+| Class II IC50 Spearman | 0.550 | 0.553 | 0.581 | 0.570 |
+| Class I presentation PPV at 1:99 | 48.6% | 50.1% | 51.0% | 51.0% |
+| Class II presentation PPV at 1:99 | 38.3% | 40.0% | 37.5% | 37.5% |
+| Class I presentation PPV at 1:999 | 21.3% | — | 22.5% | — |
+| Class II presentation PPV at 1:999 | 19.2% | — | 20.0% | — |
+
+The paired [final CPU replay](results/external-02972.json) versus the [earlier G1](../2026-12-28_0907_codex_longer-register-comparison/README.md) estimates a Class I IC50 gain of +0.106 [0.046, 0.168] and a less certain Class II gain of +0.031 [−0.003, 0.063]. Intervals resample I/L-collapsed peptide clusters 4,000 times. MHCflurry 2.5 leads on Class I at 0.779. See the [Class II training overlap audit](class2.md) before interpreting the 0.778 NetMHCIIpan result. Rare-event evaluation ran only at steps 2,000 and 2,972.
+
+The final [validation curves](results/curves.json) show 70/70 and 32/32 structural starts. Class II starts were already 32/32 at step 500. The median within-sample MS intensity correlation improved from 0.144 to 0.258, while within-run retention time reached 0.930 and ion mobility reached 0.991 with charge supplied (0.671 without). Same-substrate processing and within-sample NK correlations ended at 0.025 and −0.016. The APC contrast correlation fell from 0.116 at midpoint to 0.073. These scores measure end-to-end predictions. They cannot identify which individual hidden states are responsible.
 
 ## Execution contract
 
@@ -63,7 +78,7 @@ Both workers reached the same memory limit on update seven and completed that up
 
 ## Validation supplement
 
-The [GCP report](../../output/pdf/presto-gcp-g1.pdf) uses [curves.json](results/curves.json) and the archived per-evaluation external panel replays. Regenerate with `python reproduce/gcp_report.py`. To update to the last validated checkpoint, append its local tar path after replaying all snapshots up through that step. The first page separates the larger training objective on every fourth update from the remaining steps. Each logged update includes the same number of primary rows apart from the short final step. The second page uses paired, I/L-clustered validation comparisons. The third reports transfer and contrast readouts separately.
+The [GCP report](../../output/pdf/presto-gcp-g1.pdf) uses [curves.json](results/curves.json) and the archived per-evaluation external panel replays. Regenerate with `python reproduce/gcp_report.py`. To update to the last validated checkpoint, append its local tar path after replaying all snapshots up through that step. The first page separates the larger training objective on every fourth update from the remaining steps. Each logged update includes the same number of primary rows apart from the short final step. The second page uses paired, I/L-clustered validation comparisons. The third examines Class II overlap and placement. The fourth tracks presentation, structural starts, transfer and contrast readouts.
 
 At step 500 the CPU replay measured Class I pooled IC50 Spearman 0.624 for the assay and 0.511 for underlying affinity. The paired difference was +0.112 [0.057, 0.181]. Within the fluorescence subset it was 0.667 versus 0.672 and within the radiometric subset 0.438 versus 0.438. Correcting between-detector offsets can improve the pooled metric while leaving within-detector ranking essentially unchanged. For Class II the corresponding pooled scores were 0.461 and 0.460. The register-start panel was already at 70/70 and 32/32. The small panel saturates well before the model reaches reference-level affinity prediction. At this same point the 4,096-pair APC panel produced nonzero differences but a Spearman of just 0.095.
 
@@ -83,4 +98,10 @@ The worker logged full continuation at step 500 and retained the previous valida
 
 The [input audit](class2.md) and [per-evaluation CSV](results/class2-trajectory.csv) separate the 1,170 historical IC50 measurements from the 676 matched IC50 rows after excluding all shared nine-residue substrings against both quantitative affinity sets. G1 recovered 32/32 structural starts at step 500 and 31/32 at both 1,000 and 1,500. Predicted starts changed more often on the unannotated IC50 data. See [step 1,500](results/placement-01500.json) and [paired comparisons](results/novel-01500.json).
 
-At 03:25 EST the local GCP session required interactive reauthentication. The latest verified post-validation checkpoint was step 1,500 of 2,972. It covers 1,089,169 Class I and 446,831 Class II observations. Retained updates had taken 3.07 trainer hours. No replacement job was requested. The [attempt-nine receipt](results/instance-r9.json) specifies a 31,500-second maximum duration, automatic restart disabled and DELETE at the time limit. The [worker](reproduce/startup.sh) separately requests poweroff at exit. The nominal cap falls at 08:42:58 EST on December 29. This is configuration evidence. Confirm final status, persistent results, VM and disk cleanup after project access is restored. Read the existing results only and do not relaunch.
+### Verified finish and resource accounting
+
+The [worker](results/progress.json) exited successfully at 04:58:52 EST on December 29. The private bucket retained all six post-validation snapshots. The [final summary](results/epoch.json) agrees with every journal entry, including the last 71 primary rows. We verified 3,042,375 distinct primary observations and 30,423,750 comparisons. Of these, 6,084,750 were mined, 5,813,816 were disjoint same-protein draws and 18,525,184 came from the broader proteome, including 270,934 fallbacks. Extra projected or scrambled examples are outside these counts.
+
+Retained updates took **5.64 hours** on one H100, excluding setup, validation, uploads and discarded updates. Removing the first 25 updates of each worker gives a mean of 6.66 seconds and a median of 6.15 seconds. Fitting this schedule into one hour would require at most 1.21 seconds per update including overhead.
+
+The [operation receipts](results/worker-operations.csv) record seven sequential VM allocations and two capacity failures. Summing each VM's lastStartTimestamp through the earlier of guest termination or deletion completion gives 7.31 hours including retries. At the planning rate that is about $35 for compute. Even counting stopped time through deletion gives 11.09 hours, or $93.64 using the conservative $7/hour and $16 overhead allowance. These are estimates. Final billing was unavailable. The last guest shut down at 04:59:35 EST and automatic deletion finished at 08:42:40 EST. Project-wide queries for the run's VM and disk prefix returned no resources. The private checkpoint objects remain available.

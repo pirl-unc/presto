@@ -1,0 +1,46 @@
+{
+  "run_id": "g1_v16_exact_ce8f__M_5.3M__s42__23a756f5",
+  "arch_variant": "v8_sliding_softpocket_fixed__add_proj",
+  "params": 13887049,
+  "steps": 2972,
+  "auto_resumed_from_step": 500,
+  "observed_gpu": "NVIDIA H100 80GB HBM3",
+  "vram_gb": 79.18,
+  "ligand_epoch": {
+    "steps": 2972,
+    "eligible": [
+      2157332,
+      885043
+    ],
+    "unique": [
+      2157332,
+      885043
+    ],
+    "complete": true,
+    "counts": {
+      "primary_positive": 3042375,
+      "primary_other": 0,
+      "whole_protein_disjoint": 5813816,
+      "parent_length_proteome": 10722452,
+      "unified_length_proteome": 7802732,
+      "other_elution_rows": 342831,
+      "hard_mined_proteome": 6084750,
+      "same_protein_fallback": 270934
+    },
+    "plan": "5f8a879f19a8503e7d216399280c6a5a9df6c4d3d55a697bb4f3f557e427012f"
+  },
+  "latest_segment_elapsed_sec": 17457.3,
+  "retained_update_seconds": 20288.154041421993,
+  "median_seconds_after_warmup": 6.152798826000435,
+  "mean_seconds_after_warmup": 6.663202058463036,
+  "last_three_medians": {
+    "ic50_i": 0.6655,
+    "ic50_ii": 0.5702,
+    "hl_rho": 0.505,
+    "cd4_macro_auc": 0.5769,
+    "cd8_macro_auc": 0.6099,
+    "ppv_1to99_I_pres": 0.5095,
+    "ppv_1to99_II_pres": 0.375
+  },
+  "test_accessed": false
+}

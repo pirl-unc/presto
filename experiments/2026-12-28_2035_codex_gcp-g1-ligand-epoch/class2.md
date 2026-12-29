@@ -64,6 +64,29 @@ The [checkpoint trajectory](results/class2-trajectory.csv) shows 32/32 Class II 
 
 At step 1,500, the [symmetric comparison](results/novel-01500.json) reached 0.436 versus 0.327, with a paired difference of +0.109 [0.039, 0.175]. Within-allele rank reached 0.371 versus 0.333. At that checkpoint 61.3% of starts still agreed with step 500. This moving posterior warrants checking predictions within related peptide groups. It provides no independent register labels.
 
+## What changed by the end of the epoch?
+
+The [six checkpoints](results/class2-trajectory.csv) tell different stories depending on the question. The old IC50 score continued climbing, while the stricter panel was similar at steps 2,500 and 2,972. All comparisons below use the final checkpoint selected by the end of the permutation.
+
+| Exact IC50 after excluding nine-residue matches to both affinity sets | G1 at 500 | G1 at 1,500 | G1 at 2,972 | NetMHCIIpan 4.3e BA |
+|---|---:|---:|---:|---:|
+| Spearman | 0.345 | 0.436 | 0.499 | 0.327 |
+| Rank within alleles | 0.274 | 0.371 | 0.436 | 0.333 |
+| Rank within peptides | 0.413 | 0.504 | 0.529 | 0.453 |
+| RMSE in log10 nM | 1.220 | 1.108 | 1.053 | 1.333 |
+| Mean signed error in log10 nM | +0.572 | +0.261 | +0.015 | −0.792 |
+| AUPRC at 500 nM | 0.399 | 0.491 | 0.548 | 0.420 |
+| Precision at 500 nM | 65.0% | 57.5% | 50.7% | 34.0% |
+| Recall at 500 nM | 9.4% | 36.2% | 50.7% | 71.0% |
+
+The [paired analysis](results/class2-sensitivity.json) gives a final Spearman difference of +0.063 [0.019, 0.105] versus the midpoint and +0.172 [0.097, 0.241] versus NetMHCIIpan. One study contributed 338/676 rows. Recomputing the pooled correlation after dropping each PMID in turn kept both differences positive (+0.050 to +0.087 and +0.142 to +0.277, respectively). These ranges describe sensitivity to study composition. Only the bracketed peptide-bootstrap intervals quantify sampling uncertainty, conditional on this seed and study mix.
+
+The [final predictions](results/novel-02972.json) recover 70 of 138 binders with 68 false calls. NetMHCIIpan recovers 98 with 190 false calls. A small mean bias still leaves substantial individual errors. Calibrate on independent data before using the scores to select candidates at a fixed concentration threshold.
+
+**Registers.** At steps 500 and 2,972 the model located all 32 structural Class II starts. On the 1,170 canonical IC50 observations, 503 top starts differed between those checkpoints. Holding the step-500 confidence quartiles fixed, the lowest quartile changed starts on 63.5% of observations and the highest on 19.9%. Mean absolute error dropped from 1.59 to 0.70 and from 1.04 to 0.66 log10 nM in these two groups. Those rows have no register labels. Start uncertainty identifies predictions likely to move. The data cannot tell us if individual shifts corrected an error. See page 5 of the [report](../../output/pdf/presto-gcp-g1.pdf).
+
+**Next comparison.** Retain G1 and the full start distribution. Fix the mixed-assay metadata in one controlled comparison, holding training membership, schedule and negatives fixed. Track the 676-row score, rank within alleles, absolute error and presentation together. Measure structural changes independently. The [expanded validation proposal](https://github.com/pirl-unc/presto/issues/289) would retain eligible excluded families on a separate development panel while preserving the canonical benchmarks.
+
 ## Reproduction
 
 Use the frozen run's source package with only `data/hitlist_v2_loader.py` from revision `10813860`, which adds the external validation selector. The four audit programs here run on CPU. The schema 8 and schema 9 manifests are pinned separately. Keep the validated training and validation data, installed HLA FASTA, local IEDB CSV and licensed executable outside git. The BA and EL scans use SHA-256 verification. The coverage script projects away unrelated tables, then reuses the original affinity loader, hydration, integrity checks and training embargo. The external script requires the actual schema 9 overlap column. No canonical TEST or blind cohort was opened. No additional training or GPU allocation was used.
@@ -73,9 +96,12 @@ Run the following from this directory with the pinned package parent on PYTHONPA
 ```sh
 python3 reproduce/class2_coverage.py --frozen "$FROZEN_V16"
 python3 reproduce/class2_archive.py
+python3 reproduce/compare_external.py "$WORK"/step-*.tar
 python3 reproduce/class2_replay.py "$WORK"/step-*.tar
 python3 reproduce/class2_external.py 500 1000
-python3 reproduce/gcp_report.py
+python3 reproduce/class2_external.py --cached 1500 2000 2500 2972
+python3 reproduce/class2_sensitivity.py
+python3 reproduce/gcp_report.py "$WORK/step-02972.tar"
 ```
 
 Generate the existing external replay for each step before the placement replay. Pass later steps to the external program with `--cached` once the reference scores have been verified. The [reference array](results/class2-reference.npz) and [exposure flags](results/class2-flags.json) follow the filtered validation order, with numeric release observation IDs for alignment. Files named `placement-*.npz` include predictions, posterior summaries and masks. Files named `novel-*.json` contain exact-value regression, threshold metrics, group ranks and paired intervals. Reproduction does not require user or sample identifiers as model features.
