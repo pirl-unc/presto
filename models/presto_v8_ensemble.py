@@ -26,7 +26,14 @@ from torch import nn
 from ..data.ectodomain import STANDARD_RECEPTOR_BUNDLE, ReceptorInput
 from ..data.modular import Observation
 from .binding_interfaces import BINDING_ROLE_NAMES
-from .presto_v8 import PrestoV8, PrestoV8Config, _extract_reg_info_cpu, decode_binding_register
+from .presto_v8 import (
+    PrestoV8,
+    PrestoV8Config,
+    _add_allele_panel,
+    _aggregate_allele_bag_logits,
+    _extract_reg_info_cpu,
+    decode_binding_register,
+)
 
 _Q0_POINT_TENSOR_KEYS: tuple[str, ...] = (
     "pos_w",
@@ -409,6 +416,30 @@ def _ensemble_binding_register_dicts(
     return out_reg
 
 
+def _ensemble_candidates(
+    batches: Sequence[dict[str, Any]],
+    mode: str,
+) -> dict[str, Any]:
+    """Combine aligned candidate scores before choosing alleles or computing nonlinear summaries."""
+    first = batches[0]
+    for field in ("row_cand_spans", "cand_pair_ids", "cand_mhc4d_ids"):
+        if any(b[field] != first[field] for b in batches[1:]):
+            raise ValueError(f"Ensemble candidate alignment differs for {field}")
+    spans = first["row_cand_spans"]
+    result = {
+        k: _ensemble_mean([b[k] for b in batches]) if first[k] is not None else None
+        for k in ("c_pres_mu", "c_pres_phys", "c_obs_mu")
+    }
+    scores = result["c_pres_mu"]
+    weights = None
+    if scores is not None and scores.numel():
+        counts = torch.tensor([end - start for start, end in spans], device=scores.device)
+        segments = torch.repeat_interleave(counts, output_size=scores.numel())
+        _, weights = _aggregate_allele_bag_logits(scores, segments, len(spans), counts, mode)
+        weights = weights.to(scores.dtype)
+    return {**result, "c_pres_weights": weights}
+
+
 class PrestoV8Ensemble(nn.Module):
     """Drop-in multi-seed ensemble over ``PrestoV8`` models for inference & release eval."""
 
@@ -416,6 +447,9 @@ class PrestoV8Ensemble(nn.Module):
         super().__init__()
         if not models:
             raise ValueError("PrestoV8Ensemble requires at least one PrestoV8 member")
+        self.bag_agg_mode = models[0].config.bag_agg_mode
+        if any(m.config.bag_agg_mode != self.bag_agg_mode for m in models):
+            raise ValueError("All ensemble members must share bag_agg_mode")
         self.members = nn.ModuleList(list(models))
         self.eval()
 
@@ -488,11 +522,7 @@ class PrestoV8Ensemble(nn.Module):
             if all(isinstance(o.get("c_delta_wt"), torch.Tensor) for o in outs)
             else None
         )
-        c_pres_mu_ens = (
-            _ensemble_mean([o["c_pres_mu"] for o in outs])
-            if all(isinstance(o.get("c_pres_mu"), torch.Tensor) for o in outs)
-            else None
-        )
+        candidates = _ensemble_candidates(outs, self.bag_agg_mode)
 
         # Aggregate Q0 pair-level predictions, log_vars, geometry, and register posteriors
         q0_ens = _ensemble_q0([o.get("q0") for o in outs])
@@ -529,7 +559,7 @@ class PrestoV8Ensemble(nn.Module):
         cand_pair_ids = list(b0["cand_pair_ids"])
         cand_mhc4d_ids = list(b0["cand_mhc4d_ids"])
         row_best_q0, row_best_sf = _recompute_best_candidates(
-            row_cand_spans, cand_pair_ids, q0_ens, c_pres_mu_ens
+            row_cand_spans, cand_pair_ids, q0_ens, candidates["c_pres_mu"]
         )
 
         # Explicitly construct the ensemble contract (never copying member-0 private latents)
@@ -557,7 +587,7 @@ class PrestoV8Ensemble(nn.Module):
             "c_delta_wt": c_delta_wt_ens,
             "wildtype_loading_residual": c_delta_wt_ens,
             "row_pres_log_var": pres_lv,
-            "c_pres_mu": c_pres_mu_ens,
+            **candidates,
             "row_obs_mu": obs_mu,
             "ms_elution_score": obs_mu,
             "row_obs_log_var": obs_lv,
@@ -607,18 +637,22 @@ class PrestoV8Ensemble(nn.Module):
 
         q0_ens: dict[str, Any] | None = None
         reg_cpu: dict[str, Any] | None = None
-        row_best_q0: list[int] = [-1] * len(rows)
-        cand_pair_ids: list[int] = []
+        ensemble: dict[str, Any] = {}
         if have_batches:
             q0_ens = _ensemble_q0([b.get("q0") for b in all_batches])
-            c_pres_mu_ens = (
-                _ensemble_mean([b["c_pres_mu"] for b in all_batches])
-                if all(isinstance(b.get("c_pres_mu"), torch.Tensor) for b in all_batches)
-                else None
+            candidates = _ensemble_candidates(all_batches, self.bag_agg_mode)
+            spans = all_batches[0]["row_cand_spans"]
+            pair_ids = all_batches[0]["cand_pair_ids"]
+            best_binding, best_pres = _recompute_best_candidates(
+                spans, pair_ids, q0_ens, candidates["c_pres_mu"]
             )
-            cand_pair_ids = list(all_batches[0]["cand_pair_ids"])
-            row_best_q0, _ = _recompute_best_candidates(
-                all_batches[0]["row_cand_spans"], cand_pair_ids, q0_ens, c_pres_mu_ens
+            ensemble = dict(
+                candidates,
+                q0=q0_ens,
+                row_best_q0=best_binding,
+                row_best_sf=best_pres,
+                cand_pair_ids=pair_ids,
+                row_cand_spans=spans,
             )
             reg_cpu = _extract_reg_info_cpu(q0_ens)
 
@@ -649,12 +683,17 @@ class PrestoV8Ensemble(nn.Module):
             member_row_panels = [mp[i] for mp in all_panels]
             combined: dict[str, Any] = {}
             for k in member_row_panels[0]:
+                if have_batches and k in ("alleles", "deconvolution"):
+                    continue
                 if k == "binding_register":
                     if have_batches:
-                        bc_q0 = row_best_q0[i]
+                        bc_q0 = ensemble["row_best_q0"][i]
                         if bc_q0 >= 0 and q0_ens is not None:
                             combined[k] = decode_binding_register(
-                                row.peptide, q0_ens, cand_pair_ids[bc_q0], cached_cpu=reg_cpu
+                                row.peptide,
+                                q0_ens,
+                                ensemble["cand_pair_ids"][bc_q0],
+                                cached_cpu=reg_cpu,
                             )
                         else:
                             combined[k] = None
@@ -664,6 +703,8 @@ class PrestoV8Ensemble(nn.Module):
                         )
                 else:
                     combined[k] = _combine_node([mp[k] for mp in member_row_panels])
+            if have_batches and "alleles" in member_row_panels[0]:
+                _add_allele_panel(combined, row, i, ensemble, reg_cpu, self.bag_agg_mode)
             out_panels.append(combined)
         return out_panels
 

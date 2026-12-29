@@ -5590,6 +5590,67 @@ class _PackedResidues(dict[str, torch.Tensor]):
             self.locations[seq] = (bucket, row)
 
 
+def _add_allele_panel(
+    panel: dict[str, Any],
+    row: Observation,
+    row_index: int,
+    batch: Mapping[str, Any],
+    reg_cpu: Mapping[str, Any] | None,
+    bag_agg_mode: str,
+) -> None:
+    """Decode the same aligned candidate predictions for single and ensemble panels."""
+    start, stop = batch["row_cand_spans"][row_index]
+    if start == stop:
+        return
+    binding = batch["q0"]
+    weights = batch["c_pres_weights"][start:stop]
+    entries: list[dict[str, Any]] = []
+    for local, candidate in enumerate(range(start, stop)):
+        pair = batch["cand_pair_ids"][candidate]
+        mhc = row.mhc[local]
+        provenance = mhc.provenance or {}
+        name = (
+            provenance.get("allele")
+            or provenance.get("mhc_name")
+            or getattr(mhc, "name", None)
+            or f"allele_{local}"
+        )
+        entries.append(
+            {
+                "allele_index": local,
+                "allele": str(name),
+                "canonical_log10_kd": (binding["log10_kd"][pair], binding["log10_kd_logvar"][pair]),
+                "surface_presentation_logit": batch["c_pres_mu"][candidate],
+                "surface_presentation_physics": batch["c_pres_phys"][candidate],
+                "ms_observation_logit": batch["c_obs_mu"][candidate],
+                "presentation_responsibility": weights[local],
+                "binding_register": decode_binding_register(
+                    row.peptide, binding, pair, cached_cpu=reg_cpu
+                ),
+            }
+        )
+    count = len(entries)
+    probs = weights.float().clamp_min(1e-8)
+    entropy = -(probs * probs.log()).sum()
+    norm_entropy = entropy / math.log(count) if count > 1 else torch.zeros_like(entropy)
+    affinities = torch.stack([entry["canonical_log10_kd"][0] for entry in entries]).float()
+    bag_kd = -torch.logsumexp(-math.log(10) * affinities, dim=0) / math.log(10)
+    best_binding = int(batch["row_best_q0"][row_index] - start)
+    panel["alleles"] = entries
+    # Members may choose different winners. Keep the canonical pair and register aligned.
+    panel["binding"]["canonical_kd"] = entries[best_binding]["canonical_log10_kd"]
+    panel["deconvolution"] = {
+        "n_alleles": count,
+        "bag_agg_mode": bag_agg_mode,
+        "best_binding_allele_index": best_binding,
+        "best_presentation_allele_index": int(batch["row_best_sf"][row_index] - start),
+        "top_presentation_responsibility": probs.max().to(weights.dtype),
+        "responsibility_entropy": entropy.to(weights.dtype),
+        "responsibility_norm_entropy": norm_entropy.to(weights.dtype),
+        "bag_log10_kd": bag_kd.to(weights.dtype),
+    }
+
+
 class PrestoV8(nn.Module):
     """Unified, zero-sidecar, sequence-grounded causal latent DAG (Presto V8)."""
 
@@ -11567,80 +11628,7 @@ class PrestoV8(nn.Module):
                     "bulge_excess": gm["bulge_excess"][pi_q0],
                 }
 
-            # First-class per-allele breakdown & allele deconvolution posterior across row.mhc
-            s0_r, s1_r = b["row_cand_spans"][i]
-            c_pres_t = b.get("c_pres_mu")
-            c_phys_t = b.get("c_pres_phys")
-            c_obs_t = b.get("c_obs_mu")
-            c_w_t = b.get("c_pres_weights")
-            per_al_entries: list[dict[str, Any]] = []
-            al_kds: list[torch.Tensor] = []
-            al_ws: list[torch.Tensor] = []
-            for loc_k, c_idx in enumerate(range(s0_r, s1_r)):
-                pi_k = b["cand_pair_ids"][c_idx]
-                m_obj_k = row.mhc[loc_k] if loc_k < len(row.mhc) else None
-                m_prov_k = getattr(m_obj_k, "provenance", None) or {}
-                al_name_k = str(
-                    m_prov_k.get("allele")
-                    or m_prov_k.get("mhc_name")
-                    or getattr(m_obj_k, "name", None)
-                    or f"allele_{loc_k}"
-                )
-                kd_k = q0["log10_kd"][pi_k]
-                al_kds.append(kd_k)
-                w_k = (
-                    c_w_t[c_idx]
-                    if isinstance(c_w_t, torch.Tensor)
-                    else torch.tensor(1.0 / max(1, s1_r - s0_r), device=dev, dtype=dt)
-                )
-                al_ws.append(w_k)
-                per_al_entries.append(
-                    {
-                        "allele_index": loc_k,
-                        "allele": al_name_k,
-                        "canonical_log10_kd": (kd_k, q0["log10_kd_logvar"][pi_k]),
-                        "surface_presentation_logit": (
-                            c_pres_t[c_idx] if isinstance(c_pres_t, torch.Tensor) else p_mu_i
-                        ),
-                        "surface_presentation_physics": (
-                            c_phys_t[c_idx]
-                            if isinstance(c_phys_t, torch.Tensor)
-                            else b["row_log_n_surface_physics"][i]
-                        ),
-                        "ms_observation_logit": (
-                            c_obs_t[c_idx]
-                            if isinstance(c_obs_t, torch.Tensor)
-                            else b["row_obs_mu"][i]
-                        ),
-                        "presentation_responsibility": w_k,
-                        "binding_register": decode_binding_register(
-                            row.peptide, q0, pi_k, cached_cpu=reg_cpu
-                        ),
-                    }
-                )
-            n_al_row = len(per_al_entries)
-            if n_al_row > 0:
-                ws_vec = torch.stack(al_ws, dim=0).float().clamp_min(1e-8)
-                ent_val = -(ws_vec * torch.log(ws_vec)).sum()
-                norm_ent = (
-                    ent_val / math.log(float(n_al_row))
-                    if n_al_row > 1
-                    else torch.zeros_like(ent_val)
-                )
-                kd_vec = torch.stack(al_kds, dim=0).float()
-                ln10 = math.log(10.0)
-                bag_kd = (-torch.logsumexp(-ln10 * kd_vec, dim=0) / ln10).to(dtype=dt)
-                panel["alleles"] = per_al_entries
-                panel["deconvolution"] = {
-                    "n_alleles": n_al_row,
-                    "bag_agg_mode": str(self.config.bag_agg_mode),
-                    "best_binding_allele_index": int(bc_q0 - s0_r),
-                    "best_presentation_allele_index": int(bc_sf - s0_r),
-                    "top_presentation_responsibility": ws_vec.max().to(dtype=dt),
-                    "responsibility_entropy": ent_val.to(dtype=dt),
-                    "responsibility_norm_entropy": norm_ent.to(dtype=dt),
-                    "bag_log10_kd": bag_kd,
-                }
+            _add_allele_panel(panel, row, i, b, reg_cpu, self.config.bag_agg_mode)
             panels.append(panel)
         return panels, b
 

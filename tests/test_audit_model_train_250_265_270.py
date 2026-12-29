@@ -646,6 +646,44 @@ def test_audit_267_ensemble_order_invariance_and_batch_panel_parity(q0_arch: str
             )
 
 
+@pytest.mark.parametrize("mode", ["logmeanexp", "logsumexp", "noisy_or"])
+def test_ensemble_allele_panel_matches_aggregate_candidates(mode: str) -> None:
+    torch.manual_seed(101)
+    cfg = _tiny_cfg(q0_arch="sliding_softpocket", bag_agg_mode=mode)
+    members = [PrestoV8(cfg).eval() for _ in range(2)]
+    row = _elution_intensity_row("dda", 2)
+    # A repeated pair in a later bag must use its own presentation and the shared affinity.
+    rows = [row, replace(row, observation_id="two", mhc=(_dummy_mhc_alt(), row.mhc[0]))]
+    ensemble = PrestoV8Ensemble(members)
+    batch = ensemble.forward_batch(rows, receptors=())
+    panel = ensemble.predict_panel(rows, receptors=())[1]
+    info = panel["deconvolution"]
+    assert info["n_alleles"] == 2 and info["bag_agg_mode"] == mode
+    first, stop = batch["row_cand_spans"][1]
+    scores = batch["c_pres_mu"][first:stop]
+    if mode == "noisy_or":
+        mass = torch.nn.functional.softplus(scores)
+        probs = mass / mass.sum()
+    else:
+        probs = scores.softmax(0)
+    assert info["best_presentation_allele_index"] == int(scores.argmax(dim=0))
+    assert info["best_binding_allele_index"] == batch["row_best_q0"][1] - first
+    torch.testing.assert_close(info["responsibility_entropy"], -(probs * probs.log()).sum())
+    for local, entry in enumerate(panel["alleles"]):
+        cand = first + local
+        pair = batch["cand_pair_ids"][cand]
+        assert entry["allele_index"] == local
+        torch.testing.assert_close(entry["presentation_responsibility"], probs[local])
+        torch.testing.assert_close(entry["surface_presentation_logit"], scores[local])
+        torch.testing.assert_close(entry["ms_observation_logit"], batch["c_obs_mu"][cand])
+        for j, name in enumerate(("log10_kd", "log10_kd_logvar")):
+            torch.testing.assert_close(entry["canonical_log10_kd"][j], batch["q0"][name][pair])
+        assert entry["binding_register"] == decode_binding_register(row.peptide, batch["q0"], pair)
+    chosen = panel["alleles"][info["best_binding_allele_index"]]
+    torch.testing.assert_close(panel["binding"]["canonical_kd"], chosen["canonical_log10_kd"])
+    assert chosen["binding_register"] == panel["binding_register"]
+
+
 # ---------------------------------------------------------------------------
 # #268: Dataset/study/calibration-scoped APC relative centering
 # ---------------------------------------------------------------------------

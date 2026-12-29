@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+
 import torch
 
 from presto.data.modular import (
@@ -422,7 +424,12 @@ def test_forward_collated_exact_output_and_gradient_parity_all_22_endpoints() ->
 
     # 1. Full forward output & parameter-gradient parity (dropout=0.0 -> deterministic!)
     model.train()
-    coll = collate_observations_to_v8_batch(rows, model, compute_receptors=True, training=True)
+    # The ERAP missing-flank baseline changes during every training forward.
+    # Compare the two paths at the same step, including their updated buffers.
+    collated_model = copy.deepcopy(model)
+    coll = collate_observations_to_v8_batch(
+        rows, collated_model, compute_receptors=True, training=True
+    )
 
     model.zero_grad(set_to_none=True)
     out_ref = model.forward_batch(rows, compute_receptors=True)
@@ -437,8 +444,12 @@ def test_forward_collated_exact_output_and_gradient_parity_all_22_endpoints() ->
         name: p.grad.detach().clone() for name, p in model.named_parameters() if p.grad is not None
     }
 
-    model.zero_grad(set_to_none=True)
-    out_col = model.forward_collated(coll)
+    collated_model.zero_grad(set_to_none=True)
+    out_col = collated_model.forward_collated(coll)
+    buffers = dict(collated_model.named_buffers())
+    for name, ref in model.named_buffers():
+        torch.testing.assert_close(buffers[name], ref, atol=1e-5, rtol=0)
+
     loss_col = (
         out_col["primary_mu"].pow(2).mean()
         + 0.25 * out_col["primary_log_var"].pow(2).mean()
@@ -447,7 +458,9 @@ def test_forward_collated_exact_output_and_gradient_parity_all_22_endpoints() ->
     )
     loss_col.backward()
     grads_col = {
-        name: p.grad.detach().clone() for name, p in model.named_parameters() if p.grad is not None
+        name: p.grad.detach().clone()
+        for name, p in collated_model.named_parameters()
+        if p.grad is not None
     }
 
     for k in ("primary_mu", "primary_log_var", "row_pres_mu", "row_obs_mu"):
