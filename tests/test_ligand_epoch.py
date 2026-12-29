@@ -1,0 +1,74 @@
+from collections import Counter
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from presto.data import biology_sequences as catalog
+from presto.data.modular import Observation
+from presto.training.ligand_epoch import LigandEpoch
+
+
+def test_both_pools_exactly_once_across_restart(tmp_path: Path) -> None:
+    sizes = (132, 27)
+    path = tmp_path / "coverage.jsonl"
+    epoch = LigandEpoch(sizes, 14, 42, path)
+    draws = []
+    for step in range(1, epoch.steps + 1):
+        if step == 4:
+            # Prefetch and a later journal append must not advance the checkpoint's cursor.
+            epoch.indices(5)
+            epoch.commit(4, Counter(extra=9), 0.1)
+            epoch = LigandEpoch(sizes, 14, 42, path, start_step=3)
+        draws.append(epoch.indices(step))
+        epoch.commit(step, Counter(rows=sum(map(len, draws[-1]))), 0.1)
+    assert len(path.read_text().splitlines()) == epoch.steps
+    for i, n in enumerate(sizes):
+        assert sorted(np.concatenate([d[i] for d in draws])) == list(range(n))
+    assert epoch.report()["complete"]
+    assert epoch.report()["counts"] == {"rows": sum(sizes)}
+    with pytest.raises(ValueError, match="does not match"):
+        LigandEpoch(sizes, 14, 23, path, start_step=3)
+    with pytest.raises(ValueError, match="order"):
+        epoch.commit(1, Counter(), 0.1)
+
+
+def test_exact_negative_accounting(tmp_path: Path) -> None:
+    from presto.data.ectodomain import resolve_mhc
+
+    a = resolve_mhc("HLA-A*02:01")
+    epoch = LigandEpoch((1, 1), 2, 42, tmp_path / "coverage.jsonl")
+
+    def row(name, method=""):
+        return Observation(
+            observation_id=name,
+            source="s",
+            peptide="SILKETTLA",
+            mhc=(a,),
+            endpoint="elution_observation",
+            unit="binary",
+            value=0.0 if method else 1.0,
+            provenance={"background_method": method, "parent_observation_id": name},
+        )
+
+    batch = [row("a"), row("b")]
+    for p in ("a", "b"):
+        batch.extend(row(p, "unified_length_proteome") for _ in range(7))
+        batch.append(row(p, "whole_protein_disjoint"))
+        batch.extend(row(p, "hard_mined_proteome") for _ in range(2))
+    result = epoch.verify(1, batch, frozenset())
+    assert result["hard_mined_proteome"] == 4
+    assert result["same_protein_fallback"] == 2
+    with pytest.raises(ValueError, match="excluded"):
+        epoch.verify(1, batch, frozenset(["SLLKETTLA"]))
+    with pytest.raises(ValueError, match="Incomplete"):
+        epoch.verify(1, batch[:-1] + [row("a", "hard_mined_proteome")], frozenset())
+
+
+def test_catalog_preflight_rejects_missing_or_partial_assets(monkeypatch) -> None:
+    assert min(catalog.require_training_catalog().values()) > 0
+    monkeypatch.setattr(
+        catalog, "resolve_gene_sequences_offline", lambda name: () if name == "TAP1" else ("AA",)
+    )
+    with pytest.raises(RuntimeError, match="TAP1"):
+        catalog.require_training_catalog()

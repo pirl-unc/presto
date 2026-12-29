@@ -2911,6 +2911,7 @@ def run_presto_v6(
     strict_shard_accounting: bool = True,
     k_uniform_decoys: int = 4,
     k_uniform_final_decoys: int = 4,
+    exact_ligand_batch_size: int = 0,
     hard_decoy_every_k_steps: int = 1,
     hard_decoy_shared_bank_size: int = 0,
     hard_decoy_prefilter_topk: int = 0,
@@ -3291,6 +3292,23 @@ def run_presto_v6(
         extra_id_cfg["untyped_ms"] = True
     if int(k_uniform_decoys) != 8:
         extra_id_cfg["k_unif"] = int(k_uniform_decoys)
+    if exact_ligand_batch_size:
+        if (
+            exact_ligand_batch_size < 1
+            or not is_v8
+            or not hitlist_export_dir
+            or progressive_curriculum
+            or use_shared_bank_negatives
+            or pool_cap_mode != "uncapped"
+            or int(k_hard_cls2_max) >= 0
+            or (k_uniform_decoys, k_uniform_final_decoys, k_hard_final, hard_decoy_every_k_steps)
+            != (6, 6, 2, 1)
+        ):
+            raise ValueError(
+                "Exact ligand traversal requires uncapped Hitlist V8, no progressive "
+                "curriculum or listwise bank, and fixed 6+2+2 decoys mined every step"
+            )
+        extra_id_cfg["exact_ligand_batch_size"] = int(exact_ligand_batch_size)
     if int(hard_decoy_every_k_steps) > 1:
         extra_id_cfg["hnm_every"] = int(hard_decoy_every_k_steps)
     if int(hard_decoy_shared_bank_size) > 0:
@@ -3490,6 +3508,10 @@ def run_presto_v6(
                 hl_export_spec = eff_corpus_vol_dir
                 break
     use_hitlist_4table = bool(hl_export_spec)
+    if use_hitlist_4table and is_v8:
+        from presto.data.biology_sequences import require_training_catalog
+
+        print(f"[v6] APC protein segments {require_training_catalog()}", flush=True)
     # Never silently overlay legacy v14b corpus shards onto a standalone Hitlist v2/4-table export;
     # supplements must be explicitly requested via --supplement-corpus-dir.
     eff_supp_dir = str(supplement_corpus_dir or "").strip().rstrip("/")
@@ -5531,7 +5553,7 @@ def run_presto_v6(
         unified_parent_length_fraction=float(parent_length_fraction),
         class2_parent_length_fraction=float(class2_parent_length_fraction),
         hard_pool_size=int(hard_pool_size),
-        k_hard=0,
+        k_hard=int(k_hard_final) if exact_ligand_batch_size else 0,
         k_uniform_final=eff_k_unif_final,
         k_hard_final=int(k_hard_final),
         k_hard_cls2_max=(int(k_hard_cls2_max) if int(k_hard_cls2_max) >= 0 else None),
@@ -6079,6 +6101,24 @@ def run_presto_v6(
         StageAnchorRegularizer() if (is_v8 and float(stage_anchor_weight) > 0.0) else None
     )
 
+    ligand_epoch = None
+    if exact_ligand_batch_size:
+        from presto.training.ligand_epoch import LigandEpoch
+
+        ligand_epoch = LigandEpoch(
+            (len(elut_i), len(elut_ii)),
+            exact_ligand_batch_size,
+            seed,
+            out_dir / "ligand_epoch.jsonl",
+            start_step=start_step,
+        )
+        if steps != ligand_epoch.steps:
+            raise ValueError(
+                f"Expected {ligand_epoch.steps} steps for "
+                f"{ligand_epoch.sizes} typed ligand rows, got {steps}"
+            )
+        print(f"[v6] Exact ligand traversal {ligand_epoch.report()}", flush=True)
+
     def _build_cpu_step(step: int) -> dict[str, Any]:
         """Pure-CPU step assembly executed on the background prefetch worker."""
         alloc = step_allocator.step_allocation(step)
@@ -6214,7 +6254,7 @@ def run_presto_v6(
             n_tc_ii = ac["class2_tcell_response"]
             n_proc = ac["antigen_processing_cleavage"]
             n_bulk = ac["bulk_proteomics_digests"]
-            n_e2_req = min(n_elut_ii, len(elut_ii))
+            n_e2_req = 0 if ligand_epoch else min(n_elut_ii, len(elut_ii))
             use_mono_e2 = (
                 float(monoallelic_cls2_warmup_frac) > 0.0
                 and len(elut_ii_mono) >= max(32, n_e2_req)
@@ -6363,7 +6403,7 @@ def run_presto_v6(
                 if (untyped_elut_pool is not None and n_elut_untyped > 0)
                 else []
             )
-            n_e1_req = min(n_elut_i, len(elut_i))
+            n_e1_req = 0 if ligand_epoch else min(n_elut_i, len(elut_i))
             if n_e1_req <= 0:
                 elut_i_batch: list[Observation] = []
             elif elut_i_mono_div is not None and elut_i_multi_div is not None:
@@ -6379,6 +6419,10 @@ def run_presto_v6(
                     elut_i_batch = elut_i_multi_div.sample(rng, n_e1_req)
             else:
                 elut_i_batch = _draw_seq(elut_i, n_e1_req, rng, name="elut_i")
+            if ligand_epoch:
+                idx_i, idx_ii = ligand_epoch.indices(step)
+                elut_i_batch = elut_i.materialize_indices(idx_i)
+                elut_ii_batch = elut_ii.materialize_indices(idx_ii)
             raw_batch = (
                 elut_i_batch
                 + elut_ii_batch
@@ -6796,6 +6840,9 @@ def run_presto_v6(
                 k_hard_override=eff_k_hard,
             )
             batch.extend(cached_decoys)
+        ligand_counts = (
+            ligand_epoch.verify(step, batch, otf.excluded_il_keys) if ligand_epoch else None
+        )
         if bool(use_tensor_collation) and is_v8 and collated_batch is None:
             from presto.data.tensor_batch import collate_observations_to_v8_batch
 
@@ -6932,6 +6979,8 @@ def run_presto_v6(
                 )
                 if new_cap == prev_cap and _oom_try >= 2:
                     raise
+        else:
+            raise RuntimeError(f"Exhausted all OOM retries at step {step}")
         step_vram_pk = (
             torch.cuda.max_memory_allocated(hw_profile.device_index) / (1024**3)
             if hw_profile.device_type == "cuda"
@@ -6954,6 +7003,10 @@ def run_presto_v6(
             )
         ema.update(model)
         dt_s = time.monotonic() - t_s
+        if ligand_epoch and ligand_counts is not None:
+            if not metrics.get("gnorm", 0.0) > 0:
+                raise RuntimeError(f"Missing gradient at exact ligand step {step}")
+            ligand_epoch.commit(step, ligand_counts, dt_s)
 
         if step == 1 or step % 25 == 0 or step == steps:
             vram_pk = step_vram_pk
@@ -7467,6 +7520,7 @@ def run_presto_v6(
         "seed": seed,
         "micro_cap": micro_cap,
         "auto_resumed_from_step": start_step if did_auto_resume else 0,
+        **({"ligand_epoch": ligand_epoch.report()} if ligand_epoch else {}),
         "cyclic_epoch_sampling": bool(cyclic_epoch_sampling),
         "scale_aux_with_batch_size": bool(scale_aux_with_batch_size),
         "aux_batch_scale": round(aux_scale, 3),
@@ -7658,6 +7712,7 @@ def main(
     strict_shard_accounting: bool = True,
     k_uniform_decoys: int = 4,
     k_uniform_final_decoys: int = 4,
+    exact_ligand_batch_size: int = 0,
     hard_decoy_every_k_steps: int = 1,
     hard_decoy_shared_bank_size: int = 0,
     hard_decoy_prefilter_topk: int = 0,
@@ -7855,6 +7910,7 @@ def main(
         strict_shard_accounting=strict_shard_accounting,
         k_uniform_decoys=k_uniform_decoys,
         k_uniform_final_decoys=k_uniform_final_decoys,
+        exact_ligand_batch_size=exact_ligand_batch_size,
         hard_decoy_every_k_steps=hard_decoy_every_k_steps,
         hard_decoy_shared_bank_size=hard_decoy_shared_bank_size,
         hard_decoy_prefilter_topk=hard_decoy_prefilter_topk,

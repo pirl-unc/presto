@@ -208,6 +208,19 @@ _NEGATIVE_INTERVENTION_PREFIXES: tuple[str, ...] = (
 )
 
 
+def require_training_catalog() -> dict[str, int]:
+    """Fail before training if packaging silently removed the APC protein inputs."""
+    controls = ("B2M", "TAP1", "IFNG", "CIITA", "HLA_DOA", "HLA_DM")
+    resolved = {name: len(resolve_gene_sequences_offline(name)) for name in controls}
+    missing = [key for key, count in resolved.items() if not count]
+    if missing:
+        raise RuntimeError(
+            f"Missing APC proteins {missing} in {_CATALOG_PATH}. "
+            "Include the runtime catalog in the training package."
+        )
+    return resolved
+
+
 def _segment_sequence(seq: str, max_len: int = 512) -> tuple[str, ...]:
     """Split proteins longer than ``max_len`` into non-truncating domain chunks."""
     if len(seq) <= max_len:
