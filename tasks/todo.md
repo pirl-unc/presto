@@ -13259,6 +13259,8 @@ The initial serial test run during the concurrent Wave J edits had 1,279 passes 
 
 [Plan](../experiments/agents/codex/plans/2026-12-29_measured-sample-comparison.md)
 
-- [ ] Reconcile frozen GCP G1 and Wave K/L measured draws, contrasts and negatives.
-- [ ] Compare validation snapshots at comparable exposure and verify the derived ledger.
-- [ ] Record findings and limitations in the experiment registry.
+- [x] Reconcile frozen GCP G1 and Wave J/K/L measured draws, contrasts and negatives.
+- [x] Compare validation snapshots at comparable exposure and verify the derived ledger.
+- [x] Record findings and limitations in the experiment registry.
+
+**Review.** [Measured-sample report](../experiments/2026-12-29_1148_codex_measured-sample-comparison/README.md) covers 29 snapshots and verifies 2,972 committed G1 primary batches. Estimated exposure differs by 0.66% for K0 at 1,000 and G1 at 2,000. The batch mix, optimizer cadence and negative policy differ. Re-extraction and all derived files reproduced identical checksums. Repository lint, explicit report checks and 18 targeted tests passed.

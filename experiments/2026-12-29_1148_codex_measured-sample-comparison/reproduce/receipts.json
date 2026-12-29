@@ -1,0 +1,870 @@
+{
+  "gcp_unique": {
+    "500": [
+      363056,
+      148944
+    ],
+    "1000": [
+      726112,
+      297888
+    ],
+    "1500": [
+      1089169,
+      446831
+    ],
+    "2000": [
+      1452225,
+      595775
+    ],
+    "2500": [
+      1815282,
+      744718
+    ],
+    "2972": [
+      2157332,
+      885043
+    ]
+  },
+  "references": {
+    "ppv_1to99_I_pres": [
+      "BigMHC_EL",
+      0.555
+    ],
+    "ppv_1to99_II_pres": [
+      "NetMHCIIpan_4.3_EL",
+      0.4333
+    ],
+    "ic50_i": [
+      "NetMHCpan_4.2_BA",
+      0.7584
+    ],
+    "ic50_ii": [
+      "NetMHCIIpan_4.3_BA",
+      0.7779
+    ],
+    "hl_clean74_rho": [
+      "NetMHCstabpan_1.0",
+      0.2903
+    ],
+    "cd8_macro_auc": [
+      "BigMHC_IM",
+      0.6735
+    ]
+  },
+  "runs": {
+    "G1": {
+      "wave": "G",
+      "telemetry": {
+        "n": 120,
+        "fast": [
+          1023
+        ],
+        "qad": [
+          144
+        ],
+        "nested": [
+          95,
+          96
+        ],
+        "apc": [
+          128
+        ],
+        "k": [],
+        "assigned": [
+          0
+        ],
+        "replayed": []
+      },
+      "scores": [
+        {
+          "step": 500,
+          "six": 69.5,
+          "ppv_1to99_I_pres": 0.3548,
+          "ppv_1to99_II_pres": 0.225,
+          "ic50_i": 0.6239,
+          "ic50_ii": 0.4608,
+          "hl_clean74_rho": 0.2001,
+          "cd8_macro_auc": 0.611,
+          "cd4_macro_auc": 0.5445,
+          "exact": 102
+        },
+        {
+          "step": 1000,
+          "six": 81.8,
+          "ppv_1to99_I_pres": 0.4682,
+          "ppv_1to99_II_pres": 0.3,
+          "ic50_i": 0.6746,
+          "ic50_ii": 0.5226,
+          "hl_clean74_rho": 0.2539,
+          "cd8_macro_auc": 0.6275,
+          "cd4_macro_auc": 0.5805,
+          "exact": 101
+        },
+        {
+          "step": 1500,
+          "six": 83.9,
+          "ppv_1to99_I_pres": 0.5006,
+          "ppv_1to99_II_pres": 0.4,
+          "ic50_i": 0.6923,
+          "ic50_ii": 0.5525,
+          "hl_clean74_rho": 0.1881,
+          "cd8_macro_auc": 0.6296,
+          "cd4_macro_auc": 0.5581,
+          "exact": 101
+        },
+        {
+          "step": 2000,
+          "six": 87.0,
+          "ppv_1to99_I_pres": 0.5162,
+          "ppv_1to99_II_pres": 0.4,
+          "ic50_i": 0.6525,
+          "ic50_ii": 0.5592,
+          "hl_clean74_rho": 0.2568,
+          "cd8_macro_auc": 0.6099,
+          "cd4_macro_auc": 0.5663,
+          "exact": 102
+        },
+        {
+          "step": 2500,
+          "six": 87.8,
+          "ppv_1to99_I_pres": 0.504,
+          "ppv_1to99_II_pres": 0.375,
+          "ic50_i": 0.6778,
+          "ic50_ii": 0.5702,
+          "hl_clean74_rho": 0.2721,
+          "cd8_macro_auc": 0.6251,
+          "cd4_macro_auc": 0.5769,
+          "exact": 101
+        },
+        {
+          "step": 2972,
+          "six": 88.1,
+          "ppv_1to99_I_pres": 0.5095,
+          "ppv_1to99_II_pres": 0.375,
+          "ic50_i": 0.6655,
+          "ic50_ii": 0.5813,
+          "hl_clean74_rho": 0.2857,
+          "cd8_macro_auc": 0.603,
+          "cd4_macro_auc": 0.5826,
+          "exact": 102
+        }
+      ],
+      "trajectory_sha256": "0331442847d84f1a96c1b6622de38dc26f890146f4429157dc67417dcfbd0d1a"
+    },
+    "J0": {
+      "wave": "J",
+      "telemetry": {
+        "n": 21,
+        "fast": [
+          1023
+        ],
+        "qad": [
+          144
+        ],
+        "nested": [
+          96
+        ],
+        "apc": [
+          128
+        ],
+        "k": [],
+        "assigned": [
+          0
+        ],
+        "replayed": []
+      },
+      "scores": [
+        {
+          "step": 250,
+          "six": 65.6,
+          "ppv_1to99_I_pres": 0.299,
+          "ppv_1to99_II_pres": 0.1417,
+          "ic50_i": 0.5481,
+          "ic50_ii": 0.4436,
+          "hl_clean74_rho": 0.2524,
+          "cd8_macro_auc": 0.6137,
+          "cd4_macro_auc": 0.4983,
+          "exact": 101
+        },
+        {
+          "step": 500,
+          "six": 73.0,
+          "ppv_1to99_I_pres": 0.4154,
+          "ppv_1to99_II_pres": 0.2,
+          "ic50_i": 0.601,
+          "ic50_ii": 0.4684,
+          "hl_clean74_rho": 0.2476,
+          "cd8_macro_auc": 0.6207,
+          "cd4_macro_auc": 0.5352,
+          "exact": 102
+        }
+      ],
+      "trajectory_sha256": "106bb3be0e417aec4c76610e47a3ebee4c294673eb125ffd887a6e261fd59665"
+    },
+    "J1": {
+      "wave": "J",
+      "telemetry": {
+        "n": 21,
+        "fast": [
+          1023
+        ],
+        "qad": [
+          144
+        ],
+        "nested": [
+          96
+        ],
+        "apc": [
+          128
+        ],
+        "k": [
+          50
+        ],
+        "assigned": [
+          50250
+        ],
+        "replayed": [
+          0,
+          8038,
+          8040
+        ]
+      },
+      "scores": [
+        {
+          "step": 250,
+          "six": 62.0,
+          "ppv_1to99_I_pres": 0.2807,
+          "ppv_1to99_II_pres": 0.1,
+          "ic50_i": 0.4627,
+          "ic50_ii": 0.4,
+          "hl_clean74_rho": 0.2758,
+          "cd8_macro_auc": 0.6128,
+          "cd4_macro_auc": 0.5164,
+          "exact": 100
+        },
+        {
+          "step": 500,
+          "six": 79.1,
+          "ppv_1to99_I_pres": 0.444,
+          "ppv_1to99_II_pres": 0.2417,
+          "ic50_i": 0.6033,
+          "ic50_ii": 0.503,
+          "hl_clean74_rho": 0.3026,
+          "cd8_macro_auc": 0.6082,
+          "cd4_macro_auc": 0.4919,
+          "exact": 102
+        }
+      ],
+      "trajectory_sha256": "0ef2b088d8d5682da260e8327d18a84eeb79c73d1bb58a4bdb18b2c0d7c7f275"
+    },
+    "J2": {
+      "wave": "J",
+      "telemetry": {
+        "n": 21,
+        "fast": [
+          1023
+        ],
+        "qad": [
+          144
+        ],
+        "nested": [
+          96
+        ],
+        "apc": [
+          128
+        ],
+        "k": [
+          64
+        ],
+        "assigned": [
+          64320
+        ],
+        "replayed": [
+          0,
+          10046,
+          10050
+        ]
+      },
+      "scores": [
+        {
+          "step": 250,
+          "six": 64.4,
+          "ppv_1to99_I_pres": 0.3632,
+          "ppv_1to99_II_pres": 0.125,
+          "ic50_i": 0.5114,
+          "ic50_ii": 0.3887,
+          "hl_clean74_rho": 0.2447,
+          "cd8_macro_auc": 0.6089,
+          "cd4_macro_auc": 0.5054,
+          "exact": 101
+        },
+        {
+          "step": 500,
+          "six": 75.9,
+          "ppv_1to99_I_pres": 0.4626,
+          "ppv_1to99_II_pres": 0.2167,
+          "ic50_i": 0.5386,
+          "ic50_ii": 0.4733,
+          "hl_clean74_rho": 0.2898,
+          "cd8_macro_auc": 0.6085,
+          "cd4_macro_auc": 0.5265,
+          "exact": 102
+        }
+      ],
+      "trajectory_sha256": "136e9bf70e89e02028fa0713741745d36eb38241c1aac6deb2e4cadf12ff898d"
+    },
+    "J3": {
+      "wave": "J",
+      "telemetry": {
+        "n": 21,
+        "fast": [
+          1023
+        ],
+        "qad": [
+          144
+        ],
+        "nested": [
+          96
+        ],
+        "apc": [
+          128
+        ],
+        "k": [
+          50
+        ],
+        "assigned": [
+          50250
+        ],
+        "replayed": [
+          0,
+          8038,
+          8040
+        ]
+      },
+      "scores": [
+        {
+          "step": 250,
+          "six": 70.1,
+          "ppv_1to99_I_pres": 0.3337,
+          "ppv_1to99_II_pres": 0.2167,
+          "ic50_i": 0.5076,
+          "ic50_ii": 0.398,
+          "hl_clean74_rho": 0.3024,
+          "cd8_macro_auc": 0.5958,
+          "cd4_macro_auc": 0.4967,
+          "exact": 98
+        },
+        {
+          "step": 500,
+          "six": 77.9,
+          "ppv_1to99_I_pres": 0.4226,
+          "ppv_1to99_II_pres": 0.2417,
+          "ic50_i": 0.6274,
+          "ic50_ii": 0.4951,
+          "hl_clean74_rho": 0.2842,
+          "cd8_macro_auc": 0.6144,
+          "cd4_macro_auc": 0.5115,
+          "exact": 101
+        }
+      ],
+      "trajectory_sha256": "6d3730ca682325b396903f998b0dde77684e2672a6b2e6115aa9755bb5019efe"
+    },
+    "J4": {
+      "wave": "J",
+      "telemetry": {
+        "n": 21,
+        "fast": [
+          1023
+        ],
+        "qad": [
+          144
+        ],
+        "nested": [
+          96
+        ],
+        "apc": [
+          128
+        ],
+        "k": [
+          50
+        ],
+        "assigned": [
+          50250
+        ],
+        "replayed": [
+          0,
+          8038,
+          8040
+        ]
+      },
+      "scores": [
+        {
+          "step": 250,
+          "six": 64.8,
+          "ppv_1to99_I_pres": 0.2929,
+          "ppv_1to99_II_pres": 0.1333,
+          "ic50_i": 0.5318,
+          "ic50_ii": 0.4332,
+          "hl_clean74_rho": 0.2652,
+          "cd8_macro_auc": 0.5947,
+          "cd4_macro_auc": 0.4912,
+          "exact": 99
+        },
+        {
+          "step": 500,
+          "six": 73.1,
+          "ppv_1to99_I_pres": 0.4206,
+          "ppv_1to99_II_pres": 0.2667,
+          "ic50_i": 0.5569,
+          "ic50_ii": 0.4764,
+          "hl_clean74_rho": 0.2211,
+          "cd8_macro_auc": 0.6086,
+          "cd4_macro_auc": 0.4994,
+          "exact": 100
+        }
+      ],
+      "trajectory_sha256": "dd29841831830f31c7183204ef32f54ef0aecd8af367b86ef7e87c8d92cd1f12"
+    },
+    "J5": {
+      "wave": "J",
+      "telemetry": {
+        "n": 21,
+        "fast": [
+          1023
+        ],
+        "qad": [
+          144
+        ],
+        "nested": [
+          96
+        ],
+        "apc": [
+          128
+        ],
+        "k": [
+          50
+        ],
+        "assigned": [
+          50250
+        ],
+        "replayed": [
+          0,
+          8038,
+          8040
+        ]
+      },
+      "scores": [
+        {
+          "step": 250,
+          "six": 66.3,
+          "ppv_1to99_I_pres": 0.3498,
+          "ppv_1to99_II_pres": 0.2,
+          "ic50_i": 0.4588,
+          "ic50_ii": 0.416,
+          "hl_clean74_rho": 0.2475,
+          "cd8_macro_auc": 0.6011,
+          "cd4_macro_auc": 0.5148,
+          "exact": 97
+        },
+        {
+          "step": 500,
+          "six": 78.1,
+          "ppv_1to99_I_pres": 0.4087,
+          "ppv_1to99_II_pres": 0.225,
+          "ic50_i": 0.5489,
+          "ic50_ii": 0.4908,
+          "hl_clean74_rho": 0.3362,
+          "cd8_macro_auc": 0.6195,
+          "cd4_macro_auc": 0.5078,
+          "exact": 101
+        }
+      ],
+      "trajectory_sha256": "a5ac11e1d4e2595ae887e3aa9f2818dae7fef65d9a5f19fd9a63d6f42c6483a4"
+    },
+    "J6": {
+      "wave": "J",
+      "telemetry": {
+        "n": 21,
+        "fast": [
+          1023
+        ],
+        "qad": [
+          144
+        ],
+        "nested": [
+          96
+        ],
+        "apc": [
+          128
+        ],
+        "k": [
+          50
+        ],
+        "assigned": [
+          50250
+        ],
+        "replayed": [
+          0,
+          8038,
+          8040
+        ]
+      },
+      "scores": [
+        {
+          "step": 250,
+          "six": 60.9,
+          "ppv_1to99_I_pres": 0.3035,
+          "ppv_1to99_II_pres": 0.1583,
+          "ic50_i": 0.397,
+          "ic50_ii": 0.3841,
+          "hl_clean74_rho": 0.2343,
+          "cd8_macro_auc": 0.6199,
+          "cd4_macro_auc": 0.4913,
+          "exact": 100
+        },
+        {
+          "step": 500,
+          "six": 75.2,
+          "ppv_1to99_I_pres": 0.4109,
+          "ppv_1to99_II_pres": 0.2417,
+          "ic50_i": 0.4743,
+          "ic50_ii": 0.4959,
+          "hl_clean74_rho": 0.2975,
+          "cd8_macro_auc": 0.6248,
+          "cd4_macro_auc": 0.5527,
+          "exact": 102
+        }
+      ],
+      "trajectory_sha256": "7f6098a6a7f5632bbbbb6c0e4f6da54c691a7bcfb46a6cee1ec5de2b1b424cd2"
+    },
+    "J7": {
+      "wave": "J",
+      "telemetry": {
+        "n": 21,
+        "fast": [
+          2049
+        ],
+        "qad": [
+          288
+        ],
+        "nested": [
+          192
+        ],
+        "apc": [
+          256
+        ],
+        "k": [
+          50
+        ],
+        "assigned": [
+          100350
+        ],
+        "replayed": [
+          0,
+          16056
+        ]
+      },
+      "scores": [
+        {
+          "step": 250,
+          "six": 64.5,
+          "ppv_1to99_I_pres": 0.3693,
+          "ppv_1to99_II_pres": 0.175,
+          "ic50_i": 0.4917,
+          "ic50_ii": 0.5009,
+          "hl_clean74_rho": 0.1862,
+          "cd8_macro_auc": 0.5863,
+          "cd4_macro_auc": 0.523,
+          "exact": 102
+        },
+        {
+          "step": 500,
+          "six": 79.4,
+          "ppv_1to99_I_pres": 0.4421,
+          "ppv_1to99_II_pres": 0.275,
+          "ic50_i": 0.6513,
+          "ic50_ii": 0.5139,
+          "hl_clean74_rho": 0.2549,
+          "cd8_macro_auc": 0.6296,
+          "cd4_macro_auc": 0.5688,
+          "exact": 100
+        }
+      ],
+      "trajectory_sha256": "c5801e7f90ae9bd7bcbd192103411b6e69a06f12e5b156dcc6a726d004b390d6"
+    },
+    "K0": {
+      "wave": "K",
+      "telemetry": {
+        "n": 41,
+        "fast": [
+          2049
+        ],
+        "qad": [
+          288
+        ],
+        "nested": [
+          192
+        ],
+        "apc": [
+          256
+        ],
+        "k": [
+          50
+        ],
+        "assigned": [
+          100350
+        ],
+        "replayed": [
+          0,
+          16056
+        ]
+      },
+      "scores": [
+        {
+          "step": 500,
+          "six": 82.5,
+          "ppv_1to99_I_pres": 0.4976,
+          "ppv_1to99_II_pres": 0.3167,
+          "ic50_i": 0.687,
+          "ic50_ii": 0.5132,
+          "hl_clean74_rho": 0.2487,
+          "cd8_macro_auc": 0.6045,
+          "cd4_macro_auc": 0.5598,
+          "exact": 101
+        },
+        {
+          "step": 1000,
+          "six": 87.1,
+          "ppv_1to99_I_pres": 0.481,
+          "ppv_1to99_II_pres": 0.3667,
+          "ic50_i": 0.6561,
+          "ic50_ii": 0.5602,
+          "hl_clean74_rho": 0.3002,
+          "cd8_macro_auc": 0.6003,
+          "cd4_macro_auc": 0.5362,
+          "exact": 102
+        }
+      ],
+      "trajectory_sha256": "947abcd9629b8f7fd0fe305ac0ffc9482ceae81481ebf139df74e832bd3954f3"
+    },
+    "K1": {
+      "wave": "K",
+      "telemetry": {
+        "n": 21,
+        "fast": [
+          2049
+        ],
+        "qad": [
+          288
+        ],
+        "nested": [
+          192
+        ],
+        "apc": [
+          256
+        ],
+        "k": [
+          50
+        ],
+        "assigned": [
+          100350
+        ],
+        "replayed": [
+          0,
+          16056
+        ]
+      },
+      "scores": [
+        {
+          "step": 500,
+          "six": 81.2,
+          "ppv_1to99_I_pres": 0.4601,
+          "ppv_1to99_II_pres": 0.3,
+          "ic50_i": 0.7158,
+          "ic50_ii": 0.5425,
+          "hl_clean74_rho": 0.2279,
+          "cd8_macro_auc": 0.6216,
+          "cd4_macro_auc": 0.5295,
+          "exact": 101
+        }
+      ],
+      "trajectory_sha256": "f13bb8a9c24dcbd7c8bab65bd1860b22c8efc3e546fde5d21b2b439d11180167"
+    },
+    "K2": {
+      "wave": "K",
+      "telemetry": {
+        "n": 21,
+        "fast": [
+          2049
+        ],
+        "qad": [
+          288
+        ],
+        "nested": [
+          192
+        ],
+        "apc": [
+          256
+        ],
+        "k": [
+          50
+        ],
+        "assigned": [
+          100350
+        ],
+        "replayed": [
+          0,
+          16054,
+          16056
+        ]
+      },
+      "scores": [
+        {
+          "step": 500,
+          "six": 85.1,
+          "ppv_1to99_I_pres": 0.4315,
+          "ppv_1to99_II_pres": 0.325,
+          "ic50_i": 0.6994,
+          "ic50_ii": 0.5344,
+          "hl_clean74_rho": 0.3034,
+          "cd8_macro_auc": 0.6244,
+          "cd4_macro_auc": 0.5226,
+          "exact": 100
+        }
+      ],
+      "trajectory_sha256": "2d805817173c9c7e9e10b813e270c238b57f88b775d271a90f65b2ee4c56737d"
+    },
+    "K3": {
+      "wave": "K",
+      "telemetry": {
+        "n": 21,
+        "fast": [
+          2049
+        ],
+        "qad": [
+          288
+        ],
+        "nested": [
+          192
+        ],
+        "apc": [
+          256
+        ],
+        "k": [
+          50
+        ],
+        "assigned": [
+          100350
+        ],
+        "replayed": [
+          0,
+          16056
+        ]
+      },
+      "scores": [
+        {
+          "step": 500,
+          "six": 81.8,
+          "ppv_1to99_I_pres": 0.4454,
+          "ppv_1to99_II_pres": 0.3417,
+          "ic50_i": 0.7055,
+          "ic50_ii": 0.5212,
+          "hl_clean74_rho": 0.2298,
+          "cd8_macro_auc": 0.6245,
+          "cd4_macro_auc": 0.5102,
+          "exact": 102
+        }
+      ],
+      "trajectory_sha256": "a1cf1dd41bdddd3b45baa66b91964aab9b9b1aa267bb33bcbd3992d0c7c97a05"
+    },
+    "K4": {
+      "wave": "K",
+      "telemetry": {
+        "n": 21,
+        "fast": [
+          2049
+        ],
+        "qad": [
+          288
+        ],
+        "nested": [
+          191,
+          192
+        ],
+        "apc": [
+          256
+        ],
+        "k": [
+          50
+        ],
+        "assigned": [
+          100350
+        ],
+        "replayed": [
+          0,
+          16048,
+          16056
+        ]
+      },
+      "scores": [
+        {
+          "step": 500,
+          "six": 86.1,
+          "ppv_1to99_I_pres": 0.4512,
+          "ppv_1to99_II_pres": 0.3167,
+          "ic50_i": 0.7508,
+          "ic50_ii": 0.5095,
+          "hl_clean74_rho": 0.3024,
+          "cd8_macro_auc": 0.6286,
+          "cd4_macro_auc": 0.5112,
+          "exact": 102
+        }
+      ],
+      "trajectory_sha256": "a97f2b32b13895afc6b10e55b2657d1e811fc3ef3850b02b74b576d0c8f41807"
+    },
+    "L0": {
+      "wave": "L",
+      "telemetry": {
+        "n": 21,
+        "fast": [
+          2049
+        ],
+        "qad": [
+          288
+        ],
+        "nested": [
+          192
+        ],
+        "apc": [
+          256
+        ],
+        "k": [
+          50
+        ],
+        "assigned": [
+          100350
+        ],
+        "replayed": [
+          0,
+          16048,
+          16056
+        ]
+      },
+      "scores": [
+        {
+          "step": 500,
+          "six": 87.6,
+          "ppv_1to99_I_pres": 0.4399,
+          "ppv_1to99_II_pres": 0.3333,
+          "ic50_i": 0.6386,
+          "ic50_ii": 0.541,
+          "hl_clean74_rho": 0.3568,
+          "cd8_macro_auc": 0.6267,
+          "cd4_macro_auc": 0.5391,
+          "exact": 100
+        }
+      ],
+      "trajectory_sha256": "6c5d3a3bbf7046ecbd4f427a1eb79344b5b80073986458362a0f92b8fec6b296"
+    }
+  }
+}
