@@ -363,12 +363,18 @@ def _git_info() -> tuple[str, bool]:
 def main() -> None:
     ap = argparse.ArgumentParser(description="Wave L Unified Register-Affinity Launcher")
     ap.add_argument("--arms", default="L0,L1,L2,L3,L4,L5", help="Comma-separated arms to run")
-    ap.add_argument("--gpu", default=os.environ.get("PRESTO_MODAL_GPU", "H100!"))
+    ap.add_argument("--backend", default="modal", choices=("modal", "gcp"))
+    ap.add_argument("--gpu", default="")
     ap.add_argument("--hitlist-export-dir", default=DEFAULT_V16_VOL_DIR)
     ap.add_argument("--exp-dir", type=Path, default=DEFAULT_EXP_DIR)
     ap.add_argument("--max-workers", type=int, default=6)
-    ap.add_argument("--launch", action="store_true", help="Actually submit detached Modal jobs")
+    ap.add_argument("--launch", action="store_true", help="Actually submit detached jobs")
     args = ap.parse_args()
+    gpu = (
+        args.gpu.strip()
+        if args.gpu.strip()
+        else (os.environ.get("PRESTO_MODAL_GPU", "H100!") if args.backend == "modal" else "H100")
+    )
 
     selected = [a.strip() for a in args.arms.split(",") if a.strip()]
     for a in selected:
@@ -400,10 +406,10 @@ def main() -> None:
         log_file_rel = str((logs_dir / f"{arm}_{run_name}.log").relative_to(REPO_ROOT))
         cmd = [
             runplz_bin,
-            "modal",
+            args.backend,
             "--detach",
             "--gpu",
-            args.gpu,
+            gpu,
             "--outputs-dir",
             out_dir_rel,
             "--log-file",
@@ -419,7 +425,8 @@ def main() -> None:
         "set -euo pipefail",
         f"# Commit: {commit}",
         'export MODAL_IMAGE_BUILDER_VERSION="${MODAL_IMAGE_BUILDER_VERSION:-2025.06}"',
-        f'export PRESTO_MODAL_GPU="${{PRESTO_MODAL_GPU:-{args.gpu}}}"',
+        f'export PRESTO_MODAL_GPU="${{PRESTO_MODAL_GPU:-{gpu}}}"',
+        f'export PRESTO_GPU="${{PRESTO_GPU:-{gpu}}}"',
         "",
     ]
     for arm in selected:
@@ -431,8 +438,8 @@ def main() -> None:
     launch_sh.chmod(0o755)
 
     launch_meta: dict[str, object] = {
-        "requested_gpu": args.gpu,
-        "backend": "modal",
+        "requested_gpu": gpu,
+        "backend": args.backend,
         "git_commit": commit,
         "git_dirty": dirty,
         "hitlist_export_dir": args.hitlist_export_dir,
@@ -456,7 +463,8 @@ def main() -> None:
         return
 
     env = dict(os.environ)
-    env["PRESTO_MODAL_GPU"] = args.gpu
+    env["PRESTO_MODAL_GPU"] = gpu
+    env["PRESTO_GPU"] = gpu
     env.setdefault("MODAL_IMAGE_BUILDER_VERSION", "2025.06")
 
     def _submit(arm_key: str) -> tuple[str, str, str, int]:
@@ -485,7 +493,11 @@ def main() -> None:
     with ThreadPoolExecutor(max_workers=max(1, int(args.max_workers))) as pool:
         for arm_key, run_name, app_id, rc in pool.map(_submit, selected):
             print(f"[Wave L] Submitted {arm_key} ({run_name}): app_id={app_id} rc={rc}", flush=True)
-            launched[arm_key] = {"run_name": run_name, "app_id": app_id, "backend": "modal"}
+            launched[arm_key] = {
+                "run_name": run_name,
+                "app_id": app_id,
+                "backend": args.backend,
+            }
     launch_meta["launched_apps"] = launched
     (repro_dir / "launch.json").write_text(json.dumps(launch_meta, indent=2), encoding="utf-8")
 
@@ -506,7 +518,7 @@ def main() -> None:
             "- **Date:** 2026-12-29\n"
             "- **Agent:** Antigravity\n"
             f"- **Git Commit:** `{commit}`\n"
-            f"- **Hardware:** `PRESTO_MODAL_GPU={args.gpu}`\n"
+            f"- **Hardware:** `{args.backend}` (`PRESTO_GPU={gpu}`)\n"
             f"- **Dataset:** Standalone Hitlist `v16` (`SCHEMA_VERSION = 8`, "
             f"`{args.hitlist_export_dir}`, `test_accessed = False`)\n"
             f"- **Design Spec:** {spec_link}\n\n"

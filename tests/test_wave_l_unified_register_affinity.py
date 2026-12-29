@@ -717,3 +717,30 @@ def test_shared_bank_round_robin_multiallele_hard_decoys_and_logsumexp_parity() 
                 )
                 < 1e-4
             )
+
+
+def test_aimd_latches_max_safe_cap_on_high_vram_shrink() -> None:
+    """AIMD must latch max_safe_cap when shrinking micro_cap on high VRAM to prevent ping-pong."""
+    from presto.training.train_v6 import AdaptiveMicrobatchController
+
+    ctrl = AdaptiveMicrobatchController(
+        initial_cap=11776,
+        min_cap=256,
+        max_cap=16384,
+        step_align=32,
+        target_low=0.78,
+        target_high=0.92,
+        probe_interval=2,
+        sb_skip_ckpt_budget=0,
+        sb_skip_ckpt_max=0,
+    )
+    # Single-chunk step exceeds 92% VRAM -> shrinks micro_cap & latches max_safe_cap
+    cap1 = ctrl.on_step_ok(peak_vram_gb=75.0, total_vram_gb=79.2, batch_rows=11460, micro_batches=1)
+    assert cap1 < 11776
+    assert ctrl.max_safe_cap == cap1
+    # Subsequent low-VRAM 2-chunk steps must NOT ping-pong back to 11776!
+    for _ in range(10):
+        cap_next = ctrl.on_step_ok(
+            peak_vram_gb=46.0, total_vram_gb=79.2, batch_rows=11460, micro_batches=2
+        )
+        assert cap_next == cap1

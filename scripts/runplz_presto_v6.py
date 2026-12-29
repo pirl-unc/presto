@@ -4217,6 +4217,8 @@ def run_presto_v6(
         )
         _a1_va_p = hl_val.streams.get("class1_quantitative_affinity")
         _a2_va_p = hl_val.streams.get("class2_quantitative_affinity")
+        _v16_elut_i_va_p = hl_val.streams.get("class1_elution_ms")
+        _v16_elut_ii_va_p = hl_val.streams.get("class2_elution_ms")
         v16_native_cls1_ba_val: list[Observation] = (
             list(_a1_va_p.view(list(range(min(len(_a1_va_p), 4_096)))))
             if (_a1_va_p is not None and len(_a1_va_p) > 0)
@@ -4321,6 +4323,8 @@ def run_presto_v6(
         structural_registers_val = []
         v16_native_stability_val = []
         v16_nonoverlap_cls2_ba_val = []
+        _v16_elut_i_va_p = None
+        _v16_elut_ii_va_p = None
         v16_native_cls1_ba_val = []
         v16_native_cls2_ba_val = []
         v16_native_tcell_i_val = []
@@ -5766,14 +5770,14 @@ def run_presto_v6(
     v16_largen_elut_ii_suite: list[dict[str, Any]] = []
     v16_ma_elut_i_suite: list[dict[str, Any]] = []
     v16_ma_elut_ii_suite: list[dict[str, Any]] = []
-    if use_hitlist_4table and hl_val is not None:
+    if use_hitlist_4table and (_v16_elut_i_va_p is not None or _v16_elut_ii_va_p is not None):
         from presto.training.isolated_assay_eval import (
             build_v16_largen_elution_suite,
             build_v16_multiallele_elution_suite,
         )
 
         v16_largen_elut_i_suite = build_v16_largen_elution_suite(
-            hl_val.streams.get("class1_elution_ms"),
+            _v16_elut_i_va_p,
             otf,
             max_alleles=15,
             max_pos_per_allele=120,
@@ -5781,7 +5785,7 @@ def run_presto_v6(
             seed=int(seed) + 101,
         )
         v16_largen_elut_ii_suite = build_v16_largen_elution_suite(
-            hl_val.streams.get("class2_elution_ms"),
+            _v16_elut_ii_va_p,
             otf,
             max_alleles=15,
             max_pos_per_allele=120,
@@ -5789,7 +5793,7 @@ def run_presto_v6(
             seed=int(seed) + 202,
         )
         v16_ma_elut_i_suite = build_v16_multiallele_elution_suite(
-            hl_val.streams.get("class1_elution_ms"),
+            _v16_elut_i_va_p,
             otf,
             max_bags=12,
             max_pos_per_bag=100,
@@ -5798,7 +5802,7 @@ def run_presto_v6(
             seed=int(seed) + 303,
         )
         v16_ma_elut_ii_suite = build_v16_multiallele_elution_suite(
-            hl_val.streams.get("class2_elution_ms"),
+            _v16_elut_ii_va_p,
             otf,
             max_bags=8,
             max_pos_per_bag=100,
@@ -5806,6 +5810,9 @@ def run_presto_v6(
             k_neg=99,
             seed=int(seed) + 404,
         )
+        _v16_elut_i_va_p = None
+        _v16_elut_ii_va_p = None
+        gc.collect()
         if v16_largen_elut_i_suite or v16_largen_elut_ii_suite:
             n_p1 = sum(len(x["positives"]) for x in v16_largen_elut_i_suite)
             n_p2 = sum(len(x["positives"]) for x in v16_largen_elut_ii_suite)
@@ -7299,6 +7306,27 @@ def run_presto_v6(
             # Persist fresh Inductor/Triton compile cache on Modal Volume right after Step 1
             # so sibling or follow-up containers skip the ~3 min cold compile!
             _sync_cache_dir(compile_cache_dir)
+
+        # Periodic Spot/preemption safety checkpoint every 100 steps (in addition to eval steps)
+        if step % 100 == 0 and step % eval_every_steps != 0 and step != steps:
+            ckpt_p = out_dir / "last.pt"
+            ckpt_rng_mid = random.Random()
+            ckpt_rng_mid.setstate(step_rng_state)
+            save_v6_checkpoint(
+                ckpt_p,
+                step=step,
+                run_id=run_id,
+                run_name=run_name,
+                size_preset=size_preset,
+                model_config=asdict(model_cfg),
+                model=model,
+                optimizer=opt,
+                famo=famo,
+                rng=ckpt_rng_mid,
+                val_history=val_hist,
+                ema=ema,
+            )
+            _sync([telem_path, ckpt_p])
 
         if step % eval_every_steps == 0 or step == steps:
             opt.zero_grad(set_to_none=True)

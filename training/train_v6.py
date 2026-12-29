@@ -1607,6 +1607,9 @@ class AdaptiveMicrobatchController:
                 new_cap = self._align(int(self.micro_cap * self.shrink_factor))
                 if new_cap < self.micro_cap:
                     self.micro_cap = new_cap
+                    # Latch max_safe_cap so AIMD converges once instead of oscillating
+                    # back and forth between mb=2 and >target_high mb=1 every probe_interval!
+                    self.max_safe_cap = min(self.max_safe_cap, new_cap)
                     changed = True
             if changed:
                 self.steps_since_change = 0
