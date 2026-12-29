@@ -1,0 +1,431 @@
+{
+  "step": 1500,
+  "run_id": "g1_v16_exact_ce8f__M_5.3M__s42__23a756f5",
+  "test_accessed": false,
+  "checkpoint_sha256": "1221869186ce9e018470ab8dc7d68569d356a08452cf9c2afa2c6dbed68a6372",
+  "validation_sha256": "00de6ca8c87eed3e0643bcac6afb46479121adeb967d51329fd55aa45a33bf54",
+  "max_abs_change_since_500": {
+    "ctx_encoder.prot_proj.weight": 0.07824534177780151,
+    "ctx_encoder.state_mod.weight": 0.036958396434783936,
+    "ctx_encoder.state_gate.weight": 0.06179577112197876,
+    "ctx_encoder.cell_emb.weight": 0.13700754940509796,
+    "ctx_encoder.loc_emb.weight": 0.13050468266010284,
+    "ctx_encoder.expr_proj.weight": 0.0,
+    "ctx_encoder.ctx_refine.0.weight": 0.10738008469343185,
+    "ctx_encoder.ctx_refine.2.weight": 0.059890925884246826,
+    "aff_assay_offset.ic50_fluor_purified.0.weight": 0.23729866743087769,
+    "aff_assay_offset.ic50_fluor_purified.0.bias": 0.035018373280763626,
+    "aff_assay_offset.ic50_fluor_purified.1.weight": 0.06180001422762871,
+    "aff_assay_offset.ic50_fluor_purified.1.bias": 0.011132778599858284,
+    "aff_assay_offset.ic50_fluor_purified.3.weight": 0.03184821456670761,
+    "aff_assay_offset.ic50_fluor_purified.3.bias": 0.008356357924640179,
+    "aff_assay_offset.ic50_cellular.0.weight": 0.34000569581985474,
+    "aff_assay_offset.ic50_cellular.0.bias": 0.038551054894924164,
+    "aff_assay_offset.ic50_cellular.1.weight": 0.053323786705732346,
+    "aff_assay_offset.ic50_cellular.1.bias": 0.04098805785179138,
+    "aff_assay_offset.ic50_cellular.3.weight": 0.02709672413766384,
+    "aff_assay_offset.ic50_cellular.3.bias": 0.00952646043151617,
+    "aff_assay_offset.kd_direct_purified.0.weight": 0.2579495906829834,
+    "aff_assay_offset.kd_direct_purified.0.bias": 0.04542747139930725,
+    "aff_assay_offset.kd_direct_purified.1.weight": 0.06530159711837769,
+    "aff_assay_offset.kd_direct_purified.1.bias": 0.022959105670452118,
+    "aff_assay_offset.kd_direct_purified.3.weight": 0.04384101554751396,
+    "aff_assay_offset.kd_direct_purified.3.bias": 0.005841388367116451,
+    "aff_assay_offset.ec50_cellular.0.weight": 0.3622235953807831,
+    "aff_assay_offset.ec50_cellular.0.bias": 0.02649756707251072,
+    "aff_assay_offset.ec50_cellular.1.weight": 0.04593303054571152,
+    "aff_assay_offset.ec50_cellular.1.bias": 0.04096105694770813,
+    "aff_assay_offset.ec50_cellular.3.weight": 0.022151269018650055,
+    "aff_assay_offset.ec50_cellular.3.bias": 0.009930400177836418,
+    "aff_assay_offset_open.ic50_fluor_purified.0.weight": 0.3322941064834595,
+    "aff_assay_offset_open.ic50_fluor_purified.0.bias": 0.02601662091910839,
+    "aff_assay_offset_open.ic50_fluor_purified.1.weight": 0.08517704159021378,
+    "aff_assay_offset_open.ic50_fluor_purified.1.bias": 0.017643220722675323,
+    "aff_assay_offset_open.ic50_fluor_purified.3.weight": 0.09629379212856293,
+    "aff_assay_offset_open.ic50_fluor_purified.3.bias": 0.0017151583451777697,
+    "aff_assay_offset_open.ic50_cellular.0.weight": 0.3529300093650818,
+    "aff_assay_offset_open.ic50_cellular.0.bias": 0.03466355428099632,
+    "aff_assay_offset_open.ic50_cellular.1.weight": 0.05777342617511749,
+    "aff_assay_offset_open.ic50_cellular.1.bias": 0.013876151293516159,
+    "aff_assay_offset_open.ic50_cellular.3.weight": 0.042156681418418884,
+    "aff_assay_offset_open.ic50_cellular.3.bias": 0.009661417454481125,
+    "aff_assay_offset_open.kd_direct_purified.0.weight": 0.16784578561782837,
+    "aff_assay_offset_open.kd_direct_purified.0.bias": 0.0377640500664711,
+    "aff_assay_offset_open.kd_direct_purified.1.weight": 0.07121529430150986,
+    "aff_assay_offset_open.kd_direct_purified.1.bias": 0.017326228320598602,
+    "aff_assay_offset_open.kd_direct_purified.3.weight": 0.03903312608599663,
+    "aff_assay_offset_open.kd_direct_purified.3.bias": 0.00699661998078227,
+    "aff_assay_offset_open.ec50_cellular.0.weight": 0.36649832129478455,
+    "aff_assay_offset_open.ec50_cellular.0.bias": 0.013970037922263145,
+    "aff_assay_offset_open.ec50_cellular.1.weight": 0.03366157039999962,
+    "aff_assay_offset_open.ec50_cellular.1.bias": 0.020399676635861397,
+    "aff_assay_offset_open.ec50_cellular.3.weight": 0.026925381273031235,
+    "aff_assay_offset_open.ec50_cellular.3.bias": 0.016839900985360146,
+    "aff_assay_pep_offset.ic50_fluor_purified.0.weight": 0.33081895112991333,
+    "aff_assay_pep_offset.ic50_fluor_purified.0.bias": 0.027457337826490402,
+    "aff_assay_pep_offset.ic50_fluor_purified.1.weight": 0.06377316266298294,
+    "aff_assay_pep_offset.ic50_fluor_purified.1.bias": 0.014856426045298576,
+    "aff_assay_pep_offset.ic50_fluor_purified.3.weight": 0.04067910462617874,
+    "aff_assay_pep_offset.ic50_fluor_purified.3.bias": 0.013240823522210121,
+    "aff_assay_pep_offset.ic50_cellular.0.weight": 0.3595467805862427,
+    "aff_assay_pep_offset.ic50_cellular.0.bias": 0.03522961586713791,
+    "aff_assay_pep_offset.ic50_cellular.1.weight": 0.06133978068828583,
+    "aff_assay_pep_offset.ic50_cellular.1.bias": 0.017039112746715546,
+    "aff_assay_pep_offset.ic50_cellular.3.weight": 0.030290279537439346,
+    "aff_assay_pep_offset.ic50_cellular.3.bias": 0.0021426123566925526,
+    "aff_assay_pep_offset.kd_direct_purified.0.weight": 0.20749491453170776,
+    "aff_assay_pep_offset.kd_direct_purified.0.bias": 0.028455831110477448,
+    "aff_assay_pep_offset.kd_direct_purified.1.weight": 0.05071964114904404,
+    "aff_assay_pep_offset.kd_direct_purified.1.bias": 0.009243184700608253,
+    "aff_assay_pep_offset.kd_direct_purified.3.weight": 0.021078679710626602,
+    "aff_assay_pep_offset.kd_direct_purified.3.bias": 0.004569367039948702,
+    "aff_assay_pep_offset.ec50_cellular.0.weight": 0.38187074661254883,
+    "aff_assay_pep_offset.ec50_cellular.0.bias": 0.012981263920664787,
+    "aff_assay_pep_offset.ec50_cellular.1.weight": 0.05239717662334442,
+    "aff_assay_pep_offset.ec50_cellular.1.bias": 0.007036073599010706,
+    "aff_assay_pep_offset.ec50_cellular.3.weight": 0.0287396889179945,
+    "aff_assay_pep_offset.ec50_cellular.3.bias": 0.004941636696457863
+  },
+  "I": {
+    "assay": {
+      "n": 169,
+      "positive": 143,
+      "spearman": 0.6922514648690434,
+      "pearson": 0.7452807234528122,
+      "rmse": 1.0982686972612412,
+      "bias": 0.39223460478131333,
+      "accuracy": 0.834319526627219,
+      "balanced_accuracy": 0.7919580419580419,
+      "precision": 0.9457364341085271,
+      "recall": 0.8531468531468531,
+      "f1": 0.8970588235294118,
+      "auroc": 0.8786982248520709,
+      "auprc": 0.9692316084100856,
+      "confusion_tn_fp_fn_tp": [
+        19,
+        7,
+        21,
+        122
+      ]
+    },
+    "rank": {
+      "assay": 0.6922514648690434,
+      "canonical": 0.6322457216086207,
+      "previous_g1_same_step": 0.5668684263152939,
+      "previous_g1_final": 0.5600821956863598,
+      "MHCflurry25_BA_neglog10": 0.7794245069323099,
+      "NetMHCpan42_BA": 0.7584454946418004
+    },
+    "paired": {
+      "n_clusters": 75,
+      "comparisons": {
+        "canonical": {
+          "delta": 0.06000574326042274,
+          "ci95": [
+            0.027547938904494428,
+            0.09833464912510641
+          ]
+        },
+        "previous_g1_same_step": {
+          "delta": 0.12538303855374955,
+          "ci95": [
+            0.05853054678844263,
+            0.19918188063323167
+          ]
+        },
+        "previous_g1_final": {
+          "delta": 0.13216926918268368,
+          "ci95": [
+            0.05955431338260417,
+            0.2121961136766545
+          ]
+        },
+        "MHCflurry25_BA_neglog10": {
+          "delta": -0.08717304206326648,
+          "ci95": [
+            -0.15823281734393468,
+            -0.010776330382484269
+          ]
+        },
+        "NetMHCpan42_BA": {
+          "delta": -0.06619402977275701,
+          "ci95": [
+            -0.12818691193749984,
+            -0.003132387408414365
+          ]
+        }
+      }
+    },
+    "detector": {
+      "fluorescence": {
+        "n": 28,
+        "assay": 0.6360153256704981,
+        "canonical": 0.7000547345374931,
+        "previous_g1_same_step": 0.679255610290093,
+        "previous_g1_final": 0.668856048166393,
+        "MHCflurry25_BA_neglog10": 0.7416529830322934,
+        "NetMHCpan42_BA": 0.6349206349206349
+      },
+      "radioactivity": {
+        "n": 141,
+        "assay": 0.6121546445017005,
+        "canonical": 0.6121546445017005,
+        "previous_g1_same_step": 0.5690604781971567,
+        "previous_g1_final": 0.5950685310781525,
+        "MHCflurry25_BA_neglog10": 0.7170987433118816,
+        "NetMHCpan42_BA": 0.73183878052493
+      }
+    },
+    "allele": {
+      "HLA-A*02:01": {
+        "n": 40,
+        "assay": 0.8324577861163227,
+        "canonical": 0.8061913696060039,
+        "previous_g1_same_step": 0.7836772983114448,
+        "previous_g1_final": 0.7478424015009383,
+        "MHCflurry25_BA_neglog10": 0.8838649155722328,
+        "NetMHCpan42_BA": 0.8365853658536587
+      },
+      "HLA-A*02:02": {
+        "n": 12,
+        "assay": 0.6083916083916086,
+        "canonical": 0.6083916083916086,
+        "previous_g1_same_step": 0.5384615384615385,
+        "previous_g1_final": 0.5734265734265735,
+        "MHCflurry25_BA_neglog10": 0.6013986013986015,
+        "NetMHCpan42_BA": 0.6923076923076924
+      },
+      "HLA-A*02:03": {
+        "n": 12,
+        "assay": 0.7692307692307694,
+        "canonical": 0.7692307692307694,
+        "previous_g1_same_step": 0.7552447552447553,
+        "previous_g1_final": 0.7762237762237763,
+        "MHCflurry25_BA_neglog10": 0.8671328671328673,
+        "NetMHCpan42_BA": 0.8181818181818183
+      },
+      "HLA-A*02:06": {
+        "n": 10,
+        "assay": 0.1515151515151515,
+        "canonical": 0.1515151515151515,
+        "previous_g1_same_step": 0.0303030303030303,
+        "previous_g1_final": 0.22424242424242422,
+        "MHCflurry25_BA_neglog10": -0.1515151515151515,
+        "NetMHCpan42_BA": 0.13939393939393938
+      },
+      "HLA-A*03:01": {
+        "n": 12,
+        "assay": 0.4895104895104896,
+        "canonical": 0.4895104895104896,
+        "previous_g1_same_step": 0.2867132867132868,
+        "previous_g1_final": 0.4895104895104896,
+        "MHCflurry25_BA_neglog10": 0.5104895104895105,
+        "NetMHCpan42_BA": 0.5944055944055945
+      },
+      "HLA-A*11:01": {
+        "n": 12,
+        "assay": -0.1398601398601399,
+        "canonical": -0.1398601398601399,
+        "previous_g1_same_step": -0.3076923076923077,
+        "previous_g1_final": -0.4265734265734266,
+        "MHCflurry25_BA_neglog10": -0.04895104895104895,
+        "NetMHCpan42_BA": -0.09090909090909093
+      }
+    }
+  },
+  "II": {
+    "assay": {
+      "n": 1170,
+      "positive": 457,
+      "spearman": 0.5524338360624228,
+      "pearson": 0.5770766021304193,
+      "rmse": 1.1221070048991413,
+      "bias": 0.7420909664237869,
+      "accuracy": 0.7102564102564103,
+      "balanced_accuracy": 0.6475658373255668,
+      "precision": 0.7783018867924528,
+      "recall": 0.3610503282275711,
+      "f1": 0.49327354260089684,
+      "auroc": 0.7865845611816806,
+      "auprc": 0.7055195463303376,
+      "confusion_tn_fp_fn_tp": [
+        666,
+        47,
+        292,
+        165
+      ]
+    },
+    "rank": {
+      "assay": 0.5524338360624228,
+      "canonical": 0.5562056932956114,
+      "previous_g1_same_step": 0.5259582530788268,
+      "previous_g1_final": 0.5501900323556288,
+      "NetMHCIIpan43_BA": 0.7778625782202189
+    },
+    "paired": {
+      "n_clusters": 159,
+      "comparisons": {
+        "canonical": {
+          "delta": -0.0037718572331886246,
+          "ci95": [
+            -0.009470392564365479,
+            0.0009459083007247438
+          ]
+        },
+        "previous_g1_same_step": {
+          "delta": 0.02647558298359598,
+          "ci95": [
+            -0.0071959259269112116,
+            0.06050007193384389
+          ]
+        },
+        "previous_g1_final": {
+          "delta": 0.002243803706794001,
+          "ci95": [
+            -0.023777652471310907,
+            0.02916942153632366
+          ]
+        },
+        "NetMHCIIpan43_BA": {
+          "delta": -0.22542874215779607,
+          "ci95": [
+            -0.26606669704633423,
+            -0.18549677622715147
+          ]
+        }
+      }
+    },
+    "detector": {
+      "fluorescence": {
+        "n": 41,
+        "assay": 0.6949839341107372,
+        "canonical": 0.6922531524442903,
+        "previous_g1_same_step": 0.8279730012667015,
+        "previous_g1_final": 0.45959055446301406,
+        "NetMHCIIpan43_BA": 0.8417179356544843
+      },
+      "radioactivity": {
+        "n": 1129,
+        "assay": 0.5446848335024823,
+        "canonical": 0.5446848335024823,
+        "previous_g1_same_step": 0.5079747084805539,
+        "previous_g1_final": 0.5476376602737079,
+        "NetMHCIIpan43_BA": 0.7723151649060402
+      }
+    },
+    "allele": {
+      "HLA-DRB1*01:01": {
+        "n": 101,
+        "assay": 0.6866074140202809,
+        "canonical": 0.6866074140202809,
+        "previous_g1_same_step": 0.6436748476508224,
+        "previous_g1_final": 0.6610665065439474,
+        "NetMHCIIpan43_BA": 0.8520893587602286
+      },
+      "HLA-DRB1*03:01": {
+        "n": 43,
+        "assay": 0.49607369374811233,
+        "canonical": 0.49607369374811233,
+        "previous_g1_same_step": 0.42298399275143467,
+        "previous_g1_final": 0.5078526125037753,
+        "NetMHCIIpan43_BA": 0.6991845363938387
+      },
+      "HLA-DRB1*04:01": {
+        "n": 120,
+        "assay": 0.4939531745400054,
+        "canonical": 0.545555840954235,
+        "previous_g1_same_step": 0.5440098107546569,
+        "previous_g1_final": 0.5014019132993206,
+        "NetMHCIIpan43_BA": 0.7693098386477674
+      },
+      "HLA-DRB1*04:04": {
+        "n": 95,
+        "assay": 0.5003342000646672,
+        "canonical": 0.5003342000646672,
+        "previous_g1_same_step": 0.612036142738153,
+        "previous_g1_final": 0.4408061423140203,
+        "NetMHCIIpan43_BA": 0.7435889360335544
+      },
+      "HLA-DRB1*04:05": {
+        "n": 94,
+        "assay": 0.5502337208353815,
+        "canonical": 0.5502337208353815,
+        "previous_g1_same_step": 0.4051172939063775,
+        "previous_g1_final": 0.5610997522055508,
+        "NetMHCIIpan43_BA": 0.7754004320605798
+      },
+      "HLA-DRB1*07:01": {
+        "n": 66,
+        "assay": 0.4157064129162274,
+        "canonical": 0.4157064129162274,
+        "previous_g1_same_step": 0.36345607890350684,
+        "previous_g1_final": 0.42996409495006205,
+        "NetMHCIIpan43_BA": 0.7308992987564461
+      },
+      "HLA-DRB1*08:02": {
+        "n": 77,
+        "assay": 0.6884879557025432,
+        "canonical": 0.6884879557025432,
+        "previous_g1_same_step": 0.6733576523705409,
+        "previous_g1_final": 0.7250714780074631,
+        "NetMHCIIpan43_BA": 0.780479148332737
+      },
+      "HLA-DRB1*09:01": {
+        "n": 65,
+        "assay": 0.16449402852025707,
+        "canonical": 0.16449402852025707,
+        "previous_g1_same_step": 0.12187899522485368,
+        "previous_g1_final": 0.10317208830133301,
+        "NetMHCIIpan43_BA": 0.3070249244959601
+      },
+      "HLA-DRB1*11:01": {
+        "n": 85,
+        "assay": 0.7324854769124635,
+        "canonical": 0.7324854769124635,
+        "previous_g1_same_step": 0.6452634202566384,
+        "previous_g1_final": 0.7130007378387782,
+        "NetMHCIIpan43_BA": 0.8206163002352157
+      },
+      "HLA-DRB1*13:02": {
+        "n": 88,
+        "assay": 0.20477630871328598,
+        "canonical": 0.20477630871328598,
+        "previous_g1_same_step": 0.2044152676822062,
+        "previous_g1_final": 0.4960043326125654,
+        "NetMHCIIpan43_BA": 0.8441183336039272
+      },
+      "HLA-DRB1*15:01": {
+        "n": 106,
+        "assay": 0.7285627556484545,
+        "canonical": 0.7285627556484545,
+        "previous_g1_same_step": 0.6316615487138169,
+        "previous_g1_final": 0.6807494943886557,
+        "NetMHCIIpan43_BA": 0.848599736629983
+      },
+      "HLA-DRB3*01:01": {
+        "n": 36,
+        "assay": 0.3881595881595882,
+        "canonical": 0.3881595881595882,
+        "previous_g1_same_step": 0.39253539253539255,
+        "previous_g1_final": 0.46203346203346213,
+        "NetMHCIIpan43_BA": 0.5907335907335908
+      },
+      "HLA-DRB4*01:01": {
+        "n": 87,
+        "assay": 0.19260666703918208,
+        "canonical": 0.19260666703918208,
+        "previous_g1_same_step": 0.13322671187241003,
+        "previous_g1_final": 0.18398582026389565,
+        "NetMHCIIpan43_BA": 0.5905325605800458
+      },
+      "HLA-DRB5*01:01": {
+        "n": 91,
+        "assay": 0.6031064730662858,
+        "canonical": 0.6031064730662858,
+        "previous_g1_same_step": 0.6100185943642358,
+        "previous_g1_final": 0.606466974434644,
+        "NetMHCIIpan43_BA": 0.8248916001045388
+      }
+    }
+  }
+}

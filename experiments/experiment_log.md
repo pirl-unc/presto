@@ -4061,6 +4061,16 @@ At matched [steps 2–24](./2026-12-28_2035_codex_gcp-g1-ligand-epoch/results/at
 **29 December 00:01 EST · C++ preflight.** The eighth VM identified a missing OpenMP shared library during the CPU compilation test and was deleted. The [ninth VM](./2026-12-28_2035_codex_gcp-g1-ligand-epoch/results/instance-r9.json) in us-central1-c passed the expanded checks with the same 3ac6b115 model package and the verified step-500 snapshot. Its automatic GPU limit was reduced to 8 h 45 min. The GCP cumulative allowance remains $100.
 
 
+**29 December 02:19 EST · G1 affinity and placement audit.** Codex [source reconciliation and methods](./2026-12-28_2035_codex_gcp-g1-ligand-epoch/class2.md), [step 1,500 predictions](./2026-12-28_2035_codex_gcp-g1-ligand-epoch/results/placement-01500.npz), [paired scores](./2026-12-28_2035_codex_gcp-g1-ligand-epoch/results/novel-01500.json) and [PDF](../output/pdf/presto-gcp-g1.pdf). Unchanged GCP contract above, with CPU replays of the EMA snapshots. The schema 8 Class II quantitative pool contains 91,135 distinct public BA pairs. The 35,728 excluded by the training embargo include 1,148 pairs in the external comparator's public training archive and our canonical IC50 panel. Only 35 of the excluded pairs independently occur in Hitlist validation. We retained the original protections. The archive matches 1,160 of 1,170 canonical validation observations by peptide and restriction. This limits the interpretation of the canonical gap.
+
+| Class II validation Spearman | G1 at 500 | G1 at 1,000 | G1 at 1,500 | NetMHCIIpan 4.3e |
+|---|---:|---:|---:|---:|
+| Canonical IC50 (1,170) | 0.461 | 0.523 | 0.552 | 0.778 |
+| Schema 9 supported, known external overlap removed (938 exact mixed affinities) | 0.440 | 0.473 | 0.491 | 0.378 |
+| IC50 with no common nine-residue span in either affinity set (676) | 0.345 | 0.407 | 0.436 | 0.327 |
+
+The last panel is exploratory. Its step-1,500 difference is +0.109 [0.039, 0.175] over 4,000 paired peptide-cluster draws. Within-allele rank is 0.371 versus 0.333. This panel spans 120 clusters and 12 studies, and other training streams may overlap. No changes to eligibility, negatives, loss weights or model were made. Canonical TEST and UNC NUT remain sealed. Hitlist issues [1814](https://github.com/pirl-unc/hitlist/issues/1814), [1815](https://github.com/pirl-unc/hitlist/issues/1815), [1816](https://github.com/pirl-unc/hitlist/issues/1816) and [1817](https://github.com/pirl-unc/hitlist/issues/1817) track missing metadata, coverage and overlap.
+
 ## 2026-12-29 01:25 · Wave K Tier-2 Synthesis (`bs=4096`, `50:1` Shared-Bank, Hitlist `v16`) — Early Cut & Forensic Closeout (`K0`–`K4`)
 
 **Antigravity** · [Wave K README](./2026-12-29_0115_antigravity_v9-wave-k-v16-tier2-synthesis/README.md) · [Plan Spec](./agents/antigravity/plans/2026-12-29_wave-k-v16-tier2-synthesis-bs4096.md) · [Replay](./2026-12-29_0115_antigravity_v9-wave-k-v16-tier2-synthesis/reproduce/launch.sh) · [Manifest](./2026-12-29_0115_antigravity_v9-wave-k-v16-tier2-synthesis/reproduce/launch.json) · [Wave L Unified Spec](./agents/antigravity/plans/2026-12-29_unified-register-affinity-and-largen-eval.md)
