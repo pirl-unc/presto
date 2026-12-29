@@ -2746,10 +2746,66 @@ def load_hitlist_v2_structural_registers(
     return out
 
 
+def extract_nonoverlapping_val_observations(
+    pool: Any | None,
+    *,
+    excluded_tool_tags: Iterable[str] = ("netmhciipan_4_3",),
+    max_rows: int = 4_096,
+) -> list[Any]:
+    """Extract held-out validation observations with zero overlap against external tool tag(s).
+
+    Reads Hitlist v2's ``training_set_overlap`` list column directly from the underlying Arrow
+    table when available (falling back to ``obs.provenance["training_set_overlap"]``), enabling
+    genuinely out-of-sample external baseline comparisons (e.g. Class II BA with zero
+    ``netmhciipan_4_3`` training-set overlap).
+    """
+    if pool is None or len(pool) == 0:
+        return []
+    excl = {str(t).strip().lower() for t in excluded_tool_tags if str(t or "").strip()}
+    store = getattr(pool, "_row_store", None)
+    tbl = getattr(store, "_table", None)
+    raw_idxs = getattr(pool, "_indices", None)
+    out: list[Any] = []
+    if tbl is not None and "training_set_overlap" in tbl.schema.names:
+        ov_col = tbl["training_set_overlap"].to_pylist()
+        idx_iter = raw_idxs.tolist() if raw_idxs is not None else list(range(int(tbl.num_rows)))
+        keep_pos: list[int] = []
+        for pos, ri in enumerate(idx_iter):
+            tags = ov_col[int(ri)] or ()
+            if excl and any(str(t).strip().lower() in excl for t in tags):
+                continue
+            keep_pos.append(pos)
+            if len(keep_pos) >= int(max_rows) * 2:
+                break
+        cand_rows = (
+            list(pool.view(keep_pos)) if hasattr(pool, "view") else [pool[p] for p in keep_pos]
+        )
+        for r in cand_rows:
+            if (
+                getattr(r, "value", None) is not None
+                and getattr(r, "mhc", ())
+                and len(r.peptide) >= 5
+            ):
+                out.append(r)
+                if len(out) >= int(max_rows):
+                    break
+        return out
+    for r in pool:
+        tags = (getattr(r, "provenance", None) or {}).get("training_set_overlap") or ()
+        if excl and any(str(t).strip().lower() in excl for t in tags):
+            continue
+        if getattr(r, "value", None) is not None and getattr(r, "mhc", ()) and len(r.peptide) >= 5:
+            out.append(r)
+            if len(out) >= int(max_rows):
+                break
+    return out
+
+
 __all__ = [
     "HitlistV2LoadPolicy",
     "HitlistV2SharedContext",
     "StructuralRegisterRecord",
+    "extract_nonoverlapping_val_observations",
     "is_hitlist_v2_release_dir",
     "load_hitlist_v2_expression_index",
     "load_hitlist_v2_proteome_dict",

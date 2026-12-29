@@ -3772,9 +3772,19 @@ def run_presto_v6(
     except Exception:  # noqa: BLE001
         paths["xsp_val"] = _fetch(f"{WAVE9B_VOL_DIR}/wave9b_cross_species_val_v1.parquet", None)
     exp_stab_val_rows: list[Observation] = []
-    _aux_asset_dirs = [
-        d for d in (eff_supp_dir, hl_export_spec, eff_corpus_vol_dir) if str(d or "").strip()
-    ]
+    # Include the canonical read-only expanded stability eval parquet directory as final fallback
+    # so standalone Hitlist v15/v16 runs always report Expanded Class I Half-Life (n=1,214) &
+    # Jappe Td50 (n=400) online without touching any legacy training shards.
+    _aux_asset_dirs: list[str] = []
+    for _cand_dir in (
+        eff_supp_dir,
+        hl_export_spec,
+        eff_corpus_vol_dir,
+        "2026-12-25_presto-v14b-uncapped",
+    ):
+        _cs = str(_cand_dir or "").strip()
+        if _cs and _cs not in _aux_asset_dirs:
+            _aux_asset_dirs.append(_cs)
     for _ad in _aux_asset_dirs:
         try:
             p_exp_stab = _fetch(f"{_ad}/expanded_stability_val.parquet", None)
@@ -4172,7 +4182,10 @@ def run_presto_v6(
             if (apc_val_from_ctr is not None and len(apc_val_from_ctr) > 0)
             else []
         )
-        from presto.data.hitlist_v2_loader import load_hitlist_v2_structural_registers
+        from presto.data.hitlist_v2_loader import (
+            extract_nonoverlapping_val_observations,
+            load_hitlist_v2_structural_registers,
+        )
 
         structural_registers_val = load_hitlist_v2_structural_registers(
             hl_staged_dir,
@@ -4180,6 +4193,29 @@ def run_presto_v6(
             allow_test_split=False,
             shared_ctx=hl_v2_shared_ctx,
         )
+        _v16_stab_va_p = hl_val.streams.get("peptide_mhc_stability")
+        v16_native_stability_val: list[Observation] = (
+            [
+                r
+                for r in _v16_stab_va_p.view(list(range(min(len(_v16_stab_va_p), 8_000))))
+                if not is_unit_suspect_stability_row(r)
+            ]
+            if (_v16_stab_va_p is not None and len(_v16_stab_va_p) > 0)
+            else []
+        )
+        v16_nonoverlap_cls2_ba_val: list[Observation] = extract_nonoverlapping_val_observations(
+            hl_val.streams.get("class2_quantitative_affinity"),
+            excluded_tool_tags=("netmhciipan_4_3",),
+            max_rows=4_096,
+        )
+        if v16_native_stability_val or v16_nonoverlap_cls2_ba_val:
+            print(
+                f"[v6] Hitlist native val panels staged: "
+                f"stability={len(v16_native_stability_val):,} "
+                f"nonoverlap_cls2_ba={len(v16_nonoverlap_cls2_ba_val):,} "
+                f"(0% netmhciipan_4_3 overlap)",
+                flush=True,
+            )
         _a1_va_p = hl_val.streams.get("class1_quantitative_affinity")
         cys_gate_binders_val: list[Observation] = []
         if _a1_va_p is not None and len(_a1_va_p) > 0:
@@ -4242,6 +4278,8 @@ def run_presto_v6(
         apc_contrast_pool = ConcatPoolView([quant_apc_rows, mech_proc_rows])
         apc_contrast_val = []
         structural_registers_val = []
+        v16_native_stability_val = []
+        v16_nonoverlap_cls2_ba_val = []
         cys_gate_binders_val = []
         q1_proc_train, q1_proc_val = ArrowObservationPool.from_parquet_train_val(
             paths["q1_cleave"], min_peptide_len=5
@@ -7506,6 +7544,43 @@ def run_presto_v6(
                         f"{_p2_str}",
                         flush=True,
                     )
+                if v_rec.get("expanded_stability_val"):
+                    print(
+                        f"[v6] step={step} expanded stability val (n>100): "
+                        f"{v_rec['expanded_stability_val']}",
+                        flush=True,
+                    )
+                if is_v8 and v16_native_stability_val:
+                    from presto.training.isolated_assay_eval import evaluate_native_stability_panel
+
+                    ns_res = evaluate_native_stability_panel(
+                        model, v16_native_stability_val, batch_size=256
+                    )
+                    if ns_res:
+                        v_rec["v16_native_stability_val"] = ns_res
+                        print(
+                            f"[v6] step={step} v16 native stability val: {ns_res}",
+                            flush=True,
+                        )
+                if is_v8 and v16_nonoverlap_cls2_ba_val:
+                    from presto.training.isolated_assay_eval import (
+                        evaluate_nonoverlap_binding_panel,
+                    )
+
+                    no_c2 = evaluate_nonoverlap_binding_panel(
+                        model, v16_nonoverlap_cls2_ba_val, batch_size=256
+                    )
+                    if no_c2:
+                        v_rec["v16_nonoverlap_cls2_ba_val"] = no_c2
+                        print(
+                            f"[v6] step={step} v16 non-overlap Class II BA "
+                            f"(0% NetMHCIIpan4.3, n_exact={no_c2.get('n_exact', 0)}, "
+                            f"peps={no_c2.get('n_unique_peptides_exact', 0)}): "
+                            f"rho={no_c2.get('spearman')} rmse={no_c2.get('rmse_log10_nm')} "
+                            f"auroc500={no_c2.get('auroc_500nm')} "
+                            f"auprc500={no_c2.get('auprc_500nm')}",
+                            flush=True,
+                        )
                 if is_v8 and structural_registers_val:
                     from presto.training.train_v8 import evaluate_v8_structural_registers
 

@@ -581,3 +581,156 @@ def compute_groove_geometry_audit(
         model._fast_train_diagnostics = prev_fast
         model.train(was_training)
     return audit
+
+
+def evaluate_nonoverlap_binding_panel(
+    model: Any,
+    rows: Sequence[Any],
+    *,
+    batch_size: int = 256,
+) -> dict[str, Any]:
+    """Evaluate quantitative binding affinity on a non-overlapping held-out validation panel.
+
+    Returns exact-value regression metrics (Spearman, Pearson, RMSE/bias in ``log10(nM)``),
+    ``<=500 nM`` classification metrics (AUROC/AUPRC across all exact and unambiguous censored
+    rows), unique peptide/allele counts, and per-detector breakdowns.
+    """
+    import torch
+
+    valid = [
+        r
+        for r in rows
+        if getattr(r, "value", None) is not None
+        and getattr(r, "mhc", ())
+        and len(str(getattr(r, "peptide", "") or "")) >= 5
+    ]
+    if not valid:
+        return {}
+    was_training = bool(getattr(model, "training", False))
+    model.eval()
+    preds_l: list[np.ndarray] = []
+    try:
+        with torch.inference_mode():
+            for i0 in range(0, len(valid), max(1, int(batch_size))):
+                ch = valid[i0 : i0 + max(1, int(batch_size))]
+                fb = model.forward_batch(ch, compute_receptors=False)
+                preds_l.append(fb["primary_values"].detach().float().cpu().numpy())
+    finally:
+        model.train(was_training)
+    preds = np.concatenate(preds_l, axis=0) if preds_l else np.zeros((0,), dtype=np.float64)
+    y_l10 = np.asarray([observation_target(r) for r in valid], dtype=np.float64)
+    quals = [str(getattr(r, "qualifier", "=") or "=") for r in valid]
+    ex_idx = [i for i, q in enumerate(quals) if q == "=" and math.isfinite(float(y_l10[i]))]
+
+    cutoff = math.log10(500.0)
+    cls_y: list[int] = []
+    cls_p: list[float] = []
+    for i, q in enumerate(quals):
+        yi = float(y_l10[i])
+        if not math.isfinite(yi) or not math.isfinite(float(preds[i])):
+            continue
+        if q == "=":
+            cls_y.append(1 if yi <= cutoff else 0)
+            cls_p.append(-float(preds[i]))
+        elif q in ("<", "<=") and yi <= cutoff:
+            cls_y.append(1)
+            cls_p.append(-float(preds[i]))
+        elif q in (">", ">=") and yi >= cutoff:
+            cls_y.append(0)
+            cls_p.append(-float(preds[i]))
+
+    res: dict[str, Any] = {
+        "n_total": len(valid),
+        "n_exact": len(ex_idx),
+        "n_unique_peptides_exact": len({str(valid[i].peptide).upper() for i in ex_idx}),
+        "n_unique_alleles_exact": len(
+            {(valid[i].mhc[0].groove1, valid[i].mhc[0].groove2) for i in ex_idx}
+        ),
+        "n_500nm": len(cls_y),
+        "n_pos_500nm": int(sum(cls_y)),
+    }
+    if len(ex_idx) >= 5:
+        ye = y_l10[ex_idx]
+        pe = preds[ex_idx]
+        res["spearman"] = _safe_spearman(ye, pe)
+        res["pearson"] = _safe_pearson(ye, pe)
+        res["rmse_log10_nm"] = round(float(np.sqrt(np.mean((pe - ye) ** 2))), 4)
+        res["bias_log10_nm"] = round(float(np.mean(pe - ye)), 4)
+    if cls_y:
+        yb = np.asarray(cls_y, dtype=int)
+        pb = np.asarray(cls_p, dtype=np.float64)
+        res["auroc_500nm"] = _safe_auroc(yb, pb)
+        res["auprc_500nm"] = _safe_auprc(yb, pb)
+    by_det: dict[str, list[int]] = {}
+    for i in ex_idx:
+        am = getattr(valid[i], "assay_method", None)
+        det = str(getattr(am, "detector", None) or "unknown")
+        by_det.setdefault(det, []).append(i)
+    det_summary: dict[str, dict[str, Any]] = {}
+    for det, idxs in sorted(by_det.items()):
+        if len(idxs) >= 10:
+            yd = y_l10[idxs]
+            pd = preds[idxs]
+            det_summary[det] = {
+                "n_exact": len(idxs),
+                "spearman": _safe_spearman(yd, pd),
+                "rmse_log10_nm": round(float(np.sqrt(np.mean((pd - yd) ** 2))), 4),
+                "bias_log10_nm": round(float(np.mean(pd - yd)), 4),
+            }
+    if det_summary:
+        res["by_detector"] = det_summary
+    return res
+
+
+def evaluate_native_stability_panel(
+    model: Any,
+    rows: Sequence[Any],
+    *,
+    batch_size: int = 256,
+) -> dict[str, Any]:
+    """Evaluate exact Hitlist native held-out stability rows (``half_life``, ``tm``, ``koff``)."""
+    import torch
+
+    valid = [
+        r
+        for r in rows
+        if getattr(r, "qualifier", "=") == "="
+        and getattr(r, "value", None) is not None
+        and getattr(r, "mhc", ())
+        and len(str(getattr(r, "peptide", "") or "")) >= 5
+    ]
+    if not valid:
+        return {}
+    was_training = bool(getattr(model, "training", False))
+    model.eval()
+    preds_l: list[np.ndarray] = []
+    try:
+        with torch.inference_mode():
+            for i0 in range(0, len(valid), max(1, int(batch_size))):
+                ch = valid[i0 : i0 + max(1, int(batch_size))]
+                fb = model.forward_batch(ch, compute_receptors=False)
+                preds_l.append(fb["primary_values"].detach().float().cpu().numpy())
+    finally:
+        model.train(was_training)
+    preds = np.concatenate(preds_l, axis=0) if preds_l else np.zeros((0,), dtype=np.float64)
+    y_val = np.asarray([observation_target(r) for r in valid], dtype=np.float64)
+    by_grp: dict[str, list[int]] = {}
+    for i, r in enumerate(valid):
+        if not math.isfinite(float(y_val[i])) or not math.isfinite(float(preds[i])):
+            continue
+        cls_s = str(r.mhc[0].class_override or r.mhc[0].mhc_class or "I")
+        ep_s = str(getattr(r, "endpoint", "") or "unknown")
+        by_grp.setdefault(f"{cls_s}__{ep_s}", []).append(i)
+    out: dict[str, Any] = {}
+    for k, idxs in sorted(by_grp.items()):
+        if len(idxs) >= 5:
+            yk = y_val[idxs]
+            pk = preds[idxs]
+            out[k] = {
+                "n": len(idxs),
+                "spearman": _safe_spearman(yk, pk),
+                "pearson": _safe_pearson(yk, pk),
+                "rmse": round(float(np.sqrt(np.mean((pk - yk) ** 2))), 4),
+                "bias": round(float(np.mean(pk - yk)), 4),
+            }
+    return out

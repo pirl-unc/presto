@@ -929,3 +929,87 @@ def test_commit_mounted_cache_dir_uses_commit_never_batch_upload(tmp_path: Path)
     ok_err, status_err = commit_mounted_cache_dir(vol_err, cache, mounted)
     assert ok_err is False
     assert "commit_skipped:.cache/presto_compile" in status_err
+
+
+def test_nonoverlap_cls2_ba_and_native_stability_evaluators() -> None:
+    """Zero-overlap extraction excludes tagged rows and evaluates exact + <=500 nM metrics."""
+    from presto.data.arrow_pool import ArrowObservationPool, _ColumnarArrowRowStore
+    from presto.data.hitlist_v2_loader import extract_nonoverlapping_val_observations
+    from presto.training.isolated_assay_eval import (
+        evaluate_native_stability_panel,
+        evaluate_nonoverlap_binding_panel,
+    )
+
+    dr1 = MHCInput(mhc_class="II", groove1=_DR1_A, groove2=_DR1_B, grooves_on_same_chain=False)
+    a02 = MHCInput(mhc_class="I", groove1=_A2_G1, groove2=_A2_G2, grooves_on_same_chain=True)
+    peps = [
+        "PKYVKQNTLKLAT",
+        "PKYVKQNTLKLAA",
+        "AAYVKQNTLKLAT",
+        "GGYVKQNTLKLAT",
+        "VVYVKQNTLKLAT",
+        "LLYVKQNTLKLAT",
+        "FFYVKQNTLKLAT",
+        "WWYVKQNTLKLAT",
+    ]
+    ba_tbl = pa.table(
+        {
+            "observation_id": [f"ba_{i}" for i in range(8)],
+            "source": ["iedb"] * 8,
+            "endpoint": ["ic50"] * 8,
+            "peptide": peps,
+            "mhc_ids": [[0]] * 8,
+            "value": [20.0, 80.0, 200.0, 450.0, 1200.0, 5000.0, 15000.0, 30000.0],
+            "qualifier": ["=", "=", "=", "=", "=", "=", "=", ">"],
+            "unit": ["nM"] * 8,
+            "assay_detector": ["fluorescence_or_luminescence"] * 4 + ["radiometric"] * 4,
+            "training_set_overlap": [
+                ["netmhciipan_4_3"],
+                [],
+                [],
+                [],
+                [],
+                [],
+                [],
+                [],
+            ],
+        }
+    )
+    pool = ArrowObservationPool(
+        row_store=_ColumnarArrowRowStore(ba_tbl, mhc_id_to_slot={0: 0}),
+        indices=np.arange(8, dtype=np.int32),
+        columns={},
+        mhc_catalog_objs=(dr1,),
+        mhc_catalog_dicts=None,
+    )
+    kept = extract_nonoverlapping_val_observations(pool, excluded_tool_tags=("netmhciipan_4_3",))
+    assert len(kept) == 7
+    assert all(r.observation_id != "ba_0" for r in kept)
+
+    model = _small_v8(dedicated_ms=True, seed=53).eval()
+    ba_res = evaluate_nonoverlap_binding_panel(model, kept, batch_size=4)
+    assert ba_res["n_total"] == 7
+    assert ba_res["n_exact"] == 6
+    assert ba_res["n_500nm"] == 7
+    assert ba_res["n_pos_500nm"] == 3
+    assert ba_res["spearman"] is not None
+    assert ba_res["auroc_500nm"] is not None
+    assert ba_res["auprc_500nm"] is not None
+
+    stab_rows = [
+        Observation(
+            observation_id=f"st_{i}",
+            source="v16",
+            endpoint="half_life",
+            peptide=f"GILGFVFT{'ACDEFG'[i]}",
+            mhc=(a02,),
+            value=float(10 * (i + 1)),
+            unit="min",
+            qualifier="=",
+        )
+        for i in range(6)
+    ]
+    st_res = evaluate_native_stability_panel(model, stab_rows, batch_size=4)
+    assert "I__half_life" in st_res
+    assert st_res["I__half_life"]["n"] == 6
+    assert st_res["I__half_life"]["spearman"] is not None
