@@ -348,6 +348,48 @@ class GCP(layout.Report):
             stop=801,
         )
 
+    def audit_table(self):
+        records = []
+        for row in self.rows:
+            step = row["step"]
+            doc = json.loads((RESULTS / f'novel-{step:05d}.json').read_text())
+            reg = json.loads((RESULTS / f'placement-{step:05d}.json').read_text())
+            match = doc['symmetric_ic50']
+            gap = match['paired']['comparisons']['reference']
+            require_match = (
+                step == doc["step"] == reg["step"]
+                and match['assay']['n'] == 676
+                and match['studies'] == 12
+                and match['paired']['n_clusters'] == 120
+            )
+            if not require_match:
+                raise ValueError("Class II audit membership changed")
+            records.append(
+                dict(
+                    step=step,
+                    structural_ii_correct=round(32 * row['class_ii']),
+                    structural_ii_total=32,
+                    presentation_ppv_1to99=row['ppv_1to99_II_pres'],
+                    canonical_ic50=row['ic50_ii'],
+                    median_start_mass=reg['median_start_mass'],
+                    start_agreement_with_500=(
+                        1 if step == 500 else reg['vs_previous']['500']['start_agreement']
+                    ),
+                    exact_n=match['assay']['n'],
+                    spearman_g1=match['assay']['spearman'],
+                    spearman_dtu=match['reference']['spearman'],
+                    gap=gap['delta'],
+                    gap_lower=gap['ci95'][0],
+                    gap_upper=gap['ci95'][1],
+                    within_allele_g1=match['assay']['within_allele'],
+                    within_allele_dtu=match['reference']['within_allele'],
+                )
+            )
+        with (RESULTS / 'class2-trajectory.csv').open('w', newline='') as fh:
+            writer = csv.DictWriter(fh, fieldnames=list(records[0]), lineterminator='\n')
+            writer.writeheader()
+            writer.writerows(records)
+
     def exposure(self):
         self.page(
             'Class II',
@@ -556,6 +598,7 @@ if __name__ == "__main__":
     report = GCP()
     report.speed()
     report.binding()
+    report.audit_table()
     report.exposure()
     report.outputs()
     report.c.save()

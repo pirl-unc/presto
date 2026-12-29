@@ -798,3 +798,11 @@
 ### 28 Dec · Training bundle completeness
 
 The longer register comparison shipped only Python source. The APC sequence resolver silently accepted an absent data/biology_sequences.json. For any new training bundle, test resolution using the deployed archive in a clean environment with no workstation caches. Pin runtime data files alongside source, verify required inputs resolve before training and record coverage. Check the weights and the actual readout before interpreting a flat probe as a modeling failure.
+
+### 29 Dec · Check structural counts per evaluation
+
+A perfect early structural panel cannot be carried forward to the next checkpoint. Read the structural denominator and start accuracy from each validation record before summarizing checkpoint changes. Compare predicted start stability on unlabeled affinity data separately. Derive the chart and the count table from the same record.
+
+### 29 Dec · Stateful parity and structured ensembles
+
+When a forward pass updates a running statistic, compare equivalent implementations on two copies of the same initial model. Check updated buffers as well as outputs and gradients. When the panel adds per-allele predictions, align the candidate indices and reduce the underlying measurements before deriving winning indices, entropy and binding registers. Include mixed monoallelic, multi-allelic and MHC-free batches in the reversal tests.

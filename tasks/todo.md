@@ -13214,3 +13214,11 @@ The initial serial test run during the concurrent Wave J edits had 1,279 passes 
 - [x] Score identical eligible validation inputs locally with NetMHCIIpan 4.3 and compare paired rank uncertainty.
 
 **Review, steps 500–1,000.** [Audit](../experiments/2026-12-28_2035_codex_gcp-g1-ligand-epoch/class2.md) and [PDF](../output/pdf/presto-gcp-g1.pdf). The 35,728 blocked public pairs remain excluded. The original external benchmark heavily overlaps the comparator's training archive. On the 676 supported IC50 observations with no shared nine-residue substring in either BA set, the step-1,000 within-allele correlations are 0.335 (G1) and 0.333 (4.3e). Compare the separate panels at subsequent evaluations. Do not infer unseen-peptide performance from the canonical gap.
+
+### Dec 29 · Wave L integration verification
+
+- [x] Share per-allele decoding across single and ensemble panels. Test member order, alignment, winning index, uncertainty and responsibilities.
+- [x] Isolate state changes in collated parity comparisons, check buffers and gradients with unchanged tolerance.
+- [x] Review the full test and lint results and document local cloud sign-in status.
+
+**Review.** All five original failures pass after rebuilding per-allele summaries from combined candidate scores and comparing independently updated ERAP buffers. The focused tests passed 74/74. The complete suite passed 1,320 tests with 27 warnings, including the new three-mode checks. Repository lint and the additional experiment lint and type checks pass. The GCP job still uses the original package. The latest verified snapshot is 1,500. Further report collection and confirmation of cleanup require interactive project reauthentication. Do not relaunch.
