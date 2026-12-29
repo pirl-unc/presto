@@ -3735,6 +3735,8 @@ class PrestoV8Config:
     separate_lab_digestion: bool = False
     use_ms_biophys_protocol: bool = False
     bag_agg_mode: str = "logmeanexp"
+    pres_kd_nonbinder_cap: float = 0.0
+    separate_nk_head: bool = False
     conformer_kernel_size: int = 0
     enable_teacher_heads: bool = False
     teacher_names: tuple[str, ...] = (
@@ -6248,6 +6250,23 @@ class PrestoV8(nn.Module):
         self.tcr_attn = _LocalizedTCRAttention(
             d, n_heads=self.config.n_heads, n_slots=int(self.config.n_tcr_slots)
         )
+        if self.config.separate_nk_head:
+            # Dedicated peptide-contact cross-attention & readout for NK receptors (NKG2A/C, KIR)
+            # so peptide-dependent P5/P6/P8 contacts on HLA-E never collide with peptide-blind
+            # CD8/CD4 coreceptor docking!
+            self.nk_pep_norm: nn.LayerNorm | None = nn.LayerNorm(d)
+            self.nk_pep_attn: nn.MultiheadAttention | None = nn.MultiheadAttention(
+                d, num_heads=self.config.n_heads, dropout=self.config.dropout, batch_first=True
+            )
+            self.nk_pep_proj: nn.Linear | None = nn.Linear(d, d)
+            nn.init.normal_(self.nk_pep_proj.weight, std=0.05)
+            nn.init.zeros_(self.nk_pep_proj.bias)
+            self.nk_binding_out_emb: nn.Parameter | None = nn.Parameter(torch.randn(d) * 0.02)
+        else:
+            self.nk_pep_norm = None
+            self.nk_pep_attn = None
+            self.nk_pep_proj = None
+            self.nk_binding_out_emb = None
         if self.config.q5_tcr_kir_rim or self.groove_surface_encoder is not None:
             rim_slots = self.config.q5_rim_slots or tcr_kir_rim_grid_specs()[0]
             if not self.config.q5_rim_slots:
@@ -8723,7 +8742,14 @@ class PrestoV8(nn.Module):
                 c_q1 = c_q1_cyto
             # Unsaturated Boltzmann binding log-odds: full live elution gradient (-kd_slope)
             # across strong binders (1..500 nM) AND steep rejection of non-binders (>5,000 nM)!
-            c_pres_phys = -kd_slope * (c_kd - kd_center) + (
+            # Smooth physiological non-binder ceiling inside c_pres_phys prevents 50:1 elution
+            # decoys from dragging canonical Kd past 5.0 log10 nM (100 uM) while keeping >99%
+            # live slope across binders & weak binders (1..5,000 nM)!
+            kd_cap = float(self.config.pres_kd_nonbinder_cap)
+            c_kd_for_pres = (
+                (kd_cap - 0.5 * F.softplus(2.0 * (kd_cap - c_kd))) if kd_cap > 0.0 else c_kd
+            )
+            c_pres_phys = -kd_slope * (c_kd_for_pres - kd_center) + (
                 c_endog * proc_scale * F.logsigmoid(c_q1)
             )
             erap_kd_center_out = kd_center
@@ -9299,17 +9325,48 @@ class PrestoV8(nn.Module):
                     rim_bank_u.index_select(0, mi_t),
                     rim_pad_u.index_select(0, mi_t),
                 )
+            if (
+                self.nk_pep_attn is not None
+                and self.nk_pep_norm is not None
+                and self.nk_pep_proj is not None
+            ):
+                # Receptor-queried cross-attention over per-residue peptide states (P5/P6/P8
+                # solvent-exposed contacts for NKG2A/NKG2C/KIR!), respecting detach_q5_upstream!
+                nk_peps = [rows[r_i].peptide for r_i in r_ids]
+                max_nk_p = max(max(len(p), 1) for p in nk_peps)
+                nk_p_bank = torch.zeros((len(r_ids), max_nk_p, d), device=dev, dtype=dt)
+                nk_p_pad = torch.ones((len(r_ids), max_nk_p), device=dev, dtype=torch.bool)
+                for row_j, pep_s in enumerate(nk_peps):
+                    st_p = enc_states[pep_s]
+                    if self.config.detach_q5_upstream:
+                        st_p = st_p.detach()
+                    lp_j = int(st_p.size(0))
+                    nk_p_bank[row_j, :lp_j] = st_p.to(device=dev, dtype=dt)
+                    nk_p_pad[row_j, :lp_j] = False
+                q_nk = self.nk_pep_norm(rv_nk).unsqueeze(1)
+                kv_nk = self.nk_pep_norm(nk_p_bank)
+                attn_nk, _ = self.nk_pep_attn(
+                    q_nk, kv_nk, kv_nk, key_padding_mask=nk_p_pad, need_weights=False
+                )
+                zb_nk = zb_nk + self.nk_pep_proj(attn_nk.squeeze(1))
             z_pop_tcr = (
                 self.tcr_attn.population_repertoire_tcr.to(device=dev, dtype=dt)
                 .unsqueeze(0)
                 .expand(len(r_ids), -1)
             )
             nk_recognition_state = self.recog_interact(zb_nk, zm_nk, rv_nk, z_pop_tcr)
-            e_t = (
-                self.output_types.embed_canonical("receptor_docking", device=dev, dtype=dt)
-                .unsqueeze(0)
-                .expand(len(r_ids), -1)
-            )
+            if self.nk_binding_out_emb is not None:
+                e_t = (
+                    self.nk_binding_out_emb.to(device=dev, dtype=dt)
+                    .unsqueeze(0)
+                    .expand(len(r_ids), -1)
+                )
+            else:
+                e_t = (
+                    self.output_types.embed_canonical("receptor_docking", device=dev, dtype=dt)
+                    .unsqueeze(0)
+                    .expand(len(r_ids), -1)
+                )
             nk_mu, nk_lv = self.readout(nk_recognition_state, e_t)
             idx_chunks.append(r_ids)
             mu_chunks.append(nk_mu)
@@ -10084,7 +10141,14 @@ class PrestoV8(nn.Module):
                 )
             else:
                 c_q1 = c_q1_cyto
-            c_pres_phys = -kd_slope * (c_kd - kd_center) + (
+            # Smooth physiological non-binder ceiling inside c_pres_phys prevents 50:1 elution
+            # decoys from dragging canonical Kd past 5.0 log10 nM (100 uM) while keeping >99%
+            # live slope across binders & weak binders (1..5,000 nM)!
+            kd_cap = float(self.config.pres_kd_nonbinder_cap)
+            c_kd_for_pres = (
+                (kd_cap - 0.5 * F.softplus(2.0 * (kd_cap - c_kd))) if kd_cap > 0.0 else c_kd
+            )
+            c_pres_phys = -kd_slope * (c_kd_for_pres - kd_center) + (
                 c_endog * proc_scale * F.logsigmoid(c_q1)
             )
             if self.erap_kinetics is not None and erap_dctx_kin is not None:

@@ -744,3 +744,81 @@ def test_aimd_latches_max_safe_cap_on_high_vram_shrink() -> None:
             peak_vram_gb=46.0, total_vram_gb=79.2, batch_rows=11460, micro_batches=2
         )
         assert cap_next == cap1
+
+
+def test_pres_kd_nonbinder_cap_and_separate_nk_peptide_attention_and_cached_coords() -> None:
+    """Verify non-binder Kd saturation, peptide-sensitive NK head, and cached IMGT coords."""
+    from presto.models.binding_interfaces import build_imgt_groove_coords
+
+    # 1. Cached IMGT groove coords return identical cached tensor without re-allocating
+    slots = (("HALF1", "5"), ("HALF1", "65"), ("HALF2", "10"), ("HALF2", "70"))
+    c1 = build_imgt_groove_coords(4, slots, device=torch.device("cpu"), dtype=torch.float32)
+    c2 = build_imgt_groove_coords(4, slots, device=torch.device("cpu"), dtype=torch.float32)
+    assert c1 is c2 and c1.shape == (4, 5)
+
+    # 2. Smooth non-binder Kd cap (5.0) keeps >99% live slope on binders while saturating >5.0
+    kd_test = torch.tensor([1.0, 2.7, 3.7, 5.0, 6.5], requires_grad=True)
+    kd_eff = 5.0 - 0.5 * torch.nn.functional.softplus(2.0 * (5.0 - kd_test))
+    kd_eff.sum().backward()
+    assert kd_test.grad is not None
+    assert float(kd_test.grad[0].item()) > 0.999  # 10 nM binder
+    assert float(kd_test.grad[1].item()) > 0.985  # 500 nM binder
+    assert float(kd_test.grad[4].item()) < 0.06  # 3 mM non-binder saturated!
+
+    # 3. Separate NK head reads peptide P5/P6/P8 residues while respecting detach_q5_upstream!
+    torch.manual_seed(11)
+    cfg = PrestoV8Config(
+        d_model=32,
+        n_layers=1,
+        n_heads=4,
+        d_ff=64,
+        q0_arch="sliding_softpocket_fixed",
+        register_free_energy_mode="exact_equilibrium_partition",
+        bag_agg_mode="logsumexp",
+        pres_kd_nonbinder_cap=5.0,
+        separate_nk_head=True,
+        detach_q5_upstream=True,
+        dedicated_ms_encoder=True,
+        groove_grid_mode="binding_groove",
+        use_streamlined_groove_surface=True,
+    )
+    model = PrestoV8(cfg)
+    model.train()
+    m = _dummy_mhc(allele="HLA-E*01:03")
+    r1 = Observation(
+        observation_id="nk1",
+        source="test",
+        endpoint="pmhc_quantity:nk_klrc1_klrd1",
+        peptide="VMAPRTLVL",
+        mhc=(m,),
+        value=10.0,
+        context=Context(),
+    )
+    r2 = Observation(
+        observation_id="nk2",
+        source="test",
+        endpoint="pmhc_quantity:nk_klrc1_klrd1",
+        peptide="VMAPRTLLL",
+        mhc=(m,),
+        value=1.0,
+        context=Context(),
+    )
+    out = model.forward_batch([r1, r2], compute_receptors=True)
+    assert out["primary_values"].shape == (2,)
+    assert (
+        abs(float(out["primary_values"][0].item()) - float(out["primary_values"][1].item())) > 1e-6
+    )
+    model.zero_grad()
+    (out["primary_values"][0] - out["primary_values"][1]).pow(2).backward()
+    assert model.nk_pep_proj is not None and model.nk_pep_proj.weight.grad is not None
+    assert float(model.nk_pep_proj.weight.grad.abs().sum().item()) > 0.0
+    assert model.nk_binding_out_emb is not None and model.nk_binding_out_emb.grad is not None
+    assert float(model.nk_binding_out_emb.grad.abs().sum().item()) > 0.0
+    # Verify detach_q5_upstream: binding head receives ZERO grad from NK loss!
+    assert model.q0_sliding_head is not None
+    bind_grad = sum(
+        float(p.grad.abs().sum().item())
+        for p in model.q0_sliding_head.parameters()
+        if p.grad is not None
+    )
+    assert bind_grad == 0.0

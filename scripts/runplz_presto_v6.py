@@ -2909,6 +2909,8 @@ def run_presto_v6(
     readout_mode: str = "split_linear",
     use_ms_biophys_protocol: bool = False,
     bag_agg_mode: str = "logmeanexp",
+    pres_kd_nonbinder_cap: float = 0.0,
+    separate_nk_head: bool = False,
     coupled_boltzmann_kd: bool = False,
     boltzmann_kd_residual_bound: float = 0.0,
     boltzmann_em_energy: bool = False,
@@ -3394,6 +3396,10 @@ def run_presto_v6(
         extra_id_cfg["ms_biophys"] = True
     if str(bag_agg_mode or "logmeanexp").strip() != "logmeanexp":
         extra_id_cfg["bag_agg"] = str(bag_agg_mode).strip()
+    if float(pres_kd_nonbinder_cap) > 0.0:
+        extra_id_cfg["pres_kd_cap"] = round(float(pres_kd_nonbinder_cap), 2)
+    if bool(separate_nk_head):
+        extra_id_cfg["sep_nk"] = True
     if int(conformer_kernel_size) > 0:
         extra_id_cfg["conf_k"] = int(conformer_kernel_size)
     if int(aux_every_k_steps) > 1:
@@ -5958,6 +5964,8 @@ def run_presto_v6(
             separate_lab_digestion=bool(separate_lab_digestion),
             use_ms_biophys_protocol=bool(use_ms_biophys_protocol),
             bag_agg_mode=str(bag_agg_mode or "logmeanexp"),
+            pres_kd_nonbinder_cap=float(pres_kd_nonbinder_cap),
+            separate_nk_head=bool(separate_nk_head),
             conformer_kernel_size=int(conformer_kernel_size),
             enable_identity_heads=not bool(use_streamlined_groove_surface),
             enable_teacher_heads=bool(enable_teacher_heads or float(teacher_distill_weight) > 0.0),
@@ -8183,6 +8191,8 @@ def main(
     readout_mode: str = "split_linear",
     use_ms_biophys_protocol: bool = False,
     bag_agg_mode: str = "logmeanexp",
+    pres_kd_nonbinder_cap: float = 0.0,
+    separate_nk_head: bool = False,
     coupled_boltzmann_kd: bool = False,
     boltzmann_kd_residual_bound: float = 0.0,
     boltzmann_em_energy: bool = False,
@@ -8385,6 +8395,8 @@ def main(
         readout_mode=readout_mode,
         use_ms_biophys_protocol=use_ms_biophys_protocol,
         bag_agg_mode=bag_agg_mode,
+        pres_kd_nonbinder_cap=pres_kd_nonbinder_cap,
+        separate_nk_head=separate_nk_head,
         coupled_boltzmann_kd=coupled_boltzmann_kd,
         boltzmann_kd_residual_bound=boltzmann_kd_residual_bound,
         boltzmann_em_energy=boltzmann_em_energy,

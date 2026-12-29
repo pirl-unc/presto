@@ -25,9 +25,11 @@ and complete binding heads for our controlled head-to-head comparison (``G0``-``
 from __future__ import annotations
 
 from collections.abc import Sequence
+from functools import lru_cache
 import math
 from typing import Any
 
+import numpy as np
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -122,20 +124,13 @@ def compute_dual_terminus_features(
     return (feats * valid.unsqueeze(-1).float()).to(dtype=dtype)
 
 
-def build_imgt_groove_coords(
+@lru_cache(maxsize=64)
+def _build_imgt_groove_coords_np(
     n_grid: int,
-    groove_grid_slots: tuple[tuple[str, int | str], ...] = (),
-    *,
-    device: torch.device,
-    dtype: torch.dtype,
-) -> torch.Tensor:
-    """Build deterministic structural coordinates ``[K, 5]`` for IMGT MHC groove slots.
-
-    Channels: ``[half_idx (0=alpha1, 1=alpha2/beta1), is_helix (IMGT>=50), x_groove (A->F in 0..1),
-    is_n_rim (A-pocket end), is_c_rim (F-pocket end)]``.
-    Derived strictly from IMGT numbering (zero class labels, zero external files).
-    """
-    coords = torch.zeros((n_grid, 5), device=device, dtype=torch.float32)
+    groove_grid_slots: tuple[tuple[str, str], ...],
+) -> np.ndarray:
+    """Precompute deterministic ``[K, 5]`` IMGT groove coordinates once on CPU."""
+    coords = np.zeros((n_grid, 5), dtype=np.float32)
     if groove_grid_slots and len(groove_grid_slots) == n_grid:
         for j, (half, pos_raw) in enumerate(groove_grid_slots):
             h_idx = 0.0 if half == "HALF1" else 1.0
@@ -143,10 +138,8 @@ def build_imgt_groove_coords(
             pos = int(digits) if digits else (j % 90) + 1
             is_helix = 1.0 if pos >= 50 else 0.0
             if pos < 50:
-                # Floor beta strands: approximate monotonic A->F progression along strands
                 x_g = float(min(max(pos - 1, 0), 48)) / 48.0
             else:
-                # Alpha helices run roughly antiparallel across HALF1 vs HALF2 along the groove
                 frac_h = float(min(max(pos - 50, 0), 40)) / 40.0
                 x_g = (1.0 - frac_h) if h_idx == 0.0 else frac_h
             is_n_rim = 1.0 if x_g <= 0.18 else 0.0
@@ -166,7 +159,37 @@ def build_imgt_groove_coords(
             coords[j, 2] = loc
             coords[j, 3] = 1.0 if loc <= 0.18 else 0.0
             coords[j, 4] = 1.0 if loc >= 0.82 else 0.0
-    return coords.to(dtype=dtype)
+    return coords
+
+
+_GROOVE_COORDS_TENSOR_CACHE: dict[
+    tuple[int, tuple[tuple[str, str], ...], str, torch.dtype], torch.Tensor
+] = {}
+
+
+def build_imgt_groove_coords(
+    n_grid: int,
+    groove_grid_slots: tuple[tuple[str, int | str], ...] = (),
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Build cached deterministic structural coordinates ``[K, 5]`` for IMGT MHC groove slots.
+
+    Channels: ``[half_idx (0=alpha1, 1=alpha2/beta1), is_helix (IMGT>=50), x_groove (A->F in 0..1),
+    is_n_rim (A-pocket end), is_c_rim (F-pocket end)]``.
+    Cached per ``(n_grid, slots, device, dtype)`` to avoid per-chunk CUDA scalar kernel launches.
+    """
+    norm_slots = tuple((str(h), str(p)) for h, p in groove_grid_slots)
+    key = (int(n_grid), norm_slots, str(device), dtype)
+    cached = _GROOVE_COORDS_TENSOR_CACHE.get(key)
+    if cached is not None and cached.device == device and cached.dtype == dtype:
+        return cached
+    arr = _build_imgt_groove_coords_np(int(n_grid), norm_slots)
+    t = torch.from_numpy(arr.copy()).to(device=device, dtype=dtype)
+    if len(_GROOVE_COORDS_TENSOR_CACHE) < 128:
+        _GROOVE_COORDS_TENSOR_CACHE[key] = t
+    return t
 
 
 class DualTerminusEncoder(nn.Module):
