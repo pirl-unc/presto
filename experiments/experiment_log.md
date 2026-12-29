@@ -4144,3 +4144,22 @@ CPU source verification at Presto 6caf316e with unrelated local edits, Hitlist c
 | PMID 32482711 | 63,798 distinct peptides per file, 9,010 exact shared with Wendorff. Absent by PMID in the local binding bundle. |
 
 Keep the row-level DR restrictions. Repair platform provenance upstream and gate the common baseline on schema 10 compatibility. Do not treat related arrays as independent validation without family exclusions. Two runs reproduced identical counts. No C-arm launched.
+
+## 2026-12-29 — Six matched G1 binding objectives at 500 steps
+
+Codex (GPT-6) · [Design and findings](2026-12-29_1408_codex_panel-500/README.md) · [Run receipt](2026-12-29_1408_codex_panel-500/reproduce/launch.json) · [Ledger](2026-12-29_1408_codex_panel-500/results/both-blocks.csv) · [PDF](../output/pdf/presto-panel-500.pdf)
+
+Presto cb61177c, pinned files from a dirty checkout. Hitlist v16 schema 9, release 2.230.0, with explicit source equality and 2.234.0 direct IC50 mapper verification. Use single HLA, purified competitive nM radioactivity or fluorescence, exclude limits, mixed, PTMs and duplicate cells. Four paper-supported DR array groups provide measured binary calls. Enforce the G1 protected index and exclude all I/L-normalized validation 8-mers. No synthetic negatives, elution, receptor or structural rows during this screen. Each arm consumed the same 12,000 exact IC50 draws split evenly by class and 4,000 measured array calls, matching each 50-step block. Use direct assay IC50 loss (1), cross-allele canonical Kd contrast (0.20) and measured calls (0.15). G1 width 256, four layers, seed 42, 500 FP32 AdamW steps at peak 0.0003. Compare random initialization and an exploratory repeat starting at the earlier joint G1 step-500 EMA with a fresh optimizer.
+
+| Arm | Scratch II | Late | From G1 II | Late | From G1 RMSE | Hist. I | Hist. II |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| C0 | 0.021 | 0.030 | 0.192 | 0.192 | 1.362 | 0.447 | 0.167 |
+| C1 | 0.036 | 0.036 | 0.175 | 0.175 | 1.609 | 0.334 | 0.277 |
+| C2 | -0.044 | -0.044 | 0.105 | 0.105 | 1.566 | 0.162 | 0.303 |
+| C3 | 0.031 | 0.033 | 0.159 | 0.098 | 1.581 | 0.352 | 0.392 |
+| C4 | 0.038 | 0.038 | 0.140 | 0.140 | 1.559 | 0.560 | 0.326 |
+| C5 | 0.025 | 0.025 | 0.107 | 0.061 | 1.590 | 0.339 | 0.375 |
+
+C0 disperses pairs, C1 groups pairs, C2 uses disjoint quartets and C3 averages all six contrasts. C4 replaces C1's binary readout with a threshold on shared affinity. C5 allocates a quarter of C4's array term to opposing preferences. Scratch II and From G1 II are macro Spearman on 676 validation rows across 13 eligible alleles. Late is the final three-checkpoint median. Final three columns are filtered log10 nM RMSE and pooled historical IC50 Spearman for the initialized block. All [paired primary intervals](2026-12-29_1408_codex_panel-500/results/primary-contrasts.csv) include zero. Initial G1 scored 0.264, or 69% of the pinned NetMHCIIpan 4.3e filtered macro reference (0.382). No fine-tuned arm beat that starting point. Keep joint training. Replacing the binary head with a shared threshold reduced unused within-array preference accuracy from 72.3% to 53.1% from scratch. All updates clipped. Test any future residual on the full joint mix. No production change.
+
+Requested and observed one GCP H100 80 GB HBM3 (85,017,493,504 bytes), no Modal. VM start to successful worker exit took 752.9 s. [Hardware](2026-12-29_1408_codex_panel-500/results/hardware-r1.txt) and [cleanup](2026-12-29_1408_codex_panel-500/results/cleanup.json) verified. Scratch and warm subdirectories contain four prediction dumps per arm, direct losses, RMSE, Pearson, Spearman, 500 nM classification and trajectories. Storage is under gs://pirl-presto/runs/2026-12-29_1408_codex_panel-500/r1. TEST and blind cohorts remained sealed during model selection, so there are no test metrics.

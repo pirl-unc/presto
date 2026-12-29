@@ -1,0 +1,27 @@
+{
+  "dirty_at_packaging": true,
+  "ema_checkpoint_payload": "89aece080153fe3a66363b163432bcdfda5f2d5fe42466f1a67cfb627242c8e5",
+  "file_hashes": {
+    "base/audit.json": "e297b4673d197dd94706b01766e50e53466598b35576ec41204d07fe37e5f3e7",
+    "base/coverage.json": "ec70a846d0b11096cf1c435d17912217622ae8e56889fac10ce769107ac3da77",
+    "base/families.npz": "88610b129f32f38d1ade546e663aad38879e17a8a8512d6aed8fd5aacf3f8b20",
+    "base/g1_config.json": "826a945050bc9c11e1b07b0eb04c8ca0b14f53c4a0e711394c9214bf4927c9c9",
+    "base/preflight.json": "1c4473fddaae41a06013b9bd143aef1c9f60d069e363a32a0f633d837fdb0498",
+    "base/support.json": "2df48fb597def284413dbbf6a4c40630a92aed2fedd6360a8dbd51e5da32dd41",
+    "base/validation.npz": "36dc4ed8bca8690339ea700f48b4039e0f98de768ffdf47087a915295143a291",
+    "ema.pt": "5f63cd7f09a77737f027ae1666be2b0aea77941b5ae7f320070aaff981c6cf2b",
+    "inputs.pickle": "9487eff4495f9b5027dad0706b83d20dc1fd92a85d2e3681fa337502b0e79a9a",
+    "study/reproduce/array_check.py": "af2d1c9a7338b8caa94c1ebc5d60588940714606d1b88feab2588d0834282db6",
+    "study/reproduce/binding.py": "8fba6f3526403ce6ded289d4f90b97c6f33e628d3286cfcc28fbda29cdab11a7",
+    "study/reproduce/check.py": "73c276d17666528c85a4ae610ccb1aaaf31c74b26059eb0932a5b50d7e791ec3",
+    "study/reproduce/design.py": "76d044bb0bd53998e4e8e35c8336bed4f6ad4e34e3260a516faa4c2f0013cfb0",
+    "study/reproduce/diagnostics.py": "6ecff9bb652a4207d121e48dc09bdfc8d0500c349c56bebdc493a34dac06b0b3",
+    "study/reproduce/run.py": "a506dca8e13519d71c9073846d888a1dbb28a64dd0807ce987d4e04ffe8b6c74",
+    "study/reproduce/settings.py": "b0d78cba8b1c7c6c0c655f301f4058a9d62546fa7dfbab8b186a8b450c66506c"
+  },
+  "package": "dd6bbea5313af18efaa5358a234856746eae2853e65e7c8149f3f20835523f0e",
+  "package_bytes": 54115673,
+  "revision": "cb61177c315936c015ae9be66d08abe3366812f8",
+  "source_step": 500,
+  "tracked_archive": "21d4f2c932b2bcf19b8e2731895a85c6b14b71fa0d6ff61909a37b21c1a48477"
+}

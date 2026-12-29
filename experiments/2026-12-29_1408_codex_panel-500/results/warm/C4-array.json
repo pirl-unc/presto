@@ -1,0 +1,13 @@
+{
+  "call": {
+    "auprc": 0.4673004226282768,
+    "auroc": 0.6450722623214376,
+    "brier": 0.26081387614894364,
+    "log_loss": 0.7179260025922093,
+    "peptides": 512,
+    "positive": 633,
+    "preference": 0.6484375,
+    "rows": 2048
+  },
+  "canonical_preference": 0.6484375
+}

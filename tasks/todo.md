@@ -13284,3 +13284,14 @@ The initial serial test run during the concurrent Wave J edits had 1,279 passes 
 - [x] Write the staged loss comparison, budget gates, acceptance criteria and review. Stop before launch.
 
 **Review.** [Source verification](../experiments/2026-12-29_1343_codex_microarray-provenance/README.md) matched all six DR groups and identified a separate overlapping public intensity dataset. The [campaign design](../experiments/agents/codex/plans/2026-12-29_panel-loss-campaign.md) separates the release refresh, C0–C5 comparisons and later loss-weighting tests. Two runs reproduced identical aggregate digests. Repository lint and 15 focused tests passed. No training, cloud resources, dataset writes or external posts.
+
+## 2026-12-29 Codex 500-step matched panel experiments
+
+[Spec](../experiments/agents/codex/plans/2026-12-29_panel-500.md)
+
+- [x] Pin sources, validate the train-only assay slice and select a common validation set.
+- [x] Implement matched draws and losses, then verify parity, leakage guards and cost.
+- [x] Run controlled training arms for 500 updates each and save paired predictions.
+- [x] Compare the arms at 500 and record evidence, uncertainty, cost and next decision.
+
+**Review.** [Twelve 500-step runs](../experiments/2026-12-29_1408_codex_panel-500/README.md) completed on one H100. No fine-tuned arm improved on the starting G1 point estimate. Keep joint training. Training draws matched by block, all final replay checks passed, and 22 focused tests passed. GPU and boot disk removal verified. TEST and blind cohorts remained sealed.

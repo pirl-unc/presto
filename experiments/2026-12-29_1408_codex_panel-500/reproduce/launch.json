@@ -1,0 +1,103 @@
+{
+  "date": "2026-12-29",
+  "agent": "Codex (GPT-6)",
+  "source_commit": "cb61177c315936c015ae9be66d08abe3366812f8",
+  "dirty": true,
+  "command": "bash reproduce/launch.sh (local CPU replay only)",
+  "seed": 42,
+  "steps": 500,
+  "batch_size": 32,
+  "arms": [
+    "C0",
+    "C1",
+    "C2",
+    "C3",
+    "C4",
+    "C5"
+  ],
+  "model": "G1 shared d=256, 4 layers, fixed soft pocket",
+  "device": "NVIDIA H100 80GB HBM3",
+  "source": "Hitlist 2.230 schema 9 plus exact-only comparison against 2.234 schema 10 mapper (ed66508)",
+  "manifest": "89553a1bc703cc1cf9516cddbfa73c3d838a063c4064f2fbbca50346e0e7d263",
+  "old_g1": "/private/tmp/presto-ligand-gcp-20261228",
+  "work": "/private/tmp/presto-panel-20261229",
+  "test_accessed": false,
+  "blind_accessed": false,
+  "synthetic_negatives": 0,
+  "overrides": {
+    "OPENBLAS_NUM_THREADS": 1,
+    "VECLIB_MAXIMUM_THREADS": 1,
+    "OMP_NUM_THREADS": 3
+  },
+  "budget_usd": 100,
+  "gpu_count": 1,
+  "dtype": "float32",
+  "validation_steps": [
+    250,
+    400,
+    450,
+    500
+  ],
+  "fixed_evaluation_step": 500,
+  "warmup_steps": 50,
+  "peak_lr": 0.0003,
+  "final_lr": 3e-05,
+  "decay_after": 350,
+  "weight_decay": 0.01,
+  "optimizer": "AdamW",
+  "grad_norm_clip": 1,
+  "training": "nice -n 5 python3 -u run.py --device cpu --arms C0 C1 C2 C3 C4 C5",
+  "resolutions": {
+    "exact": 24,
+    "binary": 8
+  },
+  "loss_weights": {
+    "exact": 1,
+    "contrast": 0.2,
+    "array": 0.15
+  },
+  "resamples": 4000,
+  "family_rule": "connected shared I/L-normalized 8-mer",
+  "data_audit": "../results/audit.json",
+  "pilot": "Local MPS smoke stopped for low disk. All official trajectories ran from fresh initialization on CPU.",
+  "local_pilot": {
+    "device": "CPU",
+    "arms": {
+      "C0": 500,
+      "C1": 250
+    },
+    "exit": "duplicate stopped for low local disk, CPU results separate",
+    "torch": "2.16.0",
+    "MPS_smoke_only": "PYTORCH_ENABLE_MPS_FALLBACK=1"
+  },
+  "project": "lccc-rubinsteyn-vincent-labs",
+  "bucket": "gs://pirl-presto/runs/2026-12-29_1408_codex_panel-500",
+  "max_attempts": 2,
+  "max_seconds_per_attempt": 5400,
+  "cost_reserve_usd_per_hour": 20,
+  "startup": "startup.sh",
+  "gpu_package": "gpu-package.json",
+  "initialization": [
+    "scratch",
+    "G1 multitask step 500 EMA"
+  ],
+  "gpu_launch": "bash reproduce/launch_gpu.sh r1",
+  "observed_total_bytes": 85017493504,
+  "torch": "2.9.1+cu129",
+  "host_torch": "2.16.0",
+  "driver": "580.196.07",
+  "tf32": false,
+  "phases": {
+    "scratch": "random initialization",
+    "warm": "start at G1 step-500 EMA, reset AdamW"
+  },
+  "pinned_cpu_source": "cb61177c",
+  "validation_groups": {
+    "filtered_II": 676,
+    "historical_I": 169,
+    "historical_II": 1170
+  },
+  "observations_per_arm": 16000,
+  "validation": "held-out quantitative and unused selected binary checks",
+  "cloud_overrides": "startup.sh"
+}
