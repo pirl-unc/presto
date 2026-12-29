@@ -7660,6 +7660,8 @@ def run_presto_v6(
             "overall_epochs": float(_sv.get("overall_epochs", 0.0)),
             "unique_coverage_pct": float(_sv.get("unique_coverage_pct", 0.0)),
         }
+    if ligand_epoch:
+        distinct_row_coverage.update(ligand_epoch.stream_coverage())
     if distinct_row_coverage:
         _cov_brief = " | ".join(
             (

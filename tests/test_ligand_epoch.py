@@ -13,6 +13,7 @@ def test_both_pools_exactly_once_across_restart(tmp_path: Path) -> None:
     sizes = (132, 27)
     path = tmp_path / "coverage.jsonl"
     epoch = LigandEpoch(sizes, 14, 42, path)
+    assert all(x["total_draws"] == 0 for x in epoch.stream_coverage().values())
     draws = []
     for step in range(1, epoch.steps + 1):
         if step == 4:
@@ -20,12 +21,15 @@ def test_both_pools_exactly_once_across_restart(tmp_path: Path) -> None:
             epoch.indices(5)
             epoch.commit(4, Counter(extra=9), 0.1)
             epoch = LigandEpoch(sizes, 14, 42, path, start_step=3)
+            counts = epoch.stream_coverage().values()
+            assert [x["unique_rows_seen"] for x in counts] == list(epoch.cursor(3))
         draws.append(epoch.indices(step))
         epoch.commit(step, Counter(rows=sum(map(len, draws[-1]))), 0.1)
     assert len(path.read_text().splitlines()) == epoch.steps
     for i, n in enumerate(sizes):
         assert sorted(np.concatenate([d[i] for d in draws])) == list(range(n))
     assert epoch.report()["complete"]
+    assert all(x["unique_coverage_pct"] == 100.0 for x in epoch.stream_coverage().values())
     assert epoch.report()["counts"] == {"rows": sum(sizes)}
     with pytest.raises(ValueError, match="does not match"):
         LigandEpoch(sizes, 14, 23, path, start_step=3)

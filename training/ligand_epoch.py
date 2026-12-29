@@ -144,6 +144,24 @@ class LigandEpoch:
         self.counts.update(counts)
         self.completed = step
 
+    def stream_coverage(self) -> dict[str, dict[str, float | int]]:
+        """Use committed primary rows, never the unused stratified sampler counters."""
+        return {
+            name: {
+                "pool_rows": total,
+                "total_draws": seen,
+                "unique_rows_seen": seen,
+                "overall_epochs": round(seen / total, 4),
+                "unique_coverage_pct": round(100 * seen / total, 2),
+            }
+            for name, total, seen in zip(
+                ("class1_elution_ms", "class2_elution_ms"),
+                self.sizes,
+                self.cursor(self.completed),
+                strict=True,
+            )
+        }
+
     def report(self) -> dict[str, Any]:
         return dict(
             steps=self.completed,
