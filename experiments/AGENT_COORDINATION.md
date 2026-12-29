@@ -1,8 +1,8 @@
 # Agent Coordination
 
-This document defines how Codex and Claude should share experimental work in this repo without fragmenting the scientific record.
+This document defines how Codex, Claude and Neon should share experimental work in this repo without fragmenting the scientific record.
 
-Use this together with [EXPERIMENT_WORKFLOW.md](./EXPERIMENT_WORKFLOW.md). The workflow doc explains the lifecycle of an experiment. This doc explains how two agents should divide planning, handoff, and canonical documentation.
+Use this together with [EXPERIMENT_WORKFLOW.md](./EXPERIMENT_WORKFLOW.md). The workflow doc explains the lifecycle of an experiment. This doc explains how agents should divide planning, handoff, and canonical documentation.
 
 ## Core Decision
 
@@ -11,6 +11,7 @@ Keep one shared completed-experiment history.
 Do not create:
 - a separate Codex experiment log
 - a separate Claude experiment log
+- a separate Neon experiment log
 - parallel "canonical" result summaries that can drift
 
 The canonical completed-experiment record stays:
@@ -21,14 +22,14 @@ The canonical completed-experiment record stays:
 
 `experiment_log.md` is shared, so concurrent edits are expected.
 
-Treat it as append-only by default:
-- add new experiment entries at the end
+Preserve existing entries by default.
+- add new experiment entries at the top, newest first
 - only edit older entries for closure backfill, factual corrections, or explicit supersession notes
 - do not reorder earlier entries unless a merge conflict forces it
 
-If Codex and Claude both touch `experiment_log.md` concurrently:
-- keep both entries
-- resolve the git conflict by preserving both blocks in chronological order
+If multiple agents touch `experiment_log.md` concurrently:
+- keep every entry
+- resolve the git conflict by preserving all new blocks with the newest first
 - do not drop or rewrite the other agent's result just to make the merge cleaner
 - if both edits modify the same historical entry, preserve the factual union of those edits and note the correction in the entry when helpful
 
@@ -36,7 +37,12 @@ The point is one shared history, not one shared branch tip. Merge conflicts are 
 
 ## Separate The Right Things
 
-Separate agent-local planning, not completed results.
+Use the identity of the agent doing the work. Neon runs through Antigravity and
+uses [its own plans](agents/neon/plans/README.md) even when the model is Claude
+or the tool loads `CLAUDE.md`. Keep existing paths valid. If a prior Neon plan was
+filed under Claude, link it from Neon's queue and continue in Neon's own folder.
+For work involving Neon, use the launching agent's slug and credit collaborators
+in the README, manifest and shared log.
 
 Use:
 - `experiments/agents/codex/ideas.md`
@@ -45,6 +51,9 @@ Use:
 - `experiments/agents/claude/ideas.md`
 - `experiments/agents/claude/todo.md`
 - `experiments/agents/claude/plans/`
+- `experiments/agents/neon/ideas.md`
+- `experiments/agents/neon/todo.md`
+- `experiments/agents/neon/plans/`
 
 These are the right places for:
 - rough hypotheses
@@ -55,7 +64,7 @@ These are the right places for:
 
 Completed or materially informative runs do not stay only in per-agent areas. They must move into a top-level experiment directory and into [experiment_log.md](./experiment_log.md).
 
-When either Codex or Claude creates a new experiment family, mirror the same on-disk layout:
+When an agent creates a new experiment family, mirror the same on-disk layout:
 - `README.md`
 - `code/launch.py`
 - `analysis/` only if the analysis is experiment-specific
@@ -87,7 +96,8 @@ Rules for [model_to_beat.md](./model_to_beat.md):
 Every launched experiment family must have a clear agent label in the directory name:
 - `YYYY-MM-DD_HHMM_codex_slug`
 - `YYYY-MM-DD_HHMM_claude_slug`
-- `YYYY-MM-DD_HHMM_codex_claude_slug` for genuinely joint work
+- `YYYY-MM-DD_HHMM_neon_slug`
+- `YYYY-MM-DD_HHMM_codex_claude_slug` for genuinely joint Codex and Claude work
 
 Use `codex_claude` only when both agents materially contributed to the executed family. If one agent is merely extending or analyzing a prior run from the other, keep the directory tied to the launching agent and record the extension explicitly in the README/log entry.
 
@@ -97,7 +107,9 @@ For Modal run ids, manifests, and launcher metadata:
 
 ## Planning Before Launch
 
-For any non-trivial experiment, create a plan under the launching agent's `plans/` directory before launching.
+Before a sweep, a paid run, a new dataset split or a handoff, create a dated plan
+in the launching agent's `plans/` directory. For a small check, record the question
+and stop condition in the experiment README.
 
 A usable plan should contain:
 - question being answered
@@ -158,7 +170,7 @@ If the new work changes the actual experimental contract, create a new top-level
 
 ## Isolation Rules
 
-Do not try to isolate Codex and Claude by splitting the canonical history. Isolate them by working surfaces.
+Keep one history and separate the agents' working directories.
 
 Recommended isolation:
 - separate `ideas.md`, `todo.md`, and `plans/`
@@ -170,7 +182,7 @@ If both agents are likely to touch the same code path at the same time, prefer s
 
 ## Conflict Resolution
 
-If Codex and Claude disagree:
+If agents disagree:
 - do not fork the canonical log
 - preserve both proposals in agent-local plans
 - run the comparison as an explicit experiment if the disagreement is empirical
@@ -215,7 +227,7 @@ Before calling an experiment complete:
 
 - One canonical experiment log.
 - One top-level directory per completed experiment family.
-- Separate Codex and Claude planning spaces.
+- Keep a separate planning space for each agent.
 - Use the same experiment-local layout, especially `code/launch.py` and `results/runs/`.
 - Keep shared input data in repo-level `data/`; keep generated experiment outputs in the experiment dir.
 - Separate stable-baseline documentation from experiment READMEs.

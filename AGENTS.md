@@ -1,45 +1,53 @@
-## Workflow Orchestration
+# Working on Presto
 
-### 1. Upfront Planning
-- For ANY non-trivial task (3+ steps or architectural decisions): write a detailed spec before touching code
-- If something goes sideways, STOP and re-plan immediately — don't keep pushing
-- Use planning/verification steps, not just building
-- Write detailed specs upfront to reduce ambiguity
+Use a feature branch and bump `__version__` in `__init__.py` in every PR, including
+documentation changes. Before merging, verify the version, run `./lint.sh` and
+`./test.sh`, verify the wheel and wait for both PR and push CI on the final
+head. Follow [the release instructions](README.md#installation) after merge.
+Publish the wheel and source archive from successful CI on the exact merged
+commit to GitHub Releases with SHA-256 hashes and the commit ID. The PyPI
+name `presto` belongs to a different project.
 
-### 2. Self-Improvement Loop
-- After ANY correction from the user: update `tasks/lessons.md` with the pattern
-- Write rules for yourself that prevent the same mistake
-- Ruthlessly iterate on these lessons until mistake rate drops
-- Review lessons at session start for relevant project
+File a reproducible defect with the repository that owns it. Link the issue from
+the downstream PR and prioritize the shared fix that unblocks other projects.
 
-### 3. Verification Before Done
-- Never mark a task complete without proving it works
-- Diff behavior between the latest code and your changes when relevant
-- Ask yourself: "Would a staff engineer approve this?"
-- Run `./lint.sh` (`ruff check`, `ruff format --check`, and `ty check --error-on-warning`) and `./test.sh`, check logs, demonstrate correctness
+## Planning and lesson history
 
-### 4. Demand Elegance (Balanced)
-- For non-trivial changes: pause and ask "is there a more elegant way?"
-- If a fix feels hacky: "Knowing everything I know now, implement the elegant solution"
-- Skip this for simple, obvious fixes — don't over-engineer
-- Challenge your own work before presenting it
+Use the [experiment workflow](experiments/EXPERIMENT_WORKFLOW.md) for research plans.
+For software work, keep a routine fix, its reproducer and verification in the issue or PR. Before changing
+a public contract, migrating data, coordinating dependent PRs or handing work off,
+add an issue-titled section to `tasks/todo.md`. Record the owner, goal, dependencies,
+approach, acceptance tests and next step. Update the last verified step as work proceeds.
+Link the final PR and evidence. Revise the plan if an assumption fails.
 
-### 5. Autonomous Bug Fixing
-- When given a bug report: just fix it. Don't ask for hand-holding
-- Point at logs, errors, failing tests — then resolve them
-- Zero context switching required from the user
-- Fix failing unit tests without being told how
+Search `tasks/lessons.md` by component and symptom before starting. Create the file
+on the first durable correction or recurring failure. Append a dated entry headed
+`YYYY-MM-DD · component · symptom` with the cause, scope, new practice and a link
+to the test, issue or run that supports it. Keep one-off choices in their PR.
+Link a reversal both ways with “supersedes” and “superseded by” and preserve the
+old reasoning. Use `git log -p -- tasks/lessons.md` to trace changes. Promote an
+explicit standing preference or repeated lesson into this guide or a regression test.
 
----
+## Writing for scientists
 
-## Task Management
+Write public names, help and examples for computational biologists and immunologists.
+Use established terms and spell out unfamiliar abbreviations on first use. Prefer
+`binding_affinity_nm` to `score` for an affinity in nanomolar units. Name the quantity,
+unit and denominator. Avoid terse local abbreviations and analogies borrowed from physics.
+Check scientific claims against the original paper, specification or curated record.
+Cite the exact table, accession or version and explain any conflicting evidence.
 
-1. **Plan First**: Write plan to `tasks/todo.md` with checkable items
-2. **Verify Plan**: Check in before starting implementation
-3. **Track Progress**: Mark items complete as you go
-4. **Explain Changes**: High-level summary at each step
-5. **Document Results**: Add review section to `tasks/todo.md`
-6. **Capture Lessons**: Update `tasks/lessons.md` after corrections
+Keep reusable behavior in small public Python functions with NumPy-style docstrings.
+Let the CLI parse arguments and call the same API with the same defaults. Reuse
+existing library functions. Use module loggers, give actionable errors for invalid
+inputs and test observable behavior with plain pytest functions, small realistic
+fixtures and a regression case for each bug.
+
+## Local checks
+
+On a laptop, run one heavy suite at a time. Check available memory and existing
+workers first. Use `TEST_SH_MAX=1 ./test.sh` under load. Keep the wrapper's memory
+and load checks enabled and avoid unbounded `pytest -n auto`.
 
 ## Experiment Registry
 
@@ -57,6 +65,7 @@ When running any experiment, benchmark, sweep, ablation, training comparison, or
    - `agent` must identify who ran it in a tool-agnostic way, e.g.:
      - `codex`
      - `claude`
+     - `neon` (Antigravity)
      - `codex_claude`
    - `slug` should describe the experiment family briefly
 
@@ -83,7 +92,7 @@ When running any experiment, benchmark, sweep, ablation, training comparison, or
      - evaluation metrics
      - takeaway / decision
      - artifact paths
-   - For predictive eval experiments, evaluation metrics must include held-out validation and test metrics when a test split exists. At minimum, preserve enough information to recompute:
+   - For predictive eval experiments, use validation for selection. Evaluate a sealed test split once after freezing the decision and report it separately. At minimum, preserve enough information to recompute:
      - overall validation/test loss
      - exact-value regression metrics for the relevant primary assay family, including:
        - Spearman
@@ -132,7 +141,7 @@ When running any experiment, benchmark, sweep, ablation, training comparison, or
    - Backfilling existing experiments is acceptable, but new experiments should not require backfill to appear in the canonical registry
 
 8. **Cross-agent compatibility**
-   - These rules apply equally to Codex, Claude, or any other agent/model working in this repo
+   - These rules apply equally to Codex, Claude, Neon, or any other agent/model working in this repo
    - If multiple agents contribute to one experiment family, record that explicitly in the experiment metadata
 
 9. **Required markdown format**
@@ -149,7 +158,7 @@ When running any experiment, benchmark, sweep, ablation, training comparison, or
       - loss terms and weights
       - assay-label -> output mapping
       - requested Modal GPU and actual observed GPU/memory when run on Modal
-      - held-out validation metrics and held-out test metrics
+      - held-out validation metrics and, at final evaluation, test metrics
       - a table or bullet list of tested conditions with metrics
       - winner / preferred condition
       - takeaway
@@ -166,6 +175,9 @@ When running any experiment, benchmark, sweep, ablation, training comparison, or
    - Do not compare A100, H100!, and H200 runs as if they were the same contract without saying so explicitly
 
 11. **Per-agent working area**
+   - Neon (Antigravity) always files its plans under `experiments/agents/neon/plans/`,
+     even when it reads `CLAUDE.md` or continues Claude's work. Link the earlier plan.
+     See [agent coordination](experiments/AGENT_COORDINATION.md) before a handoff.
    - Use:
      - `experiments/agents/codex/ideas.md`
      - `experiments/agents/codex/todo.md`
@@ -173,19 +185,10 @@ When running any experiment, benchmark, sweep, ablation, training comparison, or
      - `experiments/agents/claude/ideas.md`
      - `experiments/agents/claude/todo.md`
      - `experiments/agents/claude/plans/`
+     - `experiments/agents/neon/ideas.md`
+     - `experiments/agents/neon/todo.md`
+     - `experiments/agents/neon/plans/`
    - `ideas.md` is for rough brainstorms
    - `todo.md` is for coarse-grained experimental backlog
    - `plans/` is for detailed experiment specs before launch
    - Completed results still belong in timestamped top-level experiment directories and `experiment_log.md`
-
----
-
-## Core Principles
-
-- **Simplicity First**: Make every change as simple as possible. Impact minimal code.
-- **No Laziness**: Find root causes. No temporary fixes. Senior developer standards.
-- **Minimal Impact**: Changes should only touch what's necessary. Avoid introducing bugs.
-
-## Scientific Domain Knowledge
-- **Read the literature**: if some code involves scientific or biological concepts, feel free to search for review papers and read those before changing code that expresses scientific concepts. 
-- **Flag inconsistencies**: if code expresses a scientific model that's at odds with your understanding, note that inconsistency and ask for clarification. 
