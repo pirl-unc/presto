@@ -841,3 +841,287 @@ def test_pres_kd_nonbinder_cap_and_separate_nk_peptide_attention_and_cached_coor
         if p.grad is not None
     )
     assert bind_grad == 0.0
+
+
+def test_langmuir_occupancy_presentation_physics_and_param_groups() -> None:
+    """Verify competitive Langmuir/Hill occupancy + learnable background floor in nM space."""
+    from presto.training.train_v8 import build_v8_param_groups
+
+    torch.manual_seed(17)
+    cfg = PrestoV8Config(
+        d_model=32,
+        n_layers=1,
+        n_heads=4,
+        d_ff=64,
+        q0_arch="sliding_softpocket_fixed",
+        register_free_energy_mode="exact_equilibrium_partition",
+        bag_agg_mode="logsumexp",
+        presentation_binding_model="langmuir_occupancy",
+        loading_half_max_kd_nm_init=500.0,
+        separate_nk_head=True,
+        detach_q5_upstream=True,
+        dedicated_ms_encoder=True,
+        groove_grid_mode="binding_groove",
+        use_streamlined_groove_surface=True,
+        recog_supply_anchor=True,
+    )
+    model = PrestoV8(cfg)
+    assert model.presentation_background_floor_logit is not None
+    assert model.presentation_basal_logit is not None
+
+    # Check exact biophysical limits in nM space across 1 nM -> 1,000,000 nM
+    kd_nm = torch.tensor([1.0, 10.0, 500.0, 5000.0, 500000.0], dtype=torch.float32)
+    log10_kd = torch.log10(kd_nm).detach().requires_grad_(True)
+    logits, kd_center, _ = model._compute_binding_loading_logit(log10_kd, dtype=torch.float32)
+    assert abs(10.0 ** float(kd_center.item()) - 500.0) < 1e-2
+    # Monotonically decreasing with Kd
+    assert bool((logits[:-1] > logits[1:]).all().item())
+    logits.sum().backward()
+    assert log10_kd.grad is not None
+    g = log10_kd.grad.abs()
+    # Live slope at 500 nM & 5,000 nM; naturally attenuated at 1 nM (occ->1) and 500k nM (bg floor)
+    assert float(g[2].item()) > 1.0
+    assert float(g[3].item()) > 1.0
+    assert float(g[0].item()) < 0.05 * float(g[2].item())
+    assert float(g[4].item()) < 0.40 * float(g[2].item())
+
+    # Verify gradients reach all 4 learnable biophysical scalars during forward_batch
+    model.zero_grad()
+    m = _dummy_mhc(allele="HLA-A*02:01")
+    obs = [
+        Observation(
+            observation_id="el1",
+            source="test",
+            endpoint="elution_observation",
+            peptide="GILGFVFTL",
+            mhc=(m,),
+            value=1.0,
+            context=Context(),
+        ),
+        Observation(
+            observation_id="el2",
+            source="test",
+            endpoint="elution_observation",
+            peptide="DDDDDDDDD",
+            mhc=(m,),
+            value=0.0,
+            context=Context(),
+        ),
+    ]
+    out = model.forward_batch(obs, compute_receptors=False)
+    loss = (out["row_pres_mu"][0] - 1.0).pow(2) + (out["row_pres_mu"][1] + 4.0).pow(2)
+    loss.backward()
+    for pname in (
+        "pres_kd_center",
+        "pres_kd_slope_raw",
+        "presentation_background_floor_logit",
+        "presentation_basal_logit",
+    ):
+        p = getattr(model, pname)
+        assert p is not None and p.grad is not None and torch.isfinite(p.grad).all()
+        assert float(p.grad.abs().item()) > 0.0
+
+    # Verify plain-English nM summary & scalar optimizer group routing
+    phys = model.presentation_physics_summary()
+    assert phys["presentation_binding_model"] == "langmuir_occupancy"
+    assert abs(float(phys["loading_half_max_kd_nm"]) - 500.0) < 1.0
+    assert abs(float(phys["loading_hill_exponent"]) - 1.0) < 0.05
+    assert 0.001 < float(phys["presentation_background_floor"]) < 0.02
+    assert float(phys["implied_background_transition_kd_nm"]) > 10_000.0
+
+    groups = build_v8_param_groups(model, lr=1e-3, scalar_lr_mult=4.0)
+    by_id = {id(p): grp for grp in groups for p in grp["params"]}
+    for pname in ("presentation_background_floor_logit", "presentation_basal_logit"):
+        grp = by_id[id(getattr(model, pname))]
+        assert grp["group_tag"] == "scalar"
+        assert grp["weight_decay"] == 0.0
+        assert abs(float(grp["lr"]) - 4e-3) < 1e-9
+
+    # Also verify exact two-state nonspecific_binding_kd_nm in nM on linear mode
+    cfg_ns = PrestoV8Config(
+        d_model=32,
+        n_layers=1,
+        n_heads=4,
+        d_ff=64,
+        q0_arch="sliding_softpocket_fixed",
+        presentation_binding_model="linear",
+        nonspecific_binding_kd_nm=100_000.0,
+        groove_grid_mode="binding_groove",
+        use_streamlined_groove_surface=True,
+    )
+    m_ns = PrestoV8(cfg_ns)
+    lk = torch.tensor([1.0, 2.7, 6.5], requires_grad=True)
+    lo, _, _ = m_ns._compute_binding_loading_logit(lk, dtype=torch.float32)
+    lo.sum().backward()
+    assert lk.grad is not None
+    assert float(lk.grad[0].abs().item()) > 1.4
+    assert float(lk.grad[2].abs().item()) < 0.08
+
+
+def test_cached_rope_and_arange_support_training_after_inference() -> None:
+    """Verify cached RoPE (cos, sin) and arange tensors work cleanly in training after eval."""
+    from unittest.mock import patch
+
+    from presto.models import binding_interfaces
+
+    device = torch.device("cpu")
+    with (
+        patch.dict(binding_interfaces._ROPE_COS_SIN_CACHE, clear=True),
+        patch.dict(binding_interfaces._ARANGE_CACHE, clear=True),
+    ):
+        for dtype in (torch.float32, torch.bfloat16):
+            x_inf = torch.randn(2, 4, 15, 16, device=device, dtype=dtype)
+            lens = torch.tensor([9, 15], device=device, dtype=torch.long)
+            with torch.inference_mode():
+                y_inf = binding_interfaces.apply_rope_1d(x_inf)
+                f_inf = binding_interfaces.compute_dual_terminus_features(lens, 15, dtype=dtype)
+            assert y_inf.shape == x_inf.shape and f_inf.shape == (2, 15, 7)
+
+            # Reuse same cached entries in training with real trainable weights
+            x_tr = torch.randn(2, 4, 15, 16, device=device, dtype=dtype, requires_grad=True)
+            w_rope = torch.ones(16, 1, device=device, dtype=dtype, requires_grad=True)
+            y_tr = binding_interfaces.apply_rope_1d(x_tr)
+            (y_tr @ w_rope).sum().backward()
+            assert x_tr.grad is not None and torch.isfinite(x_tr.grad).all()
+            assert w_rope.grad is not None and torch.isfinite(w_rope.grad).all()
+
+            w_dt = torch.ones(7, 1, device=device, dtype=dtype, requires_grad=True)
+            f_tr = binding_interfaces.compute_dual_terminus_features(lens, 15, dtype=dtype)
+            (f_tr @ w_dt).sum().backward()
+            assert w_dt.grad is not None and torch.isfinite(w_dt.grad).all()
+
+            # Verify numerical parity with explicit uncached RoPE formula (fp32)
+            if dtype == torch.float32:
+                inv_freq = torch.exp(
+                    -math.log(10000.0) * torch.arange(8, dtype=torch.float32) / 8.0
+                )
+                ang = torch.arange(15, dtype=torch.float32).unsqueeze(1) * inv_freq.unsqueeze(0)
+                cos_ref = ang.cos().view(1, 1, 15, 8)
+                sin_ref = ang.sin().view(1, 1, 15, 8)
+                xe, xo = x_inf[..., 0::2], x_inf[..., 1::2]
+                ref = torch.stack((xe * cos_ref - xo * sin_ref, xe * sin_ref + xo * cos_ref), -1)
+                torch.testing.assert_close(y_inf, ref.flatten(-2), atol=1e-6, rtol=1e-6)
+
+
+def test_v2_pmhc_recurring_threshold_censoring_and_cache_key(tmp_path) -> None:
+    """Verify scale-invariant v2 panel censoring catches spikes, rejects grids, and bumps cache."""
+    import pyarrow as pa
+
+    from presto.data.hitlist_v2_cache import compute_hitlist_v2_cache_key
+    from presto.data.hitlist_v2_loader import HitlistV2LoadPolicy
+    from presto.data.measurement_curation import screen_v2_pmhc_censoring
+
+    # Panel A (continuous): 10 exact rows clamped at 77,830 nM ceiling + 10 clamped at 1.0 nM floor
+    # + 20 unique continuous binders + 2 explicit '>' at 77,830 nM (must stay '>')
+    # Panel B (quantized grid): 10 rows at each of 8 rounded values (must NOT be censored!)
+    rows: list[tuple[str, str, list[int], str, float, str, str, str, str, str, str]] = []
+    for _ in range(10):
+        rows.append(
+            ("stA", "I", [1], "ic50", 77830.0, "=", "nM", "AAAAAAAAA", "purified", "comp", "radio")
+        )
+    for _ in range(2):
+        rows.append(
+            ("stA", "I", [1], "ic50", 77830.0, ">", "nM", "AAAAAAAAA", "purified", "comp", "radio")
+        )
+    for _ in range(10):
+        rows.append(
+            ("stA", "I", [1], "ic50", 1.0, "=", "nM", "AAAAAAAAA", "purified", "comp", "radio")
+        )
+    for i in range(20):
+        rows.append(
+            (
+                "stA",
+                "I",
+                [1],
+                "ic50",
+                5.3 + i * 113.7,
+                "=",
+                "nM",
+                "AAAAAAAAA",
+                "purified",
+                "comp",
+                "radio",
+            )
+        )
+    for v_grid in (100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 50000.0):
+        for _ in range(8):
+            rows.append(
+                (
+                    "stGrid",
+                    "II",
+                    [2],
+                    "ic50",
+                    v_grid,
+                    "=",
+                    "nM",
+                    "AAAAAAAAAAAAAAA",
+                    "purified",
+                    "comp",
+                    "fluor",
+                )
+            )
+    tbl = pa.table(
+        {
+            "study_id": [r[0] for r in rows],
+            "mhc_class": [r[1] for r in rows],
+            "mhc_ids": [r[2] for r in rows],
+            "endpoint": [r[3] for r in rows],
+            "value": [r[4] for r in rows],
+            "qualifier": [r[5] for r in rows],
+            "unit": [r[6] for r in rows],
+            "peptide": [r[7] for r in rows],
+            "assay_preparation": [r[8] for r in rows],
+            "assay_mechanism": [r[9] for r in rows],
+            "assay_detector": [r[10] for r in rows],
+        }
+    )
+    updated, summary = screen_v2_pmhc_censoring(tbl)
+    assert summary["upgraded_ceilings"] == 10
+    assert summary["upgraded_floors"] == 10
+    assert summary["conflicts_skipped"] == 0
+    quals = updated["qualifier"].to_pylist()
+    raw_quals = updated["raw_qualifier"].to_pylist()
+    # Panel A ceilings -> '>=', explicit '>' unchanged, floors -> '<=', binders -> '='
+    assert all(q == ">=" for q in quals[0:10])
+    assert all(q == "=" for q in raw_quals[0:10])
+    assert all(q == ">" for q in quals[10:12])
+    assert all(q == "<=" for q in quals[12:22])
+    assert all(q == "=" for q in quals[22:42])
+    # Quantized Panel B completely untouched
+    assert all(q == "=" for q in quals[42:])
+
+    # Cache key distinguishes infer_panel_censoring=True vs False
+    (tmp_path / "manifest.json").write_text('{"schema_version": 8}', encoding="utf-8")
+    k_on = compute_hitlist_v2_cache_key(
+        tmp_path, HitlistV2LoadPolicy(splits=("train",), infer_panel_censoring=True)
+    )
+    k_off = compute_hitlist_v2_cache_key(
+        tmp_path, HitlistV2LoadPolicy(splits=("train",), infer_panel_censoring=False)
+    )
+    assert k_on is not None and k_off is not None and k_on != k_off
+
+
+def test_nk_il_holdout_zero_overlap_between_primary_and_indirect_samplers() -> None:
+    """Verify I/L-collapsed NK train/val holdout has exact 0 overlap across loaders."""
+    import pyarrow as pa
+
+    from presto.data.hitlist_v2_loader import HitlistV2LoadPolicy, _apply_v2_il_holdout_filter
+
+    peps = [f"VMAPRTL{a}{b}" for a in "ACDEFGHIKLMNPQRSTVWY" for b in "ACDEFGHIKLMNPQRSTVWY"]
+    tbl = pa.table({"peptide": peps, "split": ["train"] * len(peps)})
+    pol = HitlistV2LoadPolicy(il_holdout_modalities=("nk_receptor_binding",), il_holdout_val_mod=10)
+    tr = _apply_v2_il_holdout_filter(
+        tbl, modality="nk_receptor_binding", canon_splits={"train"}, policy=pol
+    )
+    va = _apply_v2_il_holdout_filter(
+        tbl, modality="nk_receptor_binding", canon_splits={"validation"}, policy=pol
+    )
+    tr_raw = set(tr["peptide"].to_pylist())
+    va_raw = set(va["peptide"].to_pylist())
+    tr_il = {p.upper().replace("I", "L") for p in tr_raw}
+    va_il = {p.upper().replace("I", "L") for p in va_raw}
+    assert len(tr_il) > 0 and len(va_il) > 0
+    assert len(tr_il & va_il) == 0
+    # Equivalent I/L peptides must land in the exact same split
+    assert ({"VMAPRTLIL", "VMAPRTLLL"} <= tr_raw) or ({"VMAPRTLIL", "VMAPRTLLL"} <= va_raw)
+    assert len(tr) + len(va) == len(tbl)

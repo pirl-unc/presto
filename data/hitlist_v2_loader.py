@@ -261,6 +261,7 @@ class HitlistV2LoadPolicy:
     il_holdout_val_mod: int = 10
     exclude_cdr3fix_failed: bool = True
     exclude_synthetic_phage_tcr: bool = True
+    infer_panel_censoring: bool = True
     verify_integrity: bool = True
 
 
@@ -1869,6 +1870,12 @@ def load_hitlist_v2_release(
                         )
                         quarantine_counts["unsupported_qualifier"] += n_q_bad
                         pmhc = pmhc.filter(pc.fill_null(q_row_ok, False)).combine_chunks()
+
+            if int(pmhc.num_rows) > 0 and pol.infer_panel_censoring and not is_val_req:
+                from .measurement_curation import screen_v2_pmhc_censoring
+
+                pmhc, censor_summary = screen_v2_pmhc_censoring(pmhc)
+                receipt["inferred_panel_censoring"] = censor_summary
 
             if int(pmhc.num_rows) > 0:
                 from .assay_routing import resolve_assay_route

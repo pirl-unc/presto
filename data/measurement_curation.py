@@ -418,13 +418,17 @@ def _evaluate_panel_extremes(
 
             label = "positive" if direction == "floor" else "negative"
             agree = sum(r["qualitative"].startswith(label) for r in exact) / len(exact)
+            has_qual = any(r["qualitative"] for r in exact)
+            interior_max = max((len(by_val[v]) for v in values[1:-1]), default=1)
 
             if is_assay_wide:
                 alleles_at_val = {r["allele"] for r in at_value}
                 if len(alleles_at_val) < policy.min_lab_assay_alleles:
                     beyond_count += len(at_value)
                     continue
-                if opposite_bounds > 0 or agree < policy.min_lab_assay_qualitative_agreement:
+                if opposite_bounds > 0 or (
+                    has_qual and agree < policy.min_lab_assay_qualitative_agreement
+                ):
                     beyond_count += len(at_value)
                     continue
                 pos_high_frac = sum(r["qualitative"] == "positive-high" for r in exact) / len(exact)
@@ -432,9 +436,9 @@ def _evaluate_panel_extremes(
                     policy.min_heap_spike_ratio is not None
                     and spike_ratio >= policy.min_heap_spike_ratio
                     and (
-                        direction == "ceiling"
-                        or pos_high_frac >= 0.80
-                        or not any(r["qualitative"] for r in exact)
+                        (direction == "ceiling" or pos_high_frac >= 0.80)
+                        if has_qual
+                        else (len(exact) >= 10 and len(exact) >= 3 * interior_max)
                     )
                 )
                 if not (same_bounds > 0 or spike_ok):
@@ -443,7 +447,8 @@ def _evaluate_panel_extremes(
                 inferred = True
             else:
                 qualitative_support = (
-                    fraction >= policy.inference_heap_fraction
+                    has_qual
+                    and fraction >= policy.inference_heap_fraction
                     and agree >= policy.min_qualitative_agreement
                     and (
                         direction == "ceiling"
@@ -457,14 +462,18 @@ def _evaluate_panel_extremes(
                     policy.min_heap_spike_ratio is not None
                     and len(exact) >= policy.min_heap_rows
                     and spike_ratio >= policy.min_heap_spike_ratio
-                    and agree >= policy.min_spike_qualitative_agreement
                     and (
-                        direction == "ceiling"
-                        or any(r["qualitative"] == "positive-high" for r in exact)
-                        or not any(r["qualitative"] for r in exact)
+                        (
+                            agree >= policy.min_spike_qualitative_agreement
+                            and (
+                                direction == "ceiling"
+                                or any(r["qualitative"] == "positive-high" for r in exact)
+                            )
+                        )
+                        if has_qual
+                        else (len(exact) >= 3 * interior_max)
                     )
                 )
-                has_qual = any(r["qualitative"] for r in exact)
                 explicit_support = same_bounds > 0 and (
                     agree >= policy.min_qualitative_agreement if has_qual else True
                 )
@@ -760,3 +769,273 @@ def summarize_shared_limits(panels, source_components, verified_protocols=None, 
             )
         )
     return result
+
+
+_V2_CONC_ENDPOINTS = frozenset(
+    {
+        "ic50",
+        "kd",
+        "ec50",
+        "kd_ic50",
+        "kd_ec50",
+        "kd_via_ic50",
+        "kd_via_ec50",
+        "mhc_binding_ic50",
+    }
+)
+_UNIT_LOWER_TO_NM = {k.lower(): v for k, v in NM.items()}
+
+
+def screen_v2_pmhc_censoring(
+    pmhc_table,
+    *,
+    policy: CensorScreenPolicy | None = None,
+):
+    """Apply scale-invariant study/assay panel censoring to a Hitlist v2 ``pmhc_assays`` table.
+
+    Upgrades statistically confirmed exact (``=``) ceiling heaps to ``>=`` and floor heaps
+    to ``<=`` using :meth:`CensorScreenPolicy.lab_assay_default` (no universal nM cutoffs,
+    never rewriting explicit inequalities, rejecting quantized rounding grids via interior
+    multiplicity, and skipping conflicting directions). Preserves original qualifiers in a
+    ``raw_qualifier`` column when any row is upgraded.
+    """
+    import pyarrow as pa
+
+    pol = CensorScreenPolicy.lab_assay_default() if policy is None else policy
+    n_total = int(pmhc_table.num_rows) if pmhc_table is not None else 0
+    empty_summary: dict[str, object] = {
+        "policy": asdict(pol),
+        "screened_rows": 0,
+        "upgraded_rows": 0,
+        "upgraded_ceilings": 0,
+        "upgraded_floors": 0,
+        "conflicts_skipped": 0,
+        "panels_triggered": 0,
+    }
+    if (
+        n_total == 0
+        or "endpoint" not in pmhc_table.schema.names
+        or "value" not in pmhc_table.schema.names
+    ):
+        return pmhc_table, empty_summary
+
+    cols = set(pmhc_table.schema.names)
+    eps = pmhc_table["endpoint"].to_pylist()
+    vals = pmhc_table["value"].to_pylist()
+    units = pmhc_table["unit"].to_pylist() if "unit" in cols else [""] * n_total
+    quals_raw = pmhc_table["qualifier"].to_pylist() if "qualifier" in cols else ["="] * n_total
+    peps = pmhc_table["peptide"].to_pylist() if "peptide" in cols else [""] * n_total
+    mids_col = pmhc_table["mhc_ids"].to_pylist() if "mhc_ids" in cols else [None] * n_total
+    studies = pmhc_table["study_id"].to_pylist() if "study_id" in cols else [None] * n_total
+    pmids = pmhc_table["pmid"].to_pylist() if "pmid" in cols else [None] * n_total
+    datasets = pmhc_table["dataset_id"].to_pylist() if "dataset_id" in cols else [None] * n_total
+    mhc_cls = pmhc_table["mhc_class"].to_pylist() if "mhc_class" in cols else [""] * n_total
+    preps = (
+        pmhc_table["assay_preparation"].to_pylist()
+        if "assay_preparation" in cols
+        else [""] * n_total
+    )
+    mechs = (
+        pmhc_table["assay_mechanism"].to_pylist() if "assay_mechanism" in cols else [""] * n_total
+    )
+    dets = pmhc_table["assay_detector"].to_pylist() if "assay_detector" in cols else [""] * n_total
+
+    parsed_rows: list[dict] = []
+    for i in range(n_total):
+        ep = str(eps[i] or "").strip().lower()
+        if ep not in _V2_CONC_ENDPOINTS:
+            continue
+        v_raw = vals[i]
+        if v_raw is None or isinstance(v_raw, bool):
+            continue
+        vf = float(v_raw)
+        if not math.isfinite(vf) or vf <= 0.0:
+            continue
+        u_scale = _UNIT_LOWER_TO_NM.get(str(units[i] or "").strip().lower())
+        if u_scale is None:
+            continue
+        mids = tuple(mids_col[i] or ())
+        if not mids:
+            continue
+        st = str(studies[i] or pmids[i] or datasets[i] or "").strip()
+        if not st:
+            continue
+        q_norm = str(quals_raw[i] or "=").strip() or "="
+        meth = (
+            f"{str(preps[i] or 'unknown').strip()}/"
+            f"{str(mechs[i] or 'unknown').strip()}/"
+            f"{str(dets[i] or 'unknown').strip()}"
+        )
+        pep_s = str(peps[i] or "").strip()
+        parsed_rows.append(
+            dict(
+                row_idx=i,
+                study=st,
+                mhc_class=str(mhc_cls[i] or "").strip(),
+                allele=mids,
+                method=meth,
+                response=ep,
+                pep_len=len(pep_s) if pep_s else None,
+                value=vf * u_scale,
+                qualifier=q_norm,
+                qualitative="",
+            )
+        )
+
+    if not parsed_rows:
+        return pmhc_table, empty_summary
+
+    scope_panels: list[tuple[str, bool, dict[tuple, list[dict]]]] = []
+    if pol.stratify_by_peptide_length:
+        p_sl: dict[tuple, list[dict]] = defaultdict(list)
+        for r in parsed_rows:
+            if r["pep_len"] is not None:
+                p_sl[
+                    (
+                        r["study"],
+                        r["mhc_class"],
+                        r["allele"],
+                        r["method"],
+                        r["response"],
+                        r["pep_len"],
+                    )
+                ].append(r)
+        scope_panels.append(("study_len", False, p_sl))
+
+    p_s: dict[tuple, list[dict]] = defaultdict(list)
+    for r in parsed_rows:
+        p_s[(r["study"], r["mhc_class"], r["allele"], r["method"], r["response"])].append(r)
+    scope_panels.append(("study", False, p_s))
+
+    if pol.scope == "lab_and_study":
+        if pol.stratify_by_peptide_length:
+            p_sal: dict[tuple, list[dict]] = defaultdict(list)
+            for r in parsed_rows:
+                if r["pep_len"] is not None:
+                    p_sal[
+                        (r["study"], r["mhc_class"], r["method"], r["response"], r["pep_len"])
+                    ].append(r)
+            scope_panels.append(("lab_assay_len", True, p_sal))
+
+        p_sa: dict[tuple, list[dict]] = defaultdict(list)
+        for r in parsed_rows:
+            p_sa[(r["study"], r["mhc_class"], r["method"], r["response"])].append(r)
+        scope_panels.append(("lab_assay", True, p_sa))
+
+    row_candidates: dict[int, list[tuple[int, str]]] = defaultdict(list)
+    panels_triggered = 0
+    for scope_name, is_assay_wide, panels in scope_panels:
+        prio = _SCOPE_PRIORITY.get(scope_name, 99)
+        for _pk, prow in panels.items():
+            if len(prow) < pol.min_panel_rows:
+                continue
+            by_val: dict[float, list[dict]] = defaultdict(list)
+            for r in prow:
+                by_val[r["value"]].append(r)
+            values = sorted(by_val.keys())
+            if len(values) < pol.min_distinct_values:
+                continue
+            n_rows = len(prow)
+            max_beyond = int(math.floor(pol.max_beyond_fraction * n_rows))
+            interior_max = max((len(by_val[v]) for v in values[1:-1]), default=1)
+            for direction in ("floor", "ceiling"):
+                ordered = values if direction == "floor" else list(reversed(values))
+                beyond_count = 0
+                for idx, val in enumerate(ordered):
+                    if beyond_count > max_beyond:
+                        break
+                    at_val = by_val[val]
+                    exact = [r for r in at_val if r["qualifier"] == "="]
+                    same = ("<", "<=") if direction == "floor" else (">", ">=")
+                    opposite = (">", ">=") if direction == "floor" else ("<", "<=")
+                    same_bounds = sum(r["qualifier"] in same for r in at_val)
+                    opposite_bounds = sum(r["qualifier"] in opposite for r in at_val)
+                    fraction = len(exact) / n_rows
+                    meets_heap = (
+                        len(exact) >= pol.min_heap_rows and fraction >= pol.min_heap_fraction
+                    )
+                    if not meets_heap and not (
+                        pol.scope == "lab_and_study"
+                        and not is_assay_wide
+                        and same_bounds >= 1
+                        and len(exact) >= 1
+                    ):
+                        beyond_count += len(at_val)
+                        continue
+                    if idx + 1 >= len(ordered) or opposite_bounds > 0:
+                        beyond_count += len(at_val)
+                        continue
+                    nbr_count = len(by_val[ordered[idx + 1]])
+                    spike_ratio = len(exact) / max(1, nbr_count)
+                    if is_assay_wide:
+                        if len({r["allele"] for r in at_val}) < pol.min_lab_assay_alleles:
+                            beyond_count += len(at_val)
+                            continue
+                        spike_ok = (
+                            pol.min_heap_spike_ratio is not None
+                            and spike_ratio >= pol.min_heap_spike_ratio
+                            and len(exact) >= 10
+                            and len(exact) >= 3 * interior_max
+                        )
+                        inferred = bool(same_bounds > 0 or spike_ok)
+                    else:
+                        spike_ok = (
+                            pol.min_heap_spike_ratio is not None
+                            and len(exact) >= pol.min_heap_rows
+                            and spike_ratio >= pol.min_heap_spike_ratio
+                            and len(exact) >= 3 * interior_max
+                        )
+                        inferred = bool(same_bounds > 0 or spike_ok)
+                    if inferred:
+                        qual_out = "<=" if direction == "floor" else ">="
+                        panels_triggered += 1
+                        for r in exact:
+                            row_candidates[r["row_idx"]].append((prio, qual_out))
+                        break
+                    beyond_count += len(at_val)
+
+    upgraded_ceilings = 0
+    upgraded_floors = 0
+    conflicts_skipped = 0
+    new_quals = [str(q) if q is not None else "=" for q in quals_raw]
+    changed = False
+    for ri, cand_list in row_candidates.items():
+        q_set = {q for _, q in cand_list}
+        if len(q_set) > 1:
+            conflicts_skipped += 1
+            continue
+        cand_list.sort(key=lambda x: x[0])
+        q_eff = cand_list[0][1]
+        if new_quals[ri] == "=":
+            new_quals[ri] = q_eff
+            changed = True
+            if q_eff == ">=":
+                upgraded_ceilings += 1
+            else:
+                upgraded_floors += 1
+
+    updated = pmhc_table
+    if changed:
+        raw_q_arr = pa.array(
+            [str(q) if q is not None else "=" for q in quals_raw], type=pa.string()
+        )
+        new_q_arr = pa.array(new_quals, type=pa.string())
+        if "raw_qualifier" not in updated.schema.names:
+            updated = updated.append_column("raw_qualifier", raw_q_arr)
+        if "qualifier" in updated.schema.names:
+            updated = updated.set_column(
+                updated.schema.get_field_index("qualifier"), "qualifier", new_q_arr
+            )
+        else:
+            updated = updated.append_column("qualifier", new_q_arr)
+
+    summary = {
+        "policy": asdict(pol),
+        "screened_rows": len(parsed_rows),
+        "upgraded_rows": upgraded_ceilings + upgraded_floors,
+        "upgraded_ceilings": upgraded_ceilings,
+        "upgraded_floors": upgraded_floors,
+        "conflicts_skipped": conflicts_skipped,
+        "panels_triggered": panels_triggered,
+    }
+    return updated, summary

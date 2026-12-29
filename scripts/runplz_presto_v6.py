@@ -2909,6 +2909,9 @@ def run_presto_v6(
     readout_mode: str = "split_linear",
     use_ms_biophys_protocol: bool = False,
     bag_agg_mode: str = "logmeanexp",
+    presentation_binding_model: str = "linear",
+    loading_half_max_kd_nm_init: float = 500.0,
+    nonspecific_binding_kd_nm: float = 0.0,
     pres_kd_nonbinder_cap: float = 0.0,
     separate_nk_head: bool = False,
     coupled_boltzmann_kd: bool = False,
@@ -3396,6 +3399,12 @@ def run_presto_v6(
         extra_id_cfg["ms_biophys"] = True
     if str(bag_agg_mode or "logmeanexp").strip() != "logmeanexp":
         extra_id_cfg["bag_agg"] = str(bag_agg_mode).strip()
+    if str(presentation_binding_model or "linear").strip() != "linear":
+        extra_id_cfg["pres_bind_model"] = str(presentation_binding_model).strip()
+    if abs(float(loading_half_max_kd_nm_init) - 500.0) > 1e-3:
+        extra_id_cfg["kd_half_init_nm"] = round(float(loading_half_max_kd_nm_init), 1)
+    if float(nonspecific_binding_kd_nm) > 0.0:
+        extra_id_cfg["nonspecific_kd_nm"] = round(float(nonspecific_binding_kd_nm), 1)
     if float(pres_kd_nonbinder_cap) > 0.0:
         extra_id_cfg["pres_kd_cap"] = round(float(pres_kd_nonbinder_cap), 2)
     if bool(separate_nk_head):
@@ -5964,6 +5973,9 @@ def run_presto_v6(
             separate_lab_digestion=bool(separate_lab_digestion),
             use_ms_biophys_protocol=bool(use_ms_biophys_protocol),
             bag_agg_mode=str(bag_agg_mode or "logmeanexp"),
+            presentation_binding_model=str(presentation_binding_model or "linear"),
+            loading_half_max_kd_nm_init=float(loading_half_max_kd_nm_init),
+            nonspecific_binding_kd_nm=float(nonspecific_binding_kd_nm),
             pres_kd_nonbinder_cap=float(pres_kd_nonbinder_cap),
             separate_nk_head=bool(separate_nk_head),
             conformer_kernel_size=int(conformer_kernel_size),
@@ -7691,6 +7703,13 @@ def run_presto_v6(
                         f"{_p2_str}",
                         flush=True,
                     )
+                if is_v8 and hasattr(model, "presentation_physics_summary"):
+                    phys_sum = model.presentation_physics_summary()
+                    v_rec["presentation_physics"] = phys_sum
+                    print(
+                        f"[v6] step={step} presentation loading physics (nM): {phys_sum}",
+                        flush=True,
+                    )
                 if v_rec.get("expanded_stability_val"):
                     print(
                         f"[v6] step={step} expanded stability val (n>100): "
@@ -8191,6 +8210,9 @@ def main(
     readout_mode: str = "split_linear",
     use_ms_biophys_protocol: bool = False,
     bag_agg_mode: str = "logmeanexp",
+    presentation_binding_model: str = "linear",
+    loading_half_max_kd_nm_init: float = 500.0,
+    nonspecific_binding_kd_nm: float = 0.0,
     pres_kd_nonbinder_cap: float = 0.0,
     separate_nk_head: bool = False,
     coupled_boltzmann_kd: bool = False,
@@ -8395,6 +8417,9 @@ def main(
         readout_mode=readout_mode,
         use_ms_biophys_protocol=use_ms_biophys_protocol,
         bag_agg_mode=bag_agg_mode,
+        presentation_binding_model=presentation_binding_model,
+        loading_half_max_kd_nm_init=loading_half_max_kd_nm_init,
+        nonspecific_binding_kd_nm=nonspecific_binding_kd_nm,
         pres_kd_nonbinder_cap=pres_kd_nonbinder_cap,
         separate_nk_head=separate_nk_head,
         coupled_boltzmann_kd=coupled_boltzmann_kd,

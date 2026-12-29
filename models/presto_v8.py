@@ -77,6 +77,7 @@ from .binding_interfaces import (
     PairformerSinkhornBindingHead,
     RoPESelfAttentionBlock,
     build_imgt_groove_coords,
+    get_cached_arange,
 )
 from .imgt_groove import (
     IMGT_AA_VOCAB_SIZE,
@@ -141,6 +142,10 @@ VALID_BAG_AGG_MODES: tuple[str, ...] = (
     "logmeanexp",
     "logsumexp",
     "noisy_or",
+)
+VALID_PRESENTATION_BINDING_MODES: tuple[str, ...] = (
+    "linear",
+    "langmuir_occupancy",
 )
 
 
@@ -1320,7 +1325,7 @@ class _GrooveParameterizedCoreAttention(nn.Module):
         b_ctr = g_u["bulge_center"].index_select(0, pair_al_t)
         b_flx = g_u["bulge_flex"].index_select(0, pair_al_t)
 
-        idx_f = torch.arange(max_p, device=dev, dtype=torch.float32).unsqueeze(0)  # (1, L)
+        idx_f = get_cached_arange(max_p, device=dev, dtype=torch.float32).unsqueeze(0)  # (1, L)
         valid_f = (~p_pad_mask).to(dtype=torch.float32)  # (B, L)
         lp_f = lp_t.to(dtype=torch.float32)
         l_span = (lp_f - 1.0).clamp_min(0.0)  # (B,) max valid residue index
@@ -1334,7 +1339,9 @@ class _GrooveParameterizedCoreAttention(nn.Module):
             k_cands = min(self.max_scan_shifts, max(1, max_p - 5))
             w_base_1d = w0.clamp(min=2.0).minimum(l_span)  # (B,)
             room = (l_span - w_base_1d).clamp_min(0.0)  # (B,)
-            s_idx = torch.arange(k_cands, device=dev, dtype=torch.float32).unsqueeze(0)  # (1, S)
+            s_idx = get_cached_arange(k_cands, device=dev, dtype=torch.float32).unsqueeze(
+                0
+            )  # (1, S)
             if k_cands > 1:
                 stride = torch.where(
                     room > float(k_cands - 1),
@@ -2110,7 +2117,7 @@ class _SlidingRegisterBindingHead(nn.Module):
                 and self.groove_coord_proj is not None
             )
             pep_lens_t = torch.tensor([len(p) for p in peptides], dtype=torch.long, device=dev)
-            pos_p = torch.arange(max_p, dtype=torch.long, device=dev).unsqueeze(0)
+            pos_p = get_cached_arange(max_p, dtype=torch.long, device=dev).unsqueeze(0)
             p_pad_m = pos_p >= pep_lens_t.unsqueeze(1)
             p_val_m = (~p_pad_m).to(dtype=dt).unsqueeze(-1)
             open_pair = open_avg_u.index_select(0, pair_al_t)
@@ -3735,7 +3742,10 @@ class PrestoV8Config:
     separate_lab_digestion: bool = False
     use_ms_biophys_protocol: bool = False
     bag_agg_mode: str = "logmeanexp"
-    pres_kd_nonbinder_cap: float = 0.0
+    presentation_binding_model: str = "linear"
+    loading_half_max_kd_nm_init: float = 500.0
+    nonspecific_binding_kd_nm: float = 0.0
+    pres_kd_nonbinder_cap: float = 0.0  # deprecated legacy log10 alias
     separate_nk_head: bool = False
     conformer_kernel_size: int = 0
     enable_teacher_heads: bool = False
@@ -3773,6 +3783,15 @@ class PrestoV8Config:
             raise ValueError(
                 f"Unknown bag_agg_mode={self.bag_agg_mode!r}; expected one of {VALID_BAG_AGG_MODES}"
             )
+        if self.presentation_binding_model not in VALID_PRESENTATION_BINDING_MODES:
+            raise ValueError(
+                f"Unknown presentation_binding_model={self.presentation_binding_model!r}; "
+                f"expected one of {VALID_PRESENTATION_BINDING_MODES}"
+            )
+        if float(self.loading_half_max_kd_nm_init) <= 0.0:
+            raise ValueError("loading_half_max_kd_nm_init must be > 0 nM")
+        if float(self.nonspecific_binding_kd_nm) < 0.0:
+            raise ValueError("nonspecific_binding_kd_nm must be >= 0 nM")
         if self.groove_grid_mode not in VALID_GROOVE_GRID_MODES:
             raise ValueError(
                 f"Unknown groove_grid_mode={self.groove_grid_mode!r}; "
@@ -6182,16 +6201,40 @@ class PrestoV8(nn.Module):
             else None
         )
 
-        # Stage 3: Surface Presentation = Causal Joint Log-Prob Anchor + Loading Residual
-        # log P(pres) = log_sigmoid(-s_kd*(log10_kd - theta_kd)) + a_proc*log_sigmoid(q1) + delta
-        self.pres_kd_slope_raw = nn.Parameter(torch.tensor(1.313))  # softplus -> ~1.5
-        self.pres_kd_center = nn.Parameter(torch.tensor(2.70))  # ~500 nM
+        # Stage 3: Surface Presentation = Competitive Binding Loading + Processing + Editing
+        # Legacy ("linear"): -slope * (log10_kd - log10_kd_center)
+        # First-principles ("langmuir_occupancy"):
+        #   theta_bind(Kd) = 1 / (1 + (Kd / loading_half_max_kd_nm)^h)
+        #   binding_loading_logit = log(theta_bind(Kd) + pi_bg) + basal_logit
+        # where Kd_50 (nM), kinetic-editing Hill exponent h, non-specific/MS background floor
+        # pi_bg, and basal surface-loading intercept are all learned directly from data.
+        use_langmuir = self.config.presentation_binding_model == "langmuir_occupancy"
+        kd_half_log10_init = (
+            math.log10(float(self.config.loading_half_max_kd_nm_init)) if use_langmuir else 2.70
+        )
+        slope_raw_init = 0.54132485 if use_langmuir else 1.313  # softplus -> 1.0 (Langmuir) / ~1.5
+        self.pres_kd_slope_raw = nn.Parameter(torch.tensor(slope_raw_init))
+        self.pres_kd_center = nn.Parameter(torch.tensor(kd_half_log10_init))
         self.pres_proc_scale_raw = nn.Parameter(torch.tensor(-0.55))  # softplus -> ~0.45
+        if use_langmuir:
+            # Learnable background occupancy floor pi_bg (init 0.5%, clamped 1e-4..0.15)
+            # and basal surface presentation intercept separating global elution scale from Kd.
+            self.presentation_background_floor_logit: nn.Parameter | None = nn.Parameter(
+                torch.tensor(-5.2933)
+            )
+            self.presentation_basal_logit: nn.Parameter | None = nn.Parameter(torch.tensor(0.0))
+        else:
+            self.presentation_background_floor_logit = None
+            self.presentation_basal_logit = None
         if self.config.topology_split_presentation:
             # Separate open-groove (Class II) biophysical presentation scalars driven purely by
             # sequence-derived groove opening probability (zero class labels!).
-            self.pres_kd_slope_open_raw: nn.Parameter | None = nn.Parameter(torch.tensor(1.313))
-            self.pres_kd_center_open: nn.Parameter | None = nn.Parameter(torch.tensor(2.70))
+            self.pres_kd_slope_open_raw: nn.Parameter | None = nn.Parameter(
+                torch.tensor(slope_raw_init)
+            )
+            self.pres_kd_center_open: nn.Parameter | None = nn.Parameter(
+                torch.tensor(kd_half_log10_init)
+            )
             self.pres_proc_scale_open_raw: nn.Parameter | None = nn.Parameter(torch.tensor(-0.55))
         else:
             self.pres_kd_slope_open_raw = None
@@ -8705,26 +8748,9 @@ class PrestoV8(nn.Module):
                 surface_presentation_state = z_pres_closed
 
             # Biophysical joint probability gating: non-binders cannot hijack top-0.1% tail!
-            if (
-                self.config.topology_split_presentation
-                and c_open is not None
-                and self.pres_kd_slope_open_raw is not None
-                and self.pres_kd_center_open is not None
-                and self.pres_proc_scale_open_raw is not None
-            ):
-                kd_slope = (1.0 - c_open) * F.softplus(self.pres_kd_slope_raw).to(
-                    dtype=dt
-                ) + c_open * F.softplus(self.pres_kd_slope_open_raw).to(dtype=dt)
-                kd_center = (1.0 - c_open) * self.pres_kd_center.to(
-                    dtype=dt
-                ) + c_open * self.pres_kd_center_open.to(dtype=dt)
-                proc_scale = (1.0 - c_open) * F.softplus(self.pres_proc_scale_raw).to(
-                    dtype=dt
-                ) + c_open * F.softplus(self.pres_proc_scale_open_raw).to(dtype=dt)
-            else:
-                kd_slope = F.softplus(self.pres_kd_slope_raw).to(dtype=dt)
-                kd_center = self.pres_kd_center.to(dtype=dt)
-                proc_scale = F.softplus(self.pres_proc_scale_raw).to(dtype=dt)
+            c_bind_loading_logit, kd_center, proc_scale = self._compute_binding_loading_logit(
+                c_kd, c_open=c_open, dtype=dt
+            )
             c_q1_cyto = processing_canon_logit.index_select(0, cand_row_t)
             if (
                 self.config.openness_gated_pres_ctx
@@ -8740,18 +8766,7 @@ class PrestoV8(nn.Module):
                 c_q1 = (1.0 - c_open_gate) * c_q1_cyto + c_open_gate * c_q1_endo
             else:
                 c_q1 = c_q1_cyto
-            # Unsaturated Boltzmann binding log-odds: full live elution gradient (-kd_slope)
-            # across strong binders (1..500 nM) AND steep rejection of non-binders (>5,000 nM)!
-            # Smooth physiological non-binder ceiling inside c_pres_phys prevents 50:1 elution
-            # decoys from dragging canonical Kd past 5.0 log10 nM (100 uM) while keeping >99%
-            # live slope across binders & weak binders (1..5,000 nM)!
-            kd_cap = float(self.config.pres_kd_nonbinder_cap)
-            c_kd_for_pres = (
-                (kd_cap - 0.5 * F.softplus(2.0 * (kd_cap - c_kd))) if kd_cap > 0.0 else c_kd
-            )
-            c_pres_phys = -kd_slope * (c_kd_for_pres - kd_center) + (
-                c_endog * proc_scale * F.logsigmoid(c_q1)
-            )
+            c_pres_phys = c_bind_loading_logit + (c_endog * proc_scale * F.logsigmoid(c_q1))
             erap_kd_center_out = kd_center
             if self.erap_kinetics is not None and erap_row_kinetics is not None:
                 c_erap_open = _hard_deadzone_open_gate(c_open) if c_open is not None else None
@@ -9859,6 +9874,17 @@ class PrestoV8(nn.Module):
                             break
                         c_acc += n_sp
                         e0 += 1
+                    # Align non-terminal slice sizes to multiples of 256 pairs so torch.compile
+                    # sees a compact discrete set of batch dimensions rather than arbitrary counts.
+                    sl_len = e0 - s0
+                    if e0 < n_pairs_total and sl_len > 256:
+                        aligned_len = (sl_len // 256) * 256
+                        if aligned_len >= 256 and aligned_len < sl_len:
+                            e0 = s0 + aligned_len
+                            c_acc = sum(
+                                len(spans_for_length(len(cb_full.unique_pairs[i][0])))
+                                for i in range(s0, e0)
+                            )
                     pair_slices.append((s0, e0, c_acc))
                     s0 = e0
                 # Merge tiny trailing slice (<128 pairs) into previous slice when within 1.25x
@@ -10113,26 +10139,9 @@ class PrestoV8(nn.Module):
             else:
                 z_pres_state = z_pres_closed
 
-            if (
-                self.config.topology_split_presentation
-                and c_open is not None
-                and self.pres_kd_slope_open_raw is not None
-                and self.pres_kd_center_open is not None
-                and self.pres_proc_scale_open_raw is not None
-            ):
-                kd_slope = (1.0 - c_open) * F.softplus(self.pres_kd_slope_raw).to(
-                    dtype=dt
-                ) + c_open * F.softplus(self.pres_kd_slope_open_raw).to(dtype=dt)
-                kd_center = (1.0 - c_open) * self.pres_kd_center.to(
-                    dtype=dt
-                ) + c_open * self.pres_kd_center_open.to(dtype=dt)
-                proc_scale = (1.0 - c_open) * F.softplus(self.pres_proc_scale_raw).to(
-                    dtype=dt
-                ) + c_open * F.softplus(self.pres_proc_scale_open_raw).to(dtype=dt)
-            else:
-                kd_slope = F.softplus(self.pres_kd_slope_raw).to(dtype=dt)
-                kd_center = self.pres_kd_center.to(dtype=dt)
-                proc_scale = F.softplus(self.pres_proc_scale_raw).to(dtype=dt)
+            c_bind_loading_logit, kd_center, proc_scale = self._compute_binding_loading_logit(
+                c_kd, c_open=c_open, dtype=dt
+            )
 
             c_q1_cyto = _q1_cyto_dctx.index_select(0, sl_dctx)
             if q1_endo_dctx is not None and c_open_gate is not None:
@@ -10141,16 +10150,7 @@ class PrestoV8(nn.Module):
                 )
             else:
                 c_q1 = c_q1_cyto
-            # Smooth physiological non-binder ceiling inside c_pres_phys prevents 50:1 elution
-            # decoys from dragging canonical Kd past 5.0 log10 nM (100 uM) while keeping >99%
-            # live slope across binders & weak binders (1..5,000 nM)!
-            kd_cap = float(self.config.pres_kd_nonbinder_cap)
-            c_kd_for_pres = (
-                (kd_cap - 0.5 * F.softplus(2.0 * (kd_cap - c_kd))) if kd_cap > 0.0 else c_kd
-            )
-            c_pres_phys = -kd_slope * (c_kd_for_pres - kd_center) + (
-                c_endog * proc_scale * F.logsigmoid(c_q1)
-            )
+            c_pres_phys = c_bind_loading_logit + (c_endog * proc_scale * F.logsigmoid(c_q1))
             if self.erap_kinetics is not None and erap_dctx_kin is not None:
                 c_erap_open = _hard_deadzone_open_gate(c_open) if c_open is not None else None
                 erap_cand_t = (
@@ -10389,6 +10389,137 @@ class PrestoV8(nn.Module):
             return z_bind + self.binding_readout_mlp(z_bind)
         return z_bind
 
+    def _compute_binding_loading_logit(
+        self,
+        c_kd: torch.Tensor,
+        *,
+        c_open: torch.Tensor | None = None,
+        dtype: torch.dtype,
+        detach_params: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Map intrinsic binding affinity ``log10(Kd_nM)`` into surface-loading log-rate.
+
+        Returns ``(binding_loading_logit, kd_center_log10_nm, proc_scale)``.
+
+        - ``presentation_binding_model == "langmuir_occupancy"``: First-principles competitive
+          Langmuir/Hill equilibrium binding occupancy plus a data-learned non-specific / MS
+          background floor (Dalchau et al. 2011; Racle et al. 2019):
+          ``theta_bind(Kd) = 1 / (1 + (Kd / loading_half_max_kd_nm)^h)``
+          ``binding_loading_logit = log(theta_bind(Kd) + pi_bg) + basal_logit``
+          Smoothly saturates on BOTH strong binders (``theta -> 1``) and non-binders
+          (``theta -> pi_bg``) with zero hardcoded ``Kd`` thresholds.
+        - ``presentation_binding_model == "linear"``: Legacy linear log-odds
+          ``-slope * (log10_kd_eff - kd_center)``, with optional two-state non-specific binding
+          dissociation constant ``nonspecific_binding_kd_nm`` (in nM, exact partition sum
+          ``1/Kd_eff = 1/Kd + 1/Kd_nonspecific``) or deprecated ``pres_kd_nonbinder_cap``.
+        """
+        dev = c_kd.device
+        p_slope = self.pres_kd_slope_raw.detach() if detach_params else self.pres_kd_slope_raw
+        p_center = self.pres_kd_center.detach() if detach_params else self.pres_kd_center
+        p_proc = self.pres_proc_scale_raw.detach() if detach_params else self.pres_proc_scale_raw
+        if (
+            self.config.topology_split_presentation
+            and c_open is not None
+            and self.pres_kd_slope_open_raw is not None
+            and self.pres_kd_center_open is not None
+            and self.pres_proc_scale_open_raw is not None
+        ):
+            p_slope_o = (
+                self.pres_kd_slope_open_raw.detach()
+                if detach_params
+                else self.pres_kd_slope_open_raw
+            )
+            p_center_o = (
+                self.pres_kd_center_open.detach() if detach_params else self.pres_kd_center_open
+            )
+            p_proc_o = (
+                self.pres_proc_scale_open_raw.detach()
+                if detach_params
+                else self.pres_proc_scale_open_raw
+            )
+            kd_slope = (1.0 - c_open) * F.softplus(p_slope).to(
+                device=dev, dtype=dtype
+            ) + c_open * F.softplus(p_slope_o).to(device=dev, dtype=dtype)
+            kd_center = (1.0 - c_open) * p_center.to(
+                device=dev, dtype=dtype
+            ) + c_open * p_center_o.to(device=dev, dtype=dtype)
+            proc_scale = (1.0 - c_open) * F.softplus(p_proc).to(
+                device=dev, dtype=dtype
+            ) + c_open * F.softplus(p_proc_o).to(device=dev, dtype=dtype)
+        else:
+            kd_slope = F.softplus(p_slope).to(device=dev, dtype=dtype)
+            kd_center = p_center.to(device=dev, dtype=dtype)
+            proc_scale = F.softplus(p_proc).to(device=dev, dtype=dtype)
+
+        if (
+            self.config.presentation_binding_model == "langmuir_occupancy"
+            and self.presentation_background_floor_logit is not None
+            and self.presentation_basal_logit is not None
+        ):
+            ln10 = math.log(10.0)
+            p_bg = (
+                self.presentation_background_floor_logit.detach()
+                if detach_params
+                else self.presentation_background_floor_logit
+            )
+            p_basal = (
+                self.presentation_basal_logit.detach()
+                if detach_params
+                else self.presentation_basal_logit
+            )
+            # Compute log(theta_bind + pi_bg) in FP32 for exact dynamic range across 1..1e6 nM
+            hill_f = kd_slope.float()
+            log_occ = -F.softplus(hill_f * ln10 * (c_kd.float() - kd_center.float()))
+            log_pi = F.logsigmoid(p_bg.float()).clamp(math.log(1e-4), math.log(0.15)).to(device=dev)
+            binding_logit = (torch.logaddexp(log_occ, log_pi) + p_basal.float().to(device=dev)).to(
+                dtype=dtype
+            )
+            return binding_logit, kd_center, proc_scale
+
+        c_kd_eff = c_kd
+        ns_kd_nm = float(self.config.nonspecific_binding_kd_nm)
+        if ns_kd_nm > 0.0:
+            ln10 = math.log(10.0)
+            neg_ln_ns = torch.tensor(-ln10 * math.log10(ns_kd_nm), device=dev, dtype=torch.float32)
+            c_kd_eff = (-torch.logaddexp(-ln10 * c_kd.float(), neg_ln_ns) / ln10).to(dtype=dtype)
+        elif float(self.config.pres_kd_nonbinder_cap) > 0.0:
+            kd_cap = float(self.config.pres_kd_nonbinder_cap)
+            c_kd_eff = kd_cap - 0.5 * F.softplus(2.0 * (kd_cap - c_kd))
+        return -kd_slope * (c_kd_eff - kd_center), kd_center, proc_scale
+
+    def presentation_physics_summary(self) -> dict[str, float | str]:
+        """Return plain-English presentation loading parameters in nanomolar (nM)."""
+        with torch.no_grad():
+            kd_half_nm = float(10.0 ** float(self.pres_kd_center.detach().float().item()))
+            slope_v = float(F.softplus(self.pres_kd_slope_raw.detach().float()).item())
+            proc_v = float(F.softplus(self.pres_proc_scale_raw.detach().float()).item())
+            out: dict[str, float | str] = {
+                "presentation_binding_model": str(self.config.presentation_binding_model),
+                "loading_half_max_kd_nm": round(kd_half_nm, 2),
+                "processing_log_scale": round(proc_v, 4),
+            }
+            if (
+                self.config.presentation_binding_model == "langmuir_occupancy"
+                and self.presentation_background_floor_logit is not None
+                and self.presentation_basal_logit is not None
+            ):
+                pi_bg = float(
+                    torch.sigmoid(self.presentation_background_floor_logit.detach().float())
+                    .clamp(1e-4, 0.15)
+                    .item()
+                )
+                basal = float(self.presentation_basal_logit.detach().float().item())
+                kd_bg_nm = kd_half_nm * (pi_bg ** (-1.0 / max(slope_v, 0.1)))
+                out["loading_hill_exponent"] = round(slope_v, 4)
+                out["presentation_background_floor"] = round(pi_bg, 5)
+                out["presentation_basal_logit"] = round(basal, 4)
+                out["implied_background_transition_kd_nm"] = round(kd_bg_nm, 1)
+            else:
+                out["linear_log10_kd_slope"] = round(slope_v, 4)
+                if float(self.config.nonspecific_binding_kd_nm) > 0.0:
+                    out["nonspecific_binding_kd_nm"] = float(self.config.nonspecific_binding_kd_nm)
+            return out
+
     def canonical_kd_from_q0(self, q0_out: Mapping[str, Any]) -> tuple[torch.Tensor, torch.Tensor]:
         """Single source of truth for canonical ``(log10_kd, log_var)`` from Q0 binding outputs."""
         z_bind_u: torch.Tensor = self._decode_binding_latent(q0_out["z_bind"])
@@ -10513,11 +10644,10 @@ class PrestoV8(nn.Module):
         supply = -s_kd * (kd_in - c_kd)
         if is_endog and pres_mu is not None and self.recog_proc_lift_scale_raw is not None:
             pres_in = pres_mu.detach() if self.config.detach_q5_upstream else pres_mu
-            kd_slope_p = F.softplus(self.pres_kd_slope_raw).detach().to(device=dev, dtype=dt)
-            kd_center_p = self.pres_kd_center.detach().to(device=dev, dtype=dt)
-            proc_load_delta = pres_in.to(device=dev, dtype=dt) - (
-                -kd_slope_p * (kd_in - kd_center_p)
+            bind_base, _, _ = self._compute_binding_loading_logit(
+                kd_in, dtype=dt, detach_params=True
             )
+            proc_load_delta = pres_in.to(device=dev, dtype=dt) - bind_base
             s_proc = F.softplus(self.recog_proc_lift_scale_raw).to(device=dev, dtype=dt)
             supply = supply + s_proc * (3.0 * torch.tanh(proc_load_delta / 3.0))
         return supply

@@ -1,3 +1,16 @@
+# 2026-12-29 Wave L Attempt 2 Pre-Launch Fixes, Private GCS Staging & GCP Flex-Start `H100` Screen (`L0`–`L5`)
+
+Spec: [2026-12-29_wave-l-attempt2-gcp-and-prelaunch-fixes.md](../experiments/agents/antigravity/plans/2026-12-29_wave-l-attempt2-gcp-and-prelaunch-fixes.md) · Handoff: [handoff_wave_l_next_agent_2026-12-29.md](handoff_wave_l_next_agent_2026-12-29.md)
+
+- [x] **Step 1 — Wire Recurring-Threshold Censoring (`CensorScreenPolicy.lab_assay_default()`) into Hitlist v2 Loader:** Supported qualitative-absent extreme-spike detection with interior-multiplicity quantized-grid rejection in `data/measurement_curation.py`, wired `infer_panel_censoring` into `data/hitlist_v2_loader.py` + `data/hitlist_v2_cache.py` (`hitlist_v2_ipc_cache_v2`), and audited live `~/.hitlist/releases/v16` (`417,429` train rows in `3.91s` → `4,296` upgraded: `2,947 >=` ceilings + `1,349 <=` floors across `292` panels, `0` conflicts, `pmid:8778027` quantized grid cleanly rejected).
+- [x] **Step 2 — First-Principles Competitive Langmuir/Hill Occupancy Presentation Physics & Safe Constant Caching (`inference_mode(False)`-Protected):** Replaced ad-hoc `log10` `5.0` cap with `--presentation-binding-model langmuir_occupancy` (`theta_bind = 1 / (1 + (Kd / loading_half_max_kd_nm)^h)`, `binding_loading_logit = log(theta_bind + pi_bg) + basal_logit`, all physical parameters learned & logged in `nM`); cached RoPE `(cos, sin)` in `apply_rope_1d()` and `arange` buffers in `compute_dual_terminus_features()` / `_SlidingRegisterBindingHead` under `torch.inference_mode(False)` with inference-before-training backward gradient tests; aligned `sb_d.binding` outer slices to multiples of `256`.
+- [x] **Step 3 — Lock NK (`pmid:37558657`) `0`-Overlap Disjointness & Run Full Repo Gates:** Added unit tests for v2 censoring, Langmuir/Hill presentation physics & scalar param-group routing, cached RoPE/`arange` training-after-inference gradients, and NK I/L-collapsed `0`-overlap parity (verified live on `v16`: `33,891` train vs. `3,635` val, `0` overlap); verified `./lint.sh` (`1,070` files, `0` warnings) and full `./test.sh` (`1,327 passed, 0 failed`).
+- [ ] **Step 4 — Stage Rebuilt `v16` + Expanded Stability + Validation Assets to Private Antigravity GCS Bucket & Prepare GCP Flex-Start Launcher:** Stage `~/.hitlist/releases/v16`, `expanded_stability_val.parquet`, canonical val parquets, and verified offline deps to `gs://presto-wave-l-357760984037-20261229/` (zero writes to Codex's bucket) with atomic 100-step resume, `--max-run-duration`, and `--instance-termination-action=DELETE`.
+- [ ] **Step 5 — Launch Wave L Attempt 2 (`L0`–`L5`, `1,000` Steps × `bs=4096`) on GCP Flex-Start `a3-highgpu-1g` `H100`s (After User Confirmation):** Canary `L0` (or full 6-arm launch per user preference), monitor through Step 500 & Step 1,000, harvest trajectories/checkpoints/per-example `.npz` dumps, and close out `README.md` + `experiments/experiment_log.md`.
+- [ ] **Step 6 — Implement `pirl-unc/presto#289` (Peptide-Family Validation Panel):** Separate validation-only vs. sealed embargo provenance, enforce A–B–C bridge non-transitivity checks, save versioned expansion manifest, report observation-weighted & family-balanced bootstrap CIs, and evaluate Wave L finalists while keeping canonical benchmarks and sealed `TEST` untouched.
+
+---
+
 # 2026-12-28 Wave J Single-Factor Tier-1 Comparative Screen (`J0`–`J7`) on Standalone Hitlist `v16`
 
 Spec: [2026-12-28_wave-j-v16-tier1-screen.md](../experiments/agents/antigravity/plans/2026-12-28_wave-j-v16-tier1-screen.md) · Handoff: [handoff_wave_j_v16_2026-12-28.md](handoff_wave_j_v16_2026-12-28.md)
@@ -13241,3 +13254,11 @@ The initial serial test run during the concurrent Wave J edits had 1,279 passes 
 - [x] Resolve the separate controller regression exposed by the shared-bank tests. Preserve the ceiling after a high-memory single microbatch or a real OOM. Allow a split batch to recover after a transient spike. Exercise both pre-existing controller contracts without changing test thresholds.
 
 **Review.** The original run of the suite on 214b6b9f exposed five failures from caching tensors during inference and one from the permanent ceiling on transient split-batch memory spikes. The new regression reproduced the backward error before the cache fix. After both changes the entire serial suite passed, 1,323 tests with 27 warnings. Repository lint, explicit checks on both reporting scripts, six prediction cross-checks and inspection of all five PDF pages passed. The GCP training package predates both defects.
+
+## 2026-12-29 Codex measured-sample comparison
+
+[Plan](../experiments/agents/codex/plans/2026-12-29_measured-sample-comparison.md)
+
+- [ ] Reconcile frozen GCP G1 and Wave K/L measured draws, contrasts and negatives.
+- [ ] Compare validation snapshots at comparable exposure and verify the derived ledger.
+- [ ] Record findings and limitations in the experiment registry.

@@ -4732,6 +4732,8 @@ def _classify_v8_param(
         "pres_kd_slope",
         "pres_kd_center",
         "pres_proc_scale",
+        "presentation_background_floor_logit",
+        "presentation_basal_logit",
         "hl_kd_slope",
         "hl_kd_center",
         "recog_kd_slope",

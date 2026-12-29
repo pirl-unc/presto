@@ -2,6 +2,7 @@
 
 ## 2026-12-29
 
+- Never slap ad-hoc hardcoded `log10` caps (e.g., `5.0`) or uniform jitter (`U(4.30, 5.30)`) onto an unbounded linear presentation-affinity logit; simulation proved a one-sided `100,000 nM` ceiling on unbounded linear logits actually induces `-0.27` to `-0.55 log10` negative bias at convergence by pulling strong binders downward. Instead, model peptide–MHC loading from first-principles competitive Langmuir/Hill occupancy + a data-learned background/FDR floor (`log(1 / (1 + (Kd / Kd_50)^h) + pi_bg) + basal_logit`), always exposing physical parameters and flags in **nanomolar (`nM`)** with plain-English immunological names.
 - For cached constant tensors shared by evaluation and training, check both call orders. A tensor created during PyTorch inference mode can fail in a trainable projection that saves it for backward. Disable inference mode only during cache entry creation and verify reuse with a real weight gradient.
 
 ## 2026-12-28

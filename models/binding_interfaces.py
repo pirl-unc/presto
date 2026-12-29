@@ -74,6 +74,76 @@ _DP_STATE_TO_ROLE: tuple[int, ...] = (
 )
 
 
+_ROPE_COS_SIN_CACHE: dict[tuple[int, str, torch.dtype], tuple[torch.Tensor, torch.Tensor]] = {}
+_ARANGE_CACHE: dict[tuple[str, torch.dtype], torch.Tensor] = {}
+
+
+def get_cached_arange(
+    length: int,
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Return a cached contiguous ``0..length-1`` tensor safe for both inference and training.
+
+    Cache entries are created outside ``torch.inference_mode`` so tensors first allocated during
+    evaluation can still be saved for backward in trainable layers.
+    """
+    n = max(0, int(length))
+    key = (str(device), dtype)
+    cached = _ARANGE_CACHE.get(key)
+    if (
+        cached is not None
+        and cached.device == device
+        and cached.dtype == dtype
+        and cached.size(0) >= n
+    ):
+        return cached[:n]
+    cap = max(256, n)
+    if cached is not None and cached.size(0) > 0:
+        cap = max(cap, int(cached.size(0)) * 2)
+    with torch.inference_mode(False):
+        t = torch.arange(cap, device=device, dtype=dtype)
+    if len(_ARANGE_CACHE) < 64:
+        _ARANGE_CACHE[key] = t
+    return t[:n]
+
+
+def _get_rope_cos_sin(
+    l_len: int,
+    half: int,
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return cached ``(cos, sin)`` tables of shape ``[1, 1, l_len, half]``."""
+    key = (int(half), str(device), dtype)
+    cached = _ROPE_COS_SIN_CACHE.get(key)
+    if (
+        cached is not None
+        and cached[0].device == device
+        and cached[0].dtype == dtype
+        and cached[0].size(2) >= l_len
+    ):
+        return cached[0][:, :, :l_len, :], cached[1][:, :, :l_len, :]
+    cap = max(256, int(l_len))
+    if cached is not None and cached[0].size(2) > 0:
+        cap = max(cap, int(cached[0].size(2)) * 2)
+    with torch.inference_mode(False):
+        inv_freq = torch.exp(
+            -math.log(10000.0)
+            * torch.arange(half, device=device, dtype=torch.float32)
+            / float(half)
+        )
+        pos = torch.arange(cap, device=device, dtype=torch.float32)
+        angles = pos.unsqueeze(1) * inv_freq.unsqueeze(0)  # (cap, half)
+        cos_tbl = angles.cos().to(dtype=dtype).view(1, 1, cap, half)
+        sin_tbl = angles.sin().to(dtype=dtype).view(1, 1, cap, half)
+    if len(_ROPE_COS_SIN_CACHE) < 64:
+        _ROPE_COS_SIN_CACHE[key] = (cos_tbl, sin_tbl)
+    return cos_tbl[:, :, :l_len, :], sin_tbl[:, :, :l_len, :]
+
+
 def apply_rope_1d(x: torch.Tensor) -> torch.Tensor:
     """Apply shift-equivariant 1D rotary positional embedding to ``x [B, H, L, dh]``."""
     l_len = x.size(-2)
@@ -81,14 +151,7 @@ def apply_rope_1d(x: torch.Tensor) -> torch.Tensor:
     half = dh // 2
     if half == 0:
         return x
-    dev = x.device
-    inv_freq = torch.exp(
-        -math.log(10000.0) * torch.arange(half, device=dev, dtype=torch.float32) / float(half)
-    )
-    pos = torch.arange(l_len, device=dev, dtype=torch.float32)
-    angles = pos.unsqueeze(1) * inv_freq.unsqueeze(0)  # (L, half)
-    cos = angles.cos().to(dtype=x.dtype).view(1, 1, l_len, half)
-    sin = angles.sin().to(dtype=x.dtype).view(1, 1, l_len, half)
+    cos, sin = _get_rope_cos_sin(l_len, half, device=x.device, dtype=x.dtype)
     x_even = x[..., : 2 * half : 2]
     x_odd = x[..., 1 : 2 * half : 2]
     out_even = x_even * cos - x_odd * sin
@@ -109,7 +172,7 @@ def compute_dual_terminus_features(
     """
     dev = pep_lens.device
     n_p = pep_lens.size(0)
-    pos = torch.arange(max_p, device=dev, dtype=torch.float32).unsqueeze(0).expand(n_p, max_p)
+    pos = get_cached_arange(max_p, device=dev, dtype=torch.float32).unsqueeze(0).expand(n_p, max_p)
     lp = pep_lens.to(dtype=torch.float32).unsqueeze(1).clamp_min(1.0)  # (P, 1)
     valid = pos < lp
     d_n = pos.clamp(0.0, 6.0) / 6.0
@@ -2221,6 +2284,7 @@ __all__ = [
     "build_imgt_groove_coords",
     "compute_dual_terminus_features",
     "compute_pdb_contact_map_loss",
+    "get_cached_arange",
     "log_sinkhorn_alignment",
     "monotone_alignment_forward_backward",
 ]
