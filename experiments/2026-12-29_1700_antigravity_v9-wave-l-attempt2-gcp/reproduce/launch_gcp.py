@@ -29,7 +29,8 @@ from presto.scripts.launch_wave_l_v16_unified_register_affinity import (  # noqa
 )
 
 PROJECT = "lccc-rubinsteyn-vincent-labs"
-BUCKET = "gs://presto-wave-l-357760984037-20261229"
+BUCKET = "gs://presto-experiments-357760984037"
+RUN_PREFIX = f"{BUCKET}/runs/{EXP_DIR.name}"
 SERVICE_ACCOUNT = f"presto-wave-l-20261229@{PROJECT}.iam.gserviceaccount.com"
 SUBNET = "parakeet-bench-us-central1"
 IMAGE = "pytorch-2-9-cu129-ubuntu-2404-nvidia-580-v20261215"
@@ -187,6 +188,7 @@ def main() -> None:
         "agent": "Antigravity",
         "project": PROJECT,
         "bucket_uri": BUCKET,
+        "run_prefix_uri": RUN_PREFIX,
         "git_commit": commit,
         "requested_gpu": "H100",
         "machine_type": "a3-highgpu-1g",
@@ -210,12 +212,11 @@ def main() -> None:
         print("[wave-l-gcp] Dry-run complete (pass --launch to upload package & start VMs).")
         return
 
-    if not args.skip_package_upload:
-        subprocess.run(
-            ["gcloud", "storage", "cp", str(pkg_tar), f"{BUCKET}/shared/package.tar.gz"],
-            check=True,
-        )
-        print(f"[wave-l-gcp] Uploaded {BUCKET}/shared/package.tar.gz", flush=True)
+    subprocess.run(
+        ["gcloud", "storage", "cp", str(pkg_tar), f"{RUN_PREFIX}/shared/package.tar.gz"],
+        check=True,
+    )
+    print(f"[wave-l-gcp] Uploaded {RUN_PREFIX}/shared/package.tar.gz", flush=True)
 
     startup_tpl = (REPRO_DIR / "startup.sh").read_text(encoding="utf-8")
     receipts_dir = EXP_DIR / "results" / "instances"
@@ -243,6 +244,7 @@ def main() -> None:
         start_sh.write_text(
             startup_tpl.replace("__ARM__", arm)
             .replace("__BUCKET__", BUCKET)
+            .replace("__RUN_PREFIX__", RUN_PREFIX)
             .replace("__BUNDLE_DIGEST__", pkg_sha)
             .replace("__INPUTS_DIGEST__", str(inputs_meta["sha256"])),
             encoding="utf-8",

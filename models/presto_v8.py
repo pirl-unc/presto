@@ -70,6 +70,7 @@ from .register_layout import RegisterLayout, spans_for_length
 from .binding_interfaces import (
     BINDING_ROLE_NAMES,
     BidirectionalInducedFitBlock,
+    CoreRelativePositionEncoder,
     DualTerminusEncoder,
     GlobalSummaryAdaLN,
     PFRGrooveRimAttention,
@@ -77,6 +78,7 @@ from .binding_interfaces import (
     PairformerSinkhornBindingHead,
     RoPESelfAttentionBlock,
     build_imgt_groove_coords,
+    compute_core_relative_template_features,
     get_cached_arange,
 )
 from .imgt_groove import (
@@ -146,6 +148,10 @@ VALID_BAG_AGG_MODES: tuple[str, ...] = (
 VALID_PRESENTATION_BINDING_MODES: tuple[str, ...] = (
     "linear",
     "langmuir_occupancy",
+)
+VALID_SEQUENCE_POS_ENCODINGS: tuple[str, ...] = (
+    "sinusoidal",
+    "rope",
 )
 
 
@@ -1673,6 +1679,12 @@ class _SlidingRegisterBindingHead(nn.Module):
         openness_gated_direct_bilinear: bool = False,
         use_frontier_rep_fixes: bool = False,
         bidirectional_rounds: int = 0,
+        suppress_open_groove_terminus: bool = False,
+        core_relative_pfr_pos: bool = False,
+        register_preserving_presentation: bool = False,
+        core_relative_recognition: bool = False,
+        n_pres_registers: int = 4,
+        d_reg_pres: int = 64,
     ) -> None:
         super().__init__()
         if mode not in ("xattn", "softpocket"):
@@ -1716,8 +1728,16 @@ class _SlidingRegisterBindingHead(nn.Module):
         self.openness_gated_direct_bilinear = bool(openness_gated_direct_bilinear)
         self.use_frontier_rep_fixes = bool(use_frontier_rep_fixes or int(bidirectional_rounds) > 0)
         self.bidirectional_rounds = max(0, int(bidirectional_rounds))
+        self.suppress_open_groove_terminus = bool(suppress_open_groove_terminus)
+        self.core_relative_pfr_pos = bool(core_relative_pfr_pos)
+        self.register_preserving_presentation = bool(register_preserving_presentation)
+        self.core_relative_recognition = bool(core_relative_recognition)
+        self.n_pres_registers = max(1, int(n_pres_registers))
+        self.d_reg_pres = max(16, int(d_reg_pres))
         if self.use_frontier_rep_fixes:
-            self.dual_term_enc: DualTerminusEncoder | None = DualTerminusEncoder(self.d_model)
+            self.dual_term_enc: DualTerminusEncoder | None = DualTerminusEncoder(
+                self.d_model, suppress_open_groove=self.suppress_open_groove_terminus
+            )
             self.pep_rope_sa: RoPESelfAttentionBlock | None = RoPESelfAttentionBlock(
                 self.d_model, n_heads, d_ff, dropout=dropout
             )
@@ -1730,7 +1750,10 @@ class _SlidingRegisterBindingHead(nn.Module):
             )
             self.groove_coord_proj: nn.Linear | None = nn.Linear(5, self.d_model)
             self.pfr_rim_attn: PFRGrooveRimAttention | None = PFRGrooveRimAttention(
-                self.d_model, n_heads=n_heads, dropout=dropout
+                self.d_model,
+                n_heads=n_heads,
+                dropout=dropout,
+                core_relative_pfr_pos=self.core_relative_pfr_pos,
             )
         else:
             self.dual_term_enc = None
@@ -1739,6 +1762,14 @@ class _SlidingRegisterBindingHead(nn.Module):
             self.mhc_global_adaln = None
             self.groove_coord_proj = None
             self.pfr_rim_attn = None
+        if self.register_preserving_presentation:
+            self.reg_pres_feat_proj: nn.Sequential | None = nn.Sequential(
+                nn.LayerNorm(3 * self.d_model + 3),
+                nn.Linear(3 * self.d_model + 3, self.d_reg_pres),
+                nn.GELU(),
+            )
+        else:
+            self.reg_pres_feat_proj = None
         if self.bidirectional_rounds > 0:
             self.bidir_blocks: nn.ModuleList | None = nn.ModuleList(
                 [
@@ -2076,6 +2107,7 @@ class _SlidingRegisterBindingHead(nn.Module):
         p_raw_ids: torch.Tensor | None = None,
         g_aa_ids: torch.Tensor | None = None,
         disable_inner_ckpt: bool = False,
+        compute_core_rel_recog: bool = True,
     ) -> dict[str, Any]:
         n_pairs, max_p, d = p_bank.shape
         dev, dt = p_bank.device, p_bank.dtype
@@ -2897,7 +2929,7 @@ class _SlidingRegisterBindingHead(nn.Module):
         bulge_excess = torch.zeros((n_pairs,), device=dev, dtype=torch.float32).index_add_(
             0, c_pair_t, reg_w * F.relu(w_c - w0)
         )
-        return {
+        out_dict: dict[str, Any] = {
             "z_bind": z_bind,
             "pos_w": pos_w,
             "boltzmann_fe": boltzmann_fe,
@@ -2935,6 +2967,75 @@ class _SlidingRegisterBindingHead(nn.Module):
                 ),
             },
         }
+        if self.register_preserving_presentation and self.reg_pres_feat_proj is not None:
+            k_reg = self.n_pres_registers
+            sort_key = c_pair_t.to(torch.int64) * 1_000_000 - (
+                reg_w.detach().clamp(0.0, 1.0) * 999_999.0
+            ).to(torch.int64)
+            order = torch.argsort(sort_key)
+            p_sorted = c_pair_t.index_select(0, order)
+            counts_p = torch.bincount(c_pair_t, minlength=n_pairs)
+            starts_seg = torch.cumsum(counts_p, dim=0) - counts_p
+            rank_in_pair = get_cached_arange(
+                n_c, device=dev, dtype=torch.long
+            ) - starts_seg.index_select(0, p_sorted)
+            keep_m = rank_in_pair < k_reg
+            kept_orig = order[keep_m]
+            kept_p = p_sorted[keep_m]
+            kept_r = rank_in_pair[keep_m]
+
+            reg_cand_log_kd = torch.full((n_pairs, k_reg), 6.0, device=dev, dtype=dt)
+            reg_cand_valid = torch.zeros((n_pairs, k_reg), device=dev, dtype=torch.bool)
+            reg_cand_feat = torch.zeros((n_pairs, k_reg, self.d_reg_pres), device=dev, dtype=dt)
+
+            reg_cand_log_kd[kept_p, kept_r] = e_cand.index_select(0, kept_orig).to(dtype=dt)
+            reg_cand_valid[kept_p, kept_r] = True
+            kept_scalars = torch.stack(
+                (
+                    torch.log1p(oh_n.index_select(0, kept_orig)),
+                    torch.log1p(oh_c.index_select(0, kept_orig)),
+                    torch.log1p(
+                        F.relu(w_c.index_select(0, kept_orig) - w0.index_select(0, kept_orig))
+                    ),
+                ),
+                dim=-1,
+            ).to(dtype=z_core.dtype)
+            kept_raw = torch.cat(
+                (
+                    z_core.index_select(0, kept_orig),
+                    z_n_pfr.index_select(0, kept_orig).to(dtype=z_core.dtype),
+                    z_c_pfr.index_select(0, kept_orig).to(dtype=z_core.dtype),
+                    kept_scalars,
+                ),
+                dim=-1,
+            )
+            reg_cand_feat[kept_p, kept_r] = self.reg_pres_feat_proj(kept_raw).to(dtype=dt)
+            out_dict["reg_cand_log_kd"] = reg_cand_log_kd
+            out_dict["reg_cand_valid"] = reg_cand_valid
+            out_dict["reg_cand_feat"] = reg_cand_feat
+
+        if self.core_relative_recognition and compute_core_rel_recog:
+            tmpl_slots, tmpl_cont = compute_core_relative_template_features(
+                layout.starts,
+                layout.lengths,
+                layout.peptide_lengths,
+                core_w,
+                max_p,
+            )
+            exp_slots = torch.zeros((n_pairs, max_p, 20), device=dev, dtype=torch.float32)
+            exp_cont = torch.zeros((n_pairs, max_p, 5), device=dev, dtype=torch.float32)
+            tmpl_ids = layout.template_ids
+            cr_chunk = 16384
+            for s0 in range(0, n_c, cr_chunk):
+                s1 = min(n_c, s0 + cr_chunk)
+                tid_c = tmpl_ids[s0:s1]
+                pid_c = c_pair_t[s0:s1]
+                w_c_ch = reg_w[s0:s1].view(-1, 1, 1)
+                exp_slots.index_add_(0, pid_c, w_c_ch * tmpl_slots.index_select(0, tid_c))
+                exp_cont.index_add_(0, pid_c, w_c_ch * tmpl_cont.index_select(0, tid_c))
+            out_dict["expected_core_rel_slots"] = exp_slots.to(dtype=dt)
+            out_dict["expected_core_rel_cont"] = exp_cont.to(dtype=dt)
+        return out_dict
 
 
 class _LocalizedTCRAttention(nn.Module):
@@ -3747,6 +3848,10 @@ class PrestoV8Config:
     nonspecific_binding_kd_nm: float = 0.0
     pres_kd_nonbinder_cap: float = 0.0  # deprecated legacy log10 alias
     separate_nk_head: bool = False
+    sequence_pos_encoding: str = "sinusoidal"
+    core_relative_pfr_pos: bool = False
+    register_preserving_presentation: bool = False
+    core_relative_recognition: bool = False
     conformer_kernel_size: int = 0
     enable_teacher_heads: bool = False
     teacher_names: tuple[str, ...] = (
@@ -3787,6 +3892,11 @@ class PrestoV8Config:
             raise ValueError(
                 f"Unknown presentation_binding_model={self.presentation_binding_model!r}; "
                 f"expected one of {VALID_PRESENTATION_BINDING_MODES}"
+            )
+        if self.sequence_pos_encoding not in VALID_SEQUENCE_POS_ENCODINGS:
+            raise ValueError(
+                f"Unknown sequence_pos_encoding={self.sequence_pos_encoding!r}; "
+                f"expected one of {VALID_SEQUENCE_POS_ENCODINGS}"
             )
         if float(self.loading_half_max_kd_nm_init) <= 0.0:
             raise ValueError("loading_half_max_kd_nm_init must be > 0 nM")
@@ -5693,6 +5803,7 @@ class PrestoV8(nn.Module):
                 max_len=self.config.max_length,
                 vocab_size=21,
                 conformer_kernel_size=int(self.config.conformer_kernel_size),
+                pos_encoding=str(self.config.sequence_pos_encoding),
             )
             self.aux_protein_encoder: ProteinPoolCNN | None = ProteinPoolCNN(
                 d_model=d, dropout=self.config.dropout, vocab_size=21
@@ -5708,6 +5819,7 @@ class PrestoV8(nn.Module):
                 max_len=self.config.max_length,
                 vocab_size=21,
                 conformer_kernel_size=int(self.config.conformer_kernel_size),
+                pos_encoding=str(self.config.sequence_pos_encoding),
             )
             self.aux_protein_encoder = None
 
@@ -6007,6 +6119,12 @@ class PrestoV8(nn.Module):
                         if self.q0_arch == "sliding_bidirectional"
                         else 0
                     ),
+                    suppress_open_groove_terminus=bool(self.config.sequence_pos_encoding == "rope"),
+                    core_relative_pfr_pos=bool(self.config.core_relative_pfr_pos),
+                    register_preserving_presentation=bool(
+                        self.config.register_preserving_presentation
+                    ),
+                    core_relative_recognition=bool(self.config.core_relative_recognition),
                 )
         elif self.q0_arch == "joint_transformer":
             self.q0_cls_token = nn.Parameter(torch.randn(1, 1, d) * 0.1)
@@ -6247,6 +6365,24 @@ class PrestoV8(nn.Module):
             if self.config.openness_gated_pres_ctx
             else None
         )
+        if self.config.register_preserving_presentation:
+            self.reg_pres_d = 64
+            self.reg_pres_base: nn.Sequential | None = nn.Sequential(
+                nn.LayerNorm(self.reg_pres_d + d),
+                nn.Linear(self.reg_pres_d + d, self.reg_pres_d),
+                nn.GELU(),
+            )
+            self.reg_pres_ctx_mod: ZeroAtWTContextModulator | None = ZeroAtWTContextModulator(
+                self.reg_pres_d, self.config.d_ctx
+            )
+            self.reg_pres_out: nn.Linear | None = nn.Linear(self.reg_pres_d, 1)
+            nn.init.zeros_(self.reg_pres_out.weight)
+            nn.init.zeros_(self.reg_pres_out.bias)
+        else:
+            self.reg_pres_d = 64
+            self.reg_pres_base = None
+            self.reg_pres_ctx_mod = None
+            self.reg_pres_out = None
 
         # Stage 4: Strictly MHC-free MS detectability & paradigm-specific intensity physics
         # (ms_obs = pres + ms_det; elution_quantity_{dda,dia,targeted} = alpha_m * pres + ms_int_m)
@@ -6259,6 +6395,8 @@ class PrestoV8(nn.Module):
                 dropout=self.config.dropout,
                 max_len=self.config.max_length,
                 vocab_size=21,
+                pos_encoding=str(self.config.sequence_pos_encoding),
+                use_dual_terminus=bool(self.config.sequence_pos_encoding == "rope"),
             )
         else:
             self.ms_backbone = None
@@ -6310,6 +6448,22 @@ class PrestoV8(nn.Module):
             self.nk_pep_attn = None
             self.nk_pep_proj = None
             self.nk_binding_out_emb = None
+        if self.config.core_relative_recognition:
+            self.recog_core_rel_pos: CoreRelativePositionEncoder | None = (
+                CoreRelativePositionEncoder(d)
+            )
+            self.tcr_pep_norm: nn.LayerNorm | None = nn.LayerNorm(d)
+            self.tcr_pep_attn: nn.MultiheadAttention | None = nn.MultiheadAttention(
+                d, num_heads=self.config.n_heads, dropout=self.config.dropout, batch_first=True
+            )
+            self.tcr_pep_proj: nn.Linear | None = nn.Linear(d, d)
+            nn.init.zeros_(self.tcr_pep_proj.weight)
+            nn.init.zeros_(self.tcr_pep_proj.bias)
+        else:
+            self.recog_core_rel_pos = None
+            self.tcr_pep_norm = None
+            self.tcr_pep_attn = None
+            self.tcr_pep_proj = None
         if self.config.q5_tcr_kir_rim or self.groove_surface_encoder is not None:
             rim_slots = self.config.q5_rim_slots or tcr_kir_rim_grid_specs()[0]
             if not self.config.q5_rim_slots:
@@ -7003,6 +7157,7 @@ class PrestoV8(nn.Module):
         precomputed_state_bkts: Sequence[torch.Tensor] | None = None,
         precomputed_state_loc: Mapping[str, tuple[int, int]] | None = None,
         disable_inner_ckpt: bool = False,
+        compute_core_rel_recog: bool = True,
     ) -> dict[str, torch.Tensor]:
         """Compute strictly context-free intrinsic pMHC binding latent ``z_bind [P, d]``."""
         n_pairs = len(unique_pairs)
@@ -7452,6 +7607,7 @@ class PrestoV8(nn.Module):
                     p_raw_ids=p_raw_ids_s_t if g_aa_ids_s is not None else None,
                     g_aa_ids=g_aa_ids_s,
                     disable_inner_ckpt=disable_inner_ckpt,
+                    compute_core_rel_recog=compute_core_rel_recog,
                 )
             sl_geom = sl_out["geom"]
             pos_w_out = sl_out["pos_w"]
@@ -7465,13 +7621,29 @@ class PrestoV8(nn.Module):
                 "reg_info": sl_out["reg_info"],
                 "geom": sl_geom,
             }
-            for opt_k in ("role_marginals", "contact_logits", "tcr_surface_w", "sinkhorn_plan"):
+            for opt_k in (
+                "role_marginals",
+                "contact_logits",
+                "tcr_surface_w",
+                "sinkhorn_plan",
+                "reg_cand_log_kd",
+                "reg_cand_valid",
+                "reg_cand_feat",
+                "expected_core_rel_slots",
+                "expected_core_rel_cont",
+            ):
                 if opt_k in sl_out:
                     v_opt = sl_out[opt_k]
                     if (
                         use_sliding_bkt
                         and max_p > max_p_raw
-                        and opt_k in ("role_marginals", "tcr_surface_w")
+                        and opt_k
+                        in (
+                            "role_marginals",
+                            "tcr_surface_w",
+                            "expected_core_rel_slots",
+                            "expected_core_rel_cont",
+                        )
                         and isinstance(v_opt, torch.Tensor)
                         and v_opt.size(1) == max_p
                     ):
@@ -8619,6 +8791,17 @@ class PrestoV8(nn.Module):
             kd_u_mu, kd_u_lv = self.canonical_kd_from_q0(binding_outputs)
             binding_outputs["log10_kd"] = kd_u_mu
             binding_outputs["log10_kd_logvar"] = kd_u_lv
+            if (
+                self.config.register_preserving_presentation
+                and isinstance(binding_outputs.get("reg_cand_log_kd"), torch.Tensor)
+                and isinstance(binding_outputs.get("boltzmann_fe"), torch.Tensor)
+            ):
+                kd_shift = (
+                    kd_u_mu - binding_outputs["boltzmann_fe"].to(dtype=kd_u_mu.dtype)
+                ).unsqueeze(-1)
+                binding_outputs["reg_cand_log_kd_cal"] = (
+                    binding_outputs["reg_cand_log_kd"].to(dtype=kd_u_mu.dtype) + kd_shift
+                )
             if self.config.recog_peptide_tcr_surface and isinstance(
                 binding_outputs.get("pos_w"), torch.Tensor
             ):
@@ -8748,9 +8931,28 @@ class PrestoV8(nn.Module):
                 surface_presentation_state = z_pres_closed
 
             # Biophysical joint probability gating: non-binders cannot hijack top-0.1% tail!
-            c_bind_loading_logit, kd_center, proc_scale = self._compute_binding_loading_logit(
-                c_kd, c_open=c_open, dtype=dt
-            )
+            if (
+                self.config.register_preserving_presentation
+                and isinstance(binding_outputs.get("reg_cand_log_kd_cal"), torch.Tensor)
+                and isinstance(binding_outputs.get("reg_cand_valid"), torch.Tensor)
+                and isinstance(binding_outputs.get("reg_cand_feat"), torch.Tensor)
+            ):
+                c_bind_loading_logit, kd_center, proc_scale = (
+                    self._compute_register_preserving_loading_logit(
+                        binding_outputs["reg_cand_log_kd_cal"].index_select(0, cand_pair_t),
+                        binding_outputs["reg_cand_valid"].index_select(0, cand_pair_t),
+                        binding_outputs["reg_cand_feat"].index_select(0, cand_pair_t),
+                        c_zmhc=c_zmhc,
+                        c_zctx=c_zctx,
+                        c_endog=c_endog,
+                        c_open=c_open,
+                        dtype=dt,
+                    )
+                )
+            else:
+                c_bind_loading_logit, kd_center, proc_scale = self._compute_binding_loading_logit(
+                    c_kd, c_open=c_open, dtype=dt
+                )
             c_q1_cyto = processing_canon_logit.index_select(0, cand_row_t)
             if (
                 self.config.openness_gated_pres_ctx
@@ -9347,17 +9549,15 @@ class PrestoV8(nn.Module):
             ):
                 # Receptor-queried cross-attention over per-residue peptide states (P5/P6/P8
                 # solvent-exposed contacts for NKG2A/NKG2C/KIR!), respecting detach_q5_upstream!
-                nk_peps = [rows[r_i].peptide for r_i in r_ids]
-                max_nk_p = max(max(len(p), 1) for p in nk_peps)
-                nk_p_bank = torch.zeros((len(r_ids), max_nk_p, d), device=dev, dtype=dt)
-                nk_p_pad = torch.ones((len(r_ids), max_nk_p), device=dev, dtype=torch.bool)
-                for row_j, pep_s in enumerate(nk_peps):
-                    st_p = enc_states[pep_s]
-                    if self.config.detach_q5_upstream:
-                        st_p = st_p.detach()
-                    lp_j = int(st_p.size(0))
-                    nk_p_bank[row_j, :lp_j] = st_p.to(device=dev, dtype=dt)
-                    nk_p_pad[row_j, :lp_j] = False
+                nk_pair_ids = [cand_pair_ids[row_best_q0[r_i]] for r_i in r_ids]
+                nk_p_bank, nk_p_pad = self._build_core_rel_pep_bank(
+                    [rows[r_i].peptide for r_i in r_ids],
+                    nk_pair_ids,
+                    enc_states,
+                    binding_outputs,
+                    device=dev,
+                    dtype=dt,
+                )
                 q_nk = self.nk_pep_norm(rv_nk).unsqueeze(1)
                 kv_nk = self.nk_pep_norm(nk_p_bank)
                 attn_nk, _ = self.nk_pep_attn(
@@ -9448,6 +9648,26 @@ class PrestoV8(nn.Module):
                     rim_bank_u.index_select(0, mi_t),
                     rim_pad_u.index_select(0, mi_t),
                 )
+            if (
+                self.tcr_pep_attn is not None
+                and self.tcr_pep_norm is not None
+                and self.tcr_pep_proj is not None
+            ):
+                ex_pair_ids = [cand_pair_ids[row_best_q0[r_i]] for r_i in r_ids]
+                tcr_p_bank, tcr_p_pad = self._build_core_rel_pep_bank(
+                    [rows[r_i].peptide for r_i in r_ids],
+                    ex_pair_ids,
+                    enc_states,
+                    binding_outputs,
+                    device=dev,
+                    dtype=dt,
+                )
+                q_tcr_p = self.tcr_pep_norm(z_tcr_b + z_cr_b).unsqueeze(1)
+                kv_tcr_p = self.tcr_pep_norm(tcr_p_bank)
+                attn_tcr_p, _ = self.tcr_pep_attn(
+                    q_tcr_p, kv_tcr_p, kv_tcr_p, key_padding_mask=tcr_p_pad, need_weights=False
+                )
+                zb_recog = zb_recog + self.tcr_pep_proj(attn_tcr_p.squeeze(1))
             receptor_recognition_state = self.recog_interact(zb_recog, zm_recog, z_cr_b, z_tcr_b)
             ctxs_b = [rows[r_i].context for r_i in r_ids]
             e_tc_mod = self.output_types.embed_tcell_protocols_batch(
@@ -9526,6 +9746,30 @@ class PrestoV8(nn.Module):
                     rim_bank_u.index_select(0, mi_sf_t),
                     rim_pad_u.index_select(0, mi_sf_t),
                 )
+            if (
+                self.tcr_pep_attn is not None
+                and self.tcr_pep_norm is not None
+                and self.tcr_pep_proj is not None
+            ):
+                en_pair_ids = [cand_pair_ids[bc] for bc in bc_sf_l]
+                tcr_p_bank_en, tcr_p_pad_en = self._build_core_rel_pep_bank(
+                    [rows[r_i].peptide for r_i in r_ids],
+                    en_pair_ids,
+                    enc_states,
+                    binding_outputs,
+                    device=dev,
+                    dtype=dt,
+                )
+                q_tcr_en = self.tcr_pep_norm(z_tcr_b + z_cr_b).unsqueeze(1)
+                kv_tcr_en = self.tcr_pep_norm(tcr_p_bank_en)
+                attn_tcr_en, _ = self.tcr_pep_attn(
+                    q_tcr_en,
+                    kv_tcr_en,
+                    kv_tcr_en,
+                    key_padding_mask=tcr_p_pad_en,
+                    need_weights=False,
+                )
+                zb_sf = zb_sf + self.tcr_pep_proj(attn_tcr_en.squeeze(1))
             receptor_recognition_state = self.recog_interact(zb_sf, zm_sf, z_cr_b, z_tcr_b)
             tcell_effector_state = (
                 receptor_recognition_state
@@ -9815,7 +10059,11 @@ class PrestoV8(nn.Module):
             zb_parts: list[torch.Tensor] = []
             kd_parts: list[torch.Tensor] = []
             op_parts: list[torch.Tensor] = []
+            reg_kd_parts: list[torch.Tensor] = []
+            reg_val_parts: list[torch.Tensor] = []
+            reg_feat_parts: list[torch.Tensor] = []
             has_op = True
+            has_reg_pres = bool(self.config.register_preserving_presentation)
             cb_full = sb_d.binding
             # Precompute MHC groove surfaces ONCE across all unique alleles instead of repeating
             # groove_surface_encoder on every chunk & checkpoint recomputation!
@@ -9959,7 +10207,14 @@ class PrestoV8(nn.Module):
                 def _bind_chunk_fn(
                     *tensors: torch.Tensor,
                     _cb: CollatedBindingPairs = cb_sl,
-                ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                ) -> tuple[
+                    torch.Tensor,
+                    torch.Tensor,
+                    torch.Tensor,
+                    torch.Tensor,
+                    torch.Tensor,
+                    torch.Tensor,
+                ]:
                     _bkts = tensors[:n_bkt_sb] if has_real_ckpt_inputs else sb_state_bkts
                     _surf_map: dict[str, torch.Tensor] | None = (
                         dict(zip(surf_keys_sb, tensors[n_bkt_sb:], strict=True))
@@ -9975,6 +10230,7 @@ class PrestoV8(nn.Module):
                         precomputed_state_bkts=_bkts,
                         precomputed_state_loc=sb_state_loc,
                         disable_inner_ckpt=True,
+                        compute_core_rel_recog=False,
                     )
                     zb_c = bo["z_bind"]
                     kd_c, _ = self.canonical_kd_from_q0(bo)
@@ -9984,7 +10240,22 @@ class PrestoV8(nn.Module):
                         if isinstance(op_c, torch.Tensor)
                         else torch.empty((0,), device=dev, dtype=dt)
                     )
-                    return zb_c, kd_c, op_t
+                    if (
+                        self.config.register_preserving_presentation
+                        and isinstance(bo.get("reg_cand_log_kd"), torch.Tensor)
+                        and isinstance(bo.get("reg_cand_valid"), torch.Tensor)
+                        and isinstance(bo.get("reg_cand_feat"), torch.Tensor)
+                        and isinstance(bo.get("boltzmann_fe"), torch.Tensor)
+                    ):
+                        kd_sh = (kd_c - bo["boltzmann_fe"].to(dtype=kd_c.dtype)).unsqueeze(-1)
+                        rkd_t = bo["reg_cand_log_kd"].to(dtype=kd_c.dtype) + kd_sh
+                        rval_t = bo["reg_cand_valid"]
+                        rfeat_t = bo["reg_cand_feat"]
+                    else:
+                        rkd_t = torch.empty((0,), device=dev, dtype=dt)
+                        rval_t = torch.empty((0,), device=dev, dtype=torch.bool)
+                        rfeat_t = torch.empty((0,), device=dev, dtype=dt)
+                    return zb_c, kd_c, op_t, rkd_t, rval_t, rfeat_t
 
                 use_outer_ckpt = torch.is_grad_enabled()
                 if use_outer_ckpt and (unckpt_cands_used + c_slice) <= eff_skip_ckpt_budget:
@@ -9992,23 +10263,38 @@ class PrestoV8(nn.Module):
                     unckpt_cands_used += c_slice
 
                 if use_outer_ckpt:
-                    zb_c, kd_c, op_t = _ckpt(
+                    zb_c, kd_c, op_t, rkd_t, rval_t, rfeat_t = _ckpt(
                         _bind_chunk_fn,
                         *ckpt_inputs_sb,
                         use_reentrant=False,
                     )
                 else:
-                    zb_c, kd_c, op_t = _bind_chunk_fn(*ckpt_inputs_sb)
+                    zb_c, kd_c, op_t, rkd_t, rval_t, rfeat_t = _bind_chunk_fn(*ckpt_inputs_sb)
                 zb_parts.append(zb_c)
                 kd_parts.append(kd_c)
                 if op_t.numel() > 0:
                     op_parts.append(op_t)
                 else:
                     has_op = False
+                if rkd_t.numel() > 0:
+                    reg_kd_parts.append(rkd_t)
+                    reg_val_parts.append(rval_t)
+                    reg_feat_parts.append(rfeat_t)
+                else:
+                    has_reg_pres = False
             z_bind_u = torch.cat(zb_parts, dim=0)
             kd_u_mu = torch.cat(kd_parts, dim=0)
             pair_op: torch.Tensor | None = (
                 torch.cat(op_parts, dim=0) if (has_op and op_parts) else None
+            )
+            reg_kd_u: torch.Tensor | None = (
+                torch.cat(reg_kd_parts, dim=0) if (has_reg_pres and reg_kd_parts) else None
+            )
+            reg_val_u: torch.Tensor | None = (
+                torch.cat(reg_val_parts, dim=0) if (has_reg_pres and reg_val_parts) else None
+            )
+            reg_feat_u: torch.Tensor | None = (
+                torch.cat(reg_feat_parts, dim=0) if (has_reg_pres and reg_feat_parts) else None
             )
         else:
             binding_out = self._encode_binding_pairs(
@@ -10018,10 +10304,28 @@ class PrestoV8(nn.Module):
                 collated_binding=sb_d.binding,
                 precomputed_state_bkts=sb_state_bkts,
                 precomputed_state_loc=sb_state_loc,
+                compute_core_rel_recog=False,
             )
             z_bind_u = binding_out["z_bind"]
             kd_u_mu, _ = self.canonical_kd_from_q0(binding_out)
             pair_op = binding_out.get("pair_open_prob")
+            if (
+                self.config.register_preserving_presentation
+                and isinstance(binding_out.get("reg_cand_log_kd"), torch.Tensor)
+                and isinstance(binding_out.get("reg_cand_valid"), torch.Tensor)
+                and isinstance(binding_out.get("reg_cand_feat"), torch.Tensor)
+                and isinstance(binding_out.get("boltzmann_fe"), torch.Tensor)
+            ):
+                kd_sh = (kd_u_mu - binding_out["boltzmann_fe"].to(dtype=kd_u_mu.dtype)).unsqueeze(
+                    -1
+                )
+                reg_kd_u = binding_out["reg_cand_log_kd"].to(dtype=kd_u_mu.dtype) + kd_sh
+                reg_val_u = binding_out["reg_cand_valid"]
+                reg_feat_u = binding_out["reg_cand_feat"]
+            else:
+                reg_kd_u = None
+                reg_val_u = None
+                reg_feat_u = None
 
         # 3. Reuse parent 4-domain MHC ectodomain latents for U_m4 unique bag MHCs
         mhc4d_map: Mapping[tuple[str, str, str | None, str | None], int] = cache[
@@ -10139,9 +10443,28 @@ class PrestoV8(nn.Module):
             else:
                 z_pres_state = z_pres_closed
 
-            c_bind_loading_logit, kd_center, proc_scale = self._compute_binding_loading_logit(
-                c_kd, c_open=c_open, dtype=dt
-            )
+            if (
+                self.config.register_preserving_presentation
+                and reg_kd_u is not None
+                and reg_val_u is not None
+                and reg_feat_u is not None
+            ):
+                c_bind_loading_logit, kd_center, proc_scale = (
+                    self._compute_register_preserving_loading_logit(
+                        reg_kd_u.index_select(0, sl_pair),
+                        reg_val_u.index_select(0, sl_pair),
+                        reg_feat_u.index_select(0, sl_pair),
+                        c_zmhc=c_zmhc,
+                        c_zctx=c_zctx,
+                        c_endog=c_endog,
+                        c_open=c_open,
+                        dtype=dt,
+                    )
+                )
+            else:
+                c_bind_loading_logit, kd_center, proc_scale = self._compute_binding_loading_logit(
+                    c_kd, c_open=c_open, dtype=dt
+                )
 
             c_q1_cyto = _q1_cyto_dctx.index_select(0, sl_dctx)
             if q1_endo_dctx is not None and c_open_gate is not None:
@@ -10486,6 +10809,152 @@ class PrestoV8(nn.Module):
             kd_cap = float(self.config.pres_kd_nonbinder_cap)
             c_kd_eff = kd_cap - 0.5 * F.softplus(2.0 * (kd_cap - c_kd))
         return -kd_slope * (c_kd_eff - kd_center), kd_center, proc_scale
+
+    def _compute_register_preserving_loading_logit(
+        self,
+        reg_log_kd: torch.Tensor,
+        reg_valid: torch.Tensor,
+        reg_feat: torch.Tensor,
+        *,
+        c_zmhc: torch.Tensor,
+        c_zctx: torch.Tensor,
+        c_endog: torch.Tensor,
+        c_open: torch.Tensor | None = None,
+        dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute register-preserving competitive loading & HLA-DM/context editing before pooling.
+
+        Combines per-register competitive occupancy ``theta_k * exp(delta_edit_k)`` across valid
+        registers with a single per-pair background floor ``pi_bg`` in log-space so non-binders
+        have zero multi-register length inflation and 1-register peptides match exact Langmuir.
+        """
+        assert (
+            self.reg_pres_base is not None
+            and self.reg_pres_ctx_mod is not None
+            and self.reg_pres_out is not None
+        )
+        dev = reg_log_kd.device
+        m_b, k_reg, _ = reg_feat.shape
+        if (
+            self.config.topology_split_presentation
+            and c_open is not None
+            and self.pres_kd_slope_open_raw is not None
+            and self.pres_kd_center_open is not None
+            and self.pres_proc_scale_open_raw is not None
+        ):
+            kd_slope = (1.0 - c_open) * F.softplus(self.pres_kd_slope_raw).to(
+                device=dev, dtype=dtype
+            ) + c_open * F.softplus(self.pres_kd_slope_open_raw).to(device=dev, dtype=dtype)
+            kd_center = (1.0 - c_open) * self.pres_kd_center.to(
+                device=dev, dtype=dtype
+            ) + c_open * self.pres_kd_center_open.to(device=dev, dtype=dtype)
+            proc_scale = (1.0 - c_open) * F.softplus(self.pres_proc_scale_raw).to(
+                device=dev, dtype=dtype
+            ) + c_open * F.softplus(self.pres_proc_scale_open_raw).to(device=dev, dtype=dtype)
+        else:
+            kd_slope = F.softplus(self.pres_kd_slope_raw).to(device=dev, dtype=dtype)
+            kd_center = self.pres_kd_center.to(device=dev, dtype=dtype)
+            proc_scale = F.softplus(self.pres_proc_scale_raw).to(device=dev, dtype=dtype)
+
+        zm_exp = c_zmhc.unsqueeze(1).expand(m_b, k_reg, -1)
+        reg_h_base = self.reg_pres_base(torch.cat((reg_feat.to(dtype=dtype), zm_exp), dim=-1))
+        zctx_flat = c_zctx.unsqueeze(1).expand(m_b, k_reg, -1).reshape(m_b * k_reg, -1)
+        reg_h_all = self.reg_pres_ctx_mod(reg_h_base.reshape(m_b * k_reg, -1), zctx_flat).view(
+            m_b, k_reg, -1
+        )
+        delta_wt_raw = self.reg_pres_out(reg_h_base).squeeze(-1).float()
+        delta_all_raw = self.reg_pres_out(reg_h_all).squeeze(-1).float()
+        delta_wt = 2.0 * torch.tanh(delta_wt_raw / 2.0) * c_endog.float().unsqueeze(-1)
+        delta_ctx = delta_all_raw - delta_wt_raw
+        delta_reg = delta_wt + delta_ctx
+
+        slope_f = kd_slope.float().unsqueeze(-1) if kd_slope.ndim == 1 else kd_slope.float()
+        center_f = kd_center.float().unsqueeze(-1) if kd_center.ndim == 1 else kd_center.float()
+        if (
+            self.config.presentation_binding_model == "langmuir_occupancy"
+            and self.presentation_background_floor_logit is not None
+            and self.presentation_basal_logit is not None
+        ):
+            ln10 = math.log(10.0)
+            # Exact grand-canonical multi-register Langmuir/Hill occupancy on a single MHC groove:
+            #   a_k = (Kd_50 / Kd_k)^h * exp(delta_edit_k), Z = sum_k a_k, theta = Z / (1 + Z)
+            #   loading_logit = log(theta + pi_bg) + basal_logit
+            log_a_k = -slope_f * ln10 * (reg_log_kd.float() - center_f) + delta_reg
+            log_a_k = log_a_k.masked_fill(~reg_valid, -1e4)
+            log_z = torch.logsumexp(log_a_k, dim=-1)
+            log_occ_total = -F.softplus(-log_z)
+            log_pi = (
+                F.logsigmoid(self.presentation_background_floor_logit.float())
+                .clamp(math.log(1e-4), math.log(0.15))
+                .to(device=dev)
+            )
+            binding_logit = (
+                torch.logaddexp(log_occ_total, log_pi)
+                + self.presentation_basal_logit.float().to(device=dev)
+            ).to(dtype=dtype)
+            return binding_logit, kd_center, proc_scale
+
+        reg_kd_eff = reg_log_kd.float()
+        ns_kd_nm = float(self.config.nonspecific_binding_kd_nm)
+        if ns_kd_nm > 0.0:
+            ln10 = math.log(10.0)
+            neg_ln_ns = torch.tensor(-ln10 * math.log10(ns_kd_nm), device=dev, dtype=torch.float32)
+            reg_kd_eff = -torch.logaddexp(-ln10 * reg_kd_eff, neg_ln_ns) / ln10
+        elif float(self.config.pres_kd_nonbinder_cap) > 0.0:
+            kd_cap = float(self.config.pres_kd_nonbinder_cap)
+            reg_kd_eff = kd_cap - 0.5 * F.softplus(2.0 * (kd_cap - reg_kd_eff))
+        log_eff_k = (-slope_f * (reg_kd_eff - center_f) + delta_reg).masked_fill(~reg_valid, -1e4)
+        return torch.logsumexp(log_eff_k, dim=-1).to(dtype=dtype), kd_center, proc_scale
+
+    def _build_core_rel_pep_bank(
+        self,
+        peptides: Sequence[str],
+        pair_ids: Sequence[int],
+        enc_states: Mapping[str, torch.Tensor],
+        binding_outputs: Mapping[str, Any] | None,
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Build detached per-residue peptide bank optionally tagged with core-relative coords."""
+        b_n = len(peptides)
+        d = int(self.config.d_model)
+        max_p = max(max(len(p), 1) for p in peptides)
+        p_bank = torch.zeros((b_n, max_p, d), device=device, dtype=dtype)
+        p_pad = torch.ones((b_n, max_p), device=device, dtype=torch.bool)
+        for row_j, pep_s in enumerate(peptides):
+            st_p = enc_states[pep_s]
+            if self.config.detach_q5_upstream:
+                st_p = st_p.detach()
+            lp_j = int(st_p.size(0))
+            p_bank[row_j, :lp_j] = st_p.to(device=device, dtype=dtype)
+            p_pad[row_j, :lp_j] = False
+
+        if (
+            self.recog_core_rel_pos is not None
+            and binding_outputs is not None
+            and isinstance(binding_outputs.get("expected_core_rel_slots"), torch.Tensor)
+            and isinstance(binding_outputs.get("expected_core_rel_cont"), torch.Tensor)
+        ):
+            exp_slots = binding_outputs["expected_core_rel_slots"]
+            exp_cont = binding_outputs["expected_core_rel_cont"]
+            pi_t = torch.tensor(pair_ids, dtype=torch.long, device=device)
+            s_sel = exp_slots.index_select(0, pi_t)
+            c_sel = exp_cont.index_select(0, pi_t)
+            if self.config.detach_q5_upstream:
+                s_sel = s_sel.detach()
+                c_sel = c_sel.detach()
+            l_sel = int(s_sel.size(1))
+            if l_sel > max_p:
+                s_sel = s_sel[:, :max_p, :]
+                c_sel = c_sel[:, :max_p, :]
+            elif l_sel < max_p:
+                s_sel = F.pad(s_sel, (0, 0, 0, max_p - l_sel))
+                c_sel = F.pad(c_sel, (0, 0, 0, max_p - l_sel))
+            valid_m = (~p_pad).to(dtype=dtype).unsqueeze(-1)
+            cr_emb = self.recog_core_rel_pos(s_sel, c_sel, valid_mask=valid_m).to(dtype=dtype)
+            p_bank = (p_bank + cr_emb) * valid_m
+        return p_bank, p_pad
 
     def presentation_physics_summary(self) -> dict[str, float | str]:
         """Return plain-English presentation loading parameters in nanomolar (nM)."""

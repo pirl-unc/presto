@@ -2914,6 +2914,10 @@ def run_presto_v6(
     nonspecific_binding_kd_nm: float = 0.0,
     pres_kd_nonbinder_cap: float = 0.0,
     separate_nk_head: bool = False,
+    sequence_pos_encoding: str = "sinusoidal",
+    core_relative_pfr_pos: bool = False,
+    register_preserving_presentation: bool = False,
+    core_relative_recognition: bool = False,
     coupled_boltzmann_kd: bool = False,
     boltzmann_kd_residual_bound: float = 0.0,
     boltzmann_em_energy: bool = False,
@@ -3409,6 +3413,14 @@ def run_presto_v6(
         extra_id_cfg["pres_kd_cap"] = round(float(pres_kd_nonbinder_cap), 2)
     if bool(separate_nk_head):
         extra_id_cfg["sep_nk"] = True
+    if str(sequence_pos_encoding or "sinusoidal").strip() != "sinusoidal":
+        extra_id_cfg["seq_pe"] = str(sequence_pos_encoding).strip()
+    if bool(core_relative_pfr_pos):
+        extra_id_cfg["core_rel_pfr"] = True
+    if bool(register_preserving_presentation):
+        extra_id_cfg["reg_pres"] = True
+    if bool(core_relative_recognition):
+        extra_id_cfg["core_rel_recog"] = True
     if int(conformer_kernel_size) > 0:
         extra_id_cfg["conf_k"] = int(conformer_kernel_size)
     if int(aux_every_k_steps) > 1:
@@ -5978,6 +5990,10 @@ def run_presto_v6(
             nonspecific_binding_kd_nm=float(nonspecific_binding_kd_nm),
             pres_kd_nonbinder_cap=float(pres_kd_nonbinder_cap),
             separate_nk_head=bool(separate_nk_head),
+            sequence_pos_encoding=str(sequence_pos_encoding or "sinusoidal"),
+            core_relative_pfr_pos=bool(core_relative_pfr_pos),
+            register_preserving_presentation=bool(register_preserving_presentation),
+            core_relative_recognition=bool(core_relative_recognition),
             conformer_kernel_size=int(conformer_kernel_size),
             enable_identity_heads=not bool(use_streamlined_groove_surface),
             enable_teacher_heads=bool(enable_teacher_heads or float(teacher_distill_weight) > 0.0),
@@ -8215,6 +8231,10 @@ def main(
     nonspecific_binding_kd_nm: float = 0.0,
     pres_kd_nonbinder_cap: float = 0.0,
     separate_nk_head: bool = False,
+    sequence_pos_encoding: str = "sinusoidal",
+    core_relative_pfr_pos: bool = False,
+    register_preserving_presentation: bool = False,
+    core_relative_recognition: bool = False,
     coupled_boltzmann_kd: bool = False,
     boltzmann_kd_residual_bound: float = 0.0,
     boltzmann_em_energy: bool = False,
@@ -8422,6 +8442,10 @@ def main(
         nonspecific_binding_kd_nm=nonspecific_binding_kd_nm,
         pres_kd_nonbinder_cap=pres_kd_nonbinder_cap,
         separate_nk_head=separate_nk_head,
+        sequence_pos_encoding=sequence_pos_encoding,
+        core_relative_pfr_pos=core_relative_pfr_pos,
+        register_preserving_presentation=register_preserving_presentation,
+        core_relative_recognition=core_relative_recognition,
         coupled_boltzmann_kd=coupled_boltzmann_kd,
         boltzmann_kd_residual_bound=boltzmann_kd_residual_bound,
         boltzmann_em_energy=boltzmann_em_energy,

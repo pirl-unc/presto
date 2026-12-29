@@ -1980,7 +1980,7 @@ class Presto(nn.Module):
         except Exception:  # noqa: BLE001
             pass
         compiled: list[str] = []
-        if not self.encoder.gradient_checkpointing:
+        if not self.encoder.gradient_checkpointing and self.encoder.transformer is not None:
             try:
                 self.encoder.transformer.compile(dynamic=dynamic)
                 compiled.append("encoder.transformer")

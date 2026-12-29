@@ -6,6 +6,7 @@ cd /opt/presto-run
 
 arm="__ARM__"
 bucket="__BUCKET__"
+run_prefix="__RUN_PREFIX__"
 bundle_digest="__BUNDLE_DIGEST__"
 inputs_digest="__INPUTS_DIGEST__"
 deps_digest="9b313b3269d1a0104f34ad8025ae7a3fc2f016b31047e001d501138a61c6ea53"
@@ -21,15 +22,15 @@ export CLOUDSDK_CORE_DISABLE_PROMPTS=1 CLOUDSDK_STORAGE_PARALLEL_COMPOSITE_UPLOA
 
 sync_log() {
     tail -c 200000 /var/log/presto-job.log > latest.log || true
-    gcloud storage cp --quiet latest.log "$bucket/arms/$arm/latest.log" >/dev/null 2>&1 || true
+    gcloud storage cp --quiet latest.log "$run_prefix/arms/$arm/latest.log" >/dev/null 2>&1 || true
     for traj in output/*/val_trajectory.jsonl; do
         if [[ -s "$traj" ]]; then
-            gcloud storage cp --quiet "$traj" "$bucket/arms/$arm/val_trajectory.jsonl" >/dev/null 2>&1 || true
+            gcloud storage cp --quiet "$traj" "$run_prefix/arms/$arm/val_trajectory.jsonl" >/dev/null 2>&1 || true
         fi
     done
     for tel in output/*/telemetry.jsonl; do
         if [[ -s "$tel" ]]; then
-            gcloud storage cp --quiet "$tel" "$bucket/arms/$arm/telemetry.jsonl" >/dev/null 2>&1 || true
+            gcloud storage cp --quiet "$tel" "$run_prefix/arms/$arm/telemetry.jsonl" >/dev/null 2>&1 || true
         fi
     done
 }
@@ -40,7 +41,7 @@ finish() {
     set +e
     echo "[wave-l:$arm] Worker exit $code at $(date -u)"
     sync_log
-    gcloud storage cp --quiet /var/log/presto-job.log "$bucket/arms/$arm/attempt-$(hostname).log"
+    gcloud storage cp --quiet /var/log/presto-job.log "$run_prefix/arms/$arm/attempt-$(hostname).log"
     systemctl poweroff --no-block
     exit "$code"
 }
@@ -49,17 +50,17 @@ trap finish EXIT
 echo "[wave-l:$arm] Starting $(hostname) at $(date -u)"
 (while sleep 45; do sync_log; done) &
 
-gcloud storage cp "$bucket/shared/package.tar.gz" .
+gcloud storage cp "$run_prefix/shared/package.tar.gz" .
 echo "$bundle_digest  package.tar.gz" | sha256sum -c -
 tar -xzf package.tar.gz
 
-gcloud storage cp "$bucket/shared/inputs.tar" .
+gcloud storage cp "$bucket/shared/inputs/2026-12-29_v16-rebuilt/inputs.tar" .
 echo "$inputs_digest  inputs.tar" | sha256sum -c -
 tar -xf inputs.tar
 rm -f inputs.tar
 
 # Auto-resume from latest atomic snapshot if present in this arm's GCS prefix
-latest_snap=$(gcloud storage ls "$bucket/arms/$arm/snapshots/step-*.tar" 2>/dev/null | sort | tail -1 || true)
+latest_snap=$(gcloud storage ls "$run_prefix/arms/$arm/snapshots/step-*.tar" 2>/dev/null | sort | tail -1 || true)
 if [[ -n "$latest_snap" ]]; then
     echo "[wave-l:$arm] Found prior snapshot $latest_snap -> resuming"
     gcloud storage cp "$latest_snap" resume.tar
@@ -71,7 +72,7 @@ for attempt in $(seq 1 60); do
 done
 nvidia-smi
 
-gcloud storage cp "$bucket/shared/deps.tar" .
+gcloud storage cp "$bucket/shared/toolchain/deps.tar" .
 echo "$deps_digest  deps.tar" | sha256sum -c -
 tar -xf deps.tar
 rm -f deps.tar
@@ -87,12 +88,12 @@ sync_log
 export PRESTO_GPU=H100 OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 PYTHONDONTWRITEBYTECODE=1
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
-gcloud storage cp "$bucket/shared/python-headers.deb" .
+gcloud storage cp "$bucket/shared/toolchain/python-headers.deb" .
 echo "f5924a06298ae0689128498276d3a555e02615a4ecfa8f4417d679a097586f35  python-headers.deb" | sha256sum -c -
 dpkg-deb -x python-headers.deb /opt/presto-headers
 export CPATH="/opt/presto-headers/usr/include/python3.12:/opt/presto-headers/usr/include:/opt/presto-headers/usr/include/x86_64-linux-gnu/python3.12"
 
-gcloud storage cp "$bucket/shared/cpp-tools.tar" .
+gcloud storage cp "$bucket/shared/toolchain/cpp-tools.tar" .
 echo "5834601c14e317b4352e4c0d3928e6ac1c87068bf8c60ef9179216ae646c9373  cpp-tools.tar" | sha256sum -c -
 mkdir -p cpp-tools /opt/presto-cxx
 tar -xf cpp-tools.tar -C cpp-tools
@@ -100,7 +101,7 @@ tar -xf cpp-tools.tar -C cpp-tools
 for deb in cpp-tools/*.deb; do dpkg-deb -x "$deb" /opt/presto-cxx; done
 rm -rf cpp-tools cpp-tools.tar
 
-gcloud storage cp "$bucket/shared/openmp.deb" .
+gcloud storage cp "$bucket/shared/toolchain/openmp.deb" .
 echo "cc2ca1193d2c11d7383bdb03dd333cc621d128237b82dafeb8d7f2bd8302f3dd  openmp.deb" | sha256sum -c -
 dpkg-deb -x openmp.deb /opt/presto-cxx
 rm -f openmp.deb python-headers.deb

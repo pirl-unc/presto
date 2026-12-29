@@ -129,6 +129,8 @@ class SequenceEncoder(nn.Module):
     """Transformer encoder for amino acid sequences.
 
     Encodes variable-length sequences to fixed-size representations.
+    Supports both legacy N-terminal ``sinusoidal`` PE and shift-equivariant 1D ``rope``
+    attention (with optional terminus-aware ``DualTerminusEncoder`` for MS/terminus heads).
     """
 
     def __init__(
@@ -142,6 +144,8 @@ class SequenceEncoder(nn.Module):
         max_len: int = 512,
         vocab_size: Optional[int] = None,
         conformer_kernel_size: int = 0,
+        pos_encoding: str = "sinusoidal",
+        use_dual_terminus: bool = False,
     ):
         """
         Args:
@@ -153,31 +157,57 @@ class SequenceEncoder(nn.Module):
             pool: Pooling mode - "mean", "cls", or "first"
             max_len: Maximum sequence length
             vocab_size: Vocabulary size (default: len(AA_VOCAB))
+            pos_encoding: "sinusoidal" (N-term absolute) or "rope" (shift-equivariant 1D RoPE)
+            use_dual_terminus: Add closed-terminus DualTerminusEncoder (e.g. for MS backbone)
         """
         super().__init__()
+        if pos_encoding not in ("sinusoidal", "rope"):
+            raise ValueError(
+                f"Unknown pos_encoding={pos_encoding!r}; expected 'sinusoidal' or 'rope'"
+            )
         self.d_model = d_model
         self.pool = pool
+        self.pos_encoding = str(pos_encoding)
+        self.use_dual_terminus = bool(use_dual_terminus)
 
         vocab_size = vocab_size or _DEFAULT_VOCAB_SIZE
         d_ff = d_ff or 4 * d_model
 
         self.embedding = nn.Embedding(vocab_size, d_model, padding_idx=0)
-        self.pos_enc = SinusoidalPE(d_model, max_len, dropout)
+        self.dual_term_enc: Optional[nn.Module] = None
+        if self.use_dual_terminus:
+            from .binding_interfaces import DualTerminusEncoder
 
-        encoder_layer = nn.TransformerEncoderLayer(
-            d_model=d_model,
-            nhead=n_heads,
-            dim_feedforward=d_ff,
-            dropout=dropout,
-            activation="gelu",
-            batch_first=True,
-            norm_first=True,
-        )
-        self.transformer = nn.TransformerEncoder(
-            encoder_layer,
-            num_layers=n_layers,
-            enable_nested_tensor=False,  # keep norm_first without nested tensor warnings
-        )
+            self.dual_term_enc = DualTerminusEncoder(d_model, suppress_open_groove=False)
+
+        if self.pos_encoding == "rope":
+            from .binding_interfaces import RoPESelfAttentionBlock
+
+            self.pos_enc: nn.Module = nn.Dropout(p=dropout)
+            self.rope_layers: Optional[nn.ModuleList] = nn.ModuleList(
+                [
+                    RoPESelfAttentionBlock(d_model, n_heads, d_ff, dropout=dropout)
+                    for _ in range(n_layers)
+                ]
+            )
+            self.transformer: Optional[nn.TransformerEncoder] = None
+        else:
+            self.pos_enc = SinusoidalPE(d_model, max_len, dropout)
+            self.rope_layers = None
+            encoder_layer = nn.TransformerEncoderLayer(
+                d_model=d_model,
+                nhead=n_heads,
+                dim_feedforward=d_ff,
+                dropout=dropout,
+                activation="gelu",
+                batch_first=True,
+                norm_first=True,
+            )
+            self.transformer = nn.TransformerEncoder(
+                encoder_layer,
+                num_layers=n_layers,
+                enable_nested_tensor=False,  # keep norm_first without nested tensor warnings
+            )
         self.conformer_kernel_size = int(conformer_kernel_size)
         self.conformer_convs: Optional[nn.ModuleList] = (
             nn.ModuleList(
@@ -225,8 +255,17 @@ class SequenceEncoder(nn.Module):
         seq_lengths = mask.sum(dim=1)  # (B,)
         has_content = seq_lengths > 0
 
-        # Embed and add position
+        # Embed and add position (or shift-equivariant dropout + optional terminus features)
         h = self.embedding(x)  # (B, L, d_model)
+        if self.dual_term_enc is not None:
+            valid_f = mask.to(dtype=h.dtype).unsqueeze(-1)
+            zeros_open = torch.zeros((B,), device=x.device, dtype=h.dtype)
+            h = h + self.dual_term_enc(
+                seq_lengths.to(dtype=torch.long).clamp_min(1),
+                L,
+                zeros_open,
+                p_valid=valid_f,
+            )
         h = self.pos_enc(h)
 
         # Create attention mask for transformer (True = ignore)
@@ -236,7 +275,42 @@ class SequenceEncoder(nn.Module):
         attn_mask[:, 0] = attn_mask[:, 0] & has_content
 
         # Transform (with optional per-layer activation checkpointing for <=24 GB GPUs)
-        if self.conformer_convs is not None:
+        if self.rope_layers is not None:
+            use_ckpt = bool(
+                self.gradient_checkpointing
+                and self.training
+                and torch.is_grad_enabled()
+                and h.requires_grad
+            )
+            if self.conformer_convs is not None:
+                for layer, conv_blk in zip(self.rope_layers, self.conformer_convs, strict=True):
+                    if use_ckpt:
+                        from torch.utils.checkpoint import checkpoint as _ckpt
+
+                        h = _ckpt(
+                            lambda z, _l=layer, _c=conv_blk, _am=attn_mask, _vm=mask: _c(
+                                _l(z, _am), _vm
+                            ),
+                            h,
+                            use_reentrant=False,
+                        )
+                    else:
+                        h = layer(h, attn_mask)
+                        h = conv_blk(h, mask)
+            else:
+                for layer in self.rope_layers:
+                    if use_ckpt:
+                        from torch.utils.checkpoint import checkpoint as _ckpt
+
+                        h = _ckpt(
+                            lambda z, _l=layer, _am=attn_mask: _l(z, _am),
+                            h,
+                            use_reentrant=False,
+                        )
+                    else:
+                        h = layer(h, attn_mask)
+        elif self.conformer_convs is not None:
+            assert self.transformer is not None
             for layer, conv_blk in zip(self.transformer.layers, self.conformer_convs, strict=True):
                 if (
                     self.gradient_checkpointing
@@ -264,6 +338,7 @@ class SequenceEncoder(nn.Module):
             and torch.is_grad_enabled()
             and h.requires_grad
         ):
+            assert self.transformer is not None
             from torch.utils.checkpoint import checkpoint as _ckpt
 
             for layer in self.transformer.layers:
@@ -275,6 +350,7 @@ class SequenceEncoder(nn.Module):
             if self.transformer.norm is not None:
                 h = self.transformer.norm(h)
         else:
+            assert self.transformer is not None
             h = self.transformer(h, src_key_padding_mask=attn_mask)
         h = self.norm(h)
 

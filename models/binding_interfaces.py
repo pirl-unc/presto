@@ -258,11 +258,140 @@ def build_imgt_groove_coords(
     return t
 
 
-class DualTerminusEncoder(nn.Module):
-    """Openness-gated dual-terminus positional encoder for peptide tokens (#232)."""
+# 20 fine-grained core-relative positional slots for flanking, core, and central bulge geometry
+CORE_RELATIVE_ROLE_NAMES: tuple[str, ...] = (
+    "P-5+",
+    "P-4",
+    "P-3",
+    "P-2",
+    "P-1",
+    "P1",
+    "P2",
+    "P3",
+    "P4",
+    "Bulge",
+    "P5",
+    "P6",
+    "P7",
+    "P8",
+    "P9",
+    "P10",
+    "P11",
+    "P12",
+    "P13",
+    "P14+",
+)
+
+
+def compute_core_relative_template_features(
+    starts_f: torch.Tensor,
+    clens_f: torch.Tensor,
+    plens_f: torch.Tensor,
+    core_w: torch.Tensor,
+    max_p: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute exact 20-slot + 5-continuous core-relative coordinates per template ``[T, L, *]``.
+
+    Slots (20): ``{P-5+, P-4, P-3, P-2, P-1, P1, P2, P3, P4, Bulge, P5, P6, P7, P8, P9,
+    P10, P11, P12, P13, P14+}`` summing to 1.0 on every valid residue and 0.0 on padding.
+    Continuous (5): ``[log1p(d_left), log1p(d_right), log1p(bulge_excess), is_N_term, is_C_term]``.
+    """
+    dev = starts_f.device
+    n_t = int(starts_f.size(0))
+    pos_l = get_cached_arange(max_p, device=dev, dtype=torch.float32).unsqueeze(0)  # (1, L)
+    c_t0 = starts_f.float().unsqueeze(1)  # (T, 1)
+    cl_1 = clens_f.float().unsqueeze(1)  # (T, 1)
+    c_t1 = c_t0 + cl_1 - 1.0  # (T, 1)
+    pl_1 = plens_f.float().unsqueeze(1)  # (T, 1)
+    valid = pos_l < pl_1
+    n_mask = (pos_l < c_t0 - 1e-4) & valid
+    c_mask = (pos_l > c_t1 + 1e-4) & valid
+    in_core = (pos_l >= c_t0 - 1e-4) & (pos_l <= c_t1 + 1e-4) & valid
+
+    d_left = (c_t0 - pos_l).clamp_min(0.0)
+    d_right = (pos_l - c_t1).clamp_min(0.0)
+    excess = (cl_1 - 9.0).clamp_min(0.0)
+
+    slots = torch.zeros((n_t, max_p, 20), device=dev, dtype=torch.float32)
+    # Left flanking positions: P-5+ (0), P-4 (1), P-3 (2), P-2 (3), P-1 (4)
+    slots[:, :, 4] = ((d_left - 1.0).abs() < 0.5).float() * n_mask.float()
+    slots[:, :, 3] = ((d_left - 2.0).abs() < 0.5).float() * n_mask.float()
+    slots[:, :, 2] = ((d_left - 3.0).abs() < 0.5).float() * n_mask.float()
+    slots[:, :, 1] = ((d_left - 4.0).abs() < 0.5).float() * n_mask.float()
+    slots[:, :, 0] = (d_left >= 4.5).float() * n_mask.float()
+
+    # Inside core: transpose soft core_w [T, 9, L] -> [T, L, 9]
+    cw = core_w.float().transpose(1, 2)  # (T, L, 9)
+    mid_region = (pos_l >= c_t0 + 3.5) & (pos_l <= c_t1 - 2.5) & in_core
+    bulge_w = (
+        mid_region.float()
+        * (excess > 0.5).float()
+        * (excess / (cl_1 - 7.0).clamp_min(1.0)).clamp(0.0, 1.0)
+    )
+    core_10 = torch.cat((cw[:, :, :4], bulge_w.unsqueeze(-1), cw[:, :, 4:]), dim=-1)  # (T, L, 10)
+    core_10 = core_10 * in_core.unsqueeze(-1).float()
+    core_sum = core_10.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+    core_10 = torch.where(in_core.unsqueeze(-1), core_10 / core_sum, torch.zeros_like(core_10))
+    slots[:, :, 5:15] = core_10
+
+    # Right flanking positions: P10 (15), P11 (16), P12 (17), P13 (18), P14+ (19)
+    slots[:, :, 15] = ((d_right - 1.0).abs() < 0.5).float() * c_mask.float()
+    slots[:, :, 16] = ((d_right - 2.0).abs() < 0.5).float() * c_mask.float()
+    slots[:, :, 17] = ((d_right - 3.0).abs() < 0.5).float() * c_mask.float()
+    slots[:, :, 18] = ((d_right - 4.0).abs() < 0.5).float() * c_mask.float()
+    slots[:, :, 19] = (d_right >= 4.5).float() * c_mask.float()
+
+    cont = torch.stack(
+        (
+            torch.log1p(d_left * n_mask.float()),
+            torch.log1p(d_right * c_mask.float()),
+            torch.log1p(excess).expand(n_t, max_p) * in_core.float(),
+            ((pos_l < 0.5) & valid).float(),
+            (((pl_1 - 1.0 - pos_l).abs() < 0.5) & valid).float(),
+        ),
+        dim=-1,
+    )
+    return slots, cont
+
+
+class CoreRelativePositionEncoder(nn.Module):
+    """Maps per-residue 20-slot + 5-continuous core-relative coordinates to ``d_model``."""
 
     def __init__(self, d_model: int) -> None:
         super().__init__()
+        self.d_model = int(d_model)
+        self.slot_proj = nn.Linear(20, self.d_model, bias=False)
+        self.cont_proj = nn.Sequential(
+            nn.Linear(5, self.d_model),
+            nn.GELU(),
+            nn.Linear(self.d_model, self.d_model),
+        )
+        nn.init.normal_(self.slot_proj.weight, std=0.05)
+        out_lin = self.cont_proj[2]
+        assert isinstance(out_lin, nn.Linear)
+        nn.init.normal_(out_lin.weight, std=0.05)
+        nn.init.zeros_(out_lin.bias)
+
+    def forward(
+        self,
+        slots: torch.Tensor,
+        cont: torch.Tensor,
+        *,
+        valid_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        dt = self.slot_proj.weight.dtype
+        out = self.slot_proj(slots.to(dtype=dt)) + self.cont_proj(cont.to(dtype=dt))
+        if valid_mask is not None:
+            out = out * valid_mask.to(dtype=out.dtype)
+        return out
+
+
+class DualTerminusEncoder(nn.Module):
+    """Openness-gated dual-terminus positional encoder for peptide tokens (#232)."""
+
+    def __init__(self, d_model: int, *, suppress_open_groove: bool = False) -> None:
+        super().__init__()
+        self.suppress_open_groove = bool(suppress_open_groove)
         out_closed = nn.Linear(d_model, d_model)
         out_open = nn.Linear(d_model, d_model)
         self.proj_closed = nn.Sequential(nn.Linear(7, d_model), nn.GELU(), out_closed)
@@ -285,7 +414,14 @@ class DualTerminusEncoder(nn.Module):
         dt = p_valid.dtype
         feats = compute_dual_terminus_features(pep_lens, max_p, dtype=dt)
         oa = open_prob_pair.to(dtype=dt).view(-1, 1, 1)
-        emb = (1.0 - oa) * self.proj_closed(feats) + oa * self.proj_open(feats)
+        if self.suppress_open_groove:
+            # Never bake N/C-terminal absolute coordinates into open-groove Class II peptides:
+            # smooth deadzone suppresses terminus encoding to exact 0.0 for oa >= 0.85 while
+            # keeping full closed-groove Class I terminus coordinates for oa <= 0.15.
+            open_gate = ((oa - 0.15) / 0.70).clamp(0.0, 1.0)
+            emb = (1.0 - open_gate) * self.proj_closed(feats)
+        else:
+            emb = (1.0 - oa) * self.proj_closed(feats) + oa * self.proj_open(feats)
         return emb * p_valid
 
 
@@ -366,10 +502,18 @@ class PFRGrooveRimAttention(nn.Module):
     to exact ``0.0`` when overhang length == 0.
     """
 
-    def __init__(self, d_model: int, n_heads: int = 4, dropout: float = 0.1) -> None:
+    def __init__(
+        self,
+        d_model: int,
+        n_heads: int = 4,
+        dropout: float = 0.1,
+        *,
+        core_relative_pfr_pos: bool = False,
+    ) -> None:
         super().__init__()
         self.n_heads = int(n_heads)
         self.dh = d_model // self.n_heads
+        self.core_relative_pfr_pos = bool(core_relative_pfr_pos)
         self.q_norm = nn.LayerNorm(d_model)
         self.kv_norm = nn.LayerNorm(d_model)
         self.q_proj = nn.Linear(d_model, d_model)
@@ -379,6 +523,34 @@ class PFRGrooveRimAttention(nn.Module):
         self.c_dist_proj = nn.Linear(1, d_model)
         self.n_fuse = nn.Linear(d_model, d_model)
         self.c_fuse = nn.Linear(d_model, d_model)
+        if self.core_relative_pfr_pos:
+            # Explicit core-relative PFR slots: N-flank {P-1, P-2, P-3+}, C-flank {P10, P11, P12+}
+            # Zero-initialized residual projections preserve exact Step-0 behavior.
+            self.n_rel_slot_emb: nn.Parameter | None = nn.Parameter(torch.randn(3, d_model) * 0.05)
+            self.c_rel_slot_emb: nn.Parameter | None = nn.Parameter(torch.randn(3, d_model) * 0.05)
+            n_cr_out = nn.Linear(d_model, d_model)
+            c_cr_out = nn.Linear(d_model, d_model)
+            nn.init.zeros_(n_cr_out.weight)
+            nn.init.zeros_(n_cr_out.bias)
+            nn.init.zeros_(c_cr_out.weight)
+            nn.init.zeros_(c_cr_out.bias)
+            self.n_core_rel_fuse: nn.Sequential | None = nn.Sequential(
+                nn.LayerNorm(3 * d_model + 4),
+                nn.Linear(3 * d_model + 4, d_model),
+                nn.GELU(),
+                n_cr_out,
+            )
+            self.c_core_rel_fuse: nn.Sequential | None = nn.Sequential(
+                nn.LayerNorm(3 * d_model + 4),
+                nn.Linear(3 * d_model + 4, d_model),
+                nn.GELU(),
+                c_cr_out,
+            )
+        else:
+            self.n_rel_slot_emb = None
+            self.c_rel_slot_emb = None
+            self.n_core_rel_fuse = None
+            self.c_core_rel_fuse = None
         self.drop = nn.Dropout(dropout)
         self._precompute_grid_threshold = 512
         self._compiled_attend_precomputed: Any | None = None
@@ -526,9 +698,11 @@ class PFRGrooveRimAttention(nn.Module):
             p_rim = torch.cat(p_rim_parts, dim=0)
 
         # Pool attended flanking residues per candidate weighted by proximity to core boundary
-        pos_f = torch.arange(max_p, device=dev, dtype=torch.float32).unsqueeze(0)  # (1, L)
-        dist_n = (starts_f.unsqueeze(1) - pos_f).clamp(0.0, 6.0)  # 1 at P-1, 2 at P-2, ...
-        dist_c = (pos_f - ends_f.unsqueeze(1)).clamp(0.0, 6.0)  # 1 at P10, 2 at P11, ...
+        pos_f = get_cached_arange(max_p, device=dev, dtype=torch.float32).unsqueeze(0)  # (1, L)
+        dist_n_raw = (starts_f.unsqueeze(1) - pos_f).clamp_min(0.0)  # 1 at P-1, 2 at P-2, ...
+        dist_c_raw = (pos_f - ends_f.unsqueeze(1)).clamp_min(0.0)  # 1 at P10, 2 at P11, ...
+        dist_n = dist_n_raw.clamp(0.0, 6.0)
+        dist_c = dist_c_raw.clamp(0.0, 6.0)
         w_n = n_mask.float() * torch.exp(-0.35 * (dist_n - 1.0).clamp_min(0.0))
         w_c = c_mask.float() * torch.exp(-0.35 * (dist_c - 1.0).clamp_min(0.0))
         n_cnt = n_mask.float().sum(dim=1, keepdim=True)
@@ -540,6 +714,81 @@ class PFRGrooveRimAttention(nn.Module):
         w_c_norm = (w_c / w_c.sum(dim=1, keepdim=True).clamp_min(1e-6)).to(dtype=dt)
 
         if layout is not None:
+            if (
+                self.core_relative_pfr_pos
+                and self.n_rel_slot_emb is not None
+                and self.c_rel_slot_emb is not None
+                and self.n_core_rel_fuse is not None
+                and self.c_core_rel_fuse is not None
+            ):
+                # Extract explicit P-1, P-2, P-3+ and P10, P11, P12+ in ONE fused projection!
+                w_pm1 = (n_mask & ((dist_n_raw - 1.0).abs() < 0.5)).float()
+                w_pm2 = (n_mask & ((dist_n_raw - 2.0).abs() < 0.5)).float()
+                w_pm3p_raw = (n_mask & (dist_n_raw >= 2.5)).float() * torch.exp(
+                    -0.35 * (dist_n - 3.0).clamp_min(0.0)
+                )
+                w_pm3p = w_pm3p_raw / w_pm3p_raw.sum(dim=1, keepdim=True).clamp_min(1e-6)
+                w_p10 = (c_mask & ((dist_c_raw - 1.0).abs() < 0.5)).float()
+                w_p11 = (c_mask & ((dist_c_raw - 2.0).abs() < 0.5)).float()
+                w_p12p_raw = (c_mask & (dist_c_raw >= 2.5)).float() * torch.exp(
+                    -0.35 * (dist_c - 3.0).clamp_min(0.0)
+                )
+                w_p12p = w_p12p_raw / w_p12p_raw.sum(dim=1, keepdim=True).clamp_min(1e-6)
+
+                templates = torch.stack(
+                    (
+                        w_n_norm,
+                        w_c_norm,
+                        w_pm1.to(dtype=dt),
+                        w_pm2.to(dtype=dt),
+                        w_pm3p.to(dtype=dt),
+                        w_p10.to(dtype=dt),
+                        w_p11.to(dtype=dt),
+                        w_p12p.to(dtype=dt),
+                    ),
+                    dim=1,
+                )
+                pooled = layout.project(p_rim, templates)
+                fin_fn = (
+                    self._compiled_finalize
+                    if self._compiled_finalize is not None
+                    else self._finalize_pfr_impl
+                )
+                z_n, z_c = fin_fn(
+                    pooled[:, 0], pooled[:, 1], n_cnt, c_cnt, pfr_n_scale, pfr_c_scale
+                )
+                p_dt = z_n.dtype
+                has_n1 = (n_cnt >= 0.5).to(dtype=p_dt)
+                has_n2 = (n_cnt >= 1.5).to(dtype=p_dt)
+                has_n3 = (n_cnt >= 2.5).to(dtype=p_dt)
+                n_emb = self.n_rel_slot_emb.to(dtype=p_dt)
+                n_s1 = (pooled[:, 2].to(dtype=p_dt) + n_emb[0]) * has_n1
+                n_s2 = (pooled[:, 3].to(dtype=p_dt) + n_emb[1]) * has_n2
+                n_s3 = (pooled[:, 4].to(dtype=p_dt) + n_emb[2]) * has_n3
+                n_cr_in = torch.cat(
+                    (n_s1, n_s2, n_s3, has_n1, has_n2, has_n3, torch.log1p(n_cnt).to(dtype=p_dt)),
+                    dim=-1,
+                )
+                z_n = z_n + self.n_core_rel_fuse(n_cr_in) * has_n1 * pfr_n_scale.to(
+                    dtype=p_dt
+                ).unsqueeze(-1)
+
+                has_c1 = (c_cnt >= 0.5).to(dtype=p_dt)
+                has_c2 = (c_cnt >= 1.5).to(dtype=p_dt)
+                has_c3 = (c_cnt >= 2.5).to(dtype=p_dt)
+                c_emb = self.c_rel_slot_emb.to(dtype=p_dt)
+                c_s1 = (pooled[:, 5].to(dtype=p_dt) + c_emb[0]) * has_c1
+                c_s2 = (pooled[:, 6].to(dtype=p_dt) + c_emb[1]) * has_c2
+                c_s3 = (pooled[:, 7].to(dtype=p_dt) + c_emb[2]) * has_c3
+                c_cr_in = torch.cat(
+                    (c_s1, c_s2, c_s3, has_c1, has_c2, has_c3, torch.log1p(c_cnt).to(dtype=p_dt)),
+                    dim=-1,
+                )
+                z_c = z_c + self.c_core_rel_fuse(c_cr_in) * has_c1 * pfr_c_scale.to(
+                    dtype=p_dt
+                ).unsqueeze(-1)
+                return z_n, z_c
+
             pooled = layout.project(p_rim, torch.stack((w_n_norm, w_c_norm), dim=1))
             fin_fn = (
                 self._compiled_finalize

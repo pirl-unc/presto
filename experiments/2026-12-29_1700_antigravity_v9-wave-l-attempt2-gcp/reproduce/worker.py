@@ -36,8 +36,8 @@ def main() -> None:
 
     cfg = json.loads((root / "launch.json").read_text(encoding="utf-8"))
     arm_cfg = cfg["arms"][arm]
-    bucket = str(cfg["bucket_uri"]).rstrip("/")
-    arm_prefix = f"{bucket}/arms/{arm}"
+    run_prefix = str(cfg.get("run_prefix_uri") or cfg["bucket_uri"]).rstrip("/")
+    arm_prefix = f"{run_prefix}/arms/{arm}"
     args = dict(arm_cfg["training_args"])
 
     gpu = torch.cuda.get_device_name()
