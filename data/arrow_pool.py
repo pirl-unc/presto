@@ -56,6 +56,31 @@ from .modular import (
 from .modular_sources import PARQUET_MHC_CATALOG_KEY, _inflate_parquet_row
 from .ms_equivalence import il_key
 
+# Unambiguous Hitlist v15/v16 binding & stability assay-descriptor aliases into
+# Presto's canonical AssayMethod axes (fixes silent drop to "unknown" across 283k+ rows!).
+# Preserves ``fluorescence_or_luminescence`` as its own explicit combined optical category
+# rather than conflating it with pure fluorescence or pure luminescence.
+_HITLIST_ASSAY_METHOD_ALIASES: dict[str, dict[str, str]] = {
+    "preparation": {
+        "purified_mhc": "purified",
+        "purified mhc": "purified",
+        "cellular_mhc": "cellular",
+        "cellular mhc": "cellular",
+        "cell_surface": "cellular",
+        "cell_lysate": "lysate",
+    },
+    "mechanism": {
+        "competitive_binding": "competitive",
+        "direct_biophysical_binding": "direct",
+        "direct_binding": "direct",
+    },
+    "detector": {
+        "radiometric": "radioactivity",
+        "radioactive": "radioactivity",
+        "optical": "fluorescence_or_luminescence",
+    },
+}
+
 _HITLIST_MS_AXIS_COLUMNS: tuple[tuple[str, str], ...] = (
     ("ms_acquisition_scheme", "acquisition_scheme"),
     ("ms_analyzer_family", "analyzer_family"),
@@ -886,10 +911,13 @@ class _ColumnarArrowRowStore:
         if isinstance(am, dict) and am:
             obs_dict["assay_method"] = dict(am)
         else:
-            am_prep = str(row.get("assay_preparation") or "").strip().lower()
-            am_mech = str(row.get("assay_mechanism") or "").strip().lower()
-            am_det = str(row.get("assay_detector") or "").strip().lower()
+            am_prep_raw = str(row.get("assay_preparation") or "").strip().lower()
+            am_mech_raw = str(row.get("assay_mechanism") or "").strip().lower()
+            am_det_raw = str(row.get("assay_detector") or "").strip().lower()
             am_rev = str(row.get("unit_review_status") or "").strip().lower()
+            am_prep = _HITLIST_ASSAY_METHOD_ALIASES["preparation"].get(am_prep_raw, am_prep_raw)
+            am_mech = _HITLIST_ASSAY_METHOD_ALIASES["mechanism"].get(am_mech_raw, am_mech_raw)
+            am_det = _HITLIST_ASSAY_METHOD_ALIASES["detector"].get(am_det_raw, am_det_raw)
             prep_ok = am_prep if am_prep in _ASSAY_METHOD_AXES["preparation"] else "unknown"
             mech_ok = am_mech if am_mech in _ASSAY_METHOD_AXES["mechanism"] else "unknown"
             det_ok = am_det if am_det in _ASSAY_METHOD_AXES["detector"] else "unknown"

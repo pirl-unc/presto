@@ -6,9 +6,16 @@ from .measurement_curation import assay_method_context
 
 
 AXES = {
-    "preparation": ("purified", "cellular", "lysate", "unknown"),
+    "preparation": ("purified", "cellular", "lysate", "yeast_display", "unknown"),
     "mechanism": ("competitive", "direct", "stabilization", "refolding", "functional", "unknown"),
-    "detector": ("radioactivity", "fluorescence", "elisa", "luminescence", "unknown"),
+    "detector": (
+        "radioactivity",
+        "fluorescence",
+        "fluorescence_or_luminescence",
+        "elisa",
+        "luminescence",
+        "unknown",
+    ),
 }
 
 

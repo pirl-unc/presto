@@ -44,6 +44,40 @@ Launched on commit `ef3604bf` (runtime identical in `c70db312`) after completing
 | `J6` | `J6_waveI_bio_synth_sb50x_G1_v16_500_bs2048_s42` | Wave I bio winners (ERAP `#280` + source RNA + `#278` NK) | `ap-r8KYYws2ELeo3UrWigLnl6` | Running (`H100!`, warm cache) |
 | `J7` | `J7_full1ep_bs4096_sb50x_G1_v16_500_s42` | `bs=4096`, `lr=8.0e-4`, `pms=2048` (`2×` data throughput) | `ap-TYFKYSGqv9BJAzAfJ7CqyN` | Running (`H100!`, warm cache) |
 
-## 4. Results & Closeout
+## 4. Final Step-500 Results & Untuned Multi-Model Ensembles (Closed Out)
 
-_Pending completion of all 8 Modal `H100!` apps (~60–95 min wall clock; 16-min health check armed). Will harvest Step-250 and Step-500 validation trajectories, save canonical row-aligned per-example `val_predictions.npz` dumps for all 8 arms, compute full held-out metrics (exact regression + `<=500 nM` thresholded AUROC/AUPRC/F1/BalAcc, `1:99` & `1:999` elution PPV, cysteine alkylation/reduction dissociation, v16 unseen-study RT/IM physics, 102 held-out PDB structural registers, `chen_2020_b51` ERAP1-KD), evaluate untuned multi-model ensemble combinations (equal-weight logit average & rank/z-score consensus) with 4,000-resample paired bootstrap 95% CIs, and update `experiments/experiment_log.md`._
+All 8/8 arms (`J0`–`J7`) completed `500` steps cleanly (`0` errors, `0` NaNs, `0` stray GPUs; total training `13.41` H100-hours ≈ `$52.96`). Evaluated all 8 EMA Step-500 checkpoints on a single Modal `H100!` (`ap-6hK2TYUjGpj7u8Wtz1vjni`, `NVIDIA H100 80GB HBM3`, `79.19 GB`, `18m11s`, canonical `TEST` and blind UNC NUT strictly sealed with `test_accessed = False`). Saved row-aligned `results/{J0..J7}/val_predictions.npz`, `results/summary_wave_j_500step.{json,csv}`, `results/wave_j_ensemble_combinations.{json,csv}`, `results/wave_j_paired_bootstraps.json`, and `results/wave_j_gpu_eval_all8.json`.
+
+### 4a. Single-Arm Large-N Scoreboard (Step 500 EMA)
+
+| Arm | Factor | Params | Wall / Est. USD | Large-N Mean-6 | `1:99` I PPV / AUROC / AUPRC | `1:999` I PPV / AUPRC | `1:99` II PPV / AUROC / AUPRC | `1:999` II PPV / AUPRC | `IC50` I % / RMSE / `≤500` AUC | `IC50` II % / RMSE / `≤500` AUC | `Exp HL` I (`n=1,214`) % / AUC | `Tm` (`n=400`) | CD8 / CD4 | `v16` RT / IM | PDB-102 (Unseen-12) | `cys_dd` (Unalk−Lys) | Causality |
+|---|---|---:|---:|---:|---|---|---|---|---|---|---|---|---|---|---|---|---:|---:|
+| `J0` | `10:1` OTF ctrl | `13.89M` | `1.19h` / `$4.70` | `70.67%` | `74.8` / `0.921` / `0.423` | `69.6` / `0.109` | `46.2` / `0.821` / `0.156` | `13.8` / `0.028` | `79.3` / `1.300` / `0.812` | `60.3` / `1.197` / `0.736` | `71.2` / `0.781` | `132.2%` | `92.2` / `82.9` | `0.897` / `0.910` | **`100%`** (`100%`) | `+0.070` | `10/11` |
+| `J1` | `50:1` Anchor | `13.89M` | `1.76h` / `$6.95` | `73.93%` | `80.0` / `0.919` / `0.418` | `72.0` / `0.121` | `55.8` / `0.823` / `0.197` | `20.7` / `0.038` | `79.8` / `1.303` / `0.815` | `64.6` / `1.151` / `0.752` | `73.1` / `0.791` | `139.6%` | `90.3` / `76.2` | `0.889` / `0.897` | **`100%`** (`100%`) | `+0.028` | `9/11` |
+| `J2` | `64:1` SB | `13.89M` | `1.63h` / `$6.44` | `71.60%` | **`84.2`** / `0.909` / `0.440` | **`82.8`** / **`0.146`** | `50.0` / `0.829` / `0.190` | `31.0` / `0.063` | `71.0` / `1.366` / `0.785` | `60.7` / `1.078` / `0.743` | `73.4` / `0.790` | `138.3%` | `90.3` / `81.6` | `0.914` / `0.918` | **`100%`** (`100%`) | `+0.033` | `9/11` |
+| `J3` | Conformer `k=3` | `14.68M` | `1.30h` / `$5.14` | `73.65%` | `76.1` / `0.920` / `0.397` | `71.2` / `0.100` | `55.8` / `0.813` / `0.208` | `37.9` / `0.083` | `82.7` / `1.265` / `0.819` | `63.6` / `1.144` / `0.751` | `72.5` / `0.789` | `134.6%` | `91.2` / `79.3` | `0.895` / `0.911` | `99.0%` (`91.7%`) | **`-0.112`** | `9/11` |
+| `J4` | Conformer `k=5` | `14.69M` | `1.90h` / `$7.50` | `71.75%` | `76.7` / `0.915` / `0.373` | `49.3` / `0.085` | `61.5` / **`0.842`** / `0.242` | `58.6` / `0.125` | `73.4` / `1.352` / `0.797` | `61.3` / `1.104` / `0.740` | `67.2` / `0.774` | `133.9%` | `90.4` / `77.5` | `0.908` / `0.931` | `99.0%` (`100%`) | `-0.071` | `8/11` |
+| `J5` | `L_15M` (~33.5M) | `33.54M` | `1.59h` / `$6.28` | `71.18%` | `74.6` / `0.919` / `0.414` | `74.3` / `0.120` | `50.0` / `0.824` / `0.194` | `20.7` / `0.049` | `72.4` / `1.372` / `0.812` | `63.1` / `1.066` / `0.748` | `75.0` / `0.799` | `133.4%` | `92.0` / `78.7` | `0.901` / `0.885` | **`100%`** (`100%`) | `-0.040` | `7/11` |
+| `J6` | Bio synth | `13.95M` | `1.94h` / `$7.66` | `70.48%` | `74.9` / `0.912` / `0.412` | `75.1` / `0.108` | `53.9` / `0.806` / `0.200` | `24.1` / `0.056` | `62.5` / `1.441` / `0.707` | `63.8` / `1.096` / `0.755` | `75.0` / `0.798` | `129.5%` | `92.8` / `85.6` | `0.895` / `0.924` | **`100%`** (`100%`) | `-0.097` | `9/11` |
+| `J7` | **`bs=4096`** | `13.89M` | `2.10h` / `$8.29` | **`78.00%`** | `79.7` / **`0.924`** / **`0.467`** | `79.8` / `0.143` | **`63.5`** / `0.826` / **`0.280`** | **`75.9`** / **`0.146`** | **`86.0`** / **`1.131`** / **`0.851`** | **`66.0`** / **`1.011`** / **`0.758`** | **`79.3`** / **`0.820`** | **`141.8%`** | **`93.5`** / **`88.1`** | **`0.915`** / **`0.935`** | `99.0%` (`100%`) | `+0.023` | **`11/11`** |
+
+### 4b. Untuned Multi-Model Ensembles (CPU on Row-Aligned `.npz`, Zero Weight Tuning)
+
+| Ensemble | Members | Large-N Mean-6 | `1:99` I PPV / AUROC / AUPRC | `1:999` I PPV / AUPRC | `1:99` II PPV / AUROC / AUPRC | `IC50` I / II (`≤500` II AUC) | `Exp HL` I % / AUC / AUPRC | `Tm` | CD8 / CD8 AUPRC | PDB-102 Voting |
+|---|---|---:|---|---|---|---|---|---|---|---:|
+| `ens_top3_zscore` | `J7+J1+J3` | **`81.80%`** | `86.2` / `0.931` / `0.466` | `79.3` / `0.144` | **`76.9*`** / `0.832` / `0.285` | **`86.3`** / `68.5*` (`0.768`) | `80.3` / `0.822` / `0.840` | `147.8%` | `92.6` / `0.687` | **`100%`** (`100%`) |
+| `ens_diverse_zscore` | `J3+J5+J6+J7` | `80.97%` | **`87.9`** / **`0.931`** / **`0.475`** | **`88.0`** / **`0.153`** | `73.1` / `0.831` / `0.271` | `81.0` / **`68.7*`** (**`0.772`**) | **`81.7*`** / **`0.828`** / **`0.851`** | `146.2%` | **`93.5`** / `0.688` | **`100%`** (`100%`) |
+| `ens_all_sb_zscore` | `J1..J7` | `79.47%` | `87.0` / `0.929` / `0.465` | `82.9` / `0.152` | `69.2` / **`0.838`** / `0.278` | `79.7` / `68.2` (`0.769`) | `80.0` / `0.821` / `0.841` | `148.6%` | `92.7` / **`0.689`** | **`100%`** (`100%`) |
+
+### 4c. 4,000-Resample Paired Bootstrap Summary (`*` = 95% CI excludes 0)
+- **`J7` vs `J1`:** `1:999` II **`+55.2 pp*`**, `IC50` I **`+6.2 pp*`**, `Exp HL` I **`+6.2 pp*`**, `CD8` **`+3.2 pp*`**, `CD4` **`+12.0 pp*`**, zero significant regressions.
+- **`J3` (Conformer `k=3`) vs `J1`:** `1:999` II **`+17.2 pp*`**, zero significant regressions (vs. `J4` `k=5`: `1:999` I `-22.7 pp*`, `Exp HL` I `-5.9 pp*` -> promote `k=3`, retire `k=5`).
+- **`J0` (`10:1`) vs `J1` (`50:1`):** `IC50` II **`-4.3 pp*`**, `1:99` I `-5.2 pp`, `1:99` II `-9.6 pp`, `1:999` II `-6.9 pp` -> lock in `50:1` Shared-Bank.
+- **`J2` (`64:1`) vs `J1` (`50:1`):** `1:999` I `+10.8 pp`, `1:999` II `+10.3 pp`, but `IC50` I **`-8.8 pp*`** & `IC50` II **`-3.9 pp*`** -> retain `50:1` as balanced default.
+- **`J6` (Bio synth) vs `J1`:** `CD8` **`+2.5 pp*`**, `CD4` **`+9.4 pp*`**, `Exp HL` I `+1.9 pp`, `1:999` I `+3.1 pp`, but `IC50` I **`-17.3 pp*`** (decompose ERAP+RNA vs. `#278` NK at Tier-2 scale in Wave K).
+- **`ens_top3_zscore` vs `J7`:** `1:99` II **`+13.5 pp*`**, `IC50` II **`+2.4 pp*`**, `1:99` I `+6.5 pp` (`+3.80 pp` Large-N Mean-6!).
+- **`ens_diverse_J3_J5_J6_J7_zscore` vs `J7`:** `1:99` I `+8.3 pp`, `1:999` I `+8.2 pp`, `1:99` II `+9.6 pp`, `IC50` II **`+2.7 pp*`**, `Exp HL` I **`+2.3 pp*`**.
+
+### 4d. Promotion Decision -> Wave K Tier-2 Synthesis (`1,500` steps × `bs=4096`)
+1. Lock in `50:1` Async Shared-Bank (`J1`) and promote `bs=4096, lr=8.0e-4, pms=2048` (`J7`) as the **Wave K Anchor (`K0`)**, alongside two verified bug fixes discovered during Wave J & Codex's ingestion audit: (a) Hitlist `v16` binding/stability detector & mechanism alias routing (`283k+` rows rescued from `"unknown"` to `ic50_fluor_purified` / `half_life_fluor` / `half_life_radio`), and (b) zero-oscillation AIMD VRAM control (`71f0e1ea`).
+2. Promote Conformer `k=3` (`K1`), test `ERAP #280 + Source RNA` separately (`K2`) from `#278` NK (`K4`), and scale `L_15M + Conformer k=3` (`K3`) at near-full-epoch (`1,500` steps × `bs=4096`, `6×` Wave J data volume).

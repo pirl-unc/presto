@@ -3510,7 +3510,9 @@ def resolve_binding_output_head(endpoint: str, assay_method: Any = None) -> str:
     if ep in ("ic50", "kd_via_ic50") or (ep == "kd" and mech == "competitive"):
         if prep == "cellular":
             return "ic50_cellular"
-        if det == "fluorescence" and rev != "protocol_citation_conflict":
+        if det in ("fluorescence", "fluorescence_or_luminescence") and (
+            rev != "protocol_citation_conflict"
+        ):
             return "ic50_fluor_purified"
         return "ic50_radio_purified"
     if ep == "ec50":
@@ -3527,7 +3529,7 @@ def resolve_stability_output_head(endpoint: str, assay_method: Any = None) -> st
         det = str(getattr(assay_method, "detector", "") or "").strip().lower()
         if det == "radioactivity":
             return "half_life_radio"
-        if det == "fluorescence":
+        if det in ("fluorescence", "fluorescence_or_luminescence"):
             return "half_life_fluor"
         return "half_life"
     return ep or "half_life"
@@ -4599,6 +4601,12 @@ class OutputTypeEmbedder(nn.Module):
                 )
                 padded_b[: old_b.size(0)] = old_b
                 state_dict[k_bias] = padded_b
+        # Backward-compatible zero-fill for newly added binding/stability assay axes
+        # (e.g. preparation__yeast_display, detector__fluorescence_or_luminescence -> exact 0.0!).
+        for ax_k, ax_p in self.assay_axis_emb.items():
+            full_ax_k = f"{prefix}assay_axis_emb.{ax_k}"
+            if full_ax_k not in state_dict:
+                state_dict[full_ax_k] = torch.zeros_like(ax_p)
         # Backward-compatible zero-fill for newly added MS assay axes/values
         # (e.g. alkylation_state__mixed, reduction_reagent__*, alkylation_timing__* -> exact 0.0!).
         for ms_k, ms_p in self.ms_axis_emb.items():

@@ -992,8 +992,8 @@ def evaluate_v6_suites(
                             ]
                         )
                     ]
-                    ep_out = model.predict_panel(enz_probe_rows)
-                    ec = [float(p["processing"]["cleavage"][0].item()) for p in ep_out]
+                    ep_fb = model.forward_batch(enz_probe_rows, compute_receptors=False)
+                    ec = [float(x) for x in ep_fb["primary_values"].detach().float().cpu().tolist()]
                     q1_enzyme_probe = {
                         "trypsin_KR_minus_L": round(0.5 * (ec[0] + ec[1]) - ec[2], 4),
                         "chymo_FL_minus_K": round(0.5 * (ec[3] + ec[4]) - ec[5], 4),

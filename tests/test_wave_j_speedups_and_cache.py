@@ -488,3 +488,166 @@ def test_mechanistic_audit_and_precollated_train_step_regression() -> None:
         fast_peptide_ms_weight=0.35,
     )
     assert np.isfinite(met["loss_total"])
+
+
+def test_v16_assay_descriptor_routing_and_gradient_update() -> None:
+    """Hitlist v16 detector/mechanism strings route to optical/radio heads & receive updates."""
+    import pyarrow as pa
+
+    from presto.data.arrow_pool import ArrowObservationPool, _ColumnarArrowRowStore
+    from presto.models.presto_v8 import (
+        resolve_binding_output_head,
+        resolve_stability_output_head,
+    )
+
+    a02 = MHCInput(mhc_class="I", groove1=_A2_G1, groove2=_A2_G2, grooves_on_same_chain=True)
+    tbl = pa.table(
+        {
+            "observation_id": [
+                "ic_opt",
+                "ic_rad",
+                "kd_dir",
+                "hl_opt",
+                "hl_rad",
+                "ic_yst",
+                "qb_opt",
+            ],
+            "source": ["iedb"] * 7,
+            "endpoint": [
+                "ic50",
+                "ic50",
+                "kd",
+                "half_life",
+                "half_life",
+                "ic50",
+                "qualitative_binding",
+            ],
+            "peptide": [
+                "GILGFVFTL",
+                "NLVPMVATV",
+                "ELAGIGILTV",
+                "GILGFVFTL",
+                "NLVPMVATV",
+                "LLWNGPMAV",
+                "GLCTLVAML",
+            ],
+            "mhc_ids": [[0]] * 7,
+            "value": [100.0, 30.0, 60.0, 120.0, 180.0, 150.0, 1.0],
+            "qualifier": ["="] * 7,
+            "unit": ["nM", "nM", "nM", "min", "min", "nM", "binary"],
+            "assay_preparation": [
+                "purified",
+                "purified",
+                "purified",
+                "purified",
+                "purified",
+                "yeast_display",
+                "purified",
+            ],
+            "assay_mechanism": [
+                "competitive_binding",
+                "competitive_binding",
+                "direct_biophysical_binding",
+                "unknown",
+                "unknown",
+                "competitive_binding",
+                "direct_biophysical_binding",
+            ],
+            "assay_detector": [
+                "fluorescence_or_luminescence",
+                "radiometric",
+                "fluorescence_or_luminescence",
+                "fluorescence_or_luminescence",
+                "radiometric",
+                "fluorescence_or_luminescence",
+                "fluorescence_or_luminescence",
+            ],
+        }
+    )
+    store = _ColumnarArrowRowStore(tbl, mhc_id_to_slot={0: 0})
+    pool = ArrowObservationPool(
+        row_store=store,
+        indices=np.arange(7, dtype=np.int32),
+        columns={},
+        mhc_catalog_objs=(a02,),
+        mhc_catalog_dicts=None,
+    )
+    obs = [pool[i] for i in range(len(pool))]
+
+    # 1. Alias mapping preserves combined optical category and resolves unambiguous v16 strings
+    assert obs[0].assay_method is not None
+    assert obs[0].assay_method.preparation == "purified"
+    assert obs[0].assay_method.mechanism == "competitive"
+    assert obs[0].assay_method.detector == "fluorescence_or_luminescence"
+    assert obs[1].assay_method is not None
+    assert obs[1].assay_method.detector == "radioactivity"
+    assert obs[2].assay_method is not None
+    assert obs[2].assay_method.mechanism == "direct"
+    assert obs[5].assay_method is not None
+    assert obs[5].assay_method.preparation == "yeast_display"
+
+    # 2. Head routing reaches optical & radiometric binding/stability heads
+    assert (
+        resolve_binding_output_head(obs[0].endpoint, obs[0].assay_method) == "ic50_fluor_purified"
+    )
+    assert (
+        resolve_binding_output_head(obs[1].endpoint, obs[1].assay_method) == "ic50_radio_purified"
+    )
+    assert resolve_binding_output_head(obs[2].endpoint, obs[2].assay_method) == "kd_direct_purified"
+    assert resolve_stability_output_head(obs[3].endpoint, obs[3].assay_method) == "half_life_fluor"
+    assert resolve_stability_output_head(obs[4].endpoint, obs[4].assay_method) == "half_life_radio"
+
+    # 3. Real gradient update moves optical IC50 offset and half-life detector parameters
+    cfg = PrestoV8Config(
+        d_model=32,
+        n_layers=1,
+        n_heads=4,
+        d_ff=64,
+        d_ctx=16,
+        q0_arch="sliding_softpocket_fixed",
+        distinct_binding_assay_heads=True,
+        dedicated_ms_encoder=True,
+    )
+    torch.manual_seed(41)
+    model = PrestoV8(cfg).train()
+    opt = build_v8_optimizer(model, lr=1e-2)
+
+    # Backward checkpoint compatibility: dropping new assay_axis_emb keys loads strict=True at 0.0
+    old_sd = {
+        k: v.clone()
+        for k, v in model.state_dict().items()
+        if not k.endswith(("preparation__yeast_display", "detector__fluorescence_or_luminescence"))
+    }
+    model.load_state_dict(old_sd, strict=True)
+    assert (
+        float(
+            model.output_types.assay_axis_emb["detector__fluorescence_or_luminescence"]
+            .detach()
+            .abs()
+            .max()
+        )
+        == 0.0
+    )
+
+    # Snapshot optical IC50 offset MLP, half-life detector heads, and optical detector emb
+    tracked_keys = (
+        "ic50_fluor_purified",
+        "half_life_fluor",
+        "half_life_radio",
+        "detector__fluorescence_or_luminescence",
+    )
+    before_tracked = {
+        k: p.detach().clone()
+        for k, p in model.named_parameters()
+        if any(tk in k for tk in tracked_keys)
+    }
+    assert before_tracked
+    met = train_step_v8(model, opt, obs)
+    assert np.isfinite(met["loss_total"])
+    moved = [
+        k
+        for k, p in model.named_parameters()
+        if k in before_tracked and float((p.detach() - before_tracked[k]).abs().max()) > 0.0
+    ]
+    for tk in tracked_keys:
+        assert any(tk in k for k in moved), f"{tk} stayed static after real update: {moved}"
