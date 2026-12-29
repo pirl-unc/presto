@@ -919,7 +919,9 @@ class HardwareRuntimePlanner:
             sb_pair_chunk_size=sb_pair,
             sb_pres_chunk_size=sb_pres,
             sb_cand_budget=sb_cand,
-            sb_skip_ckpt_budget=sb_skip,
+            # AIMD lowers this allowance before reducing the main microbatch.
+            # Without a shared-bank backward pass that would free no memory.
+            sb_skip_ckpt_budget=sb_skip if wl.uses_shared_bank or uses_shared_bank else 0,
             fuse_shared_bank_phase_a_max_rows=fuse_max,
             binding=binding,
         )

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import math
 from pathlib import Path
 from typing import Any, Literal
@@ -189,7 +189,7 @@ def test_hardware_planner_matrix_monotonicity_and_precision_gating() -> None:
 
     # 4. Exact H100 v7 sweet-spot anchors & H100-L / H200 unlock
     h100_m = HardwareRuntimePlanner.plan_training(
-        hardware=profiles["h100"], workload=workloads["M_5.3M"]
+        hardware=profiles["h100"], workload=replace(workloads["M_5.3M"], uses_shared_bank=True)
     )
     assert h100_m.binding.sliding_pocket_chunk_train == 16384
     assert h100_m.binding.sliding_ffn_chunk_train == 32768
@@ -205,7 +205,7 @@ def test_hardware_planner_matrix_monotonicity_and_precision_gating() -> None:
     assert h100_m.aimd_target_high == 0.92
 
     h100_l = HardwareRuntimePlanner.plan_training(
-        hardware=profiles["h100"], workload=workloads["L_15M"]
+        hardware=profiles["h100"], workload=replace(workloads["L_15M"], uses_shared_bank=True)
     )
     assert h100_l.should_fuse_shared_bank_phase_a(5866, 1)
     assert not h100_l.should_fuse_shared_bank_phase_a(8000, 1)
@@ -656,3 +656,24 @@ def test_grouped_mm_tiled_above_1024_groups_exact_parity() -> None:
             assert sl._last_softpocket_used_grouped_mm
     assert torch.allclose(out_eager["z_bind"], out_gmm["z_bind"], atol=1e-5, rtol=1e-4)
     assert torch.allclose(out_eager["boltzmann_fe"], out_gmm["boltzmann_fe"], atol=1e-5, rtol=1e-4)
+
+
+@pytest.mark.parametrize("bank", [False, True])
+def test_h100_pressure_targets_active_workload(bank: bool) -> None:
+    """Replay the GCP step-6 measurement, with and without a shared-bank backward pass."""
+    hw = _hw("NVIDIA H100 80GB HBM3", sm=(9, 0), vram_gb=79.2, cpu_count=16)
+    workload = ModelWorkloadSpec(d_model=256, n_layers=4, d_ff=1024, uses_shared_bank=bank)
+    plan = HardwareRuntimePlanner.plan_training(hardware=hw, workload=workload)
+    ctrl = AdaptiveMicrobatchController(
+        initial_cap=14848,
+        target_high=plan.aimd_target_high,
+        sb_skip_ckpt_budget=plan.sb_skip_ckpt_budget,
+        sb_skip_ckpt_max=262144 if bank else 0,
+    )
+    cap = ctrl.on_step_ok(peak_vram_gb=73.6, total_vram_gb=79.2, batch_rows=14659, micro_batches=1)
+    if bank:
+        assert cap == 14848
+        assert ctrl.sb_skip_ckpt_budget == 49152
+    else:
+        assert cap < 14659
+        assert ctrl.sb_skip_ckpt_budget == ctrl.max_safe_sb_skip_ckpt == 0
