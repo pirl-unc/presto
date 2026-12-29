@@ -1,0 +1,1008 @@
+{
+  "test_accessed": false,
+  "partitions": {
+    "NetMHCIIpan_train/c000_ba": {
+      "=": 27065,
+      ">=": 2753,
+      "<=": 176
+    },
+    "NetMHCIIpan_train/c001_ba": {
+      "=": 19426,
+      ">=": 2467,
+      "<=": 163
+    },
+    "NetMHCIIpan_train/c002_ba": {
+      "=": 21055,
+      "<=": 162,
+      ">=": 2820
+    },
+    "NetMHCIIpan_train/c003_ba": {
+      ">=": 2820,
+      "=": 25481,
+      "<=": 342
+    },
+    "NetMHCIIpan_train/c004_ba": {
+      "=": 21599,
+      ">=": 2526,
+      "<=": 255
+    },
+    "NetMHCIIpan_train/c000_el": {
+      "1": 129280,
+      "0": 1396472
+    },
+    "NetMHCIIpan_train/c001_el": {
+      "1": 130307,
+      "0": 1384239
+    },
+    "NetMHCIIpan_train/c002_el": {
+      "1": 139105,
+      "0": 1376167
+    },
+    "NetMHCIIpan_train/c003_el": {
+      "1": 139264,
+      "0": 1374520
+    },
+    "NetMHCIIpan_train/c004_el": {
+      "1": 140889,
+      "0": 1384673
+    }
+  },
+  "affinity_contributors": 129110,
+  "unresolved_links": {
+    "iedb": 282
+  },
+  "el_peptides": 283091,
+  "el_samples": 237,
+  "exact_miss": 51801,
+  "il_miss": 51747,
+  "el_tokens": {
+    "Abelin__HLA_DR_A375": {
+      "unique": 3945,
+      "unmatched_il": 125
+    },
+    "Abelin__HLA_DR_Lung": {
+      "unique": 3426,
+      "unmatched_il": 0
+    },
+    "Abelin__HLA_DR_PBMC_HDSC": {
+      "unique": 345,
+      "unmatched_il": 0
+    },
+    "Abelin__HLA_DR_PBMC_RG1095": {
+      "unique": 282,
+      "unmatched_il": 0
+    },
+    "Abelin__HLA_DR_PBMC_RG1104": {
+      "unique": 478,
+      "unmatched_il": 0
+    },
+    "Abelin__HLA_DR_PBMC_RG1248": {
+      "unique": 422,
+      "unmatched_il": 0
+    },
+    "Abelin__HLA_DR_SILAC_Donor1_10minLysate": {
+      "unique": 563,
+      "unmatched_il": 49
+    },
+    "Abelin__HLA_DR_SILAC_Donor1_5hrLysate": {
+      "unique": 681,
+      "unmatched_il": 45
+    },
+    "Abelin__HLA_DR_SILAC_Donor1_DConly": {
+      "unique": 1269,
+      "unmatched_il": 150
+    },
+    "Abelin__HLA_DR_SILAC_Donor1_UVovernight": {
+      "unique": 580,
+      "unmatched_il": 32
+    },
+    "Abelin__HLA_DR_SILAC_Donor2_DC_UV_16hr": {
+      "unique": 1884,
+      "unmatched_il": 257
+    },
+    "Abelin__HLA_DR_SILAC_Donor2_DC_UV_24hr": {
+      "unique": 1600,
+      "unmatched_il": 201
+    },
+    "Abelin__HLA_DR_Spleen": {
+      "unique": 2431,
+      "unmatched_il": 0
+    },
+    "Abelin__MAPTAC_DPB1_0601_DPA1_0103_dmPos": {
+      "unique": 1797,
+      "unmatched_il": 0
+    },
+    "Abelin__MAPTAC_DQB1_0604_DQA1_0102_dmPos": {
+      "unique": 1020,
+      "unmatched_il": 0
+    },
+    "Abelin__MAPTAC_DRB1_0101": {
+      "unique": 7148,
+      "unmatched_il": 245
+    },
+    "Abelin__MAPTAC_DRB1_0102": {
+      "unique": 2221,
+      "unmatched_il": 438
+    },
+    "Abelin__MAPTAC_DRB1_0301": {
+      "unique": 2386,
+      "unmatched_il": 83
+    },
+    "Abelin__MAPTAC_DRB1_0302": {
+      "unique": 844,
+      "unmatched_il": 199
+    },
+    "Abelin__MAPTAC_DRB1_0401": {
+      "unique": 2268,
+      "unmatched_il": 71
+    },
+    "Abelin__MAPTAC_DRB1_0402": {
+      "unique": 2098,
+      "unmatched_il": 746
+    },
+    "Abelin__MAPTAC_DRB1_0403": {
+      "unique": 2443,
+      "unmatched_il": 703
+    },
+    "Abelin__MAPTAC_DRB1_0404": {
+      "unique": 2108,
+      "unmatched_il": 480
+    },
+    "Abelin__MAPTAC_DRB1_0405": {
+      "unique": 1839,
+      "unmatched_il": 341
+    },
+    "Abelin__MAPTAC_DRB1_0407": {
+      "unique": 1762,
+      "unmatched_il": 305
+    },
+    "Abelin__MAPTAC_DRB1_0701": {
+      "unique": 5039,
+      "unmatched_il": 218
+    },
+    "Abelin__MAPTAC_DRB1_0801": {
+      "unique": 1341,
+      "unmatched_il": 324
+    },
+    "Abelin__MAPTAC_DRB1_0802": {
+      "unique": 2128,
+      "unmatched_il": 447
+    },
+    "Abelin__MAPTAC_DRB1_0803": {
+      "unique": 1220,
+      "unmatched_il": 286
+    },
+    "Abelin__MAPTAC_DRB1_0804": {
+      "unique": 2581,
+      "unmatched_il": 838
+    },
+    "Abelin__MAPTAC_DRB1_0901": {
+      "unique": 3858,
+      "unmatched_il": 1360
+    },
+    "Abelin__MAPTAC_DRB1_1001": {
+      "unique": 1895,
+      "unmatched_il": 445
+    },
+    "Abelin__MAPTAC_DRB1_1101": {
+      "unique": 8721,
+      "unmatched_il": 358
+    },
+    "Abelin__MAPTAC_DRB1_1102": {
+      "unique": 1769,
+      "unmatched_il": 477
+    },
+    "Abelin__MAPTAC_DRB1_1104": {
+      "unique": 1625,
+      "unmatched_il": 217
+    },
+    "Abelin__MAPTAC_DRB1_1201": {
+      "unique": 880,
+      "unmatched_il": 0
+    },
+    "Abelin__MAPTAC_DRB1_1202": {
+      "unique": 1279,
+      "unmatched_il": 203
+    },
+    "Abelin__MAPTAC_DRB1_1301": {
+      "unique": 1868,
+      "unmatched_il": 570
+    },
+    "Abelin__MAPTAC_DRB1_1302": {
+      "unique": 745,
+      "unmatched_il": 190
+    },
+    "Abelin__MAPTAC_DRB1_1303": {
+      "unique": 3031,
+      "unmatched_il": 812
+    },
+    "Abelin__MAPTAC_DRB1_1401": {
+      "unique": 4274,
+      "unmatched_il": 1059
+    },
+    "Abelin__MAPTAC_DRB1_1501": {
+      "unique": 3057,
+      "unmatched_il": 128
+    },
+    "Abelin__MAPTAC_DRB1_1502": {
+      "unique": 1602,
+      "unmatched_il": 365
+    },
+    "Abelin__MAPTAC_DRB1_1503": {
+      "unique": 2059,
+      "unmatched_il": 663
+    },
+    "Abelin__MAPTAC_DRB1_1601": {
+      "unique": 1072,
+      "unmatched_il": 110
+    },
+    "Abelin__MAPTAC_DRB3_0101": {
+      "unique": 606,
+      "unmatched_il": 0
+    },
+    "Abelin__MAPTAC_DRB3_0202": {
+      "unique": 1662,
+      "unmatched_il": 404
+    },
+    "Abelin__MAPTAC_DRB3_0301": {
+      "unique": 2747,
+      "unmatched_il": 1112
+    },
+    "Abelin__MAPTAC_DRB4_0103": {
+      "unique": 2190,
+      "unmatched_il": 1121
+    },
+    "Abelin__MAPTAC_DRB5_0101": {
+      "unique": 2071,
+      "unmatched_il": 688
+    },
+    "Abelin__MAPTAC_HLA_DPB10201_DPA10103": {
+      "unique": 2159,
+      "unmatched_il": 916
+    },
+    "Abelin__MAPTAC_HLA_DQB10602_DQA10102": {
+      "unique": 2903,
+      "unmatched_il": 1427
+    },
+    "Benito__T2_DR3": {
+      "unique": 1295,
+      "unmatched_il": 160
+    },
+    "Bergseng__9037_SWEIG": {
+      "unique": 3987,
+      "unmatched_il": 0
+    },
+    "Bergseng__9047_PLH": {
+      "unique": 3599,
+      "unmatched_il": 0
+    },
+    "Bergseng__9050_MOU": {
+      "unique": 4359,
+      "unmatched_il": 0
+    },
+    "Bergseng__9051_PITOUT": {
+      "unique": 4986,
+      "unmatched_il": 0
+    },
+    "Bergseng__9064_AMALA": {
+      "unique": 5013,
+      "unmatched_il": 0
+    },
+    "Bergseng__9087_STEINLIN": {
+      "unique": 2525,
+      "unmatched_il": 0
+    },
+    "Bergseng__9088_PF04015": {
+      "unique": 2763,
+      "unmatched_il": 0
+    },
+    "Bergseng__9089_BOB": {
+      "unique": 5140,
+      "unmatched_il": 0
+    },
+    "Clement__DRB1_0101": {
+      "unique": 3012,
+      "unmatched_il": 12
+    },
+    "Fisch__2123": {
+      "unique": 5457,
+      "unmatched_il": 0
+    },
+    "Fisch__2229_n1": {
+      "unique": 734,
+      "unmatched_il": 0
+    },
+    "Fisch__2229_n2": {
+      "unique": 676,
+      "unmatched_il": 0
+    },
+    "Fisch__2824": {
+      "unique": 3839,
+      "unmatched_il": 0
+    },
+    "Fisch__495": {
+      "unique": 4853,
+      "unmatched_il": 0
+    },
+    "Fisch__5072": {
+      "unique": 5203,
+      "unmatched_il": 0
+    },
+    "Fisch__5350": {
+      "unique": 4621,
+      "unmatched_il": 0
+    },
+    "Fisch__641": {
+      "unique": 7222,
+      "unmatched_il": 0
+    },
+    "Fisch__O11": {
+      "unique": 1609,
+      "unmatched_il": 0
+    },
+    "Fisch__O11_OVA": {
+      "unique": 1539,
+      "unmatched_il": 0
+    },
+    "Fisch__PBMC_OVA": {
+      "unique": 2674,
+      "unmatched_il": 0
+    },
+    "HFX231_IPP_RP_BBOVIS": {
+      "unique": 3494,
+      "unmatched_il": 67
+    },
+    "Heyder__Bcell": {
+      "unique": 377,
+      "unmatched_il": 0
+    },
+    "Heyder__PAT1": {
+      "unique": 677,
+      "unmatched_il": 0
+    },
+    "Heyder__PAT7": {
+      "unique": 299,
+      "unmatched_il": 0
+    },
+    "Karuna__H_2_IAb": {
+      "unique": 1515,
+      "unmatched_il": 0
+    },
+    "Khoda__Jeko": {
+      "unique": 4539,
+      "unmatched_il": 768
+    },
+    "Khoda__L128": {
+      "unique": 4722,
+      "unmatched_il": 629
+    },
+    "Khoda__MCL001": {
+      "unique": 1930,
+      "unmatched_il": 263
+    },
+    "Khoda__MCL005": {
+      "unique": 387,
+      "unmatched_il": 24
+    },
+    "Khoda__MCL008": {
+      "unique": 617,
+      "unmatched_il": 6
+    },
+    "Khoda__MCL022": {
+      "unique": 891,
+      "unmatched_il": 56
+    },
+    "Khoda__MCL030": {
+      "unique": 1142,
+      "unmatched_il": 45
+    },
+    "Khoda__MCL034": {
+      "unique": 663,
+      "unmatched_il": 26
+    },
+    "Khoda__MCL037": {
+      "unique": 1277,
+      "unmatched_il": 64
+    },
+    "Khoda__MCL041": {
+      "unique": 710,
+      "unmatched_il": 26
+    },
+    "Khoda__MCL043": {
+      "unique": 1154,
+      "unmatched_il": 84
+    },
+    "Khoda__MCL049": {
+      "unique": 466,
+      "unmatched_il": 4
+    },
+    "Khoda__MCL052": {
+      "unique": 915,
+      "unmatched_il": 24
+    },
+    "Khoda__MCLX001": {
+      "unique": 790,
+      "unmatched_il": 28
+    },
+    "Khoda__MCLX002": {
+      "unique": 369,
+      "unmatched_il": 14
+    },
+    "Nanaware__WT_1": {
+      "unique": 4309,
+      "unmatched_il": 0
+    },
+    "Nanaware__WT_2": {
+      "unique": 3052,
+      "unmatched_il": 0
+    },
+    "Nanaware__WT_H2": {
+      "unique": 518,
+      "unmatched_il": 0
+    },
+    "Nelde__UPN1": {
+      "unique": 3151,
+      "unmatched_il": 0
+    },
+    "Nelde__UPN2": {
+      "unique": 383,
+      "unmatched_il": 0
+    },
+    "Nelde__UPN3": {
+      "unique": 3354,
+      "unmatched_il": 0
+    },
+    "Ooi__DR15_human": {
+      "unique": 2535,
+      "unmatched_il": 0
+    },
+    "Ooi__DR15_mouse": {
+      "unique": 3580,
+      "unmatched_il": 2543
+    },
+    "Ooi__DR1_human": {
+      "unique": 4272,
+      "unmatched_il": 0
+    },
+    "Ooi__DR1_mouse": {
+      "unique": 4237,
+      "unmatched_il": 2155
+    },
+    "PvanBalen_DP_AST_5085": {
+      "unique": 3012,
+      "unmatched_il": 14
+    },
+    "PvanBalen_DP_ASY_3436": {
+      "unique": 2253,
+      "unmatched_il": 8
+    },
+    "PvanBalen_DP_AZP_2877": {
+      "unique": 4281,
+      "unmatched_il": 18
+    },
+    "PvanBalen_DP_BZQ_12290": {
+      "unique": 3726,
+      "unmatched_il": 34
+    },
+    "PvanBalen_DP_CCC_12493": {
+      "unique": 4160,
+      "unmatched_il": 23
+    },
+    "PvanBalen_DP_CLK_3987": {
+      "unique": 3952,
+      "unmatched_il": 31
+    },
+    "PvanBalen_DP_ETV_11197": {
+      "unique": 5551,
+      "unmatched_il": 71
+    },
+    "PvanBalen_DP_FAQ_3528": {
+      "unique": 5166,
+      "unmatched_il": 71
+    },
+    "PvanBalen_DP_HHC_5852": {
+      "unique": 6428,
+      "unmatched_il": 39
+    },
+    "PvanBalen_DP_JTD_5000": {
+      "unique": 1744,
+      "unmatched_il": 9
+    },
+    "PvanBalen_DP_K562-DPB1_01:01": {
+      "unique": 3694,
+      "unmatched_il": 0
+    },
+    "PvanBalen_DP_K562-DPB1_02:01": {
+      "unique": 3193,
+      "unmatched_il": 175
+    },
+    "PvanBalen_DP_K562-DPB1_03:01": {
+      "unique": 2779,
+      "unmatched_il": 0
+    },
+    "PvanBalen_DP_K562-DPB1_04:01": {
+      "unique": 2919,
+      "unmatched_il": 0
+    },
+    "PvanBalen_DP_K562-DPB1_04:02": {
+      "unique": 3766,
+      "unmatched_il": 0
+    },
+    "PvanBalen_DP_K562-DPB1_05:01": {
+      "unique": 4177,
+      "unmatched_il": 0
+    },
+    "PvanBalen_DP_K562-DPB1_06:01": {
+      "unique": 2069,
+      "unmatched_il": 2
+    },
+    "PvanBalen_DP_K562-DPB1_09:01": {
+      "unique": 2677,
+      "unmatched_il": 2
+    },
+    "PvanBalen_DP_K562-DPB1_10:01": {
+      "unique": 2950,
+      "unmatched_il": 3
+    },
+    "PvanBalen_DP_K562-DPB1_11:01": {
+      "unique": 2689,
+      "unmatched_il": 0
+    },
+    "PvanBalen_DP_K562-DPB1_13:01": {
+      "unique": 4228,
+      "unmatched_il": 4
+    },
+    "PvanBalen_DP_K562-DPB1_14:01": {
+      "unique": 3986,
+      "unmatched_il": 0
+    },
+    "PvanBalen_DP_K562-DPB1_15:01": {
+      "unique": 3129,
+      "unmatched_il": 2008
+    },
+    "PvanBalen_DP_K562-DPB1_17:01": {
+      "unique": 3437,
+      "unmatched_il": 4
+    },
+    "PvanBalen_DP_K562-DPB1_19:01": {
+      "unique": 1273,
+      "unmatched_il": 2
+    },
+    "PvanBalen_DP_MHX_1699": {
+      "unique": 3818,
+      "unmatched_il": 25
+    },
+    "PvanBalen_DP_MPF_174": {
+      "unique": 3456,
+      "unmatched_il": 30
+    },
+    "PvanBalen_DP_NAG_12292": {
+      "unique": 2580,
+      "unmatched_il": 26
+    },
+    "PvanBalen_DP_REE_7929": {
+      "unique": 3269,
+      "unmatched_il": 37
+    },
+    "PvanBalen_DP_TQP_8275": {
+      "unique": 3934,
+      "unmatched_il": 9
+    },
+    "PvanBalen_DP_UKM_7264": {
+      "unique": 4724,
+      "unmatched_il": 13
+    },
+    "PvanBalen_DP_VNG_12286": {
+      "unique": 4719,
+      "unmatched_il": 47
+    },
+    "PvanBalen_DP_WEW_12494": {
+      "unique": 3792,
+      "unmatched_il": 9
+    },
+    "PvanBalen_DP_WKD_3639": {
+      "unique": 5836,
+      "unmatched_il": 19
+    },
+    "Racle__3808_HMC": {
+      "unique": 5394,
+      "unmatched_il": 739
+    },
+    "Racle__3808_HMC_DQP": {
+      "unique": 1038,
+      "unmatched_il": 168
+    },
+    "Racle__3808_HMC_DR": {
+      "unique": 4272,
+      "unmatched_il": 619
+    },
+    "Racle__3830NJF": {
+      "unique": 8240,
+      "unmatched_il": 127
+    },
+    "Racle__3830_NJF_DQP": {
+      "unique": 3597,
+      "unmatched_il": 538
+    },
+    "Racle__3830_NJF_DR": {
+      "unique": 2855,
+      "unmatched_il": 269
+    },
+    "Racle__3849BR": {
+      "unique": 7438,
+      "unmatched_il": 442
+    },
+    "Racle__3865DM": {
+      "unique": 4528,
+      "unmatched_il": 48
+    },
+    "Racle__3869_GA": {
+      "unique": 5458,
+      "unmatched_il": 1072
+    },
+    "Racle__3869_GA_DQP": {
+      "unique": 2267,
+      "unmatched_il": 313
+    },
+    "Racle__3869_GA_DR": {
+      "unique": 3271,
+      "unmatched_il": 564
+    },
+    "Racle__3911_ME": {
+      "unique": 2191,
+      "unmatched_il": 245
+    },
+    "Racle__3912BAM": {
+      "unique": 4705,
+      "unmatched_il": 23
+    },
+    "Racle__3912_BAM_DQP": {
+      "unique": 577,
+      "unmatched_il": 19
+    },
+    "Racle__3912_BAM_DR": {
+      "unique": 5941,
+      "unmatched_il": 711
+    },
+    "Racle__3947_GA": {
+      "unique": 4636,
+      "unmatched_il": 796
+    },
+    "Racle__3947_GA_DQP": {
+      "unique": 818,
+      "unmatched_il": 52
+    },
+    "Racle__3947_GA_DR": {
+      "unique": 3295,
+      "unmatched_il": 474
+    },
+    "Racle__3971_ORA": {
+      "unique": 383,
+      "unmatched_il": 17
+    },
+    "Racle__3971_ORA_DR": {
+      "unique": 1481,
+      "unmatched_il": 78
+    },
+    "Racle__3993": {
+      "unique": 1680,
+      "unmatched_il": 184
+    },
+    "Racle__4001": {
+      "unique": 337,
+      "unmatched_il": 11
+    },
+    "Racle__4001_DR": {
+      "unique": 1397,
+      "unmatched_il": 162
+    },
+    "Racle__4021": {
+      "unique": 6007,
+      "unmatched_il": 931
+    },
+    "Racle__4021_DQP": {
+      "unique": 3938,
+      "unmatched_il": 849
+    },
+    "Racle__4021_DR": {
+      "unique": 4754,
+      "unmatched_il": 596
+    },
+    "Racle__4037_DC": {
+      "unique": 2742,
+      "unmatched_il": 195
+    },
+    "Racle__4052_BA": {
+      "unique": 3969,
+      "unmatched_il": 355
+    },
+    "Racle__4052_BA_DQP": {
+      "unique": 749,
+      "unmatched_il": 31
+    },
+    "Racle__4052_BA_DR": {
+      "unique": 5536,
+      "unmatched_il": 781
+    },
+    "Racle__BP455": {
+      "unique": 5122,
+      "unmatched_il": 510
+    },
+    "Racle__CD165": {
+      "unique": 8235,
+      "unmatched_il": 647
+    },
+    "Racle__CD165_DQP": {
+      "unique": 6350,
+      "unmatched_il": 472
+    },
+    "Racle__CD165_DR": {
+      "unique": 7895,
+      "unmatched_il": 1022
+    },
+    "Racle__CM647": {
+      "unique": 8148,
+      "unmatched_il": 95
+    },
+    "Racle__CM647_DQP": {
+      "unique": 4409,
+      "unmatched_il": 208
+    },
+    "Racle__CM647_DR": {
+      "unique": 6276,
+      "unmatched_il": 587
+    },
+    "Racle__GD149": {
+      "unique": 6055,
+      "unmatched_il": 800
+    },
+    "Racle__JY": {
+      "unique": 4889,
+      "unmatched_il": 339
+    },
+    "Racle__JY_DR": {
+      "unique": 4348,
+      "unmatched_il": 419
+    },
+    "Racle__PD42": {
+      "unique": 8965,
+      "unmatched_il": 349
+    },
+    "Racle__RA957": {
+      "unique": 10302,
+      "unmatched_il": 548
+    },
+    "Racle__RA957_DQP": {
+      "unique": 4851,
+      "unmatched_il": 452
+    },
+    "Racle__RA957_DR": {
+      "unique": 4786,
+      "unmatched_il": 230
+    },
+    "Racle__TIL1": {
+      "unique": 6690,
+      "unmatched_il": 300
+    },
+    "Racle__TIL3": {
+      "unique": 8672,
+      "unmatched_il": 584
+    },
+    "Ritz__DOHH2_DQ": {
+      "unique": 381,
+      "unmatched_il": 0
+    },
+    "Ritz__DOHH2_DR": {
+      "unique": 2438,
+      "unmatched_il": 0
+    },
+    "Ritz__Maver_1_DQ": {
+      "unique": 1654,
+      "unmatched_il": 0
+    },
+    "Ritz__Maver_1_DR": {
+      "unique": 4630,
+      "unmatched_il": 0
+    },
+    "Saghar_721_DQ": {
+      "unique": 1157,
+      "unmatched_il": 376
+    },
+    "Saghar_9004_DQ": {
+      "unique": 2386,
+      "unmatched_il": 940
+    },
+    "Saghar_9013_DQ": {
+      "unique": 2046,
+      "unmatched_il": 298
+    },
+    "Saghar_9013_DR": {
+      "unique": 3223,
+      "unmatched_il": 0
+    },
+    "Saghar_9023_DQ": {
+      "unique": 1788,
+      "unmatched_il": 211
+    },
+    "Saghar_9023_DR": {
+      "unique": 2720,
+      "unmatched_il": 0
+    },
+    "Saghar_9031_DQ": {
+      "unique": 2410,
+      "unmatched_il": 402
+    },
+    "Saghar_9043_DQ": {
+      "unique": 2268,
+      "unmatched_il": 241
+    },
+    "Saghar_9043_DR": {
+      "unique": 1542,
+      "unmatched_il": 0
+    },
+    "Saghar_9052_DQ": {
+      "unique": 2331,
+      "unmatched_il": 589
+    },
+    "Saghar_9052_DR": {
+      "unique": 2798,
+      "unmatched_il": 0
+    },
+    "Saghar_9060_DQ": {
+      "unique": 2530,
+      "unmatched_il": 692
+    },
+    "Saghar_9060_DR": {
+      "unique": 2448,
+      "unmatched_il": 0
+    },
+    "Saghar_9061_DQ": {
+      "unique": 2275,
+      "unmatched_il": 893
+    },
+    "Saghar_9061_DR": {
+      "unique": 2428,
+      "unmatched_il": 0
+    },
+    "Saghar_9063_DP": {
+      "unique": 1550,
+      "unmatched_il": 449
+    },
+    "Saghar_9063_DQ": {
+      "unique": 3884,
+      "unmatched_il": 1636
+    },
+    "Saghar_9063_DR": {
+      "unique": 3399,
+      "unmatched_il": 474
+    },
+    "Saghar_9066_DP": {
+      "unique": 1502,
+      "unmatched_il": 501
+    },
+    "Saghar_9072_DQ": {
+      "unique": 2747,
+      "unmatched_il": 781
+    },
+    "Saghar_9075_DQ": {
+      "unique": 2285,
+      "unmatched_il": 522
+    },
+    "Saghar_9075_DR": {
+      "unique": 2026,
+      "unmatched_il": 0
+    },
+    "Saghar_9084_DQ": {
+      "unique": 2474,
+      "unmatched_il": 964
+    },
+    "Saghar_9084_DR": {
+      "unique": 1701,
+      "unmatched_il": 0
+    },
+    "Saghar_9090_DQ": {
+      "unique": 4672,
+      "unmatched_il": 1945
+    },
+    "Saghar_9090_DR": {
+      "unique": 3034,
+      "unmatched_il": 0
+    },
+    "Saghar_9093_DQ": {
+      "unique": 1919,
+      "unmatched_il": 192
+    },
+    "Saghar_9093_DR": {
+      "unique": 2133,
+      "unmatched_il": 0
+    },
+    "Saghar_9100_DQ": {
+      "unique": 3111,
+      "unmatched_il": 947
+    },
+    "Saghar_9208_DP": {
+      "unique": 1259,
+      "unmatched_il": 101
+    },
+    "Saghar__peptide_0901": {
+      "unique": 1124,
+      "unmatched_il": 32
+    },
+    "Saghar__peptide_1401": {
+      "unique": 2428,
+      "unmatched_il": 0
+    },
+    "Saghar__peptide_1601": {
+      "unique": 1496,
+      "unmatched_il": 38
+    },
+    "Saghar__peptide_HeLa": {
+      "unique": 588,
+      "unmatched_il": 16
+    },
+    "Scally__DRB1_0401": {
+      "unique": 751,
+      "unmatched_il": 66
+    },
+    "Scally__DRB1_0402": {
+      "unique": 1048,
+      "unmatched_il": 439
+    },
+    "Scally__DRB1_0404": {
+      "unique": 1835,
+      "unmatched_il": 377
+    },
+    "Sofron__A20": {
+      "unique": 986,
+      "unmatched_il": 0
+    },
+    "Sofron__Balb_c_1": {
+      "unique": 912,
+      "unmatched_il": 0
+    },
+    "Sofron__Balb_c_2": {
+      "unique": 2770,
+      "unmatched_il": 0
+    },
+    "Sofron__C57BL_6_1": {
+      "unique": 754,
+      "unmatched_il": 0
+    },
+    "Sofron__C57BL_6_2": {
+      "unique": 2513,
+      "unmatched_il": 0
+    },
+    "Ting__T2_DRB1_0405": {
+      "unique": 1766,
+      "unmatched_il": 0
+    },
+    "Wang__LA3": {
+      "unique": 407,
+      "unmatched_il": 3
+    },
+    "Wang__LA4": {
+      "unique": 270,
+      "unmatched_il": 2
+    },
+    "Wang__LA5": {
+      "unique": 349,
+      "unmatched_il": 9
+    },
+    "Wang__LA7": {
+      "unique": 692,
+      "unmatched_il": 41
+    },
+    "Wang__LA8": {
+      "unique": 1808,
+      "unmatched_il": 69
+    },
+    "Wang__RA2": {
+      "unique": 307,
+      "unmatched_il": 1
+    },
+    "Wang__RA3": {
+      "unique": 348,
+      "unmatched_il": 1
+    }
+  }
+}

@@ -1,0 +1,98 @@
+{
+  "test_accessed": false,
+  "pins": {
+    "8": "b26248bc6db889bd5838160f109083b7fe5eeb89b689ce06423a936ee63414ca",
+    "9": "89553a1bc703cc1cf9516cddbfa73c3d838a063c4064f2fbbca50346e0e7d263"
+  },
+  "archive_sha256": "876062f827777b8a4f12d16bd8ec3e3089e4c4672eb09a41c5010a015931f94f",
+  "archive": {
+    "rows": 129110,
+    "pairs": 128333,
+    "peptides": 16315,
+    "restrictions": 80
+  },
+  "raw_train": {
+    "rows": 160395,
+    "pairs": 138837,
+    "supplement": {
+      "kd_ic50 =": 64756,
+      "kd_ic50 >=": 5827,
+      "kd_ic50 <=": 581
+    }
+  },
+  "raw_validation": {
+    "rows": 2812,
+    "pairs": 2537,
+    "supplement": {}
+  },
+  "public_pairs": {
+    "in_raw_train": 126863,
+    "validation_only": 1193,
+    "unresolved": 277,
+    "pool": 91135,
+    "covered_archive_rows": 91856,
+    "blocked": 35728,
+    "also_validation": 35,
+    "also_canonical": 1148
+  },
+  "blocked": {
+    "first": {
+      "shared8mer": 24759,
+      "exact": 10934,
+      "hamming1": 35
+    },
+    "exclusive": {
+      "only8": 4460,
+      "shared9plus": 20144,
+      "exact": 10934,
+      "shared8_and_distance1": 155,
+      "hamming1": 35
+    }
+  },
+  "pool": {
+    "n": 107108,
+    "sources": {
+      "iedb": 59070,
+      "netmhciipan43_ba": 47936,
+      "kim2014": 7,
+      "rappazzo_2020_scmhc2_yeast": 95
+    },
+    "chains": {
+      "non_human": 3028,
+      "matched_both": 103754,
+      "mutant": 323,
+      "multiple": 3
+    },
+    "unique_single_pairs": 99566
+  },
+  "canonical": {
+    "n": 1170,
+    "seen_pair": 0,
+    "seen_peptide": 0,
+    "pairs": 1158,
+    "distinct_peptides": 159,
+    "chains": {
+      "matched_both": 1170
+    },
+    "public_pairs": 1148,
+    "public_rows": 1160,
+    "public_value_within_0_01pct": 1100
+  },
+  "schema9": {
+    "all": {
+      "n": 1219,
+      "seen_pair": 61,
+      "seen_peptide": 98
+    },
+    "exact": {
+      "n": 993,
+      "seen_pair": 43,
+      "seen_peptide": 68
+    }
+  },
+  "iedb": {
+    "train": 59070,
+    "train_modified": 910,
+    "validation": 1170
+  }
+}

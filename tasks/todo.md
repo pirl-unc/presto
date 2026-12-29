@@ -13203,3 +13203,14 @@ The initial serial test run during the concurrent Wave J edits had 1,279 passes 
 - Attempt five passed its byte-for-byte preflight and BF16 numerical checks. Mean trainer time improved by a factor of 6.27 over the same updates 2–24. This supports keeping the corrected worker within the one-GPU ceiling. The original one-hour performance goal is still out of reach at the measured throughput.
 - [ ] Publish the GCP learning curves and endpoint comparison separately from the frozen Modal comparison. Verify cleanup and preserve the private checkpoints.
 - [x] Stage the missing C++ compiler offline and validate CPU code generation. Recover the verified post-validation step-500 snapshot within the original budget.
+
+### Dec 29 · MHC-II data and register forensics
+
+- [x] Quantify the reference archive and measure actual overlap with the frozen training pool and canonical validation rows.
+- [x] Check unit and qualifier transformations, endpoint selection and alpha/beta identity end to end.
+- [x] Compare register behavior and IC50 across checkpoints and interpret the matched Wave K metrics.
+- [x] Reconcile raw and protected train splits, verify Hitlist issues [1814](https://github.com/pirl-unc/hitlist/issues/1814) through [1817](https://github.com/pirl-unc/hitlist/issues/1817).
+- [x] Measure internal overlap after current external filtering and replay the mutually disjoint panel on CPU.
+- [x] Score identical eligible validation inputs locally with NetMHCIIpan 4.3 and compare paired rank uncertainty.
+
+**Review, steps 500–1,000.** [Audit](../experiments/2026-12-28_2035_codex_gcp-g1-ligand-epoch/class2.md) and [PDF](../output/pdf/presto-gcp-g1.pdf). The 35,728 blocked public pairs remain excluded. The original external benchmark heavily overlaps the comparator's training archive. On the 676 supported IC50 observations with no shared nine-residue substring in either BA set, the step-1,000 within-allele correlations are 0.335 (G1) and 0.333 (4.3e). Compare the separate panels at subsequent evaluations. Do not infer unseen-peptide performance from the canonical gap.

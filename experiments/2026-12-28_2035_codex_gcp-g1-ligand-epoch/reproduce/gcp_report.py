@@ -312,7 +312,7 @@ class GCP(layout.Report):
             X,
             571,
             "Intervals use 4,000 paired resamples of peptide clusters that merge I/L equivalents. "
-            "External training overlap is unknown. Both batch size and sampling changed from "
+            "The public Class II archive includes most pairs. Sampling changed from "
             "the earlier G1 run.",
             size=10.3,
             lead=14,
@@ -346,6 +346,123 @@ class GCP(layout.Report):
             size=10.2,
             lead=13,
             stop=801,
+        )
+
+    def exposure(self):
+        self.page(
+            'Class II',
+            'How much does the benchmark matter?',
+            'The public NetMHCIIpan 4.3 training archive contains 1,160 of the 1,170 '
+            'canonical IC50 measurements by peptide and allele. None of those 1,170 peptides '
+            'occur in the G1 quantitative Class II training pool.',
+        )
+        rows = []
+        for v in self.rows:
+            n = v['step']
+            new = json.loads((RESULTS / f'novel-{n:05d}.json').read_text())
+            reg = json.loads((RESULTS / f'placement-{n:05d}.json').read_text())
+            s = new['symmetric_ic50']
+            rows.append(
+                dict(
+                    step=n,
+                    clean=s['assay']['spearman'],
+                    ref=s['reference']['spearman'],
+                    within=s['assay']['within_allele'],
+                    ref_within=s['reference']['within_allele'],
+                    start=reg['median_start_mass'],
+                    new=new,
+                    reg=reg,
+                )
+            )
+        last = rows[-1]
+        cur = last['new']
+        self.legend(169, [('G1 assay readout', SEA), ('NetMHCIIpan 4.3 BA', CLAY)])
+        for x, title, k1, k2 in [
+            (X, 'Pooled IC50 rank', 'clean', 'ref'),
+            (332, 'Rank within alleles', 'within', 'ref_within'),
+        ]:
+            self.chart(
+                x,
+                184,
+                262,
+                150,
+                title,
+                [(SEA, self.curve(rows, k1)), (CLAY, self.curve(rows, k2))],
+                (0.1, 0.7),
+                xticks=self.ticks,
+            )
+        self.para(
+            X,
+            345,
+            'Both charts use 676 exact IC50 rows from 12 studies. No nine-residue substring occurs '
+            'in either quantitative affinity pool. Other assay families can still share peptides. '
+            'Within-allele values pool centered fractional ranks for groups of three or more.',
+            size=10.1,
+            lead=13,
+            stop=391,
+        )
+        self.section(414, 'Latest rank correlations on the same rows')
+        lines = []
+        for name, tag in [
+            ('All supported affinities', 'supported'),
+            ('Exclude G1 training peptides', 'novel_peptide'),
+            ('Exclude G1 nine-residue matches', 'novel_ninemer'),
+            ('Same filter, IC50 only', 'novel_ninemer_ic50'),
+            ('Both training sets, IC50 only', 'symmetric_ic50'),
+        ]:
+            d = cur[tag]
+            gap = d['paired']['comparisons']['reference']
+            lo, hi = gap['ci95']
+            lines.append(
+                [
+                    name,
+                    str(d['assay']['n']),
+                    fmt(d['assay']['spearman']),
+                    fmt(d['reference']['spearman']),
+                    f'{gap["delta"]:+.3f}',
+                    f'[{lo:+.3f}, {hi:+.3f}]',
+                ]
+            )
+        self.table(
+            430,
+            ['Validation filter', 'Rows', 'G1', 'DTU', 'Gap', '95% interval'],
+            [190, 50, 57, 56, 63, 132],
+            lines,
+            h=22,
+            marks=(4,),
+        )
+        self.para(
+            X,
+            585,
+            'Hitlist excluded known external overlap. Of 993 exact measurements, 48 restrictions, '
+            'four modified rows and three lengths fell outside the comparison. Intervals use 4,000 '
+            'paired peptide-cluster draws. They omit study and training-seed variation.',
+            size=10.1,
+            lead=13,
+            stop=629,
+        )
+        self.section(654, 'Binding placement on the canonical affinity panel')
+        start = last['reg']['vs_previous']['500']['start_agreement']
+        self.para(
+            X,
+            679,
+            f'At step {self.step:,}, the top start matched step 500 on {start:.1%} of rows. '
+            f'The median probability at that start was {last["start"]:.1%}. '
+            'We summed probabilities for spans with the same start. These rows have no measured '
+            'register, so agreement measures stability across training.',
+            size=10.3,
+            lead=14,
+            stop=741,
+        )
+        self.para(
+            X,
+            755,
+            'The archive has 128,333 distinct affinity pairs. Hitlist training contains 126,863. '
+            'The protection rules remove 35,728 from that set, leaving 91,135 eligible pairs. '
+            'Removing a training pair does not assign it to validation.',
+            size=10.1,
+            lead=13,
+            stop=797,
         )
 
     def outputs(self):
@@ -439,6 +556,7 @@ if __name__ == "__main__":
     report = GCP()
     report.speed()
     report.binding()
+    report.exposure()
     report.outputs()
     report.c.save()
     print(DEST)
