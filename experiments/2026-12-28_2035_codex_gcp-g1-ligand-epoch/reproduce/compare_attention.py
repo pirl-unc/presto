@@ -107,7 +107,7 @@ def compare(cache):
     if len(journals["r5"]) >= 50:
         metrics["r5_since_step_26"] = describe(journals["r5"][25:])
     with (RESULTS / "attention.csv").open("w", newline="") as f:
-        out = csv.writer(f)
+        out = csv.writer(f, lineterminator="\n")
         out.writerow(["step", "class_i", "class_ii", "r4_s", "r5_s"])
         for a, b in zip(journals["r4"], journals["r5"]):
             out.writerow([a["step"], *a["unique"], a["seconds"], b["seconds"]])

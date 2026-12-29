@@ -59,3 +59,7 @@ Expose the preflighted backend adjustment as an opt-in --disable-cudnn-sdpa on b
 ## Checkpoint readout
 
 Use the archived validation-only IC50 records and the pinned reference predictions from the matched G1/G3 campaign. Verify the panel digest, row order, class, detector, target and external Spearman values before accepting any comparison. At each available post-eval snapshot, confirm EMA predictions reproduce the trainer to within 0.002 Spearman and save aligned raw predictions, absolute metrics, detector and allele strata and paired I/L-cluster bootstrap intervals (4,000 draws). Check raw context and detector parameter movement across checkpoints. Distinguish nonzero weights from improvement in held-out predictions. Preserve TEST and UNC NUT embargo.
+
+## 22:11 EST · Memory pressure handling
+
+Attempts four and five reported identical behavior at step 6. At 73.6 of 79.2 GiB, the controller lowered the shared-bank checkpoint bypass allowance from 65,536 to 49,152. This workload has no shared-bank backward pass. The subsequent main batch exhausted memory. Give workloads without that pass a zero initial checkpoint bypass allowance. Keep explicit bank mode at the same tuned values. Reproduce the 14,848-row ceiling and measured pressure with a synthetic H100 hardware profile, and verify that the next update lowers the active row ceiling only for the non-bank workload. Do not restart or modify the live job.

@@ -97,7 +97,7 @@ def final():
     if hist[-1]["step"] != ARGS["steps"] or not all(row["eval_ema"] for row in hist):
         raise ValueError("Final EMA validation missing")
     with (RESULTS / "trajectory.csv").open("w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
+        writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore", lineterminator="\n")
         writer.writeheader()
         writer.writerows(hist)
     summary = {

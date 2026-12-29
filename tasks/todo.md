@@ -13195,3 +13195,9 @@ The initial serial test run during the concurrent Wave J edits had 1,279 passes 
 - [ ] Measure warm throughput and coverage against the remaining budget. Reconcile costs and artifacts.
 - [x] Provide the same backend choice on future launches, with a cleanup regression test and default-off compatibility.
 - [ ] Validate available EMA snapshots on the same external-reference rows and report actual movement separately from coverage.
+- [x] Prevent the memory controller from reacting to high VRAM by adjusting a dormant shared-bank budget. Test the recorded GCP case and the enabled-bank control.
+
+#### Review through 22:16 EST
+
+- The original memory controller failed the measured H100 case for the no-bank path. The new behavior passes it and retains the original bank-enabled response. The focused suites had 30 passes. Repository lint and all 1,308 tests passed with 27 warnings.
+- Attempt five passed its byte-for-byte preflight and BF16 numerical checks. Mean trainer time improved by a factor of 6.27 over the same updates 2–24. This supports keeping the corrected worker within the one-GPU ceiling. The original one-hour performance goal is still out of reach at the measured throughput.

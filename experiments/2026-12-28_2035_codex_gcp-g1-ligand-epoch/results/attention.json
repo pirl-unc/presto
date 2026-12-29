@@ -1,0 +1,69 @@
+{
+  "plan": "5f8a879f19a8503e7d216399280c6a5a9df6c4d3d55a697bb4f3f557e427012f",
+  "r4_native_stack_counts": {
+    "samples": 220,
+    "compiling": 192,
+    "cudnn_attention_forward": 84,
+    "cudnn_attention_backward": 108
+  },
+  "observed_counts": {
+    "r4": {
+      "primary_positive": 24576,
+      "primary_other": 0,
+      "whole_protein_disjoint": 46572,
+      "parent_length_proteome": 87033,
+      "unified_length_proteome": 63003,
+      "other_elution_rows": 3472,
+      "hard_mined_proteome": 49152,
+      "same_protein_fallback": 2580
+    },
+    "r5": {
+      "primary_positive": 43008,
+      "primary_other": 0,
+      "whole_protein_disjoint": 81852,
+      "parent_length_proteome": 151876,
+      "unified_length_proteome": 110336,
+      "other_elution_rows": 6113,
+      "hard_mined_proteome": 86016,
+      "same_protein_fallback": 4164
+    }
+  },
+  "latest_cursors": {
+    "r4": [
+      17426,
+      7150
+    ],
+    "r5": [
+      30496,
+      12512
+    ]
+  },
+  "first_step_seconds": {
+    "r4": 289.947079196,
+    "r5": 188.48396429399997
+  },
+  "matched_excluding_compilation": {
+    "r4": {
+      "steps": [
+        2,
+        24
+      ],
+      "mean_seconds": 54.24057738834786,
+      "median_seconds": 49.14030220100017,
+      "total_seconds": 1247.5332799320008,
+      "extrapolated_trainer_hours": 44.77860999949162
+    },
+    "r5": {
+      "steps": [
+        2,
+        24
+      ],
+      "mean_seconds": 8.65092161708696,
+      "median_seconds": 7.0062093889999915,
+      "total_seconds": 198.97119719300008,
+      "extrapolated_trainer_hours": 7.14181640166179
+    }
+  },
+  "matched_speedup": 6.269918950740926,
+  "test_accessed": false
+}

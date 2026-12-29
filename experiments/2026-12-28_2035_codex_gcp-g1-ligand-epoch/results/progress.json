@@ -1,0 +1,53 @@
+{
+  "observed_at": "2026-12-29T03:15:48.860751+00:00",
+  "name": "presto-g1-20261228-ce8f-r5",
+  "started": "2026-12-28T18:57:11.654-08:00",
+  "runtime": "Runtime NVIDIA H100 80GB HBM3 79.1787109375 2.9.1+cu129 12.9",
+  "test_accessed": false,
+  "latest_commit": {
+    "step": 42,
+    "plan": "5f8a879f19a8503e7d216399280c6a5a9df6c4d3d55a697bb4f3f557e427012f",
+    "unique": [
+      30496,
+      12512
+    ],
+    "counts": {
+      "primary_positive": 1024,
+      "primary_other": 0,
+      "whole_protein_disjoint": 1994,
+      "parent_length_proteome": 3614,
+      "unified_length_proteome": 2584,
+      "other_elution_rows": 147,
+      "hard_mined_proteome": 2048,
+      "same_protein_fallback": 54
+    },
+    "seconds": 9.60460785600003
+  },
+  "training_rows": [
+    {
+      "step": 1,
+      "loss": 10.7862,
+      "elut": 2.9929,
+      "aff": 4.0593,
+      "stab": 1.9684,
+      "tc": 0.8647,
+      "s/step": 188.48,
+      "wait": 953.0,
+      "rows": 14665.0,
+      "vram": 57.6
+    },
+    {
+      "step": 25,
+      "loss": 9.3324,
+      "elut": 1.0725,
+      "aff": 2.4589,
+      "stab": 1.484,
+      "tc": 0.888,
+      "s/step": 9.91,
+      "wait": 0.0,
+      "rows": 14673.0,
+      "vram": 43.6
+    }
+  ],
+  "exit": null
+}
