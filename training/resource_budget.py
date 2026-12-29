@@ -22,6 +22,8 @@ from typing import Any
 
 import torch
 
+from .cpu_budget import available_cpus, cpu_slots, recent_load
+
 _GIB = float(1 << 30)
 _MIB = float(1 << 20)
 
@@ -321,7 +323,7 @@ def auto_prefetch_budget(
     hard_cap: int = 4,
 ) -> tuple[int, int]:
     """Choose ``(prefetch_workers, prefetch_depth)`` from vCPUs and available host RAM."""
-    vcpus = max(1, int(cpu_count if cpu_count is not None else (os.cpu_count() or 1)))
+    vcpus = available_cpus() if cpu_count is None else max(1, int(cpu_count))
     ram_gb = available_ram_gb if available_ram_gb is not None else available_host_ram_gb()
 
     if is_cuda:
@@ -337,7 +339,9 @@ def auto_prefetch_budget(
             depth = 1
         workers = max(1, min(int(hard_cap), cpu_cap, ram_workers_cap))
     else:
-        workers = max(1, min(2, vcpus // 4 if vcpus >= 4 else 1))
+        if cpu_count is None:
+            vcpus = cpu_slots(vcpus, recent_load())
+        workers = max(1, min(2, vcpus // 4))
         depth = 2 if (ram_gb is None or ram_gb >= 8.0) else 1
 
     env_w = os.environ.get("PRESTO_PREFETCH_WORKERS", "").strip()
@@ -357,9 +361,14 @@ def configure_cpu_thread_budget(
     apply_torch_threads: bool = True,
 ) -> tuple[int, bool]:
     """Set unset OpenMP/BLAS/PyTorch thread limits without overriding user-owned env vars."""
-    vcpus = max(1, int(cpu_count if cpu_count is not None else (os.cpu_count() or 1)))
-    reserved = 2 + max(0, int(prefetch_workers))
-    avail = max(1, vcpus - reserved)
+    vcpus = available_cpus() if cpu_count is None else max(1, int(cpu_count))
+    # Explicit budgets and GPU jobs keep their fixed allocation. Local auto mode
+    # samples the load on each budget request, never during a tensor operation.
+    if cpu_count is None and not is_cuda:
+        slots = cpu_slots(vcpus, recent_load())
+    else:
+        slots = vcpus - 2
+    avail = max(1, slots - max(0, int(prefetch_workers)))
     target = min(avail, 8) if is_cuda else avail
 
     auto_owned = True

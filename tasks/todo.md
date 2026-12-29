@@ -13295,3 +13295,18 @@ The initial serial test run during the concurrent Wave J edits had 1,279 passes 
 - [x] Compare the arms at 500 and record evidence, uncertainty, cost and next decision.
 
 **Review.** [Twelve 500-step runs](../experiments/2026-12-29_1408_codex_panel-500/README.md) completed on one H100. No fine-tuned arm improved on the starting G1 point estimate. Keep joint training. Training draws matched by block, all final replay checks passed, and 22 focused tests passed. GPU and boot disk removal verified. TEST and blind cohorts remained sealed.
+
+## Codex · joint-panel-500 · 2026-12-29
+- [x] Freeze the G1 multitask control and two prespecified comparisons in experiments/agents/codex/plans/2026-12-29_joint-panel-500.md.
+- [x] Audit support and baseline errors, verify the bounded sampler and loss changes.
+- [ ] Compare C0, C1 and C3 with matched exposure and verify resource cleanup.
+- [ ] Review transfer, calibration and uncertainty. Register results and checks.
+
+## Codex · adaptive local test resources · 2026-12-29
+- [x] Record plan and existing timing in experiments/agents/codex/plans/2026-12-29_local-test-budget.md.
+- [x] Measure expensive tests and peak RSS before changing fixtures.
+- [x] Implement load-aware concurrency with numerical thread limits and explicit overrides.
+- [x] Reduce confirmed avoidable work, rerun checks, log results and limitations.
+
+
+**Review.** [Serial profile and verification](../experiments/2026-12-29_1532_codex_local-test-budget/README.md) passed 1,352 cases with all original node IDs. Peak pytest RSS fell from 9.32 to 1.89 GiB. Wall time moved from 420 to 340 seconds on a shared machine. Stream totals matched across partitions. Tracked-tree lint passed with this patch.

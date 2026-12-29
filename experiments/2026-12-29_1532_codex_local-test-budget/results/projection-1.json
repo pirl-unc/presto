@@ -1,0 +1,25 @@
+{
+  "v15": {
+    "counts": {
+      "ms1_detectability": 78963,
+      "mapp_proteasome_ms": 209132,
+      "bulk_proteomics_digests": 2048019,
+      "receipt/lab_enzymatic_digests": 2048019,
+      "receipt/mapp_proteasome_ms": 209132,
+      "receipt/synthetic_ms1_pos": 72852,
+      "receipt/synthetic_ms1_neg": 6111
+    },
+    "seconds": 8.26
+  },
+  "v16": {
+    "counts": {
+      "class1_elution_ms": 858218,
+      "class2_elution_ms": 20395,
+      "untyped_elution_ms": 203508,
+      "ms_retention_time": 779695,
+      "ms_ion_mobility": 558387
+    },
+    "seconds": 11.72
+  },
+  "peak_rss_mib": 3044.75
+}

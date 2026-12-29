@@ -182,7 +182,7 @@ def test_cysteine_debiasing_gate_invariance_and_protocol_readouts() -> None:
     }
 
 
-def test_live_hitlist_v16_structural_registers_and_chemistry() -> None:
+def test_live_hitlist_v16_structural_registers_and_chemistry(tmp_path: Path) -> None:
     """Verify live ~/.hitlist/releases/v16 structural_registers (0 I/L leak) + MS chemistry."""
     v16 = Path.home() / ".hitlist" / "releases" / "v16"
     if not (v16 / "structural_registers.parquet").is_file():
@@ -216,38 +216,44 @@ def test_live_hitlist_v16_structural_registers_and_chemistry() -> None:
     assert 0.0 <= float(reg_metrics["combined_exact_acc"]) <= 1.0
 
     # 4. Verify v16 validation MS physics (RT/IM) & preserved mixed/reduction/timing chemistry
-    ctx = HitlistV2SharedContext.open(v16)
-    try:
-        hl_val = load_hitlist_v2_release(
-            v16,
-            policy=HitlistV2LoadPolicy(
-                splits=("validation",),
-                load_bulk_ms=False,
-                load_contrasts=False,
-                verify_integrity=False,
-            ),
-            shared_ctx=ctx,
-        )
-    finally:
-        ctx.close()
-    assert hl_val.test_accessed is False
-    assert len(hl_val.streams["ms_retention_time"]) > 500_000
-    assert len(hl_val.streams["ms_ion_mobility"]) > 400_000
-    # Verify normalizer auto-retired (0 remapped rows) & preserved mixed + reduction + timing
-    assert hl_val.normalization_receipt.get("ms_protocol_normalizer_remapped_rows", 0) == 0
+    from presto.tests.live_ms_release import ms_releases
+
     seen_alk: set[str] = set()
     seen_red: set[str] = set()
     seen_tim: set[str] = set()
-    el1 = hl_val.streams["class1_elution_ms"]
-    step_s = max(1, len(el1) // 400)
-    for idx in range(0, len(el1), step_s):
-        ms_a = el1[idx].context.ms_assay or {}
-        if "alkylation_state" in ms_a:
-            seen_alk.add(ms_a["alkylation_state"])
-        if "reduction_reagent" in ms_a:
-            seen_red.add(ms_a["reduction_reagent"])
-        if "alkylation_timing" in ms_a:
-            seen_tim.add(ms_a["alkylation_timing"])
+    rt = im = 0
+    for ms_release in ms_releases(v16, tmp_path, bulk=False):
+        ctx = HitlistV2SharedContext.open(ms_release)
+        try:
+            hl_val = load_hitlist_v2_release(
+                ms_release,
+                policy=HitlistV2LoadPolicy(
+                    splits=("validation",),
+                    load_bulk_ms=False,
+                    load_contrasts=False,
+                    verify_integrity=False,
+                ),
+                shared_ctx=ctx,
+            )
+        finally:
+            ctx.close()
+        assert hl_val.test_accessed is False
+        rt += len(hl_val.streams.get("ms_retention_time", ()))
+        im += len(hl_val.streams.get("ms_ion_mobility", ()))
+        assert hl_val.normalization_receipt["alkylation_remapped_samples"] == 0
+        el1 = hl_val.streams.get("class1_elution_ms", ())
+        step_s = max(1, len(el1) // 400)
+        for idx in range(0, len(el1), step_s):
+            ms_a = el1[idx].context.ms_assay or {}
+            if "alkylation_state" in ms_a:
+                seen_alk.add(ms_a["alkylation_state"])
+            if "reduction_reagent" in ms_a:
+                seen_red.add(ms_a["reduction_reagent"])
+            if "alkylation_timing" in ms_a:
+                seen_tim.add(ms_a["alkylation_timing"])
+        del el1, hl_val
+    assert rt > 500_000
+    assert im > 400_000
     assert "unalkylated" in seen_alk
     assert "open_cysteinylation" in seen_alk
     assert "none" in seen_red

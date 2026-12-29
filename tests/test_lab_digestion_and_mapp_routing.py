@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 import os
 from pathlib import Path
 
@@ -339,16 +340,9 @@ def test_predict_panel_exposes_lab_digestion_and_backward_compat() -> None:
 )
 def test_live_v15_bulk_ms_three_way_protocol_split(tmp_path: Path) -> None:
     """Verify real Hitlist v15 bulk_ms_peptides splits into lab digests, MAPP, and synthetic MS1."""
-    import pyarrow.parquet as pq
+    from presto.tests.live_ms_release import ms_releases
 
     v15_dir = Path.home() / ".hitlist" / "releases" / "v15"
-    mini = tmp_path / "v15_bulk_only"
-    mini.mkdir()
-    for fn in ("mhc.parquet", "samples.parquet", "bulk_ms_peptides.parquet"):
-        (mini / fn).symlink_to(v15_dir / fn)
-    # Empty 0-row mhc_ms_peptides so we exercise the real 3.62M-row bulk_ms_peptides in ~3s!
-    mhc_ms_schema = pq.read_schema(v15_dir / "mhc_ms_peptides.parquet")
-    pq.write_table(mhc_ms_schema.empty_table(), mini / "mhc_ms_peptides.parquet")
 
     pol = HitlistV2LoadPolicy(
         splits=("train",),
@@ -356,21 +350,29 @@ def test_live_v15_bulk_ms_three_way_protocol_split(tmp_path: Path) -> None:
         load_contrasts=False,
         verify_integrity=True,
     )
-    exp = load_hitlist_v2_release(mini, policy=pol)
-    split_rec = exp.normalization_receipt.get("bulk_ms_protocol_split") or {}
+    split_rec: Counter[str] = Counter()
+    examples: dict[str, Observation] = {}
+    for mini in ms_releases(v15_dir, tmp_path, bulk=True):
+        exp = load_hitlist_v2_release(mini, policy=pol)
+        assert exp.test_accessed is False
+        split_rec.update(exp.normalization_receipt["bulk_ms_protocol_split"])
+        for name, stream in exp.streams.items():
+            if len(stream) and name not in examples:
+                examples[name] = stream[0]
+        del exp
     assert split_rec.get("lab_enzymatic_digests", 0) > 1_900_000
     assert split_rec.get("mapp_proteasome_ms", 0) > 180_000
     assert split_rec.get("synthetic_ms1_pos", 0) > 65_000
     assert split_rec.get("synthetic_ms1_neg", 0) > 5_000
 
-    assert "bulk_proteomics_digests" in exp.streams
-    assert "mapp_proteasome_ms" in exp.streams
-    assert "ms1_detectability" in exp.streams
+    assert "bulk_proteomics_digests" in examples
+    assert "mapp_proteasome_ms" in examples
+    assert "ms1_detectability" in examples
 
     # Spot-check hydrated rows from each of the 3 streams
-    b0 = exp.streams["bulk_proteomics_digests"][0]
-    m0 = exp.streams["mapp_proteasome_ms"][0]
-    s0 = exp.streams["ms1_detectability"][0]
+    b0 = examples["bulk_proteomics_digests"]
+    m0 = examples["mapp_proteasome_ms"]
+    s0 = examples["ms1_detectability"]
     assert b0.endpoint == "bulk_observation"
     assert not is_mapp_proteasome_observation(b0)
     assert m0.endpoint == "elution_processing_observation"

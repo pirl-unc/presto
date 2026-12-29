@@ -2,7 +2,8 @@
 # Run the presto test suite with a memory- and CPU-aware pytest-xdist
 # worker count. See ~/code/trufflepig/test.sh for the rationale: running
 # several sibling repos' suites concurrently can fork-bomb the laptop,
-# so we cap workers at min(cpu_reserve, available_RAM / PER_WORKER_GB).
+# so size the process pool once at launch from load, RAM and swap.
+# Numerical libraries default to a single thread per worker. Explicit limits win.
 # xdist is optional — fall back to serial pytest when it isn't installed.
 #
 # Tunables (env vars):
@@ -25,29 +26,6 @@ case "$(uname -s)" in
     Linux)  OS=linux ;;
     *)      OS=unknown ;;
 esac
-
-cpu_count() {
-    local n=""
-    if command -v getconf >/dev/null 2>&1; then
-        n=$(getconf _NPROCESSORS_ONLN 2>/dev/null || true)
-    fi
-    if [[ -z "$n" && "$OS" == "macos" ]]; then
-        n=$(sysctl -n hw.logicalcpu 2>/dev/null || true)
-    fi
-    if [[ -z "$n" && -r /proc/cpuinfo ]]; then
-        n=$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || true)
-    fi
-    if [[ -z "$n" || "$n" -lt 1 ]]; then n=1; fi
-    echo "$n"
-}
-
-cpu_cap() {
-    local c="$1"
-    if   (( c <= 1 )); then echo 1
-    elif (( c <= 3 )); then echo $(( c - 1 ))
-    else                    echo $(( c - 2 ))
-    fi
-}
 
 mac_swap_used_bytes() {
     sysctl -n vm.swapusage 2>/dev/null | awk '
@@ -104,8 +82,7 @@ available_bytes() {
     esac
 }
 
-CPUS=$(cpu_count)
-CPU_CAP=$(cpu_cap "$CPUS")
+read -r CPUS CPU_CAP LOAD1 < <(python "$(dirname "$0")/training/cpu_budget.py")
 
 avail=""
 swap_note=""
@@ -132,16 +109,22 @@ else
 fi
 
 if (( CPU_CAP < MEM_CAP )); then WORKERS=$CPU_CAP; else WORKERS=$MEM_CAP; fi
-if (( TEST_SH_MAX > 0 && WORKERS > TEST_SH_MAX )); then WORKERS=$TEST_SH_MAX; fi
 if (( WORKERS < TEST_SH_MIN )); then WORKERS=$TEST_SH_MIN; fi
+if (( TEST_SH_MAX > 0 && WORKERS > TEST_SH_MAX )); then WORKERS=$TEST_SH_MAX; fi
 
+# Set these before pytest imports Torch, NumPy or their native runtimes.
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
+export MKL_NUM_THREADS="${MKL_NUM_THREADS:-$OMP_NUM_THREADS}"
+export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
+export VECLIB_MAXIMUM_THREADS="${VECLIB_MAXIMUM_THREADS:-1}"
+export NUMEXPR_NUM_THREADS="${NUMEXPR_NUM_THREADS:-1}"
+
+log "platform=$OS cpus=$CPUS load1=$LOAD1 cpu_cap=$CPU_CAP $mem_note per_worker=${PER_WORKER_GB}GB omp=$OMP_NUM_THREADS"
 XDIST_FLAGS=()
 if (( WORKERS > 1 )) && python -c "import xdist" 2>/dev/null; then
     XDIST_FLAGS=(-n "$WORKERS")
-    log "platform=${OS} cpus=${CPUS} cpu_cap=${CPU_CAP} ${mem_note} per_worker=${PER_WORKER_GB}GB"
     log "workers=${WORKERS} → exec pytest -n ${WORKERS} $*"
 else
-    log "platform=${OS} cpus=${CPUS} cpu_cap=${CPU_CAP} ${mem_note} per_worker=${PER_WORKER_GB}GB"
     log "workers=1 (serial) → exec pytest $*"
 fi
 

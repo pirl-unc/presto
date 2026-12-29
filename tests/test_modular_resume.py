@@ -21,7 +21,12 @@ from presto.training import modular_run as runner
 from presto.training.modular_resume import run_lock
 
 
-def manifest_fixture(tmp_path, *, replay=True):
+# Use the same two-layer, four-head dropout path with smaller checkpoint tensors
+# where the test concerns scheduling or state recovery, not a specific architecture.
+SMALL_MODEL = {"d_model": 32, "d_ff": 64}
+
+
+def manifest_fixture(tmp_path, *, replay=True, small=False):
     rows = [
         Observation(
             f"a{i}",
@@ -59,6 +64,7 @@ def manifest_fixture(tmp_path, *, replay=True):
             "mhc_classes": ["I"],
             "dropout": 0.3,
             "identity_tasks": ["mhc_class"] if replay else [],
+            **(SMALL_MODEL if small else {}),
         },
         "training": {
             "batch_size": 2,
@@ -123,7 +129,7 @@ def test_fresh_process_resume_matches_dropout_replay_and_partial_epoch(
     monkeypatch,
     before_step,
 ):
-    path = manifest_fixture(tmp_path)
+    path = manifest_fixture(tmp_path, small=True)
     reference, resumed = tmp_path / "reference", tmp_path / "resumed"
     original, trace = interrupt(monkeypatch, before_step=100)
     expected = runner.fit_index(ObservationIndex(path), reference)
@@ -196,7 +202,7 @@ Path(sys.argv[2], 'resume-trace.json').write_text(json.dumps(trace))
     "changed", ["manifest", "data", "runtime", "implementation", "optimizer", "initial"]
 )
 def test_resume_rejects_changed_contract_before_updates(tmp_path, monkeypatch, changed):
-    path = manifest_fixture(tmp_path, replay=False)
+    path = manifest_fixture(tmp_path, replay=False, small=True)
     output = tmp_path / "fit"
     original, _ = interrupt(monkeypatch, before_step=3)
     with pytest.raises(RuntimeError, match="interruption"):
@@ -229,7 +235,7 @@ def test_resume_rejects_changed_contract_before_updates(tmp_path, monkeypatch, c
 
 
 def test_evaluation_recovery_reuses_test_cache_and_completed_result(tmp_path, monkeypatch):
-    path = manifest_fixture(tmp_path, replay=False)
+    path = manifest_fixture(tmp_path, replay=False, small=True)
     output = tmp_path / "fit"
     original = runner._jsonl
 
@@ -261,7 +267,7 @@ def test_evaluation_recovery_reuses_test_cache_and_completed_result(tmp_path, mo
 
 
 def test_interrupted_test_evaluation_cannot_be_silently_repeated(tmp_path, monkeypatch):
-    path = manifest_fixture(tmp_path, replay=False)
+    path = manifest_fixture(tmp_path, replay=False, small=True)
     output = tmp_path / "fit"
     original = runner.evaluate
     test_calls = []
@@ -283,7 +289,7 @@ def test_interrupted_test_evaluation_cannot_be_silently_repeated(tmp_path, monke
 
 
 def test_missing_snapshot_and_concurrent_writer_rejected(tmp_path):
-    path = manifest_fixture(tmp_path, replay=False)
+    path = manifest_fixture(tmp_path, replay=False, small=True)
     output = tmp_path / "fit"
     with pytest.raises(ValueError, match="existing durable"):
         runner.fit_index(ObservationIndex(path), output, resume=True)
@@ -324,7 +330,7 @@ def test_resume_preserves_frozen_functions_and_inherited_scales(tmp_path, monkey
 
 
 def test_resume_restores_patience_and_earlier_selection(tmp_path, monkeypatch):
-    path = manifest_fixture(tmp_path, replay=False)
+    path = manifest_fixture(tmp_path, replay=False, small=True)
     manifest = json.loads(path.read_text())
     manifest["training"].update(max_steps=None, min_epochs=1, patience=1)
     path.write_text(json.dumps(manifest))
@@ -350,7 +356,7 @@ def test_registered_cli_resume_preserves_recipe_and_closes_once(tmp_path, monkey
     from presto.cli.train import main as script_main
     from presto.scripts import experiment_registry as registry
 
-    path = manifest_fixture(tmp_path, replay=False)
+    path = manifest_fixture(tmp_path, replay=False, small=True)
     experiments = tmp_path / "experiments"
     experiments.mkdir()
     monkeypatch.setattr(registry, "EXPERIMENTS_ROOT", experiments)
@@ -394,7 +400,7 @@ def test_registered_cli_resume_preserves_recipe_and_closes_once(tmp_path, monkey
 def test_promoted_core_and_context_source_changes_reject_resume(tmp_path, monkeypatch, source):
     from presto.training import modular_resume
 
-    path = manifest_fixture(tmp_path, replay=False)
+    path = manifest_fixture(tmp_path, replay=False, small=True)
     output = tmp_path / "fit"
     interrupt(monkeypatch, before_step=3)
     with pytest.raises(RuntimeError, match="interruption"):
@@ -412,7 +418,7 @@ def test_promoted_core_and_context_source_changes_reject_resume(tmp_path, monkey
 
 
 def test_step_validation_preserves_all_batches_and_exact_resume(tmp_path, monkeypatch):
-    path = manifest_fixture(tmp_path)
+    path = manifest_fixture(tmp_path, small=True)
     document = json.loads(path.read_text())
     document['training']['validation_every_steps'] = 2
     path.write_text(json.dumps(document))
@@ -449,7 +455,7 @@ def test_step_validation_preserves_all_batches_and_exact_resume(tmp_path, monkey
 
 
 def test_resume_retries_pending_interval_validation_without_extra_updates(tmp_path, monkeypatch):
-    path = manifest_fixture(tmp_path, replay=False)
+    path = manifest_fixture(tmp_path, replay=False, small=True)
     document = json.loads(path.read_text())
     document['training']['validation_every_steps'] = 2
     path.write_text(json.dumps(document))
@@ -487,7 +493,7 @@ def test_changed_sampler_source_invalidates_resume_before_updates(tmp_path, monk
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(root / relative, destination)
     monkeypatch.setattr(modular_resume, '__file__', str(copied / 'training/modular_resume.py'))
-    path = manifest_fixture(tmp_path, replay=False)
+    path = manifest_fixture(tmp_path, replay=False, small=True)
     output = tmp_path / 'fit'
     interrupt(monkeypatch, before_step=3)
     with pytest.raises(RuntimeError, match='interruption'):
@@ -501,7 +507,7 @@ def test_changed_sampler_source_invalidates_resume_before_updates(tmp_path, monk
 
 
 def test_resume_survives_a_different_host_and_records_the_drift(tmp_path, monkeypatch):
-    path = manifest_fixture(tmp_path, replay=False)
+    path = manifest_fixture(tmp_path, replay=False, small=True)
     output = tmp_path / "fit"
     original = runner.train_step
     interrupt(monkeypatch, before_step=3)

@@ -18,7 +18,7 @@ from presto.data.modular_sources import (
     write_observations,
 )
 from presto.models.modular import ModularConfig, ModularPresto
-from presto.tests.test_modular_resume import assert_same, interrupt, manifest_fixture
+from presto.tests.test_modular_resume import SMALL_MODEL, assert_same, interrupt, manifest_fixture
 from presto.training import modular_run as runner
 from presto.training.modular import batch_loss, observation_loss, train_step
 from presto.training.modular_controls import (
@@ -73,7 +73,7 @@ def fixture(tmp_path, **training):
     written = write_observations(tmp_path / "rows.jsonl", rows)
     manifest = {
         "schema": MANIFEST_VERSION,
-        "model": {"endpoints": ["ic50"], "mhc_classes": ["I", "II"], "dropout": 0.3},
+        "model": {"endpoints": ["ic50"], "mhc_classes": ["I", "II"], "dropout": 0.3, **SMALL_MODEL},
         "training": {
             "batch_size": 4,
             "max_epochs": 4,
