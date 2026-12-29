@@ -408,7 +408,29 @@ def _read_v2_contrasts(rel: Any, *, sample_ids: Any | None = None) -> Any:
                 if cand is not None and int(cand.num_rows) > 0:
                     tbl = cand
                     break
-            except (FileNotFoundError, KeyError, ValueError):
+            except KeyError as exc:
+                # New Hitlist clients index TABLE_SCHEMAS by the *current* filename.
+                # A v4 file can exist and be declared, yet be unknown to the client.
+                files = (getattr(rel, "manifest", None) or {}).get("files") or {}
+                if (
+                    fname == "contrasts.parquet"
+                    and exc.args == (fname,)
+                    and fname in files
+                    and "paired_comparisons.parquet" not in files
+                ):
+                    import hashlib
+                    import pyarrow.parquet as pq
+
+                    with (Path(rel.root) / fname).open("rb") as fh:
+                        if hashlib.file_digest(fh, "sha256").hexdigest() != files[fname]["sha256"]:
+                            raise ValueError(
+                                "Legacy contrast file differs from release manifest"
+                            ) from exc
+                        fh.seek(0)
+                        tbl = pq.read_table(fh)
+                    break  # Apply the same two-arm split filter below.
+                continue
+            except (FileNotFoundError, ValueError):
                 continue
 
     if tbl is None:

@@ -72,3 +72,26 @@ def test_catalog_preflight_rejects_missing_or_partial_assets(monkeypatch) -> Non
     )
     with pytest.raises(RuntimeError, match="TAP1"):
         catalog.require_training_catalog()
+
+
+def test_legacy_contrasts_with_new_reader_are_verified_and_split_filtered(tmp_path):
+    import hashlib
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from presto.data.hitlist_v2_loader import _read_v2_contrasts
+
+    path = tmp_path / "contrasts.parquet"
+    pq.write_table(pa.table({"sample_id_a": [1, 1, 3], "sample_id_b": [2, 3, 2]}), path)
+
+    class NewReader:
+        root = tmp_path
+        manifest = {"files": {path.name: {"sha256": hashlib.sha256(path.read_bytes()).hexdigest()}}}
+
+        def read_table(self, name):
+            raise KeyError(name)
+
+    selected = _read_v2_contrasts(NewReader(), sample_ids=pa.array([1, 2]))
+    assert selected.to_pylist() == [{"sample_id_a": 1, "sample_id_b": 2}]
+    path.write_bytes(b"different generation")
+    with pytest.raises(ValueError, match="manifest"):
+        _read_v2_contrasts(NewReader(), sample_ids=pa.array([1, 2]))
