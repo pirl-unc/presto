@@ -367,3 +367,33 @@ def test_legacy_checkpoint_strict_load_unchanged() -> None:
     with torch.no_grad():
         out = reloaded.forward_batch([r37, r70])
     assert float(out["row_pres_mu"][0]) > float(out["row_pres_mu"][1]) + 1.0
+
+
+def test_v9_unified_thermostability_and_thermal_survival_outputs() -> None:
+    from presto.inference.v9_unified import Measurement, PrestoV9Unified, Question, Sample
+
+    torch.manual_seed(31)
+    model = PrestoV8(_cfg(thermodynamic_thermal_anchor=True)).eval()
+    v9 = PrestoV9Unified(model, checkpoint_id="test_thermo")
+    sample = Sample("s_kb", peptide="SIINFEKL", mhc=(_MHC_DB, _MHC_KB))
+
+    # Direct tm, thermostability alias, td50, and monotone survival curve across 37 -> 73 C
+    ans_tm = v9.answer(sample, Question("tm"))
+    ans_alias = v9.answer(sample, Question("thermostability"))
+    ans_td50 = v9.answer(sample, Question("td50"))
+    assert ans_tm.status == "ok" and ans_tm.unit == "C" and ans_tm.value is not None
+    assert ans_alias.status == "ok" and ans_alias.value == ans_tm.value
+    assert ans_td50.status == "ok" and ans_td50.unit == "C" and ans_td50.value is not None
+
+    curve = v9.predict_thermostability(sample, temperatures_c=(37.0, 45.0, 55.0, 65.0, 73.0))
+    assert curve["tm"].value == ans_tm.value
+    fracs = [float(curve["survival_curve"][t].value) for t in (37.0, 45.0, 55.0, 65.0, 73.0)]
+    assert all(0.0 < f < 1.0 for f in fracs)
+    for a, b in zip(fracs[:-1], fracs[1:], strict=True):
+        assert a > b, f"Thermal survival curve not monotone decreasing: {fracs}"
+    assert curve["survival_curve"][73.0].metadata["relative_to_37c"] < 0.2
+
+    # Measurement(temperature_c=...) also drives surface_presentation cleanly
+    p37 = v9.answer(sample, Question("surface_presentation", Measurement(temperature_c=37.0)))
+    p73 = v9.answer(sample, Question("surface_presentation", Measurement(temperature_c=73.0)))
+    assert p37.value is not None and p73.value is not None and p37.value > p73.value + 1.0

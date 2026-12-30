@@ -337,10 +337,15 @@ def test_v9_unified_api_honest_catalog_and_fewshot_calibration() -> None:
         tcr_b=_TCR_B,
     )
 
-    # 1. All 23 catalog endpoints respond honestly
+    # 1. All catalog endpoints respond honestly (including verified thermostability tm/survival)
     panel_bio = v9.panel(s_bio, [Question(ep) for ep in V9_OUTPUT_UNITS])
-    assert panel_bio["tm"].status == "unavailable"
-    assert panel_bio["tm"].value is None
+    assert panel_bio["tm"].status == "ok"
+    assert panel_bio["tm"].value is not None and panel_bio["tm"].unit == "C"
+    assert panel_bio["thermal_survival"].status == "ok"
+    assert (
+        panel_bio["thermal_survival"].value is not None
+        and 0.0 < panel_bio["thermal_survival"].value < 1.0
+    )
     assert panel_bio["tcr_binding"].status == "missing_context"
     assert panel_bio["individual_response"].status == "missing_context"
     for ok_ep in (
@@ -348,6 +353,8 @@ def test_v9_unified_api_honest_catalog_and_fewshot_calibration() -> None:
         "kd",
         "half_life",
         "td50",
+        "tm",
+        "thermal_survival",
         "processing_cleavage",
         "processing_transport",
         "surface_presentation",

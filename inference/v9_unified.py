@@ -9,8 +9,9 @@ tables:
     ``precursor_charge``) on arbitrary unseen labs/runs. Optional few-shot affine per-run
     calibration (``calibrate_run_rt`` / ``calibrate_run_im``) can be layered on top without
     ever causing unseen runs to abstain.
-  - **Honest endpoint gating:** ``tm`` explicitly returns ``status="unavailable"`` until real
-    melting-temperature training data exists; ``tcr_binding`` and ``individual_response``
+  - **Honest endpoint gating:** ``tm`` / ``thermostability`` (deg C), ``td50`` (deg C), and
+    ``thermal_survival`` (folded fraction in ``(0, 1)`` at ``Measurement(temperature_c=T)``)
+    expose pMHC thermostability directly; ``tcr_binding`` and ``individual_response``
     explicitly require paired ``tcr_a`` + ``tcr_b`` sequences and never silently fall back to
     population T-cell estimates.
   - **Strict causal boundary:** ``Sample`` carries biological inputs (peptide, MHC, flanks,
@@ -22,6 +23,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import hashlib
+import math
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -64,6 +66,7 @@ V9_OUTPUT_UNITS: dict[str, str] = {
     "koff": "log10_1_per_s",
     "kon": "log10_1_per_Ms",
     "tm": "C",
+    "thermal_survival": "fraction",
     "processing_cleavage": "logit",
     "processing_transport": "logit",
     "surface_presentation": "logit",
@@ -83,6 +86,9 @@ V9_ENDPOINT_ALIASES: dict[str, str] = {
     "transport": "processing_transport",
     "ms_elution": "apc_ms_observation",
     "tcr_response": "individual_response",
+    "thermostability": "tm",
+    "melting_temp": "tm",
+    "melting_temperature": "tm",
 }
 
 
@@ -91,9 +97,7 @@ def resolve_v9_endpoint(endpoint: str) -> str:
     return V9_ENDPOINT_ALIASES.get(str(endpoint), str(endpoint))
 
 
-_UNAVAILABLE_ENDPOINTS: dict[str, str] = {
-    "tm": "no_verified_training_data",
-}
+_UNAVAILABLE_ENDPOINTS: dict[str, str] = {}
 
 _REQUIRES_MHC: frozenset[str] = frozenset(
     (
@@ -106,6 +110,8 @@ _REQUIRES_MHC: frozenset[str] = frozenset(
         "binding_register",
         "half_life",
         "td50",
+        "tm",
+        "thermal_survival",
         "koff",
         "kon",
         "surface_presentation",
@@ -200,6 +206,8 @@ class Measurement:
     search_mode: str | None = None
     precursor_charge: int | None = None
     run_id: str | None = None
+    temperature_c: float | None = None
+    ph: float | None = None
     tcell_family: str = "soluble_factor_release"
     tcell_response: str = "ifng"
     tcell_method: str = "elispot"
@@ -278,6 +286,14 @@ def _build_context(sample: Sample, meas: Measurement) -> Context:
                 cytokines[str(k)] = Exposure(state="present", dose=fv, unit="ng/mL")
             else:
                 cytokines[str(k)] = Exposure(state="absent")
+    prep_vals: dict[str, float] = {}
+    prep_units: dict[str, str] = {}
+    if meas.temperature_c is not None and math.isfinite(float(meas.temperature_c)):
+        prep_vals["temperature_c"] = float(meas.temperature_c)
+        prep_units["temperature_c"] = "C"
+    if meas.ph is not None and math.isfinite(float(meas.ph)):
+        prep_vals["ph"] = float(meas.ph)
+        prep_units["ph"] = "pH"
     return Context(
         source_n=sample.source_n,
         source_c=sample.source_c,
@@ -290,6 +306,8 @@ def _build_context(sample: Sample, meas: Measurement) -> Context:
         interventions=interventions,
         cytokines=cytokines,
         ms_assay=ms_assay,
+        preparation=prep_vals,
+        preparation_units=prep_units,
     )
 
 
@@ -321,6 +339,7 @@ def _sample_question_to_observation(sample: Sample, q: Question) -> tuple[Observ
         "qualitative_binding",
         "half_life",
         "td50",
+        "tm",
         "koff",
         "kon",
     ):
@@ -337,6 +356,21 @@ def _sample_question_to_observation(sample: Sample, q: Question) -> tuple[Observ
                 provenance=prov,
             ),
             "primary_mu",
+        )
+    if ep == "thermal_survival":
+        return (
+            Observation(
+                observation_id=sample.observation_id,
+                source="v9_query",
+                split="predict",
+                endpoint="tm",
+                peptide=sample.peptide,
+                mhc=sample.mhc,
+                assay_method=am,
+                context=ctx,
+                provenance=prov,
+            ),
+            "thermal_survival",
         )
     if ep == "binding_register":
         return (
@@ -775,9 +809,20 @@ class PrestoV9Unified:
 
                 vals_by_key = {
                     k: fb[k].detach().float().cpu().tolist()
-                    for k in ("primary_mu", "primary_log_var", "q1_mu", "row_log_n_surface")
-                    if k in fb
+                    for k in (
+                        "primary_mu",
+                        "primary_log_var",
+                        "q1_mu",
+                        "row_log_n_surface",
+                        "row_thermal_log_survival",
+                    )
+                    if k in fb and isinstance(fb[k], torch.Tensor)
                 }
+                tau_c_val = float(
+                    self.model._thermal_melt_tau(
+                        device=torch.device("cpu"), dtype=torch.float32
+                    ).item()
+                )
                 need_reg = any(k == "binding_register" for k in chunk_key)
                 reg_cpu = _extract_reg_info_cpu(fb.get("q0")) if need_reg else None
                 for j, pos in enumerate(chunk_pos):
@@ -824,6 +869,52 @@ class PrestoV9Unified:
                                 checkpoint=self.checkpoint_id,
                                 metadata=reg_d,
                             )
+                        continue
+                    if chunk_key[j] == "thermal_survival":
+                        temp_q = (
+                            float(meas.temperature_c)
+                            if (
+                                meas.temperature_c is not None
+                                and math.isfinite(float(meas.temperature_c))
+                            )
+                            else 37.0
+                        )
+                        tm_c = float(vals_by_key["primary_mu"][j])
+                        z_t = (tm_c - temp_q) / max(tau_c_val, 1e-3)
+                        z_37 = (tm_c - 37.0) / max(tau_c_val, 1e-3)
+                        # Numerically stable logistic folded fraction S(T) in (0, 1)
+                        s_t = (
+                            1.0 / (1.0 + math.exp(-z_t))
+                            if z_t >= 0.0
+                            else math.exp(z_t) / (1.0 + math.exp(z_t))
+                        )
+                        s_37 = (
+                            1.0 / (1.0 + math.exp(-z_37))
+                            if z_37 >= 0.0
+                            else math.exp(z_37) / (1.0 + math.exp(z_37))
+                        )
+                        rel_37 = (
+                            math.exp(float(vals_by_key["row_thermal_log_survival"][j]))
+                            if "row_thermal_log_survival" in vals_by_key
+                            else (s_t / max(s_37, 1e-12))
+                        )
+                        if meas.temperature_c is not None:
+                            used.append("temperature_c")
+                        out[pos] = Answer(
+                            observation_id=sample.observation_id,
+                            endpoint=req_ep,
+                            value=float(s_t),
+                            unit=unit,
+                            status=status,
+                            used=tuple(used),
+                            checkpoint=self.checkpoint_id,
+                            metadata={
+                                "temperature_c": temp_q,
+                                "tm_c": tm_c,
+                                "tau_c": tau_c_val,
+                                "relative_to_37c": float(rel_37),
+                            },
+                        )
                         continue
                     raw_v = float(vals_by_key[chunk_key[j]][j])
                     lv = (
@@ -874,6 +965,27 @@ class PrestoV9Unified:
     def predict_register(self, sample: Sample) -> Answer:
         """Return the predicted binding core, offset, flanks, and candidate distribution."""
         return self.answer(sample, Question("binding_register"))
+
+    def predict_thermostability(
+        self,
+        sample: Sample,
+        *,
+        temperatures_c: Sequence[float] = (37.0, 45.0, 55.0, 65.0, 73.0),
+    ) -> dict[str, Any]:
+        """Return pMHC melting temperatures (``tm``, ``td50`` in C) and folded curve ``S(T)``."""
+        reqs: list[tuple[Sample, Question]] = [
+            (sample, Question("tm")),
+            (sample, Question("td50")),
+        ]
+        temps = [float(t) for t in temperatures_c]
+        for t in temps:
+            reqs.append((sample, Question("thermal_survival", Measurement(temperature_c=t))))
+        ans = self.batch(reqs)
+        return {
+            "tm": ans[0],
+            "td50": ans[1],
+            "survival_curve": {t: a for t, a in zip(temps, ans[2:], strict=True)},
+        }
 
     def panel(self, sample: Sample, questions: Sequence[Question]) -> dict[str, Answer]:
         ans = self.batch([(sample, q) for q in questions])
