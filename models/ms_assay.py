@@ -133,6 +133,16 @@ _LEGACY_VALUE_ALIASES: dict[str, dict[str, str]] = {
         "prm": "targeted_ms2",
         "mrm": "targeted_ms2",
         "tomahaq_ms3": "targeted_ms3",
+        "swath": "dia",
+        "swath_dia": "dia",
+        "zenoswath": "dia",
+        "zenoswath_dia": "dia",
+    },
+    "analyzer_family": {
+        "zenotof": "qtof_medium_res",
+        "zenotof_7600": "qtof_medium_res",
+        "sciex_zenotof": "qtof_medium_res",
+        "qtof_zeno": "qtof_medium_res",
     },
     "rescoring_method": {
         "percolator_mokapot": "ml_percolator",
@@ -273,7 +283,7 @@ def canonicalize_ms_assay_context(
         inst_f = str(ms_assay.get("instrument_family", "") or "").strip().lower()
         if inst_f == "timstof_pro_flex":
             out["analyzer_family"] = "timstof"
-        elif inst_f == "qtof_tripletof":
+        elif inst_f in ("qtof_tripletof", "zenotof", "zenotof_7600", "sciex_zenotof", "qtof_zeno"):
             out["analyzer_family"] = "qtof_medium_res"
         elif inst_f == "triple_quad":
             out["analyzer_family"] = "triple_quad"

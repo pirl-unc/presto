@@ -3956,6 +3956,8 @@ class PrestoV8Config:
     use_streamlined_groove_surface: bool = False
     thermodynamic_half_life_anchor: bool = False
     half_life_kinetic_residual_bound: float = 1.5
+    thermodynamic_thermal_anchor: bool = False
+    thermal_residual_bound: float = 15.0
     recog_supply_anchor: bool = False
     recog_peptide_tcr_surface: bool = False
     recog_pep_surface_bound: float = 0.0
@@ -4627,7 +4629,46 @@ class ContinuousAssayModulator(nn.Module):
         nn.init.zeros_(self.w_out.weight)
 
     @staticmethod
-    def extract_normalized_vector(ctx: Any) -> tuple[float, float, float, float, float]:
+    def extract_temperature_c(ctx: Any) -> float | None:
+        """Extract numeric assay/sample temperature in Celsius, or ``None`` if absent."""
+        if ctx is None:
+            return None
+        vals: dict[str, float] = {}
+        units: dict[str, str] = {}
+        for d_name, u_name in (
+            ("preparation", "preparation_units"),
+            ("acquisition", "acquisition_units"),
+            ("observation", "observation_units"),
+        ):
+            d_map = getattr(ctx, d_name, None) or {}
+            u_map = getattr(ctx, u_name, None) or {}
+            for k, v in d_map.items():
+                if isinstance(v, (int, float)) and math.isfinite(float(v)):
+                    kl = str(k).strip().lower()
+                    vals[kl] = float(v)
+                    if k in u_map and u_map[k]:
+                        units[kl] = str(u_map[k]).strip().lower()
+        for tk in (
+            "thermal_temp_c",
+            "melt_temp_c",
+            "temperature_c",
+            "temp_c",
+            "temperature",
+            "temp",
+            "assay_temp",
+        ):
+            if tk in vals:
+                tv = vals[tk]
+                tu = units.get(tk, "")
+                if tu in ("k", "kelvin") or tv > 150.0:
+                    tv = tv - 273.15
+                return float(tv)
+        return None
+
+    @staticmethod
+    def extract_normalized_vector(
+        ctx: Any, *, strip_temperature: bool = False
+    ) -> tuple[float, float, float, float, float]:
         """Extract canonical-zero normalized ``(dpH, dT, dlog_t, dlog_salt, dlog_conc)``."""
         if ctx is None:
             return (0.0, 0.0, 0.0, 0.0, 0.0)
@@ -4659,14 +4700,23 @@ class ContinuousAssayModulator(nn.Module):
 
         # 2. Temperature: physiological 37 C -> 0.0 (converts Kelvin if > 150 or unit == 'k')
         d_temp = 0.0
-        for tk in ("temperature", "temp", "temp_c", "temperature_c", "assay_temp"):
-            if tk in vals:
-                tv = vals[tk]
-                tu = units.get(tk, "")
-                if tu in ("k", "kelvin") or tv > 150.0:
-                    tv = tv - 273.15
-                d_temp = max(-4.0, min(4.0, (tv - 37.0) / 10.0))
-                break
+        if not strip_temperature:
+            for tk in (
+                "thermal_temp_c",
+                "melt_temp_c",
+                "temperature_c",
+                "temp_c",
+                "temperature",
+                "temp",
+                "assay_temp",
+            ):
+                if tk in vals:
+                    tv = vals[tk]
+                    tu = units.get(tk, "")
+                    if tu in ("k", "kelvin") or tv > 150.0:
+                        tv = tv - 273.15
+                    d_temp = max(-4.0, min(4.0, (tv - 37.0) / 10.0))
+                    break
 
         # 3. Incubation / assay time: canonical 1.0 h -> 0.0 (explicit 0.0 -> 1e-3 h = -3.0)
         d_time = 0.0
@@ -4736,6 +4786,8 @@ class ContinuousAssayModulator(nn.Module):
         *,
         device: torch.device,
         dtype: torch.dtype,
+        strip_temperature: bool = False,
+        strip_temperature_mask: Sequence[bool] | None = None,
     ) -> torch.Tensor:
         """Vectorized continuous assay modulation across a batch (0 GPU ops when all canonical)."""
         n = len(ctxs)
@@ -4745,7 +4797,12 @@ class ContinuousAssayModulator(nn.Module):
         nz_idx: list[int] = []
         nz_vecs: list[tuple[float, float, float, float, float]] = []
         for i, c in enumerate(ctxs):
-            v = self.extract_normalized_vector(c)
+            st_i = (
+                bool(strip_temperature_mask[i])
+                if strip_temperature_mask is not None
+                else bool(strip_temperature)
+            )
+            v = self.extract_normalized_vector(c, strip_temperature=st_i)
             if v != (0.0, 0.0, 0.0, 0.0, 0.0):
                 nz_idx.append(i)
                 nz_vecs.append(v)
@@ -5283,8 +5340,16 @@ class OutputTypeEmbedder(nn.Module):
         *,
         device: torch.device,
         dtype: torch.dtype,
+        strip_temperature: bool = False,
+        strip_temperature_mask: Sequence[bool] | None = None,
     ) -> torch.Tensor:
-        return self.continuous_mod.forward_contexts(ctxs, device=device, dtype=dtype)
+        return self.continuous_mod.forward_contexts(
+            ctxs,
+            device=device,
+            dtype=dtype,
+            strip_temperature=strip_temperature,
+            strip_temperature_mask=strip_temperature_mask,
+        )
 
     def embed_precursor_charges_batch(
         self,
@@ -6780,6 +6845,27 @@ class PrestoV8(nn.Module):
             self.hl_kd_slope_raw = None
             self.hl_kd_center = None
             self.hl_kd_center_open = None
+
+        # Optional thermodynamic thermal-stability anchor coupling Td50/Tm <-> half_life <-> Kd
+        # and learnable two-state Boltzmann melt transition width tau_m (deg C):
+        # Td50 = 50 + softplus(td50_hl_slope_raw) * (log10_hl - td50_hl_center) + bounded_residual
+        # log S_rel(T) = log_sigmoid((Tm - T) / tau_m) - log_sigmoid((Tm - 37) / tau_m)
+        if self.config.thermodynamic_thermal_anchor:
+            self.td50_hl_slope_raw: nn.Parameter | None = nn.Parameter(
+                torch.tensor(math.log(math.expm1(8.0)))
+            )
+            self.td50_hl_center: nn.Parameter | None = nn.Parameter(torch.tensor(1.5))
+            self.td50_hl_center_open: nn.Parameter | None = (
+                nn.Parameter(torch.tensor(2.0)) if self.config.openness_gated_pres_ctx else None
+            )
+            self.thermal_melt_tau_raw: nn.Parameter | None = nn.Parameter(
+                torch.tensor(math.log(math.expm1(3.0)))
+            )
+        else:
+            self.td50_hl_slope_raw = None
+            self.td50_hl_center = None
+            self.td50_hl_center_open = None
+            self.thermal_melt_tau_raw = None
 
         # Optional Wave D unified biophysical recognition supply anchor (eliminates exogenous vs
         # endogenous latent-space cliff while anchoring T-cell response to detached Kd / Pres)
@@ -9153,6 +9239,7 @@ class PrestoV8(nn.Module):
                 )
                 ms_cont_idx: list[int] = []
                 ms_cont_ctxs: list[Any] = []
+                ms_cont_strip_temp: list[bool] = []
                 row_eff_charges = []
                 for r_i, r in enumerate(rows):
                     if r.endpoint.startswith(
@@ -9160,6 +9247,11 @@ class PrestoV8(nn.Module):
                     ):
                         ms_cont_idx.append(r_i)
                         ms_cont_ctxs.append(r.context)
+                        # Sample/lysate heating temp on pMHC elution rows denatures the pMHC complex
+                        # (Stage 1/3 Boltzmann survival), NEVER MHC-free LC-MS flyability (Stage 4)!
+                        ms_cont_strip_temp.append(
+                            r.endpoint.startswith(("elution_", "cellular_quantity:")) or bool(r.mhc)
+                        )
                     z_chg = _extract_precursor_charge(r)
                     if (
                         z_chg is not None
@@ -9171,7 +9263,10 @@ class PrestoV8(nn.Module):
                     row_eff_charges.append(z_chg)
                 if ms_cont_idx:
                     ms_c_sub = self.output_types.embed_continuous_batch(
-                        ms_cont_ctxs, device=dev, dtype=dt
+                        ms_cont_ctxs,
+                        device=dev,
+                        dtype=dt,
+                        strip_temperature_mask=ms_cont_strip_temp,
                     )
                     e_ms_mod = e_ms_mod.index_add(
                         0,
@@ -9269,9 +9364,23 @@ class PrestoV8(nn.Module):
         c_pres_weights: torch.Tensor | None = None
         c_obs_mu: torch.Tensor | None = None
         erap_kd_center_out: torch.Tensor | None = None
+        row_thermal_temp_c: torch.Tensor | None = None
+        row_thermal_log_survival: torch.Tensor | None = None
         dock_unique: dict[str, torch.Tensor] = {}
 
         if n_cands > 0:
+            if collated is not None:
+                row_thermal_temp_c = collated.assays.row_thermal_temp_c
+            else:
+                raw_temps = [
+                    ContinuousAssayModulator.extract_temperature_c(r.context) for r in rows
+                ]
+                if any(t is not None and abs(t - 37.0) > 1e-3 for t in raw_temps):
+                    row_thermal_temp_c = torch.tensor(
+                        [float("nan") if t is None else float(t) for t in raw_temps],
+                        device=dev,
+                        dtype=torch.float32,
+                    )
             if collated is not None and collated.binding.cand_row_t is not None:
                 cand_row_t = collated.binding.cand_row_t
                 cand_pair_t = collated.binding.cand_pair_t
@@ -9539,6 +9648,29 @@ class PrestoV8(nn.Module):
                 c_pres_phys = self._apply_bag_langmuir_floor(c_pres_phys_spec, dtype=dt)
             else:
                 c_pres_mu = c_pres_spec
+            # Stage 1/3 two-state Boltzmann pMHC thermal survival S_rel(p, m; T) relative to 37 C
+            # (0 GPU ops when all rows are 37 C or untagged; never capped by background floor!)
+            c_thermal_log_surv, row_thermal_log_survival, w_p_therm = (
+                self._apply_thermal_survival_to_bag(
+                    row_thermal_temp_c=row_thermal_temp_c,
+                    cand_row_t=cand_row_t,
+                    cand_pair_t=cand_pair_t,
+                    cand_m4_t=cand_m4_t,
+                    c_pres_agg=c_pres_agg,
+                    bag_cnt=bag_cnt,
+                    n_bags=n,
+                    binding_outputs=binding_outputs,
+                    mhc_ectodomain_state=mhc_ectodomain_state,
+                    dtype=dt,
+                )
+            )
+            if c_thermal_log_surv is not None and row_thermal_log_survival is not None:
+                bag_p = bag_p + row_thermal_log_survival
+                c_pres_mu = c_pres_mu + c_thermal_log_surv
+                if c_pres_phys is not None:
+                    c_pres_phys = c_pres_phys + c_thermal_log_surv
+                if w_p_therm is not None:
+                    w_p = w_p_therm
             # Stage 4b: Exact additive MS log-odds factorization (100% elution grads -> pres!)
             c_ms_mu = ms_flyability_logit.index_select(0, cand_row_t)
             c_obs_mu = c_pres_mu + c_ms_mu
@@ -9555,12 +9687,15 @@ class PrestoV8(nn.Module):
                     "c_pres_locus_bias": c_pres_locus_bias,
                     "c_pres_weights": c_pres_weights,
                     "row_cand_spans": row_cand_spans,
+                    "row_thermal_log_survival": row_thermal_log_survival,
                 }
             bag_pp, _ = _aggregate_allele_bag_logits(
                 c_pres_phys_agg, cand_row_t, n, bag_cnt, agg_mode
             )
             if use_bag_langmuir:
                 bag_pp = self._apply_bag_langmuir_floor(bag_pp, dtype=dt)
+            if row_thermal_log_survival is not None:
+                bag_pp = bag_pp + row_thermal_log_survival
             surface_presentation_phys_logit = torch.where(
                 bag_cnt > 0.5, bag_pp.to(dtype=dt), surface_presentation_phys_logit
             )
@@ -9590,7 +9725,12 @@ class PrestoV8(nn.Module):
                         row_best_sf[r_i] = s0
             else:
                 c_kd_det = kd_u_mu.index_select(0, cand_pair_t).detach()
-                c_sf_det = c_pres_agg.detach()
+                c_sf_src = (
+                    c_pres_agg + c_thermal_log_surv
+                    if c_thermal_log_surv is not None
+                    else c_pres_agg
+                )
+                c_sf_det = c_sf_src.detach()
                 both_np = torch.stack([c_kd_det.float(), c_sf_det.float()], dim=0).cpu().numpy()
                 kd_np, sf_np = both_np[0], both_np[1]
                 for r_i, (s0, s1) in enumerate(row_cand_spans):
@@ -10521,6 +10661,7 @@ class PrestoV8(nn.Module):
             "receptor_recognition_candidates": receptor_recognition_candidates,
             "erap_row_kinetics": erap_row_kinetics,
             "erap_kd_center": erap_kd_center_out,
+            "row_thermal_log_survival": row_thermal_log_survival,
             **(
                 {
                     "_sb_cache": {
@@ -10542,6 +10683,7 @@ class PrestoV8(nn.Module):
                         "row_ms_assays": (
                             tuple(r.context.ms_assay for r in rows) if collated is None else None
                         ),
+                        "row_thermal_temp_c": row_thermal_temp_c,
                         "z_enzyme": z_enzyme,
                         "e_proc_canon_t": e_proc_canon_t,
                         "b_proc_canon_t": b_proc_canon_t,
@@ -11188,6 +11330,32 @@ class PrestoV8(nn.Module):
         use_bag_langmuir_neg = self._uses_bag_level_langmuir_floor()
         if use_bag_langmuir_neg:
             bag_p_neg = self._apply_bag_langmuir_floor(bag_p_neg, dtype=dt)
+        cached_temps = cache.get("row_thermal_temp_c")
+        if isinstance(cached_temps, torch.Tensor):
+            slot_temp_c = (
+                cached_temps.index_select(0, sb_d.pos_row_indices)
+                .unsqueeze(1)
+                .expand(n_pos, k_neg)
+                .reshape(n_slots)
+            )
+            _, bag_shift_neg, _ = self._apply_thermal_survival_to_bag(
+                row_thermal_temp_c=slot_temp_c,
+                cand_row_t=flat_slot,
+                cand_pair_t=p_pair.index_select(0, sb_d.cand_pres_idx),
+                cand_m4_t=p_m4.index_select(0, sb_d.cand_pres_idx),
+                c_pres_agg=cand_pres_agg,
+                bag_cnt=bag_cnt,
+                n_bags=n_slots,
+                binding_outputs={
+                    "z_bind": z_bind_u,
+                    "log10_kd": kd_u_mu,
+                    "pair_open_prob": pair_op,
+                },
+                mhc_ectodomain_state=mhc_ecto_u,
+                dtype=dt,
+            )
+            if bag_shift_neg is not None:
+                bag_p_neg = bag_p_neg + bag_shift_neg
         neg_pres_logits = bag_p_neg.to(dtype=dt).view(n_pos, k_neg)
         neg_ms_logits = ms_det_dms.index_select(0, sb_d.pos_neg_dms_idx.reshape(-1)).view(
             n_pos, k_neg
@@ -11713,6 +11881,130 @@ class PrestoV8(nn.Module):
             center = (1.0 - op_w) * center + op_w * self.hl_kd_center_open.to(device=dev, dtype=dt)
         return -slope * (kd_c - center) + delta_kin
 
+    def _thermal_melt_tau(self, *, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        """Two-state Boltzmann thermal unfolding transition width ``tau_m`` (deg C, >= 1.0)."""
+        if self.thermal_melt_tau_raw is not None:
+            return (1.0 + F.softplus(self.thermal_melt_tau_raw.float())).to(
+                device=device, dtype=dtype
+            )
+        return torch.tensor(4.0, device=device, dtype=dtype)
+
+    def _apply_thermodynamic_thermal(
+        self,
+        td_raw: torch.Tensor,
+        z_b: torch.Tensor,
+        *,
+        boltzmann_fe: torch.Tensor | None = None,
+        kd_canon_mu: torch.Tensor | None = None,
+        open_prob: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Anchor ``Td50`` (deg C) to ``log10(half_life)`` (and thus ``-log10(Kd)``) + residual.
+
+        Closes the cross-assay stability chain ``Kd <-> half_life <-> Td50 <-> Tm`` so thermal
+        denaturation (DSC, DSF, Jappe Td50, ZenoSWATH-DIA temperature ramps) transfers directly
+        to/from kinetic dissociation half-life and equilibrium affinity.
+        """
+        if (
+            not self.config.thermodynamic_thermal_anchor
+            or self.td50_hl_slope_raw is None
+            or self.td50_hl_center is None
+        ):
+            return td_raw * 25.0 + 50.0
+        dev, dt = td_raw.device, td_raw.dtype
+        e_hl = self.output_types.embed_canonical("half_life", device=dev, dtype=dt)
+        b_hl = self.output_types.prior_bias("half_life", device=dev, dtype=dt)
+        e_hl_in = e_hl.unsqueeze(0).expand(z_b.size(0), -1) if z_b.ndim == 2 else e_hl
+        hl_raw, _ = self.readout(z_b, e_hl_in, prior_bias=b_hl)
+        hl_c = self._apply_thermodynamic_half_life(
+            hl_raw,
+            z_b,
+            b_hl,
+            boltzmann_fe=boltzmann_fe,
+            kd_canon_mu=kd_canon_mu,
+            open_prob=open_prob,
+        )
+        slope = F.softplus(self.td50_hl_slope_raw).to(device=dev, dtype=dt)
+        center = self.td50_hl_center.to(device=dev, dtype=dt)
+        if self.td50_hl_center_open is not None and open_prob is not None:
+            op_w = _hard_deadzone_open_gate(open_prob.detach().to(device=dev, dtype=dt))
+            center = (1.0 - op_w) * center + op_w * self.td50_hl_center_open.to(
+                device=dev, dtype=dt
+            )
+        bound = float(self.config.thermal_residual_bound)
+        raw_c = td_raw * 25.0
+        delta_therm = bound * torch.tanh(raw_c / bound) if bound > 0.0 else raw_c
+        return 50.0 + slope * (hl_c - center) + delta_therm
+
+    def _apply_thermal_survival_to_bag(
+        self,
+        *,
+        row_thermal_temp_c: torch.Tensor | None,
+        cand_row_t: torch.Tensor,
+        cand_pair_t: torch.Tensor,
+        cand_m4_t: torch.Tensor,
+        c_pres_agg: torch.Tensor,
+        bag_cnt: torch.Tensor,
+        n_bags: int,
+        binding_outputs: Mapping[str, Any],
+        mhc_ectodomain_state: torch.Tensor,
+        dtype: torch.dtype,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        """Compute reference-normalized two-state Boltzmann pMHC thermal log-survival at ``T``.
+
+        For each candidate ``(p, m)`` at temperature ``T`` (deg C):
+            ``log S_rel(p, m; T) = log sigma((Tm(p, m) - T) / tau_m)
+                                   - log sigma((Tm(p, m) - 37.0) / tau_m)``
+        Exact ``0.0`` (and 0 GPU ops) when all rows are at physiological ``37 C`` or untagged.
+        For multi-allele bags, returns the exact population-weighted log survival shift
+        ``log(sum_a w_a(37 C) * S_rel(p, a; T))`` independent of any Langmuir background floor.
+        """
+        if row_thermal_temp_c is None or cand_row_t.numel() == 0:
+            return None, None, None
+        dev = c_pres_agg.device
+        c_temp = row_thermal_temp_c.to(device=dev, dtype=torch.float32).index_select(0, cand_row_t)
+        c_active = torch.isfinite(c_temp) & ((c_temp - 37.0).abs() > 1e-3)
+        if not bool(c_active.any().item()):
+            return None, None, None
+        act_idx = torch.nonzero(c_active, as_tuple=False).squeeze(-1)
+        k_act = int(act_idx.numel())
+        pi_act = cand_pair_t.index_select(0, act_idx)
+        mi_act = cand_m4_t.index_select(0, act_idx)
+        pair_op = binding_outputs.get("pair_open_prob")
+        op_act = (
+            pair_op.detach().index_select(0, pi_act) if isinstance(pair_op, torch.Tensor) else None
+        )
+        pair_bfe = binding_outputs.get("boltzmann_fe")
+        bfe_act = pair_bfe.index_select(0, pi_act) if isinstance(pair_bfe, torch.Tensor) else None
+        kd_all = binding_outputs.get("log10_kd")
+        kd_act = kd_all.index_select(0, pi_act) if isinstance(kd_all, torch.Tensor) else None
+        tm_act, _ = self._predict_binding_or_stability_batch(
+            ["tm"] * k_act,
+            binding_outputs["z_bind"].index_select(0, pi_act),
+            mhc_ectodomain_state.index_select(0, mi_act),
+            assay_methods=[None] * k_act,
+            contexts=[None] * k_act,
+            open_prob=op_act,
+            boltzmann_fe=bfe_act,
+            kd_canon_mu=kd_act,
+        )
+        tau_m = self._thermal_melt_tau(device=dev, dtype=torch.float32)
+        t_act = c_temp.index_select(0, act_idx)
+        tm_f = tm_act.float()
+        surv_act = F.logsigmoid((tm_f - t_act) / tau_m) - F.logsigmoid((tm_f - 37.0) / tau_m)
+        c_surv = torch.zeros((int(cand_row_t.numel()),), device=dev, dtype=torch.float32)
+        c_surv = c_surv.index_copy(0, act_idx, surv_act)
+
+        lse_37, _ = _segment_logsumexp_and_softmax(c_pres_agg.float(), cand_row_t, n_bags)
+        lse_t, w_t = _segment_logsumexp_and_softmax(c_pres_agg.float() + c_surv, cand_row_t, n_bags)
+        bag_has_temp = torch.zeros((n_bags,), device=dev, dtype=torch.bool).index_put_(
+            (cand_row_t.index_select(0, act_idx),),
+            torch.ones((k_act,), device=dev, dtype=torch.bool),
+        )
+        bag_shift = torch.where(
+            bag_has_temp & (bag_cnt > 0.5), lse_t - lse_37, torch.zeros_like(lse_37)
+        )
+        return c_surv.to(dtype=dtype), bag_shift.to(dtype=dtype), w_t.to(dtype=dtype)
+
     def _encode_core_rel_tcr_surface(
         self,
         peptides: Sequence[str],
@@ -11912,7 +12204,12 @@ class PrestoV8(nn.Module):
         if not _z_decoded:
             z_b = self._decode_binding_latent(z_b)
         mod_b = float(self.config.binding_mod_bound)
-        e_cont = self.output_types.embed_continuous_batch(contexts, device=dev, dtype=dt)
+        e_cont = self.output_types.embed_continuous_batch(
+            contexts,
+            device=dev,
+            dtype=dt,
+            strip_temperature_mask=[ep in ("tm", "td50") for ep in endpoints],
+        )
 
         if not self.config.distinct_binding_assay_heads:
             e_t = torch.stack(
@@ -11953,7 +12250,14 @@ class PrestoV8(nn.Module):
                 is_c = torch.tensor(
                     [ep in ("tm", "td50") for ep in endpoints], dtype=torch.bool, device=dev
                 )
-                mu_v = torch.where(is_c, mu_v * 25.0 + 50.0, mu_v)
+                td_anchored = self._apply_thermodynamic_thermal(
+                    mu_v,
+                    z_b,
+                    boltzmann_fe=boltzmann_fe,
+                    kd_canon_mu=kd_canon_mu,
+                    open_prob=open_prob,
+                )
+                mu_v = torch.where(is_c, td_anchored, mu_v)
             return mu_v, lv_v
 
         # Distinct physical binding & stability heads: partition into compact vectorized groups
@@ -12193,15 +12497,23 @@ class PrestoV8(nn.Module):
             e_am = self.output_types.embed_assay_methods_batch(
                 [assay_methods[i] for i in g_td50], device=dev, dtype=dt
             )
+            zb_td = z_b.index_select(0, ii)
             td_mu, td_lv = self.readout(
-                z_b.index_select(0, ii),
+                zb_td,
                 e_td,
                 e_am + e_cont.index_select(0, ii),
                 mod_bound=mod_b,
                 prior_bias=b_td,
             )
+            td_c = self._apply_thermodynamic_thermal(
+                td_mu,
+                zb_td,
+                boltzmann_fe=boltzmann_fe.index_select(0, ii) if boltzmann_fe is not None else None,
+                kd_canon_mu=kd_canon_mu.index_select(0, ii) if kd_canon_mu is not None else None,
+                open_prob=open_prob.index_select(0, ii) if open_prob is not None else None,
+            )
             idx_parts.append(g_td50)
-            mu_parts.append(td_mu * 25.0 + 50.0)
+            mu_parts.append(td_c)
             lv_parts.append(td_lv)
 
         if g_tm:
@@ -12212,6 +12524,9 @@ class PrestoV8(nn.Module):
                 z_m.index_select(0, ii),
                 assay_methods=[assay_methods[i] for i in g_tm],
                 contexts=[contexts[i] for i in g_tm],
+                open_prob=open_prob.index_select(0, ii) if open_prob is not None else None,
+                boltzmann_fe=boltzmann_fe.index_select(0, ii) if boltzmann_fe is not None else None,
+                kd_canon_mu=kd_canon_mu.index_select(0, ii) if kd_canon_mu is not None else None,
                 _z_decoded=True,
             )
             e_tm = (
@@ -12836,6 +13151,7 @@ class PrestoV8(nn.Module):
             # Presentation panel (APC surface presentation + paradigm-distinct MS intensities)
             p_mu_i = b["row_pres_mu"][i]
             p_lv_i = b["row_pres_log_var"][i]
+            therm_s_all = b.get("row_thermal_log_survival")
             panel["presentation"] = {
                 "surface_presentation": (p_mu_i, p_lv_i),
                 "surface_presentation_physics": (b["row_log_n_surface_physics"][i], p_lv_i),
@@ -12850,6 +13166,11 @@ class PrestoV8(nn.Module):
                 ),
                 "elution_intensity_targeted": self._combine_elution_intensity(
                     p_mu_i, p_lv_i, ms_int_targ[0][i], ms_int_targ[1][i], "targeted"
+                ),
+                **(
+                    {"thermal_log_survival": therm_s_all[i]}
+                    if isinstance(therm_s_all, torch.Tensor)
+                    else {}
                 ),
             }
 

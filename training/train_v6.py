@@ -1286,6 +1286,52 @@ def _make_control_observation(row: Observation, contrast: dict[str, Any]) -> Obs
         ctrl_kwargs["preparation"] = dict(contrast["control_preparation"])
         if isinstance(contrast.get("control_preparation_units"), dict):
             ctrl_kwargs["preparation_units"] = dict(contrast["control_preparation_units"])
+    raw_ctrl_temp = contrast.get("control_temp_c", contrast.get("control_temperature_c"))
+    if isinstance(raw_ctrl_temp, (int, float)) and math.isfinite(float(raw_ctrl_temp)):
+        ctrl_prep = dict(ctrl_kwargs.get("preparation", ctx.preparation) or {})
+        for tk in (
+            "thermal_temp_c",
+            "melt_temp_c",
+            "temperature_c",
+            "temp_c",
+            "temperature",
+            "temp",
+        ):
+            ctrl_prep.pop(tk, None)
+        ctrl_prep["temp_c"] = float(raw_ctrl_temp)
+        ctrl_kwargs["preparation"] = ctrl_prep
+        if ctx.acquisition:
+            ctrl_acq = {
+                k: v
+                for k, v in ctx.acquisition.items()
+                if str(k).strip().lower()
+                not in (
+                    "thermal_temp_c",
+                    "melt_temp_c",
+                    "temperature_c",
+                    "temp_c",
+                    "temperature",
+                    "temp",
+                    "assay_temp",
+                )
+            }
+            ctrl_kwargs["acquisition"] = ctrl_acq
+        if ctx.observation:
+            ctrl_obs = {
+                k: v
+                for k, v in ctx.observation.items()
+                if str(k).strip().lower()
+                not in (
+                    "thermal_temp_c",
+                    "melt_temp_c",
+                    "temperature_c",
+                    "temp_c",
+                    "temperature",
+                    "temp",
+                    "assay_temp",
+                )
+            }
+            ctrl_kwargs["observation"] = ctrl_obs
     # Clear perturbed-arm overrides so control represents the explicit control arm
     ctrl_ctx = replace(ctx, **ctrl_kwargs)
     raw_ctrl_mhc = contrast.get("control_mhc")

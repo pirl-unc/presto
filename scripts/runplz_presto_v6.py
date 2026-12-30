@@ -2941,6 +2941,8 @@ def run_presto_v6(
     use_streamlined_groove_surface: bool = False,
     thermodynamic_half_life_anchor: bool = False,
     half_life_kinetic_residual_bound: float = 1.5,
+    thermodynamic_thermal_anchor: bool = False,
+    thermal_residual_bound: float = 15.0,
     recog_supply_anchor: bool = False,
     recog_peptide_tcr_surface: bool = False,
     recog_pep_surface_bound: float = 0.0,
@@ -3316,6 +3318,10 @@ def run_presto_v6(
         extra_id_cfg["thermo_hl"] = True
         if abs(float(half_life_kinetic_residual_bound) - 1.5) > 1e-6:
             extra_id_cfg["hl_kin_b"] = float(half_life_kinetic_residual_bound)
+    if bool(thermodynamic_thermal_anchor):
+        extra_id_cfg["thermo_tm"] = True
+        if abs(float(thermal_residual_bound) - 15.0) > 1e-6:
+            extra_id_cfg["tm_res_b"] = float(thermal_residual_bound)
     if bool(recog_supply_anchor):
         extra_id_cfg["recog_sup"] = True
     if bool(recog_peptide_tcr_surface):
@@ -6075,6 +6081,8 @@ def run_presto_v6(
             use_streamlined_groove_surface=bool(use_streamlined_groove_surface),
             thermodynamic_half_life_anchor=bool(thermodynamic_half_life_anchor),
             half_life_kinetic_residual_bound=float(half_life_kinetic_residual_bound),
+            thermodynamic_thermal_anchor=bool(thermodynamic_thermal_anchor),
+            thermal_residual_bound=float(thermal_residual_bound),
             recog_supply_anchor=bool(recog_supply_anchor),
             recog_peptide_tcr_surface=bool(recog_peptide_tcr_surface),
             recog_pep_surface_bound=float(recog_pep_surface_bound),
@@ -8418,6 +8426,8 @@ def main(
     use_streamlined_groove_surface: bool = False,
     thermodynamic_half_life_anchor: bool = False,
     half_life_kinetic_residual_bound: float = 1.5,
+    thermodynamic_thermal_anchor: bool = False,
+    thermal_residual_bound: float = 15.0,
     recog_supply_anchor: bool = False,
     recog_peptide_tcr_surface: bool = False,
     recog_pep_surface_bound: float = 0.0,
@@ -8640,6 +8650,8 @@ def main(
         use_streamlined_groove_surface=use_streamlined_groove_surface,
         thermodynamic_half_life_anchor=thermodynamic_half_life_anchor,
         half_life_kinetic_residual_bound=half_life_kinetic_residual_bound,
+        thermodynamic_thermal_anchor=thermodynamic_thermal_anchor,
+        thermal_residual_bound=thermal_residual_bound,
         recog_supply_anchor=recog_supply_anchor,
         recog_peptide_tcr_surface=recog_peptide_tcr_surface,
         recog_pep_surface_bound=recog_pep_surface_bound,

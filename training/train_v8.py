@@ -323,6 +323,9 @@ def _row_precision_weight(row: Observation) -> float:
     n_rep = prov.get("n_replicates")
     if isinstance(n_rep, (int, float)) and n_rep > 1:
         base *= min(2.5, math.sqrt(float(n_rep)))
+    pep = prov.get("pep")
+    if isinstance(pep, (int, float)) and math.isfinite(float(pep)) and 0.0 <= float(pep) <= 1.0:
+        base *= max(0.05, min(1.0, 1.0 - float(pep)))
     return base
 
 
@@ -664,6 +667,8 @@ def _build_v8_plan(
         elif ep.startswith("elution_quantity:"):
             qc = _qualifier_code(row.qualifier)
             qgk = _quant_abund_group_key(row)
+            if bool(prov.get("calibrated_tobit")) and row.value is not None:
+                qabund_cal_w += w
             qa_q.append(qc)
             qa_lod_g.append(qgk)
             if qc == 0:
@@ -1180,6 +1185,11 @@ def _compute_v8_chunk(
         elif ep.startswith("elution_quantity:"):
             qc = _qualifier_code(row.qualifier)
             qgk = _quant_abund_group_key(row)
+            if bool(prov.get("calibrated_tobit")) and row.value is not None:
+                qa_cal_i.append(idx)
+                qa_cal_y.append(float(row.value))
+                qa_cal_q.append(qc)
+                qa_cal_w.append(w)
             qa_lod_i.append(idx)
             qa_lod_q.append(qc)
             qa_lod_g.append(qgk)
@@ -4873,6 +4883,9 @@ def _classify_v8_param(
         "presentation_basal_logit",
         "hl_kd_slope",
         "hl_kd_center",
+        "td50_hl_slope",
+        "td50_hl_center",
+        "thermal_melt_tau",
         "recog_kd_slope",
         "recog_kd_center",
         "recog_proc_lift_scale",

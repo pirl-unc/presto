@@ -197,6 +197,7 @@ class CollatedAssayInputs:
     ms_charge_nz_feats: torch.Tensor | None  # (Kc, 4) float32
     row_eff_charges: tuple[int | None, ...]
     im_phys_feats: torch.Tensor | None  # (N_im, 7) float32 aligned with groups.ms_ion_mobility_rows
+    row_thermal_temp_c: torch.Tensor | None = None  # (N,) float32 (NaN absent; None if all 37 C)
 
     def to(self, device: torch.device | str, *, non_blocking: bool = False) -> CollatedAssayInputs:
         return CollatedAssayInputs(
@@ -217,6 +218,7 @@ class CollatedAssayInputs:
             ms_charge_nz_feats=_to_dev(self.ms_charge_nz_feats, device, non_blocking=non_blocking),
             row_eff_charges=self.row_eff_charges,
             im_phys_feats=_to_dev(self.im_phys_feats, device, non_blocking=non_blocking),
+            row_thermal_temp_c=_to_dev(self.row_thermal_temp_c, device, non_blocking=non_blocking),
         )
 
 
@@ -498,6 +500,8 @@ def collate_observations_to_v8_batch(
     ms_chg_idx_l: list[int] = []
     ms_chg_feats_l: list[tuple[float, float, float, float]] = []
     row_eff_charges: list[int | None] = []
+    row_thermal_temps = np.full((n,), np.nan, dtype=np.float32)
+    has_non37_temp = False
     chg_drop_p = float(cfg.charge_dropout_p) if is_train else 0.0
 
     # Candidate MHC deduplication
@@ -692,6 +696,11 @@ def collate_observations_to_v8_batch(
             ctx_aux_bag.extend(resolve_enzyme_sequences(eff_enz))
         row_enz_ids[i] = ei
         row_proc_head_ids[i] = 2 if is_tap_ic50 else (1 if is_tap_bin else 0)
+        t_row = ContinuousAssayModulator.extract_temperature_c(ctx)
+        if t_row is not None:
+            row_thermal_temps[i] = float(t_row)
+            if abs(t_row - 37.0) > 1e-3:
+                has_non37_temp = True
 
         if not surface_only:
             if row.endpoint in (
@@ -719,7 +728,12 @@ def collate_observations_to_v8_batch(
                 ms_assay_uniq_keys.append(ma_key)
             row_ms_assay_ids[i] = mi_k
             if row.endpoint.startswith(("ms_", "elution_", "bulk_", "digest_", "untyped_mhc_ms")):
-                ms_vec = ContinuousAssayModulator.extract_normalized_vector(ctx)
+                strip_t_ms = row.endpoint.startswith(("elution_", "cellular_quantity:")) or bool(
+                    row.mhc
+                )
+                ms_vec = ContinuousAssayModulator.extract_normalized_vector(
+                    ctx, strip_temperature=strip_t_ms
+                )
                 if ms_vec != (0.0, 0.0, 0.0, 0.0, 0.0):
                     ms_cont_idx_l.append(i)
                     ms_cont_feats_l.append(ms_vec)
@@ -1104,6 +1118,9 @@ def collate_observations_to_v8_batch(
             ),
             row_eff_charges=tuple(row_eff_charges),
             im_phys_feats=im_phys_t,
+            row_thermal_temp_c=(
+                _pin(torch.from_numpy(row_thermal_temps), pin_memory) if has_non37_temp else None
+            ),
         ),
         binding=CollatedBindingPairs(
             n_cands=n_cands,

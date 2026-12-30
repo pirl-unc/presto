@@ -1,0 +1,369 @@
+"""Unit tests for pMHC Boltzmann thermal survival, DIA melts, and Td50<->half_life<->Kd coupling."""
+
+from __future__ import annotations
+
+import math
+
+import torch
+
+from presto.data.modular import Context, MHCInput, Observation
+from presto.data.tensor_batch import collate_observations_to_v8_batch
+from presto.models.ms_assay import canonicalize_ms_assay_context
+from presto.models.presto_v8 import ContinuousAssayModulator, PrestoV8, PrestoV8Config
+from presto.training.train_v6 import QUANT_CONTRAST_KEY, _make_control_observation
+from presto.training.train_v8 import (
+    _build_v8_plan,
+    _compute_v8_chunk,
+    _row_precision_weight,
+    build_v8_optimizer,
+    compute_v8_apc_contrast_loss,
+)
+
+# Mouse H-2Db and H-2Kb groove1/groove2 fragments (realistic diploid DC2.4 bag)
+_H2_DB_G1 = (
+    "GPHSMRYFETAVSRPGLEEPRYISVGYVDNKEFVRFDSDAENPRYEPRAPWMEQEGPEYWERETQKAKGQEQWFRVSLRNLLGYYNQSAG"
+)
+_H2_DB_G2 = (
+    "GSHTLQQMSGCDLGSDWRLLRGYLQFAYEGRDYIALNEDLKTWTAADMAAQITRRKWEQSGAAEHYKAYLEGECVEWLHRYLKNGNATLLR"
+)
+_H2_KB_G1 = (
+    "GPHSLRYFVTAVSRPGLGEPRYMEVGYVDDTEFVRFDSDAENPRYEPRARWMEQEGPEYWERETQKAKGNEQSFRVDLRTLLGYYNQSKG"
+)
+_H2_KB_G2 = (
+    "GSHTIQVISGCEVGSDGRLLRGYQQYAYDGCDYIALNEDLKTWTAADMAALITKHKWEQAGEAERLRAYLEGTCVEWLRRYLKNGNATLLR"
+)
+
+_MHC_DB = MHCInput(
+    groove1=_H2_DB_G1,
+    groove2=_H2_DB_G2,
+    mhc_class="I",
+    grooves_on_same_chain=True,
+    species1="mouse",
+    species2="mouse",
+)
+_MHC_KB = MHCInput(
+    groove1=_H2_KB_G1,
+    groove2=_H2_KB_G2,
+    mhc_class="I",
+    grooves_on_same_chain=True,
+    species1="mouse",
+    species2="mouse",
+)
+
+
+def _cfg(**overrides: object) -> PrestoV8Config:
+    kw: dict[str, object] = {
+        "d_model": 64,
+        "n_layers": 2,
+        "n_heads": 4,
+        "d_ff": 128,
+        "dropout": 0.0,
+        "q0_arch": "sliding_softpocket_fixed",
+        "groove_grid_mode": "binding_groove",
+        "unified_register_priors": True,
+        "direct_pocket_bilinear": True,
+        "direct_bilinear_rank": 8,
+        "dedicated_ms_encoder": True,
+        "detach_q5_upstream": True,
+        "physical_mz_im": True,
+        "sequence_pos_encoding": "rope",
+        "distinct_binding_assay_heads": True,
+        "thermodynamic_half_life_anchor": True,
+        "half_life_kinetic_residual_bound": 0.45,
+        "thermodynamic_thermal_anchor": True,
+        "thermal_residual_bound": 15.0,
+        "presentation_binding_model": "langmuir_occupancy",
+        "bag_agg_mode": "logsumexp",
+    }
+    kw.update(overrides)
+    return PrestoV8Config(**kw)  # type: ignore[arg-type]
+
+
+def _dia_obs(
+    obs_id: str,
+    peptide: str,
+    mhcs: tuple[MHCInput, ...],
+    *,
+    temp_c: float | None = None,
+    endpoint: str = "elution_quantity:precursor_quantity",
+    value: float | None = 10.0,
+    qualifier: str = "=",
+    provenance: dict[str, object] | None = None,
+) -> Observation:
+    prep = {"temp_c": float(temp_c)} if temp_c is not None else {}
+    ctx = Context(
+        preparation=prep,
+        ms_assay={
+            "acquisition_scheme": "zenoswath_dia",
+            "analyzer_family": "zenotof_7600",
+            "search_mode": "library_free_dia",
+            "rescoring_method": "diann_nn",
+        },
+    )
+    return Observation(
+        observation_id=obs_id,
+        source="pxd057919_dc24_thermostab",
+        endpoint=endpoint,
+        peptide=peptide,
+        mhc=mhcs,
+        value=value,
+        qualifier=qualifier,
+        context=ctx,
+        provenance=dict(provenance or {}),
+    )
+
+
+def test_zenoswath_dia_canonicalization_and_temperature_extraction() -> None:
+    canon = canonicalize_ms_assay_context(
+        {
+            "acquisition_scheme": "zenoswath_dia",
+            "analyzer_family": "zenotof_7600",
+            "rescoring_method": "diann_nn",
+            "search_mode": "library_free_dia",
+        }
+    )
+    assert canon["acquisition_scheme"] == "dia"
+    assert canon["analyzer_family"] == "qtof_medium_res"
+    assert canon["rescoring_method"] == "dl_neural_rescore"
+    assert canon["search_mode"] == "library_free_dia"
+
+    ctx_c = Context(preparation={"temp_c": 57.5})
+    ctx_k = Context(preparation={"temperature": 330.65}, preparation_units={"temperature": "K"})
+    assert ContinuousAssayModulator.extract_temperature_c(ctx_c) == 57.5
+    assert abs((ContinuousAssayModulator.extract_temperature_c(ctx_k) or 0.0) - 57.5) < 1e-4
+    v_full = ContinuousAssayModulator.extract_normalized_vector(ctx_c, strip_temperature=False)
+    v_strip = ContinuousAssayModulator.extract_normalized_vector(ctx_c, strip_temperature=True)
+    assert v_full[1] > 2.0 and v_strip[1] == 0.0
+
+
+def test_temperature_never_leaks_into_stage4_ms_flyability_and_melts_stage3_monotonically() -> None:
+    torch.manual_seed(7)
+    model = PrestoV8(_cfg())
+    model.eval()
+    # Give non-zero weights to continuous_mod so any temperature leak into Stage 4 would show up!
+    with torch.no_grad():
+        model.output_types.continuous_mod.w_lin.weight.fill_(0.25)
+        model.output_types.continuous_mod.w_out.weight.fill_(0.15)
+
+    temps = [None, 37.0, 45.0, 55.0, 65.0, 73.0]
+    rows = [
+        _dia_obs(f"t_{i}", "SIINFEKL", (_MHC_DB, _MHC_KB), temp_c=t, value=10.0)
+        for i, t in enumerate(temps)
+    ]
+
+    with torch.no_grad():
+        out_eager = model.forward_batch(rows)
+        coll = collate_observations_to_v8_batch(rows, model)
+        out_coll = model.forward_collated(coll)
+
+    # 1. Exact collated-vs-eager parity across Stage 3, Stage 4, and DIA elution intensity!
+    for key in (
+        "row_pres_mu",
+        "row_obs_mu",
+        "ms_flyability_score",
+        "primary_mu",
+        "row_thermal_log_survival",
+    ):
+        assert torch.allclose(out_eager[key], out_coll[key], atol=1e-5), f"Mismatch in {key}"
+
+    # 2. ZERO temperature leakage into Stage 4 MHC-free MS flyability on elution rows!
+    ms_mu = out_eager["ms_flyability_score"]
+    assert torch.allclose(ms_mu, ms_mu[0].expand_as(ms_mu), atol=1e-6)
+
+    # 3. Exact 0.0 shift between untagged (None) and physiological 37 C
+    assert abs(float(out_eager["row_pres_mu"][0] - out_eager["row_pres_mu"][1])) < 1e-6
+    assert abs(float(out_eager["row_thermal_log_survival"][0])) < 1e-6
+    assert abs(float(out_eager["row_thermal_log_survival"][1])) < 1e-6
+
+    # 4. Strictly monotone Boltzmann thermal melt across 37 -> 45 -> 55 -> 65 -> 73 C
+    #    on BOTH presentation logit and elution_quantity_dia!
+    pres_vals = out_eager["row_pres_mu"].tolist()
+    dia_vals = out_eager["primary_mu"].tolist()
+    surv_vals = out_eager["row_thermal_log_survival"].tolist()
+    for a, b in zip(pres_vals[1:-1], pres_vals[2:], strict=True):
+        assert a > b, f"Presentation did not melt monotonically: {pres_vals}"
+    for a, b in zip(dia_vals[1:-1], dia_vals[2:], strict=True):
+        assert a > b, f"DIA elution quantity did not melt monotonically: {dia_vals}"
+    assert surv_vals[-1] < -2.5, f"Expected steep thermal melt at 73 C, got {surv_vals}"
+
+    # 5. Pure MHC-free ms_quantity:retention_time keeps d_temp (column temp affects LC-RT)
+    rt_37 = _dia_obs("rt37", "SIINFEKL", (), temp_c=37.0, endpoint="ms_quantity:retention_time")
+    rt_65 = _dia_obs("rt65", "SIINFEKL", (), temp_c=65.0, endpoint="ms_quantity:retention_time")
+    with torch.no_grad():
+        rt_out = model.forward_batch([rt_37, rt_65])
+        rt_coll = model.forward_collated(collate_observations_to_v8_batch([rt_37, rt_65], model))
+    assert torch.allclose(rt_out["primary_mu"], rt_coll["primary_mu"], atol=1e-5)
+    assert abs(float(rt_out["primary_mu"][0] - rt_out["primary_mu"][1])) > 1e-4
+
+    # 6. predict_panel exposes thermal_log_survival & keeps intrinsic Tm invariant to heating temp
+    panels = model.predict_panel([rows[1], rows[-1]])
+    assert abs(float(panels[0]["presentation"]["thermal_log_survival"].detach())) < 1e-6
+    assert float(panels[1]["presentation"]["thermal_log_survival"].detach()) < -2.5
+    assert (
+        abs(
+            float(
+                panels[0]["stability"]["tm"][0].detach() - panels[1]["stability"]["tm"][0].detach()
+            )
+        )
+        < 1e-5
+    )
+
+
+def test_thermodynamic_thermal_anchor_couples_kd_half_life_td50_tm_and_survival() -> None:
+    torch.manual_seed(11)
+    model = PrestoV8(_cfg(thermodynamic_thermal_anchor=True))
+    model.eval()
+    zb = torch.randn(2, 64)
+    zm = torch.randn(2, 64)
+    # Peptide 0: tight binder (Kd = 10 nM -> log10_kd = 1.0); Peptide 1: weak (10 uM -> 4.0)
+    kd_pair = torch.tensor([1.0, 4.0])
+    with torch.no_grad():
+        hl, _ = model._predict_binding_or_stability_batch(
+            ["half_life", "half_life"],
+            zb,
+            zm,
+            assay_methods=[None, None],
+            contexts=[None, None],
+            kd_canon_mu=kd_pair,
+        )
+        td, _ = model._predict_binding_or_stability_batch(
+            ["td50", "td50"],
+            zb,
+            zm,
+            assay_methods=[None, None],
+            contexts=[None, None],
+            kd_canon_mu=kd_pair,
+        )
+        tm, _ = model._predict_binding_or_stability_batch(
+            ["tm", "tm"],
+            zb,
+            zm,
+            assay_methods=[None, None],
+            contexts=[None, None],
+            kd_canon_mu=kd_pair,
+        )
+    # Tighter Kd -> longer half-life -> higher Td50 -> higher Tm (physical stability chain!)
+    assert float(hl[0]) > float(hl[1]) + 1.0
+    assert float(td[0]) > float(td[1]) + 5.0
+    assert float(tm[0]) > float(tm[1]) + 5.0
+
+    # Verify scalar parameters are routed to AdamW (never Muon)
+    opt = build_v8_optimizer(model, optimizer_type="muon_adamw", lr=5e-4)
+    muon_ids = {id(p) for g in opt.muon.param_groups for p in g["params"]}
+    assert id(model.td50_hl_slope_raw) not in muon_ids
+    assert id(model.td50_hl_center) not in muon_ids
+    assert id(model.thermal_melt_tau_raw) not in muon_ids
+
+
+def test_paired_thermal_melt_contrast_tobit_backprops_to_stability_and_kd() -> None:
+    torch.manual_seed(19)
+    model = PrestoV8(_cfg(thermodynamic_thermal_anchor=True))
+    model.train()
+
+    # Exact melt measurement at 55 C vs 37 C + left-censored melted dropout at 73 C vs 37 C
+    r_exact = _dia_obs(
+        "melt_55",
+        "SIINFEKL",
+        (_MHC_DB, _MHC_KB),
+        temp_c=55.0,
+        endpoint="elution_observation",
+        value=1.0,
+        provenance={
+            QUANT_CONTRAST_KEY: {
+                "target_log2_fc": -1.0,
+                "fc_censor_status": "exact",
+                "calibration_mode": "thermal_melt_survival",
+                "control_temp_c": 37.0,
+                "weight": 0.99,
+            }
+        },
+    )
+    r_drop = _dia_obs(
+        "melt_73_drop",
+        "ASNENMETM",
+        (_MHC_DB, _MHC_KB),
+        temp_c=73.0,
+        endpoint="elution_observation",
+        value=0.0,
+        provenance={
+            QUANT_CONTRAST_KEY: {
+                "target_log2_fc": -4.0,
+                "fc_censor_status": "left_censored_loss",
+                "calibration_mode": "thermal_melt_survival",
+                "control_temp_c": 37.0,
+                "weight": 0.95,
+            }
+        },
+    )
+    # Control construction resets temp_c -> 37.0 cleanly
+    ctrl = _make_control_observation(r_exact, r_exact.provenance[QUANT_CONTRAST_KEY])
+    assert ContinuousAssayModulator.extract_temperature_c(ctrl.context) == 37.0
+
+    # Verify exact cancellation of baseline pres + MS flyability in paired contrast:
+    loss, metrics = compute_v8_apc_contrast_loss(model, [r_exact, r_drop])
+    assert loss is not None and torch.isfinite(loss)
+    assert metrics["apc_contrast_pairs"] == 2.0
+    loss.backward()
+
+    # Gradients MUST flow into melt width, Td50<->HL slope, HL<->Kd slope, and z_bind!
+    assert model.thermal_melt_tau_raw is not None and model.thermal_melt_tau_raw.grad is not None
+    assert float(model.thermal_melt_tau_raw.grad.abs()) > 0.0
+    assert model.td50_hl_slope_raw is not None and model.td50_hl_slope_raw.grad is not None
+    assert float(model.td50_hl_slope_raw.grad.abs()) > 0.0
+    assert model.hl_kd_slope_raw is not None and model.hl_kd_slope_raw.grad is not None
+    assert float(model.hl_kd_slope_raw.grad.abs()) > 0.0
+    # Zero gradient into MHC-free MS backbone from paired thermal melt contrast!
+    assert model.ms_backbone is not None
+    ms_grad_sum = sum(
+        float(p.grad.abs().sum()) for p in model.ms_backbone.parameters() if p.grad is not None
+    )
+    assert ms_grad_sum == 0.0
+
+
+def test_pep_confidence_weighting_and_calibrated_left_censored_elution_quantity() -> None:
+    r_high = _dia_obs(
+        "q1",
+        "SIINFEKL",
+        (_MHC_DB, _MHC_KB),
+        temp_c=37.0,
+        value=2.0,
+        qualifier="=",
+        provenance={"pep": 0.001, "calibrated_tobit": True, "run_group_id": "pxd_rep1"},
+    )
+    r_unc = _dia_obs(
+        "q2",
+        "ASNENMETM",
+        (_MHC_DB, _MHC_KB),
+        temp_c=65.0,
+        value=-3.0,
+        qualifier="<",
+        provenance={"pep": 0.25, "calibrated_tobit": True, "run_group_id": "pxd_rep1"},
+    )
+    assert abs(_row_precision_weight(r_high) - 0.999) < 1e-6
+    assert abs(_row_precision_weight(r_unc) - 0.75) < 1e-6
+
+    torch.manual_seed(23)
+    model = PrestoV8(_cfg(thermodynamic_thermal_anchor=True))
+    rows = [r_high, r_unc]
+    plan = _build_v8_plan(rows)
+    assert plan.qabund_cal_w > 0.0 and plan.qabund_lod_groups == 1
+    loss, metrics = _compute_v8_chunk(model, rows, plan)
+    assert torch.isfinite(loss) and math.isfinite(metrics["loss_quant_abundance"])
+    loss.backward()
+    assert model.td50_hl_slope_raw is not None and model.td50_hl_slope_raw.grad is not None
+    assert float(model.td50_hl_slope_raw.grad.abs()) > 0.0
+
+
+def test_legacy_checkpoint_strict_load_unchanged() -> None:
+    """Existing checkpoints without thermodynamic_thermal_anchor load with strict=True."""
+    legacy = PrestoV8(_cfg(thermodynamic_thermal_anchor=False))
+    sd = legacy.state_dict()
+    assert not any("td50_hl_" in k or "thermal_melt_tau" in k for k in sd)
+    reloaded = PrestoV8(_cfg(thermodynamic_thermal_anchor=False))
+    reloaded.load_state_dict(sd, strict=True)
+    # Even legacy checkpoints immediately apply fixed tau=4.0 C Boltzmann melt at T > 37 C
+    r37 = _dia_obs("l37", "SIINFEKL", (_MHC_DB,), temp_c=37.0)
+    r70 = _dia_obs("l70", "SIINFEKL", (_MHC_DB,), temp_c=70.0)
+    with torch.no_grad():
+        out = reloaded.forward_batch([r37, r70])
+    assert float(out["row_pres_mu"][0]) > float(out["row_pres_mu"][1]) + 1.0
