@@ -15,11 +15,6 @@ from presto.data.hitlist_normalizer import (
     tcell_pool_needs_curated_supplement,
 )
 from presto.data.modular import Component, Context, ContextAssertion, MHCInput, Observation
-from presto.models.binding_interfaces import (
-    MonotoneAlignmentDP,
-    PairformerLayer,
-    monotone_alignment_forward_backward,
-)
 from presto.models.execution_policy import (
     BindingComputePolicy,
     FixedBucketPadder,
@@ -54,43 +49,6 @@ def test_fixed_bucket_padder_alignment_and_grouping() -> None:
     assert x_pad.shape == (2, 8, 12, 88)
     assert torch.all(x_pad[..., 87] == -1e4)
     assert torch.equal(x_pad[..., :87], x)
-
-
-def test_pairformer_sdpa_padding_and_monotone_dp_exact_parity() -> None:
-    torch.manual_seed(7)
-    # Odd K=87 & odd L=11 -> verify PairformerLayer produces finite, pad-invariant outputs
-    layer = PairformerLayer(d_model=64, d_pair=16, n_heads=4, d_ff=128, dropout=0.0)
-    layer.eval()
-    h_p = torch.randn(3, 16, 64)
-    h_m = torch.randn(3, 87, 64)
-    z_pair = torch.randn(3, 16, 87, 16)
-    p_lens = torch.tensor([9, 11, 15])
-    p_pad = torch.arange(16).unsqueeze(0) >= p_lens.unsqueeze(1)
-    hp_out, hm_out, zp_out = layer(h_p, h_m, z_pair, p_pad)
-    assert hp_out.shape == (3, 16, 64)
-    assert hm_out.shape == (3, 87, 64)
-    assert zp_out.shape == (3, 16, 87, 16)
-    assert (
-        torch.isfinite(hp_out).all()
-        and torch.isfinite(hm_out).all()
-        and torch.isfinite(zp_out).all()
-    )
-    # Padding positions on h_p must remain strictly zero
-    assert torch.all(hp_out[0, 9:] == 0.0)
-
-    # MonotoneAlignmentDP module matches functional monotone_alignment_forward_backward identically
-    dp_mod = MonotoneAlignmentDP()
-    em = torch.randn(3, 16, 13)
-    tr = torch.zeros(3, 13, 13)
-    sp = torch.zeros(3, 13)
-    ap = torch.zeros(3, 13)
-    lz1, g13_1, g12_1 = monotone_alignment_forward_backward(
-        em, tr, p_lens, start_log_prior=sp, accept_log_prior=ap
-    )
-    lz2, g13_2, g12_2 = dp_mod(em, tr, p_lens, sp, ap)
-    assert torch.equal(lz1, lz2)
-    assert torch.equal(g13_1, g13_2)
-    assert torch.equal(g12_1, g12_2)
 
 
 def test_heteroscedastic_readout_compiled_core_exact_parity() -> None:
@@ -363,9 +321,7 @@ def test_length_bucketed_bilinear_prefiltered_hnm_preserves_lengths_and_diversit
         n_layers=1,
         n_heads=4,
         d_ff=128,
-        q0_arch="pairformer_monotone_dp",
-        pairformer_d_pair=16,
-        pairformer_n_layers=1,
+        q0_arch="sliding_softpocket_fixed",
         groove_grid_mode="binding_groove",
         direct_pocket_bilinear=True,
     )
@@ -523,15 +479,13 @@ def test_coalesced_train_step_v8_runs_cleanly_for_pairformer_and_sliding() -> No
             ),
         )
     ]
-    for arch in ("pairformer_monotone_dp", "sliding_softpocket_fixed"):
+    for arch in ("sliding_softpocket", "sliding_softpocket_fixed"):
         cfg = PrestoV8Config(
             d_model=64,
             n_layers=1,
             n_heads=4,
             d_ff=128,
             q0_arch=arch,
-            pairformer_d_pair=16,
-            pairformer_n_layers=1,
             groove_grid_mode="binding_groove",
             direct_pocket_bilinear=True,
             dedicated_ms_encoder=True,

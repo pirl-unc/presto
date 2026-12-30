@@ -431,10 +431,10 @@ def test_predict_panel_chunked_parity_and_oom_backoff() -> None:
 
 @pytest.mark.parametrize(
     "q0_arch",
-    ["sliding_xattn", "sliding_softpocket", "sliding_softpocket_fixed", "sliding_bidirectional"],
+    ["sliding_softpocket", "sliding_softpocket_fixed"],
 )
 def test_sliding_bucketed_widths_mixed_lengths_and_gradients(q0_arch: str) -> None:
-    """All four sliding architectures maintain pos_w shape, collated parity, and finite grads."""
+    """Sliding softpocket architectures maintain pos_w shape, collated parity, and finite grads."""
     from presto.data.tensor_batch import collate_observations_to_v8_batch
 
     model = _small_v8(q0_arch=q0_arch, seed=31)
@@ -556,6 +556,7 @@ def test_resolve_binding_compute_policy_backward_compat_and_width_scaling() -> N
 def test_grouped_mm_tiled_above_1024_groups_exact_parity() -> None:
     """Both direct_bilinear and softpocket tile grouped_mm cleanly whenever total_groups > 1024."""
     from presto.models import presto_v8 as pv8
+    from presto.models import v8_binding as v8b
 
     def _ref_grouped_mm(
         mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Tensor
@@ -596,8 +597,8 @@ def test_grouped_mm_tiled_above_1024_groups_exact_parity() -> None:
         z_eager, e_eager = db(core_w, p_raw, g_aa, pair_idx, al_idx)
         assert not db._last_used_grouped_mm
         with (
-            patch.object(pv8, "_can_use_cuda_grouped_mm", return_value=True),
-            patch.object(pv8, "_call_grouped_mm", side_effect=_ref_grouped_mm),
+            patch.object(v8b, "_can_use_cuda_grouped_mm", return_value=True),
+            patch.object(v8b, "_call_grouped_mm", side_effect=_ref_grouped_mm),
         ):
             z_gmm, e_gmm = db(core_w, p_raw, g_aa, pair_idx, al_idx)
             assert db._last_used_grouped_mm
@@ -620,8 +621,6 @@ def test_grouped_mm_tiled_above_1024_groups_exact_parity() -> None:
     p_bank = torch.randn(n_pairs, max_p, d)
     g_ctx = torch.randn(n_al, 2 * d)
     g_grid = torch.randn(n_al, n_grid, d)
-    g_bank = torch.empty((n_al, 0, d))
-    g_pad = torch.ones((n_al, 0), dtype=torch.bool)
     beta_p = torch.ones(n_pairs)
     with torch.no_grad():
         out_eager = sl(
@@ -629,8 +628,6 @@ def test_grouped_mm_tiled_above_1024_groups_exact_parity() -> None:
             p_bank,
             g_ctx,
             g_grid,
-            g_bank,
-            g_pad,
             al_idx,
             beta_p,
             p_raw_ids=p_raw,
@@ -638,16 +635,14 @@ def test_grouped_mm_tiled_above_1024_groups_exact_parity() -> None:
         )
         assert not sl._last_softpocket_used_grouped_mm
         with (
-            patch.object(pv8, "_can_use_cuda_grouped_mm", return_value=True),
-            patch.object(pv8, "_call_grouped_mm", side_effect=_ref_grouped_mm),
+            patch.object(v8b, "_can_use_cuda_grouped_mm", return_value=True),
+            patch.object(v8b, "_call_grouped_mm", side_effect=_ref_grouped_mm),
         ):
             out_gmm = sl(
                 peptides,
                 p_bank,
                 g_ctx,
                 g_grid,
-                g_bank,
-                g_pad,
                 al_idx,
                 beta_p,
                 p_raw_ids=p_raw,

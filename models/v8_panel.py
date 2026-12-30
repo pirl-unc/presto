@@ -767,19 +767,4 @@ def score_fast_bilinear_proxy(
         e_pum = torch.einsum("pmr,umr->pum", p_core, m_agg)  # (P, U, M)
         # Higher energy = tighter binding proxy (negate log10_kd-like sign if needed via head)
         return db.energy_head(e_pum).squeeze(-1).float()
-
-    # Path 2: G3/G4 Pairformer raw-AA contact outer product proxy
-    pf_head = model.q0_pairformer_head
-    if pf_head is not None and hasattr(pf_head, "pair_raw_pep_emb"):
-        p_raw = pf_head.pair_raw_pep_emb(p_raw_ids).float()  # (P, L, d_pair)
-        m_raw = pf_head.pair_raw_mhc_emb(g_aa_ids).float()  # (U, G, d_pair)
-        inv_sd = 1.0 / math.sqrt(float(p_raw.size(-1)))
-        # Pool raw peptide & groove interaction through contact_logit_head linear weights
-        w_c = pf_head.contact_logit_head.weight.float().squeeze(0)  # (d_pair,)
-        p_w = p_raw * w_c.view(1, 1, -1) * inv_sd  # (P, L, d_pair)
-        pos_f = torch.arange(max_p, device=dev, dtype=torch.float32).unsqueeze(0)
-        valid = (pos_f < p_lens_t.float().unsqueeze(1)).float().unsqueeze(-1)
-        p_mean = (p_w * valid).sum(dim=1) / p_lens_t.float().clamp_min(1.0).unsqueeze(-1)
-        m_mean = m_raw.mean(dim=1)  # (U, d_pair)
-        return torch.matmul(p_mean, m_mean.transpose(0, 1))
     return None

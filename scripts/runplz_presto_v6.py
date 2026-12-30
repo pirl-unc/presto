@@ -638,7 +638,7 @@ def run_presto_v6(
     if bool(unified_famo):
         extra_id_cfg["unified_famo"] = True
     is_v8 = str(arch_variant).startswith("v8_")
-    v8_q0_arch = "poly_grid"
+    v8_q0_arch = "sliding_softpocket_fixed"
     v8_imode = "add_proj"
     if is_v8:
         v8_spec = str(arch_variant)[3:]
@@ -904,11 +904,6 @@ def run_presto_v6(
             "bank_size": int(shared_bank_size),
             "n_sets": int(shared_bank_disjoint_sets),
         }
-    if v8_q0_arch in ("pairformer_monotone_dp", "pairformer_sinkhorn"):
-        extra_id_cfg["pf_dp"] = int(pairformer_d_pair)
-        extra_id_cfg["pf_nl"] = int(pairformer_n_layers)
-    if v8_q0_arch == "sliding_bidirectional":
-        extra_id_cfg["bidir_r"] = int(bidirectional_rounds)
     if str(optimizer_type or "adamw").strip().lower() != "adamw":
         extra_id_cfg["opt_type"] = str(optimizer_type).strip().lower()
     if abs(float(adam_beta2) - 0.999) > 1e-6:

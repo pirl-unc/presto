@@ -2238,16 +2238,12 @@ def v8_stage_grad_norms(model: PrestoV8) -> dict[str, float]:
         "encoder": ("encoder.", "aux_protein_encoder."),
         "binding": (
             "groove_",
-            "pocket_extractor.",
             "q0_",
             "mhc_",
-            "pep_",
-            "contact_",
-            "pb_",
-            "pos_energy_",
-            "allele_pool_",
-            "bind_fuse.",
             "hl_kd_",
+            "td50_hl_",
+            "thermal_melt_",
+            "binding_readout_mlp.",
         ),
         "processing": (
             "flank_",
@@ -3836,14 +3832,7 @@ class StageAnchorRegularizer:
     DEFAULT_Q0_PREFIXES: tuple[str, ...] = (
         "q0_",
         "groove_",
-        "pocket_extractor.",
-        "pep_",
-        "pb_",
-        "mhc_contact_",
-        "contact_",
-        "pos_energy_",
-        "allele_pool_",
-        "bind_fuse.",
+        "binding_readout_mlp.",
     )
 
     def __init__(self, prefixes: Sequence[str] | None = None) -> None:
@@ -4852,14 +4841,6 @@ def _classify_v8_param(
     q0_prefixes = (
         "q0_",
         "groove_",
-        "pocket_extractor.",
-        "pep_",
-        "pb_",
-        "mhc_contact_",
-        "contact_",
-        "pos_energy_",
-        "allele_pool_",
-        "bind_fuse.",
         "binding_readout_mlp.",
     )
     ms_ded_prefixes = (

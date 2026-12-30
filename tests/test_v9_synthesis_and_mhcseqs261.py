@@ -195,7 +195,7 @@ def test_checkpoint_slot_serialization_and_surface_only_fastpath() -> None:
     [
         ("sliding_softpocket", "imgt_surface98"),
         ("sliding_softpocket", "imgt_core61"),
-        ("poly_grid_geom_attn", "imgt_surface98"),
+        ("sliding_softpocket_fixed", "imgt_surface98"),
     ],
 )
 def test_direct_pocket_bilinear_parity_bf16_and_gradients(q0_arch: str, mode: str) -> None:
@@ -212,7 +212,6 @@ def test_direct_pocket_bilinear_parity_bf16_and_gradients(q0_arch: str, mode: st
         detach_q5_upstream=True,
         distinct_binding_assay_heads=True,
         use_core_groove_contact=True,
-        use_dense_shift_scan=(q0_arch == "poly_grid_geom_attn"),
         groove_conditioned_contact=True,
         use_dual_processing=True,
         anchor_pinned_bulge=True,

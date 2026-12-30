@@ -77,8 +77,8 @@ def test_streamlined_groove_surface_saves_params_and_validates_config() -> None:
 
     with pytest.raises(ValueError, match="use_streamlined_groove_surface=True"):
         PrestoV8Config(
-            q0_arch="direct_xattn",
-            groove_grid_mode="binding_groove",
+            q0_arch="sliding_softpocket_fixed",
+            groove_grid_mode="resample",
             use_streamlined_groove_surface=True,
         )
 

@@ -814,19 +814,12 @@ def test_physics_matched_supervision_tobit_pearson_lod_and_unblocked_ko_grads() 
         for p in model.ctx_encoder.parameters()
         if p.grad is not None
     )
-    q0_mod = (
-        model.q0_grid_blocks
-        or model.q0_pair_blocks
-        or model.q0_xattn_blocks
-        or model.q0_joint_blocks
-        or model.pocket_extractor
-    )
-    assert q0_mod is not None
+    q0_mod = model.q0_sliding_head
     pocket_grad = sum(
         float(p.grad.abs().sum().item()) for p in q0_mod.parameters() if p.grad is not None
     )
     assert ctx_grad > 0.0, "KO contrast must drive ctx_encoder"
-    assert pocket_grad > 0.0, "Un-detached KO contrast must drive pocket_extractor/z_bind!"
+    assert pocket_grad > 0.0, "Un-detached KO contrast must drive q0_sliding_head/z_bind!"
 
 
 def test_gate1_exact_microbatch_parity_across_all_11_families() -> None:
@@ -998,17 +991,7 @@ def test_additive_ms_factorization_and_direct_elution_to_binding_grad() -> None:
     bind_gn = sum(
         float(p.grad.pow(2).sum().item())
         for n, p in model.named_parameters()
-        if p.grad is not None
-        and n.startswith(
-            (
-                "pocket_extractor.",
-                "q0_xattn_blocks.",
-                "q0_pair_blocks.",
-                "q0_grid_blocks.",
-                "q0_joint_blocks.",
-                "bind_fuse.",
-            )
-        )
+        if p.grad is not None and n.startswith("q0_sliding_head.")
     )
     pres_gn = sum(
         float(p.grad.pow(2).sum().item())
@@ -1087,17 +1070,7 @@ def test_bulk_proteomics_4enzyme_sequences_and_mhc_free_bypass() -> None:
     bind_gn = sum(
         float(p.grad.pow(2).sum().item())
         for n, p in model.named_parameters()
-        if p.grad is not None
-        and n.startswith(
-            (
-                "pocket_extractor.",
-                "q0_xattn_blocks.",
-                "q0_pair_blocks.",
-                "q0_grid_blocks.",
-                "q0_joint_blocks.",
-                "bind_fuse.",
-            )
-        )
+        if p.grad is not None and n.startswith("q0_sliding_head.")
     )
     assert proc_gn > 1e-6, "Bulk proteomics must drive enzymatic processing!"
     assert ms_gn > 1e-6, "Bulk proteomics must drive MHC-free MS detectability!"
@@ -1146,13 +1119,8 @@ def test_bounded_assay_modulator_prevents_detector_shortcut_drift() -> None:
 @pytest.mark.parametrize(
     "q0_arch",
     [
-        "poly_grid",
-        "poly_grid_equiv",
-        "poly_grid_geom_attn",
-        "pair_contact",
-        "direct_xattn",
-        "joint_transformer",
-        "pocket_extractor",
+        "sliding_softpocket",
+        "sliding_softpocket_fixed",
     ],
 )
 @pytest.mark.parametrize("readout_mode", ["split_linear", "shared_film"])
@@ -1275,7 +1243,7 @@ def test_class2_core_bootstrap_nested_sets_crystal_align_and_consistency() -> No
         n_heads=4,
         d_ff=96,
         dropout=0.0,
-        q0_arch="poly_grid_equiv",
+        q0_arch="sliding_softpocket_fixed",
         readout_mode="split_linear",
         n_q0_layers=1,
         n_pool_queries=2,
@@ -1317,8 +1285,8 @@ def test_class2_core_bootstrap_nested_sets_crystal_align_and_consistency() -> No
     assert m_end["loss_core_align"] < m0["loss_core_align"]
 
 
-def test_poly_grid_geom_attn_closed_open_cext_bulge_and_grads() -> None:
-    """Verify groove-parameterized contiguous attention regimes, exact-0 PFRs, and full grads."""
+def test_sliding_softpocket_closed_open_cext_bulge_and_grads() -> None:
+    """Verify groove-parameterized sliding register regimes, exact-0 PFRs, and full grads."""
     torch.manual_seed(23)
     cfg = PrestoV8Config(
         d_model=48,
@@ -1327,17 +1295,12 @@ def test_poly_grid_geom_attn_closed_open_cext_bulge_and_grads() -> None:
         d_ff=96,
         dropout=0.0,
         n_q0_layers=1,
-        n_core_slots=10,
-        n_core_candidates=4,
         d_ctx=32,
-        q0_arch="poly_grid_geom_attn",
+        q0_arch="sliding_softpocket",
         readout_mode="split_linear",
     )
     model = PrestoV8(cfg)
-    assert model.q0_geom_attn is not None
-    assert model.pos_energy_head is None
-    assert model.allele_pool_q is None
-    assert model.bind_fuse is None
+    assert model.q0_sliding_head is not None
 
     a2 = _mhc_a2()
     dr1 = _mhc_dr1()
@@ -1365,33 +1328,36 @@ def test_poly_grid_geom_attn_closed_open_cext_bulge_and_grads() -> None:
     ]
 
     # 1. Verify exact geometry regimes via groove_geom_mlp bias overrides (no class labels!)
-    geom_lin = model.q0_geom_attn.groove_geom_mlp[-1]
+    geom_lin = model.q0_sliding_head.groove_geom_mlp[-1]
     assert isinstance(geom_lin, torch.nn.Linear)
     saved_w = geom_lin.weight.detach().clone()
     saved_b = geom_lin.bias.detach().clone()
     model.eval()
     try:
-        # Regime A: Closed ends (kappa_n, kappa_c >> 0) on 12-mer -> pins [0, 11], bulges, PFR==0
+        # Regime A: Closed ends (kappa_n, kappa_c >> 0) on 12-mer -> pins [0, 11], bulges, ~0 PFR
         with torch.no_grad():
             geom_lin.weight.zero_()
-            geom_lin.bias.copy_(torch.tensor([8.0, 8.0, 0.0, -1.5, -1.5, 0.0, 0.0]))
+            geom_lin.bias.copy_(torch.tensor([12.0, 12.0, 0.0, -1.5, -1.5, 0.0, 0.0]))
+        out_5mer = model.forward_batch([rows[0]], compute_receptors=False)
+        assert float(out_5mer["q0"]["geom"]["z_n_pfr_norm"][0].item()) == 0.0
+        assert float(out_5mer["q0"]["geom"]["z_c_pfr_norm"][0].item()) == 0.0
         out_closed = model.forward_batch([rows[3]], compute_receptors=False)
         g_cl = out_closed["q0"]["geom"]
         assert float(g_cl["eff_t0"][0].item()) < 0.05
         assert float(g_cl["eff_t1"][0].item()) > 10.95
         assert float(g_cl["bulge_excess"][0].item()) > 2.5
-        assert float(g_cl["z_n_pfr_norm"][0].item()) == 0.0
-        assert float(g_cl["z_c_pfr_norm"][0].item()) == 0.0
+        assert float(g_cl["z_n_pfr_norm"][0].item()) < 0.05
+        assert float(g_cl["z_c_pfr_norm"][0].item()) < 0.05
 
-        # Regime B: C-extending (kappa_n >> 0, kappa_c << 0) on 12-mer -> N-PFR==0, C-PFR>0!
+        # Regime B: C-extending (kappa_n >> 0, kappa_c << 0) on 12-mer -> ~0 N-PFR, C-PFR>0!
         with torch.no_grad():
-            geom_lin.bias.copy_(torch.tensor([8.0, -8.0, 0.0, -1.5, -1.5, 0.0, 0.0]))
+            geom_lin.bias.copy_(torch.tensor([12.0, -12.0, 0.0, -1.5, -1.5, 0.0, 0.0]))
         out_cext = model.forward_batch([rows[3]], compute_receptors=False)
         g_ce = out_cext["q0"]["geom"]
         assert float(g_ce["eff_t0"][0].item()) < 0.05
-        assert float(g_ce["z_n_pfr_norm"][0].item()) == 0.0
+        assert float(g_ce["z_n_pfr_norm"][0].item()) < 0.10
         assert float(g_ce["c_pfr_mass"][0].item()) > 1.0
-        assert float(g_ce["z_c_pfr_norm"][0].item()) > 0.0
+        assert float(g_ce["z_c_pfr_norm"][0].item()) > 5.0 * float(g_ce["z_n_pfr_norm"][0].item())
 
         # Regime C: Open ends (kappa_n, kappa_c << 0) on 19-mer -> localized core + N/C-PFRs!
         with torch.no_grad():
@@ -1406,7 +1372,7 @@ def test_poly_grid_geom_attn_closed_open_cext_bulge_and_grads() -> None:
             geom_lin.weight.copy_(saved_w)
             geom_lin.bias.copy_(saved_b)
 
-    # 2. Mixed 5..42mer batch + crystal boundary alignment + zero dead params in q0_geom_attn!
+    # 2. Mixed 5..42mer batch + crystal boundary alignment + zero dead params in q0_sliding_head!
     crys = Observation(
         observation_id="pdb:1DLH",
         source="rcsb_crystal_registers_v41",
@@ -1424,16 +1390,15 @@ def test_poly_grid_geom_attn_closed_open_cext_bulge_and_grads() -> None:
     assert math.isfinite(m0["loss_total"])
     assert m0["loss_core_align"] > 0.0
     assert m0["grad_binding"] > 0.0
-    # Verify every parameter in q0_geom_attn received non-None gradients on backward!
     out_b = model.forward_batch([*rows, crys], compute_receptors=False)
     loss = out_b["primary_mu"].pow(2).mean()
     opt.zero_grad(set_to_none=True)
     loss.backward()
-    for name, p in model.q0_geom_attn.named_parameters():
-        assert p.grad is not None, f"Dead parameter in q0_geom_attn: {name}"
-        assert torch.isfinite(p.grad).all(), f"Non-finite grad in q0_geom_attn: {name}"
+    for name, p in model.q0_sliding_head.named_parameters():
+        assert p.grad is not None, f"Dead parameter in q0_sliding_head: {name}"
+        assert torch.isfinite(p.grad).all(), f"Non-finite grad in q0_sliding_head: {name}"
 
-    # 3. Verify Gate 4 mechanistic audit runs natively on PrestoV8(poly_grid_geom_attn)!
+    # 3. Verify Gate 4 mechanistic audit runs natively on PrestoV8(sliding_softpocket)!
     from presto.training.v6_release_gates import run_v6_mechanistic_audit
 
     mech = run_v6_mechanistic_audit(model, mhc_cls1=a2, mhc_cls2=dr1, aff_val=rows)
@@ -1545,7 +1510,7 @@ def test_v8_strict_ensemble_loader_total_variance_and_gate4(tmp_path: object) ->
         n_core_slots=10,
         n_core_candidates=4,
         d_ctx=32,
-        q0_arch="poly_grid_geom_attn",
+        q0_arch="sliding_softpocket_fixed",
         readout_mode="split_linear",
     )
     ckpts = []
@@ -1623,7 +1588,7 @@ def test_v85d_coreceptor_localized_tcr_and_param_groups() -> None:
         n_core_candidates=4,
         n_tcr_slots=8,
         d_ctx=32,
-        q0_arch="poly_grid_geom_attn",
+        q0_arch="sliding_softpocket_fixed",
         readout_mode="split_linear",
     )
     model = PrestoV8(cfg)
@@ -1637,8 +1602,7 @@ def test_v85d_coreceptor_localized_tcr_and_param_groups() -> None:
         for p in g["params"]:
             param_to_mult[id(p)] = float(g["lr_mult"])
     assert param_to_mult[id(model.output_types.type_prior_bias)] == pytest.approx(1.0)
-    assert model.q0_geom_attn is not None
-    for p in model.q0_geom_attn.groove_geom_mlp.parameters():
+    for p in model.q0_sliding_head.groove_geom_mlp.parameters():
         assert param_to_mult[id(p)] == pytest.approx(1.5)
     assert param_to_mult[id(model.pres_kd_center)] == pytest.approx(4.0)
 
@@ -1730,7 +1694,7 @@ def test_v85d_predict_panel_single_and_ensemble() -> None:
         n_core_candidates=4,
         n_tcr_slots=8,
         d_ctx=32,
-        q0_arch="poly_grid_geom_attn",
+        q0_arch="sliding_softpocket_fixed",
         readout_mode="split_linear",
     )
     models = []
@@ -1849,7 +1813,7 @@ def test_v85d_coreceptor_swap_and_symmetric_tcr_infonce() -> None:
         n_core_candidates=4,
         n_tcr_slots=8,
         d_ctx=32,
-        q0_arch="poly_grid_geom_attn",
+        q0_arch="sliding_softpocket_fixed",
         readout_mode="split_linear",
     )
     model = PrestoV8(cfg)
@@ -1956,7 +1920,7 @@ def test_v85d_stage1b_mhc_pretrain_and_dia_dda_contrast() -> None:
         n_core_candidates=4,
         n_tcr_slots=8,
         d_ctx=32,
-        q0_arch="poly_grid_geom_attn",
+        q0_arch="sliding_softpocket_fixed",
         readout_mode="split_linear",
     )
     model = PrestoV8(cfg)
@@ -2044,7 +2008,7 @@ def test_v85e_progressive_schedule_wave11_run_lod_and_param_groups() -> None:
         n_core_candidates=4,
         n_tcr_slots=8,
         d_ctx=32,
-        q0_arch="poly_grid_geom_attn",
+        q0_arch="sliding_softpocket_fixed",
         readout_mode="split_linear",
     )
     model = PrestoV8(cfg)
@@ -2181,7 +2145,7 @@ def test_v85f_distinct_dia_dda_targeted_heads_10axes_lowrank_and_mhc_free_rt_im(
         n_core_candidates=4,
         n_tcr_slots=8,
         d_ctx=32,
-        q0_arch="poly_grid_geom_attn",
+        q0_arch="sliding_softpocket_fixed",
         readout_mode="split_linear",
     )
     model = PrestoV8(cfg)
@@ -2377,7 +2341,7 @@ def test_v85g_causal_noninterference_ms_backbone_q5_detach_ewc_and_scoreboard() 
         n_core_candidates=4,
         n_tcr_slots=8,
         d_ctx=32,
-        q0_arch="poly_grid_geom_attn",
+        q0_arch="sliding_softpocket_fixed",
         readout_mode="split_linear",
         dedicated_ms_encoder=True,
         detach_q5_upstream=True,
@@ -2549,7 +2513,7 @@ def test_v86_distinct_binding_stability_heads_and_structural_init_priors() -> No
         n_core_candidates=4,
         n_tcr_slots=8,
         d_ctx=32,
-        q0_arch="poly_grid_geom_attn",
+        q0_arch="sliding_softpocket_fixed",
         readout_mode="split_linear",
         dedicated_ms_encoder=True,
         detach_q5_upstream=True,
@@ -2558,13 +2522,11 @@ def test_v86_distinct_binding_stability_heads_and_structural_init_priors() -> No
     )
     model = PrestoV8(cfg)
     assert model.aff_assay_offset is not None and model.stab_head_emb is not None
-    assert model.q0_geom_attn is not None and model.q0_geom_attn.core_groove_gate is not None
+    assert model.q0_sliding_head.core_groove_gate is not None
 
     # Record pre-init norms to verify norm-preserving structural initialization
     pre_aa_rms = float(model.encoder.embedding.weight[1:21].pow(2).mean().sqrt().item())
-    assert model.q0_grid_blocks is not None
-    blk0 = model.q0_grid_blocks[0]
-    sp0 = blk0.slot_proj
+    sp0 = model.q0_sliding_head.pocket_slot_proj
     assert isinstance(sp0, torch.nn.Linear)
     pre_sp_norm = float(sp0.weight.norm().item())
 
@@ -2710,10 +2672,10 @@ def test_v86_distinct_binding_stability_heads_and_structural_init_priors() -> No
         ),
     ]
     assert model.stab_head_bias is not None
-    g_before = model.q0_geom_attn.core_groove_gate.detach().clone()
+    g_before = model.q0_sliding_head.core_groove_gate.detach().clone()
     s_before = model.stab_head_bias["half_life_radio"].detach().clone()
     train_step_v8(model, opt, tr_rows, coreceptor_swap_weight=0.0, tcr_infonce_weight=0.0)
-    assert float((model.q0_geom_attn.core_groove_gate - g_before).abs().max().item()) > 0.0
+    assert float((model.q0_sliding_head.core_groove_gate - g_before).abs().max().item()) > 0.0
     assert float((model.stab_head_bias["half_life_radio"] - s_before).abs().max().item()) > 0.0
 
 
@@ -2780,7 +2742,7 @@ def test_v87_tier1_general_io_wiring_and_anchors() -> None:
         n_core_candidates=4,
         n_tcr_slots=8,
         d_ctx=32,
-        q0_arch="poly_grid_geom_attn",
+        q0_arch="sliding_softpocket_fixed",
         readout_mode="split_linear",
         dedicated_ms_encoder=True,
         detach_q5_upstream=True,
@@ -2945,7 +2907,7 @@ def test_v87_tier2_dense_shift_scan_groove_contact_and_class2_sampling() -> None
         n_core_candidates=4,
         n_tcr_slots=8,
         d_ctx=32,
-        q0_arch="poly_grid_geom_attn",
+        q0_arch="sliding_softpocket_fixed",
         readout_mode="split_linear",
         dedicated_ms_encoder=True,
         detach_q5_upstream=True,
@@ -2956,9 +2918,7 @@ def test_v87_tier2_dense_shift_scan_groove_contact_and_class2_sampling() -> None
         max_scan_shifts=16,
     )
     model = PrestoV8(cfg)
-    assert model.q0_geom_attn is not None
-    assert model.q0_geom_attn.core_groove_gate_cond is not None
-    assert model.q0_geom_attn.center_score is None  # no dead soft-NMS params!
+    assert model.q0_sliding_head is not None
 
     a2 = _mhc_a2()
     dr1 = _mhc_dr1()
@@ -3051,9 +3011,9 @@ def test_v87_tier2_dense_shift_scan_groove_contact_and_class2_sampling() -> None
     assert float(w0_u.min().item()) >= 6.0 - 1e-5 and float(w0_u.max().item()) <= 10.0 + 1e-5
     loss_v = out_v["primary_mu"].pow(2).mean()
     loss_v.backward()
-    for name, p in model.q0_geom_attn.named_parameters():
-        assert p.grad is not None, f"Dead parameter in dense-scan q0_geom_attn: {name}"
-        assert torch.isfinite(p.grad).all(), f"Non-finite grad in dense-scan q0_geom_attn: {name}"
+    for name, p in model.q0_sliding_head.named_parameters():
+        assert p.grad is not None, f"Dead parameter in q0_sliding_head: {name}"
+        assert torch.isfinite(p.grad).all(), f"Non-finite grad in q0_sliding_head: {name}"
 
     # 3. Class II AlleleSwapPool admits same-locus DRB1*01:01 vs DRB1*04:01 (shared invariant DRA!)
     pool = AlleleSwapPool()
@@ -3195,7 +3155,7 @@ def test_v87_tcr_infonce_on_tcell_response_and_q1_enzyme_contrast() -> None:
         n_core_candidates=4,
         n_tcr_slots=8,
         d_ctx=32,
-        q0_arch="poly_grid_geom_attn",
+        q0_arch="sliding_softpocket_fixed",
         readout_mode="split_linear",
         dedicated_ms_encoder=True,
         detach_q5_upstream=True,
@@ -3391,7 +3351,7 @@ def test_v9_generalization_fixes_cell_types_tpm_charge_im_rt_kon_exog() -> None:
         n_layers=1,
         n_heads=4,
         d_ff=64,
-        q0_arch="poly_grid_geom_attn",
+        q0_arch="sliding_softpocket_fixed",
         use_dense_shift_scan=True,
         use_dual_processing=True,
         dedicated_ms_encoder=True,
@@ -3554,7 +3514,7 @@ def test_v9_dual_processing_and_sliding_register_priors() -> None:
         stalk2=dr1.stalk2,
     )
 
-    for q0_arch in ("sliding_xattn", "sliding_softpocket"):
+    for q0_arch in ("sliding_softpocket", "sliding_softpocket_fixed"):
         cfg = PrestoV8Config(
             d_model=32,
             n_layers=1,

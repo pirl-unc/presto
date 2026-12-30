@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from collections.abc import Mapping
+from dataclasses import dataclass, field, fields
 import math
 from typing import Any
 import warnings
@@ -23,19 +24,8 @@ VALID_INTERACTION_MODES: tuple[str, ...] = (
     "gated_add_hadamard",
 )
 VALID_Q0_ARCHS: tuple[str, ...] = (
-    "pocket_extractor",
-    "direct_xattn",
-    "pair_contact",
-    "poly_grid",
-    "poly_grid_equiv",
-    "poly_grid_geom_attn",
-    "sliding_xattn",
     "sliding_softpocket",
     "sliding_softpocket_fixed",
-    "sliding_bidirectional",
-    "pairformer_monotone_dp",
-    "pairformer_sinkhorn",
-    "joint_transformer",
 )
 VALID_READOUT_MODES: tuple[str, ...] = (
     "shared_film",
@@ -324,7 +314,7 @@ class PrestoV8Config:
     dropout: float = 0.1
     max_length: int = 512
     interaction_mode: str = "add_proj"
-    q0_arch: str = "poly_grid"
+    q0_arch: str = "sliding_softpocket_fixed"
     readout_mode: str = "split_linear"
     n_q0_layers: int = 2
     n_pockets: int = 32
@@ -539,18 +529,11 @@ class PrestoV8Config:
                 stacklevel=2,
             )
         if self.use_streamlined_groove_surface and (
-            self.q0_arch
-            not in (
-                "sliding_softpocket",
-                "sliding_softpocket_fixed",
-                "sliding_bidirectional",
-                "pairformer_monotone_dp",
-                "pairformer_sinkhorn",
-            )
+            self.q0_arch not in VALID_Q0_ARCHS
             or self.groove_grid_mode not in VALID_V8_IMGT_GRID_MODES
         ):
             raise ValueError(
-                "use_streamlined_groove_surface=True requires a sliding/pairformer q0_arch and "
+                "use_streamlined_groove_surface=True requires a sliding softpocket q0_arch and "
                 f"an IMGT groove_grid_mode in {VALID_V8_IMGT_GRID_MODES}; "
                 f"got q0_arch={self.q0_arch!r}, groove_grid_mode={self.groove_grid_mode!r}"
             )
@@ -583,6 +566,24 @@ class PrestoV8Config:
     def wildtype_loading_residual_bound(self) -> float:
         """Plain-English alias for ``pres_wt_delta_bound``."""
         return self.pres_wt_delta_bound
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PrestoV8Config:
+        """Construct ``PrestoV8Config`` from a checkpoint dict, ignoring retired legacy keys."""
+        valid_names = {f.name for f in fields(cls)}
+        filtered: dict[str, Any] = {}
+        for k, v in data.items():
+            if k not in valid_names:
+                continue
+            if k in ("groove_grid_slots", "q5_rim_slots") and isinstance(v, (list, tuple)):
+                filtered[k] = tuple((str(h), str(p)) for h, p in v)
+            elif k in ("teacher_names", "species_vocab") and isinstance(v, list):
+                filtered[k] = tuple(str(x) for x in v)
+            elif k == "core_kernels" and isinstance(v, list):
+                filtered[k] = tuple(int(x) for x in v)
+            else:
+                filtered[k] = v
+        return cls(**filtered)
 
     @classmethod
     def from_plain_english(cls, **kwargs: Any) -> PrestoV8Config:

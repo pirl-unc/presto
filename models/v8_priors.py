@@ -17,7 +17,7 @@ from .imgt_groove import (
     pan193_grid_specs,
     resolve_pan_grid_slots,
 )
-from .v8_binding import _PolyGridBlock, decode_binding_register
+from .v8_binding import decode_binding_register
 from .v8_config import _AA_ASCII_LUT
 
 if TYPE_CHECKING:
@@ -298,7 +298,7 @@ def initialize_v8_structural_priors(
       1. ``enable_blosum``: Norm-preserving BLOSUM62 + physicochemical SVD init on amino acid
          embeddings (``encoder.embedding`` and dedicated ``ms_backbone.embedding``).
       2. ``enable_entropy``: Shannon entropy ``H(k)`` across training MHC groove grid slots
-         scales initial ``_PolyGridBlock.slot_proj`` columns (norm-preserving) and gently biases
+         scales initial ``pocket_slot_proj`` columns (norm-preserving) and gently biases
          ``core_groove_gate`` toward polymorphic pocket coordinates.
       3. ``enable_geom_ridge``: 1-second sequence-only ridge warm-init on ``groove_geom_mlp``
          using ``same_chain=None`` features so closed (single-chain) vs open (two-chain) grooves
@@ -390,7 +390,7 @@ def initialize_v8_structural_priors(
             receipt["q5_rim_slots"] = int(model.q5_rim_encoder.n_rim)
         receipt["blosum_applied"] = True
 
-    # 2. MHC groove slot polymorphism Shannon-entropy prior on _PolyGridBlock + core_groove_gate
+    # 2. MHC groove slot polymorphism Shannon-entropy prior on pocket_slot_proj + core_groove_gate
     grid_mode = str(getattr(model, "groove_grid_mode", "resample"))
     n_g_per_chain = int(getattr(model, "_n_grid_per_chain", 32))
     n_grid_total = int(getattr(model, "_n_grid_total", 2 * n_g_per_chain))
@@ -410,18 +410,6 @@ def initialize_v8_structural_priors(
                 mhc_catalog, n_grid_per_chain=n_g_per_chain
             )
         scales = torch.from_numpy(0.35 + 1.30 * h_slot).to(device=dev, dtype=torch.float32)
-        if model.q0_grid_blocks is not None:
-            for blk in model.q0_grid_blocks:
-                if isinstance(blk, _PolyGridBlock):
-                    w_sp = blk.slot_proj.weight.data.float()  # (d, n_grid * n_ch)
-                    orig_norm = w_sp.norm().clamp_min(1e-6)
-                    w_view = w_sp.view(w_sp.size(0), blk.n_grid, blk.n_ch)
-                    w_scaled = w_view * scales.view(1, blk.n_grid, 1)
-                    w_scaled = w_scaled * (orig_norm / w_scaled.norm().clamp_min(1e-6))
-                    blk.slot_proj.weight.data.copy_(w_scaled.reshape_as(w_sp).to(dtype=dt))
-        if model.q0_geom_attn is not None and model.q0_geom_attn.core_groove_gate is not None:
-            h_bias = torch.from_numpy(0.75 * (h_slot - 0.5)).to(device=dev, dtype=torch.float32)
-            model.q0_geom_attn.core_groove_gate.data.add_(h_bias.unsqueeze(0).to(dtype=dt))
         if model.q0_sliding_head is not None:
             sl = model.q0_sliding_head
             if sl.pocket_slot_proj is not None:
@@ -447,14 +435,8 @@ def initialize_v8_structural_priors(
             int(h1_split + i) for i in np.argsort(-h_slot[h1_split:])[:5]
         ]
 
-    # 3. Sequence-only ridge warm-init for groove_geom_mlp (geom_attn, sliding, and pairformer!)
-    geom_holder: Any = (
-        model.q0_geom_attn
-        if model.q0_geom_attn is not None
-        else (
-            model.q0_sliding_head if model.q0_sliding_head is not None else model.q0_pairformer_head
-        )
-    )
+    # 3. Sequence-only ridge warm-init for groove_geom_mlp
+    geom_holder: Any = model.q0_sliding_head
     if enable_geom_ridge and geom_holder is not None and len(mhc_catalog) >= 4:
         was_training = model.training
         model.eval()

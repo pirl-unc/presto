@@ -795,8 +795,8 @@ def test_full_multitask_shared_bank_step_all_active_modules_receive_finite_gradi
         )
 
 
-def test_streamlined_groove_surface_and_pairformer_gradient_flow() -> None:
-    """Verify full gradient flow on groove_surface_encoder and pairformer_monotone_dp."""
+def test_streamlined_groove_surface_and_sliding_gradient_flow() -> None:
+    """Verify full gradient flow on groove_surface_encoder and sliding_softpocket_fixed."""
     a2 = _mhc_a2()
     dr1 = _mhc_dr1()
     rows = [
@@ -821,7 +821,7 @@ def test_streamlined_groove_surface_and_pairformer_gradient_flow() -> None:
             unit="nM",
         ),
     ]
-    for arch in ("sliding_softpocket_fixed", "pairformer_monotone_dp"):
+    for arch in ("sliding_softpocket", "sliding_softpocket_fixed"):
         torch.manual_seed(77)
         cfg = PrestoV8Config(
             d_model=64,
@@ -834,8 +834,6 @@ def test_streamlined_groove_surface_and_pairformer_gradient_flow() -> None:
             use_streamlined_groove_surface=True,
             direct_pocket_bilinear=True,
             direct_bilinear_rank=8,
-            pairformer_d_pair=16,
-            pairformer_n_layers=2,
         )
         m = PrestoV8(cfg)
         m.train()
@@ -845,7 +843,4 @@ def test_streamlined_groove_surface_and_pairformer_gradient_flow() -> None:
         loss.backward()
         assert _mod_grad_norm(m.encoder) > 0.0, f"{arch}: encoder dead"
         assert _mod_grad_norm(m.groove_surface_encoder) > 0.0, f"{arch}: groove_surface dead"
-        if arch == "pairformer_monotone_dp":
-            assert _mod_grad_norm(m.q0_pairformer_head) > 0.0, "pairformer head dead"
-        else:
-            assert _mod_grad_norm(m.q0_sliding_head) > 0.0, "sliding head dead"
+        assert _mod_grad_norm(m.q0_sliding_head) > 0.0, "sliding head dead"

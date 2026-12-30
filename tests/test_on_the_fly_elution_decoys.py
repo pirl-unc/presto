@@ -292,7 +292,7 @@ def test_select_hard_decoys_oom_halves_chunk_and_recovers(tmp_path: Path) -> Non
             self.dummy = torch.nn.Parameter(torch.zeros(1))
             self.oom_limit = oom_limit
             self.seen_chunk_sizes: list[int] = []
-            self.config = type("Cfg", (), {"q0_arch": "sliding_bidirectional"})()
+            self.config = type("Cfg", (), {"q0_arch": "sliding_softpocket_fixed"})()
 
         def forward_batch(
             self,
@@ -498,8 +498,8 @@ def test_shared_bank_hard_mining_exact_logmeanexp_and_cache_handoff(tmp_path: Pa
     assert cstats["hnm_cached_count"] == 32.0
     assert cstats["hnm_fallback_count"] == 0.0
 
-    # Verify opt-in Stage-1 fast bilinear pre-filter cuts full-model probes on G0 & G3
-    for q0_arch in ("sliding_softpocket", "pairformer_monotone_dp"):
+    # Verify opt-in Stage-1 fast bilinear pre-filter cuts full-model probes on G0 & G1
+    for q0_arch in ("sliding_softpocket", "sliding_softpocket_fixed"):
         pf_cfg = PrestoV8Config(
             d_model=32,
             n_layers=1,
@@ -507,8 +507,6 @@ def test_shared_bank_hard_mining_exact_logmeanexp_and_cache_handoff(tmp_path: Pa
             d_ff=64,
             dropout=0.0,
             q0_arch=q0_arch,
-            pairformer_d_pair=8,
-            pairformer_n_layers=1,
             groove_grid_mode="binding_groove",
             unified_register_priors=True,
             direct_pocket_bilinear=True,

@@ -79,7 +79,7 @@ def _make_model(
     return PrestoV8(cfg)
 
 
-@pytest.mark.parametrize("q0_arch", ["sliding_softpocket", "poly_grid_geom_attn"])
+@pytest.mark.parametrize("q0_arch", ["sliding_softpocket", "sliding_softpocket_fixed"])
 def test_visible_binding_register_parity_and_simplex(q0_arch: str, tmp_path: Path) -> None:
     model = _make_model(q0_arch=q0_arch).eval()
     m1, m2 = _mhc_c1(), _mhc_c2()
@@ -552,7 +552,7 @@ def test_register_layout_projection_and_gradients(lengths):
     )
 
 
-@pytest.mark.parametrize("arch", ["sliding_softpocket_fixed", "sliding_bidirectional"])
+@pytest.mark.parametrize("arch", ["sliding_softpocket", "sliding_softpocket_fixed"])
 def test_register_head_does_not_copy_peptides_per_span(arch, monkeypatch):
     from presto.models.register_layout import RegisterLayout, spans_for_length
 

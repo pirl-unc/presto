@@ -4,28 +4,15 @@ and Wave F Stage-3 openness-gated context modulation.
 
 from __future__ import annotations
 
-import inspect
-
 import pytest
 import torch
 
 from presto.data.modular import Component, Context, MHCInput, Observation
-from presto.models.binding_interfaces import (
-    BINDING_ROLE_NAMES,
-    PairformerMonotoneDPBindingHead,
-    PairformerSinkhornBindingHead,
-    _build_monotone_transition_matrices,
-    _build_reg_info_from_p1_probs,
-    compute_pdb_contact_map_loss,
-    log_sinkhorn_alignment,
-    monotone_alignment_forward_backward,
-)
 from presto.models.presto_v8 import (
     PrestoV8,
     PrestoV8Config,
     initialize_v8_structural_priors,
 )
-from presto.scripts.launch_wave_g_binding_screen import WAVE_G_ARMS, build_arm_command
 from presto.training.allele_swap import AlleleSwapGroup
 from presto.training.train_v8 import CompositeMuonAdamW, build_v8_optimizer, train_step_v8
 
@@ -66,67 +53,11 @@ def _mhc(cls_k: str, tag: str) -> MHCInput:
     )
 
 
-def test_monotone_dp_exact_partition_function_gradient_identity_and_edge_lengths() -> None:
-    """Verify exact d(log Z)/d(emissions) == gamma_13 and finite log Z across L in {5,8,9,12,18}."""
-    torch.manual_seed(42)
-    pep_lens = torch.tensor([5, 8, 9, 12, 18], dtype=torch.long)
-    bs, max_l = pep_lens.size(0), int(pep_lens.max().item())
-    emissions = torch.randn(bs, max_l, 13, requires_grad=True)
-    tr, sp, ap = _build_monotone_transition_matrices(
-        kappa_n=torch.tensor([4.0, 4.0, 4.0, 0.1, 0.1]),
-        kappa_c=torch.tensor([4.0, 4.0, 4.0, 0.1, 0.1]),
-        gamma_short=torch.tensor([0.5, 0.5, 0.5, 2.0, 2.0]),
-        gamma_long=torch.tensor([0.3, 0.3, 0.3, 2.0, 2.0]),
-        extra_deltas=torch.zeros(bs, 8),
-    )
-    log_z, gamma_13, gamma_12 = monotone_alignment_forward_backward(
-        emissions, tr, pep_lens, start_log_prior=sp, accept_log_prior=ap
-    )
-    assert torch.isfinite(log_z).all()
-    assert torch.isfinite(gamma_13).all()
-    assert torch.isfinite(gamma_12).all()
-    assert gamma_12.shape == (bs, max_l, len(BINDING_ROLE_NAMES))
-
-    # Fundamental partition-function identity: d(log Z)/d(E[i, s]) == gamma_13[i, s]!
-    grad_e = torch.autograd.grad(log_z.sum(), emissions)[0]
-    assert torch.allclose(grad_e, gamma_13, atol=1e-4, rtol=1e-4)
-
-    # Exact simplex normalization at valid positions and exact 0.0 at padding
-    for b in range(bs):
-        lp = int(pep_lens[b].item())
-        valid_sums = gamma_12[b, :lp].sum(dim=-1)
-        assert torch.allclose(valid_sums, torch.ones(lp), atol=1e-5)
-        if lp < max_l:
-            assert float(gamma_12[b, lp:].abs().max().item()) == 0.0
-            assert float(grad_e[b, lp:].abs().max().item()) == 0.0
-
-
-def test_sinkhorn_alignment_and_pdb_contact_loss_gradients() -> None:
-    torch.manual_seed(7)
-    logits = torch.randn(3, 12, 20, requires_grad=True)
-    valid = torch.zeros(3, 12, dtype=torch.bool)
-    valid[0, :8] = True
-    valid[1, :10] = True
-    valid[2, :12] = True
-    plan = log_sinkhorn_alignment(logits, valid, n_iters=5)
-    assert torch.isfinite(plan).all()
-    assert float(plan[0, 8:].abs().max().item()) == 0.0
-    assert (plan >= 0.0).all()
-
-    targets = (torch.rand(3, 12, 20) > 0.85).float()
-    loss = compute_pdb_contact_map_loss(logits, targets, valid.unsqueeze(-1).expand_as(logits))
-    assert torch.isfinite(loss)
-    loss.backward()
-    assert logits.grad is not None and float(logits.grad.abs().sum().item()) > 0.0
-
-
 @pytest.mark.parametrize(
     "q0_arch",
     [
+        "sliding_softpocket",
         "sliding_softpocket_fixed",
-        "sliding_bidirectional",
-        "pairformer_monotone_dp",
-        "pairformer_sinkhorn",
     ],
 )
 def test_wave4_binding_interfaces_end_to_end_parity_invariance_and_training(
@@ -150,10 +81,6 @@ def test_wave4_binding_interfaces_end_to_end_parity_invariance_and_training(
         half_life_kinetic_residual_bound=0.45,
         recog_supply_anchor=True,
         openness_gated_pres_ctx=True,
-        pairformer_d_pair=16,
-        pairformer_n_layers=2,
-        bidirectional_rounds=2,
-        sinkhorn_iters=4,
     )
     model = PrestoV8(cfg)
     m1a = _mhc("I", "HLA-A*02:01")
@@ -225,12 +152,6 @@ def test_wave4_binding_interfaces_end_to_end_parity_invariance_and_training(
         assert len(pnl["binding_register"]["pos_occupancy"]) == 15
         pres_mu_panel = pnl["presentation"]["surface_presentation"][0]
         assert abs(float(fb["row_pres_mu"][2].item()) - float(pres_mu_panel)) < 1e-4
-        if q0_arch in ("pairformer_monotone_dp", "pairformer_sinkhorn"):
-            assert "role_marginals" in pnl["binding_register"]
-            assert set(pnl["binding_register"]["role_marginals"].keys()) == set(BINDING_ROLE_NAMES)
-            assert len(pnl["binding_register"]["top_roles"]) == 15
-            assert "contact_logits" in fb["q0"]
-            assert "n_pfr_mass" in fb["q0"]["geom"]
 
         # 3. Sequence-only class-label invariance (exact 0.0 difference on identical grooves!)
         m_fake_ii = MHCInput(
@@ -266,11 +187,6 @@ def test_wave4_binding_interfaces_end_to_end_parity_invariance_and_training(
     opt = build_v8_optimizer(model, lr=1e-3, optimizer_type="muon_adamw")
     # Ensure AA embeddings stay in AdamW (never Muon orthogonalized!)
     assert isinstance(opt, CompositeMuonAdamW)
-    if q0_arch in ("pairformer_monotone_dp", "pairformer_sinkhorn"):
-        muon_ids = {id(p) for g in opt.muon.param_groups for p in g["params"]}
-        assert model.q0_pairformer_head is not None
-        assert id(model.q0_pairformer_head.pair_raw_pep_emb.weight) not in muon_ids
-        assert id(model.q0_pairformer_head.pair_raw_mhc_emb.weight) not in muon_ids
     nested_pairs = [
         (
             Observation(
@@ -432,88 +348,32 @@ def test_openness_gated_pres_ctx_isolates_class1_b2m_ko_from_class2() -> None:
     assert abs(float((fb_wt_rep["row_pres_mu"][1] - fb_wt_rep["row_pres_mu"][0]).item())) == 0.0
 
 
-def test_wave_g_dry_run_launcher_builds_all_five_arms() -> None:
-    import ast
-    import textwrap
-
-    from presto.scripts.runplz_presto_v6 import main as runplz_main
-
-    raw_main = getattr(runplz_main, "raw_f", runplz_main)
-    valid_params = set(inspect.signature(raw_main).parameters.keys())
-    runplz_flags = {"--detach", "--gpu", "--outputs-dir", "--log-file"}
-    assert set(WAVE_G_ARMS.keys()) == {"G0", "G1", "G2", "G3", "G4"}
-    for arm in ("G0", "G1", "G2", "G3", "G4"):
-        cmd = build_arm_command(arm)
-        assert "--use-untyped-elution-ms" in cmd
-        assert "--openness-gated-pres-ctx" in cmd
-        assert "--thermodynamic-half-life-anchor" in cmd
-        assert "--stratified-primary-sampling" in cmd
-        # Every Presto CLI flag emitted by build_arm_command must match a runplz_presto_v6 param.
-        for tok in cmd:
-            if tok.startswith("--") and tok not in runplz_flags:
-                pname = tok[2:].replace("-", "_")
-                assert pname in valid_params, f"Unknown Wave G CLI flag {tok!r} in arm {arm}"
-
-    # AST guard: _build_reg_info_from_p1_probs must stay 100% vectorized (zero Python loops!)
-    tree = ast.parse(textwrap.dedent(inspect.getsource(_build_reg_info_from_p1_probs)))
-    for node in ast.walk(tree):
-        assert not isinstance(node, ast.For), "Found forbidden Python for-loop in reg_info builder"
-    # Verify exact vectorized math on mixed peptide lengths (8, 9, 15, 22)
-    p1 = torch.rand(4, 22)
-    ri = _build_reg_info_from_p1_probs(p1, [8, 9, 15, 22])
-    assert ri["cand_counts"].tolist() == [1.0, 1.0, 7.0, 14.0]
-    assert int(ri["cand_probs"].numel()) == 1 + 1 + 7 + 14
-    assert float(ri["reg_norm_entropy"][0].item()) == 0.0
-    assert float(ri["reg_norm_entropy"][1].item()) == 0.0
-    assert 0.0 < float(ri["reg_norm_entropy"][2].item()) <= 1.0001
-
-    # Verify joint (P1, P9) span decoding recovers bulged Class I >=10-mer spans (e.g. 11-mer)
-    # and canonical 9-mer Class II cores inside a 15-mer (fixes G3 9-residue span cap!).
-    p1_b = torch.full((2, 15), 1e-4)
-    p9_b = torch.full((2, 15), 1e-4)
-    p1_b[0, 0] = 0.99
-    p9_b[0, 10] = 0.99  # bulged 11-mer Class I: span [0..10], len=11
-    p1_b[1, 3] = 0.99
-    p9_b[1, 11] = 0.99  # 15-mer Class II: canonical 9-mer core [3..11], len=9
-    ri_se = _build_reg_info_from_p1_probs(p1_b, [11, 15], p9_probs=p9_b)
-    for pi_idx, (exp_s, exp_l) in enumerate(((0, 11), (3, 9))):
-        mask_p = ri_se["cand_pair_ids"] == pi_idx
-        best_i = int(ri_se["cand_probs"][mask_p].argmax().item())
-        assert int(ri_se["cand_starts"][mask_p][best_i].item()) == exp_s
-        assert int(ri_se["cand_lens"][mask_p][best_i].item()) == exp_l
-
-
-def test_wave4_bf16_zero_dead_params_and_pairformer_bucket_chunk_parity() -> None:
-    """Audit guarantees: BF16 finite grads, zero dead params on G3/G4, zero legacy PFR dead
-    modules on G1/G2, exact length-bucketed/chunked parity, and length-invariant G3 boltzmann_fe.
-    """
+def test_wave4_bf16_zero_dead_params_on_g1() -> None:
+    """Audit guarantees: G1 omits legacy dead PFR submodules and produces finite BF16 grads."""
     m1 = _mhc("I", "HLA-A*02:01")
     m2 = _mhc("II", "HLA-DRB1*01:01")
 
-    # 1. G1/G2 omit legacy dead PFR submodules when frontier representation fixes are enabled
-    for arch in ("sliding_softpocket_fixed", "sliding_bidirectional"):
-        m_sl = PrestoV8(
-            PrestoV8Config(
-                d_model=64,
-                n_layers=1,
-                n_heads=4,
-                d_ff=128,
-                q0_arch=arch,
-                groove_grid_mode="binding_groove",
-            )
+    m_sl = PrestoV8(
+        PrestoV8Config(
+            d_model=64,
+            n_layers=1,
+            n_heads=4,
+            d_ff=128,
+            q0_arch="sliding_softpocket_fixed",
+            groove_grid_mode="binding_groove",
         )
-        assert m_sl.q0_sliding_head is not None
-        for legacy_attr in (
-            "groove_n_rim",
-            "groove_c_rim",
-            "n_pfr_proj",
-            "c_pfr_proj",
-            "n_pfr_len_proj",
-            "c_pfr_len_proj",
-        ):
-            assert getattr(m_sl.q0_sliding_head, legacy_attr) is None
+    )
+    assert m_sl.q0_sliding_head is not None
+    for legacy_attr in (
+        "groove_n_rim",
+        "groove_c_rim",
+        "n_pfr_proj",
+        "c_pfr_proj",
+        "n_pfr_len_proj",
+        "c_pfr_len_proj",
+    ):
+        assert getattr(m_sl.q0_sliding_head, legacy_attr) is None
 
-    # 2. G3 & G4: BF16 autocast finite grads + ZERO dead parameters inside q0_pairformer_head
     obs_mix = [
         Observation(
             observation_id="m_8",
@@ -523,18 +383,6 @@ def test_wave4_bf16_zero_dead_params_and_pairformer_bucket_chunk_parity() -> Non
             mhc=(m1,),
             value=20.0,
             unit="nM",
-            qualifier="=",
-            split="train",
-            context=Context(),
-        ),
-        Observation(
-            observation_id="m_9",
-            endpoint="elution_observation",
-            source="s1",
-            peptide="NLVPMVATV",
-            mhc=(m1,),
-            value=1.0,
-            unit="binary",
             qualifier="=",
             split="train",
             context=Context(),
@@ -551,119 +399,18 @@ def test_wave4_bf16_zero_dead_params_and_pairformer_bucket_chunk_parity() -> Non
             split="train",
             context=Context(),
         ),
-        Observation(
-            observation_id="m_22",
-            endpoint="elution_observation",
-            source="s1",
-            peptide="AAAPKYVKQNTLKLATGAAAAA",
-            mhc=(m2,),
-            value=1.0,
-            unit="binary",
-            qualifier="=",
-            split="train",
-            context=Context(),
-        ),
     ]
-    for arch in ("pairformer_monotone_dp", "pairformer_sinkhorn"):
-        torch.manual_seed(17)
-        model = PrestoV8(
-            PrestoV8Config(
-                d_model=64,
-                n_layers=1,
-                n_heads=4,
-                d_ff=128,
-                q0_arch=arch,
-                groove_grid_mode="binding_groove",
-                register_free_energy_mode="occupancy_weighted_pocket_energy",
-                pairformer_d_pair=16,
-                pairformer_n_layers=2,
-                sinkhorn_iters=4,
-            )
-        )
-        model.train()
-        with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
-            out = model.forward_batch(obs_mix, compute_receptors=False)
-            loss = out["primary_mu"].float().pow(2).mean()
-        loss.backward()
-        assert model.q0_pairformer_head is not None
-        dead = [
-            n
-            for n, p in model.q0_pairformer_head.named_parameters()
-            if p.requires_grad and (p.grad is None or float(p.grad.abs().sum().item()) == 0.0)
-        ]
-        nonfinite = [
-            n
-            for n, p in model.named_parameters()
-            if p.grad is not None and not torch.isfinite(p.grad).all()
-        ]
-        assert dead == [], f"{arch} had dead params in q0_pairformer_head: {dead}"
-        assert nonfinite == [], f"{arch} had non-finite BF16 grads: {nonfinite}"
-
-        # G3 length invariance: boltzmann_fe should NOT drift linearly with L/9 on 9-mer vs 22-mer
-        if arch == "pairformer_monotone_dp":
-            bfe = out["q0"]["boltzmann_fe"].detach().float()
-            assert abs(float(bfe[3].item()) - float(bfe[1].item())) < 1.5
-
-    # 3. Exact FP32 parity between unchunked single-call vs length-bucketed + chunked (chunk=2)
-    torch.manual_seed(29)
-    peps_mix = [
-        "GILGFVFT",
-        "AAAPKYVKQNTLKLATGAAAAA",
-        "PKYVKQNTLKLA",
-        "NLVPMVATV",
-        "AAPKYVKQNTLKLATGAA",
-        "APKYVKQNTLKLATG",
+    m_sl.train()
+    with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+        out = m_sl.forward_batch(obs_mix, compute_receptors=False)
+        loss = out["primary_mu"].float().pow(2).mean()
+    loss.backward()
+    nonfinite = [
+        n
+        for n, p in m_sl.named_parameters()
+        if p.grad is not None and not torch.isfinite(p.grad).all()
     ]
-    n_p, max_l, k_g, d_m = len(peps_mix), max(len(p) for p in peps_mix), 20, 64
-    p_tok = torch.randn(n_p, max_l, d_m)
-    p_raw = torch.randint(1, 21, (n_p, max_l))
-    g_ctx = torch.randn(2, 2 * d_m)
-    g_grid = torch.randn(2, k_g, d_m)
-    g_raw = torch.randint(1, 21, (2, k_g))
-    a_idx = torch.tensor([0, 1, 1, 0, 1, 1], dtype=torch.long)
-    beta_p = torch.ones(n_p)
-
-    heads: tuple[PairformerMonotoneDPBindingHead | PairformerSinkhornBindingHead, ...] = (
-        PairformerMonotoneDPBindingHead(d_model=d_m, n_grid=k_g, d_pair=16, n_layers=2, n_heads=4),
-        PairformerSinkhornBindingHead(
-            d_model=d_m, n_grid=k_g, d_pair=16, n_layers=2, n_heads=4, sinkhorn_iters=4
-        ),
-    )
-    for head in heads:
-        head.eval()
-        with torch.no_grad():
-            o_chunk = head(
-                peps_mix,
-                p_tok,
-                g_ctx,
-                g_grid,
-                a_idx,
-                beta_p,
-                p_raw_ids=p_raw,
-                g_aa_ids=g_raw,
-                pair_chunk_override=2,
-            )
-            o_full = head(
-                peps_mix,
-                p_tok,
-                g_ctx,
-                g_grid,
-                a_idx,
-                beta_p,
-                p_raw_ids=p_raw,
-                g_aa_ids=g_raw,
-                pair_chunk_override=0,
-            )
-        for key in ("z_bind", "boltzmann_fe", "pos_w", "tcr_surface_w"):
-            assert torch.allclose(o_chunk[key], o_full[key], atol=1e-4, rtol=1e-4), (
-                f"Chunk/bucket mismatch on {type(head).__name__}.{key}"
-            )
-        assert torch.allclose(
-            o_chunk["reg_info"]["role_marginals"],
-            o_full["reg_info"]["role_marginals"],
-            atol=1e-4,
-            rtol=1e-4,
-        )
+    assert nonfinite == [], f"G1 had non-finite BF16 grads: {nonfinite}"
 
 
 def test_wave4_dual_processing_b2m_ko_isolation_and_openness_hl_anchor() -> None:
@@ -882,8 +629,8 @@ def test_wave4_dual_processing_b2m_ko_isolation_and_openness_hl_anchor() -> None
     )
 
 
-def test_sliding_bidirectional_per_chunk_grid_matches_precompute_exactly() -> None:
-    """Chunked unique-grid path for G2 (sliding_bidirectional) matches precompute to FP32 1e-5."""
+def test_sliding_softpocket_per_chunk_grid_matches_precompute_exactly() -> None:
+    """Chunked unique-grid path for G1 sliding softpocket matches precompute to FP32 1e-5."""
     torch.manual_seed(17)
     cfg = PrestoV8Config(
         d_model=64,
@@ -891,8 +638,7 @@ def test_sliding_bidirectional_per_chunk_grid_matches_precompute_exactly() -> No
         n_heads=4,
         d_ff=128,
         dropout=0.0,
-        q0_arch="sliding_bidirectional",
-        bidirectional_rounds=2,
+        q0_arch="sliding_softpocket_fixed",
         groove_grid_mode="binding_groove",
         unified_register_priors=True,
         direct_pocket_bilinear=True,
@@ -985,13 +731,10 @@ def test_sliding_bidirectional_per_chunk_grid_matches_precompute_exactly() -> No
     [
         "sliding_softpocket",
         "sliding_softpocket_fixed",
-        "sliding_bidirectional",
-        "pairformer_monotone_dp",
-        "pairformer_sinkhorn",
     ],
 )
 def test_compile_v8_submodules_covers_binding_heads_and_clean_state_dict(q0_arch: str) -> None:
-    """compile_v8_submodules wraps hot binding blocks across G0-G4 with strict checkpoint parity."""
+    """compile_v8_submodules wraps hot binding blocks across G0/G1 with strict checkpoint parity."""
     from presto.models.presto_v8 import clean_v8_state_dict, compile_v8_submodules
 
     cfg = PrestoV8Config(
@@ -1000,9 +743,6 @@ def test_compile_v8_submodules_covers_binding_heads_and_clean_state_dict(q0_arch
         n_heads=4,
         d_ff=128,
         q0_arch=q0_arch,
-        bidirectional_rounds=2,
-        pairformer_d_pair=16,
-        pairformer_n_layers=2,
         groove_grid_mode="binding_groove",
         unified_register_priors=True,
         direct_pocket_bilinear=True,
@@ -1013,16 +753,9 @@ def test_compile_v8_submodules_covers_binding_heads_and_clean_state_dict(q0_arch
     compiled = compile_v8_submodules(model, mode="default", dynamic=True)
     assert "encoder" in compiled
     assert "readout._core" in compiled
-    if q0_arch.startswith("sliding_"):
-        assert any("xattn_blocks" in name for name in compiled)
-        assert "q0_sliding_head.cand_fuse" in compiled
-        assert any(name.startswith("q0_sliding_head.direct_bilinear.") for name in compiled)
-    if q0_arch == "sliding_bidirectional":
-        assert any("bidir_blocks" in name for name in compiled)
-    if q0_arch.startswith("pairformer_"):
-        assert any("q0_pairformer_head.layers" in name for name in compiled)
-    if q0_arch == "pairformer_monotone_dp":
-        assert "q0_pairformer_head.monotone_dp.log_matmul" in compiled
+    assert any("xattn_blocks" in name for name in compiled)
+    assert "q0_sliding_head.cand_fuse" in compiled
+    assert any(name.startswith("q0_sliding_head.direct_bilinear.") for name in compiled)
 
     cleaned = clean_v8_state_dict(model.state_dict())
     assert not any("_orig_mod." in k for k in cleaned)

@@ -352,7 +352,7 @@ def test_lean_aligned_encoder_param_savings_and_full_training_loop(tmp_path: Pat
     # 1. Config validation rejects incompatible q0_arch or non-IMGT grid mode
     with pytest.raises(ValueError, match="use_lean_aligned_encoder=True requires"):
         PrestoV8Config(
-            q0_arch="direct_xattn",
+            q0_arch="sliding_softpocket_fixed",
             groove_grid_mode="binding_groove",
             use_lean_aligned_encoder=True,
         )

@@ -40,7 +40,7 @@ def _tiny_v8_cfg() -> PrestoV8Config:
         d_ff=128,
         dropout=0.0,
         d_ctx=32,
-        q0_arch="poly_grid_geom_attn",
+        q0_arch="sliding_softpocket_fixed",
         groove_grid_mode="binding_groove",
         use_dual_processing=True,
         direct_pocket_bilinear=True,

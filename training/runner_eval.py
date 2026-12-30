@@ -503,31 +503,9 @@ def evaluate_v6_suites(
     cd8_macro_auc = tcell_family_macro_auc(iso_tc, "I")
     cd4_macro_auc = tcell_family_macro_auc(iso_tc, "II")
 
-    # 5. GrooveGeometry audit (V6 GrooveGeometryModule OR V8 poly_grid_geom_attn)
+    # 5. GrooveGeometry audit (V8 sliding softpocket)
     gg_audit: dict[str, dict[str, float]] = {}
-    if (
-        hasattr(model, "_encode_all")
-        and hasattr(model, "groove_physics")
-        and getattr(model.groove_physics, "geometry", None) is not None
-    ):
-        for cls_k, al_list in (
-            ("I", ("HLA-A*02:01", "HLA-B*07:02", "HLA-A*11:01")),
-            ("II", ("HLA-DRB1*01:01", "HLA-DRB1*04:01")),
-        ):
-            for al in al_list:
-                if al not in (allele_cat.get(cls_k) or {}):
-                    continue
-                m_obj = _mhc_from_cat(cls_k, al)
-                ep, _ = model._encode_all([m_obj.groove1, m_obj.groove2])
-                gp = model.groove_physics.geometry.predict_allele_params(
-                    ep[m_obj.groove1].unsqueeze(0), ep[m_obj.groove2].unsqueeze(0)
-                )
-                gg_audit[al] = {k: round(float(v.item()), 4) for k, v in gp.items()}
-    elif (
-        getattr(model, "q0_geom_attn", None) is not None
-        or getattr(model, "q0_sliding_head", None) is not None
-        or getattr(model, "q0_pairformer_head", None) is not None
-    ) and hasattr(model, "forward_batch"):
+    if getattr(model, "q0_sliding_head", None) is not None and hasattr(model, "forward_batch"):
         probe_obs: list[Observation] = []
         probe_als: list[tuple[str, str]] = []
         for cls_k, al_list, pep in (

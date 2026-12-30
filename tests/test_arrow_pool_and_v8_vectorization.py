@@ -739,7 +739,7 @@ def test_v8_vectorized_forward_batch_exact_parity_all_endpoints(
         n_heads=4,
         d_ff=128,
         dropout=0.0,
-        q0_arch="poly_grid_geom_attn",
+        q0_arch="sliding_softpocket_fixed",
         dedicated_ms_encoder=True,
         detach_q5_upstream=True,
         distinct_binding_assay_heads=distinct_binding,
@@ -786,7 +786,7 @@ def test_v8_vectorized_train_step_gradients_all_heads() -> None:
         n_heads=4,
         d_ff=128,
         dropout=0.1,
-        q0_arch="poly_grid_geom_attn",
+        q0_arch="sliding_softpocket_fixed",
         dedicated_ms_encoder=True,
         detach_q5_upstream=True,
         distinct_binding_assay_heads=True,
@@ -818,7 +818,7 @@ def test_v8_vectorized_train_step_gradients_all_heads() -> None:
     assert all(torch.isfinite(p.grad).all() for p in grad_params)
 
 
-@pytest.mark.parametrize("q0_arch", ["sliding_softpocket", "poly_grid_geom_attn"])
+@pytest.mark.parametrize("q0_arch", ["sliding_softpocket", "sliding_softpocket_fixed"])
 def test_v8_vectorized_bf16_autocast_forward_and_backward(q0_arch: str) -> None:
     """Vectorized forward_batch + backward must run cleanly under BF16 autocast."""
     torch.manual_seed(41)
@@ -832,7 +832,6 @@ def test_v8_vectorized_bf16_autocast_forward_and_backward(q0_arch: str) -> None:
         dedicated_ms_encoder=True,
         detach_q5_upstream=True,
         distinct_binding_assay_heads=True,
-        use_dense_shift_scan=(q0_arch == "poly_grid_geom_attn"),
         groove_conditioned_contact=True,
         use_dual_processing=True,
         anchor_pinned_bulge=True,

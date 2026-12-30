@@ -1184,21 +1184,6 @@ class V8CompileRegistry:
             model.readout = compile_fn(readout, mode=mode, dynamic=dynamic)
             compiled.append("readout")
 
-        # Pairformer layers + compiled MonotoneAlignmentDP (static over 4 fixed bucket widths!)
-        pf_head = getattr(model, "q0_pairformer_head", None)
-        if pf_head is not None:
-            if isinstance(getattr(pf_head, "layers", None), nn.ModuleList):
-                for li in range(len(pf_head.layers)):
-                    pf_head.layers[li] = compile_fn(pf_head.layers[li], mode=mode, dynamic=dynamic)
-                compiled.append(f"q0_pairformer_head.layers[0..{len(pf_head.layers) - 1}]")
-            dp_mod = getattr(pf_head, "monotone_dp", None)
-            lm_mod = getattr(dp_mod, "log_matmul", None) if dp_mod is not None else None
-            if dp_mod is not None and isinstance(lm_mod, nn.Module):
-                # Compile ONLY the compact LogSemiringMatmul kernel with dynamic=True (<1.5s
-                # compile, 0 recompiles across any (B, L)!) instead of unrolling 2*L DP steps.
-                dp_mod.log_matmul = compile_fn(lm_mod, mode=mode, dynamic=True)
-                compiled.append("q0_pairformer_head.monotone_dp.log_matmul")
-
         # GrooveSurfaceEncoder + 3D cross-chain groove Transformer layers
         gse = getattr(model, "groove_surface_encoder", None)
         if gse is not None and isinstance(getattr(gse, "layers", None), nn.ModuleList):
@@ -1221,11 +1206,6 @@ class V8CompileRegistry:
             if pfr_rim is not None and hasattr(pfr_rim, "enable_compiled_kernels"):
                 pfr_rim.enable_compiled_kernels(compile_fn=compile_fn, mode=mode, dynamic=dynamic)
                 compiled.append("q0_sliding_head.pfr_rim_attn")
-            bidir = getattr(sl_head, "bidir_blocks", None)
-            if isinstance(bidir, nn.ModuleList) and len(bidir) > 0:
-                for bi in range(len(bidir)):
-                    bidir[bi] = compile_fn(bidir[bi], mode=mode, dynamic=dynamic)
-                compiled.append(f"q0_sliding_head.bidir_blocks[0..{len(bidir) - 1}]")
             xblks = getattr(sl_head, "xattn_blocks", None)
             if isinstance(xblks, nn.ModuleList) and len(xblks) > 0:
                 n_xc = 0

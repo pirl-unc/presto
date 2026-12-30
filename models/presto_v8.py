@@ -49,15 +49,12 @@ from ..data.modular import Observation
 from .binding_interfaces import (
     BINDING_ROLE_NAMES as BINDING_ROLE_NAMES,
     VALID_PFR_POS_MODES as VALID_PFR_POS_MODES,
-    BidirectionalInducedFitBlock as BidirectionalInducedFitBlock,
     CoreRelativePositionEncoder as CoreRelativePositionEncoder,
     DualTerminusEncoder as DualTerminusEncoder,
     GlobalSummaryAdaLN as GlobalSummaryAdaLN,
     Groove3DRBFBias as Groove3DRBFBias,
     GrooveCrossChainBlock as GrooveCrossChainBlock,
     PFRGrooveRimAttention as PFRGrooveRimAttention,
-    PairformerMonotoneDPBindingHead as PairformerMonotoneDPBindingHead,
-    PairformerSinkhornBindingHead as PairformerSinkhornBindingHead,
     RoPESelfAttentionBlock as RoPESelfAttentionBlock,
     build_imgt_groove_3d_tensors as build_imgt_groove_3d_tensors,
     build_imgt_groove_coords as build_imgt_groove_coords,
@@ -96,8 +93,6 @@ from .ms_assay import (
 from .presto_v6 import (
     DEFAULT_BINDING_ENDPOINTS as DEFAULT_BINDING_ENDPOINTS,
     DEFAULT_CELL_TYPES as DEFAULT_CELL_TYPES,
-    _PairBiasedCrossAttn as _PairBiasedCrossAttn,
-    _SoftStructuralPocketExtractor as _SoftStructuralPocketExtractor,
     _segment_logsumexp_and_softmax as _segment_logsumexp_and_softmax,
     resolve_row_immune_species as resolve_row_immune_species,
 )
@@ -105,18 +100,13 @@ from .register_layout import RegisterLayout as RegisterLayout, spans_for_length 
 from .v8_binding import (
     GrooveSurfaceTransformer as GrooveSurfaceTransformer,
     _DirectPocketBilinearModule as _DirectPocketBilinearModule,
-    _GrooveParameterizedCoreAttention as _GrooveParameterizedCoreAttention,
-    _PairContactBlock as _PairContactBlock,
-    _PolyGridBlock as _PolyGridBlock,
     _PreLNCrossAttnBlock as _PreLNCrossAttnBlock,
-    _PreLNJointBlock as _PreLNJointBlock,
     _SlidingRegisterBindingHead as _SlidingRegisterBindingHead,
     _align_groove_indices_arrays as _align_groove_indices_arrays,
     _call_grouped_mm as _call_grouped_mm,
     _can_use_cuda_grouped_mm as _can_use_cuda_grouped_mm,
     _effective_grouped_mm_dtype as _effective_grouped_mm_dtype,
     _extract_reg_info_cpu as _extract_reg_info_cpu,
-    _fourier_pos_embed as _fourier_pos_embed,
     _init_mhc_core_groove_contact_logits as _init_mhc_core_groove_contact_logits,
     _probe_cuda_grouped_mm_autograd as _probe_cuda_grouped_mm_autograd,
     _resample_chain_to_grid as _resample_chain_to_grid,
@@ -273,380 +263,110 @@ class PrestoV8(nn.Module):
 
         self.groove_cross_sa: nn.MultiheadAttention | None = None
         self.groove_cross_norm: nn.LayerNorm | None = None
-        self.groove_cross_gate: nn.Parameter | None = None
         self.groove_cross_blocks: nn.ModuleList | None = None
-        self.pocket_extractor: _SoftStructuralPocketExtractor | None = None
-        self.q0_xattn_blocks: nn.ModuleList | None = None
-        self.q0_pair_blocks: nn.ModuleList | None = None
-        self.q0_grid_blocks: nn.ModuleList | None = None
         self.q0_grid_slot_emb: nn.Embedding | None = None
         self.q0_g1_norm: nn.LayerNorm | None = None
         self.q0_g2_norm: nn.LayerNorm | None = None
-        self.q0_pep_local_conv: nn.Conv1d | None = None
-        self.q0_geom_attn: _GrooveParameterizedCoreAttention | None = None
-        self.q0_sliding_head: _SlidingRegisterBindingHead | None = None
-        self.q0_pairformer_head: (
-            PairformerMonotoneDPBindingHead | PairformerSinkhornBindingHead | None
-        ) = None
-        self.groove_term_gate_mlp: nn.Sequential | None = None
-        self.q0_raw_aa_proj: nn.Linear | None = None
-        self.q0_joint_blocks: nn.ModuleList | None = None
-        self.q0_cls_token: nn.Parameter | None = None
-        self.q0_joint_norm: nn.LayerNorm | None = None
-        self.q0_joint_fuse: nn.Sequential | None = None
 
-        if self.q0_arch == "direct_xattn":
-            if self.config.use_groove_cross_chain_sa:
-                self.groove_cross_sa = nn.MultiheadAttention(
-                    d, self.config.n_heads, dropout=self.config.dropout, batch_first=True
+        if self.groove_grid_mode in VALID_V8_IMGT_GRID_MODES:
+            sel_slots, sel_idxs, _ = (
+                resolve_pan_grid_slots(self.config.groove_grid_slots)
+                if self.config.groove_grid_slots
+                else pan193_grid_specs(self.groove_grid_mode)
+            )
+            if not self.config.groove_grid_slots:
+                self.config = replace(self.config, groove_grid_slots=sel_slots)
+            h1_n = sum(1 for h, _ in sel_slots if h == "HALF1")
+            assert all(h == "HALF1" for h, _ in sel_slots[:h1_n])
+            assert all(h == "HALF2" for h, _ in sel_slots[h1_n:])
+            self._imgt_grid_slots = sel_slots
+            self._imgt_grid_indices = sel_idxs
+            self._imgt_grid_half1_count = h1_n
+            self._n_grid_per_chain = max(1, h1_n)
+            self._n_grid_total = len(sel_slots)
+            if self.config.use_streamlined_groove_surface:
+                rim_slots_s = self.config.q5_rim_slots or tcr_kir_rim_grid_specs()[0]
+                if not self.config.q5_rim_slots:
+                    self.config = replace(self.config, q5_rim_slots=rim_slots_s)
+                self.groove_surface_encoder = GrooveSurfaceTransformer(
+                    d,
+                    sel_slots,
+                    rim_slots_s,
+                    n_layers=min(2, self.config.n_layers),
+                    n_heads=self.config.n_heads,
+                    d_ff=max(2 * d, self.config.d_ff // 2),
+                    dropout=self.config.dropout,
+                    use_topology_embedding=bool(self.config.use_topology_embedding),
                 )
-                self.groove_cross_norm = nn.LayerNorm(d)
-            self.q0_xattn_blocks = nn.ModuleList(
-                [
-                    _PreLNCrossAttnBlock(
-                        d, self.config.n_heads, self.config.d_ff, dropout=self.config.dropout
-                    )
-                    for _ in range(int(self.config.n_q0_layers))
-                ]
-            )
-            self.pep_ms_convs = nn.ModuleList(
-                [
-                    nn.Conv1d(d, d, kernel_size=k, padding=k // 2, groups=d)
-                    for k in self.config.core_kernels
-                ]
-            )
-            self.pep_conv_norm = nn.LayerNorm(d)
-            self.pep_conv_out = nn.Linear(d, d)
-            nn.init.normal_(self.pep_conv_out.weight, std=0.05)
-            nn.init.zeros_(self.pep_conv_out.bias)
-        elif self.q0_arch == "pair_contact":
-            if self.config.use_groove_cross_chain_sa:
-                self.groove_cross_sa = nn.MultiheadAttention(
-                    d, self.config.n_heads, dropout=self.config.dropout, batch_first=True
-                )
-                self.groove_cross_norm = nn.LayerNorm(d)
-            # Direct unblurred raw-AA projection preserves razor-sharp single-residue polymorphisms
-            self.q0_raw_aa_proj = nn.Linear(d, d, bias=False)
-            self.q0_pair_blocks = nn.ModuleList(
-                [
-                    _PairContactBlock(
-                        d, self.config.n_heads, self.config.d_ff, dropout=self.config.dropout
-                    )
-                    for _ in range(int(self.config.n_q0_layers))
-                ]
-            )
-            self.pep_ms_convs = nn.ModuleList(
-                [
-                    nn.Conv1d(d, d, kernel_size=k, padding=k // 2, groups=d)
-                    for k in self.config.core_kernels
-                ]
-            )
-            self.pep_conv_norm = nn.LayerNorm(d)
-            self.pep_conv_out = nn.Linear(d, d)
-            nn.init.normal_(self.pep_conv_out.weight, std=0.05)
-            nn.init.zeros_(self.pep_conv_out.bias)
-        elif self.q0_arch in ("poly_grid", "poly_grid_equiv", "poly_grid_geom_attn"):
-            is_imgt_grid = self.groove_grid_mode in VALID_V8_IMGT_GRID_MODES
-            if is_imgt_grid:
-                sel_slots, sel_idxs, _ = (
-                    resolve_pan_grid_slots(self.config.groove_grid_slots)
-                    if self.config.groove_grid_slots
-                    else pan193_grid_specs(self.groove_grid_mode)
-                )
-                if not self.config.groove_grid_slots:
-                    self.config = replace(self.config, groove_grid_slots=sel_slots)
-                h1_n = sum(1 for h, _ in sel_slots if h == "HALF1")
-                assert all(h == "HALF1" for h, _ in sel_slots[:h1_n])
-                assert all(h == "HALF2" for h, _ in sel_slots[h1_n:])
-                self._imgt_grid_slots = sel_slots
-                self._imgt_grid_indices = sel_idxs
-                self._imgt_grid_half1_count = h1_n
-                self._n_grid_per_chain = max(1, h1_n)
-                self._n_grid_total = len(sel_slots)
+            else:
                 self.q0_imgt_aa_emb = nn.Embedding(IMGT_AA_VOCAB_SIZE, d)
                 nn.init.normal_(self.q0_imgt_aa_emb.weight, std=1.0 / math.sqrt(float(d)))
                 self.q0_imgt_ins_proj = nn.Linear(1, d, bias=False)
                 nn.init.zeros_(self.q0_imgt_ins_proj.weight)
-            else:
-                self._n_grid_per_chain = max(16, int(self.config.groove_grid_per_chain))
-                self._n_grid_total = 2 * self._n_grid_per_chain
-            is_equiv = self.q0_arch in ("poly_grid_equiv", "poly_grid_geom_attn")
+        else:
+            self._n_grid_per_chain = max(16, int(self.config.groove_grid_per_chain))
+            self._n_grid_total = 2 * self._n_grid_per_chain
+        if self.groove_surface_encoder is None:
             if self.config.use_groove_cross_chain_sa:
-                self.groove_cross_sa = nn.MultiheadAttention(
-                    d, self.config.n_heads, dropout=self.config.dropout, batch_first=True
-                )
-                self.groove_cross_norm = nn.LayerNorm(d)
-            self.q0_raw_aa_proj = nn.Linear(d, d, bias=False)
-            self.q0_grid_slot_emb = nn.Embedding(self._n_grid_total, d)
-            nn.init.normal_(self.q0_grid_slot_emb.weight, std=0.2)
-            if is_equiv or is_imgt_grid:
-                self.q0_g1_norm = nn.LayerNorm(d)
-                self.q0_g2_norm = nn.LayerNorm(d)
-            if is_equiv:
-                self.q0_pep_local_conv = nn.Conv1d(d, d, kernel_size=3, padding=1, groups=d)
-            self.q0_grid_blocks = nn.ModuleList(
-                [
-                    _PolyGridBlock(
-                        d,
-                        self.config.n_heads,
-                        self.config.d_ff,
-                        n_grid=self._n_grid_total,
-                        n_ch=4,
-                        equiv_register_conv=is_equiv,
-                        dropout=self.config.dropout,
-                    )
-                    for _ in range(int(self.config.n_q0_layers))
-                ]
-            )
-            self.pep_ms_convs = nn.ModuleList(
-                [
-                    nn.Conv1d(d, d, kernel_size=k, padding=k // 2, groups=d)
-                    for k in self.config.core_kernels
-                ]
-            )
-            self.pep_conv_norm = nn.LayerNorm(d)
-            self.pep_conv_out = nn.Linear(d, d)
-            nn.init.normal_(self.pep_conv_out.weight, std=0.05)
-            nn.init.zeros_(self.pep_conv_out.bias)
-            if self.q0_arch == "poly_grid_geom_attn":
-                self.q0_geom_attn = _GrooveParameterizedCoreAttention(
-                    d,
-                    n_grid=self._n_grid_total,
-                    n_core_slots=int(self.config.n_core_slots),
-                    n_candidates=int(self.config.n_core_candidates),
-                    use_core_groove_contact=bool(self.config.use_core_groove_contact),
-                    use_dense_shift_scan=bool(self.config.use_dense_shift_scan),
-                    groove_conditioned_contact=bool(self.config.groove_conditioned_contact),
-                    max_scan_shifts=int(self.config.max_scan_shifts),
-                    groove_grid_mode=self.groove_grid_mode,
-                    groove_grid_slots=self._imgt_grid_slots,
-                    direct_pocket_bilinear=bool(self.config.direct_pocket_bilinear),
-                    dropout=self.config.dropout,
-                )
-            else:
-                # Sequence-only groove-conditioned terminal-anchor gate
-                self.groove_term_gate_mlp = nn.Sequential(
-                    nn.LayerNorm(2 * d), nn.Linear(2 * d, 64), nn.GELU(), nn.Linear(64, 1)
-                )
-        elif self.q0_arch in (
-            "sliding_xattn",
-            "sliding_softpocket",
-            "sliding_softpocket_fixed",
-            "sliding_bidirectional",
-            "pairformer_monotone_dp",
-            "pairformer_sinkhorn",
-        ):
-            if self.groove_grid_mode in VALID_V8_IMGT_GRID_MODES:
-                sel_slots, sel_idxs, _ = (
-                    resolve_pan_grid_slots(self.config.groove_grid_slots)
-                    if self.config.groove_grid_slots
-                    else pan193_grid_specs(self.groove_grid_mode)
-                )
-                if not self.config.groove_grid_slots:
-                    self.config = replace(self.config, groove_grid_slots=sel_slots)
-                h1_n = sum(1 for h, _ in sel_slots if h == "HALF1")
-                assert all(h == "HALF1" for h, _ in sel_slots[:h1_n])
-                assert all(h == "HALF2" for h, _ in sel_slots[h1_n:])
-                self._imgt_grid_slots = sel_slots
-                self._imgt_grid_indices = sel_idxs
-                self._imgt_grid_half1_count = h1_n
-                self._n_grid_per_chain = max(1, h1_n)
-                self._n_grid_total = len(sel_slots)
-                if self.config.use_streamlined_groove_surface:
-                    rim_slots_s = self.config.q5_rim_slots or tcr_kir_rim_grid_specs()[0]
-                    if not self.config.q5_rim_slots:
-                        self.config = replace(self.config, q5_rim_slots=rim_slots_s)
-                    self.groove_surface_encoder = GrooveSurfaceTransformer(
-                        d,
-                        sel_slots,
-                        rim_slots_s,
-                        n_layers=min(2, self.config.n_layers),
-                        n_heads=self.config.n_heads,
-                        d_ff=max(2 * d, self.config.d_ff // 2),
-                        dropout=self.config.dropout,
-                        use_topology_embedding=bool(self.config.use_topology_embedding),
+                n_gc_layers = max(1, int(self.config.groove_cross_layers))
+                if n_gc_layers > 1:
+                    self.groove_cross_blocks = nn.ModuleList(
+                        [
+                            GrooveCrossChainBlock(
+                                d,
+                                self.config.n_heads,
+                                self.config.d_ff,
+                                dropout=self.config.dropout,
+                                use_3d_pair_bias=bool(self.config.groove_3d_contact_bias),
+                                use_rmsnorm=True,
+                            )
+                            for _ in range(n_gc_layers)
+                        ]
                     )
                 else:
-                    self.q0_imgt_aa_emb = nn.Embedding(IMGT_AA_VOCAB_SIZE, d)
-                    nn.init.normal_(self.q0_imgt_aa_emb.weight, std=1.0 / math.sqrt(float(d)))
-                    self.q0_imgt_ins_proj = nn.Linear(1, d, bias=False)
-                    nn.init.zeros_(self.q0_imgt_ins_proj.weight)
-            else:
-                self._n_grid_per_chain = max(16, int(self.config.groove_grid_per_chain))
-                self._n_grid_total = 2 * self._n_grid_per_chain
-            if self.groove_surface_encoder is None:
-                if self.config.use_groove_cross_chain_sa:
-                    n_gc_layers = max(1, int(self.config.groove_cross_layers))
-                    if n_gc_layers > 1:
-                        self.groove_cross_blocks = nn.ModuleList(
-                            [
-                                GrooveCrossChainBlock(
-                                    d,
-                                    self.config.n_heads,
-                                    self.config.d_ff,
-                                    dropout=self.config.dropout,
-                                    use_3d_pair_bias=bool(self.config.groove_3d_contact_bias),
-                                    use_rmsnorm=True,
-                                )
-                                for _ in range(n_gc_layers)
-                            ]
-                        )
-                    else:
-                        self.groove_cross_sa = nn.MultiheadAttention(
-                            d, self.config.n_heads, dropout=self.config.dropout, batch_first=True
-                        )
-                        self.groove_cross_norm = nn.LayerNorm(d)
-                self.q0_grid_slot_emb = nn.Embedding(self._n_grid_total, d)
-                nn.init.normal_(self.q0_grid_slot_emb.weight, std=0.2)
-                self.q0_g1_norm = nn.LayerNorm(d)
-                self.q0_g2_norm = nn.LayerNorm(d)
-            self.q0_raw_aa_proj = nn.Linear(d, d, bias=False)
-            if self.q0_arch == "pairformer_monotone_dp":
-                self.q0_pairformer_head = PairformerMonotoneDPBindingHead(
-                    d,
-                    n_grid=self._n_grid_total,
-                    n_heads=self.config.n_heads,
-                    d_ff=self.config.d_ff,
-                    d_pair=int(self.config.pairformer_d_pair),
-                    n_layers=int(self.config.pairformer_n_layers),
-                    dropout=self.config.dropout,
-                    groove_grid_slots=tuple(self._imgt_grid_slots or ()),  # type: ignore[arg-type]
-                    boltzmann_em_energy=bool(
-                        self.config.register_free_energy_mode == "occupancy_weighted_pocket_energy"
-                        or self.config.boltzmann_em_energy
-                    ),
-                    exact_equilibrium_partition=bool(
-                        self.config.register_free_energy_mode == "exact_equilibrium_partition"
-                    ),
-                )
-            elif self.q0_arch == "pairformer_sinkhorn":
-                self.q0_pairformer_head = PairformerSinkhornBindingHead(
-                    d,
-                    n_grid=self._n_grid_total,
-                    n_heads=self.config.n_heads,
-                    d_ff=self.config.d_ff,
-                    d_pair=int(self.config.pairformer_d_pair),
-                    n_layers=int(self.config.pairformer_n_layers),
-                    sinkhorn_iters=int(self.config.sinkhorn_iters),
-                    dropout=self.config.dropout,
-                    groove_grid_slots=tuple(self._imgt_grid_slots or ()),  # type: ignore[arg-type]
-                )
-            else:
-                self.q0_sliding_head = _SlidingRegisterBindingHead(
-                    d,
-                    mode="xattn" if self.q0_arch == "sliding_xattn" else "softpocket",
-                    n_heads=self.config.n_heads,
-                    d_ff=self.config.d_ff,
-                    n_grid=self._n_grid_total,
-                    n_core_slots=9,
-                    n_ch=4,
-                    n_layers=int(self.config.n_q0_layers),
-                    dropout=self.config.dropout,
-                    anchor_pinned_bulge=bool(self.config.anchor_pinned_bulge),
-                    unified_register_priors=bool(self.config.unified_register_priors),
-                    groove_grid_mode=self.groove_grid_mode,
-                    groove_grid_slots=self._imgt_grid_slots,
-                    direct_pocket_bilinear=bool(self.config.direct_pocket_bilinear),
-                    register_free_energy_mode=str(self.config.register_free_energy_mode),
-                    boltzmann_em_energy=bool(self.config.boltzmann_em_energy),
-                    boltzmann_detached_geom=bool(self.config.boltzmann_detached_geom),
-                    direct_bilinear_rank=int(self.config.direct_bilinear_rank),
-                    openness_gated_direct_bilinear=bool(self.config.openness_gated_direct_bilinear),
-                    use_frontier_rep_fixes=self.q0_arch
-                    in ("sliding_softpocket_fixed", "sliding_bidirectional"),
-                    bidirectional_rounds=(
-                        max(1, int(self.config.bidirectional_rounds))
-                        if self.q0_arch == "sliding_bidirectional"
-                        else 0
-                    ),
-                    suppress_open_groove_terminus=bool(enc_pos_encoding == "rope"),
-                    closed_early_terminus=bool(seq_pe_mode == "rope_closed_early_term"),
-                    discrete_closed_slots=bool(
-                        seq_pe_mode == "rope_closed_early_term"
-                        or self.config.discrete_terminus_mode in ("class1", "class1_and_ms")
-                    ),
-                    groove_3d_contact_bias=bool(self.config.groove_3d_contact_bias),
-                    use_qk_norm=bool(self.config.use_qk_norm),
-                    use_rmsnorm=bool(self.config.use_rmsnorm),
-                    core_relative_pfr_pos=bool(self.config.core_relative_pfr_pos),
-                    pfr_pos_mode=str(self.config.pfr_pos_mode),
-                    register_preserving_presentation=bool(
-                        self.config.register_preserving_presentation
-                    ),
-                    core_relative_recognition=bool(self.config.core_relative_recognition),
-                )
-        elif self.q0_arch == "joint_transformer":
-            self.q0_cls_token = nn.Parameter(torch.randn(1, 1, d) * 0.1)
-            self.q0_joint_blocks = nn.ModuleList(
-                [
-                    _PreLNJointBlock(
-                        d, self.config.n_heads, self.config.d_ff, dropout=self.config.dropout
+                    self.groove_cross_sa = nn.MultiheadAttention(
+                        d, self.config.n_heads, dropout=self.config.dropout, batch_first=True
                     )
-                    for _ in range(int(self.config.n_q0_layers))
-                ]
-            )
-            self.q0_joint_norm = nn.LayerNorm(d)
-            self.q0_joint_fuse = nn.Sequential(
-                nn.LayerNorm(2 * d),
-                nn.Linear(2 * d, d),
-                nn.GELU(),
-                nn.Linear(d, d),
-            )
-        else:
-            # Legacy V8.0-V8.2 pocket_extractor path (retained for apples-to-apples ablation)
-            if self.config.use_groove_cross_chain_sa:
-                self.groove_cross_sa = nn.MultiheadAttention(
-                    d, self.config.n_heads, dropout=self.config.dropout, batch_first=True
-                )
-                self.groove_cross_norm = nn.LayerNorm(d)
-                self.groove_cross_gate = nn.Parameter(torch.zeros(()))
-            self.pocket_extractor = _SoftStructuralPocketExtractor(
-                d,
-                n_pockets=self.config.n_pockets,
-                n_heads=self.config.n_heads,
-                dropout=self.config.dropout,
-            )
-            self.pep_pos_proj = nn.Linear(4, d)
-            nn.init.zeros_(self.pep_pos_proj.weight)
-            nn.init.zeros_(self.pep_pos_proj.bias)
-            c_rank = max(24, d // 8)
-            pep_mod_lin = nn.Linear(2 * d, d)
-            nn.init.zeros_(pep_mod_lin.weight)
-            nn.init.zeros_(pep_mod_lin.bias)
-            self.pep_groove_mod = nn.Sequential(nn.LayerNorm(2 * d), pep_mod_lin)
-            self.pep_contact_u = nn.Linear(d, c_rank, bias=False)
-            self.mhc_contact_v = nn.Linear(d, c_rank, bias=False)
-            self.contact_ctx_proj = nn.Linear(d, d)
-            nn.init.zeros_(self.contact_ctx_proj.weight)
-            nn.init.zeros_(self.contact_ctx_proj.bias)
-
-            self.pb_xattn_1 = _PairBiasedCrossAttn(d, self.config.n_heads, c_rank)
-            self.pb_norm_1 = nn.LayerNorm(d)
-            self.pb_ffn_norm_1 = nn.LayerNorm(d)
-            self.pb_ffn_gate_1 = nn.Linear(d, self.config.d_ff)
-            self.pb_ffn_up_1 = nn.Linear(d, self.config.d_ff)
-            self.pb_ffn_down_1 = nn.Linear(self.config.d_ff, d)
-
-            self.pep_self_attn = nn.MultiheadAttention(
-                d, self.config.n_heads, dropout=self.config.dropout, batch_first=True
-            )
-            self.pep_self_norm = nn.LayerNorm(d)
-            self.pep_ms_convs = nn.ModuleList(
-                [
-                    nn.Conv1d(d, d, kernel_size=k, padding=k // 2, groups=d)
-                    for k in self.config.core_kernels
-                ]
-            )
-            self.pep_conv_out = nn.Linear(d, d)
-            nn.init.zeros_(self.pep_conv_out.weight)
-            nn.init.zeros_(self.pep_conv_out.bias)
-
-            self.pb_xattn_2 = _PairBiasedCrossAttn(d, self.config.n_heads, c_rank)
-            self.pb_norm_2 = nn.LayerNorm(d)
-            self.pb_ffn_norm_2 = nn.LayerNorm(d)
-            self.pb_ffn_gate_2 = nn.Linear(d, self.config.d_ff)
-            self.pb_ffn_up_2 = nn.Linear(d, self.config.d_ff)
-            self.pb_ffn_down_2 = nn.Linear(self.config.d_ff, d)
+                    self.groove_cross_norm = nn.LayerNorm(d)
+            self.q0_grid_slot_emb = nn.Embedding(self._n_grid_total, d)
+            nn.init.normal_(self.q0_grid_slot_emb.weight, std=0.2)
+            self.q0_g1_norm = nn.LayerNorm(d)
+            self.q0_g2_norm = nn.LayerNorm(d)
+        self.q0_raw_aa_proj = nn.Linear(d, d, bias=False)
+        self.q0_sliding_head = _SlidingRegisterBindingHead(
+            d,
+            n_heads=self.config.n_heads,
+            d_ff=self.config.d_ff,
+            n_grid=self._n_grid_total,
+            n_core_slots=9,
+            n_ch=4,
+            n_layers=int(self.config.n_q0_layers),
+            dropout=self.config.dropout,
+            anchor_pinned_bulge=bool(self.config.anchor_pinned_bulge),
+            unified_register_priors=bool(self.config.unified_register_priors),
+            groove_grid_mode=self.groove_grid_mode,
+            groove_grid_slots=self._imgt_grid_slots,
+            direct_pocket_bilinear=bool(self.config.direct_pocket_bilinear),
+            register_free_energy_mode=str(self.config.register_free_energy_mode),
+            boltzmann_em_energy=bool(self.config.boltzmann_em_energy),
+            boltzmann_detached_geom=bool(self.config.boltzmann_detached_geom),
+            direct_bilinear_rank=int(self.config.direct_bilinear_rank),
+            openness_gated_direct_bilinear=bool(self.config.openness_gated_direct_bilinear),
+            use_frontier_rep_fixes=self.q0_arch == "sliding_softpocket_fixed",
+            suppress_open_groove_terminus=bool(enc_pos_encoding == "rope"),
+            closed_early_terminus=bool(seq_pe_mode == "rope_closed_early_term"),
+            discrete_closed_slots=bool(
+                seq_pe_mode == "rope_closed_early_term"
+                or self.config.discrete_terminus_mode in ("class1", "class1_and_ms")
+            ),
+            groove_3d_contact_bias=bool(self.config.groove_3d_contact_bias),
+            use_qk_norm=bool(self.config.use_qk_norm),
+            use_rmsnorm=bool(self.config.use_rmsnorm),
+            core_relative_pfr_pos=bool(self.config.core_relative_pfr_pos),
+            pfr_pos_mode=str(self.config.pfr_pos_mode),
+            register_preserving_presentation=bool(self.config.register_preserving_presentation),
+            core_relative_recognition=bool(self.config.core_relative_recognition),
+        )
 
         beta_out = nn.Linear(64, 1)
         with torch.no_grad():
@@ -655,37 +375,6 @@ class PrestoV8(nn.Module):
         self.groove_beta_mlp = nn.Sequential(
             nn.LayerNorm(2 * d), nn.Linear(2 * d, 64), nn.GELU(), beta_out
         )
-        if self.q0_arch in (
-            "poly_grid_geom_attn",
-            "sliding_xattn",
-            "sliding_softpocket",
-            "sliding_softpocket_fixed",
-            "sliding_bidirectional",
-            "pairformer_monotone_dp",
-            "pairformer_sinkhorn",
-        ):
-            self.pos_energy_head: nn.Linear | None = None
-            self.allele_pool_q: nn.Sequential | None = None
-            self.bind_fuse: nn.Sequential | None = None
-        else:
-            self.pos_energy_head = nn.Linear(d, 1)
-            self.allele_pool_q = nn.Sequential(
-                nn.LayerNorm(2 * d),
-                nn.Linear(2 * d, d),
-                nn.GELU(),
-                nn.Linear(d, self.config.n_pool_queries * d),
-            )
-            n_fuse_slots = (
-                self.config.n_pool_queries + 6
-                if self.q0_arch in ("pair_contact", "poly_grid", "poly_grid_equiv")
-                else self.config.n_pool_queries + 1
-            )
-            self.bind_fuse = nn.Sequential(
-                nn.LayerNorm(n_fuse_slots * d),
-                nn.Linear(n_fuse_slots * d, d),
-                nn.GELU(),
-                nn.Linear(d, d),
-            )
 
         # Stage 2: Processing Node (multi-junction flank Conv -> z_proc) + Context Encoder
         self.flank_aa_emb = nn.Embedding(21, 32, padding_idx=20)
@@ -1888,7 +1577,6 @@ class PrestoV8(nn.Module):
         n_pairs = len(unique_pairs)
         first_t = enc_pooled[unique_pairs[0][0]]
         dev, dt = first_t.device, first_t.dtype
-        d = self.config.d_model
 
         if collated_binding is not None and collated_binding.pair_al_idx is not None:
             unique_alleles: Sequence[tuple[str, str, bool | None]] = collated_binding.unique_alleles
@@ -1909,7 +1597,6 @@ class PrestoV8(nn.Module):
             unique_alleles = unique_alleles_l
             pair_al_t_pre = None
 
-        n_al = len(unique_alleles)
         c0 = self.groove_chain_emb.weight[0].to(dtype=dt)
         c1 = self.groove_chain_emb.weight[1].to(dtype=dt)
         top_drop_p = float(self.config.groove_topology_dropout_p) if self.training else 0.0
@@ -1935,66 +1622,12 @@ class PrestoV8(nn.Module):
             g1_u = torch.stack([enc_pooled[g1] for g1, _, _ in unique_alleles], dim=0)
             g2_u = torch.stack([enc_pooled[g2] for _, g2, _ in unique_alleles], dim=0)
             g_ctx_u = torch.cat([g1_u, g2_u], dim=-1)
-        need_g_bank = self.q0_arch not in (
-            "sliding_softpocket",
-            "sliding_softpocket_fixed",
-            "sliding_bidirectional",
-            "pairformer_monotone_dp",
-            "pairformer_sinkhorn",
-            "poly_grid",
-            "poly_grid_equiv",
-            "poly_grid_geom_attn",
-        )
-        if need_g_bank:
-            g_tok_list: list[torch.Tensor] = []
-            g_pos_list: list[torch.Tensor] = []
-            for g1, g2, same_chain in unique_alleles:
-                s1, s2 = enc_states[g1], enc_states[g2]
-                l1, l2 = s1.size(0), s2.size(0)
-                tok = torch.cat([s1 + c0, s2 + c1], dim=0)
-                use_sc = same_chain is not None and (
-                    top_drop_p <= 0.0 or float(torch.rand((), device="cpu").item()) >= top_drop_p
-                )
-                if self.groove_topology_emb is not None and use_sc:
-                    top_idx = 1 if same_chain else 0
-                    tok = tok + self.groove_topology_emb.weight[top_idx].to(dtype=dt)
-                g_tok_list.append(tok)
-                p1 = torch.linspace(0.0, 1.0, l1, device=dev, dtype=dt)
-                p2 = torch.linspace(0.0, 1.0, l2, device=dev, dtype=dt)
-                f1 = torch.stack([p1, 1.0 - p1, torch.full_like(p1, math.log1p(l1) / 5.0)], dim=-1)
-                f2 = torch.stack([p2, 1.0 - p2, torch.full_like(p2, math.log1p(l2) / 5.0)], dim=-1)
-                g_pos_list.append(torch.cat([f1, f2], dim=0))
-
-            max_g = max(t.size(0) for t in g_tok_list)
-            g_bank = torch.zeros((n_al, max_g, d), device=dev, dtype=dt)
-            g_pos = torch.zeros((n_al, max_g, 3), device=dev, dtype=dt)
-            g_pad_mask = torch.ones((n_al, max_g), device=dev, dtype=torch.bool)
-            for i, (gt, gp) in enumerate(zip(g_tok_list, g_pos_list, strict=True)):
-                lg = gt.size(0)
-                g_bank[i, :lg] = gt
-                g_pos[i, :lg] = gp
-                g_pad_mask[i, :lg] = False
-        else:
-            g_bank = torch.empty((n_al, 0, d), device=dev, dtype=dt)
-            g_pos = torch.empty((n_al, 0, 3), device=dev, dtype=dt)
-            g_pad_mask = torch.ones((n_al, 0), device=dev, dtype=torch.bool)
-
         # Build per-pair peptide tokens with ZERO CopySlices & ZERO per-pair SelectBackward0!
-        # Bucket width to FixedBucketPadder.PEPTIDE_BUCKETS (16, 24, 32, 40) for sliding heads
-        # to eliminate mid-run TorchDynamo recompiles and keep FlashAttention 8-aligned!
+        # Bucket width to FixedBucketPadder.PEPTIDE_BUCKETS (16, 24, 32, 40) to eliminate
+        # mid-run TorchDynamo recompiles and keep FlashAttention 8-aligned!
         pep_lens = [len(p[0]) for p in unique_pairs]
         max_p_raw = max(pep_lens)
-        use_sliding_bkt = self.q0_arch in (
-            "sliding_xattn",
-            "sliding_softpocket",
-            "sliding_softpocket_fixed",
-            "sliding_bidirectional",
-        )
-        max_p = (
-            FixedBucketPadder.bucket_width(max_p_raw, buckets=FixedBucketPadder.PEPTIDE_BUCKETS)
-            if use_sliding_bkt
-            else max_p_raw
-        )
+        max_p = FixedBucketPadder.bucket_width(max_p_raw, buckets=FixedBucketPadder.PEPTIDE_BUCKETS)
         pep_to_u: dict[str, int] = {}
         u_peps: list[str] = []
         pair_pep_idx: list[int] = []
@@ -2065,13 +1698,6 @@ class PrestoV8(nn.Module):
         p_pad_mask = pos_grid >= lp_t.unsqueeze(1)
         p_valid = (~p_pad_mask).to(dtype=dt).unsqueeze(-1)
         p_bank = p_bank * p_valid
-        denom = (lp_t - 1).clamp_min(1).to(dtype=dt).unsqueeze(1)
-        pos_f = pos_grid.to(dtype=dt)
-        f_n = (pos_f / denom).clamp(0.0, 1.0)
-        f_c = ((lp_t.to(dtype=dt).unsqueeze(1) - 1.0 - pos_f) / denom).clamp(0.0, 1.0)
-        f_l = (torch.log(lp_t.to(dtype=dt).clamp_min(1.0)) / 4.0).unsqueeze(1).expand(-1, max_p)
-        f_idx = (pos_f / 20.0).expand(n_pairs, -1)
-        p_coords = torch.stack([f_n, f_c, f_l, f_idx], dim=-1)
         pair_al_t = (
             pair_al_t_pre
             if pair_al_t_pre is not None
@@ -2079,109 +1705,14 @@ class PrestoV8(nn.Module):
         )
         beta_u = 0.5 + F.softplus(self.groove_beta_mlp(g_ctx_u)).squeeze(-1)
 
-        g_grid_ref: torch.Tensor | None = None
-        p_raw_ids_t: torch.Tensor | None = None
-        if self.q0_arch == "direct_xattn":
-            assert self.q0_xattn_blocks is not None
-            g_valid = (~g_pad_mask).to(dtype=dt).unsqueeze(-1)
-            # Step-0 non-zero Fourier positional encoding on BOTH MHC groove & peptide!
-            g_bank = (g_bank + 0.5 * _fourier_pos_embed(g_pos, d)) * g_valid
-            if self.groove_cross_sa is not None and self.groove_cross_norm is not None:
-                gn = self.groove_cross_norm(g_bank)
-                g_sa, _ = self.groove_cross_sa(
-                    gn, gn, gn, key_padding_mask=g_pad_mask, need_weights=False
-                )
-                g_bank = (g_bank + g_sa) * g_valid
-
-            c_pep = self.groove_chain_emb.weight[2].to(dtype=dt)
-            p_bank = (p_bank + c_pep + 0.5 * _fourier_pos_embed(p_coords, d)) * p_valid
-
-            h_pair = torch.empty((n_pairs, max_p, d), device=dev, dtype=dt)
-            pair_chunk = 256
-            for s0 in range(0, n_pairs, pair_chunk):
-                s1 = min(n_pairs, s0 + pair_chunk)
-                hc = p_bank[s0:s1]
-                pm_c = p_pad_mask[s0:s1]
-                pv_c = (~pm_c).to(dtype=dt).unsqueeze(-1)
-                al_c = pair_al_t[s0:s1]
-                gb_c = g_bank.index_select(0, al_c)
-                gm_c = g_pad_mask.index_select(0, al_c)
-                for blk_i, blk in enumerate(self.q0_xattn_blocks):
-                    hc = blk(hc, gb_c, pm_c, gm_c)
-                    if blk_i == 0:
-                        ht = self.pep_conv_norm(hc).transpose(1, 2)
-                        conv_h = torch.stack(
-                            [F.gelu(c(ht)) for c in self.pep_ms_convs], dim=0
-                        ).mean(dim=0)
-                        hc = (hc + self.pep_conv_out(conv_h.transpose(1, 2))) * pv_c
-                h_pair[s0:s1] = hc.to(dtype=dt)
-
-        elif self.q0_arch == "pair_contact":
-            assert self.q0_pair_blocks is not None and self.q0_raw_aa_proj is not None
-            g_valid = (~g_pad_mask).to(dtype=dt).unsqueeze(-1)
-            # Raw unblurred amino-acid residual prevents 180-token SA from washing out pocket SNPs!
-            g_raw_ids = np.zeros((n_al, max_g), dtype=np.int64)
-            for i, (g1, g2, _sc) in enumerate(unique_alleles):
-                b1 = np.frombuffer(g1.encode("ascii"), dtype=np.uint8)
-                b2 = np.frombuffer(g2.encode("ascii"), dtype=np.uint8)
-                l1, l2 = b1.size, b2.size
-                g_raw_ids[i, :l1] = _AA_ASCII_LUT[b1]
-                g_raw_ids[i, l1 : l1 + l2] = _AA_ASCII_LUT[b2]
-            g_raw_e = self.encoder.embedding(torch.from_numpy(g_raw_ids).to(device=dev)).to(
-                dtype=dt
+        if surf_out is not None:
+            g_grid_s = surf_out["g_bind"]
+            g_aa_ids_s: torch.Tensor | None = (
+                surf_out["g_bind_aa_ids"] if self.config.direct_pocket_bilinear else None
             )
-            g_pos_emb = _fourier_pos_embed(g_pos, d)
-            g_bank = (g_bank + 0.5 * self.q0_raw_aa_proj(g_raw_e) + 0.5 * g_pos_emb) * g_valid
-            if self.groove_cross_sa is not None and self.groove_cross_norm is not None:
-                gn = self.groove_cross_norm(g_bank)
-                g_sa, _ = self.groove_cross_sa(
-                    gn, gn, gn, key_padding_mask=g_pad_mask, need_weights=False
-                )
-                g_bank = (g_bank + g_sa) * g_valid
-
-            p_raw_ids = np.zeros((n_pairs, max_p), dtype=np.int64)
-            for p_i, pair in enumerate(unique_pairs):
-                bp = np.frombuffer(pair[0].encode("ascii"), dtype=np.uint8)
-                p_raw_ids[p_i, : bp.size] = _AA_ASCII_LUT[bp]
-            p_raw_e = self.encoder.embedding(torch.from_numpy(p_raw_ids).to(device=dev)).to(
-                dtype=dt
-            )
-            p_pos_emb = _fourier_pos_embed(p_coords, d)
-            c_pep = self.groove_chain_emb.weight[2].to(dtype=dt)
-            p_bank = (
-                p_bank + c_pep + 0.5 * self.q0_raw_aa_proj(p_raw_e) + 0.5 * p_pos_emb
-            ) * p_valid
-
-            h_pair = torch.empty((n_pairs, max_p, d), device=dev, dtype=dt)
-            pair_chunk = 256
-            for s0 in range(0, n_pairs, pair_chunk):
-                s1 = min(n_pairs, s0 + pair_chunk)
-                hc = p_bank[s0:s1]
-                pm_c = p_pad_mask[s0:s1]
-                pv_c = (~pm_c).to(dtype=dt).unsqueeze(-1)
-                al_c = pair_al_t[s0:s1]
-                gb_c = g_bank.index_select(0, al_c)
-                gp_c = g_pos_emb.index_select(0, al_c)
-                gm_c = g_pad_mask.index_select(0, al_c)
-                pp_c = p_pos_emb[s0:s1]
-                for blk_i, blk in enumerate(self.q0_pair_blocks):
-                    hc = blk(hc, gb_c, pp_c, gp_c, pm_c, gm_c)
-                    if blk_i == 0:
-                        ht = self.pep_conv_norm(hc).transpose(1, 2)
-                        conv_h = torch.stack(
-                            [F.gelu(c(ht)) for c in self.pep_ms_convs], dim=0
-                        ).mean(dim=0)
-                        hc = (hc + self.pep_conv_out(conv_h.transpose(1, 2))) * pv_c
-                h_pair[s0:s1] = hc.to(dtype=dt)
-
-        elif self.q0_arch in ("poly_grid", "poly_grid_equiv", "poly_grid_geom_attn"):
-            assert (
-                self.q0_grid_blocks is not None
-                and self.q0_raw_aa_proj is not None
-                and self.q0_grid_slot_emb is not None
-            )
-            is_equiv = self.q0_arch in ("poly_grid_equiv", "poly_grid_geom_attn")
-            g_grid = self._build_groove_grid(
+        else:
+            assert self.q0_grid_slot_emb is not None
+            g_grid_s = self._build_groove_grid(
                 unique_alleles,
                 enc_states,
                 c0,
@@ -2189,386 +1720,107 @@ class PrestoV8(nn.Module):
                 device=dev,
                 dtype=dt,
                 top_drop_p=top_drop_p,
-                apply_g_norm=(is_equiv or self.groove_grid_mode in VALID_V8_IMGT_GRID_MODES),
+                apply_g_norm=True,
             )
-            if self.groove_cross_sa is not None and self.groove_cross_norm is not None:
-                gn = self.groove_cross_norm(g_grid)
+            if self.groove_cross_blocks is not None:
+                dist_pair_g: torch.Tensor | None = None
+                if self.config.groove_3d_contact_bias:
+                    _g3d_cc = build_imgt_groove_3d_tensors(
+                        g_grid_s.size(1),
+                        tuple(self._imgt_grid_slots or ()),  # type: ignore[arg-type]
+                        device=dev,
+                        dtype=dt,
+                    )
+                    dist_pair_g = _g3d_cc["dist_pair"]
+                for gc_blk in self.groove_cross_blocks:
+                    g_grid_s = gc_blk(g_grid_s, dist_pair=dist_pair_g)
+            elif self.groove_cross_sa is not None and self.groove_cross_norm is not None:
+                gn = self.groove_cross_norm(g_grid_s)
                 g_sa, _ = self.groove_cross_sa(gn, gn, gn, need_weights=False)
-                g_grid = g_grid + g_sa
-            g_grid_ref = g_grid
+                g_grid_s = g_grid_s + g_sa
+            g_aa_ids_s = (
+                self._imgt_aa_ids_tensor(unique_alleles, device=dev)
+                if (
+                    self.config.direct_pocket_bilinear
+                    and self.groove_grid_mode in VALID_V8_IMGT_GRID_MODES
+                )
+                else None
+            )
 
+        if collated_binding is not None and collated_binding.pair_pep_raw_ids is not None:
+            p_raw_ids_s_t = collated_binding.pair_pep_raw_ids
+            if p_raw_ids_s_t.size(1) < max_p:
+                p_raw_ids_s_t = F.pad(p_raw_ids_s_t, (0, max_p - p_raw_ids_s_t.size(1)))
+            elif p_raw_ids_s_t.size(1) > max_p:
+                p_raw_ids_s_t = p_raw_ids_s_t[:, :max_p]
+        else:
             p_raw_ids = np.zeros((n_pairs, max_p), dtype=np.int64)
             for p_i, pair in enumerate(unique_pairs):
                 bp = np.frombuffer(pair[0].encode("ascii"), dtype=np.uint8)
                 p_raw_ids[p_i, : bp.size] = _AA_ASCII_LUT[bp]
-            p_raw_ids_t = torch.from_numpy(p_raw_ids).to(device=dev)
-            p_raw_e = self.encoder.embedding(p_raw_ids_t).to(dtype=dt)
-            c_pep = self.groove_chain_emb.weight[2].to(dtype=dt)
-            if is_equiv and self.q0_pep_local_conv is not None:
-                # Strictly translation-equivariant peptide states (no absolute i/f_n/f_c!)
-                p_loc = self.q0_raw_aa_proj(p_raw_e) * p_valid
-                p_bank = (
-                    p_loc
-                    + F.gelu(self.q0_pep_local_conv(p_loc.transpose(1, 2)).transpose(1, 2))
-                    + c_pep
-                ) * p_valid
-            else:
-                p_bank = (
-                    p_bank
-                    + c_pep
-                    + self.q0_raw_aa_proj(p_raw_e)
-                    + 0.5 * _fourier_pos_embed(p_coords, d)
-                ) * p_valid
-
-            h_pair = torch.empty((n_pairs, max_p, d), device=dev, dtype=dt)
-            pair_chunk = 256
-            for s0 in range(0, n_pairs, pair_chunk):
-                s1 = min(n_pairs, s0 + pair_chunk)
-                hc = p_bank[s0:s1]
-                pm_c = p_pad_mask[s0:s1]
-                pv_c = (~pm_c).to(dtype=dt).unsqueeze(-1)
-                al_c = pair_al_t[s0:s1]
-                gg_c = g_grid.index_select(0, al_c)
-                for blk_i, blk in enumerate(self.q0_grid_blocks):
-                    hc = blk(hc, gg_c, pm_c, first_layer=(blk_i == 0))
-                    if blk_i == 0:
-                        ht = self.pep_conv_norm(hc).transpose(1, 2)
-                        conv_h = torch.stack(
-                            [F.gelu(c(ht)) for c in self.pep_ms_convs], dim=0
-                        ).mean(dim=0)
-                        hc = (hc + self.pep_conv_out(conv_h.transpose(1, 2))) * pv_c
-                h_pair[s0:s1] = hc.to(dtype=dt)
-
-        elif self.q0_arch in (
-            "sliding_xattn",
-            "sliding_softpocket",
-            "sliding_softpocket_fixed",
-            "sliding_bidirectional",
-            "pairformer_monotone_dp",
-            "pairformer_sinkhorn",
-        ):
-            assert self.q0_raw_aa_proj is not None
-            is_pf_arch = self.q0_arch in ("pairformer_monotone_dp", "pairformer_sinkhorn")
-            if surf_out is not None:
-                g_grid_s = surf_out["g_bind"]
-                g_aa_ids_s: torch.Tensor | None = (
-                    surf_out["g_bind_aa_ids"]
-                    if (self.config.direct_pocket_bilinear or is_pf_arch)
-                    else None
-                )
-            else:
-                assert self.q0_grid_slot_emb is not None
-                g_grid_s = self._build_groove_grid(
-                    unique_alleles,
-                    enc_states,
-                    c0,
-                    c1,
-                    device=dev,
-                    dtype=dt,
-                    top_drop_p=top_drop_p,
-                    apply_g_norm=True,
-                )
-                if self.groove_cross_blocks is not None:
-                    dist_pair_g: torch.Tensor | None = None
-                    if self.config.groove_3d_contact_bias:
-                        _g3d_cc = build_imgt_groove_3d_tensors(
-                            g_grid_s.size(1),
-                            tuple(self._imgt_grid_slots or ()),  # type: ignore[arg-type]
-                            device=dev,
-                            dtype=dt,
-                        )
-                        dist_pair_g = _g3d_cc["dist_pair"]
-                    for gc_blk in self.groove_cross_blocks:
-                        g_grid_s = gc_blk(g_grid_s, dist_pair=dist_pair_g)
-                elif self.groove_cross_sa is not None and self.groove_cross_norm is not None:
-                    if self.q0_arch == "sliding_xattn":
-                        g_valid = (~g_pad_mask).to(dtype=dt).unsqueeze(-1)
-                        g_bank = (g_bank + 0.5 * _fourier_pos_embed(g_pos, d)) * g_valid
-                        gn = self.groove_cross_norm(g_bank)
-                        g_sa, _ = self.groove_cross_sa(
-                            gn, gn, gn, key_padding_mask=g_pad_mask, need_weights=False
-                        )
-                        g_bank = (g_bank + g_sa) * g_valid
-                    else:
-                        gn = self.groove_cross_norm(g_grid_s)
-                        g_sa, _ = self.groove_cross_sa(gn, gn, gn, need_weights=False)
-                        g_grid_s = g_grid_s + g_sa
-                g_aa_ids_s = (
-                    self._imgt_aa_ids_tensor(unique_alleles, device=dev)
-                    if (
-                        (self.config.direct_pocket_bilinear or is_pf_arch)
-                        and self.groove_grid_mode in VALID_V8_IMGT_GRID_MODES
-                    )
-                    else None
-                )
-
-            if collated_binding is not None and collated_binding.pair_pep_raw_ids is not None:
-                p_raw_ids_s_t = collated_binding.pair_pep_raw_ids
-                if p_raw_ids_s_t.size(1) < max_p:
-                    p_raw_ids_s_t = F.pad(p_raw_ids_s_t, (0, max_p - p_raw_ids_s_t.size(1)))
-                elif p_raw_ids_s_t.size(1) > max_p:
-                    p_raw_ids_s_t = p_raw_ids_s_t[:, :max_p]
-            else:
-                p_raw_ids = np.zeros((n_pairs, max_p), dtype=np.int64)
-                for p_i, pair in enumerate(unique_pairs):
-                    bp = np.frombuffer(pair[0].encode("ascii"), dtype=np.uint8)
-                    p_raw_ids[p_i, : bp.size] = _AA_ASCII_LUT[bp]
-                p_raw_ids_s_t = torch.from_numpy(p_raw_ids).to(device=dev)
-            p_raw_e = self.encoder.embedding(p_raw_ids_s_t).to(dtype=dt)
-            c_pep = self.groove_chain_emb.weight[2].to(dtype=dt)
-            p_bank_s = (p_bank + self.q0_raw_aa_proj(p_raw_e) + c_pep) * p_valid
-            beta_p = beta_u.index_select(0, pair_al_t)
-            if is_pf_arch:
-                assert self.q0_pairformer_head is not None
-                sl_out = self.q0_pairformer_head(
-                    [pair[0] for pair in unique_pairs],
-                    p_bank_s,
-                    g_ctx_u,
-                    g_grid_s,
-                    pair_al_t,
-                    beta_p,
-                    p_raw_ids=p_raw_ids_s_t if g_aa_ids_s is not None else None,
-                    g_aa_ids=g_aa_ids_s,
-                )
-            else:
-                assert self.q0_sliding_head is not None
-                sl_out = self.q0_sliding_head(
-                    [pair[0] for pair in unique_pairs],
-                    p_bank_s,
-                    g_ctx_u,
-                    g_grid_s,
-                    g_bank,
-                    g_pad_mask,
-                    pair_al_t,
-                    beta_p,
-                    p_raw_ids=p_raw_ids_s_t if g_aa_ids_s is not None else None,
-                    g_aa_ids=g_aa_ids_s,
-                    disable_inner_ckpt=disable_inner_ckpt,
-                    compute_core_rel_recog=compute_core_rel_recog,
-                )
-            sl_geom = sl_out["geom"]
-            pos_w_out = sl_out["pos_w"]
-            if use_sliding_bkt and max_p > max_p_raw and isinstance(pos_w_out, torch.Tensor):
-                pos_w_out = pos_w_out[:, :max_p_raw]
-            out_sl: dict[str, Any] = {
-                "z_bind": sl_out["z_bind"],
-                "beta": beta_p,
-                "pos_w": pos_w_out,
-                "boltzmann_fe": sl_out["boltzmann_fe"],
-                "reg_info": sl_out["reg_info"],
-                "geom": sl_geom,
-            }
-            for opt_k in (
-                "role_marginals",
-                "contact_logits",
-                "tcr_surface_w",
-                "sinkhorn_plan",
-                "reg_cand_log_kd",
-                "reg_cand_valid",
-                "reg_cand_feat",
-                "expected_core_rel_slots",
-                "expected_core_rel_cont",
-            ):
-                if opt_k in sl_out:
-                    v_opt = sl_out[opt_k]
-                    if (
-                        use_sliding_bkt
-                        and max_p > max_p_raw
-                        and opt_k
-                        in (
-                            "role_marginals",
-                            "tcr_surface_w",
-                            "expected_core_rel_slots",
-                            "expected_core_rel_cont",
-                        )
-                        and isinstance(v_opt, torch.Tensor)
-                        and v_opt.size(1) == max_p
-                    ):
-                        v_opt = v_opt[:, :max_p_raw]
-                    out_sl[opt_k] = v_opt
-            if "open_n_u" in sl_geom and "open_c_u" in sl_geom:
-                out_sl["pair_open_prob"] = (
-                    (0.5 * (sl_geom["open_n_u"] + sl_geom["open_c_u"]))
-                    .index_select(0, pair_al_t)
-                    .to(dtype=dt)
-                )
-            return out_sl
-
-        elif self.q0_arch == "joint_transformer":
-            assert (
-                self.q0_joint_blocks is not None
-                and self.q0_cls_token is not None
-                and self.q0_joint_norm is not None
-                and self.q0_joint_fuse is not None
-            )
-            g_valid = (~g_pad_mask).to(dtype=dt).unsqueeze(-1)
-            g_bank = (g_bank + 0.5 * _fourier_pos_embed(g_pos, d)) * g_valid
-            c_pep = self.groove_chain_emb.weight[2].to(dtype=dt)
-            p_bank = (p_bank + c_pep + 0.5 * _fourier_pos_embed(p_coords, d)) * p_valid
-
-            cls_out = torch.empty((n_pairs, d), device=dev, dtype=dt)
-            h_pair = torch.empty((n_pairs, max_p, d), device=dev, dtype=dt)
-            pair_chunk = 128
-            for s0 in range(0, n_pairs, pair_chunk):
-                s1 = min(n_pairs, s0 + pair_chunk)
-                bs_c = s1 - s0
-                al_c = pair_al_t[s0:s1]
-                cls_t = self.q0_cls_token.to(device=dev, dtype=dt).expand(bs_c, -1, -1)
-                seq_c = torch.cat([cls_t, p_bank[s0:s1], g_bank.index_select(0, al_c)], dim=1)
-                mask_c = torch.cat(
-                    [
-                        torch.zeros((bs_c, 1), device=dev, dtype=torch.bool),
-                        p_pad_mask[s0:s1],
-                        g_pad_mask.index_select(0, al_c),
-                    ],
-                    dim=1,
-                )
-                for blk in self.q0_joint_blocks:
-                    seq_c = blk(seq_c, mask_c)
-                seq_c = self.q0_joint_norm(seq_c)
-                cls_out[s0:s1] = seq_c[:, 0].to(dtype=dt)
-                h_pair[s0:s1] = (seq_c[:, 1 : 1 + max_p] * p_valid[s0:s1]).to(dtype=dt)
-
-            assert self.pos_energy_head is not None
-            beta_p = beta_u.index_select(0, pair_al_t)
-            e_pos = self.pos_energy_head(h_pair).squeeze(-1)
-            neg_scaled = (-beta_p.unsqueeze(1) * e_pos).masked_fill(p_pad_mask, -1e4)
-            pos_w = F.softmax(neg_scaled.float(), dim=1).to(dtype=dt)
-            e_pooled = torch.sum(pos_w.unsqueeze(-1) * h_pair, dim=1)
-            z_bind = self.q0_joint_fuse(torch.cat([cls_out, e_pooled], dim=-1))
-            return {"z_bind": z_bind, "beta": beta_p, "pos_w": pos_w}
-
-        else:
-            assert self.pocket_extractor is not None
-            if (
-                self.groove_cross_sa is not None
-                and self.groove_cross_norm is not None
-                and self.groove_cross_gate is not None
-            ):
-                g_sa, _ = self.groove_cross_sa(
-                    g_bank, g_bank, g_bank, key_padding_mask=g_pad_mask, need_weights=False
-                )
-                g_valid = (~g_pad_mask).to(dtype=dt).unsqueeze(-1)
-                g_bank = (
-                    self.groove_cross_norm(g_bank + torch.tanh(self.groove_cross_gate) * g_sa)
-                    * g_valid
-                )
-
-            m_pockets = self.pocket_extractor(g_bank, g_pad_mask, g_pos)
-            m_v_u = self.mhc_contact_v(m_pockets)
-            p_mod_u = 1.0 + torch.tanh(self.pep_groove_mod(g_ctx_u))
-            p_bank = (p_bank + self.pep_pos_proj(p_coords)) * p_valid
-
-            h_pair = torch.empty((n_pairs, max_p, d), device=dev, dtype=dt)
-            pocket_pad_zero = torch.zeros((1, self.config.n_pockets), device=dev, dtype=torch.bool)
-            inv_sqrt_r = 1.0 / math.sqrt(float(self.pep_contact_u.out_features))
-            pair_chunk = 256
-
-            for s0 in range(0, n_pairs, pair_chunk):
-                s1 = min(n_pairs, s0 + pair_chunk)
-                hc = p_bank[s0:s1]
-                pm_c = p_pad_mask[s0:s1]
-                pv_c = (~pm_c).to(dtype=dt).unsqueeze(-1)
-                al_c = pair_al_t[s0:s1]
-                pk_c = m_pockets.index_select(0, al_c)
-                mv_c = m_v_u.index_select(0, al_c)
-                mod_c = p_mod_u.index_select(0, al_c)
-                kpm_c = pocket_pad_zero.expand(s1 - s0, -1)
-
-                pu_c = self.pep_contact_u(hc * mod_c.unsqueeze(1))
-                cmap = torch.bmm(pu_c, mv_c.transpose(1, 2)) * inv_sqrt_r
-                p_attn = F.softmax(cmap.float(), dim=-1).to(dtype=dt)
-                hc = (hc + self.contact_ctx_proj(torch.bmm(p_attn, pk_c))) * pv_c
-
-                hc = self.pb_norm_1(hc + self.pb_xattn_1(hc, pk_c, kpm_c)) * pv_c
-                fn1 = self.pb_ffn_norm_1(hc)
-                hc = (
-                    hc + self.pb_ffn_down_1(F.silu(self.pb_ffn_gate_1(fn1)) * self.pb_ffn_up_1(fn1))
-                ) * pv_c
-
-                sa, _ = self.pep_self_attn(hc, hc, hc, key_padding_mask=pm_c, need_weights=False)
-                hc = self.pep_self_norm(hc + sa) * pv_c
-                ht = hc.transpose(1, 2)
-                conv_h = torch.stack([F.gelu(c(ht)) for c in self.pep_ms_convs], dim=0).mean(dim=0)
-                hc = (hc + self.pep_conv_out(conv_h.transpose(1, 2))) * pv_c
-
-                hc = self.pb_norm_2(hc + self.pb_xattn_2(hc, pk_c, kpm_c)) * pv_c
-                fn2 = self.pb_ffn_norm_2(hc)
-                hc = (
-                    hc + self.pb_ffn_down_2(F.silu(self.pb_ffn_gate_2(fn2)) * self.pb_ffn_up_2(fn2))
-                ) * pv_c
-                h_pair[s0:s1] = hc.to(dtype=dt)
-
+            p_raw_ids_s_t = torch.from_numpy(p_raw_ids).to(device=dev)
+        p_raw_e = self.encoder.embedding(p_raw_ids_s_t).to(dtype=dt)
+        c_pep = self.groove_chain_emb.weight[2].to(dtype=dt)
+        p_bank_s = (p_bank + self.q0_raw_aa_proj(p_raw_e) + c_pep) * p_valid
         beta_p = beta_u.index_select(0, pair_al_t)
-        if self.q0_arch == "poly_grid_geom_attn" and self.q0_geom_attn is not None:
-            assert g_grid_ref is not None
-            g_aa_ids_g = (
-                self._imgt_aa_ids_tensor(unique_alleles, device=dev)
-                if self.config.direct_pocket_bilinear
-                else None
-            )
-            ga_out = self.q0_geom_attn(
-                h_pair,
-                g_ctx_u,
-                g_grid_ref,
-                pair_al_t,
-                p_pad_mask,
-                lp_t,
-                beta_p,
-                p_raw_ids=p_raw_ids_t if g_aa_ids_g is not None else None,
-                g_aa_ids=g_aa_ids_g,
-            )
-            ga_geom = ga_out["geom"]
-            out_ga: dict[str, Any] = {
-                "z_bind": ga_out["z_bind"],
-                "beta": beta_p,
-                "pos_w": ga_out["pos_w"],
-                "boltzmann_fe": ga_out["boltzmann_fe"],
-                "reg_info": ga_out["reg_info"],
-                "geom": ga_geom,
-            }
-            if "open_n_u" in ga_geom and "open_c_u" in ga_geom:
-                out_ga["pair_open_prob"] = (
-                    (0.5 * (ga_geom["open_n_u"] + ga_geom["open_c_u"]))
-                    .index_select(0, pair_al_t)
-                    .to(dtype=dt)
-                )
-            return out_ga
-
-        assert (
-            self.pos_energy_head is not None
-            and self.allele_pool_q is not None
-            and self.bind_fuse is not None
+        sl_out = self.q0_sliding_head(
+            [pair[0] for pair in unique_pairs],
+            p_bank_s,
+            g_ctx_u,
+            g_grid_s,
+            pair_al_t,
+            beta_p,
+            p_raw_ids=p_raw_ids_s_t if g_aa_ids_s is not None else None,
+            g_aa_ids=g_aa_ids_s,
+            disable_inner_ckpt=disable_inner_ckpt,
+            compute_core_rel_recog=compute_core_rel_recog,
         )
-        e_pos = self.pos_energy_head(h_pair).squeeze(-1)
-        neg_scaled = (-beta_p.unsqueeze(1) * e_pos).masked_fill(p_pad_mask, -1e4)
-        pos_w = F.softmax(neg_scaled.float(), dim=1).to(dtype=dt)
-
-        al_emb = g_ctx_u.index_select(0, pair_al_t)
-        queries = self.allele_pool_q(al_emb).view(n_pairs, self.config.n_pool_queries, d)
-        q_scores = torch.bmm(queries, h_pair.transpose(1, 2)) * (1.0 / math.sqrt(float(d)))
-        q_scores = q_scores.masked_fill(p_pad_mask.unsqueeze(1), -1e4)
-        q_attn = F.softmax(q_scores.float(), dim=-1).to(dtype=dt)
-        q_pooled = torch.bmm(q_attn, h_pair).reshape(n_pairs, self.config.n_pool_queries * d)
-        e_pooled = torch.sum(pos_w.unsqueeze(-1) * h_pair, dim=1)
-        if self.q0_arch in ("pair_contact", "poly_grid", "poly_grid_equiv"):
-            ar = torch.arange(n_pairs, device=dev)
-            tg = (
-                torch.sigmoid(self.groove_term_gate_mlp(al_emb)).to(dtype=dt)
-                if self.groove_term_gate_mlp is not None
-                else 1.0
+        sl_geom = sl_out["geom"]
+        pos_w_out = sl_out["pos_w"]
+        if max_p > max_p_raw and isinstance(pos_w_out, torch.Tensor):
+            pos_w_out = pos_w_out[:, :max_p_raw]
+        out_sl: dict[str, Any] = {
+            "z_bind": sl_out["z_bind"],
+            "beta": beta_p,
+            "pos_w": pos_w_out,
+            "boltzmann_fe": sl_out["boltzmann_fe"],
+            "reg_info": sl_out["reg_info"],
+            "geom": sl_geom,
+        }
+        for opt_k in (
+            "role_marginals",
+            "contact_logits",
+            "tcr_surface_w",
+            "sinkhorn_plan",
+            "reg_cand_log_kd",
+            "reg_cand_valid",
+            "reg_cand_feat",
+            "expected_core_rel_slots",
+            "expected_core_rel_cont",
+        ):
+            if opt_k in sl_out:
+                v_opt = sl_out[opt_k]
+                if (
+                    max_p > max_p_raw
+                    and opt_k
+                    in (
+                        "role_marginals",
+                        "tcr_surface_w",
+                        "expected_core_rel_slots",
+                        "expected_core_rel_cont",
+                    )
+                    and isinstance(v_opt, torch.Tensor)
+                    and v_opt.size(1) == max_p
+                ):
+                    v_opt = v_opt[:, :max_p_raw]
+                out_sl[opt_k] = v_opt
+        if "open_n_u" in sl_geom and "open_c_u" in sl_geom:
+            out_sl["pair_open_prob"] = (
+                (0.5 * (sl_geom["open_n_u"] + sl_geom["open_c_u"]))
+                .index_select(0, pair_al_t)
+                .to(dtype=dt)
             )
-            h_n = h_pair[:, 0] * tg
-            h_p2 = h_pair[ar, (lp_t - 1).clamp_max(1)] * tg
-            h_pm1 = h_pair[ar, (lp_t - 2).clamp_min(0)] * tg
-            h_c = h_pair[ar, lp_t - 1] * tg
-            h_max = h_pair.masked_fill(p_pad_mask.unsqueeze(-1), -1e4).max(dim=1).values
-            z_bind = self.bind_fuse(
-                torch.cat([h_n, h_p2, h_pm1, h_c, h_max, e_pooled, q_pooled], dim=-1)
-            )
-        else:
-            z_bind = self.bind_fuse(torch.cat([e_pooled, q_pooled], dim=-1))
-        return {"z_bind": z_bind, "beta": beta_p, "pos_w": pos_w}
+        return out_sl
 
     def _encode_receptor_pair(
         self,
@@ -4800,21 +4052,14 @@ class PrestoV8(nn.Module):
         return self.q0_arch
 
     @property
-    def binding_head(self) -> nn.Module | None:
+    def binding_head(self) -> _SlidingRegisterBindingHead:
         """Plain-English alias for the active peptide-MHC binding register head."""
-        return getattr(self, "q0_sliding_head", None) or getattr(self, "q0_pairformer_head", None)
-
-    @property
-    def sliding_register_binding_head(self) -> _SlidingRegisterBindingHead | None:
-        """Plain-English alias for the sliding-register pMHC binding head."""
         return self.q0_sliding_head
 
     @property
-    def pairformer_binding_head(
-        self,
-    ) -> PairformerMonotoneDPBindingHead | PairformerSinkhornBindingHead | None:
-        """Plain-English alias for the Pairformer pMHC binding head."""
-        return self.q0_pairformer_head
+    def sliding_register_binding_head(self) -> _SlidingRegisterBindingHead:
+        """Plain-English alias for the sliding-register pMHC binding head."""
+        return self.q0_sliding_head
 
     @property
     def cytosolic_flank_projector(self) -> nn.Sequential:

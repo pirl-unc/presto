@@ -1236,23 +1236,8 @@ class OnTheFlyElutionDecoySampler:
             model._fast_train_diagnostics = True
             with torch.inference_mode(), amp_ctx:
                 # Under inference_mode (zero backward activations), larger chunks reduce
-                # unique-MHC re-encoding overhead, while per-pair groove/contact architectures
-                # (G2/G3/G4) cap initial step_cs to bound polyallelic (pep, MHC) pair counts
-                # and every architecture halves step_cs automatically on CUDA OOM.
-                arch_name = str(getattr(getattr(model, "config", None), "q0_arch", ""))
-                per_pair_heavy = arch_name in (
-                    "sliding_bidirectional",
-                    "pairformer_monotone_dp",
-                    "pairformer_sinkhorn",
-                )
-                if has_fb:
-                    step_cs = (
-                        min(1024, max(256, int(chunk_size) * 2))
-                        if per_pair_heavy
-                        else max(2048, int(chunk_size) * 4)
-                    )
-                else:
-                    step_cs = max(1, int(chunk_size))
+                # unique-MHC re-encoding overhead and halve automatically on CUDA OOM.
+                step_cs = max(2048, int(chunk_size) * 4) if has_fb else max(1, int(chunk_size))
                 i = 0
                 while i < len(flat_cands):
                     chunk = flat_cands[i : i + step_cs]
@@ -1696,20 +1681,7 @@ class OnTheFlyElutionDecoySampler:
             model.eval()
             model._fast_train_diagnostics = True
             with torch.inference_mode(), amp_ctx:
-                arch_name = str(getattr(getattr(model, "config", None), "q0_arch", ""))
-                per_pair_heavy = arch_name in (
-                    "sliding_bidirectional",
-                    "pairformer_monotone_dp",
-                    "pairformer_sinkhorn",
-                )
-                if has_fb:
-                    step_cs = (
-                        min(4096, max(1024, int(chunk_size) * 2))
-                        if per_pair_heavy
-                        else max(2048, int(chunk_size) * 4)
-                    )
-                else:
-                    step_cs = max(1, int(chunk_size))
+                step_cs = max(2048, int(chunk_size) * 4) if has_fb else max(1, int(chunk_size))
                 i = 0
                 while i < len(probe_rows):
                     chunk = probe_rows[i : i + step_cs]

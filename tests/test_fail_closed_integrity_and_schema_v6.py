@@ -747,15 +747,15 @@ def test_schema_v6_loader_integrity_precursor_flanks_merops_and_quarantines(
     assert tcr_rows[0].provenance["tcr_sequence_provenance"] == "reconstructed_from_vj_cdr3"
     assert {r.context.source_localization for r in tcr_rows} == {"endosomal", "transmembrane"}
 
-    # Full-V TCRs flow cleanly through _LocalizedTCRAttention + compute_v8_tcr_infonce_loss on G3!
-    model_g3 = _tiny_v8(q0_arch="pairformer_monotone_dp")
-    loss_ti, met_ti = compute_v8_tcr_infonce_loss(model_g3, tcr_rows)
+    # Full-V TCRs flow cleanly through _LocalizedTCRAttention + compute_v8_tcr_infonce_loss on G1!
+    model_g1 = _tiny_v8(q0_arch="sliding_softpocket_fixed")
+    loss_ti, met_ti = compute_v8_tcr_infonce_loss(model_g1, tcr_rows)
     assert (
         loss_ti is not None and torch.isfinite(loss_ti) and float(met_ti["tcr_infonce_pairs"]) == 2
     )
     loss_ti.backward()
     tcr_grad = sum(
-        float(p.grad.norm().item()) for p in model_g3.tcr_attn.parameters() if p.grad is not None
+        float(p.grad.norm().item()) for p in model_g1.tcr_attn.parameters() if p.grad is not None
     )
     assert tcr_grad > 0.0
 

@@ -175,62 +175,6 @@ def test_exact_equilibrium_partition_g1_math_invariance_and_zero_wall_grad() -> 
     assert cand_g > 0.0
 
 
-def test_exact_equilibrium_partition_g3_pairformer_dp_gradients_and_invariance() -> None:
-    """Verify G3 Pairformer + Monotone DP exact -log_Z / ln(10) partition function & gradients."""
-    torch.manual_seed(1)
-    model = _make_v8(q0_arch="pairformer_monotone_dp", rfe_mode="exact_equilibrium_partition")
-    pf = model.q0_pairformer_head
-    assert pf is not None
-    # Force open groove (kappa_raw = -3.0)
-    with torch.no_grad():
-        out_lin = pf.groove_geom_mlp[-1]
-        assert isinstance(out_lin, torch.nn.Linear)
-        out_lin.weight.zero_()
-        out_lin.bias.copy_(torch.tensor([-3.0, -3.0, 0.0, 1.0, 1.0, 0.0, 0.0]))
-
-    m = _dummy_mhc(allele="DR1", mhc_class=None)
-    rows = [
-        Observation(
-            observation_id="p9",
-            source="test",
-            endpoint="ic50",
-            peptide="PKYVKQNTL",
-            mhc=(m,),
-            value=100.0,
-            qualifier="=",
-            context=Context(),
-        ),
-        Observation(
-            observation_id="p17",
-            source="test",
-            endpoint="ic50",
-            peptide="AAAGPKYVKQNTLKLAT",
-            mhc=(m,),
-            value=50000.0,
-            qualifier="=",
-            context=Context(),
-        ),
-    ]
-    model.train()
-    model.zero_grad()
-    out = model.forward_batch(rows, compute_receptors=False)
-    kd_pred = out["binding"]["log10_kd"]
-    b_kd = model.output_types.prior_bias("ic50", device=kd_pred.device, dtype=kd_pred.dtype)
-    assert torch.allclose(kd_pred, b_kd + out["binding"]["boltzmann_fe"], atol=1e-4)
-    loss = (kd_pred - torch.tensor([2.0, 4.7])).pow(2).mean()
-    loss.backward()
-    # Open-groove kappa_n / kappa_c are exact 0.0 (zero steric wall on PFRs) while DP emissions
-    # receive full un-detached partition-function gradients!
-    g_u_pf = out["binding"]["geom"]
-    assert float(g_u_pf["kappa_n_u"].max().item()) == 0.0
-    assert float(g_u_pf["kappa_c_u"].max().item()) == 0.0
-    assert isinstance(pf.emission_head, torch.nn.Module)
-    em_g = sum(
-        p.grad.abs().sum().item() for p in pf.emission_head.parameters() if p.grad is not None
-    )
-    assert em_g > 0.0
-
-
 def test_binding_mlp_readout_mode_no_double_decode_and_step0_parity() -> None:
     """Verify binding_mlp starts equal to split_linear and trains cleanly across all heads."""
     torch.manual_seed(2)
