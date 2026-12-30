@@ -13,11 +13,6 @@ import torch.nn.functional as F
 _DEFAULT_VOCAB_SIZE = 26
 
 
-def l2_normalize(x: torch.Tensor, dim: int = -1, eps: float = 1e-8) -> torch.Tensor:
-    """L2 normalize along specified dimension."""
-    return x / (x.norm(dim=dim, keepdim=True) + eps)
-
-
 class SinusoidalPE(nn.Module):
     """Sinusoidal positional encoding."""
 
@@ -57,27 +52,6 @@ class SinusoidalPE(nn.Module):
             pe_ext[:, 1::2] = torch.cos(position * div_term)
             pe = pe_ext.unsqueeze(0)
         x = x + pe
-        return self.dropout(x)
-
-
-class LearnablePE(nn.Module):
-    """Learnable positional encoding."""
-
-    def __init__(self, d_model: int, max_len: int = 512, dropout: float = 0.1):
-        super().__init__()
-        self.pe = nn.Embedding(max_len, d_model)
-        self.dropout = nn.Dropout(p=dropout)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Add positional encoding to input.
-
-        Args:
-            x: (batch, seq_len, d_model)
-        Returns:
-            (batch, seq_len, d_model)
-        """
-        positions = torch.arange(x.size(1), device=x.device)
-        x = x + self.pe(positions)
         return self.dropout(x)
 
 
@@ -465,29 +439,3 @@ class MSDualTerminusAdapter(nn.Module):
         h = self.norm(h)
         pooled = (h * valid_f).sum(dim=1) / valid_f.sum(dim=1).clamp(min=1.0)
         return pooled * has_content.to(dtype=pooled.dtype).unsqueeze(-1)
-
-
-class ProjectionHead(nn.Module):
-    """MLP projection head with L2 normalization.
-
-    Used for contrastive learning objectives.
-    """
-
-    def __init__(self, d_in: int, d_out: int, hidden: Optional[int] = None):
-        super().__init__()
-        hidden = hidden or d_in * 2
-        self.net = nn.Sequential(
-            nn.Linear(d_in, hidden),
-            nn.GELU(),
-            nn.Linear(hidden, d_out),
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Project and L2 normalize.
-
-        Args:
-            x: (batch, d_in)
-        Returns:
-            (batch, d_out), L2 normalized
-        """
-        return l2_normalize(self.net(x))

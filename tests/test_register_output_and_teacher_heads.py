@@ -510,8 +510,7 @@ def test_arrow_nested_set_sister_sampler_end_to_end(tmp_path: Path) -> None:
     "lengths", [[13, 13, 13], [8, 8, 10, 14, 42], [15, 8, 9, *range(42, 4, -1), 12, 8]]
 )
 def test_register_layout_projection_and_gradients(lengths):
-    from presto.models.groove_geometry import unified_candidates_v2_cached
-    from presto.models.register_layout import RegisterLayout
+    from presto.models.binding_interfaces import RegisterLayout, spans_for_length
 
     torch.manual_seed(48)
     peptides = ["A" * length for length in lengths]
@@ -519,9 +518,9 @@ def test_register_layout_projection_and_gradients(lengths):
     if lengths == sorted(lengths):
         assert layout.pair_order.numel() == layout.restore_order.numel() == 0
     expected = [
-        (i, start, len(core))
+        (i, start, core_len)
         for i, peptide in enumerate(peptides)
-        for start, core, _ in unified_candidates_v2_cached(peptide)
+        for start, core_len in spans_for_length(len(peptide))
     ]
     assert (
         list(
@@ -534,9 +533,7 @@ def test_register_layout_projection_and_gradients(lengths):
         )
         == expected
     )
-    assert layout.starts.numel() == sum(
-        len(unified_candidates_v2_cached("A" * length)) for length in set(lengths)
-    )
+    assert layout.starts.numel() == sum(len(spans_for_length(length)) for length in set(lengths))
 
     width = max(lengths)
     states = torch.randn(len(peptides), width, 19, dtype=torch.float64, requires_grad=True)
@@ -554,7 +551,7 @@ def test_register_layout_projection_and_gradients(lengths):
 
 @pytest.mark.parametrize("arch", ["sliding_softpocket", "sliding_softpocket_fixed"])
 def test_register_head_does_not_copy_peptides_per_span(arch, monkeypatch):
-    from presto.models.register_layout import RegisterLayout, spans_for_length
+    from presto.models.binding_interfaces import RegisterLayout, spans_for_length
 
     model = _make_model(q0_arch=arch).train()
     lengths = [12, 42, 9, 8, 16, 12, 15, 5, 13]

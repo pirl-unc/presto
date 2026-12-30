@@ -26,7 +26,7 @@ from presto.data.curate_tcell_context import curate_tcell_observation
 from presto.data.modular import Context, MHCInput, Observation, observation_target
 from presto.data.modular_sources import read_observations_parquet
 from presto.data.tcell_context_mapping import enrich_tcell_observation_context
-from presto.models.presto_v8 import PrestoV8, PrestoV8Config
+from presto.models.presto_v8 import PrestoV8
 from presto.training.isolated_assay_eval import (
     compute_isolated_half_life_metrics,
     compute_isolated_tcell_metrics,
@@ -59,34 +59,9 @@ SOTA_REFS = {
 
 
 def load_v8_checkpoint(ckpt_path: Path, *, use_ema: bool = True) -> tuple[PrestoV8, dict[str, Any]]:
-    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-    cfg_dict = ckpt.get("model_config") or {}
-    cfg = PrestoV8Config.from_dict(cfg_dict)
-    model = PrestoV8(cfg).eval()
-    model.load_state_dict(ckpt["model_state_dict"], strict=True)
-    used_ema = False
-    if use_ema and ckpt.get("ema_state_dict") is not None:
-        ema_sd = ckpt["ema_state_dict"]
-        shadow = (
-            ema_sd.get("shadow")
-            if isinstance(ema_sd, dict) and isinstance(ema_sd.get("shadow"), dict)
-            else (ema_sd if isinstance(ema_sd, dict) else {})
-        )
-        if shadow:
-            model.load_state_dict(shadow, strict=False)
-            used_ema = True
-    meta = {
-        "step": int(ckpt.get("step", -1)),
-        "run_id": str(ckpt.get("run_id") or ckpt_path.stem),
-        "used_ema": used_ema,
-        "groove_grid_mode": cfg.groove_grid_mode,
-        "n_grid_slots": len(cfg.groove_grid_slots)
-        if cfg.groove_grid_slots
-        else model._n_grid_total,
-        "direct_pocket_bilinear": bool(cfg.direct_pocket_bilinear),
-        "params": sum(p.numel() for p in model.parameters()),
-    }
-    return model, meta
+    from presto.models.presto_v8_ensemble import load_v8_checkpoint_strict
+
+    return load_v8_checkpoint_strict(ckpt_path, device="cpu", use_ema=use_ema)
 
 
 def _catalog_mhc(allele_cat: dict[str, Any], cls_k: str, allele: str) -> MHCInput:

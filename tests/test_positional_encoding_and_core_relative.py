@@ -20,7 +20,7 @@ from presto.models.binding_interfaces import (
 )
 from presto.models.encoders import SequenceEncoder
 from presto.models.presto_v8 import PrestoV8, PrestoV8Config, _aggregate_allele_bag_logits
-from presto.models.register_layout import RegisterLayout
+from presto.models.binding_interfaces import RegisterLayout
 
 _G1_CLS1 = (
     "GSHSMRYFFTSVSRPGRGEPRFIAVGYVDDTQFVRFDSDAASQRMEPRAPWIEQEGPEYWDGETRKVKAHSQTHRVDLGTLRGYYNQS"

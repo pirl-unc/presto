@@ -529,3 +529,56 @@ def test_presto_v8_config_from_dict_ignores_retired_legacy_keys() -> None:
     m2 = PrestoV8(restored)
     res = m2.load_state_dict(m1.state_dict(), strict=True)
     assert not res.missing_keys and not res.unexpected_keys
+
+
+def test_load_v8_checkpoint_strict_supports_runner_legacy_and_tar_formats(tmp_path) -> None:
+    from dataclasses import asdict
+    import tarfile
+
+    from presto.models.presto_v8_ensemble import load_v8_checkpoint_strict
+
+    cfg = _cfg()
+    model = PrestoV8(cfg).eval()
+    sd = {k: v.detach().clone() for k, v in model.state_dict().items()}
+    ema_sd = {k: (v + 0.25 if v.is_floating_point() else v) for k, v in sd.items()}
+
+    # 1. Canonical runner format (`model_state_dict` + `ema_state_dict["shadow"]` + `_orig_mod.`)
+    runner_pt = tmp_path / "last.pt"
+    compiled_sd = {f"_orig_mod.{k}": v for k, v in sd.items()}
+    torch.save(
+        {
+            "step": 42,
+            "run_id": "runner-test",
+            "model_config": asdict(cfg),
+            "model_state_dict": compiled_sd,
+            "ema_state_dict": {"updates": 42, "shadow": ema_sd},
+        },
+        runner_pt,
+    )
+    loaded_ema, meta_ema = load_v8_checkpoint_strict(runner_pt, device="cpu", use_ema=True)
+    assert meta_ema["used_ema"] is True
+    assert meta_ema["step"] == 42
+    first_float_k = next(k for k, v in sd.items() if v.is_floating_point())
+    torch.testing.assert_close(loaded_ema.state_dict()[first_float_k], ema_sd[first_float_k])
+
+    loaded_raw, meta_raw = load_v8_checkpoint_strict(runner_pt, device="cpu", use_ema=False)
+    assert meta_raw["used_ema"] is False
+    torch.testing.assert_close(loaded_raw.state_dict()[first_float_k], sd[first_float_k])
+
+    # 2. Legacy ensemble format (`model_state` + `ema_shadow`)
+    legacy_pt = tmp_path / "legacy.pt"
+    torch.save(
+        {"step": 7, "model_config": asdict(cfg), "model_state": sd, "ema_shadow": ema_sd},
+        legacy_pt,
+    )
+    loaded_leg, meta_leg = load_v8_checkpoint_strict(legacy_pt, device="cpu", use_ema=True)
+    assert meta_leg["used_ema"] is True
+    torch.testing.assert_close(loaded_leg.state_dict()[first_float_k], ema_sd[first_float_k])
+
+    # 3. Atomic GCS `.tar` snapshot wrapping `last.pt`
+    snap_tar = tmp_path / "step-00042.tar"
+    with tarfile.open(snap_tar, "w") as tf:
+        tf.add(runner_pt, arcname="run/last.pt")
+    loaded_tar, meta_tar = load_v8_checkpoint_strict(snap_tar, device="cpu", use_ema=True)
+    assert meta_tar["step"] == 42
+    torch.testing.assert_close(loaded_tar.state_dict()[first_float_k], ema_sd[first_float_k])

@@ -21,7 +21,6 @@ from presto.data.quantitative_processing_ingestion import (
     build_shapiro_2025_hap1_contrasts,
     il_norm,
 )
-from presto.models.defaults import default_model_config, default_training_config
 from presto.training.apc_contrasts import APCContrastPool, apc_contrast_loss
 
 
@@ -478,7 +477,7 @@ def test_sanz_bravo_erap2_oe_and_end_to_end_parquet_pool_roundtrip(tmp_path):
     assert full_rec["total_observations"] == 2
     assert out_pq.with_suffix(".receipt.json").is_file()
 
-    cfg_d = default_model_config(d_model=32, n_layers=1, n_heads=4, d_ff=64)
+    cfg_d: dict[str, object] = {"d_model": 32, "n_layers": 1, "n_heads": 4, "d_ff": 64}
     mp = tmp_path / "manifest.json"
     mp.write_text(
         json.dumps(
@@ -497,7 +496,7 @@ def test_sanz_bravo_erap2_oe_and_end_to_end_parquet_pool_roundtrip(tmp_path):
                     }
                 ],
                 "model": cfg_d,
-                "training": default_training_config(steps=10),
+                "training": {"steps": 10},
             }
         )
     )

@@ -12,7 +12,21 @@ import sys
 from typing import Any, Sequence
 
 from .. import __version__
-from .train import cmd_train
+
+
+def cmd_train(args: argparse.Namespace) -> int:
+    from ..scripts.runplz_presto_v6 import main as runner_main
+
+    forwarded = list(getattr(args, "runner_args", ()) or ())
+    if forwarded and forwarded[0] == "--":
+        forwarded = forwarded[1:]
+    old_argv = sys.argv
+    try:
+        sys.argv = ["runplz_presto_v6.py", *forwarded]
+        runner_main()
+    finally:
+        sys.argv = old_argv
+    return 0
 
 
 def cmd_build_corpus(args: argparse.Namespace) -> int:

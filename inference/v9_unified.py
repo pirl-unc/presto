@@ -48,7 +48,6 @@ from ..models.execution_policy import (
 )
 from ..models.presto_v8 import (
     PrestoV8,
-    PrestoV8Config,
     _extract_reg_info_cpu,
     decode_binding_register,
 )
@@ -634,20 +633,13 @@ class PrestoV9Unified:
         use_ema: bool = True,
     ) -> PrestoV9Unified:
         """Load a standalone Presto V9 / V8 ``.pt`` checkpoint (supports ``device='auto'``)."""
+        from ..models.presto_v8_ensemble import load_v8_checkpoint_strict
+
         p = Path(path)
         target_dev = HardwareRuntimePlanner.resolve_device(device)
         digest = hashlib.sha256(p.read_bytes()).hexdigest()[:12]
-        ckpt = torch.load(p, map_location=target_dev, weights_only=False)
-        cfg_dict = ckpt.get("model_config") or {}
-        cfg = PrestoV8Config.from_dict(cfg_dict)
-        model = PrestoV8(cfg).to(target_dev)
-        model.load_state_dict(ckpt["model_state_dict"], strict=True)
-        ema_sd = ckpt.get("ema_state_dict") if use_ema else None
-        if isinstance(ema_sd, Mapping):
-            shadow = ema_sd.get("shadow") if isinstance(ema_sd.get("shadow"), Mapping) else ema_sd
-            if shadow:
-                model.load_state_dict(shadow, strict=False)
-        run_tag = str(ckpt.get("run_id") or p.stem)
+        model, meta = load_v8_checkpoint_strict(p, device=target_dev, use_ema=use_ema)
+        run_tag = str(meta.get("run_id") or p.stem)
         return cls(model, checkpoint_id=f"{run_tag}@{digest}")
 
     def calibrate_run_rt(

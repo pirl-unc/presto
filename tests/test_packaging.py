@@ -139,8 +139,8 @@ def test_pytest_uses_importlib_mode(pytestconfig):
 @pytest.mark.parametrize(
     "module",
     [
-        "presto.models.defaults",
-        "presto.data.corpus_builder",
+        "presto.models.presto_v8",
+        "presto.data.hitlist_v2_loader",
     ],
 )
 def test_the_previously_missing_packages_import(module):

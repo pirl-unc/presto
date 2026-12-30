@@ -1183,7 +1183,7 @@ def test_fused_aux_and_phase_a_shared_bank_exact_loss_and_gradient_parity(
 def test_sliding_head_2d_layout_bucketed_width_and_unpadded_rope_parity() -> None:
     """Verify exact forward+grad parity for RegisterLayout 2D GEMM, RoPE fast path, & bilinear."""
     from presto.models.binding_interfaces import RoPESelfAttentionBlock
-    from presto.models.register_layout import RegisterLayout
+    from presto.models.binding_interfaces import RegisterLayout
 
     torch.manual_seed(123)
     # 1. RegisterLayout.project 2D F.linear vs reference broadcast torch.bmm

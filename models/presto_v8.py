@@ -90,7 +90,10 @@ from .ms_assay import (
     canonicalize_ms_assay_context as canonicalize_ms_assay_context,
     infer_ms_acquisition_paradigm as infer_ms_acquisition_paradigm,
 )
-from .register_layout import RegisterLayout as RegisterLayout, spans_for_length as spans_for_length
+from .binding_interfaces import (
+    RegisterLayout as RegisterLayout,
+    spans_for_length as spans_for_length,
+)
 from .v8_binding import (
     GrooveSurfaceTransformer as GrooveSurfaceTransformer,
     _DirectPocketBilinearModule as _DirectPocketBilinearModule,
@@ -1296,131 +1299,18 @@ class PrestoV8(nn.Module):
         device: torch.device,
         dtype: torch.dtype,
     ) -> torch.Tensor:
-        """Encode single/multi-junction flanks (``candidate_junctions`` MIL) -> ``z_proc``."""
-        n = len(rows)
-        w = int(self.config.flank_window)
-        junc_rows: list[int] = []
-        junc_tuples: list[tuple[str, str, str, bool, bool]] = []
+        """Encode single/multi-junction flanks via single-source collated junction path."""
+        from ..data.tensor_batch import collate_observations_to_v8_batch
 
-        for i, row in enumerate(rows):
-            ctx = row.context
-            if ctx.candidate_junctions:
-                for j in ctx.candidate_junctions:
-                    junc_rows.append(i)
-                    junc_tuples.append(
-                        (
-                            row.peptide,
-                            (j.source_n or "")[-w:],
-                            (j.source_c or "")[:w],
-                            bool(j.n_terminus),
-                            bool(j.c_terminus),
-                        )
-                    )
-            else:
-                junc_rows.append(i)
-                junc_tuples.append(
-                    (
-                        row.peptide,
-                        (ctx.source_n or "")[-w:],
-                        (ctx.source_c or "")[:w],
-                        bool(ctx.n_terminus),
-                        bool(ctx.c_terminus),
-                    )
-                )
-
-        m = len(junc_tuples)
-        pep_lens = [len(t[0]) for t in junc_tuples]
-        max_p = max(pep_lens)
-        tok_arr = np.full((m, 2 * w + max_p), 20, dtype=np.int64)
-        nt_np = np.zeros((m, 1), dtype=np.float32)
-        ct_np = np.zeros((m, 1), dtype=np.float32)
-        for ji, (pep, sn, sc, nt, ct) in enumerate(junc_tuples):
-            lp = len(pep)
-            if sn:
-                b = np.frombuffer(sn.encode("ascii"), dtype=np.uint8)
-                tok_arr[ji, w - len(sn) : w] = _FLANK_AA_LUT[b]
-            pb = np.frombuffer(pep.encode("ascii"), dtype=np.uint8)
-            tok_arr[ji, w : w + lp] = _FLANK_AA_LUT[pb]
-            if sc:
-                b = np.frombuffer(sc.encode("ascii"), dtype=np.uint8)
-                tok_arr[ji, w + lp : w + lp + len(sc)] = _FLANK_AA_LUT[b]
-            nt_np[ji, 0] = 1.0 if nt else 0.0
-            ct_np[ji, 0] = 1.0 if ct else 0.0
-
-        tok_t = torch.from_numpy(tok_arr).to(device=device)
-        emb = self.flank_aa_emb(tok_t).transpose(1, 2)
-        conv = self.flank_conv(emb).transpose(1, 2)  # (M, 2w+max_p, 64)
-        j_idx = torch.arange(m, device=device)
-        c_pos = torch.tensor([w + lp - 1 for lp in pep_lens], dtype=torch.long, device=device)
-        pep_conv = conv[:, w : w + max_p]
-        p_lens_t = torch.tensor(pep_lens, device=device)
-        p_mask = torch.arange(max_p, device=device).unsqueeze(0) < p_lens_t.unsqueeze(1)
-        pep_mean = (pep_conv * p_mask.unsqueeze(-1).to(dtype=dtype)).sum(
-            dim=1
-        ) / p_lens_t.clamp_min(1).to(dtype=dtype).unsqueeze(-1)
-        if max_p > 2:
-            inner = conv[:, w + 1 : w + max_p - 1]
-            t_in = inner.size(1)
-            in_lens = (p_lens_t - 2).clamp_min(0)
-            in_mask = torch.arange(t_in, device=device).unsqueeze(0) < in_lens.unsqueeze(1)
-            in_max = inner.masked_fill(~in_mask.unsqueeze(-1), -1e4).max(dim=1).values
-            in_max = in_max * (in_lens > 0).to(dtype=dtype).unsqueeze(-1)
-        else:
-            in_max = torch.zeros((m, 64), device=device, dtype=dtype)
-
-        feats = torch.cat(
-            [
-                conv[:, w],
-                conv[j_idx, c_pos],
-                in_max,
-                pep_mean,
-                torch.from_numpy(nt_np).to(device=device, dtype=dtype),
-                torch.from_numpy(ct_np).to(device=device, dtype=dtype),
-            ],
-            dim=-1,
+        coll = collate_observations_to_v8_batch(
+            rows,
+            self,
+            compute_receptors=False,
+            surface_only=True,
+        ).to(device)
+        return self._encode_processing_junctions_collated(
+            coll.junctions, len(rows), device=device, dtype=dtype
         )
-        z_junc = self.proc_proj(feats)  # (M, d)
-
-        # Explicit N-terminal & C-terminal boundary features (junction conv + pep composition + len)
-        nt_t = torch.from_numpy(nt_np).to(device=device, dtype=dtype)
-        ct_t = torch.from_numpy(ct_np).to(device=device, dtype=dtype)
-        pep_len_norm = ((p_lens_t.to(dtype=dtype) - 9.0) / 5.0).unsqueeze(-1)
-        z_junc_n = self.proc_n_boundary_proj(
-            torch.cat([conv[:, w], pep_mean, nt_t, pep_len_norm], dim=-1)
-        )
-        z_junc_c = self.proc_c_boundary_proj(
-            torch.cat([conv[j_idx, c_pos], pep_mean, ct_t, pep_len_norm], dim=-1)
-        )
-        z_junc_n, z_junc_c = self._apply_proc_disc_termini(
-            z_junc_n, z_junc_c, tok_t, w, p_lens_t, dtype=dtype
-        )
-
-        # Attention-pool candidate junctions back to per-row z_proc [N, d]
-        j_row_t = torch.tensor(junc_rows, dtype=torch.long, device=device)
-        _, j_w = _segment_logsumexp_and_softmax(self.junc_attn_q(z_junc).squeeze(-1), j_row_t, n)
-        z_proc = torch.zeros((n, self.config.d_model), device=device, dtype=dtype).index_add_(
-            0, j_row_t, (j_w.unsqueeze(-1) * z_junc).to(dtype=dtype)
-        )
-        self._last_z_proc_n: torch.Tensor = torch.zeros(
-            (n, self.config.d_model), device=device, dtype=dtype
-        ).index_add_(0, j_row_t, (j_w.unsqueeze(-1) * z_junc_n).to(dtype=dtype))
-        self._last_z_proc_c: torch.Tensor = torch.zeros(
-            (n, self.config.d_model), device=device, dtype=dtype
-        ).index_add_(0, j_row_t, (j_w.unsqueeze(-1) * z_junc_c).to(dtype=dtype))
-        if self.proc_proj_endo is not None and self.junc_attn_q_endo is not None:
-            z_junc_e = self.proc_proj_endo(feats)
-            _, j_we = _segment_logsumexp_and_softmax(
-                self.junc_attn_q_endo(z_junc_e).squeeze(-1), j_row_t, n
-            )
-            z_proc_endo = torch.zeros(
-                (n, self.config.d_model), device=device, dtype=dtype
-            ).index_add_(0, j_row_t, (j_we.unsqueeze(-1) * z_junc_e).to(dtype=dtype))
-            self._last_z_proc_endo: torch.Tensor | None = z_proc_endo
-        else:
-            self._last_z_proc_endo = None
-        # Keep z_proc intrinsic to (peptide, flanks, enzyme); exogenous delivery gating
-        # applies cleanly downstream in Stage 3 (c_endog=0) without creating OOD zeros in Q1!
-        return z_proc
 
     def _imgt_aa_ids_tensor(
         self,

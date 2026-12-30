@@ -2940,11 +2940,8 @@ def _stage_host_proteome_and_thymic_index(
     repo_root: Path,
     hitlist_version: str,
 ) -> dict[str, Any]:
-    """Stage matching mapping-generation `host_protein_sequences.parquet` (#180) and build
-    `human_thymic_index_v1.npz` (`HumanThymicIndex`) from reviewed human host sequences.
-    """
-    from presto.models.thymic_tolerance import HumanThymicIndex
-
+    """Stage matching mapping-generation ``host_protein_sequences.parquet`` (#180)."""
+    del repo_root, hitlist_version
     t0 = time.monotonic()
     src_prot = bundle_dir / "host_protein_sequences.parquet"
     if not src_prot.is_file():
@@ -2953,32 +2950,10 @@ def _stage_host_proteome_and_thymic_index(
     dst_prot = out_dir / "host_protein_sequences.parquet"
     shutil.copy2(src_prot, dst_prot)
     pf = pq.ParquetFile(dst_prot)
-    tbl = pq.read_table(dst_prot, columns=["proteome_id", "sequence"])
-    prots = tbl.column("proteome_id").to_pylist()
-    seqs = tbl.column("sequence").to_pylist()
-    human_seqs = [
-        str(s).strip().upper()
-        for pid, s in zip(prots, seqs)
-        if s and pid and ("homo" in str(pid).lower() or "human" in str(pid).lower())
-    ]
-
-    thymic_out = out_dir / "human_thymic_index_v1.npz"
-    ref_out = repo_root / "data" / "reference" / "human_thymic_index_v1.npz"
-    thymic_info: dict[str, Any] = {"n_human_proteins": len(human_seqs)}
-    if human_seqs:
-        idx = HumanThymicIndex.from_sequences(
-            human_seqs,
-            source_label=f"hitlist_{hitlist_version}_homo_sapiens",
-        )
-        idx.save(thymic_out)
-        ref_out.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(thymic_out, ref_out)
-        thymic_info["out_path"] = str(thymic_out)
-        thymic_info["repo_ref_path"] = str(ref_out)
-        thymic_info["bytes"] = thymic_out.stat().st_size
+    thymic_info: dict[str, Any] = {"status": "retired"}
     print(
-        f"[corpus:host] Staged host_protein_sequences.parquet ({pf.metadata.num_rows:,} total, "
-        f"{len(human_seqs):,} human) + human_thymic_index_v1.npz in {time.monotonic() - t0:.1f}s",
+        f"[corpus:host] Staged host_protein_sequences.parquet ({pf.metadata.num_rows:,} total) "
+        f"in {time.monotonic() - t0:.1f}s",
         flush=True,
     )
     return {

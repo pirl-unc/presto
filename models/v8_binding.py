@@ -18,11 +18,13 @@ from .binding_interfaces import (
     GlobalSummaryAdaLN,
     Groove3DRBFBias,
     PFRGrooveRimAttention,
+    RegisterLayout,
     RoPESelfAttentionBlock,
     build_imgt_groove_3d_tensors,
     build_imgt_groove_coords,
     compute_core_relative_template_features,
     get_cached_arange,
+    spans_for_length,
 )
 from .execution_policy import (
     CUDA_GROUPED_MM_MAX_GROUPS,
@@ -36,7 +38,6 @@ from .imgt_groove import (
     init_imgt_core_groove_contact_logits,
     resolve_pan_grid_slots,
 )
-from .register_layout import RegisterLayout, spans_for_length
 from .v8_config import VALID_REGISTER_FREE_ENERGY_MODES, _segment_logsumexp_and_softmax
 
 
@@ -2195,70 +2196,23 @@ class GrooveSurfaceTransformer(nn.Module):
         n_s = self.n_surface
         aa_arr = np.empty((n_al, n_s), dtype=np.int64)
         ins_arr = np.empty((n_al, n_s), dtype=np.float32)
-        for al_i, (g1, g2, _sc) in enumerate(unique_alleles):
+        topo_arr = np.full((n_al,), -1, dtype=np.int64)
+        for al_i, (g1, g2, same_chain) in enumerate(unique_alleles):
             aa_i, _h1c, _h1q, _h2c, _h2q, ins_i = _align_groove_indices_arrays(
                 g1, g2, self.surface_indices
             )
             aa_arr[al_i] = aa_i
             ins_arr[al_i] = ins_i
-
+            if same_chain is not None:
+                topo_arr[al_i] = 1 if same_chain else 0
         aa_t = torch.from_numpy(aa_arr).to(device=device)
-        ins_t = torch.from_numpy(ins_arr).to(device=device, dtype=dtype).unsqueeze(-1)
-        chain_buf = self.slot_chain_ids
-        role_buf = self.slot_role_ids
-        assert isinstance(chain_buf, torch.Tensor) and isinstance(role_buf, torch.Tensor)
-        x = (
-            self.aa_proj(self.aa_emb(aa_t).to(dtype=dtype))
-            + self.slot_emb.weight.to(device=device, dtype=dtype).unsqueeze(0)
-            + self.chain_emb(chain_buf.to(device=device)).to(dtype=dtype).unsqueeze(0)
-            + self.role_emb(role_buf.to(device=device)).to(dtype=dtype).unsqueeze(0)
-            + self.ins_proj(ins_t)
+        ins_t = torch.from_numpy(ins_arr).to(device=device)
+        topo_t = (
+            torch.from_numpy(topo_arr).to(device=device)
+            if (self.topo_emb is not None and bool((topo_arr >= 0).any()))
+            else None
         )
-        if self.topo_emb is not None:
-            top_w = self.topo_emb.weight.to(device=device, dtype=dtype)
-            zero_d = torch.zeros((self.d_model,), device=device, dtype=dtype)
-            top_vecs: list[torch.Tensor] = []
-            any_top = False
-            for _g1, _g2, same_chain in unique_alleles:
-                if same_chain is not None and (
-                    top_drop_p <= 0.0 or float(torch.rand((), device="cpu").item()) >= top_drop_p
-                ):
-                    top_vecs.append(top_w[1 if same_chain else 0])
-                    any_top = True
-                else:
-                    top_vecs.append(zero_d)
-            if any_top:
-                x = x + torch.stack(top_vecs, dim=0).unsqueeze(1)
-
-        h = self.in_norm(x)
-        for layer in self.layers:
-            h = layer(h)
-        h = self.out_norm(h)
-
-        nb = self.n_bind
-        h1_n = self.bind_half1_count
-        g_bind_raw = h[:, :nb]
-        g_bind = torch.cat(
-            [self.bind_h1_norm(g_bind_raw[:, :h1_n]), self.bind_h2_norm(g_bind_raw[:, h1_n:])],
-            dim=1,
-        )
-        g_bind_aa = aa_t[:, :nb]
-        g_rim = h[:, nb:]
-        rim_pad = aa_t[:, nb:] == 20
-
-        # Non-gap masked mean summaries for HALF1 (alpha1) and HALF2 (alpha2 / beta1)
-        m1 = (g_bind_aa[:, :h1_n] != 20).to(dtype=dtype).unsqueeze(-1)
-        m2 = (g_bind_aa[:, h1_n:] != 20).to(dtype=dtype).unsqueeze(-1)
-        z_g1 = (g_bind[:, :h1_n] * m1).sum(dim=1) / m1.sum(dim=1).clamp_min(1.0)
-        z_g2 = (g_bind[:, h1_n:] * m2).sum(dim=1) / m2.sum(dim=1).clamp_min(1.0)
-        return {
-            "g_bind": g_bind,
-            "g_bind_aa_ids": g_bind_aa,
-            "g_rim": g_rim,
-            "rim_pad": rim_pad,
-            "z_g1": z_g1,
-            "z_g2": z_g2,
-        }
+        return self.forward_collated(aa_t, ins_t, topo_t, dtype=dtype, top_drop_p=top_drop_p)
 
 
 def _extract_reg_info_cpu(q0_out: Mapping[str, Any] | None) -> dict[str, Any] | None:

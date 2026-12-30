@@ -27,27 +27,18 @@ from presto.data.modular import Observation
 from presto.data.modular_sources import read_observations_parquet
 from presto.models.presto_v8 import (
     PrestoV8,
-    PrestoV8Config,
     _extract_reg_info_cpu,
     decode_binding_register,
 )
+from presto.models.presto_v8_ensemble import load_v8_checkpoint_strict
 from presto.training.class2_core_bootstrap import load_crystal_register_observations
 
 _AAS = "ACDEFGHIKLMNPQRSTVWY"
 
 
 def _load_model(ckpt_path: Path, *, use_ema: bool = True) -> PrestoV8:
-    ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-    cfg_d = ck.get("model_config") or {}
-    model = PrestoV8(PrestoV8Config.from_dict(cfg_d))
-    model.load_state_dict(ck["model_state_dict"], strict=True)
-    if use_ema:
-        ema_sd = ck.get("ema_state_dict")
-        if isinstance(ema_sd, dict):
-            shadow = ema_sd.get("shadow") if isinstance(ema_sd.get("shadow"), dict) else ema_sd
-            if shadow:
-                model.load_state_dict(shadow, strict=False)
-    return model.eval()
+    model, _ = load_v8_checkpoint_strict(ckpt_path, device="cpu", use_ema=use_ema)
+    return model
 
 
 def _predict_registers(model: PrestoV8, rows: list[Observation]) -> list[dict[str, Any] | None]:

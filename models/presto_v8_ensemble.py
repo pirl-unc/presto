@@ -15,8 +15,9 @@ leaking member-0 predictions or non-identifiable member-specific latent vectors.
 from __future__ import annotations
 
 from collections.abc import Mapping
-import math
 from pathlib import Path
+import tarfile
+import tempfile
 from typing import Any, Sequence
 
 import numpy as np
@@ -25,13 +26,13 @@ from torch import nn
 
 from ..data.ectodomain import STANDARD_RECEPTOR_BUNDLE, ReceptorInput
 from ..data.modular import Observation
-from .binding_interfaces import BINDING_ROLE_NAMES
 from .presto_v8 import (
     PrestoV8,
     PrestoV8Config,
     _add_allele_panel,
     _aggregate_allele_bag_logits,
     _extract_reg_info_cpu,
+    clean_v8_state_dict,
     decode_binding_register,
 )
 
@@ -39,11 +40,6 @@ _Q0_POINT_TENSOR_KEYS: tuple[str, ...] = (
     "pos_w",
     "boltzmann_fe",
     "pair_open_prob",
-    "role_marginals",
-    "tcr_surface_w",
-    "contact_logits",
-    "sinkhorn_plan",
-    "dp_log_z",
 )
 
 
@@ -70,21 +66,62 @@ def load_v8_checkpoint_strict(
     device: str | torch.device = "cpu",
     use_ema: bool = True,
 ) -> tuple[PrestoV8, dict[str, Any]]:
-    """Load a ``PrestoV8`` checkpoint with ``strict=True`` architecture verification."""
+    """Single canonical ``strict=True`` loader for ``PrestoV8`` ``.pt`` or snapshot ``.tar``."""
     p = Path(ckpt_path)
-    payload = torch.load(p, map_location=device, weights_only=False)
-    raw_cfg = payload.get("model_config")
+    raw_pt = p
+    tmp_dir: tempfile.TemporaryDirectory[str] | None = None
+    if p.suffix == ".tar" or p.name.endswith(".tar.gz"):
+        tmp_dir = tempfile.TemporaryDirectory()
+        with tarfile.open(p, "r:*") as tf:
+            members = tf.getnames()
+            pick = next(
+                (m for m in members if m.endswith("ema.pt")),
+                next((m for m in members if m.endswith("last.pt")), None),
+            )
+            if pick is None:
+                pick = next((m for m in members if m.endswith(".pt")), None)
+            if pick is None:
+                raise RuntimeError(f"No .pt checkpoint found inside {p}: {members}")
+            tf.extract(pick, path=tmp_dir.name, filter="data")
+            raw_pt = Path(tmp_dir.name) / pick
+    try:
+        payload = torch.load(raw_pt, map_location="cpu", weights_only=False)
+    finally:
+        if tmp_dir is not None:
+            tmp_dir.cleanup()
+
+    raw_cfg = payload.get("model_config") or payload.get("config")
     if not isinstance(raw_cfg, dict):
         raise ValueError(f"Checkpoint {p} missing 'model_config' dict")
     cfg = PrestoV8Config.from_dict(raw_cfg)
-    model = PrestoV8(cfg).to(device)
-    state = (
-        payload["ema_shadow"]
-        if (use_ema and isinstance(payload.get("ema_shadow"), dict))
-        else payload["model_state"]
+    model = PrestoV8(cfg)
+
+    base_sd = (
+        payload.get("model_state_dict") or payload.get("model_state") or payload.get("state_dict")
     )
-    model.load_state_dict(state, strict=True)
-    model.eval()
+    ema_shadow: Mapping[str, Any] | None = None
+    if use_ema:
+        ema_raw = payload.get("ema_state_dict")
+        if isinstance(ema_raw, Mapping) and isinstance(ema_raw.get("shadow"), Mapping):
+            ema_shadow = ema_raw["shadow"]
+        elif isinstance(ema_raw, Mapping) and "updates" not in ema_raw and len(ema_raw) > 20:
+            ema_shadow = ema_raw
+        elif isinstance(payload.get("ema_shadow"), Mapping):
+            ema_shadow = payload["ema_shadow"]
+
+    if isinstance(base_sd, Mapping):
+        clean_sd = clean_v8_state_dict(base_sd)
+        if ema_shadow is not None:
+            for k, v in clean_v8_state_dict(ema_shadow).items():
+                if k in clean_sd:
+                    clean_sd[k] = v
+    elif ema_shadow is not None:
+        clean_sd = clean_v8_state_dict(ema_shadow)
+    else:
+        raise ValueError(f"Checkpoint {p} missing model weights ('model_state_dict'/'model_state')")
+
+    model.load_state_dict(clean_sd, strict=True)
+    model.to(device).eval()
     meta = {
         "path": str(p),
         "step": payload.get("step"),
@@ -92,7 +129,22 @@ def load_v8_checkpoint_strict(
         "run_name": payload.get("run_name"),
         "size_preset": payload.get("size_preset"),
         "q0_arch": cfg.q0_arch,
-        "used_ema": bool(use_ema and isinstance(payload.get("ema_shadow"), dict)),
+        "used_ema": bool(ema_shadow is not None),
+        "sequence_pos_encoding": cfg.sequence_pos_encoding,
+        "core_relative_pfr_pos": cfg.core_relative_pfr_pos,
+        "pfr_pos_mode": cfg.pfr_pos_mode,
+        "bag_agg_mode": cfg.bag_agg_mode,
+        "register_free_energy_mode": cfg.register_free_energy_mode,
+        "boltzmann_kd_residual_bound": cfg.boltzmann_kd_residual_bound,
+        "register_preserving_presentation": cfg.register_preserving_presentation,
+        "core_relative_recognition": cfg.core_relative_recognition,
+        "mixed_affinity_dispersion": cfg.mixed_affinity_dispersion,
+        "groove_grid_mode": cfg.groove_grid_mode,
+        "n_grid_slots": (
+            len(cfg.groove_grid_slots) if cfg.groove_grid_slots else model._n_grid_total
+        ),
+        "direct_pocket_bilinear": bool(cfg.direct_pocket_bilinear),
+        "params": sum(param.numel() for param in model.parameters()),
     }
     return model, meta
 
@@ -301,115 +353,6 @@ def _recompute_best_candidates(
     return best_q0, best_sf
 
 
-def _ensemble_binding_register_dicts(
-    peptide: str,
-    reg_dicts: Sequence[Mapping[str, Any] | None],
-    *,
-    top_k: int = 5,
-) -> dict[str, Any] | None:
-    """Fallback order-invariant aggregation of decoded ``binding_register`` dicts."""
-    valid = [r for r in reg_dicts if isinstance(r, Mapping)]
-    if not valid:
-        return None
-    if len(valid) == 1:
-        return dict(valid[0])
-    lp = len(peptide)
-    inv_m = 1.0 / float(len(valid))
-
-    pos_occ: list[float] = []
-    if all(
-        isinstance(r.get("pos_occupancy"), list) and len(r["pos_occupancy"]) == lp for r in valid
-    ):
-        pos_occ = [
-            round(sum(float(r["pos_occupancy"][j]) for r in valid) * inv_m, 6) for j in range(lp)
-        ]
-
-    bfes = [float(r["boltzmann_fe"]) for r in valid if r.get("boltzmann_fe") is not None]
-    bfe_val = round(sum(bfes) / len(bfes), 6) if len(bfes) == len(valid) else None
-
-    prob_sum: dict[tuple[int, int], float] = {}
-    w_en_sum: dict[tuple[int, int], float] = {}
-    en_sum: dict[tuple[int, int], float] = {}
-    en_cnt: dict[tuple[int, int], int] = {}
-    has_energy = False
-    for r in valid:
-        for cand in r.get("candidates") or ():
-            key = (int(cand["start"]), int(cand["end"]))
-            pf = float(cand["prob"])
-            prob_sum[key] = prob_sum.get(key, 0.0) + pf
-            if cand.get("energy") is not None:
-                has_energy = True
-                ef = float(cand["energy"])
-                w_en_sum[key] = w_en_sum.get(key, 0.0) + pf * ef
-                en_sum[key] = en_sum.get(key, 0.0) + ef
-                en_cnt[key] = en_cnt.get(key, 0) + 1
-
-    merged: list[tuple[int, int, float, float | None]] = []
-    for (s0, s1), ps in sorted(prob_sum.items()):
-        pr = ps * inv_m
-        en: float | None = None
-        if has_energy and en_cnt.get((s0, s1), 0) > 0:
-            en = (w_en_sum[(s0, s1)] / ps) if ps > 1e-12 else (en_sum[(s0, s1)] / en_cnt[(s0, s1)])
-        merged.append((s0, s1, pr, en))
-    merged.sort(key=lambda item: (-item[2], item[0], item[1]))
-    best_s, best_e, best_p, best_en = merged[0]
-
-    probs_all = [m[2] for m in merged if m[2] > 0.0]
-    ent: float | None = None
-    nent: float | None = None
-    if has_energy and probs_all:
-        ent_f = -sum(p * math.log(max(p, 1e-12)) for p in probs_all)
-        ent = round(ent_f, 6)
-        nent = round(ent_f / math.log(len(merged)), 6) if len(merged) > 1 else 0.0
-
-    cands_out = [
-        {
-            "core": peptide[s0:s1],
-            "start": s0,
-            "end": s1,
-            "len": s1 - s0,
-            "prob": round(pr, 6),
-            "energy": round(en, 6) if en is not None else None,
-        }
-        for s0, s1, pr, en in merged[: max(1, int(top_k))]
-    ]
-    out_reg: dict[str, Any] = {
-        "core": peptide[best_s:best_e],
-        "core_start": best_s,
-        "core_end": best_e,
-        "core_len": best_e - best_s,
-        "core_prob": round(best_p, 6),
-        "core_energy": round(best_en, 6) if best_en is not None else None,
-        "boltzmann_fe": bfe_val,
-        "register_entropy": ent,
-        "register_norm_entropy": nent,
-        "n_flank": peptide[:best_s],
-        "c_flank": peptide[best_e:],
-        "pos_occupancy": pos_occ,
-        "candidates": cands_out,
-    }
-    if all(isinstance(r.get("role_marginals"), Mapping) for r in valid):
-        rm_out: dict[str, list[float]] = {}
-        for rname in BINDING_ROLE_NAMES:
-            if all(rname in r["role_marginals"] for r in valid):
-                rm_out[rname] = [
-                    round(sum(float(r["role_marginals"][rname][j]) for r in valid) * inv_m, 5)
-                    for j in range(lp)
-                ]
-        if len(rm_out) == len(BINDING_ROLE_NAMES):
-            out_reg["role_marginals"] = rm_out
-            out_reg["top_roles"] = [
-                BINDING_ROLE_NAMES[
-                    max(
-                        range(len(BINDING_ROLE_NAMES)),
-                        key=lambda ri: rm_out[BINDING_ROLE_NAMES[ri]][j],
-                    )
-                ]
-                for j in range(lp)
-            ]
-    return out_reg
-
-
 def _ensemble_candidates(
     batches: Sequence[dict[str, Any]],
     mode: str,
@@ -456,10 +399,6 @@ class PrestoV8Ensemble(nn.Module):
     @property
     def n_members(self) -> int:
         return len(self.members)
-
-    @property
-    def q0_geom_attn(self) -> Any | None:
-        return getattr(self.members[0], "q0_geom_attn", None)
 
     @torch.no_grad()
     def forward_batch(
@@ -623,38 +562,30 @@ class PrestoV8Ensemble(nn.Module):
             return []
         all_panels: list[list[dict[str, Any]]] = []
         all_batches: list[dict[str, Any]] = []
-        have_batches = all(hasattr(m, "_predict_panel_with_batch") for m in self.members)
         for m in self.members:
             assert isinstance(m, PrestoV8)
-            if have_batches:
-                p_m, b_m = m._predict_panel_with_batch(rows, receptors=receptors)
-                all_panels.append(p_m)
-                all_batches.append(b_m)
-            else:
-                all_panels.append(m.predict_panel(rows, receptors=receptors))
+            p_m, b_m = m._predict_panel_with_batch(rows, receptors=receptors)
+            all_panels.append(p_m)
+            all_batches.append(b_m)
         if len(all_panels) == 1:
             return all_panels[0]
 
-        q0_ens: dict[str, Any] | None = None
-        reg_cpu: dict[str, Any] | None = None
-        ensemble: dict[str, Any] = {}
-        if have_batches:
-            q0_ens = _ensemble_q0([b.get("q0") for b in all_batches])
-            candidates = _ensemble_candidates(all_batches, self.bag_agg_mode)
-            spans = all_batches[0]["row_cand_spans"]
-            pair_ids = all_batches[0]["cand_pair_ids"]
-            best_binding, best_pres = _recompute_best_candidates(
-                spans, pair_ids, q0_ens, candidates["c_pres_mu"]
-            )
-            ensemble = dict(
-                candidates,
-                q0=q0_ens,
-                row_best_q0=best_binding,
-                row_best_sf=best_pres,
-                cand_pair_ids=pair_ids,
-                row_cand_spans=spans,
-            )
-            reg_cpu = _extract_reg_info_cpu(q0_ens)
+        q0_ens = _ensemble_q0([b.get("q0") for b in all_batches])
+        candidates = _ensemble_candidates(all_batches, self.bag_agg_mode)
+        spans = all_batches[0]["row_cand_spans"]
+        pair_ids = all_batches[0]["cand_pair_ids"]
+        best_binding, best_pres = _recompute_best_candidates(
+            spans, pair_ids, q0_ens, candidates["c_pres_mu"]
+        )
+        ensemble: dict[str, Any] = dict(
+            candidates,
+            q0=q0_ens,
+            row_best_q0=best_binding,
+            row_best_sf=best_pres,
+            cand_pair_ids=pair_ids,
+            row_cand_spans=spans,
+        )
+        reg_cpu = _extract_reg_info_cpu(q0_ens)
 
         def _combine_node(nodes: Sequence[Any]) -> Any:
             first = nodes[0]
@@ -683,27 +614,22 @@ class PrestoV8Ensemble(nn.Module):
             member_row_panels = [mp[i] for mp in all_panels]
             combined: dict[str, Any] = {}
             for k in member_row_panels[0]:
-                if have_batches and k in ("alleles", "deconvolution"):
+                if k in ("alleles", "deconvolution"):
                     continue
                 if k == "binding_register":
-                    if have_batches:
-                        bc_q0 = ensemble["row_best_q0"][i]
-                        if bc_q0 >= 0 and q0_ens is not None:
-                            combined[k] = decode_binding_register(
-                                row.peptide,
-                                q0_ens,
-                                ensemble["cand_pair_ids"][bc_q0],
-                                cached_cpu=reg_cpu,
-                            )
-                        else:
-                            combined[k] = None
-                    else:
-                        combined[k] = _ensemble_binding_register_dicts(
-                            row.peptide, [mp[k] for mp in member_row_panels]
+                    bc_q0 = ensemble["row_best_q0"][i]
+                    if bc_q0 >= 0 and q0_ens is not None:
+                        combined[k] = decode_binding_register(
+                            row.peptide,
+                            q0_ens,
+                            ensemble["cand_pair_ids"][bc_q0],
+                            cached_cpu=reg_cpu,
                         )
+                    else:
+                        combined[k] = None
                 else:
                     combined[k] = _combine_node([mp[k] for mp in member_row_panels])
-            if have_batches and "alleles" in member_row_panels[0]:
+            if "alleles" in member_row_panels[0]:
                 _add_allele_panel(combined, row, i, ensemble, reg_cpu, self.bag_agg_mode)
             out_panels.append(combined)
         return out_panels

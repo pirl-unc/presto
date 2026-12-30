@@ -1161,20 +1161,6 @@ class OutputTypeEmbedder(nn.Module):
     ) -> torch.Tensor:
         return self.continuous_mod.forward_context(ctx, device=device, dtype=dtype)
 
-    def embed_precursor_charge(
-        self,
-        charge: int | None,
-        *,
-        device: torch.device,
-        dtype: torch.dtype,
-    ) -> torch.Tensor:
-        """Continuous physical charge encoding ``[z/3, 1/z, log(z), 1]`` (exact 0 when unknown)."""
-        if charge is None or charge < 1:
-            return torch.zeros((self.d_model,), device=device, dtype=dtype)
-        z = float(charge)
-        vec = torch.tensor([z / 3.0, 1.0 / z, math.log(z), 1.0], device=device, dtype=dtype)
-        return self.charge_mod(vec).to(dtype=dtype)
-
     def embed_assay_methods_batch(
         self,
         assay_methods: Sequence[Any],
@@ -1234,44 +1220,6 @@ class OutputTypeEmbedder(nn.Module):
         raw_tbl = torch.stack(uniq_raw, dim=0)
         proj_tbl = F.linear(raw_tbl, self.ms_axis_proj.weight.to(device=device, dtype=dtype))
         return proj_tbl.index_select(0, row_ids)
-
-    def embed_ms_assays_batch(
-        self,
-        ms_assays: Sequence[Mapping[str, str] | None],
-        *,
-        device: torch.device,
-        dtype: torch.dtype,
-    ) -> torch.Tensor:
-        """Vectorized deduplicated low-rank MS-assay embedding across a batch."""
-        n = len(ms_assays)
-        if n == 0:
-            return torch.zeros((0, self.d_model), device=device, dtype=dtype)
-        key_to_i: dict[tuple[tuple[str, str], ...], int] = {}
-        uniq_raw: list[torch.Tensor] = []
-        row_ids: list[int] = []
-        zero_r = torch.zeros((self.ms_axis_rank,), device=device, dtype=dtype)
-        for ma in ms_assays:
-            canon = canonicalize_ms_assay_context(ma)
-            key = tuple(sorted(canon.items())) if canon else ()
-            ki = key_to_i.get(key)
-            if ki is None:
-                ki = len(uniq_raw)
-                key_to_i[key] = ki
-                if not key:
-                    uniq_raw.append(zero_r)
-                else:
-                    r_v = zero_r
-                    for axis, val in key:
-                        k_name = f"{axis}__{val}"
-                        if k_name in self.ms_axis_emb:
-                            r_v = r_v + self.ms_axis_emb[k_name].to(device=device, dtype=dtype)
-                    uniq_raw.append(r_v)
-            row_ids.append(ki)
-        if len(uniq_raw) == 1 and () in key_to_i:
-            return torch.zeros((n, self.d_model), device=device, dtype=dtype)
-        raw_tbl = torch.stack(uniq_raw, dim=0)
-        proj_tbl = F.linear(raw_tbl, self.ms_axis_proj.weight.to(device=device, dtype=dtype))
-        return proj_tbl.index_select(0, torch.tensor(row_ids, dtype=torch.long, device=device))
 
     def embed_tcell_protocols_batch(
         self,

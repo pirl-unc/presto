@@ -20,8 +20,6 @@ import math
 from pathlib import Path
 import pickle
 import sys
-import tarfile
-import tempfile
 import time
 from typing import Any
 
@@ -46,7 +44,11 @@ from presto.data.peptide_family_validation import (  # noqa: E402
     _weighted_pearson,
     _weighted_spearman,
 )
-from presto.models.presto_v8 import PrestoV8, PrestoV8Config  # noqa: E402
+from presto.models.presto_v8 import PrestoV8  # noqa: E402
+from presto.models.presto_v8_ensemble import (  # noqa: E402
+    PrestoV8Ensemble,
+    load_v8_checkpoint_strict,
+)
 from presto.training.isolated_assay_eval import (  # noqa: E402
     DISJOINT_CLASS1_ELUTION_EXCL,
     DISJOINT_CLASS1_TCELL_EXCL,
@@ -76,79 +78,20 @@ SOTA_PATH = (
 )
 
 
-def _load_v8_checkpoint(ckpt_path: Path, device: torch.device) -> tuple[PrestoV8, dict[str, Any]]:
-    """Load a ``.pt`` or snapshot ``.tar`` containing ``ema.pt`` / ``last.pt``."""
-    raw_pt = ckpt_path
-    tmp_dir: tempfile.TemporaryDirectory[str] | None = None
-    if ckpt_path.suffix == ".tar" or ckpt_path.name.endswith(".tar.gz"):
-        tmp_dir = tempfile.TemporaryDirectory()
-        with tarfile.open(ckpt_path, "r:*") as tf:
-            members = tf.getnames()
-            pick = next(
-                (m for m in members if m.endswith("ema.pt")),
-                next((m for m in members if m.endswith("last.pt")), None),
-            )
-            if pick is None:
-                pick = next((m for m in members if m.endswith(".pt")), None)
-            if pick is None:
-                raise RuntimeError(f"No .pt found inside {ckpt_path}: {members}")
-            tf.extract(pick, path=tmp_dir.name, filter="data")
-            raw_pt = Path(tmp_dir.name) / pick
-    try:
-        payload = torch.load(raw_pt, map_location="cpu", weights_only=False)
-    finally:
-        if tmp_dir is not None:
-            tmp_dir.cleanup()
-
-    cfg_dict = payload.get("model_config") or payload.get("config") or {}
-    cfg = PrestoV8Config.from_dict(cfg_dict)
-    model = PrestoV8(cfg)
-    base_sd = payload.get("model_state_dict") or payload.get("state_dict")
-    ema_raw = payload.get("ema_state_dict")
-    if isinstance(ema_raw, dict) and isinstance(ema_raw.get("shadow"), dict):
-        ema_shadow = ema_raw["shadow"]
-    elif isinstance(ema_raw, dict) and "updates" not in ema_raw and len(ema_raw) > 20:
-        ema_shadow = ema_raw
-    else:
-        ema_shadow = None
-
-    def _strip_compile(d: dict[str, Any]) -> dict[str, Any]:
-        return {k.replace("._orig_mod.", ".").replace("_orig_mod.", ""): v for k, v in d.items()}
-
-    if isinstance(base_sd, dict):
-        clean_sd = _strip_compile(base_sd)
-        if ema_shadow is not None:
-            for k, v in _strip_compile(ema_shadow).items():
-                if k in clean_sd:
-                    clean_sd[k] = v
-    elif ema_shadow is not None:
-        clean_sd = _strip_compile(ema_shadow)
-    else:
-        clean_sd = _strip_compile(payload)
-
-    missing, unexpected = model.load_state_dict(clean_sd, strict=False)
-    if missing or unexpected:
-        raise RuntimeError(
-            f"Strict checkpoint load failed for {ckpt_path.name}: "
-            f"missing={len(missing)} ({missing[:5]}), "
-            f"unexpected={len(unexpected)} ({unexpected[:5]})"
-        )
-    model.to(device).eval()
-    meta = {
-        "step": payload.get("step"),
-        "missing": len(missing),
-        "unexpected": len(unexpected),
-        "sequence_pos_encoding": cfg.sequence_pos_encoding,
-        "core_relative_pfr_pos": cfg.core_relative_pfr_pos,
-        "pfr_pos_mode": cfg.pfr_pos_mode,
-        "bag_agg_mode": cfg.bag_agg_mode,
-        "register_free_energy_mode": cfg.register_free_energy_mode,
-        "boltzmann_kd_residual_bound": cfg.boltzmann_kd_residual_bound,
-        "register_preserving_presentation": cfg.register_preserving_presentation,
-        "core_relative_recognition": cfg.core_relative_recognition,
-        "mixed_affinity_dispersion": cfg.mixed_affinity_dispersion,
-    }
-    return model, meta
+def _load_v8_checkpoint(
+    ckpt_spec: Path | str, device: torch.device
+) -> tuple[PrestoV8 | PrestoV8Ensemble, dict[str, Any]]:
+    """Load one ``.pt``/``.tar`` checkpoint or comma-separated multi-seed ensemble."""
+    parts = [Path(s.strip()) for s in str(ckpt_spec).split(",") if s.strip()]
+    if len(parts) == 1:
+        return load_v8_checkpoint_strict(parts[0], device=device, use_ema=True)
+    models = []
+    metas = []
+    for p in parts:
+        m, meta = load_v8_checkpoint_strict(p, device=device, use_ema=True)
+        models.append(m)
+        metas.append(meta)
+    return PrestoV8Ensemble(models), {"ensemble_members": metas, "n_members": len(models)}
 
 
 _MECH_MAP = {
@@ -255,7 +198,9 @@ def _build_pf289_observations(
 
 
 def _eval_pf289(
-    model: PrestoV8, obs_list: list[Observation], meta_list: list[dict[str, Any]]
+    model: PrestoV8 | PrestoV8Ensemble,
+    obs_list: list[Observation],
+    meta_list: list[dict[str, Any]],
 ) -> dict[str, Any]:
     if not obs_list:
         return {}
@@ -345,7 +290,9 @@ def _load_stabpan_train_peptides(*, peps_json: Path | None = None) -> set[str]:
 
 
 def _eval_codex_676(
-    model: PrestoV8, codex_obs: list[Observation], codex_replay: dict[str, Any]
+    model: PrestoV8 | PrestoV8Ensemble,
+    codex_obs: list[Observation],
+    codex_replay: dict[str, Any],
 ) -> dict[str, Any]:
     """Score a checkpoint on Codex's exact 676-row mutually-filtered Class II panel."""
     if not codex_obs or not codex_replay:
@@ -417,7 +364,7 @@ def _eval_codex_676(
 
 
 def _eval_stability_disjoint(
-    model: PrestoV8,
+    model: PrestoV8 | PrestoV8Ensemble,
     stab_rows: list[Observation],
     stabpan_peps: set[str],
 ) -> dict[str, Any]:
@@ -840,7 +787,7 @@ def main() -> None:
             continue
         t0 = time.monotonic()
         print(f"\n[eval] Scoring {label} ({path_s})...", flush=True)
-        model, meta = _load_v8_checkpoint(Path(path_s), dev)
+        model, meta = _load_v8_checkpoint(path_s, dev)
         rec: dict[str, Any] = {
             "meta": meta,
             "v16_nonoverlap_cls2_ba_val": evaluate_nonoverlap_binding_panel(
