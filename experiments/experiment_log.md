@@ -4268,3 +4268,23 @@ The fixed ridge controls fit exact-as-stored IC50 training residuals on 26,504 u
      - **BA & T-cell:** `-context` degrades Class II BA (`Radio 0.6936 → 0.4543` `A`-pad / `0.5714` `X`-pad, `Codex 676 WA 0.3817 → 0.2681`) and `CD4+` T-cell (`Multimer 0.7691 → 0.5231`); keep no-flank `4.3k` / `4.2f` for all BA & T-cell benchmarks.
 - **Decision:** Keep zero-flank External SoTA unchanged for zero-flank Presto comparisons, add a dedicated **flank-aware elution track** (`Presto + flanks` vs `NetMHCpan 4.2f + flanks [A-pad]` & `NetMHCIIpan 4.3k + flanks [A-pad]` on both full and strictly-internal `≥3 aa` slices), and flag the `X`-padding terminus bug upstream in `mhctools` (`netmhc_context` `-termAcon` option).
 
+
+## 2026-12-30 16:30 · Wave M-Part 2 — Core-Relative PFR, Exact Equilibrium Register Partition & Bag-Level Multi-Allele Langmuir (`7` Arms × `1,000` Steps)
+
+**Antigravity** · [README](./2026-12-30_0845_antigravity_v9-wave-m-part2-v17-gcp/README.md) · [Launch](./2026-12-30_0845_antigravity_v9-wave-m-part2-v17-gcp/reproduce/launch.json) · [Complete 7-Arm Summary](./2026-12-30_0845_antigravity_v9-wave-m-part2-v17-gcp/results/wave_m_part2_complete_summary.json)
+
+- **Code & Hardware:** `7×` `1× NVIDIA H100 80GB HBM3` (`a3-highgpu-1g`, GCP `FLEX_START`, `us-central1-a/c`), BF16, `torch.compile`, `--disable-cudnn-sdpa`. All `7/7` arms completed `1,000` steps + remote H100 14-panel eval (`3.24h–5.08h`, `0` stray VMs). Archived under `gs://pirl-presto/runs/2026-12-30_0845_antigravity_v9-wave-m-part2-v17-gcp/`.
+- **Dataset & Training Contract:** Hitlist `v17` (`schema_version = 10`, `hitlist 2.236.0`, `sha256 = f4f242e87f30...`), `test_accessed = False` (`TEST`, `zero_shot_ptm_holdout`, UNC NUT sealed). Frozen anchor `M_star` (`G1 + P3 + P4 + M1a RoPE + M0b curated band intervals`, `bs=4096`, `lr=5.5e-4`, `wsd=0.35`, `aux_every=1`, `50:1` Shared-Bank, `langmuir_occupancy`, `MSAssayLayer`, `--separate-nk-head`), varying strictly one factor per arm.
+- **Results (`14` Mutually-Disjoint Panels `% of External SoTA` + Canonical Matched-6 + Codex 676):**
+
+| Arm | Single Factor vs. `M_star` | Mean-14 | Med-14 | Elut-4 | BA-4 | TC-5 | Matched-6 | Caus | PDB-102 | Codex 676 (`ρ` pool / WA, bias) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `M_star` | Anchor (`M1a + M0b`) | `96.7%` | `97.0%` | `75.0%` | `121.0%` | `88.9%` | `87.9%` | `10/11` | `97.1%` | `.470 / .463` (`+.007`) |
+| **`M3b`** | `--pfr-pos-mode exp_decay_hbond` | **`99.2%`** | `98.0%` | **`76.2%`** | `123.0%` | `91.3%` | **`93.7%`** | **`11/11`** | `99.0%` | `.496 / .457` (`+.002`) |
+| **`M2b_bag`** | `--bag-agg-mode bag_locus_logsumexp` | `97.9%` | `98.3%` | `70.7%` | **`126.5%`** | `89.0%` | `91.9%` | `9/11` | **`100.0%`** | **`.513 / .497`** (`-.100`) |
+| `M3a` | `--pfr-pos-mode discrete_slots` | `97.9%` | `98.7%` | `66.6%` | `122.4%` | **`93.7%`** | `84.4%` | `9/11` | `97.1%` | `.461 / .463` (`-.041`) |
+| `M2a_bag` | `--bag-agg-mode bag_langmuir_logsumexp` | `97.4%` | `97.5%` | `71.5%` | `123.1%` | `91.1%` | `86.8%` | `9/11` | **`100.0%`** | `.473 / .465` (`+.040`) |
+| `M4b` | `exact_equilibrium_partition` (`±0.5` res) | `96.2%` | **`102.0%`** | `69.2%` | `119.1%` | `91.9%` | `81.3%` | `8/11` | **`100.0%`** | `.482 / .461` (`-.047`) |
+| `M4a` | `exact_equilibrium_partition` (`0.0` res) | `95.1%` | `100.6%` | `68.8%` | `117.3%` | `90.8%` | `82.5%` | `9/11` | **`100.0%`** | `.478 / .473` (`-.046`) |
+
+- **Winner & Decision:** **Promote `M3b` (`--pfr-pos-mode exp_decay_hbond`)** (`#1` Mean-14 `99.2%`, `#1` Elution-4 `76.2%` incl. `88.9%` `sa_ii` & `79.7%` `ma_i`, `#1` Matched-6 `93.7%`, only `11/11` Causality, zero-bias Codex 676 `.496`) and **test `M2b_bag` (`--bag-agg-mode bag_locus_logsumexp`) in synthesis** (`#1` Class I SA `94.9%`, tied `#1` Class I MA `79.7%`, `#1` BA-4 `126.5%`, `#1` Codex 676 `.513/.497`, `100%` PDB-102, canonical MHC-I 1:999 `101.5%` of MHCflurry 2.5 Pres). **Drop `M0b`** (dragged `M_star` below standalone `M1a` `99.4%`) and **retire `exact_equilibrium_partition` (`M4a`/`M4b`)**.
