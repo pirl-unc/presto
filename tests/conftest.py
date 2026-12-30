@@ -17,7 +17,6 @@ seed is still a weak assertion — but it makes them reproducible, so a failure
 means something changed rather than that a draw went badly.
 """
 
-import os
 import sys
 from pathlib import Path
 
@@ -26,10 +25,8 @@ import pytest
 # Make sibling test helpers importable as top-level modules.
 #
 # `pyproject.toml` maps the `presto` package to the repo root, so `tests/` sits
-# inside the package and `import tests.source_probe` does not resolve under
-# xdist. Several tests already did `sys.path.insert(0, "tests")` inline, which
-# depends on the working directory; doing it once here, from this file's own
-# location, does not.
+# inside the package and sibling helpers under `tests/` do not resolve as
+# top-level modules under xdist without adding `tests/` to `sys.path`.
 _TESTS_DIR = str(Path(__file__).resolve().parent)
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
@@ -43,23 +40,3 @@ def _deterministic_torch_seed():
     except ImportError:  # pragma: no cover - torch is a hard dependency
         return
     torch.manual_seed(0)
-
-
-def _qualification_bundle_inputs(environ):
-    directory = environ.get("PRESTO_TEST_HITLIST_BUNDLE")
-    digest = environ.get("PRESTO_TEST_HITLIST_BUNDLE_SHA256")
-    if not directory and not digest:
-        pytest.skip("Real-corpus qualification unavailable: no pinned Hitlist bundle supplied")
-    if not directory or not digest:
-        pytest.fail("Corpus qualification requires both Hitlist bundle path and manifest SHA-256")
-    return directory, digest
-
-
-@pytest.fixture(scope="session")
-def qualified_hitlist_ms_frame():
-    """An explicitly selected corpus; invalid requested data must fail loudly."""
-    from presto.data.frozen_hitlist import load_frozen_hitlist_bundle, training_frames
-
-    directory, digest = _qualification_bundle_inputs(os.environ)
-    bundle = load_frozen_hitlist_bundle(directory, expected_sha256=digest)
-    return training_frames(bundle, include_flanks=True)[1]

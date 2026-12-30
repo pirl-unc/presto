@@ -5,12 +5,9 @@
 that mapping -- discovery reports `cli`, `data`, ... as top-level packages and
 `import presto` stops working -- so the package list is enumerated by hand.
 
-Hand-enumerated lists drift. Historical distributional modules once were missing
-from built distributions even though editable installs exposed them. These modules
-now live under `presto.legacy.scripts.distributional_ba`; both that package and its
-`.heads` subpackage must still ship for checkpoint/reproduction support.
-
-CI installs with `-e .`, so CI could never have caught it.
+Hand-enumerated lists drift. Editable installs hide missing subpackages via the
+path hook, while a wheel or sdist ships without them. CI installs with `-e .`,
+so this test enforces exact filesystem-to-`pyproject.toml` parity.
 """
 
 import shutil
@@ -83,7 +80,7 @@ def test_preparing_snapshot_preserves_checkout_package_discovery(tmp_path, monke
         directory = checkout.joinpath(*package.split(".")[1:])
         directory.mkdir(parents=True, exist_ok=True)
         (directory / "__init__.py").touch()
-    for name in ("pyproject.toml", "README.md", "__main__.py", "data/b2m_sequences.csv"):
+    for name in ("pyproject.toml", "README.md", "__main__.py", "data/biology_sequences.json"):
         shutil.copy2(REPO_ROOT / name, checkout / name)
     (checkout / ".gitignore").write_text("artifacts/\n__pycache__/\n")
     launcher = Path("experiments/2026-09-09_1541_codex_canonical-coverage/code/launch.py")

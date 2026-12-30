@@ -15,14 +15,11 @@ target-version = "py311"
 # `.pyc`, which ruff never discovers as a source file. Carrying them would be
 # more dead config in the file whose subject is dead config.
 extend-exclude = [
-  "presto_old_code_starts/",
   # setuptools output. Ruff's defaults cover `_build` and `dist`, not `build`.
   "build/",
   # Frozen snapshots of scripts as they ran; editing them to satisfy a linter
   # would falsify the experiment record.
   "experiments/",
-  # Archived evidence from a retired worktree; never imported or linted.
-  "archive/",
 ]
 
 # Exclusions must hold for an explicitly-named path, not only for traversal.

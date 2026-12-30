@@ -68,11 +68,9 @@ assert Path(presto.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()
 assert presto.__version__ == importlib.metadata.version('presto')
 data_dir = Path(presto.__file__).resolve().parent / 'data'
 for asset in (
-    'b2m_sequences.csv',
-    'assay_measurement_reviews.json',
-    'hitlist_corpus.json',
     'biology_sequences.json',
     'cell_line_hla_registry.json',
+    'imgt_groove_3d_template.json',
 ):
     assert (data_dir / asset).is_file(), f'Missing packaged asset: {asset}'
 from presto.data.biology_sequences import _load_catalog
