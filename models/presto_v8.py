@@ -652,11 +652,9 @@ class PrestoV8(nn.Module):
                 d, num_heads=self.config.n_heads, dropout=self.config.dropout, batch_first=True
             )
             self.tcr_pep_proj: nn.Linear | None = nn.Linear(d, d)
-            if self.config.tcr_pep_surface_mode != "default":
-                # Break exact-zero saddle point so tcr_pep_attn receives immediate Step-1 gradients!
-                nn.init.normal_(self.tcr_pep_proj.weight, std=0.05)
-            else:
-                nn.init.zeros_(self.tcr_pep_proj.weight)
+            # Break exact-zero saddle point so tcr_pep_attn receives immediate Step-1 gradients
+            # across both default and core-relative TCR surface configs (matching nk_pep_proj).
+            nn.init.normal_(self.tcr_pep_proj.weight, std=0.05)
             nn.init.zeros_(self.tcr_pep_proj.bias)
         else:
             self.recog_core_rel_pos = None

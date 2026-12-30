@@ -844,3 +844,401 @@ def test_streamlined_groove_surface_and_sliding_gradient_flow() -> None:
         assert _mod_grad_norm(m.encoder) > 0.0, f"{arch}: encoder dead"
         assert _mod_grad_norm(m.groove_surface_encoder) > 0.0, f"{arch}: groove_surface dead"
         assert _mod_grad_norm(m.q0_sliding_head) > 0.0, "sliding head dead"
+
+
+def test_frontrunner_m1a_m3b_m2b_and_waved_full_output_to_input_gradient_flow() -> None:
+    """Verify every modern frontrunner module (M1a/M3b/M2b_bag/P3/P4/Wave D/Thermal) gets
+    strictly finite non-zero gradients from outputs all the way back to inputs AND preserves
+    causal isolation (Stage-4 temperature isolation, D_B3 flyability detach, Q5 detach).
+    """
+    from presto.data.assay_measurement import AssayMethod
+
+    a2 = MHCInput(
+        groove1=_A2_G1,
+        groove2=_A2_G2,
+        stalk1="D" * 40,
+        stalk2="E" * 40,
+        mhc_class="I",
+        grooves_on_same_chain=True,
+        species1="Homo sapiens",
+        species2="Homo sapiens",
+    )
+    b51 = MHCInput(
+        groove1=_B51_G1,
+        groove2=_B51_G2,
+        stalk1="D" * 40,
+        stalk2="E" * 40,
+        mhc_class="I",
+        grooves_on_same_chain=True,
+        species1="Homo sapiens",
+        species2="Homo sapiens",
+    )
+    dr1 = MHCInput(
+        groove1=_DR1_A,
+        groove2=_DR1_B,
+        stalk1="F" * 40,
+        stalk2="G" * 40,
+        mhc_class="II",
+        grooves_on_same_chain=False,
+        species1="Homo sapiens",
+        species2="Homo sapiens",
+    )
+    qd = lambda q, u: QuantitativeDomain(  # noqa: E731
+        quantity=q,
+        unit=u,
+        transform="identity",
+        normalization="within_run_zscore",
+        reference="run_median",
+    )
+    rows = [
+        Observation(
+            "elut1_p",
+            "s1",
+            "elution_observation",
+            "GILGFVFTL",
+            (a2, b51),
+            value=1.0,
+            unit="binary",
+            context=Context(
+                cell_type="pbmc_leukocyte",
+                source_n="AAAA",
+                source_c="CCCC",
+                source_localization="cytosolic",
+                source_expression=50.0,
+                interventions={"knockout:TAP1": Exposure("present")},
+                cytokines={"IFNG": Exposure("present")},
+                ms_assay={"acquisition_scheme": "dda", "alkylation": "iodoacetamide"},
+                preparation={"temp_c": 58.0},
+            ),
+            provenance={"source_junctions": [("AAAA", "CCCC"), ("GGGG", "TTTT")]},
+        ),
+        Observation(
+            "elut1_n",
+            "s1",
+            "elution_observation",
+            "QQQQQQQQQ",
+            (a2, b51),
+            value=0.0,
+            unit="binary",
+            context=Context(cell_type="pbmc_leukocyte", source_n="AAAA", source_c="CCCC"),
+        ),
+        Observation(
+            "elut2_p",
+            "s2",
+            "elution_observation",
+            "AAAPKYVKQNTLKLATAA",
+            (dr1,),
+            value=1.0,
+            unit="binary",
+            context=Context(
+                cell_type="b_lcl",
+                source_n="GGGG",
+                source_c="TTTT",
+                source_localization="endosomal",
+                source_expression=10.0,
+                interventions={"knockout:HLA-DM": Exposure("present")},
+            ),
+            provenance={"source_junctions": [("GGGG", "TTTT"), ("CCCC", "AAAA")]},
+        ),
+        Observation(
+            "elut2_n",
+            "s2",
+            "elution_observation",
+            "DDDDDDDDDDDDDDD",
+            (dr1,),
+            value=0.0,
+            unit="binary",
+            context=Context(cell_type="b_lcl"),
+        ),
+        Observation(
+            "ic50_1",
+            "s3",
+            "ic50",
+            "GILGFVFTL",
+            (a2,),
+            value=12.0,
+            unit="nM",
+            assay_method=AssayMethod(
+                preparation="purified", mechanism="competitive", detector="radioactivity"
+            ),
+            context=Context(preparation={"temp_c": 25.0, "ph": 7.0}),
+        ),
+        Observation(
+            "ic50_2f",
+            "s3",
+            "ic50",
+            "PKYVKQNTLKLAT",
+            (dr1,),
+            value=85.0,
+            unit="nM",
+            assay_method=AssayMethod(
+                preparation="purified", mechanism="competitive", detector="fluorescence"
+            ),
+        ),
+        Observation(
+            "hl_1",
+            "s4",
+            "half_life",
+            "GILGFVFTL",
+            (a2,),
+            value=120.0,
+            unit="min",
+            assay_method=AssayMethod(detector="radioactivity"),
+        ),
+        Observation("td50_1", "s4", "td50", "GILGFVFTL", (a2,), value=62.0, unit="C"),
+        Observation(
+            "clv_n",
+            "s5",
+            "digest_observation",
+            "GILGFVFTL",
+            (),
+            value=1.0,
+            unit="binary",
+            context=Context(enzyme="erap1", source_n="AAAA", source_c="CCCC"),
+            provenance={"cut_boundary": "n_term"},
+        ),
+        Observation(
+            "clv_c",
+            "s5",
+            "digest_observation",
+            "GILGFVFTL",
+            (),
+            value=1.0,
+            unit="binary",
+            context=Context(enzyme="proteasome_20s", source_n="AAAA", source_c="CCCC"),
+            provenance={"cut_boundary": "c_term"},
+        ),
+        Observation(
+            "clv_endo",
+            "s5",
+            "digest_observation",
+            "PKYVKQNTLKLAT",
+            (),
+            value=1.0,
+            unit="binary",
+            context=Context(enzyme="cathepsin_s", source_n="AAAA", source_c="CCCC"),
+        ),
+        Observation(
+            "bulk_1",
+            "s6",
+            "bulk_observation",
+            "GILGFVFTL",
+            (),
+            value=1.0,
+            unit="binary",
+            context=Context(enzyme="trypsin", source_n="AAAK", source_c="CCCC"),
+        ),
+        Observation(
+            "rt_1",
+            "s7",
+            "ms_quantity:retention_time",
+            "GILGFVFTL",
+            (),
+            value=45.0,
+            unit="irt",
+            quantity_contract=qd("retention_time", "irt"),
+            context=Context(preparation={"temp_c": 50.0}),
+        ),
+        Observation(
+            "im_1",
+            "s7",
+            "ms_quantity:ion_mobility",
+            "GILGFVFTL",
+            (),
+            value=0.95,
+            unit="inv_k0",
+            quantity_contract=qd("ion_mobility", "inv_k0"),
+            provenance={"precursor_charge": 2},
+        ),
+        Observation(
+            "elut_dia",
+            "s8",
+            "elution_quantity:intensity",
+            "GILGFVFTL",
+            (a2,),
+            value=10.5,
+            unit="au",
+            quantity_contract=qd("intensity", "au"),
+            context=Context(ms_assay={"acquisition_scheme": "dia"}, preparation={"temp_c": 60.0}),
+            provenance={"run_group_id": "dia_grp_1"},
+        ),
+        Observation(
+            "elut_dia2",
+            "s8",
+            "elution_quantity:intensity",
+            "QQQQQQQQQ",
+            (a2,),
+            value=3.2,
+            unit="au",
+            quantity_contract=qd("intensity", "au"),
+            context=Context(ms_assay={"acquisition_scheme": "dia"}, preparation={"temp_c": 60.0}),
+            provenance={"run_group_id": "dia_grp_1"},
+        ),
+        Observation(
+            "nk_1",
+            "s9",
+            "pmhc_quantity:nk_klrc1_klrd1",
+            "GILGFVFTL",
+            (a2,),
+            value=0.9,
+            unit="au",
+            quantity_contract=qd("nk_binding", "au"),
+            provenance={"run_group_id": "nk_grp_1"},
+        ),
+        Observation(
+            "nk_2",
+            "s9",
+            "pmhc_quantity:nk_klrc1_klrd1",
+            "QQQQQQQQQ",
+            (a2,),
+            value=0.1,
+            unit="au",
+            quantity_contract=qd("nk_binding", "au"),
+            provenance={"run_group_id": "nk_grp_1"},
+        ),
+        Observation(
+            "tc_1",
+            "s10",
+            "tcell_response",
+            "GILGFVFTL",
+            (a2,),
+            value=1.0,
+            unit="binary",
+            tcell_track=TCellTrack("cytotoxicity", "cytotoxicity", "chromium"),
+            context=Context(delivery="endogenous"),
+        ),
+        Observation(
+            "tc_2",
+            "s10",
+            "tcell_response",
+            "PKYVKQNTLKLAT",
+            (dr1,),
+            value=0.0,
+            unit="binary",
+            tcell_track=TCellTrack("pmhc_multimer", "multimer", "multimer"),
+            context=Context(delivery="preformed_pmhc"),
+        ),
+        Observation(
+            "tcr_1",
+            "s11",
+            "tcr_binding",
+            "GILGFVFTL",
+            (a2,),
+            value=1.0,
+            unit="binary",
+            tcr_a=_TCR_A,
+            tcr_b=_TCR_B,
+            context=Context(delivery="preformed_pmhc"),
+        ),
+    ]
+
+    torch.manual_seed(19)
+    cfg = PrestoV8Config(
+        d_model=64,
+        n_layers=1,
+        n_heads=4,
+        d_ff=128,
+        dropout=0.0,
+        q0_arch="sliding_softpocket_fixed",
+        groove_grid_mode="binding_groove",
+        q5_tcr_kir_rim=True,
+        direct_pocket_bilinear=True,
+        direct_bilinear_rank=8,
+        anchor_pinned_bulge=True,
+        unified_register_priors=True,
+        use_dual_processing=True,
+        distinct_binding_assay_heads=True,
+        topology_gated_aff_offset=True,
+        dedicated_ms_encoder=False,
+        ms_encoder_mode="shared_rope_adapter_detach_fly",
+        detach_q5_upstream=True,
+        physical_mz_im=True,
+        register_free_energy_mode="occupancy_weighted_pocket_energy",
+        readout_mode="split_linear",
+        thermodynamic_half_life_anchor=True,
+        thermodynamic_thermal_anchor=True,
+        openness_gated_pres_ctx=True,
+        recog_supply_anchor=True,
+        separate_lab_digestion=True,
+        use_ms_biophys_protocol=True,
+        presentation_binding_model="langmuir_occupancy",
+        separate_nk_head=True,
+        sequence_pos_encoding="rope",
+        discrete_terminus_mode="class1_and_ms",
+        groove_3d_contact_bias=True,
+        groove_cross_layers=2,
+        use_qk_norm=True,
+        use_rmsnorm=True,
+        conformer_kernel_size=3,
+        tcr_pep_surface_mode="core_rel_surface_physchem",
+        pfr_pos_mode="exp_decay_hbond",
+        register_preserving_presentation=True,
+        core_relative_recognition=True,
+        bag_agg_mode="bag_locus_logsumexp",
+        use_mechanistic_erap_module=True,
+    )
+    model = PrestoV8(cfg)
+    opt = build_v8_optimizer(model, optimizer_type="adamw", lr=1e-2)
+    # Two steps so zero-init residual gates (e.g. reg_pres_out, PFR fuse, locus prior) wake up
+    for _ in range(2):
+        m_step = train_step_v8(model, opt, rows, use_bf16=False, micro_batch_max_rows=64)
+        assert math.isfinite(m_step["loss_total"])
+
+    must_have_modules = {
+        "encoder": model.encoder,
+        "q0_sliding_head": model.q0_sliding_head,
+        "pfr_rim_attn (M3b)": model.q0_sliding_head.pfr_rim_attn,
+        "groove_cross_blocks (D_C1b)": model.groove_cross_blocks,
+        "groove_topology_emb": model.groove_topology_emb,
+        "ctx_encoder.loc_emb": model.ctx_encoder.loc_emb,
+        "ctx_encoder.cell_emb": model.ctx_encoder.cell_emb,
+        "ctx_encoder.expr_proj": model.ctx_encoder.expr_proj,
+        "proc_n_boundary_proj": model.proc_n_boundary_proj,
+        "proc_c_boundary_proj": model.proc_c_boundary_proj,
+        "proc_n_disc_proj (D_A2)": model.proc_n_disc_proj,
+        "proc_c_disc_proj (D_A2)": model.proc_c_disc_proj,
+        "reg_pres_base (P3)": model.reg_pres_base,
+        "reg_pres_ctx_mod (P3)": model.reg_pres_ctx_mod,
+        "allele_locus_expr_prior (M2b_bag)": model.allele_locus_expr_prior,
+        "ms_adapter (D_B3)": model.ms_adapter,
+        "im_phys_head": model.im_phys_head,
+        "lab_digestion_head": model.lab_digestion_head,
+        "erap_kinetics": model.erap_kinetics,
+        "nk_pep_attn": model.nk_pep_attn,
+        "nk_pep_proj": model.nk_pep_proj,
+        "tcr_pep_attn (P4)": model.tcr_pep_attn,
+        "tcr_pep_proj (P4)": model.tcr_pep_proj,
+        "tcr_core_surf_proj (D_D2)": model.tcr_core_surf_proj,
+        "q5_rim_encoder": model.q5_rim_encoder,
+        "recog_interact": model.recog_interact,
+        "tcr_attn": model.tcr_attn,
+    }
+    for label, mod in must_have_modules.items():
+        gn = _mod_grad_norm(mod)
+        assert gn > 0.0, f"Frontrunner module {label} received zero gradient after 2 steps!"
+    for label, par in (
+        ("td50_hl_slope_raw", model.td50_hl_slope_raw),
+        ("thermal_melt_tau_raw", model.thermal_melt_tau_raw),
+        ("nk_binding_out_emb", model.nk_binding_out_emb),
+    ):
+        assert _param_grad_norm(par) > 0.0, f"Frontrunner scalar {label} received zero gradient!"
+
+    # Verify causal isolation: D_B3 flyability loss alone MUST NOT send grad into shared RoPE stem,
+    # whereas RT/IM physics loss MUST send grad into the shared RoPE stem!
+    model.zero_grad()
+    fb_fly = model.forward_batch([rows[11]], compute_receptors=False)  # bulk trypsin -> flyability
+    fb_fly["ms_det_mu"].pow(2).sum().backward()
+    assert _mod_grad_norm(model.encoder) == 0.0, "D_B3 flyability leaked into shared RoPE encoder!"
+    assert _mod_grad_norm(model.ms_adapter) > 0.0, "D_B3 ms_adapter missing flyability grad!"
+
+    model.zero_grad()
+    fb_rt = model.forward_batch([rows[12]], compute_receptors=False)  # retention_time -> stem
+    fb_rt["primary_mu"].pow(2).sum().backward()
+    assert _mod_grad_norm(model.encoder) > 0.0, "D_B3 RT physics failed to reach shared RoPE stem!"
+
+    # Verify causal isolation: Stage-5 T-cell & NK loss MUST NOT leak upstream into Stage 0/1!
+    model.zero_grad()
+    fb_q5 = model.forward_batch([rows[16], rows[17], rows[18], rows[20]], compute_receptors=True)
+    fb_q5["primary_mu"].pow(2).sum().backward()
+    assert _mod_grad_norm(model.q0_sliding_head) == 0.0, "Q5 leaked into q0_sliding_head!"
+    assert _mod_grad_norm(model.nk_pep_attn) > 0.0 and _mod_grad_norm(model.tcr_pep_attn) > 0.0

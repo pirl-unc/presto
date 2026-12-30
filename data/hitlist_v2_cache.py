@@ -26,7 +26,7 @@ import uuid
 
 import numpy as np
 
-CACHE_SCHEMA_VERSION = "hitlist_v2_ipc_cache_v3"
+CACHE_SCHEMA_VERSION = "hitlist_v2_ipc_cache_v4"
 
 
 def resolve_default_pool_cache_dir(volume_root: Path | None = None) -> Path | None:

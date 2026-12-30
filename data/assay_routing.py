@@ -589,6 +589,14 @@ def resolve_assay_route(
             includes_ms_flyability=False,
             delivery_override="peptide",
         )
+    if ep == "peptide_microarray_fluorescence":
+        return AssayRouteDecision(
+            canonical_endpoint="pmhc_quantity:peptide_microarray",
+            biological_stage="pmhc_binding",
+            includes_processing=False,
+            includes_ms_flyability=False,
+            delivery_override="peptide",
+        )
     if mod == "nk_receptor_binding" or ep in NK_RAW_ENDPOINTS:
         rg = _norm_receptor_gene(receptor_gene)
         return AssayRouteDecision(

@@ -1428,6 +1428,8 @@ def load_hitlist_v2_release(
         "cdr3fix_qc_failed": 0,
         "synthetic_phage_tcr_library": 0,
         "unsupported_unit": 0,
+        "operator_conflict": 0,
+        "eligibility_status_filtered": 0,
         "unsupported_qualifier": 0,
         "missing_quantity_reference": 0,
         "relative_ratio_in_intensity": 0,
@@ -1524,6 +1526,30 @@ def load_hitlist_v2_release(
 
         if int(mhc_ms.num_rows) > 0:
             ms_names = set(mhc_ms.schema.names)
+            # Hitlist schema >= 12 emits eligibility_status on mhc_ms_peptides: admit strictly
+            # "admitted" (or blank/missing on older schemas) for presence/RT/IM/detected intensity,
+            # while allowing unobserved_in_run / retained_non_observed solely on reported_lloq rows.
+            if "eligibility_status" in ms_names:
+                elig_l = pc.utf8_lower(
+                    pc.utf8_trim_whitespace(
+                        pc.fill_null(mhc_ms["eligibility_status"].cast(pa.string()), "")
+                    )
+                )
+                elig_admitted = pc.or_(pc.equal(elig_l, "admitted"), pc.equal(elig_l, ""))
+                elig_lloq_ok = pc.is_in(
+                    elig_l,
+                    value_set=pa.array(
+                        ["admitted", "", "unobserved_in_run", "retained_non_observed"]
+                    ),
+                )
+                n_elig_drop = int(pc.sum(pc.invert(elig_admitted)).as_py() or 0)
+                quarantine_counts["eligibility_status_filtered"] = (
+                    quarantine_counts.get("eligibility_status_filtered", 0) + n_elig_drop
+                )
+                receipt["eligibility_status_filtered"] = n_elig_drop
+            else:
+                elig_admitted = pa.array([True] * int(mhc_ms.num_rows), type=pa.bool_())
+                elig_lloq_ok = elig_admitted
             det_m = (
                 pc.fill_null(mhc_ms["detected"].cast(pa.bool_()), True)
                 if "detected" in ms_names
@@ -1547,8 +1573,8 @@ def load_hitlist_v2_release(
                 pc.sum(emp_miss).as_py() or 0
             )
 
-            # 1a. Presence classification: detected == True & is_primary_precursor == True
-            pres_mask = pc.and_(det_m, prim_m)
+            # 1a. Presence classification: detected & primary & eligibility_status == "admitted"
+            pres_mask = pc.and_(pc.and_(det_m, prim_m), elig_admitted)
             if pol.exclude_partial_subset_from_mil and "mhc_allele_set_completeness" in ms_names:
                 comp_c = pc.utf8_lower(
                     pc.fill_null(mhc_ms["mhc_allele_set_completeness"].cast(pa.string()), "")
@@ -1595,7 +1621,7 @@ def load_hitlist_v2_release(
             if "intensity" in ms_names:
                 int_f = mhc_ms["intensity"].cast(pa.float64())
                 det_int = pc.and_(
-                    pc.and_(det_m, prim_m),
+                    pc.and_(pc.and_(det_m, prim_m), elig_admitted),
                     pc.fill_null(pc.and_(pc.is_finite(int_f), pc.greater(int_f, 0.0)), False),
                 )
                 # Exclude relative log2_fold_change / ratio units from single-sample intensity
@@ -1615,7 +1641,7 @@ def load_hitlist_v2_release(
                 if pol.include_reported_lloq_censored and "lod_value" in ms_names:
                     lod_f = mhc_ms["lod_value"].cast(pa.float64())
                     rep_lloq = pc.and_(
-                        pc.and_(pc.invert(det_m), prim_m),
+                        pc.and_(pc.and_(pc.invert(det_m), prim_m), elig_lloq_ok),
                         pc.and_(
                             pc.equal(lod_basis_l, "reported_lloq"),
                             pc.fill_null(
@@ -1708,7 +1734,9 @@ def load_hitlist_v2_release(
                 if has_rt_col:
                     rt_min = mhc_ms["retention_time_min"].cast(pa.float64())
                     rt_v = pc.if_else(pc.fill_null(pc.is_finite(rt_v), False), rt_v, rt_min)
-                rt_ok = pc.and_(det_m, pc.fill_null(pc.is_finite(rt_v), False))
+                rt_ok = pc.and_(
+                    pc.and_(det_m, elig_admitted), pc.fill_null(pc.is_finite(rt_v), False)
+                )
                 rt_tbl = mhc_ms.filter(rt_ok).combine_chunks()
                 if int(rt_tbl.num_rows) > 0:
                     rt_vals = rt_v.filter(rt_ok)
@@ -1732,7 +1760,7 @@ def load_hitlist_v2_release(
             if "ion_mobility_inv_k0" in ms_names:
                 im_v = mhc_ms["ion_mobility_inv_k0"].cast(pa.float64())
                 im_ok = pc.and_(
-                    det_m,
+                    pc.and_(det_m, elig_admitted),
                     pc.fill_null(pc.and_(pc.is_finite(im_v), pc.greater(im_v, 0.0)), False),
                 )
                 im_tbl = mhc_ms.filter(im_ok).combine_chunks()
@@ -1932,6 +1960,130 @@ def load_hitlist_v2_release(
                 pmhc = pmhc.filter(pc.invert(pc.and_(is_stab, is_bad_pmid))).combine_chunks()
 
             if int(pmhc.num_rows) > 0:
+                # Schema >= 11 native measurement_relation / value_lower / value_upper support:
+                #   - Quarantine measurement_relation == "conflict" fail-closed.
+                #   - Normalize reviewed interval/ordinal rows (value=None, qualifier in
+                #     {"interval", "ordinal"}) into canonical (value, qualifier, value_low,
+                #     value_high) BEFORE strict qualifier & censoring checks so zero reviewed
+                #     intervals are dropped and log-scale zero lower bounds become left-open "<=".
+                pm_cols_cur = set(pmhc.schema.names)
+                if "measurement_relation" in pm_cols_cur:
+                    rel_l = pc.utf8_lower(
+                        pc.utf8_trim_whitespace(
+                            pc.fill_null(pmhc["measurement_relation"].cast(pa.string()), "")
+                        )
+                    )
+                    is_conflict = pc.equal(rel_l, "conflict")
+                    n_conf = int(pc.sum(is_conflict).as_py() or 0)
+                    if n_conf > 0:
+                        quarantine_counts["operator_conflict"] += n_conf
+                        pmhc = pmhc.filter(pc.invert(is_conflict)).combine_chunks()
+                        pm_cols_cur = set(pmhc.schema.names)
+                if (
+                    int(pmhc.num_rows) > 0
+                    and "measurement_relation" in pm_cols_cur
+                    and ("value_lower" in pm_cols_cur or "value_upper" in pm_cols_cur)
+                ):
+                    n_pm_i = int(pmhc.num_rows)
+                    rel_list = [
+                        str(x or "").strip().lower()
+                        for x in pmhc["measurement_relation"].to_pylist()
+                    ]
+                    if any(r in ("interval", "ordinal") for r in rel_list):
+                        v_list = (
+                            list(pmhc["value"].to_pylist())
+                            if "value" in pm_cols_cur
+                            else [None] * n_pm_i
+                        )
+                        q_list = (
+                            list(pmhc["qualifier"].to_pylist())
+                            if "qualifier" in pm_cols_cur
+                            else [""] * n_pm_i
+                        )
+                        lo_raw = (
+                            pmhc["value_lower"].to_pylist()
+                            if "value_lower" in pm_cols_cur
+                            else [None] * n_pm_i
+                        )
+                        hi_raw = (
+                            pmhc["value_upper"].to_pylist()
+                            if "value_upper" in pm_cols_cur
+                            else [None] * n_pm_i
+                        )
+                        lo_out = (
+                            list(pmhc["value_low"].to_pylist())
+                            if "value_low" in pm_cols_cur
+                            else [None] * n_pm_i
+                        )
+                        hi_out = (
+                            list(pmhc["value_high"].to_pylist())
+                            if "value_high" in pm_cols_cur
+                            else [None] * n_pm_i
+                        )
+                        res_out = (
+                            list(pmhc["measurement_resolution"].to_pylist())
+                            if "measurement_resolution" in pm_cols_cur
+                            else [""] * n_pm_i
+                        )
+                        ep_list_i = [
+                            str(x or "").strip().lower() for x in pmhc["endpoint"].to_pylist()
+                        ]
+                        n_native_int = 0
+                        for idx_i, r_tok in enumerate(rel_list):
+                            if r_tok not in ("interval", "ordinal"):
+                                continue
+                            vl = lo_raw[idx_i]
+                            vh = hi_raw[idx_i]
+                            vl_f = (
+                                float(vl) if (vl is not None and math.isfinite(float(vl))) else None
+                            )
+                            vh_f = (
+                                float(vh) if (vh is not None and math.isfinite(float(vh))) else None
+                            )
+                            is_log_ep = ep_list_i[idx_i] not in ("tm", "td50")
+                            if is_log_ep and vl_f is not None and vl_f <= 0.0:
+                                vl_f = None
+                            if is_log_ep and vh_f is not None and vh_f <= 0.0:
+                                vh_f = None
+                            if vl_f is not None and vh_f is not None and vl_f <= vh_f:
+                                lo_out[idx_i] = vl_f
+                                hi_out[idx_i] = vh_f
+                                v_list[idx_i] = (
+                                    math.sqrt(vl_f * vh_f) if is_log_ep else 0.5 * (vl_f + vh_f)
+                                )
+                                q_list[idx_i] = "="
+                                res_out[idx_i] = r_tok
+                                n_native_int += 1
+                            elif vl_f is not None and vh_f is None:
+                                lo_out[idx_i] = vl_f
+                                hi_out[idx_i] = None
+                                v_list[idx_i] = vl_f
+                                q_list[idx_i] = ">="
+                                res_out[idx_i] = r_tok
+                                n_native_int += 1
+                            elif vh_f is not None and vl_f is None:
+                                lo_out[idx_i] = None
+                                hi_out[idx_i] = vh_f
+                                v_list[idx_i] = vh_f
+                                q_list[idx_i] = "<="
+                                res_out[idx_i] = r_tok
+                                n_native_int += 1
+                        if n_native_int > 0:
+                            for cname, arr_v in (
+                                ("value", pa.array(v_list, type=pa.float64())),
+                                ("qualifier", pa.array(q_list, type=pa.string())),
+                                ("value_low", pa.array(lo_out, type=pa.float64())),
+                                ("value_high", pa.array(hi_out, type=pa.float64())),
+                                ("measurement_resolution", pa.array(res_out, type=pa.string())),
+                            ):
+                                if cname in pmhc.schema.names:
+                                    pmhc = pmhc.set_column(
+                                        pmhc.schema.get_field_index(cname), cname, arr_v
+                                    )
+                                else:
+                                    pmhc = pmhc.append_column(cname, arr_v)
+                            receipt["native_interval_ordinal_admitted"] = n_native_int
+
                 # Quarantine unsupported qualifiers (#262) before dispatch
                 if "qualifier" in pmhc.schema.names:
                     q_enc = pc.dictionary_encode(
@@ -2118,7 +2270,10 @@ def load_hitlist_v2_release(
                             "class2_elution_ms" if is_c2_pm[i] else "class1_elution_ms"
                         )
                         rpld_elut_by_s.setdefault(sn_cap, []).append(i)
-                    elif ep_canon == "pmhc_quantity:cell_free_capture":
+                    elif ep_canon in (
+                        "pmhc_quantity:cell_free_capture",
+                        "pmhc_quantity:peptide_microarray",
+                    ):
                         by_s.setdefault("yeast_display_binding", []).append(i)
                     elif ep_s == "yeast_display_mhc_binding":
                         by_s.setdefault("yeast_display_binding", []).append(i)

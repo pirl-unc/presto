@@ -824,10 +824,14 @@ class _ColumnarArrowRowStore:
             "lod_basis",
             "qualifier_provenance",
             "raw_qualifier",
+            "measurement_relation",
+            "operator_review_status",
             "unit_review_status",
             "measurement_resolution",
             "interval_low_inclusive",
             "interval_high_inclusive",
+            "lower_inclusive",
+            "upper_inclusive",
             "intensity_unit",
             "ms1_rank_gauss",
             "precursor_charge",
@@ -869,9 +873,9 @@ class _ColumnarArrowRowStore:
             prov["raw_value"] = orig_val_preserved
             if orig_unit_preserved:
                 prov["raw_unit"] = orig_unit_preserved
-        # Preserve explicit interval bounds (value_low, value_high) in canonical units when present
-        raw_vlo = row.get("value_low")
-        raw_vhi = row.get("value_high")
+        # Preserve explicit interval bounds (value_low/value_lower, value_high/value_upper)
+        raw_vlo = row.get("value_low") if "value_low" in row else row.get("value_lower")
+        raw_vhi = row.get("value_high") if "value_high" in row else row.get("value_upper")
         has_vlo = (
             raw_vlo is not None and not isinstance(raw_vlo, bool) and math.isfinite(float(raw_vlo))
         )
@@ -900,10 +904,16 @@ class _ColumnarArrowRowStore:
                 else:
                     vlo_c = vlo_raw_f
                 if ep in _log_scale_eps and vlo_c <= 0.0:
-                    raise ValueError(
-                        f"Non-positive interval value_low={vlo_c!r} on log-scale endpoint {ep!r}"
-                    )
-                prov["value_low"] = float(vlo_c)
+                    if has_vhi and vlo_c == 0.0:
+                        # Schema-11 left-open concentration interval [0, hi] -> value_low=None
+                        vlo_c = None
+                    else:
+                        raise ValueError(
+                            f"Non-positive interval value_low={vlo_c!r} "
+                            f"on log-scale endpoint {ep!r}"
+                        )
+                if vlo_c is not None:
+                    prov["value_low"] = float(vlo_c)
             if has_vhi:
                 vhi_raw_f = float(raw_vhi)
                 if ep in _PHYS_EPS:
