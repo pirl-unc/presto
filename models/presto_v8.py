@@ -54,7 +54,7 @@ from ..data.biology_sequences import (
 )
 from ..data.ectodomain import STANDARD_RECEPTOR_BUNDLE, ReceptorInput, resolve_receptor
 from ..data.modular import AA, SOURCE_LOCALIZATIONS, Observation
-from .encoders import SequenceEncoder
+from .encoders import MSDualTerminusAdapter, SequenceEncoder
 from .erap_kinetics import MechanisticERAPModule
 from .lab_digestion import LabDigestionHead, is_mapp_proteasome_observation
 from .execution_policy import (
@@ -74,12 +74,16 @@ from .binding_interfaces import (
     CoreRelativePositionEncoder,
     DualTerminusEncoder,
     GlobalSummaryAdaLN,
+    Groove3DRBFBias,
+    GrooveCrossChainBlock,
     PFRGrooveRimAttention,
     PairformerMonotoneDPBindingHead,
     PairformerSinkhornBindingHead,
     RoPESelfAttentionBlock,
+    build_imgt_groove_3d_tensors,
     build_imgt_groove_coords,
     compute_core_relative_template_features,
+    get_aa_biophysics_table,
     get_cached_arange,
 )
 from .imgt_groove import (
@@ -157,6 +161,21 @@ VALID_SEQUENCE_POS_ENCODINGS: tuple[str, ...] = (
     "sinusoidal",
     "rope",
     "rope_closed_early_term",
+)
+VALID_DISCRETE_TERMINUS_MODES: tuple[str, ...] = (
+    "none",
+    "class1",
+    "class1_and_ms",
+)
+VALID_MS_ENCODER_MODES: tuple[str, ...] = (
+    "default",
+    "shared_rope_adapter",
+    "shared_rope_adapter_detach_fly",
+)
+VALID_TCR_PEP_SURFACE_MODES: tuple[str, ...] = (
+    "default",
+    "core_rel_surface",
+    "core_rel_surface_physchem",
 )
 
 
@@ -1691,6 +1710,10 @@ class _SlidingRegisterBindingHead(nn.Module):
         bidirectional_rounds: int = 0,
         suppress_open_groove_terminus: bool = False,
         closed_early_terminus: bool = False,
+        discrete_closed_slots: bool = False,
+        groove_3d_contact_bias: bool = False,
+        use_qk_norm: bool = False,
+        use_rmsnorm: bool = False,
         core_relative_pfr_pos: bool = False,
         pfr_pos_mode: str = "default",
         register_preserving_presentation: bool = False,
@@ -1742,14 +1765,20 @@ class _SlidingRegisterBindingHead(nn.Module):
         self.bidirectional_rounds = max(0, int(bidirectional_rounds))
         self.suppress_open_groove_terminus = bool(suppress_open_groove_terminus)
         self.closed_early_terminus = bool(closed_early_terminus)
+        self.discrete_closed_slots = bool(discrete_closed_slots or closed_early_terminus)
+        self.groove_3d_contact_bias = bool(groove_3d_contact_bias)
+        self.use_qk_norm = bool(use_qk_norm)
+        self.use_rmsnorm = bool(use_rmsnorm)
         eff_pfr_mode = str(pfr_pos_mode or "default").strip()
         if eff_pfr_mode == "default" and bool(core_relative_pfr_pos):
-            eff_pfr_mode = "discrete_slots"
-        if eff_pfr_mode not in VALID_PFR_POS_MODES:
+            eff_mode = "discrete_slots"
+        else:
+            eff_mode = eff_pfr_mode
+        if eff_mode not in VALID_PFR_POS_MODES:
             raise ValueError(
-                f"Unknown pfr_pos_mode={eff_pfr_mode!r}; expected one of {VALID_PFR_POS_MODES}"
+                f"Unknown pfr_pos_mode={eff_mode!r}; expected one of {VALID_PFR_POS_MODES}"
             )
-        self.pfr_pos_mode = eff_pfr_mode
+        self.pfr_pos_mode = eff_mode
         self.core_relative_pfr_pos = self.pfr_pos_mode == "discrete_slots"
         self.register_preserving_presentation = bool(register_preserving_presentation)
         self.core_relative_recognition = bool(core_relative_recognition)
@@ -1759,15 +1788,27 @@ class _SlidingRegisterBindingHead(nn.Module):
             self.dual_term_enc: DualTerminusEncoder | None = DualTerminusEncoder(
                 self.d_model,
                 suppress_open_groove=self.suppress_open_groove_terminus,
-                discrete_closed_slots=self.closed_early_terminus,
+                discrete_closed_slots=self.discrete_closed_slots,
             )
             self.pep_closed_early_sa: RoPESelfAttentionBlock | None = (
-                RoPESelfAttentionBlock(self.d_model, n_heads, d_ff, dropout=dropout)
+                RoPESelfAttentionBlock(
+                    self.d_model,
+                    n_heads,
+                    d_ff,
+                    dropout=dropout,
+                    use_qk_norm=self.use_qk_norm,
+                    use_rmsnorm=self.use_rmsnorm,
+                )
                 if self.closed_early_terminus
                 else None
             )
             self.pep_rope_sa: RoPESelfAttentionBlock | None = RoPESelfAttentionBlock(
-                self.d_model, n_heads, d_ff, dropout=dropout
+                self.d_model,
+                n_heads,
+                d_ff,
+                dropout=dropout,
+                use_qk_norm=self.use_qk_norm,
+                use_rmsnorm=self.use_rmsnorm,
             )
             self.pep_global_adaln: GlobalSummaryAdaLN | None = GlobalSummaryAdaLN(
                 self.d_model, 3 * self.d_model
@@ -1776,13 +1817,18 @@ class _SlidingRegisterBindingHead(nn.Module):
                 self.d_model,
                 3 * self.d_model if self.bidirectional_rounds > 0 else 2 * self.d_model,
             )
-            self.groove_coord_proj: nn.Linear | None = nn.Linear(5, self.d_model)
+            self.groove_coord_proj: nn.Linear | None = nn.Linear(
+                8 if self.groove_3d_contact_bias else 5, self.d_model
+            )
             self.pfr_rim_attn: PFRGrooveRimAttention | None = PFRGrooveRimAttention(
                 self.d_model,
                 n_heads=n_heads,
                 dropout=dropout,
                 core_relative_pfr_pos=self.core_relative_pfr_pos,
                 pfr_pos_mode=self.pfr_pos_mode,
+                use_qk_norm=self.use_qk_norm,
+                use_rmsnorm=self.use_rmsnorm,
+                use_3d_rim_bias=self.groove_3d_contact_bias,
             )
         else:
             self.dual_term_enc = None
@@ -1792,6 +1838,12 @@ class _SlidingRegisterBindingHead(nn.Module):
             self.mhc_global_adaln = None
             self.groove_coord_proj = None
             self.pfr_rim_attn = None
+        if self.groove_3d_contact_bias:
+            self.pocket_3d_rbf_closed: Groove3DRBFBias | None = Groove3DRBFBias(1)
+            self.pocket_3d_rbf_open: Groove3DRBFBias | None = Groove3DRBFBias(1)
+        else:
+            self.pocket_3d_rbf_closed = None
+            self.pocket_3d_rbf_open = None
         if self.register_preserving_presentation:
             self.reg_pres_feat_proj: nn.Sequential | None = nn.Sequential(
                 nn.LayerNorm(3 * self.d_model + 3),
@@ -2209,6 +2261,18 @@ class _SlidingRegisterBindingHead(nn.Module):
                 device=dev,
                 dtype=dt,
             )
+            g3d_tensors: dict[str, torch.Tensor] | None = (
+                build_imgt_groove_3d_tensors(
+                    g_grid.size(1),
+                    tuple(self.groove_grid_slots or ()),  # type: ignore[arg-type]
+                    device=dev,
+                    dtype=dt,
+                )
+                if self.groove_3d_contact_bias
+                else None
+            )
+            if g3d_tensors is not None:
+                g_coords = torch.cat((g_coords, g3d_tensors["slot_xyz"]), dim=-1)
             g_grid_c = g_grid + self.groove_coord_proj(g_coords).unsqueeze(0)
             if self.bidir_blocks is not None and len(self.bidir_blocks) > 0:
                 b_chunk = 512 if self.training else 1024
@@ -2389,6 +2453,15 @@ class _SlidingRegisterBindingHead(nn.Module):
                 if grid_is_per_pair
                 else pair_al_t
             )
+            dist_rim_min: torch.Tensor | None = None
+            if self.groove_3d_contact_bias:
+                _g3d_pfr = build_imgt_groove_3d_tensors(
+                    g_grid_eff.size(1),
+                    tuple(self.groove_grid_slots or ()),  # type: ignore[arg-type]
+                    device=dev,
+                    dtype=dt,
+                )
+                dist_rim_min = torch.minimum(_g3d_pfr["dist_rim_n_ii"], _g3d_pfr["dist_rim_c_ii"])
             z_n_pfr, z_c_pfr = self.pfr_rim_attn(
                 p_bank,
                 g_grid_eff,
@@ -2401,6 +2474,7 @@ class _SlidingRegisterBindingHead(nn.Module):
                 pfr_n_sc,
                 pfr_c_sc,
                 layout=layout,
+                dist_rim_min=dist_rim_min,
             )
         else:
             assert (
@@ -2503,11 +2577,23 @@ class _SlidingRegisterBindingHead(nn.Module):
                     self.allele_gate_u(g_ctx_u).float().view(n_al, m_slots, self.allele_gate_rank)
                 )
                 delta_gate = torch.einsum("amr,kr->amk", delta_u, self.allele_gate_v.float())
-                gate_al = (
-                    (1.0 - oa3) * self.core_groove_gate.float().unsqueeze(0)
-                    + oa3 * self.core_groove_gate_open.float().unsqueeze(0)
-                    + delta_gate
-                )
+                gate_c = self.core_groove_gate.float()
+                gate_o = self.core_groove_gate_open.float()
+                if (
+                    self.groove_3d_contact_bias
+                    and self.pocket_3d_rbf_closed is not None
+                    and self.pocket_3d_rbf_open is not None
+                    and m_slots == 9
+                ):
+                    _g3d_pk = build_imgt_groove_3d_tensors(
+                        self.n_grid,
+                        tuple(self.groove_grid_slots or ()),  # type: ignore[arg-type]
+                        device=dev,
+                        dtype=dt,
+                    )
+                    gate_c = gate_c + self.pocket_3d_rbf_closed(_g3d_pk["dist_i"]).float()
+                    gate_o = gate_o + self.pocket_3d_rbf_open(_g3d_pk["dist_ii"]).float()
+                gate_al = (1.0 - oa3) * gate_c.unsqueeze(0) + oa3 * gate_o.unsqueeze(0) + delta_gate
                 cg_w_al = F.softmax(gate_al, dim=-1).to(dtype=dt)
                 oa2 = open_avg_u.view(n_al, 1)
                 sal_c = torch.exp(self.slot_log_salience_closed.float().clamp(-2.0, 2.0))
@@ -3891,6 +3977,13 @@ class PrestoV8Config:
     pres_kd_nonbinder_cap: float = 0.0  # deprecated legacy log10 alias
     separate_nk_head: bool = False
     sequence_pos_encoding: str = "sinusoidal"
+    discrete_terminus_mode: str = "none"
+    ms_encoder_mode: str = "default"
+    groove_3d_contact_bias: bool = False
+    groove_cross_layers: int = 1
+    use_qk_norm: bool = False
+    use_rmsnorm: bool = False
+    tcr_pep_surface_mode: str = "default"
     core_relative_pfr_pos: bool = False
     pfr_pos_mode: str = "default"
     register_preserving_presentation: bool = False
@@ -3941,6 +4034,23 @@ class PrestoV8Config:
             raise ValueError(
                 f"Unknown sequence_pos_encoding={self.sequence_pos_encoding!r}; "
                 f"expected one of {VALID_SEQUENCE_POS_ENCODINGS}"
+            )
+        if self.discrete_terminus_mode not in VALID_DISCRETE_TERMINUS_MODES:
+            raise ValueError(
+                f"Unknown discrete_terminus_mode={self.discrete_terminus_mode!r}; "
+                f"expected one of {VALID_DISCRETE_TERMINUS_MODES}"
+            )
+        if self.ms_encoder_mode not in VALID_MS_ENCODER_MODES:
+            raise ValueError(
+                f"Unknown ms_encoder_mode={self.ms_encoder_mode!r}; "
+                f"expected one of {VALID_MS_ENCODER_MODES}"
+            )
+        if int(self.groove_cross_layers) < 1:
+            raise ValueError(f"groove_cross_layers must be >= 1, got {self.groove_cross_layers}")
+        if self.tcr_pep_surface_mode not in VALID_TCR_PEP_SURFACE_MODES:
+            raise ValueError(
+                f"Unknown tcr_pep_surface_mode={self.tcr_pep_surface_mode!r}; "
+                f"expected one of {VALID_TCR_PEP_SURFACE_MODES}"
             )
         if self.pfr_pos_mode not in VALID_PFR_POS_MODES:
             raise ValueError(
@@ -5857,6 +5967,8 @@ class PrestoV8(nn.Module):
                 vocab_size=21,
                 conformer_kernel_size=int(self.config.conformer_kernel_size),
                 pos_encoding=enc_pos_encoding,
+                use_qk_norm=bool(self.config.use_qk_norm),
+                use_rmsnorm=bool(self.config.use_rmsnorm),
             )
             self.aux_protein_encoder: ProteinPoolCNN | None = ProteinPoolCNN(
                 d_model=d, dropout=self.config.dropout, vocab_size=21
@@ -5873,6 +5985,8 @@ class PrestoV8(nn.Module):
                 vocab_size=21,
                 conformer_kernel_size=int(self.config.conformer_kernel_size),
                 pos_encoding=enc_pos_encoding,
+                use_qk_norm=bool(self.config.use_qk_norm),
+                use_rmsnorm=bool(self.config.use_rmsnorm),
             )
             self.aux_protein_encoder = None
 
@@ -5904,6 +6018,7 @@ class PrestoV8(nn.Module):
         self.groove_cross_sa: nn.MultiheadAttention | None = None
         self.groove_cross_norm: nn.LayerNorm | None = None
         self.groove_cross_gate: nn.Parameter | None = None
+        self.groove_cross_blocks: nn.ModuleList | None = None
         self.pocket_extractor: _SoftStructuralPocketExtractor | None = None
         self.q0_xattn_blocks: nn.ModuleList | None = None
         self.q0_pair_blocks: nn.ModuleList | None = None
@@ -6105,10 +6220,26 @@ class PrestoV8(nn.Module):
                 self._n_grid_total = 2 * self._n_grid_per_chain
             if self.groove_surface_encoder is None:
                 if self.config.use_groove_cross_chain_sa:
-                    self.groove_cross_sa = nn.MultiheadAttention(
-                        d, self.config.n_heads, dropout=self.config.dropout, batch_first=True
-                    )
-                    self.groove_cross_norm = nn.LayerNorm(d)
+                    n_gc_layers = max(1, int(self.config.groove_cross_layers))
+                    if n_gc_layers > 1:
+                        self.groove_cross_blocks = nn.ModuleList(
+                            [
+                                GrooveCrossChainBlock(
+                                    d,
+                                    self.config.n_heads,
+                                    self.config.d_ff,
+                                    dropout=self.config.dropout,
+                                    use_3d_pair_bias=bool(self.config.groove_3d_contact_bias),
+                                    use_rmsnorm=True,
+                                )
+                                for _ in range(n_gc_layers)
+                            ]
+                        )
+                    else:
+                        self.groove_cross_sa = nn.MultiheadAttention(
+                            d, self.config.n_heads, dropout=self.config.dropout, batch_first=True
+                        )
+                        self.groove_cross_norm = nn.LayerNorm(d)
                 self.q0_grid_slot_emb = nn.Embedding(self._n_grid_total, d)
                 nn.init.normal_(self.q0_grid_slot_emb.weight, std=0.2)
                 self.q0_g1_norm = nn.LayerNorm(d)
@@ -6174,6 +6305,13 @@ class PrestoV8(nn.Module):
                     ),
                     suppress_open_groove_terminus=bool(enc_pos_encoding == "rope"),
                     closed_early_terminus=bool(seq_pe_mode == "rope_closed_early_term"),
+                    discrete_closed_slots=bool(
+                        seq_pe_mode == "rope_closed_early_term"
+                        or self.config.discrete_terminus_mode in ("class1", "class1_and_ms")
+                    ),
+                    groove_3d_contact_bias=bool(self.config.groove_3d_contact_bias),
+                    use_qk_norm=bool(self.config.use_qk_norm),
+                    use_rmsnorm=bool(self.config.use_rmsnorm),
                     core_relative_pfr_pos=bool(self.config.core_relative_pfr_pos),
                     pfr_pos_mode=str(self.config.pfr_pos_mode),
                     register_preserving_presentation=bool(
@@ -6324,6 +6462,27 @@ class PrestoV8(nn.Module):
             nn.GELU(),
             nn.Linear(d, d),
         )
+        if self.config.discrete_terminus_mode == "class1_and_ms":
+            # Discrete P1/P2/P3 (N-term) & PΩ-2..PΩ (C-term) slots for TAP/ERAP boundaries
+            self.proc_n_disc_aa_emb: nn.Embedding | None = nn.Embedding(21, 32, padding_idx=20)
+            self.proc_c_disc_aa_emb: nn.Embedding | None = nn.Embedding(21, 32, padding_idx=20)
+            _pn_out = nn.Linear(d, d)
+            _pc_out = nn.Linear(d, d)
+            nn.init.normal_(_pn_out.weight, std=0.05)
+            nn.init.zeros_(_pn_out.bias)
+            nn.init.normal_(_pc_out.weight, std=0.05)
+            nn.init.zeros_(_pc_out.bias)
+            self.proc_n_disc_proj: nn.Sequential | None = nn.Sequential(
+                nn.LayerNorm(96), nn.Linear(96, d), nn.GELU(), _pn_out
+            )
+            self.proc_c_disc_proj: nn.Sequential | None = nn.Sequential(
+                nn.LayerNorm(96), nn.Linear(96, d), nn.GELU(), _pc_out
+            )
+        else:
+            self.proc_n_disc_aa_emb = None
+            self.proc_c_disc_aa_emb = None
+            self.proc_n_disc_proj = None
+            self.proc_c_disc_proj = None
         # Learnable positive weights combining [c20S_c_term, tap_transport, erap1_trimming]
         # + MHC-free residual into the composite endogenous_processing_score (MHCflurry AP analog)
         self.endog_proc_weights_raw = nn.Parameter(torch.zeros(3))
@@ -6459,8 +6618,23 @@ class PrestoV8(nn.Module):
 
         # Stage 4: Strictly MHC-free MS detectability & paradigm-specific intensity physics
         # (ms_obs = pres + ms_det; elution_quantity_{dda,dia,targeted} = alpha_m * pres + ms_int_m)
-        if self.config.dedicated_ms_encoder:
-            self.ms_backbone: SequenceEncoder | None = SequenceEncoder(
+        ms_enc_mode = str(self.config.ms_encoder_mode)
+        ms_disc_term = bool(self.config.discrete_terminus_mode == "class1_and_ms")
+        if ms_enc_mode in ("shared_rope_adapter", "shared_rope_adapter_detach_fly"):
+            # Dir B: wider shared pure-RoPE peptide stem -> lightweight terminus-aware MS adapter
+            self.ms_backbone: SequenceEncoder | None = None
+            self.ms_adapter: MSDualTerminusAdapter | None = MSDualTerminusAdapter(
+                d_model=d,
+                n_layers=2,
+                n_heads=self.config.n_heads,
+                d_ff=max(2 * d, self.config.d_ff // 2),
+                dropout=self.config.dropout,
+                discrete_dual_terminus=ms_disc_term,
+                use_qk_norm=bool(self.config.use_qk_norm),
+                use_rmsnorm=bool(self.config.use_rmsnorm),
+            )
+        elif self.config.dedicated_ms_encoder:
+            self.ms_backbone = SequenceEncoder(
                 d_model=d,
                 n_layers=min(2, self.config.n_layers),
                 n_heads=self.config.n_heads,
@@ -6470,9 +6644,14 @@ class PrestoV8(nn.Module):
                 vocab_size=21,
                 pos_encoding=enc_pos_encoding,
                 use_dual_terminus=bool(enc_pos_encoding == "rope"),
+                discrete_dual_terminus=ms_disc_term,
+                use_qk_norm=bool(self.config.use_qk_norm),
+                use_rmsnorm=bool(self.config.use_rmsnorm),
             )
+            self.ms_adapter = None
         else:
             self.ms_backbone = None
+            self.ms_adapter = None
         self.ms_seq_encoder = nn.Sequential(
             nn.LayerNorm(d),
             nn.Linear(d, d),
@@ -6530,13 +6709,42 @@ class PrestoV8(nn.Module):
                 d, num_heads=self.config.n_heads, dropout=self.config.dropout, batch_first=True
             )
             self.tcr_pep_proj: nn.Linear | None = nn.Linear(d, d)
-            nn.init.zeros_(self.tcr_pep_proj.weight)
+            if self.config.tcr_pep_surface_mode != "default":
+                # Break exact-zero saddle point so tcr_pep_attn receives immediate Step-1 gradients!
+                nn.init.normal_(self.tcr_pep_proj.weight, std=0.05)
+            else:
+                nn.init.zeros_(self.tcr_pep_proj.weight)
             nn.init.zeros_(self.tcr_pep_proj.bias)
         else:
             self.recog_core_rel_pos = None
             self.tcr_pep_norm = None
             self.tcr_pep_attn = None
             self.tcr_pep_proj = None
+        if self.config.tcr_pep_surface_mode in ("core_rel_surface", "core_rel_surface_physchem"):
+            # Dedicated Stage-5 core-relative TCR-facing peptide surface readout (P4-P8 + Bulge)
+            # strictly detached from Stage 0/1 so unpaired CD8+/CD4+ heads see solvent-exposed
+            # TCR contacts without ever leaking T-cell noise upstream into MHC binding!
+            self.tcr_core_surf_aa_emb: nn.Embedding | None = nn.Embedding(21, 32, padding_idx=0)
+            nn.init.normal_(self.tcr_core_surf_aa_emb.weight, std=0.1)
+            with torch.no_grad():
+                self.tcr_core_surf_aa_emb.weight[0].zero_()
+            surf_in_dim = (
+                d
+                + 64
+                + (36 if self.config.tcr_pep_surface_mode == "core_rel_surface_physchem" else 0)
+            )
+            _tcs_out = nn.Linear(d, d)
+            nn.init.normal_(_tcs_out.weight, std=0.05)
+            nn.init.zeros_(_tcs_out.bias)
+            self.tcr_core_surf_proj: nn.Sequential | None = nn.Sequential(
+                nn.LayerNorm(surf_in_dim),
+                nn.Linear(surf_in_dim, d),
+                nn.GELU(),
+                _tcs_out,
+            )
+        else:
+            self.tcr_core_surf_aa_emb = None
+            self.tcr_core_surf_proj = None
         if self.config.q5_tcr_kir_rim or self.groove_surface_encoder is not None:
             rim_slots = self.config.q5_rim_slots or tcr_kir_rim_grid_specs()[0]
             if not self.config.q5_rim_slots:
@@ -6755,18 +6963,126 @@ class PrestoV8(nn.Module):
                     pooled_map[s] = pooled_a[i]
         return pooled_map, states_map
 
+    def _encode_ms_peptides_from_states(
+        self,
+        peptides: Sequence[str],
+        enc_states: Mapping[str, torch.Tensor] | None,
+        *,
+        detach_stem: bool = False,
+    ) -> torch.Tensor:
+        """Run ``ms_adapter`` directly on shared pure-RoPE per-residue peptide states."""
+        assert self.ms_adapter is not None
+        dev = next(self.parameters()).device
+        dt = next(self.parameters()).dtype
+        uniq = list(dict.fromkeys(p for p in peptides if p))
+        if not uniq:
+            return torch.zeros((len(peptides), self.config.d_model), device=dev, dtype=dt)
+        if enc_states is None:
+            _, enc_states = self._encode_all(uniq)
+        ms_map: dict[str, torch.Tensor] = {}
+        if isinstance(enc_states, _PackedResidues) and all(p in enc_states.locations for p in uniq):
+            by_bkt_idx: dict[int, list[tuple[str, int]]] = {}
+            for p in uniq:
+                bi, ri = enc_states.locations[p]
+                by_bkt_idx.setdefault(bi, []).append((p, ri))
+            for bi, items in by_bkt_idx.items():
+                bkt_t = enc_states.buckets[bi]
+                w_bkt = int(bkt_t.size(1))
+                rows_t = torch.tensor([ri for _, ri in items], dtype=torch.long, device=dev)
+                lens_t = torch.tensor([len(p) for p, _ in items], dtype=torch.long, device=dev)
+                st_b = bkt_t.index_select(0, rows_t)
+                if detach_stem:
+                    st_b = st_b.detach()
+                mask_b = (
+                    get_cached_arange(w_bkt, device=dev, dtype=torch.long).unsqueeze(0)
+                    < lens_t.unsqueeze(1)
+                ).float()
+                pooled_b = self.ms_adapter(st_b, mask_b)
+                for idx_j, (p_s, _) in enumerate(items):
+                    ms_map[p_s] = pooled_b[idx_j]
+        else:
+            by_w: dict[int, list[str]] = {}
+            for p in uniq:
+                by_w.setdefault(self._seq_length_bucket(len(p)), []).append(p)
+            d = int(self.config.d_model)
+            for w_bkt, bucket in by_w.items():
+                st_b = torch.zeros((len(bucket), w_bkt, d), device=dev, dtype=dt)
+                lens_t = torch.tensor([len(p) for p in bucket], dtype=torch.long, device=dev)
+                for idx_j, p_s in enumerate(bucket):
+                    v = enc_states[p_s]
+                    if detach_stem:
+                        v = v.detach()
+                    st_b[idx_j, : int(v.size(0))] = v.to(device=dev, dtype=dt)
+                mask_b = (
+                    get_cached_arange(w_bkt, device=dev, dtype=torch.long).unsqueeze(0)
+                    < lens_t.unsqueeze(1)
+                ).float()
+                pooled_b = self.ms_adapter(st_b, mask_b)
+                for idx_j, p_s in enumerate(bucket):
+                    ms_map[p_s] = pooled_b[idx_j]
+        pep_t = torch.stack([ms_map[p] for p in peptides], dim=0)
+        return self.ms_seq_encoder(pep_t)
+
     def _encode_ms_peptides_collated(
         self,
         seqs_coll: Any,
         peptides: Sequence[str],
         enc_pooled: Mapping[str, torch.Tensor] | None = None,
+        *,
+        enc_states: Mapping[str, torch.Tensor] | None = None,
+        detach_stem: bool = False,
     ) -> torch.Tensor:
         """Pure-tensor MS peptide encoding via flat index_select (zero 5k-element stack!)."""
+        if self.ms_adapter is not None:
+            return self._encode_ms_peptides_from_states(
+                peptides, enc_states, detach_stem=detach_stem
+            )
         if self.ms_backbone is not None and seqs_coll.ms_row_idx is not None:
             chunks = [self.ms_backbone(tok_t)[0] for _w, tok_t, _seqs in seqs_coll.ms_buckets]
             pooled_cat = chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=0)
             return self.ms_seq_encoder(pooled_cat.index_select(0, seqs_coll.ms_row_idx))
-        return self._encode_ms_peptides(peptides, enc_pooled)
+        return self._encode_ms_peptides(
+            peptides, enc_pooled, enc_states=enc_states, detach_stem=detach_stem
+        )
+
+    def _apply_proc_disc_termini(
+        self,
+        z_junc_n: torch.Tensor,
+        z_junc_c: torch.Tensor,
+        tok_t: torch.Tensor,
+        w: int,
+        p_lens_t: torch.Tensor,
+        *,
+        dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Add discrete P1/P2/P3 & PΩ-2/PΩ-1/PΩ residue embeddings onto boundary junctions."""
+        if (
+            self.proc_n_disc_aa_emb is None
+            or self.proc_c_disc_aa_emb is None
+            or self.proc_n_disc_proj is None
+            or self.proc_c_disc_proj is None
+        ):
+            return z_junc_n, z_junc_c
+        m = int(tok_t.size(0))
+        dev = tok_t.device
+        j_idx = get_cached_arange(m, device=dev, dtype=torch.long)
+        max_col = int(tok_t.size(1)) - 1
+        pad_tok = torch.full((m,), 20, dtype=torch.long, device=dev)
+        # N-terminus discrete P1, P2, P3 (pad id=20 when peptide length < 2 or 3)
+        n_ids = []
+        for off in (0, 1, 2):
+            pos_o = torch.full((m,), min(w + off, max_col), dtype=torch.long, device=dev)
+            tok_o = torch.where(p_lens_t > off, tok_t[j_idx, pos_o], pad_tok)
+            n_ids.append(self.proc_n_disc_aa_emb(tok_o).to(dtype=dtype))
+        # C-terminus discrete PΩ, PΩ-1, PΩ-2
+        c_ids = []
+        for off in (0, 1, 2):
+            pos_o = (w + p_lens_t - 1 - off).clamp(0, max_col)
+            tok_o = torch.where(p_lens_t > off, tok_t[j_idx, pos_o], pad_tok)
+            c_ids.append(self.proc_c_disc_aa_emb(tok_o).to(dtype=dtype))
+        z_junc_n = z_junc_n + self.proc_n_disc_proj(torch.cat(n_ids, dim=-1))
+        z_junc_c = z_junc_c + self.proc_c_disc_proj(torch.cat(c_ids, dim=-1))
+        return z_junc_n, z_junc_c
 
     def _encode_processing_junctions_collated(
         self,
@@ -6813,6 +7129,9 @@ class PrestoV8(nn.Module):
         )
         z_junc_c = self.proc_c_boundary_proj(
             torch.cat([conv[j_idx, c_pos], pep_mean, ct_t, pep_len_norm], dim=-1)
+        )
+        z_junc_n, z_junc_c = self._apply_proc_disc_termini(
+            z_junc_n, z_junc_c, tok_t, w, p_lens_t, dtype=dtype
         )
         _, j_w = _segment_logsumexp_and_softmax(self.junc_attn_q(z_junc).squeeze(-1), j_row_t, n)
         z_proc = torch.zeros((n, self.config.d_model), device=device, dtype=dtype).index_add_(
@@ -6903,8 +7222,15 @@ class PrestoV8(nn.Module):
         self,
         peptides: Sequence[str],
         enc_pooled: Mapping[str, torch.Tensor] | None = None,
+        *,
+        enc_states: Mapping[str, torch.Tensor] | None = None,
+        detach_stem: bool = False,
     ) -> torch.Tensor:
         """Encode peptides into strictly MHC-free MS latent ``z_ms`` (dedicated or shared)."""
+        if self.ms_adapter is not None:
+            return self._encode_ms_peptides_from_states(
+                peptides, enc_states, detach_stem=detach_stem
+            )
         if self.ms_backbone is not None:
             uniq = list(dict.fromkeys(p for p in peptides if p))
             dev = next(self.parameters()).device
@@ -7064,6 +7390,9 @@ class PrestoV8(nn.Module):
         )
         z_junc_c = self.proc_c_boundary_proj(
             torch.cat([conv[j_idx, c_pos], pep_mean, ct_t, pep_len_norm], dim=-1)
+        )
+        z_junc_n, z_junc_c = self._apply_proc_disc_termini(
+            z_junc_n, z_junc_c, tok_t, w, p_lens_t, dtype=dtype
         )
 
         # Attention-pool candidate junctions back to per-row z_proc [N, d]
@@ -7624,7 +7953,19 @@ class PrestoV8(nn.Module):
                     top_drop_p=top_drop_p,
                     apply_g_norm=True,
                 )
-                if self.groove_cross_sa is not None and self.groove_cross_norm is not None:
+                if self.groove_cross_blocks is not None:
+                    dist_pair_g: torch.Tensor | None = None
+                    if self.config.groove_3d_contact_bias:
+                        _g3d_cc = build_imgt_groove_3d_tensors(
+                            g_grid_s.size(1),
+                            tuple(self._imgt_grid_slots or ()),  # type: ignore[arg-type]
+                            device=dev,
+                            dtype=dt,
+                        )
+                        dist_pair_g = _g3d_cc["dist_pair"]
+                    for gc_blk in self.groove_cross_blocks:
+                        g_grid_s = gc_blk(g_grid_s, dist_pair=dist_pair_g)
+                elif self.groove_cross_sa is not None and self.groove_cross_norm is not None:
                     if self.q0_arch == "sliding_xattn":
                         g_valid = (~g_pad_mask).to(dtype=dt).unsqueeze(-1)
                         g_bank = (g_bank + 0.5 * _fourier_pos_embed(g_pos, d)) * g_valid
@@ -8024,12 +8365,25 @@ class PrestoV8(nn.Module):
             dim=0,
         )
         d = int(self.config.d_model)
+        detach_fly_ms = bool(
+            self.ms_adapter is not None
+            and self.config.ms_encoder_mode == "shared_rope_adapter_detach_fly"
+        )
+        peps_ms_list = [r.peptide for r in rows]
         if coll_d is not None:
             enc_p_ms: dict[str, torch.Tensor] | None = None
-            if not bool(self.config.dedicated_ms_encoder):
-                enc_p_ms, _ = self._encode_all_collated(coll_d.seqs)
+            enc_s_ms: _PackedResidues | None = None
+            if self.ms_adapter is not None or not bool(self.config.dedicated_ms_encoder):
+                enc_p_ms, enc_s_ms = self._encode_all_collated(coll_d.seqs)
             peptide_ms_state = self._encode_ms_peptides_collated(
-                coll_d.seqs, [r.peptide for r in rows], enc_p_ms
+                coll_d.seqs, peps_ms_list, enc_p_ms, enc_states=enc_s_ms, detach_stem=False
+            )
+            peptide_ms_fly_state = (
+                self._encode_ms_peptides_collated(
+                    coll_d.seqs, peps_ms_list, enc_p_ms, enc_states=enc_s_ms, detach_stem=True
+                )
+                if detach_fly_ms
+                else peptide_ms_state
             )
             ms_p_idx_t = coll_d.assays.row_ms_paradigm_ids
             e_ms_base_rows = _ms_base_tbl.index_select(0, ms_p_idx_t)
@@ -8062,7 +8416,20 @@ class PrestoV8(nn.Module):
             row_eff_charges: list[int | None] = list(coll_d.assays.row_eff_charges)
             row_ms_paradigms: list[str] = []
         else:
-            peptide_ms_state = self._encode_ms_peptides([r.peptide for r in rows], None)
+            enc_p_ms_u: dict[str, torch.Tensor] | None = None
+            enc_s_ms_u: _PackedResidues | None = None
+            if self.ms_adapter is not None:
+                enc_p_ms_u, enc_s_ms_u = self._encode_all(peps_ms_list)
+            peptide_ms_state = self._encode_ms_peptides(
+                peps_ms_list, enc_p_ms_u, enc_states=enc_s_ms_u, detach_stem=False
+            )
+            peptide_ms_fly_state = (
+                self._encode_ms_peptides(
+                    peps_ms_list, enc_p_ms_u, enc_states=enc_s_ms_u, detach_stem=True
+                )
+                if detach_fly_ms
+                else peptide_ms_state
+            )
             row_ms_paradigms = [
                 infer_ms_acquisition_paradigm(r.endpoint, r.context.ms_assay) for r in rows
             ]
@@ -8109,7 +8476,7 @@ class PrestoV8(nn.Module):
                 row_eff_charges, device=dev, dtype=dt
             )
         ms_flyability_logit, ms_flyability_logvar = self.readout(
-            peptide_ms_state,
+            peptide_ms_fly_state,
             e_ms_base_rows,
             e_ms_mod + e_ms_charge,
             mod_bound=1.5,
@@ -8265,21 +8632,46 @@ class PrestoV8(nn.Module):
             lv_chunks.append(im_lv)
 
         if ms_qty_rows:
-            r_ids = [x[0] for x in ms_qty_rows]
-            ii = (
-                cg_fast.ms_quantity_t
-                if (cg_fast is not None and cg_fast.ms_quantity_t is not None)
-                else torch.tensor(r_ids, dtype=torch.long, device=dev)
-            )
-            mq_mu, mq_lv = self._readout_ms_head(
-                peptide_ms_state.index_select(0, ii),
-                [ep_c for _, ep_c in ms_qty_rows],
-                e_ms_mod.index_select(0, ii),
-                e_ms_charge.index_select(0, ii),
-            )
-            idx_chunks.append(r_ids)
-            mu_chunks.append(mq_mu)
-            lv_chunks.append(mq_lv)
+            if detach_fly_ms:
+                phys_sub = [
+                    x for x in ms_qty_rows if x[1] in ("ms_retention_time", "ms_ion_mobility")
+                ]
+                fly_sub = [
+                    x for x in ms_qty_rows if x[1] not in ("ms_retention_time", "ms_ion_mobility")
+                ]
+                for sub_rows, src_ms in (
+                    (phys_sub, peptide_ms_state),
+                    (fly_sub, peptide_ms_fly_state),
+                ):
+                    if not sub_rows:
+                        continue
+                    s_ids = [x[0] for x in sub_rows]
+                    ii_s = torch.tensor(s_ids, dtype=torch.long, device=dev)
+                    mq_mu, mq_lv = self._readout_ms_head(
+                        src_ms.index_select(0, ii_s),
+                        [ep_c for _, ep_c in sub_rows],
+                        e_ms_mod.index_select(0, ii_s),
+                        e_ms_charge.index_select(0, ii_s),
+                    )
+                    idx_chunks.append(s_ids)
+                    mu_chunks.append(mq_mu)
+                    lv_chunks.append(mq_lv)
+            else:
+                r_ids = [x[0] for x in ms_qty_rows]
+                ii = (
+                    cg_fast.ms_quantity_t
+                    if (cg_fast is not None and cg_fast.ms_quantity_t is not None)
+                    else torch.tensor(r_ids, dtype=torch.long, device=dev)
+                )
+                mq_mu, mq_lv = self._readout_ms_head(
+                    peptide_ms_state.index_select(0, ii),
+                    [ep_c for _, ep_c in ms_qty_rows],
+                    e_ms_mod.index_select(0, ii),
+                    e_ms_charge.index_select(0, ii),
+                )
+                idx_chunks.append(r_ids)
+                mu_chunks.append(mq_mu)
+                lv_chunks.append(mq_lv)
 
         all_idx = [i for grp in idx_chunks for i in grp]
         all_mu = torch.cat(mu_chunks, dim=0).to(dtype=dt)
@@ -8657,8 +9049,13 @@ class PrestoV8(nn.Module):
         # Stage 4a: Strictly MHC-free peptide mass-spec flyability latent (skipped on surface_only)
         e_ms_base_rows: torch.Tensor | None = None
         b_ms_base_rows: torch.Tensor | None = None
+        detach_fly_ms = bool(
+            self.ms_adapter is not None
+            and self.config.ms_encoder_mode == "shared_rope_adapter_detach_fly"
+        )
         if surface_only:
             peptide_ms_state = torch.empty((0, d), device=dev, dtype=dt)
+            peptide_ms_fly_state = peptide_ms_state
             e_ms_mod = torch.empty((0, d), device=dev, dtype=dt)
             e_ms_charge = torch.empty((0, d), device=dev, dtype=dt)
             ms_flyability_logit = torch.zeros((n,), device=dev, dtype=dt)
@@ -8682,9 +9079,21 @@ class PrestoV8(nn.Module):
                 [self.output_types.prior_bias(ep_n, device=dev, dtype=dt) for ep_n in _ms_p_eps],
                 dim=0,
             )
+            peps_all_ms = [r.peptide for r in rows]
             if collated is not None:
                 peptide_ms_state = self._encode_ms_peptides_collated(
-                    collated.seqs, [r.peptide for r in rows], enc_pooled
+                    collated.seqs, peps_all_ms, enc_pooled, enc_states=enc_states, detach_stem=False
+                )
+                peptide_ms_fly_state = (
+                    self._encode_ms_peptides_collated(
+                        collated.seqs,
+                        peps_all_ms,
+                        enc_pooled,
+                        enc_states=enc_states,
+                        detach_stem=True,
+                    )
+                    if detach_fly_ms
+                    else peptide_ms_state
                 )
                 row_ms_paradigms = list(collated.assays.row_ms_paradigms)
                 ms_p_idx_t = collated.assays.row_ms_paradigm_ids
@@ -8720,7 +9129,16 @@ class PrestoV8(nn.Module):
                     e_ms_charge = torch.zeros((n, d), device=dev, dtype=dt)
                 row_eff_charges = list(collated.assays.row_eff_charges)
             else:
-                peptide_ms_state = self._encode_ms_peptides([r.peptide for r in rows], enc_pooled)
+                peptide_ms_state = self._encode_ms_peptides(
+                    peps_all_ms, enc_pooled, enc_states=enc_states, detach_stem=False
+                )
+                peptide_ms_fly_state = (
+                    self._encode_ms_peptides(
+                        peps_all_ms, enc_pooled, enc_states=enc_states, detach_stem=True
+                    )
+                    if detach_fly_ms
+                    else peptide_ms_state
+                )
                 row_ms_paradigms = [
                     infer_ms_acquisition_paradigm(r.endpoint, r.context.ms_assay) for r in rows
                 ]
@@ -8764,7 +9182,7 @@ class PrestoV8(nn.Module):
                     row_eff_charges, device=dev, dtype=dt
                 )
             ms_flyability_logit, ms_flyability_logvar = self.readout(
-                peptide_ms_state,
+                peptide_ms_fly_state,
                 e_ms_base_rows,
                 e_ms_mod + e_ms_charge,
                 mod_bound=1.5,
@@ -8885,7 +9303,17 @@ class PrestoV8(nn.Module):
                 binding_outputs["reg_cand_log_kd_cal"] = (
                     binding_outputs["reg_cand_log_kd"].to(dtype=kd_u_mu.dtype) + kd_shift
                 )
-            if self.config.recog_peptide_tcr_surface and isinstance(
+            if self.tcr_core_surf_proj is not None and isinstance(
+                binding_outputs.get("expected_core_rel_slots"), torch.Tensor
+            ):
+                binding_outputs["z_tcr_pep_surf"] = self._encode_core_rel_tcr_surface(
+                    [p[0] for p in unique_pairs],
+                    enc_states,
+                    binding_outputs["expected_core_rel_slots"],
+                    device=dev,
+                    dtype=dt,
+                )
+            elif self.config.recog_peptide_tcr_surface and isinstance(
                 binding_outputs.get("pos_w"), torch.Tensor
             ):
                 tcr_w_in = (
@@ -9533,17 +9961,44 @@ class PrestoV8(nn.Module):
             mu_chunks.append(im_mu)
             lv_chunks.append(im_lv)
         if ms_quantity_rows:
-            r_ids = [x[0] for x in ms_quantity_rows]
-            ii = torch.tensor(r_ids, dtype=torch.long, device=dev)
-            mq_mu, mq_lv = self._readout_ms_head(
-                peptide_ms_state.index_select(0, ii),
-                [ep_c for _, ep_c in ms_quantity_rows],
-                e_ms_mod.index_select(0, ii),
-                e_ms_charge.index_select(0, ii),
-            )
-            idx_chunks.append(r_ids)
-            mu_chunks.append(mq_mu)
-            lv_chunks.append(mq_lv)
+            if detach_fly_ms:
+                phys_sub_b = [
+                    x for x in ms_quantity_rows if x[1] in ("ms_retention_time", "ms_ion_mobility")
+                ]
+                fly_sub_b = [
+                    x
+                    for x in ms_quantity_rows
+                    if x[1] not in ("ms_retention_time", "ms_ion_mobility")
+                ]
+                for sub_rows, src_ms in (
+                    (phys_sub_b, peptide_ms_state),
+                    (fly_sub_b, peptide_ms_fly_state),
+                ):
+                    if not sub_rows:
+                        continue
+                    s_ids = [x[0] for x in sub_rows]
+                    ii_s = torch.tensor(s_ids, dtype=torch.long, device=dev)
+                    mq_mu, mq_lv = self._readout_ms_head(
+                        src_ms.index_select(0, ii_s),
+                        [ep_c for _, ep_c in sub_rows],
+                        e_ms_mod.index_select(0, ii_s),
+                        e_ms_charge.index_select(0, ii_s),
+                    )
+                    idx_chunks.append(s_ids)
+                    mu_chunks.append(mq_mu)
+                    lv_chunks.append(mq_lv)
+            else:
+                r_ids = [x[0] for x in ms_quantity_rows]
+                ii = torch.tensor(r_ids, dtype=torch.long, device=dev)
+                mq_mu, mq_lv = self._readout_ms_head(
+                    peptide_ms_state.index_select(0, ii),
+                    [ep_c for _, ep_c in ms_quantity_rows],
+                    e_ms_mod.index_select(0, ii),
+                    e_ms_charge.index_select(0, ii),
+                )
+                idx_chunks.append(r_ids)
+                mu_chunks.append(mq_mu)
+                lv_chunks.append(mq_lv)
 
         # Group 3: batched elution_quantity:* (shared MS readout + intensity composition contract)
         if elution_quantity_rows:
@@ -9554,7 +10009,7 @@ class PrestoV8(nn.Module):
                 for _, mp in elution_quantity_rows
             ]
             ms_int_mu, ms_int_lv = self._readout_ms_head(
-                peptide_ms_state.index_select(0, ii),
+                peptide_ms_fly_state.index_select(0, ii),
                 ep_names,
                 e_ms_mod.index_select(0, ii),
                 e_ms_charge.index_select(0, ii),
@@ -10663,7 +11118,14 @@ class PrestoV8(nn.Module):
 
         # 6. Stage 4 MS flyability on U_dms unique (decoy, ms_assay) pairs
         z_ms_d = self._encode_ms_peptides_collated(
-            sb_d.seq_buckets, sb_d.decoy_peptides, enc_pooled_d
+            sb_d.seq_buckets,
+            sb_d.decoy_peptides,
+            enc_pooled_d,
+            enc_states=enc_states_d,
+            detach_stem=bool(
+                self.ms_adapter is not None
+                and self.config.ms_encoder_mode == "shared_rope_adapter_detach_fly"
+            ),
         )
         e_ms_base_main: torch.Tensor = cache["e_ms_base_rows"]
         b_ms_base_main: torch.Tensor = cache["b_ms_base_rows"]
@@ -11250,6 +11712,69 @@ class PrestoV8(nn.Module):
             op_w = _hard_deadzone_open_gate(open_prob.detach().to(device=dev, dtype=dt))
             center = (1.0 - op_w) * center + op_w * self.hl_kd_center_open.to(device=dev, dtype=dt)
         return -slope * (kd_c - center) + delta_kin
+
+    def _encode_core_rel_tcr_surface(
+        self,
+        peptides: Sequence[str],
+        enc_states: Mapping[str, torch.Tensor],
+        expected_core_rel_slots: torch.Tensor,
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Encode core-relative TCR-facing peptide surface (P4-P8 + Bulge) strictly in Stage 5.
+
+        Uses detached per-residue peptide states and detached expected core-relative role
+        weights (20 slots: ``P-5+..P-1, P1..P4, Bulge, P5..P9, P10..P14+``) plus dedicated
+        Stage-5 AA embeddings (and optional 12-dim biophysical surface descriptors in
+        ``core_rel_surface_physchem`` mode) so zero T-cell gradients leak upstream into Stage 0/1.
+        """
+        assert self.tcr_core_surf_aa_emb is not None and self.tcr_core_surf_proj is not None
+        p_n = len(peptides)
+        d = int(self.config.d_model)
+        max_p = int(expected_core_rel_slots.size(1))
+        aa_arr = np.zeros((p_n, max_p), dtype=np.int64)
+        h_pep = torch.zeros((p_n, max_p, d), device=device, dtype=dtype)
+        for i, pep in enumerate(peptides):
+            b = np.frombuffer(pep[:max_p].encode("ascii"), dtype=np.uint8)
+            aa_arr[i, : len(b)] = _AA_ASCII_LUT[b]
+            st_i = enc_states[pep]
+            if self.config.detach_q5_upstream:
+                st_i = st_i.detach()
+            lp_i = min(int(st_i.size(0)), max_p)
+            h_pep[i, :lp_i] = st_i[:lp_i].to(device=device, dtype=dtype)
+        aa_t = torch.from_numpy(aa_arr).to(device=device)
+        aa_e = self.tcr_core_surf_aa_emb(aa_t).to(dtype=dtype)  # [P, L, 32]
+
+        slots_w = expected_core_rel_slots.detach().float()  # [P, L, 20]
+        # TCR-facing central bulge & P4-P8: indices 8..13 = {P4, Bulge, P5, P6, P7, P8}
+        w_tcr_raw = slots_w[:, :, 8:14].sum(dim=-1)
+        w_tcr = (w_tcr_raw / w_tcr_raw.sum(dim=1, keepdim=True).clamp_min(1e-6)).to(dtype=dtype)
+        # Full binding core P1..P9 + Bulge: indices 5..14
+        w_core_raw = slots_w[:, :, 5:15].sum(dim=-1)
+        w_core = (w_core_raw / w_core_raw.sum(dim=1, keepdim=True).clamp_min(1e-6)).to(dtype=dtype)
+
+        h_tcr_pool = torch.einsum("pl,pld->pd", w_tcr, h_pep)
+        aa_tcr_pool = torch.einsum("pl,pld->pd", w_tcr, aa_e)
+        aa_core_pool = torch.einsum("pl,pld->pd", w_core, aa_e)
+        parts: list[torch.Tensor] = [h_tcr_pool, aa_tcr_pool, aa_core_pool]
+
+        if self.config.tcr_pep_surface_mode == "core_rel_surface_physchem":
+            bio_tbl = get_aa_biophysics_table(device=device, dtype=dtype)
+            bio_res = bio_tbl.index_select(0, aa_t.reshape(-1)).view(p_n, max_p, 12)
+            # Flanking rim residues {P-2, P-1, P10, P11}: indices 3, 4, 15, 16
+            w_flk_raw = slots_w[:, :, 3] + slots_w[:, :, 4] + slots_w[:, :, 15] + slots_w[:, :, 16]
+            has_flk = (w_flk_raw.sum(dim=1, keepdim=True) > 1e-4).to(dtype=dtype)
+            w_flk = (w_flk_raw / w_flk_raw.sum(dim=1, keepdim=True).clamp_min(1e-6)).to(dtype=dtype)
+            parts.append(torch.einsum("pl,pld->pd", w_tcr, bio_res))
+            parts.append(torch.einsum("pl,pld->pd", w_core, bio_res))
+            parts.append(torch.einsum("pl,pld->pd", w_flk, bio_res) * has_flk)
+
+        out = self.tcr_core_surf_proj(torch.cat(parts, dim=-1))
+        bound = float(self.config.recog_pep_surface_bound)
+        if bound > 0.0:
+            out = bound * torch.tanh(out / bound)
+        return out
 
     def _encode_recog_peptide_tcr_surface(
         self,

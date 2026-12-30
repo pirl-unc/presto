@@ -26,7 +26,9 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from functools import lru_cache
+import json
 import math
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -228,6 +230,239 @@ def _build_imgt_groove_coords_np(
 _GROOVE_COORDS_TENSOR_CACHE: dict[
     tuple[int, tuple[tuple[str, str], ...], str, torch.dtype], torch.Tensor
 ] = {}
+_GROOVE_3D_TENSOR_CACHE: dict[
+    tuple[int, tuple[tuple[str, str], ...], str, torch.dtype], dict[str, torch.Tensor]
+] = {}
+_AA_BIOPHYSICS_TENSOR_CACHE: dict[tuple[str, torch.dtype], torch.Tensor] = {}
+
+# 12 standardized biophysical descriptors for [0=PAD, 1..20=ACDEFGHIKLMNPQRSTVWY]:
+# [hydropathy(KD/4.5), aromaticity, volume(norm), polarity(norm), hbd, hba,
+#  charge_pH74, charge_pH55, is_pro, is_gly, is_cys, bulky_hydrophobic]
+_AA_BIOPHYSICS_12_NP: np.ndarray = np.asarray(
+    [
+        [0.00, 0.0, 0.00, 0.00, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],  # PAD
+        [0.40, 0.0, -0.78, -0.10, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],  # A
+        [0.56, 0.0, -0.49, -0.82, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],  # C
+        [-0.78, 0.0, -0.44, 1.48, 0.0, 1.0, -1.0, -0.9, 0.0, 0.0, 0.0, 0.0],  # D
+        [-0.78, 0.0, 0.01, 1.24, 0.0, 1.0, -1.0, -0.9, 0.0, 0.0, 0.0, 0.0],  # E
+        [0.62, 1.0, 0.96, -0.92, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],  # F
+        [-0.09, 0.0, -1.25, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],  # G
+        [-0.71, 0.5, 0.27, 0.72, 0.5, 0.5, 0.1, 0.8, 0.0, 0.0, 0.0, 0.0],  # H
+        [1.00, 0.0, 0.53, -0.92, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],  # I
+        [-0.87, 0.0, 0.57, 1.02, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0],  # K
+        [0.84, 0.0, 0.53, -1.02, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],  # L
+        [0.42, 0.0, 0.45, -0.78, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],  # M
+        [-0.78, 0.0, -0.35, 1.12, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],  # N
+        [-0.36, 0.0, -0.42, -0.14, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],  # P
+        [-0.78, 0.0, 0.11, 0.75, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],  # Q
+        [-1.00, 0.0, 0.74, 0.75, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0],  # R
+        [-0.18, 0.0, -0.77, 0.35, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],  # S
+        [-0.16, 0.0, -0.31, 0.12, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],  # T
+        [0.93, 0.0, 0.05, -0.72, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],  # V
+        [-0.20, 1.0, 1.60, -0.88, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],  # W
+        [-0.29, 1.0, 1.05, -0.62, 1.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],  # Y
+    ],
+    dtype=np.float32,
+)
+
+
+def make_norm_layer(dim: int, *, use_rmsnorm: bool = False) -> nn.Module:
+    """Return ``nn.RMSNorm`` when requested, else standard ``nn.LayerNorm``."""
+    if use_rmsnorm:
+        return nn.RMSNorm(int(dim), eps=1e-6)
+    return nn.LayerNorm(int(dim))
+
+
+def get_aa_biophysics_table(*, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    """Return cached ``[21, 12]`` biophysical AA descriptor table safe across inference/train."""
+    key = (str(device), dtype)
+    cached = _AA_BIOPHYSICS_TENSOR_CACHE.get(key)
+    if cached is not None and cached.device == device and cached.dtype == dtype:
+        return cached
+    with torch.inference_mode(False):
+        t = torch.from_numpy(_AA_BIOPHYSICS_12_NP.copy()).to(device=device, dtype=dtype)
+    if len(_AA_BIOPHYSICS_TENSOR_CACHE) < 32:
+        _AA_BIOPHYSICS_TENSOR_CACHE[key] = t
+    return t
+
+
+@lru_cache(maxsize=1)
+def load_imgt_groove_3d_template() -> dict[str, Any]:
+    """Load verified static 3D PDB MHC groove template from ``presto/data/``."""
+    path = Path(__file__).resolve().parent.parent / "data" / "imgt_groove_3d_template.json"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+@lru_cache(maxsize=64)
+def _build_imgt_groove_3d_np(
+    n_grid: int,
+    groove_grid_slots: tuple[tuple[str, str], ...],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Build deterministic NumPy 3D PDB groove tensors for the requested IMGT slot grid."""
+    tpl = load_imgt_groove_3d_template()
+    xyz_map: dict[str, list[float]] = tpl["slot_cb_xyz_angstrom"]
+    dist_i_map: dict[str, dict[str, float]] = tpl["class_i_cb_dist_angstrom"]
+    dist_ii_map: dict[str, dict[str, float]] = tpl["class_ii_cb_dist_angstrom"]
+    pockets_9 = ("P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8", "P9")
+
+    xyz = np.zeros((n_grid, 3), dtype=np.float32)
+    d_i = np.full((9, n_grid), 20.0, dtype=np.float32)
+    d_ii = np.full((9, n_grid), 20.0, dtype=np.float32)
+    d_rim_n = np.full((n_grid,), 20.0, dtype=np.float32)
+    d_rim_c = np.full((n_grid,), 20.0, dtype=np.float32)
+
+    if groove_grid_slots and len(groove_grid_slots) == n_grid:
+        for k, (half, pos) in enumerate(groove_grid_slots):
+            key = f"{half}:{pos}"
+            if key in xyz_map:
+                xyz[k] = np.asarray(xyz_map[key], dtype=np.float32)
+            if key in dist_i_map:
+                row_i = dist_i_map[key]
+                for p_idx, p_name in enumerate(pockets_9):
+                    if p_name in row_i:
+                        d_i[p_idx, k] = float(row_i[p_name])
+            if key in dist_ii_map:
+                row_ii = dist_ii_map[key]
+                for p_idx, p_name in enumerate(pockets_9):
+                    if p_name in row_ii:
+                        d_ii[p_idx, k] = float(row_ii[p_name])
+                n_vals = [float(row_ii[nm]) for nm in ("P-1", "P-2") if nm in row_ii]
+                c_vals = [float(row_ii[nm]) for nm in ("P10", "P11") if nm in row_ii]
+                if n_vals:
+                    d_rim_n[k] = min(n_vals)
+                if c_vals:
+                    d_rim_c[k] = min(c_vals)
+    else:
+        # Synthetic fallback for non-IMGT grid modes
+        coords = _build_imgt_groove_coords_np(n_grid, groove_grid_slots)
+        xyz[:, 0] = (coords[:, 2] - 0.5) * 28.0
+        xyz[:, 1] = (coords[:, 0] - 0.5) * 14.0
+        xyz[:, 2] = (coords[:, 1] - 0.5) * 8.0
+        p_x = np.linspace(-12.0, 12.0, 9, dtype=np.float32)[:, None]
+        d_i = np.sqrt((xyz[None, :, 0] - p_x) ** 2 + xyz[None, :, 1] ** 2 + xyz[None, :, 2] ** 2)
+        d_ii = d_i.copy()
+        d_rim_n = np.sqrt((xyz[:, 0] + 15.0) ** 2 + xyz[:, 1] ** 2 + xyz[:, 2] ** 2)
+        d_rim_c = np.sqrt((xyz[:, 0] - 15.0) ** 2 + xyz[:, 1] ** 2 + xyz[:, 2] ** 2)
+
+    diff = xyz[:, None, :] - xyz[None, :, :]
+    d_pair = np.sqrt(np.maximum(np.sum(diff * diff, axis=-1), 0.0)).astype(np.float32)
+    xyz_norm = (xyz / 20.0).astype(np.float32)
+    return xyz_norm, d_i, d_ii, d_rim_n, d_rim_c, d_pair
+
+
+def build_imgt_groove_3d_tensors(
+    n_grid: int,
+    groove_grid_slots: tuple[tuple[str, int | str], ...] = (),
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> dict[str, torch.Tensor]:
+    """Return cached 3D PDB groove tensors safe across inference and training."""
+    norm_slots = tuple((str(h), str(p)) for h, p in groove_grid_slots)
+    key = (int(n_grid), norm_slots, str(device), dtype)
+    cached = _GROOVE_3D_TENSOR_CACHE.get(key)
+    if (
+        cached is not None
+        and cached["slot_xyz"].device == device
+        and cached["slot_xyz"].dtype == dtype
+    ):
+        return cached
+    xyz_n, d_i, d_ii, d_rn, d_rc, d_pair = _build_imgt_groove_3d_np(int(n_grid), norm_slots)
+    with torch.inference_mode(False):
+        out = {
+            "slot_xyz": torch.from_numpy(xyz_n.copy()).to(device=device, dtype=dtype),
+            "dist_i": torch.from_numpy(d_i.copy()).to(device=device, dtype=dtype),
+            "dist_ii": torch.from_numpy(d_ii.copy()).to(device=device, dtype=dtype),
+            "dist_rim_n_ii": torch.from_numpy(d_rn.copy()).to(device=device, dtype=dtype),
+            "dist_rim_c_ii": torch.from_numpy(d_rc.copy()).to(device=device, dtype=dtype),
+            "dist_pair": torch.from_numpy(d_pair.copy()).to(device=device, dtype=dtype),
+        }
+    if len(_GROOVE_3D_TENSOR_CACHE) < 64:
+        _GROOVE_3D_TENSOR_CACHE[key] = out
+    return out
+
+
+class Groove3DRBFBias(nn.Module):
+    """Smooth Gaussian RBF projection of 3D PDB Cbeta distances (A) -> attention/gate bias."""
+
+    def __init__(self, n_out: int = 1, *, n_rbf: int = 8) -> None:
+        super().__init__()
+        self.n_out = int(n_out)
+        self.n_rbf = int(n_rbf)
+        centers = torch.linspace(3.5, 18.0, self.n_rbf, dtype=torch.float32)
+        self.register_buffer("centers", centers, persistent=False)
+        self.centers: torch.Tensor
+        self.sigma = 2.5
+        self.proj = nn.Linear(self.n_rbf, self.n_out, bias=False)
+        # Positive-contact-friendly gentle init (short distances slightly favored at step 0)
+        with torch.no_grad():
+            init_curve = torch.linspace(0.45, -0.15, self.n_rbf, dtype=torch.float32)
+            self.proj.weight.copy_(init_curve.unsqueeze(0).expand(self.n_out, -1) * 0.5)
+
+    def forward(self, dist_angstrom: torch.Tensor) -> torch.Tensor:
+        """Map ``dist_angstrom [...]`` -> ``[..., n_out]`` (or ``[...]`` if ``n_out == 1``)."""
+        c = self.centers.to(device=dist_angstrom.device, dtype=torch.float32)
+        rbf = torch.exp(-0.5 * ((dist_angstrom.float().unsqueeze(-1) - c) / self.sigma).pow(2))
+        out = self.proj(rbf.to(dtype=self.proj.weight.dtype))
+        if self.n_out == 1:
+            return out.squeeze(-1)
+        return out
+
+
+class GrooveCrossChainBlock(nn.Module):
+    """Pre-LN QK-Norm + optional 3D pairwise distance-biased groove Transformer block."""
+
+    def __init__(
+        self,
+        d_model: int,
+        n_heads: int,
+        d_ff: int,
+        *,
+        dropout: float = 0.1,
+        use_3d_pair_bias: bool = True,
+        use_rmsnorm: bool = True,
+    ) -> None:
+        super().__init__()
+        self.n_heads = int(n_heads)
+        self.dh = d_model // self.n_heads
+        self.sa_norm = make_norm_layer(d_model, use_rmsnorm=use_rmsnorm)
+        self.qkv = nn.Linear(d_model, 3 * d_model)
+        self.q_qk_norm = nn.RMSNorm(self.dh, eps=1e-6)
+        self.k_qk_norm = nn.RMSNorm(self.dh, eps=1e-6)
+        self.out_proj = nn.Linear(d_model, d_model)
+        self.drop1 = nn.Dropout(dropout)
+        self.pair_rbf: Groove3DRBFBias | None = (
+            Groove3DRBFBias(self.n_heads) if use_3d_pair_bias else None
+        )
+        self.ffn_norm = make_norm_layer(d_model, use_rmsnorm=use_rmsnorm)
+        self.w_gate = nn.Linear(d_model, d_ff)
+        self.w_up = nn.Linear(d_model, d_ff)
+        self.w_down = nn.Linear(d_ff, d_model)
+        self.drop2 = nn.Dropout(dropout)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        dist_pair: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        bs, k_len, d = x.shape
+        xn = self.sa_norm(x)
+        q, k, v = self.qkv(xn).chunk(3, dim=-1)
+        q = self.q_qk_norm(q.view(bs, k_len, self.n_heads, self.dh).transpose(1, 2))
+        k = self.k_qk_norm(k.view(bs, k_len, self.n_heads, self.dh).transpose(1, 2))
+        v = v.view(bs, k_len, self.n_heads, self.dh).transpose(1, 2)
+        attn_bias: torch.Tensor | None = None
+        if self.pair_rbf is not None and dist_pair is not None:
+            # [K, K, H] -> [1, H, K, K]
+            attn_bias = self.pair_rbf(dist_pair).permute(2, 0, 1).unsqueeze(0).to(dtype=q.dtype)
+        out = F.scaled_dot_product_attention(
+            q, k, v, attn_mask=attn_bias, dropout_p=self.drop1.p if self.training else 0.0
+        )
+        x = x + self.drop1(self.out_proj(out.transpose(1, 2).reshape(bs, k_len, d)))
+        fn = self.ffn_norm(x)
+        x = x + self.drop2(self.w_down(F.silu(self.w_gate(fn)) * self.w_up(fn)))
+        return x
 
 
 def build_imgt_groove_coords(
@@ -491,15 +726,32 @@ class GlobalSummaryAdaLN(nn.Module):
 class RoPESelfAttentionBlock(nn.Module):
     """Shift-equivariant 1D RoPE Pre-LN Self-Attention + SwiGLU FFN block (#232)."""
 
-    def __init__(self, d_model: int, n_heads: int, d_ff: int, dropout: float = 0.1) -> None:
+    def __init__(
+        self,
+        d_model: int,
+        n_heads: int,
+        d_ff: int,
+        dropout: float = 0.1,
+        *,
+        use_qk_norm: bool = False,
+        use_rmsnorm: bool = False,
+    ) -> None:
         super().__init__()
         self.n_heads = int(n_heads)
         self.dh = d_model // self.n_heads
-        self.sa_norm = nn.LayerNorm(d_model)
+        self.use_qk_norm = bool(use_qk_norm)
+        self.use_rmsnorm = bool(use_rmsnorm)
+        self.sa_norm = make_norm_layer(d_model, use_rmsnorm=self.use_rmsnorm)
         self.qkv = nn.Linear(d_model, 3 * d_model)
+        self.q_qk_norm: nn.RMSNorm | None = (
+            nn.RMSNorm(self.dh, eps=1e-6) if self.use_qk_norm else None
+        )
+        self.k_qk_norm: nn.RMSNorm | None = (
+            nn.RMSNorm(self.dh, eps=1e-6) if self.use_qk_norm else None
+        )
         self.out_proj = nn.Linear(d_model, d_model)
         self.drop1 = nn.Dropout(dropout)
-        self.ffn_norm = nn.LayerNorm(d_model)
+        self.ffn_norm = make_norm_layer(d_model, use_rmsnorm=self.use_rmsnorm)
         self.w_gate = nn.Linear(d_model, d_ff)
         self.w_up = nn.Linear(d_model, d_ff)
         self.w_down = nn.Linear(d_ff, d_model)
@@ -516,8 +768,13 @@ class RoPESelfAttentionBlock(nn.Module):
         valid = (~pad_mask).to(dtype=x.dtype).unsqueeze(-1)
         xn = self.sa_norm(x)
         q, k, v = self.qkv(xn).chunk(3, dim=-1)
-        q = apply_rope_1d(q.view(bs, l_len, self.n_heads, self.dh).transpose(1, 2))
-        k = apply_rope_1d(k.view(bs, l_len, self.n_heads, self.dh).transpose(1, 2))
+        q = q.view(bs, l_len, self.n_heads, self.dh).transpose(1, 2)
+        k = k.view(bs, l_len, self.n_heads, self.dh).transpose(1, 2)
+        if self.q_qk_norm is not None and self.k_qk_norm is not None:
+            q = self.q_qk_norm(q)
+            k = self.k_qk_norm(k)
+        q = apply_rope_1d(q)
+        k = apply_rope_1d(k)
         v = v.view(bs, l_len, self.n_heads, self.dh).transpose(1, 2)
         attn_mask = None if all_unpadded else (~pad_mask).view(bs, 1, 1, l_len)
         out = F.scaled_dot_product_attention(
@@ -552,10 +809,16 @@ class PFRGrooveRimAttention(nn.Module):
         *,
         core_relative_pfr_pos: bool = False,
         pfr_pos_mode: str = "default",
+        use_qk_norm: bool = False,
+        use_rmsnorm: bool = False,
+        use_3d_rim_bias: bool = False,
     ) -> None:
         super().__init__()
         self.n_heads = int(n_heads)
         self.dh = d_model // self.n_heads
+        self.use_qk_norm = bool(use_qk_norm)
+        self.use_rmsnorm = bool(use_rmsnorm)
+        self.use_3d_rim_bias = bool(use_3d_rim_bias)
         eff_mode = str(pfr_pos_mode or "default").strip()
         if eff_mode == "default" and bool(core_relative_pfr_pos):
             eff_mode = "discrete_slots"
@@ -565,10 +828,19 @@ class PFRGrooveRimAttention(nn.Module):
             )
         self.pfr_pos_mode = eff_mode
         self.core_relative_pfr_pos = eff_mode == "discrete_slots"
-        self.q_norm = nn.LayerNorm(d_model)
-        self.kv_norm = nn.LayerNorm(d_model)
+        self.q_norm = make_norm_layer(d_model, use_rmsnorm=self.use_rmsnorm)
+        self.kv_norm = make_norm_layer(d_model, use_rmsnorm=self.use_rmsnorm)
         self.q_proj = nn.Linear(d_model, d_model)
         self.kv_proj = nn.Linear(d_model, 2 * d_model)
+        self.q_qk_norm: nn.RMSNorm | None = (
+            nn.RMSNorm(self.dh, eps=1e-6) if self.use_qk_norm else None
+        )
+        self.k_qk_norm: nn.RMSNorm | None = (
+            nn.RMSNorm(self.dh, eps=1e-6) if self.use_qk_norm else None
+        )
+        self.rim_rbf_bias: Groove3DRBFBias | None = (
+            Groove3DRBFBias(self.n_heads) if self.use_3d_rim_bias else None
+        )
         self.out_proj = nn.Linear(d_model, d_model)
         self.n_dist_proj = nn.Linear(1, d_model)
         self.c_dist_proj = nn.Linear(1, d_model)
@@ -651,15 +923,19 @@ class PFRGrooveRimAttention(nn.Module):
         k_al: torch.Tensor,
         v_al: torch.Tensor,
         al_ch: torch.Tensor,
+        rim_attn_bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         bs_c, max_p, d = pb_ch.shape
         q_ch = (
             self.q_proj(self.q_norm(pb_ch)).view(bs_c, max_p, self.n_heads, self.dh).transpose(1, 2)
         )
+        if self.q_qk_norm is not None:
+            q_ch = self.q_qk_norm(q_ch)
         xa_ch = F.scaled_dot_product_attention(
             q_ch,
             k_al.index_select(0, al_ch),
             v_al.index_select(0, al_ch),
+            attn_mask=rim_attn_bias,
             dropout_p=self.drop.p if self.training else 0.0,
         )
         return pb_ch + self.drop(self.out_proj(xa_ch.transpose(1, 2).reshape(bs_c, max_p, d)))
@@ -687,20 +963,26 @@ class PFRGrooveRimAttention(nn.Module):
         pb_ch: torch.Tensor,
         g_sub: torch.Tensor,
         inv_al: torch.Tensor,
+        rim_attn_bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         bs_c, max_p, d = pb_ch.shape
         n_sub, k_len, _ = g_sub.shape
         kv_sub = self.kv_proj(self.kv_norm(g_sub))
         k_sub, v_sub = kv_sub.chunk(2, dim=-1)
         k_sub = k_sub.view(n_sub, k_len, self.n_heads, self.dh).transpose(1, 2).contiguous()
+        if self.k_qk_norm is not None:
+            k_sub = self.k_qk_norm(k_sub)
         v_sub = v_sub.view(n_sub, k_len, self.n_heads, self.dh).transpose(1, 2).contiguous()
         q_ch = (
             self.q_proj(self.q_norm(pb_ch)).view(bs_c, max_p, self.n_heads, self.dh).transpose(1, 2)
         )
+        if self.q_qk_norm is not None:
+            q_ch = self.q_qk_norm(q_ch)
         xa_ch = F.scaled_dot_product_attention(
             q_ch,
             k_sub.index_select(0, inv_al),
             v_sub.index_select(0, inv_al),
+            attn_mask=rim_attn_bias,
             dropout_p=self.drop.p if self.training else 0.0,
         )
         return pb_ch + self.drop(self.out_proj(xa_ch.transpose(1, 2).reshape(bs_c, max_p, d)))
@@ -719,11 +1001,23 @@ class PFRGrooveRimAttention(nn.Module):
         pfr_c_scale: torch.Tensor,
         *,
         layout: RegisterLayout | None = None,
+        dist_rim_min: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return ``(z_n_pfr [C, d], z_c_pfr [C, d])`` attending directly into MHC groove."""
         n_p, max_p, d = p_bank.shape
         n_al, k_len, _ = g_grid.shape
         dev, dt = p_bank.device, p_bank.dtype
+
+        rim_attn_bias: torch.Tensor | None = None
+        if self.rim_rbf_bias is not None and dist_rim_min is not None:
+            # [K, H] -> [1, H, 1, K]
+            rim_attn_bias = (
+                self.rim_rbf_bias(dist_rim_min)
+                .transpose(0, 1)
+                .unsqueeze(0)
+                .unsqueeze(2)
+                .to(dtype=dt)
+            )
 
         # When g_grid is per-allele (n_al <= threshold, e.g. G1), precompute K/V once and use
         # VRAM- and width-aware chunks; when per-pair (G2), project K/V per chunk on ONLY unique
@@ -741,19 +1035,33 @@ class PFRGrooveRimAttention(nn.Module):
             kv_al = self.kv_proj(self.kv_norm(g_grid))
             k_al, v_al = kv_al.chunk(2, dim=-1)
             k_al = k_al.view(n_al, k_len, self.n_heads, self.dh).transpose(1, 2).contiguous()
+            if self.k_qk_norm is not None:
+                k_al = self.k_qk_norm(k_al)
             v_al = v_al.view(n_al, k_len, self.n_heads, self.dh).transpose(1, 2).contiguous()
             attend_fn = (
                 self._compiled_attend_precomputed
-                if self._compiled_attend_precomputed is not None
+                if (self._compiled_attend_precomputed is not None and rim_attn_bias is None)
                 else self._attend_precomputed_kv_impl
             )
             if n_p <= p_chunk:
-                p_rim = attend_fn(p_bank, k_al, v_al, pair_al_t)
+                p_rim = (
+                    attend_fn(p_bank, k_al, v_al, pair_al_t)
+                    if rim_attn_bias is None
+                    else self._attend_precomputed_kv_impl(
+                        p_bank, k_al, v_al, pair_al_t, rim_attn_bias
+                    )
+                )
             else:
                 p_rim_parts: list[torch.Tensor] = []
                 for p0 in range(0, n_p, p_chunk):
                     p1 = min(n_p, p0 + p_chunk)
-                    p_rim_parts.append(attend_fn(p_bank[p0:p1], k_al, v_al, pair_al_t[p0:p1]))
+                    p_rim_parts.append(
+                        attend_fn(p_bank[p0:p1], k_al, v_al, pair_al_t[p0:p1])
+                        if rim_attn_bias is None
+                        else self._attend_precomputed_kv_impl(
+                            p_bank[p0:p1], k_al, v_al, pair_al_t[p0:p1], rim_attn_bias
+                        )
+                    )
                 p_rim = torch.cat(p_rim_parts, dim=0)
         else:
             p_chunk = policy.pair_chunk_train if self.training else policy.pair_chunk_eval
@@ -766,7 +1074,9 @@ class PFRGrooveRimAttention(nn.Module):
                 if use_pfr_ckpt:
                     p_rim_parts.append(
                         _grad_checkpoint(
-                            self._attend_chunk_on_grid,
+                            lambda _pb, _gs, _ia: self._attend_chunk_on_grid(
+                                _pb, _gs, _ia, rim_attn_bias
+                            ),
                             p_bank[p0:p1],
                             g_sub,
                             inv_al,
@@ -774,7 +1084,9 @@ class PFRGrooveRimAttention(nn.Module):
                         )
                     )
                 else:
-                    p_rim_parts.append(self._attend_chunk_on_grid(p_bank[p0:p1], g_sub, inv_al))
+                    p_rim_parts.append(
+                        self._attend_chunk_on_grid(p_bank[p0:p1], g_sub, inv_al, rim_attn_bias)
+                    )
             p_rim = torch.cat(p_rim_parts, dim=0)
 
         # Pool attended flanking residues per candidate weighted by proximity to core boundary
@@ -2688,16 +3000,22 @@ __all__ = [
     "BidirectionalInducedFitBlock",
     "DualTerminusEncoder",
     "GlobalSummaryAdaLN",
+    "Groove3DRBFBias",
+    "GrooveCrossChainBlock",
     "PFRGrooveRimAttention",
     "PairformerLayer",
     "PairformerMonotoneDPBindingHead",
     "PairformerSinkhornBindingHead",
     "RoPESelfAttentionBlock",
     "apply_rope_1d",
+    "build_imgt_groove_3d_tensors",
     "build_imgt_groove_coords",
     "compute_dual_terminus_features",
     "compute_pdb_contact_map_loss",
+    "get_aa_biophysics_table",
     "get_cached_arange",
+    "load_imgt_groove_3d_template",
     "log_sinkhorn_alignment",
+    "make_norm_layer",
     "monotone_alignment_forward_backward",
 ]

@@ -1,6 +1,6 @@
 [
   {
-    "creationTimestamp": "2026-12-30T07:10:28.734-08:00",
+    "creationTimestamp": "2026-12-30T09:59:01.056-08:00",
     "machineType": "https://www.googleapis.com/compute/v1/projects/lccc-rubinsteyn-vincent-labs/zones/us-central1-c/machineTypes/a3-highgpu-1g",
     "name": "presto-wm2-m2b-bag-20261230",
     "scheduling": {

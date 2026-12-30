@@ -2915,6 +2915,14 @@ def run_presto_v6(
     pres_kd_nonbinder_cap: float = 0.0,
     separate_nk_head: bool = False,
     sequence_pos_encoding: str = "sinusoidal",
+    discrete_terminus_mode: str = "none",
+    ms_encoder_mode: str = "default",
+    groove_3d_contact_bias: bool = False,
+    groove_cross_layers: int = 1,
+    use_qk_norm: bool = False,
+    use_rmsnorm: bool = False,
+    dropout: float = 0.1,
+    tcr_pep_surface_mode: str = "default",
     core_relative_pfr_pos: bool = False,
     pfr_pos_mode: str = "default",
     register_preserving_presentation: bool = False,
@@ -3418,6 +3426,22 @@ def run_presto_v6(
         extra_id_cfg["sep_nk"] = True
     if str(sequence_pos_encoding or "sinusoidal").strip() != "sinusoidal":
         extra_id_cfg["seq_pe"] = str(sequence_pos_encoding).strip()
+    if str(discrete_terminus_mode or "none").strip() != "none":
+        extra_id_cfg["disc_term"] = str(discrete_terminus_mode).strip()
+    if str(ms_encoder_mode or "default").strip() != "default":
+        extra_id_cfg["ms_enc"] = str(ms_encoder_mode).strip()
+    if bool(groove_3d_contact_bias):
+        extra_id_cfg["g3d"] = True
+    if int(groove_cross_layers) != 1:
+        extra_id_cfg["gc_layers"] = int(groove_cross_layers)
+    if bool(use_qk_norm):
+        extra_id_cfg["qknorm"] = True
+    if bool(use_rmsnorm):
+        extra_id_cfg["rmsnorm"] = True
+    if abs(float(dropout) - 0.1) > 1e-6:
+        extra_id_cfg["drop"] = round(float(dropout), 3)
+    if str(tcr_pep_surface_mode or "default").strip() != "default":
+        extra_id_cfg["tcr_surf"] = str(tcr_pep_surface_mode).strip()
     if bool(core_relative_pfr_pos):
         extra_id_cfg["core_rel_pfr"] = True
     if str(pfr_pos_mode or "default").strip() != "default":
@@ -6014,7 +6038,7 @@ def run_presto_v6(
             n_layers=arch_dims["n_layers"],
             n_heads=arch_dims["n_heads"],
             d_ff=arch_dims["d_ff"],
-            dropout=0.1,
+            dropout=float(dropout),
             interaction_mode=v8_imode,
             q0_arch=v8_q0_arch,
             readout_mode=str(readout_mode or "split_linear"),
@@ -6070,6 +6094,13 @@ def run_presto_v6(
             pres_kd_nonbinder_cap=float(pres_kd_nonbinder_cap),
             separate_nk_head=bool(separate_nk_head),
             sequence_pos_encoding=str(sequence_pos_encoding or "sinusoidal"),
+            discrete_terminus_mode=str(discrete_terminus_mode or "none"),
+            ms_encoder_mode=str(ms_encoder_mode or "default"),
+            groove_3d_contact_bias=bool(groove_3d_contact_bias),
+            groove_cross_layers=int(groove_cross_layers),
+            use_qk_norm=bool(use_qk_norm),
+            use_rmsnorm=bool(use_rmsnorm),
+            tcr_pep_surface_mode=str(tcr_pep_surface_mode or "default"),
             core_relative_pfr_pos=bool(core_relative_pfr_pos),
             pfr_pos_mode=str(pfr_pos_mode or "default"),
             register_preserving_presentation=bool(register_preserving_presentation),
@@ -8361,6 +8392,14 @@ def main(
     pres_kd_nonbinder_cap: float = 0.0,
     separate_nk_head: bool = False,
     sequence_pos_encoding: str = "sinusoidal",
+    discrete_terminus_mode: str = "none",
+    ms_encoder_mode: str = "default",
+    groove_3d_contact_bias: bool = False,
+    groove_cross_layers: int = 1,
+    use_qk_norm: bool = False,
+    use_rmsnorm: bool = False,
+    dropout: float = 0.1,
+    tcr_pep_surface_mode: str = "default",
     core_relative_pfr_pos: bool = False,
     pfr_pos_mode: str = "default",
     register_preserving_presentation: bool = False,
@@ -8575,6 +8614,14 @@ def main(
         pres_kd_nonbinder_cap=pres_kd_nonbinder_cap,
         separate_nk_head=separate_nk_head,
         sequence_pos_encoding=sequence_pos_encoding,
+        discrete_terminus_mode=discrete_terminus_mode,
+        ms_encoder_mode=ms_encoder_mode,
+        groove_3d_contact_bias=groove_3d_contact_bias,
+        groove_cross_layers=groove_cross_layers,
+        use_qk_norm=use_qk_norm,
+        use_rmsnorm=use_rmsnorm,
+        dropout=dropout,
+        tcr_pep_surface_mode=tcr_pep_surface_mode,
         core_relative_pfr_pos=core_relative_pfr_pos,
         pfr_pos_mode=pfr_pos_mode,
         register_preserving_presentation=register_preserving_presentation,

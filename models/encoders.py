@@ -146,6 +146,9 @@ class SequenceEncoder(nn.Module):
         conformer_kernel_size: int = 0,
         pos_encoding: str = "sinusoidal",
         use_dual_terminus: bool = False,
+        discrete_dual_terminus: bool = False,
+        use_qk_norm: bool = False,
+        use_rmsnorm: bool = False,
     ):
         """
         Args:
@@ -159,6 +162,9 @@ class SequenceEncoder(nn.Module):
             vocab_size: Vocabulary size (default: len(AA_VOCAB))
             pos_encoding: "sinusoidal" (N-term absolute) or "rope" (shift-equivariant 1D RoPE)
             use_dual_terminus: Add closed-terminus DualTerminusEncoder (e.g. for MS backbone)
+            discrete_dual_terminus: Enable discrete d_N/d_C/length lookup tables in DualTerminus
+            use_qk_norm: Apply per-head RMSNorm on Q and K in RoPE self-attention blocks
+            use_rmsnorm: Use RMSNorm instead of LayerNorm in RoPE blocks and final norm
         """
         super().__init__()
         if pos_encoding not in ("sinusoidal", "rope"):
@@ -169,6 +175,9 @@ class SequenceEncoder(nn.Module):
         self.pool = pool
         self.pos_encoding = str(pos_encoding)
         self.use_dual_terminus = bool(use_dual_terminus)
+        self.discrete_dual_terminus = bool(discrete_dual_terminus)
+        self.use_qk_norm = bool(use_qk_norm)
+        self.use_rmsnorm = bool(use_rmsnorm)
 
         vocab_size = vocab_size or _DEFAULT_VOCAB_SIZE
         d_ff = d_ff or 4 * d_model
@@ -178,7 +187,11 @@ class SequenceEncoder(nn.Module):
         if self.use_dual_terminus:
             from .binding_interfaces import DualTerminusEncoder
 
-            self.dual_term_enc = DualTerminusEncoder(d_model, suppress_open_groove=False)
+            self.dual_term_enc = DualTerminusEncoder(
+                d_model,
+                suppress_open_groove=False,
+                discrete_closed_slots=self.discrete_dual_terminus,
+            )
 
         if self.pos_encoding == "rope":
             from .binding_interfaces import RoPESelfAttentionBlock
@@ -186,7 +199,14 @@ class SequenceEncoder(nn.Module):
             self.pos_enc: nn.Module = nn.Dropout(p=dropout)
             self.rope_layers: Optional[nn.ModuleList] = nn.ModuleList(
                 [
-                    RoPESelfAttentionBlock(d_model, n_heads, d_ff, dropout=dropout)
+                    RoPESelfAttentionBlock(
+                        d_model,
+                        n_heads,
+                        d_ff,
+                        dropout=dropout,
+                        use_qk_norm=self.use_qk_norm,
+                        use_rmsnorm=self.use_rmsnorm,
+                    )
                     for _ in range(n_layers)
                 ]
             )
@@ -221,7 +241,9 @@ class SequenceEncoder(nn.Module):
             if self.conformer_kernel_size > 0
             else None
         )
-        self.norm = nn.LayerNorm(d_model)
+        from .binding_interfaces import make_norm_layer
+
+        self.norm: nn.Module = make_norm_layer(d_model, use_rmsnorm=self.use_rmsnorm)
         self.gradient_checkpointing: bool = False
 
     def forward(
@@ -367,6 +389,82 @@ class SequenceEncoder(nn.Module):
         pooled = pooled * has_content.unsqueeze(-1).float()
 
         return pooled, h
+
+
+class MSDualTerminusAdapter(nn.Module):
+    """Lightweight terminus-aware MS adapter branching off a shared pure-RoPE peptide stem.
+
+    Receives per-residue states ``[B, L, d]`` from the shift-equivariant shared ``SequenceEncoder``,
+    injects ``DualTerminusEncoder`` (b/y-ion N/C-terminus coordinates strictly downstream of the
+    shared stem!), runs ``n_layers`` lightweight RoPE self-attention layers, and mean-pools.
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        n_layers: int = 2,
+        n_heads: int = 8,
+        d_ff: Optional[int] = None,
+        dropout: float = 0.1,
+        *,
+        discrete_dual_terminus: bool = False,
+        use_qk_norm: bool = False,
+        use_rmsnorm: bool = False,
+    ) -> None:
+        super().__init__()
+        from .binding_interfaces import (
+            DualTerminusEncoder,
+            RoPESelfAttentionBlock,
+            make_norm_layer,
+        )
+
+        self.d_model = int(d_model)
+        eff_dff = int(d_ff) if d_ff is not None else max(2 * self.d_model, 512)
+        self.dual_term_enc = DualTerminusEncoder(
+            self.d_model,
+            suppress_open_groove=False,
+            discrete_closed_slots=bool(discrete_dual_terminus),
+        )
+        self.in_drop = nn.Dropout(p=dropout)
+        self.layers = nn.ModuleList(
+            [
+                RoPESelfAttentionBlock(
+                    self.d_model,
+                    n_heads,
+                    eff_dff,
+                    dropout=dropout,
+                    use_qk_norm=bool(use_qk_norm),
+                    use_rmsnorm=bool(use_rmsnorm),
+                )
+                for _ in range(max(1, int(n_layers)))
+            ]
+        )
+        self.norm: nn.Module = make_norm_layer(self.d_model, use_rmsnorm=bool(use_rmsnorm))
+
+    def forward(self, states: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        """Transform ``states [B, L, d]`` + ``mask [B, L]`` (1=valid) -> ``pooled [B, d]``."""
+        bs, l_len, _ = states.shape
+        seq_lengths = mask.sum(dim=1)
+        has_content = seq_lengths > 0
+        valid_f = mask.to(dtype=states.dtype).unsqueeze(-1)
+        zeros_open = torch.zeros((bs,), device=states.device, dtype=states.dtype)
+        h = (
+            states
+            + self.dual_term_enc(
+                seq_lengths.to(dtype=torch.long).clamp_min(1),
+                l_len,
+                zeros_open,
+                p_valid=valid_f,
+            )
+        ) * valid_f
+        h = self.in_drop(h)
+        attn_mask = mask == 0
+        attn_mask[:, 0] = attn_mask[:, 0] & has_content
+        for layer in self.layers:
+            h = layer(h, attn_mask)
+        h = self.norm(h)
+        pooled = (h * valid_f).sum(dim=1) / valid_f.sum(dim=1).clamp(min=1.0)
+        return pooled * has_content.to(dtype=pooled.dtype).unsqueeze(-1)
 
 
 class ProjectionHead(nn.Module):

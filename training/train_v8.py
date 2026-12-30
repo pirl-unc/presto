@@ -4854,6 +4854,7 @@ def _classify_v8_param(
     )
     ms_ded_prefixes = (
         "ms_backbone.",
+        "ms_adapter.",
         "ms_seq_encoder.",
         "lab_digestion_head.",
         "ms_biophys_layer.",
@@ -4917,7 +4918,7 @@ def _is_muon_eligible(name: str, p: torch.nn.Parameter, bucket_tag: str, no_wd: 
     if p.ndim != 2 or min(p.shape) < 8:
         return False
     low = name.lower()
-    if "emb" in low or "norm" in low or name.endswith(".bias"):
+    if "emb" in low or "norm" in low or "rbf" in low or name.endswith(".bias"):
         return False
     if name.startswith(
         ("output_types.", "aff_assay_offset", "aff_assay_pep_offset", "teacher_heads.")
