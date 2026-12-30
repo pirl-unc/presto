@@ -382,7 +382,8 @@ def test_arm_b_diffing_recovers_all_biological_patterns_and_drops_noise() -> Non
                 "ELAGIGILTV",
                 "ASMTNMELM",
             ],
-            "mhc_ids": pa.array([[] for _ in range(12)], type=pa.list_(pa.int32())),
+            # NULL inherits sample_id_a's mhc_ids per Hitlist v2 / #288 contract
+            "mhc_ids": pa.array([None for _ in range(12)], type=pa.list_(pa.int32())),
             "perturbation_target": [
                 "B2M",
                 "HLA-DO",

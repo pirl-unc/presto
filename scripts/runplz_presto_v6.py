@@ -2918,6 +2918,8 @@ def run_presto_v6(
     core_relative_pfr_pos: bool = False,
     register_preserving_presentation: bool = False,
     core_relative_recognition: bool = False,
+    mixed_affinity_dispersion: bool = False,
+    apply_curated_band_intervals: bool = False,
     coupled_boltzmann_kd: bool = False,
     boltzmann_kd_residual_bound: float = 0.0,
     boltzmann_em_energy: bool = False,
@@ -3421,6 +3423,10 @@ def run_presto_v6(
         extra_id_cfg["reg_pres"] = True
     if bool(core_relative_recognition):
         extra_id_cfg["core_rel_recog"] = True
+    if bool(mixed_affinity_dispersion):
+        extra_id_cfg["mixed_aff_disp"] = True
+    if bool(apply_curated_band_intervals):
+        extra_id_cfg["band_intervals"] = True
     if int(conformer_kernel_size) > 0:
         extra_id_cfg["conf_k"] = int(conformer_kernel_size)
     if int(aux_every_k_steps) > 1:
@@ -3946,7 +3952,8 @@ def run_presto_v6(
     cap_limits = resolve_pool_cap_limits(pool_cap_mode, sys_ram_gb)
     supp_bind_i: ArrowObservationPool | None = None
     supp_bind_ii: ArrowObservationPool | None = None
-    _aff_q_eps = frozenset(("ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50"))
+    _aff_q_eps = frozenset(("ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50", "affinity_mixed"))
+    _aff_q_method_matched_eps = frozenset(("ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50"))
     _stab_eps = frozenset(("half_life", "koff", "kon", "tm", "td50"))
     xsp_val_rows = read_observations_parquet(paths["xsp_val"])
 
@@ -4044,6 +4051,7 @@ def run_presto_v6(
             max_reference_year=(int(max_reference_year) if int(max_reference_year) > 0 else None),
             include_unknown_reference_year=bool(include_unknown_reference_year),
             il_holdout_modalities=_v2_il_holdout_mods,
+            apply_curated_band_intervals=bool(apply_curated_band_intervals),
             shared_ctx=hl_v2_shared_ctx,
             cache_dir=pool_cache_dir,
         )
@@ -4060,6 +4068,7 @@ def run_presto_v6(
             max_reference_year=(int(max_reference_year) if int(max_reference_year) > 0 else None),
             include_unknown_reference_year=bool(include_unknown_reference_year),
             il_holdout_modalities=_v2_il_holdout_mods,
+            apply_curated_band_intervals=bool(apply_curated_band_intervals),
             shared_ctx=hl_v2_shared_ctx,
             cache_dir=pool_cache_dir,
         )
@@ -4219,6 +4228,26 @@ def run_presto_v6(
         from presto.data.hitlist_v2_loader import (
             extract_nonoverlapping_val_observations,
             load_hitlist_v2_structural_registers,
+            verify_loaded_overlap_sources,
+        )
+        from presto.training.isolated_assay_eval import (
+            DISJOINT_CLASS1_ELUTION_EXCL,
+            DISJOINT_CLASS1_TCELL_EXCL,
+            DISJOINT_CLASS2_BA_EXCL,
+            DISJOINT_CLASS2_ELUTION_EXCL,
+            DISJOINT_CLASS2_TCELL_EXCL,
+        )
+
+        # Fail closed at Step 0 if any external-SoTA overlap archive wasn't loaded in Hitlist
+        verify_loaded_overlap_sources(
+            hl_staged_dir,
+            (
+                *DISJOINT_CLASS1_ELUTION_EXCL,
+                *DISJOINT_CLASS2_ELUTION_EXCL,
+                *DISJOINT_CLASS2_BA_EXCL,
+                *DISJOINT_CLASS1_TCELL_EXCL,
+                *DISJOINT_CLASS2_TCELL_EXCL,
+            ),
         )
 
         structural_registers_val = load_hitlist_v2_structural_registers(
@@ -4239,7 +4268,7 @@ def run_presto_v6(
         )
         v16_nonoverlap_cls2_ba_val: list[Observation] = extract_nonoverlapping_val_observations(
             hl_val.streams.get("class2_quantitative_affinity"),
-            excluded_tool_tags=("netmhciipan_4_3",),
+            excluded_tool_tags=DISJOINT_CLASS2_BA_EXCL,
             max_rows=4_096,
         )
         _a1_va_p = hl_val.streams.get("class1_quantitative_affinity")
@@ -4270,6 +4299,16 @@ def run_presto_v6(
         )
         v16_native_tcell_ii_val: list[Observation] = _sample_native_tcell(
             hl_val.streams.get("class2_tcell_response"), max_rows=3_000
+        )
+        v16_disjoint_tcell_i_val: list[Observation] = extract_nonoverlapping_val_observations(
+            hl_val.streams.get("class1_tcell_response"),
+            excluded_tool_tags=DISJOINT_CLASS1_TCELL_EXCL,
+            max_rows=4_096,
+        )
+        v16_disjoint_tcell_ii_val: list[Observation] = extract_nonoverlapping_val_observations(
+            hl_val.streams.get("class2_tcell_response"),
+            excluded_tool_tags=DISJOINT_CLASS2_TCELL_EXCL,
+            max_rows=8_192,
         )
         if (
             v16_native_stability_val
@@ -4356,6 +4395,8 @@ def run_presto_v6(
         v16_native_cls2_ba_val = []
         v16_native_tcell_i_val = []
         v16_native_tcell_ii_val = []
+        v16_disjoint_tcell_i_val = []
+        v16_disjoint_tcell_ii_val = []
         cys_gate_binders_val = []
         q1_proc_train, q1_proc_val = ArrowObservationPool.from_parquet_train_val(
             paths["q1_cleave"], min_peptide_len=5
@@ -5341,7 +5382,7 @@ def run_presto_v6(
                 def _mk_q1() -> dict[str, np.ndarray]:
                     s1 = build_quant_allele_diff_sampler(
                         bind_i,
-                        quant_endpoints=_aff_q_eps,
+                        quant_endpoints=_aff_q_method_matched_eps,
                         cyclic=bool(cyclic_epoch_sampling),
                         seed=int(seed) + 602,
                     )
@@ -5359,7 +5400,7 @@ def run_presto_v6(
             else:
                 qad_sampler_i = build_quant_allele_diff_sampler(
                     bind_i,
-                    quant_endpoints=_aff_q_eps,
+                    quant_endpoints=_aff_q_method_matched_eps,
                     cyclic=bool(cyclic_epoch_sampling),
                     seed=int(seed) + 602,
                 )
@@ -5371,7 +5412,7 @@ def run_presto_v6(
                 def _mk_q2() -> dict[str, np.ndarray]:
                     s2 = build_quant_allele_diff_sampler(
                         bind_ii,
-                        quant_endpoints=_aff_q_eps,
+                        quant_endpoints=_aff_q_method_matched_eps,
                         cyclic=bool(cyclic_epoch_sampling),
                         seed=int(seed) + 603,
                     )
@@ -5389,7 +5430,7 @@ def run_presto_v6(
             else:
                 qad_sampler_ii = build_quant_allele_diff_sampler(
                     bind_ii,
-                    quant_endpoints=_aff_q_eps,
+                    quant_endpoints=_aff_q_method_matched_eps,
                     cyclic=bool(cyclic_epoch_sampling),
                     seed=int(seed) + 603,
                 )
@@ -5797,8 +5838,13 @@ def run_presto_v6(
     v16_largen_elut_ii_suite: list[dict[str, Any]] = []
     v16_ma_elut_i_suite: list[dict[str, Any]] = []
     v16_ma_elut_ii_suite: list[dict[str, Any]] = []
+    v16_disjoint_elut_i_suite: list[dict[str, Any]] = []
+    v16_disjoint_elut_ii_suite: list[dict[str, Any]] = []
+    v16_disjoint_ma_elut_i_suite: list[dict[str, Any]] = []
+    v16_disjoint_ma_elut_ii_suite: list[dict[str, Any]] = []
     if use_hitlist_4table and (_v16_elut_i_va_p is not None or _v16_elut_ii_va_p is not None):
         from presto.training.isolated_assay_eval import (
+            DISJOINT_ELUTION_SUITE_SPECS,
             build_v16_largen_elution_suite,
             build_v16_multiallele_elution_suite,
         )
@@ -5837,9 +5883,39 @@ def run_presto_v6(
             k_neg=99,
             seed=int(seed) + 404,
         )
+        v16_disjoint_elut_i_suite = build_v16_largen_elution_suite(
+            _v16_elut_i_va_p, otf, **DISJOINT_ELUTION_SUITE_SPECS["sa_i"]
+        )
+        v16_disjoint_elut_ii_suite = build_v16_largen_elution_suite(
+            _v16_elut_ii_va_p, otf, **DISJOINT_ELUTION_SUITE_SPECS["sa_ii"]
+        )
+        v16_disjoint_ma_elut_i_suite = build_v16_multiallele_elution_suite(
+            _v16_elut_i_va_p, otf, **DISJOINT_ELUTION_SUITE_SPECS["ma_i"]
+        )
+        v16_disjoint_ma_elut_ii_suite = build_v16_multiallele_elution_suite(
+            _v16_elut_ii_va_p, otf, **DISJOINT_ELUTION_SUITE_SPECS["ma_ii"]
+        )
         _v16_elut_i_va_p = None
         _v16_elut_ii_va_p = None
         gc.collect()
+        if v16_disjoint_elut_i_suite or v16_disjoint_elut_ii_suite:
+            print(
+                f"[v6] Staged Disjoint v16 SA elution val suites (0% ext-SoTA, 1:99): "
+                f"Class I={sum(len(x['positives']) for x in v16_disjoint_elut_i_suite):,} pos/"
+                f"{len(v16_disjoint_elut_i_suite)}al, "
+                f"Class II={sum(len(x['positives']) for x in v16_disjoint_elut_ii_suite):,} pos/"
+                f"{len(v16_disjoint_elut_ii_suite)}al",
+                flush=True,
+            )
+        if v16_disjoint_ma_elut_i_suite or v16_disjoint_ma_elut_ii_suite:
+            print(
+                f"[v6] Staged Disjoint v16 MA elution val suites (0% ext-SoTA, 1:99): "
+                f"Class I={sum(len(x['positives']) for x in v16_disjoint_ma_elut_i_suite):,} pos/"
+                f"{len(v16_disjoint_ma_elut_i_suite)}bags, "
+                f"Class II={sum(len(x['positives']) for x in v16_disjoint_ma_elut_ii_suite):,} pos/"
+                f"{len(v16_disjoint_ma_elut_ii_suite)}bags",
+                flush=True,
+            )
         if v16_largen_elut_i_suite or v16_largen_elut_ii_suite:
             n_p1 = sum(len(x["positives"]) for x in v16_largen_elut_i_suite)
             n_p2 = sum(len(x["positives"]) for x in v16_largen_elut_ii_suite)
@@ -5994,6 +6070,7 @@ def run_presto_v6(
             core_relative_pfr_pos=bool(core_relative_pfr_pos),
             register_preserving_presentation=bool(register_preserving_presentation),
             core_relative_recognition=bool(core_relative_recognition),
+            mixed_affinity_dispersion=bool(mixed_affinity_dispersion),
             conformer_kernel_size=int(conformer_kernel_size),
             enable_identity_heads=not bool(use_streamlined_groove_surface),
             enable_teacher_heads=bool(enable_teacher_heads or float(teacher_distill_weight) > 0.0),
@@ -7903,6 +7980,53 @@ def run_presto_v6(
                                 f"loc={ma2_nat.get('locus_resp_share')}",
                                 flush=True,
                             )
+                if is_v8 and (v16_disjoint_tcell_i_val or v16_disjoint_tcell_ii_val):
+                    from presto.training.isolated_assay_eval import evaluate_native_tcell_panel
+
+                    if v16_disjoint_tcell_i_val:
+                        tc1_disj = evaluate_native_tcell_panel(
+                            model, v16_disjoint_tcell_i_val, batch_size=256
+                        )
+                        if tc1_disj:
+                            v_rec["v16_disjoint_tcell_i_val"] = tc1_disj
+                    if v16_disjoint_tcell_ii_val:
+                        tc2_disj = evaluate_native_tcell_panel(
+                            model, v16_disjoint_tcell_ii_val, batch_size=256
+                        )
+                        if tc2_disj:
+                            v_rec["v16_disjoint_tcell_ii_val"] = tc2_disj
+                if is_v8 and (v16_disjoint_elut_i_suite or v16_disjoint_elut_ii_suite):
+                    from presto.training.isolated_assay_eval import evaluate_largen_elution_suite
+
+                    if v16_disjoint_elut_i_suite:
+                        el1_disj = evaluate_largen_elution_suite(
+                            model, v16_disjoint_elut_i_suite, batch_size=1024
+                        )
+                        if el1_disj:
+                            v_rec["v16_disjoint_elution_i_val"] = el1_disj
+                    if v16_disjoint_elut_ii_suite:
+                        el2_disj = evaluate_largen_elution_suite(
+                            model, v16_disjoint_elut_ii_suite, batch_size=1024
+                        )
+                        if el2_disj:
+                            v_rec["v16_disjoint_elution_ii_val"] = el2_disj
+                if is_v8 and (v16_disjoint_ma_elut_i_suite or v16_disjoint_ma_elut_ii_suite):
+                    from presto.training.isolated_assay_eval import (
+                        evaluate_multiallele_elution_suite,
+                    )
+
+                    if v16_disjoint_ma_elut_i_suite:
+                        ma1_disj = evaluate_multiallele_elution_suite(
+                            model, v16_disjoint_ma_elut_i_suite, batch_size=512
+                        )
+                        if ma1_disj:
+                            v_rec["v16_disjoint_multiallele_elution_i_val"] = ma1_disj
+                    if v16_disjoint_ma_elut_ii_suite:
+                        ma2_disj = evaluate_multiallele_elution_suite(
+                            model, v16_disjoint_ma_elut_ii_suite, batch_size=512
+                        )
+                        if ma2_disj:
+                            v_rec["v16_disjoint_multiallele_elution_ii_val"] = ma2_disj
                 if is_v8 and structural_registers_val:
                     from presto.training.train_v8 import evaluate_v8_structural_registers
 
@@ -8125,7 +8249,8 @@ def run_presto_v6(
         "observed_gpu": gpu_name,
         "vram_gb": round(vram_gb, 2),
         "size_preset": size_preset,
-        "model_config": arch_dims,
+        "model_config": asdict(model_cfg) if is_v8 else arch_dims,
+        "arch_dims": arch_dims,
         "params": n_params,
         "steps": steps,
         "batch_size": batch_size,
@@ -8235,6 +8360,8 @@ def main(
     core_relative_pfr_pos: bool = False,
     register_preserving_presentation: bool = False,
     core_relative_recognition: bool = False,
+    mixed_affinity_dispersion: bool = False,
+    apply_curated_band_intervals: bool = False,
     coupled_boltzmann_kd: bool = False,
     boltzmann_kd_residual_bound: float = 0.0,
     boltzmann_em_energy: bool = False,
@@ -8446,6 +8573,8 @@ def main(
         core_relative_pfr_pos=core_relative_pfr_pos,
         register_preserving_presentation=register_preserving_presentation,
         core_relative_recognition=core_relative_recognition,
+        mixed_affinity_dispersion=mixed_affinity_dispersion,
+        apply_curated_band_intervals=apply_curated_band_intervals,
         coupled_boltzmann_kd=coupled_boltzmann_kd,
         boltzmann_kd_residual_bound=boltzmann_kd_residual_bound,
         boltzmann_em_energy=boltzmann_em_energy,

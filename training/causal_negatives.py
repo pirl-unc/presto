@@ -32,7 +32,9 @@ from typing import Iterable, Sequence
 from ..data.modular import Context, MHCInput, Observation, TCellTrack
 from ..data.ms_equivalence import il_key
 
-_QUANT_BINDING_ENDPOINTS = frozenset({"ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50"})
+_QUANT_BINDING_ENDPOINTS = frozenset(
+    {"ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50", "affinity_mixed"}
+)
 
 
 def _mhc_groove_key(mhc: MHCInput) -> tuple[str, str, str]:

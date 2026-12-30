@@ -389,9 +389,16 @@ class CoreRelativePositionEncoder(nn.Module):
 class DualTerminusEncoder(nn.Module):
     """Openness-gated dual-terminus positional encoder for peptide tokens (#232)."""
 
-    def __init__(self, d_model: int, *, suppress_open_groove: bool = False) -> None:
+    def __init__(
+        self,
+        d_model: int,
+        *,
+        suppress_open_groove: bool = False,
+        discrete_closed_slots: bool = False,
+    ) -> None:
         super().__init__()
         self.suppress_open_groove = bool(suppress_open_groove)
+        self.discrete_closed_slots = bool(discrete_closed_slots)
         out_closed = nn.Linear(d_model, d_model)
         out_open = nn.Linear(d_model, d_model)
         self.proj_closed = nn.Sequential(nn.Linear(7, d_model), nn.GELU(), out_closed)
@@ -401,6 +408,18 @@ class DualTerminusEncoder(nn.Module):
         nn.init.zeros_(out_closed.bias)
         nn.init.normal_(out_open.weight, std=0.05)
         nn.init.zeros_(out_open.bias)
+        if self.discrete_closed_slots:
+            # High-resolution closed-groove N-term (P1..P6, P7+), C-term (PΩ..PΩ-5, PΩ-6+),
+            # and peptide-length (<8, 8..14, >=15) orthogonal embeddings (exact 0 on Class II).
+            self.closed_n_slot_emb: nn.Embedding | None = nn.Embedding(7, d_model)
+            self.closed_c_slot_emb: nn.Embedding | None = nn.Embedding(7, d_model)
+            self.closed_len_emb: nn.Embedding | None = nn.Embedding(9, d_model)
+            for emb_m in (self.closed_n_slot_emb, self.closed_c_slot_emb, self.closed_len_emb):
+                nn.init.normal_(emb_m.weight, std=0.05)
+        else:
+            self.closed_n_slot_emb = None
+            self.closed_c_slot_emb = None
+            self.closed_len_emb = None
 
     def forward(
         self,
@@ -413,15 +432,31 @@ class DualTerminusEncoder(nn.Module):
         """Return openness-gated dual-terminus embedding ``[P, L, d]``."""
         dt = p_valid.dtype
         feats = compute_dual_terminus_features(pep_lens, max_p, dtype=dt)
+        closed_emb = self.proj_closed(feats)
+        if (
+            self.closed_n_slot_emb is not None
+            and self.closed_c_slot_emb is not None
+            and self.closed_len_emb is not None
+        ):
+            pos = get_cached_arange(max_p, device=pep_lens.device, dtype=torch.long).unsqueeze(0)
+            dn_idx = pos.clamp(0, 6).expand(pep_lens.size(0), max_p)
+            dc_idx = (pep_lens.unsqueeze(1) - 1 - pos).clamp(0, 6)
+            len_idx = (pep_lens - 7).clamp(0, 8)
+            closed_emb = (
+                closed_emb
+                + self.closed_n_slot_emb(dn_idx).to(dtype=dt)
+                + self.closed_c_slot_emb(dc_idx).to(dtype=dt)
+                + self.closed_len_emb(len_idx).to(dtype=dt).unsqueeze(1)
+            )
         oa = open_prob_pair.to(dtype=dt).view(-1, 1, 1)
         if self.suppress_open_groove:
             # Never bake N/C-terminal absolute coordinates into open-groove Class II peptides:
             # smooth deadzone suppresses terminus encoding to exact 0.0 for oa >= 0.85 while
             # keeping full closed-groove Class I terminus coordinates for oa <= 0.15.
             open_gate = ((oa - 0.15) / 0.70).clamp(0.0, 1.0)
-            emb = (1.0 - open_gate) * self.proj_closed(feats)
+            emb = (1.0 - open_gate) * closed_emb
         else:
-            emb = (1.0 - oa) * self.proj_closed(feats) + oa * self.proj_open(feats)
+            emb = (1.0 - oa) * closed_emb + oa * self.proj_open(feats)
         return emb * p_valid
 
 

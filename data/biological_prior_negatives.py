@@ -56,7 +56,9 @@ from typing import Callable, Mapping, Sequence
 from .modular import ContextAssertion, MHCInput, Observation
 from .modular_context import is_supported_gene_perturbation, supported_perturbation_genes
 
-_QUANT_BINDING_ENDPOINTS = frozenset({"ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50"})
+_QUANT_BINDING_ENDPOINTS = frozenset(
+    {"ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50", "affinity_mixed"}
+)
 _BINARY_ENDPOINTS = frozenset({"tcell_response", "elution_observation", "qualitative_binding"})
 _SUPPORTED_SWAP_ENDPOINTS = _QUANT_BINDING_ENDPOINTS | _BINARY_ENDPOINTS
 _HYDROPHOBIC_AA = frozenset("AILMFWV")

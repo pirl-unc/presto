@@ -430,14 +430,20 @@ def _ensemble_candidates(
         k: _ensemble_mean([b[k] for b in batches]) if first[k] is not None else None
         for k in ("c_pres_mu", "c_pres_phys", "c_obs_mu")
     }
+    locus_b = (
+        _ensemble_mean([b["c_pres_locus_bias"] for b in batches])
+        if first.get("c_pres_locus_bias") is not None
+        else None
+    )
     scores = result["c_pres_mu"]
     weights = None
     if scores is not None and scores.numel():
         counts = torch.tensor([end - start for start, end in spans], device=scores.device)
         segments = torch.repeat_interleave(counts, output_size=scores.numel())
-        _, weights = _aggregate_allele_bag_logits(scores, segments, len(spans), counts, mode)
+        agg_scores = scores + locus_b if locus_b is not None else scores
+        _, weights = _aggregate_allele_bag_logits(agg_scores, segments, len(spans), counts, mode)
         weights = weights.to(scores.dtype)
-    return {**result, "c_pres_weights": weights}
+    return {**result, "c_pres_locus_bias": locus_b, "c_pres_weights": weights}
 
 
 class PrestoV8Ensemble(nn.Module):

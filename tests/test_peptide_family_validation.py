@@ -568,3 +568,161 @@ def test_build_v2_pmhc_peptide_family_panel_end_to_end(tmp_path: Path) -> None:
     saved_tbl = pq.read_table(out_dir / "peptide_family_val_panel.parquet")
     assert "panel_role" in saved_tbl.schema.names
     assert (out_dir / "expansion_manifest.json").is_file()
+
+    # Untagged legacy canonical rows MUST fail closed, while audited Hitlist v2 rows verify disjoint
+    by_id = {
+        row["record_id"]: row["is_external_predictor_disjoint"] for row in saved_tbl.to_pylist()
+    }
+    assert by_id["canon_val_1"] is False
+    # Audited Hitlist v2 row with empty training_set_overlap MUST be verified disjoint!
+    rec_rows = [row for row in saved_tbl.to_pylist() if row["panel_role"] == "recovered"]
+    assert len(rec_rows) == 1 and rec_rows[0]["is_external_predictor_disjoint"] is True
+
+
+def test_fail_closed_external_overlap_and_schema_sanity_guards(tmp_path: Path) -> None:
+    """Verify Presto fails closed on unaudited overlap sources, missing columns & n<=100 panels."""
+    import pyarrow as pa
+    import pytest
+
+    from presto.data.hitlist_v2_loader import (
+        extract_nonoverlapping_val_observations,
+        verify_loaded_overlap_sources,
+    )
+    from presto.data.peptide_family_validation import (
+        CandidateMeasurement,
+        _format_overlap_provenance,
+    )
+    from presto.training.isolated_assay_eval import (
+        require_parquet_columns,
+        validate_headline_disjoint_panel,
+    )
+
+    # 1. Tri-state overlap provenance fails closed on unchecked/empty strings
+    assert _format_overlap_provenance(None, audited=False) == "unknown_unchecked"
+    assert _format_overlap_provenance([], audited=False) == "unknown_unchecked"
+    assert _format_overlap_provenance([], audited=True) == "none"
+    assert _format_overlap_provenance(["netmhciipan_4_3"], audited=True) == "netmhciipan_4_3"
+
+    c_unchecked = CandidateMeasurement(
+        record_id="legacy_1",
+        peptide="PKYVKQNTLKLAT",
+        mhc_class="II",
+        mhc_chain1="G1",
+        mhc_chain2="G2",
+        mhc_label="HLA-DRB1*01:01",
+        endpoint="ic50",
+        value=50.0,
+        qualifier="=",
+        unit="nM",
+        assay_method="purified/competitive/radioactivity",
+        study_id="pmid:1",
+        training_set_overlap="",
+    )
+    assert c_unchecked.is_external_predictor_disjoint() is False
+
+    c_verified = CandidateMeasurement(
+        record_id="v16_1",
+        peptide="PKYVKQNTLKLAT",
+        mhc_class="II",
+        mhc_chain1="G1",
+        mhc_chain2="G2",
+        mhc_label="HLA-DRB1*01:01",
+        endpoint="ic50",
+        value=50.0,
+        qualifier="=",
+        unit="nM",
+        assay_method="purified/competitive/radioactivity",
+        study_id="pmid:2",
+        training_set_overlap="none",
+    )
+    assert c_verified.is_external_predictor_disjoint() is True
+
+    # 2. Manifest overlap-source verifier fails closed on unfetched/unknown/zero-peptide tools
+    (tmp_path / "manifest.json").write_text(
+        json.dumps(
+            {
+                "training_set_overlap_sources": {
+                    "netmhcpan_4_2": {"status": "loaded", "n_unique_peptides": 456928},
+                    "mhcprime": {"status": "not_fetched", "n_unique_peptides": 0},
+                    "broken_empty": {"status": "loaded", "n_unique_peptides": 0},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    verified = verify_loaded_overlap_sources(tmp_path, ["netmhcpan_4_2"])
+    assert "netmhcpan_4_2" in verified
+    with pytest.raises(ValueError, match="mhcprime"):
+        verify_loaded_overlap_sources(tmp_path, ["netmhcpan_4_2", "mhcprime"])
+    with pytest.raises(ValueError, match="bigmhc_im"):
+        verify_loaded_overlap_sources(tmp_path, ["bigmhc_im"])
+    with pytest.raises(ValueError, match="broken_empty"):
+        verify_loaded_overlap_sources(tmp_path, ["broken_empty"])
+
+    # 3. extract_nonoverlapping_val_observations fails closed when table lacks training_set_overlap
+    class _StubPool:
+        def __init__(self, tbl: pa.Table) -> None:
+            self._row_store = type("S", (), {"_table": tbl})()
+            self._indices = None
+
+        def __len__(self) -> int:
+            return self._row_store._table.num_rows
+
+    stub_no_ov = _StubPool(pa.table({"peptide": ["GILGFVFTL"]}))
+    with pytest.raises(ValueError, match="training_set_overlap"):
+        extract_nonoverlapping_val_observations(stub_no_ov, excluded_tool_tags=("netmhcpan_4_2",))
+
+    # 4. Schema guard catches misspelled columns (e.g. value vs value_nm) immediately
+    tbl_pf = pa.table({"value_nm": [100.0], "is_external_predictor_disjoint": [True]})
+    require_parquet_columns(tbl_pf, ["value_nm", "is_external_predictor_disjoint"])
+    with pytest.raises(ValueError, match="missing required column"):
+        require_parquet_columns(tbl_pf, ["value", "is_external_predictor_disjoint"])
+
+    # 5. Headline gate strictly enforces >100 samples AND verified external disjointness
+    ok_h, _ = validate_headline_disjoint_panel(
+        "cls2_radio", n_samples=404, external_disjoint_verified=True
+    )
+    assert ok_h is True
+    bad_n, msg_n = validate_headline_disjoint_panel(
+        "hl74", n_samples=74, external_disjoint_verified=True
+    )
+    assert bad_n is False and ">100" in msg_n
+    bad_100, _ = validate_headline_disjoint_panel(
+        "exact100", n_samples=100, external_disjoint_verified=True
+    )
+    assert bad_100 is False
+    bad_ov, msg_ov = validate_headline_disjoint_panel(
+        "canon_ic50", n_samples=1170, external_disjoint_verified=False
+    )
+    assert bad_ov is False and "disjoint" in msg_ov
+
+    # 6. ArrowObservationPool & ArrowPoolView expose _row_store._table columns (mhc_ids,
+    # training_set_overlap) accurately under arbitrary index slices so disjoint elution suites
+    # NEVER silently fall back to Observation.provenance!
+    import numpy as np
+
+    from presto.data.arrow_pool import ArrowObservationPool
+
+    tbl_el = pa.table(
+        {
+            "peptide": ["GILGFVFTL", "NLVPMVATV", "GLCTLVAML"],
+            "mhc_ids": [[1], [1], [2]],
+            "training_set_overlap": [["netmhcpan_4_2"], [], ["mhcflurry_2_3"]],
+        }
+    )
+    rs = type("RS", (), {"_table": tbl_el})()
+    pool = ArrowObservationPool(
+        row_store=rs,  # type: ignore[arg-type]
+        indices=np.asarray([2, 1], dtype=np.int32),
+        columns={"peptide": pa.array(["GLCTLVAML", "NLVPMVATV"])},
+        mhc_catalog_objs=None,
+        mhc_catalog_dicts=None,
+    )
+    assert pool.has_column("mhc_ids") is True
+    assert pool.has_column("training_set_overlap") is True
+    assert pool.column_pylist("mhc_ids") == [[2], [1]]
+    assert pool.column_pylist("training_set_overlap") == [["mhcflurry_2_3"], []]
+    view = pool.view([1])
+    assert view.has_column("mhc_ids") is True
+    assert view.column_pylist("mhc_ids") == [[1]]
+    assert view.column_pylist("training_set_overlap") == [[]]

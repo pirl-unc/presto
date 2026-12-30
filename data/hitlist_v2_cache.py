@@ -26,7 +26,7 @@ import uuid
 
 import numpy as np
 
-CACHE_SCHEMA_VERSION = "hitlist_v2_ipc_cache_v2"
+CACHE_SCHEMA_VERSION = "hitlist_v2_ipc_cache_v3"
 
 
 def resolve_default_pool_cache_dir(volume_root: Path | None = None) -> Path | None:
@@ -105,6 +105,9 @@ def compute_hitlist_v2_cache_key(
             ),
             "il_holdout_val_mod": int(getattr(policy, "il_holdout_val_mod", 10)),
             "infer_panel_censoring": bool(getattr(policy, "infer_panel_censoring", True)),
+            "apply_curated_band_intervals": bool(
+                getattr(policy, "apply_curated_band_intervals", False)
+            ),
         },
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")

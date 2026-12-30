@@ -45,7 +45,7 @@ from .allele_swap import AlleleSwapGroup, flatten_allele_swap_pairs
 from .apc_contrasts import QUANT_CONTRAST_KEY
 from .famo import FAMOBalancer
 
-_AFFINITY_EPS = frozenset({"ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50"})
+_AFFINITY_EPS = frozenset({"ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50", "affinity_mixed"})
 _STABILITY_EPS = frozenset({"half_life", "koff", "kon", "tm", "td50"})
 _STABILITY_CELSIUS_EPS = frozenset({"tm", "td50"})
 _STABILITY_CELSIUS_SCALE = 0.1  # 10 C == 1.0 log10 unit in SmoothL1 loss

@@ -4,7 +4,7 @@
   "project": "lccc-rubinsteyn-vincent-labs",
   "bucket_uri": "gs://presto-experiments-357760984037",
   "run_prefix_uri": "gs://presto-experiments-357760984037/runs/2026-12-29_1745_antigravity_pos-enc-core-rel-250step",
-  "git_commit": "2c890984f7acded0fa6299b3407e6de79b37040a",
+  "git_commit": "39eea4dc01d6c0b1468fc893d7a60d0302aa9177",
   "requested_gpu": "H100",
   "machine_type": "a3-highgpu-1g",
   "provisioning_model": "FLEX_START",
@@ -562,5 +562,5 @@
       }
     }
   },
-  "package_sha256": "0b32861ad740f4a1686c5b8b682c7a02b755e0c9bb014bc29452a9098cfafde6"
+  "package_sha256": "05eab906adfd8361a9b729cf7562705b8465a267094f58f0157d5e630b9829e6"
 }

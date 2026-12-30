@@ -138,6 +138,7 @@ ENDPOINTS = {
     "ec50": Endpoint("pmhc", "nM", True, register_direction=-1),
     "kd_via_ic50": Endpoint("pmhc", "nM", True, register_direction=-1),
     "kd_via_ec50": Endpoint("pmhc", "nM", True, register_direction=-1),
+    "affinity_mixed": Endpoint("pmhc", "nM", True, register_direction=-1),
     "koff": Endpoint("pmhc", "1/s", True, register_direction=-1),
     "kon": Endpoint("pmhc", "1/(M*s)", True),
     "half_life": Endpoint("pmhc", "min", True),

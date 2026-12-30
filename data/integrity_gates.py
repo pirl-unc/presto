@@ -65,6 +65,7 @@ PHYSICAL_CALIBRATED_ENDPOINTS: frozenset[str] = frozenset(
         "ec50",
         "kd_via_ic50",
         "kd_via_ec50",
+        "affinity_mixed",
         "tap_ic50",
         "half_life",
         "koff",

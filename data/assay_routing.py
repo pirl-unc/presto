@@ -48,6 +48,7 @@ QUANT_AFFINITY_RAW_ENDPOINTS: frozenset[str] = frozenset(
         "kd_via_ic50",
         "kd_via_ec50",
         "mhc_binding_ic50",
+        "affinity_mixed",
     }
 )
 
@@ -69,6 +70,7 @@ BINDING_ENDPOINT_MAP: dict[str, str] = {
     "ic50": "ic50",
     "mhc_binding_ic50": "ic50",
     "mixed_molar_affinity": "ic50",
+    "affinity_mixed": "affinity_mixed",
     "kd": "kd",
     "ec50": "ec50",
     "kd_ic50": "kd_via_ic50",

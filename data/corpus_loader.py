@@ -296,7 +296,7 @@ def _infer_stream_name(
         return "peptide_mhc_stability"
     if ep == "qualitative_binding":
         return "class2_qualitative_binding" if cls == "II" else "class1_qualitative_binding"
-    if ep in ("ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50"):
+    if ep in ("ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50", "affinity_mixed"):
         return "class2_quantitative_affinity" if cls == "II" else "class1_quantitative_affinity"
     if ep in ("tcr_binding", "tcr_response"):
         return "paired_tcr_recognition"
@@ -607,6 +607,7 @@ def _build_columnar_arrow_pool(
             "ec50",
             "kd_via_ic50",
             "kd_via_ec50",
+            "affinity_mixed",
             "tap_ic50",
             "half_life",
             "koff",
@@ -965,6 +966,7 @@ _PHYSICAL_MEASUREMENT_ENDPOINTS: frozenset[str] = frozenset(
         "ec50",
         "kd_via_ic50",
         "kd_via_ec50",
+        "affinity_mixed",
         "tap_ic50",
         "half_life",
         "koff",
@@ -2370,6 +2372,7 @@ def load_hitlist_unified_export(
     compute_rank_gauss_scores: bool = False,
     il_holdout_modalities: Iterable[str] = (),
     il_holdout_val_mod: int = 10,
+    apply_curated_band_intervals: bool = False,
     shared_ctx: Any | None = None,
     cache_dir: str | Path | None = None,
 ) -> HitlistUnifiedExport:
@@ -2425,6 +2428,7 @@ def load_hitlist_unified_export(
             compute_rank_gauss_scores=bool(compute_rank_gauss_scores),
             il_holdout_modalities=tuple(str(m) for m in il_holdout_modalities),
             il_holdout_val_mod=int(il_holdout_val_mod),
+            apply_curated_band_intervals=bool(apply_curated_band_intervals),
         )
         return load_hitlist_v2_release(
             d,

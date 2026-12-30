@@ -8,13 +8,185 @@ wildly different base rates) by reporting pure isolated assay slices alongside p
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 import math
 from typing import Any
 
 import numpy as np
 
 from ..data.modular import ENDPOINTS, observation_target
+
+#: Canonical external-predictor training-set overlap exclusions for strictly mutually-disjoint
+#: Hitlist v16 validation panels (0% Presto training overlap AND 0% external SoTA overlap).
+DISJOINT_CLASS1_ELUTION_EXCL: tuple[str, ...] = (
+    "netmhcpan_4_2",
+    "mhcflurry_2_3",
+    "mhcflurry_2_0",
+    "mhcflurry_1",
+    "hlapollo",
+)
+DISJOINT_CLASS2_ELUTION_EXCL: tuple[str, ...] = ("netmhciipan_4_3",)
+DISJOINT_CLASS1_BA_EXCL: tuple[str, ...] = (
+    "netmhcpan_4_2",
+    "mhcflurry_2_3",
+    "mhcflurry_2_0",
+    "mhcflurry_1",
+    "kim2014",
+)
+DISJOINT_CLASS2_BA_EXCL: tuple[str, ...] = ("netmhciipan_4_3",)
+DISJOINT_CLASS1_TCELL_EXCL: tuple[str, ...] = (
+    "netmhcpan_4_2",
+    "mhcflurry_2_3",
+    "mhcflurry_2_0",
+    "mhcflurry_1",
+    "tlimm_2024",
+)
+DISJOINT_CLASS2_TCELL_EXCL: tuple[str, ...] = ("netmhciipan_4_3",)
+
+#: Fixed canonical seeds for mutually-disjoint elution decoy sampling so multi-seed runs and
+#: pinned external SoTA baselines always evaluate the exact same peptide/decoy sets.
+DISJOINT_ELUTION_SEEDS: dict[str, int] = {
+    "sa_i": 202612291,
+    "sa_ii": 202612292,
+    "ma_i": 202612293,
+    "ma_ii": 202612294,
+}
+
+#: Single source of truth for mutually-disjoint Hitlist v16 elution validation suites
+#: (every suite strictly >100 positives, 0% Presto train overlap, 0% external SoTA overlap).
+DISJOINT_ELUTION_SUITE_SPECS: dict[str, dict[str, Any]] = {
+    "sa_i": {
+        "max_alleles": 12,
+        "max_pos_per_allele": 80,
+        "min_pos_per_allele": 15,
+        "min_len": 8,
+        "max_len": 14,
+        "k_neg": 99,
+        "seed": DISJOINT_ELUTION_SEEDS["sa_i"],
+        "excluded_tool_tags": DISJOINT_CLASS1_ELUTION_EXCL,
+        "human_only": True,
+        "classical_only": True,
+    },
+    "sa_ii": {
+        "max_alleles": 12,
+        "max_pos_per_allele": 60,
+        "min_pos_per_allele": 15,
+        "min_len": 9,
+        "max_len": 30,
+        "k_neg": 99,
+        "seed": DISJOINT_ELUTION_SEEDS["sa_ii"],
+        "excluded_tool_tags": DISJOINT_CLASS2_ELUTION_EXCL,
+        "human_only": True,
+    },
+    "ma_i": {
+        "max_bags": 6,
+        "max_pos_per_bag": 40,
+        "min_pos_per_bag": 30,
+        "min_len": 8,
+        "max_len": 14,
+        "max_alleles": 12,
+        "k_neg": 99,
+        "seed": DISJOINT_ELUTION_SEEDS["ma_i"],
+        "excluded_tool_tags": DISJOINT_CLASS1_ELUTION_EXCL,
+        "human_only": True,
+    },
+    "ma_ii": {
+        "max_bags": 8,
+        "max_pos_per_bag": 150,
+        "min_pos_per_bag": 20,
+        "min_len": 9,
+        "max_len": 30,
+        "max_alleles": 24,
+        "k_neg": 99,
+        "seed": DISJOINT_ELUTION_SEEDS["ma_ii"],
+        "excluded_tool_tags": DISJOINT_CLASS2_ELUTION_EXCL,
+        "human_only": True,
+    },
+}
+
+
+#: Minimum sample/positive count strictly required for any headline validation panel (>100).
+HEADLINE_MIN_SAMPLES: int = 101
+
+
+def require_parquet_columns(
+    table: Any,
+    required_columns: Iterable[str],
+    *,
+    context: str = "parquet table",
+) -> None:
+    """Fail loudly if any required column is missing from an Arrow table (prevents 0-row typos)."""
+    names = set(getattr(table, "column_names", None) or getattr(table.schema, "names", ()))
+    missing = sorted(set(required_columns) - names)
+    if missing:
+        raise ValueError(
+            f"{context} is missing required column(s): {missing}; available={sorted(names)}"
+        )
+
+
+def validate_headline_disjoint_panel(
+    panel_name: str,
+    *,
+    n_samples: int,
+    external_disjoint_verified: bool,
+    min_samples: int = HEADLINE_MIN_SAMPLES,
+) -> tuple[bool, str]:
+    """Return ``(eligible, reason)`` enforcing >100 samples AND verified external disjointness."""
+    if not external_disjoint_verified:
+        return False, f"{panel_name}: not verified disjoint from external SoTA training archive"
+    if int(n_samples) < int(min_samples):
+        return (
+            False,
+            f"{panel_name}: n={int(n_samples)} < {int(min_samples)} (requires >100 samples)",
+        )
+    return True, "ok"
+
+
+def _overlap_tags_hit(raw_tags: Any, excl_set: set[str]) -> bool:
+    """Return True if ``raw_tags`` hits any excluded external-predictor tag (or ``'*'``)."""
+    if not excl_set or raw_tags is None:
+        return False
+    if isinstance(raw_tags, str):
+        tags = [
+            t.strip().lower()
+            for t in raw_tags.split(",")
+            if t.strip() and t.strip().lower() not in ("none", "no_overlap", "disjoint")
+        ]
+    elif isinstance(raw_tags, Iterable):
+        tags = [
+            str(t).strip().lower()
+            for t in raw_tags
+            if str(t).strip() and str(t).strip().lower() not in ("none", "no_overlap", "disjoint")
+        ]
+    else:
+        return False
+    if not tags:
+        return False
+    if "*" in excl_set:
+        return True
+    return any(t in excl_set for t in tags)
+
+
+def _is_human_mhc(mhc_obj: Any) -> bool:
+    sp = str(getattr(mhc_obj, "species", None) or "").strip().lower()
+    if sp in ("human", "homo sapiens", "homo_sapiens"):
+        return True
+    prov = getattr(mhc_obj, "provenance", None) or {}
+    al = str(
+        prov.get("allele") or prov.get("mhc_name") or getattr(mhc_obj, "name", None) or ""
+    ).upper()
+    return al.startswith("HLA-")
+
+
+def _is_classical_human_mhc(mhc_obj: Any) -> bool:
+    """Return True for classical polymorphic HLA-A/B/C/DR/DQ/DP (excludes HLA-E/F/G/H Ib)."""
+    if not _is_human_mhc(mhc_obj):
+        return False
+    prov = getattr(mhc_obj, "provenance", None) or {}
+    al = str(
+        prov.get("allele") or prov.get("mhc_name") or getattr(mhc_obj, "name", None) or ""
+    ).upper()
+    return any(tok in al for tok in ("HLA-A*", "HLA-B*", "HLA-C*", "HLA-DR", "HLA-DQ", "HLA-DP"))
 
 
 def _safe_spearman(y: np.ndarray, p: np.ndarray) -> float | None:
@@ -72,6 +244,7 @@ def compute_isolated_affinity_metrics(
     pred_log10_nm: np.ndarray,
     *,
     cutoff_nm: float = 500.0,
+    exclude_mixed: bool = True,
 ) -> dict[str, dict[str, Any]]:
     """Compute exact & censored metrics isolated by (mhc_class, endpoint, mechanism, detector)."""
     cutoff_log10 = math.log10(float(cutoff_nm))
@@ -82,12 +255,34 @@ def compute_isolated_affinity_metrics(
         ep = row.endpoint
         if row.value is None or ep not in ENDPOINTS or ENDPOINTS[ep].unit != "nM":
             continue
+        if exclude_mixed and ep == "affinity_mixed":
+            continue
         cls = _mhc_class_of(row)
         mech, det = _assay_mech_det(row)
         key = f"{cls}__{ep}__{mech}__{det}"
         q = row.qualifier
         y_l10 = observation_target(row)
         p_val = float(pred)
+
+        prov = getattr(row, "provenance", None) or {}
+        raw_vlo = prov.get("value_low")
+        raw_vhi = prov.get("value_high")
+        has_vlo = raw_vlo is not None and not isinstance(raw_vlo, bool) and float(raw_vlo) > 0.0
+        has_vhi = raw_vhi is not None and not isinstance(raw_vhi, bool) and float(raw_vhi) > 0.0
+        is_interval = (
+            has_vlo
+            or has_vhi
+            or str(prov.get("measurement_resolution") or "").strip().lower()
+            in ("interval", "interval_left_outer", "interval_right_outer")
+        )
+        if is_interval:
+            # Exclude category/band edges from point-only regression/rank (#1837/#1838);
+            # include in binary <=cutoff_nm only when the entire interval lies on one side.
+            if has_vhi and float(raw_vhi) <= float(cutoff_nm):
+                cens_groups[key].append((1, p_val))
+            elif has_vlo and float(raw_vlo) > float(cutoff_nm):
+                cens_groups[key].append((0, p_val))
+            continue
 
         if q == "=":
             exact_groups[key].append((y_l10, p_val))
@@ -679,6 +874,61 @@ def evaluate_nonoverlap_binding_panel(
             }
     if det_summary:
         res["by_detector"] = det_summary
+    by_assay: dict[str, list[int]] = {}
+    by_assay_all: dict[str, list[int]] = {}
+    for i, r in enumerate(valid):
+        ep = str(getattr(r, "endpoint", None) or "unknown").strip().lower()
+        am = getattr(r, "assay_method", None)
+        meth = str(getattr(am, "mechanism", None) or "unknown").strip().lower()
+        det = str(getattr(am, "detector", None) or "unknown").strip().lower()
+        a_key = f"{ep}__{meth}__{det}"
+        by_assay_all.setdefault(a_key, []).append(i)
+        if quals[i] == "=" and math.isfinite(float(y_l10[i])):
+            by_assay.setdefault(a_key, []).append(i)
+    assay_summary: dict[str, dict[str, Any]] = {}
+    for a_key, idxs in sorted(by_assay.items()):
+        if len(idxs) < 10:
+            continue
+        ya = y_l10[idxs]
+        pa = preds[idxs]
+        a_cls_y: list[int] = []
+        a_cls_p: list[float] = []
+        for ii in by_assay_all.get(a_key, ()):
+            yi = float(y_l10[ii])
+            if not math.isfinite(yi) or not math.isfinite(float(preds[ii])):
+                continue
+            qi = quals[ii]
+            if qi == "=":
+                a_cls_y.append(1 if yi <= cutoff else 0)
+                a_cls_p.append(-float(preds[ii]))
+            elif qi in ("<", "<=") and yi <= cutoff:
+                a_cls_y.append(1)
+                a_cls_p.append(-float(preds[ii]))
+            elif qi in (">", ">=") and yi >= cutoff:
+                a_cls_y.append(0)
+                a_cls_p.append(-float(preds[ii]))
+        entry_a: dict[str, Any] = {
+            "n_total": len(by_assay_all.get(a_key, ())),
+            "n_exact": len(idxs),
+            "n_unique_peptides_exact": len({str(valid[ii].peptide).upper() for ii in idxs}),
+            "n_unique_alleles_exact": len(
+                {(valid[ii].mhc[0].groove1, valid[ii].mhc[0].groove2) for ii in idxs}
+            ),
+            "spearman": _safe_spearman(ya, pa),
+            "pearson": _safe_pearson(ya, pa),
+            "rmse_log10_nm": round(float(np.sqrt(np.mean((pa - ya) ** 2))), 4),
+            "bias_log10_nm": round(float(np.mean(pa - ya)), 4),
+        }
+        if a_cls_y:
+            ayb = np.asarray(a_cls_y, dtype=int)
+            apb = np.asarray(a_cls_p, dtype=np.float64)
+            entry_a["n_500nm"] = len(a_cls_y)
+            entry_a["n_pos_500nm"] = int(sum(a_cls_y))
+            entry_a["auroc_500nm"] = _safe_auroc(ayb, apb)
+            entry_a["auprc_500nm"] = _safe_auprc(ayb, apb)
+        assay_summary[a_key] = entry_a
+    if assay_summary:
+        res["by_assay"] = assay_summary
     return res
 
 
@@ -827,15 +1077,22 @@ def build_v16_largen_elution_suite(
     max_alleles: int = 20,
     max_pos_per_allele: int = 100,
     min_pos_per_allele: int = 15,
+    min_len: int = 8,
+    max_len: int = 35,
     k_neg: int = 99,
     seed: int = 42,
+    excluded_tool_tags: Sequence[str] = (),
+    human_only: bool = False,
+    classical_only: bool = False,
 ) -> list[dict[str, Any]]:
     """Build a deterministic Large-N single-allele unseen-study validation elution suite.
 
     Draws strictly from ``elut_pool`` (Hitlist ``v16`` ``split="validation"``, zero ``TEST``
     access) and pairs each allele's unique positive peptides with ``k_neg`` length-matched,
     I/L-disjoint proteome decoys (neutral zero-flank context for both positives & decoys so
-    flank missingness cannot leak).
+    flank missingness cannot leak). When ``excluded_tool_tags`` is non-empty, filters out any
+    row whose ``training_set_overlap`` intersects ``excluded_tool_tags`` (or any overlap when
+    ``"*"`` is present) to yield a strictly mutually-disjoint benchmark.
     """
     import random
 
@@ -845,16 +1102,26 @@ def build_v16_largen_elution_suite(
     def _il(s: str) -> str:
         return s.upper().replace("I", "L")
 
+    excl_set = {str(t).strip().lower() for t in excluded_tool_tags if str(t or "").strip()}
+
     # Fast C++ Arrow scan for single-allele rows (handles 858k Class I rows in <0.15s!)
     by_al_peps: dict[Any, dict[str, int]] = {}
     if hasattr(elut_pool, "has_column") and elut_pool.has_column("mhc_ids"):
+        if excl_set and not elut_pool.has_column("training_set_overlap"):
+            raise ValueError(
+                "Cannot build externally-disjoint elution suite: pool is missing "
+                "'training_set_overlap' column (failing closed)."
+            )
         mhc_col = elut_pool.column_pylist("mhc_ids")
         pep_col = elut_pool.column_pylist("peptide")
+        ov_col = elut_pool.column_pylist("training_set_overlap") if excl_set else None
         for idx, (mids, pep_raw) in enumerate(zip(mhc_col, pep_col, strict=True)):
             if not mids or len(mids) != 1 or not pep_raw:
                 continue
+            if ov_col is not None and _overlap_tags_hit(ov_col[idx], excl_set):
+                continue
             pep = str(pep_raw).strip().upper()
-            if len(pep) < 8 or len(pep) > 35:
+            if len(pep) < int(min_len) or len(pep) > int(max_len):
                 continue
             al_id = mids[0]
             slot = by_al_peps.setdefault(al_id, {})
@@ -867,11 +1134,20 @@ def build_v16_largen_elution_suite(
             r = elut_pool[idx]
             if len(getattr(r, "mhc", ())) != 1:
                 continue
+            if excl_set:
+                prov_r = getattr(r, "provenance", None) or {}
+                if "training_set_overlap" not in prov_r:
+                    raise ValueError(
+                        "Cannot build externally-disjoint elution suite: observation provenance "
+                        "is missing 'training_set_overlap' (failing closed)."
+                    )
+                if _overlap_tags_hit(prov_r.get("training_set_overlap"), excl_set):
+                    continue
             m0 = r.mhc[0]
             if not m0.groove1:
                 continue
             pep = str(r.peptide).strip().upper()
-            if len(pep) < 8 or len(pep) > 35:
+            if len(pep) < int(min_len) or len(pep) > int(max_len):
                 continue
             al_k = (m0.groove1, m0.groove2)
             slot = by_al_peps.setdefault(al_k, {})
@@ -879,14 +1155,32 @@ def build_v16_largen_elution_suite(
             if il_k not in slot:
                 slot[il_k] = idx
 
-    ranked = sorted(
+    ranked_all = sorted(
         [
             (al_k, pep_map)
             for al_k, pep_map in by_al_peps.items()
             if len(pep_map) >= min_pos_per_allele
         ],
         key=lambda x: (-len(x[1]), str(x[0])),
-    )[: int(max_alleles)]
+    )
+    if human_only or classical_only:
+        ranked_h = []
+        for al_k, pep_map in ranked_all:
+            sample_obs = elut_pool[next(iter(pep_map.values()))]
+            if not sample_obs.mhc:
+                continue
+            m_ok = (
+                _is_classical_human_mhc(sample_obs.mhc[0])
+                if classical_only
+                else _is_human_mhc(sample_obs.mhc[0])
+            )
+            if m_ok:
+                ranked_h.append((al_k, pep_map))
+            if len(ranked_h) >= int(max_alleles):
+                break
+        ranked = ranked_h
+    else:
+        ranked = ranked_all[: int(max_alleles)]
     if not ranked:
         return []
 
@@ -1090,10 +1384,14 @@ def build_v16_multiallele_elution_suite(
     max_bags: int = 12,
     max_pos_per_bag: int = 100,
     min_pos_per_bag: int = 30,
+    min_len: int = 8,
+    max_len: int = 35,
     min_alleles: int = 2,
     max_alleles: int = 12,
     k_neg: int = 99,
     seed: int = 42,
+    excluded_tool_tags: Sequence[str] = (),
+    human_only: bool = False,
 ) -> list[dict[str, Any]]:
     """Build a deterministic Large-N multi-allele unseen-study validation elution suite.
 
@@ -1101,7 +1399,8 @@ def build_v16_multiallele_elution_suite(
     by their exact allele set (e.g. 4–6 allele diploid human cell lines / patient tissues),
     pairing each bag's unique positives with ``k_neg`` length-matched I/L-disjoint proteome
     decoys under neutral zero-flank context so bag PPV and allele deconvolution can be
-    measured cleanly online with zero ``TEST`` access.
+    measured cleanly online with zero ``TEST`` access. When ``excluded_tool_tags`` is non-empty,
+    filters out rows whose ``training_set_overlap`` intersects ``excluded_tool_tags``.
     """
     import random
 
@@ -1111,15 +1410,25 @@ def build_v16_multiallele_elution_suite(
     def _il(s: str) -> str:
         return s.upper().replace("I", "L")
 
+    excl_set = {str(t).strip().lower() for t in excluded_tool_tags if str(t or "").strip()}
+
     by_bag_peps: dict[tuple[Any, ...], dict[str, int]] = {}
     if hasattr(elut_pool, "has_column") and elut_pool.has_column("mhc_ids"):
+        if excl_set and not elut_pool.has_column("training_set_overlap"):
+            raise ValueError(
+                "Cannot build externally-disjoint multi-allele elution suite: pool is missing "
+                "'training_set_overlap' column (failing closed)."
+            )
         mhc_col = elut_pool.column_pylist("mhc_ids")
         pep_col = elut_pool.column_pylist("peptide")
+        ov_col = elut_pool.column_pylist("training_set_overlap") if excl_set else None
         for idx, (mids, pep_raw) in enumerate(zip(mhc_col, pep_col, strict=True)):
             if not mids or not (int(min_alleles) <= len(mids) <= int(max_alleles)) or not pep_raw:
                 continue
+            if ov_col is not None and _overlap_tags_hit(ov_col[idx], excl_set):
+                continue
             pep = str(pep_raw).strip().upper()
-            if len(pep) < 8 or len(pep) > 35:
+            if len(pep) < int(min_len) or len(pep) > int(max_len):
                 continue
             bag_k = tuple(sorted(int(x) for x in mids))
             slot = by_bag_peps.setdefault(bag_k, {})
@@ -1133,10 +1442,19 @@ def build_v16_multiallele_elution_suite(
             ms = getattr(r, "mhc", ())
             if not (int(min_alleles) <= len(ms) <= int(max_alleles)):
                 continue
+            if excl_set:
+                prov_r = getattr(r, "provenance", None) or {}
+                if "training_set_overlap" not in prov_r:
+                    raise ValueError(
+                        "Cannot build externally-disjoint multi-allele elution suite: observation "
+                        "provenance is missing 'training_set_overlap' (failing closed)."
+                    )
+                if _overlap_tags_hit(prov_r.get("training_set_overlap"), excl_set):
+                    continue
             if not all(m.groove1 for m in ms):
                 continue
             pep = str(r.peptide).strip().upper()
-            if len(pep) < 8 or len(pep) > 35:
+            if len(pep) < int(min_len) or len(pep) > int(max_len):
                 continue
             bag_k = tuple(sorted((m.groove1, m.groove2) for m in ms))
             slot = by_bag_peps.setdefault(bag_k, {})
@@ -1144,14 +1462,25 @@ def build_v16_multiallele_elution_suite(
             if il_k not in slot:
                 slot[il_k] = idx
 
-    ranked = sorted(
+    ranked_all = sorted(
         [
             (bk, pep_map)
             for bk, pep_map in by_bag_peps.items()
             if len(pep_map) >= int(min_pos_per_bag)
         ],
         key=lambda x: (-len(x[1]), str(x[0])),
-    )[: int(max_bags)]
+    )
+    if human_only:
+        ranked_h = []
+        for bk, pep_map in ranked_all:
+            sample_obs = elut_pool[next(iter(pep_map.values()))]
+            if sample_obs.mhc and all(_is_human_mhc(m) for m in sample_obs.mhc):
+                ranked_h.append((bk, pep_map))
+            if len(ranked_h) >= int(max_bags):
+                break
+        ranked = ranked_h
+    else:
+        ranked = ranked_all[: int(max_bags)]
     if not ranked:
         return []
 

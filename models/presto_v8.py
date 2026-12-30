@@ -143,6 +143,7 @@ VALID_REGISTER_FREE_ENERGY_MODES: tuple[str, ...] = (
 VALID_BAG_AGG_MODES: tuple[str, ...] = (
     "logmeanexp",
     "logsumexp",
+    "locus_weighted_logsumexp",
     "noisy_or",
 )
 VALID_PRESENTATION_BINDING_MODES: tuple[str, ...] = (
@@ -152,6 +153,7 @@ VALID_PRESENTATION_BINDING_MODES: tuple[str, ...] = (
 VALID_SEQUENCE_POS_ENCODINGS: tuple[str, ...] = (
     "sinusoidal",
     "rope",
+    "rope_closed_early_term",
 )
 
 
@@ -174,7 +176,7 @@ def _aggregate_allele_bag_logits(
         exact float32 ``logit(1 - exp(-sum_a softplus(s_a)))``, responsibility
         ``w_a = softplus(s_a) / sum_b softplus(s_b)``.
     """
-    if mode == "logsumexp":
+    if mode in ("logsumexp", "locus_weighted_logsumexp"):
         lse, w = _segment_logsumexp_and_softmax(scores, seg_ids, n_segs)
         return lse, w
     if mode == "noisy_or":
@@ -1680,6 +1682,7 @@ class _SlidingRegisterBindingHead(nn.Module):
         use_frontier_rep_fixes: bool = False,
         bidirectional_rounds: int = 0,
         suppress_open_groove_terminus: bool = False,
+        closed_early_terminus: bool = False,
         core_relative_pfr_pos: bool = False,
         register_preserving_presentation: bool = False,
         core_relative_recognition: bool = False,
@@ -1729,6 +1732,7 @@ class _SlidingRegisterBindingHead(nn.Module):
         self.use_frontier_rep_fixes = bool(use_frontier_rep_fixes or int(bidirectional_rounds) > 0)
         self.bidirectional_rounds = max(0, int(bidirectional_rounds))
         self.suppress_open_groove_terminus = bool(suppress_open_groove_terminus)
+        self.closed_early_terminus = bool(closed_early_terminus)
         self.core_relative_pfr_pos = bool(core_relative_pfr_pos)
         self.register_preserving_presentation = bool(register_preserving_presentation)
         self.core_relative_recognition = bool(core_relative_recognition)
@@ -1736,7 +1740,14 @@ class _SlidingRegisterBindingHead(nn.Module):
         self.d_reg_pres = max(16, int(d_reg_pres))
         if self.use_frontier_rep_fixes:
             self.dual_term_enc: DualTerminusEncoder | None = DualTerminusEncoder(
-                self.d_model, suppress_open_groove=self.suppress_open_groove_terminus
+                self.d_model,
+                suppress_open_groove=self.suppress_open_groove_terminus,
+                discrete_closed_slots=self.closed_early_terminus,
+            )
+            self.pep_closed_early_sa: RoPESelfAttentionBlock | None = (
+                RoPESelfAttentionBlock(self.d_model, n_heads, d_ff, dropout=dropout)
+                if self.closed_early_terminus
+                else None
             )
             self.pep_rope_sa: RoPESelfAttentionBlock | None = RoPESelfAttentionBlock(
                 self.d_model, n_heads, d_ff, dropout=dropout
@@ -1757,6 +1768,7 @@ class _SlidingRegisterBindingHead(nn.Module):
             )
         else:
             self.dual_term_enc = None
+            self.pep_closed_early_sa = None
             self.pep_rope_sa = None
             self.pep_global_adaln = None
             self.mhc_global_adaln = None
@@ -2156,12 +2168,22 @@ class _SlidingRegisterBindingHead(nn.Module):
             p_bank = (
                 p_bank + self.dual_term_enc(pep_lens_t, max_p, open_pair, p_valid=p_val_m)
             ) * p_val_m
+            all_unpadded_p = all(len(p) == max_p for p in peptides)
+            if self.pep_closed_early_sa is not None:
+                # Extra closed-groove-only RoPE self-attention over terminus-tagged tokens:
+                # exact 0.0 gate on open-groove Class II (open_pair >= 0.85), full 1.0 on Class I!
+                closed_gate_p = (
+                    (1.0 - ((open_pair - 0.15) / 0.70).clamp(0.0, 1.0)).to(dtype=dt).view(-1, 1, 1)
+                )
+                p_bank_early = self.pep_closed_early_sa(
+                    p_bank, p_pad_m, all_unpadded=all_unpadded_p
+                )
+                p_bank = (p_bank + closed_gate_p * (p_bank_early - p_bank)) * p_val_m
             z_pep_g = (p_bank * p_val_m).sum(dim=1) / pep_lens_t.to(dtype=dt).clamp_min(
                 1.0
             ).unsqueeze(-1)
             cond_g = torch.cat((z_pep_g, g_ctx_u.index_select(0, pair_al_t)), dim=-1)
             p_bank = self.pep_global_adaln(p_bank, cond_g, valid_mask=p_val_m)
-            all_unpadded_p = all(len(p) == max_p for p in peptides)
             p_bank = self.pep_rope_sa(p_bank, p_pad_m, all_unpadded=all_unpadded_p)
             g_coords = build_imgt_groove_coords(
                 g_grid.size(1),
@@ -3732,6 +3754,8 @@ def resolve_binding_output_head(endpoint: str, assay_method: Any = None) -> str:
     ep = str(endpoint or "").strip().lower()
     if ep == "qualitative_binding":
         return "qualitative_binding"
+    if ep == "affinity_mixed":
+        return "affinity_mixed"
     det = str(getattr(assay_method, "detector", "") or "").strip().lower()
     prep = str(getattr(assay_method, "preparation", "") or "").strip().lower()
     mech = str(getattr(assay_method, "mechanism", "") or "").strip().lower()
@@ -3852,6 +3876,7 @@ class PrestoV8Config:
     core_relative_pfr_pos: bool = False
     register_preserving_presentation: bool = False
     core_relative_recognition: bool = False
+    mixed_affinity_dispersion: bool = False
     conformer_kernel_size: int = 0
     enable_teacher_heads: bool = False
     teacher_names: tuple[str, ...] = (
@@ -4884,7 +4909,7 @@ class OutputTypeEmbedder(nn.Module):
     def embed_canonical(
         self, output_type: str, *, device: torch.device, dtype: torch.dtype
     ) -> torch.Tensor:
-        if output_type in self.aff_ep_delta:
+        if output_type in self.aff_ep_delta or output_type == "affinity_mixed":
             return self.type_emb.weight[_OUT_TYPE_TO_IDX["dissociation_constant"]].to(
                 device=device, dtype=dtype
             )
@@ -4894,7 +4919,7 @@ class OutputTypeEmbedder(nn.Module):
     def prior_bias(
         self, output_type: str, *, device: torch.device, dtype: torch.dtype
     ) -> torch.Tensor:
-        if output_type in self.aff_ep_delta:
+        if output_type in self.aff_ep_delta or output_type == "affinity_mixed":
             idx = _OUT_TYPE_TO_IDX["dissociation_constant"]
         else:
             idx = _OUT_TYPE_TO_IDX.get(output_type, 0)
@@ -5791,6 +5816,11 @@ class PrestoV8(nn.Module):
         d = int(self.config.d_model)
         imode = str(self.config.interaction_mode)
 
+        seq_pe_mode = str(self.config.sequence_pos_encoding)
+        enc_pos_encoding = (
+            "rope" if seq_pe_mode in ("rope", "rope_closed_early_term") else "sinusoidal"
+        )
+
         if self.config.use_streamlined_groove_surface or self.config.use_lean_aligned_encoder:
             # Compact 2-layer Transformer strictly for short peptides & TCR chains, plus O(L)
             # ProteinPoolCNN for long auxiliary proteins (APM genes, cytokines, receptors, stalks).
@@ -5803,7 +5833,7 @@ class PrestoV8(nn.Module):
                 max_len=self.config.max_length,
                 vocab_size=21,
                 conformer_kernel_size=int(self.config.conformer_kernel_size),
-                pos_encoding=str(self.config.sequence_pos_encoding),
+                pos_encoding=enc_pos_encoding,
             )
             self.aux_protein_encoder: ProteinPoolCNN | None = ProteinPoolCNN(
                 d_model=d, dropout=self.config.dropout, vocab_size=21
@@ -5819,7 +5849,7 @@ class PrestoV8(nn.Module):
                 max_len=self.config.max_length,
                 vocab_size=21,
                 conformer_kernel_size=int(self.config.conformer_kernel_size),
-                pos_encoding=str(self.config.sequence_pos_encoding),
+                pos_encoding=enc_pos_encoding,
             )
             self.aux_protein_encoder = None
 
@@ -6119,7 +6149,8 @@ class PrestoV8(nn.Module):
                         if self.q0_arch == "sliding_bidirectional"
                         else 0
                     ),
-                    suppress_open_groove_terminus=bool(self.config.sequence_pos_encoding == "rope"),
+                    suppress_open_groove_terminus=bool(enc_pos_encoding == "rope"),
+                    closed_early_terminus=bool(seq_pe_mode == "rope_closed_early_term"),
                     core_relative_pfr_pos=bool(self.config.core_relative_pfr_pos),
                     register_preserving_presentation=bool(
                         self.config.register_preserving_presentation
@@ -6384,6 +6415,23 @@ class PrestoV8(nn.Module):
             self.reg_pres_ctx_mod = None
             self.reg_pres_out = None
 
+        # Optional sequence-grounded relative MHC locus surface-expression prior (M2b):
+        # predicts bounded [-2.5, +2.5] nat relative expression from 4-domain MHC z_mhc
+        # (zero allele-name sidecars; bag-centered inside logsumexp so monoallelic |A|=1 and
+        # single-locus IP bags receive exact 0.0 shift).
+        if self.config.bag_agg_mode == "locus_weighted_logsumexp":
+            _loc_out = nn.Linear(max(32, d // 2), 1)
+            nn.init.zeros_(_loc_out.weight)
+            nn.init.zeros_(_loc_out.bias)
+            self.allele_locus_expr_prior: nn.Sequential | None = nn.Sequential(
+                nn.LayerNorm(d),
+                nn.Linear(d, max(32, d // 2)),
+                nn.GELU(),
+                _loc_out,
+            )
+        else:
+            self.allele_locus_expr_prior = None
+
         # Stage 4: Strictly MHC-free MS detectability & paradigm-specific intensity physics
         # (ms_obs = pres + ms_det; elution_quantity_{dda,dia,targeted} = alpha_m * pres + ms_int_m)
         if self.config.dedicated_ms_encoder:
@@ -6395,8 +6443,8 @@ class PrestoV8(nn.Module):
                 dropout=self.config.dropout,
                 max_len=self.config.max_length,
                 vocab_size=21,
-                pos_encoding=str(self.config.sequence_pos_encoding),
-                use_dual_terminus=bool(self.config.sequence_pos_encoding == "rope"),
+                pos_encoding=enc_pos_encoding,
+                use_dual_terminus=bool(enc_pos_encoding == "rope"),
             )
         else:
             self.ms_backbone = None
@@ -6625,6 +6673,14 @@ class PrestoV8(nn.Module):
             self.stab_head_bias = None
             self.stab_head_emb_open = None
             self.stab_head_bias_open = None
+        # Optional regularized nuisance log-variance for ``affinity_mixed`` (Hitlist v17 DTU/Kim):
+        # Shares the exact canonical affinity mean (zero detector claim) while marginalizing
+        # assay/compilation uncertainty via sigma_mixed^2 = sigma_base^2 + exp(lv_nuis).
+        self.mixed_affinity_log_var_delta: nn.Parameter | None = (
+            nn.Parameter(torch.tensor(-2.0))
+            if bool(self.config.mixed_affinity_dispersion)
+            else None
+        )
 
         # Optional output-only auxiliary identity heads (restored from legacy Presto!)
         if self.config.enable_identity_heads:
@@ -8764,6 +8820,7 @@ class PrestoV8(nn.Module):
         rim_pad_u: torch.Tensor | None = None
         surface_presentation_state: torch.Tensor | None = None
         c_pres_mu: torch.Tensor | None = None
+        c_pres_locus_bias: torch.Tensor | None = None
         c_pres_phys: torch.Tensor | None = None
         c_pres_weights: torch.Tensor | None = None
         c_obs_mu: torch.Tensor | None = None
@@ -9013,7 +9070,16 @@ class PrestoV8(nn.Module):
                 0, cand_row_t, torch.ones((n_cands,), device=dev, dtype=dt)
             )
             agg_mode = str(self.config.bag_agg_mode)
-            bag_p, w_p = _aggregate_allele_bag_logits(c_pres_mu, cand_row_t, n, bag_cnt, agg_mode)
+            if self.allele_locus_expr_prior is not None:
+                c_pres_locus_bias = self._compute_bag_centered_locus_bias(
+                    mhc_ectodomain_state, cand_m4_t, cand_row_t, n, bag_cnt
+                )
+                c_pres_agg = c_pres_mu + c_pres_locus_bias
+                c_pres_phys_agg = c_pres_phys + c_pres_locus_bias
+            else:
+                c_pres_agg = c_pres_mu
+                c_pres_phys_agg = c_pres_phys
+            bag_p, w_p = _aggregate_allele_bag_logits(c_pres_agg, cand_row_t, n, bag_cnt, agg_mode)
             c_pres_weights = w_p.to(dtype=dt)
             surface_presentation_logit = torch.where(
                 bag_cnt > 0.5, bag_p.to(dtype=dt), surface_presentation_logit
@@ -9024,10 +9090,13 @@ class PrestoV8(nn.Module):
                     "row_log_n_surface": surface_presentation_logit,
                     "row_pres_mu": surface_presentation_logit,
                     "c_pres_mu": c_pres_mu,
+                    "c_pres_locus_bias": c_pres_locus_bias,
                     "c_pres_weights": c_pres_weights,
                     "row_cand_spans": row_cand_spans,
                 }
-            bag_pp, _ = _aggregate_allele_bag_logits(c_pres_phys, cand_row_t, n, bag_cnt, agg_mode)
+            bag_pp, _ = _aggregate_allele_bag_logits(
+                c_pres_phys_agg, cand_row_t, n, bag_cnt, agg_mode
+            )
             surface_presentation_phys_logit = torch.where(
                 bag_cnt > 0.5, bag_pp.to(dtype=dt), surface_presentation_phys_logit
             )
@@ -9057,7 +9126,7 @@ class PrestoV8(nn.Module):
                         row_best_sf[r_i] = s0
             else:
                 c_kd_det = kd_u_mu.index_select(0, cand_pair_t).detach()
-                c_sf_det = c_pres_mu.detach()
+                c_sf_det = c_pres_agg.detach()
                 both_np = torch.stack([c_kd_det.float(), c_sf_det.float()], dim=0).cpu().numpy()
                 kd_np, sf_np = both_np[0], both_np[1]
                 for r_i, (s0, s1) in enumerate(row_cand_spans):
@@ -9166,6 +9235,7 @@ class PrestoV8(nn.Module):
             endogenous_tcell_rows = list(cg.endogenous_tcell_rows)
         else:
             _bind_stab_eps = set(DEFAULT_BINDING_ENDPOINTS) | {
+                "affinity_mixed",
                 "half_life",
                 "koff",
                 "kon",
@@ -9935,6 +10005,7 @@ class PrestoV8(nn.Module):
             "rim_pad_u": rim_pad_u,
             "z_pres_c": surface_presentation_state,
             "c_pres_mu": c_pres_mu,
+            "c_pres_locus_bias": c_pres_locus_bias,
             "c_pres_phys": c_pres_phys,
             "c_pres_weights": c_pres_weights,
             "c_obs_mu": c_obs_mu,
@@ -10603,8 +10674,16 @@ class PrestoV8(nn.Module):
         bag_cnt = torch.zeros((n_slots,), device=dev, dtype=dt).index_add_(
             0, flat_slot, torch.ones_like(cand_pres)
         )
+        if self.allele_locus_expr_prior is not None:
+            cand_m4_neg = p_m4.index_select(0, sb_d.cand_pres_idx)
+            b_rel_neg = self._compute_bag_centered_locus_bias(
+                mhc_ecto_u, cand_m4_neg, flat_slot, n_slots, bag_cnt
+            )
+            cand_pres_agg = cand_pres + b_rel_neg
+        else:
+            cand_pres_agg = cand_pres
         bag_p_neg, _ = _aggregate_allele_bag_logits(
-            cand_pres, flat_slot, n_slots, bag_cnt, str(self.config.bag_agg_mode)
+            cand_pres_agg, flat_slot, n_slots, bag_cnt, str(self.config.bag_agg_mode)
         )
         neg_pres_logits = bag_p_neg.to(dtype=dt).view(n_pos, k_neg)
         neg_ms_logits = ms_det_dms.index_select(0, sb_d.pos_neg_dms_idx.reshape(-1)).view(
@@ -10905,6 +10984,30 @@ class PrestoV8(nn.Module):
             reg_kd_eff = kd_cap - 0.5 * F.softplus(2.0 * (kd_cap - reg_kd_eff))
         log_eff_k = (-slope_f * (reg_kd_eff - center_f) + delta_reg).masked_fill(~reg_valid, -1e4)
         return torch.logsumexp(log_eff_k, dim=-1).to(dtype=dtype), kd_center, proc_scale
+
+    def _compute_bag_centered_locus_bias(
+        self,
+        mhc_ectodomain_state: torch.Tensor,
+        cand_mhc_idx: torch.Tensor,
+        seg_ids: torch.Tensor,
+        n_segs: int,
+        bag_cnt: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute bag-centered relative locus log-abundance ``b_a - mean_{a' in A} b_{a'}``.
+
+        Derived strictly from the 4-domain MHC ectodomain sequence state (zero allele-name
+        sidecars) and bounded in ``[-2.5, +2.5]`` nats. Guaranteed exact ``0.0`` on
+        monoallelic (``|A| = 1``) and single-locus IP bags while learning relative copy-number
+        ratios (e.g. HLA-A/B vs HLA-C, HLA-DR vs HLA-DQ/DP) inside pan-locus multi-allele bags.
+        """
+        assert self.allele_locus_expr_prior is not None
+        raw_b = 2.5 * torch.tanh(self.allele_locus_expr_prior(mhc_ectodomain_state).squeeze(-1))
+        cand_b = raw_b.index_select(0, cand_mhc_idx)
+        seg_sum = torch.zeros((n_segs,), device=cand_b.device, dtype=torch.float32).index_add_(
+            0, seg_ids, cand_b.float()
+        )
+        seg_mean = seg_sum / bag_cnt.float().clamp_min(1.0)
+        return (cand_b.float() - seg_mean.index_select(0, seg_ids)).to(dtype=cand_b.dtype)
 
     def _build_core_rel_pep_bank(
         self,
@@ -11246,7 +11349,7 @@ class PrestoV8(nn.Module):
 
         for i, ep in enumerate(endpoints):
             ov_h = override_heads[i] if override_heads is not None else None
-            if ep in DEFAULT_BINDING_ENDPOINTS:
+            if ep in DEFAULT_BINDING_ENDPOINTS or ep == "affinity_mixed":
                 hd = ov_h or resolve_binding_output_head(ep, assay_methods[i])
                 if hd == "qualitative_binding":
                     g_qual.append(i)
@@ -11365,6 +11468,11 @@ class PrestoV8(nn.Module):
                         mu_shift = mu_shift + pep_b * torch.tanh(off_p)
                     sub_mu = sub_mu + mu_shift
                     sub_lv = 2.0 * torch.tanh((sub_lv + lv_off) / 2.0)
+                elif hd == "affinity_mixed" and self.mixed_affinity_log_var_delta is not None:
+                    lv_nuis = self.mixed_affinity_log_var_delta.to(device=dev, dtype=dt).clamp(
+                        -4.0, 1.5
+                    )
+                    sub_lv = torch.logaddexp(sub_lv, lv_nuis).clamp(-2.0, 2.0)
                 idx_parts.append(grp)
                 mu_parts.append(sub_mu)
                 lv_parts.append(sub_lv)

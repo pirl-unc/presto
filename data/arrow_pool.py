@@ -325,7 +325,7 @@ def convert_measurement_to_canonical(
     u = _normalize_unit_token(raw_unit)
     u_compact = u.replace(" ", "")
 
-    if ep in ("ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50", "tap_ic50"):
+    if ep in ("ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50", "affinity_mixed", "tap_ic50"):
         if not u_compact or u_compact in ("nm", "nanomolar"):
             return val_f, "nM"
         if u_compact in ("pm", "picomolar"):
@@ -822,6 +822,11 @@ class _ColumnarArrowRowStore:
             "is_below_lod",
             "lod_value",
             "lod_basis",
+            "qualifier_provenance",
+            "raw_qualifier",
+            "measurement_resolution",
+            "interval_low_inclusive",
+            "interval_high_inclusive",
             "intensity_unit",
             "ms1_rank_gauss",
             "precursor_charge",
@@ -861,6 +866,57 @@ class _ColumnarArrowRowStore:
             prov["raw_value"] = orig_val_preserved
             if orig_unit_preserved:
                 prov["raw_unit"] = orig_unit_preserved
+        # Preserve explicit interval bounds (value_low, value_high) in canonical units when present
+        raw_vlo = row.get("value_low")
+        raw_vhi = row.get("value_high")
+        has_vlo = (
+            raw_vlo is not None and not isinstance(raw_vlo, bool) and math.isfinite(float(raw_vlo))
+        )
+        has_vhi = (
+            raw_vhi is not None and not isinstance(raw_vhi, bool) and math.isfinite(float(raw_vhi))
+        )
+        if has_vlo or has_vhi:
+            from .integrity_gates import PHYSICAL_CALIBRATED_ENDPOINTS as _PHYS_EPS
+
+            _log_scale_eps = (
+                "ic50",
+                "kd",
+                "ec50",
+                "kd_via_ic50",
+                "kd_via_ec50",
+                "affinity_mixed",
+                "koff",
+                "kon",
+            )
+            vlo_c: float | None = None
+            vhi_c: float | None = None
+            if has_vlo:
+                vlo_raw_f = float(raw_vlo)
+                if ep in _PHYS_EPS:
+                    vlo_c, _ = convert_measurement_to_canonical(ep, vlo_raw_f, raw_unit)
+                else:
+                    vlo_c = vlo_raw_f
+                if ep in _log_scale_eps and vlo_c <= 0.0:
+                    raise ValueError(
+                        f"Non-positive interval value_low={vlo_c!r} on log-scale endpoint {ep!r}"
+                    )
+                prov["value_low"] = float(vlo_c)
+            if has_vhi:
+                vhi_raw_f = float(raw_vhi)
+                if ep in _PHYS_EPS:
+                    vhi_c, _ = convert_measurement_to_canonical(ep, vhi_raw_f, raw_unit)
+                else:
+                    vhi_c = vhi_raw_f
+                if ep in _log_scale_eps and vhi_c <= 0.0:
+                    raise ValueError(
+                        f"Non-positive interval value_high={vhi_c!r} on log-scale endpoint {ep!r}"
+                    )
+                prov["value_high"] = float(vhi_c)
+            if vlo_c is not None and vhi_c is not None and vlo_c > vhi_c:
+                raise ValueError(
+                    f"Inverted interval bounds value_low={vlo_c!r} > value_high={vhi_c!r} "
+                    f"on observation {row.get('observation_id')!r}"
+                )
         if ep_raw and ep_raw != ep:
             prov["hitlist_endpoint"] = ep_raw
         if ep == "untyped_mhc_ms_observation":
@@ -1403,12 +1459,33 @@ class ArrowObservationPool(Sequence[Observation]):
         return arr
 
     def has_column(self, name: str) -> bool:
-        """Return True if ``name`` is available directly as a columnar Arrow summary array."""
-        return name in self._columns
+        """Return True if ``name`` is available directly as a columnar Arrow array."""
+        if name in self._columns:
+            return True
+        tbl = getattr(self._row_store, "_table", None)
+        return tbl is not None and name in tbl.schema.names
 
     def column_pylist(self, name: str) -> list[Any]:
-        """Return a string/summary column as a Python list without touching ``row_json``."""
-        return self._columns[name].to_pylist()
+        """Return a columnar Arrow array as a Python list without materializing Observations."""
+        if name in self._columns:
+            return self._columns[name].to_pylist()
+        tbl = getattr(self._row_store, "_table", None)
+        if tbl is not None and name in tbl.schema.names:
+            import pyarrow as pa
+
+            col = tbl[name]
+            n_idx = int(self._indices.size)
+            if n_idx == int(tbl.num_rows) and (
+                n_idx == 0
+                or (
+                    int(self._indices[0]) == 0
+                    and int(self._indices[-1]) == n_idx - 1
+                    and bool(np.all(np.diff(self._indices) == 1))
+                )
+            ):
+                return col.to_pylist()
+            return col.take(pa.array(self._indices, type=pa.int32())).to_pylist()
+        raise KeyError(f"Column {name!r} not found in ArrowObservationPool")
 
     def unique_mhc_catalog(self) -> list[MHCInput]:
         """Return unique pre-built 4-domain ``MHCInput`` objects in O(1) without scanning rows."""
@@ -1580,6 +1657,30 @@ class ArrowPoolView(Sequence[Observation]):
         if self._raw_indices.size == 0:
             return None
         return self._pool._columns[col_name][int(self._raw_indices[0])].as_py()
+
+    def has_column(self, name: str) -> bool:
+        """Return True if ``name`` is available directly as a columnar Arrow array."""
+        return self._pool.has_column(name)
+
+    def column_pylist(self, name: str) -> list[Any]:
+        """Return a columnar Arrow array sliced to this view's indices."""
+        import pyarrow as pa
+
+        if name in self._pool._columns:
+            # _columns on ArrowObservationPool is aligned with _pool._indices; only safe when
+            # identity-indexed, otherwise prefer the underlying row-store table directly.
+            tbl = getattr(self._pool._row_store, "_table", None)
+            if tbl is not None and name in tbl.schema.names:
+                return tbl[name].take(pa.array(self._raw_indices, type=pa.int32())).to_pylist()
+            return (
+                self._pool._columns[name]
+                .take(pa.array(self._raw_indices, type=pa.int32()))
+                .to_pylist()
+            )
+        tbl = getattr(self._pool._row_store, "_table", None)
+        if tbl is not None and name in tbl.schema.names:
+            return tbl[name].take(pa.array(self._raw_indices, type=pa.int32())).to_pylist()
+        raise KeyError(f"Column {name!r} not found in ArrowPoolView")
 
 
 class ConcatPoolView(Sequence[Observation]):
@@ -2716,6 +2817,14 @@ def build_quant_allele_diff_sampler(
         if ep not in quant_endpoints:
             continue
         if quals is None and str(d.get("qualifier") or "=") != "=":
+            continue
+        # Exclude interval-bounded rows and non-point resolutions from exact point allele diffs
+        prov_d = d.get("provenance") or {}
+        if (
+            prov_d.get("value_low") is not None
+            or prov_d.get("value_high") is not None
+            or str(prov_d.get("measurement_resolution") or "").strip().lower() == "interval"
+        ):
             continue
         if not math.isfinite(v):
             raw_v = d.get("value")

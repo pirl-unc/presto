@@ -33,7 +33,9 @@ from ..data.modular import MHCInput, Observation
 
 SYNTHETIC_SCHEDULES: tuple[str, ...] = ("cosine_decay", "constant")
 
-_BINDING_ENDPOINTS = frozenset({"ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50"})
+_BINDING_ENDPOINTS = frozenset(
+    {"ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50", "affinity_mixed"}
+)
 
 
 def scheduled_synthetic_fraction(

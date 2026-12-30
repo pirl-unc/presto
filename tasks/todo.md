@@ -1,3 +1,18 @@
+# 2026-12-29 Full Hitlist `v17` Utilization, All-Atom PTMs (`#281`) & Multi-Variant Experimental Series (`Waves M → N → O → P → Q`)
+
+Spec: [2026-12-29_full-corpus-ptm-and-multivariant-series.md](../experiments/agents/antigravity/plans/2026-12-29_full-corpus-ptm-and-multivariant-series.md) · Report Baseline: [presto_v16_disjoint_head2head_2026-12-29.pdf](../experiments/reports/presto_v16_disjoint_head2head_2026-12-29.pdf)
+
+- [x] **Step 0 — Close Out `P0`–`P4` & `L0@1000`, Consolidate `gs://pirl-presto`, Pin 14 Strictly Disjoint Panels & Author Multi-Variant Series Plan:** Audited every `v16` table (`14.65M → 3.14M` exact integer reconciliation, `52` monomers + `1.04M` PROSPECT PTM `iRT` + `>280k` matched `±PTM` pairs, `~2.9M` recoverable train rows), published 5-page PDF, verified `./lint.sh` (`1,079` files, `0` warnings), and specced **18 ideas × ≥2 variants each** across Waves M–Q.
+- [x] **Step 0b — Hitlist `v17` (`schema=10`) Pre-Migration Fixes (`affinity_mixed`, Interval-Censored Tobit NLL & `#284`–`#288` Guards):** Restored first-class admission of `v17`'s `affinity_mixed` (`97,720` Class I + `47,943` Class II post-embargo train rows, `0` quarantined, `qualifier_provenance` preserved, FAMO/negative-sampler/collation parity, exact migration-control gradient parity vs. `v16`, excluded from literal IC50/Kd metrics & method-matched contrasts, plus opt-in `--mixed-affinity-dispersion` regularized nuisance variance); implemented tail-stable Gaussian/Tobit interval-censored likelihood (`value_low`, `value_high`, `measurement_resolution`) + opt-in `--apply-curated-band-intervals` (verified live on `v17`: exact `377` rows = `311` `PMID 30828331` + `66` `PMID 26090577`, `0` conflicts with inferred panel censoring, strict no-op when native bounds exist); fixed `#284`–`#288` v2 loader guards (preserving `51,444` `nk_receptor_binding` NULL-fallback rows); verified live `v17`, `./lint.sh`, and `./test.sh`.
+- [ ] **Step 1 — Wave M-Part 1 (`M0, M0a, M0b, M1a, M1b, M2a, M2b`, `1,000` steps, GCP H100 on `v17`):** Stage Hitlist `v17` (`schema=10`) to `gs://pirl-presto/shared/inputs/`, implement `M1b` (RoPE + Class-I-only early terminus residual) & `M2b` (locus-expression-weighted `logsumexp`), run 7-arm single-factor screen (`M0` compatible control vs. `M0a` `--mixed-affinity-dispersion` vs. `M0b` `--apply-curated-band-intervals`, plus Ideas 1 & 2; `lr=5.5e-4`, `2×` APC, `P3+P4` locked), and evaluate on 14 disjoint panels + Codex 676-row panel + Causality gate (`≥10/11`).
+- [ ] **Step 2 — Wave M-Part 2 (`M*, M3a, M3b, M4a, M4b`, `1,000` steps, GCP H100):** Implement `M3b` (exp-decay rim + `P-1`/`P10` H-bond) & `M4b` (exact partition + bounded `±0.5` cooperativity residual), run 5-arm screen on `M-Part 1` winner, lock `M_final`.
+- [ ] **Step 3 — Wave N (`N-Part 1` & `N-Part 2`, `1,000` steps each):** Implement & screen **Idea 5** (row-level `is_predicted_restriction` `+558k`: `N1a`/`N1b`), **Idea 6** (balanced `4k` pep-only + `512`/`1024` APC + ERAP/Endo: `N2a`/`N2b`), **Idea 7** (multi-charge TIMS `+1.18M` + non-DDA bulk negatives: `N3a`/`N3b`), and **Idea 8** (untyped T-cell `+278k` + audited task-scoped paired-TCR embargo: `N4a`/`N4b`).
+- [ ] **Step 4 — Wave O (`#281` All-Atom PTMs & Matched `±PTM` Pairs, `O-Part 1/2/3`):** Implement `monomer_chemistry.parquet` & `peptide_properties.parquet` ingestion, LOPO PTM holdout, strict post-elution `0.0` causal invariance tests, and screen **Idea 9** (`O0` vs `O1a` AA+RDKit vs `O1b` `G_mono` vs `O1c` `G_local_atom`), **Idea 10** (`O2a`/`O2b`/`O2c` Axis-A sharing), and **Idea 11** (`O3a`/`O3b`/`O3c` matched `±PTM` deltas).
+- [ ] **Step 5 — Wave P (`P-Part 1` & `P-Part 2`, `1,000` steps each):** Implement & screen **Idea 12** (ordered-probit vs soft-interval qualitative→`nM`), **Idea 13** (semi-hard vs RNA-expression-matched negatives), **Idea 14** (40k MHC MLM vs frozen ESM pocket adapter), **Idea 15** (exact `k_on`/`k_off` vs partition `Kd` + bounded `k_on` res), and **Idea 16** (`L_15M` wide vs `Deep-256` 6L + `Conformer k=3`).
+- [ ] **Step 6 — Wave Q (`Q1a` vs `Q1b`, `3,000` steps × `3` seeds):** Compare single-phase WSD vs two-phase explore→sharpen across `≥1.0×` full Hitlist `v16` corpus, fit smooth percentile ranks, integrate PR `#283` `predict_panel()`, and run one-shot sealed `TEST` + `zero_shot_ptm_holdout` + UNC NUT confirmation.
+
+---
+
 # 2026-12-29 Wave L Attempt 2 Pre-Launch Fixes, Private GCS Staging & GCP Flex-Start `H100` Screen (`L0`–`L5`)
 
 Spec: [2026-12-29_wave-l-attempt2-gcp-and-prelaunch-fixes.md](../experiments/agents/antigravity/plans/2026-12-29_wave-l-attempt2-gcp-and-prelaunch-fixes.md) · Handoff: [handoff_wave_l_next_agent_2026-12-29.md](handoff_wave_l_next_agent_2026-12-29.md)
@@ -13312,3 +13327,13 @@ The initial serial test run during the concurrent Wave J edits had 1,279 passes 
 
 
 **Review.** [Serial profile and verification](../experiments/2026-12-29_1532_codex_local-test-budget/README.md) passed 1,352 cases with all original node IDs. Peak pytest RSS fell from 9.32 to 1.89 GiB. Wall time moved from 420 to 340 seconds on a shared machine. Stream totals matched across partitions. Tracked-tree lint passed with this patch.
+
+## 2026-12-29 Codex · Class II Hitlist source and readout audit
+
+[Scope and verification plan](../experiments/agents/codex/plans/2026-12-29_hitlist-affinity-audit.md)
+
+- [x] Trace Hitlist v16/v17 curation through Presto admission and audit source/censoring evidence.
+- [x] Reconcile filtered validation error with register behavior, study coverage and readouts.
+- [x] Verify and document discriminating follow-ups, limitations and reproducible results.
+
+**Review.** [Report](../experiments/2026-12-29_2220_codex_hitlist-affinity-audit/README.md) reconciles 107,108 source IDs. The repeated CPU run gave identical score and subgroup ledgers. Lint passed and 1,352 tests passed. Preserve the native control pending migration and independent replication.

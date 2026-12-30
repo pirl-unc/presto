@@ -354,3 +354,315 @@ def test_default_config_backwards_compatibility() -> None:
     m = PrestoV8(cfg)
     sd = m.state_dict()
     assert not any("recog_core_rel_pos" in k or "reg_pres_" in k or "tcr_pep_" in k for k in sd)
+
+
+def test_all_16_mix_and_match_combinations_and_l1_l4_compose_cleanly() -> None:
+    """Verify every combination of (P1, P2, P3, P4) plus L1/L4 runs fwd+bwd+SB+save/load."""
+    import itertools
+
+    rows = [
+        Observation(
+            observation_id="el1",
+            source="test",
+            endpoint="elution_observation",
+            peptide="GILGFVFTL",
+            mhc=[_mhc1()],
+            value=1.0,
+            unit="binary",
+            context=Context(delivery="endogenous"),
+        ),
+        Observation(
+            observation_id="el2",
+            source="test",
+            endpoint="elution_observation",
+            peptide="PKYVKQNTLKLAT",
+            mhc=[_mhc2()],
+            value=1.0,
+            unit="binary",
+            context=Context(delivery="endogenous", components={"HLA-DMA": Component(state="lost")}),
+        ),
+        Observation(
+            observation_id="ba2",
+            source="test",
+            endpoint="ic50",
+            peptide="AAYAAAKAAALAA",
+            mhc=[_mhc2()],
+            value=120.0,
+            unit="nM",
+            qualifier="=",
+        ),
+        Observation(
+            observation_id="nk1",
+            source="test",
+            endpoint="pmhc_quantity:nk_klrc1_klrd1",
+            peptide="VMAPRTLVL",
+            mhc=[_mhc1()],
+            value=1.2,
+            unit="arbitrary_fluorescence",
+            context=Context(delivery="preformed_pmhc"),
+        ),
+        Observation(
+            observation_id="tc1",
+            source="test",
+            endpoint="tcell_response",
+            peptide="GILGFVFTL",
+            mhc=[_mhc1()],
+            value=1.0,
+            unit="binary",
+            context=Context(delivery="endogenous", coreceptor="CD8"),
+        ),
+    ]
+    combos = list(
+        itertools.product(["sinusoidal", "rope"], [False, True], [False, True], [False, True])
+    )
+    # Plus exact-equilibrium (L1) and logsumexp multi-allele (L4) on top of P1+P2+P3+P4
+    extra_cfgs = [
+        _base_cfg(
+            sequence_pos_encoding="rope",
+            core_relative_pfr_pos=True,
+            register_preserving_presentation=True,
+            core_relative_recognition=True,
+            register_free_energy_mode="exact_equilibrium_partition",
+            readout_mode="split_linear",
+            bag_agg_mode="logsumexp",
+        )
+    ]
+    all_cfgs = [
+        _base_cfg(
+            sequence_pos_encoding=pe,
+            core_relative_pfr_pos=pfr,
+            register_preserving_presentation=rp,
+            core_relative_recognition=cr,
+        )
+        for pe, pfr, rp, cr in combos
+    ] + extra_cfgs
+
+    for idx, cfg in enumerate(all_cfgs):
+        torch.manual_seed(100 + idx)
+        model = PrestoV8(cfg)
+        model.train()
+        out = model.forward_batch(rows)
+        assert torch.isfinite(out["primary_mu"]).all(), f"Non-finite primary_mu on combo {idx}"
+        out["primary_mu"].pow(2).sum().backward()
+        # Verify strict state_dict round-trip on representative combinations
+        if idx in (0, 5, 10, 15, len(all_cfgs) - 1):
+            sd = model.state_dict()
+            model2 = PrestoV8(cfg)
+            missing, unexpected = model2.load_state_dict(sd, strict=True)
+            assert not missing and not unexpected
+            model.eval()
+            model2.eval()
+            with torch.inference_mode():
+                o1 = model.forward_batch(rows)["primary_mu"]
+                o2 = model2.forward_batch(rows)["primary_mu"]
+            assert torch.allclose(o1, o2, atol=1e-5)
+
+
+def test_disjoint_elution_filter_and_per_assay_binding_eval() -> None:
+    """Verify excluded_tool_tags filtering and by_assay stratification in isolated_assay_eval."""
+    from presto.data.modular import AssayMethod
+    from presto.training.isolated_assay_eval import (
+        _overlap_tags_hit,
+        evaluate_nonoverlap_binding_panel,
+    )
+
+    assert _overlap_tags_hit(["netmhciipan_4_3"], {"netmhciipan_4_3"})
+    assert not _overlap_tags_hit([], {"netmhciipan_4_3"})
+    assert not _overlap_tags_hit(["none"], {"*"})
+    assert _overlap_tags_hit(["mhcflurry_2_3"], {"*"})
+    assert _overlap_tags_hit("netmhcpan_4_2,kim2014", {"netmhcpan_4_2"})
+
+    torch.manual_seed(7)
+    model = PrestoV8(_base_cfg(sequence_pos_encoding="rope"))
+    model.eval()
+    rows: list[Observation] = []
+    for i in range(12):
+        rows.append(
+            Observation(
+                observation_id=f"r_rad_{i}",
+                source="s1",
+                endpoint="ic50",
+                peptide=f"AAYAAA{chr(65 + (i % 15))}AAALAA",
+                mhc=[_mhc2()],
+                value=float(10.0 * (i + 1)),
+                unit="nM",
+                qualifier="=",
+                assay_method=AssayMethod(mechanism="competitive", detector="radioactivity"),
+            )
+        )
+        rows.append(
+            Observation(
+                observation_id=f"r_fl_{i}",
+                source="s2",
+                endpoint="ic50",
+                peptide=f"AAYAAA{chr(65 + ((i + 5) % 15))}AAALAA",
+                mhc=[_mhc2()],
+                value=float(20.0 * (i + 1)),
+                unit="nM",
+                qualifier="=",
+                assay_method=AssayMethod(mechanism="competitive", detector="fluorescence"),
+            )
+        )
+    res = evaluate_nonoverlap_binding_panel(model, rows, batch_size=16)
+    assert "by_assay" in res
+    assert "ic50__competitive__radioactivity" in res["by_assay"]
+    assert "ic50__competitive__fluorescence" in res["by_assay"]
+    assert res["by_assay"]["ic50__competitive__radioactivity"]["n_exact"] == 12
+    assert res["by_assay"]["ic50__competitive__fluorescence"]["n_exact"] == 12
+
+
+def test_m1b_rope_closed_early_term_class2_invariance_and_class1_grads() -> None:
+    """Verify M1b (rope_closed_early_term): exact 0.0 on Class II, live discrete+SA on Class I."""
+    torch.manual_seed(11)
+    dte = DualTerminusEncoder(32, suppress_open_groove=True, discrete_closed_slots=True)
+    lens = torch.tensor([9, 11, 15], dtype=torch.long)
+    open_p = torch.tensor([0.02, 0.05, 0.95], dtype=torch.float32)
+    valid = (torch.arange(15).unsqueeze(0) < lens.unsqueeze(1)).float().unsqueeze(-1)
+    out = dte(lens, 15, open_p, p_valid=valid)
+    assert float(out[0, :9].abs().max().item()) > 1e-3  # 9-mer Class I active
+    assert float(out[1, :11].abs().max().item()) > 1e-3  # 11-mer Class I active
+    assert float(out[2].abs().max().item()) == 0.0  # Open Class II exact 0.0!
+
+    cfg_m1b = _base_cfg(
+        sequence_pos_encoding="rope_closed_early_term",
+        register_preserving_presentation=True,
+        core_relative_recognition=True,
+    )
+    model = PrestoV8(cfg_m1b)
+    assert model.encoder.pos_encoding == "rope"
+    assert model.ms_backbone is not None and model.ms_backbone.use_dual_terminus is True
+    assert model.q0_sliding_head is not None
+    assert model.q0_sliding_head.pep_closed_early_sa is not None
+    assert model.q0_sliding_head.dual_term_enc is not None
+    assert model.q0_sliding_head.dual_term_enc.closed_n_slot_emb is not None
+
+    rows = [
+        Observation(
+            observation_id="c1_elut",
+            source="s1",
+            endpoint="elution_observation",
+            peptide="GILGFVFTL",
+            mhc=[_mhc1()],
+            value=1.0,
+            unit="binary",
+            qualifier="=",
+        ),
+        Observation(
+            observation_id="c2_ic50",
+            source="s2",
+            endpoint="ic50",
+            peptide="PKYVKQNTLKLAT",
+            mhc=[_mhc2()],
+            value=120.0,
+            unit="nM",
+            qualifier="=",
+        ),
+    ]
+    model.train()
+    out_b = model.forward_batch(rows)
+    loss = out_b["primary_mu"].pow(2).sum()
+    assert torch.isfinite(loss)
+    loss.backward()
+    dte_m = model.q0_sliding_head.dual_term_enc
+    for emb_m in (dte_m.closed_n_slot_emb, dte_m.closed_c_slot_emb, dte_m.closed_len_emb):
+        assert emb_m is not None and emb_m.weight.grad is not None
+        assert float(emb_m.weight.grad.abs().sum().item()) > 0.0
+    sa_grads = [
+        float(p.grad.abs().sum().item())
+        for p in model.q0_sliding_head.pep_closed_early_sa.parameters()
+        if p.grad is not None
+    ]
+    assert sa_grads and max(sa_grads) > 0.0
+
+
+def test_m2b_locus_weighted_logsumexp_invariants_and_ensemble() -> None:
+    """Verify M2b: exact 0.0 on monoallelic/same-allele, Step-0 parity vs M2a, live MA grads."""
+    from presto.models.presto_v8_ensemble import PrestoV8Ensemble
+
+    torch.manual_seed(13)
+    mhc_a = _mhc1()
+    mhc_c = MHCInput(
+        groove1=_G1_CLS1[:-8] + "WDGETRKV",
+        groove2=_G2_CLS1[:-8] + "AEQLRAYL",
+        mhc_class="I",
+        species1="human",
+    )
+    cfg_m2a = _base_cfg(bag_agg_mode="logsumexp")
+    cfg_m2b = _base_cfg(bag_agg_mode="locus_weighted_logsumexp")
+    m2a = PrestoV8(cfg_m2a)
+    m2b = PrestoV8(cfg_m2b)
+    m2b.load_state_dict(m2a.state_dict(), strict=False)
+    assert m2b.allele_locus_expr_prior is not None
+
+    rows = [
+        Observation(
+            observation_id="mono_a",
+            source="s1",
+            endpoint="elution_observation",
+            peptide="GILGFVFTL",
+            mhc=[mhc_a],
+            value=1.0,
+            unit="binary",
+            qualifier="=",
+        ),
+        Observation(
+            observation_id="same_locus_dup",
+            source="s1",
+            endpoint="elution_observation",
+            peptide="GILGFVFTL",
+            mhc=[mhc_c, mhc_c],
+            value=1.0,
+            unit="binary",
+            qualifier="=",
+        ),
+        Observation(
+            observation_id="multi_ac",
+            source="s1",
+            endpoint="elution_observation",
+            peptide="GILGFVFTL",
+            mhc=[mhc_a, mhc_c],
+            value=1.0,
+            unit="binary",
+            qualifier="=",
+        ),
+    ]
+    # 1. At zero-init Step 0, M2b is bit-identical to M2a across mono and multi-allele bags
+    m2a.eval()
+    m2b.eval()
+    with torch.no_grad():
+        oa = m2a.forward_batch(rows)
+        ob0 = m2b.forward_batch(rows)
+    assert torch.allclose(oa["row_pres_mu"], ob0["row_pres_mu"], atol=1e-6)
+    assert torch.allclose(oa["c_pres_weights"], ob0["c_pres_weights"], atol=1e-6)
+
+    # 2. Perturb locus prior weights: monoallelic & identical-MHC bags MUST remain exact 0.0 bias,
+    # while heterogeneous (mhc_a, mhc_c) bag shifts responsibilities & receives finite gradients!
+    with torch.no_grad():
+        last_lin = m2b.allele_locus_expr_prior[-1]
+        assert isinstance(last_lin, torch.nn.Linear)
+        last_lin.weight.fill_(0.5)
+    m2b.train()
+    ob1 = m2b.forward_batch(rows)
+    b_loc = ob1["c_pres_locus_bias"]
+    assert b_loc is not None
+    assert float(b_loc[0].abs().item()) == 0.0  # monoallelic exact 0.0!
+    assert float(b_loc[1:3].abs().max().item()) < 1e-6  # identical-allele bag exact 0.0!
+    assert float(b_loc[3:5].sum().abs().item()) < 1e-5  # bag-centered zero-sum!
+    assert float(b_loc[3:5].abs().max().item()) > 1e-4  # heterogeneous alleles separated!
+    assert not torch.allclose(ob1["c_pres_weights"][3:5], ob0["c_pres_weights"][3:5], atol=1e-5)
+
+    loss = ob1["row_pres_mu"][2].pow(2)
+    loss.backward()
+    loc_grads = [
+        float(p.grad.abs().sum().item())
+        for p in m2b.allele_locus_expr_prior.parameters()
+        if p.grad is not None
+    ]
+    assert loc_grads and max(loc_grads) > 0.0
+
+    # 3. Ensemble inference handles locus_weighted_logsumexp cleanly
+    m2b.eval()
+    ens = PrestoV8Ensemble([m2b])
+    panels = ens.predict_panel(rows)
+    assert len(panels) == 3
+    assert panels[2]["deconvolution"]["bag_agg_mode"] == "locus_weighted_logsumexp"

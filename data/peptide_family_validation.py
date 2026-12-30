@@ -41,8 +41,41 @@ from .hitlist_binding_expansion import AA_SET, ProtectedIdentityIndex
 PEPTIDE_FAMILY_PANEL_SCHEMA = "presto.peptide_family_validation_panel.v1"
 PROVENANCE_SIDECAR_SCHEMA_V2 = "presto.protected_embargo_sidecar.v2"
 
-_DISJOINT_OVERLAP_TAGS = frozenset({"", "none", "no_overlap", "disjoint"})
+_DISJOINT_OVERLAP_TAGS = frozenset({"none", "no_overlap", "disjoint", "verified_disjoint"})
 _VALID_QUALIFIERS = frozenset({"=", "<", "<=", ">", ">="})
+
+
+def _format_overlap_provenance(raw: Any, *, audited: bool) -> str:
+    """Normalize external training-set overlap tags fail-closed.
+
+    ``audited=True`` with an empty list/string records explicit ``"none"`` (verified disjoint);
+    ``audited=False`` (missing column / legacy untagged source) records ``"unknown_unchecked"``
+    so unchecked records NEVER pass ``is_external_predictor_disjoint()``.
+    """
+    if not audited or raw is None:
+        return "unknown_unchecked"
+    if isinstance(raw, str):
+        tags = sorted(
+            {
+                t.strip().lower()
+                for t in raw.split(",")
+                if t.strip()
+                and t.strip().lower() not in ("none", "no_overlap", "disjoint", "verified_disjoint")
+            }
+        )
+    elif isinstance(raw, Iterable):
+        tags = sorted(
+            {
+                str(t).strip().lower()
+                for t in raw
+                if str(t).strip()
+                and str(t).strip().lower()
+                not in ("none", "no_overlap", "disjoint", "verified_disjoint")
+            }
+        )
+    else:
+        return "unknown_unchecked"
+    return ",".join(tags) if tags else "none"
 
 
 def _norm_pep(peptide: str) -> str:
@@ -1004,7 +1037,8 @@ def _extract_v2_pmhc_quant_candidates(
 
     names = set(pmhc.schema.names)
     eps_l = pc.utf8_lower(pc.fill_null(pmhc["endpoint"].cast(pa.string()), ""))
-    is_quant = pc.is_in(eps_l, value_set=pa.array(sorted(_QUANT_AFFINITY_ENDPOINTS)))
+    literal_quant_eps = sorted(_QUANT_AFFINITY_ENDPOINTS - {"affinity_mixed"})
+    is_quant = pc.is_in(eps_l, value_set=pa.array(literal_quant_eps))
     pmhc = pmhc.filter(pc.fill_null(is_quant, False)).combine_chunks()
     if int(pmhc.num_rows) == 0:
         return [], {}
@@ -1067,7 +1101,8 @@ def _extract_v2_pmhc_quant_candidates(
     units = [str(x or "").strip() for x in _col_py("unit", "")]
     blods = [bool(x) if x is not None else False for x in _col_py("is_below_lod", False)]
     lods = _col_py("lod_value", None)
-    overlaps = _col_py("training_set_overlap", "")
+    has_overlap_col = "training_set_overlap" in names
+    overlaps = _col_py("training_set_overlap", None) if has_overlap_col else [None] * n_tot
     studies = _col_py("study_id", "")
     pmids = _col_py("pmid", "")
     preps = _col_py("assay_preparation", "")
@@ -1194,7 +1229,9 @@ def _extract_v2_pmhc_quant_candidates(
                 peptide_proforma=str(proformas[i] or peps[i]),
                 is_below_lod=bool(blods[i]),
                 lod_value=l_nm,
-                training_set_overlap=str(overlaps[i] or ""),
+                training_set_overlap=_format_overlap_provenance(
+                    overlaps[i], audited=has_overlap_col
+                ),
                 metadata={
                     "sample_id": sids[i],
                     "source_record_id": str(src_rids[i] or ""),
@@ -1281,7 +1318,10 @@ def load_canonical_validation_measurements(
             study_id=study_s,
             pmid=pmid_s,
             peptide_proforma=str(row.get("peptide_proforma") or pep),
-            training_set_overlap=str(prov.get("training_set_overlap") or ""),
+            training_set_overlap=_format_overlap_provenance(
+                prov.get("training_set_overlap") if isinstance(prov, Mapping) else None,
+                audited=isinstance(prov, Mapping) and ("training_set_overlap" in prov),
+            ),
         )
 
     if p.suffix == ".parquet":
@@ -1349,7 +1389,10 @@ def load_canonical_validation_measurements(
                     study_id=study_o,
                     pmid=pmid_o,
                     peptide_proforma=_norm_pep(obs.peptide),
-                    training_set_overlap=str(prov_o.get("training_set_overlap") or ""),
+                    training_set_overlap=_format_overlap_provenance(
+                        prov_o.get("training_set_overlap") if isinstance(prov_o, Mapping) else None,
+                        audited=isinstance(prov_o, Mapping) and ("training_set_overlap" in prov_o),
+                    ),
                 )
             )
         return out

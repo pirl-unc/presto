@@ -4,7 +4,7 @@ Implements the O(1) multi-task loss balancer from Liu et al. (NeurIPS 2023,
 "FAMO: Fast Adaptive Multitask Optimization") adapted to Presto's four assay families:
 
   - ``elution``   : elution_observation, elution_processing_observation
-  - ``affinity``  : ic50, kd, ec50, kd_via_ic50, kd_via_ec50, qualitative_binding
+  - ``affinity``  : ic50, kd, ec50, kd_via_ic50, kd_via_ec50, affinity_mixed, qualitative_binding
   - ``stability`` : half_life, koff, kon, td50
   - ``tcell``     : tcell_response, tcr_response, tcr_binding
 
@@ -31,6 +31,7 @@ _ENDPOINT_TO_FAMILY: dict[str, str] = {
     "ec50": "affinity",
     "kd_via_ic50": "affinity",
     "kd_via_ec50": "affinity",
+    "affinity_mixed": "affinity",
     "qualitative_binding": "affinity",
     "half_life": "stability",
     "koff": "stability",

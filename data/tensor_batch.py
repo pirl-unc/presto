@@ -876,6 +876,7 @@ def collate_observations_to_v8_batch(
         endogenous_tcell_rows: list[tuple[int, str]] = []
 
         bind_stab_eps = set(DEFAULT_BINDING_ENDPOINTS) | {
+            "affinity_mixed",
             "half_life",
             "koff",
             "kon",

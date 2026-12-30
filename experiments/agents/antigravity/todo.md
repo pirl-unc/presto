@@ -1,0 +1,38 @@
+# Antigravity Experimental Backlog & Roadmap (Presto V9)
+
+Canonical GCS Bucket (Sole Presto Bucket): **`gs://pirl-presto`** (`us-central1`: `shared/`, `runs/YYYY-MM-DD_HHMM_<agent>_<slug>/`)
+
+Master Multi-Variant Experimental Series Spec:
+- **[2026-12-29_full-corpus-ptm-and-multivariant-series.md](plans/2026-12-29_full-corpus-ptm-and-multivariant-series.md)** — **18 ideas across 5 staged waves (`Wave M → N → O → P → Q`), strictly ≥2 distinct algorithmic variants per idea** on **Hitlist `v17` (`schema=10`)**, evaluated on our 14 strictly mutually-disjoint (`0%` external overlap, `n > 100`) validation panels + `#289` family-balanced Class II + LOPO PTM holdouts (`test_accessed = False`, UNC NUT sealed).
+
+## Completed (2026-12-29 – 2026-12-30)
+
+- **Hitlist `v17` (`schema=10`) Pre-Migration Fixes (`affinity_mixed`, Interval-Censored Tobit NLL & `#284`–`#288` Loader Guards):**
+  - First-class `affinity_mixed` admission (`97,720` Class I + `47,943` Class II train rows, `0` quarantined, `qualifier_provenance` preserved, exact migration-control gradient parity vs. `v16`, opt-in `--mixed-affinity-dispersion`).
+  - Exact tail-stable Gaussian/Tobit interval-censored likelihood + opt-in `--apply-curated-band-intervals` (verified live on `v17`: `377` rows = `311` `PMID 30828331` + `66` `PMID 26090577`, `0` conflicts with inferred panel censoring, strict no-op when native bounds exist).
+  - Fixed `#284`–`#288` v2 loader hygiene guards (`test_accessed`, duplicate `sample_id`, missing `split`, wrong manifest format, explicit empty `mhc_ids=[]` preservation without breaking `51,444` `nk_receptor_binding` NULL fallback).
+
+- **12-Checkpoint Mutually-Disjoint Head-to-Head + `P0`–`P4` & `L0@1000` Closeout:**
+  - Report: [presto_v16_disjoint_head2head_2026-12-29.pdf](../../reports/presto_v16_disjoint_head2head_2026-12-29.pdf)
+  - `G1@2972` reached **`99.6%`** Mean-14 `% of SoTA` (`100%` `PDB-102`, `11/11` Causality); `L0@1000` reached **`97.3%`** in 1/3 the updates (exposing `7/11` causality drift at `lr=8e-4` & `6.9%` APC contrast coverage).
+  - Locked winners into next wave anchor: **`P3`** (Register-Preserving Presentation, `+6.1 pp`) and **`P4`** (Core-Relative Recognition, `+4.7 pp`, `3.4×` NK `NKG2A−NKG2C` selectivity, `100%` `PDB-102`, fastest `11.86 s/step`).
+  - GCP consolidated cleanly into single bucket `gs://pirl-presto`; all Antigravity VMs & temporary buckets deleted.
+
+## Active Series Backlog (`≥2` Variants per Idea)
+
+1. **Wave M — `v17` Measurement Likelihoods & Canonical Architecture Consolidation (`1,000` steps × `bs=4096`, `lr=5.5e-4`, `2×` APC):**
+   - **M-Part 1 (`7` arms):** `M0` (`v17` compatible control `G1+P3+P4`), **Idea 0** (`M0a` `--mixed-affinity-dispersion` vs. `M0b` `--apply-curated-band-intervals`), **Idea 1** (`M1a` RoPE closed-only vs. `M1b` RoPE + Class-I-only early terminus residual), **Idea 2** (`M2a` exact `logsumexp` vs. `M2b` locus-expression-weighted `logsumexp`).
+   - **M-Part 2 (`5` arms):** `M*`, **Idea 3** (`M3a` discrete CR-PFR vs. `M3b` exp-decay rim + `P-1`/`P10` H-bond), **Idea 4** (`M4a` exact partition vs. `M4b` exact partition + bounded `±0.5` strain residual).
+2. **Wave N — Full Hitlist `v16` Corpus Recovery & Balanced Sampling (`1,000` steps):**
+   - **N-Part 1 (`5` arms):** `N0`, **Idea 5** (`N1a` row-level `is_predicted_restriction` `+558k` vs. `N1b` + `0.5×` mixed weight), **Idea 6** (`N2a` `4k` pep-only + `512` APC + ERAP/Endo vs. `N2b` `1024` APC + repeat caps).
+   - **N-Part 2 (`5` arms):** `N*`, **Idea 7** (`N3a` multi-charge TIMS `+1.18M` vs. `N3b` + non-DDA bulk negatives), **Idea 8** (`N4a` untyped T-cell `+278k` vs. `N4b` + task-scoped paired-TCR embargo `+~100k`).
+3. **Wave O — All-Atom PTM Representation (`#281`) & Matched `±PTM` Supervision (`1,000` steps):**
+   - Unlocks `monomer_chemistry.parquet` (`52` monomers) + `peptide_properties.parquet` (`1.04M` train, `84.9k` matched `ΔiRT` pairs, `299k` val) + `139k` endogenous `±PTM` elution pairs (`33.7k` RT, `5.9k` IM, `693` BA).
+   - **O-Part 1 (`4` arms, Idea 9):** `O0` discrete vs. `O1a` AA+RDKit delta vs. `O1b` `G_mono` vs. `O1c` `G_local_atom`.
+   - **O-Part 2 (`3` arms, Idea 10):** `O2a` shared monomer vs. `O2b` shared trunk (flyability detached) vs. `O2c` universal macromolecule.
+   - **O-Part 3 (`3` arms, Idea 11):** `O3a` single-row vs. `O3b` matched `ΔiRT`+`ΔIM` pairs vs. `O3c` full bio+MS `±PTM` pairs.
+4. **Wave P — Frontier Sliding-Binding Laws & Capacity (`1,000` steps):**
+   - **P-Part 1 (`5` arms):** **Idea 12** (`P1a` ordered-probit vs. `P1b` soft intervals + study $\sigma$), **Idea 13** (`P2a` semi-hard `0.5%` cap vs. `P2b` RNA expression-matched negatives).
+   - **P-Part 2 (`7` arms):** **Idea 14** (`P3a` 40k-allele MHC MLM vs. `P3b` frozen ESM-C/ESM-2 adapter), **Idea 15** (`P4a` exact `k_on`/`k_off` vs. `P4b` partition `Kd` + bounded `k_on` res), **Idea 16** (`P5a` `L_15M` wide + Conf `k=3` vs. `P5b` `Deep-256` 6L + Conf `k=3`).
+5. **Wave Q — Tier-3 Multi-Epoch Full-Corpus Hero Confirmation (`3,000` steps, `3` seeds):**
+   - **Idea 17:** `Q1a` single-phase WSD vs. `Q1b` two-phase explore → sharpen (`≥1.0×` across all major `v16` streams), 3-seed confirmation, V9 consolidation + PR `#283` `predict_panel()`, one-shot sealed `TEST` + `zero_shot_ptm_holdout` + UNC NUT evaluation.

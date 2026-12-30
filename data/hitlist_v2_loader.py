@@ -119,7 +119,17 @@ _SAMPLE_JOIN_COLS: tuple[str, ...] = (
 )
 
 _QUANT_AFFINITY_ENDPOINTS: frozenset[str] = frozenset(
-    {"ic50", "kd", "ec50", "kd_ic50", "kd_ec50", "kd_via_ic50", "kd_via_ec50", "mhc_binding_ic50"}
+    {
+        "ic50",
+        "kd",
+        "ec50",
+        "kd_ic50",
+        "kd_ec50",
+        "kd_via_ic50",
+        "kd_via_ec50",
+        "mhc_binding_ic50",
+        "affinity_mixed",
+    }
 )
 _STABILITY_ENDPOINTS: frozenset[str] = frozenset(
     {"t_half", "half_life", "tm", "td50", "k_off", "koff", "k_on", "kon", "association_constant_ka"}
@@ -262,6 +272,7 @@ class HitlistV2LoadPolicy:
     exclude_cdr3fix_failed: bool = True
     exclude_synthetic_phage_tcr: bool = True
     infer_panel_censoring: bool = True
+    apply_curated_band_intervals: bool = False
     verify_integrity: bool = True
 
 
@@ -284,6 +295,12 @@ class _PureArrowV2Release:
         self.manifest: dict[str, Any] = (
             json.loads(m_path.read_text(encoding="utf-8")) if m_path.is_file() else {}
         )
+        fmt = self.manifest.get("format")
+        if fmt is not None and str(fmt).strip() and str(fmt).strip() != "hitlist-release-v2":
+            raise ValueError(
+                f"Unsupported Hitlist release manifest format {fmt!r} in {m_path} "
+                "(expected 'hitlist-release-v2')"
+            )
         self._pq = pq
         self._cache: dict[str, Any] = {}
 
@@ -380,13 +397,41 @@ class _PureArrowV2Release:
 
 
 def _open_v2_release(release_dir: Path) -> Any:
+    m_path = release_dir / "manifest.json"
+    if m_path.is_file():
+        try:
+            manifest_d = json.loads(m_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ValueError(f"Invalid manifest.json in {release_dir}: {exc}") from exc
+        fmt = manifest_d.get("format") if isinstance(manifest_d, dict) else None
+        if fmt is not None and str(fmt).strip() and str(fmt).strip() != "hitlist-release-v2":
+            raise ValueError(
+                f"Unsupported Hitlist release manifest format {fmt!r} in {m_path} "
+                "(expected 'hitlist-release-v2')"
+            )
     try:
         hl_mod = importlib.import_module("hitlist")
         open_fn = getattr(hl_mod, "open_release", None)
-        if callable(open_fn):
+    except (ImportError, ModuleNotFoundError):
+        open_fn = None
+    if callable(open_fn):
+        try:
             return open_fn(release_dir)
-    except Exception:
-        pass
+        except (ImportError, ModuleNotFoundError):
+            pass
+        except ValueError as exc:
+            # Never swallow explicit format rejections from hitlist.open_release (#287);
+            # only allow _PureArrowV2Release for minimal synthetic fixtures missing optional fields.
+            msg = str(exc).lower()
+            if "format" in msg or "schema" in msg or "unsupported" in msg:
+                raise
+            if m_path.is_file():
+                try:
+                    m_obj = json.loads(m_path.read_text(encoding="utf-8"))
+                    if isinstance(m_obj, dict) and m_obj.get("format"):
+                        raise
+                except ValueError:
+                    raise
     return _PureArrowV2Release(release_dir)
 
 
@@ -550,6 +595,15 @@ def _filter_samples_table(
     if n == 0:
         return samples
     names = set(samples.schema.names)
+    if "sample_id" in names:
+        sid_col = samples["sample_id"]
+        if sid_col.null_count > 0:
+            raise ValueError("samples.parquet contains null sample_id entries")
+        if int(pc.count_distinct(sid_col).as_py() or 0) != n:
+            raise ValueError(
+                "samples.parquet contains duplicate sample_id keys; "
+                "refusing ambiguous metadata join (#285)"
+            )
     mask = pa.array([True] * n, type=pa.bool_())
 
     canon_splits = {
@@ -557,7 +611,13 @@ def _filter_samples_table(
         for s in (*policy.splits, *extra_splits)
         if str(s).strip()
     }
-    if "split" in names:
+    if "split" not in names:
+        if canon_splits or not policy.allow_test_split:
+            raise ValueError(
+                "samples.parquet is missing required 'split' column; "
+                "refusing unfiltered split load (#286)"
+            )
+    else:
         sp_c = pc.utf8_lower(
             pc.utf8_trim_whitespace(pc.fill_null(samples["split"].cast(pa.string()), ""))
         )
@@ -652,6 +712,13 @@ def _join_samples_columns(
     import pyarrow.compute as _pc_mod
 
     pc: Any = _pc_mod
+    if "sample_id" in samples.schema.names:
+        n_s = int(samples.num_rows)
+        if int(pc.count_distinct(samples["sample_id"]).as_py() or 0) != n_s:
+            raise ValueError(
+                "samples.parquet contains duplicate sample_id keys; "
+                "refusing ambiguous metadata join (#285)"
+            )
     s_idx = pc.index_in(fact[sample_id_col], value_set=samples["sample_id"])
     valid = pc.is_valid(s_idx)
     if not bool(pc.all(valid).as_py()):
@@ -664,7 +731,7 @@ def _join_samples_columns(
     samp_names = set(samples.schema.names)
     out = fact
 
-    # Resolve effective mhc_ids (fact row overrides sample default when non-empty)
+    # Resolve mhc_ids: NULL inherits sample default; explicit empty list [] is preserved (#288)
     if include_sample_mhc_fallback and "mhc_ids" in samp_names:
         samp_mids = pc.take(samples["mhc_ids"], s_idx).cast(pa.list_(pa.int32()))
         if "mhc_ids" in fact_names:
@@ -675,8 +742,7 @@ def _join_samples_columns(
                 eff_mids = samp_mids
             else:
                 f_mids_i32 = f_mids.cast(pa.list_(pa.int32()))
-                f_len = pc.fill_null(pc.list_value_length(f_mids_i32), 0)
-                eff_mids = pc.if_else(pc.greater(f_len, 0), f_mids_i32, samp_mids)
+                eff_mids = pc.if_else(pc.is_valid(f_mids_i32), f_mids_i32, samp_mids)
             out = out.set_column(out.schema.get_field_index("mhc_ids"), "mhc_ids", eff_mids)
         else:
             out = out.append_column("mhc_ids", samp_mids)
@@ -1240,7 +1306,7 @@ def load_hitlist_v2_release(
         if str(s).strip()
     }
     is_val_req = bool(canon_splits == {"validation"})
-    is_test_accessed = bool("test" in canon_splits)
+    is_test_accessed = bool("test" in canon_splits or (pol.allow_test_split and not canon_splits))
 
     if shared_ctx is not None:
         rel = shared_ctx.rel
@@ -1310,6 +1376,16 @@ def load_hitlist_v2_release(
     }
 
     samples_filt = _filter_samples_table(samples_raw, pol)
+    if (
+        not is_test_accessed
+        and "split" in samples_filt.schema.names
+        and int(samples_filt.num_rows) > 0
+    ):
+        sp_ret = pc.utf8_lower(
+            pc.utf8_trim_whitespace(pc.fill_null(samples_filt["split"].cast(pa.string()), ""))
+        )
+        if bool(pc.any(pc.equal(sp_ret, "test")).as_py()):
+            is_test_accessed = True
     samples_filt, n_alk_remapped = HitlistMSProtocolNormalizer.normalize_alkylation_column(
         samples_filt, stream_name="class1_elution_ms"
     )
@@ -1871,6 +1947,12 @@ def load_hitlist_v2_release(
                         quarantine_counts["unsupported_qualifier"] += n_q_bad
                         pmhc = pmhc.filter(pc.fill_null(q_row_ok, False)).combine_chunks()
 
+            if int(pmhc.num_rows) > 0 and pol.apply_curated_band_intervals and not is_val_req:
+                from .measurement_curation import apply_curated_band_intervals
+
+                pmhc, band_summary = apply_curated_band_intervals(pmhc)
+                receipt["curated_band_intervals"] = band_summary
+
             if int(pmhc.num_rows) > 0 and pol.infer_panel_censoring and not is_val_req:
                 from .measurement_curation import screen_v2_pmhc_censoring
 
@@ -1990,7 +2072,16 @@ def load_hitlist_v2_release(
                                 continue
                         if (
                             ep_canon
-                            in ("ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50", "koff", "kon")
+                            in (
+                                "ic50",
+                                "kd",
+                                "ec50",
+                                "kd_via_ic50",
+                                "kd_via_ec50",
+                                "affinity_mixed",
+                                "koff",
+                                "kon",
+                            )
                             and float(v_i) <= 0.0
                         ) or (ep_canon == "half_life" and float(v_i) < 0.0):
                             quarantine_counts["nonpositive_log_target"] = (
@@ -2764,48 +2855,137 @@ def extract_nonoverlapping_val_observations(
     Reads Hitlist v2's ``training_set_overlap`` list column directly from the underlying Arrow
     table when available (falling back to ``obs.provenance["training_set_overlap"]``), enabling
     genuinely out-of-sample external baseline comparisons (e.g. Class II BA with zero
-    ``netmhciipan_4_3`` training-set overlap).
+    ``netmhciipan_4_3`` training-set overlap, or ``"*"`` for zero overlap with any tool).
     """
     if pool is None or len(pool) == 0:
         return []
     excl = {str(t).strip().lower() for t in excluded_tool_tags if str(t or "").strip()}
+
+    def _hits_excl(raw: Any) -> bool:
+        if not excl or raw is None:
+            return False
+        if isinstance(raw, str):
+            tags = [
+                t.strip().lower()
+                for t in raw.split(",")
+                if t.strip() and t.strip().lower() not in ("none", "no_overlap", "disjoint")
+            ]
+        elif isinstance(raw, Iterable):
+            tags = [
+                str(t).strip().lower()
+                for t in raw
+                if str(t).strip()
+                and str(t).strip().lower() not in ("none", "no_overlap", "disjoint")
+            ]
+        else:
+            return False
+        if not tags:
+            return False
+        return ("*" in excl) or any(t in excl for t in tags)
+
     store = getattr(pool, "_row_store", None)
     tbl = getattr(store, "_table", None)
     raw_idxs = getattr(pool, "_indices", None)
     out: list[Any] = []
-    if tbl is not None and "training_set_overlap" in tbl.schema.names:
-        ov_col = tbl["training_set_overlap"].to_pylist()
-        idx_iter = raw_idxs.tolist() if raw_idxs is not None else list(range(int(tbl.num_rows)))
-        keep_pos: list[int] = []
-        for pos, ri in enumerate(idx_iter):
-            tags = ov_col[int(ri)] or ()
-            if excl and any(str(t).strip().lower() in excl for t in tags):
-                continue
-            keep_pos.append(pos)
-            if len(keep_pos) >= int(max_rows) * 2:
-                break
-        cand_rows = (
-            list(pool.view(keep_pos)) if hasattr(pool, "view") else [pool[p] for p in keep_pos]
-        )
-        for r in cand_rows:
-            if (
-                getattr(r, "value", None) is not None
-                and getattr(r, "mhc", ())
-                and len(r.peptide) >= 5
-            ):
-                out.append(r)
-                if len(out) >= int(max_rows):
+    if tbl is not None:
+        if excl and "training_set_overlap" not in tbl.schema.names:
+            raise ValueError(
+                "Cannot filter external training_set_overlap: Arrow table is missing "
+                "'training_set_overlap' column (failing closed rather than treating unchecked "
+                "rows as disjoint)."
+            )
+        if "training_set_overlap" in tbl.schema.names:
+            ov_col = tbl["training_set_overlap"].to_pylist()
+            idx_iter = raw_idxs.tolist() if raw_idxs is not None else list(range(int(tbl.num_rows)))
+            keep_pos: list[int] = []
+            for pos, ri in enumerate(idx_iter):
+                if _hits_excl(ov_col[int(ri)]):
+                    continue
+                keep_pos.append(pos)
+                if len(keep_pos) >= int(max_rows) * 2:
                     break
-        return out
+            cand_rows = (
+                list(pool.view(keep_pos)) if hasattr(pool, "view") else [pool[p] for p in keep_pos]
+            )
+            for r in cand_rows:
+                if (
+                    getattr(r, "value", None) is not None
+                    and getattr(r, "mhc", ())
+                    and len(r.peptide) >= 5
+                ):
+                    out.append(r)
+                    if len(out) >= int(max_rows):
+                        break
+            return out
     for r in pool:
-        tags = (getattr(r, "provenance", None) or {}).get("training_set_overlap") or ()
-        if excl and any(str(t).strip().lower() in excl for t in tags):
+        prov = getattr(r, "provenance", None) or {}
+        if excl and "training_set_overlap" not in prov:
+            raise ValueError(
+                "Cannot filter external training_set_overlap: observation provenance is missing "
+                "'training_set_overlap' (failing closed)."
+            )
+        if _hits_excl(prov.get("training_set_overlap")):
             continue
         if getattr(r, "value", None) is not None and getattr(r, "mhc", ()) and len(r.peptide) >= 5:
             out.append(r)
             if len(out) >= int(max_rows):
                 break
     return out
+
+
+def verify_loaded_overlap_sources(
+    release_dir: str | Path,
+    required_tags: Iterable[str],
+) -> dict[str, dict[str, Any]]:
+    """Fail closed if any requested external-predictor overlap archive was not loaded.
+
+    Reads ``manifest.json["training_set_overlap_sources"]`` from a Hitlist v2 release directory
+    and verifies every tag in ``required_tags`` (skipping wildcard ``"*"``) has
+    ``status == "loaded"`` and ``n_unique_peptides > 0``. Prevents silently treating unfetched
+    or unaudited predictors (e.g. ``mhcprime``, ``bigmhc_im``, ``prime``) as 0%-overlap disjoint.
+    """
+    tags = sorted(
+        {
+            str(t).strip().lower()
+            for t in required_tags
+            if str(t or "").strip() and str(t).strip() != "*"
+        }
+    )
+    if not tags:
+        return {}
+    manifest_p = Path(release_dir) / "manifest.json"
+    if not manifest_p.is_file():
+        raise ValueError(
+            f"Cannot verify training_set_overlap_sources: {manifest_p} not found (failing closed)."
+        )
+    manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
+    sources = manifest.get("training_set_overlap_sources")
+    if not isinstance(sources, Mapping):
+        raise ValueError(
+            f"Cannot verify training_set_overlap_sources in {manifest_p}: "
+            "manifest lacks 'training_set_overlap_sources' mapping (failing closed)."
+        )
+    norm_sources = {str(k).strip().lower(): v for k, v in sources.items()}
+    unavailable: list[str] = []
+    verified: dict[str, dict[str, Any]] = {}
+    for tag in tags:
+        entry = norm_sources.get(tag)
+        if not isinstance(entry, Mapping):
+            unavailable.append(f"{tag} (not in manifest)")
+            continue
+        status = str(entry.get("status") or "").strip().lower()
+        n_peps = int(entry.get("n_unique_peptides") or 0)
+        if status != "loaded" or n_peps <= 0:
+            unavailable.append(f"{tag} (status={status!r}, n_unique_peptides={n_peps})")
+            continue
+        verified[tag] = dict(entry)
+    if unavailable:
+        raise ValueError(
+            "Requested external-predictor exclusion tag(s) were NOT loaded in Hitlist release "
+            f"{release_dir}: {', '.join(unavailable)} (failing closed so unaudited rows are "
+            "never misrepresented as externally disjoint)."
+        )
+    return verified
 
 
 __all__ = [
@@ -2818,4 +2998,5 @@ __all__ = [
     "load_hitlist_v2_proteome_dict",
     "load_hitlist_v2_release",
     "load_hitlist_v2_structural_registers",
+    "verify_loaded_overlap_sources",
 ]

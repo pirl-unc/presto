@@ -29,7 +29,7 @@ from presto.scripts.launch_wave_l_v16_unified_register_affinity import (  # noqa
 )
 
 PROJECT = "lccc-rubinsteyn-vincent-labs"
-BUCKET = "gs://presto-experiments-357760984037"
+BUCKET = "gs://pirl-presto"
 RUN_PREFIX = f"{BUCKET}/runs/{EXP_DIR.name}"
 SERVICE_ACCOUNT = f"presto-wave-l-20261229@{PROJECT}.iam.gserviceaccount.com"
 SUBNET = "parakeet-bench-us-central1"
@@ -345,6 +345,26 @@ def main() -> None:
             if res.returncode == 0:
                 (receipts_dir / f"{arm}.json").write_text(res.stdout, encoding="utf-8")
                 print(f"[pos-enc-gcp] CREATED {vm_name} in {zone}!", flush=True)
+                created = True
+                break
+            # Guard against client read-timeout after GCP already created the instance!
+            check_now = subprocess.check_output(
+                [
+                    "gcloud",
+                    "compute",
+                    "instances",
+                    "list",
+                    f"--project={PROJECT}",
+                    f"--filter=name={vm_name}",
+                    "--format=value(zone)",
+                ],
+                text=True,
+            ).strip()
+            if check_now:
+                print(
+                    f"[pos-enc-gcp] {vm_name} exists in {check_now} despite CLI error; skipping fallback.",
+                    flush=True,
+                )
                 created = True
                 break
             print(

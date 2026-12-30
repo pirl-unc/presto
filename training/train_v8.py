@@ -42,7 +42,7 @@ import torch
 from torch.nn import functional as F
 
 from ..data.ectodomain import ReceptorInput, resolve_receptor
-from ..data.modular import Observation
+from ..data.modular import ENDPOINTS, Observation
 from ..models.execution_policy import HardwareRuntimePlanner, TrainingExecutionPlan
 from ..models.presto_v6 import resolve_row_immune_species
 from ..models.presto_v8 import (
@@ -131,16 +131,74 @@ def _safe_log_ndtr(z: torch.Tensor) -> torch.Tensor:
     return torch.where(zf >= -5.0, direct, asymp)
 
 
+_LN2 = math.log(2.0)
+
+
+def _log1mexp(neg_x: torch.Tensor) -> torch.Tensor:
+    """Numerically stable ``log(1 - exp(neg_x))`` for ``neg_x <= 0`` (Mächler 2012)."""
+    x = neg_x.float().clamp_max(-1e-7)
+    return torch.where(
+        x > -_LN2,
+        torch.log((-torch.expm1(x)).clamp_min(1e-30)),
+        torch.log1p((-torch.exp(x)).clamp_max(1.0 - 1e-30)),
+    )
+
+
+def _log_normal_interval_prob(z_low: torch.Tensor, z_high: torch.Tensor) -> torch.Tensor:
+    """Exact, tail-stable ``log(Phi(z_high) - Phi(z_low))`` for ``z_low <= z_high``."""
+    zl = z_low.float().clamp(-12.0, 12.0)
+    zh = z_high.float().clamp(-12.0, 12.0)
+    # Enforce tiny minimum width so degenerate l == u never produces -inf / NaN
+    zh = torch.maximum(zh, zl + 1e-5)
+    # Use upper-tail symmetry when z_low + z_high > 0 to eliminate catastrophic cancellation
+    use_right = (zl + zh) > 0.0
+    a = torch.where(use_right, -zh, zl)
+    b = torch.where(use_right, -zl, zh)
+    log_a = _safe_log_ndtr(a)
+    log_b = _safe_log_ndtr(b)
+    return log_b + _log1mexp(log_a - log_b)
+
+
+def _observation_interval_bounds(row: Observation) -> tuple[float, float]:
+    """Return ``(low, high)`` interval bounds in target space (``nan`` for open/absent sides)."""
+    prov = row.provenance or {}
+    vlo = prov.get("value_low")
+    vhi = prov.get("value_high")
+    if vlo is None and vhi is None:
+        return float("nan"), float("nan")
+    use_log10 = bool(ENDPOINTS[row.endpoint].log10) if row.endpoint in ENDPOINTS else False
+
+    def _to_target(raw_v: Any) -> float:
+        if raw_v is None or isinstance(raw_v, bool):
+            return float("nan")
+        vf = float(raw_v)
+        if not math.isfinite(vf):
+            return float("nan")
+        if use_log10:
+            if vf <= 0.0:
+                return float("nan")
+            return math.log10(max(vf, 1e-3))
+        return vf
+
+    lo_t = _to_target(vlo)
+    hi_t = _to_target(vhi)
+    if math.isfinite(lo_t) and math.isfinite(hi_t) and lo_t > hi_t:
+        lo_t, hi_t = hi_t, lo_t
+    return lo_t, hi_t
+
+
 def heteroscedastic_tobit_loss(
     mu: torch.Tensor,
     log_var: torch.Tensor,
     target: torch.Tensor,
     qual_code: torch.Tensor,
     *,
+    target_low: torch.Tensor | None = None,
+    target_high: torch.Tensor | None = None,
     beta: float = 0.5,
     beta_nll: float = 0.5,
 ) -> torch.Tensor:
-    """Seitzer et al. (ICLR 2022) beta-NLL Smooth-L1 + exact Gaussian Tobit censoring NLL.
+    """Seitzer et al. (ICLR 2022) beta-NLL Smooth-L1 + exact Gaussian Tobit & interval NLL.
 
     Multiplying exact heteroscedastic NLL by ``sigma^(2*beta_nll).detach()`` preserves the
     unbiased MLE variance fixed point while preventing early ``log_var`` inflation from
@@ -148,6 +206,10 @@ def heteroscedastic_tobit_loss(
 
     ``qual_code``: ``0`` = exact ``=``, ``-1`` = left-censored ``< target``,
     ``+1`` = right-censored ``> target``.
+    When ``target_low`` / ``target_high`` carry finite interval bounds (``nan`` = absent):
+      - both finite (``l <= Y <= u``): ``-log(Phi((u - mu)/sigma) - Phi((l - mu)/sigma))``
+      - only ``u`` finite (``Y <= u``): ``-log Phi((u - mu)/sigma)``
+      - only ``l`` finite (``Y >= l``): ``-log Phi((mu - l)/sigma)``
     """
     mf = mu.float()
     tf = target.float()
@@ -170,6 +232,27 @@ def heteroscedastic_tobit_loss(
 
     out = torch.where(qual_code < 0, left_nll, exact_nll)
     out = torch.where(qual_code > 0, right_nll, out)
+
+    if target_low is not None or target_high is not None:
+        lo_t = target_low.float() if target_low is not None else torch.full_like(tf, float("nan"))
+        hi_t = target_high.float() if target_high is not None else torch.full_like(tf, float("nan"))
+        has_lo = torch.isfinite(lo_t)
+        has_hi = torch.isfinite(hi_t)
+        both_int = has_lo & has_hi
+        left_only = (~has_lo) & has_hi
+        right_only = has_lo & (~has_hi)
+
+        lo_safe = torch.where(has_lo, lo_t, tf)
+        hi_safe = torch.where(has_hi, hi_t, tf)
+        z_lo = ((lo_safe - mf) / sigma).clamp(-12.0, 12.0)
+        z_hi = ((hi_safe - mf) / sigma).clamp(-12.0, 12.0)
+        interval_nll = -_log_normal_interval_prob(z_lo, z_hi)
+        left_int_nll = -_safe_log_ndtr(z_hi)
+        right_int_nll = -_safe_log_ndtr(-z_lo)
+
+        out = torch.where(both_int, interval_nll, out)
+        out = torch.where(left_only, left_int_nll, out)
+        out = torch.where(right_only, right_int_nll, out)
     return out
 
 
@@ -496,13 +579,17 @@ def _build_v8_plan(
         if ep in _AFFINITY_EPS:
             y_t = observation_target(row)
             qc = _qualifier_code(row.qualifier)
+            lo_t, hi_t = _observation_interval_bounds(row)
+            has_interval = math.isfinite(lo_t) or math.isfinite(hi_t)
             is_c2 = _row_is_class_ii(row)
             aff_reg_w += w
             if is_c2:
                 aff_reg_w_ii += w
             else:
                 aff_reg_w_i += w
-            if qc == 0:
+            # Exclude ambiguous affinity_mixed and interval-bounded rows from method-matched
+            # exact pairwise ranking groups!
+            if qc == 0 and ep != "affinity_mixed" and not has_interval:
                 b_head = resolve_binding_output_head(ep, row.assay_method)
                 study = _study_scope_key(row)
                 rg_k = (_mhc_bag_identity(row), b_head, study) if study else None
@@ -765,7 +852,13 @@ def _pack_v8_atomic_microbatches(
                 pid = _parent_bag_key(r)
                 if pid is not None:
                     keys.append(("elut_bag", pid, bm))
-        elif ep in _AFFINITY_EPS and r.qualifier == "=" and r.value is not None:
+        elif (
+            ep in _AFFINITY_EPS
+            and ep != "affinity_mixed"
+            and r.qualifier == "="
+            and r.value is not None
+            and not any(math.isfinite(x) for x in _observation_interval_bounds(r))
+        ):
             study = _study_scope_key(r)
             if study:
                 b_head = resolve_binding_output_head(ep, r.assay_method)
@@ -874,6 +967,9 @@ def _compute_v8_chunk(
     aff_i: list[int] = []
     aff_y: list[float] = []
     aff_q: list[int] = []
+    aff_lo: list[float] = []
+    aff_hi: list[float] = []
+    aff_pair_elig: list[bool] = []
     aff_w: list[float] = []
     aff_c2: list[bool] = []
     aff_rg: list[tuple[Any, ...] | None] = []
@@ -978,15 +1074,24 @@ def _compute_v8_chunk(
         if ep in _AFFINITY_EPS:
             y_t = observation_target(row)
             qc = _qualifier_code(row.qualifier)
+            lo_t, hi_t = _observation_interval_bounds(row)
+            has_interval = math.isfinite(lo_t) or math.isfinite(hi_t)
             aff_i.append(idx)
             aff_y.append(y_t)
             aff_q.append(qc)
+            aff_lo.append(lo_t)
+            aff_hi.append(hi_t)
+            aff_pair_elig.append(qc == 0 and ep != "affinity_mixed" and not has_interval)
             aff_w.append(w)
             aff_c2.append(_row_is_class_ii(row))
-            b_head = resolve_binding_output_head(ep, row.assay_method)
-            study = _study_scope_key(row)
-            aff_rg.append((_mhc_bag_identity(row), b_head, study) if study else None)
-            aff_xg.append((row.peptide, b_head, study) if study else None)
+            if qc == 0 and ep != "affinity_mixed" and not has_interval:
+                b_head = resolve_binding_output_head(ep, row.assay_method)
+                study = _study_scope_key(row)
+                aff_rg.append((_mhc_bag_identity(row), b_head, study) if study else None)
+                aff_xg.append((row.peptide, b_head, study) if study else None)
+            else:
+                aff_rg.append(None)
+                aff_xg.append(None)
         elif ep == "qualitative_binding":
             qual_i.append(idx)
             qual_y.append(observation_target(row))
@@ -1153,14 +1258,33 @@ def _compute_v8_chunk(
             y = torch.tensor([aff_y[k] for k in sel_aff], device=dev, dtype=dt)
             q = torch.tensor([aff_q[k] for k in sel_aff], device=dev, dtype=torch.long)
             w_t = torch.tensor([aff_w[k] for k in sel_aff], device=dev, dtype=dt)
+            has_any_int = any(math.isfinite(aff_lo[k]) or math.isfinite(aff_hi[k]) for k in sel_aff)
+            t_lo = (
+                torch.tensor([aff_lo[k] for k in sel_aff], device=dev, dtype=dt)
+                if has_any_int
+                else None
+            )
+            t_hi = (
+                torch.tensor([aff_hi[k] for k in sel_aff], device=dev, dtype=dt)
+                if has_any_int
+                else None
+            )
             parts.append(
                 _weighted_sum_over(
-                    heteroscedastic_tobit_loss(p, l_v, y, q, beta_nll=float(tobit_beta_nll)),
+                    heteroscedastic_tobit_loss(
+                        p,
+                        l_v,
+                        y,
+                        q,
+                        target_low=t_lo,
+                        target_high=t_hi,
+                        beta_nll=float(tobit_beta_nll),
+                    ),
                     w_t,
                     reg_denom,
                 )
             )
-            ex_pos = [j for j, k in enumerate(sel_aff) if aff_q[k] == 0]
+            ex_pos = [j for j, k in enumerate(sel_aff) if aff_pair_elig[k]]
             if quant_pairwise_weight > 0.0 and len(ex_pos) >= 2:
                 ei = torch.tensor(ex_pos, dtype=torch.long, device=dev)
                 pe, ye = p.index_select(0, ei), y.index_select(0, ei)
@@ -4064,13 +4188,19 @@ def train_step_v8(
             deferred_total_terms.append(w_tc.detach().float().reshape(()))
 
         if float(aff_offset_l2_weight) > 0.0:
-            aff_reg_params: list[torch.Tensor] = []
+            aff_reg_terms: list[torch.Tensor] = []
             for attr_name in ("aff_assay_offset", "aff_assay_offset_open", "aff_assay_pep_offset"):
                 mod_a = getattr(model, attr_name, None)
                 if isinstance(mod_a, torch.nn.Module):
-                    aff_reg_params.extend(p for p in mod_a.parameters() if p.requires_grad)
-            if aff_reg_params:
-                aff_l2 = torch.stack([p.float().pow(2).mean() for p in aff_reg_params]).mean()
+                    for p in mod_a.parameters():
+                        if p.requires_grad:
+                            aff_reg_terms.append(p.float().pow(2).mean())
+            mixed_lv_p = getattr(model, "mixed_affinity_log_var_delta", None)
+            if isinstance(mixed_lv_p, torch.nn.Parameter) and mixed_lv_p.requires_grad:
+                # Regularize mixed-affinity nuisance dispersion gently toward its -2.0 prior
+                aff_reg_terms.append((mixed_lv_p.float() + 2.0).pow(2).mean())
+            if aff_reg_terms:
+                aff_l2 = torch.stack(aff_reg_terms).mean()
                 w_aff = (float(aff_offset_l2_weight) * aff_l2).float()
                 reg_terms.append(w_aff)
                 deferred_gpu["loss_aff_offset_l2"] = aff_l2.detach().float().reshape(())
