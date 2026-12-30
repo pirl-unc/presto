@@ -158,7 +158,12 @@ def main() -> None:
     subprocess.run(
         ["gcloud", "storage", "cp", str(pkg_tar), f"{RUN_PREFIX}/shared/package.tar.gz"],
         check=True,
-        env={**os.environ, "CLOUDSDK_STORAGE_PARALLEL_COMPOSITE_UPLOAD_ENABLED": "False"},
+        env={
+            **os.environ,
+            "CLOUDSDK_STORAGE_PARALLEL_COMPOSITE_UPLOAD_ENABLED": "False",
+            "CLOUDSDK_STORAGE_PROCESS_COUNT": "1",
+            "CLOUDSDK_STORAGE_THREAD_COUNT": "1",
+        },
     )
     print(f"[netmhc-sota] Uploaded {RUN_PREFIX}/shared/package.tar.gz", flush=True)
 
