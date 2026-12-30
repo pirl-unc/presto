@@ -69,6 +69,7 @@ from .execution_policy import (
 from .register_layout import RegisterLayout, spans_for_length
 from .binding_interfaces import (
     BINDING_ROLE_NAMES,
+    VALID_PFR_POS_MODES,
     BidirectionalInducedFitBlock,
     CoreRelativePositionEncoder,
     DualTerminusEncoder,
@@ -144,6 +145,8 @@ VALID_BAG_AGG_MODES: tuple[str, ...] = (
     "logmeanexp",
     "logsumexp",
     "locus_weighted_logsumexp",
+    "bag_langmuir_logsumexp",
+    "bag_locus_logsumexp",
     "noisy_or",
 )
 VALID_PRESENTATION_BINDING_MODES: tuple[str, ...] = (
@@ -176,7 +179,12 @@ def _aggregate_allele_bag_logits(
         exact float32 ``logit(1 - exp(-sum_a softplus(s_a)))``, responsibility
         ``w_a = softplus(s_a) / sum_b softplus(s_b)``.
     """
-    if mode in ("logsumexp", "locus_weighted_logsumexp"):
+    if mode in (
+        "logsumexp",
+        "locus_weighted_logsumexp",
+        "bag_langmuir_logsumexp",
+        "bag_locus_logsumexp",
+    ):
         lse, w = _segment_logsumexp_and_softmax(scores, seg_ids, n_segs)
         return lse, w
     if mode == "noisy_or":
@@ -1684,6 +1692,7 @@ class _SlidingRegisterBindingHead(nn.Module):
         suppress_open_groove_terminus: bool = False,
         closed_early_terminus: bool = False,
         core_relative_pfr_pos: bool = False,
+        pfr_pos_mode: str = "default",
         register_preserving_presentation: bool = False,
         core_relative_recognition: bool = False,
         n_pres_registers: int = 4,
@@ -1733,7 +1742,15 @@ class _SlidingRegisterBindingHead(nn.Module):
         self.bidirectional_rounds = max(0, int(bidirectional_rounds))
         self.suppress_open_groove_terminus = bool(suppress_open_groove_terminus)
         self.closed_early_terminus = bool(closed_early_terminus)
-        self.core_relative_pfr_pos = bool(core_relative_pfr_pos)
+        eff_pfr_mode = str(pfr_pos_mode or "default").strip()
+        if eff_pfr_mode == "default" and bool(core_relative_pfr_pos):
+            eff_pfr_mode = "discrete_slots"
+        if eff_pfr_mode not in VALID_PFR_POS_MODES:
+            raise ValueError(
+                f"Unknown pfr_pos_mode={eff_pfr_mode!r}; expected one of {VALID_PFR_POS_MODES}"
+            )
+        self.pfr_pos_mode = eff_pfr_mode
+        self.core_relative_pfr_pos = self.pfr_pos_mode == "discrete_slots"
         self.register_preserving_presentation = bool(register_preserving_presentation)
         self.core_relative_recognition = bool(core_relative_recognition)
         self.n_pres_registers = max(1, int(n_pres_registers))
@@ -1765,6 +1782,7 @@ class _SlidingRegisterBindingHead(nn.Module):
                 n_heads=n_heads,
                 dropout=dropout,
                 core_relative_pfr_pos=self.core_relative_pfr_pos,
+                pfr_pos_mode=self.pfr_pos_mode,
             )
         else:
             self.dual_term_enc = None
@@ -3874,6 +3892,7 @@ class PrestoV8Config:
     separate_nk_head: bool = False
     sequence_pos_encoding: str = "sinusoidal"
     core_relative_pfr_pos: bool = False
+    pfr_pos_mode: str = "default"
     register_preserving_presentation: bool = False
     core_relative_recognition: bool = False
     mixed_affinity_dispersion: bool = False
@@ -3922,6 +3941,10 @@ class PrestoV8Config:
             raise ValueError(
                 f"Unknown sequence_pos_encoding={self.sequence_pos_encoding!r}; "
                 f"expected one of {VALID_SEQUENCE_POS_ENCODINGS}"
+            )
+        if self.pfr_pos_mode not in VALID_PFR_POS_MODES:
+            raise ValueError(
+                f"Unknown pfr_pos_mode={self.pfr_pos_mode!r}; expected one of {VALID_PFR_POS_MODES}"
             )
         if float(self.loading_half_max_kd_nm_init) <= 0.0:
             raise ValueError("loading_half_max_kd_nm_init must be > 0 nM")
@@ -6152,6 +6175,7 @@ class PrestoV8(nn.Module):
                     suppress_open_groove_terminus=bool(enc_pos_encoding == "rope"),
                     closed_early_terminus=bool(seq_pe_mode == "rope_closed_early_term"),
                     core_relative_pfr_pos=bool(self.config.core_relative_pfr_pos),
+                    pfr_pos_mode=str(self.config.pfr_pos_mode),
                     register_preserving_presentation=bool(
                         self.config.register_preserving_presentation
                     ),
@@ -6415,11 +6439,12 @@ class PrestoV8(nn.Module):
             self.reg_pres_ctx_mod = None
             self.reg_pres_out = None
 
-        # Optional sequence-grounded relative MHC locus surface-expression prior (M2b):
+        # Optional sequence-grounded relative MHC locus surface-expression prior (M2b / M2b_bag):
         # predicts bounded [-2.5, +2.5] nat relative expression from 4-domain MHC z_mhc
         # (zero allele-name sidecars; bag-centered inside logsumexp so monoallelic |A|=1 and
         # single-locus IP bags receive exact 0.0 shift).
-        if self.config.bag_agg_mode == "locus_weighted_logsumexp":
+        self._last_locus_prior_reg: torch.Tensor | None = None
+        if self.config.bag_agg_mode in ("locus_weighted_logsumexp", "bag_locus_logsumexp"):
             _loc_out = nn.Linear(max(32, d // 2), 1)
             nn.init.zeros_(_loc_out.weight)
             nn.init.zeros_(_loc_out.bias)
@@ -8309,6 +8334,7 @@ class PrestoV8(nn.Module):
         When ``collated`` (a ``CollatedV8Batch`` built on the background CPU prefetch thread)
         is supplied, consumes pre-tokenized/pre-aligned tensors directly with exact parity.
         """
+        self._last_locus_prior_reg = None
         n = len(rows)
         dev = next(self.parameters()).device
         dt = next(self.parameters()).dtype
@@ -8988,6 +9014,7 @@ class PrestoV8(nn.Module):
                 surface_presentation_state = z_pres_closed
 
             # Biophysical joint probability gating: non-binders cannot hijack top-0.1% tail!
+            use_bag_langmuir = self._uses_bag_level_langmuir_floor()
             if (
                 self.config.register_preserving_presentation
                 and isinstance(binding_outputs.get("reg_cand_log_kd_cal"), torch.Tensor)
@@ -9004,11 +9031,12 @@ class PrestoV8(nn.Module):
                         c_endog=c_endog,
                         c_open=c_open,
                         dtype=dt,
+                        omit_background_floor=use_bag_langmuir,
                     )
                 )
             else:
                 c_bind_loading_logit, kd_center, proc_scale = self._compute_binding_loading_logit(
-                    c_kd, c_open=c_open, dtype=dt
+                    c_kd, c_open=c_open, dtype=dt, omit_background_floor=use_bag_langmuir
                 )
             c_q1_cyto = processing_canon_logit.index_select(0, cand_row_t)
             if (
@@ -9059,11 +9087,8 @@ class PrestoV8(nn.Module):
             c_delta_ctx = c_delta_all_raw - c_delta_wt_raw
             c_delta_load = c_delta_wt + c_delta_ctx
             c_delta_wt_out = c_delta_wt
-            c_pres_mu = c_pres_phys + c_delta_load
-
-            # Stage 4b: Exact additive MS log-odds factorization (100% elution grads -> pres!)
-            c_ms_mu = ms_flyability_logit.index_select(0, cand_row_t)
-            c_obs_mu = c_pres_mu + c_ms_mu
+            c_pres_spec = c_pres_phys + c_delta_load
+            c_pres_phys_spec = c_pres_phys
 
             # Multi-allele bag aggregation across candidate MHC alleles
             bag_cnt = torch.zeros((n,), device=dev, dtype=dt).index_add_(
@@ -9072,14 +9097,23 @@ class PrestoV8(nn.Module):
             agg_mode = str(self.config.bag_agg_mode)
             if self.allele_locus_expr_prior is not None:
                 c_pres_locus_bias = self._compute_bag_centered_locus_bias(
-                    mhc_ectodomain_state, cand_m4_t, cand_row_t, n, bag_cnt
+                    mhc_ectodomain_state, cand_m4_t, cand_row_t, n, bag_cnt, record_reg=True
                 )
-                c_pres_agg = c_pres_mu + c_pres_locus_bias
-                c_pres_phys_agg = c_pres_phys + c_pres_locus_bias
+                c_pres_agg = c_pres_spec + c_pres_locus_bias
+                c_pres_phys_agg = c_pres_phys_spec + c_pres_locus_bias
             else:
-                c_pres_agg = c_pres_mu
-                c_pres_phys_agg = c_pres_phys
+                c_pres_agg = c_pres_spec
+                c_pres_phys_agg = c_pres_phys_spec
             bag_p, w_p = _aggregate_allele_bag_logits(c_pres_agg, cand_row_t, n, bag_cnt, agg_mode)
+            if use_bag_langmuir:
+                bag_p = self._apply_bag_langmuir_floor(bag_p, dtype=dt)
+                c_pres_mu = self._apply_bag_langmuir_floor(c_pres_spec, dtype=dt)
+                c_pres_phys = self._apply_bag_langmuir_floor(c_pres_phys_spec, dtype=dt)
+            else:
+                c_pres_mu = c_pres_spec
+            # Stage 4b: Exact additive MS log-odds factorization (100% elution grads -> pres!)
+            c_ms_mu = ms_flyability_logit.index_select(0, cand_row_t)
+            c_obs_mu = c_pres_mu + c_ms_mu
             c_pres_weights = w_p.to(dtype=dt)
             surface_presentation_logit = torch.where(
                 bag_cnt > 0.5, bag_p.to(dtype=dt), surface_presentation_logit
@@ -9097,6 +9131,8 @@ class PrestoV8(nn.Module):
             bag_pp, _ = _aggregate_allele_bag_logits(
                 c_pres_phys_agg, cand_row_t, n, bag_cnt, agg_mode
             )
+            if use_bag_langmuir:
+                bag_pp = self._apply_bag_langmuir_floor(bag_pp, dtype=dt)
             surface_presentation_phys_logit = torch.where(
                 bag_cnt > 0.5, bag_pp.to(dtype=dt), surface_presentation_phys_logit
             )
@@ -10514,6 +10550,7 @@ class PrestoV8(nn.Module):
             else:
                 z_pres_state = z_pres_closed
 
+            use_bag_langmuir_sb = self._uses_bag_level_langmuir_floor()
             if (
                 self.config.register_preserving_presentation
                 and reg_kd_u is not None
@@ -10530,11 +10567,12 @@ class PrestoV8(nn.Module):
                         c_endog=c_endog,
                         c_open=c_open,
                         dtype=dt,
+                        omit_background_floor=use_bag_langmuir_sb,
                     )
                 )
             else:
                 c_bind_loading_logit, kd_center, proc_scale = self._compute_binding_loading_logit(
-                    c_kd, c_open=c_open, dtype=dt
+                    c_kd, c_open=c_open, dtype=dt, omit_background_floor=use_bag_langmuir_sb
                 )
 
             c_q1_cyto = _q1_cyto_dctx.index_select(0, sl_dctx)
@@ -10685,6 +10723,9 @@ class PrestoV8(nn.Module):
         bag_p_neg, _ = _aggregate_allele_bag_logits(
             cand_pres_agg, flat_slot, n_slots, bag_cnt, str(self.config.bag_agg_mode)
         )
+        use_bag_langmuir_neg = self._uses_bag_level_langmuir_floor()
+        if use_bag_langmuir_neg:
+            bag_p_neg = self._apply_bag_langmuir_floor(bag_p_neg, dtype=dt)
         neg_pres_logits = bag_p_neg.to(dtype=dt).view(n_pos, k_neg)
         neg_ms_logits = ms_det_dms.index_select(0, sb_d.pos_neg_dms_idx.reshape(-1)).view(
             n_pos, k_neg
@@ -10694,10 +10735,15 @@ class PrestoV8(nn.Module):
         # Detached per-(decoy, allele) max presentation score for zero-extra-pass HNM replay!
         n_pairs = int(z_bind_u.size(0))
         pair_max_pres = torch.full((n_pairs,), -1e4, device=dev, dtype=torch.float32)
+        c_pres_hnm = (
+            self._apply_bag_langmuir_floor(c_pres_mu.detach(), dtype=torch.float32)
+            if use_bag_langmuir_neg
+            else c_pres_mu.detach().float()
+        )
         pair_max_pres.scatter_reduce_(
             0,
             p_pair,
-            c_pres_mu.detach().float(),
+            c_pres_hnm,
             reduce="amax",
             include_self=False,
         )
@@ -10779,7 +10825,12 @@ class PrestoV8(nn.Module):
             return readout_mu
         fe = boltzmann_fe.to(device=readout_mu.device, dtype=readout_mu.dtype)
         if self.config.register_free_energy_mode == "exact_equilibrium_partition":
-            # 100% equilibrium partition-function affinity: zero competing linear readout_mu!
+            # M4a (res_b == 0): 100% equilibrium partition-function affinity.
+            # M4b (res_b > 0): exact equilibrium partition + bounded residual (e.g. +-0.5 log10 nM)
+            # for entropic/allosteric effects outside pairwise pocket energies.
+            res_b = float(self.config.boltzmann_kd_residual_bound)
+            if res_b > 0.0:
+                return prior_bias + fe + res_b * torch.tanh((readout_mu - prior_bias) / res_b)
             return prior_bias + fe
         res_b = float(self.config.boltzmann_kd_residual_bound)
         if res_b > 0.0:
@@ -10791,6 +10842,37 @@ class PrestoV8(nn.Module):
             return z_bind + self.binding_readout_mlp(z_bind)
         return z_bind
 
+    def _uses_bag_level_langmuir_floor(self) -> bool:
+        """True when ``pi_bg`` and ``basal_logit`` are applied ONCE per peptide bag after LSE."""
+        return (
+            self.config.bag_agg_mode in ("bag_langmuir_logsumexp", "bag_locus_logsumexp")
+            and self.config.presentation_binding_model == "langmuir_occupancy"
+            and self.presentation_background_floor_logit is not None
+            and self.presentation_basal_logit is not None
+        )
+
+    def _apply_bag_langmuir_floor(
+        self, log_specific_rate: torch.Tensor, *, dtype: torch.dtype
+    ) -> torch.Tensor:
+        """Apply a single per-peptide background floor ``pi_bg`` and ``basal_logit`` once.
+
+        Fixes the ``K * pi_bg`` non-binder floor inflation when summing ``K`` alleles in
+        multi-allele diploid bags via ``logsumexp``:
+        ``bag_logit = log(sum_{a in A} lambda_a + pi_bg) + basal_logit``.
+        """
+        assert (
+            self.presentation_background_floor_logit is not None
+            and self.presentation_basal_logit is not None
+        )
+        dev = log_specific_rate.device
+        log_pi = (
+            F.logsigmoid(self.presentation_background_floor_logit.float())
+            .clamp(math.log(1e-4), math.log(0.15))
+            .to(device=dev)
+        )
+        basal = self.presentation_basal_logit.float().to(device=dev)
+        return (torch.logaddexp(log_specific_rate.float(), log_pi) + basal).to(dtype=dtype)
+
     def _compute_binding_loading_logit(
         self,
         c_kd: torch.Tensor,
@@ -10798,6 +10880,7 @@ class PrestoV8(nn.Module):
         c_open: torch.Tensor | None = None,
         dtype: torch.dtype,
         detach_params: bool = False,
+        omit_background_floor: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Map intrinsic binding affinity ``log10(Kd_nM)`` into surface-loading log-rate.
 
@@ -10872,6 +10955,8 @@ class PrestoV8(nn.Module):
             # Compute log(theta_bind + pi_bg) in FP32 for exact dynamic range across 1..1e6 nM
             hill_f = kd_slope.float()
             log_occ = -F.softplus(hill_f * ln10 * (c_kd.float() - kd_center.float()))
+            if omit_background_floor:
+                return log_occ.to(dtype=dtype), kd_center, proc_scale
             log_pi = F.logsigmoid(p_bg.float()).clamp(math.log(1e-4), math.log(0.15)).to(device=dev)
             binding_logit = (torch.logaddexp(log_occ, log_pi) + p_basal.float().to(device=dev)).to(
                 dtype=dtype
@@ -10900,6 +10985,7 @@ class PrestoV8(nn.Module):
         c_endog: torch.Tensor,
         c_open: torch.Tensor | None = None,
         dtype: torch.dtype,
+        omit_background_floor: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute register-preserving competitive loading & HLA-DM/context editing before pooling.
 
@@ -10962,6 +11048,8 @@ class PrestoV8(nn.Module):
             log_a_k = log_a_k.masked_fill(~reg_valid, -1e4)
             log_z = torch.logsumexp(log_a_k, dim=-1)
             log_occ_total = -F.softplus(-log_z)
+            if omit_background_floor:
+                return log_occ_total.to(dtype=dtype), kd_center, proc_scale
             log_pi = (
                 F.logsigmoid(self.presentation_background_floor_logit.float())
                 .clamp(math.log(1e-4), math.log(0.15))
@@ -10992,6 +11080,8 @@ class PrestoV8(nn.Module):
         seg_ids: torch.Tensor,
         n_segs: int,
         bag_cnt: torch.Tensor,
+        *,
+        record_reg: bool = False,
     ) -> torch.Tensor:
         """Compute bag-centered relative locus log-abundance ``b_a - mean_{a' in A} b_{a'}``.
 
@@ -11001,7 +11091,14 @@ class PrestoV8(nn.Module):
         ratios (e.g. HLA-A/B vs HLA-C, HLA-DR vs HLA-DQ/DP) inside pan-locus multi-allele bags.
         """
         assert self.allele_locus_expr_prior is not None
-        raw_b = 2.5 * torch.tanh(self.allele_locus_expr_prior(mhc_ectodomain_state).squeeze(-1))
+        raw_pre = self.allele_locus_expr_prior(mhc_ectodomain_state).squeeze(-1)
+        if self.config.bag_agg_mode == "bag_locus_logsumexp":
+            raw_b = 2.5 * torch.tanh(raw_pre / 2.5)
+            if record_reg and raw_pre.numel() > 0:
+                rp_f = raw_pre.float()
+                self._last_locus_prior_reg = rp_f.mean().pow(2) + 0.1 * rp_f.pow(2).mean()
+        else:
+            raw_b = 2.5 * torch.tanh(raw_pre)
         cand_b = raw_b.index_select(0, cand_mhc_idx)
         seg_sum = torch.zeros((n_segs,), device=cand_b.device, dtype=torch.float32).index_add_(
             0, seg_ids, cand_b.float()

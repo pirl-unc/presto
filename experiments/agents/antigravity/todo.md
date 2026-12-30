@@ -18,11 +18,14 @@ Master Multi-Variant Experimental Series Spec:
   - Locked winners into next wave anchor: **`P3`** (Register-Preserving Presentation, `+6.1 pp`) and **`P4`** (Core-Relative Recognition, `+4.7 pp`, `3.4×` NK `NKG2A−NKG2C` selectivity, `100%` `PDB-102`, fastest `11.86 s/step`).
   - GCP consolidated cleanly into single bucket `gs://pirl-presto`; all Antigravity VMs & temporary buckets deleted.
 
+- **Wave M-Part 1 Complete (`2026-12-29_2320_antigravity_v9-wave-m-part1-v17-gcp`, `7/7` Arms on Hitlist `v17`):**
+  - **Promoted Winner:** **`M1a` (`--sequence-pos-encoding rope`)** — **`99.4%` Mean-14 / `101.1%` Median-14 External SoTA** (first Presto model >100% Median-14; `#1` SA-I `94.6%`, `#1` Radio `105.9%`, `#1` Fluor `160.2%`, `#1` `#289` `0.535`, `#1` Codex 676 WA ρ `0.480` / RMSE `1.038` / Opt ρ `0.436`, beating 1-epoch `G1@2972` in 1/3 steps) + **`M0b` (`--apply-curated-band-intervals`)** (`+0.034` optical ρ on Codex 676, `+6.5 pp` Fluor IC50, `100%` PDB-102).
+  - **Ditched / Deferred:** Ditched `M0a` (`--mixed-affinity-dispersion`) & `M1b` (`rope_closed_early_term`); deferred `logsumexp`/`M2b` until bag-level `pi_bg` (`log(sum_a theta_a + pi_bg)`) + zero-mean locus centering are fixed.
+
 ## Active Series Backlog (`≥2` Variants per Idea)
 
-1. **Wave M — `v17` Measurement Likelihoods & Canonical Architecture Consolidation (`1,000` steps × `bs=4096`, `lr=5.5e-4`, `2×` APC):**
-   - **M-Part 1 (`7` arms):** `M0` (`v17` compatible control `G1+P3+P4`), **Idea 0** (`M0a` `--mixed-affinity-dispersion` vs. `M0b` `--apply-curated-band-intervals`), **Idea 1** (`M1a` RoPE closed-only vs. `M1b` RoPE + Class-I-only early terminus residual), **Idea 2** (`M2a` exact `logsumexp` vs. `M2b` locus-expression-weighted `logsumexp`).
-   - **M-Part 2 (`5` arms):** `M*`, **Idea 3** (`M3a` discrete CR-PFR vs. `M3b` exp-decay rim + `P-1`/`P10` H-bond), **Idea 4** (`M4a` exact partition vs. `M4b` exact partition + bounded `±0.5` strain residual).
+1. **Wave M-Part 2 — Core-Relative PFR & Register Free Energy (`1,000` steps × `bs=4096` on `v17`):**
+   - **M-Part 2 (`5` arms):** Frozen anchor **`M* = M0 + M1a (rope) + M0b (curated band intervals)`**, **Idea 3** (`M3a` discrete CR-PFR vs. `M3b` exp-decay rim + `P-1`/`P10` H-bond), **Idea 4** (`M4a` exact partition vs. `M4b` exact partition + bounded `±0.5` strain residual). Also wire `#289` + disjoint sub-slices directly into online H100 final eval.
 2. **Wave N — Full Hitlist `v16` Corpus Recovery & Balanced Sampling (`1,000` steps):**
    - **N-Part 1 (`5` arms):** `N0`, **Idea 5** (`N1a` row-level `is_predicted_restriction` `+558k` vs. `N1b` + `0.5×` mixed weight), **Idea 6** (`N2a` `4k` pep-only + `512` APC + ERAP/Endo vs. `N2b` `1024` APC + repeat caps).
    - **N-Part 2 (`5` arms):** `N*`, **Idea 7** (`N3a` multi-charge TIMS `+1.18M` vs. `N3b` + non-DDA bulk negatives), **Idea 8** (`N4a` untyped T-cell `+278k` vs. `N4b` + task-scoped paired-TCR embargo `+~100k`).

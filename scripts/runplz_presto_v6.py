@@ -2916,6 +2916,7 @@ def run_presto_v6(
     separate_nk_head: bool = False,
     sequence_pos_encoding: str = "sinusoidal",
     core_relative_pfr_pos: bool = False,
+    pfr_pos_mode: str = "default",
     register_preserving_presentation: bool = False,
     core_relative_recognition: bool = False,
     mixed_affinity_dispersion: bool = False,
@@ -3419,6 +3420,8 @@ def run_presto_v6(
         extra_id_cfg["seq_pe"] = str(sequence_pos_encoding).strip()
     if bool(core_relative_pfr_pos):
         extra_id_cfg["core_rel_pfr"] = True
+    if str(pfr_pos_mode or "default").strip() != "default":
+        extra_id_cfg["pfr_pos"] = str(pfr_pos_mode).strip()
     if bool(register_preserving_presentation):
         extra_id_cfg["reg_pres"] = True
     if bool(core_relative_recognition):
@@ -6068,6 +6071,7 @@ def run_presto_v6(
             separate_nk_head=bool(separate_nk_head),
             sequence_pos_encoding=str(sequence_pos_encoding or "sinusoidal"),
             core_relative_pfr_pos=bool(core_relative_pfr_pos),
+            pfr_pos_mode=str(pfr_pos_mode or "default"),
             register_preserving_presentation=bool(register_preserving_presentation),
             core_relative_recognition=bool(core_relative_recognition),
             mixed_affinity_dispersion=bool(mixed_affinity_dispersion),
@@ -8358,6 +8362,7 @@ def main(
     separate_nk_head: bool = False,
     sequence_pos_encoding: str = "sinusoidal",
     core_relative_pfr_pos: bool = False,
+    pfr_pos_mode: str = "default",
     register_preserving_presentation: bool = False,
     core_relative_recognition: bool = False,
     mixed_affinity_dispersion: bool = False,
@@ -8571,6 +8576,7 @@ def main(
         separate_nk_head=separate_nk_head,
         sequence_pos_encoding=sequence_pos_encoding,
         core_relative_pfr_pos=core_relative_pfr_pos,
+        pfr_pos_mode=pfr_pos_mode,
         register_preserving_presentation=register_preserving_presentation,
         core_relative_recognition=core_relative_recognition,
         mixed_affinity_dispersion=mixed_affinity_dispersion,

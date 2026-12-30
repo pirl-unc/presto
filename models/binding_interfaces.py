@@ -529,6 +529,13 @@ class RoPESelfAttentionBlock(nn.Module):
         return x
 
 
+VALID_PFR_POS_MODES: tuple[str, ...] = (
+    "default",
+    "discrete_slots",
+    "exp_decay_hbond",
+)
+
+
 class PFRGrooveRimAttention(nn.Module):
     """Residue-level N-PFR and C-PFR cross-attention into the MHC groove tokens (#232).
 
@@ -544,11 +551,20 @@ class PFRGrooveRimAttention(nn.Module):
         dropout: float = 0.1,
         *,
         core_relative_pfr_pos: bool = False,
+        pfr_pos_mode: str = "default",
     ) -> None:
         super().__init__()
         self.n_heads = int(n_heads)
         self.dh = d_model // self.n_heads
-        self.core_relative_pfr_pos = bool(core_relative_pfr_pos)
+        eff_mode = str(pfr_pos_mode or "default").strip()
+        if eff_mode == "default" and bool(core_relative_pfr_pos):
+            eff_mode = "discrete_slots"
+        if eff_mode not in VALID_PFR_POS_MODES:
+            raise ValueError(
+                f"Unknown pfr_pos_mode={eff_mode!r}; expected one of {VALID_PFR_POS_MODES}"
+            )
+        self.pfr_pos_mode = eff_mode
+        self.core_relative_pfr_pos = eff_mode == "discrete_slots"
         self.q_norm = nn.LayerNorm(d_model)
         self.kv_norm = nn.LayerNorm(d_model)
         self.q_proj = nn.Linear(d_model, d_model)
@@ -558,7 +574,7 @@ class PFRGrooveRimAttention(nn.Module):
         self.c_dist_proj = nn.Linear(1, d_model)
         self.n_fuse = nn.Linear(d_model, d_model)
         self.c_fuse = nn.Linear(d_model, d_model)
-        if self.core_relative_pfr_pos:
+        if self.pfr_pos_mode == "discrete_slots":
             # Explicit core-relative PFR slots: N-flank {P-1, P-2, P-3+}, C-flank {P10, P11, P12+}
             # Zero-initialized residual projections preserve exact Step-0 behavior.
             self.n_rel_slot_emb: nn.Parameter | None = nn.Parameter(torch.randn(3, d_model) * 0.05)
@@ -586,6 +602,35 @@ class PFRGrooveRimAttention(nn.Module):
             self.c_rel_slot_emb = None
             self.n_core_rel_fuse = None
             self.c_core_rel_fuse = None
+        if self.pfr_pos_mode == "exp_decay_hbond":
+            # Continuous multi-scale exponential-decay rim kernels (init decay rates 0.15, 0.50,
+            # 1.50 via softplus) + dedicated conserved P-1 / P10 H-bond contact readout (M3b).
+            init_raw = torch.tensor([-1.821, -0.433, 1.247], dtype=torch.float32)
+            self.n_decay_raw: nn.Parameter | None = nn.Parameter(init_raw.clone())
+            self.c_decay_raw: nn.Parameter | None = nn.Parameter(init_raw.clone())
+            n_hb_out = nn.Linear(d_model, d_model)
+            c_hb_out = nn.Linear(d_model, d_model)
+            nn.init.zeros_(n_hb_out.weight)
+            nn.init.zeros_(n_hb_out.bias)
+            nn.init.zeros_(c_hb_out.weight)
+            nn.init.zeros_(c_hb_out.bias)
+            self.n_exp_hbond_fuse: nn.Sequential | None = nn.Sequential(
+                nn.LayerNorm(4 * d_model + 2),
+                nn.Linear(4 * d_model + 2, d_model),
+                nn.GELU(),
+                n_hb_out,
+            )
+            self.c_exp_hbond_fuse: nn.Sequential | None = nn.Sequential(
+                nn.LayerNorm(4 * d_model + 2),
+                nn.Linear(4 * d_model + 2, d_model),
+                nn.GELU(),
+                c_hb_out,
+            )
+        else:
+            self.n_decay_raw = None
+            self.c_decay_raw = None
+            self.n_exp_hbond_fuse = None
+            self.c_exp_hbond_fuse = None
         self.drop = nn.Dropout(dropout)
         self._precompute_grid_threshold = 512
         self._compiled_attend_precomputed: Any | None = None
@@ -820,6 +865,90 @@ class PFRGrooveRimAttention(nn.Module):
                     dim=-1,
                 )
                 z_c = z_c + self.c_core_rel_fuse(c_cr_in) * has_c1 * pfr_c_scale.to(
+                    dtype=p_dt
+                ).unsqueeze(-1)
+                return z_n, z_c
+
+            if (
+                self.pfr_pos_mode == "exp_decay_hbond"
+                and self.n_decay_raw is not None
+                and self.c_decay_raw is not None
+                and self.n_exp_hbond_fuse is not None
+                and self.c_exp_hbond_fuse is not None
+            ):
+                # 3 learned continuous exponential-decay rim kernels + explicit P-1 / P10 H-bond!
+                lam_n = F.softplus(self.n_decay_raw.float()).clamp(0.02, 4.0)  # (3,)
+                lam_c = F.softplus(self.c_decay_raw.float()).clamp(0.02, 4.0)  # (3,)
+                dn_off = (dist_n_raw - 1.0).clamp_min(0.0)
+                dc_off = (dist_c_raw - 1.0).clamp_min(0.0)
+                nm_f = n_mask.float()
+                cm_f = c_mask.float()
+                wn_ms = []
+                wc_ms = []
+                for k_i in range(3):
+                    wn_k = nm_f * torch.exp(-lam_n[k_i] * dn_off)
+                    wn_ms.append(
+                        (wn_k / wn_k.sum(dim=1, keepdim=True).clamp_min(1e-6)).to(dtype=dt)
+                    )
+                    wc_k = cm_f * torch.exp(-lam_c[k_i] * dc_off)
+                    wc_ms.append(
+                        (wc_k / wc_k.sum(dim=1, keepdim=True).clamp_min(1e-6)).to(dtype=dt)
+                    )
+                w_pm1 = (n_mask & ((dist_n_raw - 1.0).abs() < 0.5)).to(dtype=dt)
+                w_p10 = (c_mask & ((dist_c_raw - 1.0).abs() < 0.5)).to(dtype=dt)
+                templates = torch.stack(
+                    (
+                        w_n_norm,
+                        w_c_norm,
+                        wn_ms[0],
+                        wn_ms[1],
+                        wn_ms[2],
+                        w_pm1,
+                        wc_ms[0],
+                        wc_ms[1],
+                        wc_ms[2],
+                        w_p10,
+                    ),
+                    dim=1,
+                )
+                pooled = layout.project(p_rim, templates)
+                fin_fn = (
+                    self._compiled_finalize
+                    if self._compiled_finalize is not None
+                    else self._finalize_pfr_impl
+                )
+                z_n, z_c = fin_fn(
+                    pooled[:, 0], pooled[:, 1], n_cnt, c_cnt, pfr_n_scale, pfr_c_scale
+                )
+                p_dt = z_n.dtype
+                has_n1 = (n_cnt >= 0.5).to(dtype=p_dt)
+                has_c1 = (c_cnt >= 0.5).to(dtype=p_dt)
+                n_hb_in = torch.cat(
+                    (
+                        pooled[:, 2].to(dtype=p_dt) * has_n1,
+                        pooled[:, 3].to(dtype=p_dt) * has_n1,
+                        pooled[:, 4].to(dtype=p_dt) * has_n1,
+                        pooled[:, 5].to(dtype=p_dt) * has_n1,
+                        has_n1,
+                        torch.log1p(n_cnt).to(dtype=p_dt),
+                    ),
+                    dim=-1,
+                )
+                z_n = z_n + self.n_exp_hbond_fuse(n_hb_in) * has_n1 * pfr_n_scale.to(
+                    dtype=p_dt
+                ).unsqueeze(-1)
+                c_hb_in = torch.cat(
+                    (
+                        pooled[:, 6].to(dtype=p_dt) * has_c1,
+                        pooled[:, 7].to(dtype=p_dt) * has_c1,
+                        pooled[:, 8].to(dtype=p_dt) * has_c1,
+                        pooled[:, 9].to(dtype=p_dt) * has_c1,
+                        has_c1,
+                        torch.log1p(c_cnt).to(dtype=p_dt),
+                    ),
+                    dim=-1,
+                )
+                z_c = z_c + self.c_exp_hbond_fuse(c_hb_in) * has_c1 * pfr_c_scale.to(
                     dtype=p_dt
                 ).unsqueeze(-1)
                 return z_n, z_c

@@ -19,7 +19,7 @@ from presto.models.binding_interfaces import (
     compute_core_relative_template_features,
 )
 from presto.models.encoders import SequenceEncoder
-from presto.models.presto_v8 import PrestoV8, PrestoV8Config
+from presto.models.presto_v8 import PrestoV8, PrestoV8Config, _aggregate_allele_bag_logits
 from presto.models.register_layout import RegisterLayout
 
 _G1_CLS1 = (
@@ -666,3 +666,227 @@ def test_m2b_locus_weighted_logsumexp_invariants_and_ensemble() -> None:
     panels = ens.predict_panel(rows)
     assert len(panels) == 3
     assert panels[2]["deconvolution"]["bag_agg_mode"] == "locus_weighted_logsumexp"
+
+
+def test_m3b_exp_decay_hbond_pfr_invariants_and_grads() -> None:
+    """Verify M3b (exp_decay_hbond): Step-0 parity vs default, 0.0 at 0 overhang, live grads."""
+    torch.manual_seed(17)
+    cfg_def = _base_cfg(sequence_pos_encoding="rope", pfr_pos_mode="default")
+    cfg_m3b = _base_cfg(sequence_pos_encoding="rope", pfr_pos_mode="exp_decay_hbond")
+    m_def = PrestoV8(cfg_def)
+    m_m3b = PrestoV8(cfg_m3b)
+    m_m3b.load_state_dict(m_def.state_dict(), strict=False)
+
+    assert m_m3b.q0_sliding_head is not None
+    pfr_m = m_m3b.q0_sliding_head.pfr_rim_attn
+    assert pfr_m is not None
+    assert pfr_m.pfr_pos_mode == "exp_decay_hbond"
+    assert pfr_m.n_decay_raw is not None and pfr_m.c_decay_raw is not None
+    assert pfr_m.n_exp_hbond_fuse is not None and pfr_m.c_exp_hbond_fuse is not None
+
+    rows = [
+        Observation(
+            observation_id="c1_9mer",
+            source="s1",
+            endpoint="ic50",
+            peptide="GILGFVFTL",
+            mhc=[_mhc1()],
+            value=20.0,
+            unit="nM",
+            qualifier="=",
+        ),
+        Observation(
+            observation_id="c2_16mer",
+            source="s2",
+            endpoint="ic50",
+            peptide="AAAPKYVKQNTLKLAT",
+            mhc=[_mhc2()],
+            value=150.0,
+            unit="nM",
+            qualifier="=",
+        ),
+    ]
+    # Zero-init residual fuse preserves bit-exact Step-0 parity with default PFR
+    m_def.eval()
+    m_m3b.eval()
+    with torch.no_grad():
+        o_def = m_def.forward_batch(rows)["primary_mu"]
+        o_m3b0 = m_m3b.forward_batch(rows)["primary_mu"]
+    assert torch.allclose(o_def, o_m3b0, atol=1e-5)
+
+    # Active weights: zero overhang (9-mer) stays invariant, 16-mer gets live decay + H-bond grads
+    with torch.no_grad():
+        last_n = pfr_m.n_exp_hbond_fuse[-1]
+        last_c = pfr_m.c_exp_hbond_fuse[-1]
+        assert isinstance(last_n, torch.nn.Linear) and isinstance(last_c, torch.nn.Linear)
+        last_n.weight.fill_(0.05)
+        last_c.weight.fill_(0.05)
+    m_m3b.train()
+    out = m_m3b.forward_batch(rows)
+    assert torch.isfinite(out["primary_mu"]).all()
+    out["primary_mu"].pow(2).sum().backward()
+    assert pfr_m.n_decay_raw.grad is not None and float(pfr_m.n_decay_raw.grad.abs().sum()) > 0.0
+    assert pfr_m.c_decay_raw.grad is not None and float(pfr_m.c_decay_raw.grad.abs().sum()) > 0.0
+    assert pfr_m.n_exp_hbond_fuse[1].weight.grad is not None
+
+    # Strict state_dict round-trip
+    m_copy = PrestoV8(cfg_m3b)
+    missing, unexpected = m_copy.load_state_dict(m_m3b.state_dict(), strict=True)
+    assert not missing and not unexpected
+
+
+def test_m4a_vs_m4b_exact_equilibrium_partition_residual() -> None:
+    """Verify M4a (res=0.0) vs M4b (res=0.5 bounded residual) in _apply_boltzmann_kd."""
+    torch.manual_seed(19)
+    m4a = PrestoV8(
+        _base_cfg(
+            register_free_energy_mode="exact_equilibrium_partition",
+            boltzmann_kd_residual_bound=0.0,
+        )
+    )
+    m4b = PrestoV8(
+        _base_cfg(
+            register_free_energy_mode="exact_equilibrium_partition",
+            boltzmann_kd_residual_bound=0.5,
+        )
+    )
+    prior = torch.tensor([2.5, 3.0], requires_grad=False)
+    fe = torch.tensor([-0.8, 0.4], requires_grad=True)
+    readout_huge = torch.tensor([100.0, -100.0], requires_grad=True)
+
+    kd_a = m4a._apply_boltzmann_kd(readout_huge, prior, fe)
+    assert torch.allclose(kd_a, prior + fe, atol=1e-6)
+
+    kd_b = m4b._apply_boltzmann_kd(readout_huge, prior, fe)
+    delta_b = kd_b - (prior + fe)
+    assert torch.allclose(delta_b, torch.tensor([0.5, -0.5]), atol=1e-4)
+
+    fe2 = torch.tensor([-0.8, 0.4], requires_grad=True)
+    ro2 = torch.tensor([2.7, 2.8], requires_grad=True)
+    kd_b2 = m4b._apply_boltzmann_kd(ro2, prior, fe2)
+    kd_b2.sum().backward()
+    assert fe2.grad is not None and float(fe2.grad.abs().min()) > 0.99
+    assert ro2.grad is not None and float(ro2.grad.abs().min()) > 0.5
+
+
+def test_m2a_bag_and_m2b_bag_eliminate_multiallele_pi_bg_inflation() -> None:
+    """Prove bag-level Langmuir pi_bg eliminates +ln(K) non-binder inflation and adds locus reg."""
+    from presto.models.presto_v8_ensemble import PrestoV8Ensemble
+
+    torch.manual_seed(23)
+    mhc_a = _mhc1()
+    mhc_c = MHCInput(
+        groove1=_G1_CLS1[:-8] + "WDGETRKV",
+        groove2=_G2_CLS1[:-8] + "AEQLRAYL",
+        mhc_class="I",
+        species1="human",
+    )
+    m_old = PrestoV8(
+        _base_cfg(bag_agg_mode="logsumexp", presentation_binding_model="langmuir_occupancy")
+    )
+    m_bag = PrestoV8(
+        _base_cfg(
+            bag_agg_mode="bag_langmuir_logsumexp",
+            presentation_binding_model="langmuir_occupancy",
+        )
+    )
+    m_loc = PrestoV8(
+        _base_cfg(
+            bag_agg_mode="bag_locus_logsumexp",
+            presentation_binding_model="langmuir_occupancy",
+        )
+    )
+    m_bag.load_state_dict(m_old.state_dict(), strict=True)
+    m_loc.load_state_dict(m_old.state_dict(), strict=False)
+
+    # Direct proof of exact 6x pi_bg bug fix: feed true non-binder (log10_kd=9.0 -> theta~0)
+    # across 1 vs 6 alleles:
+    c_kd_1 = torch.tensor([9.0])
+    c_kd_6 = torch.full((6,), 9.0)
+    seg_1 = torch.zeros((1,), dtype=torch.long)
+    seg_6 = torch.zeros((6,), dtype=torch.long)
+    cnt_1 = torch.tensor([1.0])
+    cnt_6 = torch.tensor([6.0])
+
+    # Old per-allele logsumexp inflates 6-allele non-binder floor by +ln(6) = +1.7918 nats!
+    l_old_1, _, _ = m_old._compute_binding_loading_logit(c_kd_1, dtype=torch.float32)
+    l_old_6, _, _ = m_old._compute_binding_loading_logit(c_kd_6, dtype=torch.float32)
+    bag_old_1, _ = _aggregate_allele_bag_logits(l_old_1, seg_1, 1, cnt_1, "logsumexp")
+    bag_old_6, _ = _aggregate_allele_bag_logits(l_old_6, seg_6, 1, cnt_6, "logsumexp")
+    assert float((bag_old_6 - bag_old_1).item()) > 1.78
+
+    # New bag_langmuir_logsumexp applies pi_bg ONCE per bag -> < 1e-3 difference!
+    l_new_1, _, _ = m_bag._compute_binding_loading_logit(
+        c_kd_1, dtype=torch.float32, omit_background_floor=True
+    )
+    l_new_6, _, _ = m_bag._compute_binding_loading_logit(
+        c_kd_6, dtype=torch.float32, omit_background_floor=True
+    )
+    bag_new_1_spec, _ = _aggregate_allele_bag_logits(
+        l_new_1, seg_1, 1, cnt_1, "bag_langmuir_logsumexp"
+    )
+    bag_new_6_spec, _ = _aggregate_allele_bag_logits(
+        l_new_6, seg_6, 1, cnt_6, "bag_langmuir_logsumexp"
+    )
+    bag_new_1 = m_bag._apply_bag_langmuir_floor(bag_new_1_spec, dtype=torch.float32)
+    bag_new_6 = m_bag._apply_bag_langmuir_floor(bag_new_6_spec, dtype=torch.float32)
+    assert abs(float((bag_new_6 - bag_new_1).item())) < 1e-3
+
+    # Strong binder on 1 of 6 alleles preserves full monoallelic score (no -ln(6) dilution!)
+    c_kd_mix = torch.tensor([1.0, 9.0, 9.0, 9.0, 9.0, 9.0])
+    l_s1, _, _ = m_bag._compute_binding_loading_logit(
+        torch.tensor([1.0]), dtype=torch.float32, omit_background_floor=True
+    )
+    l_s6, _, _ = m_bag._compute_binding_loading_logit(
+        c_kd_mix, dtype=torch.float32, omit_background_floor=True
+    )
+    b_s1 = m_bag._apply_bag_langmuir_floor(
+        _aggregate_allele_bag_logits(l_s1, seg_1, 1, cnt_1, "bag_langmuir_logsumexp")[0],
+        dtype=torch.float32,
+    )
+    b_s6 = m_bag._apply_bag_langmuir_floor(
+        _aggregate_allele_bag_logits(l_s6, seg_6, 1, cnt_6, "bag_langmuir_logsumexp")[0],
+        dtype=torch.float32,
+    )
+    assert abs(float((b_s6 - b_s1).item())) < 1e-4
+
+    # End-to-end forward_batch + zero-mean locus regularization + PrestoV8Ensemble compatibility
+    rows = [
+        Observation(
+            observation_id="mono",
+            source="s1",
+            endpoint="elution_observation",
+            peptide="GILGFVFTL",
+            mhc=[mhc_a],
+            value=1.0,
+            unit="binary",
+            qualifier="=",
+        ),
+        Observation(
+            observation_id="diploid",
+            source="s1",
+            endpoint="elution_observation",
+            peptide="GILGFVFTL",
+            mhc=[mhc_a, mhc_c],
+            value=1.0,
+            unit="binary",
+            qualifier="=",
+        ),
+    ]
+    with torch.no_grad():
+        assert m_loc.allele_locus_expr_prior is not None
+        last_lin = m_loc.allele_locus_expr_prior[-1]
+        assert isinstance(last_lin, torch.nn.Linear)
+        last_lin.bias.fill_(1.5)
+    m_loc.train()
+    o_loc = m_loc.forward_batch(rows)
+    assert torch.isfinite(o_loc["row_pres_mu"]).all()
+    assert m_loc._last_locus_prior_reg is not None
+    assert float(m_loc._last_locus_prior_reg.item()) > 1.0  # penalizes non-zero global shift!
+    (o_loc["row_pres_mu"].pow(2).sum() + 0.05 * m_loc._last_locus_prior_reg).backward()
+    assert last_lin.bias.grad is not None and float(last_lin.bias.grad.item()) > 0.0
+
+    m_bag.eval()
+    m_loc.eval()
+    assert len(PrestoV8Ensemble([m_bag]).predict_panel(rows)) == 2
+    assert len(PrestoV8Ensemble([m_loc]).predict_panel(rows)) == 2

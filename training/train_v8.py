@@ -4205,6 +4205,12 @@ def train_step_v8(
                 reg_terms.append(w_aff)
                 deferred_gpu["loss_aff_offset_l2"] = aff_l2.detach().float().reshape(())
                 deferred_total_terms.append(w_aff.detach().float().reshape(()))
+        loc_reg = getattr(model, "_last_locus_prior_reg", None)
+        if isinstance(loc_reg, torch.Tensor) and loc_reg.requires_grad:
+            w_loc = loc_reg.float() * 0.05
+            reg_terms.append(w_loc)
+            deferred_gpu["loss_locus_prior_center"] = loc_reg.detach().float().reshape(())
+            deferred_total_terms.append(w_loc.detach().float().reshape(()))
         return reg_terms
 
     sb_pair_chunk_sz = int(exec_plan.sb_pair_chunk_size)

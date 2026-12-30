@@ -423,7 +423,11 @@ def _open_v2_release(release_dir: Path) -> Any:
             # Never swallow explicit format rejections from hitlist.open_release (#287);
             # only allow _PureArrowV2Release for minimal synthetic fixtures missing optional fields.
             msg = str(exc).lower()
-            if "format" in msg or "schema" in msg or "unsupported" in msg:
+            if (
+                ("format" in msg and "got none" not in msg)
+                or "schema" in msg
+                or "unsupported" in msg
+            ):
                 raise
             if m_path.is_file():
                 try:

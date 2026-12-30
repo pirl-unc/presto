@@ -255,7 +255,15 @@ def _make_v17_synthetic_release(root: Path) -> Path:
         root / "pmhc_assays.parquet",
     )
     (root / "manifest.json").write_text(
-        json.dumps({"format": "hitlist-release-v2", "schema_version": 10, "files": {}}),
+        json.dumps(
+            {
+                "schema_version": 10,
+                "files": {
+                    p.name: {"rows": int(pq.read_metadata(p).num_rows)}
+                    for p in sorted(root.glob("*.parquet"))
+                },
+            }
+        ),
         encoding="utf-8",
     )
     return root
