@@ -16,6 +16,7 @@ including:
 
 from __future__ import annotations
 
+import argparse
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import hashlib
@@ -818,12 +819,22 @@ def _pairwise_diff(
 
 
 def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--only-class", choices=("all", "I", "II"), default="all")
+    cli_args = ap.parse_args()
+    only_cls = str(cli_args.only_class)
     t_start = time.monotonic()
     cfg = json.loads((ROOT / "launch.json").read_text(encoding="utf-8"))
     run_prefix = str(cfg["run_prefix_uri"]).rstrip("/")
     v17_dir = ROOT / "inputs" / str(cfg["hitlist_release"])
     eval_assets = ROOT / "eval_assets"
     n_workers = min(56, max(4, (os.cpu_count() or 8) - 2))
+    out_name = (
+        f"netmhc_patch_flank_sota_class{only_cls}.json"
+        if only_cls in ("I", "II")
+        else "netmhc_patch_flank_sota_results.json"
+    )
+    out_p = ROOT / out_name
 
     # 1. Verify v17 input SHA-256 + overlap sources (test_accessed = False)
     for rel_path, expected in json.loads((ROOT / "input-sha256.json").read_text()).items():
@@ -1065,197 +1076,213 @@ def main() -> None:
                 nf, cf = flank_map.get(pep, ("", ""))
                 c2_ba_items[al].append((pep, nf, cf))
 
+    def _flush_results(
+        c1_res: dict[str, Any],
+        c1_d: dict[str, Any],
+        c2_res: dict[str, Any],
+        c2_d: dict[str, Any],
+        *,
+        complete: bool,
+    ) -> None:
+        pl = {
+            "experiment_id": cfg["experiment_id"],
+            "only_class": only_cls,
+            "complete": complete,
+            "hitlist_release": cfg["hitlist_release"],
+            "test_accessed": False,
+            "elapsed_sec": round(time.monotonic() - t_start, 1),
+            "n_workers": n_workers,
+            "flank_coverage_audit": flank_audit,
+            "class1_netmhcpan": c1_res,
+            "class1_pairwise_diffs": c1_d,
+            "class2_netmhciipan": c2_res,
+            "class2_pairwise_diffs": c2_d,
+        }
+        out_p.write_text(json.dumps(pl, indent=2) + "\n", encoding="utf-8")
+        _cp(out_p, f"{run_prefix}/result/{out_name}")
+
     # 5. Run all Class I NetMHCpan 4.2 patch releases (+/- flanks)
     c1_results: dict[str, Any] = {}
+    c1_diffs: dict[str, Any] = {}
     c1_tables: dict[str, dict[str, tuple[float | None, float | None, float | None]]] = {}
-    for prog in ("netMHCpan-4.2c", "netMHCpan-4.2e", "netMHCpan-4.2f"):
-        for use_fl in (False, True):
-            tag = f"{prog}__{'flanks' if use_fl else 'no_flanks'}"
-            tbl = _score_parallel(
-                tag, prog, "c1_el", use_fl, c1_items, (8, 14), max_workers=n_workers
-            )
-            c1_tables[tag] = tbl
-            c1_results[tag] = {
-                "sa_i_all": _eval_sa_elution(sa_i, tbl, use_flanks=use_fl, mapped_only=False),
-                "sa_i_mapped": _eval_sa_elution(sa_i, tbl, use_flanks=use_fl, mapped_only=True),
-                "ma_i_all_score": _eval_ma_elution(
-                    ma_i, tbl, use_flanks=use_fl, mapped_only=False, use_rank=False
-                ),
-                "ma_i_all_rank": _eval_ma_elution(
-                    ma_i, tbl, use_flanks=use_fl, mapped_only=False, use_rank=True
-                ),
-                "ma_i_mapped_score": _eval_ma_elution(
-                    ma_i, tbl, use_flanks=use_fl, mapped_only=True, use_rank=False
-                ),
-                "ma_i_mapped_rank": _eval_ma_elution(
-                    ma_i, tbl, use_flanks=use_fl, mapped_only=True, use_rank=True
-                ),
-                "tc1_all": _eval_tcell(
-                    disj_tc1, tbl, flank_map, use_flanks=use_fl, score_kind="el", mapped_only=False
-                ),
-                "tc1_mapped": _eval_tcell(
-                    disj_tc1, tbl, flank_map, use_flanks=use_fl, score_kind="el", mapped_only=True
-                ),
-                "tc1_human_8_15": _eval_tcell(
-                    disj_tc1_human,
-                    tbl,
-                    flank_map,
-                    use_flanks=use_fl,
-                    score_kind="el",
-                    mapped_only=False,
-                ),
-            }
+    if only_cls in ("all", "I"):
+        for prog in ("netMHCpan-4.2c", "netMHCpan-4.2e", "netMHCpan-4.2f"):
+            for use_fl in (False, True):
+                tag = f"{prog}__{'flanks' if use_fl else 'no_flanks'}"
+                tbl = _score_parallel(
+                    tag, prog, "c1_el", use_fl, c1_items, (8, 14), max_workers=n_workers
+                )
+                c1_tables[tag] = tbl
+                c1_results[tag] = {
+                    "sa_i_all": _eval_sa_elution(sa_i, tbl, use_flanks=use_fl, mapped_only=False),
+                    "sa_i_mapped": _eval_sa_elution(sa_i, tbl, use_flanks=use_fl, mapped_only=True),
+                    "ma_i_all_score": _eval_ma_elution(
+                        ma_i, tbl, use_flanks=use_fl, mapped_only=False, use_rank=False
+                    ),
+                    "ma_i_all_rank": _eval_ma_elution(
+                        ma_i, tbl, use_flanks=use_fl, mapped_only=False, use_rank=True
+                    ),
+                    "ma_i_mapped_score": _eval_ma_elution(
+                        ma_i, tbl, use_flanks=use_fl, mapped_only=True, use_rank=False
+                    ),
+                    "ma_i_mapped_rank": _eval_ma_elution(
+                        ma_i, tbl, use_flanks=use_fl, mapped_only=True, use_rank=True
+                    ),
+                    "tc1_all": _eval_tcell(
+                        disj_tc1, tbl, flank_map, use_flanks=use_fl, score_kind="el", mapped_only=False
+                    ),
+                    "tc1_mapped": _eval_tcell(
+                        disj_tc1, tbl, flank_map, use_flanks=use_fl, score_kind="el", mapped_only=True
+                    ),
+                    "tc1_human_8_15": _eval_tcell(
+                        disj_tc1_human,
+                        tbl,
+                        flank_map,
+                        use_flanks=use_fl,
+                        score_kind="el",
+                        mapped_only=False,
+                    ),
+                }
+                _flush_results(c1_results, c1_diffs, {}, {}, complete=False)
 
-    # Pairwise Class I prediction diffs
-    c1_diffs = {
-        "4.2c_vs_4.2e__no_flanks": _pairwise_diff(
-            c1_tables["netMHCpan-4.2c__no_flanks"], c1_tables["netMHCpan-4.2e__no_flanks"], 0
-        ),
-        "4.2c_vs_4.2f__no_flanks": _pairwise_diff(
-            c1_tables["netMHCpan-4.2c__no_flanks"], c1_tables["netMHCpan-4.2f__no_flanks"], 0
-        ),
-        "4.2e_vs_4.2f__no_flanks": _pairwise_diff(
-            c1_tables["netMHCpan-4.2e__no_flanks"], c1_tables["netMHCpan-4.2f__no_flanks"], 0
-        ),
-        "4.2c_vs_4.2e__flanks": _pairwise_diff(
-            c1_tables["netMHCpan-4.2c__flanks"], c1_tables["netMHCpan-4.2e__flanks"], 0
-        ),
-        "4.2c_vs_4.2f__flanks": _pairwise_diff(
-            c1_tables["netMHCpan-4.2c__flanks"], c1_tables["netMHCpan-4.2f__flanks"], 0
-        ),
-        "4.2e_vs_4.2f__flanks": _pairwise_diff(
-            c1_tables["netMHCpan-4.2e__flanks"], c1_tables["netMHCpan-4.2f__flanks"], 0
-        ),
-    }
-    del c1_tables
+        c1_diffs = {
+            "4.2c_vs_4.2e__no_flanks": _pairwise_diff(
+                c1_tables["netMHCpan-4.2c__no_flanks"], c1_tables["netMHCpan-4.2e__no_flanks"], 0
+            ),
+            "4.2c_vs_4.2f__no_flanks": _pairwise_diff(
+                c1_tables["netMHCpan-4.2c__no_flanks"], c1_tables["netMHCpan-4.2f__no_flanks"], 0
+            ),
+            "4.2e_vs_4.2f__no_flanks": _pairwise_diff(
+                c1_tables["netMHCpan-4.2e__no_flanks"], c1_tables["netMHCpan-4.2f__no_flanks"], 0
+            ),
+            "4.2c_vs_4.2e__flanks": _pairwise_diff(
+                c1_tables["netMHCpan-4.2c__flanks"], c1_tables["netMHCpan-4.2e__flanks"], 0
+            ),
+            "4.2c_vs_4.2f__flanks": _pairwise_diff(
+                c1_tables["netMHCpan-4.2c__flanks"], c1_tables["netMHCpan-4.2f__flanks"], 0
+            ),
+            "4.2e_vs_4.2f__flanks": _pairwise_diff(
+                c1_tables["netMHCpan-4.2e__flanks"], c1_tables["netMHCpan-4.2f__flanks"], 0
+            ),
+        }
+        del c1_tables
 
     # 6. Run all Class II NetMHCIIpan 4.3 patch releases (+/- flanks)
     c2_results: dict[str, Any] = {}
+    c2_diffs: dict[str, Any] = {}
     c2_el_tables: dict[str, dict[str, tuple[float | None, float | None, float | None]]] = {}
     c2_ba_tables: dict[str, dict[str, tuple[float | None, float | None, float | None]]] = {}
-    for prog in ("netMHCIIpan-4.3b", "netMHCIIpan-4.3h", "netMHCIIpan-4.3k"):
-        for use_fl in (False, True):
-            tag = f"{prog}__{'flanks' if use_fl else 'no_flanks'}"
-            tbl_el = _score_parallel(
-                f"{tag}[EL]", prog, "c2_el", use_fl, c2_el_items, (9, 30), max_workers=n_workers
-            )
-            tbl_ba = _score_parallel(
-                f"{tag}[BA+EL]", prog, "c2_ba", use_fl, c2_ba_items, (9, 30), max_workers=n_workers
-            )
-            c2_el_tables[tag] = tbl_el
-            c2_ba_tables[tag] = tbl_ba
-            c2_results[tag] = {
-                "sa_ii_all": _eval_sa_elution(sa_ii, tbl_el, use_flanks=use_fl, mapped_only=False),
-                "sa_ii_mapped": _eval_sa_elution(
-                    sa_ii, tbl_el, use_flanks=use_fl, mapped_only=True
-                ),
-                "ma_ii_all_score": _eval_ma_elution(
-                    ma_ii, tbl_el, use_flanks=use_fl, mapped_only=False, use_rank=False
-                ),
-                "ma_ii_all_rank": _eval_ma_elution(
-                    ma_ii, tbl_el, use_flanks=use_fl, mapped_only=False, use_rank=True
-                ),
-                "ma_ii_mapped_score": _eval_ma_elution(
-                    ma_ii, tbl_el, use_flanks=use_fl, mapped_only=True, use_rank=False
-                ),
-                "ma_ii_mapped_rank": _eval_ma_elution(
-                    ma_ii, tbl_el, use_flanks=use_fl, mapped_only=True, use_rank=True
-                ),
-                "disjoint_cls2_ba_BA": _eval_ba_by_assay(
-                    no_cls2_ba, tbl_ba, flank_map, use_flanks=use_fl, score_kind="ba"
-                ),
-                "disjoint_cls2_ba_EL": _eval_ba_by_assay(
-                    no_cls2_ba, tbl_ba, flank_map, use_flanks=use_fl, score_kind="el"
-                ),
-                "pf289_BA": _eval_pf289(
-                    pf289_rows, tbl_ba, flank_map, use_flanks=use_fl, score_kind="ba"
-                ),
-                "pf289_EL": _eval_pf289(
-                    pf289_rows, tbl_ba, flank_map, use_flanks=use_fl, score_kind="el"
-                ),
-                "codex_676_BA": _eval_codex_676(
-                    codex_obs, codex_replay, tbl_ba, flank_map, use_flanks=use_fl, score_kind="ba"
-                ),
-                "codex_676_EL": _eval_codex_676(
-                    codex_obs, codex_replay, tbl_ba, flank_map, use_flanks=use_fl, score_kind="el"
-                ),
-                "tc2_EL_all": _eval_tcell(
-                    disj_tc2, tbl_ba, flank_map, use_flanks=use_fl, score_kind="el", mapped_only=False
-                ),
-                "tc2_EL_mapped": _eval_tcell(
-                    disj_tc2, tbl_ba, flank_map, use_flanks=use_fl, score_kind="el", mapped_only=True
-                ),
-                "tc2_BA_all": _eval_tcell(
-                    disj_tc2, tbl_ba, flank_map, use_flanks=use_fl, score_kind="ba", mapped_only=False
-                ),
-            }
+    if only_cls in ("all", "II"):
+        for prog in ("netMHCIIpan-4.3b", "netMHCIIpan-4.3h", "netMHCIIpan-4.3k"):
+            for use_fl in (False, True):
+                tag = f"{prog}__{'flanks' if use_fl else 'no_flanks'}"
+                tbl_el = _score_parallel(
+                    f"{tag}[EL]", prog, "c2_el", use_fl, c2_el_items, (9, 30), max_workers=n_workers
+                )
+                tbl_ba = _score_parallel(
+                    f"{tag}[BA+EL]", prog, "c2_ba", use_fl, c2_ba_items, (9, 30), max_workers=n_workers
+                )
+                c2_el_tables[tag] = tbl_el
+                c2_ba_tables[tag] = tbl_ba
+                c2_results[tag] = {
+                    "sa_ii_all": _eval_sa_elution(sa_ii, tbl_el, use_flanks=use_fl, mapped_only=False),
+                    "sa_ii_mapped": _eval_sa_elution(
+                        sa_ii, tbl_el, use_flanks=use_fl, mapped_only=True
+                    ),
+                    "ma_ii_all_score": _eval_ma_elution(
+                        ma_ii, tbl_el, use_flanks=use_fl, mapped_only=False, use_rank=False
+                    ),
+                    "ma_ii_all_rank": _eval_ma_elution(
+                        ma_ii, tbl_el, use_flanks=use_fl, mapped_only=False, use_rank=True
+                    ),
+                    "ma_ii_mapped_score": _eval_ma_elution(
+                        ma_ii, tbl_el, use_flanks=use_fl, mapped_only=True, use_rank=False
+                    ),
+                    "ma_ii_mapped_rank": _eval_ma_elution(
+                        ma_ii, tbl_el, use_flanks=use_fl, mapped_only=True, use_rank=True
+                    ),
+                    "disjoint_cls2_ba_BA": _eval_ba_by_assay(
+                        no_cls2_ba, tbl_ba, flank_map, use_flanks=use_fl, score_kind="ba"
+                    ),
+                    "disjoint_cls2_ba_EL": _eval_ba_by_assay(
+                        no_cls2_ba, tbl_ba, flank_map, use_flanks=use_fl, score_kind="el"
+                    ),
+                    "pf289_BA": _eval_pf289(
+                        pf289_rows, tbl_ba, flank_map, use_flanks=use_fl, score_kind="ba"
+                    ),
+                    "pf289_EL": _eval_pf289(
+                        pf289_rows, tbl_ba, flank_map, use_flanks=use_fl, score_kind="el"
+                    ),
+                    "codex_676_BA": _eval_codex_676(
+                        codex_obs, codex_replay, tbl_ba, flank_map, use_flanks=use_fl, score_kind="ba"
+                    ),
+                    "codex_676_EL": _eval_codex_676(
+                        codex_obs, codex_replay, tbl_ba, flank_map, use_flanks=use_fl, score_kind="el"
+                    ),
+                    "tc2_EL_all": _eval_tcell(
+                        disj_tc2, tbl_ba, flank_map, use_flanks=use_fl, score_kind="el", mapped_only=False
+                    ),
+                    "tc2_EL_mapped": _eval_tcell(
+                        disj_tc2, tbl_ba, flank_map, use_flanks=use_fl, score_kind="el", mapped_only=True
+                    ),
+                    "tc2_BA_all": _eval_tcell(
+                        disj_tc2, tbl_ba, flank_map, use_flanks=use_fl, score_kind="ba", mapped_only=False
+                    ),
+                }
+                _flush_results(c1_results, c1_diffs, c2_results, c2_diffs, complete=False)
 
-    c2_diffs = {
-        "EL_4.3b_vs_4.3h__no_flanks": _pairwise_diff(
-            c2_el_tables["netMHCIIpan-4.3b__no_flanks"],
-            c2_el_tables["netMHCIIpan-4.3h__no_flanks"],
-            0,
-        ),
-        "EL_4.3b_vs_4.3k__no_flanks": _pairwise_diff(
-            c2_el_tables["netMHCIIpan-4.3b__no_flanks"],
-            c2_el_tables["netMHCIIpan-4.3k__no_flanks"],
-            0,
-        ),
-        "EL_4.3h_vs_4.3k__no_flanks": _pairwise_diff(
-            c2_el_tables["netMHCIIpan-4.3h__no_flanks"],
-            c2_el_tables["netMHCIIpan-4.3k__no_flanks"],
-            0,
-        ),
-        "EL_4.3b_vs_4.3k__flanks": _pairwise_diff(
-            c2_el_tables["netMHCIIpan-4.3b__flanks"],
-            c2_el_tables["netMHCIIpan-4.3k__flanks"],
-            0,
-        ),
-        "EL_4.3h_vs_4.3k__flanks": _pairwise_diff(
-            c2_el_tables["netMHCIIpan-4.3h__flanks"],
-            c2_el_tables["netMHCIIpan-4.3k__flanks"],
-            0,
-        ),
-        "BA_4.3b_vs_4.3h__no_flanks": _pairwise_diff(
-            c2_ba_tables["netMHCIIpan-4.3b__no_flanks"],
-            c2_ba_tables["netMHCIIpan-4.3h__no_flanks"],
-            2,
-        ),
-        "BA_4.3b_vs_4.3k__no_flanks": _pairwise_diff(
-            c2_ba_tables["netMHCIIpan-4.3b__no_flanks"],
-            c2_ba_tables["netMHCIIpan-4.3k__no_flanks"],
-            2,
-        ),
-        "BA_4.3h_vs_4.3k__no_flanks": _pairwise_diff(
-            c2_ba_tables["netMHCIIpan-4.3h__no_flanks"],
-            c2_ba_tables["netMHCIIpan-4.3k__no_flanks"],
-            2,
-        ),
-        "BA_4.3h_vs_4.3k__flanks": _pairwise_diff(
-            c2_ba_tables["netMHCIIpan-4.3h__flanks"],
-            c2_ba_tables["netMHCIIpan-4.3k__flanks"],
-            2,
-        ),
-    }
+        c2_diffs = {
+            "EL_4.3b_vs_4.3h__no_flanks": _pairwise_diff(
+                c2_el_tables["netMHCIIpan-4.3b__no_flanks"],
+                c2_el_tables["netMHCIIpan-4.3h__no_flanks"],
+                0,
+            ),
+            "EL_4.3b_vs_4.3k__no_flanks": _pairwise_diff(
+                c2_el_tables["netMHCIIpan-4.3b__no_flanks"],
+                c2_el_tables["netMHCIIpan-4.3k__no_flanks"],
+                0,
+            ),
+            "EL_4.3h_vs_4.3k__no_flanks": _pairwise_diff(
+                c2_el_tables["netMHCIIpan-4.3h__no_flanks"],
+                c2_el_tables["netMHCIIpan-4.3k__no_flanks"],
+                0,
+            ),
+            "EL_4.3b_vs_4.3k__flanks": _pairwise_diff(
+                c2_el_tables["netMHCIIpan-4.3b__flanks"],
+                c2_el_tables["netMHCIIpan-4.3k__flanks"],
+                0,
+            ),
+            "EL_4.3h_vs_4.3k__flanks": _pairwise_diff(
+                c2_el_tables["netMHCIIpan-4.3h__flanks"],
+                c2_el_tables["netMHCIIpan-4.3k__flanks"],
+                0,
+            ),
+            "BA_4.3b_vs_4.3h__no_flanks": _pairwise_diff(
+                c2_ba_tables["netMHCIIpan-4.3b__no_flanks"],
+                c2_ba_tables["netMHCIIpan-4.3h__no_flanks"],
+                2,
+            ),
+            "BA_4.3b_vs_4.3k__no_flanks": _pairwise_diff(
+                c2_ba_tables["netMHCIIpan-4.3b__no_flanks"],
+                c2_ba_tables["netMHCIIpan-4.3k__no_flanks"],
+                2,
+            ),
+            "BA_4.3h_vs_4.3k__no_flanks": _pairwise_diff(
+                c2_ba_tables["netMHCIIpan-4.3h__no_flanks"],
+                c2_ba_tables["netMHCIIpan-4.3k__no_flanks"],
+                2,
+            ),
+            "BA_4.3h_vs_4.3k__flanks": _pairwise_diff(
+                c2_ba_tables["netMHCIIpan-4.3h__flanks"],
+                c2_ba_tables["netMHCIIpan-4.3k__flanks"],
+                2,
+            ),
+        }
 
-    payload = {
-        "experiment_id": cfg["experiment_id"],
-        "hitlist_release": cfg["hitlist_release"],
-        "test_accessed": False,
-        "elapsed_sec": round(time.monotonic() - t_start, 1),
-        "n_workers": n_workers,
-        "flank_coverage_audit": flank_audit,
-        "class1_netmhcpan": c1_results,
-        "class1_pairwise_diffs": c1_diffs,
-        "class2_netmhciipan": c2_results,
-        "class2_pairwise_diffs": c2_diffs,
-    }
-    out_p = ROOT / "netmhc_patch_flank_sota_results.json"
-    out_p.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    _cp(out_p, f"{run_prefix}/result/netmhc_patch_flank_sota_results.json")
+    _flush_results(c1_results, c1_diffs, c2_results, c2_diffs, complete=True)
     print(
-        f"[netmhc-sota] COMPLETE in {payload['elapsed_sec']}s -> "
-        f"{run_prefix}/result/netmhc_patch_flank_sota_results.json",
+        f"[netmhc-sota] COMPLETE ({only_cls}) in {round(time.monotonic() - t_start, 1)}s -> "
+        f"{run_prefix}/result/{out_name}",
         flush=True,
     )
 

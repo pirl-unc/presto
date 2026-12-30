@@ -168,59 +168,66 @@ def main() -> None:
     print(f"[netmhc-sota] Uploaded {RUN_PREFIX}/shared/package.tar.gz", flush=True)
 
     startup_tpl = (REPRO_DIR / "startup.sh").read_text(encoding="utf-8")
-    start_sh = args.work_dir / "startup_netmhc.sh"
-    start_sh.write_text(
-        startup_tpl.replace("__BUCKET__", BUCKET)
-        .replace("__RUN_PREFIX__", RUN_PREFIX)
-        .replace("__INPUTS_URI__", str(inputs_meta["gcs_uri"]))
-        .replace("__EVAL_ASSETS_URI__", EVAL_ASSETS_URI)
-        .replace("__NETMHC_URI__", NETMHC_URI)
-        .replace("__BUNDLE_DIGEST__", pkg_sha)
-        .replace("__INPUTS_DIGEST__", str(inputs_meta["sha256"]))
-        .replace("__EVAL_ASSETS_DIGEST__", EVAL_ASSETS_SHA256)
-        .replace("__NETMHC_DIGEST__", NETMHC_SHA256),
-        encoding="utf-8",
-    )
-
-    vm_name = "presto-netmhc-sota-20261230"
     receipts_dir = EXP_DIR / "results" / "instances"
     receipts_dir.mkdir(parents=True, exist_ok=True)
-    for zone in ZONES:
-        cmd = [
-            "gcloud",
-            "compute",
-            "instances",
-            "create",
-            vm_name,
-            f"--project={PROJECT}",
-            f"--zone={zone}",
-            f"--machine-type={args.machine_type}",
-            "--provisioning-model=SPOT",
-            f"--max-run-duration={int(args.max_run_seconds)}s",
-            "--instance-termination-action=DELETE",
-            "--maintenance-policy=TERMINATE",
-            "--no-restart-on-failure",
-            "--no-address",
-            f"--subnet={SUBNET}",
-            "--image-project=deeplearning-platform-release",
-            f"--image={IMAGE}",
-            "--boot-disk-size=120GB",
-            "--boot-disk-type=pd-balanced",
-            "--boot-disk-auto-delete",
-            f"--service-account={SERVICE_ACCOUNT}",
-            "--scopes=storage-rw",
-            "--metadata=block-project-ssh-keys=TRUE",
-            f"--metadata-from-file=startup-script={start_sh}",
-            f"--labels=workload={WORKLOAD_LABEL}",
-            "--format=json(name,zone,status,creationTimestamp,machineType,scheduling)",
-        ]
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        if res.returncode == 0:
-            (receipts_dir / "worker.json").write_text(res.stdout, encoding="utf-8")
-            print(f"[netmhc-sota] CREATED {vm_name} ({args.machine_type}) in {zone}!", flush=True)
-            return
-        print(f"[netmhc-sota] Failed in {zone}: {res.stderr.strip()[:240]}", flush=True)
-    raise RuntimeError(f"Failed to create {vm_name} in {ZONES}")
+    for only_cls, z_pref in (("I", ("us-central1-c", "us-central1-a", "us-central1-b")), ("II", ("us-central1-a", "us-central1-c", "us-central1-b"))):
+        start_sh = args.work_dir / f"startup_netmhc_class{only_cls}.sh"
+        start_sh.write_text(
+            startup_tpl.replace("__BUCKET__", BUCKET)
+            .replace("__RUN_PREFIX__", RUN_PREFIX)
+            .replace("__ONLY_CLASS__", only_cls)
+            .replace("__INPUTS_URI__", str(inputs_meta["gcs_uri"]))
+            .replace("__EVAL_ASSETS_URI__", EVAL_ASSETS_URI)
+            .replace("__NETMHC_URI__", NETMHC_URI)
+            .replace("__BUNDLE_DIGEST__", pkg_sha)
+            .replace("__INPUTS_DIGEST__", str(inputs_meta["sha256"]))
+            .replace("__EVAL_ASSETS_DIGEST__", EVAL_ASSETS_SHA256)
+            .replace("__NETMHC_DIGEST__", NETMHC_SHA256),
+            encoding="utf-8",
+        )
+        vm_name = f"presto-netmhc-c{only_cls.lower()}-20261230"
+        created = False
+        for zone in z_pref:
+            cmd = [
+                "gcloud",
+                "compute",
+                "instances",
+                "create",
+                vm_name,
+                f"--project={PROJECT}",
+                f"--zone={zone}",
+                f"--machine-type={args.machine_type}",
+                "--provisioning-model=SPOT",
+                f"--max-run-duration={int(args.max_run_seconds)}s",
+                "--instance-termination-action=DELETE",
+                "--maintenance-policy=TERMINATE",
+                "--no-restart-on-failure",
+                "--no-address",
+                f"--subnet={SUBNET}",
+                "--image-project=deeplearning-platform-release",
+                f"--image={IMAGE}",
+                "--boot-disk-size=120GB",
+                "--boot-disk-type=pd-balanced",
+                "--boot-disk-auto-delete",
+                f"--service-account={SERVICE_ACCOUNT}",
+                "--scopes=storage-rw",
+                "--metadata=block-project-ssh-keys=TRUE",
+                f"--metadata-from-file=startup-script={start_sh}",
+                f"--labels=workload={WORKLOAD_LABEL},mhc_class={only_cls.lower()}",
+                "--format=json(name,zone,status,creationTimestamp,machineType,scheduling)",
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode == 0:
+                (receipts_dir / f"class{only_cls}.json").write_text(res.stdout, encoding="utf-8")
+                print(
+                    f"[netmhc-sota] CREATED {vm_name} ({args.machine_type}) in {zone}!",
+                    flush=True,
+                )
+                created = True
+                break
+            print(f"[netmhc-sota] Failed {vm_name} in {zone}: {res.stderr.strip()[:240]}", flush=True)
+        if not created:
+            raise RuntimeError(f"Failed to create {vm_name} in {z_pref}")
 
 
 if __name__ == "__main__":

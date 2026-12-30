@@ -6,6 +6,7 @@ cd /opt/presto-run
 
 bucket="__BUCKET__"
 run_prefix="__RUN_PREFIX__"
+only_class="__ONLY_CLASS__"
 inputs_uri="__INPUTS_URI__"
 eval_assets_uri="__EVAL_ASSETS_URI__"
 netmhc_uri="__NETMHC_URI__"
@@ -23,7 +24,7 @@ export CLOUDSDK_CORE_DISABLE_PROMPTS=1 CLOUDSDK_STORAGE_PARALLEL_COMPOSITE_UPLOA
 
 sync_log() {
     tail -c 200000 /var/log/presto-netmhc-sota.log > latest.log || true
-    gcloud storage cp --quiet latest.log "$run_prefix/latest.log" >/dev/null 2>&1 || true
+    gcloud storage cp --quiet latest.log "$run_prefix/latest-$only_class.log" >/dev/null 2>&1 || true
 }
 
 finish() {
@@ -86,4 +87,4 @@ done
 "$py" -c 'import mhctools, mhcseqs, presto; print("Imports OK:", mhctools.__file__, mhcseqs.default_data_dir())'
 sync_log
 
-"$py" -u worker.py
+"$py" -u worker.py --only-class "$only_class"
