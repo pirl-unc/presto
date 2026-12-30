@@ -1204,12 +1204,20 @@ def build_v16_largen_elution_suite(
             continue
         seen_grooves.add(g_key)
         pos_peps = [str(r.peptide).strip().upper() for r in pos_obs_raw]
+        pos_flanks = [
+            (
+                str(getattr(r.context, "source_n", "") or "").strip().upper(),
+                str(getattr(r.context, "source_c", "") or "").strip().upper(),
+            )
+            for r in pos_obs_raw
+        ]
         prot_key = (
             otf_sampler._resolve_proteome_key(pos_obs_raw[0])
             if hasattr(otf_sampler, "_resolve_proteome_key")
             else otf_sampler.default_proteome
         )
         dec_peps: list[str] = []
+        dec_flanks: list[tuple[str, str]] = []
         used_dec_il: set[str] = set(all_il)
         for p_str in pos_peps:
             p_len = len(p_str)
@@ -1226,6 +1234,12 @@ def build_v16_largen_elution_suite(
                     continue
                 used_dec_il.add(d_il)
                 dec_peps.append(d_pep)
+                dec_flanks.append(
+                    (
+                        str(got[2] or "").strip().upper(),
+                        str(got[3] or "").strip().upper(),
+                    )
+                )
                 got_n += 1
         if len(dec_peps) < len(pos_peps) * 10:
             continue
@@ -1242,6 +1256,8 @@ def build_v16_largen_elution_suite(
                 "mhc": m_obj,
                 "positives": tuple(pos_peps),
                 "decoys": tuple(dec_peps),
+                "pos_flanks": tuple(pos_flanks),
+                "dec_flanks": tuple(dec_flanks),
             }
         )
     return suite
@@ -1504,12 +1520,20 @@ def build_v16_multiallele_elution_suite(
             continue
         seen_bags.add(g_bag)
         pos_peps = [str(r.peptide).strip().upper() for r in pos_obs_raw]
+        pos_flanks = [
+            (
+                str(getattr(r.context, "source_n", "") or "").strip().upper(),
+                str(getattr(r.context, "source_c", "") or "").strip().upper(),
+            )
+            for r in pos_obs_raw
+        ]
         prot_key = (
             otf_sampler._resolve_proteome_key(pos_obs_raw[0])
             if hasattr(otf_sampler, "_resolve_proteome_key")
             else otf_sampler.default_proteome
         )
         dec_peps: list[str] = []
+        dec_flanks: list[tuple[str, str]] = []
         used_dec_il: set[str] = set(all_il)
         for p_str in pos_peps:
             p_len = len(p_str)
@@ -1526,6 +1550,12 @@ def build_v16_multiallele_elution_suite(
                     continue
                 used_dec_il.add(d_il)
                 dec_peps.append(d_pep)
+                dec_flanks.append(
+                    (
+                        str(got[2] or "").strip().upper(),
+                        str(got[3] or "").strip().upper(),
+                    )
+                )
                 got_n += 1
         if len(dec_peps) < len(pos_peps) * 10:
             continue
@@ -1547,6 +1577,8 @@ def build_v16_multiallele_elution_suite(
                 "mhc": mhc_tuple,
                 "positives": tuple(pos_peps),
                 "decoys": tuple(dec_peps),
+                "pos_flanks": tuple(pos_flanks),
+                "dec_flanks": tuple(dec_flanks),
             }
         )
     return suite
