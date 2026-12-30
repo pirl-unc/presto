@@ -414,7 +414,7 @@ def _open_v2_release(release_dir: Path) -> Any:
         open_fn = getattr(hl_mod, "open_release", None)
     except (ImportError, ModuleNotFoundError):
         open_fn = None
-    if callable(open_fn):
+    if callable(open_fn) and m_path.is_file():
         try:
             return open_fn(release_dir)
         except (ImportError, ModuleNotFoundError):

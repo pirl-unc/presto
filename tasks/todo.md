@@ -1,3 +1,17 @@
+# 2026-12-30 Presto Phase-1 Unification & Phase-2 Legacy Pruning
+
+Spec: [2026-12-30_phase1-phase2-architecture-unification-and-pruning.md](../experiments/agents/antigravity/plans/2026-12-30_phase1-phase2-architecture-unification-and-pruning.md)
+
+- [x] **Phase 1.1 — Parity Harness (`tests/test_v8_stage13_unification_and_collation.py`):** Locked exact numerical, gradient, and `strict=True` `state_dict` parity across `forward_batch`, `forward_shared_bank_decoys`, `forward_peptide_ms_batch`, `predict_panel`, `surface_only=True`, and auto-collated vs pre-collated calls (`9/9` passing).
+- [x] **Phase 1.2 — Centralize Stage 1→3 & MS Physics inside `PrestoV8`:** Extracted single-source-of-truth `_calibrate_register_kds`, `_build_mhc_ectodomain_state`, `_score_stage3_candidates`, `_aggregate_stage3_bags`, and `_score_ms_flyability` shared by positives, shared-bank decoys, panel eval, and fast peptide MS (`-535 net LOC` eliminated in Stage 1→4).
+- [x] **Phase 1.3 — Auto-Collate at Entry & Eliminate All 22 `collated is not None / else` Branches:** Routed `forward_batch` and `forward_peptide_ms_batch` cleanly through `collate_observations_to_v8_batch` when `collated is None`, deleting all 22 redundant non-collated branches (`grep` confirms strictly 2 entry guards).
+- [x] **Phase 1.4 — Split `models/presto_v8.py` (14,173 → 6,566 LOC) into Stage Modules:** Extracted `models/v8_config.py` (666), `models/v8_binding.py` (3,356), `models/v8_context.py` (1,913), `models/v8_priors.py` (625), and `models/v8_panel.py` (801) with 100% re-exports and `strict=True` `state_dict` compatibility.
+- [x] **Phase 1.5 — Split `scripts/runplz_presto_v6.py` (8,770 → 6,204 LOC) into Runner Modules:** Extracted `training/runner_allocation.py` (1,150), `training/runner_eval.py` (1,157), and `training/runner_checkpoints.py` (340), preserving exact `run_presto_v6` signature and re-exports.
+- [x] **Phase 1.6 — Verify Phase 1 (`./lint.sh` + `173 passed, 0 failed` across 14 core suites) & Commit.**
+- [ ] **Phase 2 — Prune Dead `VALID_Q0_ARCHS` Heads, Superseded Config Flags, Extract ~300 LOC V6/Modular Helpers, and Delete ~30k–60k LOC of Fossilized Pre-V8 Models/Trainers/Wave Scripts.**
+
+---
+
 # 2026-12-29 Full Hitlist `v17` Utilization, All-Atom PTMs (`#281`) & Multi-Variant Experimental Series (`Waves M → N → O → P → Q`)
 
 Spec: [2026-12-29_full-corpus-ptm-and-multivariant-series.md](../experiments/agents/antigravity/plans/2026-12-29_full-corpus-ptm-and-multivariant-series.md) · Report Baseline: [presto_v16_disjoint_head2head_2026-12-29.pdf](../experiments/reports/presto_v16_disjoint_head2head_2026-12-29.pdf)
