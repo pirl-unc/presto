@@ -542,33 +542,6 @@ def test_hitlist_2210_all_12_modalities_contrasts_embargo_and_v8_step(tmp_path: 
     assert isinstance(MHCInput, type)
 
 
-def test_wave_h_launcher_flags_match_runplz_main() -> None:
-    import inspect
-
-    from presto.scripts.launch_wave_h_tier2_head_to_head import (
-        WAVE_H_ARMS,
-        build_wave_h_arm_command,
-    )
-    from presto.scripts.runplz_presto_v6 import main as runplz_main
-
-    valid_params = set(inspect.signature(runplz_main).parameters.keys())
-    for arm in WAVE_H_ARMS:
-        cmd = build_wave_h_arm_command(
-            arm,
-            hitlist_export_dir="2026-12-26_hitlist-2210-training-export",
-            supplement_corpus_dir="2026-12-25_presto-v14b-uncapped",
-            steps_override=2000,
-            batch_size_override=512,
-        )
-        # Skip `runplz modal --detach scripts/runplz_presto_v6.py` prefix
-        idx = cmd.index("scripts/runplz_presto_v6.py") + 1
-        flags = [tok[2:].replace("-", "_") for tok in cmd[idx:] if tok.startswith("--")]
-        unknown = [f for f in flags if f not in valid_params]
-        assert not unknown, f"Wave H arm {arm} emitted unknown flags: {unknown}"
-        assert cmd.count("--steps") == 1 and cmd[cmd.index("--steps") + 1] == "2000"
-        assert cmd.count("--batch-size") == 1 and cmd[cmd.index("--batch-size") + 1] == "512"
-
-
 def test_hitlist_2210_nan_value_filter_and_class_separated_pmid_embargo(tmp_path: Path) -> None:
     root = tmp_path / "hl_edge"
     (root / "observations").mkdir(parents=True)

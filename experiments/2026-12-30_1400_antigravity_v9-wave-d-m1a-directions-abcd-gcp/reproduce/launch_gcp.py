@@ -25,7 +25,7 @@ if str(REPO_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT.parent))
 
 from presto.scripts import runplz_presto_v6 as runner  # noqa: E402
-from presto.scripts.launch_wave_l_v16_unified_register_affinity import (  # noqa: E402
+from presto.training.wave_base_args import (  # noqa: E402
     WAVE_L_BASE_ARGS,
     _apply_overrides,
 )
