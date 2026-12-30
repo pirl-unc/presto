@@ -205,7 +205,6 @@ def _worker_score_chunk(
                 alleles=[allele],
                 program_name=program_name,
                 num_workers=1,
-                process_limit=1,
                 max_peptides_per_file=10_000,
             )
         elif mode == "c2_el":
@@ -213,14 +212,12 @@ def _worker_score_chunk(
                 alleles=[allele],
                 program_name=program_name,
                 num_workers=1,
-                process_limit=1,
             )
         elif mode == "c2_ba":
             pred = NetMHCIIpan43_BA(
                 alleles=[allele],
                 program_name=program_name,
                 num_workers=1,
-                process_limit=1,
             )
         else:
             raise ValueError(f"Unknown mode {mode!r}")
@@ -316,6 +313,8 @@ def _score_parallel(
     if failed_alleles:
         sample_errs = list(failed_alleles.items())[:5]
         print(f"    [warn] {label} failed alleles sample: {sample_errs}", flush=True)
+    if tot_items > 0 and len(merged) == 0:
+        raise RuntimeError(f"{label} scored 0/{tot_items} items! Sample errors: {list(failed_alleles.items())[:5]}")
     return merged
 
 
