@@ -397,3 +397,50 @@ def test_v9_unified_thermostability_and_thermal_survival_outputs() -> None:
     p37 = v9.answer(sample, Question("surface_presentation", Measurement(temperature_c=37.0)))
     p73 = v9.answer(sample, Question("surface_presentation", Measurement(temperature_c=73.0)))
     assert p37.value is not None and p73.value is not None and p37.value > p73.value + 1.0
+
+
+def test_always_on_arrhenius_kinetic_temperature_law_on_half_life_and_koff() -> None:
+    """Unpaired 4-37 C half_life/koff obeys physical Arrhenius kinetics even on legacy configs."""
+    torch.manual_seed(41)
+    # Works always-on even with thermodynamic_thermal_anchor=False (zero CLI flags!)
+    model = PrestoV8(_cfg(thermodynamic_thermal_anchor=False)).eval()
+    zb = torch.randn(4, 64)
+    zm = torch.randn(4, 64)
+    zb[:] = zb[0]
+    zm[:] = zm[0]
+    ctxs = [
+        Context(),
+        Context(preparation={"temperature_c": 37.0}),
+        Context(preparation={"temperature_c": 25.0}),
+        Context(preparation={"temperature_c": 4.0}),
+    ]
+    with torch.no_grad():
+        hl, _ = model._predict_binding_or_stability_batch(
+            ["half_life"] * 4, zb, zm, assay_methods=[None] * 4, contexts=ctxs
+        )
+        ko, _ = model._predict_binding_or_stability_batch(
+            ["koff"] * 4, zb, zm, assay_methods=[None] * 4, contexts=ctxs
+        )
+    # Exact 0.0 difference between untagged and 37 C
+    assert abs(float(hl[0] - hl[1])) < 1e-6
+    assert abs(float(ko[0] - ko[1])) < 1e-6
+    # Cooling 37 -> 25 C lengthens half_life by ~+0.78 log10 (6x) and slows k_off by -0.78 log10
+    assert abs(float(hl[2] - hl[1]) - 0.78) < 0.05
+    assert abs(float(ko[2] - ko[1]) + 0.78) < 0.05
+    # Cooling 37 -> 4 C lengthens half_life by ~+2.31 log10 (~200x) and slows k_off by -2.31 log10
+    assert abs(float(hl[3] - hl[1]) - 2.31) < 0.05
+    assert abs(float(ko[3] - ko[1]) + 2.31) < 0.05
+
+
+def test_aimd_oom_ceiling_alignment_avoids_tiny_third_microbatch() -> None:
+    from presto.training.train_v6 import AdaptiveMicrobatchController
+
+    # With skip_ckpt active, first single-chunk OOM disables skip_ckpt BEFORE splitting micro_cap!
+    ctrl = AdaptiveMicrobatchController(
+        12192, min_cap=64, max_cap=16384, step_align=32, sb_skip_ckpt_budget=65536
+    )
+    cap1 = ctrl.on_oom(batch_rows=11472)
+    assert cap1 == 12192 and ctrl.sb_skip_ckpt_budget == 0
+    # Second OOM (with skip_ckpt=0) halves with ceiling alignment -> 5760 (2*5760=11520 >= 11472!)
+    cap2 = ctrl.on_oom(batch_rows=11472)
+    assert cap2 == 5760 and cap2 * 2 >= 11472

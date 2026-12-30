@@ -4595,10 +4595,20 @@ class ZeroAtWTContextModulator(nn.Module):
         for mod in (self.scale, self.shift, self.ctx_u):
             nn.init.normal_(mod.weight, std=0.02)
 
-    def forward(self, z_base: torch.Tensor, z_ctx: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        z_base: torch.Tensor,
+        z_ctx: torch.Tensor,
+        ctx_idx: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         gamma = 0.5 * torch.tanh(self.scale(z_ctx))
         beta = self.shift(z_ctx)
-        bilin = self.bilin_out(self.ctx_u(z_ctx) * torch.tanh(self.base_v(z_base)))
+        u_ctx = self.ctx_u(z_ctx)
+        if ctx_idx is not None:
+            gamma = gamma.index_select(0, ctx_idx)
+            beta = beta.index_select(0, ctx_idx)
+            u_ctx = u_ctx.index_select(0, ctx_idx)
+        bilin = self.bilin_out(u_ctx * torch.tanh(self.base_v(z_base)))
         return z_base * (1.0 + gamma) + beta + bilin
 
 
@@ -7056,26 +7066,47 @@ class PrestoV8(nn.Module):
         *,
         detach_stem: bool = False,
     ) -> torch.Tensor:
-        """Run ``ms_adapter`` directly on shared pure-RoPE per-residue peptide states."""
+        """Run ``ms_adapter`` directly on shared pure-RoPE per-residue peptide states.
+
+        Uses flat bucket concatenation + ``index_select`` (zero Python-loop ``torch.stack``
+        autograd overhead even on 30k+ shared-bank decoy peptides!).
+        """
         assert self.ms_adapter is not None
         dev = next(self.parameters()).device
         dt = next(self.parameters()).dtype
-        uniq = list(dict.fromkeys(p for p in peptides if p))
+        n_peps = len(peptides)
+        if n_peps == 0:
+            return torch.zeros((0, self.config.d_model), device=dev, dtype=dt)
+        uniq_to_idx: dict[str, int] = {}
+        uniq: list[str] = []
+        row_u_ids: list[int] = []
+        for p in peptides:
+            if not p:
+                row_u_ids.append(-1)
+                continue
+            ui = uniq_to_idx.get(p)
+            if ui is None:
+                ui = len(uniq)
+                uniq_to_idx[p] = ui
+                uniq.append(p)
+            row_u_ids.append(ui)
         if not uniq:
-            return torch.zeros((len(peptides), self.config.d_model), device=dev, dtype=dt)
+            return torch.zeros((n_peps, self.config.d_model), device=dev, dtype=dt)
         if enc_states is None:
             _, enc_states = self._encode_all(uniq)
-        ms_map: dict[str, torch.Tensor] = {}
+
+        pooled_parts: list[torch.Tensor] = []
+        uniq_order: list[int] = []
         if isinstance(enc_states, _PackedResidues) and all(p in enc_states.locations for p in uniq):
-            by_bkt_idx: dict[int, list[tuple[str, int]]] = {}
-            for p in uniq:
+            by_bkt_idx: dict[int, list[tuple[int, int, int]]] = {}
+            for ui, p in enumerate(uniq):
                 bi, ri = enc_states.locations[p]
-                by_bkt_idx.setdefault(bi, []).append((p, ri))
+                by_bkt_idx.setdefault(bi, []).append((ui, ri, len(p)))
             for bi, items in by_bkt_idx.items():
                 bkt_t = enc_states.buckets[bi]
                 w_bkt = int(bkt_t.size(1))
-                rows_t = torch.tensor([ri for _, ri in items], dtype=torch.long, device=dev)
-                lens_t = torch.tensor([len(p) for p, _ in items], dtype=torch.long, device=dev)
+                rows_t = torch.tensor([ri for _, ri, _ in items], dtype=torch.long, device=dev)
+                lens_t = torch.tensor([lp for _, _, lp in items], dtype=torch.long, device=dev)
                 st_b = bkt_t.index_select(0, rows_t)
                 if detach_stem:
                     st_b = st_b.detach()
@@ -7083,18 +7114,17 @@ class PrestoV8(nn.Module):
                     get_cached_arange(w_bkt, device=dev, dtype=torch.long).unsqueeze(0)
                     < lens_t.unsqueeze(1)
                 ).float()
-                pooled_b = self.ms_adapter(st_b, mask_b)
-                for idx_j, (p_s, _) in enumerate(items):
-                    ms_map[p_s] = pooled_b[idx_j]
+                pooled_parts.append(self.ms_adapter(st_b, mask_b).to(dtype=dt))
+                uniq_order.extend(ui for ui, _, _ in items)
         else:
-            by_w: dict[int, list[str]] = {}
-            for p in uniq:
-                by_w.setdefault(self._seq_length_bucket(len(p)), []).append(p)
+            by_w: dict[int, list[tuple[int, str]]] = {}
+            for ui, p in enumerate(uniq):
+                by_w.setdefault(self._seq_length_bucket(len(p)), []).append((ui, p))
             d = int(self.config.d_model)
             for w_bkt, bucket in by_w.items():
                 st_b = torch.zeros((len(bucket), w_bkt, d), device=dev, dtype=dt)
-                lens_t = torch.tensor([len(p) for p in bucket], dtype=torch.long, device=dev)
-                for idx_j, p_s in enumerate(bucket):
+                lens_t = torch.tensor([len(p) for _, p in bucket], dtype=torch.long, device=dev)
+                for idx_j, (_, p_s) in enumerate(bucket):
                     v = enc_states[p_s]
                     if detach_stem:
                         v = v.detach()
@@ -7103,10 +7133,28 @@ class PrestoV8(nn.Module):
                     get_cached_arange(w_bkt, device=dev, dtype=torch.long).unsqueeze(0)
                     < lens_t.unsqueeze(1)
                 ).float()
-                pooled_b = self.ms_adapter(st_b, mask_b)
-                for idx_j, p_s in enumerate(bucket):
-                    ms_map[p_s] = pooled_b[idx_j]
-        pep_t = torch.stack([ms_map[p] for p in peptides], dim=0)
+                pooled_parts.append(self.ms_adapter(st_b, mask_b).to(dtype=dt))
+                uniq_order.extend(ui for ui, _ in bucket)
+
+        pooled_cat = torch.cat(pooled_parts, dim=0)
+        inv_perm = [0] * len(uniq)
+        for cat_pos, ui in enumerate(uniq_order):
+            inv_perm[ui] = cat_pos
+        if any(idx < 0 for idx in row_u_ids):
+            zero_row = torch.zeros((1, pooled_cat.size(-1)), device=dev, dtype=dt)
+            pooled_ext = torch.cat((pooled_cat, zero_row), dim=0)
+            z_pos = pooled_cat.size(0)
+            gather_idx = torch.tensor(
+                [inv_perm[ui] if ui >= 0 else z_pos for ui in row_u_ids],
+                dtype=torch.long,
+                device=dev,
+            )
+            pep_t = pooled_ext.index_select(0, gather_idx)
+        else:
+            gather_idx = torch.tensor(
+                [inv_perm[ui] for ui in row_u_ids], dtype=torch.long, device=dev
+            )
+            pep_t = pooled_cat.index_select(0, gather_idx)
         return self.ms_seq_encoder(pep_t)
 
     def _encode_ms_peptides_collated(
@@ -9167,20 +9215,49 @@ class PrestoV8(nn.Module):
             )
             peps_all_ms = [r.peptide for r in rows]
             if collated is not None:
-                peptide_ms_state = self._encode_ms_peptides_collated(
-                    collated.seqs, peps_all_ms, enc_pooled, enc_states=enc_states, detach_stem=False
-                )
-                peptide_ms_fly_state = (
-                    self._encode_ms_peptides_collated(
+                if detach_fly_ms:
+                    peptide_ms_fly_state = self._encode_ms_peptides_collated(
                         collated.seqs,
                         peps_all_ms,
                         enc_pooled,
                         enc_states=enc_states,
                         detach_stem=True,
                     )
-                    if detach_fly_ms
-                    else peptide_ms_state
-                )
+                    # Only RT / IM rows carry live stem grads into shared encoder (~0.5% of main
+                    # batch) -> avoid a redundant second full-batch ms_adapter forward/backward!
+                    cg_ms = collated.groups
+                    if cg_ms is not None:
+                        phys_ms_idx = list(cg_ms.ms_ion_mobility_rows) + [
+                            r_i
+                            for r_i, ep_c in cg_ms.ms_quantity_rows
+                            if ep_c in ("ms_retention_time", "ms_ion_mobility")
+                        ]
+                    else:
+                        phys_ms_idx = [
+                            i
+                            for i, r in enumerate(rows)
+                            if r.endpoint
+                            in ("ms_quantity:retention_time", "ms_quantity:ion_mobility")
+                        ]
+                    if phys_ms_idx:
+                        phys_t = torch.tensor(phys_ms_idx, dtype=torch.long, device=dev)
+                        phys_st = self._encode_ms_peptides_from_states(
+                            [peps_all_ms[i] for i in phys_ms_idx],
+                            enc_states,
+                            detach_stem=False,
+                        )
+                        peptide_ms_state = peptide_ms_fly_state.index_copy(0, phys_t, phys_st)
+                    else:
+                        peptide_ms_state = peptide_ms_fly_state
+                else:
+                    peptide_ms_state = self._encode_ms_peptides_collated(
+                        collated.seqs,
+                        peps_all_ms,
+                        enc_pooled,
+                        enc_states=enc_states,
+                        detach_stem=False,
+                    )
+                    peptide_ms_fly_state = peptide_ms_state
                 row_ms_paradigms = list(collated.assays.row_ms_paradigms)
                 ms_p_idx_t = collated.assays.row_ms_paradigm_ids
                 e_ms_base_rows = _ms_base_tbl.index_select(0, ms_p_idx_t)
@@ -9215,16 +9292,30 @@ class PrestoV8(nn.Module):
                     e_ms_charge = torch.zeros((n, d), device=dev, dtype=dt)
                 row_eff_charges = list(collated.assays.row_eff_charges)
             else:
-                peptide_ms_state = self._encode_ms_peptides(
-                    peps_all_ms, enc_pooled, enc_states=enc_states, detach_stem=False
-                )
-                peptide_ms_fly_state = (
-                    self._encode_ms_peptides(
+                if detach_fly_ms:
+                    peptide_ms_fly_state = self._encode_ms_peptides(
                         peps_all_ms, enc_pooled, enc_states=enc_states, detach_stem=True
                     )
-                    if detach_fly_ms
-                    else peptide_ms_state
-                )
+                    phys_ms_idx = [
+                        i
+                        for i, r in enumerate(rows)
+                        if r.endpoint in ("ms_quantity:retention_time", "ms_quantity:ion_mobility")
+                    ]
+                    if phys_ms_idx:
+                        phys_t = torch.tensor(phys_ms_idx, dtype=torch.long, device=dev)
+                        phys_st = self._encode_ms_peptides_from_states(
+                            [peps_all_ms[i] for i in phys_ms_idx],
+                            enc_states,
+                            detach_stem=False,
+                        )
+                        peptide_ms_state = peptide_ms_fly_state.index_copy(0, phys_t, phys_st)
+                    else:
+                        peptide_ms_state = peptide_ms_fly_state
+                else:
+                    peptide_ms_state = self._encode_ms_peptides(
+                        peps_all_ms, enc_pooled, enc_states=enc_states, detach_stem=False
+                    )
+                    peptide_ms_fly_state = peptide_ms_state
                 row_ms_paradigms = [
                     infer_ms_acquisition_paradigm(r.endpoint, r.context.ms_assay) for r in rows
                 ]
@@ -9412,8 +9503,11 @@ class PrestoV8(nn.Module):
                 binding_outputs["reg_cand_log_kd_cal"] = (
                     binding_outputs["reg_cand_log_kd"].to(dtype=kd_u_mu.dtype) + kd_shift
                 )
-            if self.tcr_core_surf_proj is not None and isinstance(
-                binding_outputs.get("expected_core_rel_slots"), torch.Tensor
+            if (
+                not surface_only
+                and compute_receptors
+                and self.tcr_core_surf_proj is not None
+                and isinstance(binding_outputs.get("expected_core_rel_slots"), torch.Tensor)
             ):
                 binding_outputs["z_tcr_pep_surf"] = self._encode_core_rel_tcr_surface(
                     [p[0] for p in unique_pairs],
@@ -9422,8 +9516,11 @@ class PrestoV8(nn.Module):
                     device=dev,
                     dtype=dt,
                 )
-            elif self.config.recog_peptide_tcr_surface and isinstance(
-                binding_outputs.get("pos_w"), torch.Tensor
+            elif (
+                not surface_only
+                and compute_receptors
+                and self.config.recog_peptide_tcr_surface
+                and isinstance(binding_outputs.get("pos_w"), torch.Tensor)
             ):
                 tcr_w_in = (
                     binding_outputs["tcr_surface_w"]
@@ -11651,17 +11748,20 @@ class PrestoV8(nn.Module):
             kd_center = self.pres_kd_center.to(device=dev, dtype=dtype)
             proc_scale = F.softplus(self.pres_proc_scale_raw).to(device=dev, dtype=dtype)
 
-        zm_exp = c_zmhc.unsqueeze(1).expand(m_b, k_reg, -1)
-        reg_h_base = self.reg_pres_base(torch.cat((reg_feat.to(dtype=dtype), zm_exp), dim=-1))
-        zctx_flat = c_zctx.unsqueeze(1).expand(m_b, k_reg, -1).reshape(m_b * k_reg, -1)
-        reg_h_all = self.reg_pres_ctx_mod(reg_h_base.reshape(m_b * k_reg, -1), zctx_flat).view(
-            m_b, k_reg, -1
-        )
-        delta_wt_raw = self.reg_pres_out(reg_h_base).squeeze(-1).float()
-        delta_all_raw = self.reg_pres_out(reg_h_all).squeeze(-1).float()
-        delta_wt = 2.0 * torch.tanh(delta_wt_raw / 2.0) * c_endog.float().unsqueeze(-1)
-        delta_ctx = delta_all_raw - delta_wt_raw
-        delta_reg = delta_wt + delta_ctx
+        # Pack strictly onto valid registers (4-8x fewer vectors on Class I/II shared-bank decoys!)
+        # and hoist per-candidate c_zctx projections ONCE per candidate instead of k_reg times.
+        vb, vr = torch.nonzero(reg_valid, as_tuple=True)
+        delta_reg = torch.zeros((m_b, k_reg), device=dev, dtype=torch.float32)
+        if vb.numel() > 0:
+            rf_v = reg_feat[vb, vr].to(dtype=dtype)
+            zm_v = c_zmhc.index_select(0, vb)
+            reg_h_base = self.reg_pres_base(torch.cat((rf_v, zm_v), dim=-1))
+            reg_h_all = self.reg_pres_ctx_mod(reg_h_base, c_zctx, vb)
+            delta_wt_v = self.reg_pres_out(reg_h_base).squeeze(-1).float()
+            delta_all_v = self.reg_pres_out(reg_h_all).squeeze(-1).float()
+            endog_v = c_endog.float().index_select(0, vb)
+            delta_v = 2.0 * torch.tanh(delta_wt_v / 2.0) * endog_v + (delta_all_v - delta_wt_v)
+            delta_reg.index_put_((vb, vr), delta_v)
 
         slope_f = kd_slope.float().unsqueeze(-1) if kd_slope.ndim == 1 else kd_slope.float()
         center_f = kd_center.float().unsqueeze(-1) if kd_center.ndim == 1 else kd_center.float()
@@ -12026,17 +12126,38 @@ class PrestoV8(nn.Module):
         d = int(self.config.d_model)
         max_p = int(expected_core_rel_slots.size(1))
         aa_arr = np.zeros((p_n, max_p), dtype=np.int64)
-        h_pep = torch.zeros((p_n, max_p, d), device=device, dtype=dtype)
         for i, pep in enumerate(peptides):
             b = np.frombuffer(pep[:max_p].encode("ascii"), dtype=np.uint8)
             aa_arr[i, : len(b)] = _AA_ASCII_LUT[b]
-            st_i = enc_states[pep]
-            if self.config.detach_q5_upstream:
-                st_i = st_i.detach()
-            lp_i = min(int(st_i.size(0)), max_p)
-            h_pep[i, :lp_i] = st_i[:lp_i].to(device=device, dtype=dtype)
         aa_t = torch.from_numpy(aa_arr).to(device=device)
         aa_e = self.tcr_core_surf_aa_emb(aa_t).to(dtype=dtype)  # [P, L, 32]
+
+        # Vectorized bucket gather from _PackedResidues (1 CUDA op/bucket vs 8,000 copy_ loops!)
+        h_pep = torch.zeros((p_n, max_p, d), device=device, dtype=dtype)
+        if isinstance(enc_states, _PackedResidues) and all(
+            p in enc_states.locations for p in peptides
+        ):
+            by_bkt_tcr: dict[int, list[tuple[int, int]]] = {}
+            for i, pep in enumerate(peptides):
+                bi, ri = enc_states.locations[pep]
+                by_bkt_tcr.setdefault(bi, []).append((i, ri))
+            for bi, items in by_bkt_tcr.items():
+                bkt_t = enc_states.buckets[bi]
+                if self.config.detach_q5_upstream:
+                    bkt_t = bkt_t.detach()
+                w_use = min(int(bkt_t.size(1)), max_p)
+                dst_idx = torch.tensor([i for i, _ in items], dtype=torch.long, device=device)
+                src_idx = torch.tensor([ri for _, ri in items], dtype=torch.long, device=device)
+                h_pep[dst_idx, :w_use] = bkt_t.index_select(0, src_idx)[:, :w_use].to(
+                    device=device, dtype=dtype
+                )
+        else:
+            for i, pep in enumerate(peptides):
+                st_i = enc_states[pep]
+                if self.config.detach_q5_upstream:
+                    st_i = st_i.detach()
+                lp_i = min(int(st_i.size(0)), max_p)
+                h_pep[i, :lp_i] = st_i[:lp_i].to(device=device, dtype=dtype)
 
         slots_w = expected_core_rel_slots.detach().float()  # [P, L, 20]
         # TCR-facing central bulge & P4-P8: indices 8..13 = {P4, Bulge, P5, P6, P7, P8}
@@ -12208,8 +12329,27 @@ class PrestoV8(nn.Module):
             contexts,
             device=dev,
             dtype=dt,
-            strip_temperature_mask=[ep in ("tm", "td50") for ep in endpoints],
+            strip_temperature_mask=[ep in ("tm", "td50", "half_life", "koff") for ep in endpoints],
         )
+
+        # Always-on physical Arrhenius kinetic temperature shift on log10(half_life) & log10(k_off)
+        # (Ea = 27.5 kcal/mol -> Ea / (2.303 * R) = 6010.2 K; exact 0.0 at 37 C or untagged,
+        # +0.71 log10 at 26 C, +0.78 log10 at 25 C, +2.31 log10 at 4 C; works even unpaired!)
+        def _arrhenius_hl_delta(sub_indices: Sequence[int]) -> torch.Tensor | None:
+            shifts: list[float] = []
+            any_nz = False
+            for idx_i in sub_indices:
+                t_c = ContinuousAssayModulator.extract_temperature_c(contexts[idx_i])
+                if t_c is not None and abs(t_c - 37.0) > 1e-3:
+                    t_k = max(250.0, min(400.0, float(t_c) + 273.15))
+                    d_hl = max(-4.0, min(4.0, 6010.2 * ((1.0 / t_k) - (1.0 / 310.15))))
+                    shifts.append(d_hl)
+                    any_nz = True
+                else:
+                    shifts.append(0.0)
+            if not any_nz:
+                return None
+            return torch.tensor(shifts, device=dev, dtype=dt)
 
         if not self.config.distinct_binding_assay_heads:
             e_t = torch.stack(
@@ -12246,6 +12386,18 @@ class PrestoV8(nn.Module):
                     open_prob=open_prob,
                 )
                 mu_v = torch.where(is_hl, hl_anchored, mu_v)
+            if any(ep in ("half_life", "koff") for ep in endpoints):
+                arrh_all = _arrhenius_hl_delta(range(k_n))
+                if arrh_all is not None:
+                    sgn = torch.tensor(
+                        [
+                            1.0 if ep == "half_life" else (-1.0 if ep == "koff" else 0.0)
+                            for ep in endpoints
+                        ],
+                        device=dev,
+                        dtype=dt,
+                    )
+                    mu_v = mu_v + sgn * arrh_all
             if any(ep in ("tm", "td50") for ep in endpoints):
                 is_c = torch.tensor(
                     [ep in ("tm", "td50") for ep in endpoints], dtype=torch.bool, device=dev
@@ -12482,6 +12634,9 @@ class PrestoV8(nn.Module):
                 kd_canon_mu=kd_canon_mu.index_select(0, ii) if kd_canon_mu is not None else None,
                 open_prob=open_prob.index_select(0, ii) if open_prob is not None else None,
             )
+            arrh_hl = _arrhenius_hl_delta(r_ids)
+            if arrh_hl is not None:
+                h_mu = h_mu + arrh_hl
             idx_parts.append(r_ids)
             mu_parts.append(h_mu)
             lv_parts.append(h_lv)

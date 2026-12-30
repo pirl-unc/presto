@@ -1125,9 +1125,13 @@ class V8CompileRegistry:
     CORE_MODULE_TARGETS: tuple[str, ...] = (
         "encoder",
         "ms_backbone",
+        "ms_adapter",
         "pres_interact",
         "pres_ctx_mod",
         "pres_ctx_mod_open",
+        "reg_pres_base",
+        "reg_pres_ctx_mod",
+        "reg_pres_out",
         "dual_proc_gate",
         "proc_ctx_mod",
         "proc_proj",
@@ -1142,6 +1146,7 @@ class V8CompileRegistry:
         "cand_fuse",
         "pocket_energy_proj",
         "core_ordered_proj",
+        "reg_pres_feat_proj",
     )
 
     @classmethod
@@ -1194,12 +1199,17 @@ class V8CompileRegistry:
                 dp_mod.log_matmul = compile_fn(lm_mod, mode=mode, dynamic=True)
                 compiled.append("q0_pairformer_head.monotone_dp.log_matmul")
 
-        # GrooveSurfaceEncoder Transformer layers (pure tensor; zero state_dict drift)
+        # GrooveSurfaceEncoder + 3D cross-chain groove Transformer layers
         gse = getattr(model, "groove_surface_encoder", None)
         if gse is not None and isinstance(getattr(gse, "layers", None), nn.ModuleList):
             for li in range(len(gse.layers)):
                 gse.layers[li] = compile_fn(gse.layers[li], mode=mode, dynamic=dynamic)
             compiled.append(f"groove_surface_encoder.layers[0..{len(gse.layers) - 1}]")
+        gc_blks = getattr(model, "groove_cross_blocks", None)
+        if isinstance(gc_blks, nn.ModuleList) and len(gc_blks) > 0:
+            for li in range(len(gc_blks)):
+                gc_blks[li] = compile_fn(gc_blks[li], mode=mode, dynamic=dynamic)
+            compiled.append(f"groove_cross_blocks[0..{len(gc_blks) - 1}]")
 
         # Sliding-register hot blocks (including softpocket, PFR rim attn & direct bilinear!)
         sl_head = getattr(model, "q0_sliding_head", None)

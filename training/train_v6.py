@@ -1687,25 +1687,31 @@ class AdaptiveMicrobatchController:
         return self.micro_cap
 
     def on_oom(self, *, batch_rows: int | None = None) -> int:
-        """Disable skip-ckpt & halve ``micro_cap`` on OOM so retry succeeds cleanly.
+        """Disable skip-ckpt first (preserving single-chunk fusion), then halve cleanly.
 
-        When ``batch_rows`` is provided and ``micro_cap >= batch_rows`` (single-chunk OOM),
-        immediately drops below ``batch_rows`` (to ``batch_rows // 2``) on the first OOM
-        instead of wasting multiple retries halving an over-wide cap above ``batch_rows``.
+        Uses ceiling alignment on ``eff_prev / 2`` so halving e.g. ``11,472`` rows yields
+        ``5,760`` (exact 2 microbatches) instead of ``5,728`` (2×5,728=11,456 -> a wasteful
+        16-row 3rd microbatch!).
         """
         self.oom_count += 1
+        prev = self.micro_cap
         if self.sb_skip_ckpt_budget > 0:
             self.max_safe_sb_skip_ckpt = min(
                 self.max_safe_sb_skip_ckpt, max(0, self.sb_skip_ckpt_budget // 2)
             )
             self.sb_skip_ckpt_budget = 0
-        prev = self.micro_cap
+            if batch_rows is not None and prev >= int(batch_rows):
+                # Retry single-chunk with full shared-bank checkpointing before splitting!
+                self.steps_since_change = 0
+                return self.micro_cap
         eff_prev = prev
         if batch_rows is not None and int(batch_rows) > self.min_cap and prev >= int(batch_rows):
             eff_prev = int(batch_rows)
-        halved = self._align(max(self.min_cap, eff_prev // 2))
+        a = self.step_align
+        half_raw = max(self.min_cap, (eff_prev + 1) // 2)
+        halved = max(self.min_cap, ((half_raw + a - 1) // a) * a)
         if halved >= prev and prev > self.min_cap:
-            halved = max(self.min_cap, prev - self.step_align)
+            halved = max(self.min_cap, prev - a)
         self.micro_cap = halved
         self.max_safe_cap = min(self.max_safe_cap, halved)
         self.steps_since_change = 0
