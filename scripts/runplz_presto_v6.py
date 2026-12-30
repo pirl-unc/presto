@@ -314,10 +314,6 @@ def run_presto_v6(
     detach_q5_upstream: bool = False,
     stage_anchor_weight: float = 0.0,
     distinct_binding_assay_heads: bool = False,
-    use_core_groove_contact: bool = False,
-    use_dense_shift_scan: bool = False,
-    groove_conditioned_contact: bool = False,
-    max_scan_shifts: int = 24,
     use_dual_processing: bool = False,
     anchor_pinned_bulge: bool = False,
     unified_register_priors: bool = False,
@@ -430,10 +426,6 @@ def run_presto_v6(
     use_multipass_recipe: bool = True,
     use_torch_compile: bool = False,
     torch_compile_mode: str = "default",
-    pairformer_d_pair: int = 32,
-    pairformer_n_layers: int = 3,
-    bidirectional_rounds: int = 2,
-    sinkhorn_iters: int = 5,
     openness_gated_pres_ctx: bool = False,
     use_mechanistic_erap_module: bool = False,
     wide_flank_conv: bool = False,
@@ -674,12 +666,6 @@ def run_presto_v6(
         extra_id_cfg["stage_anchor_w"] = float(stage_anchor_weight)
     if bool(distinct_binding_assay_heads):
         extra_id_cfg["distinct_bind_heads"] = True
-    if bool(use_core_groove_contact):
-        extra_id_cfg["core_groove_contact"] = True
-    if bool(use_dense_shift_scan):
-        extra_id_cfg["dense_shift_scan"] = True
-    if bool(groove_conditioned_contact):
-        extra_id_cfg["groove_cond_contact"] = True
     if bool(use_dual_processing):
         extra_id_cfg["dual_proc"] = True
     if bool(anchor_pinned_bulge):
@@ -3474,10 +3460,6 @@ def run_presto_v6(
         dedicated_ms_encoder=bool(dedicated_ms_encoder),
         detach_q5_upstream=bool(detach_q5_upstream),
         distinct_binding_assay_heads=bool(distinct_binding_assay_heads),
-        use_core_groove_contact=bool(use_core_groove_contact),
-        use_dense_shift_scan=bool(use_dense_shift_scan),
-        groove_conditioned_contact=bool(groove_conditioned_contact),
-        max_scan_shifts=int(max_scan_shifts),
         use_dual_processing=bool(use_dual_processing),
         anchor_pinned_bulge=bool(anchor_pinned_bulge),
         unified_register_priors=bool(unified_register_priors),
@@ -3509,10 +3491,6 @@ def run_presto_v6(
         recog_supply_anchor=bool(recog_supply_anchor),
         recog_peptide_tcr_surface=bool(recog_peptide_tcr_surface),
         recog_pep_surface_bound=float(recog_pep_surface_bound),
-        pairformer_d_pair=int(pairformer_d_pair),
-        pairformer_n_layers=int(pairformer_n_layers),
-        bidirectional_rounds=int(bidirectional_rounds),
-        sinkhorn_iters=int(sinkhorn_iters),
         openness_gated_pres_ctx=bool(openness_gated_pres_ctx),
         use_mechanistic_erap_module=bool(use_mechanistic_erap_module),
         wide_flank_conv=bool(wide_flank_conv),
@@ -5734,10 +5712,6 @@ def main(
     detach_q5_upstream: bool = False,
     stage_anchor_weight: float = 0.0,
     distinct_binding_assay_heads: bool = False,
-    use_core_groove_contact: bool = False,
-    use_dense_shift_scan: bool = False,
-    groove_conditioned_contact: bool = False,
-    max_scan_shifts: int = 24,
     use_dual_processing: bool = False,
     anchor_pinned_bulge: bool = False,
     unified_register_priors: bool = False,
@@ -5850,10 +5824,6 @@ def main(
     use_multipass_recipe: bool = True,
     use_torch_compile: bool = False,
     torch_compile_mode: str = "default",
-    pairformer_d_pair: int = 32,
-    pairformer_n_layers: int = 3,
-    bidirectional_rounds: int = 2,
-    sinkhorn_iters: int = 5,
     openness_gated_pres_ctx: bool = False,
     use_mechanistic_erap_module: bool = False,
     wide_flank_conv: bool = False,
@@ -5958,10 +5928,6 @@ def main(
         detach_q5_upstream=detach_q5_upstream,
         stage_anchor_weight=stage_anchor_weight,
         distinct_binding_assay_heads=distinct_binding_assay_heads,
-        use_core_groove_contact=use_core_groove_contact,
-        use_dense_shift_scan=use_dense_shift_scan,
-        groove_conditioned_contact=groove_conditioned_contact,
-        max_scan_shifts=max_scan_shifts,
         use_dual_processing=use_dual_processing,
         anchor_pinned_bulge=anchor_pinned_bulge,
         unified_register_priors=unified_register_priors,
@@ -6075,10 +6041,6 @@ def main(
         use_torch_compile=use_torch_compile,
         torch_compile_mode=torch_compile_mode,
         disable_cudnn_sdpa=disable_cudnn_sdpa,
-        pairformer_d_pair=pairformer_d_pair,
-        pairformer_n_layers=pairformer_n_layers,
-        bidirectional_rounds=bidirectional_rounds,
-        sinkhorn_iters=sinkhorn_iters,
         openness_gated_pres_ctx=openness_gated_pres_ctx,
         use_mechanistic_erap_module=use_mechanistic_erap_module,
         wide_flank_conv=wide_flank_conv,

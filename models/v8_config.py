@@ -377,12 +377,8 @@ class PrestoV8Config:
     q0_arch: str = "sliding_softpocket_fixed"
     readout_mode: str = "split_linear"
     n_q0_layers: int = 2
-    n_pockets: int = 32
     n_core_slots: int = 10
-    n_core_candidates: int = 4
     n_tcr_slots: int = 16
-    core_kernels: tuple[int, ...] = (3, 5, 7)
-    n_pool_queries: int = 4
     flank_window: int = 12
     d_ctx: int = 128
     use_groove_cross_chain_sa: bool = True
@@ -391,10 +387,6 @@ class PrestoV8Config:
     dedicated_ms_encoder: bool = False
     detach_q5_upstream: bool = False
     distinct_binding_assay_heads: bool = False
-    use_core_groove_contact: bool = False
-    use_dense_shift_scan: bool = False
-    groove_conditioned_contact: bool = False
-    max_scan_shifts: int = 24
     use_dual_processing: bool = False
     anchor_pinned_bulge: bool = False
     unified_register_priors: bool = False
@@ -430,10 +422,6 @@ class PrestoV8Config:
     recog_peptide_tcr_surface: bool = False
     recog_pep_surface_bound: float = 0.0
     binding_mod_bound: float = 0.5
-    pairformer_d_pair: int = 32
-    pairformer_n_layers: int = 3
-    bidirectional_rounds: int = 2
-    sinkhorn_iters: int = 5
     openness_gated_pres_ctx: bool = False
     use_mechanistic_erap_module: bool = False
     erap_max_precursor_ext: int = 8
@@ -639,8 +627,6 @@ class PrestoV8Config:
                 filtered[k] = tuple((str(h), str(p)) for h, p in v)
             elif k in ("teacher_names", "species_vocab") and isinstance(v, list):
                 filtered[k] = tuple(str(x) for x in v)
-            elif k == "core_kernels" and isinstance(v, list):
-                filtered[k] = tuple(int(x) for x in v)
             else:
                 filtered[k] = v
         return cls(**filtered)

@@ -61,8 +61,7 @@ SOTA_REFS = {
 def load_v8_checkpoint(ckpt_path: Path, *, use_ema: bool = True) -> tuple[PrestoV8, dict[str, Any]]:
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     cfg_dict = ckpt.get("model_config") or {}
-    valid = set(PrestoV8Config.__dataclass_fields__.keys())
-    cfg = PrestoV8Config(**{k: v for k, v in cfg_dict.items() if k in valid})
+    cfg = PrestoV8Config.from_dict(cfg_dict)
     model = PrestoV8(cfg).eval()
     model.load_state_dict(ckpt["model_state_dict"], strict=True)
     used_ema = False

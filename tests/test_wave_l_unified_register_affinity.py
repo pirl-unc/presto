@@ -63,8 +63,6 @@ def _make_v8(
         dedicated_ms_encoder=True,
         use_ms_biophys_protocol=use_ms_biophys_protocol,
         use_mechanistic_erap_module=use_mechanistic_erap_module,
-        pairformer_d_pair=16,
-        pairformer_n_layers=1,
     )
     return PrestoV8(cfg)
 

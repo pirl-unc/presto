@@ -478,7 +478,7 @@ def _assert_nested_equal(a, b, *, path: str = "root", atol: float = 1e-5) -> Non
 @pytest.mark.parametrize("q0_arch", ["sliding_softpocket", "sliding_softpocket_fixed"])
 def test_audit_267_ensemble_order_invariance_and_batch_panel_parity(q0_arch: str) -> None:
     """Ensemble forward_batch and predict_panel are order-invariant and mutually consistent."""
-    cfg = _tiny_cfg(q0_arch=q0_arch, n_q0_layers=1, n_core_candidates=4)
+    cfg = _tiny_cfg(q0_arch=q0_arch, n_q0_layers=1)
     members = []
     for seed in (71, 17, 93):
         torch.manual_seed(seed)

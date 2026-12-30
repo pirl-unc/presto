@@ -500,3 +500,32 @@ def test_v8_state_dict_strict_roundtrip_and_gradients() -> None:
     loss.backward()
     n_grad = sum(1 for p in m2.parameters() if p.grad is not None and torch.isfinite(p.grad).all())
     assert n_grad > 20
+
+
+def test_presto_v8_config_from_dict_ignores_retired_legacy_keys() -> None:
+    from dataclasses import asdict
+
+    base = _cfg(use_mechanistic_erap_module=True)
+    legacy_payload = {
+        **asdict(base),
+        "n_pockets": 32,
+        "n_core_candidates": 4,
+        "core_kernels": [3, 5, 7],
+        "n_pool_queries": 4,
+        "use_core_groove_contact": True,
+        "use_dense_shift_scan": True,
+        "groove_conditioned_contact": True,
+        "max_scan_shifts": 24,
+        "pairformer_d_pair": 32,
+        "pairformer_n_layers": 3,
+        "bidirectional_rounds": 2,
+        "sinkhorn_iters": 5,
+        "species_vocab": list(base.species_vocab),
+        "teacher_names": list(base.teacher_names),
+    }
+    restored = PrestoV8Config.from_dict(legacy_payload)
+    assert restored == base
+    m1 = PrestoV8(base)
+    m2 = PrestoV8(restored)
+    res = m2.load_state_dict(m1.state_dict(), strict=True)
+    assert not res.missing_keys and not res.unexpected_keys

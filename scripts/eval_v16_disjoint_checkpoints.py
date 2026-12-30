@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
-import dataclasses
 import json
 import math
 from pathlib import Path
@@ -102,9 +101,7 @@ def _load_v8_checkpoint(ckpt_path: Path, device: torch.device) -> tuple[PrestoV8
             tmp_dir.cleanup()
 
     cfg_dict = payload.get("model_config") or payload.get("config") or {}
-    valid_fields = {f.name for f in dataclasses.fields(PrestoV8Config)}
-    filtered_cfg = {k: v for k, v in cfg_dict.items() if k in valid_fields}
-    cfg = PrestoV8Config(**filtered_cfg)
+    cfg = PrestoV8Config.from_dict(cfg_dict)
     model = PrestoV8(cfg)
     base_sd = payload.get("model_state_dict") or payload.get("state_dict")
     ema_raw = payload.get("ema_state_dict")

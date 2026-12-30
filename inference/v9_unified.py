@@ -639,8 +639,7 @@ class PrestoV9Unified:
         digest = hashlib.sha256(p.read_bytes()).hexdigest()[:12]
         ckpt = torch.load(p, map_location=target_dev, weights_only=False)
         cfg_dict = ckpt.get("model_config") or {}
-        valid_fields = set(PrestoV8Config.__dataclass_fields__.keys())
-        cfg = PrestoV8Config(**{k: v for k, v in cfg_dict.items() if k in valid_fields})
+        cfg = PrestoV8Config.from_dict(cfg_dict)
         model = PrestoV8(cfg).to(target_dev)
         model.load_state_dict(ckpt["model_state_dict"], strict=True)
         ema_sd = ckpt.get("ema_state_dict") if use_ema else None

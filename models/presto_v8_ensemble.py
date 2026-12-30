@@ -76,13 +76,7 @@ def load_v8_checkpoint_strict(
     raw_cfg = payload.get("model_config")
     if not isinstance(raw_cfg, dict):
         raise ValueError(f"Checkpoint {p} missing 'model_config' dict")
-    valid_fields = set(PrestoV8Config.__dataclass_fields__.keys())
-    cfg_kwargs = {k: v for k, v in raw_cfg.items() if k in valid_fields}
-    # Normalize list->tuple fields serialized via dataclasses.asdict / JSON
-    for tup_k in ("core_kernels", "species_vocab"):
-        if tup_k in cfg_kwargs and isinstance(cfg_kwargs[tup_k], list):
-            cfg_kwargs[tup_k] = tuple(cfg_kwargs[tup_k])
-    cfg = PrestoV8Config(**cfg_kwargs)
+    cfg = PrestoV8Config.from_dict(raw_cfg)
     model = PrestoV8(cfg).to(device)
     state = (
         payload["ema_shadow"]

@@ -39,8 +39,7 @@ _AAS = "ACDEFGHIKLMNPQRSTVWY"
 def _load_model(ckpt_path: Path, *, use_ema: bool = True) -> PrestoV8:
     ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     cfg_d = ck.get("model_config") or {}
-    valid = set(PrestoV8Config.__dataclass_fields__.keys())
-    model = PrestoV8(PrestoV8Config(**{k: v for k, v in cfg_d.items() if k in valid}))
+    model = PrestoV8(PrestoV8Config.from_dict(cfg_d))
     model.load_state_dict(ck["model_state_dict"], strict=True)
     if use_ema:
         ema_sd = ck.get("ema_state_dict")

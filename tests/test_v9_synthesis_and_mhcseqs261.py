@@ -211,8 +211,6 @@ def test_direct_pocket_bilinear_parity_bf16_and_gradients(q0_arch: str, mode: st
         dedicated_ms_encoder=True,
         detach_q5_upstream=True,
         distinct_binding_assay_heads=True,
-        use_core_groove_contact=True,
-        groove_conditioned_contact=True,
         use_dual_processing=True,
         anchor_pinned_bulge=True,
         unified_register_priors=True,
