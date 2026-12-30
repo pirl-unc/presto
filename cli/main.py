@@ -1,7 +1,7 @@
 """Presto CLI entry point.
 
 Usage:
-    presto train --observations-manifest manifest.json [--preflight]
+    presto train [runplz_presto_v6 args...]
     presto build-corpus --out-dir artifacts/full-hitlist-parquet
 """
 
@@ -9,11 +9,10 @@ from __future__ import annotations
 
 import argparse
 import sys
-from typing import Sequence
+from typing import Any, Sequence
 
 from .. import __version__
 from .train import cmd_train
-from .training_sources import add_training_source_arguments
 
 
 def cmd_build_corpus(args: argparse.Namespace) -> int:
@@ -30,8 +29,22 @@ def cmd_build_corpus(args: argparse.Namespace) -> int:
     return 0
 
 
+class _PrestoArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that forwards arbitrary flags after ``presto train`` unchanged."""
+
+    def parse_args(self, args: Any = None, namespace: Any = None) -> Any:
+        supplied = list(sys.argv[1:] if args is None else args)
+        if supplied and supplied[0] == "train":
+            ns = namespace if namespace is not None else argparse.Namespace()
+            ns.command = "train"
+            ns.runner_args = list(supplied[1:])
+            ns.func = cmd_train
+            return ns
+        return super().parse_args(supplied, namespace)
+
+
 def create_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _PrestoArgumentParser(
         prog="presto",
         description="Presto - Peptide-Receptor Embedding for Shared T-cell Ontology",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
@@ -41,9 +54,13 @@ def create_parser() -> argparse.ArgumentParser:
 
     train_parser = subparsers.add_parser(
         "train",
-        help="Train Presto from an observation manifest (.parquet / .jsonl)",
+        help="Train Presto V8/V9 via the canonical runner",
     )
-    add_training_source_arguments(train_parser)
+    train_parser.add_argument(
+        "runner_args",
+        nargs=argparse.REMAINDER,
+        help="Arguments forwarded to presto.scripts.runplz_presto_v6",
+    )
     train_parser.set_defaults(func=cmd_train)
 
     corpus_parser = subparsers.add_parser(
@@ -67,16 +84,12 @@ def create_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    from ..training.config_io import explicit_cli_destinations
-
     parser = create_parser()
     supplied = list(sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(supplied)
     if not getattr(args, "command", None):
         parser.print_help()
         return 0
-    if args.command == "train":
-        args._explicit_cli_dests = explicit_cli_destinations(parser, supplied, args)
     return int(args.func(args))
 
 

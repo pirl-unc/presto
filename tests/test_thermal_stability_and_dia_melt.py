@@ -10,7 +10,7 @@ from presto.data.modular import Context, MHCInput, Observation
 from presto.data.tensor_batch import collate_observations_to_v8_batch
 from presto.models.ms_assay import canonicalize_ms_assay_context
 from presto.models.presto_v8 import ContinuousAssayModulator, PrestoV8, PrestoV8Config
-from presto.training.train_v6 import QUANT_CONTRAST_KEY, _make_control_observation
+from presto.training.v8_helpers import QUANT_CONTRAST_KEY, _make_control_observation
 from presto.training.train_v8 import (
     _build_v8_plan,
     _compute_v8_chunk,
@@ -433,7 +433,7 @@ def test_always_on_arrhenius_kinetic_temperature_law_on_half_life_and_koff() -> 
 
 
 def test_aimd_oom_ceiling_alignment_avoids_tiny_third_microbatch() -> None:
-    from presto.training.train_v6 import AdaptiveMicrobatchController
+    from presto.training.v8_helpers import AdaptiveMicrobatchController
 
     # With skip_ckpt active, first single-chunk OOM disables skip_ckpt BEFORE splitting micro_cap!
     ctrl = AdaptiveMicrobatchController(

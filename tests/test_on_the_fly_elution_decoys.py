@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import gzip
-import json
 from pathlib import Path
 import random
 
@@ -17,11 +16,6 @@ from presto.data.modular import (
     Exposure,
     MHCInput,
     Observation,
-)
-from presto.data.modular_sources import (
-    MANIFEST_VERSION,
-    ObservationIndex,
-    write_observations_parquet,
 )
 from presto.training.on_the_fly_decoys import OnTheFlyElutionDecoySampler
 
@@ -159,124 +153,6 @@ def test_on_the_fly_decoy_lengths_inheritance_and_exclusion(tmp_path: Path) -> N
     assert c1_lens == set(range(8, 16))
     assert min(c2_lens) == 11 and max(c2_lens) == 30
     assert len(c2_lens) >= 18
-
-
-def test_parquet_positive_only_fit_with_on_the_fly_decoys(tmp_path: Path) -> None:
-    from presto.training.modular_run import fit_index
-
-    prot_pq = _make_proteome_parquet(tmp_path / "host_protein_sequences.parquet")
-
-    def _fit_row(oid: str, pep: str, cls: str) -> Observation:
-        base = _make_pos_obs(oid, pep, cls)
-        return Observation(
-            observation_id=base.observation_id,
-            source=base.source,
-            endpoint=base.endpoint,
-            peptide=base.peptide,
-            mhc=base.mhc,
-            value=base.value,
-            unit=base.unit,
-            qualifier=base.qualifier,
-            split=base.split,
-            group_id=base.group_id,
-            context=Context(
-                source_n="MAAAG",
-                source_c="KKKLL",
-                ms_assay={"fragmentation_mode": "hcd", "alkylation_state": "alkylated"},
-            ),
-            provenance=base.provenance,
-        )
-
-    train_rows = [_fit_row(f"t_i_{k}", f"GILGFVFT{'ACDEFGHIKL'[k]}", "I") for k in range(4)] + [
-        _fit_row(f"t_ii_{k}", f"PKYVKQNTLKLA{'ACDE'[k]}", "II") for k in range(4)
-    ]
-    val_rows = [
-        Observation(
-            observation_id="v_i_0",
-            source="hitlist273_full_elution",
-            endpoint="elution_observation",
-            peptide="NLVPMVATV",
-            mhc=train_rows[0].mhc,
-            value=1.0,
-            unit="binary",
-            qualifier="=",
-            split="validation",
-            group_id="grp:val0",
-            context=train_rows[0].context,
-            provenance={
-                "study_id": "VAL",
-                "measurement_lineage": {"namespace": "v", "measurement_id": "v0"},
-            },
-        ),
-        Observation(
-            observation_id="v_i_1",
-            source="hitlist273_full_elution",
-            endpoint="elution_observation",
-            peptide="YMLDLQPET",
-            mhc=train_rows[0].mhc,
-            value=0.0,
-            unit="binary",
-            qualifier="=",
-            split="validation",
-            group_id="grp:val1",
-            context=train_rows[0].context,
-            provenance={
-                "study_id": "VAL",
-                "measurement_lineage": {"namespace": "v", "measurement_id": "v1"},
-            },
-        ),
-    ]
-    pq_path = tmp_path / "elution_pos.parquet"
-    rec = write_observations_parquet(pq_path, [*train_rows, *val_rows], compact_mhc_catalog=True)
-    mpath = tmp_path / "manifest.json"
-    mpath.write_text(
-        json.dumps(
-            {
-                "schema": MANIFEST_VERSION,
-                "sources": [
-                    {
-                        "path": pq_path.name,
-                        "sha256": rec["sha256"],
-                        "source": "hitlist273_full_elution",
-                        "population": "unit test pos-only parquet",
-                        "label_policy": "observed_positive",
-                        "split_policy": "peptide_disjoint",
-                    }
-                ],
-                "model": {
-                    "d_model": 16,
-                    "n_heads": 2,
-                    "n_layers": 1,
-                    "d_ff": 32,
-                    "endpoints": ["elution_observation"],
-                    "ms_assay_layer": True,
-                },
-                "training": {
-                    "batch_size": 4,
-                    "max_steps": 2,
-                    "validation_every_steps": 2,
-                    "learning_rate": 1e-3,
-                    "seed": 42,
-                    "test_policy": "no_test_training_diagnostic",
-                    "no_test_reason": "unit test",
-                    "coverage_policy": "diagnostic",
-                    "coverage_exception_reason": "unit test",
-                    "on_the_fly_elution_decoys": {
-                        "proteome_parquet": str(prot_pq),
-                        "k_uniform": 2,
-                        "k_same_protein": 1,
-                    },
-                },
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
-    out_dir = tmp_path / "fit_out"
-    summary = fit_index(ObservationIndex(mpath), out_dir)
-    assert summary["steps"] == 2
-    assert summary["on_the_fly_elution_decoys"]["counts"]["uniform_length_proteome"] > 0
-    assert summary["on_the_fly_elution_decoys"]["counts"]["whole_protein_disjoint"] > 0
 
 
 def test_select_hard_decoys_oom_halves_chunk_and_recovers(tmp_path: Path) -> None:

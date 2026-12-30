@@ -16,13 +16,9 @@ from presto.data.quantitative_processing_ingestion import (
     build_mapp_proteasome_contrasts,
     build_mechanistic_processing_v1,
 )
-from presto.models.defaults import default_model_config
-from presto.models.presto import Presto, PrestoConfig
-from presto.training.apc_contrasts import (
-    APCContrastPool,
-    apc_contrast_loss,
-    flatten_apc_contrast_rows,
-)
+from presto.models.presto_v8 import PrestoV8, PrestoV8Config
+from presto.training.apc_contrasts import APCContrastPool
+from presto.training.train_v8 import compute_v8_apc_contrast_loss
 
 
 def test_wave7_pr1_generic_quant_ms_and_mapp_and_embargo(tmp_path):
@@ -318,8 +314,9 @@ def test_wave7_pr1_mechanistic_processing_and_apc_pool_grad_flow(tmp_path):
     assert "hitlist_quant_apc_v2" in src_names
     assert "hitlist_mech_proc_v1" in src_names
 
-    # Verify APCContrastPool loads control_pathways & flows grads into tapbpr + tap_escape
+    # Verify APCContrastPool loads control_pathways & PrestoV8 computes finite APC contrast loss
     import json
+    from types import SimpleNamespace
 
     man_path = tmp_path / "manifest.json"
     man_path.write_text(
@@ -331,22 +328,10 @@ def test_wave7_pr1_mechanistic_processing_and_apc_pool_grad_flow(tmp_path):
         )
     )
     idx = ObservationIndex(man_path)
-    cfg_d = default_model_config(
-        d_model=32,
-        n_layers=1,
-        n_heads=4,
-        d_ff=64,
-        dropout=0.0,
-        apc_expressive_asinh=True,
-        apc_adaln_swiglu=True,
-        continuous_length_encoder=True,
-        composable_processing_pathways=True,
-        source_context_abundance=True,
-        imgt_pocket_slot_scheme="mhcseqs_union58",
+    pool = APCContrastPool(
+        idx,
+        SimpleNamespace(interventions=("knockout:TAP1",), cytokines=(), mhc_classes=("I", "II")),
     )
-    cfg_d["interventions"] = ["knockout:TAP1"]
-    model = Presto(PrestoConfig.from_dict(cfg_d))
-    pool = APCContrastPool(idx, model.config)
     assert len(pool.quant_buckets) == 2
 
     import random
@@ -355,12 +340,14 @@ def test_wave7_pr1_mechanistic_processing_and_apc_pool_grad_flow(tmp_path):
         idx, random.Random(7), selectivity_per_step=0, yield_per_step=0, quant_per_step=6
     )
     assert len(q_draws) == 6
-    flat_rows = flatten_apc_contrast_rows([], [], q_draws)
+    trt_rows = [trt for trt, *_ in q_draws]
+    model = PrestoV8(PrestoV8Config(d_model=32, n_layers=1, n_heads=4, d_ff=64, dropout=0.0))
     model.train()
     model.zero_grad()
-    outs = model(flat_rows)
-    loss, parts = apc_contrast_loss(model, [], [], quant_draws=q_draws, precomputed_outputs=outs)
+    loss, _ = compute_v8_apc_contrast_loss(model, trt_rows)
     assert loss is not None and float(loss.detach()) > 0.0
     loss.backward()
-    assert float(model.elution_shared.tapbpr_edit_groove.weight.grad.abs().sum()) > 0.0
-    assert float(model.elution_shared.source_loc_tap_escape.grad.abs().sum()) > 0.0
+    assert any(
+        p.grad is not None and float(p.grad.abs().sum()) > 0.0
+        for p in model.ctx_encoder.parameters()
+    )

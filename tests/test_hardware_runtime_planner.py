@@ -28,7 +28,7 @@ from presto.models.execution_policy import (
 from presto.models.presto_v8 import PrestoV8, PrestoV8Config
 from presto.training.on_the_fly_decoys import OnTheFlyElutionDecoySampler
 from presto.training.shared_bank_negatives import SharedBankNegativeEngine
-from presto.training.train_v6 import AdaptiveMicrobatchController
+from presto.training.v8_helpers import AdaptiveMicrobatchController
 from presto.training.train_v8 import build_v8_optimizer, train_step_v8
 
 _A2_G1 = (

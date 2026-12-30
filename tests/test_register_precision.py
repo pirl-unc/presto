@@ -5,7 +5,7 @@ import random
 import pytest
 import torch
 
-from presto.models.presto_v6 import _segment_logsumexp_and_softmax
+from presto.models.v8_config import _segment_logsumexp_and_softmax
 from presto.tests.test_shared_bank_50x_negatives import (
     _make_model,
     _make_sample_rows,

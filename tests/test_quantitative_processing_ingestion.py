@@ -22,7 +22,6 @@ from presto.data.quantitative_processing_ingestion import (
     il_norm,
 )
 from presto.models.defaults import default_model_config, default_training_config
-from presto.models.presto import PrestoConfig
 from presto.training.apc_contrasts import APCContrastPool, apc_contrast_loss
 
 
@@ -504,7 +503,14 @@ def test_sanz_bravo_erap2_oe_and_end_to_end_parquet_pool_roundtrip(tmp_path):
     )
     idx = ObservationIndex(mp)
     assert len(idx) == 2
-    pool = APCContrastPool(idx, PrestoConfig.from_dict(cfg_d))
+    pool = APCContrastPool(
+        idx,
+        SimpleNamespace(
+            interventions=tuple(cfg_d.get("interventions", ())),
+            cytokines=tuple(cfg_d.get("cytokines", ())),
+            mhc_classes=("I", "II"),
+        ),
+    )
     assert pool.auxiliary_indices == {
         0,
         1,

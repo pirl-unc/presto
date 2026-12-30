@@ -23,7 +23,6 @@ from typing import Any, Callable, Sequence
 
 from ..data.hitlist_binding_expansion import FastGrooveResolver
 from ..data.modular import Component, Context, ContextAssertion, Exposure, MHCInput, Observation
-from ..inference.modular import ModularPredictor
 
 
 # Curated biophysical motif panels (peptide, n_flank, c_flank, n_terminus, c_terminus)
@@ -210,13 +209,22 @@ def _make_obs(
 
 
 def _predict_deltas(
-    predictor: ModularPredictor,
+    predictor: Any,
     base_obs: Sequence[Observation],
     ctx_a: Callable[[Context], Context],
     ctx_b: Callable[[Context], Context],
 ) -> list[float]:
     rows_a = [replace(o, context=ctx_a(o.context)) for o in base_obs]
     rows_b = [replace(o, context=ctx_b(o.context)) for o in base_obs]
+    if hasattr(predictor, "forward_batch"):
+        import torch
+
+        with torch.inference_mode():
+            out_a = predictor.forward_batch(rows_a, compute_receptors=False)
+            out_b = predictor.forward_batch(rows_b, compute_receptors=False)
+        va = out_a["primary_mu"].detach().float().cpu().tolist()
+        vb = out_b["primary_mu"].detach().float().cpu().tolist()
+        return [float(a) - float(b) for a, b in zip(va, vb, strict=True)]
     pred_a = predictor.predict(rows_a, unsupported_apc_policy="unknown")
     pred_b = predictor.predict(rows_b, unsupported_apc_policy="unknown")
     return [float(a["logit"]) - float(b["logit"]) for a, b in zip(pred_a, pred_b, strict=True)]
@@ -240,7 +248,7 @@ def _intervention_ctx(gene: str, mode: str) -> Callable[[Context], Context]:
 
 
 def run_ko_motif_probes(
-    predictor: ModularPredictor,
+    predictor: Any,
     *,
     use_mhcseqs: bool = True,
 ) -> dict[str, Any]:

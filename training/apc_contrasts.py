@@ -35,11 +35,14 @@ from ..data.modular_context import (
     parse_gene_perturbation,
     supported_perturbation_genes,
 )
-from ..models.apc_state import apm_gene_direction, factor_classes
-from .modular_controls import study_of
 from .processing_pairs import PAIR_KEY
+from .v8_helpers import (
+    QUANT_CONTRAST_KEY as QUANT_CONTRAST_KEY,
+    apm_gene_direction,
+    factor_classes,
+    study_of,
+)
 
-QUANT_CONTRAST_KEY = "apc_quantitative_contrast"
 APC_POOL_CACHE_VERSION = 4
 
 # Biologically validated cytokine -> MHC presentation upregulator scope.
@@ -531,9 +534,10 @@ class APCContrastPool:
                 continue
 
             allowed_classes = factor_classes(gene)
+            cfg_mhc_classes = getattr(config, "mhc_classes", ("I", "II"))
             is_tap_gene = gene in ("TAP1", "TAP2")
             for cls in allowed_classes:
-                if cls not in config.mhc_classes:
+                if cls not in cfg_mhc_classes:
                     continue
                 claim_rows = by_present_claim.get((cls, f"intervention:{claim}"), [])
                 ref_rows = by_class_unperturbed.get(cls, [])
@@ -574,9 +578,10 @@ class APCContrastPool:
                         )
                     continue
                 polarity = apm_gene_direction(gene)
+                cfg_mhc_classes = getattr(config, "mhc_classes", ("I", "II"))
                 is_tap_gene = gene in ("TAP1", "TAP2")
                 for cls in factor_classes(gene):
-                    if cls not in config.mhc_classes:
+                    if cls not in cfg_mhc_classes:
                         continue
                     for idx in by_class_unperturbed.get(cls, [])[:128]:
                         if exempt_editors and is_tap_gene and cls == "I":
@@ -627,9 +632,10 @@ class APCContrastPool:
                     )
                 )
 
+        cfg_mhc_classes = getattr(config, "mhc_classes", ("I", "II"))
         for cytokine in config.cytokines:
             cyto_classes = _CYTOKINE_YIELD_CLASSES.get(cytokine.strip().upper(), ())
-            for cls in config.mhc_classes:
+            for cls in cfg_mhc_classes:
                 if cls not in cyto_classes:
                     continue
                 cyto_rows = by_present_claim.get((cls, f"cytokine:{cytokine}"), [])

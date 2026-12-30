@@ -36,7 +36,7 @@ from presto.training.indirect_ms_intensity import (
     IndirectMSIntensityConfig,
     compute_v8_indirect_ms_intensity_loss,
 )
-from presto.training.train_v6 import _make_control_observation
+from presto.training.v8_helpers import _make_control_observation
 from presto.training.train_v8 import (
     compute_v8_apc_contrast_loss,
     evaluate_v8_apc_contrast_suite,

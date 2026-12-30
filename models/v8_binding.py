@@ -36,9 +36,8 @@ from .imgt_groove import (
     init_imgt_core_groove_contact_logits,
     resolve_pan_grid_slots,
 )
-from .presto_v6 import _segment_logsumexp_and_softmax
 from .register_layout import RegisterLayout, spans_for_length
-from .v8_config import VALID_REGISTER_FREE_ENERGY_MODES
+from .v8_config import VALID_REGISTER_FREE_ENERGY_MODES, _segment_logsumexp_and_softmax
 
 
 def _align_groove_indices_arrays(

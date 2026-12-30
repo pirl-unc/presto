@@ -603,7 +603,7 @@ def test_lean_aligned_encoder_param_savings_and_full_training_loop(tmp_path: Pat
 
 def test_shared_kv_cross_attn_exact_parity_and_fused_ema() -> None:
     from presto.models.presto_v8 import _PreLNCrossAttnBlock
-    from presto.training.modular_controls import EMA
+    from presto.training.v8_helpers import EMA
 
     torch.manual_seed(17)
     blk = _PreLNCrossAttnBlock(d_model=64, n_heads=4, d_ff=128, dropout=0.0).eval()

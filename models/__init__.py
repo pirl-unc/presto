@@ -1,4 +1,4 @@
-"""Presto neural network architecture and canonical modern defaults."""
+"""Presto V8/V9 neural network architecture and canonical modern defaults."""
 
 from .defaults import (
     APM_EXPR_GENES,
@@ -11,7 +11,8 @@ from .defaults import (
     default_training_config,
 )
 from .encoders import SequenceEncoder
-from .presto import Presto, PrestoConfig
+from .presto_v8 import PrestoV8, PrestoV8Config
+from .presto_v8_ensemble import PrestoV8Ensemble
 
 __all__ = [
     "APM_EXPR_GENES",
@@ -20,8 +21,9 @@ __all__ = [
     "CANONICAL_ENDPOINTS",
     "CANONICAL_SPECIES",
     "CANONICAL_TCELL_TRACKS",
-    "Presto",
-    "PrestoConfig",
+    "PrestoV8",
+    "PrestoV8Config",
+    "PrestoV8Ensemble",
     "SequenceEncoder",
     "default_model_config",
     "default_training_config",

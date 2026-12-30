@@ -17,7 +17,7 @@ import pandas as pd
 
 from presto.data.assay_measurement import observation_method
 from presto.data.modular import Observation, observation_target
-from presto.training.modular_controls import assay_allele_key
+from presto.training.v8_helpers import assay_allele_key
 from .external_benchmark import _one, _table_rows, _tool_env, map_allele, sha256_file
 
 CELL = [

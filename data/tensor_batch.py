@@ -392,7 +392,7 @@ def collate_observations_to_v8_batch(
     pin_memory: bool = False,
 ) -> CollatedV8Batch:
     """Pre-collate ``rows`` into a pinned numeric ``CollatedV8Batch`` on CPU."""
-    from ..models.presto_v6 import resolve_row_immune_species
+    from ..models.v8_config import resolve_row_immune_species
     from ..models.presto_v8 import (
         _AA_ASCII_LUT,
         _CELL_TO_IDX,

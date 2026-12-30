@@ -665,7 +665,7 @@ def test_shared_bank_round_robin_multiallele_hard_decoys_and_logsumexp_parity() 
 
 def test_aimd_latches_max_safe_cap_on_high_vram_shrink() -> None:
     """AIMD must latch max_safe_cap when shrinking micro_cap on high VRAM to prevent ping-pong."""
-    from presto.training.train_v6 import AdaptiveMicrobatchController
+    from presto.training.v8_helpers import AdaptiveMicrobatchController
 
     ctrl = AdaptiveMicrobatchController(
         initial_cap=11776,

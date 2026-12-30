@@ -284,7 +284,7 @@ def run_presto_v6(
     auto_resume: bool = False,
     warm_start_from: str = "",
     use_thymic_tolerance: bool = False,
-    arch_variant: str = "v5_biophys_fixed",
+    arch_variant: str = "v8_sliding_softpocket_fixed__add_proj",
     pool_cap_mode: str = "auto",
     allele_swap_weight: float = 0.06,
     allele_swap_temperature: float = 0.50,
@@ -532,7 +532,6 @@ def run_presto_v6(
     from presto.data.modular import Observation
     from presto.data.modular_sources import read_observations_parquet
     from presto.models.execution_policy import HardwareRuntimePlanner
-    from presto.models.presto_v6 import PrestoV6, PrestoV6Config
     from presto.models.presto_v8 import (
         PrestoV8,
         PrestoV8Config,
@@ -550,23 +549,15 @@ def run_presto_v6(
         sample_class2_curriculum,
     )
     from presto.training.famo import FAMOBalancer
-    from presto.training.modular_controls import EMA
     from presto.training.on_the_fly_decoys import OnTheFlyElutionDecoySampler
-    from presto.training.synthetic_negatives import SyntheticNegativeLayerer
-    from presto.training.teacher_distill import TeacherDistillPool, TeacherDistillRecord
-    from presto.training.train_v6 import (
-        UNIFIED_FAMO_FAMILIES,
-        AdaptiveMicrobatchController,
-        build_v6_param_groups,
-        is_unit_suspect_stability_row,
-        train_step_v6,
-    )
     from presto.training.sota_scoreboard import (
         compute_biological_causality_scorecard,
         compute_sota_scoreboard,
         compute_stage_interference_report,
         format_sota_summary_line,
     )
+    from presto.training.synthetic_negatives import SyntheticNegativeLayerer
+    from presto.training.teacher_distill import TeacherDistillPool, TeacherDistillRecord
     from presto.training.train_v8 import (
         UNIFIED_FAMO_FAMILIES_SPLIT_AFFINITY,
         CompositeMuonAdamW,
@@ -574,6 +565,12 @@ def run_presto_v6(
         build_v8_optimizer,
         compute_v8_lr,
         train_step_v8,
+    )
+    from presto.training.v8_helpers import (
+        EMA,
+        UNIFIED_FAMO_FAMILIES,
+        AdaptiveMicrobatchController,
+        is_unit_suspect_stability_row,
     )
 
     if resume_from and warm_start_from:
@@ -637,18 +634,22 @@ def run_presto_v6(
             extra_id_cfg["stage1b_mhc_w"] = float(stage1b_mhc_weight)
     if bool(unified_famo):
         extra_id_cfg["unified_famo"] = True
-    is_v8 = str(arch_variant).startswith("v8_")
+    if not str(arch_variant).startswith("v8_"):
+        raise ValueError(
+            f"Legacy PrestoV6 arch_variant={arch_variant!r} is retired; "
+            "use a v8_* variant such as 'v8_sliding_softpocket_fixed__add_proj'."
+        )
+    is_v8 = True
     v8_q0_arch = "sliding_softpocket_fixed"
     v8_imode = "add_proj"
-    if is_v8:
-        v8_spec = str(arch_variant)[3:]
-        if "__" in v8_spec:
-            v8_q0_arch, v8_imode = v8_spec.split("__", 1)
-        else:
-            v8_imode = v8_spec
-        extra_id_cfg["v8_q0_arch"] = v8_q0_arch
-        extra_id_cfg["v8_readout_mode"] = str(readout_mode or "split_linear")
-        extra_id_cfg["v8_param_groups"] = "v84"
+    v8_spec = str(arch_variant)[3:]
+    if "__" in v8_spec:
+        v8_q0_arch, v8_imode = v8_spec.split("__", 1)
+    else:
+        v8_imode = v8_spec
+    extra_id_cfg["v8_q0_arch"] = v8_q0_arch
+    extra_id_cfg["v8_readout_mode"] = str(readout_mode or "split_linear")
+    extra_id_cfg["v8_param_groups"] = "v84"
     if abs(float(parent_length_fraction) - 0.55) > 1e-6:
         extra_id_cfg["parent_length_fraction"] = float(parent_length_fraction)
     if int(hard_pool_size) != 24 or int(k_hard_final) != 2:
@@ -3460,149 +3461,115 @@ def run_presto_v6(
         for r in read_observations_parquet(paths["tc_val"])
     ]
 
-    model: Any
-    model_cfg: PrestoV6Config | PrestoV8Config
-    if is_v8:
-        model_cfg = PrestoV8Config(
-            d_model=arch_dims["d_model"],
-            n_layers=arch_dims["n_layers"],
-            n_heads=arch_dims["n_heads"],
-            d_ff=arch_dims["d_ff"],
-            dropout=float(dropout),
-            interaction_mode=v8_imode,
-            q0_arch=v8_q0_arch,
-            readout_mode=str(readout_mode or "split_linear"),
-            dedicated_ms_encoder=bool(dedicated_ms_encoder),
-            detach_q5_upstream=bool(detach_q5_upstream),
-            distinct_binding_assay_heads=bool(distinct_binding_assay_heads),
-            use_core_groove_contact=bool(use_core_groove_contact),
-            use_dense_shift_scan=bool(use_dense_shift_scan),
-            groove_conditioned_contact=bool(groove_conditioned_contact),
-            max_scan_shifts=int(max_scan_shifts),
-            use_dual_processing=bool(use_dual_processing),
-            anchor_pinned_bulge=bool(anchor_pinned_bulge),
-            unified_register_priors=bool(unified_register_priors),
-            groove_grid_per_chain=int(groove_grid_per_chain),
-            groove_grid_mode=str(groove_grid_mode),
-            q5_tcr_kir_rim=bool(q5_tcr_kir_rim),
-            direct_pocket_bilinear=bool(direct_pocket_bilinear),
-            physical_mz_im=bool(physical_mz_im),
-            groove_topology_dropout_p=float(groove_topology_dropout_p),
-            pres_wt_delta_bound=float(pres_wt_delta_bound),
-            topology_split_presentation=bool(topology_split_presentation),
-            pres_wt_delta_bound_open=float(pres_wt_delta_bound_open),
-            topology_gated_aff_offset=bool(topology_gated_aff_offset),
-            aff_fluor_open_bound=float(aff_fluor_open_bound),
-            register_free_energy_mode=str(register_free_energy_mode),
-            coupled_boltzmann_kd=bool(coupled_boltzmann_kd),
-            boltzmann_kd_residual_bound=float(boltzmann_kd_residual_bound),
-            boltzmann_em_energy=bool(boltzmann_em_energy),
-            boltzmann_detached_geom=bool(boltzmann_detached_geom),
-            direct_bilinear_rank=int(direct_bilinear_rank),
-            openness_gated_direct_bilinear=bool(openness_gated_direct_bilinear),
-            topology_gated_stab_offset=bool(topology_gated_stab_offset),
-            use_lean_aligned_encoder=bool(use_lean_aligned_encoder),
-            use_streamlined_groove_surface=bool(use_streamlined_groove_surface),
-            thermodynamic_half_life_anchor=bool(thermodynamic_half_life_anchor),
-            half_life_kinetic_residual_bound=float(half_life_kinetic_residual_bound),
-            thermodynamic_thermal_anchor=bool(thermodynamic_thermal_anchor),
-            thermal_residual_bound=float(thermal_residual_bound),
-            recog_supply_anchor=bool(recog_supply_anchor),
-            recog_peptide_tcr_surface=bool(recog_peptide_tcr_surface),
-            recog_pep_surface_bound=float(recog_pep_surface_bound),
-            pairformer_d_pair=int(pairformer_d_pair),
-            pairformer_n_layers=int(pairformer_n_layers),
-            bidirectional_rounds=int(bidirectional_rounds),
-            sinkhorn_iters=int(sinkhorn_iters),
-            openness_gated_pres_ctx=bool(openness_gated_pres_ctx),
-            use_mechanistic_erap_module=bool(use_mechanistic_erap_module),
-            wide_flank_conv=bool(wide_flank_conv),
-            separate_lab_digestion=bool(separate_lab_digestion),
-            use_ms_biophys_protocol=bool(use_ms_biophys_protocol),
-            bag_agg_mode=str(bag_agg_mode or "logmeanexp"),
-            presentation_binding_model=str(presentation_binding_model or "linear"),
-            loading_half_max_kd_nm_init=float(loading_half_max_kd_nm_init),
-            nonspecific_binding_kd_nm=float(nonspecific_binding_kd_nm),
-            pres_kd_nonbinder_cap=float(pres_kd_nonbinder_cap),
-            separate_nk_head=bool(separate_nk_head),
-            sequence_pos_encoding=str(sequence_pos_encoding or "sinusoidal"),
-            discrete_terminus_mode=str(discrete_terminus_mode or "none"),
-            ms_encoder_mode=str(ms_encoder_mode or "default"),
-            groove_3d_contact_bias=bool(groove_3d_contact_bias),
-            groove_cross_layers=int(groove_cross_layers),
-            use_qk_norm=bool(use_qk_norm),
-            use_rmsnorm=bool(use_rmsnorm),
-            tcr_pep_surface_mode=str(tcr_pep_surface_mode or "default"),
-            core_relative_pfr_pos=bool(core_relative_pfr_pos),
-            pfr_pos_mode=str(pfr_pos_mode or "default"),
-            register_preserving_presentation=bool(register_preserving_presentation),
-            core_relative_recognition=bool(core_relative_recognition),
-            mixed_affinity_dispersion=bool(mixed_affinity_dispersion),
-            conformer_kernel_size=int(conformer_kernel_size),
-            enable_identity_heads=not bool(use_streamlined_groove_surface),
-            enable_teacher_heads=bool(enable_teacher_heads or float(teacher_distill_weight) > 0.0),
-            teacher_names=eff_teacher_names
-            or ("netmhcpan_4_2", "netmhciipan_4_3", "mhcflurry_2", "pepsickle"),
-        )
-        model = PrestoV8(model_cfg).to(device)
-        opt = build_v8_optimizer(
-            model,
-            optimizer_type=str(optimizer_type),
-            lr=lr,
-            weight_decay=1e-2,
-            q0_lr_mult=1.5,
-            scalar_lr_mult=4.0,
-            adam_beta2=float(adam_beta2),
-            bilinear_lr_mult=(
-                float(bilinear_lr_mult)
-                if (bilinear_lr_mult is not None and float(bilinear_lr_mult) > 0.0)
-                else None
-            ),
-            bilinear_weight_decay=float(bilinear_weight_decay),
-            muon_momentum=float(muon_momentum),
-            muon_lr_mult=float(muon_lr_mult),
-            fused_adamw=torch.cuda.is_available(),
-        )
-        if isinstance(opt, CompositeMuonAdamW):
-            s_opt = opt.summary()
-            print(
-                f"[v6] Optimizer=CompositeMuonAdamW (lr_sched={lr_schedule}, "
-                f"beta2={float(adam_beta2)}, muon_mom={float(muon_momentum)}, "
-                f"muon={s_opt['muon_tensors']}t/{s_opt['muon_params']:,}p, "
-                f"adamw={s_opt['adamw_tensors']}t/{s_opt['adamw_params']:,}p)",
-                flush=True,
-            )
-    else:
-        model_cfg = PrestoV6Config(
-            d_model=arch_dims["d_model"],
-            n_layers=arch_dims["n_layers"],
-            n_heads=arch_dims["n_heads"],
-            d_ff=arch_dims["d_ff"],
-            arch_variant=str(arch_variant),
-            pocket_rank=arch_dims["pocket_rank"],
-            pocket_hidden=arch_dims["pocket_hidden"],
-            use_thymic_tolerance=bool(use_thymic_tolerance),
-        )
-        thym_idx = None
-        if use_thymic_tolerance:
-            from presto.models.thymic_tolerance import HumanThymicIndex
-
-            thym_p = _fetch("reference/human_thymic_index_v1.npz")
-            os.environ["PRESTO_THYMIC_INDEX_PATH"] = str(thym_p)
-            thym_idx = HumanThymicIndex.load(thym_p)
-            print(
-                f"[v6] Loaded HumanThymicIndex ({thym_idx.num_proteins:,} proteins) from {thym_p}",
-                flush=True,
-            )
-        model = PrestoV6(model_cfg, thymic_index=thym_idx).to(device)
-        opt = torch.optim.AdamW(
-            build_v6_param_groups(
-                model,
-                lr=lr,
-                weight_decay=1e-2,
-                pocket_lr_mult=pocket_lr_mult,
-                pocket_weight_decay=pocket_weight_decay,
-            )
+    del use_thymic_tolerance, pocket_lr_mult, pocket_weight_decay
+    model_cfg = PrestoV8Config(
+        d_model=arch_dims["d_model"],
+        n_layers=arch_dims["n_layers"],
+        n_heads=arch_dims["n_heads"],
+        d_ff=arch_dims["d_ff"],
+        dropout=float(dropout),
+        interaction_mode=v8_imode,
+        q0_arch=v8_q0_arch,
+        readout_mode=str(readout_mode or "split_linear"),
+        dedicated_ms_encoder=bool(dedicated_ms_encoder),
+        detach_q5_upstream=bool(detach_q5_upstream),
+        distinct_binding_assay_heads=bool(distinct_binding_assay_heads),
+        use_core_groove_contact=bool(use_core_groove_contact),
+        use_dense_shift_scan=bool(use_dense_shift_scan),
+        groove_conditioned_contact=bool(groove_conditioned_contact),
+        max_scan_shifts=int(max_scan_shifts),
+        use_dual_processing=bool(use_dual_processing),
+        anchor_pinned_bulge=bool(anchor_pinned_bulge),
+        unified_register_priors=bool(unified_register_priors),
+        groove_grid_per_chain=int(groove_grid_per_chain),
+        groove_grid_mode=str(groove_grid_mode),
+        q5_tcr_kir_rim=bool(q5_tcr_kir_rim),
+        direct_pocket_bilinear=bool(direct_pocket_bilinear),
+        physical_mz_im=bool(physical_mz_im),
+        groove_topology_dropout_p=float(groove_topology_dropout_p),
+        pres_wt_delta_bound=float(pres_wt_delta_bound),
+        topology_split_presentation=bool(topology_split_presentation),
+        pres_wt_delta_bound_open=float(pres_wt_delta_bound_open),
+        topology_gated_aff_offset=bool(topology_gated_aff_offset),
+        aff_fluor_open_bound=float(aff_fluor_open_bound),
+        register_free_energy_mode=str(register_free_energy_mode),
+        coupled_boltzmann_kd=bool(coupled_boltzmann_kd),
+        boltzmann_kd_residual_bound=float(boltzmann_kd_residual_bound),
+        boltzmann_em_energy=bool(boltzmann_em_energy),
+        boltzmann_detached_geom=bool(boltzmann_detached_geom),
+        direct_bilinear_rank=int(direct_bilinear_rank),
+        openness_gated_direct_bilinear=bool(openness_gated_direct_bilinear),
+        topology_gated_stab_offset=bool(topology_gated_stab_offset),
+        use_lean_aligned_encoder=bool(use_lean_aligned_encoder),
+        use_streamlined_groove_surface=bool(use_streamlined_groove_surface),
+        thermodynamic_half_life_anchor=bool(thermodynamic_half_life_anchor),
+        half_life_kinetic_residual_bound=float(half_life_kinetic_residual_bound),
+        thermodynamic_thermal_anchor=bool(thermodynamic_thermal_anchor),
+        thermal_residual_bound=float(thermal_residual_bound),
+        recog_supply_anchor=bool(recog_supply_anchor),
+        recog_peptide_tcr_surface=bool(recog_peptide_tcr_surface),
+        recog_pep_surface_bound=float(recog_pep_surface_bound),
+        pairformer_d_pair=int(pairformer_d_pair),
+        pairformer_n_layers=int(pairformer_n_layers),
+        bidirectional_rounds=int(bidirectional_rounds),
+        sinkhorn_iters=int(sinkhorn_iters),
+        openness_gated_pres_ctx=bool(openness_gated_pres_ctx),
+        use_mechanistic_erap_module=bool(use_mechanistic_erap_module),
+        wide_flank_conv=bool(wide_flank_conv),
+        separate_lab_digestion=bool(separate_lab_digestion),
+        use_ms_biophys_protocol=bool(use_ms_biophys_protocol),
+        bag_agg_mode=str(bag_agg_mode or "logmeanexp"),
+        presentation_binding_model=str(presentation_binding_model or "linear"),
+        loading_half_max_kd_nm_init=float(loading_half_max_kd_nm_init),
+        nonspecific_binding_kd_nm=float(nonspecific_binding_kd_nm),
+        pres_kd_nonbinder_cap=float(pres_kd_nonbinder_cap),
+        separate_nk_head=bool(separate_nk_head),
+        sequence_pos_encoding=str(sequence_pos_encoding or "sinusoidal"),
+        discrete_terminus_mode=str(discrete_terminus_mode or "none"),
+        ms_encoder_mode=str(ms_encoder_mode or "default"),
+        groove_3d_contact_bias=bool(groove_3d_contact_bias),
+        groove_cross_layers=int(groove_cross_layers),
+        use_qk_norm=bool(use_qk_norm),
+        use_rmsnorm=bool(use_rmsnorm),
+        tcr_pep_surface_mode=str(tcr_pep_surface_mode or "default"),
+        core_relative_pfr_pos=bool(core_relative_pfr_pos),
+        pfr_pos_mode=str(pfr_pos_mode or "default"),
+        register_preserving_presentation=bool(register_preserving_presentation),
+        core_relative_recognition=bool(core_relative_recognition),
+        mixed_affinity_dispersion=bool(mixed_affinity_dispersion),
+        conformer_kernel_size=int(conformer_kernel_size),
+        enable_identity_heads=not bool(use_streamlined_groove_surface),
+        enable_teacher_heads=bool(enable_teacher_heads or float(teacher_distill_weight) > 0.0),
+        teacher_names=eff_teacher_names
+        or ("netmhcpan_4_2", "netmhciipan_4_3", "mhcflurry_2", "pepsickle"),
+    )
+    model: Any = PrestoV8(model_cfg).to(device)
+    opt: Any = build_v8_optimizer(
+        model,
+        optimizer_type=str(optimizer_type),
+        lr=lr,
+        weight_decay=1e-2,
+        q0_lr_mult=1.5,
+        scalar_lr_mult=4.0,
+        adam_beta2=float(adam_beta2),
+        bilinear_lr_mult=(
+            float(bilinear_lr_mult)
+            if (bilinear_lr_mult is not None and float(bilinear_lr_mult) > 0.0)
+            else None
+        ),
+        bilinear_weight_decay=float(bilinear_weight_decay),
+        muon_momentum=float(muon_momentum),
+        muon_lr_mult=float(muon_lr_mult),
+        fused_adamw=torch.cuda.is_available(),
+    )
+    if isinstance(opt, CompositeMuonAdamW):
+        s_opt = opt.summary()
+        print(
+            f"[v6] Optimizer=CompositeMuonAdamW (lr_sched={lr_schedule}, "
+            f"beta2={float(adam_beta2)}, muon_mom={float(muon_momentum)}, "
+            f"muon={s_opt['muon_tensors']}t/{s_opt['muon_params']:,}p, "
+            f"adamw={s_opt['adamw_tensors']}t/{s_opt['adamw_params']:,}p)",
+            flush=True,
         )
     n_params = sum(p.numel() for p in model.parameters())
     ema = EMA(model, decay=0.995)
@@ -4689,100 +4656,73 @@ def run_presto_v6(
                 else train_exec_plan.backoff_for_oom(_oom_try)
             )
             try:
-                if is_v8:
-                    metrics = train_step_v8(
-                        model,
-                        opt,
-                        batch,
-                        neg_focal_gamma=focal_g,
-                        elution_listwise_weight=0.25,
-                        quant_pairwise_weight=float(quant_pairwise_weight),
-                        docking_loss_weight=0.25,
-                        tcell_rank_weight=0.15,
-                        core_align_weight=float(core_align_weight),
-                        pres_residual_l2_weight=float(pres_residual_l2_weight),
-                        binder_reg_entropy_weight=eff_bind_ent_w,
-                        binder_reg_entropy_open_only=bool(binder_reg_entropy_open_only),
-                        split_affinity_by_class=bool(split_affinity_by_class),
-                        tobit_beta_nll=float(tobit_beta_nll),
-                        ms_physics_direct_weight=float(ms_physics_direct_weight),
-                        tcell_mod_l2_weight=float(tcell_mod_l2_weight),
-                        aff_offset_l2_weight=float(aff_offset_l2_weight),
-                        enzyme_contrast_weight=float(enzyme_contrast_weight) * aux_w_mult,
-                        nested_sister_pairs=nested_batch,
-                        nested_consistency_weight=float(nested_consistency_weight) * aux_w_mult,
-                        nested_kd_weight=float(nested_kd_weight),
-                        nested_register_kl_weight=float(nested_register_kl_weight),
-                        quant_allele_diff_pairs=qad_batch,
-                        quant_allele_diff_weight=float(quant_allele_diff_weight) * aux_w_mult,
-                        teacher_distill_records=teacher_batch,
-                        teacher_distill_weight=eff_td_w * aux_w_mult,
-                        teacher_ba_weight=float(teacher_ba_weight),
-                        teacher_el_weight=float(teacher_el_weight),
-                        teacher_core_weight=float(teacher_core_weight),
-                        teacher_proc_weight=float(teacher_proc_weight),
-                        apc_contrast_rows=apc_batch,
-                        apc_contrast_weight=0.30 * aux_w_mult,
-                        allele_swap_groups=as_groups,
-                        allele_swap_weight=allele_swap_weight * aux_w_mult,
-                        allele_swap_temperature=allele_swap_temperature,
-                        allele_swap_margin=allele_swap_margin,
-                        coreceptor_swap_weight=eff_cswap_w,
-                        tcr_infonce_weight=eff_tcr_w,
-                        mhc_pretrain_inputs=mhc_pre_batch,
-                        mhc_pretrain_weight=float(stg["mhc_pretrain_weight"]) * aux_w_mult,
-                        dia_dda_pairs=dia_dda_batch,
-                        dia_dda_weight=float(stg["dia_dda_weight"]) * aux_w_mult,
-                        indirect_ms_batch=indirect_ms_batch,
-                        indirect_ms_config=(
-                            indirect_ms_cfg if indirect_ms_cfg.any_enabled else None
-                        ),
-                        indirect_assay_batch=indirect_assay_batch,
-                        indirect_assay_config=(
-                            indirect_assay_cfg if indirect_assay_cfg.any_enabled else None
-                        ),
-                        fast_peptide_ms_rows=fast_peptide_ms_rows,
-                        fast_peptide_ms_collated=fast_peptide_ms_collated,
-                        fast_peptide_ms_weight=float(fast_peptide_ms_weight),
-                        apc_cswap_collated=apc_cswap_collated,
-                        stage_anchor=stage_anchor if stg["stage_id"] >= 3 else None,
-                        stage_anchor_weight=(
-                            float(stage_anchor_weight) if stg["stage_id"] >= 3 else 0.0
-                        ),
-                        micro_batch_max_rows=micro_cap,
-                        use_bf16=can_bf16,
-                        use_fp16=use_fp16_cuda,
-                        grad_scaler=grad_scaler,
-                        famo_balancer=famo if stg["enable_elution"] else None,
-                        collated_batch=collated_batch,
-                        shared_bank_batch=shared_bank_batch,
-                        shared_bank_engine=sb_engine,
-                        execution_plan=step_exec_plan,
-                    )
-                else:
-                    metrics = train_step_v6(
-                        model,
-                        opt,
-                        batch,
-                        neg_focal_gamma=focal_g,
-                        elution_listwise_weight=0.25,
-                        quant_pairwise_weight=0.35,
-                        docking_loss_weight=0.25,
-                        tcell_rank_weight=0.15,
-                        pres_residual_l2_weight=(
-                            0.02 if arch_variant == "v5_biophys_fixed" else 0.0
-                        ),
-                        ms_response_elution_l2_weight=0.02,
-                        apc_contrast_rows=apc_batch,
-                        apc_contrast_weight=0.30,
-                        allele_swap_groups=as_groups,
-                        allele_swap_weight=allele_swap_weight,
-                        allele_swap_temperature=allele_swap_temperature,
-                        allele_swap_margin=allele_swap_margin,
-                        micro_batch_max_rows=micro_cap,
-                        use_bf16=can_bf16,
-                        famo_balancer=famo,
-                    )
+                metrics = train_step_v8(
+                    model,
+                    opt,
+                    batch,
+                    neg_focal_gamma=focal_g,
+                    elution_listwise_weight=0.25,
+                    quant_pairwise_weight=float(quant_pairwise_weight),
+                    docking_loss_weight=0.25,
+                    tcell_rank_weight=0.15,
+                    core_align_weight=float(core_align_weight),
+                    pres_residual_l2_weight=float(pres_residual_l2_weight),
+                    binder_reg_entropy_weight=eff_bind_ent_w,
+                    binder_reg_entropy_open_only=bool(binder_reg_entropy_open_only),
+                    split_affinity_by_class=bool(split_affinity_by_class),
+                    tobit_beta_nll=float(tobit_beta_nll),
+                    ms_physics_direct_weight=float(ms_physics_direct_weight),
+                    tcell_mod_l2_weight=float(tcell_mod_l2_weight),
+                    aff_offset_l2_weight=float(aff_offset_l2_weight),
+                    enzyme_contrast_weight=float(enzyme_contrast_weight) * aux_w_mult,
+                    nested_sister_pairs=nested_batch,
+                    nested_consistency_weight=float(nested_consistency_weight) * aux_w_mult,
+                    nested_kd_weight=float(nested_kd_weight),
+                    nested_register_kl_weight=float(nested_register_kl_weight),
+                    quant_allele_diff_pairs=qad_batch,
+                    quant_allele_diff_weight=float(quant_allele_diff_weight) * aux_w_mult,
+                    teacher_distill_records=teacher_batch,
+                    teacher_distill_weight=eff_td_w * aux_w_mult,
+                    teacher_ba_weight=float(teacher_ba_weight),
+                    teacher_el_weight=float(teacher_el_weight),
+                    teacher_core_weight=float(teacher_core_weight),
+                    teacher_proc_weight=float(teacher_proc_weight),
+                    apc_contrast_rows=apc_batch,
+                    apc_contrast_weight=0.30 * aux_w_mult,
+                    allele_swap_groups=as_groups,
+                    allele_swap_weight=allele_swap_weight * aux_w_mult,
+                    allele_swap_temperature=allele_swap_temperature,
+                    allele_swap_margin=allele_swap_margin,
+                    coreceptor_swap_weight=eff_cswap_w,
+                    tcr_infonce_weight=eff_tcr_w,
+                    mhc_pretrain_inputs=mhc_pre_batch,
+                    mhc_pretrain_weight=float(stg["mhc_pretrain_weight"]) * aux_w_mult,
+                    dia_dda_pairs=dia_dda_batch,
+                    dia_dda_weight=float(stg["dia_dda_weight"]) * aux_w_mult,
+                    indirect_ms_batch=indirect_ms_batch,
+                    indirect_ms_config=(indirect_ms_cfg if indirect_ms_cfg.any_enabled else None),
+                    indirect_assay_batch=indirect_assay_batch,
+                    indirect_assay_config=(
+                        indirect_assay_cfg if indirect_assay_cfg.any_enabled else None
+                    ),
+                    fast_peptide_ms_rows=fast_peptide_ms_rows,
+                    fast_peptide_ms_collated=fast_peptide_ms_collated,
+                    fast_peptide_ms_weight=float(fast_peptide_ms_weight),
+                    apc_cswap_collated=apc_cswap_collated,
+                    stage_anchor=stage_anchor if stg["stage_id"] >= 3 else None,
+                    stage_anchor_weight=(
+                        float(stage_anchor_weight) if stg["stage_id"] >= 3 else 0.0
+                    ),
+                    micro_batch_max_rows=micro_cap,
+                    use_bf16=can_bf16,
+                    use_fp16=use_fp16_cuda,
+                    grad_scaler=grad_scaler,
+                    famo_balancer=famo if stg["enable_elution"] else None,
+                    collated_batch=collated_batch,
+                    shared_bank_batch=shared_bank_batch,
+                    shared_bank_engine=sb_engine,
+                    execution_plan=step_exec_plan,
+                )
                 break
             except (torch.OutOfMemoryError, RuntimeError) as _oom_ex:
                 if (
@@ -5764,7 +5704,7 @@ def main(
     auto_resume: bool = False,
     warm_start_from: str = "",
     use_thymic_tolerance: bool = False,
-    arch_variant: str = "v5_biophys_fixed",
+    arch_variant: str = "v8_sliding_softpocket_fixed__add_proj",
     pool_cap_mode: str = "auto",
     allele_swap_weight: float = 0.06,
     allele_swap_temperature: float = 0.50,

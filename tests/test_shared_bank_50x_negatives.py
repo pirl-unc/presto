@@ -626,7 +626,7 @@ def test_shared_bank_zero_double_flank_dropout_and_exact_bce_odds_scaling() -> N
 
 def test_shared_bank_parent_length_matching_and_aimd_transient_recovery() -> None:
     """Wave-J unified_lengths=5..40 keeps 55% exact parent-length decoys & length-sorted pairs."""
-    from presto.training.train_v6 import AdaptiveMicrobatchController
+    from presto.training.v8_helpers import AdaptiveMicrobatchController
 
     torch.manual_seed(131)
     model = _make_model(use_erap=False)

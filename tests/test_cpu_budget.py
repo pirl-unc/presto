@@ -8,7 +8,7 @@ import subprocess
 
 import pytest
 
-from presto.training import cpu_budget, resource_budget
+from presto.training import cpu_budget
 
 
 @pytest.mark.parametrize(
@@ -28,39 +28,6 @@ def test_unavailable_probe_and_affinity(monkeypatch):
     monkeypatch.setattr(os, "sched_getaffinity", lambda _: {3, 4}, raising=False)
     assert cpu_budget.available_cpus() == 2
     assert cpu_budget.recent_load() is None
-
-
-def test_local_auto_budget_tracks_load_and_preserves_pins(monkeypatch):
-    for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
-        monkeypatch.delenv(name, raising=False)
-        monkeypatch.delenv(f"PRESTO_{name}_AUTO", raising=False)
-    monkeypatch.setattr(resource_budget, "available_cpus", lambda: 10)
-    for load, expected in [(5.1, 2), (12, 1), (0, 8)]:
-        monkeypatch.setattr(resource_budget, "recent_load", lambda current=load: current)
-        target, owned = resource_budget.configure_cpu_thread_budget(
-            is_cuda=False, prefetch_workers=0, apply_torch_threads=False
-        )
-        assert (target, owned) == (expected, True)
-    monkeypatch.setenv("OMP_NUM_THREADS", "3")
-    _, owned = resource_budget.configure_cpu_thread_budget(
-        is_cuda=False, prefetch_workers=0, apply_torch_threads=False
-    )
-    assert not owned
-    assert os.environ["OMP_NUM_THREADS"] == "3"
-
-
-def test_prefetch_adapts_locally_and_keeps_explicit_budgets(monkeypatch):
-    for name in ("PRESTO_PREFETCH_WORKERS", "PRESTO_PREFETCH_DEPTH"):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr(resource_budget, "available_cpus", lambda: 12)
-    monkeypatch.setattr(resource_budget, "recent_load", lambda: 12)
-    budget = resource_budget.auto_prefetch_budget
-    assert budget(is_cuda=False, available_ram_gb=16) == (1, 2)
-    assert budget(is_cuda=False, available_ram_gb=16, cpu_count=12) == (2, 2)
-    fixed = budget(is_cuda=True, available_ram_gb=16)
-    monkeypatch.setattr(resource_budget, "recent_load", lambda: 0)
-    assert budget(is_cuda=False, available_ram_gb=16) == (2, 2)
-    assert budget(is_cuda=True, available_ram_gb=16) == fixed
 
 
 @pytest.mark.parametrize(

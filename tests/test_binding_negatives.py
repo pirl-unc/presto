@@ -8,7 +8,7 @@ import random
 import pytest
 import torch
 
-from presto.data.assay_measurement import AssayMethod, AssayTrack
+from presto.data.assay_measurement import AssayMethod
 from presto.data.binding_negatives import (
     BindingNegativeConfig,
     build_empirical_pocket_distributions,
@@ -17,11 +17,11 @@ from presto.data.binding_negatives import (
     scramble_mhc_pockets,
 )
 from presto.data.hitlist_binding_expansion import FastGrooveResolver, ProtectedIdentityIndex
-from presto.data.modular import Context, MHCInput, Observation, TargetScale
+from presto.data.modular import Context, MHCInput, Observation
 from presto.data.multi_prior_negatives import ProteomeSamplingIndex
 from presto.models.imgt_groove import _align_groove_cached, canonical_class_pocket_slot_indices
-from presto.models.presto import Presto, PrestoConfig
-from presto.training.modular import train_step
+from presto.models.presto_v8 import PrestoV8, PrestoV8Config
+from presto.training.train_v8 import train_step_v8
 
 
 @pytest.fixture(scope="module")
@@ -197,22 +197,18 @@ def test_generate_binding_negatives_all_four_families_and_train_step(real_mhcs):
             assert r.endpoint == "qualitative_binding"
             assert r.value == 0.0 and r.qualifier == "="
 
-    # End-to-end Presto + train_step compatibility with right-censored > negatives
-    model = Presto(
-        PrestoConfig(
-            endpoints=("ic50", "qualitative_binding"),
-            mhc_classes=("I", "II"),
+    # End-to-end PrestoV8 + train_step_v8 compatibility with right-censored > negatives
+    model = PrestoV8(
+        PrestoV8Config(
             d_model=32,
             n_layers=1,
             n_heads=2,
             d_ff=64,
             dropout=0.0,
-            imgt_groove_embedding=True,
+            groove_grid_mode="binding_groove",
             direct_pocket_bilinear=True,
-            assay_tracks=(AssayTrack("ic50", "purified", "competitive", "radioactivity"),),
         )
     )
-    scales = {"ic50": TargetScale(mean=2.5, scale=1.0, exact_count=100)}
     opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
-    res = train_step(model, opt, [*measured, *negs_e0], scales)
-    assert math.isfinite(res["loss"]) and res["loss"] >= 0.0
+    res = train_step_v8(model, opt, [*measured, *negs_e0])
+    assert math.isfinite(res["loss_total"]) and res["loss_total"] >= 0.0

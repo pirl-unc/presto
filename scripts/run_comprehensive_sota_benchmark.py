@@ -44,7 +44,7 @@ from presto.data.modular_sources import (  # noqa: E402
     PARQUET_MHC_CATALOG_KEY,
     _inflate_parquet_row,
 )
-from presto.training.train_v6 import (  # noqa: E402
+from presto.training.v8_helpers import (  # noqa: E402
     is_unit_suspect_stability_row,
     observation_target,
 )

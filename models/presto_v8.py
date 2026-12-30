@@ -90,12 +90,6 @@ from .ms_assay import (
     canonicalize_ms_assay_context as canonicalize_ms_assay_context,
     infer_ms_acquisition_paradigm as infer_ms_acquisition_paradigm,
 )
-from .presto_v6 import (
-    DEFAULT_BINDING_ENDPOINTS as DEFAULT_BINDING_ENDPOINTS,
-    DEFAULT_CELL_TYPES as DEFAULT_CELL_TYPES,
-    _segment_logsumexp_and_softmax as _segment_logsumexp_and_softmax,
-    resolve_row_immune_species as resolve_row_immune_species,
-)
 from .register_layout import RegisterLayout as RegisterLayout, spans_for_length as spans_for_length
 from .v8_binding import (
     GrooveSurfaceTransformer as GrooveSurfaceTransformer,
@@ -126,6 +120,8 @@ from .v8_config import (
     _LOC_TO_IDX as _LOC_TO_IDX,
     _OUT_TYPE_TO_IDX as _OUT_TYPE_TO_IDX,
     AFFINITY_ASSAY_OFFSET_BOUNDS as AFFINITY_ASSAY_OFFSET_BOUNDS,
+    DEFAULT_BINDING_ENDPOINTS as DEFAULT_BINDING_ENDPOINTS,
+    DEFAULT_CELL_TYPES as DEFAULT_CELL_TYPES,
     STABILITY_HALF_LIFE_HEADS as STABILITY_HALF_LIFE_HEADS,
     VALID_BAG_AGG_MODES as VALID_BAG_AGG_MODES,
     VALID_DISCRETE_TERMINUS_MODES as VALID_DISCRETE_TERMINUS_MODES,
@@ -145,7 +141,9 @@ from .v8_config import (
     _extract_precursor_charge as _extract_precursor_charge,
     _hard_deadzone_open_gate as _hard_deadzone_open_gate,
     _normalize_cell_type as _normalize_cell_type,
+    _segment_logsumexp_and_softmax as _segment_logsumexp_and_softmax,
     resolve_binding_output_head as resolve_binding_output_head,
+    resolve_row_immune_species as resolve_row_immune_species,
     resolve_stability_output_head as resolve_stability_output_head,
 )
 from .v8_context import (
@@ -2531,9 +2529,12 @@ class PrestoV8(nn.Module):
             cal_reg = self._calibrate_register_kds(binding_outputs, kd_u_mu)
             if cal_reg is not None:
                 binding_outputs["reg_cand_log_kd_cal"] = cal_reg[0]
+            need_tcr_pep_surf = not surface_only and (
+                compute_receptors
+                or any(r.endpoint in ("tcell_response", "tcr_binding") for r in rows)
+            )
             if (
-                not surface_only
-                and compute_receptors
+                need_tcr_pep_surf
                 and self.tcr_core_surf_proj is not None
                 and isinstance(binding_outputs.get("expected_core_rel_slots"), torch.Tensor)
             ):
@@ -2545,8 +2546,7 @@ class PrestoV8(nn.Module):
                     dtype=dt,
                 )
             elif (
-                not surface_only
-                and compute_receptors
+                need_tcr_pep_surf
                 and self.config.recog_peptide_tcr_surface
                 and isinstance(binding_outputs.get("pos_w"), torch.Tensor)
             ):

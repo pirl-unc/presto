@@ -1,38 +1,36 @@
-"""One manifest training entry point for every task, source and launch alias."""
+"""CLI training entry point forwarding to the canonical Presto V8/V9 runner."""
+
+from __future__ import annotations
 
 import argparse
-
-from .training_sources import add_training_source_arguments
-
-
-def run(args):
-    from ..training.modular_run import run_manifest
-
-    return run_manifest(args)
+import sys
+from typing import Sequence
 
 
-def cmd_train(args):
-    run(args)
+def cmd_train(args: argparse.Namespace) -> int:
+    from ..scripts.runplz_presto_v6 import main as runner_main
+
+    forwarded = list(getattr(args, "runner_args", ()) or ())
+    if forwarded and forwarded[0] == "--":
+        forwarded = forwarded[1:]
+    old_argv = sys.argv
+    try:
+        sys.argv = ["runplz_presto_v6.py", *forwarded]
+        runner_main()
+    finally:
+        sys.argv = old_argv
     return 0
 
 
-# Existing command names are aliases, with no model/trainer/settings of their own.
 cmd_train_unified = cmd_train
 cmd_train_synthetic = cmd_train
 cmd_train_iedb = cmd_train
 
 
-def main(argv=None):
-    from ..training.config_io import explicit_cli_destinations
-    import sys
-
-    parser = argparse.ArgumentParser(description=__doc__)
-    add_training_source_arguments(parser)
+def main(argv: Sequence[str] | None = None) -> int:
     supplied = list(sys.argv[1:] if argv is None else argv)
-    args = parser.parse_args(supplied)
-    args._explicit_cli_dests = explicit_cli_destinations(parser, supplied, args)
-    return run(args)
+    return cmd_train(argparse.Namespace(runner_args=supplied))
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

@@ -10,7 +10,7 @@ import torch
 
 from presto.data.modular import Context, MHCInput, Observation
 from presto.models.presto_v8 import PrestoV8, PrestoV8Config
-from presto.training.modular_controls import EMA
+from presto.training.v8_helpers import EMA
 from presto.training.train_v8 import train_step_v8
 
 

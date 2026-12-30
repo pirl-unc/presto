@@ -14,7 +14,7 @@ from presto.data.modular import Context, MHCInput, Observation
 from presto.data.ms_intensity_pairs import WithinSampleMSItem
 from presto.models.presto_v8 import ContinuousAssayModulator, PrestoV8, PrestoV8Config
 from presto.training.indirect_ms_intensity import _ms_item_to_observation
-from presto.training.train_v6 import QUANT_CONTRAST_KEY, is_unit_suspect_stability_row
+from presto.training.v8_helpers import QUANT_CONTRAST_KEY, is_unit_suspect_stability_row
 from presto.training.train_v8 import compute_v8_apc_contrast_loss
 
 _H2_DB = MHCInput(

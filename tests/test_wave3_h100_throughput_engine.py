@@ -22,8 +22,8 @@ from presto.models.presto_v8 import (
 )
 from presto.scripts.runplz_presto_v6 import restore_v6_checkpoint, save_v6_checkpoint
 from presto.training.allele_swap import AlleleSwapGroup
-from presto.training.modular_controls import EMA
-from presto.training.train_v6 import AdaptiveMicrobatchController
+from presto.training.v8_helpers import EMA
+from presto.training.v8_helpers import AdaptiveMicrobatchController
 from presto.training.train_v8 import (
     _within_study_pearson_terms,
     build_v8_optimizer,

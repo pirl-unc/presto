@@ -1,4 +1,4 @@
-"""The common observation-based training API for every new Presto run."""
+"""Presto V8/V9 training engine and helpers."""
 
 from __future__ import annotations
 
@@ -6,25 +6,21 @@ import importlib
 from typing import Any
 
 __all__ = [
-    "Trainer",
-    "train_step",
-    "fit_index",
-    "preflight",
-    "run_manifest",
-    "save_checkpoint",
-    "load_checkpoint",
-    "initialize_from_checkpoint",
+    "AdaptiveMicrobatchController",
+    "EMA",
+    "UNIFIED_FAMO_FAMILIES",
+    "build_v8_optimizer",
+    "build_v8_param_groups",
+    "train_step_v8",
 ]
 
 _EXPORTS = {
-    "Trainer": (".trainer", "Trainer"),
-    "train_step": (".modular", "train_step"),
-    "save_checkpoint": (".modular", "save_checkpoint"),
-    "load_checkpoint": (".modular", "load_checkpoint"),
-    "initialize_from_checkpoint": (".modular", "initialize_from_checkpoint"),
-    "fit_index": (".modular_run", "fit_index"),
-    "preflight": (".modular_run", "preflight"),
-    "run_manifest": (".modular_run", "run_manifest"),
+    "AdaptiveMicrobatchController": (".v8_helpers", "AdaptiveMicrobatchController"),
+    "EMA": (".v8_helpers", "EMA"),
+    "UNIFIED_FAMO_FAMILIES": (".v8_helpers", "UNIFIED_FAMO_FAMILIES"),
+    "build_v8_optimizer": (".train_v8", "build_v8_optimizer"),
+    "build_v8_param_groups": (".train_v8", "build_v8_param_groups"),
+    "train_step_v8": (".train_v8", "train_step_v8"),
 }
 
 

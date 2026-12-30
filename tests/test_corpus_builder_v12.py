@@ -17,7 +17,7 @@ from presto.data.corpus_builder import (
 from presto.data.modular import Observation
 from presto.data.modular_sources import read_observations_parquet
 from presto.models.presto_v8 import resolve_binding_output_head
-from presto.training.train_v6 import is_unit_suspect_stability_row
+from presto.training.v8_helpers import is_unit_suspect_stability_row
 
 
 class _FakeResolver:

@@ -35,7 +35,7 @@ from presto.models.presto_v8 import (
 )
 from presto.training.apc_contrasts import QUANT_CONTRAST_KEY
 from presto.training.famo import FAMOBalancer
-from presto.training.train_v6 import UNIFIED_FAMO_FAMILIES
+from presto.training.v8_helpers import UNIFIED_FAMO_FAMILIES
 from presto.training.train_v8 import (
     _implied_lod_margin_terms,
     _within_study_pearson_terms,
@@ -624,7 +624,7 @@ def test_all_four_interaction_modes_forward_backward_and_bf16(mode: str) -> None
         model, opt, rows, apc_contrast_rows=contrasts, famo_balancer=famo, use_bf16=True
     )
     assert torch.isfinite(torch.tensor(metrics_bf16["loss_total"]))
-    from presto.models.presto_v6 import _segment_logsumexp_and_softmax
+    from presto.models.v8_config import _segment_logsumexp_and_softmax
 
     lse_bf, w_bf = _segment_logsumexp_and_softmax(
         torch.randn(6, dtype=torch.bfloat16), torch.tensor([0, 0, 1, 2, 2, 2]), 3
@@ -1411,7 +1411,7 @@ def test_sliding_softpocket_closed_open_cext_bulge_and_grads() -> None:
 def test_two_tier_protected_core_famo_bounds_hold_under_adversarial_spikes() -> None:
     """Per-family capped-simplex FAMO protects core pillars >=80% even when aux tasks stall."""
     from presto.training.famo import FAMOBalancer
-    from presto.training.train_v6 import UNIFIED_FAMO_FAMILIES
+    from presto.training.v8_helpers import UNIFIED_FAMO_FAMILIES
 
     priors = {
         "elution": 0.36,
@@ -4065,64 +4065,3 @@ def test_v9_mhcseqs258_groove_repr_modes() -> None:
         assert model.q0_sliding_head.core_groove_gate_open.grad is not None
         assert model.q0_sliding_head.allele_gate_u is not None
         assert model.q0_sliding_head.allele_gate_u.weight.grad is not None
-
-
-def test_v9_mhcseqs_groove91_warmstart_migration_from_union46(tmp_path) -> None:
-    """Verify union46 -> mhcseqs_groove91 warm-start preserves exact 0.0 step-0 output shift."""
-    from presto.data.modular import TargetScale
-    from presto.models.modular import ModularConfig, ModularPresto
-    from presto.training.modular import initialize_from_checkpoint, save_checkpoint
-
-    torch.manual_seed(91)
-    a2_raw = _mhc_a2()
-    dr1_raw = _mhc_dr1()
-    a2 = MHCInput(groove1=a2_raw.groove1, groove2=a2_raw.groove2, mhc_class="I")
-    dr1 = MHCInput(groove1=dr1_raw.groove1, groove2=dr1_raw.groove2, mhc_class="II")
-    base_kw: dict[str, object] = dict(
-        d_model=32,
-        n_layers=1,
-        n_heads=4,
-        d_ff=64,
-        dropout=0.0,
-        mhc_classes=("I", "II"),
-        endpoints=("ic50", "elution_observation"),
-        imgt_groove_embedding=True,
-        imgt_pocket_cross=True,
-        direct_pocket_bilinear=True,
-        elution_pocket_bilinear=True,
-        imgt_pocket_allele_encoder=True,
-        elution_staging="affinity_downstream",
-        elution_affinity_endpoint="ic50",
-        elution_pmhc_residual=True,
-        elution_mhc_abundance=True,
-    )
-    old_model = ModularPresto(ModularConfig(**base_kw, imgt_pocket_slot_scheme="mhcseqs_union46"))
-    new_model = ModularPresto(ModularConfig(**base_kw, imgt_pocket_slot_scheme="mhcseqs_groove91"))
-    ckpt_p = tmp_path / "union46.pt"
-    save_checkpoint(
-        ckpt_p, old_model, scales={"ic50": TargetScale(mean=2.5, scale=1.4, exact_count=10)}
-    )
-
-    with pytest.raises(ValueError, match="allow_interaction_expansion"):
-        initialize_from_checkpoint(new_model, ckpt_p, allow_interaction_expansion=False)
-    initialize_from_checkpoint(new_model, ckpt_p, allow_interaction_expansion=True)
-
-    old_model.eval()
-    new_model.eval()
-    rows = [
-        Observation(
-            observation_id="g91_1", source="iedb", endpoint="ic50", peptide="ELAGIGILTV", mhc=(a2,)
-        ),
-        Observation(
-            observation_id="g91_2",
-            source="iedb",
-            endpoint="elution_observation",
-            peptide="AAPKYVKQNTLKLAT",
-            mhc=(dr1,),
-        ),
-    ]
-    with torch.no_grad():
-        p_old = old_model(rows)
-        p_new = new_model(rows)
-    for po, pn in zip(p_old, p_new, strict=True):
-        assert abs(float(po.value.item()) - float(pn.value.item())) < 1e-5

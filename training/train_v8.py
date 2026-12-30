@@ -44,17 +44,17 @@ from torch.nn import functional as F
 from ..data.ectodomain import ReceptorInput, resolve_receptor
 from ..data.modular import ENDPOINTS, Observation
 from ..models.execution_policy import HardwareRuntimePlanner, TrainingExecutionPlan
-from ..models.presto_v6 import resolve_row_immune_species
 from ..models.presto_v8 import (
     PrestoV8,
     resolve_binding_output_head,
     resolve_stability_output_head,
 )
+from ..models.v8_config import resolve_row_immune_species
 from .allele_swap import AlleleSwapGroup, flatten_allele_swap_pairs
 from .apc_contrasts import QUANT_CONTRAST_KEY
 from .famo import FAMOBalancer
 from .teacher_distill import TeacherDistillRecord, compute_v8_teacher_distill_loss
-from .train_v6 import (
+from .v8_helpers import (
     _AFFINITY_EPS,
     _ELUTION_EPS,
     _MS_DETECT_EPS,

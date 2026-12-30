@@ -15,7 +15,67 @@ from torch.nn import functional as F
 from ..data.modular import AA, SOURCE_LOCALIZATIONS, Observation
 from .binding_interfaces import VALID_PFR_POS_MODES
 from .imgt_groove import VALID_V8_IMGT_GRID_MODES
-from .presto_v6 import DEFAULT_CELL_TYPES, _segment_logsumexp_and_softmax
+
+DEFAULT_CELL_TYPES: tuple[str, ...] = (
+    "pbmc_leukocyte",
+    "modc",
+    "primary_b_cell",
+    "b_lcl",
+    "monoallelic_host",
+    "hap1",
+    "tumor_line",
+    "t2_tap_deficient",
+)
+
+DEFAULT_BINDING_ENDPOINTS: tuple[str, ...] = (
+    "ic50",
+    "kd",
+    "ec50",
+    "kd_via_ic50",
+    "kd_via_ec50",
+    "qualitative_binding",
+)
+
+
+def _segment_logsumexp_and_softmax(
+    values: torch.Tensor, seg_ids: torch.Tensor, n_segs: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Numerically stable vectorized segment logsumexp + softmax (CPU & CUDA bf16-safe)."""
+    dev, dt = values.device, values.dtype
+    vf = values.float()
+    seg_max = torch.full((n_segs,), -1e9, device=dev, dtype=torch.float32)
+    seg_max.scatter_reduce_(0, seg_ids, vf.detach(), reduce="amax", include_self=False)
+    shifted = vf - seg_max.index_select(0, seg_ids)
+    exp_v = torch.exp(shifted)
+    seg_sum = torch.zeros((n_segs,), device=dev, dtype=torch.float32)
+    seg_sum.index_add_(0, seg_ids, exp_v)
+    lse = seg_max + torch.log(seg_sum.clamp_min(1e-30))
+    weights = exp_v / seg_sum.index_select(0, seg_ids).clamp_min(1e-30)
+    return lse.to(dtype=dt), weights.to(dtype=dt)
+
+
+def resolve_row_immune_species(row: Observation) -> str | None:
+    """Resolve canonical host immune species using schema-valid ``ROLES`` (#217).
+
+    Priority: ``context.species_overrides`` > ``context.species`` across schema-valid
+    host roles (``immune``, ``repertoire``, ``apc``), falling back to ``mhc[0].species1`` /
+    ``species2``. Used identically by receptor docking and optional thymic tolerance.
+    """
+    sp_map = {
+        **(row.context.species or {}),
+        **(row.context.species_overrides or {}),
+    }
+    for role in ("immune", "repertoire", "apc"):
+        val = sp_map.get(role)
+        if val and str(val).strip():
+            return str(val).strip()
+    if row.mhc:
+        if row.mhc[0].species1 and str(row.mhc[0].species1).strip():
+            return str(row.mhc[0].species1).strip()
+        if row.mhc[0].species2 and str(row.mhc[0].species2).strip():
+            return str(row.mhc[0].species2).strip()
+    return None
+
 
 VALID_INTERACTION_MODES: tuple[str, ...] = (
     "concat_ffn",

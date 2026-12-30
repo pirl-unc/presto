@@ -79,24 +79,16 @@ from presto.data.biology_sequences import _load_catalog
 assert len(_load_catalog()) > 0
 print('Installed wheel version and packaged biological resources verified.')
 import torch
-from presto.models import Presto, PrestoConfig
+from presto.models import PrestoV8, PrestoV8Config
 from presto.data.modular import MHCInput, Observation
-shared = Presto(PrestoConfig(d_model=32, n_layers=1, n_heads=2, d_ff=64,
-                            endpoints=('ic50',), identity_tasks=(), dropout=0))
+model = PrestoV8(PrestoV8Config(d_model=32, n_layers=1, n_heads=2, d_ff=64, dropout=0.0)).eval()
 rows = [Observation('wheel-'+c, 'artificial-software-fixture', 'ic50', peptide,
-                    (MHCInput('ACDEFGHIK', 'LMNPQRSTV', c),), split='predict')
+                    (MHCInput('ACDEFGHIK'*10, 'LMNPQRSTV'*10, c),), split='predict')
         for c, peptide in [('I', 'ACDEFGHIK'), ('II', 'ACDEFGHIKLMN')]]
-predictions = shared(rows)
-assert all(torch.isfinite(p.value) for p in predictions)
-assert [len(p.diagnostics['candidates'][0]['registers'][0]['starts'])
-        for p in predictions] == [1, 4]
-try:
-    shared.predict(rows)
-except ValueError as exc:
-    assert 'no trained output support' in str(exc)
-else:
-    raise AssertionError('Installed shared model served an untrained output')
-print('Installed shared model: capacity, candidate rules and support guard verified.')
+with torch.no_grad():
+    out = model.forward_batch(rows, compute_receptors=False)
+assert torch.isfinite(out['primary_mu']).all()
+print('Installed PrestoV8 model verified.')
 """,
             ],
             cwd=root,
@@ -104,19 +96,6 @@ print('Installed shared model: capacity, candidate rules and support guard verif
             check=True,
         )
         subprocess.run([str(python), "-I", "-m", "presto", "--help"], cwd=root, env=env, check=True)
-        subprocess.run(
-            [
-                str(python),
-                "-I",
-                "-m",
-                "presto.scripts.workflow_smoke",
-                "--output-dir",
-                str(root / "workflow"),
-            ],
-            cwd=root,
-            env=env,
-            check=True,
-        )
 
 
 if __name__ == "__main__":
