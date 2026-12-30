@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import time
 import tomllib
 from typing import Any
 
@@ -351,26 +352,31 @@ def main() -> None:
     startup_tpl = (REPRO_DIR / "startup.sh").read_text(encoding="utf-8")
     receipts_dir = EXP_DIR / "results" / "instances"
     receipts_dir.mkdir(parents=True, exist_ok=True)
-
-    def _launch_one(idx_arm: tuple[int, str]) -> None:
-        arm_idx, arm = idx_arm
-        vm_slug = arm.lower().replace("_", "-")
-        vm_name = f"presto-wm2-{vm_slug}-20261230"
-        existing = subprocess.check_output(
+    existing_all = set(
+        subprocess.check_output(
             [
                 "gcloud",
                 "compute",
                 "instances",
                 "list",
                 f"--project={PROJECT}",
-                f"--filter=name={vm_name}",
                 "--format=value(name)",
             ],
             text=True,
-        ).strip()
-        if existing:
+        )
+        .strip()
+        .splitlines()
+    )
+
+    def _launch_one(idx_arm: tuple[int, str]) -> None:
+        arm_idx, arm = idx_arm
+        vm_slug = arm.lower().replace("_", "-")
+        vm_name = f"presto-wm2-{vm_slug}-20261230"
+        if vm_name in existing_all:
             print(f"[wave-m2-gcp] Skipping {arm}: instance {vm_name} already exists.", flush=True)
             return
+        if arm_idx > 0:
+            time.sleep(0.75 * arm_idx)
 
         start_sh = args.work_dir / f"start_{arm}.sh"
         start_sh.write_text(

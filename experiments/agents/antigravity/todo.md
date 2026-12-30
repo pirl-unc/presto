@@ -24,8 +24,8 @@ Master Multi-Variant Experimental Series Spec:
 
 ## Active Series Backlog (`≥2` Variants per Idea)
 
-1. **Wave M-Part 2 — Core-Relative PFR & Register Free Energy (`1,000` steps × `bs=4096` on `v17`):**
-   - **M-Part 2 (`5` arms):** Frozen anchor **`M* = M0 + M1a (rope) + M0b (curated band intervals)`**, **Idea 3** (`M3a` discrete CR-PFR vs. `M3b` exp-decay rim + `P-1`/`P10` H-bond), **Idea 4** (`M4a` exact partition vs. `M4b` exact partition + bounded `±0.5` strain residual). Also wire `#289` + disjoint sub-slices directly into online H100 final eval.
+1. **Wave M-Part 2 — Core-Relative PFR, Register Free Energy & Bag-Level Multi-Allele Langmuir (`7` arms × `1,000` steps × `bs=4096` on `v17`, 100% remote H100 14-panel + Codex 676 auto-eval):**
+   - Frozen anchor **`M_star = M0 + M1a (rope) + M0b (377 curated band intervals)`**, **Idea 3** (`M3a` `discrete_slots` vs. `M3b` `exp_decay_hbond`), **Idea 4** (`M4a` `exact_equilibrium_partition` `res=0.0` vs. `M4b` `res=0.5`), **Idea 2-Revised** (`M2a_bag` `bag_langmuir_logsumexp` vs. `M2b_bag` `bag_locus_logsumexp` with `0.05` zero-mean centering reg). All 7 arms run `eval_v16_disjoint_checkpoints.py --device cuda` directly on the remote H100 before VM poweroff.
 2. **Wave N — Full Hitlist `v16` Corpus Recovery & Balanced Sampling (`1,000` steps):**
    - **N-Part 1 (`5` arms):** `N0`, **Idea 5** (`N1a` row-level `is_predicted_restriction` `+558k` vs. `N1b` + `0.5×` mixed weight), **Idea 6** (`N2a` `4k` pep-only + `512` APC + ERAP/Endo vs. `N2b` `1024` APC + repeat caps).
    - **N-Part 2 (`5` arms):** `N*`, **Idea 7** (`N3a` multi-charge TIMS `+1.18M` vs. `N3b` + non-DDA bulk negatives), **Idea 8** (`N4a` untyped T-cell `+278k` vs. `N4b` + task-scoped paired-TCR embargo `+~100k`).
