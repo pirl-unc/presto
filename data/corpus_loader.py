@@ -1567,11 +1567,29 @@ def build_apc_contrast_pool_from_contrasts(
         "dm_editing",
         "proteasome_isoform",
         "erap_allotype",
+        "thermal_ramp",
+        "temperature_ramp",
+        "thermostability",
+        "thermal_stability",
+        "temperature",
+        "cetsa",
+        "ph_shift",
     )
     ct = pc.utf8_lower(
         pc.utf8_trim_whitespace(pc.fill_null(contrasts_table[ct_col].cast(pa.string()), ""))
     )
     mask = pc.is_in(ct, value_set=pa.array(list(target_types)))
+    if {"temperature_c", "arm_b_temperature_c"} <= names:
+        ta_f = contrasts_table["temperature_c"].cast(pa.float64())
+        tb_f = contrasts_table["arm_b_temperature_c"].cast(pa.float64())
+        has_temp_diff = pc.fill_null(
+            pc.and_(
+                pc.and_(pc.is_finite(ta_f), pc.is_finite(tb_f)),
+                pc.greater(pc.abs(pc.subtract(ta_f, tb_f)), 1e-3),
+            ),
+            False,
+        )
+        mask = pc.or_(mask, has_temp_diff)
     is_val_req = canonical_split == "validation"
     if "split" in names:
         sp = pc.utf8_lower(
@@ -1731,6 +1749,16 @@ def build_apc_contrast_pool_from_contrasts(
     pair_ctx_cache: dict[tuple[Any, ...], tuple[dict[str, Any] | None, str]] = {}
     drop_counts: dict[str, int] = {}
 
+    def _prep_units_for(prep: Mapping[str, float] | None) -> dict[str, str]:
+        if not prep:
+            return {}
+        unit_map = {
+            "temperature_c": "C",
+            "ph": "pH",
+            "incubation_time_min": "min",
+        }
+        return {k: unit_map[k] for k in prep if k in unit_map}
+
     def _resolve_pair_plan(
         ctype_s: str,
         cond_a: str,
@@ -1745,6 +1773,10 @@ def build_apc_contrast_pool_from_contrasts(
         sb_cyto_s: str,
         sa_inc: float | None,
         sb_inc: float | None,
+        sa_temp: float | None,
+        sb_temp: float | None,
+        sa_ph: float | None,
+        sb_ph: float | None,
         raw_mids_t: tuple[int, ...],
         arm_b_mids_t: tuple[int, ...],
     ) -> tuple[dict[str, Any] | None, str]:
@@ -1762,6 +1794,10 @@ def build_apc_contrast_pool_from_contrasts(
             sb_cyto_s,
             sa_inc,
             sb_inc,
+            sa_temp,
+            sb_temp,
+            sa_ph,
+            sb_ph,
             raw_mids_t,
             arm_b_mids_t,
         )
@@ -1825,15 +1861,68 @@ def build_apc_contrast_pool_from_contrasts(
                 "ok_cross_mhc",
             )
 
-        # 2. Explicit sa_mode == "none" with identical machinery/cytokines -> timecourse or drop!
+        # 2. Pure physical condition contrasts (temperature ramp, pH shift, timecourse)
+        #    when machinery/cytokines/MHC match across arms (or explicit thermal/pH mode).
+        eff_ta = sa_temp if sa_temp is not None else (37.0 if sb_temp is not None else None)
+        eff_tb = sb_temp if sb_temp is not None else (37.0 if sa_temp is not None else None)
+        has_temp_delta = eff_ta is not None and eff_tb is not None and abs(eff_ta - eff_tb) > 1e-3
+        eff_pha = sa_ph if sa_ph is not None else (7.4 if sb_ph is not None else None)
+        eff_phb = sb_ph if sb_ph is not None else (7.4 if sa_ph is not None else None)
+        has_ph_delta = eff_pha is not None and eff_phb is not None and abs(eff_pha - eff_phb) > 1e-3
+        has_inc_delta = sa_inc is not None and sb_inc is not None and abs(sa_inc - sb_inc) > 1e-6
+
         if (
-            sa_mode == "none"
+            sa_mode
+            in (
+                "none",
+                "",
+                "thermal",
+                "thermal_ramp",
+                "temperature",
+                "thermostability",
+                "heat",
+                "cetsa",
+                "ph",
+                "ph_shift",
+            )
             and sa_act == sb_act
             and sa_abs == sb_abs
             and sa_cyto == sb_cyto
             and (not arm_b_mids_t or raw_mids_t == arm_b_mids_t)
         ):
-            if sa_inc is not None and sb_inc is not None and abs(sa_inc - sb_inc) > 1e-6:
+            if has_temp_delta or has_ph_delta:
+                pa_phys: dict[str, float] = {}
+                pb_phys: dict[str, float] = {}
+                if eff_ta is not None and eff_tb is not None:
+                    pa_phys["temperature_c"] = float(eff_ta)
+                    pb_phys["temperature_c"] = float(eff_tb)
+                if eff_pha is not None and eff_phb is not None:
+                    pa_phys["ph"] = float(eff_pha)
+                    pb_phys["ph"] = float(eff_phb)
+                if sa_inc is not None:
+                    pa_phys["incubation_time_min"] = float(sa_inc)
+                if sb_inc is not None:
+                    pb_phys["incubation_time_min"] = float(sb_inc)
+                return _store(
+                    {
+                        "intervs": {},
+                        "cytos": {},
+                        "comps": {},
+                        "ctrl_i": {},
+                        "ctrl_c": {},
+                        "ctrl_comp": {},
+                        "enz_a": None,
+                        "enz_b": None,
+                        "has_ctrl_enz": False,
+                        "prep_a": pa_phys,
+                        "prep_b": pb_phys,
+                        "ctrl_mhc": None,
+                        "eff_pmode": "thermal_ramp" if has_temp_delta else "ph_shift",
+                        "endpoint_override": None,
+                    },
+                    "ok_thermal_ramp" if has_temp_delta else "ok_ph_shift",
+                )
+            if has_inc_delta and sa_inc is not None and sb_inc is not None:
                 if {"PSMB8", "PSMB9", "PSMB10", "I20S"} & sa_act:
                     enz_a = enz_b = "i20s"
                 elif {"PSMB5", "PSMB6", "PSMB7", "C20S"} & sa_act:
@@ -1849,6 +1938,14 @@ def build_apc_contrast_pool_from_contrasts(
                 has_ctrl_enz = True
                 prep_a = {"incubation_time_min": sa_inc}
                 prep_b = {"incubation_time_min": sb_inc}
+                if sa_temp is not None:
+                    prep_a["temperature_c"] = float(sa_temp)
+                if sb_temp is not None:
+                    prep_b["temperature_c"] = float(sb_temp)
+                if sa_ph is not None:
+                    prep_a["ph"] = float(sa_ph)
+                if sb_ph is not None:
+                    prep_b["ph"] = float(sb_ph)
                 return _store(
                     {
                         "intervs": {},
@@ -1868,7 +1965,8 @@ def build_apc_contrast_pool_from_contrasts(
                     },
                     "ok_timecourse",
                 )
-            return _store(None, "non_perturbation_none_mode")
+            if sa_mode == "none":
+                return _store(None, "non_perturbation_none_mode")
 
         # 3. MHC-free proteasome isoform swap / i20S induction (winter_2017, invitrospi, goldberg)
         a_has_i20s = bool({"PSMB8", "PSMB9", "PSMB10", "I20S"} & sa_act)
@@ -2036,6 +2134,25 @@ def build_apc_contrast_pool_from_contrasts(
                 enz_b = "c20s"
                 has_ctrl_enz = True
 
+        # Preserve explicit physical conditions (temperature_c, pH, incubation_time_min) on
+        # structured biological contrasts too (e.g. perturbation assayed at non-37 C or acidic pH)
+        if has_temp_delta or has_ph_delta or has_inc_delta:
+            pa_m = dict(prep_a or {})
+            pb_m = dict(prep_b or {})
+            if eff_ta is not None and eff_tb is not None and has_temp_delta:
+                pa_m["temperature_c"] = float(eff_ta)
+                pb_m["temperature_c"] = float(eff_tb)
+            if eff_pha is not None and eff_phb is not None and has_ph_delta:
+                pa_m["ph"] = float(eff_pha)
+                pb_m["ph"] = float(eff_phb)
+            if has_inc_delta and sa_inc is not None and sb_inc is not None:
+                pa_m["incubation_time_min"] = float(sa_inc)
+                pb_m["incubation_time_min"] = float(sb_inc)
+            if pa_m:
+                prep_a = pa_m
+            if pb_m:
+                prep_b = pb_m
+
         # 6. Offline non-zero-delta invariant gate (guarantees non-zero PrestoV8 input diff!)
         eff_ctrl_i = _apply_ctrl_state(intervs_d, ctrl_i, is_interv=True)
         eff_ctrl_c = _apply_ctrl_state(cytos_d, ctrl_c)
@@ -2136,6 +2253,10 @@ def build_apc_contrast_pool_from_contrasts(
                 str(row.get("arm_b_cytokines") or ""),
                 _opt_finite_float(row.get("incubation_time_min")),
                 _opt_finite_float(row.get("arm_b_incubation_time_min")),
+                _opt_finite_float(row.get("temperature_c")),
+                _opt_finite_float(row.get("arm_b_temperature_c")),
+                _opt_finite_float(row.get("ph")),
+                _opt_finite_float(row.get("arm_b_ph")),
                 raw_mids_t,
                 arm_b_mids_t,
             )
@@ -2185,7 +2306,7 @@ def build_apc_contrast_pool_from_contrasts(
                 ctx_d["enzyme"] = plan["enz_a"]
             if plan["prep_a"]:
                 ctx_d["preparation"] = plan["prep_a"]
-                ctx_d["preparation_units"] = {"incubation_time_min": "min"}
+                ctx_d["preparation_units"] = _prep_units_for(plan["prep_a"])
             if ms_map:
                 ctx_d["ms_assay"] = ms_map
             # Hydrate flanks non-destructively scoped by source_protein (#248, #249)
@@ -2249,7 +2370,7 @@ def build_apc_contrast_pool_from_contrasts(
                 qmeta["control_enzyme"] = plan["enz_b"]
             if plan["prep_b"]:
                 qmeta["control_preparation"] = plan["prep_b"]
-                qmeta["control_preparation_units"] = {"incubation_time_min": "min"}
+                qmeta["control_preparation_units"] = _prep_units_for(plan["prep_b"])
             if plan["ctrl_mhc"]:
                 qmeta["control_mhc"] = plan["ctrl_mhc"]
 

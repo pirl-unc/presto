@@ -295,6 +295,8 @@ def _ms_item_to_observation(item: WithinSampleMSItem, obs_id: str) -> Observatio
         interventions={k: ContextAssertion(state=v) for k, v in item.interventions.items()},
         cytokines={k: Exposure(state=v) for k, v in item.cytokines.items()},
         components={k: Component(state=v) for k, v in item.components.items()},
+        preparation=dict(item.preparation),
+        preparation_units=dict(item.preparation_units),
     )
     val = (
         float(item.log10_intensity)

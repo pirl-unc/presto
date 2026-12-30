@@ -20,6 +20,7 @@ from collections.abc import Mapping
 from functools import lru_cache
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 from typing import Any
@@ -577,8 +578,15 @@ def offline_context_signature(
 
     prep_sig: list[tuple[str, float]] = []
     for k, v in sorted((preparation or {}).items()):
-        if isinstance(v, (int, float)):
-            prep_sig.append((str(k).strip().lower(), round(float(v), 4)))
+        if isinstance(v, (int, float)) and math.isfinite(float(v)):
+            kl = str(k).strip().lower()
+            vf = float(v)
+            # Treat explicit physiological 37 C / pH 7.4 identically to untagged defaults
+            if kl in ("temperature_c", "temp_c", "temperature", "temp") and abs(vf - 37.0) <= 1e-3:
+                continue
+            if kl in ("ph", "buffer_ph", "assay_ph") and abs(vf - 7.4) <= 1e-3:
+                continue
+            prep_sig.append((kl, round(vf, 4)))
 
     return (
         tuple(sorted(comp_sig)),

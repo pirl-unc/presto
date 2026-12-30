@@ -746,12 +746,15 @@ def extract_sample_biology_by_id(
             interventions=bio.interventions,
             cytokines=bio.cytokines,
             components=bio.components,
+            preparation=bio.preparation,
         )
         bio_by_s[sid] = {
             "interventions": intervs_s,
             "cytokines": cytos_s,
             "components": comps_s,
             "cell_type": bio.cell_type,
+            "preparation": dict(bio.preparation),
+            "preparation_units": dict(bio.preparation_units),
         }
         sig_by_s[sid] = sig
     return bio_by_s, sig_by_s

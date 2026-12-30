@@ -484,8 +484,17 @@ class ContrastCurationPolicy:
             "knockdown",
         )
         ctype = str(contrast_type or "").strip().lower()
+        pmode_low = str(perturbation_mode or "").strip().lower()
+        pt_low = str(perturbation_target or "").strip().lower()
         ds_low = str(dataset_id or "").strip().lower()
-        if ctype == "proteasome_isoform" or not has_mhc:
+        if (
+            pmode_low in ("thermal_ramp", "thermal", "temperature", "thermostability")
+            or any(k in ctype for k in ("thermal", "therm", "melt", "cetsa", "temperature"))
+            or any(k in pt_low for k in ("thermal", "thermostab", "melt", "cetsa"))
+        ):
+            # Thermal melt curves drop globally at high T -> NEVER plex-center to zero mean!
+            cal_mode = "thermal_melt_survival"
+        elif ctype == "proteasome_isoform" or not has_mhc:
             cal_mode = "mapp_proteasome_relative"
         elif "hipmhc" in ds_low:
             cal_mode = "hipmhc_absolute"

@@ -169,6 +169,8 @@ class WithinSampleMSItem:
     cytokines: dict[str, str] = field(default_factory=dict)
     components: dict[str, str] = field(default_factory=dict)
     cell_type: str | None = None
+    preparation: dict[str, float] = field(default_factory=dict)
+    preparation_units: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -343,6 +345,8 @@ class _CompactMSTableIndex:
             cytokines=dict(bio.get("cytokines") or {}),
             components=dict(bio.get("components") or {}),
             cell_type=bio.get("cell_type"),
+            preparation=dict(bio.get("preparation") or {}),
+            preparation_units=dict(bio.get("preparation_units") or {}),
         )
 
 

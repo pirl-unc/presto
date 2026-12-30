@@ -73,7 +73,7 @@ def is_unit_suspect_stability_row(row: Observation) -> bool:
     reference provenance strings, AND the verified zero-overlap IEDB ``assay_iri`` ID range
     ``[1621688, 1630645]`` (for legacy shards where missing PMIDs collapsed ``study_id``).
     """
-    if row.endpoint not in ("half_life", "koff"):
+    if row.endpoint not in ("half_life", "koff", "kon", "tm", "td50"):
         return False
     prov = row.provenance or {}
     for flag_k in ("unit_review_status", "unit_qc_flag"):
