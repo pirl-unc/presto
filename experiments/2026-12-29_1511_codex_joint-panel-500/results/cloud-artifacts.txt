@@ -1,0 +1,24 @@
+ 171141120  2026-12-29T21:08:43Z  gs://pirl-presto/runs/2026-12-29_1511_codex_joint-panel-500/r2/C0/snapshots/step-00100.tar
+ 171233280  2026-12-29T21:21:42Z  gs://pirl-presto/runs/2026-12-29_1511_codex_joint-panel-500/r2/C0/snapshots/step-00200.tar
+ 171325440  2026-12-29T21:34:02Z  gs://pirl-presto/runs/2026-12-29_1511_codex_joint-panel-500/r2/C0/snapshots/step-00300.tar
+ 171427840  2026-12-29T21:46:46Z  gs://pirl-presto/runs/2026-12-29_1511_codex_joint-panel-500/r2/C0/snapshots/step-00400.tar
+ 171520000  2026-12-29T22:01:28Z  gs://pirl-presto/runs/2026-12-29_1511_codex_joint-panel-500/r2/C0/snapshots/step-00500.tar
+ 171141120  2026-12-29T22:21:23Z  gs://pirl-presto/runs/2026-12-29_1511_codex_joint-panel-500/r2/C1/snapshots/step-00100.tar
+ 171233280  2026-12-29T22:34:06Z  gs://pirl-presto/runs/2026-12-29_1511_codex_joint-panel-500/r2/C1/snapshots/step-00200.tar
+ 171325440  2026-12-29T22:46:55Z  gs://pirl-presto/runs/2026-12-29_1511_codex_joint-panel-500/r2/C1/snapshots/step-00300.tar
+ 171427840  2026-12-29T22:59:17Z  gs://pirl-presto/runs/2026-12-29_1511_codex_joint-panel-500/r2/C1/snapshots/step-00400.tar
+ 171520000  2026-12-29T23:13:18Z  gs://pirl-presto/runs/2026-12-29_1511_codex_joint-panel-500/r2/C1/snapshots/step-00500.tar
+ 171141120  2026-12-29T23:32:57Z  gs://pirl-presto/runs/2026-12-29_1511_codex_joint-panel-500/r2/C3/snapshots/step-00100.tar
+ 171233280  2026-12-29T23:45:37Z  gs://pirl-presto/runs/2026-12-29_1511_codex_joint-panel-500/r2/C3/snapshots/step-00200.tar
+ 171325440  2026-12-29T23:58:11Z  gs://pirl-presto/runs/2026-12-29_1511_codex_joint-panel-500/r2/C3/snapshots/step-00300.tar
+ 171427840  2026-12-30T00:10:50Z  gs://pirl-presto/runs/2026-12-29_1511_codex_joint-panel-500/r2/C3/snapshots/step-00400.tar
+ 171520000  2026-12-30T00:25:11Z  gs://pirl-presto/runs/2026-12-29_1511_codex_joint-panel-500/r2/C3/snapshots/step-00500.tar
+TOTAL: 15 objects, 2569943040 bytes (2.39GiB)
+        21  2026-12-29T22:01:41Z  gs://pirl-presto/runs/2026-12-29_1511_codex_joint-panel-500/r2/C0/complete
+        21  2026-12-29T23:13:28Z  gs://pirl-presto/runs/2026-12-29_1511_codex_joint-panel-500/r2/C1/complete
+        21  2026-12-30T00:25:21Z  gs://pirl-presto/runs/2026-12-29_1511_codex_joint-panel-500/r2/C3/complete
+TOTAL: 3 objects, 63 bytes (63.00B)
+    420037  2026-12-29T22:01:31Z  gs://pirl-presto/runs/2026-12-29_1511_codex_joint-panel-500/r2/C0/metrics.tgz
+    420246  2026-12-29T23:13:21Z  gs://pirl-presto/runs/2026-12-29_1511_codex_joint-panel-500/r2/C1/metrics.tgz
+    420594  2026-12-30T00:25:14Z  gs://pirl-presto/runs/2026-12-29_1511_codex_joint-panel-500/r2/C3/metrics.tgz
+TOTAL: 3 objects, 1260877 bytes (1.20MiB)

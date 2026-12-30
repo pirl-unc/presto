@@ -1,0 +1,14 @@
+[
+  {
+    "endTime": "2026-12-29T12:26:44.870-08:00",
+    "operationType": "insert",
+    "startTime": "2026-12-29T12:22:17.218-08:00",
+    "status": "DONE"
+  },
+  {
+    "endTime": "2026-12-29T12:26:45.578-08:00",
+    "operationType": "delete",
+    "startTime": "2026-12-29T12:26:39.363-08:00",
+    "status": "DONE"
+  }
+]

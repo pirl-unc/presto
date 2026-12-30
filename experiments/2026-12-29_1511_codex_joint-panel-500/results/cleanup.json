@@ -1,0 +1,13 @@
+{
+  "gpu": "presto-joint-c500-29-r2",
+  "start": "2026-12-29T12:39:27.224-08:00",
+  "exit": "Worker exit 0 at Wed Dec 30 00:25:29 UTC 2026",
+  "deleted": "2026-12-29T16:27:04.956-08:00",
+  "elapsed_to_deletion_hours": 3.7938,
+  "planning_usd_per_hour": 8,
+  "estimated_compute_usd": 30.35,
+  "including_prior_estimate_usd": 31.51,
+  "billed_amount_known": false,
+  "snapshots_verified": 15,
+  "matching_vms_and_disks": 0
+}

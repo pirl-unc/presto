@@ -13299,8 +13299,10 @@ The initial serial test run during the concurrent Wave J edits had 1,279 passes 
 ## Codex · joint-panel-500 · 2026-12-29
 - [x] Freeze the G1 multitask control and two prespecified comparisons in experiments/agents/codex/plans/2026-12-29_joint-panel-500.md.
 - [x] Audit support and baseline errors, verify the bounded sampler and loss changes.
-- [ ] Compare C0, C1 and C3 with matched exposure and verify resource cleanup.
-- [ ] Review transfer, calibration and uncertainty. Register results and checks.
+- [x] Compare C0, C1 and C3 with matched exposure and verify resource cleanup.
+- [x] Review transfer, calibration and uncertainty. Register results and checks.
+
+**Review.** [Joint G1 comparison](../experiments/2026-12-29_1511_codex_joint-panel-500/README.md) completed and verified 500 updates per arm, 15 snapshots and three completion receipts. C1 raised absolute error and C3 did not reliably beat C0. Keep the original joint recipe. Worker and boot disk deletion verified.
 
 ## Codex · adaptive local test resources · 2026-12-29
 - [x] Record plan and existing timing in experiments/agents/codex/plans/2026-12-29_local-test-budget.md.

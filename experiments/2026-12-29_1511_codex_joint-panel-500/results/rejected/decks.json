@@ -1,0 +1,162 @@
+[
+  {
+    "cls": 1,
+    "through": 100,
+    "eligible_panels": 29,
+    "assigned_panels": 29,
+    "natural_panels": 0,
+    "pairs": 1200,
+    "unique_pairs": 1200,
+    "multiset": "0446d690622dd1f244c5eef4dfeacb4b5a2f874d000ce43dd5328d1988c41291",
+    "order": "a59248e18cd4966a4e77dfb57a2c8b88dc3b0269784d910a64f1372a421707c0",
+    "grouped_order": "33097da6c5c0182169ca9249566147de5696522b98bd9414d4904b76d3a64e57",
+    "treated_by_endpoint": {
+      "kd_via_ic50": 29
+    }
+  },
+  {
+    "cls": 1,
+    "through": 200,
+    "eligible_panels": 27,
+    "assigned_panels": 27,
+    "natural_panels": 0,
+    "pairs": 1200,
+    "unique_pairs": 1200,
+    "multiset": "151f1985ccefe249353bf364aa6a513bc8b7e3d785b672c244b8c083e8657b48",
+    "order": "78fa1f5a399d3df658d2e6a87821b3df51520c64f16f5ae266ec98a2a6c78cdd",
+    "grouped_order": "73e6679c724125781e8ce663d85bed8c9bf655f2d3a8d26b773c608b853e8f7f",
+    "treated_by_endpoint": {
+      "kd_via_ic50": 25,
+      "ic50": 2
+    }
+  },
+  {
+    "cls": 1,
+    "through": 300,
+    "eligible_panels": 30,
+    "assigned_panels": 30,
+    "natural_panels": 0,
+    "pairs": 1200,
+    "unique_pairs": 1200,
+    "multiset": "9228527788465780e68f1cab8840f5fc20b702776eb324a78fd74c1cc347d6b3",
+    "order": "5960b14bb9125daf433b8d2ed64b8b50eb63ce31b95b6acb208efad3c95d1bc6",
+    "grouped_order": "84376b978d3b5bb7a852bd63b60049f67eec2f856de8a63b987948e60a6a697a",
+    "treated_by_endpoint": {
+      "kd_via_ic50": 28,
+      "ic50": 2
+    }
+  },
+  {
+    "cls": 1,
+    "through": 400,
+    "eligible_panels": 34,
+    "assigned_panels": 34,
+    "natural_panels": 0,
+    "pairs": 1200,
+    "unique_pairs": 1200,
+    "multiset": "7150442a6b328ee2ba92dc80fa395da048c67034e095f827e547cc825de5beac",
+    "order": "3fd4fa944f5b71eedf80ae02c0cb4b3d59023b773164d5bfd452b450883a0114",
+    "grouped_order": "9b761ea0aab7bfef9dc2aa73066f8b37688f0fb6147aff7327e3faab9b78943f",
+    "treated_by_endpoint": {
+      "kd_via_ic50": 34
+    }
+  },
+  {
+    "cls": 1,
+    "through": 500,
+    "eligible_panels": 30,
+    "assigned_panels": 30,
+    "natural_panels": 0,
+    "pairs": 1200,
+    "unique_pairs": 1200,
+    "multiset": "3e8622671755c67c939a678233acfe495071052e33717e7332e347eb6909ffda",
+    "order": "4e41d13faaf72a79005ac8865f488d6c6bfcedf12255fb9c741a7dd0c12c47f9",
+    "grouped_order": "71d9a46fa1bbcc9d7c13d89f127d93b02a0970184ba0841f7eb346a10b44b28b",
+    "treated_by_endpoint": {
+      "kd_via_ic50": 28,
+      "ic50": 2
+    }
+  },
+  {
+    "cls": 2,
+    "through": 100,
+    "eligible_panels": 49,
+    "assigned_panels": 49,
+    "natural_panels": 1,
+    "pairs": 2400,
+    "unique_pairs": 2400,
+    "multiset": "9a16824dee6bc338a378d447960b338761f1d4d271b07b6fe05d259e4ff1ff65",
+    "order": "eef7c38a352937da18992ef0ec544f1390d2d18f940cac0d4abfbc57c8cc14b3",
+    "grouped_order": "95f69493e306fa737bc52abcd955c3a06a49cc704da3f18b05345061c9979abf",
+    "treated_by_endpoint": {
+      "ic50": 23,
+      "kd_via_ic50": 25,
+      "kd_via_ec50": 1
+    }
+  },
+  {
+    "cls": 2,
+    "through": 200,
+    "eligible_panels": 36,
+    "assigned_panels": 36,
+    "natural_panels": 0,
+    "pairs": 2400,
+    "unique_pairs": 2400,
+    "multiset": "815160ebbd9ef038a23db7a50654048f278e84a52f43cb5c562b1601a98faf5e",
+    "order": "24c910f96b713feb812cbb59ef3d4e18478e6a7d137e513ae26842bb225fd27f",
+    "grouped_order": "840fbdda362948ae2d54defb27472093639b7ae77aea78f5c6e30f84e6227ddb",
+    "treated_by_endpoint": {
+      "ic50": 23,
+      "kd_via_ic50": 13
+    }
+  },
+  {
+    "cls": 2,
+    "through": 300,
+    "eligible_panels": 56,
+    "assigned_panels": 56,
+    "natural_panels": 0,
+    "pairs": 2400,
+    "unique_pairs": 2400,
+    "multiset": "cc248b88531eb2cb26105c8052992d5c89d4be8919d4abe0ab505affa7c8baed",
+    "order": "4e8f07ac54bd160d09bfc01206beee9c340880cec075226b28124229457cd477",
+    "grouped_order": "5907ebc17225c86eb9f2c039019558eaa6a5cbd1f9a19a0a8166549789b05cfc",
+    "treated_by_endpoint": {
+      "kd_via_ec50": 1,
+      "ic50": 26,
+      "kd_via_ic50": 29
+    }
+  },
+  {
+    "cls": 2,
+    "through": 400,
+    "eligible_panels": 58,
+    "assigned_panels": 58,
+    "natural_panels": 0,
+    "pairs": 2400,
+    "unique_pairs": 2400,
+    "multiset": "be3303245b75da8eedd81e6623a14bd0bec8656188e5b4daa56578407ea23a87",
+    "order": "a68ef4819d7b731db3f849fe2d087d16494c9656a6f9a1cdf837138c12575179",
+    "grouped_order": "1cc48fcc42ae0611f425953e44ab9a830613e7f151ae055c6c7255cf433a250b",
+    "treated_by_endpoint": {
+      "ic50": 32,
+      "kd_via_ic50": 26
+    }
+  },
+  {
+    "cls": 2,
+    "through": 500,
+    "eligible_panels": 55,
+    "assigned_panels": 55,
+    "natural_panels": 0,
+    "pairs": 2400,
+    "unique_pairs": 2400,
+    "multiset": "72f37ee315d67f34ec93a9e11dab61397779d7dcf2c26308523d364f69167a64",
+    "order": "0856efe09d9e43341231993f664e868e2279e18df784312d645a26ddcdc144c7",
+    "grouped_order": "96a2531bd3b1222f6ca50fb74bae94bbede35ef3e4dd513e59b493a47b328ee0",
+    "treated_by_endpoint": {
+      "ic50": 30,
+      "kd_via_ic50": 25
+    }
+  }
+]

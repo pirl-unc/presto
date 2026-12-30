@@ -1,0 +1,98 @@
+{
+  "I": {
+    "all": {
+      "pairs": 6000,
+      "cells": 10114,
+      "unique_peptides": 3239,
+      "alleles": 126,
+      "methods": {
+        "kd_via_ic50/missing": 3556,
+        "kd_via_ec50/fluorescence_or_luminescence": 91,
+        "kd_via_ic50/radioactivity": 2045,
+        "ic50/fluorescence_or_luminescence": 66,
+        "ic50/radioactivity": 189,
+        "kd/fluorescence_or_luminescence": 52,
+        "kd_via_ic50/fluorescence_or_luminescence": 1
+      }
+    },
+    "treated": {
+      "pairs": 600,
+      "cells": 1183,
+      "unique_peptides": 576,
+      "alleles": 24,
+      "methods": {
+        "kd_via_ic50/radioactivity": 576,
+        "ic50/radioactivity": 24
+      }
+    },
+    "same_sample": 3823,
+    "panels": 150,
+    "by_study": {
+      "pmhc:iedb": 144,
+      "pmid:19734234": 6
+    },
+    "natural": 0,
+    "fraction_energy_removed": 0.37026177332349336,
+    "nonempty_updates": 98
+  },
+  "II": {
+    "all": {
+      "pairs": 12000,
+      "cells": 20255,
+      "unique_peptides": 3444,
+      "alleles": 75,
+      "methods": {
+        "kd_via_ic50/unknown": 6075,
+        "ic50/radioactivity": 3338,
+        "kd_via_ic50/radioactivity": 1703,
+        "kd_via_ec50/fluorescence_or_luminescence": 512,
+        "kd/radioactivity": 215,
+        "ic50/missing": 19,
+        "ic50/fluorescence_or_luminescence": 111,
+        "kd_via_ic50/fluorescence_or_luminescence": 22,
+        "ec50/fluorescence_or_luminescence": 3,
+        "kd/fluorescence_or_luminescence": 2
+      }
+    },
+    "treated": {
+      "pairs": 1016,
+      "cells": 1942,
+      "unique_peptides": 693,
+      "alleles": 27,
+      "methods": {
+        "ic50/radioactivity": 536,
+        "kd_via_ic50/radioactivity": 472,
+        "kd_via_ec50/fluorescence_or_luminescence": 8
+      }
+    },
+    "same_sample": 11477,
+    "panels": 254,
+    "by_study": {
+      "pmhc:iedb": 254
+    },
+    "natural": 1,
+    "fraction_energy_removed": 0.3816157959795777,
+    "nonempty_updates": 106
+  },
+  "filtered_II": {
+    "n": 676,
+    "any_pair": 631,
+    "any_panel": 527,
+    "alleles": 28,
+    "panel_alleles": 22
+  },
+  "historical_I": {
+    "n": 169,
+    "any_pair": 169,
+    "any_panel": 164,
+    "alleles": 25,
+    "panel_alleles": 22
+  },
+  "historical_II": {
+    "n": 1170,
+    "any_pair": 1170,
+    "any_panel": 1170,
+    "alleles": 15,
+    "panel_alleles": 15
+  }
+}
