@@ -33,7 +33,7 @@ from presto.models.presto_v8 import (
     PrestoV8Config,
     ZeroAtWTContextModulator,
 )
-from presto.training.apc_contrasts import QUANT_CONTRAST_KEY
+from presto.training.v8_helpers import QUANT_CONTRAST_KEY
 from presto.training.famo import FAMOBalancer
 from presto.training.v8_helpers import UNIFIED_FAMO_FAMILIES
 from presto.training.train_v8 import (

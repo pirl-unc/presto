@@ -33,7 +33,7 @@ from presto.data.biological_context import (
     map_perturbation_to_context as _map_perturbation_to_context,
 )
 from presto.models.presto_v8 import ContinuousAssayModulator, PrestoV8, PrestoV8Config
-from presto.training.apc_contrasts import QUANT_CONTRAST_KEY
+from presto.training.v8_helpers import QUANT_CONTRAST_KEY
 from presto.training.indirect_ms_intensity import (
     IndirectMSIntensityConfig,
     compute_v8_indirect_ms_intensity_loss,

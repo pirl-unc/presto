@@ -30,7 +30,7 @@ from presto.training.on_the_fly_decoys import OnTheFlyElutionDecoySampler
 from presto.training.train_v8 import (
     train_step_v8,
 )
-from presto.training.apc_contrasts import QUANT_CONTRAST_KEY
+from presto.training.v8_helpers import QUANT_CONTRAST_KEY
 
 
 def test_fixed_bucket_padder_alignment_and_grouping() -> None:

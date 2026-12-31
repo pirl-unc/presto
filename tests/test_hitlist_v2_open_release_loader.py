@@ -23,7 +23,7 @@ from presto.data.hitlist_v2_loader import (
     load_hitlist_v2_proteome_dict,
     load_hitlist_v2_release,
 )
-from presto.training.apc_contrasts import QUANT_CONTRAST_KEY
+from presto.training.v8_helpers import QUANT_CONTRAST_KEY
 
 
 def _make_synthetic_v2_release(root: Path, *, include_v3_cols: bool = True) -> Path:

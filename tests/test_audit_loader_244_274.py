@@ -551,7 +551,7 @@ def test_258_and_268_contrast_builder_validates_mhc_fks_and_scopes_plex_id() -> 
     assert p_valid[0].endpoint == "elution_observation"
     assert p_valid.column_pylist("mhc_class") == ["II"]
     # #268: plex_id is scoped by dataset_id so dsA::1 != dsB::1!
-    from presto.training.apc_contrasts import QUANT_CONTRAST_KEY
+    from presto.training.v8_helpers import QUANT_CONTRAST_KEY
 
     p_other = build_apc_contrast_pool_from_contrasts(
         _make_tbl([1], "dsB", "1"), mhc_by_id={1: obj}, mhc_tuple=(obj,), id_to_slot={1: 0}

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import random
-from types import SimpleNamespace
 
 import torch
 
@@ -23,7 +22,6 @@ from presto.data.modular import (
 )
 from presto.data.modular import TCellTrack
 from presto.models.presto_v8 import PrestoV8, PrestoV8Config
-from presto.training.apc_contrasts import APCContrastPool
 from presto.training.train_v8 import train_step_v8
 from presto.training.v8_helpers import apm_gene_direction
 
@@ -383,32 +381,6 @@ def test_checkpoint_vocabulary_gating_and_inhibitory_apm_polarity():
         "apc_perturbation:b2m_ko_class_ii_spared",
     }
     assert stats["unsupported_vocab:ciita_ko_class_ii_ablation"] == 1
-
-    # APCContrastPool assigns inverted sign to inhibitory HLA-DO vs positive HLA-DM
-    cfg = SimpleNamespace(
-        interventions=("knockout:HLA-DM", "overexpression:HLA-DO", "knockout:HLA-DO"),
-        cytokines=(),
-        mhc_classes=("I", "II"),
-    )
-    pool = APCContrastPool(rows, cfg)
-    dm_signs = [
-        s
-        for _, pi, _, ri, _, s in pool.yield_buckets["gene:HLA-DM"]
-        if pi == {"knockout:HLA-DM": "present"} and not ri
-    ]
-    do_ko_signs = [
-        s
-        for _, pi, _, ri, _, s in pool.yield_buckets["gene:HLA-DO"]
-        if pi == {"knockout:HLA-DO": "present"} and not ri
-    ]
-    do_oe_signs = [
-        s
-        for _, pi, _, ri, _, s in pool.yield_buckets["gene:HLA-DO"]
-        if pi == {"overexpression:HLA-DO": "present"} and not ri
-    ]
-    assert dm_signs and all(s < 0 for s in dm_signs)
-    assert do_ko_signs and all(s > 0 for s in do_ko_signs)
-    assert do_oe_signs and all(s < 0 for s in do_oe_signs)
 
 
 def test_end_to_end_presto_v8_training_with_cross_class_and_b2m_ko_counterfactuals():

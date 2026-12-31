@@ -971,9 +971,10 @@ def summarize_batch_input_output_coverage(
     indirect_summary: dict[str, int] = {}
     if indirect_ms_batch is not None:
         for attr in (
-            "offset_tobit_samples",
+            "within_sample_groups",
             "bulk_same_protein_pairs",
             "mhc_same_protein_pairs",
+            "within_sample_pairs",
             "double_diff_quads",
             "asymmetric_lod_pairs",
         ):
@@ -982,11 +983,15 @@ def summarize_batch_input_output_coverage(
                 indirect_summary[f"ms_{attr}"] = len(val)
     if indirect_assay_batch is not None:
         for attr in (
-            "processing_same_substrate_groups",
+            "processing_groups",
+            "processing_same_substrate_pairs",
+            "processing_within_sample_pairs",
             "processing_double_diff_quads",
-            "yeast_samples",
+            "yeast_groups",
+            "yeast_within_sample_pairs",
             "yeast_double_diff_quads",
-            "nk_samples",
+            "nk_groups",
+            "nk_within_sample_pairs",
             "nk_double_diff_quads",
         ):
             val = getattr(indirect_assay_batch, attr, None)

@@ -484,6 +484,65 @@ def test_runner_allocator_dedup_indirect_streams_and_bulk_floor() -> None:
     assert cov["input_coverage"]["ms_assay"] == 1
     assert cov["endpoint_counts"]["elution_observation"] == 1
 
+    # Verify indirect MS and assay batch telemetry counts match actual dataclass field names
+    from presto.data.indirect_assay_pairs import IndirectAssayBatch, IndirectAssayGroupBatch
+    from presto.data.ms_intensity_pairs import IndirectMSIntensityBatch, WithinSampleGroupBatch
+
+    ims_b = IndirectMSIntensityBatch(
+        within_sample_groups=(WithinSampleGroupBatch(1, "log10_intensity", ()),)
+    )
+    ias_b = IndirectAssayBatch(
+        processing_groups=(IndirectAssayGroupBatch("processing", 1, "log10", ()),),
+        yeast_groups=(IndirectAssayGroupBatch("yeast", 2, "zscore", ()),),
+        nk_groups=(IndirectAssayGroupBatch("nk", 3, "zscore", ()),),
+    )
+    cov_ind = summarize_batch_input_output_coverage(
+        [], indirect_ms_batch=ims_b, indirect_assay_batch=ias_b
+    )
+    assert cov_ind["indirect_batches"]["ms_within_sample_groups"] == 1
+    assert cov_ind["indirect_batches"]["assay_processing_groups"] == 1
+    assert cov_ind["indirect_batches"]["assay_yeast_groups"] == 1
+    assert cov_ind["indirect_batches"]["assay_nk_groups"] == 1
+
+
+def test_run_id_auto_hashes_all_hparams_and_ignores_runtime_knobs() -> None:
+    """Every non-default model/loss/data flag changes run_id; infra knobs do not."""
+    from presto.scripts.runplz_presto_v6 import (
+        _run_presto_v6_defaults,
+        build_run_id_extra_config,
+        resolve_run_identity,
+    )
+
+    defaults = _run_presto_v6_defaults()
+    shard_dirs = {"corpus": "/out/c", "wave11": "/out/w11", "is_unified": True}
+    arch_dims = {"d_model": 128, "n_layers": 2, "n_heads": 4, "d_ff": 256}
+
+    def _rid(**overrides: object) -> str:
+        params = dict(defaults)
+        params.update(overrides)
+        extra = build_run_id_extra_config(
+            params, v8_q0_arch="sliding_softpocket_fixed", shard_dirs=shard_dirs, defaults=defaults
+        )
+        return resolve_run_identity("arm", "M_5.3M", arch_dims, 42, extra_config=extra)
+
+    base = _rid()
+    # Runtime / infra knobs MUST NOT alter run_id
+    assert (
+        _rid(eval_every_steps=100, use_torch_compile=True, sync_volume=False, use_fp16_amp=False)
+        == base
+    )
+    # Previously omitted active hparams MUST produce distinct run_ids
+    for flag, val in (
+        ("direct_pocket_bilinear", True),
+        ("indirect_ms_offset_tobit_weight", 0.25),
+        ("indirect_yeast_rank_weight", 0.15),
+        ("boost_cls2_ba", True),
+        ("coreceptor_swap_weight", 0.20),
+        ("max_reference_year", 2023),
+        ("fast_peptide_ms_weight", 0.50),
+    ):
+        assert _rid(**{flag: val}) != base, f"Flag {flag} failed to affect run_id!"
+
 
 def test_biologist_friendly_properties_and_output_aliases() -> None:
     model = _tiny_v8()

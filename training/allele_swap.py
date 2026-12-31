@@ -21,13 +21,8 @@ from dataclasses import dataclass
 from functools import lru_cache
 import random
 import threading
-from typing import Any
 
-import torch
-from torch.nn import functional as F
-
-from ..data.modular import MHCInput, Observation
-from ..data.modular import il_key
+from ..data.modular import MHCInput, Observation, il_key
 
 _AA20 = frozenset("ACDEFGHIKLMNPQRSTVWY")
 
@@ -316,58 +311,3 @@ def flatten_allele_swap_pairs(
         spans.append((grp.mhc_class, offset, offset + length))
         offset += length
     return flat_pairs, spans
-
-
-def allele_swap_loss(
-    model,
-    groups: Sequence[AlleleSwapGroup],
-    *,
-    temperature: float = 0.5,
-    precomputed_outputs=None,
-    defer_sync: bool = False,
-) -> tuple[torch.Tensor | None, dict[str, Any]]:
-    """Compute class-balanced shift-invariant InfoNCE over pure pMHC binding scores."""
-    if not groups:
-        return None, {}
-    if temperature <= 0:
-        raise ValueError("allele_swap temperature must be positive")
-
-    flat_pairs, spans = flatten_allele_swap_pairs(groups)
-
-    # Pure calibrated binding scores (lower = tighter binding, exact 0.0 processing/MS)
-    if precomputed_outputs is not None:
-        binding_scores = torch.stack([pred.value for pred in precomputed_outputs])
-    else:
-        binding_scores = model.score_binding_pairs(flat_pairs)
-    by_cls_losses: dict[str, list[torch.Tensor]] = {"I": [], "II": []}
-    by_cls_acc: dict[str, list[torch.Tensor]] = {"I": [], "II": []}
-    zero_target = torch.zeros(1, dtype=torch.long, device=binding_scores.device)
-
-    for mhc_class, start, end in spans:
-        logits = (-binding_scores[start:end].float()) / float(temperature)
-        by_cls_losses[mhc_class].append(F.cross_entropy(logits.unsqueeze(0), zero_target))
-        with torch.no_grad():
-            by_cls_acc[mhc_class].append((logits.argmax() == 0).float())
-
-    cls_means: list[torch.Tensor] = []
-    stats: dict[str, Any] = {
-        "allele_swap_groups": float(len(groups)),
-        "allele_swap_queries": float(len(flat_pairs)),
-    }
-    for mhc_class in ("I", "II"):
-        if by_cls_losses[mhc_class]:
-            m_loss = torch.stack(by_cls_losses[mhc_class]).mean()
-            cls_means.append(m_loss)
-            top1_t = torch.stack(by_cls_acc[mhc_class]).mean()
-            stats[f"allele_swap_loss_{mhc_class}"] = (
-                m_loss.detach() if defer_sync else float(m_loss.detach())
-            )
-            stats[f"allele_swap_top1_{mhc_class}"] = (
-                top1_t.detach() if defer_sync else float(top1_t.detach())
-            )
-            stats[f"allele_swap_groups_{mhc_class}"] = float(len(by_cls_losses[mhc_class]))
-    if not cls_means:
-        return None, {}
-    total = torch.stack(cls_means).mean()
-    stats["allele_swap_loss"] = total.detach() if defer_sync else float(total.detach())
-    return total, stats

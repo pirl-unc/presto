@@ -51,7 +51,6 @@ from ..models.presto_v8 import (
 )
 from ..models.v8_config import resolve_row_immune_species
 from .allele_swap import AlleleSwapGroup, flatten_allele_swap_pairs
-from .apc_contrasts import QUANT_CONTRAST_KEY
 from .famo import FAMOBalancer
 from .teacher_distill import TeacherDistillRecord, compute_v8_teacher_distill_loss
 from .v8_helpers import (
@@ -63,6 +62,7 @@ from .v8_helpers import (
     _STABILITY_CELSIUS_SCALE,
     _STABILITY_EPS,
     _TAP_QUANT_EPS,
+    QUANT_CONTRAST_KEY,
     UNIFIED_FAMO_FAMILIES,
     _count_eligible_infonce_bags,
     _count_eligible_pair_groups,
@@ -926,6 +926,43 @@ def _pack_v8_atomic_microbatches(
     return chunks
 
 
+def _compute_shared_bank_elution_terms(
+    pos_mu: torch.Tensor,
+    sb_out: Mapping[str, torch.Tensor],
+    *,
+    neg_focal_gamma: float,
+    elution_listwise_weight: float,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Compute shared-bank negative BCE sum and optional listwise InfoNCE (Phase-A & Phase-B)."""
+    neg_mu = sb_out["neg_obs_logits"].float()
+    valid_sb = sb_out["pos_neg_valid"]
+    w_neg_sb = sb_out["pos_neg_weight"].to(dtype=neg_mu.dtype)
+    neg_bce_sb = F.binary_cross_entropy_with_logits(
+        neg_mu, torch.zeros_like(neg_mu), reduction="none"
+    )
+    if neg_focal_gamma > 0.0:
+        neg_prob_sb = torch.sigmoid(neg_mu.detach()).clamp_min(1e-4)
+        neg_bce_sb = neg_bce_sb * (neg_prob_sb ** float(neg_focal_gamma))
+    valid_f_sb = valid_sb.to(dtype=neg_mu.dtype)
+    k_neg_sb = max(1, int(neg_mu.size(1)))
+    sb_bce_scale = 8.0 / max(8.0, float(k_neg_sb))
+    neg_bce_sum = (neg_bce_sb * w_neg_sb * valid_f_sb * sb_bce_scale).sum()
+    sb_infonce: torch.Tensor | None = None
+    if elution_listwise_weight > 0.0:
+        has_any_sb = valid_sb.any(dim=1)
+        if bool(has_any_sb.any().item()):
+            all_logits_sb = torch.cat(
+                [pos_mu.float().unsqueeze(1), neg_mu.masked_fill(~valid_sb, -1e4)],
+                dim=1,
+            )
+            sel_l = all_logits_sb[has_any_sb].float()
+            sb_infonce = F.cross_entropy(
+                sel_l,
+                torch.zeros(sel_l.size(0), dtype=torch.long, device=sel_l.device),
+            ).to(dtype=pos_mu.dtype)
+    return neg_bce_sum, sb_infonce
+
+
 def _compute_v8_chunk(
     model: PrestoV8,
     rows: Sequence[Observation],
@@ -1512,36 +1549,17 @@ def _compute_v8_chunk(
                 sb_scores_out.append(sb_out["pair_max_pres_logit"])
             pos_idx_sb = sb_out["pos_row_indices"]
             pos_mu_sb = mu.index_select(0, pos_idx_sb)
-            neg_mu_sb = sb_out["neg_obs_logits"].float()
-            valid_sb = sb_out["pos_neg_valid"]
-            w_neg_sb = sb_out["pos_neg_weight"].to(dtype=neg_mu_sb.dtype)
-            neg_bce_sb = F.binary_cross_entropy_with_logits(
-                neg_mu_sb, torch.zeros_like(neg_mu_sb), reduction="none"
+            sb_neg_bce_sum, sb_infonce = _compute_shared_bank_elution_terms(
+                pos_mu_sb,
+                sb_out,
+                neg_focal_gamma=neg_focal_gamma,
+                elution_listwise_weight=elution_listwise_weight,
             )
-            if neg_focal_gamma > 0.0:
-                neg_prob_sb = torch.sigmoid(neg_mu_sb.detach()).clamp_min(1e-4)
-                neg_bce_sb = neg_bce_sb * (neg_prob_sb ** float(neg_focal_gamma))
-            valid_f_sb = valid_sb.to(dtype=neg_mu_sb.dtype)
-            k_neg_sb = max(1, int(neg_mu_sb.size(1)))
-            sb_bce_scale = 8.0 / max(8.0, float(k_neg_sb))
-            sb_w_eff = w_neg_sb * valid_f_sb * sb_bce_scale
-            sb_neg_bce_sum = (neg_bce_sb * sb_w_eff).sum()
             eff_denom = max(1e-6, float(plan.elut_w_eff))
             e_loss = ((bce * w_t).sum() + sb_neg_bce_sum) / eff_denom
-            if elution_listwise_weight > 0.0:
-                has_any_sb = valid_sb.any(dim=1)
-                if bool(has_any_sb.any().item()):
-                    all_logits_sb = torch.cat(
-                        [pos_mu_sb.unsqueeze(1), neg_mu_sb.masked_fill(~valid_sb, -1e4)],
-                        dim=1,
-                    )
-                    sel_l = all_logits_sb[has_any_sb].float()
-                    sb_infonce = F.cross_entropy(
-                        sel_l,
-                        torch.zeros(sel_l.size(0), dtype=torch.long, device=dev),
-                    ).to(dtype=dt)
-                    e_loss = e_loss + float(elution_listwise_weight) * sb_infonce
-                    metric_tensors["loss_sb_infonce"] = sb_infonce
+            if sb_infonce is not None:
+                e_loss = e_loss + float(elution_listwise_weight) * sb_infonce.to(dtype=dt)
+                metric_tensors["loss_sb_infonce"] = sb_infonce.to(dtype=dt)
         else:
             eff_elut_d = plan.elut_w_eff if plan.elut_w_eff > 0.0 else plan.elut_w
             e_loss = _weighted_sum_over(bce, w_t, eff_elut_d)
@@ -2301,36 +2319,13 @@ def v8_stage_grad_norms(model: PrestoV8) -> dict[str, float]:
     return {f"grad_{k}": round(math.sqrt(v), 4) for k, v in sums.items()}
 
 
-def compute_v8_allele_swap_loss(
-    model: PrestoV8,
-    groups: Sequence[AlleleSwapGroup],
+def _score_allele_swap_kd(
+    kd: torch.Tensor,
+    spans: Sequence[tuple[str, int, int]],
     *,
-    temperature: float = 0.50,
-    margin: float = 1.5,
-    preencoded: tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]] | None = None,
-    defer_metric_sync: bool = False,
+    temperature: float,
+    margin: float,
 ) -> tuple[torch.Tensor | None, dict[str, Any]]:
-    """Bounded pure-Q0 cross-allele binding margin contrast for ``PrestoV8``."""
-    if not groups:
-        return None, {}
-    flat_pairs, spans = flatten_allele_swap_pairs(groups)
-    if not flat_pairs:
-        return None, {}
-    pep_seqs: list[str] = []
-    aux_seqs: list[str] = []
-    pair_tuples: list[tuple[str, str, str, bool | None]] = []
-    for pep, mhc, _ in flat_pairs:
-        pep_seqs.append(pep)
-        if model.groove_surface_encoder is None:
-            aux_seqs.extend((mhc.groove1, mhc.groove2))
-        pair_tuples.append((pep, mhc.groove1, mhc.groove2, mhc.grooves_on_same_chain))
-    if preencoded is not None:
-        enc_pooled, enc_states = preencoded
-    else:
-        enc_pooled, enc_states = model._encode_all(pep_seqs, aux_seqs=aux_seqs)
-    q0 = model._encode_binding_pairs(pair_tuples, enc_pooled, enc_states)
-    kd, _ = model.canonical_kd_from_q0(q0)
-
     temp = max(float(temperature), 1e-4)
     by_cls: dict[str, list[torch.Tensor]] = {"I": [], "II": []}
     for cls_k, s0, s1 in spans:
@@ -2339,7 +2334,6 @@ def compute_v8_allele_swap_loss(
         gap = kd[s0 + 1 : s1] - kd[s0]
         loss_g = (temp * F.softplus((float(margin) - gap) / temp)).mean()
         by_cls.setdefault(cls_k, []).append(loss_g)
-
     cls_means: list[torch.Tensor] = []
     met: dict[str, Any] = {}
     for cls_k in ("I", "II"):
@@ -2352,71 +2346,37 @@ def compute_v8_allele_swap_loss(
         return None, {}
     loss = torch.stack(cls_means).mean()
     met["loss_allele_swap"] = loss.detach()
-    return loss, _finalize_aux_metrics(met, defer_metric_sync=defer_metric_sync)
+    return loss, met
 
 
-def compute_v8_nested_consistency_loss(
-    model: PrestoV8,
-    sister_pairs: Sequence[tuple[Observation, Observation]],
+def _score_nested_consistency_kd(
+    kd: torch.Tensor,
+    reg_info: Any,
     *,
+    pep_lens: Sequence[int],
+    deltas: Sequence[int],
+    pair_ids: Sequence[int] | None = None,
     kd_weight: float = 1.0,
     register_kl_weight: float = 1.0,
-    preencoded: tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]] | None = None,
-    defer_metric_sync: bool = False,
 ) -> tuple[torch.Tensor | None, dict[str, Any]]:
-    """Asymmetric stop-grad nested-set ``Kd`` + shifted-register KL consistency.
-
-    Stopping gradient on the shorter (more core-localized) sister prevents Siamese collapse
-    while transferring both binding affinity (``kd_long -> kd_short.detach()``) AND the exact
-    shifted binding-register posterior (``KL(p_short_shifted.detach() || p_long)``) whenever
-    ``short_pep`` occurs as a contiguous substring inside ``long_pep``.
-    """
-    if not sister_pairs:
-        return None, {}
-    pep_seqs: list[str] = []
-    aux_seqs: list[str] = []
-    pair_tuples: list[tuple[str, str, str, bool | None]] = []
-    deltas: list[int] = []
-    for obs_a, obs_b in sister_pairs:
-        if not obs_a.mhc or not obs_b.mhc:
-            continue
-        short_obs, long_obs = (
-            (obs_a, obs_b) if len(obs_a.peptide) <= len(obs_b.peptide) else (obs_b, obs_a)
-        )
-        ms, ml = short_obs.mhc[0], long_obs.mhc[0]
-        pep_seqs.extend((short_obs.peptide, long_obs.peptide))
-        if model.groove_surface_encoder is None:
-            aux_seqs.extend((ms.groove1, ms.groove2, ml.groove1, ml.groove2))
-        pair_tuples.append((short_obs.peptide, ms.groove1, ms.groove2, ms.grooves_on_same_chain))
-        pair_tuples.append((long_obs.peptide, ml.groove1, ml.groove2, ml.grooves_on_same_chain))
-        deltas.append(long_obs.peptide.find(short_obs.peptide))
-    if not pair_tuples:
-        return None, {}
-    if preencoded is not None:
-        enc_pooled, enc_states = preencoded
-    else:
-        enc_pooled, enc_states = model._encode_all(pep_seqs, aux_seqs=aux_seqs)
-    q0 = model._encode_binding_pairs(pair_tuples, enc_pooled, enc_states)
-    kd, _ = model.canonical_kd_from_q0(q0)
     dev, dt = kd.device, kd.dtype
-
     parts: list[torch.Tensor] = []
     met: dict[str, Any] = {}
     if float(kd_weight) > 0.0:
-        kd_short = kd[0::2].detach()
-        kd_long = kd[1::2]
-        kd_loss = F.smooth_l1_loss(kd_long, kd_short, beta=0.25)
+        kd_loss = F.smooth_l1_loss(kd[1::2], kd[0::2].detach(), beta=0.25)
         parts.append(float(kd_weight) * kd_loss)
         met["loss_nested_kd"] = kd_loss.detach()
 
-    ri = q0.get("reg_info")
-    if float(register_kl_weight) > 0.0 and isinstance(ri, dict):
-        role_m = ri.get("role_marginals")
+    if float(register_kl_weight) > 0.0 and isinstance(reg_info, Mapping):
+        role_m = reg_info.get("role_marginals")
         if isinstance(role_m, torch.Tensor) and role_m.ndim == 3 and role_m.size(2) >= 2:
-            # Zero-sync 100% GPU-resident shift-KL directly on dense P1 marginals (G3/G4)!
-            p1_all = role_m[:, :, 1].float().clamp_min(1e-8)  # (2M, max_L)
+            if pair_ids is not None:
+                role_m = role_m.index_select(
+                    0, torch.tensor(pair_ids, dtype=torch.long, device=dev)
+                )
+            p1_all = role_m[:, :, 1].float().clamp_min(1e-8)
             max_l = int(p1_all.size(1))
-            lens_t = torch.tensor([len(p[0]) for p in pair_tuples], dtype=torch.long, device=dev)
+            lens_t = torch.tensor(pep_lens, dtype=torch.long, device=dev)
             n_starts_all = (lens_t - lens_t.clamp(max=9) + 1).clamp(min=1, max=max(1, max_l))
             pos_g = torch.arange(max_l, dtype=torch.long, device=dev).unsqueeze(0)
             valid_all = (pos_g < n_starts_all.unsqueeze(1)).float()
@@ -2424,12 +2384,12 @@ def compute_v8_nested_consistency_loss(
             p1_norm = p1_norm / p1_norm.sum(dim=1, keepdim=True).clamp_min(1e-8)
             log_p1 = p1_norm.clamp_min(1e-8).log()
 
-            p_short = p1_norm[0::2].detach()  # (M, max_L)
-            log_p_long = log_p1[1::2]  # (M, max_L)
-            n_st_s = n_starts_all[0::2]  # (M,)
-            n_st_l = n_starts_all[1::2]  # (M,)
-            deltas_t = torch.tensor(deltas, dtype=torch.long, device=dev)  # (M,)
-            shifted = pos_g + deltas_t.unsqueeze(1)  # (M, max_L)
+            p_short = p1_norm[0::2].detach()
+            log_p_long = log_p1[1::2]
+            n_st_s = n_starts_all[0::2]
+            n_st_l = n_starts_all[1::2]
+            deltas_t = torch.tensor(deltas, dtype=torch.long, device=dev)
+            shifted = pos_g + deltas_t.unsqueeze(1)
             overlap = (
                 (deltas_t >= 0).unsqueeze(1)
                 & (pos_g < n_st_s.unsqueeze(1))
@@ -2438,7 +2398,7 @@ def compute_v8_nested_consistency_loss(
             )
             ov_f = overlap.float()
             p_s_ov = p_short * ov_f
-            mass_s = p_s_ov.sum(dim=1)  # (M,)
+            mass_s = p_s_ov.sum(dim=1)
             valid_m = (mass_s >= 0.25).float()
             q_s = p_s_ov / mass_s.clamp_min(1e-6).unsqueeze(1)
             gathered_log_l = log_p_long.gather(1, shifted.clamp(0, max_l - 1))
@@ -2448,31 +2408,54 @@ def compute_v8_nested_consistency_loss(
                 .clamp_min(0.0)
             )
             n_valid = valid_m.sum()
-            reg_kl_loss: torch.Tensor = ((kl_vec * valid_m).sum() / n_valid.clamp_min(1.0)).to(
-                dtype=dt
-            )
+            reg_kl_loss = ((kl_vec * valid_m).sum() / n_valid.clamp_min(1.0)).to(dtype=dt)
             parts.append(reg_kl_loss * float(register_kl_weight))
             met["loss_nested_reg_kl"] = reg_kl_loss.detach()
             met["nested_reg_kl_pairs"] = n_valid.detach()
         else:
-            cand_probs: torch.Tensor = ri["cand_probs"]
-            cand_log_probs: torch.Tensor = ri["cand_log_probs"]
-            rp_l = ri["cand_pair_ids"].detach().cpu().tolist()
-            rs_l = ri["cand_starts"].detach().cpu().tolist()
-            rl_l = ri["cand_lens"].detach().cpu().tolist()
+            cand_probs: torch.Tensor = reg_info["cand_probs"]
+            cand_log_probs: torch.Tensor = reg_info["cand_log_probs"]
+            c_pi_t: torch.Tensor = reg_info["cand_pair_ids"]
             by_pair: dict[int, list[tuple[int, int, int]]] = {}
             exact_idx: dict[tuple[int, int, int], int] = {}
-            for ci, (pi_v, st_v, ln_v) in enumerate(zip(rp_l, rs_l, rl_l, strict=True)):
-                by_pair.setdefault(int(pi_v), []).append((int(st_v), int(ln_v), ci))
-                exact_idx[(int(pi_v), int(st_v), int(ln_v))] = ci
+            if pair_ids is not None:
+                target_pis_t = torch.tensor(sorted(set(pair_ids)), dtype=torch.long, device=dev)
+                sel_ci_t = torch.nonzero(torch.isin(c_pi_t, target_pis_t), as_tuple=False).squeeze(
+                    -1
+                )
+                if sel_ci_t.numel() > 0:
+                    ri_meta = (
+                        torch.stack(
+                            [
+                                sel_ci_t,
+                                c_pi_t.index_select(0, sel_ci_t),
+                                reg_info["cand_starts"].index_select(0, sel_ci_t),
+                                reg_info["cand_lens"].index_select(0, sel_ci_t),
+                            ],
+                            dim=1,
+                        )
+                        .detach()
+                        .cpu()
+                        .tolist()
+                    )
+                    for ci, pi_v, st_v, ln_v in ri_meta:
+                        by_pair.setdefault(int(pi_v), []).append((int(st_v), int(ln_v), int(ci)))
+                        exact_idx[(int(pi_v), int(st_v), int(ln_v))] = int(ci)
+            else:
+                rp_l = c_pi_t.detach().cpu().tolist()
+                rs_l = reg_info["cand_starts"].detach().cpu().tolist()
+                rl_l = reg_info["cand_lens"].detach().cpu().tolist()
+                for ci, (pi_v, st_v, ln_v) in enumerate(zip(rp_l, rs_l, rl_l, strict=True)):
+                    by_pair.setdefault(int(pi_v), []).append((int(st_v), int(ln_v), ci))
+                    exact_idx[(int(pi_v), int(st_v), int(ln_v))] = ci
 
             kl_terms: list[torch.Tensor] = []
             kl_masks: list[torch.Tensor] = []
             for j, delta in enumerate(deltas):
                 if delta < 0:
                     continue
-                s_pi = 2 * j
-                l_pi = 2 * j + 1
+                s_pi = pair_ids[2 * j] if pair_ids is not None else 2 * j
+                l_pi = pair_ids[2 * j + 1] if pair_ids is not None else 2 * j + 1
                 s_cis: list[int] = []
                 l_cis: list[int] = []
                 for st_s, ln_s, ci_s in by_pair.get(s_pi, ()):
@@ -2505,6 +2488,125 @@ def compute_v8_nested_consistency_loss(
         return None, {}
     loss = torch.stack(parts).sum()
     met["loss_nested_consistency"] = loss.detach()
+    return loss, met
+
+
+def _score_quant_allele_diff_kd(
+    kd: torch.Tensor,
+    target_diffs: Sequence[float],
+    cls_tags: Sequence[str],
+    *,
+    huber_beta: float = 0.5,
+    rank_weight: float = 0.30,
+    rank_margin: float = 0.25,
+) -> tuple[torch.Tensor | None, dict[str, Any]]:
+    dev, dt = kd.device, kd.dtype
+    d_pred = (kd[0::2] - kd[1::2]).float()
+    d_tgt = torch.tensor(target_diffs, device=dev, dtype=torch.float32)
+    huber_v = F.smooth_l1_loss(d_pred, d_tgt, reduction="none", beta=float(huber_beta))
+    rank_v = F.softplus(float(rank_margin) - torch.sign(d_tgt) * d_pred)
+    per_pair = huber_v + float(rank_weight) * rank_v
+    cls_losses: list[torch.Tensor] = []
+    met: dict[str, Any] = {"quant_allele_diff_pairs": float(len(target_diffs))}
+    for ck in ("I", "II"):
+        idxs = [i for i, t in enumerate(cls_tags) if t == ck]
+        if not idxs:
+            continue
+        ii = torch.tensor(idxs, dtype=torch.long, device=dev)
+        cl = per_pair.index_select(0, ii).mean()
+        cls_losses.append(cl)
+        dp_c = d_pred.index_select(0, ii).detach()
+        dt_c = d_tgt.index_select(0, ii)
+        met[f"loss_quant_allele_diff_{ck}"] = cl.detach()
+        met[f"quant_allele_diff_sign_acc_{ck}"] = ((dp_c * dt_c) > 0.0).float().mean()
+        met[f"quant_allele_diff_mae_{ck}"] = (dp_c - dt_c).abs().mean()
+    if not cls_losses:
+        return None, {}
+    loss = torch.stack(cls_losses).mean().to(dtype=dt)
+    met["loss_quant_allele_diff"] = loss.detach()
+    return loss, met
+
+
+def compute_v8_allele_swap_loss(
+    model: PrestoV8,
+    groups: Sequence[AlleleSwapGroup],
+    *,
+    temperature: float = 0.50,
+    margin: float = 1.5,
+    preencoded: tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]] | None = None,
+    defer_metric_sync: bool = False,
+) -> tuple[torch.Tensor | None, dict[str, Any]]:
+    """Bounded pure-Q0 cross-allele binding margin contrast for ``PrestoV8``."""
+    if not groups:
+        return None, {}
+    flat_pairs, spans = flatten_allele_swap_pairs(groups)
+    if not flat_pairs:
+        return None, {}
+    pep_seqs: list[str] = []
+    aux_seqs: list[str] = []
+    pair_tuples: list[tuple[str, str, str, bool | None]] = []
+    for pep, mhc, _ in flat_pairs:
+        pep_seqs.append(pep)
+        if model.groove_surface_encoder is None:
+            aux_seqs.extend((mhc.groove1, mhc.groove2))
+        pair_tuples.append((pep, mhc.groove1, mhc.groove2, mhc.grooves_on_same_chain))
+    enc_pooled, enc_states = (
+        preencoded if preencoded is not None else model._encode_all(pep_seqs, aux_seqs=aux_seqs)
+    )
+    q0 = model._encode_binding_pairs(pair_tuples, enc_pooled, enc_states)
+    kd, _ = model.canonical_kd_from_q0(q0)
+    loss, met = _score_allele_swap_kd(kd, spans, temperature=temperature, margin=margin)
+    if loss is None:
+        return None, {}
+    return loss, _finalize_aux_metrics(met, defer_metric_sync=defer_metric_sync)
+
+
+def compute_v8_nested_consistency_loss(
+    model: PrestoV8,
+    sister_pairs: Sequence[tuple[Observation, Observation]],
+    *,
+    kd_weight: float = 1.0,
+    register_kl_weight: float = 1.0,
+    preencoded: tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]] | None = None,
+    defer_metric_sync: bool = False,
+) -> tuple[torch.Tensor | None, dict[str, Any]]:
+    """Asymmetric stop-grad nested-set ``Kd`` + shifted-register KL consistency."""
+    if not sister_pairs:
+        return None, {}
+    pep_seqs: list[str] = []
+    aux_seqs: list[str] = []
+    pair_tuples: list[tuple[str, str, str, bool | None]] = []
+    deltas: list[int] = []
+    for obs_a, obs_b in sister_pairs:
+        if not obs_a.mhc or not obs_b.mhc:
+            continue
+        short_obs, long_obs = (
+            (obs_a, obs_b) if len(obs_a.peptide) <= len(obs_b.peptide) else (obs_b, obs_a)
+        )
+        ms, ml = short_obs.mhc[0], long_obs.mhc[0]
+        pep_seqs.extend((short_obs.peptide, long_obs.peptide))
+        if model.groove_surface_encoder is None:
+            aux_seqs.extend((ms.groove1, ms.groove2, ml.groove1, ml.groove2))
+        pair_tuples.append((short_obs.peptide, ms.groove1, ms.groove2, ms.grooves_on_same_chain))
+        pair_tuples.append((long_obs.peptide, ml.groove1, ml.groove2, ml.grooves_on_same_chain))
+        deltas.append(long_obs.peptide.find(short_obs.peptide))
+    if not pair_tuples:
+        return None, {}
+    enc_pooled, enc_states = (
+        preencoded if preencoded is not None else model._encode_all(pep_seqs, aux_seqs=aux_seqs)
+    )
+    q0 = model._encode_binding_pairs(pair_tuples, enc_pooled, enc_states)
+    kd, _ = model.canonical_kd_from_q0(q0)
+    loss, met = _score_nested_consistency_kd(
+        kd,
+        q0.get("reg_info"),
+        pep_lens=[len(p[0]) for p in pair_tuples],
+        deltas=deltas,
+        kd_weight=kd_weight,
+        register_kl_weight=register_kl_weight,
+    )
+    if loss is None:
+        return None, {}
     return loss, _finalize_aux_metrics(met, defer_metric_sync=defer_metric_sync)
 
 
@@ -2518,12 +2620,7 @@ def compute_v8_quant_allele_diff_loss(
     preencoded: tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]] | None = None,
     defer_metric_sync: bool = False,
 ) -> tuple[torch.Tensor | None, dict[str, Any]]:
-    """Direct cross-allele quantitative Δlog10(Kd) supervision on shared peptides.
-
-    Cancels peptide baseline and assay intercept identically to 0 while supervising canonical
-    ``q0["log10_kd"]`` directly (blocking ``aff_assay_offset(z_mhc)`` shortcutting!) so 100% of
-    the gradient flows into polymorphic peptide-pocket interactions (e.g. β57/β71/β86).
-    """
+    """Direct cross-allele quantitative Δlog10(Kd) supervision on shared peptides."""
     if not quant_allele_diff_pairs:
         return None, {}
     pep_seqs: list[str] = []
@@ -2548,39 +2645,21 @@ def compute_v8_quant_allele_diff_loss(
         cls_tags.append("II" if _row_is_class_ii(obs_a) else "I")
     if not pair_tuples:
         return None, {}
-
-    if preencoded is not None:
-        enc_pooled, enc_states = preencoded
-    else:
-        enc_pooled, enc_states = model._encode_all(pep_seqs, aux_seqs=aux_seqs)
+    enc_pooled, enc_states = (
+        preencoded if preencoded is not None else model._encode_all(pep_seqs, aux_seqs=aux_seqs)
+    )
     q0 = model._encode_binding_pairs(pair_tuples, enc_pooled, enc_states)
     kd, _ = model.canonical_kd_from_q0(q0)
-    dev, dt = kd.device, kd.dtype
-
-    d_pred = (kd[0::2] - kd[1::2]).float()
-    d_tgt = torch.tensor(target_diffs, device=dev, dtype=torch.float32)
-    huber_v = F.smooth_l1_loss(d_pred, d_tgt, reduction="none", beta=float(huber_beta))
-    rank_v = F.softplus(float(rank_margin) - torch.sign(d_tgt) * d_pred)
-    per_pair = huber_v + float(rank_weight) * rank_v
-
-    cls_losses: list[torch.Tensor] = []
-    met: dict[str, Any] = {"quant_allele_diff_pairs": float(len(target_diffs))}
-    for ck in ("I", "II"):
-        idxs = [i for i, t in enumerate(cls_tags) if t == ck]
-        if not idxs:
-            continue
-        ii = torch.tensor(idxs, dtype=torch.long, device=dev)
-        cl = per_pair.index_select(0, ii).mean()
-        cls_losses.append(cl)
-        dp_c = d_pred.index_select(0, ii).detach()
-        dt_c = d_tgt.index_select(0, ii)
-        met[f"loss_quant_allele_diff_{ck}"] = cl.detach()
-        met[f"quant_allele_diff_sign_acc_{ck}"] = ((dp_c * dt_c) > 0.0).float().mean()
-        met[f"quant_allele_diff_mae_{ck}"] = (dp_c - dt_c).abs().mean()
-    if not cls_losses:
+    loss, met = _score_quant_allele_diff_kd(
+        kd,
+        target_diffs,
+        cls_tags,
+        huber_beta=huber_beta,
+        rank_weight=rank_weight,
+        rank_margin=rank_margin,
+    )
+    if loss is None:
         return None, {}
-    loss = torch.stack(cls_losses).mean().to(dtype=dt)
-    met["loss_quant_allele_diff"] = loss.detach()
     return loss, _finalize_aux_metrics(met, defer_metric_sync=defer_metric_sync)
 
 
@@ -2601,13 +2680,7 @@ def _compute_v8_fused_binding_contrasts(
     allele_swap_margin: float = 1.5,
     defer_metric_sync: bool = True,
 ) -> tuple[list[torch.Tensor], list[dict[str, Any]]]:
-    """Fuse QAD, nested-set consistency, and allele-swap into ONE collated binding pass.
-
-    Deduplicates every ``(peptide, groove1, groove2, same_chain)`` across all three contrast
-    objectives, pre-collates sequence buckets & LRU-cached IMGT groove alignments, runs ONE
-    ``_encode_all_collated`` + ONE ``_encode_binding_pairs`` + ONE ``canonical_kd_from_q0``,
-    and computes exact-parity losses for each active objective.
-    """
+    """Fuse QAD, nested-set consistency, and allele-swap into ONE collated binding pass."""
     from ..data.tensor_batch import collate_binding_pairs_only
 
     pair_to_uid: dict[tuple[str, str, str, bool | None], int] = {}
@@ -2621,7 +2694,6 @@ def _compute_v8_fused_binding_contrasts(
             unique_pairs.append(pk)
         return uid
 
-    # 1. Collect QAD pairs
     qad_uids: list[int] = []
     qad_target_diffs: list[float] = []
     qad_cls_tags: list[str] = []
@@ -2643,7 +2715,6 @@ def _compute_v8_fused_binding_contrasts(
             qad_target_diffs.append(float(ya - yb))
             qad_cls_tags.append("II" if _row_is_class_ii(obs_a) else "I")
 
-    # 2. Collect nested-set sister pairs
     nest_uids: list[int] = []
     nest_pep_lens: list[int] = []
     nest_deltas: list[int] = []
@@ -2664,7 +2735,6 @@ def _compute_v8_fused_binding_contrasts(
             nest_pep_lens.extend((len(short_obs.peptide), len(long_obs.peptide)))
             nest_deltas.append(long_obs.peptide.find(short_obs.peptide))
 
-    # 3. Collect allele-swap pairs
     aswap_uids: list[int] = []
     aswap_spans: list[tuple[str, int, int]] = []
     if allele_swap_groups and allele_swap_weight > 0.0:
@@ -2688,188 +2758,47 @@ def _compute_v8_fused_binding_contrasts(
         unique_pairs, enc_pooled, enc_states, collated_binding=bind_dev
     )
     kd_u, _ = model.canonical_kd_from_q0(q0)
-    dt = kd_u.dtype
 
     weighted_losses: list[torch.Tensor] = []
     metrics_list: list[dict[str, Any]] = []
 
-    # Score QAD
     if qad_uids:
         kd_q = kd_u.index_select(0, torch.tensor(qad_uids, dtype=torch.long, device=dev))
-        d_pred = (kd_q[0::2] - kd_q[1::2]).float()
-        d_tgt = torch.tensor(qad_target_diffs, device=dev, dtype=torch.float32)
-        huber_v = F.smooth_l1_loss(
-            d_pred, d_tgt, reduction="none", beta=float(quant_allele_diff_beta)
+        qdl, met_q = _score_quant_allele_diff_kd(
+            kd_q,
+            qad_target_diffs,
+            qad_cls_tags,
+            huber_beta=quant_allele_diff_beta,
+            rank_weight=quant_allele_diff_rank_weight,
         )
-        rank_v = F.softplus(0.25 - torch.sign(d_tgt) * d_pred)
-        per_pair = huber_v + float(quant_allele_diff_rank_weight) * rank_v
-        cls_losses: list[torch.Tensor] = []
-        met_q: dict[str, Any] = {"quant_allele_diff_pairs": float(len(qad_target_diffs))}
-        for ck in ("I", "II"):
-            idxs = [i for i, t in enumerate(qad_cls_tags) if t == ck]
-            if not idxs:
-                continue
-            ii = torch.tensor(idxs, dtype=torch.long, device=dev)
-            cl = per_pair.index_select(0, ii).mean()
-            cls_losses.append(cl)
-            dp_c = d_pred.index_select(0, ii).detach()
-            dt_c = d_tgt.index_select(0, ii)
-            met_q[f"loss_quant_allele_diff_{ck}"] = cl.detach()
-            met_q[f"quant_allele_diff_sign_acc_{ck}"] = ((dp_c * dt_c) > 0.0).float().mean()
-            met_q[f"quant_allele_diff_mae_{ck}"] = (dp_c - dt_c).abs().mean()
-        if cls_losses:
-            qdl = torch.stack(cls_losses).mean().to(dtype=dt)
-            met_q["loss_quant_allele_diff"] = qdl.detach()
+        if qdl is not None:
             weighted_losses.append((float(quant_allele_diff_weight) * qdl).float())
             metrics_list.append(_finalize_aux_metrics(met_q, defer_metric_sync=defer_metric_sync))
 
-    # Score nested-set consistency
     if nest_uids:
-        nest_idx_t = torch.tensor(nest_uids, dtype=torch.long, device=dev)
-        kd_n = kd_u.index_select(0, nest_idx_t)
-        parts_n: list[torch.Tensor] = []
-        met_n: dict[str, Any] = {}
-        if float(nested_kd_weight) > 0.0:
-            kd_short = kd_n[0::2].detach()
-            kd_long = kd_n[1::2]
-            kd_loss = F.smooth_l1_loss(kd_long, kd_short, beta=0.25)
-            parts_n.append(float(nested_kd_weight) * kd_loss)
-            met_n["loss_nested_kd"] = kd_loss.detach()
-        ri = q0.get("reg_info")
-        if float(nested_register_kl_weight) > 0.0 and isinstance(ri, dict):
-            role_m = ri.get("role_marginals")
-            if isinstance(role_m, torch.Tensor) and role_m.ndim == 3 and role_m.size(2) >= 2:
-                p1_all = role_m.index_select(0, nest_idx_t)[:, :, 1].float().clamp_min(1e-8)
-                max_l = int(p1_all.size(1))
-                lens_t = torch.tensor(nest_pep_lens, dtype=torch.long, device=dev)
-                n_starts_all = (lens_t - lens_t.clamp(max=9) + 1).clamp(min=1, max=max(1, max_l))
-                pos_g = torch.arange(max_l, dtype=torch.long, device=dev).unsqueeze(0)
-                valid_all = (pos_g < n_starts_all.unsqueeze(1)).float()
-                p1_norm = p1_all * valid_all
-                p1_norm = p1_norm / p1_norm.sum(dim=1, keepdim=True).clamp_min(1e-8)
-                log_p1 = p1_norm.clamp_min(1e-8).log()
-
-                p_short = p1_norm[0::2].detach()
-                log_p_long = log_p1[1::2]
-                n_st_s = n_starts_all[0::2]
-                n_st_l = n_starts_all[1::2]
-                deltas_t = torch.tensor(nest_deltas, dtype=torch.long, device=dev)
-                shifted = pos_g + deltas_t.unsqueeze(1)
-                overlap = (
-                    (deltas_t >= 0).unsqueeze(1)
-                    & (pos_g < n_st_s.unsqueeze(1))
-                    & (shifted >= 0)
-                    & (shifted < n_st_l.unsqueeze(1))
-                )
-                ov_f = overlap.float()
-                p_s_ov = p_short * ov_f
-                mass_s = p_s_ov.sum(dim=1)
-                valid_m = (mass_s >= 0.25).float()
-                q_s = p_s_ov / mass_s.clamp_min(1e-6).unsqueeze(1)
-                gathered_log_l = log_p_long.gather(1, shifted.clamp(0, max_l - 1))
-                kl_vec = (
-                    (q_s * (q_s.clamp_min(1e-8).log() - gathered_log_l) * ov_f)
-                    .sum(dim=1)
-                    .clamp_min(0.0)
-                )
-                n_valid = valid_m.sum()
-                reg_kl_loss = ((kl_vec * valid_m).sum() / n_valid.clamp_min(1.0)).to(dtype=dt)
-                parts_n.append(reg_kl_loss * float(nested_register_kl_weight))
-                met_n["loss_nested_reg_kl"] = reg_kl_loss.detach()
-                met_n["nested_reg_kl_pairs"] = n_valid.detach()
-            else:
-                cand_probs: torch.Tensor = ri["cand_probs"]
-                cand_log_probs: torch.Tensor = ri["cand_log_probs"]
-                c_pi_t = ri["cand_pair_ids"]
-                target_pis_t = torch.tensor(sorted(set(nest_uids)), dtype=torch.long, device=dev)
-                sel_ci_t = torch.nonzero(torch.isin(c_pi_t, target_pis_t), as_tuple=False).squeeze(
-                    -1
-                )
-                by_pair: dict[int, list[tuple[int, int, int]]] = {}
-                exact_idx: dict[tuple[int, int, int], int] = {}
-                if sel_ci_t.numel() > 0:
-                    ri_meta = (
-                        torch.stack(
-                            [
-                                sel_ci_t,
-                                c_pi_t.index_select(0, sel_ci_t),
-                                ri["cand_starts"].index_select(0, sel_ci_t),
-                                ri["cand_lens"].index_select(0, sel_ci_t),
-                            ],
-                            dim=1,
-                        )
-                        .detach()
-                        .cpu()
-                        .tolist()
-                    )
-                    for ci, pi_v, st_v, ln_v in ri_meta:
-                        by_pair.setdefault(int(pi_v), []).append((int(st_v), int(ln_v), int(ci)))
-                        exact_idx[(int(pi_v), int(st_v), int(ln_v))] = int(ci)
-
-                kl_terms: list[torch.Tensor] = []
-                kl_masks: list[torch.Tensor] = []
-                for j, delta in enumerate(nest_deltas):
-                    if delta < 0:
-                        continue
-                    s_pi = nest_uids[2 * j]
-                    l_pi = nest_uids[2 * j + 1]
-                    s_cis: list[int] = []
-                    l_cis: list[int] = []
-                    for st_s, ln_s, ci_s in by_pair.get(s_pi, ()):
-                        ci_l = exact_idx.get((l_pi, st_s + delta, ln_s))
-                        if ci_l is not None:
-                            s_cis.append(ci_s)
-                            l_cis.append(ci_l)
-                    if not s_cis:
-                        continue
-                    p_s = cand_probs.index_select(
-                        0, torch.tensor(s_cis, dtype=torch.long, device=dev)
-                    ).detach()
-                    mass_s = p_s.sum()
-                    valid_m = (mass_s >= 0.25).to(dtype=torch.float32)
-                    q_s = p_s / mass_s.clamp_min(1e-6)
-                    log_p_l = cand_log_probs.index_select(
-                        0, torch.tensor(l_cis, dtype=torch.long, device=dev)
-                    )
-                    kl_j = (q_s * (q_s.clamp_min(1e-8).log() - log_p_l)).sum().clamp_min(0.0)
-                    kl_terms.append(kl_j * valid_m)
-                    kl_masks.append(valid_m)
-                if kl_terms:
-                    n_valid = torch.stack(kl_masks).sum()
-                    reg_kl_loss = (torch.stack(kl_terms).sum() / n_valid.clamp_min(1.0)).to(
-                        dtype=dt
-                    )
-                    parts_n.append(float(nested_register_kl_weight) * reg_kl_loss)
-                    met_n["loss_nested_reg_kl"] = reg_kl_loss.detach()
-                    met_n["nested_reg_kl_pairs"] = n_valid.detach()
-        if parts_n:
-            nl = torch.stack(parts_n).sum()
-            met_n["loss_nested_consistency"] = nl.detach()
+        kd_n = kd_u.index_select(0, torch.tensor(nest_uids, dtype=torch.long, device=dev))
+        nl, met_n = _score_nested_consistency_kd(
+            kd_n,
+            q0.get("reg_info"),
+            pep_lens=nest_pep_lens,
+            deltas=nest_deltas,
+            pair_ids=nest_uids,
+            kd_weight=nested_kd_weight,
+            register_kl_weight=nested_register_kl_weight,
+        )
+        if nl is not None:
             weighted_losses.append((float(nested_consistency_weight) * nl).float())
             metrics_list.append(_finalize_aux_metrics(met_n, defer_metric_sync=defer_metric_sync))
 
-    # Score allele-swap
     if aswap_uids:
         kd_a = kd_u.index_select(0, torch.tensor(aswap_uids, dtype=torch.long, device=dev))
-        temp = max(float(allele_swap_temperature), 1e-4)
-        by_cls: dict[str, list[torch.Tensor]] = {"I": [], "II": []}
-        for cls_k, s0, s1 in aswap_spans:
-            if s1 - s0 < 2:
-                continue
-            gap = kd_a[s0 + 1 : s1] - kd_a[s0]
-            loss_g = (temp * F.softplus((float(allele_swap_margin) - gap) / temp)).mean()
-            by_cls.setdefault(cls_k, []).append(loss_g)
-        cls_means: list[torch.Tensor] = []
-        met_a: dict[str, Any] = {}
-        for cls_k in ("I", "II"):
-            if by_cls[cls_k]:
-                cm = torch.stack(by_cls[cls_k]).mean()
-                cls_means.append(cm)
-                met_a[f"allele_swap_groups_{cls_k}"] = float(len(by_cls[cls_k]))
-                met_a[f"loss_allele_swap_{cls_k}"] = cm.detach()
-        if cls_means:
-            al = torch.stack(cls_means).mean()
-            met_a["loss_allele_swap"] = al.detach()
+        al, met_a = _score_allele_swap_kd(
+            kd_a,
+            aswap_spans,
+            temperature=allele_swap_temperature,
+            margin=allele_swap_margin,
+        )
+        if al is not None:
             weighted_losses.append((float(allele_swap_weight) * al).float())
             metrics_list.append(_finalize_aux_metrics(met_a, defer_metric_sync=defer_metric_sync))
 
@@ -4387,37 +4316,16 @@ def train_step_v8(
                     execution_plan=exec_plan,
                 )
                 pos_mu_sb: torch.Tensor = pos_out_sb["primary_mu"].float()
-                neg_mu_sb: torch.Tensor = sb_out["neg_obs_logits"].float()
-                valid_sb: torch.Tensor = sb_out["pos_neg_valid"]
-                w_neg_sb = sb_out["pos_neg_weight"].to(dtype=neg_mu_sb.dtype)
-                neg_bce_sb = F.binary_cross_entropy_with_logits(
-                    neg_mu_sb, torch.zeros_like(neg_mu_sb), reduction="none"
+                sb_neg_bce_sum, sb_infonce_val = _compute_shared_bank_elution_terms(
+                    pos_mu_sb,
+                    sb_out,
+                    neg_focal_gamma=neg_focal_gamma,
+                    elution_listwise_weight=elution_listwise_weight,
                 )
-                if neg_focal_gamma > 0.0:
-                    neg_prob_sb = torch.sigmoid(neg_mu_sb.detach()).clamp_min(1e-4)
-                    neg_bce_sb = neg_bce_sb * (neg_prob_sb ** float(neg_focal_gamma))
-                valid_f_sb = valid_sb.to(dtype=neg_mu_sb.dtype)
-                k_neg_sb = max(1, int(neg_mu_sb.size(1)))
-                sb_bce_scale = 8.0 / max(8.0, float(k_neg_sb))
-                sb_w_eff = w_neg_sb * valid_f_sb * sb_bce_scale
                 eff_denom_sb = max(1e-6, float(plan.elut_w_eff))
-                sb_elut_loss = (neg_bce_sb * sb_w_eff).sum() / eff_denom_sb
-                sb_infonce_val: torch.Tensor | None = None
-                if elution_listwise_weight > 0.0:
-                    has_any_sb = valid_sb.any(dim=1)
-                    if bool(has_any_sb.any().item()):
-                        all_logits_sb = torch.cat(
-                            [pos_mu_sb.unsqueeze(1), neg_mu_sb.masked_fill(~valid_sb, -1e4)],
-                            dim=1,
-                        )
-                        sel_l = all_logits_sb[has_any_sb].float()
-                        sb_infonce_val = F.cross_entropy(
-                            sel_l,
-                            torch.zeros(sel_l.size(0), dtype=torch.long, device=sel_l.device),
-                        ).to(dtype=pos_mu_sb.dtype)
-                        sb_elut_loss = (
-                            sb_elut_loss + float(elution_listwise_weight) * sb_infonce_val
-                        )
+                sb_elut_loss = sb_neg_bce_sum / eff_denom_sb
+                if sb_infonce_val is not None:
+                    sb_elut_loss = sb_elut_loss + float(elution_listwise_weight) * sb_infonce_val
                 sb_weighted = float(w_elut_sb) * sb_elut_loss
             _backward(sb_weighted)
             agg["loss_elution"] = agg.get("loss_elution", 0.0) + float(sb_elut_loss.detach().item())

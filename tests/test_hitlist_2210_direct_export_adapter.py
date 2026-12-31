@@ -22,7 +22,7 @@ from presto.data.corpus_loader import (
 )
 from presto.data.modular import MHCInput
 from presto.models.presto_v8 import PrestoV8, PrestoV8Config
-from presto.training.apc_contrasts import QUANT_CONTRAST_KEY
+from presto.training.v8_helpers import QUANT_CONTRAST_KEY
 from presto.training.train_v8 import train_step_v8
 
 _G1 = "GSHSMRYFDTAVSRPGRGEPRFIAVGYVDDTQFVRFDSDAASPRGEPRAPWVEQEGPEYWDRETQKYKRQAQTDRVSLRNLRGYYNQSEA"

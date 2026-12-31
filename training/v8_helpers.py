@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import replace
-import hashlib
 import math
 from typing import Any, Sequence
 
 import torch
 from torch.nn import functional as F
 
-from ..data.assay_measurement import observation_method
 from ..data.ectodomain import resolve_receptor
 from ..data.modular import (
     Component,
@@ -58,122 +56,15 @@ UNIFIED_FAMO_FAMILIES: tuple[str, ...] = (
     "apc_contrast",
 )
 
-# Repertoire trimmers/editors remodel specificity rather than collapsing bulk surface yield.
-REPERTOIRE_EDITOR_APM_GENES = frozenset({"ERAP1", "ERAP2", "TAPBPL", "TAPBPR"})
-
 # Canonical inhibitory / negative-regulator APM genes whose overexpression suppresses
 # canonical antigen presentation and whose knockout relieves suppression (HLA-DO, USP7).
 INHIBITORY_APM_GENES = frozenset({"HLA-DO", "HLA-DOA", "HLA-DOB", "USP7"})
-
-ASSAY_CELL_FIELDS = (
-    "endpoint",
-    "mhc_class",
-    "source",
-    "study",
-    "preparation",
-    "mechanism",
-    "detector",
-    "mhc_key",
-)
 
 
 def apm_gene_direction(gene: str) -> float:
     """Return +1.0 for presentation-supporting APM genes, -1.0 for inhibitory regulators."""
     norm = gene.strip().upper().replace("_", "-")
     return -1.0 if norm in INHIBITORY_APM_GENES else 1.0
-
-
-_APM_GENE_STEPS: dict[str, tuple[str, ...]] = {
-    "PSMB5": ("c_cleavage",),
-    "PSMB8": ("c_cleavage",),
-    "PSMB9": ("c_cleavage",),
-    "PSMB10": ("c_cleavage",),
-    "PSME1": ("c_cleavage",),
-    "PSME2": ("c_cleavage",),
-    "TAP1": ("transport",),
-    "TAP2": ("transport",),
-    "ERAP1": ("n_trimming",),
-    "ERAP2": ("n_trimming",),
-    "TAPBP": ("loading",),
-    "CALR": ("loading",),
-    "CANX": ("loading",),
-    "PDIA3": ("loading",),
-    "GANAB": ("loading",),
-    "SPPL3": ("loading",),
-    "TAPBPL": ("loading",),
-    "IRF2": ("other_apm",),
-    "B2M": ("class_i_gate",),
-    "NLRC5": ("class_i_gate",),
-    "CIITA": ("class_ii_gate",),
-    "CD74": ("class_ii_gate", "class_ii_loading"),
-    "CTSS": ("class_ii_cleavage", "xp_cleavage"),
-    "CTSL": ("class_ii_cleavage",),
-    "CTSB": ("class_ii_cleavage",),
-    "LGMN": ("class_ii_cleavage",),
-    "IFI30": ("class_ii_cleavage",),
-    "HLA_DM": ("class_ii_loading",),
-    "HLA_DO": ("class_ii_loading",),
-    "CYBB": ("xp_cleavage",),
-    "SEC22B": ("xp_transfer",),
-    "SEC61": ("xp_transfer",),
-    "BATF3": ("xp_transfer",),
-}
-_PATHWAY_STEPS: dict[str, tuple[str, ...]] = {
-    "class_i": ("c_cleavage", "n_trimming", "transport", "loading", "class_i_gate", "other_apm"),
-    "class_ii": ("class_ii_gate", "class_ii_cleavage", "class_ii_loading"),
-    "cross_presentation": ("xp_cleavage", "xp_transfer", "transport", "c_cleavage"),
-}
-
-
-def factor_classes(name: str) -> tuple[str, ...]:
-    """Direct pathway scope; unclassified exposures retain both class routes."""
-    target = name.split(":", 1)[-1].split(":", 1)[0].upper().replace("-", "_")
-    target = {"TAPBPR": "TAPBPL", "ERAAP": "ERAP1", "GILT": "IFI30"}.get(target, target)
-    if target in {"HLA_A", "HLA_B", "HLA_C", "HLA_E", "HLA_F", "HLA_G"}:
-        return ("I",)
-    if target.startswith(
-        ("HLA_DRA", "HLA_DRB", "HLA_DPA", "HLA_DPB", "HLA_DQA", "HLA_DQB", "HLA_DM", "HLA_DO")
-    ):
-        return ("II",)
-    if target == "TAX1BP1":
-        return ("I", "II")
-    if target not in _APM_GENE_STEPS:
-        return ("I", "II")
-    steps = set(_APM_GENE_STEPS[target])
-    result = tuple(
-        c
-        for c, p in (("I", "class_i"), ("II", "class_ii"))
-        if steps.intersection(_PATHWAY_STEPS[p])
-    )
-    return result or ("I", "II")
-
-
-def study_of(provenance: dict[str, Any]) -> Any:
-    """Source-defined study identity; None when the row does not declare one."""
-    raw = provenance.get("raw_record", {})
-    return provenance.get("study_id") or raw.get("pmid") or raw.get("reference_iri") or None
-
-
-def assay_allele_key(row: Observation) -> tuple[str, ...] | None:
-    """A resolved single-pMHC assay cell; unknown methods/ambiguous MHCs are excluded."""
-    study, method = study_of(row.provenance), observation_method(row)
-    if study is None or not method.usable or len(row.mhc) != 1:
-        return None
-    mhc = row.mhc[0]
-    mhc_class = mhc.class_override or mhc.mhc_class
-    if mhc_class not in ("I", "II"):
-        return None
-    mhc_key = hashlib.sha256((mhc.groove1 + "|" + mhc.groove2).encode()).hexdigest()
-    return (
-        row.endpoint,
-        mhc_class,
-        row.source,
-        str(study),
-        method.preparation,
-        method.mechanism,
-        method.detector,
-        mhc_key,
-    )
 
 
 def _canonical_param_name(name: str) -> str:
@@ -715,10 +606,8 @@ class AdaptiveMicrobatchController:
 
 
 __all__ = [
-    "ASSAY_CELL_FIELDS",
     "INHIBITORY_APM_GENES",
     "QUANT_CONTRAST_KEY",
-    "REPERTOIRE_EDITOR_APM_GENES",
     "UNIFIED_FAMO_FAMILIES",
     "AdaptiveMicrobatchController",
     "EMA",
@@ -746,9 +635,6 @@ __all__ = [
     "_study_scope_key",
     "_weighted_sum_over",
     "apm_gene_direction",
-    "assay_allele_key",
-    "factor_classes",
     "is_unit_suspect_stability_row",
     "observation_target",
-    "study_of",
 ]

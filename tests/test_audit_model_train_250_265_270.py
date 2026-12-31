@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import replace
 import inspect
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -21,11 +20,6 @@ from presto.models.presto_v8 import (
     decode_binding_register,
 )
 from presto.models.presto_v8_ensemble import PrestoV8Ensemble
-from presto.training.apc_contrasts import (
-    QUANT_CONTRAST_KEY,
-    APCContrastPool,
-    apc_contrast_loss,
-)
 from presto.training.train_v8 import _score_apc_contrast_from_batch, train_step_v8
 
 
@@ -753,33 +747,6 @@ def test_audit_268_apc_contrast_dataset_and_mode_scoping() -> None:
     l_same_group = _run(("ds0", "ds0"), ("1", "1"), studies=("st_a", "st_a"))
     assert l_same_group == pytest.approx(0.5, abs=1e-6)
 
-    # APCPerturbationContrastIndex also scopes quant_buckets by dataset/study/calibration_mode
-    idx_rows = [
-        Observation(
-            observation_id=f"c{i}",
-            source=f"ds{i}",
-            endpoint="elution_observation",
-            peptide="NLVPMVATV",
-            mhc=(_dummy_mhc(),),
-            value=1.0,
-            unit="binary",
-            split="train",
-            provenance={
-                QUANT_CONTRAST_KEY: {
-                    "dataset_id": f"ds{i}",
-                    "plex_id": "1",
-                    "calibration_mode": "dia_lfq_relative",
-                    "target_log2_fc": 2.0,
-                }
-            },
-        )
-        for i in range(2)
-    ]
-    pool = APCContrastPool(
-        idx_rows, SimpleNamespace(mhc_classes=("I", "II"), interventions=(), cytokines=())
-    )
-    assert len(pool.quant_buckets) == 2
-
 
 # ---------------------------------------------------------------------------
 # #269: Zero-weight exclusion, zero gradient, and fractional weight policy
@@ -917,69 +884,6 @@ def test_audit_269_apc_contrast_zero_weight_exclusion_and_fractional_policy() ->
     le2, _ = _score_apc_contrast_from_batch(d_eps2, r_eps2, m_eps2)
     assert le1 is not None and le2 is not None
     assert abs(float(le1.item()) - float(le2.item())) < 1e-4
-
-    # 5. Also verify apc_contrast_loss in training/apc_contrasts.py excludes zero-weight entries
-    dummy_row = Observation("r", "same", "elution_observation", peptide="AAAAAAA")
-
-    def _run_apc_loss(w_zero_fc: float):
-        vals = torch.tensor([0.5, 0.0, -0.5, 0.0, 3.0, 0.0], requires_grad=True)
-
-        def _fake_model(batch):
-            return [SimpleNamespace(value=vals[i]) for i in range(len(batch))]
-
-        q_draws = [
-            (
-                dummy_row,
-                dummy_row,
-                2.0,
-                "1",
-                {
-                    "dataset_id": "same",
-                    "calibration_mode": "dia_lfq_relative",
-                    "weight": 1.0,
-                },
-            ),
-            (
-                dummy_row,
-                dummy_row,
-                -1.0,
-                "1",
-                {
-                    "dataset_id": "same",
-                    "calibration_mode": "dia_lfq_relative",
-                    "weight": 1.0,
-                },
-            ),
-            (
-                dummy_row,
-                dummy_row,
-                w_zero_fc,
-                "1",
-                {
-                    "dataset_id": "same",
-                    "calibration_mode": "dia_lfq_relative",
-                    "weight": 0.0,
-                },
-            ),
-        ]
-        loss, _ = apc_contrast_loss(
-            _fake_model,
-            (),
-            (),
-            quant_draws=q_draws,
-            quant_weight=1.0,
-            quant_rank_weight=0.5,
-        )
-        assert loss is not None
-        loss.backward()
-        assert vals.grad is not None
-        return float(loss.item()), vals.grad.detach().clone()
-
-    la, ga = _run_apc_loss(2.0)
-    lb, gb = _run_apc_loss(-4.0)
-    assert la == pytest.approx(lb, abs=1e-6)
-    assert float(ga[4].abs()) == 0.0 and float(ga[5].abs()) == 0.0
-    assert float(gb[4].abs()) == 0.0 and float(gb[5].abs()) == 0.0
 
 
 # ---------------------------------------------------------------------------
