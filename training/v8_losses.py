@@ -960,6 +960,7 @@ def _compute_v8_chunk(
         collated=collated_batch,
         return_shared_bank_cache=shared_bank_batch is not None,
         return_aux_cache=return_aux_cache,
+        execution_plan=execution_plan,
     )
     if main_out_ref is not None:
         main_out_ref.append(b)
@@ -1708,11 +1709,11 @@ def _compute_v8_chunk(
         )
         total = total + dw * dock_contrib
 
-    # Unthrottled direct MS physics gradient onto parameter-disjoint ms_backbone (0 Q0/Q3 leak!)
+    # Unthrottled direct MS physics gradient onto isolated MS encoder/adapter (0 flyability leak!)
     if (
         float(ms_physics_direct_weight) > 0.0
         and "ms_detect" in fam_contribs
-        and bool(model.config.dedicated_ms_encoder)
+        and bool(model.config.has_isolated_ms_flyability)
     ):
         total = total + float(ms_physics_direct_weight) * fam_contribs["ms_detect"]
 

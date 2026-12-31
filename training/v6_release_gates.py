@@ -290,7 +290,29 @@ def run_v6_mechanistic_audit(
             "dPres_II_IFNG": round(ko_surf["cls2_ifng"] - ko_surf["cls2_wt"], 4),
         }
 
-        # 5. Distinct T-cell functional assay ranking check (Codex 4C)
+        # 5. Distinct T-cell functional assay ranking check (Codex 4C, n=30 diverse peptides)
+        tc_extra_peps = (
+            "FMYSDFHFI",
+            "FLWGPRALV",
+            "GLCTLVAML",
+            "KLGGALQAK",
+            "LLFGYPVYV",
+            "RLRAEAQVK",
+            "SLFNTVATL",
+            "VLFGLGFAI",
+            "YLDWLGMEV",
+            "ALWGPDPAAA",
+            "KVAELVHFL",
+            "IMDQVPFSV",
+            "SLLMWITQV",
+            "KASEKIFYV",
+            "NLVPMVATVA",
+            "GILGFVFTLT",
+            "RMFPNAPYL",
+            "VLQELNVTV",
+            "CLGGLLTMV",
+            "FLPSDFFPSV",
+        )
         tc_panel = [
             Observation(
                 observation_id=f"tc_rank:{i}",
@@ -301,7 +323,7 @@ def run_v6_mechanistic_audit(
                 context=Context(delivery="endogenous"),
                 split="validation",
             )
-            for i, pep in enumerate((*cys_peps, *nocys_peps))
+            for i, pep in enumerate((*cys_peps, *nocys_peps, *tc_extra_peps))
         ]
         b_tc = model.forward_batch(tc_panel, compute_receptors=False)
         tv = b_tc["q5_cands"]["tcell_values"]
@@ -375,13 +397,17 @@ def run_v6_mechanistic_audit(
         c2_pres_d = float(np.mean(flk_pres[o2 + n2 : o2 + 2 * n2] - flk_pres[o2 : o2 + n2]))
         c2_phys_d = float(np.mean(flk_phys[o2 + n2 : o2 + 2 * n2] - flk_phys[o2 : o2 + n2]))
         flank_max_abs = max(abs(c1_pres_d), abs(c1_phys_d), abs(c2_pres_d), abs(c2_phys_d))
+        # One-sided shortcut check: stripping native flanks must NOT boost presentation/physics
+        # (a negative delta when removing native cathepsin/proteasome flanks is real biology!).
+        flank_max_pos = max(0.0, c1_pres_d, c1_phys_d, c2_pres_d, c2_phys_d)
         flank_canary = {
             "cls1_pres_no_minus_with": round(c1_pres_d, 4),
             "cls1_phys_no_minus_with": round(c1_phys_d, 4),
             "cls2_pres_no_minus_with": round(c2_pres_d, 4),
             "cls2_phys_no_minus_with": round(c2_phys_d, 4),
             "max_abs_shift": round(flank_max_abs, 4),
-            "pass": bool(flank_max_abs < 0.25),
+            "max_pos_shift": round(flank_max_pos, 4),
+            "pass": bool(flank_max_pos < 0.25),
         }
 
         return {

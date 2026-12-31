@@ -1,3 +1,16 @@
+# 2026-12-31 Wave G Pre-Relaunch P0/P1 Code Audit Fixes & Clean Full-Epoch Hitlist v20 Relaunch
+
+Spec: [2026-12-31_wave-g-p0-p1-fixes-and-relaunch.md](../experiments/agents/antigravity/plans/2026-12-31_wave-g-p0-p1-fixes-and-relaunch.md)
+
+- [x] **Step 1 — Delete Running Wave G H100 VMs (`presto-wg-g0..g3-20261231`):** Cleanly deleted all 4 running Flex-Start H100 VMs (~45 min spent, saving ~40 H100-hours).
+- [x] **Step 2 — Adversarial Code Verification & Upfront Spec:** Verified every line of all 10 P0/P1 bugs + 4 P2/P3 fixes against live Hitlist `v20` and `PrestoV8` parameter/compile audits; authored upfront spec.
+- [x] **Step 3 — Fix P0 Model, Loss & Data Bugs (#1–#8):** Fix `aux_every_k_steps=2` VDJdb BCE leak / `0.5×` APC / FAMO absent drift / `allele_swap_pool`; fix `D_D2` + `tcr_pep_attn` train/eval parity & T-cell pair scoping; fix `M2b_bag` copy-number conservation + decoy locus detach + unattenuated KO shift + diploid hard-neg scaling + register calibration; fix Østerbye microarray `log10(1+x)` transform + FAMO cap; remove `state_mod` Class II KO constant collapse (`F.layer_norm` gene-grounded) + fix causality checks; fix `D_B3` `ms_physics_direct_weight` + `ms_adapter.` routing + DIA-DDA stem detach; exclude PDB priors & 11 zero-init 2D gates from Muon.
+- [x] **Step 4 — Fix P1 Throughput, Compile, Crash & Resume Bugs (#9–#10):** Fix OOM peak-VRAM reset inside retry loop + 3-stage OOM ladder (`sb_skip_ckpt → oom_backoff_level → micro_cap`) + wire `BindingComputePolicy` into `q0_sliding_head`/`pfr_rim_attn` + H100 M+Conformer `mb=1` knot; isolate 8 compiled `nn.Sequential` Frame-1 code objects + raise Dynamo limits to `128` + run in-loop eval under BF16 autocast + add fused `FastRMSNorm`; fix Phase-B thermal OOB guard, volatile `continuation_fingerprint` keys, thread-safe `charge_dropout_p`, `nonms_cap_idxs` I/L holdout, and `v8_stage_grad_norms`.
+- [x] **Step 5 — Add Regression Tests & Run `./lint.sh` + `./test.sh`:** Added `tests/test_wave_g_p0_p1_fixes.py` (`9/9` passed), verified `./lint.sh` (`819` files, `0` warnings/errors), and full `./test.sh -q` (`460 passed, 0 failed` in `95.03s`).
+- [ ] **Step 6 — Commit & Relaunch Clean Wave G (`G0`–`G3`, 2,400 Steps, Hitlist v20, GCP H100s):** Close out aborted `0800` attempt README, create fresh Wave G experiment directory with clean GCS prefix (zero stale snapshot reuse), package & launch all 4 Flex-Start H100 arms, and verify live boot + early step telemetry.
+
+---
+
 # 2026-12-30 Phase 4 — v19-Only Data Layer, `train_v8` Split, Negative Consolidation & Wave M/D/F Winner Freeze
 
 Spec: [2026-12-30_phase4-v19-only-split-and-winner-freeze.md](../experiments/agents/antigravity/plans/2026-12-30_phase4-v19-only-split-and-winner-freeze.md)
@@ -13394,3 +13407,93 @@ The initial serial test run during the concurrent Wave J edits had 1,279 passes 
 - [x] Verify and document discriminating follow-ups, limitations and reproducible results.
 
 **Review.** [Report](../experiments/2026-12-29_2220_codex_hitlist-affinity-audit/README.md) reconciles 107,108 source IDs. The repeated CPU run gave identical score and subgroup ledgers. Lint passed and 1,352 tests passed. Preserve the native control pending migration and independent replication.
+
+## 2026-12-30 Codex · Presto consolidation and Hitlist v20 issue audit
+
+Audit the active checkout at `507fdad2` for one supported model, one training entry point
+and faithful use of the Hitlist v20 release. Deliver actionable GitHub issues. Keep frozen
+experiments, existing local changes, runtime code and datasets intact. Use source inspection,
+release metadata, and synthetic unit fixtures. Do not open canonical TEST or launch training.
+
+- [x] Compare the current branch, public issues and active PRs. Locate v20 and establish its actual schema and required inputs.
+- [x] Trace model construction, public configuration, CLI defaults, checkpoint loading and installed documentation. Identify redundant paths and dead options.
+- [x] Trace release admission, splits, sampling, collation, label masks and loss dispatch. Check suspected failures with minimal synthetic cases and distinguish unverified risks.
+- [x] Run `./lint.sh` and `./test.sh`, investigate relevant failures and review the working tree.
+- [x] Deduplicate, file and read back scoped issues with evidence, priorities and acceptance tests. Record the review here.
+- [x] Follow up on the concurrent schema-12 regression test. Use exact array comparisons
+  for the four intensity and rank arrays if still needed. Preserve the fixture, loader
+  and other ongoing edits, then recheck the loader, cache and eligibility tests.
+
+**Review.** Filed and read back [tracker #314](https://github.com/pirl-unc/presto/issues/314)
+and its 14 implementation issues (#300–313). The tracker sequences validation and
+cache correctness, a single model factory and trainer, then removal of unused paths
+and obsolete instructions. Findings refer to `507fdad2`. Synthetic cases and read-only
+v20 TRAIN projections (Hitlist 2.248.0, schema 12) identified 39,033 candidate array
+holdouts before run-specific filters and a reproducible DIA/DDA fallback overlap.
+These checks do not establish effects on past runs. No job was submitted or canonical
+TEST data accessed.
+
+The initial lint run passed and the full suite passed 431 tests. Concurrent changes
+arrived during the audit. With the newer code, mocked help made zero calls, seven
+steps reached the stub, both XS widths were 64, and the indirect sampler admitted
+two rows in the synthetic case. A case-sensitive dataset exclusion still gave 11
+cached rows versus 7 fresh. Added that regression to [#301](https://github.com/pirl-unc/presto/issues/301).
+
+Fixed ambiguous NumPy array assertions and formatted the new schema-12 test.
+All 17 focused tests and the test file's Ruff checks passed. The latest repository
+lint run reported four E501 lines in concurrent edits to `data/hitlist_v2_loader.py`
+and `training/train_config.py`. Left runtime edits to their authors.
+
+## 2026-12-31 · Storage triage and Hitlist test writes
+
+- [x] Check free space, APFS, temporary data, caches, releases and worktrees.
+- [x] Locate the active writer. Clean only verified, unused Hitlist scratch files.
+- [x] Replace the full-corpus test cache and second export in Hitlist, preserving
+  the data checks and grouping the fixture on one worker. See the detailed plan
+  in Hitlist tasks/todo.md and [#1868](https://github.com/pirl-unc/hitlist/issues/1868).
+- [x] Measure isolated test storage, recheck free space and record limitations.
+
+### Review
+
+Removed a closed pytest Arrow export (9,145,885,386 bytes), an orphaned
+Hitlist contributor database (5,391,372,288 bytes) and three abandoned
+pytest runs (374,014,388 bytes). Together they accounted for 13.89 GiB.
+No process needed to be stopped. Kept release bundles, staging inputs and
+existing worktrees. Hitlist releases v15–19 occupied about 6.9 GiB, and
+26 linked worktrees accounted for about 25.2 GiB across the repositories.
+
+The Hitlist tests now keep one export in memory, check all rows in bounded
+Parquet batches and free passing test directories. The 82 focused cases
+passed with a sampled peak of 17.1 MB and no files left in their scratch
+directory. The 950 MB macOS/Linux guard applies per file. Sampling measures
+space in use and cannot establish cumulative bytes written.
+
+The Hitlist unit run started before the last fixture reductions and peaked
+at 543 MB. It reported 5,839 passes and one metadata mismatch that passed
+on rerun after refreshing package metadata. The real full-data shard was
+blocked by the memory preflight (3.06 GiB available, 24 GiB needed). Disk
+space recovered to about 35 GiB free, including other system activity.
+
+### 2026-12-31 · Remove unused environments and verified extractions
+
+- [x] Recheck the 23 listed release and test environments for live users,
+  project references, tracked files and unexpected contents. Keep shared
+  and current environments, logs and other outputs.
+- [x] Compare the ten ignored extractions with their precise ZIP members
+  in a stream. Keep all archives and skip mismatches or active files.
+- [x] Delete only verified candidates. Recheck paths, Git state and free
+  space, separating removed file sizes from immediate disk recovery.
+
+#### Review
+
+Removed 22 obsolete release and test environments (21.49 GiB) and ten
+ignored extracted files (15.58 GiB). All ten matched the six retained
+ZIPs byte for byte. The three CSVs under `data/iedb` matched the CEDAR
+ZIPs. MHCgnomes' `evaluation/tcell.csv` matched `tcell_full_v3.csv`
+inside `evaluation/tcell.zip`. No tracked files were deleted.
+
+Retained Oncoref's `tmp/normal-atlas-venv`, which is referenced by a current
+script, and the Vaxrank test environment's `environment.json` inventory.
+APFS reported about 31 GiB free after cleanup. A pre-cleanup local Time
+Machine snapshot was still present. Shared blocks and snapshots can defer
+or reduce physical recovery. No snapshots were removed.

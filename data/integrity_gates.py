@@ -238,6 +238,13 @@ def resolve_target_fail_closed(
         return ResolvedTarget(value=vf, unit=unit_s or "arbitrary", qualifier=qualifier)
 
     # 6. Uncalibrated quantitative pMHC / NK / cellular / digest / bulk quantities
+    # Log-compress raw linear fluorescence / count / peak-area pMHC binding readouts
+    # (e.g. 343k Osterbye 8-bit 0..255 Class II microarray spots, yeast read_count,
+    # cell-free peak_area) via strictly monotone log10(1 + x) so Pearson isn't hijacked
+    # by top-0.5% outliers and pairwise min_diff=0.5 filters background noise (~3.16x FC).
+    _linear_pmhc_units = frozenset(
+        {"au_8bit_fluorescence", "rfu", "fluorescence_intensity", "mfi", "read_count", "peak_area"}
+    )
     if ep.startswith(
         (
             "pmhc_quantity:",
@@ -247,8 +254,27 @@ def resolve_target_fail_closed(
             "bulk_quantity:",
         )
     ):
+        use_log1p_pmhc = ep.startswith("pmhc_quantity:") and (
+            ep == "pmhc_quantity:peptide_microarray" or unit_l in _linear_pmhc_units
+        )
+        out_log_unit = (
+            "log10_1p_fluorescence"
+            if (
+                ep == "pmhc_quantity:peptide_microarray"
+                or unit_l in ("au_8bit_fluorescence", "rfu", "fluorescence_intensity", "mfi")
+            )
+            else "log10_1p_quantity"
+        )
         if below_lod:
             v_lod = float(lod_value) if lod_fin else (float(raw_value) if val_fin else 0.0)
+            if use_log1p_pmhc and v_lod >= 0.0:
+                return ResolvedTarget(
+                    value=math.log10(1.0 + v_lod),
+                    unit=out_log_unit,
+                    qualifier="<",
+                    raw_value_preserved=v_lod,
+                    raw_unit_preserved=unit_s,
+                )
             return ResolvedTarget(
                 value=v_lod,
                 unit=unit_s or "arbitrary",
@@ -259,8 +285,17 @@ def resolve_target_fail_closed(
                 f"Quantitative endpoint {ep!r} on {observation_id!r} has missing/non-finite "
                 f"value={raw_value!r} with is_below_lod=False (refusing to coerce to 1.0)"
             )
+        vf = float(raw_value)
+        if use_log1p_pmhc and vf >= 0.0:
+            return ResolvedTarget(
+                value=math.log10(1.0 + vf),
+                unit=out_log_unit,
+                qualifier=qualifier,
+                raw_value_preserved=vf,
+                raw_unit_preserved=unit_s,
+            )
         return ResolvedTarget(
-            value=float(raw_value),
+            value=vf,
             unit=unit_s or "arbitrary",
             qualifier=qualifier,
         )

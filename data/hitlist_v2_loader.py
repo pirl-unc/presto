@@ -2797,8 +2797,9 @@ def load_hitlist_v2_release(
 
     # 4. processing_assays -> antigen_processing_cleavage (+ whole-cell LC-MS & non-MS capture)
     use_il_proc = is_val_req and ("antigen_processing" in il_holdout_set)
-    proc_samples = samples_il_val if use_il_proc else samples_filt
-    proc_sids = sample_ids_il_val_arr if use_il_proc else sample_ids_arr
+    use_il_proc_or_yeast = use_il_proc or use_il_yeast
+    proc_samples = samples_il_val if use_il_proc_or_yeast else samples_filt
+    proc_sids = sample_ids_il_val_arr if use_il_proc_or_yeast else sample_ids_arr
     proc_raw = _read_v2_fact(rel, "processing_assays", sample_ids=proc_sids)
     if proc_raw is not None and int(proc_raw.num_rows) > 0:
         proc = _join_samples_columns(proc_raw, proc_samples)
@@ -2860,7 +2861,7 @@ def load_hitlist_v2_release(
             )
             splits_pr = (
                 [str(x or "").strip().lower() for x in proc["split"].to_pylist()]
-                if (use_il_proc and "split" in proc.schema.names)
+                if (use_il_proc_or_yeast and "split" in proc.schema.names)
                 else [""] * int(proc.num_rows)
             )
             direct_proc_idxs: list[int] = []
@@ -2869,8 +2870,6 @@ def load_hitlist_v2_release(
             nonms_cap_idxs: list[int] = []
             for i, (ep_s, u_s) in enumerate(zip(eps_pr, units_pr, strict=True)):
                 if ep_s in ("mhc_capture_detection", "mhc_capture_intensity"):
-                    if use_il_proc and splits_pr[i] not in ("val", "validation"):
-                        continue
                     dec = resolve_assay_route(
                         "antigen_processing",
                         ep_s,
@@ -2887,18 +2886,25 @@ def load_hitlist_v2_release(
                         q_key = dec.quarantine_reason or "unsupported_endpoint"
                         quarantine_counts[q_key] = quarantine_counts.get(q_key, 0) + 1
                     elif not dec.includes_ms_flyability:
+                        # Destination stream is yeast_display_binding: enforce destination-stream
+                        # I/L holdout gating rather than antigen_processing split gating!
+                        if use_il_proc_or_yeast and not use_il_yeast:
+                            if splits_pr[i] not in ("val", "validation"):
+                                continue
                         v_i = vals_pr[i]
                         if (v_i is None or not math.isfinite(float(v_i))) and not blod_pr[i]:
                             quarantine_counts["null_value_not_below_lod"] += 1
                             continue
                         nonms_cap_idxs.append(i)
                     else:
+                        if use_il_proc_or_yeast and splits_pr[i] not in ("val", "validation"):
+                            continue
                         sn_el = dec.stream_hint or (
                             "class2_elution_ms" if is_c2_pr[i] else "class1_elution_ms"
                         )
                         elut_cap_by_s.setdefault(sn_el, []).append(i)
                 elif ep_s == "class2_cell_free_detection":
-                    if use_il_proc and splits_pr[i] not in ("val", "validation"):
+                    if use_il_proc_or_yeast and splits_pr[i] not in ("val", "validation"):
                         continue
                     if not mids_pr[i]:
                         quarantine_counts["untyped_mhc_skipped"] += 1
@@ -2908,6 +2914,9 @@ def load_hitlist_v2_release(
                 elif ep_s in _DEFERRED_PROCESSING_CHAPERONE_ENDPOINTS:
                     quarantine_counts["allele_level_no_peptide"] += 1
                 elif ep_s in _PROCESSING_KEEP_ENDPOINTS:
+                    if use_il_proc_or_yeast and not use_il_proc:
+                        if splits_pr[i] not in ("val", "validation"):
+                            continue
                     v_i = vals_pr[i]
                     v_fin = v_i is not None and math.isfinite(float(v_i))
                     if (not v_fin) and (not blod_pr[i]):
@@ -3087,6 +3096,12 @@ def load_hitlist_v2_release(
                             )
                         else:
                             sub_nm = sub_nm.append_column(cname, arr_v)
+                    sub_nm = _apply_v2_il_holdout_filter(
+                        sub_nm,
+                        modality="yeast_display_binding",
+                        canon_splits=canon_splits,
+                        policy=pol,
+                    )
                     _add_stream("yeast_display_binding", sub_nm)
 
     # 5. receptor_assays -> class1/2 tcell_response, paired_tcr_recognition, nk_receptor_binding

@@ -179,6 +179,9 @@ class FAMOBalancer:
 
         if len(present) >= 2:
             mean_d = sum(deltas[f] for f in present) / float(len(present))
+            old_mean_p = sum(self.logits[f] - self.prior_logits[f] for f in present) / float(
+                len(present)
+            )
             # Softmax Jacobian step: upweight families whose relative log-loss drop lags behind
             w_cur = self.weights()
             for f in present:
@@ -186,11 +189,14 @@ class FAMOBalancer:
                 # Pull gently toward prior_logits with weight decay gamma
                 reg = self.gamma * (self.logits[f] - self.prior_logits[f])
                 self.logits[f] = self.logits[f] + self.lr * (w_cur[f] * rel_lag - reg)
-            # Zero-center logits around prior mean for numerical stability
-            shift = sum(self.logits[f] - self.prior_logits[f] for f in self.families) / float(
-                len(self.families)
+            # Re-center strictly across present families so absent families (e.g. odd/even
+            # aux_every_k_steps=2 apc_contrast) suffer exact 0.0 logit drift while preserving
+            # overall zero-sum deviation around prior_logits.
+            new_mean_p = sum(self.logits[f] - self.prior_logits[f] for f in present) / float(
+                len(present)
             )
-            for f in self.families:
+            shift = new_mean_p - old_mean_p
+            for f in present:
                 self.logits[f] -= shift
         return self.weights()
 

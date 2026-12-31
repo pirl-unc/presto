@@ -39,8 +39,17 @@ def v8_stage_grad_norms(model: PrestoV8) -> dict[str, float]:
             "pres_ctx_mod_open.",
             "pres_kd_",
             "pres_proc_",
+            "presentation_",
+            "reg_pres_",
+            "allele_locus_expr_prior.",
         ),
-        "ms_obs": ("ms_backbone.", "ms_seq_encoder.", "ms_int_pres_slope_raw."),
+        "ms_obs": (
+            "ms_backbone.",
+            "ms_adapter.",
+            "ms_seq_encoder.",
+            "ms_biophys_layer.",
+            "ms_int_pres_slope_raw.",
+        ),
         "recognition": (
             "missing_rec",
             "rec_pair_proj.",
@@ -134,12 +143,13 @@ def _classify_v8_param(
         "lab_digestion_head.",
         "ms_biophys_layer.",
     )
+    has_ms_dedicated_bucket = bool(model.config.has_ms_adapter_or_dedicated)
     q14_prefixes = (
         "flank_",
         "proc_",
         "junc_",
         "dual_proc_gate.",
-    ) + (() if bool(model.config.dedicated_ms_encoder) else ms_ded_prefixes)
+    ) + (() if has_ms_dedicated_bucket else ms_ded_prefixes)
     scalar_keys = (
         "pres_kd_slope",
         "pres_kd_center",
@@ -164,8 +174,10 @@ def _classify_v8_param(
     is_ms_axis = name.startswith(
         ("output_types.ms_axis_emb.", "output_types.ms_axis_proj.", "ms_biophys_layer.weights.")
     )
+    is_structural_prior = any(tok in name for tok in ("core_groove_gate", "allele_gate_v"))
     no_wd = (not is_ms_axis) and (
         p.ndim < 2
+        or is_structural_prior
         or name.endswith(".bias")
         or "norm" in name.lower()
         or "emb" in name.lower()
@@ -173,18 +185,38 @@ def _classify_v8_param(
     )
     if name.startswith(q0_prefixes):
         return ("q0", no_wd)
-    if bool(model.config.dedicated_ms_encoder) and name.startswith(ms_ded_prefixes):
+    if has_ms_dedicated_bucket and name.startswith(ms_ded_prefixes):
         return ("ms_dedicated", no_wd)
     if name.startswith(q14_prefixes):
         return ("q14_anchor", no_wd)
     return ("core", no_wd)
 
 
+# Structural lookup tables & zero-init 2D residual/FiLM/log-var gates excluded from Muon
+# (name-based so optimizer param-group partitioning is 100% invariant across checkpoint resumes).
+_MUON_EXCLUDED_SUBSTRS: tuple[str, ...] = (
+    "core_groove_gate",
+    "allele_gate_u",
+    "allele_gate_v",
+    "mhc_s1_proj",
+    "mhc_s2_proj",
+    "n_exp_hbond_fuse.3",
+    "c_exp_hbond_fuse.3",
+    "film_gamma",
+    "film_beta",
+    "q5_rim_encoder.summary_mlp.4",
+    "q5_rim_encoder.attn_out",
+    "to_w_lv",
+    "mod_w_lv",
+)
+
+
 def _is_muon_eligible(name: str, p: torch.nn.Parameter, bucket_tag: str, no_wd: bool) -> bool:
     """True for 2D hidden linear/attention matrices suited to Newton-Schulz orthogonalization.
 
     Excludes embeddings, norms, biases, 1D/3D+ tensors, bilinear lookup projections, output-type
-    tables, sparse binding assay-offset calibration MLPs, and narrow terminal heads
+    tables, sparse binding assay-offset calibration MLPs, structural contact-logit lookup tables,
+    zero-initialized residual/FiLM/log-var gates, and narrow terminal heads
     (``min(shape) < 8``, whose scalar outputs would be distorted by unit-norm orthogonalization).
     """
     if no_wd or bucket_tag in ("scalar", "bilinear"):
@@ -195,6 +227,8 @@ def _is_muon_eligible(name: str, p: torch.nn.Parameter, bucket_tag: str, no_wd: 
     if "emb" in low or "norm" in low or "rbf" in low or name.endswith(".bias"):
         return False
     if name.startswith(("output_types.", "aff_assay_offset", "aff_assay_pep_offset")):
+        return False
+    if any(tok in name for tok in _MUON_EXCLUDED_SUBSTRS):
         return False
     return True
 

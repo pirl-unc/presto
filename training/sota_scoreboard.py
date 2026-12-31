@@ -519,14 +519,23 @@ def compute_biological_causality_scorecard(val_rec: Mapping[str, Any]) -> dict[s
 
     flk = mech.get("flank_missingness_shortcut")
     if isinstance(flk, Mapping):
-        flk_max = _finite(flk.get("max_abs_shift"))
-        if flk_max is not None:
+        flk_pos = _finite(flk.get("max_pos_shift"))
+        if flk_pos is not None:
             _add(
                 "flank_missingness_no_shortcut",
-                flk_max < 0.25,
-                flk_max,
-                "max_abs_shift < 0.25",
+                flk_pos < 0.25,
+                flk_pos,
+                "max_pos_shift < 0.25",
             )
+        else:
+            flk_max = _finite(flk.get("max_abs_shift"))
+            if flk_max is not None:
+                _add(
+                    "flank_missingness_no_shortcut",
+                    flk_max < 0.25,
+                    flk_max,
+                    "max_abs_shift < 0.25",
+                )
 
     n_tot = len(checks)
     n_pass = sum(1 for c in checks.values() if c["pass"])

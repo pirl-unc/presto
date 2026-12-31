@@ -353,10 +353,30 @@ _AA_BIOPHYSICS_12_NP: np.ndarray = np.asarray(
 )
 
 
+class FastRMSNorm(nn.Module):
+    """Drop-in RMSNorm with exact ``weight`` state_dict parity and fused BF16 CUDA dispatch.
+
+    In PyTorch 2.9 under BF16 autocast, ``nn.RMSNorm`` leaves its weight in FP32 while inputs
+    are BF16, causing ``F.rms_norm`` to warn ``Cannot dispatch to fused implementation`` and
+    fall back to an unfused kernel. Casting ``weight`` to ``x.dtype`` restores fused dispatch
+    with identical ``*.weight`` parameter keys and FP32 internal variance accumulation.
+    """
+
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.dim = int(dim)
+        self.eps = float(eps)
+        self.weight = nn.Parameter(torch.ones(self.dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w = self.weight if self.weight.dtype == x.dtype else self.weight.to(dtype=x.dtype)
+        return F.rms_norm(x, (self.dim,), w, self.eps)
+
+
 def make_norm_layer(dim: int, *, use_rmsnorm: bool = False) -> nn.Module:
-    """Return ``nn.RMSNorm`` when requested, else standard ``nn.LayerNorm``."""
+    """Return ``FastRMSNorm`` when requested, else standard ``nn.LayerNorm``."""
     if use_rmsnorm:
-        return nn.RMSNorm(int(dim), eps=1e-6)
+        return FastRMSNorm(int(dim), eps=1e-6)
     return nn.LayerNorm(int(dim))
 
 
@@ -745,11 +765,11 @@ class RoPESelfAttentionBlock(nn.Module):
         self.use_rmsnorm = bool(use_rmsnorm)
         self.sa_norm = make_norm_layer(d_model, use_rmsnorm=self.use_rmsnorm)
         self.qkv = nn.Linear(d_model, 3 * d_model)
-        self.q_qk_norm: nn.RMSNorm | None = (
-            nn.RMSNorm(self.dh, eps=1e-6) if self.use_qk_norm else None
+        self.q_qk_norm: FastRMSNorm | None = (
+            FastRMSNorm(self.dh, eps=1e-6) if self.use_qk_norm else None
         )
-        self.k_qk_norm: nn.RMSNorm | None = (
-            nn.RMSNorm(self.dh, eps=1e-6) if self.use_qk_norm else None
+        self.k_qk_norm: FastRMSNorm | None = (
+            FastRMSNorm(self.dh, eps=1e-6) if self.use_qk_norm else None
         )
         self.out_proj = nn.Linear(d_model, d_model)
         self.drop1 = nn.Dropout(dropout)
@@ -829,11 +849,11 @@ class PFRGrooveRimAttention(nn.Module):
         self.kv_norm = make_norm_layer(d_model, use_rmsnorm=self.use_rmsnorm)
         self.q_proj = nn.Linear(d_model, d_model)
         self.kv_proj = nn.Linear(d_model, 2 * d_model)
-        self.q_qk_norm: nn.RMSNorm | None = (
-            nn.RMSNorm(self.dh, eps=1e-6) if self.use_qk_norm else None
+        self.q_qk_norm: FastRMSNorm | None = (
+            FastRMSNorm(self.dh, eps=1e-6) if self.use_qk_norm else None
         )
-        self.k_qk_norm: nn.RMSNorm | None = (
-            nn.RMSNorm(self.dh, eps=1e-6) if self.use_qk_norm else None
+        self.k_qk_norm: FastRMSNorm | None = (
+            FastRMSNorm(self.dh, eps=1e-6) if self.use_qk_norm else None
         )
         self.rim_rbf_bias: Groove3DRBFBias | None = (
             Groove3DRBFBias(self.n_heads) if self.use_3d_rim_bias else None
@@ -971,6 +991,7 @@ class PFRGrooveRimAttention(nn.Module):
         *,
         layout: RegisterLayout | None = None,
         dist_rim_min: torch.Tensor | None = None,
+        binding_policy: Any | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return ``(z_n_pfr [C, d], z_c_pfr [C, d])`` attending directly into MHC groove."""
         n_p, max_p, d = p_bank.shape
@@ -991,7 +1012,11 @@ class PFRGrooveRimAttention(nn.Module):
         # When g_grid is per-allele (n_al <= threshold, e.g. G1), precompute K/V once and use
         # VRAM- and width-aware chunks; when per-pair (G2), project K/V per chunk on ONLY unique
         # groove sources in that chunk.
-        policy = resolve_binding_compute_policy(dev, d_model=d)
+        policy = (
+            binding_policy
+            if binding_policy is not None
+            else resolve_binding_compute_policy(dev, d_model=d)
+        )
         if n_al <= self._precompute_grid_threshold:
             p_chunk = max(
                 1024,

@@ -1314,8 +1314,9 @@ class PhysiologicalContextEncoder(nn.Module):
         self.d_model = int(d_model)
         self.d_ctx = int(d_ctx)
         # Project encoded protein sequence + state vector [mag, log_val, kind] -> d_ctx
+        # Strictly gene-sequence-grounded (no gene-independent additive state_mod shortcut,
+        # which previously collapsed distinct Class II KOs like B2M/CIITA/HLA-DOA to a constant).
         self.prot_proj = nn.Linear(self.d_model, self.d_ctx, bias=False)
-        self.state_mod = nn.Linear(4, self.d_ctx, bias=False)
         self.state_gate = nn.Linear(4, self.d_ctx, bias=False)
         self.cell_emb = nn.Embedding(len(_CANONICAL_CELL_TYPES) + 1, self.d_ctx, padding_idx=0)
         nn.init.zeros_(self.cell_emb.weight)
@@ -1366,8 +1367,8 @@ class PhysiologicalContextEncoder(nn.Module):
                     kp_t = torch.tensor(keep_pos, dtype=torch.long, device=device)
                     sf_t = bio_ctx.pert_state_feats.index_select(0, kp_t).to(dtype=dtype)
                     row_t = bio_ctx.pert_rows.index_select(0, kp_t)
-                p_h = self.prot_proj(pv_t)
-                contrib = p_h * torch.tanh(self.state_gate(sf_t)) + self.state_mod(sf_t)
+                p_h = F.layer_norm(self.prot_proj(pv_t.detach()), (self.d_ctx,))
+                contrib = p_h * torch.tanh(self.state_gate(sf_t))
                 z_ctx = z_ctx.index_add(0, row_t, contrib.to(dtype=z_ctx.dtype))
             del valid_rows
 
@@ -1505,9 +1506,9 @@ class PhysiologicalContextEncoder(nn.Module):
             pv_t = torch.stack(pert_prot_vecs, dim=0).to(device=device, dtype=dtype)
             sf_t = torch.tensor(pert_state_feats, device=device, dtype=dtype)
             row_t = torch.tensor(pert_rows, dtype=torch.long, device=device)
-            p_h = self.prot_proj(pv_t)
-            # State-modulated protein vector: exact 0 when sf_t == 0!
-            contrib = p_h * torch.tanh(self.state_gate(sf_t)) + self.state_mod(sf_t)
+            p_h = F.layer_norm(self.prot_proj(pv_t.detach()), (self.d_ctx,))
+            # Strictly gene-sequence-grounded protein perturbation (exact 0 when sf_t == 0)
+            contrib = p_h * torch.tanh(self.state_gate(sf_t))
             z_ctx = z_ctx.index_add(0, row_t, contrib.to(dtype=z_ctx.dtype))
 
         z_pre_source = z_ctx + self.cell_emb(torch.from_numpy(cell_ids).to(device=device)).to(

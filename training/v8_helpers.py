@@ -502,6 +502,7 @@ class AdaptiveMicrobatchController:
         sb_skip_ckpt_budget: int = 0,
         sb_skip_ckpt_max: int = 0,
         sb_skip_ckpt_step: int = 8192,
+        max_oom_backoff_level: int = 0,
     ) -> None:
         self.min_cap = max(32, int(min_cap))
         self.max_cap = max(self.min_cap, int(max_cap))
@@ -517,6 +518,8 @@ class AdaptiveMicrobatchController:
         self.sb_skip_ckpt_budget = max(0, int(sb_skip_ckpt_budget))
         self.sb_skip_ckpt_max = max(self.sb_skip_ckpt_budget, int(sb_skip_ckpt_max))
         self.max_safe_sb_skip_ckpt = self.sb_skip_ckpt_max
+        self.oom_backoff_level = 0
+        self.max_oom_backoff_level = max(0, int(max_oom_backoff_level))
         self.oom_count = 0
         self.steps_since_change = 0
 
@@ -537,6 +540,7 @@ class AdaptiveMicrobatchController:
         total_vram_gb: float,
         batch_rows: int,
         micro_batches: int,
+        in_warmup: bool = False,
     ) -> int:
         """Update ``micro_cap`` and ``sb_skip_ckpt_budget`` from observed GPU VRAM."""
         self.steps_since_change += 1
@@ -552,11 +556,14 @@ class AdaptiveMicrobatchController:
                 self.sb_skip_ckpt_budget = shrunk_sb
                 self.max_safe_sb_skip_ckpt = min(self.max_safe_sb_skip_ckpt, shrunk_sb)
                 changed = True
+            elif self.oom_backoff_level < self.max_oom_backoff_level and micro_batches == 1:
+                self.oom_backoff_level += 1
+                changed = True
             elif self.micro_cap > self.min_cap:
                 new_cap = self._align(int(self.micro_cap * self.shrink_factor))
                 if new_cap < self.micro_cap:
                     self.micro_cap = new_cap
-                    if micro_batches == 1:
+                    if micro_batches == 1 and not in_warmup:
                         self.max_safe_cap = min(self.max_safe_cap, new_cap)
                     changed = True
             if changed:
@@ -581,8 +588,13 @@ class AdaptiveMicrobatchController:
                     self.steps_since_change = 0
         return self.micro_cap
 
-    def on_oom(self, *, batch_rows: int | None = None) -> int:
-        """Disable skip-ckpt first (preserving single-chunk fusion), then halve cleanly."""
+    def on_oom(self, *, batch_rows: int | None = None, in_warmup: bool = False) -> int:
+        """3-stage OOM escalation: disable skip-ckpt -> tighten chunk backoff -> halve micro_cap.
+
+        Stages 1 & 2 preserve ``mb=1`` (keeping prefetched collation + Phase-A shared-bank
+        fusion intact) before ever splitting ``micro_cap`` into ``mb=2``. Warmup OOMs do not
+        permanently clamp ``max_safe_cap`` so AIMD can recover once compilation stabilizes.
+        """
         self.oom_count += 1
         prev = self.micro_cap
         if self.sb_skip_ckpt_budget > 0:
@@ -593,6 +605,14 @@ class AdaptiveMicrobatchController:
             if batch_rows is not None and prev >= int(batch_rows):
                 self.steps_since_change = 0
                 return self.micro_cap
+        if (
+            self.oom_backoff_level < self.max_oom_backoff_level
+            and batch_rows is not None
+            and prev >= int(batch_rows)
+        ):
+            self.oom_backoff_level += 1
+            self.steps_since_change = 0
+            return self.micro_cap
         eff_prev = prev
         if batch_rows is not None and int(batch_rows) > self.min_cap and prev >= int(batch_rows):
             eff_prev = int(batch_rows)
@@ -602,7 +622,8 @@ class AdaptiveMicrobatchController:
         if halved >= prev and prev > self.min_cap:
             halved = max(self.min_cap, prev - a)
         self.micro_cap = halved
-        self.max_safe_cap = min(self.max_safe_cap, halved)
+        if not in_warmup:
+            self.max_safe_cap = min(self.max_safe_cap, halved)
         self.steps_since_change = 0
         return self.micro_cap
 

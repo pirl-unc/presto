@@ -26,6 +26,7 @@ from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
 import os
+import types
 from typing import Any, Literal
 
 import torch
@@ -852,7 +853,7 @@ class HardwareRuntimePlanner:
                     (12.0, 512.0),
                     (20.0, 1024.0),
                     (36.0, 6144.0),
-                    (60.0, 10240.0),
+                    (60.0, 11520.0),
                     (76.0, 12288.0),
                     (130.0, 16384.0),
                 ),
@@ -1083,7 +1084,7 @@ def resolve_binding_compute_policy(
     return _resolve_binding_policy_cached("cpu", -1, int(d_model), int(n_layers), str(binding_arch))
 
 
-def configure_dynamo_for_v8(*, min_cache_size_limit: int = 32) -> None:
+def configure_dynamo_for_v8(*, min_cache_size_limit: int = 128) -> None:
     """Apply PyTorch 2.9+ / SymPy 1.14 Dynamo & Inductor safeguards once before compiling."""
     ind_cfg = getattr(getattr(torch, "_inductor", None), "config", None)
     triton_cfg = getattr(ind_cfg, "triton", None)
@@ -1099,6 +1100,40 @@ def configure_dynamo_for_v8(*, min_cache_size_limit: int = 32) -> None:
         cur_rec = int(getattr(dyn_cfg, "recompile_limit", 8) or 8)
         if cur_rec < int(min_cache_size_limit):
             dyn_cfg.recompile_limit = int(min_cache_size_limit)
+
+
+def _compile_sequential_isolated(
+    mod: nn.Sequential,
+    tag: str,
+    *,
+    compile_fn: Any,
+    mode: str,
+    dynamic: bool,
+) -> nn.Sequential:
+    """Compile an ``nn.Sequential`` with its own unique code object to prevent Frame-1 collisions.
+
+    Compiling 8 distinct ``nn.Sequential`` leaves directly via ``torch.compile(sub)`` shares a
+    single ``torch.nn.Sequential.forward`` Dynamo cache bucket and exhausts ``recompile_limit``
+    across BF16/FP32/train/eval transitions. Creating a uniquely named ``CodeType`` per leaf
+    isolates each module's Dynamo cache while preserving 100% ``state_dict`` key parity.
+    """
+
+    def _seq_fwd(x: torch.Tensor) -> torch.Tensor:
+        for layer in mod:
+            x = layer(x)
+        return x
+
+    safe_tag = "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in tag)
+    unique_code = _seq_fwd.__code__.replace(co_name=f"_compiled_seq_{safe_tag}")
+    unique_fn = types.FunctionType(
+        unique_code,
+        _seq_fwd.__globals__,
+        name=f"_compiled_seq_{safe_tag}",
+        argdefs=_seq_fwd.__defaults__,
+        closure=_seq_fwd.__closure__,
+    )
+    mod.forward = compile_fn(unique_fn, mode=mode, dynamic=dynamic)  # type: ignore[method-assign]
+    return mod
 
 
 class V8CompileRegistry:
@@ -1153,7 +1188,12 @@ class V8CompileRegistry:
 
         for attr in cls.CORE_MODULE_TARGETS:
             sub = getattr(model, attr, None)
-            if isinstance(sub, nn.Module):
+            if isinstance(sub, nn.Sequential):
+                _compile_sequential_isolated(
+                    sub, attr, compile_fn=compile_fn, mode=mode, dynamic=dynamic
+                )
+                compiled.append(attr)
+            elif isinstance(sub, nn.Module):
                 setattr(model, attr, compile_fn(sub, mode=mode, dynamic=dynamic))
                 compiled.append(attr)
 
@@ -1189,7 +1229,16 @@ class V8CompileRegistry:
                     compiled.append(f"q0_sliding_head.xattn_blocks[0..{n_xc - 1}]")
             for sub_attr in cls.SLIDING_SUBMODULE_TARGETS:
                 sub_m = getattr(sl_head, sub_attr, None)
-                if isinstance(sub_m, nn.Module):
+                if isinstance(sub_m, nn.Sequential):
+                    _compile_sequential_isolated(
+                        sub_m,
+                        f"q0_sliding_head_{sub_attr}",
+                        compile_fn=compile_fn,
+                        mode=mode,
+                        dynamic=dynamic,
+                    )
+                    compiled.append(f"q0_sliding_head.{sub_attr}")
+                elif isinstance(sub_m, nn.Module):
                     setattr(sl_head, sub_attr, compile_fn(sub_m, mode=mode, dynamic=dynamic))
                     compiled.append(f"q0_sliding_head.{sub_attr}")
             db = getattr(sl_head, "direct_bilinear", None)

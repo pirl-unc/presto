@@ -786,6 +786,18 @@ class PrestoConfig:
         return self.mass_spec.encoder_mode == "dedicated"
 
     @property
+    def has_ms_adapter_or_dedicated(self) -> bool:
+        return self.mass_spec.encoder_mode in (
+            "dedicated",
+            "shared_rope_adapter",
+            "shared_rope_adapter_detach_fly",
+        )
+
+    @property
+    def has_isolated_ms_flyability(self) -> bool:
+        return self.mass_spec.encoder_mode in ("dedicated", "shared_rope_adapter_detach_fly")
+
+    @property
     def charge_dropout_p(self) -> float:
         return self.mass_spec.charge_dropout_p
 

@@ -22,6 +22,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 import math
+import random
 from typing import Any
 
 import numpy as np
@@ -369,6 +370,7 @@ def collate_observations_to_v8_batch(
     surface_only: bool = False,
     training: bool | None = None,
     pin_memory: bool = False,
+    rng: random.Random | None = None,
 ) -> CollatedV8Batch:
     """Pre-collate ``rows`` into a pinned numeric ``CollatedV8Batch`` on CPU."""
     from ..models.v8_config import resolve_row_immune_species
@@ -477,6 +479,9 @@ def collate_observations_to_v8_batch(
     row_thermal_temps = np.full((n,), np.nan, dtype=np.float32)
     has_non37_temp = False
     chg_drop_p = float(cfg.charge_dropout_p) if is_train else 0.0
+    # Use a local RNG (never PyTorch's global CPU RNG) so background StepPrefetcher threads
+    # cannot race with or mutate the main thread's torch RNG state.
+    chg_rng = rng if rng is not None else random.Random()
 
     # Candidate MHC deduplication
     pair_to_idx: dict[tuple[str, str, str, bool | None], int] = {}
@@ -715,7 +720,7 @@ def collate_observations_to_v8_batch(
                 z_chg is not None
                 and chg_drop_p > 0.0
                 and row.endpoint == "ms_quantity:ion_mobility"
-                and float(torch.rand((), device="cpu").item()) < chg_drop_p
+                and chg_rng.random() < chg_drop_p
             ):
                 z_chg = None
             row_eff_charges.append(z_chg)

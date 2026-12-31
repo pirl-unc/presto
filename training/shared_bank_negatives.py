@@ -826,10 +826,20 @@ class SharedBankNegativeEngine:
             len_lo, len_hi = OnTheFlyElutionDecoySampler._hnm_length_bucket(mhc_class, p_len)
             hard_entries: list[BankDecoyEntry] = []
             used_il = set(forbid_il)
-            if eff_k_hard > 0 and bag_al_keys:
+            # Scale hard-decoy budget with multi-allele bag cardinality |A| so 6-allele diploid
+            # bags are not starved 6x relative to monoallelic bags (while retaining >= 40% fresh
+            # uniform/length-matched decoys for background calibration).
+            n_bag_al = len(bag_al_keys)
+            if eff_k_hard > 0 and n_bag_al > 0:
+                if n_bag_al == 1:
+                    bag_k_hard = eff_k_hard
+                else:
+                    max_hard_cap = max(eff_k_hard, min(28, k_neg - max(4, (k_neg * 2) // 5)))
+                    bag_k_hard = min(max_hard_cap, eff_k_hard * min(n_bag_al, 4))
+            else:
+                bag_k_hard = 0
+            if bag_k_hard > 0 and bag_al_keys:
                 # Balanced round-robin across ALL alleles in a multi-allele bag!
-                # Previously iterating `for ak in bag_al_keys` linearly filled all 8 hard
-                # slots from bag_al_keys[0] alone, starving HLA-B/C and DP/DQ in diploid bags.
                 rr_alleles = list(bag_al_keys)
                 if len(rr_alleles) > 1:
                     rng.shuffle(rr_alleles)
@@ -843,10 +853,10 @@ class SharedBankNegativeEngine:
                     for ak in rr_alleles
                 ]
                 rr_ptrs = [0] * len(rr_alleles)
-                while len(hard_entries) < eff_k_hard:
+                while len(hard_entries) < bag_k_hard:
                     progressed = False
                     for idx_a, cand_list in enumerate(rr_lists_p1):
-                        if len(hard_entries) >= eff_k_hard:
+                        if len(hard_entries) >= bag_k_hard:
                             break
                         ptr = rr_ptrs[idx_a]
                         while ptr < len(cand_list):
@@ -862,7 +872,7 @@ class SharedBankNegativeEngine:
                     if not progressed:
                         break
                 # Pass 2: round-robin fallback across allowed_lens for any remaining hard slots
-                if len(hard_entries) < eff_k_hard:
+                if len(hard_entries) < bag_k_hard:
                     rr_lists_p2 = [
                         [
                             e
@@ -872,10 +882,10 @@ class SharedBankNegativeEngine:
                         for ak in rr_alleles
                     ]
                     rr_ptrs2 = [0] * len(rr_alleles)
-                    while len(hard_entries) < eff_k_hard:
+                    while len(hard_entries) < bag_k_hard:
                         progressed = False
                         for idx_a, cand_list in enumerate(rr_lists_p2):
-                            if len(hard_entries) >= eff_k_hard:
+                            if len(hard_entries) >= bag_k_hard:
                                 break
                             ptr = rr_ptrs2[idx_a]
                             while ptr < len(cand_list):

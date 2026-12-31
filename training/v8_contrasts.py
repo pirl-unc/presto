@@ -1035,8 +1035,9 @@ def compute_v8_tcr_infonce_loss(
         row_cand_spans = precomputed_main_out["row_cand_spans"]
         z_bind_all: torch.Tensor = q0_main["z_bind"]
         dev, dt = z_bind_all.device, z_bind_all.dtype
+        pair_ids_m = [cand_pair_ids[row_cand_spans[ri][0]] for ri in selected_indices]
         pi_t = torch.tensor(
-            [cand_pair_ids[row_cand_spans[ri][0]] for ri in selected_indices],
+            pair_ids_m,
             dtype=torch.long,
             device=dev,
         )
@@ -1045,12 +1046,23 @@ def compute_v8_tcr_infonce_loss(
             dtype=torch.long,
             device=dev,
         )
+        q0_use: Mapping[str, Any] = q0_main
         z_bind = z_bind_all.index_select(0, pi_t)
         m_n, d = z_bind.shape
         zb_in = z_bind.detach()
         z_tp_u = q0_main.get("z_tcr_pep_surf")
         if isinstance(z_tp_u, torch.Tensor):
             zb_in = zb_in + z_tp_u.index_select(0, pi_t)
+        elif model.tcr_core_surf_proj is not None and isinstance(
+            q0_main.get("expected_core_rel_slots"), torch.Tensor
+        ):
+            zb_in = zb_in + model._encode_core_rel_tcr_surface(
+                [r.peptide for r in selected],
+                enc_states,
+                q0_main["expected_core_rel_slots"].index_select(0, pi_t),
+                device=dev,
+                dtype=dt,
+            )
         z_mhc_q5_u = precomputed_main_out.get("z_mhc_q5_u")
         if isinstance(z_mhc_q5_u, torch.Tensor):
             zm_in = z_mhc_q5_u.index_select(0, mi_t)
@@ -1073,10 +1085,17 @@ def compute_v8_tcr_infonce_loss(
             (r.peptide, r.mhc[0].groove1, r.mhc[0].groove2, r.mhc[0].grooves_on_same_chain)
             for r in selected
         ]
-        q0 = model._encode_binding_pairs(pair_tuples, enc_pooled, enc_states)
+        q0 = model._encode_binding_pairs(
+            pair_tuples,
+            enc_pooled,
+            enc_states,
+            compute_core_rel_recog=True,
+        )
+        q0_use = q0
         z_bind = q0["z_bind"]  # (M, d)
         dev, dt = z_bind.device, z_bind.dtype
         m_n, d = z_bind.shape
+        pair_ids_m = list(range(m_n))
 
         g1_u = torch.stack([enc_pooled[r.mhc[0].groove1] for r in selected], dim=0)
         g2_u = torch.stack([enc_pooled[r.mhc[0].groove2] for r in selected], dim=0)
@@ -1118,6 +1137,16 @@ def compute_v8_tcr_infonce_loss(
             dim=0,
         )
         zb_in = z_bind.detach()
+        if model.tcr_core_surf_proj is not None and isinstance(
+            q0.get("expected_core_rel_slots"), torch.Tensor
+        ):
+            zb_in = zb_in + model._encode_core_rel_tcr_surface(
+                [r.peptide for r in selected],
+                enc_states,
+                q0["expected_core_rel_slots"],
+                device=dev,
+                dtype=dt,
+            )
         zm_in = z_mhc.detach()
         rim_sum_m, rim_bank_m, rim_pad_m = model.q5_rim_encoder.encode_mhc_rim(
             [(r.mhc[0].groove1, r.mhc[0].groove2) for r in selected],
@@ -1138,6 +1167,19 @@ def compute_v8_tcr_infonce_loss(
         rb_e = rim_bank_m.unsqueeze(1).expand(m_n, m_n, n_rim, d).reshape(m_n * m_n, n_rim, d)
         rp_e = rim_pad_m.unsqueeze(1).expand(m_n, m_n, n_rim).reshape(m_n * m_n, n_rim)
         zt_e = zt_e + model.q5_rim_encoder.attend_receptor(zt_e, rb_e, rp_e)
+    peps_e = [selected[i].peptide for i in range(m_n) for _ in range(m_n)]
+    pair_ids_e = [pair_ids_m[i] for i in range(m_n) for _ in range(m_n)]
+    zb_e = model._apply_tcr_pep_attn(
+        zb_e,
+        zt_e,
+        zcr_e,
+        peps_e,
+        pair_ids_e,
+        enc_states,
+        q0_use,
+        device=dev,
+        dtype=dt,
+    )
     z_rc = model.recog_interact(zb_e, zm_e, zcr_e, zt_e)
     e_tb = model.output_types.embed_canonical("tcr_binding", device=dev, dtype=dt)
     e_tr = model.output_types.embed_canonical("tcr_response", device=dev, dtype=dt)

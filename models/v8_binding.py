@@ -843,6 +843,7 @@ class _SlidingRegisterBindingHead(nn.Module):
         g_aa_ids: torch.Tensor | None = None,
         disable_inner_ckpt: bool = False,
         compute_core_rel_recog: bool = True,
+        binding_policy: Any | None = None,
     ) -> dict[str, Any]:
         n_pairs, max_p, d = p_bank.shape
         dev, dt = p_bank.device, p_bank.dtype
@@ -1017,6 +1018,13 @@ class _SlidingRegisterBindingHead(nn.Module):
         dist_rim_min: torch.Tensor | None = None
         if g3d_tensors is not None:
             dist_rim_min = torch.minimum(g3d_tensors["dist_rim_n_ii"], g3d_tensors["dist_rim_c_ii"])
+        policy = (
+            binding_policy
+            if binding_policy is not None
+            else resolve_binding_compute_policy(
+                dev, d_model=self.d_model, binding_arch="sliding_softpocket_fixed"
+            )
+        )
         z_n_pfr, z_c_pfr = self.pfr_rim_attn(
             p_bank,
             g_grid_eff,
@@ -1030,6 +1038,7 @@ class _SlidingRegisterBindingHead(nn.Module):
             pfr_c_sc,
             layout=layout,
             dist_rim_min=dist_rim_min,
+            binding_policy=policy,
         )
 
         # Groove-conditioned geometric free-energy prior (zero class label!)
@@ -1072,9 +1081,6 @@ class _SlidingRegisterBindingHead(nn.Module):
         sal_o = torch.exp(self.slot_log_salience_open.float().clamp(-2.0, 2.0))
         sal_al = ((1.0 - oa2) * sal_c.unsqueeze(0) + oa2 * sal_o.unsqueeze(0)).to(dtype=dt)
         inv_sr = 1.0 / math.sqrt(float(self.r_dim))
-        policy = resolve_binding_compute_policy(
-            dev, d_model=self.d_model, binding_arch="sliding_softpocket_fixed"
-        )
         p_chunk = (
             policy.sliding_pocket_chunk_train if self.training else policy.sliding_pocket_chunk_eval
         )
@@ -1368,11 +1374,10 @@ class _SlidingRegisterBindingHead(nn.Module):
         )
         e_pocket_c = self.cand_energy_head(z_cand).squeeze(-1).float()
         if p_raw_ids is not None and g_aa_ids is not None:
-            db_policy = resolve_binding_compute_policy(dev, d_model=self.d_model)
             db_chunk = (
-                db_policy.sliding_pocket_chunk_train
+                policy.sliding_pocket_chunk_train
                 if self.training
-                else db_policy.sliding_pocket_chunk_eval
+                else policy.sliding_pocket_chunk_eval
             )
             z_dir, e_dir = self.direct_bilinear(
                 core_w,
@@ -1501,7 +1506,18 @@ class _SlidingRegisterBindingHead(nn.Module):
             reg_cand_valid = torch.zeros((n_pairs, k_reg), device=dev, dtype=torch.bool)
             reg_cand_feat = torch.zeros((n_pairs, k_reg, self.d_reg_pres), device=dev, dtype=dt)
 
-            reg_cand_log_kd[kept_p, kept_r] = e_cand.index_select(0, kept_orig).to(dtype=dt)
+            # Align per-register candidate energies onto boltzmann_fe's zero-overhang reference
+            # while preserving exact within-pair steric differences between competing registers:
+            # E_w[reg_cand_log_kd] == boltzmann_fe identically (no -0.25*e_geom shift in Stage 3).
+            expected_cand_e = torch.zeros((n_pairs,), device=dev, dtype=torch.float32).index_add_(
+                0, c_pair_t, reg_w.detach() * e_cand
+            )
+            e_cand_aligned = (
+                e_cand
+                - expected_cand_e.index_select(0, c_pair_t)
+                + boltzmann_fe.float().index_select(0, c_pair_t)
+            )
+            reg_cand_log_kd[kept_p, kept_r] = e_cand_aligned.index_select(0, kept_orig).to(dtype=dt)
             reg_cand_valid[kept_p, kept_r] = True
             kept_scalars = torch.stack(
                 (

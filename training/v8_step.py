@@ -84,6 +84,8 @@ def train_step_v8(
     coreceptor_swap_weight: float = 0.08,
     tcr_infonce_weight: float = 0.15,
     tcr_infonce_temperature: float = 0.25,
+    tcr_infonce_configured: bool = False,
+    aux_weight_mult: float = 1.0,
     dia_dda_pairs: Sequence[tuple[str, float]] = (),
     dia_dda_weight: float = 0.0,
     indirect_ms_batch: Any | None = None,
@@ -149,7 +151,7 @@ def train_step_v8(
         rows,
         famo_balancer=famo_balancer,
         split_affinity_by_class=bool(split_affinity_by_class),
-        has_tcr_infonce=use_tcr,
+        has_tcr_infonce=bool(use_tcr or tcr_infonce_configured),
         shared_bank_batch=shared_bank_batch,
     )
     chunks = _pack_v8_atomic_microbatches(rows, micro_batch_max_rows)
@@ -593,7 +595,7 @@ def train_step_v8(
                 )
                 if cl is not None:
                     ew = (
-                        float(plan.fixed_famo_weights["apc_contrast"])
+                        float(plan.fixed_famo_weights["apc_contrast"]) * float(aux_weight_mult)
                         if (
                             plan.fixed_famo_weights is not None
                             and "apc_contrast" in plan.fixed_famo_weights

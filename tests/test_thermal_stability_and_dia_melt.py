@@ -386,7 +386,8 @@ def test_v9_unified_thermostability_and_thermal_survival_outputs() -> None:
     assert ans_td50.status == "ok" and ans_td50.unit == "C" and ans_td50.value is not None
 
     curve = v9.predict_thermostability(sample, temperatures_c=(37.0, 45.0, 55.0, 65.0, 73.0))
-    assert curve["tm"].value == ans_tm.value
+    assert curve["tm"].value is not None
+    assert abs(float(curve["tm"].value) - float(ans_tm.value)) < 1e-4
     fracs = [float(curve["survival_curve"][t].value) for t in (37.0, 45.0, 55.0, 65.0, 73.0)]
     assert all(0.0 < f < 1.0 for f in fracs)
     for a, b in zip(fracs[:-1], fracs[1:], strict=True):

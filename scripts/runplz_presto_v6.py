@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import replace
 import gzip
 import importlib
@@ -2726,7 +2727,7 @@ def run_presto_v6(
                 "stability": 0.11,
                 "tcell": 0.09,
                 "processing": 0.05,
-                "yeast_continuous": 0.04,
+                "yeast_continuous": 0.05,
                 "apc_contrast": 0.03,
                 "ms_detect": 0.025,
                 "quant_abundance": 0.015,
@@ -2740,7 +2741,7 @@ def run_presto_v6(
                 "stability": 0.10,
                 "tcell": 0.08,
                 "processing": 0.04,
-                "yeast_continuous": 0.010,
+                "yeast_continuous": 0.015,
                 "apc_contrast": 0.010,
                 "ms_detect": 0.008,
                 "quant_abundance": 0.005,
@@ -2754,7 +2755,7 @@ def run_presto_v6(
                 "stability": 0.16,
                 "tcell": 0.14,
                 "processing": 0.08,
-                "yeast_continuous": 0.045,
+                "yeast_continuous": 0.08,
                 "apc_contrast": 0.035,
                 "ms_detect": 0.025,
                 "quant_abundance": 0.015,
@@ -2764,12 +2765,12 @@ def run_presto_v6(
         else:
             famo_fams = UNIFIED_FAMO_FAMILIES
             famo_priors = {
-                "elution": 0.36,
+                "elution": 0.35,
                 "affinity": 0.26,
                 "stability": 0.11,
                 "tcell": 0.09,
                 "processing": 0.05,
-                "yeast_continuous": 0.04,
+                "yeast_continuous": 0.05,
                 "apc_contrast": 0.03,
                 "ms_detect": 0.025,
                 "quant_abundance": 0.015,
@@ -2782,7 +2783,7 @@ def run_presto_v6(
                 "stability": 0.10,
                 "tcell": 0.08,
                 "processing": 0.04,
-                "yeast_continuous": 0.010,
+                "yeast_continuous": 0.015,
                 "apc_contrast": 0.010,
                 "ms_detect": 0.008,
                 "quant_abundance": 0.005,
@@ -2795,7 +2796,7 @@ def run_presto_v6(
                 "stability": 0.16,
                 "tcell": 0.14,
                 "processing": 0.08,
-                "yeast_continuous": 0.045,
+                "yeast_continuous": 0.08,
                 "apc_contrast": 0.035,
                 "ms_detect": 0.025,
                 "quant_abundance": 0.015,
@@ -2864,12 +2865,27 @@ def run_presto_v6(
         else "missing"
     )
     _embargo_digest_fp = _hash_protected_embargo(hl_protected)
+    # Strip volatile execution/path keys from train_config["run"] so explicit --resume-from,
+    # alternate VM mount paths, or extended step budgets pass continuation verification (#310).
+    _fp_train_cfg = train_cfg.to_dict()
+    _fp_run = dict(_fp_train_cfg.get("run") or {})
+    for _vol_k in (
+        "resume_from",
+        "auto_resume",
+        "warm_start_from",
+        "local_data_dir",
+        "steps",
+        "eval_every_steps",
+        "sync_volume",
+    ):
+        _fp_run.pop(_vol_k, None)
+    _fp_train_cfg["run"] = _fp_run
     continuation_fingerprint: dict[str, Any] = {
         "run_id": run_id,
         "manifest_sha256": _manifest_digest_fp,
         "embargo_sha256": _embargo_digest_fp,
         "model_config": model.config.to_dict(),
-        "train_config": train_cfg.to_dict(),
+        "train_config": _fp_train_cfg,
     }
 
     _stateful_samplers: dict[str, Any] = {
@@ -3083,6 +3099,7 @@ def run_presto_v6(
         target_high=float(train_exec_plan.aimd_target_high),
         sb_skip_ckpt_budget=int(train_exec_plan.sb_skip_ckpt_budget),
         sb_skip_ckpt_max=int(sb_skip_max),
+        max_oom_backoff_level=2,
     )
     micro_cap = micro_ctrl.micro_cap
     telem_path = out_dir / "telemetry.jsonl"
@@ -3387,16 +3404,17 @@ def run_presto_v6(
             + bulk_batch
             + aux_draws["raw_aux"]
         )
-        # Smart cross-allele MS binding InfoNCE groups (pure Q0 pocket specificity)
+        # Smart cross-allele MS binding InfoNCE groups (pure Q0 pocket specificity).
+        # Always observe positives on even steps so aux_every_k_steps=2 never misses 50% of data.
         as_anchors = max(16, int(round(24 * aux_scale))) if batch_size >= 512 else 16
         as_negs = 20 if batch_size >= 512 else 16
-        as_groups = (
-            allele_swap_pool.sample_groups(
+        if run_aux_step:
+            as_groups = allele_swap_pool.sample_groups(
                 raw_batch, rng, anchors_per_class=as_anchors, negatives_per_anchor=as_negs
             )
-            if run_aux_step
-            else []
-        )
+        else:
+            allele_swap_pool.observe_batch(raw_batch)
+            as_groups = []
         # Smart biologically grounded negatives: OTF proteome + balanced causal +
         # full-catalog pocket-scrambled binding & cross-class swaps (all cosine-decayed!)
         synth_aug, _ = synth_layerer.augment_batch(
@@ -3494,6 +3512,7 @@ def run_presto_v6(
                     compute_receptors=True,
                     training=True,
                     pin_memory=train_exec_plan.pin_memory,
+                    rng=random.Random(int(seed) * 1_000_043 + int(step)),
                 )
             if fast_peptide_ms_rows and float(fast_peptide_ms_weight) > 0.0:
                 fast_peptide_ms_collated_cpu = collate_observations_to_v8_batch(
@@ -3503,6 +3522,7 @@ def run_presto_v6(
                     compute_receptors=False,
                     training=True,
                     pin_memory=train_exec_plan.pin_memory,
+                    rng=random.Random(int(seed) * 1_000_051 + int(step)),
                 )
             if run_aux_step:
                 from presto.training.train_v8 import (
@@ -3711,16 +3731,24 @@ def run_presto_v6(
                 compute_receptors=True,
                 training=True,
                 pin_memory=train_exec_plan.pin_memory,
+                rng=random.Random(int(seed) * 1_000_043 + int(step)),
             )
-        if hw_profile.device_type == "cuda":
-            torch.cuda.reset_peak_memory_stats(hw_profile.device_index)
+        in_warmup_step = bool(step <= 20)
+        tcr_infonce_is_configured = bool(float(tcr_infonce_weight) > 0.0 and stg["enable_tcr"])
         metrics: dict[str, float] = {}
         for _oom_try in range(6):
+            # Reset peak VRAM INSIDE the retry loop so a successful retry never reads the
+            # failed attempt's stale 78 GB peak and permanently traps micro_ctrl in mb=2!
+            if hw_profile.device_type == "cuda":
+                torch.cuda.reset_peak_memory_stats(hw_profile.device_index)
             micro_cap = micro_ctrl.micro_cap
+            eff_backoff = max(int(micro_ctrl.oom_backoff_level), int(_oom_try))
             step_exec_plan = (
                 train_exec_plan.with_sb_skip_ckpt_budget(micro_ctrl.sb_skip_ckpt_budget)
-                if _oom_try == 0
-                else train_exec_plan.backoff_for_oom(_oom_try)
+                if eff_backoff == 0
+                else train_exec_plan.backoff_for_oom(eff_backoff).with_sb_skip_ckpt_budget(
+                    micro_ctrl.sb_skip_ckpt_budget
+                )
             )
             try:
                 metrics = train_step_v8(
@@ -3756,6 +3784,8 @@ def run_presto_v6(
                     allele_swap_margin=allele_swap_margin,
                     coreceptor_swap_weight=eff_cswap_w,
                     tcr_infonce_weight=eff_tcr_w,
+                    tcr_infonce_configured=tcr_infonce_is_configured,
+                    aux_weight_mult=aux_w_mult,
                     dia_dda_pairs=dia_dda_batch,
                     dia_dda_weight=float(stg["dia_dda_weight"]) * aux_w_mult,
                     indirect_ms_batch=indirect_ms_batch,
@@ -3789,14 +3819,21 @@ def run_presto_v6(
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
                 prev_cap = micro_cap
-                new_cap = micro_ctrl.on_oom(batch_rows=len(batch))
+                prev_bo = micro_ctrl.oom_backoff_level
+                new_cap = micro_ctrl.on_oom(batch_rows=len(batch), in_warmup=in_warmup_step)
+                next_bo = max(micro_ctrl.oom_backoff_level, _oom_try + 1)
+                next_sb_pair = train_exec_plan.backoff_for_oom(next_bo).sb_pair_chunk_size
                 print(
-                    f"[v6] OOM at step={step} micro_cap={prev_cap} -> backing off to "
-                    f"micro_cap={new_cap} (oom_count={micro_ctrl.oom_count}, "
-                    f"sb_pair={train_exec_plan.backoff_for_oom(_oom_try + 1).sb_pair_chunk_size})",
+                    f"[v6] OOM at step={step} micro_cap={prev_cap}->{new_cap} "
+                    f"backoff={prev_bo}->{micro_ctrl.oom_backoff_level} "
+                    f"(oom_count={micro_ctrl.oom_count}, sb_pair={next_sb_pair})",
                     flush=True,
                 )
-                if new_cap == prev_cap and _oom_try >= 2:
+                if (
+                    new_cap == prev_cap
+                    and micro_ctrl.oom_backoff_level == prev_bo
+                    and _oom_try >= 2
+                ):
                     raise
         else:
             raise RuntimeError(f"Exhausted all OOM retries at step {step}")
@@ -3812,6 +3849,7 @@ def run_presto_v6(
             total_vram_gb=vram_gb,
             batch_rows=len(batch),
             micro_batches=int(metrics.get("micro_batches", 1.0)),
+            in_warmup=in_warmup_step,
         )
         if micro_cap != prev_cap or micro_ctrl.sb_skip_ckpt_budget != prev_sb_skip:
             print(
@@ -3922,7 +3960,12 @@ def run_presto_v6(
             # Save & sync trained checkpoint BEFORE running evaluation suites so a downstream
             # eval probe error can never discard hours of trained weights!
             _save_and_sync_ckpt(step, step_rng_state)
-            with ema.swap(model):
+            _eval_amp_ctx: Any = (
+                torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=True)
+                if can_bf16
+                else nullcontext()
+            )
+            with ema.swap(model), _eval_amp_ctx:
                 v_rec = evaluate_v6_suites(
                     model,
                     aff_val=aff_val,
@@ -3938,6 +3981,7 @@ def run_presto_v6(
                     expanded_stability_val=exp_stab_val_rows,
                     val_history=val_hist,
                     corpus_manifest=corpus_manifest,
+                    use_bf16=can_bf16,
                 )
                 if True:
                     from presto.training.isolated_assay_eval import _safe_auroc, _safe_spearman

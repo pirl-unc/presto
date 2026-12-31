@@ -151,8 +151,11 @@ def evaluate_v6_suites(
     expanded_stability_val: Sequence[Any] = (),
     val_history: Sequence[Mapping[str, Any]] = (),
     corpus_manifest: Mapping[str, Any] | None = None,
+    use_bf16: bool = False,
 ) -> dict[str, Any]:
     """Run held-out validation with canonical targets, method tracks, Part B & 4 Release Gates."""
+    from contextlib import nullcontext
+
     import numpy as np
     from scipy.stats import spearmanr
     from sklearn.metrics import roc_auc_score
@@ -186,6 +189,13 @@ def evaluate_v6_suites(
                 raise ValueError("Part B resolved MHC inputs changed within this run")
     model.eval()
     t_ev = time.monotonic()
+    _first_p = next(model.parameters(), None)
+    _eval_on_cuda = bool(_first_p is not None and _first_p.device.type == "cuda")
+    _amp_ctx: Any = (
+        torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=True)
+        if (bool(use_bf16) and _eval_on_cuda)
+        else nullcontext()
+    )
 
     def _mhc_from_cat(cls_k: str, al: str) -> MHCInput:
         assert allele_cat is not None
@@ -194,28 +204,31 @@ def evaluate_v6_suites(
     @torch.inference_mode()
     def _score_batches(obs_list: Sequence[Observation]) -> dict[str, np.ndarray]:
         pres_l, phys_l, ms_l, prim_l, mm_l = [], [], [], [], []
-        for i in range(0, len(obs_list), chunk_size):
-            sub = obs_list[i : i + chunk_size]
-            b = model.forward_batch(sub, compute_receptors=False)
-            surf = b["row_log_n_surface"].float().cpu().numpy()
-            phys = b.get("row_log_n_surface_physics", b["row_log_n_surface"]).float().cpu().numpy()
-            pres_l.append(surf)
-            phys_l.append(phys)
-            ms_l.append(b["q4"]["ms_observation"].float().cpu().numpy())
-            prim_l.append(b["primary_values"].float().cpu().numpy())
-            q5_c = b.get("q5_cands")
-            rb_q0 = b.get("row_best_q0_cand") or b["row_best_cand"]
-            if q5_c is not None:
-                mm_arr = np.array(
-                    [
-                        float(q5_c["tcell_multimer_binding"][bc].item()) if bc >= 0 else 0.0
-                        for bc in rb_q0
-                    ],
-                    dtype=np.float64,
+        with _amp_ctx:
+            for i in range(0, len(obs_list), chunk_size):
+                sub = obs_list[i : i + chunk_size]
+                b = model.forward_batch(sub, compute_receptors=False)
+                surf = b["row_log_n_surface"].float().cpu().numpy()
+                phys = (
+                    b.get("row_log_n_surface_physics", b["row_log_n_surface"]).float().cpu().numpy()
                 )
-            else:
-                mm_arr = np.zeros((len(sub),), dtype=np.float64)
-            mm_l.append(mm_arr)
+                pres_l.append(surf)
+                phys_l.append(phys)
+                ms_l.append(b["q4"]["ms_observation"].float().cpu().numpy())
+                prim_l.append(b["primary_values"].float().cpu().numpy())
+                q5_c = b.get("q5_cands")
+                rb_q0 = b.get("row_best_q0_cand") or b["row_best_cand"]
+                if q5_c is not None:
+                    mm_arr = np.array(
+                        [
+                            float(q5_c["tcell_multimer_binding"][bc].item()) if bc >= 0 else 0.0
+                            for bc in rb_q0
+                        ],
+                        dtype=np.float64,
+                    )
+                else:
+                    mm_arr = np.zeros((len(sub),), dtype=np.float64)
+                mm_l.append(mm_arr)
         return {
             "pres": np.concatenate(pres_l) if pres_l else np.array([], dtype=np.float64),
             "phys": np.concatenate(phys_l) if phys_l else np.array([], dtype=np.float64),
