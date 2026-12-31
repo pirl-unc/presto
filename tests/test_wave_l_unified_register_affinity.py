@@ -40,82 +40,25 @@ def _dummy_mhc(
 
 def _make_v8(
     *,
-    q0_arch: str = "sliding_softpocket_fixed",
-    rfe_mode: str = "occupancy_weighted_pocket_energy",
-    readout_mode: str = "split_linear",
-    use_ms_biophys_protocol: bool = False,
     use_mechanistic_erap_module: bool = False,
 ) -> PrestoV8:
-    cfg = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=64,
         n_layers=2,
         n_heads=4,
         d_ff=128,
-        q0_arch=q0_arch,
-        readout_mode=readout_mode,
-        register_free_energy_mode=rfe_mode,
         groove_grid_mode="binding_groove",
-        direct_pocket_bilinear=True,
         direct_bilinear_rank=16,
-        anchor_pinned_bulge=True,
-        unified_register_priors=True,
-        distinct_binding_assay_heads=True,
         dedicated_ms_encoder=True,
-        use_ms_biophys_protocol=use_ms_biophys_protocol,
         use_mechanistic_erap_module=use_mechanistic_erap_module,
     )
     return PrestoV8(cfg)
 
 
-def test_binding_mlp_readout_mode_no_double_decode_and_step0_parity() -> None:
-    """Verify binding_mlp starts equal to split_linear and trains cleanly across all heads."""
-    torch.manual_seed(2)
-    m_lin = _make_v8(rfe_mode="occupancy_weighted_pocket_energy", readout_mode="split_linear")
-    torch.manual_seed(2)
-    m_mlp = _make_v8(rfe_mode="occupancy_weighted_pocket_energy", readout_mode="binding_mlp")
-    m_mlp.load_state_dict(m_lin.state_dict(), strict=False)
-    m_lin.eval()
-    m_mlp.eval()
-
-    m = _dummy_mhc()
-    rows = [
-        Observation(
-            observation_id=f"r_{ep}",
-            source="test",
-            endpoint=ep,
-            peptide="NLVPMVATV",
-            mhc=(m,),
-            value=10.0,
-            qualifier="=",
-            context=Context(),
-        )
-        for ep in ("ic50", "half_life", "tm", "koff", "kon")
-    ]
-    with torch.no_grad():
-        o1 = m_lin.forward_batch(rows, compute_receptors=False)
-        o2 = m_mlp.forward_batch(rows, compute_receptors=False)
-    assert torch.allclose(o1["primary_values"], o2["primary_values"], atol=1e-5)
-
-    m_mlp.train()
-    m_mlp.zero_grad()
-    o_tr = m_mlp.forward_batch(rows, compute_receptors=False)
-    o_tr["primary_values"].pow(2).mean().backward()
-    assert m_mlp.binding_readout_mlp is not None
-    grad_sum = sum(
-        p.grad.abs().sum().item()
-        for p in m_mlp.binding_readout_mlp.parameters()
-        if p.grad is not None
-    )
-    assert grad_sum > 0.0
-
-
 def test_ms_biophys_protocol_pres_invariance_and_step1_cys_gradient() -> None:
     """Verify MSAssayLayer preserves exact Pres invariance while giving Step-1 Cys gradients."""
     torch.manual_seed(3)
-    model = _make_v8(
-        rfe_mode="occupancy_weighted_pocket_energy",
-        use_ms_biophys_protocol=True,
-    )
+    model = _make_v8()
     m = _dummy_mhc()
     r_unalk = Observation(
         observation_id="c1",
@@ -214,7 +157,7 @@ def test_erap_precollation_parity_and_missing_flank_neutralization() -> None:
 def test_largen_v16_tcell_and_elution_evaluators() -> None:
     """Verify Large-N native T-cell macro-AUROC and unseen-study 1:99 elution evaluators."""
     torch.manual_seed(5)
-    model = _make_v8(rfe_mode="occupancy_weighted_pocket_energy")
+    model = _make_v8()
     m = _dummy_mhc()
 
     # 1. Native T-cell panel across 2 families
@@ -295,42 +238,26 @@ def test_multiallele_bag_agg_logsumexp_monotonicity_and_deconvolution_panel() ->
 
     bag_lme, _ = _aggregate_allele_bag_logits(scores, seg, 1, cnt, "logmeanexp")
     bag_lse, w_lse = _aggregate_allele_bag_logits(scores, seg, 1, cnt, "logsumexp")
-    bag_nor, w_nor = _aggregate_allele_bag_logits(scores, seg, 1, cnt, "noisy_or")
 
-    # logmeanexp suffers -log(6) = -1.7918 penalty; logsumexp & noisy_or preserve ~+4.00!
+    # logmeanexp suffers -log(6) = -1.7918 penalty; logsumexp preserves ~+4.00!
     assert abs(float(bag_lme.item()) - (4.0 - math.log(6.0))) < 1e-3
     assert abs(float(bag_lse.item()) - 4.0) < 1e-3
-    assert float(bag_nor.item()) > 4.0 and math.isfinite(float(bag_nor.item()))
     assert float(w_lse[0].item()) > 0.999 and abs(float(w_lse.sum().item()) - 1.0) < 1e-5
-    assert float(w_nor[0].item()) > 0.99
 
     # Exact gradient check: d(logsumexp)/d(s_a) == w_a
     bag_lse.sum().backward()
     assert scores.grad is not None
     assert torch.allclose(scores.grad, w_lse.detach(), atol=1e-5)
 
-    # Noisy-OR numerical stability at extremes [-20, +20]
-    for extreme_v in (-20.0, -5.0, 0.0, 5.0, 20.0):
-        ex_s = torch.tensor([extreme_v, extreme_v - 2.0])
-        ex_b, ex_w = _aggregate_allele_bag_logits(
-            ex_s, torch.zeros(2, dtype=torch.long), 1, torch.tensor([2.0]), "noisy_or"
-        )
-        assert torch.isfinite(ex_b).all() and torch.isfinite(ex_w).all()
-        assert abs(float(ex_w.sum().item()) - 1.0) < 1e-5
-
     # 2. End-to-end PrestoV8 monotonicity & predict_panel per-allele deconvolution
     torch.manual_seed(7)
-    cfg = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=32,
         n_layers=1,
         n_heads=4,
         d_ff=64,
-        q0_arch="sliding_softpocket_fixed",
-        register_free_energy_mode="occupancy_weighted_pocket_energy",
         bag_agg_mode="logsumexp",
-        direct_pocket_bilinear=True,
         direct_bilinear_rank=8,
-        use_dual_processing=True,
         dedicated_ms_encoder=True,
         groove_grid_mode="binding_groove",
     )
@@ -430,12 +357,11 @@ def test_shared_bank_round_robin_multiallele_hard_decoys_and_logsumexp_parity() 
     from presto.training.shared_bank_negatives import BankDecoyEntry, SharedBankNegativeEngine
 
     torch.manual_seed(9)
-    cfg = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=32,
         n_layers=1,
         n_heads=4,
         d_ff=64,
-        q0_arch="sliding_softpocket_fixed",
         bag_agg_mode="logsumexp",
         dedicated_ms_encoder=True,
         groove_grid_mode="binding_groove",
@@ -620,17 +546,12 @@ def test_pres_kd_nonbinder_cap_and_separate_nk_peptide_attention_and_cached_coor
 
     # 3. Separate NK head reads peptide P5/P6/P8 residues while respecting detach_q5_upstream!
     torch.manual_seed(11)
-    cfg = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=32,
         n_layers=1,
         n_heads=4,
         d_ff=64,
-        q0_arch="sliding_softpocket_fixed",
-        register_free_energy_mode="occupancy_weighted_pocket_energy",
         bag_agg_mode="logsumexp",
-        pres_kd_nonbinder_cap=5.0,
-        separate_nk_head=True,
-        detach_q5_upstream=True,
         dedicated_ms_encoder=True,
         groove_grid_mode="binding_groove",
     )
@@ -681,21 +602,15 @@ def test_langmuir_occupancy_presentation_physics_and_param_groups() -> None:
     from presto.training.train_v8 import build_v8_param_groups
 
     torch.manual_seed(17)
-    cfg = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=32,
         n_layers=1,
         n_heads=4,
         d_ff=64,
-        q0_arch="sliding_softpocket_fixed",
-        register_free_energy_mode="occupancy_weighted_pocket_energy",
         bag_agg_mode="logsumexp",
-        presentation_binding_model="langmuir_occupancy",
         loading_half_max_kd_nm_init=500.0,
-        separate_nk_head=True,
-        detach_q5_upstream=True,
         dedicated_ms_encoder=True,
         groove_grid_mode="binding_groove",
-        recog_supply_anchor=True,
     )
     model = PrestoV8(cfg)
     assert model.presentation_background_floor_logit is not None
@@ -768,25 +683,6 @@ def test_langmuir_occupancy_presentation_physics_and_param_groups() -> None:
         assert grp["group_tag"] == "scalar"
         assert grp["weight_decay"] == 0.0
         assert abs(float(grp["lr"]) - 4e-3) < 1e-9
-
-    # Also verify exact two-state nonspecific_binding_kd_nm in nM on linear mode
-    cfg_ns = PrestoV8Config(
-        d_model=32,
-        n_layers=1,
-        n_heads=4,
-        d_ff=64,
-        q0_arch="sliding_softpocket_fixed",
-        presentation_binding_model="linear",
-        nonspecific_binding_kd_nm=100_000.0,
-        groove_grid_mode="binding_groove",
-    )
-    m_ns = PrestoV8(cfg_ns)
-    lk = torch.tensor([1.0, 2.7, 6.5], requires_grad=True)
-    lo, _, _ = m_ns._compute_binding_loading_logit(lk, dtype=torch.float32)
-    lo.sum().backward()
-    assert lk.grad is not None
-    assert float(lk.grad[0].abs().item()) > 1.4
-    assert float(lk.grad[2].abs().item()) < 0.08
 
 
 def test_cached_rope_and_arange_support_training_after_inference() -> None:

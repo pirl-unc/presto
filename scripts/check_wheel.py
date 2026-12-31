@@ -76,9 +76,9 @@ from presto.data.biology_sequences import _load_catalog
 assert len(_load_catalog()) > 0
 print('Installed wheel version and packaged biological resources verified.')
 import torch
-from presto.models import PrestoV8, PrestoV8Config
+from presto.models import PrestoConfig, PrestoV8
 from presto.data.modular import MHCInput, Observation
-model = PrestoV8(PrestoV8Config(d_model=32, n_layers=1, n_heads=2, d_ff=64, dropout=0.0)).eval()
+model = PrestoV8(PrestoConfig.preset('XS', d_model=32, n_heads=2, d_ff=64, dropout=0.0)).eval()
 rows = [Observation('wheel-'+c, 'artificial-software-fixture', 'ic50', peptide,
                     (MHCInput('ACDEFGHIK'*10, 'LMNPQRSTV'*10, c),), split='predict')
         for c, peptide in [('I', 'ACDEFGHIK'), ('II', 'ACDEFGHIKLMN')]]

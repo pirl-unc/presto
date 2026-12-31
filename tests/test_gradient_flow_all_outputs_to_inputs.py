@@ -105,31 +105,17 @@ def _build_full_v8(
     detach_q5_upstream: bool = True,
 ) -> PrestoV8:
     torch.manual_seed(101)
-    cfg = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=64,
         n_layers=1,
         n_heads=4,
         d_ff=128,
         dropout=0.0,
-        q0_arch=q0_arch,
         conformer_kernel_size=conformer_kernel_size,
         groove_grid_mode="binding_groove",
-        q5_tcr_kir_rim=True,
-        direct_pocket_bilinear=True,
         direct_bilinear_rank=8,
-        anchor_pinned_bulge=True,
-        unified_register_priors=True,
-        use_dual_processing=True,
-        distinct_binding_assay_heads=True,
-        topology_gated_aff_offset=True,
         dedicated_ms_encoder=True,
-        detach_q5_upstream=detach_q5_upstream,
-        physical_mz_im=True,
-        thermodynamic_half_life_anchor=True,
-        openness_gated_pres_ctx=True,
-        recog_supply_anchor=True,
         use_mechanistic_erap_module=use_mechanistic_erap_module,
-        separate_lab_digestion=separate_lab_digestion,
     )
     return PrestoV8(cfg)
 
@@ -820,15 +806,13 @@ def test_sliding_softpocket_variants_gradient_flow() -> None:
     ]
     for arch in ("sliding_softpocket", "sliding_softpocket_fixed"):
         torch.manual_seed(77)
-        cfg = PrestoV8Config(
+        cfg = PrestoV8Config.from_flat(
             d_model=64,
             n_layers=1,
             n_heads=4,
             d_ff=128,
             dropout=0.0,
-            q0_arch=arch,
             groove_grid_mode="imgt_groove87",
-            direct_pocket_bilinear=True,
             direct_bilinear_rank=8,
         )
         m = PrestoV8(cfg)
@@ -1128,36 +1112,17 @@ def test_frontrunner_m1a_m3b_m2b_and_waved_full_output_to_input_gradient_flow() 
     ]
 
     torch.manual_seed(19)
-    cfg = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=64,
         n_layers=1,
         n_heads=4,
         d_ff=128,
         dropout=0.0,
-        q0_arch="sliding_softpocket_fixed",
         groove_grid_mode="binding_groove",
-        q5_tcr_kir_rim=True,
-        direct_pocket_bilinear=True,
         direct_bilinear_rank=8,
-        anchor_pinned_bulge=True,
-        unified_register_priors=True,
-        use_dual_processing=True,
-        distinct_binding_assay_heads=True,
-        topology_gated_aff_offset=True,
         dedicated_ms_encoder=False,
         ms_encoder_mode="shared_rope_adapter_detach_fly",
-        detach_q5_upstream=True,
-        physical_mz_im=True,
-        register_free_energy_mode="occupancy_weighted_pocket_energy",
-        readout_mode="split_linear",
-        thermodynamic_half_life_anchor=True,
         thermodynamic_thermal_anchor=True,
-        openness_gated_pres_ctx=True,
-        recog_supply_anchor=True,
-        separate_lab_digestion=True,
-        use_ms_biophys_protocol=True,
-        presentation_binding_model="langmuir_occupancy",
-        separate_nk_head=True,
         sequence_pos_encoding="rope",
         groove_3d_contact_bias=True,
         use_qk_norm=True,

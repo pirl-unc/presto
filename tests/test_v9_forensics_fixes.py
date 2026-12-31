@@ -40,7 +40,7 @@ def _base_cfg(**overrides: Any) -> PrestoV8Config:
         "pres_wt_delta_bound": 2.0,
     }
     kw.update(overrides)
-    return PrestoV8Config(**kw)
+    return PrestoV8Config.from_dict(kw)
 
 
 def _last_linear(mod: nn.Module) -> nn.Linear:
@@ -59,36 +59,29 @@ def _patch_crisp_open_prob(monkeypatch: pytest.MonkeyPatch, model: PrestoV8) -> 
         g_ctx_u: torch.Tensor, g_grid: torch.Tensor | None = None
     ) -> dict[str, torch.Tensor]:
         out = orig_geom_fn(g_ctx_u, g_grid)
-        # kappa=7.0 -> open~0.004 (closed); kappa=-4.0 -> open~0.996 (open)
-        kap = torch.tensor([7.0, -4.0], device=g_ctx_u.device, dtype=out["kappa_n"].dtype)
-        out["kappa_n"] = kap
-        out["kappa_c"] = kap
+        # kappa_raw=7.0 -> open~0.0009 (closed); kappa_raw=-7.0 -> open~0.9991 (open)
+        kap_raw = torch.tensor([7.0, -7.0], device=g_ctx_u.device, dtype=out["kappa_n_raw"].dtype)
+        out["kappa_n_raw"] = kap_raw
+        out["kappa_c_raw"] = kap_raw
+        out["kappa_n"] = torch.nn.functional.softplus(kap_raw)
+        out["kappa_c"] = torch.nn.functional.softplus(kap_raw)
         return out
 
     monkeypatch.setattr(sl, "groove_geometry", _mock_geom)
 
 
-def test_backward_compat_disabled_adds_zero_params() -> None:
+def test_cleanfluor_open_offset_always_active_and_retired_topopres_removed() -> None:
     m = PrestoV8(_base_cfg())
-    assert m.pres_kd_slope_open_raw is None
-    assert m.pres_kd_center_open is None
-    assert m.pres_proc_scale_open_raw is None
-    assert m.aff_assay_offset_open is None
+    assert not hasattr(m, "pres_kd_slope_open_raw")
+    assert not hasattr(m, "pres_kd_center_open")
+    assert not hasattr(m, "pres_proc_scale_open_raw")
+    assert m.aff_assay_offset_open is not None
 
 
-def test_topopres_splits_open_vs_closed_scalars_and_wt_bound(
+def test_pres_wt_delta_bound_caps_presentation_residual(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    m = PrestoV8(
-        _base_cfg(
-            topology_split_presentation=True,
-            pres_wt_delta_bound=2.0,
-            pres_wt_delta_bound_open=0.35,
-        )
-    ).eval()
-    assert m.pres_kd_slope_open_raw is not None
-    assert m.pres_kd_center_open is not None
-    assert m.pres_proc_scale_open_raw is not None
+    m = PrestoV8(_base_cfg(pres_wt_delta_bound=1.25)).eval()
 
     obs = [
         Observation(
@@ -114,29 +107,14 @@ def test_topopres_splits_open_vs_closed_scalars_and_wt_bound(
     ]
     with torch.no_grad():
         m.readout.to_b_mu.bias.fill_(5.0)
-        m.pres_kd_center_open.fill_(4.70)
 
     _patch_crisp_open_prob(monkeypatch, m)
     with torch.inference_mode():
         b = m.forward_batch(obs, compute_receptors=False)
 
     dw = b["c_delta_wt"].float()
-    assert abs(float(dw[0])) > 1.5, f"Closed groove should keep ~2.0 bound, got {float(dw[0])}"
-    assert abs(float(dw[1])) <= 0.40, (
-        f"Open groove must stay tightly bounded near 0.35, got {float(dw[1])}"
-    )
-
-    phys_before = b["row_log_n_surface_physics"].float().clone()
-    with torch.no_grad():
-        m.pres_kd_center_open.add_(2.0)
-    with torch.inference_mode():
-        b2 = m.forward_batch(obs, compute_receptors=False)
-    phys_after = b2["row_log_n_surface_physics"].float()
-    d_closed = abs(float(phys_after[0] - phys_before[0]))
-    d_open = abs(float(phys_after[1] - phys_before[1]))
-    assert d_open > 20.0 * max(d_closed, 1e-6), (
-        f"Expected open-only shift, got {d_closed}, {d_open}"
-    )
+    assert 1.15 < abs(float(dw[0])) <= 1.26, f"Expected ~1.25 bound, got {float(dw[0])}"
+    assert 1.15 < abs(float(dw[1])) <= 1.26, f"Expected ~1.25 bound, got {float(dw[1])}"
 
 
 def test_cleanfluor_isolates_open_groove_from_closed_fitc_offset_and_parity(

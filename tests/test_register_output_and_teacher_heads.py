@@ -2,13 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict
-import json
 from pathlib import Path
 import random
 
-import pyarrow as pa
-import pyarrow.parquet as pq
 import pytest
 import torch
 
@@ -16,19 +12,11 @@ from presto.data.arrow_pool import ArrowObservationPool, build_nested_set_sister
 from presto.data.modular import MHCInput, Observation
 from presto.data.modular_sources import write_observations_parquet
 from presto.inference.v9_unified import PrestoV9Unified, Question, Sample
-from presto.models.presto_v8 import PrestoV8, PrestoV8Config, decode_binding_register
-from presto.training.teacher_distill import (
-    TEACHER_LICENSE_TIERS,
-    TeacherDistillPool,
-    TeacherDistillRecord,
-    compute_v8_teacher_distill_loss,
-)
+from presto.models.presto_v8 import PrestoConfig, PrestoV8
 from presto.training.train_v8 import (
-    _compute_v8_chunk,
     _build_v8_plan,
-    build_v8_optimizer,
+    _compute_v8_chunk,
     compute_v8_nested_consistency_loss,
-    train_step_v8,
 )
 
 
@@ -52,36 +40,25 @@ def _mhc_c2() -> MHCInput:
 
 def _make_model(
     *,
-    q0_arch: str = "sliding_softpocket",
-    coupled_boltzmann_kd: bool = True,
     boltzmann_kd_residual_bound: float = 0.0,
-    enable_teacher_heads: bool = False,
     dedicated_ms_encoder: bool = True,
 ) -> PrestoV8:
     torch.manual_seed(17)
-    cfg = PrestoV8Config(
+    cfg = PrestoConfig.from_flat(
         d_model=64,
         n_layers=2,
         n_heads=4,
         d_ff=128,
         dropout=0.0,
-        q0_arch=q0_arch,
         groove_grid_mode="imgt_core72",
-        direct_pocket_bilinear=True,
-        anchor_pinned_bulge=True,
-        unified_register_priors=True,
-        distinct_binding_assay_heads=True,
         dedicated_ms_encoder=dedicated_ms_encoder,
-        coupled_boltzmann_kd=coupled_boltzmann_kd,
         boltzmann_kd_residual_bound=boltzmann_kd_residual_bound,
-        enable_teacher_heads=enable_teacher_heads,
     )
     return PrestoV8(cfg)
 
 
-@pytest.mark.parametrize("q0_arch", ["sliding_softpocket", "sliding_softpocket_fixed"])
-def test_visible_binding_register_parity_and_simplex(q0_arch: str, tmp_path: Path) -> None:
-    model = _make_model(q0_arch=q0_arch).eval()
+def test_visible_binding_register_parity_and_simplex(tmp_path: Path) -> None:
+    model = _make_model().eval()
     m1, m2 = _mhc_c1(), _mhc_c2()
     rows = [
         Observation(
@@ -140,7 +117,7 @@ def test_visible_binding_register_parity_and_simplex(q0_arch: str, tmp_path: Pat
     torch.save(
         {
             "run_id": "test_reg",
-            "model_config": asdict(model.config),
+            "model_config": model.config.to_dict(),
             "model_state_dict": model.state_dict(),
             "ema_state_dict": {"updates": 10, "shadow": shadow_sd},
         },
@@ -162,8 +139,7 @@ def test_visible_binding_register_parity_and_simplex(q0_arch: str, tmp_path: Pat
 
 
 def test_unbounded_boltzmann_kd_and_pure_register_gradients() -> None:
-    model = _make_model(coupled_boltzmann_kd=True, boltzmann_kd_residual_bound=0.0)
-    assert model.teacher_heads is None  # 0 teacher params in pure mode!
+    model = _make_model(boltzmann_kd_residual_bound=0.0)
     m2 = _mhc_c2()
 
     # 1. Exact candidate-register CE inside core_align drives direct gradients into cand_energy_head
@@ -271,7 +247,7 @@ def test_unbounded_boltzmann_kd_and_pure_register_gradients() -> None:
 
 def test_ms_physics_direct_weight_is_strictly_disjoint_from_q0() -> None:
     model = _make_model(dedicated_ms_encoder=True)
-    im_rows = [
+    ms_rows = [
         Observation(
             observation_id=f"im_{i}",
             source="gomez",
@@ -284,10 +260,23 @@ def test_ms_physics_direct_weight_is_strictly_disjoint_from_q0() -> None:
             provenance={"run_group_id": "run1", "precursor_charge": 2},
         )
         for i, pep in enumerate(["GILGFVFTL", "SIINFEKL", "PKYVKQNTLK"])
+    ] + [
+        Observation(
+            observation_id=f"rt_{i}",
+            source="gomez",
+            split="train",
+            endpoint="ms_quantity:retention_time",
+            peptide=pep,
+            mhc=(),
+            value=20.0 + 15.0 * i,
+            qualifier="=",
+            provenance={"run_group_id": "run1"},
+        )
+        for i, pep in enumerate(["GILGFVFTL", "SIINFEKL", "PKYVKQNTLK"])
     ]
     model.zero_grad(set_to_none=True)
-    plan = _build_v8_plan(im_rows)
-    loss, _ = _compute_v8_chunk(model, im_rows, plan, ms_physics_direct_weight=0.5)
+    plan = _build_v8_plan(ms_rows)
+    loss, _ = _compute_v8_chunk(model, ms_rows, plan, ms_physics_direct_weight=0.5)
     loss.backward()
     assert model.ms_backbone is not None
     ms_gn = sum(
@@ -304,175 +293,6 @@ def test_ms_physics_direct_weight_is_strictly_disjoint_from_q0() -> None:
         if p.grad is not None
     )
     assert q0_gn == 0.0
-
-
-def test_calibrated_teacher_assay_and_register_heads_and_parquet_pool(tmp_path: Path) -> None:
-    pure_m = _make_model(enable_teacher_heads=False)
-    dist_m = _make_model(enable_teacher_heads=True)
-    assert pure_m.teacher_heads is None
-    assert dist_m.teacher_heads is not None
-    assert sum(p.numel() for p in dist_m.parameters()) > sum(p.numel() for p in pure_m.parameters())
-
-    m1, m2 = _mhc_c1(), _mhc_c2()
-    recs = [
-        TeacherDistillRecord(
-            peptide="PKYVKQNTLKLAT",
-            mhc=(m2,),
-            teacher="netmhciipan_4_3",
-            license_tier="academic_dtu",
-            ba_log10_nm=1.37,
-            el_prob=0.88,
-            el_rank=0.58,
-            core_start=2,
-            core_len=9,
-            core_rel=0.98,
-            core_inverted=False,
-        ),
-        TeacherDistillRecord(
-            peptide="NPVVHFFKNIVTPR",
-            mhc=(m2,),
-            teacher="netmhciipan_4_3",
-            license_tier="academic_dtu",
-            ba_log10_nm=2.10,
-            el_prob=0.65,
-            el_rank=1.9,
-            core_start=3,
-            core_len=9,
-            core_rel=0.92,
-            core_inverted=False,
-        ),
-        # Non-binder should supervise BA + EL, NOT core register!
-        TeacherDistillRecord(
-            peptide="GGGGGGGGGGGGGG",
-            mhc=(m2,),
-            teacher="netmhciipan_4_3",
-            license_tier="academic_dtu",
-            ba_log10_nm=4.60,
-            el_prob=0.002,
-            el_rank=85.0,
-            core_start=1,
-            core_len=9,
-            core_rel=0.95,
-            core_inverted=False,
-        ),
-        # Inverted core should be skipped by core CE
-        TeacherDistillRecord(
-            peptide="AKYVKQNTLKLAT",
-            mhc=(m2,),
-            teacher="netmhciipan_4_3",
-            license_tier="academic_dtu",
-            ba_log10_nm=1.80,
-            el_prob=0.70,
-            el_rank=1.1,
-            core_start=2,
-            core_len=9,
-            core_rel=0.95,
-            core_inverted=True,
-        ),
-        TeacherDistillRecord(
-            peptide="GILGFVFTL",
-            mhc=(m1,),
-            teacher="mhcflurry_2",
-            license_tier=TEACHER_LICENSE_TIERS["mhcflurry_2"],
-            ba_log10_nm=1.41,
-            el_prob=0.85,
-            el_rank=0.19,
-            proc_prob=0.42,
-        ),
-    ]
-
-    dist_m.zero_grad(set_to_none=True)
-    tl, tm = compute_v8_teacher_distill_loss(dist_m, recs)
-    assert tl is not None
-    # Exactly 2 binders with valid non-inverted cores!
-    assert tm["teacher_core_n"] == 2.0
-    assert tm["teacher_ba_n"] == 5.0
-    assert tm["teacher_el_n"] == 5.0
-    assert tm["teacher_proc_n"] == 1.0
-    assert tm["loss_teacher_core"] > 0.0
-    tl.backward()
-    assert dist_m.q0_sliding_head is not None
-    assert dist_m.q0_sliding_head.cand_energy_head.weight.grad is not None
-    assert float(dist_m.q0_sliding_head.cand_energy_head.weight.grad.abs().sum().item()) > 0.0
-    assert dist_m.teacher_heads.el_scale_raw["netmhciipan_4_3"].grad is not None
-    assert dist_m.teacher_heads.proc_emb["mhcflurry_2"].grad is not None
-
-    # Parquet shard round-trip + full train_step_v8 with CompositeMuonAdamW / AdamW
-    pq_p = tmp_path / "teacher.parquet"
-    schema = pa.schema(
-        [
-            ("peptide", pa.string()),
-            ("mhc_id", pa.int32()),
-            ("teacher", pa.string()),
-            ("license_tier", pa.string()),
-            ("ba_log10_nm", pa.float32()),
-            ("el_prob", pa.float32()),
-            ("el_rank", pa.float32()),
-            ("proc_prob", pa.float32()),
-            ("core_start", pa.int32()),
-            ("core_len", pa.int32()),
-            ("core_rel", pa.float32()),
-            ("core_inverted", pa.bool_()),
-        ],
-        metadata={
-            b"presto.mhc_catalog": json.dumps([asdict(m1), asdict(m2)]).encode("utf-8"),
-            b"presto.teacher_distill_meta": json.dumps(
-                {"license_tiers": ["academic_dtu", "permissive_apache_mit"]}
-            ).encode("utf-8"),
-        },
-    )
-    rows_d = [
-        {
-            "peptide": r.peptide,
-            "mhc_id": 0 if r.mhc[0].mhc_class == "I" else 1,
-            "teacher": r.teacher,
-            "license_tier": r.license_tier,
-            "ba_log10_nm": r.ba_log10_nm,
-            "el_prob": r.el_prob,
-            "el_rank": r.el_rank,
-            "proc_prob": r.proc_prob,
-            "core_start": r.core_start,
-            "core_len": r.core_len,
-            "core_rel": r.core_rel,
-            "core_inverted": r.core_inverted,
-        }
-        for r in recs
-    ]
-    pq.write_table(
-        pa.table({k: [rd[k] for rd in rows_d] for k in schema.names}, schema=schema), pq_p
-    )
-    pool = TeacherDistillPool.from_parquet(pq_p)
-    assert len(pool) == 5
-    sampled = pool.sample(random.Random(7), 4)
-    assert len(sampled) == 4
-
-    opt = build_v8_optimizer(dist_m, optimizer_type="adamw", lr=1e-3, fused_adamw=False)
-    base_row = Observation(
-        observation_id="b1",
-        source="iedb",
-        split="train",
-        endpoint="ic50",
-        peptide="PKYVKQNTLKLAT",
-        mhc=(m2,),
-        value=25.0,
-        unit="nM",
-        qualifier="=",
-    )
-    step_met = train_step_v8(
-        dist_m,
-        opt,
-        [base_row],
-        teacher_distill_records=sampled,
-        teacher_distill_weight=0.25,
-        binder_reg_entropy_weight=0.02,
-    )
-    assert step_met["loss_total"] > 0.0
-    assert "loss_teacher_total" in step_met
-    # Helper decode_binding_register works directly too
-    with torch.no_grad():
-        fb = dist_m.forward_batch([base_row], compute_receptors=False)
-    reg = decode_binding_register("PKYVKQNTLKLAT", fb["q0"], 0)
-    assert reg is not None and len(reg["core"]) >= 8
 
 
 def test_arrow_nested_set_sister_sampler_end_to_end(tmp_path: Path) -> None:
@@ -549,11 +369,10 @@ def test_register_layout_projection_and_gradients(lengths):
     )
 
 
-@pytest.mark.parametrize("arch", ["sliding_softpocket", "sliding_softpocket_fixed"])
-def test_register_head_does_not_copy_peptides_per_span(arch, monkeypatch):
+def test_register_head_does_not_copy_peptides_per_span(monkeypatch):
     from presto.models.binding_interfaces import RegisterLayout, spans_for_length
 
-    model = _make_model(q0_arch=arch).train()
+    model = _make_model().train()
     lengths = [12, 42, 9, 8, 16, 12, 15, 5, 13]
     mhc = (_mhc_c1(), _mhc_c2())
     rows = [

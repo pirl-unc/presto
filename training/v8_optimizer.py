@@ -23,7 +23,6 @@ def v8_stage_grad_norms(model: PrestoV8) -> dict[str, float]:
             "hl_kd_",
             "td50_hl_",
             "thermal_melt_",
-            "binding_readout_mlp.",
         ),
         "processing": (
             "flank_",
@@ -48,12 +47,15 @@ def v8_stage_grad_norms(model: PrestoV8) -> dict[str, float]:
             "unspecified_coreceptor",
             "no_coreceptor",
             "tcr_attn.",
+            "tcr_pep_",
+            "tcr_core_surf_",
+            "nk_pep_",
+            "nk_binding_out_emb",
             "q5_rim_encoder.",
             "recog_interact.",
-            "recog_pep_",
+            "recog_core_rel_pos.",
             "recog_kd_",
             "recog_proc_",
-            "effector_interact.",
             "tcell_ordinal_head.",
         ),
         "readout": ("output_types.", "readout."),
@@ -124,7 +126,6 @@ def _classify_v8_param(
     q0_prefixes = (
         "q0_",
         "groove_",
-        "binding_readout_mlp.",
     )
     ms_ded_prefixes = (
         "ms_backbone.",
@@ -193,9 +194,7 @@ def _is_muon_eligible(name: str, p: torch.nn.Parameter, bucket_tag: str, no_wd: 
     low = name.lower()
     if "emb" in low or "norm" in low or "rbf" in low or name.endswith(".bias"):
         return False
-    if name.startswith(
-        ("output_types.", "aff_assay_offset", "aff_assay_pep_offset", "teacher_heads.")
-    ):
+    if name.startswith(("output_types.", "aff_assay_offset", "aff_assay_pep_offset")):
         return False
     return True
 

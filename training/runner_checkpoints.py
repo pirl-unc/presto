@@ -9,6 +9,8 @@ from pathlib import Path
 import random
 from typing import Any, Mapping, Sequence
 
+from ..models.v8_config import MODEL_SIZE_PRESETS, _SIZE_PRESET_ALIASES
+
 EXP_NAME = "2026-12-12_presto-v6-unified-causal-dag"
 CORPUS_MODE = "hitlist_v2_open_release"
 VOLUME_NAME = os.environ.get("PRESTO_MODAL_VOLUME", "presto-checkpoints")
@@ -19,54 +21,25 @@ PPV_EXP_NAME = "2026-12-02_1010_antigravity_v44-ppv-percentile-rank-ms-benchmark
 
 
 SIZE_PRESETS: dict[str, dict[str, int]] = {
-    "S_2.6M": {
-        "d_model": 192,
-        "n_layers": 3,
-        "n_heads": 6,
-        "d_ff": 768,
-        "pocket_rank": 24,
-        "pocket_hidden": 128,
-    },
-    "M_5.3M": {
-        "d_model": 256,
-        "n_layers": 4,
-        "n_heads": 8,
-        "d_ff": 1024,
-        "pocket_rank": 32,
-        "pocket_hidden": 192,
-    },
-    "L_15M": {
-        "d_model": 384,
-        "n_layers": 6,
-        "n_heads": 8,
-        "d_ff": 1536,
-        "pocket_rank": 48,
-        "pocket_hidden": 256,
-    },
-    "XL_32M": {
-        "d_model": 512,
-        "n_layers": 8,
-        "n_heads": 8,
-        "d_ff": 2048,
-        "pocket_rank": 64,
-        "pocket_hidden": 384,
+    **{k: {dk: dv for dk, dv in v.items() if dk != "d_ctx"} for k, v in MODEL_SIZE_PRESETS.items()},
+    **{
+        alias: {dk: dv for dk, dv in MODEL_SIZE_PRESETS[canon].items() if dk != "d_ctx"}
+        for alias, canon in _SIZE_PRESET_ALIASES.items()
     },
 }
 
 
 def resolve_v6_model_config(
-    size_preset: str = "M_5.3M",
+    size_preset: str = "M",
     *,
     d_model: int = 0,
     n_layers: int = 0,
     n_heads: int = 0,
     d_ff: int = 0,
-    pocket_rank: int = 0,
-    pocket_hidden: int = 0,
 ) -> dict[str, int]:
-    """Resolve a named ``PrestoV6`` size preset plus optional positive integer overrides."""
+    """Resolve a named Presto size preset (``XS``/``S``/``M``/``L``/``XL``) + positive overrides."""
     if size_preset not in SIZE_PRESETS:
-        valid = ", ".join(sorted(SIZE_PRESETS))
+        valid = ", ".join(sorted(MODEL_SIZE_PRESETS))
         raise ValueError(f"Unknown size_preset {size_preset!r}; choose from: {valid}")
     cfg = dict(SIZE_PRESETS[size_preset])
     overrides = {
@@ -74,8 +47,6 @@ def resolve_v6_model_config(
         "n_layers": n_layers,
         "n_heads": n_heads,
         "d_ff": d_ff,
-        "pocket_rank": pocket_rank,
-        "pocket_hidden": pocket_hidden,
     }
     for k, v in overrides.items():
         if v > 0:

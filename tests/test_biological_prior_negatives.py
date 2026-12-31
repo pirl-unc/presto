@@ -209,14 +209,7 @@ def test_cross_class_mhc_swaps_avoid_known_positive_collisions():
 
 def test_end_to_end_presto_v8_training_with_cross_class_swaps():
     torch.manual_seed(17)
-    cfg = PrestoV8Config(
-        d_model=24,
-        n_layers=1,
-        n_heads=4,
-        d_ff=48,
-        dropout=0.0,
-        openness_gated_pres_ctx=True,
-    )
+    cfg = PrestoV8Config.from_flat(d_model=24, n_layers=1, n_heads=4, d_ff=48, dropout=0.0)
     model = PrestoV8(cfg)
 
     base_rows = [

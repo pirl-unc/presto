@@ -264,7 +264,7 @@ def _cfg(**overrides: object) -> PrestoV8Config:
         "bag_agg_mode": "bag_locus_logsumexp",
     }
     kw.update(overrides)
-    return PrestoV8Config(**kw)  # type: ignore[arg-type]
+    return PrestoV8Config.from_dict(kw)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(
@@ -502,11 +502,9 @@ def test_v8_state_dict_strict_roundtrip_and_gradients() -> None:
 
 
 def test_presto_v8_config_from_dict_ignores_retired_legacy_keys() -> None:
-    from dataclasses import asdict
-
     base = _cfg(use_mechanistic_erap_module=True)
     legacy_payload = {
-        **asdict(base),
+        **base.to_dict(),
         "n_pockets": 32,
         "n_core_candidates": 4,
         "core_kernels": [3, 5, 7],
@@ -519,8 +517,8 @@ def test_presto_v8_config_from_dict_ignores_retired_legacy_keys() -> None:
         "pairformer_n_layers": 3,
         "bidirectional_rounds": 2,
         "sinkhorn_iters": 5,
-        "species_vocab": list(base.species_vocab),
-        "teacher_names": list(base.teacher_names),
+        "species_vocab": ["Homo sapiens"],
+        "teacher_names": ["netmhcpan"],
     }
     restored = PrestoV8Config.from_dict(legacy_payload)
     assert restored == base

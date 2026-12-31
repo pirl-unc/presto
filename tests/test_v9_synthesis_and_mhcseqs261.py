@@ -80,17 +80,8 @@ def test_mhcseqs261_all_tiers_and_backward_compat(mode: str, expected_len: int) 
 
     # Full end-to-end PrestoV8 instantiation & structural prior init
     a2, dr1 = _mhc_a2(), _mhc_dr1()
-    cfg = PrestoV8Config(
-        d_model=64,
-        n_layers=1,
-        n_heads=4,
-        d_ff=128,
-        dropout=0.0,
-        q0_arch="sliding_softpocket",
-        anchor_pinned_bulge=True,
-        unified_register_priors=True,
-        groove_grid_mode=mode,
-        direct_pocket_bilinear=True,
+    cfg = PrestoV8Config.from_flat(
+        d_model=64, n_layers=1, n_heads=4, d_ff=128, dropout=0.0, groove_grid_mode=mode
     )
     model = PrestoV8(cfg).eval()
     assert model._n_grid_total == expected_len
@@ -130,22 +121,14 @@ def test_checkpoint_slot_serialization_and_surface_only_fastpath() -> None:
     import json
 
     torch.manual_seed(77)
-    cfg = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=64,
         n_layers=2,
         n_heads=4,
         d_ff=128,
         dropout=0.0,
-        q0_arch="sliding_softpocket",
         dedicated_ms_encoder=True,
-        detach_q5_upstream=True,
-        distinct_binding_assay_heads=True,
-        use_dual_processing=True,
-        anchor_pinned_bulge=True,
-        unified_register_priors=True,
         groove_grid_mode="imgt_core72",
-        direct_pocket_bilinear=True,
-        physical_mz_im=True,
     )
     model = PrestoV8(cfg).eval()
     assert len(model.config.groove_grid_slots) == 72
@@ -153,7 +136,9 @@ def test_checkpoint_slot_serialization_and_surface_only_fastpath() -> None:
     # Simulate saving/reloading model_config via JSON (list of 2-element lists -> tuple of tuples)
     raw_json = json.loads(json.dumps(asdict(model.config)))
     valid_fields = set(PrestoV8Config.__dataclass_fields__.keys())
-    reloaded_cfg = PrestoV8Config(**{k: v for k, v in raw_json.items() if k in valid_fields})
+    reloaded_cfg = PrestoV8Config.from_dict(
+        {k: v for k, v in raw_json.items() if k in valid_fields}
+    )
     assert reloaded_cfg.groove_grid_slots == model.config.groove_grid_slots
     reloaded = PrestoV8(reloaded_cfg).eval()
     reloaded.load_state_dict(model.state_dict(), strict=True)
@@ -201,22 +186,14 @@ def test_checkpoint_slot_serialization_and_surface_only_fastpath() -> None:
 def test_direct_pocket_bilinear_parity_bf16_and_gradients(q0_arch: str, mode: str) -> None:
     """Direct pocket bilinear head must match single-row parity <1e-5 and train under BF16."""
     torch.manual_seed(53)
-    cfg = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=64,
         n_layers=2,
         n_heads=4,
         d_ff=128,
         dropout=0.0,
-        q0_arch=q0_arch,
         dedicated_ms_encoder=True,
-        detach_q5_upstream=True,
-        distinct_binding_assay_heads=True,
-        use_dual_processing=True,
-        anchor_pinned_bulge=True,
-        unified_register_priors=True,
         groove_grid_mode=mode,
-        direct_pocket_bilinear=True,
-        physical_mz_im=True,
     )
     model = PrestoV8(cfg).eval()
     rows = _build_all_endpoint_rows()
@@ -264,14 +241,8 @@ def test_direct_pocket_bilinear_parity_bf16_and_gradients(q0_arch: str, mode: st
 def test_vectorized_stage_grad_norms_exact_parity() -> None:
     """Fused _foreach_norm v8_stage_grad_norms must match per-parameter reference to <1e-5."""
     torch.manual_seed(11)
-    cfg = PrestoV8Config(
-        d_model=32,
-        n_layers=1,
-        n_heads=4,
-        d_ff=64,
-        q0_arch="sliding_softpocket",
-        groove_grid_mode="imgt_surface98",
-        direct_pocket_bilinear=True,
+    cfg = PrestoV8Config.from_flat(
+        d_model=32, n_layers=1, n_heads=4, d_ff=64, groove_grid_mode="imgt_surface98"
     )
     model = PrestoV8(cfg)
     rows = _build_all_endpoint_rows()[:12]
@@ -293,21 +264,14 @@ def test_vectorized_stage_grad_norms_exact_parity() -> None:
 def test_v9_unified_api_honest_catalog_and_fewshot_calibration() -> None:
     """PrestoV9Unified must enforce honest gating, unseen-run physics, and optional calibration."""
     torch.manual_seed(23)
-    cfg = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=64,
         n_layers=1,
         n_heads=4,
         d_ff=128,
         dropout=0.0,
-        q0_arch="sliding_softpocket",
         dedicated_ms_encoder=True,
-        distinct_binding_assay_heads=True,
-        use_dual_processing=True,
-        anchor_pinned_bulge=True,
-        unified_register_priors=True,
         groove_grid_mode="imgt_surface98",
-        direct_pocket_bilinear=True,
-        physical_mz_im=True,
     )
     model = PrestoV8(cfg).eval()
     v9 = PrestoV9Unified(model, checkpoint_id="v9_test@abc123")

@@ -386,7 +386,7 @@ def _build_all_endpoint_batch() -> list[Observation]:
 
 
 def _make_parity_model() -> PrestoV8:
-    cfg = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=64,
         n_layers=2,
         n_heads=4,
@@ -394,23 +394,9 @@ def _make_parity_model() -> PrestoV8:
         dropout=0.0,
         charge_dropout_p=0.0,
         groove_topology_dropout_p=0.0,
-        q0_arch="sliding_softpocket",
         groove_grid_mode="imgt_groove87",
         dedicated_ms_encoder=True,
-        detach_q5_upstream=True,
-        distinct_binding_assay_heads=True,
-        use_dual_processing=True,
-        q5_tcr_kir_rim=True,
-        direct_pocket_bilinear=True,
-        physical_mz_im=True,
-        topology_split_presentation=True,
-        openness_gated_pres_ctx=True,
-        thermodynamic_half_life_anchor=True,
-        recog_supply_anchor=True,
-        recog_peptide_tcr_surface=True,
         use_mechanistic_erap_module=True,
-        separate_lab_digestion=True,
-        enable_identity_heads=False,
     )
     return PrestoV8(cfg)
 

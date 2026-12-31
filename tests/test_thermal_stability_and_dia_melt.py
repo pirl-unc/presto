@@ -76,7 +76,7 @@ def _cfg(**overrides: object) -> PrestoV8Config:
         "bag_agg_mode": "logsumexp",
     }
     kw.update(overrides)
-    return PrestoV8Config(**kw)  # type: ignore[arg-type]
+    return PrestoV8Config.from_dict(kw)  # type: ignore[arg-type]
 
 
 def _dia_obs(

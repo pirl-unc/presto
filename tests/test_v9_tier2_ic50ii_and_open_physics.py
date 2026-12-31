@@ -83,27 +83,14 @@ def _tiny_cfg(**overrides: Any) -> PrestoV8Config:
         "n_layers": 1,
         "n_heads": 4,
         "d_ff": 64,
-        "n_q0_layers": 1,
-        "q0_arch": "sliding_softpocket",
         "groove_grid_mode": "binding_groove",
-        "q5_tcr_kir_rim": True,
-        "anchor_pinned_bulge": True,
-        "unified_register_priors": True,
-        "direct_pocket_bilinear": True,
-        "distinct_binding_assay_heads": True,
-        "topology_gated_aff_offset": True,
-        "coupled_boltzmann_kd": True,
-        "boltzmann_em_energy": True,
         "direct_bilinear_rank": 32,
-        "openness_gated_direct_bilinear": True,
-        "topology_split_presentation": True,
-        "topology_gated_stab_offset": True,
         "dedicated_ms_encoder": True,
-        "detach_q5_upstream": True,
         "dropout": 0.0,
+        "groove_topology_dropout_p": 0.0,
     }
     base.update(overrides)
-    return PrestoV8Config(**base)
+    return PrestoV8Config.from_flat(**base)
 
 
 def _ridge_catalog() -> list[MHCInput]:
@@ -113,72 +100,6 @@ def _ridge_catalog() -> list[MHCInput]:
         _mhc_ii(_DRB1_0101_G2),
         _mhc_ii(_DRB1_0401_G2),
     ]
-
-
-def test_openness_gated_direct_bilinear_pfr_zero_at_closed_and_panel_parity() -> None:
-    torch.manual_seed(11)
-    model = PrestoV8(_tiny_cfg()).eval()
-    initialize_v8_structural_priors(model, _ridge_catalog())
-    sh = model.q0_sliding_head
-    assert sh is not None and sh.pfr_energy_head is not None
-    # Give pfr_energy_head and stab_head_bias_open non-zero weights to test exact gating & parity
-    with torch.no_grad():
-        sh.pfr_energy_head.weight.fill_(0.15)
-        assert model.stab_head_bias_open is not None
-        model.stab_head_bias_open["half_life_fluor"].fill_(0.42)
-        assert model.stab_head_emb_open is not None
-        model.stab_head_emb_open["half_life_fluor"].fill_(0.10)
-
-    obs = [
-        Observation(
-            observation_id="hl_c1",
-            source="test",
-            endpoint="half_life",
-            peptide="GILGFVFT",
-            mhc=(_mhc_i(),),
-            assay_method=AssayMethod(detector="fluorescence"),
-            value=60.0,
-            unit="min",
-            qualifier="=",
-        ),
-        Observation(
-            observation_id="hl_c2",
-            source="test",
-            endpoint="half_life",
-            peptide="PKYVKQNTLKLATAA",
-            mhc=(_mhc_ii(),),
-            assay_method=AssayMethod(detector="fluorescence"),
-            value=180.0,
-            unit="min",
-            qualifier="=",
-        ),
-    ]
-    with torch.inference_mode():
-        fb = model.forward_batch(obs, compute_receptors=False)
-        panels = model.predict_panel(obs)
-
-    for i, r in enumerate(obs):
-        b_mu = float(fb["primary_mu"][i].item())
-        p_mu = float(panels[i]["stability"]["half_life"][0].item())
-        pf_mu = float(panels[i]["stability"]["half_life_fluor"][0].item())
-        assert abs(b_mu - p_mu) < 1e-5, f"Row {r.observation_id}: {b_mu} vs {p_mu}"
-        assert abs(b_mu - pf_mu) < 1e-5, f"Row {r.observation_id}: {b_mu} vs {pf_mu}"
-
-    # Verify pfr_energy_head gets EXACT 0 gradient on a 9-mer closed Class I peptide (0 overhang)
-    model.zero_grad(set_to_none=True)
-    fb_c1 = model.forward_batch([obs[0]], compute_receptors=False)
-    fb_c1["q0"]["boltzmann_fe"].sum().backward()
-    assert (
-        sh.pfr_energy_head.weight.grad is None
-        or float(sh.pfr_energy_head.weight.grad.abs().max().item()) == 0.0
-    )
-
-    # Verify pfr_energy_head gets NON-ZERO gradient on a 15-mer open Class II peptide
-    model.zero_grad(set_to_none=True)
-    fb_c2 = model.forward_batch([obs[1]], compute_receptors=False)
-    fb_c2["q0"]["boltzmann_fe"].sum().backward()
-    assert sh.pfr_energy_head.weight.grad is not None
-    assert float(sh.pfr_energy_head.weight.grad.abs().max().item()) > 0.0
 
 
 def test_quant_allele_diff_sampler_and_zero_assay_offset_shortcut(tmp_path: Path) -> None:
@@ -407,7 +328,7 @@ def test_split_affinity_famo_microbatch_parity_and_open_only_binder_entropy(tmp_
         ck_p,
     )
     loaded = torch.load(ck_p, map_location="cpu", weights_only=False)
-    m_re = PrestoV8(PrestoV8Config(**loaded["model_config"])).eval()
+    m_re = PrestoV8(PrestoV8Config.from_dict(loaded["model_config"])).eval()
     m_re.load_state_dict(loaded["model_state_dict"], strict=True)
     with torch.inference_mode():
         out_a = m_full.eval().forward_batch(rows, compute_receptors=False)["primary_mu"]

@@ -74,16 +74,13 @@ _FULL_VB_2 = (
 
 def _tiny_v8(*, q0_arch: str = "sliding_softpocket_fixed") -> PrestoV8:
     return PrestoV8(
-        PrestoV8Config(
+        PrestoV8Config.from_flat(
             d_model=32,
             n_layers=1,
             n_heads=4,
             d_ff=64,
-            q0_arch=q0_arch,
-            groove_grid_mode="resample",
-            use_dual_processing=True,
+            groove_grid_mode="binding_groove",
             dedicated_ms_encoder=True,
-            detach_q5_upstream=True,
         )
     )
 
@@ -946,8 +943,9 @@ def test_otf_bulk_and_endolysosomal_decoys_boundary_grads_tcr_infonce_and_enzyme
     assert met.get("loss_enzyme_contrast", 0.0) > 0.0
 
     # Verify boundary projections & endolysosomal projector receive strictly positive gradients
+    # from cellular protease contrast (proteasome vs cathepsin S; lab bulk_rows route separately!)
     model.zero_grad(set_to_none=True)
-    loss_ez, _ = compute_v8_enzyme_contrast_loss(model, bulk_rows[:3] + endo_rows[:3])
+    loss_ez, _ = compute_v8_enzyme_contrast_loss(model, cyto_proc_rows[:4] + endo_rows[:3])
     assert loss_ez is not None and torch.isfinite(loss_ez)
     loss_ez.backward()
     assert model.proc_proj_endo is not None

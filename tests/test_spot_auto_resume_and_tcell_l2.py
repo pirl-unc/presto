@@ -97,7 +97,7 @@ def test_resolve_auto_resume_checkpoint_modes(tmp_path: Path) -> None:
 
 def test_auto_resume_checkpoint_full_state_roundtrip(tmp_path: Path) -> None:
     mod = _load_runplz_v6()
-    cfg = PrestoV8Config(d_model=32, n_layers=1, n_heads=2, d_ff=64, groove_grid_per_chain=8)
+    cfg = PrestoV8Config.from_flat(d_model=32, n_layers=1, n_heads=2, d_ff=64)
     m1 = PrestoV8(cfg)
     opt1 = torch.optim.AdamW(m1.parameters(), lr=1e-3)
     rng1 = random.Random(123)
@@ -159,16 +159,18 @@ def test_auto_resume_checkpoint_full_state_roundtrip(tmp_path: Path) -> None:
 
 
 def test_tcell_mod_l2_regularizes_tcell_proto_emb() -> None:
-    cfg = PrestoV8Config(d_model=32, n_layers=1, n_heads=2, d_ff=64, groove_grid_per_chain=8)
-    model = PrestoV8(cfg)
-    # Seed non-zero weights into tcell_proto_emb while keeping exogenous_emb at 0
-    with torch.no_grad():
-        model.output_types.exogenous_emb.zero_()
-        for p in model.output_types.tcell_proto_emb.parameters():
-            p.fill_(0.5)
-    before_norm = float(
-        sum(p.pow(2).sum().item() for p in model.output_types.tcell_proto_emb.parameters())
+    cfg = PrestoV8Config.from_flat(
+        d_model=32, n_layers=1, n_heads=2, d_ff=64, dropout=0.0, groove_topology_dropout_p=0.0
     )
+    model_l2 = PrestoV8(cfg)
+    model_no = PrestoV8(cfg)
+    model_no.load_state_dict(model_l2.state_dict())
+    # Seed non-zero weights into tcell_proto_emb while keeping exogenous_emb at 0
+    for m in (model_l2, model_no):
+        with torch.no_grad():
+            m.output_types.exogenous_emb.zero_()
+            for p in m.output_types.tcell_proto_emb.parameters():
+                p.fill_(0.5)
     mhc = MHCInput(
         groove1="GSHSMRYFFTSVSRPGRGEPRFIAVGYVDDTQFVRFDSDAASQRMEPRAPWIEQEGPEYWDGETRKVKAHSQTHRVDLGTLRGYYNQSEA",
         groove2="GSHTVQRMYGCDVGSDWRFLRGYHQYAYDGKDYIALKEDLRSWTAADMAAQTTKHKWEAAHVAEQLRAYLEGTCVEWLRRYLENGKETLQR",
@@ -186,15 +188,15 @@ def test_tcell_mod_l2_regularizes_tcell_proto_emb() -> None:
             unit="binary",
         )
     ]
-    opt = torch.optim.SGD(model.parameters(), lr=0.1)
-    metrics = train_step_v8(
-        model,
-        opt,
-        obs,
-        tcell_mod_l2_weight=0.2,
+    opt_l2 = torch.optim.SGD(model_l2.parameters(), lr=0.1)
+    opt_no = torch.optim.SGD(model_no.parameters(), lr=0.1)
+    metrics = train_step_v8(model_l2, opt_l2, obs, tcell_mod_l2_weight=0.2)
+    train_step_v8(model_no, opt_no, obs, tcell_mod_l2_weight=0.0)
+    norm_l2 = float(
+        sum(p.pow(2).sum().item() for p in model_l2.output_types.tcell_proto_emb.parameters())
     )
-    after_norm = float(
-        sum(p.pow(2).sum().item() for p in model.output_types.tcell_proto_emb.parameters())
+    norm_no = float(
+        sum(p.pow(2).sum().item() for p in model_no.output_types.tcell_proto_emb.parameters())
     )
     assert metrics["loss_tcell_mod_l2"] > 0.1
-    assert after_norm < before_norm
+    assert norm_l2 < norm_no

@@ -47,17 +47,7 @@ from presto.training.train_v8 import (
 
 def _tiny_v8() -> PrestoV8:
     torch.manual_seed(11)
-    return PrestoV8(
-        PrestoV8Config(
-            d_model=32,
-            n_layers=1,
-            n_heads=4,
-            d_ff=64,
-            q0_arch="sliding_softpocket_fixed",
-            openness_gated_pres_ctx=True,
-            thermodynamic_half_life_anchor=True,
-        )
-    )
+    return PrestoV8(PrestoV8Config.from_flat(d_model=32, n_layers=1, n_heads=4, d_ff=64))
 
 
 def _mhc_catalog() -> tuple[dict[int, MHCInput], tuple[MHCInput, ...], dict[int, int]]:

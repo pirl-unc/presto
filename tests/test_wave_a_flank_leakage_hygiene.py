@@ -158,16 +158,8 @@ def test_cross_species_evaluator_headlines_zero_flank_on_asymmetric_cohorts_and_
     None
 ):
     torch.manual_seed(7)
-    cfg = PrestoV8Config(
-        d_model=32,
-        n_layers=1,
-        n_heads=4,
-        d_ff=64,
-        dropout=0.0,
-        q0_arch="sliding_softpocket",
-        groove_grid_mode="binding_groove",
-        q5_tcr_kir_rim=True,
-        register_free_energy_mode="occupancy_weighted_pocket_energy",
+    cfg = PrestoV8Config.from_flat(
+        d_model=32, n_layers=1, n_heads=4, d_ff=64, dropout=0.0, groove_grid_mode="binding_groove"
     )
     model = PrestoV8(cfg).eval()
     a02 = resolve_mhc("HLA-A*02:01")

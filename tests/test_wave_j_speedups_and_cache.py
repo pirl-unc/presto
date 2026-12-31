@@ -53,24 +53,14 @@ def _tiny_proteome() -> dict[str, str]:
 
 def _small_v8(*, dedicated_ms: bool = True, seed: int = 19) -> PrestoV8:
     torch.manual_seed(seed)
-    cfg = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=64,
         n_layers=1,
         n_heads=4,
         d_ff=128,
         dropout=0.0,
-        q0_arch="sliding_softpocket_fixed",
         groove_grid_mode="imgt_surface98",
         dedicated_ms_encoder=dedicated_ms,
-        detach_q5_upstream=True,
-        distinct_binding_assay_heads=True,
-        use_dual_processing=True,
-        q5_tcr_kir_rim=True,
-        direct_pocket_bilinear=True,
-        physical_mz_im=True,
-        openness_gated_pres_ctx=True,
-        separate_lab_digestion=True,
-        enable_identity_heads=False,
     )
     return PrestoV8(cfg)
 
@@ -598,15 +588,8 @@ def test_v16_assay_descriptor_routing_and_gradient_update() -> None:
     assert resolve_stability_output_head(obs[4].endpoint, obs[4].assay_method) == "half_life_radio"
 
     # 3. Real gradient update moves optical IC50 offset and half-life detector parameters
-    cfg = PrestoV8Config(
-        d_model=32,
-        n_layers=1,
-        n_heads=4,
-        d_ff=64,
-        d_ctx=16,
-        q0_arch="sliding_softpocket_fixed",
-        distinct_binding_assay_heads=True,
-        dedicated_ms_encoder=True,
+    cfg = PrestoV8Config.from_flat(
+        d_model=32, n_layers=1, n_heads=4, d_ff=64, d_ctx=16, dedicated_ms_encoder=True
     )
     torch.manual_seed(41)
     model = PrestoV8(cfg).train()
@@ -858,8 +841,6 @@ def test_distinct_row_coverage_exact_with_replacement_and_elut_ii_union() -> Non
 
 def test_dia_vs_dda_val_extraction_hitlist_native_and_conformer_workload_scale() -> None:
     """Hitlist-native DIA/DDA validation pairs extract cleanly and Conformer scales memory."""
-    from dataclasses import replace
-
     from presto.data.corpus_loader import extract_dia_vs_dda_pairs_from_contrasts
     from presto.models.execution_policy import ModelWorkloadSpec
 
@@ -881,7 +862,7 @@ def test_dia_vs_dda_val_extraction_hitlist_native_and_conformer_workload_scale()
     assert abs(val_pairs[0][1] - 2.0 * 0.3010299956639812) < 1e-6
 
     m_base = _small_v8(dedicated_ms=True, seed=5)
-    m_conf = PrestoV8(replace(m_base.config, conformer_kernel_size=3))
+    m_conf = PrestoV8(m_base.config.with_updates(conformer_kernel_size=3))
     spec_base = ModelWorkloadSpec.from_model(m_base, uses_shared_bank=True)
     spec_conf = ModelWorkloadSpec.from_model(m_conf, uses_shared_bank=True)
     assert spec_base.conformer_kernel_size == 0

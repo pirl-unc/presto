@@ -58,16 +58,13 @@ _B51_G2 = (
 
 
 def _tiny_v8() -> PrestoV8:
-    cfg = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=32,
         n_layers=1,
         n_heads=4,
         d_ff=64,
-        q0_arch="sliding_softpocket",
         groove_grid_mode="binding_groove",
-        use_dual_processing=True,
         dedicated_ms_encoder=True,
-        detach_q5_upstream=True,
     )
     return PrestoV8(cfg)
 

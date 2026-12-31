@@ -430,7 +430,7 @@ def test_sampler_and_end_to_end_presto_v8_indirect_ms_objectives(tmp_path: Path)
 
     # 1. Verify bulk same-protein loss routes STRICTLY through MHC-free flyability (zero Q0 grad!)
     torch.manual_seed(7)
-    model = PrestoV8(PrestoV8Config(d_model=32, n_layers=1, n_heads=4, d_ff=64))
+    model = PrestoV8(PrestoV8Config.from_flat(d_model=32, n_layers=1, n_heads=4, d_ff=64))
     bulk_only_cfg = IndirectMSIntensityConfig(bulk_same_protein_weight=0.5)
     loss_bulk, met_bulk = compute_v8_indirect_ms_intensity_loss(model, bundle, bulk_only_cfg)
     assert loss_bulk is not None and torch.isfinite(loss_bulk)

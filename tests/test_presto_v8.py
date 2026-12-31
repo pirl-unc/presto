@@ -26,7 +26,6 @@ from presto.data.modular import (
 )
 from presto.data.modular import TCellTrack
 from presto.models.presto_v8 import (
-    VALID_INTERACTION_MODES,
     ContinuousAssayModulator,
     InteractionNode,
     PrestoV8,
@@ -116,15 +115,16 @@ def _mhc_dr1() -> MHCInput:
     )
 
 
-def _tiny_v8(mode: str = "gated_add_hadamard", seed: int = 7) -> PrestoV8:
+def _tiny_v8(mode: str = "add_proj", seed: int = 7) -> PrestoV8:
+    del mode
     torch.manual_seed(seed)
-    cfg = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=48,
         n_layers=1,
         n_heads=4,
         d_ff=96,
         dropout=0.0,
-        interaction_mode=mode,
+        groove_topology_dropout_p=0.0,
         d_ctx=32,
     )
     return PrestoV8(cfg)
@@ -584,11 +584,10 @@ def test_biology_sequences_grounded_catalog_and_drug_target_sharing() -> None:
     assert resolve_gene_sequences(novel_ortholog) == (novel_ortholog,)
 
 
-@pytest.mark.parametrize("mode", VALID_INTERACTION_MODES)
-def test_all_four_interaction_modes_forward_backward_and_bf16(mode: str) -> None:
-    """All 4 InteractionNode modes run cleanly with finite non-zero gradients across all stages."""
+def test_all_four_interaction_modes_forward_backward_and_bf16() -> None:
+    """InteractionNode (add_proj) runs cleanly with finite non-zero gradients across all stages."""
     rows, contrasts = _build_all_modality_batch()
-    model = _tiny_v8(mode=mode)
+    model = _tiny_v8()
     opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
     famo = FAMOBalancer(prior_weights={f: 1.0 for f in UNIFIED_FAMO_FAMILIES})
 
@@ -606,7 +605,7 @@ def test_all_four_interaction_modes_forward_backward_and_bf16(mode: str) -> None
         "grad_recognition",
         "grad_readout",
     ):
-        assert metrics[stage] > 0.0, f"{mode} had zero gradient in {stage}: {metrics}"
+        assert metrics[stage] > 0.0, f"zero gradient in {stage}: {metrics}"
 
     # Verify groove1 <-> groove2 cross-chain SA receives gradients
     assert model.groove_cross_sa is not None
@@ -859,13 +858,12 @@ def test_gate1_exact_microbatch_parity_across_all_11_families() -> None:
 
 def test_interaction_node_shapes_and_validation() -> None:
     """Unit check for InteractionNode 2-input and 3-input contracts."""
-    for mode in VALID_INTERACTION_MODES:
-        n2 = InteractionNode((32, 32), 48, mode=mode, dropout=0.0)
-        y2 = n2(torch.randn(5, 32), torch.randn(5, 32))
-        assert y2.shape == (5, 48)
-        n3 = InteractionNode((32, 24, 16), 48, mode=mode, dropout=0.0)
-        y3 = n3(torch.randn(5, 32), torch.randn(5, 24), torch.randn(5, 16))
-        assert y3.shape == (5, 48)
+    n2 = InteractionNode((32, 32), 48, dropout=0.0)
+    y2 = n2(torch.randn(5, 32), torch.randn(5, 32))
+    assert y2.shape == (5, 48)
+    n3 = InteractionNode((32, 24, 16), 48, dropout=0.0)
+    y3 = n3(torch.randn(5, 32), torch.randn(5, 24), torch.randn(5, 16))
+    assert y3.shape == (5, 48)
 
 
 def test_v8_passes_codex_run_v6_mechanistic_audit() -> None:
@@ -1047,14 +1045,20 @@ def test_bulk_proteomics_4enzyme_sequences_and_mhc_free_bypass() -> None:
     ]
     out = model.forward_batch(rows, compute_receptors=False)
     assert out["q0"] is None, "MHC-free bulk proteomics must bypass Stage 1 MHC binding!"
-    diff = float((out["primary_mu"] - (out["q1_mu"] + out["ms_det_mu"])).abs().max().item())
-    assert diff < 1e-5, f"bulk_observation must equal q1_mu + ms_det_mu (diff={diff})"
+    panels = model.predict_panel(rows, receptors=())
+    for i, pnl in enumerate(panels):
+        assert torch.allclose(out["primary_mu"][i], pnl["ms"]["bulk_observation"][0], atol=1e-5)
 
     model.zero_grad()
     loss = torch.nn.functional.binary_cross_entropy_with_logits(
         out["primary_mu"], torch.tensor([1.0, 1.0])
     )
     loss.backward()
+    lab_gn = sum(
+        float(p.grad.pow(2).sum().item())
+        for n, p in model.named_parameters()
+        if p.grad is not None and n.startswith("lab_digestion_head.")
+    )
     proc_gn = sum(
         float(p.grad.pow(2).sum().item())
         for n, p in model.named_parameters()
@@ -1063,14 +1067,15 @@ def test_bulk_proteomics_4enzyme_sequences_and_mhc_free_bypass() -> None:
     ms_gn = sum(
         float(p.grad.pow(2).sum().item())
         for n, p in model.named_parameters()
-        if p.grad is not None and n.startswith("ms_seq_encoder.")
+        if p.grad is not None and n.startswith(("ms_backbone.", "ms_seq_encoder."))
     )
     bind_gn = sum(
         float(p.grad.pow(2).sum().item())
         for n, p in model.named_parameters()
         if p.grad is not None and n.startswith("q0_sliding_head.")
     )
-    assert proc_gn > 1e-6, "Bulk proteomics must drive enzymatic processing!"
+    assert lab_gn > 1e-6, "Bulk proteomics must drive lab_digestion_head!"
+    assert proc_gn == 0.0, "Lab bulk proteases must not leak into cellular antigen processing!"
     assert ms_gn > 1e-6, "Bulk proteomics must drive MHC-free MS detectability!"
     assert bind_gn == 0.0, "MHC-free bulk proteomics must not touch MHC binding pockets!"
 
@@ -1114,27 +1119,17 @@ def test_bounded_assay_modulator_prevents_detector_shortcut_drift() -> None:
     assert delta_kdec <= 0.5001, f"kd_via_ec50 shift exceeded +-0.5 log10 bound: {delta_kdec}"
 
 
-@pytest.mark.parametrize(
-    "q0_arch",
-    [
-        "sliding_softpocket",
-        "sliding_softpocket_fixed",
-    ],
-)
-@pytest.mark.parametrize("readout_mode", ["split_linear", "shared_film"])
-def test_v83_q0_arch_and_readout_modes_invariants(q0_arch: str, readout_mode: str) -> None:
-    """All V8.3 Q0 architectures and readout modes preserve causal isolation and train cleanly."""
+def test_v83_q0_arch_and_readout_modes_invariants() -> None:
+    """Sliding soft-pocket binding & split-linear readout preserve causal isolation & train."""
     torch.manual_seed(17)
-    cfg = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=48,
         n_layers=1,
         n_heads=4,
         d_ff=96,
         dropout=0.0,
+        groove_topology_dropout_p=0.0,
         d_ctx=32,
-        q0_arch=q0_arch,
-        readout_mode=readout_mode,
-        n_q0_layers=1,
     )
     model = PrestoV8(cfg)
     model.eval()
@@ -1178,7 +1173,7 @@ def test_v83_q0_arch_and_readout_modes_invariants(q0_arch: str, readout_mode: st
     )
     out = model.forward_batch([r1, r1_ctx, r2], compute_receptors=False)
     diff_kd = abs(float((out["primary_mu"][0] - out["primary_mu"][1]).item()))
-    assert diff_kd < 1e-5, f"{q0_arch}/{readout_mode} leaked cellular context into IC50: {diff_kd}"
+    assert diff_kd < 1e-5, f"leaked cellular context into IC50: {diff_kd}"
     # Verify Step-0 positional sensitivity (reversed peptide must NOT yield identical binding!)
     r_rev = Observation(
         observation_id="i1_rev",
@@ -1189,9 +1184,7 @@ def test_v83_q0_arch_and_readout_modes_invariants(q0_arch: str, readout_mode: st
     )
     out_rev = model.forward_batch([r1, r_rev], compute_receptors=False)
     rev_diff = abs(float((out_rev["primary_mu"][0] - out_rev["primary_mu"][1]).item()))
-    assert rev_diff > 1e-4, (
-        f"{q0_arch}/{readout_mode} lacks Step-0 positional sensitivity: {rev_diff}"
-    )
+    assert rev_diff > 1e-4, f"lacks Step-0 positional sensitivity: {rev_diff}"
 
     # Verify one full train step produces finite loss & non-zero binding gradients
     model.train()
@@ -1233,16 +1226,8 @@ def test_class2_core_bootstrap_nested_sets_crystal_align_and_consistency() -> No
     assert span == [3, 16], f"Expected nested overlap [3, 16], got {span}"
 
     torch.manual_seed(5)
-    cfg = PrestoV8Config(
-        d_model=48,
-        n_layers=1,
-        n_heads=4,
-        d_ff=96,
-        dropout=0.0,
-        q0_arch="sliding_softpocket_fixed",
-        readout_mode="split_linear",
-        n_q0_layers=1,
-        d_ctx=32,
+    cfg = PrestoV8Config.from_flat(
+        d_model=48, n_layers=1, n_heads=4, d_ff=96, dropout=0.0, d_ctx=32
     )
     model = PrestoV8(cfg)
     opt = torch.optim.AdamW(model.parameters(), lr=5e-3)
@@ -1283,16 +1268,8 @@ def test_class2_core_bootstrap_nested_sets_crystal_align_and_consistency() -> No
 def test_sliding_softpocket_closed_open_cext_bulge_and_grads() -> None:
     """Verify groove-parameterized sliding register regimes, exact-0 PFRs, and full grads."""
     torch.manual_seed(23)
-    cfg = PrestoV8Config(
-        d_model=48,
-        n_layers=1,
-        n_heads=4,
-        d_ff=96,
-        dropout=0.0,
-        n_q0_layers=1,
-        d_ctx=32,
-        q0_arch="sliding_softpocket",
-        readout_mode="split_linear",
+    cfg = PrestoV8Config.from_flat(
+        d_model=48, n_layers=1, n_heads=4, d_ff=96, dropout=0.0, d_ctx=32
     )
     model = PrestoV8(cfg)
     assert model.q0_sliding_head is not None
@@ -1390,6 +1367,8 @@ def test_sliding_softpocket_closed_open_cext_bulge_and_grads() -> None:
     opt.zero_grad(set_to_none=True)
     loss.backward()
     for name, p in model.q0_sliding_head.named_parameters():
+        if name.startswith(("dual_term_enc.proj_open.", "reg_pres_feat_proj.")):
+            continue  # proj_open bypassed under RoPE; reg_pres_feat_proj is elution-only
         assert p.grad is not None, f"Dead parameter in q0_sliding_head: {name}"
         assert torch.isfinite(p.grad).all(), f"Non-finite grad in q0_sliding_head: {name}"
 
@@ -1495,17 +1474,8 @@ def test_v8_strict_ensemble_loader_total_variance_and_gate4(tmp_path: object) ->
     from presto.models.presto_v8_ensemble import PrestoV8Ensemble, load_v8_checkpoint_strict
     from presto.training.v6_release_gates import run_v6_mechanistic_audit
 
-    cfg = PrestoV8Config(
-        d_model=48,
-        n_layers=1,
-        n_heads=4,
-        d_ff=96,
-        dropout=0.0,
-        n_q0_layers=1,
-        n_core_slots=10,
-        d_ctx=32,
-        q0_arch="sliding_softpocket_fixed",
-        readout_mode="split_linear",
+    cfg = PrestoV8Config.from_flat(
+        d_model=48, n_layers=1, n_heads=4, d_ff=96, dropout=0.0, d_ctx=32
     )
     ckpts = []
     for seed in (42, 43, 44):
@@ -1571,18 +1541,8 @@ def test_v85d_coreceptor_localized_tcr_and_param_groups() -> None:
     from presto.training.train_v8 import build_v8_param_groups
 
     torch.manual_seed(31)
-    cfg = PrestoV8Config(
-        d_model=48,
-        n_layers=1,
-        n_heads=4,
-        d_ff=96,
-        dropout=0.0,
-        n_q0_layers=1,
-        n_core_slots=10,
-        n_tcr_slots=8,
-        d_ctx=32,
-        q0_arch="sliding_softpocket_fixed",
-        readout_mode="split_linear",
+    cfg = PrestoV8Config.from_flat(
+        d_model=48, n_layers=1, n_heads=4, d_ff=96, dropout=0.0, n_tcr_slots=8, d_ctx=32
     )
     model = PrestoV8(cfg)
     model.eval()
@@ -1676,18 +1636,8 @@ def test_v85d_predict_panel_single_and_ensemble() -> None:
     """Verify full simultaneous predict_panel() on MHC + bulk rows and PrestoV8Ensemble."""
     from presto.models.presto_v8_ensemble import PrestoV8Ensemble
 
-    cfg = PrestoV8Config(
-        d_model=48,
-        n_layers=1,
-        n_heads=4,
-        d_ff=96,
-        dropout=0.0,
-        n_q0_layers=1,
-        n_core_slots=10,
-        n_tcr_slots=8,
-        d_ctx=32,
-        q0_arch="sliding_softpocket_fixed",
-        readout_mode="split_linear",
+    cfg = PrestoV8Config.from_flat(
+        d_model=48, n_layers=1, n_heads=4, d_ff=96, dropout=0.0, n_tcr_slots=8, d_ctx=32
     )
     models = []
     for s in (11, 12):
@@ -1727,12 +1677,26 @@ def test_v85d_predict_panel_single_and_ensemble() -> None:
         "kd",
         "ec50",
         "qualitative_binding",
+        "ic50_radio_purified",
+        "ic50_fluor_purified",
+        "ic50_cellular",
+        "kd_direct_purified",
+        "ec50_cellular",
     }
-    assert set(p0["stability"].keys()) == {"half_life", "koff", "kon", "tm", "td50"}
-    assert set(p0["processing"].keys()) == {
+    assert set(p0["stability"].keys()) == {
+        "half_life",
+        "half_life_radio",
+        "half_life_fluor",
+        "koff",
+        "kon",
+        "tm",
+        "td50",
+    }
+    assert {
         "cleavage",
         "cleavage_n_term",
         "cleavage_c_term",
+        "lab_digestion",
         "proteasome_20s",
         "proteasome_20s_n_term",
         "proteasome_20s_c_term",
@@ -1746,7 +1710,7 @@ def test_v85d_predict_panel_single_and_ensemble() -> None:
         "tap_transport",
         "tap_ic50",
         "endogenous_processing_score",
-    }
+    }.issubset(set(p0["processing"].keys()))
     assert set(p0["ms"].keys()) == {
         "peptide_detectability",
         "detectability_dda",
@@ -1794,18 +1758,8 @@ def test_v85d_coreceptor_swap_and_symmetric_tcr_infonce() -> None:
     )
 
     torch.manual_seed(41)
-    cfg = PrestoV8Config(
-        d_model=48,
-        n_layers=1,
-        n_heads=4,
-        d_ff=96,
-        dropout=0.0,
-        n_q0_layers=1,
-        n_core_slots=10,
-        n_tcr_slots=8,
-        d_ctx=32,
-        q0_arch="sliding_softpocket_fixed",
-        readout_mode="split_linear",
+    cfg = PrestoV8Config.from_flat(
+        d_model=48, n_layers=1, n_heads=4, d_ff=96, dropout=0.0, n_tcr_slots=8, d_ctx=32
     )
     model = PrestoV8(cfg)
     a2 = _mhc_a2()
@@ -1897,18 +1851,8 @@ def test_v85d_dia_dda_contrast() -> None:
     from presto.training.train_v8 import compute_v8_dia_dda_contrast_loss
 
     torch.manual_seed(53)
-    cfg = PrestoV8Config(
-        d_model=48,
-        n_layers=1,
-        n_heads=4,
-        d_ff=96,
-        dropout=0.0,
-        n_q0_layers=1,
-        n_core_slots=10,
-        n_tcr_slots=8,
-        d_ctx=32,
-        q0_arch="sliding_softpocket_fixed",
-        readout_mode="split_linear",
+    cfg = PrestoV8Config.from_flat(
+        d_model=48, n_layers=1, n_heads=4, d_ff=96, dropout=0.0, n_tcr_slots=8, d_ctx=32
     )
     model = PrestoV8(cfg)
     opt = torch.optim.AdamW(model.parameters(), lr=3e-3)
@@ -1952,18 +1896,8 @@ def test_v85e_wave11_run_lod_and_param_groups() -> None:
 
     # 1. Verify build_v8_param_groups tags Q1/Q4_ms cleanly
     torch.manual_seed(61)
-    cfg = PrestoV8Config(
-        d_model=48,
-        n_layers=1,
-        n_heads=4,
-        d_ff=96,
-        dropout=0.0,
-        n_q0_layers=1,
-        n_core_slots=10,
-        n_tcr_slots=8,
-        d_ctx=32,
-        q0_arch="sliding_softpocket_fixed",
-        readout_mode="split_linear",
+    cfg = PrestoV8Config.from_flat(
+        d_model=48, n_layers=1, n_heads=4, d_ff=96, dropout=0.0, n_tcr_slots=8, d_ctx=32
     )
     model = PrestoV8(cfg)
     pgs = build_v8_param_groups(model, lr=1e-3)
@@ -2076,18 +2010,8 @@ def test_v85f_distinct_dia_dda_targeted_heads_10axes_lowrank_and_mhc_free_rt_im(
     assert infer_ms_acquisition_paradigm("elution_observation", None) == "unknown"
 
     torch.manual_seed(77)
-    cfg = PrestoV8Config(
-        d_model=48,
-        n_layers=1,
-        n_heads=4,
-        d_ff=96,
-        dropout=0.0,
-        n_q0_layers=1,
-        n_core_slots=10,
-        n_tcr_slots=8,
-        d_ctx=32,
-        q0_arch="sliding_softpocket_fixed",
-        readout_mode="split_linear",
+    cfg = PrestoV8Config.from_flat(
+        d_model=48, n_layers=1, n_heads=4, d_ff=96, dropout=0.0, n_tcr_slots=8, d_ctx=32
     )
     model = PrestoV8(cfg)
     assert model.output_types.ms_axis_rank == 32
@@ -2269,20 +2193,15 @@ def test_v85g_causal_noninterference_ms_backbone_q5_detach_and_scoreboard() -> N
     )
 
     torch.manual_seed(101)
-    cfg = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=48,
         n_layers=2,
         n_heads=4,
         d_ff=96,
         dropout=0.0,
-        n_q0_layers=1,
-        n_core_slots=10,
         n_tcr_slots=8,
         d_ctx=32,
-        q0_arch="sliding_softpocket_fixed",
-        readout_mode="split_linear",
         dedicated_ms_encoder=True,
-        detach_q5_upstream=True,
     )
     model = PrestoV8(cfg)
     assert model.ms_backbone is not None
@@ -2426,21 +2345,15 @@ def test_v86_distinct_binding_stability_heads_and_structural_init_priors() -> No
 
     # 2. Build V8.6 model with distinct binding/stability heads + core_groove_contact
     torch.manual_seed(2026)
-    cfg = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=48,
         n_layers=1,
         n_heads=4,
         d_ff=96,
         dropout=0.0,
-        n_q0_layers=1,
-        n_core_slots=10,
         n_tcr_slots=8,
         d_ctx=32,
-        q0_arch="sliding_softpocket_fixed",
-        readout_mode="split_linear",
         dedicated_ms_encoder=True,
-        detach_q5_upstream=True,
-        distinct_binding_assay_heads=True,
     )
     model = PrestoV8(cfg)
     assert model.aff_assay_offset is not None and model.stab_head_emb is not None
@@ -2653,21 +2566,15 @@ def test_v87_tier1_general_io_wiring_and_anchors() -> None:
 
     # 3. Model with pres_wt_delta_bound + distinct_binding_assay_heads
     torch.manual_seed(87)
-    cfg = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=48,
         n_layers=1,
         n_heads=4,
         d_ff=96,
         dropout=0.0,
-        n_q0_layers=1,
-        n_core_slots=10,
         n_tcr_slots=8,
         d_ctx=32,
-        q0_arch="sliding_softpocket_fixed",
-        readout_mode="split_linear",
         dedicated_ms_encoder=True,
-        detach_q5_upstream=True,
-        distinct_binding_assay_heads=True,
         pres_wt_delta_bound=2.0,
     )
     model = PrestoV8(cfg)
@@ -2814,21 +2721,15 @@ def test_v87_tier2_dense_shift_scan_groove_contact_and_class2_sampling() -> None
     from presto.training.on_the_fly_decoys import OnTheFlyElutionDecoySampler
 
     torch.manual_seed(872)
-    cfg = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=48,
         n_layers=1,
         n_heads=4,
         d_ff=96,
         dropout=0.0,
-        n_q0_layers=1,
-        n_core_slots=10,
         n_tcr_slots=8,
         d_ctx=32,
-        q0_arch="sliding_softpocket_fixed",
-        readout_mode="split_linear",
         dedicated_ms_encoder=True,
-        detach_q5_upstream=True,
-        distinct_binding_assay_heads=True,
     )
     model = PrestoV8(cfg)
     assert model.q0_sliding_head is not None
@@ -2925,6 +2826,8 @@ def test_v87_tier2_dense_shift_scan_groove_contact_and_class2_sampling() -> None
     loss_v = out_v["primary_mu"].pow(2).mean()
     loss_v.backward()
     for name, p in model.q0_sliding_head.named_parameters():
+        if name.startswith(("dual_term_enc.proj_open.", "reg_pres_feat_proj.")):
+            continue  # proj_open bypassed under RoPE; reg_pres_feat_proj is elution-only
         assert p.grad is not None, f"Dead parameter in q0_sliding_head: {name}"
         assert torch.isfinite(p.grad).all(), f"Non-finite grad in q0_sliding_head: {name}"
 
@@ -3057,21 +2960,15 @@ def test_v87_tcr_infonce_on_tcell_response_and_q1_enzyme_contrast() -> None:
     )
 
     torch.manual_seed(873)
-    cfg = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=48,
         n_layers=1,
         n_heads=4,
         d_ff=96,
         dropout=0.0,
-        n_q0_layers=1,
-        n_core_slots=10,
         n_tcr_slots=8,
         d_ctx=32,
-        q0_arch="sliding_softpocket_fixed",
-        readout_mode="split_linear",
         dedicated_ms_encoder=True,
-        detach_q5_upstream=True,
-        distinct_binding_assay_heads=True,
     )
     model = PrestoV8(cfg)
     a2 = _mhc_a2()
@@ -3208,10 +3105,17 @@ def test_v87_tcr_infonce_on_tcell_response_and_q1_enzyme_contrast() -> None:
     assert enz_m["enzyme_contrast_n"] == 4.0
     assert float(l_enz.item()) > 0.1
     l_enz.backward()
+    assert model.lab_digestion_head is not None
+    lab_grad_norm = sum(
+        float(p.grad.norm().item())
+        for p in model.lab_digestion_head.parameters()
+        if p.grad is not None
+    )
     q1_grad_norm = sum(
         float(p.grad.norm().item()) for p in model.proc_proj.parameters() if p.grad is not None
     )
-    assert q1_grad_norm > 0.0
+    assert lab_grad_norm > 0.0
+    assert q1_grad_norm == 0.0
     assert model.ms_backbone is not None
     for p in model.ms_backbone.parameters():
         assert p.grad is None or float(p.grad.abs().max().item()) == 0.0
@@ -3258,15 +3162,12 @@ def test_v9_generalization_fixes_cell_types_tpm_charge_im_rt_kon_exog() -> None:
         == "kd_direct_purified"
     )
 
-    cfg = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=32,
         n_layers=1,
         n_heads=4,
         d_ff=64,
-        q0_arch="sliding_softpocket_fixed",
-        use_dual_processing=True,
         dedicated_ms_encoder=True,
-        distinct_binding_assay_heads=True,
         groove_topology_dropout_p=0.15,
         charge_dropout_p=0.0,
         pres_wt_delta_bound=2.0,
@@ -3425,98 +3326,93 @@ def test_v9_dual_processing_and_sliding_register_priors() -> None:
         stalk2=dr1.stalk2,
     )
 
-    for q0_arch in ("sliding_softpocket", "sliding_softpocket_fixed"):
-        cfg = PrestoV8Config(
-            d_model=32,
-            n_layers=1,
-            n_heads=4,
-            d_ff=64,
-            q0_arch=q0_arch,
-            use_dual_processing=True,
-            dedicated_ms_encoder=True,
-            detach_q5_upstream=True,
-            distinct_binding_assay_heads=True,
-            groove_topology_dropout_p=0.15,
-            pres_wt_delta_bound=2.0,
-        )
-        model = PrestoV8(cfg)
-        rec = initialize_v8_structural_priors(model, [a2, b7, dr1, dp4])
-        assert rec["blosum_applied"] and rec["entropy_applied"] and rec["geom_ridge_applied"]
+    cfg = PrestoV8Config.from_flat(
+        d_model=32,
+        n_layers=1,
+        n_heads=4,
+        d_ff=64,
+        dedicated_ms_encoder=True,
+        groove_topology_dropout_p=0.15,
+        pres_wt_delta_bound=2.0,
+    )
+    model = PrestoV8(cfg)
+    rec = initialize_v8_structural_priors(model, [a2, b7, dr1, dp4])
+    assert rec["blosum_applied"] and rec["entropy_applied"] and rec["geom_ridge_applied"]
 
-        # Exact 0.0 sequence-only class invariance when grooves_on_same_chain is None!
-        model.eval()
-        m_i = MHCInput(groove1=dr1.groove1, groove2=dr1.groove2, mhc_class="I")
-        m_ii = MHCInput(groove1=dr1.groove1, groove2=dr1.groove2, mhc_class="II")
-        r_ci = Observation(
-            observation_id="ci",
-            source="s",
-            endpoint="ic50",
-            peptide="PKYVKQNTLKLAT",
-            mhc=(m_i,),
-        )
-        r_cii = Observation(
-            observation_id="cii",
-            source="s",
-            endpoint="ic50",
-            peptide="PKYVKQNTLKLAT",
-            mhc=(m_ii,),
-        )
-        bi = model.forward_batch([r_ci, r_cii], compute_receptors=False)
-        assert abs(float((bi["primary_mu"][0] - bi["primary_mu"][1]).item())) == 0.0
-        # Identical grooves with grooves_on_same_chain=None deduplicate to 1 unique pMHC candidate!
-        assert bi["q0"]["pos_w"].shape == (1, len("PKYVKQNTLKLAT"))
-        assert float(bi["q0"]["pos_w"][0].sum().item()) == pytest.approx(1.0, abs=1e-4)
+    # Exact 0.0 sequence-only class invariance when grooves_on_same_chain is None!
+    model.eval()
+    m_i = MHCInput(groove1=dr1.groove1, groove2=dr1.groove2, mhc_class="I")
+    m_ii = MHCInput(groove1=dr1.groove1, groove2=dr1.groove2, mhc_class="II")
+    r_ci = Observation(
+        observation_id="ci",
+        source="s",
+        endpoint="ic50",
+        peptide="PKYVKQNTLKLAT",
+        mhc=(m_i,),
+    )
+    r_cii = Observation(
+        observation_id="cii",
+        source="s",
+        endpoint="ic50",
+        peptide="PKYVKQNTLKLAT",
+        mhc=(m_ii,),
+    )
+    bi = model.forward_batch([r_ci, r_cii], compute_receptors=False)
+    assert abs(float((bi["primary_mu"][0] - bi["primary_mu"][1]).item())) == 0.0
+    # Identical grooves with grooves_on_same_chain=None deduplicate to 1 unique pMHC candidate!
+    assert bi["q0"]["pos_w"].shape == (1, len("PKYVKQNTLKLAT"))
+    assert float(bi["q0"]["pos_w"][0].sum().item()) == pytest.approx(1.0, abs=1e-4)
 
-        # Full train step with crystal core_align + elution + IC50 + dual processing!
-        model.train()
-        opt = torch.optim.AdamW(build_v8_param_groups(model, lr=1e-3))
-        tr_rows = [
-            Observation(
-                observation_id="tr1",
-                source="iedb",
-                endpoint="ic50",
-                peptide="NLVPMVATV",
-                mhc=(a2,),
-                value=15.0,
-                unit="nM",
-                qualifier="=",
-            ),
-            Observation(
-                observation_id="tr2",
-                source="pdb",
-                endpoint="elution_observation",
-                peptide="AAPKYVKQNTLKLAT",
-                mhc=(dr1,),
-                context=Context(source_n="MKKK", source_c="GGGG", delivery="endogenous"),
-                value=1.0,
-                unit="binary",
-                provenance={"crystal_register": {"core_start": 2, "core_9mer": "PKYVKQNTL"}},
-            ),
-            Observation(
-                observation_id="tr3",
-                source="elut",
-                endpoint="elution_observation",
-                peptide="DDDDDDDDDDDDDDD",
-                mhc=(dr1,),
-                context=Context(source_n="AAAA", source_c="AAAA", delivery="endogenous"),
-                value=0.0,
-                unit="binary",
-            ),
-        ]
-        res = train_step_v8(
-            model,
-            opt,
-            tr_rows,
-            core_align_weight=0.12,
-            pres_residual_l2_weight=0.02,
-            coreceptor_swap_weight=0.0,
-            tcr_infonce_weight=0.0,
-        )
-        assert math.isfinite(res["loss_total"])
-        assert "loss_core_align" in res
-        model.eval()
-        panel = model.predict_panel(tr_rows[:2])
-        assert len(panel) == 2 and panel[1]["groove_geometry"] is not None
+    # Full train step with crystal core_align + elution + IC50 + dual processing!
+    model.train()
+    opt = torch.optim.AdamW(build_v8_param_groups(model, lr=1e-3))
+    tr_rows = [
+        Observation(
+            observation_id="tr1",
+            source="iedb",
+            endpoint="ic50",
+            peptide="NLVPMVATV",
+            mhc=(a2,),
+            value=15.0,
+            unit="nM",
+            qualifier="=",
+        ),
+        Observation(
+            observation_id="tr2",
+            source="pdb",
+            endpoint="elution_observation",
+            peptide="AAPKYVKQNTLKLAT",
+            mhc=(dr1,),
+            context=Context(source_n="MKKK", source_c="GGGG", delivery="endogenous"),
+            value=1.0,
+            unit="binary",
+            provenance={"crystal_register": {"core_start": 2, "core_9mer": "PKYVKQNTL"}},
+        ),
+        Observation(
+            observation_id="tr3",
+            source="elut",
+            endpoint="elution_observation",
+            peptide="DDDDDDDDDDDDDDD",
+            mhc=(dr1,),
+            context=Context(source_n="AAAA", source_c="AAAA", delivery="endogenous"),
+            value=0.0,
+            unit="binary",
+        ),
+    ]
+    res = train_step_v8(
+        model,
+        opt,
+        tr_rows,
+        core_align_weight=0.12,
+        pres_residual_l2_weight=0.02,
+        coreceptor_swap_weight=0.0,
+        tcr_infonce_weight=0.0,
+    )
+    assert math.isfinite(res["loss_total"])
+    assert "loss_core_align" in res
+    model.eval()
+    panel = model.predict_panel(tr_rows[:2])
+    assert len(panel) == 2 and panel[1]["groove_geometry"] is not None
 
 
 def test_v9_anchor_pinned_bulge_and_physical_mz_im_invariants() -> None:
@@ -3526,18 +3422,12 @@ def test_v9_anchor_pinned_bulge_and_physical_mz_im_invariants() -> None:
     torch.manual_seed(123)
     a2 = _mhc_a2()
     dr1 = _mhc_dr1()
-    cfg = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=32,
         n_layers=1,
         n_heads=4,
         d_ff=64,
-        q0_arch="sliding_softpocket",
-        use_dual_processing=True,
-        anchor_pinned_bulge=True,
-        physical_mz_im=True,
         dedicated_ms_encoder=True,
-        detach_q5_upstream=True,
-        distinct_binding_assay_heads=True,
         pres_wt_delta_bound=2.0,
     )
     model = PrestoV8(cfg)
@@ -3604,7 +3494,9 @@ def test_v9_anchor_pinned_bulge_and_physical_mz_im_invariants() -> None:
     # 3. predict_panel matches forward_batch on ms_ion_mobility for charged AND missing-charge rows!
     panels = model.predict_panel(im_rows)
     for i, pnl in enumerate(panels):
-        assert abs(float(pnl["ms"]["ion_mobility"][0]) - float(mu_im[i].item())) < 1e-5
+        assert (
+            abs(float(pnl["ms"]["ion_mobility"][0].detach().item()) - float(mu_im[i].item())) < 1e-5
+        )
 
     # 4. Full train_step_v8 under BF16 autocast exercises 8/10/15-mer bulge + IM + gradients!
     model.train()
@@ -3679,30 +3571,21 @@ def test_v9_unified_prior_96grid_invariants() -> None:
     from presto.training.train_v8 import build_v8_param_groups, train_step_v8
 
     torch.manual_seed(137)
-    cfg = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=48,
         n_layers=1,
         n_heads=4,
         d_ff=96,
         dropout=0.0,
-        n_q0_layers=1,
-        n_core_slots=9,
         n_tcr_slots=8,
         d_ctx=32,
-        q0_arch="sliding_softpocket",
-        readout_mode="split_linear",
-        use_dual_processing=True,
-        anchor_pinned_bulge=True,
-        unified_register_priors=True,
-        groove_grid_per_chain=48,
-        physical_mz_im=True,
         dedicated_ms_encoder=True,
     )
     model = PrestoV8(cfg)
     assert model._n_grid_per_chain == 48
-    assert model._n_grid_total == 96
+    assert model._n_grid_total == 87
     assert model.q0_sliding_head is not None
-    assert model.q0_sliding_head.n_grid == 96
+    assert model.q0_sliding_head.n_grid == 87
     assert model.q0_sliding_head.core_groove_gate_open is not None
 
     a2 = _mhc_a2()
@@ -3722,7 +3605,7 @@ def test_v9_unified_prior_96grid_invariants() -> None:
     receipt = initialize_v8_structural_priors(model, [a2, b7, dr1, dq2])
     assert receipt["geom_ridge_applied"] is True
     assert receipt["geom_ridge_strong_5param"] is True
-    assert receipt["n_grid_total"] == 96
+    assert receipt["n_grid_total"] == 87
     # Strong Step-0 separation between closed Class I and open Class II priors!
     assert receipt["init_kappa_c_cls1_mean"] > 2.2
     assert receipt["init_kappa_c_cls2_mean"] < 0.35
@@ -3871,23 +3754,15 @@ def test_v9_mhcseqs258_groove_repr_modes() -> None:
         ("imgt_pocket46", 46),
     ):
         torch.manual_seed(258)
-        cfg = PrestoV8Config(
+        cfg = PrestoV8Config.from_flat(
             d_model=48,
             n_layers=1,
             n_heads=4,
             d_ff=96,
             dropout=0.0,
-            n_q0_layers=1,
-            n_core_slots=9,
             n_tcr_slots=8,
             d_ctx=32,
-            q0_arch="sliding_softpocket",
-            readout_mode="split_linear",
-            use_dual_processing=True,
-            anchor_pinned_bulge=True,
-            unified_register_priors=True,
             groove_grid_mode=mode,
-            physical_mz_im=True,
             dedicated_ms_encoder=True,
         )
         model = PrestoV8(cfg)

@@ -352,7 +352,7 @@ def test_wave2_negative_generators_full_catalog_balanced_and_exclusion() -> None
 
 
 def test_untyped_mhc_ms_observation_routes_through_processing_and_ms_detect() -> None:
-    cfg = PrestoV8Config(d_model=64, n_layers=1, n_heads=4, d_ff=128)
+    cfg = PrestoV8Config.from_flat(d_model=64, n_layers=1, n_heads=4, d_ff=128)
     model = PrestoV8(cfg)
     obs_list = [
         _obs("u1", "NLVPMVATV", ep="untyped_mhc_ms_observation", mhc=(), val=1.0),
@@ -419,13 +419,7 @@ def test_wave1_audit_fast_study_grouping_shared_zstd_and_untyped_endo_routing(
     assert len(seen) == 18
 
     # Class II untyped MS routes gradients into endosomal processing (proc_proj_endo)
-    cfg = PrestoV8Config(
-        d_model=64,
-        n_layers=1,
-        n_heads=4,
-        d_ff=128,
-        use_dual_processing=True,
-    )
+    cfg = PrestoV8Config.from_flat(d_model=64, n_layers=1, n_heads=4, d_ff=128)
     model = PrestoV8(cfg)
     c2_untyped = [
         _obs(
@@ -558,7 +552,7 @@ def test_source_expression_enrichment_decoy_hygiene_and_v8_gradient(tmp_path: Pa
 
     # 4. PrestoV8 ctx_encoder uses source_expression cleanly (zero shift at None, non-zero grad)
     torch.manual_seed(0)
-    model = PrestoV8(PrestoV8Config(d_model=64, n_layers=1, n_heads=4, d_ff=128))
+    model = PrestoV8(PrestoV8Config.from_flat(d_model=64, n_layers=1, n_heads=4, d_ff=128))
     out_none = model.forward_batch([pos], compute_receptors=False)
     out_high = model.forward_batch(enriched, compute_receptors=False)
     diff = float((out_high["row_log_n_surface"] - out_none["row_log_n_surface"]).abs().max().item())

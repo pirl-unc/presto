@@ -123,28 +123,14 @@ def _base_v9_cfg(
     coupled_boltzmann_kd: bool = True,
     boltzmann_em_energy: bool = False,
 ) -> PrestoV8Config:
-    return PrestoV8Config(
+    return PrestoV8Config.from_flat(
         d_model=d_model,
         n_layers=n_layers,
         n_heads=n_heads,
         d_ff=d_ff,
         dropout=0.0,
-        q0_arch="sliding_softpocket",
         groove_grid_mode=groove_grid_mode,
-        q5_tcr_kir_rim=q5_tcr_kir_rim,
-        anchor_pinned_bulge=True,
-        unified_register_priors=True,
-        direct_pocket_bilinear=True,
-        use_dual_processing=True,
         dedicated_ms_encoder=True,
-        detach_q5_upstream=True,
-        distinct_binding_assay_heads=True,
-        physical_mz_im=True,
-        topology_split_presentation=True,
-        topology_gated_aff_offset=True,
-        coupled_boltzmann_kd=coupled_boltzmann_kd,
-        boltzmann_em_energy=boltzmann_em_energy,
-        enable_identity_heads=True,
     )
 
 

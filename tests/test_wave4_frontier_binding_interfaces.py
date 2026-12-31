@@ -64,23 +64,14 @@ def test_wave4_binding_interfaces_end_to_end_parity_invariance_and_training(
     q0_arch: str,
 ) -> None:
     torch.manual_seed(123)
-    cfg = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=64,
         n_layers=1,
         n_heads=4,
         d_ff=128,
-        q0_arch=q0_arch,
         groove_grid_mode="binding_groove",
-        q5_tcr_kir_rim=True,
-        direct_pocket_bilinear=True,
         direct_bilinear_rank=8,
-        anchor_pinned_bulge=True,
-        unified_register_priors=True,
-        register_free_energy_mode="occupancy_weighted_pocket_energy",
-        thermodynamic_half_life_anchor=True,
         half_life_kinetic_residual_bound=0.45,
-        recog_supply_anchor=True,
-        openness_gated_pres_ctx=True,
     )
     model = PrestoV8(cfg)
     m1a = _mhc("I", "HLA-A*02:01")
@@ -267,16 +258,8 @@ def test_wave4_binding_interfaces_end_to_end_parity_invariance_and_training(
 def test_openness_gated_pres_ctx_isolates_class1_b2m_ko_from_class2() -> None:
     """Verify Wave F Stage-3 fix: WT delta is 0.0 and Class I B2M KO spares Class II."""
     torch.manual_seed(9)
-    cfg = PrestoV8Config(
-        d_model=64,
-        n_layers=1,
-        n_heads=4,
-        d_ff=128,
-        q0_arch="sliding_softpocket_fixed",
-        groove_grid_mode="binding_groove",
-        unified_register_priors=True,
-        register_free_energy_mode="occupancy_weighted_pocket_energy",
-        openness_gated_pres_ctx=True,
+    cfg = PrestoV8Config.from_flat(
+        d_model=64, n_layers=1, n_heads=4, d_ff=128, groove_grid_mode="binding_groove"
     )
     model = PrestoV8(cfg)
     m1 = _mhc("I", "HLA-A*02:01")
@@ -354,13 +337,8 @@ def test_wave4_bf16_zero_dead_params_on_g1() -> None:
     m2 = _mhc("II", "HLA-DRB1*01:01")
 
     m_sl = PrestoV8(
-        PrestoV8Config(
-            d_model=64,
-            n_layers=1,
-            n_heads=4,
-            d_ff=128,
-            q0_arch="sliding_softpocket_fixed",
-            groove_grid_mode="binding_groove",
+        PrestoV8Config.from_flat(
+            d_model=64, n_layers=1, n_heads=4, d_ff=128, groove_grid_mode="binding_groove"
         )
     )
     assert m_sl.q0_sliding_head is not None
@@ -372,7 +350,7 @@ def test_wave4_bf16_zero_dead_params_on_g1() -> None:
         "n_pfr_len_proj",
         "c_pfr_len_proj",
     ):
-        assert getattr(m_sl.q0_sliding_head, legacy_attr) is None
+        assert not hasattr(m_sl.q0_sliding_head, legacy_attr)
 
     obs_mix = [
         Observation(
@@ -421,19 +399,13 @@ def test_wave4_dual_processing_b2m_ko_isolation_and_openness_hl_anchor() -> None
        receives Class II half-life gradients and matches predict_panel to <1e-4.
     """
     torch.manual_seed(11)
-    cfg = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=64,
         n_layers=1,
         n_heads=4,
         d_ff=128,
-        q0_arch="sliding_softpocket_fixed",
         groove_grid_mode="binding_groove",
-        use_dual_processing=True,
-        openness_gated_pres_ctx=True,
-        thermodynamic_half_life_anchor=True,
         half_life_kinetic_residual_bound=0.45,
-        unified_register_priors=True,
-        register_free_energy_mode="occupancy_weighted_pocket_energy",
     )
     model = PrestoV8(cfg)
     m1 = _mhc("I", "HLA-A*02:01")
@@ -632,18 +604,15 @@ def test_wave4_dual_processing_b2m_ko_isolation_and_openness_hl_anchor() -> None
 def test_sliding_softpocket_per_chunk_grid_matches_precompute_exactly() -> None:
     """Chunked unique-grid path for G1 sliding softpocket matches precompute to FP32 1e-5."""
     torch.manual_seed(17)
-    cfg = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=64,
         n_layers=1,
         n_heads=4,
         d_ff=128,
         dropout=0.0,
-        q0_arch="sliding_softpocket_fixed",
+        groove_topology_dropout_p=0.0,
         groove_grid_mode="binding_groove",
-        unified_register_priors=True,
-        direct_pocket_bilinear=True,
         direct_bilinear_rank=8,
-        register_free_energy_mode="occupancy_weighted_pocket_energy",
     )
     model = PrestoV8(cfg)
     head = model.q0_sliding_head
@@ -737,17 +706,13 @@ def test_compile_v8_submodules_covers_binding_heads_and_clean_state_dict(q0_arch
     """compile_v8_submodules wraps hot binding blocks across G0/G1 with strict checkpoint parity."""
     from presto.models.presto_v8 import clean_v8_state_dict, compile_v8_submodules
 
-    cfg = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=64,
         n_layers=1,
         n_heads=4,
         d_ff=128,
-        q0_arch=q0_arch,
         groove_grid_mode="binding_groove",
-        unified_register_priors=True,
-        direct_pocket_bilinear=True,
         direct_bilinear_rank=8,
-        register_free_energy_mode="occupancy_weighted_pocket_energy",
     )
     model = PrestoV8(cfg)
     compiled = compile_v8_submodules(model, mode="default", dynamic=True)

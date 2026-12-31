@@ -12,13 +12,11 @@ from torch import nn
 from ..data.modular import Observation
 from .execution_policy import V8CompileRegistry
 from .imgt_groove import (
-    VALID_V8_IMGT_GRID_MODES,
     align_groove_pan193_seqonly,
     pan193_grid_specs,
     resolve_pan_grid_slots,
 )
 from .v8_binding import decode_binding_register
-from .v8_config import _AA_ASCII_LUT
 
 if TYPE_CHECKING:
     from .presto_v8 import PrestoV8
@@ -131,87 +129,6 @@ _PHYSCHEM_AA20: tuple[tuple[float, ...], ...] = (
     (-0.9, 0.0, 227.8, 5.4, 1.0),  # W
     (-1.3, 0.0, 193.6, 6.2, 1.0),  # Y
 )
-
-
-def _compute_groove_slot_entropy_split(
-    mhc_catalog: Sequence[Any], n_grid_per_chain: int = 32
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return ``(h_combined, h_cls1, h_cls2)`` normalized Shannon entropy over groove slots."""
-    n_g = int(n_grid_per_chain)
-    t_grid = np.linspace(0.0, 1.0, n_g, dtype=np.float64)
-    sigma = 0.75 / float(max(n_g - 1, 1))
-    inv_2s2 = -0.5 / (sigma * sigma)
-
-    def _accum_chain(counts_arr: np.ndarray, seq: str, slot_offset: int) -> None:
-        if not seq:
-            return
-        raw = np.frombuffer(seq.encode("ascii", errors="ignore"), dtype=np.uint8)
-        ids = _AA_ASCII_LUT[raw] - 1  # 0..19 for valid AAs, -1 for unknown
-        length = ids.size
-        u = (
-            np.linspace(0.0, 1.0, length, dtype=np.float64)
-            if length > 1
-            else np.zeros((1,), dtype=np.float64)
-        )
-        dist2 = (t_grid[:, None] - u[None, :]) ** 2
-        logits = inv_2s2 * dist2
-        logits = logits - logits.max(axis=1, keepdims=True)
-        w = np.exp(logits)
-        w = w / np.maximum(w.sum(axis=1, keepdims=True), 1e-12)  # (n_g, L)
-        valid = ids >= 0
-        if not np.any(valid):
-            return
-        one_hot = np.zeros((length, 20), dtype=np.float64)
-        one_hot[np.arange(length)[valid], ids[valid]] = 1.0
-        counts_arr[slot_offset : slot_offset + n_g] += w @ one_hot
-
-    def _norm_ent(counts_arr: np.ndarray) -> np.ndarray:
-        probs = counts_arr / np.maximum(counts_arr.sum(axis=1, keepdims=True), 1e-12)
-        ent = -(probs * np.log(np.maximum(probs, 1e-12))).sum(axis=1)
-        out_arr = np.zeros_like(ent, dtype=np.float32)
-        for s0, s1 in ((0, n_g), (n_g, 2 * n_g)):
-            seg = ent[s0:s1]
-            lo, hi = float(seg.min()), float(seg.max())
-            if hi - lo > 1e-6:
-                out_arr[s0:s1] = ((seg - lo) / (hi - lo)).astype(np.float32)
-            else:
-                out_arr[s0:s1] = 0.5
-        return out_arr
-
-    counts_all = np.zeros((2 * n_g, 20), dtype=np.float64)
-    counts_c1 = np.zeros((2 * n_g, 20), dtype=np.float64)
-    counts_c2 = np.zeros((2 * n_g, 20), dtype=np.float64)
-    n_c1 = n_c2 = 0
-    seen: set[tuple[str, str]] = set()
-    for m in mhc_catalog:
-        g1 = str(getattr(m, "groove1", "") or "")
-        g2 = str(getattr(m, "groove2", "") or "")
-        if not g1 or not g2 or (g1, g2) in seen:
-            continue
-        seen.add((g1, g2))
-        _accum_chain(counts_all, g1, 0)
-        _accum_chain(counts_all, g2, n_g)
-        sc = getattr(m, "grooves_on_same_chain", None)
-        if sc is None:
-            mc = str(getattr(m, "mhc_class", "") or "").strip().upper()
-            sc = True if mc == "I" else (False if mc == "II" else None)
-        if sc is True:
-            _accum_chain(counts_c1, g1, 0)
-            _accum_chain(counts_c1, g2, n_g)
-            n_c1 += 1
-        elif sc is False:
-            _accum_chain(counts_c2, g1, 0)
-            _accum_chain(counts_c2, g2, n_g)
-            n_c2 += 1
-
-    if len(seen) < 2:
-        flat = np.full((2 * n_g,), 0.5, dtype=np.float32)
-        return flat, flat.copy(), flat.copy()
-    h_all = _norm_ent(counts_all)
-    h_c1 = _norm_ent(counts_c1) if n_c1 >= 2 else h_all
-    h_c2 = _norm_ent(counts_c2) if n_c2 >= 2 else h_all
-    h_comb = (0.5 * (h_c1 + h_c2)).astype(np.float32) if (n_c1 >= 2 and n_c2 >= 2) else h_all
-    return h_comb, h_c1, h_c2
 
 
 def _compute_imgt_slot_entropy_split(
@@ -386,42 +303,26 @@ def initialize_v8_structural_priors(
         receipt["blosum_applied"] = True
 
     # 2. MHC groove slot polymorphism Shannon-entropy prior on pocket_slot_proj + core_groove_gate
-    grid_mode = str(getattr(model, "groove_grid_mode", "resample"))
-    n_g_per_chain = int(getattr(model, "_n_grid_per_chain", 32))
-    n_grid_total = int(getattr(model, "_n_grid_total", 2 * n_g_per_chain))
-    h1_split = (
-        int(getattr(model, "_imgt_grid_half1_count", n_g_per_chain))
-        if grid_mode in VALID_V8_IMGT_GRID_MODES
-        else n_g_per_chain
-    )
+    grid_mode = str(model.groove_grid_mode)
+    n_grid_total = int(model._n_grid_total)
+    h1_split = int(model._imgt_grid_half1_count)
     h_slot: np.ndarray | None = None
     if enable_entropy and len(mhc_catalog) >= 4:
-        if grid_mode in VALID_V8_IMGT_GRID_MODES:
-            h_slot, h_c1, h_c2 = _compute_imgt_slot_entropy_split(
-                mhc_catalog, grid_mode, grid_slots=getattr(model, "_imgt_grid_slots", None)
-            )
-        else:
-            h_slot, h_c1, h_c2 = _compute_groove_slot_entropy_split(
-                mhc_catalog, n_grid_per_chain=n_g_per_chain
-            )
+        h_slot, h_c1, h_c2 = _compute_imgt_slot_entropy_split(
+            mhc_catalog, grid_mode, grid_slots=model._imgt_grid_slots
+        )
         scales = torch.from_numpy(0.35 + 1.30 * h_slot).to(device=dev, dtype=torch.float32)
-        if model.q0_sliding_head is not None:
-            sl = model.q0_sliding_head
-            if sl.pocket_slot_proj is not None:
-                w_sp = sl.pocket_slot_proj.weight.data.float()
-                orig_norm = w_sp.norm().clamp_min(1e-6)
-                w_view = w_sp.view(w_sp.size(0), sl.n_grid, sl.n_ch)
-                w_scaled = w_view * scales.view(1, sl.n_grid, 1)
-                w_scaled = w_scaled * (orig_norm / w_scaled.norm().clamp_min(1e-6))
-                sl.pocket_slot_proj.weight.data.copy_(w_scaled.reshape_as(w_sp).to(dtype=dt))
-            if sl.core_groove_gate is not None and sl.core_groove_gate_open is not None:
-                h_b1 = torch.from_numpy(0.85 * (h_c1 - 0.5)).to(device=dev, dtype=torch.float32)
-                h_b2 = torch.from_numpy(0.85 * (h_c2 - 0.5)).to(device=dev, dtype=torch.float32)
-                sl.core_groove_gate.data.add_(h_b1.unsqueeze(0).to(dtype=dt))
-                sl.core_groove_gate_open.data.add_(h_b2.unsqueeze(0).to(dtype=dt))
-            elif sl.core_groove_gate is not None:
-                h_bias = torch.from_numpy(0.75 * (h_slot - 0.5)).to(device=dev, dtype=torch.float32)
-                sl.core_groove_gate.data.add_(h_bias.unsqueeze(0).to(dtype=dt))
+        sl = model.q0_sliding_head
+        w_sp = sl.pocket_slot_proj.weight.data.float()
+        orig_norm = w_sp.norm().clamp_min(1e-6)
+        w_view = w_sp.view(w_sp.size(0), sl.n_grid, sl.n_ch)
+        w_scaled = w_view * scales.view(1, sl.n_grid, 1)
+        w_scaled = w_scaled * (orig_norm / w_scaled.norm().clamp_min(1e-6))
+        sl.pocket_slot_proj.weight.data.copy_(w_scaled.reshape_as(w_sp).to(dtype=dt))
+        h_b1 = torch.from_numpy(0.85 * (h_c1 - 0.5)).to(device=dev, dtype=torch.float32)
+        h_b2 = torch.from_numpy(0.85 * (h_c2 - 0.5)).to(device=dev, dtype=torch.float32)
+        sl.core_groove_gate.data.add_(h_b1.unsqueeze(0).to(dtype=dt))
+        sl.core_groove_gate_open.data.add_(h_b2.unsqueeze(0).to(dtype=dt))
         receipt["entropy_applied"] = True
         receipt["groove_grid_mode"] = grid_mode
         receipt["n_grid_total"] = int(n_grid_total)
@@ -430,9 +331,9 @@ def initialize_v8_structural_priors(
             int(h1_split + i) for i in np.argsort(-h_slot[h1_split:])[:5]
         ]
 
-    # 3. Sequence-only ridge warm-init for groove_geom_mlp
-    geom_holder: Any = model.q0_sliding_head
-    if enable_geom_ridge and geom_holder is not None and len(mhc_catalog) >= 4:
+    # 3. Sequence-only ridge warm-init for groove_geom_mlp (strong 5-param structural prior)
+    geom_holder = model.q0_sliding_head
+    if enable_geom_ridge and len(mhc_catalog) >= 4:
         was_training = model.training
         model.eval()
         seen_r: dict[tuple[str, str], bool] = {}
@@ -458,25 +359,15 @@ def initialize_v8_structural_priors(
         n_each = min(len(cls1_pairs), len(cls2_pairs), max_ridge_alleles // 2)
         if n_each >= 2:
             sampled = cls1_pairs[:n_each] + cls2_pairs[:n_each]
-            strong_priors = bool(getattr(model.config, "unified_register_priors", False))
-            if strong_priors:
-                # Strong 5-param structural ridge prior: [kappa_n, kappa_c, w0, g_short, g_long]
-                # Closed Class I: kappa~3.53, w0=8.0, g_short~0.58 (8-mers), g_long~0.36 (bulge!)
-                # Open Class II: kappa~0.05 (open ends!), w0=8.0, g_short~2.49, g_long~2.49 (slide!)
-                targets = torch.tensor(
-                    [[3.5, 3.5, 0.0, -0.25, -0.85]] * n_each
-                    + [[-3.0, -3.0, 0.0, 2.4, 2.4]] * n_each,
-                    device=dev,
-                    dtype=torch.float32,
-                )
-                n_t = 5
-            else:
-                targets = torch.tensor(
-                    [[1.1, 1.1, 0.0]] * n_each + [[-1.6, -1.6, 0.0]] * n_each,
-                    device=dev,
-                    dtype=torch.float32,
-                )  # [kappa_n_raw, kappa_c_raw, w0_raw]
-                n_t = 3
+            # Strong 5-param structural ridge prior: [kappa_n, kappa_c, w0, g_short, g_long]
+            # Closed Class I: kappa~3.53, w0=8.0, g_short~0.58 (8-mers), g_long~0.36 (bulge!)
+            # Open Class II: kappa~0.05 (open ends!), w0=8.0, g_short~2.49, g_long~2.49 (slide!)
+            targets = torch.tensor(
+                [[3.5, 3.5, 0.0, -0.25, -0.85]] * n_each + [[-3.0, -3.0, 0.0, 2.4, 2.4]] * n_each,
+                device=dev,
+                dtype=torch.float32,
+            )
+            n_t = 5
             seqs = [s for p in sampled for s in p]
             enc_p, enc_s = model._encode_all((), aux_seqs=seqs)
             c0 = model.groove_chain_emb.weight[0].to(dtype=dt)
@@ -493,17 +384,13 @@ def initialize_v8_structural_priors(
                 top_drop_p=0.0,
                 apply_g_norm=True,
             )
-            if model.groove_cross_sa is not None and model.groove_cross_norm is not None:
-                gn = model.groove_cross_norm(g_grid)
-                g_sa, _ = model.groove_cross_sa(gn, gn, gn, need_weights=False)
-                g_grid = g_grid + g_sa
+            gn = model.groove_cross_norm(g_grid)
+            g_sa, _ = model.groove_cross_sa(gn, gn, gn, need_weights=False)
+            g_grid = g_grid + g_sa
 
             ga = geom_holder
             g_loc = ga.groove_grid_geom_proj(g_grid).reshape(g_grid.size(0), -1)
             x_in = torch.cat([g_ctx_u, g_loc], dim=-1)
-            # Align 2 hidden units of groove_geom_mlp[1] with the sequence-only closed-vs-open
-            # contrast direction (norm-matched!) so the downstream ridge solve needs only gentle
-            # output weights (norm ~1.5 instead of ~11+) and stays stable under early Adam steps.
             if (
                 len(ga.groove_geom_mlp) >= 4
                 and isinstance(ga.groove_geom_mlp[0], nn.LayerNorm)
@@ -525,7 +412,6 @@ def initialize_v8_structural_priors(
                     if in_lin.bias is not None:
                         in_lin.bias.data[0] = float(-scale_r * mid_proj)
                         in_lin.bias.data[1] = float(scale_r * mid_proj)
-            # Extract penultimate 64-dim hidden representation before final Linear(64, 7)
             hid = x_in
             for layer in list(ga.groove_geom_mlp)[:-1]:
                 hid = layer(hid)
@@ -534,15 +420,15 @@ def initialize_v8_structural_priors(
             x_aug = torch.cat([h_f, ones], dim=-1)  # (N, 65)
             reg_lam = max(1.0, 0.05 * float(x_aug.size(0)))
             reg = reg_lam * torch.eye(x_aug.size(1), device=dev, dtype=torch.float32)
-            reg[-1, -1] = 1e-3  # do not shrink intercept
-            coef = torch.linalg.solve(x_aug.T @ x_aug + reg, x_aug.T @ targets)  # (65, n_t)
+            reg[-1, -1] = 1e-3
+            coef = torch.linalg.solve(x_aug.T @ x_aug + reg, x_aug.T @ targets)
             out_lin = ga.groove_geom_mlp[-1]
             if isinstance(out_lin, nn.Linear):
                 out_lin.weight.data[:n_t].copy_(coef[:-1].T.to(dtype=dt))
                 out_lin.bias.data[:n_t].copy_(coef[-1].to(dtype=dt))
                 g_check = ga.groove_geometry(g_ctx_u, g_grid)
                 receipt["geom_ridge_applied"] = True
-                receipt["geom_ridge_strong_5param"] = bool(strong_priors)
+                receipt["geom_ridge_strong_5param"] = True
                 receipt["geom_ridge_n_per_class"] = int(n_each)
                 receipt["init_kappa_c_cls1_mean"] = round(
                     float(g_check["kappa_c"][:n_each].mean().item()), 3
@@ -551,34 +437,42 @@ def initialize_v8_structural_priors(
                     float(g_check["kappa_c"][n_each:].mean().item()), 3
                 )
                 receipt["init_w0_mean"] = round(float(g_check["w0"].mean().item()), 3)
-                if strong_priors:
-                    receipt["init_gamma_short_cls1_mean"] = round(
-                        float(g_check["gamma_short"][:n_each].mean().item()), 3
-                    )
-                    receipt["init_gamma_short_cls2_mean"] = round(
-                        float(g_check["gamma_short"][n_each:].mean().item()), 3
-                    )
-                    receipt["init_gamma_long_cls1_mean"] = round(
-                        float(g_check["gamma_long"][:n_each].mean().item()), 3
-                    )
-                    receipt["init_gamma_long_cls2_mean"] = round(
-                        float(g_check["gamma_long"][n_each:].mean().item()), 3
-                    )
-                    open_c = torch.sigmoid(1.5 - g_check["kappa_c"])
-                    receipt["init_open_cls1_mean"] = round(float(open_c[:n_each].mean().item()), 3)
-                    receipt["init_open_cls2_mean"] = round(float(open_c[n_each:].mean().item()), 3)
+                receipt["init_gamma_short_cls1_mean"] = round(
+                    float(g_check["gamma_short"][:n_each].mean().item()), 3
+                )
+                receipt["init_gamma_short_cls2_mean"] = round(
+                    float(g_check["gamma_short"][n_each:].mean().item()), 3
+                )
+                receipt["init_gamma_long_cls1_mean"] = round(
+                    float(g_check["gamma_long"][:n_each].mean().item()), 3
+                )
+                receipt["init_gamma_long_cls2_mean"] = round(
+                    float(g_check["gamma_long"][n_each:].mean().item()), 3
+                )
+                open_c = torch.sigmoid(1.5 - g_check["kappa_c"])
+                receipt["init_open_cls1_mean"] = round(float(open_c[:n_each].mean().item()), 3)
+                receipt["init_open_cls2_mean"] = round(float(open_c[n_each:].mean().item()), 3)
         if was_training:
             model.train()
 
     return receipt
 
 
+_RETIRED_STATE_DICT_PREFIXES: tuple[str, ...] = (
+    "identity_heads.",
+    "mixed_affinity_log_var_delta",
+)
+
+
 def clean_v8_state_dict(state_dict: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-    """Strip any ``_orig_mod.`` prefixes added by ``torch.compile`` for checkpoint parity (#231)."""
-    return {
-        str(k).replace("._orig_mod.", ".").removeprefix("_orig_mod."): v
-        for k, v in state_dict.items()
-    }
+    """Strip ``_orig_mod.`` compile prefixes and retired vestigial checkpoint keys (#231)."""
+    out: dict[str, torch.Tensor] = {}
+    for k, v in state_dict.items():
+        ck = str(k).replace("._orig_mod.", ".").removeprefix("_orig_mod.")
+        if ck.startswith(_RETIRED_STATE_DICT_PREFIXES):
+            continue
+        out[ck] = v
+    return out
 
 
 def compile_v8_submodules(

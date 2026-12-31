@@ -53,7 +53,7 @@ def test_fixed_bucket_padder_alignment_and_grouping() -> None:
 
 def test_heteroscedastic_readout_compiled_core_exact_parity() -> None:
     torch.manual_seed(11)
-    ro = HeteroscedasticAssayReadout(d_model=64, mode="split_linear")
+    ro = HeteroscedasticAssayReadout(d_model=64)
     ro.eval()
     z = torch.randn(8, 64)
     e_out = torch.randn(8, 64)
@@ -316,14 +316,8 @@ def test_length_bucketed_bilinear_prefiltered_hnm_preserves_lengths_and_diversit
         curriculum_start_frac=0.0,
         apply_to_all_elution_positives=True,
     )
-    cfg = PrestoV8Config(
-        d_model=64,
-        n_layers=1,
-        n_heads=4,
-        d_ff=128,
-        q0_arch="sliding_softpocket_fixed",
-        groove_grid_mode="binding_groove",
-        direct_pocket_bilinear=True,
+    cfg = PrestoV8Config.from_flat(
+        d_model=64, n_layers=1, n_heads=4, d_ff=128, groove_grid_mode="binding_groove"
     )
     model = PrestoV8(cfg)
     m1 = MHCInput(groove1="A" * 90, groove2="C" * 92, mhc_class="I")
@@ -479,36 +473,33 @@ def test_coalesced_train_step_v8_runs_cleanly_for_pairformer_and_sliding() -> No
             ),
         )
     ]
-    for arch in ("sliding_softpocket", "sliding_softpocket_fixed"):
-        cfg = PrestoV8Config(
-            d_model=64,
-            n_layers=1,
-            n_heads=4,
-            d_ff=128,
-            q0_arch=arch,
-            groove_grid_mode="binding_groove",
-            direct_pocket_bilinear=True,
-            dedicated_ms_encoder=True,
-        )
-        model = PrestoV8(cfg)
-        opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
-        metrics = train_step_v8(
-            model,
-            opt,
-            rows,
-            nested_sister_pairs=nested,
-            nested_consistency_weight=0.15,
-            apc_contrast_rows=apc_rows,
-            apc_contrast_weight=0.25,
-            coreceptor_swap_weight=0.08,
-            tcr_infonce_weight=0.15,
-            tcell_mod_l2_weight=0.03,
-            aff_offset_l2_weight=0.02,
-        )
-        assert metrics["loss_total"] > 0.0
-        assert "loss_apc_contrast" in metrics
-        assert "loss_coreceptor_swap" in metrics
-        assert "loss_tcr_infonce" in metrics
-        assert "loss_nested_consistency" in metrics
-        assert isinstance(resolve_binding_compute_policy("cpu"), BindingComputePolicy)
-        assert clean_v8_state_dict(model.state_dict()).keys() == model.state_dict().keys()
+    cfg = PrestoV8Config.from_flat(
+        d_model=64,
+        n_layers=1,
+        n_heads=4,
+        d_ff=128,
+        groove_grid_mode="binding_groove",
+        dedicated_ms_encoder=True,
+    )
+    model = PrestoV8(cfg)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    metrics = train_step_v8(
+        model,
+        opt,
+        rows,
+        nested_sister_pairs=nested,
+        nested_consistency_weight=0.15,
+        apc_contrast_rows=apc_rows,
+        apc_contrast_weight=0.25,
+        coreceptor_swap_weight=0.08,
+        tcr_infonce_weight=0.15,
+        tcell_mod_l2_weight=0.03,
+        aff_offset_l2_weight=0.02,
+    )
+    assert metrics["loss_total"] > 0.0
+    assert "loss_apc_contrast" in metrics
+    assert "loss_coreceptor_swap" in metrics
+    assert "loss_tcr_infonce" in metrics
+    assert "loss_nested_consistency" in metrics
+    assert isinstance(resolve_binding_compute_policy("cpu"), BindingComputePolicy)
+    assert clean_v8_state_dict(model.state_dict()).keys() == model.state_dict().keys()

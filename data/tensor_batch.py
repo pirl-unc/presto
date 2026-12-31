@@ -392,9 +392,9 @@ def collate_observations_to_v8_batch(
     is_train = bool(model.training) if training is None else bool(training)
     cfg = model.config
     use_ded_ms = getattr(model, "ms_backbone", None) is not None
-    use_sep_lab = getattr(model, "lab_digestion_head", None) is not None
-    use_dual_proc = bool(cfg.use_dual_processing)
-    has_im_phys = getattr(model, "im_phys_head", None) is not None
+    use_sep_lab = True
+    use_dual_proc = True
+    has_im_phys = True
 
     # 1. Resolve immune receptors (CD8/CD4/NK)
     resolved_recs: list[ReceptorInput] = []

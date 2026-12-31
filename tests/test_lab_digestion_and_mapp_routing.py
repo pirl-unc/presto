@@ -23,17 +23,14 @@ from presto.training.train_v8 import compute_v8_enzyme_contrast_loss, v8_stage_g
 
 
 def _compact_v8_config(*, separate_lab_digestion: bool) -> PrestoV8Config:
-    return PrestoV8Config(
+    return PrestoV8Config.from_flat(
         d_model=64,
         n_layers=2,
         n_heads=4,
         d_ff=128,
         dropout=0.0,
-        q0_arch="sliding_softpocket",
         groove_grid_mode="imgt_groove87",
         dedicated_ms_encoder=True,
-        use_dual_processing=True,
-        separate_lab_digestion=separate_lab_digestion,
     )
 
 
@@ -310,10 +307,7 @@ def test_enzyme_contrast_isolates_lab_vs_cellular_proteases() -> None:
 
 def test_predict_panel_exposes_lab_digestion_and_backward_compat() -> None:
     torch.manual_seed(11)
-    m_off = PrestoV8(_compact_v8_config(separate_lab_digestion=False))
-    m_on = PrestoV8(_compact_v8_config(separate_lab_digestion=True))
-    m_off.eval()
-    m_on.eval()
+    m_on = PrestoV8(_compact_v8_config(separate_lab_digestion=True)).eval()
 
     row = _obs(
         "p1",
@@ -322,9 +316,7 @@ def test_predict_panel_exposes_lab_digestion_and_backward_compat() -> None:
         enzyme="trypsin",
         mhc=(_dummy_mhc_i(),),
     )
-    panel_off = m_off.predict_panel([row])[0]
     panel_on = m_on.predict_panel([row])[0]
-    assert "lab_digestion" not in panel_off["processing"]
     assert "lab_digestion" in panel_on["processing"]
     lab_mu, _ = panel_on["processing"]["lab_digestion"]
     ms_mu, _ = panel_on["ms"]["peptide_detectability"]
@@ -386,17 +378,14 @@ def test_forward_peptide_ms_batch_parity_and_readout_compile_invariance() -> Non
     from presto.training.train_v8 import compute_v8_fast_peptide_ms_loss
 
     torch.manual_seed(19)
-    cfg = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=64,
         n_layers=2,
         n_heads=4,
         d_ff=128,
         dropout=0.0,
-        q0_arch="sliding_softpocket",
         groove_grid_mode="imgt_groove87",
         dedicated_ms_encoder=True,
-        physical_mz_im=True,
-        separate_lab_digestion=True,
     )
     model = PrestoV8(cfg)
     model.eval()

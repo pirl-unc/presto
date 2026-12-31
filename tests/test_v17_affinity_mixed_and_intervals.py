@@ -352,35 +352,19 @@ def test_interval_censored_tobit_matches_scipy_and_tails() -> None:
 
 
 def test_presto_v8_affinity_mixed_dispersion_and_interval_train_step() -> None:
-    cfg_base = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=32,
         n_layers=1,
         n_heads=4,
         d_ff=64,
-        distinct_binding_assay_heads=True,
-        mixed_affinity_dispersion=False,
     )
-    cfg_disp = PrestoV8Config(
-        d_model=32,
-        n_layers=1,
-        n_heads=4,
-        d_ff=64,
-        distinct_binding_assay_heads=True,
-        mixed_affinity_dispersion=True,
-    )
-    m_base = PrestoV8(cfg_base)
-    m_disp = PrestoV8(cfg_disp)
-    # Base config carries zero extra keys vs legacy checkpoints; disp adds exactly 1 parameter
-    diff_keys = set(m_disp.state_dict().keys()) - set(m_base.state_dict().keys())
-    assert diff_keys == {"mixed_affinity_log_var_delta"}
-    m_disp.load_state_dict(m_base.state_dict(), strict=False)
+    m_base = PrestoV8(cfg)
     assert endpoint_family("affinity_mixed") == "affinity"
 
     mhc = (MHCInput(groove1=_g1_dr(), groove2=_g2_dr(), mhc_class="II"),)
 
-    # Migration-control parity: with mixed_affinity_dispersion=False, v17 affinity_mixed
-    # (unknown detector) matches historical v16 kd_via_ic50 (unknown detector) identically in
-    # forward predictions, loss, and parameter gradients on the exact same observation!
+    # Migration-control parity: v17 affinity_mixed (unknown detector) matches historical v16
+    # kd_via_ic50 (unknown detector) identically in forward predictions, loss, and gradients!
     obs_v17 = Observation(
         observation_id="mig_v17",
         endpoint="affinity_mixed",
@@ -481,26 +465,22 @@ def test_presto_v8_affinity_mixed_dispersion_and_interval_train_step() -> None:
         ),
     ]
 
-    m_disp.eval()
+    m_base.eval()
     with torch.no_grad():
-        out = m_disp.forward_batch(rows)
-    # affinity_mixed shares canonical affinity mean with ic50_radio_purified (zero detector shift)
-    # while carrying strictly higher variance via logaddexp(lv_base, lv_nuis)!
+        out = m_base.forward_batch(rows)
+    # affinity_mixed shares exact canonical affinity mean with
+    # ic50_radio_purified (zero detector shift)
     assert float(out["primary_mu"][0]) == pytest.approx(float(out["primary_mu"][1]), abs=1e-5)
-    assert float(out["primary_log_var"][0]) > float(out["primary_log_var"][1])
 
     # Training plan excludes affinity_mixed & interval rows from exact pairwise ranking groups
     plan = _build_v8_plan(rows)
     assert plan.aff_pair_groups == 0
     assert plan.aff_xal_groups == 0
 
-    m_disp.train()
-    loss, _ = _compute_v8_chunk(m_disp, rows, plan)
+    m_base.train()
+    loss, _ = _compute_v8_chunk(m_base, rows, plan)
     assert torch.isfinite(loss)
     loss.backward()
-    assert m_disp.mixed_affinity_log_var_delta is not None
-    assert m_disp.mixed_affinity_log_var_delta.grad is not None
-    assert torch.isfinite(m_disp.mixed_affinity_log_var_delta.grad)
 
 
 def test_v2_loader_hygiene_guards_284_to_288(tmp_path: Path) -> None:

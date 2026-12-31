@@ -169,18 +169,14 @@ def test_hitlist_paired_thermal_ramp_ingests_and_trains_end_to_end() -> None:
     # End-to-end training step flows gradients into Td50<->half_life<->Kd and melt width!
     torch.manual_seed(5)
     model = PrestoV8(
-        PrestoV8Config(
+        PrestoV8Config.from_flat(
             d_model=64,
             n_layers=2,
             n_heads=4,
             d_ff=128,
             dropout=0.0,
-            q0_arch="sliding_softpocket_fixed",
             groove_grid_mode="binding_groove",
-            distinct_binding_assay_heads=True,
-            thermodynamic_half_life_anchor=True,
             thermodynamic_thermal_anchor=True,
-            presentation_binding_model="langmuir_occupancy",
             bag_agg_mode="logsumexp",
         )
     )

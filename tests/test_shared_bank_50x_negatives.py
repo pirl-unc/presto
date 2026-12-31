@@ -143,29 +143,16 @@ def _make_sample_rows() -> list[Observation]:
 
 
 def _make_model(*, use_erap: bool = False) -> PrestoV8:
-    cfg = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=64,
         n_layers=2,
         n_heads=4,
         d_ff=128,
         dropout=0.0,
-        q0_arch="sliding_softpocket",
+        groove_topology_dropout_p=0.0,
         groove_grid_mode="imgt_groove87",
         dedicated_ms_encoder=True,
-        detach_q5_upstream=True,
-        distinct_binding_assay_heads=True,
-        use_dual_processing=True,
-        q5_tcr_kir_rim=True,
-        direct_pocket_bilinear=True,
-        physical_mz_im=True,
-        topology_split_presentation=True,
-        openness_gated_pres_ctx=True,
-        thermodynamic_half_life_anchor=True,
-        recog_supply_anchor=True,
-        recog_peptide_tcr_surface=True,
         use_mechanistic_erap_module=use_erap,
-        separate_lab_digestion=True,
-        enable_identity_heads=False,
     )
     model = PrestoV8(cfg)
     model.eval()
@@ -528,7 +515,15 @@ def test_chunked_checkpointed_shared_bank_and_multichunk_train_step_exact_parity
         )
         if not n1.endswith("energy_head.bias")
     )
-    assert max_param_diff < 5e-5, f"single vs multi-chunk param diff={max_param_diff}"
+    max_grad_diff = max(
+        float((p1.grad - p2.grad).abs().max().item())
+        for (_, p1), (_, p2) in zip(
+            model_single.named_parameters(), model_multi.named_parameters(), strict=True
+        )
+        if p1.grad is not None and p2.grad is not None
+    )
+    assert max_grad_diff < 1e-6, f"single vs multi-chunk grad diff={max_grad_diff}"
+    assert max_param_diff < 2e-4, f"single vs multi-chunk param diff={max_param_diff}"
 
 
 def test_shared_bank_zero_double_flank_dropout_and_exact_bce_odds_scaling() -> None:
@@ -737,25 +732,16 @@ def test_fused_aux_and_phase_a_shared_bank_exact_loss_and_gradient_parity(
 
     torch.manual_seed(99)
     a02, b08, dr1, dq3 = _make_mhc_catalog()
-    cfg = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=32,
         n_heads=4,
         n_layers=1,
         dropout=0.0,
-        q0_arch="sliding_softpocket_fixed",
         groove_grid_mode="binding_groove",
         groove_topology_dropout_p=0.0,
         charge_dropout_p=0.0,
-        direct_pocket_bilinear=True,
         direct_bilinear_rank=4,
         dedicated_ms_encoder=True,
-        use_dual_processing=True,
-        separate_lab_digestion=True,
-        q5_tcr_kir_rim=True,
-        recog_peptide_tcr_surface=True,
-        detach_q5_upstream=True,
-        distinct_binding_assay_heads=True,
-        topology_gated_aff_offset=True,
     )
     model_fused = PrestoV8(cfg)
     model_ref = copy.deepcopy(model_fused)

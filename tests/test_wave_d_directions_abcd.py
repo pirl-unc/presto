@@ -60,7 +60,7 @@ def _base_cfg(**overrides: object) -> PrestoV8Config:
         "presentation_binding_model": "langmuir_occupancy",
     }
     kw.update(overrides)
-    return PrestoV8Config(**kw)  # type: ignore[arg-type]
+    return PrestoV8Config.from_dict(kw)  # type: ignore[arg-type]
 
 
 def _make_sample_rows() -> list[Observation]:

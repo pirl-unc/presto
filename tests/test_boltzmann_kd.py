@@ -12,25 +12,14 @@ from presto.training.train_v8 import compute_v8_allele_swap_loss
 
 def _make_model(*, coupled_boltzmann_kd: bool) -> PrestoV8:
     torch.manual_seed(123)
-    cfg = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=64,
         n_layers=2,
         n_heads=4,
         d_ff=128,
-        q0_arch="sliding_softpocket",
         groove_grid_mode="imgt_core72",
-        direct_pocket_bilinear=True,
-        distinct_binding_assay_heads=True,
         dedicated_ms_encoder=True,
-        use_dual_processing=True,
-        anchor_pinned_bulge=True,
-        unified_register_priors=True,
-        physical_mz_im=True,
-        topology_split_presentation=True,
-        pres_wt_delta_bound_open=0.35,
-        topology_gated_aff_offset=True,
         aff_fluor_open_bound=0.5,
-        coupled_boltzmann_kd=coupled_boltzmann_kd,
         boltzmann_kd_residual_bound=0.75,
     )
     return PrestoV8(cfg)
@@ -113,15 +102,15 @@ def test_boltzmann_kd_first_order_register_gradient_and_panel_parity() -> None:
         g_db = m_on.q0_sliding_head.direct_bilinear.energy_head.bias.grad
         assert g_db is not None and float(g_db.abs().item()) > 0.1
 
-    # 3. Compare cand_energy_head.bias grad magnitude vs disconnected baseline (where softmax is
-    # shift-invariant, so cand_energy_head.bias receives EXACTLY 0.0 gradient!)
-    m_off = _make_model(coupled_boltzmann_kd=False)
-    m_off.eval()
-    m_off.zero_grad(set_to_none=True)
-    m_off.forward_batch([rows[0]])["primary_mu"].sum().backward()
-    assert m_off.q0_sliding_head is not None
-    g_off = m_off.q0_sliding_head.cand_energy_head.bias.grad
-    assert g_off is not None and float(g_off.abs().item()) < 1e-6
+    # 3. Coupled Boltzmann free-energy Kd is always active across all configs (zero retired bypass)
+    m_default = PrestoV8(
+        PrestoV8Config.from_flat(d_model=48, n_layers=1, n_heads=4, d_ff=96, dropout=0.0)
+    ).eval()
+    m_default.zero_grad(set_to_none=True)
+    m_default.forward_batch([rows[0]])["primary_mu"].sum().backward()
+    assert m_default.q0_sliding_head is not None
+    g_def = m_default.q0_sliding_head.cand_energy_head.bias.grad
+    assert g_def is not None and float(g_def.abs().item()) > 0.1
 
 
 def test_boltzmann_kd_seqonly_invariance_and_allele_swap_grad() -> None:

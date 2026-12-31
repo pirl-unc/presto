@@ -16,21 +16,15 @@ from presto.training.v6_release_gates import evaluate_q1_direct_cleavage
 
 
 def _tiny_v8_cfg() -> PrestoV8Config:
-    return PrestoV8Config(
+    return PrestoV8Config.from_flat(
         d_model=64,
         n_layers=2,
         n_heads=4,
         d_ff=128,
         dropout=0.0,
         d_ctx=32,
-        q0_arch="sliding_softpocket_fixed",
         groove_grid_mode="binding_groove",
-        use_dual_processing=True,
-        direct_pocket_bilinear=True,
-        q5_tcr_kir_rim=True,
-        distinct_binding_assay_heads=True,
         dedicated_ms_encoder=True,
-        detach_q5_upstream=True,
     )
 
 

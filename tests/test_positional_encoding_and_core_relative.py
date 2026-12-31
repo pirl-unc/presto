@@ -62,7 +62,7 @@ def _base_cfg(**overrides: object) -> PrestoV8Config:
         "dropout": 0.0,
     }
     kw.update(overrides)
-    return PrestoV8Config(**kw)  # type: ignore[arg-type]
+    return PrestoV8Config.from_dict(kw)  # type: ignore[arg-type]
 
 
 def test_rope_sequence_encoder_and_open_groove_terminus_suppression() -> None:
@@ -289,13 +289,21 @@ def test_core_relative_recognition_and_strict_upstream_gradient_isolation() -> N
 
 
 def test_default_config_backwards_compatibility() -> None:
-    """All positional/core-relative options default to off/legacy with zero extra keys."""
-    cfg = PrestoV8Config(d_model=32, n_layers=1, n_heads=4, d_ff=64, d_ctx=32)
-    assert cfg.sequence_pos_encoding == "sinusoidal"
-    assert cfg.pfr_pos_mode == "default"
-    assert cfg.register_preserving_presentation is False
-    assert cfg.core_relative_recognition is False
-    m = PrestoV8(cfg)
+    """Modern V9 defaults are active on fresh configs; legacy flat dicts restore Wave-L off."""
+    modern = PrestoV8Config.from_flat(d_model=32, n_layers=1, n_heads=4, d_ff=64, d_ctx=32)
+    assert modern.sequence_pos_encoding == "rope"
+    assert modern.pfr_pos_mode == "default"
+    assert modern.register_preserving_presentation is True
+    assert modern.core_relative_recognition is True
+
+    legacy = PrestoV8Config.from_dict(
+        {"d_model": 32, "n_layers": 1, "n_heads": 4, "d_ff": 64, "d_ctx": 32}
+    )
+    assert legacy.sequence_pos_encoding == "sinusoidal"
+    assert legacy.pfr_pos_mode == "default"
+    assert legacy.register_preserving_presentation is False
+    assert legacy.core_relative_recognition is False
+    m = PrestoV8(legacy)
     sd = m.state_dict()
     assert not any("recog_core_rel_pos" in k or "reg_pres_" in k or "tcr_pep_" in k for k in sd)
 

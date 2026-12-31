@@ -104,7 +104,6 @@ def test_wave3_direct_bilinear_chunked_parity_and_gradients() -> None:
         n_core_slots=9,
         n_grid=20,
         rank=16,
-        openness_gated=True,
     )
     mod.train()
     core_w = torch.softmax(torch.randn(18, 9, 12), dim=-1)
@@ -112,14 +111,9 @@ def test_wave3_direct_bilinear_chunked_parity_and_gradients() -> None:
     g_aa_ids = torch.randint(1, 21, (4, 20))
     pair_idx = torch.tensor([0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 0, 1, 2, 3, 4, 5])
     al_idx = torch.tensor([0, 1, 2, 3, 0, 2, 1, 3, 0, 1, 2, 3, 3, 2, 1, 0, 1, 2])
-    open_avg_u = torch.tensor([0.1, 0.9, 0.2, 0.8])
 
-    z_full, e_full = mod(
-        core_w, p_raw_ids, g_aa_ids, pair_idx, al_idx, open_avg_u=open_avg_u, chunk_size=1024
-    )
-    z_chunked, e_chunked = mod(
-        core_w, p_raw_ids, g_aa_ids, pair_idx, al_idx, open_avg_u=open_avg_u, chunk_size=256
-    )
+    z_full, e_full = mod(core_w, p_raw_ids, g_aa_ids, pair_idx, al_idx, chunk_size=1024)
+    z_chunked, e_chunked = mod(core_w, p_raw_ids, g_aa_ids, pair_idx, al_idx, chunk_size=256)
     assert torch.allclose(z_full, z_chunked, atol=1e-5)
     assert torch.allclose(e_full, e_chunked, atol=1e-5)
     (z_full.sum() + e_full.sum()).backward()
@@ -128,13 +122,8 @@ def test_wave3_direct_bilinear_chunked_parity_and_gradients() -> None:
 
 
 def test_wave3_unified_encode_all_and_bulk_metric_sync_in_train_step() -> None:
-    cfg = PrestoV8Config(
-        d_model=64,
-        n_layers=1,
-        n_heads=4,
-        d_ff=128,
-        direct_pocket_bilinear=True,
-        direct_bilinear_rank=8,
+    cfg = PrestoV8Config.from_flat(
+        d_model=64, n_layers=1, n_heads=4, d_ff=128, direct_bilinear_rank=8
     )
     model = PrestoV8(cfg)
     opt = build_v8_optimizer(model, lr=1e-3)
@@ -295,7 +284,7 @@ def test_wave3_clean_state_dict_checkpoint_parity_and_aimd_defaults(tmp_path: Pa
     cleaned = clean_v8_state_dict(raw)
     assert set(cleaned.keys()) == {"weight", "encoder.layers.0.weight", "readout.bias"}
 
-    cfg = PrestoV8Config(d_model=64, n_layers=1, n_heads=4, d_ff=128)
+    cfg = PrestoV8Config.from_flat(d_model=64, n_layers=1, n_heads=4, d_ff=128)
     m1 = PrestoV8(cfg)
     opt = build_v8_optimizer(m1, lr=1e-3)
     ckpt = tmp_path / "test_ckpt.pt"
@@ -323,13 +312,7 @@ def test_wave3_clean_state_dict_checkpoint_parity_and_aimd_defaults(tmp_path: Pa
 
 def test_wave3_ema_compile_checkpoint_resume_roundtrip(tmp_path: Path) -> None:
     """Verify EMA + torch.compile (_orig_mod.) + checkpoint resume work with zero KeyError."""
-    cfg = PrestoV8Config(
-        d_model=64,
-        n_layers=1,
-        n_heads=4,
-        d_ff=128,
-        q0_arch="sliding_softpocket_fixed",
-    )
+    cfg = PrestoV8Config.from_flat(d_model=64, n_layers=1, n_heads=4, d_ff=128)
     m1 = PrestoV8(cfg)
     compiled_names = compile_v8_submodules(m1, mode="default", dynamic=True)
     assert "encoder" in compiled_names

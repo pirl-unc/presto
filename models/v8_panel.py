@@ -134,9 +134,11 @@ def predict_panel_eval_body(
     row_cr_vecs: Sequence[torch.Tensor] = b["row_cr_vecs"]
     enc_pooled: Mapping[str, torch.Tensor] = b["enc_pooled"]
     enc_states: Mapping[str, torch.Tensor] | None = b.get("enc_states")
-    if enc_states is None and any(r.tcr_a or r.tcr_b for r in rows):
-        tcr_seqs = [s for r in rows for s in (r.tcr_a, r.tcr_b) if s]
-        _, enc_states = model._encode_all(tcr_seqs)
+    if enc_states is None and (
+        any(r.tcr_a or r.tcr_b for r in rows) or model.tcr_pep_attn is not None
+    ):
+        need_seqs = [s for r in rows for s in (r.peptide, r.tcr_a, r.tcr_b) if s]
+        _, enc_states = model._encode_all(need_seqs)
 
     # Canonical MHC-free processing enzyme readouts (Class I cytosolic/ER, cross-presentation
     # IRAP, and Class II endolysosomal cathepsins/legumain): batch-encode once per call!
@@ -416,27 +418,26 @@ def predict_panel_eval_body(
                 open_prob=op_q0,
                 boltzmann_fe=bfe_q0,
             )
-        if model.config.distinct_binding_assay_heads:
-            for head_b in (
-                "ic50_radio_purified",
-                "ic50_fluor_purified",
-                "ic50_cellular",
-                "kd_direct_purified",
-                "ec50_cellular",
-            ):
-                binding_d[head_b] = model._predict_binding_or_stability(
-                    "ic50",
-                    z_b_q0,
-                    z_m_q0,
-                    assay_method=row.assay_method,
-                    context=row.context,
-                    override_head=head_b,
-                    open_prob=op_q0,
-                    boltzmann_fe=bfe_q0,
-                )
+        for head_b in (
+            "ic50_radio_purified",
+            "ic50_fluor_purified",
+            "ic50_cellular",
+            "kd_direct_purified",
+            "ec50_cellular",
+        ):
+            binding_d[head_b] = model._predict_binding_or_stability(
+                "ic50",
+                z_b_q0,
+                z_m_q0,
+                assay_method=row.assay_method,
+                context=row.context,
+                override_head=head_b,
+                open_prob=op_q0,
+                boltzmann_fe=bfe_q0,
+            )
         panel["binding"] = binding_d
 
-        # Stability panel (kinetic + thermal; distinct radio/fluor half-life when enabled)
+        # Stability panel (kinetic + thermal; distinct radio/fluor half-life)
         stab_d: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
         kd_q0_p = q0["log10_kd"][pi_q0]
         for ep_s in ("half_life", "koff", "kon", "tm", "td50"):
@@ -450,19 +451,18 @@ def predict_panel_eval_body(
                 boltzmann_fe=bfe_q0,
                 kd_canon_mu=kd_q0_p,
             )
-        if model.config.distinct_binding_assay_heads:
-            for s_head in STABILITY_HALF_LIFE_HEADS:
-                stab_d[s_head] = model._predict_binding_or_stability(
-                    "half_life",
-                    z_b_q0,
-                    z_m_q0,
-                    assay_method=row.assay_method,
-                    context=row.context,
-                    override_head=s_head,
-                    open_prob=op_q0,
-                    boltzmann_fe=bfe_q0,
-                    kd_canon_mu=kd_q0_p,
-                )
+        for s_head in STABILITY_HALF_LIFE_HEADS:
+            stab_d[s_head] = model._predict_binding_or_stability(
+                "half_life",
+                z_b_q0,
+                z_m_q0,
+                assay_method=row.assay_method,
+                context=row.context,
+                override_head=s_head,
+                open_prob=op_q0,
+                boltzmann_fe=bfe_q0,
+                kd_canon_mu=kd_q0_p,
+            )
         panel["stability"] = stab_d
 
         # Presentation panel (APC surface presentation + paradigm-distinct MS intensities)
@@ -528,16 +528,35 @@ def predict_panel_eval_body(
         )
         z_b_q0_q5 = z_b_q0 + z_tcr_pep_p[pi_q0] if z_tcr_pep_p is not None else z_b_q0
         z_b_sf_q5 = z_b_sf + z_tcr_pep_p[pi_sf] if z_tcr_pep_p is not None else z_b_sf
-        z_rc_innate_q0 = model.recog_interact(z_b_q0_q5, z_m_q0_q5, z_cr, z_pop_q0)
-        z_rc_innate_sf = model.recog_interact(z_b_sf_q5, z_m_sf_q5, z_cr, z_pop_sf)
-        use_unified_rc = bool(model.config.recog_supply_anchor or model.effector_interact is None)
-        if is_exog_deliv:
-            z_eff_innate = z_rc_innate_q0
-        elif use_unified_rc:
-            z_eff_innate = z_rc_innate_sf
-        else:
-            assert model.effector_interact is not None
-            z_eff_innate = model.effector_interact(z_rc_innate_sf, z_pres_c[bc_sf])
+        z_b_innate_q0 = model._apply_tcr_pep_attn(
+            z_b_q0_q5.unsqueeze(0),
+            z_pop_q0.unsqueeze(0),
+            z_cr.unsqueeze(0),
+            [row.peptide],
+            [pi_q0],
+            enc_states,
+            q0,
+            device=dev,
+            dtype=dt,
+        ).squeeze(0)
+        z_b_innate_sf = (
+            z_b_innate_q0
+            if (pi_sf == pi_q0 and mi_sf == mi_q0)
+            else model._apply_tcr_pep_attn(
+                z_b_sf_q5.unsqueeze(0),
+                z_pop_sf.unsqueeze(0),
+                z_cr.unsqueeze(0),
+                [row.peptide],
+                [pi_sf],
+                enc_states,
+                q0,
+                device=dev,
+                dtype=dt,
+            ).squeeze(0)
+        )
+        z_rc_innate_q0 = model.recog_interact(z_b_innate_q0, z_m_q0_q5, z_cr, z_pop_q0)
+        z_rc_innate_sf = model.recog_interact(z_b_innate_sf, z_m_sf_q5, z_cr, z_pop_sf)
+        z_eff_innate = z_rc_innate_q0 if is_exog_deliv else z_rc_innate_sf
 
         c_pres_all = b.get("c_pres_mu")
         c_pres_sf = c_pres_all[bc_sf] if isinstance(c_pres_all, torch.Tensor) else p_mu_i
@@ -604,16 +623,37 @@ def predict_panel_eval_body(
                         rim_pad_u[mi_sf : mi_sf + 1],
                     ).squeeze(0)
                 )
-            z_rc_tcr_q0 = model.recog_interact(z_b_q0_q5, z_m_q0_q5, z_cr, z_tcr_q0)
+            z_b_tcr_q0 = model._apply_tcr_pep_attn(
+                z_b_q0_q5.unsqueeze(0),
+                z_tcr_q0.unsqueeze(0),
+                z_cr.unsqueeze(0),
+                [row.peptide],
+                [pi_q0],
+                enc_states,
+                q0,
+                device=dev,
+                dtype=dt,
+            ).squeeze(0)
+            z_rc_tcr_q0 = model.recog_interact(z_b_tcr_q0, z_m_q0_q5, z_cr, z_tcr_q0)
             if is_exog_deliv:
                 z_eff_tcr = z_rc_tcr_q0
-            elif use_unified_rc:
-                z_eff_tcr = model.recog_interact(z_b_sf_q5, z_m_sf_q5, z_cr, z_tcr_sf)
             else:
-                assert model.effector_interact is not None
-                z_eff_tcr = model.effector_interact(
-                    model.recog_interact(z_b_sf_q5, z_m_sf_q5, z_cr, z_tcr_sf), z_pres_c[bc_sf]
+                z_b_tcr_sf = (
+                    z_b_tcr_q0
+                    if (pi_sf == pi_q0 and mi_sf == mi_q0)
+                    else model._apply_tcr_pep_attn(
+                        z_b_sf_q5.unsqueeze(0),
+                        z_tcr_sf.unsqueeze(0),
+                        z_cr.unsqueeze(0),
+                        [row.peptide],
+                        [pi_sf],
+                        enc_states,
+                        q0,
+                        device=dev,
+                        dtype=dt,
+                    ).squeeze(0)
                 )
+                z_eff_tcr = model.recog_interact(z_b_tcr_sf, z_m_sf_q5, z_cr, z_tcr_sf)
         else:
             z_rc_tcr_q0 = z_rc_innate_q0
             z_eff_tcr = z_eff_innate

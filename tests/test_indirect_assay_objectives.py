@@ -304,7 +304,7 @@ def test_indirect_assay_sampler_and_presto_v8_end_to_end(tmp_path: Path) -> None
 
     # 1. Verify processing 2x2 double-diff uses pure q1_mu (ZERO gradient into ms_backbone!)
     torch.manual_seed(11)
-    model = PrestoV8(PrestoV8Config(d_model=32, n_layers=1, n_heads=4, d_ff=64))
+    model = PrestoV8(PrestoV8Config.from_flat(d_model=32, n_layers=1, n_heads=4, d_ff=64))
     pdd_cfg = IndirectAssayObjectivesConfig(processing_double_diff_weight=0.5)
     l_pdd, m_pdd = compute_v8_indirect_assay_loss(model, bundle, pdd_cfg)
     assert l_pdd is not None and torch.isfinite(l_pdd)

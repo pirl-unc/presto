@@ -307,19 +307,13 @@ class ModelWorkloadSpec:
         d_model = int(getattr(cfg, "d_model", 256) or 256)
         n_layers = int(getattr(cfg, "n_layers", 4) or 4)
         d_ff = int(getattr(cfg, "d_ff", d_model * 4) or (d_model * 4))
-        binding_arch = str(
-            getattr(model, "q0_arch", None)
-            or getattr(cfg, "q0_arch", None)
-            or "sliding_softpocket_fixed"
-        )
-        uses_db = bool(getattr(cfg, "direct_pocket_bilinear", True))
         conv_k = int(getattr(cfg, "conformer_kernel_size", 0) or 0)
         return cls(
             d_model=d_model,
             n_layers=n_layers,
             d_ff=d_ff,
-            binding_arch=binding_arch,
-            uses_direct_bilinear=uses_db,
+            binding_arch="sliding_softpocket_fixed",
+            uses_direct_bilinear=True,
             uses_shared_bank=bool(uses_shared_bank),
             conformer_kernel_size=conv_k,
         )

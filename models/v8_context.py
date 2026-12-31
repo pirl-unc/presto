@@ -14,9 +14,7 @@ from ..data.assay_measurement import AXES as ASSAY_AXES
 from ..data.biology_sequences import (
     parse_intervention_name_and_sign,
     resolve_cytokine_sequences,
-    resolve_enzyme_sequences,
     resolve_gene_sequences,
-    resolve_intervention_sequences,
 )
 from ..data.modular import SOURCE_LOCALIZATIONS, Observation
 from .imgt_groove import IMGT_AA_VOCAB_SIZE, resolve_pan_grid_slots
@@ -30,8 +28,6 @@ from .v8_config import (
     _CELL_TO_IDX,
     _LOC_TO_IDX,
     _OUT_TYPE_TO_IDX,
-    VALID_INTERACTION_MODES,
-    VALID_TEACHER_NAMES,
     _normalize_cell_type,
 )
 
@@ -343,102 +339,10 @@ class Q5RimEncoder(nn.Module):
         return out * (~all_pad).to(dtype=dt).unsqueeze(-1)
 
 
-class TeacherAssayHeads(nn.Module):
-    """Strictly optional calibrated auxiliary readout adapters for external teacher distillation.
-
-    Instantiated on ``PrestoV8`` ONLY when ``enable_teacher_heads=True`` (zero parameters and
-    zero inference overhead for standalone ``Presto-V9-Pure`` checkpoints):
-      - ``Q0`` binding affinity: zero-init bounded per-teacher allele offset added to
-        ``canonical_kd`` (``±kd_offset_bound log10(nM)``).
-      - ``Q0`` binding core/register: directly supervises native ``cand_log_probs`` (0 extra
-        parameters!).
-      - ``Q1`` processing/cleavage: strictly MHC-free ``readout(z_proc_cyto, e_teacher_proc)``.
-      - ``Q4`` eluted presentation: positive-monotonic affine calibration on ``row_obs_mu``
-        (Q4 MS observation, isolating external EL MS-bias from MS-free Q3 surface presentation!).
-    """
-
-    def __init__(
-        self,
-        d_model: int,
-        teacher_names: Sequence[str] = VALID_TEACHER_NAMES,
-        *,
-        kd_offset_bound: float = 1.0,
-    ) -> None:
-        super().__init__()
-        self.d_model = int(d_model)
-        self.teacher_names = tuple(dict.fromkeys(str(t) for t in teacher_names))
-        self.kd_offset_bound = float(kd_offset_bound)
-        kd_heads: dict[str, nn.Module] = {}
-        el_scales: dict[str, nn.Parameter] = {}
-        el_biases: dict[str, nn.Parameter] = {}
-        proc_embs: dict[str, nn.Parameter] = {}
-        proc_biases: dict[str, nn.Parameter] = {}
-        for tname in self.teacher_names:
-            out_lin = nn.Linear(32, 1)
-            nn.init.zeros_(out_lin.weight)
-            nn.init.zeros_(out_lin.bias)
-            kd_heads[tname] = nn.Sequential(
-                nn.LayerNorm(self.d_model),
-                nn.Linear(self.d_model, 32),
-                nn.GELU(),
-                out_lin,
-            )
-            # softplus(0.5413) ≈ 1.0 -> identity slope at initialization
-            el_scales[tname] = nn.Parameter(torch.tensor(0.54132485))
-            el_biases[tname] = nn.Parameter(torch.tensor(0.0))
-            proc_embs[tname] = nn.Parameter(torch.zeros(self.d_model))
-            proc_biases[tname] = nn.Parameter(torch.tensor(0.0))
-        self.kd_offset = nn.ModuleDict(kd_heads)
-        self.el_scale_raw = nn.ParameterDict(el_scales)
-        self.el_bias = nn.ParameterDict(el_biases)
-        self.proc_emb = nn.ParameterDict(proc_embs)
-        self.proc_bias = nn.ParameterDict(proc_biases)
-
-    def predict_kd(
-        self, teacher: str, canonical_kd: torch.Tensor, z_mhc: torch.Tensor
-    ) -> torch.Tensor:
-        if teacher not in self.kd_offset:
-            return canonical_kd
-        raw = self.kd_offset[teacher](z_mhc).squeeze(-1).to(dtype=canonical_kd.dtype)
-        if self.kd_offset_bound > 0.0:
-            return canonical_kd + self.kd_offset_bound * torch.tanh(raw)
-        return canonical_kd + raw
-
-    def predict_el_logit(self, teacher: str, row_obs_mu: torch.Tensor) -> torch.Tensor:
-        if teacher not in self.el_scale_raw:
-            return row_obs_mu
-        scale = F.softplus(self.el_scale_raw[teacher]).to(
-            device=row_obs_mu.device, dtype=row_obs_mu.dtype
-        )
-        bias = self.el_bias[teacher].to(device=row_obs_mu.device, dtype=row_obs_mu.dtype)
-        return scale * row_obs_mu + bias
-
-    def predict_proc_logit(
-        self,
-        teacher: str,
-        z_proc: torch.Tensor,
-        readout: HeteroscedasticAssayReadout,
-        base_proc_emb: torch.Tensor,
-    ) -> torch.Tensor:
-        dev, dt = z_proc.device, z_proc.dtype
-        e_t = base_proc_emb.to(device=dev, dtype=dt)
-        if teacher in self.proc_emb:
-            e_t = e_t + self.proc_emb[teacher].to(device=dev, dtype=dt)
-        mu, _ = readout(z_proc, e_t.unsqueeze(0).expand(z_proc.size(0), -1))
-        if teacher in self.proc_bias:
-            mu = mu + self.proc_bias[teacher].to(device=dev, dtype=dt)
-        return mu
-
-
 class InteractionNode(nn.Module):
-    """Configurable deep-learning interaction node combining ``m >= 2`` latent vectors.
+    """Additive projection interaction node combining ``m >= 2`` latent vectors.
 
-    Modes:
-      - ``concat_ffn``: ``LN(FFN(cat(z_1, ..., z_m)))``
-      - ``add_proj``: ``s = sum_i W_i(z_i); LN(s + FFN(LN(s)))``
-      - ``hadamard_proj``: ``p = prod_i W_i(z_i); LN(p + FFN(LN(p)))``
-      - ``gated_add_hadamard`` (SwiGLU / DCN-v2 hybrid):
-        ``p_i = W_i(z_i); h = LN(sum_i p_i + W_m(sum_{i<j} SiLU(p_i) * p_j)); LN(h + FFN(h))``
+    Computes ``s = sum_i W_i(LN(z_i)); LN(s + FFN(LN(s)))``.
     """
 
     def __init__(
@@ -446,72 +350,31 @@ class InteractionNode(nn.Module):
         in_dims: Sequence[int],
         out_dim: int,
         *,
-        mode: str = "gated_add_hadamard",
         dropout: float = 0.1,
     ) -> None:
         super().__init__()
         if len(in_dims) < 2:
             raise ValueError("InteractionNode requires at least 2 input latents")
-        if mode not in VALID_INTERACTION_MODES:
-            raise ValueError(f"Unsupported interaction mode: {mode!r}")
         self.in_dims = tuple(int(x) for x in in_dims)
         self.out_dim = int(out_dim)
-        self.mode = str(mode)
-
         d = self.out_dim
         self.in_norms = nn.ModuleList([nn.LayerNorm(dim) for dim in self.in_dims])
-
-        if self.mode == "concat_ffn":
-            tot_in = sum(self.in_dims)
-            self.concat_mlp = nn.Sequential(
-                nn.Linear(tot_in, 2 * d),
-                nn.GELU(),
-                nn.Dropout(dropout),
-                nn.Linear(2 * d, d),
-            )
-            self.out_norm = nn.LayerNorm(d)
-        else:
-            self.projs = nn.ModuleList([nn.Linear(dim, d) for dim in self.in_dims])
-            if self.mode == "gated_add_hadamard":
-                self.mult_proj = nn.Linear(d, d)
-                nn.init.normal_(self.mult_proj.weight, std=0.02)
-                nn.init.zeros_(self.mult_proj.bias)
-            self.mid_norm = nn.LayerNorm(d)
-            self.ffn = nn.Sequential(
-                nn.Linear(d, 2 * d),
-                nn.GELU(),
-                nn.Dropout(dropout),
-                nn.Linear(2 * d, d),
-                nn.Dropout(dropout),
-            )
-            self.out_norm = nn.LayerNorm(d)
+        self.projs = nn.ModuleList([nn.Linear(dim, d) for dim in self.in_dims])
+        self.mid_norm = nn.LayerNorm(d)
+        self.ffn = nn.Sequential(
+            nn.Linear(d, 2 * d),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(2 * d, d),
+            nn.Dropout(dropout),
+        )
+        self.out_norm = nn.LayerNorm(d)
 
     def forward(self, *inputs: torch.Tensor) -> torch.Tensor:
         if len(inputs) != len(self.in_dims):
             raise ValueError(f"Expected {len(self.in_dims)} inputs, got {len(inputs)}")
-        normed = [ln(x) for ln, x in zip(self.in_norms, inputs, strict=True)]
-        if self.mode == "concat_ffn":
-            return self.out_norm(self.concat_mlp(torch.cat(normed, dim=-1)))
-
-        projs = [proj(x) for proj, x in zip(self.projs, normed, strict=True)]
-        if self.mode == "add_proj":
-            h = torch.stack(projs, dim=0).sum(dim=0)
-        elif self.mode == "hadamard_proj":
-            h = projs[0]
-            for p in projs[1:]:
-                h = h * p
-        else:
-            add_term = torch.stack(projs, dim=0).sum(dim=0)
-            pair_terms: list[torch.Tensor] = []
-            for i in range(len(projs)):
-                for j in range(i + 1, len(projs)):
-                    pair_terms.append(F.silu(projs[i]) * projs[j])
-            pair_sum = torch.stack(pair_terms, dim=0).sum(dim=0) * (
-                1.0 / math.sqrt(float(len(pair_terms)))
-            )
-            h = add_term + self.mult_proj(pair_sum)
-
-        h = self.mid_norm(h)
+        projs = [proj(ln(x)) for ln, proj, x in zip(self.in_norms, self.projs, inputs, strict=True)]
+        h = self.mid_norm(torch.stack(projs, dim=0).sum(dim=0))
         return self.out_norm(h + self.ffn(h))
 
 
@@ -1286,32 +1149,11 @@ class HeteroscedasticAssayReadout(nn.Module):
     ``+3.6 log10`` detector shortcuts!) while modulating ``log_var`` freely.
     """
 
-    def __init__(self, d_model: int, *, dropout: float = 0.1, mode: str = "shared_film") -> None:
+    def __init__(self, d_model: int) -> None:
         super().__init__()
         self.d_model = int(d_model)
-        self.mode = str(mode)
         self.z_norm = nn.LayerNorm(self.d_model)
         self.e_norm = nn.LayerNorm(self.d_model)
-        if self.mode == "shared_film":
-            self.film_gamma: nn.Linear | None = nn.Linear(self.d_model, self.d_model)
-            self.film_beta: nn.Linear | None = nn.Linear(self.d_model, self.d_model)
-            nn.init.zeros_(self.film_gamma.weight)
-            nn.init.zeros_(self.film_gamma.bias)
-            self.hid_norm: nn.LayerNorm | None = nn.LayerNorm(self.d_model)
-            self.ffn: nn.Sequential | None = nn.Sequential(
-                nn.Linear(self.d_model, self.d_model),
-                nn.GELU(),
-                nn.Dropout(dropout),
-                nn.Linear(self.d_model, self.d_model),
-            )
-            self.out_norm: nn.LayerNorm | None = nn.LayerNorm(self.d_model)
-        else:
-            # Zero shared-FFN interference across biological stages!
-            self.film_gamma = None
-            self.film_beta = None
-            self.hid_norm = None
-            self.ffn = None
-            self.out_norm = None
         self.to_w_mu = nn.Linear(self.d_model, self.d_model)
         self.to_b_mu = nn.Linear(self.d_model, 1)
         self.to_w_lv = nn.Linear(self.d_model, self.d_model)
@@ -1351,21 +1193,8 @@ class HeteroscedasticAssayReadout(nn.Module):
         z_latent: torch.Tensor,
         e_out: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        z_n = self.z_norm(z_latent)
+        h = self.z_norm(z_latent)
         e_n = self.e_norm(e_out)
-        if (
-            self.mode == "shared_film"
-            and self.film_gamma is not None
-            and self.film_beta is not None
-            and self.hid_norm is not None
-            and self.ffn is not None
-            and self.out_norm is not None
-        ):
-            gamma = torch.tanh(self.film_gamma(e_n))
-            h = self.hid_norm(z_n * (1.0 + gamma) + self.film_beta(e_n))
-            h = self.out_norm(h + self.ffn(h))
-        else:
-            h = z_n
         inv_sqrt_d = 1.0 / math.sqrt(float(self.d_model))
         w_mu = self.to_w_mu(e_n) * inv_sqrt_d
         b_mu = self.to_b_mu(e_n).squeeze(-1)
@@ -1383,21 +1212,8 @@ class HeteroscedasticAssayReadout(nn.Module):
         e_mod: torch.Tensor,
         mod_bound_t: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        z_n = self.z_norm(z_latent)
+        h = self.z_norm(z_latent)
         e_n = self.e_norm(e_out)
-        if (
-            self.mode == "shared_film"
-            and self.film_gamma is not None
-            and self.film_beta is not None
-            and self.hid_norm is not None
-            and self.ffn is not None
-            and self.out_norm is not None
-        ):
-            gamma = torch.tanh(self.film_gamma(e_n))
-            h = self.hid_norm(z_n * (1.0 + gamma) + self.film_beta(e_n))
-            h = self.out_norm(h + self.ffn(h))
-        else:
-            h = z_n
         inv_sqrt_d = 1.0 / math.sqrt(float(self.d_model))
         w_mu = self.to_w_mu(e_n) * inv_sqrt_d
         b_mu = self.to_b_mu(e_n).squeeze(-1)
@@ -1455,21 +1271,8 @@ class HeteroscedasticAssayReadout(nn.Module):
                 mu_c = mu_c + float(prior_bias)
             return mu_c, lv_c
 
-        z_n = self.z_norm(z_latent)
+        h = self.z_norm(z_latent)
         e_n = self.e_norm(e_out)
-        if (
-            self.mode == "shared_film"
-            and self.film_gamma is not None
-            and self.film_beta is not None
-            and self.hid_norm is not None
-            and self.ffn is not None
-            and self.out_norm is not None
-        ):
-            gamma = torch.tanh(self.film_gamma(e_n))
-            h = self.hid_norm(z_n * (1.0 + gamma) + self.film_beta(e_n))
-            h = self.out_norm(h + self.ffn(h))
-        else:
-            h = z_n
         inv_sqrt_d = 1.0 / math.sqrt(float(self.d_model))
         w_mu = self.to_w_mu(e_n) * inv_sqrt_d
         b_mu = self.to_b_mu(e_n).squeeze(-1)
@@ -1525,41 +1328,6 @@ class PhysiologicalContextEncoder(nn.Module):
             nn.GELU(),
             nn.Linear(self.d_ctx, self.d_ctx, bias=False),
         )
-
-    @staticmethod
-    def collect_context_sequences(rows: Sequence[Observation]) -> list[str]:
-        """Collect unique protein sequences for perturbed genes, cytokines, drugs, and enzymes."""
-        seqs: list[str] = []
-        for row in rows:
-            ctx = row.context
-            merged_c = (
-                {**ctx.components, **ctx.component_overrides}
-                if ctx.component_overrides
-                else ctx.components
-            )
-            for name in merged_c:
-                seqs.extend(resolve_gene_sequences(name))
-            merged_cy = (
-                {**ctx.cytokines, **ctx.cytokine_overrides}
-                if ctx.cytokine_overrides
-                else ctx.cytokines
-            )
-            for name in merged_cy:
-                seqs.extend(resolve_cytokine_sequences(name))
-            merged_in = (
-                {**ctx.interventions, **ctx.intervention_overrides}
-                if ctx.intervention_overrides
-                else ctx.interventions
-            )
-            for name in merged_in:
-                seqs.extend(resolve_intervention_sequences(name))
-            if ctx.enzyme and str(ctx.enzyme).lower() != "none":
-                seqs.extend(resolve_enzyme_sequences(str(ctx.enzyme)))
-            elif row.endpoint in ("tap_transport", "tap_ic50"):
-                seqs.extend(resolve_enzyme_sequences("tap"))
-            elif row.endpoint == "proteasome_observation":
-                seqs.extend(resolve_enzyme_sequences("proteasome"))
-        return seqs
 
     def _pool_protein_chunks(
         self, chunks: tuple[str, ...], enc_pooled: Mapping[str, torch.Tensor]
@@ -1752,41 +1520,6 @@ class PhysiologicalContextEncoder(nn.Module):
             torch.from_numpy(expr_vals).to(device=device, dtype=dtype),
             dtype=dtype,
         )
-
-
-class _WideFlankConv(nn.Module):
-    """Multi-scale dilated flank conv preserving sharp ±3 aa cleavage while reaching ±13 aa.
-
-    Default ``flank_conv`` (``k=5`` + ``k=3``) has a ``±3 aa`` receptive field at ``conv[:, w]``
-    and ``conv[:, c_pos]``, discarding ``N-4..N-12`` and ``C+4..C+12`` even though
-    ``flank_window = 12`` tokenizes them. This residual dilated block reaches the full ``±12 aa``
-    N- and C-terminal flanks (for ERAP precursor and Pepsickle/proteasome C-term context) and
-    internal cleavage motifs (NRDC/THOP1) while preserving sharp local P1/P1' resolution.
-    """
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.local_conv = nn.Sequential(
-            nn.Conv1d(32, 64, kernel_size=5, padding=2),
-            nn.GELU(),
-            nn.Conv1d(64, 64, kernel_size=3, padding=1),
-            nn.GELU(),
-        )
-        self.dilated_block = nn.Sequential(
-            nn.Conv1d(64, 64, kernel_size=5, dilation=2, padding=4),
-            nn.GELU(),
-            nn.Conv1d(64, 64, kernel_size=5, dilation=3, padding=6),
-            nn.GELU(),
-        )
-        self.fuse = nn.Sequential(
-            nn.Conv1d(128, 64, kernel_size=1),
-            nn.GELU(),
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h_loc = self.local_conv(x)
-        h_wide = self.dilated_block(h_loc)
-        return h_loc + 0.5 * self.fuse(torch.cat([h_loc, h_wide], dim=1))
 
 
 class _PackedResidues(dict[str, torch.Tensor]):

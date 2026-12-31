@@ -14,7 +14,6 @@ from ..models.execution_policy import HardwareRuntimePlanner, TrainingExecutionP
 from ..models.presto_v8 import PrestoV8
 from .allele_swap import AlleleSwapGroup, flatten_allele_swap_pairs
 from .famo import FAMOBalancer
-from .teacher_distill import TeacherDistillRecord, compute_v8_teacher_distill_loss
 from .v8_contrasts import (
     _compute_v8_fused_binding_contrasts,
     _prepare_apc_contrast_pairs,
@@ -76,12 +75,6 @@ def train_step_v8(
     quant_allele_diff_weight: float = 0.0,
     quant_allele_diff_beta: float = 0.5,
     quant_allele_diff_rank_weight: float = 0.30,
-    teacher_distill_records: Sequence[TeacherDistillRecord] = (),
-    teacher_distill_weight: float = 0.0,
-    teacher_ba_weight: float = 1.0,
-    teacher_el_weight: float = 1.0,
-    teacher_core_weight: float = 1.0,
-    teacher_proc_weight: float = 0.5,
     apc_contrast_rows: Sequence[Observation] = (),
     apc_contrast_weight: float = 0.25,
     allele_swap_groups: Sequence[AlleleSwapGroup] = (),
@@ -180,11 +173,6 @@ def train_step_v8(
                 tc_mod = getattr(ot, attr_name, None)
                 if isinstance(tc_mod, torch.nn.Module):
                     tc_reg_params.extend(p for p in tc_mod.parameters() if p.requires_grad)
-            if float(getattr(model.config, "recog_pep_surface_bound", 0.0)) > 0.0:
-                for attr_name in ("recog_pep_proj", "recog_pep_aa_emb"):
-                    rp_mod = getattr(model, attr_name, None)
-                    if isinstance(rp_mod, torch.nn.Module):
-                        tc_reg_params.extend(p for p in rp_mod.parameters() if p.requires_grad)
             tc_l2 = torch.stack([p.float().pow(2).mean() for p in tc_reg_params]).mean()
             w_tc = (float(tcell_mod_l2_weight) * tc_l2).float()
             reg_terms.append(w_tc)
@@ -199,10 +187,6 @@ def train_step_v8(
                     for p in mod_a.parameters():
                         if p.requires_grad:
                             aff_reg_terms.append(p.float().pow(2).mean())
-            mixed_lv_p = getattr(model, "mixed_affinity_log_var_delta", None)
-            if isinstance(mixed_lv_p, torch.nn.Parameter) and mixed_lv_p.requires_grad:
-                # Regularize mixed-affinity nuisance dispersion gently toward its -2.0 prior
-                aff_reg_terms.append((mixed_lv_p.float() + 2.0).pow(2).mean())
             if aff_reg_terms:
                 aff_l2 = torch.stack(aff_reg_terms).mean()
                 w_aff = (float(aff_offset_l2_weight) * aff_l2).float()
@@ -571,22 +555,6 @@ def train_step_v8(
                 shared_aux_total = torch.stack(shared_losses).sum() if shared_losses else None
             if shared_aux_total is not None:
                 _backward(shared_aux_total)
-
-    if teacher_distill_records and teacher_distill_weight > 0.0:
-        with amp_ctx:
-            tdl, tdm = compute_v8_teacher_distill_loss(
-                model,
-                teacher_distill_records,
-                ba_weight=float(teacher_ba_weight),
-                el_weight=float(teacher_el_weight),
-                core_weight=float(teacher_core_weight),
-                proc_weight=float(teacher_proc_weight),
-            )
-        if tdl is not None:
-            w_tdl = float(teacher_distill_weight) * tdl
-            _backward(w_tdl)
-            _record_aux_metrics(tdm)
-            deferred_total_terms.append(w_tdl.detach().float().reshape(()))
 
     # Phase 2: Coalesce APC contrast + coreceptor swap into ONE collated forward and sum with
     # DIA/DDA, indirect objectives, and any unfused fallback terms into ONE single backward!

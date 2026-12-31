@@ -280,15 +280,8 @@ def test_shared_bank_hard_mining_exact_logmeanexp_and_cache_handoff(tmp_path: Pa
     pos_c2 = [_make_pos_obs(f"c2_{i}", "PKYVKQNTLKLAT", "II") for i in range(4)]
     all_pos = [*pos_c1, *pos_c2]
 
-    cfg = PrestoV8Config(
-        d_model=32,
-        n_layers=1,
-        n_heads=2,
-        d_ff=64,
-        dropout=0.0,
-        q0_arch="sliding_softpocket",
-        groove_grid_mode="binding_groove",
-        unified_register_priors=True,
+    cfg = PrestoV8Config.from_flat(
+        d_model=32, n_layers=1, n_heads=2, d_ff=64, dropout=0.0, groove_grid_mode="binding_groove"
     )
     model = PrestoV8(cfg)
     model.eval()
@@ -374,31 +367,27 @@ def test_shared_bank_hard_mining_exact_logmeanexp_and_cache_handoff(tmp_path: Pa
     assert cstats["hnm_cached_count"] == 32.0
     assert cstats["hnm_fallback_count"] == 0.0
 
-    # Verify opt-in Stage-1 fast bilinear pre-filter cuts full-model probes on G0 & G1
-    for q0_arch in ("sliding_softpocket", "sliding_softpocket_fixed"):
-        pf_cfg = PrestoV8Config(
-            d_model=32,
-            n_layers=1,
-            n_heads=2,
-            d_ff=64,
-            dropout=0.0,
-            q0_arch=q0_arch,
-            groove_grid_mode="binding_groove",
-            unified_register_priors=True,
-            direct_pocket_bilinear=True,
-            direct_bilinear_rank=8,
-        )
-        pf_model = PrestoV8(pf_cfg)
-        pf_model.eval()
-        sel_pf, stats_pf = sampler.select_hard_decoys_shared_bank(
-            pf_model,
-            all_pos,
-            random.Random(41),
-            shared_bank_size=32,
-            prefilter_topk=6,
-            chunk_size=64,
-            k_hard_override=2,
-        )
-        assert len(sel_pf) == 32
-        # 3 unique alleles * top-6 survivors = exactly 18 full-model probes (vs 3*32=96)!
-        assert stats_pf["hnm_probe_pairs"] == 18.0
+    # Verify opt-in Stage-1 fast bilinear pre-filter cuts full-model probes
+    pf_cfg = PrestoV8Config.from_flat(
+        d_model=32,
+        n_layers=1,
+        n_heads=2,
+        d_ff=64,
+        dropout=0.0,
+        groove_grid_mode="binding_groove",
+        direct_bilinear_rank=8,
+    )
+    pf_model = PrestoV8(pf_cfg)
+    pf_model.eval()
+    sel_pf, stats_pf = sampler.select_hard_decoys_shared_bank(
+        pf_model,
+        all_pos,
+        random.Random(41),
+        shared_bank_size=32,
+        prefilter_topk=6,
+        chunk_size=64,
+        k_hard_override=2,
+    )
+    assert len(sel_pf) == 32
+    # 3 unique alleles * top-6 survivors = exactly 18 full-model probes (vs 3*32=96)!
+    assert stats_pf["hnm_probe_pairs"] == 18.0

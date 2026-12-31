@@ -720,34 +720,22 @@ def test_step_prefetcher_determinism_exception_and_early_exit() -> None:
 
 
 @pytest.mark.parametrize(
-    ("distinct_binding", "groove_mode", "phys_im"),
-    [
-        (True, "imgt_binding97", True),
-        (False, "resample", False),
-    ],
+    "groove_mode",
+    ["imgt_binding97", "imgt_groove87"],
 )
 def test_v8_vectorized_forward_batch_exact_parity_all_endpoints(
-    distinct_binding: bool,
     groove_mode: str,
-    phys_im: bool,
 ) -> None:
     """Vectorized forward_batch(mixed_rows) must match single-row forward_batch([row])."""
     torch.manual_seed(17)
-    cfg = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=64,
         n_layers=2,
         n_heads=4,
         d_ff=128,
         dropout=0.0,
-        q0_arch="sliding_softpocket_fixed",
         dedicated_ms_encoder=True,
-        detach_q5_upstream=True,
-        distinct_binding_assay_heads=distinct_binding,
-        use_dual_processing=True,
-        anchor_pinned_bulge=True,
-        unified_register_priors=True,
         groove_grid_mode=groove_mode,
-        physical_mz_im=phys_im,
     )
     model = PrestoV8(cfg)
     model.eval()
@@ -778,21 +766,14 @@ def test_v8_vectorized_forward_batch_exact_parity_all_endpoints(
 def test_v8_vectorized_train_step_gradients_all_heads() -> None:
     """Vectorized PrestoV8 train_step_v8 must backprop finite gradients across all heads."""
     torch.manual_seed(31)
-    cfg = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=64,
         n_layers=2,
         n_heads=4,
         d_ff=128,
         dropout=0.1,
-        q0_arch="sliding_softpocket_fixed",
         dedicated_ms_encoder=True,
-        detach_q5_upstream=True,
-        distinct_binding_assay_heads=True,
-        use_dual_processing=True,
-        anchor_pinned_bulge=True,
-        unified_register_priors=True,
         groove_grid_mode="imgt_binding97",
-        physical_mz_im=True,
     )
     model = PrestoV8(cfg)
     opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
@@ -818,21 +799,14 @@ def test_v8_vectorized_train_step_gradients_all_heads() -> None:
 def test_v8_vectorized_bf16_autocast_forward_and_backward(q0_arch: str) -> None:
     """Vectorized forward_batch + backward must run cleanly under BF16 autocast."""
     torch.manual_seed(41)
-    cfg = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=64,
         n_layers=2,
         n_heads=4,
         d_ff=128,
         dropout=0.1,
-        q0_arch=q0_arch,
         dedicated_ms_encoder=True,
-        detach_q5_upstream=True,
-        distinct_binding_assay_heads=True,
-        use_dual_processing=True,
-        anchor_pinned_bulge=True,
-        unified_register_priors=True,
         groove_grid_mode="imgt_full193",
-        physical_mz_im=True,
     )
     model = PrestoV8(cfg)
     rows = _build_all_endpoint_rows()

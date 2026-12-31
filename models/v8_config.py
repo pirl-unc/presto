@@ -1,15 +1,14 @@
-"""Presto V8 configuration, canonical constants, output head resolvers, and bag math."""
+"""Presto V9 configuration, canonical constants, output head resolvers, and bag math."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 import math
 from typing import Any
 
 import numpy as np
 import torch
-from torch.nn import functional as F
 
 from ..data.modular import AA, SOURCE_LOCALIZATIONS, Observation
 from .binding_interfaces import VALID_PFR_POS_MODES
@@ -76,43 +75,19 @@ def resolve_row_immune_species(row: Observation) -> str | None:
     return None
 
 
-VALID_INTERACTION_MODES: tuple[str, ...] = (
-    "concat_ffn",
-    "add_proj",
-    "hadamard_proj",
-    "gated_add_hadamard",
-)
-VALID_Q0_ARCHS: tuple[str, ...] = (
-    "sliding_softpocket",
-    "sliding_softpocket_fixed",
-)
-VALID_READOUT_MODES: tuple[str, ...] = (
-    "shared_film",
-    "split_linear",
-    "binding_mlp",
-)
-VALID_GROOVE_GRID_MODES: tuple[str, ...] = ("resample", *VALID_V8_IMGT_GRID_MODES)
-VALID_REGISTER_FREE_ENERGY_MODES: tuple[str, ...] = (
-    "none",
-    "occupancy_weighted_pocket_energy",
-    "full_register_free_energy",
-)
+VALID_GROOVE_GRID_MODES: tuple[str, ...] = VALID_V8_IMGT_GRID_MODES
 VALID_BAG_AGG_MODES: tuple[str, ...] = (
     "logmeanexp",
     "logsumexp",
     "bag_locus_logsumexp",
-    "noisy_or",
-)
-VALID_PRESENTATION_BINDING_MODES: tuple[str, ...] = (
-    "linear",
-    "langmuir_occupancy",
 )
 VALID_SEQUENCE_POS_ENCODINGS: tuple[str, ...] = (
-    "sinusoidal",
     "rope",
+    "sinusoidal",
 )
 VALID_MS_ENCODER_MODES: tuple[str, ...] = (
-    "default",
+    "dedicated",
+    "shared",
     "shared_rope_adapter",
     "shared_rope_adapter_detach_fly",
 )
@@ -121,6 +96,20 @@ VALID_TCR_PEP_SURFACE_MODES: tuple[str, ...] = (
     "core_rel_surface",
     "core_rel_surface_physchem",
 )
+
+MODEL_SIZE_PRESETS: dict[str, dict[str, int]] = {
+    "XS": {"d_model": 64, "n_layers": 1, "n_heads": 4, "d_ff": 128, "d_ctx": 64},
+    "S": {"d_model": 192, "n_layers": 3, "n_heads": 6, "d_ff": 768, "d_ctx": 128},
+    "M": {"d_model": 256, "n_layers": 4, "n_heads": 8, "d_ff": 1024, "d_ctx": 128},
+    "L": {"d_model": 384, "n_layers": 6, "n_heads": 8, "d_ff": 1536, "d_ctx": 128},
+    "XL": {"d_model": 512, "n_layers": 8, "n_heads": 8, "d_ff": 2048, "d_ctx": 128},
+}
+_SIZE_PRESET_ALIASES: dict[str, str] = {
+    "S_2.6M": "S",
+    "M_5.3M": "M",
+    "L_15M": "L",
+    "XL_32M": "XL",
+}
 
 
 def _aggregate_allele_bag_logits(
@@ -133,39 +122,13 @@ def _aggregate_allele_bag_logits(
     """Aggregate per-allele presentation logits over each row's candidate MHC bag.
 
     Returns ``(bag_logit [n_segs], resp_weights [n_cands])``:
-      - ``"logmeanexp"`` (legacy): ``logsumexp(s) - log(|A|)``, ``w = softmax(s)``.
-      - ``"logsumexp"`` (physical additive surface copies ``N_tot = sum_a N_a``):
-        ``logsumexp(s)``, ``w = softmax(s) = N_a / N_tot``. Monotone in ``|A|``,
-        zero ``-log(|A|)`` bias between monoallelic and 6–10-allele bags, exact
-        post-IP additive MS factorization.
-      - ``"noisy_or"`` (probabilistic union ``1 - prod_a (1 - sigmoid(s_a))``):
-        exact float32 ``logit(1 - exp(-sum_a softplus(s_a)))``, responsibility
-        ``w_a = softplus(s_a) / sum_b softplus(s_b)``.
+      - ``"logmeanexp"``: ``logsumexp(s) - log(|A|)``, ``w = softmax(s)``.
+      - ``"logsumexp"`` / ``"bag_locus_logsumexp"`` (physical additive surface copies
+        ``N_tot = sum_a N_a``): ``logsumexp(s)``, ``w = softmax(s) = N_a / N_tot``.
     """
-    if mode in ("logsumexp", "bag_locus_logsumexp"):
-        lse, w = _segment_logsumexp_and_softmax(scores, seg_ids, n_segs)
-        return lse, w
-    if mode == "noisy_or":
-        sp = F.softplus(scores.float())
-        lam = torch.zeros((n_segs,), device=scores.device, dtype=torch.float32).index_add_(
-            0, seg_ids, sp
-        )
-        lam_safe = lam.clamp_min(1e-7)
-        # Exact stable log(exp(lam) - 1) across all lam > 0:
-        #   lam <= ln(2): log(expm1(lam))
-        #   lam >  ln(2): lam + log1p(-exp(-lam))
-        big = lam_safe > 0.6931471805599453
-        logit_small = torch.log(torch.expm1(lam_safe.clamp_max(1.0)).clamp_min(1e-12))
-        logit_big = lam_safe + torch.log1p(-torch.exp(-lam_safe).clamp_max(1.0 - 1e-7))
-        bag_logit = torch.where(big, logit_big, logit_small)
-        denom = lam.index_select(0, seg_ids).clamp_min(1e-12)
-        w = sp / denom
-        # Fall back to softmax responsibility when all alleles are deeply negative (sp -> 0)
-        _, w_sm = _segment_logsumexp_and_softmax(scores, seg_ids, n_segs)
-        w = torch.where(denom > 1e-6, w, w_sm)
-        return bag_logit, w
-    # Legacy default: "logmeanexp"
     lse, w = _segment_logsumexp_and_softmax(scores, seg_ids, n_segs)
+    if mode in ("logsumexp", "bag_locus_logsumexp"):
+        return lse, w
     log_bag = torch.log(bag_cnt.float().clamp_min(1.0))
     return lse - log_bag, w
 
@@ -291,7 +254,7 @@ _CANONICAL_PRIOR_BIAS: dict[str, float] = {
 # Endpoints that measure the same underlying physical dissociation constant (log10 nM)
 # share ``dissociation_constant`` base embedding + a zero-init endpoint residual delta!
 _AFFINITY_ENDPOINT_DELTAS: tuple[str, ...] = ("ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50")
-# Distinct physical affinity & stability assay heads (V8.6):
+# Distinct physical affinity & stability assay heads:
 # - ``ic50_radio_purified``: canonical Kd anchor (0.000 shift vs kd_via_ic50 radio)
 # - ``ic50_fluor_purified``: (z_bind, z_mhc) -> learns +1.5 MHC-I FITC vs ~0 MHC-II DELFIA
 # - ``ic50_cellular`` & ``ec50_cellular``: live-cell displacement/stabilization (+1.5..+2.2)
@@ -348,152 +311,214 @@ _LN2_OVER_60_LOG10 = math.log10(math.log(2.0) / 60.0)
 
 
 @dataclass(frozen=True)
-class PrestoV8Config:
-    """Zero-sidecar, sequence-grounded configuration for ``PrestoV8``."""
+class BackboneConfig:
+    """Stage 0 shared macromolecule sequence encoder design parameters."""
 
     d_model: int = 256
     n_layers: int = 4
     n_heads: int = 8
     d_ff: int = 1024
+    d_ctx: int = 128
     dropout: float = 0.1
     max_length: int = 512
-    interaction_mode: str = "add_proj"
-    q0_arch: str = "sliding_softpocket_fixed"
-    readout_mode: str = "split_linear"
-    n_q0_layers: int = 2
-    n_core_slots: int = 10
-    n_tcr_slots: int = 16
-    flank_window: int = 12
-    d_ctx: int = 128
-    use_groove_cross_chain_sa: bool = True
-    use_topology_embedding: bool = True
-    enable_identity_heads: bool = True
-    dedicated_ms_encoder: bool = False
-    detach_q5_upstream: bool = False
-    distinct_binding_assay_heads: bool = False
-    use_dual_processing: bool = False
-    anchor_pinned_bulge: bool = False
-    unified_register_priors: bool = False
-    groove_grid_per_chain: int = 32
-    groove_grid_mode: str = "resample"
-    groove_grid_slots: tuple[tuple[str, str], ...] = ()
-    q5_tcr_kir_rim: bool = False
-    q5_rim_slots: tuple[tuple[str, str], ...] = ()
-    direct_pocket_bilinear: bool = False
-    physical_mz_im: bool = False
-    groove_topology_dropout_p: float = 0.0
-    charge_dropout_p: float = 0.25
-    pres_wt_delta_bound: float = 0.0
-    topology_split_presentation: bool = False
-    pres_wt_delta_bound_open: float = 0.0
-    topology_gated_aff_offset: bool = False
-    aff_fluor_open_bound: float = 0.5
-    register_free_energy_mode: str = ""
-    coupled_boltzmann_kd: bool = False
-    boltzmann_kd_residual_bound: float = 0.0
-    boltzmann_em_energy: bool = False
-    direct_bilinear_rank: int = 16
-    openness_gated_direct_bilinear: bool = False
-    topology_gated_stab_offset: bool = False
-    thermodynamic_half_life_anchor: bool = False
-    half_life_kinetic_residual_bound: float = 1.5
-    thermodynamic_thermal_anchor: bool = False
-    thermal_residual_bound: float = 15.0
-    recog_supply_anchor: bool = False
-    recog_peptide_tcr_surface: bool = False
-    recog_pep_surface_bound: float = 0.0
-    binding_mod_bound: float = 0.5
-    openness_gated_pres_ctx: bool = False
-    use_mechanistic_erap_module: bool = False
-    erap_max_precursor_ext: int = 8
-    wide_flank_conv: bool = False
-    separate_lab_digestion: bool = False
-    use_ms_biophys_protocol: bool = False
-    bag_agg_mode: str = "logmeanexp"
-    presentation_binding_model: str = "linear"
-    loading_half_max_kd_nm_init: float = 500.0
-    nonspecific_binding_kd_nm: float = 0.0
-    pres_kd_nonbinder_cap: float = 0.0  # deprecated legacy log10 alias
-    separate_nk_head: bool = False
-    sequence_pos_encoding: str = "sinusoidal"
-    ms_encoder_mode: str = "default"
-    groove_3d_contact_bias: bool = False
+    pos_encoding: str = "rope"
+    conformer_kernel_size: int = 0
     use_qk_norm: bool = False
     use_rmsnorm: bool = False
-    tcr_pep_surface_mode: str = "default"
-    pfr_pos_mode: str = "default"
-    register_preserving_presentation: bool = False
-    core_relative_recognition: bool = False
-    mixed_affinity_dispersion: bool = False
-    conformer_kernel_size: int = 0
-    enable_teacher_heads: bool = False
-    teacher_names: tuple[str, ...] = (
-        "netmhcpan_4_2",
-        "netmhciipan_4_3",
-        "mhcflurry_2",
-        "pepsickle",
-    )
-    teacher_kd_offset_bound: float = 1.0
-    species_vocab: tuple[str, ...] = (
-        "Homo sapiens",
-        "Mus musculus",
-        "Macaca mulatta",
-        "Bos taurus",
-        "Sus scrofa",
-        "Gallus gallus",
-        "Canis lupus familiaris",
-        "other",
-    )
 
     def __post_init__(self) -> None:
-        if self.interaction_mode not in VALID_INTERACTION_MODES:
+        if self.pos_encoding not in VALID_SEQUENCE_POS_ENCODINGS:
             raise ValueError(
-                f"Unknown interaction_mode={self.interaction_mode!r}; "
-                f"expected one of {VALID_INTERACTION_MODES}"
-            )
-        if self.q0_arch not in VALID_Q0_ARCHS:
-            raise ValueError(f"Unknown q0_arch={self.q0_arch!r}; expected one of {VALID_Q0_ARCHS}")
-        if self.readout_mode not in VALID_READOUT_MODES:
-            raise ValueError(
-                f"Unknown readout_mode={self.readout_mode!r}; expected one of {VALID_READOUT_MODES}"
-            )
-        if self.bag_agg_mode not in VALID_BAG_AGG_MODES:
-            raise ValueError(
-                f"Unknown bag_agg_mode={self.bag_agg_mode!r}; expected one of {VALID_BAG_AGG_MODES}"
-            )
-        if self.presentation_binding_model not in VALID_PRESENTATION_BINDING_MODES:
-            raise ValueError(
-                f"Unknown presentation_binding_model={self.presentation_binding_model!r}; "
-                f"expected one of {VALID_PRESENTATION_BINDING_MODES}"
-            )
-        if self.sequence_pos_encoding not in VALID_SEQUENCE_POS_ENCODINGS:
-            raise ValueError(
-                f"Unknown sequence_pos_encoding={self.sequence_pos_encoding!r}; "
+                f"Unknown pos_encoding={self.pos_encoding!r}; "
                 f"expected one of {VALID_SEQUENCE_POS_ENCODINGS}"
             )
-        if self.ms_encoder_mode not in VALID_MS_ENCODER_MODES:
-            raise ValueError(
-                f"Unknown ms_encoder_mode={self.ms_encoder_mode!r}; "
-                f"expected one of {VALID_MS_ENCODER_MODES}"
-            )
-        if self.tcr_pep_surface_mode not in VALID_TCR_PEP_SURFACE_MODES:
-            raise ValueError(
-                f"Unknown tcr_pep_surface_mode={self.tcr_pep_surface_mode!r}; "
-                f"expected one of {VALID_TCR_PEP_SURFACE_MODES}"
-            )
-        if self.pfr_pos_mode not in VALID_PFR_POS_MODES:
-            raise ValueError(
-                f"Unknown pfr_pos_mode={self.pfr_pos_mode!r}; expected one of {VALID_PFR_POS_MODES}"
-            )
-        if float(self.loading_half_max_kd_nm_init) <= 0.0:
-            raise ValueError("loading_half_max_kd_nm_init must be > 0 nM")
-        if float(self.nonspecific_binding_kd_nm) < 0.0:
-            raise ValueError("nonspecific_binding_kd_nm must be >= 0 nM")
+
+
+@dataclass(frozen=True)
+class BindingConfig:
+    """Stage 1 pMHC sliding-register binding & thermodynamic stability parameters."""
+
+    groove_grid_mode: str = "binding_groove"
+    pfr_pos_mode: str = "default"
+    groove_3d_contact_bias: bool = False
+    direct_bilinear_rank: int = 16
+    kd_residual_bound: float = 0.0
+    half_life_residual_bound: float = 0.45
+    thermal_anchor: bool = False
+    thermal_residual_bound: float = 15.0
+    groove_topology_dropout_p: float = 0.15
+    aff_fluor_open_bound: float = 0.5
+    mod_bound: float = 0.5
+
+    def __post_init__(self) -> None:
         if self.groove_grid_mode not in VALID_GROOVE_GRID_MODES:
             raise ValueError(
                 f"Unknown groove_grid_mode={self.groove_grid_mode!r}; "
                 f"expected one of {VALID_GROOVE_GRID_MODES}"
             )
+        if self.pfr_pos_mode not in VALID_PFR_POS_MODES:
+            raise ValueError(
+                f"Unknown pfr_pos_mode={self.pfr_pos_mode!r}; expected one of {VALID_PFR_POS_MODES}"
+            )
+
+
+@dataclass(frozen=True)
+class ProcessingConfig:
+    """Stage 2 endogenous antigen processing & optional ERAP trimming kinetics."""
+
+    mechanistic_erap: bool = False
+    erap_max_precursor_ext: int = 8
+    flank_window: int = 12
+
+
+@dataclass(frozen=True)
+class PresentationConfig:
+    """Stage 3 Langmuir surface loading, register editing, and multi-allele bag aggregation."""
+
+    bag_agg_mode: str = "logmeanexp"
+    register_preserving: bool = True
+    wt_delta_bound: float = 1.5
+    loading_half_max_kd_nm: float = 500.0
+
+    def __post_init__(self) -> None:
+        if self.bag_agg_mode not in VALID_BAG_AGG_MODES:
+            raise ValueError(
+                f"Unknown bag_agg_mode={self.bag_agg_mode!r}; expected one of {VALID_BAG_AGG_MODES}"
+            )
+        if float(self.loading_half_max_kd_nm) <= 0.0:
+            raise ValueError("loading_half_max_kd_nm must be > 0 nM")
+
+
+@dataclass(frozen=True)
+class MassSpecConfig:
+    """Stage 4 strictly MHC-free MS flyability, retention time, and ion mobility."""
+
+    encoder_mode: str = "dedicated"
+    charge_dropout_p: float = 0.25
+
+    def __post_init__(self) -> None:
+        if self.encoder_mode not in VALID_MS_ENCODER_MODES:
+            raise ValueError(
+                f"Unknown encoder_mode={self.encoder_mode!r}; "
+                f"expected one of {VALID_MS_ENCODER_MODES}"
+            )
+
+
+@dataclass(frozen=True)
+class RecognitionConfig:
+    """Stage 5 upstream-detached TCR / NK / population immunogenicity recognition."""
+
+    core_relative: bool = True
+    tcr_surface_mode: str = "default"
+    n_tcr_slots: int = 16
+
+    def __post_init__(self) -> None:
+        if self.tcr_surface_mode not in VALID_TCR_PEP_SURFACE_MODES:
+            raise ValueError(
+                f"Unknown tcr_surface_mode={self.tcr_surface_mode!r}; "
+                f"expected one of {VALID_TCR_PEP_SURFACE_MODES}"
+            )
+
+
+_STAGE_FIELD_MAP: dict[str, tuple[str, str]] = {
+    # Stage 0: backbone
+    "d_model": ("backbone", "d_model"),
+    "n_layers": ("backbone", "n_layers"),
+    "n_heads": ("backbone", "n_heads"),
+    "d_ff": ("backbone", "d_ff"),
+    "d_ctx": ("backbone", "d_ctx"),
+    "dropout": ("backbone", "dropout"),
+    "max_length": ("backbone", "max_length"),
+    "pos_encoding": ("backbone", "pos_encoding"),
+    "sequence_pos_encoding": ("backbone", "pos_encoding"),
+    "conformer_kernel_size": ("backbone", "conformer_kernel_size"),
+    "use_qk_norm": ("backbone", "use_qk_norm"),
+    "use_rmsnorm": ("backbone", "use_rmsnorm"),
+    # Stage 1: binding
+    "groove_grid_mode": ("binding", "groove_grid_mode"),
+    "binding_groove_tier": ("binding", "groove_grid_mode"),
+    "pfr_pos_mode": ("binding", "pfr_pos_mode"),
+    "groove_3d_contact_bias": ("binding", "groove_3d_contact_bias"),
+    "direct_bilinear_rank": ("binding", "direct_bilinear_rank"),
+    "kd_residual_bound": ("binding", "kd_residual_bound"),
+    "boltzmann_kd_residual_bound": ("binding", "kd_residual_bound"),
+    "half_life_residual_bound": ("binding", "half_life_residual_bound"),
+    "half_life_kinetic_residual_bound": ("binding", "half_life_residual_bound"),
+    "thermal_anchor": ("binding", "thermal_anchor"),
+    "thermodynamic_thermal_anchor": ("binding", "thermal_anchor"),
+    "thermal_residual_bound": ("binding", "thermal_residual_bound"),
+    "groove_topology_dropout_p": ("binding", "groove_topology_dropout_p"),
+    "aff_fluor_open_bound": ("binding", "aff_fluor_open_bound"),
+    "mod_bound": ("binding", "mod_bound"),
+    "binding_mod_bound": ("binding", "mod_bound"),
+    # Stage 2: processing
+    "mechanistic_erap": ("processing", "mechanistic_erap"),
+    "use_mechanistic_erap_module": ("processing", "mechanistic_erap"),
+    "erap_max_precursor_ext": ("processing", "erap_max_precursor_ext"),
+    "flank_window": ("processing", "flank_window"),
+    # Stage 3: presentation
+    "bag_agg_mode": ("presentation", "bag_agg_mode"),
+    "register_preserving": ("presentation", "register_preserving"),
+    "register_preserving_presentation": ("presentation", "register_preserving"),
+    "wt_delta_bound": ("presentation", "wt_delta_bound"),
+    "pres_wt_delta_bound": ("presentation", "wt_delta_bound"),
+    "wildtype_loading_residual_bound": ("presentation", "wt_delta_bound"),
+    "loading_half_max_kd_nm": ("presentation", "loading_half_max_kd_nm"),
+    "loading_half_max_kd_nm_init": ("presentation", "loading_half_max_kd_nm"),
+    # Stage 4: mass_spec
+    "encoder_mode": ("mass_spec", "encoder_mode"),
+    "ms_encoder_mode": ("mass_spec", "encoder_mode"),
+    "charge_dropout_p": ("mass_spec", "charge_dropout_p"),
+    # Stage 5: recognition
+    "core_relative": ("recognition", "core_relative"),
+    "core_relative_recognition": ("recognition", "core_relative"),
+    "tcr_surface_mode": ("recognition", "tcr_surface_mode"),
+    "tcr_pep_surface_mode": ("recognition", "tcr_surface_mode"),
+    "n_tcr_slots": ("recognition", "n_tcr_slots"),
+}
+
+_STAGE_TYPES: dict[str, type[Any]] = {
+    "backbone": BackboneConfig,
+    "binding": BindingConfig,
+    "processing": ProcessingConfig,
+    "presentation": PresentationConfig,
+    "mass_spec": MassSpecConfig,
+    "recognition": RecognitionConfig,
+}
+
+
+def _resolve_ms_encoder_mode(raw_mode: Any, dedicated_flag: Any, *, default_dedicated: bool) -> str:
+    mode = str(raw_mode or "").strip()
+    if mode in VALID_MS_ENCODER_MODES:
+        return mode
+    if mode in ("", "default"):
+        is_ded = default_dedicated if dedicated_flag is None else bool(dedicated_flag)
+        return "dedicated" if is_ded else "shared"
+    return mode
+
+
+@dataclass(frozen=True)
+class PrestoConfig:
+    """Coherent 6-stage architectural design API for Presto V9.
+
+    All 18 established Presto V9 architectural invariants (IMGT binding groove, direct pocket
+    bilinear, anchor-pinned bulge, unified register priors, occupancy-weighted pocket energy,
+    dual processing, Langmuir loading, openness-gated context, thermodynamic half-life anchor,
+    distinct physical binding heads, upstream-detached recognition + TCR/KIR rim + separate NK
+    head, physical m/z ion mobility, MS biophysics protocol, separate lab digestion) are always
+    active. This config exposes only the clean orthogonal design parameters organized by stage.
+    """
+
+    backbone: BackboneConfig = field(default_factory=BackboneConfig)
+    binding: BindingConfig = field(default_factory=BindingConfig)
+    processing: ProcessingConfig = field(default_factory=ProcessingConfig)
+    presentation: PresentationConfig = field(default_factory=PresentationConfig)
+    mass_spec: MassSpecConfig = field(default_factory=MassSpecConfig)
+    recognition: RecognitionConfig = field(default_factory=RecognitionConfig)
+    groove_grid_slots: tuple[tuple[str, str], ...] = ()
+    q5_rim_slots: tuple[tuple[str, str], ...] = ()
+
+    def __post_init__(self) -> None:
         if self.groove_grid_slots:
             object.__setattr__(
                 self,
@@ -506,85 +531,278 @@ class PrestoV8Config:
                 "q5_rim_slots",
                 tuple((str(h), str(p)) for h, p in self.q5_rim_slots),
             )
-        # Reconcile plain-English register_free_energy_mode with legacy boolean flags (#223)
-        rfe_mode = str(self.register_free_energy_mode or "").strip()
-        if rfe_mode:
-            if rfe_mode not in VALID_REGISTER_FREE_ENERGY_MODES:
-                raise ValueError(
-                    f"Unknown register_free_energy_mode={rfe_mode!r}; "
-                    f"expected one of {VALID_REGISTER_FREE_ENERGY_MODES}"
-                )
-            object.__setattr__(self, "register_free_energy_mode", rfe_mode)
-            object.__setattr__(self, "coupled_boltzmann_kd", rfe_mode != "none")
-            object.__setattr__(
-                self, "boltzmann_em_energy", rfe_mode == "occupancy_weighted_pocket_energy"
+
+    @classmethod
+    def preset(cls, size: str = "M", **overrides: Any) -> PrestoConfig:
+        """Build a modern Presto V9 config from size preset (``XS``/``S``/``M``/``L``/``XL``)."""
+        key = _SIZE_PRESET_ALIASES.get(str(size), str(size))
+        if key not in MODEL_SIZE_PRESETS:
+            valid = ", ".join(sorted(MODEL_SIZE_PRESETS))
+            raise ValueError(f"Unknown size preset {size!r}; choose from: {valid}")
+        p = MODEL_SIZE_PRESETS[key]
+        base = cls(
+            backbone=BackboneConfig(
+                d_model=p["d_model"],
+                n_layers=p["n_layers"],
+                n_heads=p["n_heads"],
+                d_ff=p["d_ff"],
+                d_ctx=p["d_ctx"],
             )
-        else:
-            if self.boltzmann_em_energy:
-                derived_rfe = "occupancy_weighted_pocket_energy"
-            elif self.coupled_boltzmann_kd:
-                derived_rfe = "full_register_free_energy"
+        )
+        return base.with_updates(**overrides) if overrides else base
+
+    @classmethod
+    def from_flat(cls, **kwargs: Any) -> PrestoConfig:
+        """Build ``PrestoConfig`` from flat short or canonical parameter names."""
+        return cls().with_updates(**kwargs)
+
+    def with_updates(self, **overrides: Any) -> PrestoConfig:
+        """Return a new ``PrestoConfig`` with stage sub-configs or flat fields updated."""
+        if not overrides:
+            return self
+        ov = dict(overrides)
+        # Reconcile legacy dedicated_ms_encoder / ms_encoder_mode="default" when supplied
+        if "dedicated_ms_encoder" in ov or ov.get("ms_encoder_mode") == "default":
+            ded_raw = ov.pop("dedicated_ms_encoder", None)
+            mode_raw = ov.pop("ms_encoder_mode", ov.pop("encoder_mode", None))
+            ov["encoder_mode"] = _resolve_ms_encoder_mode(
+                mode_raw,
+                ded_raw,
+                default_dedicated=(self.mass_spec.encoder_mode == "dedicated"),
+            )
+        stage_updates: dict[str, dict[str, Any]] = {}
+        top_updates: dict[str, Any] = {}
+        for k, v in ov.items():
+            if k in _STAGE_TYPES:
+                if not isinstance(v, _STAGE_TYPES[k]):
+                    raise TypeError(
+                        f"Expected {_STAGE_TYPES[k].__name__} for {k!r}, got {type(v).__name__}"
+                    )
+                top_updates[k] = v
+            elif k in ("groove_grid_slots", "q5_rim_slots"):
+                top_updates[k] = tuple((str(h), str(p)) for h, p in v) if v else ()
+            elif k in _STAGE_FIELD_MAP:
+                st_name, fld_name = _STAGE_FIELD_MAP[k]
+                stage_updates.setdefault(st_name, {})[fld_name] = v
             else:
-                derived_rfe = "none"
-            object.__setattr__(self, "register_free_energy_mode", derived_rfe)
+                raise TypeError(f"Unknown PrestoConfig parameter: {k!r}")
+        for st_name, fld_dict in stage_updates.items():
+            base_st = top_updates.get(st_name, getattr(self, st_name))
+            top_updates[st_name] = replace(base_st, **fld_dict)
+        return replace(self, **top_updates)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to a clean JSON-compatible nested stage dict."""
+        d = asdict(self)
+        d["schema_version"] = 2
+        d["groove_grid_slots"] = [[h, p] for h, p in self.groove_grid_slots]
+        d["q5_rim_slots"] = [[h, p] for h, p in self.q5_rim_slots]
+        return d
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PrestoConfig:
+        """Construct ``PrestoConfig`` from a nested v2 dict or legacy flat checkpoint dict."""
+        if not isinstance(data, Mapping):
+            raise TypeError(f"Expected Mapping for model_config, got {type(data).__name__}")
+        # New nested v2 config format
+        if "backbone" in data or "schema_version" in data:
+            kwargs: dict[str, Any] = {}
+            for st_name, st_cls in _STAGE_TYPES.items():
+                raw_st = data.get(st_name)
+                if isinstance(raw_st, st_cls):
+                    kwargs[st_name] = raw_st
+                elif isinstance(raw_st, Mapping):
+                    valid_f = {f.name for f in fields(st_cls)}
+                    kwargs[st_name] = st_cls(**{k: v for k, v in raw_st.items() if k in valid_f})
+            for sk in ("groove_grid_slots", "q5_rim_slots"):
+                sv = data.get(sk)
+                if isinstance(sv, (list, tuple)):
+                    kwargs[sk] = tuple((str(h), str(p)) for h, p in sv)
+            return cls(**kwargs)
+
+        # Legacy flat Wave L2 / P / M1 / M2 / D / F checkpoint dict:
+        # Preserve exact historical defaults for keys that did not exist in earlier checkpoints!
+        legacy_base = cls(
+            backbone=BackboneConfig(pos_encoding="sinusoidal"),
+            binding=BindingConfig(
+                half_life_residual_bound=1.5,
+                groove_topology_dropout_p=0.0,
+            ),
+            presentation=PresentationConfig(
+                register_preserving=False,
+                wt_delta_bound=0.0,
+            ),
+            mass_spec=MassSpecConfig(encoder_mode="shared"),
+            recognition=RecognitionConfig(core_relative=False),
+        )
+        updates: dict[str, Any] = {}
+        # Resolve MS encoder mode from paired (ms_encoder_mode, dedicated_ms_encoder)
+        if "ms_encoder_mode" in data or "dedicated_ms_encoder" in data or "encoder_mode" in data:
+            raw_m = data.get("ms_encoder_mode", data.get("encoder_mode"))
+            raw_ded = data.get("dedicated_ms_encoder")
+            updates["encoder_mode"] = _resolve_ms_encoder_mode(
+                raw_m, raw_ded, default_dedicated=False
+            )
+        for k, v in data.items():
+            if k in ("ms_encoder_mode", "dedicated_ms_encoder", "encoder_mode"):
+                continue
+            if k in ("groove_grid_slots", "q5_rim_slots") and isinstance(v, (list, tuple)):
+                updates[k] = tuple((str(h), str(p)) for h, p in v)
+            elif k in _STAGE_FIELD_MAP:
+                updates[k] = v
+        return legacy_base.with_updates(**updates)
+
+    # Read-only flat attribute delegates for concise internal reads
+    @property
+    def d_model(self) -> int:
+        return self.backbone.d_model
+
+    @property
+    def n_layers(self) -> int:
+        return self.backbone.n_layers
+
+    @property
+    def n_heads(self) -> int:
+        return self.backbone.n_heads
+
+    @property
+    def d_ff(self) -> int:
+        return self.backbone.d_ff
+
+    @property
+    def d_ctx(self) -> int:
+        return self.backbone.d_ctx
+
+    @property
+    def dropout(self) -> float:
+        return self.backbone.dropout
+
+    @property
+    def max_length(self) -> int:
+        return self.backbone.max_length
+
+    @property
+    def sequence_pos_encoding(self) -> str:
+        return self.backbone.pos_encoding
+
+    @property
+    def conformer_kernel_size(self) -> int:
+        return self.backbone.conformer_kernel_size
+
+    @property
+    def use_qk_norm(self) -> bool:
+        return self.backbone.use_qk_norm
+
+    @property
+    def use_rmsnorm(self) -> bool:
+        return self.backbone.use_rmsnorm
+
+    @property
+    def groove_grid_mode(self) -> str:
+        return self.binding.groove_grid_mode
 
     @property
     def binding_groove_tier(self) -> str:
-        """Plain-English alias for ``groove_grid_mode``."""
-        return self.groove_grid_mode
+        return self.binding.groove_grid_mode
 
     @property
-    def enable_tcr_kir_rim(self) -> bool:
-        """Plain-English alias for ``q5_tcr_kir_rim``."""
-        return self.q5_tcr_kir_rim
+    def pfr_pos_mode(self) -> str:
+        return self.binding.pfr_pos_mode
 
     @property
-    def detach_recognition_upstream(self) -> bool:
-        """Plain-English alias for ``detach_q5_upstream``."""
-        return self.detach_q5_upstream
+    def groove_3d_contact_bias(self) -> bool:
+        return self.binding.groove_3d_contact_bias
+
+    @property
+    def direct_bilinear_rank(self) -> int:
+        return self.binding.direct_bilinear_rank
+
+    @property
+    def boltzmann_kd_residual_bound(self) -> float:
+        return self.binding.kd_residual_bound
+
+    @property
+    def half_life_kinetic_residual_bound(self) -> float:
+        return self.binding.half_life_residual_bound
+
+    @property
+    def thermodynamic_thermal_anchor(self) -> bool:
+        return self.binding.thermal_anchor
+
+    @property
+    def thermal_residual_bound(self) -> float:
+        return self.binding.thermal_residual_bound
+
+    @property
+    def groove_topology_dropout_p(self) -> float:
+        return self.binding.groove_topology_dropout_p
+
+    @property
+    def aff_fluor_open_bound(self) -> float:
+        return self.binding.aff_fluor_open_bound
+
+    @property
+    def binding_mod_bound(self) -> float:
+        return self.binding.mod_bound
+
+    @property
+    def use_mechanistic_erap_module(self) -> bool:
+        return self.processing.mechanistic_erap
+
+    @property
+    def erap_max_precursor_ext(self) -> int:
+        return self.processing.erap_max_precursor_ext
+
+    @property
+    def flank_window(self) -> int:
+        return self.processing.flank_window
+
+    @property
+    def bag_agg_mode(self) -> str:
+        return self.presentation.bag_agg_mode
+
+    @property
+    def register_preserving_presentation(self) -> bool:
+        return self.presentation.register_preserving
+
+    @property
+    def pres_wt_delta_bound(self) -> float:
+        return self.presentation.wt_delta_bound
 
     @property
     def wildtype_loading_residual_bound(self) -> float:
-        """Plain-English alias for ``pres_wt_delta_bound``."""
-        return self.pres_wt_delta_bound
+        return self.presentation.wt_delta_bound
 
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> PrestoV8Config:
-        """Construct ``PrestoV8Config`` from a checkpoint dict, ignoring retired legacy keys."""
-        valid_names = {f.name for f in fields(cls)}
-        filtered: dict[str, Any] = {}
-        for k, v in data.items():
-            if k not in valid_names:
-                continue
-            if k in ("groove_grid_slots", "q5_rim_slots") and isinstance(v, (list, tuple)):
-                filtered[k] = tuple((str(h), str(p)) for h, p in v)
-            elif k in ("teacher_names", "species_vocab") and isinstance(v, list):
-                filtered[k] = tuple(str(x) for x in v)
-            else:
-                filtered[k] = v
-        return cls(**filtered)
+    @property
+    def loading_half_max_kd_nm_init(self) -> float:
+        return self.presentation.loading_half_max_kd_nm
 
-    @classmethod
-    def from_plain_english(cls, **kwargs: Any) -> PrestoV8Config:
-        """Construct ``PrestoV8Config`` accepting plain-English biological parameter aliases."""
-        alias_map = {
-            "binding_arch": "q0_arch",
-            "binding_groove_tier": "groove_grid_mode",
-            "enable_tcr_kir_rim": "q5_tcr_kir_rim",
-            "tcr_kir_rim_slots": "q5_rim_slots",
-            "detach_recognition_upstream": "detach_q5_upstream",
-            "wildtype_loading_residual_bound": "pres_wt_delta_bound",
-        }
-        resolved: dict[str, Any] = {}
-        for k, v in kwargs.items():
-            target_k = alias_map.get(k, k)
-            if target_k in resolved and resolved[target_k] != v:
-                raise ValueError(
-                    f"Conflicting plain-English alias {k!r}={v!r} and "
-                    f"{target_k!r}={resolved[target_k]!r}"
-                )
-            resolved[target_k] = v
-        return cls(**resolved)
+    @property
+    def ms_encoder_mode(self) -> str:
+        return self.mass_spec.encoder_mode
+
+    @property
+    def dedicated_ms_encoder(self) -> bool:
+        return self.mass_spec.encoder_mode == "dedicated"
+
+    @property
+    def charge_dropout_p(self) -> float:
+        return self.mass_spec.charge_dropout_p
+
+    @property
+    def core_relative_recognition(self) -> bool:
+        return self.recognition.core_relative
+
+    @property
+    def tcr_pep_surface_mode(self) -> str:
+        return self.recognition.tcr_surface_mode
+
+    @property
+    def n_tcr_slots(self) -> int:
+        return self.recognition.n_tcr_slots
+
+
+PrestoV8Config = PrestoConfig
 
 
 @dataclass
@@ -626,14 +844,6 @@ class V8Prediction:
     def recognition(self) -> dict[str, Any] | None:
         """Plain-English alias for ``q5_recognition``."""
         return self.q5_recognition
-
-
-VALID_TEACHER_NAMES: tuple[str, ...] = (
-    "netmhcpan_4_2",
-    "netmhciipan_4_3",
-    "mhcflurry_2",
-    "pepsickle",
-)
 
 
 def _hard_deadzone_open_gate(c_open: torch.Tensor) -> torch.Tensor:

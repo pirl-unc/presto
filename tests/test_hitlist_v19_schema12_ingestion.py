@@ -270,15 +270,13 @@ def test_hitlist_v19_eligibility_native_intervals_and_microarray_e2e(tmp_path: P
     # 4. End-to-end training & causal isolation on hydrated v19 rows (microarray -> binding only!)
     torch.manual_seed(5)
     model = PrestoV8(
-        PrestoV8Config(
+        PrestoV8Config.from_flat(
             d_model=32,
             n_layers=1,
             n_heads=4,
             d_ff=64,
             dropout=0.0,
-            q0_arch="sliding_softpocket_fixed",
             groove_grid_mode="binding_groove",
-            direct_pocket_bilinear=True,
             direct_bilinear_rank=8,
             dedicated_ms_encoder=True,
             sequence_pos_encoding="rope",

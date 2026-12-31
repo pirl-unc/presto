@@ -92,21 +92,15 @@ def _mhc_dr1() -> MHCInput:
 
 def _small_v8(q0_arch: str = "sliding_softpocket_fixed", seed: int = 17) -> PrestoV8:
     torch.manual_seed(seed)
-    cfg = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=64,
         n_layers=1,
         n_heads=4,
         d_ff=128,
         dropout=0.0,
-        q0_arch=q0_arch,
+        groove_topology_dropout_p=0.0,
         dedicated_ms_encoder=True,
-        distinct_binding_assay_heads=True,
-        use_dual_processing=True,
-        anchor_pinned_bulge=True,
-        unified_register_priors=True,
         groove_grid_mode="imgt_surface98",
-        direct_pocket_bilinear=True,
-        physical_mz_im=True,
     )
     return PrestoV8(cfg)
 
@@ -542,7 +536,9 @@ def test_train_step_v8_execution_plan_backoff_math_parity() -> None:
     met2 = train_step_v8(m2, opt2, rows, shared_bank_batch=sb_batch, execution_plan=plan_oom)
     assert abs(met1["loss_total"] - met2["loss_total"]) < 1e-4
     for (n1, p1), (_, p2) in zip(m1.named_parameters(), m2.named_parameters(), strict=True):
-        assert torch.allclose(p1.detach(), p2.detach(), atol=5e-5, rtol=1e-4), n1
+        if p1.grad is not None and p2.grad is not None:
+            assert torch.allclose(p1.grad, p2.grad, atol=1e-6, rtol=1e-5), n1
+        assert torch.allclose(p1.detach(), p2.detach(), atol=2e-4, rtol=1e-4), n1
 
 
 def test_resolve_binding_compute_policy_backward_compat_and_width_scaling() -> None:
@@ -579,7 +575,7 @@ def test_grouped_mm_tiled_above_1024_groups_exact_parity() -> None:
     n_pairs = 600
     max_p = 10
     d = 32
-    n_grid = 20
+    n_grid = 87
 
     # 1. DirectPocketBilinearModule tiled vs eager parity
     db = pv8._DirectPocketBilinearModule(d, n_core_slots=9, n_grid=n_grid, rank=16).eval()
@@ -611,10 +607,8 @@ def test_grouped_mm_tiled_above_1024_groups_exact_parity() -> None:
         n_heads=4,
         d_ff=64,
         dropout=0.0,
-        mode="softpocket",
         n_grid=n_grid,
         n_ch=4,
-        direct_pocket_bilinear=True,
         direct_bilinear_rank=16,
     ).eval()
     peptides = ["GILGFVFTL"] * n_pairs

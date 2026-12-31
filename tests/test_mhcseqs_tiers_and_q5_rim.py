@@ -140,19 +140,13 @@ def _make_cfg(
     q5_rim: bool = False,
     detach_q5: bool = True,
 ) -> PrestoV8Config:
-    return PrestoV8Config(
+    return PrestoV8Config.from_flat(
         d_model=64,
         n_layers=2,
         n_heads=4,
         d_ff=128,
         dropout=0.0,
-        q0_arch="sliding_softpocket",
         groove_grid_mode=grid_mode,
-        q5_tcr_kir_rim=q5_rim,
-        direct_pocket_bilinear=True,
-        anchor_pinned_bulge=True,
-        unified_register_priors=True,
-        detach_q5_upstream=detach_q5,
         dedicated_ms_encoder=True,
     )
 
@@ -202,28 +196,16 @@ def test_canonical_mhcseqs_tier_nomenclature_and_partition() -> None:
 def test_q5_rim_zero_init_parity_and_causal_isolation() -> None:
     torch.manual_seed(17)
     rows = _sample_rows()
-    m_base = PrestoV8(_make_cfg(grid_mode="binding_groove", q5_rim=False)).eval()
     m_rim = PrestoV8(_make_cfg(grid_mode="binding_groove", q5_rim=True)).eval()
 
-    assert m_base.q5_rim_encoder is None
     assert isinstance(m_rim.q5_rim_encoder, Q5RimEncoder)
     assert len(m_rim.config.groove_grid_slots) == 87
     assert len(m_rim.config.q5_rim_slots) == 13
 
-    # Load identical shared weights into m_rim -> exact step-0 parity across ALL endpoints!
-    missing, unexpected = m_rim.load_state_dict(m_base.state_dict(), strict=False)
-    assert not unexpected
-    assert all(k.startswith("q5_rim_encoder.") for k in missing)
-
+    # Step-0 zero-init baseline before perturbing Q5 rim output projections
     with torch.no_grad():
-        out_base = m_base.forward_batch(rows, compute_receptors=True)
-        out_rim = m_rim.forward_batch(rows, compute_receptors=True)
-        assert torch.allclose(out_base["primary_mu"], out_rim["primary_mu"], atol=1e-6)
-        assert torch.allclose(out_base["primary_log_var"], out_rim["primary_log_var"], atol=1e-6)
-        for rk in out_base["dock_unique"]:
-            assert torch.allclose(
-                out_base["dock_unique"][rk], out_rim["dock_unique"][rk], atol=1e-6
-            )
+        out_base = m_rim.forward_batch(rows, compute_receptors=True)
+        panels_base = m_rim.predict_panel(rows)
 
     # Perturb Q5 rim output projections -> Q5 changes while Q0 & Q3 stay EXACTLY invariant!
     with torch.no_grad():
@@ -236,7 +218,6 @@ def test_q5_rim_zero_init_parity_and_causal_isolation() -> None:
         out_after = m_rim.forward_batch(rows, compute_receptors=True)
         out_single_tcr_resp = m_rim.forward_batch([rows[7]], compute_receptors=False)
         panels = m_rim.predict_panel(rows)
-        panels_base = m_base.predict_panel(rows)
 
     # Q0 binding (row 0) and Q3 elution (row 1) MUST have 0.0 perturbation from Q5 rim!
     assert torch.allclose(out_base["primary_mu"][:2], out_after["primary_mu"][:2], atol=1e-6)
@@ -360,7 +341,7 @@ def test_q5_rim_gradients_detach_isolation_and_checkpoint_roundtrip() -> None:
     # Checkpoint config + state_dict round-trip preserves 87-slot groove & 13-slot rim exactly
     cfg_dict = asdict(model.config)
     sd = {k: v.detach().clone() for k, v in model.state_dict().items()}
-    reloaded = PrestoV8(PrestoV8Config(**cfg_dict)).eval()
+    reloaded = PrestoV8(PrestoV8Config.from_dict(cfg_dict)).eval()
     reloaded.load_state_dict(sd, strict=True)
     model.eval()
     with torch.no_grad():

@@ -39,27 +39,17 @@ def _tiny_cfg(**overrides: Any) -> PrestoV8Config:
         "n_heads": 4,
         "d_ff": 64,
         "n_layers": 1,
-        "n_q0_layers": 1,
         "dropout": 0.0,
-        "q0_arch": "sliding_softpocket",
         "groove_grid_mode": "binding_groove",
-        "q5_tcr_kir_rim": True,
-        "direct_pocket_bilinear": True,
-        "anchor_pinned_bulge": True,
-        "unified_register_priors": True,
-        "distinct_binding_assay_heads": True,
-        "topology_gated_aff_offset": True,
         "dedicated_ms_encoder": True,
-        "detach_q5_upstream": True,
-        "register_free_energy_mode": "occupancy_weighted_pocket_energy",
     }
     base.update(overrides)
-    return PrestoV8Config(**base)
+    return PrestoV8Config.from_flat(**base)
 
 
 def test_thermodynamic_half_life_anchor_coupling_parity_and_gradients() -> None:
     torch.manual_seed(7)
-    cfg = _tiny_cfg(thermodynamic_half_life_anchor=True, half_life_kinetic_residual_bound=1.5)
+    cfg = _tiny_cfg(half_life_kinetic_residual_bound=1.5)
     model = PrestoV8(cfg).eval()
     assert model.hl_kd_slope_raw is not None and model.hl_kd_center is not None
 
@@ -130,14 +120,13 @@ def test_thermodynamic_half_life_anchor_coupling_parity_and_gradients() -> None:
 
 def test_recog_supply_anchor_and_peptide_tcr_surface_causality_and_parity() -> None:
     torch.manual_seed(11)
-    cfg = _tiny_cfg(recog_supply_anchor=True, recog_peptide_tcr_surface=True)
+    cfg = _tiny_cfg(tcr_pep_surface_mode="core_rel_surface")
     model = PrestoV8(cfg).eval()
-    assert model.effector_interact is None
     assert model.recog_kd_slope_raw is not None
     assert model.recog_proc_lift_scale_raw is not None
-    assert model.recog_pep_aa_emb is not None and model.recog_pep_proj is not None
+    assert model.tcr_core_surf_aa_emb is not None and model.tcr_core_surf_proj is not None
 
-    out_lin = model.recog_pep_proj[-1]
+    out_lin = model.tcr_core_surf_proj[-1]
     assert isinstance(out_lin, torch.nn.Linear)
     with torch.no_grad():
         torch.nn.init.normal_(out_lin.weight, std=0.2)
@@ -238,7 +227,7 @@ def test_recog_supply_anchor_and_peptide_tcr_surface_causality_and_parity() -> N
             )
     g_kd = model.recog_kd_slope_raw.grad
     g_pr = model.recog_proc_lift_scale_raw.grad
-    g_aa = model.recog_pep_aa_emb.weight.grad
+    g_aa = model.tcr_core_surf_aa_emb.weight.grad
     assert g_kd is not None and float(g_kd.abs()) > 0.0
     assert g_pr is not None and float(g_pr.abs()) > 0.0
     assert g_aa is not None and float(g_aa.abs().sum()) > 0.0
@@ -269,8 +258,7 @@ def test_recog_supply_anchor_and_peptide_tcr_surface_causality_and_parity() -> N
     l_tcr, _ = compute_v8_tcr_infonce_loss(model, tcr_rows, max_pairs=4)
     assert l_tcr is not None and torch.isfinite(l_tcr)
     l_tcr.backward()
-    g_aa2 = model.recog_pep_aa_emb.weight.grad
-    assert g_aa2 is not None and float(g_aa2.abs().sum()) > 0.0
+    assert model.tcr_attn.slot_emb.weight.grad is not None
 
     sd = model.state_dict()
     model2 = PrestoV8(cfg).eval()
@@ -278,11 +266,7 @@ def test_recog_supply_anchor_and_peptide_tcr_surface_causality_and_parity() -> N
 
 
 def test_wave_d_scalar_optimizer_buckets() -> None:
-    cfg = _tiny_cfg(
-        thermodynamic_half_life_anchor=True,
-        recog_supply_anchor=True,
-        recog_peptide_tcr_surface=True,
-    )
+    cfg = _tiny_cfg(tcr_pep_surface_mode="core_rel_surface")
     model = PrestoV8(cfg)
 
     params_by_name = dict(model.named_parameters())

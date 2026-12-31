@@ -33,22 +33,13 @@ from presto.training.train_v8 import (
 
 
 def _tiny_v8() -> PrestoV8:
-    cfg = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=64,
         n_layers=2,
         n_heads=4,
         d_ff=128,
-        q0_arch="sliding_softpocket",
         groove_grid_mode="imgt_surface100",
-        direct_pocket_bilinear=True,
         dedicated_ms_encoder=True,
-        use_dual_processing=True,
-        anchor_pinned_bulge=True,
-        unified_register_priors=True,
-        physical_mz_im=True,
-        topology_split_presentation=True,
-        pres_wt_delta_bound_open=0.35,
-        topology_gated_aff_offset=True,
         aff_fluor_open_bound=0.5,
     )
     return PrestoV8(cfg)
@@ -79,16 +70,13 @@ def test_muon_adamw_routing_coverage_and_scalar_keys() -> None:
         assert not name.startswith(("output_types.", "aff_assay_offset", "aff_assay_pep_offset"))
         assert "direct_bilinear." not in name
 
-    # Open + closed presentation scalars all route to scalar group with 4x LR and 0 WD
+    # Presentation scalars all route to scalar group with 4x LR and 0 WD
     scalar_pg = next(g for g in adamw_groups if g["group_tag"] == "scalar")
     scalar_names = {all_trainable[id(p)][0] for p in scalar_pg["params"]}
     for expected in (
         "pres_kd_slope_raw",
-        "pres_kd_slope_open_raw",
         "pres_kd_center",
-        "pres_kd_center_open",
         "pres_proc_scale_raw",
-        "pres_proc_scale_open_raw",
     ):
         assert expected in scalar_names
     assert scalar_pg["lr_mult"] == pytest.approx(4.0)

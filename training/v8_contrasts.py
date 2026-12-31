@@ -1047,29 +1047,15 @@ def compute_v8_tcr_infonce_loss(
         )
         z_bind = z_bind_all.index_select(0, pi_t)
         m_n, d = z_bind.shape
-        zb_in = z_bind.detach() if model.config.detach_q5_upstream else z_bind
-        if model.config.recog_peptide_tcr_surface:
-            z_tp_u = q0_main.get("z_tcr_pep_surf")
-            if isinstance(z_tp_u, torch.Tensor):
-                zb_in = zb_in + z_tp_u.index_select(0, pi_t)
-            elif isinstance(q0_main.get("pos_w"), torch.Tensor):
-                tcr_w_src = (
-                    q0_main["tcr_surface_w"]
-                    if isinstance(q0_main.get("tcr_surface_w"), torch.Tensor)
-                    else q0_main["pos_w"]
-                )
-                zb_in = zb_in + model._encode_recog_peptide_tcr_surface(
-                    [r.peptide for r in selected],
-                    tcr_w_src.index_select(0, pi_t),
-                    device=dev,
-                    dtype=dt,
-                )
+        zb_in = z_bind.detach()
+        z_tp_u = q0_main.get("z_tcr_pep_surf")
+        if isinstance(z_tp_u, torch.Tensor):
+            zb_in = zb_in + z_tp_u.index_select(0, pi_t)
         z_mhc_q5_u = precomputed_main_out.get("z_mhc_q5_u")
         if isinstance(z_mhc_q5_u, torch.Tensor):
             zm_in = z_mhc_q5_u.index_select(0, mi_t)
         else:
-            z_mhc_u = precomputed_main_out["z_mhc_u"].index_select(0, mi_t)
-            zm_in = z_mhc_u.detach() if model.config.detach_q5_upstream else z_mhc_u
+            zm_in = precomputed_main_out["z_mhc_u"].index_select(0, mi_t).detach()
         rim_bank_u = precomputed_main_out.get("rim_bank_u")
         rim_pad_u = precomputed_main_out.get("rim_pad_u")
         rim_bank_m = (
@@ -1131,31 +1117,16 @@ def compute_v8_tcr_infonce_loss(
             ],
             dim=0,
         )
-        zb_in = z_bind.detach() if model.config.detach_q5_upstream else z_bind
-        if model.config.recog_peptide_tcr_surface and isinstance(q0.get("pos_w"), torch.Tensor):
-            tcr_w_in = (
-                q0["tcr_surface_w"]
-                if isinstance(q0.get("tcr_surface_w"), torch.Tensor)
-                else q0["pos_w"]
-            )
-            zb_in = zb_in + model._encode_recog_peptide_tcr_surface(
-                [r.peptide for r in selected],
-                tcr_w_in,
-                device=dev,
-                dtype=dt,
-            )
-        zm_in = z_mhc.detach() if model.config.detach_q5_upstream else z_mhc
-        rim_bank_m = None
-        rim_pad_m = None
-        if model.q5_rim_encoder is not None:
-            rim_sum_m, rim_bank_m, rim_pad_m = model.q5_rim_encoder.encode_mhc_rim(
-                [(r.mhc[0].groove1, r.mhc[0].groove2) for r in selected],
-                enc_states,
-                detach_encoder=bool(model.config.detach_q5_upstream),
-                device=dev,
-                dtype=dt,
-            )
-            zm_in = zm_in + rim_sum_m
+        zb_in = z_bind.detach()
+        zm_in = z_mhc.detach()
+        rim_sum_m, rim_bank_m, rim_pad_m = model.q5_rim_encoder.encode_mhc_rim(
+            [(r.mhc[0].groove1, r.mhc[0].groove2) for r in selected],
+            enc_states,
+            detach_encoder=True,
+            device=dev,
+            dtype=dt,
+        )
+        zm_in = zm_in + rim_sum_m
     z_tcr_mat = model.tcr_attn.encode_pairwise(zb_in, tcr_keys, enc_pooled, enc_states)  # (M, M, d)
 
     zb_e = zb_in.unsqueeze(1).expand(m_n, m_n, d).reshape(m_n * m_n, d)

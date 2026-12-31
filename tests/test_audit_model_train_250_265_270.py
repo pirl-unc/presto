@@ -26,7 +26,7 @@ from presto.training.train_v8 import _score_apc_contrast_from_batch, train_step_
 def _tiny_cfg(**overrides: Any) -> PrestoV8Config:
     base: dict[str, Any] = dict(d_model=32, n_layers=1, n_heads=4, d_ff=64, dropout=0.0)
     base.update(overrides)
-    return PrestoV8Config(**base)
+    return PrestoV8Config.from_dict(base)
 
 
 def _dummy_mhc(tag: str = "A") -> MHCInput:
@@ -290,10 +290,15 @@ def test_audit_265_processing_and_bulk_routing_independent_of_optional_mhc() -> 
             assert torch.allclose(out["primary_log_var"], out["q1_log_var"], atol=1e-6)
             assert not torch.allclose(out["primary_mu"][1], out["row_obs_mu"][1], atol=1e-4)
         elif expected_route == "bulk":
-            exp_mu = out["q1_mu"] + out["ms_det_mu"]
-            exp_lv = 0.5 * (out["q1_log_var"] + out["ms_det_log_var"])
-            assert torch.allclose(out["primary_mu"], exp_mu, atol=1e-6)
-            assert torch.allclose(out["primary_log_var"], exp_lv, atol=1e-6)
+            # Lab digestion head handles non-MAPP trypsin bulk digests by default
+            assert model.lab_digestion_head is not None
+            panels = model.predict_panel([row_no_mhc, row_with_mhc], receptors=())
+            assert torch.allclose(
+                out["primary_mu"][0], panels[0]["ms"]["bulk_observation"][0], atol=1e-6
+            )
+            assert torch.allclose(
+                out["primary_log_var"][0], panels[0]["ms"]["bulk_observation"][1], atol=1e-6
+            )
         elif expected_route == "ms_det":
             assert torch.allclose(out["primary_mu"], out["ms_det_mu"], atol=1e-6)
             assert torch.allclose(out["primary_log_var"], out["ms_det_log_var"], atol=1e-6)
@@ -640,10 +645,10 @@ def test_audit_267_ensemble_order_invariance_and_batch_panel_parity(q0_arch: str
             )
 
 
-@pytest.mark.parametrize("mode", ["logmeanexp", "logsumexp", "noisy_or"])
+@pytest.mark.parametrize("mode", ["logmeanexp", "logsumexp"])
 def test_ensemble_allele_panel_matches_aggregate_candidates(mode: str) -> None:
     torch.manual_seed(101)
-    cfg = _tiny_cfg(q0_arch="sliding_softpocket", bag_agg_mode=mode)
+    cfg = _tiny_cfg(bag_agg_mode=mode)
     members = [PrestoV8(cfg).eval() for _ in range(2)]
     row = _elution_intensity_row("dda", 2)
     # A repeated pair in a later bag must use its own presentation and the shared affinity.
@@ -655,11 +660,7 @@ def test_ensemble_allele_panel_matches_aggregate_candidates(mode: str) -> None:
     assert info["n_alleles"] == 2 and info["bag_agg_mode"] == mode
     first, stop = batch["row_cand_spans"][1]
     scores = batch["c_pres_mu"][first:stop]
-    if mode == "noisy_or":
-        mass = torch.nn.functional.softplus(scores)
-        probs = mass / mass.sum()
-    else:
-        probs = scores.softmax(0)
+    probs = scores.softmax(0)
     assert info["best_presentation_allele_index"] == int(scores.argmax(dim=0))
     assert info["best_binding_allele_index"] == batch["row_best_q0"][1] - first
     torch.testing.assert_close(info["responsibility_entropy"], -(probs * probs.log()).sum())
@@ -895,7 +896,7 @@ def test_audit_270_retired_permutation_args_and_private_wrappers_removed() -> No
     """Retired permutation kwargs and unreferenced private wrappers are removed from presto_v8."""
     assert not hasattr(v8_mod, "_align_groove_mode_arrays")
     assert not hasattr(v8_mod, "_compute_groove_slot_entropy")
-    assert hasattr(v8_mod, "_compute_groove_slot_entropy_split")
+    assert not hasattr(v8_mod, "_compute_groove_slot_entropy_split")
 
     sig = inspect.signature(_DirectPocketBilinearModule.forward)
     for retired in ("al_perm", "al_inv_perm", "al_counts"):
@@ -903,13 +904,7 @@ def test_audit_270_retired_permutation_args_and_private_wrappers_removed() -> No
 
     # Direct bilinear forward/backward path still executes cleanly without retired args
     torch.manual_seed(71)
-    model = PrestoV8(
-        _tiny_cfg(
-            q0_arch="sliding_softpocket",
-            groove_grid_mode="binding_groove",
-            direct_pocket_bilinear=True,
-        )
-    )
+    model = PrestoV8(_tiny_cfg(groove_grid_mode="binding_groove"))
     row = Observation(
         observation_id="db_row",
         source="unit",

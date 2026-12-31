@@ -217,14 +217,13 @@ def test_generate_binding_negatives_all_four_families_and_train_step(real_mhcs):
 
     # End-to-end PrestoV8 + train_step_v8 compatibility with right-censored > negatives
     model = PrestoV8(
-        PrestoV8Config(
+        PrestoV8Config.from_flat(
             d_model=32,
             n_layers=1,
             n_heads=2,
             d_ff=64,
             dropout=0.0,
             groove_grid_mode="binding_groove",
-            direct_pocket_bilinear=True,
         )
     )
     opt = torch.optim.AdamW(model.parameters(), lr=1e-3)

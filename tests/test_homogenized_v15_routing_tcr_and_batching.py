@@ -27,14 +27,12 @@ _MHC1 = MHCInput(groove1=_G1, groove2=_G2, mhc_class="I", species1="human", spec
 
 def _tiny_v8() -> PrestoV8:
     return PrestoV8(
-        PrestoV8Config(
+        PrestoV8Config.from_flat(
             d_model=32,
             n_layers=1,
             n_heads=2,
             d_ff=64,
-            q0_arch="sliding_softpocket_fixed",
-            groove_grid_mode="resample",
-            use_dual_processing=True,
+            groove_grid_mode="binding_groove",
             dedicated_ms_encoder=True,
         )
     )
@@ -532,7 +530,7 @@ def test_run_id_auto_hashes_all_hparams_and_ignores_runtime_knobs() -> None:
     )
     # Previously omitted active hparams MUST produce distinct run_ids
     for flag, val in (
-        ("direct_pocket_bilinear", True),
+        ("groove_3d_contact_bias", True),
         ("indirect_ms_offset_tobit_weight", 0.25),
         ("indirect_yeast_rank_weight", 0.15),
         ("boost_cls2_ba", True),

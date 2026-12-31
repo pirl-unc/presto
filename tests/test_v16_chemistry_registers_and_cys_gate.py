@@ -24,25 +24,14 @@ from presto.training.train_v8 import (
 
 
 def _tiny_v8() -> PrestoV8:
-    cfg = PrestoV8Config(
+    cfg = PrestoV8Config.from_flat(
         d_model=64,
         n_layers=2,
         n_heads=4,
         d_ff=128,
         dropout=0.0,
-        q0_arch="sliding_softpocket",
         groove_grid_mode="imgt_groove87",
         dedicated_ms_encoder=True,
-        detach_q5_upstream=True,
-        distinct_binding_assay_heads=True,
-        use_dual_processing=True,
-        direct_pocket_bilinear=True,
-        physical_mz_im=True,
-        topology_split_presentation=True,
-        openness_gated_pres_ctx=True,
-        thermodynamic_half_life_anchor=True,
-        separate_lab_digestion=True,
-        enable_identity_heads=False,
     )
     return PrestoV8(cfg).eval()
 
