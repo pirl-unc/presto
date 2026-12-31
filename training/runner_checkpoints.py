@@ -10,51 +10,12 @@ import random
 from typing import Any, Mapping, Sequence
 
 EXP_NAME = "2026-12-12_presto-v6-unified-causal-dag"
-CORPUS_MODE = "hitlist281_plus_bulk4enz_plus_quantapc2109_plus_wave9b_q1"
+CORPUS_MODE = "hitlist_v2_open_release"
 VOLUME_NAME = os.environ.get("PRESTO_MODAL_VOLUME", "presto-checkpoints")
-CORPUS_VOL_DIR = "2026-12-06_full-hitlist281-maxdata-parquet"
-KONFIXED_VOL_DIR = "2026-12-07_hitlist281-konfixed-binding"
-QUANT_APC_V2_VOL_DIR = "2026-12-10_hitlist2109-quant-and-mech"
 WAVE9B_VOL_DIR = "2026-12-12_wave9b-q1-cleavage-and-species"
-WAVE10_VOL_DIR = "2026-12-13_wave10-holistic-hitlist"
 WAVE11_VOL_DIR = "2026-12-16_wave11-dia-dda-intensity"
 VAL_PARQUET_VOL_DIR = "2026-12-10_canonical-val-parquet"
 PPV_EXP_NAME = "2026-12-02_1010_antigravity_v44-ppv-percentile-rank-ms-benchmark"
-
-
-def resolve_training_shard_dirs(
-    *,
-    unified_corpus_dir: str = "",
-    corpus_vol_dir: str = "",
-    wave11_vol_dir: str = "",
-) -> dict[str, Any]:
-    """Resolve volume directories for all Presto training shards (#219).
-
-    When ``unified_corpus_dir`` is set (e.g. ``2026-12-17_presto-v12-unified``), ALL
-    training shards (base MS/binding/T-cell/proteome, bulk/APC/mech, Wave 10 orthogonal,
-    and Wave 11 DIA/DDA/physics) resolve from that single self-contained directory.
-    Otherwise preserves backward-compatible legacy 4-folder resolution.
-    """
-    uni = str(unified_corpus_dir or "").strip()
-    if uni:
-        return {
-            "corpus": uni,
-            "binding": uni,
-            "quant_apc": uni,
-            "wave10": uni,
-            "wave11": uni,
-            "is_unified": True,
-        }
-    eff_corpus = str(corpus_vol_dir or "").strip() or CORPUS_VOL_DIR
-    eff_wave11 = str(wave11_vol_dir or "").strip() or WAVE11_VOL_DIR
-    return {
-        "corpus": eff_corpus,
-        "binding": eff_corpus if eff_corpus != CORPUS_VOL_DIR else KONFIXED_VOL_DIR,
-        "quant_apc": QUANT_APC_V2_VOL_DIR,
-        "wave10": WAVE10_VOL_DIR,
-        "wave11": eff_wave11,
-        "is_unified": False,
-    }
 
 
 SIZE_PRESETS: dict[str, dict[str, int]] = {

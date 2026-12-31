@@ -3,8 +3,8 @@
 Spec: [2026-12-30_phase4-v19-only-split-and-winner-freeze.md](../experiments/agents/antigravity/plans/2026-12-30_phase4-v19-only-split-and-winner-freeze.md)
 
 - [x] **Phase 4.1 (`b5c04bd4`) — Split `training/train_v8.py` (5,390 → 91 LOC facade) into `v8_losses`, `v8_contrasts`, `v8_optimizer`, `v8_step` + Centralize `training/metrics.py` (`./lint.sh` 820 files clean, 48/48 tests).**
-- [x] **Phase 4.2 — Consolidate `causal_negatives`, `synthetic_negatives`, `binding_negatives`, `biological_prior_negatives` into `training/batch_negatives.py` & Trim Unreachable KO Counterfactuals + Dead Perturbation Helpers (`./lint.sh` 817 files clean, 29/29 tests).**
-- [ ] **Phase 4.3 — Retire Legacy v12/v14 Parquet Shard Paths (`modular_sources.py`, `measurement_curation.py`, `corpus_loader.py`, `source_expression_enrichment.py`, `runplz_presto_v6.py`).**
+- [x] **Phase 4.2 (`2d90e10c`) — Consolidate `causal_negatives`, `synthetic_negatives`, `binding_negatives`, `biological_prior_negatives` into `training/batch_negatives.py` & Trim Unreachable KO Counterfactuals + Dead Perturbation Helpers (`./lint.sh` 817 files clean, 29/29 tests).**
+- [x] **Phase 4.3 — Retire Legacy v12/v14 Parquet Shard Paths (`modular_sources.py`, `measurement_curation.py`, `corpus_loader.py`, `source_expression_enrichment.py`, `runner_checkpoints.py`, `runplz_presto_v6.py`; `-5,900+ net LOC`, `./lint.sh` 816 files clean, `86/86` tests).**
 - [ ] **Phase 4.4 — Close Out Wave F (`v19`, `8` Arms, GCP H100s), Freeze Proven Wave M/D/F Winners, Drop Losing Branches & Slim/Rename `runplz_presto_v6.py` → `scripts/train_presto.py`.**
 - [ ] **Phase 4.5 — Full Verification (`./lint.sh` + full `./test.sh` + Review Summary).**
 

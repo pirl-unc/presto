@@ -514,14 +514,13 @@ def test_run_id_auto_hashes_all_hparams_and_ignores_runtime_knobs() -> None:
     )
 
     defaults = _run_presto_v6_defaults()
-    shard_dirs = {"corpus": "/out/c", "wave11": "/out/w11", "is_unified": True}
     arch_dims = {"d_model": 128, "n_layers": 2, "n_heads": 4, "d_ff": 256}
 
     def _rid(**overrides: object) -> str:
         params = dict(defaults)
         params.update(overrides)
         extra = build_run_id_extra_config(
-            params, v8_q0_arch="sliding_softpocket_fixed", shard_dirs=shard_dirs, defaults=defaults
+            params, v8_q0_arch="sliding_softpocket_fixed", defaults=defaults
         )
         return resolve_run_identity("arm", "M_5.3M", arch_dims, 42, extra_config=extra)
 

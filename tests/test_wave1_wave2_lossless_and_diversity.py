@@ -6,7 +6,6 @@ AlleleSwapPool, multi-pass quotas) (#225, #226, #227, #228, #229).
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 import random
 
@@ -28,12 +27,8 @@ from presto.data.batch_recipe import (
     StratifiedCyclicPool,
 )
 from presto.data.corpus_loader import (
-    DEFAULT_V14_SHARD_ROLES,
     assert_complete_partition,
     assert_lossless_pool_load,
-    is_hitlist_unified_export_dir,
-    load_hitlist_unified_export,
-    validate_corpus_directory_accounting,
 )
 from presto.data.modular import Context, MHCInput, Observation, il_key
 from presto.data.modular_sources import write_observations_parquet
@@ -108,24 +103,9 @@ def _obs(
     )
 
 
-def test_wave1_shard_accounting_and_partition_invariants(tmp_path: Path) -> None:
-    assert "elution_ms_untyped_mhc.parquet" in DEFAULT_V14_SHARD_ROLES
+def test_wave1_shard_accounting_and_partition_invariants() -> None:
     assert "output" in _REPO_EXCLUDES
     assert resolve_pool_cap_limits("uncapped", 64.0)["untyped_elution_ms"] is None
-
-    # All required parquet shards + ignored wave11 flat intensity pass accounting
-    files = list(DEFAULT_V14_SHARD_ROLES.keys()) + ["wave11_dia_dda_intensity.parquet"]
-    roles = validate_corpus_directory_accounting(files)
-    assert roles["elution_ms_untyped_mhc.parquet"] == "stream:untyped_elution_ms"
-    assert roles["wave11_dia_dda_intensity.parquet"].startswith("ignored:")
-
-    # Adding an unaccounted shard MUST fail fast
-    with pytest.raises(ValueError, match="unaccounted"):
-        validate_corpus_directory_accounting(files + ["mystery_new_modality.parquet"])
-
-    # Empty ignored reason fails fast
-    with pytest.raises(ValueError, match="non-empty"):
-        validate_corpus_directory_accounting(files, ignored_shards={"mystery.parquet": "   "})
 
     # Lossless pool load and complete partition conservation assertions
     assert_lossless_pool_load("class1_elution_ms", 100, 100)
@@ -136,99 +116,6 @@ def test_wave1_shard_accounting_and_partition_invariants(tmp_path: Path) -> None
     assert_complete_partition("class2_elution_ms", 100, {"le_14": 40, "ge_15": 60})
     with pytest.raises(ValueError, match="Incomplete partition"):
         assert_complete_partition("class2_elution_ms", 100, {"11_to_14": 35, "ge_15": 60})
-
-
-def test_wave1_hitlist_4table_unified_export_reader(tmp_path: Path) -> None:
-    exp_dir = tmp_path / "hitlist_export_v2"
-    exp_dir.mkdir()
-    m1 = _mhc("I", "HLA-A*02:01")
-    m2 = _mhc("II", "HLA-DRB1*01:01")
-
-    pq.write_table(
-        pa.table(
-            {
-                "mhc_id": pa.array([10, 20], type=pa.int32()),
-                "canonical_allele": ["HLA-A*02:01", "HLA-DRB1*01:01"],
-                "mhc_class": ["I", "II"],
-                "gene": ["HLA-A", "HLA-DRB1"],
-                "species": ["human", "human"],
-                "groove1": [m1.groove1, m2.groove1],
-                "groove2": [m1.groove2, m2.groove2],
-                "stalk1": [m1.stalk1, m2.stalk1],
-                "stalk2": [m1.stalk2, m2.stalk2],
-            }
-        ),
-        exp_dir / "mhc_catalog.parquet",
-    )
-    pq.write_table(
-        pa.table(
-            {
-                "observation_id": ["o1", "o2", "o3", "o4"],
-                "modality": [
-                    "class1_elution_ms",
-                    "untyped_elution_ms",
-                    "class2_quantitative_affinity",
-                    "ms_retention_time",
-                ],
-                "endpoint": [
-                    "elution_observation",
-                    "untyped_mhc_ms_observation",
-                    "ic50",
-                    "ms_quantity:retention_time",
-                ],
-                "split": ["train", "train", "train", "validation"],
-                "study_id": ["pmid:1", "pmid:2", "pmid:3", "pmid:4"],
-                "dataset_id": ["ds1", "ds2", "ds3", "ds4"],
-                "run_group_id": ["", "", "", "run1"],
-                "peptide": ["GILGFVFTL", "NLVPMVATV", "PKYVKQNTLKLAT", "ELAGIGILTV"],
-                "mhc_ids": pa.array([[10], [], [20], []], type=pa.list_(pa.int32())),
-                "value": [1.0, 1.0, 25.0, 42.5],
-                "qualifier": ["=", "=", "=", "="],
-                "unit": ["binary", "binary", "nM", "min"],
-            }
-        ),
-        exp_dir / "observations.parquet",
-    )
-    pq.write_table(
-        pa.table(
-            {
-                "contrast_id": ["c1"],
-                "contrast_type": ["dia_vs_dda"],
-                "peptide": ["GILGFVFTL"],
-                "delta_value": [0.42],
-                "split": ["train"],
-            }
-        ),
-        exp_dir / "contrasts.parquet",
-    )
-    (exp_dir / "manifest.json").write_text(
-        json.dumps({"schema": "hitlist.training_export.v1", "observations_total_rows": 4}),
-        encoding="utf-8",
-    )
-
-    assert is_hitlist_unified_export_dir(exp_dir)
-    with pytest.raises(PermissionError, match="sealed TEST"):
-        load_hitlist_unified_export(exp_dir, split="test")
-
-    loaded = load_hitlist_unified_export(exp_dir, split="train")
-    assert loaded.total_loaded_rows == 3
-    assert set(loaded.streams.keys()) == {
-        "class1_elution_ms",
-        "untyped_elution_ms",
-        "class2_quantitative_affinity",
-    }
-    assert loaded.streams["class1_elution_ms"][0].mhc[0].groove1 == m1.groove1
-    assert loaded.streams["untyped_elution_ms"][0].mhc == ()
-    assert loaded.streams["class2_quantitative_affinity"][0].value == 25.0
-    assert len(loaded.contrasts["dia_vs_dda"]) == 1
-
-    # Tampered row conservation fails fast
-    (exp_dir / "manifest.json").write_text(
-        json.dumps({"schema": "hitlist.training_export.v1", "observations_total_rows": 99}),
-        encoding="utf-8",
-    )
-    with pytest.raises(ValueError, match="row-conservation"):
-        load_hitlist_unified_export(exp_dir, split="train")
 
 
 def test_wave1_batch_recipe_exogenous_guard_and_stratified_cyclic_pool(tmp_path: Path) -> None:
@@ -574,26 +461,14 @@ def test_source_expression_enrichment_decoy_hygiene_and_v8_gradient(tmp_path: Pa
     import pyarrow.parquet as pq
     import torch
 
-    from presto.data.modular_sources import read_observations_parquet
     from presto.data.source_expression_enrichment import SourceExpressionIndex
     from presto.models.presto_v8 import PrestoV8, PrestoV8Config
     from presto.training.on_the_fly_decoys import OnTheFlyElutionDecoySampler
 
-    # 1. Build synthetic line_expression.parquet + primary_flanks.parquet in a mock bundle
+    # 1. Build protein_id -> gene map from proteins.parquet + SourceExpressionIndex
     bdir = tmp_path / "bundle"
     bdir.mkdir()
-    pq.write_table(
-        pa.table(
-            {
-                "line_key": ["GM12878", "GM12878", "K562"],
-                "parent_line_key": ["GM12878", "GM12878", "K562"],
-                "gene_name": ["ACTB", "DPM1", "ACTB"],
-                "gene_id": ["ENSG1", "ENSG2", "ENSG1"],
-                "tpm": [250.0, 12.5, 400.0],
-            }
-        ),
-        bdir / "line_expression.parquet",
-    )
+    prot_pq = bdir / "proteins.parquet"
     pq.write_table(
         pa.table(
             {
@@ -602,10 +477,16 @@ def test_source_expression_enrichment_decoy_hygiene_and_v8_gradient(tmp_path: Pa
                 "gene_id": ["ENSG1", "ENSG2", "ENSG9"],
             }
         ),
-        bdir / "primary_flanks.parquet",
+        prot_pq,
     )
-
-    idx = SourceExpressionIndex.from_hitlist_bundle(bdir)
+    p2g = SourceExpressionIndex.build_protein_to_gene_map(prot_pq)
+    idx = SourceExpressionIndex(
+        {
+            "GM12878": {"ACTB": 250.0, "DPM1": 12.5},
+            "K562": {"ACTB": 400.0},
+        },
+        protein_to_gene=p2g,
+    )
     assert idx.num_lines == 2
     assert idx.lookup_tpm("GM12878", gene_name="ACTB") == 250.0
     assert idx.lookup_tpm("GM12878", protein_id="ENSP_DPM1") == 12.5
@@ -620,7 +501,7 @@ def test_source_expression_enrichment_decoy_hygiene_and_v8_gradient(tmp_path: Pa
     assert idx_rt.num_lines == 2
     assert idx_rt.lookup_tpm("GM12878", protein_id="ENSP_DPM1") == 12.5
 
-    # 2. Enrich observations + parquet in-place
+    # 2. Enrich observations
     m1 = _mhc("I", "HLA-A*02:01")
     pos = _obs(
         "pos_expr",
@@ -634,13 +515,6 @@ def test_source_expression_enrichment_decoy_hygiene_and_v8_gradient(tmp_path: Pa
     assert estats["enriched"] == 1
     assert enriched[0].context.source_expression == 250.0
     assert enriched[0].context.source_expression_unit == "tpm"
-
-    shard_pq = tmp_path / "ms_expr.parquet"
-    write_observations_parquet(shard_pq, [pos])
-    pq_stats = idx.enrich_parquet_in_place(shard_pq)
-    assert pq_stats["enriched"] == 1
-    reloaded = read_observations_parquet(shard_pq)
-    assert reloaded[0].context.source_expression == 250.0
 
     # 3. OTF decoys: same-protein keeps parent TPM, proteome decoy gets decoy-protein TPM,
     #    and matched_expression_dropout_p=1.0 drops BOTH parent & decoys jointly to None!
@@ -704,14 +578,13 @@ def test_columnar_arrow_store_fast_to_dict_parity_and_embargo_cache(tmp_path: Pa
     import json
 
     import pyarrow as pa
-    import pyarrow.parquet as pq
 
     from presto.data.arrow_pool import (
         _ColumnarArrowRowStore,
         build_elut_i_diversity_samplers,
     )
     from presto.data.assay_measurement import AssayMethod
-    from presto.data.corpus_loader import load_hitlist_unified_export
+    from presto.data.corpus_loader import _build_columnar_arrow_pool
     from presto.data.embargo import ProtectedIdentityIndex
     from presto.data.modular import (
         Component,
@@ -784,58 +657,39 @@ def test_columnar_arrow_store_fast_to_dict_parity_and_embargo_cache(tmp_path: Pa
     assert len(rt) == 2
     assert rt[0].to_dict() == rich_obs.to_dict()
 
-    # 2. Native columnar Arrow Hitlist 4-table loader (zero row_json + vectorized embargo!)
-    exp_dir = tmp_path / "hitlist_4t"
-    exp_dir.mkdir()
-    pq.write_table(
-        pa.table(
-            {
-                "mhc_id": pa.array([10, 20], type=pa.int32()),
-                "canonical_allele": ["HLA-A*02:01", "HLA-B*07:02"],
-                "mhc_class": ["I", "I"],
-                "species": ["human", "human"],
-                "groove1": [m1.groove1, m1.groove1],
-                "groove2": [m1.groove2, m1.groove2],
-                "stalk1": ["", ""],
-                "stalk2": ["", ""],
-            }
-        ),
-        exp_dir / "mhc_catalog.parquet",
-    )
-    pq.write_table(
-        pa.table(
-            {
-                "observation_id": ["o1", "o2", "o3"],
-                "modality": ["class1_elution_ms", "class1_elution_ms", "class1_elution_ms"],
-                "endpoint": ["elution_observation"] * 3,
-                "peptide": ["GILGFVFTL", "NLVPMVATV", "SIINFEKL"],
-                "mhc_ids": pa.array([[10], [20], [10]], type=pa.list_(pa.int32())),
-                "mhc_class": ["I", "I", "I"],
-                "value": pa.array([1.0, 1.0, 1.0], type=pa.float64()),
-                "qualifier": ["=", "=", "="],
-                "unit": ["binary", "binary", "binary"],
-                "split": ["train", "train", "train"],
-                "study_id": ["st1", "st1", "st2"],
-                "source_n": ["AAA", "GGG", "CCC"],
-                "source_c": ["TTT", "SSS", "DDD"],
-                "n_terminus": [False, True, False],
-                "c_terminus": [False, False, True],
-            }
-        ),
-        exp_dir / "observations.parquet",
-    )
-    (exp_dir / "manifest.json").write_text(
-        json.dumps({"observations_total_rows": 3, "version": "test"}), encoding="utf-8"
-    )
+    # 2. ProtectedIdentityIndex + native columnar Arrow pool
     prot = ProtectedIdentityIndex({"SIINFEKL"})
     assert prot.reason("SIINFEKL") == "exact"
     assert prot.reason("SIINFEKL") == "exact"  # cached hit
     assert prot.reason("SIINFEKM") == "hamming1"
     assert prot.reason("GILGFVFTL") is None
 
-    loaded = load_hitlist_unified_export(exp_dir, split="train", protected=prot)
-    assert loaded.total_loaded_rows == 2
-    pool = loaded.streams["class1_elution_ms"]
+    tbl = pa.table(
+        {
+            "observation_id": ["o1", "o2"],
+            "modality": ["class1_elution_ms", "class1_elution_ms"],
+            "endpoint": ["elution_observation", "elution_observation"],
+            "peptide": ["GILGFVFTL", "NLVPMVATV"],
+            "mhc_ids": pa.array([[10], [20]], type=pa.list_(pa.int32())),
+            "mhc_class": ["I", "I"],
+            "value": pa.array([1.0, 1.0], type=pa.float64()),
+            "qualifier": ["=", "="],
+            "unit": ["binary", "binary"],
+            "split": ["train", "train"],
+            "study_id": ["st1", "st1"],
+            "source_n": ["AAA", "GGG"],
+            "source_c": ["TTT", "SSS"],
+            "n_terminus": [False, True],
+            "c_terminus": [False, False],
+        }
+    )
+    pool = _build_columnar_arrow_pool(
+        tbl,
+        mhc_objs=(m1, m1),
+        mhc_id_to_slot={10: 0, 20: 1},
+        total_in_shard=2,
+        stream_name="class1_elution_ms",
+    )
     assert pool.stats["storage_format"] == "native_columnar_arrow"
     assert isinstance(pool._row_store, _ColumnarArrowRowStore)
     rows = pool.materialize_indices([0, 1])
@@ -845,152 +699,3 @@ def test_columnar_arrow_store_fast_to_dict_parity_and_embargo_cache(tmp_path: Pa
     assert len(pos_keys) == 2
     mono_s, _ = build_elut_i_diversity_samplers(pool, power=0.70, cyclic=True, seed=1)
     assert len(mono_s.sample(random.Random(1), 2)) == 2
-
-
-def test_hitlist_2_210_directory_layout_and_flat_covariates(tmp_path: Path) -> None:
-    """Verify full parity with Hitlist 2.210.0 (#1730) observations/<modality>.parquet layout."""
-    exp_dir = tmp_path / "hitlist_2_210"
-    obs_dir = exp_dir / "observations"
-    obs_dir.mkdir(parents=True)
-    m1 = _mhc("I", "HLA-A*02:01")
-    m2 = _mhc("II", "HLA-DRB1*01:01")
-
-    pq.write_table(
-        pa.table(
-            {
-                "mhc_id": pa.array([0, 1], type=pa.int32()),
-                "canonical_allele": ["HLA-A*02:01", "HLA-DRB1*01:01"],
-                "mhc_class": ["I", "II"],
-                "gene": ["HLA-A", "HLA-DRB1"],
-                "species": ["human", "human"],
-                "species_category": ["human", "human"],
-                "is_mutant": [False, False],
-                "groove1": [m1.groove1, m2.groove1],
-                "groove2": [m1.groove2, m2.groove2],
-                "stalk1": [m1.stalk1, m2.stalk1],
-                "stalk2": [m1.stalk2, m2.stalk2],
-                "binding_groove": ["A" * 87, "A" * 87],
-                "groove_surface": ["B" * 40, "B" * 40],
-                "aliases": ["A2", "DR1"],
-            }
-        ),
-        exp_dir / "mhc_catalog.parquet",
-    )
-
-    # Modality 1: class1_elution_ms with flat 10-axis MS, species_*, source_log2_tpm, KO machinery
-    pq.write_table(
-        pa.table(
-            {
-                "observation_id": ["e1", "e2"],
-                "modality": ["class1_elution_ms", "class1_elution_ms"],
-                "endpoint": ["elution_observation", "elution_observation"],
-                "study_id": ["pmid:111", "pmid:111"],
-                "dataset_id": ["ds_elut", "ds_elut"],
-                "split": ["train", "train"],
-                "peptide": ["GILGFVFTL", "NLVPMVATV"],
-                "mhc_ids": pa.array([[0], [0]], type=pa.list_(pa.int32())),
-                "mhc_class": ["I", "I"],
-                "value": pa.array([1.0, 1.0], type=pa.float64()),
-                "qualifier": ["=", "="],
-                "unit": ["binary", "binary"],
-                "source_log2_tpm": pa.array([4.0, None], type=pa.float32()),
-                "species_apc": ["human", "human"],
-                "species_mhc": ["human", "human"],
-                "species_antigen": ["virus", "human"],
-                "ms_acquisition_scheme": ["dia_pasef", "dda"],
-                "ms_analyzer_family": ["timstof", "orbitrap_high_res"],
-                "ms_ion_mobility": ["tims_pasef", "none"],
-                "ms_fragmentation_mode": ["hcd", "unknown"],
-                "active_machinery": ["TAP1;ERAP1", "proteasome"],
-                "absent_machinery": ["B2M", "ERAP1;TAP1"],
-                "perturbation_mode": ["knockout", "cell_free"],
-                "perturbation_target": ["B2M", ""],
-                "cytokines": ["IFNG", ""],
-                "delivery_mode": ["endogenous", "unknown"],
-            }
-        ),
-        obs_dir / "class1_elution_ms.parquet",
-    )
-
-    # Modality 2: binding_and_stability (multi-stream split into IC50 II + stability)
-    pq.write_table(
-        pa.table(
-            {
-                "observation_id": ["b1", "s1"],
-                "modality": ["binding_and_stability", "binding_and_stability"],
-                "endpoint": ["ic50", "half_life"],
-                "study_id": ["pmid:222", "pmid:333"],
-                "dataset_id": ["ds_ba", "ds_hl"],
-                "split": ["train", "train"],
-                "peptide": ["PKYVKQNTLKLAT", "GILGFVFTL"],
-                "mhc_ids": pa.array([[1], [0]], type=pa.list_(pa.int32())),
-                "mhc_class": ["II", "I"],
-                "value": pa.array([12.5, 180.0], type=pa.float64()),
-                "qualifier": ["=", "="],
-                "unit": ["nM", "min"],
-                "assay_preparation": ["purified", "purified"],
-                "assay_mechanism": ["competitive", "stabilization"],
-                "assay_detector": ["fluorescence", "radioactivity"],
-                "unit_review_status": ["verified", "database_curated"],
-                "temperature_c": pa.array([37.0, 37.0], type=pa.float32()),
-                "ph": pa.array([7.4, 7.2], type=pa.float32()),
-            }
-        ),
-        obs_dir / "binding_and_stability.parquet",
-    )
-
-    (exp_dir / "manifest.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "format": "hitlist-training-export-v1",
-                "zero_export_caps": True,
-                "n_total_observations": 4,
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    assert is_hitlist_unified_export_dir(exp_dir)
-    loaded = load_hitlist_unified_export(exp_dir, split="train")
-    assert loaded.total_loaded_rows == 4
-    assert set(loaded.streams.keys()) == {
-        "class1_elution_ms",
-        "class2_quantitative_affinity",
-        "peptide_mhc_stability",
-    }
-
-    r_ko, r_cellfree = loaded.streams["class1_elution_ms"].materialize_indices([0, 1])
-    assert r_ko.context.ms_assay["acquisition_scheme"] == "dia_pasef"
-    assert r_ko.context.ms_assay["analyzer_family"] == "timstof"
-    assert r_ko.context.ms_assay["ion_mobility"] == "tims_pasef"
-    assert r_ko.context.species == {
-        "apc": "human",
-        "mhc1": "human",
-        "mhc2": "human",
-        "antigen": "virus",
-    }
-    assert r_ko.context.source_expression == pytest.approx(15.0)  # 2**4 - 1
-    assert r_ko.context.delivery == "endogenous"
-    assert r_ko.context.components["B2M"].state == "lost"
-    assert r_ko.context.components["TAP1"].state == "intact"
-    assert r_ko.context.cytokines["IFNG"].state == "present"
-    # Causal KO invariant: cell-free absent_machinery NEVER creates Component(state="lost")!
-    assert "ERAP1" not in r_cellfree.context.components
-    assert r_cellfree.context.processing_pathways["erap_trimming"].state == "absent"
-    assert "fragmentation_mode" not in r_cellfree.context.ms_assay  # "unknown" omitted
-
-    r_ba = loaded.streams["class2_quantitative_affinity"][0]
-    assert r_ba.assay_method is not None
-    assert r_ba.assay_method.preparation == "purified"
-    assert r_ba.assay_method.mechanism == "competitive"
-    assert r_ba.assay_method.detector == "fluorescence"
-    assert r_ba.context.preparation["temperature_c"] == pytest.approx(37.0)
-    assert r_ba.context.preparation["ph"] == pytest.approx(7.4)
-
-    # Explicitly capped export fails fast
-    (exp_dir / "manifest.json").write_text(
-        json.dumps({"zero_export_caps": False, "n_total_observations": 4}), encoding="utf-8"
-    )
-    with pytest.raises(ValueError, match="zero_export_caps"):
-        load_hitlist_unified_export(exp_dir, split="train")

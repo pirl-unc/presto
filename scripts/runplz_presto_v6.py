@@ -41,22 +41,17 @@ from presto.training.runner_allocation import (
 )
 from presto.training.runner_checkpoints import (
     CORPUS_MODE as CORPUS_MODE,
-    CORPUS_VOL_DIR as CORPUS_VOL_DIR,
     EXP_NAME as EXP_NAME,
-    KONFIXED_VOL_DIR as KONFIXED_VOL_DIR,
     PPV_EXP_NAME as PPV_EXP_NAME,
-    QUANT_APC_V2_VOL_DIR as QUANT_APC_V2_VOL_DIR,
     SIZE_PRESETS as SIZE_PRESETS,
     VAL_PARQUET_VOL_DIR as VAL_PARQUET_VOL_DIR,
     VOLUME_NAME as VOLUME_NAME,
     WAVE9B_VOL_DIR as WAVE9B_VOL_DIR,
-    WAVE10_VOL_DIR as WAVE10_VOL_DIR,
     WAVE11_VOL_DIR as WAVE11_VOL_DIR,
     _detect_backend as _detect_backend,
     fetch_volume_file_safe as fetch_volume_file_safe,
     resolve_auto_resume_checkpoint as resolve_auto_resume_checkpoint,
     resolve_run_identity as resolve_run_identity,
-    resolve_training_shard_dirs as resolve_training_shard_dirs,
     resolve_v6_model_config as resolve_v6_model_config,
     restore_v6_checkpoint as restore_v6_checkpoint,
     save_v6_checkpoint as save_v6_checkpoint,
@@ -274,13 +269,8 @@ _RUN_ID_NON_HPARAM_KEYS: frozenset[str] = frozenset(
         "use_torch_compile",
         "torch_compile_mode",
         "use_fp16_amp",
-        "strict_shard_accounting",
         "protected_embargo_file",
-        "unified_corpus_dir",
-        "corpus_vol_dir",
-        "wave11_vol_dir",
         "hitlist_export_dir",
-        "supplement_corpus_dir",
     }
 )
 _RUN_ID_ALWAYS_KEYS: tuple[str, ...] = (
@@ -309,7 +299,6 @@ def build_run_id_extra_config(
     params: Mapping[str, Any],
     *,
     v8_q0_arch: str,
-    shard_dirs: Mapping[str, Any],
     defaults: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build collision-safe run-identity config by diffing ALL hyperparameters against defaults.
@@ -347,19 +336,9 @@ def build_run_id_extra_config(
                 cfg[k] = Path(norm_v).name if k == "teacher_distill_shard" and norm_v else norm_v
         elif val != default_v:
             cfg[k] = val
-    eff_corpus_vol_dir = str(shard_dirs["corpus"])
-    eff_wave11_vol_dir = str(shard_dirs["wave11"])
-    if shard_dirs.get("is_unified"):
-        cfg["unified_corpus_dir"] = eff_corpus_vol_dir
-    else:
-        if eff_corpus_vol_dir != CORPUS_VOL_DIR:
-            cfg["corpus_vol_dir"] = eff_corpus_vol_dir
-        if bool(params.get("use_wave11_shards")) and eff_wave11_vol_dir != WAVE11_VOL_DIR:
-            cfg["wave11_vol_dir"] = eff_wave11_vol_dir
-    for path_key in ("hitlist_export_dir", "supplement_corpus_dir"):
-        norm_p = str(params.get(path_key) or "").strip().rstrip("/")
-        if norm_p:
-            cfg[path_key] = norm_p
+    norm_hl = str(params.get("hitlist_export_dir") or "").strip().rstrip("/")
+    if norm_hl:
+        cfg["hitlist_export_dir"] = norm_hl
     return cfg
 
 
@@ -398,11 +377,10 @@ def run_presto_v6(
     allele_swap_weight: float = 0.06,
     allele_swap_temperature: float = 0.50,
     allele_swap_margin: float = 1.5,
-    q1_parquet_name: str = "wave9b_q1_direct_cleavage_v1.parquet",
     apc_batch_size: int = 32,
     apc_stratify_by_target: bool = False,
-    use_wave10_shards: bool = False,
-    use_wave11_shards: bool = False,
+    use_wave10_shards: bool = True,
+    use_wave11_shards: bool = True,
     progressive_curriculum: bool = False,
     stage_fracs: str = "0.05,0.17,0.54,0.12,0.12",
     stage1b_mhc_weight: float = 0.0,
@@ -521,7 +499,6 @@ def run_presto_v6(
     cyclic_epoch_sampling: bool = True,
     scale_aux_with_batch_size: bool = True,
     use_untyped_elution_ms: bool = True,
-    strict_shard_accounting: bool = True,
     k_uniform_decoys: int = 4,
     k_uniform_final_decoys: int = 4,
     exact_ligand_batch_size: int = 0,
@@ -555,11 +532,7 @@ def run_presto_v6(
     muon_lr_mult: float = 1.0,
     lr_schedule: str = "cosine",
     wsd_decay_frac: float = 0.25,
-    unified_corpus_dir: str = "",
-    corpus_vol_dir: str = "",
-    wave11_vol_dir: str = "",
     hitlist_export_dir: str = "",
-    supplement_corpus_dir: str = "",
     protected_embargo_file: str = "",
     exclude_predicted_restriction: bool = True,
     max_reference_year: int = 0,
@@ -590,7 +563,6 @@ def run_presto_v6(
     import gc
 
     import numpy as np
-    import pyarrow.parquet as pq
     import torch
 
     from presto.data.arrow_pool import (
@@ -623,11 +595,9 @@ def run_presto_v6(
         is_hitlist_unified_export_dir,
         load_hitlist_unified_export,
         load_protected_embargo_sidecar,
-        validate_corpus_directory_accounting,
     )
     from presto.data.biological_context import enrich_tcell_observation_context
     from presto.data.ectodomain import ensure_4domain_mhc
-    from presto.data.hitlist_normalizer import audit_tcell_pool_completeness
     from presto.data.modular import Observation
     from presto.data.modular_sources import read_observations_parquet
     from presto.models.execution_policy import HardwareRuntimePlanner
@@ -695,7 +665,7 @@ def run_presto_v6(
         pocket_hidden=pocket_hidden,
     )
     if str(hitlist_export_dir or "").strip():
-        # Native Hitlist v2 / 4-table releases always include yeast display, NK, qMS, RT, IM,
+        # Hitlist v2 open_release always includes yeast display, NK, qMS, RT, IM,
         # and DIA-vs-DDA streams; auto-enable them so runs never silently draw 0 rows/step!
         use_wave10_shards = True
         use_wave11_shards = True
@@ -737,20 +707,9 @@ def run_presto_v6(
                 "Exact ligand traversal requires uncapped Hitlist V8, no progressive "
                 "curriculum or listwise bank, and fixed 6+2+2 decoys mined every step"
             )
-    shard_dirs = resolve_training_shard_dirs(
-        unified_corpus_dir=unified_corpus_dir,
-        corpus_vol_dir=corpus_vol_dir,
-        wave11_vol_dir=wave11_vol_dir,
-    )
-    eff_corpus_vol_dir = shard_dirs["corpus"]
-    eff_binding_vol_dir = shard_dirs["binding"]
-    eff_quant_apc_vol_dir = shard_dirs["quant_apc"]
-    eff_wave10_vol_dir = shard_dirs["wave10"]
-    eff_wave11_vol_dir = shard_dirs["wave11"]
     extra_id_cfg = build_run_id_extra_config(
         call_params,
         v8_q0_arch=v8_q0_arch,
-        shard_dirs=shard_dirs,
     )
     run_id = resolve_run_identity(
         run_name,
@@ -859,19 +818,13 @@ def run_presto_v6(
             print(f"[v6] Note: cache volume commit skipped ({status})", flush=True)
 
     t0 = time.monotonic()
-    # Auto-detect Hitlist 2.210+ unified lossless 4-table export (--hitlist-export-dir OR
-    # a local/mounted --unified-corpus-dir containing manifest.json + mhc_catalog.parquet)
+    # Hitlist v2 open_release is the sole training/eval corpus contract (legacy v12/v14 retired).
     hl_export_spec = str(hitlist_export_dir or "").strip().rstrip("/")
-    if not hl_export_spec and eff_corpus_vol_dir:
-        for cand_hl in (
-            Path(eff_corpus_vol_dir),
-            (local_root / eff_corpus_vol_dir) if local_root is not None else None,
-            mounted_vol / eff_corpus_vol_dir,
-        ):
-            if cand_hl is not None and is_hitlist_unified_export_dir(cand_hl):
-                hl_export_spec = eff_corpus_vol_dir
-                break
-    use_hitlist_4table = bool(hl_export_spec)
+    if not hl_export_spec:
+        raise ValueError(
+            "--hitlist-export-dir pointing to a Hitlist v2 open_release directory is required "
+            "(legacy v12/v14 shard directories are retired)."
+        )
     from presto.data.biology_sequences import verify_training_catalog
 
     biology_catalog_receipt = verify_training_catalog()
@@ -882,210 +835,73 @@ def run_presto_v6(
         f"controls={biology_catalog_receipt['resolved_controls']}",
         flush=True,
     )
-    # Never silently overlay legacy v14b corpus shards onto a standalone Hitlist v2/4-table export;
-    # supplements must be explicitly requested via --supplement-corpus-dir.
-    eff_supp_dir = str(supplement_corpus_dir or "").strip().rstrip("/")
     hl_staged_dir: Path | None = None
     paths: dict[str, Path] = {}
-    hl_train: Any | None = None
-    hl_val: Any | None = None
-    hl_protected: Any | None = None
-    hl_v2_shared_ctx: Any | None = None
-    if use_hitlist_4table:
-        # Resolve directly from local/mounted directory OR stage all 4 tables from Modal Volume
-        for cand_hl in (
-            Path(hl_export_spec),
-            (local_root / hl_export_spec) if local_root is not None else None,
-            mounted_vol / hl_export_spec,
-        ):
-            if cand_hl is not None and is_hitlist_unified_export_dir(cand_hl):
-                hl_staged_dir = cand_hl
-                break
-        if hl_staged_dir is None:
-            hl_staged_dir = stage / hl_export_spec
-            hl_staged_dir.mkdir(parents=True, exist_ok=True)
-            mf_p = _fetch(f"{hl_export_spec}/manifest.json", f"{hl_export_spec}/manifest.json")
-            mf_data = json.loads(mf_p.read_text(encoding="utf-8"))
-            hl_rel_files: list[str] = []
-            files_meta = mf_data.get("files")
-            tables_meta = mf_data.get("tables") or {}
-            if isinstance(files_meta, dict) and files_meta and not tables_meta:
-                # Hitlist v2 open_release manifest lists all 11 star-schema Parquet files (#242)
-                hl_rel_files = sorted(str(k) for k in files_meta if str(k).endswith(".parquet"))
-            else:
-                hl_rel_files = ["mhc_catalog.parquet"]
-                if "proteomes" in tables_meta:
-                    hl_rel_files.append(
-                        str(tables_meta["proteomes"].get("path") or "proteomes.parquet")
-                    )
-                if "contrasts" in tables_meta:
-                    hl_rel_files.append(
-                        str(tables_meta["contrasts"].get("path") or "contrasts.parquet")
-                    )
-                obs_files_meta = (tables_meta.get("observations") or {}).get("files") or {}
-                if obs_files_meta:
-                    hl_rel_files.extend(sorted(str(k) for k in obs_files_meta))
-                else:
-                    hl_rel_files.append("observations.parquet")
-            with ThreadPoolExecutor(max_workers=4) as pool:
-                list(
-                    pool.map(
-                        lambda rel_f: _fetch(
-                            f"{hl_export_spec}/{rel_f}", f"{hl_export_spec}/{rel_f}"
-                        ),
-                        hl_rel_files,
-                    )
-                )
-        val_stage_jobs = [
-            ("allele_cat", f"{PPV_EXP_NAME}/inputs/allele_catalog.json", None),
-            ("ppv_suite", f"{PPV_EXP_NAME}/inputs/part_b_proteome_decoy_suite.json.gz", None),
-            ("aff_val", f"{VAL_PARQUET_VOL_DIR}/affinity-validation.parquet", None),
-            ("hl_val", f"{VAL_PARQUET_VOL_DIR}/purified-half_life-validation.parquet", None),
-            ("tc_val", f"{VAL_PARQUET_VOL_DIR}/tcell-val.parquet", None),
-        ]
-        if eff_supp_dir:
-            val_stage_jobs.extend(
-                [
-                    ("excl", f"{eff_supp_dir}/excluded_ms_and_protected_il_keys.txt.gz", None),
-                    ("supp_bind1", f"{eff_supp_dir}/binding_and_stability_cls1.parquet", None),
-                    ("supp_bind2", f"{eff_supp_dir}/binding_and_stability_cls2.parquet", None),
-                    ("supp_tc1", f"{eff_supp_dir}/tcell_and_tcr_cls1.parquet", None),
-                    ("supp_tc2", f"{eff_supp_dir}/tcell_and_tcr_cls2.parquet", None),
-                    ("supp_bulk", f"{eff_supp_dir}/bulk_proteomics_4enzyme_v1.parquet", None),
-                    (
-                        "supp_quant_apc",
-                        f"{eff_supp_dir}/quantitative_apc_contrasts_v2.parquet",
-                        None,
-                    ),
-                ]
-            )
+    for cand_hl in (
+        Path(hl_export_spec),
+        (local_root / hl_export_spec) if local_root is not None else None,
+        mounted_vol / hl_export_spec,
+    ):
+        if cand_hl is not None and is_hitlist_unified_export_dir(cand_hl):
+            hl_staged_dir = cand_hl
+            break
+    if hl_staged_dir is None:
+        hl_staged_dir = stage / hl_export_spec
+        hl_staged_dir.mkdir(parents=True, exist_ok=True)
+        mf_p = _fetch(f"{hl_export_spec}/manifest.json", f"{hl_export_spec}/manifest.json")
+        mf_data = json.loads(mf_p.read_text(encoding="utf-8"))
+        files_meta = mf_data.get("files") or {}
+        hl_rel_files = sorted(str(k) for k in files_meta if str(k).endswith(".parquet"))
+        if not hl_rel_files:
+            raise ValueError(f"Manifest at {mf_p} has no Hitlist v2 parquet entries under 'files'.")
         with ThreadPoolExecutor(max_workers=4) as pool:
-            fetched_v = list(pool.map(lambda x: (x[0], _fetch(x[1], x[2])), val_stage_jobs))
-        paths = dict(fetched_v)
-        if (hl_staged_dir / "proteomes.parquet").is_file():
-            paths["proteome"] = hl_staged_dir / "proteomes.parquet"
-        elif (hl_staged_dir / "proteins.parquet").is_file():
-            paths["proteome"] = hl_staged_dir / "proteins.parquet"
-        elif eff_supp_dir:
-            paths["proteome"] = _fetch(f"{eff_supp_dir}/host_protein_sequences.parquet", None)
-        if str(protected_embargo_file or "").strip():
-            ep_raw = Path(protected_embargo_file)
-            paths["embargo_sidecar"] = (
-                ep_raw if ep_raw.is_file() else _fetch(str(protected_embargo_file).strip(), None)
-            )
-        elif (hl_staged_dir / "protected_embargo_peptides.json.gz").is_file():
-            paths["embargo_sidecar"] = hl_staged_dir / "protected_embargo_peptides.json.gz"
-        else:
-            try:
-                paths["embargo_sidecar"] = _fetch(
-                    f"{hl_export_spec}/protected_embargo_peptides.json.gz",
-                    f"{hl_export_spec}/protected_embargo_peptides.json.gz",
+            list(
+                pool.map(
+                    lambda rel_f: _fetch(f"{hl_export_spec}/{rel_f}", f"{hl_export_spec}/{rel_f}"),
+                    hl_rel_files,
                 )
-            except Exception:  # noqa: BLE001
-                pass
-        print(
-            f"[v6] Using native Hitlist 4-table export: {hl_staged_dir} "
-            f"(supplement={eff_supp_dir or 'none'})",
-            flush=True,
+            )
+    val_stage_jobs = [
+        ("allele_cat", f"{PPV_EXP_NAME}/inputs/allele_catalog.json", None),
+        ("ppv_suite", f"{PPV_EXP_NAME}/inputs/part_b_proteome_decoy_suite.json.gz", None),
+        ("aff_val", f"{VAL_PARQUET_VOL_DIR}/affinity-validation.parquet", None),
+        ("hl_val", f"{VAL_PARQUET_VOL_DIR}/purified-half_life-validation.parquet", None),
+        ("tc_val", f"{VAL_PARQUET_VOL_DIR}/tcell-val.parquet", None),
+    ]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        fetched_v = list(pool.map(lambda x: (x[0], _fetch(x[1], x[2])), val_stage_jobs))
+    paths = dict(fetched_v)
+    if (hl_staged_dir / "proteins.parquet").is_file():
+        paths["proteome"] = hl_staged_dir / "proteins.parquet"
+    elif (hl_staged_dir / "proteomes.parquet").is_file():
+        paths["proteome"] = hl_staged_dir / "proteomes.parquet"
+    if str(protected_embargo_file or "").strip():
+        ep_raw = Path(protected_embargo_file)
+        paths["embargo_sidecar"] = (
+            ep_raw if ep_raw.is_file() else _fetch(str(protected_embargo_file).strip(), None)
         )
+    elif (hl_staged_dir / "protected_embargo_peptides.json.gz").is_file():
+        paths["embargo_sidecar"] = hl_staged_dir / "protected_embargo_peptides.json.gz"
     else:
-        stage_jobs = [
-            ("proteome", f"{eff_corpus_vol_dir}/host_protein_sequences.parquet", None),
-            ("excl", f"{eff_corpus_vol_dir}/excluded_ms_and_protected_il_keys.txt.gz", None),
-            (
-                "bind1",
-                f"{eff_binding_vol_dir}/binding_and_stability_cls1.parquet",
-                f"{eff_corpus_vol_dir}/bind1.parquet",
-            ),
-            (
-                "bind2",
-                f"{eff_binding_vol_dir}/binding_and_stability_cls2.parquet",
-                f"{eff_corpus_vol_dir}/bind2.parquet",
-            ),
-            ("elut1", f"{eff_corpus_vol_dir}/elution_ms_positives_cls1.parquet", None),
-            ("elut2", f"{eff_corpus_vol_dir}/elution_ms_positives_cls2.parquet", None),
-            ("tc1", f"{eff_corpus_vol_dir}/tcell_and_tcr_cls1.parquet", None),
-            ("tc2", f"{eff_corpus_vol_dir}/tcell_and_tcr_cls2.parquet", None),
-            ("bulk", f"{eff_quant_apc_vol_dir}/bulk_proteomics_4enzyme_v1.parquet", None),
-            ("quant_apc", f"{eff_quant_apc_vol_dir}/quantitative_apc_contrasts_v2.parquet", None),
-            ("mech_proc", f"{eff_quant_apc_vol_dir}/mechanistic_processing_v1.parquet", None),
-            (
-                "q1_cleave",
-                f"{eff_wave10_vol_dir}/wave10_q1_processing_full.parquet"
-                if (use_wave10_shards or shard_dirs["is_unified"])
-                else f"{WAVE9B_VOL_DIR}/{q1_parquet_name}",
-                None,
-            ),
-            ("allele_cat", f"{PPV_EXP_NAME}/inputs/allele_catalog.json", None),
-            ("ppv_suite", f"{PPV_EXP_NAME}/inputs/part_b_proteome_decoy_suite.json.gz", None),
-            ("aff_val", f"{VAL_PARQUET_VOL_DIR}/affinity-validation.parquet", None),
-            ("hl_val", f"{VAL_PARQUET_VOL_DIR}/purified-half_life-validation.parquet", None),
-            ("tc_val", f"{VAL_PARQUET_VOL_DIR}/tcell-val.parquet", None),
-        ]
-        if use_wave10_shards:
-            stage_jobs.extend(
-                [
-                    ("w10_yeast", f"{eff_wave10_vol_dir}/wave10_yeast_continuous.parquet", None),
-                    ("w10_ms1", f"{eff_wave10_vol_dir}/wave10_q4_ms1_detect.parquet", None),
-                    ("w10_nk", f"{eff_wave10_vol_dir}/wave10_q5_nk_receptors.parquet", None),
-                    ("w10_qabund", f"{eff_wave10_vol_dir}/wave10_q3_quant_abundance.parquet", None),
-                ]
+        try:
+            paths["embargo_sidecar"] = _fetch(
+                f"{hl_export_spec}/protected_embargo_peptides.json.gz",
+                f"{hl_export_spec}/protected_embargo_peptides.json.gz",
             )
-        if use_wave11_shards:
-            stage_jobs.extend(
-                [
-                    ("w11_obs", f"{eff_wave11_vol_dir}/wave11_dia_dda_observations.parquet", None),
-                    ("w11_diadda", f"{eff_wave11_vol_dir}/wave11_paired_dia_vs_dda.parquet", None),
-                ]
-            )
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            fetched = list(pool.map(lambda x: (x[0], _fetch(x[1], x[2])), stage_jobs))
-        paths = dict(fetched)
-        if bool(use_untyped_elution_ms):
-            try:
-                paths["elut_untyped"] = _fetch(
-                    f"{eff_corpus_vol_dir}/elution_ms_untyped_mhc.parquet", None
-                )
-            except Exception as exc:  # noqa: BLE001
-                print(
-                    f"[v6] Note: elution_ms_untyped_mhc.parquet unavailable ({exc}); "
-                    "continuing without untyped_elution_ms stream.",
-                    flush=True,
-                )
-        if bool(strict_shard_accounting):
-            acct_candidates = [
-                local_root / eff_corpus_vol_dir if local_root is not None else None,
-                local_root,
-                mounted_vol / eff_corpus_vol_dir,
-            ]
-            acct_dir = next(
-                (
-                    c
-                    for c in acct_candidates
-                    if c is not None and c.is_dir() and any(c.glob("*.parquet"))
-                ),
-                None,
-            )
-            if acct_dir is not None:
-                shard_acct = validate_corpus_directory_accounting(acct_dir)
-                print(
-                    f"[v6] Verified 100% corpus shard accounting ({len(shard_acct)} parquet files "
-                    f"in {acct_dir.name})",
-                    flush=True,
-                )
+        except Exception:  # noqa: BLE001
+            pass
+    print(f"[v6] Using Hitlist v2 open_release: {hl_staged_dir}", flush=True)
     try:
         paths["xsp_val"] = _fetch(f"{WAVE9B_VOL_DIR}/wave9b_cross_species_val_v2.parquet", None)
     except Exception:  # noqa: BLE001
         paths["xsp_val"] = _fetch(f"{WAVE9B_VOL_DIR}/wave9b_cross_species_val_v1.parquet", None)
     exp_stab_val_rows: list[Observation] = []
     # Include the canonical read-only expanded stability eval parquet directory as final fallback
-    # so standalone Hitlist v15/v16 runs always report Expanded Class I Half-Life (n=1,214) &
+    # so standalone Hitlist v15/v16+ runs always report Expanded Class I Half-Life (n=1,214) &
     # Jappe Td50 (n=400) online without touching any legacy training shards.
     _aux_asset_dirs: list[str] = []
     for _cand_dir in (
-        eff_supp_dir,
         hl_export_spec,
-        eff_corpus_vol_dir,
         "2026-12-25_presto-v14b-uncapped",
     ):
         _cs = str(_cand_dir or "").strip()
@@ -1180,521 +996,339 @@ def run_presto_v6(
     def _curate_tc_fn(obs: Observation) -> Observation:
         return enrich_tcell_observation_context(obs)
 
-    def _load_pool(
-        pool_key: str, path: Path, max_rows: int | None = None, curate_tc: bool = False
-    ) -> ArrowObservationPool:
-        pool = ArrowObservationPool.from_parquet(
-            path,
-            split="train",
-            min_peptide_len=5,
-            max_rows=max_rows,
-            rng=rng,
-            enrich_mhc_fn=_enrich_mhc_4d,
-            postprocess=_curate_tc_fn if curate_tc else None,
-        )
-        pool_stats[pool_key] = dict(pool.stats)
-        return pool
-
     t_load = time.monotonic()
     try:
         sys_ram_gb = (os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) / (1024**3)
     except Exception:  # noqa: BLE001
         sys_ram_gb = 32.0
-    # ArrowObservationPool holds the full Hitlist v14 corpus in ~1.1 GB Zstd RAM (~20x smaller
-    # than eager Python Observation inflation). ``pool_cap_mode="uncapped"`` loads 100% of every
-    # shard with zero dropped rows.
     is_uncapped = str(pool_cap_mode or "auto").strip().lower() in ("uncapped", "full_uncapped")
-    high_ram = (
-        True
-        if is_uncapped
-        else (
-            (sys_ram_gb >= 16.0)
-            if pool_cap_mode == "auto"
-            else (pool_cap_mode in ("full", "full_corpus") or sys_ram_gb >= 16.0)
-        )
-    )
     tight_ram = False if is_uncapped else (sys_ram_gb < 16.0)
     very_tight_ram = False if is_uncapped else (sys_ram_gb < 10.0)
     cap_limits = resolve_pool_cap_limits(pool_cap_mode, sys_ram_gb)
-    supp_bind_i: ArrowObservationPool | None = None
-    supp_bind_ii: ArrowObservationPool | None = None
+    qual_bind_i: ArrowObservationPool | None = None
+    qual_bind_ii: ArrowObservationPool | None = None
     _aff_q_eps = frozenset(("ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50", "affinity_mixed"))
     _aff_q_method_matched_eps = frozenset(("ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50"))
-    _stab_eps = frozenset(("half_life", "koff", "kon", "tm", "td50"))
     xsp_val_rows = read_observations_parquet(paths["xsp_val"])
 
-    hl_train: Any | None = None
-    hl_val: Any | None = None
-    hl_protected: Any | None = None
-    hl_v2_shared_ctx: Any | None = None
-    if use_hitlist_4table:
-        assert hl_staged_dir is not None
-        from presto.data.embargo import ClassSeparatedProtectedIndex
+    assert hl_staged_dir is not None
+    from presto.data.embargo import ClassSeparatedProtectedIndex
+    from presto.data.hitlist_v2_loader import (
+        HitlistV2SharedContext,
+        extract_nonoverlapping_val_observations,
+        load_hitlist_v2_structural_registers,
+        verify_loaded_overlap_sources,
+    )
+    from presto.training.isolated_assay_eval import (
+        DISJOINT_CLASS1_ELUTION_EXCL,
+        DISJOINT_CLASS1_TCELL_EXCL,
+        DISJOINT_CLASS2_BA_EXCL,
+        DISJOINT_CLASS2_ELUTION_EXCL,
+        DISJOINT_CLASS2_TCELL_EXCL,
+    )
 
-        if "embargo_sidecar" in paths:
-            hl_protected = load_protected_embargo_sidecar(paths["embargo_sidecar"])
-            print(
-                f"[v6] Loaded label-free class-separated embargo sidecar "
-                f"(cls1={len(hl_protected.cls1.exact):,}, cls2={len(hl_protected.cls2.exact):,})",
-                flush=True,
-            )
-        else:
-            # Build minimum held-out validation embargo from staged canonical val panels
-            c1_val_peps: set[str] = set()
-            c2_val_peps: set[str] = set()
-            for v_obs in (
-                read_observations_parquet(paths["aff_val"])
-                + read_observations_parquet(paths["hl_val"])
-                + read_observations_parquet(paths["tc_val"])
-                + xsp_val_rows
-                + exp_stab_val_rows
-            ):
-                cls_v = (
-                    (v_obs.mhc[0].class_override or v_obs.mhc[0].mhc_class or "I")
-                    if v_obs.mhc
-                    else "I"
-                )
-                if str(cls_v).upper() == "II":
-                    c2_val_peps.add(v_obs.peptide.upper())
-                else:
-                    c1_val_peps.add(v_obs.peptide.upper())
-            for cls_k, entries in (ppv_suite.get("classes") or {}).items():
-                dst_s = c2_val_peps if str(cls_k).upper() == "II" else c1_val_peps
-                for ent in (entries or {}).values():
-                    for p_s in ent.get("positives") or ():
-                        dst_s.add(str(p_s).upper())
-            hl_protected = ClassSeparatedProtectedIndex(
-                cls1_peptides=c1_val_peps,
-                cls2_peptides=c2_val_peps,
-            )
-            print(
-                f"[v6] Built runtime val-panel embargo for Hitlist 4-table export "
-                f"(cls1={len(c1_val_peps):,}, cls2={len(c2_val_peps):,})",
-                flush=True,
-            )
-
-        hl_pp = {
-            "class1_tcell_response": _curate_tc_fn,
-            "class2_tcell_response": _curate_tc_fn,
-            "paired_tcr_recognition": _curate_tc_fn,
-        }
-        use_supp_bind_ii = "supp_bind2" in paths
-        hl_skip_mods: list[str] = []
-        if "supp_bulk" in paths:
-            hl_skip_mods.append("bulk_proteomics")
-        from presto.data.hitlist_v2_loader import (
-            HitlistV2SharedContext,
-            is_hitlist_v2_release_dir,
+    if "embargo_sidecar" in paths:
+        hl_protected = load_protected_embargo_sidecar(paths["embargo_sidecar"])
+        print(
+            f"[v6] Loaded label-free class-separated embargo sidecar "
+            f"(cls1={len(hl_protected.cls1.exact):,}, cls2={len(hl_protected.cls2.exact):,})",
+            flush=True,
         )
-
-        _is_v2_dir = is_hitlist_v2_release_dir(hl_staged_dir)
-        _v2_il_holdout_mods: tuple[str, ...] = (
-            ("antigen_processing", "yeast_display_binding", "nk_receptor_binding")
-            if _is_v2_dir
-            else ()
-        )
-        if _is_v2_dir:
-            t_ctx = time.monotonic()
-            hl_v2_shared_ctx = HitlistV2SharedContext.open(hl_staged_dir)
-            print(
-                f"[v6] Opened shared Hitlist v2 context once in {time.monotonic() - t_ctx:.1f}s "
-                f"(mhc={len(hl_v2_shared_ctx.mhc_by_id):,}, "
-                f"samples={int(hl_v2_shared_ctx.samples_table.num_rows):,}, "
-                f"peptide_mappings={len(hl_v2_shared_ctx.pmap_idx):,})",
-                flush=True,
-            )
-        hl_train = load_hitlist_unified_export(
-            hl_staged_dir,
-            split="train",
-            min_peptide_len=5,
-            enrich_mhc_fn=_enrich_mhc_4d,
-            protected=hl_protected,
-            stream_postprocess=hl_pp,
-            split_policy="presto_canonical_embargo",
-            exclude_mhc_species=("Gallus", "Canis"),
-            skip_modalities=hl_skip_mods,
-            exclude_predicted_restriction=bool(exclude_predicted_restriction),
-            max_reference_year=(int(max_reference_year) if int(max_reference_year) > 0 else None),
-            include_unknown_reference_year=bool(include_unknown_reference_year),
-            il_holdout_modalities=_v2_il_holdout_mods,
-            apply_curated_band_intervals=bool(apply_curated_band_intervals),
-            shared_ctx=hl_v2_shared_ctx,
-            cache_dir=pool_cache_dir,
-        )
-        hl_val = load_hitlist_unified_export(
-            hl_staged_dir,
-            split="validation",
-            min_peptide_len=5,
-            enrich_mhc_fn=_enrich_mhc_4d,
-            stream_postprocess=hl_pp,
-            split_policy="presto_canonical_embargo",
-            skip_modalities=hl_skip_mods,
-            load_contrasts=True,
-            exclude_predicted_restriction=bool(exclude_predicted_restriction),
-            max_reference_year=(int(max_reference_year) if int(max_reference_year) > 0 else None),
-            include_unknown_reference_year=bool(include_unknown_reference_year),
-            il_holdout_modalities=_v2_il_holdout_mods,
-            apply_curated_band_intervals=bool(apply_curated_band_intervals),
-            shared_ctx=hl_v2_shared_ctx,
-            cache_dir=pool_cache_dir,
-        )
-        for s_k, s_pool in hl_train.streams.items():
-            pool_stats[s_k] = dict(s_pool.stats)
-        pool_cache_written = bool(
-            (hl_train.normalization_receipt or {}).get("disk_cache_written")
-            or (hl_val.normalization_receipt or {}).get("disk_cache_written")
-        )
-
-        elut_i = hl_train.streams.get("class1_elution_ms") or empty_arrow_pool("class1_elution_ms")
-        elut_ii = hl_train.streams.get("class2_elution_ms") or empty_arrow_pool("class2_elution_ms")
-        elut_untyped = (
-            hl_train.streams.get("untyped_elution_ms") if bool(use_untyped_elution_ms) else None
-        )
-        # Class I affinity: Hitlist 2.211+ has ~215k quant + ~46k qual (strictly larger than v14!)
-        bind_i = hl_train.streams.get("class1_quantitative_affinity") or empty_arrow_pool(
-            "class1_quantitative_affinity"
-        )
-        aff_quant_i = bind_i.view(list(range(len(bind_i))))
-        hl_qual_i = hl_train.streams.get("class1_qualitative_binding")
-        aff_qual_i = (
-            hl_qual_i.view(list(range(len(hl_qual_i))))
-            if (hl_qual_i is not None and len(hl_qual_i) > 0)
-            else empty_arrow_pool("class1_qualitative_binding").view([])
-        )
-        if hl_qual_i is not None and len(hl_qual_i) > 0:
-            supp_bind_i = hl_qual_i
-        # Class II affinity: prefer v14b supp_bind2 when available (+48k NetMHCIIpan-4.3 BA!)
-        if use_supp_bind_ii:
-            bind_ii = _load_pool("bind_ii", paths["supp_bind2"], max_rows=cap_limits["bind_ii"])
-            b2_eps = bind_ii.column_pylist("endpoint")
-            aff_quant_ii = bind_ii.view([i for i, ep in enumerate(b2_eps) if ep in _aff_q_eps])
-            aff_qual_ii = bind_ii.view(
-                [i for i, ep in enumerate(b2_eps) if ep == "qualitative_binding"]
-            )
-            stab_ii_extra = list(
-                bind_ii.view([i for i, ep in enumerate(b2_eps) if ep in _stab_eps])
-            )
-        else:
-            bind_ii = hl_train.streams.get("class2_quantitative_affinity") or empty_arrow_pool(
-                "class2_quantitative_affinity"
-            )
-            aff_quant_ii = bind_ii.view(list(range(len(bind_ii))))
-            hl_qual_ii = hl_train.streams.get("class2_qualitative_binding")
-            aff_qual_ii = (
-                hl_qual_ii.view(list(range(len(hl_qual_ii))))
-                if (hl_qual_ii is not None and len(hl_qual_ii) > 0)
-                else empty_arrow_pool("class2_qualitative_binding").view([])
-            )
-            if hl_qual_ii is not None and len(hl_qual_ii) > 0:
-                supp_bind_ii = hl_qual_ii
-            stab_ii_extra = []
-        # Stability: merge Hitlist 2.211 stability + v14b Jappe Tm & NetMHCstabpan <6 min rows
-        # Also upgrade Class I qualitative binding when supp_bind1 has strictly more curated rows.
-        stab_pool_raw = hl_train.streams.get("peptide_mhc_stability")
-        stab_native = list(stab_pool_raw) if stab_pool_raw is not None else []
-        sb1_stab_extra: list[Observation] = []
-        if "supp_bind1" in paths:
-            sb1 = _load_pool("supp_bind1", paths["supp_bind1"])
-            sb1_eps = sb1.column_pylist("endpoint")
-            sb1_qual_idxs = [i for i, ep in enumerate(sb1_eps) if ep == "qualitative_binding"]
-            if len(sb1_qual_idxs) > len(aff_qual_i):
-                aff_qual_i = sb1.view(sb1_qual_idxs)
-                supp_bind_i = sb1
-            sb1_stab_extra = list(sb1.view([i for i, ep in enumerate(sb1_eps) if ep in _stab_eps]))
-        stab_all, stab_merge_receipt = merge_stability_supplements(
-            stab_native,
-            sb1_stab_extra,
-            stab_ii_extra,
-        )
-        stab_rows = [r for r in stab_all if not is_unit_suspect_stability_row(r)]
-        n_stab_quarantined = len(stab_all) - len(stab_rows)
-        stab_merge_receipt["unit_suspect_quarantined_rows"] = n_stab_quarantined
-        stab_merge_receipt["final_clean_rows"] = len(stab_rows)
-        if stab_merge_receipt["supplement_input_rows"] > 0:
-            print(
-                f"[v6] Stability merge receipt: {stab_merge_receipt}",
-                flush=True,
-            )
-
-        tcell_i = hl_train.streams.get("class1_tcell_response") or empty_arrow_pool(
-            "class1_tcell_response"
-        )
-        tcell_ii = hl_train.streams.get("class2_tcell_response") or empty_arrow_pool(
-            "class2_tcell_response"
-        )
-        tc_audit = audit_tcell_pool_completeness(
-            {"class1_tcell_response": tcell_i, "class2_tcell_response": tcell_ii}
-        )
-        tc1_needs, tc1_reason = tc_audit["class1_tcell_response"]
-        tc2_needs, tc2_reason = tc_audit["class2_tcell_response"]
-        if tc1_needs and "supp_tc1" in paths:
-            print(
-                f"[v6] Hitlist class1_tcell_response lacks complete metadata ({tc1_reason}, "
-                "hitlist#1771); overlaying curated supplement class1 T-cell shard.",
-                flush=True,
-            )
-            tcell_i = _load_pool(
-                "tcell_i", paths["supp_tc1"], max_rows=cap_limits["tcell_i"], curate_tc=True
-            )
-        if tc2_needs and "supp_tc2" in paths:
-            print(
-                f"[v6] Hitlist class2_tcell_response lacks complete metadata ({tc2_reason}, "
-                "hitlist#1771); overlaying curated supplement class2 T-cell shard.",
-                flush=True,
-            )
-            tcell_ii = _load_pool(
-                "tcell_ii", paths["supp_tc2"], max_rows=cap_limits["tcell_ii"], curate_tc=True
-            )
-        if hl_train.normalization_receipt:
-            print(
-                f"[v6] Hitlist 4-table normalization receipt: {hl_train.normalization_receipt}",
-                flush=True,
-            )
-        if "supp_bulk" in paths:
-            bulk_rows = _load_pool("bulk", paths["supp_bulk"], max_rows=cap_limits["bulk"])
-        else:
-            bulk_rows = hl_train.streams.get("bulk_proteomics_digests") or empty_arrow_pool(
-                "bulk_proteomics_digests"
-            )
-        mapp_rows = hl_train.streams.get("mapp_proteasome_ms") or empty_arrow_pool(
-            "mapp_proteasome_ms"
-        )
-        apc_from_ctr = build_apc_contrast_pool_from_contrasts(
-            hl_train.contrasts_table,
-            mhc_by_id=hl_train.mhc_catalog,
-            mhc_tuple=hl_train.mhc_tuple,
-            id_to_slot=hl_train.mhc_id_to_slot,
-            split="train",
-            protected=hl_protected,
-            max_rows=cap_limits["quant_apc"],
-            split_policy="presto_canonical_embargo",
-            exclude_mhc_species=("Gallus", "Canis"),
-            flank_hydrator=hl_train.flank_hydrator,
-        )
-        apc_val_from_ctr = (
-            build_apc_contrast_pool_from_contrasts(
-                hl_val.contrasts_table,
-                mhc_by_id=hl_val.mhc_catalog,
-                mhc_tuple=hl_val.mhc_tuple,
-                id_to_slot=hl_val.mhc_id_to_slot,
-                split="validation",
-                max_rows=4_096,
-                split_policy="hitlist_native",
-                flank_hydrator=hl_val.flank_hydrator,
-                allow_test_split=False,
-            )
-            if hl_val is not None and hl_val.contrasts_table is not None
-            else None
-        )
-        apc_contrast_val: list[Observation] = (
-            list(apc_val_from_ctr)
-            if (apc_val_from_ctr is not None and len(apc_val_from_ctr) > 0)
-            else []
-        )
-        from presto.data.hitlist_v2_loader import (
-            extract_nonoverlapping_val_observations,
-            load_hitlist_v2_structural_registers,
-            verify_loaded_overlap_sources,
-        )
-        from presto.training.isolated_assay_eval import (
-            DISJOINT_CLASS1_ELUTION_EXCL,
-            DISJOINT_CLASS1_TCELL_EXCL,
-            DISJOINT_CLASS2_BA_EXCL,
-            DISJOINT_CLASS2_ELUTION_EXCL,
-            DISJOINT_CLASS2_TCELL_EXCL,
-        )
-
-        # Fail closed at Step 0 if any external-SoTA overlap archive wasn't loaded in Hitlist
-        verify_loaded_overlap_sources(
-            hl_staged_dir,
-            (
-                *DISJOINT_CLASS1_ELUTION_EXCL,
-                *DISJOINT_CLASS2_ELUTION_EXCL,
-                *DISJOINT_CLASS2_BA_EXCL,
-                *DISJOINT_CLASS1_TCELL_EXCL,
-                *DISJOINT_CLASS2_TCELL_EXCL,
-            ),
-        )
-
-        structural_registers_val = load_hitlist_v2_structural_registers(
-            hl_staged_dir,
-            splits=("validation",),
-            allow_test_split=False,
-            shared_ctx=hl_v2_shared_ctx,
-        )
-        _v16_stab_va_p = hl_val.streams.get("peptide_mhc_stability")
-        v16_native_stability_val: list[Observation] = (
-            [
-                r
-                for r in _v16_stab_va_p.view(list(range(min(len(_v16_stab_va_p), 8_000))))
-                if not is_unit_suspect_stability_row(r)
-            ]
-            if (_v16_stab_va_p is not None and len(_v16_stab_va_p) > 0)
-            else []
-        )
-        v16_nonoverlap_cls2_ba_val: list[Observation] = extract_nonoverlapping_val_observations(
-            hl_val.streams.get("class2_quantitative_affinity"),
-            excluded_tool_tags=DISJOINT_CLASS2_BA_EXCL,
-            max_rows=4_096,
-        )
-        _a1_va_p = hl_val.streams.get("class1_quantitative_affinity")
-        _a2_va_p = hl_val.streams.get("class2_quantitative_affinity")
-        _v16_elut_i_va_p = hl_val.streams.get("class1_elution_ms")
-        _v16_elut_ii_va_p = hl_val.streams.get("class2_elution_ms")
-        v16_native_cls1_ba_val: list[Observation] = (
-            list(_a1_va_p.view(list(range(min(len(_a1_va_p), 4_096)))))
-            if (_a1_va_p is not None and len(_a1_va_p) > 0)
-            else []
-        )
-        v16_native_cls2_ba_val: list[Observation] = (
-            list(_a2_va_p.view(list(range(min(len(_a2_va_p), 4_096)))))
-            if (_a2_va_p is not None and len(_a2_va_p) > 0)
-            else []
-        )
-
-        def _sample_native_tcell(pool_tc: Any, max_rows: int = 3_000) -> list[Observation]:
-            if pool_tc is None or len(pool_tc) == 0:
-                return []
-            if len(pool_tc) <= max_rows:
-                return list(pool_tc)
-            step_tc = max(1, len(pool_tc) // max_rows)
-            return list(pool_tc.view(list(range(0, len(pool_tc), step_tc))[:max_rows]))
-
-        v16_native_tcell_i_val: list[Observation] = _sample_native_tcell(
-            hl_val.streams.get("class1_tcell_response"), max_rows=3_000
-        )
-        v16_native_tcell_ii_val: list[Observation] = _sample_native_tcell(
-            hl_val.streams.get("class2_tcell_response"), max_rows=3_000
-        )
-        v16_disjoint_tcell_i_val: list[Observation] = extract_nonoverlapping_val_observations(
-            hl_val.streams.get("class1_tcell_response"),
-            excluded_tool_tags=DISJOINT_CLASS1_TCELL_EXCL,
-            max_rows=4_096,
-        )
-        v16_disjoint_tcell_ii_val: list[Observation] = extract_nonoverlapping_val_observations(
-            hl_val.streams.get("class2_tcell_response"),
-            excluded_tool_tags=DISJOINT_CLASS2_TCELL_EXCL,
-            max_rows=8_192,
-        )
-        if (
-            v16_native_stability_val
-            or v16_nonoverlap_cls2_ba_val
-            or v16_native_cls1_ba_val
-            or v16_native_tcell_i_val
-        ):
-            print(
-                f"[v6] Hitlist native Large-N val panels staged: "
-                f"cls1_ba={len(v16_native_cls1_ba_val):,} "
-                f"cls2_ba={len(v16_native_cls2_ba_val):,} "
-                f"nonoverlap_cls2_ba={len(v16_nonoverlap_cls2_ba_val):,} (0% NetMHCIIpan4.3) "
-                f"stability={len(v16_native_stability_val):,} "
-                f"tcell_I={len(v16_native_tcell_i_val):,} "
-                f"tcell_II={len(v16_native_tcell_ii_val):,}",
-                flush=True,
-            )
-        cys_gate_binders_val: list[Observation] = []
-        if _a1_va_p is not None and len(_a1_va_p) > 0:
-            _cys_cand = [
-                r
-                for r in _a1_va_p.view(list(range(min(len(_a1_va_p), 20_000))))
-                if r.value is not None
-                and float(r.value) <= 500.0
-                and r.qualifier in ("=", "<", "<=")
-                and r.mhc
-            ]
-            cys_gate_binders_val = _cys_cand[:2_000]
-        if apc_from_ctr is not None and len(apc_from_ctr) > 0:
-            quant_apc_rows = apc_from_ctr
-        elif "supp_quant_apc" in paths:
-            quant_apc_rows = _load_pool(
-                "quant_apc", paths["supp_quant_apc"], max_rows=cap_limits["quant_apc"]
-            )
-        else:
-            quant_apc_rows = empty_arrow_pool("apc_perturbation_contrasts")
-        mech_proc_rows = empty_arrow_pool("mechanistic_processing")
-        apc_contrast_pool = ConcatPoolView([quant_apc_rows, mech_proc_rows])
-
-        q1_proc_train = hl_train.streams.get("antigen_processing_cleavage") or empty_arrow_pool(
-            "antigen_processing_cleavage"
-        )
-        q1_va_pool = hl_val.streams.get("antigen_processing_cleavage")
-        q1_proc_val = (
-            list(q1_va_pool.view(list(range(min(len(q1_va_pool), 16_000)))))
-            if q1_va_pool is not None
-            else []
-        )
-        gc.collect()
     else:
-        elut_i = _load_pool("elut_i", paths["elut1"], max_rows=cap_limits["elut_i"])
-        elut_ii = _load_pool("elut_ii", paths["elut2"], max_rows=cap_limits["elut_ii"])
-        elut_untyped = (
-            _load_pool(
-                "untyped_elution_ms",
-                paths["elut_untyped"],
-                max_rows=cap_limits.get("untyped_elution_ms"),
+        c1_val_peps: set[str] = set()
+        c2_val_peps: set[str] = set()
+        for v_obs in (
+            read_observations_parquet(paths["aff_val"])
+            + read_observations_parquet(paths["hl_val"])
+            + read_observations_parquet(paths["tc_val"])
+            + xsp_val_rows
+            + exp_stab_val_rows
+        ):
+            cls_v = (
+                (v_obs.mhc[0].class_override or v_obs.mhc[0].mhc_class or "I") if v_obs.mhc else "I"
             )
-            if "elut_untyped" in paths
-            else None
+            if str(cls_v).upper() == "II":
+                c2_val_peps.add(v_obs.peptide.upper())
+            else:
+                c1_val_peps.add(v_obs.peptide.upper())
+        for cls_k, entries in (ppv_suite.get("classes") or {}).items():
+            dst_s = c2_val_peps if str(cls_k).upper() == "II" else c1_val_peps
+            for ent in (entries or {}).values():
+                for p_s in ent.get("positives") or ():
+                    dst_s.add(str(p_s).upper())
+        hl_protected = ClassSeparatedProtectedIndex(
+            cls1_peptides=c1_val_peps,
+            cls2_peptides=c2_val_peps,
         )
-        bind_i = _load_pool("bind_i", paths["bind1"])
-        bind_ii = _load_pool("bind_ii", paths["bind2"], max_rows=cap_limits["bind_ii"])
-        tcell_i = _load_pool(
-            "tcell_i", paths["tc1"], max_rows=cap_limits["tcell_i"], curate_tc=True
+        print(
+            f"[v6] Built runtime val-panel embargo for Hitlist v2 release "
+            f"(cls1={len(c1_val_peps):,}, cls2={len(c2_val_peps):,})",
+            flush=True,
         )
-        tcell_ii = _load_pool(
-            "tcell_ii", paths["tc2"], max_rows=cap_limits["tcell_ii"], curate_tc=True
+
+    hl_pp = {
+        "class1_tcell_response": _curate_tc_fn,
+        "class2_tcell_response": _curate_tc_fn,
+        "paired_tcr_recognition": _curate_tc_fn,
+    }
+    _v2_il_holdout_mods: tuple[str, ...] = (
+        "antigen_processing",
+        "yeast_display_binding",
+        "nk_receptor_binding",
+    )
+    t_ctx = time.monotonic()
+    hl_v2_shared_ctx = HitlistV2SharedContext.open(hl_staged_dir)
+    print(
+        f"[v6] Opened shared Hitlist v2 context once in {time.monotonic() - t_ctx:.1f}s "
+        f"(mhc={len(hl_v2_shared_ctx.mhc_by_id):,}, "
+        f"samples={int(hl_v2_shared_ctx.samples_table.num_rows):,}, "
+        f"peptide_mappings={len(hl_v2_shared_ctx.pmap_idx):,})",
+        flush=True,
+    )
+    hl_train = load_hitlist_unified_export(
+        hl_staged_dir,
+        split="train",
+        min_peptide_len=5,
+        enrich_mhc_fn=_enrich_mhc_4d,
+        protected=hl_protected,
+        stream_postprocess=hl_pp,
+        split_policy="presto_canonical_embargo",
+        exclude_mhc_species=("Gallus", "Canis"),
+        exclude_predicted_restriction=bool(exclude_predicted_restriction),
+        max_reference_year=(int(max_reference_year) if int(max_reference_year) > 0 else None),
+        include_unknown_reference_year=bool(include_unknown_reference_year),
+        il_holdout_modalities=_v2_il_holdout_mods,
+        apply_curated_band_intervals=bool(apply_curated_band_intervals),
+        shared_ctx=hl_v2_shared_ctx,
+        cache_dir=pool_cache_dir,
+    )
+    hl_val = load_hitlist_unified_export(
+        hl_staged_dir,
+        split="validation",
+        min_peptide_len=5,
+        enrich_mhc_fn=_enrich_mhc_4d,
+        stream_postprocess=hl_pp,
+        split_policy="presto_canonical_embargo",
+        load_contrasts=True,
+        exclude_predicted_restriction=bool(exclude_predicted_restriction),
+        max_reference_year=(int(max_reference_year) if int(max_reference_year) > 0 else None),
+        include_unknown_reference_year=bool(include_unknown_reference_year),
+        il_holdout_modalities=_v2_il_holdout_mods,
+        apply_curated_band_intervals=bool(apply_curated_band_intervals),
+        shared_ctx=hl_v2_shared_ctx,
+        cache_dir=pool_cache_dir,
+    )
+    for s_k, s_pool in hl_train.streams.items():
+        pool_stats[s_k] = dict(s_pool.stats)
+    pool_cache_written = bool(
+        (hl_train.normalization_receipt or {}).get("disk_cache_written")
+        or (hl_val.normalization_receipt or {}).get("disk_cache_written")
+    )
+
+    elut_i = hl_train.streams.get("class1_elution_ms") or empty_arrow_pool("class1_elution_ms")
+    elut_ii = hl_train.streams.get("class2_elution_ms") or empty_arrow_pool("class2_elution_ms")
+    elut_untyped = (
+        hl_train.streams.get("untyped_elution_ms") if bool(use_untyped_elution_ms) else None
+    )
+    bind_i = hl_train.streams.get("class1_quantitative_affinity") or empty_arrow_pool(
+        "class1_quantitative_affinity"
+    )
+    aff_quant_i = bind_i.view(list(range(len(bind_i))))
+    hl_qual_i = hl_train.streams.get("class1_qualitative_binding")
+    aff_qual_i = (
+        hl_qual_i.view(list(range(len(hl_qual_i))))
+        if (hl_qual_i is not None and len(hl_qual_i) > 0)
+        else empty_arrow_pool("class1_qualitative_binding").view([])
+    )
+    if hl_qual_i is not None and len(hl_qual_i) > 0:
+        qual_bind_i = hl_qual_i
+    bind_ii = hl_train.streams.get("class2_quantitative_affinity") or empty_arrow_pool(
+        "class2_quantitative_affinity"
+    )
+    aff_quant_ii = bind_ii.view(list(range(len(bind_ii))))
+    hl_qual_ii = hl_train.streams.get("class2_qualitative_binding")
+    aff_qual_ii = (
+        hl_qual_ii.view(list(range(len(hl_qual_ii))))
+        if (hl_qual_ii is not None and len(hl_qual_ii) > 0)
+        else empty_arrow_pool("class2_qualitative_binding").view([])
+    )
+    if hl_qual_ii is not None and len(hl_qual_ii) > 0:
+        qual_bind_ii = hl_qual_ii
+    stab_pool_raw = hl_train.streams.get("peptide_mhc_stability")
+    stab_all = list(stab_pool_raw) if stab_pool_raw is not None else []
+    stab_rows = [r for r in stab_all if not is_unit_suspect_stability_row(r)]
+    n_stab_quarantined = len(stab_all) - len(stab_rows)
+    stab_merge_receipt: dict[str, Any] = {
+        "native_input_rows": len(stab_all),
+        "supplement_input_rows": 0,
+        "unit_suspect_quarantined_rows": n_stab_quarantined,
+        "final_clean_rows": len(stab_rows),
+    }
+
+    tcell_i = hl_train.streams.get("class1_tcell_response") or empty_arrow_pool(
+        "class1_tcell_response"
+    )
+    tcell_ii = hl_train.streams.get("class2_tcell_response") or empty_arrow_pool(
+        "class2_tcell_response"
+    )
+    if hl_train.normalization_receipt:
+        print(
+            f"[v6] Hitlist v2 normalization receipt: {hl_train.normalization_receipt}",
+            flush=True,
         )
-        bulk_rows = _load_pool("bulk", paths["bulk"], max_rows=cap_limits["bulk"])
-        mapp_rows = empty_arrow_pool("mapp_proteasome_ms")
-        quant_apc_rows = _load_pool(
-            "quant_apc", paths["quant_apc"], max_rows=cap_limits["quant_apc"]
+    bulk_rows = hl_train.streams.get("bulk_proteomics_digests") or empty_arrow_pool(
+        "bulk_proteomics_digests"
+    )
+    mapp_rows = hl_train.streams.get("mapp_proteasome_ms") or empty_arrow_pool("mapp_proteasome_ms")
+    apc_from_ctr = build_apc_contrast_pool_from_contrasts(
+        hl_train.contrasts_table,
+        mhc_by_id=hl_train.mhc_catalog,
+        mhc_tuple=hl_train.mhc_tuple,
+        id_to_slot=hl_train.mhc_id_to_slot,
+        split="train",
+        protected=hl_protected,
+        max_rows=cap_limits["quant_apc"],
+        split_policy="presto_canonical_embargo",
+        exclude_mhc_species=("Gallus", "Canis"),
+        flank_hydrator=hl_train.flank_hydrator,
+    )
+    apc_val_from_ctr = (
+        build_apc_contrast_pool_from_contrasts(
+            hl_val.contrasts_table,
+            mhc_by_id=hl_val.mhc_catalog,
+            mhc_tuple=hl_val.mhc_tuple,
+            id_to_slot=hl_val.mhc_id_to_slot,
+            split="validation",
+            max_rows=4_096,
+            split_policy="hitlist_native",
+            flank_hydrator=hl_val.flank_hydrator,
+            allow_test_split=False,
         )
-        mech_proc_rows = _load_pool("mech_proc", paths["mech_proc"])
-        apc_contrast_pool = ConcatPoolView([quant_apc_rows, mech_proc_rows])
-        apc_contrast_val = []
-        structural_registers_val = []
-        v16_native_stability_val = []
-        v16_nonoverlap_cls2_ba_val = []
-        _v16_elut_i_va_p = None
-        _v16_elut_ii_va_p = None
-        v16_native_cls1_ba_val = []
-        v16_native_cls2_ba_val = []
-        v16_native_tcell_i_val = []
-        v16_native_tcell_ii_val = []
-        v16_disjoint_tcell_i_val = []
-        v16_disjoint_tcell_ii_val = []
-        cys_gate_binders_val = []
-        q1_proc_train, q1_proc_val = ArrowObservationPool.from_parquet_train_val(
-            paths["q1_cleave"], min_peptide_len=5
+        if hl_val.contrasts_table is not None
+        else None
+    )
+    apc_contrast_val: list[Observation] = (
+        list(apc_val_from_ctr)
+        if (apc_val_from_ctr is not None and len(apc_val_from_ctr) > 0)
+        else []
+    )
+    # Fail closed at Step 0 if any external-SoTA overlap archive wasn't loaded in Hitlist
+    verify_loaded_overlap_sources(
+        hl_staged_dir,
+        (
+            *DISJOINT_CLASS1_ELUTION_EXCL,
+            *DISJOINT_CLASS2_ELUTION_EXCL,
+            *DISJOINT_CLASS2_BA_EXCL,
+            *DISJOINT_CLASS1_TCELL_EXCL,
+            *DISJOINT_CLASS2_TCELL_EXCL,
+        ),
+    )
+
+    structural_registers_val = load_hitlist_v2_structural_registers(
+        hl_staged_dir,
+        splits=("validation",),
+        allow_test_split=False,
+        shared_ctx=hl_v2_shared_ctx,
+    )
+    _v16_stab_va_p = hl_val.streams.get("peptide_mhc_stability")
+    v16_native_stability_val: list[Observation] = (
+        [
+            r
+            for r in _v16_stab_va_p.view(list(range(min(len(_v16_stab_va_p), 8_000))))
+            if not is_unit_suspect_stability_row(r)
+        ]
+        if (_v16_stab_va_p is not None and len(_v16_stab_va_p) > 0)
+        else []
+    )
+    v16_nonoverlap_cls2_ba_val: list[Observation] = extract_nonoverlapping_val_observations(
+        hl_val.streams.get("class2_quantitative_affinity"),
+        excluded_tool_tags=DISJOINT_CLASS2_BA_EXCL,
+        max_rows=4_096,
+    )
+    _a1_va_p = hl_val.streams.get("class1_quantitative_affinity")
+    _a2_va_p = hl_val.streams.get("class2_quantitative_affinity")
+    _v16_elut_i_va_p = hl_val.streams.get("class1_elution_ms")
+    _v16_elut_ii_va_p = hl_val.streams.get("class2_elution_ms")
+    v16_native_cls1_ba_val: list[Observation] = (
+        list(_a1_va_p.view(list(range(min(len(_a1_va_p), 4_096)))))
+        if (_a1_va_p is not None and len(_a1_va_p) > 0)
+        else []
+    )
+    v16_native_cls2_ba_val: list[Observation] = (
+        list(_a2_va_p.view(list(range(min(len(_a2_va_p), 4_096)))))
+        if (_a2_va_p is not None and len(_a2_va_p) > 0)
+        else []
+    )
+
+    def _sample_native_tcell(pool_tc: Any, max_rows: int = 3_000) -> list[Observation]:
+        if pool_tc is None or len(pool_tc) == 0:
+            return []
+        if len(pool_tc) <= max_rows:
+            return list(pool_tc)
+        step_tc = max(1, len(pool_tc) // max_rows)
+        return list(pool_tc.view(list(range(0, len(pool_tc), step_tc))[:max_rows]))
+
+    v16_native_tcell_i_val: list[Observation] = _sample_native_tcell(
+        hl_val.streams.get("class1_tcell_response"), max_rows=3_000
+    )
+    v16_native_tcell_ii_val: list[Observation] = _sample_native_tcell(
+        hl_val.streams.get("class2_tcell_response"), max_rows=3_000
+    )
+    v16_disjoint_tcell_i_val: list[Observation] = extract_nonoverlapping_val_observations(
+        hl_val.streams.get("class1_tcell_response"),
+        excluded_tool_tags=DISJOINT_CLASS1_TCELL_EXCL,
+        max_rows=4_096,
+    )
+    v16_disjoint_tcell_ii_val: list[Observation] = extract_nonoverlapping_val_observations(
+        hl_val.streams.get("class2_tcell_response"),
+        excluded_tool_tags=DISJOINT_CLASS2_TCELL_EXCL,
+        max_rows=8_192,
+    )
+    if (
+        v16_native_stability_val
+        or v16_nonoverlap_cls2_ba_val
+        or v16_native_cls1_ba_val
+        or v16_native_tcell_i_val
+    ):
+        print(
+            f"[v6] Hitlist native Large-N val panels staged: "
+            f"cls1_ba={len(v16_native_cls1_ba_val):,} "
+            f"cls2_ba={len(v16_native_cls2_ba_val):,} "
+            f"nonoverlap_cls2_ba={len(v16_nonoverlap_cls2_ba_val):,} (0% NetMHCIIpan4.3) "
+            f"stability={len(v16_native_stability_val):,} "
+            f"tcell_I={len(v16_native_tcell_i_val):,} "
+            f"tcell_II={len(v16_native_tcell_ii_val):,}",
+            flush=True,
         )
-        gc.collect()
-        b1_eps = bind_i.column_pylist("endpoint")
-        b2_eps = bind_ii.column_pylist("endpoint")
-        aff_quant_i = bind_i.view([i for i, ep in enumerate(b1_eps) if ep in _aff_q_eps])
-        aff_qual_i = bind_i.view([i for i, ep in enumerate(b1_eps) if ep == "qualitative_binding"])
-        aff_quant_ii = bind_ii.view([i for i, ep in enumerate(b2_eps) if ep in _aff_q_eps])
-        aff_qual_ii = bind_ii.view(
-            [i for i, ep in enumerate(b2_eps) if ep == "qualitative_binding"]
-        )
-        stab_all = list(bind_i.view([i for i, ep in enumerate(b1_eps) if ep in _stab_eps])) + list(
-            bind_ii.view([i for i, ep in enumerate(b2_eps) if ep in _stab_eps])
-        )
-        stab_rows = [r for r in stab_all if not is_unit_suspect_stability_row(r)]
-        n_stab_quarantined = len(stab_all) - len(stab_rows)
-        stab_merge_receipt: dict[str, Any] = {
-            "native_input_rows": len(stab_all),
-            "supplement_input_rows": 0,
-            "supplement_kept_rows": 0,
-            "supplement_duplicates_dropped": 0,
-            "duplicates_dropped_by_reason": {
-                "exact_record_identity": 0,
-                "canonical_assay_iri": 0,
-            },
-            "merged_before_quarantine_rows": len(stab_all),
-            "dropped_observation_ids_sample": [],
-            "unit_suspect_quarantined_rows": n_stab_quarantined,
-            "final_clean_rows": len(stab_rows),
-        }
+    cys_gate_binders_val: list[Observation] = []
+    if _a1_va_p is not None and len(_a1_va_p) > 0:
+        _cys_cand = [
+            r
+            for r in _a1_va_p.view(list(range(min(len(_a1_va_p), 20_000))))
+            if r.value is not None
+            and float(r.value) <= 500.0
+            and r.qualifier in ("=", "<", "<=")
+            and r.mhc
+        ]
+        cys_gate_binders_val = _cys_cand[:2_000]
+    quant_apc_rows = (
+        apc_from_ctr
+        if (apc_from_ctr is not None and len(apc_from_ctr) > 0)
+        else empty_arrow_pool("apc_perturbation_contrasts")
+    )
+    mech_proc_rows = empty_arrow_pool("mechanistic_processing")
+    apc_contrast_pool = ConcatPoolView([quant_apc_rows, mech_proc_rows])
+
+    q1_proc_train = hl_train.streams.get("antigen_processing_cleavage") or empty_arrow_pool(
+        "antigen_processing_cleavage"
+    )
+    q1_va_pool = hl_val.streams.get("antigen_processing_cleavage")
+    q1_proc_val = (
+        list(q1_va_pool.view(list(range(min(len(q1_va_pool), 16_000)))))
+        if q1_va_pool is not None
+        else []
+    )
+    gc.collect()
 
     # Stratify every output sub-family so EVERY minibatch supervises all heads cleanly
     def _group_buckets(rows_in: list[Observation], key_fn: Any) -> list[list[Observation]]:
@@ -1758,15 +1392,9 @@ def run_presto_v6(
         *tcell_i.group_views_by_key(_tcell_paired_key),
         *tcell_ii.group_views_by_key(_tcell_paired_key),
     ]
-    if use_hitlist_4table and hl_train is not None:
-        hl_paired_pool = hl_train.streams.get("paired_tcr_recognition")
-        if hl_paired_pool is not None and len(hl_paired_pool) > 0:
-            tc_paired_parts.append(hl_paired_pool)
-        if not tc_paired_parts:
-            for s_k in ("supp_tc1", "supp_tc2"):
-                if s_k in paths:
-                    sp_tc = _load_pool(s_k, paths[s_k], curate_tc=True)
-                    tc_paired_parts.extend(sp_tc.group_views_by_key(_tcell_paired_key))
+    hl_paired_pool = hl_train.streams.get("paired_tcr_recognition")
+    if hl_paired_pool is not None and len(hl_paired_pool) > 0:
+        tc_paired_parts.append(hl_paired_pool)
     tc_paired_rows = ConcatPoolView(tc_paired_parts)
     q1_buckets: list[Sequence[Observation]] = list(
         q1_proc_train.group_views_by_key(
@@ -1813,18 +1441,6 @@ def run_presto_v6(
     w10_qabund_buckets: list[Sequence[Observation]] = []
     w10_qabund_val: list[Observation] = []
 
-    def _split_obs_parquet(
-        key: str, max_tr: int | None = None, max_val: int | None = None
-    ) -> tuple[ArrowObservationPool, list[Observation]]:
-        return ArrowObservationPool.from_parquet_train_val(
-            paths[key],
-            min_peptide_len=5,
-            max_train=max_tr,
-            max_val=max_val,
-            rng=rng,
-            enrich_mhc_fn=_enrich_mhc_4d,
-        )
-
     def _cap_val_obs(pool_v: ArrowObservationPool | None, cap_n: int | None) -> list[Observation]:
         if pool_v is None or len(pool_v) == 0:
             return []
@@ -1832,111 +1448,67 @@ def run_presto_v6(
             return list(pool_v.view(list(range(cap_n))))
         return list(pool_v)
 
-    if use_hitlist_4table and hl_train is not None and hl_val is not None:
-        w10_yv_cap = 6_000 if very_tight_ram else (12_000 if tight_ram else None)
-        y_tr = hl_train.streams.get("yeast_display_binding") or empty_arrow_pool(
-            "yeast_display_binding"
-        )
-        w10_yeast_val = _cap_val_obs(hl_val.streams.get("yeast_display_binding"), w10_yv_cap)
-        if len(y_tr) > 0:
-            w10_yeast_buckets = (
-                list(
-                    y_tr.group_views_by_columns(("source", "run_group_id", "unit", "first_mhc_id"))
-                )
-                if all(
-                    y_tr.has_column(c) for c in ("source", "run_group_id", "unit", "first_mhc_id")
-                )
-                else (
-                    list(y_tr.group_views_by_columns(("source", "first_mhc_id", "qualifier")))
-                    if y_tr.has_column("first_mhc_id")
-                    else list(
-                        y_tr.group_views_by_key(
-                            lambda _i, d: (
-                                str(d.get("source") or ""),
-                                str((d.get("provenance") or {}).get("run_group_id") or ""),
-                                str(d.get("unit") or ""),
-                                str((d.get("mhc_ids") or [None])[0])
-                                if "mhc_ids" in d
-                                else (str((d.get("mhc") or [{}])[0].get("groove1", ""))[:16]),
-                            )
+    w10_yv_cap = 6_000 if very_tight_ram else (12_000 if tight_ram else None)
+    y_tr = hl_train.streams.get("yeast_display_binding") or empty_arrow_pool(
+        "yeast_display_binding"
+    )
+    w10_yeast_val = _cap_val_obs(hl_val.streams.get("yeast_display_binding"), w10_yv_cap)
+    if len(y_tr) > 0:
+        w10_yeast_buckets = (
+            list(y_tr.group_views_by_columns(("source", "run_group_id", "unit", "first_mhc_id")))
+            if all(y_tr.has_column(c) for c in ("source", "run_group_id", "unit", "first_mhc_id"))
+            else (
+                list(y_tr.group_views_by_columns(("source", "first_mhc_id", "qualifier")))
+                if y_tr.has_column("first_mhc_id")
+                else list(
+                    y_tr.group_views_by_key(
+                        lambda _i, d: (
+                            str(d.get("source") or ""),
+                            str((d.get("provenance") or {}).get("run_group_id") or ""),
+                            str(d.get("unit") or ""),
+                            str((d.get("mhc_ids") or [None])[0])
+                            if "mhc_ids" in d
+                            else (str((d.get("mhc") or [{}])[0].get("groove1", ""))[:16]),
                         )
                     )
                 )
             )
-        m_tr = hl_train.streams.get("ms1_detectability") or empty_arrow_pool("ms1_detectability")
-        w10_ms1_val = _cap_val_obs(hl_val.streams.get("ms1_detectability"), 12_000)
-        if len(m_tr) > 0:
-            m_vals = m_tr.column_numpy("value", dtype=np.float64)
-            m_fin = np.isfinite(m_vals)
-            w10_ms1_pos = m_tr.filter_view(m_fin & (m_vals >= 0.5))
-            w10_ms1_neg = m_tr.filter_view(m_fin & (m_vals < 0.5))
-        nk_tr = hl_train.streams.get("nk_receptor_binding") or empty_arrow_pool(
-            "nk_receptor_binding"
         )
-        w10_nk_val = _cap_val_obs(hl_val.streams.get("nk_receptor_binding"), 12_000)
-        if len(nk_tr) > 0:
-            w10_nk_buckets = (
-                list(nk_tr.group_views_by_columns(("source", "run_group_id", "endpoint")))
-                if nk_tr.has_column("run_group_id")
-                else list(nk_tr.group_views_by_columns(("source", "endpoint")))
-            )
-        # When Wave 11 run-grouped qMS buckets are active on Hitlist 4-table/v2, keep
-        # w10_qabund_buckets empty so quantitative_ms_abundance is owned by ONE unified
-        # run-grouped pool (no duplicate bucketing, RAM, or double-counted epoch projections).
-        qa_tr = hl_train.streams.get("quantitative_ms_abundance") or empty_arrow_pool(
-            "quantitative_ms_abundance"
-        )
-        if not use_wave11_shards:
-            w10_qabund_val = _cap_val_obs(hl_val.streams.get("quantitative_ms_abundance"), 12_000)
-            if len(qa_tr) > 0:
-                w10_qabund_buckets = list(qa_tr.group_views_by_columns(("source", "endpoint")))
-        print(
-            f"[v6] Hitlist 4-table Wave 10 pools loaded: "
-            f"yeast={len(y_tr):,}/{len(w10_yeast_val):,} ({len(w10_yeast_buckets)} strata) "
-            f"ms1_pos/neg={len(w10_ms1_pos):,}/{len(w10_ms1_neg):,} (val={len(w10_ms1_val):,}) "
-            f"nk={len(nk_tr):,}/{len(w10_nk_val):,} "
-            f"qabund_w10={len(w10_qabund_buckets)}b/{len(w10_qabund_val):,} "
-            f"(qms_total={len(qa_tr):,}, run_grouped_via_w11={bool(use_wave11_shards)})",
-            flush=True,
-        )
-    elif use_wave10_shards:
-        w10_y_cap = (
-            35_000
-            if very_tight_ram
-            else (100_000 if tight_ram else (200_000 if not high_ram else None))
-        )
-        w10_yv_cap = 6_000 if very_tight_ram else (12_000 if tight_ram else None)
-        y_tr, w10_yeast_val = _split_obs_parquet("w10_yeast", max_tr=w10_y_cap, max_val=w10_yv_cap)
-        w10_yeast_buckets = list(
-            y_tr.group_views_by_key(
-                lambda _i, d: (
-                    str(d.get("source") or ""),
-                    str((d.get("mhc_ids") or [None])[0])
-                    if "mhc_ids" in d
-                    else (str((d.get("mhc") or [{}])[0].get("groove1", ""))[:16]),
-                    str(d.get("qualifier") or ""),
-                )
-            )
-        )
-        m_tr, w10_ms1_val = _split_obs_parquet("w10_ms1")
+    m_tr = hl_train.streams.get("ms1_detectability") or empty_arrow_pool("ms1_detectability")
+    w10_ms1_val = _cap_val_obs(hl_val.streams.get("ms1_detectability"), 12_000)
+    if len(m_tr) > 0:
         m_vals = m_tr.column_numpy("value", dtype=np.float64)
         m_fin = np.isfinite(m_vals)
         w10_ms1_pos = m_tr.filter_view(m_fin & (m_vals >= 0.5))
         w10_ms1_neg = m_tr.filter_view(m_fin & (m_vals < 0.5))
-        nk_tr, w10_nk_val = _split_obs_parquet("w10_nk")
-        w10_nk_buckets = list(nk_tr.group_views_by_columns(("source", "endpoint")))
-        qa_tr, w10_qabund_val = _split_obs_parquet("w10_qabund")
-        w10_qabund_buckets = list(qa_tr.group_views_by_columns(("source", "endpoint")))
-        print(
-            f"[v6] Wave 10 holistic pools loaded: "
-            f"yeast={len(y_tr):,}/{len(w10_yeast_val):,} ({len(w10_yeast_buckets)} strata) "
-            f"ms1_pos/neg={len(w10_ms1_pos):,}/{len(w10_ms1_neg):,} (val={len(w10_ms1_val):,}) "
-            f"nk={len(nk_tr):,}/{len(w10_nk_val):,} "
-            f"qabund={len(qa_tr):,}/{len(w10_qabund_val):,}",
-            flush=True,
+    nk_tr = hl_train.streams.get("nk_receptor_binding") or empty_arrow_pool("nk_receptor_binding")
+    w10_nk_val = _cap_val_obs(hl_val.streams.get("nk_receptor_binding"), 12_000)
+    if len(nk_tr) > 0:
+        w10_nk_buckets = (
+            list(nk_tr.group_views_by_columns(("source", "run_group_id", "endpoint")))
+            if nk_tr.has_column("run_group_id")
+            else list(nk_tr.group_views_by_columns(("source", "endpoint")))
         )
+    # Keep w10_qabund_buckets empty when run-grouped qMS buckets are active so
+    # quantitative_ms_abundance is owned by ONE unified run-grouped pool.
+    qa_tr = hl_train.streams.get("quantitative_ms_abundance") or empty_arrow_pool(
+        "quantitative_ms_abundance"
+    )
+    if not use_wave11_shards:
+        w10_qabund_val = _cap_val_obs(hl_val.streams.get("quantitative_ms_abundance"), 12_000)
+        if len(qa_tr) > 0:
+            w10_qabund_buckets = list(qa_tr.group_views_by_columns(("source", "endpoint")))
+    print(
+        f"[v6] Hitlist v2 holistic pools loaded: "
+        f"yeast={len(y_tr):,}/{len(w10_yeast_val):,} ({len(w10_yeast_buckets)} strata) "
+        f"ms1_pos/neg={len(w10_ms1_pos):,}/{len(w10_ms1_neg):,} (val={len(w10_ms1_val):,}) "
+        f"nk={len(nk_tr):,}/{len(w10_nk_val):,} "
+        f"qabund_w10={len(w10_qabund_buckets)}b/{len(w10_qabund_val):,} "
+        f"(qms_total={len(qa_tr):,}, run_grouped_via_w11={bool(use_wave11_shards)})",
+        flush=True,
+    )
 
-    # Pre-split each Wave 11 run bucket into (full_view, obs_view, lod_view) -> 0 full-bucket scans!
+    # Pre-split each quantitative MS run bucket into (full_view, obs_view, lod_view)
     w11_run_buckets: list[tuple[ArrowPoolView, ArrowPoolView, ArrowPoolView]] = []
     w11_val_obs: list[Observation] = []
     w11_phys_buckets: list[ArrowPoolView] = []
@@ -1945,230 +1517,140 @@ def run_presto_v6(
     w11_phys_val: list[Observation] = []
     w11_diadda_train: list[tuple[str, float]] = []
     w11_diadda_val: list[tuple[str, float]] = []
-    if use_hitlist_4table and hl_train is not None and hl_val is not None:
-        w11_va_cap = 6_000 if very_tight_ram else (12_000 if tight_ram else 24_000)
-        w11_tr = hl_train.streams.get("quantitative_ms_abundance") or empty_arrow_pool(
-            "quantitative_ms_abundance"
-        )
-        w11_val_obs = _cap_val_obs(hl_val.streams.get("quantitative_ms_abundance"), w11_va_cap)
-        if len(w11_tr) > 0:
-            w11_quals = w11_tr.column_pylist("qualifier")
-            w11_views = (
-                w11_tr.group_views_by_columns(("source", "run_group_id"), min_bucket_size=4)
-                if w11_tr.has_column("run_group_id")
-                else w11_tr.group_views_by_key(
-                    lambda _i, d: (
-                        str(d.get("source") or ""),
-                        str(
-                            (d.get("provenance") or {}).get("run_group_id") or d.get("source") or ""
-                        ),
-                    ),
-                    min_bucket_size=4,
-                )
-            )
-            for rb in w11_views:
-                r_idxs = rb._raw_indices
-                obs_i = np.asarray(
-                    [i for i in r_idxs.tolist() if w11_quals[i] == "="], dtype=np.int32
-                )
-                lod_i = np.asarray(
-                    [i for i in r_idxs.tolist() if w11_quals[i] != "="], dtype=np.int32
-                )
-                w11_run_buckets.append(
-                    (rb, ArrowPoolView(w11_tr, obs_i), ArrowPoolView(w11_tr, lod_i))
-                )
-        rt_pool = hl_train.streams.get("ms_retention_time")
-        im_pool = hl_train.streams.get("ms_ion_mobility")
-        if rt_pool is not None and len(rt_pool) > 0:
-            w11_rt_buckets = (
-                rt_pool.group_views_by_columns(("source", "run_group_id"), min_bucket_size=4)
-                if rt_pool.has_column("run_group_id")
-                else rt_pool.group_views_by_key(
-                    lambda _i, d: (
-                        str(d.get("source") or ""),
-                        str(
-                            (d.get("provenance") or {}).get("run_group_id") or d.get("source") or ""
-                        ),
-                    ),
-                    min_bucket_size=4,
-                )
-            )
-        if im_pool is not None and len(im_pool) > 0:
-            w11_im_buckets = (
-                im_pool.group_views_by_columns(("source", "run_group_id"), min_bucket_size=4)
-                if im_pool.has_column("run_group_id")
-                else im_pool.group_views_by_key(
-                    lambda _i, d: (
-                        str(d.get("source") or ""),
-                        str(
-                            (d.get("provenance") or {}).get("run_group_id") or d.get("source") or ""
-                        ),
-                    ),
-                    min_bucket_size=4,
-                )
-            )
-        w11_phys_buckets = list(w11_rt_buckets) + list(w11_im_buckets)
-        phys_v_cap = 4_000 if very_tight_ram else 24_000
-        w11_phys_val = _cap_val_obs(hl_val.streams.get("ms_retention_time"), phys_v_cap) + (
-            _cap_val_obs(hl_val.streams.get("ms_ion_mobility"), phys_v_cap)
-        )
-        w11_phys_val_src = "hitlist_native"
-        if not w11_phys_val:
-            try:
-                _w11_fb_path = _fetch(
-                    f"{eff_wave11_vol_dir}/wave11_ms_physics_observations.parquet",
-                    None,
-                )
-                w11_phys_val = _load_wave11_phys_val_fallback(
-                    _w11_fb_path,
-                    max_val=phys_v_cap * 2,
-                )
-                if w11_phys_val:
-                    w11_phys_val_src = "wave11_canonical_val_fallback"
-            except Exception as exc:  # noqa: BLE001
-                print(
-                    f"[v6] Note: Wave 11 RT/IM val fallback unavailable ({exc})",
-                    flush=True,
-                )
-        w11_diadda_train = extract_dia_vs_dda_pairs_from_contrasts(
-            hl_train.contrasts_table,
-            split="train",
-            protected=hl_protected,
-            split_policy="presto_canonical_embargo",
-        )
-        hl_val_ctr = hl_val.contrasts_table if hl_val is not None else None
-        # Fail fast if any validation DIA/DDA comparison references a training qMS row (#271)
-        _w11_tr_store_tbl = getattr(getattr(w11_tr, "_row_store", None), "_table", None)
-        if (
-            _w11_tr_store_tbl is not None
-            and "observation_id" in _w11_tr_store_tbl.schema.names
-            and int(_w11_tr_store_tbl.num_rows) > 0
-        ):
-            _tr_obs_ids = _w11_tr_store_tbl["observation_id"].to_pylist()
-            assert_no_cross_partition_contrast_leaks(
-                _tr_obs_ids,
-                hl_train.contrasts_table,
-                contrast_split="validation",
-                contrast_types=("dia_vs_dda",),
-                split_policy="presto_canonical_embargo",
-                protected=hl_protected,
-            )
-            if hl_val_ctr is not None:
-                assert_no_cross_partition_contrast_leaks(
-                    _tr_obs_ids,
-                    hl_val_ctr,
-                    contrast_split="validation",
-                    contrast_types=("dia_vs_dda",),
-                    split_policy="hitlist_native",
-                )
-        w11_diadda_val_src = "hitlist_native"
-        w11_diadda_val = (
-            extract_dia_vs_dda_pairs_from_contrasts(
-                hl_val_ctr,
-                split="validation",
-                split_policy="hitlist_native",
-                allow_test_split=False,
-            )
-            if hl_val_ctr is not None
-            else []
-        )
-        if not w11_diadda_val:
-            w11_diadda_val_src = "presto_canonical_embargo"
-            w11_diadda_val = extract_dia_vs_dda_pairs_from_contrasts(
-                hl_train.contrasts_table,
-                split="validation",
-                split_policy="presto_canonical_embargo",
-            )
-        # Release validation export & 4M-row contrasts table now that all extracts are built
-        hl_val = None
-        hl_train.contrasts_table = None
-        gc.collect()
-        print(
-            f"[v6] Hitlist 4-table Wave 11 pools loaded: "
-            f"run_obs={len(w11_tr):,}/{len(w11_val_obs):,} ({len(w11_run_buckets)} runs>=4) "
-            f"rt_runs={len(w11_rt_buckets)} im_runs={len(w11_im_buckets)} "
-            f"(phys_val={len(w11_phys_val):,} [{w11_phys_val_src}]) "
-            f"paired_dia_vs_dda={len(w11_diadda_train):,}/{len(w11_diadda_val):,} "
-            f"[{w11_diadda_val_src}]",
-            flush=True,
-        )
-    elif use_wave11_shards:
-        w11_tr_cap = (
-            40_000
-            if very_tight_ram
-            else (120_000 if tight_ram else (250_000 if not high_ram else None))
-        )
-        w11_va_cap = 6_000 if very_tight_ram else (12_000 if tight_ram else 24_000)
-        w11_tr, w11_val_obs = _split_obs_parquet("w11_obs", max_tr=w11_tr_cap, max_val=w11_va_cap)
+    w11_va_cap = 6_000 if very_tight_ram else (12_000 if tight_ram else 24_000)
+    w11_tr = hl_train.streams.get("quantitative_ms_abundance") or empty_arrow_pool(
+        "quantitative_ms_abundance"
+    )
+    w11_val_obs = _cap_val_obs(hl_val.streams.get("quantitative_ms_abundance"), w11_va_cap)
+    if len(w11_tr) > 0:
         w11_quals = w11_tr.column_pylist("qualifier")
-        for rb in w11_tr.group_views_by_key(
-            lambda _i, d: (
-                str(d.get("source") or ""),
-                str((d.get("provenance") or {}).get("run_group_id") or d.get("source") or ""),
-            ),
-            min_bucket_size=4,
-        ):
+        w11_views = (
+            w11_tr.group_views_by_columns(("source", "run_group_id"), min_bucket_size=4)
+            if w11_tr.has_column("run_group_id")
+            else w11_tr.group_views_by_key(
+                lambda _i, d: (
+                    str(d.get("source") or ""),
+                    str((d.get("provenance") or {}).get("run_group_id") or d.get("source") or ""),
+                ),
+                min_bucket_size=4,
+            )
+        )
+        for rb in w11_views:
             r_idxs = rb._raw_indices
             obs_i = np.asarray([i for i in r_idxs.tolist() if w11_quals[i] == "="], dtype=np.int32)
             lod_i = np.asarray([i for i in r_idxs.tolist() if w11_quals[i] != "="], dtype=np.int32)
             w11_run_buckets.append((rb, ArrowPoolView(w11_tr, obs_i), ArrowPoolView(w11_tr, lod_i)))
-        try:
-            paths["w11_phys"] = _fetch(
-                f"{eff_wave11_vol_dir}/wave11_ms_physics_observations.parquet", None
-            )
-            wp_tr, w11_phys_val = _split_obs_parquet(
-                "w11_phys",
-                max_tr=(
-                    None
-                    if is_uncapped
-                    else (30_000 if very_tight_ram else (60_000 if tight_ram else 120_000))
-                ),
-                max_val=8_000 if very_tight_ram else 48_000,
-            )
-            w11_phys_buckets = wp_tr.group_views_by_key(
+    rt_pool = hl_train.streams.get("ms_retention_time")
+    im_pool = hl_train.streams.get("ms_ion_mobility")
+    if rt_pool is not None and len(rt_pool) > 0:
+        w11_rt_buckets = (
+            rt_pool.group_views_by_columns(("source", "run_group_id"), min_bucket_size=4)
+            if rt_pool.has_column("run_group_id")
+            else rt_pool.group_views_by_key(
                 lambda _i, d: (
                     str(d.get("source") or ""),
                     str((d.get("provenance") or {}).get("run_group_id") or d.get("source") or ""),
-                    str(d.get("endpoint") or ""),
                 ),
                 min_bucket_size=4,
             )
-            w11_rt_buckets = [
-                b
-                for b in w11_phys_buckets
-                if b.first_column_value("endpoint") == "ms_quantity:retention_time"
-            ]
-            w11_im_buckets = [
-                b
-                for b in w11_phys_buckets
-                if b.first_column_value("endpoint") == "ms_quantity:ion_mobility"
-            ]
-        except Exception as exc:  # noqa: BLE001
-            print(f"[v6] Note: Wave 11 MS physics shard optional/unavailable ({exc})", flush=True)
-        dd_tbl = pq.read_table(paths["w11_diadda"], columns=["peptide", "delta_centered", "split"])
-        dd_by_tr: dict[str, list[float]] = {}
-        dd_by_va: dict[str, list[float]] = {}
-        for pep_d, del_d, sp_d in zip(
-            dd_tbl.column("peptide").to_pylist(),
-            dd_tbl.column("delta_centered").to_pylist(),
-            dd_tbl.column("split").to_pylist(),
-            strict=True,
-        ):
-            if pep_d is None or del_d is None or not math.isfinite(float(del_d)):
-                continue
-            if sp_d == "train":
-                dd_by_tr.setdefault(str(pep_d), []).append(float(del_d))
-            elif sp_d == "validation":
-                dd_by_va.setdefault(str(pep_d), []).append(float(del_d))
-        w11_diadda_train = [(p, float(np.median(vs))) for p, vs in sorted(dd_by_tr.items()) if vs]
-        w11_diadda_val = [(p, float(np.median(vs))) for p, vs in sorted(dd_by_va.items()) if vs]
-        print(
-            f"[v6] Wave 11 DIA/DDA pools loaded: "
-            f"run_obs={len(w11_tr):,}/{len(w11_val_obs):,} ({len(w11_run_buckets)} runs>=4) "
-            f"ms_phys_runs={len(w11_phys_buckets)} (val={len(w11_phys_val):,}) "
-            f"paired_dia_vs_dda={len(w11_diadda_train):,}/{len(w11_diadda_val):,}",
-            flush=True,
         )
+    if im_pool is not None and len(im_pool) > 0:
+        w11_im_buckets = (
+            im_pool.group_views_by_columns(("source", "run_group_id"), min_bucket_size=4)
+            if im_pool.has_column("run_group_id")
+            else im_pool.group_views_by_key(
+                lambda _i, d: (
+                    str(d.get("source") or ""),
+                    str((d.get("provenance") or {}).get("run_group_id") or d.get("source") or ""),
+                ),
+                min_bucket_size=4,
+            )
+        )
+    w11_phys_buckets = list(w11_rt_buckets) + list(w11_im_buckets)
+    phys_v_cap = 4_000 if very_tight_ram else 24_000
+    w11_phys_val = _cap_val_obs(hl_val.streams.get("ms_retention_time"), phys_v_cap) + (
+        _cap_val_obs(hl_val.streams.get("ms_ion_mobility"), phys_v_cap)
+    )
+    w11_phys_val_src = "hitlist_native"
+    if not w11_phys_val:
+        try:
+            _w11_fb_path = _fetch(
+                f"{WAVE11_VOL_DIR}/wave11_ms_physics_observations.parquet",
+                None,
+            )
+            w11_phys_val = _load_wave11_phys_val_fallback(
+                _w11_fb_path,
+                max_val=phys_v_cap * 2,
+            )
+            if w11_phys_val:
+                w11_phys_val_src = "wave11_canonical_val_fallback"
+        except Exception as exc:  # noqa: BLE001
+            print(
+                f"[v6] Note: Wave 11 RT/IM val fallback unavailable ({exc})",
+                flush=True,
+            )
+    w11_diadda_train = extract_dia_vs_dda_pairs_from_contrasts(
+        hl_train.contrasts_table,
+        split="train",
+        protected=hl_protected,
+        split_policy="presto_canonical_embargo",
+    )
+    hl_val_ctr = hl_val.contrasts_table
+    # Fail fast if any validation DIA/DDA comparison references a training qMS row (#271)
+    _w11_tr_store_tbl = getattr(getattr(w11_tr, "_row_store", None), "_table", None)
+    if (
+        _w11_tr_store_tbl is not None
+        and "observation_id" in _w11_tr_store_tbl.schema.names
+        and int(_w11_tr_store_tbl.num_rows) > 0
+    ):
+        _tr_obs_ids = _w11_tr_store_tbl["observation_id"].to_pylist()
+        assert_no_cross_partition_contrast_leaks(
+            _tr_obs_ids,
+            hl_train.contrasts_table,
+            contrast_split="validation",
+            contrast_types=("dia_vs_dda",),
+            split_policy="presto_canonical_embargo",
+            protected=hl_protected,
+        )
+        if hl_val_ctr is not None:
+            assert_no_cross_partition_contrast_leaks(
+                _tr_obs_ids,
+                hl_val_ctr,
+                contrast_split="validation",
+                contrast_types=("dia_vs_dda",),
+                split_policy="hitlist_native",
+            )
+    w11_diadda_val_src = "hitlist_native"
+    w11_diadda_val = (
+        extract_dia_vs_dda_pairs_from_contrasts(
+            hl_val_ctr,
+            split="validation",
+            split_policy="hitlist_native",
+            allow_test_split=False,
+        )
+        if hl_val_ctr is not None
+        else []
+    )
+    if not w11_diadda_val:
+        w11_diadda_val_src = "presto_canonical_embargo"
+        w11_diadda_val = extract_dia_vs_dda_pairs_from_contrasts(
+            hl_train.contrasts_table,
+            split="validation",
+            split_policy="presto_canonical_embargo",
+        )
+    # Release validation export & contrasts table now that all extracts are built
+    hl_val = None
+    hl_train.contrasts_table = None
+    gc.collect()
+    print(
+        f"[v6] Hitlist v2 MS physics & qMS pools loaded: "
+        f"run_obs={len(w11_tr):,}/{len(w11_val_obs):,} ({len(w11_run_buckets)} runs>=4) "
+        f"rt_runs={len(w11_rt_buckets)} im_runs={len(w11_im_buckets)} "
+        f"(phys_val={len(w11_phys_val):,} [{w11_phys_val_src}]) "
+        f"paired_dia_vs_dda={len(w11_diadda_train):,}/{len(w11_diadda_val):,} "
+        f"[{w11_diadda_val_src}]",
+        flush=True,
+    )
 
     from presto.training.indirect_ms_intensity import IndirectMSIntensityConfig
 
@@ -2556,13 +2038,11 @@ def run_presto_v6(
                 flush=True,
             )
         else:
-            crys_rel_uni = f"{eff_corpus_vol_dir}/crystal-registers-v41.jsonl.gz"
             crys_rel = (
                 "2026-11-30_1500_antigravity_presto-omni-v41-corpus-refresh"
                 "/prepared/crystal-registers-v41.jsonl.gz"
             )
             crys_candidates = [
-                mounted_vol / crys_rel_uni,
                 mounted_vol / crys_rel,
                 Path("artifacts/2026-12-13_wave10-holistic-hitlist/crystal-registers-v41.jsonl.gz"),
             ]
@@ -2570,16 +2050,13 @@ def run_presto_v6(
                 crys_candidates.insert(0, local_root / "crystal-registers-v41.jsonl.gz")
             cp_found = next((p for p in crys_candidates if p.is_file()), None)
             if cp_found is None:
-                for rel_try in (crys_rel_uni, crys_rel):
-                    try:
-                        cp_found = _fetch(rel_try)
-                        if cp_found.is_file():
-                            break
-                    except Exception as exc:
-                        print(
-                            f"[v6] Warning: could not fetch crystal registers {rel_try} ({exc})",
-                            flush=True,
-                        )
+                try:
+                    cp_found = _fetch(crys_rel)
+                except Exception as exc:
+                    print(
+                        f"[v6] Warning: could not fetch crystal registers {crys_rel} ({exc})",
+                        flush=True,
+                    )
             if cp_found is not None and cp_found.is_file():
                 crystal_rows = [
                     replace(r, mhc=tuple(_enrich_mhc_4d(m) for m in r.mhc)) if r.mhc else r
@@ -2590,11 +2067,7 @@ def run_presto_v6(
                     flush=True,
                 )
 
-    hl_train_cache_tag = (
-        str((hl_train.normalization_receipt or {}).get("disk_cache_key") or "")
-        if (use_hitlist_4table and hl_train is not None)
-        else ""
-    )
+    hl_train_cache_tag = str((hl_train.normalization_receipt or {}).get("disk_cache_key") or "")
     nested_sampler: ArrowNestedSetSampler | None = None
     if float(nested_consistency_weight) > 0.0:
         t_ns = time.monotonic()
@@ -2708,14 +2181,10 @@ def run_presto_v6(
             f"ClsII={qad_sampler_ii.counts if qad_sampler_ii is not None else 'off'}",
             flush=True,
         )
-    if (
-        pool_cache_dir is not None
-        and use_hitlist_4table
-        and (
-            bool(locals().get("pool_cache_written", False))
-            or bool(locals().get("ns_src", "") == "built")
-            or any("built" in s for s in locals().get("qad_srcs", ()))
-        )
+    if pool_cache_dir is not None and (
+        bool(locals().get("pool_cache_written", False))
+        or bool(locals().get("ns_src", "") == "built")
+        or any("built" in s for s in locals().get("qad_srcs", ()))
     ):
         _sync_cache_dir(pool_cache_dir)
 
@@ -2728,7 +2197,7 @@ def run_presto_v6(
         td_arg = str(teacher_distill_shard).strip()
         td_path = Path(td_arg)
         if not td_path.is_file():
-            td_cands = [mounted_vol / td_arg, mounted_vol / f"{eff_corpus_vol_dir}/{td_arg}"]
+            td_cands = [mounted_vol / td_arg, hl_staged_dir / td_arg]
             if local_root is not None:
                 td_cands.insert(0, local_root / td_arg)
             td_found = next((p for p in td_cands if p.is_file()), None)
@@ -2788,9 +2257,9 @@ def run_presto_v6(
             cyclic=bool(cyclic_epoch_sampling),
             seed=int(seed) + 101,
         )
-        if aff_li_div.num_buckets == 0 and supp_bind_i is not None:
+        if aff_li_div.num_buckets == 0 and qual_bind_i is not None:
             _, aff_li_div = build_binding_diversity_samplers(
-                supp_bind_i,
+                qual_bind_i,
                 quant_endpoints=_aff_q_eps,
                 power=p_pow,
                 exogenous_only=exo_only,
@@ -2805,9 +2274,9 @@ def run_presto_v6(
             cyclic=bool(cyclic_epoch_sampling),
             seed=int(seed) + 202,
         )
-        if aff_lii_div.num_buckets == 0 and supp_bind_ii is not None:
+        if aff_lii_div.num_buckets == 0 and qual_bind_ii is not None:
             _, aff_lii_div = build_binding_diversity_samplers(
-                supp_bind_ii,
+                qual_bind_ii,
                 quant_endpoints=_aff_q_eps,
                 power=p_pow,
                 exogenous_only=exo_only,
@@ -3108,7 +2577,7 @@ def run_presto_v6(
     v16_disjoint_elut_ii_suite: list[dict[str, Any]] = []
     v16_disjoint_ma_elut_i_suite: list[dict[str, Any]] = []
     v16_disjoint_ma_elut_ii_suite: list[dict[str, Any]] = []
-    if use_hitlist_4table and (_v16_elut_i_va_p is not None or _v16_elut_ii_va_p is not None):
+    if _v16_elut_i_va_p is not None or _v16_elut_ii_va_p is not None:
         from presto.training.isolated_assay_eval import (
             DISJOINT_ELUTION_SUITE_SPECS,
             build_v16_largen_elution_suite,
@@ -5450,11 +4919,10 @@ def main(
     allele_swap_weight: float = 0.06,
     allele_swap_temperature: float = 0.50,
     allele_swap_margin: float = 1.5,
-    q1_parquet_name: str = "wave9b_q1_direct_cleavage_v1.parquet",
     apc_batch_size: int = 32,
     apc_stratify_by_target: bool = False,
-    use_wave10_shards: bool = False,
-    use_wave11_shards: bool = False,
+    use_wave10_shards: bool = True,
+    use_wave11_shards: bool = True,
     progressive_curriculum: bool = False,
     stage_fracs: str = "0.05,0.17,0.54,0.12,0.12",
     stage1b_mhc_weight: float = 0.0,
@@ -5573,7 +5041,6 @@ def main(
     cyclic_epoch_sampling: bool = True,
     scale_aux_with_batch_size: bool = True,
     use_untyped_elution_ms: bool = True,
-    strict_shard_accounting: bool = True,
     k_uniform_decoys: int = 4,
     k_uniform_final_decoys: int = 4,
     exact_ligand_batch_size: int = 0,
@@ -5607,11 +5074,7 @@ def main(
     muon_lr_mult: float = 1.0,
     lr_schedule: str = "cosine",
     wsd_decay_frac: float = 0.25,
-    unified_corpus_dir: str = "",
-    corpus_vol_dir: str = "",
-    wave11_vol_dir: str = "",
     hitlist_export_dir: str = "",
-    supplement_corpus_dir: str = "",
     protected_embargo_file: str = "",
     exclude_predicted_restriction: bool = True,
     max_reference_year: int = 0,
@@ -5663,7 +5126,6 @@ def main(
         allele_swap_weight=allele_swap_weight,
         allele_swap_temperature=allele_swap_temperature,
         allele_swap_margin=allele_swap_margin,
-        q1_parquet_name=q1_parquet_name,
         apc_batch_size=apc_batch_size,
         apc_stratify_by_target=apc_stratify_by_target,
         use_wave10_shards=use_wave10_shards,
@@ -5786,7 +5248,6 @@ def main(
         cyclic_epoch_sampling=cyclic_epoch_sampling,
         scale_aux_with_batch_size=scale_aux_with_batch_size,
         use_untyped_elution_ms=use_untyped_elution_ms,
-        strict_shard_accounting=strict_shard_accounting,
         k_uniform_decoys=k_uniform_decoys,
         k_uniform_final_decoys=k_uniform_final_decoys,
         exact_ligand_batch_size=exact_ligand_batch_size,
@@ -5821,11 +5282,7 @@ def main(
         muon_lr_mult=muon_lr_mult,
         lr_schedule=lr_schedule,
         wsd_decay_frac=wsd_decay_frac,
-        unified_corpus_dir=unified_corpus_dir,
-        corpus_vol_dir=corpus_vol_dir,
-        wave11_vol_dir=wave11_vol_dir,
         hitlist_export_dir=hitlist_export_dir,
-        supplement_corpus_dir=supplement_corpus_dir,
         protected_embargo_file=protected_embargo_file,
         exclude_predicted_restriction=exclude_predicted_restriction,
         max_reference_year=max_reference_year,

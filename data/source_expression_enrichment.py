@@ -1,9 +1,7 @@
 """Leak-free cell-line source-protein RNA expression enrichment (#236).
 
-Reads Hitlist ``line_expression.parquet`` into a compact in-memory ``SourceExpressionIndex``.
-
 Provides a compact in-memory ``SourceExpressionIndex`` mapping ``(line_key, gene_name/gene_id)``
-to nonnegative RNA-seq ``tpm`` values (from Hitlist's 6.16M-row ``line_expression.parquet``) and
+to nonnegative RNA-seq ``tpm`` values (loaded from Hitlist v2 ``expression.parquet``) and
 exposes an optional protein-ID -> gene-symbol lookup so BOTH real MS positives AND on-the-fly
 proteome decoys receive authentic same-cell-line source-gene TPMs (paired with matched expression
 dropout so standalone RNA-free inference stays calibrated and zero missingness shortcut forms).
@@ -12,7 +10,6 @@ dropout so standalone RNA-free inference stays calibrated and zero missingness s
 from __future__ import annotations
 
 from dataclasses import replace as _dc_replace
-import math
 from pathlib import Path
 import random
 from typing import Any, Mapping, Sequence
@@ -28,7 +25,7 @@ def _norm_key(val: Any) -> str:
 
 
 class SourceExpressionIndex:
-    """Compact ``(line_key, gene) -> tpm`` index backed by Hitlist ``line_expression.parquet``."""
+    """Compact ``(line_key, gene) -> tpm`` index backed by Hitlist v2 ``expression.parquet``."""
 
     def __init__(
         self,
@@ -55,7 +52,7 @@ class SourceExpressionIndex:
         cls,
         *parquet_paths: str | Path,
     ) -> dict[str, str]:
-        """Extract ``protein_id -> gene_name/gene_id`` from Hitlist flank/proteome tables."""
+        """Extract ``protein_id -> gene_name/gene_id`` from Hitlist proteome tables."""
         import pyarrow.parquet as pq
 
         out: dict[str, str] = {}
@@ -81,88 +78,6 @@ class SourceExpressionIndex:
                     if "." in pk:
                         out.setdefault(pk.split(".", 1)[0], g.upper())
         return out
-
-    @classmethod
-    def from_hitlist_bundle(
-        cls,
-        bundle_dir: str | Path,
-        *,
-        allowed_line_keys: Sequence[str] | set[str] | None = None,
-    ) -> SourceExpressionIndex:
-        """Load ``line_expression.parquet`` + ``protein_id -> gene`` from a Hitlist bundle."""
-        bdir = Path(bundle_dir)
-        p2g = cls.build_protein_to_gene_map(
-            bdir / "host_protein_sequences.parquet",
-            bdir / "primary_flanks.parquet",
-        )
-        return cls.from_line_expression_parquet(
-            bdir / "line_expression.parquet",
-            allowed_line_keys=allowed_line_keys,
-            protein_to_gene=p2g,
-        )
-
-    @classmethod
-    def from_line_expression_parquet(
-        cls,
-        parquet_path: str | Path,
-        *,
-        allowed_line_keys: Sequence[str] | set[str] | None = None,
-        protein_to_gene: Mapping[str, str] | None = None,
-    ) -> SourceExpressionIndex:
-        """Load ``(line_key, gene_name/gene_id) -> tpm`` from ``line_expression.parquet``."""
-        import pyarrow.parquet as pq
-
-        p = Path(parquet_path)
-        if not p.is_file():
-            return cls({}, protein_to_gene=protein_to_gene)
-        schema_names = set(pq.read_schema(p).names)
-        cols = [
-            c
-            for c in ("line_key", "parent_line_key", "gene_name", "gene_id", "tpm")
-            if c in schema_names
-        ]
-        if "tpm" not in cols or ("line_key" not in cols and "parent_line_key" not in cols):
-            return cls({}, protein_to_gene=protein_to_gene)
-
-        allow_upper = (
-            {str(k).strip().upper() for k in allowed_line_keys if str(k).strip()}
-            if allowed_line_keys is not None
-            else None
-        )
-        tbl = pq.read_table(p, columns=cols)
-        data = {c: tbl[c].to_pylist() for c in cols}
-        n = len(data["tpm"])
-        by_line: dict[str, dict[str, float]] = {}
-
-        for i in range(n):
-            raw_tpm = data["tpm"][i]
-            if raw_tpm is None:
-                continue
-            try:
-                tpm = float(raw_tpm)
-            except (TypeError, ValueError):
-                continue
-            if not math.isfinite(tpm) or tpm < 0.0:
-                continue
-            lk = _norm_key(data["line_key"][i]).upper() if "line_key" in data else ""
-            plk = _norm_key(data["parent_line_key"][i]).upper() if "parent_line_key" in data else ""
-            cand_lines = [x for x in (lk, plk) if x]
-            if allow_upper is not None:
-                cand_lines = [x for x in cand_lines if x in allow_upper]
-                if not cand_lines:
-                    continue
-            gn = _norm_key(data["gene_name"][i]).upper() if "gene_name" in data else ""
-            gid = _norm_key(data["gene_id"][i]).upper() if "gene_id" in data else ""
-            genes = [g for g in (gn, gid) if g]
-            if not genes:
-                continue
-            for line_u in dict.fromkeys(cand_lines):
-                gmap = by_line.setdefault(line_u, {})
-                for g_u in genes:
-                    # Prefer direct line_key match over parent_line_key fallback
-                    if g_u not in gmap or line_u == lk:
-                        gmap[g_u] = tpm
-        return cls(by_line, protein_to_gene=protein_to_gene)
 
     @property
     def num_lines(self) -> int:
@@ -293,77 +208,6 @@ class SourceExpressionIndex:
             "already_set": already_set,
             "enriched": enriched,
         }
-
-    def enrich_parquet_in_place(self, parquet_path: str | Path) -> dict[str, int]:
-        """Stream-enrich a Presto ``row_json`` observation Parquet shard in-place."""
-        import json
-
-        import pyarrow as pa
-        import pyarrow.parquet as pq
-
-        p = Path(parquet_path)
-        pf = pq.ParquetFile(p)
-        if "row_json" not in pf.schema_arrow.names:
-            return {"total": int(pf.metadata.num_rows), "already_set": 0, "enriched": 0}
-        tmp = p.with_suffix(p.suffix + ".expr_tmp")
-        total = already = enriched = 0
-        writer: pq.ParquetWriter | None = None
-        try:
-            rj_idx = pf.schema_arrow.get_field_index("row_json")
-            for rg_i in range(pf.num_row_groups):
-                tbl = pf.read_row_group(rg_i)
-                rjs = tbl.column(rj_idx).to_pylist()
-                new_rjs: list[str] = []
-                for raw in rjs:
-                    total += 1
-                    rec = json.loads(raw)
-                    ctx = rec.get("context") or {}
-                    if ctx.get("source_expression") is not None:
-                        already += 1
-                        new_rjs.append(raw)
-                        continue
-                    prov = rec.get("provenance") or {}
-                    lk = (
-                        prov.get("expression_profile_id")
-                        or prov.get("line_key")
-                        or prov.get("cell_line_name")
-                    )
-                    tpm = self.lookup_tpm(
-                        str(lk) if lk else None,
-                        gene_name=str(prov.get("gene_name") or ""),
-                        gene_id=str(prov.get("gene_id") or ""),
-                        protein_id=str(
-                            prov.get("source_protein")
-                            or prov.get("protein_id")
-                            or prov.get("source_protein_id")
-                            or ""
-                        ),
-                    )
-                    if tpm is not None:
-                        ctx["source_expression"] = round(float(tpm), 4)
-                        ctx["source_expression_unit"] = "tpm"
-                        rec["context"] = ctx
-                        enriched += 1
-                        new_rjs.append(json.dumps(rec, separators=(",", ":")))
-                    else:
-                        new_rjs.append(raw)
-                rj_field = pf.schema_arrow.field(rj_idx)
-                out_tbl = tbl.set_column(
-                    rj_idx,
-                    rj_field,
-                    pa.array(new_rjs, type=rj_field.type),
-                )
-                if writer is None:
-                    writer = pq.ParquetWriter(tmp, out_tbl.schema, compression="zstd")
-                writer.write_table(out_tbl)
-        finally:
-            if writer is not None:
-                writer.close()
-        if enriched > 0:
-            tmp.replace(p)
-        elif tmp.exists():
-            tmp.unlink()
-        return {"total": total, "already_set": already, "enriched": enriched}
 
     def save_compact(
         self,

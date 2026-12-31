@@ -17,11 +17,8 @@ from .modular import (
     endpoint_spec,
 )
 from .modular_sources import (
-    MANIFEST_VERSION,
-    ObservationIndex,
-    ObservationMetadata,
     file_sha256,
-    write_observation_dicts_parquet,
+    read_observations_parquet,
     write_observations,
     write_observations_parquet,
 )
@@ -35,17 +32,14 @@ __all__ = [
     "ENDPOINTS",
     "Exposure",
     "INTENSITY_LEVELS",
-    "MANIFEST_VERSION",
     "MHCInput",
     "Observation",
-    "ObservationIndex",
-    "ObservationMetadata",
     "SCHEMA",
     "SourceJunction",
     "TCellTrack",
     "endpoint_spec",
     "file_sha256",
-    "write_observation_dicts_parquet",
+    "read_observations_parquet",
     "write_observations",
     "write_observations_parquet",
 ]

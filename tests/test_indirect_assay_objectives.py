@@ -382,29 +382,3 @@ def test_indirect_assay_sampler_and_presto_v8_end_to_end(tmp_path: Path) -> None
         "loss_indirect_assay_total",
     ):
         assert k in met and math.isfinite(met[k]), f"Missing or non-finite metric {k}: {met}"
-
-
-def test_runner_wave11_elif_not_detached_from_hitlist_4table() -> None:
-    """Guard against attaching `elif use_wave11_shards:` to an indirect-sampler `if`."""
-    import ast
-
-    src = (Path(__file__).resolve().parents[1] / "scripts" / "runplz_presto_v6.py").read_text(
-        encoding="utf-8"
-    )
-    tree = ast.parse(src)
-    matched = False
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.If)
-            and len(node.orelse) == 1
-            and isinstance(node.orelse[0], ast.If)
-        ):
-            elif_test = node.orelse[0].test
-            if isinstance(elif_test, ast.Name) and elif_test.id == "use_wave11_shards":
-                test_src = ast.unparse(node.test)
-                assert "use_hitlist_4table" in test_src, (
-                    f"elif use_wave11_shards is attached to `{test_src}` "
-                    "instead of `use_hitlist_4table`!"
-                )
-                matched = True
-    assert matched, "Expected `if use_hitlist_4table ... elif use_wave11_shards:` in runner"
