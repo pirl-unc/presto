@@ -4288,3 +4288,33 @@ The fixed ridge controls fit exact-as-stored IC50 training residuals on 26,504 u
 | `M4a` | `exact_equilibrium_partition` (`0.0` res) | `95.1%` | `100.6%` | `68.8%` | `117.3%` | `90.8%` | `82.5%` | `9/11` | **`100.0%`** | `.478 / .473` (`-.046`) |
 
 - **Winner & Decision:** **Promote `M3b` (`--pfr-pos-mode exp_decay_hbond`)** (`#1` Mean-14 `99.2%`, `#1` Elution-4 `76.2%` incl. `88.9%` `sa_ii` & `79.7%` `ma_i`, `#1` Matched-6 `93.7%`, only `11/11` Causality, zero-bias Codex 676 `.496`) and **test `M2b_bag` (`--bag-agg-mode bag_locus_logsumexp`) in synthesis** (`#1` Class I SA `94.9%`, tied `#1` Class I MA `79.7%`, `#1` BA-4 `126.5%`, `#1` Codex 676 `.513/.497`, `100%` PDB-102, canonical MHC-I 1:999 `101.5%` of MHCflurry 2.5 Pres). **Drop `M0b`** (dragged `M_star` below standalone `M1a` `99.4%`) and **retire `exact_equilibrium_partition` (`M4a`/`M4b`)**.
+
+
+## 2026-12-30 20:15 · Wave D — Audit-Driven Architectural Directions (`A–D`) on `M1a` Baseline (`12` Arms × `1,000` Steps)
+
+**Antigravity** · [README](./2026-12-30_1400_antigravity_v9-wave-d-m1a-directions-abcd-gcp/README.md) · [Launch](./2026-12-30_1400_antigravity_v9-wave-d-m1a-directions-abcd-gcp/reproduce/launch.json) · [Results Dir](./2026-12-30_1400_antigravity_v9-wave-d-m1a-directions-abcd-gcp/results/)
+
+- **Code & Hardware:** `12×` `1× NVIDIA H100 80GB HBM3` (`a3-highgpu-1g`, GCP `FLEX_START`, `us-central1-a`), BF16, `torch.compile`, `--disable-cudnn-sdpa`. All `12/12` arms completed `1,000` steps + remote H100 12-panel disjoint eval (`4.51h–5.78h`; all 12 VMs deleted, **0 stray VMs**). Full checkpoints archived in `gs://pirl-presto/runs/2026-12-30_1400_antigravity_v9-wave-d-m1a-directions-abcd-gcp/arms/`.
+- **Dataset & Training Contract:** Hitlist `v17` (`schema_version = 10`, `hitlist 2.236.0`, `sha256 = f4f242e87f30...`), `test_accessed = False` (`TEST`, `zero_shot_ptm_holdout`, UNC NUT strictly sealed). Frozen anchor `D0` = exact `M1a` (`G1 + P3 + P4 + RoPE`, `M_5.3M`, `bs=4096`, `lr=5.5e-4`, `wsd=0.35`, `aux_every=1`, `50:1` Shared-Bank, `langmuir_occupancy`, `MSAssayLayer`, `--separate-nk-head`, no `M0b`), varying strictly one architectural direction per arm across Dir A (`D_A1`/`D_A2` discrete termini), Dir B (`D_B1`/`D_B2`/`D_B3` `d=384` width & shared RoPE stem → MS adapter), Dir C (`D_C1a`/`D_C1b` 3D PDB contact bias; `D_C2a`/`D_C2b` QK-Norm+RMSNorm+low-drop ± Conformer `k=3`), and Dir D (`D_D1`/`D_D2` unpaired T-cell surface).
+- **Results (`12` Mutually-Disjoint Panels `% of External SoTA` + `#289` + Codex 676):**
+
+| Arm | Single Factor vs. `D0` (`M1a`) | Params | Mean-12 | Med | Elut-4 | SA-I / MA-I / SA-II / MA-II | Radio / Fluor BA | Td50 | TC-5 | `#289` ρ | Codex 676 (WA / Pool / Opt) | PDB-102 | Caus | Wall (h) |
+|---|---|---:|---:|---:|---:|---|---|---:|---:|---:|---|---:|---:|---:|
+| **`D_B2`** | `L_15M` `d=384` shared pure-RoPE stem → MS adapter (all grads) | 39.7M | **`96.3%`** | `93.4%` | **`76.6%`** | `91.3 / 76.3 / 88.9 / 50.0%` | `99.1 / 142.0%` | **`150.4%`** | `91.6%` | `.4943` | `.431 / .482 / .385` | `99.0%` | `8/11` | `5.47` |
+| **`D_C2b`** | `QK-Norm + RMSNorm + dropout=0.02 + Conformer k=3` | 17.0M | **`96.2%`** | `88.9%` | `74.4%` | `86.2 / 86.5 / 80.5 / 44.4%` | `102.8 / 164.2%` | `139.4%` | `90.0%` | **`.5300`** | `.488 / .499 / .446` | `99.0%` | `9/11` | **`4.51`** |
+| **`D_C2a`** | `QK-Norm + RMSNorm + dropout=0.02` | 16.2M | **`94.7%`** | `93.0%` | `71.3%` | `91.6 / 79.7 / 86.1 / 27.8%` | `100.3 / 148.7%` | `141.8%` | **`92.1%`** | `.4991` | `.474 / .475 / .398` | **`100.0%`** | `8/11` | `4.53` |
+| **`D_C1a`** | Static 3D PDB Cβ contact distance bias (`1L`) | 16.2M | **`93.5%`** | `93.5%` | `71.5%` | `80.5 / 69.5 / 91.7 / 44.4%` | `100.5 / 144.8%` | `135.6%` | `91.1%` | `.4994` | `.466 / .479 / .393` | `97.1%` | **`11/11`** | `4.53` |
+| `D0` | Anchor (`M1a`) | 16.2M | `92.9%` | `91.1%` | `68.9%` | `89.0 / 72.9 / 80.5 / 33.3%` | `104.8 / 158.0%` | `130.2%` | `89.2%` | `.5205` | `.457 / .497 / .423` | **`100.0%`** | `10/11` | `4.82` |
+| `D_D1` | `tcr_pep_surface_mode=core_rel_surface` | 16.3M | `92.8%` | `90.7%` | `68.5%` | `89.8 / 72.9 / 77.8 / 33.3%` | `101.5 / 145.4%` | `140.8%` | `90.4%` | `.5134` | `.485 / .487 / .394` | `98.0%` | `8/11` | `4.63` |
+| `D_D2` | `tcr_pep_surface_mode=core_rel_surface_physchem` | 16.3M | `92.7%` | `87.2%` | `67.3%` | `84.9 / 67.8 / 83.3 / 33.3%` | `102.3 / 150.3%` | `140.5%` | `89.9%` | `.4710` | `.444 / .493 / .404` | `98.0%` | `9/11` | `5.49` |
+| `D_C1b` | `D_C1a` + `2L` groove cross-SA | 18.0M | `92.5%` | `91.0%` | `67.6%` | `84.1 / 69.5 / 77.8 / 38.9%` | `103.9 / 138.3%` | `142.9%` | `90.9%` | `.5045` | `.470 / .479 / .376` | **`100.0%`** | `10/11` | `4.54` |
+| `D_B1` | `L_15M` `d=384` dedicated MS control | 39.8M | `92.3%` | **`96.3%`** | `66.6%` | `94.1 / 69.5 / 80.5 / 22.2%` | `101.8 / 143.4%` | `135.4%` | `92.0%` | `.4909` | `.481 / .480 / .386` | `97.1%` | `10/11` | `5.62` |
+| `D_A1` | `discrete_terminus_mode=class1` | 16.2M | `92.0%` | `90.3%` | `69.3%` | `81.9 / 72.9 / 83.3 / 38.9%` | `104.5 / 148.2%` | `125.6%` | `89.7%` | `.4789` | `.487 / .498 / .397` | `99.0%` | `10/11` | `4.65` |
+| `D_A2` | `discrete_terminus_mode=class1_and_ms` | 16.4M | `91.9%` | `87.4%` | `63.4%` | `86.2 / 64.4 / 69.5 / 33.3%` | `103.9 / 161.8%` | `142.1%` | `88.3%` | `.5276` | `.458 / .500 / .425` | `97.1%` | `10/11` | `4.68` |
+| `D_B3` | `D_B2` with flyability grads detached | 39.7M | `91.6%` | `89.3%` | `67.5%` | `83.6 / 78.0 / 80.5 / 27.8%` | `99.1 / 145.4%` | `134.8%` | `90.0%` | `.4880` | **`.507 / .508`** / `.396` | `99.0%` | `10/11` | `5.78` |
+
+- **Winners & Decisions:**
+  1. **Promote `D_C2b` (`QK-Norm + RMSNorm + dropout=0.02 + Conformer k=3`)**: `+3.3 pp` Mean-12 (`96.2%`), `+13.6 pp` MA-I (`86.5%`), `#1` Fluor BA (`164.2%`), `#1` `#289` (`0.5300`), `#1` Codex Optical (`0.4456`), fastest arm (`4.51h`). Additive over `D_C2a` (`+1.8 pp` + `+1.5 pp`).
+  2. **Promote `D_B2` (`d=384` shared pure-RoPE peptide stem → MS adapter, all grads)** over dedicated `D_B1` (`+4.0 pp` Mean `96.3% vs 92.3%`, **`+10.0 pp` Elut-4 `76.6% vs 66.6%`**, **`150.4%` Td50 `#1`**). Note trade-off vs. `D_B3` (flyability-detached hits `#1` Codex-676 WA `0.5071` and preserves `flank_missingness_no_shortcut` `10/11` vs `8/11`).
+  3. **Keep `D_C1a` (`--groove-3d-contact-bias`, `1L`) as synthesis candidate**: `+0.6 pp` Mean, `#1` SA-II (`91.7%`, `+11.2 pp`), only arm passing `11/11` Causality. Drop `D_C1b` (`2L`), `D_A1/A2`, and `D_D1/D2` as standalone promotions.
+

@@ -69,14 +69,18 @@ def file_sha256(path: str | Path) -> str:
 def _obs_measurement_key(observation: Observation) -> tuple[str, str, str, str] | None:
     """Stable measurement lineage key for deduplicating replicate observations."""
     provenance = observation.provenance or {}
-    declared = provenance.get("measurement_lineage") or {}
+    declared = provenance.get("measurement_lineage", {})
+    if not isinstance(declared, dict):
+        raise ValueError("measurement_lineage must be a mapping")
     namespace = declared.get("namespace", "")
     measurement = declared.get("measurement_id", "")
     replicate = declared.get("replicate_id", provenance.get("replicate_id", ""))
     if not measurement and provenance.get("original_measurement_id"):
         measurement = provenance["original_measurement_id"]
         namespace = provenance.get("measurement_namespace", observation.source)
-    raw_rec = provenance.get("raw_record") or {}
+    raw_rec = provenance.get("raw_record", {})
+    if not isinstance(raw_rec, dict):
+        raise ValueError("raw_record must be a mapping")
     if not measurement and raw_rec.get("assay_iri"):
         measurement, namespace = raw_rec["assay_iri"], "assay_iri"
     if not measurement and raw_rec.get("evidence_row_id"):
