@@ -1436,8 +1436,8 @@ def run_presto_v6(
     w11_rt_buckets: list[ArrowPoolView] = []
     w11_im_buckets: list[ArrowPoolView] = []
     w11_phys_val: list[Observation] = []
-    w11_diadda_train: list[tuple[str, float]] = []
-    w11_diadda_val: list[tuple[str, float]] = []
+    w11_diadda_train: list[tuple[Any, ...]] = []
+    w11_diadda_val: list[tuple[Any, ...]] = []
     w11_va_cap = 6_000 if very_tight_ram else (12_000 if tight_ram else 24_000)
     w11_tr = hl_train.streams.get("quantitative_ms_abundance") or empty_arrow_pool(
         "quantitative_ms_abundance"
@@ -1515,6 +1515,7 @@ def run_presto_v6(
         split="train",
         protected=hl_protected,
         split_policy="hitlist_native",
+        include_ms_assay=True,
     )
     hl_val_ctr = hl_val.contrasts_table
     # Fail fast with table-qualified IDs if any native validation DIA/DDA comparison references
@@ -1543,6 +1544,7 @@ def run_presto_v6(
             split_policy="hitlist_native",
             allow_test_split=False,
             forbidden_obs_ids=_tr_obs_ids,
+            include_ms_assay=True,
         )
         if hl_val_ctr is not None
         else []
@@ -3961,11 +3963,16 @@ def run_presto_v6(
             # eval probe error can never discard hours of trained weights!
             _save_and_sync_ckpt(step, step_rng_state)
             _eval_amp_ctx: Any = (
-                torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=True)
+                torch.autocast(
+                    device_type="cuda",
+                    dtype=torch.bfloat16,
+                    enabled=True,
+                    cache_enabled=False,
+                )
                 if can_bf16
                 else nullcontext()
             )
-            with ema.swap(model), _eval_amp_ctx:
+            with ema.swap(model), torch.no_grad(), _eval_amp_ctx:
                 v_rec = evaluate_v6_suites(
                     model,
                     aff_val=aff_val,
@@ -4091,33 +4098,68 @@ def run_presto_v6(
                     with torch.no_grad():
                         if w11_diadda_val:
                             va_sub = w11_diadda_val[:1024]
-                            va_peps = [p for p, _ in va_sub]
-                            va_tgts = np.asarray([d for _, d in va_sub], dtype=np.float64)
-                            dia_m = {
+                            default_dia_m = {
                                 "acquisition_scheme": "dia",
                                 "analyzer_family": "orbitrap_high_res",
                                 "ion_mobility": "none",
                                 "fragmentation_mode": "hcd",
                                 "search_mode": "spectral_library_dia",
                             }
-                            dda_m = {
+                            default_dda_m = {
                                 "acquisition_scheme": "dda",
                                 "analyzer_family": "orbitrap_high_res",
                                 "ion_mobility": "none",
                                 "fragmentation_mode": "hcd",
                                 "search_mode": "hybrid",
                             }
-                            dd_preds: list[float] = []
-                            for i0 in range(0, len(va_peps), 256):
-                                ch_p = va_peps[i0 : i0 + 256]
-                                md, _ = model.predict_ms_intensity_component(
-                                    ch_p, paradigm="dia", ms_assay=dia_m
+                            va_by_mod: dict[
+                                tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]],
+                                list[tuple[int, str, float]],
+                            ] = {}
+                            for idx_v, item_v in enumerate(va_sub):
+                                p_v = str(item_v[0])
+                                d_v = float(item_v[1])
+                                dm_v = (
+                                    dict(item_v[2])
+                                    if (len(item_v) >= 4 and item_v[2])
+                                    else default_dia_m
                                 )
-                                ma, _ = model.predict_ms_intensity_component(
-                                    ch_p, paradigm="dda", ms_assay=dda_m
+                                am_v = (
+                                    dict(item_v[3])
+                                    if (len(item_v) >= 4 and item_v[3])
+                                    else default_dda_m
                                 )
-                                dd_preds.extend((md - ma).detach().float().cpu().tolist())
-                            sp_dd = _safe_spearman(va_tgts, np.asarray(dd_preds, dtype=np.float64))
+                                k_v = (tuple(sorted(dm_v.items())), tuple(sorted(am_v.items())))
+                                va_by_mod.setdefault(k_v, []).append((idx_v, p_v, d_v))
+                            dd_preds_arr = np.zeros((len(va_sub),), dtype=np.float64)
+                            va_tgts_arr = np.zeros((len(va_sub),), dtype=np.float64)
+                            for (ka_v, kb_v), grp_v in va_by_mod.items():
+                                dm_g = dict(ka_v)
+                                am_g = dict(kb_v)
+                                g_peps = [x[1] for x in grp_v]
+                                g_preds: list[float] = []
+                                for i0 in range(0, len(g_peps), 256):
+                                    ch_p = g_peps[i0 : i0 + 256]
+                                    md, _ = model.predict_ms_intensity_component(
+                                        ch_p, paradigm="dia", ms_assay=dm_g
+                                    )
+                                    ma, _ = model.predict_ms_intensity_component(
+                                        ch_p, paradigm="dda", ms_assay=am_g
+                                    )
+                                    g_preds.extend((md - ma).detach().float().cpu().tolist())
+                                g_preds_np = np.asarray(g_preds, dtype=np.float64)
+                                g_tgts_np = np.asarray([x[2] for x in grp_v], dtype=np.float64)
+                                # Center within each modality pair when multiple DIA/DDA
+                                # instrument pairs are evaluated together (cancels run gain).
+                                if len(va_by_mod) > 1 and len(grp_v) >= 2:
+                                    g_preds_np = g_preds_np - float(np.mean(g_preds_np))
+                                    g_tgts_np = g_tgts_np - float(np.mean(g_tgts_np))
+                                for (orig_i, _, _), pv_i, tv_i in zip(
+                                    grp_v, g_preds_np, g_tgts_np, strict=True
+                                ):
+                                    dd_preds_arr[orig_i] = float(pv_i)
+                                    va_tgts_arr[orig_i] = float(tv_i)
+                            sp_dd = _safe_spearman(va_tgts_arr, dd_preds_arr)
                             if sp_dd is not None:
                                 w11_probes["paired_dia_vs_dda_val_spearman"] = round(
                                     float(sp_dd), 4

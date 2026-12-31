@@ -123,7 +123,7 @@ def test_zenoswath_dia_canonicalization_and_temperature_extraction() -> None:
         }
     )
     assert canon["acquisition_scheme"] == "dia"
-    assert canon["analyzer_family"] == "qtof_medium_res"
+    assert canon["analyzer_family"] == "zenotof"
     assert canon["rescoring_method"] == "dl_neural_rescore"
     assert canon["search_mode"] == "library_free_dia"
 

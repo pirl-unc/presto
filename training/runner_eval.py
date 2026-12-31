@@ -154,6 +154,47 @@ def evaluate_v6_suites(
     use_bf16: bool = False,
 ) -> dict[str, Any]:
     """Run held-out validation with canonical targets, method tracks, Part B & 4 Release Gates."""
+    import torch
+
+    with torch.no_grad():
+        return _evaluate_v6_suites_impl(
+            model,
+            aff_val=aff_val,
+            hl_val=hl_val,
+            tc_val=tc_val,
+            ppv_suite=ppv_suite,
+            allele_cat=allele_cat,
+            step_num=step_num,
+            include_999=include_999,
+            chunk_size=chunk_size,
+            q1_proc_val=q1_proc_val,
+            cross_species_val=cross_species_val,
+            expanded_stability_val=expanded_stability_val,
+            val_history=val_history,
+            corpus_manifest=corpus_manifest,
+            use_bf16=use_bf16,
+        )
+
+
+def _evaluate_v6_suites_impl(
+    model: Any,
+    *,
+    aff_val: Sequence[Any],
+    hl_val: Sequence[Any],
+    tc_val: Sequence[Any],
+    ppv_suite: Mapping[str, Any] | None = None,
+    allele_cat: Mapping[str, Any] | None = None,
+    step_num: int = 0,
+    include_999: bool = False,
+    chunk_size: int = 256,
+    q1_proc_val: Sequence[Any] = (),
+    cross_species_val: Sequence[Any] = (),
+    expanded_stability_val: Sequence[Any] = (),
+    val_history: Sequence[Mapping[str, Any]] = (),
+    corpus_manifest: Mapping[str, Any] | None = None,
+    use_bf16: bool = False,
+) -> dict[str, Any]:
+    """Run held-out validation with canonical targets, method tracks, Part B & 4 Release Gates."""
     from contextlib import nullcontext
 
     import numpy as np
@@ -192,7 +233,12 @@ def evaluate_v6_suites(
     _first_p = next(model.parameters(), None)
     _eval_on_cuda = bool(_first_p is not None and _first_p.device.type == "cuda")
     _amp_ctx: Any = (
-        torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=True)
+        torch.autocast(
+            device_type="cuda",
+            dtype=torch.bfloat16,
+            enabled=True,
+            cache_enabled=False,
+        )
         if (bool(use_bf16) and _eval_on_cuda)
         else nullcontext()
     )
@@ -201,7 +247,7 @@ def evaluate_v6_suites(
         assert allele_cat is not None
         return resolved[cls_k].get(al) or _catalog_mhc(allele_cat, cls_k, al)
 
-    @torch.inference_mode()
+    @torch.no_grad()
     def _score_batches(obs_list: Sequence[Observation]) -> dict[str, np.ndarray]:
         pres_l, phys_l, ms_l, prim_l, mm_l = [], [], [], [], []
         with _amp_ctx:
@@ -556,7 +602,8 @@ def evaluate_v6_suites(
                 )
                 probe_als.append((al, cls_k))
         if probe_obs:
-            gb = model.forward_batch(probe_obs, compute_receptors=False)
+            with torch.no_grad(), _amp_ctx:
+                gb = model.forward_batch(probe_obs, compute_receptors=False)
             gd = (gb.get("q0") or {}).get("geom") or {}
             if gd:
                 for i, (al, _ck) in enumerate(probe_als):

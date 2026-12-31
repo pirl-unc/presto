@@ -1420,42 +1420,110 @@ def compute_v8_dia_dda_contrast_loss(
     peptides: Sequence[str],
     target_deltas: Sequence[float],
     *,
-    dia_assay: dict[str, str] | None = None,
-    dda_assay: dict[str, str] | None = None,
+    dia_assay: Mapping[str, str] | None = None,
+    dda_assay: Mapping[str, str] | None = None,
+    dia_assays: Sequence[Mapping[str, str] | None] | None = None,
+    dda_assays: Sequence[Mapping[str, str] | None] | None = None,
     defer_metric_sync: bool = False,
 ) -> tuple[torch.Tensor | None, dict[str, Any]]:
     """Paired within-sample DIA-vs-DDA MS intensity contrast (biological abundance cancels!).
 
     Supervises ``elution_quantity_dia(z_ms, e_dia) - elution_quantity_dda(z_ms, e_dda)``
     against centered ``log10(DIA) - log10(DDA)`` via Smooth-L1 + Pearson correlation,
-    supervising BOTH the distinct DIA vs. DDA intensity heads AND the 10 orthogonal low-rank
-    ``MS_ASSAY_VOCAB`` covariates without touching Q0/Q3!
+    supervising BOTH the distinct DIA vs. DDA intensity heads AND the exact per-pair
+    ``MS_ASSAY_VOCAB`` covariates (e.g. Astral ``narrow_window_dia``, ZenoTOF ``zenotof``,
+    Orbitrap ``dia``, ``library_free_dia``) without touching Q0/Q3!
     """
-    if len(peptides) < 3:
+    n = len(peptides)
+    if n < 3:
         return None, {}
     dev = next(model.parameters()).device
     dt = next(model.parameters()).dtype
-    dia_m = dia_assay or {
-        "acquisition_scheme": "dia",
-        "analyzer_family": "orbitrap_high_res",
-        "ion_mobility": "none",
-        "fragmentation_mode": "hcd",
-        "search_mode": "spectral_library_dia",
-    }
-    dda_m = dda_assay or {
-        "acquisition_scheme": "dda",
-        "analyzer_family": "orbitrap_high_res",
-        "ion_mobility": "none",
-        "fragmentation_mode": "hcd",
-        "search_mode": "hybrid",
-    }
-    mu_dia, _ = model.predict_ms_intensity_component(peptides, paradigm="dia", ms_assay=dia_m)
-    mu_dda, _ = model.predict_ms_intensity_component(peptides, paradigm="dda", ms_assay=dda_m)
-    pred_d = (mu_dia - mu_dda).float()
+    default_dia_m: dict[str, str] = dict(
+        dia_assay
+        or {
+            "acquisition_scheme": "dia",
+            "analyzer_family": "orbitrap_high_res",
+            "ion_mobility": "none",
+            "fragmentation_mode": "hcd",
+            "search_mode": "spectral_library_dia",
+        }
+    )
+    default_dda_m: dict[str, str] = dict(
+        dda_assay
+        or {
+            "acquisition_scheme": "dda",
+            "analyzer_family": "orbitrap_high_res",
+            "ion_mobility": "none",
+            "fragmentation_mode": "hcd",
+            "search_mode": "hybrid",
+        }
+    )
+
     tgt_d = torch.tensor(target_deltas, device=dev, dtype=torch.float32)
 
-    pred_c = pred_d - pred_d.mean()
-    tgt_c = tgt_d - tgt_d.mean()
+    if dia_assays is None and dda_assays is None:
+        mu_dia, _ = model.predict_ms_intensity_component(
+            peptides, paradigm="dia", ms_assay=default_dia_m
+        )
+        mu_dda, _ = model.predict_ms_intensity_component(
+            peptides, paradigm="dda", ms_assay=default_dda_m
+        )
+        pred_d = (mu_dia - mu_dda).float()
+        pred_c = pred_d - pred_d.mean()
+        tgt_c = tgt_d - tgt_d.mean()
+    else:
+        if (dia_assays is not None and len(dia_assays) != n) or (
+            dda_assays is not None and len(dda_assays) != n
+        ):
+            raise ValueError(
+                "dia_assays/dda_assays length must match peptides length "
+                f"(got n={n}, dia={None if dia_assays is None else len(dia_assays)}, "
+                f"dda={None if dda_assays is None else len(dda_assays)})"
+            )
+        # Group indices by exact (dia_key, dda_key) modality pair so each instrument/DIA
+        # modality gets batched inference and independent within-modality mean-centering!
+        groups: dict[
+            tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]], list[int]
+        ] = {}
+        for idx in range(n):
+            dm_raw = dia_assays[idx] if dia_assays is not None else None
+            am_raw = dda_assays[idx] if dda_assays is not None else None
+            dm = dict(dm_raw) if dm_raw else default_dia_m
+            am = dict(am_raw) if am_raw else default_dda_m
+            k = (tuple(sorted(dm.items())), tuple(sorted(am.items())))
+            groups.setdefault(k, []).append(idx)
+
+        pred_c_parts: list[torch.Tensor] = []
+        tgt_c_parts: list[torch.Tensor] = []
+        multi_groups = [idxs for idxs in groups.values() if len(idxs) >= 2]
+        use_per_group_center = bool(multi_groups)
+        for (ka, kb), idxs in groups.items():
+            if use_per_group_center and len(idxs) < 2:
+                continue
+            sub_peps = [peptides[i] for i in idxs]
+            mu_dia_g, _ = model.predict_ms_intensity_component(
+                sub_peps, paradigm="dia", ms_assay=dict(ka)
+            )
+            mu_dda_g, _ = model.predict_ms_intensity_component(
+                sub_peps, paradigm="dda", ms_assay=dict(kb)
+            )
+            pd_g = (mu_dia_g - mu_dda_g).float()
+            idx_t = torch.tensor(idxs, device=dev, dtype=torch.long)
+            td_g = tgt_d.index_select(0, idx_t)
+            if use_per_group_center:
+                pd_g = pd_g - pd_g.mean()
+                td_g = td_g - td_g.mean()
+            pred_c_parts.append(pd_g)
+            tgt_c_parts.append(td_g)
+        if not pred_c_parts:
+            return None, {}
+        pred_c = torch.cat(pred_c_parts, dim=0)
+        tgt_c = torch.cat(tgt_c_parts, dim=0)
+        if not use_per_group_center:
+            pred_c = pred_c - pred_c.mean()
+            tgt_c = tgt_c - tgt_c.mean()
+
     l_reg = F.smooth_l1_loss(pred_c, tgt_c, beta=0.25)
     denom = torch.sqrt(pred_c.pow(2).sum().clamp_min(1e-6) * tgt_c.pow(2).sum().clamp_min(1e-6))
     corr = (pred_c * tgt_c).sum() / denom

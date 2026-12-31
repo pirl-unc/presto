@@ -133,14 +133,9 @@ def compute_within_sample_rank_gauss(
 
 def infer_ms_paradigm(ms_assay: Mapping[str, str]) -> str:
     """Resolve canonical Presto MS paradigm ``dda|dia|targeted|unknown`` from ``ms_assay``."""
-    acq = str(ms_assay.get("acquisition_scheme") or "").strip().lower()
-    if acq in ("dia", "dia_pasef"):
-        return "dia"
-    if acq in ("dda", "dda_pasef"):
-        return "dda"
-    if acq in ("targeted_ms2", "prm", "srm", "mrm"):
-        return "targeted"
-    return "unknown"
+    from ..models.ms_assay import infer_ms_acquisition_paradigm
+
+    return infer_ms_acquisition_paradigm(ms_assay=ms_assay)
 
 
 @dataclass(frozen=True)

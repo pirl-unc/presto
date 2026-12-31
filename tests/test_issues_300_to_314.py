@@ -309,7 +309,7 @@ def test_issue_301_case_sensitivity_embargo_and_integrity_receipt(tmp_path: Path
         rel, policy=HitlistV2LoadPolicy(verify_integrity=True), cache_dir=cache_ig
     )
     assert verified_hit.normalization_receipt.get("disk_cache_hit") is True
-    assert CACHE_SCHEMA_VERSION == "hitlist_v2_ipc_cache_v5"
+    assert CACHE_SCHEMA_VERSION == "hitlist_v2_ipc_cache_v6"
 
 
 # =============================================================================

@@ -32,7 +32,10 @@ from typing import Any, TypeVar, overload
 
 import numpy as np
 
-from ..models.ms_assay import MS_ASSAY_VOCAB as _MS_ASSAY_VOCAB
+from ..models.ms_assay import (
+    MS_ASSAY_VALUE_ALIASES as _MS_ASSAY_VALUE_ALIASES,
+    MS_ASSAY_VOCAB as _MS_ASSAY_VOCAB,
+)
 from .assay_measurement import AXES as _ASSAY_METHOD_AXES
 from .biological_context import split_semicolon_tokens as _split_semicolon_tokens
 from .modular import (
@@ -105,81 +108,8 @@ _ASSAY_REVIEW_STATUSES: frozenset[str] = frozenset(
         "protocol_citation_conflict",
     }
 )
-_HITLIST_MS_VALUE_MAP: dict[str, dict[str, str]] = {
-    "acquisition_scheme": {
-        "mrm": "targeted_ms2",
-        "prm": "targeted_ms2",
-        "surequant": "targeted_ms2",
-        "tomahaq": "targeted_ms3",
-        "tomahaq_ms3": "targeted_ms3",
-        "mixed": "unknown",
-    },
-    "analyzer_family": {
-        "orbitrap": "orbitrap_high_res",
-        "fticr": "orbitrap_high_res",
-        "tof": "qtof_medium_res",
-        "qtof": "qtof_medium_res",
-        "ion_trap": "ion_trap_low_res",
-        "qqq": "triple_quad",
-        "maldi": "unknown",
-        "mixed": "unknown",
-    },
-    "ion_mobility": {
-        "tims": "tims_pasef",
-        "twims": "unknown",
-        "mixed": "unknown",
-    },
-    "fragmentation_mode": {
-        "etd": "ethcd_etd",
-        "ethcd": "ethcd_etd",
-        "uvpd": "unknown",
-        "mixed": "unknown",
-    },
-    "alkylation_state": {},
-    "reduction_reagent": {
-        "tcep_hcl": "tcep",
-        "dithiothreitol": "dtt",
-        "unreduced": "none",
-        "mixed": "unknown",
-    },
-    "alkylation_timing": {
-        "post_elution_reduced_alkylated": "post_elution",
-        "post_ip": "post_elution",
-        "in_lysis": "lysis_only",
-        "mixed": "unknown",
-    },
-    "labeling_chemistry": {
-        "tmt": "tmt_itraq",
-        "itraq": "tmt_itraq",
-        "silac": "dimethyl_silac",
-        "aqua": "dimethyl_silac",
-        "mixed": "unknown",
-    },
-    "prep_protocol": {
-        "mapp": "mapp_proteasome_ip",
-        "synthetic_library": "synthetic_assay",
-        "mixed": "unknown",
-    },
-    "search_mode": {
-        "spectral_library": "spectral_library_dia",
-        "targeted": "database_search",
-        "mixed": "unknown",
-    },
-    "rescoring_method": {
-        "percolator": "ml_percolator",
-        "percolator_mokapot": "ml_percolator",
-        "ms2rescore": "dl_neural_rescore",
-        "ms2rescore_ml": "dl_neural_rescore",
-        "diann_nn": "dl_neural_rescore",
-        "prosit_ml": "dl_neural_rescore",
-    },
-    "id_evidence": {
-        "dia_library_match": "msms_direct",
-        "targeted_transition": "msms_direct",
-        "mbr_transfer": "match_between_runs",
-        "unobserved": "unknown",
-    },
-}
+# Single source of truth shared with models/ms_assay.py (zero vocabulary drift!).
+_HITLIST_MS_VALUE_MAP: dict[str, dict[str, str]] = _MS_ASSAY_VALUE_ALIASES
 _MHC_FREE_ENDPOINTS: frozenset[str] = frozenset(
     {
         "ms_quantity:retention_time",
@@ -212,6 +142,46 @@ def canonicalize_hitlist_ms_assay_value(axis: str, raw_val: Any) -> str | None:
     if mapped and mapped != "unknown" and mapped in valid:
         return mapped
     return None
+
+
+def audit_unmapped_hitlist_ms_assay_tokens(
+    samples_table: Any,
+    *,
+    raise_on_unmapped: bool = False,
+) -> dict[str, dict[str, int]]:
+    """Detect any non-empty Hitlist ``ms_*`` tokens that would silently drop to ``None``.
+
+    Explicitly recognized aliases (including tokens intentionally folded to ``"unknown"`` such as
+    ``"mixed"``, ``"maldi"``, ``"twims"``, ``"unobserved"``) are treated as handled; anything else
+    is returned under ``{column_name: {token: row_count}}`` (and raises when ``raise_on_unmapped``
+    is True) so upstream vocabulary drift never silently discards MS modality signal.
+    """
+    if samples_table is None or int(samples_table.num_rows) == 0:
+        return {}
+    import pyarrow as pa
+    import pyarrow.compute as _pc_mod
+
+    pc: Any = _pc_mod
+    names = set(samples_table.schema.names)
+    unmapped: dict[str, dict[str, int]] = {}
+    for col_k, axis_k in _HITLIST_MS_AXIS_COLUMNS:
+        if col_k not in names:
+            continue
+        valid = set(_MS_ASSAY_VOCAB.get(axis_k, ()))
+        handled = valid | set(_HITLIST_MS_VALUE_MAP.get(axis_k, {}).keys()) | {"", "unknown"}
+        norm_col = pc.utf8_lower(
+            pc.utf8_trim_whitespace(pc.fill_null(samples_table[col_k].cast(pa.string()), ""))
+        )
+        for item in pc.value_counts(norm_col).to_pylist():
+            tok = str(item.get("values") or "")
+            cnt = int(item.get("counts") or 0)
+            if cnt > 0 and tok not in handled:
+                unmapped.setdefault(col_k, {})[tok] = cnt
+    if raise_on_unmapped and unmapped:
+        raise ValueError(
+            f"Unmapped Hitlist MS assay tokens would silently drop to None: {unmapped}"
+        )
+    return unmapped
 
 
 _LINEAR_INTENSITY_UNITS: frozenset[str] = frozenset(

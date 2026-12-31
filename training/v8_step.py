@@ -86,7 +86,7 @@ def train_step_v8(
     tcr_infonce_temperature: float = 0.25,
     tcr_infonce_configured: bool = False,
     aux_weight_mult: float = 1.0,
-    dia_dda_pairs: Sequence[tuple[str, float]] = (),
+    dia_dda_pairs: Sequence[tuple[Any, ...]] = (),
     dia_dda_weight: float = 0.0,
     indirect_ms_batch: Any | None = None,
     indirect_ms_config: Any | None = None,
@@ -628,10 +628,25 @@ def train_step_v8(
                 deferred_total_terms.append(w_ezl.detach().float().reshape(()))
 
         if dia_dda_pairs and dia_dda_weight > 0.0:
+            dd_peps = [str(it[0]) for it in dia_dda_pairs]
+            dd_deltas = [float(it[1]) for it in dia_dda_pairs]
+            has_per_pair_ms = any(len(it) >= 4 for it in dia_dda_pairs)
+            dd_dia_assays = (
+                [it[2] if len(it) >= 4 else None for it in dia_dda_pairs]
+                if has_per_pair_ms
+                else None
+            )
+            dd_dda_assays = (
+                [it[3] if len(it) >= 4 else None for it in dia_dda_pairs]
+                if has_per_pair_ms
+                else None
+            )
             dl, dm = compute_v8_dia_dda_contrast_loss(
                 model,
-                [p for p, _ in dia_dda_pairs],
-                [d for _, d in dia_dda_pairs],
+                dd_peps,
+                dd_deltas,
+                dia_assays=dd_dia_assays,
+                dda_assays=dd_dda_assays,
                 defer_metric_sync=True,
             )
             if dl is not None:

@@ -63,6 +63,7 @@ MS_ASSAY_VOCAB: dict[str, tuple[str, ...]] = {
         "hcd",
         "cid",
         "ethcd_etd",
+        "excid",
         "unknown",
     ),
     "prep_protocol": (
@@ -82,6 +83,7 @@ MS_ASSAY_VOCAB: dict[str, tuple[str, ...]] = {
         "dda",
         "dda_pasef",
         "dia",
+        "narrow_window_dia",
         "dia_pasef",
         "targeted_ms2",
         "targeted_ms3",
@@ -89,7 +91,9 @@ MS_ASSAY_VOCAB: dict[str, tuple[str, ...]] = {
     ),
     "analyzer_family": (
         "orbitrap_high_res",
+        "orbitrap_astral",
         "timstof",
+        "zenotof",
         "qtof_medium_res",
         "ion_trap_low_res",
         "triple_quad",
@@ -125,32 +129,103 @@ MS_ASSAY_VOCAB: dict[str, tuple[str, ...]] = {
 
 MS_ASSAY_AXES: tuple[str, ...] = tuple(MS_ASSAY_VOCAB.keys())
 
-#: Legacy value aliases accepted on canonical axes for backward compatibility with older shards.
-_LEGACY_VALUE_ALIASES: dict[str, dict[str, str]] = {
-    "fragmentation_mode": {"uvpd": "unknown"},
+#: Value aliases accepted on canonical axes (shared single source of truth with Hitlist v21+).
+MS_ASSAY_VALUE_ALIASES: dict[str, dict[str, str]] = {
+    "fragmentation_mode": {
+        "etd": "ethcd_etd",
+        "ethcd": "ethcd_etd",
+        "uvpd": "unknown",
+        "mixed": "unknown",
+    },
     "acquisition_scheme": {
         "surequant": "targeted_ms2",
         "prm": "targeted_ms2",
+        "srm": "targeted_ms2",
         "mrm": "targeted_ms2",
+        "tomahaq": "targeted_ms3",
         "tomahaq_ms3": "targeted_ms3",
         "swath": "dia",
         "swath_dia": "dia",
         "zenoswath": "dia",
         "zenoswath_dia": "dia",
+        "mixed": "unknown",
     },
     "analyzer_family": {
-        "zenotof": "qtof_medium_res",
-        "zenotof_7600": "qtof_medium_res",
-        "sciex_zenotof": "qtof_medium_res",
-        "qtof_zeno": "qtof_medium_res",
+        "orbitrap": "orbitrap_high_res",
+        "fticr": "orbitrap_high_res",
+        "zenotof_7600": "zenotof",
+        "sciex_zenotof": "zenotof",
+        "qtof_zeno": "zenotof",
+        "tof": "qtof_medium_res",
+        "qtof": "qtof_medium_res",
+        "ion_trap": "ion_trap_low_res",
+        "qqq": "triple_quad",
+        "maldi": "unknown",
+        "mixed": "unknown",
+    },
+    "ion_mobility": {
+        "tims": "tims_pasef",
+        "twims": "unknown",
+        "mixed": "unknown",
+    },
+    "alkylation_state": {},
+    "reduction_reagent": {
+        "tcep_hcl": "tcep",
+        "dithiothreitol": "dtt",
+        "unreduced": "none",
+        "mixed": "unknown",
+    },
+    "alkylation_timing": {
+        "post_elution_reduced_alkylated": "post_elution",
+        "post_ip": "post_elution",
+        "in_lysis": "lysis_only",
+        "mixed": "unknown",
+    },
+    "labeling_chemistry": {
+        "tmt": "tmt_itraq",
+        "itraq": "tmt_itraq",
+        "silac": "dimethyl_silac",
+        "aqua": "dimethyl_silac",
+        "mixed": "unknown",
+    },
+    "prep_protocol": {
+        "mapp": "mapp_proteasome_ip",
+        "synthetic_library": "synthetic_assay",
+        "mild_acid_elution": "mild_acid_surface",
+        "secreted_mhc_ip": "soluble_mhc",
+        "low_input_micro_ip": "acid_elution_ip",
+        "sequential_ip": "acid_elution_ip",
+        "acid_elution_ip_brp_fractionated": "acid_elution_ip",
+        "mixed": "unknown",
+    },
+    "search_mode": {
+        "spectral_library": "spectral_library_dia",
+        "direct_dia": "library_free_dia",
+        "targeted": "database_search",
+        "mixed": "unknown",
     },
     "rescoring_method": {
+        "percolator": "ml_percolator",
         "percolator_mokapot": "ml_percolator",
+        "iprophet": "ml_percolator",
+        "ms2rescore": "dl_neural_rescore",
         "ms2rescore_ml": "dl_neural_rescore",
         "diann_nn": "dl_neural_rescore",
         "prosit_ml": "dl_neural_rescore",
+        "inspire": "dl_neural_rescore",
+        "msbooster": "dl_neural_rescore",
+        "tims2rescore": "dl_neural_rescore",
+    },
+    "id_evidence": {
+        "dia_library_match": "msms_direct",
+        "dia_direct_fragment": "msms_direct",
+        "targeted_transition": "msms_direct",
+        "mbr_transfer": "match_between_runs",
+        "unobserved": "unknown",
+        "mixed": "unknown",
     },
 }
+_LEGACY_VALUE_ALIASES = MS_ASSAY_VALUE_ALIASES
 
 #: Legacy axes retained for validation & deterministic canonicalization of older Parquet shards.
 MS_ASSAY_LEGACY_VOCAB: dict[str, tuple[str, ...]] = {
@@ -283,10 +358,14 @@ def canonicalize_ms_assay_context(
         inst_f = str(ms_assay.get("instrument_family", "") or "").strip().lower()
         if inst_f == "timstof_pro_flex":
             out["analyzer_family"] = "timstof"
-        elif inst_f in ("qtof_tripletof", "zenotof", "zenotof_7600", "sciex_zenotof", "qtof_zeno"):
+        elif inst_f in ("zenotof", "zenotof_7600", "sciex_zenotof", "qtof_zeno"):
+            out["analyzer_family"] = "zenotof"
+        elif inst_f == "qtof_tripletof":
             out["analyzer_family"] = "qtof_medium_res"
         elif inst_f == "triple_quad":
             out["analyzer_family"] = "triple_quad"
+        elif inst_f == "orbitrap_astral":
+            out["analyzer_family"] = "orbitrap_astral"
         elif inst_f.startswith("orbitrap_") or inst_f == "mixed_orbitrap":
             out["analyzer_family"] = "orbitrap_high_res"
     if "analyzer_family" not in out:
@@ -338,7 +417,7 @@ def infer_ms_acquisition_paradigm(
     if ms_assay:
         canon = canonicalize_ms_assay_context(ms_assay)
         sch = canon.get("acquisition_scheme", "")
-        if sch in ("dia", "dia_pasef"):
+        if sch in ("dia", "narrow_window_dia", "dia_pasef"):
             return "dia"
         if sch in ("dda", "dda_pasef"):
             return "dda"
@@ -569,6 +648,7 @@ __all__ = [
     "MSAssayLayer",
     "MS_ASSAY_AXES",
     "MS_ASSAY_LEGACY_VOCAB",
+    "MS_ASSAY_VALUE_ALIASES",
     "MS_ASSAY_VOCAB",
     "PEP_BIOPHYS_DIM",
     "canonicalize_ms_assay_context",

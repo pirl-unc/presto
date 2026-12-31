@@ -16,7 +16,7 @@ import inspect
 import json
 import math
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, overload
 
 import numpy as np
 
@@ -886,6 +886,7 @@ def _holdout_species_keep_mask(
     return keep
 
 
+@overload
 def extract_dia_vs_dda_pairs_from_contrasts(
     contrasts_table: Any | None,
     *,
@@ -894,8 +895,34 @@ def extract_dia_vs_dda_pairs_from_contrasts(
     split_policy: str = "hitlist_native",
     allow_test_split: bool = False,
     forbidden_obs_ids: Iterable[str] | None = None,
-) -> list[tuple[str, float]]:
-    """Extract median-aggregated ``(peptide, delta_centered)`` DIA-vs-DDA pairs cleanly."""
+    include_ms_assay: Literal[False] = False,
+) -> list[tuple[str, float]]: ...
+
+
+@overload
+def extract_dia_vs_dda_pairs_from_contrasts(
+    contrasts_table: Any | None,
+    *,
+    split: str = "train",
+    protected: Any | None = None,
+    split_policy: str = "hitlist_native",
+    allow_test_split: bool = False,
+    forbidden_obs_ids: Iterable[str] | None = None,
+    include_ms_assay: Literal[True],
+) -> list[tuple[str, float, dict[str, str], dict[str, str]]]: ...
+
+
+def extract_dia_vs_dda_pairs_from_contrasts(
+    contrasts_table: Any | None,
+    *,
+    split: str = "train",
+    protected: Any | None = None,
+    split_policy: str = "hitlist_native",
+    allow_test_split: bool = False,
+    forbidden_obs_ids: Iterable[str] | None = None,
+    include_ms_assay: bool = False,
+) -> list[tuple[str, float]] | list[tuple[str, float, dict[str, str], dict[str, str]]]:
+    """Extract median-aggregated DIA-vs-DDA pairs cleanly, optionally with per-arm MS context."""
     canonical_split = _normalize_split_request(split, allow_test_split=allow_test_split)
     if split_policy not in ("hitlist_native", "presto_canonical_embargo"):
         raise ValueError(
@@ -1011,12 +1038,54 @@ def extract_dia_vs_dda_pairs_from_contrasts(
     peps = pc.utf8_upper(
         pc.utf8_trim_whitespace(pc.fill_null(sub["peptide"].cast(pa.string()), ""))
     )
-    by_pep: dict[str, list[float]] = {}
     has_du = "delta_unit" in sub.schema.names
     du_list = sub["delta_unit"].to_pylist() if has_du else ["log10"] * int(sub.num_rows)
     _log10_of_2 = 0.3010299956639812
-    for pep_s, d_v, du_raw in zip(
-        peps.to_pylist(), sub["delta_value"].to_pylist(), du_list, strict=True
+    if not include_ms_assay:
+        by_pep: dict[str, list[float]] = {}
+        for pep_s, d_v, du_raw in zip(
+            peps.to_pylist(), sub["delta_value"].to_pylist(), du_list, strict=True
+        ):
+            if not pep_s or d_v is None:
+                continue
+            fv = float(d_v)
+            if not math.isfinite(fv):
+                continue
+            du_l = str(du_raw or "").strip().lower()
+            if "log2" in du_l:
+                # compute_v8_dia_dda_contrast_loss supervises log10(DIA) - log10(DDA)
+                fv *= _log10_of_2
+            by_pep.setdefault(str(pep_s), []).append(fv)
+        return [(p, float(np.median(vs))) for p, vs in sorted(by_pep.items()) if vs]
+
+    # Extract per-arm canonical MS assay covariates (Arm A = DIA, Arm B = DDA).
+    # Shared sample-prep axes (alkylation/labeling/prep) fall back from Arm A only when
+    # Arm B lacks them; acquisition/search/rescoring/id_evidence never bleed across arms.
+    sub_names = set(sub.schema.names)
+    a_cols: list[tuple[str, list[Any]]] = [
+        (axis_k, sub[col_k].to_pylist())
+        for col_k, axis_k in _HITLIST_MS_AXIS_COLUMNS
+        if col_k in sub_names
+    ]
+    b_cols: list[tuple[str, list[Any]]] = [
+        (axis_k, sub[f"arm_b_{col_k}"].to_pylist())
+        for col_k, axis_k in _HITLIST_MS_AXIS_COLUMNS
+        if f"arm_b_{col_k}" in sub_names
+    ]
+    _shared_prep_axes = frozenset(
+        {
+            "alkylation_state",
+            "reduction_reagent",
+            "alkylation_timing",
+            "labeling_chemistry",
+            "prep_protocol",
+        }
+    )
+    by_mod: dict[
+        tuple[str, tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]], list[float]
+    ] = {}
+    for row_i, (pep_s, d_v, du_raw) in enumerate(
+        zip(peps.to_pylist(), sub["delta_value"].to_pylist(), du_list, strict=True)
     ):
         if not pep_s or d_v is None:
             continue
@@ -1025,10 +1094,30 @@ def extract_dia_vs_dda_pairs_from_contrasts(
             continue
         du_l = str(du_raw or "").strip().lower()
         if "log2" in du_l:
-            # compute_v8_dia_dda_contrast_loss supervises log10(DIA) - log10(DDA)
             fv *= _log10_of_2
-        by_pep.setdefault(str(pep_s), []).append(fv)
-    return [(p, float(np.median(vs))) for p, vs in sorted(by_pep.items()) if vs]
+        ms_a: dict[str, str] = {}
+        for axis_k, col_vals in a_cols:
+            cv = canonicalize_hitlist_ms_assay_value(axis_k, col_vals[row_i])
+            if cv:
+                ms_a[axis_k] = cv
+        ms_b: dict[str, str] = {}
+        for axis_k, col_vals in b_cols:
+            cv = canonicalize_hitlist_ms_assay_value(axis_k, col_vals[row_i])
+            if cv:
+                ms_b[axis_k] = cv
+        for ax_p in _shared_prep_axes:
+            if ax_p in ms_a and ax_p not in ms_b:
+                ms_b[ax_p] = ms_a[ax_p]
+        ms_a.setdefault("acquisition_scheme", "dia")
+        ms_b.setdefault("acquisition_scheme", "dda")
+        ka = tuple(sorted(ms_a.items()))
+        kb = tuple(sorted(ms_b.items()))
+        by_mod.setdefault((str(pep_s), ka, kb), []).append(fv)
+    return [
+        (p, float(np.median(vs)), dict(ka), dict(kb))
+        for (p, ka, kb), vs in sorted(by_mod.items())
+        if vs
+    ]
 
 
 def build_apc_contrast_pool_from_contrasts(

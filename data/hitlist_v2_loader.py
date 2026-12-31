@@ -36,12 +36,14 @@ import json
 import math
 from pathlib import Path
 from typing import Any, Literal
+import warnings
 
 import numpy as np
 
 from .arrow_pool import (
     ArrowObservationPool,
     _is_canonical_aa_seq,
+    audit_unmapped_hitlist_ms_assay_tokens,
     convert_measurement_to_canonical,
     normalize_qualifier_strict,
 )
@@ -1178,6 +1180,18 @@ _CONTRAST_ARM_B_JOIN_COLS: tuple[str, ...] = (
     "ph",
     "digestion_enzyme",
     "processing_pathway",
+    "ms_acquisition_scheme",
+    "ms_analyzer_family",
+    "ms_ion_mobility",
+    "ms_fragmentation_mode",
+    "ms_alkylation_state",
+    "ms_reduction_reagent",
+    "ms_alkylation_timing",
+    "ms_labeling_chemistry",
+    "ms_prep_protocol",
+    "ms_search_mode",
+    "ms_rescoring_method",
+    "ms_id_evidence",
 )
 
 
@@ -1804,6 +1818,17 @@ def load_hitlist_v2_release(
     samples_filt, n_alk_remapped = HitlistMSProtocolNormalizer.normalize_alkylation_column(
         samples_filt, stream_name="class1_elution_ms"
     )
+    unmapped_ms_tokens = audit_unmapped_hitlist_ms_assay_tokens(samples_filt)
+    if unmapped_ms_tokens:
+        warnings.warn(
+            f"[hitlist_v2] Unmapped MS assay tokens dropped to None: {unmapped_ms_tokens}",
+            UserWarning,
+            stacklevel=2,
+        )
+        print(
+            f"[hitlist_v2] WARNING: unmapped MS assay tokens dropped to None: {unmapped_ms_tokens}",
+            flush=True,
+        )
     sample_ids_arr = samples_filt["sample_id"].combine_chunks()
     il_holdout_set = _norm_v2_il_holdout_modalities(pol.il_holdout_modalities)
     # When requesting validation with il_holdout_modalities enabled, train-split samples are
@@ -1856,6 +1881,7 @@ def load_hitlist_v2_release(
         "mhc_catalog_size": len(mhc_by_id),
         "primary_peptide_mappings": len(pmap_idx),
         "alkylation_remapped_samples": int(n_alk_remapped),
+        "unmapped_ms_assay_tokens": unmapped_ms_tokens,
         "dedup_dropped_ms_presence_rows": 0,
         "dda_empirical_missing_excluded_from_presence": 0,
         "reported_lloq_censored_kept": 0,
