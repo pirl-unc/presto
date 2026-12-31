@@ -15,6 +15,12 @@ from typing import Any
 import numpy as np
 
 from ..data.modular import ENDPOINTS, observation_target
+from .metrics import (
+    safe_auprc as _safe_auprc,
+    safe_auroc as _safe_auroc,
+    safe_pearson as _safe_pearson,
+    safe_spearman as _safe_spearman,
+)
 
 #: Canonical external-predictor training-set overlap exclusions for strictly mutually-disjoint
 #: Hitlist v16 validation panels (0% Presto training overlap AND 0% external SoTA overlap).
@@ -187,40 +193,6 @@ def _is_classical_human_mhc(mhc_obj: Any) -> bool:
         prov.get("allele") or prov.get("mhc_name") or getattr(mhc_obj, "name", None) or ""
     ).upper()
     return any(tok in al for tok in ("HLA-A*", "HLA-B*", "HLA-C*", "HLA-DR", "HLA-DQ", "HLA-DP"))
-
-
-def _safe_spearman(y: np.ndarray, p: np.ndarray) -> float | None:
-    if len(y) < 3 or np.std(y) == 0.0 or np.std(p) == 0.0:
-        return None
-    from scipy.stats import spearmanr
-
-    val = float(spearmanr(y, p).statistic)
-    return val if math.isfinite(val) else None
-
-
-def _safe_pearson(y: np.ndarray, p: np.ndarray) -> float | None:
-    if len(y) < 3 or np.std(y) == 0.0 or np.std(p) == 0.0:
-        return None
-    from scipy.stats import pearsonr
-
-    val = float(pearsonr(y, p).statistic)
-    return val if math.isfinite(val) else None
-
-
-def _safe_auroc(yb: np.ndarray, score: np.ndarray) -> float | None:
-    if len(yb) < 2 or len(set(yb.tolist())) < 2:
-        return None
-    from sklearn.metrics import roc_auc_score
-
-    return float(roc_auc_score(yb, score))
-
-
-def _safe_auprc(yb: np.ndarray, score: np.ndarray) -> float | None:
-    if len(yb) < 2 or len(set(yb.tolist())) < 2:
-        return None
-    from sklearn.metrics import average_precision_score
-
-    return float(average_precision_score(yb, score))
 
 
 def _mhc_class_of(row: Any) -> str:

@@ -1,3 +1,15 @@
+# 2026-12-30 Phase 4 — v19-Only Data Layer, `train_v8` Split, Negative Consolidation & Wave M/D/F Winner Freeze
+
+Spec: [2026-12-30_phase4-v19-only-split-and-winner-freeze.md](../experiments/agents/antigravity/plans/2026-12-30_phase4-v19-only-split-and-winner-freeze.md)
+
+- [ ] **Phase 4.1 — Split `training/train_v8.py` (5,390 LOC) into `v8_losses`, `v8_contrasts`, `v8_optimizer`, `v8_step` + Centralize `training/metrics.py`.**
+- [ ] **Phase 4.2 — Consolidate `causal_negatives`, `synthetic_negatives`, `binding_negatives` into `training/batch_negatives.py` & Trim `biological_prior_negatives.py`.**
+- [ ] **Phase 4.3 — Retire Legacy v12/v14 Parquet Shard Paths (`modular_sources.py`, `measurement_curation.py`, `corpus_loader.py`, `source_expression_enrichment.py`, `runplz_presto_v6.py`).**
+- [ ] **Phase 4.4 — Close Out Wave F (`v19`, `8` Arms, GCP H100s), Freeze Proven Wave M/D/F Winners, Drop Losing Branches & Slim/Rename `runplz_presto_v6.py` → `scripts/train_presto.py`.**
+- [ ] **Phase 4.5 — Full Verification (`./lint.sh` + full `./test.sh` + Review Summary).**
+
+---
+
 # 2026-12-30 Presto Phase-1 Unification & Phase-2 Legacy Pruning
 
 Spec: [2026-12-30_phase1-phase2-architecture-unification-and-pruning.md](../experiments/agents/antigravity/plans/2026-12-30_phase1-phase2-architecture-unification-and-pruning.md)

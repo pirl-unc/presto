@@ -40,6 +40,7 @@ from ..data.ms_intensity_pairs import (
     IndirectMSIntensityBatch,
     WithinSampleMSItem,
 )
+from .metrics import ndcg_at_k as _ndcg_at_k, safe_pearson, safe_spearman
 
 _SQRT_2 = math.sqrt(2.0)
 
@@ -682,39 +683,13 @@ def compute_v8_indirect_ms_intensity_loss(
 
 
 def _spearman_rho(x: np.ndarray, y: np.ndarray) -> float:
-    from scipy.stats import spearmanr
-
-    if len(x) < 3 or np.std(x) < 1e-12 or np.std(y) < 1e-12:
-        return float("nan")
-    res = spearmanr(x, y)
-    val = float(getattr(res, "statistic", res[0]))
-    return val if math.isfinite(val) else float("nan")
+    val = safe_spearman(x, y, min_n=3)
+    return float("nan") if val is None else val
 
 
 def _pearson_r(x: np.ndarray, y: np.ndarray) -> float:
-    if len(x) < 3 or np.std(x) < 1e-12 or np.std(y) < 1e-12:
-        return float("nan")
-    r = float(np.corrcoef(x, y)[0, 1])
-    return r if math.isfinite(r) else float("nan")
-
-
-def _ndcg_at_k(y_true_log10: np.ndarray, y_pred: np.ndarray, k: int = 20) -> float:
-    """Compute NDCG@k on non-negative min-shifted log-intensities."""
-    n = len(y_true_log10)
-    if n < 2:
-        return float("nan")
-    kk = min(int(k), n)
-    # Shift relevance to strictly non-negative gains (preserving exact log-intensity ordering)
-    rel = np.asarray(y_true_log10, dtype=np.float64) - float(np.min(y_true_log10))
-    gains = np.expm1(np.clip(rel, 0.0, 8.0))
-    if float(np.max(gains)) <= 0.0:
-        return float("nan")
-    disc = 1.0 / np.log2(np.arange(2, kk + 2, dtype=np.float64))
-    pred_order = np.argsort(-np.asarray(y_pred, dtype=np.float64))[:kk]
-    ideal_order = np.argsort(-gains)[:kk]
-    dcg = float(np.sum(gains[pred_order] * disc))
-    idcg = float(np.sum(gains[ideal_order] * disc))
-    return (dcg / idcg) if idcg > 0.0 else float("nan")
+    val = safe_pearson(x, y, min_n=3)
+    return float("nan") if val is None else val
 
 
 def _binary_auroc_auprc(y_true: np.ndarray, y_score: np.ndarray) -> tuple[float, float]:

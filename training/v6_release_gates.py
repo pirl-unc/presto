@@ -25,8 +25,7 @@ from dataclasses import replace
 from typing import Any, Mapping, Sequence
 
 import numpy as np
-from scipy.stats import spearmanr
-from sklearn.metrics import average_precision_score, roc_auc_score
+from sklearn.metrics import roc_auc_score
 import torch
 
 from ..data.modular import Component, Context, Exposure, MHCInput, Observation
@@ -64,10 +63,9 @@ def expected_top_k_ppv(scores: np.ndarray, labels: np.ndarray, k: int) -> tuple[
 
 
 def _safe_spearman(a: np.ndarray, b: np.ndarray) -> float | None:
-    if len(a) < 3 or np.std(a) == 0.0 or np.std(b) == 0.0:
-        return None
-    val = float(spearmanr(a, b).statistic)
-    return round(val, 4) if np.isfinite(val) else None
+    from .metrics import safe_spearman
+
+    return safe_spearman(a, b, min_n=3, decimals=4)
 
 
 @torch.no_grad()
@@ -403,15 +401,15 @@ def run_v6_mechanistic_audit(
 
 
 def _safe_auroc(y: np.ndarray, s: np.ndarray) -> float | None:
-    if len(y) < 2 or len(set(y.tolist())) < 2:
-        return None
-    return round(float(roc_auc_score(y, s)), 4)
+    from .metrics import safe_auroc
+
+    return safe_auroc(y, s, min_n=2, decimals=4)
 
 
 def _safe_auprc(y: np.ndarray, s: np.ndarray) -> float | None:
-    if len(y) < 2 or len(set(y.tolist())) < 2:
-        return None
-    return round(float(average_precision_score(y, s)), 4)
+    from .metrics import safe_auprc
+
+    return safe_auprc(y, s, min_n=2, decimals=4)
 
 
 @torch.no_grad()
