@@ -225,10 +225,12 @@ def test_hardware_planner_matrix_monotonicity_and_precision_gating() -> None:
         wl_g3.effective_memory_scale > wl_g2.effective_memory_scale > wl_g1.effective_memory_scale
     )
 
-    # 6. Geometric OOM backoff disables Phase-A fusion & skip-ckpt immediately and tightens chunks
+    # 6. Geometric OOM backoff disables skip-ckpt at L1, preserves Phase-A fusion at L1,
+    #    and disables Phase-A fusion at L2 while monotonically tightening chunk budgets.
     b1 = h100_m.backoff_for_oom(1)
     b2 = h100_m.backoff_for_oom(2)
-    assert not b1.should_fuse_shared_bank_phase_a(1024, 1)
+    assert b1.should_fuse_shared_bank_phase_a(1024, 1)
+    assert not b2.should_fuse_shared_bank_phase_a(1024, 1)
     assert b1.sb_skip_ckpt_budget == 0
     assert b2.sb_pair_chunk_size <= b1.sb_pair_chunk_size < h100_m.sb_pair_chunk_size
     assert b2.sb_cand_budget <= b1.sb_cand_budget < h100_m.sb_cand_budget
@@ -526,7 +528,7 @@ def test_train_step_v8_execution_plan_backoff_math_parity() -> None:
     assert sb_batch is not None
 
     plan_base = HardwareRuntimePlanner.plan_training(m1, uses_shared_bank=True)
-    plan_oom = plan_base.backoff_for_oom(1)
+    plan_oom = plan_base.backoff_for_oom(2)
     assert plan_base.should_fuse_shared_bank_phase_a(len(rows), 1)
     assert not plan_oom.should_fuse_shared_bank_phase_a(len(rows), 1)
 

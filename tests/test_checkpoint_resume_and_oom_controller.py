@@ -1,0 +1,260 @@
+"""Regression tests for name-keyed checkpoint resume (EMA + Muon/AdamW) and OOM controller."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import random
+
+import pytest
+import torch
+
+from presto.data.modular import MHCInput, Observation
+from presto.models.execution_policy import (
+    HardwareProfile,
+    HardwareRuntimePlanner,
+    ModelWorkloadSpec,
+)
+from presto.models.presto_v8 import PrestoConfig, PrestoV8
+from presto.training.runner_checkpoints import restore_v6_checkpoint, save_v6_checkpoint
+from presto.training.v8_helpers import EMA, AdaptiveMicrobatchController
+from presto.training.v8_optimizer import build_v8_optimizer
+from presto.training.v8_step import train_step_v8
+
+_G1 = "GSHSMRYFFTSVSRPGRGEPRFIAVGYVDDTQFVRFDSDAASQRMEPRAPWIEQEGPEYWDGETRKVKAHSQTHRVDLGTLRG"
+_G2 = "GSHTVQRMYGCDVGSDWRFLRGYHQYAYDGKDYIALKEDLRSWTAADMAAQTTKHKWEAAHVAEQLRAYLEGTCVEWLRRYLE"
+
+
+def _tiny_cfg() -> PrestoConfig:
+    return PrestoConfig.from_flat(
+        d_model=32,
+        n_layers=1,
+        n_heads=4,
+        d_ff=64,
+        d_ctx=16,
+        dropout=0.0,
+        pos_encoding="rope",
+        pfr_pos_mode="exp_decay_hbond",
+        bag_agg_mode="bag_locus_logsumexp",
+        register_preserving=True,
+        core_relative=True,
+        direct_bilinear_rank=8,
+        ms_encoder_mode="shared_rope_adapter_detach_fly",
+    )
+
+
+def _sample_obs() -> list[Observation]:
+    m1 = MHCInput(groove1=_G1, groove2=_G2, mhc_class="I", species1="human")
+    return [
+        Observation(
+            observation_id="o1",
+            source="t",
+            endpoint="ic50",
+            peptide="GILGFVFTL",
+            mhc=(m1,),
+            value=25.0,
+            unit="nM",
+        ),
+        Observation(
+            observation_id="o2",
+            source="t",
+            endpoint="ic50",
+            peptide="NLVPMVATV",
+            mhc=(m1,),
+            value=800.0,
+            unit="nM",
+        ),
+    ]
+
+
+def test_legacy_wave_g2_checkpoint_resumes_muon_adamw_and_ema_after_vocab_expansion(
+    tmp_path: Path,
+) -> None:
+    """Simulate resuming Wave G2 step-00800.tar (missing 4 new MS vocab keys & param names)."""
+    torch.manual_seed(7)
+    src_model = PrestoV8(_tiny_cfg())
+    src_opt = build_v8_optimizer(src_model, optimizer_type="muon_adamw", lr=1e-3, fused_adamw=False)
+    src_ema = EMA(src_model, decay=0.99)
+    obs = _sample_obs()
+    for _ in range(2):
+        train_step_v8(src_model, src_opt, obs)
+        src_ema.update(src_model)
+
+    ckpt_path = tmp_path / "step_00800.pt"
+    fp = {"run_id": "g2_test", "manifest_sha256": "abc"}
+    save_v6_checkpoint(
+        ckpt_path,
+        step=800,
+        run_id="g2_test",
+        run_name="g2",
+        size_preset="XS",
+        model_config=src_model.config.to_dict(),
+        model=src_model,
+        optimizer=src_opt,
+        famo=None,
+        rng=random.Random(1),
+        val_history=[],
+        ema=src_ema,
+        continuation_fingerprint=fp,
+    )
+
+    # Strip the 4 newly-promoted MS_ASSAY_VOCAB params AND optimizer_param_names to reproduce
+    # an exact pre-5b0ff71c Wave G2 step-00800.tar checkpoint!
+    new_ms_keys = {
+        "output_types.ms_axis_emb.acquisition_scheme__narrow_window_dia",
+        "output_types.ms_axis_emb.analyzer_family__orbitrap_astral",
+        "output_types.ms_axis_emb.analyzer_family__zenotof",
+        "output_types.ms_axis_emb.fragmentation_mode__excid",
+    }
+    raw = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    saved_adam_names: list[list[str]] = raw.pop("optimizer_param_names")["adamw"]
+    for k in new_ms_keys:
+        assert k in raw["model_state_dict"]
+        del raw["model_state_dict"][k]
+        assert k in raw["ema_state_dict"]["shadow"]
+        del raw["ema_state_dict"]["shadow"][k]
+
+    # Remove those 4 params from saved AdamW param_groups & state (exact legacy layout)
+    adam_sd = raw["optimizer_state_dict"]["adamw"]
+    new_groups = []
+    new_state = {}
+    old_state = adam_sd["state"]
+    next_id = 0
+    for g, g_names in zip(adam_sd["param_groups"], saved_adam_names, strict=True):
+        kept_ids = []
+        for old_id, pname in zip(g["params"], g_names, strict=True):
+            if pname in new_ms_keys:
+                continue
+            nid = next_id
+            next_id += 1
+            kept_ids.append(nid)
+            if old_id in old_state:
+                new_state[nid] = old_state[old_id]
+        ng = {k: v for k, v in g.items() if k != "params"}
+        ng["params"] = kept_ids
+        new_groups.append(ng)
+    raw["optimizer_state_dict"]["adamw"] = {"state": new_state, "param_groups": new_groups}
+    legacy_path = tmp_path / "legacy_step_00800.pt"
+    torch.save(raw, legacy_path)
+
+    # Restore into a fresh model with the 4 new vocab params
+    torch.manual_seed(99)
+    dst_model = PrestoV8(_tiny_cfg())
+    dst_opt = build_v8_optimizer(dst_model, optimizer_type="muon_adamw", lr=1e-3, fused_adamw=False)
+    dst_ema = EMA(dst_model, decay=0.99)
+    step, _, rid = restore_v6_checkpoint(
+        legacy_path,
+        model=dst_model,
+        optimizer=dst_opt,
+        famo=None,
+        rng=random.Random(2),
+        device=torch.device("cpu"),
+        ema=dst_ema,
+        expected_fingerprint=fp,
+    )
+    assert step == 800 and rid == "g2_test"
+
+    # 1. EMA updates & all pre-existing shadow weights must match 100% bit-for-bit!
+    assert dst_ema.updates == 2
+    for pname in dst_ema.names:
+        if pname in new_ms_keys:
+            assert torch.all(dst_ema.shadow[pname] == 0.0)
+        else:
+            assert torch.equal(dst_ema.shadow[pname], src_ema.shadow[pname])
+
+    # 2. Every pre-existing param in BOTH Muon and AdamW must keep exact moments!
+    src_by_name = dict(src_model.named_parameters())
+    dst_by_name = dict(dst_model.named_parameters())
+    restored_muon_n = 0
+    restored_adam_n = 0
+    for pname, dst_p in dst_by_name.items():
+        if pname in new_ms_keys:
+            assert dst_p not in dst_opt.adamw.state
+            continue
+        src_p = src_by_name[pname]
+        if src_p in src_opt.muon.state and src_opt.muon.state[src_p]:
+            restored_muon_n += 1
+            for sk, sv in src_opt.muon.state[src_p].items():
+                if isinstance(sv, torch.Tensor):
+                    assert torch.equal(dst_opt.muon.state[dst_p][sk], sv)
+        if src_p in src_opt.adamw.state and src_opt.adamw.state[src_p]:
+            restored_adam_n += 1
+            for sk, sv in src_opt.adamw.state[src_p].items():
+                if isinstance(sv, torch.Tensor):
+                    assert torch.equal(dst_opt.adamw.state[dst_p][sk], sv)
+    assert restored_muon_n > 0 and restored_adam_n > 0
+
+    # 3. Resumed training step runs cleanly with finite loss & updates EMA
+    mets = train_step_v8(dst_model, dst_opt, obs)
+    dst_ema.update(dst_model)
+    assert mets["loss_total"] > 0.0 and dst_ema.updates == 3
+
+
+def test_ema_load_state_fails_loudly_on_unexpected_or_mismatched_keys() -> None:
+    model = PrestoV8(_tiny_cfg())
+    ema = EMA(model, decay=0.99)
+    with pytest.raises(ValueError, match="unexpected parameter"):
+        ema.load_state({"updates": 5, "shadow": {"nonexistent.weight": torch.zeros(2)}}, model)
+    first_name = ema.names[0]
+    with pytest.raises(ValueError, match="shape mismatch"):
+        ema.load_state({"updates": 5, "shadow": {first_name: torch.zeros(1, 1, 1, 1)}}, model)
+
+
+def test_oom_controller_resets_backoff_on_split_recovers_on_low_vram_and_keeps_l1_fusion() -> None:
+    """Verify Stage-3 split resets backoff=0, low VRAM recovers backoff, and L1 keeps fusion."""
+    ctrl = AdaptiveMicrobatchController(
+        initial_cap=12288,
+        min_cap=1024,
+        sb_skip_ckpt_budget=0,
+        sb_skip_ckpt_max=24576,
+        max_oom_backoff_level=2,
+        probe_interval=2,
+    )
+    # Escalate backoff 0 -> 1 -> 2 at mb=1
+    assert ctrl.on_oom(batch_rows=11500, in_warmup=False) == 12288
+    assert ctrl.oom_backoff_level == 1
+    assert ctrl.on_oom(batch_rows=11500, in_warmup=False) == 12288
+    assert ctrl.oom_backoff_level == 2
+
+    # Stage 3 splits micro_cap (mb=2) AND resets oom_backoff_level -> 0 (no double penalty!)
+    split_cap = ctrl.on_oom(batch_rows=11500, in_warmup=False)
+    assert split_cap < 11500
+    assert ctrl.oom_backoff_level == 0
+
+    # Under low VRAM, oom_backoff_level recovers cleanly back to 0 after probe_interval steps
+    ctrl.oom_backoff_level = 2
+    ctrl.steps_since_change = 0
+    ctrl.on_step_ok(peak_vram_gb=40.0, total_vram_gb=80.0, batch_rows=11500, micro_batches=1)
+    assert ctrl.oom_backoff_level == 2  # probe_interval=2 not yet reached
+    ctrl.on_step_ok(peak_vram_gb=40.0, total_vram_gb=80.0, batch_rows=11500, micro_batches=1)
+    assert ctrl.oom_backoff_level == 1
+    ctrl.on_step_ok(peak_vram_gb=40.0, total_vram_gb=80.0, batch_rows=11500, micro_batches=1)
+    ctrl.on_step_ok(peak_vram_gb=40.0, total_vram_gb=80.0, batch_rows=11500, micro_batches=1)
+    assert ctrl.oom_backoff_level == 0
+
+    # Backoff level 1 preserves Phase-A shared-bank fusion; level 2 disables it
+    h100 = HardwareProfile(
+        device_type="cuda",
+        device_index=0,
+        device_name="NVIDIA H100 80GB HBM3",
+        sm_major=9,
+        sm_minor=0,
+        total_vram_gb=80.0,
+        cpu_count=16,
+        supports_bf16=True,
+        supports_fp16=True,
+        supports_tf32=True,
+        supports_grouped_mm=True,
+        supports_fused_adamw=True,
+        supports_pin_memory=True,
+        supports_torch_compile=True,
+    )
+    plan = HardwareRuntimePlanner.plan_training(
+        hardware=h100,
+        workload=ModelWorkloadSpec(d_model=256, n_layers=4, uses_shared_bank=True),
+        uses_shared_bank=True,
+    )
+    assert plan.fuse_shared_bank_phase_a_max_rows > 0
+    assert plan.backoff_for_oom(1).fuse_shared_bank_phase_a_max_rows == (
+        plan.fuse_shared_bank_phase_a_max_rows
+    )
+    assert plan.backoff_for_oom(2).fuse_shared_bank_phase_a_max_rows == 0

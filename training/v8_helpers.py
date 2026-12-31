@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import math
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import torch
 from torch.nn import functional as F
@@ -93,6 +93,50 @@ class EMA:
 
     def state(self) -> dict[str, Any]:
         return {"updates": self.updates, "shadow": self.shadow}
+
+    @torch.no_grad()
+    def load_state(self, saved: Mapping[str, Any], model: torch.nn.Module) -> int:
+        """Restore EMA shadow weights by canonical parameter name.
+
+        Preserves 100% of saved ``updates`` and shadow tensors for all existing parameters,
+        while zero-copy initializing any newly added parameters (e.g. additive MS/assay
+        vocabulary tokens) from ``model`` so mid-run resumes never silently discard EMA.
+        Fails loudly on unexpected saved keys or shape mismatches. Returns the count of
+        newly initialized parameters.
+        """
+        parameters = {
+            _canonical_param_name(name): value
+            for name, value in model.named_parameters()
+            if value.requires_grad
+        }
+        self.names = list(parameters.keys())
+        saved_shadow = {
+            _canonical_param_name(str(k)): v for k, v in (saved.get("shadow") or {}).items()
+        }
+        unexpected = [k for k in saved_shadow if k not in parameters]
+        if unexpected:
+            raise ValueError(
+                f"Saved EMA contains {len(unexpected)} unexpected parameter(s) not in active "
+                f"model: {unexpected[:5]}"
+            )
+        new_shadow: dict[str, torch.Tensor] = {}
+        newly_added = 0
+        for name in self.names:
+            p = parameters[name]
+            if name in saved_shadow:
+                t = saved_shadow[name]
+                if tuple(t.shape) != tuple(p.shape):
+                    raise ValueError(
+                        f"EMA shape mismatch for {name!r}: saved={tuple(t.shape)} "
+                        f"!= active={tuple(p.shape)}"
+                    )
+                new_shadow[name] = t.to(device=p.device, dtype=p.dtype)
+            else:
+                new_shadow[name] = p.detach().clone()
+                newly_added += 1
+        self.updates = int(saved.get("updates", 0))
+        self.shadow = new_shadow
+        return newly_added
 
     @torch.no_grad()
     def reset_from_model(self, model: torch.nn.Module) -> None:
@@ -570,7 +614,10 @@ class AdaptiveMicrobatchController:
                 self.steps_since_change = 0
             return self.micro_cap
         if frac < self.target_low and self.steps_since_change >= self.probe_interval:
-            if micro_batches > 1 and self.micro_cap < min(batch_rows, self.max_safe_cap):
+            if self.oom_backoff_level > 0:
+                self.oom_backoff_level -= 1
+                self.steps_since_change = 0
+            elif micro_batches > 1 and self.micro_cap < min(batch_rows, self.max_safe_cap):
                 padded_rows = ((max(batch_rows, self.min_cap) + 511) // 512) * 512
                 ceiling = min(padded_rows, self.max_safe_cap)
                 grown = self._align(int(self.micro_cap * self.grow_factor))
@@ -592,8 +639,9 @@ class AdaptiveMicrobatchController:
         """3-stage OOM escalation: disable skip-ckpt -> tighten chunk backoff -> halve micro_cap.
 
         Stages 1 & 2 preserve ``mb=1`` (keeping prefetched collation + Phase-A shared-bank
-        fusion intact) before ever splitting ``micro_cap`` into ``mb=2``. Warmup OOMs do not
-        permanently clamp ``max_safe_cap`` so AIMD can recover once compilation stabilizes.
+        fusion intact) before ever splitting ``micro_cap`` into ``mb=2``. When Stage 3 splits
+        ``micro_cap``, ``oom_backoff_level`` resets to ``0`` so split microbatches are never
+        double-penalized with tiny chunks. Warmup OOMs do not permanently clamp ``max_safe_cap``.
         """
         self.oom_count += 1
         prev = self.micro_cap
@@ -622,6 +670,8 @@ class AdaptiveMicrobatchController:
         if halved >= prev and prev > self.min_cap:
             halved = max(self.min_cap, prev - a)
         self.micro_cap = halved
+        if halved < prev:
+            self.oom_backoff_level = 0
         if not in_warmup:
             self.max_safe_cap = min(self.max_safe_cap, halved)
         self.steps_since_change = 0

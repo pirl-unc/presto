@@ -117,6 +117,181 @@ def fetch_volume_file_safe(
     return dst
 
 
+def _canonical_param_name(name: str) -> str:
+    return str(name).replace("._orig_mod.", ".").removeprefix("_orig_mod.")
+
+
+def _extract_optimizer_param_names(model: Any, optimizer: Any) -> Any:
+    """Record canonical model parameter names per optimizer group for resilient resume."""
+    id_to_name = {id(p): _canonical_param_name(n) for n, p in model.named_parameters()}
+
+    def _single_names(opt: Any) -> list[list[str]]:
+        return [
+            [id_to_name.get(id(p), f"__unknown_{i}") for i, p in enumerate(g["params"])]
+            for g in opt.param_groups
+        ]
+
+    if hasattr(optimizer, "muon") and hasattr(optimizer, "adamw"):
+        return {
+            "composite_type": "muon_adamw",
+            "muon": _single_names(optimizer.muon),
+            "adamw": _single_names(optimizer.adamw),
+        }
+    return _single_names(optimizer)
+
+
+def _restore_single_optimizer_by_name(
+    sub_opt: Any,
+    saved_sd: Mapping[str, Any],
+    *,
+    id_to_name: Mapping[int, str],
+    saved_group_names: Sequence[Sequence[str]] | None,
+    saved_trainable_names: set[str],
+    label: str = "optimizer",
+) -> int:
+    """Restore one PyTorch optimizer by canonical param name via native ``load_state_dict``.
+
+    Returns the count of newly added parameters that start with fresh optimizer moments.
+    Takes the direct ``load_state_dict`` fast path when all group layouts match identically.
+    """
+    import torch
+
+    cur_groups = list(sub_opt.param_groups)
+    sav_groups = list(saved_sd.get("param_groups") or [])
+    if len(cur_groups) != len(sav_groups):
+        raise ValueError(
+            f"{label}: saved param_group count ({len(sav_groups)}) != active ({len(cur_groups)})"
+        )
+
+    cur_group_names = [[id_to_name[id(p)] for p in g["params"]] for g in cur_groups]
+    sizes_match = all(
+        len(cg["params"]) == len(sg["params"])
+        for cg, sg in zip(cur_groups, sav_groups, strict=True)
+    )
+    if sizes_match and (
+        saved_group_names is None or [list(x) for x in saved_group_names] == cur_group_names
+    ):
+        sub_opt.load_state_dict(dict(saved_sd))
+        return 0
+
+    if saved_group_names is not None and len(saved_group_names) != len(sav_groups):
+        raise ValueError(
+            f"{label}: saved optimizer_param_names groups ({len(saved_group_names)}) "
+            f"!= saved param_groups ({len(sav_groups)})"
+        )
+
+    saved_state_raw = saved_sd.get("state") or {}
+    sav_name_to_state: dict[str, dict[str, Any]] = {}
+    for gi, (cur_names, sg) in enumerate(zip(cur_group_names, sav_groups, strict=True)):
+        sav_ids = list(sg["params"])
+        if saved_group_names is not None:
+            sav_names = [_canonical_param_name(n) for n in saved_group_names[gi]]
+        else:
+            # Deterministic fallback for checkpoints written before optimizer_param_names:
+            # strictly additive vocab/head params preserve exact relative order of existing params.
+            sav_names = [n for n in cur_names if n in saved_trainable_names]
+        if len(sav_names) != len(sav_ids):
+            raise ValueError(
+                f"{label} group {gi}: cannot align saved params ({len(sav_ids)}) to active "
+                f"model ({len(cur_names)}, matched {len(sav_names)} existing names)"
+            )
+        cur_name_set = set(cur_names)
+        missing_in_active = [n for n in sav_names if n not in cur_name_set]
+        if missing_in_active:
+            raise ValueError(
+                f"{label} group {gi}: saved parameter(s) missing from active group: "
+                f"{missing_in_active[:5]}"
+            )
+        for sid, pname in zip(sav_ids, sav_names, strict=True):
+            st = saved_state_raw.get(sid)
+            if st is None and isinstance(sid, int):
+                st = saved_state_raw.get(str(sid))
+            if isinstance(st, Mapping):
+                sav_name_to_state[pname] = dict(st)
+
+    # Rebuild a native PyTorch optimizer state_dict indexed 0..N-1 for the active layout.
+    # Newly added parameters are omitted from remapped_state so native load_state_dict()
+    # handles all device/dtype/fused-AdamW/Muon rules while leaving new params fresh.
+    remapped_state: dict[int, dict[str, Any]] = {}
+    remapped_groups: list[dict[str, Any]] = []
+    next_id = 0
+    newly_added = 0
+    for cg, sg, cur_names in zip(cur_groups, sav_groups, cur_group_names, strict=True):
+        new_ids: list[int] = []
+        for p, pname in zip(cg["params"], cur_names, strict=True):
+            pid = next_id
+            next_id += 1
+            new_ids.append(pid)
+            st = sav_name_to_state.get(pname)
+            if st is not None:
+                for sk, sv in st.items():
+                    if (
+                        isinstance(sv, torch.Tensor)
+                        and sv.ndim > 0
+                        and tuple(sv.shape) != tuple(p.shape)
+                    ):
+                        raise ValueError(
+                            f"{label} param {pname!r} state {sk!r} shape mismatch: "
+                            f"saved={tuple(sv.shape)} != active={tuple(p.shape)}"
+                        )
+                remapped_state[pid] = st
+            else:
+                newly_added += 1
+        new_g = {k: v for k, v in sg.items() if k != "params"}
+        new_g["params"] = new_ids
+        remapped_groups.append(new_g)
+
+    sub_opt.load_state_dict({"state": remapped_state, "param_groups": remapped_groups})
+    return newly_added
+
+
+def _restore_optimizer_state_by_name(
+    optimizer: Any,
+    saved_opt_sd: Mapping[str, Any],
+    *,
+    model: Any,
+    saved_param_names: Any,
+    saved_trainable_names: set[str],
+) -> int:
+    """Restore standard or ``CompositeMuonAdamW`` optimizer state by canonical parameter name."""
+    id_to_name = {id(p): _canonical_param_name(n) for n, p in model.named_parameters()}
+    if hasattr(optimizer, "muon") and hasattr(optimizer, "adamw"):
+        if saved_opt_sd.get("composite_type") != "muon_adamw":
+            raise ValueError(
+                f"Expected composite_type='muon_adamw', got {saved_opt_sd.get('composite_type')!r}"
+            )
+        pnames_m = saved_param_names.get("muon") if isinstance(saved_param_names, Mapping) else None
+        pnames_a = (
+            saved_param_names.get("adamw") if isinstance(saved_param_names, Mapping) else None
+        )
+        n_m = _restore_single_optimizer_by_name(
+            optimizer.muon,
+            saved_opt_sd["muon"],
+            id_to_name=id_to_name,
+            saved_group_names=pnames_m,
+            saved_trainable_names=saved_trainable_names,
+            label="muon",
+        )
+        n_a = _restore_single_optimizer_by_name(
+            optimizer.adamw,
+            saved_opt_sd["adamw"],
+            id_to_name=id_to_name,
+            saved_group_names=pnames_a,
+            saved_trainable_names=saved_trainable_names,
+            label="adamw",
+        )
+        return n_m + n_a
+    pnames_s = saved_param_names if isinstance(saved_param_names, Sequence) else None
+    return _restore_single_optimizer_by_name(
+        optimizer,
+        saved_opt_sd,
+        id_to_name=id_to_name,
+        saved_group_names=pnames_s,
+        saved_trainable_names=saved_trainable_names,
+        label="optimizer",
+    )
+
+
 def save_v6_checkpoint(
     path: Path,
     *,
@@ -174,6 +349,7 @@ def save_v6_checkpoint(
         "model_state_dict": clean_v8_state_dict(model.state_dict()),
         "ema_state_dict": ema_sd,
         "optimizer_state_dict": optimizer.state_dict(),
+        "optimizer_param_names": _extract_optimizer_param_names(model, optimizer),
         "famo_state_dict": famo.state_dict() if famo is not None else None,
         "scaler_state_dict": scaler.state_dict() if scaler is not None else None,
         "sampler_state": dict(sampler_state) if sampler_state is not None else None,
@@ -253,14 +429,30 @@ def restore_v6_checkpoint(
                 }
                 ema.shadow = {n: params[n].detach().clone() for n in ema.names if n in params}
         return 0, [], ckpt.get("run_id")
-    if ema is not None and ckpt.get("ema_state_dict") is not None:
-        saved_ema = ckpt["ema_state_dict"]
-        saved_shadow = clean_v8_state_dict(saved_ema.get("shadow") or {})
-        if list(saved_shadow) == list(ema.names):
+    saved_ema = ckpt.get("ema_state_dict")
+    saved_shadow_clean = (
+        clean_v8_state_dict(saved_ema.get("shadow") or {}) if isinstance(saved_ema, Mapping) else {}
+    )
+    if ema is not None and isinstance(saved_ema, Mapping):
+        if callable(getattr(ema, "load_state", None)):
+            ema.load_state(
+                {"updates": saved_ema.get("updates", 0), "shadow": saved_shadow_clean},
+                model,
+            )
+        elif list(saved_shadow_clean) == list(ema.names):
             ema.updates = int(saved_ema.get("updates", 0))
-            ema.shadow = {n: saved_shadow[n].to(device) for n in ema.names}
+            ema.shadow = {n: saved_shadow_clean[n].to(device) for n in ema.names}
     if optimizer is not None and ckpt.get("optimizer_state_dict") is not None:
-        optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+        saved_trainable_names = (
+            set(saved_shadow_clean.keys()) if saved_shadow_clean else set(clean_sd.keys())
+        )
+        _restore_optimizer_state_by_name(
+            optimizer,
+            ckpt["optimizer_state_dict"],
+            model=model,
+            saved_param_names=ckpt.get("optimizer_param_names"),
+            saved_trainable_names=saved_trainable_names,
+        )
     if famo is not None and ckpt.get("famo_state_dict") is not None:
         famo.load_state_dict(ckpt["famo_state_dict"])
     if scaler is not None and ckpt.get("scaler_state_dict") is not None:

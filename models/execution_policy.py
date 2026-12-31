@@ -509,7 +509,9 @@ class TrainingExecutionPlan:
                 ),
             ),
             sb_skip_ckpt_budget=0,
-            fuse_shared_bank_phase_a_max_rows=0,
+            fuse_shared_bank_phase_a_max_rows=(
+                self.fuse_shared_bank_phase_a_max_rows if k < 2 else 0
+            ),
             binding=self.binding.backoff_for_oom(scale),
         )
 

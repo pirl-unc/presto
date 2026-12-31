@@ -73,6 +73,77 @@ def main() -> None:
             archive.extractall(output, filter="data")
         print(f"[wave-g:{arm}] Extracted recovery snapshot from {recovery}", flush=True)
 
+        # Run mid-epoch 14-panel + Codex 676 eval on resumed snapshot right away (if not
+        # already uploaded) so mid-epoch % SoTA metrics publish within ~15 min of boot.
+        eval_script = root / "presto" / "scripts" / "eval_v16_disjoint_checkpoints.py"
+        eval_assets = root / "eval_assets"
+        v20_dir = input_root / str(args["hitlist_export_dir"])
+        resumed_ckpts = sorted(output.glob("*/last.pt"))
+        if resumed_ckpts and eval_script.is_file() and eval_assets.is_dir():
+            r_ckpt = resumed_ckpts[0]
+            try:
+                r_step = int(
+                    torch.load(r_ckpt, map_location="cpu", weights_only=False).get("step", 0)
+                )
+            except Exception:
+                r_step = 0
+            if r_step > 0:
+                mid_name = f"disjoint_14panel_eval_step{r_step:05d}.json"
+                mid_gcs = f"{arm_prefix}/result/{mid_name}"
+                already = subprocess.run(
+                    ["gcloud", "storage", "ls", mid_gcs],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                if already.returncode != 0:
+                    mid_out = r_ckpt.parent / mid_name
+                    print(
+                        f"[wave-g:{arm}] Running mid-epoch H100 14-panel + Codex 676 eval "
+                        f"on resumed step={r_step} snapshot...",
+                        flush=True,
+                    )
+                    eval_cmd = [
+                        sys.executable,
+                        "-u",
+                        str(eval_script),
+                        "--ckpt",
+                        f"{arm}={r_ckpt}",
+                        "--out",
+                        str(mid_out),
+                        "--device",
+                        "cuda",
+                        "--hitlist-dir",
+                        str(v20_dir),
+                        "--pf289-path",
+                        str(eval_assets / "peptide_family_val_panel.parquet"),
+                        "--stab-val-path",
+                        str(v20_dir / "expanded_stability_val.parquet"),
+                        "--stabpan-peps-json",
+                        str(eval_assets / "stabpan_train_peps.json"),
+                        "--codex-val-pickle",
+                        str(eval_assets / "codex_676_val.pickle"),
+                        "--codex-replay-npz",
+                        str(eval_assets / "codex_676_replay.npz"),
+                        "--sota-json",
+                        str(eval_assets / "verified_external_sota_v16_disjoint_2026-12-29.json"),
+                    ]
+                    subprocess.run(eval_cmd, check=True, env={**os.environ, "PYTHONPATH": str(root)})
+                    cp(mid_out, mid_gcs)
+                    res_j = json.loads(mid_out.read_text(encoding="utf-8"))
+                    arm_rec = (res_j.get("checkpoints") or {}).get(arm) or {}
+                    s14 = arm_rec.get("sota_14panel_summary") or {}
+                    c676 = arm_rec.get("codex_676_cls2") or {}
+                    print(
+                        f"[wave-g:{arm}] MID_EVAL_COMPLETE (step={r_step}): "
+                        f"Mean-14={s14.get('mean14_pct_sota')}% "
+                        f"Median-14={s14.get('median14_pct_sota')}% "
+                        f"Codex676_WA={c676.get('within_allele_spearman')} "
+                        f"({c676.get('pct_sota_within_allele')}% SoTA) -> {mid_gcs}",
+                        flush=True,
+                    )
+                    gc.collect()
+                    torch.cuda.empty_cache()
+
     def atomic_snapshot(path: Path, **kwargs: object) -> None:
         if not path.is_relative_to(output):
             raise ValueError(f"Unexpected checkpoint path: {path}")

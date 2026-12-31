@@ -3744,7 +3744,7 @@ def run_presto_v6(
             if hw_profile.device_type == "cuda":
                 torch.cuda.reset_peak_memory_stats(hw_profile.device_index)
             micro_cap = micro_ctrl.micro_cap
-            eff_backoff = max(int(micro_ctrl.oom_backoff_level), int(_oom_try))
+            eff_backoff = int(micro_ctrl.oom_backoff_level)
             step_exec_plan = (
                 train_exec_plan.with_sb_skip_ckpt_budget(micro_ctrl.sb_skip_ckpt_budget)
                 if eff_backoff == 0
@@ -3823,8 +3823,12 @@ def run_presto_v6(
                 prev_cap = micro_cap
                 prev_bo = micro_ctrl.oom_backoff_level
                 new_cap = micro_ctrl.on_oom(batch_rows=len(batch), in_warmup=in_warmup_step)
-                next_bo = max(micro_ctrl.oom_backoff_level, _oom_try + 1)
-                next_sb_pair = train_exec_plan.backoff_for_oom(next_bo).sb_pair_chunk_size
+                next_bo = int(micro_ctrl.oom_backoff_level)
+                next_sb_pair = (
+                    train_exec_plan.sb_pair_chunk_size
+                    if next_bo == 0
+                    else train_exec_plan.backoff_for_oom(next_bo).sb_pair_chunk_size
+                )
                 print(
                     f"[v6] OOM at step={step} micro_cap={prev_cap}->{new_cap} "
                     f"backoff={prev_bo}->{micro_ctrl.oom_backoff_level} "
